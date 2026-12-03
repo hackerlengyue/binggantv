@@ -8,6 +8,7 @@ import os
 import Testing
 @testable import KSPlayer
 
+@Suite(.mediaFixture)
 struct SwiftSafetyTests {
     @MainActor
     @Test(.enabled(if: MetalRender.device != nil))

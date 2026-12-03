@@ -9,7 +9,7 @@ final class PictureInPicturePanel: NSPanel {
     private var onDismiss: ((Bool) -> Void)?
     private let onTogglePlayback: () -> Void
 
-    init(videoView: NSView, videoSize: CGSize, screen: NSScreen, onTogglePlayback: @escaping () -> Void, onDismiss: @escaping (Bool) -> Void) {
+    init(videoView: NSView, subtitleView: EmbeddedSubtitleView, videoSize: CGSize, screen: NSScreen, onTogglePlayback: @escaping () -> Void, onDismiss: @escaping (Bool) -> Void) {
         self.videoView = videoView
         self.onTogglePlayback = onTogglePlayback
         self.onDismiss = onDismiss
@@ -48,6 +48,15 @@ final class PictureInPicturePanel: NSPanel {
         videoView.frame = content.bounds
         videoView.autoresizingMask = [.width, .height]
         content.addSubview(videoView, positioned: .below, relativeTo: nil)
+        subtitleView.removeFromSuperview()
+        subtitleView.translatesAutoresizingMaskIntoConstraints = false
+        content.addSubview(subtitleView, positioned: .above, relativeTo: videoView)
+        NSLayoutConstraint.activate([
+            subtitleView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
+            subtitleView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
+            subtitleView.topAnchor.constraint(equalTo: content.topAnchor),
+            subtitleView.bottomAnchor.constraint(equalTo: content.bottomAnchor),
+        ])
         content.layoutSubtreeIfNeeded()
     }
 

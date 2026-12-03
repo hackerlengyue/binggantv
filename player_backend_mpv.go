@@ -5,6 +5,7 @@ package main
 import (
 	"errors"
 	"io"
+	"math"
 	"sync"
 
 	"github.com/egoist/mygo"
@@ -22,6 +23,8 @@ type mpvNativeSurface struct {
 	aspectMu      sync.Mutex
 	lastAspectIdx int
 	aspectSet     bool
+	displayW      int
+	displayH      int
 	frameServices ui.Services
 }
 
@@ -29,6 +32,12 @@ type mpvSurfaceBackend interface {
 	player.PlaybackBackend
 	Bitmap() *ui.Bitmap
 	SetFrameListener(func())
+}
+
+// mpvDisplaySizeBackend is optionally implemented by libmpv backends that
+// support updating the Fill-mode render target size when the video tile resizes.
+type mpvDisplaySizeBackend interface {
+	SetDisplaySize(width, height int)
 }
 
 var _ nativePlayerSurface = (*mpvNativeSurface)(nil)
@@ -50,6 +59,31 @@ func createPlatformNativePlayerSurface() (nativePlayerSurface, error) {
 // BackendKind implements nativePlayerSurface.
 func (s *mpvNativeSurface) BackendKind() string { return backendKindLibmpv }
 
+// syncDisplaySize updates the tile dimensions reported to the libmpv backend
+// for Fill-mode rendering. Deduplicates repeated sizes so steady-state frames
+// never issue redundant backend updates.
+func (s *mpvNativeSurface) syncDisplaySize(w, h float32) {
+	if s == nil || s.backend == nil || w <= 0 || h <= 0 {
+		return
+	}
+	iw := int(math.Round(float64(w)))
+	ih := int(math.Round(float64(h)))
+	if iw <= 0 || ih <= 0 {
+		return
+	}
+	s.aspectMu.Lock()
+	changed := s.displayW != iw || s.displayH != ih
+	if changed {
+		s.displayW, s.displayH = iw, ih
+	}
+	s.aspectMu.Unlock()
+	if changed {
+		if setter, ok := s.backend.(mpvDisplaySizeBackend); ok {
+			setter.SetDisplaySize(iw, ih)
+		}
+	}
+}
+
 // Render implements nativePlayerSurface: the latest libmpv frame fills the box
 // with the framing of aspectIdx (0=contain, 1=16:9, 2=cover, 3=4:3), and the
 // box stays black until the first frame arrives.
@@ -70,7 +104,10 @@ func (s *mpvNativeSurface) Render(c *ui.Context, key string, aspectIdx int) {
 	s.aspectMu.Unlock()
 	bmp := s.backend.Bitmap()
 	if bmp == nil {
-		ui.Box(c.Key(key)).Fill().Background(ui.Hex("#000000"))
+		ui.Box(c.Key(key)).Fill().Background(ui.Hex("#000000")).
+			Draw(func(_ *ui.Painter, tile ui.Rect) {
+				s.syncDisplaySize(tile.W, tile.H)
+			})
 		return
 	}
 	if aspectIdx == 1 || aspectIdx == 3 {
@@ -79,6 +116,7 @@ func (s *mpvNativeSurface) Render(c *ui.Context, key string, aspectIdx int) {
 				if tile.W <= 0 || tile.H <= 0 {
 					return
 				}
+				s.syncDisplaySize(tile.W, tile.H)
 				w, h := nativeAspectBox(tile.W, tile.H, aspectIdx)
 				if w <= 0 || h <= 0 {
 					return
@@ -102,6 +140,7 @@ func (s *mpvNativeSurface) Render(c *ui.Context, key string, aspectIdx int) {
 			if tile.W <= 0 || tile.H <= 0 {
 				return
 			}
+			s.syncDisplaySize(tile.W, tile.H)
 			frameW, frameH := bmp.Size()
 			fit := nativeAspectFit(aspectIdx)
 			if nativeAspectMatchesTile(tile.W, tile.H, frameW, frameH) {
@@ -131,11 +170,17 @@ func (s *mpvNativeSurface) Open(req player.BackendOpenRequest) error {
 	}
 	s.aspectMu.Lock()
 	defer s.aspectMu.Unlock()
+	if (req.DisplayWidth <= 0 || req.DisplayHeight <= 0) && s.displayW > 0 && s.displayH > 0 {
+		req.DisplayWidth, req.DisplayHeight = s.displayW, s.displayH
+	}
 	if err := s.backend.Open(req); err != nil {
 		return err
 	}
 	s.aspectSet = true
 	s.lastAspectIdx = req.AspectMode
+	if req.DisplayWidth > 0 && req.DisplayHeight > 0 {
+		s.displayW, s.displayH = req.DisplayWidth, req.DisplayHeight
+	}
 	return nil
 }
 

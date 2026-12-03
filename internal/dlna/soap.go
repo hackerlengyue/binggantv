@@ -7,6 +7,7 @@ import (
 	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
 	"net/http"
@@ -15,10 +16,12 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 const (
+	utf8BOM       = "\xef\xbb\xbf"
 	soapNamespace = "http://schemas.xmlsoap.org/soap/envelope/"
 	soapPrefix    = xml.Header + `<s:Envelope xmlns:s="` + soapNamespace +
 		`" s:encodingStyle="http://schemas.xmlsoap.org/soap/encoding/"><s:Body>`
@@ -114,28 +117,360 @@ func soapArgument(name, value string) string {
 
 type soapElement struct {
 	XMLName xml.Name
-	Inner   string `xml:",innerxml"`
+	Inner   string
+	// Element is the action (or Fault) element of the already-validated strict
+	// XML tree. Callers decode arguments and response values from it instead of
+	// reparsing Inner with encoding/xml, whose name tables reject valid XML 1.0
+	// Fifth Edition names.
+	Element *strictXMLElement
 }
 
+// decodeSOAP validates one SOAP 1.1 envelope with the package's strict XML 1.0
+// Fifth Edition + Namespaces 1.0 reader and returns the single action (or
+// Fault) element inside Body. Real renderers have shipped envelopes with
+// alternate prefixes, default or SOAP 1.2 namespaces, or no envelope namespace
+// at all, so Envelope is matched by local name and Header/Body are structural
+// children in the Envelope's own namespace. Prefixes must be declared: an
+// undeclared `<x:Body>` is rejected. The envelope grammar is SOAP 1.1 §4: an
+// optional Header (at most one, first), the required Body (exactly one), and
+// optional extension elements only after Body. Header entries and post-Body
+// extensions must be namespace-qualified.
 func decodeSOAP(body []byte) (soapElement, error) {
-	// Real renderers have shipped envelopes with alternate prefixes, default or
-	// SOAP 1.2 namespaces, or no envelope namespace at all, so Envelope and Body
-	// are matched by local name. The payload stays validated: the root must be
-	// an Envelope, the Body must hold exactly one element, and callers check
-	// that element is the expected response or a Fault.
-	var envelope struct {
-		XMLName xml.Name `xml:"Envelope"`
-		Body    struct {
-			Elements []soapElement `xml:",any"`
-		} `xml:"Body"`
+	bom := bytes.HasPrefix(body, []byte(utf8BOM))
+	if bom {
+		body = body[len(utf8BOM):]
 	}
-	if err := xml.Unmarshal(body, &envelope); err != nil {
+	doc, err := parseStrictXMLWithOptions(body, strictXMLOptions{
+		// SOAP 1.1 §3 forbids processing instructions anywhere in the message;
+		// the strict reader still accepts a valid leading XML declaration.
+		forbidProcInst: true,
+		bom:            bom,
+	})
+	if err != nil {
 		return soapElement{}, err
 	}
-	if len(envelope.Body.Elements) != 1 {
+	root := doc.Root
+	if root.Local != "Envelope" {
+		return soapElement{}, fmt.Errorf("expected SOAP Envelope root element, got %s", root.Local)
+	}
+	if err := validateSOAPEnvelopeAttributes(root); err != nil {
+		return soapElement{}, err
+	}
+	envelopeNamespace := root.Name.Space
+
+	var (
+		headerSeen bool
+		bodySeen   bool
+		bodyElem   *strictXMLElement
+	)
+	for _, node := range root.Nodes {
+		switch node.Kind {
+		case strictXMLNodeText:
+			if !isXMLWhitespaceString(node.Data) {
+				return soapElement{}, fmt.Errorf("unexpected character data in SOAP Envelope")
+			}
+		case strictXMLNodeComment:
+			// Comments carry no SOAP semantics; the strict reader already
+			// validated their characters.
+		case strictXMLNodeProcInst:
+			return soapElement{}, fmt.Errorf("unexpected processing instruction in SOAP Envelope")
+		case strictXMLNodeElement:
+			child := node.Element
+			switch {
+			case child.Name.Space == envelopeNamespace && child.Local == "Header":
+				if headerSeen || bodySeen {
+					return soapElement{}, fmt.Errorf("SOAP Header must appear once before Body")
+				}
+				headerSeen = true
+				if err := validateSOAPHeader(child, envelopeNamespace); err != nil {
+					return soapElement{}, err
+				}
+			case child.Name.Space == envelopeNamespace && child.Local == "Body":
+				if bodySeen {
+					return soapElement{}, fmt.Errorf("SOAP envelope contains multiple Body elements")
+				}
+				bodySeen = true
+				bodyElem = child
+			default:
+				if !bodySeen {
+					return soapElement{}, fmt.Errorf("unexpected SOAP envelope child %s before Body", child.Local)
+				}
+				// SOAP 1.1 §4: extensions follow Body and are namespace-qualified.
+				if child.Name.Space == "" {
+					return soapElement{}, fmt.Errorf("SOAP envelope extension element %s is not namespace-qualified", child.Local)
+				}
+			}
+		}
+	}
+	if bodyElem == nil {
+		return soapElement{}, fmt.Errorf("SOAP envelope missing Body element")
+	}
+
+	var (
+		element   soapElement
+		elemCount int
+	)
+	for _, node := range bodyElem.Nodes {
+		switch node.Kind {
+		case strictXMLNodeText:
+			if !isXMLWhitespaceString(node.Data) {
+				return soapElement{}, fmt.Errorf("unexpected character data in SOAP Body")
+			}
+		case strictXMLNodeComment:
+		case strictXMLNodeProcInst:
+			return soapElement{}, fmt.Errorf("unexpected processing instruction in SOAP Body")
+		case strictXMLNodeElement:
+			elemCount++
+			if elemCount > 1 {
+				return soapElement{}, fmt.Errorf("expected one SOAP body element")
+			}
+			element = soapElement{
+				XMLName: node.Element.Name,
+				Inner:   node.Element.rawInnerXML(),
+				Element: node.Element,
+			}
+		}
+	}
+	if elemCount != 1 {
 		return soapElement{}, fmt.Errorf("expected one SOAP body element")
 	}
-	return envelope.Body.Elements[0], nil
+	return element, nil
+}
+
+// soapNextActor is the SOAP 1.1 predefined actor URI. A header entry carrying
+// this actor (or no actor at all) is addressed to the ultimate receiver.
+const soapNextActor = "http://schemas.xmlsoap.org/soap/actor/next"
+
+// validateSOAPEnvelopeAttributes enforces SOAP 1.1 §4: an Envelope may carry
+// namespace declarations and namespace-qualified attributes, but no unqualified
+// attribute. encodingStyle is normally prefixed with the envelope prefix.
+func validateSOAPEnvelopeAttributes(envelope *strictXMLElement) error {
+	for _, attr := range envelope.Attrs {
+		switch {
+		case attr.Name.Space == "xmlns":
+			continue
+		case attr.Name.Space == "" && attr.Name.Local == "xmlns":
+			continue
+		case attr.Name.Space == "":
+			return fmt.Errorf("SOAP Envelope attribute %s is not namespace-qualified", attr.Local)
+		}
+	}
+	return nil
+}
+
+// validateSOAPHeader enforces SOAP 1.1 §4 on the Header element's immediate
+// children: header entries are namespace-qualified elements, and only XML
+// whitespace may appear beside them. A mandatory entry (s:mustUnderstand="1")
+// addressed to this node cannot be ignored (§4.2.3), so it is reported as a
+// soapMustUnderstandError; an invalid mustUnderstand value is rejected too.
+func validateSOAPHeader(header *strictXMLElement, envelopeNamespace string) error {
+	for _, node := range header.Nodes {
+		switch node.Kind {
+		case strictXMLNodeText:
+			if !isXMLWhitespaceString(node.Data) {
+				return fmt.Errorf("unexpected character data in SOAP Header")
+			}
+		case strictXMLNodeElement:
+			entry := node.Element
+			if entry.Name.Space == "" {
+				return fmt.Errorf("SOAP header entry %s is not namespace-qualified", entry.Local)
+			}
+			mustUnderstand, present := soapHeaderAttribute(entry, envelopeNamespace, "mustUnderstand")
+			if !present {
+				continue
+			}
+			switch mustUnderstand {
+			case "0":
+				continue
+			case "1":
+				actor, _ := soapHeaderAttribute(entry, envelopeNamespace, "actor")
+				if actor == "" || actor == soapNextActor {
+					return &soapMustUnderstandError{
+						Entry:  entry.Local,
+						Reason: "unsupported mandatory header entry",
+					}
+				}
+			default:
+				return &soapMustUnderstandError{
+					Entry:  entry.Local,
+					Reason: fmt.Sprintf("invalid mustUnderstand value %q", mustUnderstand),
+				}
+			}
+		case strictXMLNodeProcInst:
+			return fmt.Errorf("unexpected processing instruction in SOAP Header")
+		}
+	}
+	return nil
+}
+
+// soapHeaderAttribute returns the SOAP header attribute with the given local
+// name. SOAP 1.1 qualifies header attributes with the envelope namespace; the
+// receiver also accepts the canonical SOAP namespace when an envelope omitted
+// its own namespace for compatibility with real renderers.
+func soapHeaderAttribute(entry *strictXMLElement, envelopeNamespace, local string) (string, bool) {
+	for _, attr := range entry.Attrs {
+		if attr.Local != local {
+			continue
+		}
+		if attr.Name.Space == soapNamespace || (envelopeNamespace != "" && attr.Name.Space == envelopeNamespace) {
+			return attr.Value, true
+		}
+	}
+	return "", false
+}
+
+// soapArgumentValues decodes the action element's direct child elements as SOAP
+// arguments straight from the strict XML tree. The request was already fully
+// validated, so any name the strict reader accepted (including XML 1.0 Fifth
+// Edition names that encoding/xml rejects) decodes here.
+func soapArgumentValues(action *strictXMLElement) (map[string]string, error) {
+	if action == nil {
+		return nil, fmt.Errorf("SOAP action element is missing")
+	}
+	args := make(map[string]string, len(action.Nodes))
+	for _, node := range action.Nodes {
+		switch node.Kind {
+		case strictXMLNodeText:
+			if !isXMLWhitespaceString(node.Data) {
+				return nil, fmt.Errorf("unexpected character data in SOAP action")
+			}
+		case strictXMLNodeComment:
+			// Comments carry no argument value.
+		case strictXMLNodeProcInst:
+			return nil, fmt.Errorf("unexpected processing instruction in SOAP action")
+		case strictXMLNodeElement:
+			arg := node.Element
+			if _, exists := args[arg.Local]; exists {
+				return nil, fmt.Errorf("duplicate SOAP argument %s", arg.Local)
+			}
+			// InstanceID is a scalar ui4. A malformed argument that nests child
+			// elements under it is not a valid ui4, even if one child happens to
+			// contain a number.
+			if arg.Local == "InstanceID" && hasElementNode(arg) {
+				return nil, fmt.Errorf("SOAP argument InstanceID must be scalar character data")
+			}
+			args[arg.Local] = arg.textContent()
+		}
+	}
+	return args, nil
+}
+
+// hasElementNode reports whether the element has a direct child element.
+func hasElementNode(element *strictXMLElement) bool {
+	for _, node := range element.Nodes {
+		if node.Kind == strictXMLNodeElement {
+			return true
+		}
+	}
+	return false
+}
+
+// validXMLDecl validates a raw XML declaration token against XML 1.0 §2.8:
+//
+//	XMLDecl      ::= '<?xml' VersionInfo EncodingDecl? SDDecl? S? '?>'
+//	VersionInfo  ::= S 'version' Eq ("'" '1.0' "'" | '"' '1.0' '"')
+//	EncodingDecl ::= S 'encoding' Eq ('"' EncName '"' | "'" EncName "'")
+//	EncName      ::= [A-Za-z] ([A-Za-z0-9._] | '-')*
+//	SDDecl       ::= S 'standalone' Eq ("'" ('yes' | 'no') "'" | '"' ('yes' | 'no') '"')
+//	Eq           ::= S? '=' S?
+func validXMLDecl(raw []byte) bool {
+	if !bytes.HasPrefix(raw, []byte("<?xml")) || !bytes.HasSuffix(raw, []byte("?>")) {
+		return false
+	}
+	rest := raw[len("<?xml") : len(raw)-len("?>")]
+
+	rest, hasSpace := consumeXMLSpace(rest)
+	if !hasSpace || !bytes.HasPrefix(rest, []byte("version")) {
+		return false
+	}
+	version, rest, ok := parseXMLDeclAttrValue(rest[len("version"):])
+	if !ok || string(version) != "1.0" {
+		return false
+	}
+
+	rest, hasSpace = consumeXMLSpace(rest)
+	if len(rest) == 0 {
+		return true
+	}
+	if !hasSpace {
+		return false
+	}
+	if bytes.HasPrefix(rest, []byte("encoding")) {
+		enc, after, ok := parseXMLDeclAttrValue(rest[len("encoding"):])
+		if !ok || !validXMLEncName(enc) {
+			return false
+		}
+		rest, hasSpace = consumeXMLSpace(after)
+		if len(rest) == 0 {
+			return true
+		}
+		if !hasSpace {
+			return false
+		}
+	}
+	if bytes.HasPrefix(rest, []byte("standalone")) {
+		sd, after, ok := parseXMLDeclAttrValue(rest[len("standalone"):])
+		if !ok || (string(sd) != "yes" && string(sd) != "no") {
+			return false
+		}
+		rest, _ = consumeXMLSpace(after)
+		return len(rest) == 0
+	}
+	return false
+}
+
+func consumeXMLSpace(b []byte) ([]byte, bool) {
+	i := 0
+	for i < len(b) && (b[i] == 0x20 || b[i] == 0x09 || b[i] == 0x0A || b[i] == 0x0D) {
+		i++
+	}
+	return b[i:], i > 0
+}
+
+func parseXMLDeclAttrValue(b []byte) (value, rest []byte, ok bool) {
+	b, _ = consumeXMLSpace(b)
+	if len(b) == 0 || b[0] != '=' {
+		return nil, nil, false
+	}
+	b = b[1:]
+	b, _ = consumeXMLSpace(b)
+	if len(b) < 2 || (b[0] != '"' && b[0] != '\'') {
+		return nil, nil, false
+	}
+	quote := b[0]
+	end := bytes.IndexByte(b[1:], quote)
+	if end < 0 {
+		return nil, nil, false
+	}
+	return b[1 : 1+end], b[2+end:], true
+}
+
+func validXMLEncName(enc []byte) bool {
+	if len(enc) == 0 || !isASCIIAlpha(enc[0]) {
+		return false
+	}
+	for _, b := range enc[1:] {
+		if !isASCIIAlpha(b) && (b < '0' || b > '9') && b != '.' && b != '_' && b != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+// soapMustUnderstandError reports a SOAP 1.1 §4.2.3 failure: a Header entry
+// marked mandatory (s:mustUnderstand="1") is addressed to this receiver but is
+// not supported, or the mustUnderstand value itself is invalid.
+type soapMustUnderstandError struct {
+	Entry  string
+	Reason string
+}
+
+func (e *soapMustUnderstandError) Error() string {
+	return fmt.Sprintf("SOAP header entry %q: %s", e.Entry, e.Reason)
 }
 
 // SOAPFault contains the error returned by a UPnP control service.
@@ -161,40 +496,665 @@ var (
 
 type localSOAPHostKey struct{}
 
+// lanPeerPinKey carries the verified discovery PeerLink for the HTTP
+// transport's dial guard. Discovery sets it only after it has proved the
+// LOCATION hostname or literal address names that peer, so a hostname renderer
+// is dialed at the verified peer address while the request keeps its hostname
+// in the HTTP Host header and TLS ServerName. The pin is also the connection
+// pool key: two peers never share a pooled connection.
+type lanPeerPinKey struct{}
+
+// withPeerLink returns ctx carrying link as the verified peer pin.
+func withPeerLink(ctx context.Context, link PeerLink) context.Context {
+	if !link.IsValid() {
+		return ctx
+	}
+	return context.WithValue(ctx, lanPeerPinKey{}, link)
+}
+
+// peerLinkFromContext returns the verified peer pin carried by ctx.
+func peerLinkFromContext(ctx context.Context) (PeerLink, bool) {
+	link, ok := ctx.Value(lanPeerPinKey{}).(PeerLink)
+	return link, ok && link.IsValid()
+}
+
+// peerLinkAllowed reports whether a pin may be dialed at all. Usable Auto-IP
+// hosts are allowed only while the link carries the verified Auto-IP scope
+// (ingress interface and its local address), while the reserved /24 ranges and
+// the cloud metadata endpoint stay blocked.
+func peerLinkAllowed(link PeerLink) bool {
+	addr := link.Addr.Unmap().WithZone("")
+	if !addr.IsValid() {
+		return false
+	}
+	if addr.IsLoopback() {
+		return true
+	}
+	if isAutoIPAddr(addr) {
+		// A link-local destination alone never proves which interface the
+		// connection would leave through, so the exemption needs the verified
+		// scope recorded at discovery time.
+		return link.AutoIPScoped()
+	}
+	return dlnaHostAllowed(addr.String(), false)
+}
+
+// lanDialTimeout bounds both the TCP dial and the pre-dial DNS lookup.
+const lanDialTimeout = 4 * time.Second
+
+const (
+	// peerTransportIdleTimeout retires an idle connection of a pinned peer, so
+	// a pool entry never keeps a dead peer's socket open for the client's
+	// lifetime.
+	peerTransportIdleTimeout = 30 * time.Second
+	// peerTransportMaxEntries bounds one pinned transport pool. The least
+	// recently used entry is evicted (and its idle connections closed) beyond
+	// the cap, so a long-lived client cannot grow the map without limit.
+	peerTransportMaxEntries = 32
+)
+
 // NewLANHTTPClient creates a pooled transport for discovered LAN renderers.
-// It bypasses environment proxies and filters DNS results at dial time.
+// It bypasses environment proxies and filters DNS results at dial time. Each
+// verified peer pin gets its own connection pool, so a pooled connection for
+// one peer can never answer a request for another.
 func NewLANHTTPClient() *http.Client {
 	return newLANHTTPClient(4, false)
 }
 
 func newLANHTTPClient(maxIdleConnsPerHost int, allowLoopbackLiteral bool) *http.Client {
-	dialer := &net.Dialer{Timeout: 4 * time.Second, KeepAlive: 15 * time.Second}
-	return &http.Client{Transport: &http.Transport{
-		IdleConnTimeout:     30 * time.Second,
-		MaxIdleConnsPerHost: maxIdleConnsPerHost,
-		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(address)
-			if err != nil {
-				return nil, err
-			}
-			localSOAPHost, _ := ctx.Value(localSOAPHostKey{}).(string)
-			ip, parseErr := netip.ParseAddr(host)
-			allowLocal := localSOAPHost == host || (allowLoopbackLiteral && ip.Unmap().IsLoopback())
-			if !dlnaHostAllowed(host, allowLocal) {
-				return nil, errDisallowedLANHost
-			}
-			if parseErr == nil {
-				return dialer.DialContext(ctx, network, address)
-			}
-			ctx, cancel := context.WithTimeout(ctx, dialer.Timeout)
-			defer cancel()
-			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-			if err != nil {
-				return nil, err
-			}
-			return dialLANIPs(ctx, network, port, ips, dialer.DialContext)
+	return &http.Client{Transport: newPinPoolTransport(maxIdleConnsPerHost, allowLoopbackLiteral)}
+}
+
+// pinPoolTransport routes each request to a bounded, package-owned transport
+// dedicated to its verified peer pin. http.Transport pools connections by URL
+// host:port only, so sharing one transport between two pins for the same
+// hostname would hand a connection dialed for the first peer to a request
+// pinned to the second.
+type pinPoolTransport struct {
+	dialer               *net.Dialer
+	maxIdleConnsPerHost  int
+	allowLoopbackLiteral bool
+
+	mu       sync.Mutex
+	unpinned *http.Transport
+	pinned   map[string]*pinnedTransportEntry
+	order    []string // LRU order: oldest first
+}
+
+// pinnedTransportEntry is one pooled transport keyed by the full PeerLink.
+type pinnedTransportEntry struct {
+	key       string
+	link      PeerLink
+	transport *http.Transport
+	evicted   bool
+	active    int
+}
+
+func newPinPoolTransport(maxIdleConnsPerHost int, allowLoopbackLiteral bool) *pinPoolTransport {
+	return &pinPoolTransport{
+		dialer:               &net.Dialer{Timeout: lanDialTimeout, KeepAlive: 15 * time.Second},
+		maxIdleConnsPerHost:  maxIdleConnsPerHost,
+		allowLoopbackLiteral: allowLoopbackLiteral,
+	}
+}
+
+// pinAwareTransport marks a transport that already isolates pinned peers.
+func (*pinPoolTransport) pinAwareTransport() {}
+
+func (t *pinPoolTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	link, ok := peerLinkFromContext(req.Context())
+	if !ok {
+		return t.unpinnedTransport().RoundTrip(req)
+	}
+	return t.roundTripPinned(link, req)
+}
+
+func (t *pinPoolTransport) CloseIdleConnections() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.unpinned != nil {
+		t.unpinned.CloseIdleConnections()
+	}
+	for _, entry := range t.pinned {
+		entry.transport.CloseIdleConnections()
+	}
+}
+
+func (t *pinPoolTransport) unpinnedTransport() *http.Transport {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.unpinned == nil {
+		perHost := max(t.maxIdleConnsPerHost, 1)
+		t.unpinned = &http.Transport{
+			IdleConnTimeout:     peerTransportIdleTimeout,
+			MaxIdleConns:        max(perHost*peerTransportMaxEntries, 16),
+			MaxIdleConnsPerHost: perHost,
+			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+				return dialLANContext(ctx, network, address, t.dialer.DialContext, t.allowLoopbackLiteral)
+			},
+		}
+	}
+	return t.unpinned
+}
+
+// transportFor returns a package-owned RoundTripper pinned to link. It acquires
+// the current pool entry per hop rather than holding a stale entry pointer
+// across redirects, so an evicted entry can never be reopened outside pool
+// cleanup.
+func (t *pinPoolTransport) transportFor(link PeerLink) http.RoundTripper {
+	return &pinnedPeerTransport{pool: t, link: link}
+}
+
+// roundTripPinned acquires the current pool entry for link, tracks its active
+// lifetime through resp.Body.Close, and closes idle sockets if the entry was
+// evicted while in use.
+func (t *pinPoolTransport) roundTripPinned(link PeerLink, req *http.Request) (*http.Response, error) {
+	if !peerLinkAllowed(link) {
+		return nil, errDisallowedLANHost
+	}
+	entry := t.acquireEntry(link)
+	resp, err := entry.transport.RoundTrip(req)
+	if err != nil {
+		t.releaseFailed(entry, err)
+		t.releaseEntry(entry)
+		return nil, err
+	}
+	if resp == nil || resp.Body == nil {
+		t.releaseEntry(entry)
+		return resp, nil
+	}
+	resp.Body = &cleanupReadCloser{
+		ReadCloser: resp.Body,
+		onClose: func() {
+			t.releaseEntry(entry)
 		},
-	}}
+	}
+	return resp, nil
+}
+
+// entryFor returns the pooled entry for link, creating it when needed and
+// evicting the least recently used entry beyond the cap.
+func (t *pinPoolTransport) entryFor(link PeerLink) *pinnedTransportEntry {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.entryLocked(link)
+}
+
+func (t *pinPoolTransport) acquireEntry(link PeerLink) *pinnedTransportEntry {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	entry := t.entryLocked(link)
+	entry.active++
+	return entry
+}
+
+func (t *pinPoolTransport) releaseEntry(entry *pinnedTransportEntry) {
+	t.mu.Lock()
+	if entry.active > 0 {
+		entry.active--
+	}
+	shouldClose := entry.evicted && entry.active == 0
+	t.mu.Unlock()
+	if shouldClose {
+		entry.transport.CloseIdleConnections()
+	}
+}
+
+func (t *pinPoolTransport) closeIdleFor(link PeerLink) {
+	key := link.dedupKey()
+	t.mu.Lock()
+	entry := t.pinned[key]
+	t.mu.Unlock()
+	if entry != nil {
+		entry.transport.CloseIdleConnections()
+	}
+}
+
+func (t *pinPoolTransport) entryLocked(link PeerLink) *pinnedTransportEntry {
+	key := link.dedupKey()
+	if entry, ok := t.pinned[key]; ok {
+		t.touchLocked(key)
+		return entry
+	}
+	if t.pinned == nil {
+		t.pinned = make(map[string]*pinnedTransportEntry)
+	}
+	entry := &pinnedTransportEntry{
+		key:       key,
+		link:      link,
+		transport: newPinnedPeerTransport(link, t.dialer, t.maxIdleConnsPerHost),
+	}
+	t.pinned[key] = entry
+	t.order = append(t.order, key)
+	for len(t.order) > peerTransportMaxEntries {
+		t.evictLocked(t.order[0])
+	}
+	return entry
+}
+
+func (t *pinPoolTransport) touchLocked(key string) {
+	for i, candidate := range t.order {
+		if candidate == key {
+			copy(t.order[i:], t.order[i+1:])
+			t.order[len(t.order)-1] = key
+			return
+		}
+	}
+	t.order = append(t.order, key)
+}
+
+func (t *pinPoolTransport) evictLocked(key string) {
+	if entry, ok := t.pinned[key]; ok {
+		delete(t.pinned, key)
+		entry.evicted = true
+		entry.transport.CloseIdleConnections()
+	}
+	for i, candidate := range t.order {
+		if candidate == key {
+			t.order = append(t.order[:i], t.order[i+1:]...)
+			break
+		}
+	}
+}
+
+// releaseFailed drops the entry of a failed dial, so an unreachable peer does
+// not occupy the bounded pool or keep a broken transport cached.
+func (t *pinPoolTransport) releaseFailed(entry *pinnedTransportEntry, err error) {
+	if err == nil || !isPinnedDialFailure(err) {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if current, ok := t.pinned[entry.key]; ok && current == entry {
+		t.evictLocked(entry.key)
+	}
+}
+
+// isPinnedDialFailure reports whether err is a TCP dial failure as opposed to
+// an HTTP or body error on an established connection.
+func isPinnedDialFailure(err error) bool {
+	var opErr *net.OpError
+	return errors.As(err, &opErr) && opErr.Op == "dial"
+}
+
+// pinnedPeerTransport is the RoundTripper bound to one verified PeerLink. It
+// acquires the current pool entry on every hop so eviction between redirect
+// hops never reopens an evicted transport outside pool cleanup.
+type pinnedPeerTransport struct {
+	pool *pinPoolTransport
+	link PeerLink
+}
+
+func (t *pinnedPeerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return t.pool.roundTripPinned(t.link, req)
+}
+
+func (t *pinnedPeerTransport) CloseIdleConnections() {
+	t.pool.closeIdleFor(t.link)
+}
+
+// cleanupReadCloser runs onClose once after the underlying body closes.
+type cleanupReadCloser struct {
+	io.ReadCloser
+	once    sync.Once
+	onClose func()
+}
+
+func (c *cleanupReadCloser) Close() error {
+	err := c.ReadCloser.Close()
+	c.once.Do(c.onClose)
+	return err
+}
+
+// newPinnedPeerTransport builds the package-owned transport for one verified
+// link. Its dialer is shared state: the source address and egress interface of
+// link are applied here for every pinned path. MaxIdleConns caps total idle
+// sockets for this entry across all hostnames and ports.
+func newPinnedPeerTransport(link PeerLink, base *net.Dialer, maxIdleConnsPerHost int) *http.Transport {
+	dialer := peerDialerForLink(base, link)
+	maxIdle := max(maxIdleConnsPerHost, 1)
+	return &http.Transport{
+		IdleConnTimeout:     peerTransportIdleTimeout,
+		MaxIdleConns:        maxIdle,
+		MaxIdleConnsPerHost: maxIdle,
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			return dialPeerLink(ctx, network, address, link, dialer.DialContext)
+		},
+	}
+}
+
+// peerDialerForLink returns the single dialer configuration shared by every
+// pinned path: it binds the local source address and, when an ingress interface
+// is recorded, the egress interface of link. Binding fails closed if the
+// requested interface cannot be bound.
+func peerDialerForLink(base *net.Dialer, link PeerLink) *net.Dialer {
+	dialer := *base
+	if link.LocalAddr.IsValid() {
+		local := link.LocalAddr.Unmap()
+		tcpAddr := &net.TCPAddr{IP: net.IP(local.AsSlice())}
+		if local.Is6() && local.IsLinkLocalUnicast() && link.Interface != "" {
+			tcpAddr.Zone = link.Interface
+		}
+		dialer.LocalAddr = tcpAddr
+	}
+	if link.Interface != "" || link.InterfaceIndex > 0 {
+		bindPeerDialerToInterface(&dialer, link.Interface, link.InterfaceIndex)
+	}
+	return &dialer
+}
+
+// enforcedPeerPool is the package-owned bounded connection pool used whenever
+// a caller supplies an ordinary http.Client. Every request carrying a verified
+// pin is sent through a transport built here, never through the caller's
+// RoundTripper: an arbitrary transport may dial or proxy anywhere regardless
+// of the URL it is handed.
+var enforcedPeerPool = newPinPoolTransport(4, false)
+
+// enforcePeerPinnedClient returns a client that binds the entire exchange
+// (including every redirect hop) to the verified peer pin carried by ctx. Even
+// if a caller CheckRedirect hook replaces req.Context(), the exchange transport
+// still dials the original pin and preserves the caller's deadline and
+// cancellation.
+func enforcePeerPinnedClient(ctx context.Context, client *http.Client) *http.Client {
+	if client == nil {
+		client = remoteLANClient
+	}
+	link, ok := peerLinkFromContext(ctx)
+	if !ok || !link.IsValid() {
+		return client
+	}
+	enforced := *client
+	transport := client.Transport
+	if transport == nil {
+		// A nil Transport uses DefaultTransport in net/http. Only inherit
+		// options from a standard transport when using that default.
+		if tr, ok := http.DefaultTransport.(*http.Transport); ok {
+			transport = tr
+		}
+	}
+	var inner http.RoundTripper
+	switch tr := transport.(type) {
+	case *pinPoolTransport:
+		inner = tr.transportFor(link)
+	case interface{ pinAwareTransport() }:
+		inner = transport
+	case *http.Transport:
+		if tr != nil {
+			// Synchronize with net/http.Transport's lazy HTTP/2 initialization
+			// (nextProtoOnce.Do(onceSetNextProtoDefaults)) before reading
+			// TLSClientConfig, HTTP2, or TLSNextProto. Inspect tr itself
+			// rather than the returned clone so TLSNextProto["h2"] semantics
+			// match net/http.Transport's own initialized state.
+			_ = tr.Clone()
+		}
+		if hasCustomPinnedTransportOptions(tr) {
+			// Preserve caller-supplied safe transport options (TLS config,
+			// protocol/HTTP2 settings, timeouts, keep-alive and limits) on a
+			// package-owned pinned transport that is closed after the exchange,
+			// so a per-request clone never strands idle connections or adopts
+			// arbitrary dialers/proxies.
+			inner = &singleUsePinnedTransport{
+				transport: newPinnedTransportFrom(link, tr),
+			}
+		} else {
+			inner = enforcedPeerPool.transportFor(link)
+		}
+	default:
+		inner = enforcedPeerPool.transportFor(link)
+	}
+	enforced.Transport = &exchangePinnedTransport{
+		inner:     inner,
+		callerCtx: ctx,
+		link:      link,
+	}
+	return &enforced
+}
+
+// hasCustomPinnedTransportOptions reports whether tr sets any safe transport
+// option worth preserving on a single-use package-owned pinned transport.
+func hasCustomPinnedTransportOptions(tr *http.Transport) bool {
+	if tr == nil {
+		return false
+	}
+	return tr.TLSClientConfig != nil ||
+		tr.TLSHandshakeTimeout != 0 ||
+		tr.ResponseHeaderTimeout != 0 ||
+		tr.ExpectContinueTimeout != 0 ||
+		tr.IdleConnTimeout != 0 ||
+		tr.MaxIdleConns != 0 ||
+		tr.MaxIdleConnsPerHost != 0 ||
+		tr.MaxConnsPerHost != 0 ||
+		tr.MaxResponseHeaderBytes != 0 ||
+		tr.DisableKeepAlives ||
+		tr.DisableCompression ||
+		tr.ForceAttemptHTTP2 ||
+		tr.Protocols != nil ||
+		tr.HTTP2 != nil ||
+		tr.TLSNextProto != nil
+}
+
+// transportEnablesHTTP2 reports whether tr enables HTTP/2 according to
+// net/http.Transport's protocol selection rules.
+func transportEnablesHTTP2(tr *http.Transport) bool {
+	if tr == nil {
+		return false
+	}
+	if tr.Protocols != nil {
+		return tr.Protocols.HTTP2()
+	}
+	if tr.TLSNextProto != nil {
+		return tr.TLSNextProto["h2"] != nil
+	}
+	if tr.ForceAttemptHTTP2 {
+		return true
+	}
+	return tr.TLSClientConfig == nil &&
+		tr.DialContext == nil && tr.Dial == nil &&
+		tr.DialTLSContext == nil && tr.DialTLS == nil
+}
+
+// newPinnedTransportFrom builds a package-owned pinned transport that preserves
+// tr's safe TLS, HTTP/2 protocol, timeout, and connection-limit options without
+// adopting caller dialers, proxies, or arbitrary TLSNextProto hooks.
+func newPinnedTransportFrom(link PeerLink, tr *http.Transport) *http.Transport {
+	pinned := newPinnedPeerTransport(link, enforcedPeerPool.dialer, enforcedPeerPool.maxIdleConnsPerHost)
+	pinned.TLSHandshakeTimeout = tr.TLSHandshakeTimeout
+	pinned.ResponseHeaderTimeout = tr.ResponseHeaderTimeout
+	pinned.ExpectContinueTimeout = tr.ExpectContinueTimeout
+	if tr.IdleConnTimeout > 0 {
+		pinned.IdleConnTimeout = tr.IdleConnTimeout
+	}
+	if tr.MaxIdleConns > 0 {
+		pinned.MaxIdleConns = tr.MaxIdleConns
+	}
+	if tr.MaxIdleConnsPerHost > 0 {
+		pinned.MaxIdleConnsPerHost = tr.MaxIdleConnsPerHost
+	}
+	if tr.MaxConnsPerHost > 0 {
+		pinned.MaxConnsPerHost = tr.MaxConnsPerHost
+	}
+	if tr.MaxResponseHeaderBytes > 0 {
+		pinned.MaxResponseHeaderBytes = tr.MaxResponseHeaderBytes
+	}
+	pinned.DisableKeepAlives = tr.DisableKeepAlives
+	pinned.DisableCompression = tr.DisableCompression
+
+	http2Enabled := transportEnablesHTTP2(tr)
+	if tr.Protocols != nil {
+		protocols := *tr.Protocols
+		pinned.Protocols = &protocols
+	} else if http2Enabled {
+		pinned.ForceAttemptHTTP2 = true
+	}
+	if tr.HTTP2 != nil {
+		h2 := *tr.HTTP2
+		pinned.HTTP2 = &h2
+	}
+	if tr.TLSClientConfig != nil {
+		tlsConfig := tr.TLSClientConfig.Clone()
+		if len(tlsConfig.NextProtos) > 0 {
+			http1Enabled := tr.Protocols == nil || tr.Protocols.HTTP1()
+			filtered := make([]string, 0, len(tlsConfig.NextProtos))
+			for _, proto := range tlsConfig.NextProtos {
+				if (proto == "h2" && http2Enabled) || (proto == "http/1.1" && http1Enabled) {
+					filtered = append(filtered, proto)
+				}
+			}
+			tlsConfig.NextProtos = filtered
+		}
+		pinned.TLSClientConfig = tlsConfig
+	}
+	return pinned
+}
+
+// exchangePinnedTransport binds an entire HTTP exchange (including redirects)
+// to link and callerCtx so a caller CheckRedirect hook cannot strip the peer
+// pin or weaken the caller's deadline/cancellation by replacing req.Context().
+type exchangePinnedTransport struct {
+	inner     http.RoundTripper
+	callerCtx context.Context
+	link      PeerLink
+}
+
+func (t *exchangePinnedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	reqCtx := req.Context()
+	if reqCtx == t.callerCtx {
+		return t.inner.RoundTrip(req)
+	}
+	// Derive from callerCtx so caller deadline, cancellation, and verified pin
+	// always hold, while still honoring any cancellation or tighter deadline on
+	// reqCtx (such as http.Client.Timeout).
+	boundCtx, cancel := context.WithCancelCause(t.callerCtx)
+	var deadlineCancel context.CancelFunc
+	if reqDeadline, ok := reqCtx.Deadline(); ok {
+		if callerDeadline, hasCaller := boundCtx.Deadline(); !hasCaller || reqDeadline.Before(callerDeadline) {
+			boundCtx, deadlineCancel = context.WithDeadline(boundCtx, reqDeadline)
+		}
+	}
+	boundCtx = withPeerLink(boundCtx, t.link)
+	stop := context.AfterFunc(reqCtx, func() {
+		cancel(context.Cause(reqCtx))
+	})
+	cleanup := func() {
+		stop()
+		if deadlineCancel != nil {
+			deadlineCancel()
+		}
+		cancel(nil)
+	}
+	resp, err := t.inner.RoundTrip(req.WithContext(boundCtx))
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	if resp == nil || resp.Body == nil {
+		cleanup()
+		return resp, nil
+	}
+	resp.Body = &cleanupReadCloser{
+		ReadCloser: resp.Body,
+		onClose:    cleanup,
+	}
+	return resp, nil
+}
+
+func (t *exchangePinnedTransport) CloseIdleConnections() {
+	if closer, ok := t.inner.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
+// singleUsePinnedTransport closes its package-owned pinned transport's idle
+// connections after each exchange, so carrying a caller's TLS settings does
+// not leak connection pools across requests.
+type singleUsePinnedTransport struct {
+	transport *http.Transport
+}
+
+func (t *singleUsePinnedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.transport.RoundTrip(req)
+	if err != nil {
+		t.transport.CloseIdleConnections()
+		return nil, err
+	}
+	if resp == nil || resp.Body == nil {
+		t.transport.CloseIdleConnections()
+		return resp, nil
+	}
+	resp.Body = &cleanupReadCloser{
+		ReadCloser: resp.Body,
+		onClose: func() {
+			t.transport.CloseIdleConnections()
+		},
+	}
+	return resp, nil
+}
+
+func (t *singleUsePinnedTransport) CloseIdleConnections() {
+	t.transport.CloseIdleConnections()
+}
+
+// dialLANContext applies the UPnP host guard and dials one LAN HTTP target.
+// When the context carries a verified discovery peer, the connection is pinned
+// to that peer's address without resolving the request hostname again.
+func dialLANContext(ctx context.Context, network, address string,
+	dial func(context.Context, string, string) (net.Conn, error), allowLoopbackLiteral bool) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	if link, ok := peerLinkFromContext(ctx); ok {
+		return dialPeerLink(ctx, network, address, link, dial)
+	}
+	localSOAPHost, _ := ctx.Value(localSOAPHostKey{}).(string)
+	ip, parseErr := netip.ParseAddr(host)
+	allowLocal := localSOAPHost == host || (allowLoopbackLiteral && ip.Unmap().IsLoopback())
+	if !dlnaHostAllowed(host, allowLocal) {
+		return nil, errDisallowedLANHost
+	}
+	if parseErr == nil {
+		return dial(ctx, network, address)
+	}
+	ctx, cancel := context.WithTimeout(ctx, lanDialTimeout)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return nil, err
+	}
+	return dialLANIPs(ctx, network, port, ips, dial)
+}
+
+// dialPeerLink dials the pinned peer with the port of the requested address.
+// The guard re-validates the pin, so the Auto-IP exemption never widens to the
+// reserved /24 ranges or the cloud metadata endpoint.
+func dialPeerLink(ctx context.Context, network, address string, link PeerLink,
+	dial func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
+	_, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	if !peerLinkAllowed(link) {
+		return nil, errDisallowedLANHost
+	}
+	return dial(ctx, network, net.JoinHostPort(link.dialHost(), port))
+}
+
+// soapControlTargetAllowed extends the LAN host guard with the verified Auto-IP
+// exemption. An Auto-IP control URL is accepted only while the context carries
+// the matching peer pin with its verified Auto-IP scope; the reserved ranges
+// and metadata endpoint remain rejected by peerLinkAllowed.
+func soapControlTargetAllowed(ctx context.Context, host string, allowLoopback bool) bool {
+	if dlnaHostAllowed(host, allowLoopback) {
+		return true
+	}
+	link, ok := peerLinkFromContext(ctx)
+	if !ok || !link.AutoIPScoped() || !peerLinkAllowed(link) {
+		return false
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Unmap().WithZone("") == link.Addr.Unmap().WithZone("")
+	}
+	return hostnameResolvesOnlyToPeerLink(ctx, host, link)
 }
 
 func dialLANIPs(ctx context.Context, network, port string, ips []netip.Addr,
@@ -324,30 +1284,22 @@ func (c *Client) GetPositionInfo(ctx context.Context, controlURL string) (Positi
 // GetPositionInfoWithService targets a device advertising a specific
 // AVTransport service version.
 func (c *Client) GetPositionInfoWithService(ctx context.Context, controlURL, serviceType string) (PositionInfo, error) {
-	inner, err := c.call(ctx, controlURL, avTransportServiceOrDefault(serviceType), "GetPositionInfo", instanceZero)
+	message, err := c.call(ctx, controlURL, avTransportServiceOrDefault(serviceType), "GetPositionInfo", instanceZero)
 	if err != nil {
 		return PositionInfo{}, err
 	}
-	var result struct {
-		TrackDuration string `xml:"TrackDuration"`
-		RelTime       string `xml:"RelTime"`
-		TrackURI      string `xml:"TrackURI"`
-	}
-	if inner == "" {
+	if message.Inner == "" {
 		return PositionInfo{}, fmt.Errorf("GetPositionInfo response has no position information")
 	}
-	if err := xml.Unmarshal([]byte("<result>"+inner+"</result>"), &result); err != nil {
-		return PositionInfo{}, fmt.Errorf("decode position information: %w", err)
-	}
-	duration, err := parseOptionalUPnPTime(result.TrackDuration)
+	duration, err := parseOptionalUPnPTime(message.childText("TrackDuration"))
 	if err != nil {
 		return PositionInfo{}, fmt.Errorf("invalid TrackDuration: %w", err)
 	}
-	position, err := parseOptionalUPnPTime(result.RelTime)
+	position, err := parseOptionalUPnPTime(message.childText("RelTime"))
 	if err != nil {
 		return PositionInfo{}, fmt.Errorf("invalid RelTime: %w", err)
 	}
-	return PositionInfo{TrackDuration: duration, RelTime: position, TrackURI: result.TrackURI}, nil
+	return PositionInfo{TrackDuration: duration, RelTime: position, TrackURI: message.childText("TrackURI")}, nil
 }
 
 // TransportInfo is the renderer playback state reported by GetTransportInfo.
@@ -366,25 +1318,17 @@ func (c *Client) GetTransportInfo(ctx context.Context, controlURL string) (Trans
 // GetTransportInfoWithService targets a device advertising a specific
 // AVTransport service version.
 func (c *Client) GetTransportInfoWithService(ctx context.Context, controlURL, serviceType string) (TransportInfo, error) {
-	inner, err := c.call(ctx, controlURL, avTransportServiceOrDefault(serviceType), "GetTransportInfo", instanceZero)
+	message, err := c.call(ctx, controlURL, avTransportServiceOrDefault(serviceType), "GetTransportInfo", instanceZero)
 	if err != nil {
 		return TransportInfo{}, err
 	}
-	if inner == "" {
+	if message.Inner == "" {
 		return TransportInfo{}, fmt.Errorf("GetTransportInfo response has no transport information")
 	}
-	var result struct {
-		CurrentTransportState  string `xml:"CurrentTransportState"`
-		CurrentTransportStatus string `xml:"CurrentTransportStatus"`
-		CurrentSpeed           string `xml:"CurrentSpeed"`
-	}
-	if err := xml.Unmarshal([]byte("<result>"+inner+"</result>"), &result); err != nil {
-		return TransportInfo{}, fmt.Errorf("decode transport information: %w", err)
-	}
 	return TransportInfo{
-		CurrentTransportState:  strings.TrimSpace(result.CurrentTransportState),
-		CurrentTransportStatus: strings.TrimSpace(result.CurrentTransportStatus),
-		CurrentSpeed:           strings.TrimSpace(result.CurrentSpeed),
+		CurrentTransportState:  strings.TrimSpace(message.childText("CurrentTransportState")),
+		CurrentTransportStatus: strings.TrimSpace(message.childText("CurrentTransportStatus")),
+		CurrentSpeed:           strings.TrimSpace(message.childText("CurrentSpeed")),
 	}, nil
 }
 
@@ -419,6 +1363,12 @@ func (c *Client) transport(ctx context.Context, endpoint, action, argumentXML st
 	return c.transportService(ctx, endpoint, avTransportType, action, argumentXML)
 }
 
+// childText returns the direct character data of the first direct child element
+// of the SOAP action element with the given local name.
+func (e soapElement) childText(local string) string {
+	return e.Element.childText(local)
+}
+
 func (c *Client) transportService(ctx context.Context, endpoint, serviceType, action, argumentXML string) error {
 	_, err := c.call(ctx, endpoint, avTransportServiceOrDefault(serviceType), action, instanceZero+argumentXML)
 	return err
@@ -433,13 +1383,15 @@ func (c *Client) renderService(ctx context.Context, endpoint, serviceType, actio
 	return err
 }
 
-func (c *Client) call(ctx context.Context, endpoint, service, action, argumentXML string) (string, error) {
+func (c *Client) call(ctx context.Context, endpoint, service, action, argumentXML string) (soapElement, error) {
 	controlURL, err := parseHTTPURL(endpoint)
 	if err != nil {
-		return "", fmt.Errorf("%s control URL: %w", action, err)
+		return soapElement{}, fmt.Errorf("%s control URL: %w", action, err)
 	}
-	if !dlnaHostAllowed(controlURL.Hostname(), true) {
-		return "", fmt.Errorf("%s control URL is not a reachable host", action)
+	// A verified Auto-IP peer is allowed through the URL guard only while the
+	// pin is present; the reserved ranges and metadata endpoint stay blocked.
+	if !soapControlTargetAllowed(ctx, controlURL.Hostname(), true) {
+		return soapElement{}, fmt.Errorf("%s control URL is not a reachable host", action)
 	}
 	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
@@ -451,7 +1403,7 @@ func (c *Client) call(ctx context.Context, endpoint, service, action, argumentXM
 	body := BuildSOAPEnvelope(service, action, argumentXML)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return "", fmt.Errorf("%s: %w", action, err)
+		return soapElement{}, fmt.Errorf("%s: %w", action, err)
 	}
 	req.Header.Set("Content-Type", "text/xml; charset=\"utf-8\"")
 	req.Header.Set("SOAPAction", `"`+service+"#"+action+`"`)
@@ -459,57 +1411,76 @@ func (c *Client) call(ctx context.Context, endpoint, service, action, argumentXM
 	if client == nil {
 		client = remoteLANClient
 	}
-	checked := withDLNARedirectCheck(client, func(target *url.URL) bool {
-		return isHTTPURL(target) && dlnaHostAllowed(target.Hostname(), false)
+	// Every control request carrying a verified discovery peer is sent through
+	// a pin-enforcing transport, including redirects; a caller-supplied ordinary
+	// client cannot resolve the advertised hostname again or use a proxy.
+	client = enforcePeerPinnedClient(ctx, client)
+	checked := withDLNARedirectCheckHost(client, controlURL.Hostname(), func(target *url.URL) bool {
+		if !isHTTPURL(target) {
+			return false
+		}
+		// A verified loopback peer (the receiver hosted on this machine) may
+		// redirect to another port on the same loopback host. Every other
+		// redirect target keeps the strict LAN rule.
+		allowLoopbackRedirect := false
+		if link, ok := peerLinkFromContext(ctx); ok && link.Addr.Unmap().IsLoopback() {
+			allowLoopbackRedirect = true
+		}
+		return soapControlTargetAllowed(ctx, target.Hostname(), allowLoopbackRedirect)
 	})
 	resp, err := checked.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("%s: %w", action, err)
+		return soapElement{}, fmt.Errorf("%s: %w", action, err)
 	}
 	defer resp.Body.Close()
 	response, err := readXMLBody(resp.Body)
 	if err != nil {
-		return "", fmt.Errorf("%s: %w", action, err)
+		return soapElement{}, fmt.Errorf("%s: %w", action, err)
 	}
 	success := resp.StatusCode >= 200 && resp.StatusCode < 300
 	if len(bytes.TrimSpace(response)) == 0 && success {
-		return "", nil
+		return soapElement{}, nil
 	}
 	message, decodeErr := decodeSOAP(response)
 	if decodeErr == nil && message.XMLName.Local == "Fault" {
-		return "", decodeSOAPFault(action, message)
+		return soapElement{}, decodeSOAPFault(action, message)
 	}
 	if !success {
-		return "", fmt.Errorf("%s: HTTP %d", action, resp.StatusCode)
+		return soapElement{}, fmt.Errorf("%s: HTTP %d", action, resp.StatusCode)
 	}
 	if decodeErr != nil {
-		return "", fmt.Errorf("decode %s SOAP response: %w", action, decodeErr)
+		return soapElement{}, fmt.Errorf("decode %s SOAP response: %w", action, decodeErr)
 	}
 	if message.XMLName.Local != action+"Response" {
-		return "", fmt.Errorf("%s: unexpected SOAP response %s", action, message.XMLName.Local)
+		return soapElement{}, fmt.Errorf("%s: unexpected SOAP response %s", action, message.XMLName.Local)
 	}
-	return message.Inner, nil
+	return message, nil
 }
 
+// decodeSOAPFault reads a SOAP Fault from the strict XML tree that decodeSOAP
+// already validated, so Fifth Edition names in the fault payload decode too.
 func decodeSOAPFault(action string, fault soapElement) error {
-	type upnpError struct {
-		Code        int    `xml:"errorCode"`
-		Description string `xml:"errorDescription"`
-	}
-	var data struct {
-		FaultString string     `xml:"faultstring"`
-		Reason      string     `xml:"Reason>Text"`
-		Detail      *upnpError `xml:"detail>UPnPError"`
-		Detail12    *upnpError `xml:"Detail>UPnPError"`
-	}
-	if err := xml.Unmarshal([]byte("<Fault>"+fault.Inner+"</Fault>"), &data); err != nil {
-		return fmt.Errorf("%s: invalid SOAP fault: %w", action, err)
+	if fault.Element == nil {
+		return fmt.Errorf("%s: invalid SOAP fault", action)
 	}
 	result := &SOAPFault{}
-	if detail := cmp.Or(data.Detail, data.Detail12); detail != nil {
-		result.Code, result.Description = detail.Code, detail.Description
+	// SOAP 1.1 spells the detail container "detail"; some devices use "Detail".
+	upnpError := fault.Element.childElement("detail").childElement("UPnPError")
+	if upnpError == nil {
+		upnpError = fault.Element.childElement("Detail").childElement("UPnPError")
 	}
-	result.Description = cmp.Or(result.Description, data.FaultString, data.Reason)
+	if upnpError != nil {
+		if codeText := strings.TrimSpace(upnpError.childText("errorCode")); codeText != "" {
+			code, err := strconv.Atoi(codeText)
+			if err != nil {
+				return fmt.Errorf("%s: invalid SOAP fault: invalid errorCode %q", action, codeText)
+			}
+			result.Code = code
+		}
+		result.Description = upnpError.childText("errorDescription")
+	}
+	reason := fault.Element.childElement("Reason").childText("Text")
+	result.Description = cmp.Or(result.Description, fault.Element.childText("faultstring"), reason)
 	return fmt.Errorf("%s: %w", action, result)
 }
 

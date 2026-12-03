@@ -27,16 +27,17 @@ private final class EmptyInputOptions: KSOptions {
     }
 }
 
+@Suite(.mediaFixture)
 struct CustomIOTests {
     @MainActor @Test(arguments: [0, 4096] as [Int32])
-    func unsuccessfulOpenClosesAndReleasesItsInput(bufferSize: Int32) {
+    func unsuccessfulOpenClosesAndReleasesItsInput(bufferSize: Int32) async throws {
         let options = EmptyInputOptions()
         options.bufferSize = bufferSize
         let item = MEPlayerItem(url: URL(fileURLWithPath: "/empty-custom-input"), options: options)
         defer { item.shutdown() }
         item.prepareToPlay()
-        #expect(options.closed.wait(timeout: .now() + 15) == .success)
-        #expect(options.released.wait(timeout: .now() + 15) == .success)
+        try await eventually("custom input closing") { options.closed.wait(timeout: .now()) == .success }
+        try await eventually("custom input release") { options.released.wait(timeout: .now()) == .success }
         #expect(options.closed.wait(timeout: .now()) == .timedOut)
     }
 }

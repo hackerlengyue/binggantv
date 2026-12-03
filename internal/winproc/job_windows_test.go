@@ -195,3 +195,10 @@ func TestResumeHelperThreadUsesSuspendedChildHandle(t *testing.T) {
 		t.Fatalf("resumed child exit code %d, error %v", exitCode, err)
 	}
 }
+
+func TestWaitInJobHandlesNilGuards(t *testing.T) {
+	released := false
+	if err := WaitInJob(nil, func() { released = true }); err == nil || !released {
+		t.Fatalf("WaitInJob(nil) = %v, released=%t, want error and release", err, released)
+	}
+}

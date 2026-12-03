@@ -4,7 +4,9 @@ package mpvbackend
 
 import (
 	"slices"
+	"sync"
 	"testing"
+	"time"
 	"unsafe"
 
 	"binggantv/internal/player"
@@ -53,12 +55,13 @@ func TestEmptyPlaylistRedirectFailsBeforeLoadTimeout(t *testing.T) {
 	}
 }
 
-// Older libmpv releases (e.g. 0.35.1) emit MPV_END_FILE_REASON_REDIRECT without
-// returning an entry ID from loadfile. An empty redirect must still fail
-// immediately when mpv becomes idle, while leaving active sibling playback intact.
-func TestUntrackedEmptyPlaylistRedirectFailsWhenIdle(t *testing.T) {
-	t.Run("idle after empty redirect fails immediately", func(t *testing.T) {
+// An empty redirect can fail a legacy load immediately when its entry ID was
+// found in the playlist. A redirect with no verified ID leaves stats polling
+// in charge of playback state.
+func TestLegacyEmptyPlaylistRedirectOwnership(t *testing.T) {
+	t.Run("owned redirect fails immediately", func(t *testing.T) {
 		props := map[string][]byte{
+			"playlist/0/id":        cString("1"),
 			"idle-active":          cString("yes"),
 			"playlist-playing-pos": cString("-1"),
 		}
@@ -75,15 +78,14 @@ func TestUntrackedEmptyPlaylistRedirectFailsWhenIdle(t *testing.T) {
 		b.drainEvents()
 		b.pollStats()
 		if snap := b.Snapshot(); snap.State != "failed" || snap.Error != loadFailureMessage {
-			t.Fatalf("untracked empty redirect snapshot = %+v, want immediate %q failure", snap, loadFailureMessage)
+			t.Fatalf("owned empty redirect snapshot = %+v, want immediate %q failure", snap, loadFailureMessage)
 		}
 	})
 
-	t.Run("active sibling stays loading", func(t *testing.T) {
+	t.Run("unverified redirect stays loading", func(t *testing.T) {
 		props := map[string][]byte{
-			"idle-active":          cString("no"),
-			"core-idle":            cString("yes"),
-			"playlist-playing-pos": cString("0"),
+			"idle-active":          cString("yes"),
+			"playlist-playing-pos": cString("-1"),
 		}
 		b, q := wave3LaneIBackend(props, 0)
 		if err := b.Open(player.BackendOpenRequest{URL: "https://example.test/list.m3u", TimeoutSec: 60}); err != nil {
@@ -98,12 +100,13 @@ func TestUntrackedEmptyPlaylistRedirectFailsWhenIdle(t *testing.T) {
 		b.drainEvents()
 		b.pollStats()
 		if snap := b.Snapshot(); snap.State != "loading" || snap.Error != "" {
-			t.Fatalf("untracked empty redirect with active sibling snapshot = %+v, want loading without error", snap)
+			t.Fatalf("unverified empty redirect snapshot = %+v, want loading without error", snap)
 		}
 	})
 
 	t.Run("post-stop empty redirect ignored", func(t *testing.T) {
 		props := map[string][]byte{
+			"playlist/0/id":        cString("1"),
 			"idle-active":          cString("yes"),
 			"playlist-playing-pos": cString("-1"),
 		}
@@ -179,8 +182,9 @@ func TestStaleRedirectDoesNotFailCurrentLoad(t *testing.T) {
 // a failed load: the surviving entry may still start.
 func TestEmptyRedirectWithSurvivingSiblingsDoesNotFailLoad(t *testing.T) {
 	props := map[string][]byte{
-		"idle-active":          cString("yes"),
-		"playlist-playing-pos": cString("-1"),
+		"idle-active":          cString("no"),
+		"core-idle":            cString("yes"),
+		"playlist-playing-pos": cString("0"),
 	}
 	b, q := wave3LaneIBackend(props, 10)
 	if err := b.Open(player.BackendOpenRequest{URL: "https://example.test/stream", TimeoutSec: 60}); err != nil {
@@ -188,6 +192,15 @@ func TestEmptyRedirectWithSurvivingSiblingsDoesNotFailLoad(t *testing.T) {
 	}
 	// The sibling arrived through an earlier redirect of the same load.
 	b.activePlaylistEntries = append(b.activePlaylistEntries, playlistEntryRange{first: 11, count: 2})
+	b.mergePlaylistEntryRangesLocked()
+	b.pollStats()
+	if !b.sawBusy || b.Snapshot().State != "loading" {
+		t.Fatalf("first entry did not reach loading: sawBusy=%t, snapshot=%+v", b.sawBusy, b.Snapshot())
+	}
+	previousStart := time.Now().Add(-2 * time.Minute)
+	b.loadStarted = previousStart
+	props["idle-active"] = cString("yes")
+	props["playlist-playing-pos"] = cString("-1")
 
 	wave3LaneIPushEndFile(q, mpvEventEndFile{
 		reason:                 mpvEndFileReasonRedirect,
@@ -205,6 +218,294 @@ func TestEmptyRedirectWithSurvivingSiblingsDoesNotFailLoad(t *testing.T) {
 	b.pollStats()
 	if snap := b.Snapshot(); snap.State != "loading" || snap.Error != "" {
 		t.Fatalf("surviving sibling snapshot = %+v, want loading without error", snap)
+	}
+	if !b.awaitingPlaylistSibling || !b.loadStarted.After(previousStart) {
+		t.Fatalf("redirect did not restart the sibling startup timer: waiting=%t, start=%v", b.awaitingPlaylistSibling, b.loadStarted)
+	}
+}
+
+// Regression test: an empty redirect queued after drainEvents and during the
+// idle-active property read must never publish a spurious "failed" snapshot to
+// subscribers when another owned playlist sibling survives.
+func TestEmptyRedirectQueuedDuringIdleActiveReadDoesNotPublishFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		loadElapsed time.Duration
+	}{
+		{name: "within load timeout", loadElapsed: time.Second},
+		{name: "past load timeout", loadElapsed: 2 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			props := map[string][]byte{
+				"idle-active":          cString("no"),
+				"core-idle":            cString("yes"),
+				"playlist-playing-pos": cString("0"),
+			}
+			b, q := wave3LaneIBackend(props, 10)
+			b.listeners = make(map[uint64]func(player.BackendSnapshot))
+			b.stopCh = make(chan struct{})
+			b.notifyCh = make(chan struct{}, 1)
+			notifyDone := make(chan struct{})
+			go func() {
+				defer close(notifyDone)
+				b.notifyLoop()
+			}()
+			defer func() {
+				close(b.stopCh)
+				<-notifyDone
+			}()
+
+			var (
+				subMu sync.Mutex
+				subCh = make(chan player.BackendSnapshot, 16)
+				seen  []player.BackendSnapshot
+			)
+			sub := b.OnUpdate(func(snap player.BackendSnapshot) {
+				subMu.Lock()
+				seen = append(seen, snap)
+				subMu.Unlock()
+				select {
+				case subCh <- snap:
+				default:
+				}
+			})
+			defer func() { _ = sub.Close() }()
+
+			if err := b.Open(player.BackendOpenRequest{URL: "https://example.test/stream", TimeoutSec: 60}); err != nil {
+				t.Fatal(err)
+			}
+			// Add a surviving owned sibling alongside entry 10.
+			b.activePlaylistEntries = append(b.activePlaylistEntries, playlistEntryRange{first: 11, count: 1})
+			b.mergePlaylistEntryRangesLocked()
+
+			b.pollStats()
+			if !b.sawBusy || b.Snapshot().State != "loading" {
+				t.Fatalf("initial poll did not reach loading: sawBusy=%t snap=%+v", b.sawBusy, b.Snapshot())
+			}
+
+			// Drain events first so the queue is empty before pollStats begins.
+			b.drainEvents()
+			b.mu.Lock()
+			b.loadStarted = time.Now().Add(-tc.loadElapsed)
+			b.mu.Unlock()
+
+			// Simulate libmpv transitioning to idle-active=yes and queuing an
+			// empty redirect for entry 10 right during the idle-active read.
+			baseGetProp := b.lib.getPropertyString
+			redirectQueued := false
+			b.lib.getPropertyString = func(handle uintptr, name *byte) unsafe.Pointer {
+				if goStringFromC(unsafe.Pointer(name)) == "idle-active" {
+					if !redirectQueued {
+						redirectQueued = true
+						props["idle-active"] = cString("yes")
+						props["playlist-playing-pos"] = cString("-1")
+						wave3LaneIPushEndFile(q, mpvEventEndFile{
+							reason:                 mpvEndFileReasonRedirect,
+							playlistEntryID:        10,
+							playlistInsertID:       0,
+							playlistInsertNumItems: 0,
+						})
+					}
+				}
+				return baseGetProp(handle, name)
+			}
+
+			b.pollStats()
+			if snap := b.Snapshot(); snap.State != "loading" || snap.Error != "" {
+				t.Fatalf("poll snapshot during empty redirect with surviving sibling = %+v, want loading without error", snap)
+			}
+			b.drainEvents()
+			b.pollStats()
+			if snap := b.Snapshot(); snap.State != "loading" || snap.Error != "" {
+				t.Fatalf("post-drain snapshot with surviving sibling = %+v, want loading without error", snap)
+			}
+			if got, want := b.activePlaylistEntries, []playlistEntryRange{{first: 11, count: 1}}; !slices.Equal(got, want) {
+				t.Fatalf("active playlist entries = %v, want %v", got, want)
+			}
+
+			// Wait for notifyLoop to observe the latest snapshot and verify
+			// subscribers never received a spurious failure.
+			select {
+			case <-subCh:
+			case <-time.After(time.Second):
+				t.Fatal("timed out waiting for subscriber notification")
+			}
+			subMu.Lock()
+			defer subMu.Unlock()
+			for _, snap := range seen {
+				if snap.State == "failed" || snap.Error != "" {
+					t.Fatalf("subscriber received spurious failure snapshot: %+v (all=%+v)", snap, seen)
+				}
+			}
+		})
+	}
+}
+
+// Regression test: an empty redirect arriving during the SECOND idle-active
+// read (after the initial failure-reconcile drain) must still be reconciled
+// rather than committing a false timeout failure while an owned sibling remains.
+func TestEmptyRedirectQueuedDuringSecondIdleActiveReadDoesNotPublishFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		queueOnFirst bool
+		loadElapsed  time.Duration
+	}{
+		{name: "empty first drain then redirect on second read", queueOnFirst: false, loadElapsed: 2 * time.Minute},
+		{name: "property event on first read then redirect on second read", queueOnFirst: true, loadElapsed: 2 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			props := map[string][]byte{
+				"idle-active":          cString("no"),
+				"core-idle":            cString("yes"),
+				"playlist-playing-pos": cString("0"),
+			}
+			b, q := wave3LaneIBackend(props, 10)
+			b.listeners = make(map[uint64]func(player.BackendSnapshot))
+			b.stopCh = make(chan struct{})
+			b.notifyCh = make(chan struct{}, 1)
+			notifyDone := make(chan struct{})
+			go func() {
+				defer close(notifyDone)
+				b.notifyLoop()
+			}()
+			defer func() {
+				close(b.stopCh)
+				<-notifyDone
+			}()
+
+			var (
+				subMu sync.Mutex
+				subCh = make(chan player.BackendSnapshot, 16)
+				seen  []player.BackendSnapshot
+			)
+			sub := b.OnUpdate(func(snap player.BackendSnapshot) {
+				subMu.Lock()
+				seen = append(seen, snap)
+				subMu.Unlock()
+				select {
+				case subCh <- snap:
+				default:
+				}
+			})
+			defer func() { _ = sub.Close() }()
+
+			if err := b.Open(player.BackendOpenRequest{URL: "https://example.test/stream", TimeoutSec: 60}); err != nil {
+				t.Fatal(err)
+			}
+			b.activePlaylistEntries = append(b.activePlaylistEntries, playlistEntryRange{first: 11, count: 1})
+			b.mergePlaylistEntryRangesLocked()
+
+			b.pollStats()
+			if !b.sawBusy || b.Snapshot().State != "loading" {
+				t.Fatalf("initial poll did not reach loading: sawBusy=%t snap=%+v", b.sawBusy, b.Snapshot())
+			}
+
+			b.drainEvents()
+			b.mu.Lock()
+			b.loadStarted = time.Now().Add(-tc.loadElapsed)
+			b.mu.Unlock()
+			props["idle-active"] = cString("yes")
+			props["playlist-playing-pos"] = cString("-1")
+
+			baseGetProp := b.lib.getPropertyString
+			idleReads := 0
+			b.lib.getPropertyString = func(handle uintptr, name *byte) unsafe.Pointer {
+				if goStringFromC(unsafe.Pointer(name)) == "idle-active" {
+					idleReads++
+					switch idleReads {
+					case 1:
+						if tc.queueOnFirst {
+							q.push(&mpvEvent{eventID: mpvEventIDPropertyChange, replyUserdata: staticMetadata}, false)
+						}
+					case 2:
+						wave3LaneIPushEndFile(q, mpvEventEndFile{
+							reason:                 mpvEndFileReasonRedirect,
+							playlistEntryID:        10,
+							playlistInsertID:       0,
+							playlistInsertNumItems: 0,
+						})
+					}
+				}
+				return baseGetProp(handle, name)
+			}
+
+			b.pollStats()
+			if idleReads < 2 {
+				t.Fatalf("expected at least 2 idle-active reads, got %d", idleReads)
+			}
+			if snap := b.Snapshot(); snap.State != "loading" || snap.Error != "" {
+				t.Fatalf("snapshot after second-read empty redirect = %+v, want loading without error", snap)
+			}
+			if got, want := b.activePlaylistEntries, []playlistEntryRange{{first: 11, count: 1}}; !slices.Equal(got, want) {
+				t.Fatalf("active playlist entries = %v, want %v", got, want)
+			}
+
+			select {
+			case <-subCh:
+			case <-time.After(time.Second):
+				t.Fatal("timed out waiting for subscriber notification")
+			}
+			subMu.Lock()
+			defer subMu.Unlock()
+			for _, snap := range seen {
+				if snap.State == "failed" || snap.Error != "" {
+					t.Fatalf("subscriber received spurious failure snapshot: %+v (all=%+v)", snap, seen)
+				}
+			}
+		})
+	}
+}
+
+// Regression test: when the event-drain budget is exhausted while an owned
+// playlist sibling still remains, pollStats must defer failure publication to
+// the next poll tick rather than publishing a false failed snapshot.
+func TestPollStatsDefersFailureWhenDrainBudgetExhaustedWithSibling(t *testing.T) {
+	props := map[string][]byte{
+		"idle-active":          cString("no"),
+		"core-idle":            cString("yes"),
+		"playlist-playing-pos": cString("0"),
+	}
+	b, q := wave3LaneIBackend(props, 10)
+	if err := b.Open(player.BackendOpenRequest{URL: "https://example.test/stream", TimeoutSec: 60}); err != nil {
+		t.Fatal(err)
+	}
+	b.activePlaylistEntries = append(b.activePlaylistEntries, playlistEntryRange{first: 11, count: 1})
+	b.mergePlaylistEntryRangesLocked()
+
+	b.pollStats()
+	b.mu.Lock()
+	b.loadStarted = time.Now().Add(-2 * time.Minute)
+	b.mu.Unlock()
+	props["idle-active"] = cString("yes")
+	props["playlist-playing-pos"] = cString("-1")
+
+	// Queue more than 16*64=1024 property-change events ahead of the redirect so
+	// a single pollStats failure-reconcile drain hits its budget before reaching
+	// END_FILE.
+	for range 16*64 + 10 {
+		q.push(&mpvEvent{eventID: mpvEventIDPropertyChange, replyUserdata: staticMetadata}, false)
+	}
+	wave3LaneIPushEndFile(q, mpvEventEndFile{
+		reason:                 mpvEndFileReasonRedirect,
+		playlistEntryID:        10,
+		playlistInsertID:       0,
+		playlistInsertNumItems: 0,
+	})
+
+	b.pollStats()
+	if snap := b.Snapshot(); snap.State == "failed" || snap.Error != "" {
+		t.Fatalf("pollStats published failure despite exhausted drain budget with sibling: %+v", snap)
+	}
+
+	// Next poll tick drains the remaining events and sees the redirect cleanly.
+	for b.drainEvents() {
+	}
+	b.pollStats()
+	if snap := b.Snapshot(); snap.State != "loading" || snap.Error != "" {
+		t.Fatalf("snapshot on next poll tick = %+v, want loading without error", snap)
+	}
+	if got, want := b.activePlaylistEntries, []playlistEntryRange{{first: 11, count: 1}}; !slices.Equal(got, want) {
+		t.Fatalf("active playlist entries = %v, want %v", got, want)
 	}
 }
 

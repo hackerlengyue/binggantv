@@ -19,6 +19,25 @@ type desktopNowPlaying interface {
 
 const desktopWakeLockReason = "binggantv video playback"
 
+// desktopMediaSwitchGuardWindow rejects timeline-specific OS media commands
+// (MediaSeek) that arrive immediately after a live channel switch. MyGo
+// v0.10.0's NowPlaying.OnCommand carries no per-track generation token
+// (Windows SMTC agile delegates call b.post asynchronously, and macOS
+// MPRemoteCommandCenter dispatches via runOnMain), so a Seek triggered for
+// channel A can land in OnCommand right after channel B has been published.
+// Play/Pause/Next/Previous remain responsive across switches while still being
+// gated by loadReqID.
+const desktopMediaSwitchGuardWindow = 250 * time.Millisecond
+
+// desktopMediaStopSettleWindow is the wider native-delivery window that
+// attributes a MediaStop to the load that was still being torn down. A Stop
+// closes the player, so unlike Seek it cannot be verified against the current
+// timeline: a Stop pressed for channel A and held in MyGo's asynchronous
+// native queue can arrive well after channel B is published (and past the
+// short switch guard) with no track token to tell the two apart. Until the new
+// load has settled, such a Stop must not close channel B.
+const desktopMediaStopSettleWindow = time.Second
+
 type desktopPower interface {
 	KeepAwake(string, bool) func()
 	OnSuspend(func()) func()
@@ -52,6 +71,12 @@ type desktopMediaPowerHooks struct {
 	// wakeReason overrides the KeepAwake assertion reason. Production defaults
 	// to ASCII desktopWakeLockReason so Windows `powercfg /requests` stays clean.
 	wakeReason string
+	// now returns the current time for switch-guard evaluation; nil defaults to
+	// time.Now. switchGuardWindow guards cross-switch MediaSeek races across
+	// MyGo's native queue and enables the wider MediaStop settle window; zero
+	// disables the time-based guards in legacy synchronous unit tests.
+	now               func() time.Time
+	switchGuardWindow time.Duration
 }
 
 // Position is published on a seek or when this metadata changes. MyGo advances
@@ -76,12 +101,24 @@ type desktopSplitResume struct {
 }
 
 type desktopMediaPowerState struct {
-	hooks          desktopMediaPowerHooks
-	started        bool
-	unsubscribe    []func()
-	metadata       desktopNowPlayingMetadata
-	published      bool
-	releaseDisplay func()
+	hooks       desktopMediaPowerHooks
+	started     bool
+	unsubscribe []func()
+	metadata    desktopNowPlayingMetadata
+	published   bool
+	// publishedMu guards the cross-thread snapshot of the currently published
+	// playback load so OS media-command callbacks can capture loadReqID without
+	// racing UI-thread player state and reject stale commands after a switch.
+	publishedMu         sync.Mutex
+	publishedActive     bool
+	publishedLoadReqID  uint64
+	publishedSwitchedAt time.Time
+	// publishedClearedAt records when published playback last transitioned to
+	// cleared Now Playing. A load republished shortly after a clear arms the
+	// Stop settle window at the republish, so a native Stop queued for the
+	// session that just closed cannot close the newly reopened one.
+	publishedClearedAt time.Time
+	releaseDisplay     func()
 	// wakeDisplay records whether releaseDisplay holds a display assertion
 	// (screen stays on) or a system-only one (no idle sleep, screen may dim).
 	wakeDisplay  bool
@@ -143,11 +180,13 @@ func defaultDesktopMediaPowerHooks(a *app) desktopMediaPowerHooks {
 		refresh = a.refreshNetworkStatusAsync
 	}
 	return desktopMediaPowerHooks{
-		nowPlaying:     mygo.NowPlaying,
-		power:          mygo.Power,
-		network:        mygo.Network,
-		refreshNetwork: refresh,
-		wakeReason:     desktopWakeLockReason,
+		nowPlaying:        mygo.NowPlaying,
+		power:             mygo.Power,
+		network:           mygo.Network,
+		refreshNetwork:    refresh,
+		wakeReason:        desktopWakeLockReason,
+		now:               time.Now,
+		switchGuardWindow: desktopMediaSwitchGuardWindow,
 		afterFunc: func(delay time.Duration, fn func()) func() {
 			timer := time.AfterFunc(delay, fn)
 			return func() { timer.Stop() }
@@ -180,7 +219,26 @@ func (a *app) initDesktopMediaAndPowerWithHooks(hooks desktopMediaPowerHooks, wh
 			state.started = true
 			state.unsubscribe = []func(){
 				hooks.nowPlaying.OnCommand(func(cmd mygo.MediaCommand, position time.Duration) {
-					state.dispatch(a, winScopePlayer, func() { a.handleDesktopMediaCommand(cmd, position) })
+					receivedAt := state.now()
+					targetReqID, active, switchedAt := state.currentPublishedLoad()
+					if !active {
+						return
+					}
+					switch cmd {
+					case mygo.MediaStop:
+						// A Stop that was queued for the previous load must not
+						// close the channel that replaced it.
+						if state.stopSettling(switchedAt, receivedAt) {
+							return
+						}
+					case mygo.MediaSeek:
+						if state.switchGuardActive(switchedAt, receivedAt) {
+							return
+						}
+					}
+					state.dispatch(a, winScopePlayer, func() {
+						a.handleDesktopMediaCommandForLoad(cmd, position, targetReqID)
+					})
 				}),
 				hooks.power.OnSuspend(func() {
 					state.dispatch(a, winScopePlayer|winScopeSplit, func() { state.suspend(a) })
@@ -220,8 +278,95 @@ func (s *desktopMediaPowerState) dispatch(a *app, scope windowScope, fn func()) 
 	})
 }
 
+func (s *desktopMediaPowerState) now() time.Time {
+	if s != nil && s.hooks.now != nil {
+		return s.hooks.now()
+	}
+	return time.Now()
+}
+
+func (s *desktopMediaPowerState) setPublishedLoad(active bool, loadReqID uint64) {
+	s.publishedMu.Lock()
+	defer s.publishedMu.Unlock()
+	if !active {
+		if s.publishedActive {
+			// Retain when Now Playing was last cleared: a session reopened
+			// shortly afterwards must still reject the closed session's
+			// delayed native Stop. Repeated no-op clears do not refresh it.
+			s.publishedClearedAt = s.now()
+		}
+		s.publishedActive = false
+		s.publishedLoadReqID = 0
+		s.publishedSwitchedAt = time.Time{}
+		return
+	}
+	now := s.now()
+	switch {
+	case s.publishedActive && s.publishedLoadReqID != 0 && s.publishedLoadReqID != loadReqID:
+		s.publishedSwitchedAt = now
+	case !s.publishedActive && !s.publishedClearedAt.IsZero() &&
+		commandSettling(s.publishedClearedAt, now, s.stopSettleWindow()):
+		// Playback was republished shortly after the previous session cleared
+		// Now Playing. Arm the settle window at the republish so a Stop queued
+		// for that session is ignored instead of closing this one.
+		s.publishedSwitchedAt = now
+	}
+	s.publishedActive = true
+	s.publishedLoadReqID = loadReqID
+}
+
+func (s *desktopMediaPowerState) currentPublishedLoad() (uint64, bool, time.Time) {
+	s.publishedMu.Lock()
+	defer s.publishedMu.Unlock()
+	return s.publishedLoadReqID, s.publishedActive, s.publishedSwitchedAt
+}
+
+func (s *desktopMediaPowerState) switchGuardActive(switchedAt, receivedAt time.Time) bool {
+	if s == nil {
+		return false
+	}
+	return commandSettling(switchedAt, receivedAt, s.hooks.switchGuardWindow)
+}
+
+// stopSettleWindow is the native-delivery window applied to MediaStop. A
+// non-positive switch guard disables the guard entirely (legacy synchronous
+// hosts and unit tests), so the settle window follows it rather than arming
+// on its own.
+func (s *desktopMediaPowerState) stopSettleWindow() time.Duration {
+	if s == nil || s.hooks.switchGuardWindow <= 0 {
+		return 0
+	}
+	return desktopMediaStopSettleWindow
+}
+
+func (s *desktopMediaPowerState) stopSettling(switchedAt, receivedAt time.Time) bool {
+	if s == nil {
+		return false
+	}
+	return commandSettling(switchedAt, receivedAt, s.stopSettleWindow())
+}
+
+// commandSettling reports whether receivedAt falls inside the settle window
+// that starts at a channel switch. Wall-clock jumps backwards (receivedAt
+// before switchedAt) do not count as settling, so a Stop is never suppressed
+// indefinitely by a clock correction.
+func commandSettling(switchedAt, receivedAt time.Time, window time.Duration) bool {
+	if window <= 0 || switchedAt.IsZero() {
+		return false
+	}
+	elapsed := receivedAt.Sub(switchedAt)
+	return elapsed >= 0 && elapsed < window
+}
+
 func (a *app) handleDesktopMediaCommand(cmd mygo.MediaCommand, position time.Duration) {
+	a.handleDesktopMediaCommandForLoad(cmd, position, a.player.loadReqID)
+}
+
+func (a *app) handleDesktopMediaCommandForLoad(cmd mygo.MediaCommand, position time.Duration, expectedReqID uint64) {
 	if !a.player.sessionActive || a.player.channel == nil {
+		return
+	}
+	if a.player.loadReqID != expectedReqID {
 		return
 	}
 	// MyGo v0.10 converts the system toggle into MediaPlay or MediaPause
@@ -252,6 +397,9 @@ func (a *app) handleDesktopMediaCommand(cmd mygo.MediaCommand, position time.Dur
 			a.closePlayerSession()
 		}
 	case mygo.MediaSeek:
+		if a.player.loading {
+			return
+		}
 		if dur := a.effectivePlayerDuration(); dur > 0 {
 			a.seekPlayerTo(position, dur)
 		}
@@ -312,10 +460,11 @@ func (a *app) publishDesktopNowPlaying(seeked bool) {
 		info.commands |= mygo.MediaNext | mygo.MediaPrevious
 	}
 	var pos time.Duration
-	if info.duration > 0 {
+	if info.duration > 0 && !a.player.loading {
 		info.commands |= mygo.MediaSeek
 	}
 	if s.published && s.metadata == info && !seeked {
+		s.setPublishedLoad(true, info.loadReqID)
 		return
 	}
 	if info.duration > 0 {
@@ -327,9 +476,11 @@ func (a *app) publishDesktopNowPlaying(seeked bool) {
 		Duration: info.duration, Position: pos, Rate: info.rate,
 		State: info.state, Commands: info.commands,
 	})
+	s.setPublishedLoad(true, info.loadReqID)
 }
 
 func (s *desktopMediaPowerState) clearNowPlaying() {
+	s.setPublishedLoad(false, 0)
 	if s.published {
 		s.published = false
 		s.hooks.nowPlaying.Clear()

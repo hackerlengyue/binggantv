@@ -5,6 +5,7 @@ import Testing
 import VideoToolbox
 @testable import KSPlayer
 
+@Suite(.mediaFixture)
 struct VideoFormatChangeTests {
     @Test func containerFrameRatesMustBePositiveAndAtMost240() throws {
         let context = try #require(avformat_alloc_context())
@@ -152,6 +153,8 @@ extension VideoFormatChangeTests {
         let options = FormatCaptureOptions()
         let view = MetalPlayView(options: options)
         defer { view.invalidate() }
+        // This test changes frame metadata without waiting for a display tick.
+        view.isDisplayLayerReady = { _, _ in true }
         let source = VideoSource()
         view.renderSource = source
         var buffer: CVPixelBuffer?

@@ -11,11 +11,15 @@ import (
 
 func TestPlaylistErrorEndsWithNextLoadedEntry(t *testing.T) {
 	q := &fakeMPVEventQueue{}
+	props := map[string][]byte{
+		"playlist-playing-pos": cString("1"),
+		"core-idle":            cString("yes"),
+		"width":                cString("1280"),
+		"height":               cString("720"),
+	}
 	b := &Backend{
-		handle: 1,
-		lib: wave6TestLib(q, map[string][]byte{
-			"playlist-playing-pos": cString("1"), "width": cString("1280"), "height": cString("720"),
-		}),
+		handle:              1,
+		lib:                 wave6TestLib(q, props),
 		loadFileWithEntryID: func(uintptr, string) (int64, int32) { return 42, 0 },
 	}
 	wave6Open(t, b)
@@ -35,10 +39,11 @@ func TestPlaylistErrorEndsWithNextLoadedEntry(t *testing.T) {
 		q.push(&mpvEvent{eventID: mpvEventIDStartFile, data: unsafe.Pointer(&id)}, false)
 	}
 	loaded := func() { q.push(&mpvEvent{eventID: mpvEventIDFileLoaded}, false) }
-	poll("failed")
+	poll("loading")
 	start(102)
-	poll("failed")
+	poll("loading")
 	loaded()
+	props["core-idle"] = cString("no")
 	poll("playing")
 
 	// A terminal error on a replacement load survives both repeated polls

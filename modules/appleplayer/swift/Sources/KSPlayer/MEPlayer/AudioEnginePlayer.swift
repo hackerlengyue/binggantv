@@ -683,7 +683,7 @@ final class AudioEngineRenderState {
         os_unfair_lock_unlock(renderLock)
         if let (render, readOffset) = sample, let currentPreparePosition = render.timestamp(afterReading: readOffset) {
             if currentPreparePosition > 0 {
-                var time = render.timebase.cmtime(for: currentPreparePosition)
+                var time = render.presentationTime(for: currentPreparePosition)
                 if latency != 0 {
                     /// AVSampleBufferAudioRenderer不需要处理outputLatency。其他音频输出的都要处理。
                     /// 没有蓝牙的话，outputLatency为0.015，有蓝牙耳机的话为0.176

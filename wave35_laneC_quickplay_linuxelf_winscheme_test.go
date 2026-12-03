@@ -26,6 +26,21 @@ func TestWave35LaneCQuickPlayPlaylistProxy(t *testing.T) {
 					a.quickPlaySOCKS5Proxy = "proxy.test:1080"
 				}
 				a.submitQuickPlayNetwork()
+				// An .m3u/.txt path is ambiguous (an .m3u can be a playable HLS
+				// playlist), so submission starts a classification probe instead
+				// of deciding synchronously. The import assertions below only need
+				// the playlist verdict, so stop the in-flight request and install
+				// the result it would deliver, carrying the explicit route.
+				if probe := a.quickLinkProbeSnapshot(); !probe.checking || probe.url != a.quickPlayURL {
+					t.Fatalf("submission did not start a classification probe: %v", a.quickPlayError)
+				}
+				a.nextQuickProbeSeq()
+				a.setQuickLinkProbe(modalLinkProbe{
+					kind:        source.SniffOutcomePlaylist,
+					url:         a.quickPlayURL,
+					httpProxy:   a.quickPlayHTTPProxy,
+					socks5Proxy: a.quickPlaySOCKS5Proxy,
+				})
 				probe := a.quickLinkProbeSnapshot()
 				if probe.kind != source.SniffOutcomePlaylist || probe.url != a.quickPlayURL {
 					t.Fatalf("missing playlist verdict after submission: %v", a.quickPlayError)

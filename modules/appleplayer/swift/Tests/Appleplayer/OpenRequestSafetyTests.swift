@@ -3,6 +3,7 @@ import Testing
 @testable import Appleplayer
 
 @MainActor
+@Suite(.mediaFixture)
 struct OpenRequestSafetyTests {
     @Test func invalidMediaURLsFailWithoutEchoingInputOrReplacingPlayback() throws {
         let view = ApplePlayerView(frame: .zero)

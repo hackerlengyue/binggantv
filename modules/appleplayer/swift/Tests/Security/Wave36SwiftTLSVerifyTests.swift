@@ -4,6 +4,7 @@ import Libavutil
 import Testing
 @testable import KSPlayer
 
+@Suite(.mediaFixture)
 struct Wave36SwiftTLSVerifyTests {
     @Test func tlsOptionsPreserveCallerOverrides() throws {
         let url = try #require(URL(string: "https://localhost/movie.mp4"))

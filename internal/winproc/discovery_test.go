@@ -3,6 +3,7 @@ package winproc
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -204,5 +205,53 @@ func TestDiscoveryNormalizesQuotedPathsAndVersionedOverrides(t *testing.T) {
 	t.Setenv("PATH", quoted(cwd))
 	if got := resolveEXEOverride(quoted("ffmpeg-7.1")); got != "" {
 		t.Fatalf("quoted working directory resolved to %q", got)
+	}
+}
+
+func TestIsEXEFileRejectsWindowsDOSDevicesAndDirectories(t *testing.T) {
+	dir := t.TempDir()
+	reserved := []string{
+		"NUL.exe", "nul.EXE", "NUL .exe", "NUL.extra.exe",
+		"CON.exe", "AUX.exe", "PRN.exe", "CONIN$.exe", "CONOUT$.exe",
+		"COM0.exe", "COM1.exe", "COM9.exe", "com1.foo.exe",
+		"COM¹.exe", "COM².exe", "COM³.exe", "com².foo.exe",
+		"LPT0.exe", "LPT1.exe", "LPT9.exe", "lpt9.bar.exe",
+		"LPT¹.exe", "LPT².exe", "LPT³.exe", "LPT³.foo.exe",
+	}
+	for _, name := range reserved {
+		// The pure classifier is checked on every platform.
+		if !isReservedWindowsDeviceName(name) {
+			t.Errorf("isReservedWindowsDeviceName(%q) = false, want true", name)
+		}
+		if runtime.GOOS == "windows" {
+			// Creating a fixture with a DOS device name would target the device
+			// itself instead of a regular file, so only the classifier runs here.
+			continue
+		}
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, nil, 0o644); err != nil {
+			t.Fatalf("write fixture %q: %v", name, err)
+		}
+		if isEXEFile(path) {
+			t.Errorf("isEXEFile(%q) = true, want false for reserved DOS device name", path)
+		}
+		if got := resolveEXEOverride(path); got != "" {
+			t.Errorf("resolveEXEOverride(%q) = %q, want empty", path, got)
+		}
+	}
+	t.Setenv("PATH", dir)
+	for _, name := range []string{"NUL.exe", "CON.exe", "COM1.exe", "LPT1.exe", "COM².exe"} {
+		if got, err := LookPathEXE(name); err == nil || got != "" {
+			t.Errorf("LookPathEXE(%q) = (%q, %v), want error", name, got, err)
+		}
+	}
+
+	// A directory ending in .exe must be rejected.
+	dirEXE := filepath.Join(dir, "ffmpeg.exe")
+	if err := os.Mkdir(dirEXE, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if isEXEFile(dirEXE) {
+		t.Fatalf("isEXEFile(%q) accepted a directory", dirEXE)
 	}
 }

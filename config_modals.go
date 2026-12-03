@@ -1093,6 +1093,204 @@ func (a *app) resetConfigFormTransientState() {
 	a.clearEditConfigOrigin()
 	a.clearEditConfigSaving()
 	a.clearModalWrites(modalWriteEditConfig)
+	addConfigDeepLinkBaselines.Delete(a)
+	editConfigFormBaselines.Delete(a)
+}
+
+type addConfigFormDraftSnapshot struct {
+	tab                int
+	title              string
+	url                string
+	pasteText          string
+	username           string
+	password           string
+	mac                string
+	epgURL             string
+	ua                 string
+	referer            string
+	headers            string
+	proxyChoice        string
+	autoRefresh        bool
+	refreshMins        float64
+	noPreview          bool
+	autoRefreshPreview bool
+	hideDelay          bool
+	hideBuiltinLogo    bool
+	hideGroup          bool
+	fetchWithHeaders   bool
+	mergeSelectedIDs   string
+}
+
+type addConfigDeepLinkBaseline struct {
+	gen  uint64
+	snap addConfigFormDraftSnapshot
+}
+
+var addConfigDeepLinkBaselines sync.Map // *app -> addConfigDeepLinkBaseline
+
+func (a *app) currentAddConfigDraftSnapshot() addConfigFormDraftSnapshot {
+	return addConfigFormDraftSnapshot{
+		tab:                a.addTabIndex,
+		title:              strings.TrimSpace(a.formTitle),
+		url:                strings.TrimSpace(a.formURL),
+		pasteText:          strings.TrimSpace(a.formPasteText),
+		username:           strings.TrimSpace(a.formUsername),
+		password:           strings.TrimSpace(a.formPassword),
+		mac:                strings.TrimSpace(a.formMAC),
+		epgURL:             strings.TrimSpace(a.formEPGURL),
+		ua:                 strings.TrimSpace(a.formUA),
+		referer:            strings.TrimSpace(a.formReferer),
+		headers:            strings.TrimSpace(a.formHeaders),
+		proxyChoice:        strings.TrimSpace(a.formProxyChoice),
+		autoRefresh:        a.formAutoRefresh,
+		refreshMins:        a.formRefreshMins,
+		noPreview:          a.formNoPreview,
+		autoRefreshPreview: a.formAutoRefreshPreview,
+		hideDelay:          a.formHideDelay,
+		hideBuiltinLogo:    a.formHideBuiltinLogo,
+		hideGroup:          a.formHideGroup,
+		fetchWithHeaders:   a.formFetchWithHeaders,
+		mergeSelectedIDs:   strings.Join(a.mergeSelectedIDs, "\x00"),
+	}
+}
+
+func (a *app) recordAddConfigDeepLinkBaseline() {
+	if a == nil || !a.addModalOpen {
+		return
+	}
+	addConfigDeepLinkBaselines.Store(a, addConfigDeepLinkBaseline{
+		gen:  a.addModalGen,
+		snap: a.currentAddConfigDraftSnapshot(),
+	})
+}
+
+// editConfigFormDraftSnapshot captures every editable field of the Edit Config
+// form, so an incoming deep link can tell an untouched form from one the user has
+// already edited (including the boolean 更新与显示 switches).
+type editConfigFormDraftSnapshot struct {
+	cfgID              string
+	title              string
+	url                string
+	ua                 string
+	referer            string
+	headers            string
+	username           string
+	password           string
+	epgURL             string
+	proxyID            string
+	refreshMins        float64
+	autoRefresh        bool
+	autoRefreshPreview bool
+	noPreview          bool
+	hideDelay          bool
+	hideBuiltinLogo    bool
+	hideGroup          bool
+	fetchWithHeaders   bool
+	mergeSelectedIDs   string
+}
+
+type editConfigFormBaseline struct {
+	gen  uint64
+	snap editConfigFormDraftSnapshot
+}
+
+var editConfigFormBaselines sync.Map // *app -> editConfigFormBaseline
+
+func (a *app) currentEditConfigDraftSnapshot() editConfigFormDraftSnapshot {
+	return editConfigFormDraftSnapshot{
+		cfgID:              strings.TrimSpace(a.editCfgID),
+		title:              strings.TrimSpace(a.editCfgTitle),
+		url:                strings.TrimSpace(a.editCfgURL),
+		ua:                 strings.TrimSpace(a.editCfgUA),
+		referer:            strings.TrimSpace(a.editCfgReferer),
+		headers:            strings.TrimSpace(a.editCfgHeaders),
+		username:           strings.TrimSpace(a.editCfgUsername),
+		password:           strings.TrimSpace(a.editCfgPassword),
+		epgURL:             strings.TrimSpace(a.editCfgEPGURL),
+		proxyID:            strings.TrimSpace(a.editCfgProxyID),
+		refreshMins:        a.editCfgRefreshMins,
+		autoRefresh:        a.editCfgAutoRefresh,
+		autoRefreshPreview: a.editCfgAutoRefreshPreview,
+		noPreview:          a.editCfgNoPreview,
+		hideDelay:          a.editCfgHideDelay,
+		hideBuiltinLogo:    a.editCfgHideBuiltinLogo,
+		hideGroup:          a.editCfgHideGroup,
+		fetchWithHeaders:   a.editCfgFetchWithHeaders,
+		mergeSelectedIDs:   strings.Join(a.editCfgMergeSelectedIDs, "\x00"),
+	}
+}
+
+// recordEditConfigBaseline snapshots the freshly loaded Edit Config form so
+// hasUnsavedEditConfigDraft can detect real user edits.
+func (a *app) recordEditConfigBaseline() {
+	if a == nil || !a.editCfgModalOpen {
+		return
+	}
+	editConfigFormBaselines.Store(a, editConfigFormBaseline{
+		gen:  a.addModalGen,
+		snap: a.currentEditConfigDraftSnapshot(),
+	})
+}
+
+// hasUnsavedEditConfigDraft reports whether the open Edit Config modal holds
+// user edits that an incoming deep link must not discard. An untouched form (and
+// a save in flight, which retire-modal-state already handles) returns false.
+func (a *app) hasUnsavedEditConfigDraft() bool {
+	if a == nil || !a.editCfgModalOpen {
+		return false
+	}
+	cur := a.currentEditConfigDraftSnapshot()
+	if v, ok := editConfigFormBaselines.Load(a); ok {
+		base := v.(editConfigFormBaseline)
+		if base.gen == a.addModalGen {
+			return cur != base.snap
+		}
+	}
+	return false
+}
+
+// hasUnsavedAddConfigDraft reports whether the open Add Config modal holds an
+// in-flight submit or user-entered draft fields that an incoming subscription
+// deep link must not silently clobber. An untouched deep-link prefill returns
+// false so a subsequent deep link can still replace it.
+func (a *app) hasUnsavedAddConfigDraft() bool {
+	if a == nil || !a.addModalOpen {
+		return false
+	}
+	if a.addModalBusy {
+		return true
+	}
+	cur := a.currentAddConfigDraftSnapshot()
+	if v, ok := addConfigDeepLinkBaselines.Load(a); ok {
+		base := v.(addConfigDeepLinkBaseline)
+		if base.gen == a.addModalGen {
+			return cur != base.snap
+		}
+	}
+	return cur.title != "" ||
+		cur.url != "" ||
+		cur.pasteText != "" ||
+		cur.username != "" ||
+		cur.password != "" ||
+		cur.mac != "" ||
+		cur.epgURL != "" ||
+		cur.ua != "" ||
+		cur.referer != "" ||
+		cur.headers != "" ||
+		cur.proxyChoice != "" ||
+		cur.mergeSelectedIDs != "" ||
+		// The 更新与显示 switches are part of the saved config. A deep link that
+		// only carries a URL would otherwise reset a manual toggle (auto refresh,
+		// refresh interval, preview/delay/builtin-logo/group visibility) without
+		// the user editing any text field.
+		!cur.autoRefresh ||
+		cur.refreshMins != model.DefaultRefreshIntervalMinutes ||
+		cur.noPreview != (cur.tab == 5) ||
+		cur.autoRefreshPreview ||
+		cur.hideDelay ||
+		cur.hideBuiltinLogo ||
+		cur.hideGroup ||
+		cur.fetchWithHeaders
 }
 
 // focusExistingConfigForm preserves an open form when another window hands off a URL.
@@ -1287,6 +1485,7 @@ func (a *app) openEditConfigModal(cfg *model.Config) {
 	a.editCfgModalOpen = true
 	a.editCfgID = cfg.ID
 	a.loadEditConfigFields(cfg)
+	a.recordEditConfigBaseline()
 	a.addModalOpen = false
 	a.editCfgError = ""
 	if a.hasConfigFormWindow() {
@@ -1408,8 +1607,40 @@ func (a *app) closeAddChannelModal() {
 	a.clearModalWrites(modalWriteAddChannel)
 }
 
+// lanPendingReleases stores the per-upload reservation release callback returned by
+// source.StartLANUploadServerWithRelease, keyed by its unique PreparedConfigSave pointer.
+// LoadAndDelete guarantees each reservation is released at most once on confirm, discard,
+// stale-session cleanup, or server shutdown without modifying main.go's struct layout.
+var lanPendingReleases sync.Map // *store.PreparedConfigSave -> func()
+
+func registerLANPendingRelease(prepared *store.PreparedConfigSave, release func()) {
+	if prepared == nil || release == nil {
+		return
+	}
+	lanPendingReleases.Store(prepared, release)
+}
+
+func releaseLANPendingPrepared(prepared *store.PreparedConfigSave) {
+	if prepared == nil {
+		return
+	}
+	if v, ok := lanPendingReleases.LoadAndDelete(prepared); ok {
+		if fn, ok := v.(func()); ok && fn != nil {
+			fn()
+		}
+	}
+}
+
+func (a *app) clearLANPendingQueue() {
+	for _, item := range a.lanPendingQueue {
+		releaseLANPendingPrepared(item.prepared)
+	}
+	a.lanPendingQueue = nil
+}
+
 func (a *app) syncLANPendingHead() {
 	for len(a.lanPendingQueue) > 0 && a.lanPendingQueue[0].session != a.lanSessionID {
+		releaseLANPendingPrepared(a.lanPendingQueue[0].prepared)
 		a.lanPendingQueue = a.lanPendingQueue[1:]
 	}
 	if len(a.lanPendingQueue) == 0 {
@@ -1437,10 +1668,10 @@ func (a *app) openLANUploadModal() {
 	}
 	a.lanSessionID++
 	mySession := a.lanSessionID
-	a.lanPendingQueue = nil
+	a.clearLANPendingQueue()
 	a.syncLANPendingHead()
 
-	srv, err := source.StartLANUploadServer("", func(title string, raw []byte) error {
+	srv, err := source.StartLANUploadServerWithRelease("", func(title string, raw []byte, release func()) error {
 		cfg, parseErr := source.ImportLocalBytes(title, raw)
 		if parseErr != nil {
 			return parseErr
@@ -1464,6 +1695,7 @@ func (a *app) openLANUploadModal() {
 				checkErr = errors.New(i18n.T(lang, "待确认队列已满，请先在桌面端确认或忽略后再上传"))
 				return
 			}
+			registerLANPendingRelease(prepared, release)
 			a.lanPendingQueue = append(a.lanPendingQueue, lanPendingUpload{
 				session:  mySession,
 				title:    prepared.Config.DisplayTitle(),
@@ -1505,16 +1737,41 @@ func (a *app) confirmPendingLANUpload() {
 	a.lanConfirmGen++
 	myConfirmGen := a.lanConfirmGen
 	prepared := a.lanPendingPrepared
+	// A restore's commit→reload gap (storeRestorePending) leaves storeRestoreMu
+	// available, so an unguarded confirm here would write the stale pre-restore
+	// catalog over the restored rows. Keep the queue item and its reservation
+	// attached so the user can confirm again once the restore has reloaded.
+	if a.storeRestorePending.Load() {
+		a.lanError = tr("正在导入...")
+		a.noticeChannelStoreWriteRefusal(errStoreRestorePending)
+		return
+	}
 	a.lanConfirmBusy = true
 	a.lanError = ""
+	epoch := a.storeEpoch.Load()
+	refuseRestore := func() {
+		if a.lanSessionID != mySession || a.lanConfirmGen != myConfirmGen {
+			return
+		}
+		a.lanConfirmBusy = false
+		a.syncLANPendingHead()
+		a.lanError = tr("正在导入...")
+		a.noticeChannelStoreWriteRefusal(errStoreRestorePending)
+	}
 	onOK := func(saved *model.Config) {
 		if a.lanSessionID != mySession || a.lanConfirmGen != myConfirmGen {
+			releaseLANPendingPrepared(prepared)
+			return
+		}
+		if a.storeEpoch.Load() != epoch {
+			refuseRestore()
 			return
 		}
 		a.lanConfirmBusy = false
 		if len(a.lanPendingQueue) > 0 && a.lanPendingQueue[0].prepared == prepared {
 			a.lanPendingQueue = a.lanPendingQueue[1:]
 		}
+		releaseLANPendingPrepared(prepared)
 		a.syncLANPendingHead()
 		status := fmt.Sprintf(tr("已确认并导入「%s」（%d 个频道）"), saved.DisplayTitle(), saved.ChannelCount)
 		if len(a.lanPendingQueue) > 0 {
@@ -1528,6 +1785,10 @@ func (a *app) confirmPendingLANUpload() {
 		if a.lanSessionID != mySession || a.lanConfirmGen != myConfirmGen {
 			return
 		}
+		if errors.Is(saveErr, errStoreRestorePending) {
+			refuseRestore()
+			return
+		}
 		a.lanConfirmBusy = false
 		a.syncLANPendingHead()
 		a.lanError = tr("导入保存失败：") + saveErr.Error()
@@ -1537,13 +1798,28 @@ func (a *app) confirmPendingLANUpload() {
 		if a.store != nil {
 			finish, err := a.beginUIStoreBarrier("")
 			if err != nil {
-				onErr(err)
+				if a.storeRestorePending.Load() {
+					refuseRestore()
+				} else {
+					onErr(err)
+				}
 				return
 			}
 			defer finish()
+			// Re-read the flag under the restore read lock: a restore that
+			// committed just before admission is visible here.
+			if a.storeRestorePending.Load() || a.storeEpoch.Load() != epoch {
+				refuseRestore()
+				return
+			}
 			prepared.AutoAssignSeq = true
 			prepared.Config.Selected = false
+			prepared.Config.ProxyID = a.resolveNamedProxyChoice(prepared.Config.ProxyID)
 			if err := a.store.SavePreparedConfigWithDeps(prepared, nil); err != nil {
+				if errors.Is(err, errStoreRestorePending) {
+					refuseRestore()
+					return
+				}
 				onErr(err)
 				return
 			}
@@ -1554,7 +1830,67 @@ func (a *app) confirmPendingLANUpload() {
 		onOK(prepared.Config)
 		return
 	}
-	a.commitPreparedNewConfigAsync(prepared, onOK, onErr)
+	if a.store == nil {
+		if a.findConfigByID(prepared.Config.ID) == nil {
+			prepared.Config.Seq = a.nextConfigSeq()
+		}
+		a.applyCommittedNewConfig(prepared.Config, false)
+		onOK(prepared.Config)
+		return
+	}
+	prepared.AutoAssignSeq = true
+	prepared.Config.Selected = false
+	prepared.Config.ProxyID = a.resolveNamedProxyChoice(prepared.Config.ProxyID)
+	st := a.store
+	beforeWrite := a.testBeforeStoreWrite
+	if !a.beginStoreWrite() {
+		onErr(errors.New(tr("应用正在退出")))
+		return
+	}
+	go func() {
+		var saveErr error
+		var restoreRefused bool
+		func() {
+			defer a.endStoreWrite()
+			a.storeRestoreMu.RLock()
+			defer a.storeRestoreMu.RUnlock()
+			// The restore sets storeRestorePending before taking the write lock
+			// and bumps the epoch under it, so this under-lock check either sees
+			// the gap or excludes the commit entirely.
+			if a.storeEpoch.Load() != epoch {
+				restoreRefused = true
+				return
+			}
+			// The hook runs under the read lock, like the SQLite write it stands
+			// in for: a restore still in its gap has published the pending flag
+			// before waiting for the write lock, while a committed restore is
+			// already visible as the epoch mismatch above.
+			if beforeWrite != nil {
+				beforeWrite()
+			}
+			if a.storeRestorePending.Load() {
+				restoreRefused = true
+				return
+			}
+			saveErr = st.SavePreparedConfigWithDeps(prepared, nil)
+		}()
+		a.dispatchTo(winScopeSettings|winScopeMain, func() {
+			if a.lanSessionID != mySession || a.lanConfirmGen != myConfirmGen {
+				return
+			}
+			if restoreRefused || errors.Is(saveErr, errStoreRestorePending) ||
+				a.storeEpoch.Load() != epoch || a.storeRestorePending.Load() {
+				refuseRestore()
+				return
+			}
+			if saveErr != nil {
+				onErr(saveErr)
+				return
+			}
+			a.applyCommittedNewConfig(prepared.Config, false)
+			onOK(prepared.Config)
+		})
+	}()
 }
 
 func (a *app) discardPendingLANUpload() {
@@ -1563,7 +1899,9 @@ func (a *app) discardPendingLANUpload() {
 		return
 	}
 	if len(a.lanPendingQueue) > 0 {
+		item := a.lanPendingQueue[0]
 		a.lanPendingQueue = a.lanPendingQueue[1:]
+		releaseLANPendingPrepared(item.prepared)
 	}
 	a.syncLANPendingHead()
 	a.lanError = ""
@@ -1580,15 +1918,15 @@ func (a *app) stopLANUploadServer() {
 	a.lanConfirmGen++
 	a.lanModalOpen = false
 	a.lanConfirmBusy = false
-	a.lanPendingQueue = nil
+	a.clearLANPendingQueue()
 	a.syncLANPendingHead()
 	srv := a.lanServer
 	a.lanServer = nil
 	a.lanURL = ""
 	if srv != nil {
-		go func() {
-			_ = srv.Close()
-		}()
+		// Close off the UI thread, but track it on shutdownTaskWG so app.shutdown()
+		// joins the close even when Main window teardown detached a.lanServer first.
+		a.trackLANUploadServerClose(srv)
 	}
 }
 
@@ -2004,6 +2342,18 @@ func (a *app) editChannelModalWriteInFlight() bool {
 	return a.modalWriteInFlight(modalWriteEditChannel, a.editChannelModalGen())
 }
 
+// modalStoreRestoreRefusal publishes an explicit worker refusal caused by a
+// backup restore. The draft form stays open with the standard message and the
+// shared refusal notice is queued; the worker carries this flag because a
+// failed import clears storeRestorePending without advancing the epoch, so the
+// callback cannot infer a refusal from the epoch alone.
+func (a *app) modalStoreRestoreRefusal(lang string, formErr *string, formCurrent bool) {
+	if formCurrent && formErr != nil {
+		*formErr = i18n.T(lang, "正在导入...")
+	}
+	a.noticeChannelStoreWriteRefusal(errStoreRestorePending)
+}
+
 // saveFavoriteCheckedAsync captures the favorite edit on the UI
 // thread and persists with the store's checked merge off the UI thread (BUG-025).
 func (a *app) saveFavoriteCheckedAsync(origKey string, expected, updated model.Favorite, editGen uint64) {
@@ -2026,6 +2376,7 @@ func (a *app) saveFavoriteCheckedAsync(origKey string, expected, updated model.F
 	}
 	go func() {
 		var err error
+		var restoreRefused bool
 		func() {
 			defer a.endStoreWrite()
 			a.storeRestoreMu.RLock()
@@ -2036,6 +2387,10 @@ func (a *app) saveFavoriteCheckedAsync(origKey string, expected, updated model.F
 			if beforeWrite != nil {
 				beforeWrite()
 			}
+			if a.storeRestorePending.Load() {
+				restoreRefused = true
+				return
+			}
 			_, err = st.MergeOrUpdateFavoriteChecked(origKey, expected, updated, destExpected)
 			if err == nil {
 				preserveRenamedChannelCalibration(st, "", expected.Channel, updated.Channel)
@@ -2043,15 +2398,19 @@ func (a *app) saveFavoriteCheckedAsync(origKey string, expected, updated model.F
 		}()
 		a.dispatchTo(winScopeAll, func() {
 			a.endModalWrite(modalWriteEditChannel, editGen)
-			if a.storeEpoch.Load() != epoch {
+			formCurrent := a.editChModalOpen && a.editChOrigKey == origKey &&
+				a.editChannelModalGen() == editGen
+			if restoreRefused {
+				a.modalStoreRestoreRefusal(lang, &a.editChError, formCurrent)
+				return
+			}
+			if a.storeEpoch.Load() != epoch || a.storeRestorePending.Load() {
 				return
 			}
 			if err == nil {
 				a.preserveRenamedChannelASR("", expected.Channel, updated.Channel)
 				a.preserveRenamedChannelAudioTrack("", expected.Channel, updated.Channel)
 			}
-			formCurrent := a.editChModalOpen && a.editChOrigKey == origKey &&
-				a.editChannelModalGen() == editGen
 			if !formCurrent {
 				// A late favorite edit still lands in the list, but must never touch a form the
 				// user already reopened for another row.
@@ -3304,7 +3663,7 @@ func (a *app) submitMergeConfigAsync() {
 			buildErr = func() error {
 				a.storeRestoreMu.RLock()
 				defer a.storeRestoreMu.RUnlock()
-				if a.storeEpoch.Load() != epoch {
+				if a.storeEpoch.Load() != epoch || a.storeRestorePending.Load() {
 					return store.ErrConfigConflict
 				}
 				for i, s := range srcSnaps {
@@ -4280,7 +4639,7 @@ func (a *app) saveEditedMergeConfig(cur, meta *model.Config, andRefresh bool) {
 		defer a.endStoreWrite()
 		a.storeRestoreMu.RLock()
 		defer a.storeRestoreMu.RUnlock()
-		if a.storeEpoch.Load() != epoch {
+		if a.storeEpoch.Load() != epoch || a.storeRestorePending.Load() {
 			return store.ErrConfigConflict
 		}
 		var expectedDeps map[string]store.ExpectedDepState
@@ -4603,6 +4962,7 @@ func (a *app) saveEditedStalkerConnectionAsync(cur, meta *model.Config, andRefre
 	go func() {
 		var written *model.Config
 		var err error
+		var restoreRefused bool
 		func() {
 			defer a.endStoreWrite()
 			a.storeRestoreMu.RLock()
@@ -4613,14 +4973,22 @@ func (a *app) saveEditedStalkerConnectionAsync(cur, meta *model.Config, andRefre
 			if beforeWrite != nil {
 				beforeWrite()
 			}
+			if a.storeRestorePending.Load() {
+				restoreRefused = true
+				return
+			}
 			written, err = runStalkerConnectionWrite(st, lang, edit)
 		}()
 		a.dispatchTo(winScopeAll, func() {
 			a.endModalWrite(modalWriteEditConfig, formGen)
-			if a.storeEpoch.Load() != epoch {
+			formCurrent := a.editCfgModalOpen && a.editCfgID == id && a.addModalGen == formGen
+			if restoreRefused {
+				a.modalStoreRestoreRefusal(lang, &a.editCfgError, formCurrent)
 				return
 			}
-			formCurrent := a.editCfgModalOpen && a.editCfgID == id && a.addModalGen == formGen
+			if a.storeEpoch.Load() != epoch || a.storeRestorePending.Load() {
+				return
+			}
 			if err != nil {
 				if !formCurrent {
 					return
@@ -4711,11 +5079,19 @@ func renderChannelModalFooter(c *ui.Context, actions func()) {
 }
 
 func channelFormInput(c *ui.Context, value *string, placeholder string, invalid bool, formErr *string, submit func()) ui.Element {
-	return clearOnChange(lobeInput(c, value, placeholder, false, invalid), formErr).OnSubmit(submit)
+	return channelFormInputDisabled(c, value, placeholder, false, invalid, formErr, submit)
+}
+
+func channelFormInputDisabled(c *ui.Context, value *string, placeholder string, disabled, invalid bool, formErr *string, submit func()) ui.Element {
+	return clearOnChange(lobeInput(c, value, placeholder, disabled, invalid), formErr).OnSubmit(submit)
 }
 
 func channelLogoFormInput(c *ui.Context, value *string, rev *uint64, placeholder string, formErr *string, submit func()) {
-	in := channelFormInput(c, value, placeholder, false, formErr, submit)
+	channelLogoFormInputDisabled(c, value, rev, placeholder, false, formErr, submit)
+}
+
+func channelLogoFormInputDisabled(c *ui.Context, value *string, rev *uint64, placeholder string, disabled bool, formErr *string, submit func()) {
+	in := channelFormInputDisabled(c, value, placeholder, disabled, false, formErr, submit)
 	if in.Changed() {
 		(*rev)++
 	}
@@ -4739,20 +5115,21 @@ func (a *app) renderAddChannelModal(c *ui.Context) {
 		maxBodyH = min(maxBodyH, max(float32(150), winH-210))
 	}
 	open := a.channelModalOpen
+	writing := a.addChannelModalWriteInFlight()
+	busy := a.channelModalBusy || writing
 	m := lobeModalKeyed(c, "modal-add-ch", &open, func() {
 		c.OnWindowShortcut(ui.Cmd, ui.KeyEnter, a.submitChannelModalForm)
 		ui.Column(c).Width(modalW).Gap(12).Children(func() {
 			renderChannelModalTitle(c, tr("添加频道"))
 
-			writing := a.addChannelModalWriteInFlight()
 			prevTab := a.channelModalTab
 			action.Segmented(c.Key("add-ch-seg"), &a.channelModalTab, []string{tr("单个频道"), tr("多个频道"), tr("融合频道"), tr("从收藏添加")}, action.SegmentedProps{
 				Variant: action.SegmentedFilled,
 				Size:    theme.Small,
 				Block:   true,
-			}).Disabled(a.channelModalBusy || writing)
+			}).Disabled(busy)
 			if a.channelModalTab != prevTab {
-				if a.channelModalBusy || writing {
+				if busy {
 					a.channelModalTab = prevTab
 				} else {
 					a.channelFormError = ""
@@ -4765,7 +5142,7 @@ func (a *app) renderAddChannelModal(c *ui.Context) {
 			}
 			submit := a.submitChannelModalForm
 			input := func(key string, value *string, placeholder string, invalid bool) {
-				channelFormInput(c.Key(key), value, placeholder, invalid, &a.channelFormError, submit)
+				channelFormInputDisabled(c.Key(key), value, placeholder, busy, invalid, &a.channelFormError, submit)
 			}
 
 			switch a.channelModalTab {
@@ -4800,7 +5177,7 @@ func (a *app) renderAddChannelModal(c *ui.Context) {
 						ui.Field(c.Key("f-ch-logo"), tr("台标链接 (tvg-logo)"), func() {
 							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 								ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-									channelLogoFormInput(c.Key("ch-logo"), &a.chFormLogo, &a.chFormLogoRev, tr("https://...（可选）"), &a.channelFormError, submit)
+									channelLogoFormInputDisabled(c.Key("ch-logo"), &a.chFormLogo, &a.chFormLogoRev, tr("https://...（可选）"), busy, &a.channelFormError, submit)
 								})
 								a.renderChannelLogoImportButton(c)
 							})
@@ -4815,11 +5192,11 @@ func (a *app) renderAddChannelModal(c *ui.Context) {
 							})
 						})
 						ui.Field(c.Key("f-ch-headers"), tr("自定义请求头 (每行 Key: Value)"), func() {
-							clearOnChange(lobeTextArea(c.Key("ch-headers"), &a.chFormHeaders, tr("每行一条 Key: Value"), 2, 4, false, false), &a.channelFormError)
+							clearOnChange(lobeTextArea(c.Key("ch-headers"), &a.chFormHeaders, tr("每行一条 Key: Value"), 2, 4, busy, false), &a.channelFormError)
 						})
 						configFormFieldRow(c, fieldWidth, func() {
 							ui.Field(c.Key("f-ch-catchup-mode"), tr("回看模式 (catchup)"), func() {
-								if lobeSelectOptions(c.Key("ch-catchup-mode"), &a.chFormCatchup, catchupModeSelectOptions(a.settings.language, a.chFormCatchup), 0, false) {
+								if lobeSelectOptions(c.Key("ch-catchup-mode"), &a.chFormCatchup, catchupModeSelectOptions(a.settings.language, a.chFormCatchup), 0, busy) {
 									a.channelFormError = ""
 								}
 							})
@@ -4846,7 +5223,7 @@ func (a *app) renderAddChannelModal(c *ui.Context) {
 				layout.ScrollArea(c.Key("add-batch-scroll"), layout.ScrollAreaProps{}, func() {
 					ui.Column(c).FillWidth().Padding(2, 14, 6, 2).Children(func() {
 						ui.Field(c.Key("f-ch-batch"), tr("M3U / TXT 频道内容"), func() {
-							in := lobeTextArea(c.Key("ch-batch"), &a.chFormBatchText, "CCTV-1,http://...\nCCTV-2,http://...", 8, 12, a.channelModalBusy, a.channelFormError != "")
+							in := lobeTextArea(c.Key("ch-batch"), &a.chFormBatchText, "CCTV-1,http://...\nCCTV-2,http://...", 8, 12, busy, a.channelFormError != "")
 							clearOnChange(in, &a.channelFormError)
 						}).Error(a.channelFormError)
 					})
@@ -4878,13 +5255,13 @@ func (a *app) renderAddChannelModal(c *ui.Context) {
 						}).Error(a.fusionURLFieldError(true))
 						configFormFieldRow(c, fieldWidth, func() {
 							ui.Field(c.Key("f-fus-vdel"), tr("视频偏移（ms）"), func() {
-								if lobeNumberInput(c.Key("fus-vdel"), &a.chFusionVideoDelay, -5000, 5000, 50, false) {
+								if lobeNumberInput(c.Key("fus-vdel"), &a.chFusionVideoDelay, -5000, 5000, 50, busy) {
 									a.channelFormError = ""
 								}
 							})
 						}, func() {
 							ui.Field(c.Key("f-fus-adel"), tr("音频偏移（ms）"), func() {
-								if lobeNumberInput(c.Key("fus-adel"), &a.chFusionAudioDelay, -5000, 5000, 50, false) {
+								if lobeNumberInput(c.Key("fus-adel"), &a.chFusionAudioDelay, -5000, 5000, 50, busy) {
 									a.channelFormError = ""
 								}
 							})
@@ -4933,7 +5310,7 @@ func (a *app) renderAddChannelModal(c *ui.Context) {
 										lobeButton(c.Key(btnKey), tr("添加"), action.ButtonProps{
 											Variant: action.Primary,
 											Size:    theme.Small,
-										}, a.channelModalBusy || writing).OnClick(func() {
+										}, busy).OnClick(func() {
 											a.submitFavoriteChannelWithCompletion(favCh, func() {
 												session.added[fav.Key] = true
 											})
@@ -4953,7 +5330,7 @@ func (a *app) renderAddChannelModal(c *ui.Context) {
 				}
 				lobeButton(c.Key("add-ch-close"), closeLabel, action.ButtonProps{
 					Variant: action.Default,
-				}, a.channelModalBusy).OnClick(a.closeAddChannelModal)
+				}, busy).OnClick(a.closeAddChannelModal)
 
 				var key, label string
 				switch a.channelModalTab {
@@ -4970,12 +5347,12 @@ func (a *app) renderAddChannelModal(c *ui.Context) {
 				if key != "" {
 					lobeButton(c.Key(key), label, action.ButtonProps{
 						Variant: action.Primary,
-					}, a.channelModalBusy || writing).OnClick(submit)
+					}, busy).OnClick(submit)
 				}
 			})
 		})
 	})
-	if m.Dismissed() && !a.channelModalBusy {
+	if m.Dismissed() && !busy {
 		a.closeAddChannelModal()
 	}
 }
@@ -5281,6 +5658,10 @@ func (a *app) commitAddedChannelToConfigAsync(cur *model.Config, ch model.Channe
 		saveFailed:    tr("保存失败："),
 		busyRetry:     tr("目标配置正在被其他操作修改，请重试"),
 	}
+	if a.storeRestorePending.Load() {
+		a.channelFormError = tr("正在导入...")
+		return false
+	}
 	if !a.beginModalWrite(modalWriteAddChannel, w.formGen) {
 		return false
 	}
@@ -5296,26 +5677,42 @@ func (a *app) commitAddedChannelToConfigAsync(cur *model.Config, ch model.Channe
 	go func() {
 		var next, observed *model.Config
 		var err error
+		var restoreRefused bool
 		func() {
 			defer a.endStoreWrite()
 			a.storeRestoreMu.RLock()
 			defer a.storeRestoreMu.RUnlock()
 			if a.storeEpoch.Load() != epoch {
+				// Superseded by a completed restore; its reload owns the UI.
 				return
 			}
+			// The hook runs under the read lock, like the SQLite write it stands
+			// in for. A restore that committed during admission is already
+			// visible as the epoch mismatch above; one that is still in its gap
+			// has set the pending flag before waiting for the write lock.
 			if beforeWrite != nil {
 				beforeWrite()
+			}
+			if a.storeRestorePending.Load() {
+				// Explicit refusal: the callback must not infer success from the
+				// fact that a failed import clears the flag without bumping the epoch.
+				restoreRefused = true
+				return
 			}
 			next, observed, err = runAddChannelWrite(st, w)
 		}()
 		a.dispatchTo(winScopeAll, func() {
 			a.endModalWrite(modalWriteAddChannel, w.formGen)
-			if a.storeEpoch.Load() != epoch {
+			formCurrent := a.channelModalOpen && a.channelModalCfgID == w.cfgID &&
+				a.channelModalGen == w.formGen
+			if restoreRefused {
+				a.modalStoreRestoreRefusal(lang, &a.channelFormError, formCurrent)
+				return
+			}
+			if a.storeEpoch.Load() != epoch || a.storeRestorePending.Load() {
 				return
 			}
 			target := a.findConfigByID(w.cfgID)
-			formCurrent := a.channelModalOpen && a.channelModalCfgID == w.cfgID &&
-				a.channelModalGen == w.formGen
 			if err != nil {
 				if observed != nil && target != nil && observed.Rev > target.Rev {
 					observed.Selected, observed.Seq = target.Selected, target.Seq
@@ -5414,7 +5811,7 @@ func (a *app) submitBatchChannelsAsync() {
 				base, err = func() (*model.Config, error) {
 					a.storeRestoreMu.RLock()
 					defer a.storeRestoreMu.RUnlock()
-					if a.storeEpoch.Load() != epoch {
+					if a.storeEpoch.Load() != epoch || a.storeRestorePending.Load() {
 						return nil, store.ErrConfigConflict
 					}
 					return st.GetConfig(cfgID)
@@ -5502,7 +5899,7 @@ func (a *app) submitBatchChannelsAsync() {
 					// A batch prepared before a restore belongs to the old catalog.
 					a.storeRestoreMu.RLock()
 					defer a.storeRestoreMu.RUnlock()
-					if a.storeEpoch.Load() != epoch {
+					if a.storeEpoch.Load() != epoch || a.storeRestorePending.Load() {
 						return 0, store.ErrConfigConflict
 					}
 					return st.SavePreparedConfigCAS(prepared, base.Rev)
@@ -6896,6 +7293,7 @@ func (a *app) saveEditedChannelAsync(cur *model.Config, form channelEditForm) {
 	go func() {
 		var next, observed *model.Config
 		var err error
+		var restoreRefused bool
 		func() {
 			defer a.endStoreWrite()
 			a.storeRestoreMu.RLock()
@@ -6906,15 +7304,23 @@ func (a *app) saveEditedChannelAsync(cur *model.Config, form channelEditForm) {
 			if beforeWrite != nil {
 				beforeWrite()
 			}
+			if a.storeRestorePending.Load() {
+				restoreRefused = true
+				return
+			}
 			next, observed, err = runChannelEditWrite(st, w, form)
 		}()
 		a.dispatchTo(winScopeAll, func() {
 			a.endModalWrite(modalWriteEditChannel, w.editGen)
-			if a.storeEpoch.Load() != epoch {
-				return
-			}
 			formCurrent := a.editChModalOpen && a.editChCfgID == w.cfgID &&
 				a.editChannelModalGen() == w.editGen
+			if restoreRefused {
+				a.modalStoreRestoreRefusal(lang, &a.editChError, formCurrent)
+				return
+			}
+			if a.storeEpoch.Load() != epoch || a.storeRestorePending.Load() {
+				return
+			}
 			target := a.findConfigByID(w.cfgID)
 			// Publish the row the worker had to reread after a conflict even when the edit
 			// itself failed: the caller's memory must never keep a revision SQLite moved past.

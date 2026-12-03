@@ -5,6 +5,7 @@ import Testing
 @testable import KSPlayer
 
 @MainActor
+@Suite(.mediaFixture)
 struct LoopAndResumeSeekTests {
     @Test func seamlessLoopResumesDemuxAndCapacityMonitorWithSubtitles() async throws {
         let url = fixture("loop-subtitles.mp4")

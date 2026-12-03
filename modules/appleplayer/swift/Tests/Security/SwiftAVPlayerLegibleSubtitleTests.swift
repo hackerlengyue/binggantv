@@ -4,6 +4,7 @@ import Testing
 @testable import KSPlayer
 
 @MainActor
+@Suite(.mediaFixture)
 struct SwiftAVPlayerLegibleSubtitleTests {
     @Test(arguments: [false, true])
     func listsAndTogglesHLSSubtitles(hasSecondSubtitle: Bool) async throws {

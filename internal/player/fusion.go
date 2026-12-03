@@ -18,6 +18,7 @@ const (
 // FusionPlayable abstracts each player side controlled by FusionSyncEngine.
 type FusionPlayable interface {
 	Ready() bool
+	Playing() bool
 	Position() time.Duration
 	Play()
 	Pause()
@@ -50,6 +51,7 @@ type FusionSyncEngine struct {
 	runtimeOffsetMs            int
 	homePodOffsetMs            int
 	playbackScheduled          bool
+	transportPlaying           bool
 	initialSyncEndsAt          time.Time
 	correctingRole             FusionRole
 	correctionEndsAt           time.Time
@@ -98,7 +100,21 @@ func NewFusionSyncEngine(video, audio FusionPlayable) *FusionSyncEngine {
 		initialGrace:     2500 * time.Millisecond,
 		calibrationStep:  100,
 		baseRate:         1.0,
+		transportPlaying: true,
 		nowFn:            time.Now,
+	}
+}
+
+// SetTransportPlaying records the user's play or pause intent. Call it before
+// applying the corresponding controls to the players. Playback starts by
+// default once Step sees ready tracks. Pausing clears drift holds and corrections.
+func (f *FusionSyncEngine) SetTransportPlaying(playing bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.transportPlaying = playing
+	if !playing {
+		f.resetCorrectionLocked(f.baseRate)
+		f.clearHoldLocked()
 	}
 }
 
@@ -232,6 +248,11 @@ func FormatCalibrationOffset(offsetMs int) string {
 func (f *FusionSyncEngine) Step() (driftMs float64, corrected bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if !f.transportPlaying {
+		f.resetCorrectionLocked(f.baseRate)
+		f.clearHoldLocked()
+		return 0, false
+	}
 	if f.video == nil || f.audio == nil {
 		return 0, false
 	}
@@ -264,16 +285,11 @@ func (f *FusionSyncEngine) Step() (driftMs float64, corrected bool) {
 	}
 
 	videoEnded := fusionPlaybackEnded(f.video)
-	if audioEnded || videoEnded {
-		// Let the remaining track finish and clear escalation for a later seek.
-		if f.correctingRole != "" {
-			f.restoreBaseRatesLocked(base)
-		}
+	if audioEnded || videoEnded || !f.syncPlaybackActiveLocked() {
+		// Release the hold when the companion ends or stops playing, so
+		// the held track can continue during active transport.
+		f.resetCorrectionLocked(base)
 		f.resumeHeldLocked()
-		f.ineffectiveCorrectionCount = 0
-		f.seekEscalations = 0
-		f.videoCorrectionTried = false
-		f.hardSeekSettlesAt = time.Time{}
 		return 0, false
 	}
 
@@ -306,16 +322,14 @@ func (f *FusionSyncEngine) Step() (driftMs float64, corrected bool) {
 	// up, so it must never outlive that purpose.
 	if f.heldRole != "" && (!now.Before(f.holdEndsAt) || math.Abs(driftMs) < f.driftThresholdMs) {
 		f.resumeHeldLocked()
+		if !f.syncPlaybackActiveLocked() {
+			f.resetCorrectionLocked(base)
+			return driftMs, false
+		}
 	}
 
 	if math.Abs(driftMs) < f.driftThresholdMs {
-		f.ineffectiveCorrectionCount = 0
-		f.seekEscalations = 0
-		f.videoCorrectionTried = false
-		f.hardSeekSettlesAt = time.Time{}
-		if f.correctingRole != "" {
-			f.restoreBaseRatesLocked(base)
-		}
+		f.resetCorrectionLocked(base)
 		return driftMs, false
 	}
 
@@ -365,6 +379,18 @@ func (f *FusionSyncEngine) Step() (driftMs float64, corrected bool) {
 	// (drift < 0) -> speed it up.
 	f.nudgeAudioLocked(base, driftMs, now)
 	return driftMs, true
+}
+
+func (f *FusionSyncEngine) resetCorrectionLocked(base float64) {
+	if f.correctingRole != "" {
+		f.restoreBaseRatesLocked(base)
+	}
+	f.correctionEndsAt = time.Time{}
+	f.correctionStartDriftMs = 0
+	f.ineffectiveCorrectionCount = 0
+	f.seekEscalations = 0
+	f.videoCorrectionTried = false
+	f.hardSeekSettlesAt = time.Time{}
 }
 
 // restoreBaseRatesLocked returns both players to the base rate and ends the
@@ -474,14 +500,33 @@ func (f *FusionSyncEngine) holdRoleLocked(base float64, role FusionRole, now tim
 	f.holdEndsAt = now.Add(fusionHoldDuration)
 }
 
-// resumeHeldLocked releases a held side, if any, and returns it to playback.
+// Sync needs both playing tracks, except for the side paused by a drift hold.
+func (f *FusionSyncEngine) syncPlaybackActiveLocked() bool {
+	switch f.heldRole {
+	case RoleVideo:
+		return f.audio.Playing()
+	case RoleAudio:
+		return f.video.Playing()
+	default:
+		return f.video.Playing() && f.audio.Playing()
+	}
+}
+
+func (f *FusionSyncEngine) clearHoldLocked() {
+	f.heldRole = ""
+	f.holdEndsAt = time.Time{}
+}
+
+// resumeHeldLocked releases the hold and resumes the track during playback.
 func (f *FusionSyncEngine) resumeHeldLocked() {
 	role := f.heldRole
 	if role == "" {
 		return
 	}
-	f.heldRole = ""
-	f.holdEndsAt = time.Time{}
+	f.clearHoldLocked()
+	if !f.transportPlaying {
+		return
+	}
 	var player FusionPlayable
 	switch role {
 	case RoleVideo:

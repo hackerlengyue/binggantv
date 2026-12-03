@@ -116,7 +116,7 @@ var dictVi = map[string]string{
 	"回看":         "Xem lại",
 	"节目单":        "Hướng dẫn chương trình",
 	"信息":         "Thông tin",
-	"线路":         "Tuyến",
+	"线路":         "Nguồn",
 	"诊断":         "Chẩn đoán",
 	"频道详情":       "Chi tiết kênh",
 

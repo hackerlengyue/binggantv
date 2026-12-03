@@ -8,6 +8,7 @@ import Libavutil
 import Testing
 @testable import KSPlayer
 
+@Suite(.mediaFixture)
 struct SwiftCoreCrashTests {
     @Test func fourCharCodesDecodeHighBytesAndPreserveNullTermination() {
         #expect(FourCharCode(0x80000001).string == "\u{FFFD}")

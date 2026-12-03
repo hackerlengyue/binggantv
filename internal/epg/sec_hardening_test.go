@@ -582,7 +582,7 @@ func TestSecFixCacheConsumersRejectInvalidSidecars(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(dir, key), []byte(round56Guide("Sec")), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			for suffix, content := range map[string]string{urlSuffix: sourceURL, hopsSuffix: "{}"} {
+			for suffix, content := range map[string]string{urlSuffix: sourceURL, hopsSuffix: `{"version":2,"stripped":false,"hops":{}}`} {
 				path := filepath.Join(dir, key+suffix)
 				switch kind {
 				case "regular":
@@ -610,7 +610,7 @@ func TestSecFixCacheConsumersRejectInvalidSidecars(t *testing.T) {
 			if fresh := mgr.hasFreshDiskGuide(spec, key, time.Now(), time.Hour, time.Hour); fresh != valid {
 				t.Fatalf("hasFreshDiskGuide = %v, want %v", fresh, valid)
 			}
-			if guide, _ := mgr.readDisk(t.Context(), spec, key); (guide != nil) != valid {
+			if guide, _, _ := mgr.readDisk(t.Context(), spec, key); (guide != nil) != valid {
 				t.Fatalf("guide available from disk = %v, want %v", guide != nil, valid)
 			}
 		})

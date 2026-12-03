@@ -92,12 +92,11 @@ func TestPLTVCatchupKeepsQueryAndFragment(t *testing.T) {
 		t.Fatalf("BuildCatchupURL = %q, %v, want %q", got, ok, want)
 	}
 	for _, raw := range []string{
-		"https://example.com/live/PLTV",
 		"https://example.com/live/PLTV%2Findex.m3u8",
 		"https://example.com/live/index.m3u8?path=/PLTV/index.m3u8",
 	} {
 		if hasPLTVPath(raw) {
-			t.Errorf("hasPLTVPath(%q) accepted a URL without an interior PLTV segment", raw)
+			t.Errorf("hasPLTVPath(%q) accepted a URL without a PLTV segment", raw)
 		}
 	}
 }
@@ -323,6 +322,7 @@ type fakePlayable struct {
 }
 
 func (f *fakePlayable) Ready() bool             { return f.ready }
+func (f *fakePlayable) Playing() bool           { return f.playing }
 func (f *fakePlayable) Position() time.Duration { return f.pos }
 func (f *fakePlayable) Play()                   { f.playing = true }
 func (f *fakePlayable) Pause()                  { f.playing = false }

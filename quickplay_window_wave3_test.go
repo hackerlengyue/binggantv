@@ -79,6 +79,9 @@ func TestQuickPlayNarrowSubscriptionHintAndNoMatches(t *testing.T) {
 	a := newApp()
 	a.settings.language = "English"
 	a.quickPlayURL = "https://example.test/list.m3u"
+	// An .m3u path alone no longer raises the banner: the probe's playlist
+	// verdict does, because the same extension can be a playable HLS playlist.
+	a.setQuickLinkProbe(modalLinkProbe{kind: source.SniffOutcomePlaylist, url: a.quickPlayURL})
 	a.quickPlayHistory = []quickPlayRecord{{Name: "Existing", URL: "https://example.test/live"}}
 	a.quickPlayHistQuery = "unmatched"
 	tt := ui.NewTester(a.quickPlayWindowView, 480, 950)

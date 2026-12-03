@@ -185,3 +185,10 @@ func fakePreviewFFmpeg(t *testing.T, action string) string {
 	}
 	return exe
 }
+
+func setTestDirectorySyncSupport(t *testing.T, supported bool) {
+	t.Helper()
+	saved := syncDirectoryFn
+	syncDirectoryFn = func(string) (bool, error) { return supported, nil }
+	t.Cleanup(func() { syncDirectoryFn = saved })
+}

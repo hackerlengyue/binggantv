@@ -35,6 +35,8 @@ type BackendOpenRequest struct {
 	QualityEnhance        bool
 	FrameInterp           bool
 	AspectMode            int
+	DisplayWidth          int // optional tile width for libmpv Fill mode
+	DisplayHeight         int // optional tile height for libmpv Fill mode
 	AutoPlay              bool
 	Volume                float64
 	Muted                 bool

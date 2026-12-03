@@ -22,6 +22,10 @@ type LookBackProgram struct {
 	End            time.Time
 }
 
+func (p LookBackProgram) ongoing(now time.Time) bool {
+	return p.End.IsZero() || p.End.After(now)
+}
+
 // LookBackSession tracks an active catchup/timeshift playback window (APTV Ch. 7.7).
 type LookBackSession struct {
 	ChannelKey          string
@@ -54,35 +58,51 @@ func (s *LookBackSession) noFutureCatchup(now time.Time) bool {
 		if p.Start.Equal(s.ProgramStart) {
 			continue
 		}
-		if p.End.IsZero() || p.End.After(now) {
+		if p.ongoing(now) {
 			return false
 		}
 	}
 	return true
 }
 
+// LookBackNearEndAction is the next playback step for a catchup session.
+type LookBackNearEndAction uint8
+
+const (
+	LookBackNearEndNone LookBackNearEndAction = iota
+	LookBackNearEndAdvance
+	LookBackNearEndLive
+)
+
+// NearEndAction gives a started queued programme priority at the playback
+// near-end boundary. A live-following session with no started queued programme
+// may hand over at its scheduled end, or slightly early when nearEnd is true.
+func (s *LookBackSession) NearEndAction(now time.Time, nearEnd bool) LookBackNearEndAction {
+	if s == nil {
+		return LookBackNearEndNone
+	}
+	if next, queued := s.NextFollowingProgram(now); queued {
+		if nearEnd && (s.FollowsLiveTimeline || !next.ongoing(now)) {
+			return LookBackNearEndAdvance
+		}
+		return LookBackNearEndNone
+	}
+	if !s.FollowsLiveTimeline {
+		return LookBackNearEndNone
+	}
+	if !s.ProgramEnd.IsZero() && !now.Before(s.ProgramEnd) {
+		return LookBackNearEndLive
+	}
+	if nearEnd && (s.ProgramEnd.IsZero() || s.ProgramEnd.Sub(now) <= lookBackLiveTransitionWindow) && s.noFutureCatchup(now) {
+		return LookBackNearEndLive
+	}
+	return LookBackNearEndNone
+}
+
 // ShouldTransitionToLive reports whether catchup playback should hand over to
-// the channel's live stream (APTV Ch. 7.7). It only applies to sessions that
-// follow the live timeline: once now has reached ProgramEnd, or playback
-// signals nearEnd and the programme ends within
-// lookBackLiveTransitionWindow with no following programme left to catch up
-// into, the live edge is the smooth next step.
+// the channel's live stream (APTV Ch. 7.7).
 func (s *LookBackSession) ShouldTransitionToLive(now time.Time, nearEnd bool) bool {
-	if s == nil || !s.FollowsLiveTimeline {
-		return false
-	}
-	if s.ProgramEnd.IsZero() {
-		// Open-ended programme: there is no scheduled end to reach, so only the
-		// playback near-end signal can start the handover.
-		return nearEnd && s.noFutureCatchup(now)
-	}
-	if !now.Before(s.ProgramEnd) {
-		return true
-	}
-	if !nearEnd {
-		return false
-	}
-	return s.ProgramEnd.Sub(now) <= lookBackLiveTransitionWindow && s.noFutureCatchup(now)
+	return s.NearEndAction(now, nearEnd) == LookBackNearEndLive
 }
 
 // NextFollowingProgram returns the first programme in FollowingPrograms that
@@ -127,14 +147,14 @@ func (s *LookBackSession) AdvanceToNextProgram(
 	if s == nil {
 		return nil, false, false
 	}
-	if s.ShouldTransitionToLive(now, true) {
-		return nil, true, true
-	}
 	prog, found := s.NextFollowingProgram(now)
 	if !found {
+		if s.ShouldTransitionToLive(now, true) {
+			return nil, true, true
+		}
 		return nil, false, false
 	}
-	ongoing := prog.End.IsZero() || prog.End.After(now)
+	ongoing := prog.ongoing(now)
 	if ongoing && !s.FollowsLiveTimeline {
 		// A programme that is still airing can only be joined from a session
 		// that is itself tracking the live timeline; otherwise the guide data
@@ -171,7 +191,7 @@ func (s *LookBackSession) AdvanceToNextProgram(
 		ProgramEnd:          prog.End,
 		CatchupURL:          catchupURL,
 		IsShift:             mode == "shift" && template == "",
-		FollowsLiveTimeline: prog.End.IsZero() || prog.End.After(now),
+		FollowsLiveTimeline: ongoing,
 		FollowingPrograms:   append([]LookBackProgram(nil), remaining...),
 	}
 	return next, false, true
@@ -187,32 +207,25 @@ func (s *LookBackSession) AdvanceToNextProgram(
 // segment and would grow the temp directory without bound).
 func IsFiniteCatchup(ch model.Channel, cfgCatchup, cfgCatchupSource string, start, end, now time.Time, followsLive bool) bool {
 	mode, template := ch.CatchupRule(cfgCatchup, cfgCatchupSource)
-	return catchupWindowIsFinite(mode == "shift" && template == "", start, end, now, followsLive)
-}
-
-// catchupWindowIsFinite is the window-shaped core of IsFiniteCatchup.
-func catchupWindowIsFinite(isShift bool, start, end, now time.Time, followsLive bool) bool {
-	if followsLive || isShift {
-		// Template-less shift playback is open-ended by construction (see
-		// IsFiniteCatchup): a guide end in the past does not bound the origin
-		// window, so it must never count as a finite archive.
-		return false
+	raw, ok := buildCatchupURLAt(ch, cfgCatchup, cfgCatchupSource, start, end, now, false)
+	if !ok {
+		// Callers can also classify a channel that already points at an archive.
+		raw = ch.URL()
 	}
-	if end.IsZero() || end.After(now) {
-		return false
+	session := LookBackSession{
+		ProgramStart: start, ProgramEnd: end, CatchupURL: raw,
+		IsShift: mode == "shift" && template == "", FollowsLiveTimeline: followsLive,
 	}
-	// A malformed window that does not advance cannot be a usable archive.
-	return end.After(start)
+	return session.IsFinite(now)
 }
 
 // IsFinite reports whether this catchup session is a bounded past archive.
 // Live-following sessions and template-less shift sessions report false so
 // callers keep rolling segment deletion enabled.
 func (s *LookBackSession) IsFinite(now time.Time) bool {
-	if s == nil || isOpenFlussonicHLS(s.CatchupURL) {
-		return false
-	}
-	return catchupWindowIsFinite(s.IsShift, s.ProgramStart, s.ProgramEnd, now, s.FollowsLiveTimeline)
+	return s != nil && !s.IsShift && !s.FollowsLiveTimeline &&
+		!s.ProgramEnd.IsZero() && !s.ProgramEnd.After(now) && s.ProgramEnd.After(s.ProgramStart) &&
+		!isOpenFlussonicStream(s.CatchupURL)
 }
 
 // SupportsCatchup reports whether ch or its owning config has catchup playback configured,
@@ -271,17 +284,24 @@ func (p LookBackProgram) catchupURLAt(ch model.Channel, cfgCatchup, cfgCatchupSo
 		expanded := m3u.ExpandCatchupURL(tpl, start, end)
 		target, _, _ := strings.Cut(expanded, "#")
 		target, _, _ = strings.Cut(target, "?")
-		// A protocol-relative template (//host/path) is absolute once it inherits
-		// the stream URL's scheme.
 		if baseURL != "" && ((mode == "append" && !strings.Contains(target, "://") && !strings.HasPrefix(target, "//")) ||
 			((mode == "" || mode == "default") && isCatchupQuerySuffix(expanded))) {
 			raw = appendCatchupTemplate(baseURL, expanded)
 		} else {
-			raw = expanded
-			if strings.HasPrefix(raw, "//") {
-				if base, err := url.Parse(baseURL); err == nil && base.Scheme != "" {
-					raw = base.Scheme + ":" + raw
+			raw = strings.TrimSpace(expanded)
+			if strings.ContainsRune(raw, '\\') {
+				return "", false
+			}
+			ref, err := url.Parse(raw)
+			if err != nil {
+				return "", false
+			}
+			if !ref.IsAbs() {
+				base, err := url.Parse(baseURL)
+				if err != nil || !base.IsAbs() {
+					return "", false
 				}
+				raw = base.ResolveReference(ref).String()
 			}
 		}
 	case xtream:
@@ -295,7 +315,10 @@ func (p LookBackProgram) catchupURLAt(ch model.Channel, cfgCatchup, cfgCatchupSo
 		}
 		raw = buildFlussonicCatchup(baseURL, start, durationSec, ended)
 	case mode == "shift" && baseURL != "":
-		raw = appendCatchupQuery(baseURL, "utc="+strconv.FormatInt(start.Unix(), 10)+"&lutc="+strconv.FormatInt(now.Unix(), 10))
+		base, fragment, hasFragment := strings.Cut(baseURL, "#")
+		stream, query, _ := strings.Cut(base, "?")
+		query = replaceCatchupQueryPair(query, "utc", strconv.FormatInt(start.Unix(), 10), "lutc", strconv.FormatInt(now.Unix(), 10))
+		raw = withCatchupFragment(stream+"?"+query, fragment, hasFragment)
 	case hasPLTVPath(baseURL):
 		// Default APTV /PLTV/ playseek convention when no explicit catchup-source is present.
 		raw = appendCatchupQuery(baseURL, "playseek="+start.Format("20060102150405")+"-"+end.Format("20060102150405"))
@@ -389,6 +412,21 @@ func appendCatchupQuery(baseURL, query string) string {
 	return base + sep + query
 }
 
+// Keep provider parameters byte-for-byte, including their order and escapes.
+func replaceCatchupQueryPair(query, firstKey, firstValue, secondKey, secondValue string) string {
+	var fields []string
+	if query != "" {
+		for field := range strings.SplitSeq(query, "&") {
+			key, _, _ := strings.Cut(field, "=")
+			name, _ := url.QueryUnescape(key)
+			if name != firstKey && name != secondKey {
+				fields = append(fields, field)
+			}
+		}
+	}
+	return strings.Join(append(fields, firstKey+"="+firstValue, secondKey+"="+secondValue), "&")
+}
+
 func appendCatchupTemplate(baseURL, expanded string) string {
 	base, fragment, hasFragment := strings.Cut(baseURL, "#")
 	suffix, override, hasOverride := strings.Cut(expanded, "#")
@@ -439,7 +477,7 @@ func buildXtreamCatchup(ch model.Channel, start time.Time, durationMin int64) st
 				return u.String()
 			}
 		}
-		if suffix := path.Ext(u.Path); suffix == ".m3u8" || suffix == ".ts" {
+		if suffix := strings.ToLower(path.Ext(u.Path)); suffix == ".m3u8" || suffix == ".ts" {
 			ext = suffix
 		}
 	}
@@ -500,48 +538,110 @@ func buildFlussonicCatchup(baseURL string, start time.Time, durationSec int64, e
 	p := u.EscapedPath()
 	slash := strings.LastIndexByte(p, '/')
 	baseName, err := url.PathUnescape(p[slash+1:])
+	baseName = strings.ToLower(baseName)
 	ts := strconv.FormatInt(start.Unix(), 10)
 	dur := strconv.FormatInt(durationSec, 10)
 	switch {
-	case slash >= 0 && err == nil && (baseName == "index.m3u8" || baseName == "index.fmp4.m3u8" || baseName == "video.m3u8"):
-		tail := strings.TrimPrefix(strings.TrimPrefix(baseName, "index"), "video")
+	case slash >= 0 && err == nil && baseName == "mpegts":
 		name := "timeshift_abs-" + ts
 		if ended {
-			name = "index-" + ts + "-" + dur
-			if baseName == "video.m3u8" {
-				name = "archive-" + ts + "-" + dur
-			}
+			name = "archive-" + ts + "-" + dur
 		}
-		setCatchupEscapedPath(u, p[:slash]+"/"+name+tail)
+		setCatchupEscapedPath(u, p[:slash]+"/"+name+".ts")
+	case slash >= 0 && err == nil && (baseName == "index.mpd" || baseName == "playlist.m3u8"):
+		stem, ext := "archive", ".mpd"
+		if baseName == "playlist.m3u8" {
+			stem, ext = "index", ".m3u8"
+		}
+		if !ended {
+			dur = "now"
+		}
+		setCatchupEscapedPath(u, p[:slash]+"/"+stem+"-"+ts+"-"+dur+ext)
+	case slash >= 0 && err == nil && (baseName == "index.m3u8" || baseName == "index.fmp4.m3u8" || baseName == "video.m3u8" || baseName == "mono.m3u8"):
+		stem, ext, _ := strings.Cut(baseName, ".")
+		name := "timeshift_abs-" + ts
+		if stem == "mono" {
+			name = "timeshift_abs_mono-" + ts
+		}
+		if ended {
+			if stem == "video" {
+				stem = "archive"
+			}
+			name = stem + "-" + ts + "-" + dur
+		}
+		setCatchupEscapedPath(u, p[:slash]+"/"+name+"."+ext)
 	default:
-		// Preserve provider parameters byte-for-byte, including signed escapes.
-		var fields []string
-		for field := range strings.SplitSeq(u.RawQuery, "&") {
-			key, _, _ := strings.Cut(field, "=")
-			name, _ := url.QueryUnescape(key)
-			if u.RawQuery != "" && name != "utc" && name != "duration" {
-				fields = append(fields, field)
-			}
-		}
-		u.RawQuery = strings.Join(append(fields, "duration="+dur, "utc="+ts), "&")
+		u.RawQuery = replaceCatchupQueryPair(u.RawQuery, "duration", dur, "utc", ts)
 	}
 	return withCatchupFragment(u.String(), fragment, hasFragment)
 }
 
-// isOpenFlussonicHLS recognizes absolute and relative timeshift URLs,
-// including older catchup templates that can outlive the EPG programme.
-func isOpenFlussonicHLS(raw string) bool {
+// isOpenFlussonicStream recognizes timeshift, rewind, and open event URLs whose
+// playback window can outlive the EPG programme.
+func isOpenFlussonicStream(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return false
 	}
-	name, ok := strings.CutSuffix(path.Base(u.Path), ".m3u8")
-	if !ok {
+	base := strings.ToLower(path.Base(u.Path))
+	// Relative MPEG-TS timeshift also uses a slash before the delay.
+	if path.Base(path.Dir(u.Path)) == "timeshift_rel" {
+		_, err := strconv.ParseInt(base, 10, 64)
+		if err == nil {
+			return true
+		}
+	}
+	ext := path.Ext(base)
+	hls, dash := ext == ".m3u8", ext == ".mpd"
+	// A numeric rewind directory only opens the documented manifest and
+	// transport endpoints. Other media in such a directory can be finite.
+	if i := strings.LastIndex(u.Path, "/rewind/"); i >= 0 {
+		prefix, tail := u.Path[:i], u.Path[i+len("/rewind/"):]
+		delay, endpoint, _ := strings.Cut(tail, "/")
+		if _, err := strconv.ParseUint(delay, 10, 64); err == nil {
+			switch {
+			case endpoint == "":
+				if path.Base(prefix) == "ts" {
+					return true
+				}
+			case hls || dash || ext == ".ts", base == "mpegts", base == "index", base == "mono",
+				strings.HasPrefix(base, "tracks-") && ext == "":
+				return true
+			}
+		}
+	}
+	if !hls && !dash && ext != ".ts" {
 		return false
 	}
+	name := strings.TrimSuffix(base, ext)
 	name = strings.TrimSuffix(strings.TrimSuffix(name, ".fmp4"), ".ts")
+	if hls {
+		switch {
+		case strings.HasPrefix(name, "index-rewind-"):
+			name = strings.TrimPrefix(name, "index-")
+		case strings.HasPrefix(name, "mono-rewind-"), strings.HasPrefix(name, "mono-timeshift_abs-"), strings.HasPrefix(name, "mono-timeshift_rel-"):
+			name = strings.TrimPrefix(name, "mono-")
+		case strings.HasPrefix(name, "tracks-"):
+			tracks, delay, ok := strings.Cut(strings.TrimPrefix(name, "tracks-"), "-rewind-")
+			if !ok || tracks == "" {
+				return false
+			}
+			name = "rewind-" + delay
+		}
+	}
 	kind, seconds, _ := strings.Cut(name, "-")
-	if kind != "timeshift_abs" && kind != "timeshift_rel" {
+	switch {
+	case kind == "timeshift_abs" || kind == "timeshift_rel":
+	case hls && (kind == "timeshift_abs_video" || kind == "timeshift_rel_video" ||
+		kind == "timeshift_abs_mono" || kind == "timeshift_rel_mono"):
+	case (hls || dash) && kind == "rewind":
+	case hls && (kind == "index" || kind == "archive"), dash && (kind == "manifest" || kind == "archive"):
+		var open bool
+		seconds, open = strings.CutSuffix(seconds, "-now")
+		if !open {
+			return false
+		}
+	default:
 		return false
 	}
 	_, err = strconv.ParseInt(seconds, 10, 64)
@@ -557,11 +657,11 @@ func hasPLTVPath(raw string) bool {
 	_, rest, _ := strings.Cut(u.EscapedPath(), "/")
 	for {
 		segment, tail, ok := strings.Cut(rest, "/")
-		if !ok {
-			return false
-		}
 		if isPLTVSegment(segment) {
 			return true
+		}
+		if !ok {
+			return false
 		}
 		rest = tail
 	}

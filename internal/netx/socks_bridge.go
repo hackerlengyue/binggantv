@@ -442,8 +442,15 @@ func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
 	// this handler blocked waiting for more bytes after a finite response.
 	req.RequestURI = ""
 	req.Close = true
+	// Capture the nominations before deleting the Connection header so request
+	// trailers get the same §6.5.1 allowlist, hop-by-hop and Proxy-* treatment
+	// as the headers.
+	requestDrop := proxyBridgeTrailerDropSet(req.Header)
 	stripProxyHeaders(req.Header)
 	proxyBridgeRemoveHopByHop(req.Header)
+	if req.Trailer != nil {
+		proxyBridgeStripTrailerFields(req.Trailer, requestDrop)
+	}
 	// Request.Write would otherwise inject "Go-http-client/1.1" for a client that sent no
 	// User-Agent, which a transparent bridge must not fake. A nil value keeps it absent.
 	if len(req.Header["User-Agent"]) == 0 {
@@ -461,7 +468,12 @@ func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
 		}
 	}
 	if req.Body != nil && req.Body != http.NoBody {
-		req.Body = &proxyBridgeIdleBody{ReadCloser: req.Body, conn: client, timeout: b.requestBodyIdle}
+		body := &proxyBridgeIdleBody{ReadCloser: req.Body, conn: client, timeout: b.requestBodyIdle}
+		if req.Trailer != nil {
+			req.Body = &proxyBridgeTrailerStripper{ReadCloser: body, trailer: req.Trailer, drop: requestDrop}
+		} else {
+			req.Body = body
+		}
 		_ = client.SetReadDeadline(time.Now().Add(b.requestBodyIdle))
 	}
 	requestWriter := &proxyBridgeDeadlineWriter{Conn: up, timeout: b.upstreamTimeout}
@@ -501,10 +513,23 @@ func (b *SocksBridge) handleClient(lifetime context.Context, client net.Conn) {
 		return
 	}
 	limiterUp.unlimited = true
+	// Apply the trailer policy to response trailers as well; the Connection
+	// nominations must be read before the header is deleted. The §6.5.1
+	// allowlist keeps response controls such as Retry-After and Vary out, and
+	// Proxy-* names and nominations are rejected too.
+	responseDrop := proxyBridgeTrailerDropSet(resp.Header)
 	resp.Close = true
 	proxyBridgeRemoveHopByHop(resp.Header, "Proxy-Authenticate")
+	if resp.Trailer != nil {
+		proxyBridgeStripTrailerFields(resp.Trailer, responseDrop)
+	}
 	if resp.Body != nil && resp.Body != http.NoBody {
-		resp.Body = &proxyBridgeIdleBody{ReadCloser: resp.Body, conn: up, timeout: b.responseBodyIdle}
+		body := &proxyBridgeIdleBody{ReadCloser: resp.Body, conn: up, timeout: b.responseBodyIdle}
+		if resp.Trailer != nil {
+			resp.Body = &proxyBridgeTrailerStripper{ReadCloser: body, trailer: resp.Trailer, drop: responseDrop}
+		} else {
+			resp.Body = body
+		}
 		_ = up.SetReadDeadline(time.Now().Add(b.responseBodyIdle))
 	}
 	respWriter := &proxyBridgeDeadlineWriter{Conn: client, timeout: b.upstreamTimeout}
@@ -866,8 +891,10 @@ func parseProxyConnectTarget(raw string) (proxyConnectTarget, error) {
 	addr, addrErr := netip.ParseAddr(host)
 	switch {
 	case bracketed:
-		// Brackets are reserved for IPv6 literals (RFC 3986 IP-literal).
-		if addrErr != nil || !addr.Is6() || addr.Is4In6() {
+		// Brackets are reserved for IPv6 literals (RFC 3986 IP-literal). An
+		// IPv4-mapped IPv6 literal ("[::ffff:192.0.2.4]") is a valid IPv6
+		// address and stays accepted; the encoder unmaps it to ATYP 0x01.
+		if addrErr != nil || !addr.Is6() {
 			return proxyConnectTarget{}, errInvalidProxyConnectTarget
 		}
 	case addrErr != nil:
@@ -925,9 +952,9 @@ func TestProxyConnectivity(
 	}
 	wireHost := target.host
 	if target.hasIP {
-		// ::ffff:127.0.0.1 is an IPv4 address on the wire. Keeping the mapped
-		// form would leave it bracketed, and DialSOCKS5 rejects bracketed
-		// mapped addresses as non-IPv6 literals.
+		// ::ffff:127.0.0.1 is an IPv4 address on the wire. DialSOCKS5 unmaps the
+		// mapped form before encoding ATYP 0x01, so the probe spells the target
+		// the same way.
 		wireHost = target.ip.Unmap().String()
 	}
 	targetAddr = net.JoinHostPort(wireHost, target.port)

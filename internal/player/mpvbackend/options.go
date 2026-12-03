@@ -331,7 +331,7 @@ func deinterlaceValue(req player.BackendOpenRequest) string {
 func videoFilterChain(req player.BackendOpenRequest) string {
 	var filters []string
 	if wantsDoubleRateDeinterlace(req) {
-		filters = append(filters, "yadif=mode=send_field")
+		filters = append(filters, "yadif=mode=send_field:deint=interlaced")
 	}
 	if req.QualityEnhance {
 		filters = append(filters, qualityEnhanceFilter)
@@ -477,17 +477,19 @@ func (e *byteEstimator) observe(cacheBps, dtSec float64) int64 {
 // playbackFlags is the raw mpv state polled by the backend, reduced to the
 // minimum needed to derive a player state.
 type playbackFlags struct {
-	EOF            bool
-	IdleActive     bool
-	Stopped        bool
-	PausedForCache bool
-	CoreIdle       bool
-	Pause          bool
-	Width          int
-	EverStarted    bool
-	SawBusy        bool // mpv reached the new entry, even if playback never started
-	LoadElapsed    time.Duration
-	LoadTimeout    time.Duration
+	EOF                bool
+	IdleActive         bool
+	Stopped            bool
+	PausedForCache     bool
+	CoreIdle           bool
+	Pause              bool
+	Width              int
+	EverStarted        bool
+	SawBusy            bool // mpv reached the new entry, even if playback never started
+	AwaitingSibling    bool // an entry failed and another owned entry can still load
+	HasPlaylistSibling bool // another owned entry remains in the playlist
+	LoadElapsed        time.Duration
+	LoadTimeout        time.Duration
 }
 
 // playbackState maps mpv's flags onto player.BackendSnapshot.State. The
@@ -498,12 +500,17 @@ func playbackState(f playbackFlags) (string, string) {
 		f.LoadTimeout = loadTimeout
 	}
 	switch {
+	case f.AwaitingSibling && (f.IdleActive || f.CoreIdle):
+		if f.LoadElapsed < f.LoadTimeout {
+			return "loading", ""
+		}
+		return "failed", loadFailureMessage
 	case f.EOF:
 		return "ended", ""
 	case f.IdleActive && f.Stopped:
 		return "idle", ""
 	case f.IdleActive:
-		if !f.SawBusy && !f.EverStarted && f.LoadElapsed < f.LoadTimeout {
+		if ((!f.SawBusy && !f.EverStarted) || f.HasPlaylistSibling) && f.LoadElapsed < f.LoadTimeout {
 			return "loading", ""
 		}
 		return "failed", loadFailureMessage
@@ -548,9 +555,8 @@ func renderTargetSize(w, h, maxW, maxH int) (int, int) {
 // mode. Modes 1 (16:9) and 3 (4:3) force a display aspect through
 // video-aspect-override; the render target must use the same aspect or mpv
 // would letterbox inside the bitmap and the UI would then stretch those bars
-// into the picture. Modes 0 (contain) and 2 (cover) keep the source aspect:
-// the UI's Contain/Cover fit does the framing, and panscan becomes a no-op
-// inside a same-aspect target.
+// into the picture. Contain and Fill without a display size keep the source
+// aspect and let the UI frame the bitmap.
 func renderTargetForAspect(videoW, videoH, aspectMode int) (int, int) {
 	if videoW <= 0 || videoH <= 0 {
 		return 0, 0
@@ -566,6 +572,15 @@ func renderTargetForAspect(videoW, videoH, aspectMode int) (int, int) {
 		return 0, 0
 	}
 	return renderTargetSize(w, h, maxRenderWidth, maxRenderHeight)
+}
+
+// Fill renders at the tile's aspect so mpv's panscan crops the video before
+// mpv composites subtitles. Cap the tile-sized target as for source sizes.
+func renderTargetForDisplay(videoW, videoH, aspectMode, displayW, displayH int) (int, int) {
+	if aspectMode == 2 && videoW > 0 && videoH > 0 && displayW > 0 && displayH > 0 {
+		return renderTargetSize(displayW, displayH, maxRenderWidth, maxRenderHeight)
+	}
+	return renderTargetForAspect(videoW, videoH, aspectMode)
 }
 
 // frameDisplaySize resolves the frame's display dimensions from mpv's video

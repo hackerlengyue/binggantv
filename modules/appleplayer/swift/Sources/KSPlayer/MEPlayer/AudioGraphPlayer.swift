@@ -886,7 +886,7 @@ extension AudioGraphPlayer {
     private func audioPlayerDidRenderSample(sampleTimestamp _: AudioTimeStamp) {
         if let render = currentRender, let currentPreparePosition = render.timestamp(afterReading: currentRenderReadOffset) {
             if currentPreparePosition > 0 {
-                var time = render.timebase.cmtime(for: currentPreparePosition)
+                var time = render.presentationTime(for: currentPreparePosition)
                 if outputLatency != 0 {
                     time = time - CMTime(seconds: outputLatency, preferredTimescale: time.timescale)
                 }

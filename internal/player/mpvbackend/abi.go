@@ -56,9 +56,7 @@ type mpvEventLogMessage struct {
 }
 
 // mpvNode mirrors mpv_node from mpv/client.h: an 8-byte union followed by the
-// 4-byte mpv_format discriminator and tail padding. The backend reads
-// demuxer-cache-state through string sub-properties today, but the layout is
-// asserted here so any future node access starts from a verified struct.
+// 4-byte mpv_format discriminator and tail padding.
 type mpvNode struct {
 	u      uint64 // union: char*/int/int64_t/double/mpv_node_list*/mpv_byte_array*
 	format int32  // mpv_format

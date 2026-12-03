@@ -2,8 +2,152 @@ import AVFoundation
 import Testing
 @testable import KSPlayer
 
+private func replaceMedia(_ player: any MediaPlayerProtocol, with url: URL, options: KSOptions) {
+    player.replace(url: url, options: options)
+}
+
 @MainActor
+@Suite(.mediaFixture)
 struct SwiftKSPlayerLifecycleTests {
+    @Test(arguments: [false, true], [false, true])
+    func synchronousProtocolReplacementKeepsTheNewAsset(useFFmpeg: Bool, offMain: Bool) async throws {
+        let options = KSOptions()
+        options.videoDisable = true
+        let original = fixture("silent.mp4")
+        let replacement = fixture("variants.mp4")
+        let player: any MediaPlayerProtocol = useFFmpeg
+            ? KSMEPlayer(url: original, options: options)
+            : KSAVPlayer(url: original, options: options)
+        defer { player.shutdown() }
+
+        if offMain {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.global().async {
+                    replaceMedia(player, with: replacement, options: options)
+                    DispatchQueue.main.async { continuation.resume() }
+                }
+            }
+        } else {
+            replaceMedia(player, with: replacement, options: options)
+        }
+        player.prepareToPlay()
+        try await waitFor("replacement ready") { player.isReadyToPlay }
+        if let avPlayer = player as? KSAVPlayer {
+            #expect((avPlayer.player.currentItem?.asset as? AVURLAsset)?.url == replacement)
+        } else {
+            #expect(!player.tracks(mediaType: .audio).isEmpty)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func queuedAVItemEOFCannotFinishAfterSeekSettles(seekingAtReceipt: Bool) async throws {
+        let options = KSOptions()
+        options.isLoopPlay = false
+        let engine = KSAVPlayer(url: fixture("silent.mp4"), options: options)
+        defer { engine.shutdown() }
+        let probe = FinishProbe()
+        engine.delegate = probe
+        engine.prepareToPlay()
+        try await waitFor("seekable AVPlayerItem") { engine.isReadyToPlay && engine.seekable }
+        let item = try #require(engine.player.currentItem)
+        engine.pause()
+
+        var result: Bool?
+        func startSeek() {
+            engine.seek(time: 1, performSeek: { _, complete in
+                if seekingAtReceipt {
+                    DispatchQueue.main.async { complete(true) }
+                } else {
+                    complete(true)
+                }
+            }) { result = $0 }
+        }
+        // Enqueue seek settlement ahead of EOF delivery. With main blocked,
+        // the background receipt still sees either the active or old seek.
+        if seekingAtReceipt {
+            startSeek()
+            #expect(engine.playbackState == .seeking)
+        } else {
+            DispatchQueue.main.async { startSeek() }
+        }
+        let posted = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: item)
+            posted.signal()
+        }
+        let waitForPost = { posted.wait(timeout: .now() + 5) }
+        try #require(waitForPost() == .success)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+
+        #expect(result == true)
+        #expect(engine.playbackState == .paused)
+        #expect(probe.errors.isEmpty)
+        NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: item)
+        #expect(engine.playbackState == .finished)
+        #expect(probe.errors.count == 1)
+    }
+
+    @Test(arguments: [false, true])
+    func avPlayerIgnoresEOFAfterPlaybackCommandDuringSeek(plays: Bool) async throws {
+        let options = KSOptions()
+        options.isAccurateSeek = true
+        options.isLoopPlay = false
+        let engine = KSAVPlayer(url: fixture("silent.mp4"), options: options)
+        defer { engine.shutdown() }
+        engine.prepareToPlay()
+        try await waitFor("seekable AVPlayerItem") { engine.isReadyToPlay && engine.seekable }
+        let item = try #require(engine.player.currentItem)
+        // Start from the opposite intent so the command must take effect.
+        if !plays { engine.play() }
+        var result: Bool?
+        engine.seek(time: 1) { result = $0 }
+        try #require(result == nil)
+        if plays { engine.play() } else { engine.pause() }
+
+        NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: item)
+        #expect(engine.playbackState == .seeking)
+        try await waitFor("AVPlayer seek completion") { result != nil }
+        #expect(result == true)
+        #expect(engine.playbackState == (plays ? .playing : .paused))
+        if plays {
+            try await waitFor("AVPlayer advancing after seek") { engine.player.currentTime().seconds > 1.1 }
+        } else {
+            #expect(engine.player.rate == 0)
+        }
+    }
+
+    @Test func currentAVItemEOFDoesNotAdvanceDuringSeek() async throws {
+        let options = KSOptions()
+        options.registerRemoteControll = false
+        options.isLoopPlay = false
+        options.isAccurateSeek = true
+        options.firstPlayerTypeOverride = KSAVPlayer.self
+        let original = fixture("silent.mp4")
+        let next = fixture("variants.mp4")
+        let layer = KSPlayerLayer(url: original, isAutoPlay: false, options: options)
+        defer { layer.stop() }
+        layer.set(urls: [original, next], options: options)
+        layer.prepareToPlay()
+        let engine = try #require(layer.player as? KSAVPlayer)
+        try await waitFor("seekable AVPlayerItem") { engine.isReadyToPlay && engine.seekable }
+        let item = try #require(engine.player.currentItem)
+        var result: Bool?
+        layer.seek(time: 1, autoPlay: false) { result = $0 }
+        try #require(engine.playbackState == .seeking)
+
+        NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: item)
+        #expect(layer.url == original)
+        #expect(engine.playbackState == .seeking)
+        try await waitFor("AVPlayer seek completion") { result != nil }
+        #expect(result == true)
+        #expect(engine.player.currentItem === item)
+
+        NotificationCenter.default.post(name: .AVPlayerItemDidPlayToEndTime, object: item)
+        #expect(layer.url == next)
+    }
+
     @Test func failureNotificationWithoutAnErrorStartsFallback() throws {
         let options = KSOptions()
         options.registerRemoteControll = false

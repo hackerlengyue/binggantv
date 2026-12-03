@@ -4,7 +4,47 @@ import Testing
 @testable import KSPlayer
 
 @MainActor
+@Suite(.mediaFixture)
 struct SwiftMEPlayerEmbeddedSubtitleTests {
+    @Test func snapshotRemainsPausedUntilOrdinarySeekSettles() async throws {
+        let view = ApplePlayerView(frame: NSRect(x: 0, y: 0, width: 640, height: 360))
+        defer { try? view.close() }
+        try view.open(req: request(engine: "ksplayer"))
+        let layer = try #require(view.playerLayer)
+        layer.prepareToPlay()
+        try await waitFor("buffered engine") { layer.player.seekable && layer.player.loadState == .playable }
+        view.pause()
+
+        view.seek(posSec: 1.2)
+        try #require(layer.player.playbackState == .seeking)
+        view.play()
+        #expect(layer.player.playbackState == .seeking)
+        #expect(view.snapshot().state == "paused")
+
+        try await waitFor("playing snapshot after seek") { view.snapshot().state == "playing" }
+        #expect(layer.player.isPlaying)
+    }
+
+    @Test func snapshotRemainsPausedUntilEOFRewindCompletes() async throws {
+        let view = ApplePlayerView(frame: NSRect(x: 0, y: 0, width: 640, height: 360))
+        defer { try? view.close() }
+        try view.open(req: request(engine: "ksplayer"))
+        let layer = try #require(view.playerLayer)
+        layer.prepareToPlay()
+        try await waitFor("seekable engine") { layer.player.isReadyToPlay && layer.player.seekable }
+        layer.finish(player: layer.player, error: nil)
+        view.pause()
+
+        view.play()
+        #expect(layer.player.playbackState == .seeking)
+        #expect(layer.state == .paused)
+        #expect(view.snapshot().state == "paused")
+
+        try await waitFor("playing snapshot after rewind") { view.snapshot().state == "playing" }
+        #expect(layer.state == .bufferFinished)
+        #expect(layer.player.isPlaying)
+    }
+
     @Test func selectedEmbeddedTextFollowsPlaybackAndSeeks() async throws {
         let view = ApplePlayerView(frame: NSRect(x: 0, y: 0, width: 640, height: 360))
         defer { try? view.close() }
@@ -114,6 +154,59 @@ struct SwiftMEPlayerEmbeddedSubtitleTests {
         }
         try await waitFor("player deinit") { owner == nil }
         #expect(overlay.isHidden && overlay.superview == nil)
+    }
+
+    @Test func pictureInPictureMovesVisibleEmbeddedSubtitleWithRenderer() async throws {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 360),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let inlineBounds = try #require(window.contentView).bounds
+        let view = ApplePlayerView(frame: inlineBounds)
+        window.contentView = view
+        defer {
+            try? view.close()
+            window.close()
+        }
+        try view.open(req: request(engine: "ksplayer"))
+        let layer = try #require(view.playerLayer)
+        let player = try #require(layer.player as? KSMEPlayer)
+        let renderer = try #require(player.videoOutput)
+        layer.prepareToPlay()
+        try await waitFor("PiP to become available") { view.snapshot().piPSupported }
+        let overlay = try #require(view.subviews.compactMap { $0 as? EmbeddedSubtitleView }.first)
+        let label = try #require(overlay.subviews.compactMap { $0 as? NSTextField }.first)
+        let track = try #require(player.tracks(mediaType: .subtitle).first as? FFmpegAssetTrack)
+        let decoder = try #require(track.subtitle)
+        view.selectSubtitleTrack(trackID: Int(track.trackID))
+        try await waitFor("subtitle selection seek") { player.playbackState != .seeking }
+        let cue = SubtitlePart(1.2, 1.8, attributedString: NSAttributedString(string: "PiP caption"))
+        decoder.outputRenderQueue.push(SubtitleFrame(part: cue, timebase: track.timebase))
+        view.player(layer: layer, currentTime: 1.3, totalTime: 2)
+        try #require(!overlay.isHidden && label.stringValue == "PiP caption")
+
+        try view.togglePictureInPicture()
+        let panel = try #require(renderer.window as? PictureInPicturePanel)
+        let content = try #require(panel.contentView)
+        #expect(overlay.superview === content)
+        let videoIndex = try #require(content.subviews.firstIndex { $0 === renderer })
+        let subtitleIndex = try #require(content.subviews.firstIndex { $0 === overlay })
+        #expect(videoIndex < subtitleIndex)
+        #expect(!overlay.isHidden && label.stringValue == "PiP caption")
+
+        panel.setContentSize(NSSize(width: 320, height: 180))
+        view.setFrameSize(NSSize(width: 800, height: 450))
+        view.layoutSubtreeIfNeeded()
+        content.layoutSubtreeIfNeeded()
+        #expect(overlay.frame == content.bounds)
+
+        panel.close()
+        #expect(overlay.superview === view)
+        let videoHost = try #require(renderer.superview)
+        let inlineVideoIndex = try #require(view.subviews.firstIndex { $0 === videoHost })
+        let inlineSubtitleIndex = try #require(view.subviews.firstIndex { $0 === overlay })
+        #expect(inlineVideoIndex < inlineSubtitleIndex)
+        #expect(overlay.frame == videoHost.frame)
     }
 
     private func request(engine: String) -> OpenRequest {

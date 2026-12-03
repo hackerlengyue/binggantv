@@ -106,7 +106,7 @@ var dictEnExtra1 = map[string]string{
 	"已加载 %d 个内置台标":       "Loaded %d built-in logos",
 	"已安装":                "Installed",
 	"已安装 %d / %d 个本地模型":  "%d / %d local models installed",
-	"已导出备份到 ":            "Backup exported to ",
+	"已导出备份到 %s":          "Backup exported to %s",
 	"已恢复全部默认设置":          "All default settings restored",
 	"已恢复备份：%d 个配置、%d 个收藏、%d 个代理": "Backup restored: %d configs, %d favorites, %d proxies",
 	"已打开模型下载页：":                  "Opened model download page: ",

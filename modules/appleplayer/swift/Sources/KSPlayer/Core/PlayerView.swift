@@ -143,6 +143,7 @@ open class PlayerView: UIView, KSPlayerLayerDelegate, KSSliderDelegate {
     }
 
     open func resetPlayer() {
+        playerLayer?.cancelPendingSourceCommands()
         pause()
         totalTime = 0.0
     }

@@ -315,11 +315,12 @@ const (
 // cue, whichever comes first. flush publishes the remainder (call it at EOF);
 // stop drops anything left and disarms the timer.
 type embeddedCueBatcher struct {
-	mu      sync.Mutex
-	pending []subtitle.Cue
-	timer   *time.Timer
-	stopped bool
-	publish func([]subtitle.Cue)
+	mu        sync.Mutex
+	publishMu sync.Mutex
+	pending   []subtitle.Cue
+	timer     *time.Timer
+	stopped   bool
+	publish   func([]subtitle.Cue)
 }
 
 func newEmbeddedCueBatcher(publish func([]subtitle.Cue)) *embeddedCueBatcher {
@@ -333,19 +334,21 @@ func (b *embeddedCueBatcher) add(cue subtitle.Cue) {
 		return
 	}
 	b.pending = append(b.pending, cue)
-	var batch []subtitle.Cue
-	if len(b.pending) >= embeddedCueBatchSize {
-		batch = b.takeLocked()
-	} else if b.timer == nil {
+	flushNow := len(b.pending) >= embeddedCueBatchSize
+	if !flushNow && b.timer == nil {
 		b.timer = time.AfterFunc(embeddedCueBatchInterval, b.flush)
 	}
 	b.mu.Unlock()
-	if len(batch) > 0 {
-		b.publish(batch)
+	if flushNow {
+		b.flush()
 	}
 }
 
 func (b *embeddedCueBatcher) flush() {
+	// Serialize take+publish so a size-triggered batch from add() can never
+	// overtake an in-flight timer flush and reverse equal-start cue precedence.
+	b.publishMu.Lock()
+	defer b.publishMu.Unlock()
 	b.mu.Lock()
 	var batch []subtitle.Cue
 	if !b.stopped {

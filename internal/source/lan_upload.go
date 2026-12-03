@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -28,6 +29,9 @@ const lanMaxRequestBodyBytes = maxPlaylistBytes + (1 << 20) // playlist cap + mu
 // (2 × 64 MiB plus multipart overhead) so a burst of LAN peers cannot exhaust memory.
 const maxConcurrentLANUploads = 2
 
+// Charge pending uploads by payload bytes, including requests being parsed.
+const maxPendingLANUploadBytes = 2 * maxPlaylistBytes
+
 // lanPreAuthFormBytes bounds the urlencoded body that is read while the session token is
 // still unverified. Multipart payload parts are refused up front instead.
 const lanPreAuthFormBytes = 4 << 20
@@ -44,6 +48,65 @@ const lanPreAuthMultipartBytes = 16 << 10
 
 const lanTitleMaxBytes = 4096
 
+const defaultLANUploadTitle = "局域网上传配置"
+
+// lanUploadMetadataOverheadBytes accounts for fixed per-upload retained
+// metadata (title/payload headers and release closure) so many tiny uploads
+// cannot bypass the pending upload budget.
+const lanUploadMetadataOverheadBytes = 256
+
+// errLANUploadBudgetExceeded reports that staging the next buffer would exceed
+// the request's pending-upload reservation. It aborts the read before the
+// larger allocation happens.
+var errLANUploadBudgetExceeded = errors.New("LAN upload pending budget exceeded")
+
+func retainedLANUploadBytes(title string, raw []byte) int64 {
+	return int64(cap(raw)) + int64(len(title)) + lanUploadMetadataOverheadBytes
+}
+
+// lanUploadChargedCap reports how many bytes of a staged buffer the pending
+// reservation charges. The fixed initial read chunk is bounded by the upload
+// slot itself, so only growth beyond it has to be reserved.
+func lanUploadChargedCap(b []byte) int64 {
+	if cap(b) <= readLimitedReadChunk {
+		return 0
+	}
+	return int64(cap(b))
+}
+
+// lanUploadBufferPeakBytes bounds the live bytes a staged upload occupies while
+// it is read into memory. readLimitedAtMost grows its buffer geometrically
+// (keeping the previous buffer alive while copying into the next), and an
+// over-capacity buffer is compacted once before it is retained. A payload just
+// above 32 MiB is therefore briefly held as a 64 MiB buffer plus a 32 MiB copy.
+// The pending budget charges this peak so concurrent uploads cannot spike past
+// the memory cap.
+func lanUploadBufferPeakBytes(size int64) int64 {
+	if size <= 0 {
+		return 0
+	}
+	limit := int64(maxPlaylistBytes)
+	if size > limit {
+		size = limit
+	}
+	capacity := int64(readLimitedReadChunk)
+	if size <= capacity {
+		// The fixed initial read chunk is bounded by the upload slot itself;
+		// only growth beyond it has to be charged.
+		return size
+	}
+	peak := size
+	for capacity < size {
+		grown := capacity + min(capacity, limit-capacity)
+		peak = max(peak, capacity+grown) // old buffer stays live during the copy
+		capacity = grown
+	}
+	if capacity > size {
+		peak = max(peak, capacity+size) // final compaction copy
+	}
+	return peak
+}
+
 // Server-side pacing for POST /upload. ReadTimeout and WriteTimeout are whole-request
 // deadlines that start when the request headers arrive, so a playlist-sized upload on a
 // slow link needs both extended: the read deadline is renewed while the client keeps
@@ -57,12 +120,92 @@ var (
 
 // LANUploadServer serves a zero-CDN local web page for uploading .m3u/.txt playlists from phones or PCs.
 type LANUploadServer struct {
-	mu        sync.Mutex
-	server    *http.Server
-	listener  net.Listener
-	addrURL   string
-	token     string
-	uploadSem chan struct{}
+	mu       sync.Mutex
+	server   *http.Server
+	listener net.Listener
+	addrURL  string
+	token    string
+	pending  *lanUploadBudget
+}
+
+type lanUploadBudget struct {
+	mu     sync.Mutex
+	limit  int64
+	used   int64
+	closed bool
+}
+
+type lanUploadReservation struct {
+	budget *lanUploadBudget
+	bytes  int64
+}
+
+func (b *lanUploadBudget) reserve(size int64) *lanUploadReservation {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed || size > b.limit-b.used {
+		return nil
+	}
+	b.used += size
+	return &lanUploadReservation{budget: b, bytes: size}
+}
+
+// resize adjusts the reservation to size bytes, or releases it when size is
+// zero. Releasing it twice or after server shutdown is harmless.
+func (r *lanUploadReservation) resize(size int64) bool {
+	if size < 0 {
+		return false
+	}
+	b := r.budget
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.closed {
+		return false
+	}
+	delta := size - r.bytes
+	if delta > b.limit-b.used {
+		return false
+	}
+	b.used += delta
+	r.bytes = size
+	return true
+}
+
+func (b *lanUploadBudget) close() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.closed = true
+	b.used = 0
+}
+
+// multipart.Reader may return a bare io.EOF from a truncated part header.
+// Reserve raw EOF for the valid closing delimiter without a trailing newline.
+// A closing delimiter with a newline is recognized by multipart.Reader itself.
+type lanMultipartBody struct {
+	io.ReadCloser
+	finalLine []byte
+	tail      []byte
+	overflow  bool
+}
+
+func (b *lanMultipartBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	tail := p[:n]
+	if i := bytes.LastIndexByte(tail, '\n'); i >= 0 {
+		b.tail = b.tail[:0]
+		b.overflow = false
+		tail = tail[i+1:]
+	}
+	// The standard multipart reader itself rejects boundary lines above 4 KiB.
+	if len(b.tail)+len(tail) > 4096 {
+		b.overflow = true
+	} else if !b.overflow {
+		b.tail = append(b.tail, tail...)
+	}
+	if err == io.EOF && (b.overflow || !bytes.Equal(bytes.TrimRight(b.tail, " \t"), b.finalLine)) {
+		err = io.ErrUnexpectedEOF
+	}
+	return n, err
 }
 
 func newLANUploadToken() string {
@@ -153,7 +296,8 @@ func sanitizeLANUploadTitle(title string) string {
 	return strings.TrimSpace(out.String())
 }
 
-// truncateUTF8Bytes caps s to at most maxBytes without splitting a multi-byte UTF-8 rune.
+// truncateUTF8Bytes caps s to at most maxBytes without splitting a multi-byte UTF-8 rune,
+// returning a compact copy so callers never retain a much larger backing string.
 func truncateUTF8Bytes(s string, maxBytes int) string {
 	if maxBytes <= 0 || len(s) <= maxBytes {
 		return s
@@ -162,7 +306,7 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 	for n > 0 && !utf8.RuneStart(s[n]) {
 		n--
 	}
-	return strings.TrimSpace(s[:n])
+	return strings.Clone(strings.TrimSpace(s[:n]))
 }
 
 // StartLANUploadServer starts an embedded HTTP upload server on a random free port (or addr if specified).
@@ -171,6 +315,24 @@ func truncateUTF8Bytes(s string, maxBytes int) string {
 // X-Upload-Token header, the token query parameter, or a form field that precedes any payload, so an
 // unverified request never makes the desktop buffer a playlist-sized body.
 func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []byte) error) (*LANUploadServer, error) {
+	if onUpload == nil {
+		return StartLANUploadServerWithRelease(listenAddr, nil)
+	}
+	// The legacy callback is synchronous: it cannot retain the payload past its
+	// return, so release the reservation as soon as it finishes instead of
+	// charging every successful upload until server shutdown. Callers that keep
+	// the payload must use StartLANUploadServerWithRelease.
+	return StartLANUploadServerWithRelease(listenAddr, func(title string, raw []byte, release func()) error {
+		err := onUpload(title, raw)
+		release()
+		return err
+	})
+}
+
+// StartLANUploadServerWithRelease accepts the same uploads as StartLANUploadServer.
+// A successful callback owns the reservation until it calls release after confirming
+// or discarding the upload. A failed callback and server shutdown release it automatically.
+func StartLANUploadServerWithRelease(listenAddr string, onUpload func(title string, raw []byte, release func()) error) (*LANUploadServer, error) {
 	if listenAddr == "" {
 		listenAddr = "0.0.0.0:0"
 	}
@@ -180,6 +342,7 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 	}
 	sessionToken := newLANUploadToken()
 	uploadSem := make(chan struct{}, maxConcurrentLANUploads)
+	pending := &lanUploadBudget{limit: maxPendingLANUploadBytes}
 	preAuthFormSem := make(chan struct{}, maxConcurrentLANPreAuthForms)
 	preAuthMultipartSem := make(chan struct{}, maxConcurrentLANPreAuthMultipart)
 
@@ -197,22 +360,59 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 		setLANUploadHeaders(w)
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		// Only authenticated requests may occupy a playlist-sized upload slot.
-		hasSlot := false
+		var reservation *lanUploadReservation
+		// preAuthReservation covers a urlencoded body that has to be read before
+		// the token inside it can be verified. It is released as soon as the
+		// upload slot's own reservation takes over.
+		var preAuthReservation *lanUploadReservation
+		retained := false
+		// chargePending raises the active reservation to cover size bytes that
+		// are live (or about to be allocated) right now. Unlike the slot's
+		// initial estimate, this charges the cumulative simultaneous peak: each
+		// grow call adds the bytes of the buffers that stay live next to the
+		// buffer being reallocated.
+		chargePending := func(size int64) bool {
+			return reservation.bytes >= size || reservation.resize(size)
+		}
+		ct := r.Header.Get("Content-Type")
+		multipartUpload := strings.HasPrefix(strings.ToLower(ct), "multipart/")
 		takeSlot := func() bool {
-			if hasSlot {
+			if reservation != nil {
 				return true
 			}
 			select {
 			case uploadSem <- struct{}{}:
-				hasSlot = true
-				return true
 			default:
 				lanUploadReply(w, "上传通道繁忙，请稍后重试", http.StatusServiceUnavailable)
 				return false
 			}
+			if preAuthReservation != nil {
+				reservation, preAuthReservation = preAuthReservation, nil
+				return true
+			}
+			slotBytes := lanFormBaseBytes
+			if multipartUpload && r.ContentLength >= 0 {
+				size := min(int64(maxPlaylistBytes), r.ContentLength+slotBytes)
+				slotBytes = lanUploadBufferPeakBytes(size)
+			}
+			// Unknown-length (chunked) multipart uploads start with the small
+			// metadata reservation above instead of reserving the whole playlist
+			// peak: readPayloadPart charges every buffer growth and the final
+			// compaction incrementally, so a small chunked body is not refused
+			// just because a full-size upload would not fit next to pending ones.
+			reservation = pending.reserve(slotBytes)
+			if reservation == nil {
+				<-uploadSem
+				lanUploadReply(w, "待确认上传已达容量上限，请处理后重试", http.StatusServiceUnavailable)
+				return false
+			}
+			return true
 		}
 		defer func() {
-			if hasSlot {
+			if reservation != nil {
+				if !retained {
+					reservation.resize(0)
+				}
 				<-uploadSem
 			}
 		}()
@@ -220,7 +420,7 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 		// also allow form-field "token" for standard HTML form posts.
 		headerOrQueryTok := strings.TrimSpace(r.Header.Get("X-Upload-Token"))
 		if headerOrQueryTok == "" {
-			headerOrQueryTok = strings.TrimSpace(r.URL.Query().Get("token"))
+			headerOrQueryTok = lanUploadQueryToken(r.URL.RawQuery)
 		}
 		tokenVerified := validLANToken(sessionToken, headerOrQueryTok)
 
@@ -230,7 +430,6 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 		}
 
 		// Enforce a hard request body cap BEFORE reading multipart parts to prevent disk/memory abuse.
-		// The cap must stay outermost: ParseForm lifts its own 10 MiB limit only for a MaxBytesReader.
 		pacedBody := &lanUploadBody{
 			ReadCloser:   r.Body,
 			rc:           http.NewResponseController(w),
@@ -259,8 +458,7 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 		// buffer twice the playlist cap (a file part plus a content part).
 		remaining := int64(maxPlaylistBytes)
 
-		ct := strings.ToLower(r.Header.Get("Content-Type"))
-		if strings.HasPrefix(ct, "multipart/") {
+		if multipartUpload {
 			// Stream multipart parts directly via MultipartReader so large text pastes (up to 64 MiB)
 			// do not hit ParseMultipartForm's small non-file memory limit or spill temp files to disk.
 			var releasePreAuthMultipart func()
@@ -281,10 +479,28 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 					return
 				}
 			}
+			_, params, _ := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			r.Body = &lanMultipartBody{ReadCloser: r.Body, finalLine: []byte("--" + params["boundary"] + "--")}
 			mr, err := r.MultipartReader()
 			if err != nil {
 				lanUploadReply(w, "解析表单失败："+err.Error(), http.StatusBadRequest)
 				return
+			}
+			// readPayloadPart charges the growth peak of one payload part while
+			// every completed part buffer is still reachable. An 8 MiB file
+			// followed by a 16 MiB content part therefore reserves the 64 MiB
+			// cumulative peak, not one part's 56 MiB estimate. The fixed initial
+			// read chunk stays exempt, exactly as it is for
+			// lanUploadBufferPeakBytes.
+			livePayload := func() int64 { return lanUploadChargedCap(fileRaw) + lanUploadChargedCap(contentRaw) }
+			readPayloadPart := func(part io.Reader, limit int64) ([]byte, error) {
+				live := livePayload()
+				return readLimitedAtMostGrow(part, limit, func(prevCap, nextCap int64) error {
+					if !chargePending(live + prevCap + nextCap) {
+						return errLANUploadBudgetExceeded
+					}
+					return nil
+				})
 			}
 			if !tokenVerified {
 				pacedBody.preAuth = &io.LimitedReader{R: pacedBody.ReadCloser, N: lanPreAuthMultipartBytes}
@@ -292,7 +508,7 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 			sawPart := false
 			for {
 				part, err := mr.NextPart()
-				if errors.Is(err, io.EOF) {
+				if err == io.EOF {
 					break
 				}
 				if err != nil {
@@ -320,6 +536,18 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 				}
 				switch name {
 				case "token":
+					if tokenVerified {
+						if _, rerr := io.Copy(io.Discard, part); rerr != nil {
+							var maxErr *http.MaxBytesError
+							if errors.As(rerr, &maxErr) {
+								lanUploadReply(w, fmt.Sprintf("上传内容超过上限（最大 %d MiB）", maxPlaylistBytes>>20), http.StatusRequestEntityTooLarge)
+								return
+							}
+							lanUploadReply(w, "解析表单失败："+rerr.Error(), http.StatusBadRequest)
+							return
+						}
+						continue
+					}
 					b, rerr := readLimitedStrict(part, 256)
 					if rerr != nil {
 						lanUploadReply(w, "上传令牌无效或已过期", http.StatusForbidden)
@@ -344,11 +572,15 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 					}
 					title = strings.TrimSpace(string(b))
 				case "file", "content":
-					b, rerr := readLimitedAtMost(part, remaining)
+					b, rerr := readPayloadPart(part, remaining)
 					if rerr != nil {
 						// Closing an unread Part drains its body. Reply as soon as
 						// the limit is crossed and let the HTTP server close the request.
 						var maxErr *http.MaxBytesError
+						if errors.Is(rerr, errLANUploadBudgetExceeded) {
+							lanUploadReply(w, "待确认上传已达容量上限，请处理后重试", http.StatusServiceUnavailable)
+							return
+						}
 						if errors.Is(rerr, errPlaylistTooLarge) || errors.As(rerr, &maxErr) {
 							lanUploadReply(w, fmt.Sprintf("上传内容超过上限（最大 %d MiB）", maxPlaylistBytes>>20), http.StatusRequestEntityTooLarge)
 							return
@@ -412,40 +644,70 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 					return
 				}
 				r.Body = http.MaxBytesReader(w, r.Body, lanPreAuthFormBytes)
-			}
-			if err := r.ParseForm(); err != nil {
-				var maxErr *http.MaxBytesError
-				if errors.As(err, &maxErr) {
-					if !tokenVerified {
-						lanUploadReply(w, "上传令牌无效或已过期", http.StatusForbidden)
-						return
-					}
-					lanUploadReply(w, fmt.Sprintf("上传内容超过上限（最大 %d MiB）", maxPlaylistBytes>>20), http.StatusRequestEntityTooLarge)
+				preAuthReservation = pending.reserve(lanFormBaseBytes)
+				if preAuthReservation == nil {
+					lanUploadReply(w, "待确认上传已达容量上限，请处理后重试", http.StatusServiceUnavailable)
 					return
 				}
-				lanUploadReply(w, "解析表单失败："+err.Error(), http.StatusBadRequest)
+				defer func() {
+					if preAuthReservation != nil {
+						preAuthReservation.resize(0)
+					}
+				}()
+			}
+			formReservation := reservation
+			if formReservation == nil {
+				formReservation = preAuthReservation
+			}
+			var form lanUploadForm
+			mediaType := ""
+			var err error
+			if ct != "" {
+				mediaType, _, err = mime.ParseMediaType(ct)
+			}
+			if err == nil && mediaType == "application/x-www-form-urlencoded" {
+				err = form.read(r.Body, formReservation)
+			}
+			if err == nil && r.URL.RawQuery != "" {
+				err = form.read(strings.NewReader(r.URL.RawQuery), formReservation)
+			}
+			if err != nil {
+				var maxErr *http.MaxBytesError
+				switch {
+				case errors.Is(err, errLANUploadBudgetExceeded):
+					lanUploadReply(w, "待确认上传已达容量上限，请处理后重试", http.StatusServiceUnavailable)
+				case errors.Is(err, errLANFormToken) || !tokenVerified && errors.As(err, &maxErr):
+					lanUploadReply(w, "上传令牌无效或已过期", http.StatusForbidden)
+				case errors.Is(err, errPlaylistTooLarge) || errors.As(err, &maxErr):
+					lanUploadReply(w, fmt.Sprintf("上传内容超过上限（最大 %d MiB）", maxPlaylistBytes>>20), http.StatusRequestEntityTooLarge)
+				case errors.Is(err, errLANFormTitle):
+					lanUploadReply(w, "标题长度超出限制", http.StatusBadRequest)
+				default:
+					lanUploadReply(w, "解析表单失败："+err.Error(), http.StatusBadRequest)
+				}
 				return
 			}
-			if validLANToken(sessionToken, strings.TrimSpace(r.FormValue("token"))) {
+			if !tokenVerified && !form.tooLong[lanFormToken] && validLANToken(sessionToken, strings.TrimSpace(string(form.values[lanFormToken]))) {
 				if !takeSlot() {
 					return
 				}
 				tokenVerified = true
-				// The upload slot now bounds this request, exactly as it does on the
-				// multipart path. Holding the pre-auth slot through the upload
-				// callback would starve other unauthenticated forms.
 				if releasePreAuthForm != nil {
 					releasePreAuthForm()
 					releasePreAuthForm = nil
 				}
 			}
-			rawTitle := r.FormValue("title")
-			if len(rawTitle) > lanTitleMaxBytes {
+			if !tokenVerified {
+				lanUploadReply(w, "上传令牌无效或已过期", http.StatusForbidden)
+				return
+			}
+			rawTitle, titleErr := form.title()
+			if titleErr != nil {
 				lanUploadReply(w, "标题长度超出限制", http.StatusBadRequest)
 				return
 			}
-			title = strings.TrimSpace(rawTitle)
-			contentRaw = []byte(r.FormValue("content"))
+			title = string(bytes.TrimSpace(rawTitle))
+			contentRaw = form.values[lanFormContent]
 		}
 		if !tokenVerified {
 			lanUploadReply(w, "上传令牌无效或已过期", http.StatusForbidden)
@@ -453,6 +715,7 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 		}
 
 		var raw []byte
+		trimmedStart := false
 		if hasFile {
 			raw = fileRaw
 			if title == "" && fileHeader != "" {
@@ -473,8 +736,11 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 				}
 				raw = contentRaw
 			} else {
-				text := strings.TrimSpace(string(contentRaw))
-				if text == "" {
+				// Trim in place: converting a multipart part to a string and
+				// back allocates another full-size payload copy outside every
+				// growth check. Any retained exact-size copy is charged below.
+				text := bytes.TrimSpace(contentRaw)
+				if len(text) == 0 {
 					lanUploadReply(w, "请选择文件或粘贴直播源文本", http.StatusBadRequest)
 					return
 				}
@@ -482,22 +748,50 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 					lanUploadReply(w, fmt.Sprintf("上传内容超过上限（最大 %d MiB）", maxPlaylistBytes>>20), http.StatusRequestEntityTooLarge)
 					return
 				}
-				raw = []byte(text)
+				trimmedStart = &text[0] != &contentRaw[0]
+				raw = text
 			}
 		}
 
-		if title == "" {
-			title = "局域网上传配置"
+		if title != "" {
+			title = strings.Clone(truncateUTF8Bytes(sanitizeLANUploadTitle(title), lanTitleMaxBytes))
 		}
-		title = truncateUTF8Bytes(sanitizeLANUploadTitle(title), lanTitleMaxBytes)
 		if title == "" {
-			title = "局域网上传配置"
+			title = defaultLANUploadTitle
 		}
 		if onUpload != nil {
-			if err := onUpload(title, raw); err != nil {
+			// A slice advanced by TrimSpace still pins the original allocation,
+			// even if its remaining capacity equals its length.
+			compactMultipart := multipartUpload && (trimmedStart || cap(raw) != len(raw))
+			compactForm := !multipartUpload && len(raw) <= cap(contentRaw)/2
+			if compactMultipart || compactForm {
+				live := lanUploadChargedCap(fileRaw) + lanUploadChargedCap(contentRaw)
+				if compactForm {
+					live = retainedLANUploadBytes(title, contentRaw)
+				}
+				if !chargePending(live + int64(len(raw))) {
+					lanUploadReply(w, "待确认上传已达容量上限，请处理后重试", http.StatusServiceUnavailable)
+					return
+				}
+				compact := make([]byte, len(raw))
+				copy(compact, raw)
+				raw = compact
+			} else if trimmedStart {
+				// The form retains most of its buffer. Reuse it from the
+				// original start so the retained charge includes its full capacity.
+				copy(contentRaw, raw)
+				raw = contentRaw[:len(raw)]
+			}
+			fileRaw, contentRaw = nil, nil
+			if !reservation.resize(retainedLANUploadBytes(title, raw)) {
+				lanUploadReply(w, "待确认上传已达容量上限，请处理后重试", http.StatusServiceUnavailable)
+				return
+			}
+			if err := onUpload(title, raw, func() { reservation.resize(0) }); err != nil {
 				lanUploadReply(w, "导入失败："+err.Error(), http.StatusUnprocessableEntity)
 				return
 			}
+			retained = true
 		}
 		_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(lanUploadWriteTimeout))
 		w.WriteHeader(http.StatusOK)
@@ -529,11 +823,11 @@ func StartLANUploadServer(listenAddr string, onUpload func(title string, raw []b
 	u := "http://" + net.JoinHostPort(host, strconv.Itoa(port)) + "/?token=" + sessionToken
 
 	s := &LANUploadServer{
-		server:    srv,
-		listener:  ln,
-		addrURL:   u,
-		token:     sessionToken,
-		uploadSem: uploadSem,
+		server:   srv,
+		listener: ln,
+		addrURL:  u,
+		token:    sessionToken,
+		pending:  pending,
 	}
 	go func() {
 		_ = srv.Serve(ln)
@@ -578,6 +872,9 @@ func (s *LANUploadServer) Close() error {
 	s.mu.Lock()
 	srv := s.server
 	s.server = nil
+	if s.pending != nil {
+		s.pending.close()
+	}
 	s.mu.Unlock()
 	if srv == nil {
 		return nil

@@ -95,7 +95,18 @@ type SourceSpec struct {
 	ForceRefresh                 bool        // bypass cached XMLTV for this lookup
 	CacheValid                   func() bool // whether the transport still permits committing this guide
 	NativeHops                   func() map[string]string
-	ValidateHops                 func(map[string]string) bool
+	// ValidateHops accepts or rejects a set of native proxy decisions. The map
+	// handed to it from a disk warmup uses the disk .hops contract: keys are
+	// scheme+host+path only, with userinfo, query strings and fragments
+	// stripped.
+	ValidateHops func(map[string]string) bool
+	// ValidateHopsCanonicalOnly opts into persisting hop metadata to disk even
+	// when a live hop URL had userinfo, query string or fragment stripped to
+	// form its scheme+host+path disk key. Leave false (the default) whenever
+	// ValidateHops may inspect query parameters (for example, OS PAC rules),
+	// so query/userinfo/fragment-bearing hops stay memory-only and a future
+	// policy change cannot misvalidate a stripped key.
+	ValidateHopsCanonicalOnly bool
 }
 
 const (
@@ -288,18 +299,26 @@ func (m *Manager) Lookup(ctx context.Context, client *http.Client, ch model.Chan
 	return m.lookup(ctx, client, ch, sources, now, lookupDay{})
 }
 
+func isSelectableEPGDate(now, date time.Time) (day time.Time, ok bool) {
+	loc := date.Location()
+	if loc == nil {
+		loc = time.Local
+	}
+	day = civilDayStart(date, loc)
+	today := civilDayStart(now.In(loc), loc)
+	if day.After(today) || day.Before(addCivilDays(today, -MaxEPGBackfillDays)) {
+		return day, false
+	}
+	return day, true
+}
+
 // LookupForDate resolves the programmes for one civil day (today or up to
 // MaxEPGBackfillDays ago), as needed by the catch-up EPG drawer. DIYP sources
 // are queried with the target date and cached per (URL, channel, date); other
 // sources are matched normally and filtered to the requested day.
 func (m *Manager) LookupForDate(ctx context.Context, client *http.Client, ch model.Channel, sources []SourceSpec, now, date time.Time) LookupResult {
-	loc := date.Location()
-	if loc == nil {
-		loc = time.Local
-	}
-	day := civilDayStart(date, loc)
-	today := civilDayStart(now.In(loc), loc)
-	if day.After(today) || day.Before(addCivilDays(today, -MaxEPGBackfillDays)) {
+	day, ok := isSelectableEPGDate(now, date)
+	if !ok {
 		result := LookupResult{Attempts: make([]AttemptResult, len(sources))}
 		for i, spec := range sources {
 			result.Attempts[i] = AttemptResult{
@@ -363,8 +382,18 @@ func (m *Manager) lookup(ctx context.Context, client *http.Client, ch model.Chan
 	for i, spec := range sources {
 		result.Attempts[i].SourceURL = diagnosticSourceURL(spec)
 	}
+	var (
+		hasExpired        bool
+		expiredUsedDIYP   bool
+		expiredPrograms   []Programme
+		expiredSourceURL  string
+		expiredMatchField string
+		expiredMatchValue string
+		canceled          bool
+	)
 	for i, spec := range sources {
 		if ctx.Err() != nil {
+			canceled = true
 			break
 		}
 		attempt := &result.Attempts[i]
@@ -372,6 +401,14 @@ func (m *Manager) lookup(ctx context.Context, client *http.Client, ch model.Chan
 		started := time.Now()
 		programs, err := m.lookupSource(ctx, client, ch, spec, now, day, attempt, version)
 		attempt.Duration = time.Since(started)
+		if ctx.Err() != nil {
+			if err == nil || !errors.Is(err, ctx.Err()) {
+				err = ctx.Err()
+			}
+			attempt.FromCache = false
+			attempt.MatchField = ""
+			attempt.MatchValue = ""
+		}
 		var shiftedAcrossZero bool
 		if err == nil {
 			offset, _ := parseTVGShift(ch[model.KeyTvgShift])
@@ -395,6 +432,10 @@ func (m *Manager) lookup(ctx context.Context, client *http.Client, ch model.Chan
 			// A DIYP schedule that did not survive the lookup's day filter is not
 			// a successful DIYP result.
 			attempt.IsDIYP = false
+			if isContextCancelError(ctx, err) {
+				canceled = true
+				break
+			}
 			continue
 		}
 		attempt.Success = true
@@ -407,13 +448,15 @@ func (m *Manager) lookup(ctx context.Context, client *http.Client, ch model.Chan
 		}
 		if !day.explicit && current == nil && next == nil &&
 			(attempt.IsDIYP || attempt.MatchField == model.KeyStreamID || !hasProgrammeOnDay(programs, today)) {
-			// Keep the first expired match in case no later source can
-			// supply a programme today or an upcoming programme.
-			if result.Programs == nil {
-				result.UsedDIYP = attempt.IsDIYP
-				result.Programs = programs
-				result.SourceURL = attempt.SourceURL
-				result.MatchField, result.MatchValue = attempt.MatchField, attempt.MatchValue
+			// Keep the first expired match locally in case no later source can
+			// supply a programme today or an upcoming programme. Do not publish
+			// it onto result until fallback completes without cancellation.
+			if !hasExpired {
+				hasExpired = true
+				expiredUsedDIYP = attempt.IsDIYP
+				expiredPrograms = programs
+				expiredSourceURL = attempt.SourceURL
+				expiredMatchField, expiredMatchValue = attempt.MatchField, attempt.MatchValue
 			}
 			continue
 		}
@@ -424,6 +467,13 @@ func (m *Manager) lookup(ctx context.Context, client *http.Client, ch model.Chan
 		result.MatchField = attempt.MatchField
 		result.MatchValue = attempt.MatchValue
 		break
+	}
+	if !canceled && result.Programs == nil && hasExpired {
+		result.UsedDIYP = expiredUsedDIYP
+		result.Programs = expiredPrograms
+		result.SourceURL = expiredSourceURL
+		result.MatchField = expiredMatchField
+		result.MatchValue = expiredMatchValue
 	}
 	return result
 }
@@ -446,56 +496,200 @@ func (m *Manager) lookupSource(ctx context.Context, client *http.Client, ch mode
 	switch kind {
 	case formatXMLTV:
 		var diypErr error
+		var diypFallback []Programme
+		var diypField, diypValue string
+		var diypFromCache bool
+		var preloaded preloadedGuideResult
 		if !spec.ForceRefresh && m.hasDetectedDIYP(spec) {
-			programs, err := m.lookupDIYP(ctx, client, ch, spec, now, day, attempt, version)
+			// Select a usable DIYP schedule from cache before allowing network
+			// probes, so a hanging backfill request cannot starve either a
+			// usable cached DIYP alias or a warm live XMLTV guide.
+			if cachedPrograms, ok := m.lookupCachedDIYP(ctx, ch, spec, now, day, attempt); ok {
+				return cachedPrograms, nil
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if entry, ok := m.warmGuide(ctx, spec); ok {
+				matched, field, value := entry.match(ch)
+				if len(matched) > 0 && xmltvHasLiveOrUpcoming(ApplyTVGShift(matched, ch[model.KeyTvgShift]), day.explicit, day.date, now) {
+					attempt.IsDIYP = false
+					attempt.FromCache = true
+					attempt.MatchField, attempt.MatchValue = field, value
+					return matched, nil
+				}
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			programs, err := m.lookupDIYPWithPreload(ctx, client, ch, spec, now, day, attempt, version, &preloaded)
 			if err == nil {
+				if !day.explicit {
+					shifted := ApplyTVGShift(programs, ch[model.KeyTvgShift])
+					if current, next := FindNowNext(shifted, now); current == nil && next == nil {
+						if entry, ok := m.warmGuide(ctx, spec); ok {
+							matched, field, value := entry.match(ch)
+							if len(matched) > 0 && xmltvHasLiveOrUpcoming(ApplyTVGShift(matched, ch[model.KeyTvgShift]), false, day.date, now) {
+								attempt.IsDIYP = false
+								attempt.FromCache = true
+								attempt.MatchField, attempt.MatchValue = field, value
+								return matched, nil
+							}
+						}
+					}
+				}
 				return programs, nil
 			}
+			if isContextCancelError(ctx, err) {
+				return nil, err
+			}
 			diypErr = err
+			if len(programs) > 0 {
+				diypFallback = programs
+				diypField, diypValue = attempt.MatchField, attempt.MatchValue
+				diypFromCache = attempt.FromCache
+			}
 		}
-		entry, cached, err := m.loadGuide(ctx, client, spec)
+		var entry *guideEntry
+		var cached bool
+		var err error
+		if preloaded.tried {
+			entry, cached, err = preloaded.entry, preloaded.cached, preloaded.err
+		} else {
+			entry, cached, err = m.loadGuide(ctx, client, spec)
+		}
 		if errors.Is(err, errDIYPResponse) {
+			if len(diypFallback) > 0 {
+				attempt.IsDIYP = true
+				attempt.FromCache = diypFromCache
+				attempt.MatchField, attempt.MatchValue = diypField, diypValue
+				return diypFallback, nil
+			}
 			if diypErr != nil {
 				return nil, diypErr
 			}
-			return m.lookupDIYP(ctx, client, ch, spec, now, day, attempt, version)
+			var coldPreload preloadedGuideResult
+			programs, fallbackErr := m.lookupDIYPWithPreload(ctx, client, ch, spec, now, day, attempt, version, &coldPreload)
+			if fallbackErr == nil {
+				return programs, nil
+			}
+			if isContextCancelError(ctx, fallbackErr) {
+				return nil, fallbackErr
+			}
+			if coldPreload.tried && coldPreload.err == nil && coldPreload.entry != nil {
+				matched, field, value := coldPreload.entry.match(ch)
+				if len(matched) > 0 && (len(programs) == 0 || xmltvMatchesLookup(ApplyTVGShift(matched, ch[model.KeyTvgShift]), day.explicit, day.date, now)) {
+					attempt.IsDIYP = false
+					attempt.FromCache = coldPreload.cached
+					attempt.MatchField, attempt.MatchValue = field, value
+					return matched, nil
+				}
+			}
+			if errors.Is(fallbackErr, errXMLTVResponse) && len(programs) > 0 {
+				attempt.IsDIYP = true
+				return programs, nil
+			}
+			return programs, fallbackErr
 		}
-		attempt.FromCache = cached
 		if err != nil {
+			if len(diypFallback) > 0 && !isContextCancelError(ctx, err) {
+				attempt.IsDIYP = true
+				attempt.FromCache = diypFromCache
+				attempt.MatchField, attempt.MatchValue = diypField, diypValue
+				return diypFallback, nil
+			}
+			attempt.FromCache = cached
 			return nil, err
 		}
 		programs, field, value := entry.match(ch)
-		attempt.MatchField, attempt.MatchValue = field, value
-		if len(programs) == 0 {
-			return nil, errors.New("no matching XMLTV programmes")
+		if len(programs) > 0 && (len(diypFallback) == 0 || xmltvMatchesLookup(ApplyTVGShift(programs, ch[model.KeyTvgShift]), day.explicit, day.date, now)) {
+			attempt.FromCache = cached
+			attempt.MatchField, attempt.MatchValue = field, value
+			return programs, nil
 		}
-		return programs, nil
+		if len(diypFallback) > 0 {
+			attempt.IsDIYP = true
+			attempt.FromCache = diypFromCache
+			attempt.MatchField, attempt.MatchValue = diypField, diypValue
+			return diypFallback, nil
+		}
+		attempt.FromCache = cached
+		attempt.MatchField, attempt.MatchValue = field, value
+		return nil, errors.New("no matching XMLTV programmes")
 	case formatDIYP:
 		if strings.TrimSpace(spec.Kind) == "" && !spec.ForceRefresh {
 			// An extensionless endpoint may serve XMLTV. Answer from a warm
 			// guide before probing DIYP over the network, so a slow probe can
-			// never starve a guide that is already cached.
+			// never starve a guide that is already cached. When the warm guide
+			// has no matching programmes for ch on the requested day, continue
+			// to DIYP so a cached DIYP schedule remains reachable.
 			if entry, ok := m.warmGuide(ctx, spec); ok {
-				attempt.FromCache = true
 				matched, field, value := entry.match(ch)
-				attempt.MatchField, attempt.MatchValue = field, value
-				if len(matched) == 0 {
-					return nil, errors.New("no matching XMLTV programmes")
+				if len(matched) > 0 {
+					shifted := ApplyTVGShift(matched, ch[model.KeyTvgShift])
+					if xmltvHasLiveOrUpcoming(shifted, day.explicit, day.date, now) {
+						attempt.FromCache = true
+						attempt.MatchField, attempt.MatchValue = field, value
+						return matched, nil
+					}
 				}
-				return matched, nil
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
 			}
 		}
-		programs, err := m.lookupDIYP(ctx, client, ch, spec, now, day, attempt, version)
-		if err != nil && (errors.Is(err, errXMLTVResponse) || errors.Is(err, errMissingDIYPChannelName) || strings.TrimSpace(spec.Kind) == "") {
-			entry, cached, xmlErr := m.loadGuide(ctx, client, spec)
+		if !spec.ForceRefresh {
+			// Check for a fully cached usable DIYP schedule before issuing
+			// network probes so a hanging backfill request cannot block a
+			// usable cached DIYP alias on extensionless or explicit DIYP endpoints.
+			if cachedPrograms, ok := m.lookupCachedDIYP(ctx, ch, spec, now, day, attempt); ok {
+				return cachedPrograms, nil
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+		}
+		var preloaded preloadedGuideResult
+		programs, err := m.lookupDIYPWithPreload(ctx, client, ch, spec, now, day, attempt, version, &preloaded)
+		if err != nil && !isContextCancelError(ctx, err) && (errors.Is(err, errXMLTVResponse) || errors.Is(err, errMissingDIYPChannelName) || strings.TrimSpace(spec.Kind) == "") {
+			fallbackField, fallbackValue := attempt.MatchField, attempt.MatchValue
+			fallbackFromCache := attempt.FromCache
+			var entry *guideEntry
+			var cached bool
+			var xmlErr error
+			if preloaded.tried {
+				entry, cached, xmlErr = preloaded.entry, preloaded.cached, preloaded.err
+			} else {
+				entry, cached, xmlErr = m.loadGuide(ctx, client, spec)
+			}
 			if xmlErr == nil {
-				attempt.FromCache = cached
 				matched, field, value := entry.match(ch)
-				attempt.MatchField, attempt.MatchValue = field, value
-				if len(matched) == 0 {
-					return nil, errors.New("no matching XMLTV programmes")
+				if len(matched) > 0 && (len(programs) == 0 || xmltvMatchesLookup(ApplyTVGShift(matched, ch[model.KeyTvgShift]), day.explicit, day.date, now)) {
+					attempt.FromCache = cached
+					attempt.MatchField, attempt.MatchValue = field, value
+					return matched, nil
 				}
-				return matched, nil
+				if len(programs) > 0 {
+					attempt.IsDIYP = true
+					attempt.FromCache = fallbackFromCache
+					attempt.MatchField, attempt.MatchValue = fallbackField, fallbackValue
+					return programs, nil
+				}
+				attempt.FromCache = cached
+				attempt.MatchField, attempt.MatchValue = field, value
+				return nil, errors.New("no matching XMLTV programmes")
+			}
+			if isContextCancelError(ctx, xmlErr) {
+				// The fallback request was cancelled after the DIYP failure. The
+				// cancellation is what the caller needs to see; reporting the
+				// earlier DIYP error would hide it and invite more requests.
+				return nil, xmlErr
+			}
+			if len(programs) > 0 {
+				attempt.IsDIYP = true
+				attempt.FromCache = fallbackFromCache
+				attempt.MatchField, attempt.MatchValue = fallbackField, fallbackValue
+				return programs, nil
 			}
 			if errors.Is(err, errXMLTVResponse) {
 				attempt.FromCache = cached
@@ -542,10 +736,103 @@ func inferredFormat(endpoint string) string {
 	return formatDIYP
 }
 
+// lookupCachedDIYP selects a usable DIYP schedule exclusively from the in-memory
+// cache without issuing any network requests (including overnight backfill).
+func (m *Manager) lookupCachedDIYP(ctx context.Context, ch model.Channel, spec SourceSpec, now time.Time, day lookupDay, attempt *AttemptResult) ([]Programme, bool) {
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	candidates := diypChannelNames(ch)
+	if len(candidates) == 0 {
+		return nil, false
+	}
+	shift, _ := parseTVGShift(ch[model.KeyTvgShift])
+	requestedDay := civilDayStart(now, now.Location())
+	if day.explicit {
+		requestedDay = day.date
+	}
+	threshold := requestedDay.Add(-shift)
+	last := addCivilDays(requestedDay, 1).Add(-shift).Add(-time.Nanosecond)
+	firstDate := civilDayStart(threshold, threshold.Location())
+	lastDate := civilDayStart(last, last.Location())
+	providerNow := now.Add(-shift)
+	cacheNow := time.Now()
+	for _, candidate := range candidates {
+		if ctx.Err() != nil {
+			return nil, false
+		}
+		var programs []Programme
+		allDatesCached := true
+		for date := firstDate; !date.After(lastDate); date = addCivilDays(date, 1) {
+			if ctx.Err() != nil {
+				return nil, false
+			}
+			schedule, ok := m.cachedDIYPScheduleContext(ctx, spec, diypCacheKey(spec, candidate.value, date), cacheNow)
+			if ctx.Err() != nil {
+				return nil, false
+			}
+			if !ok {
+				allDatesCached = false
+				break
+			}
+			programs = append(programs, schedule...)
+			if date.Equal(firstDate) && diypNeedsOvernightBackfill(schedule, threshold) {
+				previous, prevOK := m.cachedDIYPScheduleContext(ctx, spec, diypCacheKey(spec, candidate.value, addCivilDays(date, -1)), cacheNow)
+				if ctx.Err() != nil {
+					return nil, false
+				}
+				if !prevOK {
+					if day.explicit {
+						allDatesCached = false
+						break
+					}
+				} else {
+					for i, p := range previous {
+						if stop := EffectiveStopSorted(previous, i); !p.Start.After(threshold) && stop.After(threshold) {
+							p.Stop = stop
+							programs = append(programs, p)
+						}
+					}
+				}
+			}
+		}
+		if !allDatesCached || len(programs) == 0 {
+			continue
+		}
+		programs = mergeDIYPProgrammes(programs)
+		if day.explicit {
+			if !hasProgrammeInInterval(programs, threshold, last.Add(time.Nanosecond)) {
+				continue
+			}
+		} else {
+			current, next := FindNowNextSorted(programs, providerNow)
+			if current == nil && next == nil {
+				continue
+			}
+		}
+		attempt.IsDIYP = true
+		attempt.FromCache = true
+		attempt.MatchField, attempt.MatchValue = candidate.field, candidate.value
+		return programs, true
+	}
+	return nil, false
+}
+
+type preloadedGuideResult struct {
+	tried  bool
+	entry  *guideEntry
+	cached bool
+	err    error
+}
+
 // lookupDIYP queries the DIYP endpoint for the lookup's civil day (now for a
 // normal lookup, the requested day for a catch-up lookup), caching each parsed
 // schedule per (URL, channel, date).
 func (m *Manager) lookupDIYP(ctx context.Context, client *http.Client, ch model.Channel, spec SourceSpec, now time.Time, day lookupDay, attempt *AttemptResult, version diypLookupVersion) ([]Programme, error) {
+	return m.lookupDIYPWithPreload(ctx, client, ch, spec, now, day, attempt, version, nil)
+}
+
+func (m *Manager) lookupDIYPWithPreload(ctx context.Context, client *http.Client, ch model.Channel, spec SourceSpec, now time.Time, day lookupDay, attempt *AttemptResult, version diypLookupVersion, preloaded *preloadedGuideResult) ([]Programme, error) {
 	candidates := diypChannelNames(ch)
 	if len(candidates) == 0 {
 		return nil, errMissingDIYPChannelName
@@ -562,59 +849,207 @@ func (m *Manager) lookupDIYP(ctx context.Context, client *http.Client, ch model.
 	var failures []error
 	var expired []Programme
 	var expiredAlias diypChannelName
+	var expiredFromCache bool
+	var xmltvErr error
+	var backfillXMLTVErr error
+	triedBackfillXMLTV := false
 	providerNow := now.Add(-shift)
+	providerNowDate := civilDayStart(providerNow, providerNow.Location())
 	for _, candidate := range candidates {
 		attempt.MatchField, attempt.MatchValue = candidate.field, candidate.value
 		var programs []Programme
+		todayFailed := false
+		allCached := true
+		anyProgram := false
+		needBackfill := false
+		candidateBackfillXMLTV := false
 		for date := firstDate; !date.After(lastDate); date = addCivilDays(date, 1) {
-			schedule, err := m.fetchDIYPForDate(ctx, client, spec, candidate.value, date, version)
-			if expired == nil && errors.Is(err, errXMLTVResponse) {
+			var schedule []Programme
+			var dateCached bool
+			var err error
+			cacheMiss := false
+			if xmltvErr != nil {
+				// A previous probe already saw XMLTV on this endpoint. Check
+				// only the DIYP cache so pure XMLTV endpoints never receive
+				// extra probes for secondary channel aliases or dates.
+				if !spec.ForceRefresh {
+					if cached, ok := m.cachedDIYPScheduleContext(ctx, spec, diypCacheKey(spec, candidate.value, date), time.Now()); ok {
+						schedule = cached
+						dateCached = true
+					} else {
+						cacheMiss = true
+					}
+				} else {
+					cacheMiss = true
+				}
+			} else {
+				schedule, dateCached, err = m.fetchDIYPForDate(ctx, client, spec, candidate.value, date, version)
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			// A transport- or client-level cancellation is not a per-alias
+			// failure: retrying another date or channel alias would issue more
+			// requests the caller no longer wants.
+			if isContextCancelError(ctx, err) {
 				return nil, err
+			}
+			if cacheMiss || errors.Is(err, errXMLTVResponse) {
+				if errors.Is(err, errXMLTVResponse) && xmltvErr == nil {
+					xmltvErr = err
+				}
+				if date.Equal(providerNowDate) {
+					todayFailed = true
+				}
+				if date.Equal(firstDate) {
+					needBackfill = true
+				}
+				// Continue checking any remaining shifted dates in cache only
+				// (xmltvErr != nil prevents further network probes), then
+				// evaluate any accumulated DIYP rows before falling back to XMLTV.
+				continue
 			}
 			if err != nil && !slices.ContainsFunc(failures, func(previous error) bool { return previous.Error() == err.Error() }) {
 				failures = append(failures, err)
 			}
-			programs = append(programs, schedule...)
-			if err == nil && date.Equal(firstDate) && (len(schedule) == 0 || schedule[0].Start.After(threshold)) && ctx.Err() == nil {
-				previous, _ := m.fetchDIYPForDate(ctx, client, spec, candidate.value, addCivilDays(date, -1), version)
-				for i, p := range previous {
-					// Only bring in an overnight programme that reaches the
-					// requested interval. Keep today's schedule first on ties.
-					if stop := EffectiveStopSorted(previous, i); !p.Start.After(threshold) && stop.After(threshold) {
-						p.Stop = stop
-						programs = append(programs, p)
-					}
+			if len(schedule) > 0 {
+				programs = append(programs, schedule...)
+				anyProgram = true
+				if !dateCached {
+					allCached = false
 				}
+			}
+			// Today's schedule starts at midnight, except when it is unavailable
+			// altogether (for example HTTP 404 just after midnight). The overnight
+			// programme that is still airing belongs to yesterday's schedule, so
+			// the backfill check runs for a failed request too. A wrong-format
+			// response stays a format fallback, and a cancelled lookup stays
+			// cancelled, exactly as before.
+			dateUnavailable := err != nil && !errors.Is(err, errXMLTVResponse)
+			// Track failure for the provider date containing providerNow rather
+			// than merely index 0: a positive tvg-shift fetches yesterday first
+			// and today second.
+			if date.Equal(providerNowDate) && dateUnavailable {
+				todayFailed = true
+			}
+			if date.Equal(firstDate) &&
+				(dateUnavailable || (err == nil && diypNeedsOvernightBackfill(schedule, threshold))) {
+				needBackfill = true
 			}
 			if ctx.Err() != nil {
 				return nil, ctx.Err()
 			}
 		}
-		if len(programs) > 0 {
-			programs = mergeDIYPProgrammes(programs)
-			if day.explicit && !hasProgrammeInInterval(programs, threshold, last.Add(time.Nanosecond)) {
-				// A provider can answer a date request with a stale schedule for
-				// one channel alias. Let the next alias try the requested interval.
-				continue
-			}
-			if !day.explicit {
-				current, next := FindNowNextSorted(programs, providerNow)
-				if current == nil && next == nil {
-					if expired == nil {
-						expired, expiredAlias = programs, candidate
+		// Run optional overnight backfill only after all required provider dates
+		// for this candidate have been fetched, so a format response on the
+		// preceding date cannot suppress fetching the remaining required dates
+		// or block later DIYP aliases unless XMLTV actually yields a usable guide.
+		if needBackfill && ctx.Err() == nil {
+			var previous []Programme
+			var prevCached bool
+			var prevErr error
+			if xmltvErr != nil {
+				if !spec.ForceRefresh {
+					if cached, ok := m.cachedDIYPScheduleContext(ctx, spec, diypCacheKey(spec, candidate.value, addCivilDays(firstDate, -1)), time.Now()); ok {
+						previous = cached
+						prevCached = true
 					}
-					continue
+				}
+			} else {
+				previous, prevCached, prevErr = m.fetchDIYPForDate(ctx, client, spec, candidate.value, addCivilDays(firstDate, -1), version)
+			}
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if isContextCancelError(ctx, prevErr) {
+				return nil, prevErr
+			}
+			if errors.Is(prevErr, errXMLTVResponse) {
+				candidateBackfillXMLTV = true
+				if backfillXMLTVErr == nil {
+					backfillXMLTVErr = prevErr
 				}
 			}
+			for i, p := range previous {
+				// Only bring in an overnight programme that reaches the
+				// requested interval. Keep today's schedule first on ties.
+				if stop := EffectiveStopSorted(previous, i); !p.Start.After(threshold) && stop.After(threshold) {
+					p.Stop = stop
+					programs = append(programs, p)
+					anyProgram = true
+					if !prevCached {
+						allCached = false
+					}
+				}
+			}
+		}
+		usableCandidate := false
+		if len(programs) > 0 {
+			programs = mergeDIYPProgrammes(programs)
+			if day.explicit {
+				usableCandidate = hasProgrammeInInterval(programs, threshold, last.Add(time.Nanosecond))
+			} else {
+				current, next := FindNowNextSorted(programs, providerNow)
+				if current != nil || next != nil {
+					usableCandidate = true
+				} else if !todayFailed && expired == nil {
+					expired, expiredAlias, expiredFromCache = programs, candidate, anyProgram && allCached
+				}
+			}
+		}
+		if usableCandidate {
 			// Record the DIYP win on the attempt so callers know the schedule
 			// came from DIYP even when the URL looked like XMLTV.
 			attempt.IsDIYP = true
+			attempt.FromCache = anyProgram && allCached
 			return programs, nil
 		}
+		if candidateBackfillXMLTV && xmltvErr == nil && !triedBackfillXMLTV {
+			// An optional overnight backfill answered with XMLTV, and this alias
+			// did not produce a usable DIYP schedule. Check whether the endpoint
+			// actually serves a usable XMLTV guide before probing further aliases:
+			// if XMLTV answers for ch, return it immediately with zero extra alias
+			// probes; otherwise keep xmltvErr nil so remaining DIYP aliases can
+			// still fetch their required dates.
+			triedBackfillXMLTV = true
+			entry, cached, guideErr := m.loadGuide(ctx, client, spec)
+			if preloaded != nil {
+				*preloaded = preloadedGuideResult{
+					tried:  true,
+					entry:  entry,
+					cached: cached,
+					err:    guideErr,
+				}
+			}
+			if isContextCancelError(ctx, guideErr) {
+				return nil, guideErr
+			}
+			if guideErr == nil {
+				matched, field, value := entry.match(ch)
+				if len(matched) > 0 && xmltvHasLiveOrUpcoming(ApplyTVGShift(matched, ch[model.KeyTvgShift]), day.explicit, day.date, now) {
+					attempt.IsDIYP = false
+					attempt.FromCache = cached
+					attempt.MatchField, attempt.MatchValue = field, value
+					return matched, nil
+				}
+			}
+		}
+	}
+	if xmltvErr == nil {
+		xmltvErr = backfillXMLTVErr
+	}
+	if xmltvErr != nil {
+		if expired != nil {
+			attempt.MatchField, attempt.MatchValue = expiredAlias.field, expiredAlias.value
+			attempt.FromCache = expiredFromCache
+			return expired, xmltvErr
+		}
+		return nil, xmltvErr
 	}
 	if expired != nil {
 		attempt.IsDIYP = true
 		attempt.MatchField, attempt.MatchValue = expiredAlias.field, expiredAlias.value
+		attempt.FromCache = expiredFromCache
 		return expired, nil
 	}
 	if len(failures) > 0 {
@@ -624,6 +1059,22 @@ func (m *Manager) lookupDIYP(ctx context.Context, client *http.Client, ch model.
 }
 
 var errMissingDIYPChannelName = errors.New("missing DIYP channel name")
+
+// isContextCancelError reports whether err must terminate the lookup because
+// the caller's context is no longer usable. A per-request http.Client.Timeout
+// also surfaces as context.DeadlineExceeded, but while ctx is still live only
+// that one request timed out, so the lookup may still try the next channel
+// alias or fall back to XMLTV. An explicit context.Canceled, or any error once
+// the caller's ctx has expired, still terminates immediately.
+func isContextCancelError(ctx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	return ctx != nil && ctx.Err() != nil
+}
 
 func mergeDIYPProgrammes(programs []Programme) []Programme {
 	type identity struct {
@@ -673,16 +1124,19 @@ func diypChannelNames(ch model.Channel) []diypChannelName {
 // fetchDIYPForDate returns one channel's DIYP schedule for date, answering from
 // the bounded in-memory cache when the (URL, transport, channel, date) entry is
 // fresh and still belongs to this lookup's proxy route.
-func (m *Manager) fetchDIYPForDate(ctx context.Context, client *http.Client, spec SourceSpec, channelName string, date time.Time, version diypLookupVersion) ([]Programme, error) {
+func (m *Manager) fetchDIYPForDate(ctx context.Context, client *http.Client, spec SourceSpec, channelName string, date time.Time, version diypLookupVersion) ([]Programme, bool, error) {
 	key := diypCacheKey(spec, channelName, date)
 	if !spec.ForceRefresh {
-		if programs, ok := m.cachedDIYPSchedule(spec, key, time.Now()); ok {
-			return programs, nil
+		if programs, ok := m.cachedDIYPScheduleContext(ctx, spec, key, time.Now()); ok {
+			return programs, true, nil
+		}
+		if ctx.Err() != nil {
+			return nil, false, ctx.Err()
 		}
 	}
 	programs, err := FetchDIYP(ctx, client, spec.URL, channelName, date, spec.Headers)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	// Never publish a schedule fetched through a route the transport no longer
 	// permits. Use the lookup's original generation across all its date requests
@@ -690,7 +1144,7 @@ func (m *Manager) fetchDIYPForDate(ctx context.Context, client *http.Client, spe
 	if spec.CacheValid == nil || spec.CacheValid() {
 		m.storeDIYPSchedule(key, spec, date, programs, version)
 	}
-	return programs, nil
+	return programs, false, nil
 }
 
 // programmesOnDay keeps programmes whose [Start, Stop) interval overlaps the
@@ -1127,15 +1581,17 @@ func foldKey(value string) string {
 }
 
 type guideEntry struct {
-	guide      *Guide
-	nativeHops map[string]string
-	exactIDs   map[string]string // XMLTV id verbatim -> canonical id
-	foldedIDs  map[string]string // case-folded id -> canonical id when unique
-	ambiguous  map[string]bool   // case-folded ids claimed by several channels
-	names      map[string]string
-	normalized map[string]string
-	programmes int
-	lastUsed   time.Time
+	guide        *Guide
+	nativeHops   map[string]string
+	hopsStripped bool
+	diskBacked   bool
+	exactIDs     map[string]string // XMLTV id verbatim -> canonical id
+	foldedIDs    map[string]string // case-folded id -> canonical id when unique
+	ambiguous    map[string]bool   // case-folded ids claimed by several channels
+	names        map[string]string
+	normalized   map[string]string
+	programmes   int
+	lastUsed     time.Time
 }
 
 // addID indexes an XMLTV id exactly and, separately, case-insensitively while

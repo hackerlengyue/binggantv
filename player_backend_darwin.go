@@ -149,9 +149,6 @@ func (s *appleNativeSurface) Open(req player.BackendOpenRequest) error {
 		return errors.ErrUnsupported
 	}
 	nativeReq := appleOpenRequestFromBackend(req)
-	nativeReq.PreferredDPI = req.PreferredDPI
-	nativeReq.TimeoutSec = req.TimeoutSec
-	nativeReq.ForceAVSync = req.ForceAVSync
 	err := s.engine.Open(nativeReq)
 	if err == nil {
 		s.lastAspectIdx.Store(int64(req.AspectMode))

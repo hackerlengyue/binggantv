@@ -60,10 +60,13 @@ var (
 	ErrICSProgrammeStart = errors.New("epg: programme start time is required for calendar export")
 	errNonlocalICSPath   = errors.New("epg: Windows calendar file must use a local filesystem path")
 
-	// calendarGOOS and calendarCommandRunner are package-level hooks so tests
-	// can verify platform dispatch without launching a real calendar app.
+	// calendarGOOS, calendarCommandRunner and calendarUserCacheDir are
+	// package-level hooks so tests can verify platform dispatch and fallback
+	// parent selection without launching a real calendar app or touching the
+	// user's real cache directory.
 	calendarGOOS          = runtime.GOOS
 	calendarCommandRunner = startCalendarProcess
+	calendarUserCacheDir  = os.UserCacheDir
 )
 
 // BuildProgrammeICS renders one programme as an RFC 5545 iCalendar document.
@@ -237,68 +240,121 @@ func WriteProgrammeICSFile(dir, channelName string, prog Programme, effectiveSto
 	return writeICSFileAtomic(root, icsFilename(channelName, prog), content)
 }
 
-func defaultCalendarExportDir() (*os.Root, error) {
-	shared, err := filepath.Abs(filepath.Join(os.TempDir(), defaultCalendarDirName))
+func openTrustedCalendarParent(path string) (*os.Root, error) {
+	abs, err := filepath.Abs(path)
 	if err != nil {
-		return nil, fmt.Errorf("epg: resolve calendar temp directory: %w", err)
+		return nil, fmt.Errorf("epg: resolve calendar parent directory: %w", err)
 	}
-	if err := os.Mkdir(shared, 0o700); err == nil || errors.Is(err, fs.ErrExist) {
-		if root, err := openCalendarDir(shared, true); err == nil {
+	parentRoot, err := openCalendarDir(abs, false)
+	if err != nil {
+		return nil, err
+	}
+	if !calendarParentDirIsTrusted(parentRoot) {
+		parentRoot.Close()
+		return nil, fmt.Errorf("epg: calendar parent directory %q is not trusted", abs)
+	}
+	return parentRoot, nil
+}
+
+func userCalendarFallbackParentPath() (string, error) {
+	cacheDir, err := calendarUserCacheDir()
+	if err != nil || strings.TrimSpace(cacheDir) == "" {
+		if err == nil {
+			err = errors.New("empty user cache directory")
+		}
+		return "", err
+	}
+	return filepath.Abs(filepath.Join(cacheDir, "kankan"))
+}
+
+func openUserPrivateCalendarParent() (*os.Root, error) {
+	parentPath, err := userCalendarFallbackParentPath()
+	if err != nil {
+		return nil, fmt.Errorf("epg: resolve user calendar cache directory: %w", err)
+	}
+	baseDir := filepath.Dir(parentPath)
+	if err := os.MkdirAll(baseDir, 0o700); err != nil {
+		return nil, fmt.Errorf("epg: create user cache directory: %w", err)
+	}
+	if err := createCalendarDir(parentPath); err != nil && !errors.Is(err, fs.ErrExist) {
+		return nil, fmt.Errorf("epg: create private calendar parent: %w", err)
+	}
+	return openCalendarDir(parentPath, true)
+}
+
+func defaultCalendarParentRoot() (*os.Root, error) {
+	if parentRoot, err := openTrustedCalendarParent(os.TempDir()); err == nil {
+		return parentRoot, nil
+	}
+	return openUserPrivateCalendarParent()
+}
+
+func defaultCalendarExportDir() (*os.Root, error) {
+	parentRoot, err := defaultCalendarParentRoot()
+	if err != nil {
+		return nil, fmt.Errorf("epg: open trusted calendar parent directory: %w", err)
+	}
+	defer parentRoot.Close()
+	// The directory is born with its final owner-only protection: the mode is
+	// passed to Mkdir on Unix, and Windows CreateDirectory receives the
+	// restrictive DACL in the same call. There is no post-create window in which
+	// a substituted path could receive our chmod or ACL. An existing directory
+	// may belong to the user and is validated on its opened handle without being
+	// modified or removed.
+	if root, err := createPrivateCalendarRoot(parentRoot, defaultCalendarDirName); err == nil {
+		return root, nil
+	} else if errors.Is(err, fs.ErrExist) {
+		if root, err := openCalendarChildDir(parentRoot, defaultCalendarDirName, true); err == nil {
 			return root, nil
 		}
 	}
-	return openDefaultCalendarFallback()
+	return openDefaultCalendarFallback(parentRoot)
 }
 
-// calendarFallbackOpen validates a freshly created fallback directory. A test replaces it to
-// force the rejection path without depending on an unwritable temp directory.
-var calendarFallbackOpen func(dir string) (*os.Root, error) = calendarVerifyFallbackDir
+// calendarCreatedHook runs immediately after a private export directory is
+// created and its identity captured, before it is opened for validation. A test
+// replaces it to simulate another process swapping or replacing the path.
+var calendarCreatedHook func(dir string)
 
-func calendarVerifyFallbackDir(dir string) (*os.Root, error) {
-	return openCalendarDir(dir, true)
+// createPrivateCalendarRoot creates name inside the verified trusted parentRoot
+// with its final owner-only protection at creation time and returns a root
+// pinned to the created directory. Validation inspects the opened FD/handle
+// itself (never trusting a pathname stat alone); if validation fails, Windows
+// deletes only the verified handle via FileDispositionInfo and Unix leaves the
+// directory untouched rather than unlinking by unchecked pathname. The created
+// object's identity is captured from the creation handle itself, before that
+// handle is closed, so a same-user replacement at the path can never become the
+// expected cleanup target.
+func createPrivateCalendarRoot(parentRoot *os.Root, name string) (*os.Root, error) {
+	createdID, err := createCalendarDirIn(parentRoot, name)
+	if err != nil {
+		return nil, err
+	}
+	// calendarCreatedHook observes the path after creation and after the
+	// created object's identity was captured.
+	if calendarCreatedHook != nil {
+		calendarCreatedHook(filepath.Join(parentRoot.Name(), name))
+	}
+	return openCalendarChildDirForCreate(parentRoot, name, createdID)
 }
 
-// openDefaultCalendarFallback creates the fallback export directory, locks it down and
-// validates it. A directory that cannot be locked down or validated is removed again: leaving
-// it behind would add an empty kankan-calendar-* entry to %TEMP% on every failed export.
-func openDefaultCalendarFallback() (*os.Root, error) {
-	dir, err := os.MkdirTemp(os.TempDir(), defaultCalendarDirName+"-*")
-	if err != nil {
-		return nil, fmt.Errorf("epg: create private calendar directory: %w", err)
+// openDefaultCalendarFallback creates an unpredictably named export directory
+// inside the verified trusted parentRoot, locks it down at creation and
+// validates it on its opened FD/handle.
+func openDefaultCalendarFallback(parentRoot *os.Root) (*os.Root, error) {
+	var lastErr error
+	for attempt := 0; attempt < 32; attempt++ {
+		name := defaultCalendarDirName + "-" + rand.Text()
+		root, err := createPrivateCalendarRoot(parentRoot, name)
+		if err == nil {
+			return root, nil
+		}
+		if !errors.Is(err, fs.ErrExist) {
+			return nil, fmt.Errorf("epg: create private calendar directory: %w", err)
+		}
+		lastErr = err
 	}
-	// MkdirTemp honours the process umask and inherits nothing owner-only on NTFS, so the
-	// directory is locked down before it is validated.
-	if err := restrictCalendarDir(dir); err != nil {
-		_ = os.Remove(dir)
-		return nil, err
-	}
-	root, err := calendarFallbackOpen(dir)
-	if err != nil {
-		_ = os.Remove(dir)
-		return nil, err
-	}
-	return root, nil
-}
-
-// openCalendarDir pins the validated directory for subsequent file operations.
-func openCalendarDir(path string, requirePrivate bool) (*os.Root, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return nil, err
-	}
-	if !info.IsDir() || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
-		return nil, fmt.Errorf("epg: calendar path %q is not a real directory", path)
-	}
-	root, err := os.OpenRoot(path)
-	if err != nil {
-		return nil, err
-	}
-	opened, err := root.Stat(".")
-	if err != nil || !os.SameFile(info, opened) || (requirePrivate && !calendarDirIsPrivate(root, opened)) {
-		root.Close()
-		return nil, fmt.Errorf("epg: could not verify calendar directory %q", path)
-	}
-	return root, nil
+	return nil, fmt.Errorf("epg: create private calendar directory: %w", lastErr)
 }
 
 // writeICSFileAtomic publishes a complete calendar document in the export directory.
@@ -324,37 +380,50 @@ func writeICSFileAtomic(dir *os.Root, name, content string) (string, error) {
 }
 
 // CleanupCalendarTempDir removes generated exports older than one minute from
-// verified default and fallback directories, and removes stale empty fallbacks.
+// verified default and fallback directories inside trusted parents, and removes
+// stale empty fallbacks without unlinking unchecked pathnames.
 func CleanupCalendarTempDir() {
-	tempDir := os.TempDir()
-	entries, err := os.ReadDir(tempDir)
-	if err != nil {
-		return
-	}
 	cutoff := time.Now().Add(-icsShutdownStaleAge)
-	for _, entry := range entries {
-		name := entry.Name()
-		if !entry.IsDir() || (name != defaultCalendarDirName && !strings.HasPrefix(name, defaultCalendarDirName+"-")) {
-			continue
+	cleaned := make(map[string]struct{}, 2)
+	cleanupParent := func(parentRoot *os.Root) {
+		if parentRoot == nil {
+			return
 		}
-		path := filepath.Join(tempDir, name)
-		dir, err := openCalendarDir(path, true)
+		defer parentRoot.Close()
+		if _, seen := cleaned[parentRoot.Name()]; seen {
+			return
+		}
+		cleaned[parentRoot.Name()] = struct{}{}
+		entries, err := fs.ReadDir(parentRoot.FS(), ".")
 		if err != nil {
-			continue
+			return
 		}
-		var stale fs.FileInfo
-		if name != defaultCalendarDirName {
-			// Removing stale exports can refresh the directory's modification time.
-			if info, err := dir.Stat("."); err == nil && info.ModTime().Before(cutoff) {
-				stale = info
+		for _, entry := range entries {
+			name := entry.Name()
+			if !entry.IsDir() || (name != defaultCalendarDirName && !strings.HasPrefix(name, defaultCalendarDirName+"-")) {
+				continue
 			}
+			dir, err := openCalendarChildDir(parentRoot, name, true)
+			if err != nil {
+				continue
+			}
+			var stale fs.FileInfo
+			if name != defaultCalendarDirName {
+				// Removing stale exports can refresh the directory's modification time.
+				if info, err := dir.Stat("."); err == nil && info.ModTime().Before(cutoff) {
+					stale = info
+				}
+			}
+			pruneStaleICSFiles(dir, cutoff)
+			removeStaleCalendarFallbackDir(parentRoot, name, dir, stale)
 		}
-		pruneStaleICSFiles(dir, cutoff)
-		dir.Close()
-		if stale != nil {
-			if current, err := os.Lstat(path); err == nil && current.IsDir() && os.SameFile(stale, current) {
-				_ = os.Remove(path) // A fallback with remaining files stays in place.
-			}
+	}
+	if tempParent, err := openTrustedCalendarParent(os.TempDir()); err == nil {
+		cleanupParent(tempParent)
+	}
+	if fallbackPath, err := userCalendarFallbackParentPath(); err == nil {
+		if fallbackParent, err := openCalendarDir(fallbackPath, true); err == nil {
+			cleanupParent(fallbackParent)
 		}
 	}
 }

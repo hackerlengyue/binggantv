@@ -6,6 +6,7 @@ import (
 	"io"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -299,8 +300,9 @@ func TestBackupExportAndReplaceRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExportBackup: %v", err)
 	}
-	if !strings.Contains(string(raw), "\n  \"version\": 1") {
-		t.Fatalf("expected indented JSON with version 1, got:\n%s", string(raw))
+	wantVersion := "\n  \"version\": " + strconv.Itoa(currentBackupVersion)
+	if !strings.Contains(string(raw), wantVersion) {
+		t.Fatalf("expected indented JSON with version %d, got:\n%s", currentBackupVersion, string(raw))
 	}
 
 	// Destination store starts with stale data that Replace must completely clear.

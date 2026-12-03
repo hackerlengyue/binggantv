@@ -168,7 +168,8 @@ type fusionEOFPlayable struct {
 	seeks, pauses int
 }
 
-func (p *fusionEOFPlayable) Ended() bool { return p.ended }
+func (p *fusionEOFPlayable) Ended() bool   { return p.ended }
+func (p *fusionEOFPlayable) Playing() bool { return p.playing && !p.ended }
 func (p *fusionEOFPlayable) Seek(d time.Duration) {
 	p.seeks++
 	p.fakePlayable.Seek(d)
@@ -228,13 +229,14 @@ func ffmpegArg(t *testing.T, args []string, flag string) string {
 
 func TestFusionHTTPReconnectFlagsArePerInput(t *testing.T) {
 	for _, tc := range []struct {
-		name, audio      string
-		finite, audioEOF bool
+		name, audio                      string
+		finite, audioReconnect, audioEOF bool
 	}{
-		{"continuous HTTP", "https://origin.example/audio.aac", false, true},
-		{"HLS audio", "https://origin.example/audio.m3u8", false, false},
-		{"finite", "https://origin.example/audio.aac", true, false},
-		{"non HTTP", "rtsp://origin.example/audio", false, false},
+		{"continuous HTTP", "https://origin.example/audio.aac", false, true, true},
+		{"HLS audio", "https://origin.example/audio.m3u8", false, true, false},
+		{"finite video, continuous HTTP audio", "https://origin.example/audio.aac", true, false, false},
+		{"live video, finite HTTP audio", "https://origin.example/audio.m4a", false, false, false},
+		{"non HTTP", "rtsp://origin.example/audio", false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := StreamOptions{URL: "https://origin.example/video.m3u8", FusionAudioURL: tc.audio, IsFinite: tc.finite}
@@ -246,8 +248,8 @@ func TestFusionHTTPReconnectFlagsArePerInput(t *testing.T) {
 				if got := slices.Contains(args[:primaryEnd], flag); got == tc.finite {
 					t.Errorf("primary %s presence = %t", flag, got)
 				}
-				if got, want := slices.Contains(audioArgs, flag), !tc.finite && strings.HasPrefix(tc.audio, "https://"); got != want {
-					t.Errorf("audio %s presence = %t, want %t", flag, got, want)
+				if got := slices.Contains(audioArgs, flag); got != tc.audioReconnect {
+					t.Errorf("audio %s presence = %t, want %t", flag, got, tc.audioReconnect)
 				}
 			}
 			if slices.Contains(args[:primaryEnd], "-reconnect_at_eof") || slices.Contains(audioArgs, "-reconnect_at_eof") != tc.audioEOF {

@@ -43,11 +43,24 @@ let package = Package(
                 ], .when(configuration: .release)),
             ]
         ),
-        .testTarget(name: "KSPlayerSecurityTests", dependencies: ["KSPlayer"], path: "Tests/Security"),
+        .target(name: "PlaybackTestSupport", path: "Tests/Support"),
+        .testTarget(name: "KSPlayerSecurityTests", dependencies: ["KSPlayer", "PlaybackTestSupport"], path: "Tests/Security"),
         // The bridge's numeric conversions are what keeps a non-finite
         // AVFoundation report (Double.infinity / nan) from trapping Int(_:)
         // and killing the app, so they are tested against the real symbols.
-        .testTarget(name: "AppleplayerSecurityTests", dependencies: ["Appleplayer"], path: "Tests/Appleplayer"),
+        // SwiftPM propagates a target's linkerSettings to every product that
+        // links it, so the Appleplayer target's release-only
+        // `-exported_symbol _mygo_appleplayer_*` also lands on this Debug test
+        // bundle. That localizes the test module's symbols, and Swift Testing
+        // on CommandLineTools-only hosts then discovers zero tests, so
+        // `swift test` silently skips this bundle. Re-export the bundle's own
+        // symbols so the tests are discovered on every toolchain.
+        .testTarget(
+            name: "AppleplayerSecurityTests",
+            dependencies: ["Appleplayer", "PlaybackTestSupport"],
+            path: "Tests/Appleplayer",
+            linkerSettings: [.unsafeFlags(["-Xlinker", "-exported_symbol", "-Xlinker", "_*"])]
+        ),
     ],
     swiftLanguageModes: [.v5]
 )

@@ -318,7 +318,10 @@ func TestEPGCalendarFocusStaysOnSameProgrammeAfterInsertion(t *testing.T) {
 	a := newTestAppWithStore(t)
 	a.settings.language = "简体中文"
 	a.dispatchFn = func(func()) {}
-	now := time.Now()
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.Local)
+	prevEPGNow := playerEPGNow
+	playerEPGNow = func() time.Time { return now }
+	t.Cleanup(func() { playerEPGNow = prevEPGNow })
 	prog := epg.Programme{Title: "Keep focus", Start: now.Add(5 * time.Minute), Stop: now.Add(15 * time.Minute)}
 	a.player.epgResult = &epg.LookupResult{Programs: []epg.Programme{prog}}
 	previous := openEPGCalendarFile

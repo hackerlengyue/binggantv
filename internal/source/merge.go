@@ -378,6 +378,17 @@ func routeIdentity(ch model.Channel) string {
 	}, "\x00")
 }
 
+type mergeRouteKey struct {
+	playback string
+	tvgID    string
+	tvgName  string
+	tvgShift string
+}
+
+func mergeRouteIdentity(ch model.Channel) mergeRouteKey {
+	return mergeRouteKey{routeIdentity(ch), ch.TvgID(), ch.TvgName(), strings.TrimSpace(ch[model.KeyTvgShift])}
+}
+
 // RouteFingerprint identifies routes that share a channel key but differ in playback settings.
 func RouteFingerprint(ch model.Channel) string {
 	sum := sha256.Sum256([]byte(routeIdentity(ch)))
@@ -421,7 +432,7 @@ func BuildMergeResult(sources []*model.Config) (*model.PlaylistResult, error) {
 	type mergedEntry struct {
 		primary    model.Channel
 		subs       []model.Channel
-		seenRoutes map[string]struct{}
+		seenRoutes map[mergeRouteKey]struct{}
 	}
 
 	// Use one member as the estimate because channel names may overlap across members.
@@ -456,16 +467,16 @@ func BuildMergeResult(sources []*model.Config) (*model.PlaylistResult, error) {
 			// A different URL already distinguishes the routes unless it
 			// can contain the separator used by the legacy identity.
 			if url == primaryURL || strings.ContainsRune(url, 0) || strings.ContainsRune(primaryURL, 0) {
-				if routeIdentity(route) == routeIdentity(e.primary) {
+				if mergeRouteIdentity(route) == mergeRouteIdentity(e.primary) {
 					return
 				}
 			}
 		} else {
-			rk := routeIdentity(route)
+			rk := mergeRouteIdentity(route)
 			if e.seenRoutes == nil {
-				e.seenRoutes = map[string]struct{}{
-					routeIdentity(e.primary): {},
-					routeIdentity(e.subs[0]): {},
+				e.seenRoutes = map[mergeRouteKey]struct{}{
+					mergeRouteIdentity(e.primary): {},
+					mergeRouteIdentity(e.subs[0]): {},
 				}
 			}
 			if _, dup := e.seenRoutes[rk]; dup {
@@ -515,7 +526,7 @@ func BuildMergeResult(sources []*model.Config) (*model.PlaylistResult, error) {
 				}
 				ch = existingSubs[i]
 				existingSubs = slices.Delete(existingSubs, i, i+1)
-				for _, key := range []string{model.KeyName, model.KeyGroupTitle, model.KeyTvgID, model.KeyTvgName, model.KeyTvgLogo} {
+				for _, key := range []string{model.KeyName, model.KeyGroupTitle, model.KeyTvgID, model.KeyTvgName, model.KeyTvgLogo, model.KeyTvgShift} {
 					if strings.TrimSpace(ch[key]) == "" && rawCh[key] != "" {
 						ch[key] = rawCh[key]
 					}

@@ -21,7 +21,6 @@ import (
 	_ "golang.org/x/image/webp"
 
 	"binggantv/internal/store/fileops"
-	"binggantv/internal/winproc"
 )
 
 // ErrUnreadableLogoImage reports that a user-picked logo file could not be
@@ -94,7 +93,7 @@ func DeleteCustomChannelLogo(channelName, destDir string) error {
 		destDir = dir
 	}
 	p := filepath.Join(destDir, customLogoStem(key)+".png")
-	if err := winproc.RetrySharingViolation(func() error { return os.Remove(p) }); err != nil && !os.IsNotExist(err) {
+	if err := fileops.Remove(p); err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("删除台标失败：%w", err)
 	}
 	return nil

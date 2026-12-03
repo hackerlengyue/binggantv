@@ -45,6 +45,11 @@ protocol MEPlayerDelegate: AnyObject {
     func sourceDidFailed(_ item: MEPlayerItem, error: NSError)
     func sourceDidFinished(_ item: MEPlayerItem)
     func sourceDidChange(oldBitRate: Int64, newBitrate: Int64)
+    @MainActor func hasPendingVideoFrame(for item: MEPlayerItem) -> Bool
+}
+
+extension MEPlayerDelegate {
+    @MainActor func hasPendingVideoFrame(for _: MEPlayerItem) -> Bool { false }
 }
 
 // MARK: protocol
@@ -72,6 +77,20 @@ public protocol FrameOutput: AnyObject {
 
 protocol MEFrame: ObjectQueueItem {
     var timebase: Timebase { get set }
+}
+
+// Raw timestamps are used for decode, seek trimming and queue ordering.
+protocol PlaybackFrame: AnyObject, MEFrame {
+    var presentationOffset: CMTime { get set }
+}
+
+extension PlaybackFrame {
+    var presentationTime: CMTime { presentationTime(for: timestamp) }
+
+    func presentationTime(for timestamp: Int64) -> CMTime {
+        let time = timebase.cmtime(for: timestamp)
+        return presentationOffset == .zero ? time : time + presentationOffset
+    }
 }
 
 // MARK: model
@@ -177,6 +196,10 @@ extension Timebase {
 }
 
 final class Packet: ObjectQueueItem {
+    var presentationOffset = CMTime.zero
+    /// The HLS presentation timeline anchored a discontinuity at this packet,
+    /// so the decode track must drain its old epoch before decoding it.
+    var startsTimestampDiscontinuity = false
     var duration: Int64 = 0
     var timestamp: Int64 = 0
     var position: Int64 = 0
@@ -225,7 +248,8 @@ final class SubtitleFrame: MEFrame {
     }
 }
 
-public final class AudioFrame: MEFrame {
+public final class AudioFrame: PlaybackFrame {
+    var presentationOffset = CMTime.zero
     /// Maximum payload across all planes. The renderer typically merges about
     /// 50 ms of audio per call, or about 300 KiB at 192 kHz with 8 float channels.
     public static let maxDataSize = 8 << 20
@@ -282,6 +306,45 @@ public final class AudioFrame: MEFrame {
         return sampleCount * sampleSize
     }
 
+    /// Keeps the first sample whose presentation timestamp reaches the seek target.
+    /// The renderers all read from the beginning of each plane, so move the PCM
+    /// samples and update the timing together before publishing the frame.
+    func trimSamples(before target: TimeInterval) -> Bool {
+        let start = cmtime
+        guard let byteCount = sampleByteCount, start.isNumeric, target.isFinite,
+              let sampleScale = Int32(exactly: sampleRate), sampleScale > 0 else { return false }
+        if start.seconds >= target { return true }
+
+        // Compare PTS at PCM resolution, independent of the packet duration
+        // and its rounding in the container's timebase.
+        var first = UInt32(1)
+        var last = numberOfSamples
+        while first < last {
+            let sample = first + (last - first) / 2
+            let time = start + CMTime(value: Int64(sample), timescale: sampleScale)
+            if time.seconds < target {
+                first = sample + 1
+            } else {
+                last = sample
+            }
+        }
+        guard first < numberOfSamples else { return false }
+        let newStart = start + CMTime(value: Int64(first), timescale: sampleScale)
+        let remaining = numberOfSamples - first
+        let newDuration = CMTimeConvertScale(CMTime(value: Int64(remaining), timescale: sampleScale),
+                                             timescale: newStart.timescale, method: .default)
+        guard newStart.isNumeric, newDuration.isNumeric else { return false }
+        let offset = Int(first) * bytesPerSampleFrame
+        for case let plane? in data {
+            memmove(plane, plane + offset, byteCount - offset)
+        }
+        numberOfSamples = remaining
+        timebase = Timebase(num: 1, den: newStart.timescale)
+        timestamp = newStart.value
+        duration = newDuration.value
+        return true
+    }
+
     convenience init?(array: [AudioFrame]) {
         guard let first = array.first, !first.data.isEmpty else { return nil }
         let perPlaneLimit = AudioFrame.maxDataSize / first.data.count
@@ -289,7 +352,8 @@ public final class AudioFrame: MEFrame {
         var totalDuration: Int64 = 0
         var totalPacketSize: Int32 = 0
         for frame in array {
-            guard frame.audioFormat == first.audioFormat,
+            guard frame.audioFormat == first.audioFormat, frame.presentationOffset == first.presentationOffset,
+                  frame.timebase.num == first.timebase.num, frame.timebase.den == first.timebase.den,
                   let bytes = frame.sampleByteCount, bytes <= perPlaneLimit - totalBytes
             else { return nil }
             let (duration, durationOverflow) = totalDuration.addingReportingOverflow(frame.duration)
@@ -303,6 +367,7 @@ public final class AudioFrame: MEFrame {
         self.init(dataSize: totalBytes, audioFormat: first.audioFormat)
         timebase = first.timebase
         timestamp = first.timestamp
+        presentationOffset = first.presentationOffset
         position = first.position
         duration = totalDuration
         size = totalPacketSize
@@ -326,11 +391,14 @@ public final class AudioFrame: MEFrame {
     }
 
     public func toFloat() -> [ContiguousArray<Float>] {
+        let frameSize = bytesPerSampleFrame
+        guard frameSize > 0 else { return [] }
+        let byteCount = min(Int(numberOfSamples), dataSize / frameSize) * frameSize
         var array = [ContiguousArray<Float>]()
         for i in 0 ..< data.count {
             switch audioFormat.commonFormat {
             case .pcmFormatInt16:
-                let capacity = dataSize / MemoryLayout<Int16>.size
+                let capacity = byteCount / MemoryLayout<Int16>.size
                 data[i]?.withMemoryRebound(to: Int16.self, capacity: capacity) { src in
                     var des = ContiguousArray<Float>(repeating: 0, count: Int(capacity))
                     for j in 0 ..< capacity {
@@ -339,7 +407,7 @@ public final class AudioFrame: MEFrame {
                     array.append(des)
                 }
             case .pcmFormatInt32:
-                let capacity = dataSize / MemoryLayout<Int32>.size
+                let capacity = byteCount / MemoryLayout<Int32>.size
                 data[i]?.withMemoryRebound(to: Int32.self, capacity: capacity) { src in
                     var des = ContiguousArray<Float>(repeating: 0, count: Int(capacity))
                     for j in 0 ..< capacity {
@@ -348,7 +416,7 @@ public final class AudioFrame: MEFrame {
                     array.append(des)
                 }
             default:
-                let capacity = dataSize / MemoryLayout<Float>.size
+                let capacity = byteCount / MemoryLayout<Float>.size
                 data[i]?.withMemoryRebound(to: Float.self, capacity: capacity) { src in
                     var des = ContiguousArray<Float>(repeating: 0, count: Int(capacity))
                     for j in 0 ..< capacity {
@@ -433,7 +501,7 @@ public final class AudioFrame: MEFrame {
         // 因为sampleRate跟timescale没有对齐，所以导致杂音。所以要让duration为invalid
 //        let duration = CMTime(value: CMTimeValue(sampleCount), timescale: CMTimeScale(audioFormat.sampleRate))
         let duration = CMTime.invalid
-        let timing = CMSampleTimingInfo(duration: duration, presentationTimeStamp: cmtime, decodeTimeStamp: .invalid)
+        let timing = CMSampleTimingInfo(duration: duration, presentationTimeStamp: presentationTime, decodeTimeStamp: .invalid)
         let sampleSizeEntryCount: CMItemCount
         let sampleSizeArray: [Int]?
         if audioFormat.isInterleaved {
@@ -448,7 +516,8 @@ public final class AudioFrame: MEFrame {
     }
 }
 
-public final class VideoVTBFrame: MEFrame {
+public final class VideoVTBFrame: PlaybackFrame {
+    var presentationOffset = CMTime.zero
     public var timebase = Timebase.defaultValue
     // 交叉视频的duration会不准，直接减半了
     public var duration: Int64 = 0

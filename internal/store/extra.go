@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"math"
@@ -25,19 +26,6 @@ const (
 	// so corrupted or tampered SQLite REAL values can never overflow time.Duration.
 	maxPlaybackProgressSec = 365 * 24 * 3600
 )
-
-// normalizeIPv6ZoneLiteral decodes a single RFC 6874 "%25<zone>" escape to "%<zone>".
-func normalizeIPv6ZoneLiteral(unwrapped string) string {
-	idx := strings.IndexByte(unwrapped, '%')
-	if idx < 0 {
-		return unwrapped
-	}
-	zone := unwrapped[idx+1:]
-	if len(zone) > 2 && strings.HasPrefix(zone, "25") {
-		return unwrapped[:idx+1] + zone[2:]
-	}
-	return unwrapped
-}
 
 func validateUserProxyDNSName(host string) error {
 	trimmed := strings.TrimSuffix(host, ".")
@@ -71,15 +59,19 @@ func validateUserProxyDNSName(host string) error {
 	return nil
 }
 
+// normalizeAndValidateUserProxyHost validates one raw host-only input (a named proxy's Host
+// field or the Add/Edit form). The value is a host literal, never a URL, so an IPv6 zone is
+// kept exactly as typed: URL-unescaping "%25" here would rewrite a legitimate zone such as
+// "251" to "1". URL-form inputs are decoded by net/url where they are parsed instead.
 func normalizeAndValidateUserProxyHost(host string) (string, error) {
-	return validateUserProxyHostInternal(host, true)
+	return validateUserProxyHostInternal(host)
 }
 
 func validateCanonicalUserProxyHost(host string) (string, error) {
-	return validateUserProxyHostInternal(host, false)
+	return validateUserProxyHostInternal(host)
 }
 
-func validateUserProxyHostInternal(host string, decodePercent25 bool) (string, error) {
+func validateUserProxyHostInternal(host string) (string, error) {
 	for _, r := range host {
 		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
 			return "", errors.New("主机地址包含控制字符")
@@ -114,9 +106,6 @@ func validateUserProxyHostInternal(host string, decodePercent25 bool) (string, e
 		}
 	}
 	if bracketed || strings.Contains(unwrapped, ":") {
-		if decodePercent25 {
-			unwrapped = normalizeIPv6ZoneLiteral(unwrapped)
-		}
 		addr, err := netip.ParseAddr(unwrapped)
 		if err != nil || !addr.Is6() {
 			return "", errors.New("主机地址不是有效的 IPv6 地址")
@@ -374,10 +363,15 @@ CREATE TABLE IF NOT EXISTS fusion_calibration (
 	return nil
 }
 
-func migrateCanonicalHistoryKeys(tx *sql.Tx) error {
+// migrateCanonicalHistoryKeys canonicalizes legacy recently_play keys and collapses rows that
+// now share a key. It returns every snapshot it read BEFORE deduplication: the rows an older
+// build stored under a legacy key are often the only evidence that a bare playback_progress ID
+// belongs to one channel, and deduplication would otherwise erase that evidence before the
+// checkpoint migration can inspect it.
+func migrateCanonicalHistoryKeys(tx *sql.Tx) ([]model.Channel, error) {
 	rows, err := tx.Query(`SELECT key, config_id, channel_json, seq, played_at FROM recently_play ORDER BY key`)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer rows.Close()
 
@@ -387,23 +381,27 @@ func migrateCanonicalHistoryKeys(tx *sql.Tx) error {
 	}
 	winners := make(map[string]historyRow)
 	var oldKeys []string
+	var snapshots []model.Channel
 	for rows.Next() {
 		var row historyRow
 		if err := rows.Scan(&row.oldKey, &row.configID, &row.snapshot, &row.seq, &row.playedAt); err != nil {
-			return err
+			return nil, err
 		}
 		row.key = row.oldKey
 		var ch model.Channel
-		if json.Unmarshal([]byte(row.snapshot), &ch) == nil &&
-			(ch.FusionIdentity() != "" || ch.RequestHeaderIdentity() != "") {
-			row.key = ch.RecomputeKey()
-			if row.key != row.oldKey {
-				data, err := json.Marshal(ch)
-				if err != nil {
-					return err
+		if json.Unmarshal([]byte(row.snapshot), &ch) == nil && len(ch) > 0 {
+			// Keep the raw snapshot: RecomputeKey below mutates ch.
+			snapshots = append(snapshots, ch.Clone())
+			if ch.FusionIdentity() != "" || ch.RequestHeaderIdentity() != "" {
+				row.key = ch.RecomputeKey()
+				if row.key != row.oldKey {
+					data, err := json.Marshal(ch)
+					if err != nil {
+						return nil, err
+					}
+					row.snapshot = string(data)
+					oldKeys = append(oldKeys, row.oldKey)
 				}
-				row.snapshot = string(data)
-				oldKeys = append(oldKeys, row.oldKey)
 			}
 		}
 		winner, exists := winners[row.key]
@@ -414,14 +412,14 @@ func migrateCanonicalHistoryKeys(tx *sql.Tx) error {
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	if err := rows.Close(); err != nil {
-		return err
+		return nil, err
 	}
 	for _, key := range oldKeys {
 		if _, err := tx.Exec(`DELETE FROM recently_play WHERE key = ?`, key); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	for _, row := range winners {
@@ -432,10 +430,10 @@ func migrateCanonicalHistoryKeys(tx *sql.Tx) error {
 			`INSERT OR REPLACE INTO recently_play (key, config_id, channel_json, seq, played_at) VALUES (?, ?, ?, ?, ?)`,
 			row.key, row.configID, row.snapshot, row.seq, row.playedAt,
 		); err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return nil
+	return snapshots, nil
 }
 
 // ListRecentlyPlayed returns up to limit recently played channels ordered newest first.
@@ -573,30 +571,22 @@ func (s *Store) ListUserProxies() ([]model.UserProxy, error) {
 	return out, rows.Err()
 }
 
-// SaveUserProxy inserts or updates a UserProxy record. For newly typed input it decodes
-// a single RFC 6874 "%25<zone>" escape, while preserving unchanged canonical hosts on
-// updates so stored IPv6 zones starting with "25" are never stripped on re-save.
+// SaveUserProxy inserts or updates a UserProxy record. Host is always a raw host-only
+// value, so an IPv6 zone is stored verbatim (a zone beginning with "25" is not mistaken for
+// an RFC 6874 escape); URL-form inputs are decoded by the URL parser before they get here.
 func (s *Store) SaveUserProxy(p model.UserProxy) (model.UserProxy, error) {
-	canonicalHost := false
-	if id := strings.TrimSpace(p.ID); id != "" && s != nil && s.db != nil {
-		var existingHost string
-		if err := s.db.QueryRow(`SELECT host FROM user_proxies WHERE id = ?`, id).Scan(&existingHost); err == nil {
-			if strings.Trim(strings.TrimSpace(existingHost), "[]") == strings.Trim(strings.TrimSpace(p.Host), "[]") {
-				canonicalHost = true
-			}
-		}
-	}
-	return s.saveUserProxy(p, canonicalHost)
+	return s.saveUserProxy(p)
 }
 
 // SaveUserProxyCanonical inserts or updates a UserProxy whose Host is already in
-// canonical unescaped form (for example from an edit form prefilled from storage),
-// never stripping a leading "25" from an IPv6 zone identifier.
+// canonical unescaped form (for example from an edit form prefilled from storage).
+// Raw host-only values are always preserved verbatim now, so this shares SaveUserProxy's
+// behavior and remains for callers that make the intent explicit.
 func (s *Store) SaveUserProxyCanonical(p model.UserProxy) (model.UserProxy, error) {
-	return s.saveUserProxy(p, true)
+	return s.saveUserProxy(p)
 }
 
-func (s *Store) saveUserProxy(p model.UserProxy, canonicalHost bool) (model.UserProxy, error) {
+func (s *Store) saveUserProxy(p model.UserProxy) (model.UserProxy, error) {
 	p.ID = strings.TrimSpace(p.ID)
 	if p.ID == "" {
 		p.ID = NewID("proxy")
@@ -608,15 +598,7 @@ func (s *Store) saveUserProxy(p model.UserProxy, canonicalHost bool) (model.User
 	if p.Type != "SOCKS5" {
 		p.Type = "HTTP"
 	}
-	var (
-		host string
-		err  error
-	)
-	if canonicalHost {
-		host, err = validateCanonicalUserProxyHost(p.Host)
-	} else {
-		host, err = normalizeAndValidateUserProxyHost(p.Host)
-	}
+	host, err := normalizeAndValidateUserProxyHost(p.Host)
 	if err != nil {
 		return model.UserProxy{}, err
 	}
@@ -630,6 +612,8 @@ func (s *Store) saveUserProxy(p model.UserProxy, canonicalHost bool) (model.User
 	if err := validateUserProxyURL(p); err != nil {
 		return model.UserProxy{}, err
 	}
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
 	var createdUnix int64
 	err = s.db.QueryRow(
 		`INSERT INTO user_proxies (id, name, proxy_type, host, port, username, password, seq, created_at)
@@ -661,6 +645,228 @@ func (s *Store) DeleteUserProxy(id string) error {
 	return err
 }
 
+// effectiveSelectedProxyID resolves the effective selectProxyID from a persisted ui_state_v1
+// JSON object using the exact same encoding/json v1 decoder semantics as application startup
+// (accepting duplicate keys, matching member names case-insensitively, last non-null value wins).
+func effectiveSelectedProxyID(raw string) (string, bool) {
+	dec := jsontext.NewDecoder(strings.NewReader(raw), jsontext.AllowDuplicateNames(true))
+	if dec.PeekKind() != jsontext.KindBeginObject {
+		return "", false
+	}
+	var probe struct {
+		SelectProxyID string `json:"selectProxyID"`
+	}
+	if err := json.Unmarshal([]byte(raw), &probe); err != nil {
+		return "", false
+	}
+	return strings.TrimSpace(probe.SelectProxyID), true
+}
+
+// ClearDeletedGlobalProxy clears a persisted ui_state_v1 global-proxy selection if and only
+// if startup's JSON decoder would resolve selectProxyID to deletedID. Unrelated JSON members
+// keep their exact original bytes and order, and duplicate/case-variant keys are evaluated
+// with startup's last-matching-key-wins semantics.
+//
+// The rewrite is deliberately lenient about string contents: startup's encoding/json decoder
+// replaces an unpaired UTF-16 surrogate such as `\uD800` with U+FFFD and accepts the document,
+// while a strict jsontext round trip rejects it. Since the same blob must never keep pointing
+// at a deleted proxy just because an unrelated string used that escape, only structural bytes
+// are parsed here and untouched values are copied verbatim.
+func ClearDeletedGlobalProxy(raw, deletedID string) (string, bool, error) {
+	deletedID = strings.TrimSpace(deletedID)
+	if deletedID == "" {
+		return raw, false, nil
+	}
+	selectedID, ok := effectiveSelectedProxyID(raw)
+	if !ok || selectedID != deletedID {
+		return raw, false, nil
+	}
+	return clearDeletedGlobalProxyJSON(raw)
+}
+
+// clearDeletedGlobalProxyJSON replaces every top-level selectProxyID, useCustomProxy and
+// customProxyAddr value with an empty/false literal, preserving every other byte. Replacing
+// all occurrences keeps last-non-null-key-wins decoding cleared even when the blob repeats a
+// name; both spellings of a case-variant duplicate are rewritten.
+func clearDeletedGlobalProxyJSON(raw string) (string, bool, error) {
+	pos := skipJSONSpace(raw, 0)
+	if pos >= len(raw) || raw[pos] != '{' {
+		return raw, false, nil
+	}
+	pos++
+	var out strings.Builder
+	out.Grow(len(raw))
+	last := 0
+	changed := false
+	for {
+		pos = skipJSONSpace(raw, pos)
+		if pos >= len(raw) {
+			return raw, false, nil
+		}
+		if raw[pos] == '}' {
+			break
+		}
+		nameStart := pos
+		nameEnd, ok := scanJSONString(raw, pos)
+		if !ok {
+			return raw, false, nil
+		}
+		var member string
+		if err := json.Unmarshal([]byte(raw[nameStart:nameEnd]), &member); err != nil {
+			member = ""
+		}
+		pos = skipJSONSpace(raw, nameEnd)
+		if pos >= len(raw) || raw[pos] != ':' {
+			return raw, false, nil
+		}
+		pos = skipJSONSpace(raw, pos+1)
+		valueStart := pos
+		valueEnd, ok := skipJSONValue(raw, pos)
+		if !ok {
+			return raw, false, nil
+		}
+		replacement := ""
+		switch {
+		case strings.EqualFold(member, "selectProxyID"):
+			replacement = `""`
+		case strings.EqualFold(member, "useCustomProxy"):
+			replacement = `false`
+		case strings.EqualFold(member, "customProxyAddr"):
+			replacement = `""`
+		}
+		if replacement != "" {
+			out.WriteString(raw[last:valueStart])
+			out.WriteString(replacement)
+			last = valueEnd
+			changed = true
+		}
+		pos = skipJSONSpace(raw, valueEnd)
+		if pos >= len(raw) {
+			return raw, false, nil
+		}
+		switch raw[pos] {
+		case ',':
+			pos++
+		case '}':
+			if !changed {
+				return raw, false, nil
+			}
+			out.WriteString(raw[last:])
+			return out.String(), true, nil
+		default:
+			return raw, false, nil
+		}
+	}
+	if !changed {
+		return raw, false, nil
+	}
+	out.WriteString(raw[last:])
+	return out.String(), true, nil
+}
+
+func skipJSONSpace(raw string, i int) int {
+	for i < len(raw) {
+		switch raw[i] {
+		case ' ', '\t', '\r', '\n':
+			i++
+		default:
+			return i
+		}
+	}
+	return i
+}
+
+// scanJSONString returns the index just past the closing quote. It only tracks escape
+// boundaries, so invalid surrogate pairs (which encoding/json accepts) do not fail it.
+func scanJSONString(raw string, i int) (int, bool) {
+	if i >= len(raw) || raw[i] != '"' {
+		return i, false
+	}
+	for i++; i < len(raw); i++ {
+		switch raw[i] {
+		case '\\':
+			i++
+		case '"':
+			return i + 1, true
+		}
+	}
+	return i, false
+}
+
+// skipJSONValue returns the index just past the value starting at i. The document has already
+// been accepted by encoding/json before this is called, so it only needs to find the boundary
+// without decoding strings.
+func skipJSONValue(raw string, i int) (int, bool) {
+	if i >= len(raw) {
+		return i, false
+	}
+	switch raw[i] {
+	case '"':
+		return scanJSONString(raw, i)
+	case '{', '[':
+		depth := 0
+		for i < len(raw) {
+			switch raw[i] {
+			case '"':
+				next, ok := scanJSONString(raw, i)
+				if !ok {
+					return i, false
+				}
+				i = next
+				continue
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return i + 1, true
+				}
+			}
+			i++
+		}
+		return i, false
+	default:
+		for i < len(raw) {
+			switch raw[i] {
+			case ' ', '\t', '\r', '\n', ',', '}', ']':
+				return i, true
+			}
+			i++
+		}
+		return i, true
+	}
+}
+
+// clearDeletedGlobalProxyTx drops a persisted global-proxy selection that still names the
+// proxy being deleted, inside the same transaction as the delete. On startup the app resolves
+// selectProxyID against the named-proxy table and falls back to the cached customProxyAddr
+// when the ID no longer resolves, so leaving either value behind would keep routing through
+// the deleted proxy after a restart. The settings delete handler clears the same fields; doing
+// it here means the database can never hold the dangling selection even when the proxy was
+// removed by an import or another window.
+//
+// A blob that is not a JSON object is left untouched: it cannot resolve to this proxy, and the
+// settings loader reports or repairs it. Members are edited as raw JSON values so every other
+// persisted setting keeps its exact order and representation.
+func clearDeletedGlobalProxyTx(tx *sql.Tx, id string) error {
+	var raw string
+	err := tx.QueryRow(`SELECT v FROM kv_settings WHERE k = ?`, uiStateSettingKey).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	updated, changed, err := ClearDeletedGlobalProxy(raw, id)
+	if err != nil || !changed {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE kv_settings SET v = ? WHERE k = ?`, updated, uiStateSettingKey); err != nil {
+		return fmt.Errorf("clear deleted proxy selection: %w", err)
+	}
+	return nil
+}
+
 // DeleteUserProxyWithRevs deletes a UserProxy by ID, clears every Config.ProxyID and merged
 // channel/sub-channel source-proxy-id referencing it in a single transaction, and returns the
 // incremented rev column for every modified config ID.
@@ -673,12 +879,17 @@ func (s *Store) DeleteUserProxyWithRevs(id string) (map[string]int64, error) {
 	if id == "" {
 		return map[string]int64{}, nil
 	}
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
 	if _, err := tx.Exec(`DELETE FROM user_proxies WHERE id = ?`, id); err != nil {
+		return nil, err
+	}
+	if err := clearDeletedGlobalProxyTx(tx, id); err != nil {
 		return nil, err
 	}
 
@@ -845,10 +1056,17 @@ func (s *Store) DeleteUserProxyWithRevs(id string) (map[string]int64, error) {
 	if err := bumpConfigRevSeqTx(tx, highestRev); err != nil {
 		return nil, err
 	}
+	// Advance the persisted settings revision in the same transaction: a stale UI-state save
+	// that still selects the deleted proxy is rejected by any Store handle, not just this one.
+	nextSettingsRev, err := bumpUIStateRevisionTx(tx)
+	if err != nil {
+		return nil, err
+	}
 
 	if err := s.finishSensitiveWrite(tx.Commit()); err != nil {
 		return nil, err
 	}
+	s.recordSettingsVersion(nextSettingsRev)
 	return updatedRevs, nil
 }
 
@@ -946,13 +1164,23 @@ func (s *Store) SavePlaybackProgress(p model.PlaybackProgress) error {
 	if p.UpdatedAt.IsZero() {
 		p.UpdatedAt = time.Now()
 	}
-	_, err := s.db.Exec(
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(
 		`INSERT INTO playback_progress (id, kind, position_sec, duration_sec, updated_at)
 		 VALUES (?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, position_sec=excluded.position_sec, duration_sec=excluded.duration_sec, updated_at=excluded.updated_at`,
 		p.ID, p.Kind, p.PositionSec, p.DurationSec, p.UpdatedAt.Unix(),
-	)
-	return s.finishSensitiveWrite(err)
+	); err != nil {
+		return err
+	}
+	if err := clearBlockedLegacyProgressOwnersTx(tx, p.ID); err != nil {
+		return err
+	}
+	return s.finishSensitiveWrite(tx.Commit())
 }
 
 // MigratePlaybackProgress moves a legacy checkpoint and removes duplicate legacy IDs
@@ -966,23 +1194,62 @@ func (s *Store) MigratePlaybackProgress(oldID, newID string, duplicateIDs ...str
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`UPDATE OR IGNORE playback_progress SET id = ? WHERE id = ?`, newID, oldID); err != nil {
-		return err
-	}
-	// Checkpoint IDs are unique across kinds.
-	for _, id := range append([]string{oldID}, duplicateIDs...) {
-		if _, err := tx.Exec(`DELETE FROM playback_progress WHERE id = ? AND id != ?
-			AND EXISTS (SELECT 1 FROM playback_progress WHERE id = ?)`, id, newID, newID); err != nil {
+	// A same-ID migration moves no row: it must not run the UPDATE at all, because SQLite still
+	// reports one affected row for `SET id = id` and that would retire ownership that still
+	// describes the untouched checkpoint. Explicit duplicate cleanup below continues to run.
+	var cleared []string
+	if oldID != newID {
+		result, err := tx.Exec(`UPDATE OR IGNORE playback_progress SET id = ? WHERE id = ?`, newID, oldID)
+		if err != nil {
 			return err
 		}
+		moved, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		// Only rows that actually moved or were deleted may give up their retained legacy
+		// ownership: a no-op migration must leave the bookkeeping of the untouched rows exactly
+		// as it was.
+		if moved > 0 {
+			cleared = append(cleared, oldID, newID)
+		}
+	}
+	// Checkpoint IDs are unique across kinds.
+	allIDs := append([]string{oldID}, duplicateIDs...)
+	for _, id := range allIDs {
+		result, err := tx.Exec(`DELETE FROM playback_progress WHERE id = ? AND id != ?
+			AND EXISTS (SELECT 1 FROM playback_progress WHERE id = ?)`, id, newID, newID)
+		if err != nil {
+			return err
+		}
+		deleted, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if deleted > 0 {
+			cleared = append(cleared, id)
+		}
+	}
+	if err := clearBlockedLegacyProgressOwnersTx(tx, cleared...); err != nil {
+		return err
 	}
 	return s.finishSensitiveWrite(tx.Commit())
 }
 
 // DeletePlaybackProgress removes a saved playback position.
 func (s *Store) DeletePlaybackProgress(id string) error {
-	_, err := s.db.Exec(`DELETE FROM playback_progress WHERE id = ?`, id)
-	return s.finishSensitiveWrite(err)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM playback_progress WHERE id = ?`, id); err != nil {
+		return err
+	}
+	if err := clearBlockedLegacyProgressOwnersTx(tx, id); err != nil {
+		return err
+	}
+	return s.finishSensitiveWrite(tx.Commit())
 }
 
 // GetFusionCalibration loads saved A/V sync offset for a channel key.

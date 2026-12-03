@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import Appleplayer
 
+@Suite(.mediaFixture)
 struct SubscriptionTests {
     @MainActor @Test func closingListenerStopsSameTurnDelivery() throws {
         let view = ApplePlayerView(frame: .zero)

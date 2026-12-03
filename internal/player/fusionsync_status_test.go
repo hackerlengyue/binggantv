@@ -10,15 +10,16 @@ import (
 // drift-status tests. The helpers under test are pure, so no locking is needed;
 // every test drives the engine from a single goroutine.
 type fusionStatusPlayable struct {
-	ready bool
-	pos   time.Duration
-	rate  float64
+	ready, playing bool
+	pos            time.Duration
+	rate           float64
 }
 
 func (p *fusionStatusPlayable) Ready() bool             { return p.ready }
+func (p *fusionStatusPlayable) Playing() bool           { return p.playing }
 func (p *fusionStatusPlayable) Position() time.Duration { return p.pos }
-func (p *fusionStatusPlayable) Play()                   {}
-func (p *fusionStatusPlayable) Pause()                  {}
+func (p *fusionStatusPlayable) Play()                   { p.playing = true }
+func (p *fusionStatusPlayable) Pause()                  { p.playing = false }
 func (p *fusionStatusPlayable) Seek(d time.Duration)    { p.pos = d }
 func (p *fusionStatusPlayable) SetRate(r float64)       { p.rate = r }
 

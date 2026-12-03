@@ -59,6 +59,7 @@ private final class Producer {
 
 /// Covers the Wave2-Audit-02 reliability fixes: bounded packet queues and the
 /// non-crashing Metal device/library accessors.
+@Suite(.mediaFixture)
 struct ReliabilityTests {
     // MARK: - CircularBuffer maxCapacity
 
@@ -257,6 +258,7 @@ struct ReliabilityTests {
     }
 }
 
+@Suite(.mediaFixture)
 struct DecodeRenderRegressionTests {
     @Test func audioRenderSilencesEmptyTruncatedAndMissingPlanesWithinDestinationBounds() throws {
         let mono = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))

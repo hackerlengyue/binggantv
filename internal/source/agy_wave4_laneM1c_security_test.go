@@ -32,9 +32,8 @@ func agyWave4M1cGzip(t *testing.T, payload string) []byte {
 // TestSameOriginProxySniffsNonOKBodiesForPlaylists is the regression for the
 // non-200 sniffing hole: prefix sniffing used to run only for 200 and byte-zero
 // 206 responses, so an extensionless 203 or 4xx body with a generic media type
-// reached the player with "#EXTM3U" and its internal URIs intact. Every
-// body-bearing status is sniffed now, and a detected playlist that is not a full
-// 200 is rejected before forwarding.
+// reached the player with "#EXTM3U" and its internal URIs intact. Successful
+// responses are sniffed. Error statuses are mirrored with a sanitized body.
 func TestSameOriginProxySniffsNonOKBodiesForPlaylists(t *testing.T) {
 	const internalPlaylist = "#EXTM3U\n#EXTINF:10,\nhttp://169.254.169.254/latest/meta-data/\n#EXTINF:10,\nfile:///etc/passwd\n"
 	for _, tc := range []struct {
@@ -76,18 +75,22 @@ func TestSameOriginProxySniffsNonOKBodiesForPlaylists(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if resp.StatusCode != http.StatusBadGateway {
-				t.Fatalf("proxy response = HTTP %d %q, want 502 for a %d playlist body", resp.StatusCode, body, tc.status)
+			wantStatus := http.StatusBadGateway
+			if tc.status == http.StatusNotFound {
+				wantStatus = tc.status
+			}
+			if resp.StatusCode != wantStatus {
+				t.Fatalf("proxy response = HTTP %d %q, want %d for a %d playlist body", resp.StatusCode, body, wantStatus, tc.status)
 			}
 			for _, leaked := range []string{"#EXTM3U", "169.254.169.254", "file:///etc/passwd"} {
 				if bytes.Contains(body, []byte(leaked)) {
-					t.Fatalf("502 body leaked %q: %q", leaked, body)
+					t.Fatalf("proxy body leaked %q: %q", leaked, body)
 				}
 			}
 		})
 	}
 
-	t.Run("non-playlist 404 body still streams", func(t *testing.T) {
+	t.Run("non-playlist 404 body is replaced", func(t *testing.T) {
 		const page = "not found"
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -114,8 +117,8 @@ func TestSameOriginProxySniffsNonOKBodiesForPlaylists(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if resp.StatusCode != http.StatusNotFound || string(body) != page {
-			t.Fatalf("proxy response = HTTP %d %q, want 404 %q", resp.StatusCode, body, page)
+		if resp.StatusCode != http.StatusNotFound || string(body) != "upstream media request failed\n" {
+			t.Fatalf("proxy response = HTTP %d %q, want sanitized 404", resp.StatusCode, body)
 		}
 	})
 }

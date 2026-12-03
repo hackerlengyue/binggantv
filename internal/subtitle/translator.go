@@ -394,6 +394,9 @@ func breakerTripsOn(err error) bool {
 		case TransErrAuthFailed, TransErrQuotaExceeded, TransErrRateLimited:
 			return true
 		}
+		if reqErr.StatusCode == http.StatusServiceUnavailable && reqErr.RetryAfter > 0 {
+			return true
+		}
 	}
 	return false
 }
@@ -404,7 +407,7 @@ func breakerTripsOn(err error) bool {
 func breakerDelay(err error, failures int) time.Duration {
 	var reqErr *TranslationRequestError
 	if errors.As(err, &reqErr) && reqErr.RetryAfter > 0 {
-		return max(reqErr.RetryAfter, time.Second)
+		return min(max(reqErr.RetryAfter, time.Second), maxRetryAfter)
 	}
 	delay := breakerMinBackoff
 	for i := 1; i < failures && delay < breakerMaxBackoff; i++ {

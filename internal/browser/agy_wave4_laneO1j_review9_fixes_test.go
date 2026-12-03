@@ -205,9 +205,9 @@ func TestWave4LaneO1JFullSyncKeepsTopFrameAndUntaggedCaptures(t *testing.T) {
 			t.Fatalf("collector dropped %s", stream.URL)
 		}
 	}
-	c.blocked = map[streamCaptureKey]struct{}{
-		captureKey(base+"top.m3u8", top):         {},
-		captureKey(base+"evicted.m3u8", evicted): {},
+	c.blocked = map[streamCaptureKey]bool{
+		captureKey(base+"top.m3u8", top):         true,
+		captureKey(base+"evicted.m3u8", evicted): true,
 	}
 
 	epochs := map[string]uint64{

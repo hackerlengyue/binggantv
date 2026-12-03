@@ -129,11 +129,12 @@ func DecodeGzipResponse(resp *http.Response) error {
 	if !HasGzipEncoding(resp) {
 		return nil
 	}
-	reader, err := acquireGzipReader(resp.Body)
+	wire := &wireByteCounter{r: resp.Body}
+	reader, err := acquireGzipReader(wire)
 	if err != nil {
 		return err
 	}
-	resp.Body = &gzipResponseBody{reader: reader, upstream: resp.Body}
+	resp.Body = &gzipResponseBody{reader: reader, upstream: resp.Body, wire: wire}
 	resp.Header.Del("Content-Encoding")
 	resp.Header.Del("Content-Length")
 	resp.ContentLength = -1
@@ -141,17 +142,49 @@ func DecodeGzipResponse(resp *http.Response) error {
 	return nil
 }
 
+type wireByteCounter struct {
+	r io.Reader
+	n atomic.Int64
+}
+
+func (c *wireByteCounter) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if n > 0 {
+		c.n.Add(int64(n))
+	}
+	return n, err
+}
+
+// WireBytesRead reports the number of encoded (wire) bytes consumed from a
+// response body decoded by DecodeGzipResponse, including when wrapped by
+// replayedResponseBody. It returns (0, false) for bodies without a wire byte
+// counter.
+func WireBytesRead(r io.Reader) (int64, bool) {
+	if w, ok := r.(interface{ WireBytesRead() (int64, bool) }); ok {
+		return w.WireBytesRead()
+	}
+	return 0, false
+}
+
 var errGzipBodyClosed = errors.New("netx: gzip response body closed")
 
 // gzipResponseBody keeps the decompressor private so io.Copy uses the guarded Read.
 type gzipResponseBody struct {
 	upstream  io.ReadCloser
+	wire      *wireByteCounter
 	closed    atomic.Bool
 	closeOnce sync.Once
 	closeErr  error
 
 	mu     sync.Mutex // guards the inflater for the duration of Read
 	reader *pooledGzipReader
+}
+
+func (b *gzipResponseBody) WireBytesRead() (int64, bool) {
+	if b.wire == nil {
+		return 0, false
+	}
+	return b.wire.n.Load(), true
 }
 
 func (b *gzipResponseBody) Read(p []byte) (int, error) {
@@ -201,39 +234,47 @@ func isInitialPartialResponse(resp *http.Response) bool {
 	return contentRangeStartsAtZero(values[0])
 }
 
-// contentRangeStartsAtZero reports whether value is a strictly valid RFC 9110
+// ParseByteContentRange parses a strictly valid RFC 9110 §14.4 byte
+// Content-Range of the form "bytes first-last/total" or "bytes first-last/*".
+// Only SP and HTAB are trimmed as optional leading/trailing whitespace
+// (RFC 9110 §5.6.3); signed decimals, extra internal whitespace, and invalid
+// totals (total <= last) are rejected.
+func ParseByteContentRange(value string) (first, last, total uint64, hasTotal, ok bool) {
+	const unit = "bytes "
+	s := strings.Trim(value, " \t")
+	if len(s) <= len(unit) || !strings.EqualFold(s[:len(unit)], unit) {
+		return 0, 0, 0, false, false
+	}
+	first, rest, ok := cutASCIIDigits(s[len(unit):])
+	if !ok || rest == "" || rest[0] != '-' {
+		return 0, 0, 0, false, false
+	}
+	last, rest, ok = cutASCIIDigits(rest[1:])
+	if !ok || rest == "" || rest[0] != '/' || last < first {
+		return 0, 0, 0, false, false
+	}
+	complete := rest[1:]
+	if complete == "*" {
+		return first, last, 0, false, true
+	}
+	total, tail, ok := cutASCIIDigits(complete)
+	if !ok || tail != "" || total <= last {
+		return 0, 0, 0, false, false
+	}
+	return first, last, total, true, true
+}
+
 // parseZeroStartContentRange checks whether value is a syntactically valid byte
 // Content-Range ("bytes first-last/complete", where complete may be "*") whose
 // first byte is zero, and also reports whether the range covers the entire
 // representation (complete != "*" and total == last+1) along with that declared
-// total length. Only SP and HTAB are trimmed as optional whitespace
-// (RFC 9110 §5.6.3); any other Unicode space is malformed.
+// total length.
 func parseZeroStartContentRange(value string) (fullTotal uint64, fullRepresentation bool, ok bool) {
-	const unit = "bytes "
-	s := strings.Trim(value, " \t")
-	if len(s) <= len(unit) || !strings.EqualFold(s[:len(unit)], unit) {
+	first, last, total, hasTotal, valid := ParseByteContentRange(value)
+	if !valid || first != 0 {
 		return 0, false, false
 	}
-	first, rest, ok := cutASCIIDigits(s[len(unit):])
-	if !ok || rest == "" || rest[0] != '-' {
-		return 0, false, false
-	}
-	last, rest, ok := cutASCIIDigits(rest[1:])
-	if !ok || rest == "" || rest[0] != '/' || last < first {
-		return 0, false, false
-	}
-	if first != 0 {
-		return 0, false, false
-	}
-	complete := rest[1:]
-	if complete == "*" {
-		return 0, false, true
-	}
-	total, tail, ok := cutASCIIDigits(complete)
-	if !ok || tail != "" || total <= last {
-		return 0, false, false
-	}
-	if last < math.MaxUint64 && total == last+1 {
+	if hasTotal && last < math.MaxUint64 && total == last+1 {
 		return total, true, true
 	}
 	return 0, false, true
@@ -792,4 +833,11 @@ func DoHTTPProbe(client *http.Client, req *http.Request, addedRange bool) (*http
 type replayedResponseBody struct {
 	io.Reader
 	io.Closer
+}
+
+func (b *replayedResponseBody) WireBytesRead() (int64, bool) {
+	if w, ok := b.Closer.(interface{ WireBytesRead() (int64, bool) }); ok {
+		return w.WireBytesRead()
+	}
+	return 0, false
 }

@@ -147,6 +147,13 @@ class VideoToolboxDecode: DecodeProtocol {
         VTDecompressionSessionWaitForAsynchronousFrames(session.decompressionSession)
     }
 
+    // EOF keeps the current generation valid so delayed output can still
+    // reach the render queue before the track finishes and retires the decoder.
+    func drain() {
+        guard let session = stateLock.withLock({ self.session }) else { return }
+        VTDecompressionSessionWaitForAsynchronousFrames(session.decompressionSession)
+    }
+
     func shutdown() {
         shutdown(waitForFrames: true)
     }

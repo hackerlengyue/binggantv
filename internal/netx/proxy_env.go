@@ -92,6 +92,17 @@ func proxyPort(host string) (port string, present, valid bool) {
 	return port, true, err == nil && n > 0 && n <= 65535
 }
 
+// proxyHostWithDefaultPort returns the authority with the scheme's default port
+// appended when no port was written. FFmpeg's HTTP proxy parser rejects
+// "http://proxy.example" with "Port missing in uri", while credentials and IPv6
+// brackets live outside the authority so appending ":80" changes nothing else.
+func proxyHostWithDefaultPort(host, port string) string {
+	if _, present, _ := proxyPort(host); present {
+		return host
+	}
+	return host + ":" + port
+}
+
 func stripProxyEnvVars(baseEnv []string) []string {
 	out := make([]string, 0, len(baseEnv)+6)
 	for _, kv := range baseEnv {
@@ -159,8 +170,9 @@ func SubprocessProxyEnvWithNoProxy(baseEnv []string, rawProxyURL, noProxy string
 		if port, present, valid := proxyPort(pu.Host); present && !valid {
 			return nil, noop, fmt.Errorf("invalid proxy port %q", port)
 		}
-		target := pu.String()
-		out := mediaProxyEnv(baseEnv, target, noProxy)
+		target := *pu
+		target.Host = proxyHostWithDefaultPort(target.Host, "80")
+		out := mediaProxyEnv(baseEnv, target.String(), noProxy)
 		return out, noop, nil
 	case "https":
 		if port, present, valid := proxyPort(pu.Host); present && !valid {
@@ -170,6 +182,7 @@ func SubprocessProxyEnvWithNoProxy(baseEnv []string, rawProxyURL, noProxy string
 		// silently fall back to direct connections for https:// proxies. Bridge HTTPS
 		// proxies through a local loopback HTTP proxy that speaks TLS upstream.
 		upstream := *pu
+		upstream.Host = proxyHostWithDefaultPort(upstream.Host, "443")
 		bridge := NewDynamicProxyBridge(func(*http.Request) (*url.URL, error) {
 			u := upstream
 			return &u, nil

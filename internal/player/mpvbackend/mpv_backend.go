@@ -3,6 +3,7 @@
 package mpvbackend
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"image"
@@ -48,28 +49,33 @@ type Backend struct {
 	closed bool
 
 	// openMu serializes Open with controls and event handling. Events stay
-	// queued until loadfile returns the new playlist entry ID. When nested,
+	// queued until Open has looked up the new playlist entry ID. When nested,
 	// acquire openMu before apiMu or mu, and apiMu before mu.
 	openMu                    sync.Mutex
 	activePlaylistEntries     []playlistEntryRange
-	untrackedOpen             bool // Open succeeded without a playlist entry ID (e.g. libmpv 0.35); guarded by openMu
-	awaitingCurrentFileLoaded bool // START_FILE matched this load; guarded by openMu
+	maxPlaylistEntryID        int64 // upper bound for this load, including retired entries
+	awaitingCurrentFileLoaded bool  // START_FILE matched this load; guarded by openMu
+	playlistEventsLost        bool  // queue overflow made entry retirement unreliable for this load
 	loadFileWithEntryID       func(handle uintptr, url string) (id int64, rc int32)
 
-	mu            sync.Mutex
-	snapshot      player.BackendSnapshot
-	listeners     map[uint64]func(player.BackendSnapshot)
-	nextSubID     uint64
-	lastReq       player.BackendOpenRequest
-	lastError     string
-	loadSeq       uint64
-	loadStarted   time.Time
-	loadSubmitted bool
-	sawBusy       bool
-	everStarted   bool
-	endedEOF      bool
-	stopped       bool
-	bytes         byteEstimator
+	mu                      sync.Mutex
+	snapshot                player.BackendSnapshot
+	listeners               map[uint64]func(player.BackendSnapshot)
+	nextSubID               uint64
+	lastReq                 player.BackendOpenRequest
+	lastError               string
+	pendingSiblingError     string
+	awaitingPlaylistSibling bool
+	loadSeq                 uint64
+	loadStarted             time.Time
+	loadSubmitted           bool
+	sawBusy                 bool
+	everStarted             bool
+	endedEOF                bool
+	endedPlaylistEntryID    int64
+	stopped                 bool
+	forceRender             bool
+	bytes                   byteEstimator
 	// lastStatsAt is the previous stats poll's timestamp, used to integrate
 	// cache-speed over the interval between network demuxer readings.
 	lastStatsAt time.Time
@@ -178,8 +184,6 @@ func newBackend(lib *mpvLib) (*Backend, error) {
 		return nil, fmt.Errorf("mpv_initialize failed (%d)", rc)
 	}
 
-	b.configureEvents()
-
 	// The render context is created, used and freed on the render goroutine,
 	// which is the only thread that may run mpv_render_* calls. New waits for
 	// the context so a failure is reported here rather than as a silent black
@@ -229,7 +233,7 @@ func cString(s string) []byte {
 }
 
 // maxCString bounds goStringFromC so a corrupt pointer can never spin
-// forever. Real mpv property values are far below this.
+// forever. Read large structured properties through mpv nodes.
 const maxCString = 1 << 20
 
 func goStringFromC(p unsafe.Pointer) string {
@@ -358,11 +362,14 @@ func (b *Backend) Open(req player.BackendOpenRequest) error {
 	}
 
 	b.activePlaylistEntries = b.activePlaylistEntries[:0]
-	b.untrackedOpen = false
+	b.maxPlaylistEntryID = 0
 	b.awaitingCurrentFileLoaded = false
+	b.playlistEventsLost = false
 	b.mu.Lock()
 	b.lastReq = req
 	b.lastError = ""
+	b.pendingSiblingError = ""
+	b.awaitingPlaylistSibling = false
 	b.loadSeq++
 	b.loadStarted = time.Now()
 	b.loadSubmitted = false
@@ -370,7 +377,9 @@ func (b *Backend) Open(req player.BackendOpenRequest) error {
 	b.lastStatsAt = time.Time{}
 	b.everStarted = false
 	b.endedEOF = false
+	b.endedPlaylistEntryID = 0
 	b.stopped = false
+	b.forceRender = false
 	b.bytes.reset()
 	b.snapshot = player.BackendSnapshot{
 		State:          "loading",
@@ -384,17 +393,14 @@ func (b *Backend) Open(req player.BackendOpenRequest) error {
 		b.setProp(opt.Name, opt.Value)
 	}
 
+	var entryID int64
 	var rc int32
 	if b.loadFileWithEntryID == nil {
 		rc = b.command("loadfile", filename, "replace")
 	} else {
 		rc = -1
 		b.withHandle(func(handle uintptr) {
-			var entryID int64
 			entryID, rc = b.loadFileWithEntryID(handle, filename)
-			if rc >= 0 && entryID > 0 {
-				b.activePlaylistEntries = append(b.activePlaylistEntries, playlistEntryRange{first: entryID, count: 1})
-			}
 		})
 	}
 	if rc < 0 {
@@ -406,12 +412,153 @@ func (b *Backend) Open(req player.BackendOpenRequest) error {
 		b.emitSnapshot()
 		return fmt.Errorf("mpv loadfile failed (%d)", rc)
 	}
-	b.untrackedOpen = len(b.activePlaylistEntries) == 0
+	if entryID > 0 {
+		b.activePlaylistEntries = append(b.activePlaylistEntries, playlistEntryRange{first: entryID, count: 1})
+		b.maxPlaylistEntryID = max(b.maxPlaylistEntryID, entryID)
+	} else if b.lib.waitEvent != nil {
+		b.readReplacementPlaylistLocked()
+	}
 	b.mu.Lock()
 	b.loadSubmitted = true
 	b.mu.Unlock()
 	b.emitSnapshot()
 	return nil
+}
+
+type playlistEntry struct {
+	ID      int64
+	Playing bool
+}
+
+func (b *Backend) visitPlaylist(visit func(playlistEntry)) bool {
+	if b.lib.getProperty != nil {
+		return b.visitPlaylistNode(visit)
+	}
+	// Legacy test libraries may expose only string properties.
+	var entries []struct {
+		ID      json.RawMessage `json:"id"`
+		Playing bool            `json:"playing"`
+	}
+	raw, ok := b.getProp("playlist")
+	if !ok || json.Unmarshal([]byte(raw), &entries) != nil || entries == nil {
+		return false
+	}
+	for _, entry := range entries {
+		if id, err := strconv.ParseInt(string(entry.ID), 10, 64); err == nil {
+			visit(playlistEntry{ID: id, Playing: entry.Playing})
+		}
+	}
+	return true
+}
+
+func (b *Backend) readReplacementPlaylistLocked() {
+	// loadfile replace removes old entries before returning. If mpv already
+	// expanded the replacement, one playlist snapshot captures every sibling.
+	if b.visitPlaylist(func(entry playlistEntry) {
+		if entry.ID > 0 {
+			b.activePlaylistEntries = append(b.activePlaylistEntries, playlistEntryRange{first: entry.ID, count: 1})
+		}
+	}) {
+		b.mergePlaylistEntryRangesLocked()
+		return
+	}
+
+	// If even the indexed property is unavailable, leave playback state to
+	// stats polling. START_FILE alone proves no ownership.
+	if b.lib.getProperty == nil {
+		if id, err := strconv.ParseInt(b.getStringProp("playlist/0/id"), 10, 64); err == nil && id > 0 {
+			b.activePlaylistEntries = append(b.activePlaylistEntries, playlistEntryRange{first: id, count: 1})
+			b.maxPlaylistEntryID = max(b.maxPlaylistEntryID, id)
+		}
+	}
+}
+
+// reconcilePlaylistEOFLocked uses one ordered snapshot of the native playlist
+// after an overflow. mpv keeps previous entries in that list. At keep-open
+// EOF only the playing entry and entries after it can still affect this load.
+// The overflow may also have dropped a redirect/insert event, so the tracked
+// IDs can lag behind the playlist. loadfile replace removed every earlier
+// entry before Open returned, so the playing entry and its successors belong
+// to this load even when their IDs were never tracked; adopt them before
+// gating final EOF on the remaining siblings.
+// openMu must be held so a concurrent Open cannot replace the playlist.
+func (b *Backend) reconcilePlaylistEOFLocked() bool {
+	var snapshot []playlistEntry
+	ok := b.visitPlaylist(func(entry playlistEntry) {
+		snapshot = append(snapshot, entry)
+	})
+	eof := b.getBool("eof-reached")
+	if !ok || !eof {
+		return eof
+	}
+	playing := -1
+	for i, entry := range snapshot {
+		if entry.Playing {
+			playing = i
+			break
+		}
+	}
+	if playing < 0 {
+		return eof
+	}
+	remaining := make([]playlistEntryRange, 0, len(snapshot)-playing)
+	for _, entry := range snapshot[playing:] {
+		if entry.ID > 0 {
+			remaining = append(remaining, playlistEntryRange{first: entry.ID, count: 1})
+		}
+	}
+	if len(remaining) == 0 {
+		return eof
+	}
+	b.activePlaylistEntries = remaining
+	b.mergePlaylistEntryRangesLocked()
+	b.playlistEventsLost = hasPlaylistSiblingEntries(b.activePlaylistEntries)
+	b.mu.Lock()
+	b.awaitingPlaylistSibling = false
+	b.pendingSiblingError = ""
+	b.mu.Unlock()
+	return true
+}
+
+// reconcilePlaylistEntryLocked checks an untracked START_FILE or END_FILE
+// entry ID against the current load's native playlist after an event-queue
+// overflow. Because loadfile replace removes prior entries before Open returns,
+// a redirected entry from this load appears in the native playlist while a
+// stale event from an earlier load does not. Adopting entryID and its
+// successors lets matching FILE_LOADED or END_FILE events update load state
+// while still rejecting stale events. openMu must be held.
+func (b *Backend) reconcilePlaylistEntryLocked(entryID int64) bool {
+	if entryID <= 0 {
+		return false
+	}
+	var snapshot []playlistEntry
+	if !b.visitPlaylist(func(entry playlistEntry) {
+		snapshot = append(snapshot, entry)
+	}) {
+		return false
+	}
+	found := -1
+	for i, entry := range snapshot {
+		if entry.ID == entryID {
+			found = i
+			break
+		}
+	}
+	if found < 0 {
+		return false
+	}
+	remaining := make([]playlistEntryRange, 0, len(snapshot)-found)
+	for _, entry := range snapshot[found:] {
+		if entry.ID > 0 {
+			remaining = append(remaining, playlistEntryRange{first: entry.ID, count: 1})
+		}
+	}
+	if len(remaining) == 0 {
+		return false
+	}
+	b.activePlaylistEntries = remaining
+	b.mergePlaylistEntryRangesLocked()
+	return true
 }
 
 func (b *Backend) Play() {
@@ -431,15 +578,19 @@ func (b *Backend) Stop() {
 	defer b.openMu.Unlock()
 
 	b.activePlaylistEntries = b.activePlaylistEntries[:0]
-	b.untrackedOpen = false
+	b.maxPlaylistEntryID = 0
 	b.awaitingCurrentFileLoaded = false
+	b.playlistEventsLost = false
 	b.mu.Lock()
 	b.stopped = true
 	b.loadSubmitted = false
 	b.sawBusy = false
 	b.everStarted = false
 	b.endedEOF = false
+	b.endedPlaylistEntryID = 0
 	b.lastError = ""
+	b.pendingSiblingError = ""
+	b.awaitingPlaylistSibling = false
 	b.lastStatsAt = time.Time{}
 	b.bytes.reset()
 	b.mu.Unlock()
@@ -467,6 +618,11 @@ func (b *Backend) Seek(posSec float64) {
 		return
 	}
 	b.mu.Lock()
+	if b.endedEOF {
+		// An accepted seek revives the entry retired at terminal EOF.
+		b.activePlaylistEntries = append(b.activePlaylistEntries, playlistEntryRange{first: b.endedPlaylistEntryID, count: 1})
+		b.endedPlaylistEntryID = 0
+	}
 	b.endedEOF = false
 	b.mu.Unlock()
 }
@@ -501,6 +657,29 @@ func (b *Backend) SetAspectMode(mode int) {
 	plan := planAspect(mode)
 	b.setProp("video-aspect-override", plan.Override)
 	b.setProp("panscan", secondsValue(plan.Panscan))
+	b.mu.Lock()
+	b.forceRender = true
+	b.mu.Unlock()
+	signalMPV(b.renderWake)
+}
+
+// SetDisplaySize updates the tile dimensions used for Fill mode. Zero or
+// negative dimensions restore the source-aspect fallback.
+func (b *Backend) SetDisplaySize(width, height int) {
+	b.mu.Lock()
+	if b.lastReq.DisplayWidth == width && b.lastReq.DisplayHeight == height {
+		b.mu.Unlock()
+		return
+	}
+	b.lastReq.DisplayWidth, b.lastReq.DisplayHeight = width, height
+	fill := b.lastReq.AspectMode == 2
+	if fill {
+		b.forceRender = true
+	}
+	b.mu.Unlock()
+	if fill {
+		signalMPV(b.renderWake)
+	}
 }
 
 func (b *Backend) SetAudioDelayMs(ms int) {
@@ -778,11 +957,16 @@ func (b *Backend) renderLoop(ready chan<- error) {
 		case <-b.renderWake:
 			b.mu.Lock()
 			w, h := b.snapshot.Width, b.snapshot.Height
-			aspectMode := b.lastReq.AspectMode
-			loadSeq, canRender := b.loadSeq, b.sawBusy && !b.stopped
+			req := b.lastReq
+			loadSeq, force := b.loadSeq, b.forceRender
+			canRender := b.sawBusy && !b.stopped && w > 0 && h > 0
+			if canRender {
+				b.forceRender = false
+			}
 			b.mu.Unlock()
-			if canRender && w > 0 && h > 0 {
-				b.renderOneFrame(w, h, aspectMode, loadSeq)
+			if canRender {
+				w, h = renderTargetForDisplay(w, h, req.AspectMode, req.DisplayWidth, req.DisplayHeight)
+				b.renderOneFrame(w, h, loadSeq, force)
 			}
 		}
 	}
@@ -797,10 +981,11 @@ func (b *Backend) freeRenderContext() {
 	b.renderCtx = 0
 }
 
-// pollLoop owns every client API call that can block (property reads and the
-// event queue) on its own goroutine, never the render thread.
+// pollLoop owns the event queue and metadata cache and polls playback stats
+// outside the render thread.
 func (b *Backend) pollLoop(ready chan<- struct{}) {
 	defer close(b.doneCh)
+	b.configureEvents()
 	statsTick := time.NewTicker(statsTickInterval)
 	defer statsTick.Stop()
 	var eventWake chan struct{}
@@ -890,15 +1075,14 @@ type softwareRenderArgs struct {
 	params [5]mpvRenderParam
 }
 
-func (b *Backend) renderOneFrame(videoW, videoH, aspectMode int, loadSeq uint64) {
+func (b *Backend) renderOneFrame(w, h int, loadSeq uint64, force bool) {
 	renderCtx := b.renderCtx
 	if renderCtx == 0 {
 		return
 	}
-	if b.lib.renderContextUpdate(renderCtx)&mpvRenderUpdateFrame == 0 {
+	if b.lib.renderContextUpdate(renderCtx)&mpvRenderUpdateFrame == 0 && !force {
 		return
 	}
-	w, h := renderTargetForAspect(videoW, videoH, aspectMode)
 	if w <= 0 || h <= 0 {
 		return
 	}
@@ -997,107 +1181,223 @@ func (b *Backend) getBool(name string) bool {
 	}
 }
 
+func hasPlaylistSiblingEntries(entries []playlistEntryRange) bool {
+	return len(entries) > 1 || (len(entries) == 1 && entries[0].count > 1)
+}
+
+// ownedPlaylistSiblingsLocked reports whether this load may still reach more
+// than one playlist entry. A sole tracked entry whose END_FILE already arrived
+// is still owned: the awaited sibling may have been loaded or replaced, and a
+// busy event queue can hide its outcome. Callers must hold b.mu.
+func (b *Backend) ownedPlaylistSiblingsLocked() bool {
+	return hasPlaylistSiblingEntries(b.activePlaylistEntries) ||
+		(b.awaitingPlaylistSibling && len(b.activePlaylistEntries) > 0)
+}
+
 func (b *Backend) pollStats() {
-	b.apiMu.RLock()
-	closed := b.closed
-	b.apiMu.RUnlock()
-	if closed {
-		return
-	}
-
-	b.mu.Lock()
-	if !b.loadSubmitted || b.stopped {
-		b.mu.Unlock()
-		return
-	}
-	loadSeq := b.loadSeq
-	loadStarted := b.loadStarted
-	everStarted := b.everStarted
-	sawBusy := b.sawBusy
-	lastErr := b.lastError
-	req := b.lastReq
-	b.mu.Unlock()
-
-	// loadfile replace removes the previous entry immediately, even while its
-	// properties still describe the old file. A playing entry in the new
-	// playlist confirms the new file has reached mpv's load path.
-	if !sawBusy && lastErr == "" {
-		pos, err := strconv.Atoi(b.getStringProp("playlist-playing-pos"))
-		sawBusy = err == nil && pos >= 0
-	}
-	flags := playbackFlags{
-		IdleActive:  b.getBool("idle-active"),
-		CoreIdle:    true,
-		SawBusy:     sawBusy,
-		EverStarted: everStarted,
-		LoadElapsed: time.Since(loadStarted),
-		LoadTimeout: time.Duration(req.TimeoutSec) * time.Second,
-	}
-	snap := player.BackendSnapshot{ActiveEngine: player.EngineMPV, HardwareDecode: req.HardwareDecode}
-	var cacheSpeed float64
-	if sawBusy && !flags.IdleActive && lastErr == "" {
-		snap = b.metadata.read(loadSeq, time.Now(), func() player.BackendSnapshot { return b.readStaticMetadata(req.HardwareDecode) }, func() (string, bool) { return b.getProp("track-list") })
-		snap.PositionSec = b.getFloat("time-pos", "playback-time")
-		snap.DurationSec = b.getFloat("duration")
-		snap.BufferingProgress = b.getFloat("cache-buffering-state")
-		snap.FPS = b.getFloat("estimated-vf-fps", "container-fps")
-		snap.BitrateBps = totalBitrateBps(b.getFloat("video-bitrate"), b.getFloat("audio-bitrate"))
-		snap.DroppedFrames = b.getInt("frame-drop-count", "decoder-frame-drop-count")
-		if b.getBool("demuxer-via-network") {
-			cacheSpeed = b.getFloat("cache-speed")
+	const (
+		maxFailureReconcilePasses = 8
+		maxFailureDrainBatches    = 16
+	)
+	reconcilePass := 0
+	for {
+		b.apiMu.RLock()
+		closed := b.closed
+		b.apiMu.RUnlock()
+		if closed {
+			return
 		}
-		flags.CoreIdle = b.getBool("core-idle")
-		flags.PausedForCache = b.getBool("paused-for-cache")
-		flags.Pause = b.getBool("pause")
-		flags.EOF = b.getBool("eof-reached")
-		flags.Width = snap.Width
-		flags.EverStarted = everStarted || snap.Width > 0 || snap.PositionSec > 0 ||
-			snap.AudioCodec != "" || snap.AudioSampleRate > 0
-	}
-	b.mu.Lock()
-	if b.loadSeq != loadSeq || b.stopped || !b.loadSubmitted {
+
+		b.openMu.Lock()
+		b.mu.Lock()
+		if !b.loadSubmitted || b.stopped {
+			b.mu.Unlock()
+			b.openMu.Unlock()
+			return
+		}
+		loadSeq := b.loadSeq
+		everStarted := b.everStarted
+		sawBusy := b.sawBusy
+		lastErr := b.lastError
+		req := b.lastReq
+		mayReadEOF := b.playlistEventsLost || !hasPlaylistSiblingEntries(b.activePlaylistEntries)
 		b.mu.Unlock()
-		return
-	}
-	if b.endedEOF && flags.IdleActive {
-		if flags.EverStarted {
-			flags.EOF = true
-			// A stats poll can see idle before the EOF event is drained.
-			if b.lastError == loadFailureMessage {
-				b.lastError = ""
+		b.openMu.Unlock()
+
+		// loadfile replace removes the previous entry immediately, even while its
+		// properties still describe the old file. A playing entry in the new
+		// playlist confirms the new file has reached mpv's load path.
+		if !sawBusy && lastErr == "" {
+			pos, err := strconv.Atoi(b.getStringProp("playlist-playing-pos"))
+			sawBusy = err == nil && pos >= 0
+		}
+		flags := playbackFlags{
+			IdleActive:  b.getBool("idle-active"),
+			CoreIdle:    true,
+			SawBusy:     sawBusy,
+			EverStarted: everStarted,
+			LoadTimeout: time.Duration(req.TimeoutSec) * time.Second,
+		}
+		snap := player.BackendSnapshot{ActiveEngine: player.EngineMPV, HardwareDecode: req.HardwareDecode}
+		var cacheSpeed float64
+		if sawBusy && !flags.IdleActive && lastErr == "" {
+			snap = b.metadata.read(loadSeq, time.Now(), func() player.BackendSnapshot { return b.readStaticMetadata(req.HardwareDecode) }, func() (string, bool) { return b.getProp("track-list") })
+			snap.PositionSec = b.getFloat("time-pos", "playback-time")
+			snap.DurationSec = b.getFloat("duration")
+			snap.BufferingProgress = b.getFloat("cache-buffering-state")
+			snap.FPS = b.getFloat("estimated-vf-fps", "container-fps")
+			snap.BitrateBps = totalBitrateBps(b.getFloat("video-bitrate"), b.getFloat("audio-bitrate"))
+			snap.DroppedFrames = b.getInt("frame-drop-count", "decoder-frame-drop-count")
+			if b.getBool("demuxer-via-network") {
+				cacheSpeed = b.getFloat("cache-speed")
 			}
-		} else {
-			flags.SawBusy = true
+			flags.CoreIdle = b.getBool("core-idle")
+			flags.PausedForCache = b.getBool("paused-for-cache")
+			flags.Pause = b.getBool("pause")
+			flags.EOF = mayReadEOF && b.getBool("eof-reached")
+			flags.Width = snap.Width
+			flags.EverStarted = everStarted || snap.Width > 0 || snap.PositionSec > 0 ||
+				snap.AudioCodec != "" || snap.AudioSampleRate > 0
 		}
-	}
-	state, failure := playbackState(flags)
-	sawBusyBeforePoll := b.sawBusy
-	b.sawBusy = flags.SawBusy
-	b.everStarted = flags.EverStarted
-	now := time.Now()
-	dtSec := 0.0
-	if !b.lastStatsAt.IsZero() {
-		dtSec = now.Sub(b.lastStatsAt).Seconds()
-	}
-	b.lastStatsAt = now
-	snap.BytesRead = b.bytes.observe(cacheSpeed, dtSec)
-	if b.lastError != "" {
-		state = "failed"
-	} else if failure != "" {
-		b.lastError = failure
-	}
-	snap.State = state
-	snap.Error = b.lastError
-	renderReady := flags.SawBusy && snap.Width > 0 && snap.Height > 0 &&
-		(!sawBusyBeforePoll || b.snapshot.Width != snap.Width || b.snapshot.Height != snap.Height)
-	b.snapshot = snap
-	b.mu.Unlock()
-	// The initial frame callback may have arrived before its size was known.
-	if renderReady {
-		signalMPV(b.renderWake)
-	}
+		b.openMu.Lock()
+		if b.loadSeq == loadSeq && b.playlistEventsLost && flags.EOF {
+			flags.EOF = b.reconcilePlaylistEOFLocked()
+		}
+		b.mu.Lock()
+		if b.loadSeq != loadSeq || b.stopped || !b.loadSubmitted {
+			b.mu.Unlock()
+			b.openMu.Unlock()
+			return
+		}
+		hasSibling := hasPlaylistSiblingEntries(b.activePlaylistEntries)
+		flags.AwaitingSibling = b.awaitingPlaylistSibling
+		flags.HasPlaylistSibling = hasSibling
+		flags.LoadElapsed = time.Since(b.loadStarted)
+		// mpv can report EOF before END_FILE is drained and keep reporting it
+		// during the handoff to a queued entry. Only the final file can end here
+		// without END_FILE (for example, with keep-open).
+		flags.EOF = flags.EOF && !flags.AwaitingSibling && !flags.HasPlaylistSibling
+		if b.endedEOF && flags.IdleActive {
+			if flags.EverStarted {
+				flags.EOF = true
+				// A stats poll can see idle before the EOF event is drained.
+				if b.lastError == loadFailureMessage {
+					b.lastError = ""
+				}
+			} else {
+				flags.SawBusy = true
+			}
+		}
+		state, failure := playbackState(flags)
+		if b.lastError == "" && failure != "" && b.lib.waitEvent != nil {
+			// An END_FILE (empty redirect, sibling handoff, error, or EOF) may
+			// have been queued after an earlier drain and during idle-active
+			// polling. Reconcile pending events after any sample that would
+			// publish a poll-derived terminal failure before committing it.
+			b.mu.Unlock()
+			b.openMu.Unlock()
+			drained, more := b.drainEventsBounded(maxFailureDrainBatches)
+			b.openMu.Lock()
+			b.mu.Lock()
+			if b.loadSeq != loadSeq || b.stopped || !b.loadSubmitted {
+				b.mu.Unlock()
+				b.openMu.Unlock()
+				return
+			}
+			remainingSibling := b.ownedPlaylistSiblingsLocked()
+			if more {
+				if b.lastError == "" && remainingSibling {
+					// Event-drain budget exhausted without confirming all owned
+					// siblings are gone; defer failure publication to the next
+					// poll tick rather than publishing a false failed snapshot.
+					b.mu.Unlock()
+					b.openMu.Unlock()
+					return
+				}
+				if reconcilePass < maxFailureReconcilePasses {
+					b.mu.Unlock()
+					b.openMu.Unlock()
+					reconcilePass++
+					continue
+				}
+			} else if drained > 0 || reconcilePass == 0 {
+				if reconcilePass < maxFailureReconcilePasses {
+					b.mu.Unlock()
+					b.openMu.Unlock()
+					reconcilePass++
+					continue
+				}
+				if b.lastError == "" && remainingSibling {
+					// Reconcile pass budget exhausted while events kept
+					// arriving and an owned sibling remains; defer failure
+					// publication to the next poll tick.
+					b.mu.Unlock()
+					b.openMu.Unlock()
+					return
+				}
+			}
+			// Queue is quiescent (or non-sibling budget exhausted): re-evaluate
+			// flags against the post-drain state before committing failure.
+			hasSibling = remainingSibling
+			flags.AwaitingSibling = b.awaitingPlaylistSibling
+			flags.HasPlaylistSibling = hasSibling
+			flags.LoadElapsed = time.Since(b.loadStarted)
+			flags.EOF = flags.EOF && !flags.AwaitingSibling && !flags.HasPlaylistSibling
+			if b.endedEOF && flags.IdleActive {
+				if flags.EverStarted {
+					flags.EOF = true
+					if b.lastError == loadFailureMessage {
+						b.lastError = ""
+					}
+				} else {
+					flags.SawBusy = true
+				}
+			}
+			state, failure = playbackState(flags)
+		}
+		if b.lastError == "" && failure != "" && flags.IdleActive && hasSibling && !b.awaitingPlaylistSibling && flags.EverStarted {
+			// An already-started entry went idle while another owned sibling
+			// remains and before END_FILE reached the queue. Start a bounded
+			// sibling-startup window instead of publishing a false failure.
+			b.awaitingPlaylistSibling = true
+			b.loadStarted = time.Now()
+			flags.AwaitingSibling = true
+			flags.LoadElapsed = 0
+			state, failure = playbackState(flags)
+		}
+		sawBusyBeforePoll := b.sawBusy
+		b.sawBusy = flags.SawBusy
+		b.everStarted = flags.EverStarted
+		now := time.Now()
+		dtSec := 0.0
+		if !b.lastStatsAt.IsZero() {
+			dtSec = now.Sub(b.lastStatsAt).Seconds()
+		}
+		b.lastStatsAt = now
+		snap.BytesRead = b.bytes.observe(cacheSpeed, dtSec)
+		if b.lastError != "" {
+			state = "failed"
+		} else if failure != "" {
+			b.lastError = failure
+		}
+		snap.State = state
+		snap.Error = b.lastError
+		renderReady := flags.SawBusy && snap.Width > 0 && snap.Height > 0 &&
+			(!sawBusyBeforePoll || b.snapshot.Width != snap.Width || b.snapshot.Height != snap.Height)
+		if renderReady {
+			b.forceRender = true
+		}
+		b.snapshot = snap
+		b.mu.Unlock()
+		b.openMu.Unlock()
+		// The initial frame callback may have arrived before its size was known.
+		if renderReady {
+			signalMPV(b.renderWake)
+		}
 
-	b.emitSnapshot()
+		b.emitSnapshot()
+		return
+	}
 }
 
 func (b *Backend) readStaticMetadata(hardwareDecode bool) player.BackendSnapshot {
@@ -1134,12 +1434,4 @@ func (b *Backend) readStaticMetadata(hardwareDecode bool) player.BackendSnapshot
 	}
 
 	return snap
-}
-
-// notePlaybackError records a fatal load/playback error reported by the mpv
-// event queue. The next stats poll surfaces it in the snapshot.
-func (b *Backend) notePlaybackError(message string) {
-	b.mu.Lock()
-	b.lastError = message
-	b.mu.Unlock()
 }

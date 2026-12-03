@@ -273,7 +273,7 @@ func epgRemainingLabel(remaining time.Duration, tr func(string) string) string {
 	if remaining <= 0 {
 		return tr("已结束")
 	}
-	mins := int(math.Ceil(remaining.Minutes()))
+	mins := int(math.Round(remaining.Minutes()))
 	switch {
 	case mins < 1:
 		return tr("剩不到 1 分钟")

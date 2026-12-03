@@ -70,10 +70,20 @@ type SniffedStream struct {
 	// topFrame carries streams()'s explicit classification of a capture the top document itself
 	// made. Ownership must never be inferred from an empty frame ID: an untagged capture (neither
 	// "top" nor a frame ID) has no verified scope and must not be able to replace an iframe's.
-	topFrame    bool
-	hint        bool
-	domTimeline bool
-	suppressed  bool
+	topFrame        bool
+	hint            bool
+	domTimeline     bool
+	suppressed      bool
+	episodeMismatch bool
+	// episodeStale marks an authoritative retraction made after the route's own
+	// resolved CID contradicted the capture's recorded CID. The capture's prior
+	// confirmation was based on that superseded CID, so the retraction retires it
+	// even when the collector still holds it as confirmed.
+	episodeStale bool
+	// confirmed reports that the preload matched this site.playurl capture to the current
+	// route through an explicit request or response episode ID. Only such a capture may
+	// clear an episode-mismatch block; a route-derived fallback media ID never confirms.
+	confirmed   bool
 	omitReferer bool
 	refPolicy   string
 	pageOrigin  string
@@ -340,7 +350,10 @@ type StreamCollector struct {
 	keys    []string
 	owners  [][]SniffedStream // latest observation per frame, parallel to streams
 	index   map[string]int
-	blocked map[streamCaptureKey]struct{}
+	// blocked retires a capture for its owning route. The bool is the block
+	// kind: true is a permanent ad or companion-audio exclusion, false is a
+	// reversible episode-mismatch retraction that matching evidence may lift.
+	blocked map[streamCaptureKey]bool
 }
 
 // streamCaptureKey identifies one capture for deduplication and suppression. frameReg keeps two
@@ -476,10 +489,15 @@ func (c *StreamCollector) Add(s SniffedStream) bool {
 	}
 	capture := captureKey(key, s)
 	if s.suppressed {
-		return c.blockStream(capture)
+		return c.blockStreamWithKind(capture, s.episodeMismatch, s.episodeStale)
 	}
-	if _, blocked := c.blocked[capture]; blocked {
-		return false
+	if permanent, blocked := c.blocked[capture]; blocked {
+		// Only matching evidence may lift a reversible episode-mismatch block.
+		// A permanent ad or companion-audio exclusion is never lifted.
+		if !s.confirmed || permanent {
+			return false
+		}
+		delete(c.blocked, capture)
 	}
 	removed := companionKey != "" && companionKey != key &&
 		c.blockStream(captureKey(companionKey, s))
@@ -667,11 +685,41 @@ func chooseStreamOwner(owners []SniffedStream) SniffedStream {
 
 // blockStream retires a known ad or companion URL for its owning route.
 func (c *StreamCollector) blockStream(key streamCaptureKey) bool {
-	if c.blocked == nil {
-		c.blocked = make(map[streamCaptureKey]struct{})
+	return c.blockStreamWithKind(key, false, false)
+}
+
+// blockStreamWithKind retires a suppressed URL for its owning route. When
+// episodeMismatch is true (a reversible episode-mismatch retraction rather than
+// a permanent ad or companion-audio exclusion), an already-confirmed capture
+// for the same owner and route epoch takes precedence and is neither removed
+// nor blocked even if the preload's routeConfirmed cache was full.
+//
+// stale marks a retraction the route's own resolved CID made authoritative: the
+// capture's recorded CID belongs to another part, so its prior confirmation is
+// void and the retraction retires it regardless of that confirmation.
+//
+// The stored kind only ever strengthens: a permanent exclusion upgrades a
+// reversible one even at the 512-key cap, and a later reversible retraction
+// never downgrades a permanent block.
+func (c *StreamCollector) blockStreamWithKind(key streamCaptureKey, episodeMismatch, stale bool) bool {
+	if episodeMismatch && !stale {
+		if idx, exists := c.index[key.url]; exists {
+			for _, owner := range c.owners[idx] {
+				if owner.matchesCapture(key) && owner.confirmed {
+					return false
+				}
+			}
+		}
 	}
-	if len(c.blocked) < 512 {
-		c.blocked[key] = struct{}{}
+	if c.blocked == nil {
+		c.blocked = make(map[streamCaptureKey]bool)
+	}
+	if permanent, exists := c.blocked[key]; exists {
+		if !permanent && !episodeMismatch {
+			c.blocked[key] = true
+		}
+	} else if len(c.blocked) < 512 {
+		c.blocked[key] = !episodeMismatch
 	}
 	if idx, exists := c.index[key.url]; exists {
 		c.owners[idx] = slices.DeleteFunc(c.owners[idx], func(owner SniffedStream) bool {
@@ -742,6 +790,7 @@ func mergeSniffedStream(existing *SniffedStream, incoming SniffedStream) bool {
 		existing.MediaMode, existing.DurationSec = "", 0
 		existing.SiteID, existing.MediaID, existing.AudioURL, existing.Quality = "", "", "", ""
 		existing.domTimeline, existing.chapter = false, false
+		existing.confirmed = incoming.confirmed
 		existing.Referer, existing.omitReferer, existing.pageOrigin = incoming.Referer, incoming.omitReferer, incoming.pageOrigin
 		existing.refPolicy = incoming.refPolicy
 		existing.frameOrigin, existing.unverifiedFrame = incoming.frameOrigin, incoming.unverifiedFrame
@@ -757,7 +806,13 @@ func mergeSniffedStream(existing *SniffedStream, incoming SniffedStream) bool {
 		existing.Referer, existing.omitReferer, existing.pageOrigin = incoming.Referer, incoming.omitReferer, incoming.pageOrigin
 		existing.refPolicy = incoming.refPolicy
 		existing.frameOrigin, existing.unverifiedFrame = incoming.frameOrigin, false
-		existing.AudioURL = incoming.AudioURL
+		// The upgrade moves the verified scope and the companion track it validated
+		// together, but only a confirming observation may attach audio to an already
+		// confirmed capture. An unconfirmed upgrade observation's audio belongs to no
+		// episode evidence, so it must not inherit the confirmed entry's provenance.
+		if !before.confirmed || incoming.confirmed {
+			existing.AudioURL = incoming.AudioURL
+		}
 	}
 	// Context from an unverified subframe observation must not overwrite the verified
 	// provenance of the entry it merges into, and two different registrations describe
@@ -766,6 +821,9 @@ func mergeSniffedStream(existing *SniffedStream, incoming SniffedStream) bool {
 	contextRoute := sameRegistration || topPromotion || frameChange
 	contextTrusted := contextRoute && (!incoming.unverifiedFrame || !existing.verifiedFrameScope()) &&
 		sameVerifiedOrigin(*existing, incoming)
+	if sameRegistration && incoming.frameEpoch == before.frameEpoch && contextTrusted && incoming.confirmed {
+		existing.confirmed = true
+	}
 	if sameFrame || topPromotion || frameChange {
 		if contextTrusted {
 			if incoming.omitReferer {
@@ -779,11 +837,44 @@ func mergeSniffedStream(existing *SniffedStream, incoming SniffedStream) bool {
 		if incoming.SiteID != "" {
 			existing.SiteID = incoming.SiteID
 		}
-		if contextRoute && audioMergeTrusted(*existing, incoming) {
-			existing.AudioURL = incoming.AudioURL
+		if contextRoute {
+			switch {
+			case !topPromotion && !frameChange && !newerEpoch && incoming.confirmed && !before.confirmed:
+				// Upgrading an unconfirmed capture to confirmed: adopt only the
+				// confirmed observation's companion audio so unconfirmed audio
+				// never inherits episode-confirmed provenance.
+				if incoming.AudioURL == "" || audioMergeTrusted(*existing, incoming) {
+					existing.AudioURL = incoming.AudioURL
+				}
+			case !topPromotion && !frameChange && !newerEpoch && before.confirmed && !incoming.confirmed:
+				// Never let an unconfirmed observation attach or overwrite
+				// companion audio on an episode-confirmed capture. An ownership
+				// change is excluded: it already replaced the owner's context, so
+				// the new owner's audio and confirmation move together.
+			default:
+				if audioMergeTrusted(*existing, incoming) {
+					existing.AudioURL = incoming.AudioURL
+				}
+			}
 		}
-		if incoming.MediaID != "" {
+		switch {
+		case topPromotion || frameChange || newerEpoch:
+			// The new owner's mediaID moves with its context, including when the new
+			// owner names none: the previous owner's episode ID does not describe it.
 			existing.MediaID = incoming.MediaID
+		case sameRegistration && incoming.frameEpoch == before.frameEpoch && contextTrusted:
+			if incoming.confirmed && !before.confirmed {
+				// The confirming observation owns mediaID, including when it names none.
+				existing.MediaID = incoming.MediaID
+			} else if incoming.confirmed {
+				if incoming.MediaID != "" {
+					existing.MediaID = incoming.MediaID
+				}
+			} else if !before.confirmed && incoming.MediaID != "" {
+				// A provisional observation never refills a confirmed observation's
+				// mediaID, including when that confirmed observation named none.
+				existing.MediaID = incoming.MediaID
+			}
 		}
 		if incoming.Quality != "" {
 			existing.Quality = incoming.Quality
@@ -1260,6 +1351,19 @@ type sniffedItem struct {
 	MediaID     string  `json:"mediaID,omitempty"`
 	DOMTimeline bool    `json:"domTimeline,omitempty"`
 	RefPolicy   string  `json:"refPolicy,omitempty"`
+	// Confirmed marks a playback URL the preload matched to this route through an explicit
+	// request or response episode ID. It is the only way a capture may lift a prior
+	// episode-mismatch block: the site.playurl source alone is not evidence, because the
+	// preload fills a missing episode ID from the page route for display and labeling.
+	Confirmed bool `json:"confirmed,omitempty"`
+	// EpisodeMismatch distinguishes a reversible episode-mismatch retraction from a
+	// permanent ad or companion-audio exclusion so the collector can protect an
+	// already-confirmed capture for the same owner and route epoch.
+	EpisodeMismatch bool `json:"episodeMismatch,omitempty"`
+	// EpisodeStale marks a retraction the preload made authoritative because the
+	// route's own resolved CID no longer matches the CID the capture recorded.
+	// Unlike a plain episode mismatch it may retire an already-confirmed capture.
+	EpisodeStale bool `json:"episodeStale,omitempty"`
 
 	URL      string `json:"url"`
 	Mime     string `json:"mime"`
@@ -1982,7 +2086,9 @@ func (drain SnifferDrain) streams(pageURL, pageTitle, userAgent string, perFrame
 			}
 		}
 		if suppressed {
-			if siteID != "bilibili" && siteID != "ixigua" && siteID != "douyin" {
+			switch siteID {
+			case "bilibili", "ixigua", "douyin", "youku", "tencent-video", "mgtv":
+			default:
 				continue
 			}
 			target, err := url.Parse(rawURL)
@@ -2032,6 +2138,18 @@ func (drain SnifferDrain) streams(pageURL, pageTitle, userAgent string, perFrame
 		// The stored frame scope is the verified origin, never the Referer: PlaybackContext
 		// re-checks it and must not be able to promote an opaque frame back to the page.
 		frameOrigin, _ := webOrigin(frameScope)
+		// Only a capture the preload explicitly confirmed with a matching request or
+		// response episode ID may lift an episode-mismatch block. A site.playurl item
+		// whose episode ID fell back to the page route is display-only: Go used to treat
+		// every site.playurl capture as confirmation, so an ID-less response could
+		// restore a stream an explicit mismatched episode had already suppressed.
+		confirmed := false
+		if !suppressed && item.Confirmed && rule != nil &&
+			(item.Source == "site.playurl" || item.Source == "site.dash" || item.Source == "site.chapter") {
+			if target, err := url.Parse(rawURL); err == nil && rule.mediaHost(target.Hostname()) {
+				confirmed = true
+			}
+		}
 		stream := SniffedStream{
 			MediaMode:       mode,
 			DurationSec:     duration,
@@ -2053,6 +2171,9 @@ func (drain SnifferDrain) streams(pageURL, pageTitle, userAgent string, perFrame
 			hint:            hint,
 			domTimeline:     item.DOMTimeline,
 			suppressed:      suppressed,
+			episodeMismatch: suppressed && item.EpisodeMismatch,
+			episodeStale:    suppressed && item.EpisodeStale,
+			confirmed:       confirmed,
 			omitReferer:     safeReferer == "",
 			refPolicy:       item.RefPolicy,
 			pageOrigin:      pageOrigin,
@@ -2420,9 +2541,12 @@ const snifferPreloadScript = `(function () {
       }
     }
 
+    // pathExtension reads the final path segment's extension. A leading dot
+    // names a dotfile, not an extension, exactly as Go's pathExtension requires
+    // the dot to follow the first character.
     function pathExtension(path) {
       var dot = stringLastIndex(path, ".");
-      return dot < 0 ? "" : stringSlice(path, dot + 1);
+      return dot <= 0 ? "" : stringSlice(path, dot + 1);
     }
 
     function queryPriority(value, binary) {
@@ -2524,26 +2648,85 @@ const snifferPreloadScript = `(function () {
       return (source === "media.hint" ? 1 : 5) + priority;
     }
 
+    function siteExtractorSource(source) {
+      return source === "site.playurl" || source === "site.dash" || source === "site.chapter";
+    }
+
+    function sourceRank(source) {
+      if (source === "site.dash" || source === "site.chapter") { return 4; }
+      if (source === "site.playurl") { return 3; }
+      if (!source) { return 0; }
+      return source === "media.hint" ? 1 : 2;
+    }
+
     // Merge independently observed fields before deduplication. The DOM may
     // announce duration after a DASH pair has already been acknowledged.
     function enrich(entry, prior) {
       if (!prior) { return; }
-      if (entry.source === "site.suppressed" || prior.source === "site.suppressed") {
-        entry.source = "site.suppressed";
+      if (entry.source === "site.suppressed") {
+        if (prior.source === "site.suppressed" && !prior.episodeMismatch) {
+          entry.episodeMismatch = undefined;
+          entry.episodeStale = undefined;
+        }
         return;
       }
+      if (prior.source === "site.suppressed") {
+        // Only matching episode evidence may lift an episode-mismatch
+        // suppression. A permanent ad/companion suppression is never
+        // overridden by a site-extractor entry.
+        if (!prior.episodeMismatch || !siteExtractorSource(entry.source) || entry.confirmed !== true) {
+          entry.source = "site.suppressed";
+          entry.episodeMismatch = prior.episodeMismatch;
+        }
+        return;
+      }
+      var confirmedSource = entry.confirmed === true && siteExtractorSource(entry.source) ? entry.source :
+        prior.confirmed === true && siteExtractorSource(prior.source) ? prior.source : "";
       var chapter = entry.source === "site.chapter" || prior.source === "site.chapter";
-      var oldRank = evidence(prior.url, prior.mime, prior.source);
-      var newRank = evidence(entry.url, entry.mime, entry.source);
-      if (prior.source === "site.dash" || prior.source === "site.chapter" ||
-          entry.source !== "site.dash" && entry.source !== "site.chapter" &&
-          (oldRank > newRank || oldRank === newRank && (prior.mime || !entry.mime))) {
-        entry.source = prior.source;
+      var oldMimeRank = evidence(prior.url, prior.mime, prior.source);
+      var newMimeRank = evidence(entry.url, entry.mime, entry.source);
+      var oldDirectMime = mimePriority(prior.mime);
+      var newDirectMime = mimePriority(entry.mime);
+      var keepPriorMime = oldMimeRank > newMimeRank || oldMimeRank === newMimeRank &&
+        (oldDirectMime > newDirectMime || oldDirectMime === newDirectMime && (prior.mime || !entry.mime));
+      if (keepPriorMime) {
         entry.mime = prior.mime;
       }
-      if (!entry.audioURL) { entry.audioURL = prior.audioURL; }
+      var oldSourceRank = sourceRank(prior.source);
+      var newSourceRank = sourceRank(entry.source);
+      if (oldSourceRank > newSourceRank || oldSourceRank === newSourceRank && keepPriorMime) {
+        entry.source = prior.source;
+      }
+      var entryConfirmed = entry.confirmed === true && siteExtractorSource(entry.source);
+      var priorConfirmed = prior.confirmed === true && siteExtractorSource(prior.source);
+      if (priorConfirmed && !entryConfirmed) {
+        // A confirmed DASH pairing carries episode provenance. An unconfirmed
+        // or ID-less observation must neither replace nor attach companion audio
+        // onto a confirmed entry.
+        entry.audioURL = prior.audioURL;
+      } else if (entryConfirmed && !priorConfirmed) {
+        // Upgrading an unconfirmed capture to confirmed must not inherit
+        // unconfirmed companion audio as if it were episode-confirmed.
+      } else if (!entry.audioURL) {
+        entry.audioURL = prior.audioURL;
+      }
       if (!entry.quality) { entry.quality = prior.quality; }
-      if (!entry.mediaID) { entry.mediaID = prior.mediaID; }
+      if (entryConfirmed && !priorConfirmed) {
+        // The confirming observation owns mediaID: an upgrade to confirmed never
+        // inherits the provisional observation's mediaID, and an empty value means
+        // the confirming observation named no episode, so the display ID is dropped.
+        if (!entry.mediaID) { entry.mediaID = undefined; }
+      } else if (priorConfirmed && !entryConfirmed) {
+        // The confirmed observation owns mediaID, including when it named none: a
+        // later provisional observation must not refill it.
+        entry.mediaID = prior.mediaID;
+      } else if (!entry.mediaID) {
+        entry.mediaID = prior.mediaID;
+      }
+      // MIME can come from a network observation, while only the site extractor
+      // can vouch for the episode match.
+      entry.confirmed = confirmedSource ? true : undefined;
+      if (confirmedSource && !siteExtractorSource(entry.source)) { entry.source = confirmedSource; }
       if (!entry.refPolicy || prior.refPolicy === "no-referrer") { entry.refPolicy = prior.refPolicy; }
       if (!entry.mediaMode || entry.domTimeline && prior.durationSec && !prior.domTimeline ||
           !entry.durationSec && entry.mediaMode !== "live") {
@@ -2563,6 +2746,8 @@ const snifferPreloadScript = `(function () {
         entry.mediaMode !== prior.mediaMode || entry.durationSec !== prior.durationSec ||
         entry.audioURL !== prior.audioURL || entry.quality !== prior.quality ||
         entry.mediaID !== prior.mediaID || entry.domTimeline !== prior.domTimeline || entry.refPolicy !== prior.refPolicy ||
+        entry.confirmed !== prior.confirmed || entry.episodeMismatch !== prior.episodeMismatch ||
+        entry.episodeStale !== prior.episodeStale ||
         entry.frameOrigin !== prior.frameOrigin || entry.frameReg !== prior.frameReg;
     }
 
@@ -2573,6 +2758,222 @@ const snifferPreloadScript = `(function () {
         max(urlPriority(item.url), mimePriority(item.mime, item.url));
     }
 
+    // collectorPriority mirrors Go's StreamCollector.streamPriority over exactly
+    // the classification the drain applies: ClassifyStreamURL's scheme, host and
+    // HTML rejection, format resolution and ad labelling, then the media.hint
+    // downgrade, the self-companion clear and the site.dash upgrade. The bounded
+    // emission evidence must outlive exactly the entries the collector keeps. A
+    // video-only site.dash capture is primary at priority 2, equal to the first
+    // MP4 the collector retains, while an audio-paired DASH capture ranks 3.
+    function collectorPriority(item) {
+      var url = item.url;
+      if (typeof url !== "string" || !url || stringIndex(url, "\\") >= 0) { return 0; }
+      var scheme = streamScheme(url);
+      if (!scheme) { return 0; }
+      // Go's url.Parse reads "https:///path" as an empty authority, while the
+      // page URL parser folds the first path segment into the host. Go rejects
+      // the empty host before any MIME or path resolution.
+      if (charCodeAt(url, stringIndex(url, "://") + 3) === 47) { return 0; }
+      var host = "";
+      try { host = stringLower(urlHostname(new nativeURL(url))); } catch (e) { return 0; }
+      if (stringTrim(host) === "") { return 0; }
+      var mime = item.mime;
+      if (typeof mime !== "string") { mime = ""; }
+      var semicolon = stringIndex(mime, ";");
+      mime = stringLower(stringTrim(semicolon < 0 ? mime : stringSlice(mime, 0, semicolon)));
+      var format;
+      if (scheme === "http" || scheme === "https") {
+        // A response the browser decoded as HTML is not media, whatever its
+        // path extension says: Go rejects it before resolving a format.
+        if (mime === "text/html" || mime === "application/xhtml+xml") { return 0; }
+        format = streamFormatOf(url, item.mime);
+      } else {
+        format = scheme;
+      }
+      if (!format) { return 0; }
+      var kind = streamKindOfFormat(format);
+      if (isAdStreamURL(url)) { kind = "ad"; }
+      if (item.source === "media.hint" && kind === "primary") { kind = "backup"; }
+      if (kind !== "ad" && item.source === "site.dash" && site &&
+          (site.id === "bilibili" || site.id === "ixigua")) { kind = "primary"; }
+      if (kind === "primary") {
+        // Go clears a companion equal to the video URL before ranking, so a
+        // self-pair is not evidence of a separate audio track.
+        if (item.audioURL && item.audioURL !== url) { return 3; }
+        return format === "hls" || format === "dash" ? 3 : 2;
+      }
+      return kind === "backup" ? 1 : 0;
+    }
+
+    // streamFormatOf mirrors ClassifyStreamURL's format resolution: the URL path
+    // extension first, then the response MIME type, then an embedded or query
+    // format hint.
+    function streamFormatOf(url, mime) {
+      var scheme = streamScheme(url);
+      if (scheme && scheme[0] === "r") { return scheme; }
+      var format = formatForExtension(pathExtension(urlPath(url)));
+      if (format) { return format; }
+      format = formatForMime(mime);
+      if (format) { return format; }
+      return queryMediaFormat(url, isBinaryMime(mime));
+    }
+
+    function formatForExtension(ext) {
+      switch (ext) {
+        case "m3u8": return "hls";
+        case "mpd": return "dash";
+        case "flv": return "flv";
+        case "ts": return "ts";
+        case "m4s": return "m4s";
+        case "mp4": return "mp4";
+        case "webm": return "webm";
+        case "mkv": return "mkv";
+        case "mov": return "mov";
+        default: return "";
+      }
+    }
+
+    function formatForMime(value) {
+      if (typeof value !== "string") { return ""; }
+      var semicolon = stringIndex(value, ";");
+      switch (stringLower(stringTrim(semicolon < 0 ? value : stringSlice(value, 0, semicolon)))) {
+        case "application/vnd.apple.mpegurl":
+        case "application/x-mpegurl":
+        case "application/mpegurl":
+        case "audio/mpegurl":
+        case "audio/x-mpegurl": return "hls";
+        case "application/dash+xml": return "dash";
+        case "video/x-flv":
+        case "video/flv":
+        case "flv-application/octet-stream": return "flv";
+        case "video/mp2t": return "ts";
+        case "video/mp4": return "mp4";
+        case "video/webm": return "webm";
+        default: return "";
+      }
+    }
+
+    function isBinaryMime(value) {
+      if (typeof value !== "string") { return false; }
+      var semicolon = stringIndex(value, ";");
+      var mime = stringLower(stringTrim(semicolon < 0 ? value : stringSlice(value, 0, semicolon)));
+      return mime === "application/octet-stream" || mime === "binary/octet-stream";
+    }
+
+    // queryMediaFormat is the format-returning twin of queryPriority, matching
+    // Go's queryStreamFormat.
+    function queryMediaFormat(value, binary) {
+      var start = stringIndex(value, "?");
+      var end = stringIndex(value, "#");
+      if (start < 0 || (end >= 0 && end < start)) { return ""; }
+      if (end < 0) { end = value.length; }
+      for (var i = start + 1; i < end;) {
+        var next = stringIndex(value, "&", i);
+        if (next < 0 || next > end) { next = end; }
+        var pair = stringSlice(value, i, next);
+        i = next + 1;
+        var separator = stringIndex(pair, "=");
+        var key, decoded;
+        try {
+          if (separator < 0) {
+            decoded = decodeQueryComponent(pair);
+            separator = stringIndex(decoded, "=");
+            if (separator < 0) { continue; }
+            key = stringSlice(decoded, 0, separator);
+            decoded = stringSlice(decoded, separator + 1);
+          } else {
+            key = stringSlice(pair, 0, separator);
+            decoded = decodeQueryComponent(stringSlice(pair, separator + 1));
+          }
+        } catch (e) { continue; }
+        decoded = stringTrim(decoded);
+        if (stringIndex(decoded, ".") >= 0 || stringIndex(decoded, "%") >= 0) {
+          var embedded = formatForExtension(pathExtension(urlPath(decoded)));
+          if (embedded) { return embedded; }
+        }
+        key = stringLower(decodeQueryKey(key));
+        if (key === "mime_type" || key === "content_type" || key === "format" || binary) {
+          if (key === "format" || key === "type" || key === "mime" || key === "mime_type" || key === "content_type") {
+            var hint = stringLower(decoded);
+            var marker = stringIndex(hint, "video_");
+            while (marker >= 0) {
+              hint = stringSlice(hint, 0, marker) + "video/" + stringSlice(hint, marker + 6);
+              marker = stringIndex(hint, "video_", marker + 6);
+            }
+            var typed = formatForMime(hint);
+            if (typed) { return typed; }
+            if (hint === "hls" || hint === "dash") { return hint; }
+            var ext = formatForExtension(hint);
+            if (ext) { return ext; }
+          }
+        }
+      }
+      return "";
+    }
+
+    function streamKindOfFormat(format) {
+      switch (format) {
+        case "hls": case "dash": case "flv": case "mp4":
+        case "rtmp": case "rtmps": case "rtsp": case "rtsps":
+          return "primary";
+        default:
+          return format ? "backup" : "";
+      }
+    }
+
+    // isAdStreamURL mirrors Go's isAdURL so ad traffic is ranked as disposable
+    // in the emission evidence exactly as the collector ranks it. Go reads the
+    // decoded u.Path, so percent-encoded segments such as "/%61ds/" and
+    // "%2Fads%2F" are ad paths too; malformed escapes keep the raw path as the
+    // other URL helpers do.
+    function isAdStreamURL(url) {
+      try {
+        var u = new nativeURL(url);
+        var host = stringLower(urlHostname(u));
+        if (startsWith(host, "stat.") || startsWith(host, "log.")) { return true; }
+        var start = 0;
+        for (var i = 0; i <= host.length; i++) {
+          if (i === host.length || charCodeAt(host, i) === 46) {
+            if (adHostLabel(stringSlice(host, start, i))) { return true; }
+            start = i + 1;
+          }
+        }
+        var path = stringLower(urlPathname(u));
+        if (stringIndex(path, "%") >= 0) {
+          try { path = stringLower(decodeURLComponent(path)); } catch (e) {}
+        }
+        start = 0;
+        for (var j = 0; j <= path.length; j++) {
+          if (j === path.length || charCodeAt(path, j) === 47) {
+            if (adPathSegment(stringSlice(path, start, j))) { return true; }
+            start = j + 1;
+          }
+        }
+      } catch (e) {}
+      return false;
+    }
+
+    function adHostLabel(label) {
+      switch (label) {
+        case "doubleclick": case "googlesyndication": case "adservice": case "adsystem":
+        case "ads": case "tracking": case "beacon": case "preroll": case "vast": case "vmap":
+          return true;
+        default: return false;
+      }
+    }
+
+    function adPathSegment(segment) {
+      var semicolon = stringIndex(segment, ";");
+      if (semicolon >= 0) { segment = stringSlice(segment, 0, semicolon); }
+      var dot = stringLastIndex(segment, ".");
+      if (dot > 0) { segment = stringSlice(segment, 0, dot); }
+      switch (segment) {
+        case "ads": case "preroll": case "beacon": case "vast": case "vmap":
+          return true;
+        default: return false;
+      }
+    }
+
     var ownEntries = new WeakSet();
     var captures = privateList();
     var seenMap = create(null);
@@ -2581,6 +2982,7 @@ const snifferPreloadScript = `(function () {
     var mediaHistoryMap = create(null);
     var emittedMedia = create(null);
     var emittedURLs = privateList();
+    var mediaLookupEvicted = false;
     var lastBatch = null;
     var frames = create(null);
     var frameKeys = privateList();
@@ -2823,6 +3225,7 @@ const snifferPreloadScript = `(function () {
         return;
       }
       if (items.length >= limit) {
+        if (items === mediaHistory) { mediaLookupEvicted = true; }
         var lowest = entryPriority(entry);
         var victim = -1;
         for (var i = 0; i < items.length; i++) {
@@ -2861,7 +3264,7 @@ const snifferPreloadScript = `(function () {
       var prev = emittedMedia[key];
       if (prev === undefined) {
         arrayPush(emittedURLs, key);
-        if (emittedURLs.length > 512) { delete emittedMedia[arrayShift(emittedURLs)]; }
+        if (emittedURLs.length > 512) { delete emittedMedia[arrayShift(emittedURLs)]; mediaLookupEvicted = true; }
       }
       emittedMedia[key] = item;
     }
@@ -3166,6 +3569,12 @@ const snifferPreloadScript = `(function () {
       blobTimeline = null;
       blobVideo = null;
       resetEmitted();
+      // The host clears its collector for this route too, so captures recorded
+      // for the old route can no longer be retracted there.
+      captureCIDs = create(null);
+      captureCIDOrder = privateList();
+      resetEmissionEvidence();
+      mediaLookupEvicted = false;
       captures = privateList();
       seenMap = create(null);
       mediaHistory = privateList();
@@ -3204,6 +3613,8 @@ const snifferPreloadScript = `(function () {
       // Keep stateSeen across routes so a retained payload must still match its
       // original media before it can publish into the new capture epoch.
       routeExcluded.clear();
+      routeRejected.clear();
+      routeConfirmed.clear();
       routePerfStart = perfNow();
       resetCaptures();
       frames = create(null);
@@ -3302,6 +3713,15 @@ const snifferPreloadScript = `(function () {
           durationSec: isFiniteNumber(item.durationSec) && item.durationSec > 0 ? item.durationSec : undefined,
           domTimeline: item.domTimeline === true ? true : undefined,
           mediaID: typeof item.mediaID === "string" && item.mediaID.length <= 192 ? item.mediaID : undefined,
+          // confirmed marks a playback URL named by an explicit request or response episode
+          // ID matching this route. The host uses it to lift a prior episode-mismatch block;
+          // a route-derived fallback mediaID never sets it.
+          confirmed: item.confirmed === true ? true : undefined,
+          episodeMismatch: item.episodeMismatch === true ? true : undefined,
+          // episodeStale marks a retraction the route's own resolved CID made
+          // authoritative: the capture's prior confirmation is void, so the
+          // collector must retire it even when that confirmation is still held.
+          episodeStale: item.episodeStale === true ? true : undefined,
           refPolicy: referrerPolicy(item.refPolicy),
           audioURL: typeof item.audioURL === "string" && item.audioURL.length <= MAX_URL_LEN ? item.audioURL : undefined,
           quality: typeof item.quality === "string" ? stringSlice(item.quality, 0, 32) : undefined,
@@ -3371,7 +3791,7 @@ const snifferPreloadScript = `(function () {
       updateRoute();
       var resolved = absoluteURL(url);
       if (!resolved) { return; }
-      if (source !== "site.suppressed" && routeExcluded.has(resolved)) { return; }
+      if (source !== "site.suppressed" && isRouteExcluded(resolved)) { return; }
       if ((!mime || mimePriority(mime, resolved) === 0 && stringIndex(mime, "octet-stream") >= 0) && !looksLikeMediaURL(resolved)) { mime = siteMediaMime(resolved); }
       var timeline = metadata && metadata.mediaMode ? metadata : null;
       if (!timeline && source !== "media.hint" && source !== "site.chapter" &&
@@ -3383,12 +3803,23 @@ const snifferPreloadScript = `(function () {
         domTimeline: timeline && timeline.domTimeline,
         audioURL: metadata && metadata.audioURL, quality: metadata && metadata.quality,
         mediaID: metadata && metadata.mediaID,
+        confirmed: metadata && metadata.confirmed === true ? true : undefined,
+        episodeMismatch: metadata && metadata.episodeMismatch === true ? true : undefined,
+        episodeStale: metadata && metadata.episodeStale === true ? true : undefined,
         refPolicy: docPolicy === "no-referrer" ? docPolicy : referrerPolicy(policy) || docPolicy,
         url: resolved, mime: mime, source: source, href: frameHref(),
         epoch: epoch, top: topFrame, frame: topFrame ? "" : batchPrefix,
         at: startedAt === undefined ? captureTime() : startedAt
       };
       remember(item);
+      // The collector may still hold an earlier emission whose bounded history
+      // has already evicted it, so mirror the emissions here for the preload's
+      // retraction quota. A retraction forgets the entry; the host retires it.
+      if (source === "site.suppressed") {
+        forgetEmissionEvidence(resolved);
+      } else if (isMediaCandidate(resolved, mime)) {
+        recordEmissionEvidence(resolved, collectorPriority(item));
+      }
       if (sendToTop && (source === "site.suppressed" || isMediaCandidate(resolved, mime))) { postToTop(item); }
     }
 
@@ -3429,6 +3860,12 @@ const snifferPreloadScript = `(function () {
             durationSec: hasOwn(item, "durationSec") ? item.durationSec : 0,
             domTimeline: hasOwn(item, "domTimeline") && item.domTimeline === true,
             mediaID: hasOwn(item, "mediaID") ? item.mediaID : undefined,
+            confirmed: hasOwn(item, "confirmed") && item.confirmed === true ? true : undefined,
+            episodeMismatch: hasOwn(item, "episodeMismatch") && item.episodeMismatch === true ? true : undefined,
+            // episodeStale is the iframe's authoritative part-mismatch retraction. Dropping it
+            // here downgraded the retraction to a reversible one, so an already-confirmed
+            // wrong-part stream from the frame stayed collected.
+            episodeStale: hasOwn(item, "episodeStale") && item.episodeStale === true ? true : undefined,
             refPolicy: hasOwn(item, "refPolicy") ? item.refPolicy : undefined,
             audioURL: hasOwn(item, "audioURL") ? item.audioURL : undefined,
             quality: hasOwn(item, "quality") ? item.quality : undefined,

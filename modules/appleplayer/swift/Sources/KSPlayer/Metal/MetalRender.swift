@@ -8,10 +8,17 @@ import Accelerate
 import CoreVideo
 import Foundation
 import Metal
+import os
 import QuartzCore
 import simd
 
 class MetalRender {
+    private let invalidation: OSAllocatedUnfairLock<Bool>
+
+    init(invalidation: OSAllocatedUnfairLock<Bool>) {
+        self.invalidation = invalidation
+    }
+
     /// nil on headless machines and anywhere Metal has no device (CI, some VMs,
     /// a terminal-only test run). Callers must degrade, never force-unwrap.
     static let device: MTLDevice? = MTLCreateSystemDefaultDevice()
@@ -178,7 +185,8 @@ class MetalRender {
         let textures: [MTLTexture]
     }
 
-    func clear(drawable: CAMetalDrawable) {
+    @MainActor
+    func clear(drawable: CAMetalDrawable) -> Bool {
         renderPassDescriptor.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         renderPassDescriptor.colorAttachments[0].loadAction = .clear
         // Clear the drawable being presented, not whatever texture the last
@@ -192,15 +200,14 @@ class MetalRender {
         guard let commandBuffer = Self.commandQueue?.makeCommandBuffer(),
               let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor)
         else {
-            return
+            return false
         }
         encoder.endEncoding()
-        commandBuffer.present(drawable)
-        commandBuffer.commit()
+        return submit(commandBuffer, drawable: drawable)
     }
 
     @MainActor
-    func draw(pixelBuffer: PixelBufferProtocol, display: DisplayEnum = .plane, drawable: CAMetalDrawable) {
+    func draw(pixelBuffer: PixelBufferProtocol, display: DisplayEnum = .plane, drawable: CAMetalDrawable) -> Bool {
         let inputTextures = pixelBuffer.textures()
         renderPassDescriptor.colorAttachments[0].texture = drawable.texture
         defer {
@@ -211,12 +218,12 @@ class MetalRender {
               let commandBuffer = Self.commandQueue?.makeCommandBuffer(),
               let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: renderPassDescriptor)
         else {
-            return
+            return false
         }
         encoder.setRenderPipelineState(state)
         guard pixelBuffer.planeCount == 1 || setYUVFragmentInputs(pixelBuffer: pixelBuffer, encoder: encoder) else {
             encoder.endEncoding()
-            return
+            return false
         }
         encoder.pushDebugGroup("RenderFrame")
         for (index, texture) in inputTextures.enumerated() {
@@ -226,11 +233,22 @@ class MetalRender {
         display.set(encoder: encoder)
         encoder.popDebugGroup()
         encoder.endEncoding()
-        commandBuffer.present(drawable)
         commandBuffer.addCompletedHandler { [resources = FrameResources(pixelBuffer: pixelBuffer, textures: inputTextures)] _ in
             withExtendedLifetime(resources) {}
         }
-        commandBuffer.commit()
+        return submit(commandBuffer, drawable: drawable)
+    }
+
+    @MainActor
+    private func submit(_ commandBuffer: MTLCommandBuffer, drawable: CAMetalDrawable) -> Bool {
+        // Linearize the commit against invalidation without locking while
+        // preparing the render pass or acquiring the drawable.
+        invalidation.withLock { invalidated in
+            guard !invalidated else { return false }
+            commandBuffer.present(drawable)
+            commandBuffer.commit()
+            return true
+        }
     }
 
     private func setYUVFragmentInputs(pixelBuffer: PixelBufferProtocol, encoder: MTLRenderCommandEncoder) -> Bool {

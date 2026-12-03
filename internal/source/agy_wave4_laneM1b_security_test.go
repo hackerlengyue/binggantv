@@ -100,7 +100,7 @@ func TestSameOriginProxyRejectsUndecodedMediaEncoding(t *testing.T) {
 		{
 			name: "playlist body under an error status cannot stream unrewritten", path: "/index.m3u8",
 			status: http.StatusNotFound, contentType: "application/vnd.apple.mpegurl",
-			body: []byte(internalPlaylist), wantStatus: http.StatusBadGateway,
+			body: []byte(internalPlaylist), wantStatus: http.StatusNotFound, wantBody: "upstream media request failed\n",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

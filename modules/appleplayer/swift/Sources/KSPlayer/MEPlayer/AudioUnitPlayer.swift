@@ -352,7 +352,7 @@ extension AudioUnitPlayer {
             return (state.pendingClock, state.outputLatency, state.source)
         }
         if let (frame, offset) = clock, let position = frame.timestamp(afterReading: offset), position > 0 {
-            var time = frame.timebase.cmtime(for: position)
+            var time = frame.presentationTime(for: position)
             if latency != 0 {
                 time = time - CMTime(seconds: latency, preferredTimescale: time.timescale)
             }

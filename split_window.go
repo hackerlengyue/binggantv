@@ -26,6 +26,7 @@ import (
 	"binggantv/internal/i18n"
 	"binggantv/internal/model"
 	"binggantv/internal/player"
+	"binggantv/internal/source"
 )
 
 // maxSplitSlots bounds the independent live views the split window may hold.
@@ -278,9 +279,14 @@ type splitSlot struct {
 	routeFailoverHops int
 	routes            []model.Channel
 	claimAudioOnStart bool
-	vp                *ui.VideoPlayer
-	relaySess         *player.Session
-	relayEnded        bool
+	// claimAudioRev records the window's audio/focus revision when the claim
+	// began. A newer mute toggle or tile selection bumps that revision, and the
+	// claim then must not take the focus: a delayed route verdict may open the
+	// tile, but only with the user's latest mute state and audio owner.
+	claimAudioRev uint64
+	vp            *ui.VideoPlayer
+	relaySess     *player.Session
+	relayEnded    bool
 	// nativeSurf is the in-process playback engine (appleplayer on macOS, libmpv on
 	// Linux/Windows) rendering this tile directly, instead of the relay-backed vp.
 	// Exactly one of vp and nativeSurf is set while the tile plays.
@@ -362,6 +368,68 @@ var splitStopSessionFn = func(sess *player.Session) { sess.StopAsync() }
 // window close. Tests swap it to observe or serialize the teardown.
 var splitTeardownSurfacesAsync = func(fn func()) { go fn() }
 
+// nativeTeardownTracker tracks in-flight asynchronous native-engine teardowns
+// and supports bounded context-aware waits without leaking waiter goroutines or
+// hitting sync.WaitGroup's Add/Wait reuse race after a timed-out wait.
+type nativeTeardownTracker struct {
+	mu     sync.Mutex
+	active int
+	idleCh chan struct{}
+}
+
+func (t *nativeTeardownTracker) Add(delta int) {
+	t.mu.Lock()
+	if t.active == 0 && delta > 0 {
+		t.idleCh = make(chan struct{})
+	}
+	t.active += delta
+	if t.active < 0 {
+		t.active = 0
+	}
+	if t.active == 0 && t.idleCh != nil {
+		close(t.idleCh)
+		t.idleCh = nil
+	}
+	t.mu.Unlock()
+}
+
+func (t *nativeTeardownTracker) Done() {
+	t.Add(-1)
+}
+
+func (t *nativeTeardownTracker) WaitContext(ctx context.Context) bool {
+	for {
+		t.mu.Lock()
+		ch := t.idleCh
+		t.mu.Unlock()
+		if ch == nil {
+			return true
+		}
+		select {
+		case <-ch:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+}
+
+// splitNativeTeardownWait tracks every native-engine teardown handed to
+// splitTeardownSurfacesAsync. App shutdown closes the split runtime after the
+// player and store have been sealed, so it must be able to wait for those
+// goroutines instead of exiting the process underneath a closing engine.
+var splitNativeTeardownWait nativeTeardownTracker
+
+// splitNativeTeardownWaitLimit bounds the shutdown wait: a wedged engine must
+// not keep the app from quitting.
+const splitNativeTeardownWaitLimit = 5 * time.Second
+
+// waitSplitNativeTeardown blocks until every tracked split teardown goroutine
+// finishes or ctx expires. It reports whether the teardown drained.
+func waitSplitNativeTeardown(ctx context.Context) bool {
+	return splitNativeTeardownWait.WaitContext(ctx)
+}
+
 // splitPickerEntry is one selectable channel in the picker modal.
 type splitPickerEntry struct {
 	configID string
@@ -403,7 +471,18 @@ type splitWindowState struct {
 	activeSlot             int    // the only slot whose audio is unmuted (unless globalMuted)
 	globalMuted            bool
 	mutedMainPlayerBySplit bool // true when split muted the single player so close/handoff restores it
-	slots                  [maxSplitSlots]splitSlot
+	// deferredAudioHandoff records the tile whose finite EOF arrived while the
+	// window was globally muted. Unmuting moves audio focus to a live sibling
+	// then; an explicit focus choice clears it first, so the user's pick wins.
+	deferredAudioHandoff    bool
+	deferredAudioHandoffIdx int
+	// audioRev increments on every explicit audio choice: muting or unmuting the
+	// window, selecting a tile, starting a tile from its Play card, swapping with
+	// the primary view, or handing a tile to the single player. A startup's audio
+	// claim is honored only while it still matches this revision, so a delayed
+	// open request cannot resurrect an older mute/focus decision.
+	audioRev uint64
+	slots    [maxSplitSlots]splitSlot
 	// windowGen identifies this window lifetime. It is allocated from a process-wide counter
 	// so a runtime recreated after closeSplitRuntime can never match an older window's
 	// generation, even though a fresh state starts with no slots.
@@ -514,6 +593,11 @@ func (a *app) bindSplitWindowShortcuts(c *ui.Context, s *splitWindowState) {
 			s.clearConfirmOpen = false
 			return
 		}
+		// Fullscreen is a layer above the tile layout: Escape leaves it before
+		// it can close the whole multi-view window, matching the player.
+		if splitWindowFullScreenExit(a) {
+			return
+		}
 		a.closeSplitWindow()
 	})
 	for i := 0; i < maxSplitSlots; i++ {
@@ -577,6 +661,22 @@ func (a *app) toggleSplitLayoutMode() {
 // splitDigitKeys maps slot 0..3 to the 1..4 keys.
 var splitDigitKeys = [maxSplitSlots]ui.Key{ui.Key1, ui.Key2, ui.Key3, ui.Key4}
 
+// splitWindowFullScreenExit leaves the live split window's native fullscreen
+// and reports whether it did, so Escape can mirror the single player: the
+// first press leaves fullscreen, the next closes the window. Tests replace the
+// hook to observe the order without a native window backend.
+var splitWindowFullScreenExit = func(a *app) bool {
+	v, ok := windowManagers.Load(a)
+	if !ok {
+		return false
+	}
+	m, _ := v.(*windowManager)
+	if m == nil {
+		return false
+	}
+	return m.exitSplitWindowFullScreen()
+}
+
 // closeSplitWindow asks window.go to close the native window when its hook is wired, and always
 // tears down the slots so no relay or native player outlives the window.
 func (a *app) closeSplitWindow() {
@@ -594,6 +694,18 @@ func (a *app) closeSplitWindow() {
 // state from splitStates. The startup token counter is intentionally not reset: a reopened
 // runtime keeps allocating fresh tokens from the same process-wide sequence.
 func (a *app) closeSplitRuntime() {
+	// During app shutdown the process is about to exit: wait — bounded — for
+	// every in-flight split native teardown (whether released by this close or
+	// by an earlier pane/layout switch or window close) so process exit cannot
+	// race a closing engine. A user closing the window outside shutdown still
+	// returns to the UI thread immediately.
+	if a.isShuttingDown() && a.hasDispatcher() {
+		defer func() {
+			ctx, cancel := context.WithTimeout(context.Background(), splitNativeTeardownWaitLimit)
+			waitSplitNativeTeardown(ctx)
+			cancel()
+		}()
+	}
 	v, ok := splitStates.LoadAndDelete(a)
 	if !ok {
 		return
@@ -1598,7 +1710,7 @@ func (a *app) assignSplitSlotChannelAtRoute(idx int, cfgID string, ch model.Chan
 	slot := &s.slots[idx]
 	a.setSplitSlotChannel(slot, cfgID, ch, route)
 	slot.trustedLocalFile = trustedLocal
-	slot.claimAudioOnStart = true
+	beginSplitAudioClaim(s, idx)
 	s.pickerSlot = -1
 	s.pickerQuery = ""
 	s.pickerSelected = -1
@@ -1631,14 +1743,57 @@ func (slot *splitSlot) routeChannel() model.Channel {
 	return *slot.channel
 }
 
-func (a *app) claimSplitSlotAudio(s *splitWindowState, idx int) {
-	if !s.slots[idx].claimAudioOnStart {
+// beginSplitAudioClaim marks slot idx's startup as wanting the window's audio
+// focus. Every new claim advances the audio/focus revision before stamping it,
+// so a channel the user selected later owns a strictly newer revision: when an
+// older startup's delayed route verdict lands after the newer tile already took
+// the focus, the older claim is stale and cannot steal the sound back. A claim
+// is still honored only if no explicit mute or tile selection happens before it
+// is consumed.
+func beginSplitAudioClaim(s *splitWindowState, idx int) {
+	s.audioRev++
+	s.slots[idx].claimAudioOnStart = true
+	s.slots[idx].claimAudioRev = s.audioRev
+}
+
+// splitSlotAudioClaimPending reports whether slot idx's startup may still take
+// the audio focus: the claim was recorded at the current audio revision, so no
+// newer mute toggle or explicit tile choice has superseded it.
+func splitSlotAudioClaimPending(s *splitWindowState, idx int) bool {
+	if s == nil || idx < 0 || idx >= len(s.slots) {
+		return false
+	}
+	return s.slots[idx].claimAudioOnStart && s.slots[idx].claimAudioRev == s.audioRev
+}
+
+// noteSplitAudioChoice increments the audio/focus revision after an explicit
+// mute toggle or tile selection. Every startup claim recorded before it is now
+// stale, so when its route verdict finally lands it opens with the user's
+// latest mute state and audio owner instead of taking the focus back.
+func (a *app) noteSplitAudioChoice(s *splitWindowState) {
+	if s == nil {
 		return
 	}
-	s.slots[idx].claimAudioOnStart = false
+	s.audioRev++
+}
+
+func (a *app) claimSplitSlotAudio(s *splitWindowState, idx int) {
+	slot := &s.slots[idx]
+	if !slot.claimAudioOnStart {
+		return
+	}
+	slot.claimAudioOnStart = false
+	if slot.claimAudioRev != s.audioRev {
+		// A newer mute toggle or explicit tile selection superseded this startup
+		// while its route verdict was pending. Honor the latest choice: the tile
+		// still starts, but the current focus state decides whether it is heard.
+		a.applySplitAudioFocus()
+		return
+	}
 	a.muteMainPlayerForSplit()
 	s.globalMuted = false
 	s.activeSlot = idx
+	a.clearDeferredSplitAudioHandoff(s)
 	a.applySplitAudioFocus()
 }
 
@@ -1707,7 +1862,6 @@ func (a *app) prepareSplitSlotPlayback(s *splitWindowState, idx int) string {
 		s.nextHealthCheck = time.Time{}
 	}
 	startID := nextSplitStartID()
-	winGen := s.windowGen
 	slot.startID = startID
 	slot.loading = true
 	slot.errMsg = ""
@@ -1725,9 +1879,22 @@ func (a *app) prepareSplitSlotPlayback(s *splitWindowState, idx int) string {
 	if a.tryStartSplitNativeSlot(s, idx, cfg, ch, rawURL, opts) {
 		return ""
 	}
+	a.startSplitSlotRelay(s, idx, opts)
+	return ""
+}
+
+// startSplitSlotRelay runs the RelayServer attempt for a slot whose native
+// route was not taken. It may be reached inline from prepareSplitSlotPlayback
+// or from the continuation of a deferred macOS proxy lookup, so it derives the
+// startup token and window generation from the slot rather than from caller
+// locals.
+func (a *app) startSplitSlotRelay(s *splitWindowState, idx int, opts player.StreamOptions) {
+	slot := &s.slots[idx]
+	startID, winGen := slot.startID, s.windowGen
+	tr := func(text string) string { return i18n.T(a.settings.language, text) }
 	if a.relaySrv == nil || !a.hasDispatcher() {
 		a.finishSplitSlotRouteFailure(s, idx, tr("播放运行时未就绪"))
-		return ""
+		return
 	}
 	a.releaseSplitSlotNativeSurface(slot)
 	a.claimSplitSlotAudio(s, idx)
@@ -1744,7 +1911,6 @@ func (a *app) prepareSplitSlotPlayback(s *splitWindowState, idx int) string {
 	loadCtx, cancel := context.WithTimeout(a.baseContext(), opts.Timeout+12*time.Second)
 	slot.cancel = cancel
 	relaySrv := a.relaySrv
-
 	go func() {
 		defer cancel()
 		sess, err := relaySrv.StartSession(loadCtx, opts)
@@ -1752,16 +1918,35 @@ func (a *app) prepareSplitSlotPlayback(s *splitWindowState, idx int) string {
 			a.finishSplitStartup(startID, winGen, sess, err)
 		})
 	}()
-	return ""
+}
+
+// splitNativeHasSystemProxyEnv and splitNativeEffectiveSystemProxy wrap the
+// source proxy probes so tests can deterministically exercise macOS system
+// proxy policy without depending on host network settings.
+var (
+	splitNativeHasSystemProxyEnv    = source.HasSystemProxyEnv
+	splitNativeEffectiveSystemProxy = source.EffectiveSystemProxyForURLWithError
+)
+
+// splitNativeProxySessionSupported reports whether the in-process native engine
+// can consume RelayServer's native proxy session. Both libmpv targets (Linux
+// and Windows) and the macOS appleplayer surface (KSPlayer/AVPlayer) render
+// through one.
+func splitNativeProxySessionSupported(goos string) bool {
+	return goos == "windows" || goos == "linux" || goos == "darwin"
 }
 
 // splitSlotNativeEligible reports whether one split tile may open rawURL in the
 // platform's in-process native engine. Headless playback (disableVideoOpen) and
 // windows with no live UI keep the relay path; a FusionSync pair needs the
 // relay's audio/video fusion; a slot that already fell back after a native
-// failure must never reopen natively. Windows can open HTTP(S) on libmpv
-// through a slot-owned native proxy session.
+// failure must never reopen natively. Windows, Linux, and macOS can open HTTP(S)
+// streams through a slot-owned native proxy session.
 func (a *app) splitSlotNativeEligible(slot *splitSlot, ch model.Channel, opts player.StreamOptions, needsProxy bool) bool {
+	return a.splitSlotNativeEligibleForOS(runtime.GOOS, slot, ch, opts, needsProxy)
+}
+
+func (a *app) splitSlotNativeEligibleForOS(goos string, slot *splitSlot, ch model.Channel, opts player.StreamOptions, needsProxy bool) bool {
 	if a.disableVideoOpen || !a.isLiveUI() {
 		return false
 	}
@@ -1772,18 +1957,167 @@ func (a *app) splitSlotNativeEligible(slot *splitSlot, ch model.Channel, opts pl
 		return false
 	}
 	if needsProxy {
-		return runtime.GOOS == "windows" && a.relaySrv != nil
+		return splitNativeProxySessionSupported(goos) && a.relaySrv != nil
 	}
-	if runtime.GOOS == "windows" && player.IsLoopbackHTTPURL(opts.URL) {
+	if goos == "windows" && a.ownsLocalRelayURL(opts.URL) {
 		return true
 	}
 	return opts.ProxyURL == "" && !opts.DisableSystemProxy
 }
 
+// splitDarwinProxyLookupAsync runs one ambiguous macOS proxy-policy lookup off
+// the UI thread. MyGo's resolver can spend several seconds evaluating a PAC
+// script for a single URL, so the split window never waits for it inline while
+// a dispatcher exists. Headless runtimes have no UI loop to protect, so they
+// run it inline and stay deterministic; tests may replace it to observe the
+// deferred path.
+var splitDarwinProxyLookupAsync = func(fn func()) { go fn() }
+
+// splitSlotDarwinProxyPolicyApplies reports whether deciding between direct
+// playback and the native proxy session for this route requires the macOS
+// system proxy resolver. Forced AVPlayer cannot consume the relay session, an
+// app-owned relay URL is already local, and non-HTTP targets carry no system
+// HTTP proxy policy.
+func (a *app) splitSlotDarwinProxyPolicyApplies(goos, backendKind, plannedEngine, playTarget string, ownedRelay bool) bool {
+	return goos == "darwin" &&
+		strings.EqualFold(strings.TrimSpace(backendKind), backendKindAppleplayer) &&
+		!strings.EqualFold(strings.TrimSpace(plannedEngine), player.EngineAVPlayer) &&
+		!ownedRelay && isHTTPOrHTTPSURL(playTarget)
+}
+
+// splitSlotDarwinHasProxyPolicy resolves the macOS system/env proxy policy for
+// one route. It may evaluate a PAC script, so UI-thread callers must first ask
+// splitSlotNativeProxyPlan; the deferred path runs this on a worker.
+func (a *app) splitSlotDarwinHasProxyPolicy(goos, backendKind, plannedEngine, playTarget string, ownedRelay bool) bool {
+	if !a.splitSlotDarwinProxyPolicyApplies(goos, backendKind, plannedEngine, playTarget, ownedRelay) {
+		return false
+	}
+	if splitNativeHasSystemProxyEnv() {
+		return true
+	}
+	if p, pErr := splitNativeEffectiveSystemProxy(playTarget); pErr != nil || p != "" {
+		return true
+	}
+	return false
+}
+
+// splitSlotNeedsNativeProxy is the synchronous (blocking) form of the proxy
+// decision. UI-thread callers use splitSlotNativeProxyPlan instead so an
+// ambiguous macOS route never stalls the split window.
+func (a *app) splitSlotNeedsNativeProxy(goos, backendKind, plannedEngine, rawURL string, opts player.StreamOptions) bool {
+	ownedRelay := a.ownsLocalRelayURL(rawURL)
+	hasDarwinProxyPolicy := a.splitSlotDarwinHasProxyPolicy(goos, backendKind, plannedEngine, rawURL, ownedRelay)
+	return a.splitSlotNeedsNativeProxyWithPolicy(goos, backendKind, plannedEngine, rawURL, opts, hasDarwinProxyPolicy)
+}
+
+// splitSlotNeedsNativeProxyWithPolicy applies the shared native-proxy policy
+// with an already-resolved macOS system proxy verdict.
+func (a *app) splitSlotNeedsNativeProxyWithPolicy(goos, backendKind, plannedEngine, rawURL string, opts player.StreamOptions, hasDarwinProxyPolicy bool) bool {
+	ownedRelay := a.ownsLocalRelayURL(rawURL)
+	return nativeProxyPolicyNeedsRelay(goos, backendKind, plannedEngine, rawURL, opts.ProxyURL, opts.DisableSystemProxy, opts.Headers, ownedRelay, hasDarwinProxyPolicy)
+}
+
+// splitSlotNativeProxyPlan resolves what the UI thread can know without the
+// macOS system proxy resolver. needsProxy is final unless lookupNeeded is set:
+// then only splitSlotDarwinHasProxyPolicy on a worker can decide between the
+// direct engine and the native proxy session. A route whose relay requirement
+// is already certain (custom proxy, disabled system proxy, extra headers,
+// Windows' non-owned loopback, or HTTPS on appleplayer) never triggers the
+// lookup, so its PAC script is never evaluated.
+func (a *app) splitSlotNativeProxyPlan(goos, backendKind, plannedEngine, rawURL string, opts player.StreamOptions) (needsProxy, lookupNeeded bool) {
+	ownedRelay := a.ownsLocalRelayURL(rawURL)
+	if nativeProxyPolicyNeedsRelay(goos, backendKind, plannedEngine, rawURL, opts.ProxyURL, opts.DisableSystemProxy, opts.Headers, ownedRelay, false) {
+		return true, false
+	}
+	if a.splitSlotDarwinProxyPolicyApplies(goos, backendKind, plannedEngine, rawURL, ownedRelay) {
+		return false, true
+	}
+	return false, false
+}
+
+// splitPlatformNativeBackendKind is the engine kind the platform surface will
+// report once created. It only classifies routes before a surface exists; the
+// actual surface's BackendKind remains authoritative for the proxy decision.
+func splitPlatformNativeBackendKind(goos string) string {
+	switch goos {
+	case "darwin":
+		return backendKindAppleplayer
+	case "windows", "linux":
+		return backendKindLibmpv
+	}
+	return ""
+}
+
+// beginSplitDarwinProxyLookup defers one ambiguous macOS proxy route to a
+// cancellable worker. The tile's surface already exists but has not been
+// opened. The worker checks the lookup context before publishing, and the
+// continuation re-resolves the startup token, window generation and shutdown
+// state before it may open the surface, so a replaced tile or a closed window
+// is never resurrected.
+func (a *app) beginSplitDarwinProxyLookup(s *splitWindowState, idx int, rawURL string, opts player.StreamOptions, backendKind, plannedEngine string) {
+	slot := &s.slots[idx]
+	startID, winGen := slot.startID, s.windowGen
+	ownedRelay := a.ownsLocalRelayURL(rawURL)
+	ctx, cancel := context.WithCancel(a.baseContext())
+	slot.cancel = cancel
+	run := func() {
+		defer cancel()
+		hasPolicy := false
+		if ctx.Err() == nil {
+			hasPolicy = a.splitSlotDarwinHasProxyPolicy(runtime.GOOS, backendKind, plannedEngine, rawURL, ownedRelay)
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		a.dispatchTo(winScopeSplit, func() {
+			a.finishSplitDarwinProxyLookup(startID, winGen, rawURL, opts, backendKind, plannedEngine, hasPolicy)
+		})
+	}
+	if !a.hasDispatcher() {
+		run()
+		return
+	}
+	splitDarwinProxyLookupAsync(run)
+}
+
+// finishSplitDarwinProxyLookup continues a deferred native start on the UI
+// thread. A stale token or window generation, a shutdown, or a slot that lost
+// its channel or surface drops the result; otherwise the tile either opens on
+// the native engine with the now-known proxy route or continues on the relay.
+func (a *app) finishSplitDarwinProxyLookup(startID, winGen uint64, rawURL string, opts player.StreamOptions, backendKind, plannedEngine string, hasPolicy bool) {
+	s, ok := a.lookupSplitState()
+	if !ok || s.windowGen != winGen || a.isShuttingDown() {
+		return
+	}
+	owner := splitStartupOwner(s, startID)
+	if owner < 0 {
+		return
+	}
+	slot := &s.slots[owner]
+	surf := slot.nativeSurf
+	if slot.channel == nil || surf == nil {
+		return
+	}
+	slot.cancel = nil
+	needsProxy := a.splitSlotNeedsNativeProxyWithPolicy(runtime.GOOS, backendKind, plannedEngine, rawURL, opts, hasPolicy)
+	if !a.splitSlotNativeEligibleForOS(runtime.GOOS, slot, slot.routeChannel(), opts, needsProxy) {
+		a.startSplitSlotRelay(s, owner, opts)
+		return
+	}
+	openCfg := a.splitNativeOpenConfig(s, owner, surf, rawURL, opts)
+	req := player.PlanNativeOpenRequest(openCfg)
+	if !a.startSplitNativeOpen(s, owner, rawURL, opts, surf, openCfg, req, needsProxy, false) {
+		a.startSplitSlotRelay(s, owner, opts)
+	}
+}
+
 // tryStartSplitNativeSlot handles terminal origin refusals and attempts playback
 // on the platform's native player. A channel change reuses a warm surface when
 // possible. If the engine is unavailable, opening fails, or the channel is
-// ineligible, the caller continues with relay playback.
+// ineligible, the caller continues with relay playback. An ambiguous macOS
+// proxy route is resolved by a worker after the surface exists but before it is
+// opened, and reports as handled: the continuation either opens the surface or
+// runs the relay startup itself.
 func (a *app) tryStartSplitNativeSlot(s *splitWindowState, idx int, cfg *model.Config, ch model.Channel, rawURL string, opts player.StreamOptions) bool {
 	if s == nil || idx < 0 || idx >= maxSplitSlots {
 		return false
@@ -1793,7 +2127,9 @@ func (a *app) tryStartSplitNativeSlot(s *splitWindowState, idx int, cfg *model.C
 		a.refuseSplitLocalOrigin(s, idx)
 		return true
 	}
-	needsProxy := player.NeedsNativeProxyRelay(rawURL, opts.ProxyURL, opts.DisableSystemProxy, opts.Headers)
+	// Only explicit policy is certain before the surface exists; the platform
+	// engine kind is resolved once openSplitNativeSlot has one.
+	needsProxy, _ := a.splitSlotNativeProxyPlan(runtime.GOOS, "", "", rawURL, opts)
 	if !a.splitSlotNativeEligible(slot, ch, opts, needsProxy) {
 		// The warm surface cannot play this relay-backed channel: close it so the
 		// relay's picture is what the tile renders.
@@ -1803,49 +2139,12 @@ func (a *app) tryStartSplitNativeSlot(s *splitWindowState, idx int, cfg *model.C
 	return a.openSplitNativeSlot(s, idx, rawURL, opts, needsProxy)
 }
 
-func (a *app) openSplitNativeSlot(s *splitWindowState, idx int, rawURL string, opts player.StreamOptions, needsProxy bool) bool {
-	slot := &s.slots[idx]
-	nativeURL, ua, ref, hdrs := rawURL, opts.UserAgent, opts.Referer, opts.Headers
-	var sess *player.Session
-	if needsProxy {
-		// The engine selects variants and applies these filters itself. With
-		// preselection off, session creation performs no upstream I/O on the UI thread.
-		proxyOpts := opts
-		proxyOpts.HLSPreselect = false
-		proxyOpts.AudioDelayMs = 0
-		proxyOpts.AutoDeinterlace = false
-		proxyOpts.DeinterlaceDoubleRate = false
-		proxyOpts.ForceAVSync = false
-		proxyOpts.ForceTransmux = false
-		var err error
-		sess, err = a.relaySrv.StartNativeProxySession(a.baseContext(), proxyOpts)
-		if err != nil {
-			return false
-		}
-		// Transfer ownership to the slot only after its surface opens.
-		defer func() {
-			if slot.relaySess != sess {
-				splitStopSessionFn(sess)
-			}
-		}()
-		nativeURL, ua, ref, hdrs = sess.LocalURL, "", "", nil
-	}
-	surf := slot.nativeSurf
-	if surf == nil {
-		created, err := newNativePlayerSurface()
-		if err != nil {
-			if created != nil {
-				_ = created.Close()
-			}
-			return false
-		}
-		if created == nil {
-			return false
-		}
-		surf = created
-	}
+// splitNativeOpenConfig builds one tile's native open request. It is shared by
+// the direct open and the continuation of a deferred macOS proxy lookup, so the
+// audio focus and every APTV Ch. 7.1 policy field stay identical on both paths.
+func (a *app) splitNativeOpenConfig(s *splitWindowState, idx int, surf nativePlayerSurface, rawURL string, opts player.StreamOptions) player.NativeOpenConfig {
 	muted := a.slotMuted(idx)
-	if slot.claimAudioOnStart {
+	if splitSlotAudioClaimPending(s, idx) {
 		mainAudible := !a.player.muted && a.player.playing && a.activePlayerAttached()
 		otherTileAudible := s.activeSlot != idx && splitSlotAudible(s, s.activeSlot)
 		muted = mainAudible || otherTileAudible
@@ -1854,13 +2153,13 @@ func (a *app) openSplitNativeSlot(s *splitWindowState, idx int, rawURL string, o
 	// single-player window, so its HomePod audio advance, buffer window,
 	// rate/volume clamps, and engine token (libmpv surfaces always plan mpv)
 	// cannot drift from the main player's.
-	req := player.PlanNativeOpenRequest(player.NativeOpenConfig{
-		PlayURL:               nativeURL,
+	return player.NativeOpenConfig{
+		PlayURL:               rawURL,
 		DefaultPlayer:         a.settings.defaultPlayer,
 		BackendKind:           surf.BackendKind(),
-		UserAgent:             ua,
-		Referer:               ref,
-		Headers:               hdrs,
+		UserAgent:             opts.UserAgent,
+		Referer:               opts.Referer,
+		Headers:               opts.Headers,
 		PreferredDPI:          string(a.preferredDPIEnum()),
 		TimeoutSec:            int(a.settings.playTimeout),
 		ForceAVSync:           a.settings.forceAVSync,
@@ -1878,7 +2177,95 @@ func (a *app) openSplitNativeSlot(s *splitWindowState, idx int, rawURL string, o
 		Volume:                a.splitNativeVolume(),
 		Muted:                 muted,
 		Rate:                  a.splitNativeRate(),
-	})
+	}
+}
+
+func (a *app) openSplitNativeSlot(s *splitWindowState, idx int, rawURL string, opts player.StreamOptions, needsProxy bool) bool {
+	slot := &s.slots[idx]
+	surf := slot.nativeSurf
+	createdSurf := false
+	if surf == nil {
+		created, err := newNativePlayerSurface()
+		if err != nil {
+			if created != nil {
+				_ = created.Close()
+			}
+			return false
+		}
+		if created == nil {
+			return false
+		}
+		surf = created
+		createdSurf = true
+	}
+	openCfg := a.splitNativeOpenConfig(s, idx, surf, rawURL, opts)
+	req := player.PlanNativeOpenRequest(openCfg)
+	plannedNeedsProxy, lookupNeeded := a.splitSlotNativeProxyPlan(runtime.GOOS, surf.BackendKind(), req.Engine, rawURL, opts)
+	if plannedNeedsProxy || needsProxy {
+		needsProxy = true
+	}
+	if lookupNeeded && !needsProxy {
+		// The route depends on the macOS system proxy resolver. Keep the
+		// unopened surface on the slot so close/switch paths can release it,
+		// and continue on the UI thread once a worker has the verdict; the PAC
+		// script is never evaluated here.
+		slot.nativeSurf = surf
+		a.beginSplitDarwinProxyLookup(s, idx, rawURL, opts, surf.BackendKind(), req.Engine)
+		return true
+	}
+	return a.startSplitNativeOpen(s, idx, rawURL, opts, surf, openCfg, req, needsProxy, createdSurf)
+}
+
+// startSplitNativeOpen performs the actual open on an existing surface,
+// optionally through the relay's native proxy session.
+func (a *app) startSplitNativeOpen(s *splitWindowState, idx int, rawURL string, opts player.StreamOptions, surf nativePlayerSurface, openCfg player.NativeOpenConfig, req player.BackendOpenRequest, needsProxy, createdSurf bool) bool {
+	slot := &s.slots[idx]
+	var sess *player.Session
+	if needsProxy {
+		if !splitNativeProxySessionSupported(runtime.GOOS) || a.relaySrv == nil {
+			if createdSurf {
+				_ = surf.Close()
+			} else {
+				a.releaseSplitSlotNativeSurface(slot)
+			}
+			return false
+		}
+		// The engine selects variants and applies these filters itself. With
+		// preselection off, session creation performs no upstream I/O on the UI thread.
+		proxyOpts := opts
+		if strings.TrimSpace(proxyOpts.URL) == "" {
+			proxyOpts.URL = rawURL
+		}
+		proxyOpts.AudioTrackIndex = 0
+		proxyOpts.ExplicitAudioTrack = false
+		proxyOpts.HLSPreselect = false
+		proxyOpts.AudioDelayMs = 0
+		proxyOpts.ForceTransmux = false
+		proxyOpts.AutoDeinterlace = false
+		proxyOpts.DeinterlaceDoubleRate = false
+		proxyOpts.QualityEnhance = false
+		proxyOpts.FrameInterp = false
+		proxyOpts.ForceAVSync = false
+		var err error
+		sess, err = a.relaySrv.StartNativeProxySession(a.baseContext(), proxyOpts)
+		if err != nil {
+			if createdSurf {
+				_ = surf.Close()
+			}
+			return false
+		}
+		// Transfer ownership to the slot only after its surface opens.
+		defer func() {
+			if slot.relaySess != sess {
+				splitStopSessionFn(sess)
+			}
+		}()
+		openCfg.PlayURL = sess.LocalURL
+		openCfg.UserAgent = ""
+		openCfg.Referer = ""
+		openCfg.Headers = nil
+		req = player.PlanNativeOpenRequest(openCfg)
+	}
 	if err := openNativeSurfaceFromRequest(surf, req); err != nil {
 		_ = surf.Close()
 		slot.nativeSurf = nil
@@ -1893,6 +2280,8 @@ func (a *app) openSplitNativeSlot(s *splitWindowState, idx int, rawURL string, o
 	slot.aspectIdx = req.AspectMode
 	slot.loading = false
 	slot.errMsg = ""
+	// claimSplitSlotAudio consumes a stale claim (applying the latest focus
+	// state) as well as a current one, so the flag never lingers.
 	if slot.claimAudioOnStart {
 		a.claimSplitSlotAudio(s, idx)
 	} else {
@@ -1909,7 +2298,7 @@ func (a *app) openSplitNativeSlot(s *splitWindowState, idx int, rawURL string, o
 		if sess != nil {
 			client = http.DefaultClient
 		}
-		slot.nativeHLSProbe = &nativeHLSProbe{client: client, url: nativeURL, ua: ua, headers: hdrs, preferredDPI: opts.PreferredDPI}
+		slot.nativeHLSProbe = &nativeHLSProbe{client: client, url: openCfg.PlayURL, ua: openCfg.UserAgent, headers: openCfg.Headers, preferredDPI: opts.PreferredDPI}
 	}
 	slot.nativeUnsub = a.subscribeSplitNativeSlot(slot.startID, s.windowGen, surf)
 	a.syncDesktopDisplayAwake()
@@ -1926,15 +2315,13 @@ func (a *app) splitNativeVolume() float64 {
 	return min(1, max(0, a.player.volume))
 }
 
-// splitNativeRate is the speed a split tile opens at: the single player's
-// current rate selection, matching how the tile follows its volume. An index
-// outside the table reports 0, which the engine policy resolves to normal
-// speed, so a corrupted preference can never panic a tile open.
+// splitNativeRate is the speed a split tile opens at. Multi-view tiles always
+// start at normal speed: the single player's rate index remembers its last VOD
+// choice, and inheriting it made a live tile open at, say, 2x and stay
+// permanently time-shifted. A user can still change a tile's speed through the
+// player after handing that tile over.
 func (a *app) splitNativeRate() float64 {
-	if a.player.rateIdx < 0 || a.player.rateIdx >= len(rateValues) {
-		return 0
-	}
-	return rateValues[a.player.rateIdx]
+	return 1
 }
 
 // subscribeSplitNativeSlot routes one native surface's telemetry to its slot
@@ -1987,7 +2374,14 @@ func (a *app) applySplitNativeSnapshot(startID, winGen uint64, surf nativePlayer
 		snap = surf.Snapshot()
 	}
 	wasPlaying := splitSlotActivelyPlaying(slot)
+	wasEnded := splitSlotEnded(slot)
 	slot.nativeSnap = snap
+	// A finite tile that just reached EOF must not keep audio exclusivity over
+	// its live siblings. The transition test (rather than the current state)
+	// keeps a deliberately refocused finished tile from stealing focus back.
+	if !wasEnded && splitSlotEnded(slot) {
+		a.reconcileSplitAudioOwnerAfterEnd(owner)
+	}
 	if wasPlaying != splitSlotActivelyPlaying(slot) {
 		a.syncDesktopDisplayAwake()
 	}
@@ -2117,25 +2511,51 @@ func detachSplitSlotNativeSurface(slot *splitSlot) nativePlayerSurface {
 	return surf
 }
 
-// teardownSplitNativeSurfaces releases detached native engines. Stop+Close
-// blocks for tens of milliseconds per tile, so a live UI thread hands the work
-// to a goroutine; a headless runtime (no dispatcher to protect) tears them down
-// inline, which keeps the caller — and every headless test — deterministic.
+// teardownSplitNativeSurfaces releases detached native engines. The macOS
+// appleplayer engine is main-thread-only and MyGo drops a RunOnMain posted after
+// its event loop stops, so — exactly as the single player's window-close path
+// does — it is stopped and closed synchronously here, on the UI thread, before a
+// quit can exit the loop. libmpv's blocking Stop+Close would stall that thread
+// for tens of milliseconds per tile, so those engines go to the tracked
+// background worker; a headless runtime (no dispatcher to protect) tears
+// everything down inline, which keeps every headless test deterministic.
 func (a *app) teardownSplitNativeSurfaces(surfaces []nativePlayerSurface) {
 	if len(surfaces) == 0 {
 		return
 	}
-	teardown := func() {
-		for _, surf := range surfaces {
+	teardown := func(engines []nativePlayerSurface) {
+		for _, surf := range engines {
+			if surf == nil {
+				continue
+			}
 			surf.Stop()
 			_ = surf.Close()
 		}
 	}
-	if a.hasDispatcher() {
-		splitTeardownSurfacesAsync(teardown)
+	if !a.hasDispatcher() {
+		teardown(surfaces)
 		return
 	}
-	teardown()
+	blocking := make([]nativePlayerSurface, 0, len(surfaces))
+	for _, surf := range surfaces {
+		if surf == nil {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(surf.BackendKind()), backendKindAppleplayer) {
+			surf.Stop()
+			_ = surf.Close()
+			continue
+		}
+		blocking = append(blocking, surf)
+	}
+	if len(blocking) == 0 {
+		return
+	}
+	splitNativeTeardownWait.Add(1)
+	splitTeardownSurfacesAsync(func() {
+		defer splitNativeTeardownWait.Done()
+		teardown(blocking)
+	})
 }
 
 // detachSplitSlotPlayback stops one slot's playback in place while keeping its
@@ -2555,8 +2975,11 @@ func (a *app) retrySplitSlotPlayback(idx int) {
 	if !ok {
 		return
 	}
-	if !a.slotMuted(idx) {
-		s.slots[idx].claimAudioOnStart = true
+	// A restart that takes the sound is an explicit audio choice: it supersedes
+	// any other startup still waiting on a delayed route verdict.
+	if s.slots[idx].claimAudioOnStart || !a.slotMuted(idx) {
+		a.noteSplitAudioChoice(s)
+		beginSplitAudioClaim(s, idx)
 	}
 	s.slots[idx].resetRetryBudget()
 	a.startSlotPlayback(idx)
@@ -2583,7 +3006,9 @@ func (a *app) playSplitSlotFromTile(idx int) {
 	if !ok {
 		return
 	}
-	s.slots[idx].claimAudioOnStart = true
+	// The Play card is an unconditional audio claim; retrySplitSlotPlayback
+	// stamps it with a fresh revision before the pipeline starts.
+	beginSplitAudioClaim(s, idx)
 	a.retrySplitSlotPlayback(idx)
 }
 
@@ -2693,6 +3118,13 @@ func (a *app) handleSplitRelayTerminal(idx int, slot *splitSlot, pollDue bool) b
 		}
 	}
 	if endedChanged {
+		// A finite tile that just reached EOF releases the audio focus it held,
+		// so a live sibling is no longer muted behind a finished picture. A
+		// user who refocuses the finished tile later is not moved again because
+		// ended is already true.
+		if ended && splitSlotFinite(slot) {
+			a.reconcileSplitAudioOwnerAfterEnd(idx)
+		}
 		a.syncDesktopDisplayAwake()
 	}
 	if !ended && slot.routeFailoverHops != 0 && vp.Playing() && vp.Ready() && !vp.Buffering() {
@@ -2823,6 +3255,10 @@ func (a *app) focusSplitSlot(idx int) {
 	if !ok || s.slots[idx].channel == nil {
 		return
 	}
+	// An explicit focus choice supersedes a pending EOF handoff and every
+	// startup claim still waiting on a delayed route verdict.
+	a.clearDeferredSplitAudioHandoff(s)
+	a.noteSplitAudioChoice(s)
 	unmuted := false
 	if s.globalMuted {
 		s.globalMuted = false
@@ -2848,6 +3284,10 @@ func (a *app) toggleSplitSlotAudio(idx int) {
 	if !ok || s.slots[idx].channel == nil {
 		return
 	}
+	// An explicit audio choice supersedes a pending EOF handoff and every
+	// startup claim still waiting on a delayed route verdict.
+	a.clearDeferredSplitAudioHandoff(s)
+	a.noteSplitAudioChoice(s)
 	if s.activeSlot == idx && !s.globalMuted {
 		s.globalMuted = true
 		a.applySplitAudioFocus()
@@ -2869,6 +3309,11 @@ func (a *app) handleSplitAudioReadoutClick() {
 		return
 	}
 	if s.globalMuted {
+		s.globalMuted = false
+		// A finite tile that ended while the window was silent left its handoff
+		// here. Restoring sound from the readout applies it exactly like the
+		// mute toggle; dropping it left the live sibling silent.
+		a.applyDeferredSplitAudioHandoff(s)
 		target := s.activeSlot
 		if target < 0 || target >= maxSplitSlots || s.slots[target].channel == nil {
 			for i := 0; i < maxSplitSlots; i++ {
@@ -2878,8 +3323,10 @@ func (a *app) handleSplitAudioReadoutClick() {
 				}
 			}
 		}
-		s.globalMuted = false
-		s.activeSlot = target
+		if target >= 0 && target < maxSplitSlots && s.slots[target].channel != nil {
+			s.activeSlot = target
+		}
+		a.noteSplitAudioChoice(s)
 		if splitAnySlotAttached(s) || splitAnySlotLoading(s) {
 			a.muteMainPlayerForSplit()
 		}
@@ -2943,17 +3390,40 @@ func (a *app) mainPlayerMutedBySplit() bool {
 
 // notifyMainPlayerUnmuted clears split's auto-mute ownership when the user
 // manually unmutes the main player, and silences any active or loading split
-// tiles so both windows never produce sound simultaneously.
+// tiles so both windows never produce sound simultaneously. An explicit
+// unmute is an audio choice even when Split is already mute-flagged: any tile
+// startup still waiting on a delayed route verdict must not clear that mute,
+// take the focus, or re-mute the main player when its verdict finally lands.
 func (a *app) notifyMainPlayerUnmuted() {
 	s, ok := a.lookupSplitState()
 	if !ok {
 		return
 	}
 	s.mutedMainPlayerBySplit = false
-	if !s.globalMuted && (splitAnySlotAttached(s) || splitAnySlotLoading(s)) {
-		s.globalMuted = true
-		a.applySplitAudioFocus()
+	if splitAnySlotAttached(s) || splitAnySlotLoading(s) || splitAnySlotClaimPending(s) {
+		a.noteSplitAudioChoice(s)
+		if !s.globalMuted {
+			s.globalMuted = true
+			a.applySplitAudioFocus()
+		}
 	}
+}
+
+// splitAnySlotClaimPending reports whether any tile began a startup whose audio
+// claim has not been consumed yet, including a route verdict still queued on a
+// worker. Such a startup could take the audio focus when it lands, so an
+// explicit main-player unmute must supersede it even if the tile has not marked
+// itself loading.
+func splitAnySlotClaimPending(s *splitWindowState) bool {
+	if s == nil {
+		return false
+	}
+	for i := range s.slots {
+		if s.slots[i].channel != nil && s.slots[i].claimAudioOnStart {
+			return true
+		}
+	}
+	return false
 }
 
 func splitAnySlotLoading(s *splitWindowState) bool {
@@ -2997,10 +3467,44 @@ func (a *app) toggleSplitGlobalMute() {
 		return
 	}
 	s.globalMuted = !s.globalMuted
-	if !s.globalMuted && (splitAnySlotAttached(s) || splitAnySlotLoading(s)) {
-		a.muteMainPlayerForSplit()
+	// Muting or unmuting supersedes every startup claim still pending on a
+	// delayed route verdict.
+	a.noteSplitAudioChoice(s)
+	if !s.globalMuted {
+		// A finite tile that ended while muted left its handoff here; sound
+		// returning must move focus to a live sibling.
+		a.applyDeferredSplitAudioHandoff(s)
+		if splitAnySlotAttached(s) || splitAnySlotLoading(s) {
+			a.muteMainPlayerForSplit()
+		}
 	}
 	a.applySplitAudioFocus()
+}
+
+// clearDeferredSplitAudioHandoff drops a pending EOF handoff, usually because
+// the user explicitly picked which tile should own the sound.
+func (a *app) clearDeferredSplitAudioHandoff(s *splitWindowState) {
+	if s == nil {
+		return
+	}
+	s.deferredAudioHandoff = false
+	s.deferredAudioHandoffIdx = 0
+}
+
+// applyDeferredSplitAudioHandoff transfers audio focus after a muted window is
+// unmuted when the focused tile reached EOF while silent. It only runs while
+// that same finished tile still owns the focus: an explicit focus choice has
+// already cleared the record, and the user's pick must survive unmuting.
+func (a *app) applyDeferredSplitAudioHandoff(s *splitWindowState) {
+	if s == nil || !s.deferredAudioHandoff {
+		return
+	}
+	idx := s.deferredAudioHandoffIdx
+	a.clearDeferredSplitAudioHandoff(s)
+	if s.globalMuted || idx < 0 || idx >= maxSplitSlots || s.activeSlot != idx {
+		return
+	}
+	a.reconcileSplitAudioOwner(s)
 }
 
 // splitAnySlotAttached reports whether any tile currently has a player
@@ -3170,6 +3674,8 @@ func (a *app) swapSplitSlotWithMain(idx int) {
 	}
 	s.slots[0], s.slots[idx] = s.slots[idx], s.slots[0]
 	s.activeSlot = 0
+	a.clearDeferredSplitAudioHandoff(s)
+	a.noteSplitAudioChoice(s)
 	a.applySplitAudioFocus()
 }
 
@@ -3182,9 +3688,22 @@ func (a *app) closeSplitSlot(idx int) {
 	if !ok {
 		return
 	}
+	if s.deferredAudioHandoff && s.deferredAudioHandoffIdx == idx {
+		// The finished tile that was waiting for unmute is gone.
+		a.clearDeferredSplitAudioHandoff(s)
+	}
 	a.stopSplitSlotResources(idx)
 	s.slots[idx] = splitSlot{}
-	a.reconcileSplitAudioOwner(s)
+	if s.globalMuted && s.deferredAudioHandoff {
+		// Closing an unrelated tile while the window is silent must neither move
+		// the finished tile's focus nor drop its handoff: the user picked that
+		// tile before muting, and unmute still owes them the live sibling.
+		if !splitAnySlotAttached(s) && !splitAnySlotLoading(s) {
+			a.restoreMainPlayerAudioAfterSplit(s)
+		}
+	} else {
+		a.reconcileSplitAudioOwner(s)
+	}
 	a.applySplitAudioFocus()
 }
 
@@ -3206,10 +3725,44 @@ func (a *app) reconcileSplitAudioOwner(s *splitWindowState) {
 				next = i
 			}
 		}
-		s.activeSlot = max(0, next)
+		next = max(0, next)
+		if next != s.activeSlot {
+			s.activeSlot = next
+			// A new audio owner is itself an explicit choice: a startup claim
+			// recorded before this handoff must not take the focus back later.
+			a.noteSplitAudioChoice(s)
+		}
 	}
 	if !splitAnySlotAttached(s) && !splitAnySlotLoading(s) {
 		a.restoreMainPlayerAudioAfterSplit(s)
+	}
+}
+
+// reconcileSplitAudioOwnerAfterEnd hands audio focus to a live sibling when the
+// tile that owned it reaches finite EOF. Without it a finished VOD tile kept
+// every other playing tile muted for the rest of the window's life. A user's
+// manual focus is only moved at the moment its own tile ends: refocusing the
+// finished tile afterwards (to review it or open it in the player) is left
+// alone because the slot is already marked ended on later snapshots.
+//
+// While the window is muted the handoff is deferred: moving the focus now would
+// choose the next unmute's audible tile behind a silent window, so the EOF is
+// recorded and applied when the user restores sound (or discarded when they
+// pick a tile themselves).
+func (a *app) reconcileSplitAudioOwnerAfterEnd(idx int) {
+	s, ok := a.lookupSplitState()
+	if !ok || idx < 0 || idx >= maxSplitSlots || s.activeSlot != idx {
+		return
+	}
+	if s.globalMuted {
+		s.deferredAudioHandoff = true
+		s.deferredAudioHandoffIdx = idx
+		return
+	}
+	prev := s.activeSlot
+	a.reconcileSplitAudioOwner(s)
+	if s.activeSlot != prev {
+		a.applySplitAudioFocus()
 	}
 }
 
@@ -3232,6 +3785,7 @@ func (a *app) clearSplitSlots() {
 	}
 	a.teardownSplitNativeSurfaces(surfaces)
 	s.activeSlot = 0
+	a.clearDeferredSplitAudioHandoff(s)
 	s.pickerSlot = -1
 	s.pickerQuery = ""
 	s.pickerSelected = -1
@@ -3303,6 +3857,7 @@ func (a *app) openSplitSlotInPlayer(idx int) {
 	slot.loading = false
 	slot.errMsg = ""
 	s.globalMuted = true
+	a.noteSplitAudioChoice(s)
 	a.applySplitAudioFocus()
 	if s.mutedMainPlayerBySplit {
 		s.mutedMainPlayerBySplit = false
@@ -3444,6 +3999,12 @@ func (a *app) splitApplySettings(prev, cur uiSettings) {
 			}
 		}
 		if needsReload {
+			// A decoder/engine change is a fresh start: clear the one-shot
+			// fallbacks so the tile may try the newly selected engine instead of
+			// staying pinned to the relay or to its second-engine attempt from an
+			// earlier stream's failure.
+			slot.nativeFallbackToRelay = false
+			slot.triedAltEngine = false
 			if slot.wakePosition == 0 {
 				slot.wakePosition = splitSlotPlayerStartPoint(slot).position
 			}

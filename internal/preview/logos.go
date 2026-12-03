@@ -1,11 +1,10 @@
 package preview
 
 import (
-	"bufio"
+	"bytes"
 	"container/list"
 	"image"
 	_ "image/png"
-	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -348,20 +347,15 @@ func DecodeLogoAtPath(path string) (image.Image, bool) {
 // decodeLogoAsset loads a logo with hard bounds on file size and decoded dimensions so a
 // corrupt or malicious image cannot exhaust memory (for example a small PNG header that
 // declares enormous dimensions and triggers a multi-GB allocation inside image.Decode).
+// The file is read once and both decode passes run on that snapshot: re-reading the live
+// descriptor would let a file swapped between the header check and the decode present a
+// benign header and hostile pixels (a TOCTOU dimension-bomb bypass).
 func decodeLogoAsset(path string) (image.Image, bool) {
-	fi, err := os.Stat(path)
-	if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxLogoFileBytes {
-		return nil, false
-	}
-	f, err := openPreviewFile(path)
+	raw, _, err := readBoundedRegularFileWithInfo(path, maxLogoFileBytes)
 	if err != nil {
 		return nil, false
 	}
-	defer f.Close()
-
-	limit := io.LimitedReader{R: f, N: maxLogoFileBytes}
-	reader := bufio.NewReader(&limit)
-	cfg, _, err := image.DecodeConfig(reader)
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(raw))
 	if err != nil {
 		return nil, false
 	}
@@ -370,13 +364,17 @@ func decodeLogoAsset(path string) (image.Image, bool) {
 		int64(cfg.Width)*int64(cfg.Height) > maxLogoPixels {
 		return nil, false
 	}
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
+	img, _, err := image.Decode(bytes.NewReader(raw))
+	if err != nil || img == nil {
 		return nil, false
 	}
-	limit.N = maxLogoFileBytes
-	reader.Reset(&limit)
-	img, _, err := image.Decode(reader)
-	if err != nil || img == nil {
+	// The container header bounds only the declared canvas: a GIF with a positive
+	// logical screen and a zero-area first frame decodes to an empty image, so the
+	// decoded bounds are validated too.
+	b := img.Bounds()
+	if b.Dx() <= 0 || b.Dy() <= 0 ||
+		b.Dx() > maxLogoDimension || b.Dy() > maxLogoDimension ||
+		int64(b.Dx())*int64(b.Dy()) > maxLogoPixels {
 		return nil, false
 	}
 	return img, true

@@ -7,8 +7,6 @@ import (
 	"os/exec"
 	"sync"
 	"time"
-
-	"binggantv/internal/winproc"
 )
 
 // subprocessDrainTimeout bounds a blocked read after the helper exits, when
@@ -63,12 +61,13 @@ func startCapturedStdout(cmd *exec.Cmd) (*capturedStdout, error) {
 
 // collect reaps the direct helper and bounds a read already in progress when
 // the helper exits. An idle consumer starts its own deadline on its next read.
+//
+// waitSubprocess tears down the helper's process group while the leader is
+// still unreaped, so descendants that inherited stdout are gone by the time
+// cmd.Wait reaps the leader; no signal is ever sent to a reaped (and possibly
+// recycled) process-group ID afterwards.
 func (c *capturedStdout) collect(cmd *exec.Cmd, release func()) {
-	waitErr := winproc.WaitInJob(cmd, release)
-	// Wait has reaped the direct child; releasing the guard and killing the
-	// leftover process group now terminates descendants that inherited stdout
-	// and would otherwise keep the reader blocked until the context expires.
-	killSubprocessDescendants(cmd)
+	waitErr := waitSubprocess(cmd, release)
 
 	c.mu.Lock()
 	c.helperExited = true

@@ -46,6 +46,11 @@ import (
 // discovery without touching the real binary.
 var executablePathFn = os.Executable
 
+// syncDirectoryFn resolves the directory durability barrier. Tests may replace
+// it (with cleanup after waiting for background workers) to simulate platforms
+// or filesystems without directory sync support such as Windows.
+var syncDirectoryFn = syncDirectory
+
 // bundledFFmpegPaths returns the ffmpeg locations shipped next to the app
 // executable, in priority order: bin/ first, then the executable directory
 // itself, then (macOS .app bundles) Contents/Resources/{bin,}.
@@ -114,6 +119,13 @@ type ThumbnailRequest struct {
 	RTSPOverTCP        bool
 	NoPreview          bool
 	Force              bool
+	// SuppressReferer and SuppressUserAgent record that a Connection header in
+	// Headers nominated the field as hop-by-hop for this hop (RFC 9110 §7.6.1).
+	// RequestRefresh sets them after stripping the nominated fields, so neither
+	// the dedicated field nor a client default can reintroduce what the
+	// nomination removed.
+	SuppressReferer   bool
+	SuppressUserAgent bool
 }
 
 // ThumbnailResult delivers the grabbed frame or failure reason.
@@ -481,7 +493,22 @@ func decodeBoundedThumb(raw []byte) (image.Image, error) {
 	buffer.input.Reset(raw)
 	reader.Reset(&buffer.input)
 	img, _, err := image.Decode(reader)
-	return img, err
+	if err != nil {
+		return nil, err
+	}
+	if img == nil {
+		return nil, errors.New("预览图解码结果为空")
+	}
+	// DecodeConfig validates only the container header. A crafted GIF can declare a
+	// positive logical screen and carry a zero-area first frame, which decodes to an
+	// empty image, so the decoded bounds are validated as well.
+	b := img.Bounds()
+	if b.Dx() <= 0 || b.Dy() <= 0 ||
+		b.Dx() > maxThumbDimension || b.Dy() > maxThumbDimension ||
+		int64(b.Dx())*int64(b.Dy()) > maxThumbPixels {
+		return nil, fmt.Errorf("预览图尺寸超出限制：%dx%d", b.Dx(), b.Dy())
+	}
+	return img, nil
 }
 
 type thumbDecodeBuffer struct {
@@ -765,7 +792,12 @@ func previewProxyOptions(opts source.SameOriginProxyOptions) source.SameOriginPr
 	out := opts
 	out.Headers = previewSanitizedProxyHeaders(opts.Headers)
 	nominated := previewConnectionNominatedHeaders(opts.Headers)
-	if _, hopByHop := nominated["referer"]; hopByHop {
+	if opts.SuppressReferer {
+		// The request already resolved a Connection nomination that removed the
+		// field; the proxy must not reintroduce it from its own options either.
+		out.Referer = ""
+		out.SuppressReferer = true
+	} else if _, hopByHop := nominated["referer"]; hopByHop {
 		out.Referer = ""
 		out.SuppressReferer = true
 	} else if referer, ok := sanitizePreviewHeaderValue(opts.Referer); ok {
@@ -820,6 +852,8 @@ type cachedThumb struct {
 	older, newer *cachedThumb
 }
 
+type thumbWarmupDone func(image.Image, bool, thumbDiskSnapshot)
+
 // thumbWarmup is one asynchronous disk→memory thumbnail promotion shared by
 // every caller that asked for the same key while it was running. At most one
 // redraw wakeup and one completion callback are retained (the newest wins), so
@@ -833,28 +867,28 @@ type cachedThumb struct {
 type thumbWarmup struct {
 	gen       uint64
 	started   bool
-	redraw    func(image.Image, bool)
+	redraw    thumbWarmupDone
 	redrawGen uint64
-	done      func(image.Image, bool)
+	done      thumbWarmupDone
 	doneGen   uint64
 }
 
 // notify delivers the promotion outcome to the retained callbacks. A callback
 // registered for a superseded generation never observes an image from the
 // current one: it is told the promotion failed instead.
-func (w *thumbWarmup) notify(gen uint64, img image.Image, ok bool) {
+func (w *thumbWarmup) notify(gen uint64, img image.Image, ok bool, snap thumbDiskSnapshot) {
 	if w.redraw != nil {
 		if w.redrawGen != gen {
-			w.redraw(nil, false)
+			w.redraw(nil, false, thumbDiskSnapshot{})
 		} else {
-			w.redraw(img, ok)
+			w.redraw(img, ok, snap)
 		}
 	}
 	if w.done != nil {
 		if w.doneGen != gen {
-			w.done(nil, false)
+			w.done(nil, false, thumbDiskSnapshot{})
 		} else {
-			w.done(img, ok)
+			w.done(img, ok, snap)
 		}
 	}
 }
@@ -893,12 +927,15 @@ type Manager struct {
 	newestThumb  *cachedThumb
 	// memThumbBytes tracks the estimated decoded size of every entry in
 	// thumbs so the in-memory cache is bounded by bytes as well as by count.
-	memThumbBytes int64
-	thumbVer      map[string]uint64 // keyed by the thumbnail basename
-	thumbVerEpoch uint64
-	capturedAt    map[string]time.Time
-	stale         map[string]struct{}
-	resolutions   map[string]string
+	memThumbBytes      int64
+	thumbVer           map[string]uint64 // keyed by the thumbnail basename
+	thumbVerEpoch      uint64
+	thumbRecoveryEpoch uint64
+	thumbInvalidVer    map[string]uint64 // keyed by channel key; bumped only by explicit invalidation
+	thumbInvalidEpoch  uint64
+	capturedAt         map[string]time.Time
+	stale              map[string]struct{}
+	resolutions        map[string]string
 	// streamMeta caches the raw capture metadata (dimensions and frame rate)
 	// behind the resolution label, so channel cards can show the APTV FPS badge
 	// (25fps/50fps/60fps) without another FFmpeg process (APTV Ch. 7.5/12.3).
@@ -915,6 +952,21 @@ type Manager struct {
 	runCancel            context.CancelFunc
 	latencySem           chan struct{}
 	testBeforeDiskCommit func()
+	// testAfterThumbPublish runs after a captured thumbnail has been published
+	// to its destination and before the commit re-verifies the capture
+	// generation, so tests can land a supersession inside that window. It runs
+	// with diskMu held, so it must only touch m.mu-guarded state (never call
+	// back into manager APIs that take diskMu). Read under diskMu.
+	testAfterThumbPublish func()
+	// testDiskPublishOp runs in place of each file operation a disk commit uses
+	// to protect, publish, restore or remove the live thumbnail path. op names
+	// the step ("backup", "publish", "restore", "quarantine", "remove",
+	// "cleanup"); a non-nil error is returned to the commit as that step's
+	// failure. It runs with diskMu held, so it must only touch m.mu-guarded
+	// state (never call back into manager APIs that take diskMu). Read under
+	// diskMu.
+	testDiskPublishOp    func(op, src, dst string) error
+	testRestoreNoClobber func(src, dst string, prepare func() error, checkpoint func(os.FileInfo) error) error
 	testAfterClearGen    func()
 	// testDiskIndexScanned runs between a disk-index directory scan and the
 	// publication of its snapshot so tests can land a generation bump in that
@@ -929,6 +981,13 @@ type Manager struct {
 	// testScanDiskNames overrides the directory scan behind
 	// installDiskIndexLocked so tests can inject a scan failure. Read under mu.
 	testScanDiskNames func(cacheDir string) (map[string]struct{}, error)
+	// testBeforeStartupRecovery runs on the startup recovery goroutine right
+	// before it acquires diskMu, so tests can race disk lookups against startup
+	// recovery deterministically.
+	testBeforeStartupRecovery func()
+	// testRecoveryReadDir overrides os.ReadDir during startup transaction
+	// recovery so tests can inject an unreadable cache directory.
+	testRecoveryReadDir func(cacheDir string) ([]os.DirEntry, error)
 
 	// pending holds queued thumbnail jobs (FIFO, bounded by
 	// maxPendingThumbJobs). activeCount is the number of jobs currently
@@ -938,12 +997,35 @@ type Manager struct {
 	pending     []*thumbJob
 	activeCount int
 
+	// bgWorkers tracks every background goroutine spawned by Manager (startup
+	// recovery/indexing, thumbnail captures, disk warmups, latency dispatcher
+	// and latency probes) so Wait can drain them cleanly on shutdown without a
+	// WaitGroup Add/Wait race. Guarded by mu.
+	bgWorkers int
+	bgIdleCh  chan struct{}
+
 	// diskKeys mirrors the basenames of managed thumbnail files currently on
 	// disk so markStaleLocked can tell disk-backed keys from churned ones
 	// without touching the filesystem while holding mu. It is seeded by the
 	// background startup scan, refreshed by InvalidateThumbnails and every
 	// directory reconciliation, and updated on commits/evictions. Guarded by mu.
 	diskKeys map[string]struct{}
+
+	// diskRejected holds thumbnail basenames whose live cache file could not be
+	// restored or removed after a superseded publication, so a frame the commit
+	// reported as rejected must never be served from that path. Lookups treat a
+	// rejected name as absent; a later successful commit for the key replaces
+	// the file and clears the mark, ClearCache drops every mark, and startup
+	// recovery seeds marks for rejected files a previous process left behind.
+	// A mark is never evicted at a size cap while its file still exists; only
+	// verified-gone marks retire. Guarded by mu.
+	diskRejected map[string]struct{}
+	// diskRejectedIdent binds a tombstone to the identity of the rejected file
+	// (or a size/modTime fingerprint where the platform exposes no stable
+	// identity). Eviction verifies that exact association under the shared
+	// cache lock before unlinking anything, so a stale tombstone never deletes
+	// another manager's valid replacement. Guarded by mu.
+	diskRejectedIdent map[string]thumbFileStamp
 
 	// diskKeysReady is set once diskKeys holds a complete snapshot: immediately
 	// when no disk cache is configured, otherwise when the startup scan has
@@ -952,6 +1034,17 @@ type Manager struct {
 	// ENOENT syscalls per uncached card per frame. Before it is set the answer
 	// is unknown and lookups fall back to the filesystem.
 	diskKeysReady atomic.Bool
+
+	// Startup transaction recovery gating: every disk read and write waits for
+	// recoveryDone before touching cacheDir so an interrupted publication left
+	// by a crashed process can never be observed or cached. If startup recovery
+	// cannot inspect cacheDir, recoveryOK stays false and the manager fails
+	// closed into memory-only mode until cacheDir can be inspected cleanly.
+	recoveryDone       chan struct{}
+	recoveryOnce       sync.Once
+	recoveryFinished   atomic.Bool
+	recoveryOK         atomic.Bool
+	startupRecoveryRan bool // guarded by diskMu
 
 	// diskIndexDone is closed when the startup sweep + index snapshot has
 	// finished so tests and shutdown paths can wait deterministically.
@@ -970,10 +1063,92 @@ type Manager struct {
 	// The eviction index contains regular managed files. Commits and
 	// evictions update it under diskMu, and periodic scans reconcile changes
 	// made by other processes.
-	diskEntries        map[string]*diskThumbEntry
-	diskOrder          diskEvictionHeap
-	diskBytes          int64
-	diskSinceReconcile int
+	diskEntries map[string]*diskThumbEntry
+	// A backup retired without a confirmed directory barrier is kept for
+	// recovery. A later startup can reclaim it after inspecting the directory.
+	diskRetainedBackups map[string]struct{}
+	// diskUnflushedBackupUnlinks records backup basenames whose unlink has not
+	// yet been confirmed by a durable directory sync barrier. Until a later
+	// durable directory sync succeeds, neither quota eviction nor ClearCache
+	// may delete a live thumbnail whose backup unlink is still unflushed.
+	// Guarded by diskMu.
+	diskUnflushedBackupUnlinks map[string]struct{}
+	diskOrder                  diskEvictionHeap
+	diskBytes                  int64
+	diskSinceReconcile         int
+
+	// diskSeenGen/diskSeenStamp record the shared cache generation and the
+	// cache-directory stamp that the manager's disk index reflects. A different
+	// generation (another in-process manager committed) or stamp (another
+	// process changed the directory) means quota admission and negative
+	// lookups must reconcile the index instead of trusting it. Guarded by mu.
+	diskSeenGen   uint64
+	diskSeenStamp thumbCacheDirStamp
+	diskSeenKnown bool
+}
+
+// thumbFileStamp identifies one concrete on-disk file so a tombstone can prove
+// that the live path still holds the rejected frame rather than a replacement
+// another manager committed. Unix exposes dev+inode from FileInfo; Windows
+// reads the volume serial number and 64-bit file index through an open handle.
+// Only a platform that can read neither falls back to size and modification
+// time.
+type thumbFileStamp struct {
+	dev, ino uint64
+	hasID    bool
+	size     int64
+	modTime  time.Time
+}
+
+// thumbStampForPath captures the identity of the regular file at path.
+func thumbStampForPath(path string) (thumbFileStamp, bool) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return thumbFileStamp{}, false
+	}
+	stamp := thumbFileStamp{size: info.Size(), modTime: info.ModTime()}
+	if dev, ino, ok := thumbPathIdentity(path, info); ok {
+		stamp.dev, stamp.ino, stamp.hasID = dev, ino, true
+	}
+	return stamp, true
+}
+
+// matchInfo reports whether info (obtained for path) describes the file the
+// stamp captured. known is false when the platform could not read the file
+// identity, in which case the caller must not treat the file as a replacement.
+func (s thumbFileStamp) matchInfo(path string, info os.FileInfo) (match, known bool) {
+	if info == nil || !info.Mode().IsRegular() {
+		return false, true
+	}
+	if s.hasID {
+		dev, ino, ok := thumbPathIdentity(path, info)
+		if !ok {
+			return false, false
+		}
+		return dev == s.dev && ino == s.ino, true
+	}
+	return info.Size() == s.size && info.ModTime().Equal(s.modTime), true
+}
+
+func (s thumbFileStamp) matchesInfo(path string, info os.FileInfo) bool {
+	match, _ := s.matchInfo(path, info)
+	return match
+}
+
+func (s thumbFileStamp) matchesPath(path string) bool {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return false
+	}
+	match, _ := s.matchInfo(path, info)
+	return match
+}
+
+// provesReplacement reports whether path definitely holds a different file
+// than the one the stamp captured. An unreadable identity proves nothing.
+func (s thumbFileStamp) provesReplacement(path string, info os.FileInfo) bool {
+	match, known := s.matchInfo(path, info)
+	return known && !match
 }
 
 type diskThumbEntry struct {
@@ -999,77 +1174,336 @@ func resolvePreviewConcurrency(concurrency int) int {
 // directory I/O; call WaitDiskIndexReady for a deterministic sync point.
 // A negative concurrency selects the high cap for the "不限" setting.
 func NewManager(cacheDir, ffmpegPath string, concurrency int, timeout time.Duration) *Manager {
+	return newManagerWithHooks(cacheDir, ffmpegPath, concurrency, timeout, nil, nil)
+}
+
+func newManagerWithHooks(
+	cacheDir, ffmpegPath string,
+	concurrency int,
+	timeout time.Duration,
+	beforeRecovery func(),
+	recoveryReadDir func(string) ([]os.DirEntry, error),
+) *Manager {
 	concurrency = resolvePreviewConcurrency(concurrency)
 	if timeout <= 0 {
 		timeout = 5 * time.Second
 	}
-	freshCacheDir := false
 	if cacheDir != "" {
-		if _, statErr := os.Stat(cacheDir); os.IsNotExist(statErr) {
-			freshCacheDir = true
-		}
 		_ = os.MkdirAll(cacheDir, 0o755)
 	}
 	runCtx, runCancel := context.WithCancel(context.Background())
 	m := &Manager{
-		cacheDir:      cacheDir,
-		ffmpegPath:    ffmpegPath,
-		concurrency:   concurrency,
-		timeout:       timeout,
-		maxDiskFiles:  maxDiskCacheFiles,
-		maxDiskBytes:  maxDiskCacheBytes,
-		thumbs:        make(map[string]*cachedThumb),
-		thumbVer:      make(map[string]uint64),
-		capturedAt:    make(map[string]time.Time),
-		stale:         make(map[string]struct{}),
-		resolutions:   make(map[string]string),
-		streamMeta:    make(map[string]StreamMeta),
-		inFlight:      make(map[string]*thumbJob),
-		failedAt:      make(map[string]time.Time),
-		latencies:     make(map[string]LatencyEntry),
-		latInFlight:   make(map[string]*latencyProbeJob),
-		activeRun:     make(map[*thumbJob]context.CancelFunc),
-		runCtx:        runCtx,
-		runCancel:     runCancel,
-		latencySem:    make(chan struct{}, maxLatencyConcurrency),
-		diskKeys:      make(map[string]struct{}),
-		diskIndexDone: make(chan struct{}),
-		warmups:       make(map[string]*thumbWarmup),
+		cacheDir:                  cacheDir,
+		ffmpegPath:                ffmpegPath,
+		concurrency:               concurrency,
+		timeout:                   timeout,
+		maxDiskFiles:              maxDiskCacheFiles,
+		maxDiskBytes:              maxDiskCacheBytes,
+		thumbs:                    make(map[string]*cachedThumb),
+		thumbVer:                  make(map[string]uint64),
+		thumbInvalidVer:           make(map[string]uint64),
+		capturedAt:                make(map[string]time.Time),
+		stale:                     make(map[string]struct{}),
+		resolutions:               make(map[string]string),
+		streamMeta:                make(map[string]StreamMeta),
+		inFlight:                  make(map[string]*thumbJob),
+		failedAt:                  make(map[string]time.Time),
+		latencies:                 make(map[string]LatencyEntry),
+		latInFlight:               make(map[string]*latencyProbeJob),
+		activeRun:                 make(map[*thumbJob]context.CancelFunc),
+		runCtx:                    runCtx,
+		runCancel:                 runCancel,
+		latencySem:                make(chan struct{}, maxLatencyConcurrency),
+		diskKeys:                  make(map[string]struct{}),
+		recoveryDone:              make(chan struct{}),
+		diskIndexDone:             make(chan struct{}),
+		warmups:                   make(map[string]*thumbWarmup),
+		testBeforeStartupRecovery: beforeRecovery,
+		testRecoveryReadDir:       recoveryReadDir,
 	}
-	m.startDiskIndex(freshCacheDir)
+	m.startDiskIndex()
 	return m
 }
 
-// startDiskIndex sweeps stale temp files and seeds the in-memory disk index on
-// a background goroutine. The scan and the publication of its result both hold
-// diskMu, so no concurrent commit (which takes diskMu) can slip between reading
-// the directory and updating the mirror; keys committed before or after the
-// snapshot survive either way. The index is only marked ready once a complete
-// snapshot for the current generation has actually been installed: a cancel or
-// clear that bumps the generation mid-scan forces a fresh scan, and a cancelled
-// manager leaves the index unpublished so lookups fall back to the filesystem.
-// An in-memory-only or freshly created empty cache dir marks the index ready
-// immediately without spawning background disk I/O.
-func (m *Manager) startDiskIndex(freshCacheDir bool) {
-	if m.cacheDir == "" || freshCacheDir {
+// startDiskIndex resolves interrupted commit transactions, sweeps stale temp
+// files, and seeds the in-memory disk index on a background goroutine. Every
+// disk read and write is gated on startup recovery completion so no lookup can
+// race ahead and return or cache an interrupted publication. If recovery cannot
+// inspect cacheDir, disk access fails closed (memory-only).
+func (m *Manager) startDiskIndex() {
+	if m.cacheDir == "" {
 		m.diskEntries = make(map[string]*diskThumbEntry)
+		m.startupRecoveryRan = true
+		m.recoveryOK.Store(true)
+		m.recoveryFinished.Store(true)
+		m.recoveryOnce.Do(func() { close(m.recoveryDone) })
 		m.diskKeysReady.Store(true)
 		close(m.diskIndexDone)
 		return
 	}
+	m.mu.Lock()
+	m.startWorkerLocked()
+	m.mu.Unlock()
 	go func() {
+		defer m.finishWorker()
 		defer close(m.diskIndexDone)
+		if m.testBeforeStartupRecovery != nil {
+			m.testBeforeStartupRecovery()
+		}
 		m.diskMu.Lock()
 		defer m.diskMu.Unlock()
+		unlockCache, err := lockThumbCache(m.cacheDir)
+		if err != nil {
+			if isCacheLockReadOnlyError(err) {
+				m.startReadOnlyDiskIndexLocked()
+				return
+			}
+			m.completeStartupRecoveryLocked(false)
+			return
+		}
+		defer unlockCache()
+		// Always run startup transaction recovery before checking cancellation
+		// or opening the disk cache to readers/writers.
+		if !m.ensureStartupRecoveryLocked() {
+			m.mu.Lock()
+			m.diskKeysReady.Store(false)
+			m.mu.Unlock()
+			return
+		}
 		m.mu.Lock()
 		cancelled := m.runCtx != nil && m.runCtx.Err() != nil
 		m.mu.Unlock()
 		if cancelled {
 			return
 		}
-		sweepStaleTempFiles(m.cacheDir)
+		for _, name := range sweepStaleTempFilesOlderThan(m.cacheDir, staleTempFileAge, m.diskRetainedBackups) {
+			m.markBackupUnlinkDirtyLocked(name)
+		}
 		m.installDiskIndexLocked(true)
 	}()
+}
+
+// startReadOnlyDiskIndexLocked opens a cache directory that cannot host the
+// shared lock file (a read-only mount, or a lock file whose permissions deny
+// opening) for reading. The fallback is scan-only: it never deletes, restores,
+// or rewrites a file, because it could not verify the directory under the lock.
+// Transaction-marked live names are tombstoned in memory and stay unservable
+// until a writable start resolves their markers. Caller must hold m.diskMu
+// (write).
+func (m *Manager) startReadOnlyDiskIndexLocked() {
+	if !m.ensureReadOnlyStartupRecoveryLocked() {
+		m.mu.Lock()
+		m.diskKeysReady.Store(false)
+		m.mu.Unlock()
+		return
+	}
+	m.mu.Lock()
+	cancelled := m.runCtx != nil && m.runCtx.Err() != nil
+	m.mu.Unlock()
+	if cancelled {
+		return
+	}
+	// The stale-temp sweep and quota eviction both remove files, which this
+	// fallback must never do; publish the index for the frames that are there.
+	if !m.installDiskIndexModeLocked(true, false) {
+		m.mu.Lock()
+		m.diskKeysReady.Store(false)
+		m.mu.Unlock()
+	}
+}
+
+// ensureStartupRecoveryLocked runs startup transaction recovery at most once
+// under diskMu (write) and opens recoveryDone. It returns whether cacheDir was
+// inspected cleanly and is safe for disk reads/writes.
+// Caller must hold m.diskMu (write).
+func (m *Manager) ensureStartupRecoveryLocked() bool {
+	if m.startupRecoveryRan {
+		return m.recoveryOK.Load()
+	}
+	ok := m.recoverThumbTransactions()
+	m.completeStartupRecoveryLocked(ok)
+	return ok
+}
+
+// ensureReadOnlyStartupRecoveryLocked runs the scan-only startup recovery at
+// most once for a cache directory whose shared lock could not be acquired. It
+// returns whether cacheDir could be inspected.
+// Caller must hold m.diskMu (write).
+func (m *Manager) ensureReadOnlyStartupRecoveryLocked() bool {
+	if m.startupRecoveryRan {
+		return m.recoveryOK.Load()
+	}
+	ok := m.scanThumbTransactions()
+	m.completeStartupRecoveryLocked(ok)
+	return ok
+}
+
+// scanThumbTransactions is the unlocked read-only startup fallback: it inspects
+// transaction markers and tombstones the live names they guard, without
+// deleting, restoring, or rewriting anything. A cache that cannot host the lock
+// file has no cooperating writer to race, so reading it without the lock cannot
+// observe an in-flight publication; markers stay on disk for a later writable
+// start to resolve. It returns whether cacheDir could be inspected.
+// Caller must hold m.diskMu (write).
+func (m *Manager) scanThumbTransactions() bool {
+	cacheDir := m.cacheDir
+	if cacheDir == "" {
+		return true
+	}
+	var (
+		entries []os.DirEntry
+		err     error
+	)
+	if m.testRecoveryReadDir != nil {
+		entries, err = m.testRecoveryReadDir(cacheDir)
+	} else {
+		entries, err = os.ReadDir(cacheDir)
+	}
+	if err != nil {
+		return os.IsNotExist(err)
+	}
+	blocked := make(map[string]struct{})
+	for _, e := range entries {
+		name := e.Name()
+		live, ok := thumbTxnLiveName(name, thumbPendingPrefix)
+		if !ok {
+			if live, ok = thumbTxnLiveName(name, thumbRejectedPrefix); !ok {
+				continue
+			}
+		}
+		info, err := os.Lstat(filepath.Join(cacheDir, name))
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return false
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		liveInfo, err := os.Lstat(filepath.Join(cacheDir, live))
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return false
+		}
+		if liveInfo.Mode().IsRegular() {
+			blocked[live] = struct{}{}
+		}
+	}
+	if len(blocked) == 0 {
+		return true
+	}
+	stamps := make(map[string]thumbFileStamp, len(blocked))
+	for name := range blocked {
+		if stamp, ok := thumbStampForPath(filepath.Join(cacheDir, name)); ok {
+			stamps[name] = stamp
+		}
+	}
+	m.mu.Lock()
+	// Reads that already snapshotted the pre-recovery state are stale.
+	m.thumbRecoveryEpoch++
+	if m.diskRejected == nil {
+		m.diskRejected = make(map[string]struct{}, len(blocked))
+	}
+	for name := range blocked {
+		m.diskRejected[name] = struct{}{}
+		if stamp, ok := stamps[name]; ok {
+			if m.diskRejectedIdent == nil {
+				m.diskRejectedIdent = make(map[string]thumbFileStamp, len(blocked))
+			}
+			m.diskRejectedIdent[name] = stamp
+		}
+		delete(m.diskKeys, name)
+	}
+	m.mu.Unlock()
+	return true
+}
+
+func (m *Manager) completeStartupRecoveryLocked(ok bool) {
+	m.startupRecoveryRan = true
+	m.recoveryOK.Store(ok)
+	m.recoveryFinished.Store(true)
+	m.recoveryOnce.Do(func() {
+		if m.recoveryDone != nil {
+			close(m.recoveryDone)
+		}
+	})
+}
+
+// waitStartupRecovery blocks until startup transaction recovery completes and
+// reports whether the disk cache is readable. Callers must NOT hold m.diskMu.
+func (m *Manager) waitStartupRecovery() bool {
+	if m.cacheDir == "" {
+		return false
+	}
+	if m.recoveryDone != nil {
+		<-m.recoveryDone
+	}
+	return m.recoveryOK.Load()
+}
+
+// startWorkerLocked increments the live background worker count. Caller must
+// hold m.mu.
+func (m *Manager) startWorkerLocked() {
+	if m.bgWorkers == 0 {
+		m.bgIdleCh = make(chan struct{})
+	}
+	m.bgWorkers++
+}
+
+// finishWorker decrements the live background worker count and wakes Wait once
+// all background workers have exited.
+func (m *Manager) finishWorker() {
+	m.mu.Lock()
+	if m.bgWorkers > 0 {
+		m.bgWorkers--
+		if m.bgWorkers == 0 && m.bgIdleCh != nil {
+			close(m.bgIdleCh)
+			m.bgIdleCh = nil
+		}
+	}
+	m.mu.Unlock()
+}
+
+// Wait blocks until startup recovery, the disk index sweep, and every
+// background thumbnail, warmup, and latency worker have finished, or ctx ends.
+func (m *Manager) Wait(ctx context.Context) error {
+	if m == nil {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if m.recoveryDone != nil {
+		select {
+		case <-m.recoveryDone:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if m.diskIndexDone != nil {
+		select {
+		case <-m.diskIndexDone:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	for {
+		m.mu.Lock()
+		ch := m.bgIdleCh
+		if m.bgWorkers == 0 || ch == nil {
+			m.mu.Unlock()
+			return nil
+		}
+		m.mu.Unlock()
+		select {
+		case <-ch:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 }
 
 // installDiskIndexLocked scans the cache directory and publishes the result
@@ -1085,6 +1519,15 @@ func (m *Manager) startDiskIndex(freshCacheDir bool) {
 // the filesystem instead of treating every existing thumbnail as absent.
 // Caller must hold m.diskMu.
 func (m *Manager) installDiskIndexLocked(merge bool) bool {
+	return m.installDiskIndexModeLocked(merge, true)
+}
+
+// installDiskIndexModeLocked is installDiskIndexLocked with control over quota
+// enforcement. The unlocked read-only fallback passes allowEvict=false: without
+// the shared cache lock it may not remove any file, not even to enforce the
+// quota.
+// Caller must hold m.diskMu.
+func (m *Manager) installDiskIndexModeLocked(merge, allowEvict bool) bool {
 	for attempt := 0; attempt < diskIndexScanAttempts; attempt++ {
 		m.mu.Lock()
 		if m.runCtx != nil && m.runCtx.Err() != nil {
@@ -1127,6 +1570,8 @@ func (m *Manager) installDiskIndexLocked(merge bool) bool {
 				entries[name] = &diskThumbEntry{name: name, index: len(order), size: info.Size(), modTime: info.ModTime()}
 				order = append(order, entries[name])
 				totalBytes += info.Size()
+			} else {
+				delete(names, name)
 			}
 		}
 
@@ -1145,7 +1590,7 @@ func (m *Manager) installDiskIndexLocked(merge bool) bool {
 		m.diskKeys = names
 		m.diskOrder = order
 		m.diskEntries, m.diskBytes, m.diskSinceReconcile = entries, totalBytes, 0
-		if merge {
+		if merge && allowEvict {
 			files, bytes := m.maxDiskFiles, m.maxDiskBytes
 			m.mu.Unlock()
 			m.evictDiskCacheLocked("", files, bytes)
@@ -1157,9 +1602,100 @@ func (m *Manager) installDiskIndexLocked(merge bool) bool {
 		}
 		m.diskKeysReady.Store(true)
 		m.mu.Unlock()
+		m.recordSharedDiskStateLocked()
 		return true
 	}
 	return false
+}
+
+// recordSharedDiskStateLocked remembers the shared cache generation and the
+// directory stamp the manager's freshly installed index reflects. Caller must
+// hold diskMu (write).
+func (m *Manager) recordSharedDiskStateLocked() {
+	if m.cacheDir == "" {
+		return
+	}
+	gen, _, known := sharedThumbCacheState(m.cacheDir)
+	stamp := thumbCacheChangeStamp(m.cacheDir)
+	m.mu.Lock()
+	if known {
+		m.diskSeenGen = gen
+	}
+	m.diskSeenStamp = stamp
+	m.diskSeenKnown = true
+	m.mu.Unlock()
+}
+
+// noteSharedDiskMutationLocked records a directory change this manager made
+// while holding the shared cache lock, so its own index stays the reference
+// point and other managers see a generation change. Caller must hold diskMu
+// (write) and the shared cache lock.
+func (m *Manager) noteSharedDiskMutationLocked() {
+	if m.cacheDir == "" {
+		return
+	}
+	gen, stamp := noteSharedThumbCacheMutation(m.cacheDir)
+	m.mu.Lock()
+	m.diskSeenGen, m.diskSeenStamp, m.diskSeenKnown = gen, stamp, true
+	m.mu.Unlock()
+}
+
+// sharedDiskStateChanged reports whether another manager or another process
+// may have changed the cache directory since this manager last reconciled its
+// disk index. It is the signal that turns a stale negative lookup (or a stale
+// quota index) into a filesystem read/reconciliation. Callers must not hold
+// m.mu.
+func (m *Manager) sharedDiskStateChanged() bool {
+	if m == nil || m.cacheDir == "" {
+		return false
+	}
+	gen, _, known := sharedThumbCacheState(m.cacheDir)
+	m.mu.Lock()
+	seenGen, seenStamp, seenKnown := m.diskSeenGen, m.diskSeenStamp, m.diskSeenKnown
+	m.mu.Unlock()
+	if !seenKnown {
+		return true
+	}
+	if known && gen != seenGen {
+		return true
+	}
+	// The stamp comes from the shared lock file a writer extends under the lock,
+	// so it reflects committed mutations only: this manager's staging files
+	// change the directory mtime but never the lock file.
+	return !seenStamp.equal(thumbCacheChangeStamp(m.cacheDir))
+}
+
+// reconcileSharedDiskStateLocked rebuilds the manager's disk index when another
+// manager (in-process generation) or another process (directory stamp) changed
+// the cache directory. Stale tombstones whose rejected file was replaced are
+// retired first so the rebuilt index can serve the replacement. It reports
+// whether a rebuild was attempted and whether the directory was scanned
+// successfully: a failed scan (ok=false) proves nothing about the files another
+// manager committed, so quota admission must not trust the stale index or
+// publish to disk. Caller must hold diskMu (write) and the shared cache lock.
+func (m *Manager) reconcileSharedDiskStateLocked() (changed, ok bool) {
+	if m.cacheDir == "" {
+		return false, true
+	}
+	gen, _, known := sharedThumbCacheState(m.cacheDir)
+	m.mu.Lock()
+	seenGen, seenStamp, seenKnown, ready := m.diskSeenGen, m.diskSeenStamp, m.diskSeenKnown, m.diskKeysReady.Load()
+	m.mu.Unlock()
+	changed = !ready || !seenKnown || (known && gen != seenGen)
+	if !changed && !seenStamp.equal(thumbCacheChangeStamp(m.cacheDir)) {
+		changed = true
+	}
+	if changed {
+		m.retireStaleDiskRejectedLocked()
+		if !m.installDiskIndexLocked(false) {
+			m.mu.Lock()
+			m.diskSeenKnown = false
+			m.mu.Unlock()
+			return true, false
+		}
+	}
+	m.recordSharedDiskStateLocked()
+	return changed, true
 }
 
 // WaitDiskIndexReady blocks until the startup disk sweep and index snapshot
@@ -1178,10 +1714,21 @@ func (m *Manager) WaitDiskIndexReady() {
 // first complete snapshot the answer is always false (unknown → consult disk).
 // Caller must hold m.mu.
 func (m *Manager) diskKeyKnownAbsentLocked(key string) bool {
+	name := thumbDiskName(key)
+	if _, rejected := m.diskRejected[name]; rejected {
+		// A superseded frame survived on the live path because the file system
+		// refused both its restoration and its removal. It must never be served.
+		return true
+	}
+	if m.recoveryFinished.Load() && !m.recoveryOK.Load() {
+		// Startup recovery could not inspect the cache directory: fail closed
+		// to memory-only rather than reading unrecovered disk files.
+		return true
+	}
 	if !m.diskKeysReady.Load() {
 		return false
 	}
-	_, onDisk := m.diskKeys[thumbDiskName(key)]
+	_, onDisk := m.diskKeys[name]
 	return !onDisk
 }
 
@@ -1202,7 +1749,7 @@ func scanDiskThumbNames(cacheDir string) (map[string]struct{}, error) {
 		return nil, err
 	}
 	for _, e := range entries {
-		if !e.IsDir() && isManagedThumbFileName(e.Name()) {
+		if e.Type().IsRegular() && isManagedThumbFileName(e.Name()) {
 			names[e.Name()] = struct{}{}
 		}
 	}
@@ -1358,7 +1905,7 @@ func (m *Manager) Configure(concurrency int, timeout time.Duration) {
 		}
 		m.mu.Unlock()
 		for _, cb := range staleWarmups {
-			cb(nil, false)
+			cb(nil, false, thumbDiskSnapshot{})
 		}
 		if oldCancel != nil {
 			oldCancel()
@@ -1417,6 +1964,10 @@ func (m *Manager) IsPendingOrCooling(key string) (thumbBusy bool, latBusy bool) 
 }
 
 // GetThumbnail returns an already-cached decoded image from memory or disk.
+// A disk read holds the shared cache lock, so it can never observe a frame a
+// publishing manager has not committed (or is about to roll back), and it
+// revalidates the transaction markers and file identity before promoting the
+// decoded image into memory.
 func (m *Manager) GetThumbnail(key string) (image.Image, bool) {
 	if key == "" {
 		return nil, false
@@ -1428,41 +1979,75 @@ func (m *Manager) GetThumbnail(key string) (image.Image, bool) {
 		m.mu.Unlock()
 		return img, true
 	}
-	if m.diskKeyKnownAbsentLocked(key) {
-		m.mu.Unlock()
-		return nil, false
-	}
-	cacheDir := m.cacheDir
+	knownAbsent := m.diskKeyKnownAbsentLocked(key)
 	m.mu.Unlock()
 
+	cacheDir := m.cacheDir
 	if cacheDir == "" {
 		return nil, false
+	}
+	forceDisk := false
+	if knownAbsent {
+		// A stale index from another manager's commit must not mask a frame that
+		// is already on disk.
+		if !m.sharedDiskStateChanged() {
+			return nil, false
+		}
+		forceDisk = true
+	}
+	// Gate disk reads on startup recovery so an interrupted publication left by
+	// a crashed process can never be observed or cached. If startup recovery
+	// could not inspect cacheDir, fail closed to memory-only.
+	if !m.waitStartupRecovery() {
+		return nil, false
+	}
+
+	// Tests use this hook to land a competing promotion before the decode is
+	// published. It must run before any cache lock is taken because it may call
+	// back into the manager, including its disk paths.
+	if hook := m.testBeforeDiskCommit; hook != nil {
+		hook()
 	}
 
 	// Hold diskMu.RLock across reading the disk file and capturing (gen, keyVer, epoch) so ClearCache
 	// cannot interleave its generation increment and os.Remove between our snapshot and ReadFile.
 	m.diskMu.RLock()
+	defer m.diskMu.RUnlock()
+	if !m.recoveryOK.Load() {
+		return nil, false
+	}
+	// Coordinate with publishers in this and other processes. A read-only cache
+	// has no lock file; fall back to marker-checked reads there.
+	unlockCache, _, err := lockThumbCacheForRead(context.Background(), cacheDir)
+	if err != nil {
+		return nil, false
+	}
+	if unlockCache != nil {
+		defer unlockCache()
+	}
+	stale := m.sharedDiskStateChanged()
+
 	m.mu.Lock()
 	if ct, ok := m.thumbs[key]; ok {
 		m.touchThumbLocked(ct)
 		img := ct.img
 		m.mu.Unlock()
-		m.diskMu.RUnlock()
 		return img, true
 	}
 	// The index may have been published while we waited for diskMu; re-check so
 	// a key the snapshot proves absent still skips the read.
-	if m.diskKeyKnownAbsentLocked(key) {
+	if !forceDisk && !stale && m.diskKeyKnownAbsentLocked(key) {
 		m.mu.Unlock()
-		m.diskMu.RUnlock()
 		return nil, false
 	}
 	snap := m.diskSnapshotLocked(thumbDiskName(key))
 	m.mu.Unlock()
 
 	p := m.diskPath(key)
-	raw, fi, err := readBoundedRegularFileWithInfo(p, maxThumbFileBytes)
-	m.diskMu.RUnlock()
+	if thumbDiskTxnBlocksServe(p) {
+		return nil, false
+	}
+	raw, fi, err := readBoundedThumbFile(p, maxThumbFileBytes)
 	if err != nil || len(raw) == 0 {
 		return nil, false
 	}
@@ -1470,7 +2055,69 @@ func (m *Manager) GetThumbnail(key string) (image.Image, bool) {
 	if err != nil {
 		return nil, false
 	}
-	return m.finishDiskThumbLoad(key, img, p, fi.ModTime(), snap)
+	// Revalidate before promoting: the lock makes this authoritative for
+	// cooperating writers, and for a read-only fallback it is a best-effort
+	// check that the file did not turn into a transaction or a replacement.
+	if thumbDiskTxnBlocksServe(p) || !thumbDiskFileUnchanged(p, fi) {
+		return nil, false
+	}
+	if m.thumbRejectedBlocksServe(p, fi) {
+		return nil, false
+	}
+	return m.finishDiskThumbLoadLocked(key, img, p, fi.ModTime(), snap)
+}
+
+// thumbDiskTxnBlocksServe reports whether a pending or rejected transaction
+// marker still guards path, so the frame at the live name is uncommitted or
+// explicitly rejected and must not be served. Only regular marker files count:
+// recovery ignores directories, symlinks and other non-regular files planted at
+// a marker name, and a good live thumbnail next to one stays readable.
+func thumbDiskTxnBlocksServe(path string) bool {
+	return thumbRegularFile(thumbPendingName(path)) || thumbRegularFile(thumbRejectedName(path))
+}
+
+// thumbRejectedBlocksServe reports whether the tombstone for path's name still
+// guards the file the read consumed. A read that a stale index let through (a
+// negative lookup is bypassed as soon as another manager commits) must consult
+// the tombstone identity independently of index freshness, or a rejected frame
+// whose removal and persistent marker both failed could be served. When the
+// live name now holds a different file, the mark can no longer protect anything
+// and is retired; when the identity cannot be read, refusing stays the only
+// safe answer.
+func (m *Manager) thumbRejectedBlocksServe(path string, info os.FileInfo) bool {
+	name := filepath.Base(path)
+	m.mu.Lock()
+	_, rejected := m.diskRejected[name]
+	stamp, haveStamp := m.diskRejectedIdent[name]
+	m.mu.Unlock()
+	if !rejected {
+		return false
+	}
+	if !haveStamp {
+		return true
+	}
+	if !stamp.provesReplacement(path, info) {
+		return true
+	}
+	m.mu.Lock()
+	if cur, ok := m.diskRejectedIdent[name]; ok && cur == stamp {
+		m.clearDiskRejectedLocked(name)
+	}
+	m.mu.Unlock()
+	return false
+}
+
+// thumbDiskFileUnchanged reports whether path still names the regular file
+// described by info, which is the file a decode consumed.
+func thumbDiskFileUnchanged(path string, info os.FileInfo) bool {
+	if info == nil {
+		return false
+	}
+	cur, err := os.Lstat(path)
+	if err != nil || !cur.Mode().IsRegular() {
+		return false
+	}
+	return os.SameFile(info, cur)
 }
 
 // IsThumbnailStale reports whether a cached thumbnail exists for key (in memory or on disk)
@@ -1489,18 +2136,26 @@ func (m *Manager) IsThumbnailStale(key string, maxAge time.Duration) bool {
 		}
 		return time.Since(ts) > maxAge
 	}
-	if m.diskKeyKnownAbsentLocked(key) {
-		m.mu.Unlock()
-		return false
-	}
+	knownAbsent := m.diskKeyKnownAbsentLocked(key)
 	cacheDir := m.cacheDir
 	m.mu.Unlock()
+	staleIndex := knownAbsent && m.sharedDiskStateChanged()
+	if knownAbsent && !staleIndex {
+		return false
+	}
 
 	if cacheDir == "" {
 		return false
 	}
+	if !m.waitStartupRecovery() {
+		return false
+	}
 
 	m.diskMu.RLock()
+	if !m.recoveryOK.Load() {
+		m.diskMu.RUnlock()
+		return false
+	}
 	m.mu.Lock()
 	if _, inMem := m.thumbs[key]; inMem {
 		_, invalidated := m.stale[key]
@@ -1512,7 +2167,7 @@ func (m *Manager) IsThumbnailStale(key string, maxAge time.Duration) bool {
 		}
 		return time.Since(ts) > maxAge
 	}
-	if m.diskKeyKnownAbsentLocked(key) {
+	if !staleIndex && m.diskKeyKnownAbsentLocked(key) {
 		m.mu.Unlock()
 		m.diskMu.RUnlock()
 		return false
@@ -1520,9 +2175,9 @@ func (m *Manager) IsThumbnailStale(key string, maxAge time.Duration) bool {
 	_, invalidated := m.stale[key]
 	m.mu.Unlock()
 
-	fi, err := os.Stat(m.diskPath(key))
+	fi, err := os.Lstat(m.diskPath(key))
 	m.diskMu.RUnlock()
-	if err != nil || fi.IsDir() {
+	if err != nil || !fi.Mode().IsRegular() {
 		return false
 	}
 	if invalidated {
@@ -1584,6 +2239,7 @@ func (m *Manager) InvalidateThumbnails(keys []string) {
 			continue
 		}
 		m.markStaleLocked(key)
+		m.bumpThumbInvalidVerLocked(key)
 		if m.cacheDir != "" {
 			m.bumpThumbVerLocked(thumbDiskName(key))
 		}
@@ -1631,8 +2287,23 @@ func (m *Manager) refreshDiskKeys() {
 		return
 	}
 	m.diskMu.Lock()
+	defer m.diskMu.Unlock()
+	unlockCache, err := lockThumbCache(m.cacheDir)
+	if err != nil {
+		return
+	}
+	defer unlockCache()
+	if !m.ensureStartupRecoveryLocked() {
+		// Retry inspecting cacheDir before exposing the disk index.
+		if !m.recoverThumbTransactions() {
+			m.mu.Lock()
+			m.diskKeysReady.Store(false)
+			m.mu.Unlock()
+			return
+		}
+		m.recoveryOK.Store(true)
+	}
 	m.installDiskIndexLocked(false)
-	m.diskMu.Unlock()
 }
 
 var (
@@ -1644,22 +2315,26 @@ var (
 // alone: it verifies regularity and size on the opened descriptor and bounds
 // the read via io.LimitReader(f, maxBytes+1) so a growing or replaced file can
 // never allocate past maxBytes+1.
-func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
-	data, _, err := readBoundedRegularFileWithInfo(path, maxBytes)
-	return data, err
+func readBoundedRegularFileWithInfo(path string, maxBytes int64) ([]byte, os.FileInfo, error) {
+	return readBoundedFile(path, maxBytes, os.Stat, openPreviewFile)
 }
 
-func readBoundedRegularFileWithInfo(path string, maxBytes int64) ([]byte, os.FileInfo, error) {
+// readBoundedThumbFile checks the managed path without following symlinks,
+// then checks the descriptor so a replacement between lookup and open is safe.
+func readBoundedThumbFile(path string, maxBytes int64) ([]byte, os.FileInfo, error) {
+	return readBoundedFile(path, maxBytes, os.Lstat, openPreviewFileNoFollow)
+}
+
+func readBoundedFile(path string, maxBytes int64, stat func(string) (os.FileInfo, error), open func(string) (*os.File, error)) ([]byte, os.FileInfo, error) {
 	if maxBytes <= 0 {
 		return nil, nil, errFileTooLarge
 	}
-	// Pre-check regularity before os.Open so a planted FIFO cannot block.
-	if pre, err := os.Stat(path); err != nil {
+	if pre, err := stat(path); err != nil {
 		return nil, nil, err
 	} else if !pre.Mode().IsRegular() {
 		return nil, nil, errFileNotRegular
 	}
-	f, err := openPreviewFile(path)
+	f, err := open(path)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1680,6 +2355,45 @@ func readBoundedRegularFileWithInfo(path string, maxBytes int64) ([]byte, os.Fil
 		return nil, nil, err
 	}
 	return data, fi, nil
+}
+
+// stageThumbBackupCopy copies a verified regular backup file into a synced
+// temporary file in cacheDir so rollback can replace the live path without
+// consuming the backup before transaction markers are retired.
+func stageThumbBackupCopy(cacheDir, backupPath string) (string, error) {
+	raw, info, err := readBoundedThumbFile(backupPath, maxThumbFileBytes)
+	if err != nil {
+		return "", err
+	}
+	if len(raw) == 0 {
+		return "", io.ErrUnexpectedEOF
+	}
+	f, err := os.CreateTemp(cacheDir, ".tmp-restore-*.jpg")
+	if err != nil {
+		return "", err
+	}
+	stagePath := f.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = f.Close()
+			_ = fileops.Remove(stagePath)
+		}
+	}()
+	if _, err := f.Write(raw); err != nil {
+		return "", err
+	}
+	if err := os.Chtimes(stagePath, info.ModTime(), info.ModTime()); err != nil {
+		return "", err
+	}
+	if err := f.Sync(); err != nil {
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		return "", err
+	}
+	ok = true
+	return stagePath, nil
 }
 
 func readBoundedReader(r io.Reader, maxBytes int64) ([]byte, error) {
@@ -1727,23 +2441,439 @@ func isStaleTempThumbFileName(name string) bool {
 // sweepStaleTempFiles removes aged regular .tmp-*.jpg files left behind by
 // prior crashed FFmpeg runs while leaving fresh in-flight temp files, valid
 // thumbnails, unrelated files, directories, and symlinks untouched.
-func sweepStaleTempFiles(cacheDir string) {
-	sweepStaleTempFilesOlderThan(cacheDir, staleTempFileAge)
+// recoverThumbTransactions resolves the durable transaction state a crashed or
+// failed commit left in the cache directory, before the stale-temp sweep and
+// the disk index run. A pending marker means a publication reached the live
+// path but was never verified, so the previous thumbnail in the backup is put
+// back (or the unverified frame is moved off the live path); a rejected marker
+// means the commit refused the frame, with the same undo. A live name that can
+// be neither restored nor cleared stays tombstoned for this manager, so a fresh
+// start never serves a frame a commit reported as rejected. Plain backups with
+// no marker are restored only when the live path is still empty, using an
+// atomic no-clobber move. It returns whether cacheDir could be inspected; on
+// read failure callers keep disk access failed closed (memory-only).
+// Caller must hold m.diskMu (write) and the shared cache-directory lock.
+func (m *Manager) recoverThumbTransactions() bool {
+	cacheDir := m.cacheDir
+	if cacheDir == "" {
+		return true
+	}
+	var (
+		entries []os.DirEntry
+		err     error
+	)
+	if m.testRecoveryReadDir != nil {
+		entries, err = m.testRecoveryReadDir(cacheDir)
+	} else {
+		entries, err = os.ReadDir(cacheDir)
+	}
+	if err != nil {
+		return os.IsNotExist(err)
+	}
+	type thumbTxn struct {
+		live     string
+		pending  string
+		rejected string
+		backup   string
+	}
+	txns := make(map[string]*thumbTxn)
+	get := func(live string) *thumbTxn {
+		t := txns[live]
+		if t == nil {
+			t = &thumbTxn{live: live}
+			txns[live] = t
+		}
+		return t
+	}
+	for _, e := range entries {
+		name := e.Name()
+		info, err := os.Lstat(filepath.Join(cacheDir, name))
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return false
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if live, ok := thumbTxnLiveName(name, thumbPendingPrefix); ok {
+			get(live).pending = name
+		} else if live, ok := thumbTxnLiveName(name, thumbRejectedPrefix); ok {
+			get(live).rejected = name
+		} else if live, ok := thumbTxnLiveName(name, thumbBackupPrefix); ok {
+			get(live).backup = name
+		}
+	}
+	changed := false
+	var blocked []string
+	for _, t := range txns {
+		var modified, stuck bool
+		switch {
+		case t.pending != "":
+			modified, stuck = m.resolveThumbPublication(cacheDir, t.live, t.pending, t.backup)
+		case t.rejected != "":
+			modified, stuck = m.resolveThumbRejection(cacheDir, t.live, t.backup)
+		default:
+			modified, stuck = m.restoreThumbBackupNoClobber(filepath.Join(cacheDir, t.live), filepath.Join(cacheDir, t.backup))
+		}
+		changed = changed || modified
+		if stuck {
+			blocked = append(blocked, t.live)
+		}
+	}
+	if changed || len(blocked) > 0 {
+		// Capture the identity of any frame still stuck at a live name before
+		// taking m.mu, so eviction can tell it apart from a later replacement
+		// another manager commits.
+		stamps := make(map[string]thumbFileStamp, len(blocked))
+		for _, name := range blocked {
+			if stamp, ok := thumbStampForPath(filepath.Join(cacheDir, name)); ok {
+				stamps[name] = stamp
+			}
+		}
+		m.mu.Lock()
+		// Disk reads taken before recovery are stale. Capture requests track
+		// invalidation independently so undoing a transaction cannot drop them.
+		m.thumbRecoveryEpoch++
+		if len(blocked) > 0 && m.diskRejected == nil {
+			m.diskRejected = make(map[string]struct{}, len(blocked))
+		}
+		for _, name := range blocked {
+			m.diskRejected[name] = struct{}{}
+			if stamp, ok := stamps[name]; ok {
+				if m.diskRejectedIdent == nil {
+					m.diskRejectedIdent = make(map[string]thumbFileStamp, len(blocked))
+				}
+				m.diskRejectedIdent[name] = stamp
+			}
+			delete(m.diskKeys, name)
+		}
+		m.mu.Unlock()
+	}
+	if changed {
+		// Recovery restored or removed cache files. Publish that mutation to the
+		// shared generation and lock-file stamp so a manager that already
+		// indexed this directory (or another process holding the lock) notices
+		// the directory changed under it instead of trusting a stale index.
+		m.noteSharedDiskMutationLocked()
+	}
+	return true
 }
 
-func sweepStaleTempFilesOlderThan(cacheDir string, maxAge time.Duration) {
+// resolveThumbPublication undoes a publication whose pending marker proves the
+// commit never verified the frame at the live path. The previous thumbnail in
+// the backup is restored via a staged copy while preserving the backup until
+// every marker is retired; otherwise the unverified frame is moved off the live
+// name. It reports whether disk state changed and whether the live frame is
+// stuck and must be tombstoned by the caller.
+func (m *Manager) resolveThumbPublication(cacheDir, live, pending, backup string) (modified, stuck bool) {
+	livePath := filepath.Join(cacheDir, live)
+	pendingPath := filepath.Join(cacheDir, pending)
+	rejectedPath := filepath.Join(cacheDir, thumbRejectedPrefix+live)
+	if !thumbRegularFile(pendingPath) {
+		return false, false
+	}
+	if info, err := os.Lstat(livePath); !os.IsNotExist(err) && (err != nil || !info.Mode().IsRegular()) {
+		return false, true
+	}
+	if owned, matched := m.checkRestoreOwnerPending(livePath, pendingPath); owned {
+		if !matched {
+			if thumbPathExists(livePath) {
+				// Another writer created livePath; retire our stale restore
+				// marker without overwriting or removing their file.
+				retired, _, _ := m.finishThumbTxn(livePath, pendingPath)
+				return true, !retired
+			}
+			// livePath is absent: retire our restore-owner marker first, then
+			// restore backup via atomic no-clobber so we never clobber a
+			// concurrent writer.
+			if retired, _, _ := m.finishThumbTxn(livePath, pendingPath); !retired {
+				return true, true
+			}
+			if backup != "" {
+				backupPath := filepath.Join(cacheDir, backup)
+				_, restoreStuck := m.restoreThumbBackupNoClobber(livePath, backupPath)
+				return true, restoreStuck
+			}
+			return true, false
+		}
+	}
+	if backup != "" {
+		backupPath := filepath.Join(cacheDir, backup)
+		if restored, retired := m.restoreThumbBackupPreserve(livePath, backupPath, pendingPath); restored {
+			return true, !retired
+		}
+	}
+	if m.removeThumbLivePath(livePath, thumbQuarantineName(livePath)) {
+		return true, !m.finishThumbRemovalAfterRecovery(livePath, pendingPath)
+	}
+	// The unverified frame is stuck at the live name. Promote the pending
+	// marker to a rejection marker (only when the destination is absent or a
+	// regular file) so the next start does not have to reconstruct the
+	// transaction from the backup's presence; when promotion fails the pending
+	// marker itself still blocks the name.
+	if !thumbPathExists(rejectedPath) || thumbRegularFile(rejectedPath) {
+		_ = m.publishDiskFile("mark-rejected", pendingPath, rejectedPath)
+		syncDirBestEffort(cacheDir)
+	}
+	return true, true
+}
+
+// resolveThumbRejection undoes a rejected publication: the previous thumbnail
+// is restored via a staged copy when a valid backup exists (keeping the backup
+// intact until the marker is retired), otherwise the rejected frame is moved
+// off the live path. It reports whether disk state changed and whether the
+// rejected frame is stuck and must be tombstoned by the caller.
+func (m *Manager) resolveThumbRejection(cacheDir, live, backup string) (modified, stuck bool) {
+	livePath := filepath.Join(cacheDir, live)
+	rejectedPath := filepath.Join(cacheDir, thumbRejectedPrefix+live)
+	if !thumbRegularFile(rejectedPath) {
+		return false, false
+	}
+	if info, err := os.Lstat(livePath); !os.IsNotExist(err) && (err != nil || !info.Mode().IsRegular()) {
+		return false, true
+	}
+	if backup != "" {
+		backupPath := filepath.Join(cacheDir, backup)
+		if restored, retired := m.restoreThumbBackupPreserve(livePath, backupPath, ""); restored {
+			return true, !retired
+		}
+	}
+	if m.removeThumbLivePath(livePath, thumbQuarantineName(livePath)) {
+		return true, !m.finishThumbRemovalAfterRecovery(livePath, "")
+	}
+	return true, true
+}
+
+const (
+	thumbRestoreOwnerPrefix = "restore-owner:"
+	thumbRestoreCopyIntent  = "restore-copy-intent\n"
+)
+
+func formatRestoreOwnerMarker(info os.FileInfo) ([]byte, bool) {
+	dev, ino, ok := thumbFileIdentity(info)
+	if !ok {
+		return nil, false
+	}
+	return []byte(fmt.Sprintf("%s%d:%d\n", thumbRestoreOwnerPrefix, dev, ino)), true
+}
+
+func parseRestoreOwnerMarker(raw []byte) (dev, ino uint64, ok bool) {
+	s := strings.TrimSpace(string(raw))
+	if !strings.HasPrefix(s, thumbRestoreOwnerPrefix) {
+		return 0, 0, false
+	}
+	parts := strings.Split(strings.TrimPrefix(s, thumbRestoreOwnerPrefix), ":")
+	if len(parts) != 2 {
+		return 0, 0, false
+	}
+	d, err1 := strconv.ParseUint(parts[0], 10, 64)
+	i, err2 := strconv.ParseUint(parts[1], 10, 64)
+	if err1 != nil || err2 != nil {
+		return 0, 0, false
+	}
+	return d, i, true
+}
+
+// checkRestoreOwnerPending identifies an exclusive-copy recovery marker.
+// It matches an intent only to an empty live file, and matches an ownership
+// checkpoint only to the file identity recorded in the marker.
+func (m *Manager) checkRestoreOwnerPending(livePath, pendingPath string) (owned, matched bool) {
+	f, err := openPreviewFileNoFollow(pendingPath)
+	if err != nil {
+		return false, false
+	}
+	raw, readErr := readBoundedReader(f, 256)
+	_ = f.Close()
+	if readErr != nil || len(raw) == 0 {
+		return false, false
+	}
+	if string(raw) == thumbRestoreCopyIntent {
+		// Before the identity checkpoint, an interrupted copy can leave
+		// only an empty file. Preserve any usable frame from another writer.
+		info, err := os.Lstat(livePath)
+		return true, err == nil && info.Mode().IsRegular() && info.Size() == 0
+	}
+	wantDev, wantIno, ok := parseRestoreOwnerMarker(raw)
+	if !ok {
+		return false, false
+	}
+	info, err := os.Lstat(livePath)
+	if err != nil || !info.Mode().IsRegular() {
+		return true, false
+	}
+	gotDev, gotIno, idOK := thumbFileIdentity(info)
+	return true, idOK && gotDev == wantDev && gotIno == wantIno
+}
+
+// restoreThumbBackupNoClobber puts a plain backup (no transaction marker) back
+// only when the live path is still empty. The no-clobber move can never
+// overwrite a live file another process created concurrently; a failed restore
+// leaves the backup in place for the next start.
+func (m *Manager) restoreThumbBackupNoClobber(live, backup string) (restored, stuck bool) {
+	if thumbPathExists(live) || !thumbRegularFile(backup) {
+		return false, false
+	}
+	dir := filepath.Dir(live)
+	stage, err := stageThumbBackupCopy(dir, backup)
+	if err != nil {
+		return false, false
+	}
+	defer fileops.Remove(stage)
+	var pending string
+	prepare := func() error {
+		path := thumbPendingName(live)
+		if thumbPathExists(path) {
+			return os.ErrExist
+		}
+		if supported, err := syncDirectoryFn(dir); err != nil {
+			return err
+		} else if !supported {
+			return errors.ErrUnsupported
+		}
+		pending = path
+		return m.publishRestoreCopyMarker(path, []byte(thumbRestoreCopyIntent))
+	}
+	checkpoint := func(created os.FileInfo) error {
+		// Upgrade the copy intent to an identity claim before any bytes are
+		// copied. Atomic marker replacement preserves a complete intent or
+		// identity claim even if the process exits in this transition.
+		payload, ok := formatRestoreOwnerMarker(created)
+		if !ok {
+			return errors.ErrUnsupported
+		}
+		pending = thumbPendingName(live)
+		return m.publishRestoreCopyMarker(pending, payload)
+	}
+	if m.testRestoreNoClobber != nil {
+		err = m.testRestoreNoClobber(stage, live, prepare, checkpoint)
+	} else {
+		err = fileops.RestoreNoClobberWithCopyRecovery(stage, live, prepare, checkpoint)
+	}
+	if err != nil {
+		if pending == "" {
+			// Atomic no-clobber failed or O_EXCL collided with another writer
+			// before any recovery marker was created.
+			return false, false
+		}
+		if !thumbPathExists(live) {
+			return false, !m.finishThumbRemoval(live, pending)
+		}
+		return false, true
+	}
+	if _, err := m.syncThumbDir("sync-restore", dir); err != nil {
+		m.retainThumbBackup(backup)
+		return true, true
+	}
+	retired, durable, _ := m.finishThumbTxn(live, pending)
+	m.cleanupThumbBackup(backup, retired && durable)
+	return true, !retired
+}
+
+// publishRestoreCopyMarker writes a complete payload before it can be seen
+// at the pending name. The copy may proceed only after the rename is durable.
+func (m *Manager) publishRestoreCopyMarker(path string, payload []byte) error {
+	durable, err := m.publishThumbMarkerData("restore-checkpoint", path, payload)
+	if err == nil && !durable {
+		return errors.ErrUnsupported
+	}
+	return err
+}
+
+func (m *Manager) publishThumbMarkerData(op, path string, payload []byte) (bool, error) {
+	dir := filepath.Dir(path)
+	f, err := os.CreateTemp(dir, ".tmp-restore-marker-*.jpg")
+	if err != nil {
+		return false, err
+	}
+	defer fileops.Remove(f.Name())
+	_, err = f.Write(payload)
+	if err == nil {
+		err = m.syncThumbFile("sync-marker", f)
+	}
+	if err := errors.Join(err, f.Close()); err != nil {
+		return false, err
+	}
+	if err := m.publishDiskFile(op, f.Name(), path); err != nil {
+		return false, err
+	}
+	return m.syncThumbDir("sync-checkpoint", dir)
+}
+
+// removeThumbLivePath moves a verified regular file at path off its live name
+// into the sweepable quarantine name, falling back to an ordinary delete. It
+// refuses to touch non-regular files and reports whether the live name is now
+// free.
+func (m *Manager) removeThumbLivePath(path, quarantine string) bool {
+	if !thumbPathExists(path) {
+		return true
+	}
+	if !thumbRegularFile(path) {
+		return false
+	}
+	if !thumbPathExists(quarantine) || thumbRegularFile(quarantine) {
+		if err := m.publishDiskFile("quarantine", path, quarantine); err == nil {
+			syncDirBestEffort(filepath.Dir(path))
+			_ = m.removeDiskFile("cleanup", quarantine)
+			syncDirBestEffort(filepath.Dir(path))
+			return true
+		}
+	}
+	if err := m.removeDiskFile("remove", path); err == nil {
+		syncDirBestEffort(filepath.Dir(path))
+		return true
+	}
+	return !thumbPathExists(path)
+}
+
+// thumbRegularFile reports whether path is a regular file and not a symlink or
+// directory. Recovery and the sweep refuse to move anything else.
+func thumbRegularFile(path string) bool {
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode().IsRegular()
+}
+
+// thumbPathExists also treats an inspection error as possible presence.
+func thumbPathExists(path string) bool {
+	_, err := os.Lstat(path)
+	return !os.IsNotExist(err)
+}
+
+func sweepStaleTempFilesOlderThan(cacheDir string, maxAge time.Duration, protected ...map[string]struct{}) []string {
 	if cacheDir == "" {
-		return
+		return nil
 	}
 	entries, err := os.ReadDir(cacheDir)
 	if err != nil {
-		return
+		return nil
 	}
 	cutoff := time.Now().Add(-maxAge)
+	dirSynced := false
+	dirDurable := false
+	var removedBackups []string
 	for _, e := range entries {
 		name := e.Name()
 		if !isStaleTempThumbFileName(name) {
 			continue
+		}
+		if _, ok := thumbTxnLiveName(name, thumbPendingPrefix); ok {
+			// Durable transaction state: only recovery may resolve it.
+			continue
+		}
+		if _, ok := thumbTxnLiveName(name, thumbRejectedPrefix); ok {
+			continue
+		}
+		isBackup := false
+		if live, ok := thumbTxnLiveName(name, thumbBackupPrefix); ok {
+			isBackup = true
+			var retained bool
+			if len(protected) > 0 {
+				_, retained = protected[0][name]
+			}
+			if retained || !thumbBackupObsolete(cacheDir, live) {
+				continue
+			}
 		}
 		fi, infoErr := e.Info()
 		if infoErr != nil || !fi.Mode().IsRegular() {
@@ -1752,13 +2882,78 @@ func sweepStaleTempFilesOlderThan(cacheDir string, maxAge time.Duration) {
 		if !fi.ModTime().Before(cutoff) {
 			continue
 		}
-		_ = os.Remove(filepath.Join(cacheDir, name))
+		if isBackup {
+			// Only reclaim an obsolete backup when the directory actually
+			// supports a durability barrier and the sync succeeds; on
+			// platforms without directory sync (e.g. Windows) backups retained
+			// by an earlier manager must survive restart.
+			if !dirSynced {
+				dirSynced = true
+				durable, syncErr := syncDirectoryFn(cacheDir)
+				dirDurable = syncErr == nil && durable
+			}
+			if !dirDurable {
+				continue
+			}
+		}
+		if err := os.Remove(filepath.Join(cacheDir, name)); err == nil && isBackup {
+			removedBackups = append(removedBackups, name)
+		}
+	}
+	if len(removedBackups) > 0 {
+		// Sync the directory after unlinking aged backups so subsequent
+		// ClearCache or quota eviction cannot remove a live file before its
+		// backup removal is durable. Return any unflushed backup names so the
+		// caller tracks them in diskUnflushedBackupUnlinks.
+		if postDurable, postErr := syncDirectoryFn(cacheDir); postErr == nil && postDurable {
+			return nil
+		}
+	}
+	return removedBackups
+}
+
+// thumbBackupObsolete reports whether a backup can be reclaimed: its live name
+// holds a nonempty regular file and no transaction marker refers to the pair.
+func thumbBackupObsolete(cacheDir, live string) bool {
+	path := filepath.Join(cacheDir, live)
+	info, err := os.Lstat(path)
+	return err == nil && info.Mode().IsRegular() && info.Size() > 0 && !thumbMarkersMayExist(path)
+}
+
+func thumbMarkersMayExist(live string) bool {
+	return thumbPathExists(thumbPendingName(live)) || thumbPathExists(thumbRejectedName(live))
+}
+
+// recordDiskThumbEntryLocked updates the quota index (diskEntries, diskOrder,
+// diskBytes) for path from the current regular file on disk without running
+// eviction. Caller must hold diskMu (write).
+func (m *Manager) recordDiskThumbEntryLocked(path string) {
+	name := filepath.Base(path)
+	if m.diskEntries == nil {
+		m.diskEntries = make(map[string]*diskThumbEntry)
+	}
+	if previous := m.diskEntries[name]; previous != nil {
+		heap.Remove(&m.diskOrder, previous.index)
+		m.diskBytes -= previous.size
+		if m.diskBytes < 0 {
+			m.diskBytes = 0
+		}
+	}
+	info, err := os.Lstat(path)
+	if err == nil && info.Mode().IsRegular() {
+		m.diskEntries[name] = &diskThumbEntry{name: name, size: info.Size(), modTime: info.ModTime()}
+		heap.Push(&m.diskOrder, m.diskEntries[name])
+		m.diskBytes += info.Size()
+	} else {
+		delete(m.diskEntries, name)
 	}
 }
 
 // noteDiskCommitLocked updates quota accounting after a thumbnail rename.
-// Caller must hold diskMu.
-func (m *Manager) noteDiskCommitLocked(path string, maxFiles int, maxBytes int64) {
+// protect marks path as the just-committed thumbnail eviction must not touch;
+// a rejected publication passes false so reclaiming its bytes may remove it
+// instead of a valid thumbnail. Caller must hold diskMu.
+func (m *Manager) noteDiskCommitLocked(path string, protect bool, maxFiles int, maxBytes int64) {
 	name := filepath.Base(path)
 	needsSnapshot := m.diskEntries == nil
 	if m.diskEntries == nil {
@@ -1788,7 +2983,12 @@ func (m *Manager) noteDiskCommitLocked(path string, maxFiles int, maxBytes int64
 		m.diskSinceReconcile = 0
 		m.installDiskIndexLocked(false)
 	}
-	m.evictDiskCacheLocked(name, maxFiles, maxBytes)
+	keepBase := ""
+	if protect {
+		keepBase = name
+	}
+	m.evictDiskCacheLocked(keepBase, maxFiles, maxBytes)
+	m.noteSharedDiskMutationLocked()
 }
 
 // addDiskKeyLocked records a newly committed thumbnail basename in the
@@ -1803,18 +3003,64 @@ func (m *Manager) addDiskKeyLocked(name string) {
 	m.diskKeys[name] = struct{}{}
 }
 
-// evictDiskCacheLocked removes the oldest indexed thumbnails until the
-// cache meets both ceilings, protecting the just-committed thumbnail.
-func (m *Manager) evictDiskCacheLocked(keepBase string, maxFiles int, maxBytes int64) {
+func resolveDiskQuota(maxFiles int, maxBytes int64) (int, int64) {
 	if maxFiles <= 0 {
 		maxFiles = maxDiskCacheFiles
 	}
 	if maxBytes <= 0 {
 		maxBytes = maxDiskCacheBytes
 	}
+	return maxFiles, maxBytes
+}
+
+// prepareDiskQuotaForCommitLocked ensures the disk cache can stay within the
+// configured file-count and byte ceilings once candName (size incomingBytes)
+// is published. Entries that cannot be safely evicted (for example because
+// they carry a retained backup without a working directory sync barrier) still
+// count against the quota; when eviction cannot free enough room, the caller
+// fails closed into memory-only mode instead of exceeding the quota.
+// Caller must hold diskMu (write).
+func (m *Manager) prepareDiskQuotaForCommitLocked(candName string, incomingBytes int64, maxFiles int, maxBytes int64) bool {
+	maxFiles, maxBytes = resolveDiskQuota(maxFiles, maxBytes)
+	if incomingBytes > maxBytes {
+		return false
+	}
+	if m.diskEntries == nil {
+		if !m.installDiskIndexLocked(false) {
+			return false
+		}
+	}
+	budget := func() (int, int64) {
+		targetFiles := maxFiles - 1
+		targetBytes := maxBytes - incomingBytes
+		if existing := m.diskEntries[candName]; existing != nil {
+			targetFiles = maxFiles
+			targetBytes = maxBytes - incomingBytes + existing.size
+		}
+		return targetFiles, targetBytes
+	}
+	targetFiles, targetBytes := budget()
+	m.evictDiskCacheToCeilingLocked(candName, targetFiles, targetBytes)
+	// Recompute the budget from actual remaining entries so admission can never
+	// over-credit a destination entry that eviction removed.
+	targetFiles, targetBytes = budget()
+	return len(m.diskEntries) <= targetFiles && m.diskBytes <= targetBytes
+}
+
+// evictDiskCacheLocked removes the oldest indexed thumbnails until the
+// cache meets both ceilings, protecting the just-committed thumbnail. Rejected
+// thumbnails are retried first: their bytes are not a valid cache entry, so
+// removing one is always preferable to evicting a good thumbnail.
+func (m *Manager) evictDiskCacheLocked(keepBase string, maxFiles int, maxBytes int64) {
+	maxFiles, maxBytes = resolveDiskQuota(maxFiles, maxBytes)
+	m.evictDiskCacheToCeilingLocked(keepBase, maxFiles, maxBytes)
+}
+
+func (m *Manager) evictDiskCacheToCeilingLocked(keepBase string, maxFiles int, maxBytes int64) {
 	if len(m.diskEntries) <= maxFiles && m.diskBytes <= maxBytes {
 		return
 	}
+	m.retryRejectedDiskThumbsLocked(keepBase)
 
 	var skipped []*diskThumbEntry
 	for len(m.diskOrder) > 0 && (len(m.diskEntries) > maxFiles || m.diskBytes > maxBytes) {
@@ -1825,17 +3071,72 @@ func (m *Manager) evictDiskCacheLocked(keepBase string, maxFiles int, maxBytes i
 			continue
 		}
 		path := filepath.Join(m.cacheDir, name)
-		// An external process may have replaced this entry since the scan.
-		// Check only eviction candidates and leave non-regular files alone.
 		info, err := os.Lstat(path)
 		if err == nil && info.Mode().IsRegular() {
-			err = os.Remove(path)
+			backupPath := thumbBackupName(path)
+			backupBase := filepath.Base(backupPath)
+			_, retained := m.diskRetainedBackups[backupBase]
+			if retained || thumbMarkersMayExist(path) {
+				skipped = append(skipped, entry)
+				continue
+			}
+			_, dirtyUnlink := m.diskUnflushedBackupUnlinks[backupBase]
+			backupInfo, backupErr := os.Lstat(backupPath)
+			if !os.IsNotExist(backupErr) {
+				if backupErr != nil || !backupInfo.Mode().IsRegular() || info.Size() == 0 {
+					skipped = append(skipped, entry)
+					continue
+				}
+				// Confirm directory durability before removing the backup so a
+				// platform without directory sync (or an I/O failure) never
+				// discards a backup retained for crash recovery.
+				durable, syncErr := m.syncThumbDir("sync-evict-backup-check", m.cacheDir)
+				if syncErr != nil || !durable {
+					if syncErr == nil && !durable {
+						m.retainThumbBackup(backupPath)
+					}
+					skipped = append(skipped, entry)
+					continue
+				}
+				rmErr := m.removeDiskFile("evict-backup", backupPath)
+				if rmErr != nil && !os.IsNotExist(rmErr) {
+					skipped = append(skipped, entry)
+					continue
+				}
+				if rmErr == nil {
+					m.markBackupUnlinkDirtyLocked(backupBase)
+					dirtyUnlink = true
+				}
+			}
+			if dirtyUnlink {
+				// Backup removal must be durable before removing the live file,
+				// otherwise a crash could leave the backup intact and the live
+				// file absent so startup resurrects the evicted thumbnail.
+				durable, syncErr := m.syncThumbDir("sync-evict-backup", m.cacheDir)
+				if syncErr != nil || !durable {
+					skipped = append(skipped, entry)
+					continue
+				}
+				m.clearBackupUnlinkDirtyLocked()
+				delete(m.diskRetainedBackups, backupBase)
+			}
+			err = m.removeDiskFile("evict-live", path)
+			if err == nil {
+				_, _ = m.syncThumbDir("sync-evict-live", m.cacheDir)
+			}
 		}
 		if err == nil || os.IsNotExist(err) {
 			m.diskBytes -= m.diskEntries[name].size
+			if m.diskBytes < 0 {
+				m.diskBytes = 0
+			}
 			delete(m.diskEntries, name)
+			markers := thumbMarkersMayExist(path)
 			m.mu.Lock()
 			delete(m.diskKeys, name)
+			if !markers {
+				m.clearDiskRejectedLocked(name)
+			}
 			m.bumpThumbVerLocked(name)
 			m.mu.Unlock()
 		} else {
@@ -1847,32 +3148,106 @@ func (m *Manager) evictDiskCacheLocked(keepBase string, maxFiles int, maxBytes i
 	}
 }
 
-func (m *Manager) storeMemThumb(key string, img image.Image, path string) {
-	m.diskMu.Lock()
-	defer m.diskMu.Unlock()
-	var committedPath string
-	var maxFiles int
-	var maxBytes int64
-	if path != "" && m.cacheDir != "" && strings.HasPrefix(filepath.Base(path), ".tmp-") {
-		dest := m.diskPath(key)
-		if err := fileops.Replace(path, dest); err == nil {
-			committedPath = dest
-		} else {
-			_ = winproc.RetrySharingViolation(func() error { return os.Remove(path) })
+// retryRejectedDiskThumbsLocked tries to remove every tombstoned thumbnail
+// before quota eviction is allowed to touch a valid entry. A rejected file that
+// is now removable retires its tombstone and its quota slice; one that still
+// cannot be removed is left alone for the normal eviction pass. Caller must
+// hold diskMu.
+func (m *Manager) retryRejectedDiskThumbsLocked(keepBase string) {
+	m.mu.Lock()
+	names := make([]string, 0, len(m.diskRejected))
+	stamps := make(map[string]thumbFileStamp, len(m.diskRejected))
+	for name := range m.diskRejected {
+		names = append(names, name)
+		if stamp, ok := m.diskRejectedIdent[name]; ok {
+			stamps[name] = stamp
 		}
 	}
-	m.mu.Lock()
-	if committedPath != "" {
-		maxFiles = m.maxDiskFiles
-		maxBytes = m.maxDiskBytes
-		m.addDiskKeyLocked(filepath.Base(committedPath))
+	m.mu.Unlock()
+	if len(names) == 0 {
+		return
 	}
+	slices.Sort(names)
+	for _, name := range names {
+		if name == keepBase {
+			continue
+		}
+		path := filepath.Join(m.cacheDir, name)
+		backupPath := thumbBackupName(path)
+		backupBase := filepath.Base(backupPath)
+		info, err := os.Lstat(path)
+		if err == nil {
+			if !info.Mode().IsRegular() {
+				// Something other than the rejected file occupies the name; it
+				// cannot be served as a thumbnail, but the mark is only retired
+				// once the rejected file itself is verified gone.
+				continue
+			}
+			if stamp, ok := stamps[name]; ok && stamp.provesReplacement(path, info) {
+				// Another manager recovered the key and committed a fresh frame
+				// over the file this tombstone was created for. The mark is
+				// stale: clear it and refresh the quota entry from the
+				// replacement so eviction orders the valid files correctly.
+				m.mu.Lock()
+				m.clearDiskRejectedLocked(name)
+				m.mu.Unlock()
+				m.recordDiskThumbEntryLocked(path)
+				continue
+			}
+			if _, dirtyUnlink := m.diskUnflushedBackupUnlinks[backupBase]; dirtyUnlink {
+				// Backup removal must be durable before removing the live file,
+				// otherwise a crash could leave the backup intact and the live
+				// file absent so startup resurrects the old backup.
+				durable, syncErr := m.syncThumbDir("sync-evict-backup", m.cacheDir)
+				if syncErr != nil || !durable {
+					continue
+				}
+				m.clearBackupUnlinkDirtyLocked()
+				delete(m.diskRetainedBackups, backupBase)
+			}
+			err = m.removeDiskFile("remove-rejected", path)
+		}
+		if err != nil && !os.IsNotExist(err) {
+			continue
+		}
+		retired := false
+		if !thumbPathExists(backupPath) {
+			// No backup remains to restore; retire stale markers only after
+			// the live-removal barrier is durably synced.
+			retired = m.finishThumbRemoval(path, thumbPendingName(path))
+		} else {
+			syncDirBestEffort(m.cacheDir)
+		}
+		if entry := m.diskEntries[name]; entry != nil {
+			heap.Remove(&m.diskOrder, entry.index)
+			m.diskBytes -= entry.size
+			if m.diskBytes < 0 {
+				m.diskBytes = 0
+			}
+			delete(m.diskEntries, name)
+		}
+		m.mu.Lock()
+		delete(m.diskKeys, name)
+		if retired {
+			m.clearDiskRejectedLocked(name)
+		}
+		m.bumpThumbVerLocked(name)
+		m.mu.Unlock()
+	}
+}
+
+func (m *Manager) storeMemThumb(key string, img image.Image, path string) {
+	if path != "" && strings.HasPrefix(filepath.Base(path), ".tmp-") {
+		m.mu.Lock()
+		gen := m.gen
+		m.mu.Unlock()
+		m.commitDiskThumbIfGen(key, img, path, 0, 0, gen)
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.bumpThumbVerLocked(thumbDiskName(key))
 	m.storeMemThumbLocked(key, img, time.Now(), false)
-	m.mu.Unlock()
-	if committedPath != "" {
-		m.noteDiskCommitLocked(committedPath, maxFiles, maxBytes)
-	}
 }
 
 // thumbDiskSnapshot captures the generation, per-key version, and version-map
@@ -1880,13 +3255,43 @@ func (m *Manager) storeMemThumb(key string, img image.Image, path string) {
 // bumps the version, a cache clear bumps the generation, and a version-map
 // reset bumps the epoch. Any of these changes invalidates the load.
 type thumbDiskSnapshot struct {
-	gen    uint64
-	keyVer uint64
-	epoch  uint64
+	gen           uint64
+	keyVer        uint64
+	epoch         uint64
+	recoveryEpoch uint64
 }
 
 func (m *Manager) diskSnapshotLocked(name string) thumbDiskSnapshot {
-	return thumbDiskSnapshot{gen: m.gen, keyVer: m.thumbVer[name], epoch: m.thumbVerEpoch}
+	return thumbDiskSnapshot{gen: m.gen, keyVer: m.thumbVer[name], epoch: m.thumbVerEpoch, recoveryEpoch: m.thumbRecoveryEpoch}
+}
+
+// thumbInvalidSnapshot captures explicit invalidation state for one channel
+// key: global generation bumps (CancelAll/ClearCache/HandleMemoryPressure/
+// Configure(0)) and per-key InvalidateThumbnails calls. Unlike
+// thumbDiskSnapshot, startup recovery and quota eviction do not advance it.
+type thumbInvalidSnapshot struct {
+	gen   uint64
+	ver   uint64
+	epoch uint64
+}
+
+func (m *Manager) thumbInvalidSnapshotLocked(key string) thumbInvalidSnapshot {
+	return thumbInvalidSnapshot{
+		gen:   m.gen,
+		ver:   m.thumbInvalidVer[key],
+		epoch: m.thumbInvalidEpoch,
+	}
+}
+
+func (m *Manager) bumpThumbInvalidVerLocked(key string) {
+	if m.thumbInvalidVer == nil {
+		m.thumbInvalidVer = make(map[string]uint64)
+	}
+	if _, exists := m.thumbInvalidVer[key]; !exists && len(m.thumbInvalidVer) >= maxThumbVersionEntries {
+		clear(m.thumbInvalidVer)
+		m.thumbInvalidEpoch++
+	}
+	m.thumbInvalidVer[key]++
 }
 
 // storeResolutionLocked records a resolution label while bounding the map by
@@ -2052,15 +3457,28 @@ func (m *Manager) ensureLatencySemLocked() chan struct{} {
 	return m.latencySem
 }
 
-// finishDiskThumbLoad publishes a decoded thumbnail or, for a failed warmup
-// (nil img), removes its index entry. Either operation requires the same disk
-// version the reader observed.
+// finishDiskThumbLoad publishes a decoded thumbnail read without the cache
+// locks. It runs the test hook before acquiring diskMu so the hook can call
+// back into the manager, then delegates to finishDiskThumbLoadLocked.
 func (m *Manager) finishDiskThumbLoad(key string, img image.Image, path string, captured time.Time, snap thumbDiskSnapshot) (image.Image, bool) {
 	if img != nil && m.testBeforeDiskCommit != nil {
 		m.testBeforeDiskCommit()
 	}
 	m.diskMu.RLock()
 	defer m.diskMu.RUnlock()
+	return m.finishDiskThumbLoadLocked(key, img, path, captured, snap)
+}
+
+// finishDiskThumbLoadLocked publishes a decoded thumbnail or, for a failed
+// warmup (nil img), removes its index entry. Either operation requires the same
+// disk version the reader observed. Caller must hold diskMu (read); GetThumbnail
+// and loadDiskThumbForWarmup already hold the shared cache lock, so a version
+// change after the read can only come from a local invalidation, which the
+// snapshot check below rejects.
+func (m *Manager) finishDiskThumbLoadLocked(key string, img image.Image, path string, captured time.Time, snap thumbDiskSnapshot) (image.Image, bool) {
+	if m.cacheDir != "" && !m.recoveryOK.Load() {
+		return nil, false
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.diskSnapshotLocked(thumbDiskName(key)) != snap {
@@ -2092,47 +3510,943 @@ func (m *Manager) commitDiskThumbIfGen(key string, img image.Image, tempPath str
 	return m.commitDiskThumbMetaIfGen(key, img, tempPath, StreamMeta{Width: width, Height: height}, expectedGen, nil)
 }
 
+// mergeCancellation returns a context cancelled as soon as any parent is, plus
+// a stop function that releases the parent registrations. It lets one lock wait
+// honour both the capture's request context and the manager's run context, so
+// neither a CancelAll nor an abandoned request strands a finished publisher
+// behind a held shared lock.
+func mergeCancellation(parents ...context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	stops := make([]func() bool, 0, len(parents))
+	stopped := false
+	stop := func() {
+		if stopped {
+			return
+		}
+		stopped = true
+		for _, stopParent := range stops {
+			stopParent()
+		}
+		cancel()
+	}
+	for _, parent := range parents {
+		if parent == nil {
+			continue
+		}
+		if parent.Err() != nil {
+			stop()
+			break
+		}
+		stops = append(stops, context.AfterFunc(parent, cancel))
+	}
+	return ctx, stop
+}
+
 // commitDiskThumbMetaIfGen atomically publishes a captured frame and its
 // dimensions/FPS metadata when the capture generation is still current.
 func (m *Manager) commitDiskThumbMetaIfGen(key string, img image.Image, tempPath string, meta StreamMeta, expectedGen uint64, job *thumbJob) (string, bool) {
 	m.diskMu.Lock()
 	defer m.diskMu.Unlock()
-	var finalPath string
-	var maxFiles int
-	var maxBytes int64
-	committed := false
-	commit := func(persist bool) error {
+
+	superseded := func() bool {
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		if m.gen != expectedGen || (job != nil && m.jobSupersededLocked(job)) {
-			return nil
+		return m.gen != expectedGen || (job != nil && m.jobSupersededLocked(job))
+	}
+
+	// Lock before recovery or publication. If locking or recovery fails, the
+	// captured image can still be committed to memory. Acquisition honours both
+	// the capture's request context and the manager's run context so CancelAll
+	// or an abandoned request releases a finished worker that is waiting behind
+	// another publisher instead of stranding it (and its staging file) until
+	// that publisher finishes.
+	canDisk := false
+	if tempPath != "" && m.cacheDir != "" && filepath.Dir(tempPath) == filepath.Clean(m.cacheDir) {
+		m.mu.Lock()
+		parents := make([]context.Context, 0, 2)
+		if job != nil && job.mgrCtx != nil {
+			parents = append(parents, job.mgrCtx)
+		} else if m.runCtx != nil {
+			parents = append(parents, m.runCtx)
 		}
-		if persist && tempPath != "" && m.cacheDir != "" {
-			dest := m.diskPath(key)
-			if err := os.Rename(tempPath, dest); err != nil {
-				return err
+		if job != nil && job.parentCtx != nil {
+			parents = append(parents, job.parentCtx)
+		}
+		m.mu.Unlock()
+		lockCtx, stopLockCtx := mergeCancellation(parents...)
+		defer stopLockCtx()
+		if unlockCache, err := lockThumbCacheContext(lockCtx, m.cacheDir); err == nil {
+			defer unlockCache()
+			canDisk = m.ensureStartupRecoveryLocked()
+			if canDisk {
+				// Another manager may have committed into this directory since
+				// this manager last looked; reconcile quota accounting and
+				// negative-lookup state before admitting the new frame. When the
+				// reconciliation scan fails, the committed files are unknown:
+				// publishing anyway could exceed the quota, so fall back to a
+				// memory-only commit instead.
+				if _, reconciled := m.reconcileSharedDiskStateLocked(); !reconciled {
+					canDisk = false
+				}
 			}
-			finalPath = dest
-			m.addDiskKeyLocked(filepath.Base(dest))
-			maxFiles, maxBytes = m.maxDiskFiles, m.maxDiskBytes
 		}
-		m.bumpThumbVerLocked(thumbDiskName(key))
-		m.storeMemThumbLocked(key, img, time.Now(), false)
-		m.storeStreamMetaLocked(key, meta)
-		committed = true
-		return nil
 	}
-	// A viewer or indexer can hold the old file briefly. Release the UI lock
-	// between attempts and check the capture generation again on each retry.
-	if err := winproc.RetrySharingViolation(func() error { return commit(true) }); err != nil {
-		_ = commit(false)
+
+	var dest, backup, pending string
+	var persisted bool
+	var publishSyncErr error
+	if canDisk && !superseded() {
+		if incomingBytes, err := m.syncStagedThumb(tempPath); err == nil {
+			m.mu.Lock()
+			maxFiles, maxBytes := m.maxDiskFiles, m.maxDiskBytes
+			m.mu.Unlock()
+			_, resolvedMaxBytes := resolveDiskQuota(maxFiles, maxBytes)
+			candidate := m.diskPath(key)
+			if incomingBytes <= resolvedMaxBytes &&
+				m.resolveExistingThumbTxnLocked(candidate, maxFiles, maxBytes) &&
+				m.prepareDiskQuotaForCommitLocked(filepath.Base(candidate), incomingBytes, maxFiles, maxBytes) {
+				supported, err := m.syncThumbDir("sync-before-checkpoint", m.cacheDir)
+				if err == nil && !supported {
+					defer fileops.Remove(tempPath)
+					return m.commitAtomicThumb(key, img, tempPath, candidate, meta, expectedGen, job)
+				}
+				var backedUp bool
+				if err == nil {
+					backup, backedUp = m.backupLiveThumb(candidate)
+				}
+				if backedUp {
+					dest, pending = candidate, thumbPendingName(candidate)
+					checkpointDurable, err := m.writeTxnMarker("checkpoint", pending)
+					if err != nil || !checkpointDurable {
+						if err == nil {
+							_ = m.removeTxnMarker("checkpoint-cleanup", pending)
+						}
+						// Keep the backup if the checkpoint or its cleanup failed.
+						m.retainThumbBackup(backup)
+						var restoreSyncErr error
+						if backup != "" && m.restoreThumbBackupCopy(dest, backup) {
+							_, restoreSyncErr = m.syncThumbDir("sync-restore", m.cacheDir)
+						}
+						if restoreSyncErr != nil || thumbPathExists(pending) {
+							m.tombstoneDiskThumb(dest)
+						} else if !thumbRegularFile(dest) {
+							m.dropDiskThumb(dest)
+						}
+						dest, backup, pending = "", "", ""
+					}
+				}
+				if dest != "" {
+					if err := m.publishDiskFile("publish", tempPath, dest); err == nil {
+						persisted = true
+						tempPath = ""
+						_, publishSyncErr = m.syncThumbDir("sync-publish", m.cacheDir)
+						if hook := m.testAfterThumbPublish; hook != nil {
+							hook()
+						}
+					}
+				}
+			}
+		}
 	}
-	if finalPath != "" {
-		m.noteDiskCommitLocked(finalPath, maxFiles, maxBytes)
-	} else if tempPath != "" {
+
+	m.mu.Lock()
+	if m.gen != expectedGen || (job != nil && m.jobSupersededLocked(job)) {
+		m.mu.Unlock()
+		// The capture lost its generation while the file was being published,
+		// so the destination may now hold a thumbnail this commit must not
+		// surface. Put the previous file back (or move the superseded frame off
+		// the live path) and reconcile the disk index/quota before returning.
+		if publishSyncErr != nil {
+			m.retainThumbBackup(backup)
+			m.tombstoneDiskThumb(dest)
+		} else {
+			m.rejectDiskPublish(dest, backup, pending, persisted, true)
+		}
+		if !persisted && tempPath != "" {
+			_ = winproc.RetrySharingViolation(func() error { return os.Remove(tempPath) })
+		}
+		return "", false
+	}
+	maxFiles, maxBytes := m.maxDiskFiles, m.maxDiskBytes
+	m.bumpThumbVerLocked(thumbDiskName(key))
+	m.storeMemThumbLocked(key, img, time.Now(), false)
+	m.storeStreamMetaLocked(key, meta)
+	m.mu.Unlock()
+
+	var finalPath string
+	switch {
+	case persisted:
+		var retired, durable, markerDurable bool
+		if publishSyncErr == nil {
+			retired, durable, markerDurable = m.finishThumbTxn(dest, pending)
+		} else {
+			markerDurable = thumbMarkersMayExist(dest)
+		}
+		m.cleanupThumbBackup(backup, retired && durable)
+		if retired {
+			finalPath = dest
+			m.mu.Lock()
+			m.addDiskKeyLocked(filepath.Base(dest))
+			m.clearDiskRejectedLocked(filepath.Base(dest))
+			m.bumpThumbVerLocked(filepath.Base(dest))
+			m.mu.Unlock()
+			m.noteDiskCommitLocked(finalPath, true, maxFiles, maxBytes)
+		} else if !markerDurable || !thumbMarkersMayExist(dest) {
+			// Neither the original pending marker nor a durably synced
+			// recheckpoint is guaranteed to survive a crash; roll back the
+			// unverified live frame immediately so a restart can never serve a
+			// frame that returned memory-only success.
+			m.rejectDiskPublish(dest, backup, pending, true, markerDurable)
+		} else {
+			m.tombstoneDiskThumb(dest)
+		}
+	case tempPath != "":
+		if dest != "" {
+			m.rejectDiskPublish(dest, backup, pending, false, true)
+		}
 		_ = winproc.RetrySharingViolation(func() error { return os.Remove(tempPath) })
 	}
-	return finalPath, committed
+	return finalPath, true
+}
+
+// commitAtomicThumb accepts the generation before replacing the live name.
+// Without a directory barrier a checkpoint cannot protect a speculative write.
+func (m *Manager) commitAtomicThumb(key string, img image.Image, stage, dest string, meta StreamMeta, gen uint64, job *thumbJob) (string, bool) {
+	m.mu.Lock()
+	if m.gen != gen || (job != nil && m.jobSupersededLocked(job)) {
+		m.mu.Unlock()
+		return "", false
+	}
+	maxFiles, maxBytes := m.maxDiskFiles, m.maxDiskBytes
+	name := filepath.Base(dest)
+	m.bumpThumbVerLocked(name)
+	m.storeMemThumbLocked(key, img, time.Now(), false)
+	m.storeStreamMetaLocked(key, meta)
+	m.mu.Unlock()
+
+	if err := m.publishDiskFile("publish", stage, dest); err != nil {
+		return "", true
+	}
+	if hook := m.testAfterThumbPublish; hook != nil {
+		hook()
+	}
+	m.mu.Lock()
+	m.addDiskKeyLocked(name)
+	m.clearDiskRejectedLocked(name)
+	m.bumpThumbVerLocked(name)
+	m.mu.Unlock()
+	m.noteDiskCommitLocked(dest, true, maxFiles, maxBytes)
+	return dest, true
+}
+
+// backupLiveThumb protects the previous live frame before creating a checkpoint.
+func (m *Manager) backupLiveThumb(dest string) (string, bool) {
+	backup := thumbBackupName(dest)
+	info, err := os.Lstat(dest)
+	switch {
+	case os.IsNotExist(err):
+		if thumbRegularFile(backup) {
+			return backup, true
+		}
+		return "", !thumbPathExists(backup)
+	case err != nil || !info.Mode().IsRegular():
+		return "", false
+	case thumbPathExists(backup) && !thumbRegularFile(backup):
+		return "", false
+	case info.Size() == 0 && thumbRegularFile(backup):
+		return backup, true
+	}
+	if err := m.publishDiskFile("backup", dest, backup); err != nil {
+		return "", false
+	}
+	return backup, true
+}
+
+// resolveExistingThumbTxnLocked resolves any incomplete or tombstoned
+// transaction for dest before a new publication may back up dest or replace it.
+// It returns true only when dest is verified clean (no unresolved tombstone or
+// transaction marker remains) and safe for a new commit to proceed.
+// Caller must hold diskMu (write).
+func (m *Manager) resolveExistingThumbTxnLocked(dest string, maxFiles int, maxBytes int64) bool {
+	if dest == "" {
+		return false
+	}
+	name := filepath.Base(dest)
+	pendingPath := thumbPendingName(dest)
+	rejectedPath := thumbRejectedName(dest)
+	backupPath := thumbBackupName(dest)
+
+	m.mu.Lock()
+	_, inMemRejected := m.diskRejected[name]
+	m.mu.Unlock()
+
+	pendingExists := thumbPathExists(pendingPath)
+	rejectedExists := thumbPathExists(rejectedPath)
+	backupExists := thumbPathExists(backupPath)
+
+	// Refuse to touch non-regular markers or a non-regular live path.
+	if (pendingExists && !thumbRegularFile(pendingPath)) || (rejectedExists && !thumbRegularFile(rejectedPath)) {
+		return false
+	}
+	if info, err := os.Lstat(dest); err == nil && !info.Mode().IsRegular() {
+		return false
+	}
+	if !inMemRejected && !pendingExists && !rejectedExists {
+		// No active transaction; if a plain backup sits next to an absent live
+		// path, restore it first so a subsequent publish does not lose it,
+		// provided restoring it fits within the live-file quota.
+		if backupExists && !thumbPathExists(dest) {
+			backupInfo, err := os.Lstat(backupPath)
+			if err != nil || !backupInfo.Mode().IsRegular() {
+				return false
+			}
+			if !m.prepareDiskQuotaForCommitLocked(name, backupInfo.Size(), maxFiles, maxBytes) {
+				return false
+			}
+			restored, stuck := m.restoreThumbBackupNoClobber(dest, backupPath)
+			if restored {
+				m.recordDiskThumbEntryLocked(dest)
+			}
+			if stuck {
+				m.tombstoneDiskThumb(dest)
+			}
+			if !restored || stuck {
+				return false
+			}
+			m.mu.Lock()
+			m.addDiskKeyLocked(name)
+			m.bumpThumbVerLocked(name)
+			m.mu.Unlock()
+		}
+		return true
+	}
+
+	if pendingExists && !rejectedExists {
+		if owned, matched := m.checkRestoreOwnerPending(dest, pendingPath); owned && !matched && thumbPathExists(dest) {
+			retired, _, _ := m.finishThumbTxn(dest, pendingPath)
+			if !retired {
+				return false
+			}
+			m.recordDiskThumbEntryLocked(dest)
+			m.mu.Lock()
+			m.clearDiskRejectedLocked(name)
+			m.addDiskKeyLocked(name)
+			m.bumpThumbVerLocked(name)
+			m.mu.Unlock()
+			return true
+		}
+	}
+
+	if backupExists && thumbRegularFile(backupPath) {
+		backupInfo, err := os.Lstat(backupPath)
+		if err != nil || !backupInfo.Mode().IsRegular() {
+			return false
+		}
+		if !m.prepareDiskQuotaForCommitLocked(name, backupInfo.Size(), maxFiles, maxBytes) {
+			return false
+		}
+		if restored, retired := m.restoreThumbBackupPreserve(dest, backupPath, pendingPath); restored {
+			m.recordDiskThumbEntryLocked(dest)
+			if !retired {
+				return false
+			}
+			m.mu.Lock()
+			m.clearDiskRejectedLocked(name)
+			m.addDiskKeyLocked(name)
+			m.bumpThumbVerLocked(name)
+			m.mu.Unlock()
+			return true
+		}
+	}
+	if m.removeThumbLivePath(dest, thumbQuarantineName(dest)) {
+		if !m.finishThumbRemoval(dest, pendingPath) {
+			return false
+		}
+		m.mu.Lock()
+		m.clearDiskRejectedLocked(name)
+		m.forgetDiskThumbLocked(name)
+		m.mu.Unlock()
+		return true
+	}
+	return false
+}
+
+// restoreThumbBackupPreserve copies backup into a synced temporary file and
+// replaces dest while keeping backup intact until every transaction marker is
+// retired. If the process crashes or marker removal fails between the restore
+// and marker retirement, backup survives alongside the marker so the next
+// startup restores the good thumbnail again instead of deleting it.
+// Caller must hold diskMu (write).
+func (m *Manager) restoreThumbBackupPreserve(dest, backup, pending string) (restored, retired bool) {
+	if !m.restoreThumbBackupCopy(dest, backup) {
+		return false, false
+	}
+	durable, err := m.syncThumbDir("sync-restore", filepath.Dir(dest))
+	if err != nil {
+		m.retainThumbBackup(backup)
+		return true, false
+	}
+	// The staged restore has replaced the live file. Where directory sync
+	// is unavailable, retire the markers and retain the recovery copy.
+	retired, unmarkDurable, _ := m.finishThumbTxn(dest, pending)
+	m.cleanupThumbBackup(backup, retired && durable && unmarkDurable)
+	return true, retired
+}
+
+func (m *Manager) restoreThumbBackupCopy(dest, backup string) bool {
+	if dest == "" || !thumbRegularFile(backup) {
+		return false
+	}
+	if info, err := os.Lstat(dest); !os.IsNotExist(err) && (err != nil || !info.Mode().IsRegular()) {
+		return false
+	}
+	dir := filepath.Dir(dest)
+	stage, err := stageThumbBackupCopy(dir, backup)
+	if err != nil {
+		return false
+	}
+	if err := m.publishDiskFile("restore", stage, dest); err != nil {
+		_ = fileops.Remove(stage)
+		return false
+	}
+	return true
+}
+
+func syncDirBestEffort(dir string) {
+	if dir != "" {
+		_, _ = syncDirectoryFn(dir)
+	}
+}
+
+func (m *Manager) syncThumbDir(op, dir string) (bool, error) {
+	if hook := m.testDiskPublishOp; hook != nil {
+		if err := hook(op, dir, ""); err != nil {
+			return false, err
+		}
+	}
+	return syncDirectoryFn(dir)
+}
+
+func (m *Manager) syncStagedThumb(path string) (int64, error) {
+	f, err := openPreviewFileForSync(path)
+	if err != nil {
+		return 0, err
+	}
+	var size int64
+	info, err := f.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = errFileNotRegular
+	} else if err == nil {
+		size = info.Size()
+	}
+	if err == nil {
+		err = m.syncThumbFile("sync-staged", f)
+	}
+	return size, errors.Join(err, f.Close())
+}
+
+func (m *Manager) syncThumbFile(op string, f *os.File) error {
+	if hook := m.testDiskPublishOp; hook != nil {
+		if err := hook(op, f.Name(), ""); err != nil {
+			return err
+		}
+	}
+	return f.Sync()
+}
+
+func (m *Manager) retainThumbBackup(path string) {
+	if path == "" {
+		return
+	}
+	if m.diskRetainedBackups == nil {
+		m.diskRetainedBackups = make(map[string]struct{})
+	}
+	m.diskRetainedBackups[filepath.Base(path)] = struct{}{}
+}
+
+func (m *Manager) markBackupUnlinkDirtyLocked(name string) {
+	if name == "" {
+		return
+	}
+	if m.diskUnflushedBackupUnlinks == nil {
+		m.diskUnflushedBackupUnlinks = make(map[string]struct{})
+	}
+	m.diskUnflushedBackupUnlinks[name] = struct{}{}
+}
+
+func (m *Manager) clearBackupUnlinkDirtyLocked() {
+	for name := range m.diskUnflushedBackupUnlinks {
+		delete(m.diskRetainedBackups, name)
+	}
+	clear(m.diskUnflushedBackupUnlinks)
+}
+
+func (m *Manager) cleanupThumbBackup(path string, durable bool) {
+	if path == "" {
+		return
+	}
+	dir := filepath.Dir(path)
+	backupBase := filepath.Base(path)
+	live, managed := thumbTxnLiveName(backupBase, thumbBackupPrefix)
+	if !durable || !managed || !thumbBackupObsolete(dir, live) {
+		m.retainThumbBackup(path)
+		return
+	}
+	if err := m.removeDiskFile("cleanup", path); err == nil || os.IsNotExist(err) {
+		delete(m.diskRetainedBackups, backupBase)
+		if err == nil {
+			if syncDurable, syncErr := syncDirectoryFn(dir); syncErr != nil || !syncDurable {
+				m.markBackupUnlinkDirtyLocked(backupBase)
+			}
+		}
+	}
+}
+
+// thumbBackupPrefix marks the temporary name holding the previous live
+// thumbnail while a capture publishes over it. It uses the sweepable
+// .tmp-*.jpg shape so a crash mid-commit leaves a file the startup recovery or
+// stale-temp sweep reclaims, and the disk index never counts it as a thumbnail.
+const thumbBackupPrefix = ".tmp-bak-"
+
+// thumbPendingPrefix and thumbRejectedPrefix name the durable transaction
+// markers a disk commit writes before it renames the live thumbnail. A pending
+// marker means a publication may have reached the live path but the commit
+// never verified it; a rejected marker means the commit refused the frame and
+// could not move it off the live path. Startup recovery resolves both, so a
+// crash between the live rename and the final generation check can never leave
+// a rejected frame that a fresh manager serves.
+const (
+	thumbPendingPrefix  = ".tmp-pending-"
+	thumbRejectedPrefix = ".tmp-rej-"
+)
+
+// thumbQuarantinePrefix holds a superseded frame moved off its live path when
+// the previous thumbnail could not be restored.
+const thumbQuarantinePrefix = ".tmp-bad-"
+
+// thumbBackupName is the temporary name holding the previous live thumbnail
+// while a capture publishes over it.
+func thumbBackupName(dest string) string {
+	return filepath.Join(filepath.Dir(dest), thumbBackupPrefix+filepath.Base(dest))
+}
+
+// thumbPendingName is the durable marker written before a capture renames the
+// live thumbnail; its presence means the publication has not been verified.
+func thumbPendingName(dest string) string {
+	return filepath.Join(filepath.Dir(dest), thumbPendingPrefix+filepath.Base(dest))
+}
+
+// thumbRejectedName is the durable marker recording that the frame at dest was
+// rejected and could not be moved off the live path.
+func thumbRejectedName(dest string) string {
+	return filepath.Join(filepath.Dir(dest), thumbRejectedPrefix+filepath.Base(dest))
+}
+
+// thumbQuarantineName holds a superseded frame moved off its live path when the
+// previous thumbnail could not be restored. Like the backup it is swept later.
+func thumbQuarantineName(dest string) string {
+	return filepath.Join(filepath.Dir(dest), thumbQuarantinePrefix+filepath.Base(dest))
+}
+
+// thumbTxnLiveName matches a managed staging file name (a backup, a transaction
+// marker, or a quarantine) and returns the live thumbnail basename it refers
+// to. A name outside the managed shape is not staging this package created.
+func thumbTxnLiveName(name, prefix string) (string, bool) {
+	if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".jpg") {
+		return "", false
+	}
+	live := strings.TrimPrefix(name, prefix)
+	if !isManagedThumbFileName(live) {
+		return "", false
+	}
+	return live, true
+}
+
+// isThumbStagingTempFileName reports whether name is a managed staging file a
+// commit or a failed cleanup leaves behind: the previous thumbnail in its
+// backup name, a durable transaction marker, or a rejected-frame quarantine.
+func isThumbStagingTempFileName(name string) bool {
+	for _, prefix := range [...]string{thumbBackupPrefix, thumbPendingPrefix, thumbRejectedPrefix, thumbQuarantinePrefix} {
+		if _, ok := thumbTxnLiveName(name, prefix); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// publishDiskFile renames src to dst, routing through testDiskPublishOp when a
+// test injects a failure. Caller must hold diskMu.
+func (m *Manager) publishDiskFile(op, src, dst string) error {
+	if hook := m.testDiskPublishOp; hook != nil {
+		if err := hook(op, src, dst); err != nil {
+			return err
+		}
+	}
+	return fileops.Replace(src, dst)
+}
+
+// removeDiskFile deletes path, routing through testDiskPublishOp when a test
+// injects a failure. Caller must hold diskMu.
+func (m *Manager) removeDiskFile(op, path string) error {
+	if hook := m.testDiskPublishOp; hook != nil {
+		if err := hook(op, path, ""); err != nil {
+			return err
+		}
+	}
+	return fileops.Remove(path)
+}
+
+// writeTxnMarker persists a durable commit marker at path exclusively without
+// following symlinks. It syncs the file and reports whether the directory
+// also supports a successful sync. Caller must hold diskMu.
+func (m *Manager) writeTxnMarker(op, path string) (bool, error) {
+	if hook := m.testDiskPublishOp; hook != nil {
+		if err := hook(op, "", path); err != nil {
+			return false, err
+		}
+	}
+	if info, err := os.Lstat(path); err == nil {
+		if !info.Mode().IsRegular() {
+			return false, errFileNotRegular
+		}
+		return false, os.ErrExist
+	} else if !os.IsNotExist(err) {
+		return false, err
+	}
+	f, err := createExclusiveRegularFile(path)
+	if err != nil {
+		return false, err
+	}
+	keepOnSyncFailure := op == "recheckpoint" || op == "mark-rejected"
+	syncErr := m.syncThumbFile("sync-marker", f)
+	closeErr := f.Close()
+	if err := errors.Join(syncErr, closeErr); err != nil {
+		if !keepOnSyncFailure {
+			_ = m.removeTxnMarker("checkpoint-cleanup", path)
+		} else {
+			syncDirBestEffort(filepath.Dir(path))
+		}
+		return false, err
+	}
+	durable, err := m.syncThumbDir("sync-checkpoint", filepath.Dir(path))
+	if err != nil {
+		// A recheckpoint or rejection marker protects an already published live
+		// name. Retain it even when the barrier fails, for inspection on the
+		// next startup.
+		if !keepOnSyncFailure {
+			_ = m.removeTxnMarker("checkpoint-cleanup", path)
+		}
+		return false, err
+	}
+	return durable, nil
+}
+
+// removeTxnMarker deletes a verified regular durable commit marker, routing
+// through testDiskPublishOp when a test injects a failure. Non-regular entries
+// (symlinks or directories) are refused rather than unlinked. An already absent
+// marker is a success: callers routinely retire both the pending and the
+// rejected marker of a name that only ever had one. Caller must hold diskMu.
+func (m *Manager) removeTxnMarker(op, path string) error {
+	if hook := m.testDiskPublishOp; hook != nil {
+		if err := hook(op, path, ""); err != nil {
+			return err
+		}
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return errFileNotRegular
+	}
+	if err := fileops.Remove(path); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
+// retireDiskTxnMarkers removes this publication's pending marker and any
+// rejected marker an earlier failed cleanup left for dest, because the live
+// path now holds a thumbnail that must survive the next start. It reports
+// whether every marker is gone, so the caller can keep a backup the next start
+// would use to undo a publication whose marker could not be retired. Caller
+// must hold diskMu.
+func (m *Manager) retireDiskTxnMarkers(dest, pending string) bool {
+	// Keep the pending marker in place if retiring the rejection fails.
+	if dest != "" {
+		if err := m.removeTxnMarker("unmark-rejected", thumbRejectedName(dest)); err != nil {
+			return false
+		}
+	}
+	return pending == "" || m.removeTxnMarker("unmark", pending) == nil
+}
+
+// finishThumbTxn retires markers only after the live name has passed its
+// publication barrier. It reports separately whether a directory flush could
+// confirm that the marker removal is durable, and (when retirement fails)
+// whether a durable transaction marker is still guaranteed to survive on disk.
+func (m *Manager) finishThumbTxn(dest, pending string) (retired, durable, markerDurable bool) {
+	var payload []byte
+	if pending != "" {
+		var err error
+		payload, _, err = readBoundedThumbFile(pending, 256)
+		if err != nil && !os.IsNotExist(err) {
+			return false, false, thumbMarkersMayExist(dest)
+		}
+	}
+	if !m.retireDiskTxnMarkers(dest, pending) {
+		return false, false, thumbMarkersMayExist(dest)
+	}
+	durable, err := m.syncThumbDir("sync-unmark", filepath.Dir(dest))
+	if err != nil {
+		// If removal reached the directory despite the failed barrier, a
+		// restart still needs a durable marker to retry the rollback.
+		path := thumbPendingName(dest)
+		var recheckDurable bool
+		var recheckErr error
+		if len(payload) > 0 {
+			recheckDurable, recheckErr = m.publishThumbMarkerData("recheckpoint", path, payload)
+		} else {
+			recheckDurable, recheckErr = m.writeTxnMarker("recheckpoint", path)
+		}
+		return false, false, recheckErr == nil && recheckDurable
+	}
+	return true, durable, false
+}
+
+func (m *Manager) finishThumbRemoval(dest, pending string) bool {
+	durable, err := m.syncThumbDir("sync-remove", filepath.Dir(dest))
+	if err != nil || !durable {
+		return false
+	}
+	retired, _, _ := m.finishThumbTxn(dest, pending)
+	return retired
+}
+
+// finishThumbRemovalAfterRecovery retires a transaction marker once startup
+// recovery has verified the live path absent under the shared cache lock. On a
+// volume without a directory sync barrier ((false, nil)) marker removal can
+// never be confirmed durable, so the marker is still retired: leaving it would
+// block every later commit for the key even though the frame it guarded is
+// gone (and a restart would simply repeat the verified removal). A real sync
+// failure (err != nil) keeps the marker for the next start.
+func (m *Manager) finishThumbRemovalAfterRecovery(dest, pending string) bool {
+	if _, err := m.syncThumbDir("sync-remove", filepath.Dir(dest)); err != nil {
+		return false
+	}
+	retired, _, _ := m.finishThumbTxn(dest, pending)
+	return retired
+}
+
+// ensureDurableRejectionMarker persists a durable rejection marker for dest
+// when an earlier unverified publication could not be durably rolled back and
+// no durable transaction marker is guaranteed to survive power loss.
+func (m *Manager) ensureDurableRejectionMarker(dest string, markerDurable bool) bool {
+	if markerDurable && thumbMarkersMayExist(dest) {
+		return true
+	}
+	rejectedPath := thumbRejectedName(dest)
+	if durable, err := m.writeTxnMarker("mark-rejected", rejectedPath); err == nil && durable {
+		return true
+	} else if errors.Is(err, os.ErrExist) {
+		if durable, syncErr := m.syncThumbDir("sync-checkpoint", filepath.Dir(dest)); syncErr == nil && durable {
+			return true
+		}
+	}
+	return false
+}
+
+// rejectDiskPublish undoes a publication whose capture was superseded before
+// the commit could be finalized. The previous live thumbnail is restored over
+// the superseded frame via a staged copy (retaining backup until every marker
+// is retired); otherwise the superseded frame is moved off the live path (or
+// deleted) and the disk index and quota are reconciled with what remains. If
+// the file system refuses both the restore and the removal, or fails to make
+// the rollback durable when no durable marker survives, a durable rejection
+// marker is persisted and the live name is tombstoned, so a frame the commit
+// reported as rejected or memory-only is never served by this manager or by a
+// manager started after a restart. Caller must hold diskMu (write).
+func (m *Manager) rejectDiskPublish(dest, backup, pending string, persisted, markerDurable bool) {
+	if dest == "" {
+		m.retireDiskTxnMarkers("", pending)
+		syncDirBestEffort(m.cacheDir)
+		return
+	}
+	if backup != "" {
+		if restored, retired := m.restoreThumbBackupPreserve(dest, backup, pending); restored {
+			if !retired {
+				if persisted {
+					m.ensureDurableRejectionMarker(dest, markerDurable)
+				}
+				m.tombstoneDiskThumb(dest)
+			}
+			return
+		}
+	}
+	if !persisted {
+		m.dropDiskThumb(dest)
+		if !m.finishThumbRemoval(dest, pending) && thumbMarkersMayExist(dest) {
+			m.tombstoneDiskThumb(dest)
+		}
+		return
+	}
+	// Get the superseded frame off the live path. A rename into the sweepable
+	// temp namespace preserves the bytes while making the deterministic cache
+	// name unreadable; an ordinary (retrying) delete is the fallback.
+	moved := m.removeThumbLivePath(dest, thumbQuarantineName(dest))
+	if moved {
+		if backup != "" {
+			// The live name is free again; retry the restore that could not run
+			// while the superseded frame was in the way.
+			if restored, retired := m.restoreThumbBackupPreserve(dest, backup, pending); restored {
+				if !retired {
+					m.ensureDurableRejectionMarker(dest, markerDurable)
+					m.tombstoneDiskThumb(dest)
+				}
+				return
+			}
+		}
+		m.dropDiskThumb(dest)
+		if !m.finishThumbRemoval(dest, pending) {
+			m.ensureDurableRejectionMarker(dest, markerDurable)
+			m.tombstoneDiskThumb(dest)
+		}
+		return
+	}
+	// Both the restore and the removal failed. The superseded frame is still at
+	// the live path, so persist the rejection before tombstoning the name: the
+	// startup resolution must be able to refuse the frame even when the in-memory
+	// mark dies with this process. A failed promotion leaves the pending marker,
+	// which startup already treats as an unverified publication and undoes.
+	rejectedPath := thumbRejectedName(dest)
+	if markerDurable && pending != "" && thumbRegularFile(pending) && (!thumbPathExists(rejectedPath) || thumbRegularFile(rejectedPath)) {
+		_ = m.publishDiskFile("mark-rejected", pending, rejectedPath)
+		syncDirBestEffort(m.cacheDir)
+	} else {
+		m.ensureDurableRejectionMarker(dest, markerDurable)
+	}
+	m.tombstoneDiskThumb(dest)
+}
+
+// dropDiskThumb forgets dest as a cached thumbnail after its live path was
+// removed: the disk mirror, eviction accounting and quota are reconciled with a
+// name that no longer exists, and the per-key version advance makes any
+// already-running disk load decline to publish the removed file. Caller must
+// hold diskMu (write).
+func (m *Manager) dropDiskThumb(dest string) {
+	m.mu.Lock()
+	m.forgetDiskThumbLocked(filepath.Base(dest))
+	m.mu.Unlock()
+	m.noteSharedDiskMutationLocked()
+}
+
+// tombstoneDiskThumb makes a live cache name permanently unservable after a
+// superseded publication could be neither restored nor removed. Reads consult
+// the tombstone under m.mu while disk I/O is serialized by diskMu, so the frame
+// the commit reported as rejected is never handed out. The index and quota are
+// reconciled with the file that remains on disk; a later successful commit for
+// the key replaces the file and clears the mark, and ClearCache drops it.
+// A tombstone is never evicted to make room: while its rejected file exists it
+// is the only thing preventing that frame from being served. Only marks whose
+// file is verified gone are retired, which keeps the map bounded in practice.
+// The rejected file itself is not protected from quota eviction, which retries
+// removing rejected frames before it touches a valid thumbnail. Caller must
+// hold diskMu (write).
+func (m *Manager) tombstoneDiskThumb(dest string) {
+	name := filepath.Base(dest)
+	stamp, haveStamp := thumbStampForPath(dest)
+	m.mu.Lock()
+	if m.diskRejected == nil {
+		m.diskRejected = make(map[string]struct{})
+	} else if _, exists := m.diskRejected[name]; !exists && len(m.diskRejected) >= maxThumbVersionEntries {
+		m.mu.Unlock()
+		m.retireGoneDiskRejected()
+		m.mu.Lock()
+	}
+	m.diskRejected[name] = struct{}{}
+	if haveStamp {
+		if m.diskRejectedIdent == nil {
+			m.diskRejectedIdent = make(map[string]thumbFileStamp)
+		}
+		m.diskRejectedIdent[name] = stamp
+	} else {
+		delete(m.diskRejectedIdent, name)
+	}
+	delete(m.diskKeys, name)
+	m.bumpThumbVerLocked(name)
+	maxFiles, maxBytes := m.maxDiskFiles, m.maxDiskBytes
+	m.mu.Unlock()
+	// Account for the file actually at the live path so the quota keeps matching
+	// the cache directory instead of describing the replaced file. The rejected
+	// file is not granted the just-committed exemption: quota pressure retries
+	// removing it before evicting a valid thumbnail.
+	m.noteDiskCommitLocked(dest, false, maxFiles, maxBytes)
+}
+
+// clearDiskRejectedLocked drops a tombstone and the identity that bound it to a
+// specific rejected file. Caller must hold m.mu.
+func (m *Manager) clearDiskRejectedLocked(name string) {
+	delete(m.diskRejected, name)
+	delete(m.diskRejectedIdent, name)
+}
+
+// retireGoneDiskRejected drops tombstone marks whose rejected file is verified
+// gone, or whose live name another writer replaced with a different file (a
+// valid replacement must not stay masked by this manager's stale mark). A mark
+// whose rejected file still exists is never dropped, however many marks have
+// accumulated: serving that frame is exactly what it prevents. Caller must hold
+// diskMu so no commit or eviction can replace a file between the Lstat and the
+// deletion of its mark. Takes m.mu itself.
+func (m *Manager) retireGoneDiskRejected() {
+	m.retireStaleDiskRejectedLocked()
+}
+
+// retireStaleDiskRejectedLocked implements retireGoneDiskRejected and is also
+// reused by directory reconciliation. Caller must hold diskMu (write).
+func (m *Manager) retireStaleDiskRejectedLocked() {
+	m.mu.Lock()
+	names := make([]string, 0, len(m.diskRejected))
+	for name := range m.diskRejected {
+		names = append(names, name)
+	}
+	m.mu.Unlock()
+	for _, name := range names {
+		path := filepath.Join(m.cacheDir, name)
+		info, err := os.Lstat(path)
+		if err != nil {
+			if os.IsNotExist(err) && !thumbMarkersMayExist(path) {
+				m.mu.Lock()
+				m.clearDiskRejectedLocked(name)
+				m.mu.Unlock()
+			}
+			continue
+		}
+		m.mu.Lock()
+		stamp, haveStamp := m.diskRejectedIdent[name]
+		if !info.Mode().IsRegular() || (haveStamp && stamp.provesReplacement(path, info)) {
+			m.clearDiskRejectedLocked(name)
+		}
+		m.mu.Unlock()
+	}
+}
+
+// forgetDiskThumbLocked removes name from the disk mirror and eviction
+// accounting while advancing its version so a disk load that snapshotted the
+// old entry cannot publish it. Caller must hold both diskMu (write) and m.mu.
+func (m *Manager) forgetDiskThumbLocked(name string) {
+	if entry := m.diskEntries[name]; entry != nil {
+		heap.Remove(&m.diskOrder, entry.index)
+		m.diskBytes -= entry.size
+		if m.diskBytes < 0 {
+			m.diskBytes = 0
+		}
+		delete(m.diskEntries, name)
+	}
+	delete(m.diskKeys, name)
+	m.bumpThumbVerLocked(name)
 }
 
 func (m *Manager) storeMemThumbLocked(key string, img image.Image, captured time.Time, fromDisk bool) {
@@ -2251,6 +4565,91 @@ func (m *Manager) RequestThumbnail(parentCtx context.Context, req ThumbnailReque
 	m.requestThumbnail(parentCtx, req, !req.Force, onDone)
 }
 
+// splitPreviewRefererHeaders normalizes a refresh request's header map before it
+// becomes a ThumbnailRequest: names are trimmed to strict HTTP OWS and
+// validated, every Referer spelling is removed from the map and resolved with
+// the same precedence previewSanitizedProxyHeaders applies to duplicate
+// fields — sorted key order, so identical maps resolve identically however Go
+// iterates them; a later usable spelling wins; a later valid-but-empty spelling
+// clears the value (a cleared Referer must not be resurrected); and a malformed
+// spelling is skipped so it can neither shadow nor erase an earlier usable one.
+//
+// Every other field is resolved to ONE winner per case-insensitive name in
+// sorted original-key order, with the value validated before it can become the
+// winner. Reducing duplicates here is what keeps trimming a name from changing
+// their precedence: emitting both "\tauthorization" and "Authorization" would
+// let the downstream sorted canonicalization pick the earlier spelling again
+// and resurrect a credential the later empty spelling cleared.
+//
+// Hop-by-hop nominations are collected from EVERY Connection spelling in the
+// original map before any name is normalized or copied, so duplicate spellings
+// that sanitize to the same output key cannot erase each other's nominations.
+// Standard hop-by-hop and framing fields, and every field any Connection header
+// nominates, are then dropped from the output. A nominated Referer is cleared
+// and reported through suppressReferer (and a nominated User-Agent through
+// suppressUserAgent), so the dedicated ThumbnailRequest fields cannot
+// reintroduce a field the nomination removed.
+func splitPreviewRefererHeaders(headers map[string]string) (referer string, out map[string]string, suppressReferer, suppressUserAgent bool) {
+	if len(headers) == 0 {
+		return "", nil, false, false
+	}
+	nominated := previewConnectionNominatedHeaders(headers)
+	_, suppressReferer = nominated["referer"]
+	_, suppressUserAgent = nominated["user-agent"]
+	type winner struct {
+		name  string
+		value string
+	}
+	winners := make(map[string]winner, len(headers))
+	for _, key := range slices.Sorted(maps.Keys(headers)) {
+		name, ok := sanitizePreviewHeaderName(key)
+		if !ok {
+			continue
+		}
+		lk := strings.ToLower(name)
+		if _, forbidden := previewForbiddenHeaders[lk]; forbidden {
+			continue
+		}
+		if _, hopByHop := nominated[lk]; hopByHop {
+			continue
+		}
+		if lk == "referer" {
+			if suppressReferer {
+				// The nomination applies to the whole hop: no spelling of the
+				// field may survive, in the map or in the dedicated option.
+				continue
+			}
+			value, ok := sanitizePreviewHeaderValue(headers[key])
+			if !ok {
+				continue
+			}
+			referer = value
+			continue
+		}
+		// Validate before selecting the winner so a malformed duplicate cannot
+		// erase an earlier usable value, while a valid-but-empty one can still
+		// clear it. User-Agent matches previewUserAgent's non-empty precedence:
+		// a later empty or whitespace-only spelling is skipped instead of
+		// erasing an earlier usable User-Agent.
+		value, ok := sanitizePreviewHeaderValue(headers[key])
+		if !ok {
+			continue
+		}
+		if lk == "user-agent" && value == "" {
+			continue
+		}
+		winners[lk] = winner{name: name, value: value}
+	}
+	if len(winners) == 0 {
+		return referer, nil, suppressReferer, suppressUserAgent
+	}
+	out = make(map[string]string, len(winners))
+	for _, w := range winners {
+		out[w.name] = w.value
+	}
+	return referer, out, suppressReferer, suppressUserAgent
+}
+
 // RequestRefresh schedules a background thumbnail re-capture for key without deleting or clearing
 // the currently cached thumbnail until the new frame succeeds. onDone is invoked with key on success.
 func (m *Manager) RequestRefresh(key, streamURL, ua string, headers map[string]string, client *http.Client, proxyURL string, disableSystemProxy, rtspTCP bool, onDone func(string)) {
@@ -2258,18 +4657,7 @@ func (m *Manager) RequestRefresh(key, streamURL, ua string, headers map[string]s
 	if key == "" || strings.TrimSpace(streamURL) == "" {
 		return
 	}
-	var referer string
-	var hdrs map[string]string
-	if len(headers) > 0 {
-		hdrs = make(map[string]string, len(headers))
-		for k, v := range headers {
-			if strings.EqualFold(k, "referer") {
-				referer = v
-				continue
-			}
-			hdrs[k] = v
-		}
-	}
+	referer, hdrs, suppressReferer, suppressUserAgent := splitPreviewRefererHeaders(headers)
 	req := ThumbnailRequest{
 		Key:                key,
 		StreamURL:          streamURL,
@@ -2280,6 +4668,8 @@ func (m *Manager) RequestRefresh(key, streamURL, ua string, headers map[string]s
 		DisableSystemProxy: disableSystemProxy,
 		RTSPOverTCP:        rtspTCP,
 		Force:              true,
+		SuppressReferer:    suppressReferer,
+		SuppressUserAgent:  suppressUserAgent,
 	}
 	m.requestThumbnail(context.Background(), req, true, func(res ThumbnailResult) {
 		if res.Err == nil && res.Image != nil && onDone != nil {
@@ -2318,10 +4708,16 @@ func (m *Manager) requestThumbnail(parentCtx context.Context, req ThumbnailReque
 		name := thumbDiskName(req.Key)
 		_, onDisk := m.diskKeys[name]
 		snapshot := m.diskSnapshotLocked(name)
+		invalidSnap := m.thumbInvalidSnapshotLocked(req.Key)
 		m.mu.Unlock()
-		if !indexReady || onDisk {
+		// A negative lookup from this manager's index is stale as soon as another
+		// manager commits a frame into the shared cache directory. In that case
+		// schedule the promotion so the worker can serve (or verify the miss of)
+		// the file under the shared lock instead of capturing over it.
+		staleIndex := !onDisk && m.sharedDiskStateChanged()
+		if !indexReady || onDisk || staleIndex {
 			req.Headers = maps.Clone(req.Headers) // the warmup can fall back to capture after return
-			scheduled := m.startDiskWarmupForGen(req.Key, snapshot.gen, func(img image.Image, ok bool) {
+			scheduled := m.startDiskWarmupForGen(req.Key, snapshot.gen, func(img image.Image, ok bool, missSnap thumbDiskSnapshot) {
 				if !ok {
 					return
 				} // Queued work was discarded or superseded.
@@ -2332,8 +4728,10 @@ func (m *Manager) requestThumbnail(parentCtx context.Context, req ThumbnailReque
 					return
 				}
 				// A missing or corrupt file can trigger a capture only while
-				// the key still refers to the configuration that requested it.
-				m.enqueueThumbCapture(parentCtx, req, respectFailCooldown, &snapshot, onDone)
+				// the request was not explicitly invalidated (clear/cancel/
+				// key invalidation) and no newer disk state landed after the
+				// warmup verified the miss.
+				m.enqueueThumbCapture(parentCtx, req, respectFailCooldown, &missSnap, &invalidSnap, onDone)
 			}, false)
 			if scheduled {
 				return
@@ -2341,7 +4739,8 @@ func (m *Manager) requestThumbnail(parentCtx context.Context, req ThumbnailReque
 			// Nothing was scheduled because either the image landed in memory
 			// or a ClearCache/CancelAll bumped the generation between our
 			// snapshot and startDiskWarmup. Deliver if in memory; otherwise only
-			// fall back to capture if this snapshot is still current.
+			// fall back to capture if this request is still valid and the disk
+			// entry is now known absent.
 			if img, ok := m.GetMemoryThumbnail(req.Key); ok {
 				if onDone != nil {
 					onDone(ThumbnailResult{Key: req.Key, Image: img})
@@ -2350,23 +4749,27 @@ func (m *Manager) requestThumbnail(parentCtx context.Context, req ThumbnailReque
 			}
 			m.mu.Lock()
 			absent := m.diskKeyKnownAbsentLocked(req.Key)
+			missSnap := m.diskSnapshotLocked(name)
 			m.mu.Unlock()
 			if absent {
-				m.enqueueThumbCapture(parentCtx, req, respectFailCooldown, &snapshot, onDone)
+				m.enqueueThumbCapture(parentCtx, req, respectFailCooldown, &missSnap, &invalidSnap, onDone)
 			}
 			return
 		}
-		m.enqueueThumbCapture(parentCtx, req, respectFailCooldown, &snapshot, onDone)
+		m.enqueueThumbCapture(parentCtx, req, respectFailCooldown, &snapshot, &invalidSnap, onDone)
 		return
 	}
-	m.enqueueThumbCapture(parentCtx, req, respectFailCooldown, nil, onDone)
+	m.enqueueThumbCapture(parentCtx, req, respectFailCooldown, nil, nil, onDone)
 }
 
 // enqueueThumbCapture queues an FFmpeg capture, enforcing the disabled-preview
 // state, failure cooldown, and duplicate suppression.
-func (m *Manager) enqueueThumbCapture(parentCtx context.Context, req ThumbnailRequest, respectFailCooldown bool, snapshot *thumbDiskSnapshot, onDone func(ThumbnailResult)) {
+func (m *Manager) enqueueThumbCapture(parentCtx context.Context, req ThumbnailRequest, respectFailCooldown bool, snapshot *thumbDiskSnapshot, invalidSnap *thumbInvalidSnapshot, onDone func(ThumbnailResult)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if invalidSnap != nil && m.thumbInvalidSnapshotLocked(req.Key) != *invalidSnap {
+		return
+	}
 	if snapshot != nil && m.diskSnapshotLocked(thumbDiskName(req.Key)) != *snapshot {
 		return
 	}
@@ -2435,14 +4838,18 @@ func (m *Manager) RequestDiskWarmup(key string, onDone func()) bool {
 // so the two kinds never displace each other; each key keeps at most one of
 // each. Callers must not hold m.mu.
 func (m *Manager) startDiskWarmup(key string, done func(image.Image, bool), coalesceRedraw bool) bool {
-	return m.startDiskWarmupInternal(key, false, 0, done, coalesceRedraw)
+	var callback thumbWarmupDone
+	if done != nil {
+		callback = func(img image.Image, ok bool, _ thumbDiskSnapshot) { done(img, ok) }
+	}
+	return m.startDiskWarmupInternal(key, false, 0, callback, coalesceRedraw)
 }
 
-func (m *Manager) startDiskWarmupForGen(key string, expectedGen uint64, done func(image.Image, bool), coalesceRedraw bool) bool {
+func (m *Manager) startDiskWarmupForGen(key string, expectedGen uint64, done thumbWarmupDone, coalesceRedraw bool) bool {
 	return m.startDiskWarmupInternal(key, true, expectedGen, done, coalesceRedraw)
 }
 
-func (m *Manager) startDiskWarmupInternal(key string, checkGen bool, expectedGen uint64, done func(image.Image, bool), coalesceRedraw bool) bool {
+func (m *Manager) startDiskWarmupInternal(key string, checkGen bool, expectedGen uint64, done thumbWarmupDone, coalesceRedraw bool) bool {
 	m.mu.Lock()
 	if checkGen && m.gen != expectedGen {
 		m.mu.Unlock()
@@ -2458,7 +4865,27 @@ func (m *Manager) startDiskWarmupInternal(key string, checkGen bool, expectedGen
 	}
 	if m.diskKeyKnownAbsentLocked(key) {
 		m.mu.Unlock()
-		return false
+		if !m.sharedDiskStateChanged() {
+			return false
+		}
+		// Another manager or process may have committed a frame this index has
+		// not seen yet. Re-validate the state that must still be current and
+		// schedule the promotion anyway: the worker consults the filesystem
+		// under the shared lock and reports a verified miss when the frame is
+		// really absent.
+		m.mu.Lock()
+		if checkGen && m.gen != expectedGen {
+			m.mu.Unlock()
+			return false
+		}
+		if m.cacheDir == "" {
+			m.mu.Unlock()
+			return false
+		}
+		if _, inMem := m.thumbs[key]; inMem {
+			m.mu.Unlock()
+			return false
+		}
 	}
 	curGen := m.gen
 	// A running worker captured its generation when it started and refuses to
@@ -2484,7 +4911,7 @@ func (m *Manager) startDiskWarmupInternal(key string, checkGen bool, expectedGen
 			}
 			m.mu.Unlock()
 			if superseded != nil {
-				superseded(nil, false)
+				superseded(nil, false, thumbDiskSnapshot{})
 			}
 			return true
 		}
@@ -2521,7 +4948,7 @@ func (m *Manager) startDiskWarmupInternal(key string, checkGen bool, expectedGen
 	m.pumpWarmupsLocked()
 	m.mu.Unlock()
 	if evicted != nil {
-		evicted.notify(evicted.gen, nil, false)
+		evicted.notify(evicted.gen, nil, false, thumbDiskSnapshot{})
 	}
 	return true
 }
@@ -2557,7 +4984,11 @@ func (m *Manager) pumpWarmupsLocked() {
 		}
 		w.started = true
 		m.warmupActive++
-		go m.runDiskWarmupJob(key, w, w.gen)
+		m.startWorkerLocked()
+		go func(key string, w *thumbWarmup, gen uint64) {
+			defer m.finishWorker()
+			m.runDiskWarmupJob(key, w, gen)
+		}(key, w, w.gen)
 	}
 }
 
@@ -2568,12 +4999,12 @@ func (m *Manager) pumpWarmupsLocked() {
 // callbacks must never be handed an image loaded for newer state. Started
 // workers are left alone: they observe the generation change themselves and
 // deliver (nil, false). Caller must hold m.mu.
-func (m *Manager) invalidateStaleWarmupsLocked() []func(image.Image, bool) {
+func (m *Manager) invalidateStaleWarmupsLocked() []thumbWarmupDone {
 	if len(m.warmups) == 0 {
 		return nil
 	}
 	curGen := m.gen
-	var stale []func(image.Image, bool)
+	var stale []thumbWarmupDone
 	if len(m.warmupQueue) > 0 {
 		kept := make([]string, 0, len(m.warmupQueue))
 		for _, key := range m.warmupQueue {
@@ -2639,7 +5070,7 @@ func (m *Manager) runDiskWarmupJob(key string, job *thumbWarmup, gen uint64) {
 	if m.testWarmupBeforeLoad != nil {
 		m.testWarmupBeforeLoad()
 	}
-	img, ok := m.loadDiskThumbIfGen(key, gen)
+	img, ok, missSnap := m.loadDiskThumbForWarmup(key, gen)
 
 	m.mu.Lock()
 	current := m.gen == gen
@@ -2664,7 +5095,7 @@ func (m *Manager) runDiskWarmupJob(key string, job *thumbWarmup, gen uint64) {
 		if beforeDeliver != nil {
 			beforeDeliver()
 		}
-		w.notify(gen, img, ok)
+		w.notify(gen, img, ok, missSnap)
 	}
 }
 
@@ -2675,42 +5106,109 @@ func (m *Manager) runDiskWarmupJob(key string, job *thumbWarmup, gen uint64) {
 // generation captured when the promotion was requested. A true result with
 // a nil image is a verified miss; false means the lookup was inconclusive.
 func (m *Manager) loadDiskThumbIfGen(key string, gen uint64) (image.Image, bool) {
-	m.diskMu.RLock()
+	img, ok, _ := m.loadDiskThumbForWarmup(key, gen)
+	return img, ok
+}
+
+// loadDiskThumbForWarmup returns the disk snapshot observed under lock with
+// the lookup so a verified miss can carry the post-recovery/post-eviction key
+// version into its capture fallback.
+//
+// The read is coordinated with publishers through the shared cache lock so it
+// can never observe a frame that another manager is still publishing or is
+// about to roll back. A read-only cache has no lock file; marker checks and
+// file-identity revalidation make the fallback read best-effort consistent.
+func (m *Manager) loadDiskThumbForWarmup(key string, gen uint64) (image.Image, bool, thumbDiskSnapshot) {
 	m.mu.Lock()
-	if m.gen != gen {
+	snap := m.diskSnapshotLocked(thumbDiskName(key))
+	lockCtx := m.runCtx
+	m.mu.Unlock()
+	if snap.gen != gen {
+		return nil, false, snap
+	}
+	if lockCtx == nil {
+		lockCtx = context.Background()
+	}
+	// CancelAll/ClearCache/HandleMemoryPressure cancel the run context and bump
+	// the generation. A promotion must give up before taking the disk locks so
+	// Wait can drain background workers even while another publisher holds the
+	// shared cache lock.
+	if lockCtx.Err() != nil {
+		return nil, false, snap
+	}
+
+	m.waitStartupRecovery()
+	if lockCtx.Err() != nil {
+		return nil, false, snap
+	}
+	// The test hook lands a competing promotion before this read may take the
+	// cache locks; it can call back into the manager, including its disk paths.
+	if hook := m.testBeforeDiskCommit; hook != nil {
+		hook()
+	}
+
+	m.diskMu.RLock()
+	defer m.diskMu.RUnlock()
+	cacheDir := m.cacheDir
+	if cacheDir != "" {
+		unlockCache, _, err := lockThumbCacheForRead(lockCtx, cacheDir)
+		if err != nil {
+			return nil, false, snap
+		}
+		if unlockCache != nil {
+			defer unlockCache()
+		}
+	}
+	// Re-read the shared state under the lock: a publisher that finished while
+	// this worker waited invalidated the negative lookup captured above.
+	stale := m.sharedDiskStateChanged()
+
+	m.mu.Lock()
+	snap = m.diskSnapshotLocked(thumbDiskName(key))
+	if snap.gen != gen {
 		m.mu.Unlock()
-		m.diskMu.RUnlock()
-		return nil, false
+		return nil, false, snap
 	}
 	if ct, ok := m.thumbs[key]; ok {
 		m.touchThumbLocked(ct)
 		img := ct.img
 		m.mu.Unlock()
-		m.diskMu.RUnlock()
-		return img, true
+		return img, true, snap
 	}
-	if m.diskKeyKnownAbsentLocked(key) {
+	if !m.recoveryOK.Load() || (!stale && m.diskKeyKnownAbsentLocked(key)) {
 		m.mu.Unlock()
-		m.diskMu.RUnlock()
-		return nil, true
+		return nil, true, snap
 	}
-	snap := m.diskSnapshotLocked(thumbDiskName(key))
 	m.mu.Unlock()
 
 	p := m.diskPath(key)
-	raw, fi, err := readBoundedRegularFileWithInfo(p, maxThumbFileBytes)
-	m.diskMu.RUnlock()
+	if thumbDiskTxnBlocksServe(p) {
+		return nil, false, snap
+	}
+	raw, fi, err := readBoundedThumbFile(p, maxThumbFileBytes)
 	if err != nil && !os.IsNotExist(err) && !errors.Is(err, errFileTooLarge) && !errors.Is(err, errFileNotRegular) {
-		return nil, false
+		return nil, false, snap
 	}
-	if err != nil || len(raw) == 0 {
-		return m.finishDiskThumbLoad(key, nil, p, time.Time{}, snap)
+	var img image.Image
+	var captured time.Time
+	if err == nil && len(raw) > 0 {
+		if img, err = decodeBoundedThumb(raw); err == nil {
+			captured = fi.ModTime()
+		} else {
+			img = nil
+		}
 	}
-	img, err := decodeBoundedThumb(raw)
-	if err != nil {
-		return m.finishDiskThumbLoad(key, nil, p, time.Time{}, snap)
+	if img != nil && (thumbDiskTxnBlocksServe(p) || !thumbDiskFileUnchanged(p, fi)) {
+		return nil, false, snap
 	}
-	return m.finishDiskThumbLoad(key, img, p, fi.ModTime(), snap)
+	if img != nil && m.thumbRejectedBlocksServe(p, fi) {
+		// The live name holds the rejected frame this manager already refused.
+		// Report a verified miss (not a served image) so the request falls back
+		// to a capture whose commit can resolve the tombstone and replace it.
+		return nil, true, snap
+	}
+	img, ok := m.finishDiskThumbLoadLocked(key, img, p, captured, snap)
+	return img, ok, snap
 }
 
 // newThumbJobLocked snapshots the manager state a queued capture needs to run.
@@ -2770,7 +5268,11 @@ func (m *Manager) scheduleLocked() {
 			continue
 		}
 		m.activeCount++
-		go m.runThumbJob(job)
+		m.startWorkerLocked()
+		go func(job *thumbJob) {
+			defer m.finishWorker()
+			m.runThumbJob(job)
+		}(job)
 	}
 }
 
@@ -2860,6 +5362,7 @@ func (m *Manager) grabFrameSyncWithRes(ctx context.Context, ffmpegOverride strin
 	opts := source.SameOriginProxyOptions{
 		UserAgent: req.UserAgent, Referer: req.Referer, Headers: req.Headers,
 		ProxyURL: req.ProxyURL, DisableSystemProxy: req.DisableSystemProxy,
+		SuppressReferer: req.SuppressReferer, SuppressUserAgent: req.SuppressUserAgent,
 	}
 	useProxyUpstream := isHTTP && thumbnailHTTPInputNeedsProxy(req)
 	if useProxyUpstream {
@@ -2891,9 +5394,13 @@ func (m *Manager) grabFrameSyncWithRes(ctx context.Context, ffmpegOverride strin
 
 func thumbnailHTTPInputNeedsProxy(req ThumbnailRequest) bool {
 	u, err := url.Parse(strings.TrimSpace(req.StreamURL))
+	// A suppressed User-Agent or Referer must reach upstream absent. FFmpeg's
+	// direct path can omit its -user_agent/-headers arguments, but it still
+	// sends its own built-in Lavf/... agent, so only the loopback proxy can make
+	// the hop carry no User-Agent at all.
 	return err != nil || u.Hostname() == "" || u.User != nil ||
 		!source.IsRestrictedMediaHost(u.Hostname()) || source.HasCredentialHeaders(req.Headers) ||
-		strings.TrimSpace(req.Referer) != ""
+		strings.TrimSpace(req.Referer) != "" || req.SuppressReferer || req.SuppressUserAgent
 }
 
 // boundedStderrWriter is an io.Writer for FFmpeg stderr that retains a prefix
@@ -2951,13 +5458,28 @@ func (w *boundedStderrWriter) String() string {
 }
 
 func (m *Manager) grabFrame(ctx context.Context, ff string, req ThumbnailRequest, proxyOpts source.SameOriginProxyOptions, isHTTP, useProxyUpstream bool) (image.Image, string, StreamMeta, error) {
-	tempDir := ""
-	pattern := "kankan-thumb-*.jpg"
-	if m.cacheDir != "" {
-		tempDir = m.cacheDir
-		pattern = ".tmp-*.jpg"
+	if m.recoveryDone != nil {
+		select {
+		case <-m.recoveryDone:
+		case <-ctx.Done():
+			return nil, "", StreamMeta{}, ctx.Err()
+		}
 	}
-	f, err := os.CreateTemp(tempDir, pattern)
+	var f *os.File
+	if m.waitStartupRecovery() {
+		f, _ = os.CreateTemp(m.cacheDir, ".tmp-*.jpg")
+	}
+	if err := ctx.Err(); err != nil {
+		if f != nil {
+			_ = f.Close()
+			_ = os.Remove(f.Name())
+		}
+		return nil, "", StreamMeta{}, err
+	}
+	var err error
+	if f == nil {
+		f, err = os.CreateTemp("", "kankan-thumb-*.jpg")
+	}
 	if err != nil {
 		return nil, "", StreamMeta{}, err
 	}
@@ -3022,9 +5544,13 @@ func (m *Manager) grabFrame(ctx context.Context, ff string, req ThumbnailRequest
 			// http-header entry). It takes precedence over the dedicated
 			// field; previewProxyOptions resolves the same value for the
 			// proxied path, and a Connection nomination suppresses the
-			// argument entirely.
-			if ua, sendUA := previewUserAgent(req.Headers, req.UserAgent); sendUA {
-				args = append(args, "-user_agent", ua)
+			// argument entirely. The nomination itself is gone from
+			// req.Headers by this point (RefreshRequest resolved it into
+			// SuppressUserAgent), so the flag is authoritative.
+			if !req.SuppressUserAgent {
+				if ua, sendUA := previewUserAgent(req.Headers, req.UserAgent); sendUA {
+					args = append(args, "-user_agent", ua)
+				}
 			}
 			var hdrBuf strings.Builder
 			writePreviewHeaderBlock(&hdrBuf, req.Headers)
@@ -3069,7 +5595,7 @@ func (m *Manager) grabFrame(ctx context.Context, ff string, req ThumbnailRequest
 		}
 		return nil, "", StreamMeta{}, fmt.Errorf("ffmpeg 抓帧失败：%w", err)
 	}
-	raw, err := readBoundedRegularFile(outPath, maxThumbFileBytes)
+	raw, _, err := readBoundedThumbFile(outPath, maxThumbFileBytes)
 	if err != nil {
 		if errors.Is(err, errFileTooLarge) {
 			return nil, "", StreamMeta{}, fmt.Errorf("解码预览图失败：预览图文件过大（%w）", err)
@@ -3443,7 +5969,7 @@ func (m *Manager) CancelAll() {
 	}
 	m.mu.Unlock()
 	for _, cb := range staleWarmups {
-		cb(nil, false)
+		cb(nil, false, thumbDiskSnapshot{})
 	}
 	if oldCancel != nil {
 		oldCancel()
@@ -3480,10 +6006,12 @@ func (m *Manager) HandleMemoryPressure() int {
 	// point decline to commit into the now-empty memory cache.
 	clear(m.thumbVer)
 	m.thumbVerEpoch++
+	clear(m.thumbInvalidVer)
+	m.thumbInvalidEpoch++
 	m.mu.Unlock()
 
 	for _, cb := range staleWarmups {
-		cb(nil, false)
+		cb(nil, false, thumbDiskSnapshot{})
 	}
 	if oldCancel != nil {
 		oldCancel()
@@ -3595,7 +6123,11 @@ func (m *Manager) requestLatency(parentCtx context.Context, client *http.Client,
 		m.latPending = append(m.latPending, job)
 		if !m.latDispatching {
 			m.latDispatching = true
-			go m.dispatchLatency(sem)
+			m.startWorkerLocked()
+			go func() {
+				defer m.finishWorker()
+				m.dispatchLatency(sem)
+			}()
 		}
 	} else {
 		m.startLatencyProbeLocked(job, sem)
@@ -3666,7 +6198,9 @@ func (m *Manager) startLatencyProbeLocked(job *latencyProbeJob, sem chan struct{
 	mgrCtx := m.ensureRunCtxLocked()
 	stopMgrCancel := context.AfterFunc(mgrCtx, cancel)
 
+	m.startWorkerLocked()
 	go func() {
+		defer m.finishWorker()
 		defer stopMgrCancel()
 		defer cancel()
 		defer func() {
@@ -4001,8 +6535,14 @@ func (m *Manager) CacheStats() (files int, totalBytes int64) {
 	if m.cacheDir == "" {
 		return 0, 0
 	}
+	if !m.waitStartupRecovery() {
+		return 0, 0
+	}
 	m.diskMu.RLock()
 	defer m.diskMu.RUnlock()
+	if !m.recoveryOK.Load() {
+		return 0, 0
+	}
 	entries, err := os.ReadDir(m.cacheDir)
 	if err != nil {
 		return 0, 0
@@ -4032,14 +6572,23 @@ func (m *Manager) CacheStats() (files int, totalBytes int64) {
 // left authoritative over an empty mirror: surviving thumbnails then stay
 // reachable through the normal filesystem fallback.
 func (m *Manager) ClearCache() error {
-	var allStaleWarmups []func(image.Image, bool)
+	var allStaleWarmups []thumbWarmupDone
 	defer func() {
 		for _, cb := range allStaleWarmups {
-			cb(nil, false)
+			cb(nil, false, thumbDiskSnapshot{})
 		}
 	}()
 	m.diskMu.Lock()
 	defer m.diskMu.Unlock()
+	unlockCache, lockErr := lockThumbCache(m.cacheDir)
+	if lockErr == nil {
+		defer unlockCache()
+	}
+	if lockErr == nil && !m.ensureStartupRecoveryLocked() && m.cacheDir != "" {
+		if m.recoverThumbTransactions() {
+			m.recoveryOK.Store(true)
+		}
+	}
 
 	m.mu.Lock()
 	m.gen++
@@ -4053,6 +6602,7 @@ func (m *Manager) ClearCache() error {
 	}
 	m.clearMemThumbsLocked()
 	clear(m.thumbVer)
+	clear(m.thumbInvalidVer)
 	clear(m.stale)
 	clear(m.resolutions)
 	clear(m.streamMeta)
@@ -4073,41 +6623,152 @@ func (m *Manager) ClearCache() error {
 		afterGen()
 	}
 
-	var firstErr error
+	var errs []error
 	// diskIncomplete records that the emptied mirror may not match the disk:
 	// a directory that could not be read or a managed file that could not be
 	// removed leaves thumbnails behind, and treating them as provably absent
 	// would make GetThumbnail/requestThumbnail skip them until the next
 	// successful scan.
-	diskIncomplete := false
-	if cacheDir != "" {
+	diskIncomplete := lockErr != nil
+	if lockErr != nil && !os.IsNotExist(lockErr) {
+		errs = append(errs, lockErr)
+	}
+	if cacheDir != "" && lockErr == nil {
 		entries, err := os.ReadDir(cacheDir)
 		if err != nil {
 			if !os.IsNotExist(err) {
-				firstErr = err
+				errs = append(errs, err)
 				diskIncomplete = true
 			}
 		} else {
 			cutoff := time.Now().Add(-staleTempFileAge)
+			// blocked holds live basenames whose previous thumbnail could not be
+			// removed. Their live file is kept so a restart can never restore a
+			// cleared backup over it; their transaction markers are kept too, so
+			// a rejected frame is not exposed by a half-applied clear.
+			blocked := make(map[string]bool)
+			var removedBackups []string
+			hasMarkers := false
+			// Phase 1: staging files other than the transaction markers. The
+			// previous thumbnail in a backup name must be gone before the live
+			// name is cleared, or a crash between the two could be undone by the
+			// next start. Removed regardless of age.
 			for _, e := range entries {
 				name := e.Name()
-				if e.IsDir() {
-					continue
-				}
-				if isStaleTempThumbFileName(name) {
-					if fi, err := e.Info(); err == nil && fi.Mode().IsRegular() && fi.ModTime().Before(cutoff) {
-						_ = os.Remove(filepath.Join(cacheDir, name))
+				if live, ok := thumbTxnLiveName(name, thumbBackupPrefix); ok {
+					rmErr := m.removeDiskFile("clear-backup", filepath.Join(cacheDir, name))
+					if rmErr != nil && !os.IsNotExist(rmErr) {
+						blocked[live] = true
+						diskIncomplete = true
+						errs = append(errs, rmErr)
+					} else {
+						removedBackups = append(removedBackups, name)
+						if rmErr == nil {
+							m.markBackupUnlinkDirtyLocked(name)
+						}
 					}
 					continue
 				}
-				if !isManagedThumbFileName(name) {
+				if _, ok := thumbTxnLiveName(name, thumbQuarantinePrefix); ok {
+					// Report quarantine removal errors while continuing to clear
+					// the rest of the cache directory.
+					if err := m.removeDiskFile("clear-quarantine", filepath.Join(cacheDir, name)); err != nil && !os.IsNotExist(err) {
+						errs = append(errs, err)
+					}
 					continue
 				}
-				if err := os.Remove(filepath.Join(cacheDir, name)); err != nil && !os.IsNotExist(err) {
+				if _, ok := thumbTxnLiveName(name, thumbPendingPrefix); ok {
+					hasMarkers = true
+				} else if _, ok := thumbTxnLiveName(name, thumbRejectedPrefix); ok {
+					hasMarkers = true
+				}
+			}
+			// Flush backup unlinks before removing live files where the
+			// filesystem supports directory sync. Carry unlinks across I/O
+			// failures so retries still enforce the ordering.
+			phase1SyncOK := true
+			if len(removedBackups) > 0 || len(m.diskUnflushedBackupUnlinks) > 0 {
+				if _, err := m.syncThumbDir("sync-clear-backups", cacheDir); err != nil {
+					phase1SyncOK = false
 					diskIncomplete = true
-					if firstErr == nil {
-						firstErr = err
+					errs = append(errs, err)
+				} else {
+					for _, name := range removedBackups {
+						delete(m.diskRetainedBackups, name)
 					}
+					m.clearBackupUnlinkDirtyLocked()
+				}
+			}
+			// Phase 2: live thumbnails and non-managed in-flight temps. Every
+			// managed live file is removed regardless of age unless its backup
+			// could not be removed or synced above.
+			removedLive := false
+			if phase1SyncOK {
+				for _, e := range entries {
+					name := e.Name()
+					if e.IsDir() {
+						continue
+					}
+					if isThumbStagingTempFileName(name) {
+						continue // handled in phases 1 and 3
+					}
+					if isStaleTempThumbFileName(name) {
+						if fi, err := e.Info(); err == nil && fi.Mode().IsRegular() && fi.ModTime().Before(cutoff) {
+							_ = os.Remove(filepath.Join(cacheDir, name))
+						}
+						continue
+					}
+					if !isManagedThumbFileName(name) {
+						continue
+					}
+					if blocked[name] {
+						continue
+					}
+					if err := m.removeDiskFile("clear-live", filepath.Join(cacheDir, name)); err != nil && !os.IsNotExist(err) {
+						blocked[name] = true
+						diskIncomplete = true
+						errs = append(errs, err)
+					} else {
+						removedLive = true
+					}
+				}
+			}
+			// Flush live removals before deleting transaction markers where
+			// directory sync is available.
+			phase2SyncOK := phase1SyncOK
+			if phase1SyncOK && (removedLive || hasMarkers) {
+				if _, err := m.syncThumbDir("sync-clear-live", cacheDir); err != nil {
+					phase2SyncOK = false
+					diskIncomplete = true
+					errs = append(errs, err)
+				}
+			}
+			// Phase 3: durable transaction markers, only once their live name is
+			// clear and the live-removal barrier succeeded. A marker left over a
+			// still-present rejected frame must keep blocking that frame.
+			removedMarkers := false
+			if phase2SyncOK {
+				for _, e := range entries {
+					name := e.Name()
+					live, ok := thumbTxnLiveName(name, thumbPendingPrefix)
+					if !ok {
+						live, ok = thumbTxnLiveName(name, thumbRejectedPrefix)
+					}
+					if !ok || blocked[live] {
+						continue
+					}
+					if err := m.removeDiskFile("clear-marker", filepath.Join(cacheDir, name)); err != nil && !os.IsNotExist(err) {
+						diskIncomplete = true
+						errs = append(errs, err)
+					} else {
+						removedMarkers = true
+					}
+				}
+			}
+			if removedMarkers {
+				if _, err := m.syncThumbDir("sync-clear-markers", cacheDir); err != nil {
+					diskIncomplete = true
+					errs = append(errs, err)
 				}
 			}
 		}
@@ -4128,6 +6789,7 @@ func (m *Manager) ClearCache() error {
 	}
 	m.clearMemThumbsLocked()
 	clear(m.thumbVer)
+	clear(m.thumbInvalidVer)
 	clear(m.stale)
 	clear(m.resolutions)
 	clear(m.streamMeta)
@@ -4140,6 +6802,11 @@ func (m *Manager) ClearCache() error {
 		// so withdraw its authority: lookups fall back to the filesystem and a
 		// surviving thumbnail stays reachable instead of being reported absent.
 		m.diskKeysReady.Store(false)
+	} else {
+		// Every managed file is gone, so marks protecting readers from a
+		// superseded frame that could not be cleaned up no longer apply.
+		clear(m.diskRejected)
+		clear(m.diskRejectedIdent)
 	}
 	m.mu.Unlock()
 	if oldCancel2 != nil {
@@ -4148,5 +6815,6 @@ func (m *Manager) ClearCache() error {
 	for _, fn := range cancels2 {
 		fn()
 	}
-	return firstErr
+	m.noteSharedDiskMutationLocked()
+	return errors.Join(errs...)
 }

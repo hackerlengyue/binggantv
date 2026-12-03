@@ -79,8 +79,14 @@ func TestEndFileErrorOnlyAppliesToActiveLoad(t *testing.T) {
 	endFileError(104)
 	b.drainEvents()
 	b.pollStats()
+	if snap := b.Snapshot(); snap.State != "loading" || snap.Error != "" {
+		t.Errorf("first owned error failed the surviving sibling: state=%q error=%q", snap.State, snap.Error)
+	}
+	endFileError(103)
+	b.drainEvents()
+	b.pollStats()
 	if snap := b.Snapshot(); snap.State != "failed" || snap.Error == "" {
-		t.Errorf("active entry's error was lost: state=%q error=%q", snap.State, snap.Error)
+		t.Errorf("error after playlist exhaustion was lost: state=%q error=%q", snap.State, snap.Error)
 	}
 
 	b.Stop()

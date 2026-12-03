@@ -33,6 +33,7 @@ private final class SmallVideoQueueOptions: KSOptions {
 private final class RateTestQueue: CircularBuffer<VideoVTBFrame>, @unchecked Sendable {}
 
 @MainActor
+@Suite(.mediaFixture)
 struct SwiftMEPlayerReliabilityTests {
     private func fixture(_ name: String) -> URL {
         URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
@@ -165,7 +166,9 @@ struct SwiftMEPlayerReliabilityTests {
         let queue = RateTestQueue()
         let workers = DispatchGroup()
         for worker in 0 ..< 4 {
-            DispatchQueue.global().async(group: workers) {
+            workers.enter()
+            Thread.detachNewThread {
+                defer { workers.leave() }
                 for index in 0 ..< 4096 {
                     switch worker {
                     case 0:

@@ -43,3 +43,10 @@ type round58aRoundTripper func(*http.Request) (*http.Response, error)
 func (f round58aRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
 }
+
+// pinAwareTransport marks the fake as an inert, package-test-local transport:
+// it performs no I/O, so it cannot bypass a verified peer pin, and the
+// enforcement path may hand it the original advertised URL. The method is
+// unexported, so only types in this package can opt in; no caller-supplied
+// production transport can.
+func (round58aRoundTripper) pinAwareTransport() {}

@@ -718,6 +718,10 @@ func (c *Controller) Cast(ctx context.Context, dev Device, title, streamURL stri
 // renderer may have started or modified playback, so a failed cast only stops a
 // device it could have disturbed.
 func (c *Controller) connectRenderer(ctx context.Context, dev Device, streamURL, title string) (entryID uint64, playbackTouched bool, err error) {
+	// Every control request carries the device's verified discovery peer, so
+	// the renderer is dialed where it was discovered even if its hostname's DNS
+	// record changed since.
+	ctx = dev.withPeerPin(ctx)
 	if dev.usesOpenHomePlaylist() {
 		return c.connectOpenHomeRenderer(ctx, dev, streamURL, title)
 	}
@@ -737,6 +741,7 @@ func (c *Controller) connectRenderer(ctx context.Context, dev Device, streamURL,
 // renderer's playlist and playback are untouched, so playbackTouched stays false
 // and the caller must not stop the device.
 func (c *Controller) connectOpenHomeRenderer(ctx context.Context, dev Device, streamURL, title string) (uint64, bool, error) {
+	ctx = dev.withPeerPin(ctx)
 	controlURL := dev.OpenHomePlaylistControlURL
 	entryID, err := c.client.OpenHomeInsert(ctx, controlURL, 0, streamURL, BuildDIDLLite(title, streamURL))
 	if err != nil {
@@ -763,6 +768,7 @@ func (c *Controller) deleteOpenHomeEntry(requestID uint64, dev Device, entryID u
 		return
 	}
 	defer cancel()
+	ctx = dev.withPeerPin(ctx)
 	_ = c.client.OpenHomeDeleteID(ctx, dev.OpenHomePlaylistControlURL, entryID)
 }
 
@@ -1705,6 +1711,7 @@ func (c *Controller) stopDetached(ctx context.Context, current *castSession, rec
 	}()
 	defer current.release()
 	defer current.closeRelay()
+	ctx = current.device.withPeerPin(ctx)
 	entryID := current.openHomeEntry()
 	err = c.client.stopPlayback(ctx, current.device, entryID)
 	// The renderer's playlist is not ours to clear: remove only the entry
@@ -1869,6 +1876,7 @@ func (c *Controller) stopDevice(id uint64, dev Device, entryID uint64) {
 		return
 	}
 	defer cancel()
+	ctx = dev.withPeerPin(ctx)
 	_ = c.client.stopPlayback(ctx, dev, entryID)
 }
 
@@ -1968,6 +1976,8 @@ func (c *Controller) runSessionCommand(ctx context.Context, command func(context
 	if bound && current.originID != expectedID {
 		return ErrNoActiveCast
 	}
+	// Bind every command to the renderer's verified discovery peer.
+	ctx = current.device.withPeerPin(ctx)
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(current.commandsCtx, cancel)
@@ -2134,6 +2144,7 @@ func (c *Controller) pollTransportStateLocked(monitor *castMonitor) (string, err
 	}
 	ctx, cancel := context.WithTimeout(monitor.commandsCtx, monitorPollTimeout)
 	defer cancel()
+	ctx = monitor.device.withPeerPin(ctx)
 	if monitor.device.usesOpenHomePlaylist() {
 		controlURL := monitor.device.OpenHomePlaylistControlURL
 		id, err := c.client.openHomeID(ctx, controlURL)

@@ -33,9 +33,10 @@ func makeWave34HLSFixture(in directory: URL) throws -> URL {
 }
 
 @MainActor
+@Suite(.mediaFixture)
 struct Wave34SwiftFixesTests {
     @Test(arguments: [false, true])
-    func adaptationRequiresAnAdaptivePresentation(hls: Bool) throws {
+    func adaptationRequiresAnAdaptivePresentation(hls: Bool) async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let url = hls ? try makeWave34HLSFixture(in: directory) : fixture("variants.mp4")
@@ -49,7 +50,7 @@ struct Wave34SwiftFixesTests {
             item.shutdown()
         }
         item.prepareToPlay()
-        try #require(gate.opened.wait(timeout: .now() + 30) == .success)
+        try await eventually("adaptive input opening") { gate.opened.wait(timeout: .now()) == .success }
         let videos = item.assetTracks.filter { $0.mediaType == .video }
         try #require(Set(videos.map(\.bitRate)).count == 2 && videos.allSatisfy { $0.bitRate > 0 })
         let selected = try #require(videos.first { $0.isEnabled })

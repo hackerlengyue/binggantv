@@ -2,38 +2,64 @@ package source
 
 import (
 	"container/list"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"io"
 	"iter"
 	"maps"
+	"math"
 	"net/http"
 	"net/url"
 	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/MoeForge/moego/regexp"
 )
 
 const (
-	hlsDefineTag                = "#EXT-X-DEFINE:"
-	maxHLSProxyTargets          = 8192 // Keep simultaneous long video and alternate-audio windows.
-	MaxExpandedHLSPlaylistBytes = 16 << 20
-	MaxHLSResolvedURILen        = 64 << 10
-	maxHLSProxyRegistryBytes    = 16 << 20
+	hlsDefineTag                 = "#EXT-X-DEFINE:"
+	maxHLSProxyTargets           = 8192 // Keep simultaneous long video and alternate-audio windows.
+	MaxExpandedHLSPlaylistBytes  = 16 << 20
+	MaxHLSResolvedURILen         = 64 << 10
+	maxHLSProxyRegistryBytes     = 16 << 20
+	maxRecentDetachedGenerations = 16
+	maxRecentDetachedRuns        = 2 * maxHLSProxyTargets
+	// maxHLSKeySnapshotRefs bounds the key-token references one playlist window
+	// may retain. Every run stores the active key set at its first segment, so a
+	// manifest that rotates a growing set of KEYFORMATs would otherwise retain
+	// runs × keys references while staying below the target/run registry limits.
+	// The same bound applies to every key snapshot the registry keeps reachable
+	// from committed generations, so successive deltas cannot accumulate
+	// independently allocated key sets while reusing the same proxy targets.
+	maxHLSKeySnapshotRefs = 2 * maxHLSProxyTargets
+	// maxBackfillRuns matches the reachable graph's run budget. A stale-reload
+	// backfill stops instead of building a merge it would have to reject.
+	maxBackfillRuns = 2 * maxHLSProxyTargets
+	// maxHLSMediaWindowRuns bounds the runs one staged playlist response may
+	// build. It matches the reachable graph's run budget, so a response that
+	// could never commit fails while rewriting instead of allocating runs it
+	// would have to discard.
+	maxHLSMediaWindowRuns = maxBackfillRuns
 )
 
 // ErrHLSPlaylistTooLarge is returned when EXT-X-DEFINE variable expansion or playlist
 // rewriting would exceed the configured cumulative output byte budget.
 var ErrHLSPlaylistTooLarge = errors.New("expanded HLS playlist exceeds size limit")
 
-// ErrHLSProxyBudgetExceeded is returned when a single playlist response references more
-// distinct upstream targets than the proxy registry can retain without evicting members of
-// that same response.
+// ErrHLSProxyBudgetExceeded is returned when the targets of active playlists and
+// a staged response cannot fit together in the proxy registry.
 var ErrHLSProxyBudgetExceeded = errors.New("HLS playlist references more targets than the proxy registry can retain")
+
+var errHLSInvalidIV = errors.New("HLS playlist has an invalid IV variable")
 
 // ErrHLSProxyBatchClosed is returned when a staged batch is reused after commit or abort.
 var ErrHLSProxyBatchClosed = errors.New("HLS proxy batch is already closed")
@@ -50,9 +76,10 @@ var (
 	// instead of only a comma or blank, so no other separator byte can keep
 	// "URI=" / "SERVER-URI=" out of the checks below. The captured leading byte is part
 	// of the match, so the rewrite loops below pass it through unchanged.
-	hlsQuotedAttribute = regexp.MustCompile(`(?:^|[^A-Za-z0-9_-])([A-Za-z0-9-]+[ \t]*=[ \t]*"[^"]*")`)
-	hlsVariableName    = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
-	hlsUnquotedURI     = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_-])(URI|SERVER-URI)[ \t]*=`)
+	hlsQuotedAttribute     = regexp.MustCompile(`(?:^|[^A-Za-z0-9_-])([A-Za-z0-9-]+[ \t]*=[ \t]*"[^"]*")`)
+	hlsQuotedOrIVAttribute = regexp.MustCompile(`(?:^|[^A-Za-z0-9_-])([A-Za-z0-9-]+[ \t]*=[ \t]*"[^"]*"|IV[ \t]*=[^,]*)`)
+	hlsVariableName        = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
+	hlsUnquotedURI         = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_-])(URI|SERVER-URI)[ \t]*=`)
 )
 
 // hlsForbiddenSeparator rejects NUL, VT and FF, which some players treat as
@@ -234,20 +261,47 @@ func hlsReferenceOrigin(baseURL *url.URL, raw string) string {
 	return ""
 }
 
+type hlsResourceType uint8
+
+const (
+	hlsResourceUnknown hlsResourceType = iota
+	hlsResourcePlaylist
+	hlsResourceSegment
+	hlsResourceInit
+	hlsResourceKey
+	hlsResourceOther
+)
+
+type hlsReferenceRole uint8
+
+const (
+	hlsReferenceRegular hlsReferenceRole = iota
+	hlsReferenceFullSegment
+	hlsReferenceRenditionReport
+	hlsReferenceActiveMap
+	hlsReferenceActiveKey
+)
+
+func (kind hlsResourceType) isPlaylist(path string) bool {
+	return kind == hlsResourcePlaylist || (kind == hlsResourceUnknown && isKnownPlaylistPath(path))
+}
+
 type hlsProxyTarget struct {
+	kind      hlsResourceType
 	url       string
 	inherited HLSVariables
 	recent    *list.Element
 }
 
 type hlsProxyTargetKey struct {
+	kind              hlsResourceType
 	url               string
 	definitions       string
 	staticDefinitions string
 }
 
-func hlsTargetKey(rawURL string, vars HLSVariables) hlsProxyTargetKey {
-	return hlsProxyTargetKey{rawURL, vars.definitions, vars.staticDefinitions}
+func hlsTargetKey(rawURL string, vars HLSVariables, kind hlsResourceType) hlsProxyTargetKey {
+	return hlsProxyTargetKey{kind, rawURL, vars.definitions, vars.staticDefinitions}
 }
 
 // HLSProxyTargets maps opaque capabilities to upstream URLs and their inherited variables.
@@ -255,10 +309,77 @@ func hlsTargetKey(rawURL string, vars HLSVariables) hlsProxyTargetKey {
 type HLSProxyTargets struct {
 	mu         sync.Mutex
 	targets    map[string]hlsProxyTarget
-	tokens     map[hlsProxyTargetKey]string
+	tokenKey   *hlsProxyTokenKey
 	recent     list.List
 	rootToken  string
 	totalBytes int
+	// Keep the latest generation of each playlist reachable from the root.
+	// Superseded targets remain available via the LRU while capacity allows.
+	generations map[string]hlsPlaylistGeneration
+	protected   map[string]struct{}
+	// Keep a bounded LRU of recent generations for playlists not followed from
+	// the root (e.g. EXT-X-RENDITION-REPORT targets) so delta merges retain
+	// their prior window without pinning retired root renditions.
+	recentGens     map[string]*list.Element
+	recentGenOrder list.List
+	recentGenRuns  int
+	// keySets canonicalizes key-token snapshots across every committed
+	// generation, active or detached, so reloads that rotate between the same
+	// key sets share one exact-size slice. keyRefs bounds the total token
+	// references those snapshots retain; merge and backfill keep runs from
+	// earlier reloads, so per-window accounting alone would let successive
+	// deltas accumulate thousands of independently allocated key sets.
+	keySets map[string][]string
+	// keySetIDs maps an interned snapshot's first-token address to its content
+	// ID. Commits and budget passes reuse that identity instead of joining (and
+	// hashing) the same thousands of tokens once per run.
+	keySetIDs map[*string]string
+	keyRefs   int
+	// resetCandidates tracks the first full reload of each playlist whose window
+	// lies below the retained timeline: entirely below its media sequences, or a
+	// fixed-start EVENT playlist that regrew a shorter window from the same
+	// first sequence. A second reload advancing the live edge confirms the
+	// origin restarted its sequence, so the obsolete window is replaced instead
+	// of being pinned by every later reload.
+	resetCandidates map[string]hlsResetCandidate
+	fetchSeq        atomic.Uint64
+}
+
+// hlsResetCandidate is the first full reload observed below the retained
+// window's media-sequence range. end records that observation's live edge so a
+// later reload can only confirm the reset by moving the edge forward: a
+// reordered window whose start merely advanced is not a restarted timeline.
+type hlsResetCandidate struct {
+	start, end uint64
+	fetchSeq   uint64
+}
+
+func (a *HLSProxyTargets) nextFetchSeq() uint64 {
+	return a.fetchSeq.Add(1)
+}
+
+type hlsProxyTokenKey [32]byte
+
+func (a *HLSProxyTargets) tokenKeyLocked() *hlsProxyTokenKey {
+	if a.tokenKey == nil {
+		a.tokenKey = new(hlsProxyTokenKey)
+		_, _ = rand.Read(a.tokenKey[:])
+	}
+	return a.tokenKey
+}
+
+// Derive the same opaque token in every staged batch without publishing a
+// target or reserving registry space. Length prefixes distinguish the fields.
+func (secret *hlsProxyTokenKey) token(key hlsProxyTargetKey) string {
+	mac := hmac.New(sha256.New, secret[:])
+	_, _ = mac.Write([]byte{byte(key.kind)})
+	var size [8]byte
+	for _, field := range [...]string{key.url, key.definitions, key.staticDefinitions} {
+		binary.BigEndian.PutUint64(size[:], uint64(len(field)))
+		_, _ = mac.Write(size[:])
+		_, _ = io.WriteString(mac, field)
+	}
+	return hex.EncodeToString(mac.Sum(nil)[:16])
 }
 
 func (a *HLSProxyTargets) Register(rawURL string, inherited HLSVariables) string {
@@ -271,11 +392,12 @@ func (a *HLSProxyTargets) RegisterRoot(rawURL string, inherited HLSVariables) st
 }
 
 func (a *HLSProxyTargets) register(rawURL string, inherited HLSVariables, root bool) string {
-	key := hlsTargetKey(rawURL, inherited)
+	key := hlsTargetKey(rawURL, inherited, hlsResourceUnknown)
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if token, ok := a.tokens[key]; ok {
-		a.recent.MoveToFront(a.targets[token].recent)
+	token := a.tokenKeyLocked().token(key)
+	if target, ok := a.targets[token]; ok {
+		a.recent.MoveToFront(target.recent)
 		if root {
 			a.rootToken = token
 		}
@@ -283,30 +405,13 @@ func (a *HLSProxyTargets) register(rawURL string, inherited HLSVariables, root b
 	}
 	if a.targets == nil {
 		a.targets = make(map[string]hlsProxyTarget, 16)
-		a.tokens = make(map[hlsProxyTargetKey]string, 16)
 	}
-	var b [16]byte
-	_, _ = rand.Read(b[:])
-	token := hex.EncodeToString(b[:])
 	a.targets[token] = hlsProxyTarget{url: rawURL, inherited: inherited, recent: a.recent.PushFront(token)}
-	a.tokens[key] = token
 	a.totalBytes += len(rawURL) + len(inherited.definitions)
 	if root {
 		a.rootToken = token
 	}
-	for len(a.targets) > maxHLSProxyTargets || (a.totalBytes > maxHLSProxyRegistryBytes && len(a.targets) > 1) {
-		oldest := a.recent.Back()
-		if oldest == nil {
-			break
-		}
-		if oldest.Value == a.rootToken {
-			oldest = oldest.Prev()
-		}
-		if oldest == nil {
-			break
-		}
-		a.evictLocked(oldest)
-	}
+	a.trimLocked(a.protected)
 	return token
 }
 
@@ -318,21 +423,24 @@ func (a *HLSProxyTargets) evictLocked(node *list.Element) {
 		return
 	}
 	delete(a.targets, token)
-	key := hlsTargetKey(target.url, target.inherited)
-	if a.tokens[key] == token {
-		delete(a.tokens, key)
-	}
 	a.totalBytes -= len(target.url) + len(target.inherited.definitions)
+	a.deleteRecentGenerationLocked(token)
+	delete(a.resetCandidates, token)
 }
 
 func (a *HLSProxyTargets) Lookup(token string) (string, HLSVariables, bool) {
+	target, ok := a.lookup(token)
+	return target.url, target.inherited, ok
+}
+
+func (a *HLSProxyTargets) lookup(token string) (hlsProxyTarget, bool) {
 	a.mu.Lock()
 	target, ok := a.targets[token]
 	if ok {
 		a.recent.MoveToFront(target.recent)
 	}
 	a.mu.Unlock()
-	return target.url, target.inherited, ok
+	return target, ok
 }
 
 // Clear releases all registered targets.
@@ -340,10 +448,19 @@ func (a *HLSProxyTargets) Clear() {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.targets = nil
-	a.tokens = nil
+	a.tokenKey = nil
 	a.recent.Init()
 	a.rootToken = ""
 	a.totalBytes = 0
+	a.generations = nil
+	a.protected = nil
+	a.recentGens = nil
+	a.recentGenOrder.Init()
+	a.recentGenRuns = 0
+	a.keySets = nil
+	a.keySetIDs = nil
+	a.keyRefs = 0
+	a.resetCandidates = nil
 }
 
 // pinnedCountLocked reports how many registered entries the LRU may never evict (the root).
@@ -374,25 +491,31 @@ func (a *HLSProxyTargets) pinnedBytesLocked() int {
 // A batch is owned by the goroutine that rewrites one playlist and must not be shared.
 type HLSProxyBatch struct {
 	registry  *HLSProxyTargets
+	tokenKey  *hlsProxyTokenKey
 	countCap  int
 	bytesCap  int
 	entries   []hlsBatchEntry
 	index     map[hlsProxyTargetKey]int
 	usedBytes int
 	closed    bool
+	owner     string
+	fetchSeq  uint64
+	window    hlsMediaWindow
 }
 
 type hlsBatchEntry struct {
-	key       hlsProxyTargetKey
-	token     string
-	url       string
-	inherited HLSVariables
-	size      int
+	key         hlsProxyTargetKey
+	token       string
+	inherited   HLSVariables
+	size        int
+	follow      bool
+	fullSegment bool
 }
 
 // NewBatch starts a staged registration set sized by the registry's non-pinned capacity.
 func (a *HLSProxyTargets) NewBatch() *HLSProxyBatch {
 	a.mu.Lock()
+	tokenKey := a.tokenKeyLocked()
 	countCap := maxHLSProxyTargets - a.pinnedCountLocked()
 	bytesCap := maxHLSProxyRegistryBytes - a.pinnedBytesLocked()
 	a.mu.Unlock()
@@ -404,6 +527,7 @@ func (a *HLSProxyTargets) NewBatch() *HLSProxyBatch {
 	}
 	return &HLSProxyBatch{
 		registry: a,
+		tokenKey: tokenKey,
 		countCap: countCap,
 		bytesCap: bytesCap,
 		index:    make(map[hlsProxyTargetKey]int, 16),
@@ -418,40 +542,39 @@ func (a *HLSProxyTargets) NewBatch() *HLSProxyBatch {
 // registered: Commit may never evict a member of its own batch, so the protected set is
 // the pinned root plus every staged target and that whole set must fit the registry.
 func (b *HLSProxyBatch) Register(rawURL string, inherited HLSVariables) (string, error) {
+	return b.registerReference(rawURL, inherited, hlsResourceUnknown, hlsReferenceRegular)
+}
+
+func (b *HLSProxyBatch) registerReference(rawURL string, inherited HLSVariables, kind hlsResourceType, role hlsReferenceRole) (string, error) {
 	if b == nil || b.registry == nil || b.closed {
 		return "", ErrHLSProxyBatchClosed
 	}
-	key := hlsTargetKey(rawURL, inherited)
-	if i, ok := b.index[key]; ok {
-		return b.entries[i].token, nil
-	}
-	// Reject before doing any bookkeeping: a crafted manifest must not be able to stage
-	// 16+ MiB of duplicate or oversized URLs ahead of the failure.
-	size := len(rawURL) + len(inherited.definitions)
-	if len(b.entries) >= b.countCap || b.usedBytes+size > b.bytesCap {
-		return "", ErrHLSProxyBudgetExceeded
-	}
-
-	reg := b.registry
-	reg.mu.Lock()
-	if token, ok := reg.tokens[key]; ok {
-		if target, live := reg.targets[token]; live {
-			reg.recent.MoveToFront(target.recent)
-			reg.mu.Unlock()
-			return token, b.stage(hlsBatchEntry{key: key, token: token, url: rawURL, inherited: inherited, size: size})
+	key := hlsTargetKey(rawURL, inherited, kind)
+	i, staged := b.index[key]
+	if !staged {
+		i = len(b.entries)
+		if err := b.stage(hlsBatchEntry{key: key, inherited: inherited, size: len(rawURL) + len(inherited.definitions)}); err != nil {
+			return "", err
 		}
 	}
-	reg.mu.Unlock()
-
-	var raw [16]byte
-	_, _ = rand.Read(raw[:])
-	token := hex.EncodeToString(raw[:])
-	return token, b.stage(hlsBatchEntry{key: key, token: token, url: rawURL, inherited: inherited, size: size})
+	entry := &b.entries[i]
+	token := entry.token
+	entry.follow = entry.follow || (role != hlsReferenceRenditionReport && (kind == hlsResourcePlaylist || kind == hlsResourceUnknown))
+	switch role {
+	case hlsReferenceFullSegment:
+		entry.fullSegment = true
+		if !b.window.addSegment(token) {
+			return "", ErrHLSProxyBudgetExceeded
+		}
+	case hlsReferenceActiveMap:
+		b.window.setActiveMap(token)
+	case hlsReferenceActiveKey:
+		b.window.setActiveKey(token)
+	}
+	return token, nil
 }
 
-// stage appends one entry, re-checking the batch budget immediately before the append so
-// an oversized EXT-X-DEFINE payload (a definitions block counts against the registry byte
-// budget exactly like the URL does) can never be half-committed.
+// stage checks the batch budget before deriving and storing a token.
 func (b *HLSProxyBatch) stage(entry hlsBatchEntry) error {
 	if b.closed {
 		return ErrHLSProxyBatchClosed
@@ -459,83 +582,1147 @@ func (b *HLSProxyBatch) stage(entry hlsBatchEntry) error {
 	if len(b.entries) >= b.countCap || b.usedBytes+entry.size > b.bytesCap {
 		return ErrHLSProxyBudgetExceeded
 	}
+	entry.token = b.tokenKey.token(entry.key)
 	b.index[entry.key] = len(b.entries)
 	b.entries = append(b.entries, entry)
 	b.usedBytes += entry.size
 	return nil
 }
 
-// Abort discards every staged target. Nothing was published, so the registry is unchanged.
+// Abort discards every staged target without publishing it.
 func (b *HLSProxyBatch) Abort() {
-	if b == nil {
-		return
+	if b != nil {
+		b.close()
 	}
+}
+
+func (b *HLSProxyBatch) close() {
 	b.closed = true
 	b.entries = nil
 	b.index = nil
 	b.usedBytes = 0
+	b.fetchSeq = 0
+	b.window = hlsMediaWindow{}
 }
 
-// Commit publishes every staged target, then evicts older targets (never the pinned root
-// and never a member of this batch) until the registry is back within its budget.
-//
-// The protected set is re-verified under the registry lock before publishing: the pinned
-// root may have moved (or other manifests may have filled the registry) since NewBatch.
-// Eviction can never remove a protected member, so an over-budget protected set is
-// rejected as a whole and nothing is published.
+// Commit verifies the combined budget and publishes the batch atomically.
 func (b *HLSProxyBatch) Commit() error {
 	if b == nil || b.registry == nil || b.closed {
 		return ErrHLSProxyBatchClosed
 	}
+	if b.window.keyBudgetExceeded {
+		return ErrHLSProxyBudgetExceeded
+	}
 	reg := b.registry
 	reg.mu.Lock()
 	defer reg.mu.Unlock()
-	if reg.pinnedCountLocked()+len(b.entries) > maxHLSProxyTargets ||
-		reg.pinnedBytesLocked()+b.usedBytes > maxHLSProxyRegistryBytes {
+	if reg.tokenKey != b.tokenKey {
+		return ErrHLSProxyBatchClosed
+	}
+	active := reg.protected
+	generations := reg.generations
+	staged := make(map[string]struct{}, len(b.entries))
+	for _, entry := range b.entries {
+		staged[entry.token] = struct{}{}
+	}
+	var (
+		effectiveGen     hlsPlaylistGeneration
+		stale            bool
+		reachable        bool
+		resetCandidate   hlsResetCandidate
+		confirmedRestart bool
+		deadDetached     []string
+	)
+	if b.owner != "" {
+		if _, present := reg.targets[b.owner]; !present {
+			return ErrHLSProxyBatchClosed
+		}
+		// Canonicalize the staged window's key snapshots against the
+		// registry-wide interner before the merge copies them into the
+		// generation. Merged and backfilled runs keep snapshots from earlier
+		// reloads, so interning here is what lets an identical key set share one
+		// exact-size allocation across generations instead of accumulating one
+		// separately budgeted set per reload.
+		keySets := maps.Clone(reg.keySets)
+		if keySets == nil {
+			keySets = make(map[string][]string, len(b.window.keySets))
+		}
+		canonical := make(map[*string][]string, len(b.window.keySets))
+		for i := range b.window.segments {
+			run := &b.window.segments[i]
+			run.keyTokens = internHLSKeySnapshot(keySets, canonical, b.window.keySetIDs, run.keyTokens)
+			run.mapKeyTokens = internHLSKeySnapshot(keySets, canonical, b.window.keySetIDs, run.mapKeyTokens)
+		}
+		prior, hasPrior := reg.lookupPriorGenerationLocked(b.owner)
+		incoming := b.generation(prior)
+		resetCandidate = reg.resetCandidates[b.owner]
+		fromOldTimeline := incoming.fetchSeq > 0 && incoming.fetchSeq < prior.timelineFloorFetchSeq
+		stale = hasPrior && isStaleHLSGeneration(prior, incoming)
+		incoming.timelineFloorFetchSeq = prior.timelineFloorFetchSeq
+		switch {
+		case fromOldTimeline:
+			effectiveGen = prior
+		case stale:
+			var restarted bool
+			if b.window.skipped == 0 {
+				resetCandidate, restarted = advanceHLSResetCandidate(resetCandidate, prior, incoming)
+			}
+			if restarted {
+				confirmedRestart = true
+				stale = false
+				incoming.timelineFloorFetchSeq = incoming.fetchSeq
+				effectiveGen = incoming
+			} else {
+				// Backfill only the skipped interval. Fetch order still belongs
+				// to the response that supplied the retained explicit runs.
+				effectiveGen = backfillHLSSkippedSegments(prior, incoming)
+			}
+		default:
+			if incoming.fetchSeq >= resetCandidate.fetchSeq {
+				resetCandidate = hlsResetCandidate{}
+			}
+			effectiveGen = incoming
+			if incoming.fetchSeq == 0 {
+				effectiveGen.fetchSeq = prior.fetchSeq
+			}
+		}
+		// Record the restart observation before any budget check can reject the
+		// staged response. The observation describes the origin, not this
+		// publication: an over-budget reload must still let the next one confirm
+		// the reset. A confirmed restart only clears its candidate once the
+		// replacement actually commits; otherwise an over-budget confirmation
+		// would discard the proof and the next reload would be treated as a
+		// first observation again. The active generation and its segments stay
+		// untouched until a confirmed replacement fits the budget.
+		if !confirmedRestart {
+			if resetCandidate.fetchSeq == 0 {
+				delete(reg.resetCandidates, b.owner)
+			} else {
+				if reg.resetCandidates == nil {
+					reg.resetCandidates = make(map[string]hlsResetCandidate, 4)
+				}
+				reg.resetCandidates[b.owner] = resetCandidate
+			}
+		}
+		var err error
+		generations, active, deadDetached, err = reg.reachableGenerationsLocked(b.owner, effectiveGen, staged)
+		if err != nil {
+			return err
+		}
+		_, reachable = generations[b.owner]
+		if hlsGenerationKeyRefs(generations) > maxHLSKeySnapshotRefs {
+			return ErrHLSProxyBudgetExceeded
+		}
+	}
+
+	// Even an unrouted batch, a stale out-of-order reload, or an in-flight
+	// request to a detached/rendition-report playlist must publish a complete
+	// response without evicting newer active generations. Its own non-active
+	// targets age out with ordinary LRU entries.
+	protected := active
+	if b.owner == "" || !reachable || stale {
+		var extra int
+		if b.owner != "" && !reachable && stale {
+			// Prefer the effective (newer) generation's already-published URLs
+			// over the stale response's own targets. The stale response is out
+			// of order; its newer sibling must not lose its LL-HLS parts or
+			// rotated segment URLs to it.
+			extra = len(effectiveGen.segments) + len(effectiveGen.references) + 2
+		} else {
+			extra = len(b.entries) + 2
+			if b.owner != "" && !reachable && !stale && b.window.skipped > 0 {
+				extra += len(effectiveGen.segments)
+			}
+		}
+		protected = make(map[string]struct{}, len(active)+extra)
+		maps.Copy(protected, active)
+		if reg.rootToken != "" {
+			protected[reg.rootToken] = struct{}{}
+		}
+		if b.owner != "" {
+			protected[b.owner] = struct{}{}
+		}
+		if b.owner != "" && !reachable && stale {
+			reg.addGenerationDepsLocked(protected, effectiveGen)
+		} else {
+			for _, entry := range b.entries {
+				protected[entry.token] = struct{}{}
+			}
+			if b.owner != "" && !reachable && !stale && b.window.skipped > 0 {
+				reg.addSegmentDepsLocked(protected, effectiveGen.segments)
+			}
+		}
+	}
+	// Every target this response emits must survive its own Commit, including
+	// entries that were already registered outside the protected graph. Charge
+	// the union of the protected set and every staged token once, and trim with
+	// that exact union, so publishing the response can never evict one of its
+	// own capabilities. Otherwise the proxy would answer 200 with dead URLs.
+	budget := make(map[string]struct{}, len(protected)+len(b.entries))
+	maps.Copy(budget, protected)
+	stagedSize := make(map[string]int, len(b.entries))
+	for _, entry := range b.entries {
+		budget[entry.token] = struct{}{}
+		stagedSize[entry.token] = entry.size
+	}
+	required := len(budget)
+	size := 0
+	for token := range budget {
+		if target, live := reg.targets[token]; live {
+			size += len(target.url) + len(target.inherited.definitions)
+		} else {
+			size += stagedSize[token]
+		}
+	}
+	// Reject the whole reload before publishing anything when the response's own
+	// targets and the protected set cannot fit together.
+	if required > maxHLSProxyTargets || size > maxHLSProxyRegistryBytes {
 		return ErrHLSProxyBudgetExceeded
+	}
+	// The replacement fits and is about to publish, so a confirmed restart now
+	// retires its candidate. Until here the candidate is kept so a confirmation
+	// rejected over budget can be retried by a later reload that fits.
+	if confirmedRestart {
+		delete(reg.resetCandidates, b.owner)
+	}
+	// Detached generations whose dependencies aged out are dropped only once the
+	// whole commit fits. An over-budget reload must leave every cache and
+	// generation it inspected exactly as it found them.
+	for _, token := range deadDetached {
+		reg.deleteRecentGenerationLocked(token)
 	}
 	if reg.targets == nil {
 		reg.targets = make(map[string]hlsProxyTarget, 16)
-		reg.tokens = make(map[hlsProxyTargetKey]string, 16)
 	}
-	protected := make(map[string]struct{}, len(b.entries))
-	for i := range b.entries {
-		entry := &b.entries[i]
-		// Another commit may have changed the key's preferred token since this
-		// response was rendered. Reuse this exact token's node when it is live.
-		if target, live := reg.targets[entry.token]; live {
+	for _, entry := range b.entries {
+		token := entry.token
+		if target, live := reg.targets[token]; live {
 			reg.recent.MoveToFront(target.recent)
 		} else {
-			reg.targets[entry.token] = hlsProxyTarget{url: entry.url, inherited: entry.inherited, recent: reg.recent.PushFront(entry.token)}
+			reg.targets[token] = hlsProxyTarget{kind: entry.key.kind, url: entry.key.url, inherited: entry.inherited, recent: reg.recent.PushFront(token)}
 			reg.totalBytes += entry.size
 		}
-		reg.tokens[entry.key] = entry.token
-		protected[entry.token] = struct{}{}
 	}
-	for len(reg.targets) > maxHLSProxyTargets || (reg.totalBytes > maxHLSProxyRegistryBytes && len(reg.targets) > 1) {
-		oldest := reg.recent.Back()
-		for oldest != nil {
-			token := oldest.Value.(string)
-			if token == reg.rootToken {
-				oldest = oldest.Prev()
-				continue
+	if b.owner != "" && !reachable {
+		if !stale {
+			reg.refreshSegmentDepsLocked(effectiveGen.segments)
+			for _, entry := range b.entries {
+				reg.touchLocked(entry.token)
 			}
-			if _, keep := protected[token]; keep {
-				oldest = oldest.Prev()
-				continue
+		} else {
+			// The stale response must not age the newer generation out of the
+			// LRU. Refresh every still-live dependency, including the reference
+			// entries (LL-HLS part URLs, keys, maps) that are not runs.
+			reg.refreshSegmentDepsLocked(effectiveGen.segments)
+			for _, ref := range effectiveGen.references {
+				reg.touchLocked(ref.token)
 			}
-			break
 		}
+	}
+	if b.owner != "" {
+		for tok, prevGen := range reg.generations {
+			if _, stillReachable := generations[tok]; !stillReachable {
+				if _, stillProtected := active[tok]; stillProtected {
+					reg.putRecentGenerationLocked(tok, prevGen)
+				}
+			}
+		}
+		if reachable {
+			reg.deleteRecentGenerationLocked(b.owner)
+		} else {
+			reg.putRecentGenerationLocked(b.owner, effectiveGen)
+		}
+	}
+	for tok := range generations {
+		// A generation promoted from the recent-detached cache into the root
+		// reachable graph is now protected by `active`; its recent copy would
+		// only double the run budget.
+		reg.deleteRecentGenerationLocked(tok)
+	}
+	reg.generations = generations
+	reg.protected = active
+	reg.trimLocked(budget)
+	reg.rebuildKeySnapshotsLocked()
+	// Detached history is best-effort. Drop its oldest generations until the
+	// key snapshots retained by the whole registry fit the budget; active
+	// generations were already checked before anything was published.
+	for reg.keyRefs > maxHLSKeySnapshotRefs {
+		oldest := reg.recentGenOrder.Back()
 		if oldest == nil {
 			break
 		}
-		reg.evictLocked(oldest)
+		entry := oldest.Value.(hlsRecentGeneration)
+		reg.recentGenRuns -= len(entry.gen.segments)
+		reg.recentGenOrder.Remove(oldest)
+		delete(reg.recentGens, entry.token)
+		reg.rebuildKeySnapshotsLocked()
 	}
-	b.closed = true
-	b.entries = nil
-	b.index = nil
-	b.usedBytes = 0
+	b.close()
 	return nil
+}
+
+func (a *HLSProxyTargets) touchLocked(token string) {
+	if target, live := a.targets[token]; live {
+		a.recent.MoveToFront(target.recent)
+	}
+}
+
+// hlsSegmentDeps walks each segment, map and distinct immutable key snapshot.
+func hlsSegmentDeps(segments []hlsSegmentRun, visitedSnapshots map[*string]struct{}) iter.Seq[string] {
+	return func(yield func(string) bool) {
+		for _, seg := range segments {
+			if !yield(seg.token) || seg.mapToken != "" && !yield(seg.mapToken) {
+				return
+			}
+			for _, snapshot := range [2][]string{seg.mapKeyTokens, seg.keyTokens} {
+				if !visitHLSKeySnapshot(visitedSnapshots, snapshot) {
+					continue
+				}
+				for _, token := range snapshot {
+					if !yield(token) {
+						return
+					}
+				}
+			}
+		}
+	}
+}
+
+func (a *HLSProxyTargets) refreshSegmentDepsLocked(segments []hlsSegmentRun) {
+	visitedSnapshots := make(map[*string]struct{})
+	for token := range hlsSegmentDeps(segments, visitedSnapshots) {
+		a.touchLocked(token)
+	}
+}
+
+func (a *HLSProxyTargets) addSegmentDepsLocked(protected map[string]struct{}, segments []hlsSegmentRun) {
+	visitedSnapshots := make(map[*string]struct{})
+	for token := range hlsSegmentDeps(segments, visitedSnapshots) {
+		if _, live := a.targets[token]; live {
+			protected[token] = struct{}{}
+		}
+	}
+}
+
+// addGenerationDepsLocked protects every still-live reference and segment
+// dependency of a generation.
+func (a *HLSProxyTargets) addGenerationDepsLocked(protected map[string]struct{}, generation hlsPlaylistGeneration) {
+	for _, ref := range generation.references {
+		if _, live := a.targets[ref.token]; live {
+			protected[ref.token] = struct{}{}
+		}
+	}
+	a.addSegmentDepsLocked(protected, generation.segments)
+}
+
+type hlsRecentGeneration struct {
+	token string
+	gen   hlsPlaylistGeneration
+}
+
+func (a *HLSProxyTargets) lookupPriorGenerationLocked(owner string) (hlsPlaylistGeneration, bool) {
+	if gen, ok := a.generations[owner]; ok {
+		return gen, true
+	}
+	if elem, ok := a.recentGens[owner]; ok {
+		return elem.Value.(hlsRecentGeneration).gen, true
+	}
+	return hlsPlaylistGeneration{}, false
+}
+
+// hlsResetObservation reports whether a stale reload looks like a restarted
+// timeline: either its whole window lies below the retained range, or it is a
+// fixed-start EVENT playlist that regrew a shorter window from the same first
+// media sequence.
+func hlsResetObservation(prior, incoming hlsPlaylistGeneration) bool {
+	if !prior.hasWindow || !incoming.hasWindow || !incoming.hasEnd {
+		return false
+	}
+	if incoming.windowEnd < prior.windowStart {
+		return true
+	}
+	return prior.hasEnd && incoming.windowStart == prior.windowStart && incoming.windowEnd < prior.windowEnd
+}
+
+// hlsResetTimelineChanged reports whether the incoming window serves a
+// different segment identity than the retained generation at any media
+// sequence the two windows share. A fixed-start EVENT playlist that regrew
+// from the same first sequence may otherwise be indistinguishable from a
+// shorter, stale copy of the retained window.
+func hlsResetTimelineChanged(prior, incoming hlsPlaylistGeneration) bool {
+	for i, j := 0, 0; i < len(incoming.segments) && j < len(prior.segments); {
+		cur, old := incoming.segments[i], prior.segments[j]
+		switch {
+		case cur.last < old.first:
+			i++
+		case old.last < cur.first:
+			j++
+		case cur.token != old.token:
+			return true
+		case cur.last <= old.last:
+			i++
+		default:
+			j++
+		}
+	}
+	return false
+}
+
+// advanceHLSResetCandidate requires two full reloads ordered by fetch start.
+// Both windows must lie below the retained timeline, but can have a gap when
+// the origin advances between reloads. A confirmation must also move the live
+// edge forward and, for a fixed-start EVENT playlist whose start sequence never
+// changes, serve segment identities that differ from the retained generation;
+// otherwise a reordered or shortened copy of the retained window could discard
+// a live window the origin is still serving.
+func advanceHLSResetCandidate(candidate hlsResetCandidate, prior, incoming hlsPlaylistGeneration) (hlsResetCandidate, bool) {
+	if !hlsResetObservation(prior, incoming) ||
+		incoming.fetchSeq <= prior.fetchSeq || incoming.fetchSeq <= candidate.fetchSeq {
+		return candidate, false
+	}
+	if candidate.fetchSeq == 0 {
+		return hlsResetCandidate{start: incoming.windowStart, end: incoming.windowEnd, fetchSeq: incoming.fetchSeq}, false
+	}
+	if incoming.windowEnd <= candidate.end {
+		// The live edge moved backward: this is an out-of-order or stale
+		// sibling, not confirmation of a new timeline.
+		return candidate, false
+	}
+	if prior.hasEnd && incoming.windowStart == prior.windowStart && incoming.windowEnd < prior.windowEnd &&
+		!hlsResetTimelineChanged(prior, incoming) {
+		return candidate, false
+	}
+	return hlsResetCandidate{}, true
+}
+
+func (a *HLSProxyTargets) deleteRecentGenerationLocked(token string) {
+	elem, ok := a.recentGens[token]
+	if !ok {
+		return
+	}
+	entry := elem.Value.(hlsRecentGeneration)
+	a.recentGenRuns -= len(entry.gen.segments)
+	a.recentGenOrder.Remove(elem)
+	delete(a.recentGens, token)
+}
+
+func (a *HLSProxyTargets) putRecentGenerationLocked(token string, gen hlsPlaylistGeneration) {
+	if len(gen.segments) > maxRecentDetachedRuns {
+		a.deleteRecentGenerationLocked(token)
+		return
+	}
+	if a.recentGens == nil {
+		a.recentGens = make(map[string]*list.Element, maxRecentDetachedGenerations)
+	}
+	if elem, ok := a.recentGens[token]; ok {
+		old := elem.Value.(hlsRecentGeneration)
+		a.recentGenRuns -= len(old.gen.segments)
+		elem.Value = hlsRecentGeneration{token: token, gen: gen}
+		a.recentGenRuns += len(gen.segments)
+		a.recentGenOrder.MoveToFront(elem)
+	} else {
+		elem := a.recentGenOrder.PushFront(hlsRecentGeneration{token: token, gen: gen})
+		a.recentGens[token] = elem
+		a.recentGenRuns += len(gen.segments)
+	}
+	for len(a.recentGens) > maxRecentDetachedGenerations || a.recentGenRuns > maxRecentDetachedRuns {
+		oldest := a.recentGenOrder.Back()
+		if oldest == nil {
+			break
+		}
+		entry := oldest.Value.(hlsRecentGeneration)
+		a.recentGenRuns -= len(entry.gen.segments)
+		a.recentGenOrder.Remove(oldest)
+		delete(a.recentGens, entry.token)
+	}
+}
+
+// Map each input snapshot directly to its canonical slice. Looking up a
+// content ID is only necessary the first time we see the input address.
+func internHLSKeySnapshot(sets map[string][]string, canonical map[*string][]string, ids map[*string]string, tokens []string) []string {
+	if len(tokens) == 0 {
+		return nil
+	}
+	key := &tokens[0]
+	if shared, ok := canonical[key]; ok {
+		return shared
+	}
+	id, ok := ids[key]
+	if !ok {
+		id = strings.Join(tokens, "\x00")
+	}
+	shared, ok := sets[id]
+	if !ok {
+		shared = make([]string, len(tokens))
+		copy(shared, tokens)
+		sets[id] = shared
+	}
+	canonical[key] = shared
+	return shared
+}
+
+func visitHLSKeySnapshot(visitedSnapshots map[*string]struct{}, snapshot []string) bool {
+	if len(snapshot) == 0 {
+		return false
+	}
+	key := &snapshot[0]
+	if _, visited := visitedSnapshots[key]; visited {
+		return false
+	}
+	visitedSnapshots[key] = struct{}{}
+	return true
+}
+
+func equalHLSKeySnapshots(a, b []string) bool {
+	return len(a) == len(b) && (len(a) == 0 || &a[0] == &b[0] || slices.Equal(a, b))
+}
+
+// hlsGenerationKeyRefs counts the distinct key-token references retained by a
+// set of generations. Committed snapshots are interned by content, so every run
+// sharing a key set shares one backing array and one address identity; counting
+// addresses avoids re-joining every run's tokens under the registry mutex.
+func hlsGenerationKeyRefs(generations map[string]hlsPlaylistGeneration) int {
+	visitedSnapshots := make(map[*string]struct{}, 8)
+	refs := 0
+	for _, gen := range generations {
+		for _, seg := range gen.segments {
+			for _, snapshot := range [2][]string{seg.mapKeyTokens, seg.keyTokens} {
+				if visitHLSKeySnapshot(visitedSnapshots, snapshot) {
+					refs += len(snapshot)
+				}
+			}
+		}
+	}
+	return refs
+}
+
+// rebuildKeySnapshotsLocked recomputes the registry-wide interner from every
+// retained generation. Snapshots no committed generation references any more
+// are released here, so replacing a window or dropping a detached generation
+// cannot pin key sets that are no longer reachable. Address identities are
+// rebuilt alongside so later passes never re-join a retained snapshot.
+func (a *HLSProxyTargets) rebuildKeySnapshotsLocked() {
+	sets := make(map[string][]string, 8)
+	ids := make(map[*string]string, 8)
+	visitedSnapshots := make(map[*string]struct{}, 8)
+	refs := 0
+	add := func(gen hlsPlaylistGeneration) {
+		for _, seg := range gen.segments {
+			for _, snapshot := range [2][]string{seg.mapKeyTokens, seg.keyTokens} {
+				if !visitHLSKeySnapshot(visitedSnapshots, snapshot) {
+					continue
+				}
+				key := &snapshot[0]
+				id, interned := a.keySetIDs[key]
+				if !interned {
+					id = strings.Join(snapshot, "\x00")
+				}
+				if _, exists := sets[id]; exists {
+					// A separately allocated snapshot with identical content is
+					// accounted once; commits intern equal sets to one slice.
+					ids[key] = id
+					continue
+				}
+				sets[id] = snapshot
+				ids[key] = id
+				refs += len(snapshot)
+			}
+		}
+	}
+	for _, gen := range a.generations {
+		add(gen)
+	}
+	for elem := a.recentGenOrder.Front(); elem != nil; elem = elem.Next() {
+		add(elem.Value.(hlsRecentGeneration).gen)
+	}
+	a.keySets = sets
+	a.keySetIDs = ids
+	a.keyRefs = refs
+}
+
+// generationDepsLiveLocked reports whether every URL generation published is
+// still available: either registered in the live target map or staged by the
+// batch that is committing right now.
+func (a *HLSProxyTargets) generationDepsLiveLocked(gen hlsPlaylistGeneration, staged map[string]struct{}, snapshotLive map[*string]bool) bool {
+	live := func(token string) bool {
+		if token == "" {
+			return true
+		}
+		if _, ok := a.targets[token]; ok {
+			return true
+		}
+		_, ok := staged[token]
+		return ok
+	}
+	for _, ref := range gen.references {
+		if !live(ref.token) {
+			return false
+		}
+	}
+	for _, seg := range gen.segments {
+		if !live(seg.token) || !live(seg.mapToken) {
+			return false
+		}
+		for _, snapshot := range [2][]string{seg.mapKeyTokens, seg.keyTokens} {
+			if len(snapshot) == 0 {
+				continue
+			}
+			key := &snapshot[0]
+			allLive, checked := snapshotLive[key]
+			if !checked {
+				allLive = true
+				for _, token := range snapshot {
+					if !live(token) {
+						allLive = false
+						break
+					}
+				}
+				snapshotLive[key] = allLive
+			}
+			if !allLive {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+type hlsPlaylistGeneration struct {
+	references []hlsGenerationReference
+	segments   []hlsSegmentRun
+	hasWindow  bool
+	// hasFirstExplicit/firstExplicit delimit the complete skipped interval of a
+	// delta reload: [windowStart, firstExplicit) is the range the playlist
+	// declares as omitted, so an older full reload may fill any uncovered
+	// sub-range inside it without disturbing the newer explicit runs.
+	hasFirstExplicit bool
+	firstExplicit    uint64
+	windowStart      uint64
+	hasEnd           bool
+	windowEnd        uint64 // Inclusive highest media sequence when hasEnd is true.
+	trailingParts    int
+	fetchSeq         uint64
+	// Reloads started before the confirmed reset belong to the old timeline,
+	// even if their media sequence is higher than the current window's.
+	timelineFloorFetchSeq uint64
+}
+
+type hlsGenerationReference struct {
+	token  string
+	follow bool
+}
+
+// Runs keep consecutive byterange segments that use the same URL, init map,
+// and active encryption keys compact.
+type hlsSegmentRun struct {
+	first, last uint64 // Inclusive media sequence numbers in a committed generation.
+	token       string
+	mapToken    string
+	// mapKeyTokens is the key set that was active when mapToken was declared.
+	// RFC 8216bis §4.4.4.4 decrypts an EXT-X-MAP with those keys, which may be
+	// older than the keys of the segment that follows it.
+	mapKeyTokens []string
+	keyTokens    []string // Sorted unique active EXT-X-KEY tokens for this run.
+}
+
+type hlsMediaWindow struct {
+	sequence          uint64
+	hasSequence       bool
+	skipped           uint64
+	invalid           bool
+	trailingParts     int
+	segments          []hlsSegmentRun // Relative to the first explicitly listed segment.
+	activeMap         string
+	activeMapKeys     []string
+	activeKeys        map[string]string
+	pendingKeyFormat  string
+	cachedKeyTokens   []string
+	keyTokensValid    bool
+	keyBudgetExceeded bool
+	// keySets interns immutable key-token snapshots so repeated key sets share
+	// one allocation, and keyRefs bounds the total snapshot storage retained by
+	// this window. keySetIDs keys those snapshots by address so the commit pass
+	// can dedupe them without joining their tokens again.
+	keySets   map[string][]string
+	keySetIDs map[*string]string
+	keyRefs   int
+}
+
+func (w *hlsMediaWindow) setActiveMap(token string) {
+	w.activeMap = token
+	if token == "" {
+		w.activeMapKeys = nil
+	}
+}
+
+// beginActiveMap starts a new EXT-X-MAP declaration and snapshots the keys that
+// are active now. RFC 8216bis §4.4.4.4 decrypts the map with those keys, which
+// may stay older than the keys later media segments rotate to.
+func (w *hlsMediaWindow) beginActiveMap() bool {
+	w.activeMap = ""
+	w.activeMapKeys = w.currentKeyTokens()
+	return !w.keyBudgetExceeded
+}
+
+func (w *hlsMediaWindow) clearActiveKeys() {
+	clear(w.activeKeys)
+	w.pendingKeyFormat = ""
+	w.cachedKeyTokens = nil
+	w.keyTokensValid = true
+}
+
+func (w *hlsMediaWindow) beginActiveKey(format string) {
+	if format == "" {
+		format = "identity"
+	}
+	w.pendingKeyFormat = format
+	if _, existed := w.activeKeys[format]; existed {
+		delete(w.activeKeys, format)
+		w.keyTokensValid = false
+	}
+}
+
+func (w *hlsMediaWindow) setActiveKey(token string) {
+	format := w.pendingKeyFormat
+	if format == "" {
+		format = "identity"
+	}
+	if w.activeKeys == nil {
+		w.activeKeys = make(map[string]string, 2)
+	}
+	if w.activeKeys[format] != token {
+		w.activeKeys[format] = token
+		w.keyTokensValid = false
+	}
+}
+
+func (w *hlsMediaWindow) currentKeyTokens() []string {
+	if w.keyBudgetExceeded {
+		return nil
+	}
+	if !w.keyTokensValid {
+		switch {
+		case len(w.activeKeys) == 0:
+			w.cachedKeyTokens = nil
+		case len(w.activeKeys) > maxHLSKeySnapshotRefs:
+			// Bound the temporary sort buffer by the same limit as a snapshot.
+			w.keyBudgetExceeded = true
+			w.cachedKeyTokens = nil
+		default:
+			tokens := make([]string, 0, len(w.activeKeys))
+			for _, tok := range w.activeKeys {
+				if tok != "" {
+					tokens = append(tokens, tok)
+				}
+			}
+			slices.Sort(tokens)
+			tokens = slices.Compact(tokens)
+			if len(tokens) == 0 {
+				tokens = nil
+			} else {
+				// Intern snapshots by content so a playlist that repeatedly
+				// rotates between the same key sets shares one immutable slice.
+				id := strings.Join(tokens, "\x00")
+				if shared, ok := w.keySets[id]; ok {
+					tokens = shared
+				} else {
+					if w.keyRefs+len(tokens) > maxHLSKeySnapshotRefs {
+						w.keyBudgetExceeded = true
+						w.cachedKeyTokens = nil
+						return nil
+					}
+					// Copy into an exact-size slice. slices.Clip only rewrites
+					// the slice header: the backing array sized for every active
+					// format would stay reachable, and a two-token snapshot could
+					// pin storage allocated for thousands of formats while
+					// keyRefs charges only the two retained tokens.
+					exact := make([]string, len(tokens))
+					copy(exact, tokens)
+					tokens = exact
+					if w.keySets == nil {
+						w.keySets = make(map[string][]string, 4)
+					}
+					w.keySets[id] = tokens
+					w.keyRefs += len(tokens)
+				}
+				if w.keySetIDs == nil {
+					w.keySetIDs = make(map[*string]string, 4)
+				}
+				w.keySetIDs[&tokens[0]] = id
+			}
+			w.cachedKeyTokens = tokens
+		}
+		w.keyTokensValid = true
+	}
+	return w.cachedKeyTokens
+}
+
+// addSegment appends a full segment reference to the window. It reports false
+// once the run budget is reached: alternating URLs repeat the same few targets,
+// so the unique-target budget alone cannot bound a staged response's runs.
+func (w *hlsMediaWindow) addSegment(token string) bool {
+	w.trailingParts = 0
+	keys := w.currentKeyTokens()
+	if w.keyBudgetExceeded {
+		return false
+	}
+	var mapKeys []string
+	if w.activeMap != "" {
+		mapKeys = w.activeMapKeys
+	}
+	var first uint64
+	if n := len(w.segments); n > 0 {
+		last := &w.segments[n-1]
+		if last.token == token && last.mapToken == w.activeMap &&
+			equalHLSKeySnapshots(last.mapKeyTokens, mapKeys) && equalHLSKeySnapshots(last.keyTokens, keys) {
+			last.last++
+			return true
+		}
+		first = last.last + 1
+	}
+	if len(w.segments) >= maxHLSMediaWindowRuns {
+		return false
+	}
+	w.segments = append(w.segments, hlsSegmentRun{
+		first:        first,
+		last:         first,
+		token:        token,
+		mapToken:     w.activeMap,
+		mapKeyTokens: mapKeys,
+		keyTokens:    keys,
+	})
+	return true
+}
+
+func (w *hlsMediaWindow) merge(prior []hlsSegmentRun) ([]hlsSegmentRun, bool) {
+	if w.invalid || w.skipped > math.MaxUint64-w.sequence {
+		return nil, false
+	}
+	start := w.sequence + w.skipped
+	if n := len(w.segments); n > 0 && w.segments[n-1].last > math.MaxUint64-start {
+		return nil, false
+	}
+	var segments []hlsSegmentRun
+	if w.skipped > 0 {
+		// Only the omitted interval survives from the previous window. Keep
+		// absolute sequence numbers even if the prior window covers part of it.
+		for _, run := range prior {
+			if run.last < w.sequence || run.first >= start {
+				continue
+			}
+			run.first = max(run.first, w.sequence)
+			run.last = min(run.last, start-1)
+			segments = append(segments, run)
+		}
+	}
+	segments = slices.Grow(segments, len(w.segments))
+	for _, run := range w.segments {
+		run.first += start
+		run.last += start
+		if n := len(segments); n > 0 {
+			tail := &segments[n-1]
+			if tail.token == run.token && tail.mapToken == run.mapToken &&
+				equalHLSKeySnapshots(tail.mapKeyTokens, run.mapKeyTokens) &&
+				equalHLSKeySnapshots(tail.keyTokens, run.keyTokens) && run.first > 0 && tail.last == run.first-1 {
+				tail.last = run.last
+				continue
+			}
+		}
+		segments = append(segments, run)
+	}
+	return segments, true
+}
+
+func (b *HLSProxyBatch) generation(prior hlsPlaylistGeneration) hlsPlaylistGeneration {
+	segments, tracked := b.window.merge(prior.segments)
+	var references []hlsGenerationReference
+	for _, entry := range b.entries {
+		if !entry.fullSegment || !tracked {
+			references = append(references, hlsGenerationReference{token: entry.token, follow: entry.follow})
+		}
+	}
+	var hasWindow, hasEnd bool
+	var windowStart, windowEnd uint64
+	var hasFirstExplicit bool
+	var firstExplicit uint64
+	if tracked && (b.window.hasSequence || b.window.skipped > 0 || len(b.window.segments) > 0 || b.window.trailingParts > 0) {
+		hasWindow = true
+		windowStart = b.window.sequence
+		start := b.window.sequence + b.window.skipped
+		hasFirstExplicit = true
+		firstExplicit = start
+		if n := len(b.window.segments); n > 0 {
+			hasEnd = true
+			windowEnd = start + b.window.segments[n-1].last
+		} else if b.window.skipped > 0 {
+			hasEnd = true
+			windowEnd = start - 1
+		}
+	}
+	return hlsPlaylistGeneration{
+		references:       references,
+		segments:         segments,
+		hasWindow:        hasWindow,
+		hasFirstExplicit: hasFirstExplicit,
+		firstExplicit:    firstExplicit,
+		windowStart:      windowStart,
+		hasEnd:           hasEnd,
+		windowEnd:        windowEnd,
+		trailingParts:    b.window.trailingParts,
+		fetchSeq:         b.fetchSeq,
+	}
+}
+
+func compareHLSMediaWindow(a, b hlsPlaylistGeneration) int {
+	switch {
+	case a.hasEnd && b.hasEnd:
+		if a.windowEnd < b.windowEnd {
+			return -1
+		}
+		if a.windowEnd > b.windowEnd {
+			return 1
+		}
+	case !a.hasEnd && !b.hasEnd:
+		// Both have no segments yet; compare windowStart below.
+	case a.hasEnd:
+		// a's next MSN is a.windowEnd+1; b's next MSN is b.windowStart.
+		if a.windowEnd >= b.windowStart {
+			return 1
+		}
+		if a.windowEnd+1 < b.windowStart {
+			return -1
+		}
+	default:
+		// b has end, a does not.
+		return -compareHLSMediaWindow(b, a)
+	}
+	// At the same ending media sequence, trailing LL-HLS part progress is the
+	// media progress that matters: a reload whose window merely starts later
+	// must not discard parts the other response already published. Compare part
+	// progress before the window start.
+	if a.trailingParts < b.trailingParts {
+		return -1
+	}
+	if a.trailingParts > b.trailingParts {
+		return 1
+	}
+	if a.windowStart < b.windowStart {
+		return -1
+	}
+	if a.windowStart > b.windowStart {
+		return 1
+	}
+	return 0
+}
+
+func isStaleHLSGeneration(prior, incoming hlsPlaylistGeneration) bool {
+	if incoming.fetchSeq > 0 && incoming.fetchSeq < prior.timelineFloorFetchSeq {
+		return true
+	}
+	if prior.hasWindow && incoming.hasWindow {
+		if cmp := compareHLSMediaWindow(incoming, prior); cmp != 0 {
+			return cmp < 0
+		}
+	}
+	return incoming.fetchSeq > 0 && prior.fetchSeq > 0 && incoming.fetchSeq < prior.fetchSeq
+}
+
+// backfillHLSSkippedSegments fills uncovered media-sequence ranges from a
+// delayed full reload. A delta reload declares [windowStart, firstExplicit) as
+// skipped and retains whatever the prior window supplied there. When an older
+// full reload arrives late, every sub-range of that interval the newer
+// generation still lacks — including interior gaps after its first retained run
+// — is filled from it, while newer explicit runs stay intact.
+func backfillHLSSkippedSegments(prior, older hlsPlaylistGeneration) hlsPlaylistGeneration {
+	backfilled, _ := backfillHLSSkippedSegmentsScanned(prior, older)
+	return backfilled
+}
+
+// backfillHLSSkippedSegmentsScanned also reports how many older runs the walk
+// inspected, so tests can assert the scan stays linear in the two windows
+// instead of rescanning every older run for every interior gap.
+//
+// Both run lists are sorted, and the gaps are emitted in increasing sequence
+// order, so one monotonic cursor over older.segments is enough: a run is only
+// revisited while it keeps overlapping the (disjoint, increasing) gaps it is
+// clipped into, which is exactly the output it produces.
+func backfillHLSSkippedSegmentsScanned(prior, older hlsPlaylistGeneration) (hlsPlaylistGeneration, int) {
+	if !prior.hasWindow || !older.hasWindow || len(older.segments) == 0 {
+		return prior, 0
+	}
+	backfillEnd := prior.windowStart
+	if prior.hasFirstExplicit {
+		backfillEnd = prior.firstExplicit
+	} else if len(prior.segments) > 0 {
+		// Generations built before the explicit marker can only prove a leading
+		// gap before their first retained run.
+		backfillEnd = prior.segments[0].first
+	}
+	if backfillEnd <= prior.windowStart {
+		return prior, 0
+	}
+	var filled []hlsSegmentRun
+	visits := 0
+	cursor := 0
+	appendGap := func(lo, hi uint64) bool {
+		if lo > hi {
+			return true
+		}
+		for cursor < len(older.segments) && older.segments[cursor].last < lo {
+			cursor++
+			visits++
+		}
+		for i := cursor; i < len(older.segments) && older.segments[i].first <= hi; i++ {
+			visits++
+			// The merged window may hold at most as many runs as the reachable
+			// graph accepts. Enforce that budget while constructing instead of
+			// allocating and sorting an oversized merge only to reject it.
+			if len(prior.segments)+len(filled) >= maxBackfillRuns {
+				return false
+			}
+			filledRun := older.segments[i]
+			filledRun.first = max(filledRun.first, lo)
+			filledRun.last = min(filledRun.last, hi)
+			filled = append(filled, filledRun)
+		}
+		return true
+	}
+	next := prior.windowStart
+	for _, run := range prior.segments {
+		if run.first >= backfillEnd {
+			break
+		}
+		if run.last < next {
+			continue
+		}
+		if run.first > next {
+			if !appendGap(next, min(run.first-1, backfillEnd-1)) {
+				return prior, visits
+			}
+		}
+		if run.last+1 > next {
+			next = run.last + 1
+		}
+		if next >= backfillEnd {
+			break
+		}
+	}
+	if next < backfillEnd {
+		if !appendGap(next, backfillEnd-1) {
+			return prior, visits
+		}
+	}
+	if len(filled) == 0 {
+		return prior, visits
+	}
+	combined := make([]hlsSegmentRun, 0, len(filled)+len(prior.segments))
+	combined = append(combined, filled...)
+	combined = append(combined, prior.segments...)
+	slices.SortStableFunc(combined, func(a, b hlsSegmentRun) int {
+		switch {
+		case a.first < b.first:
+			return -1
+		case a.first > b.first:
+			return 1
+		}
+		return 0
+	})
+	merged := make([]hlsSegmentRun, 0, len(combined))
+	for _, run := range combined {
+		if n := len(merged); n > 0 {
+			tail := &merged[n-1]
+			if tail.token == run.token && tail.mapToken == run.mapToken &&
+				equalHLSKeySnapshots(tail.mapKeyTokens, run.mapKeyTokens) &&
+				equalHLSKeySnapshots(tail.keyTokens, run.keyTokens) && run.first > 0 && tail.last == run.first-1 {
+				tail.last = run.last
+				continue
+			}
+		}
+		merged = append(merged, run)
+	}
+	prior.segments = merged
+	return prior, visits
+}
+
+// reachableGenerationsLocked follows declared child playlists from the root.
+// Rendition reports protect their own URL but do not extend the playlist graph.
+// staged holds the tokens the committing batch is about to publish, so a
+// detached generation whose URLs are no longer live but are staged again can
+// still be promoted. deadDetached lists detached generations that outlived
+// their segments; the caller deletes them only after every budget check passes,
+// so a rejected commit leaves the cache untouched.
+func (a *HLSProxyTargets) reachableGenerationsLocked(owner string, generation hlsPlaylistGeneration, staged map[string]struct{}) (map[string]hlsPlaylistGeneration, map[string]struct{}, []string, error) {
+	generations := make(map[string]hlsPlaylistGeneration, len(a.generations)+1)
+	protected := make(map[string]struct{}, len(a.protected))
+	var deadDetached []string
+	if a.rootToken == "" {
+		return generations, protected, deadDetached, nil
+	}
+	pending := []string{a.rootToken}
+	protected[a.rootToken] = struct{}{}
+	memberships, runs := 0, 0
+	visitedSnapshots := make(map[*string]struct{})
+	snapshotLive := make(map[*string]bool)
+	for len(pending) != 0 {
+		token := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		if _, visited := generations[token]; visited {
+			continue
+		}
+		children, published := a.generations[token]
+		if token == owner {
+			children, published = generation, true
+		}
+		if !published {
+			// A rendition that was only reachable through EXT-X-RENDITION-REPORT
+			// keeps its latest generation in the detached cache. When the root
+			// now declares it as a regular variant, promote that generation so
+			// the URLs it already published are protected immediately.
+			if elem, cached := a.recentGens[token]; cached {
+				candidate := elem.Value.(hlsRecentGeneration).gen
+				if a.generationDepsLiveLocked(candidate, staged, snapshotLive) {
+					children, published = candidate, true
+				} else {
+					// The detached cache outlived its segments, keys or maps.
+					// Promoting it would protect tokens the registry can no
+					// longer serve, and could reject a master refresh over dead
+					// URLs. Delete it after the commit's budget checks pass.
+					deadDetached = append(deadDetached, token)
+				}
+			}
+		}
+		if !published {
+			continue
+		}
+		generations[token] = children
+		memberships += len(children.references)
+		runs += len(children.segments)
+		if memberships > 2*maxHLSProxyTargets || runs > 2*maxHLSProxyTargets {
+			return nil, nil, nil, ErrHLSProxyBudgetExceeded
+		}
+		for _, child := range children.references {
+			protected[child.token] = struct{}{}
+			if child.follow {
+				pending = append(pending, child.token)
+			}
+		}
+		for token := range hlsSegmentDeps(children.segments, visitedSnapshots) {
+			protected[token] = struct{}{}
+		}
+	}
+	return generations, protected, deadDetached, nil
+}
+
+func (a *HLSProxyTargets) trimLocked(protected map[string]struct{}) {
+	for oldest := a.recent.Back(); oldest != nil &&
+		(len(a.targets) > maxHLSProxyTargets || (a.totalBytes > maxHLSProxyRegistryBytes && len(a.targets) > 1)); {
+		prev := oldest.Prev()
+		token := oldest.Value.(string)
+		if _, keep := protected[token]; !keep && token != a.rootToken {
+			a.evictLocked(oldest)
+		}
+		oldest = prev
+	}
 }
 
 var hlsDeliveryDirectives = [...]string{"_HLS_msn", "_HLS_part", "_HLS_skip"}
@@ -710,7 +1897,7 @@ func ExpandHLSPlaylistWithVariablesBounded(text string, baseURL *url.URL, inheri
 	if len(text) > maxBytes {
 		return "", HLSVariables{}, ErrHLSPlaylistTooLarge
 	}
-	if !strings.Contains(text, hlsDefineTag) {
+	if !strings.Contains(text, hlsDefineTag) && !(strings.Contains(text, "{$") && strings.Contains(text, "IV")) {
 		return text, HLSVariables{}, nil
 	}
 	lines := strings.Split(text, "\n")
@@ -754,10 +1941,14 @@ func ExpandHLSPlaylistWithVariablesBounded(text string, baseURL *url.URL, inheri
 		if !found || !hlsVariableName.MatchString(name) || strings.ContainsAny(value, "\"\r\n\x00") {
 			continue
 		}
+		// Clone retained names, values, and origins so inherited variable
+		// snapshots never pin the full source manifest buffer in memory.
+		name = strings.Clone(name)
+		value = strings.Clone(value)
 		values[name] = value
 		if secret {
 			queryOrigins = ensureHLSOriginMap(queryOrigins)
-			queryOrigins[name] = secretOrigin
+			queryOrigins[name] = strings.Clone(secretOrigin)
 			continue
 		}
 		delete(queryOrigins, name)
@@ -892,7 +2083,31 @@ func ExpandHLSPlaylistWithVariablesBounded(text string, baseURL *url.URL, inheri
 			}
 			// URI attributes are expanded for the origin they resolve to; every other
 			// attribute is never published, so it only needs the static values.
-			expAttrs, err := rewriteHLSQuotedAttributesErr(attrs, func(name, value string) (string, error) {
+			typedIV := tag == "#EXT-X-KEY" || tag == "#EXT-X-SESSION-KEY"
+			expAttrs, err := rewriteHLSAttributesErr(attrs, typedIV, func(name, value string) (string, error) {
+				if typedIV && name == "IV" && strings.Contains(value, "{$") {
+					// IV is printed in the manifest, unlike variables resolved
+					// inside proxied URIs. Only the dedicated iv query parameter
+					// is public in this context.
+					for start, end := range hlsVariableRefs(value) {
+						variable := value[start+2 : end-1]
+						if _, fromQuery := queryOrigins[variable]; fromQuery && variable != "iv" {
+							return "", errHLSInvalidIV
+						}
+					}
+					resolved, err := expand(value, queryOrigin)
+					if err != nil {
+						return "", err
+					}
+					digits := strings.TrimPrefix(strings.TrimPrefix(resolved, "0x"), "0X")
+					if len(digits) == len(resolved) || len(digits) == 0 || len(digits) > 32 ||
+						strings.IndexFunc(digits, func(c rune) bool {
+							return !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F')
+						}) >= 0 {
+						return "", errHLSInvalidIV
+					}
+					return resolved, nil
+				}
 				if hlsURIAttribute(name) {
 					return expandURI(value)
 				}
@@ -952,8 +2167,12 @@ func hlsUnscopedQuerySecret(queryOrigins map[string]string, raw, targetOrigin st
 	return false
 }
 
-func rewriteHLSQuotedAttributesErr(attrs string, rewrite func(name, value string) (string, error), account func(int) error) (string, error) {
-	matches := hlsQuotedAttribute.FindAllStringSubmatchIndex(attrs, -1)
+func rewriteHLSAttributesErr(attrs string, typedIV bool, rewrite func(name, value string) (string, error), account func(int) error) (string, error) {
+	pattern := hlsQuotedAttribute
+	if typedIV {
+		pattern = hlsQuotedOrIVAttribute
+	}
+	matches := pattern.FindAllStringSubmatchIndex(attrs, -1)
 	if len(matches) == 0 {
 		// A lone separator byte in front of the leading attribute fails the anchor too, so
 		// a matchless attribute list must not carry one.
@@ -984,6 +2203,31 @@ func rewriteHLSQuotedAttributesErr(attrs string, rewrite func(name, value string
 		attr := attrs[m[2]:m[3]]
 		name, _, _ := strings.Cut(strings.TrimLeft(attr, ", \t"), "=")
 		quote := strings.IndexByte(attr, '"')
+		if typedIV && strings.TrimSpace(name) == "IV" {
+			eq := strings.IndexByte(attr, '=')
+			value := strings.TrimSpace(attr[eq+1:])
+			if strings.Contains(value, "{$") {
+				if quote >= 0 {
+					return "", errHLSInvalidIV
+				}
+				if err := account(eq + 1); err != nil {
+					return "", err
+				}
+				resolved, err := rewrite("IV", value)
+				if err != nil {
+					return "", err
+				}
+				b.WriteString(attr[:eq+1])
+				b.WriteString(resolved)
+			} else {
+				if err := account(len(attr)); err != nil {
+					return "", err
+				}
+				b.WriteString(attr)
+			}
+			last = m[1]
+			continue
+		}
 		prefix := attr[:quote+1]
 		if err := account(len(prefix) + 1); err != nil {
 			return "", err
@@ -1152,6 +2396,12 @@ func RewriteProxyHLSPlaylistWithVariablesBounded(text string, baseURL *url.URL, 
 // with a fallible URI factory, so a caller that stages registrations (see HLSProxyBatch) can
 // abort the whole rewrite when a playlist exceeds its target budget.
 func RewriteProxyHLSPlaylistWithVariablesBoundedErr(text string, baseURL *url.URL, inherited HLSVariables, maxBytes int, proxyURI func(absURL, ext string, vars HLSVariables) (string, error)) (string, error) {
+	return rewriteProxyHLSPlaylist(text, baseURL, inherited, maxBytes, nil, func(absURL, ext string, vars HLSVariables, _ hlsResourceType, _ hlsReferenceRole) (string, error) {
+		return proxyURI(absURL, ext, vars)
+	})
+}
+
+func rewriteProxyHLSPlaylist(text string, baseURL *url.URL, inherited HLSVariables, maxBytes int, window *hlsMediaWindow, proxyURI func(absURL, ext string, vars HLSVariables, kind hlsResourceType, role hlsReferenceRole) (string, error)) (string, error) {
 	if maxBytes <= 0 {
 		maxBytes = MaxExpandedHLSPlaylistBytes
 	}
@@ -1165,7 +2415,7 @@ func RewriteProxyHLSPlaylistWithVariablesBoundedErr(text string, baseURL *url.UR
 		return "", ErrHLSDisallowedURI
 	}
 	resolvedBytes := 0
-	rewrite := func(raw string, playlist bool, defaultExt string, vars HLSVariables) (string, error) {
+	rewrite := func(raw string, kind hlsResourceType, role hlsReferenceRole, defaultExt string, vars HLSVariables) (string, error) {
 		if scheme, hasScheme := hlsURIReferenceScheme(raw); hasScheme && scheme != "http" && scheme != "https" {
 			return "", ErrHLSDisallowedURI
 		}
@@ -1181,10 +2431,12 @@ func RewriteProxyHLSPlaylistWithVariablesBoundedErr(text string, baseURL *url.UR
 		}
 		resolvedBytes += len(abs)
 		ext := proxyHLSExtension(path.Ext(u.Path), defaultExt)
-		if playlist || isKnownPlaylistPath(u.Path) {
+		if kind == hlsResourcePlaylist {
 			ext = ".m3u8"
+		} else if ext == ".m3u8" {
+			ext = defaultExt
 		}
-		return proxyURI(abs, ext, vars)
+		return proxyURI(abs, ext, vars, kind, role)
 	}
 
 	expanded, variables, err := ExpandHLSPlaylistWithVariablesBounded(text, baseURL, inherited, maxBytes)
@@ -1233,12 +2485,16 @@ func RewriteProxyHLSPlaylistWithVariablesBoundedErr(text string, baseURL *url.UR
 		}
 		if !strings.HasPrefix(line, "#") {
 			var vars HLSVariables
+			kind := hlsResourceSegment
+			role := hlsReferenceFullSegment
 			if nextIsVariant {
+				kind = hlsResourcePlaylist
+				role = hlsReferenceRegular
 				// Only static definitions (and same-origin credentials, see
 				// inheritForOrigin) may be carried into the child playlist.
 				vars = inheritForOrigin(baseURL, line, variables)
 			}
-			rewritten, err := rewrite(line, nextIsVariant, segmentExt, vars)
+			rewritten, err := rewrite(line, kind, role, segmentExt, vars)
 			if err != nil {
 				return "", err
 			}
@@ -1263,30 +2519,77 @@ func RewriteProxyHLSPlaylistWithVariablesBoundedErr(text string, baseURL *url.UR
 		}
 		if ok && strings.HasPrefix(tag, "#EXT") && tag != "#EXTINF" {
 			var vars HLSVariables
-			playlist := false
+			kind := hlsResourceOther
+			role := hlsReferenceRegular
 			defaultExt := ".ts"
 			switch tag {
-			case "#EXT-X-MEDIA", "#EXT-X-I-FRAME-STREAM-INF":
+			case "#EXT-X-MEDIA-SEQUENCE", "#EXT-X-SKIP":
+				if window != nil {
+					raw := strings.TrimSpace(rawAttrs)
+					field := &window.sequence
+					if tag == "#EXT-X-SKIP" {
+						raw = ParseHLSAttrList(raw)["SKIPPED-SEGMENTS"]
+						field = &window.skipped
+					} else {
+						window.hasSequence = true
+					}
+					value, err := strconv.ParseUint(raw, 10, 64)
+					window.invalid = window.invalid || err != nil
+					*field = value
+				}
+			case "#EXT-X-MEDIA", "#EXT-X-I-FRAME-STREAM-INF", "#EXT-X-IMAGE-STREAM-INF":
 				vars = variables
 				if uri := ParseHLSAttrList(rawAttrs)["URI"]; uri != "" {
 					vars = inheritForOrigin(baseURL, uri, variables)
 				}
-				playlist = true
+				kind = hlsResourcePlaylist
 			case "#EXT-X-RENDITION-REPORT":
+				role = hlsReferenceRenditionReport
 				vars = inherited
 				if uri := ParseHLSAttrList(rawAttrs)["URI"]; uri != "" {
 					vars = inheritForOrigin(baseURL, uri, inherited)
 				}
-				playlist = true
+				kind = hlsResourcePlaylist
+			case "#EXT-X-KEY":
+				kind = hlsResourceKey
+				attrs := ParseHLSAttrList(rawAttrs)
+				if strings.EqualFold(attrs["METHOD"], "NONE") {
+					if window != nil {
+						window.clearActiveKeys()
+					}
+				} else {
+					role = hlsReferenceActiveKey
+					if window != nil {
+						window.beginActiveKey(attrs["KEYFORMAT"])
+					}
+				}
+			case "#EXT-X-SESSION-KEY":
+				kind = hlsResourceKey
 			case "#EXT-X-MAP":
+				kind = hlsResourceInit
+				role = hlsReferenceActiveMap
 				defaultExt = ".mp4"
+				if window != nil {
+					// Snapshot the keys active at declaration time: the map is
+					// decrypted with this set even when following segments rotate
+					// to a different EXT-X-KEY.
+					if !window.beginActiveMap() {
+						return "", ErrHLSProxyBudgetExceeded
+					}
+				}
 			case "#EXT-X-PART":
+				kind = hlsResourceSegment
 				defaultExt = segmentExt
+				if window != nil {
+					window.trailingParts++
+				}
 			case "#EXT-X-PRELOAD-HINT":
 				switch ParseHLSAttrList(rawAttrs)["TYPE"] {
 				case "MAP":
+					kind = hlsResourceInit
 					defaultExt = ".mp4"
 				case "PART":
+					kind = hlsResourceSegment
 					defaultExt = segmentExt
 				}
 			}
@@ -1301,7 +2604,7 @@ func RewriteProxyHLSPlaylistWithVariablesBoundedErr(text string, baseURL *url.UR
 						return "", ErrHLSDisallowedURI
 					}
 				}
-				return rewrite(value, playlist, defaultExt, vars)
+				return rewrite(value, kind, role, defaultExt, vars)
 			})
 			if err != nil {
 				return "", err

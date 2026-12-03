@@ -2,6 +2,7 @@ package player
 
 import (
 	"maps"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -11,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/net/idna"
 )
 
 // Limits that keep a hostile or looping upstream from growing the jar without
@@ -27,12 +30,14 @@ const (
 )
 
 type storedCookie struct {
-	name   string
-	value  string
-	path   string
-	secure bool
-	quoted bool
-	expiry time.Time // zero means session cookie
+	name     string
+	value    string
+	path     string
+	domain   string
+	hostOnly bool
+	secure   bool
+	quoted   bool
+	expiry   time.Time // zero means session cookie
 }
 
 // originScopedCookieJar stores HTTP session cookies strictly keyed by canonical
@@ -46,6 +51,8 @@ type originScopedCookieJar struct {
 	touched map[string]uint64
 	seq     uint64
 }
+
+var cookieDomainIDNA = idna.New(idna.MapForLookup(), idna.BidiRule(), idna.VerifyDNSLength(true))
 
 func newOriginScopedCookieJar() *originScopedCookieJar {
 	return &originScopedCookieJar{
@@ -95,7 +102,7 @@ func cookiePathMatches(reqPath, cookiePath string) bool {
 	return false
 }
 
-// cookieDomainName canonicalizes IP literals for exact domain matching.
+// cookieDomainName canonicalizes DNS names and IP literals for Domain matching.
 func cookieDomainName(name string) (string, bool) {
 	literal := name
 	if strings.HasPrefix(name, "[") && strings.HasSuffix(name, "]") {
@@ -104,7 +111,28 @@ func cookieDomainName(name string) (string, bool) {
 	if addr, err := netip.ParseAddr(literal); err == nil {
 		return addr.WithZone("").String(), true
 	}
-	return strings.ToLower(name), false
+	ascii, err := cookieDomainIDNA.ToASCII(name)
+	if err != nil {
+		return "", false
+	}
+	_, err = netip.ParseAddr(ascii)
+	return strings.ToLower(ascii), err == nil
+}
+
+func cookieDomainAttribute(ck *http.Cookie) (domain string, present bool) {
+	if ck.Domain != "" {
+		domain := strings.TrimSpace(ck.Domain)
+		return domain, domain != ""
+	}
+	// net/http leaves Domain values containing non-ASCII bytes in Unparsed.
+	// Keep a malformed explicit Domain distinct from an omitted attribute.
+	for _, attr := range ck.Unparsed {
+		name, value, ok := strings.Cut(attr, "=")
+		if ok && strings.EqualFold(strings.TrimSpace(name), "Domain") {
+			domain, present = strings.Trim(value, " \t"), true
+		}
+	}
+	return domain, present
 }
 
 // cookieNameIsToken reports whether name is an HTTP token (RFC 9110 §5.6.2).
@@ -219,7 +247,9 @@ func (j *originScopedCookieJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 		return
 	}
 	orig := canonicalOrigin(u.String())
-	if orig == "" {
+	_, authority, _ := strings.Cut(orig, "://")
+	originHost, _, err := net.SplitHostPort(authority)
+	if err != nil {
 		return
 	}
 	now := time.Now()
@@ -240,10 +270,16 @@ func (j *originScopedCookieJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 		if ck == nil {
 			continue
 		}
-		// RFC 6265 permits suffix matching for hostnames only.
-		domain, domainIsIP := cookieDomainName(strings.TrimPrefix(strings.TrimSpace(ck.Domain), "."))
-		if domain != "" && reqHost != domain && (hostIsIP || domainIsIP || !strings.HasSuffix(reqHost, "."+domain)) {
-			continue
+		rawDomain, hasDomain := cookieDomainAttribute(ck)
+		hostOnly := !hasDomain
+		domain := originHost
+		if !hostOnly {
+			var domainIsIP bool
+			domain, domainIsIP = cookieDomainName(strings.TrimPrefix(rawDomain, "."))
+			// RFC 6265 permits suffix matching for hostnames only.
+			if domain == "" || (reqHost != domain && (hostIsIP || domainIsIP || !strings.HasSuffix(reqHost, "."+domain))) {
+				continue
+			}
 		}
 		if cookieTextHasControl(ck.Path) {
 			continue
@@ -272,7 +308,7 @@ func (j *originScopedCookieJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 		idx := -1
 		name := strings.TrimSpace(ck.Name)
 		for i, existing := range cur {
-			if existing.name == name && existing.path == path {
+			if existing.name == name && existing.path == path && existing.domain == domain && existing.hostOnly == hostOnly {
 				idx = i
 				break
 			}
@@ -296,12 +332,14 @@ func (j *originScopedCookieJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 		// Clone retained strings so substrings cannot pin an entire Set-Cookie
 		// header or source URL in heap.
 		sc := storedCookie{
-			name:   strings.Clone(name),
-			value:  strings.Clone(value),
-			path:   strings.Clone(path),
-			secure: ck.Secure,
-			quoted: ck.Quoted,
-			expiry: expiry,
+			name:     strings.Clone(name),
+			value:    strings.Clone(value),
+			path:     strings.Clone(path),
+			domain:   strings.Clone(domain),
+			hostOnly: hostOnly,
+			secure:   ck.Secure,
+			quoted:   ck.Quoted,
+			expiry:   expiry,
 		}
 		if idx >= 0 {
 			cur[idx] = sc

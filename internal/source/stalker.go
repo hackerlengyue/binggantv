@@ -171,6 +171,19 @@ type stalkerPageStats struct {
 	maxPageItems int64
 }
 
+func unsupportedStalkerCatalogAction(err error) bool {
+	var status *model.SourceError
+	if !errors.As(err, &status) || status.Kind != model.ErrKindHTTPStatus {
+		return false
+	}
+	switch status.StatusCode {
+	case http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusNotImplemented:
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *StalkerClient) fetchLiveChannels(ctx context.Context, portalURL, mac string, genres map[string]string) ([]model.Channel, map[string]struct{}, error) {
 	catalogCtx := context.WithValue(ctx, stalkerCatalogContextKey{}, true)
 	entriesLeft, bytesLeft := maxCatalogEntries, int64(maxCatalogParsedBytes)
@@ -181,6 +194,10 @@ func (s *StalkerClient) fetchLiveChannels(ctx context.Context, portalURL, mac st
 		err := s.withSession(ctx, false, func(endpoint string) error {
 			resp, err := s.openRequest(catalogCtx, endpoint+"?type=itv&action="+action+"&JsHttpRequest=1-xml&token="+url.QueryEscape(s.token))
 			if err != nil {
+				if action == "get_all_channels" && unsupportedStalkerCatalogAction(err) {
+					groups = make(map[string]struct{})
+					return nil
+				}
 				return err
 			}
 			defer func() { _ = resp.Body.Close() }()
@@ -977,7 +994,7 @@ func (s *StalkerClient) openRequest(ctx context.Context, targetURL string) (*htt
 	}
 	if resp.StatusCode != http.StatusOK {
 		_ = resp.Body.Close()
-		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
+		return nil, &model.SourceError{Kind: model.ErrKindHTTPStatus, Stage: "stalker", StatusCode: resp.StatusCode}
 	}
 	if err := CheckCompleteResponseBody(resp); err != nil {
 		_ = resp.Body.Close()

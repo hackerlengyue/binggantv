@@ -8,6 +8,7 @@
 import AVFoundation
 import Combine
 import CoreMedia
+import os
 #if canImport(MetalKit)
 import MetalKit
 #endif
@@ -23,6 +24,32 @@ public protocol VideoOutput: FrameOutput {
     init(options: KSOptions)
     func invalidate()
     func readNextFrame()
+    /// Submits a preview without advancing the playback clock. A false
+    /// completion leaves the frame queued for another capacity update.
+    @MainActor
+    func presentPausedSeekFrame(_ frame: VideoVTBFrame,
+                                isCurrent: @escaping @MainActor () -> Bool,
+                                completion: @escaping @MainActor (Bool) -> Void)
+}
+
+public extension VideoOutput {
+    @MainActor
+    func presentPausedSeekFrame(_: VideoVTBFrame,
+                                isCurrent: @escaping @MainActor () -> Bool,
+                                completion: @escaping @MainActor (Bool) -> Void) {
+        guard isCurrent() else {
+            completion(false)
+            return
+        }
+        readNextFrame()
+        completion(true)
+    }
+}
+
+enum VideoSubmissionResult {
+    case presented
+    case backpressure
+    case discarded
 }
 
 public final class MetalPlayView: UIView, VideoOutput {
@@ -60,16 +87,35 @@ public final class MetalPlayView: UIView, VideoOutput {
     private var displayLink: CADisplayLink!
 //    private let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.main)
     public var options: KSOptions
-    public weak var renderSource: OutputRenderSourceDelegate?
+    public weak var renderSource: OutputRenderSourceDelegate? {
+        didSet {
+            if oldValue !== renderSource {
+                discardPendingPlaybackFrame()
+            }
+        }
+    }
     // AVSampleBufferAudioRenderer AVSampleBufferRenderSynchronizer AVSampleBufferDisplayLayer
     private var displayView = AVSampleBufferDisplayView()
+    var isDisplayLayerReady: (AVSampleBufferDisplayLayer, CMTime) -> Bool = { layer, _ in layer.isReadyForMoreMediaData }
+    var acquireMetalDrawable: (CAMetalLayer) -> CAMetalDrawable? = { $0.nextDrawable() }
+    private var pendingPlaybackFrame: VideoVTBFrame?
+    var hasPendingPlaybackFrame: Bool { pendingPlaybackFrame != nil }
+    private let invalidation = OSAllocatedUnfairLock(initialState: false)
+    private var isInvalidated: Bool { invalidation.withLock { $0 } }
+    private var isPlaying = false
+    private var isPreloadingFrame = false {
+        didSet { displayLink.isPaused = !isPlaying && !isPreloadingFrame }
+    }
+    private var submittingPlaybackGeneration: Int?
+    private var playbackDrawGeneration = 0
+    private var previewDrawGeneration = 0
 
     private var _metalView: MetalView?
     private var metalView: MetalView {
         if let existing = _metalView {
             return existing
         }
-        let view = MetalView()
+        let view = MetalView(invalidation: invalidation)
         view.contentMode = contentMode
         addSubview(view)
         _metalView = view
@@ -88,11 +134,17 @@ public final class MetalPlayView: UIView, VideoOutput {
     }
 
     public func play() {
+        guard !isInvalidated else { return }
+        isPlaying = true
         displayLink.isPaused = false
     }
 
     public func pause() {
-        displayLink.isPaused = true
+        if isPlaying {
+            playbackDrawGeneration &+= 1
+        }
+        isPlaying = false
+        displayLink.isPaused = !isPreloadingFrame
     }
 
     @available(*, unavailable)
@@ -154,23 +206,79 @@ public final class MetalPlayView: UIView, VideoOutput {
     }
     #endif
 
+    func discardPendingPlaybackFrame() {
+        playbackDrawGeneration &+= 1
+        pendingPlaybackFrame = nil
+        submittingPlaybackGeneration = nil
+        isPreloadingFrame = false
+    }
+
     public func flush() {
+        discardPendingPlaybackFrame()
+        previewDrawGeneration &+= 1
         pixelBuffer = nil
         isDovi = false
         formatDescription = nil
         if displayView.isHidden {
-            _metalView?.clear()
+            if isInvalidated { return }
+            _metalView?.clear(acquire: acquireMetalDrawable)
         } else {
             displayView.displayLayer.flushAndRemoveImage()
         }
     }
 
-    public func invalidate() {
+    public nonisolated func invalidate() {
+        // The engine can be released on a worker. Fence drawable commits
+        // immediately, then release display and view state on the main actor.
+        let didInvalidate = invalidation.withLock { invalidated in
+            guard !invalidated else { return false }
+            invalidated = true
+            return true
+        }
+        if didInvalidate {
+            runOnMainThread { self.finishInvalidation() }
+        }
+    }
+
+    @MainActor
+    private func finishInvalidation() {
+        isPlaying = false
+        discardPendingPlaybackFrame()
+        previewDrawGeneration &+= 1
+        _metalView?.cancelPendingClear()
         displayLink.invalidate()
     }
 
     public func readNextFrame() {
         draw(force: true)
+    }
+
+    func retryPreloadFrame() {
+        guard !isPlaying, isPreloadingFrame else { return }
+        draw(force: true)
+    }
+
+    @MainActor
+    public func presentPausedSeekFrame(_ frame: VideoVTBFrame,
+                                       isCurrent: @escaping @MainActor () -> Bool,
+                                       completion: @escaping @MainActor (Bool) -> Void) {
+        submitPausedSeekFrame(frame, isCurrent: isCurrent) { completion($0 == .presented) }
+    }
+
+    @MainActor
+    func submitPausedSeekFrame(_ frame: VideoVTBFrame,
+                               isCurrent: @escaping @MainActor () -> Bool,
+                               completion: @escaping @MainActor (VideoSubmissionResult) -> Void) {
+        autoreleasepool {
+            guard !isInvalidated, let pixelBuffer = frame.corePixelBuffer else {
+                completion(.discarded)
+                return
+            }
+            let generation = previewDrawGeneration
+            present(frame, pixelBuffer: pixelBuffer, isCurrent: { [weak self] in
+                self?.previewDrawGeneration == generation && isCurrent()
+            }, completion: completion)
+        }
     }
 
     deinit {
@@ -179,56 +287,105 @@ public final class MetalPlayView: UIView, VideoOutput {
 }
 
 extension MetalPlayView {
-    @objc private func renderFrame() {
-        draw(force: false)
+    @objc func renderFrame() {
+        guard isPlaying || isPreloadingFrame else { return }
+        draw(force: !isPlaying)
     }
 
     private func draw(force: Bool) {
         autoreleasepool {
-            guard let frame = renderSource?.getVideoOutputRender(force: force) else {
-                return
+            guard !isInvalidated, submittingPlaybackGeneration == nil, let renderSource else { return }
+            let generation = playbackDrawGeneration
+            let frame = pendingPlaybackFrame ?? renderSource.getVideoOutputRender(force: force)
+            guard playbackDrawGeneration == generation else { return }
+            if force {
+                // An empty decode queue can refill while paused. Keep the
+                // preload alive until the demuxer actually exhausts video.
+                isPreloadingFrame = frame != nil || (renderSource as? MEPlayerItem)?.hasExhaustedVideoFrames == false
             }
-            pixelBuffer = frame.corePixelBuffer
-            guard let pixelBuffer else {
-                return
-            }
-            isDovi = frame.isDovi
-            fps = KSOptions.boundedVideoFrameRate(frame.fps)
-            let cmtime = frame.cmtime
-            if let pixelBuffer = pixelBuffer.cvPixelBuffer, options.isUseDisplayLayer() {
-                if displayView.isHidden {
-                    displayView.isHidden = false
-                    if let existingMetalView = _metalView {
-                        existingMetalView.isHidden = true
-                        existingMetalView.clear()
-                    }
+            guard let frame, let pixelBuffer = frame.corePixelBuffer else { return }
+            // An outstanding preview can occupy Metal's only drawable request.
+            pendingPlaybackFrame = frame
+            submittingPlaybackGeneration = generation
+            present(frame, pixelBuffer: pixelBuffer, isCurrent: { [weak self] in
+                self?.playbackDrawGeneration == generation
+            }, completion: { [weak self, weak renderSource] result in
+                guard let self, self.submittingPlaybackGeneration == generation else { return }
+                self.submittingPlaybackGeneration = nil
+                guard self.playbackDrawGeneration == generation, result != .backpressure else { return }
+                self.pendingPlaybackFrame = nil
+                guard result == .presented else { return }
+                self.isPreloadingFrame = false
+                renderSource?.setVideo(time: frame.presentationTime, position: frame.position)
+            })
+        }
+    }
+
+    private func present(_ frame: VideoVTBFrame, pixelBuffer: PixelBufferProtocol,
+                         isCurrent: @escaping @MainActor () -> Bool,
+                         completion: @escaping @MainActor (VideoSubmissionResult) -> Void) {
+        isDovi = frame.isDovi
+        fps = KSOptions.boundedVideoFrameRate(frame.fps)
+        if let imageBuffer = pixelBuffer.cvPixelBuffer, options.isUseDisplayLayer() {
+            if displayView.isHidden {
+                displayView.isHidden = false
+                if let existingMetalView = _metalView {
+                    existingMetalView.clear(acquire: acquireMetalDrawable)
                 }
-                frame.edrMetaData?.attachMissingMetadata(to: pixelBuffer)
-                checkFormatDescription(pixelBuffer: pixelBuffer)
-                set(pixelBuffer: pixelBuffer, time: cmtime)
+            }
+            frame.edrMetaData?.attachMissingMetadata(to: imageBuffer)
+            checkFormatDescription(pixelBuffer: imageBuffer)
+            guard let formatDescription, isCurrent() else {
+                completion(.discarded)
+                return
+            }
+            let result = displayView.enqueue(imageBuffer: imageBuffer, formatDescription: formatDescription,
+                                             time: frame.presentationTime, isReady: { layer in
+                isDisplayLayerReady(layer, frame.presentationTime) && isCurrent()
+            }, commit: { layer, sampleBuffer in
+                publishFrame(pixelBuffer) {
+                    layer.enqueue(sampleBuffer)
+                    return layer.status != .failed
+                }
+            })
+            completion(result)
+        } else {
+            let metalView = self.metalView
+            if !displayView.isHidden {
+                displayView.isHidden = true
+                displayView.displayLayer.flushAndRemoveImage()
+            }
+            let par = pixelBuffer.size
+            let sar = pixelBuffer.aspectRatio
+            let size: CGSize
+            if options.display != .plane {
+                size = KSOptions.sceneSize
+            } else if let dar = options.customizeDar(sar: sar, par: par) {
+                size = CGSize(width: par.width, height: par.width * dar.height / dar.width)
             } else {
-                let metalView = self.metalView
-                if !displayView.isHidden {
-                    displayView.isHidden = true
-                    metalView.isHidden = false
-                    displayView.displayLayer.flushAndRemoveImage()
-                }
-                let par = pixelBuffer.size
-                let sar = pixelBuffer.aspectRatio
-                let size: CGSize
-                if options.display == .plane {
-                    if let dar = options.customizeDar(sar: sar, par: par) {
-                        size = CGSize(width: par.width, height: par.width * dar.height / dar.width)
-                    } else {
-                        size = CGSize(width: par.width, height: par.height * sar.height / sar.width)
-                    }
-                } else {
-                    size = KSOptions.sceneSize
-                }
-                checkFormatDescription(pixelBuffer: pixelBuffer)
-                metalView.draw(pixelBuffer: pixelBuffer, frame: frame, display: options.display, size: size)
+                size = CGSize(width: par.width, height: par.height * sar.height / sar.width)
             }
-            renderSource?.setVideo(time: cmtime, position: frame.position)
+            checkFormatDescription(pixelBuffer: pixelBuffer)
+            guard isCurrent() else {
+                completion(.discarded)
+                return
+            }
+            metalView.draw(pixelBuffer: pixelBuffer, frame: frame, display: options.display, size: size,
+                           acquire: acquireMetalDrawable, isCurrent: isCurrent) { [weak self] result in
+                guard result == .presented, let self else {
+                    completion(result)
+                    return
+                }
+                completion(self.publishFrame(pixelBuffer))
+            }
+        }
+    }
+
+    private func publishFrame(_ pixelBuffer: PixelBufferProtocol, commit: () -> Bool = { true }) -> VideoSubmissionResult {
+        invalidation.withLockUnchecked { invalidated in
+            guard !invalidated, commit() else { return .discarded }
+            self.pixelBuffer = pixelBuffer
+            return .presented
         }
     }
 
@@ -257,16 +414,19 @@ extension MetalPlayView {
             formatDescription = pixelBuffer.formatDescription
         }
     }
-
-    private func set(pixelBuffer: CVPixelBuffer, time: CMTime) {
-        guard let formatDescription else { return }
-        displayView.enqueue(imageBuffer: pixelBuffer, formatDescription: formatDescription, time: time)
-    }
 }
 
 class MetalView: UIView {
     private static let fallbackColorSpace = CGColorSpace(name: CGColorSpace.sRGB)
-    private let render = MetalRender()
+    private let render: MetalRender
+    private let invalidation: OSAllocatedUnfairLock<Bool>
+    private(set) var acquiringDrawable = false
+    private weak var pendingClearLayer: CAMetalLayer?
+    private var clearGeneration = 0
+    var clearPending: Bool {
+        guard let pendingClearLayer else { return false }
+        return pendingClearLayer === metalLayer
+    }
     #if canImport(UIKit)
     override public class var layerClass: AnyClass { CAMetalLayer.self }
     #else
@@ -278,7 +438,9 @@ class MetalView: UIView {
     #endif
     var metalLayer: CAMetalLayer? { layer as? CAMetalLayer }
 
-    init() {
+    init(invalidation: OSAllocatedUnfairLock<Bool> = OSAllocatedUnfairLock(initialState: false)) {
+        self.invalidation = invalidation
+        render = MetalRender(invalidation: invalidation)
         super.init(frame: .zero)
         #if canImport(UIKit)
         if let metalLayer { configure(metalLayer) }
@@ -316,15 +478,34 @@ class MetalView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func clear() {
-        if let metalLayer, metalLayer.device != nil, let drawable = metalLayer.nextDrawable() {
-            render.clear(drawable: drawable)
-        }
+    func cancelPendingClear() {
+        pendingClearLayer = nil
+        clearGeneration &+= 1
     }
 
-    func draw(pixelBuffer: PixelBufferProtocol, frame: VideoVTBFrame, display: DisplayEnum, size: CGSize) {
+    func clear(acquire: @escaping (CAMetalLayer) -> CAMetalDrawable? = { $0.nextDrawable() }) {
+        // Hide the last image immediately, including when drawable
+        // acquisition fails and there will be no more display ticks.
+        isHidden = true
+        guard let metalLayer, metalLayer.device != nil else { return }
+        pendingClearLayer = metalLayer
+        guard !acquiringDrawable, metalLayer.drawableSize.width >= 1, metalLayer.drawableSize.height >= 1 else { return }
+        requestDrawable(from: metalLayer, acquire: acquire) { _ in }
+    }
+
+    func draw(pixelBuffer: PixelBufferProtocol, frame: VideoVTBFrame, display: DisplayEnum, size: CGSize,
+              acquire: @escaping (CAMetalLayer) -> CAMetalDrawable?,
+              isCurrent: @escaping @MainActor () -> Bool,
+              completion: @escaping @MainActor (VideoSubmissionResult) -> Void) {
         guard let metalLayer, metalLayer.device != nil,
-              size.width.isFinite, size.height.isFinite, size.width >= 1, size.height >= 1 else { return }
+              size.width.isFinite, size.height.isFinite, size.width >= 1, size.height >= 1 else {
+            completion(.discarded)
+            return
+        }
+        guard !acquiringDrawable else {
+            completion(.backpressure)
+            return
+        }
         let scale = min(1, 16_384 / max(size.width, size.height))
         let drawableSize = CGSize(width: min(16_384, max(1, size.width * scale)), height: min(16_384, max(1, size.height * scale)))
         if metalLayer.drawableSize != drawableSize {
@@ -354,11 +535,56 @@ class MetalView: UIView {
             }
         }
         #endif
-        guard let drawable = metalLayer.nextDrawable() else {
-            KSLog("[video] CAMetalLayer not readyForMoreMediaData")
-            return
+        requestDrawable(from: metalLayer, acquire: acquire) { [weak self] drawable in
+            guard let self, isCurrent() else {
+                completion(.discarded)
+                return
+            }
+            guard let drawable else {
+                completion(.backpressure)
+                return
+            }
+            let presented = self.render.draw(pixelBuffer: pixelBuffer, display: display, drawable: drawable)
+            if presented {
+                self.isHidden = false
+            }
+            completion(presented ? .presented : .discarded)
         }
-        render.draw(pixelBuffer: pixelBuffer, display: display, drawable: drawable)
+    }
+
+    // nextDrawable can wait for the GPU's drawable pool. Keep one acquisition
+    // in flight, then validate and submit on main alongside flush and playback.
+    private func requestDrawable(from layer: CAMetalLayer,
+                                 acquire: @escaping (CAMetalLayer) -> CAMetalDrawable?,
+                                 completion: @escaping @MainActor (CAMetalDrawable?) -> Void) {
+        acquiringDrawable = true
+        let clearGeneration = self.clearGeneration
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            autoreleasepool {
+                let drawable = acquire(layer)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else {
+                        completion(nil)
+                        return
+                    }
+                    self.acquiringDrawable = false
+                    guard self.clearGeneration == clearGeneration, !self.invalidation.withLock({ $0 }) else {
+                        completion(nil)
+                        return
+                    }
+                    if self.clearPending, self.pendingClearLayer === layer {
+                        // Keep the layer hidden and service the clear on the
+                        // next available drawable before drawing a new frame.
+                        if let drawable, self.render.clear(drawable: drawable) {
+                            self.pendingClearLayer = nil
+                        }
+                        completion(nil)
+                    } else {
+                        completion(self.metalLayer === layer ? drawable : nil)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -516,7 +742,9 @@ class AVSampleBufferDisplayView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func enqueue(imageBuffer: CVPixelBuffer, formatDescription: CMVideoFormatDescription, time: CMTime) {
+    func enqueue(imageBuffer: CVPixelBuffer, formatDescription: CMVideoFormatDescription, time: CMTime,
+                 isReady: (AVSampleBufferDisplayLayer) -> Bool,
+                 commit: (AVSampleBufferDisplayLayer, CMSampleBuffer) -> VideoSubmissionResult) -> VideoSubmissionResult {
         // Recover the layer *before* handing it this frame: flushing after
         // enqueue threw away the very frame meant to resume decoding (e.g.
         // after returning from background), leaving a black/frozen picture.
@@ -528,11 +756,11 @@ class AVSampleBufferDisplayView: UIView {
             KSLog("[video] AVSampleBufferDisplayLayer failed/requiresFlushToResumeDecoding so flush")
             displayLayer.flush()
         }
-        guard displayLayer.isReadyForMoreMediaData else {
+        guard isReady(displayLayer) else {
             if let timebase = displayLayer.controlTimebase {
                 KSLog("[video] AVSampleBufferDisplayLayer not readyForMoreMediaData. video time \(time), controlTime \(CMTimebaseGetTime(timebase))")
             }
-            return
+            return .backpressure
         }
         var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: .zero, decodeTimeStamp: .invalid)
         //        var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: time, decodeTimeStamp: .invalid)
@@ -557,8 +785,9 @@ class AVSampleBufferDisplayView: UIView {
                     Unmanaged.passUnretained(kCFBooleanTrue).toOpaque()
                 )
             }
-            displayLayer.enqueue(sampleBuffer)
+            return commit(displayLayer, sampleBuffer)
         }
+        return .discarded
     }
 }
 

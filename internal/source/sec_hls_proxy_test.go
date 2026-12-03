@@ -143,7 +143,7 @@ func TestSecHLSProxyQueryCredentialScope(t *testing.T) {
 	}
 	const manifest = `#EXTM3U
 #EXT-X-DEFINE:QUERYPARAM="token"
-#EXT-X-DEFINE:NAME="label",VALUE="fixture-label"
+#EXT-X-DEFINE:NAME="label",VALUE="0x1234"
 #EXT-X-DEFINE:NAME="alternate",VALUE="https://cdn.example.test/live/variant.m3u8"
 #EXT-X-MEDIA:TYPE=AUDIO,NAME="{$token}",URI="audio.m3u8?token={$token}"
 #EXT-X-STREAM-INF:BANDWIDTH=1000
@@ -178,8 +178,11 @@ https://cdn.example.test/live/alternate.m3u8
 	if err != nil || !slices.Equal(targets, want) {
 		t.Fatalf("upstream targets = %q, %v, want %q", targets, err, want)
 	}
-	const static = `#EXT-X-DEFINE:NAME="label",VALUE="fixture-label"`
-	for _, definitions := range []string{rewritten, local.Definitions(), local.staticDefinitions, foreign.Definitions()} {
+	const static = `#EXT-X-DEFINE:NAME="label",VALUE="0x1234"`
+	if strings.Contains(rewritten, marker) || !strings.Contains(rewritten, "IV=0x1234") {
+		t.Fatalf("incorrect downstream playlist: %q", rewritten)
+	}
+	for _, definitions := range []string{local.Definitions(), local.staticDefinitions, foreign.Definitions()} {
 		if strings.Contains(definitions, marker) || !strings.Contains(definitions, static) {
 			t.Fatalf("incorrect downstream definitions: %q", definitions)
 		}

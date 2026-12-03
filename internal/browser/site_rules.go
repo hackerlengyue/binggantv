@@ -30,12 +30,25 @@ var siteRules = func() []siteRule {
 	return rules
 }()
 
+func normalizeSiteHost(host string) string {
+	host = strings.ToLower(host)
+	// Strip a single DNS trailing dot. A hostname that already ends in ".." is
+	// malformed; nested domain checks call this repeatedly, and folding one dot
+	// per call would let "youku.com.." match "youku.com".
+	if strings.HasSuffix(host, ".") && !strings.HasSuffix(host, "..") {
+		return host[:len(host)-1]
+	}
+	return host
+}
+
 func matchesDomain(host, domain string) bool {
+	host = normalizeSiteHost(host)
+	domain = normalizeSiteHost(domain)
 	return host == domain || strings.HasSuffix(host, "."+domain)
 }
 
 func (r *siteRule) mediaHost(host string) bool {
-	host = strings.ToLower(host)
+	host = normalizeSiteHost(host)
 	return slices.ContainsFunc(r.Media, func(domain string) bool { return matchesDomain(host, domain) })
 }
 
@@ -43,7 +56,7 @@ func siteForPage(page *url.URL) (*siteRule, string) {
 	if page == nil {
 		return nil, ""
 	}
-	host := strings.TrimSuffix(strings.ToLower(page.Hostname()), ".")
+	host := normalizeSiteHost(page.Hostname())
 	for i := range siteRules {
 		r := &siteRules[i]
 		if !slices.Contains(r.Pages, host) {
@@ -83,7 +96,7 @@ func (r *siteRule) directMedia(u *url.URL) bool {
 	if u.Scheme != "http" && u.Scheme != "https" || strings.Trim(u.Path, "/") == "" || pathExtension(u.Path) != "" {
 		return false
 	}
-	host := strings.ToLower(u.Hostname())
+	host := normalizeSiteHost(u.Hostname())
 	for _, domain := range r.Media {
 		if !matchesDomain(host, domain) {
 			continue
@@ -101,7 +114,7 @@ func (r *siteRule) directMedia(u *url.URL) bool {
 }
 
 func (r *siteRule) exclude(u *url.URL, mime string) bool {
-	host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+	host := normalizeSiteHost(u.Hostname())
 	for _, d := range r.Ads {
 		if matchesDomain(host, d) {
 			return true

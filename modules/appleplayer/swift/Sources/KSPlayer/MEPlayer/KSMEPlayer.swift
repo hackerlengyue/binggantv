@@ -97,8 +97,23 @@ public class KSMEPlayer: NSObject {
     public private(set) var playableTime = TimeInterval(0)
     public weak var delegate: MediaPlayerDelegate?
     public private(set) var isReadyToPlay = false
-    private var stateBeforeSeek = MediaPlaybackState.idle
-    private var seekGeneration = 0
+    @MainActor private var stateAfterSeek = MediaPlaybackState.idle
+    private enum PausedSeekPreview {
+        case seeking
+        case waitingForFrame
+        case submitting
+    }
+
+    private let playbackIntent = PlaybackIntentSequence()
+    /// Orders off-main `replace` calls against the `prepareToPlay` that
+    /// depends on them. See `ReplacementSequencer`.
+    private let replacementSequencer = ReplacementSequencer()
+    /// Holds reentrant source commands until the replacement that a delegate
+    /// callback interrupted has installed its asset. See `SourceCommandGate`.
+    private let sourceCommandGate = SourceCommandGate()
+    @MainActor private var appliedPlaybackIntent: UInt64 = 0
+    @MainActor private var seekGeneration = 0
+    @MainActor private var pausedSeekPreview: PausedSeekPreview?
     public var allowsExternalPlayback: Bool = false
     public var usesExternalPlaybackWhileExternalScreenIsActive: Bool = false
 
@@ -167,13 +182,17 @@ public class KSMEPlayer: NSObject {
     }
 
     deinit {
+        if let output = videoOutput as? MetalPlayView {
+            output.invalidate()
+        } else if let output = videoOutput {
+            runOnMainThread { output.invalidate() }
+        }
         finishBufferingCountdown()
         #if !os(macOS)
         try? AVAudioSession.sharedInstance().setPreferredOutputNumberOfChannels(2)
         #endif
         NotificationCenter.default.removeObserver(self)
         stopAudioOutput()
-        videoOutput?.invalidate()
         playerItem.shutdown()
     }
 }
@@ -293,6 +312,11 @@ extension KSMEPlayer: MEPlayerDelegate {
         }
     }
 
+    @MainActor
+    func hasPendingVideoFrame(for item: MEPlayerItem) -> Bool {
+        playerItem === item && (videoOutput as? MetalPlayView)?.hasPendingPlaybackFrame == true
+    }
+
     func sourceDidChange(_ item: MEPlayerItem, loadingState: LoadingState) {
         runOnMainThread { [weak self, weak item] in
             guard let self, let item, self.playerItem === item, !item.isClosed() else { return }
@@ -307,6 +331,37 @@ extension KSMEPlayer: MEPlayerDelegate {
         } else {
             playableTime = currentPlaybackTime + loadingState.loadedTime
         }
+        // Capacity updates retry presentation while the display link is paused.
+        // Keep the frame queued during backpressure so it can be retried.
+        let item = playerItem
+        let hasPendingPreview = pausedSeekPreview != nil
+        if pausedSeekPreview == .waitingForFrame, let videoOutput, let frame = item.nextVideoPreviewFrame {
+            let generation = seekGeneration
+            pausedSeekPreview = .submitting
+            let isCurrent: @MainActor () -> Bool = { [weak self] in
+                guard let self else { return false }
+                return self.seekGeneration == generation && self.pausedSeekPreview == .submitting
+            }
+            let complete: @MainActor (VideoSubmissionResult) -> Void = { [weak self] result in
+                guard let self, isCurrent() else { return }
+                if result == .discarded {
+                    item.discardVideoPreviewFrame(frame)
+                }
+                self.pausedSeekPreview = result == .presented ? nil : .waitingForFrame
+            }
+            if let metalOutput = videoOutput as? MetalPlayView {
+                metalOutput.submitPausedSeekFrame(frame, isCurrent: isCurrent, completion: complete)
+            } else {
+                videoOutput.presentPausedSeekFrame(frame, isCurrent: isCurrent) {
+                    complete($0 ? .presented : .backpressure)
+                }
+            }
+        }
+        guard playerItem === item, !item.isClosed() else { return }
+        if !hasPendingPreview {
+            (videoOutput as? MetalPlayView)?.retryPreloadFrame()
+            guard playerItem === item, !item.isClosed() else { return }
+        }
         if loadState == .playable {
             if !loadingState.isEndOfFile, loadingState.isStarved, options.preferredForwardBufferDuration != 0 {
                 loadState = .loading
@@ -319,7 +374,7 @@ extension KSMEPlayer: MEPlayerDelegate {
             // For live streams, wait until playback is ready and A/V PTS are
             // aligned so the first frame does not appear early and jitter/freeze
             // for ~1 s while waiting for audio or B-frame reordering.
-            if loadingState.isFirst, !options.isLiveStream {
+            if loadingState.isFirst, !options.isLiveStream, playbackState != .seeking, !hasPendingPreview {
                 if videoOutput?.pixelBuffer == nil {
                     videoOutput?.readNextFrame()
                 }
@@ -383,22 +438,56 @@ extension KSMEPlayer: MediaPlayerProtocol {
 
     public func replace(url: URL, options: KSOptions) {
         KSLog("replaceUrl \(self)")
-        shutdown()
-        self.url = url
-        playerItem = MEPlayerItem(url: url, options: options)
-        if options.videoDisable {
-            videoOutput = nil
-        } else if videoOutput == nil {
-            videoOutput = KSOptions.videoPlayerType.init(options: options)
-            videoOutput?.displayLayerDelegate = self
+        // Reserve the replacement id and lifecycle token at submission time,
+        // before the gate. A delegate callback can reenter here while the main
+        // thread is replacing; deferring only the application keeps this call's
+        // order. A newer replacement submitted afterwards from a worker then
+        // already owns a newer reservation, so this older command becomes a
+        // no-op when the gate drains instead of overriding the newer source.
+        let reservation = playbackIntent.reserveReplacement(replacementSequencer)
+        if sourceCommandGate.deferIfMutating({ [weak self] in
+            self?.applyReservedReplacement(reservation, url: url, options: options)
+        }) {
+            return
         }
-        self.options = options
-        playerItem.delegate = self
-        playerItem.setVideoPlaybackRate(playbackRate)
-        audioOutput.flush()
-        audioOutput.renderSource = playerItem
-        videoOutput?.renderSource = playerItem
-        videoOutput?.options = options
+        applyReservedReplacement(reservation, url: url, options: options)
+    }
+
+    private func applyReservedReplacement(_ reservation: PlaybackIntentSequence.ReplacementReservation,
+                                          url: URL, options: KSOptions) {
+        playbackIntent.submitReplacement(reservation) { [weak self] intent in
+            guard let self else { return }
+            guard self.replacementSequencer.shouldApplyReplacement(reservation.replacement) else { return }
+            if let intent { self.appliedPlaybackIntent = intent }
+            self.replaceOnMainThread(url: url, options: options)
+            if self.replacementSequencer.completeReplacement(reservation.replacement) {
+                // A prepare submitted behind this replacement waited for it;
+                // prepare the asset that is actually installed.
+                self.prepareToPlayOnMainThread()
+            }
+        }
+    }
+
+    @MainActor
+    private func replaceOnMainThread(url: URL, options: KSOptions) {
+        sourceCommandGate.performMutation {
+            self.shutdownOnMainThread()
+            self.url = url
+            self.playerItem = MEPlayerItem(url: url, options: options)
+            if options.videoDisable {
+                self.videoOutput = nil
+            } else if self.videoOutput == nil {
+                self.videoOutput = KSOptions.videoPlayerType.init(options: options)
+                self.videoOutput?.displayLayerDelegate = self
+            }
+            self.options = options
+            self.playerItem.delegate = self
+            self.playerItem.setVideoPlaybackRate(self.playbackRate)
+            self.audioOutput.flush()
+            self.audioOutput.renderSource = self.playerItem
+            self.videoOutput?.renderSource = self.playerItem
+            self.videoOutput?.options = options
+        }
     }
 
     public var currentPlaybackTime: TimeInterval {
@@ -421,21 +510,32 @@ extension KSMEPlayer: MediaPlayerProtocol {
     }
 
     public func seek(time: TimeInterval, completion: @escaping ((Bool) -> Void)) {
+        seek(time: time, performSeek: { item, time, completion in
+            item.seek(time: time, discardPreroll: true, completion: completion)
+        }, completion: completion)
+    }
+
+    func seek(time: TimeInterval,
+              performSeek: @escaping (MEPlayerItem, TimeInterval, @escaping (Bool) -> Void) -> Void,
+              completion: @escaping (Bool) -> Void) {
+        guard time.isFinite else {
+            runOnMainThread { completion(false) }
+            return
+        }
+        let request = playbackIntent.submitSeek()
         runOnMainThread { [weak self] in
-            guard let self else {
+            guard let self, self.playbackIntent.isCurrent(request) else {
                 completion(false)
                 return
             }
-            self.seekOnMainThread(time: time, completion: completion)
+            self.seekOnMainThread(time: time, request: request, performSeek: performSeek, completion: completion)
         }
     }
 
     @MainActor
-    private func seekOnMainThread(time: TimeInterval, completion: @escaping (Bool) -> Void) {
-        guard time.isFinite else {
-            completion(false)
-            return
-        }
+    private func seekOnMainThread(time: TimeInterval, request: PlaybackIntentSequence.SeekRequest,
+                                  performSeek: (MEPlayerItem, TimeInterval, @escaping (Bool) -> Void) -> Void,
+                                  completion: @escaping (Bool) -> Void) {
         let time = max(time, 0)
         // Remember what to return to: a failed seek, or a seek issued while
         // paused, must not leave the engine stuck in `.seeking` (which also
@@ -443,23 +543,29 @@ extension KSMEPlayer: MediaPlayerProtocol {
         if playbackState != .seeking {
             // Restoring `.finished` would re-fire finish(); a sought-back
             // ended stream is simply paused until play() is called.
-            stateBeforeSeek = playbackState == .finished ? .paused : playbackState
+            stateAfterSeek = playbackState == .finished ? .paused : playbackState
         }
         seekGeneration &+= 1
         let generation = seekGeneration
-        let restoreState = stateBeforeSeek
+        pausedSeekPreview = .seeking
+        (videoOutput as? MetalPlayView)?.discardPendingPlaybackFrame()
         let item = playerItem
-        let seekTime = time >= duration && options.isLoopPlay ? 0 : time
+        let duration = duration
+        let seekTime = options.isLoopPlay && duration > 0 && time >= duration ? 0 : time
         playbackState = .seeking
         bufferingProgress = 0
-        guard playerItem === item, generation == seekGeneration else {
+        guard playerItem === item, seekGeneration == generation,
+              playbackIntent.isCurrent(request, includingDuringPendingStop: true) else {
             completion(false)
             return
         }
-        item.seek(time: seekTime) { [weak self, weak item] result in
+        // A seek can settle paused even when it began playing. Establish
+        // the cutoff before decoding starts, for both preview and resume.
+        performSeek(item, seekTime) { [weak self, weak item] result in
             runOnMainThread { [weak self, weak item] in
                 guard let self, let item, self.playerItem === item, !item.isClosed(),
-                      generation == self.seekGeneration else {
+                      self.seekGeneration == generation,
+                      self.playbackIntent.isCurrent(request, includingDuringPendingStop: true) else {
                     completion(false)
                     return
                 }
@@ -472,8 +578,23 @@ extension KSMEPlayer: MediaPlayerProtocol {
                         }
                     }
                 }
-                if self.playbackState == .seeking {
-                    self.playbackState = restoreState
+                let layerIntent = (self.delegate as? KSPlayerLayer)?.pendingPlaybackState(for: self)
+                guard layerIntent != .stopped else {
+                    // The completion can supersede the queued Stop with Play.
+                    // Leave .seeking now because this request has settled.
+                    self.pausedSeekPreview = nil
+                    self.playbackState = .paused
+                    completion(false)
+                    return
+                }
+                let engineIntent = self.playbackIntent.pendingState(after: self.appliedPlaybackIntent)
+                let nextState = layerIntent ?? (engineIntent == .stopped ? nil : engineIntent) ?? self.stateAfterSeek
+                let needsPreview = result && self.videoOutput != nil
+                    && (nextState == .paused || nextState == .idle)
+                self.pausedSeekPreview = needsPreview ? .waitingForFrame : nil
+                self.playbackState = nextState
+                if #available(iOS 15.0, tvOS 15.0, macOS 12.0, *) {
+                    self.pipController?.invalidatePlaybackState()
                 }
                 completion(result)
             }
@@ -482,9 +603,29 @@ extension KSMEPlayer: MediaPlayerProtocol {
 
     public func prepareToPlay() {
         KSLog("prepareToPlay \(self)")
-        options.prepareTime = CACurrentMediaTime()
-        runOnMainThread { [weak self] in
+        // Reserve the command at call time, before the gate: a reentrant
+        // prepare deferred during a replacement must stay older than a worker
+        // shutdown submitted before the callback returns.
+        let submission = replacementSequencer.submitPrepare()
+        let apply: @MainActor () -> Void = { [weak self] in
             guard let self else { return }
+            // Reject the stale prepare before touching `playbackIntent`: its
+            // restart would otherwise clear the newer shutdown's stop intent
+            // even though this prepare never runs.
+            guard self.replacementSequencer.beginPrepare(submission) else { return }
+            self.playbackIntent.submitRestart(afterSequence: submission) { [weak self] _ in
+                guard let self, self.replacementSequencer.isCurrentPrepare(submission) else { return }
+                self.prepareToPlayOnMainThread()
+            }
+        }
+        if sourceCommandGate.deferIfMutating(apply) { return }
+        runOnMainThread(block: apply)
+    }
+
+    @MainActor
+    private func prepareToPlayOnMainThread() {
+        sourceCommandGate.performMutation {
+            self.options.prepareTime = CACurrentMediaTime()
             // A retry after a mid-stream error or a shutdown retires the old
             // item instead of reopening it. Its serial operation queue may
             // still be blocked in a failed reader pushing into a full track
@@ -497,8 +638,8 @@ extension KSMEPlayer: MediaPlayerProtocol {
             // Reset the playback intent before ready/loading state: a stale
             // `.playing` used to make the replacement resume on its own even
             // when the caller only issued a paused seek.
-            self.seekGeneration &+= 1
-            self.stateBeforeSeek = .idle
+            self.invalidateSeek()
+            self.stateAfterSeek = .idle
             self.playbackState = .idle
             self.isReadyToPlay = false
             self.loadState = .idle
@@ -526,7 +667,21 @@ extension KSMEPlayer: MediaPlayerProtocol {
     }
 
     public func play() {
+        playbackIntent.submit(.playing) { [weak self] intent in
+            guard let self else { return }
+            self.appliedPlaybackIntent = intent
+            self.playOnMainThread()
+        }
+    }
+
+    @MainActor
+    private func playOnMainThread() {
         KSLog("play \(self)")
+        if playbackState == .seeking {
+            stateAfterSeek = .playing
+            return
+        }
+        pausedSeekPreview = nil
         playbackState = .playing
         // Resume starts a fresh display-FPS window measured from now, not from
         // the last frame shown before the pause.
@@ -537,7 +692,25 @@ extension KSMEPlayer: MediaPlayerProtocol {
     }
 
     public func pause() {
+        playbackIntent.submit(.paused) { [weak self] intent in
+            guard let self else { return }
+            self.appliedPlaybackIntent = intent
+            self.pauseOnMainThread()
+        }
+    }
+
+    @MainActor
+    private func pauseOnMainThread() {
         KSLog("pause \(self)")
+        // A replacement installs a fresh item while the engine is still
+        // `.stopped`. A pause that follows it (queued Next then Pause) must
+        // settle the engine `.paused` so it matches the layer. A shut-down
+        // item stays stopped: pausing it must not resurrect the engine.
+        guard playbackState != .stopped || !playerItem.isClosed() else { return }
+        if playbackState == .seeking {
+            stateAfterSeek = .paused
+            return
+        }
         playbackState = .paused
         // The display counter ages while paused: restart the measured-FPS
         // window so the first second after resume is not reported as a low or
@@ -549,8 +722,28 @@ extension KSMEPlayer: MediaPlayerProtocol {
     }
 
     public func shutdown() {
+        // Reserve the shutdown and its stop intent at call time, before the
+        // gate. A reentrant shutdown deferred during a replacement is older
+        // than a worker replacement or prepare submitted before the callback
+        // returns, so its deferred application must be a no-op.
+        let reservation = playbackIntent.reserveShutdown(replacementSequencer)
+        let apply: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            self.playbackIntent.submitShutdown(reservation, self.replacementSequencer) { [weak self] in
+                guard let self else { return }
+                self.appliedPlaybackIntent = reservation.intent
+                self.sourceCommandGate.performMutation { self.shutdownOnMainThread() }
+            }
+        }
+        if sourceCommandGate.deferIfMutating(apply) { return }
+        runOnMainThread(block: apply)
+    }
+
+    @MainActor
+    private func shutdownOnMainThread() {
         KSLog("shutdown \(self)")
-        seekGeneration &+= 1
+        invalidateSeek()
+        (videoOutput as? MetalPlayView)?.discardPendingPlaybackFrame()
         stopAudioOutput()
         playbackState = .stopped
         loadState = .idle
@@ -572,6 +765,12 @@ extension KSMEPlayer: MediaPlayerProtocol {
             videoOutput?.flush()
         }
         finishBufferingCountdown()
+    }
+
+    @MainActor
+    private func invalidateSeek() {
+        seekGeneration &+= 1
+        pausedSeekPreview = nil
     }
 
     @MainActor

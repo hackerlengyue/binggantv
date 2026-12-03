@@ -190,9 +190,9 @@ func TestControllerReceiverRoundTrip(t *testing.T) {
 
 	assertTransport := func(want string) {
 		t.Helper()
-		response, err := client.call(ctx, dev.AVTransportURL, avTransportType, "GetTransportInfo", instanceZero)
-		if err != nil || !strings.Contains(response, soapArgument("CurrentTransportState", want)) {
-			t.Fatalf("transport = %s, %v; want %s", response, err, want)
+		message, err := client.call(ctx, dev.AVTransportURL, avTransportType, "GetTransportInfo", instanceZero)
+		if err != nil || !strings.Contains(message.Inner, soapArgument("CurrentTransportState", want)) {
+			t.Fatalf("transport = %s, %v; want %s", message.Inner, err, want)
 		}
 	}
 	assertTransport("PLAYING")
@@ -282,7 +282,7 @@ func TestSOAPClient(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	args, err := decodeArguments(message.Inner)
+	args, err := soapArgumentValues(message.Element)
 	if err != nil || args["InstanceID"] != "0" || args["NextURI"] != "rtsp://example.test/stream?a=1&b=2" ||
 		metadataTitle(args["NextURIMetaData"]) != "Next & Live" {
 		t.Fatalf("invalid SetNextAVTransportURI arguments: %+v, %v", args, err)

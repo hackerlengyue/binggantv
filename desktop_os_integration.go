@@ -31,6 +31,9 @@ var (
 	nativeAppLocale             func() string
 	nativeIsURLSchemeRegistered func(string) bool
 	nativeRegisterURLScheme     func(string) error
+	nativeSyncFileAssociations  func()
+	windowsSyncFileAssociations func()
+	windowsRecordURLSchemeOwner func(string)
 	nativeSetDockMenu           func(*mygo.Menu)
 	nativeSetJumpListTasks      func([]mygo.JumpListTask)
 	nativeAddRecentDocument     func(string)
@@ -57,6 +60,11 @@ var (
 )
 
 var desktopURLSchemes = []string{"aptv", "binggantv", "kankan"}
+
+var desktopFileAssociationExts = []string{
+	"m3u", "m3u8", "txt",
+	"mp4", "m4v", "mkv", "mov", "ts", "flv", "webm", "avi",
+}
 
 type appProgressEntry struct {
 	token uint64
@@ -461,19 +469,335 @@ func (m *windowManager) seedRuntimeSystemLocale() bool {
 	return i18n.ResolveLanguage(m.app.settings.language) != before
 }
 
-// ensureWindowsURLSchemes fills unclaimed schemes for Windows portable/dev launches.
-// In headless unit tests without injected hooks it is a no-op.
+// parseWindowsCommandExecutable extracts the executable path from a Windows
+// shell\open\command value such as `"C:\Program Files\App\binggantv.exe" "%1"`.
+func parseWindowsCommandExecutable(command string) string {
+	s := strings.TrimSpace(command)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(s, `"`) {
+		rest := s[1:]
+		end := strings.IndexByte(rest, '"')
+		if end < 0 {
+			// An unterminated opening quote has no trustworthy executable
+			// boundary; never swallow the rest of the command line into the
+			// path.
+			return ""
+		}
+		// The closing quote must be followed by whitespace or end-of-input:
+		// `"C:\App\app.exe"junk` is not a valid quoted boundary.
+		if end+1 < len(rest) && rest[end+1] != ' ' && rest[end+1] != '\t' {
+			return ""
+		}
+		return strings.TrimSpace(rest[:end])
+	}
+	// Unquoted command lines (legacy `C:\Program Files\BingganTV\binggantv.exe "%1"`):
+	// the executable ends at the FIRST `.exe` token followed by end-of-string or
+	// whitespace, and the search stops at argument syntax so a later `.exe`
+	// argument is never merged into the executable path. Scanning happens in
+	// place on the original bytes because strings.ToLower can change byte
+	// lengths (U+023A "Ⱥ" lowercases to the three-byte U+2C65 "ⱥ"), so an
+	// offset taken from a lower-cased copy must never slice the original.
+	if end, ok := firstUnquotedExecutableEnd(s); ok {
+		return strings.TrimSpace(s[:end])
+	}
+	// Without an executable token, only the first token can be the executable;
+	// a quote opens the argument list just like whitespace does.
+	end := len(s)
+	if idx := strings.IndexAny(s, " \t\""); idx >= 0 {
+		end = idx
+	}
+	return strings.TrimSpace(s[:end])
+}
+
+// unquotedExecutableScanLimit returns where the executable portion of an
+// unquoted command line ends: at the first quote (the argument list starts) or
+// at whitespace that introduces a switch/argument token (`/`, `-`, `%`).
+// Scanning past those would merge a later `.exe` argument into the executable
+// path, for example `C:\Tools\Launcher "%1" C:\Tools\Helper.exe`.
+func unquotedExecutableScanLimit(s string) int {
+	for i := 0; i < len(s); i++ {
+		if s[i] == '"' {
+			return i
+		}
+		if s[i] != ' ' && s[i] != '\t' {
+			continue
+		}
+		j := i
+		for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+			j++
+		}
+		if j == len(s) {
+			return len(s)
+		}
+		switch s[j] {
+		case '"', '/', '-', '%':
+			return i
+		}
+	}
+	return len(s)
+}
+
+// firstUnquotedExecutableEnd returns the end offset of the first `.exe` token
+// in an unquoted Windows command line that is followed by end-of-string or
+// whitespace. The comparison is ASCII case-insensitive over the original
+// bytes: `.` and the continuation bytes inside multi-byte UTF-8 runes can
+// never collide, so the returned offset is always a rune boundary.
+func firstUnquotedExecutableEnd(s string) (int, bool) {
+	limit := unquotedExecutableScanLimit(s)
+	isAlphaFold := func(b, lower byte) bool {
+		if b == lower {
+			return true
+		}
+		return b == lower-'a'+'A'
+	}
+	for i := 0; i+4 <= limit; i++ {
+		if s[i] != '.' || !isAlphaFold(s[i+1], 'e') || !isAlphaFold(s[i+2], 'x') || !isAlphaFold(s[i+3], 'e') {
+			continue
+		}
+		if end := i + 4; end == limit || s[end] == ' ' || s[end] == '\t' {
+			return end, true
+		}
+	}
+	return 0, false
+}
+
+// windowsCommandExecutableBoundaryCertain reports whether the executable of a
+// registered command can be identified without guessing. Registry repair only
+// rewrites commands whose boundary is certain: an ambiguous unquoted command
+// with spaces in its path could otherwise be misread as a different
+// executable and silently redirected.
+func windowsCommandExecutableBoundaryCertain(command string) bool {
+	s := strings.TrimSpace(command)
+	if s == "" {
+		return false
+	}
+	if strings.HasPrefix(s, `"`) {
+		rest := s[1:]
+		end := strings.IndexByte(rest, '"')
+		if end < 0 {
+			// An unterminated opening quote cannot identify the executable with
+			// certainty; repair must leave the command untouched.
+			return false
+		}
+		// A closing quote must be followed by whitespace or end-of-input:
+		// `"C:\App\app.exe"junk` is not a valid quoted boundary.
+		if end+1 < len(rest) && rest[end+1] != ' ' && rest[end+1] != '\t' {
+			return false
+		}
+		return strings.TrimSpace(rest[:end]) != ""
+	}
+	if !strings.ContainsAny(s, " \t\"") {
+		return true
+	}
+	end, ok := firstUnquotedExecutableEnd(s)
+	if !ok {
+		return false
+	}
+	// What follows the executable must look like an argument list. A path
+	// component that merely ends in `.exe` (for example a directory named
+	// `Apps.exe Tools`) leaves a non-argument remainder behind and the
+	// boundary cannot be trusted.
+	rest := strings.TrimLeft(s[end:], " \t")
+	if rest == "" {
+		return true
+	}
+	switch rest[0] {
+	case '"', '%', '/', '-':
+		return true
+	}
+	return false
+}
+
+func normalizeWindowsExePath(p string) string {
+	s := strings.Trim(strings.TrimSpace(p), `"`)
+	if s == "" {
+		return ""
+	}
+	s = stripWindowsExtendedPrefix(s)
+	s = strings.ReplaceAll(s, "/", `\`)
+	// Collapse redundant backslashes while preserving a leading UNC prefix.
+	prefix := ""
+	if strings.HasPrefix(s, `\\`) {
+		prefix = `\\`
+		s = strings.TrimLeft(s, `\`)
+	}
+	parts := strings.Split(s, `\`)
+	var cleaned []string
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		if part == ".." && len(cleaned) > 0 && cleaned[len(cleaned)-1] != ".." &&
+			!(len(cleaned) == 1 && strings.HasSuffix(cleaned[0], ":")) {
+			cleaned = cleaned[:len(cleaned)-1]
+			continue
+		}
+		cleaned = append(cleaned, part)
+	}
+	if len(cleaned) == 0 {
+		return ""
+	}
+	return strings.ToLower(prefix + strings.Join(cleaned, `\`))
+}
+
+func windowsExeBaseName(p string) string {
+	norm := normalizeWindowsExePath(p)
+	if norm == "" {
+		return ""
+	}
+	if idx := strings.LastIndexByte(norm, '\\'); idx >= 0 {
+		return norm[idx+1:]
+	}
+	return norm
+}
+
+func sameWindowsExePath(a, b string) bool {
+	na := normalizeWindowsExePath(a)
+	nb := normalizeWindowsExePath(b)
+	return na != "" && na == nb
+}
+
+func windowsURLProtocolMarkerKey(scheme string) string {
+	return `Software\binggantv\UrlProtocols\` + scheme
+}
+
+func windowsFileAssocMarkerKey(ext string) string {
+	return `Software\binggantv\FileAssociations\binggantv.` + ext
+}
+
+// windowsCommandMatchesRecorded reports whether hkcuCmd is verified as owned
+// by BingganTV because it matches the exact command recorded in our ownership
+// marker key (written by our MSI installer or our own previous registration).
+// A matching executable basename (e.g. another app's binggantv.exe) or a
+// retained friendly URL label ("URL:饼干TV") is NOT proof of ownership.
+func windowsCommandMatchesRecorded(hkcuCmd, recordedCmd string) bool {
+	cmd := strings.TrimSpace(hkcuCmd)
+	rec := strings.TrimSpace(recordedCmd)
+	if cmd == "" || rec == "" {
+		return false
+	}
+	if strings.EqualFold(cmd, rec) {
+		return true
+	}
+	regExe := parseWindowsCommandExecutable(cmd)
+	recExe := parseWindowsCommandExecutable(rec)
+	if regExe == "" || recExe == "" || !sameWindowsExePath(regExe, recExe) {
+		return false
+	}
+	return strings.EqualFold(cmd, windowsOpenCommandForExe(regExe)) &&
+		strings.EqualFold(rec, windowsOpenCommandForExe(recExe))
+}
+
+// windowsRegisteredExeMissing reports whether registeredExe is verified to no
+// longer exist on disk. A nil predicate is treated conservatively as existing
+// so a working installed handler is never redirected.
+func windowsRegisteredExeMissing(registeredExe string, exeExists func(string) bool) bool {
+	if strings.TrimSpace(registeredExe) == "" || exeExists == nil {
+		return false
+	}
+	return !exeExists(registeredExe)
+}
+
+// windowsURLSchemeClaimedState reports whether a Windows URL scheme should be
+// left untouched (true) or registered/refreshed (false).
+//
+// A scheme is claimed (returns true) unless either:
+//  1. HKCR has no open command at all (unclaimed), OR
+//  2. HKCU holds a command matching our exact recorded ownership marker
+//     (recordedCmd), pointing to a different path than currentExe, AND that
+//     old executable no longer exists on disk (stale/moved portable folder).
+//
+// Launching a portable build therefore never redirects a working installed
+// handler, and a foreign command with a matching basename or friendly label is
+// never overwritten.
+func windowsURLSchemeClaimedState(hkcrCmd, hkcuCmd, recordedCmd, currentExe string, exeExists func(string) bool) bool {
+	if strings.TrimSpace(hkcrCmd) == "" {
+		return false
+	}
+	if strings.TrimSpace(hkcuCmd) == "" || strings.TrimSpace(currentExe) == "" {
+		return true
+	}
+	// An unquoted command whose executable boundary cannot be identified is
+	// left untouched: repairing from a guessed path could redirect a foreign
+	// handler that happens to share a prefix with ours.
+	if !windowsCommandExecutableBoundaryCertain(hkcuCmd) {
+		return true
+	}
+	registeredExe := parseWindowsCommandExecutable(hkcuCmd)
+	if registeredExe == "" || sameWindowsExePath(registeredExe, currentExe) {
+		return true
+	}
+	if !windowsCommandMatchesRecorded(hkcuCmd, recordedCmd) {
+		return true
+	}
+	if !windowsRegisteredExeMissing(registeredExe, exeExists) {
+		return true
+	}
+	return false
+}
+
+// windowsFileAssocCommandNeedsUpdate reports whether an existing per-user
+// binggantv.<ext> file-association command matches our exact recorded
+// ownership marker AND points to a stale executable that no longer exists on
+// disk, so startup should rewrite it to currentExe.
+func windowsFileAssocCommandNeedsUpdate(hkcuCmd, recordedCmd, currentExe string, exeExists func(string) bool) bool {
+	if strings.TrimSpace(hkcuCmd) == "" || strings.TrimSpace(currentExe) == "" {
+		return false
+	}
+	// Same conservatism as the URL-scheme state: never rewrite an association
+	// whose recorded executable cannot be identified with certainty.
+	if !windowsCommandExecutableBoundaryCertain(hkcuCmd) {
+		return false
+	}
+	registeredExe := parseWindowsCommandExecutable(hkcuCmd)
+	if registeredExe == "" || sameWindowsExePath(registeredExe, currentExe) {
+		return false
+	}
+	if !windowsCommandMatchesRecorded(hkcuCmd, recordedCmd) {
+		return false
+	}
+	return windowsRegisteredExeMissing(registeredExe, exeExists)
+}
+
+func windowsOpenCommandForExe(exe string) string {
+	return `"` + exe + `" "%1"`
+}
+
+func windowsDefaultIconForExe(exe string) string {
+	return `"` + exe + `",0`
+}
+
+func (m *windowManager) refreshWindowsFileAssociationCommands() {
+	if m == nil || m.app == nil || !urlSchemeAutoRegisterOS() {
+		return
+	}
+	if nativeSyncFileAssociations != nil {
+		nativeSyncFileAssociations()
+		return
+	}
+	if windowsSyncFileAssociations != nil && mygo.App.IsReady() && m.app.isLiveUI() {
+		windowsSyncFileAssociations()
+	}
+}
+
+// ensureWindowsURLSchemes fills unclaimed schemes and refreshes moved portable
+// registrations for Windows launches. In headless unit tests without injected
+// hooks it is a no-op.
 func (m *windowManager) ensureWindowsURLSchemes() {
 	if m == nil || m.app == nil || !urlSchemeAutoRegisterOS() {
 		return
 	}
 	isReg := nativeIsURLSchemeRegistered
 	reg := nativeRegisterURLScheme
+	recordOwner := false
 	if isReg == nil && reg == nil {
 		if !mygo.App.IsReady() || !m.app.isLiveUI() {
 			return
 		}
 		reg = mygo.App.RegisterURLScheme
+		recordOwner = true
 	}
 	if isReg == nil {
 		isReg = windowsURLSchemeClaimed
@@ -487,8 +811,13 @@ func (m *windowManager) ensureWindowsURLSchemes() {
 		}
 		if err := reg(scheme); err != nil {
 			log.Printf("kankan: register URL scheme %q: %v", scheme, err)
+			continue
+		}
+		if recordOwner && windowsRecordURLSchemeOwner != nil {
+			windowsRecordURLSchemeOwner(scheme)
 		}
 	}
+	m.refreshWindowsFileAssociationCommands()
 }
 
 func (m *windowManager) handleNativeThemeUpdated() {
@@ -896,21 +1225,41 @@ func filterDroppedFiles(ctx context.Context, paths []string, stat func(string) (
 	return files
 }
 
-func (m *windowManager) withDroppedFiles(scope windowScope, paths []string, route func(context.Context, []droppedFile)) {
+type dropPlaybackSnapshot struct {
+	intentGen uint64
+	loadReqID uint64
+}
+
+func (a *app) isVideoDropFresh(snap dropPlaybackSnapshot) bool {
+	if a == nil {
+		return false
+	}
+	return a.playbackIntentGen.Load() == snap.intentGen && a.player.loadReqID == snap.loadReqID
+}
+
+func (m *windowManager) withDroppedFiles(scope windowScope, paths []string, route func(context.Context, []droppedFile, dropPlaybackSnapshot)) {
 	// A later media drop owns playback even while its own metadata is pending.
-	if m.app.launchFileCancel != nil {
-		for _, path := range paths {
-			kind := classifyDroppedFile(path)
-			if kind == droppedFileVideo || (kind == droppedFilePlaylist && scope != winScopeQuick) {
-				m.app.noteLaunchIntent()
-				break
-			}
+	hasVideo := false
+	hasPlaylist := false
+	for _, path := range paths {
+		switch classifyDroppedFile(path) {
+		case droppedFileVideo:
+			hasVideo = true
+		case droppedFilePlaylist:
+			hasPlaylist = true
 		}
+	}
+	if hasVideo || (hasPlaylist && scope != winScopeQuick && m.app.launchFileCancel != nil) {
+		m.app.noteLaunchIntent()
+	}
+	snap := dropPlaybackSnapshot{
+		intentGen: m.app.playbackIntentGen.Load(),
+		loadReqID: m.app.player.loadReqID,
 	}
 	ctx := m.dropContext(scope)
 	apply := func(files []droppedFile) {
 		if ctx.Err() == nil && !m.app.isShuttingDown() {
-			route(ctx, files)
+			route(ctx, files, snap)
 		}
 	}
 	if !m.app.hasDispatcher() {
@@ -991,12 +1340,12 @@ func (m *windowManager) handleMainWindowFileDrop(e *mygo.FileDropEvent, winGen u
 	if winGen == 0 {
 		winGen = m.app.currentMainWinGen()
 	}
-	m.withDroppedFiles(winScopeMain, e.Paths, func(ctx context.Context, files []droppedFile) {
-		m.routeMainWindowDrop(ctx, files, winGen)
+	m.withDroppedFiles(winScopeMain, e.Paths, func(ctx context.Context, files []droppedFile, snap dropPlaybackSnapshot) {
+		m.routeMainWindowDrop(ctx, files, winGen, snap)
 	})
 }
 
-func (m *windowManager) routeMainWindowDrop(ctx context.Context, files []droppedFile, winGen uint64) {
+func (m *windowManager) routeMainWindowDrop(ctx context.Context, files []droppedFile, winGen uint64, snap dropPlaybackSnapshot) {
 	var recent []string
 	var videos []model.Channel
 	for _, file := range files {
@@ -1011,7 +1360,11 @@ func (m *windowManager) routeMainWindowDrop(ctx context.Context, files []dropped
 		}
 	}
 	if len(videos) > 0 {
-		openDroppedLocalVideo(m.app, videos[0], videos, 0)
+		if m.app.isVideoDropFresh(snap) {
+			openDroppedLocalVideo(m.app, videos[0], videos, 0)
+		} else {
+			recent = nil
+		}
 	}
 	m.app.recordRecentFiles(ctx, recent, winScopeMain)
 }
@@ -1023,13 +1376,12 @@ func (m *windowManager) handlePlayerWindowFileDrop(e *mygo.FileDropEvent) {
 	if m == nil || m.app == nil || m.app.isShuttingDown() || e == nil || len(e.Paths) == 0 {
 		return
 	}
-	reqID := m.app.player.loadReqID
-	m.withDroppedFiles(winScopePlayer, e.Paths, func(ctx context.Context, files []droppedFile) {
-		m.routePlayerWindowDrop(ctx, files, reqID)
+	m.withDroppedFiles(winScopePlayer, e.Paths, func(ctx context.Context, files []droppedFile, snap dropPlaybackSnapshot) {
+		m.routePlayerWindowDrop(ctx, files, snap)
 	})
 }
 
-func (m *windowManager) routePlayerWindowDrop(ctx context.Context, files []droppedFile, reqID uint64) {
+func (m *windowManager) routePlayerWindowDrop(ctx context.Context, files []droppedFile, snap dropPlaybackSnapshot) {
 	var (
 		recent    []string
 		videos    []model.Channel
@@ -1050,14 +1402,19 @@ func (m *windowManager) routePlayerWindowDrop(ctx context.Context, files []dropp
 		}
 	}
 	// A subtitle-only drop still belongs to the playback request it landed on.
-	canLoadSubtitle := m.app.player.loadReqID == reqID && m.app.player.sessionActive && m.app.player.channel != nil
+	canLoadSubtitle := m.app.player.loadReqID == snap.loadReqID && m.app.player.sessionActive && m.app.player.channel != nil
 	if len(videos) > 0 {
-		oldReqID := m.app.player.loadReqID
-		openDroppedLocalVideo(m.app, videos[0], videos, 0)
-		// An external handoff may leave the old built-in request in place or
-		// close it. Attach the sidecar only when this video owns a new request.
-		canLoadSubtitle = m.app.player.loadReqID != oldReqID &&
-			m.app.player.channel != nil && m.app.player.channel.URL() == videos[0].URL()
+		if !m.app.isVideoDropFresh(snap) {
+			recent = nil
+			canLoadSubtitle = false
+		} else {
+			oldReqID := m.app.player.loadReqID
+			openDroppedLocalVideo(m.app, videos[0], videos, 0)
+			// An external handoff may leave the old built-in request in place or
+			// close it. Attach the sidecar only when this video owns a new request.
+			canLoadSubtitle = m.app.player.loadReqID != oldReqID &&
+				m.app.player.channel != nil && m.app.player.channel.URL() == videos[0].URL()
+		}
 	}
 	if len(subtitles) > 0 && canLoadSubtitle {
 		loadDroppedSubtitle(m.app, subtitles[0], m.app.player.loadReqID)
@@ -1081,7 +1438,7 @@ func (m *windowManager) handleQuickPlayWindowFileDrop(e *mygo.FileDropEvent) {
 	m.withDroppedFiles(winScopeQuick, e.Paths, m.routeQuickPlayWindowDrop)
 }
 
-func (m *windowManager) routeQuickPlayWindowDrop(ctx context.Context, files []droppedFile) {
+func (m *windowManager) routeQuickPlayWindowDrop(ctx context.Context, files []droppedFile, snap dropPlaybackSnapshot) {
 	var recent []string
 	var videos []model.Channel
 	for _, file := range files {
@@ -1094,7 +1451,11 @@ func (m *windowManager) routeQuickPlayWindowDrop(ctx context.Context, files []dr
 		}
 	}
 	if len(videos) > 0 {
-		openDroppedLocalVideo(m.app, videos[0], videos, 0)
+		if m.app.isVideoDropFresh(snap) {
+			openDroppedLocalVideo(m.app, videos[0], videos, 0)
+		} else {
+			recent = nil
+		}
 	}
 	m.app.recordRecentFiles(ctx, recent, winScopeQuick)
 }

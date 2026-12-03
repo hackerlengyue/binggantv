@@ -278,14 +278,35 @@ func TestWave17LaneAMergeSaveFromPreviousFormSkipsRefresh(t *testing.T) {
 }
 
 func TestWave17LaneALocalizedModalQuotes(t *testing.T) {
-	wantToasts := map[string]string{
-		"add channel":  "Added channel “After”",
-		"edit channel": "Updated channel “After”",
-		"favorite":     "Updated favorite channel “After”",
-	}
-	for _, locale := range []struct{ language, singleChannel string }{
-		{"English", "Added single-channel config “After”"},
-		{"Deutsch", "Einzelkanal-Konfiguration „After“"},
+	for _, locale := range []struct {
+		language      string
+		deleteDialog  string
+		blankConfig   string
+		singleChannel string
+		wantToasts    map[string]string
+	}{
+		{
+			language:      "English",
+			deleteDialog:  "Delete config “After”",
+			blankConfig:   "Created blank config “Before”",
+			singleChannel: "Added single-channel config “After”",
+			wantToasts: map[string]string{
+				"add channel":  "Added channel “After”",
+				"edit channel": "Updated channel “After”",
+				"favorite":     "Updated favorite channel “After”",
+			},
+		},
+		{
+			language:      "Deutsch",
+			deleteDialog:  "Konfiguration löschen: „After“",
+			blankConfig:   "Leere Konfiguration erstellt: „Before“",
+			singleChannel: "Einzelkanal-Konfiguration „After“",
+			wantToasts: map[string]string{
+				"add channel":  "Sender hinzugefügt: „After“",
+				"edit channel": "Sender aktualisiert: „After“",
+				"favorite":     "Favoritensender aktualisiert: „After“",
+			},
+		},
 	} {
 		t.Run(locale.language, func(t *testing.T) {
 			t.Run("delete dialog", func(t *testing.T) {
@@ -294,8 +315,8 @@ func TestWave17LaneALocalizedModalQuotes(t *testing.T) {
 				a.requestDeleteConfig(&model.Config{ID: "delete", Title: "After"})
 				view := ui.NewTester(a.renderDeleteConfirmDialog, 640, 480)
 				view.Frame()
-				if got := view.Texts(); !slices.Contains(got, "Delete config “After”") {
-					t.Errorf("delete dialog has no correctly quoted title: %q", got)
+				if got := view.Texts(); !slices.Contains(got, locale.deleteDialog) {
+					t.Errorf("delete dialog has no correctly quoted title: %q, want %q", got, locale.deleteDialog)
 				}
 			})
 			t.Run("create config", func(t *testing.T) {
@@ -304,7 +325,7 @@ func TestWave17LaneALocalizedModalQuotes(t *testing.T) {
 				a.settings.language = locale.language
 				a.formTitle = "Before"
 				a.submitBlankConfig()
-				wave17LaneACheckToast(t, a, "Created blank config “Before”")
+				wave17LaneACheckToast(t, a, locale.blankConfig)
 				a.formTitle, a.formURL = "After", "https://example.test/single.m3u8"
 				a.saveSmartSingleStreamConfig()
 				wave17LaneACheckToast(t, a, locale.singleChannel)
@@ -322,7 +343,7 @@ func TestWave17LaneALocalizedModalQuotes(t *testing.T) {
 							if async {
 								w.completion(t)()
 							}
-							wave17LaneACheckToast(t, w.app, wantToasts[kind])
+							wave17LaneACheckToast(t, w.app, locale.wantToasts[kind])
 						})
 					}
 				})

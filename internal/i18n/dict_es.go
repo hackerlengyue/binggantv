@@ -116,7 +116,7 @@ var dictEs = map[string]string{
 	"回看":         "Catch-up",
 	"节目单":        "Guía de programas",
 	"信息":         "Información",
-	"线路":         "Rutas",
+	"线路":         "Fuentes",
 	"诊断":         "Diagnóstico",
 	"频道详情":       "Detalles del canal",
 

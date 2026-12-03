@@ -2,7 +2,6 @@ package dlna
 
 import (
 	"context"
-	"encoding/xml"
 	"fmt"
 	"strconv"
 	"strings"
@@ -30,25 +29,23 @@ func (c *Client) OpenHomeDeleteAll(ctx context.Context, controlURL string) error
 // afterID (zero inserts at the start of an empty playlist) and returns the ID
 // the renderer assigned to the new track. metadata is a DIDL-Lite document.
 func (c *Client) OpenHomeInsert(ctx context.Context, controlURL string, afterID uint64, uri, metadata string) (uint64, error) {
-	inner, err := c.call(ctx, controlURL, OpenHomePlaylistServiceType, "Insert",
+	message, err := c.call(ctx, controlURL, OpenHomePlaylistServiceType, "Insert",
 		soapArgument("AfterId", strconv.FormatUint(afterID, 10))+
 			soapArgument("Uri", uri)+
 			soapArgument("Metadata", metadata))
 	if err != nil {
 		return 0, err
 	}
-	if inner == "" {
+	if message.Inner == "" {
 		return 0, fmt.Errorf("Insert response has no track ID")
 	}
-	var result struct {
-		NewID string `xml:"NewId"`
+	newID, err := message.Element.singleScalarChildText("NewId")
+	if err != nil {
+		return 0, fmt.Errorf("invalid Insert track ID: %w", err)
 	}
-	if err := xml.Unmarshal([]byte("<result>"+inner+"</result>"), &result); err != nil {
-		return 0, fmt.Errorf("decode Insert response: %w", err)
-	}
-	id, err := strconv.ParseUint(strings.TrimSpace(result.NewID), 10, 32)
+	id, err := strconv.ParseUint(strings.TrimSpace(newID), 10, 32)
 	if err != nil || id == 0 {
-		return 0, fmt.Errorf("invalid Insert track ID %q", result.NewID)
+		return 0, fmt.Errorf("invalid Insert track ID %q", newID)
 	}
 	return id, nil
 }
@@ -69,17 +66,18 @@ func (c *Client) openHomeSeekSecondAbsolute(ctx context.Context, controlURL stri
 }
 
 func (c *Client) openHomeID(ctx context.Context, controlURL string) (uint64, error) {
-	inner, err := c.call(ctx, controlURL, OpenHomePlaylistServiceType, "Id", "")
+	message, err := c.call(ctx, controlURL, OpenHomePlaylistServiceType, "Id", "")
 	if err != nil {
 		return 0, err
 	}
-	var result struct {
-		Value string `xml:"Value"`
+	// A track ID authorizes a Stop, so it must be one unambiguous scalar. The
+	// legacy first-Value rule let a renderer return two Value elements and make
+	// the ownership check disagree with the baseline decoder.
+	value, err := message.Element.singleScalarChildText("Value")
+	if err != nil {
+		return 0, fmt.Errorf("invalid current track ID: %w", err)
 	}
-	if err := xml.Unmarshal([]byte("<result>"+inner+"</result>"), &result); err != nil {
-		return 0, fmt.Errorf("decode Id response: %w", err)
-	}
-	id, err := strconv.ParseUint(strings.TrimSpace(result.Value), 10, 32)
+	id, err := strconv.ParseUint(strings.TrimSpace(value), 10, 32)
 	if err != nil {
 		return 0, fmt.Errorf("invalid current track ID: %w", err)
 	}
@@ -95,20 +93,14 @@ func (c *Client) OpenHomeDeleteID(ctx context.Context, controlURL string, entryI
 // OpenHomeTransportState reports the playlist's current transport state, such
 // as Stopped, Playing, Paused or Buffering.
 func (c *Client) OpenHomeTransportState(ctx context.Context, controlURL string) (string, error) {
-	inner, err := c.call(ctx, controlURL, OpenHomePlaylistServiceType, "TransportState", "")
+	message, err := c.call(ctx, controlURL, OpenHomePlaylistServiceType, "TransportState", "")
 	if err != nil {
 		return "", err
 	}
-	if inner == "" {
+	if message.Inner == "" {
 		return "", fmt.Errorf("TransportState response has no value")
 	}
-	var result struct {
-		Value string `xml:"Value"`
-	}
-	if err := xml.Unmarshal([]byte("<result>"+inner+"</result>"), &result); err != nil {
-		return "", fmt.Errorf("decode TransportState response: %w", err)
-	}
-	return strings.TrimSpace(result.Value), nil
+	return strings.TrimSpace(message.childText("Value")), nil
 }
 
 // OpenHomePlay starts playback at the playlist's current track. Play takes no
@@ -135,6 +127,7 @@ func (c *Client) openHomeAction(ctx context.Context, controlURL, action, argumen
 // playDevice starts playback on a renderer, routing OpenHome Playlist-only
 // devices through their playlist service.
 func (c *Client) playDevice(ctx context.Context, device Device) error {
+	ctx = device.withPeerPin(ctx)
 	if device.usesOpenHomePlaylist() {
 		return c.OpenHomePlay(ctx, device.OpenHomePlaylistControlURL)
 	}
@@ -144,6 +137,7 @@ func (c *Client) playDevice(ctx context.Context, device Device) error {
 // pauseDevice pauses a renderer, routing OpenHome Playlist-only devices
 // through their playlist service.
 func (c *Client) pauseDevice(ctx context.Context, device Device) error {
+	ctx = device.withPeerPin(ctx)
 	if device.usesOpenHomePlaylist() {
 		return c.OpenHomePause(ctx, device.OpenHomePlaylistControlURL)
 	}
@@ -161,6 +155,7 @@ func (c *Client) ownsOpenHomeEntry(ctx context.Context, controlURL string, entry
 // stopPlayback ends playback on a renderer. An OpenHome playlist may already
 // have advanced to a track that belongs to someone else.
 func (c *Client) stopPlayback(ctx context.Context, device Device, entryID uint64) error {
+	ctx = device.withPeerPin(ctx)
 	if device.usesOpenHomePlaylist() {
 		controlURL := device.OpenHomePlaylistControlURL
 		owned, err := c.ownsOpenHomeEntry(ctx, controlURL, entryID)

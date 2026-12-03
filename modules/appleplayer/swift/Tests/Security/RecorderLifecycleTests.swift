@@ -4,8 +4,9 @@ import Libavformat
 import Testing
 @testable import KSPlayer
 
+@Suite(.mediaFixture)
 struct RecorderLifecycleTests {
-    @MainActor @Test func recorderClosesFailedAndStoppedOutputsWhileDemuxing() throws {
+    @MainActor @Test func recorderClosesFailedAndStoppedOutputsWhileDemuxing() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -24,7 +25,7 @@ struct RecorderLifecycleTests {
             withExtendedLifetime(gate) {}
         }
         item.prepareToPlay()
-        try #require(gate.opened.wait(timeout: .now() + 20) == .success)
+        try await eventually("recorder input opening") { gate.opened.wait(timeout: .now()) == .success }
 
         let first = directory.appendingPathComponent("first.mov")
         item.startRecord(url: first)
@@ -45,7 +46,7 @@ struct RecorderLifecycleTests {
         item.startRecord(url: recorded)
         try #require(try hasOpenFile(recorded))
         gate.allowReads.signal()
-        try #require(item.waitForAudioFrame())
+        try await eventually("first recorded audio frame") { item.getAudioOutputRender() != nil }
         item.stopRecord()
         item.stopRecord()
         #expect(try !hasOpenFile(recorded))
@@ -61,17 +62,23 @@ struct RecorderLifecycleTests {
         // thread and multiple callers race recorder start and stop.
         let workers = DispatchGroup()
         let drainUntil = Date(timeIntervalSinceNow: 0.5)
-        DispatchQueue.global().async(group: workers) {
+        workers.enter()
+        Thread.detachNewThread {
+            defer { workers.leave() }
             while Date() < drainUntil {
                 if item.getAudioOutputRender() == nil { Thread.sleep(forTimeInterval: 0.001) }
             }
         }
         let outputs = (0 ..< 12).map { directory.appendingPathComponent("concurrent-\($0).mov") }
-        DispatchQueue.concurrentPerform(iterations: outputs.count) { index in
-            item.startRecord(url: outputs[index])
-            item.stopRecord()
+        for output in outputs {
+            workers.enter()
+            Thread.detachNewThread {
+                defer { workers.leave() }
+                item.startRecord(url: output)
+                item.stopRecord()
+            }
         }
-        try #require(workers.wait(timeout: .now() + 20) == .success)
+        try await eventually("recorder operations") { workers.wait(timeout: .now()) == .success }
         for output in outputs {
             #expect(FileManager.default.fileExists(atPath: output.path))
             #expect(try !hasOpenFile(output))
@@ -82,11 +89,7 @@ struct RecorderLifecycleTests {
         item.startRecord(url: last)
         try #require(try hasOpenFile(last))
         item.shutdown()
-        let deadline = Date(timeIntervalSinceNow: 15)
-        while try hasOpenFile(last), Date() < deadline {
-            Thread.sleep(forTimeInterval: 0.005)
-        }
-        #expect(try !hasOpenFile(last))
+        try await eventually("recorder closing on shutdown") { try !hasOpenFile(last) }
         item.startRecord(url: directory.appendingPathComponent("after-shutdown.mov"))
         #expect(!FileManager.default.fileExists(atPath: directory.appendingPathComponent("after-shutdown.mov").path))
     }
@@ -144,15 +147,4 @@ private final class RecorderReadGate: MEPlayerDelegate {
     func sourceDidFailed(_ item: MEPlayerItem, error: NSError) {}
     func sourceDidFinished(_ item: MEPlayerItem) {}
     func sourceDidChange(oldBitRate: Int64, newBitrate: Int64) {}
-}
-
-private extension MEPlayerItem {
-    func waitForAudioFrame() -> Bool {
-        let deadline = Date(timeIntervalSinceNow: 15)
-        while Date() < deadline {
-            if getAudioOutputRender() != nil { return true }
-            Thread.sleep(forTimeInterval: 0.005)
-        }
-        return false
-    }
 }

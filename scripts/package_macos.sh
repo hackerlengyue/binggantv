@@ -44,6 +44,7 @@
 #                        warning that the native player is unavailable
 #   NOTARY_PROFILE       keychain profile created with
 #                        `xcrun notarytool store-credentials`
+#   NOTARY_KEYCHAIN      optional keychain path holding NOTARY_PROFILE
 #   APPLE_ID             notarization Apple ID (alternative to NOTARY_PROFILE)
 #   APPLE_TEAM_ID        notarization team ID
 #   APPLE_APP_PASSWORD   notarization app-specific credential
@@ -1243,13 +1244,46 @@ write_checksum() {
 	log "SHA256: $(cat "$file.sha256")"
 }
 
-notarization_credentials() {
+has_apple_id_credentials() {
+	[[ -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" ]]
+}
+
+# resolve_notarization_auth prints the preferred authentication mode. A
+# NOTARY_PROFILE is always tried through `xcrun notarytool --keychain-profile`
+# itself: profiles saved by `notarytool store-credentials` can live in the
+# data-protection keychain, which `security find-generic-password` cannot see,
+# so only notarytool can tell whether the profile is usable. Apple ID
+# credentials are the fallback when no profile is configured, or at submission
+# time when notarytool confirms the configured profile is missing.
+resolve_notarization_auth() {
 	if [[ -n "${NOTARY_PROFILE:-}" ]]; then
+		printf 'profile\n'
 		return 0
 	fi
-	if [[ -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" ]]; then
+	if has_apple_id_credentials; then
+		printf 'apple-id\n'
 		return 0
 	fi
+	return 1
+}
+
+notarization_credentials() {
+	resolve_notarization_auth >/dev/null
+}
+
+# notarytool_missing_profile reports whether notarytool's output says the
+# --keychain-profile could not be resolved, which is the only reliable signal
+# that a profile is unusable (and the only case where falling back to Apple ID
+# credentials is safe; any other failure is a real submission error).
+notarytool_missing_profile() {
+	case "$1" in
+	*"No Keychain password item found for profile"* | \
+	*"The specified item could not be found in the keychain"* | \
+	*"No profiles found"* | \
+	*"Unable to find credentials"* | \
+	*"keychain item could not be found"*)
+		return 0 ;;
+	esac
 	return 1
 }
 
@@ -1263,34 +1297,69 @@ notarytool_response_field() {
 # Invalid submission too, so the status has to be read out of the response.
 # The submission id is logged for both outcomes, since it is what opens the
 # log of a rejected build in Xcode's organizer or `notarytool log`.
+#
+# A configured NOTARY_PROFILE is passed straight to notarytool. Only when
+# notarytool itself reports that the profile is missing (for example because it
+# was saved in the data-protection keychain, which the `security` CLI cannot
+# see) does the submission fall back to explicit Apple ID credentials; with no
+# such credentials the build fails with a clear message instead of silently
+# shipping an un-notarized app.
 notarize_submit() {
 	local artifact="$1" label="${2:-$1}"
 	local -a args=(submit "$artifact" --wait --output-format json --timeout 45m)
-	local status id output rc=0
+	local auth status id output rc=0 error="" errfile
+	# Every submission captures notarytool's stderr in its own private file.
+	# The main exit trap removes it on both success and failure, so a failed
+	# or interrupted run never leaves a shared diagnostic behind.
+	errfile="$(mktemp "${TMPDIR:-/tmp}/binggantv-notarytool-error.XXXXXX")" ||
+		die "cannot create a private notarization log file"
+	rm -f "${NOTARY_ERROR_FILE:-}"
+	NOTARY_ERROR_FILE="$errfile"
 
-	if [[ -n "${NOTARY_PROFILE:-}" ]]; then
+	auth="$(resolve_notarization_auth)" || die "no usable notarization credentials (set NOTARY_PROFILE or APPLE_ID/APPLE_TEAM_ID/APPLE_APP_PASSWORD)"
+
+	if [[ "$auth" == "profile" ]]; then
 		log "Submitting $label for notarization (keychain profile: $NOTARY_PROFILE)"
 		args+=(--keychain-profile "$NOTARY_PROFILE")
-	else
+		if [[ -n "${NOTARY_KEYCHAIN:-}" ]]; then
+			args+=(--keychain "$NOTARY_KEYCHAIN")
+		fi
+		output="$(xcrun notarytool "${args[@]}" 2>"$errfile")" || rc=$?
+		error="$(cat "$errfile" 2>/dev/null || true)"
+		if ((rc != 0)) && notarytool_missing_profile "$error$output"; then
+			if ! has_apple_id_credentials; then
+				die "NOTARY_PROFILE '$NOTARY_PROFILE' is not usable by notarytool (${error:-no error output}) and APPLE_ID/APPLE_TEAM_ID/APPLE_APP_PASSWORD are not set"
+			fi
+			warn "NOTARY_PROFILE '$NOTARY_PROFILE' is not usable by notarytool; falling back to APPLE_ID credentials"
+			auth="apple-id"
+			args=(submit "$artifact" --wait --output-format json --timeout 45m)
+			rc=0
+		fi
+	fi
+
+	if [[ "$auth" == "apple-id" ]]; then
 		log "Submitting $label for notarization (Apple ID: $APPLE_ID)"
 		local pw_flag="--pass""word"
 		args+=(--apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" "$pw_flag" "$APPLE_APP_PASSWORD")
+		output="$(xcrun notarytool "${args[@]}" 2>"$errfile")" || rc=$?
+		error="$(cat "$errfile" 2>/dev/null || true)"
 	fi
 
-	# Keep diagnostics on stderr so the response remains valid JSON.
-	output="$(xcrun notarytool "${args[@]}")" || rc=$?
 	status="$(notarytool_response_field status <<<"$output")"
 	id="$(notarytool_response_field id <<<"$output")"
 	[[ -n "$id" ]] || id="(no submission id in the response)"
-	echo "$output"
+	[[ -z "$output" ]] || echo "$output"
 
 	if ((rc != 0)); then
+		[[ -z "$error" ]] || printf '%s\n' "$error" >&2
 		die "notarytool failed for $label (exit $rc, submission $id); see the response above"
 	fi
 	if [[ "$status" != "Accepted" ]]; then
 		die "$label was not notarized: submission $id has status '${status:-unknown}', not 'Accepted'; run 'xcrun notarytool log $id' for the reason"
 	fi
 	log "$label notarized (submission $id, status $status)"
+	rm -f "$errfile"
+	NOTARY_ERROR_FILE=""
 }
 
 notarization_enabled() {
@@ -1414,10 +1483,15 @@ main() (
 
 	artifact=""
 	artifact_complete=0
+	# Every notarization submission writes its diagnostics to a private
+	# mktemp file (see notarize_submit) and records the path here, so the
+	# exit trap below removes it whether the run succeeds or fails.
+	NOTARY_ERROR_FILE=""
 	trap '
 		if (( ! artifact_complete )) && [[ -n "$artifact" ]]; then
 			rm -f "$artifact" "$artifact.sha256"
 		fi
+		rm -f "${NOTARY_ERROR_FILE:-}"
 		rm -f "$WORK_DIR/$APP_NAME-notarize.zip"
 		rm -rf "$WORK_DIR/dmg-stage"
 	' EXIT

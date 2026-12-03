@@ -1,7 +1,11 @@
 import AVFoundation
 import Libavformat
+import Metal
 import Network
+import os
+import QuartzCore
 import Testing
+import VideoToolbox
 @testable import KSPlayer
 
 private func fixture(_ name: String) -> URL {
@@ -9,26 +13,37 @@ private func fixture(_ name: String) -> URL {
         .deletingLastPathComponent().appendingPathComponent("Fixtures/\(name)")
 }
 
-@MainActor
-private func eventually(_ matches: () -> Bool) async throws {
-    let deadline = ContinuousClock.now + .seconds(20)
-    while !matches() {
-        try #require(ContinuousClock.now < deadline)
-        try await Task.sleep(for: .milliseconds(10))
+private final class ShortVODEndItem: AVPlayerItem {
+    private let unbufferedTicks: Int64
+
+    init(unbufferedTicks: Int64) {
+        self.unbufferedTicks = unbufferedTicks
+        super.init(asset: AVMutableComposition(), automaticallyLoadedAssetKeys: nil)
+    }
+
+    override var duration: CMTime { CMTime(value: 1800, timescale: 600) }
+    override func currentTime() -> CMTime { duration }
+    override var loadedTimeRanges: [NSValue] {
+        let loadedEnd = duration - CMTime(value: unbufferedTicks, timescale: 600)
+        return [NSValue(timeRange: CMTimeRange(start: .zero, end: loadedEnd))]
     }
 }
 
 private final class SourceProbe: MEPlayerDelegate {
     private let lock = NSLock()
     private var opened = false
-    private var finished = false
+    private var completed = 0
     private var failure: NSError?
     private var adaptations = 0
+    private var capacityPublications = 0
     private let openGate: DispatchSemaphore?
     var isOpen: Bool { lock.withLock { opened } }
-    var isFinished: Bool { lock.withLock { finished } }
+    var isFinished: Bool { completions > 0 }
+    var completions: Int { lock.withLock { completed } }
     var error: NSError? { lock.withLock { failure } }
     var bitrateChanges: Int { lock.withLock { adaptations } }
+    var loadingChanges: Int { lock.withLock { capacityPublications } }
+    @MainActor var checkPendingVideoFrame: (() -> Bool)?
 
     init(holdOpen: Bool = false) {
         openGate = holdOpen ? DispatchSemaphore(value: 0) : nil
@@ -40,9 +55,12 @@ private final class SourceProbe: MEPlayerDelegate {
         lock.withLock { opened = true }
         _ = openGate?.wait(timeout: .now() + 30)
     }
-    func sourceDidFinished(_: MEPlayerItem) { lock.withLock { finished = true } }
+    func sourceDidFinished(_: MEPlayerItem) { lock.withLock { completed += 1 } }
+    @MainActor func hasPendingVideoFrame(for _: MEPlayerItem) -> Bool { checkPendingVideoFrame?() ?? false }
     func sourceDidFailed(_: MEPlayerItem, error: NSError) { lock.withLock { failure = error } }
-    func sourceDidChange(_: MEPlayerItem, loadingState: LoadingState) {}
+    func sourceDidChange(_: MEPlayerItem, loadingState: LoadingState) {
+        lock.withLock { capacityPublications += 1 }
+    }
     func sourceDidChange(oldBitRate: Int64, newBitrate: Int64) { lock.withLock { adaptations += 1 } }
 }
 
@@ -54,6 +72,171 @@ private final class AdaptationOptions: KSOptions {
               let target = state.bitRates.first(where: { $0 != current }) else { return nil }
         shouldAdapt = false
         return (current, target)
+    }
+}
+
+private final class PreviewOutputOptions: KSOptions {
+    var useMetal = false
+    var rejectDarForWidth: CGFloat?
+
+    override func isUseDisplayLayer() -> Bool { !useMetal }
+
+    override func customizeDar(sar: CGSize, par: CGSize) -> CGSize? {
+        par.width == rejectDarForWidth ? .zero : nil
+    }
+}
+
+private final class StartupBufferOptions: KSOptions {
+    var allowStartup = false
+    private(set) var reachedPlayableEOF = false
+
+    override func playable(capacitys: [CapacityProtocol], isFirst: Bool, isSeek: Bool) -> LoadingState {
+        let state = super.playable(capacitys: capacitys, isFirst: isFirst, isSeek: isSeek)
+        if allowStartup {
+            reachedPlayableEOF = reachedPlayableEOF || (state.isEndOfFile && state.isPlayable)
+            return state
+        }
+        return LoadingState(loadedTime: state.loadedTime, progress: state.progress, packetCount: state.packetCount,
+                            frameCount: state.frameCount, isEndOfFile: state.isEndOfFile, isPlayable: false,
+                            isFirst: state.isFirst, isSeek: state.isSeek, isStarved: state.isStarved)
+    }
+}
+
+@MainActor
+private final class LayerStateRecorder: KSPlayerLayerDelegate {
+    var states = [KSPlayerState]()
+    func player(layer _: KSPlayerLayer, state: KSPlayerState) { states.append(state) }
+    func player(layer _: KSPlayerLayer, currentTime _: TimeInterval, totalTime _: TimeInterval) {}
+    func player(layer _: KSPlayerLayer, finish _: Error?) {}
+    func player(layer _: KSPlayerLayer, bufferedCount _: Int, consumeTime _: TimeInterval) {}
+}
+
+private final class SeekGatedInput: AbstractAVIOContext {
+    let seekEntered = DispatchSemaphore(value: 0)
+    let releaseSeek = DispatchSemaphore(value: 0)
+    private let bytes: Data
+    private let gate = NSLock()
+    private var blocksNextSeek = false
+    private var position = 0
+
+    init(bytes: Data) {
+        self.bytes = bytes
+        super.init(bufferSize: 256)
+    }
+
+    func blockNextSeek() { gate.withLock { blocksNextSeek = true } }
+
+    override func read(buffer: UnsafePointer<UInt8>?, size: Int32) -> Int32 {
+        let count = min(Int(size), bytes.count - position)
+        guard let buffer, count > 0 else { return AVError.eof.code }
+        bytes.withUnsafeBytes { raw in
+            UnsafeMutableRawPointer(mutating: buffer).copyMemory(from: raw.baseAddress! + position, byteCount: count)
+        }
+        position += count
+        return Int32(count)
+    }
+
+    override func seek(offset: Int64, whence: Int32) -> Int64 {
+        let target = offset + (whence == SEEK_CUR ? Int64(position) : whence == SEEK_END ? Int64(bytes.count) : 0)
+        guard target >= 0, target <= bytes.count else { return -1 }
+        let shouldBlock = gate.withLock {
+            let armed = blocksNextSeek
+            blocksNextSeek = false
+            return armed
+        }
+        if shouldBlock {
+            seekEntered.signal()
+            _ = releaseSeek.wait(timeout: .now() + 30)
+        }
+        position = Int(target)
+        return target
+    }
+
+    override func fileSize() -> Int64 { Int64(bytes.count) }
+}
+
+private final class SeekGatedOptions: KSOptions {
+    let input: SeekGatedInput
+
+    init(input: SeekGatedInput) {
+        self.input = input
+        super.init()
+    }
+
+    override func process(url: URL) -> AbstractAVIOContext? { input }
+}
+
+private final class BufferedSegmentOptions: KSOptions {
+    private let bufferedVideo = OSAllocatedUnfairLock(initialState: 0)
+    var videoFrameCount: Int { bufferedVideo.withLock { $0 } }
+
+    override func videoFrameMaxCount(fps _: Float, naturalSize _: CGSize, isLive _: Bool) -> UInt8 { 128 }
+    override func audioFrameMaxCount(fps _: Float, channelCount _: Int) -> UInt8 { 128 }
+
+    override func playable(capacitys: [CapacityProtocol], isFirst: Bool, isSeek: Bool) -> LoadingState {
+        bufferedVideo.withLock { $0 = capacitys.first { $0.mediaType == .video }?.frameCount ?? 0 }
+        return super.playable(capacitys: capacitys, isFirst: isFirst, isSeek: isSeek)
+    }
+}
+
+private final class CapacitySampleOptions: KSOptions {
+    var onSample: (() -> Void)?
+    private(set) var sawSeekSample = false
+
+    override func playable(capacitys: [CapacityProtocol], isFirst: Bool, isSeek: Bool) -> LoadingState {
+        sawSeekSample = sawSeekSample || isSeek
+        onSample?()
+        return LoadingState(loadedTime: 0, progress: 100, packetCount: 0, frameCount: 0,
+                            isEndOfFile: false, isPlayable: true, isFirst: isFirst, isSeek: isSeek, isStarved: false)
+    }
+}
+
+private final class QueuedVideoSource: OutputRenderSourceDelegate {
+    var frames: [VideoVTBFrame] = []
+    private(set) var clockUpdates = [CMTime]()
+    func getVideoOutputRender(force: Bool) -> VideoVTBFrame? {
+        frames.isEmpty ? nil : frames.removeFirst()
+    }
+    func getAudioOutputRender() -> AudioFrame? { nil }
+    func setAudio(time: CMTime, position: Int64) {}
+    func setVideo(time: CMTime, position: Int64) { clockUpdates.append(time) }
+}
+
+private final class DrawableGate: @unchecked Sendable {
+    let release = DispatchSemaphore(value: 0)
+    private let lock = NSLock()
+    private var entries = [Bool]()
+    private var inFlight = 0
+    private var peakInFlight = 0
+    private let failedAttempts: Int
+    var mainThreadAttempts: [Bool] { lock.withLock { entries } }
+
+    init(failedAttempts: Int = 3) {
+        self.failedAttempts = failedAttempts
+    }
+
+    func acquire(_ layer: CAMetalLayer) -> CAMetalDrawable? {
+        let attempt = lock.withLock {
+            entries.append(Thread.isMainThread)
+            inFlight += 1
+            peakInFlight = max(peakInFlight, inFlight)
+            return entries.count
+        }
+        defer { lock.withLock { inFlight -= 1 } }
+        if attempt <= failedAttempts {
+            if attempt == 1 {
+                _ = release.wait(timeout: .now() + 5)
+            }
+            return nil
+        }
+        return layer.nextDrawable()
+    }
+
+    func expectSerialOffMainRetries() {
+        let (attempts, peak) = lock.withLock { (entries, peakInFlight) }
+        #expect(attempts.count > failedAttempts)
+        #expect(attempts.allSatisfy { !$0 })
+        #expect(peak == 1)
     }
 }
 
@@ -125,6 +308,7 @@ private final class LayerProbe: KSPlayerLayerDelegate {
 }
 
 @MainActor
+@Suite(.mediaFixture)
 struct PlaybackCorrectnessTests {
     @Test func fallbackAudioSelectionPrefersThePlayableContainerDefault() {
         #expect(fallbackAudioTrackIndex([(true, false, false), (true, true, true)]) == nil)
@@ -236,6 +420,1374 @@ struct PlaybackCorrectnessTests {
         let error = try #require(probe.error)
         #expect(ObjectIdentifier(layer.player) == ObjectIdentifier(primary))
         #expect(PlaybackHTTPError.statusCode(for: error, item: (primary as? KSAVPlayer)?.player.currentItem) == status)
+    }
+
+    @Test func hlsVODSeeksWithoutHTTPByteRanges() async throws {
+        let segment = try Data(contentsOf: fixture("muxed.ts"))
+        let playlist = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.064,\nmuxed.ts\n#EXT-X-ENDLIST\n"
+        let server = try PlaybackHTTPFixture { path in
+            switch path {
+            case "/vod.m3u8":
+                return .init(status: 200, type: "application/vnd.apple.mpegurl", body: Data(playlist.utf8))
+            case "/muxed.ts":
+                return .init(status: 200, type: "video/mp2t", body: segment)
+            default:
+                return .init(status: 404)
+            }
+        }
+        defer { server.stop() }
+        let options = KSOptions()
+        options.registerRemoteControll = false
+        options.firstPlayerTypeOverride = KSMEPlayer.self
+        options.disableFallbackPlayer = true
+        options.hardwareDecode = false
+        let layer = KSPlayerLayer(url: try await server.url("/vod.m3u8"), isAutoPlay: false, options: options)
+        defer { layer.stop() }
+        layer.prepareToPlay()
+        try await eventually { layer.player.isReadyToPlay }
+        #expect(layer.player.seekable)
+
+        var result: Bool?
+        layer.seek(time: 0.5, autoPlay: false) { result = $0 }
+        try await eventually { result != nil }
+        #expect(result == true)
+        #expect(!layer.player.isPlaying)
+    }
+
+    @Test(arguments: [false, true])
+    func synchronizedVideoCrossesAnHLSTimestampResetAfterSeek(syncDecode: Bool) async throws {
+        try await checkHLSSeekAcrossTimestampReset(syncDecode: syncDecode, withAudio: true, synchronized: true)
+    }
+
+    @Test(arguments: [false, true])
+    func directSeekIntoHLSTimestampResetProducesPreviewAndPlayback(syncDecode: Bool) async throws {
+        let server = try makeTimestampResetPlaylist(withAudio: true)
+        defer { server.stop() }
+        let options = BufferedSegmentOptions()
+        options.hardwareDecode = false
+        options.syncDecodeVideo = syncDecode
+        options.syncDecodeAudio = syncDecode
+        let item = MEPlayerItem(url: try await server.url("/vod.m3u8"), options: options)
+        let probe = SourceProbe(holdOpen: true)
+        item.delegate = probe
+        defer {
+            probe.releaseOpen()
+            item.shutdown()
+        }
+        item.prepareToPlay()
+        try await eventually("HLS open before the first read") { probe.isOpen }
+        // The fixture's first audio sample starts at 1.536 seconds.
+        let target = 11.536
+        var sought: Bool?
+        item.seek(time: 10, discardPreroll: true) { sought = $0 }
+        probe.releaseOpen()
+        try await eventually("seek into second HLS segment") { sought != nil }
+        try #require(sought == true)
+        try await eventually("preview or demux EOF") { item.nextVideoPreviewFrame != nil || item.hasExhaustedVideoFrames }
+        let preview = try #require(item.nextVideoPreviewFrame)
+        item.discardVideoPreviewFrame(preview)
+        var playback: VideoVTBFrame?
+        try await eventually("playback after the preview") {
+            playback = item.getVideoOutputRender(force: true)
+            return playback != nil
+        }
+        let playbackTime = try #require(playback).presentationTime
+        var audio: AudioFrame?
+        try await eventually("audio in the seek segment") {
+            audio = item.getAudioOutputRender()
+            return audio != nil
+        }
+        let audioTime = try #require(audio).presentationTime.seconds
+        #expect(preview.presentationOffset.seconds == 7)
+        #expect(preview.presentationTime.seconds >= target)
+        #expect(preview.presentationTime.seconds < target + 0.1)
+        #expect(playbackTime > preview.presentationTime)
+        #expect(audioTime >= target)
+        #expect(audioTime < target + 0.064)
+    }
+
+    @Test(arguments: [false, true], [false, true])
+    func accurateSeekKeepsFramesAcrossAnHLSTimestampReset(syncDecode: Bool, withAudio: Bool) async throws {
+        try await checkHLSSeekAcrossTimestampReset(syncDecode: syncDecode, withAudio: withAudio, synchronized: false)
+    }
+
+    private func makeTimestampResetPlaylist(withAudio: Bool) throws -> PlaybackHTTPFixture {
+        // Each seven-second segment starts with the same PTS and contains B-frames.
+        // With audio, the first segment's AAC ends before the seek target and
+        // the second starts over and contains four seconds of AAC.
+        let firstSegment = try Data(contentsOf: fixture(withAudio ? "pts-reset-av-first.ts" : "pts-reset-segment.ts"))
+        let secondSegment = withAudio ? try Data(contentsOf: fixture("pts-reset-av-second.ts")) : firstSegment
+        let playlist = """
+        #EXTM3U
+        #EXT-X-TARGETDURATION:7
+        #EXTINF:7,
+        first.ts
+        #EXT-X-DISCONTINUITY
+        #EXTINF:7,
+        second.ts
+        #EXT-X-ENDLIST
+
+        """
+        return try PlaybackHTTPFixture { path in
+            if path == "/vod.m3u8" {
+                return .init(status: 200, type: "application/vnd.apple.mpegurl", body: Data(playlist.utf8))
+            }
+            switch path {
+            case "/first.ts": return .init(status: 200, type: "video/mp2t", body: firstSegment)
+            case "/second.ts": return .init(status: 200, type: "video/mp2t", body: secondSegment)
+            default: return .init(status: 404)
+            }
+        }
+    }
+
+    private func checkHLSSeekAcrossTimestampReset(syncDecode: Bool, withAudio: Bool, synchronized: Bool) async throws {
+        let server = try makeTimestampResetPlaylist(withAudio: withAudio)
+        defer { server.stop() }
+        let options = BufferedSegmentOptions()
+        options.hardwareDecode = false
+        options.syncDecodeVideo = syncDecode
+        options.syncDecodeAudio = syncDecode
+        let item = MEPlayerItem(url: try await server.url("/vod.m3u8"), options: options)
+        let probe = SourceProbe(holdOpen: true)
+        item.delegate = probe
+        defer {
+            probe.releaseOpen()
+            item.shutdown()
+        }
+        item.prepareToPlay()
+        try await eventually("HLS open") { probe.isOpen }
+        var sought: Bool?
+        item.seek(time: 5, discardPreroll: true) { sought = $0 }
+        probe.releaseOpen()
+        try await eventually("HLS seek") { sought != nil }
+        try #require(sought == true)
+
+        // Keep both segments queued simultaneously to exercise the render
+        // queue's ordering independently of decoder and consumer timing.
+        try await eventually("both HLS segments buffered") { options.videoFrameCount == 90 }
+        if synchronized {
+            let audio = try #require(item.getAudioOutputRender())
+            #expect(audio.seconds == 1.536)
+            item.setAudio(time: audio.presentationTime, position: audio.position)
+            // Keep the clock pinned at the reset for the first render tick:
+            // the old tail cannot wait for the raw PTS to catch up.
+            let first = try #require(item.getVideoOutputRender(force: false))
+            #expect(first.seconds == 6.6)
+            item.setVideo(time: first.presentationTime, position: first.position)
+            var tail = [first.seconds]
+            var resetFrame: VideoVTBFrame?
+            while let frame = item.getVideoOutputRender(force: false) {
+                if frame.seconds < first.seconds {
+                    resetFrame = frame
+                    break
+                }
+                tail.append(frame.seconds)
+                item.setVideo(time: frame.presentationTime, position: frame.position)
+            }
+            #expect(tail == tail.sorted())
+            #expect(tail.last == 8.5)
+
+            let nextAudio = try #require(item.getAudioOutputRender())
+            item.setAudio(time: nextAudio.presentationTime, position: nextAudio.position)
+            let firstResetFrame = try #require(resetFrame ?? item.getVideoOutputRender(force: false))
+            #expect(firstResetFrame.seconds == 1.6)
+            #expect(firstResetFrame.presentationTime.seconds > audio.presentationTime.seconds)
+            return
+        }
+        var times = [TimeInterval]()
+        var audioTimes = [TimeInterval]()
+        try await eventually("both HLS segments drained") {
+            while let frame = item.getVideoOutputRender(force: true) { times.append(frame.seconds) }
+            while let frame = item.getAudioOutputRender() { audioTimes.append(frame.seconds) }
+            return probe.isFinished
+        }
+        #expect(times.count == 90)
+        #expect(times.filter { $0 < 6.6 }.count == 50)
+        let firstSegmentTimes = Array(times.prefix(20))
+        let secondSegmentTimes = Array(times.dropFirst(20))
+        #expect(firstSegmentTimes.allSatisfy { $0 >= 6.6 })
+        #expect(firstSegmentTimes == firstSegmentTimes.sorted())
+        #expect(secondSegmentTimes == secondSegmentTimes.sorted())
+        if withAudio {
+            // One AAC frame per 1024 samples at 16 kHz, including encoder
+            // priming. A larger count would include audio from the old epoch.
+            #expect(audioTimes.count == 64)
+            #expect(audioTimes.first == 1.536)
+        }
+    }
+
+    @Test func codecEOFStopsWhenPendingFrameCallbackStartsASeek() async throws {
+        let options = KSOptions()
+        options.hardwareDecode = false
+        let item = MEPlayerItem(url: fixture("silent.mp4"), options: options)
+        let probe = SourceProbe()
+        item.delegate = probe
+        defer { item.shutdown() }
+        var sought: Bool?
+        probe.checkPendingVideoFrame = {
+            probe.checkPendingVideoFrame = nil
+            item.seek(time: 1) { sought = $0 }
+            return false
+        }
+        item.prepareToPlay()
+        try await eventually("seek from drained codec callback") {
+            while item.getVideoOutputRender(force: true) != nil {}
+            return sought != nil
+        }
+        #expect(sought == true)
+        #expect(!probe.isFinished)
+    }
+
+    @Test func queuedCodecEOFCannotFinishDuringASeekBeforeTheWorkerFlushes() async throws {
+        // MPEG-TS performs byte seeking inside avformat_seek_file, before
+        // the worker can flush the drained codecs.
+        let url = fixture("pts-reset-segment.ts")
+        let input = SeekGatedInput(bytes: try Data(contentsOf: url))
+        let options = SeekGatedOptions(input: input)
+        options.hardwareDecode = false
+        let item = MEPlayerItem(url: url, options: options)
+        let probe = SourceProbe()
+        item.delegate = probe
+        defer {
+            input.releaseSeek.signal()
+            item.shutdown()
+        }
+        item.prepareToPlay()
+        try await eventually("initial codec EOF") {
+            while let frame = item.getVideoOutputRender(force: true) {
+                item.setVideo(time: frame.cmtime, position: frame.position)
+            }
+            return probe.isFinished
+        }
+        let initialCompletions = probe.completions
+
+        // Keep the old codec queues drained while the demuxer's seek is held.
+        #expect(item.getVideoOutputRender(force: true) == nil)
+        input.blockNextSeek()
+        var sought: Bool?
+        item.seek(time: 0) { sought = $0 }
+        try await eventually("blocked demux seek") { input.seekEntered.wait(timeout: .now()) == .success }
+        try #require(item.currentPlaybackTime > 5)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(sought == nil)
+        #expect(probe.completions == initialCompletions)
+        input.releaseSeek.signal()
+        try await eventually("seek completed") { sought != nil }
+        #expect(sought == true)
+    }
+
+    @Test func staleCapacitySampleCannotClearTheNewSeekBufferingFlag() async throws {
+        let options = CapacitySampleOptions()
+        options.hardwareDecode = false
+        let item = MEPlayerItem(url: fixture("long-gop-video-only.mp4"), options: options)
+        let probe = SourceProbe()
+        item.delegate = probe
+        defer { item.shutdown() }
+        item.prepareToPlay()
+        try await eventually("open video") { probe.isOpen && item.seekable }
+
+        let oldPublications = probe.loadingChanges
+        var sought: Bool?
+        options.onSample = {
+            options.onSample = nil
+            item.seek(time: 2) { sought = $0 }
+        }
+        item.codecDidChangeCapacity()
+        #expect(probe.loadingChanges == oldPublications)
+        try await eventually("a capacity sample for the new seek") { sought != nil && options.sawSeekSample }
+        #expect(sought == true)
+    }
+
+    @Test func emptyHLSPlaylistReportsOpenFailure() async throws {
+        // A master playlist that ends before listing a variant makes this
+        // FFmpeg build return AVERROR_EOF from avformat_open_input.
+        let playlist = Data("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=140000\n".utf8)
+        let server = try PlaybackHTTPFixture { _ in
+            .init(status: 200, type: "application/vnd.apple.mpegurl", body: playlist)
+        }
+        defer { server.stop() }
+        let item = MEPlayerItem(url: try await server.url("/empty.m3u8"), options: KSOptions())
+        let probe = SourceProbe()
+        item.delegate = probe
+        defer { item.shutdown() }
+        item.prepareToPlay()
+        try await eventually { probe.error != nil || probe.isFinished }
+        let error = try #require(probe.error)
+        #expect(error.code == KSPlayerErrorCode.formatOpenInput.rawValue)
+        #expect((error.userInfo[NSUnderlyingErrorKey] as? KSPlayer.AVError)?.code == AVError.eof.code)
+        #expect(!probe.isOpen)
+        #expect(!probe.isFinished)
+    }
+
+    @Test func localHLSEventPlaylistCanSeekWithLoopingAndUnknownDuration() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.copyItem(at: fixture("muxed.ts"), to: directory.appendingPathComponent("segment.ts"))
+        let url = directory.appendingPathComponent("event.m3u8")
+        let playlist = """
+        #EXTM3U
+        #EXT-X-VERSION:3
+        #EXT-X-TARGETDURATION:2
+        #EXT-X-PLAYLIST-TYPE:EVENT
+        #EXTINF:1.1,
+        segment.ts
+        #EXTINF:1.1,
+        segment.ts
+
+        """
+        try playlist.write(to: url, atomically: true, encoding: .utf8)
+
+        let options = KSOptions()
+        options.maxAnalyzeDuration = 300_000
+        let item = MEPlayerItem(url: url, options: options)
+        let probe = SourceProbe(holdOpen: true)
+        item.delegate = probe
+        defer {
+            item.shutdown()
+            probe.releaseOpen()
+        }
+        item.prepareToPlay()
+        try await eventually("HLS EVENT open") { probe.isOpen || probe.error != nil }
+        try #require(probe.isOpen)
+        #expect(options.formatName == "hls")
+        #expect(item.duration == 0)
+        #expect(item.seekable)
+
+        let loopOptions = StartupBufferOptions()
+        loopOptions.maxAnalyzeDuration = 300_000
+        loopOptions.isLoopPlay = true
+        let player = KSMEPlayer(url: url, options: loopOptions)
+        defer { player.shutdown() }
+        player.prepareToPlay()
+        try await eventually("looping HLS EVENT open") { player.isReadyToPlay }
+        try #require(player.duration == 0)
+        try #require(player.seekable)
+        player.pause()
+        let result = await withCheckedContinuation { continuation in
+            player.seek(time: 0.5) { continuation.resume(returning: $0) }
+        }
+        try #require(result)
+        #expect(player.currentPlaybackTime == 0.5)
+        // Withhold the first playable update until the explicit seek and
+        // playlist change, so the original startup alignment would run here.
+        try (playlist + "#EXT-X-ENDLIST\n").write(to: url, atomically: true, encoding: .utf8)
+        loopOptions.allowStartup = true
+        let output = try #require(player.videoOutput as? MetalPlayView)
+        try await eventually("buffered paused HLS seek preview") {
+            loopOptions.reachedPlayableEOF && player.loadState == .playable && output.pixelBuffer != nil
+        }
+        #expect(player.playbackState == .paused)
+        #expect(player.currentPlaybackTime == 0.5)
+    }
+
+    @Test func liveHLSBecomesSeekableWhenItsPlaylistEnds() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.copyItem(at: fixture("muxed.ts"), to: directory.appendingPathComponent("segment.ts"))
+        let url = directory.appendingPathComponent("live.m3u8")
+        let playlist = """
+        #EXTM3U
+        #EXT-X-VERSION:3
+        #EXT-X-TARGETDURATION:2
+        #EXT-X-MEDIA-SEQUENCE:0
+        #EXTINF:1.1,
+        segment.ts
+        #EXTINF:1.1,
+        segment.ts
+        #EXTINF:1.1,
+        segment.ts
+
+        """
+        try playlist.write(to: url, atomically: true, encoding: .utf8)
+
+        let options = KSOptions()
+        options.maxAnalyzeDuration = 300_000
+        let item = MEPlayerItem(url: url, options: options)
+        let probe = SourceProbe(holdOpen: true)
+        item.delegate = probe
+        defer {
+            item.shutdown()
+            probe.releaseOpen()
+        }
+        item.prepareToPlay()
+        try await eventually("live HLS open") { probe.isOpen || probe.error != nil }
+        try #require(probe.isOpen)
+        #expect(!item.seekable)
+
+        try (playlist + "#EXT-X-ENDLIST\n").write(to: url, atomically: true, encoding: .utf8)
+        probe.releaseOpen()
+        try await eventually("seekability after ENDLIST") {
+            _ = item.getVideoOutputRender(force: true)
+            _ = item.getAudioOutputRender()
+            return item.seekable || probe.error != nil
+        }
+        #expect(probe.error == nil)
+        #expect(item.seekable)
+    }
+
+    @Test func pausedSeekPresentsFreshFrameWithoutResumingPlayback() async throws {
+        let options = KSOptions()
+        options.hardwareDecode = false
+        options.isAccurateSeek = true
+        let player = KSMEPlayer(url: fixture("silent.mp4"), options: options)
+        defer { player.shutdown() }
+        player.prepareToPlay()
+        let output = try #require(player.videoOutput)
+        try await eventually("initial paused frame") {
+            player.isReadyToPlay && player.loadState == .playable && output.pixelBuffer != nil
+        }
+        player.pause()
+
+        for target in [1.5, 0.5] {
+            let previousFrame = try #require(output.pixelBuffer)
+            var result: Bool?
+            player.seek(time: target) { result = $0 }
+            try await eventually("seek to \(target) to complete") { result != nil }
+            try #require(result == true)
+            try await eventually("new frame for seek to \(target)") {
+                output.pixelBuffer != nil && output.pixelBuffer !== previousFrame
+            }
+            #expect(player.playbackState == .paused)
+            #expect(abs(player.currentPlaybackTime - target) < 0.25)
+        }
+    }
+
+    @Test func defaultPausedSeekKeepsRequestedTimeWithLongGOPVideo() async throws {
+        // This video-only fixture has a single keyframe at 0 s.
+        let player = KSMEPlayer(url: fixture("long-gop-video-only.mp4"), options: KSOptions())
+        defer { player.shutdown() }
+        player.prepareToPlay()
+        let output = try #require(player.videoOutput as? MetalPlayView)
+        try await eventually("initial frame") {
+            player.isReadyToPlay && player.loadState == .playable && output.pixelBuffer != nil
+        }
+        player.pause()
+        let initialFrame = try #require(output.pixelBuffer)
+        let openingImage = try #require(initialFrame.cgImage()?.dataProvider?.data) as Data
+        let target = 5.5
+        var previewTime: TimeInterval?
+        output.isDisplayLayerReady = { layer, time in
+            guard layer.isReadyForMoreMediaData else { return false }
+            previewTime = time.seconds
+            return true
+        }
+        var timeAtSeekCompletion: TimeInterval?
+        player.seek(time: target) { success in
+            if success {
+                timeAtSeekCompletion = player.currentPlaybackTime
+            }
+        }
+        try await eventually("seek completion and new preview") {
+            timeAtSeekCompletion != nil && output.pixelBuffer != nil && output.pixelBuffer !== initialFrame
+        }
+        #expect(timeAtSeekCompletion == target)
+        #expect(player.currentPlaybackTime == target)
+        #expect(player.playbackState == .paused)
+        let submittedTime = try #require(previewTime)
+        #expect(abs(submittedTime - target) < 0.001)
+        let previewFrame = try #require(output.pixelBuffer)
+        let previewImage = try #require(previewFrame.cgImage()?.dataProvider?.data) as Data
+        #expect(previewImage != openingImage)
+
+        player.play()
+        // A synchronous display tick exposes the very first frame consumed
+        // on resume, before later ticks can mask a rewind.
+        output.readNextFrame()
+        #expect(abs(player.currentPlaybackTime - submittedTime) < 0.001)
+        #expect(output.pixelBuffer === previewFrame)
+    }
+
+    @Test func pausedLongGOPSeekResumesAudioAndVideoFromThePreview() async throws {
+        let options = KSOptions()
+        options.syncDecodeAudio = true
+        options.preferredForwardBufferDuration = 0
+        options.hardwareDecode = false
+        options.decoderOptions["threads"] = "1"
+        let player = KSMEPlayer(url: fixture("long-gop-av.mp4"), options: options)
+        defer { player.shutdown() }
+        player.prepareToPlay()
+        let output = try #require(player.videoOutput as? MetalPlayView)
+        try await eventually("initial A/V frame") {
+            player.isReadyToPlay && player.loadState == .playable && output.pixelBuffer != nil
+        }
+        player.pause()
+        let item = try #require(output.renderSource as? MEPlayerItem)
+        let target = 3.5
+
+        var submittedTime: TimeInterval?
+        output.isDisplayLayerReady = { layer, time in
+            guard layer.isReadyForMoreMediaData else { return false }
+            submittedTime = time.seconds
+            return true
+        }
+        var result: Bool?
+        player.seek(time: target) { result = $0 }
+        try await eventually("paused A/V preview") { result != nil && submittedTime != nil }
+        try #require(result == true)
+        #expect(abs(try #require(submittedTime) - target) < 0.001)
+        #expect(player.currentPlaybackTime == target)
+        let preview = try #require(output.pixelBuffer)
+
+        player.play()
+        // Compare the clocks written by audio output and committed video frames.
+        // The public playback clock may switch sources as audio starts or stalls.
+        var samples: [(audio: TimeInterval, video: TimeInterval)] = []
+        try await eventually("advancing audio and video clocks after seek") {
+            output.renderFrame()
+            let clocks = item.readClocks()
+            let audio = clocks.audio.time.seconds
+            let video = clocks.video.time.seconds
+            guard audio > target + 0.2, video > target + 0.2, output.pixelBuffer !== preview,
+                  audio > (samples.last?.audio ?? target),
+                  video >= (samples.last?.video ?? target) + 0.1 else { return false }
+            samples.append((audio, video))
+            return samples.count == 5
+        }
+        let skews = samples.map { abs($0.audio - $0.video) }.sorted()
+        #expect(skews[2] < 0.25, "A/V skew across resumed frames: \(skews)")
+        #expect(zip(samples, samples.dropFirst()).allSatisfy { previous, next in
+            next.audio > previous.audio && next.video > previous.video
+        })
+    }
+
+    @Test func playSupersedingQueuedShutdownKeepsAnActiveSeek() async throws {
+        let player = KSMEPlayer(url: fixture("long-gop-video-only.mp4"), options: KSOptions())
+        defer { player.shutdown() }
+        player.prepareToPlay()
+        try await eventually("seekable item") { player.isReadyToPlay && player.seekable }
+        player.pause()
+
+        var result: Bool?
+        player.seek(time: 3.5) { result = $0 }
+        try #require(player.playbackState == .seeking)
+        let submitted = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            player.shutdown()
+            submitted.signal()
+        }
+        let waitForShutdown = { submitted.wait(timeout: .now() + 2) == .success }
+        try #require(waitForShutdown())
+        player.play()
+
+        try await eventually("active seek completion") { result != nil }
+        #expect(result == true)
+        #expect(player.playbackState == .playing)
+    }
+
+    @Test func playFromInterruptedSeekCompletionSupersedesQueuedLayerStop() async throws {
+        let options = KSOptions()
+        options.firstPlayerTypeOverride = KSMEPlayer.self
+        options.registerRemoteControll = false
+        let layer = KSPlayerLayer(url: fixture("long-gop-video-only.mp4"), isAutoPlay: false, options: options)
+        defer { layer.stop() }
+        let player = try #require(layer.player as? KSMEPlayer)
+        layer.prepareToPlay()
+        try await eventually("buffered engine") { player.seekable && player.loadState == .playable }
+
+        var settleSeek: ((Bool) -> Void)?
+        var result: Bool?
+        var stateAtCompletion: MediaPlaybackState?
+        player.seek(time: 5.5, performSeek: { _, _, settle in settleSeek = settle }) {
+            result = $0
+            stateAtCompletion = player.playbackState
+            layer.play()
+        }
+        let settle = try #require(settleSeek)
+        try #require(player.playbackState == .seeking)
+        let stopSubmitted = DispatchSemaphore(value: 0)
+        let box = LayerBox(layer)
+        Thread.detachNewThread {
+            box.layer.stop()
+            stopSubmitted.signal()
+        }
+        let waitForStop = { stopSubmitted.wait(timeout: .now() + 2) == .success }
+        try #require(waitForStop())
+        // Settle on main while the worker's Stop is pending.
+        settle(true)
+
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(result == false)
+        #expect(stateAtCompletion == .paused)
+        #expect(player.playbackState == .playing)
+        #expect(layer.state.isPlaying)
+    }
+
+    @Test(arguments: [false, true])
+    func seekTrimsStraddlingAudioInEveryPlane(interleaved: Bool) throws {
+        let format = try #require(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000,
+                                               channels: 2, interleaved: interleaved))
+        let bytesPerSampleFrame = Int(format.streamDescription.pointee.mBytesPerFrame)
+        let frame = AudioFrame(dataSize: 6 * bytesPerSampleFrame, audioFormat: format)
+        frame.numberOfSamples = 6
+        frame.timebase = Timebase(num: 1, den: 48_000)
+        frame.timestamp = 48_000
+        frame.duration = 6
+        for (index, plane) in frame.data.enumerated() {
+            let plane = try #require(plane)
+            for offset in 0 ..< frame.dataSize {
+                plane[offset] = UInt8(index * frame.dataSize + offset)
+            }
+        }
+
+        #expect(!frame.trimSamples(before: 1 + 6.0 / 48_000))
+        try #require(frame.trimSamples(before: 1 + 2.25 / 48_000))
+        #expect(frame.timestamp == 48_003)
+        #expect(frame.duration == 3)
+        #expect(frame.numberOfSamples == 3)
+        for (index, plane) in frame.data.enumerated() {
+            let plane = try #require(plane)
+            let firstByte = index * frame.dataSize + 3 * bytesPerSampleFrame
+            let expected = (firstByte ..< firstByte + 3 * bytesPerSampleFrame).map(UInt8.init)
+            #expect(Array(UnsafeBufferPointer(start: plane, count: expected.count)) == expected)
+        }
+    }
+
+    @Test func seekTrimsAudioAtSampleResolutionWithMillisecondTimestamps() throws {
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let frame = AudioFrame(dataSize: 1024 * MemoryLayout<Float>.size, audioFormat: format)
+        frame.numberOfSamples = 1024
+        frame.timebase = Timebase(num: 1, den: 1_000)
+        frame.timestamp = 123
+        frame.duration = 21
+        let samples = try #require(frame.data.first ?? nil)
+        samples.withMemoryRebound(to: Float.self, capacity: 1024) { plane in
+            for index in 0 ..< 1024 { plane[index] = Float(index) }
+        }
+
+        try #require(frame.trimSamples(before: 0.1335))
+        #expect(frame.numberOfSamples == 520)
+        #expect(CMTimeCompare(frame.cmtime, CMTime(value: 6_408, timescale: 48_000)) == 0)
+        #expect(CMTimeCompare(frame.timebase.cmtime(for: frame.duration), CMTime(value: 520, timescale: 48_000)) == 0)
+        #expect(frame.toFloat() == [ContiguousArray((504 ..< 1024).map(Float.init))])
+        let pcm = try #require(frame.toPCMBuffer())
+        #expect(pcm.floatChannelData?[0][0] == 504)
+    }
+
+    @Test(.enabled(if: VTIsHardwareDecodeSupported(kCMVideoCodecType_H264)))
+    func asynchronousH264SeekNeverQueuesFramesBeforeTheTarget() async throws {
+        let options = KSOptions()
+        options.hardwareDecode = true
+        options.asynchronousDecompression = true
+        let player = KSMEPlayer(url: fixture("long-gop-av.mp4"), options: options)
+        defer { player.shutdown() }
+        player.prepareToPlay()
+        let output = try #require(player.videoOutput as? MetalPlayView)
+        try await eventually("initial H.264 frame") { player.isReadyToPlay && output.pixelBuffer != nil }
+        try #require(player.isHardwareDecoding)
+        output.isDisplayLayerReady = { _, _ in false }
+        let item = try #require(output.renderSource as? MEPlayerItem)
+
+        let target = 5.25
+        var result: Bool?
+        player.seek(time: target) { result = $0 }
+        try await eventually("completed H.264 seek") { result != nil }
+        try #require(result == true)
+        var frameCount = 0
+        try await eventually("H.264 frames following the seek") {
+            if let frame = item.nextVideoPreviewFrame {
+                #expect(frame.seconds >= target)
+                _ = item.getVideoOutputRender(force: true)
+                frameCount += 1
+            }
+            return frameCount >= 8
+        }
+    }
+
+    @Test(.enabled(if: VTIsHardwareDecodeSupported(kCMVideoCodecType_H264)))
+    func asynchronousH264SeekDrainsTheLastFramesAtEOF() async throws {
+        let options = KSOptions()
+        options.hardwareDecode = true
+        options.asynchronousDecompression = true
+        let item = MEPlayerItem(url: fixture("long-gop-av.mp4"), options: options)
+        let probe = SourceProbe()
+        item.delegate = probe
+        defer { item.shutdown() }
+        item.prepareToPlay()
+        try await eventually("initial H.264 frame") { item.nextVideoPreviewFrame != nil }
+        try #require(item.isHardwareDecoding)
+        let result = await withCheckedContinuation { continuation in
+            item.seek(time: 7.75, discardPreroll: true) { continuation.resume(returning: $0) }
+        }
+        try #require(result)
+        var timestamps: [TimeInterval] = []
+        try await eventually("hardware-decoded EOF") {
+            while let frame = item.getVideoOutputRender(force: true) {
+                timestamps.append(frame.seconds)
+            }
+            while item.getAudioOutputRender() != nil {}
+            return probe.isFinished
+        }
+        #expect(timestamps.sorted() == [7.8, 7.9])
+    }
+
+    @Test(arguments: [false, true])
+    func forwardSeekCanRevisitTheOpeningKeyframe(accurate: Bool) async throws {
+        let options = KSOptions()
+        options.isAccurateSeek = accurate
+        let player = KSMEPlayer(url: fixture("long-gop-video-only.mp4"), options: options)
+        defer { player.shutdown() }
+        player.prepareToPlay()
+        let output = try #require(player.videoOutput as? MetalPlayView)
+        try await eventually("initial frame") { player.isReadyToPlay && output.pixelBuffer != nil }
+        player.pause()
+
+        var submittedTime: TimeInterval?
+        output.isDisplayLayerReady = { layer, time in
+            guard layer.isReadyForMoreMediaData else { return false }
+            submittedTime = time.seconds
+            return true
+        }
+        for target in [2.5, 4.5] {
+            var result: Bool?
+            submittedTime = nil
+            player.seek(time: target) { result = $0 }
+            try await eventually("seek to \(target)") { result != nil }
+            try #require(result == true)
+            try await eventually("preview at \(target)") { submittedTime != nil }
+            #expect(abs(try #require(submittedTime) - target) < 0.001)
+            #expect(player.currentPlaybackTime == target)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func pausingAnActiveLongGOPSeekPreviewsItsTarget(playDuringSeek: Bool) async throws {
+        let player = KSMEPlayer(url: fixture("long-gop-video-only.mp4"), options: KSOptions())
+        defer { player.shutdown() }
+        player.prepareToPlay()
+        let output = try #require(player.videoOutput as? MetalPlayView)
+        try await eventually("initial frame") {
+            player.isReadyToPlay && player.loadState == .playable && output.pixelBuffer != nil
+        }
+        player.play()
+
+        var submittedTime: TimeInterval?
+        output.isDisplayLayerReady = { layer, time in
+            guard layer.isReadyForMoreMediaData else { return false }
+            submittedTime = time.seconds
+            return true
+        }
+        var result: Bool?
+        player.seek(time: 5.5) { result = $0 }
+        try #require(player.playbackState == .seeking)
+        if playDuringSeek {
+            player.play()
+            #expect(player.playbackState == .seeking)
+        }
+        player.pause()
+        #expect(player.playbackState == .seeking)
+        try await eventually("preview after pausing the active seek") { result != nil && submittedTime != nil }
+        try #require(result == true)
+        #expect(player.playbackState == .paused)
+        #expect(player.currentPlaybackTime == 5.5)
+        #expect(abs(try #require(submittedTime) - 5.5) < 0.001)
+    }
+
+    @Test func offMainLayerPauseReturnsWhileMainIsBusyAndYieldsToNewerPlay() async throws {
+        let options = KSOptions()
+        options.firstPlayerTypeOverride = KSMEPlayer.self
+        options.registerRemoteControll = false
+        let layer = KSPlayerLayer(url: fixture("long-gop-av.mp4"), isAutoPlay: false, options: options)
+        defer { layer.stop() }
+        layer.play()
+        try await eventually("playing engine") { layer.player.isReadyToPlay && layer.player.isPlaying }
+
+        let paused = DispatchSemaphore(value: 0)
+        let layerBox = LayerBox(layer)
+        Thread.detachNewThread {
+            layerBox.layer.pause()
+            paused.signal()
+        }
+        let waitForWorker = { paused.wait(timeout: .now() + .milliseconds(500)) == .success }
+        let returnedWhileMainWasBusy = waitForWorker()
+        layer.play()
+        #expect(returnedWhileMainWasBusy)
+        try await Task.sleep(for: .milliseconds(250))
+        #expect(layer.player.isPlaying)
+        #expect(layer.state.isPlaying)
+    }
+
+    @Test(arguments: [false, true])
+    func queuedOffMainPauseIsAppliedAtSeekCompletion(throughLayer: Bool) async throws {
+        let options = KSOptions()
+        options.firstPlayerTypeOverride = KSMEPlayer.self
+        options.registerRemoteControll = false
+        let layer = KSPlayerLayer(url: fixture("long-gop-video-only.mp4"), isAutoPlay: false, options: options)
+        defer { layer.stop() }
+        let player = try #require(layer.player as? KSMEPlayer)
+        layer.prepareToPlay()
+        let output = try #require(player.videoOutput as? MetalPlayView)
+        try await eventually("initial frame") { player.isReadyToPlay && output.pixelBuffer != nil }
+        layer.play()
+
+        var submittedTime: TimeInterval?
+        output.isDisplayLayerReady = { _, time in
+            submittedTime = time.seconds
+            return true
+        }
+        var result: Bool?
+        var stateAtCompletion: MediaPlaybackState?
+        let target = 5.5
+        let complete: (Bool) -> Void = {
+            result = $0
+            stateAtCompletion = player.playbackState
+        }
+        if throughLayer {
+            layer.seek(time: target, autoPlay: true, completion: complete)
+        } else {
+            player.seek(time: target, completion: complete)
+        }
+        // Keep main busy only until the pause is submitted. Demux and
+        // decoding can continue independently once the test suspends.
+        let pauseReturned = DispatchSemaphore(value: 0)
+        let layerBox = LayerBox(layer)
+        Thread.detachNewThread {
+            if throughLayer {
+                layerBox.layer.pause()
+            } else {
+                player.pause()
+            }
+            pauseReturned.signal()
+        }
+        let waitForPause = { pauseReturned.wait(timeout: .now() + 2) == .success }
+        try #require(waitForPause())
+        #expect(player.playbackState == .seeking)
+        try await eventually("completed seek") { result != nil }
+        try #require(result == true)
+        try #require(stateAtCompletion == .paused)
+        try await eventually("preview after queued pause") { submittedTime != nil }
+        #expect(submittedTime == target)
+        #expect(player.currentPlaybackTime == target)
+    }
+
+    @Test func stoppingKSMEPublishesOnlyTheCompletedTeardown() async throws {
+        let options = KSOptions()
+        options.registerRemoteControll = false
+        options.firstPlayerTypeOverride = KSMEPlayer.self
+        options.hardwareDecode = false
+        let layer = KSPlayerLayer(url: fixture("long-gop-video-only.mp4"), isAutoPlay: true, options: options)
+        defer { layer.stop() }
+        try await eventually("playing KSME layer") { layer.state == .bufferFinished }
+        let probe = LayerStateRecorder()
+        layer.delegate = probe
+        layer.stop()
+        #expect(probe.states == [.initialized])
+        #expect(!layer.player.isReadyToPlay)
+    }
+
+    @Test func newerDirectEngineSeekRejectsAnOlderQueuedTarget() async throws {
+        let options = KSOptions()
+        options.hardwareDecode = false
+        let player = KSMEPlayer(url: fixture("long-gop-video-only.mp4"), options: options)
+        defer { player.shutdown() }
+        player.prepareToPlay()
+        try await eventually("ready engine") { player.isReadyToPlay }
+
+        let submitted = DispatchSemaphore(value: 0)
+        var olderResult: Bool?
+        var newerResult: Bool?
+        Thread.detachNewThread {
+            player.seek(time: 2) { olderResult = $0 }
+            submitted.signal()
+        }
+        let waitForSubmission = { submitted.wait(timeout: .now() + 5) == .success }
+        try #require(waitForSubmission())
+        player.seek(time: 5.5) { newerResult = $0 }
+
+        try await eventually("both seek completions") { olderResult != nil && newerResult != nil }
+        #expect(olderResult == false)
+        #expect(newerResult == true)
+        #expect(player.currentPlaybackTime == 5.5)
+    }
+
+    @Test func pausePreservesQueuedEngineShutdown() async throws {
+        let player = KSMEPlayer(url: fixture("long-gop-video-only.mp4"), options: KSOptions())
+        defer { player.shutdown() }
+        player.prepareToPlay()
+        try await eventually("engine ready before shutdown") { player.isReadyToPlay }
+        player.play()
+        let submitted = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            player.shutdown()
+            submitted.signal()
+        }
+        let waitForSubmission = { submitted.wait(timeout: .now() + 2) == .success }
+        try #require(waitForSubmission())
+        player.pause()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(player.playbackState == .stopped)
+        #expect(!player.isReadyToPlay)
+        let hasRenderSource = player.audioOutput.renderSource != nil
+        #expect(!hasRenderSource)
+    }
+
+    @Test(.enabled(if: MTLCreateSystemDefaultDevice() != nil))
+    func pausedPreloadRetriesMetalAfterBecomingPlayable() async throws {
+        let options = PreviewOutputOptions()
+        options.useMetal = true
+        let player = KSMEPlayer(url: fixture("long-gop-video-only.mp4"), options: options)
+        let gate = DrawableGate(failedAttempts: 2)
+        defer {
+            gate.release.signal()
+            player.shutdown()
+        }
+        let output = try #require(player.videoOutput as? MetalPlayView)
+        output.acquireMetalDrawable = gate.acquire
+        player.prepareToPlay()
+        player.pause()
+        try await eventually("playable preload with first drawable blocked") {
+            player.loadState == .playable && gate.mainThreadAttempts == [false]
+        }
+        #expect(output.pixelBuffer == nil)
+        gate.release.signal()
+        try await eventually("preload frame after drawable retry") { output.pixelBuffer != nil }
+        gate.expectSerialOffMainRetries()
+        #expect(player.playbackState == .paused)
+    }
+
+    @Test(arguments: [5.9, 5.95])
+    func pausedSeekRetriesTheLastFrameAfterDisplayLayerBackpressure(target: TimeInterval) async throws {
+        let options = KSOptions()
+        options.isAccurateSeek = true
+        options.hardwareDecode = false
+        let player = KSMEPlayer(url: fixture("long-gop-video-only.mp4"), options: options)
+        defer { player.shutdown() }
+        player.prepareToPlay()
+        let output = try #require(player.videoOutput as? MetalPlayView)
+        try await eventually("initial frame") {
+            player.isReadyToPlay && player.loadState == .playable && output.pixelBuffer != nil
+        }
+        player.pause()
+        let initialFrame = try #require(output.pixelBuffer)
+
+        var rejectedAttempts = 0
+        var blocked = true
+        var submittedTime: TimeInterval?
+        output.isDisplayLayerReady = { layer, time in
+            if blocked {
+                rejectedAttempts += 1
+                return false
+            }
+            guard layer.isReadyForMoreMediaData else { return false }
+            submittedTime = time.seconds
+            return true
+        }
+        // Only the final frame reaches this target. Dropping a rejected
+        // frame would leave nothing to present on the next capacity update.
+        var seekSucceeded: Bool?
+        player.seek(time: target) { seekSucceeded = $0 }
+        try await eventually("failed preview attempts") { seekSucceeded != nil && rejectedAttempts >= 2 }
+        #expect(seekSucceeded == true)
+        #expect(output.pixelBuffer === initialFrame)
+        #expect(abs(player.currentPlaybackTime - target) < 0.001)
+
+        blocked = false
+        try await eventually("preview after backpressure clears") {
+            output.pixelBuffer != nil && output.pixelBuffer !== initialFrame
+        }
+        #expect(abs(player.currentPlaybackTime - target) < 0.001)
+        #expect(player.playbackState == .paused)
+        #expect(submittedTime == 5.9)
+        if target > 5.9 {
+            let item = try #require(output.renderSource as? MEPlayerItem)
+            #expect(item.getVideoOutputRender(force: true) == nil)
+        }
+    }
+
+    @Test(arguments: [false, true])
+    func offMainControlReturnsDuringPausedPreviewSubmission(shutdown: Bool) async throws {
+        let player = KSMEPlayer(url: fixture("long-gop-video-only.mp4"), options: KSOptions())
+        defer { player.shutdown() }
+        player.prepareToPlay()
+        let output = try #require(player.videoOutput as? MetalPlayView)
+        try await eventually("initial frame") {
+            player.isReadyToPlay && player.loadState == .playable && output.pixelBuffer != nil
+        }
+        player.pause()
+        let entered = DispatchSemaphore(value: 0)
+        let finished = DispatchSemaphore(value: 0)
+        var transitionReturned: Bool?
+        output.isDisplayLayerReady = { _, _ in
+            guard transitionReturned == nil else { return true }
+            Thread.detachNewThread {
+                entered.signal()
+                if shutdown {
+                    player.shutdown()
+                } else {
+                    player.play()
+                }
+                finished.signal()
+            }
+            let began = entered.wait(timeout: .now() + 2) == .success
+            transitionReturned = began && finished.wait(timeout: .now() + .milliseconds(500)) == .success
+            return true
+        }
+        player.seek(time: 5.5) { _ in }
+        try await eventually("serialized transition") {
+            transitionReturned != nil && player.playbackState == (shutdown ? .stopped : .playing)
+        }
+        #expect(transitionReturned == true)
+        if shutdown {
+            #expect(output.pixelBuffer == nil)
+        }
+    }
+
+    @Test(.enabled(if: MTLCreateSystemDefaultDevice() != nil))
+    func pausedSeekRetriesMetalWithoutBlockingMainOrQueueingDrawables() async throws {
+        let options = PreviewOutputOptions()
+        let player = KSMEPlayer(url: fixture("long-gop-video-only.mp4"), options: options)
+        let gate = DrawableGate()
+        defer {
+            gate.release.signal()
+            player.shutdown()
+        }
+        player.prepareToPlay()
+        let output = try #require(player.videoOutput as? MetalPlayView)
+        try await eventually("initial frame") {
+            player.isReadyToPlay && player.loadState == .playable && output.pixelBuffer != nil
+        }
+        player.pause()
+        let initial = try #require(output.pixelBuffer)
+        options.useMetal = true
+        output.acquireMetalDrawable = gate.acquire
+        var seekSucceeded: Bool?
+        player.seek(time: 5.9) { seekSucceeded = $0 }
+        try await eventually("blocked Metal acquisition") { !gate.mainThreadAttempts.isEmpty }
+        try #require(gate.mainThreadAttempts == [false])
+
+        // This main-actor task keeps running while the worker is blocked.
+        // Several capacity updates must share the single pending acquisition.
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(gate.mainThreadAttempts == [false])
+        #expect(seekSucceeded == true)
+        #expect(output.pixelBuffer === initial)
+        #expect(abs(player.currentPlaybackTime - 5.9) < 0.001)
+
+        gate.release.signal()
+        try await eventually("Metal preview after rejected acquisitions") { output.pixelBuffer !== initial }
+        gate.expectSerialOffMainRetries()
+        #expect(output.pixelBuffer != nil)
+        #expect(player.playbackState == .paused)
+        #expect(abs(player.currentPlaybackTime - 5.9) < 0.001)
+    }
+
+    @Test(.enabled(if: MTLCreateSystemDefaultDevice() != nil))
+    func resumingDuringMetalPreviewBackpressureRetainsTheLastFrame() async throws {
+        let options = PreviewOutputOptions()
+        let player = KSMEPlayer(url: fixture("long-gop-video-only.mp4"), options: options)
+        let gate = DrawableGate()
+        defer {
+            gate.release.signal()
+            player.shutdown()
+        }
+        player.prepareToPlay()
+        let output = try #require(player.videoOutput as? MetalPlayView)
+        try await eventually("initial display-layer frame") {
+            player.isReadyToPlay && player.loadState == .playable && output.pixelBuffer != nil
+        }
+        player.pause()
+        let initial = try #require(output.pixelBuffer)
+        options.useMetal = true
+        output.acquireMetalDrawable = gate.acquire
+        let target = 5.9
+        var result: Bool?
+        player.seek(time: target) { result = $0 }
+        try await eventually("blocked final-frame preview") { !gate.mainThreadAttempts.isEmpty }
+        try #require(result == true)
+        let item = try #require(output.renderSource as? MEPlayerItem)
+        let lastFrame = try #require(item.nextVideoPreviewFrame?.corePixelBuffer)
+
+        player.play()
+        output.readNextFrame()
+        #expect(output.pixelBuffer === initial)
+        #expect(abs(player.currentPlaybackTime - target) < 0.001)
+        gate.release.signal()
+        try await eventually("last playback frame submitted after backpressure") {
+            output.readNextFrame()
+            return output.pixelBuffer === lastFrame
+        }
+        gate.expectSerialOffMainRetries()
+        #expect(abs(player.currentPlaybackTime - 5.9) < 0.001)
+    }
+
+    @Test(.enabled(if: MTLCreateSystemDefaultDevice() != nil))
+    func audioEOFWaitsForTheLastMetalPlaybackFrame() async throws {
+        let options = PreviewOutputOptions()
+        options.hardwareDecode = false
+        let player = KSMEPlayer(url: fixture("long-gop-av.mp4"), options: options)
+        let gate = DrawableGate()
+        defer {
+            gate.release.signal()
+            player.shutdown()
+        }
+        player.prepareToPlay()
+        let output = try #require(player.videoOutput as? MetalPlayView)
+        try await eventually("initial frame") { player.isReadyToPlay && output.pixelBuffer != nil }
+        let item = try #require(output.renderSource as? MEPlayerItem)
+        player.pause()
+        // Seek the item directly so the final frame is submitted by regular
+        // playback rather than by the paused preview path.
+        let sought = await withCheckedContinuation { continuation in
+            item.seek(time: 7.85, discardPreroll: true) { continuation.resume(returning: $0) }
+        }
+        try #require(sought)
+        try await eventually("final frame queued") { item.nextVideoPreviewFrame?.seconds == 7.9 }
+        let finalFrame = try #require(item.nextVideoPreviewFrame?.corePixelBuffer)
+        options.useMetal = true
+        output.acquireMetalDrawable = gate.acquire
+        player.play()
+        output.readNextFrame()
+        try await eventually("drawable acquisition pending") { gate.mainThreadAttempts.count == 1 }
+        for _ in 0 ..< 10 {
+            while item.getAudioOutputRender() != nil {}
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(player.playbackState == .playing)
+        #expect(output.pixelBuffer !== finalFrame)
+
+        gate.release.signal()
+        try await eventually("final frame submitted before playback finishes") {
+            if player.playbackState == .playing { output.readNextFrame() }
+            return player.playbackState == .finished
+        }
+        #expect(output.pixelBuffer === finalFrame)
+        gate.expectSerialOffMainRetries()
+    }
+
+    @Test(.enabled(if: MTLCreateSystemDefaultDevice() != nil))
+    func flushHidesThePreviousMetalImageWhenAnInFlightDrawableFails() async throws {
+        let options = PreviewOutputOptions()
+        options.useMetal = true
+        let player = KSMEPlayer(url: fixture("long-gop-video-only.mp4"), options: options)
+        let gate = DrawableGate()
+        defer {
+            gate.release.signal()
+            player.shutdown()
+        }
+        player.prepareToPlay()
+        let output = try #require(player.videoOutput as? MetalPlayView)
+        try await eventually("initial Metal frame") {
+            player.isReadyToPlay && player.loadState == .playable && output.pixelBuffer != nil
+        }
+        let retryFrame = VideoVTBFrame(fps: 24, isDovi: false)
+        retryFrame.corePixelBuffer = try #require(output.pixelBuffer)
+        let metalView = try #require(output.subviews.compactMap { $0 as? MetalView }.first)
+        try #require(!metalView.isHidden)
+        player.pause()
+        output.acquireMetalDrawable = gate.acquire
+        player.seek(time: 5.9) { _ in }
+        try await eventually("in-flight Metal preview") { !gate.mainThreadAttempts.isEmpty }
+
+        player.shutdown()
+        #expect(output.pixelBuffer == nil)
+        #expect(metalView.isHidden)
+        gate.release.signal()
+        try await eventually("failed in-flight drawable") { !metalView.acquiringDrawable }
+        #expect(metalView.clearPending)
+        output.presentPausedSeekFrame(retryFrame, isCurrent: { true }) { #expect(!$0) }
+        try await eventually("failed clear drawable") { !metalView.acquiringDrawable }
+        #expect(metalView.clearPending)
+        try await eventually("clear with an available drawable") {
+            guard metalView.clearPending else { return true }
+            if !metalView.acquiringDrawable {
+                output.presentPausedSeekFrame(retryFrame, isCurrent: { true }) { #expect(!$0) }
+            }
+            return false
+        }
+        gate.expectSerialOffMainRetries()
+        #expect(metalView.isHidden)
+        #expect(output.pixelBuffer == nil)
+    }
+
+    @Test(.enabled(if: MTLCreateSystemDefaultDevice() != nil))
+    func metalPlaybackAdvancesPastAnUndrawableFrame() async throws {
+        let options = PreviewOutputOptions()
+        options.useMetal = true
+        options.rejectDarForWidth = 32
+        let output = MetalPlayView(options: options)
+        defer { output.invalidate() }
+        let source = QueuedVideoSource()
+        output.renderSource = source
+        for width in [32, 64] {
+            let frame = VideoVTBFrame(fps: 24, isDovi: false)
+            var buffer: CVPixelBuffer?
+            let attributes = [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary
+            try #require(CVPixelBufferCreate(nil, width, 48, kCVPixelFormatType_32BGRA, attributes, &buffer) == noErr)
+            frame.corePixelBuffer = try #require(buffer)
+            source.frames.append(frame)
+        }
+        output.readNextFrame()
+        #expect(output.pixelBuffer == nil)
+        #expect(source.frames.count == 1)
+        try await eventually("valid Metal frame after invalid geometry") { output.pixelBuffer?.width == 64 }
+        #expect(source.frames.isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func invalidationDuringDisplayLayerReadinessDiscardsFrame(preview: Bool) throws {
+        let output = MetalPlayView(options: PreviewOutputOptions())
+        defer { output.invalidate() }
+        let frame = VideoVTBFrame(fps: 24, isDovi: false)
+        var buffer: CVPixelBuffer?
+        try #require(CVPixelBufferCreate(nil, 64, 48, kCVPixelFormatType_32BGRA, nil, &buffer) == noErr)
+        frame.corePixelBuffer = try #require(buffer)
+        let source = QueuedVideoSource()
+        output.renderSource = source
+        var called = false
+        output.isDisplayLayerReady = { [weak output] _, _ in
+            guard let output else { return false }
+            called = true
+            let invalidated = DispatchSemaphore(value: 0)
+            Thread.detachNewThread {
+                output.invalidate()
+                invalidated.signal()
+            }
+            #expect(invalidated.wait(timeout: .now() + 2) == .success)
+            return true
+        }
+        if preview {
+            var presented: Bool?
+            output.presentPausedSeekFrame(frame, isCurrent: { true }) { presented = $0 }
+            #expect(presented == false)
+        } else {
+            source.frames.append(frame)
+            output.readNextFrame()
+        }
+        #expect(called)
+        #expect(output.pixelBuffer == nil)
+        #expect(source.clockUpdates.isEmpty)
+    }
+
+    @Test(.enabled(if: MTLCreateSystemDefaultDevice() != nil), arguments: [false, true], [false, true])
+    func invalidatingMetalRejectsAnInFlightDrawable(preview: Bool, pendingClear: Bool) async throws {
+        let options = PreviewOutputOptions()
+        options.useMetal = true
+        let output = MetalPlayView(options: options)
+        let source = QueuedVideoSource()
+        output.renderSource = source
+        let gate = DrawableGate(failedAttempts: 0)
+        let drawableReady = DispatchSemaphore(value: 0)
+        output.acquireMetalDrawable = { layer in
+            let drawable = gate.acquire(layer)
+            drawableReady.signal()
+            _ = gate.release.wait(timeout: .now() + 5)
+            return drawable
+        }
+        defer {
+            gate.release.signal()
+            output.invalidate()
+        }
+        let frame = VideoVTBFrame(fps: 24, isDovi: false)
+        var buffer: CVPixelBuffer?
+        let attributes = [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary
+        try #require(CVPixelBufferCreate(nil, 64, 48, kCVPixelFormatType_32BGRA, attributes, &buffer) == noErr)
+        frame.corePixelBuffer = try #require(buffer)
+        var result: Bool?
+        if preview {
+            output.presentPausedSeekFrame(frame, isCurrent: { true }) { result = $0 }
+        } else {
+            source.frames.append(frame)
+            output.readNextFrame()
+        }
+        try await eventually("drawable acquisition") { drawableReady.wait(timeout: .now()) == .success }
+        let metalView = try #require(output.subviews.compactMap { $0 as? MetalView }.first)
+        if pendingClear {
+            output.flush()
+            try #require(metalView.clearPending)
+        }
+        output.invalidate()
+        #expect(!metalView.clearPending)
+        #expect(!output.hasPendingPlaybackFrame)
+        gate.release.signal()
+        try await eventually("invalidated drawable completion") { !metalView.acquiringDrawable }
+        if preview { #expect(result == false) }
+        #expect(output.pixelBuffer == nil)
+        #expect(source.clockUpdates.isEmpty)
+    }
+
+    @Test(.enabled(if: MTLCreateSystemDefaultDevice() != nil))
+    func offMainPlayerDeinitCancelsAnInFlightMetalDrawable() async throws {
+        let options = PreviewOutputOptions()
+        options.useMetal = true
+        let player = OSAllocatedUnfairLock(uncheckedState: Optional(KSMEPlayer(url: fixture("silent.mp4"), options: options)))
+        let output = try #require(player.withLockUnchecked { $0?.videoOutput as? MetalPlayView })
+        let drawableReady = DispatchSemaphore(value: 0)
+        let releaseDrawable = DispatchSemaphore(value: 0)
+        let drawableAttempts = OSAllocatedUnfairLock(initialState: 0)
+        output.acquireMetalDrawable = { layer in
+            let attempt = drawableAttempts.withLock { count in
+                count += 1
+                return count
+            }
+            // Force one transient miss before attempting a real drawable.
+            guard attempt > 1, let drawable = layer.nextDrawable() else { return nil }
+            drawableReady.signal()
+            _ = releaseDrawable.wait(timeout: .now() + 10)
+            return drawable
+        }
+        defer { releaseDrawable.signal() }
+
+        let frame = VideoVTBFrame(fps: 24, isDovi: false)
+        var buffer: CVPixelBuffer?
+        let attributes = [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary
+        try #require(CVPixelBufferCreate(nil, 64, 48, kCVPixelFormatType_32BGRA, attributes, &buffer) == noErr)
+        frame.corePixelBuffer = try #require(buffer)
+        var result: Bool?
+        output.presentPausedSeekFrame(frame, isCurrent: { true }) { result = $0 }
+        try await eventually("drawable acquisition after a transient miss") {
+            if drawableReady.wait(timeout: .now()) == .success { return true }
+            if result == false {
+                result = nil
+                output.presentPausedSeekFrame(frame, isCurrent: { true }) { result = $0 }
+            }
+            return false
+        }
+        #expect(drawableAttempts.withLock { $0 } >= 2)
+        let metalView = try #require(output.subviews.compactMap { $0 as? MetalView }.first)
+        output.flush()
+        try #require(metalView.clearPending)
+
+        let deallocated = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            player.withLockUnchecked { $0 = nil }
+            deallocated.signal()
+        }
+        let waitForDeinit = { deallocated.wait(timeout: .now() + 5) == .success }
+        try #require(waitForDeinit())
+        #expect(metalView.clearPending, "The worker must leave view cleanup to the main actor")
+        var lateResult: Bool?
+        output.presentPausedSeekFrame(frame, isCurrent: { true }) { lateResult = $0 }
+        #expect(lateResult == false, "Cancellation must take effect before main runs cleanup")
+
+        releaseDrawable.signal()
+        try await eventually("cancelled drawable and clear") { !metalView.acquiringDrawable && !metalView.clearPending }
+        #expect(result == false)
+        #expect(output.pixelBuffer == nil)
+    }
+
+    @Test(.enabled(if: MTLCreateSystemDefaultDevice() != nil))
+    func squarePixelMetalDrawableUsesSourceHeight() async throws {
+        let options = PreviewOutputOptions()
+        options.useMetal = true
+        let output = MetalPlayView(options: options)
+        defer { output.invalidate() }
+        let frame = VideoVTBFrame(fps: 24, isDovi: false)
+        var buffer: CVPixelBuffer?
+        try #require(CVPixelBufferCreate(nil, 1920, 1080, kCVPixelFormatType_32BGRA, nil, &buffer) == noErr)
+        let pixelBuffer: CVPixelBuffer = try #require(buffer)
+        frame.corePixelBuffer = pixelBuffer
+        output.acquireMetalDrawable = { _ in nil }
+        output.presentPausedSeekFrame(frame, isCurrent: { true }, completion: { _ in })
+        let view = try #require(output.subviews.compactMap { $0 as? MetalView }.first)
+        let layer = try #require(view.metalLayer)
+        #expect(layer.drawableSize == CGSize(width: 1920, height: 1080))
     }
 
     @Test(arguments: [0.5, 1.0, 2.0])
@@ -453,6 +2005,7 @@ private func rendererFrame(at timestamp: Int64, samples: UInt32, format: AVAudio
 }
 
 @MainActor
+@Suite(.mediaFixture)
 struct Wave10PlaybackRegressionTests {
     @Test func rendererResumesAfterLiveAudioTrackFlush() async throws {
         let renderer = AudioRendererPlayer()
@@ -489,6 +2042,7 @@ struct Wave10PlaybackRegressionTests {
 }
 
 @MainActor
+@Suite(.mediaFixture)
 struct Wave7PlaybackRegressionTests {
     @Test func noPlayableTracksReportAnErrorAndAllowFallback() async throws {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".srt")
@@ -564,7 +2118,7 @@ struct Wave7PlaybackRegressionTests {
         // Hold the main actor until the old callbacks have been queued.
         func postOldCallbacks() -> DispatchTimeoutResult {
             let posted = DispatchSemaphore(value: 0)
-            DispatchQueue.global().async {
+            Thread.detachNewThread {
                 player.sourceDidFailed(oldItem, error: NSError(errorCode: .videoTracksUnplayable))
                 player.sourceDidFinished(oldItem)
                 player.sourceDidChange(oldItem, loadingState: .init(loadedTime: 1, progress: 100, packetCount: 1,
@@ -595,9 +2149,26 @@ struct Wave7PlaybackRegressionTests {
         defer { player.shutdown() }
         player.prepareToPlay()
         player.play()
-        try await eventually { player.isReadyToPlay && player.loadState == .playable && player.currentPlaybackTime > 0 }
+        try await eventually("short VOD's full buffer and advancing clock") {
+            player.isReadyToPlay && player.loadState == .playable && player.bufferingProgress == 100 && player.currentPlaybackTime > 0
+        }
         #expect(player.duration < options.preferredForwardBufferDuration)
-        #expect(player.bufferingProgress == 100)
+    }
+
+    @Test(arguments: [0, 1, 30])
+    func shortVODBufferIsRecognizedAtEOFBeforeReadiness(unbufferedTicks: Int64) {
+        let player = KSAVPlayer(url: fixture("silent.mp4"), options: KSOptions())
+        defer { player.shutdown() }
+        let item = ShortVODEndItem(unbufferedTicks: unbufferedTicks)
+        item.preferredForwardBufferDuration = 30
+        #expect(!player.isReadyToPlay)
+
+        player.updatePlayableDuration(item: item)
+
+        let fullyBuffered = unbufferedTicks <= 1
+        #expect(player.bufferingProgress == (fullyBuffered ? 100 : 0))
+        #expect(player.loadState == (fullyBuffered ? .playable : .idle))
+        #expect(player.playableTime == (fullyBuffered ? 3 : 0))
     }
 
     @Test func engineShutdownUninstallsAudioCallbacksAndReplaceRestoresThem() async throws {

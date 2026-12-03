@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/ncruces/go-sqlite3/driver"
 
 	"binggantv/internal/model"
+	"binggantv/internal/source"
 )
 
 // configRevSeqKey is the internal kv_settings key holding the persistent monotonic config
@@ -32,6 +34,47 @@ import (
 // than any rev previously issued for that ID, or a stale CAS write prepared before the
 // restore would match the restored row and overwrite it.
 const configRevSeqKey = "__internal_config_rev_seq"
+
+// headerKeyMigrationVersionKey is an internal kv_settings marker recording that v4 databases
+// have already re-keyed favorites and recently_play rows using the updated RequestHeaderIdentity
+// semantics (explicit empty header clears and empty continuation delimiters). Keeping it in
+// kv_settings lets PRAGMA user_version stay at 4 for backward compatibility with v4 backup
+// restores while avoiding full table scans on already-migrated launches.
+const (
+	headerKeyMigrationVersionKey = "__internal_header_key_migration_v"
+	// Version 2 also re-keys playback_progress rows whose network ID embeds the old header
+	// identity, so databases migrated by the first build still get the new repair.
+	headerKeyMigrationVersion = "2"
+)
+
+// uiStateRevKey is an internal kv_settings key holding the persistent UI-state revision. It is
+// read, compared and incremented inside the same SQLite transaction as every settings write,
+// proxy deletion, backup restore and settings reset. A process-local counter alone let a
+// second Store handle on the same database restore a proxy selection that another handle had
+// just deleted; the persisted revision makes the CAS visible to every handle.
+const uiStateRevKey = "__internal_ui_state_rev"
+
+// checkpointIdentityMigrationKey is an internal kv_settings marker recording that every
+// playback_progress row written under the pre-upgrade request-header identity has already been
+// re-keyed. It is deliberately independent of the favorite schema version: a restore that
+// imports legacy favorite keys lowers PRAGMA user_version so the next Open repairs them, and
+// that repair must not drag already-current checkpoints through the legacy re-key again.
+const checkpointIdentityMigrationKey = "__internal_checkpoint_identity_migrated_v2"
+
+const checkpointIdentityMigrationValue = "1"
+
+// blockedLegacyProgressOwnersKey is an internal kv_settings JSON map recording
+// legacyID -> canonicalID for destination-owned legacy playback_progress rows
+// retained after a blocked relocation during a pre-v2 merge. Consulting it before
+// catalogue current-ID claims prevents a retry of the same merge from treating
+// the retained row as canonical and overwriting it.
+const blockedLegacyProgressOwnersKey = "__internal_blocked_legacy_progress_owners_v1"
+
+func isReservedSettingKey(key string) bool {
+	return key == configRevSeqKey || key == headerKeyMigrationVersionKey ||
+		key == uiStateRevKey || key == checkpointIdentityMigrationKey ||
+		key == blockedLegacyProgressOwnersKey
+}
 
 // storeSchemaVersion is the PRAGMA user_version this build writes after its startup
 // migrations complete. Version 4 separates playback state and marks a database whose configs
@@ -68,12 +111,156 @@ const prereleaseSchemaVersionV5 = 5
 
 // Store persists configurations, favorites, and settings in pure-Go SQLite.
 type Store struct {
-	db        *sql.DB
-	path      string
-	inMemory  bool
-	closeOnce sync.Once
-	closeErr  error
+	db         *sql.DB
+	path       string
+	inMemory   bool
+	closeOnce  sync.Once
+	closeErr   error
+	settingsMu sync.Mutex
+	// settingsVersion caches the persisted settings revision. SettingsVersion runs on every UI
+	// drag frame, so it must not query SQLite; every settings/UI-state/proxy-delete/restore
+	// mutation mirrors its committed revision here. Handles that opened the same database file
+	// share one counter (see sharedSettingsVersion), so a mutation through one handle stays
+	// visible to the others without a read. SaveUIStateIfCurrent still compares against the
+	// revision persisted inside its write transaction, so a stale cache can only cause a
+	// spurious conflict, never a lost update.
+	settingsVersion *atomic.Uint64
+	// settingsKey identifies the shared counter in settingsRevisionCache so Close can drop the
+	// handle's reference. It is "" for in-memory stores, which never share a counter.
+	settingsKey string
 }
+
+// settingsRevisionEntry is one process-wide cached settings revision plus the number of open
+// Store handles sharing it. fileInfo records the filesystem identity of the database file the
+// entry was created for; os.SameFile compares it across path spellings (case aliases, symlinks,
+// hard links), and a replaced file (OpenOrRecover quarantines and recreates it) has a different
+// identity, so it never reuses the old database's counter.
+type settingsRevisionEntry struct {
+	version  *atomic.Uint64
+	refs     int
+	fileInfo os.FileInfo
+}
+
+// settingsRevisionCaches shares one cached revision between Store handles that opened the same
+// database file in this process. Entries are matched by filesystem identity (os.SameFile), so
+// every alias of one database (a case-insensitive path, a symlinked directory, a hard link)
+// observes the same counter, and a database recreated at a previously used path (OpenOrRecover)
+// gets its own entry. It is reference counted so Close can reclaim the entry once the last
+// handle is gone. A later Open then creates a fresh counter and re-seeds it from the persisted
+// SQLite revision.
+var (
+	settingsRevisionMu    sync.Mutex
+	settingsRevisionCache = map[string]*settingsRevisionEntry{}
+)
+
+// settingsVersionCacheKey returns the fallback map address for a database path. Filesystem
+// identity (os.SameFile over the opened file) is authoritative; this string only names the first
+// entry created for a path. Best-effort EvalSymlinks resolves aliased directories; when the
+// database file does not exist yet it resolves the parent directory and keeps the basename. Any
+// failure keeps the absolute input path, which is always a usable key.
+func settingsVersionCacheKey(path string) string {
+	if path == "" {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	dir, base := filepath.Split(path)
+	if resolvedDir, err := filepath.EvalSymlinks(filepath.Clean(dir)); err == nil {
+		return filepath.Join(resolvedDir, base)
+	}
+	if abs, err := filepath.Abs(path); err == nil {
+		return abs
+	}
+	return path
+}
+
+// settingsFileIdentity returns the FileInfo the settings-revision cache matches against. The
+// file is opened and the stat is taken from that live handle: on Windows os.Stat stores only the
+// path and defers reading the volume/file index until the first os.SameFile comparison
+// (os/types_windows.go loadFileId). A file replaced between registration and comparison would
+// then make both sides read the replacement's identity and reuse the old database's counter.
+// File.Stat reads GetFileInformationByHandle from the handle immediately, so the identity always
+// describes the file that existed when the cache entry was created. The opened file is closed at
+// once; a permission failure falls back to os.Stat so an unreadable database still gets a stable
+// key.
+func settingsFileIdentity(path string) os.FileInfo {
+	if f, err := os.Open(path); err == nil {
+		info, statErr := f.Stat()
+		_ = f.Close()
+		if statErr == nil {
+			return info
+		}
+	}
+	if info, err := os.Stat(path); err == nil {
+		return info
+	}
+	return nil
+}
+
+// sharedSettingsVersion returns the process-wide cached revision for path and takes one open
+// handle reference on it. Every successful call must be paired with releaseSettingsVersion
+// (Store.Close does this), which deletes the shared entry when the last handle closes.
+//
+// Lookup is by filesystem identity, not by path spelling: two aliases of one database (a
+// case-insensitive path on macOS, a symlinked directory, or a hard link) share the same entry,
+// while a distinct file that happens to reuse an old path (OpenOrRecover recreating the
+// database) gets a fresh counter instead of mutating the replaced database's entry.
+func sharedSettingsVersion(path string, inMemory bool) (*atomic.Uint64, string) {
+	if inMemory {
+		return &atomic.Uint64{}, ""
+	}
+	fallbackKey := settingsVersionCacheKey(path)
+	info := settingsFileIdentity(path)
+	settingsRevisionMu.Lock()
+	defer settingsRevisionMu.Unlock()
+	if info != nil {
+		for key, entry := range settingsRevisionCache {
+			if entry.fileInfo != nil && os.SameFile(entry.fileInfo, info) {
+				entry.refs++
+				return entry.version, key
+			}
+		}
+	}
+	key := fallbackKey
+	if _, taken := settingsRevisionCache[key]; taken {
+		// The normalized path already identifies a different file (a replaced database), or a
+		// file whose identity could not be resolved. Give this file its own counter.
+		for n := 1; ; n++ {
+			candidate := fmt.Sprintf("%s#%d", fallbackKey, n)
+			if _, exists := settingsRevisionCache[candidate]; !exists {
+				key = candidate
+				break
+			}
+		}
+	}
+	entry := &settingsRevisionEntry{version: &atomic.Uint64{}, refs: 1, fileInfo: info}
+	settingsRevisionCache[key] = entry
+	return entry.version, key
+}
+
+// releaseSettingsVersion drops one open-handle reference for key and removes the shared entry
+// when the last handle closes. Dropping the entry never loses a committed mutation: the next
+// Open re-seeds from the persisted SQLite revision.
+func releaseSettingsVersion(key string) {
+	if key == "" {
+		return
+	}
+	settingsRevisionMu.Lock()
+	defer settingsRevisionMu.Unlock()
+	entry, ok := settingsRevisionCache[key]
+	if !ok {
+		return
+	}
+	entry.refs--
+	if entry.refs <= 0 {
+		delete(settingsRevisionCache, key)
+	}
+}
+
+// ErrSettingsConflict indicates persisted settings changed concurrently (for example due to
+// a proxy deletion, backup restore, or newer settings write) since the caller read SettingsVersion.
+var ErrSettingsConflict = errors.New("设置状态已被并发更新")
 
 // IsInMemory reports whether this store was opened with ":memory:".
 func (s *Store) IsInMemory() bool {
@@ -214,7 +401,20 @@ func DefaultDBPath() (string, error) {
 // Plain filesystem paths are passed directly without URI interpolation so filenames
 // containing '?', '#', or '%' always open the exact requested file (ncruces/go-sqlite3
 // defaults transaction mode to IMMEDIATE automatically).
+// File-backed opens verify database readability via PRAGMA quick_check(1) so a damaged
+// data page fails fast with sqlite3.CORRUPT instead of surfacing later during reads.
 func Open(dbPath string) (*Store, error) {
+	return openStore(dbPath, true)
+}
+
+// openUnchecked opens a database without running PRAGMA quick_check(1). It is unexported
+// and reserved for test fixtures that need to verify whether SQLite open+init alone would
+// touch a damaged data page.
+func openUnchecked(dbPath string) (*Store, error) {
+	return openStore(dbPath, false)
+}
+
+func openStore(dbPath string, verify bool) (*Store, error) {
 	if strings.TrimSpace(dbPath) == "" {
 		return nil, errors.New("empty db path")
 	}
@@ -270,14 +470,35 @@ func Open(dbPath string) (*Store, error) {
 	// Single writer connection prevents SQLITE_BUSY under desktop concurrent refreshes.
 	db.SetMaxOpenConns(1)
 
-	s := &Store{db: db, path: dbPath, inMemory: inMem}
+	settingsVersion, settingsKey := sharedSettingsVersion(dbPath, inMem)
+	s := &Store{db: db, path: dbPath, inMemory: inMem, settingsVersion: settingsVersion, settingsKey: settingsKey}
+	if verify && !inMem {
+		if err := verifyDatabaseReadable(s); err != nil {
+			_ = db.Close()
+			s.releaseSettingsVersionRef()
+			return nil, err
+		}
+	}
 	initErr := s.init()
+	if initErr == nil {
+		// Seed the cached revision from the database this handle just opened. A concurrent
+		// mutation from another handle can land between this read and the store; that leaves
+		// the cache one revision behind until the next CAS, which reads the authoritative
+		// revision inside its write transaction and refreshes the cache again.
+		rev, revErr := readUIStateRevision(db)
+		if revErr != nil {
+			initErr = fmt.Errorf("read settings revision: %w", revErr)
+		} else {
+			s.recordSettingsVersion(rev)
+		}
+	}
 	var permErr error
 	if !inMem {
 		permErr = tightenDBPermissions(dbPath)
 	}
 	if err := errors.Join(initErr, permErr); err != nil {
 		_ = db.Close()
+		s.releaseSettingsVersionRef()
 		return nil, err
 	}
 	return s, nil
@@ -289,8 +510,22 @@ func (s *Store) Close() error {
 	if s == nil || s.db == nil {
 		return nil
 	}
-	s.closeOnce.Do(func() { s.closeErr = s.close() })
+	s.closeOnce.Do(func() {
+		s.closeErr = s.close()
+		s.releaseSettingsVersionRef()
+	})
 	return s.closeErr
+}
+
+// releaseSettingsVersionRef drops this handle's reference on the shared cached revision. It
+// runs once, from Close (or from Open's failure paths), so the process-wide entry is reclaimed
+// when the last handle on the database goes away.
+func (s *Store) releaseSettingsVersionRef() {
+	if s == nil || s.settingsKey == "" {
+		return
+	}
+	releaseSettingsVersion(s.settingsKey)
+	s.settingsKey = ""
 }
 
 func (s *Store) close() error {
@@ -410,9 +645,22 @@ CREATE TABLE IF NOT EXISTS kv_settings (
 		if err != nil {
 			return err
 		}
+		// Deduplication drops rows whose snapshots are still the only ownership evidence for a
+		// bare checkpoint, so pass the pre-deduplication snapshots into the checkpoint re-key
+		// exactly like the v4 path below.
+		historySnapshots, err := migrateCanonicalHistoryKeys(tx)
+		if err != nil {
+			return err
+		}
+		if err := migratePlaybackProgressHeaderKeys(tx, historySnapshots...); err != nil {
+			return err
+		}
 		targetVersion := legacyFavoritesPendingSchemaVersion
 		if canonical {
 			targetVersion = storeSchemaVersion
+			if err := recordHeaderKeyMigrationTx(tx); err != nil {
+				return err
+			}
 		}
 		if err := setSchemaVersion(tx, targetVersion); err != nil {
 			return err
@@ -420,6 +668,14 @@ CREATE TABLE IF NOT EXISTS kv_settings (
 		return tx.Commit()
 	}
 	if userVersion >= storeSchemaVersion {
+		// Older v4 builds computed channel keys without explicit empty header clears
+		// (e.g. "X-Token=") or empty continuation delimiters ("X-Token=;flag"), storing
+		// those channels under the same key as a plain or differently-valued channel.
+		// Repair those rows once per upgraded database while keeping user_version at 4
+		// (or lowering to 3 on collision) for v4 restore compatibility.
+		if err := migrateHeaderKeysOnCurrentSchema(tx); err != nil {
+			return err
+		}
 		return tx.Commit()
 	}
 	if err := createIndexes(tx); err != nil {
@@ -429,7 +685,11 @@ CREATE TABLE IF NOT EXISTS kv_settings (
 	if err != nil {
 		return err
 	}
-	if err := migrateCanonicalHistoryKeys(tx); err != nil {
+	historySnapshots, err := migrateCanonicalHistoryKeys(tx)
+	if err != nil {
+		return err
+	}
+	if err := migratePlaybackProgressHeaderKeys(tx, historySnapshots...); err != nil {
 		return err
 	}
 	if err := seedConfigRevSeq(tx); err != nil {
@@ -438,6 +698,9 @@ CREATE TABLE IF NOT EXISTS kv_settings (
 	// A collision leaves a legacy row addressable under its stored key. Keep
 	// the old version so toggles can find it and the next open retries migration.
 	if canonical {
+		if err := recordHeaderKeyMigrationTx(tx); err != nil {
+			return err
+		}
 		if err := setSchemaVersion(tx, storeSchemaVersion); err != nil {
 			return err
 		}
@@ -648,6 +911,10 @@ var recoveryMu sync.RWMutex
 
 // OpenOrRecover quarantines a corrupt SQLite database and its sidecars before
 // opening a fresh database. It returns the quarantined database path.
+//
+// File-backed Open runs verifyDatabaseReadable (PRAGMA quick_check(1)), so malformed
+// data pages in tables no migration touched (favorites, history, …) fail with
+// sqlite3.CORRUPT and trigger this recovery path automatically.
 func OpenOrRecover(path string) (*Store, string, error) {
 	recoveryMu.RLock()
 	st, err := Open(path)
@@ -669,6 +936,49 @@ func OpenOrRecover(path string) (*Store, string, error) {
 	}
 	fresh, openErr := Open(path)
 	return fresh, backupPath, openErr
+}
+
+// verifyDatabaseReadable runs SQLite's quick page check over the opened database.
+// quick_check walks every b-tree page — including table pages no migration touched — but
+// skips integrity_check's expensive index-content cross-check. It reports a malformed image
+// as a result row instead of an error, so a row other than "ok" is converted into
+// sqlite3.CORRUPT, the error code OpenOrRecover already treats as recoverable. The check is
+// linear in the database size and only runs on the file-backed startup path.
+func verifyDatabaseReadable(s *Store) error {
+	if s == nil || s.db == nil {
+		return errors.New("store is closed")
+	}
+	if s.inMemory {
+		// An in-memory database is freshly created by this process and cannot carry damage
+		// from a previous run; skip the scan so tests and ephemeral stores stay instant.
+		return nil
+	}
+	rows, err := s.db.Query(`PRAGMA quick_check(1)`)
+	if err != nil {
+		return fmt.Errorf("database quick check: %w", err)
+	}
+	var problems []string
+	for rows.Next() {
+		var line string
+		if err := rows.Scan(&line); err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("database quick check: %w", err)
+		}
+		if line != "ok" {
+			problems = append(problems, line)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return fmt.Errorf("database quick check: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("database quick check: %w", err)
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("database quick check failed: %s: %w", strings.Join(problems, "; "), sqlite3.CORRUPT)
+	}
+	return nil
 }
 
 func quarantineDatabase(path string) (string, error) {
@@ -730,6 +1040,610 @@ func quarantineDatabase(path string) (string, error) {
 		return rollback(err)
 	}
 	return backupPath, nil
+}
+
+func recordHeaderKeyMigrationTx(ex sqlExecer) error {
+	if _, err := ex.Exec(
+		`INSERT INTO kv_settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
+		headerKeyMigrationVersionKey, headerKeyMigrationVersion,
+	); err != nil {
+		return fmt.Errorf("record header key migration: %w", err)
+	}
+	return nil
+}
+
+// checkpointIdentityMigrationRecordedTx reports whether the one-time playback_progress re-key
+// has already completed for this database.
+func checkpointIdentityMigrationRecordedTx(ex sqlExecer) (bool, error) {
+	var marker string
+	err := ex.QueryRow(`SELECT v FROM kv_settings WHERE k = ?`, checkpointIdentityMigrationKey).Scan(&marker)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read checkpoint identity migration marker: %w", err)
+	}
+	return marker == checkpointIdentityMigrationValue, nil
+}
+
+// recordCheckpointIdentityMigrationTx marks this database's playback_progress rows as already
+// using the current request-header identity. The marker is deliberately independent of the
+// favorite schema version: a restore that imported legacy favorite keys lowers user_version so
+// the next Open repairs them, and that repair must never re-run the checkpoint re-key over
+// already-current rows.
+func recordCheckpointIdentityMigrationTx(ex sqlExecer) error {
+	if _, err := ex.Exec(
+		`INSERT INTO kv_settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
+		checkpointIdentityMigrationKey, checkpointIdentityMigrationValue,
+	); err != nil {
+		return fmt.Errorf("record checkpoint identity migration: %w", err)
+	}
+	return nil
+}
+
+func loadBlockedLegacyProgressOwnersTx(q sqlExecer) (map[string]string, error) {
+	var raw string
+	err := q.QueryRow(`SELECT v FROM kv_settings WHERE k = ?`, blockedLegacyProgressOwnersKey).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read blocked legacy progress owners: %w", err)
+	}
+	var owners map[string]string
+	if err := json.Unmarshal([]byte(raw), &owners); err != nil {
+		return nil, nil
+	}
+	return owners, nil
+}
+
+func saveBlockedLegacyProgressOwnersTx(ex sqlExecer, owners map[string]string) error {
+	if len(owners) == 0 {
+		if _, err := ex.Exec(`DELETE FROM kv_settings WHERE k = ?`, blockedLegacyProgressOwnersKey); err != nil {
+			return fmt.Errorf("clear blocked legacy progress owners: %w", err)
+		}
+		return nil
+	}
+	encoded, err := json.Marshal(owners)
+	if err != nil {
+		return fmt.Errorf("encode blocked legacy progress owners: %w", err)
+	}
+	if _, err := ex.Exec(
+		`INSERT INTO kv_settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
+		blockedLegacyProgressOwnersKey, string(encoded),
+	); err != nil {
+		return fmt.Errorf("save blocked legacy progress owners: %w", err)
+	}
+	return nil
+}
+
+func clearBlockedLegacyProgressOwnersTx(tx *sql.Tx, ids ...string) error {
+	owners, err := loadBlockedLegacyProgressOwnersTx(tx)
+	if err != nil || len(owners) == 0 {
+		return err
+	}
+	changed := false
+	for _, id := range ids {
+		if _, ok := owners[id]; ok {
+			delete(owners, id)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	return saveBlockedLegacyProgressOwnersTx(tx, owners)
+}
+
+// ensureCheckpointIdentityMigrationTx records the dedicated checkpoint marker when an earlier
+// build already completed the header-key pass (whose marker implies the same identity
+// semantics) but predates the dedicated marker.
+func ensureCheckpointIdentityMigrationTx(tx *sql.Tx) error {
+	recorded, err := checkpointIdentityMigrationRecordedTx(tx)
+	if err != nil || recorded {
+		return err
+	}
+	return recordCheckpointIdentityMigrationTx(tx)
+}
+
+// migrateHeaderKeysOnCurrentSchema runs a one-time key migration for favorites and
+// recently_play on upgraded v4 databases that predate headerKeyMigrationVersion, re-keying
+// rows affected by explicit empty header clears and empty continuation delimiters without
+// scanning those tables again on subsequent launches.
+func migrateHeaderKeysOnCurrentSchema(tx *sql.Tx) error {
+	var marker string
+	err := tx.QueryRow(`SELECT v FROM kv_settings WHERE k = ?`, headerKeyMigrationVersionKey).Scan(&marker)
+	if err == nil && marker == headerKeyMigrationVersion {
+		return ensureCheckpointIdentityMigrationTx(tx)
+	}
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("read header key migration marker: %w", err)
+	}
+	canonical, err := migrateFavoriteKeys(tx)
+	if err != nil {
+		return err
+	}
+	historySnapshots, err := migrateCanonicalHistoryKeys(tx)
+	if err != nil {
+		return err
+	}
+	if err := migratePlaybackProgressHeaderKeys(tx, historySnapshots...); err != nil {
+		return err
+	}
+	if !canonical {
+		return setSchemaVersion(tx, legacyFavoritesPendingSchemaVersion)
+	}
+	return recordHeaderKeyMigrationTx(tx)
+}
+
+// channelNetworkProgressIDs derives the playback_progress ID (see
+// app.currentPlaybackProgressID) a stored network channel snapshot would use under the current
+// and the pre-upgrade request-header semantics. It returns ok=false for snapshots whose runtime
+// ID cannot be derived from the snapshot alone (Stalker commands, local-file playback), leaving
+// those rows untouched.
+func channelNetworkProgressIDs(ch model.Channel) (legacyID, currentID string, ok bool) {
+	if ch == nil {
+		return "", "", false
+	}
+	// Locality follows the player's playback target and is decided before any ID branch: local
+	// playback keeps only the bare/local ID and persists kind "local", so it can never nominate
+	// a network checkpoint owner — not even one for a MediaID.
+	if channelLocalMediaRoute(ch) {
+		return "", "", false
+	}
+	var base string
+	switch {
+	case ch.MediaID() != "":
+		base = "media:" + ch.MediaID()
+	case ch.FusionIdentity() != "":
+		// Network Fusion playback IDs are FusionIdentity plus the header fingerprint (see
+		// app.currentPlaybackProgressID).
+		base = ch.FusionIdentity()
+	case strings.TrimSpace(ch[model.KeyStalkerCmd]) != "":
+		return "", "", false
+	case strings.TrimSpace(ch.URL()) != "":
+		base = "net:" + ch.URL()
+	default:
+		return "", "", false
+	}
+	legacyID, currentID = base, base
+	if identity := ch.LegacyRequestHeaderIdentity(); identity != "" {
+		legacyID += "\x00" + identity
+	}
+	if identity := ch.RequestHeaderIdentity(); identity != "" {
+		currentID += "\x00" + identity
+	}
+	return legacyID, currentID, true
+}
+
+// channelLocalMediaRoute reports whether a stored snapshot's playback target is local media.
+// The player resolves an explicit Fusion video member as the playback target whenever the
+// channel is a Fusion route (split or flagged), so the primary URL only decides locality when
+// no explicit Fusion member is present. Local playback IDs never carry a network fingerprint.
+func channelLocalMediaRoute(ch model.Channel) bool {
+	if ch.FusionIdentity() != "" || strings.TrimSpace(ch[model.KeyIsFusion]) == "1" {
+		if video := strings.TrimSpace(ch[model.KeyFusionVideo]); video != "" {
+			return isBackupLocalMediaURL(video)
+		}
+	}
+	return isBackupLocalMediaURL(ch.URL())
+}
+
+// progressOwnerScan collects the playback_progress ownership evidence in one catalogue.
+type progressOwnerScan struct {
+	owners        map[string]string
+	ambiguous     map[string]struct{}
+	liveUnchanged map[string]struct{}
+	// claimedCurrent records every current (post-upgrade) progress ID a snapshot names. A row
+	// stored at one of these IDs may be that route's live checkpoint, so a pre-v2 merge must
+	// never treat it as another channel's legacy row.
+	claimedCurrent map[string]struct{}
+}
+
+func newProgressOwnerScan() *progressOwnerScan {
+	return &progressOwnerScan{
+		owners:         make(map[string]string),
+		ambiguous:      make(map[string]struct{}),
+		liveUnchanged:  make(map[string]struct{}),
+		claimedCurrent: make(map[string]struct{}),
+	}
+}
+
+func (scan *progressOwnerScan) noteRoute(ch model.Channel) {
+	legacyID, currentID, ok := channelNetworkProgressIDs(ch)
+	if !ok {
+		return
+	}
+	scan.claimedCurrent[currentID] = struct{}{}
+	if legacyID == currentID {
+		// This snapshot resolves to the same ID under both generations, so a row there is its
+		// live checkpoint and must never be treated as another channel's legacy row.
+		scan.liveUnchanged[legacyID] = struct{}{}
+		return
+	}
+	if prior, exists := scan.owners[legacyID]; exists && prior != currentID {
+		// Two snapshots place this old ID's checkpoint at different current IDs.
+		scan.ambiguous[legacyID] = struct{}{}
+		return
+	}
+	scan.owners[legacyID] = currentID
+}
+
+func (scan *progressOwnerScan) noteSnapshot(ch model.Channel) {
+	if len(ch) == 0 {
+		return
+	}
+	scan.noteRoute(ch)
+	// Alternate routes are playable channels in their own right, so each stored route is a
+	// candidate owner of its own progress ID.
+	for _, sub := range ch.SubChannels() {
+		scan.noteRoute(sub)
+	}
+}
+
+// scanProgressSnapshotsInTx feeds every stored channel snapshot to note. Ownership discovery
+// mirrors app.currentPlaybackProgressID: every snapshot is first passed through
+// source.SnapshotChannelWithSource, because the runtime fingerprints the channel after
+// config/source-level headers and catchup defaults have been merged into it. The scan covers the
+// config's channels and alternate routes, the Last Play snapshot (a checkpoint whose only copy
+// of the channel lives in config_last_play), favorites and recently played routes alike.
+func scanProgressSnapshotsInTx(tx *sql.Tx, note func(model.Channel)) error {
+	const configQuery = `
+SELECT config_type, remote_url, username, password, catchup, catchup_source,
+       headers_json, meta_data_json, proxy_id, channels_json,
+       COALESCE(lp.last_play_json,'')
+FROM configs LEFT JOIN config_last_play lp ON lp.config_id = configs.id`
+	rows, err := tx.Query(configQuery)
+	if err != nil {
+		return fmt.Errorf("scan playback progress channels: %w", err)
+	}
+	for rows.Next() {
+		var cfgType, remoteURL, username, password, catchup, catchupSource string
+		var headersJSON, metaJSON, proxyID string
+		var channelsRaw []byte
+		var lastPlayRaw string
+		if err := rows.Scan(
+			&cfgType, &remoteURL, &username, &password, &catchup, &catchupSource,
+			&headersJSON, &metaJSON, &proxyID, &channelsRaw, &lastPlayRaw,
+		); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		cfg := &model.Config{
+			Type:          model.ConfigType(cfgType),
+			RemoteURL:     remoteURL,
+			Username:      username,
+			Password:      password,
+			Catchup:       catchup,
+			CatchupSource: catchupSource,
+			ProxyID:       proxyID,
+		}
+		if strings.TrimSpace(headersJSON) != "" {
+			if err := json.Unmarshal([]byte(headersJSON), &cfg.Headers); err != nil {
+				cfg.Headers = nil
+			}
+		}
+		if strings.TrimSpace(metaJSON) != "" {
+			if err := json.Unmarshal([]byte(metaJSON), &cfg.MetaData); err != nil {
+				cfg.MetaData = nil
+			}
+		}
+		snapshot := func(ch model.Channel) {
+			if len(ch) == 0 {
+				return
+			}
+			note(source.SnapshotChannelWithSource(ch, cfg))
+		}
+		if len(bytes.TrimSpace(channelsRaw)) > 0 {
+			var channels []model.Channel
+			if err := json.Unmarshal(channelsRaw, &channels); err == nil {
+				for _, ch := range channels {
+					snapshot(ch)
+				}
+			}
+		}
+		if strings.TrimSpace(lastPlayRaw) != "" {
+			var lastPlay model.Channel
+			if err := json.Unmarshal([]byte(lastPlayRaw), &lastPlay); err == nil {
+				snapshot(lastPlay)
+			}
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, table := range []string{"favorites", "recently_play"} {
+		rows, err := tx.Query(`SELECT channel_json FROM ` + table)
+		if err != nil {
+			return fmt.Errorf("scan playback progress %s: %w", table, err)
+		}
+		for rows.Next() {
+			var raw string
+			if err := rows.Scan(&raw); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			var ch model.Channel
+			if err := json.Unmarshal([]byte(raw), &ch); err != nil {
+				continue
+			}
+			note(ch)
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// progressMigrationOptions tunes one playback_progress re-key pass.
+type progressMigrationOptions struct {
+	// eligible restricts the move to these old row IDs (a restore only re-keys the rows it
+	// introduced). nil means every stored row is eligible.
+	eligible map[string]struct{}
+	// extraSnapshots are nomination candidates that are no longer stored in the database, such
+	// as recently played rows dropped by key deduplication.
+	extraSnapshots []model.Channel
+	// recordBlockedOwners persists every known network move that stays blocked, so a later retry
+	// (for example after the blocking local checkpoint is deleted and the same pre-v2 backup is
+	// merged again) can relocate the surviving legacy row instead of duplicating it. Both the
+	// one-time Open migration and restores set it: the startup pass may be the only place that
+	// ever derives the ownership, and a later merge cannot rediscover it once the catalogue
+	// evidence is gone.
+	recordBlockedOwners bool
+}
+
+// migratePlaybackProgressHeaderKeys re-keys every playback_progress row that was written under
+// the pre-upgrade request-header identity. The old and new IDs differ only when a channel's
+// headers contained an explicit empty header clear or an empty continuation delimiter, and a row
+// is moved only when the stored channel snapshots nominate exactly one current owner for its old
+// ID. An ID that a snapshot resolves to under both generations (typically the plain channel that
+// shared the legacy key) and an ID that two snapshots relocate to different destinations are
+// left untouched, so ambiguous progress is preserved rather than stolen.
+//
+// The completed pass is recorded in kv_settings independently of the favorite schema version, so
+// a database whose legacy favorites still need repair never re-keys already-current checkpoints.
+func migratePlaybackProgressHeaderKeys(tx *sql.Tx, extraSnapshots ...model.Channel) error {
+	recorded, err := checkpointIdentityMigrationRecordedTx(tx)
+	if err != nil || recorded {
+		return err
+	}
+	// A blocked move is recorded in the same transaction as the completion marker: the startup
+	// pass may be the only place that derives this ownership, and a later v1 merge must be able
+	// to relocate the surviving legacy row even when the catalogue evidence has disappeared.
+	if err := migratePlaybackProgressHeaderKeysFor(tx, progressMigrationOptions{
+		extraSnapshots:      extraSnapshots,
+		recordBlockedOwners: true,
+	}); err != nil {
+		return err
+	}
+	return recordCheckpointIdentityMigrationTx(tx)
+}
+
+// migratePlaybackProgressHeaderKeysFor is migratePlaybackProgressHeaderKeys over one catalogue.
+func migratePlaybackProgressHeaderKeysFor(tx *sql.Tx, opts progressMigrationOptions) error {
+	nomination := newProgressOwnerScan()
+	for _, ch := range opts.extraSnapshots {
+		nomination.noteSnapshot(ch)
+	}
+	if err := scanProgressSnapshotsInTx(tx, nomination.noteSnapshot); err != nil {
+		return err
+	}
+
+	moves := make(map[string]string, len(nomination.owners))
+	for legacyID, newID := range nomination.owners {
+		if _, isAmbiguous := nomination.ambiguous[legacyID]; isAmbiguous {
+			continue
+		}
+		// A snapshot that resolves to the old ID under both generations owns a live checkpoint
+		// there; moving its row would steal progress the runtime still reads.
+		if _, isLive := nomination.liveUnchanged[legacyID]; isLive {
+			continue
+		}
+		if opts.eligible != nil {
+			if _, ok := opts.eligible[legacyID]; !ok {
+				continue
+			}
+		}
+		moves[legacyID] = newID
+	}
+	blocked, err := applyPlaybackProgressMoves(tx, moves)
+	if err != nil {
+		return err
+	}
+	if !opts.recordBlockedOwners || len(blocked) == 0 {
+		return nil
+	}
+	owners, err := loadBlockedLegacyProgressOwnersTx(tx)
+	if err != nil {
+		return err
+	}
+	if owners == nil {
+		owners = make(map[string]string, len(blocked))
+	}
+	changed := false
+	for id, owner := range blocked {
+		if _, exists := owners[id]; exists {
+			continue
+		}
+		owners[id] = owner
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	return saveBlockedLegacyProgressOwnersTx(tx, owners)
+}
+
+type progressRowValue struct {
+	kind      string
+	position  any
+	duration  any
+	updatedAt int64
+}
+
+// applyPlaybackProgressMoves re-keys the network checkpoints named by moves in one pass. Every
+// involved row is read before the first write, so moves that chain through each other (A -> B
+// while B -> C) cannot overwrite B's row before B moves on. A destination holding a non-network
+// checkpoint (a local row) blocks its move: both rows are preserved untouched.
+//
+// The returned map names every known move whose source really is a network checkpoint but that
+// stayed blocked (old ID -> canonical ID). Callers that may retry the same move later (a restore
+// import) persist it as retained legacy ownership; the one-time Open migration ignores it.
+func applyPlaybackProgressMoves(tx *sql.Tx, moves map[string]string) (map[string]string, error) {
+	if len(moves) == 0 {
+		return nil, nil
+	}
+	involved := make(map[string]struct{}, len(moves)*2)
+	for oldID, newID := range moves {
+		involved[oldID] = struct{}{}
+		involved[newID] = struct{}{}
+	}
+	rows := make(map[string]progressRowValue, len(involved))
+	for id := range involved {
+		var row progressRowValue
+		err := tx.QueryRow(
+			`SELECT kind, position_sec, duration_sec, updated_at FROM playback_progress WHERE id = ?`, id,
+		).Scan(&row.kind, &row.position, &row.duration, &row.updatedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read playback progress %q: %w", id, err)
+		}
+		rows[id] = row
+	}
+
+	// A move is executable only when its source row is a network checkpoint and its destination
+	// is free, will itself move out, or holds a network row a newer checkpoint may merge into.
+	moving := make(map[string]bool, len(moves))
+	for oldID := range moves {
+		row, ok := rows[oldID]
+		moving[oldID] = ok && row.kind == "network"
+	}
+	for changed := true; changed; {
+		changed = false
+		for oldID, newID := range moves {
+			if !moving[oldID] {
+				continue
+			}
+			occupant, occupied := rows[newID]
+			if _, plannedSource := moves[newID]; plannedSource {
+				// The occupant's own move empties the destination before this row arrives. When
+				// that move is blocked, the occupant stays a distinct checkpoint, so collapsing
+				// another row into it would merge two records that must both survive.
+				if occupied && !moving[newID] {
+					moving[oldID] = false
+					changed = true
+				}
+				continue
+			}
+			if occupied && occupant.kind != "network" {
+				moving[oldID] = false
+				changed = true
+			}
+		}
+	}
+
+	blocked := make(map[string]string)
+	for oldID, newID := range moves {
+		if moving[oldID] {
+			continue
+		}
+		row, ok := rows[oldID]
+		if !ok || row.kind != "network" {
+			continue
+		}
+		blocked[oldID] = newID
+	}
+
+	oldIDs := make([]string, 0, len(moves))
+	for oldID := range moves {
+		if moving[oldID] {
+			oldIDs = append(oldIDs, oldID)
+		}
+	}
+	slices.Sort(oldIDs)
+	if len(oldIDs) == 0 {
+		return blocked, nil
+	}
+
+	// Build the final row for every destination. Occupants that stay put are seeded first; a
+	// strictly newer checkpoint then overwrites their position, keeping the occupant's kind.
+	destinations := make(map[string]progressRowValue, len(oldIDs))
+	for _, oldID := range oldIDs {
+		newID := moves[oldID]
+		source := rows[oldID]
+		merged, exists := destinations[newID]
+		if !exists {
+			if occupant, occupied := rows[newID]; occupied && !moving[newID] {
+				merged = occupant
+			} else {
+				destinations[newID] = source
+				continue
+			}
+		}
+		if source.updatedAt > merged.updatedAt {
+			merged.position = source.position
+			merged.duration = source.duration
+			merged.updatedAt = source.updatedAt
+		}
+		destinations[newID] = merged
+	}
+
+	for _, oldID := range oldIDs {
+		if _, err := tx.Exec(`DELETE FROM playback_progress WHERE id = ?`, oldID); err != nil {
+			return nil, fmt.Errorf("drop stale playback progress %q: %w", oldID, err)
+		}
+	}
+	destIDs := make([]string, 0, len(destinations))
+	for newID := range destinations {
+		destIDs = append(destIDs, newID)
+	}
+	slices.Sort(destIDs)
+	for _, newID := range destIDs {
+		row := destinations[newID]
+		if _, err := tx.Exec(
+			`INSERT INTO playback_progress (id, kind, position_sec, duration_sec, updated_at)
+			 VALUES (?, ?, ?, ?, ?)
+			 ON CONFLICT(id) DO UPDATE SET
+				kind=excluded.kind,
+				position_sec=excluded.position_sec,
+				duration_sec=excluded.duration_sec,
+				updated_at=excluded.updated_at`,
+			newID, row.kind, row.position, row.duration, row.updatedAt,
+		); err != nil {
+			return nil, fmt.Errorf("re-key playback progress %q: %w", newID, err)
+		}
+	}
+	return blocked, nil
+}
+
+// readPlaybackProgressRowsTx snapshots the rows named by ids before any of them is written, so
+// a restore can decide every outcome against the pre-restore state instead of rows an earlier
+// statement of the same restore already changed.
+func readPlaybackProgressRowsTx(tx *sql.Tx, ids map[string]struct{}) (map[string]progressRowValue, error) {
+	rows := make(map[string]progressRowValue, len(ids))
+	for id := range ids {
+		var row progressRowValue
+		err := tx.QueryRow(
+			`SELECT kind, position_sec, duration_sec, updated_at FROM playback_progress WHERE id = ?`, id,
+		).Scan(&row.kind, &row.position, &row.duration, &row.updatedAt)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read playback progress %q: %w", id, err)
+		}
+		rows[id] = row
+	}
+	return rows, nil
 }
 
 // migrateFavoriteKeys transactionally canonicalizes any legacy favorite row whose SQL key
@@ -2062,27 +2976,74 @@ func (s *Store) ToggleFavorite(ch model.Channel) (bool, error) {
 		if err == nil && json.Unmarshal([]byte(data), &stored) == nil && stored != nil {
 			snapshot, _ := canonicalFavoriteChannel(stored)
 			if favoriteChannelsEqual(snapshot, cp) {
-				key, rawKey = entryID, entryID
+				if _, err := tx.Exec(`DELETE FROM favorites WHERE key = ?`, entryID); err != nil {
+					return false, err
+				}
+				return false, s.finishSensitiveWrite(tx.Commit())
 			}
 		}
 	}
 
-	// Both candidate keys are indexed. Delete them in one statement and look
-	// for unmigrated snapshots only when neither key matched.
+	// Both candidate keys are indexed. Verify each candidate row's stored channel
+	// snapshot actually recomputes to key before deleting it: an unmigrated legacy
+	// row (e.g. written by an older v4 build with "X-Token=" under the plain
+	// channel's key) belongs to a different channel and must never be deleted here.
 	if rawKey == "" {
 		rawKey = key
 	}
-	deleted, err := tx.Exec(`DELETE FROM favorites WHERE key IN (?, ?)`, key, rawKey)
+	candRows, err := tx.Query(`SELECT key, channel_json FROM favorites WHERE key IN (?, ?)`, key, rawKey)
 	if err != nil {
 		return false, err
 	}
-	count, err := deleted.RowsAffected()
-	if err != nil {
+	var verifiedDelete []string
+	mismatchedAtKey := false
+	for candRows.Next() {
+		var rowKey, chJSON string
+		if err := candRows.Scan(&rowKey, &chJSON); err != nil {
+			_ = candRows.Close()
+			return false, err
+		}
+		var stored model.Channel
+		if err := json.Unmarshal([]byte(chJSON), &stored); err == nil && stored != nil {
+			if stored.RecomputeKey() == key {
+				verifiedDelete = append(verifiedDelete, rowKey)
+			} else if rowKey == key {
+				mismatchedAtKey = true
+			}
+		} else if rowKey == key {
+			mismatchedAtKey = true
+		}
+	}
+	if err := candRows.Err(); err != nil {
+		_ = candRows.Close()
 		return false, err
 	}
-	if count > 0 {
+	if err := candRows.Close(); err != nil {
+		return false, err
+	}
+	if len(verifiedDelete) > 0 {
+		for _, dk := range verifiedDelete {
+			if _, err := tx.Exec(`DELETE FROM favorites WHERE key = ?`, dk); err != nil {
+				return false, err
+			}
+		}
 		return false, s.finishSensitiveWrite(tx.Commit())
 	}
+
+	if mismatchedAtKey {
+		// An unmigrated row for a different channel occupies our canonical key;
+		// relocate it to its own canonical key so it is preserved and key is freed.
+		canonical, err := migrateFavoriteKeys(tx)
+		if err != nil {
+			return false, err
+		}
+		if !canonical {
+			if err := setSchemaVersion(tx, legacyFavoritesPendingSchemaVersion); err != nil {
+				return false, err
+			}
+		}
+	}
+
 	var matchKeys []string
 	// Another handle can restore legacy keys at any time. The version marker
 	// and favorite rows are read from the same transaction.
@@ -2090,7 +3051,7 @@ func (s *Store) ToggleFavorite(ch model.Channel) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	if version != storeSchemaVersion {
+	if version != storeSchemaVersion || mismatchedAtKey {
 		rows, err := tx.Query(`SELECT key, channel_json FROM favorites`)
 		if err != nil {
 			return false, err
@@ -2121,6 +3082,27 @@ func (s *Store) ToggleFavorite(ch model.Channel) (bool, error) {
 		}
 		return false, s.finishSensitiveWrite(tx.Commit())
 	}
+
+	insertKey := key
+	if mismatchedAtKey {
+		// If a collision or corrupt row kept key occupied even after migration,
+		// store the new favorite under a collision-free fallback key and mark
+		// legacy favorites pending so subsequent toggles still find it.
+		var occupied int
+		err := tx.QueryRow(`SELECT 1 FROM favorites WHERE key = ?`, insertKey).Scan(&occupied)
+		if err == nil {
+			insertKey = key + "#fallback-" + NewID("")
+			cp[model.KeyEntryID] = insertKey
+			if version > legacyFavoritesPendingSchemaVersion {
+				if err := setSchemaVersion(tx, legacyFavoritesPendingSchemaVersion); err != nil {
+					return false, err
+				}
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return false, err
+		}
+	}
+
 	data, err := json.Marshal(cp)
 	if err != nil {
 		return false, err
@@ -2134,7 +3116,7 @@ func (s *Store) ToggleFavorite(ch model.Channel) (bool, error) {
 	}
 	if _, err := tx.Exec(
 		`INSERT INTO favorites (key, channel_json, seq, created_at) VALUES (?, ?, ?, ?)`,
-		key, string(data), seq, time.Now().Unix(),
+		insertKey, string(data), seq, time.Now().Unix(),
 	); err != nil {
 		return false, err
 	}
@@ -2459,39 +3441,280 @@ func (s *Store) GetSetting(key string) (string, bool, error) {
 	return val, true, nil
 }
 
-// SetSetting writes a key to kv_settings.
+// SettingsVersion returns the current monotonic settings revision. The revision is persisted
+// in kv_settings and read, compared and incremented inside the same SQLite transaction as
+// every settings mutation, so it is shared by every Store handle on the same database. It is
+// incremented whenever persisted settings change, including when DeleteUserProxy clears a
+// deleted global proxy or ImportBackup restores kv_settings, so callers can pass the observed
+// version to SaveUIStateIfCurrent to reject stale pre-deletion snapshots.
+//
+// The value is served from a cached atomic: this method runs on every UI drag frame, and every
+// mutation path mirrors its committed revision into the cache (shared by all handles that
+// opened the same database file in this process). A caller that needs the authoritative
+// revision under concurrent processes goes through SaveUIStateIfCurrent, whose transaction
+// reads the persisted value and refreshes the cache.
+func (s *Store) SettingsVersion() uint64 {
+	if s == nil || s.db == nil || s.settingsVersion == nil {
+		return 0
+	}
+	return s.settingsVersion.Load()
+}
+
+// readUIStateRevision reads the persisted settings revision inside the caller's connection or
+// transaction. A missing row is revision zero (a store that never changed its settings).
+func readUIStateRevision(q interface {
+	QueryRow(query string, args ...any) *sql.Row
+}) (uint64, error) {
+	var raw string
+	err := q.QueryRow(`SELECT v FROM kv_settings WHERE k = ?`, uiStateRevKey).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	rev, err := strconv.ParseUint(strings.TrimSpace(raw), 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid settings revision: %w", err)
+	}
+	return rev, nil
+}
+
+// writeUIStateRevision stores rev inside the caller's transaction.
+func writeUIStateRevision(ex sqlExecer, rev uint64) error {
+	if _, err := ex.Exec(
+		`INSERT INTO kv_settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
+		uiStateRevKey, strconv.FormatUint(rev, 10),
+	); err != nil {
+		return fmt.Errorf("persist settings revision: %w", err)
+	}
+	return nil
+}
+
+// bumpUIStateRevisionTx reads and increments the persisted revision inside the caller's
+// transaction, returning the new value.
+func bumpUIStateRevisionTx(ex sqlExecer) (uint64, error) {
+	rev, err := readUIStateRevision(ex)
+	if err != nil {
+		return 0, err
+	}
+	if rev == ^uint64(0) {
+		return 0, errors.New("settings revision exhausted")
+	}
+	next := rev + 1
+	if err := writeUIStateRevision(ex, next); err != nil {
+		return 0, err
+	}
+	return next, nil
+}
+
+// recordSettingsVersion mirrors a committed revision into the cached counter. Publication is an
+// atomic max, never a plain store: two handles committing concurrently can reach this method in
+// the opposite order of their commits, and an older revision must not overwrite a newer one the
+// other handle already published.
+func (s *Store) recordSettingsVersion(rev uint64) {
+	if s == nil || s.settingsVersion == nil {
+		return
+	}
+	v := s.settingsVersion
+	for cur := v.Load(); rev > cur; cur = v.Load() {
+		if v.CompareAndSwap(cur, rev) {
+			return
+		}
+	}
+}
+
+func (s *Store) cachedSettingsVersion() uint64 {
+	if s == nil || s.settingsVersion == nil {
+		return 0
+	}
+	return s.settingsVersion.Load()
+}
+
+// sanitizeDeletedProxyInUIStateTx clears a persisted global-proxy selection whenever the
+// selected ID has no user_proxies row, inside the same transaction that writes ui_state_v1.
+// Only the shared SQLite catalogue, read through this transaction, decides whether the ID still
+// resolves: a second Store handle on the same database (or a restore performed by another
+// window) can delete the proxy while this handle still believes the selection is valid.
+func (s *Store) sanitizeDeletedProxyInUIStateTx(tx *sql.Tx, raw string) (string, error) {
+	selectedID, ok := effectiveSelectedProxyID(raw)
+	if !ok || selectedID == "" || selectedID == directProxyChoice {
+		return raw, nil
+	}
+	var one int
+	err := tx.QueryRow(`SELECT 1 FROM user_proxies WHERE id = ?`, selectedID).Scan(&one)
+	if err == nil {
+		return raw, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	cleaned, changed, err := ClearDeletedGlobalProxy(raw, selectedID)
+	if err != nil {
+		return "", err
+	}
+	if changed {
+		return cleaned, nil
+	}
+	return raw, nil
+}
+
+// SaveUIStateIfCurrent writes val to ui_state_v1 only if the persisted settings revision still
+// equals expectedVersion. The comparison and the increment happen inside the same transaction
+// as the write, so a concurrent proxy deletion, backup restore, or newer settings write from
+// any Store handle advances the revision and makes this call leave kv_settings untouched,
+// returning (currentVersion, ErrSettingsConflict). A snapshot that passes the revision check but
+// still names a global proxy absent from user_proxies (another handle deleted it before this
+// call read the revision) is written with selectProxyID, useCustomProxy and customProxyAddr
+// cleared, because only the transaction-local catalogue read is authoritative.
+func (s *Store) SaveUIStateIfCurrent(expectedVersion uint64, val string) (uint64, error) {
+	if s == nil || s.db == nil {
+		return 0, errors.New("store is closed")
+	}
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return s.cachedSettingsVersion(), err
+	}
+	defer tx.Rollback()
+	current, err := readUIStateRevision(tx)
+	if err != nil {
+		return s.cachedSettingsVersion(), err
+	}
+	if current != expectedVersion {
+		// The transaction just read the authoritative revision, so refresh the cached value
+		// before reporting the conflict: the cache may be one commit behind after a mutation
+		// by a handle in another process.
+		s.recordSettingsVersion(current)
+		return current, ErrSettingsConflict
+	}
+	persisted, err := s.sanitizeDeletedProxyInUIStateTx(tx, val)
+	if err != nil {
+		return current, err
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO kv_settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
+		uiStateSettingKey, persisted,
+	); err != nil {
+		return current, err
+	}
+	if current == ^uint64(0) {
+		return current, errors.New("settings revision exhausted")
+	}
+	next := current + 1
+	if err := writeUIStateRevision(tx, next); err != nil {
+		return current, err
+	}
+	if err := tx.Commit(); err != nil {
+		return s.cachedSettingsVersion(), err
+	}
+	s.recordSettingsVersion(next)
+	s.tightenSidecarPermissions()
+	return next, nil
+}
+
+// SetSetting writes a key to kv_settings. Every write advances the persisted settings revision
+// in the same transaction. For ui_state_v1, it is also serialized with DeleteUserProxyWithRevs
+// and strips any global proxy selection whose proxy ID has no user_proxies row inside the same
+// transaction, so a debounced UI-state write from any handle cannot resurrect a proxy that was
+// deleted elsewhere.
 func (s *Store) SetSetting(key, val string) error {
-	if key == configRevSeqKey {
+	if isReservedSettingKey(key) {
 		return fmt.Errorf("cannot set reserved settings key %q", key)
 	}
-	_, err := s.db.Exec(
-		`INSERT INTO kv_settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
-		key, val,
-	)
+	if key == uiStateSettingKey {
+		s.settingsMu.Lock()
+		defer s.settingsMu.Unlock()
+	}
+	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
+	defer tx.Rollback()
+	persisted := val
+	if key == uiStateSettingKey {
+		persisted, err = s.sanitizeDeletedProxyInUIStateTx(tx, val)
+		if err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO kv_settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
+		key, persisted,
+	); err != nil {
+		return err
+	}
+	next, err := bumpUIStateRevisionTx(tx)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.recordSettingsVersion(next)
 	// kv_settings holds the settings blob with proxy credentials and API keys, so the write's
 	// WAL frames must not stay group/other-readable if the sidecar was widened mid-session.
 	s.tightenSidecarPermissions()
 	return nil
 }
 
-// DeleteSetting removes one key from kv_settings without touching other persisted keys.
+// DeleteSetting removes one key from kv_settings without touching other persisted keys. The
+// delete and the settings revision bump share one transaction.
 func (s *Store) DeleteSetting(key string) error {
-	if key == configRevSeqKey {
+	if isReservedSettingKey(key) {
 		return fmt.Errorf("cannot delete reserved settings key %q", key)
 	}
-	_, err := s.db.Exec(`DELETE FROM kv_settings WHERE k = ?`, key)
-	return s.finishSensitiveWrite(err)
+	if key == uiStateSettingKey {
+		s.settingsMu.Lock()
+		defer s.settingsMu.Unlock()
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM kv_settings WHERE k = ?`, key); err != nil {
+		return err
+	}
+	next, err := bumpUIStateRevisionTx(tx)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.recordSettingsVersion(next)
+	return s.finishSensitiveWrite(nil)
 }
 
-// ResetSettings clears only kv_settings without touching configs or favorites. The internal
-// config revision sequence is preserved so resetting user settings can never let a stale CAS
-// write match a config revision issued earlier.
+// ResetSettings clears only kv_settings without touching configs or favorites. Internal
+// bookkeeping keys are preserved so resetting user settings can never let a stale CAS write
+// match a revision issued earlier, lose the persistent settings revision, or re-trigger
+// completed startup migrations.
 func (s *Store) ResetSettings() error {
-	_, err := s.db.Exec(`DELETE FROM kv_settings WHERE k <> ?`, configRevSeqKey)
-	return s.finishSensitiveWrite(err)
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(
+		`DELETE FROM kv_settings WHERE k NOT IN (?, ?, ?, ?, ?)`,
+		configRevSeqKey, headerKeyMigrationVersionKey, uiStateRevKey, checkpointIdentityMigrationKey, blockedLegacyProgressOwnersKey,
+	); err != nil {
+		return err
+	}
+	next, err := bumpUIStateRevisionTx(tx)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.recordSettingsVersion(next)
+	return s.finishSensitiveWrite(nil)
 }
 
 type rowScanner interface {

@@ -22,12 +22,15 @@ import (
 	"bytes"
 	"context"
 	"embed"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"hash/fnv"
 	"image"
 	_ "image/png"
 	"math"
+	"net"
+	"net/http"
 	"net/url"
 	"runtime"
 	"slices"
@@ -46,11 +49,13 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/layout"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
+	"golang.org/x/net/publicsuffix"
 
 	"binggantv/internal/browser"
 	"binggantv/internal/i18n"
 	"binggantv/internal/model"
 	"binggantv/internal/parser/m3u"
+	"binggantv/internal/player"
 	"binggantv/internal/source"
 	"binggantv/internal/store"
 )
@@ -70,6 +75,14 @@ const (
 	browserFindDebounce            = 100 * time.Millisecond
 	browserWebViewInitTimeout      = 20 * time.Second
 	browserWebView2RuntimeURL      = "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
+	// browserPlaybackCookieLimit bounds the cookies one browser handoff keeps for
+	// playback, so a page-controlled response cannot grow the in-memory jar
+	// without bound.
+	browserPlaybackCookieLimit = 512
+	// browserPlaybackMaxAgeSeconds is the largest positive Max-Age that fits a
+	// time.Duration. A larger Max-Age is clamped to it instead of overflowing
+	// into a negative duration and expiring the cookie immediately.
+	browserPlaybackMaxAgeSeconds = int64(math.MaxInt64) / int64(time.Second)
 )
 
 // browserSnifferDrainTimeout bounds one drain evaluation. A page that stopped answering (an
@@ -77,6 +90,17 @@ const (
 // the bound, the next poll of the active tab starts again. It is a variable so tests can shorten
 // it.
 var browserSnifferDrainTimeout = 2 * time.Second
+
+// browserFindEvalTimeout bounds one find-in-page evaluation and one highlight cleanup. MyGo's
+// FindInPage takes no context, so a page that stopped answering would otherwise hold the
+// browser-wide find mutex forever and block Find in every other tab. It is a variable so tests
+// can shorten it.
+var browserFindEvalTimeout = 2 * time.Second
+
+// browserFindFallbackTimeout is the deadline a find operation uses when the package timeout was
+// not positive when the operation was scheduled. It is a constant, so a worker never falls back
+// to (or reads) the mutable package timeout after it was scheduled.
+const browserFindFallbackTimeout = 2 * time.Second
 
 // browserTab is one tab of the browser window: its page, address-bar draft and sniffed streams.
 // webView is nil on the start page (a tab has no native page until it navigates) and in headless
@@ -115,32 +139,57 @@ type browserTab struct {
 	addressInput string
 	loading      bool
 	muted        bool
-	audible      bool
-	canGoBack    bool
-	canGoForward bool
-	zoomFactor   float64
-	stopped      bool
-	stoppedURL   string
-	webView      *mygo.WebView
-	initTimer    *time.Timer
-	historyTimer *time.Timer
-	viewGen      uint64
-	navGen       uint64
-	stopGen      uint64
-	lastNavAt    time.Time
-	userAgent    string
-	collector    *browser.StreamCollector
-	collectorRev uint64
-	navStatus    string
-	attachErr    string
-	crashRetries int
-	lastCrashAt  time.Time
+	// muteGen advances on every explicit mute change (the toolbar toggle and
+	// any other browserSetTabMuted caller). A handoff's automatic mute records
+	// it so a failed playback's rollback can tell that mute from a manual one
+	// applied while the playback was starting, and leaves the manual state
+	// alone instead of undoing it.
+	muteGen uint64
+	// handoffMuteOwned marks the tab's current mute as one a browser→player
+	// handoff applied automatically: a failed playback may roll it back. A
+	// manual set clears it, so the user's own choice always survives.
+	handoffMuteOwned bool
+	// handoffMuteGen is the mute generation the automatic mute belongs to;
+	// only a mute whose generation is still current may be rolled back.
+	handoffMuteGen uint64
+	// handoffMutePending holds one token per unresolved handoff whose playback
+	// outcome still keeps the automatic mute alive. Overlapping handoffs share
+	// the mute, and it is rolled back only after the last pending one fails
+	// before anything played.
+	handoffMutePending map[uint64]struct{}
+	audible            bool
+	canGoBack          bool
+	canGoForward       bool
+	zoomFactor         float64
+	stopped            bool
+	stoppedURL         string
+	webView            *mygo.WebView
+	initTimer          *time.Timer
+	historyTimer       *time.Timer
+	viewGen            uint64
+	navGen             uint64
+	stopGen            uint64
+	lastNavAt          time.Time
+	userAgent          string
+	collector          *browser.StreamCollector
+	collectorRev       uint64
+	navStatus          string
+	attachErr          string
+	crashRetries       int
+	lastCrashAt        time.Time
 
 	snifferAckID        string
 	snifferResetGen     uint64
 	snifferResetPending bool
 	snifferReloading    bool
-	snifferPage         browser.SnifferPage
+	// pendingReloadURL marks a replacement load (a reload, or an explicit
+	// cross-document navigation on an existing live view) that has not committed
+	// or failed yet. While it is set, the replacement owns the tab's address:
+	// the outgoing document can still route itself (pushState) even when the
+	// load targets the same URL, and that route must not undo the load. Only a
+	// commit, finish/failure, Stop, a history step or a replaced view clears it.
+	pendingReloadURL string
+	snifferPage      browser.SnifferPage
 	// snifferBridge is the capability token of the page preload this tab injected: only a caller
 	// holding it can drain, acknowledge or clear the page's capture queue. It is replaced with
 	// every WebView, so the secret never outlives the document it guards.
@@ -194,6 +243,14 @@ type browserWindowState struct {
 	bookmarkErr        string
 	statusMsg          string
 	statusErr          bool
+	// browserPlaySeq orders the window's Play actions. Reading the session's
+	// cookies can pump UI events, so a handoff that started an older Play must
+	// prove it is still the newest one before it mutes a tab or opens playback.
+	browserPlaySeq uint64
+	// handoffMuteSeq numbers the tokens that tie each pending handoff to the
+	// tab's automatic mute, so overlapping handoffs roll it back only after
+	// the last of them failed before anything played.
+	handoffMuteSeq     uint64
 	pollStop           chan struct{}
 	pollWake           chan struct{}
 	drainSeq           uint64
@@ -218,8 +275,31 @@ type browserWindowState struct {
 	findSeq          uint64
 	findHandle       ui.Handle
 	findTimer        *time.Timer
-	findEvalMu       sync.Mutex
-	findStops        map[*mygo.WebView]struct{}
+	// findCancel aborts the search in flight: a new query, closing the bar or
+	// switching tabs cancels it, so a stalled page never keeps the browser-wide
+	// find evaluation busy.
+	findCancel context.CancelFunc
+	// findWaitView is the view whose evaluation or deferred cleanup wait
+	// findCancel aborts. Invalidating that view (a replacement, Home, a crash
+	// recovery, the tab closing) cancels the wait, so an obsolete worker never
+	// outlives the page it was waiting on.
+	findWaitView *mygo.WebView
+	findEvalMu   sync.Mutex
+	// findStops holds each view's queued highlight cleanup with the search
+	// epoch its view was under when the cleanup was queued. A cleanup queued
+	// before a newer search took the view is stale and must not run: it would
+	// wipe the highlights that search just applied.
+	findStops map[*mygo.WebView]uint64
+	// findViewEpoch is the search epoch of the last search that evaluated on
+	// each view, numbered by findViewSeq. Comparing it with the epoch recorded
+	// when a cleanup was queued tells a stale cleanup from a current one.
+	findViewEpoch map[*mygo.WebView]uint64
+	findViewSeq   uint64
+	// findStopInFlight records the completion of a highlight cleanup still
+	// running on a view. A newer search on that view waits for it (bounded, like
+	// every find operation) before submitting its own highlights, so a cleanup
+	// that started earlier can never land after them.
+	findStopInFlight map[*mygo.WebView]chan struct{}
 	// findStopQueued collapses repeated stopBrowserFind calls into one waiter: closing the bar,
 	// switching tabs and navigating all queue a stop, and without it each close would park another
 	// goroutine on findEvalMu.
@@ -291,6 +371,12 @@ func (a *app) closeBrowserRuntime() {
 	st.bookmarkWriting = false
 	st.bookmarkLoading = false
 	st.closeBrowserFindLocked()
+	// No find worker may keep bookkeeping for a view of the closing window: the
+	// retired views must not stay in (or be reinserted into) the maps.
+	st.findStops = nil
+	st.findViewEpoch = nil
+	st.findStopInFlight = nil
+	st.findStopQueued = false
 	tabs := st.tabs
 	views := make([]*mygo.WebView, 0, len(tabs))
 	for _, tab := range tabs {
@@ -438,6 +524,22 @@ func (st *browserWindowState) viewCurrentLocked(tab *browserTab, wv *mygo.WebVie
 	return !st.closed && st.hasTabLocked(tab) && tab.webView == wv && tab.viewGen == viewGen
 }
 
+// viewMemberLocked reports whether wv is still the live page of one of the
+// window's tabs. A view that Home freed, a replacement replaced or a closed tab
+// dropped stops being a member, so find bookkeeping queued for it must be
+// dropped instead of re-registering the retired view. st.mu must be held.
+func (st *browserWindowState) viewMemberLocked(wv *mygo.WebView) bool {
+	if wv == nil || st.closed {
+		return false
+	}
+	for _, tab := range st.tabs {
+		if tab.webView == wv {
+			return true
+		}
+	}
+	return false
+}
+
 // browserCallbackEpoch snapshots the tab's navigation epoch when a page event fires, before its
 // handler is queued to the UI thread. Applying the callback later requires the epoch to be
 // unchanged: Stop, an explicit Navigate/Reload/Home and a new page navigation all grow it, so a
@@ -449,6 +551,21 @@ func (st *browserWindowState) browserCallbackEpoch(tab *browserTab) uint64 {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	return tab.stopGen
+}
+
+// browserWindowOpenEpoch snapshots everything a queued window.open() must
+// still match when it runs: the tab's stop epoch and its navigation generation.
+// A commit that replaces the document without going through a user navigation
+// (a native Back to about:blank, a history step) grows navGen alone, so the
+// stop epoch captured with the request cannot detect it; a popup queued by the
+// old document must not open after that document is gone.
+func (st *browserWindowState) browserWindowOpenEpoch(tab *browserTab) (stopGen, navGen uint64) {
+	if tab == nil {
+		return 0, 0
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return tab.stopGen, tab.navGen
 }
 
 // beginBrowserUserNavigation records that the live page started a navigation of its own (a link
@@ -469,6 +586,25 @@ func beginBrowserUserNavigationLocked(tab *browserTab) {
 	tab.stopped = false
 	tab.stoppedURL = ""
 	tab.stopGen++
+}
+
+// beginBrowserProvisionalReloadLocked records that a replacement load on a live
+// view owns the tab's address until it commits or fails. The flag doubles as
+// the sniffer guard: the outgoing document may still answer drains, so capture
+// resumes only once the replacement settles.
+func beginBrowserProvisionalReloadLocked(tab *browserTab, target string) {
+	tab.snifferReloading = true
+	tab.pendingReloadURL = strings.TrimSpace(target)
+}
+
+// clearBrowserProvisionalReloadLocked ends the replacement load's ownership of
+// the tab's address. Only the replacement's commit, finish or failure, Stop, a
+// history step that supersedes it, or a view replacement may clear it: an
+// outgoing document's same-URL SPA route must never settle a reload it does
+// not own.
+func clearBrowserProvisionalReloadLocked(tab *browserTab) {
+	tab.snifferReloading = false
+	tab.pendingReloadURL = ""
 }
 
 // browserPageResumesStopLocked recognizes same-origin history navigation, including
@@ -494,9 +630,19 @@ func (st *browserWindowState) browserNavigationEpoch(tab *browserTab, wv *mygo.W
 	if !st.viewCurrentLocked(tab, wv, viewGen) {
 		return 0, false
 	}
-	if tab.stopped && trimmedURL != "" && trimmedURL != tab.stoppedURL &&
-		shouldAllowBrowserNavigation(trimmedURL) && !strings.EqualFold(trimmedURL, "about:blank") {
-		beginBrowserUserNavigationLocked(tab)
+	if tab.stopped && trimmedURL != "" && trimmedURL != tab.stoppedURL {
+		resume := shouldAllowBrowserNavigation(trimmedURL) && !strings.EqualFold(trimmedURL, "about:blank")
+		if strings.EqualFold(trimmedURL, "about:blank") {
+			// Native Back/Forward to the blank entry bypasses OnWillNavigate.
+			// A confirmed non-initial commit is a real history step away from
+			// the displayed page; the empty document a fresh view commits
+			// first has no page to leave and stays ignored.
+			resume = strings.TrimSpace(tab.committedURL) != "" &&
+				!strings.EqualFold(tab.committedURL, "about:blank")
+		}
+		if resume {
+			beginBrowserUserNavigationLocked(tab)
+		}
 	}
 	return tab.stopGen, true
 }
@@ -684,15 +830,76 @@ var browserNavStateOf = func(wv *mygo.WebView) (canGoBack, canGoForward bool) {
 
 // browserRefreshNavButtons refreshes a tab's cached back/forward flags when wv is still current.
 func (st *browserWindowState) browserRefreshNavButtons(tab *browserTab, wv *mygo.WebView, viewGen uint64) {
-	if tab == nil || !browserWebViewAlive(wv) {
+	st.browserRefreshNavButtonsWith(tab, wv, viewGen, browserWebViewAlive, browserNavStateOf)
+}
+
+// browserRefreshNavButtonsWith is browserRefreshNavButtons with the page hooks
+// captured by the caller. The settling refresh runs from a timer, possibly after
+// the window that scheduled it is gone; using the captured hooks keeps it from
+// observing a later replacement of the package hooks mid-callback.
+func (st *browserWindowState) browserRefreshNavButtonsWith(tab *browserTab, wv *mygo.WebView, viewGen uint64, alive func(*mygo.WebView) bool, navState func(*mygo.WebView) (bool, bool)) {
+	if tab == nil || alive == nil || !alive(wv) {
 		return
 	}
-	back, forward := browserNavStateOf(wv)
+	if navState == nil {
+		return
+	}
+	var back, forward bool
+	panicked := true
+	func() {
+		defer func() { panicked = recover() != nil }()
+		back, forward = navState(wv)
+	}()
+	if panicked {
+		// The native view was torn down between the liveness check and the page
+		// read. Back/Forward state is cosmetic, so keep the last known flags
+		// instead of taking the window down with the dead handle.
+		return
+	}
 	st.mu.Lock()
 	if st.viewCurrentLocked(tab, wv, viewGen) {
 		tab.canGoBack = back
 		tab.canGoForward = forward
 	}
+	st.mu.Unlock()
+}
+
+// browserScheduleNavRefresh refreshes a tab's Back/Forward flags now and again
+// after the native history list settles. A same-document entry (a fragment
+// navigation or a pushState) may reach the WebView's back/forward list after
+// the event that announced it, so a single immediate read can leave the
+// toolbar stale. The delayed read is guarded by the view generation and the
+// navigation epoch so a newer navigation's refresh supersedes it.
+func (a *app) browserScheduleNavRefresh(st *browserWindowState, tab *browserTab, wv *mygo.WebView, viewGen uint64) {
+	if tab == nil || wv == nil {
+		return
+	}
+	// Capture the page hooks now: the delayed read runs after this turn and must
+	// not race with a hook replacement (tests, shutdown) when it fires.
+	alive, navState := browserWebViewAlive, browserNavStateOf
+	st.browserRefreshNavButtonsWith(tab, wv, viewGen, alive, navState)
+	st.mu.Lock()
+	if !st.viewCurrentLocked(tab, wv, viewGen) {
+		st.mu.Unlock()
+		return
+	}
+	tab.stopHistoryTimerLocked()
+	epoch := tab.stopGen
+	var timer *time.Timer
+	timer = time.AfterFunc(browserHistoryRefreshDelay, func() {
+		a.dispatchTo(winScopeBrowser, func() {
+			st.mu.Lock()
+			if tab.historyTimer == timer {
+				tab.historyTimer = nil
+			}
+			current := st.viewCurrentLocked(tab, wv, viewGen) && tab.stopGen == epoch
+			st.mu.Unlock()
+			if current {
+				st.browserRefreshNavButtonsWith(tab, wv, viewGen, alive, navState)
+			}
+		})
+	})
+	tab.historyTimer = timer
 	st.mu.Unlock()
 }
 
@@ -750,6 +957,117 @@ var browserStopFindInPage = func(wv *mygo.WebView) {
 		return
 	}
 	wv.Page().StopFindInPage()
+}
+
+// browserFindScript builds the page-side find call MyGo's FindInPage performs.
+// Evaluating it through the page's context-aware EvalContext, rather than the
+// context-free FindInPage, lets a stalled renderer's request be abandoned
+// without leaving a goroutine blocked on it forever.
+func browserFindScript(text string, opts mygo.FindOptions) string {
+	quoted, _ := json.Marshal(text)
+	return fmt.Sprintf("window.__mygo.find(%s, {\"matchCase\":%t,\"backward\":%t,\"next\":%t})",
+		quoted, opts.MatchCase, opts.Backward, opts.FindNext)
+}
+
+// browserFindPageContext runs one page find whose wait is bounded by ctx. It is
+// a variable so tests can drive the bounded find headlessly.
+var browserFindPageContext = func(ctx context.Context, wv *mygo.WebView, text string, opts mygo.FindOptions) (mygo.FindResult, error) {
+	if wv == nil {
+		return browserFindInPage(nil, text, opts)
+	}
+	if wv.IsDestroyed() {
+		return mygo.FindResult{}, nil
+	}
+	raw, err := wv.Page().EvalContext(ctx, browserFindScript(text, opts))
+	if err != nil {
+		return mygo.FindResult{}, err
+	}
+	if raw == nil {
+		return mygo.FindResult{}, nil
+	}
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return mygo.FindResult{}, err
+	}
+	var res mygo.FindResult
+	if err := json.Unmarshal(encoded, &res); err != nil {
+		return mygo.FindResult{}, err
+	}
+	return res, nil
+}
+
+// browserFindHooks captures the replaceable find hooks for one operation. A
+// debounced search and its queued highlight cleanups run on background
+// goroutines that may outlive the window that started them; reading a package
+// hook there would race with a test or shutdown replacing it, so the hooks are
+// taken once on the calling (UI) thread and every part of the operation — the
+// evaluation, its deadline and the highlight cleanups — uses that snapshot.
+type browserFindHooks struct {
+	eval    func(context.Context, *mygo.WebView, string, mygo.FindOptions) (mygo.FindResult, error)
+	stop    func(*mygo.WebView)
+	legacy  func(*mygo.WebView, string, mygo.FindOptions) (mygo.FindResult, error)
+	timeout time.Duration
+}
+
+func captureBrowserFindHooks() browserFindHooks {
+	// Resolve the deadline once, here on the calling (UI) thread: a nonpositive
+	// package timeout becomes the immutable fallback, and the worker never reads
+	// the mutable global again.
+	timeout := browserFindEvalTimeout
+	if timeout <= 0 {
+		timeout = browserFindFallbackTimeout
+	}
+	return browserFindHooks{
+		eval:    browserFindPageContext,
+		stop:    browserStopFindInPage,
+		legacy:  browserFindInPage,
+		timeout: timeout,
+	}
+}
+
+func (h browserFindHooks) evaluate(ctx context.Context, wv *mygo.WebView, text string, opts mygo.FindOptions) (mygo.FindResult, error) {
+	if h.eval != nil {
+		return h.eval(ctx, wv, text, opts)
+	}
+	if h.legacy != nil {
+		return h.legacy(wv, text, opts)
+	}
+	return mygo.FindResult{}, nil
+}
+
+// boundedTimeout is the deadline one find operation uses. The snapshot keeps
+// the deadline the operation was scheduled with: a search or cleanup must not
+// pick up a timeout a later test or settings change installed, and a snapshot
+// without a positive deadline falls back to the immutable constant, never to
+// the mutable package timeout.
+func (h browserFindHooks) boundedTimeout() time.Duration {
+	if h.timeout > 0 {
+		return h.timeout
+	}
+	return browserFindFallbackTimeout
+}
+
+func (h browserFindHooks) stopBounded(wv *mygo.WebView) {
+	if h.stop == nil {
+		return
+	}
+	done := make(chan struct{}, 1)
+	go func() {
+		h.stop(wv)
+		done <- struct{}{}
+	}()
+	timer := time.NewTimer(h.boundedTimeout())
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	}
+}
+
+// browserStopFindBounded clears one page's find highlights without letting a stalled renderer
+// hold the find mutex: the cleanup is abandoned after the same bound as a search.
+func browserStopFindBounded(wv *mygo.WebView) {
+	captureBrowserFindHooks().stopBounded(wv)
 }
 
 // browserFocusView returns keyboard focus to the live page.
@@ -1534,6 +1852,7 @@ func (a *app) browserCloseTab(st *browserWindowState, id string) {
 		st.addressFocus = ""
 	}
 	wake := false
+	st.pruneBrowserFindViewLocked(wv)
 	closed.webView = nil
 	closed.snifferBridge = nil
 	closed.viewGen++
@@ -1585,6 +1904,43 @@ func (st *browserWindowState) blurBrowserAddress(c *ui.Context, tab *browserTab)
 	browserFocusView(wv)
 }
 
+// browserAddressErrorText localizes an address-bar validation error. The
+// backend's messages are zh-Hans dictionary keys; formatted ones (a rejected
+// scheme, a non-http scheme) carry an argument, which is re-rendered through
+// its translated format instead of being looked up as one literal key that no
+// dictionary could match. Unknown messages keep their text.
+func browserAddressErrorText(language string, err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := err.Error()
+	switch msg {
+	case "请输入网页地址或搜索内容", "不支持本地文件地址", "网页地址不能为空",
+		"网页地址不能包含反斜杠", "不支持 javascript: 网页地址", "不支持 data: 网页地址",
+		"不支持 file: 本地文件地址", "网页地址无效：格式错误", "网页地址缺少主机名",
+		"网页地址端口无效":
+		return i18n.T(language, msg)
+	}
+	if rest, ok := strings.CutPrefix(msg, "不支持直接打开 "); ok {
+		if scheme, ok := strings.CutSuffix(rest, ": 协议的地址"); ok {
+			return i18n.Tf(language, "不支持直接打开 %s: 协议的地址", scheme)
+		}
+	}
+	if rest, ok := strings.CutPrefix(msg, "不支持 "); ok {
+		if scheme, ok := strings.CutSuffix(rest, ": 网页地址"); ok {
+			return i18n.Tf(language, "不支持 %s: 网页地址", scheme)
+		}
+	}
+	const httpPrefix = "仅支持 http/https 网页地址："
+	if rest, ok := strings.CutPrefix(msg, httpPrefix); ok {
+		if scheme, qerr := strconv.Unquote(rest); qerr == nil {
+			return i18n.Tf(language, "仅支持 http/https 网页地址：%q", scheme)
+		}
+		return i18n.T(language, httpPrefix) + rest
+	}
+	return i18n.T(language, msg)
+}
+
 // browserNavigate turns one address-bar entry into a URL and loads it.
 func (a *app) browserNavigate(st *browserWindowState, tab *browserTab, input string) {
 	if tab == nil {
@@ -1597,7 +1953,7 @@ func (a *app) browserNavigate(st *browserWindowState, tab *browserTab, input str
 	}
 	normalized, err := browser.NormalizeAddressInput(trimmed)
 	if err != nil {
-		st.setTabStatus(tab, i18n.T(a.settings.language, err.Error()))
+		st.setTabStatus(tab, browserAddressErrorText(a.settings.language, err))
 		return
 	}
 	// An address-bar entry is an explicit navigation: whatever the sniffer collected belongs to
@@ -1632,7 +1988,7 @@ func (a *app) browserLoadURL(st *browserWindowState, tab *browserTab, rawURL str
 	}
 	normalized, err := browser.NormalizeAddressInput(strings.TrimSpace(rawURL))
 	if err != nil {
-		st.setTabStatus(tab, i18n.T(a.settings.language, err.Error()))
+		st.setTabStatus(tab, browserAddressErrorText(a.settings.language, err))
 		return
 	}
 	hosted := st.hostWindow() != nil
@@ -1641,26 +1997,32 @@ func (a *app) browserLoadURL(st *browserWindowState, tab *browserTab, rawURL str
 	// the requested address, which a cross-document load has not committed yet.
 	prevURL := tab.committedURL
 	wv := tab.webView
+	viewGen := tab.viewGen
 	hasLiveView := browserWebViewAlive(wv)
+	fragmentNav := hasLiveView && isSameDocumentFragmentNav(prevURL, normalized)
 	st.updateBrowserPageURLLocked(tab, normalized)
 	tab.addressInput = normalized
 	tab.attachErr = ""
 	tab.navStatus = ""
-	tab.loading = hosted
-	fragmentNav := hasLiveView && isSameDocumentFragmentNav(prevURL, normalized)
+	// A same-document fragment navigation emits no commit or finish callbacks,
+	// so nothing would ever clear a loading state it set: the page keeps
+	// showing while only its fragment changes.
+	tab.loading = hosted && !fragmentNav
 	// Only clear a provisional reload guard immediately when no live outgoing document can be
 	// drained (headless or creating a fresh view) or when the load is a same-document fragment
 	// navigation that never emits commit/finish callbacks. Cross-document loads on an existing
 	// live view keep the guard until commit/finish so periodic drains cannot evaluate the outgoing
 	// document under the new navGen and refill the collector before the new document commits.
 	if !hosted || !hasLiveView || fragmentNav {
-		tab.snifferReloading = false
+		clearBrowserProvisionalReloadLocked(tab)
 	} else {
 		// Any cross-document or full reload on an existing live view replaces the
 		// outgoing document; arm the guard until commit/finish so periodic drains
 		// cannot evaluate the outgoing document under the new navGen even when
-		// starting from an idle committed page.
-		tab.snifferReloading = true
+		// starting from an idle committed page. The requested address owns the
+		// tab meanwhile: an outgoing SPA route, even on the same URL, cannot
+		// replace it.
+		beginBrowserProvisionalReloadLocked(tab, normalized)
 	}
 	if !hasLiveView {
 		// No view survives, so no committed document exists until the replacement's first load
@@ -1684,6 +2046,13 @@ func (a *app) browserLoadURL(st *browserWindowState, tab *browserTab, rawURL str
 	if hasLiveView {
 		st.stopBrowserFind(wv)
 		a.browserLoadWebView(st, tab, wv, normalized)
+		if fragmentNav {
+			// The same-document history entry commits with the load, but no
+			// navigation callback follows it: refresh Back/Forward here. The
+			// native list may only pick the entry up after the current turn,
+			// so the refresh is repeated as the history settles.
+			a.browserScheduleNavRefresh(st, tab, wv, viewGen)
+		}
 		return
 	}
 	if hosted {
@@ -1807,6 +2176,14 @@ func (a *app) browserOpenLinkInTab(st *browserWindowState, sourceTab *browserTab
 	}
 	target := sourceTab
 	st.mu.Lock()
+	// A queued open belongs to the tab the user was looking at when they
+	// clicked. A tab they have since left must not take over the page they are
+	// now reading (the link would reuse that tab at the limit), and a script
+	// that opened a window on its own is denied before it gets here.
+	if sourceTab != nil && st.activeTabLocked() != sourceTab {
+		st.mu.Unlock()
+		return
+	}
 	canOpenNew := len(st.tabs) < browser.MaxTabs
 	st.mu.Unlock()
 	if canOpenNew {
@@ -1837,7 +2214,15 @@ func (a *app) browserSyncObservedURL(st *browserWindowState, tab *browserTab, wv
 	}
 	if tab.stopped && browserPageResumesStopLocked(tab, browser.SnifferPage{Href: liveURL}) {
 		beginBrowserUserNavigationLocked(tab)
-	} else if tab.stopped || (tab.snifferPage.Href != "" && tab.snifferPage.Href == tab.url) {
+	} else if tab.stopped {
+		st.mu.Unlock()
+		return
+	}
+	// The replacement load owns the tab's address until it commits or fails. The
+	// outgoing document can still route itself (pushState) while it is being
+	// replaced, even when the reload targets the same URL, so any URL it reports
+	// now belongs to the page being left and must not undo the load.
+	if tab.pendingReloadURL != "" {
 		st.mu.Unlock()
 		return
 	}
@@ -1847,8 +2232,7 @@ func (a *app) browserSyncObservedURL(st *browserWindowState, tab *browserTab, wv
 	// neither replace the pending address nor settle the reload guard the incoming load owns: only
 	// that load's commit or finish may do so. A route change while tab.url and the committed URL
 	// already agree is the page moving itself, handled below.
-	if (tab.snifferReloading || tab.loading) &&
-		stripBrowserFragment(tab.url) != stripBrowserFragment(tab.committedURL) {
+	if tab.loading && stripBrowserFragment(tab.url) != stripBrowserFragment(tab.committedURL) {
 		st.mu.Unlock()
 		return
 	}
@@ -1857,13 +2241,14 @@ func (a *app) browserSyncObservedURL(st *browserWindowState, tab *browserTab, wv
 		return
 	}
 	st.updateBrowserPageURLLocked(tab, liveURL)
-	// A page that moved itself will not commit a new document, so the advance also settles a
-	// provisional reload: leaving the guard set would gate the sniffer on a navigation that
-	// never reports finishing. The live view reported this URL, so it is the committed document.
+	// A page that moved itself will not commit a new document, so the live
+	// view's report is the committed document. It also settles a reload guard
+	// that no replacement load owns: a reload that armed pendingReloadURL
+	// returned above, so this never clears the guard such a load owns.
 	tab.committedURL = liveURL
 	tab.snifferReloading = false
 	st.mu.Unlock()
-	st.browserRefreshNavButtons(tab, wv, viewGen)
+	a.browserScheduleNavRefresh(st, tab, wv, viewGen)
 }
 
 func (st *browserWindowState) updateBrowserPageURLLocked(tab *browserTab, target string) {
@@ -1983,6 +2368,7 @@ func (a *app) expireBrowserWebViewInit(st *browserWindowState, tab *browserTab, 
 		st.mu.Unlock()
 		return
 	}
+	st.pruneBrowserFindViewLocked(tab.webView)
 	tab.webView = nil
 	// The WebView that carried this bridge is gone, so its capability secret must go with it:
 	// a later view builds a fresh one (BUG-117).
@@ -1990,6 +2376,7 @@ func (a *app) expireBrowserWebViewInit(st *browserWindowState, tab *browserTab, 
 	tab.viewGen++
 	tab.committedURL = ""
 	tab.loading = false
+	clearBrowserProvisionalReloadLocked(tab)
 	tab.attachErr = "WebView2 未能在限定时间内启动完成，请选择重试重新启动。"
 	tab.navStatus = ""
 	st.mu.Unlock()
@@ -2010,7 +2397,7 @@ func (a *app) browserLoadWebView(st *browserWindowState, tab *browserTab, wv *my
 	if err := browserLoadPageURL(wv, target); err != nil {
 		st.mu.Lock()
 		tab.loading = false
-		tab.snifferReloading = false
+		clearBrowserProvisionalReloadLocked(tab)
 		st.setTabStatusLocked(tab, i18n.T(a.settings.language, "页面加载失败：")+err.Error())
 		st.mu.Unlock()
 	}
@@ -2022,6 +2409,7 @@ func (a *app) browserLoadWebView(st *browserWindowState, tab *browserTab, wv *my
 func browserAdoptWebView(st *browserWindowState, tab *browserTab, wv *mygo.WebView) uint64 {
 	st.mu.Lock()
 	tab.stopWebViewInitTimerLocked()
+	st.pruneBrowserFindViewLocked(tab.webView)
 	tab.webView = wv
 	tab.viewGen++
 	gen := tab.viewGen
@@ -2031,7 +2419,7 @@ func browserAdoptWebView(st *browserWindowState, tab *browserTab, wv *mygo.WebVi
 	tab.committedURL = ""
 	tab.snifferAckID = ""
 	tab.snifferResetPending = false
-	tab.snifferReloading = false
+	clearBrowserProvisionalReloadLocked(tab)
 	tab.snifferPage = browser.SnifferPage{}
 	tab.stopped = false
 	tab.stoppedURL = ""
@@ -2091,6 +2479,40 @@ func (st *browserWindowState) browserWillNavigate(tab *browserTab, wv *mygo.WebV
 	return allowed
 }
 
+// browserWindowOpenTarget returns the URL a window.open() request may open in
+// a browser tab, or "" when it is refused. A window a script opened on its own
+// (a timer, page load, an ad) is popup-blocked: it may neither steal the tab
+// the user is reading nor overwrite it at the tab limit. Only a gesture of the
+// user opens one.
+func browserWindowOpenTarget(req mygo.WindowOpenRequest) string {
+	if !req.UserInitiated {
+		return ""
+	}
+	targetURL := strings.TrimSpace(req.URL)
+	if !shouldAllowBrowserNavigation(targetURL) || strings.EqualFold(targetURL, "about:blank") {
+		return ""
+	}
+	return targetURL
+}
+
+// browserRunQueuedWindowOpen applies a window.open() that was queued behind the
+// page's event callback. The source tab, its view and both the navigation and
+// stop epochs captured when the page asked must all still describe the page the
+// user is reading: a popup that outlived its document may neither open a new tab
+// nor, at the tab limit, replace the newer page in the source tab.
+func (a *app) browserRunQueuedWindowOpen(st *browserWindowState, tab *browserTab, wv *mygo.WebView, viewGen, epoch, navGen uint64, targetURL string) {
+	if st == nil || tab == nil {
+		return
+	}
+	st.mu.Lock()
+	current := st.callbackCurrentLocked(tab, wv, viewGen, epoch) && tab.navGen == navGen && st.activeTabLocked() == tab
+	st.mu.Unlock()
+	if !current {
+		return
+	}
+	a.browserOpenLinkInTab(st, tab, targetURL)
+}
+
 // bindBrowserWebView wires page events back into the tab. Navigation and title updates come from
 // the page; a render-process crash auto-reloads the page (APTV Ch. 9.4.3). Every handler captures
 // the view, its generation and the navigation epoch when the event fires, so an event queued by
@@ -2099,15 +2521,18 @@ func (st *browserWindowState) browserWillNavigate(tab *browserTab, wv *mygo.WebV
 func (a *app) bindBrowserWebView(st *browserWindowState, tab *browserTab, wv *mygo.WebView, viewGen uint64) {
 	page := wv.Page()
 	page.SetWindowOpenHandler(func(req mygo.WindowOpenRequest) *mygo.WindowOptions {
-		targetURL := strings.TrimSpace(req.URL)
-		if shouldAllowBrowserNavigation(targetURL) && !strings.EqualFold(targetURL, "about:blank") {
-			a.dispatchTo(winScopeBrowser, func() {
-				if !st.viewCurrent(tab, wv, viewGen) {
-					return
-				}
-				a.browserOpenLinkInTab(st, tab, targetURL)
-			})
+		targetURL := browserWindowOpenTarget(req)
+		if targetURL == "" {
+			return nil
 		}
+		// The source document's navigation and stop epochs are taken when the
+		// page asks, before the open is queued: a popup must not outlive the
+		// document that requested it, including a commit that only grew the
+		// navigation generation.
+		epoch, navGen := st.browserWindowOpenEpoch(tab)
+		a.dispatchTo(winScopeBrowser, func() {
+			a.browserRunQueuedWindowOpen(st, tab, wv, viewGen, epoch, navGen, targetURL)
+		})
 		return nil
 	})
 	page.OnWillNavigate(func(e *mygo.NavigateEvent) {
@@ -2203,20 +2628,72 @@ func (a *app) bindBrowserWebView(st *browserWindowState, tab *browserTab, wv *my
 }
 
 func (a *app) browserDidNavigate(st *browserWindowState, tab *browserTab, wv *mygo.WebView, viewGen uint64, rawURL string) {
-	if strings.EqualFold(strings.TrimSpace(rawURL), "about:blank") {
-		return
-	}
+	blank := strings.EqualFold(strings.TrimSpace(rawURL), "about:blank")
 	epoch, current := st.browserNavigationEpoch(tab, wv, viewGen, rawURL)
 	if !current {
 		return
 	}
 	a.dispatchTo(winScopeBrowser, func() {
-		if !a.applyBrowserNavigation(st, tab, wv, viewGen, epoch, rawURL) {
+		if blank {
+			if !a.applyBrowserBlankNavigation(st, tab, wv, viewGen, epoch) {
+				return
+			}
+		} else if !a.applyBrowserNavigation(st, tab, wv, viewGen, epoch, rawURL) {
 			return
 		}
 		st.browserRefreshNavButtons(tab, wv, viewGen)
 		st.wakeBrowserSniffer()
 	})
+}
+
+// applyBrowserBlankNavigation records an explicit about:blank commit on a tab
+// that already showed a real page. A page can navigate itself to the blank
+// document to clear what it displayed; the address bar and the committed URL
+// must follow it, and the streams sniffed from the document it left belong to
+// a page the user no longer sees. The empty document a freshly created WebView
+// commits first is not such a navigation: committedURL is empty there, so the
+// requested address stays in the bar and nothing is retired.
+func (a *app) applyBrowserBlankNavigation(st *browserWindowState, tab *browserTab, wv *mygo.WebView, viewGen, stopGen uint64) bool {
+	if tab == nil {
+		return false
+	}
+	st.mu.Lock()
+	if !st.callbackCurrentLocked(tab, wv, viewGen, stopGen) {
+		st.mu.Unlock()
+		return false
+	}
+	if strings.TrimSpace(tab.committedURL) == "" || strings.EqualFold(tab.committedURL, "about:blank") {
+		st.mu.Unlock()
+		return false
+	}
+	if tab.stopped {
+		// A native history step to the blank entry bypasses OnWillNavigate.
+		// The non-initial check above proves a displayed page is being left,
+		// so the commit resumes the stopped tab while a fresh view's first
+		// blank commit stays ignored.
+		beginBrowserUserNavigationLocked(tab)
+	}
+	tab.stopWebViewInitTimerLocked()
+	if st.findOpen && st.activeTabLocked() == tab {
+		st.clearBrowserFindLocked()
+	}
+	browserClearCollectedStreamsLocked(tab)
+	tab.snifferAckID = ""
+	tab.snifferResetPending = false
+	tab.snifferPage = browser.SnifferPage{}
+	st.updateBrowserPageURLLocked(tab, "about:blank")
+	tab.committedURL = "about:blank"
+	tab.navGen++
+	// The blank document has no resources to fetch; no finish callback has to
+	// clear a spinner for it.
+	tab.loading = false
+	clearBrowserProvisionalReloadLocked(tab)
+	tab.lastNavAt = time.Now()
+	tab.attachErr = ""
+	tab.navStatus = ""
+	st.mu.Unlock()
+	st.cancelBrowserDrainFor(tab)
+	return true
 }
 
 func (a *app) browserDidFailLoad(st *browserWindowState, tab *browserTab, wv *mygo.WebView, viewGen uint64, e *mygo.LoadError) {
@@ -2314,13 +2791,14 @@ func (a *app) prepareBrowserCrashRecovery(st *browserWindowState, tab *browserTa
 	}
 	// Release the dead view before recreating it or showing the manual retry card.
 	tab.stopWebViewInitTimerLocked()
+	st.pruneBrowserFindViewLocked(tab.webView)
 	tab.webView = nil
 	tab.snifferBridge = nil
 	tab.viewGen++
 	tab.committedURL = ""
 	tab.snifferAckID = ""
 	tab.snifferResetPending = false
-	tab.snifferReloading = false
+	clearBrowserProvisionalReloadLocked(tab)
 	tab.canGoBack = false
 	tab.canGoForward = false
 	tab.audible = false
@@ -2360,7 +2838,9 @@ func (a *app) applyBrowserNavigation(st *browserWindowState, tab *browserTab, wv
 	}
 	tab.navGen++
 	tab.loading = true
-	tab.snifferReloading = false
+	// The replacement navigation committed: it now owns the tab and an
+	// outgoing document's route can no longer claim the address.
+	clearBrowserProvisionalReloadLocked(tab)
 	tab.lastNavAt = time.Now()
 	tab.attachErr = ""
 	tab.navStatus = ""
@@ -2393,7 +2873,8 @@ func (a *app) applyBrowserLoadFinishedOutcome(st *browserWindowState, tab *brows
 		tab.committedURL = tab.url
 	}
 	tab.loading = false
-	tab.snifferReloading = false
+	// The load finished or failed: either way it is no longer provisional.
+	clearBrowserProvisionalReloadLocked(tab)
 	if msg != "" {
 		st.setTabStatusLocked(tab, msg)
 	}
@@ -2427,6 +2908,7 @@ func (a *app) browserNavigateHome(st *browserWindowState, tab *browserTab) {
 	tab.stopWebViewInitTimerLocked()
 	tab.stopHistoryTimerLocked()
 	wv := tab.webView
+	st.pruneBrowserFindViewLocked(wv)
 	tab.webView = nil
 	// Home frees the native page, so the bridge its preload carried dies with it (BUG-117).
 	tab.snifferBridge = nil
@@ -2438,7 +2920,7 @@ func (a *app) browserNavigateHome(st *browserWindowState, tab *browserTab) {
 	tab.resetCrashBudgetLocked()
 	tab.snifferAckID = ""
 	tab.snifferResetPending = false
-	tab.snifferReloading = false
+	clearBrowserProvisionalReloadLocked(tab)
 	tab.snifferPage = browser.SnifferPage{}
 	tab.url = ""
 	tab.committedURL = ""
@@ -2500,7 +2982,7 @@ func (a *app) browserHistoryStep(st *browserWindowState, tab *browserTab, forwar
 		// No live page can settle this step with a callback, so a provisional reload the step
 		// superseded must not keep gating the sniffer.
 		st.mu.Lock()
-		tab.snifferReloading = false
+		clearBrowserProvisionalReloadLocked(tab)
 		st.mu.Unlock()
 		return
 	}
@@ -2546,7 +3028,9 @@ func (a *app) applyBrowserHistorySettled(st *browserWindowState, tab *browserTab
 		st.mu.Unlock()
 		return
 	}
-	tab.snifferReloading = false
+	// The history step superseded any provisional reload: a settled page means
+	// no replacement navigation owns the address anymore.
+	clearBrowserProvisionalReloadLocked(tab)
 	tab.loading = false
 	st.mu.Unlock()
 	liveURL := browserLivePageURL(wv)
@@ -2631,7 +3115,9 @@ func (st *browserWindowState) prepareBrowserReloadLocked(tab *browserTab, live b
 	tab.resetCrashBudgetLocked()
 	// While the reload is provisional the outgoing document can still
 	// answer drains. Resume capture when the native load commits or ends.
-	tab.snifferReloading = true
+	// The reloaded address owns the tab meanwhile, so an outgoing SPA route
+	// cannot replace it, even when the reload targets the same URL.
+	beginBrowserProvisionalReloadLocked(tab, tab.url)
 }
 
 // browserStopLoading clears a tab's loading state after Stop, so the reload action is offered
@@ -2644,7 +3130,7 @@ func (a *app) browserStopLoading(st *browserWindowState, tab *browserTab) {
 	}
 	st.mu.Lock()
 	tab.loading = false
-	tab.snifferReloading = false
+	clearBrowserProvisionalReloadLocked(tab)
 	tab.stopped = true
 	tab.stoppedURL = tab.url
 	tab.navGen++
@@ -2653,6 +3139,7 @@ func (a *app) browserStopLoading(st *browserWindowState, tab *browserTab) {
 	starting := tab.initTimer != nil
 	if starting {
 		tab.stopWebViewInitTimerLocked()
+		st.pruneBrowserFindViewLocked(tab.webView)
 		tab.webView = nil
 		// Stop on a page that had not started yet destroys its view, so its bridge goes too
 		// (BUG-117); stopping a live page keeps the view and the bridge guarding its preload.
@@ -2678,8 +3165,24 @@ func (a *app) browserToggleMute(st *browserWindowState, tab *browserTab) {
 		return
 	}
 	st.mu.Lock()
-	tab.muted = !tab.muted
-	muted := tab.muted
+	muted := !tab.muted
+	st.mu.Unlock()
+	a.browserSetTabMuted(st, tab, muted)
+}
+
+// browserSetTabMuted sets a tab's persistent mute state and applies it to its live page.
+func (a *app) browserSetTabMuted(st *browserWindowState, tab *browserTab, muted bool) {
+	if tab == nil {
+		return
+	}
+	st.mu.Lock()
+	tab.muted = muted
+	// Any explicit set supersedes the handoff's automatic mute: recording it
+	// keeps a later playback rollback from reverting the user's own choice,
+	// and clears the shared mute ownership the pending handoffs would undo.
+	tab.muteGen++
+	tab.handoffMuteOwned = false
+	tab.handoffMutePending = nil
 	wv := tab.webView
 	st.mu.Unlock()
 	browserSetViewMuted(wv, muted)
@@ -2770,6 +3273,13 @@ func (st *browserWindowState) nextBrowserFindLocked() uint64 {
 		st.findTimer.Stop()
 		st.findTimer = nil
 	}
+	// A search whose sequence this replaces is obsolete: abort its wait so a
+	// stalled page cannot keep evaluating behind the new query.
+	if st.findCancel != nil {
+		st.findCancel()
+		st.findCancel = nil
+	}
+	st.findWaitView = nil
 	st.findSeq++
 	return st.findSeq
 }
@@ -2783,11 +3293,24 @@ func (st *browserWindowState) closeBrowserFindLocked() {
 // browserCloseFind closes the bar and clears active highlights on the page.
 func (a *app) browserCloseFind(st *browserWindowState) {
 	st.mu.Lock()
+	// The window still believed this view carried search highlights when the
+	// user closed the bar. A view that was attached or restored with the bar
+	// already open has no recorded search epoch, and the zero-epoch rule would
+	// drop its cleanup as a no-op; record the search this close supersedes so
+	// Escape always clears the page it was shown on.
+	hadFindState := st.findSearched || st.findMatches != 0 || st.findActive != 0
 	st.closeBrowserFindLocked()
 	tab := st.activeTabLocked()
 	var wv *mygo.WebView
 	if tab != nil {
 		wv = tab.webView
+		if wv != nil && hadFindState && st.findViewEpoch[wv] == 0 {
+			if st.findViewEpoch == nil {
+				st.findViewEpoch = make(map[*mygo.WebView]uint64)
+			}
+			st.findViewSeq++
+			st.findViewEpoch[wv] = st.findViewSeq
+		}
 	}
 	st.mu.Unlock()
 	st.stopBrowserFind(wv)
@@ -2802,15 +3325,35 @@ func (a *app) browserCloseFind(st *browserWindowState) {
 // navigations) only adds its view to findStops, which that one waiter flushes. Without the flag a
 // user holding Esc or flipping tabs parks one goroutine per event on the mutex.
 func (st *browserWindowState) stopBrowserFind(wv *mygo.WebView) {
+	hooks := captureBrowserFindHooks()
 	if wv == nil {
-		browserStopFindInPage(nil)
+		if hooks.stop != nil {
+			hooks.stop(nil)
+		}
 		return
 	}
 	st.mu.Lock()
 	if st.findStops == nil {
-		st.findStops = make(map[*mygo.WebView]struct{})
+		st.findStops = make(map[*mygo.WebView]uint64)
 	}
-	st.findStops[wv] = struct{}{}
+	// A view the window retired (Home freed it, a replacement replaced it, the
+	// tab closed) has no page left to clean up, and queueing it would reinsert
+	// it into the bookkeeping after its prune.
+	if !st.viewMemberLocked(wv) {
+		st.mu.Unlock()
+		return
+	}
+	// The epoch records which search owned the view when the cleanup was
+	// requested. A runner drops the cleanup if a newer search has taken the
+	// view since: see runBrowserFindStop. A view no search ever evaluated on
+	// has no highlights to clear, so queueing it would only let a stalled
+	// renderer defer the view's first search: skip it entirely.
+	epoch := st.findViewEpoch[wv]
+	if epoch == 0 {
+		st.mu.Unlock()
+		return
+	}
+	st.findStops[wv] = epoch
 	spawn := !st.findStopQueued
 	st.findStopQueued = true
 	st.mu.Unlock()
@@ -2823,17 +3366,123 @@ func (st *browserWindowState) stopBrowserFind(wv *mygo.WebView) {
 		st.mu.Lock()
 		st.findStopQueued = false
 		st.mu.Unlock()
-		st.flushBrowserFindStops()
+		st.flushBrowserFindStopsWith(hooks)
 	}()
 }
 
-func (st *browserWindowState) flushBrowserFindStops() {
-	st.mu.Lock()
+// takeBrowserFindStopsLocked removes the queued highlight cleanups from the
+// window and returns them, keyed by view with the search epoch each was queued
+// under; st.mu must be held.
+func (st *browserWindowState) takeBrowserFindStopsLocked() map[*mygo.WebView]uint64 {
 	stops := st.findStops
 	st.findStops = nil
+	return stops
+}
+
+// runBrowserFindStop clears one view's find highlights unless a newer search
+// has taken that view since the cleanup was queued (the recorded epoch and the
+// view's current one then differ): an older cleanup must never wipe the newer
+// search's highlight or match state. A cleanup for a retired view, or one that
+// was queued before any search evaluated on it (epoch zero), has nothing to
+// clear and is dropped instead of re-registering the dead view. A cleanup that
+// already started keeps its completion registered, so the view's next search
+// waits for it and submits its own highlights only after the old ones were
+// cleared.
+func (st *browserWindowState) runBrowserFindStop(hooks browserFindHooks, wv *mygo.WebView, epoch uint64) {
+	if wv == nil || hooks.stop == nil {
+		return
+	}
+	st.mu.Lock()
+	if epoch == 0 || !st.viewMemberLocked(wv) || st.findViewEpoch[wv] != epoch {
+		st.mu.Unlock()
+		return
+	}
+	done := st.startBrowserFindViewStopLocked(hooks, wv)
 	st.mu.Unlock()
-	for wv := range stops {
-		browserStopFindInPage(wv)
+	if done == nil {
+		return
+	}
+	st.awaitBrowserFindCleanup(hooks, done)
+}
+
+// startBrowserFindViewStopLocked starts one highlight cleanup for wv, or
+// returns the one already running, and registers its completion on the view.
+// A search that is about to highlight the view can then wait for that exact
+// cleanup, bounded or deferred, instead of racing it. st.mu must be held.
+func (st *browserWindowState) startBrowserFindViewStopLocked(hooks browserFindHooks, wv *mygo.WebView) chan struct{} {
+	if wv == nil || hooks.stop == nil {
+		return nil
+	}
+	if done := st.findStopInFlight[wv]; done != nil {
+		return done
+	}
+	if st.findStopInFlight == nil {
+		st.findStopInFlight = make(map[*mygo.WebView]chan struct{})
+	}
+	done := make(chan struct{})
+	st.findStopInFlight[wv] = done
+	go func() {
+		hooks.stop(wv)
+		st.mu.Lock()
+		if st.findStopInFlight[wv] == done {
+			delete(st.findStopInFlight, wv)
+		}
+		st.mu.Unlock()
+		close(done)
+	}()
+	return done
+}
+
+// awaitBrowserFindCleanup waits for one view's highlight cleanup, bounded like
+// every find operation, and reports whether the cleanup actually completed. A
+// false result means the cleanup is still running (a stalled renderer): the
+// search must then defer until the cleanup completes, because a cleanup that
+// lands after the new highlights would erase them.
+func (st *browserWindowState) awaitBrowserFindCleanup(hooks browserFindHooks, done <-chan struct{}) bool {
+	if done == nil {
+		return true
+	}
+	timer := time.NewTimer(hooks.boundedTimeout())
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+// pruneBrowserFindViewLocked forgets a replaced or closed view's find
+// bookkeeping, so a long browsing session does not retain dead pages. A stale
+// cleanup recorded an epoch of at least 1 (only a search evaluation assigns
+// one), so dropping the entry makes every later runner treat it as stale.
+// A search still waiting on this view is cancelled here: the page it was
+// waiting for no longer exists, and an invalidated view must never leave a
+// worker parked on its cleanup. st.mu must be held.
+func (st *browserWindowState) pruneBrowserFindViewLocked(wv *mygo.WebView) {
+	if wv == nil {
+		return
+	}
+	delete(st.findStops, wv)
+	delete(st.findViewEpoch, wv)
+	delete(st.findStopInFlight, wv)
+	if st.findWaitView == wv && st.findCancel != nil {
+		st.findCancel()
+		st.findCancel = nil
+		st.findWaitView = nil
+	}
+}
+
+func (st *browserWindowState) flushBrowserFindStops() {
+	st.flushBrowserFindStopsWith(captureBrowserFindHooks())
+}
+
+func (st *browserWindowState) flushBrowserFindStopsWith(hooks browserFindHooks) {
+	st.mu.Lock()
+	stops := st.takeBrowserFindStopsLocked()
+	st.mu.Unlock()
+	for wv, epoch := range stops {
+		st.runBrowserFindStop(hooks, wv, epoch)
 	}
 }
 
@@ -2844,6 +3493,9 @@ func (a *app) browserRunFind(st *browserWindowState, opts mygo.FindOptions) {
 // browserScheduleFind coalesces typing bursts and serializes native searches.
 // The sequence guards the start and completion so only the latest query applies.
 func (a *app) browserScheduleFind(st *browserWindowState, opts mygo.FindOptions, delay time.Duration) {
+	// The debounce timer and the evaluation goroutine outlive this call; capture
+	// the replaceable find hooks now so they never read a package hook mid-work.
+	hooks := captureBrowserFindHooks()
 	st.mu.Lock()
 	tab := st.activeTabLocked()
 	if st.closed || tab == nil || !st.findOpen {
@@ -2869,6 +3521,12 @@ func (a *app) browserScheduleFind(st *browserWindowState, opts mygo.FindOptions,
 		if !currentLocked() {
 			return
 		}
+		if st.findSeq == seq {
+			// The evaluation that owned findCancel completed; a later view
+			// invalidation has nothing left to cancel for it.
+			st.findCancel = nil
+			st.findWaitView = nil
+		}
 		if err != nil {
 			res = mygo.FindResult{}
 		}
@@ -2878,8 +3536,100 @@ func (a *app) browserScheduleFind(st *browserWindowState, opts mygo.FindOptions,
 	}
 
 	evaluate := func() {
+		// A worker whose query was superseded while it waited for the debounce
+		// must not touch any view: the same sequence check runs again right
+		// before the search is submitted to it.
+		st.mu.Lock()
+		if !currentLocked() {
+			st.mu.Unlock()
+			return
+		}
+		st.mu.Unlock()
 		st.findEvalMu.Lock()
-		st.flushBrowserFindStops()
+		// Revalidate now that the evaluation slot is held: the view may have
+		// been retired (Home freed it, a replacement replaced it, the tab was
+		// closed) while this worker waited behind another evaluation. Such a
+		// worker must neither reinsert the dead view into the bookkeeping nor
+		// search a page that is gone.
+		st.mu.Lock()
+		if !currentLocked() {
+			st.mu.Unlock()
+			st.findEvalMu.Unlock()
+			return
+		}
+		// Take the queued highlight cleanups. This search's own view is cleared
+		// before its new highlights; other views' cleanups are independent of
+		// this search and run off its critical path, so they can never consume
+		// the search's deadline.
+		//
+		// Taking the view's epoch in the same critical section closes the race
+		// with a cleanup that has not started yet: runBrowserFindStop checks the
+		// epoch before it registers, so a cleanup the search supersedes can
+		// never begin after this point, while one that already registered is
+		// awaited below rather than landing on the new highlights.
+		pending := st.takeBrowserFindStopsLocked()
+		if st.findViewEpoch == nil {
+			st.findViewEpoch = make(map[*mygo.WebView]uint64)
+		}
+		st.findViewSeq++
+		st.findViewEpoch[wv] = st.findViewSeq
+		// A cleanup queued under epoch zero has nothing to clear: only a queue
+		// entry recorded by a real evaluation may start one on this search's
+		// critical path.
+		queuedEpoch, queued := pending[wv]
+		delete(pending, wv)
+		own := queued && queuedEpoch != 0
+		var stopDone chan struct{}
+		if own || st.findStopInFlight[wv] != nil {
+			// The search's own cleanup goes through the same per-view
+			// mechanism as any other: if it outlives the bounded wait, this
+			// search can defer on its completion instead of racing it.
+			stopDone = st.startBrowserFindViewStopLocked(hooks, wv)
+		}
+		st.mu.Unlock()
+		if len(pending) > 0 {
+			go func(stops map[*mygo.WebView]uint64) {
+				for other, epoch := range stops {
+					st.runBrowserFindStop(hooks, other, epoch)
+				}
+			}(pending)
+		}
+		if !st.awaitBrowserFindCleanup(hooks, stopDone) {
+			// The cleanup outlived the bound (a stalled renderer). Defer this
+			// search instead of highlighting under it: when the cleanup finally
+			// lands it would erase the new highlights. The wait runs without
+			// findEvalMu so other tabs keep searching, and the next query, a
+			// closed bar or a tab switch cancels it through findCancel.
+			st.findEvalMu.Unlock()
+			waitCtx, waitCancel := context.WithCancel(context.Background())
+			st.mu.Lock()
+			if !currentLocked() {
+				st.mu.Unlock()
+				waitCancel()
+				return
+			}
+			st.findCancel = waitCancel
+			st.findWaitView = wv
+			st.mu.Unlock()
+			select {
+			case <-stopDone:
+			case <-waitCtx.Done():
+				waitCancel()
+				return
+			}
+			waitCancel()
+			st.mu.Lock()
+			if st.findSeq == seq {
+				st.findCancel = nil
+				st.findWaitView = nil
+			}
+			current := currentLocked()
+			st.mu.Unlock()
+			if !current {
+				return
+			}
+			st.findEvalMu.Lock()
+		}
 		st.mu.Lock()
 		current := currentLocked()
 		st.mu.Unlock()
@@ -2887,7 +3637,26 @@ func (a *app) browserScheduleFind(st *browserWindowState, opts mygo.FindOptions,
 			st.findEvalMu.Unlock()
 			return
 		}
-		res, err := browserFindInPage(wv, query, opts)
+		// The search is bounded and cancellable: a stopped page (an unresponsive
+		// script, a hung renderer) must never hold the browser-wide find mutex
+		// and block Find in every other tab. A new query, closing the bar or a
+		// tab switch cancels this context through findCancel. The deadline uses
+		// the timeout captured when the search was scheduled, and starts only
+		// once the active view is prepared.
+		ctx, cancel := context.WithTimeout(context.Background(), hooks.boundedTimeout())
+		defer cancel()
+		st.mu.Lock()
+		current = currentLocked()
+		if current {
+			st.findCancel = cancel
+			st.findWaitView = wv
+		}
+		st.mu.Unlock()
+		if !current {
+			st.findEvalMu.Unlock()
+			return
+		}
+		res, err := hooks.evaluate(ctx, wv, query, opts)
 		st.findEvalMu.Unlock()
 		a.dispatchTo(winScopeBrowser, func() { apply(res, err) })
 	}
@@ -2898,7 +3667,7 @@ func (a *app) browserScheduleFind(st *browserWindowState, opts mygo.FindOptions,
 	}
 	st.mu.Unlock()
 	if wv == nil {
-		res, err := browserFindInPage(nil, query, opts)
+		res, err := hooks.legacy(nil, query, opts)
 		apply(res, err)
 		return
 	}
@@ -3167,7 +3936,10 @@ func (a *app) runBrowserBookmarkMutation(st *browserWindowState, failure, succes
 			}
 			switch {
 			case errors.Is(err, store.ErrBookmarkLimitReached):
-				st.setStatus(tr(err.Error()), true)
+				// The store error text is a dictionary key of its own; translate the
+				// key rather than the rendered message, which a localized build
+				// would otherwise pass through untranslated.
+				st.setStatus(tr("网页书签数量已达上限（100 个）"), true)
 			case err != nil:
 				st.setStatus(tr(failure)+err.Error(), true)
 			default:
@@ -3238,22 +4010,1164 @@ func browserStreamName(stream browser.SniffedStream, tr func(string) string) str
 	return tr("嗅探浏览器")
 }
 
-// browserPlayStream hands one sniffed stream to kankan's player with its page context.
-// It mutes the active browser tab so the webpage and kankan's player never play double audio.
-func (a *app) browserPlayStream(stream browser.SniffedStream) {
-	if v, ok := browserStates.Load(a); ok {
-		if st, ok := v.(*browserWindowState); ok {
-			if tab := st.activeTab(); tab != nil && tab.webView != nil && !tab.muted {
-				a.browserToggleMute(st, tab)
+// browserListSessionCookies returns the cookies a request to filter.URL would send from the app's
+// webview session, which the built-in browser's pages share. The real store only exists once the
+// app is running, so headless callers get none; tests replace the hook to supply cookies.
+var browserListSessionCookies = func(filter mygo.CookieFilter) ([]mygo.Cookie, error) {
+	if !mygo.App.IsReady() {
+		return nil, nil
+	}
+	return mygo.Cookies.List(filter)
+}
+
+// browserPlaybackCookie is one browser-session cookie copied for an ephemeral
+// playback handoff. The scope attributes are kept so the player's cookie jar
+// sends it only to requests the browser itself would have sent it to, instead
+// of flattening every cookie into one header that follows every request.
+type browserPlaybackCookie struct {
+	Name     string
+	Value    string
+	Domain   string // lowercase canonical host both host-only and domain cookies are keyed by
+	Path     string
+	Expires  time.Time
+	Secure   bool
+	HttpOnly bool
+	// hostOnly is RFC 6265's host-only-flag, stored apart from Domain: a
+	// host-only cookie and a domain cookie with the same (name, domain, path)
+	// identity are the same cookie, and the later one replaces the earlier.
+	hostOnly bool
+}
+
+func (c browserPlaybackCookie) domainHost() string { return strings.TrimPrefix(c.Domain, ".") }
+
+func (c browserPlaybackCookie) normalizedPath() string {
+	if c.Path == "" {
+		return "/"
+	}
+	return c.Path
+}
+
+func (c browserPlaybackCookie) expired(now time.Time) bool {
+	return !c.Expires.IsZero() && !c.Expires.After(now)
+}
+
+// matches reports whether a request to u would carry the cookie: host-only vs
+// domain cookies, the Secure flag and the cookie path all apply, so a cookie
+// scoped to /video/ never reaches a /audio/ request or another host.
+func (c browserPlaybackCookie) matches(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	domain := c.domainHost()
+	if host == "" || domain == "" {
+		return false
+	}
+	if c.hostOnly {
+		if host != domain {
+			return false
+		}
+	} else if host != domain && !strings.HasSuffix(host, "."+domain) {
+		return false
+	}
+	if c.Secure && !strings.EqualFold(u.Scheme, "https") {
+		return false
+	}
+	// RFC 6265 §5.1.4 matches the cookie path against the request-uri path as
+	// sent, so the escaped path is compared: a percent-encoded separator inside
+	// a segment (a%2Fb) is data, not a directory boundary.
+	return browserCookiePathMatches(c.normalizedPath(), u.EscapedPath())
+}
+
+// browserCookiePathMatches implements RFC 6265's path-match rule.
+func browserCookiePathMatches(cookiePath, requestPath string) bool {
+	if cookiePath == "" {
+		cookiePath = "/"
+	}
+	if requestPath == "" {
+		requestPath = "/"
+	}
+	if cookiePath == requestPath {
+		return true
+	}
+	if !strings.HasPrefix(requestPath, cookiePath) {
+		return false
+	}
+	if strings.HasSuffix(cookiePath, "/") {
+		return true
+	}
+	return len(requestPath) > len(cookiePath) && requestPath[len(cookiePath)] == '/'
+}
+
+// browserCookieDefaultPath is RFC 6265's default-path for a response URL.
+func browserCookieDefaultPath(requestPath string) string {
+	if requestPath == "" || requestPath[0] != '/' {
+		return "/"
+	}
+	if idx := strings.LastIndexByte(requestPath, '/'); idx > 0 {
+		return requestPath[:idx]
+	}
+	return "/"
+}
+
+// browserPlaybackCookieJar is the ephemeral, in-memory cookie jar of one
+// browser→player handoff. It implements http.CookieJar, so net/http applies
+// each cookie by request URL (including redirects) and stores the playback's
+// own Set-Cookie answers here rather than in the browser session. Nothing in
+// it is ever written into a model.Channel, the playback history or a backup.
+type browserPlaybackCookieJar struct {
+	mu      sync.Mutex
+	cookies []browserPlaybackCookie
+}
+
+func newBrowserPlaybackCookieJar(session []mygo.Cookie) *browserPlaybackCookieJar {
+	jar := &browserPlaybackCookieJar{}
+	now := time.Now()
+	cookies := make([]browserPlaybackCookie, 0, len(session))
+	for _, c := range session {
+		cookie, ok := browserPlaybackCookieOf(c)
+		if !ok || cookie.expired(now) {
+			continue
+		}
+		cookies = append(cookies, cookie)
+		if len(cookies) >= browserPlaybackCookieLimit {
+			break
+		}
+	}
+	jar.cookies = cookies
+	return jar
+}
+
+func (j *browserPlaybackCookieJar) isEmpty() bool {
+	if j == nil {
+		return true
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return len(j.cookies) == 0
+}
+
+// Cookies returns the cookies a request to u carries, longest path first, as
+// RFC 6265 requires.
+func (j *browserPlaybackCookieJar) Cookies(u *url.URL) []*http.Cookie {
+	if j == nil || u == nil {
+		return nil
+	}
+	now := time.Now()
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	if len(j.cookies) == 0 {
+		return nil
+	}
+	out := make([]*http.Cookie, 0, len(j.cookies))
+	for _, c := range j.cookies {
+		if c.expired(now) || !c.matches(u) || !browserCookieHeaderPairSafe(c.Name, c.Value) {
+			continue
+		}
+		out = append(out, &http.Cookie{
+			Name:     c.Name,
+			Value:    c.Value,
+			Path:     c.normalizedPath(),
+			Domain:   c.domainHost(),
+			Secure:   c.Secure,
+			HttpOnly: c.HttpOnly,
+		})
+	}
+	slices.SortStableFunc(out, func(a, b *http.Cookie) int { return len(b.Path) - len(a.Path) })
+	return out
+}
+
+// SetCookies records the playback's own Set-Cookie answers, scoped to the
+// response URL like the browser would scope them. Cookies are keyed by
+// (name, canonical domain, path), so a host-only cookie and a Domain cookie
+// that name the same host replace each other and either one deletes the other
+// (RFC 6265 §5.3 step 11).
+func (j *browserPlaybackCookieJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
+	if j == nil || u == nil {
+		return
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return
+	}
+	now := time.Now()
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	// Expired entries no longer count toward the cap: otherwise a playback that
+	// once held 512 short-lived cookies could never store a fresh one.
+	j.pruneExpiredLocked(now)
+	for _, c := range cookies {
+		if c == nil || c.Name == "" || !browserCookieHeaderPairSafe(c.Name, c.Value) {
+			continue
+		}
+		domain := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(c.Domain), "."))
+		hostOnly := true
+		if domain != "" {
+			// RFC 6265 §5.1.3: domain-matching suffix rules apply only to host
+			// names (never IP literals).
+			if net.ParseIP(host) != nil {
+				if host != domain {
+					continue
+				}
+				// An IP literal's "domain" only ever matches itself, so it is
+				// stored as host-only rather than as a suffix a DNS name could
+				// end with.
+				domain = host
+			} else if host != domain {
+				if !strings.HasSuffix(host, "."+domain) {
+					continue
+				}
+				// RFC 6265 §5.3 step 5: a public suffix (co.uk, com.cn,
+				// github.io, ...) is not a domain a response may set for
+				// another host, while a request may still set a host-only
+				// cookie for itself.
+				if suffix, _ := publicsuffix.PublicSuffix(domain); suffix == domain {
+					continue
+				}
+				hostOnly = false
+			} else {
+				// A Domain attribute equal to the request host is a domain
+				// cookie, unless the host is itself a public suffix (localhost):
+				// then step 5 turns the attribute into the empty one, which is
+				// host-only.
+				suffix, _ := publicsuffix.PublicSuffix(domain)
+				hostOnly = suffix == domain
+			}
+		} else {
+			domain = host
+		}
+		path := c.Path
+		if path == "" || path[0] != '/' {
+			// RFC 6265 §5.1.4 computes the default-path from the request-uri
+			// path as sent, so an escaped separator stays inside its segment.
+			path = browserCookieDefaultPath(u.EscapedPath())
+		}
+		stored := browserPlaybackCookie{
+			Name: c.Name, Value: c.Value, Domain: domain, Path: path,
+			Secure: c.Secure, HttpOnly: c.HttpOnly, hostOnly: hostOnly,
+		}
+		if c.MaxAge < 0 || (c.MaxAge == 0 && !c.Expires.IsZero() && !c.Expires.After(now)) {
+			j.deleteLocked(stored)
+			continue
+		}
+		if c.MaxAge > 0 {
+			seconds := int64(c.MaxAge)
+			if seconds > browserPlaybackMaxAgeSeconds {
+				seconds = browserPlaybackMaxAgeSeconds
+			}
+			stored.Expires = now.Add(time.Duration(seconds) * time.Second)
+		} else {
+			stored.Expires = c.Expires
+		}
+		j.deleteLocked(stored)
+		if len(j.cookies) >= browserPlaybackCookieLimit {
+			continue
+		}
+		j.cookies = append(j.cookies, stored)
+	}
+}
+
+// pruneExpiredLocked drops every cookie whose expiry has passed. j.mu must be
+// held.
+func (j *browserPlaybackCookieJar) pruneExpiredLocked(now time.Time) {
+	j.cookies = slices.DeleteFunc(j.cookies, func(c browserPlaybackCookie) bool {
+		return c.expired(now)
+	})
+}
+
+// deleteLocked removes the cookie with the target's (name, canonical domain,
+// path) identity, whichever kind of cookie stored it.
+func (j *browserPlaybackCookieJar) deleteLocked(target browserPlaybackCookie) {
+	domain := strings.TrimPrefix(target.Domain, ".")
+	j.cookies = slices.DeleteFunc(j.cookies, func(c browserPlaybackCookie) bool {
+		return c.Name == target.Name && strings.EqualFold(strings.TrimPrefix(c.Domain, "."), domain) &&
+			c.normalizedPath() == target.normalizedPath()
+	})
+}
+
+// names returns the cookie names the jar owns, lowercased. A request header
+// pair with one of these names came from the handoff (or a previous redirect
+// hop), so it must be re-scoped for the request's own URL instead of being
+// replayed.
+func (j *browserPlaybackCookieJar) names() map[string]struct{} {
+	if j == nil {
+		return nil
+	}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	names := make(map[string]struct{}, len(j.cookies))
+	for _, c := range j.cookies {
+		names[strings.ToLower(c.Name)] = struct{}{}
+	}
+	return names
+}
+
+// browserHandoffCookieTransport attaches a browser handoff's cookies to every
+// request the playback makes. The player's relay may replace the HTTP client's
+// cookie jar with its own while proxying, so the cookies travel with the
+// transport: each hop (playlist, segment, redirect, fusion audio companion) is
+// matched against its own URL, and a cookie scoped to /video/ can never reach
+// an /audio/ request or another host.
+type browserHandoffCookieTransport struct {
+	base http.RoundTripper
+	jar  *browserPlaybackCookieJar
+}
+
+func (t *browserHandoffCookieTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req == nil {
+		return nil, errors.New("浏览器Cookie中继收到空请求")
+	}
+	clone := req.Clone(req.Context())
+	applyBrowserHandoffCookieHeader(clone, t.jar)
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	resp, err := base.RoundTrip(clone)
+	if err == nil && resp != nil && t.jar != nil && clone.URL != nil {
+		// The playback's own answers stay in the ephemeral jar, not in the
+		// browser session and never in a channel.
+		t.jar.SetCookies(clone.URL, resp.Cookies())
+	}
+	return resp, err
+}
+
+// CloseIdleConnections forwards the client's teardown to the wrapped
+// transport, so a pooled playback client still releases its keep-alive pool.
+func (t *browserHandoffCookieTransport) CloseIdleConnections() {
+	if closer, ok := t.base.(interface{ CloseIdleConnections() }); ok {
+		closer.CloseIdleConnections()
+	}
+}
+
+// applyBrowserHandoffCookieHeader rewrites req's Cookie header from jar: the
+// cookies the request's URL matches are added, and any handoff-owned pair it
+// inherited from a redirect hop is dropped first, so a cookie cannot follow a
+// hop to a path or host it was never scoped to. Pairs from the channel's own
+// configured headers survive unless the handoff owns that name.
+func applyBrowserHandoffCookieHeader(req *http.Request, jar *browserPlaybackCookieJar) {
+	if req == nil || jar == nil {
+		return
+	}
+	managed := jar.names()
+	var pairs []string
+	if managed != nil {
+		for _, line := range req.Header.Values("Cookie") {
+			for _, pair := range strings.Split(line, ";") {
+				pair = strings.TrimSpace(pair)
+				if pair == "" {
+					continue
+				}
+				name, _, _ := strings.Cut(pair, "=")
+				if _, owned := managed[strings.ToLower(strings.TrimSpace(name))]; owned {
+					continue
+				}
+				pairs = append(pairs, pair)
 			}
 		}
 	}
+	for _, c := range jar.Cookies(req.URL) {
+		pairs = append(pairs, c.Name+"="+c.Value)
+	}
+	req.Header.Del("Cookie")
+	if len(pairs) > 0 {
+		req.Header.Set("Cookie", strings.Join(pairs, "; "))
+	}
+}
+
+// browserHandoffCookieTransportForClient returns client with the handoff's
+// cookie transport when jar belongs to the playback of ch. The client itself is
+// shared (a pooled proxy client), so it is copied, never mutated.
+//
+// The relay normally guards a public origin's direct dials before proxying, but
+// it cannot see through this cookie layer when it rebuilds the transport stack.
+// Installing that guard underneath the cookie layer for a public origin keeps
+// the post-DNS restriction exactly where it was; a LAN/loopback origin is left
+// unguarded just as the relay leaves it.
+func (a *app) browserHandoffCookieTransportForClient(client *http.Client, ch model.Channel) *http.Client {
+	jar := a.browserHandoffCookieJarFor(ch)
+	if jar == nil || client == nil {
+		return client
+	}
+	if host := browserHandoffOriginHost(ch); host != "" && !source.IsRestrictedMediaHost(host) {
+		client = source.WithRestrictedDialGuard(client)
+	}
+	cp := *client
+	cp.Transport = &browserHandoffCookieTransport{base: cp.Transport, jar: jar}
+	return &cp
+}
+
+// browserHandoffOriginHost is the origin the playback session opens upstream:
+// the fusion video leg when present (the session's main URL), the stream URL
+// otherwise.
+func browserHandoffOriginHost(ch model.Channel) string {
+	raw := strings.TrimSpace(ch[model.KeyFusionVideo])
+	if raw == "" {
+		raw = strings.TrimSpace(ch[model.KeyURL])
+	}
+	u, err := url.Parse(raw)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return ""
+	}
+	return u.Hostname()
+}
+
+// browserPlaybackCookieOf converts a session cookie to the handoff form,
+// rejecting anything that could not be sent safely as a request cookie.
+// MyGo marks a domain cookie with a leading dot, so the flag is kept apart from
+// the canonical domain the cookie is keyed by.
+func browserPlaybackCookieOf(c mygo.Cookie) (browserPlaybackCookie, bool) {
+	if !browserCookieHeaderPairSafe(c.Name, c.Value) {
+		return browserPlaybackCookie{}, false
+	}
+	domain := strings.ToLower(strings.TrimSpace(c.Domain))
+	if domain == "" {
+		return browserPlaybackCookie{}, false
+	}
+	hostOnly := !strings.HasPrefix(domain, ".")
+	domain = strings.TrimPrefix(domain, ".")
+	if domain == "" {
+		return browserPlaybackCookie{}, false
+	}
+	path := strings.TrimSpace(c.Path)
+	if path == "" {
+		path = "/"
+	} else if path[0] != '/' {
+		return browserPlaybackCookie{}, false
+	}
+	return browserPlaybackCookie{
+		Name:     c.Name,
+		Value:    c.Value,
+		Domain:   domain,
+		Path:     path,
+		Expires:  c.Expires,
+		Secure:   c.Secure,
+		HttpOnly: c.HTTPOnly,
+		hostOnly: hostOnly,
+	}, true
+}
+
+// browserCookieHeaderPairSafe rejects a cookie name or value that would corrupt the header line.
+func browserCookieHeaderPairSafe(name, value string) bool {
+	if name == "" || strings.ContainsAny(name, "=;, \t\r\n") {
+		return false
+	}
+	for _, r := range value {
+		if r < 0x20 || r == 0x7f || r == ';' {
+			return false
+		}
+	}
+	return true
+}
+
+// browserHandoffCookieURLs lists the playback URLs whose session cookies can
+// travel with a handoff: the stream itself and a fusion companion. Each URL is
+// read separately, so the union keeps every cookie's own path and host scope.
+func browserHandoffCookieURLs(ch model.Channel) []string {
+	var out []string
+	seen := make(map[string]struct{}, 3)
+	for _, raw := range []string{ch[model.KeyURL], ch[model.KeyFusionVideo], ch[model.KeyFusionAudio]} {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		u, err := url.Parse(raw)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+			continue
+		}
+		key := u.String()
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		out = append(out, key)
+	}
+	return out
+}
+
+// browserPlaybackHandoffCookies reads the session's destination-scoped cookies
+// for a handoff. The lookup is synchronous on MyGo's cookie store; callers run
+// it off the UI thread.
+func browserPlaybackHandoffCookies(ch model.Channel) []mygo.Cookie {
+	urls := browserHandoffCookieURLs(ch)
+	if len(urls) == 0 {
+		return nil
+	}
+	var out []mygo.Cookie
+	seen := make(map[string]struct{})
+	for _, raw := range urls {
+		cookies, err := browserListSessionCookies(mygo.CookieFilter{URL: raw})
+		if err != nil {
+			continue
+		}
+		for _, c := range cookies {
+			if _, ok := browserPlaybackCookieOf(c); !ok {
+				continue
+			}
+			key := strings.ToLower(strings.TrimSpace(c.Domain)) + "\x00" + c.Path + "\x00" + c.Name + "\x00" + c.Value
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, c)
+			if len(out) >= browserPlaybackCookieLimit {
+				return out
+			}
+		}
+	}
+	return out
+}
+
+// browserHandoffChannelKey identifies the playback a handoff jar belongs to.
+func browserHandoffChannelKey(ch model.Channel) string {
+	return strings.TrimSpace(ch[model.KeyURL]) + "\x00" + strings.TrimSpace(ch[model.KeyFusionAudio])
+}
+
+// setBrowserHandoffCookies stores the ephemeral cookie jar of the playback
+// launched from the built-in browser. It lives only in memory: it is never
+// written into the channel, the playback history or a backup. Registration
+// binds the jar to the exact channel identity that captured it, so an open of a
+// distinct channel sharing the stream URL can never claim it.
+func (a *app) setBrowserHandoffCookies(ch model.Channel, jar *browserPlaybackCookieJar) {
+	a.registerBrowserHandoffCookies(ch, jar)
+}
+
+func (a *app) clearBrowserHandoffCookies() {
+	ex := a.playerExtra()
+	ex.browserCookies, ex.browserCookieKey = nil, ""
+}
+
+// retainBrowserHandoffCookies keeps the ephemeral jar only for the channel it
+// was captured for; switching channels drops it.
+func (a *app) retainBrowserHandoffCookies(ch model.Channel) {
+	ex := a.playerExtra()
+	if ex.browserCookies == nil {
+		return
+	}
+	if ex.browserCookieKey != browserHandoffChannelKey(ch) {
+		ex.browserCookies, ex.browserCookieKey = nil, ""
+	}
+}
+
+// browserHandoffCookieJarFor returns the ephemeral jar when it belongs to ch.
+func (a *app) browserHandoffCookieJarFor(ch model.Channel) *browserPlaybackCookieJar {
+	ex := a.playerExtra()
+	if ex.browserCookies == nil || ex.browserCookieKey == "" {
+		return nil
+	}
+	if ex.browserCookieKey != browserHandoffChannelKey(ch) {
+		return nil
+	}
+	return ex.browserCookies
+}
+
+// browserBuiltinHandoffFailed reports whether a browser→player handoff reached the built-in
+// player and failed before returning. openPlayerChannelBuiltin always bumps loadReqID while it
+// replaces the session, so an unchanged ID means the handoff never got there: an external launch
+// (IINA) is asynchronous and cannot be confirmed at this point. A reached attempt clears loadErr
+// before loading, so an error left behind belongs to this handoff.
+func (a *app) browserBuiltinHandoffFailed(loadReqID uint64) bool {
+	return a.player.loadReqID != loadReqID && strings.TrimSpace(a.player.loadErr) != ""
+}
+
+// browserPlaybackTicket identifies one Play action of the built-in browser.
+// The cookie lookup that precedes a handoff may pump UI events, so the ticket
+// records the launch sequence, the app's playback intent and the source page's
+// state; the handoff opens only while all of them are still current. The view
+// and document generations pin the exact page the user clicked Play on: a
+// commit that replaces the document (a native Back to about:blank included)
+// grows navGen without touching stopGen, so both have to be checked.
+type browserPlaybackTicket struct {
+	seq       uint64
+	intentGen uint64
+	tab       *browserTab
+	view      *mygo.WebView
+	viewGen   uint64
+	navGen    uint64
+	stopGen   uint64
+	hadView   bool
+	// muteToken ties this handoff to the tab's automatic mute while its
+	// playback outcome is still unknown. Overlapping handoffs share the mute,
+	// and a failed one is rolled back only once the last pending token failed
+	// and no manual toggle (muteGen) superseded it.
+	muteToken uint64
+}
+
+// ticketCurrentLocked reports whether a Play ticket's source page is still the
+// tab's current document: the same active tab and Play sequence, view
+// generation, navigation generation and stop epoch. st.mu must be held.
+func (st *browserWindowState) ticketCurrentLocked(ticket browserPlaybackTicket) bool {
+	tab := ticket.tab
+	if tab == nil || st.closed || st.browserPlaySeq != ticket.seq || st.activeTabLocked() != tab {
+		return false
+	}
+	if tab.navGen != ticket.navGen || tab.stopGen != ticket.stopGen {
+		return false
+	}
+	if ticket.hadView {
+		return st.viewCurrentLocked(tab, ticket.view, ticket.viewGen)
+	}
+	return tab.webView == nil && tab.viewGen == ticket.viewGen
+}
+
+// browserHandoffBuiltinSelected mirrors the routing in
+// openPlayerChannelWithProvenance: a sniffed channel opens in an external
+// player only when IINA is selected, the channel is not fusion, it carries no
+// headers an external player cannot receive, the routing gate's proxy policy
+// does not keep it on the built-in player, and a dispatcher can offload the
+// launch. Every other route lands in the built-in player, where the ephemeral
+// session cookies can actually be used.
+func (a *app) browserHandoffBuiltinSelected(ch model.Channel) bool {
+	if a.settings.defaultPlayer != "IINA" {
+		return true
+	}
+	if isSplitFusionChannel(ch) {
+		return true
+	}
+	if strings.TrimSpace(ch[model.KeyForceBuiltinPlayer]) == "1" {
+		return true
+	}
+	if !a.hasDispatcher() {
+		return true
+	}
+	if strings.TrimSpace(ch.URL()) == "" {
+		return true
+	}
+	if a.externalLaunchHeaderError(nil, ch) != nil {
+		return true
+	}
+	// A channel the proxy policy blocks from an external launch (a valid
+	// channel/config/global proxy, or one that fails closed) is routed to the
+	// built-in player, so the handoff must stay there and keep its cookies.
+	return a.canLaunchExternalWithProxy(nil, ch) != nil
+}
+
+// browserPlayStream hands one sniffed stream to kankan's player with its page context.
+// The source tab's session cookies travel only as ephemeral playback state; they are never
+// written into the channel that the playback history and the backup export persist.
+//
+// It mutes the active browser tab so the webpage and kankan's player never play double audio.
+// The page only has to stay muted while something else plays: when the built-in player takes the
+// channel and fails synchronously, the tab's previous audio state is restored. An external
+// launch is asynchronous and cannot be confirmed here, so its mute stays: an extra mute is
+// silent, while unmuting too early would double the audio. The mute happens only after the
+// handoff is validated, so a Play action superseded during its cookie lookup changes nothing.
+func (a *app) browserPlayStream(stream browser.SniffedStream) {
+	var st *browserWindowState
+	if v, ok := browserStates.Load(a); ok {
+		st, _ = v.(*browserWindowState)
+	}
+	ticket := browserPlaybackTicket{intentGen: a.playbackIntentGen.Load()}
+	if st != nil {
+		st.mu.Lock()
+		st.browserPlaySeq++
+		ticket.seq = st.browserPlaySeq
+		if tab := st.activeTabLocked(); tab != nil {
+			ticket.tab = tab
+			ticket.view = tab.webView
+			ticket.viewGen, ticket.navGen, ticket.stopGen = tab.viewGen, tab.navGen, tab.stopGen
+			ticket.hadView = tab.webView != nil
+		}
+		st.mu.Unlock()
+	}
 	ch := a.browserChannelFromStream(stream)
+	// A page's Referer/UA already force the built-in player, because an external
+	// player cannot carry custom headers. Cookie attachment follows the routing
+	// that will actually run, so a headerless stream the built-in player takes
+	// still receives the page's session cookies.
 	if ch[model.KeyHTTPHeader] != "" || ch[model.KeyHTTPReferrer] != "" || ch[model.KeyHTTPUserAgent] != "" ||
 		ch[model.KeyFusionAudio] != "" || ch[model.KeyFusionVideo] != "" {
 		ch[model.KeyForceBuiltinPlayer] = "1"
 	}
-	a.openChannelInPlayerFromConfig("", ch, []model.Channel{ch}, 0)
+	if !a.browserHandoffBuiltinSelected(ch) {
+		// An external launch takes only the URL, so the session cookies are read
+		// only if the launch fails and the router falls back to the built-in
+		// player: that fallback still needs the page's authenticated session.
+		a.finishBrowserPlaybackHandoff(st, ticket, ch, nil, true)
+		return
+	}
+	if len(browserHandoffCookieURLs(ch)) == 0 {
+		a.finishBrowserPlaybackHandoff(st, ticket, ch, nil, false)
+		return
+	}
+	lookup := func() []mygo.Cookie { return browserPlaybackHandoffCookies(ch) }
+	if a.hasDispatcher() {
+		// The cookie store is read off the UI thread: MyGo's cookie lookup may
+		// pump UI events, and a re-entrant Play action must not let an older
+		// handoff replace the newer one.
+		go func() {
+			cookies := lookup()
+			a.dispatchTo(winScopeBrowser, func() {
+				a.finishBrowserPlaybackHandoff(st, ticket, ch, cookies, false)
+			})
+		}()
+		return
+	}
+	a.finishBrowserPlaybackHandoff(st, ticket, ch, lookup(), false)
+}
+
+// finishBrowserPlaybackHandoff validates one Play action after its cookie
+// lookup and then mutes the source tab and opens the channel. A newer Play
+// action, a new launch intent, or a source page that navigated, reloaded,
+// committed another document (a native Back to about:blank included) or lost
+// the active tab makes the handoff stale: it must neither mute the tab nor
+// open playback.
+//
+// external tells that routing picked the external player. Its session cookies
+// are then looked up only if the launch fails and the built-in fallback takes
+// the channel, and a routing rejection unmutes the tab again.
+func (a *app) finishBrowserPlaybackHandoff(st *browserWindowState, ticket browserPlaybackTicket, ch model.Channel, cookies []mygo.Cookie, external bool) {
+	if a.playbackIntentGen.Load() != ticket.intentGen {
+		return
+	}
+	live := false
+	if ticket.tab != nil && st != nil {
+		st.mu.Lock()
+		current := st.ticketCurrentLocked(ticket)
+		if current {
+			live = ticket.tab.webView != nil
+		}
+		var muteView *mygo.WebView
+		if current && live {
+			if !ticket.tab.muted {
+				// The mute belongs to the exact view the ticket validated,
+				// applied under the same lock: a replaced view must never be
+				// muted in its place. The mute generation is recorded so a
+				// rollback only reverts this automatic mute, not a manual
+				// toggle that follows it.
+				ticket.tab.muted = true
+				ticket.tab.handoffMuteOwned = true
+				ticket.tab.handoffMuteGen = ticket.tab.muteGen
+				muteView = ticket.view
+			}
+			// The handoff's playback takes over the page's audio, so it relies
+			// on the tab's automatic mute until its outcome is known. Registering
+			// a token lets overlapping handoffs share the mute: it is rolled
+			// back only after the last pending one failed before anything
+			// played, and a manual toggle (which clears the ownership) wins.
+			if ticket.tab.muted && ticket.tab.handoffMuteOwned &&
+				ticket.tab.handoffMuteGen == ticket.tab.muteGen {
+				st.handoffMuteSeq++
+				ticket.muteToken = st.handoffMuteSeq
+				if ticket.tab.handoffMutePending == nil {
+					ticket.tab.handoffMutePending = make(map[uint64]struct{})
+				}
+				ticket.tab.handoffMutePending[ticket.muteToken] = struct{}{}
+			}
+		}
+		st.mu.Unlock()
+		if !current {
+			return
+		}
+		if muteView != nil {
+			browserSetViewMuted(muteView, true)
+		}
+	}
+	a.clearBrowserHandoffCookies()
+	if !external {
+		if jar := newBrowserPlaybackCookieJar(cookies); !jar.isEmpty() {
+			a.setBrowserHandoffCookies(ch, jar)
+		}
+	}
+	loadReqID := a.player.loadReqID
+	var attempt *browserHandoffLaunchAttempt
+	var accepted bool
+	if external && ticket.tab != nil && st != nil {
+		// The external launcher runs after the primary handoff was validated.
+		// If it fails, the router falls back to the built-in player, which has
+		// to receive the page's session cookies. A synchronous launch installs
+		// them right here; an offloaded one hands them to the router's single
+		// fallback callback, which validates every guard before it opens.
+		attempt = &browserHandoffLaunchAttempt{}
+		offloads := a.externalLaunchOffloads(player.ExternalIINA)
+		restore := a.instrumentBrowserHandoffLauncher(func(base func(player.ExternalPlayerKind, string) error, kind player.ExternalPlayerKind, target string) error {
+			attempt.begin()
+			err := base(kind, target)
+			attempt.end(err)
+			if err != nil {
+				if offloads {
+					// The cookie store is read where the launcher runs, off the
+					// UI thread; the fallback callback consumes this snapshot.
+					attempt.prepareFallback(newBrowserPlaybackCookieJar(browserPlaybackHandoffCookies(ch)), err)
+				} else {
+					a.attachBrowserHandoffCookiesAfterLaunchFailure(st, ticket, ch, loadReqID)
+				}
+			} else {
+				// The external player took the channel: the mute stays, and the
+				// automatic ownership is settled so no later failure can undo it.
+				a.resolveBrowserHandoffMute(st, ticket, false)
+			}
+			return err
+		})
+		var restoreFallback func()
+		if offloads {
+			restoreFallback = a.installBrowserHandoffRouterFallback(st, ticket, ch, attempt)
+		}
+		accepted = a.openChannelInPlayerFromConfig("", ch, []model.Channel{ch}, 0)
+		if restoreFallback != nil {
+			restoreFallback()
+		}
+		restore()
+	} else {
+		accepted = a.openChannelInPlayerFromConfig("", ch, []model.Channel{ch}, 0)
+	}
+	if ticket.muteToken == 0 {
+		return
+	}
+	if !accepted {
+		// The router rejected the Play before either player opened: the mute
+		// was applied for a playback that does not exist. This is the only
+		// resolution a synchronous rejection gets, offloaded or not.
+		a.resolveBrowserHandoffMute(st, ticket, true)
+		return
+	}
+	if external {
+		if a.externalLaunchOffloads(player.ExternalIINA) {
+			// The offloaded launcher, or the router's single fallback callback
+			// it hands the failure to, owns this token and validates the
+			// ticket, intent, routing sequence, load and store epoch first.
+			// Only a router that took the built-in player instead of spawning
+			// the launch (a policy fallthrough the mirror did not predict) has
+			// a synchronous load this token must settle from.
+			if !attempt.attempted() && a.player.loadReqID != loadReqID {
+				a.settleBrowserHandoffMuteAfterOpen(st, ticket, loadReqID)
+			}
+			return
+		}
+		if attempt != nil && attempt.attempted() && attempt.launchErr() == nil {
+			// The synchronous external launch took the channel; its wrapper
+			// already resolved the token as a success.
+			return
+		}
+		// The launch failed synchronously and routing fell through to the
+		// built-in player: settle from the load that call started.
+		a.settleBrowserHandoffMuteAfterOpen(st, ticket, loadReqID)
+		return
+	}
+	a.settleBrowserHandoffMuteAfterOpen(st, ticket, loadReqID)
+}
+
+// resolveBrowserHandoffMute finalizes one handoff's interest in the tab's
+// automatic mute once its playback outcome is known. Every handoff that muted
+// the tab, or joined a mute another handoff applied, holds a token; the mute is
+// rolled back only when the last pending token failed, the automatic mute
+// still belongs to the handoffs (no manual toggle moved muteGen), and the
+// ticket's view still shows the tab. A successful playback keeps the mute and
+// turns it into plain tab state that a later failure must not undo.
+//
+// Only a token that is still pending may change the tab's mute bookkeeping: a
+// token a manual toggle removed belongs to a mute that no longer exists, and
+// its late outcome must never clear a newer handoff's ownership.
+func (a *app) resolveBrowserHandoffMute(st *browserWindowState, ticket browserPlaybackTicket, failed bool) {
+	if st == nil || ticket.muteToken == 0 || ticket.tab == nil {
+		return
+	}
+	st.mu.Lock()
+	tab := ticket.tab
+	if _, ok := tab.handoffMutePending[ticket.muteToken]; !ok {
+		st.mu.Unlock()
+		return
+	}
+	delete(tab.handoffMutePending, ticket.muteToken)
+	var wv *mygo.WebView
+	if !failed {
+		tab.handoffMuteOwned = false
+	} else if len(tab.handoffMutePending) == 0 && tab.handoffMuteOwned &&
+		tab.handoffMuteGen == tab.muteGen && tab.muted &&
+		st.viewCurrentLocked(tab, ticket.view, ticket.viewGen) {
+		tab.muted = false
+		tab.handoffMuteOwned = false
+		wv = ticket.view
+	}
+	st.mu.Unlock()
+	if wv != nil {
+		browserSetViewMuted(wv, false)
+	}
+}
+
+// browserHandoffLaunchAttempt records whether the external launch of a
+// browser handoff started, how it ended, and (for an offloaded launch) the
+// cookie jar its built-in fallback must receive. The launcher may run on an
+// offloaded goroutine, so the fields are read and written under mu.
+type browserHandoffLaunchAttempt struct {
+	mu       sync.Mutex
+	started  bool
+	err      error
+	jar      *browserPlaybackCookieJar
+	prepared bool
+}
+
+func (p *browserHandoffLaunchAttempt) begin() {
+	p.mu.Lock()
+	p.started = true
+	p.mu.Unlock()
+}
+
+func (p *browserHandoffLaunchAttempt) end(err error) {
+	p.mu.Lock()
+	p.err = err
+	p.mu.Unlock()
+}
+
+func (p *browserHandoffLaunchAttempt) attempted() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.started
+}
+
+func (p *browserHandoffLaunchAttempt) launchErr() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.err
+}
+
+// prepareFallback stores the failed launch's built-in fallback snapshot: the
+// page's session cookies, read where the launcher ran (off the UI thread), and
+// the launch error the fallback reports.
+func (p *browserHandoffLaunchAttempt) prepareFallback(jar *browserPlaybackCookieJar, err error) {
+	p.mu.Lock()
+	p.jar, p.err, p.prepared = jar, err, true
+	p.mu.Unlock()
+}
+
+func (p *browserHandoffLaunchAttempt) fallback() (jar *browserPlaybackCookieJar, err error, prepared bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.jar, p.err, p.prepared
+}
+
+// browserHandoffRouterFallback owns the built-in fallback of one offloaded
+// external launch. The router calls it on the UI thread with its launch outcome
+// and its own validation values instead of opening the fallback itself, so
+// exactly one callback validates the browser ticket, playback intent, router
+// sequence, load and store epoch before claiming cookies or opening playback.
+type browserHandoffRouterFallback func(launchErr error, routerSeq, spawnLoadReqID, storeEpoch uint64)
+
+// instrumentBrowserHandoffLauncher replaces whichever external launcher the
+// routing call will use with the wrapper and returns a function restoring it.
+// The routing call reads the launcher synchronously on the UI thread (an
+// offloaded launch captures the function it returns), so the replacement never
+// outlives the call.
+func (a *app) instrumentBrowserHandoffLauncher(wrap func(base func(player.ExternalPlayerKind, string) error, kind player.ExternalPlayerKind, target string) error) func() {
+	if base := a.testLaunchExternalPlayer; base != nil {
+		a.testLaunchExternalPlayer = func(kind player.ExternalPlayerKind, target string) error {
+			return wrap(base, kind, target)
+		}
+		return func() { a.testLaunchExternalPlayer = base }
+	}
+	ex := a.playerExtra()
+	prev := ex.testOffloadedExternalLaunch
+	base := prev
+	if base == nil {
+		base = player.LaunchExternalPlayer
+	}
+	ex.testOffloadedExternalLaunch = func(kind player.ExternalPlayerKind, target string) error {
+		return wrap(base, kind, target)
+	}
+	return func() { ex.testOffloadedExternalLaunch = prev }
+}
+
+// installBrowserHandoffRouterFallback makes this handoff the single owner of
+// the routing call's offloaded fallback, and returns a function restoring the
+// previous owner. The router reads the owner synchronously while it spawns the
+// launch, exactly like the launcher wrapper above.
+func (a *app) installBrowserHandoffRouterFallback(st *browserWindowState, ticket browserPlaybackTicket, ch model.Channel, attempt *browserHandoffLaunchAttempt) func() {
+	ex := a.playerExtra()
+	prev := ex.browserHandoffFallback
+	ex.browserHandoffFallback = func(launchErr error, routerSeq, spawnLoadReqID, storeEpoch uint64) {
+		a.finishBrowserHandoffRouterFallback(st, ticket, ch, attempt, launchErr, routerSeq, spawnLoadReqID, storeEpoch)
+	}
+	return func() { ex.browserHandoffFallback = prev }
+}
+
+// finishBrowserHandoffRouterFallback is the router's single fallback callback
+// for an offloaded browser handoff. It validates every guard together — the
+// store epoch, the router's launch sequence and load, the playback intent that
+// routing claimed and the browser ticket — before it claims the page's cookies
+// or opens the built-in player. A failed guard resolves the mute token instead.
+func (a *app) finishBrowserHandoffRouterFallback(st *browserWindowState, ticket browserPlaybackTicket, ch model.Channel, attempt *browserHandoffLaunchAttempt, launchErr error, routerSeq, spawnLoadReqID, storeEpoch uint64) {
+	ex := a.playerExtra()
+	jar, preparedErr, prepared := attempt.fallback()
+	valid := prepared &&
+		a.storeEpoch.Load() == storeEpoch &&
+		a.player.loadReqID == spawnLoadReqID &&
+		ex.externalHandoffSeq == routerSeq &&
+		a.playbackIntentGen.Load() == ticket.intentGen+1 &&
+		a.browserHandoffTicketCurrent(st, ticket)
+	if !valid {
+		a.resolveBrowserHandoffMute(st, ticket, true)
+		return
+	}
+	if launchErr == nil {
+		launchErr = preparedErr
+	}
+	if !jar.isEmpty() {
+		a.setBrowserHandoffCookies(ch, jar)
+	}
+	if launchErr != nil {
+		a.setNotice(i18n.T(a.settings.language, "唤起 IINA 失败，已回退内置播放器：")+launchErr.Error(), true)
+	}
+	a.openPlayerChannelBuiltin("", ch, []model.Channel{ch}, nil, 0, true, nil, false, playerStartPoint{})
+	a.settleBrowserHandoffMuteAfterOpen(st, ticket, spawnLoadReqID)
+}
+
+// browserHandoffTicketCurrent reports whether the ticket's source page still
+// shows the tab, under st.mu like every other ticket check.
+func (a *app) browserHandoffTicketCurrent(st *browserWindowState, ticket browserPlaybackTicket) bool {
+	if st == nil || ticket.tab == nil {
+		return false
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return st.ticketCurrentLocked(ticket)
+}
+
+// settleBrowserHandoffMuteAfterOpen finalizes a handoff token from the
+// built-in open that just ran. A router rejection (the load never moved) or a
+// synchronous terminal failure gives the page its audio back now; an accepted
+// load keeps the token pending until that exact load confirms startup (the mute
+// then becomes plain tab state) or fails terminally.
+func (a *app) settleBrowserHandoffMuteAfterOpen(st *browserWindowState, ticket browserPlaybackTicket, spawnLoadReqID uint64) {
+	if ticket.muteToken == 0 {
+		return
+	}
+	loadID := a.player.loadReqID
+	if loadID == spawnLoadReqID || strings.TrimSpace(a.player.loadErr) != "" {
+		a.resolveBrowserHandoffMute(st, ticket, true)
+		return
+	}
+	if a.browserHandoffLoadConfirmed(loadID) {
+		// The accepted load confirmed startup inside the open call itself,
+		// before this token was registered to wait for it.
+		a.resolveBrowserHandoffMute(st, ticket, false)
+		return
+	}
+	a.waitBrowserHandoffMuteForLoad(st, ticket, loadID)
+}
+
+// markBrowserHandoffLoadStarted records the player load that confirmed startup.
+func (a *app) markBrowserHandoffLoadStarted(loadReqID uint64) {
+	ex := a.playerExtra()
+	ex.browserHandoffMuteMu.Lock()
+	ex.browserHandoffLoadStarted = loadReqID
+	ex.browserHandoffMuteMu.Unlock()
+}
+
+// browserHandoffLoadConfirmed reports whether loadReqID already confirmed
+// startup.
+func (a *app) browserHandoffLoadConfirmed(loadReqID uint64) bool {
+	if loadReqID == 0 {
+		return false
+	}
+	ex := a.playerExtra()
+	ex.browserHandoffMuteMu.Lock()
+	defer ex.browserHandoffMuteMu.Unlock()
+	return ex.browserHandoffLoadStarted == loadReqID
+}
+
+// confirmBrowserHandoffLoadStarted reports a player load that confirmed
+// startup: handoff tokens waiting on it keep the tab's mute as plain state, and
+// a token registered right after a synchronous attach resolves as a success.
+func (a *app) confirmBrowserHandoffLoadStarted(reqID uint64) {
+	if reqID == 0 || reqID != a.player.loadReqID {
+		return
+	}
+	a.markBrowserHandoffLoadStarted(reqID)
+	a.resolveBrowserHandoffMuteForLoad(reqID, false)
+}
+
+// browserHandoffMuteWait ties a pending handoff mute token to the player load
+// whose startup or terminal failure resolves it.
+type browserHandoffMuteWait struct {
+	loadReqID uint64
+	resolve   func(failed bool)
+}
+
+// waitBrowserHandoffMuteForLoad keeps ticket's mute token pending until the
+// player reports the load's outcome. Registration happens on the UI thread.
+func (a *app) waitBrowserHandoffMuteForLoad(st *browserWindowState, ticket browserPlaybackTicket, loadReqID uint64) {
+	if st == nil || ticket.muteToken == 0 || loadReqID == 0 {
+		return
+	}
+	ex := a.playerExtra()
+	wait := browserHandoffMuteWait{
+		loadReqID: loadReqID,
+		resolve:   func(failed bool) { a.resolveBrowserHandoffMute(st, ticket, failed) },
+	}
+	ex.browserHandoffMuteMu.Lock()
+	ex.browserHandoffMuteWaits = append(ex.browserHandoffMuteWaits, wait)
+	ex.browserHandoffMuteMu.Unlock()
+}
+
+// resolveBrowserHandoffMuteForLoad finalizes every handoff token waiting on
+// loadReqID. Startup confirmation passes failed=false, keeping the mute as
+// plain tab state; a terminal failure or a superseded load passes true so the
+// last pending token rolls the automatic mute back.
+func (a *app) resolveBrowserHandoffMuteForLoad(loadReqID uint64, failed bool) {
+	if loadReqID == 0 {
+		return
+	}
+	ex := a.playerExtra()
+	ex.browserHandoffMuteMu.Lock()
+	var run []func(bool)
+	kept := ex.browserHandoffMuteWaits[:0]
+	for _, wait := range ex.browserHandoffMuteWaits {
+		if wait.loadReqID == loadReqID {
+			run = append(run, wait.resolve)
+			continue
+		}
+		kept = append(kept, wait)
+	}
+	for i := len(kept); i < len(ex.browserHandoffMuteWaits); i++ {
+		ex.browserHandoffMuteWaits[i] = browserHandoffMuteWait{}
+	}
+	ex.browserHandoffMuteWaits = kept
+	ex.browserHandoffMuteMu.Unlock()
+	// Resolution may unmute the page, a UI-owned change: run it outside the
+	// wait registry's lock.
+	for _, resolve := range run {
+		resolve(failed)
+	}
+}
+
+// attachBrowserHandoffCookiesAfterLaunchFailure installs the source page's
+// session cookies for the built-in fallback that follows a failed synchronous
+// external launch. The router falls through to that fallback right after the
+// launcher returns, so the jar must be installed now; the fallback load's
+// outcome settles the handoff's automatic mute. Both the handoff ticket and the
+// playback intent the launch owns are validated before the jar is claimed, so a
+// superseded Play never receives it.
+func (a *app) attachBrowserHandoffCookiesAfterLaunchFailure(st *browserWindowState, ticket browserPlaybackTicket, ch model.Channel, spawnLoadReqID uint64) {
+	// The routing call that started this launch claimed exactly one playback
+	// intent when it began: openPlayerChannelWithProvenance records the user's
+	// Play before it picks a player, and no other claim runs before the
+	// launcher. The launch therefore owns the generation after the one the
+	// ticket captured. A later generation belongs to a newer playback, and the
+	// failed launch must never attach its cookies to that one.
+	owned := ticket.intentGen + 1
+	dropped := func() bool {
+		if a.playbackIntentGen.Load() != owned {
+			return true
+		}
+		st.mu.Lock()
+		current := st.ticketCurrentLocked(ticket)
+		st.mu.Unlock()
+		return !current
+	}
+	if dropped() {
+		a.resolveBrowserHandoffMute(st, ticket, true)
+		return
+	}
+	jar := newBrowserPlaybackCookieJar(browserPlaybackHandoffCookies(ch))
+	// The same load sequence the router's fallback checks: once it moved,
+	// another playback opened and the fallback that follows would be dropped.
+	if a.playbackIntentGen.Load() != owned || a.player.loadReqID != spawnLoadReqID || dropped() {
+		a.resolveBrowserHandoffMute(st, ticket, true)
+		return
+	}
+	if !jar.isEmpty() {
+		a.setBrowserHandoffCookies(ch, jar)
+	}
 }
 
 // browserWritableConfig returns a config the stream can be appended to: the active writable one,
@@ -4098,6 +6012,7 @@ func (a *app) renderBrowserContent(c *ui.Context, st *browserWindowState, tab *b
 		st.mu.Lock()
 		if tab.webView == wv {
 			tab.stopWebViewInitTimerLocked()
+			st.pruneBrowserFindViewLocked(wv)
 			tab.webView = nil
 			tab.committedURL = ""
 			// A destroyed view cannot present its bridge any more, and the replacement below

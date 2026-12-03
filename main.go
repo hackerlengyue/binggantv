@@ -1242,9 +1242,20 @@ type app struct {
 	// shutdownStoreWriteTimeout overrides shutdownStoreWriteWait for tests; zero
 	// means the package default.
 	shutdownStoreWriteTimeout time.Duration
-	httpClient                *http.Client
-	managedHTTPClient         *http.Client
-	managedProxyCfg           source.ProxyConfig
+	// shutdownTaskWG tracks bounded shutdown teardown tasks and long-lived
+	// workers (LAN upload server close, DLNA receiver/controller, relays,
+	// ASR/scan/preview cleanup) so app.shutdown joins their real completion
+	// instead of leaving fire-and-forget goroutines or fixed grace sleeps.
+	shutdownTaskMu      sync.Mutex
+	shutdownTasksSealed bool
+	shutdownTaskWG      sync.WaitGroup
+	shutdownTaskTimeout time.Duration // zero uses shutdownAsyncTimeout
+	shutdownCleanupMu   sync.Mutex
+	shutdownCleanupFns  []func(context.Context)
+	thumbCacheDir       string
+	httpClient          *http.Client
+	managedHTTPClient   *http.Client
+	managedProxyCfg     source.ProxyConfig
 	// Per-proxy clients are pooled so repeated per-channel construction reuses one
 	// *http.Transport (and its keep-alive pool) instead of leaking a transport per call.
 	proxyClientsMu     sync.Mutex
@@ -1313,12 +1324,14 @@ type app struct {
 	// SQLite. Cold start lists summaries only and hydrates the active config plus
 	// whatever the user actually opens (Perf #1); nil bypasses lazy loading when
 	// the app has no store.
-	channelsLoaded    map[string]bool
-	activeChannelLoad *activeConfigChannelLoad
-	selectionEpoch    uint64
-	favorites         []model.Favorite
-	favoritesRev      uint64
-	favoriteKeys      map[string]bool
+	channelsLoaded     map[string]bool
+	activeChannelLoad  *activeConfigChannelLoad
+	selectionEpoch     uint64
+	selectionCommitMu  sync.Mutex    // serializes SQLite selection commits; always acquired inside storeRestoreMu.RLock
+	selectionCommitSeq atomic.Uint64 // monotonic across manual and async config selection commits
+	favorites          []model.Favorite
+	favoritesRev       uint64
+	favoriteKeys       map[string]bool
 	// favoriteLookup memoizes isChannelFavorited by (cfgID, cfgRev, favoritesRev,
 	// entryID) so a 60fps grid never re-marshals SubChannels per tile (Perf #3).
 	favoriteLookup map[favoriteLookupCacheKey]bool
@@ -1334,16 +1347,27 @@ type app struct {
 	onCollapsedChange    func(bool)
 	// UI settings persistence is debounced so a mouse drag does not write SQLite
 	// on every frame; the timer stores a UI-thread snapshot, never live state.
-	// uiPersistMu serializes explicit and debounced writes: a stale drag snapshot
-	// can never commit after a newer settings blob, and shutdown can guarantee no
-	// write is still in flight when the store closes.
-	uiPersistMu         sync.Mutex
-	uiPersistGen        uint64
-	uiPersistClosed     bool
-	uiPersistSuspend    int
-	shuttingDown        bool
-	sidebarPersistTimer *time.Timer
-	sidebarPersistDTO   *persistedSettingsDTO
+	// uiPersistMu guards only short-lived in-memory state (never held across
+	// SQLite or filesystem I/O); uiPersistWriteMu serializes the actual writes
+	// off uiPersistMu. Lock order is always uiPersistWriteMu -> uiPersistMu.
+	uiPersistWriteMu     sync.Mutex
+	uiPersistMu          sync.Mutex
+	uiPersistGen         uint64
+	uiPersistClosed      bool
+	uiPersistSuspend     int
+	shuttingDown         bool
+	shuttingDownFlag     atomic.Bool
+	sidebarPersistTimer  *time.Timer
+	sidebarPersistDTO    *persistedSettingsDTO
+	sidebarPersistVer    uint64
+	sidebarPersistHasVer bool
+	// shutdownVolumeMerge carries the playback volume that was still pending
+	// when shutdown began. If the closing snapshot conflicts with a newer
+	// committed revision, the flush reloads the persisted settings and merges
+	// only this value instead of replacing newer fields (such as a language
+	// change made elsewhere) with the stale shutdown snapshot.
+	shutdownVolumeMerge      *float64
+	testBeforeUIPersistWrite func()
 	// sidebarHandle tracks sidebar focus for the active row's icon colors.
 	sidebarHandle ui.Handle
 
@@ -1393,7 +1417,13 @@ type app struct {
 	// (or a user playback request) already chose media, so deferred startup
 	// auto-play stands down instead of overriding what the user asked to open.
 	launchIntentHandled atomic.Bool
-	launchFileCancel    context.CancelFunc // UI-owned, invalidates the pending metadata batch
+	// playbackIntentGen advances whenever a new user playback or media-open
+	// intent claims the player, so a delayed async drag-and-drop video probe
+	// or older Finder batch cannot interrupt newer playback.
+	playbackIntentGen   atomic.Uint64
+	launchFileCancelMu  sync.Mutex
+	launchFileCancel    context.CancelFunc // invalidates the pending metadata batch
+	launchFileCancelGen uint64
 
 	// Settings → About sheets & destructive Settings confirmations.
 	updateLogModalOpen bool
@@ -1829,6 +1859,7 @@ func (a *app) initEngines(diskBacked bool) {
 	}
 	epgTTL := time.Duration(max(30, int(a.settings.refreshInterval))) * time.Minute
 	a.epgMgr = epg.NewManager(epgDir, epgTTL)
+	a.thumbCacheDir = thumbDir
 	a.previewMgr = preview.NewManager(
 		thumbDir,
 		"",
@@ -1855,6 +1886,7 @@ func (a *app) initEngines(diskBacked bool) {
 			a.player.dlnaStatus = st
 			if st.State == dlna.CastIdle {
 				a.player.dlnaActiveCtrlID = 0
+				a.clearDLNACastSeekMetadata()
 				a.releaseCastSleepLockFor(a.player.dlnaCastReqID)
 				a.setNotice(i18n.T(a.settings.language, "投屏设备已结束播放"), false)
 			}
@@ -2189,6 +2221,154 @@ func (a *app) waitStoreWrites(timeout time.Duration) bool {
 	}
 }
 
+const (
+	// shutdownAsyncTimeout bounds how long app.shutdown waits for background
+	// server/subprocess teardown (LAN upload, DLNA receiver/controller, relays,
+	// preview/ASR/scan helpers) so exit neither orphans helpers nor hangs forever.
+	shutdownAsyncTimeout = 2500 * time.Millisecond
+)
+
+func (a *app) effectiveShutdownTimeout() time.Duration {
+	if a != nil && a.shutdownTaskTimeout > 0 {
+		return a.shutdownTaskTimeout
+	}
+	return shutdownAsyncTimeout
+}
+
+// beginShutdownWorker registers an in-flight background worker (DLNA receiver
+// start/stop, LAN upload close, live ASR, scan tool, or preview teardown) on
+// shutdownTaskWG and returns an idempotent completion callback. Calling the
+// callback via defer after cleanup lets app.shutdown() join the worker's real
+// completion under the bounded shutdown deadline instead of polling flags or
+// sleeping a fixed grace interval.
+func (a *app) beginShutdownWorker() func() {
+	if a == nil {
+		return func() {}
+	}
+	a.shutdownTaskMu.Lock()
+	if a.shutdownTasksSealed {
+		a.shutdownTaskMu.Unlock()
+		return func() {}
+	}
+	a.shutdownTaskWG.Add(1)
+	a.shutdownTaskMu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(a.shutdownTaskWG.Done)
+	}
+}
+
+// trackDLNAReceiverWorker tracks an async DLNA receiver start/stop worker from
+// launch through recv.Stop() and uploaded-media cleanup.
+func (a *app) trackDLNAReceiverWorker() func() {
+	return a.beginShutdownWorker()
+}
+
+// trackSubprocessWorker tracks an ASR or scan worker goroutine from launch
+// through full subprocess reaping and temp-directory cleanup.
+func (a *app) trackSubprocessWorker() func() {
+	return a.beginShutdownWorker()
+}
+
+// trackLANUploadServerClose closes a detached LAN upload server off the UI
+// thread while tracking it on shutdownTaskWG so app.shutdown() joins it even
+// when Main window teardown detached a.lanServer before app.shutdown() ran.
+func (a *app) trackLANUploadServerClose(srv *source.LANUploadServer) {
+	if a == nil || srv == nil {
+		return
+	}
+	a.trackShutdownTask(func() { _ = srv.Close() })
+}
+
+func (a *app) trackShutdownTask(fn func()) {
+	if a == nil || fn == nil {
+		return
+	}
+	a.shutdownTaskMu.Lock()
+	if a.shutdownTasksSealed {
+		a.shutdownTaskMu.Unlock()
+		go fn()
+		return
+	}
+	a.shutdownTaskWG.Add(1)
+	a.shutdownTaskMu.Unlock()
+	go func() {
+		defer a.shutdownTaskWG.Done()
+		fn()
+	}()
+}
+
+func (a *app) registerShutdownCleanup(fn func(context.Context)) {
+	if a == nil || fn == nil {
+		return
+	}
+	a.shutdownCleanupMu.Lock()
+	a.shutdownCleanupFns = append(a.shutdownCleanupFns, fn)
+	a.shutdownCleanupMu.Unlock()
+}
+
+func (a *app) takeShutdownCleanups() []func(context.Context) {
+	a.shutdownCleanupMu.Lock()
+	fns := a.shutdownCleanupFns
+	a.shutdownCleanupFns = nil
+	a.shutdownCleanupMu.Unlock()
+	return fns
+}
+
+func (a *app) waitShutdownTasks(timeout time.Duration) bool {
+	a.shutdownTaskMu.Lock()
+	a.shutdownTasksSealed = true
+	a.shutdownTaskMu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		a.shutdownTaskWG.Wait()
+		close(done)
+	}()
+	if timeout <= 0 {
+		<-done
+		return true
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+func waitPlayerNativeSurfaceClose(ctx context.Context) {
+	_ = playerNativeSurfaceCloseWait.WaitContext(ctx)
+}
+
+func waitPreviewManagerShutdown(ctx context.Context, mgr *preview.Manager) {
+	if mgr == nil {
+		return
+	}
+	// Wait for the background startup disk sweep / index snapshot.
+	indexDone := make(chan struct{})
+	go func() {
+		mgr.WaitDiskIndexReady()
+		close(indexDone)
+	}()
+	select {
+	case <-indexDone:
+	case <-ctx.Done():
+		return
+	}
+	// If preview.Manager exposes a worker-drain method, await worker completion
+	// directly rather than polling cache directory contents.
+	switch w := any(mgr).(type) {
+	case interface{ Wait(context.Context) error }:
+		_ = w.Wait(ctx)
+	case interface{ WaitWorkers(context.Context) }:
+		w.WaitWorkers(ctx)
+	case interface{ Close(context.Context) error }:
+		_ = w.Close(ctx)
+	}
+}
+
 func (a *app) shutdown() {
 	// Seal UI-state persistence and stand down any deferred startup auto-play
 	// before tearing down the player and the store.
@@ -2197,6 +2377,21 @@ func (a *app) shutdown() {
 	}
 	a.activeChannelLoad = nil
 	a.startupAutoPlayWaiting = false
+
+	// Snapshot active servers and subsystems before cancellation so shutdown
+	// tracks and awaits them with a bounded deadline instead of detaching
+	// fire-and-forget goroutines.
+	lanSrv := a.lanServer
+	a.lanServer = nil
+	dlnaRecv := a.dlnaRecv
+	a.dlnaRecv = nil
+	previewMgr := a.previewMgr
+	relaySrv := a.relaySrv
+	lanRelaySrv := a.lanRelaySrv
+	dlnaCtrl := a.dlnaCtrl
+	subTranslator := a.subTranslator
+	extraCleanups := a.takeShutdownCleanups()
+
 	// Cancel the app-wide context first: in-flight background refreshes, HTTP
 	// fetches, EPG loads and scheduler goroutines keyed on a.baseContext() must
 	// start unwinding now instead of running while player, browser, DLNA and
@@ -2223,9 +2418,23 @@ func (a *app) shutdown() {
 	if volumePending {
 		// The player applied the volume to settings while ordinary persistence
 		// was sealed. Stage it for the final flush alongside any sidebar edits.
-		dto := a.toPersistedSettings()
+		volume := a.settings.playbackVolume
 		a.uiPersistMu.Lock()
-		a.sidebarPersistDTO = &dto
+		if a.sidebarPersistDTO != nil {
+			// A debounced UI snapshot was captured before this shutdown
+			// snapshot; keep the revision captured with it. Pairing it with the
+			// latest store revision would silently overwrite settings committed
+			// after that snapshot (for example a language change made in
+			// another window), which the revision check would otherwise catch.
+			dto := *a.sidebarPersistDTO
+			dto.PlaybackVolume = &volume
+			a.sidebarPersistDTO = &dto
+		}
+		// Without a revisioned snapshot (nothing was pending, or a pre-quit
+		// flush already discarded a conflicting one) the closing flush reloads
+		// the latest persisted settings and merges ONLY this volume, so stale
+		// in-memory fields never replace newer commits.
+		a.shutdownVolumeMerge = &volume
 		a.uiPersistMu.Unlock()
 	}
 	// closePlayerSession detaches the native subscription and stops the engine;
@@ -2238,23 +2447,51 @@ func (a *app) shutdown() {
 	a.stopScanTool()
 	a.stopLANUploadServer()
 	a.stopDLNAReceiver()
-	if a.dlnaCtrl != nil {
-		a.dlnaCtrl.SetOnExternalStop(nil)
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		_ = a.dlnaCtrl.Stop(ctx)
-		cancel()
-		a.dlnaCtrl.Close()
-	}
 	a.releaseCastSleepLock()
-	if a.previewMgr != nil {
-		a.previewMgr.CancelAll()
+	if previewMgr != nil {
+		previewMgr.CancelAll()
 	}
-	if a.relaySrv != nil {
-		_ = a.relaySrv.Close()
+
+	shutdownTimeout := a.effectiveShutdownTimeout()
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancelShutdown()
+
+	a.trackShutdownTask(func() {
+		waitPlayerNativeSurfaceClose(shutdownCtx)
+	})
+	if lanSrv != nil {
+		a.trackLANUploadServerClose(lanSrv)
 	}
-	if a.lanRelaySrv != nil {
-		_ = a.lanRelaySrv.Close()
+	if dlnaRecv != nil {
+		a.trackShutdownTask(func() { _ = dlnaRecv.Stop() })
 	}
+	if dlnaCtrl != nil {
+		dlnaCtrl.SetOnExternalStop(nil)
+		a.trackShutdownTask(func() {
+			_ = dlnaCtrl.Stop(shutdownCtx)
+			dlnaCtrl.Close()
+		})
+	}
+	if relaySrv != nil {
+		a.trackShutdownTask(func() { _ = relaySrv.Close() })
+	}
+	if lanRelaySrv != nil {
+		a.trackShutdownTask(func() { _ = lanRelaySrv.Close() })
+	}
+	if previewMgr != nil {
+		a.trackShutdownTask(func() {
+			waitPreviewManagerShutdown(shutdownCtx, previewMgr)
+		})
+	}
+	if subTranslator != nil {
+		a.trackShutdownTask(func() { subTranslator.Close() })
+	}
+	for _, fn := range extraCleanups {
+		cleanup := fn
+		a.trackShutdownTask(func() { cleanup(shutdownCtx) })
+	}
+	a.waitShutdownTasks(shutdownTimeout)
+
 	a.memGuard = nil
 	// Wait for in-flight tracked store writes (such as backup import) before flushing
 	// any pending sidebar width so the import outcome resolves the restore guard first.
@@ -2271,9 +2508,6 @@ func (a *app) shutdown() {
 	}
 	if a.dlnaHTTPClient != nil {
 		a.dlnaHTTPClient.CloseIdleConnections()
-	}
-	if a.subTranslator != nil {
-		a.subTranslator.Close()
 	}
 	// Cancel transient modal probes and drop global *app-keyed entries so a shut-down
 	// app does not leak references in package-level maps.
@@ -3091,65 +3325,220 @@ func (a *app) toPersistedSettings() persistedSettingsDTO {
 }
 
 // markShuttingDown claims shutdown and seals ordinary settings persistence.
+// It never waits on SQLite or sidecar I/O.
 func (a *app) markShuttingDown() bool {
 	a.uiPersistMu.Lock()
 	defer a.uiPersistMu.Unlock()
-	if a.shuttingDown {
+	if a.shuttingDown || a.shuttingDownFlag.Load() {
+		a.shuttingDown = true
+		a.shuttingDownFlag.Store(true)
 		return false
 	}
 	a.shuttingDown = true
+	a.shuttingDownFlag.Store(true)
 	return true
 }
 
 // isShuttingDown reports whether shutdown has begun, so deferred work cannot
-// touch windows or the store after teardown.
+// touch windows or the store after teardown. It never blocks on SQLite or
+// sidecar I/O because uiPersistMu is never held across persistence I/O.
 func (a *app) isShuttingDown() bool {
+	if a.shuttingDownFlag.Load() {
+		return true
+	}
 	a.uiPersistMu.Lock()
-	defer a.uiPersistMu.Unlock()
-	return a.shuttingDown
+	shuttingDown := a.shuttingDown
+	a.uiPersistMu.Unlock()
+	return shuttingDown
 }
 
-// persistUIState snapshots the live settings and writes them synchronously. It
-// shares uiPersistMu with the debounced sidebar writer and bumps the shared
-// generation, so any older drag snapshot still queued (or already waiting on the
-// mutex) is discarded instead of overwriting this newer blob.
+// persistUIState snapshots the live settings and writes them synchronously.
+// Serializing writes under uiPersistWriteMu (off uiPersistMu) keeps explicit
+// and debounced writes in a single commit order without blocking UI-thread
+// shutdown/schedule reads on SQLite or sidecar chmod I/O.
 func (a *app) persistUIState() error {
 	if a.store == nil {
 		return nil
 	}
+	expectedVer := a.store.SettingsVersion()
 	dto := a.toPersistedSettings()
+	a.uiPersistWriteMu.Lock()
+	defer a.uiPersistWriteMu.Unlock()
 	a.uiPersistMu.Lock()
-	defer a.uiPersistMu.Unlock()
-	if a.shuttingDown || a.uiPersistClosed {
+	if a.shuttingDown || a.shuttingDownFlag.Load() || a.uiPersistClosed {
+		a.uiPersistMu.Unlock()
 		return nil
 	}
 	a.uiPersistGen++
 	a.stopSidebarPersistTimerLocked()
 	a.sidebarPersistDTO = &dto
+	a.sidebarPersistVer = expectedVer
+	a.sidebarPersistHasVer = true
 	if a.uiPersistSuspend > 0 {
+		a.uiPersistMu.Unlock()
 		return nil
 	}
-	return a.writePendingUIStateLocked()
+	writeGen := a.uiPersistGen
+	a.uiPersistMu.Unlock()
+	return a.writeSnapshottedUIState(dto, expectedVer, true, writeGen, false)
 }
 
 // persistSettingsDTO writes one already-snapshotted settings DTO to kv_settings.
-// The caller must hold uiPersistMu so debounced and explicit writes commit in a
-// single serial order.
+// The caller must hold uiPersistWriteMu (and must NOT hold uiPersistMu) so
+// debounced and explicit writes commit serially without blocking UI-thread
+// state reads on SQLite or sidecar chmod I/O.
 func (a *app) persistSettingsDTO(dto persistedSettingsDTO) error {
+	_, err := a.persistSettingsDTOWithVersion(dto, 0, false)
+	return err
+}
+
+func (a *app) persistSettingsDTOWithVersion(dto persistedSettingsDTO, expectedVer uint64, hasExpectedVer bool) (uint64, error) {
 	if a.store == nil {
-		return nil
+		return 0, nil
+	}
+	if hook := a.testBeforeUIPersistWrite; hook != nil {
+		hook()
 	}
 	data, err := json.Marshal(dto)
 	if err != nil {
+		return 0, err
+	}
+	if hasExpectedVer {
+		return a.store.SaveUIStateIfCurrent(expectedVer, string(data))
+	}
+	if err := a.store.SetSetting(kvKeyUIState, string(data)); err != nil {
+		return 0, err
+	}
+	return a.store.SettingsVersion(), nil
+}
+
+// reloadPersistedSettingsDTO reads the last committed UI settings snapshot.
+// A closing flush that conflicts with a newer revision uses it as the base for
+// merging only the fields that are still pending, so newer committed settings
+// are never reverted.
+func (a *app) reloadPersistedSettingsDTO() (persistedSettingsDTO, bool) {
+	if a.store == nil {
+		return persistedSettingsDTO{}, false
+	}
+	raw, ok, err := a.store.GetSetting(kvKeyUIState)
+	if err != nil || !ok || strings.TrimSpace(raw) == "" {
+		return persistedSettingsDTO{}, false
+	}
+	var dto persistedSettingsDTO
+	if err := json.Unmarshal([]byte(raw), &dto); err != nil {
+		return persistedSettingsDTO{}, false
+	}
+	return dto, true
+}
+
+// writeVolumeOnlyUIState merges a pending playback volume into the latest
+// persisted settings with a compare-and-swap loop, leaving every other field as
+// another window committed it. Shutdown uses it when no revisioned UI snapshot
+// exists (nothing was edited, or a pre-quit flush discarded a conflicting
+// snapshot): pairing stale in-memory settings with the current revision would
+// silently revert newer fields such as the language.
+func (a *app) writeVolumeOnlyUIState(volume float64) error {
+	if a.store == nil {
+		return nil
+	}
+	var err error
+	for attempts := 0; attempts < 4; attempts++ {
+		// Read the revision before the snapshot: a commit landing in between
+		// leaves the snapshot newer than expectedVer, so SaveUIStateIfCurrent
+		// reports a conflict instead of writing mismatched content.
+		expectedVer := a.store.SettingsVersion()
+		current, ok := a.reloadPersistedSettingsDTO()
+		if !ok {
+			// No committed settings snapshot exists yet, so there are no newer
+			// fields to preserve; seed the row from the live settings.
+			current = a.toPersistedSettings()
+		}
+		current.PlaybackVolume = &volume
+		_, err = a.persistSettingsDTOWithVersion(current, expectedVer, true)
+		if !errors.Is(err, store.ErrSettingsConflict) {
+			return err
+		}
+	}
+	return err
+}
+
+// writeSnapshottedUIState writes dto off uiPersistMu (caller holds
+// uiPersistWriteMu), then updates the pending snapshot under uiPersistMu only
+// if no newer snapshot superseded writeGen while I/O was in flight.
+//
+// When SaveUIStateIfCurrent reports store.ErrSettingsConflict (for example
+// because DeleteUserProxyWithRevs or ImportBackup updated kv_settings after
+// this snapshot was taken), the stale snapshot is discarded without overwriting
+// kv_settings or re-arming with stale state; when the app is still live, a
+// clean UI-thread re-snapshot is scheduled from current in-memory state.
+func (a *app) writeSnapshottedUIState(dto persistedSettingsDTO, expectedVer uint64, hasExpectedVer bool, writeGen uint64, closed bool) error {
+	nextVer, err := a.persistSettingsDTOWithVersion(dto, expectedVer, hasExpectedVer)
+	if closed && errors.Is(err, store.ErrSettingsConflict) {
+		// The closing snapshot predates a newer committed revision (for example
+		// a language change committed while playback volume was still pending).
+		// Reload the persisted settings and retry with ONLY the pending volume
+		// merged, so the newer commit is never reverted by the stale snapshot.
+		var mergeVolume *float64
+		a.uiPersistMu.Lock()
+		if a.shutdownVolumeMerge != nil {
+			v := *a.shutdownVolumeMerge
+			mergeVolume = &v
+		}
+		a.uiPersistMu.Unlock()
+		for attempts := 0; mergeVolume != nil && attempts < 3 && errors.Is(err, store.ErrSettingsConflict); attempts++ {
+			current, ok := a.reloadPersistedSettingsDTO()
+			if !ok {
+				break
+			}
+			current.PlaybackVolume = mergeVolume
+			nextVer, err = a.persistSettingsDTOWithVersion(current, nextVer, true)
+		}
+	}
+	shouldResnapshot := false
+	a.uiPersistMu.Lock()
+	if errors.Is(err, store.ErrSettingsConflict) {
+		if a.uiPersistGen == writeGen {
+			a.sidebarPersistDTO = nil
+			a.sidebarPersistHasVer = false
+			if !closed && !a.shuttingDown && !a.shuttingDownFlag.Load() && !a.uiPersistClosed && a.uiPersistSuspend == 0 && !a.storeRestorePending.Load() {
+				shouldResnapshot = true
+			}
+		}
+		a.uiPersistMu.Unlock()
+		if shouldResnapshot && a.hasDispatcher() {
+			a.dispatchQuiet(func() windowScope {
+				if a.isShuttingDown() || a.storeRestorePending.Load() {
+					return winScopeNone
+				}
+				a.scheduleUIStatePersist()
+				return winScopeNone
+			})
+		}
 		return err
 	}
-	return a.store.SetSetting(kvKeyUIState, string(data))
+	if err != nil {
+		if !closed && !errors.Is(err, sql.ErrConnDone) && a.uiPersistGen == writeGen && !a.shuttingDown && !a.shuttingDownFlag.Load() && !a.uiPersistClosed && a.uiPersistSuspend == 0 {
+			a.armUIStatePersistTimerLocked()
+		}
+		a.uiPersistMu.Unlock()
+		return err
+	}
+	if a.uiPersistGen == writeGen {
+		a.sidebarPersistDTO = nil
+		a.sidebarPersistHasVer = false
+	} else if hasExpectedVer && a.sidebarPersistDTO != nil && a.sidebarPersistHasVer && a.sidebarPersistVer == expectedVer {
+		// A newer UI snapshot was captured while this write was in flight against
+		// the same base version that this write just advanced to nextVer.
+		a.sidebarPersistVer = nextVer
+	}
+	a.uiPersistMu.Unlock()
+	return nil
 }
 
 // saveUIState persists UI preferences for user-initiated changes and logs the
 // failure instead of silently discarding it (P2-2).
 func (a *app) saveUIState() {
-	if err := a.persistUIState(); err != nil {
+	if err := a.persistUIState(); err != nil && !errors.Is(err, store.ErrSettingsConflict) {
 		log.Printf("kankan: 保存界面设置失败: %v", err)
 	}
 }
@@ -3172,19 +3561,23 @@ func (a *app) stopSidebarPersistTimerLocked() {
 
 // scheduleUIStatePersist snapshots the current settings on the UI thread and
 // restarts a short idle timer, so sidebar drags and text/numeric Settings edits
-// never write SQLite on every frame or keystroke.
+// never write SQLite on every frame or keystroke and never block on in-flight
+// SQLite/chmod writes.
 func (a *app) scheduleUIStatePersist() {
 	if a.store == nil {
 		return
 	}
+	expectedVer := a.store.SettingsVersion()
+	dto := a.toPersistedSettings()
 	a.uiPersistMu.Lock()
 	defer a.uiPersistMu.Unlock()
-	if a.shuttingDown || a.uiPersistClosed {
+	if a.shuttingDown || a.shuttingDownFlag.Load() || a.uiPersistClosed {
 		return
 	}
-	dto := a.toPersistedSettings()
 	a.uiPersistGen++
 	a.sidebarPersistDTO = &dto
+	a.sidebarPersistVer = expectedVer
+	a.sidebarPersistHasVer = true
 	a.stopSidebarPersistTimerLocked()
 	if a.uiPersistSuspend > 0 {
 		// Record the latest snapshot while suspended, without arming a timer:
@@ -3202,22 +3595,6 @@ func (a *app) armUIStatePersistTimerLocked() {
 	})
 }
 
-// writePendingUIStateLocked keeps the snapshot queued until its write succeeds.
-// Holding uiPersistMu serializes writes and prevents a retry from racing a newer snapshot.
-func (a *app) writePendingUIStateLocked() error {
-	if a.sidebarPersistDTO == nil {
-		return nil
-	}
-	if err := a.persistSettingsDTO(*a.sidebarPersistDTO); err != nil {
-		if !a.shuttingDown && !a.uiPersistClosed {
-			a.armUIStatePersistTimerLocked()
-		}
-		return err
-	}
-	a.sidebarPersistDTO = nil
-	return nil
-}
-
 // scheduleSidebarWidthPersist is a semantic alias for scheduleUIStatePersist.
 func (a *app) scheduleSidebarWidthPersist() {
 	a.scheduleUIStatePersist()
@@ -3225,16 +3602,24 @@ func (a *app) scheduleSidebarWidthPersist() {
 
 // flushUIStatePersistFor writes the snapshot only when it is still the
 // newest generation, so a replaced timer - or one racing an explicit
-// persistUIState - never writes stale settings.
+// persistUIState - never writes stale settings. SQLite/chmod I/O runs off
+// uiPersistMu under uiPersistWriteMu.
 func (a *app) flushUIStatePersistFor(gen uint64) {
+	a.uiPersistWriteMu.Lock()
+	defer a.uiPersistWriteMu.Unlock()
 	a.uiPersistMu.Lock()
-	defer a.uiPersistMu.Unlock()
-	if a.shuttingDown || a.uiPersistClosed || a.uiPersistSuspend > 0 || a.uiPersistGen != gen {
+	if a.shuttingDown || a.shuttingDownFlag.Load() || a.uiPersistClosed || a.uiPersistSuspend > 0 || a.uiPersistGen != gen || a.sidebarPersistDTO == nil {
+		a.uiPersistMu.Unlock()
 		return
 	}
 	a.sidebarPersistTimer = nil
 	a.uiPersistGen++
-	if err := a.writePendingUIStateLocked(); err != nil {
+	writeGen := a.uiPersistGen
+	dto := *a.sidebarPersistDTO
+	expectedVer := a.sidebarPersistVer
+	hasExpectedVer := a.sidebarPersistHasVer
+	a.uiPersistMu.Unlock()
+	if err := a.writeSnapshottedUIState(dto, expectedVer, hasExpectedVer, writeGen, false); err != nil && !errors.Is(err, store.ErrSettingsConflict) {
 		log.Printf("kankan: 保存界面设置失败: %v", err)
 	}
 }
@@ -3250,6 +3635,7 @@ func (a *app) cancelUIStatePersist() {
 	a.stopSidebarPersistTimerLocked()
 	a.uiPersistGen++
 	a.sidebarPersistDTO = nil
+	a.sidebarPersistHasVer = false
 	a.uiPersistMu.Unlock()
 }
 
@@ -3257,11 +3643,14 @@ func (a *app) cancelSidebarWidthPersist() {
 	a.cancelUIStatePersist()
 }
 
-// suspendUIStatePersist pauses any pending debounced persist timer and blocks UI preference
-// writes until a matching resumeUIStatePersist call completes. Used across
-// backup restore so a concurrent edit cannot overwrite the restored blob before
-// the UI reloads it, while still preserving pending changes if the import fails.
+// suspendUIStatePersist pauses any pending debounced persist timer, drains any
+// in-flight UI-state SQLite write, and blocks new UI preference writes until a
+// matching resumeUIStatePersist call completes. Used across backup restore so a
+// concurrent edit cannot overwrite the restored blob before the UI reloads it,
+// while still preserving pending changes if the import fails.
 func (a *app) suspendUIStatePersist() {
+	a.uiPersistWriteMu.Lock()
+	defer a.uiPersistWriteMu.Unlock()
 	a.uiPersistMu.Lock()
 	a.uiPersistSuspend++
 	a.stopSidebarPersistTimerLocked()
@@ -3283,9 +3672,10 @@ func (a *app) resumeUIStatePersist(discardPending bool) {
 		a.stopSidebarPersistTimerLocked()
 		a.uiPersistGen++
 		a.sidebarPersistDTO = nil
+		a.sidebarPersistHasVer = false
 		return
 	}
-	if a.uiPersistSuspend == 0 && !a.shuttingDown && !a.uiPersistClosed && a.sidebarPersistDTO != nil {
+	if a.uiPersistSuspend == 0 && !a.shuttingDown && !a.shuttingDownFlag.Load() && !a.uiPersistClosed && a.sidebarPersistDTO != nil {
 		a.uiPersistGen++
 		a.stopSidebarPersistTimerLocked()
 		a.armUIStatePersistTimerLocked()
@@ -3294,10 +3684,12 @@ func (a *app) resumeUIStatePersist(discardPending bool) {
 
 // flushUIStatePersist writes any pending debounced UI state immediately and returns only
 // after the write commits. Shutdown passes closed=true: it marks the app as
-// shutting down and seals the persistence gate under uiPersistMu, so no timer,
-// drag frame, or explicit save can start a write after this returns - and any
-// write already in flight has finished - before the store closes.
+// shutting down and seals the persistence gate, draining any write already in
+// flight under uiPersistWriteMu so no timer, drag frame, or explicit save can
+// touch the store after this returns.
 func (a *app) flushUIStatePersist(closed bool) error {
+	a.uiPersistWriteMu.Lock()
+	defer a.uiPersistWriteMu.Unlock()
 	a.uiPersistMu.Lock()
 	if a.uiPersistClosed || (!closed && a.uiPersistSuspend > 0) {
 		a.uiPersistMu.Unlock()
@@ -3305,20 +3697,48 @@ func (a *app) flushUIStatePersist(closed bool) error {
 	}
 	a.stopSidebarPersistTimerLocked()
 	a.uiPersistGen++
+	writeGen := a.uiPersistGen
 	if closed {
 		a.shuttingDown = true
+		a.shuttingDownFlag.Store(true)
 		a.uiPersistClosed = true
 	}
-	var err error
-	var lang string
+	var dto *persistedSettingsDTO
+	var expectedVer uint64
+	var hasExpectedVer bool
 	if a.uiPersistSuspend == 0 && a.sidebarPersistDTO != nil {
-		lang = a.sidebarPersistDTO.Language
-		err = a.writePendingUIStateLocked()
+		cp := *a.sidebarPersistDTO
+		dto = &cp
+		expectedVer = a.sidebarPersistVer
+		hasExpectedVer = a.sidebarPersistHasVer
+	}
+	var volumeOnly float64
+	hasVolumeOnly := false
+	if closed && dto == nil && a.shutdownVolumeMerge != nil {
+		// No revisioned snapshot survived to the closing flush. Reload the
+		// latest persisted settings and merge only the pending volume instead
+		// of pairing stale in-memory settings with the current revision.
+		volumeOnly = *a.shutdownVolumeMerge
+		hasVolumeOnly = true
 	}
 	if closed {
 		a.sidebarPersistDTO = nil
+		a.sidebarPersistHasVer = false
 	}
 	a.uiPersistMu.Unlock()
+
+	var err error
+	var lang string
+	switch {
+	case dto != nil:
+		lang = dto.Language
+		err = a.writeSnapshottedUIState(*dto, expectedVer, hasExpectedVer, writeGen, closed)
+	case hasVolumeOnly:
+		err = a.writeVolumeOnlyUIState(volumeOnly)
+	}
+	if errors.Is(err, store.ErrSettingsConflict) {
+		return nil
+	}
 	if err != nil {
 		log.Printf("kankan: 保存界面设置失败: %v", err)
 		if !closed {
@@ -3885,13 +4305,53 @@ func (a *app) maybePlayOnLaunch() bool {
 // intent the user asked for always wins over the settings default.
 const launchAutoPlayGraceWindow = 150 * time.Millisecond
 
+// nextLaunchIntent records that an explicit launch file/URL (or a user playback
+// request) already chose media, cancels any pending CLI file-metadata probe,
+// and returns the new monotonic playback-intent generation.
+func (a *app) nextLaunchIntent() uint64 {
+	a.launchIntentHandled.Store(true)
+	gen := a.playbackIntentGen.Add(1)
+	a.cancelPendingLaunchFiles()
+	return gen
+}
+
 // noteLaunchIntent records that an explicit launch file/URL (or a user playback
 // request) already chose media.
 func (a *app) noteLaunchIntent() {
-	a.launchIntentHandled.Store(true)
-	if a.launchFileCancel != nil {
-		a.launchFileCancel()
+	_ = a.nextLaunchIntent()
+}
+
+func (a *app) cancelPendingLaunchFiles() {
+	a.launchFileCancelMu.Lock()
+	cancel := a.launchFileCancel
+	a.launchFileCancel = nil
+	a.launchFileCancelGen = 0
+	a.launchFileCancelMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (a *app) setLaunchFileCancel(gen uint64, cancel context.CancelFunc) {
+	a.launchFileCancelMu.Lock()
+	prev := a.launchFileCancel
+	a.launchFileCancel = cancel
+	a.launchFileCancelGen = gen
+	a.launchFileCancelMu.Unlock()
+	if prev != nil {
+		prev()
+	}
+}
+
+func (a *app) clearLaunchFileCancel(gen uint64, cancel context.CancelFunc) {
+	a.launchFileCancelMu.Lock()
+	if a.launchFileCancelGen == gen {
 		a.launchFileCancel = nil
+		a.launchFileCancelGen = 0
+	}
+	a.launchFileCancelMu.Unlock()
+	if cancel != nil {
+		cancel()
 	}
 }
 
@@ -4461,12 +4921,16 @@ func (a *app) selectConfigWithPageSelection(id string, keepPageSelection bool) e
 		return err
 	}
 	defer finish()
+	a.selectionCommitMu.Lock()
 	if a.store != nil {
 		if err := a.store.SelectConfig(id); err != nil {
+			a.selectionCommitMu.Unlock()
 			a.setNotice(a.locText(errorPrefix)+err.Error(), true)
 			return err
 		}
 	}
+	a.selectionCommitSeq.Add(1)
+	a.selectionCommitMu.Unlock()
 	a.selectionEpoch++
 	a.activeChannelLoad = nil
 	a.activeConfigID = id
@@ -4531,6 +4995,10 @@ func (a *app) commitPreparedNewConfigAndDispatch(prepared *store.PreparedConfigS
 }
 
 func (a *app) commitPreparedNewConfigForEpoch(epoch uint64, prepared *store.PreparedConfigSave, expectedDeps map[string]store.ExpectedDepState, dispatchCompletion func(func()), onSuccess func(*model.Config), onError func(error)) {
+	a.commitPreparedNewConfigForEpochWithActivate(epoch, prepared, expectedDeps, false, dispatchCompletion, onSuccess, onError)
+}
+
+func (a *app) commitPreparedNewConfigForEpochWithActivate(epoch uint64, prepared *store.PreparedConfigSave, expectedDeps map[string]store.ExpectedDepState, activate bool, dispatchCompletion func(func()), onSuccess func(*model.Config), onError func(error)) {
 	if a.storeEpoch.Load() != epoch {
 		return
 	}
@@ -4546,6 +5014,15 @@ func (a *app) commitPreparedNewConfigForEpoch(epoch uint64, prepared *store.Prep
 	// repeats the check inside its SQLite transaction for the window between here and the
 	// write, and hands the persisted binding back on prepared.Config.
 	prepared.Config.ProxyID = a.resolveNamedProxyChoice(prepared.Config.ProxyID)
+	applyOnUI := func(shouldActivate bool) {
+		a.applyCommittedNewConfig(prepared.Config, shouldActivate)
+		if shouldActivate {
+			a.activeChannelLoad = nil
+			a.resetActiveConfigViewState()
+			a.guideModalOpen = false
+			a.invalidateOtherWindows()
+		}
+	}
 	if a.store == nil {
 		for depID, want := range expectedDeps {
 			cur := a.findConfigByID(depID)
@@ -4560,8 +5037,8 @@ func (a *app) commitPreparedNewConfigForEpoch(epoch uint64, prepared *store.Prep
 		if a.findConfigByID(prepared.Config.ID) == nil {
 			prepared.Config.Seq = a.nextConfigSeq()
 		}
-		prepared.Config.Selected = false
-		a.applyCommittedNewConfig(prepared.Config, false)
+		prepared.Config.Selected = activate
+		applyOnUI(activate)
 		if onSuccess != nil {
 			onSuccess(prepared.Config)
 		}
@@ -4571,6 +5048,8 @@ func (a *app) commitPreparedNewConfigForEpoch(epoch uint64, prepared *store.Prep
 	prepared.Config.Selected = false
 	st := a.store
 	beforeWrite := a.testBeforeStoreWrite
+	startSelEpoch := a.selectionEpoch
+	startCommitSeq := a.selectionCommitSeq.Load()
 	if !a.beginStoreWrite() {
 		if onError != nil {
 			onError(errors.New("应用正在退出"))
@@ -4579,6 +5058,7 @@ func (a *app) commitPreparedNewConfigForEpoch(epoch uint64, prepared *store.Prep
 	}
 	go func() {
 		var saveErr error
+		committedSelected := false
 		func() {
 			defer a.endStoreWrite()
 			if beforeWrite != nil {
@@ -4587,7 +5067,23 @@ func (a *app) commitPreparedNewConfigForEpoch(epoch uint64, prepared *store.Prep
 			a.storeRestoreMu.RLock()
 			defer a.storeRestoreMu.RUnlock()
 			if a.storeEpoch.Load() == epoch {
-				saveErr = st.SavePreparedConfigWithDeps(prepared, expectedDeps)
+				if activate {
+					a.selectionCommitMu.Lock()
+					if a.selectionCommitSeq.Load() == startCommitSeq {
+						saveErr = st.SavePreparedAndSelectConfigWithDeps(prepared, expectedDeps)
+						if saveErr == nil {
+							committedSelected = true
+							a.selectionCommitSeq.Add(1)
+						}
+					} else {
+						// A newer manual selection already committed before this import reached
+						// SQLite. Persist the imported config without overwriting that selection.
+						saveErr = st.SavePreparedConfigWithDeps(prepared, expectedDeps)
+					}
+					a.selectionCommitMu.Unlock()
+				} else {
+					saveErr = st.SavePreparedConfigWithDeps(prepared, expectedDeps)
+				}
 			}
 		}()
 		dispatchCompletion(func() {
@@ -4600,7 +5096,9 @@ func (a *app) commitPreparedNewConfigForEpoch(epoch uint64, prepared *store.Prep
 				}
 				return
 			}
-			a.applyCommittedNewConfig(prepared.Config, false)
+			shouldActivate := committedSelected && a.selectionEpoch == startSelEpoch
+			prepared.Config.Selected = shouldActivate
+			applyOnUI(shouldActivate)
 			if onSuccess != nil {
 				onSuccess(prepared.Config)
 			}
@@ -4680,7 +5178,12 @@ func (a *app) saveAndActivateConfig(cfg *model.Config, activate bool) error {
 		}
 		var err error
 		if effectiveActivate {
+			a.selectionCommitMu.Lock()
 			err = a.store.SavePreparedAndSelectConfig(p)
+			if err == nil {
+				a.selectionCommitSeq.Add(1)
+			}
+			a.selectionCommitMu.Unlock()
 		} else {
 			err = a.store.SavePreparedConfig(p)
 		}
@@ -7010,7 +7513,7 @@ func (a *app) importDroppedFileAsync(pathCopy string, winGen uint64) {
 				finish()
 				return
 			}
-			a.commitPreparedNewConfigForEpoch(epoch, prepared, nil, a.dispatch, func(saved *model.Config) {
+			a.commitPreparedNewConfigForEpochWithActivate(epoch, prepared, nil, true, a.dispatch, func(saved *model.Config) {
 				finish()
 				a.recordRecentFiles(a.baseContext(), []string{abs}, winScopeMain)
 				a.setNotice(fmt.Sprintf(i18n.T(a.settings.language, "已导入拖入文件「%s」（%d 个频道）"), saved.DisplayTitle(), saved.ChannelCount), false)
@@ -8755,8 +9258,10 @@ func (a *app) desktopVideoChannel(path string) (model.Channel, string, bool) {
 func (a *app) openDesktopFile(path string, openMainWindow func() *mygo.Window) bool {
 	switch classifyDroppedFile(path) {
 	case droppedFilePlaylist:
-		a.noteLaunchIntent()
-		openMainWindow()
+		a.launchIntentHandled.Store(true)
+		if openMainWindow != nil {
+			openMainWindow()
+		}
 		importDroppedPlaylist(a, path, a.currentMainWinGen())
 	case droppedFileVideo:
 		ch, cleanPath, ok := a.desktopVideoChannel(path)
@@ -8771,10 +9276,20 @@ func (a *app) openDesktopFile(path string, openMainWindow func() *mygo.Window) b
 }
 
 func (a *app) openDesktopVideos(playlist []model.Channel, paths []string) {
+	a.openDesktopVideosForIntent(playlist, paths, 0)
+}
+
+func (a *app) openDesktopVideosForIntent(playlist []model.Channel, paths []string, expectedIntentGen uint64) {
 	if len(playlist) == 0 {
 		return
 	}
-	a.noteLaunchIntent()
+	if expectedIntentGen != 0 {
+		if a.playbackIntentGen.Load() != expectedIntentGen {
+			return
+		}
+	} else {
+		a.noteLaunchIntent()
+	}
 	a.recordRecentFiles(a.baseContext(), paths, winScopePlayer)
 	openDroppedLocalVideo(a, playlist[0], playlist, 0)
 }
@@ -8782,9 +9297,17 @@ func (a *app) openDesktopVideos(playlist []model.Channel, paths []string) {
 // MyGo dispatches each file in a native batch in the same main-loop turn. Gather
 // that batch before opening the player so Finder and Dock opens keep every video.
 func (a *app) desktopOpenFileHandler(openMainWindow func() *mygo.Window, post func(func())) func(string) {
+	handle := a.desktopOpenFileIntentHandler(openMainWindow, post)
+	return func(path string) {
+		handle(path, 0)
+	}
+}
+
+func (a *app) desktopOpenFileIntentHandler(openMainWindow func() *mygo.Window, post func(func())) func(string, uint64) {
 	var pending []model.Channel
 	var recent []string
-	return func(path string) {
+	var batchIntentGen uint64
+	return func(path string, intentGen uint64) {
 		if classifyDroppedFile(path) != droppedFileVideo {
 			a.openDesktopFile(path, openMainWindow)
 			return
@@ -8793,17 +9316,54 @@ func (a *app) desktopOpenFileHandler(openMainWindow func() *mygo.Window, post fu
 		if !ok {
 			return
 		}
-		a.noteLaunchIntent()
+		if intentGen == 0 {
+			intentGen = a.nextLaunchIntent()
+		}
+		// Successive Finder deliveries of one native batch claim consecutive
+		// generations. A gap means another playback intent (a second-instance
+		// media open, a user channel change, …) intervened, so the earlier
+		// files belong to a superseded batch and must not join this playlist.
+		if len(pending) > 0 && intentGen != batchIntentGen+1 {
+			pending, recent = nil, nil
+			batchIntentGen = 0
+		}
+		batchIntentGen = intentGen
 		pending = append(pending, ch)
 		recent = append(recent, clean)
 		if len(pending) == 1 {
 			post(func() {
-				playlist, paths := pending, recent
-				pending, recent = nil, nil
-				a.openDesktopVideos(playlist, paths)
+				playlist, paths, gen := pending, recent, batchIntentGen
+				pending, recent, batchIntentGen = nil, nil, 0
+				if a.playbackIntentGen.Load() != gen {
+					return
+				}
+				a.openDesktopVideosForIntent(playlist, paths, gen)
 			})
 		}
 	}
+}
+
+func isKnownDesktopActionFlag(arg string) bool {
+	switch arg {
+	case "--quick-play", "--browser", "--split", "--settings":
+		return true
+	}
+	return false
+}
+
+// isSkippedDesktopLaunchFlag reports whether arg is a CLI flag that must not
+// be treated as a media/playlist file path. Known app flags, double-dash flags,
+// macOS LaunchServices "-psn_..." tokens, and unknown single-dash flags are
+// skipped, while supported relative filenames starting with '-' (such as
+// "-episode.mp4" or "-channels.m3u") are preserved for background probing.
+func isSkippedDesktopLaunchFlag(arg string) bool {
+	if !strings.HasPrefix(arg, "-") {
+		return false
+	}
+	if arg == "-" || strings.HasPrefix(arg, "--") || strings.HasPrefix(arg, "-psn_") {
+		return true
+	}
+	return classifyDroppedFile(arg) == droppedFileUnknown
 }
 
 // MyGo v0.10 runs fileArgs on the UI thread after our launch callbacks. Take
@@ -8812,10 +9372,13 @@ func (a *app) desktopOpenFileHandler(openMainWindow func() *mygo.Window, post fu
 func takeDesktopLaunchArgs(replay []string) []string {
 	args := slices.Clone(replay)
 	for i, arg := range args {
-		scheme, _, hasScheme := strings.Cut(arg, ":")
-		if hasScheme && (strings.EqualFold(scheme, "aptv") || strings.EqualFold(scheme, "binggantv") || strings.EqualFold(scheme, "kankan")) {
+		if arg == "" || isKnownDesktopActionFlag(arg) || isSkippedDesktopLaunchFlag(arg) {
 			continue
 		}
+		if desktopURLLinkScheme(arg) != "" {
+			continue
+		}
+		scheme, _, _ := strings.Cut(arg, ":")
 		if strings.EqualFold(scheme, "file") || classifyDroppedFile(arg) != droppedFileUnknown {
 			replay[i] = ""
 		}
@@ -8823,17 +9386,43 @@ func takeDesktopLaunchArgs(replay []string) []string {
 	return args
 }
 
+// desktopURLLinkScheme reports the lower-case scheme of a supported app deep
+// link. url.Parse (and therefore model.ParseDeepLink) accepts `kankan://host…`,
+// `kankan:/path…` and the opaque `kankan:action…`, so every launch path that
+// decides whether an argument is a link or a file — argv routing, playback
+// intent classification and replay de-duplication — must use this one
+// classifier instead of looking for "://".
+func desktopURLLinkScheme(target string) string {
+	scheme, rest, ok := strings.Cut(target, ":")
+	if !ok || scheme == "" || rest == "" {
+		return ""
+	}
+	switch strings.ToLower(scheme) {
+	case "aptv", "binggantv", "kankan":
+		return strings.ToLower(scheme)
+	}
+	return ""
+}
+
+// desktopPlayLinkTarget reports whether target is a play deep link the
+// playback handler will accept: a supported network stream URL. A rejected
+// play link opens nothing, so it must not claim playback intent or cancel a
+// pending local-file probe before handleDeepLink refuses it.
+func desktopPlayLinkTarget(target string) bool {
+	dl, err := model.ParseDeepLink(target)
+	return err == nil && dl.Action == "play" && m3u.IsSupportedStreamURL(dl.URL)
+}
+
 func desktopLaunchTargets(args []string, workingDir string) (targets []string) {
 	for _, arg := range args {
-		switch arg {
-		case "--quick-play", "--browser", "--split", "--settings":
+		if isKnownDesktopActionFlag(arg) {
 			targets = append(targets, arg)
 			continue
 		}
-		if arg == "" || strings.HasPrefix(arg, "-") {
+		if arg == "" || isSkippedDesktopLaunchFlag(arg) {
 			continue
 		}
-		if launchEchoKeyFor(arg).kind == "url" {
+		if desktopURLLinkScheme(arg) != "" {
 			targets = append(targets, arg)
 			continue
 		}
@@ -8860,7 +9449,32 @@ func desktopLaunchTargets(args []string, workingDir string) (targets []string) {
 	return
 }
 
+// desktopLaunchTargetsHaveMedia reports whether any target is an explicit media
+// choice: a local file path or a play deep link. Other deep links (add, remote,
+// blank, …) and malformed links are launch actions too, but they choose no
+// media, so they must not bump the playback intent or cancel a pending file
+// probe — the same rule onOpenURL applies to replayed links.
+func desktopLaunchTargetsHaveMedia(targets []string) bool {
+	for _, target := range targets {
+		if isKnownDesktopActionFlag(target) {
+			continue
+		}
+		if desktopURLLinkScheme(target) != "" {
+			if desktopPlayLinkTarget(target) {
+				return true
+			}
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 func (a *app) handleDesktopLaunchArgs(args []string, workingDir string, openMainWindow func() *mygo.Window, reserveEchoes ...func([]string)) []string {
+	return a.handleDesktopLaunchArgsForIntent(args, workingDir, openMainWindow, 0, reserveEchoes...)
+}
+
+func (a *app) handleDesktopLaunchArgsForIntent(args []string, workingDir string, openMainWindow func() *mygo.Window, intentGen uint64, reserveEchoes ...func([]string)) []string {
 	targets := desktopLaunchTargets(args, workingDir)
 	for _, reserve := range reserveEchoes {
 		reserve(targets)
@@ -8871,8 +9485,21 @@ func (a *app) handleDesktopLaunchArgs(args []string, workingDir string, openMain
 		}
 		return nil
 	}
-	a.noteLaunchIntent()
-	// Flags and deep links have no filesystem dependency.
+	hasMedia := desktopLaunchTargetsHaveMedia(targets)
+	staleMedia := false
+	if hasMedia {
+		if intentGen != 0 {
+			staleMedia = a.playbackIntentGen.Load() != intentGen
+		} else {
+			intentGen = a.nextLaunchIntent()
+		}
+	} else {
+		a.launchIntentHandled.Store(true)
+	}
+	// Flags and deep links have no filesystem dependency. A superseded batch
+	// still routes everything that chooses no media - flags and non-play links -
+	// because a newer playback request replaces only the media choice, not the
+	// independent actions delivered with it.
 	var paths []string
 	for _, target := range targets {
 		switch target {
@@ -8885,9 +9512,12 @@ func (a *app) handleDesktopLaunchArgs(args []string, workingDir string, openMain
 		case "--settings":
 			a.openSettingsWindow()
 		default:
-			if launchEchoKeyFor(target).kind == "url" {
+			if desktopURLLinkScheme(target) != "" {
+				if staleMedia && desktopPlayLinkTarget(target) {
+					continue
+				}
 				a.handleDeepLink(target)
-			} else {
+			} else if !staleMedia {
 				paths = append(paths, target)
 			}
 		}
@@ -8895,9 +9525,16 @@ func (a *app) handleDesktopLaunchArgs(args []string, workingDir string, openMain
 	if len(paths) == 0 {
 		return targets
 	}
+	if hasMedia {
+		// A play deep link in this batch bumped the intent while the loop above
+		// called handleDeepLink. This runs synchronously on the UI thread, so only
+		// this batch's own link can have moved it: adopt the current generation so
+		// the batch's file probe is not dropped as superseded by its own URL.
+		intentGen = a.playbackIntentGen.Load()
+	}
 
 	ctx, cancel := context.WithCancel(a.baseContext())
-	a.launchFileCancel = cancel
+	a.setLaunchFileCancel(intentGen, cancel)
 	work := func() {
 		var accepted []string
 		for _, path := range paths {
@@ -8914,16 +9551,15 @@ func (a *app) handleDesktopLaunchArgs(args []string, workingDir string, openMain
 		a.dispatch(func() {
 			// A newer launch or user playback action cancels this generation,
 			// even if the worker had already queued its result.
-			if ctx.Err() != nil || a.isShuttingDown() {
+			if ctx.Err() != nil || a.isShuttingDown() || a.playbackIntentGen.Load() != intentGen {
 				return
 			}
-			a.launchFileCancel = nil
-			cancel()
+			a.clearLaunchFileCancel(intentGen, cancel)
 			if len(accepted) == 0 && len(paths) == len(targets) && openMainWindow != nil {
 				openMainWindow()
 				return
 			}
-			a.routeDesktopLaunchFiles(accepted, openMainWindow)
+			a.routeDesktopLaunchFilesForIntent(accepted, openMainWindow, intentGen)
 		})
 	}
 	if a.hasDispatcher() {
@@ -8935,6 +9571,10 @@ func (a *app) handleDesktopLaunchArgs(args []string, workingDir string, openMain
 }
 
 func (a *app) routeDesktopLaunchFiles(paths []string, openMainWindow func() *mygo.Window) {
+	a.routeDesktopLaunchFilesForIntent(paths, openMainWindow, 0)
+}
+
+func (a *app) routeDesktopLaunchFilesForIntent(paths []string, openMainWindow func() *mygo.Window, intentGen uint64) {
 	var videos []model.Channel
 	var recentVideos []string
 	for _, path := range paths {
@@ -8945,7 +9585,7 @@ func (a *app) routeDesktopLaunchFiles(paths []string, openMainWindow func() *myg
 			recentVideos = append(recentVideos, clean)
 		}
 	}
-	a.openDesktopVideos(videos, recentVideos)
+	a.openDesktopVideosForIntent(videos, recentVideos, intentGen)
 }
 
 // launchEchoFileTargetForOS normalizes a local file path for launch-echo deduplication.
@@ -8971,11 +9611,10 @@ type launchEchoKey struct {
 // echo. A deep link is a "url" echo, anything else a "file" echo, which keeps a file whose name
 // happens to look like a link from consuming the link's echo.
 func launchEchoKeyFor(target string) launchEchoKey {
-	if target == "" || strings.HasPrefix(target, "-") {
+	if target == "" || isKnownDesktopActionFlag(target) || isSkippedDesktopLaunchFlag(target) {
 		return launchEchoKey{}
 	}
-	if scheme, _, isURL := strings.Cut(target, "://"); isURL &&
-		(strings.EqualFold(scheme, "aptv") || strings.EqualFold(scheme, "binggantv") || strings.EqualFold(scheme, "kankan")) {
+	if desktopURLLinkScheme(target) != "" {
 		return launchEchoKey{kind: "url", target: target}
 	}
 	return launchEchoKey{kind: "file", target: launchEchoFileTargetForOS(target, runtime.GOOS)}
@@ -9008,27 +9647,268 @@ func (echoes launchEchoes) consume(key launchEchoKey) bool {
 	return true
 }
 
+func addLaunchEchoes(dst *launchEchoes, opened []string, afterReplay func(func())) {
+	if len(opened) == 0 {
+		return
+	}
+	if *dst == nil {
+		*dst = make(launchEchoes)
+	}
+	added := 0
+	for _, target := range opened {
+		if key := launchEchoKeyFor(target); key.kind != "" {
+			(*dst)[key]++
+			added++
+		}
+	}
+	if added != 0 && afterReplay != nil {
+		echoes := *dst
+		afterReplay(func() { clear(echoes) })
+	}
+}
+
+// desktopLaunchCoordinator buffers OS file/URL/second-instance/activate events
+// that arrive before MyGo's WhenReady finishes initializing the main window
+// (preventing pre-ready mygo.NewWindow panics on macOS OnOpenFile and Windows
+// OnSecondInstance), while still suppressing synchronous MyGo replay echoes
+// immediately and draining buffered events in FIFO order once ready.
+type desktopLaunchCoordinator struct {
+	app                   *app
+	openMainWindow        func() *mygo.Window
+	post                  func(func())
+	openDesktopFileIntent func(string, uint64)
+	startupEchoes         launchEchoes
+	secondInstanceEchoes  launchEchoes
+	// startupIntentGen is the playback intent claimed for the startup argv
+	// before any launch callback was enabled. When a pre-ready second-instance
+	// or file request claims a newer generation, the readiness handler drops
+	// the older startup argv instead of assigning a fresh generation that
+	// would cancel the newer request.
+	startupIntentGen uint64
+
+	mu      sync.Mutex
+	ready   bool
+	pending []func()
+}
+
+func newDesktopLaunchCoordinator(a *app, openMainWindow func() *mygo.Window, post func(func())) *desktopLaunchCoordinator {
+	if post == nil {
+		post = func(fn func()) { fn() }
+	}
+	return &desktopLaunchCoordinator{
+		app:                   a,
+		openMainWindow:        openMainWindow,
+		post:                  post,
+		openDesktopFileIntent: a.desktopOpenFileIntentHandler(openMainWindow, post),
+	}
+}
+
+func (c *desktopLaunchCoordinator) consumeEcho(key launchEchoKey) bool {
+	return c.secondInstanceEchoes.consume(key) || c.startupEchoes.consume(key)
+}
+
+func (c *desktopLaunchCoordinator) runOrQueue(fn func()) {
+	if fn == nil {
+		return
+	}
+	c.mu.Lock()
+	if !c.ready {
+		c.pending = append(c.pending, fn)
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Unlock()
+	fn()
+}
+
+func (c *desktopLaunchCoordinator) markReadyAndDrain() {
+	for {
+		c.mu.Lock()
+		c.ready = true
+		pending := c.pending
+		c.pending = nil
+		c.mu.Unlock()
+		if len(pending) == 0 {
+			return
+		}
+		for _, fn := range pending {
+			fn()
+		}
+	}
+}
+
+func (c *desktopLaunchCoordinator) onSecondInstance(args []string, workingDir string) {
+	// Always claim file arguments and reserve replay echoes synchronously:
+	// MyGo replays deliverArgs(args, workingDir) immediately after this callback.
+	taken := takeDesktopLaunchArgs(args)
+	targets := desktopLaunchTargets(taken, workingDir)
+	var intentGen uint64
+	if len(targets) > 0 {
+		if desktopLaunchTargetsHaveMedia(targets) {
+			intentGen = c.app.nextLaunchIntent()
+		} else {
+			c.app.launchIntentHandled.Store(true)
+		}
+		addLaunchEchoes(&c.secondInstanceEchoes, targets, c.post)
+	}
+	c.runOrQueue(func() {
+		c.app.handleDesktopLaunchArgsForIntent(taken, workingDir, c.openMainWindow, intentGen)
+	})
+}
+
+func (c *desktopLaunchCoordinator) onOpenURL(rawURL string) {
+	if c.consumeEcho(launchEchoKey{kind: "url", target: rawURL}) {
+		return
+	}
+	// Assign monotonic playback intent only for playback deep links so a
+	// config add/edit deep link never cancels a concurrent local-video open.
+	// A play link the handler will reject (unsupported stream URL) chooses no
+	// media either, so it must not claim an intent that would discard a
+	// pending local-file probe.
+	var intentGen uint64
+	if desktopPlayLinkTarget(rawURL) {
+		intentGen = c.app.nextLaunchIntent()
+	}
+	c.runOrQueue(func() {
+		if intentGen != 0 && c.app.playbackIntentGen.Load() != intentGen {
+			return
+		}
+		c.app.handleDeepLink(rawURL)
+	})
+}
+
+func (c *desktopLaunchCoordinator) onOpenFile(path string) {
+	if c.consumeEcho(launchEchoKey{kind: "file", target: launchEchoFileTargetForOS(path, runtime.GOOS)}) {
+		return
+	}
+	var intentGen uint64
+	switch classifyDroppedFile(path) {
+	case droppedFileVideo:
+		// Assign playback intent at arrival time rather than when the deferred
+		// Finder batch callback eventually runs, so a newer second-instance
+		// open always supersedes an older buffered video batch.
+		intentGen = c.app.nextLaunchIntent()
+	case droppedFilePlaylist:
+		c.app.launchIntentHandled.Store(true)
+	}
+	c.runOrQueue(func() {
+		c.openDesktopFileIntent(path, intentGen)
+	})
+}
+
+func (c *desktopLaunchCoordinator) onActivate(hasVisibleWindows bool) {
+	if !hasVisibleWindows {
+		c.runOrQueue(func() {
+			if c.openMainWindow != nil {
+				c.openMainWindow()
+			}
+		})
+	}
+}
+
+// claimStartupIntent reserves the startup argv's playback intent before any
+// launch callback is registered. handleStartupArgs reuses the generation at
+// readiness, so a pre-ready OS playback request (second instance, URL, or
+// file) that claims a newer generation supersedes the older argv instead of
+// being cancelled by a fresh generation claimed when readiness drains.
+func (c *desktopLaunchCoordinator) claimStartupIntent(rawArgs []string, workingDir string) {
+	if len(rawArgs) == 0 {
+		return
+	}
+	// Take from a copy: takeDesktopLaunchArgs clears file arguments in the
+	// slice it is given, and handleStartupArgs still needs the original
+	// os.Args slice intact to hand to MyGo's replay pass.
+	targets := desktopLaunchTargets(takeDesktopLaunchArgs(slices.Clone(rawArgs)), workingDir)
+	if len(targets) == 0 {
+		return
+	}
+	if desktopLaunchTargetsHaveMedia(targets) {
+		c.startupIntentGen = c.app.nextLaunchIntent()
+	} else {
+		c.app.launchIntentHandled.Store(true)
+	}
+}
+
+// handleStartupArgs takes ownership of CLI file arguments on macOS, Linux, and
+// Windows before MyGo's queued launchArgs() pass can call os.Stat on the UI
+// thread, restoring rawArgs after replay and probing files off the UI thread.
+func (c *desktopLaunchCoordinator) handleStartupArgs(goos string, rawArgs []string, workingDir string, afterReplay func(func())) {
+	if (goos != "linux" && goos != "windows" && goos != "darwin") || len(rawArgs) == 0 {
+		return
+	}
+	startupArgs := takeDesktopLaunchArgs(rawArgs)
+	if !slices.Equal(rawArgs, startupArgs) && afterReplay != nil {
+		afterReplay(func() { copy(rawArgs, startupArgs) })
+	}
+	if len(desktopLaunchTargets(startupArgs, workingDir)) == 0 {
+		return
+	}
+	c.app.handleDesktopLaunchArgsForIntent(startupArgs, workingDir, c.openMainWindow, c.startupIntentGen, func(targets []string) {
+		addLaunchEchoes(&c.startupEchoes, targets, afterReplay)
+	})
+}
+
+// dbRecoveredBackupDisplay formats the quarantined corrupt database path for
+// user-facing recovery notices, preserving the unique quarantine subdirectory
+// name (e.g. "binggantv.db.corrupt-123456/binggantv.db") when present.
+func dbRecoveredBackupDisplay(backupPath string) string {
+	clean := filepath.Clean(strings.TrimSpace(backupPath))
+	if clean == "" || clean == "." {
+		return ""
+	}
+	base := filepath.Base(clean)
+	dir := filepath.Dir(clean)
+	parent := filepath.Base(dir)
+	if parent != "" && parent != "." && parent != string(filepath.Separator) {
+		lowerParent := strings.ToLower(parent)
+		if strings.Contains(lowerParent, ".corrupt") || strings.Contains(lowerParent, "quarantine") {
+			return filepath.Join(parent, base)
+		}
+	}
+	return base
+}
+
 // dbRecoveredNotice is the startup notice for a quarantined corrupt database.
 // It is one complete format template so every locale can agree the database —
 // not the backup file — is what was rebuilt.
 func dbRecoveredNotice(lang, backupPath string) string {
-	return fmt.Sprintf(i18n.T(lang, "检测到本地数据库损坏，已隔离备份至 %s 并重建数据库"), filepath.Base(backupPath))
+	return fmt.Sprintf(i18n.T(lang, "检测到本地数据库损坏，已隔离备份至 %s 并重建数据库"), dbRecoveredBackupDisplay(backupPath))
+}
+
+func runDesktopLifecycle(st io.Closer, run func() error, cleanup func()) error {
+	if st != nil {
+		defer st.Close()
+	}
+	var runErr error
+	if run != nil {
+		runErr = run()
+	}
+	if cleanup != nil {
+		cleanup()
+	}
+	return runErr
 }
 
 func main() {
+	if err := runMain(); err != nil {
+		log.Print(err)
+		os.Exit(1)
+	}
+}
+
+func runMain() error {
 	if !mygo.App.RequestSingleInstanceLock() {
-		return
+		return nil
 	}
 
 	dbPath, err := store.DefaultDBPath()
 	if err != nil {
-		log.Fatalf("resolve db path: %v", err)
+		return fmt.Errorf("resolve db path: %w", err)
 	}
 	st, recoveredBackup, err := store.OpenOrRecover(dbPath)
 	if err != nil {
-		log.Fatalf("open store: %v", err)
+		return fmt.Errorf("open store: %w", err)
 	}
-	defer st.Close()
 
 	a := newAppWithStore(st)
 	if recoveredBackup != "" {
@@ -9041,40 +9921,26 @@ func main() {
 
 	// MyGo v0.10 replays second-instance arguments synchronously after OnSecondInstance.
 	// Cold-start replay runs on the queue after the initial WhenReady callbacks return.
-	var startupEchoes, secondInstanceEchoes launchEchoes
-	consumeLaunchEcho := func(key launchEchoKey) bool {
-		return secondInstanceEchoes.consume(key) || startupEchoes.consume(key)
+	// Pre-ready OS callbacks are queued until WhenReady finishes creating the main window.
+	launchCoord := newDesktopLaunchCoordinator(a, wm.openMainWindow, mygo.App.WhenReady)
+	// Claim the startup argv's playback intent before any launch callback can
+	// run: a pre-ready second-instance open or URL that claims a newer
+	// generation must supersede the older argv, not be cancelled by a fresh
+	// generation claimed when readiness drains.
+	startupArgs := os.Args[1:]
+	startupCwd, _ := os.Getwd()
+	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" || runtime.GOOS == "windows" {
+		launchCoord.claimStartupIntent(startupArgs, startupCwd)
 	}
-	mygo.App.OnSecondInstance(func(args []string, workingDir string) {
-		a.handleDesktopLaunchArgs(takeDesktopLaunchArgs(args), workingDir, wm.openMainWindow, func(targets []string) {
-			secondInstanceEchoes = newLaunchEchoes(targets, mygo.App.WhenReady)
-		})
-	})
-	mygo.App.OnOpenURL(func(rawURL string) {
-		if consumeLaunchEcho(launchEchoKey{kind: "url", target: rawURL}) {
-			return
-		}
-		// Mark the explicit intent before routing, so deferred startup auto-play
-		// never overrides the deep link the user actually asked to open.
-		a.noteLaunchIntent()
-		a.handleDeepLink(rawURL)
-	})
-	openDesktopFile := a.desktopOpenFileHandler(wm.openMainWindow, mygo.App.WhenReady)
-	mygo.App.OnOpenFile(func(path string) {
-		if !consumeLaunchEcho(launchEchoKey{kind: "file", target: launchEchoFileTargetForOS(path, runtime.GOOS)}) {
-			openDesktopFile(path)
-		}
-	})
+	mygo.App.OnSecondInstance(launchCoord.onSecondInstance)
+	mygo.App.OnOpenURL(launchCoord.onOpenURL)
+	mygo.App.OnOpenFile(launchCoord.onOpenFile)
 	mygo.App.OnWindowAllClosed(func() {
 		if runtime.GOOS != "darwin" {
 			mygo.App.Quit()
 		}
 	})
-	mygo.App.OnActivate(func(hasVisibleWindows bool) {
-		if !hasVisibleWindows {
-			wm.openMainWindow()
-		}
-	})
+	mygo.App.OnActivate(launchCoord.onActivate)
 	// macOS reports foreground transitions separately from Dock reactivation.
 	// Windows and Linux handle them through the debounced window focus callback.
 	if runtime.GOOS == "darwin" {
@@ -9114,18 +9980,14 @@ func main() {
 		cleanupOS = wm.initDesktopOSIntegration()
 		cleanupMediaPower = a.initDesktopMediaAndPower()
 		wm.openMainWindow()
-		if (runtime.GOOS == "linux" || runtime.GOOS == "windows") && len(os.Args) > 1 {
-			cwd, _ := os.Getwd()
-			startupArgs := takeDesktopLaunchArgs(os.Args[1:])
+		if len(startupArgs) > 0 {
 			// Restore argv after MyGo's queued launchArgs pass (e.g. for relaunch).
 			afterReplay := func(fn func()) {
 				mygo.App.WhenReady(func() { mygo.App.WhenReady(fn) })
 			}
-			afterReplay(func() { copy(os.Args[1:], startupArgs) })
-			a.handleDesktopLaunchArgs(startupArgs, cwd, wm.openMainWindow, func(targets []string) {
-				startupEchoes = newLaunchEchoes(targets, afterReplay)
-			})
+			launchCoord.handleStartupArgs(runtime.GOOS, startupArgs, startupCwd, afterReplay)
 		}
+		launchCoord.markReadyAndDrain()
 		a.startAutoRefreshScheduler(schedulerCtx)
 		a.startMemoryPressureGuard(schedulerCtx)
 		// Built-in logo indexing scans several directories; keep it off the startup
@@ -9145,12 +10007,10 @@ func main() {
 			a.scheduleLaunchAutoPlay()
 		}
 	})
-	runErr := mygo.App.Run()
-	cancelScheduler()
-	wm.closeDispatch()
-	cleanupDesktop()
-	a.shutdown()
-	if runErr != nil {
-		log.Fatal(runErr)
-	}
+	return runDesktopLifecycle(st, mygo.App.Run, func() {
+		cancelScheduler()
+		wm.closeDispatch()
+		cleanupDesktop()
+		a.shutdown()
+	})
 }

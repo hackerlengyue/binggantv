@@ -26,6 +26,7 @@ import (
 	"binggantv/internal/model"
 	"binggantv/internal/netx"
 	"binggantv/internal/preview"
+	"binggantv/internal/source"
 )
 
 func svgFillIcon(shapes string) *ui.SVG {
@@ -1819,6 +1820,70 @@ func (a *app) renderDestructiveConfirm(c *ui.Context, key string, open *bool, ti
 	})
 }
 
+// resolveRecentChannel looks up the live channel entry in its owning config by
+// configID + entryID so refreshed subscription URLs and headers are used instead
+// of a stale recently_played snapshot. Falls back to the stored snapshot when the
+// config is missing, detached (e.g. edited to another portal/account), or no
+// longer contains that entry.
+func (a *app) resolveRecentChannel(rec model.RecentlyPlay) model.Channel {
+	ch := rec.Channel
+	cfgID := strings.TrimSpace(rec.ConfigID)
+	if cfgID == "" || len(ch) == 0 {
+		return ch
+	}
+	cfg := a.findConfigByID(cfgID)
+	if cfg == nil {
+		return ch
+	}
+	lookupCfg := cfg
+	memberID := ""
+	if cfg.Type == model.ConfigTypeMerge {
+		// Merge-config members carry materialized Xtream/Stalker identity, which
+		// makes IsDetachedSourceSnapshot reject the merge config itself. Resolve the
+		// member that produced this route (KeyMergeSourceID) and hydrate the entry
+		// from the member's live playlist instead.
+		memberID = strings.TrimSpace(ch[model.KeyMergeSourceID])
+		member := a.findConfigByID(memberID)
+		if member == nil || member.Archive || member.Type == model.ConfigTypeMerge {
+			return ch
+		}
+		lookupCfg = member
+	}
+	if source.IsDetachedSourceSnapshot(lookupCfg, ch) {
+		return ch
+	}
+	entryID := ch.EntryID()
+	if entryID == "" {
+		return ch
+	}
+	if len(lookupCfg.Channels) == 0 && lookupCfg.ChannelCount > 0 {
+		a.ensureConfigChannelsLoaded(lookupCfg.ID)
+	}
+	for _, candidate := range lookupCfg.Channels {
+		if candidate.EntryID() == entryID {
+			if lookupCfg != cfg {
+				// The member's raw entry has no merge-materialized headers or proxy
+				// policy yet. Snapshot it against the member config (the same pass
+				// BuildMergeResult applies) and restore the merge provenance so
+				// playback keeps the member's headers and the route stays attributed.
+				fresh := source.SnapshotChannelWithSource(candidate, lookupCfg)
+				if memberID != "" {
+					fresh[model.KeyMergeSourceID] = memberID
+				}
+				// The merge built alternate routes from the member snapshot; the
+				// member config itself does not carry them, so keep the stored
+				// alternates or a refreshed entry silently loses its other routes.
+				if subs := ch.SubChannels(); len(subs) > 0 {
+					fresh.SetSubChannels(subs)
+				}
+				return fresh
+			}
+			return candidate
+		}
+	}
+	return ch
+}
+
 // renderRecentlyPlayedStrip renders the capped 最近播放 pills and the 清空 action.
 func (a *app) renderRecentlyPlayedStrip(c *ui.Context, tk *theme.Tokens) {
 	visibleRecent := a.recentPlayed
@@ -1842,11 +1907,16 @@ func (a *app) renderRecentlyPlayedStrip(c *ui.Context, tk *theme.Tokens) {
 					}).MaxWidth(160).Clip().Clicked() {
 						recentChs := make([]model.Channel, len(visibleRecent))
 						recentCfgIDs := make([]string, len(visibleRecent))
-						for i, r := range visibleRecent {
-							recentChs[i] = r.Channel
-							recentCfgIDs[i] = r.ConfigID
+						for j, r := range visibleRecent {
+							recentChs[j] = a.resolveRecentChannel(r)
+							recentCfgIDs[j] = r.ConfigID
 						}
-						a.openChannelInPlayerWithPlaylistConfigIDs(rec.ConfigID, rec.Channel, recentChs, recentCfgIDs, i)
+						launchCh, ok := a.guardDLNAHistoryReplayChannel(recentChs[i])
+						if !ok {
+							return
+						}
+						recentChs[i] = launchCh
+						a.openChannelInPlayerWithPlaylistConfigIDs(rec.ConfigID, launchCh, recentChs, recentCfgIDs, i)
 					}
 				}
 			})
@@ -1858,11 +1928,15 @@ func (a *app) renderRecentlyPlayedStrip(c *ui.Context, tk *theme.Tokens) {
 			if a.isShuttingDown() {
 				return
 			}
-			if !a.storeRestoreMu.TryRLock() {
+			if a.storeRestorePending.Load() || !a.storeRestoreMu.TryRLock() {
 				a.setNotice(a.locText("清空最近播放失败：")+a.locText("正在导入..."), true)
 				return
 			}
 			defer a.storeRestoreMu.RUnlock()
+			if a.storeRestorePending.Load() {
+				a.setNotice(a.locText("清空最近播放失败：")+a.locText("正在导入..."), true)
+				return
+			}
 			if a.store != nil {
 				if !a.beginStoreWrite() {
 					return
@@ -2262,7 +2336,9 @@ func (a *app) renderFavoritesPage(c *ui.Context) {
 			fmt.Sprintf(tr("删除后无法恢复，确定删除选中的 %d 个频道吗？"), extra.batchDeleteCount),
 			tr("确认删除"),
 			func() {
-				_ = a.batchDeleteFavorites(slices.Clone(extra.batchDeleteIDs))
+				if err := a.batchDeleteFavorites(slices.Clone(extra.batchDeleteIDs)); err != nil {
+					a.noticeChannelStoreWriteRefusal(err)
+				}
 			})
 		if !extra.batchDeleteConfirmOpen {
 			a.clearBatchDeleteConfirm(extra)
@@ -2744,7 +2820,9 @@ func (a *app) buildChannelMenu(m *ui.Menu, cfgID string, ch model.Channel, items
 	if m.Item(favLabel).Chosen() {
 		favKey := itemSelectionID(ch, true)
 		if isFavList && favKey != ch.Key() {
-			_ = a.batchDeleteFavorites([]string{favKey})
+			if err := a.batchDeleteFavorites([]string{favKey}); err != nil {
+				a.noticeChannelStoreWriteRefusal(err)
+			}
 		} else {
 			_ = a.toggleFavoriteFromConfig(cfg, ch)
 		}

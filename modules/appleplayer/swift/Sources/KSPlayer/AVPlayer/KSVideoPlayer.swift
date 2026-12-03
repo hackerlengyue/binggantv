@@ -167,6 +167,7 @@ extension KSVideoPlayer: UIViewRepresentable {
             #if canImport(UIKit)
             onSwipe = nil
             #endif
+            playerLayer?.cancelPendingSourceCommands()
             playerLayer = nil
             delayHide?.cancel()
             delayHide = nil

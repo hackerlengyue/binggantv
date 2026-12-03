@@ -208,6 +208,10 @@ jobs:
           KEYCHAIN_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}
           MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          NOTARY_PROFILE: ${{ secrets.NOTARY_PROFILE }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
           umask 077
           keychain_list="$(security list-keychains -d user)"
@@ -227,6 +231,25 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple: -s \
             -k "$KEYCHAIN_PASSWORD" build.keychain
           security list-keychains -d user -s build.keychain "${existing_keychains[@]}"
+          if [[ -n "${NOTARY_PROFILE:-}" && -n "${APPLE_ID:-}" && -n "${APPLE_TEAM_ID:-}" && -n "${APPLE_APP_PASSWORD:-}" ]]; then
+            keychain_path="$HOME/Library/Keychains/build.keychain-db"
+            [[ -f "$keychain_path" ]] || keychain_path="$HOME/Library/Keychains/build.keychain"
+            # A failed profile import must not abort packaging: the build can
+            # still notarize with the explicit Apple ID credentials. Only mark
+            # the profile usable after notarytool accepted it.
+            if xcrun notarytool store-credentials "$NOTARY_PROFILE" \
+              --keychain "$keychain_path" \
+              --apple-id "$APPLE_ID" \
+              --team-id "$APPLE_TEAM_ID" \
+              --password "$APPLE_APP_PASSWORD" \
+              --no-validate; then
+              printf 'NOTARY_KEYCHAIN=%s\n' "$keychain_path" >> "$GITHUB_ENV"
+              printf 'NOTARY_PROFILE_STORED=1\n' >> "$GITHUB_ENV"
+            else
+              echo "::warning::notarytool store-credentials failed; packaging will use APPLE_ID credentials instead of NOTARY_PROFILE."
+              printf 'NOTARY_PROFILE_STORED=failed\n' >> "$GITHUB_ENV"
+            fi
+          fi
 
       - name: Build package
         env:
@@ -235,10 +258,18 @@ jobs:
           REQUIRE_PORTABLE_BUNDLE: ${{ env.BUNDLE_FFMPEG }}
           CODESIGN_IDENTITY: ${{ secrets.CODESIGN_IDENTITY }}
           NOTARY_PROFILE: ${{ secrets.NOTARY_PROFILE }}
+          NOTARY_KEYCHAIN: ${{ env.NOTARY_KEYCHAIN }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
-        run: ./scripts/package_macos.sh
+        run: |
+          # If importing NOTARY_PROFILE into the build keychain failed, do not
+          # hand the unusable profile to the packager: with Apple ID
+          # credentials present it notarizes directly instead.
+          if [[ "${NOTARY_PROFILE_STORED:-}" == "failed" ]]; then
+            unset NOTARY_PROFILE
+          fi
+          ./scripts/package_macos.sh
 
       - name: Clean up signing certificate and keychain
         if: always()
@@ -261,7 +292,10 @@ jobs:
   package-linux:
     name: Package Linux
     needs: [prepare, test]
-    runs-on: ubuntu-24.04
+    # Ubuntu 22.04 (glibc 2.35) is the oldest supported runtime. Building on
+    # 24.04 would pick up libmpv2 and dependencies that require glibc 2.38 and
+    # fail on 22.04 machines.
+    runs-on: ubuntu-22.04
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -306,11 +340,309 @@ jobs:
           chmod +x "$tools/appimagetool"
           echo "$tools" >> "$GITHUB_PATH"
 
+      - name: Install libmpv for portable bundles
+        shell: bash
+        run: |
+          sudo apt-get update
+          # patchelf writes the relocatable $ORIGIN RUNPATHs for libmpv and its
+          # private dependencies.
+          sudo apt-get install -y --no-install-recommends patchelf
+          # Ubuntu 22.04 ships libmpv1; newer releases ship libmpv2. Install
+          # whichever this runner has so the portable bundle stays on the
+          # glibc 2.35 baseline instead of borrowing a newer runner's libmpv.
+          libmpv_package=""
+          for candidate in libmpv2 libmpv1; do
+            if sudo apt-get install -y --no-install-recommends "$candidate"; then
+              libmpv_package="$candidate"
+              break
+            fi
+            echo "::warning::$candidate is not available on this runner; trying the next package."
+          done
+          if [[ -z "$libmpv_package" ]]; then
+            echo "::error::Could not install libmpv2 or libmpv1." >&2
+            exit 1
+          fi
+          if ! ldconfig_listing="$(ldconfig -p)"; then
+            echo "::error::ldconfig -p failed while locating libmpv." >&2
+            exit 1
+          fi
+          libmpv_so="$(awk '/libmpv\.so\.(2|1)[[:space:]]/ && /x86-64/ { print $NF; exit }' <<<"$ldconfig_listing")"
+          if [[ -z "$libmpv_so" ]]; then
+            for candidate in /usr/lib/x86_64-linux-gnu/libmpv.so.2 /usr/lib/x86_64-linux-gnu/libmpv.so.1; do
+              if [[ -e "$candidate" ]]; then
+                libmpv_so="$candidate"
+                break
+              fi
+            done
+          fi
+          if [[ -n "$libmpv_so" ]]; then
+            libmpv_so="$(readlink -f "$libmpv_so")"
+          fi
+          if [[ -z "$libmpv_so" || ! -f "$libmpv_so" ]]; then
+            echo "::error::Could not locate libmpv.so.2 or libmpv.so.1 after installing $libmpv_package." >&2
+            exit 1
+          fi
+          printf 'LIBMPV_SO=%s\n' "$libmpv_so" >> "$GITHUB_ENV"
+
       - name: Build package
         env:
           REQUIRE_APPIMAGE: "1"
+          REQUIRE_LIBMPV: "1"
+          BUNDLE_LIBMPV_DEPS: "1"
+          LIBMPV_SO: ${{ env.LIBMPV_SO }}
           REQUIRE_PORTABLE_BUNDLE: ${{ env.BUNDLE_FFMPEG }}
         run: ./scripts/package_linux.sh
+
+      - name: Verify bundled libmpv in portable packages
+        shell: bash
+        run: |
+          shopt -s nullglob
+          tarballs=(dist/*.tar.gz)
+          appimages=(dist/*.AppImage)
+          debs=(dist/*.deb)
+          if [[ ${#tarballs[@]} -ne 1 || ${#appimages[@]} -ne 1 || ${#debs[@]} -ne 1 ]]; then
+            echo "::error::Expected one Linux tarball, AppImage, and deb in dist/." >&2
+            exit 1
+          fi
+          # Capture each complete listing before searching it. Piping tar or
+          # dpkg-deb into `grep -q` lets grep exit early, SIGPIPE the producer
+          # and, under `set -o pipefail`, fail the step with 141.
+          if ! tarball_listing="$(tar -tzf "${tarballs[0]}")"; then
+            echo "::error::Could not list portable tarball ${tarballs[0]}." >&2
+            exit 1
+          fi
+          if ! grep -Eq '/lib/libmpv\.so\.(2|1)$' <<<"$tarball_listing"; then
+            echo "::error::Portable tarball ${tarballs[0]} is missing lib/libmpv.so.{2,1}." >&2
+            exit 1
+          fi
+          appimage_abs="$(realpath "${appimages[0]}")"
+          chmod +x "$appimage_abs"
+          extract_dir="$(mktemp -d "$RUNNER_TEMP/appimage-check.XXXXXX")"
+          trap 'rm -rf "$extract_dir"' EXIT
+          (cd "$extract_dir" && "$appimage_abs" --appimage-extract >/dev/null)
+          if [[ ! -f "$extract_dir/squashfs-root/usr/lib/libmpv.so.2" && ! -f "$extract_dir/squashfs-root/usr/lib/libmpv.so.1" ]]; then
+            echo "::error::AppImage ${appimages[0]} is missing usr/lib/libmpv.so.{2,1}." >&2
+            exit 1
+          fi
+          if [[ ! -e "$extract_dir/squashfs-root/usr/bin/lib/libmpv.so.2" && ! -e "$extract_dir/squashfs-root/usr/bin/lib/libmpv.so.1" ]]; then
+            echo "::error::AppImage ${appimages[0]} is missing usr/bin/lib/libmpv.so.{2,1} lookup path." >&2
+            exit 1
+          fi
+          # The portable bundle must run on the Ubuntu 22.04 baseline (glibc
+          # 2.35). The runner is pinned there, and this catches a bundled
+          # library that still references newer GLIBC symbols. Enumeration uses
+          # find with its exit status captured explicitly, every file's header
+          # is read (an unreadable file fails closed), and each ELF is
+          # classified from its program headers: the exact header size, table
+          # offset, entry size and complete bounds are validated first (so a
+          # corrupt header cannot pose as static), then a static ELF without
+          # PT_DYNAMIC, or a validated static PIE (ET_DYN, no PT_INTERP, no
+          # DT_NEEDED and DF_1_PIE), needs no GLIBC scan, while a dynamic ELF
+          # is scanned with objdump -T and must not fail. A single good file
+          # never masks a failed scan, and a payload with no ELF data fails
+          # closed instead of passing vacuously.
+          if ! command -v objdump >/dev/null 2>&1; then
+            echo "::error::objdump not found; cannot verify the glibc baseline." >&2
+            exit 1
+          fi
+          if ! command -v python3 >/dev/null 2>&1; then
+            echo "::error::python3 not found; cannot inspect ELF program headers." >&2
+            exit 1
+          fi
+          verify_glibc_baseline() {
+            local root="$1"
+            local -a dynamic_files=()
+            local candidate listing kind path
+            local find_list kinds
+            local objdump_output=''
+            local glibc_versions newest_glibc static_count=0
+            find_list="$(mktemp "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/glibc-elf-list.XXXXXX")" || {
+              echo "::error::could not create a temporary file for the ELF listing." >&2
+              return 1
+            }
+            if ! find "$root" -type f -print0 >"$find_list"; then
+              echo "::error::find failed while enumerating $root; cannot verify the glibc baseline." >&2
+              rm -f "$find_list"
+              return 1
+            fi
+            while IFS= read -r -d '' candidate; do
+              if [ ! -r "$candidate" ]; then
+                echo "::error::cannot read $candidate; cannot verify the glibc baseline." >&2
+                rm -f "$find_list"
+                return 1
+              fi
+            done < "$find_list"
+            if ! kinds="$(python3 - "$find_list" <<'PY'
+          import os
+          import struct
+          import sys
+
+          with open(sys.argv[1], 'rb') as handle:
+              names = [name for name in handle.read().split(b'\0') if name]
+
+          for raw in names:
+              path = raw.decode('utf-8', 'surrogateescape')
+              try:
+                  with open(path, 'rb') as handle:
+                      ident = handle.read(16)
+                      if len(ident) < 4 or ident[:4] != b'\x7fELF':
+                          continue
+                      if len(ident) < 16 or ident[4] not in (1, 2) or ident[5] not in (1, 2):
+                          raise ValueError('invalid ELF identification')
+                      endian = '<' if ident[5] == 1 else '>'
+                      if ident[4] == 2:
+                          header_format = endian + 'HHIQQQIHHHHHH'
+                          header_size, program_size = 64, 56
+                          program_format = endian + 'IIQQQQQQ'
+                          dynamic_offset_index, dynamic_size_index = 2, 5
+                          dynamic_entry_size = 16
+                          dynamic_format = endian + 'QQ'
+                      else:
+                          header_format = endian + 'HHIIIIIHHHHHH'
+                          header_size, program_size = 52, 32
+                          program_format = endian + 'IIIIIIII'
+                          dynamic_offset_index, dynamic_size_index = 1, 4
+                          dynamic_entry_size = 8
+                          dynamic_format = endian + 'II'
+                      rest = handle.read(header_size - 16)
+                      if len(rest) != header_size - 16:
+                          raise ValueError('truncated ELF header')
+                      (elf_type, _, _, _, program_offset, _, _, header_entry_size,
+                       program_entry_size, program_count, _, _, _) = struct.unpack(header_format, rest)
+                      # e_ehsize must name the exact header this reader parsed.
+                      # A larger value hides a corrupt or truncated header, and
+                      # the program header table may not overlap the declared
+                      # header.
+                      if header_entry_size != header_size:
+                          raise ValueError('invalid ELF header size')
+                      if program_count == 0:
+                          raise ValueError('missing program header table')
+                      if program_entry_size != program_size:
+                          raise ValueError('invalid program header entry size')
+                      if program_offset < header_entry_size:
+                          raise ValueError('invalid program header table offset')
+                      file_size = os.fstat(handle.fileno()).st_size
+                      table_end = program_offset + program_count * program_entry_size
+                      if table_end > file_size:
+                          raise ValueError('program header table extends past the end of the file')
+                      handle.seek(program_offset)
+                      dynamic = None
+                      has_interp = False
+                      for _ in range(program_count):
+                          entry = handle.read(program_entry_size)
+                          if len(entry) < program_size:
+                              raise ValueError('truncated program header table')
+                          fields = struct.unpack(program_format, entry[:program_size])
+                          # PT_INTERP (3) marks a dynamically loaded executable.
+                          if fields[0] == 3:
+                              has_interp = True
+                          # PT_DYNAMIC (2) is what makes a GLIBC requirement possible.
+                          elif fields[0] == 2:
+                              if dynamic is not None:
+                                  raise ValueError('multiple PT_DYNAMIC segments')
+                              dynamic = fields
+                      static_pie = False
+                      if dynamic is not None:
+                          dynamic_offset = dynamic[dynamic_offset_index]
+                          dynamic_size = dynamic[dynamic_size_index]
+                          if dynamic_size == 0 or dynamic_size % dynamic_entry_size != 0:
+                              raise ValueError('invalid PT_DYNAMIC segment size')
+                          if dynamic_offset + dynamic_size > file_size:
+                              raise ValueError('PT_DYNAMIC segment extends past the end of the file')
+                          handle.seek(dynamic_offset)
+                          segment = handle.read(dynamic_size)
+                          if len(segment) != dynamic_size:
+                              raise ValueError('truncated PT_DYNAMIC segment')
+                          pie = False
+                          needed = False
+                          terminated = False
+                          for index in range(dynamic_size // dynamic_entry_size):
+                              tag, value = struct.unpack(
+                                  dynamic_format,
+                                  segment[index * dynamic_entry_size:(index + 1) * dynamic_entry_size])
+                              if tag == 0:
+                                  terminated = True
+                                  break
+                              if tag == 1:
+                                  needed = True
+                              elif tag == 0x6ffffffb and value & 0x08000000:
+                                  pie = True
+                          if not terminated:
+                              raise ValueError('unterminated PT_DYNAMIC segment')
+                          # A static PIE is an ET_DYN executable with no loader
+                          # (PT_INTERP), no shared-library dependency and
+                          # DF_1_PIE set. It is statically linked and has no
+                          # GLIBC symbol requirements, so it must not fail the
+                          # baseline for lacking them.
+                          static_pie = (elf_type == 3 and not has_interp and pie and not needed)
+                      dynamic = dynamic is not None and not static_pie
+                  print(('dynamic' if dynamic else 'static') + '\t' + path)
+              except OSError as exc:
+                  sys.stderr.write('cannot read %s: %s\n' % (path, exc))
+                  sys.exit(1)
+              except (ValueError, struct.error) as exc:
+                  sys.stderr.write('cannot inspect %s: %s\n' % (path, exc))
+                  sys.exit(1)
+          PY
+            )"; then
+              echo "::error::ELF inspection failed; cannot verify the glibc baseline." >&2
+              rm -f "$find_list"
+              return 1
+            fi
+            rm -f "$find_list"
+            while IFS=$'\t' read -r kind path; do
+              case "$kind" in
+              "") continue ;;
+              static) static_count=$((static_count + 1)) ;;
+              dynamic) dynamic_files+=("$path") ;;
+              *) echo "::error::unexpected ELF classification: $kind" >&2; return 1 ;;
+              esac
+            done <<< "$kinds"
+            if [ "${#dynamic_files[@]}" -eq 0 ] && [ "$static_count" -eq 0 ]; then
+              echo "::error::No ELF files were found in the AppImage payload; cannot verify the glibc baseline." >&2
+              return 1
+            fi
+            if [ "${#dynamic_files[@]}" -eq 0 ]; then
+              echo "All $static_count ELF files in the payload are statically linked; no GLIBC requirements."
+              return 0
+            fi
+            for candidate in "${dynamic_files[@]}"; do
+              if ! listing="$(objdump -T "$candidate" 2>/dev/null)"; then
+                echo "::error::objdump -T failed on $candidate; cannot verify the glibc baseline." >&2
+                return 1
+              fi
+              objdump_output+="$listing"$'\n'
+            done
+            glibc_versions="$(grep -o 'GLIBC_[0-9][0-9.]*' <<<"$objdump_output" | sed 's/^GLIBC_//' || true)"
+            if [[ -z "$glibc_versions" ]]; then
+              echo "::error::No GLIBC symbol versions were found in ${#dynamic_files[@]} scanned dynamic ELF files; cannot verify the glibc baseline." >&2
+              return 1
+            fi
+            newest_glibc="$(printf '%s\n2.35\n' "$glibc_versions" | sort -V | tail -n 1)"
+            if [[ "$newest_glibc" != "2.35" ]]; then
+              echo "::error::Bundled libraries require glibc $newest_glibc, newer than the Ubuntu 22.04 baseline 2.35." >&2
+              return 1
+            fi
+          }
+          verify_glibc_baseline "$extract_dir/squashfs-root"
+          depends="$(dpkg-deb -f "${debs[0]}" Depends)"
+          recommends="$(dpkg-deb -f "${debs[0]}" Recommends)"
+          if [[ "$depends" != 'libgtk-3-0 | libgtk-3-0t64, libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37' ]]; then
+            echo "::error::Unexpected .deb Depends: $depends" >&2
+            exit 1
+          fi
+          if [[ "$recommends" != *'libmpv2 | libmpv1'* ]]; then
+            echo "::error::Unexpected .deb Recommends: $recommends" >&2
+            exit 1
+          fi
+          if ! deb_listing="$(dpkg-deb -c "${debs[0]}")"; then
+            echo "::error::Could not list ${debs[0]}." >&2
+            exit 1
+          fi
+          if grep -Eq '/usr/lib/binggantv/lib/libmpv\.so' <<<"$deb_listing"; then
+            echo "::error::Debian package should rely on system libmpv Recommends rather than bundling libmpv." >&2
+            exit 1
+          fi
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
@@ -447,6 +779,88 @@ jobs:
           compression-level: 0
           retention-days: 7
 
+  verify-linux-runtime:
+    name: Verify Linux runtime (relocated, no LD_LIBRARY_PATH)
+    needs: package-linux
+    # Baseline runtime image: the same Ubuntu 22.04 (glibc 2.35) floor the
+    # bundle targets, deliberately without libmpv installed, so the only
+    # libmpv available is the one carried by the tarball. LD_LIBRARY_PATH is
+    # unset during the smoke test, so a missing $ORIGIN RUNPATH cannot be
+    # masked by the build environment.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: binggantv-linux
+          path: ${{ runner.temp }}/linux-artifacts
+
+      - name: Install baseline runtime dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          # The app's documented desktop dependencies plus the host ABI
+          # libraries libmpv is expected to take from the system. libmpv
+          # itself is deliberately NOT installed: the tarball must supply it.
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-3-0 libwebkit2gtk-4.0-37 \
+            libasound2 libpulse0 libvulkan1 \
+            libegl1 libgl1 libgbm1 libdrm2 \
+            libx11-6 libxext6 libxinerama1 libxrandr2 libxss1 libxv1 \
+            libwayland-client0 libwayland-cursor0 libwayland-egl1
+
+      - name: Load bundled libmpv from a relocated prefix
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          artifacts="$RUNNER_TEMP/linux-artifacts"
+          tarballs=("$artifacts"/*.tar.gz)
+          if [[ ${#tarballs[@]} -ne 1 ]]; then
+            echo "::error::Expected one Linux tarball in the downloaded artifacts, found ${#tarballs[@]}." >&2
+            exit 1
+          fi
+
+          extract_dir="$(mktemp -d "$RUNNER_TEMP/linux-extract.XXXXXX")"
+          relocated="$(mktemp -d "$RUNNER_TEMP/linux-relocated.XXXXXX")"
+          trap 'rm -rf "$extract_dir" "$relocated"' EXIT
+          tar -xzf "${tarballs[0]}" -C "$extract_dir" --strip-components=1
+          # Move the extracted tree somewhere else entirely before loading
+          # from it, so nothing can pass through a path recorded at build time.
+          mv "$extract_dir" "$relocated/bundle"
+          bundle="$relocated/bundle"
+
+          if ! ldconfig_listing="$(ldconfig -p)"; then
+            echo "::error::ldconfig -p failed." >&2
+            exit 1
+          fi
+          if grep -Eq 'libmpv\.so' <<<"$ldconfig_listing"; then
+            echo "::error::The baseline runner image unexpectedly provides a system libmpv; the smoke test could not prove the bundled RUNPATH." >&2
+            exit 1
+          fi
+
+          # Collect only the candidates that exist: nullglob does not apply to
+          # literal paths, so listing both names unconditionally would leave
+          # two entries even when the bundle contains one file and fail every
+          # release.
+          bundled=()
+          for candidate in "$bundle"/lib/libmpv.so.2 "$bundle"/lib/libmpv.so.1; do
+            if [[ -e "$candidate" ]]; then
+              bundled+=("$candidate")
+            fi
+          done
+          if [[ ${#bundled[@]} -ne 1 ]]; then
+            echo "::error::Expected exactly one bundled libmpv.so.{2,1} under $bundle/lib, found ${#bundled[@]}." >&2
+            exit 1
+          fi
+
+          # ctypes.CDLL resolves libmpv's NEEDED entries through its $ORIGIN
+          # RUNPATH alone. With LD_LIBRARY_PATH removed, a missing or wrong
+          # RUNPATH fails here instead of being hidden by the build shell.
+          (cd / && env -u LD_LIBRARY_PATH python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' "${bundled[0]}")
+          echo "Loaded bundled libmpv from $bundle without LD_LIBRARY_PATH."
+
   release:
     name: Publish Release
     needs:
@@ -454,6 +868,7 @@ jobs:
       - package-macos
       - package-linux
       - package-windows
+      - verify-linux-runtime
     runs-on: ubuntu-24.04
     # A tag inferred from mygo.json only becomes available after prepare.
     concurrency:

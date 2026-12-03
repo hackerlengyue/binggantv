@@ -43,7 +43,6 @@ import (
 	"binggantv/internal/i18n"
 	"binggantv/internal/model"
 	"binggantv/internal/netx"
-	"binggantv/internal/parser/m3u"
 	"binggantv/internal/player"
 	"binggantv/internal/preview"
 	"binggantv/internal/source"
@@ -86,7 +85,685 @@ var (
 
 	// A job is both the busy flag and the token required to publish its result.
 	settingsAsyncJobs sync.Map // map[settingsJobKey]*settingsJob
+
+	// dlnaGuardProxies holds the active loopback destination-guard proxy per *app for
+	// non-loopback HTTP(S) media pushed via the DLNA receiver so private LAN origins
+	// cannot pivot via redirects, DNS rebinding, or HLS manifests to loopback/IMDS.
+	dlnaGuardProxies sync.Map // map[*app]*dlnaGuardProxy
+
+	// dlnaGuardLastProxy remembers the exact loopback URL and origin of the most
+	// recent guard proxy per *app. The live map entry is deleted on Stop, but
+	// Recently Played still has to recognize that exact URL (host+port+path)
+	// when deciding whether a recorded route belongs to a cast.
+	dlnaGuardLastProxy sync.Map // map[*app]dlnaGuardProxyIdentity
+
+	// dlnaCastGuardJobs deduplicates asynchronous guard-proxy setup per receiver
+	// run and media generation so SetAVTransportURI and the Play that follows it
+	// share one loopback listener.
+	dlnaCastGuardJobs sync.Map // map[dlnaCastGuardJobKey]*dlnaCastGuardJob
+
+	// pendingRestoreCheckpoints stores the playback_progress snapshot committed by a
+	// backup restore while storeRestorePending is true so applyRestoredBackupState
+	// can invalidate and roll back any async checkpoint written during the gap.
+	pendingRestoreCheckpoints sync.Map // map[*app][]model.PlaybackProgress
 )
+
+var (
+	dlnaAWSIPv6IMDSAddr = netip.MustParseAddr("fd00:ec2::254")
+	errDLNAGuardBlocked = errors.New("DLNA media destination blocked")
+)
+
+const maxDLNAGuardPlaylistBytes = 8 << 20
+
+type dlnaGuardProxy struct {
+	mu        sync.Mutex
+	gen       uint64
+	originURL string
+	localURL  string
+	// allowPrivateLAN records the destination policy the proxy was built with so a
+	// hostname-based LAN cast can be distinguished from a public-only one.
+	allowPrivateLAN bool
+	// stopAfter is the context.AfterFunc handle that re-runs stop when the app or
+	// receiver context is canceled. It is written and read under mu because an
+	// already-canceled context can fire the callback before the handle is stored.
+	stopAfter func() bool
+	stopOnce  sync.Once
+	stopped   atomic.Bool
+	stopFn    func()
+}
+
+func (p *dlnaGuardProxy) stop() {
+	if p == nil {
+		return
+	}
+	p.stopOnce.Do(func() {
+		p.stopped.Store(true)
+		p.mu.Lock()
+		stopAfter := p.stopAfter
+		p.mu.Unlock()
+		if stopAfter != nil {
+			stopAfter()
+		}
+		if p.stopFn != nil {
+			p.stopFn()
+		}
+	})
+}
+
+// live reports whether the proxy's listener is still serving.
+func (p *dlnaGuardProxy) live() bool {
+	return p != nil && !p.stopped.Load()
+}
+
+// dlnaGuardProxyIdentity is the exact loopback route a guard proxy served.
+type dlnaGuardProxyIdentity struct {
+	localURL  string
+	originURL string
+}
+
+// dlnaCastGuardJobKey identifies one asynchronous guard-proxy setup. The media
+// generation advances on every SetAVTransportURI and Stop, so a job whose key
+// no longer matches the receiver's current media is stale and must not reach the
+// player.
+type dlnaCastGuardJobKey struct {
+	app      *app
+	recvGen  uint64
+	mediaGen uint64
+}
+
+// dlnaCastGuardJob carries the latest Play request for a SetAVTransportURI that
+// is still resolving its guard proxy. The receive callbacks run on the UI
+// thread, so play is only read and written there.
+type dlnaCastGuardJob struct {
+	play atomic.Bool
+}
+
+func dlnaISATAPEmbeddedIPv4Addr(ip netip.Addr) (netip.Addr, bool) {
+	if !ip.Is6() || ip.Is4In6() {
+		return netip.Addr{}, false
+	}
+	b := ip.As16()
+	if (b[8] != 0 && b[8] != 2) || b[9] != 0 || b[10] != 0x5e || b[11] != 0xfe {
+		return netip.Addr{}, false
+	}
+	return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true
+}
+
+func dlnaHostIsLoopback(host string) bool {
+	norm := source.NormalizeMediaHost(host)
+	if norm == "" {
+		return false
+	}
+	if ip, err := netip.ParseAddr(norm); err == nil {
+		return ip.Unmap().WithZone("").IsLoopback()
+	}
+	return norm == "localhost" || strings.HasSuffix(norm, ".localhost")
+}
+
+func dlnaHostIsPrivateLAN(host string) bool {
+	norm := source.NormalizeMediaHost(host)
+	if norm == "" {
+		return false
+	}
+	if ip, err := netip.ParseAddr(norm); err == nil {
+		ip = ip.Unmap().WithZone("")
+		if ip == dlnaAWSIPv6IMDSAddr || !ip.IsPrivate() {
+			return false
+		}
+		if embedded, ok := dlnaISATAPEmbeddedIPv4Addr(ip); ok {
+			return !source.IsRestrictedMediaAddr(embedded)
+		}
+		return true
+	}
+	return norm == "local" || strings.HasSuffix(norm, ".local")
+}
+
+// dlnaGuardResolveHost resolves a DLNA guard destination hostname. It is a package
+// variable so tests can inject a resolver, and so the guard proxy's LAN decision and
+// its dial-time revalidation use the same lookup path as the rest of the app.
+var dlnaGuardResolveHost = func(ctx context.Context, host string) ([]netip.Addr, error) {
+	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+}
+
+// dlnaPrivateLANHostAllowed reports whether a non-literal hostname (for example
+// "nas" or "media.home.arpa") may be treated as a private LAN destination.
+//
+// The DLNA receiver only reaches this path for a SetAVTransportURI pushed by a
+// controller the user authorized on the LAN, so a hostname that resolves solely to
+// private addresses is allowed through the same dial-time policy that an RFC 1918
+// literal already gets. Loopback, link-local (including the cloud metadata
+// endpoints), public, and mixed answers still fail closed: the guard dialer checks
+// every resolved address with dlnaDestinationAddrAllowed and rejects the whole
+// hostname if any of them is restricted.
+func dlnaPrivateLANHostAllowed(host string) bool {
+	norm := source.NormalizeMediaHost(host)
+	if norm == "" {
+		return false
+	}
+	if ip, err := netip.ParseAddr(norm); err == nil {
+		return dlnaHostIsPrivateLAN(ip.String())
+	}
+	if norm == "localhost" || strings.HasSuffix(norm, ".localhost") {
+		return false
+	}
+	if norm == "local" || strings.HasSuffix(norm, ".local") {
+		return true
+	}
+	if source.IsRestrictedMediaHost(norm) {
+		return false
+	}
+	// Keep the UI-thread pre-check bounded tightly so a slow or hanging
+	// resolver never stalls frame handling; dial-time validation in
+	// buildDLNAGuardHTTPClient still enforces the full policy off-thread.
+	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	defer cancel()
+	addrs, err := dlnaGuardResolveHost(ctx, norm)
+	if err != nil || len(addrs) == 0 {
+		return false
+	}
+	for _, ip := range addrs {
+		ip = ip.Unmap().WithZone("")
+		if !ip.IsValid() || ip == dlnaAWSIPv6IMDSAddr ||
+			ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+			ip.IsUnspecified() || ip.IsMulticast() || ip.IsInterfaceLocalMulticast() ||
+			!ip.IsPrivate() {
+			return false
+		}
+		if embedded, ok := dlnaISATAPEmbeddedIPv4Addr(ip); ok && source.IsRestrictedMediaAddr(embedded) {
+			return false
+		}
+	}
+	return true
+}
+
+func dlnaDestinationAddrAllowed(ip netip.Addr, allowPrivateLAN bool) bool {
+	ip = ip.Unmap().WithZone("")
+	if !ip.IsValid() || ip == dlnaAWSIPv6IMDSAddr ||
+		ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsUnspecified() || ip.IsMulticast() || ip.IsInterfaceLocalMulticast() {
+		return false
+	}
+	if ip.IsPrivate() {
+		if !allowPrivateLAN {
+			return false
+		}
+		if embedded, ok := dlnaISATAPEmbeddedIPv4Addr(ip); ok {
+			return !source.IsRestrictedMediaAddr(embedded)
+		}
+		return true
+	}
+	return !source.IsRestrictedMediaAddr(ip)
+}
+
+func dlnaDestinationHostAllowed(host string, allowPrivateLAN bool) bool {
+	norm := source.NormalizeMediaHost(host)
+	if norm == "" {
+		return false
+	}
+	if ip, err := netip.ParseAddr(norm); err == nil {
+		return dlnaDestinationAddrAllowed(ip, allowPrivateLAN)
+	}
+	if norm == "localhost" || strings.HasSuffix(norm, ".localhost") {
+		return false
+	}
+	if norm == "local" || strings.HasSuffix(norm, ".local") {
+		return allowPrivateLAN
+	}
+	return !source.IsRestrictedMediaHost(norm)
+}
+
+func dlnaDestinationURLAllowed(u *url.URL, allowPrivateLAN bool) bool {
+	if u == nil || u.Opaque != "" {
+		return false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	return dlnaDestinationHostAllowed(u.Hostname(), allowPrivateLAN)
+}
+
+type dlnaGuardDialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
+type dlnaGuardLookupFunc func(ctx context.Context, network, host string) ([]netip.Addr, error)
+
+func buildDLNAGuardHTTPClient(allowPrivateLAN bool, baseDial dlnaGuardDialFunc, lookupIP dlnaGuardLookupFunc) *http.Client {
+	if baseDial == nil {
+		baseDial = (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	}
+	if lookupIP == nil {
+		lookupIP = net.DefaultResolver.LookupNetIP
+	}
+	tr := &http.Transport{
+		Proxy:                 nil,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          16,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			host, port, err := net.SplitHostPort(addr)
+			if err != nil {
+				return nil, err
+			}
+			if !dlnaDestinationHostAllowed(host, allowPrivateLAN) {
+				return nil, errDLNAGuardBlocked
+			}
+			norm := source.NormalizeMediaHost(host)
+			if ip, parseErr := netip.ParseAddr(norm); parseErr == nil {
+				ip = ip.Unmap().WithZone("")
+				if !dlnaDestinationAddrAllowed(ip, allowPrivateLAN) {
+					return nil, errDLNAGuardBlocked
+				}
+				return baseDial(ctx, network, net.JoinHostPort(ip.String(), port))
+			}
+			family := "ip"
+			switch network {
+			case "tcp4":
+				family = "ip4"
+			case "tcp6":
+				family = "ip6"
+			}
+			ips, err := lookupIP(ctx, family, norm)
+			if err != nil {
+				return nil, err
+			}
+			if len(ips) == 0 {
+				return nil, errDLNAGuardBlocked
+			}
+			var lastErr error
+			for _, ip := range ips {
+				ip = ip.Unmap().WithZone("")
+				if !dlnaDestinationAddrAllowed(ip, allowPrivateLAN) {
+					return nil, errDLNAGuardBlocked
+				}
+			}
+			for _, ip := range ips {
+				ip = ip.Unmap().WithZone("")
+				conn, dialErr := baseDial(ctx, network, net.JoinHostPort(ip.String(), port))
+				if dialErr == nil {
+					return conn, nil
+				}
+				lastErr = dialErr
+			}
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, errDLNAGuardBlocked
+		},
+	}
+	return &http.Client{
+		Transport: tr,
+		Timeout:   0,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			if !dlnaDestinationURLAllowed(req.URL, allowPrivateLAN) {
+				return errDLNAGuardBlocked
+			}
+			if len(via) > 0 && source.CanonicalOrigin(via[0].URL.String()) != source.CanonicalOrigin(req.URL.String()) {
+				for k := range req.Header {
+					if !source.IsCrossOriginSafeHeader(k) {
+						delete(req.Header, k)
+					}
+				}
+				req.URL.User = nil
+				req.Host = ""
+			}
+			return nil
+		},
+	}
+}
+
+func startDLNAGuardProxyWithPolicy(
+	ctx context.Context,
+	rawURL string,
+	allowPrivateLAN bool,
+	baseDial dlnaGuardDialFunc,
+	lookupIP dlnaGuardLookupFunc,
+) (*dlnaGuardProxy, error) {
+	rawURL = strings.TrimSpace(rawURL)
+	parsed, err := url.Parse(rawURL)
+	if err != nil || !dlnaDestinationURLAllowed(parsed, allowPrivateLAN) {
+		return nil, errDLNAGuardBlocked
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	baseAddr := ln.Addr().String()
+	client := buildDLNAGuardHTTPClient(allowPrivateLAN, baseDial, lookupIP)
+	var allowed source.HLSProxyTargets
+	rootToken := allowed.RegisterRoot(rawURL, source.HLSVariables{})
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	proxyCtx, proxyCancel := context.WithCancel(ctx)
+	ua := defaultPlatformUserAgent()
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodGet && req.Method != http.MethodHead {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !strings.HasPrefix(req.URL.Path, "/p/") {
+			http.Error(w, "forbidden target", http.StatusForbidden)
+			return
+		}
+		leaf := strings.TrimPrefix(req.URL.Path, "/p/")
+		if leaf == "" || strings.Contains(leaf, "/") {
+			http.Error(w, "forbidden target", http.StatusForbidden)
+			return
+		}
+		tok := leaf
+		if dot := strings.IndexByte(tok, '.'); dot > 0 {
+			tok = tok[:dot]
+		}
+		target, inherited, ok := allowed.Lookup(tok)
+		if !ok || target == "" {
+			http.Error(w, "forbidden target", http.StatusForbidden)
+			return
+		}
+		targetURL, parseErr := url.Parse(target)
+		if parseErr != nil || !dlnaDestinationURLAllowed(targetURL, allowPrivateLAN) {
+			http.Error(w, "forbidden target", http.StatusForbidden)
+			return
+		}
+		upReq, reqErr := http.NewRequestWithContext(req.Context(), req.Method, target, nil)
+		if reqErr != nil {
+			http.Error(w, "invalid upstream media URL", http.StatusBadGateway)
+			return
+		}
+		source.ForwardHLSDeliveryDirectives(upReq.URL, req.URL.Query())
+		upReq.Header.Set("User-Agent", ua)
+		if rng := strings.TrimSpace(req.Header.Get("Range")); rng != "" {
+			upReq.Header.Set("Range", rng)
+			if ifRange := strings.TrimSpace(req.Header.Get("If-Range")); ifRange != "" {
+				upReq.Header.Set("If-Range", ifRange)
+			}
+			upReq.Header.Set("Accept-Encoding", "identity")
+		} else {
+			upReq.Header.Set("Accept-Encoding", "gzip")
+		}
+		resp, doErr := client.Do(upReq)
+		if doErr != nil {
+			if errors.Is(doErr, errDLNAGuardBlocked) {
+				http.Error(w, "forbidden target", http.StatusForbidden)
+				return
+			}
+			http.Error(w, "upstream media request failed", http.StatusBadGateway)
+			return
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.Request != nil && resp.Request.URL != nil && !dlnaDestinationURLAllowed(resp.Request.URL, allowPrivateLAN) {
+			http.Error(w, "forbidden target", http.StatusForbidden)
+			return
+		}
+		if req.Method == http.MethodHead {
+			for _, h := range []string{"Content-Type", "Content-Length", "Accept-Ranges", "ETag", "Last-Modified"} {
+				if v := resp.Header.Get(h); v != "" {
+					w.Header().Set(h, v)
+				}
+			}
+			w.WriteHeader(resp.StatusCode)
+			return
+		}
+		netx.NormalizeIdentityContentEncoding(resp)
+		if netx.HasGzipEncoding(resp) && resp.StatusCode == http.StatusOK {
+			if decErr := netx.DecodeGzipResponse(resp); decErr != nil {
+				http.Error(w, "upstream media request failed", http.StatusBadGateway)
+				return
+			}
+		}
+		ct := resp.Header.Get("Content-Type")
+		mediaType := netx.HTTPMediaType(ct)
+		finalURL := targetURL
+		if resp.Request != nil && resp.Request.URL != nil {
+			finalURL = resp.Request.URL
+		}
+		lowerPath := strings.ToLower(finalURL.Path)
+		isPlaylist := strings.Contains(mediaType, "mpegurl") ||
+			strings.HasSuffix(lowerPath, ".m3u8") || strings.HasSuffix(lowerPath, ".m3u")
+
+		var prefix []byte
+		if !isPlaylist && resp.StatusCode == http.StatusOK && !netx.HasContentEncoding(resp) {
+			buf := make([]byte, 64)
+			n, _ := io.ReadFull(resp.Body, buf)
+			prefix = buf[:n]
+			trimmed := bytes.TrimLeft(bytes.TrimPrefix(prefix, []byte{0xEF, 0xBB, 0xBF}), " \t\r\n")
+			if bytes.HasPrefix(trimmed, []byte("#EXTM3U")) {
+				isPlaylist = true
+			}
+		}
+		if isPlaylist && resp.StatusCode == http.StatusOK {
+			var body strings.Builder
+			_, _ = body.Write(prefix)
+			limit := int64(maxDLNAGuardPlaylistBytes+1) - int64(len(prefix))
+			if _, cpErr := io.Copy(&body, io.LimitReader(resp.Body, limit)); cpErr != nil || body.Len() > maxDLNAGuardPlaylistBytes {
+				http.Error(w, "upstream HLS playlist read failed", http.StatusBadGateway)
+				return
+			}
+			text := body.String()
+			if strings.Contains(text, "#EXTM3U") {
+				batch := allowed.NewBatch()
+				rewritten, rwErr := source.RewriteProxyHLSPlaylistWithVariablesBoundedErr(
+					text,
+					finalURL,
+					inherited,
+					maxDLNAGuardPlaylistBytes,
+					func(absURL, ext string, childVars source.HLSVariables) (string, error) {
+						childURL, cErr := url.Parse(absURL)
+						if cErr != nil || !dlnaDestinationURLAllowed(childURL, allowPrivateLAN) {
+							return "", errDLNAGuardBlocked
+						}
+						childTok, regErr := batch.Register(absURL, childVars)
+						if regErr != nil {
+							return "", regErr
+						}
+						return "http://" + baseAddr + "/p/" + childTok + ext, nil
+					},
+				)
+				if rwErr != nil {
+					batch.Abort()
+					if errors.Is(rwErr, errDLNAGuardBlocked) {
+						http.Error(w, "forbidden target", http.StatusForbidden)
+						return
+					}
+					http.Error(w, "upstream HLS playlist rewrite failed", http.StatusBadGateway)
+					return
+				}
+				if cErr := batch.Commit(); cErr != nil {
+					batch.Abort()
+					http.Error(w, "upstream HLS playlist rewrite failed", http.StatusBadGateway)
+					return
+				}
+				w.Header().Set("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-store")
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, rewritten)
+				return
+			}
+			if ct != "" {
+				w.Header().Set("Content-Type", ct)
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, text)
+			return
+		}
+		for _, h := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"} {
+			if v := resp.Header.Get(h); v != "" {
+				w.Header().Set(h, v)
+			}
+		}
+		w.WriteHeader(resp.StatusCode)
+		if len(prefix) > 0 {
+			if _, wErr := w.Write(prefix); wErr != nil {
+				return
+			}
+		}
+		_, _ = io.Copy(w, resp.Body)
+	})
+
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return proxyCtx },
+	}
+	go func() {
+		_ = srv.Serve(ln)
+	}()
+
+	ext := ""
+	if lower := strings.ToLower(parsed.Path); strings.HasSuffix(lower, ".m3u8") {
+		ext = ".m3u8"
+	} else if strings.HasSuffix(lower, ".mp4") {
+		ext = ".mp4"
+	} else if strings.HasSuffix(lower, ".ts") {
+		ext = ".ts"
+	}
+	localURL := "http://" + baseAddr + "/p/" + rootToken + ext
+	p := &dlnaGuardProxy{
+		originURL:       rawURL,
+		localURL:        localURL,
+		allowPrivateLAN: allowPrivateLAN,
+	}
+	p.stopFn = func() {
+		proxyCancel()
+		_ = srv.Close()
+		client.CloseIdleConnections()
+	}
+	// A context that is already canceled runs the callback immediately on its own
+	// goroutine, so the handle must be published under mu before p.stop can read it.
+	stopAfter := context.AfterFunc(ctx, p.stop)
+	p.mu.Lock()
+	p.stopAfter = stopAfter
+	p.mu.Unlock()
+	return p, nil
+}
+
+func (a *app) stopDLNAGuardProxy() {
+	if a == nil {
+		return
+	}
+	if v, ok := dlnaGuardProxies.LoadAndDelete(a); ok {
+		if p, ok := v.(*dlnaGuardProxy); ok && p != nil {
+			p.stop()
+		}
+	}
+}
+
+func (a *app) currentDLNAGuardProxyURL(gen uint64, originURL string) string {
+	if a == nil || originURL == "" {
+		return ""
+	}
+	if v, ok := dlnaGuardProxies.Load(a); ok {
+		if p, ok := v.(*dlnaGuardProxy); ok && p != nil {
+			if !p.live() {
+				// The context that owned the proxy was canceled without going
+				// through stopDLNAGuardProxy; drop the dead entry instead of
+				// handing the player a closed loopback listener.
+				dlnaGuardProxies.CompareAndDelete(a, p)
+				return ""
+			}
+			if p.gen == gen && p.originURL == originURL {
+				return p.localURL
+			}
+		}
+	}
+	return ""
+}
+
+func (a *app) ensureDLNAGuardProxyURL(gen uint64, rawURL string) (string, error) {
+	if existing := a.currentDLNAGuardProxyURL(gen, rawURL); existing != "" {
+		return existing, nil
+	}
+	a.stopDLNAGuardProxy()
+	p, err := a.createDLNAGuardProxy(rawURL)
+	if err != nil {
+		return "", err
+	}
+	if !p.live() {
+		p.stop()
+		return "", errDLNAGuardBlocked
+	}
+	localURL := a.adoptDLNAGuardProxy(gen, p)
+	if localURL == "" {
+		return "", errDLNAGuardBlocked
+	}
+	return localURL, nil
+}
+
+// createDLNAGuardProxy resolves the destination policy and binds the loopback
+// listener without publishing the proxy. It does the DNS pre-check, so callers
+// on the UI thread must hand it to a worker (the receive path does); the
+// synchronous ensure path is for callers that are already off the UI thread or
+// have no dispatcher.
+func (a *app) createDLNAGuardProxy(rawURL string) (*dlnaGuardProxy, error) {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil, errDLNAGuardBlocked
+	}
+	// A hostname such as "nas" or "media.home.arpa" is not a private IP literal or
+	// .local mDNS name, but the receiver already accepted it from an authorized LAN
+	// controller. Treat it as private LAN only when the resolver maps every address
+	// to private space; the guard dialer still rejects loopback, link-local, IMDS,
+	// public, and mixed answers at connection time.
+	allowPrivateLAN := dlnaHostIsPrivateLAN(parsed.Hostname())
+	if !allowPrivateLAN {
+		allowPrivateLAN = dlnaPrivateLANHostAllowed(parsed.Hostname())
+	}
+	return startDLNAGuardProxyWithPolicy(a.baseContext(), rawURL, allowPrivateLAN, nil, nil)
+}
+
+// adoptDLNAGuardProxy publishes a fully-built proxy as the app's active guard,
+// replacing and stopping any previous one. It must run on the UI thread so the
+// generation check and the publish are ordered with receiver Stop/restart.
+func (a *app) adoptDLNAGuardProxy(gen uint64, p *dlnaGuardProxy) string {
+	if a == nil || p == nil || !p.live() {
+		if p != nil {
+			p.stop()
+		}
+		return ""
+	}
+	p.gen = gen
+	if prev, loaded := dlnaGuardProxies.Swap(a, p); loaded {
+		if old, ok := prev.(*dlnaGuardProxy); ok && old != nil && old != p {
+			old.stop()
+		}
+	}
+	dlnaGuardLastProxy.Store(a, dlnaGuardProxyIdentity{localURL: p.localURL, originURL: p.originURL})
+	a.ensureAppShutdownCleanup()
+	return p.localURL
+}
+
+// appShutdownCleanupOnce deduplicates the one package-level shutdown cleanup
+// registered per app: it stops any live DLNA guard proxy and drops a restore
+// checkpoint snapshot left by an import that shutdown interrupted.
+var appShutdownCleanupOnce sync.Map // map[*app]struct{}
+
+// ensureAppShutdownCleanup registers the shared per-app shutdown cleanup once.
+func (a *app) ensureAppShutdownCleanup() {
+	if a == nil {
+		return
+	}
+	if _, loaded := appShutdownCleanupOnce.LoadOrStore(a, struct{}{}); loaded {
+		return
+	}
+	a.registerShutdownCleanup(func(context.Context) {
+		a.stopDLNAGuardProxy()
+		dlnaGuardLastProxy.Delete(a)
+		pendingRestoreCheckpoints.Delete(a)
+		dlnaCastGuardJobs.Range(func(k, _ any) bool {
+			if key, ok := k.(dlnaCastGuardJobKey); ok && key.app == a {
+				dlnaCastGuardJobs.Delete(k)
+			}
+			return true
+		})
+		appShutdownCleanupOnce.Delete(a)
+	})
+}
 
 type settingsJobKey struct {
 	app  *app
@@ -197,7 +874,12 @@ func (a *app) dlnaReceiverOnReceive(myGen uint64) func(dlna.ReceivedMedia) {
 				if u == "" {
 					if !play {
 						if a.player.dlnaMediaGen < media.MediaGen {
+							// Tear the player down while the guard proxy still
+							// identifies the cast as the active route. Removing the
+							// proxy first makes clearDLNAReceivedMedia see an
+							// ordinary session and leave it playing.
 							a.clearDLNAReceivedMedia(seekSeq)
+							a.stopDLNAGuardProxy()
 						}
 						return
 					}
@@ -214,40 +896,76 @@ func (a *app) dlnaReceiverOnReceive(myGen uint64) func(dlna.ReceivedMedia) {
 				if title == "" {
 					title = "接收投屏内容"
 				}
-				attached := a.activePlayerAttached() && a.player.videoAttachedURL == u
-				if play && sameMedia && a.player.sessionActive && a.isCurrentDLNAReceivedMedia() &&
+				guardedURL := a.currentDLNAGuardProxyURL(myGen, u)
+				attached := a.activePlayerAttached() && (a.player.videoAttachedURL == u || (guardedURL != "" && a.player.videoAttachedURL == guardedURL))
+				if play && sameMedia && a.player.sessionActive && a.isCurrentDLNAReceivedOrGuardedMedia() &&
 					a.player.dlnaMediaGen == media.MediaGen && (attached || a.player.loading) {
 					a.setPlayerPlaying(true)
 					return
 				}
-				a.dlnaLastReceivedURL = u
-				a.dlnaLastReceivedTitle = title
-				ch := model.Channel{
-					model.KeyName:               title,
-					model.KeyURL:                u,
-					model.KeyGroupTitle:         "DLNA 接收",
-					model.KeySkipGlobalHeaders:  "1",
-					model.KeyForceBuiltinPlayer: "1",
+				// Fail closed: a malformed URL or a scheme that names a local file must
+				// never reach the player unvalidated.
+				parsed, parseErr := url.Parse(u)
+				if parseErr != nil {
+					return
 				}
-				ch.EnsureKey()
-				a.openPlayerChannel("", ch, []model.Channel{ch}, nil, 0, play, &media)
-				if !play {
-					prefix := i18n.T(a.settings.language, "已接收投屏：「")
-					a.setNotice(prefix+title+playerClosingQuote(prefix), false)
+				scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
+				host := parsed.Hostname()
+				if scheme == "" || scheme == "file" {
+					return
 				}
+				playURL := u
+				if !dlnaHostIsLoopback(host) {
+					allowPrivateLAN := dlnaHostIsPrivateLAN(host)
+					if scheme == "http" || scheme == "https" {
+						if !dlnaDestinationURLAllowed(parsed, allowPrivateLAN) {
+							return
+						}
+						if guardedURL != "" {
+							a.applyDLNAReceivedCast(myGen, media, u, guardedURL, title, play)
+							return
+						}
+						if !a.hasDispatcher() {
+							// Headless callers keep the deterministic synchronous
+							// setup; there is no UI frame to stall.
+							proxied, proxyErr := a.ensureDLNAGuardProxyURL(myGen, u)
+							if proxyErr != nil {
+								return
+							}
+							a.applyDLNAReceivedCast(myGen, media, u, proxied, title, play)
+							return
+						}
+						// DNS policy resolution and listener setup must not run on the
+						// UI thread: a resolver that ignores cancellation would stall
+						// frame handling for the whole pre-check budget. The worker
+						// publishes only after both generations are revalidated.
+						a.startDLNAReceivedCastGuardAsync(myGen, media, u, title, play)
+						return
+					} else if host == "" || !dlnaDestinationHostAllowed(host, allowPrivateLAN) {
+						return
+					} else {
+						a.stopDLNAGuardProxy()
+					}
+				} else {
+					a.stopDLNAGuardProxy()
+				}
+				a.applyDLNAReceivedCast(myGen, media, u, playURL, title, play)
 			case "Pause":
-				if a.player.sessionActive && a.player.dlnaMediaGen == media.MediaGen && a.isCurrentDLNAReceivedMedia() {
+				if a.player.sessionActive && a.player.dlnaMediaGen == media.MediaGen && a.isCurrentDLNAReceivedOrGuardedMedia() {
 					a.setPlayerPlaying(false)
 				}
 			case "Stop":
 				if a.player.dlnaMediaGen < media.MediaGen {
+					// Same ordering as the empty-URI path: clear the DLNA session
+					// while the proxy URL still proves it owns the player route.
 					a.clearDLNAReceivedMedia(seekSeq)
+					a.stopDLNAGuardProxy()
 				}
 			case "SetVolume":
 				a.dlnaPositionMu.Lock()
 				current := a.dlnaVolumeSeq == volSeq
 				a.dlnaPositionMu.Unlock()
-				if !current || a.player.dlnaMediaGen != media.MediaGen || !a.isCurrentDLNAReceivedMedia() {
+				if !current || a.player.dlnaMediaGen != media.MediaGen || !a.isCurrentDLNAReceivedOrGuardedMedia() {
 					return
 				}
 				v := float64(media.Volume) / 100.0
@@ -257,7 +975,7 @@ func (a *app) dlnaReceiverOnReceive(myGen uint64) func(dlna.ReceivedMedia) {
 				a.dlnaPositionMu.Lock()
 				current := a.dlnaMuteSeq == muteSeq
 				a.dlnaPositionMu.Unlock()
-				if !current || a.player.dlnaMediaGen != media.MediaGen || !a.isCurrentDLNAReceivedMedia() {
+				if !current || a.player.dlnaMediaGen != media.MediaGen || !a.isCurrentDLNAReceivedOrGuardedMedia() {
 					return
 				}
 				a.player.muted = media.Muted
@@ -277,12 +995,12 @@ func (a *app) dlnaReceiverOnReceive(myGen uint64) func(dlna.ReceivedMedia) {
 					return
 				}
 				pos := media.Position
-				if a.isCurrentDLNAReceivedMedia() && a.activePlayerAttached() {
+				if a.isCurrentDLNAReceivedOrGuardedMedia() && a.activePlayerAttached() {
 					a.seekPlayer(pos, a.effectivePlayerDuration(), false)
 				} else {
 					a.reportDLNAReceivedPosition(pos, a.player.knownDuration)
 					a.dlnaPendingSeek = &pos
-					if a.isCurrentDLNAReceivedMedia() {
+					if a.isCurrentDLNAReceivedOrGuardedMedia() {
 						a.queuePlayerSeek(pos)
 						a.applyPlayerSeek(a.player.pendingSeek, a.player.knownDuration)
 					}
@@ -290,6 +1008,112 @@ func (a *app) dlnaReceiverOnReceive(myGen uint64) func(dlna.ReceivedMedia) {
 			}
 		})
 	}
+}
+
+// applyDLNAReceivedCast records the accepted cast and opens it in the player.
+// The receiver generation is rechecked here because the asynchronous guard
+// setup can complete after a Stop/restart superseded this run.
+func (a *app) applyDLNAReceivedCast(myGen uint64, media dlna.ReceivedMedia, rawURL, playURL, title string, play bool) {
+	if a == nil || !a.dlnaRecvRunning || a.dlnaRecvGen != myGen {
+		return
+	}
+	a.dlnaLastReceivedURL = rawURL
+	a.dlnaLastReceivedTitle = title
+	ch := model.Channel{
+		model.KeyName:               title,
+		model.KeyURL:                playURL,
+		model.KeyGroupTitle:         dlnaReceivedGroupTitle,
+		model.KeySkipGlobalHeaders:  "1",
+		model.KeyForceBuiltinPlayer: "1",
+		model.KeySourceDirectProxy:  "1",
+	}
+	ch.EnsureKey()
+	a.openPlayerChannel("", ch, []model.Channel{ch}, nil, 0, play, &media)
+	if !play {
+		prefix := i18n.T(a.settings.language, "已接收投屏：「")
+		a.setNotice(prefix+title+playerClosingQuote(prefix), false)
+	}
+}
+
+// startDLNAReceivedCastGuardAsync builds the loopback destination guard for an
+// HTTP(S) cast on a worker. A hostname destination resolves through
+// dlnaPrivateLANHostAllowed's bounded DNS pre-check, so doing it inline would
+// block the UI thread for the full resolver budget. The result is published on
+// the UI thread only when the receiver generation and the media generation both
+// still match; a superseded proxy is closed instead of leaking its listener.
+func (a *app) startDLNAReceivedCastGuardAsync(myGen uint64, media dlna.ReceivedMedia, rawURL, title string, play bool) {
+	if a == nil {
+		return
+	}
+	key := dlnaCastGuardJobKey{app: a, recvGen: myGen, mediaGen: media.MediaGen}
+	state := &dlnaCastGuardJob{}
+	state.play.Store(play)
+	if existing, loaded := dlnaCastGuardJobs.LoadOrStore(key, state); loaded {
+		if job, ok := existing.(*dlnaCastGuardJob); ok && job != nil && play {
+			// The Play that follows a SetAVTransportURI for the same media must
+			// autoplay once the pending guard setup completes.
+			job.play.Store(true)
+		}
+		return
+	}
+	stopJobCleanup := context.AfterFunc(a.baseContext(), func() {
+		dlnaCastGuardJobs.Delete(key)
+	})
+	go func() {
+		p, err := a.createDLNAGuardProxy(rawURL)
+		a.dispatchTo(winScopePlayer, func() {
+			stopJobCleanup()
+			dlnaCastGuardJobs.Delete(key)
+			if p == nil || err != nil || !p.live() {
+				if p != nil {
+					p.stop()
+				}
+				return
+			}
+			if a.isShuttingDown() || !a.dlnaRecvRunning || a.dlnaRecvGen != myGen {
+				p.stop()
+				return
+			}
+			a.dlnaPositionMu.Lock()
+			current := a.dlnaActiveMediaGen == media.MediaGen
+			a.dlnaPositionMu.Unlock()
+			if !current {
+				p.stop()
+				return
+			}
+			localURL := a.adoptDLNAGuardProxy(myGen, p)
+			if localURL == "" {
+				return
+			}
+			a.applyDLNAReceivedCast(myGen, media, rawURL, localURL, title, state.play.Load())
+		})
+	}()
+}
+
+// isCurrentDLNAReceivedOrGuardedMedia reports whether the active player route is the
+// media the DLNA receiver most recently accepted, either as the raw renderer URL
+// (loopback and non-HTTP casts) or as the loopback destination-guard proxy URL the
+// player actually opened for an http(s) cast. The guard rewrites private/public media
+// to 127.0.0.1:<port>/p/<token>, so comparing activePlayerURL against the raw renderer
+// URL alone would incorrectly disable Pause, Volume, Mute, Seek, and Play resume for
+// every guarded cast.
+func (a *app) isCurrentDLNAReceivedOrGuardedMedia() bool {
+	if a == nil || !a.player.isDLNAReceived || a.dlnaLastReceivedURL == "" {
+		return false
+	}
+	cur := a.activePlayerURL()
+	if cur == "" {
+		return false
+	}
+	if cur == a.dlnaLastReceivedURL {
+		return true
+	}
+	if v, ok := dlnaGuardProxies.Load(a); ok {
+		if p, ok := v.(*dlnaGuardProxy); ok && p != nil && p.live() {
+			return p.localURL != "" && cur == p.localURL && p.originURL == a.dlnaLastReceivedURL
+		}
+	}
+	return false
 }
 
 // startDLNAReceiverFromSettings starts the DLNA renderer without blocking the click
@@ -342,7 +1166,9 @@ func (a *app) startDLNAReceiverFromSettings() {
 	recv.OnReceive = a.dlnaReceiverOnReceive(myGen)
 
 	lang := a.settings.language
+	release := a.trackDLNAReceiverWorker()
 	go func() {
+		defer release()
 		addr, err := recv.Start(job.ctx)
 		decision := make(chan bool, 1)
 		// Only the dispatcher may attach the receiver. If app shutdown drops
@@ -403,11 +1229,15 @@ func (a *app) stopDLNAReceiverFromSettings() {
 		return
 	}
 	if a.dlnaRecvTransitioning() {
+		// Clear the player while the guard proxy still identifies the cast as its
+		// route, then drop the proxy and the receiver state.
 		a.detachDLNAReceiverState()
+		a.stopDLNAGuardProxy()
 		return
 	}
 	if !a.hasDispatcher() {
 		a.stopSettingsDLNAPlayback()
+		a.stopDLNAGuardProxy()
 		a.stopDLNAReceiver()
 		a.invalidateWindowScope(winScopeSettings)
 		return
@@ -418,7 +1248,10 @@ func (a *app) stopDLNAReceiverFromSettings() {
 	}
 	recv := a.dlnaRecv
 	a.detachDLNAReceiverState()
+	a.stopDLNAGuardProxy()
+	release := a.trackDLNAReceiverWorker()
 	go func() {
+		defer release()
 		if recv != nil {
 			_ = recv.Stop()
 		}
@@ -1345,8 +2178,17 @@ func (a *app) settingsWindowView(c *ui.Context) {
 		c.Root().Background(tk.BgLayout)
 	}
 
-	// Sidebar collapse shortcuts belong to the Main window (Agy #2 P2-8): the Settings
-	// window has no sidebar of its own, so pressing them here did something invisible.
+	// Match the shortcut hint shown on the 侧边栏 -> 收起左侧菜单 row (toggleShortcutHint)
+	// so pressing Cmd+\ / Ctrl+\ or Option+Cmd+S / Ctrl+Alt+S in Settings works as advertised.
+	toggleSidebar := func() {
+		if c.ShortcutRepeated() || a.settingsConfirmationOpen() || a.settingsSubSheet != "" || a.updateLogModalOpen || a.faqModalOpen {
+			return
+		}
+		a.toggleSidebarCollapsed()
+		a.invalidateWindowScope(winScopeMain | winScopeSettings)
+	}
+	c.OnWindowShortcut(ui.Cmd, ui.KeyBackslash, toggleSidebar)
+	c.OnWindowShortcut(ui.Cmd|ui.Alt, ui.KeyS, toggleSidebar)
 
 	bar := c.TitleBar()
 	barH := resolvedTitleBarHeight(bar)
@@ -1573,6 +2415,9 @@ func (a *app) settingsWindowView(c *ui.Context) {
 		// instead of leaving a disabled switch reading "on" (Agy #2 P1-8).
 		if prevSettings.autoDeinterlace && !a.settings.autoDeinterlace {
 			a.settings.deinterlaceDoubleRate = false
+		}
+		if settingsChangeDecoderOrEngine(prevSettings, a.settings) {
+			a.resetNativeFallbackForSettingsChange()
 		}
 		// Turning off deinterlace or double-rate while playing should apply cleanly on reload.
 		if (a.settings.hardwareDecode != prevSettings.hardwareDecode ||
@@ -2183,17 +3028,45 @@ func (a *app) guardDangerToggle(kind string, prev, now bool) {
 // confirmation runs after this pass's settings diff, so the store and the live
 // stream are updated here instead of waiting for a diff the next pass would
 // snapshot as its baseline.
+func settingsChangeDecoderOrEngine(prev, cur uiSettings) bool {
+	return cur.hardwareDecode != prev.hardwareDecode ||
+		cur.forceAVSync != prev.forceAVSync ||
+		cur.autoDeinterlace != prev.autoDeinterlace ||
+		cur.deinterlaceDoubleRate != prev.deinterlaceDoubleRate ||
+		cur.defaultPlayer != prev.defaultPlayer ||
+		cur.enhancedSystemPlayer != prev.enhancedSystemPlayer
+}
+
+// resetNativeFallbackForSettingsChange clears sticky native-to-relay fallback state on the
+// active player and split slots whenever decoder or playback-engine settings change so the
+// next reload retries the newly configured engine instead of staying pinned to the relay.
+func (a *app) resetNativeFallbackForSettingsChange() {
+	a.player.nativeFallbackToRelay = false
+	a.player.triedEnhancedFallback = false
+	a.player.triedSystemFallback = false
+	a.player.triedCompatTranscode = false
+	a.player.compatTranscodeExhausted = false
+	if s, ok := a.lookupSplitState(); ok {
+		for i := range s.slots {
+			s.slots[i].nativeFallbackToRelay = false
+			s.slots[i].triedAltEngine = false
+		}
+	}
+}
+
 func (a *app) applyDangerToggle(kind string) {
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	prevSettings := a.settings
 	switch kind {
 	case "deinterlace":
 		a.settings.autoDeinterlace = true
+		a.resetNativeFallbackForSettingsChange()
 		if a.player.sessionActive && a.player.channel != nil {
 			a.restartPlayerPlayback()
 		}
 	case "doubleRate":
 		a.settings.deinterlaceDoubleRate = true
+		a.resetNativeFallbackForSettingsChange()
 		if a.player.sessionActive && a.player.channel != nil {
 			a.restartPlayerPlayback()
 		}
@@ -2302,6 +3175,9 @@ func (a *app) performResetSettings() {
 	if surf := a.activeNativeSurface(); surf != nil {
 		surf.SetAspectMode(a.player.aspectIdx)
 		_ = applyLiveVideoEffects(surf, false, false)
+	}
+	if settingsChangeDecoderOrEngine(prevSettings, a.settings) {
+		a.resetNativeFallbackForSettingsChange()
 	}
 	if a.player.sessionActive && a.player.channel != nil {
 		decoderChanged := a.settings.autoDeinterlace != prevDeint ||
@@ -2606,6 +3482,9 @@ func (a *app) applyRestoredBackupState(mode store.BackupRestoreMode, summary sto
 	// the pre-restore snapshot are still rejected by their captured epoch in
 	// persistChannelPreferenceMap, so widening this window cannot copy stale
 	// in-memory state over the restored rows.
+	// Finalize any playback_progress snapshot recorded during the commit→reload gap before
+	// clearing storeRestorePending so an async checkpoint fired during the gap cannot survive.
+	a.finalizeRestoredCheckpoints()
 	a.storeRestorePending.Store(false)
 	a.reconcileRestoredModalState(mode, prevActiveConfigID)
 	if a.uaSession != nil {
@@ -2651,6 +3530,9 @@ func (a *app) applyRestoredBackupState(mode store.BackupRestoreMode, summary sto
 	}
 	if a.settings.subtitleSelection == "关闭" {
 		a.stopPlayerSubtitles()
+	}
+	if settingsChangeDecoderOrEngine(prevSettings, a.settings) {
+		a.resetNativeFallbackForSettingsChange()
 	}
 	if a.player.sessionActive && a.player.channel != nil {
 		homePodNeedsRestart := a.player.fusionEngine == nil && a.settings.homePodMode != prevHomePod
@@ -2701,11 +3583,14 @@ func (a *app) importBackupFromPath(path string, mode store.BackupRestoreMode) er
 		return err
 	}
 	a.suspendUIStatePersist()
+	a.storeRestorePending.Store(true)
 	summary, err := a.restoreBackup(a.store, raw, mode)
 	if err != nil {
+		a.storeRestorePending.Store(false)
 		a.resumeUIStatePersist(false)
 		return err
 	}
+	a.snapshotRestoredCheckpoints(a.store)
 	a.applyRestoredBackupState(mode, summary)
 	a.resumeUIStatePersist(true)
 	return nil
@@ -2760,7 +3645,7 @@ func (a *app) exportBackupDialogAsync() {
 				a.setNotice(tr("导出备份失败：")+writeErr.Error(), true)
 				return
 			}
-			a.setNotice(tr("已导出备份到 ")+outPath, false)
+			a.setNotice(fmt.Sprintf(tr("已导出备份到 %s"), outPath), false)
 		})
 	}()
 }
@@ -2813,6 +3698,227 @@ func (a *app) importBackupDialogAsync(mode store.BackupRestoreMode) {
 // share it, so the commit→reload gap (storeRestorePending) is exercised by the
 // same code the app runs. lang is captured on the UI thread because the worker
 // must not read Settings concurrently with edits.
+type backupErrorMessages struct {
+	tooLarge           string
+	unsupportedVersion string
+	invalidFormat      string
+	limitsExceeded     string
+	invalidData        string
+}
+
+var backupErrorMessagesByLanguage = map[i18n.Lang]backupErrorMessages{
+	i18n.LangEn: {
+		tooLarge:           "Backup file exceeds the maximum size limit (128 MiB).",
+		unsupportedVersion: "Unsupported backup file version.",
+		invalidFormat:      "Invalid or corrupted backup file format.",
+		limitsExceeded:     "Backup data exceeds supported limits.",
+		invalidData:        "Backup file contains invalid or unsupported data.",
+	},
+	i18n.LangZhHant: {
+		tooLarge:           "備份內容超過上限（最大 128 MiB）",
+		unsupportedVersion: "不支援的備份版本",
+		invalidFormat:      "備份檔案格式無效或已損壞",
+		limitsExceeded:     "備份資料超出支援上限",
+		invalidData:        "備份檔案包含無效或不支援的資料",
+	},
+	i18n.LangZhHK: {
+		tooLarge:           "備份內容超過上限（最大 128 MiB）",
+		unsupportedVersion: "不支援的備份版本",
+		invalidFormat:      "備份檔案格式無效或已損壞",
+		limitsExceeded:     "備份資料超出支援上限",
+		invalidData:        "備份檔案包含無效或不支援的資料",
+	},
+	i18n.LangJa: {
+		tooLarge:           "バックアップファイルが最大サイズ上限（128 MiB）を超えています。",
+		unsupportedVersion: "サポートされていないバックアップバージョンです。",
+		invalidFormat:      "バックアップファイルの形式が無効か破損しています。",
+		limitsExceeded:     "バックアップデータがサポート上限を超えています。",
+		invalidData:        "バックアップファイルに無効または非対応のデータが含まれています。",
+	},
+	i18n.LangDe: {
+		tooLarge:           "Die Sicherungsdatei überschreitet das maximale Größenlimit (128 MiB).",
+		unsupportedVersion: "Nicht unterstützte Version der Sicherungsdatei.",
+		invalidFormat:      "Ungültiges oder beschädigtes Format der Sicherungsdatei.",
+		limitsExceeded:     "Die Sicherungsdaten überschreiten die unterstützten Grenzwerte.",
+		invalidData:        "Die Sicherungsdatei enthält ungültige oder nicht unterstützte Daten.",
+	},
+	i18n.LangEs: {
+		tooLarge:           "El archivo de copia de seguridad supera el límite máximo de tamaño (128 MiB).",
+		unsupportedVersion: "Versión de archivo de copia de seguridad no compatible.",
+		invalidFormat:      "Formato de archivo de copia de seguridad no válido o dañado.",
+		limitsExceeded:     "Los datos de la copia de seguridad superan los límites admitidos.",
+		invalidData:        "El archivo de copia de seguridad contiene datos no válidos o no compatibles.",
+	},
+	i18n.LangPt: {
+		tooLarge:           "O arquivo de backup excede o limite máximo de tamanho (128 MiB).",
+		unsupportedVersion: "Versão do arquivo de backup não suportada.",
+		invalidFormat:      "Formato de arquivo de backup inválido ou corrompido.",
+		limitsExceeded:     "Os dados do backup excedem os limites suportados.",
+		invalidData:        "O arquivo de backup contém dados inválidos ou não suportados.",
+	},
+	i18n.LangRu: {
+		tooLarge:           "Файл резервной копии превышает максимальный размер (128 МиБ).",
+		unsupportedVersion: "Неподдерживаемая версия файла резервной копии.",
+		invalidFormat:      "Недопустимый или повреждённый формат файла резервной копии.",
+		limitsExceeded:     "Данные резервной копии превышают допустимые пределы.",
+		invalidData:        "Файл резервной копии содержит недопустимые или неподдерживаемые данные.",
+	},
+	i18n.LangAr: {
+		tooLarge:           "يتجاوز ملف النسخ الاحتياطي الحد الأقصى للحجم (128 ميغابايت).",
+		unsupportedVersion: "إصدار ملف النسخ الاحتياطي غير مدعوم.",
+		invalidFormat:      "تنسيق ملف النسخ الاحتياطي غير صالح أو تالف.",
+		limitsExceeded:     "تتجاوز بيانات النسخ الاحتياطي الحدود المدعومة.",
+		invalidData:        "يحتوي ملف النسخ الاحتياطي على بيانات غير صالحة أو غير مدعومة.",
+	},
+	i18n.LangTh: {
+		tooLarge:           "ไฟล์สำรองข้อมูลมีขนาดเกินขีดจำกัดสูงสุด (128 MiB)",
+		unsupportedVersion: "ไม่รองรับเวอร์ชันของไฟล์สำรองข้อมูลนี้",
+		invalidFormat:      "รูปแบบไฟล์สำรองข้อมูลไม่ถูกต้องหรือเสียหาย",
+		limitsExceeded:     "ข้อมูลในไฟล์สำรองเกินขีดจำกัดที่รองรับ",
+		invalidData:        "ไฟล์สำรองข้อมูลมีข้อมูลที่ไม่ถูกต้องหรือไม่รองรับ",
+	},
+	i18n.LangTr: {
+		tooLarge:           "Yedekleme dosyası maksimum boyut sınırını (128 MiB) aşıyor.",
+		unsupportedVersion: "Desteklenmeyen yedekleme dosyası sürümü.",
+		invalidFormat:      "Geçersiz veya bozuk yedekleme dosyası biçimi.",
+		limitsExceeded:     "Yedekleme verileri desteklenen sınırları aşıyor.",
+		invalidData:        "Yedekleme dosyası geçersiz veya desteklenmeyen veriler içeriyor.",
+	},
+	i18n.LangVi: {
+		tooLarge:           "Tệp sao lưu vượt quá giới hạn dung lượng tối đa (128 MiB).",
+		unsupportedVersion: "Phiên bản tệp sao lưu không được hỗ trợ.",
+		invalidFormat:      "Định dạng tệp sao lưu không hợp lệ hoặc bị hỏng.",
+		limitsExceeded:     "Dữ liệu sao lưu vượt quá giới hạn được hỗ trợ.",
+		invalidData:        "Tệp sao lưu chứa dữ liệu không hợp lệ hoặc không được hỗ trợ.",
+	},
+}
+
+func containsHanRune(s string) bool {
+	for _, r := range s {
+		if unicode.Is(unicode.Han, r) {
+			return true
+		}
+	}
+	return false
+}
+
+// backupImportErrorText localizes backup read/import validation errors cleanly
+// across all supported UI languages instead of leaking raw Chinese validator text.
+func backupImportErrorText(lang string, err error) string {
+	if err == nil {
+		return ""
+	}
+	resolved := i18n.ResolveLanguage(lang)
+	if resolved == i18n.LangZhHans {
+		return err.Error()
+	}
+	messages, ok := backupErrorMessagesByLanguage[resolved]
+	if !ok {
+		messages = backupErrorMessagesByLanguage[i18n.LangEn]
+	}
+	if errors.Is(err, store.ErrBackupTooLarge) {
+		return messages.tooLarge
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "不支持的备份版本"):
+		return messages.unsupportedVersion
+	case strings.Contains(msg, "超过上限") || strings.Contains(msg, "超出上限") || strings.Contains(msg, "过长"):
+		return messages.limitsExceeded
+	case strings.Contains(msg, "UTF-8") || strings.Contains(msg, "JSON") || strings.Contains(msg, "格式无效") || strings.Contains(msg, "为空"):
+		return messages.invalidFormat
+	case strings.Contains(msg, "备份") || strings.Contains(msg, "频道") || strings.Contains(msg, "代理") || strings.Contains(msg, "请求头") || strings.Contains(msg, "不支持的恢复模式") || containsHanRune(msg):
+		return messages.invalidData
+	default:
+		return msg
+	}
+}
+
+func (a *app) discardStalePendingPlaybackProgress(currentEpoch uint64) {
+	playerProgressMu.Lock()
+	defer playerProgressMu.Unlock()
+	if writer := playerProgressWriters[a]; writer != nil {
+		for id, entry := range writer.pending {
+			if entry.epoch != currentEpoch {
+				delete(writer.pending, id)
+			}
+		}
+	}
+}
+
+func (a *app) snapshotRestoredCheckpoints(st *store.Store) {
+	if a == nil || st == nil {
+		return
+	}
+	// Shutdown drains the cleanup registry before a paused restore can reach
+	// this point, so publishing a snapshot afterwards would orphan it in the
+	// package-level map forever. Register the cleanup before publishing, and
+	// re-read the shutdown flag around the publish; taking the cleanups and
+	// registering both run under shutdownCleanupMu, so either the registry sees
+	// this cleanup or the flag makes us drop the snapshot ourselves.
+	if a.isShuttingDown() {
+		return
+	}
+	a.ensureAppShutdownCleanup()
+	a.storeRestoreMu.RLock()
+	rows, err := st.ListPlaybackProgress()
+	a.storeRestoreMu.RUnlock()
+	if err != nil {
+		return
+	}
+	if a.isShuttingDown() {
+		pendingRestoreCheckpoints.Delete(a)
+		return
+	}
+	pendingRestoreCheckpoints.Store(a, rows)
+	if a.isShuttingDown() {
+		pendingRestoreCheckpoints.Delete(a)
+	}
+}
+
+func (a *app) finalizeRestoredCheckpoints() {
+	if a == nil {
+		return
+	}
+	v, ok := pendingRestoreCheckpoints.LoadAndDelete(a)
+	if !ok {
+		return
+	}
+	wantRows, _ := v.([]model.PlaybackProgress)
+	st := a.store
+	a.storeRestoreMu.Lock()
+	defer a.storeRestoreMu.Unlock()
+	// Advance storeEpoch under the write lock so any async playback-progress drain
+	// queued during the commit→reload gap is invalidated immediately.
+	nextEpoch := a.storeEpoch.Add(1)
+	a.discardStalePendingPlaybackProgress(nextEpoch)
+	if st == nil {
+		return
+	}
+	curRows, err := st.ListPlaybackProgress()
+	if err != nil {
+		return
+	}
+	wantByID := make(map[string]model.PlaybackProgress, len(wantRows))
+	for _, r := range wantRows {
+		wantByID[r.ID] = r
+	}
+	curByID := make(map[string]model.PlaybackProgress, len(curRows))
+	for _, r := range curRows {
+		curByID[r.ID] = r
+		if _, keep := wantByID[r.ID]; !keep {
+			_ = st.DeletePlaybackProgress(r.ID)
+		}
+	}
+	for id, want := range wantByID {
+		cur, exists := curByID[id]
+		if !exists || cur.Kind != want.Kind || cur.PositionSec != want.PositionSec ||
+			cur.DurationSec != want.DurationSec || !cur.UpdatedAt.Equal(want.UpdatedAt) {
+			_ = st.SavePlaybackProgress(want)
+		}
+	}
+}
+
 func (a *app) importBackupFromPathAsync(st *store.Store, path string, mode store.BackupRestoreMode, lang string) {
 	go func() {
 		accepted, summary, readErr, importErr := a.runTrackedBackupImport(st, path, mode)
@@ -2823,14 +3929,14 @@ func (a *app) importBackupFromPathAsync(st *store.Store, path string, mode store
 		if readErr != nil {
 			a.dispatchTo(winScopeSettings, func() {
 				a.backupBusy = false
-				a.setNotice(i18n.T(lang, "读取备份文件失败：")+readErr.Error(), true)
+				a.setNotice(i18n.T(lang, "读取备份文件失败：")+backupImportErrorText(lang, readErr), true)
 			})
 			return
 		}
 		if importErr != nil {
 			a.dispatchTo(winScopeSettings, func() {
 				a.backupBusy = false
-				a.setNotice(i18n.T(lang, "恢复备份失败：")+importErr.Error(), true)
+				a.setNotice(i18n.T(lang, "恢复备份失败：")+backupImportErrorText(lang, importErr), true)
 			})
 			return
 		}
@@ -2865,7 +3971,8 @@ func (a *app) restoreBackup(st *store.Store, raw []byte, mode store.BackupRestor
 	defer a.storeRestoreMu.Unlock()
 	summary, err := st.ImportBackup(raw, mode)
 	if err == nil {
-		a.storeEpoch.Add(1)
+		nextEpoch := a.storeEpoch.Add(1)
+		a.discardStalePendingPlaybackProgress(nextEpoch)
 	}
 	return summary, err
 }
@@ -2904,6 +4011,7 @@ func (a *app) runTrackedBackupImport(st *store.Store, inPath string, mode store.
 		a.resumeUIStatePersist(false)
 		return true, sum, nil, iErr
 	}
+	a.snapshotRestoredCheckpoints(st)
 	// The backup is now committed: drop any stale pre-restore drag snapshot immediately
 	// while keeping uiPersistSuspend active until the caller finishes applyRestoredBackupState
 	// and calls resumeUIStatePersist(true).
@@ -3667,8 +4775,11 @@ func validateOptionalEPGURL(raw string) string {
 	if s == "" {
 		return ""
 	}
-	u, err := url.Parse(s)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || strings.TrimSpace(u.Hostname()) == "" || !m3u.IsValidHTTPURL(s) {
+	// Settings must accept exactly what a backup export can persist: a URL that
+	// ValidateBackupEPGURL rejects here (encoded or raw control characters,
+	// backslashes, parent segments, file:/javascript: schemes) would otherwise
+	// block the user's next backup with a confusing error.
+	if err := store.ValidateBackupEPGURL(s); err != nil {
 		return "请输入有效的 http:// 或 https:// 地址"
 	}
 	return ""
@@ -3689,6 +4800,8 @@ func (a *app) cancelSettingsEPGReload() {
 func (a *app) reloadLiveSettingsEPG() {
 	a.cancelSettingsEPGReload()
 	a.clearLivePlayerEPG()
+	a.player.epgSelectedDay = ""
+	a.resetPlayerEPGDateSelection()
 	if a.settings.enableEPG && a.player.sessionActive && a.player.channel != nil {
 		a.loadPlayerEPGAsyncWithForce(true)
 	}
@@ -3881,11 +4994,15 @@ func (a *app) saveUserProxyForm() {
 			a.proxyFormErr = tr("应用正在退出")
 			return
 		}
-		if !a.storeRestoreMu.TryRLock() {
+		if a.storeRestorePending.Load() || !a.storeRestoreMu.TryRLock() {
 			a.proxyFormErr = tr("保存代理失败：") + tr("正在导入...")
 			return
 		}
 		defer a.storeRestoreMu.RUnlock()
+		if a.storeRestorePending.Load() {
+			a.proxyFormErr = tr("保存代理失败：") + tr("正在导入...")
+			return
+		}
 		if !a.beginStoreWrite() {
 			a.proxyFormErr = tr("应用正在退出")
 			return

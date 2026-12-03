@@ -203,7 +203,6 @@ func bindLinuxMPV(handle uintptr, lib *mpvLib) error {
 	bindOptionalLibFunc(&lib.waitEvent, handle, "mpv_wait_event")
 	bindOptionalLibFunc(&lib.observeProperty, handle, "mpv_observe_property")
 	bindOptionalLibFunc(&lib.commandRet, handle, "mpv_command_ret")
-	bindOptionalLibFunc(&lib.freeNodeContents, handle, "mpv_free_node_contents")
 	bindOptionalLibFunc(&lib.errorString, handle, "mpv_error_string")
 	return nil
 }
@@ -219,8 +218,10 @@ func bindRequiredLibFuncs(handle uintptr, lib *mpvLib) (err error) {
 	purego.RegisterLibFunc(&lib.terminateDestroy, handle, "mpv_terminate_destroy")
 	purego.RegisterLibFunc(&lib.setOptionString, handle, "mpv_set_option_string")
 	purego.RegisterLibFunc(&lib.setPropertyString, handle, "mpv_set_property_string")
+	purego.RegisterLibFunc(&lib.getProperty, handle, "mpv_get_property")
 	purego.RegisterLibFunc(&lib.getPropertyString, handle, "mpv_get_property_string")
 	purego.RegisterLibFunc(&lib.free, handle, "mpv_free")
+	purego.RegisterLibFunc(&lib.freeNodeContents, handle, "mpv_free_node_contents")
 	purego.RegisterLibFunc(&lib.command, handle, "mpv_command")
 	purego.RegisterLibFunc(&lib.setWakeupCallback, handle, "mpv_set_wakeup_callback")
 	purego.RegisterLibFunc(&lib.renderContextCreate, handle, "mpv_render_context_create")

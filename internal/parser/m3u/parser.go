@@ -6,7 +6,10 @@ import (
 	"errors"
 	"io"
 	"math"
+	"net/netip"
 	"net/url"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"unicode"
@@ -50,6 +53,7 @@ const (
 	keyKankanRouteMarker = "x-kankan-route"
 	keyKankanSplitFusion = "x-kankan-split-fusion"
 	keyKankanNameMarker  = "x-kankan-name"
+	keyKankanEPGList     = "x-kankan-epg-list"
 	keyHTTPRefererAlias  = "http-referer"
 	keyCatchupTypeAlias  = "catchup-type"
 )
@@ -429,11 +433,11 @@ func playlistLine(line string) string {
 }
 
 func parseReader(r io.Reader, base *url.URL) (*model.PlaylistResult, error) {
-	br := bufio.NewReaderSize(r, 32*1024)
+	lr := newPlaylistLineReader(r)
 
 	var firstNonEmpty string
 	for {
-		line, err := readLine(br)
+		line, err := lr.readLine()
 		if err != nil && err != io.EOF {
 			return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Err: err}
 		}
@@ -454,45 +458,19 @@ func parseReader(r io.Reader, base *url.URL) (*model.PlaylistResult, error) {
 	}
 
 	if strings.HasPrefix(strings.ToUpper(firstNonEmpty), "#EXTM3U") {
-		return parseM3U(firstNonEmpty, br, base)
+		return parseM3U(firstNonEmpty, lr, base)
 	}
-	return parseTXT(firstNonEmpty, br, base)
+	return parseTXT(firstNonEmpty, lr, base)
 }
 
-func parseM3U(headerLine string, br *bufio.Reader, base *url.URL) (*model.PlaylistResult, error) {
+func parseM3U(headerLine string, lr *playlistLineReader, base *url.URL) (*model.PlaylistResult, error) {
 	res := &model.PlaylistResult{}
 
 	// Parse #EXTM3U header global attributes using exact delimiter-bounded tokens.
 	hdrAttrs := parseQuotedAttrs(headerLine)
 	sanitizeSingleLineHeaderAttrs(hdrAttrs)
 	applyPlaylistAttrAliases(hdrAttrs)
-	urlTvgs := make([]string, 0, 2)
-	seenTvg := make(map[string]struct{})
-	addTvgs := func(raw string) {
-		for part := range strings.SplitSeq(raw, ",") {
-			if len(urlTvgs) == maxPlaylistEPGURLs {
-				break
-			}
-			// Trim horizontal spaces/tabs around comma-separated URLs while preserving
-			// literal CR/LF characters decoded from &#13;/&#10; entities.
-			u := strings.Trim(part, " \t")
-			if u == "" {
-				continue
-			}
-			if _, ok := seenTvg[u]; ok {
-				continue
-			}
-			seenTvg[u] = struct{}{}
-			urlTvgs = append(urlTvgs, u)
-		}
-	}
-	if v := hdrAttrs["url-tvg"]; v != "" {
-		addTvgs(v)
-	}
-	if v := hdrAttrs["x-tvg-url"]; v != "" {
-		addTvgs(v)
-	}
-	res.URLTvgs = urlTvgs
+	res.URLTvgs = parseHeaderEPGURLs(hdrAttrs)
 
 	res.Catchup = hdrAttrs[model.KeyCatchup]
 	res.CatchupSource = hdrAttrs[model.KeyCatchupSource]
@@ -545,7 +523,7 @@ func parseM3U(headerLine string, br *bufio.Reader, base *url.URL) (*model.Playli
 	totalParsedBytes := 0
 
 	for {
-		line, err := readLine(br)
+		line, err := lr.readLine()
 		if err != nil && err != io.EOF {
 			return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Err: err}
 		}
@@ -836,7 +814,7 @@ func finalizePlaylist(res *model.PlaylistResult) {
 	model.AssignPlaylistEntryIDs(res.Channels)
 }
 
-func parseTXT(firstLine string, br *bufio.Reader, base *url.URL) (*model.PlaylistResult, error) {
+func parseTXT(firstLine string, lr *playlistLineReader, base *url.URL) (*model.PlaylistResult, error) {
 	res := &model.PlaylistResult{}
 	currentGroup := model.DefaultUncategorizedGroup
 
@@ -865,9 +843,17 @@ func parseTXT(firstLine string, br *bufio.Reader, base *url.URL) (*model.Playlis
 		// 1. Bare single stream or multi-route URL line (checked BEFORE comma/group splitting so
 		// bare URLs with commas in query strings like "http://a?next=1,http://b" or trailing
 		// ",#genre#" fragments are never split or discarded).
+		optionLimit, validatedComma := playlistTXTOptionLimit(trimmed, base)
+		validatedSeparator := -1
+		if validatedComma >= 0 && validatedComma < optionLimit && trimmed[validatedComma] == ',' {
+			// The option scan validated this route up to its option pipe. Reserve
+			// its separator so a trailing stream is still tried after decoys
+			// exhaust the regular probe budget.
+			validatedSeparator = validatedComma
+		}
 		relativeSeparator := -1
 		if base != nil {
-			beforeOptions, _, _ := strings.Cut(trimmed, "|")
+			beforeOptions := trimmed[:optionLimit]
 			// Query and fragment commas belong to the stream reference.
 			// Examine each comma-delimited field only once, keeping names
 			// such as "News, Local" and option values intact.
@@ -892,28 +878,120 @@ func parseTXT(firstLine string, br *bufio.Reader, base *url.URL) (*model.Playlis
 		// 2. Named TXT channel line: scan commas left-to-right for the first comma whose right-hand side
 		// is a valid stream/multi-route URL. Handles commas in names ("CCTV-1,综合,http://..."),
 		// commas in URLs ("News,http://host/live?a=1,2"), query URLs ("News,http://a?next=1,http://b"),
-		// and named URLs ending in ",#genre#" ("News,http://a/live?x=1,#genre#").
-		probes := 0
-		for searchStart := 0; searchStart < len(trimmed); {
-			rel := strings.IndexByte(trimmed[searchStart:], ',')
-			if rel < 0 {
-				break
+		// named URLs ending in ",#genre#" ("News,http://a/live?x=1,#genre#"), and a double-quoted
+		// path such as News,"video/news,local.mp4" whose commas never separate fields.
+		//
+		// Bound validations of the unread tail and filesystem probes. Keep
+		// independent slots for the first route-shaped candidate and the final
+		// separator so an invalid early candidate cannot exhaust both.
+		preferredComma, finalComma := namedPlaylistCommas(trimmed, base, relativeSeparator, optionLimit)
+		reserved := 0
+		if preferredComma >= 0 {
+			reserved++
+		}
+		if finalComma >= 0 && finalComma != preferredComma {
+			reserved++
+		}
+		if validatedSeparator >= 0 && validatedSeparator != preferredComma && validatedSeparator != finalComma {
+			reserved++
+		}
+		probes := maxNamedLineProbes - reserved
+		isReserved := func(idx int) bool {
+			return idx == preferredComma || idx == finalComma || idx == validatedSeparator
+		}
+		spendProbe := func(idx int) bool {
+			if isReserved(idx) {
+				return true
 			}
-			idx := searchStart + rel
-			searchStart = idx + 1
-			// Only check relative URLs after the last comma before player options.
-			// Earlier commas can still introduce absolute routes containing URL commas.
-			right := trimLeadingSpace(trimmed[searchStart:])
-			if !hasStreamSchemePrefix(right) && !(base != nil && base.Scheme == "file" && absoluteFilePrefix(right)) && (base == nil || idx != relativeSeparator || !looksLikePlaylistStream(right, base)) {
+			if probes == 0 {
+				return false
+			}
+			probes--
+			return true
+		}
+		for i := 0; i < optionLimit; i++ {
+			if probes == 0 && !isReserved(i) {
+				next := -1
+				if preferredComma > i {
+					next = preferredComma
+				}
+				if finalComma > i && (next < 0 || finalComma < next) {
+					next = finalComma
+				}
+				if validatedSeparator > i && (next < 0 || validatedSeparator < next) {
+					next = validatedSeparator
+				}
+				if next < 0 {
+					break
+				}
+				i = next
+			}
+			if trimmed[i] != ',' {
 				continue
 			}
-			// Budget the full validations so a crafted line with thousands of
-			// scheme-like comma positions cannot rescan the tail repeatedly.
-			if probes >= maxNamedLineProbes {
-				break
+			idx := i
+			rightStart := len(trimmed) - len(trimLeadingSpace(trimmed[idx+1:]))
+			right := trimmed[rightStart:]
+			// 2a. A double-quoted path is recognized only where the candidate
+			// field starts (immediately after the comma, trimmed), so a quote
+			// inside the channel name such as Kids 12",http://... never hides
+			// the separating comma. Commas between the quotes belong to the
+			// path; "|key=value" options follow the closing quote and nothing
+			// inside the quotes is read as options or a route separator.
+			if right != "" && right[0] == '"' {
+				if !spendProbe(idx) {
+					continue
+				}
+				path, tail, ok := quotedPlaylistPath(right)
+				if ok {
+					if route, valid := quotedPlaylistRoute(path, tail, base); valid {
+						name := strings.TrimSpace(trimmed[:idx])
+						if name == "" {
+							name = model.DefaultUntitledChannel
+						}
+						return addChannel(name, append(routeScratch[:0], route))
+					}
+					// The commas inside the quoted path must not become candidates.
+					i = rightStart + len(path) + 1
+				}
+				continue
 			}
-			probes++
-			if routes := parseStreamRoutesInto(right, base, routeScratch[:0]); len(routes) > 0 {
+			// 2b. A relative local path may itself contain commas. Only a file that
+			// actually exists proves the name ends at an earlier comma, so names such
+			// as "News, Local" keep their historical last-comma split. The final
+			// reserved comma can introduce a relative route even if an earlier
+			// query candidate set relativeSeparator and then failed validation.
+			localBase := base != nil && base.Scheme == "file"
+			routeShaped := hasStreamSchemePrefix(right) || localBase && absoluteFilePrefix(right) ||
+				(idx == relativeSeparator || idx == finalComma || idx == validatedSeparator) &&
+					looksLikePlaylistStream(strings.TrimSpace(trimmed[rightStart:optionLimit]), base)
+			probeFile := !routeShaped && localBase && idx != relativeSeparator && !isReserved(idx)
+			if !routeShaped && !probeFile {
+				continue
+			}
+			// Each candidate spends one slot, including any existence check.
+			if !spendProbe(idx) {
+				continue
+			}
+			routes := routeScratch[:0]
+			if probeFile {
+				end := playlistRouteEnd(right, base)
+				path, options := splitPlaylistRouteOptions(right[:end])
+				if !looksLikeLocalPath(path) {
+					continue
+				}
+				resolved := playlistExistingLocalFileURL(path, base)
+				if resolved == "" {
+					continue
+				}
+				routes = append(routes, streamRoute{url: resolved, options: options})
+				if end < len(right) {
+					routes = parseStreamRoutesInto(right[end+1:], base, routes)
+				}
+			} else {
+				routes = parseTXTStreamRoutesInto(right, base, routes)
+			}
+			if len(routes) > 0 {
 				name := strings.TrimSpace(trimmed[:idx])
 				if name == "" {
 					name = model.DefaultUntitledChannel
@@ -923,7 +1001,7 @@ func parseTXT(firstLine string, br *bufio.Reader, base *url.URL) (*model.Playlis
 		}
 
 		// 3. Group declaration line: "央视,#genre#" (checked after valid stream URL lines).
-		if idx := strings.LastIndex(trimmed, ","); idx >= 0 {
+		if idx := strings.LastIndexByte(trimmed[:optionLimit], ','); idx >= 0 {
 			left := strings.TrimSpace(trimmed[:idx])
 			right := strings.TrimSpace(trimmed[idx+1:])
 			if strings.EqualFold(right, "#genre#") {
@@ -941,7 +1019,7 @@ func parseTXT(firstLine string, br *bufio.Reader, base *url.URL) (*model.Playlis
 		return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Err: err}
 	}
 	for {
-		line, err := readLine(br)
+		line, err := lr.readLine()
 		if perr := processLine(line); perr != nil {
 			return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Err: perr}
 		}
@@ -1032,6 +1110,10 @@ func looksLikePlaylistStream(line string, base *url.URL) bool {
 	if strings.ContainsRune(path, ',') {
 		return false
 	}
+	return looksLikeRelativeStreamPath(path)
+}
+
+func looksLikeRelativeStreamPath(path string) bool {
 	if strings.Contains(path, "/") {
 		return true
 	}
@@ -1049,11 +1131,1554 @@ func absoluteFilePrefix(raw string) bool {
 		strings.HasPrefix(raw, "/") || (len(raw) >= 3 && raw[1] == ':' && (raw[2] == '/' || raw[2] == '\\'))
 }
 
+// absoluteNativePathPrefix reports whether s starts a local absolute native
+// path (POSIX, Windows drive, or UNC share). Unlike absoluteFilePrefix it
+// excludes the "file:" URI scheme, whose remainder is a URL where a space is
+// never literal.
+func absoluteNativePathPrefix(s string) bool {
+	return strings.HasPrefix(s, "/") || strings.HasPrefix(s, `\\`) ||
+		(len(s) >= 3 && s[1] == ':' && (s[2] == '/' || s[2] == '\\'))
+}
+
 // TXT has both bare paths and "name,path" records. An extension or path
 // separator distinguishes a bare local file from a channel or genre label.
 func looksLikeLocalPath(raw string) bool {
 	return !strings.ContainsAny(raw, "\"\t\r\n") &&
 		(strings.ContainsAny(raw, `/\`) || strings.LastIndexByte(raw, '.') >= 0)
+}
+
+// quotedPlaylistPath splits a double-quoted TXT path field. Commas between the
+// quotes belong to the path, so "News,\"video/news,local.mp4\"" names one file
+// no matter how many commas it carries. tail is the text after the closing
+// quote and may only carry player options ("|http-user-agent=...").
+func quotedPlaylistPath(raw string) (path, tail string, ok bool) {
+	if raw == "" || raw[0] != '"' {
+		return "", "", false
+	}
+	end := strings.IndexByte(raw[1:], '"')
+	if end < 0 {
+		return "", "", false
+	}
+	end++
+	tail = strings.TrimSpace(raw[end+1:])
+	if tail != "" && tail[0] != '|' {
+		return "", "", false
+	}
+	return raw[1:end], tail, true
+}
+
+// resolveQuotedPlaylistReference resolves the literal path inside double quotes
+// of a TXT record. Under a file:// base, native paths keep literal '%' bytes
+// verbatim instead of letting LocalFileURL percent-decode forward-slash relative
+// paths, while explicit file: URIs and stream URLs keep standard URI semantics.
+func resolveQuotedPlaylistReference(path string, base *url.URL) string {
+	if path == "" || base == nil {
+		return path
+	}
+	if base.Scheme == "file" {
+		if hasStreamSchemePrefix(path) {
+			return path
+		}
+		raw := path
+		if !absoluteFilePrefix(raw) && !strings.ContainsRune(raw, '\\') && strings.ContainsRune(raw, '%') {
+			raw = strings.ReplaceAll(raw, "%", "%25")
+		}
+		if u, ok := model.LocalFileURL(raw, base); ok {
+			return u.String()
+		}
+		return ""
+	}
+	if !strings.ContainsAny(path, " \t\r\n") {
+		return resolvePlaylistReference(path, base)
+	}
+	return path
+}
+
+// quotedPlaylistRoute builds the one route named by a double-quoted TXT path.
+// Everything between the quotes is literal: a '|' or '#' there belongs to the
+// filename ("clips/live,|foo=bar.mp4") instead of starting player options or an
+// alternate route, and spaces are part of a valid POSIX filename (" clips/x.mp4 ").
+// Only the suffix after the closing quote is parsed for "|key=value" options.
+func quotedPlaylistRoute(path, tail string, base *url.URL) (streamRoute, bool) {
+	if path == "" {
+		return streamRoute{}, false
+	}
+	route := streamRoute{url: resolveQuotedPlaylistReference(path, base)}
+	if strings.HasPrefix(tail, "|") {
+		if playlistOptionTailOwnsLaterStream(tail[1:], base) {
+			// The tail's ampersand options belong to a later stream reference,
+			// so this pipe is not the quoted path's option boundary.
+			return streamRoute{}, false
+		}
+		options, found := parsePlaylistHeaderOptions(tail[1:])
+		if !found {
+			return streamRoute{}, false
+		}
+		route.options = options
+	}
+	if IsSupportedStreamURL(route.url) ||
+		(base != nil && base.Scheme == "file" && strings.HasPrefix(route.url, "file://")) {
+		return route, true
+	}
+	return streamRoute{}, false
+}
+
+// quotedPlaylistPathEligible reports whether path resolves to an accepted
+// stream or file route target under base, matching quotedPlaylistRoute without
+// parsing route options.
+func quotedPlaylistPathEligible(path string, base *url.URL) bool {
+	if path == "" {
+		return false
+	}
+	resolved := resolveQuotedPlaylistReference(path, base)
+	return IsSupportedStreamURL(resolved) ||
+		(base != nil && base.Scheme == "file" && strings.HasPrefix(resolved, "file://"))
+}
+
+// playlistStatFile performs the link-free existence probe. It is a variable so
+// the comma-heavy regression test can count filesystem probes.
+var playlistStatFile = playlistStatNoFollow
+
+// playlistLocalityCheck reports whether a path is on a filesystem that this
+// process can probe without network I/O. It is a variable so tests can pin
+// unknown or remote locations; the platform implementations read mount tables
+// instead of touching the path, so a hung share cannot block parsing.
+var playlistLocalityCheck = playlistPathLocality
+
+// playlistPathUnder reports whether abs lies at or below mountPoint. Both
+// arguments are slash-separated absolute paths.
+func playlistPathUnder(abs, mountPoint string) bool {
+	if mountPoint == "/" {
+		return strings.HasPrefix(abs, "/")
+	}
+	if abs == mountPoint {
+		return true
+	}
+	return len(abs) > len(mountPoint) && strings.HasPrefix(abs, mountPoint) && abs[len(mountPoint)] == '/'
+}
+
+// playlistMountEntry is one mount-table row reduced to the facts locality
+// needs. local carries the platform's own locality flag (Darwin's MNT_LOCAL);
+// Linux derives locality from the filesystem type alone.
+type playlistMountEntry struct {
+	mountPoint string
+	fsType     string
+	local      bool
+	mountID    uint64   // Linux mount ID
+	fsID       [2]int32 // Darwin filesystem ID
+}
+
+// playlistLocalFilesystemType reports whether fsType is on the platform's
+// positive local-filesystem allowlist. An unrecognized type — including a
+// network filesystem or a FUSE mount with an arbitrary subtype — is never
+// treated as local, so the parser keeps the historical last-comma split instead
+// of probing a path that could block on a remote server.
+func playlistLocalFilesystemType(fsType string) bool {
+	_, ok := playlistLocalFilesystemTypes[strings.ToLower(fsType)]
+	return ok
+}
+
+// playlistMountTableLocal reports whether abs is local. Every mount point
+// crossed on the way from the root to abs must itself be local: inspecting only
+// the deepest mount would miss a remote ancestor above a local bind mount.
+func playlistMountTableLocal(abs string, mounts []playlistMountEntry) (local, known bool) {
+	matched := false
+	for _, mount := range mounts {
+		if !playlistPathUnder(abs, mount.mountPoint) {
+			continue
+		}
+		matched = true
+		if !mount.local || !playlistLocalFilesystemType(mount.fsType) {
+			return false, true
+		}
+	}
+	if !matched {
+		return false, false
+	}
+	return true, true
+}
+
+// playlistRouteTargetValid reports whether raw resolves to a valid single
+// stream or local-file route target under base, matching parseStreamRoutesInto.
+func playlistRouteTargetValid(raw string, base *url.URL) bool {
+	part := strings.TrimSpace(raw)
+	if part == "" || (base == nil && !hasStreamSchemePrefix(part)) {
+		return false
+	}
+	resolved := part
+	if base != nil && (base.Scheme == "file" || !strings.ContainsAny(part, " \t\r\n")) {
+		resolved = resolvePlaylistReference(part, base)
+	}
+	return IsSupportedStreamURL(resolved) ||
+		(base != nil && base.Scheme == "file" && strings.HasPrefix(resolved, "file://"))
+}
+
+// playlistRouteCandidateShaped reports whether field has the syntax of a
+// stream URL, local file path, or relative stream route under base.
+func playlistRouteCandidateShaped(field string, base *url.URL) bool {
+	return hasStreamSchemePrefix(field) || looksLikePlaylistStream(field, base) ||
+		(base != nil && base.Scheme == "file" && absoluteFilePrefix(field))
+}
+
+type playlistMultiCommaRouteKind uint8
+
+const (
+	playlistMultiCommaNone playlistMultiCommaRouteKind = iota
+	playlistMultiCommaScheme
+	playlistMultiCommaAbsoluteFile
+	playlistMultiCommaRelativeQuery
+)
+
+// playlistMultiCommaRouteStart reports whether a comma-free TXT field without
+// '|' can begin a route-shaped span that crosses subsequent commas before '|'
+// or '#'. Ordinary relative paths without '?' or '#' never start a multi-comma
+// route in parseTXT unless an actual local file exists on disk (handled by
+// probeFile), so they must not establish an early option boundary.
+func playlistMultiCommaRouteStart(field string, base *url.URL) playlistMultiCommaRouteKind {
+	if hasStreamSchemePrefix(field) {
+		if playlistRouteTargetValid(field, base) {
+			return playlistMultiCommaScheme
+		}
+		return playlistMultiCommaNone
+	}
+	if base == nil {
+		return playlistMultiCommaNone
+	}
+	if base.Scheme == "file" && absoluteFilePrefix(field) {
+		if strings.ContainsAny(field, "\t\r\n") {
+			return playlistMultiCommaNone
+		}
+		if !hasASCIIPrefixFold(field, "file:") ||
+			strings.HasSuffix(field, ".") || strings.HasSuffix(field, " ") ||
+			playlistRouteTargetValid(field, base) {
+			return playlistMultiCommaAbsoluteFile
+		}
+		return playlistMultiCommaNone
+	}
+	if q := strings.IndexAny(field, "?#"); q >= 0 &&
+		!strings.ContainsAny(field, "\" \t\r\n") &&
+		looksLikeRelativeStreamPath(field[:q]) &&
+		((base.Scheme == "file" && strings.HasSuffix(field, ".")) || playlistRouteTargetValid(field, base)) {
+		return playlistMultiCommaRelativeQuery
+	}
+	return playlistMultiCommaNone
+}
+
+// playlistMultiCommaSpanValid validates a multi-comma route span s[routeStart:end]
+// according to how parseTXT will validate that same span.
+func playlistMultiCommaSpanValid(span string, kind playlistMultiCommaRouteKind, base *url.URL) bool {
+	if kind == playlistMultiCommaRelativeQuery {
+		return looksLikePlaylistStream(strings.TrimSpace(span), base) && playlistRouteTargetValid(span, base)
+	}
+	return playlistRouteTargetValid(span, base)
+}
+
+// playlistOptionTailOwnsLaterStream reports whether tail carries an ampersand
+// option that belongs to a later comma-separated stream reference. When a comma
+// in the tail is followed by a stream reference (commas inside that reference's
+// query stay inside its span) and a valid "&key=value" follows that comma, the
+// option is a query parameter of the later reference rather than an option of
+// the stream before the pipe, so the pipe is not an option boundary. A comma
+// followed by URL-shaped text alone stays inside the option value (for example
+// "User-Agent=Foo,https://...").
+func playlistOptionTailOwnsLaterStream(tail string, base *url.URL) bool {
+	return lastPlaylistRouteFieldComma(tail, base, lastPlaylistAmpOption(tail)) >= 0
+}
+
+// lastPlaylistRouteFieldComma returns the last comma below limit whose
+// following comma-free field begins a stream reference carrying its own query
+// start before limit, or -1 when no such comma exists. A pipe at or before that
+// comma would leave the later reference (including commas in its query) on the
+// pipe's option side. Two guards keep legitimate option values intact:
+//   - leading whitespace after the separator is trimmed, so "name, https://..."
+//     is the same later candidate as "name,https://...";
+//   - the field must start an unescaped '?' query before limit and before its
+//     first '#' fragment delimiter, so a bare URL inside an option value
+//     ("Referer=...,https://ref/s&User-Agent=Foo") never overrides the option
+//     boundary and a question mark inside a fragment ("/s#chapter?tab=one")
+//     is not mistaken for query evidence. Without that evidence the '&' option
+//     belongs to the earlier stream's option tail.
+//
+// The scan is a single pass over route, keeping comma-heavy lines linear.
+func lastPlaylistRouteFieldComma(route string, base *url.URL, limit int) int {
+	last := -1
+	for i := 0; ; {
+		comma := strings.IndexByte(route[i:], ',')
+		if comma < 0 {
+			return last
+		}
+		comma += i
+		if comma >= limit {
+			return last
+		}
+		start := comma + 1
+		end := len(route)
+		if next := strings.IndexByte(route[start:], ','); next >= 0 {
+			end = start + next
+		}
+		if pipe := strings.IndexByte(route[start:end], '|'); pipe >= 0 {
+			end = start + pipe
+		}
+		field := route[start:end]
+		field = field[len(field)-len(trimLeadingSpace(field)):]
+		if field != "" && playlistMultiCommaRouteStart(field, base) != playlistMultiCommaNone &&
+			limit > start && playlistSpanHasQueryBeforeFragment(route[start:min(end, limit)]) {
+			last = comma
+		}
+		i = start
+	}
+}
+
+// playlistSpanHasQueryBeforeFragment reports whether span carries a '?' before
+// its first '#' fragment delimiter. A question mark inside a fragment is
+// fragment text, not a query the candidate owns.
+func playlistSpanHasQueryBeforeFragment(span string) bool {
+	query := strings.IndexByte(span, '?')
+	if query < 0 {
+		return false
+	}
+	fragment := strings.IndexByte(span, '#')
+	return fragment < 0 || query < fragment
+}
+
+// hasPlaylistHeaderOptionAt reports whether s[afterPipe:] carries at least one
+// valid header option, matching parsePlaylistHeaderOptions in O(1) amortized
+// time by pairing a precomputed lastAmpOption index with the first comma field.
+func hasPlaylistHeaderOptionAt(s string, afterPipe, lastAmpOption int) bool {
+	if lastAmpOption >= afterPipe {
+		return true
+	}
+	seg, _, _ := strings.Cut(s[afterPipe:], ",")
+	seg, _, _ = strings.Cut(seg, "&")
+	return playlistHeaderOptionName(seg) != ""
+}
+
+// playlistTXTOptionLimit finds the first option pipe belonging to a valid
+// stream candidate. Both the regular comma scan and the reserved candidates
+// stop there, even if an option value contains another pipe or a stream URL.
+// It also returns the comma that precedes the validated route, so the named
+// line scan can reserve that separator even after its probe budget is spent.
+// A route that ends the line reserves its separator too, so lines without an
+// option pipe still keep a trailing stream after decoy candidates.
+func playlistTXTOptionLimit(s string, base *url.URL) (limit, routeComma int) {
+	fullAmpOption := -2
+	// tailOwnerBoundary caches, over the whole line, the last comma that starts
+	// a later stream whose query owns a following "&option". A quoted tail owns
+	// such an option exactly when this boundary is at or after the tail start,
+	// so repeated quoted tails never rescan the line suffix.
+	tailOwnerBoundary := -2
+	// primarySepComma preserves, across '#' alternate-route delimiters, the
+	// validated primary separator once the primary span validates. No later
+	// alternate candidate or option pipe may replace it.
+	primarySepComma := -1
+	primaryValid := false
+	canStartAtZero := true
+	for start := 0; start < len(s); {
+		end := start + playlistRouteEnd(s[start:], base)
+		route := s[start:end]
+		ampOption := lastPlaylistAmpOption(route)
+		// ampUsable caches whether ampOption may justify a pipe boundary:
+		// -1 unchecked, 0 no (a later stream candidate owns it), 1 yes.
+		ampUsable := -1
+		routeStart := -1
+		routeStartComma := -1
+		routeKind := playlistMultiCommaNone
+		// latestStart retains the most recent route-shaped field as a bounded
+		// fallback. An earlier candidate can absorb decoy commas into a span
+		// that fails validation, while the latest candidate still validates the
+		// real trailing stream and yields the separator the named scan needs.
+		latestStart := -1
+		latestStartComma := -1
+		latestKind := playlistMultiCommaNone
+		// queryStart retains the first query-bearing candidate of the current
+		// route span. Commas after it belong to its query, so a later bare
+		// route-shaped field must not overwrite the fallback separator: the
+		// validated query-bearing route keeps its own leading separator when the
+		// probe budget is already spent on decoys.
+		queryStart := -1
+		queryStartComma := -1
+		queryKind := playlistMultiCommaNone
+		// lastRouteFieldComma is computed on demand: every comma after it (in
+		// particular one inside a later stream's query) belongs to a later
+		// stream reference, so a pipe before it is not an option boundary.
+		lastRouteFieldComma := -1
+		routeFieldScanDone := false
+		for fieldStart := 0; fieldStart < len(route); {
+			right := trimLeadingSpace(route[fieldStart:])
+			offset := end - len(right)
+			// After a '#' with no valid primary route before it, the text up to
+			// the first comma is part of the channel name, not a route candidate.
+			if fieldStart == 0 && !canStartAtZero {
+				field, _, _ := strings.Cut(right, ",")
+				fieldStart = offset - start + len(field) + 1
+				continue
+			}
+			// Whitespace immediately after a comma breaks any active multi-comma
+			// route that forbids those whitespace characters.
+			if routeStart >= 0 && offset > start+fieldStart {
+				leading := route[fieldStart : offset-start]
+				if (routeKind == playlistMultiCommaAbsoluteFile && strings.ContainsAny(leading, "\t\r\n\v\f")) ||
+					(routeKind != playlistMultiCommaAbsoluteFile && strings.ContainsAny(leading, " \t\r\n")) {
+					routeStart = -1
+					routeStartComma = -1
+					routeKind = playlistMultiCommaNone
+					queryStart = -1
+					queryStartComma = -1
+					queryKind = playlistMultiCommaNone
+				}
+			}
+			afterComma := fieldStart > 0 || (start > 0 && canStartAtZero && !primaryValid)
+			if afterComma && strings.HasPrefix(right, `"`) {
+				if path, tail, ok := quotedPlaylistPath(s[offset:]); ok {
+					afterQuote := offset + len(path) + 2
+					tailStart := len(s) - len(trimLeadingSpace(s[afterQuote:]))
+					if quotedPlaylistPathEligible(path, base) {
+						tailValid := tail == ""
+						if !tailValid {
+							if fullAmpOption == -2 {
+								fullAmpOption = lastPlaylistAmpOption(s)
+								tailOwnerBoundary = lastPlaylistRouteFieldComma(s, base, fullAmpOption)
+							}
+							tailValid = tailOwnerBoundary < tailStart+1 &&
+								hasPlaylistHeaderOptionAt(s, tailStart+1, fullAmpOption)
+						}
+						if tailValid {
+							quotedComma := -1
+							if primaryValid {
+								quotedComma = primarySepComma
+							} else if fieldStart > 0 {
+								quotedComma = start + fieldStart - 1
+							}
+							if tail != "" {
+								return tailStart, quotedComma
+							}
+							return afterQuote, quotedComma
+						}
+					}
+					routeStart = -1
+					routeStartComma = -1
+					routeKind = playlistMultiCommaNone
+					queryStart = -1
+					queryStartComma = -1
+					queryKind = playlistMultiCommaNone
+					if afterQuote >= end {
+						if comma := strings.IndexByte(s[afterQuote:], ','); comma >= 0 {
+							start = afterQuote + comma + 1
+							canStartAtZero = true
+							goto nextRoute
+						}
+						if primaryValid {
+							return len(s), primarySepComma
+						}
+						return len(s), -1
+					}
+					if comma := strings.IndexByte(route[afterQuote-start:], ','); comma >= 0 {
+						fieldStart = afterQuote - start + comma + 1
+						continue
+					}
+					break
+				}
+			}
+			field, _, _ := strings.Cut(right, ",")
+			pipe := strings.IndexByte(field, '|')
+			if pipe >= 0 {
+				pipePos := offset - start + pipe
+				beforePipe := field[:pipe]
+				valid := false
+				validComma := -1
+				if routeStart >= 0 {
+					valid = playlistMultiCommaSpanValid(s[routeStart:offset+pipe], routeKind, base)
+					if valid {
+						validComma = routeStartComma
+					}
+				}
+				if !valid && queryStart >= 0 && queryStart != routeStart {
+					valid = playlistMultiCommaSpanValid(s[queryStart:offset+pipe], queryKind, base)
+					if valid {
+						validComma = queryStartComma
+					}
+				}
+				if !valid && latestStart >= 0 && latestStart != routeStart {
+					valid = playlistMultiCommaSpanValid(s[latestStart:offset+pipe], latestKind, base)
+					if valid {
+						validComma = latestStartComma
+					}
+				}
+				if !valid {
+					trimmedBefore := strings.TrimSpace(beforePipe)
+					valid = playlistRouteCandidateShaped(trimmedBefore, base) &&
+						playlistRouteTargetValid(trimmedBefore, base)
+					if valid && fieldStart > 0 {
+						validComma = start + fieldStart - 1
+					}
+				}
+				if valid {
+					if primaryValid {
+						// Inside a '#' alternate span, every '|' begins an
+						// explicit option tail rather than a named-TXT comma
+						// candidate, and the line's primary separator stays
+						// pinned to primarySepComma.
+						suffix, _, _ := strings.Cut(field[pipe+1:], "&")
+						if playlistHeaderOptionName(suffix) != "" || ampOption > pipePos {
+							return offset + pipe, primarySepComma
+						}
+					} else {
+						if !routeFieldScanDone {
+							// Only commas before the last valid amp option can put an
+							// amp option inside a later stream span; commas after it
+							// just extend an option value.
+							lastRouteFieldComma = lastPlaylistRouteFieldComma(route, base, ampOption)
+							routeFieldScanDone = true
+						}
+						if lastRouteFieldComma <= pipePos {
+							suffix, _, _ := strings.Cut(field[pipe+1:], "&")
+							if playlistHeaderOptionName(suffix) != "" {
+								return offset + pipe, validComma
+							}
+							if ampOption > pipePos {
+								if ampUsable < 0 {
+									// Query parameters of a later comma-separated stream
+									// candidate must not establish this earlier pipe.
+									if playlistAmpOptionInStreamCandidate(route, ampOption, base) {
+										ampUsable = 0
+									} else {
+										ampUsable = 1
+									}
+								}
+								if ampUsable == 1 {
+									return offset + pipe, validComma
+								}
+							}
+						}
+					}
+				}
+				// A route parser considers only its first pipe. A later
+				// comma field may still start a different candidate. The
+				// rejected pipe also invalidates every fallback that spans it:
+				// keeping them would rescan a growing prefix at each later
+				// pipe (quadratic on crafted pipe-heavy lines).
+				routeStart = -1
+				routeStartComma = -1
+				routeKind = playlistMultiCommaNone
+				latestStart = -1
+				latestStartComma = -1
+				latestKind = playlistMultiCommaNone
+				queryStart = -1
+				queryStartComma = -1
+				queryKind = playlistMultiCommaNone
+			} else {
+				if (routeKind == playlistMultiCommaScheme && strings.ContainsAny(field, " \t\r\n")) ||
+					(routeKind == playlistMultiCommaRelativeQuery && strings.ContainsAny(field, "\" \t\r\n")) ||
+					(routeKind == playlistMultiCommaAbsoluteFile && strings.ContainsAny(field, "\t\r\n")) {
+					routeStart = -1
+					routeStartComma = -1
+					routeKind = playlistMultiCommaNone
+					queryStart = -1
+					queryStartComma = -1
+					queryKind = playlistMultiCommaNone
+				}
+				if kind := playlistMultiCommaRouteStart(field, base); kind != playlistMultiCommaNone {
+					if routeStart < 0 {
+						routeStart = offset
+						routeStartComma = -1
+						if fieldStart > 0 {
+							routeStartComma = start + fieldStart - 1
+						}
+						routeKind = kind
+					}
+					latestStart = offset
+					latestStartComma = -1
+					if fieldStart > 0 {
+						latestStartComma = start + fieldStart - 1
+					}
+					latestKind = kind
+					if queryStart < 0 && strings.ContainsAny(field, "?#") {
+						queryStart = offset
+						queryStartComma = -1
+						if fieldStart > 0 {
+							queryStartComma = start + fieldStart - 1
+						}
+						queryKind = kind
+					}
+				}
+			}
+			fieldStart = offset - start + len(field) + 1
+		}
+		if end < len(s) {
+			if !primaryValid {
+				switch {
+				case routeStart >= 0 && playlistMultiCommaSpanValid(s[routeStart:end], routeKind, base):
+					primaryValid = true
+					primarySepComma = routeStartComma
+				case queryStart >= 0 && queryStart != routeStart &&
+					playlistMultiCommaSpanValid(s[queryStart:end], queryKind, base):
+					primaryValid = true
+					primarySepComma = queryStartComma
+				case latestStart >= 0 && latestStart != routeStart &&
+					playlistMultiCommaSpanValid(s[latestStart:end], latestKind, base):
+					primaryValid = true
+					primarySepComma = latestStartComma
+				default:
+					lastField := route
+					lastComma := -1
+					if comma := strings.LastIndexByte(route, ','); comma >= 0 {
+						lastField = trimLeadingSpace(route[comma+1:])
+						lastComma = start + comma
+					} else if !canStartAtZero {
+						lastField = ""
+					}
+					if playlistRouteCandidateShaped(lastField, base) && playlistRouteTargetValid(lastField, base) {
+						primaryValid = true
+						primarySepComma = lastComma
+					}
+				}
+			}
+		} else {
+			// Once the primary span has validated before a '#' alternate, keep
+			// its separator unconditionally so no candidate or malformed text in
+			// an alternate span can displace the primary URL.
+			if primaryValid {
+				return len(s), primarySepComma
+			}
+			// The line ends without a usable pipe: still reserve the separator
+			// of a validated trailing route so the named scan can try it even
+			// when every probe was already spent on decoys.
+			if routeStart >= 0 && playlistMultiCommaSpanValid(s[routeStart:end], routeKind, base) {
+				return len(s), routeStartComma
+			}
+			// A query-bearing route owns every following comma until the line
+			// ends, so its separator is the one a later bare route-shaped field
+			// must not displace.
+			if queryStart >= 0 && queryStart != routeStart &&
+				playlistMultiCommaSpanValid(s[queryStart:end], queryKind, base) {
+				return len(s), queryStartComma
+			}
+			if latestStart >= 0 && latestStart != routeStart &&
+				playlistMultiCommaSpanValid(s[latestStart:end], latestKind, base) {
+				return len(s), latestStartComma
+			}
+		}
+		canStartAtZero = primaryValid
+		start = end + 1
+	nextRoute:
+	}
+	if primaryValid {
+		return len(s), primarySepComma
+	}
+	return len(s), -1
+}
+
+// lastPlaylistAmpOption locates the last valid ampersand-separated option in
+// a route, so checking successive candidate pipes never rescans their suffixes.
+func lastPlaylistAmpOption(route string) int {
+	for end := len(route); end > 0; {
+		amp := strings.LastIndexByte(route[:end], '&')
+		if amp < 0 || playlistHeaderOptionName(route[amp+1:end]) != "" {
+			return amp
+		}
+		end = amp
+	}
+	return -1
+}
+
+// playlistAmpOptionInStreamCandidate reports whether the option at amp lies in
+// a comma-delimited field that is itself a valid stream candidate. Such an
+// option is a query parameter of that candidate, not part of an earlier pipe's
+// option tail.
+func playlistAmpOptionInStreamCandidate(route string, amp int, base *url.URL) bool {
+	if amp <= 0 || amp >= len(route) {
+		return false
+	}
+	fieldStart := strings.LastIndexByte(route[:amp], ',') + 1
+	fieldEnd := len(route)
+	if comma := strings.IndexByte(route[amp:], ','); comma >= 0 {
+		fieldEnd = amp + comma
+	}
+	field := strings.TrimSpace(route[fieldStart:fieldEnd])
+	if field == "" {
+		return false
+	}
+	primary := playlistPrimaryRouteText(field, base)
+	return playlistRouteCandidateShaped(primary, base) && playlistRouteTargetValid(primary, base)
+}
+
+// namedPlaylistCommas reserves the earliest route-shaped separator (or the
+// relative-path split) and the last separator outside quotes and options.
+func namedPlaylistCommas(s string, base *url.URL, relativeSeparator, optionLimit int) (preferred, last int) {
+	preferred, last = -1, -1
+	fields := s[:optionLimit]
+	relativeEligible := false
+	ampOption := -2
+	// ownerBoundary is computed once over the whole line: a quoted tail owns a
+	// following "&option" exactly when the last query-owning comma lies at or
+	// after the tail start, so repeated quoted tails stay linear.
+	ownerBoundary := -2
+	for i := 0; i < len(fields); i++ {
+		if fields[i] != ',' {
+			continue
+		}
+		last = i
+		relativeEligible = relativeEligible || i == relativeSeparator
+		right := trimLeadingSpace(fields[i+1:])
+		if strings.HasPrefix(right, `"`) {
+			quoteStart := len(fields) - len(right)
+			if path, tail, ok := quotedPlaylistPath(s[quoteStart:]); ok {
+				if preferred < 0 && quotedPlaylistPathEligible(path, base) {
+					tailValid := tail == ""
+					if !tailValid {
+						if ampOption == -2 {
+							ampOption = lastPlaylistAmpOption(s)
+							ownerBoundary = lastPlaylistRouteFieldComma(s, base, ampOption)
+						}
+						tailStart := len(s) - len(trimLeadingSpace(s[quoteStart+len(path)+2:]))
+						tailValid = ownerBoundary < tailStart+1 &&
+							hasPlaylistHeaderOptionAt(s, tailStart+1, ampOption)
+					}
+					if tailValid {
+						preferred = i
+					}
+				}
+				i = quoteStart + len(path) + 1
+				continue
+			}
+		}
+		if preferred >= 0 || (!hasStreamSchemePrefix(right) &&
+			!(base != nil && base.Scheme == "file" && absoluteFilePrefix(right))) {
+			continue
+		}
+		// Validate just this comma-free segment. Full suffix validation
+		// belongs to the bounded candidate scan.
+		seg, _, _ := strings.Cut(right, ",")
+		primary := playlistPrimaryRouteText(seg, base)
+		if playlistRouteTargetValid(primary, base) {
+			preferred = i
+		}
+	}
+	if preferred < 0 && relativeEligible {
+		preferred = relativeSeparator
+	}
+	return preferred, last
+}
+
+// playlistPrimaryRouteText returns the exact primary reference imported by the
+// route parser, including any fragment that does not introduce another route.
+func playlistPrimaryRouteText(raw string, base *url.URL) string {
+	s := strings.TrimSpace(raw)
+	part, _ := splitPlaylistRouteOptions(s[:playlistRouteEnd(s, base)])
+	return part
+}
+
+// playlistRouteEnd finds a hash that introduces an alternate stream. Other
+// hashes are part of the current URL or its options.
+func playlistRouteEnd(s string, base *url.URL) int {
+	for i := 0; i < len(s); {
+		rel := strings.IndexByte(s[i:], '#')
+		if rel < 0 {
+			break
+		}
+		hash := i + rel
+		next := trimLeadingSpace(s[hash+1:])
+		if hasSupportedStreamSchemePrefix(next) ||
+			(base != nil && (strings.HasPrefix(next, "//") || base.Scheme == "file" && absoluteFilePrefix(next))) {
+			return hash
+		}
+		i = hash + 1
+	}
+	return len(s)
+}
+
+func splitPlaylistRouteOptions(part string) (string, playlistRequestOptions) {
+	part = strings.TrimSpace(part)
+	if stream, suffix, ok := strings.Cut(part, "|"); ok {
+		if options, found := parsePlaylistHeaderOptions(suffix); found {
+			return strings.TrimSpace(stream), options
+		}
+	}
+	return part, playlistRequestOptions{}
+}
+
+// splitOwnedPlaylistRouteOptions splits a route span at its option pipe exactly
+// like splitPlaylistRouteOptions, but rejects a pipe whose ampersand options
+// actually belong to a later comma-separated stream reference. ok is false for
+// that ambiguous span, so the caller skips it instead of importing a channel
+// label as the stream and a later URL's query parameter as a header.
+func splitOwnedPlaylistRouteOptions(part string, base *url.URL) (string, playlistRequestOptions, bool) {
+	part = strings.TrimSpace(part)
+	if stream, suffix, ok := strings.Cut(part, "|"); ok {
+		if options, found := parsePlaylistHeaderOptions(suffix); found {
+			if playlistOptionTailOwnsLaterStream(suffix, base) {
+				return part, playlistRequestOptions{}, false
+			}
+			return strings.TrimSpace(stream), options, true
+		}
+	}
+	return part, playlistRequestOptions{}, true
+}
+
+// playlistExistingLocalFileURL resolves raw to a regular file on a local
+// filesystem. A mapped network drive, remote mount, or symlink anywhere in
+// the path returns an empty URL.
+func playlistExistingLocalFileURL(raw string, base *url.URL) string {
+	if raw == "" || strings.ContainsAny(raw, "\"\t\r\n") {
+		return ""
+	}
+	u, ok := model.LocalFileURL(raw, base)
+	if !ok || u.Host != "" {
+		return ""
+	}
+	p := filepath.FromSlash(u.Path)
+	if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '\\' && p[2] == ':' {
+		p = p[1:]
+	}
+	// file:// with an empty host is still only a syntactically local path: the
+	// drive may be a mapped share or the mount may be remote. Probe only when
+	// locality is established, and keep the last-comma split when it is not.
+	if local, known := playlistLocalityCheck(p); !known || !local {
+		return ""
+	}
+	// Walk from the volume root without following any symlink (including in the
+	// playlist base directory or its ancestors) and inspect the final entry's
+	// metadata directly from that handle-relative walk.
+	info, err := playlistStatFile(p)
+	if err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	return u.String()
+}
+
+// epgGuideExtensions are the guide document suffixes recognized in a legacy
+// comma-delimited url-tvg / x-tvg-url value.
+var epgGuideExtensions = [...]string{
+	".xml", ".xml.gz", ".xml.bz2", ".xml.xz", ".xmltv",
+	".gz", ".bz2", ".xz", ".zip", ".php", ".json",
+}
+
+// parseHeaderEPGURLs collects up to maxPlaylistEPGURLs unique EPG URLs from
+// #EXTM3U header attributes. It stops scanning immediately after appending the
+// 64th unique guide and skips subsequent aliases once full.
+func parseHeaderEPGURLs(hdrAttrs map[string]string) []string {
+	urlTvgs := make([]string, 0, 2)
+	seenTvg := make(map[string]struct{})
+	addTvgs := func(raw string, escaped bool) {
+		if len(urlTvgs) >= maxPlaylistEPGURLs {
+			return
+		}
+		visit := func(part string) bool {
+			if len(urlTvgs) >= maxPlaylistEPGURLs {
+				// The cap stops the scan itself: a huge comma-heavy value must
+				// not be walked past the last guide the playlist can keep.
+				return false
+			}
+			// Trim horizontal spaces/tabs around comma-separated URLs while preserving
+			// literal CR/LF characters decoded from &#13;/&#10; entities. Percent
+			// escapes are kept verbatim: "%2C" is a real path byte, not an escape the
+			// importer may rewrite.
+			u := strings.Trim(part, " \t")
+			if u == "" {
+				return true
+			}
+			if _, ok := seenTvg[u]; ok {
+				return true
+			}
+			seenTvg[u] = struct{}{}
+			urlTvgs = append(urlTvgs, u)
+			return len(urlTvgs) < maxPlaylistEPGURLs
+		}
+		if escaped {
+			forEachEscapedEPGListEntry(raw, visit)
+			return
+		}
+		forEachEPGListEntry(raw, visit)
+	}
+	if v := hdrAttrs["url-tvg"]; v != "" {
+		addTvgs(v, hdrAttrs[keyKankanEPGList] == "1")
+	}
+	if len(urlTvgs) < maxPlaylistEPGURLs {
+		if v := hdrAttrs["x-tvg-url"]; v != "" {
+			addTvgs(v, false)
+		}
+	}
+	return urlTvgs
+}
+
+// forEachEscapedEPGListEntry visits each entry in an unambiguously escaped
+// url-tvg list emitted by ExportM3U (where literal ',' and '\' inside entries
+// are backslash-escaped), stopping as soon as visit returns false.
+func forEachEscapedEPGListEntry(raw string, visit func(entry string) bool) {
+	start := 0
+	for i := 0; i < len(raw); i++ {
+		switch raw[i] {
+		case '\\':
+			if i+1 < len(raw) {
+				i++
+			}
+		case ',':
+			if !visit(unescapeEPGListEntry(raw[start:i])) {
+				return
+			}
+			start = i + 1
+		}
+	}
+	visit(unescapeEPGListEntry(raw[start:]))
+}
+
+// forEachEPGListEntry visits each comma-delimited guide reference in raw and
+// stops as soon as visit returns false, so a caller enforcing a guide cap never
+// scans past the last entry it can keep.
+//
+// Literal commas inside one guide reference are backslash-escaped by
+// escapeEPGListEntry ("a,b.xml" is written "a\,b.xml"), so only unescaped
+// commas are list separators. A candidate comma splits when the entry so far is
+// a complete guide reference — a directory root ending in "/", a guide document
+// name, or a URL carrying a query/fragment — and the text after it starts a new
+// reference: an absolute URL, or a relative guide path such as
+// "guides/local.xml" or "child.xml?token=abc". Query commas
+// ("https://guide.example/epg?channels=news,sports") and path commas
+// ("https://guide.test/a,b.xml") therefore stay inside one entry.
+// A comma with adjacent whitespace can also split an extensionless absolute
+// URL or relative guide path from a recognizable guide reference.
+//
+// Empty legacy fields are discarded: a trailing comma after a complete guide
+// ("https://guide.test/epg.xml,") and consecutive commas ("a.xml,,b.xml") are
+// delimiters, not part of the adjacent URL. Consecutive commas also split an
+// extensionless relative guide on the left ("guides/east,,guides/west"), while
+// a scheme-bearing URL keeps them ("https://guide.test/a,,b.xml") because its
+// path may itself contain ",,".
+//
+// The completeness of the current entry is tracked incrementally, so the scan
+// uses bounded suffix checks per comma and validates extensionless references
+// at most twice per entry, keeping the scan linear.
+func forEachEPGListEntry(raw string, visit func(entry string) bool) {
+	start := 0
+	state := epgEntryState{lastNonSpace: -1}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c == '\\' {
+			// The escaped byte is content: it can never terminate the entry.
+			if i+1 < len(raw) {
+				state.observe(c, i)
+				i++
+				c = raw[i]
+			}
+			state.observe(c, i)
+			continue
+		}
+		if c == ',' {
+			// Inspect the whole delimiter run once. In a query an interior
+			// run can be literal, even when it contains several commas.
+			next := i + 1
+			for next < len(raw) && (raw[next] == ' ' || raw[next] == '\t' || raw[next] == ',') {
+				next++
+			}
+			entryEmpty := state.lastNonSpace < start
+			split := entryEmpty
+			if next == len(raw) {
+				split = split || state.complete(raw, start) || state.extensionlessReference(raw, start)
+			} else {
+				delimiters := raw[i+1 : next]
+				doubled := strings.ContainsRune(delimiters, ',')
+				// Whitespace immediately before the comma marks the delimiter
+				// just like whitespace after it, so "guides/main ,/tmp/extra"
+				// splits like "guides/main, /tmp/extra".
+				spaced := strings.ContainsAny(delimiters, " \t") ||
+					(i > 0 && (raw[i-1] == ' ' || raw[i-1] == '\t'))
+				split = split || (startsWithURIScheme(raw[next:]) && epgNextFieldControlFree(raw, next)) ||
+					(state.complete(raw, start) && (doubled && !state.query && epgNextFieldControlFree(raw, next) || epgNextIsReference(raw, next, spaced, state.query)))
+				if !split && !state.checkedExtensionless {
+					if doubled && !state.query && epgNextFieldControlFree(raw, next) &&
+						!startsWithURIScheme(strings.TrimLeft(raw[start:state.lastNonSpace+1], " \t")) {
+						// An empty field ("a,,b" or "a, ,b") is unambiguous delimiter
+						// evidence, so an extensionless relative guide on the left
+						// splits there like it did before the incremental splitter.
+						// A scheme-bearing URL keeps the run: its path may itself
+						// contain ",," and the historical record stays one guide.
+						state.checkedExtensionless = true
+						split = state.extensionlessReference(raw, start)
+					} else if (state.lastNonSpace < i-1 || spaced) &&
+						epgNextIsReference(raw, next, spaced, state.query) {
+						// A failed reference parse must not rescan a growing prefix
+						// at every whitespace-delimited comma.
+						state.checkedExtensionless = true
+						split = state.extensionlessReference(raw, start)
+					}
+				}
+			}
+			if split {
+				if !entryEmpty && !visit(unescapeLegacyEPGListEntry(raw[start:i])) {
+					return
+				}
+				start = next
+				state = epgEntryState{lastNonSpace: -1}
+			} else {
+				// Keep the delimiter run verbatim and leave the next field
+				// for the regular entry scan.
+				state.observe(',', i)
+			}
+			i = next - 1
+			continue
+		}
+		state.observe(c, i)
+	}
+	// A trailing delimiter leaves an empty final field; discard it like every
+	// other empty legacy entry.
+	if tail := raw[start:]; strings.Trim(tail, " \t") != "" {
+		visit(unescapeLegacyEPGListEntry(tail))
+	}
+}
+
+// epgEntryState is the incremental completeness state of one list entry.
+type epgEntryState struct {
+	lastNonSpace         int  // byte index of the last non-space byte, -1 when none
+	invalid              bool // a quote or line break: never a complete reference
+	query                bool // the entry carries a '?' or '#'
+	checkedExtensionless bool // checked an extensionless reference at a spaced comma
+}
+
+func (s *epgEntryState) observe(c byte, index int) {
+	switch c {
+	case ' ', '\t':
+		return
+	case '"', '\r', '\n':
+		s.invalid = true
+	case '?', '#':
+		s.query = true
+	}
+	s.lastNonSpace = index
+}
+
+// complete reports whether the entry raw[start:] scanned so far is a complete
+// guide reference.
+func (s *epgEntryState) complete(raw string, start int) bool {
+	if s.invalid || s.lastNonSpace < start {
+		return false
+	}
+	// A query or fragment proves the entry is a complete URL rather than a path
+	// that continues through a literal comma.
+	if s.query || raw[s.lastNonSpace] == '/' {
+		return true
+	}
+	return epgEntryHasGuideSuffix(raw, start, s.lastNonSpace+1)
+}
+
+// extensionlessReference checks whether an extensionless entry is an absolute
+// URL or a valid relative/local guide path (such as "guides/main").
+func (s *epgEntryState) extensionlessReference(raw string, start int) bool {
+	if s.invalid || s.lastNonSpace < start {
+		return false
+	}
+	ref := strings.TrimLeft(raw[start:s.lastNonSpace+1], " \t")
+	if ref == "" {
+		return false
+	}
+	unescaped := unescapeLegacyEPGListEntry(ref)
+	if strings.ContainsFunc(unescaped, isASCIIControl) {
+		return false
+	}
+	if absoluteNativePathPrefix(unescaped) && !strings.HasPrefix(unescaped, "//") {
+		return true
+	}
+	if strings.ContainsAny(ref, " \t") {
+		return false
+	}
+	if startsWithURIScheme(ref) {
+		u, err := url.Parse(unescaped)
+		return err == nil && u.Scheme != "" && (u.Hostname() != "" || u.Scheme == "file" && u.Path != "")
+	}
+	if absoluteFilePrefix(unescaped) {
+		return true
+	}
+	if strings.ContainsRune(unescaped, '\\') {
+		first, _, _ := strings.Cut(unescaped, `\`)
+		return !strings.ContainsRune(first, ':')
+	}
+	if !strings.ContainsRune(unescaped, '/') {
+		return false
+	}
+	u, err := url.Parse(unescaped)
+	if err != nil {
+		// Native relative paths may carry literal '%' bytes (for example
+		// "guides/100%/main"). They are not URI escapes, so validate the path
+		// shape with every percent sign treated as literal data.
+		if !strings.ContainsRune(unescaped, '%') {
+			return false
+		}
+		u, err = url.Parse(strings.ReplaceAll(unescaped, "%", "%25"))
+	}
+	return err == nil && u.Scheme == "" &&
+		(u.Host == "" && u.Path != "" || strings.HasPrefix(unescaped, "//") && u.Hostname() != "")
+}
+
+// epgEntryHasGuideSuffix reports whether the entry raw[start:end] ends with a
+// guide document extension. Only a bounded suffix window is unescaped, so the
+// check stays constant-time per comma and allocates nothing.
+func epgEntryHasGuideSuffix(raw string, start, end int) bool {
+	var buf [16]byte
+	n := 0
+	w := end - len(buf)
+	if w < start {
+		w = start
+	}
+	for k := w; k < end && n < len(buf); k++ {
+		if raw[k] == '\\' && k+1 < end && (raw[k+1] == '\\' || raw[k+1] == ',') {
+			k++
+		}
+		buf[n] = raw[k]
+		n++
+	}
+	return epgHasGuideExtensionFold(buf[:n])
+}
+
+func epgHasGuideExtensionFold(s []byte) bool {
+	for _, ext := range epgGuideExtensions {
+		if len(s) < len(ext) {
+			continue
+		}
+		tail := s[len(s)-len(ext):]
+		match := true
+		for i := 0; i < len(ext); i++ {
+			c := tail[i]
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			if c != ext[i] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+func epgHasGuideExtensionFoldString(s string) bool {
+	for _, ext := range epgGuideExtensions {
+		if len(s) >= len(ext) && strings.EqualFold(s[len(s)-len(ext):], ext) {
+			return true
+		}
+	}
+	return false
+}
+
+// epgNextIsReference reports whether the text after a list comma starts a new
+// guide reference. Relative references may carry a query or fragment
+// ("child.xml?token=abc"), so the extension check looks only at the path part.
+// A value that lacks a URI scheme, directory suffix, or recognized EPG
+// extension (such as "sports" or "west/coast") may continue a query.
+//
+// nativePath enables the extensionless absolute native-path recognition
+// ("/tmp/guides", "C:\guides", "\\server\share") at spaced list commas.
+// queryOwned reports whether the entry before the comma carries a '?' query or
+// '#' fragment that could own it. After an unspaced comma, a slash-prefixed
+// continuation such as "https://guide.test/epg?region=east,/west" belongs to
+// the current guide URL only in that case; without query or fragment evidence
+// a complete absolute guide document ("/guides/west.xml") starts a new entry.
+// epgNextFieldControlFree reports whether the comma-delimited field starting at
+// from (after skipping leading delimiter whitespace) contains no ASCII control
+// bytes. Legacy list escapes only rewrite "\\" and "\,", neither of which can
+// add or remove an ASCII control byte, so checking raw bytes directly avoids
+// any allocation on capped tails.
+func epgNextFieldControlFree(raw string, from int) bool {
+	i := from
+	for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t') {
+		i++
+	}
+	end := len(raw)
+	for j := i; j < len(raw); j++ {
+		c := raw[j]
+		if c == '\\' {
+			j++
+			continue
+		}
+		if c == ',' {
+			end = j
+			break
+		}
+	}
+	ref := strings.TrimRight(raw[i:end], " \t")
+	for k := 0; k < len(ref); k++ {
+		if ref[k] < 0x20 || ref[k] == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+func epgNextIsReference(raw string, from int, nativePath, queryOwned bool) bool {
+	i := from
+	for i < len(raw) && (raw[i] == ' ' || raw[i] == '\t') {
+		i++
+	}
+	if i >= len(raw) {
+		return false
+	}
+	if startsWithURIScheme(raw[i:]) {
+		return epgNextFieldControlFree(raw, i)
+	}
+	end := len(raw)
+	// Scan the full comma-delimited candidate field so embedded CR/LF, other
+	// ASCII controls, or unexpected whitespace invalidate the candidate instead
+	// of validating only a truncated prefix.
+	schemeRelative := strings.HasPrefix(raw[i:], "//")
+	nativeAbsolute := absoluteNativePathPrefix(raw[i:]) && !schemeRelative
+	for j := i; j < len(raw); j++ {
+		c := raw[j]
+		if c == '\\' {
+			j++
+			continue
+		}
+		if c == ',' {
+			end = j
+			break
+		}
+	}
+	ref := strings.TrimRight(raw[i:end], " \t")
+	if ref == "" || strings.ContainsAny(ref, "\"\r\n") {
+		return false
+	}
+	for k := 0; k < len(ref); k++ {
+		if ref[k] < 0x20 || ref[k] == 0x7f {
+			return false
+		}
+	}
+	if !nativeAbsolute && strings.ContainsAny(ref, " \t") {
+		return false
+	}
+	pathEnd := len(ref)
+	if k := strings.IndexAny(ref, "?#"); k >= 0 {
+		pathEnd = k
+	}
+	if schemeRelative {
+		if !epgValidSchemeRelativeRef(ref) {
+			return false
+		}
+		if nativePath {
+			return true
+		}
+		if queryOwned {
+			return false
+		}
+		return (pathEnd > 0 && ref[pathEnd-1] == '/') || epgEntryHasGuideSuffix(ref, 0, pathEnd)
+	}
+	// An absolute native path (POSIX, Windows drive, or UNC share) is a guide
+	// reference at a spaced comma. At an unspaced comma it is one only when the
+	// preceding entry cannot own the comma through a query or fragment: then a
+	// complete guide document splits the list, while an extensionless suffix
+	// such as "/suffix" keeps the historical single-entry continuation.
+	if absoluteFilePrefix(ref[:pathEnd]) {
+		if nativePath {
+			return true
+		}
+		if queryOwned {
+			return false
+		}
+	}
+	return (pathEnd > 0 && ref[pathEnd-1] == '/') || epgEntryHasGuideSuffix(ref, 0, pathEnd)
+}
+
+// epgValidSchemeRelativeRef validates a "//authority..." EPG reference with the
+// exact parsing rules of net/url.Parse (requiring Scheme == "" and Hostname() != "")
+// without allocating so capped lookahead tails stay zero-allocation.
+func epgValidSchemeRelativeRef(ref string) bool {
+	if !strings.HasPrefix(ref, "//") {
+		return false
+	}
+	rest := ref[2:]
+	// net/url.Parse rejects ASCII control bytes and DEL in the raw URL before
+	// it splits off the fragment, so the same byte scan rejects
+	// "//guide.test/g\x01.xml" and "//guide.test/g.xml?q=\x7f". Scanning only
+	// the pre-fragment part matches url.Parse exactly: a control byte inside
+	// the fragment is accepted there. The scan is a plain byte loop with no
+	// allocation, so capped lookahead tails stay zero-allocation.
+	fragIdx := strings.IndexByte(rest, '#')
+	head := rest
+	if fragIdx >= 0 {
+		head = rest[:fragIdx]
+	}
+	for k := 0; k < len(head); k++ {
+		if head[k] < 0x20 || head[k] == 0x7f {
+			return false
+		}
+	}
+	beforeFrag := rest
+	if fragIdx >= 0 {
+		if !epgValidPercentEscapes(rest[fragIdx+1:]) {
+			return false
+		}
+		beforeFrag = rest[:fragIdx]
+	}
+	beforeQuery := beforeFrag
+	if queryIdx := strings.IndexByte(beforeFrag, '?'); queryIdx >= 0 {
+		// net/url.Parse leaves RawQuery unescaped (e.g. "?label=50%").
+		beforeQuery = beforeFrag[:queryIdx]
+	}
+	authority := beforeQuery
+	if slashIdx := strings.IndexByte(beforeQuery, '/'); slashIdx >= 0 {
+		authority = beforeQuery[:slashIdx]
+		if !epgValidPercentEscapes(beforeQuery[slashIdx:]) {
+			return false
+		}
+	}
+	if authority == "" {
+		return false
+	}
+	hostPort := authority
+	if at := strings.LastIndexByte(authority, '@'); at >= 0 {
+		userinfo := authority[:at]
+		if !epgValidURLUserinfo(userinfo) {
+			return false
+		}
+		hostPort = authority[at+1:]
+	}
+	if hostPort == "" {
+		return false
+	}
+	if open := strings.LastIndexByte(hostPort, '['); open > 0 {
+		return false
+	} else if open == 0 {
+		closeBracket := strings.LastIndexByte(hostPort, ']')
+		if closeBracket <= 1 {
+			return false
+		}
+		colonPort := hostPort[closeBracket+1:]
+		if !epgValidOptionalPort(colonPort) {
+			return false
+		}
+		inner := hostPort[1:closeBracket]
+		ipPart := inner
+		if zoneIdx := strings.Index(inner, "%25"); zoneIdx >= 0 {
+			ipPart = inner[:zoneIdx]
+			zonePart := inner[zoneIdx:]
+			// netip.ParseAddr rejects an empty zone ("fe80::1%") and accepts any
+			// non-empty zone string; validate percent escapes directly in place
+			// with zero allocation and no length limit.
+			if len(zonePart) <= 3 || !epgValidHostEscapes(zonePart, true) {
+				return false
+			}
+		}
+		// A percent escape in the address part (before the zone) always decodes
+		// to a byte >= 0x80: net/url's host unescape only admits non-ASCII bytes
+		// (and %25, which would have started the zone above). netip.ParseAddr
+		// rejects such bytes, so reject the escape directly. Parsing the escaped
+		// text would misread a raw "%80" as a zone specifier and accept
+		// "[fe80::1%80]", which url.Parse rejects.
+		if strings.IndexByte(ipPart, '%') >= 0 {
+			return false
+		}
+		// A valid IPv6 address literal never contains percent escapes or commas;
+		// validate ipPart directly without copying.
+		addr, err := netip.ParseAddr(ipPart)
+		return err == nil && !addr.Is4()
+	}
+	host := hostPort
+	if colon := strings.LastIndexByte(hostPort, ':'); colon >= 0 {
+		if !epgValidOptionalPort(hostPort[colon:]) {
+			return false
+		}
+		host = hostPort[:colon]
+	}
+	if host == "" {
+		return false
+	}
+	return epgValidHostEscapes(host, false)
+}
+
+func epgValidPercentEscapes(s string) bool {
+	for k := 0; k < len(s); k++ {
+		if s[k] == '%' {
+			if k+2 >= len(s) || !isHexDigit(s[k+1]) || !isHexDigit(s[k+2]) {
+				return false
+			}
+			k += 2
+		}
+	}
+	return true
+}
+
+func epgValidOptionalPort(port string) bool {
+	if port == "" {
+		return true
+	}
+	if port[0] != ':' {
+		return false
+	}
+	for k := 1; k < len(port); k++ {
+		if port[k] < '0' || port[k] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func epgValidURLUserinfo(s string) bool {
+	for k := 0; k < len(s); k++ {
+		c := s[k]
+		if c == '\\' && k+1 < len(s) && s[k+1] == ',' {
+			// Legacy list escape "\," unescapes to ",", which is valid in userinfo.
+			k++
+			continue
+		}
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		switch c {
+		case '-', '.', '_', ':', '~', '!', '$', '&', '\'',
+			'(', ')', '*', '+', ',', ';', '=', '@':
+			continue
+		case '%':
+			if k+2 >= len(s) || !isHexDigit(s[k+1]) || !isHexDigit(s[k+2]) {
+				return false
+			}
+			k += 2
+			continue
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func epgValidHostEscapes(s string, zone bool) bool {
+	for k := 0; k < len(s); k++ {
+		c := s[k]
+		if c == '\\' && k+1 < len(s) && s[k+1] == ',' {
+			// Legacy list escape "\," unescapes to ",", which is valid in host/zone.
+			k++
+			continue
+		}
+		if c == '%' {
+			if k+2 >= len(s) || !isHexDigit(s[k+1]) || !isHexDigit(s[k+2]) {
+				return false
+			}
+			isPct25 := s[k+1] == '2' && s[k+2] == '5'
+			if !zone {
+				if epgUnhex(s[k+1]) < 8 && !isPct25 {
+					return false
+				}
+			} else {
+				v := epgUnhex(s[k+1])<<4 | epgUnhex(s[k+2])
+				if !isPct25 && v != ' ' && epgShouldEscapeHost(v) {
+					return false
+				}
+			}
+			k += 2
+			continue
+		}
+		if c < 0x80 && epgShouldEscapeHost(c) {
+			return false
+		}
+	}
+	return true
+}
+
+func epgShouldEscapeHost(c byte) bool {
+	if ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z') || ('0' <= c && c <= '9') {
+		return false
+	}
+	switch c {
+	case '-', '_', '.', '~',
+		'!', '$', '&', '\'', '(', ')', '*', '+', ',', ';', '=', ':', '[', ']', '<', '>', '"':
+		return false
+	}
+	return true
+}
+
+func epgUnhex(c byte) byte {
+	switch {
+	case '0' <= c && c <= '9':
+		return c - '0'
+	case 'a' <= c && c <= 'f':
+		return c - 'a' + 10
+	case 'A' <= c && c <= 'F':
+		return c - 'A' + 10
+	}
+	return 0
+}
+
+func isHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+// escapeEPGListEntry escapes one guide reference for the comma-delimited
+// url-tvg list: a backslash escapes the next byte, so "a,b.xml" becomes
+// "a\,b.xml" and a literal backslash becomes "\\". Percent escapes are never
+// rewritten, so "https://guide.test/a%2Cb.xml" round-trips verbatim and never
+// collides with the literal-comma URL.
+func escapeEPGListEntry(raw string) string {
+	if !strings.ContainsAny(raw, `\,`) {
+		return raw
+	}
+	var b strings.Builder
+	b.Grow(len(raw) + 4)
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '\\' || raw[i] == ',' {
+			b.WriteByte('\\')
+		}
+		b.WriteByte(raw[i])
+	}
+	return b.String()
+}
+
+// unescapeEPGListEntry reverses escapeEPGListEntry. Only "\\" and "\," are
+// unescaped, so a legacy value carrying an unrelated backslash (a Windows path)
+// survives unchanged.
+func unescapeEPGListEntry(raw string) string {
+	if !strings.ContainsRune(raw, '\\') {
+		return raw
+	}
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '\\' && i+1 < len(raw) && (raw[i+1] == '\\' || raw[i+1] == ',') {
+			b.WriteByte(raw[i+1])
+			i++
+			continue
+		}
+		b.WriteByte(raw[i])
+	}
+	return b.String()
+}
+
+// unescapeLegacyEPGListEntry decodes backslash escapes in an unmarked legacy
+// url-tvg / x-tvg-url list while preserving a leading Windows UNC "\\" prefix
+// (e.g. "\\server\share\guide.xml"). Marked exports use unescapeEPGListEntry
+// directly so every escaped backslash is decoded unambiguously.
+func unescapeLegacyEPGListEntry(raw string) string {
+	trimmed := strings.TrimLeft(raw, " \t")
+	if len(trimmed) >= 3 && trimmed[0] == '\\' && trimmed[1] == '\\' &&
+		trimmed[2] != '\\' && trimmed[2] != ',' && trimmed[2] != ' ' && trimmed[2] != '\t' {
+		rest := unescapeEPGListEntry(trimmed[2:])
+		if rest == trimmed[2:] {
+			return raw
+		}
+		prefixLen := len(raw) - len(trimmed)
+		return raw[:prefixLen+2] + rest
+	}
+	return unescapeEPGListEntry(raw)
+}
+
+// startsWithURIScheme reports whether s begins with an RFC 3986 scheme followed
+// by "//", the shape of a full guide URL.
+func startsWithURIScheme(s string) bool {
+	if s == "" {
+		return false
+	}
+	c := s[0]
+	if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z') {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c = s[i]
+		if c == ':' {
+			return i+2 < len(s) && s[i+1] == '/' && s[i+2] == '/'
+		}
+		if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' ||
+			c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.') {
+			return false
+		}
+	}
+	return false
 }
 
 func resolvePlaylistReference(raw string, base *url.URL) string {
@@ -1361,20 +2986,31 @@ func sanitizePlaylistHeaderAttribute(raw string) string {
 	return filtered.String()
 }
 
+// playlistHeaderOptionName recognizes an option using the same key decoding
+// and validation in both route import and TXT field detection.
+func playlistHeaderOptionName(field string) string {
+	name, _, ok := strings.Cut(field, "=")
+	if !ok {
+		return ""
+	}
+	name = strings.Trim(unescapePlaylistHeaderOption(name), " \t")
+	if httpguts.ValidHeaderFieldName(name) {
+		return name
+	}
+	return ""
+}
+
 func parsePlaylistHeaderOptions(raw string) (playlistRequestOptions, bool) {
 	var options playlistRequestOptions
 	var headers strings.Builder
 	found := false
 	for field := range strings.SplitSeq(raw, "&") {
-		name, value, ok := strings.Cut(field, "=")
-		if !ok {
+		name := playlistHeaderOptionName(field)
+		if name == "" {
 			continue
 		}
-		name = strings.Trim(unescapePlaylistHeaderOption(name), " \t")
-		value = unescapePlaylistHeaderOption(value)
-		if !httpguts.ValidHeaderFieldName(name) {
-			continue
-		}
+		_, rawValue, _ := strings.Cut(field, "=")
+		value := unescapePlaylistHeaderOption(rawValue)
 		found = true
 		if !validPlaylistHeader(name, value) {
 			continue
@@ -1487,40 +3123,62 @@ func parseStreamRoutes(rawURL string, base *url.URL) []streamRoute {
 	return parseStreamRoutesInto(rawURL, base, nil)
 }
 
+// parseStreamRoutesInto parses an explicit route line (an M3U URI line, a bare
+// unnamed TXT route, or a '#' alternate) and can append alternates to an
+// already validated primary. The whole line is the route, so every '|' starts
+// the option tail without the named-TXT channel-name heuristics.
 func parseStreamRoutesInto(rawURL string, base *url.URL, out []streamRoute) []streamRoute {
+	return parseStreamRoutesWith(rawURL, base, out, true)
+}
+
+// parseTXTStreamRoutesInto parses routes from a candidate that starts after a
+// comma of a named TXT record. The text before the pipe may belong to the
+// channel name there, so a pipe whose ampersand options belong to a later
+// comma-separated stream reference is not accepted as an option boundary.
+func parseTXTStreamRoutesInto(rawURL string, base *url.URL, out []streamRoute) []streamRoute {
+	return parseStreamRoutesWith(rawURL, base, out, false)
+}
+
+func parseStreamRoutesWith(rawURL string, base *url.URL, out []streamRoute, explicitOptions bool) []streamRoute {
 	s := strings.TrimSpace(rawURL)
 	if s == "" || (base == nil && !hasStreamSchemePrefix(s)) {
-		return nil
+		return out
 	}
-	start := 0
-	for i := 0; i <= len(s); {
-		end := len(s)
-		if rel := strings.IndexByte(s[i:], '#'); rel >= 0 {
-			end = i + rel
-			next := trimLeadingSpace(s[end+1:])
-			if !hasSupportedStreamSchemePrefix(next) && !(base != nil && (strings.HasPrefix(next, "//") || base.Scheme == "file" && absoluteFilePrefix(next))) {
-				i = end + 1
-				continue
-			}
+	for start := 0; start < len(s); {
+		end := start + playlistRouteEnd(s[start:], base)
+		part := s[start:end]
+		var options playlistRequestOptions
+		owned := true
+		if explicitOptions || start > 0 {
+			// Only the candidate primary span of a named TXT record is subject
+			// to the comma-ownership heuristic. Every span after a '#' is an
+			// explicit alternate route, so its pipe always starts its own
+			// option tail even when an option value holds a comma followed by
+			// a query-bearing URL.
+			part, options = splitPlaylistRouteOptions(part)
+		} else {
+			part, options, owned = splitOwnedPlaylistRouteOptions(part, base)
 		}
-		part := strings.TrimSpace(s[start:end])
-		route := streamRoute{}
-		if stream, suffix, ok := strings.Cut(part, "|"); ok {
-			if options, found := parsePlaylistHeaderOptions(suffix); found {
-				part = strings.TrimSpace(stream)
-				route.options = options
+		if !owned {
+			// The span mixes a stream with a later reference whose query owns
+			// the would-be options; skip it so a later comma can start the real
+			// stream instead of importing a channel label as the URL.
+			if len(out) == 0 {
+				return nil
 			}
+			start = end + 1
+			continue
 		}
-		route.url = part
+		route := streamRoute{url: part, options: options}
 		if base != nil && (base.Scheme == "file" || !strings.ContainsAny(part, " \t\r\n")) {
 			route.url = resolvePlaylistReference(part, base)
 		}
 		if IsSupportedStreamURL(route.url) || (base != nil && base.Scheme == "file" && strings.HasPrefix(route.url, "file://")) {
 			out = append(out, route)
-		} else if start == 0 {
+		} else if len(out) == 0 {
 			return nil
 		}
-		start, i = end+1, end+1
+		start = end + 1
 	}
 	return out
 }
@@ -1576,9 +3234,18 @@ func ExportM3UWithStats(res *model.PlaylistResult) (content string, exported int
 	}
 	b.WriteString("#EXTM3U")
 	if len(res.URLTvgs) > 0 {
+		// Backslash-escape literal commas and backslashes inside each guide URL
+		// and mark the header with x-kankan-epg-list="1" so reimport splits
+		// strictly on unescaped commas for any URL combination (including
+		// extensionless endpoints and queries with commas), while keeping
+		// pre-existing "%2C" escapes verbatim.
+		encoded := make([]string, len(res.URLTvgs))
+		for i, tvg := range res.URLTvgs {
+			encoded[i] = escapeAttr(escapeEPGListEntry(tvg))
+		}
 		b.WriteString(` url-tvg="`)
-		b.WriteString(escapeAttr(strings.Join(res.URLTvgs, ",")))
-		b.WriteByte('"')
+		b.WriteString(strings.Join(encoded, ","))
+		b.WriteString(`" x-kankan-epg-list="1"`)
 	}
 	if res.Catchup != "" {
 		b.WriteString(` catchup="`)
@@ -1836,33 +3503,101 @@ func unescapeAttr(s string) string {
 	return b.String()
 }
 
-// readLine reads one physical line, stripping trailing CR/LF. Lines longer
-// than maxPlaylistLineBytes are rejected with ErrLineTooLong: assembling an
+// playlistLineReader reads physical playlist lines. LF, CRLF and a lone CR all
+// terminate a line, and a CRLF pair split across two buffer fills still counts
+// as one separator. Lines whose text plus terminator exceed
+// maxPlaylistLineBytes are rejected with ErrLineTooLong: assembling an
 // unbounded line would let a crafted playlist allocate arbitrarily large
 // strings before parsing ever sees the content.
-func readLine(br *bufio.Reader) (string, error) {
-	frag, err := br.ReadSlice('\n')
-	if err == nil {
-		return strings.TrimRight(string(frag), "\r\n"), nil
+//
+// The reader advances through a buffered fragment by index instead of copying
+// the unread tail: a full 32 KiB fragment can hold hundreds of CR-only lines,
+// and re-copying the remainder per line allocated quadratically in the body
+// size. A line that spans fragments is still assembled in the builder.
+type playlistLineReader struct {
+	br *bufio.Reader
+	// pending holds the unread bytes that followed a separator inside a
+	// fragment already read from br. It may alias the br buffer, and it is
+	// always copied into the returned line before br is read again.
+	pending []byte
+	// pendingErr is the read error that produced pending: io.EOF when pending
+	// ends the input, bufio.ErrBufferFull when more data follows, or a
+	// transport error.
+	pendingErr error
+	// deferredErr is a non-EOF read error that arrived together with the bytes
+	// of a line already returned. The next readLine reports it, so a transport
+	// failure is never replaced by a clean io.EOF.
+	deferredErr error
+}
+
+func newPlaylistLineReader(r io.Reader) *playlistLineReader {
+	return &playlistLineReader{br: bufio.NewReaderSize(r, 32*1024)}
+}
+
+func (lr *playlistLineReader) readLine() (string, error) {
+	if lr.deferredErr != nil {
+		err := lr.deferredErr
+		lr.deferredErr = nil
+		return "", err
 	}
-	if err != bufio.ErrBufferFull {
-		return strings.TrimRight(string(frag), "\r\n"), err
-	}
-	// The line spans more than one buffer fill; reassemble it in bounded memory.
 	var b strings.Builder
 	for {
-		b.Write(frag)
-		if b.Len() > maxPlaylistLineBytes {
+		var frag []byte
+		var err error
+		if len(lr.pending) > 0 {
+			frag, lr.pending = lr.pending, nil
+			err, lr.pendingErr = lr.pendingErr, nil
+		} else {
+			frag, err = lr.br.ReadSlice('\n')
+		}
+		if i := bytes.IndexAny(frag, "\r\n"); i >= 0 {
+			if frag[i] == '\r' && i+1 == len(frag) && err == bufio.ErrBufferFull {
+				// The CR was the last byte of a full buffer. frag aliases the bufio
+				// read buffer, and the Peek below refills (and rewrites) it, so the
+				// line must be copied into the builder first. A LF starting the next
+				// fill completes the same CRLF separator.
+				b.Write(frag[:i])
+				sep := 1
+				next, peekErr := lr.br.Peek(1)
+				if peekErr == nil && next[0] == '\n' {
+					_, _ = lr.br.Discard(1)
+					sep = 2
+				} else if peekErr != nil && !errors.Is(peekErr, io.EOF) && !errors.Is(peekErr, bufio.ErrBufferFull) {
+					// Peek consumed the underlying error; keep it for the next call.
+					lr.deferredErr = peekErr
+				}
+				if b.Len()+sep > maxPlaylistLineBytes {
+					return "", ErrLineTooLong
+				}
+				return b.String(), nil
+			}
+			sep := 1
+			if frag[i] == '\r' && i+1 < len(frag) && frag[i+1] == '\n' {
+				sep = 2
+			}
+			rest := frag[i+sep:]
+			if len(rest) > 0 {
+				// Keep the remainder in place; the next call slices it without copying.
+				lr.pending = rest
+				lr.pendingErr = err
+			} else if err != nil && err != bufio.ErrBufferFull && !errors.Is(err, io.EOF) {
+				// The read error arrived with the final bytes of this line and
+				// belongs to the next read call.
+				lr.deferredErr = err
+			}
+			if b.Len()+i+sep > maxPlaylistLineBytes {
+				return "", ErrLineTooLong
+			}
+			b.Write(frag[:i])
+			return b.String(), nil
+		}
+		if b.Len()+len(frag) > maxPlaylistLineBytes {
 			return "", ErrLineTooLong
 		}
-		frag, err = br.ReadSlice('\n')
-		if err != bufio.ErrBufferFull {
-			break
+		b.Write(frag)
+		if err == nil || err == bufio.ErrBufferFull {
+			continue
 		}
+		return b.String(), err
 	}
-	b.Write(frag)
-	if b.Len() > maxPlaylistLineBytes {
-		return "", ErrLineTooLong
-	}
-	return strings.TrimRight(b.String(), "\r\n"), err
 }

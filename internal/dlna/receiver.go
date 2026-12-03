@@ -237,9 +237,13 @@ type receiverRun struct {
 	// callbacks, providers, and local hooks remain strictly serialized under
 	// the same command lock. Acquire cmdLock (when non-nil) before commands,
 	// and release commands before cmdLock.
-	cmdLock       chan struct{}
-	commands      sync.Mutex
-	media         ReceivedMedia
+	cmdLock  chan struct{}
+	commands sync.Mutex
+	media    ReceivedMedia
+	// uriMetaData is the bounded, validated CurrentURIMetaData supplied with
+	// the current URI. GetMediaInfo and GetPositionInfo return it instead of a
+	// regenerated document, and fall back to generated DIDL-Lite when empty.
+	uriMetaData   string
 	mediaGen      uint64
 	mediaSequence *atomic.Uint64
 	duration      time.Duration
@@ -1202,6 +1206,10 @@ func (run *receiverRun) notifyPushedMedia(pushed *pushedMedia, mediaURL string) 
 		Muted:             run.media.Muted,
 		HasRenderingState: run.media.HasRenderingState,
 	}
+	// The pushed upload replaces the current media, so the DIDL-Lite supplied
+	// with the previous SOAP SetAVTransportURI no longer describes it.
+	// GetMediaInfo and GetPositionInfo must report fresh upload metadata.
+	run.uriMetaData = ""
 	run.duration = 0
 	run.transport = "PLAYING"
 	event := run.media
@@ -1643,6 +1651,13 @@ func (run *receiverRun) handleSOAP(w http.ResponseWriter, r *http.Request, servi
 	}
 	message, err := decodeSOAP(body)
 	if err != nil {
+		var mandatory *soapMustUnderstandError
+		if errors.As(err, &mandatory) {
+			// SOAP 1.1 §4.2.3: a mandatory header entry this node does not
+			// support is a MustUnderstand fault, not a generic invalid request.
+			writeSOAPMustUnderstandFault(w, mandatory.Entry)
+			return
+		}
 		writeSOAPFault(w, 402, "Invalid Args")
 		return
 	}
@@ -1653,14 +1668,32 @@ func (run *receiverRun) handleSOAP(w http.ResponseWriter, r *http.Request, servi
 		return
 	}
 
-	args, err := decodeArguments(message.Inner)
+	args, err := soapArgumentValues(message.Element)
 	if err != nil {
 		writeSOAPFault(w, 402, "Invalid Args")
 		return
 	}
-	if instance := strings.TrimSpace(args["InstanceID"]); instance != "" && instance != "0" {
-		writeSOAPFault(w, 718, "Invalid InstanceID")
-		return
+	if service.requiresInstanceID(action) {
+		// UPnP error 402 is Invalid Args: a missing, non-numeric, or
+		// out-of-range InstanceID is not a valid ui4 argument. Only a valid ui4
+		// that names a nonzero instance is the Invalid InstanceID fault 718.
+		instance, exists := args["InstanceID"]
+		if !exists {
+			writeSOAPFault(w, 402, "Invalid Args")
+			return
+		}
+		value, parseErr := strconv.ParseUint(strings.TrimSpace(instance), 10, 32)
+		if parseErr != nil {
+			writeSOAPFault(w, 402, "Invalid Args")
+			return
+		}
+		if value != 0 {
+			// AVTransport:1 defines 718 Invalid InstanceID while
+			// RenderingControl:1 defines 702 Invalid InstanceID. Each service
+			// must report its own table's code on a valid nonzero instance.
+			writeSOAPFault(w, service.invalidInstanceIDFault(), "Invalid InstanceID")
+			return
+		}
 	}
 
 	if action == "SetAVTransportURI" && !localLoopbackSOAPCaller(r) {
@@ -1809,26 +1842,6 @@ func (run *receiverRun) executeSOAPAction(ctx context.Context, action string, ar
 	return response, nil, false
 }
 
-func decodeArguments(inner string) (map[string]string, error) {
-	var wrapper struct {
-		Elements []struct {
-			XMLName xml.Name
-			Value   string `xml:",chardata"`
-		} `xml:",any"`
-	}
-	if err := xml.Unmarshal([]byte("<args>"+inner+"</args>"), &wrapper); err != nil {
-		return nil, err
-	}
-	args := make(map[string]string, len(wrapper.Elements))
-	for _, arg := range wrapper.Elements {
-		if _, exists := args[arg.XMLName.Local]; exists {
-			return nil, fmt.Errorf("duplicate SOAP argument %s", arg.XMLName.Local)
-		}
-		args[arg.XMLName.Local] = arg.Value
-	}
-	return args, nil
-}
-
 // advanceMediaGen runs under the command lock. A standalone run has its own
 // sequence. Runs started by a Receiver share a sequence across restarts.
 func (run *receiverRun) advanceMediaGen() {
@@ -1852,11 +1865,23 @@ func (run *receiverRun) applyAction(action string, args map[string]string) (resp
 		if uri != "" && !canReceiveURI(uri) {
 			return "", false, &SOAPFault{Code: 714, Description: "Illegal MIME-type"}
 		}
+		// Validate the sender's DIDL-Lite before it can supply anything to the
+		// receiver state. The strict framing checks reject the whole document,
+		// so rejected DIDL must not leak a title into the UI or the regenerated
+		// DIDL-Lite either.
+		metadata := sanitizeCurrentURIMetaData(args["CurrentURIMetaData"])
 		run.advanceMediaGen()
 		run.media.URL = uri
-		run.media.Title = metadataTitle(args["CurrentURIMetaData"])
+		run.media.Title = metadataTitle(metadata)
 		run.media.Position = 0
 		run.duration = 0
+		run.uriMetaData = ""
+		if uri != "" {
+			// Keep the sender's metadata for the current URI so GetMediaInfo can
+			// return it unchanged; only a bounded, well-formed DIDL-Lite
+			// document is stored, otherwise the receiver regenerates one.
+			run.uriMetaData = metadata
+		}
 		run.transport = "STOPPED"
 		if uri == "" {
 			run.transport = "NO_MEDIA_PRESENT"
@@ -1893,9 +1918,41 @@ func (run *receiverRun) applyAction(action string, args map[string]string) (resp
 			return "", false, &SOAPFault{Code: 701, Description: "Transition not available"}
 		}
 		run.media.Position = target
+	case "Next", "Previous":
+		// A single-URI renderer has at most one track, so Next/Previous have no
+		// valid target beyond the single-track boundary (AVTransport:1 Table 2.13/2.14).
+		return "", false, &SOAPFault{Code: 711, Description: "Illegal seek target"}
 	case "GetTransportInfo":
 		return soapArgument("CurrentTransportState", run.transport) +
 			"<CurrentTransportStatus>OK</CurrentTransportStatus><CurrentSpeed>1</CurrentSpeed>", false, nil
+	case "GetMediaInfo":
+		// GetMediaInfo is mandatory on AVTransport:1. Report the media the
+		// receiver currently holds, reusing the sender-supplied metadata and the
+		// same live duration resolution as GetPositionInfo.
+		media := run.media
+		_, duration := run.mediaStateLocked()
+		playMedium := "NONE"
+		tracks := "0"
+		if media.URL != "" {
+			tracks = "1"
+			playMedium = "NETWORK"
+		}
+		return soapArgument("NrTracks", tracks) +
+			soapArgument("MediaDuration", formatUPnPTime(duration)) +
+			soapArgument("CurrentURI", media.URL) +
+			soapArgument("CurrentURIMetaData", run.currentMetaDataLocked()) +
+			"<NextURI>NOT_IMPLEMENTED</NextURI>" +
+			"<NextURIMetaData>NOT_IMPLEMENTED</NextURIMetaData>" +
+			soapArgument("PlayMedium", playMedium) +
+			soapArgument("RecordMedium", "NOT_IMPLEMENTED") +
+			soapArgument("WriteStatus", "NOT_IMPLEMENTED"), false, nil
+	case "GetDeviceCapabilities":
+		return soapArgument("PlayMedia", "NETWORK") +
+			soapArgument("RecMedia", "NOT_IMPLEMENTED") +
+			soapArgument("RecQualityModes", "NOT_IMPLEMENTED"), false, nil
+	case "GetTransportSettings":
+		return soapArgument("PlayMode", "NORMAL") +
+			soapArgument("RecQualityMode", "NOT_IMPLEMENTED"), false, nil
 	case "SetVolume", "SetMute", "GetVolume", "GetMute":
 		return run.renderingAction(action, args)
 	case "GetProtocolInfo":
@@ -2006,21 +2063,29 @@ func (run *receiverRun) renderingAction(action string, args map[string]string) (
 	return "", true, nil
 }
 
-func (run *receiverRun) positionInfoLocked() string {
-	media := run.media
-	mediaGen := run.mediaGen
+// mediaDurationLocked refreshes the cached duration from the duration provider,
+// which may still be preparing a track the renderer already accepted.
+func (run *receiverRun) mediaDurationLocked() time.Duration {
 	dur := run.duration
-	transport := run.transport
-
-	if media.URL != "" && transport != "NO_MEDIA_PRESENT" && run.mediaDurationProvider != nil {
-		if fetched := run.mediaDurationProvider(mediaGen); fetched > 0 {
+	if run.media.URL != "" && run.transport != "NO_MEDIA_PRESENT" && run.mediaDurationProvider != nil {
+		if fetched := run.mediaDurationProvider(run.mediaGen); fetched > 0 {
 			dur = fetched
 			run.duration = dur
 		}
 	}
-	pos := media.Position
-	if transport != "STOPPED" && transport != "NO_MEDIA_PRESENT" &&
-		run.positionProvider != nil && media.URL != "" {
+	return dur
+}
+
+// mediaStateLocked resolves the live position and duration in one place.
+// GetMediaInfo and GetPositionInfo both call it, so a receiver configured only
+// with PositionProvider reports the same duration from either action; calling
+// GetMediaInfo first must not answer 00:00:00 while GetPositionInfo would
+// report the live value.
+func (run *receiverRun) mediaStateLocked() (pos, dur time.Duration) {
+	dur = run.mediaDurationLocked()
+	pos = run.media.Position
+	if run.transport != "STOPPED" && run.transport != "NO_MEDIA_PRESENT" &&
+		run.positionProvider != nil && run.media.URL != "" {
 		livePos, liveDur := run.positionProvider()
 		if livePos >= 0 {
 			pos = livePos
@@ -2030,34 +2095,203 @@ func (run *receiverRun) positionInfoLocked() string {
 			run.duration = dur
 		}
 	}
+	return pos, dur
+}
 
-	didl := ""
+// currentMetaDataLocked returns the DIDL-Lite describing the current URI. The
+// sender's own metadata is preserved when it was valid and bounded; otherwise
+// the receiver generates a document from the stored title and URL.
+func (run *receiverRun) currentMetaDataLocked() string {
+	if run.media.URL == "" {
+		return ""
+	}
+	if run.uriMetaData != "" {
+		return run.uriMetaData
+	}
+	return BuildDIDLLite(run.media.Title, run.media.URL)
+}
+
+func (run *receiverRun) positionInfoLocked() string {
+	media := run.media
+	pos, dur := run.mediaStateLocked()
 	track := "0"
 	if media.URL != "" {
-		didl = BuildDIDLLite(media.Title, media.URL)
 		track = "1"
 	}
 	return soapArgument("Track", track) + soapArgument("TrackDuration", formatUPnPTime(dur)) +
-		soapArgument("TrackMetaData", didl) + soapArgument("TrackURI", media.URL) +
+		soapArgument("TrackMetaData", run.currentMetaDataLocked()) + soapArgument("TrackURI", media.URL) +
 		soapArgument("RelTime", formatUPnPTime(pos)) +
 		"<AbsTime>NOT_IMPLEMENTED</AbsTime><RelCount>2147483647</RelCount><AbsCount>2147483647</AbsCount>"
 }
 
+// maxStoredMetadataBytes bounds the sender-supplied CurrentURIMetaData the
+// receiver keeps and re-emits. Real DIDL-Lite documents are a few kilobytes;
+// the SOAP body limit is far larger, so storing it unbounded would let one
+// request pin a megabyte in every subsequent GetMediaInfo response.
+const maxStoredMetadataBytes = 8192
+
+// isXMLWhitespace reports whether data consists solely of XML 1.0 whitespace
+// characters (SP 0x20, HTAB 0x09, LF 0x0A, CR 0x0D). Unlike strings.TrimSpace,
+// it rejects Unicode whitespace such as NEL (U+0085) and NBSP (U+00A0).
+func isXMLWhitespace(data []byte) bool {
+	for _, b := range data {
+		if b != 0x20 && b != 0x09 && b != 0x0A && b != 0x0D {
+			return false
+		}
+	}
+	return true
+}
+
+// trimXMLWhitespace trims leading and trailing XML 1.0 whitespace only.
+func trimXMLWhitespace(s string) string {
+	return strings.Trim(s, " \t\r\n")
+}
+
+// sanitizeCurrentURIMetaData keeps one bounded, well-formed DIDL-Lite document.
+// Validation runs on the shared strict XML 1.0 Fifth Edition + Namespaces 1.0
+// reader, which enforces namespace scope, the full Fifth Edition name
+// repertoire, attribute whitespace separators, valid character references, and
+// control-character policy in both the input and decoded content, where
+// forbidden runes can appear via references.
+func sanitizeCurrentURIMetaData(metadata string) string {
+	if len(metadata) > maxStoredMetadataBytes || hasForbiddenMetadataRune(metadata) {
+		return ""
+	}
+	bom := strings.HasPrefix(metadata, utf8BOM)
+	metadata = strings.TrimPrefix(metadata, utf8BOM)
+	trimmed := trimXMLWhitespace(metadata)
+	if trimmed == "" {
+		return ""
+	}
+	// Parse the untrimmed document so a valid XML declaration is only accepted
+	// at the very start: trimming first would move a declaration that followed
+	// whitespace to offset zero and silently accept it.
+	doc, err := parseStrictXMLWithOptions([]byte(metadata), strictXMLOptions{
+		forbidRune: hasForbiddenMetadataRune,
+		bom:        bom,
+	})
+	if err != nil || doc.Root == nil || doc.Root.Local != "DIDL-Lite" {
+		return ""
+	}
+	return strings.Clone(trimmed)
+}
+
+const (
+	xmlNamespaceURI   = "http://www.w3.org/XML/1998/namespace"
+	xmlnsNamespaceURI = "http://www.w3.org/2000/xmlns/"
+)
+
+// isXMLNCName reports whether name satisfies the Namespaces in XML 1.0 NCName
+// production: a NameStartChar without ':' followed by zero or more NameChars
+// without ':' (XML 1.0 Fifth Edition §2.3).
+func isXMLNCName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for offset, r := range name {
+		if offset == 0 {
+			if !isXMLNCNameStartChar(r) {
+				return false
+			}
+			continue
+		}
+		if !isXMLNCNameChar(r) {
+			return false
+		}
+	}
+	return true
+}
+
+// isXMLNCNameStartChar reports whether r may start an NCName. The ranges are
+// the XML 1.0 Fifth Edition NameStartChar production without ':'.
+func isXMLNCNameStartChar(r rune) bool {
+	switch {
+	case r == '_' || ('A' <= r && r <= 'Z') || ('a' <= r && r <= 'z'):
+		return true
+	case 0xC0 <= r && r <= 0xD6,
+		0xD8 <= r && r <= 0xF6,
+		0xF8 <= r && r <= 0x2FF,
+		0x370 <= r && r <= 0x37D,
+		0x37F <= r && r <= 0x1FFF,
+		0x200C <= r && r <= 0x200D,
+		0x2070 <= r && r <= 0x218F,
+		0x2C00 <= r && r <= 0x2FEF,
+		0x3001 <= r && r <= 0xD7FF,
+		0xF900 <= r && r <= 0xFDCF,
+		0xFDF0 <= r && r <= 0xFFFD,
+		0x10000 <= r && r <= 0xEFFFF:
+		return true
+	}
+	return false
+}
+
+// isXMLNCNameChar reports whether r may follow the first character of an
+// NCName. The extra characters are the XML 1.0 Fifth Edition NameChar
+// additions without ':'.
+func isXMLNCNameChar(r rune) bool {
+	switch r {
+	case '-', '.', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 0xB7:
+		return true
+	}
+	return isXMLNCNameStartChar(r) || (0x300 <= r && r <= 0x36F) || (0x203F <= r && r <= 0x2040)
+}
+
+// hasForbiddenMetadataRune reports whether value contains a C0/C1 control or
+// bidi formatting rune. XML's own whitespace tab, LF, and CR stay allowed.
+func hasForbiddenMetadataRune(value string) bool {
+	for _, r := range value {
+		if (r < 0x20 && r != '\t' && r != '\n' && r != '\r') ||
+			(r >= 0x7f && r <= 0x9f) ||
+			r == 0x061c || r == 0x200e || r == 0x200f ||
+			(r >= 0x202a && r <= 0x202e) ||
+			(r >= 0x2066 && r <= 0x206f) {
+			return true
+		}
+	}
+	return false
+}
+
+// metadataTitle extracts the DIDL-Lite item or container title using the same
+// strict XML reader as sanitizeCurrentURIMetaData, so a document that fails
+// validation can never smuggle a title out of encoding/xml's more lenient
+// parser.
 func metadataTitle(metadata string) string {
 	if len(metadata) > maxXMLSize {
 		return ""
 	}
-	var didl struct {
-		ItemTitle      string `xml:"item>title"`
-		ContainerTitle string `xml:"container>title"`
-	}
-	if err := xml.Unmarshal([]byte(metadata), &didl); err != nil {
+	bom := strings.HasPrefix(metadata, utf8BOM)
+	metadata = strings.TrimPrefix(metadata, utf8BOM)
+	doc, err := parseStrictXMLWithOptions([]byte(metadata), strictXMLOptions{bom: bom})
+	if err != nil || doc.Root == nil {
 		return ""
 	}
-	if didl.ItemTitle != "" {
-		return clampMetadataTitle(didl.ItemTitle)
+	if title, found := metadataTitleFor(doc.Root, "item"); found && title != "" {
+		return clampMetadataTitle(title)
 	}
-	return clampMetadataTitle(didl.ContainerTitle)
+	title, _ := metadataTitleFor(doc.Root, "container")
+	return clampMetadataTitle(title)
+}
+
+// metadataTitleFor returns the direct character data of the last direct child
+// of root named parent that has a direct child named title, mirroring the
+// encoding/xml "parent>title" path the extractor used to use: the path matches
+// direct children only, and a later match overwrites an earlier one.
+func metadataTitleFor(root *strictXMLElement, parent string) (string, bool) {
+	var (
+		title string
+		found bool
+	)
+	for _, node := range root.Nodes {
+		if node.Kind != strictXMLNodeElement || node.Element.Local != parent {
+			continue
+		}
+		for _, nested := range node.Element.Nodes {
+			if nested.Kind == strictXMLNodeElement && nested.Element.Local == "title" {
+				title, found = nested.Element.textContent(), true
+			}
+		}
+	}
+	return title, found
 }
 
 // clampMetadataTitle strips control and bidi-control runes from a title decoded
@@ -2103,6 +2337,16 @@ func writeSOAPFaultStatus(w http.ResponseWriter, status, code int, description s
 	detail := fmt.Sprintf(`<s:Fault><faultcode>s:Client</faultcode><faultstring>UPnPError</faultstring><detail><UPnPError xmlns="%s"><errorCode>%d</errorCode>%s</UPnPError></detail></s:Fault>`,
 		upnpControlNamespace, code, soapArgument("errorDescription", description))
 	writeXML(w, status, soapEnvelope(detail))
+}
+
+// writeSOAPMustUnderstandFault reports an unsupported mandatory SOAP header
+// entry exactly as SOAP 1.1 §4.2.3 requires: HTTP 500 with the qualified
+// faultcode s:MustUnderstand.
+func writeSOAPMustUnderstandFault(w http.ResponseWriter, entry string) {
+	detail := `<s:Fault><faultcode>s:MustUnderstand</faultcode><faultstring>` +
+		escapeXML("SOAP Must Understand Error: unsupported header entry "+entry) +
+		`</faultstring></s:Fault>`
+	writeXML(w, http.StatusInternalServerError, soapEnvelope(detail))
 }
 
 func writeXML(w http.ResponseWriter, status int, body []byte) {

@@ -359,6 +359,607 @@ public func runOnMainThread(block: @escaping @MainActor () -> Void) {
     }
 }
 
+/// Orders source replacements and the `prepareToPlay` calls that depend on
+/// them, no matter which thread submitted either. Commands are applied on the
+/// main actor in submission order:
+/// - a newer replacement discards an older queued replacement, so an off-main
+///   `replace(B)` can never reopen after a main-thread `replace(C)`;
+/// - a prepare submitted after a queued replacement runs only once the latest
+///   replacement has been applied, so it never prepares the superseded asset
+///   (and does not run early and leave the replacement unprepared);
+/// - a newer prepare supersedes an older queued prepare.
+final class ReplacementSequencer {
+    private let lock = NSLock()
+    private var submission: UInt64 = 0
+    private var latestReplacement: UInt64 = 0
+    private var appliedReplacement: UInt64 = 0
+    private var latestPrepare: UInt64 = 0
+    private var prepareTarget: UInt64 = 0
+    private var appliedPrepare: UInt64 = 0
+    private var latestCommand: UInt64 = 0
+
+    func submitReplacement() -> UInt64 {
+        lock.withLock {
+            submission &+= 1
+            latestReplacement = submission
+            latestCommand = submission
+            return submission
+        }
+    }
+
+    /// A replacement submitted earlier than this one must not run.
+    func shouldApplyReplacement(_ id: UInt64) -> Bool {
+        lock.withLock { id == latestReplacement }
+    }
+
+    func submitPrepare() -> UInt64 {
+        lock.withLock {
+            submission &+= 1
+            latestPrepare = submission
+            prepareTarget = latestReplacement
+            latestCommand = submission
+            return submission
+        }
+    }
+
+    /// Returns true when the caller may prepare now. Returns false when the
+    /// prepare was superseded, already handled, or must wait for a replacement
+    /// that has been submitted but not applied yet; `completeReplacement` runs
+    /// it once that replacement lands.
+    func beginPrepare(_ id: UInt64) -> Bool {
+        lock.withLock {
+            guard id == latestPrepare, id > appliedPrepare else { return false }
+            guard prepareTarget <= appliedReplacement else { return false }
+            appliedPrepare = id
+            return true
+        }
+    }
+
+    /// Whether no newer source command has retired this prepare since
+    /// `beginPrepare` accepted it. Checked again on the main actor, where a
+    /// worker shutdown can land between the reservation and its application.
+    func isCurrentPrepare(_ id: UInt64) -> Bool {
+        lock.withLock { id == latestPrepare }
+    }
+
+    /// Called on the main actor after a replacement is applied. Returns true
+    /// when a prepare submitted behind it must now run.
+    func completeReplacement(_ id: UInt64) -> Bool {
+        lock.withLock {
+            guard id == latestReplacement, id > appliedReplacement else { return false }
+            appliedReplacement = id
+            guard latestPrepare > appliedPrepare, prepareTarget <= id else { return false }
+            appliedPrepare = latestPrepare
+            return true
+        }
+    }
+
+    /// Drops queued replacements and prepares that were submitted before a
+    /// shutdown, so a replacement racing the shutdown cannot reopen it. A
+    /// prepare submitted after the shutdown sees the retire watermark below
+    /// it and runs against whatever asset the engine keeps.
+    func cancelPendingCommands() {
+        lock.withLock {
+            submission &+= 1
+            latestReplacement = submission
+            appliedReplacement = submission
+            latestPrepare = submission
+            prepareTarget = submission
+            appliedPrepare = submission
+            latestCommand = submission
+        }
+    }
+
+    /// Reserves a shutdown at call time. Every queued replacement and prepare
+    /// submitted before it is retired; commands submitted afterwards get newer
+    /// ids, so a worker source that races the reentrant shutdown wins.
+    func submitShutdown() -> UInt64 {
+        lock.withLock {
+            submission &+= 1
+            latestReplacement = submission
+            appliedReplacement = submission
+            latestPrepare = submission
+            prepareTarget = submission
+            appliedPrepare = submission
+            latestCommand = submission
+            return submission
+        }
+    }
+
+    /// A shutdown must apply only when no newer source command was submitted,
+    /// even if its application was deferred behind a mutation.
+    func shouldApplyShutdown(_ id: UInt64) -> Bool {
+        lock.withLock { id == latestCommand }
+    }
+}
+
+/// Defers source commands (`replace`, `prepareToPlay`, `shutdown`) that a
+/// delegate callback submits while a replacement is mutating the engine on
+/// the main thread. Without the gate the outer replacement resumes after the
+/// callback, tears down the reentrant asset and installs its own, leaving the
+/// engine unready and the newest source lost. Deferred commands run in
+/// submission order as soon as the active mutation finishes, so a reentrant
+/// `replace(C)` + `prepareToPlay()` still leaves C installed, prepared and
+/// ready.
+final class SourceCommandGate {
+    private let lock = NSLock()
+    private var mutationDepth = 0
+    private var draining = false
+    private var deferred = [@MainActor () -> Void]()
+
+    /// Returns true when the command must stop now: it was queued behind the
+    /// replacement currently mutating engine state on this thread. Commands
+    /// from other threads keep their own ordering and are not deferred; their
+    /// main-actor work already runs after the mutation.
+    func deferIfMutating(_ command: @escaping @MainActor () -> Void) -> Bool {
+        guard Thread.isMainThread else { return false }
+        return lock.withLock {
+            guard mutationDepth > 0 else { return false }
+            deferred.append(command)
+            return true
+        }
+    }
+
+    /// Runs one source mutation and then drains every command that a delegate
+    /// callback deferred while it ran. Draining happens only after the
+    /// outermost mutation, so the deferred command sees the fully installed
+    /// engine state instead of the half-torn-down one.
+    @MainActor
+    func performMutation(_ body: @MainActor () -> Void) {
+        lock.withLock { mutationDepth += 1 }
+        body()
+        drainIfIdle()
+    }
+
+    @MainActor
+    private func drainIfIdle() {
+        let commands: [@MainActor () -> Void] = lock.withLock {
+            mutationDepth -= 1
+            guard mutationDepth == 0, !draining, !deferred.isEmpty else { return [] }
+            draining = true
+            let commands = deferred
+            deferred.removeAll()
+            return commands
+        }
+        guard !commands.isEmpty else { return }
+        var queue = commands
+        var index = 0
+        while index < queue.count {
+            queue[index]()
+            index += 1
+            let more: [@MainActor () -> Void] = lock.withLock {
+                let commands = deferred
+                deferred.removeAll()
+                return commands
+            }
+            queue.append(contentsOf: more)
+        }
+        lock.withLock { draining = false }
+    }
+}
+
+/// Orders playback controls by call time even when the main actor is busy.
+final class PlaybackIntentSequence {
+    struct Source: Equatable {
+        fileprivate let media: UInt64
+        fileprivate let lifecycle: UInt64
+    }
+
+    struct SeekRequest: Equatable {
+        let id: UInt64
+        let source: Source
+    }
+
+    private let lock = NSLock()
+    private var submission: UInt64 = 0
+    private var generation: UInt64 = 0
+    private var latestSeek: SeekRequest?
+    private var settledSeek: UInt64 = 0
+    private var mediaGeneration: UInt64 = 0
+    private var appliedMediaGeneration: UInt64 = 0
+    private var appliedMediaURL: URL?
+    private var mediaUpdateGeneration: UInt64 = 0
+    private var appliedMediaUpdateGeneration: UInt64 = 0
+    private var requestedState: MediaPlaybackState?
+    private var lifecycleGeneration: UInt64 = 0
+    private var pendingStop: UInt64?
+    /// The `ReplacementSequencer` command that reserved `pendingStop`, when it
+    /// was a shutdown. A prepare submitted before that command must not clear
+    /// the newer stop intent while its own reservation is being rejected.
+    private var pendingStopCommand: UInt64?
+    private var pendingPlaylistCommands = 0
+    private var standaloneMediaSubmission: UInt64 = 0
+
+    init(initialMediaURL: URL? = nil) {
+        appliedMediaURL = initialMediaURL
+    }
+
+    var current: UInt64 { lock.withLock { generation } }
+    var isStopping: Bool { lock.withLock { pendingStop != nil } }
+
+    private func advance(to state: MediaPlaybackState, invalidatesSourceOnSubmission: Bool) -> UInt64? {
+        lock.withLock {
+            if state == .paused, pendingStop != nil { return nil }
+            submission &+= 1
+            generation = submission
+            requestedState = state
+            if state == .stopped {
+                if invalidatesSourceOnSubmission { lifecycleGeneration &+= 1 }
+                pendingStop = generation
+                pendingStopCommand = nil
+            } else if state == .playing {
+                pendingStop = nil
+                pendingStopCommand = nil
+            }
+            return generation
+        }
+    }
+
+    private var source: Source {
+        Source(media: mediaGeneration, lifecycle: lifecycleGeneration)
+    }
+
+    var currentSeek: UInt64 {
+        lock.withLock { latestSeek.flatMap { $0.source == source ? $0.id : nil } ?? 0 }
+    }
+    var pendingSeek: UInt64? { lock.withLock { pendingSeekLocked } }
+    var currentSource: Source { lock.withLock { source } }
+
+    func invalidateSourceCommands() {
+        lock.withLock { lifecycleGeneration &+= 1 }
+    }
+
+    // EOF from the old source or from a timeline about to be sought must
+    // leave the playlist alone, even before the main actor handles the seek.
+    var canFinishMedia: Bool { lock.withLock { canFinishMediaLocked } }
+    var canRecordEOF: Bool { lock.withLock { canRecordEOFLocked } }
+
+    private var canRecordEOFLocked: Bool {
+        appliedMediaGeneration == mediaGeneration && pendingStop == nil
+    }
+
+    // Read with lock held when claiming an EOF playlist advance, too.
+    private var canFinishMediaLocked: Bool {
+        canRecordEOFLocked && pendingSeekLocked == nil
+    }
+
+    private var pendingSeekLocked: UInt64? {
+        guard let latestSeek, latestSeek.source == source, latestSeek.id != settledSeek else { return nil }
+        return latestSeek.id
+    }
+
+    func submitSeek() -> SeekRequest {
+        lock.withLock { recordSeek() }
+    }
+
+    private func recordSeek() -> SeekRequest {
+        submission &+= 1
+        let seek = SeekRequest(id: submission, source: source)
+        latestSeek = seek
+        return seek
+    }
+
+    func submitMediaSeek(_ action: @escaping @MainActor (SeekRequest) -> Void) {
+        let apply = lock.withLock {
+            let request = recordSeek()
+            let followsPlaylist = pendingPlaylistCommands > 0
+            let apply: @MainActor () -> Void = {
+                let boundRequest = self.lock.withLock {
+                    guard followsPlaylist, self.latestSeek == request,
+                          self.lifecycleGeneration == request.source.lifecycle,
+                          self.standaloneMediaSubmission < request.id else { return request }
+                    let bound = SeekRequest(id: request.id, source: self.source)
+                    self.latestSeek = bound
+                    return bound
+                }
+                action(boundRequest)
+            }
+            return enqueueAfterMediaUpdates(apply)
+        }
+        if let apply { runOnMainThread(block: apply) }
+    }
+
+    func isCurrent(_ seek: SeekRequest, includingDuringPendingStop: Bool = false) -> Bool {
+        lock.withLock { latestSeek == seek && source == seek.source && (includingDuringPendingStop || pendingStop == nil) }
+    }
+
+    func settleSeek(_ seek: UInt64) {
+        lock.withLock {
+            if latestSeek?.id == seek { settledSeek = seek }
+        }
+    }
+
+    // Call with the submission lock held to enqueue behind existing edits.
+    private func enqueueAfterMediaUpdates(_ action: @escaping @MainActor () -> Void) -> (@MainActor () -> Void)? {
+        if pendingPlaylistCommands > 0 || appliedMediaUpdateGeneration != mediaUpdateGeneration {
+            DispatchQueue.main.async { action() }
+            return nil
+        }
+        return action
+    }
+
+    // A valid seek claims playback intent only if no newer control has
+    // arrived. Its target has independent ordering against other seeks.
+    func applySeek(_ seek: UInt64, autoPlay: Bool) -> UInt64? {
+        lock.withLock {
+            guard latestSeek?.id == seek, latestSeek?.source == source, generation < seek, pendingStop == nil else { return nil }
+            generation = seek
+            requestedState = autoPlay ? .playing : .paused
+            return seek
+        }
+    }
+
+    func isCurrent(_ intent: UInt64) -> Bool {
+        lock.withLock { generation == intent }
+    }
+
+    func pendingState(after appliedIntent: UInt64) -> MediaPlaybackState? {
+        lock.withLock { generation == appliedIntent ? nil : requestedState }
+    }
+
+    func afterMediaUpdates(_ action: @escaping @MainActor () -> Void) {
+        runOnMainThread {
+            if self.lock.withLock({ self.appliedMediaUpdateGeneration != self.mediaUpdateGeneration || self.pendingPlaylistCommands > 0 }) {
+                DispatchQueue.main.async { self.afterMediaUpdates(action) }
+            } else {
+                action()
+            }
+        }
+    }
+
+    struct PlaylistCommand {
+        fileprivate let lifecycle: UInt64
+        fileprivate let submission: UInt64
+    }
+
+    func submitPlaylistCommand(navigating: Bool = false, _ action: @escaping @MainActor (PlaylistCommand) -> Void) {
+        let inline: (@MainActor () -> Void)? = lock.withLock {
+            submission &+= 1
+            let command = PlaylistCommand(lifecycle: lifecycleGeneration, submission: submission)
+            pendingPlaylistCommands += 1
+            let apply: @MainActor () -> Void = {
+                defer { self.lock.withLock { self.pendingPlaylistCommands -= 1 } }
+                action(command)
+            }
+            // An idle main-thread edit remains synchronous. A reentrant edit
+            // or an edit behind queued navigation joins the same FIFO.
+            if !navigating, Thread.isMainThread, pendingPlaylistCommands == 1 { return apply }
+            DispatchQueue.main.async { apply() }
+            return nil
+        }
+        if let inline { MainActor.assumeIsolated { inline() } }
+    }
+
+    func playlistAutoplay(for command: PlaylistCommand) -> Bool {
+        lock.withLock {
+            guard generation > command.submission else { return true }
+            return requestedState == .playing
+        }
+    }
+
+    func submit(_ state: MediaPlaybackState, invalidatesSourceOnSubmission: Bool = true,
+                _ action: @escaping @MainActor (UInt64) -> Void) {
+        guard let intent = advance(to: state, invalidatesSourceOnSubmission: invalidatesSourceOnSubmission) else { return }
+        runOnMainThread {
+            guard self.lock.withLock({
+                guard self.generation == intent else { return false }
+                if state == .stopped, !invalidatesSourceOnSubmission { self.lifecycleGeneration &+= 1 }
+                return true
+            }) else { return }
+            defer {
+                if state == .stopped {
+                    self.lock.withLock {
+                        if self.pendingStop == intent {
+                            self.pendingStop = nil
+                            self.pendingStopCommand = nil
+                        }
+                    }
+                }
+            }
+            action(intent)
+        }
+    }
+
+    // A prepare or replacement can supersede a queued stop while preserving
+    // a queued pause. Pause does not order changes to the media lifecycle.
+    // `afterSequence` is the caller's `ReplacementSequencer` command id: a
+    // pending shutdown reserved by a newer command must keep its stop intent.
+    func submitRestart(resetsPlaybackIntent: Bool = false, bindsMedia: Bool = false,
+                       afterSequence command: UInt64? = nil,
+                       _ action: @escaping @MainActor (UInt64?) -> Void) {
+        let apply: (@MainActor () -> Void)? = lock.withLock {
+            guard beginRestart(resetsPlaybackIntent: resetsPlaybackIntent, afterSequence: command) else {
+                return nil
+            }
+            let source = self.source
+            let replacementIntent = requestedState == nil ? generation : nil
+            let followsPlaylist = pendingPlaylistCommands > 0
+            let standaloneSubmission = standaloneMediaSubmission
+            let apply: @MainActor () -> Void = {
+                guard self.lock.withLock({
+                    guard self.lifecycleGeneration == source.lifecycle else { return false }
+                    return !bindsMedia || self.mediaGeneration == source.media
+                        || (followsPlaylist && self.standaloneMediaSubmission == standaloneSubmission)
+                }) else { return }
+                action(replacementIntent)
+            }
+            return bindsMedia ? enqueueAfterMediaUpdates(apply) : apply
+        }
+        if let apply { runOnMainThread(block: apply) }
+    }
+
+    /// The replacement id and the restart lifecycle token a `replace` call
+    /// reserved together. See `reserveReplacement`.
+    struct ReplacementReservation: Sendable {
+        let replacement: UInt64
+        fileprivate let lifecycle: UInt64
+        fileprivate let intent: UInt64?
+    }
+
+    /// Assigns a replacement id and advances the restart lifecycle in one
+    /// synchronized step. Two replacements racing on different threads can no
+    /// longer interleave their id reservation and their restart submission: the
+    /// newer replacement always holds the newer lifecycle token, so an older
+    /// replacement that submits its restart later can never invalidate the
+    /// newer one's restart (nor be mistaken for the winner).
+    func reserveReplacement(_ sequencer: ReplacementSequencer) -> ReplacementReservation {
+        lock.withLock {
+            beginRestart(resetsPlaybackIntent: true)
+            let replacement = sequencer.submitReplacement()
+            return ReplacementReservation(
+                replacement: replacement,
+                lifecycle: lifecycleGeneration,
+                intent: requestedState == nil ? generation : nil
+            )
+        }
+    }
+
+    /// Runs a reserved replacement on the main actor unless a newer restart
+    /// superseded its lifecycle after it was reserved. The replacement id
+    /// still decides between two restarts that shared no lifecycle change.
+    func submitReplacement(_ reservation: ReplacementReservation,
+                           _ action: @escaping @MainActor (UInt64?) -> Void) {
+        runOnMainThread {
+            guard self.lock.withLock({ self.lifecycleGeneration == reservation.lifecycle }) else { return }
+            action(reservation.intent)
+        }
+    }
+
+    /// The shutdown id and playback intent a `shutdown` call reserved
+    /// together. See `reserveShutdown`.
+    struct ShutdownReservation: Sendable {
+        let shutdown: UInt64
+        let intent: UInt64
+    }
+
+    /// Reserves a shutdown and its `.stopped` intent in one synchronized step,
+    /// before the source-command gate decides whether the application must be
+    /// deferred. A reentrant shutdown that arrived while a replacement was
+    /// mutating therefore keeps its call-time place: a worker replacement or
+    /// prepare submitted afterwards holds a newer command id and a newer
+    /// playback intent, so the older shutdown's deferred application no-ops.
+    func reserveShutdown(_ sequencer: ReplacementSequencer) -> ShutdownReservation {
+        lock.withLock {
+            let shutdown = sequencer.submitShutdown()
+            submission &+= 1
+            generation = submission
+            requestedState = .stopped
+            pendingStop = generation
+            pendingStopCommand = shutdown
+            return ShutdownReservation(shutdown: shutdown, intent: generation)
+        }
+    }
+
+    /// Applies a reserved shutdown on the main actor unless a newer source
+    /// command or playback control superseded it. Only the application is
+    /// deferred; the ordering was fixed by `reserveShutdown`.
+    func submitShutdown(_ reservation: ShutdownReservation,
+                        _ sequencer: ReplacementSequencer,
+                        _ action: @escaping @MainActor () -> Void) {
+        runOnMainThread {
+            let shouldApply = self.lock.withLock { () -> Bool in
+                guard self.generation == reservation.intent,
+                      sequencer.shouldApplyShutdown(reservation.shutdown) else { return false }
+                // Applying the stop retires source commands reserved before
+                // it, exactly like a non-invalidating `.stopped` submission.
+                self.lifecycleGeneration &+= 1
+                return true
+            }
+            guard shouldApply else { return }
+            defer {
+                self.lock.withLock {
+                    if self.pendingStop == reservation.intent {
+                        self.pendingStop = nil
+                        self.pendingStopCommand = nil
+                    }
+                }
+            }
+            action()
+        }
+    }
+
+    func submitMediaUpdate(url: URL?, finishing finishedSource: Source? = nil, navigation: PlaylistCommand? = nil,
+                           playlistEdit: PlaylistCommand? = nil,
+                           _ action: @escaping @MainActor (UInt64?) -> Void) {
+        let apply: (@MainActor () -> Void)? = lock.withLock {
+            if let navigation,
+               navigation.lifecycle != lifecycleGeneration || pendingStop != nil
+               || appliedMediaUpdateGeneration != mediaUpdateGeneration
+            { return nil }
+            if let playlistEdit, standaloneMediaSubmission > playlistEdit.submission { return nil }
+            if let finishedSource,
+               finishedSource != source || !canFinishMediaLocked || appliedMediaUpdateGeneration != mediaUpdateGeneration
+            { return nil }
+            if playlistEdit == nil, navigation == nil, finishedSource == nil {
+                submission &+= 1
+                standaloneMediaSubmission = submission
+            }
+            // A list-only update still supersedes any older queued URL
+            // update. Seeks on the retained item keep their media identity.
+            mediaUpdateGeneration &+= 1
+            let update = mediaUpdateGeneration
+            if let url, url != appliedMediaURL {
+                mediaGeneration = update
+            } else {
+                mediaGeneration = appliedMediaGeneration
+            }
+            let restarts = mediaGeneration != appliedMediaGeneration
+            let source = Source(media: mediaGeneration, lifecycle: playlistEdit?.lifecycle ?? lifecycleGeneration)
+            if restarts, source.lifecycle == lifecycleGeneration { beginRestart(resetsPlaybackIntent: false) }
+            let replacementIntent: UInt64?
+            if let navigation, generation < navigation.submission {
+                generation = navigation.submission
+                requestedState = .playing
+                replacementIntent = generation
+            } else {
+                replacementIntent = requestedState == nil ? generation : nil
+            }
+            let apply: @MainActor () -> Void = {
+                defer {
+                    self.lock.withLock {
+                        if self.mediaUpdateGeneration == update { self.appliedMediaUpdateGeneration = update }
+                    }
+                }
+                guard self.lock.withLock({
+                    guard self.mediaUpdateGeneration == update else { return false }
+                    guard !restarts || self.lifecycleGeneration == source.lifecycle else {
+                        self.mediaGeneration = self.appliedMediaGeneration
+                        return false
+                    }
+                    if let url { self.appliedMediaURL = url }
+                    self.appliedMediaGeneration = source.media
+                    return true
+                }) else { return }
+                action(replacementIntent)
+            }
+            if Thread.isMainThread { return apply }
+            DispatchQueue.main.async { apply() }
+            return nil
+        }
+        if let apply { MainActor.assumeIsolated { apply() } }
+    }
+
+    // Called with lock held. Returns false when the restart is older than a
+    // pending shutdown reserved through `ReplacementSequencer`; applying it
+    // would clear the newer stop intent before its own reservation is
+    // rejected, suppressing the shutdown.
+    @discardableResult
+    private func beginRestart(resetsPlaybackIntent: Bool, afterSequence command: UInt64? = nil) -> Bool {
+        if let command, let stopCommand = pendingStopCommand, stopCommand > command {
+            return false
+        }
+        if resetsPlaybackIntent { lifecycleGeneration &+= 1 }
+        if resetsPlaybackIntent || pendingStop != nil {
+            submission &+= 1
+            generation = submission
+            pendingStop = nil
+            pendingStopCommand = nil
+            requestedState = nil
+        }
+        return true
+    }
+}
+
 public extension URL {
     var isMovie: Bool {
         if let typeID = try? resourceValues(forKeys: [.typeIdentifierKey]).typeIdentifier {

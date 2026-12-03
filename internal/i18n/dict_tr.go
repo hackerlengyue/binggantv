@@ -116,7 +116,7 @@ var dictTr = map[string]string{
 	"回看":         "Geriye dönük izleme",
 	"节目单":        "Program rehberi",
 	"信息":         "Bilgi",
-	"线路":         "Yollar",
+	"线路":         "Kaynaklar",
 	"诊断":         "Tanılama",
 	"频道详情":       "Kanal ayrıntıları",
 

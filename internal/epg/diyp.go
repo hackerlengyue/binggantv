@@ -89,7 +89,7 @@ func parseDIYP(body []byte, dateHint string, zone *time.Location) ([]Programme, 
 			return true
 		}
 		start := atClock(day, startClock, zone, previousStop)
-		stop := atClock(day, stopClock, zone, start)
+		stop := atStopClock(day, stopClock, zone, start)
 		if stopClock < startClock && !stop.After(start) {
 			stop = atClock(day.nextDay(), stopClock, zone)
 		}
@@ -181,6 +181,27 @@ func parseClockPart(s string, minLen, maxLen, maxVal int) (int, bool) {
 }
 
 func atClock(day civilDate, seconds int, zone *time.Location, after ...time.Time) time.Time {
+	return resolveClock(day, seconds, zone, after, false)
+}
+
+// atStopClock resolves a programme's stop time. When a DST fall-back repeats
+// the stop's wall clock and the plain resolution lands exactly on start, the
+// programme would collapse to zero length; a repeated wall clock always has a
+// later occurrence, so that one is used instead. The resolved stop then becomes
+// the next row's previousStop, which disambiguates a following start that shares
+// the same repeated wall clock.
+func atStopClock(day civilDate, seconds int, zone *time.Location, start time.Time) time.Time {
+	return resolveClock(day, seconds, zone, []time.Time{start}, true)
+}
+
+// resolveClock maps a wall clock on day to an instant in zone. In a spring
+// forward gap the clock is moved past the gap. In a fall-back repeated clock
+// every occurrence is ranked explicitly: a stop prefers the earliest occurrence
+// strictly after the preceding boundary (so 02:30 -> 02:30 always spans both
+// occurrences and keeps a real duration), while a start prefers the earliest
+// occurrence at or after it. time.Date may seed either occurrence, so the seed
+// never decides the result.
+func resolveClock(day civilDate, seconds int, zone *time.Location, after []time.Time, preferAfter bool) time.Time {
 	hour, minute, second := seconds/3600, seconds/60%60, seconds%60
 	candidate := time.Date(day.year, day.month, day.day, hour, minute, second, 0, zone)
 	if zone == time.UTC {
@@ -205,6 +226,9 @@ func atClock(day civilDate, seconds int, zone *time.Location, after ...time.Time
 	if !before.IsZero() {
 		before = before.Add(-time.Second)
 	}
+	var occurrences [3]time.Time
+	occurrences[0] = candidate
+	count := 1
 	for _, neighbor := range [2]time.Time{before, end} {
 		if neighbor.IsZero() {
 			continue
@@ -214,14 +238,65 @@ func atClock(day civilDate, seconds int, zone *time.Location, after ...time.Time
 		if _, actual := other.Zone(); actual != otherOffset {
 			continue
 		}
-		// Prefer the first occurrence of a repeated wall clock, unless the
-		// preceding programme boundary gives a reason to use the second.
-		candidateAfter, otherAfter := !candidate.Before(threshold), !other.Before(threshold)
-		if (otherAfter && !candidateAfter) || (otherAfter == candidateAfter && other.Before(candidate)) {
-			candidate = other
+		duplicate := false
+		for i := 0; i < count; i++ {
+			if occurrences[i].Equal(other) {
+				duplicate = true
+				break
+			}
+		}
+		if !duplicate {
+			occurrences[count] = other
+			count++
 		}
 	}
-	return candidate
+	earliest := func() time.Time {
+		best := occurrences[0]
+		for i := 1; i < count; i++ {
+			if occurrences[i].Before(best) {
+				best = occurrences[i]
+			}
+		}
+		return best
+	}
+	if threshold.IsZero() {
+		return earliest()
+	}
+	if preferAfter {
+		// Stops first prefer the earliest occurrence strictly later than the
+		// preceding boundary (so 01:30 -> 01:30 at the first occurrence spans
+		// the full repeated hour). When no strictly later occurrence exists
+		// (for example, an equal-start-stop row already starting at the second
+		// occurrence), prefer an occurrence equal to start before falling back
+		// to an earlier one so valid zero-length rows are retained instead of
+		// dropped.
+		best, found := time.Time{}, false
+		for i := 0; i < count; i++ {
+			if o := occurrences[i]; o.After(threshold) && (!found || o.Before(best)) {
+				best, found = o, true
+			}
+		}
+		if found {
+			return best
+		}
+		for i := 0; i < count; i++ {
+			if o := occurrences[i]; o.Equal(threshold) {
+				return o
+			}
+		}
+		return earliest()
+	}
+	// Starts prefer the earliest occurrence at or after the previous stop.
+	best, found := time.Time{}, false
+	for i := 0; i < count; i++ {
+		if o := occurrences[i]; !o.Before(threshold) && (!found || o.Before(best)) {
+			best, found = o, true
+		}
+	}
+	if found {
+		return best
+	}
+	return earliest()
 }
 
 // FetchDIYP requests a channel's schedule for the calendar day in date's location.

@@ -87,11 +87,11 @@ func TestWave32LaneDSplitRelayRateAndReload(t *testing.T) {
 	}
 	ch := splitNativeTestChannel("movie", 1)
 	ch[model.KeyMediaMode] = "vod"
-	a.player.rateIdx = 4 // 1.5x
+	a.player.rateIdx = 4 // 1.5x in the single player; split tiles ignore it
 	a.assignSplitSlotChannel(0, "", ch)
 	slot := &s.slots[0]
-	if got := slot.vp.Rate(); got != 1.5 {
-		t.Errorf("relay playback rate = %v, want 1.5", got)
+	if got := slot.vp.Rate(); got != 1 {
+		t.Errorf("relay playback rate = %v, want normal 1x for a split tile", got)
 	}
 	old := slot.vp
 	old.Seek(38 * time.Second)

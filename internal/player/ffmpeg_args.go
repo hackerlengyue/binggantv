@@ -228,6 +228,10 @@ func appendLiveHTTPReconnect(args []string, playlist bool) []string {
 	return args
 }
 
+func isLikelyPlaylistURL(raw string) bool {
+	return isLikelyHLSURL(raw) || strings.EqualFold(relayInputExtension(raw), ".mpd")
+}
+
 // BuildFFmpegHLSArgs builds the FFmpeg transmuxing arguments for startFFmpegHLSSession,
 // honoring SecondOpen (fast startup probe & shorter initial segments), MiniBufferTimeSec
 // (live HLS playlist buffer window), and OptimizeMulticast (UDP/RTP FCC/FIFO tuning).
@@ -270,7 +274,11 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 	if isHTTP && !finite && !opts.cacheHTTPInput {
 		// Auto-reconnect dropped live HTTP connections instead of writing
 		// #EXT-X-ENDLIST and freezing playback after a few seconds.
-		args = appendLiveHTTPReconnect(args, opts.probedPlaylist || isLikelyHLSURL(origin))
+		playlist := opts.probedPlaylist || opts.probedDASH || isLikelyPlaylistURL(origin)
+		if !useProxyUpstream {
+			playlist = playlist || isLikelyPlaylistURL(effInput)
+		}
+		args = appendLiveHTTPReconnect(args, playlist)
 	}
 	if isHTTP && opts.disableHTTPSeeking {
 		// Read from the start when upstream cannot serve usable byte ranges.
@@ -293,6 +301,7 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 	// demuxer. cache is permitted only when this relay added the wrapper itself.
 	args = append(args, "-protocol_whitelist", ffmpegProtocolWhitelistFor(ffmpegInput, opts.cacheHTTPInput), "-i", effInput)
 
+	padFusionAudio := false
 	if audioInput := trimRemoteRelayInput(opts.FusionAudioURL); audioInput != "" {
 		if opts.FusionAudioOffsetMs != 0 {
 			offset := strconv.FormatFloat(float64(opts.FusionAudioOffsetMs)/1000, 'f', 3, 64)
@@ -304,7 +313,7 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 		audioFinite, audioPlaylist := opts.fusionAudioFinite, opts.fusionAudioPlaylist
 		if !opts.fusionAudioProxied {
 			audioFinite = isLikelyFiniteMedia(audioInput)
-			audioPlaylist = isLikelyHLSURL(audioInput)
+			audioPlaylist = audioPlaylist || isLikelyPlaylistURL(audioInput)
 		}
 		if isHTTPRelayInput(audioInput) && !finite && !audioFinite {
 			args = appendLiveHTTPReconnect(args, audioPlaylist)
@@ -312,11 +321,7 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 		audioInput, _ = ResolveMediaInput(audioInput)
 		args = append(args, "-protocol_whitelist", ffmpegProtocolWhitelistFor(audioInput, false),
 			"-i", audioInput, "-map", "0:v:0", "-map", "1:a:"+strconv.Itoa(max(0, opts.AudioTrackIndex))+"?")
-		if finite && !audioFinite {
-			// End the EVENT output at video EOF even if the companion keeps
-			// streaming. A known finite companion may finish before the video.
-			args = append(args, "-shortest")
-		}
+		padFusionAudio = finite
 	} else if opts.ExplicitAudioTrack || opts.AudioTrackIndex > 0 {
 		// Split Fusion audio sources may have no video stream.
 		args = append(args, "-map", "0:v:0?", "-map", "0:a:"+strconv.Itoa(max(0, opts.AudioTrackIndex))+"?")
@@ -369,7 +374,7 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 	// Audio codec + optional manual/HomePod delay compensation (APTV Ch. 7.4).
 	// ForceAVSync appends an async resampler so a jittering upstream audio clock
 	// is continuously re-locked to the first video timestamp instead of drifting.
-	var audioFilterStorage [2]string
+	var audioFilterStorage [3]string
 	audioFilters := audioFilterStorage[:0]
 	if opts.AudioDelayMs > 0 {
 		audioFilters = append(audioFilters, "adelay="+strconv.Itoa(opts.AudioDelayMs)+":all=1")
@@ -379,6 +384,12 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 	}
 	if opts.ForceAVSync {
 		audioFilters = append(audioFilters, "aresample=async=1:first_pts=0")
+	}
+	if padFusionAudio {
+		// Pad an early companion EOF with silence so the video is always
+		// the stream that ends the mux, even when the companion is live.
+		audioFilters = append(audioFilters, "apad")
+		args = append(args, "-shortest")
 	}
 	if len(audioFilters) > 0 {
 		args = append(args, "-af", strings.Join(audioFilters, ","))

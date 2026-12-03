@@ -1,15 +1,20 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
+	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -26,6 +31,7 @@ import (
 
 	"binggantv/internal/i18n"
 	"binggantv/internal/model"
+	"binggantv/internal/netx"
 	"binggantv/internal/parser/m3u"
 	"binggantv/internal/source"
 	"binggantv/internal/store"
@@ -99,12 +105,7 @@ func (a *app) renderQuickPlayNetworkTab(c *ui.Context, rootHandle *ui.Handle) {
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	tk := lobeTokens(c)
 	probe := a.quickLinkProbeView()
-	bannerURL := ""
-	if isSubscriptionListURL(strings.TrimSpace(a.quickPlayURL)) {
-		bannerURL = strings.TrimSpace(a.quickPlayURL)
-	} else if probe.kind == source.SniffOutcomePlaylist {
-		bannerURL = probe.url
-	}
+	bannerURL := a.quickPlayPlaylistBannerURL()
 
 	layout.Block(c.Key("qp-net-card"), layout.BlockProps{
 		Variant: layout.BlockOutlined,
@@ -640,6 +641,56 @@ func (a *app) writeQuickPlayHistory(st *store.Store, write *quickPlayHistoryWrit
 	}
 }
 
+// quickPlayPlaylistBannerURL returns the URL the import banner should offer,
+// based only on a completed probe matching the current trimmed input. An .m3u
+// path alone is no proof: HLS media and master playlists use the same
+// extension and must play as one stream.
+func (a *app) quickPlayPlaylistBannerURL() string {
+	current := strings.TrimSpace(a.quickPlayURL)
+	if current == "" {
+		return ""
+	}
+	if probe := a.quickLinkProbeView(); probe.kind == source.SniffOutcomePlaylist && probe.url == current {
+		return probe.url
+	}
+	return ""
+}
+
+// quickPlaySniffAsync runs the pre-play classification probe. Tests replace it
+// to observe the routing decision without performing network I/O.
+var quickPlaySniffAsync = func(a *app, raw string) { a.sniffQuickPlayURLAsync(raw) }
+
+// quickPlayURLNeedsSniff reports whether the address alone cannot decide
+// between one playable stream and an IPTV subscription list, so Quick Play must
+// probe the response before handing it to the player.
+//
+//   - Extensionless HTTP(S) endpoints were always ambiguous.
+//   - .m3u is ambiguous too: an HLS media/master playlist is a single stream
+//     (the sniffer recognizes #EXT-X-* directives), while an IPTV channel list
+//     must be imported. Treating every .m3u as a subscription refused playable
+//     HLS streams.
+//   - .txt lists stay a subscription format but are still classified by the
+//     sniffer, which also recognizes a single stream URL in the file.
+//   - Dynamic script endpoints (.php/.asp/...) select their output from query
+//     parameters. Xtream's get.php serves a multi-channel M3U playlist, so the
+//     path cannot be played blindly as one stream.
+func quickPlayURLNeedsSniff(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+	default:
+		return false
+	}
+	switch strings.ToLower(path.Ext(u.Path)) {
+	case "", ".m3u", ".txt", ".php", ".asp", ".aspx", ".cgi", ".jsp":
+		return true
+	}
+	return false
+}
+
 func (a *app) submitQuickPlayNetwork() {
 	if a.quickLinkProbeView().checking {
 		return
@@ -668,21 +719,13 @@ func (a *app) submitQuickPlayNetwork() {
 		a.quickPlayError = msg
 		return
 	}
-	// .m3u / .txt can only be a subscription list: offer the import banner instead of
-	// handing a list to the player.
-	if isSubscriptionListURL(raw) {
-		a.setQuickLinkProbe(modalLinkProbe{
-			kind:        source.SniffOutcomePlaylist,
-			url:         raw,
-			httpProxy:   rec.HTTPProxy,
-			socks5Proxy: rec.SOCKS5Proxy,
-		})
-		return
-	}
-	// An extensionless HTTP(S) address must be classified before playing: it may just as
-	// well be an M3U subscription as a single live stream.
-	if isExtensionlessHTTPURL(raw) {
-		a.sniffQuickPlayURLAsync(raw)
+	// An address whose path cannot decide between a single stream and a
+	// subscription must be classified before playing: an HLS .m3u playlist
+	// plays directly, an IPTV .m3u/.txt list raises the import banner, and a
+	// dynamic endpoint such as Xtream's get.php is checked for a channel list
+	// instead of being handed to the player as one stream.
+	if quickPlayURLNeedsSniff(raw) {
+		quickPlaySniffAsync(a, raw)
 		return
 	}
 	a.playQuickPlayURL(raw)
@@ -935,6 +978,9 @@ func (a *app) sniffQuickPlayURLAsync(raw string) {
 		defer releaseQuickProbe(a, probeSeq)
 		defer cancel()
 		out := sniffer.Sniff(ctx, raw, probeHeaders, "")
+		if out.Kind == source.SniffOutcomeRejected {
+			out = a.refineQuickPlayDASHOutcome(ctx, client, raw, probeHeaders, out)
+		}
 		a.dispatchTo(winScopeQuick, func() {
 			if a.currentQuickWinGen() != qGen || a.currentQuickProbeSeq() != probeSeq {
 				// Window closed/cancelled or a newer Quick Play submission owns the UI.
@@ -970,6 +1016,113 @@ func (a *app) sniffQuickPlayURLAsync(raw string) {
 			}
 		})
 	}()
+}
+
+// quickPlayDASHManifestLimit bounds the manifest confirmation read. An MPD
+// manifest is a small XML document; 64 KiB is far beyond any real opening
+// section while keeping one confirmation request cheap.
+const quickPlayDASHManifestLimit = 64 << 10
+
+// quickPlayDASHConfirmTimeout bounds a manifest confirmation request so a
+// stalled script endpoint cannot keep the probe (and its "checking" banner)
+// alive.
+const quickPlayDASHConfirmTimeout = 10 * time.Second
+
+// quickPlayDASHContentType reports whether ct names a DASH manifest. The
+// parameter suffix and case are ignored, matching the sniffer's MIME handling.
+func quickPlayDASHContentType(ct string) bool {
+	if i := strings.IndexByte(ct, ';'); i >= 0 {
+		ct = ct[:i]
+	}
+	return strings.EqualFold(strings.TrimSpace(ct), "application/dash+xml")
+}
+
+// quickPlayLooksLikeDASHManifest reports whether body begins with an MPD
+// document. XML declarations, comments and a DOCTYPE — including one with an
+// internal subset — may precede the root element, and the root may carry a
+// namespace prefix (<mpd:MPD>); only the local name decides. Only whitespace
+// may otherwise precede the root: encoding/xml reports both raw text and a
+// CDATA section as CharData, so a server warning in either form is rejected
+// instead of being sent to DASH playback. The XML decoder validates the start
+// element, so a truncated "<MPD" can never pass, and the name is compared
+// case-sensitively because the DASH schema spells the root exactly "MPD".
+func quickPlayLooksLikeDASHManifest(body []byte) bool {
+	body = bytes.TrimPrefix(body, []byte("\xef\xbb\xbf"))
+	dec := xml.NewDecoder(bytes.NewReader(body))
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return false
+		}
+		switch t := tok.(type) {
+		case xml.StartElement:
+			return t.Name.Local == "MPD"
+		case xml.CharData:
+			if len(bytes.TrimSpace(t)) != 0 {
+				return false
+			}
+		}
+	}
+}
+
+// refineQuickPlayDASHOutcome rescues a rejected probe when the endpoint really
+// serves a DASH manifest. Script endpoints such as /manifest.php or Xtream's
+// get.php select their output from query parameters, and a valid MPD is plain
+// XML: the playlist sniffer classifies it as unknown content and Quick Play
+// would refuse a stream the player can play. A manifest MIME type settles it
+// without another request; otherwise one bounded request inspects the payload.
+// Only a 2xx rejection can be a served manifest, so terminal HTTP errors keep
+// their original verdict.
+func (a *app) refineQuickPlayDASHOutcome(ctx context.Context, client *http.Client, raw string, headers map[string]string, out source.SniffOutcome) source.SniffOutcome {
+	if out.Kind != source.SniffOutcomeRejected || out.StatusCode < 200 || out.StatusCode >= 300 {
+		return out
+	}
+	dash := source.SniffOutcome{
+		Kind:        source.SniffOutcomeSingleStream,
+		Cacheable:   out.Cacheable,
+		ContentType: out.ContentType,
+		StatusCode:  out.StatusCode,
+		Detail:      "DASH 清单",
+	}
+	if quickPlayDASHContentType(out.ContentType) {
+		return dash
+	}
+	if !quickPlayDASHManifestPayload(ctx, client, raw, headers) {
+		return out
+	}
+	return dash
+}
+
+// quickPlayDASHManifestPayload performs the bounded confirmation request for a
+// manifest served under a generic XML or binary MIME type.
+func quickPlayDASHManifestPayload(ctx context.Context, client *http.Client, raw string, headers map[string]string) bool {
+	if client == nil {
+		client = http.DefaultClient
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, quickPlayDASHConfirmTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, raw, nil)
+	if err != nil {
+		return false
+	}
+	source.ApplyHeaders(req, headers, "")
+	req.Header.Set("Accept", "application/dash+xml, application/xml;q=0.9, text/xml;q=0.8, */*;q=0.1")
+	resp, err := client.Do(req)
+	if err != nil || resp == nil {
+		return false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return false
+	}
+	if quickPlayDASHContentType(resp.Header.Get("Content-Type")) {
+		return true
+	}
+	if err := netx.DecodeGzipResponse(resp); err != nil {
+		return false
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, quickPlayDASHManifestLimit))
+	return quickPlayLooksLikeDASHManifest(body)
 }
 
 // quickPlayProxyChoice maps the effective probe route to a subscription proxy ID.

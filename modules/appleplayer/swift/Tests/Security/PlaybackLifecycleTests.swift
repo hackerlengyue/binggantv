@@ -8,6 +8,7 @@ import Testing
 import VideoToolbox
 @testable import KSPlayer
 
+@Suite(.mediaFixture)
 struct PlaybackLifecycleTests {
     @Test func seekPublishesFlushBeforeWakingThePacketQueueAndKeepsTheFirstIDR() throws {
         let asset = try makeH264Track()
@@ -26,7 +27,7 @@ struct PlaybackLifecycleTests {
         let queueLocked = DispatchSemaphore(value: 0)
         let releaseQueue = DispatchSemaphore(value: 0)
         let flushed = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async {
+        Thread.detachNewThread {
             // The push predicate runs under the queue condition. Keep it
             // locked until the seek publishes its target.
             queue.push(Packet()) {
@@ -36,7 +37,7 @@ struct PlaybackLifecycleTests {
             }
         }
         try #require(queueLocked.wait(timeout: .now() + 15) == .success)
-        DispatchQueue.global().async {
+        Thread.detachNewThread {
             track.flushDecodedFrames(seekTarget: 1)
             flushed.signal()
         }
@@ -57,6 +58,35 @@ struct PlaybackLifecycleTests {
         track.putPacket(packet: try makeIDR(asset: asset, timestamp: 4))
         try #require(waitUntil { track.frameCount == 1 })
         #expect(track.getOutputRender()?.timestamp == 4)
+    }
+
+    @Test func seekCutoffEndsAtNonKeyPacketStartingANewTimestampEpoch() throws {
+        let asset = try makeH264Track()
+        let options = KSOptions()
+        options.hardwareDecode = false
+        options.decoderOptions["threads"] = "1"
+        let track = SyncPlayerItemTrack<VideoVTBFrame>(mediaType: .video, frameCapacity: 8, options: options)
+        track.timestampsMayDiscontinue = true
+        track.decode()
+        defer { track.shutdown() }
+        track.flushDecodedFrames(seekTarget: 10)
+
+        track.putPacket(packet: try makeIDR(asset: asset, timestamp: 9))
+        #expect(track.seekTime == 10)
+        let firstNewPacket = try makeIDR(asset: asset, timestamp: 1)
+        // Simulate the HLS demuxer marking the first packet after the DTS
+        // reset as non-key. Keep independently decodable bytes for the test.
+        let core = try #require(firstNewPacket.corePacket)
+        core.pointee.flags &= ~AV_PKT_FLAG_KEY
+        #expect(!firstNewPacket.isKeyFrame)
+        track.putPacket(packet: firstNewPacket)
+        track.putPacket(packet: try makeIDR(asset: asset, timestamp: 2))
+        track.isEndOfFile = true
+
+        #expect(track.seekTime == 0)
+        #expect(track.getOutputRender()?.timestamp == 1)
+        #expect(track.getOutputRender()?.timestamp == 2)
+        #expect(track.getOutputRender() == nil)
     }
 
     @Test func codecParametersSurviveFreeingTheInputContext() throws {
@@ -219,7 +249,7 @@ struct PlaybackLifecycleTests {
 
         player = KSMEPlayer(url: url, options: options)
         let queued = DispatchSemaphore(value: 0)
-        DispatchQueue.global().async { [weak player] in
+        Thread.detachNewThread { [weak player] in
             player?.scheduleBufferingCountdown(dueDate: Date(timeIntervalSinceNow: 0.5)) { completions.append(4) }
             queued.signal()
         }

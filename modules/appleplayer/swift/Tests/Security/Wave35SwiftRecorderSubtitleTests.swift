@@ -5,6 +5,7 @@ import Testing
 @testable import KSPlayer
 
 @MainActor
+@Suite(.mediaFixture)
 struct Wave35SwiftRecorderSubtitleTests {
     @Test(arguments: ["mp4", "mov", "mkv"])
     func recordsSubRipWhenContainerSupportsIt(container: String) async throws {

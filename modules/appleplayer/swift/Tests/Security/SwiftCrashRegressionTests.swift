@@ -7,6 +7,7 @@ import Metal
 import Testing
 @testable import KSPlayer
 
+@Suite(.mediaFixture)
 struct SwiftCrashRegressionTests {
     @Test func textureRowAlignmentRejectsZeroAndOverflow() {
         #expect(13.alignment(value: 8) == 16)
@@ -199,7 +200,7 @@ struct SwiftCrashRegressionTests {
     }
 
     @MainActor
-    @Test func subtitleOnlyInputClosesBeforeReportingFailureAndDoesNotStartRecording() throws {
+    @Test func subtitleOnlyInputClosesBeforeReportingFailureAndDoesNotStartRecording() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: directory) }
@@ -215,7 +216,7 @@ struct SwiftCrashRegressionTests {
         }
 
         item.prepareToPlay()
-        try #require(delegate.failed.wait(timeout: .now() + 15) == .success)
+        try await eventually("subtitle-only input failure") { delegate.failed.wait(timeout: .now()) == .success }
         #expect(delegate.error?.code == KSPlayerErrorCode.videoTracksUnplayable.rawValue)
         #expect(options.closed.wait(timeout: .now()) == .success)
         #expect(options.released.wait(timeout: .now()) == .success)

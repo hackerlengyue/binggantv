@@ -28,6 +28,7 @@ private final class TestAVPlayer: KSAVPlayer {
 }
 
 @MainActor
+@Suite(.mediaFixture)
 struct AVKitPiPSleepAssertionTests {
     @Test func avkitPiPKeepsTheDisplayAwakeWhilePlayingInAMinimizedWindow() async throws {
         let view = ApplePlayerView(frame: .zero)

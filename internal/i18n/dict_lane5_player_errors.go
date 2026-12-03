@@ -11,7 +11,6 @@ func init() {
 		"原生引擎异常，自动切换至增强引擎重试...":       "The native engine failed; switching to the enhanced engine to retry...",
 		"音画同步超时，已强制起播":                "A/V sync timed out; playback was forced to start",
 		"检测到本地数据库损坏，已隔离备份至 %s 并重建数据库": "Local database corruption was detected; the backup was quarantined to %s and the database was rebuilt",
-		"成功: %d  失败: 0  共: 0":         "Success: %d  Failed: 0  Total: 0",
 	})
 	mergeInto(dictZhHant, map[string]string{
 		"直播流已中断 (EOF)":                "直播流已中斷 (EOF)",
@@ -21,7 +20,6 @@ func init() {
 		"原生引擎异常，自动切换至增强引擎重试...":       "原生引擎異常，自動切換至增強引擎重試…",
 		"音画同步超时，已强制起播":                "影音同步逾時，已強制開始播放",
 		"检测到本地数据库损坏，已隔离备份至 %s 并重建数据库": "偵測到本機資料庫損毀，已將備份隔離至 %s 並重建資料庫",
-		"成功: %d  失败: 0  共: 0":         "成功: %d  失敗: 0  共: 0",
 	})
 	mergeInto(dictJa, map[string]string{
 		"直播流已中断 (EOF)":                "ライブ配信が中断されました (EOF)",

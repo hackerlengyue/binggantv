@@ -99,13 +99,28 @@ func TestWave15LaneEA1LinuxClosure(t *testing.T) {
 			dir := t.TempDir()
 			cmd := wave15Packager(t, dir, "linux", `
 APPDIR="$ROOT/AppDir"
-mkdir -p "$APPDIR/usr/bin"
+mkdir -p "$APPDIR/usr/bin" "$ROOT/bin"
 touch "$APPDIR/usr/bin/ffmpeg"
 readelf() { printf '(NEEDED)\n'; }
-ldd() { printf '%s\n' "${DEPENDENCIES//BUNDLE/$APPDIR}"; }
+# check_bundle_closure runs ldd through env -u LD_LIBRARY_PATH, which only
+# finds executables, not shell functions. The stub fails closed when an
+# inherited LD_LIBRARY_PATH is visible, so this also proves the unset.
+cat > "$ROOT/bin/ldd" <<'LDD'
+#!/bin/sh
+if [ -n "${LD_LIBRARY_PATH:-}" ]; then
+	printf 'libcodec.so => not found\n'
+	exit 1
+fi
+printf '%s\n' "$DEPENDENCIES"
+LDD
+chmod 0755 "$ROOT/bin/ldd"
+DEPENDENCIES="${DEPENDENCIES//BUNDLE/$APPDIR}"
+export APPDIR DEPENDENCIES
+export PATH="$ROOT/bin:$PATH"
 check_bundle_closure "$APPDIR"
 `)
-			cmd.Env = append(cmd.Env, "DEPENDENCIES="+tc.dependencies, "REQUIRE_PORTABLE_BUNDLE="+tc.strict)
+			cmd.Env = append(cmd.Env, "DEPENDENCIES="+tc.dependencies, "REQUIRE_PORTABLE_BUNDLE="+tc.strict,
+				"LD_LIBRARY_PATH=/wave15-lane-e-must-be-unset")
 			var stderr bytes.Buffer
 			cmd.Stderr = &stderr
 			if _, err := cmd.Output(); (err != nil) != tc.wantFailure {
@@ -603,7 +618,49 @@ func TestWave15LaneEA4WindowsPackager(t *testing.T) {
 			Components []component `xml:"Component"`
 		} `xml:"Fragment>ComponentGroup"`
 	}
-	path := filepath.Join(dir, "build/wix-amd64/binggantv.wxs")
+	// The packager now keeps its .wxs in a private work directory that is
+	// deleted on every exit path, so render the same WiX section from the real
+	// manifest here to inspect the generated components.
+	source := string(raw[3:])
+	_, metadata, ok := strings.Cut(source, "# --- Manifest ")
+	if !ok {
+		t.Fatal("missing Manifest section")
+	}
+	metadata = metadata[strings.IndexByte(metadata, '\n')+1:]
+	metadata, _, ok = strings.Cut(metadata, "# The build tags mirror")
+	if !ok {
+		t.Fatal("missing build flags separator")
+	}
+	_, wixSrc, ok := strings.Cut(source, "# --- WiX manifest ")
+	if !ok {
+		t.Fatal("missing WiX section")
+	}
+	wixSrc = wixSrc[strings.IndexByte(wixSrc, '\n')+1:]
+	wixSrc, _, ok = strings.Cut(wixSrc, "# --- MSI ")
+	if !ok {
+		t.Fatal("missing MSI separator")
+	}
+	renderDir := t.TempDir()
+	wave15Write(t, filepath.Join(renderDir, "mygo.json"), []byte(manifest), 0600)
+	prelude := `
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$Root = $PSScriptRoot
+$WixDir = Join-Path $Root 'wix'
+$WxsPath = Join-Path $WixDir 'fixture.wxs'
+$UrlHandlerExe = Join-Path $Root 'winurlhandler.exe'
+$Version = ''
+$MsiVersion = '1.2.3'
+$hasFFmpeg = $hasFFprobe = $hasLibmpv = $false
+$vulkanDll = $null
+function Write-Step([string]$Message) {}
+`
+	render := filepath.Join(renderDir, "render.ps1")
+	wave15Write(t, render, append([]byte{0xef, 0xbb, 0xbf}, []byte(prelude+metadata+wixSrc)...), 0600)
+	if out, err := exec.Command(shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", render).CombinedOutput(); err != nil {
+		t.Fatalf("render WiX: %v\n%s", err, out)
+	}
+	path := filepath.Join(renderDir, "wix", "fixture.wxs")
 	if err := xml.Unmarshal(wave15Read(t, path), &wix); err != nil {
 		t.Fatal(err)
 	}
@@ -630,4 +687,249 @@ func TestWave15LaneEA4WindowsPackager(t *testing.T) {
 	if len(protocols) != 0 {
 		t.Errorf("missing WiX protocol components: %v", protocols)
 	}
+}
+
+// wave15MakeCleanFixture copies the Makefile and the lock helper into a
+// disposable checkout so the clean recipe can be exercised for real. Every
+// tool the lock helper needs must exist, or the test is skipped instead of
+// producing a false failure.
+func wave15MakeCleanFixture(t *testing.T) (dir, makeBin string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the clean recipe requires a POSIX shell")
+	}
+	makeBin, err := exec.LookPath("make")
+	if err != nil {
+		t.Skip("make unavailable")
+	}
+	if _, err := exec.LookPath("bash"); err != nil {
+		t.Skip("bash unavailable")
+	}
+	haveLocker := false
+	for _, tool := range []string{"flock", "python3", "perl"} {
+		if _, err := exec.LookPath(tool); err == nil {
+			haveLocker = true
+		}
+	}
+	if !haveLocker {
+		t.Skip("with_windows_resource_lock.sh needs flock, python3, or perl")
+	}
+	dir = t.TempDir()
+	makefile, err := os.ReadFile("Makefile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "Makefile"), makefile, 0600); err != nil {
+		t.Fatal(err)
+	}
+	lockScript, err := os.ReadFile(filepath.Join("scripts", "with_windows_resource_lock.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "scripts"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "scripts", "with_windows_resource_lock.sh"), lockScript, 0700); err != nil {
+		t.Fatal(err)
+	}
+	return dir, makeBin
+}
+
+// make clean must exit non-zero when an entry under BUILD_DIR cannot be
+// removed. The recipe used to print rm's permission error and still exit zero,
+// reporting a successful cleanup that left files behind.
+func TestWave15LaneEMakeCleanPropagatesRemovalFailure(t *testing.T) {
+	wave15Bash(t)
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the read-only directory mode")
+	}
+	dir, makeBin := wave15MakeCleanFixture(t)
+	locked := filepath.Join(dir, "build", "locked")
+	if err := os.MkdirAll(locked, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(locked, "keep"), []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(locked, 0555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0755) })
+
+	cmd := exec.Command(makeBin, "clean")
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("make clean must fail when a build entry cannot be removed:\n%s", out)
+	}
+	if !strings.Contains(string(out), "cannot remove") {
+		t.Errorf("the removal failure should be reported:\n%s", out)
+	}
+	if _, statErr := os.Stat(filepath.Join(locked, "keep")); statErr != nil {
+		t.Errorf("the unremovable file should still be present: %v", statErr)
+	}
+}
+
+// make clean preserves only the configured Windows resource lock. A file that
+// merely shares the lock's name in another BUILD_DIR is unrelated and must be
+// removed normally.
+func TestWave15LaneEMakeCleanRemovesForeignResourceLockName(t *testing.T) {
+	wave15Bash(t)
+	dir, makeBin := wave15MakeCleanFixture(t)
+	foreign := filepath.Join(dir, "alternate", "windows-resource.lock")
+	if err := os.MkdirAll(filepath.Dir(foreign), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(foreign, []byte("unrelated"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(makeBin, "BUILD_DIR=alternate", "clean")
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("make clean BUILD_DIR=alternate: %v\n%s", err, out)
+	}
+	if _, statErr := os.Stat(foreign); !os.IsNotExist(statErr) {
+		t.Errorf("an unrelated windows-resource.lock must be removed, got %v", statErr)
+	}
+	// The configured lock is still the fixed repo-root lock and must survive.
+	if _, statErr := os.Stat(filepath.Join(dir, "build", "windows-resource.lock")); statErr != nil {
+		t.Errorf("the configured Windows resource lock must be preserved: %v", statErr)
+	}
+}
+
+// make clean must distinguish a BUILD_DIR that does not exist yet (already
+// clean) from an ancestor it cannot traverse. Treating EACCES like ENOENT and
+// exiting 0 reported a successful cleanup while the build tree stayed behind.
+func TestWave15LaneEMakeCleanFailsOnUntraversableBuildDir(t *testing.T) {
+	wave15Bash(t)
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores the directory mode")
+	}
+	dir, makeBin := wave15MakeCleanFixture(t)
+	blocked := filepath.Join(dir, "blocked")
+	artifact := filepath.Join(blocked, "deeper", "build", "artifact")
+	if err := os.MkdirAll(filepath.Dir(artifact), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(artifact, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(blocked, 0000); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(makeBin, "BUILD_DIR=blocked/deeper/build", "clean")
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	_ = os.Chmod(blocked, 0755)
+	if err == nil {
+		t.Fatalf("make clean must fail when an ancestor of BUILD_DIR cannot be traversed:\n%s", out)
+	}
+	if !strings.Contains(string(out), "cannot traverse") {
+		t.Errorf("the traversal failure should be reported:\n%s", out)
+	}
+	if _, statErr := os.Stat(artifact); statErr != nil {
+		t.Errorf("a failed clean must leave the artifact in place: %v", statErr)
+	}
+
+	// A component that is a regular file is ENOTDIR, not an absent path.
+	cmd = exec.Command(makeBin, "BUILD_DIR=Makefile/nested", "clean")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err == nil {
+		t.Fatalf("make clean through a file component must fail:\n%s", out)
+	}
+
+	// A truly absent nested path is still clean and must keep succeeding.
+	cmd = exec.Command(makeBin, "BUILD_DIR=missing/deeper/build", "clean")
+	cmd.Dir = dir
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("cleaning an absent BUILD_DIR must succeed: %v\n%s", err, out)
+	}
+}
+
+// make clean runs while holding the configured Windows resource lock. When
+// that lock lives in a directory under BUILD_DIR, removing the directory
+// unlinked the held lock inode, so a second resource build could start on a
+// fresh inode. The whole chain leading to the lock must be preserved.
+func TestWave15LaneEMakeCleanPreservesLockDirectoryChain(t *testing.T) {
+	wave15Bash(t)
+	dir, makeBin := wave15MakeCleanFixture(t)
+	lockPath := filepath.Join(dir, "build", "locks", "resource.lock")
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(lockPath, []byte("held"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	lockInfo, err := os.Stat(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifact := filepath.Join(dir, "build", "obj", "rsrc_windows_amd64.syso")
+	if err := os.MkdirAll(filepath.Dir(artifact), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(artifact, []byte("object"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sibling := filepath.Join(dir, "build", "locks", "sibling.txt")
+	if err := os.WriteFile(sibling, []byte("sibling"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	distArtifact := filepath.Join(dir, "dist", "binggantv.zip")
+	if err := os.MkdirAll(filepath.Dir(distArtifact), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(distArtifact, []byte("zip"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(makeBin, "BUILD_DIR=build", "WINDOWS_RESOURCE_LOCK=build/locks/resource.lock", "clean")
+	cmd.Dir = dir
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("make clean: %v\n%s", err, out)
+	}
+	after, statErr := os.Stat(lockPath)
+	if statErr != nil {
+		t.Fatalf("the held lock inode must survive clean: %v", statErr)
+	}
+	if !os.SameFile(lockInfo, after) {
+		t.Errorf("clean replaced the held lock inode")
+	}
+	if _, statErr := os.Stat(sibling); statErr != nil {
+		t.Errorf("the directory chain leading to the lock must be preserved: %v", statErr)
+	}
+	if _, statErr := os.Stat(artifact); !os.IsNotExist(statErr) {
+		t.Errorf("clean must still remove unrelated build artifacts, got %v", statErr)
+	}
+	if _, statErr := os.Stat(distArtifact); !os.IsNotExist(statErr) {
+		t.Errorf("clean must still remove dist, got %v", statErr)
+	}
+
+	// The same lock path inside dist would be unlinked by the dist removal,
+	// so that cleanup is refused instead.
+	t.Run("lock-under-dist-is-refused", func(t *testing.T) {
+		distDir, distMake := wave15MakeCleanFixture(t)
+		distLock := filepath.Join(distDir, "dist", "resource.lock")
+		if err := os.MkdirAll(filepath.Dir(distLock), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(distLock, []byte("held"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command(distMake, "BUILD_DIR=build", "WINDOWS_RESOURCE_LOCK=dist/resource.lock", "clean")
+		cmd.Dir = distDir
+		out, err := cmd.CombinedOutput()
+		if err == nil {
+			t.Fatalf("clean must refuse to remove a dist holding the lock:\n%s", out)
+		}
+		if !strings.Contains(string(out), "dist contains the Windows resource lock") {
+			t.Errorf("the dist lock refusal is missing:\n%s", out)
+		}
+		if _, statErr := os.Stat(distLock); statErr != nil {
+			t.Errorf("the held lock must survive: %v", statErr)
+		}
+	})
 }

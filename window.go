@@ -1672,6 +1672,20 @@ func (m *windowManager) closeSplitWindow() {
 	}
 }
 
+// exitSplitWindowFullScreen leaves the split window's native fullscreen and
+// reports whether it did. Escape uses it so a fullscreen multi-view exits one
+// layer at a time, matching the single player, instead of closing outright.
+func (m *windowManager) exitSplitWindowFullScreen() bool {
+	m.mu.Lock()
+	win := m.splitWin
+	m.mu.Unlock()
+	if win == nil || win.IsDestroyed() || !win.IsFullScreen() {
+		return false
+	}
+	win.SetFullScreen(false)
+	return true
+}
+
 func (m *windowManager) openConfigFormWindow(title string) *mygo.Window {
 	titleKey := configFormTitleKeyForApp(m.app, title)
 	if strings.TrimSpace(title) == "" {
@@ -2241,6 +2255,11 @@ func (m *windowManager) handlePlayerWindowClosing(win *mygo.Window) {
 	if !current {
 		return
 	}
+	// A minimized window reports a compact/iconic frame that MyGo would persist
+	// as the StateKey. Restore it while it is still alive so the close-time
+	// geometry capture sees the real windowed bounds; this runs before the Mini
+	// exit below, whose SetBounds a minimized window would otherwise ignore.
+	restoreMinimizedPlayerWindowForClose(win)
 	if mini {
 		m.exitPlayerMiniMode(win)
 		return
@@ -2254,6 +2273,58 @@ func (m *windowManager) handlePlayerWindowClosing(win *mygo.Window) {
 		}
 		m.restorePlayerBoundsAfterFullScreen(win, savedBounds, m.app.player.pinned, false)
 	}
+}
+
+// detachPlayerNativeSurface removes the player's in-process engine from the
+// player state without stopping it. ClosePlayerSession's teardown calls the
+// engine's blocking Stop, so the window-close path detaches first and releases
+// the engine only after the session bookkeeping is finished. The UI-owned
+// playback bookkeeping is reset here too; detachNativePlayback skips the
+// blocking Stop once the surface reference is gone.
+func (a *app) detachPlayerNativeSurface() nativePlayerSurface {
+	if a.player.nativeUnsub != nil {
+		_ = a.player.nativeUnsub.Close()
+		a.player.nativeUnsub = nil
+	}
+	surf := a.player.nativeSurf
+	a.player.nativeSurf = nil
+	a.detachNativePlayback()
+	return surf
+}
+
+// releasePlayerNativeSurface releases one detached player-window engine.
+//
+// The macOS appleplayer engine is main-thread-only and MyGo drops a RunOnMain
+// posted after its event loop stops, so on the UI thread — where the close
+// callback, and a quit's window teardown, always run — it is stopped and closed
+// synchronously right here, before the loop can exit. libmpv teardown can block
+// on its decoder for tens of milliseconds, so it runs on the tracked worker and
+// never stalls the UI; shutdown waits for those workers separately.
+func (a *app) releasePlayerNativeSurface(surf nativePlayerSurface) {
+	if surf == nil {
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(surf.BackendKind()), backendKindAppleplayer) {
+		surf.Stop()
+		_ = surf.Close()
+		return
+	}
+	playerNativeSurfaceCloseWait.Add(1)
+	playerNativeSurfaceCloseAsync(func() {
+		defer playerNativeSurfaceCloseWait.Done()
+		surf.Stop()
+		_ = surf.Close()
+	})
+}
+
+// closePlayerNativeSurfaceOffUIThread detaches the player's in-process engine
+// on the UI thread and releases it through the backend-appropriate path: an
+// appleplayer engine closes synchronously (main-thread-only), while libmpv's
+// blocking Stop/Close runs on a tracked background goroutine. The surface
+// reference is cleared before any release starts, so reopening the player
+// immediately builds a fresh engine instead of racing the old one's teardown.
+func (a *app) closePlayerNativeSurfaceOffUIThread() {
+	a.releasePlayerNativeSurface(a.detachPlayerNativeSurface())
 }
 
 func (m *windowManager) handlePlayerWindowClosed(win *mygo.Window) {
@@ -2274,10 +2345,15 @@ func (m *windowManager) handlePlayerWindowClosed(win *mygo.Window) {
 	if closedPlayer {
 		wasMini := m.app.player.miniMode
 		m.closePlayerCompanionWindows()
+		// Capture the resume point while the engine is still attached, then
+		// detach it so closePlayerSession's Stop cannot block the UI thread.
+		m.app.saveActivePlaybackProgress()
+		surf := m.app.detachPlayerNativeSurface()
 		m.app.closePlayerSession()
 		// A full player-window close is the only teardown allowed to close the
-		// in-process native surface; channel switches keep it warm.
-		m.app.stopNativePlayerSurface()
+		// in-process native surface; channel switches keep it warm. The detached
+		// reference cannot race a reopened player.
+		m.app.releasePlayerNativeSurface(surf)
 		m.app.player.dlnaModalOpen = false
 		m.app.player.fullScreen = false
 		m.app.player.miniMode = false
@@ -2361,6 +2437,52 @@ func (m *windowManager) handlePlayerLeaveFullScreen(win *mygo.Window) {
 // means the real SetMinimumSize/SetBounds/SetAlwaysOnTop calls.
 var playerWindowBoundsApplier func(w *mygo.Window, bounds mygo.Rectangle, pinned bool)
 
+// playerWindowBoundsUsable reports whether b is a real windowed frame rather
+// than a zero/out-of-range rect or the iconic placeholder Windows reports while
+// a window is minimized (its origin sits near -32000). Persisting such a frame
+// would shrink or displace the player on its next open.
+func playerWindowBoundsUsable(b mygo.Rectangle) bool {
+	if b.Width < 1 || b.Height < 1 || b.Width > 32767 || b.Height > 32767 {
+		return false
+	}
+	return b.X > -30000 && b.Y > -30000
+}
+
+// restoreMinimizedPlayerWindowForClose restores a minimized player window
+// before MyGo captures its StateKey on close. While minimized, MyGo's
+// captureWindowState keeps the previously saved compact Mini bounds (480x270)
+// on every platform (and Windows reports an iconic/compact restored frame), so
+// closing a minimized Mini player would otherwise save 480x270 as the normal
+// player window size. Restoring first ensures the exited normal bounds are
+// captured before the window closes; tests replace this hook to simulate it.
+// It reports whether it restored the window.
+var restoreMinimizedPlayerWindowForClose = func(win *mygo.Window) bool {
+	if win == nil || win.IsDestroyed() || !mygo.App.IsReady() || !win.IsMinimized() {
+		return false
+	}
+	win.Restore()
+	return true
+}
+
+// playerNativeSurfaceCloseAsync runs one detached player-window engine's
+// blocking Stop/Close off the UI thread. Tests replace it to run the work
+// inline and observe the detach-before-close order.
+var playerNativeSurfaceCloseAsync = func(fn func()) { go fn() }
+
+// playerNativeSurfaceCloseWait tracks those releases so tests and shutdown can
+// wait for them under a bounded context without leaking waiter goroutines.
+var playerNativeSurfaceCloseWait nativeTeardownTracker
+
+// playerMiniWindowIsMinimized reports whether a Mini-mode frame is minimized,
+// in which case its bounds must not be saved as the pre-mini geometry. Tests
+// replace it for fakes that do not implement IsMinimized.
+var playerMiniWindowIsMinimized = func(w playerMiniWindow) bool {
+	if m, ok := w.(interface{ IsMinimized() bool }); ok && m != nil {
+		return m.IsMinimized()
+	}
+	return false
+}
+
 type playerMiniWindow interface {
 	Bounds() mygo.Rectangle
 	IsFullScreen() bool
@@ -2399,7 +2521,7 @@ func (m *windowManager) restorePlayerBoundsAfterFullScreen(win *mygo.Window, bou
 		playerWindowBoundsApplier(win, bounds, pinned)
 	} else if w != nil {
 		w.SetMinimumSize(playerWindowMinWidth, playerWindowMinHeight)
-		if bounds.Width > 0 && bounds.Height > 0 {
+		if playerWindowBoundsUsable(bounds) {
 			w.SetBounds(m.app.clampBoundsToWorkArea(bounds))
 		}
 		w.SetAlwaysOnTop(pinned)
@@ -2486,7 +2608,10 @@ func (m *windowManager) finishPlayerMiniMode(w playerMiniWindow, wasMaximized bo
 	hasBounds := false
 	if w != nil {
 		savedBounds = w.Bounds()
-		hasBounds = savedBounds.Width > 0 && savedBounds.Height > 0
+		// A minimized frame (Windows iconic bounds) or any invalid rect is not
+		// a usable pre-mini geometry: falling back to the default Mini size is
+		// safer than later restoring 480x270 as the normal player window.
+		hasBounds = playerWindowBoundsUsable(savedBounds) && !playerMiniWindowIsMinimized(w)
 	}
 	miniW, miniH := playerMiniDefaultWidth, playerMiniDefaultHeight
 	if metrics := m.app.player.metrics; metrics != nil {
@@ -2549,9 +2674,10 @@ func (m *windowManager) exitPlayerMiniMode(win *mygo.Window) {
 		w.SetMinimumSize(playerWindowMinWidth, playerWindowMinHeight)
 		if hasSaved {
 			w.SetBounds(m.app.clampBoundsToWorkArea(saved))
-		} else if b := w.Bounds(); b.Width > 0 && b.Height > 0 {
+		} else if b := w.Bounds(); playerWindowBoundsUsable(b) {
 			// No pre-mini bounds were captured: grow back to the open-time size
-			// in place, clamped so the larger window stays on screen.
+			// in place, clamped so the larger window stays on screen. A
+			// minimized/iconic frame is ignored in favor of the default size.
 			b.Width, b.Height = playerWindowWidth, playerWindowHeight
 			w.SetBounds(m.app.clampBoundsToWorkArea(b))
 		} else {

@@ -42,14 +42,52 @@ func readLimitedStrict(r io.Reader, limit int64) ([]byte, error) {
 // the limit. A separate one-byte probe avoids growing a full buffer or
 // overflowing the limit when checking for extra data.
 func readLimitedAtMost(r io.Reader, limit int64) ([]byte, error) {
+	return readLimitedAtMostGrow(r, limit, nil)
+}
+
+// readLimitedAtMostGrow is readLimitedAtMost with a growth hook. grow runs
+// before every reallocation with the capacity still live and the capacity about
+// to be allocated, so a caller that reserves memory can charge the transient
+// peak (both buffers are live during the copy) instead of only the final size.
+// A non-nil error aborts the read without allocating the larger buffer.
+func readLimitedAtMostGrow(r io.Reader, limit int64, grow func(prevCap, nextCap int64) error) ([]byte, error) {
 	buf := make([]byte, 0, min(int64(readLimitedReadChunk), limit))
 	for int64(len(buf)) < limit {
 		if len(buf) == cap(buf) {
+			// Probe one byte before reserving a larger buffer. A multipart part
+			// that ended exactly on the previous buffer boundary returns io.EOF
+			// here, so a caller charging the transient growth peak is never
+			// asked to reserve memory for payload that does not exist.
+			var probe [1]byte
+			n, perr := r.Read(probe[:])
+			if n == 0 {
+				switch {
+				case perr == nil:
+					continue
+				case errors.Is(perr, io.EOF):
+					return buf, nil
+				default:
+					return nil, perr
+				}
+			}
 			capacity := int64(cap(buf))
 			grown := capacity + min(capacity, limit-capacity)
+			if grow != nil {
+				if err := grow(capacity, grown); err != nil {
+					return nil, err
+				}
+			}
 			next := make([]byte, len(buf), grown)
 			copy(next, buf)
+			next = append(next, probe[0])
 			buf = next
+			if perr != nil {
+				if errors.Is(perr, io.EOF) {
+					return buf, nil
+				}
+				return nil, perr
+			}
+			continue
 		}
 		n, err := r.Read(buf[len(buf):cap(buf)])
 		buf = buf[:len(buf)+n]
@@ -82,32 +120,41 @@ var errIncompleteRange = errors.New("响应的 Content-Range 无效或内容不�
 // CheckCompleteResponseBody rejects partial range metadata and checks the body
 // length as the caller reads it. Call before decoding any HTTP content coding.
 func CheckCompleteResponseBody(resp *http.Response) error {
-	values := resp.Header.Values("Content-Range")
-	if len(values) == 0 {
-		if !resp.Uncompressed && resp.ContentLength > 0 {
-			resp.Body = &lengthCheckedBody{ReadCloser: resp.Body, remaining: resp.ContentLength}
+	size, err := completeResponseRangeSize(resp.Header.Values("Content-Range"))
+	if err != nil {
+		return err
+	}
+	if !resp.Uncompressed {
+		if size == 0 {
+			size = resp.ContentLength
+		} else if resp.ContentLength >= 0 && resp.ContentLength != size {
+			return errIncompleteRange
 		}
-		return nil
+		if size > 0 {
+			resp.Body = &lengthCheckedBody{ReadCloser: resp.Body, remaining: size}
+		}
+	}
+	return nil
+}
+
+// completeResponseRangeSize returns zero if no Content-Range was supplied.
+func completeResponseRangeSize(values []string) (int64, error) {
+	if len(values) == 0 {
+		return 0, nil
 	}
 	if len(values) != 1 {
-		return errIncompleteRange
+		return 0, errIncompleteRange
 	}
 	parts := completeByteRange.FindStringSubmatch(strings.Trim(values[0], " \t"))
 	if parts == nil {
-		return errIncompleteRange
+		return 0, errIncompleteRange
 	}
 	end, endErr := strconv.ParseInt(parts[1], 10, 64)
 	size, sizeErr := strconv.ParseInt(parts[2], 10, 64)
 	if endErr != nil || sizeErr != nil || size <= 0 || end != size-1 {
-		return errIncompleteRange
+		return 0, errIncompleteRange
 	}
-	if !resp.Uncompressed {
-		if resp.ContentLength >= 0 && resp.ContentLength != size {
-			return errIncompleteRange
-		}
-		resp.Body = &lengthCheckedBody{ReadCloser: resp.Body, remaining: size}
-	}
-	return nil
+	return size, nil
 }
 
 type lengthCheckedBody struct {

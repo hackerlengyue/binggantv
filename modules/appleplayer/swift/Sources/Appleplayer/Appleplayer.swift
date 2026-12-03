@@ -337,9 +337,6 @@ final class ApplePlayerView: NSView, Player {
         startPolling()
         layer.play()
         applyPlaybackSettings()
-        if stateString == "paused" || stateString == "ready" || stateString == "idle" {
-            stateString = "playing"
-        }
         emitSnapshot()
     }
 
@@ -526,7 +523,7 @@ final class ApplePlayerView: NSView, Player {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         player.contentMode = .scaleAspectFill
-        let panel = PictureInPicturePanel(videoView: view, videoSize: size, screen: screen) { [weak self] in
+        let panel = PictureInPicturePanel(videoView: view, subtitleView: embeddedSubtitles, videoSize: size, screen: screen) { [weak self] in
             guard let self, let layer = self.playerLayer else { return }
             // Route through play()/pause() so `desiredPlaying` follows what the
             // user asked for from the PiP window too, not just the main HUD.
@@ -538,7 +535,6 @@ final class ApplePlayerView: NSView, Player {
         } onDismiss: { [weak self] restore in
             self?.finishPanelPiP(restore: restore)
         }
-        embeddedSubtitles.removeFromSuperview()
         pipPanel = panel
         panel.updatePlayback(isPlaying: player.isPlaying)
         panel.orderFrontRegardless()
@@ -550,6 +546,7 @@ final class ApplePlayerView: NSView, Player {
         pipPanel = nil
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        embeddedSubtitles.removeFromSuperview()
         panel.videoView.removeFromSuperview()
         if !closed, playerLayer?.player.view === panel.videoView {
             attachCurrentPlayerView()
@@ -929,6 +926,7 @@ final class ApplePlayerView: NSView, Player {
         view.frame = videoHostView.bounds
         videoHostView.addSubview(view)
         if player is KSMEPlayer {
+            embeddedSubtitles.translatesAutoresizingMaskIntoConstraints = true
             addSubview(embeddedSubtitles, positioned: .above, relativeTo: videoHostView)
         }
         layoutVideoHost()
@@ -1038,7 +1036,7 @@ final class ApplePlayerView: NSView, Player {
         } else {
             targetFrame = b
         }
-        if embeddedSubtitles.superview != nil, embeddedSubtitles.frame != targetFrame {
+        if embeddedSubtitles.superview === self, embeddedSubtitles.frame != targetFrame {
             embeddedSubtitles.frame = targetFrame
         }
         if videoHostView.frame != targetFrame {

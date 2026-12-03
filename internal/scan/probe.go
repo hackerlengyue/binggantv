@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/MoeForge/moego/ojson"
 
@@ -170,7 +171,8 @@ func probeClient(base *http.Client, initialRestricted bool) *http.Client {
 }
 
 // HTTPProbe checks whether an HTTP response looks like a supported media stream.
-// It closes the response after recognizing media or reading at most 64 KiB.
+// It samples up to 64 KiB of decoded data per response and may read one
+// additional decoded byte to check for EOF at the sample boundary.
 func HTTPProbe(ctx context.Context, client *http.Client, rawURL, userAgent string, headers map[string]string) (meta ProbeMetadata, err error) {
 	streamURL, err := validateStreamURL(rawURL, ModeHTTP)
 	if err != nil {
@@ -229,7 +231,7 @@ func httpProbeWithClient(ctx context.Context, client *http.Client, rawURL, userA
 				Detail:     fmt.Sprintf("HTTP media probe returned status %d", resp.StatusCode),
 			}
 		}
-		err = checkHTTPMedia(resp.Body, meta.ContentType)
+		err = checkHTTPMediaWithRange(resp.Body, meta.ContentType, probeMediaRange(resp))
 		_ = resp.Body.Close()
 		// The scanner reads beyond the shared probe sample when it needs more bytes.
 		if !addedRange || resp.StatusCode != http.StatusPartialContent || !resp.Uncompressed ||
@@ -246,7 +248,137 @@ var httpProbeSamplePool = sync.Pool{
 	New: func() any { return new([maxHTTPProbeBytes]byte) },
 }
 
+// maxPlaylistHeaderSample is the initial prefix window checked for JSON text.
+const maxPlaylistHeaderSample = 512
+
+// maxProbeEOFAttempts bounds zero-byte reads while probing for io.EOF right at
+// the 64 KiB sample boundary.
+const maxProbeEOFAttempts = 8
+
+// httpMediaSampleRange describes how a sampled response body ends. For a 206
+// response the body may stop at the Content-Range boundary while the
+// representation continues, so a byte EOF alone never proves the representation
+// ended.
+type httpMediaSampleRange struct {
+	bounded bool  // the response is 206 and its body is a partial representation
+	length  int64 // range length (wire bytes), or Content-Length for a full response
+	atEnd   bool  // Content-Range end+1 == total
+	encoded bool  // body was decompressed from Content-Encoding; length counts wire bytes
+}
+
+// representationEOF reports whether a byte EOF after decodedSize body bytes
+// ends the representation rather than a partial-content range. For compressed
+// 206 responses Content-Range counts encoded (wire) bytes per RFC 9110 §14.1.2,
+// so length is compared against the wire byte counter rather than decodedSize.
+func (r httpMediaSampleRange) representationEOF(decodedSize int, body io.Reader) bool {
+	if !r.bounded {
+		return r.encoded || r.length <= int64(decodedSize)
+	}
+	if !r.atEnd || r.length < 0 {
+		return false
+	}
+	if r.encoded {
+		wireSize, ok := netx.WireBytesRead(body)
+		return ok && wireSize == r.length
+	}
+	return int64(decodedSize) == r.length
+}
+
+// mayEndAtSampleBoundary reports whether the response metadata allows the
+// representation to end right at the sample boundary.
+func (r httpMediaSampleRange) mayEndAtSampleBoundary(decodedSize int, body io.Reader) bool {
+	if !r.bounded {
+		return r.representationEOF(decodedSize, body)
+	}
+	if !r.atEnd || r.length < 0 {
+		return false
+	}
+	if r.encoded {
+		_, ok := netx.WireBytesRead(body)
+		return ok
+	}
+	return int64(decodedSize) == r.length
+}
+
+// probeBodyEOF checks for EOF with a bounded 1-byte read. An extra byte
+// rules out EOF at the sample boundary. A transport error is still reported.
+func probeBodyEOF(body io.Reader) error {
+	var one [1]byte
+	for range maxProbeEOFAttempts {
+		n, err := body.Read(one[:])
+		if err != nil && !errors.Is(err, io.EOF) {
+			return err
+		}
+		if n > 0 {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// probeMediaRange derives the sample range from a response. Only a 206 can cut
+// the body before the representation ends; a 206 with missing, repeated, or
+// malformed Content-Range can never prove the representation ended.
+func probeMediaRange(resp *http.Response) httpMediaSampleRange {
+	if resp == nil {
+		return httpMediaSampleRange{}
+	}
+	if resp.StatusCode != http.StatusPartialContent {
+		return httpMediaSampleRange{length: resp.ContentLength, encoded: resp.Uncompressed}
+	}
+	values := resp.Header.Values("Content-Range")
+	if len(values) == 1 {
+		if parsed, ok := parseProbeContentRange(values[0]); ok {
+			parsed.encoded = resp.Uncompressed
+			return parsed
+		}
+	}
+	return httpMediaSampleRange{bounded: true, length: -1, encoded: resp.Uncompressed}
+}
+
+// parseProbeContentRange parses an RFC 9110 §14.4 Content-Range value of the
+// form "bytes start-end/total" or "bytes start-end/*" strictly (unsigned ASCII
+// digits only, exact single space after "bytes", start <= end < total). An
+// unknown total reports bounded=true with atEnd=false, so the range cutoff is
+// never taken for the end of the representation.
+func parseProbeContentRange(value string) (httpMediaSampleRange, bool) {
+	first, last, total, hasTotal, ok := netx.ParseByteContentRange(value)
+	if !ok {
+		return httpMediaSampleRange{}, false
+	}
+	diff := last - first
+	var length int64
+	if diff >= math.MaxInt64 {
+		// The declared range overflowed; no sampled body can match it.
+		length = math.MaxInt64
+	} else {
+		length = int64(diff) + 1
+	}
+	r := httpMediaSampleRange{bounded: true, length: length}
+	if hasTotal && last < math.MaxUint64 && total == last+1 {
+		r.atEnd = true
+	}
+	return r, true
+}
+
 func checkHTTPMedia(body io.Reader, contentType string) error {
+	// A plain body reader reports representation EOF as byte EOF.
+	return checkHTTPMediaWithRange(body, contentType, httpMediaSampleRange{})
+}
+
+// checkHTTPMediaWithRange classifies a sampled HTTP body. sampleRange tells the
+// classifier whether the transport can end the body before the representation
+// does (a 206 range cutoff), so an unterminated directive at a range boundary is
+// never confirmed as an HLS playlist.
+//
+// Classification is incremental: each read feeds only its new bytes to the
+// streaming header scanners and advances the directive cursor forward, so a
+// 64 KiB header delivered in 1-byte reads costs O(n) work instead of rescanning
+// the accumulated prefix on every read.
+func checkHTTPMediaWithRange(body io.Reader, contentType string, sampleRange httpMediaSampleRange) error {
 	mediaType := netx.HTTPMediaType(contentType)
 	if netx.IsHTMLMediaType(mediaType) || mediaType == "audio/x-scpls" || mediaType == "application/pls+xml" {
 		return errUnsupportedContent
@@ -257,64 +389,222 @@ func checkHTTPMedia(body io.Reader, contentType string) error {
 		mediaTypeMatches = false
 	}
 
-	const bom = "\xef\xbb\xbf"
 	sample := httpProbeSamplePool.Get().(*[maxHTTPProbeBytes]byte)
 	defer httpProbeSamplePool.Put(sample)
-	playlist := false
-	var playlistLineStart, playlistScanned int
-	for size := 0; size < len(sample); {
-		n, readErr := body.Read(sample[size:])
-		size += n
-		data := sample[:size]
-		prefix := bytes.TrimLeftFunc(data[:min(size, 512)], unicode.IsSpace)
-		prefix = bytes.TrimLeftFunc(bytes.TrimPrefix(prefix, []byte(bom)), unicode.IsSpace)
-		if netx.LooksLikeHTML(data[:min(size, netx.HTTPHTMLSampleSize)]) || isJSONText(prefix) {
+
+	scan := httpMediaSampleScan{mediaTypeMatches: mediaTypeMatches}
+	size := 0
+	var readErr error
+	for {
+		windowFull := size == len(sample)
+		// A body EOF at a 206 range cutoff may leave representation bytes unread.
+		representationEOF := errors.Is(readErr, io.EOF) && sampleRange.representationEOF(size, body)
+		done, err, eofDependent := scan.observe(sample[:size], windowFull, readErr != nil, representationEOF, readErr)
+		if done {
+			return err
+		}
+		if readErr != nil {
 			return errUnsupportedContent
 		}
-		if readErr != nil && !errors.Is(readErr, io.EOF) {
-			return fmt.Errorf("reading HTTP media sample: %w", readErr)
-		}
-		last := readErr != nil || size == len(sample)
-		if !playlist && netx.HasExtendedM3UHeader(prefix, last) {
-			playlist = true
-			playlistLineStart = len(data[:min(size, 512)]) - len(prefix)
-			playlistScanned = playlistLineStart
-		}
-		if playlist {
-			// Inspect each directive once, including when it spans two reads.
-			for playlistScanned < size {
-				end := bytes.IndexAny(data[playlistScanned:], "\r\n")
-				if end < 0 {
-					playlistScanned = size
-					break
-				}
-				end += playlistScanned
-				if source.IsHLSDirective(string(data[playlistLineStart:end])) {
-					return nil
-				}
-				playlistLineStart, playlistScanned = end+1, end+1
+		if windowFull {
+			// Probe only if EOF could change the classification of the sample.
+			if !eofDependent || !sampleRange.mayEndAtSampleBoundary(size, body) {
+				return errUnsupportedContent
 			}
-			if last {
-				if source.IsHLSDirective(string(data[playlistLineStart:])) {
-					return nil
-				}
+			readErr = probeBodyEOF(body)
+			if readErr == nil {
 				return errUnsupportedContent
 			}
 			continue
 		}
-		// Wait for more bytes if the body could start with a split BOM, HTML/XML tag, or JSON.
-		uncertainPrefix := len(prefix) == 0 || prefix[0] == '<' || prefix[0] == '{' || prefix[0] == '[' ||
-			(len(prefix) < len(bom) && bytes.HasPrefix([]byte(bom), prefix)) ||
-			bytes.HasPrefix([]byte("#EXTM3U"), prefix)
-		if looksLikeMedia(data, last) ||
-			(mediaTypeMatches && len(prefix) > 0 && (!uncertainPrefix || last)) {
-			return nil
-		}
-		if readErr != nil {
-			break
+		n, err := body.Read(sample[size:])
+		size += n
+		readErr = err
+	}
+}
+
+// httpMediaSampleScan is the incremental classifier for one sampled HTTP body.
+// Each observe call consumes only the bytes that arrived since the previous
+// call: the HLS and IPTV scanners see each byte once and the directive cursor
+// only moves forward, so short reads cannot make classification quadratic.
+type httpMediaSampleScan struct {
+	mediaTypeMatches bool
+	hls              netx.HLSPrefixScanner
+	hlsState         netx.HLSPrefixState
+	iptv             netx.IPTVHeaderScanner
+	fedBytes         int
+	prefixStart      int
+	iptvFed          int
+	bomSeen          bool
+	htmlChecked      int
+	jsonSettled      bool
+	playlist         bool
+	playlistLine     int
+	playlistScanned  int
+}
+
+// observe feeds the newly received bytes to the streaming classifiers and
+// reports the definitive outcome, if any. eofDependent reports that an
+// undecided result could still change if the representation were confirmed to
+// end at this sample boundary.
+func (s *httpMediaSampleScan) observe(data []byte, windowFull, noMoreData, representationEOF bool, readErr error) (done bool, err error, eofDependent bool) {
+	// The prefix is the body after an optional BOM and leading Unicode
+	// whitespace. trimLeadingPlaylistPrefixFrom only walks bytes it has not
+	// skipped yet, so repeated calls stay linear.
+	prefix, partialRune := trimLeadingPlaylistPrefixFrom(data[s.prefixStart:], representationEOF, &s.bomSeen)
+	if newStart := len(data) - len(prefix); newStart != s.prefixStart {
+		s.prefixStart = newStart
+		s.iptvFed = newStart
+		s.htmlChecked = 0
+		s.jsonSettled = false
+	}
+	if s.iptvFed < s.prefixStart {
+		s.iptvFed = s.prefixStart
+	}
+	// The HLS scanner consumes raw body bytes (it performs its own prelude
+	// handling); the IPTV scanner consumes the normalized prefix, holding back
+	// while a leading multi-byte rune is split across reads.
+	if s.fedBytes < len(data) {
+		s.hlsState = s.hls.Feed(data[s.fedBytes:])
+		s.fedBytes = len(data)
+	}
+	if !partialRune && s.iptvFed < len(data) {
+		s.iptv.Feed(data[s.iptvFed:])
+		s.iptvFed = len(data)
+	}
+
+	// Mislabeled HTML is sniffed from the normalized prefix, so a long
+	// whitespace/BOM preamble cannot hide the document (finding 6). The checks
+	// are rate-limited to a constant number of bytes so a 64 KiB short-read
+	// stream stays linear.
+	if len(prefix) > s.htmlChecked || noMoreData || windowFull {
+		if len(prefix) <= 64 || len(prefix)-s.htmlChecked >= 512 || noMoreData || windowFull {
+			s.htmlChecked = len(prefix)
+			if netx.LooksLikeHTML(prefix[:min(len(prefix), netx.HTTPHTMLSampleSize)]) {
+				return true, errUnsupportedContent, false
+			}
 		}
 	}
-	return errUnsupportedContent
+	if !s.jsonSettled {
+		if isJSONText(prefix[:min(len(prefix), maxPlaylistHeaderSample)]) {
+			return true, errUnsupportedContent, false
+		}
+		if len(prefix) >= maxPlaylistHeaderSample || noMoreData || windowFull {
+			// The first 512 bytes are fixed; a later prefix cannot change the
+			// classification of that window.
+			s.jsonSettled = true
+		}
+	}
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		return true, fmt.Errorf("reading HTTP media sample: %w", readErr), false
+	}
+
+	// A terminated #EXTM3U signature line or a complete attribute-bearing
+	// header line proves this is a playlist. At the end of the sample window a
+	// header cut by the window is classified as if its line ended there.
+	if !s.playlist && (s.hlsState == netx.HLSPrefixPlaylist || s.iptv.Complete()) {
+		s.beginPlaylist()
+	}
+	if !s.playlist && (windowFull || noMoreData) {
+		if s.iptv.Cutoff(representationEOF) {
+			s.beginPlaylist()
+		}
+		if representationEOF && s.hls.Finish() == netx.HLSPrefixPlaylist {
+			s.beginPlaylist()
+		}
+	}
+
+	if s.playlist {
+		// Inspect each directive once, including when it spans two reads.
+		for s.playlistScanned < len(data) {
+			end := bytes.IndexAny(data[s.playlistScanned:], "\r\n")
+			if end < 0 {
+				s.playlistScanned = len(data)
+				break
+			}
+			end += s.playlistScanned
+			if source.IsHLSDirective(string(data[s.playlistLine:end])) {
+				return true, nil, false
+			}
+			s.playlistLine, s.playlistScanned = end+1, end+1
+		}
+		if representationEOF {
+			if source.IsHLSDirective(string(data[s.playlistLine:])) {
+				return true, nil, false
+			}
+			return true, errUnsupportedContent, false
+		}
+		if noMoreData {
+			// The transport stopped mid-representation (a 206 range
+			// boundary): an unterminated directive line is not proof of an
+			// HLS playlist, and no further bytes can arrive.
+			return true, errUnsupportedContent, false
+		}
+		// Only a complete unterminated directive line can be confirmed by
+		// discovering that the representation ends exactly at the boundary.
+		return false, nil, windowFull && source.IsHLSDirective(string(data[s.playlistLine:]))
+	}
+
+	// Wait for more bytes if the body could start with a split BOM, HTML/XML
+	// tag, JSON, or a leading multi-byte rune (BOM or Unicode whitespace) that
+	// the current read cut in half: decoding the fragment as U+FFFD would
+	// otherwise let the Content-Type fallback accept a channel list.
+	uncertainPrefix := len(prefix) == 0 || prefix[0] == '<' || prefix[0] == '{' || prefix[0] == '[' ||
+		s.hlsState == netx.HLSPrefixNeedMore ||
+		s.iptv.Pending() ||
+		(!noMoreData && partialRune)
+	last := noMoreData || windowFull
+	if looksLikeMedia(data, last) ||
+		(s.mediaTypeMatches && len(prefix) > 0 && (!uncertainPrefix || representationEOF)) {
+		return true, nil, false
+	}
+	// A pending playlist header never falls back to the MIME type at a
+	// mid-representation range cutoff: only a real representation end resolves
+	// an incomplete header (finding 6).
+	return false, nil, !representationEOF && s.mediaTypeMatches && len(prefix) > 0 && uncertainPrefix
+}
+
+// beginPlaylist switches the scan into directive mode, starting at the header
+// line of the normalized prefix. The header line itself never matches an HLS
+// directive, so starting there only saves a scan over leading whitespace.
+func (s *httpMediaSampleScan) beginPlaylist() {
+	if s.playlist {
+		return
+	}
+	s.playlist = true
+	s.playlistLine = s.prefixStart
+	s.playlistScanned = s.prefixStart
+}
+
+// trimLeadingPlaylistPrefixFrom advances past any leading Unicode whitespace
+// and at most one UTF-8 BOM (tracked via bomSeen across incremental reads),
+// matching how the same bytes are classified when they arrive whole. A
+// multi-byte rune cut by the read boundary is left in the prefix and reported
+// through partial, so callers hold the Content-Type fallback until its
+// remaining bytes arrive instead of treating the fragment as an ordinary
+// non-whitespace byte.
+func trimLeadingPlaylistPrefixFrom(data []byte, eof bool, bomSeen *bool) (prefix []byte, partial bool) {
+	i := 0
+	for i < len(data) {
+		if !utf8.FullRune(data[i:]) {
+			if eof {
+				break
+			}
+			return data[i:], true
+		}
+		r, size := utf8.DecodeRune(data[i:])
+		if r == 0xFEFF && !*bomSeen {
+			*bomSeen = true
+			i += size
+			continue
+		}
+		if unicode.IsSpace(r) {
+			i += size
+			continue
+		}
+		break
+	}
+	return data[i:], false
 }
 
 func isJSONText(prefix []byte) bool {

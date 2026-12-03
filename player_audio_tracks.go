@@ -273,6 +273,7 @@ func (a *app) selectPlayerAudioTrack(idx int) {
 		a.setPersistedChannelAudioTrack(a.player.channel.Key(), idx)
 	}
 	if surf := a.activeNativeSurface(); surf != nil {
+		a.playerExtra().audioTrackFromNative = true
 		snap := a.player.nativeSnap
 		if nativeSnapshotReady(snap) && idx >= 0 && idx < len(snap.AudioTracks) && snap.AudioTracks[idx].ID >= 0 {
 			// The selected flag can still describe the choice before the last click.
@@ -282,6 +283,7 @@ func (a *app) selectPlayerAudioTrack(idx int) {
 			a.restartASRAfterNativeAudioTrackChange()
 		}
 	} else {
+		a.playerExtra().audioTrackFromNative = false
 		a.restartPlayerPlayback()
 	}
 }
@@ -536,12 +538,23 @@ func validateRestoredRelayAudioOptions(ctx context.Context, opts *player.StreamO
 // The relay must target the saved ordinal again and treat it as a restored
 // preference so it is revalidated against the stream the relay opens, instead
 // of inheriting the fallback the old engine left active (Codex 6.2 Lane 5 #2).
+// Likewise, an explicit track chosen while a native engine was active came from
+// the native engine's track list rather than FFmpeg's input: when restarting onto
+// the relay, revalidate non-zero ordinals so a 1-track relay input falls back to
+// default audio instead of mapping `-map 0:a:<idx>?` into silence, and never let
+// an explicit track-0 choice force an unnecessary FFmpeg track override.
 func (a *app) relayAudioTargetOrdinal() (idx int, explicit, restored bool) {
 	idx, explicit, restored = a.player.audioTrackIdx, a.player.audioTrackExplicit, a.player.audioTrackRestored
 	if a.player.audioTrackDesiredSet {
 		if desired := a.player.audioTrackDesiredIdx; desired >= 0 && desired != idx {
 			return desired, false, true
 		}
+	}
+	if explicit && a.playerExtra().audioTrackFromNative {
+		if idx > 0 {
+			return idx, false, true
+		}
+		return 0, false, false
 	}
 	return idx, explicit, restored
 }

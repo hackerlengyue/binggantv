@@ -306,8 +306,16 @@ func (b *DynamicProxyBridge) handleClient(lifetime context.Context, client net.C
 		return
 	}
 
+	// Capture the nominations (and the fixed hop-by-hop names) before deleting the
+	// Connection header, then apply the trailer policy — the RFC 9110 §6.5.1
+	// allowlist plus hop-by-hop and Proxy-* nominations — to the request
+	// trailers, so neither their declaration nor their values cross the bridge.
+	requestDrop := proxyBridgeTrailerDropSet(req.Header)
 	stripProxyHeaders(req.Header)
 	proxyBridgeRemoveHopByHop(req.Header)
+	if req.Trailer != nil {
+		proxyBridgeStripTrailerFields(req.Trailer, requestDrop)
+	}
 	// Request.Write would otherwise add "Go-http-client/1.1" for a client that sent none,
 	// which upstream servers must not see from a transparent bridge. A blank value keeps the
 	// header absent.
@@ -331,7 +339,12 @@ func (b *DynamicProxyBridge) handleClient(lifetime context.Context, client net.C
 		}
 	}
 	if req.Body != nil && req.Body != http.NoBody {
-		req.Body = &proxyBridgeIdleBody{ReadCloser: req.Body, conn: client, timeout: b.requestBodyIdle}
+		body := &proxyBridgeIdleBody{ReadCloser: req.Body, conn: client, timeout: b.requestBodyIdle}
+		if req.Trailer != nil {
+			req.Body = &proxyBridgeTrailerStripper{ReadCloser: body, trailer: req.Trailer, drop: requestDrop}
+		} else {
+			req.Body = body
+		}
 		_ = client.SetReadDeadline(time.Now().Add(b.requestBodyIdle))
 	}
 	requestWriter := &proxyBridgeDeadlineWriter{Conn: upstream, timeout: b.upstreamTimeout}
@@ -396,10 +409,24 @@ func (b *DynamicProxyBridge) handleClient(lifetime context.Context, client net.C
 		writeProxyBadGateway(client)
 		return
 	}
+	// The upstream may nominate hop-by-hop fields in its response trailers too.
+	// Capture the trailer drop set before the Connection header is deleted; it
+	// rejects Proxy-* names and every Connection nomination, while the §6.5.1
+	// allowlist in proxyBridgeStripTrailerFields keeps response controls such as
+	// Retry-After and Vary out of the forwarded trailers.
+	responseDrop := proxyBridgeTrailerDropSet(resp.Header)
 	resp.Close = true
 	proxyBridgeRemoveHopByHop(resp.Header, "Proxy-Authenticate")
+	if resp.Trailer != nil {
+		proxyBridgeStripTrailerFields(resp.Trailer, responseDrop)
+	}
 	if resp.Body != nil && resp.Body != http.NoBody {
-		resp.Body = &proxyBridgeIdleBody{ReadCloser: resp.Body, conn: upstream, timeout: b.responseBodyIdle}
+		body := &proxyBridgeIdleBody{ReadCloser: resp.Body, conn: upstream, timeout: b.responseBodyIdle}
+		if resp.Trailer != nil {
+			resp.Body = &proxyBridgeTrailerStripper{ReadCloser: body, trailer: resp.Trailer, drop: responseDrop}
+		} else {
+			resp.Body = body
+		}
 		_ = upstream.SetReadDeadline(time.Now().Add(b.responseBodyIdle))
 	}
 	_ = resp.Write(respWriter)
@@ -541,20 +568,97 @@ func readProxyResponse(reader *bufio.Reader, req *http.Request, interimWriter io
 	}
 }
 
+// proxyBridgeTrailerAllowlist lists the fields a bridge forwards in HTTP
+// trailers (RFC 9110 §6.5.1). Trailer forwarding is an allowlist rather than a
+// denylist: response controls such as Retry-After and Vary, routing, caching,
+// authentication, proxy and framing fields can never cross the bridge, even
+// when a future RFC extends the set of forbidden fields.
+var proxyBridgeTrailerAllowlist = map[string]struct{}{
+	"server-timing":           {},
+	"grpc-status":             {},
+	"grpc-message":            {},
+	"grpc-status-details-bin": {},
+	"digest":                  {},
+	"repr-digest":             {},
+	"content-digest":          {},
+	"signature":               {},
+	"signature-input":         {},
+}
+
+// proxyBridgeAllowsTrailerField reports whether one trailer field may cross the
+// bridge: only explicitly allowlisted end-to-end trailer fields are permitted.
+func proxyBridgeAllowsTrailerField(name string) bool {
+	_, ok := proxyBridgeTrailerAllowlist[strings.ToLower(strings.TrimSpace(name))]
+	return ok
+}
+
 // proxyBridgeHopByHopHeaders exist for a single connection and must never cross a proxy.
 var proxyBridgeHopByHopHeaders = map[string]struct{}{
 	"connection": {}, "proxy-connection": {}, "keep-alive": {}, "te": {},
 	"trailer": {}, "transfer-encoding": {}, "upgrade": {},
 }
 
-// proxyBridgeRemoveHopByHop deletes the fixed hop-by-hop headers, every header the Connection
-// header nominates, and any extra names the caller supplies. It matches keys case-insensitively
-// so non-canonical header maps are cleaned completely as well.
-func proxyBridgeRemoveHopByHop(headers http.Header, extra ...string) {
-	if headers == nil {
-		return
+// proxyBridgeForbiddenTrailerFields lists the RFC 9110 fields a trailer must
+// never carry: message framing (Transfer-Encoding, Content-Length), routing
+// (Host), authentication (Authorization, Proxy-Authorization, *-Authenticate),
+// request conditionals, response control data, and payload processing
+// (Content-Encoding, Content-Type, Content-Range, Trailer, ...). A peer that
+// smuggles one into a trailer could change how a message is interpreted after
+// its head was already forwarded. The map feeds both the trailer drop set and
+// the head policy even though the §6.5.1 allowlist in
+// proxyBridgeAllowsTrailerField is what actually decides forwarding.
+var proxyBridgeForbiddenTrailerFields = map[string]struct{}{
+	"transfer-encoding":   {},
+	"content-length":      {},
+	"host":                {},
+	"trailer":             {},
+	"te":                  {},
+	"connection":          {},
+	"keep-alive":          {},
+	"upgrade":             {},
+	"proxy-connection":    {},
+	"authorization":       {},
+	"proxy-authorization": {},
+	"www-authenticate":    {},
+	"proxy-authenticate":  {},
+	"cache-control":       {},
+	"max-forwards":        {},
+	"content-encoding":    {},
+	"content-type":        {},
+	"content-range":       {},
+	"range":               {},
+	"expect":              {},
+	"if-match":            {},
+	"if-none-match":       {},
+	"if-modified-since":   {},
+	"if-unmodified-since": {},
+	"if-range":            {},
+}
+
+// proxyBridgeTrailerDropSet builds the nominated-name drop set applied to one
+// message's Trailer declaration and to the trailer values parsed after the
+// body: the hop-by-hop policy (including Connection nominations) plus every RFC
+// 9110 forbidden trailer field. proxyBridgeStripTrailerFields additionally
+// enforces the §6.5.1 allowlist, so a field is forwarded only when the
+// allowlist admits it and no Connection nomination removed it.
+func proxyBridgeTrailerDropSet(headers http.Header) map[string]struct{} {
+	drop := proxyBridgeHopByHopDropSet(headers)
+	for name := range proxyBridgeForbiddenTrailerFields {
+		drop[name] = struct{}{}
 	}
-	drop := make(map[string]struct{})
+	return drop
+}
+
+// proxyBridgeHopByHopDropSet returns every lowercase field name that must not
+// cross the bridge: the fixed hop-by-hop headers, the names nominated by the
+// Connection header, and any extra names the caller supplies. It is computed
+// before the Connection header itself is deleted, so callers can apply the same
+// policy to a parsed Trailer map.
+func proxyBridgeHopByHopDropSet(headers http.Header, extra ...string) map[string]struct{} {
+	drop := make(map[string]struct{}, len(proxyBridgeHopByHopHeaders)+len(extra)+4)
+	for name := range proxyBridgeHopByHopHeaders {
+		drop[name] = struct{}{}
+	}
 	for _, name := range extra {
 		if n := strings.ToLower(strings.TrimSpace(name)); n != "" {
 			drop[n] = struct{}{}
@@ -572,14 +676,56 @@ func proxyBridgeRemoveHopByHop(headers http.Header, extra ...string) {
 			}
 		}
 	}
+	return drop
+}
+
+// proxyBridgeRemoveHopByHop deletes the fixed hop-by-hop headers, every header the Connection
+// header nominates, and any extra names the caller supplies. It matches keys case-insensitively
+// so non-canonical header maps are cleaned completely as well.
+func proxyBridgeRemoveHopByHop(headers http.Header, extra ...string) {
+	if headers == nil {
+		return
+	}
+	drop := proxyBridgeHopByHopDropSet(headers, extra...)
 	for k := range headers {
-		name := strings.ToLower(k)
-		if _, ok := proxyBridgeHopByHopHeaders[name]; ok {
-			delete(headers, k)
-		} else if _, ok := drop[name]; ok {
+		if _, ok := drop[strings.ToLower(k)]; ok {
 			delete(headers, k)
 		}
 	}
+}
+
+// proxyBridgeStripTrailerFields removes every trailer field that may not cross
+// the bridge, so neither the "Trailer:" declaration built from its keys nor the
+// values written after the body can carry a response control (Retry-After,
+// Vary), a hop-by-hop field, an RFC 9110 forbidden trailer field, or any Proxy-*
+// header. The RFC 9110 §6.5.1 allowlist is authoritative; drop names every
+// Connection nomination as well, so a nominated field is removed even if it
+// ever appears in the allowlist.
+func proxyBridgeStripTrailerFields(trailer http.Header, drop map[string]struct{}) {
+	for k := range trailer {
+		name := strings.ToLower(strings.TrimSpace(k))
+		if _, nominated := drop[name]; nominated || !proxyBridgeAllowsTrailerField(name) {
+			delete(trailer, k)
+		}
+	}
+}
+
+// proxyBridgeTrailerStripper re-applies the trailer policy while a body
+// streams. net/http merges trailer fields received after the head into the same
+// Trailer map the transfer writer reads after the body, so a field removed
+// before the head was written would otherwise reappear in the trailing block.
+type proxyBridgeTrailerStripper struct {
+	io.ReadCloser
+	trailer http.Header
+	drop    map[string]struct{}
+}
+
+func (b *proxyBridgeTrailerStripper) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if errors.Is(err, io.EOF) {
+		proxyBridgeStripTrailerFields(b.trailer, b.drop)
+	}
+	return n, err
 }
 
 // proxyBridgeHasToken reports whether a comma-separated header field carries the token.

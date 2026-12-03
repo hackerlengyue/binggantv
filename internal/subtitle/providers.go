@@ -1571,7 +1571,15 @@ func parseRetryAfter(value string, now time.Time) time.Duration {
 		return 0
 	}
 	var delay time.Duration
-	if seconds, err := strconv.ParseInt(value, 10, 64); err == nil {
+	if isDecimalDigits(value) {
+		seconds, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			// RFC 9110 §10.2.3 defines delay-seconds as 1*DIGIT. An all-digit
+			// value that overflows int64 is still a valid (very large) delay,
+			// so saturate it instead of falling through to zero and skipping
+			// the provider breaker.
+			return maxRetryAfter
+		}
 		if seconds <= 0 {
 			return 0
 		}
@@ -1583,6 +1591,18 @@ func parseRetryAfter(value string, now time.Time) time.Duration {
 		delay = at.Sub(now)
 	}
 	return min(max(delay, 0), maxRetryAfter)
+}
+
+func isDecimalDigits(value string) bool {
+	if value == "" {
+		return false
+	}
+	for i := 0; i < len(value); i++ {
+		if value[i] < '0' || value[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func providerHTTP(ctx context.Context, method, endpoint string, headers http.Header, body []byte) ([]byte, error) {

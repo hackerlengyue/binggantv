@@ -16,10 +16,13 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"golang.org/x/net/ipv4"
 
 	"binggantv/internal/netx"
 	"binggantv/internal/source"
@@ -52,6 +55,69 @@ const (
 	maxDiscoveredDevices    = 128
 )
 
+// PeerLink is the verified network path to a discovered renderer: the address
+// of the host that announced it and, on an RFC 3927 Auto-IP link, the local
+// interface that received the announcement. Every SOAP control request built
+// for the device is dialed to Addr instead of re-resolving the advertised
+// hostname, so a DNS change after discovery (or a redirect) cannot move
+// control at another host.
+type PeerLink struct {
+	// Addr is the address of the host that sent the announcement.
+	Addr netip.Addr
+	// Interface names the local interface that received the announcement. It
+	// is retained for Auto-IP peers and private IPv4 peers whenever ingress
+	// metadata identifies the announcing link.
+	Interface string
+	// InterfaceIndex is the OS interface index that received the announcement.
+	InterfaceIndex int
+	// LocalAddr is the local IPv4 address on Interface that shares the peer's
+	// subnet, used to bind the source of a pinned dial. It stays unset when the
+	// interface carries no address on that subnet, so the kernel selects the
+	// source while the egress interface remains pinned.
+	LocalAddr netip.Addr
+	// AutoIP reports that the peer was reached through a local Auto-IP
+	// interface, which grants the narrow RFC 3927 exemption.
+	AutoIP bool
+}
+
+// IsValid reports whether the link carries a peer address.
+func (p PeerLink) IsValid() bool { return p.Addr.IsValid() }
+
+// AutoIPScoped reports whether the AUTO-IP exemption may be granted at all.
+// The exemption requires the verified scope recorded when the announcement
+// arrived: the ingress interface and its local Auto-IP address, which pin the
+// connection to that DHCP-less link. A link-local address on its own proves
+// nothing about which interface a dial would leave through, so it is never
+// enough.
+func (p PeerLink) AutoIPScoped() bool {
+	return p.AutoIP && (p.Interface != "" || p.InterfaceIndex > 0) && p.LocalAddr.IsValid() && isAutoIPAddr(p.LocalAddr)
+}
+
+// peerIP returns the announced peer as a 4-byte net.IP, or nil.
+func (p PeerLink) peerIP() net.IP {
+	if !p.Addr.IsValid() {
+		return nil
+	}
+	return net.IP(p.Addr.Unmap().AsSlice())
+}
+
+// dialHost formats the pinned address for net.Dial, keeping the ingress zone
+// of a link-local IPv6 peer.
+func (p PeerLink) dialHost() string {
+	addr := p.Addr.Unmap()
+	if addr.Is6() && addr.IsLinkLocalUnicast() && p.Interface != "" {
+		addr = addr.WithZone(p.Interface)
+	}
+	return addr.String()
+}
+
+// dedupKey identifies one verified network path, including the ingress
+// interface binding, so two peers on different attached LANs with overlapping
+// addresses never collapse into one candidate or share a pooled transport.
+func (p PeerLink) dedupKey() string {
+	return p.Addr.String() + "|" + strconv.Itoa(p.InterfaceIndex) + "|" + p.Interface + "|" + p.LocalAddr.String() + "|" + strconv.FormatBool(p.AutoIP)
+}
+
 type Device struct {
 	ID                  string
 	FriendlyName        string
@@ -71,7 +137,11 @@ type Device struct {
 	// to the UPnP 1.0 service types.
 	AVTransportServiceType      string
 	RenderingControlServiceType string
-	LastSeen                    time.Time
+	// Peer pins control and media requests to the host that announced this
+	// renderer. Discovery fills it for every device; a hand-built Device leaves
+	// it zero and keeps the plain URL-based behavior.
+	Peer     PeerLink
+	LastSeen time.Time
 }
 
 // AVTransportService returns the AVTransport service type SOAP calls to this
@@ -91,6 +161,13 @@ func (d Device) RenderingControlService() string {
 // OpenHome Playlist service because it advertises no AVTransport control URL.
 func (d Device) usesOpenHomePlaylist() bool {
 	return d.AVTransportURL == "" && d.OpenHomePlaylistControlURL != ""
+}
+
+// withPeerPin returns ctx carrying the device's verified discovery peer, so
+// every SOAP control request (and every redirect it follows) is dialed to that
+// peer instead of resolving the advertised hostname again.
+func (d Device) withPeerPin(ctx context.Context) context.Context {
+	return withPeerLink(ctx, d.Peer)
 }
 
 func BuildMSearchPacket(st string, mx int, userAgent string) []byte {
@@ -536,8 +613,12 @@ func parseDeviceDescriptions(location string, xmlBody []byte, allowed func(*url.
 		base = override
 		// Real smart TVs and boxes often publish a URLBase whose non-empty path
 		// lacks the trailing slash UPnP conventions require. Their relative
-		// control URLs still live inside that path.
-		baseIsPrefix = override.Path != "" && !strings.HasSuffix(override.Path, "/")
+		// control URLs still live inside that path. The check must look at the
+		// escaped path: a terminal %2F decodes to "/" in Path, but it is part of
+		// the last segment, not a separator, and treating it as one drops that
+		// segment from every relative control URL.
+		escaped := override.EscapedPath()
+		baseIsPrefix = escaped != "" && !strings.HasSuffix(escaped, "/")
 	}
 	devices := root.Device.appendRenderers(nil, base, baseIsPrefix, allowed)
 	if len(devices) == 0 {
@@ -559,6 +640,18 @@ func (d deviceDescription) appendRenderers(devices []Device, base *url.URL, base
 		ModelName:    strings.TrimSpace(d.ModelName),
 	}
 	for _, service := range d.Services {
+		// Filter by service type before touching the control URL. A description
+		// can list unrelated services (ContentDirectory, ScheduledRecording,
+		// vendor extensions) whose URLs are unresolvable or slow; resolving or
+		// verifying them would let a renderer stall discovery for services the
+		// receiver never uses.
+		serviceType := strings.TrimSpace(service.Type)
+		switch serviceType {
+		case avTransportType, avTransport2Type, renderingControlType,
+			renderingControl2Type, OpenHomePlaylistServiceType:
+		default:
+			continue
+		}
 		endpoint := strings.TrimSpace(service.ControlURL)
 		if endpoint == "" {
 			continue
@@ -570,7 +663,7 @@ func (d deviceDescription) appendRenderers(devices []Device, base *url.URL, base
 		// Devices ship both the UPnP 1.0 (AVTransport:1) and MediaServer:4-era
 		// (AVTransport:2) service versions; remember the advertised type so
 		// later SOAP calls use the matching SOAPAction and namespace.
-		switch serviceType := strings.TrimSpace(service.Type); serviceType {
+		switch serviceType {
 		case avTransportType, avTransport2Type:
 			device.AVTransportURL = resolved.String()
 			device.AVTransportServiceType = serviceType
@@ -602,6 +695,12 @@ func resolveControlURL(base *url.URL, endpoint string, baseIsPrefix bool) (*url.
 	if baseIsPrefix && isRelativePathReference(endpoint) {
 		prefixed := *base
 		prefixed.Path += "/"
+		// Path and RawPath must stay in sync: appending only to Path leaves a
+		// stale RawPath that no longer encodes Path, so EscapedPath silently
+		// falls back to Path and turns an encoded %2F into a path separator.
+		if prefixed.RawPath != "" {
+			prefixed.RawPath += "/"
+		}
 		return prefixed.Parse(endpoint)
 	}
 	return base.Parse(endpoint)
@@ -654,23 +753,34 @@ var listenAnnouncementSocket func() (*net.UDPConn, error)
 // listenAnnouncementSocketForInterface joins the SSDP group on one interface, so
 // a host whose renderers announce on a secondary NIC still hears them. A nil
 // device asks the kernel to pick the interface, which is the only option when
-// no LAN interface is known.
+// no LAN interface is known. Ingress metadata is enabled before the join so
+// every queued NOTIFY carries its kernel-reported interface.
 var listenAnnouncementSocketForInterface = func(iface *net.Interface) (*net.UDPConn, error) {
 	group, err := net.ResolveUDPAddr("udp4", ssdpGroup)
 	if err != nil {
 		return nil, err
 	}
-	return net.ListenMulticastUDP("udp4", iface, group)
+	return listenAnnouncementMulticastSocket(iface, group)
 }
 
-// listenAnnouncementSockets opens every announcement listener one scan uses.
+// ssdpAnnouncementListener is one multicast NOTIFY socket plus the LAN
+// interface its group membership was joined on. known is false for a test hook
+// or the kernel-chosen fallback, where the scan-wide Auto-IP policy applies
+// because the ingress interface is not observable.
+type ssdpAnnouncementListener struct {
+	conn  *net.UDPConn
+	iface ssdpInterface
+	known bool
+}
+
+// listenAnnouncementListeners opens every announcement listener one scan uses.
 // When a test replaces listenAnnouncementSocket it owns the whole set and gets
 // exactly the one socket it returned. Otherwise the production default joins the
 // group on each discovered interface and falls back to the kernel-chosen
 // interface only when no listener could be opened, mirroring listenSSDP.
-func listenAnnouncementSockets(interfaces []ssdpInterface) []*net.UDPConn {
-	var conns []*net.UDPConn
-	add := func(conn *net.UDPConn, err error) {
+func listenAnnouncementListeners(interfaces []ssdpInterface) []ssdpAnnouncementListener {
+	var listeners []ssdpAnnouncementListener
+	add := func(conn *net.UDPConn, err error, iface ssdpInterface, known bool) {
 		if conn == nil {
 			return
 		}
@@ -678,19 +788,98 @@ func listenAnnouncementSockets(interfaces []ssdpInterface) []*net.UDPConn {
 			_ = conn.Close()
 			return
 		}
-		conns = append(conns, conn)
+		listeners = append(listeners, ssdpAnnouncementListener{conn: conn, iface: iface, known: known})
 	}
 	if announcements := listenAnnouncementSocket; announcements != nil {
-		add(announcements())
-		return conns
+		conn, err := announcements()
+		add(conn, err, ssdpInterface{}, false)
+		return listeners
 	}
 	for _, iface := range interfaces {
-		add(listenAnnouncementSocketForInterface(&iface.device))
+		conn, err := listenAnnouncementSocketForInterface(&iface.device)
+		add(conn, err, iface, true)
 	}
-	if len(conns) == 0 {
-		add(listenAnnouncementSocketForInterface(nil))
+	if len(listeners) == 0 {
+		conn, err := listenAnnouncementSocketForInterface(nil)
+		add(conn, err, ssdpInterface{}, false)
+	}
+	return listeners
+}
+
+// listenAnnouncementSockets is the socket-only view of the announcement
+// listeners, kept for callers that only need the opened sockets.
+func listenAnnouncementSockets(interfaces []ssdpInterface) []*net.UDPConn {
+	listeners := listenAnnouncementListeners(interfaces)
+	conns := make([]*net.UDPConn, 0, len(listeners))
+	for _, listener := range listeners {
+		conns = append(conns, listener.conn)
 	}
 	return conns
+}
+
+// ssdpDatagramReader receives SSDP datagrams together with the kernel's
+// per-packet ingress interface metadata. ipv4.PacketConn fills ControlMessage
+// with ControlMessage.IfIndex when FlagInterface was requested; the plain UDP
+// fallback reports no metadata, which withholds the Auto-IP exemption instead
+// of guessing the interface from the source address.
+type ssdpDatagramReader interface {
+	ReadFrom(p []byte) (n int, cm *ipv4.ControlMessage, src net.Addr, err error)
+	SetReadDeadline(t time.Time) error
+	Close() error
+}
+
+// udpDatagramReader is the no-metadata fallback for kernels or platforms that
+// reject IP_PKTINFO.
+type udpDatagramReader struct{ conn *net.UDPConn }
+
+func (r udpDatagramReader) ReadFrom(p []byte) (int, *ipv4.ControlMessage, net.Addr, error) {
+	n, src, err := r.conn.ReadFromUDP(p)
+	if src == nil {
+		return n, nil, nil, err
+	}
+	return n, nil, src, err
+}
+
+func (r udpDatagramReader) SetReadDeadline(t time.Time) error { return r.conn.SetReadDeadline(t) }
+func (r udpDatagramReader) Close() error                      { return r.conn.Close() }
+
+// newSSDPDatagramReader is the seam tests replace to deliver synthetic ingress
+// interface metadata. Production asks the kernel for the packet interface
+// (IP_PKTINFO / IP_RECVIF via x/net/ipv4 on Unix, or Winsock IP_PKTINFO +
+// WSARecvMsg on Windows); a kernel that refuses the option keeps the plain UDP
+// reader, and the Auto-IP exemption then stays unavailable on that socket.
+var newSSDPDatagramReader = func(conn *net.UDPConn) ssdpDatagramReader {
+	if conn == nil {
+		return nil
+	}
+	if reader, err := openPlatformIngressReader(conn); err == nil {
+		return reader
+	}
+	return udpDatagramReader{conn: conn}
+}
+
+// discoveryScopeForIngress narrows a socket's packet-source policy to the
+// interface that actually received this packet. Per-packet kernel ingress
+// metadata is required unless fallback carries an OS-enforced receive scope;
+// multicast group membership alone never establishes ingress on a multihomed
+// host and never grants Auto-IP scope when ancillary data is missing.
+func discoveryScopeForIngress(cm *ipv4.ControlMessage, fallback discoveryScope,
+	interfaces []ssdpInterface) discoveryScope {
+	if cm == nil || cm.IfIndex <= 0 {
+		if fallback.osEnforcedScope {
+			return fallback
+		}
+		return discoveryScope{}
+	}
+	for _, iface := range interfaces {
+		if iface.device.Index == cm.IfIndex {
+			return discoveryScope{
+				known: true,
+				iface: iface,
+			}
+		}
+	}
+	return discoveryScope{known: true, iface: ssdpInterface{device: net.Interface{Index: cm.IfIndex}}}
 }
 
 // discoverAt performs an SSDP scan without the multicast announcement
@@ -734,6 +923,11 @@ func discoverScan(ctx context.Context, client *http.Client, timeout time.Duratio
 	allowLoopback := target.IP.IsLoopback() || slices.ContainsFunc(interfaces, func(iface ssdpInterface) bool {
 		return net.IP(iface.ip[:]).IsLoopback()
 	})
+	// A scan that selected an Auto-IP interface may hear renderers on the same
+	// DHCP-less link. The exemption is granted per packet from the ingress
+	// interface metadata below; the search socket never applies a scan-wide
+	// Auto-IP policy, because that would accept a link-local source arriving on
+	// an unrelated interface of a multihomed host.
 	if client == nil {
 		client = remoteLANClient
 		if allowLoopback {
@@ -741,9 +935,41 @@ func discoverScan(ctx context.Context, client *http.Client, timeout time.Duratio
 		}
 	}
 	searchDeadline := time.Now().Add(searchWindow)
+	searchCtx, stopSearch := context.WithDeadline(scan, searchDeadline)
+	defer stopSearch()
 	_ = conn.SetDeadline(searchDeadline)
+
+	// A multicast scan probes from dedicated sockets bound directly to each
+	// source address. On macOS and FreeBSD, IP_MULTICAST_IF alone selects the
+	// outgoing NIC but the kernel still uses the NIC's primary address as the
+	// packet source, so a renderer on the Auto-IP link never sees the probe.
+	// Binding the source address fixes the source and gives every probe its own
+	// unicast reply path. A unicast target (loopback tests) keeps the wildcard
+	// socket.
+	var probes []msearchProbeSocket
+	if target.IP.IsMulticast() {
+		probes = openMSearchProbeSockets(interfaces)
+		defer closeMSearchProbeSockets(probes)
+		for _, probe := range probes {
+			_ = probe.conn.SetDeadline(searchDeadline)
+		}
+	}
+	// Enable per-packet ingress metadata (IP_PKTINFO / IP_RECVIF) BEFORE
+	// transmitting M-SEARCH so replies that queue immediately on fast renderers
+	// still carry kernel ingress interface metadata (notably on Darwin).
+	searchReader := newSSDPDatagramReader(conn)
+	probeReaders := make([]ssdpDatagramReader, len(probes))
+	for i, probe := range probes {
+		probeReaders[i] = newSSDPDatagramReader(probe.conn)
+	}
 	mx := min(5, max(1, int(searchWindow/time.Second)))
-	sent, sendErr := sendMSearch(conn, target, mx, interfaces)
+	var sent int
+	var sendErr error
+	if len(probes) > 0 {
+		sent, sendErr = sendMSearchOnProbeSockets(probes, target, mx)
+	} else {
+		sent, sendErr = sendMSearch(conn, target, mx, interfaces)
+	}
 	if sent == 0 && sendErr != nil {
 		// Every M-SEARCH packet failed while the scan was still live: report
 		// the network error instead of masquerading as an empty successful scan.
@@ -761,7 +987,7 @@ func discoverScan(ctx context.Context, client *http.Client, timeout time.Duratio
 				if scan.Err() != nil {
 					return
 				}
-				foundDevices, err := fetchDiscoveredDescriptions(scan, client, candidate.location, candidate.peer, allowLoopback)
+				foundDevices, err := fetchDiscoveredDescriptionsForLink(scan, client, candidate.location, candidate.link, allowLoopback)
 				if err == nil {
 					resultsMu.Lock()
 					mergeDiscoveredDevices(byID, foundDevices)
@@ -777,45 +1003,31 @@ func discoverScan(ctx context.Context, client *http.Client, timeout time.Duratio
 	// per LAN interface: an announcement sent on a secondary NIC never arrives
 	// on the socket joined through the default route.
 	var producers sync.WaitGroup
-	var stopSearch context.CancelFunc
-	if watchAnnouncements {
-		var searchCtx context.Context
-		searchCtx, stopSearch = context.WithDeadline(scan, searchDeadline)
-		defer stopSearch()
-		if searchCtx.Err() == nil {
-			for _, announcements := range listenAnnouncementSockets(interfaces) {
-				producers.Go(func() { readSSDPAnnouncements(searchCtx, announcements, sink, allowLoopback) })
-			}
+	if watchAnnouncements && searchCtx.Err() == nil {
+		for _, listener := range listenAnnouncementListeners(interfaces) {
+			// Multicast group membership alone cannot prove ingress on a
+			// multihomed host (e.g. Linux IP_MULTICAST_ALL), so announcement
+			// sockets never grant Auto-IP scope from fallback membership:
+			// per-packet ingress metadata (IP_PKTINFO / IP_RECVIF) decides.
+			reader := newSSDPDatagramReader(listener.conn)
+			producers.Go(func() {
+				readSSDPAnnouncements(searchCtx, reader,
+					discoveryScope{}, sink, allowLoopback, interfaces)
+			})
 		}
 	}
 
-	packet := make([]byte, 65535)
-	for {
-		n, from, err := conn.ReadFromUDP(packet)
-		if err != nil {
-			break
-		}
-		location := ssdpLocation(packet[:n])
-		if location == "" {
-			// Some renderers send an ssdp:alive on the search socket.
-			announcement, ok := ParseSSDPNotify(packet[:n])
-			if !ok || announcement.Kind != SSDPAlive {
-				continue
-			}
-			location = announcement.Location
-		}
-		// Validate both packet types before the sink deduplicates by LOCATION.
-		if from == nil || !dlnaHostAllowed(from.IP.String(), allowLoopback) || !isLANPeerLocation(location, from.IP) {
-			continue
-		}
-		peer := append(net.IP(nil), from.IP...)
-		if !sink.offer(discoveryCandidate{location: location, peer: peer}) {
-			break
-		}
+	// Read replies from the wildcard socket and every source-bound probe
+	// socket: a renderer answers the exact source address that sent the probe,
+	// so the reply arrives only on that probe's socket.
+	var searchReaders sync.WaitGroup
+	for _, reader := range append([]ssdpDatagramReader{searchReader}, probeReaders...) {
+		searchReaders.Go(func() {
+			readSearchResponses(searchCtx, reader, sink, allowLoopback, interfaces)
+		})
 	}
-	if stopSearch != nil {
-		stopSearch()
-	}
+	searchReaders.Wait()
+	stopSearch()
 	producers.Wait()
 	close(locations)
 	workers.Wait()
@@ -831,29 +1043,97 @@ func discoverScan(ctx context.Context, client *http.Client, timeout time.Duratio
 	return devices, ctx.Err()
 }
 
-// mergeDiscoveredDevices admits new IDs up to the scan budget while still
-// letting an earlier location replace a duplicate that was already accepted.
+// mergeDiscoveredDevices admits new IDs up to the scan budget and collapses
+// verified duplicates for one UDN to a deterministic entry keyed by location.
+// When duplicate results match on UDN, location, and peer IP, a result with a
+// verified ingress interface scope always wins over an unscoped one so later
+// SOAP control calls keep the interface pin regardless of worker completion
+// order.
 func mergeDiscoveredDevices(byID map[string]Device, devices []Device) {
 	for _, device := range devices {
 		existing, found := byID[device.ID]
-		if (found && device.Location < existing.Location) || (!found && len(byID) < maxDiscoveredDevices) {
+		if found {
+			if device.Location < existing.Location {
+				byID[device.ID] = device
+			} else if device.Location == existing.Location && peerLinkMoreScoped(device.Peer, existing.Peer) {
+				byID[device.ID] = device
+			}
+			continue
+		}
+		if len(byID) < maxDiscoveredDevices {
 			byID[device.ID] = device
 		}
 	}
+}
+
+func samePeerIP(a, b PeerLink) bool {
+	if !a.Addr.IsValid() || !b.Addr.IsValid() {
+		return false
+	}
+	return a.Addr.Unmap().WithZone("") == b.Addr.Unmap().WithZone("")
+}
+
+func compareBool(a, b bool) int {
+	switch {
+	case a == b:
+		return 0
+	case a:
+		return 1
+	default:
+		return -1
+	}
+}
+
+// peerLinkMoreScoped reports whether candidate carries a stronger verified
+// ingress interface pin than existing for the same peer IP.
+func peerLinkMoreScoped(candidate, existing PeerLink) bool {
+	if !samePeerIP(candidate, existing) {
+		return false
+	}
+	if cmp := compareBool(candidate.AutoIPScoped(), existing.AutoIPScoped()); cmp != 0 {
+		return cmp > 0
+	}
+	if cmp := compareBool(candidate.AutoIP, existing.AutoIP); cmp != 0 {
+		return cmp > 0
+	}
+	candScoped := candidate.InterfaceIndex > 0 || candidate.Interface != ""
+	existScoped := existing.InterfaceIndex > 0 || existing.Interface != ""
+	if cmp := compareBool(candScoped, existScoped); cmp != 0 {
+		return cmp > 0
+	}
+	if cmp := compareBool(candidate.InterfaceIndex > 0, existing.InterfaceIndex > 0); cmp != 0 {
+		return cmp > 0
+	}
+	if cmp := compareBool(candidate.Interface != "", existing.Interface != ""); cmp != 0 {
+		return cmp > 0
+	}
+	if cmp := compareBool(candidate.LocalAddr.IsValid(), existing.LocalAddr.IsValid()); cmp != 0 {
+		return cmp > 0
+	}
+	return candidate.dedupKey() < existing.dedupKey()
 }
 
 // maxDiscoveryLocations bounds how many distinct description URLs one scan
 // fetches, from M-SEARCH responses and multicast announcements together.
 const maxDiscoveryLocations = 256
 
-// discoveryCandidate is one description URL found during a scan. peer is the
-// LAN host the packet came from: the sender of an unsolicited NOTIFY, or the
-// host that answered the multicast M-SEARCH. Every candidate carries it, so the
-// description fetch and its control URLs stay pinned to a host that actually
-// announced itself on this LAN.
+// discoveryCandidate is one description URL found during a scan. link is the
+// verified network path the packet arrived on: the LAN host that sent it, plus
+// the ingress interface scope for an Auto-IP peer. Every candidate carries it,
+// so the description fetch and its control URLs stay pinned to a host that
+// actually announced itself on this LAN, and two peers that advertise the same
+// LOCATION are fetched and verified independently.
 type discoveryCandidate struct {
 	location string
-	peer     net.IP
+	link     PeerLink
+}
+
+// dedupKey scopes a pending candidate to (location URL, peer address, ingress
+// interface). An unverified sender that advertises a hostname LOCATION must not
+// suppress the real renderer's identical announcement: the two candidates are
+// verified separately and only the proven one survives.
+func (c discoveryCandidate) dedupKey() string {
+	return c.location + "\x00" + c.link.dedupKey()
 }
 
 // discoveryLocationSink deduplicates description URLs produced by the M-SEARCH
@@ -867,10 +1147,13 @@ type discoveryLocationSink struct {
 }
 
 // offer queues one candidate and reports whether the scan should keep going.
-// Duplicate locations are accepted silently so the caller keeps reading.
+// Duplicate (location, peer, interface) candidates are accepted silently so the
+// caller keeps reading. The same location from a different peer is a distinct
+// candidate, because only the description fetch can prove which sender owns it.
 func (s *discoveryLocationSink) offer(candidate discoveryCandidate) bool {
 	s.mu.Lock()
-	if _, duplicate := s.seen[candidate.location]; duplicate {
+	key := candidate.dedupKey()
+	if _, duplicate := s.seen[key]; duplicate {
 		s.mu.Unlock()
 		return true
 	}
@@ -878,7 +1161,7 @@ func (s *discoveryLocationSink) offer(candidate discoveryCandidate) bool {
 		s.mu.Unlock()
 		return false
 	}
-	s.seen[candidate.location] = struct{}{}
+	s.seen[key] = struct{}{}
 	s.mu.Unlock()
 	select {
 	case s.locations <- candidate:
@@ -888,25 +1171,163 @@ func (s *discoveryLocationSink) offer(candidate discoveryCandidate) bool {
 	}
 }
 
-// readSSDPAnnouncements reads multicast NOTIFY packets from conn until the scan
-// context ends (which closes the socket). Only ssdp:alive announcements from a
-// LAN peer whose LOCATION names that same peer are forwarded, so an off-LAN or
-// spoofed announcement cannot steer discovery at an arbitrary host.
-func readSSDPAnnouncements(ctx context.Context, conn *net.UDPConn, sink *discoveryLocationSink, allowLoopback bool) {
-	defer conn.Close()
+// discoveryScope is the packet-source policy of one discovery socket. A known
+// interface confines the Auto-IP exemption to packets that actually arrived
+// on a link with a local Auto-IP address. Without per-packet ingress metadata,
+// fallback is only honored when osEnforcedScope is true.
+type discoveryScope struct {
+	iface           ssdpInterface
+	known           bool
+	osEnforcedScope bool
+}
+
+func (s discoveryScope) peerAllowed(peer net.IP, allowLoopback bool) bool {
+	if addr, ok := autoIPFromIP(peer); ok {
+		return s.known && s.iface.autoIPLocalAddr(addr).IsValid()
+	}
+	return discoveryPeerAllowed(peer, allowLoopback, false)
+}
+
+// peerLinkFor builds the verified path for one packet source. An Auto-IP peer
+// carries the verified ingress interface and its local address, so the pinned
+// dial binds to the same DHCP-less link. A private IPv4 peer also retains its
+// known ingress interface (and local address) so overlapping RFC 1918 LANs do
+// not dial the wrong link or share a pooled transport, while keeping the
+// Auto-IP exemption strictly separate.
+func peerLinkFor(peer net.IP, scope discoveryScope) PeerLink {
+	addr, ok := netip.AddrFromSlice(peer.To4())
+	if !ok {
+		return PeerLink{}
+	}
+	link := PeerLink{Addr: addr.Unmap()}
+	if isAutoIPAddr(link.Addr) {
+		if !scope.known {
+			return link
+		}
+		local := scope.iface.autoIPLocalAddr(link.Addr)
+		if !local.IsValid() {
+			return link
+		}
+		link.AutoIP = true
+		link.Interface = scope.iface.device.Name
+		link.InterfaceIndex = scope.iface.device.Index
+		link.LocalAddr = local
+		return link
+	}
+	if link.Addr.Is4() && link.Addr.IsPrivate() && scope.known &&
+		(scope.iface.device.Index > 0 || scope.iface.device.Name != "") {
+		link.Interface = scope.iface.device.Name
+		link.InterfaceIndex = scope.iface.device.Index
+		if localAddr, ok := scope.iface.localAddrForPeer(link.Addr); ok {
+			link.LocalAddr = localAddr
+		}
+	}
+	return link
+}
+
+// autoIPLocalAddr selects the most specific matching Auto-IP source. Auto-IP
+// peers are on-link across the RFC 3927 /16, so a usable local address is also
+// sufficient when there is no more specific match.
+func (iface ssdpInterface) autoIPLocalAddr(peer netip.Addr) netip.Addr {
+	var fallback netip.Addr
+	if preferred := netip.AddrFrom4(iface.ip); isAutoIPAddr(preferred) {
+		fallback = preferred
+	}
+	var best netip.Prefix
+	for _, local := range iface.locals {
+		if !local.IsValid() || !isAutoIPAddr(local.Addr()) {
+			continue
+		}
+		if !fallback.IsValid() {
+			fallback = local.Addr()
+		}
+		if local.Contains(peer) && (!best.IsValid() || local.Bits() > best.Bits()) {
+			best = local
+		}
+	}
+	if best.IsValid() {
+		return best.Addr()
+	}
+	return fallback
+}
+
+// localAddrForPeer returns the local IPv4 address of iface whose subnet is the
+// most specific (longest-prefix) match for peer. Binding it as the dial source
+// keeps a multi-homed host from answering a renderer from the interface's
+// preferred address on an unrelated or broader attached subnet: the renderer
+// may have no return route to that source. When no matching prefix can be
+// established (including interfaces without prefix info), the source is left
+// unset so the kernel picks one while the dial still egresses through the
+// pinned interface.
+func (iface ssdpInterface) localAddrForPeer(peer netip.Addr) (netip.Addr, bool) {
+	if len(iface.locals) > 0 {
+		var best netip.Prefix
+		for _, local := range iface.locals {
+			if !local.IsValid() || !local.Contains(peer) {
+				continue
+			}
+			if !best.IsValid() || local.Bits() > best.Bits() {
+				best = local
+			}
+		}
+		if best.IsValid() {
+			return best.Addr(), true
+		}
+		return netip.Addr{}, false
+	}
+	preferred := netip.AddrFrom4(iface.ip)
+	if iface.ip == [4]byte{} || preferred.IsLoopback() {
+		return netip.Addr{}, false
+	}
+	if len(iface.prefixes) > 0 {
+		var best netip.Prefix
+		for _, prefix := range iface.prefixes {
+			if !prefix.IsValid() || !prefix.Contains(peer) {
+				continue
+			}
+			if !best.IsValid() || prefix.Bits() > best.Bits() {
+				best = prefix
+			}
+		}
+		if best.IsValid() && best.Contains(preferred) {
+			return preferred, true
+		}
+	}
+	return netip.Addr{}, false
+}
+
+// readSSDPAnnouncements reads multicast NOTIFY packets from reader until the
+// scan context ends (which closes the socket). Only ssdp:alive announcements
+// from a LAN peer whose LOCATION names that same peer are forwarded, so an
+// off-LAN or spoofed announcement cannot steer discovery at an arbitrary host.
+// fallback is the listener's own scope when the kernel reports no ingress
+// interface; a matching per-packet ingress interface overrides it.
+func readSSDPAnnouncements(ctx context.Context, reader ssdpDatagramReader, fallback discoveryScope,
+	sink *discoveryLocationSink, allowLoopback bool, interfaces []ssdpInterface) {
+	if reader == nil {
+		return
+	}
+	defer reader.Close()
 	if ctx.Err() != nil {
 		return
 	}
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	stop := context.AfterFunc(ctx, func() { _ = reader.Close() })
 	defer stop()
 	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetReadDeadline(deadline)
+		_ = reader.SetReadDeadline(deadline)
 	}
 	packet := make([]byte, 65535)
 	for {
-		n, from, err := conn.ReadFromUDP(packet)
+		n, control, from, err := reader.ReadFrom(packet)
 		if err != nil {
+			if errors.Is(err, errDatagramTruncated) {
+				continue
+			}
 			return
+		}
+		fromUDP, ok := from.(*net.UDPAddr)
+		if !ok || fromUDP == nil {
+			continue
 		}
 		if ctx.Err() != nil {
 			return
@@ -915,32 +1336,118 @@ func readSSDPAnnouncements(ctx context.Context, conn *net.UDPConn, sink *discove
 		if !ok || announcement.Kind != SSDPAlive || strings.TrimSpace(announcement.Location) == "" {
 			continue
 		}
-		if from == nil || !dlnaHostAllowed(from.IP.String(), allowLoopback) || !isLANPeerLocation(announcement.Location, from.IP) {
+		scope := discoveryScopeForIngress(control, fallback, interfaces)
+		if !scope.peerAllowed(fromUDP.IP, allowLoopback) || !isLANPeerLocation(announcement.Location, fromUDP.IP) {
 			continue
 		}
-		peer := append(net.IP(nil), from.IP...)
-		if !sink.offer(discoveryCandidate{location: announcement.Location, peer: peer}) {
+		link := peerLinkFor(fromUDP.IP, scope)
+		if !sink.offer(discoveryCandidate{location: announcement.Location, link: link}) {
 			return
 		}
 	}
+}
+
+// readSearchResponses reads M-SEARCH responses (and ssdp:alive announcements
+// some renderers send on the search socket) from one discovery socket until the
+// search context ends or the socket closes. Every socket a scan sent probes
+// from runs one reader, so a unicast reply is accepted on the exact source
+// address the renderer answered.
+func readSearchResponses(ctx context.Context, reader ssdpDatagramReader, sink *discoveryLocationSink,
+	allowLoopback bool, interfaces []ssdpInterface) {
+	if reader == nil {
+		return
+	}
+	defer reader.Close()
+	if ctx.Err() != nil {
+		return
+	}
+	stop := context.AfterFunc(ctx, func() { _ = reader.Close() })
+	defer stop()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = reader.SetReadDeadline(deadline)
+	}
+	packet := make([]byte, 65535)
+	for {
+		n, control, from, err := reader.ReadFrom(packet)
+		if err != nil {
+			if errors.Is(err, errDatagramTruncated) {
+				continue
+			}
+			return
+		}
+		fromUDP, ok := from.(*net.UDPAddr)
+		if !ok || fromUDP == nil {
+			continue
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		location := ssdpLocation(packet[:n])
+		if location == "" {
+			// Some renderers send an ssdp:alive on the search socket.
+			announcement, ok := ParseSSDPNotify(packet[:n])
+			if !ok || announcement.Kind != SSDPAlive {
+				continue
+			}
+			location = announcement.Location
+		}
+		// Validate both packet types against the generic host rule before the
+		// sink deduplicates by (location, peer, interface). A hostname LOCATION
+		// is only a candidate here: the description worker proves through the
+		// bounded resolver that it names the announcing peer.
+		scope := discoveryScopeForIngress(control, discoveryScope{}, interfaces)
+		if !scope.peerAllowed(fromUDP.IP, allowLoopback) || !isLANPeerLocation(location, fromUDP.IP) {
+			continue
+		}
+		link := peerLinkFor(fromUDP.IP, scope)
+		if !sink.offer(discoveryCandidate{location: location, link: link}) {
+			return
+		}
+	}
+}
+
+// msearchProbeSet is the socket surface used to emit one M-SEARCH probe set.
+// Production writes through the live discovery socket and configures its
+// multicast egress; tests replace both hooks to observe which local sources a
+// scan probes from.
+type msearchProbeSet struct {
+	write     func([]byte, *net.UDPAddr) (int, error)
+	configure func([4]byte) error
 }
 
 // sendMSearch broadcasts the discovery packets and reports how many were sent
 // along with the last send error. Zero sent packets plus an error means
 // discovery could not reach the network at all.
 func sendMSearch(conn *net.UDPConn, target *net.UDPAddr, mx int, interfaces []ssdpInterface) (int, error) {
+	return sendMSearchVia(msearchProbeSet{
+		write:     conn.WriteToUDP,
+		configure: func(ip [4]byte) error { return configureMulticast(conn, ip) },
+	}, target, mx, interfaces)
+}
+
+// sendMSearchVia emits the discovery probe sets through probes. A multicast
+// target is probed once from every local source of every selected interface
+// (see msearchProbeSources); a unicast target (loopback tests) needs one send.
+// A source that cannot be configured is skipped, so a failure on an auxiliary
+// Auto-IP source never discards probes already sent from the preferred source.
+// msearchPackets returns the discovery probe packets sent once per source.
+func msearchPackets(mx int) [][]byte {
 	const userAgent = "binggantv/1.0 UPnP/1.0"
-	packets := [][]byte{
+	return [][]byte{
 		BuildMSearchPacket(avTransportType, mx, userAgent),
 		BuildMSearchPacket(mediaRendererType, mx, userAgent),
 		BuildMSearchPacket(OpenHomePlaylistServiceType, mx, userAgent),
 		BuildMSearchPacket(openHomeMediaRendererType, mx, userAgent),
 	}
+}
+
+func sendMSearchVia(probes msearchProbeSet, target *net.UDPAddr, mx int, interfaces []ssdpInterface) (int, error) {
+	packets := msearchPackets(mx)
 	send := func() (int, error) {
 		sent := 0
 		var lastErr error
 		for _, packet := range packets {
-			if _, err := conn.WriteToUDP(packet, target); err != nil {
+			if _, err := probes.write(packet, target); err != nil {
 				lastErr = err
 				continue
 			}
@@ -955,20 +1462,22 @@ func sendMSearch(conn *net.UDPConn, target *net.UDPAddr, mx int, interfaces []ss
 	total := 0
 	var lastErr error
 	for _, iface := range interfaces {
-		if err := configureMulticast(conn, iface.ip); err != nil {
-			lastErr = err
-			continue
-		}
-		sent, err := send()
-		total += sent
-		if err != nil {
-			lastErr = err
+		for _, source := range msearchProbeSources(iface) {
+			if err := probes.configure(source); err != nil {
+				lastErr = err
+				continue
+			}
+			sent, err := send()
+			total += sent
+			if err != nil {
+				lastErr = err
+			}
 		}
 	}
 	if total > 0 {
 		return total, nil
 	}
-	if err := configureMulticast(conn, [4]byte{}); err != nil {
+	if err := probes.configure([4]byte{}); err != nil {
 		lastErr = err
 	}
 	sent, err := send()
@@ -979,9 +1488,118 @@ func sendMSearch(conn *net.UDPConn, target *net.UDPAddr, mx int, interfaces []ss
 	return total, lastErr
 }
 
+// msearchProbeSocket is one receive-enabled UDP socket bound directly to a
+// specific probe source address. Binding the source address (rather than only
+// selecting it with IP_MULTICAST_IF on a wildcard socket) is what makes the
+// kernel transmit the M-SEARCH from that exact address on macOS and FreeBSD,
+// where the interface-selection option alone still uses the NIC's primary
+// address. It also gives each source its own unicast reply path, so a renderer
+// that answers the Auto-IP probe is heard on the socket that sent it.
+type msearchProbeSocket struct {
+	conn   *net.UDPConn
+	source [4]byte
+}
+
+// listenMSearchProbeSocket opens one dedicated receive-enabled probe socket
+// bound to source and selects source as the multicast egress. Tests replace it
+// to observe which local sources a scan binds.
+var listenMSearchProbeSocket = func(source [4]byte) (*net.UDPConn, error) {
+	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IP(source[:])})
+	if err != nil {
+		return nil, err
+	}
+	if err := configureMulticast(conn, source); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+// openMSearchProbeSockets opens one dedicated socket for every distinct probe
+// source of every selected interface. A source whose socket cannot be opened is
+// skipped, so one unusable Auto-IP alias never takes the remaining probes down
+// with it; when none can be opened the caller falls back to the wildcard
+// discovery socket.
+func openMSearchProbeSockets(interfaces []ssdpInterface) []msearchProbeSocket {
+	var sockets []msearchProbeSocket
+	seen := make(map[[4]byte]struct{})
+	for _, iface := range interfaces {
+		for _, source := range msearchProbeSources(iface) {
+			if _, duplicate := seen[source]; duplicate {
+				continue
+			}
+			seen[source] = struct{}{}
+			conn, err := listenMSearchProbeSocket(source)
+			if err != nil || conn == nil {
+				continue
+			}
+			sockets = append(sockets, msearchProbeSocket{conn: conn, source: source})
+		}
+	}
+	return sockets
+}
+
+// closeMSearchProbeSockets closes every probe socket.
+func closeMSearchProbeSockets(sockets []msearchProbeSocket) {
+	for _, socket := range sockets {
+		_ = socket.conn.Close()
+	}
+}
+
+// sendMSearchOnProbeSockets emits one probe set through each source-bound
+// socket and reports how many packets were sent along with the last send error.
+func sendMSearchOnProbeSockets(sockets []msearchProbeSocket, target *net.UDPAddr, mx int) (int, error) {
+	packets := msearchPackets(mx)
+	sent := 0
+	var lastErr error
+	for _, socket := range sockets {
+		for _, packet := range packets {
+			if _, err := socket.conn.WriteToUDP(packet, target); err != nil {
+				lastErr = err
+				continue
+			}
+			sent++
+		}
+	}
+	return sent, lastErr
+}
+
+// msearchProbeSources returns the local IPv4 sources an SSDP interface must
+// probe from, preferred address first. A NIC can carry both a configured
+// private address and an RFC 3927 Auto-IP alias (for example when DHCP failed
+// on one attached subnet). A renderer reachable only through the link-local
+// alias never sees a probe sent from the preferred private source, so every
+// usable Auto-IP alias that differs from the preferred address gets its own
+// probe set. Duplicate sources are sent once.
+func msearchProbeSources(iface ssdpInterface) [][4]byte {
+	sources := make([][4]byte, 0, 1+len(iface.locals))
+	sources = append(sources, iface.ip)
+	for _, local := range iface.locals {
+		if !local.IsValid() {
+			continue
+		}
+		addr := local.Addr().Unmap()
+		if !isAutoIPAddr(addr) {
+			continue
+		}
+		alias := addr.As4()
+		if alias == iface.ip || slices.Contains(sources, alias) {
+			continue
+		}
+		sources = append(sources, alias)
+	}
+	return sources
+}
+
 type ssdpInterface struct {
-	device net.Interface
-	ip     [4]byte
+	device   net.Interface
+	ip       [4]byte
+	prefixes []netip.Prefix
+	// locals are the interface's IPv4 addresses paired with their prefix
+	// lengths, host bits preserved. A pinned dial uses the one whose subnet
+	// contains the peer, because the preferred ip may belong to a different
+	// subnet on a multi-homed NIC.
+	locals []netip.Prefix
 }
 
 type ssdpInterfaceCandidate struct {
@@ -989,27 +1607,94 @@ type ssdpInterfaceCandidate struct {
 	addrs  []net.Addr
 }
 
+// Auto-IP (RFC 3927) puts IPv4 link-local addresses on a network without a
+// DHCP server. The usable host range excludes the reserved first and last /24
+// and the cloud metadata endpoint, which several providers place inside this
+// /16. The exemption applies only to packets received on a link with a local
+// Auto-IP address.
+var (
+	autoIPPrefix        = netip.MustParsePrefix("169.254.0.0/16")
+	autoIPReservedFirst = netip.MustParsePrefix("169.254.0.0/24")
+	autoIPReservedLast  = netip.MustParsePrefix("169.254.255.0/24")
+	autoIPMetadata      = netip.MustParseAddr("169.254.169.254")
+)
+
+// isAutoIPAddr reports whether addr is a usable RFC 3927 Auto-IP host address,
+// 169.254.1.0 through 169.254.254.255. The cloud metadata endpoint and the two
+// reserved /24 ranges are never Auto-IP renderers.
+func isAutoIPAddr(addr netip.Addr) bool {
+	addr = addr.Unmap().WithZone("")
+	if !addr.Is4() || !autoIPPrefix.Contains(addr) {
+		return false
+	}
+	return !autoIPReservedFirst.Contains(addr) && !autoIPReservedLast.Contains(addr) && addr != autoIPMetadata
+}
+
+// autoIPFromIP converts ip to a usable Auto-IP address.
+func autoIPFromIP(ip net.IP) (netip.Addr, bool) {
+	addr, ok := netip.AddrFromSlice(ip.To4())
+	if !ok || !isAutoIPAddr(addr) {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+// discoveryAllowsAutoIP reports whether this scan selected an interface that
+// actually carries an Auto-IP address. That is the condition that confines the
+// link-local exemption to a DHCP-less network instead of opening it globally.
+func discoveryAllowsAutoIP(interfaces []ssdpInterface) bool {
+	return slices.ContainsFunc(interfaces, func(iface ssdpInterface) bool {
+		return iface.autoIPLocalAddr(netip.Addr{}).IsValid()
+	})
+}
+
+// discoveryPeerAllowed is the packet-source policy for one discovery scan. An
+// Auto-IP sender is accepted only when the scan selected an Auto-IP interface;
+// every other sender keeps the general DLNA host rule, which continues to
+// reject the cloud metadata endpoint and the reserved /24 ranges.
+func discoveryPeerAllowed(peer net.IP, allowLoopback, allowAutoIP bool) bool {
+	ip4 := peer.To4()
+	if ip4 == nil {
+		return false
+	}
+	if _, auto := autoIPFromIP(ip4); auto {
+		return allowAutoIP
+	}
+	return dlnaHostAllowed(ip4.String(), allowLoopback)
+}
+
 func isUsableSSDPIPv4(ip net.IP) (net.IP, bool) {
 	ip4 := ip.To4()
-	if ip4 == nil || !ip4.IsGlobalUnicast() {
+	if ip4 == nil {
 		return nil, false
 	}
-	return ip4, true
+	if ip4.IsGlobalUnicast() {
+		return ip4, true
+	}
+	// A host with no DHCP lease still has a working link-local LAN; discovery
+	// must use its Auto-IP interface instead of reporting no usable LAN.
+	if _, auto := autoIPFromIP(ip4); auto {
+		return ip4, true
+	}
+	return nil, false
 }
 
 func selectSSDPInterfaces(candidates []ssdpInterfaceCandidate) []ssdpInterface {
-	var private, other, virtual []ssdpInterface
+	var private, other, autoIP, virtual []ssdpInterface
 	for _, candidate := range candidates {
 		const required = net.FlagUp | net.FlagMulticast
 		if candidate.device.Flags&required != required || candidate.device.Flags&(net.FlagLoopback|net.FlagPointToPoint) != 0 {
 			continue
 		}
 		var chosen net.IP
+		var prefixes, locals []netip.Prefix
 		for _, addr := range candidate.addrs {
 			var raw net.IP
+			var mask net.IPMask
 			switch a := addr.(type) {
 			case *net.IPNet:
 				raw = a.IP
+				mask = a.Mask
 			case *net.IPAddr:
 				raw = a.IP
 			default:
@@ -1019,31 +1704,44 @@ func selectSSDPInterfaces(candidates []ssdpInterfaceCandidate) []ssdpInterface {
 			if !ok {
 				continue
 			}
-			if ip4.IsPrivate() {
-				chosen = ip4
-				break
+			ones, bits := mask.Size()
+			local := netip.AddrFrom4([4]byte(ip4))
+			if (bits != 32 || ones == 0) && isAutoIPAddr(local) {
+				ones, bits = autoIPPrefix.Bits(), 32
 			}
-			if chosen == nil {
+			if bits == 32 && ones > 0 {
+				prefix := netip.PrefixFrom(local, ones)
+				prefixes = append(prefixes, prefix.Masked())
+				locals = append(locals, prefix)
+			}
+			if ip4.IsPrivate() && (chosen == nil || !chosen.IsPrivate()) {
+				chosen = ip4
+			} else if chosen == nil {
 				chosen = ip4
 			}
 		}
 		if chosen == nil {
 			continue
 		}
-		entry := ssdpInterface{device: candidate.device, ip: [4]byte(chosen)}
-		if netx.IsVirtualLANInterface(candidate.device.Name) {
+		entry := ssdpInterface{device: candidate.device, ip: [4]byte(chosen), prefixes: prefixes, locals: locals}
+		switch {
+		case netx.IsVirtualLANInterface(candidate.device.Name):
 			virtual = append(virtual, entry)
-		} else if chosen.IsPrivate() {
+		case chosen.IsPrivate():
 			private = append(private, entry)
-		} else {
+		case isAutoIPAddr(netip.AddrFrom4([4]byte(chosen))):
+			autoIP = append(autoIP, entry)
+		default:
 			other = append(other, entry)
 		}
 	}
 	// A VM or an external Hyper-V switch may expose the only usable LAN.
-	if len(private)+len(other) == 0 {
+	if len(private)+len(other)+len(autoIP) == 0 {
 		return virtual
 	}
-	return append(private, other...)
+	// Auto-IP is a fallback: prefer configured LAN addresses, but never drop an
+	// interface that is the only way to reach renderers on a DHCP-less link.
+	return append(append(private, other...), autoIP...)
 }
 
 // listNetworkInterfaces and interfaceAddresses are seams so tests can simulate
@@ -1229,11 +1927,126 @@ func fetchDescriptionForPeer(ctx context.Context, client *http.Client, location 
 }
 
 func fetchDiscoveredDescription(ctx context.Context, client *http.Client, location string, peer net.IP, allowLoopback bool) (*Device, error) {
-	devices, err := fetchDiscoveredDescriptions(ctx, client, location, peer, allowLoopback)
+	devices, err := fetchDiscoveredDescriptionsForLink(ctx, client, location, legacyPeerLink(peer), allowLoopback)
 	if err != nil {
 		return nil, err
 	}
 	return &devices[0], nil
+}
+
+// legacyPeerLink converts a bare peer address into a link for callers that
+// still select one explicitly. The Auto-IP exemption is never inferred from
+// the address alone: the kernel must route the peer through a local Auto-IP
+// interface, whose address and name then become the verified scope. Scan
+// candidates use peerLinkFor so the exemption stays tied to the ingress
+// interface the announcement actually arrived on.
+func legacyPeerLink(peer net.IP) PeerLink {
+	addr, ok := netip.AddrFromSlice(peer.To4())
+	if !ok {
+		return PeerLink{}
+	}
+	link := PeerLink{Addr: addr.Unmap()}
+	if !isAutoIPAddr(link.Addr) {
+		return link
+	}
+	scope, ok := localAutoIPScope(link.Addr)
+	if !ok {
+		return link
+	}
+	link.AutoIP = true
+	link.Interface = scope.Interface
+	link.InterfaceIndex = scope.InterfaceIndex
+	link.LocalAddr = scope.LocalAddr
+	return link
+}
+
+// localAutoIPRouteAddr asks the kernel which local IPv4 address it would use
+// to reach peer without sending packets. Tests replace it to exercise local
+// Auto-IP route matching deterministically.
+var localAutoIPRouteAddr = func(peer netip.Addr) (netip.Addr, bool) {
+	conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IP(peer.AsSlice())})
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	local, ok := conn.LocalAddr().(*net.UDPAddr)
+	_ = conn.Close()
+	if !ok {
+		return netip.Addr{}, false
+	}
+	localAddr, ok := netip.AddrFromSlice(local.IP.To4())
+	if !ok {
+		return netip.Addr{}, false
+	}
+	return localAddr.Unmap(), true
+}
+
+// localAutoIPScope asks the kernel which local address it would use to reach
+// peer and verifies that address belongs to a selected Auto-IP interface. The
+// UDP connect performs no packet exchange; it only selects a route.
+func localAutoIPScope(peer netip.Addr) (PeerLink, bool) {
+	if !isAutoIPAddr(peer) {
+		return PeerLink{}, false
+	}
+	peer = peer.Unmap().WithZone("")
+	localAddr, ok := localAutoIPRouteAddr(peer)
+	if !ok {
+		return PeerLink{}, false
+	}
+	return matchLocalAutoIPScope(peer, localAddr, ssdpInterfaces())
+}
+
+// matchLocalAutoIPScope verifies that localAddr is a usable Auto-IP address on
+// a selected SSDP interface (either its preferred ip or one of its configured
+// local addresses, such as on a mixed private+Auto-IP NIC). When multiple
+// interfaces match, the one with the longest matching prefix containing peer
+// wins.
+func matchLocalAutoIPScope(peer, localAddr netip.Addr, interfaces []ssdpInterface) (PeerLink, bool) {
+	if !isAutoIPAddr(peer) || !isAutoIPAddr(localAddr) {
+		return PeerLink{}, false
+	}
+	peer = peer.Unmap().WithZone("")
+	localAddr = localAddr.Unmap().WithZone("")
+	var best PeerLink
+	bestBits := -1
+	for _, iface := range interfaces {
+		if iface.device.Name == "" && iface.device.Index <= 0 {
+			continue
+		}
+		matched, bits := iface.autoIPLocalMatch(peer, localAddr)
+		if !matched {
+			continue
+		}
+		if bits > bestBits {
+			best = PeerLink{
+				Interface:      iface.device.Name,
+				InterfaceIndex: iface.device.Index,
+				LocalAddr:      localAddr,
+			}
+			bestBits = bits
+		}
+	}
+	return best, bestBits >= 0
+}
+
+func (iface ssdpInterface) autoIPLocalMatch(peer, localAddr netip.Addr) (bool, int) {
+	matched := false
+	bestBits := -1
+	if preferred := netip.AddrFrom4(iface.ip); isAutoIPAddr(preferred) && preferred == localAddr {
+		matched = true
+		bestBits = 0
+	}
+	for _, local := range iface.locals {
+		if !local.IsValid() || !isAutoIPAddr(local.Addr()) || local.Addr() != localAddr {
+			continue
+		}
+		matched = true
+		if local.Contains(peer) && local.Bits() > bestBits {
+			bestBits = local.Bits()
+		} else if bestBits < 0 {
+			bestBits = 0
+		}
+	}
+	return matched, bestBits
 }
 
 // fetchDiscoveredDescriptions fetches every renderer in one description.
@@ -1243,17 +2056,54 @@ func fetchDiscoveredDescription(ctx context.Context, client *http.Client, locati
 // and every control URL it publishes must all name that same host. A forged
 // LOCATION or controlURL therefore cannot steer this host at an unrelated
 // service.
+//
+// A LOCATION or service URL may name the renderer by hostname (a DHCP name or
+// an mDNS .local name). Such a name is only accepted after the bounded resolver
+// maps it exclusively to the announcing peer, and the description request is
+// then dialed to that verified peer address with the hostname kept in the HTTP
+// Host header and the TLS ServerName.
 func fetchDiscoveredDescriptions(ctx context.Context, client *http.Client, location string, peer net.IP, allowLoopback bool) ([]Device, error) {
+	return fetchDiscoveredDescriptionsForLink(ctx, client, location, legacyPeerLink(peer), allowLoopback)
+}
+
+func fetchDiscoveredDescriptionsForLink(ctx context.Context, client *http.Client, location string, link PeerLink, allowLoopback bool) ([]Device, error) {
+	var verifier *lanPeerVerifier
+	if link.IsValid() {
+		verifier = newLANPeerVerifierForLink(ctx, link, allowLoopback)
+	}
 	allowed := func(target *url.URL) bool {
-		return isHTTPURL(target) && dlnaHostAllowed(target.Hostname(), allowLoopback) &&
-			(peer == nil || isLANPeerURL(target, peer))
+		if verifier == nil {
+			return isHTTPURL(target) && dlnaHostAllowed(target.Hostname(), allowLoopback)
+		}
+		return verifier.allowed(target)
 	}
 	parsed, err := parseHTTPURL(location)
 	if err != nil || !allowed(parsed) {
 		return nil, errors.New("UPnP description points outside the LAN")
 	}
-	checked := withDLNARedirectCheck(client, allowed)
-	return fetchDescriptionsWithPolicy(ctx, &checked, location, allowed)
+	if client == nil {
+		client = remoteLANClient
+		if allowLoopback {
+			client = directLANClient
+		}
+	}
+	if link.IsValid() {
+		// Pin the fetch to the peer at the transport level. A caller-supplied
+		// ordinary client cannot re-resolve the hostname or route the request
+		// through a proxy: the enforced transport dials the verified address and
+		// drops any proxy configuration.
+		ctx = withPeerLink(ctx, link)
+		client = enforcePeerPinnedClient(ctx, client)
+	}
+	checked := withDLNARedirectCheckHost(client, parsed.Hostname(), allowed)
+	devices, err := fetchDescriptionsWithPolicy(ctx, &checked, location, allowed)
+	if err != nil {
+		return nil, err
+	}
+	for i := range devices {
+		devices[i].Peer = link
+	}
+	return devices, nil
 }
 
 var legacyDLNAIPv4 = regexp.MustCompile(`^(0x[0-9a-f]+|[0-9]+)(\.(0x[0-9a-f]+|[0-9]+)){0,3}$`)
@@ -1313,18 +2163,76 @@ func dlnaISATAPEmbeddedIPv4(ip netip.Addr) (netip.Addr, bool) {
 }
 
 func withDLNARedirectCheck(client *http.Client, allowed func(*url.URL) bool) http.Client {
+	return withDLNARedirectCheckHost(client, "", allowed)
+}
+
+func withDLNARedirectCheckHost(client *http.Client, initialHost string, allowed func(*url.URL) bool) http.Client {
 	checked := *client
+	callerHook := client.CheckRedirect
+	var hostMu sync.Mutex
+	capturedByFirst := make(map[*http.Request]string)
 	checked.CheckRedirect = func(req *http.Request, via []*http.Request) error {
-		// Description fetches and SOAP commands both stay on the original host.
-		// Renderers may move an endpoint to another port on that host.
-		if !allowed(req.URL) {
-			return fmt.Errorf("UPnP redirect left the LAN: %s", req.URL.Redacted())
+		if len(via) == 0 {
+			return errors.New("UPnP redirect without a previous request")
 		}
-		if !sameDLNAHost(via[0].URL.Hostname(), req.URL.Hostname()) {
-			return fmt.Errorf("UPnP redirect changed hosts: %s", req.URL.Redacted())
+		// Capture the original host independently of any mutations a caller
+		// hook may perform on via[0] across hops.
+		originalHost := initialHost
+		if originalHost == "" {
+			if via[0] == nil || via[0].URL == nil {
+				return errors.New("UPnP redirect without an original request URL")
+			}
+			hostMu.Lock()
+			if recorded, ok := capturedByFirst[via[0]]; ok {
+				originalHost = recorded
+			} else {
+				originalHost = via[0].URL.Hostname()
+				capturedByFirst[via[0]] = originalHost
+			}
+			hostMu.Unlock()
 		}
-		if client.CheckRedirect != nil {
-			return client.CheckRedirect(req, via)
+		validate := func(target *url.URL) error {
+			if target == nil {
+				return errors.New("UPnP redirect removed request URL")
+			}
+			// Description fetches and SOAP commands both stay on the original
+			// host. Renderers may move an endpoint to another port on that host.
+			if !allowed(target) {
+				return fmt.Errorf("UPnP redirect left the LAN: %s", target.Redacted())
+			}
+			if !sameDLNAHost(originalHost, target.Hostname()) {
+				return fmt.Errorf("UPnP redirect changed hosts: %s", target.Redacted())
+			}
+			return nil
+		}
+		// Validate before the caller hook and again after it. The hook can
+		// rewrite req.URL, so only the post-hook validation describes the
+		// request that would actually be sent; a caller hook can therefore never
+		// redirect away from the verified peer or strip the pin.
+		if err := validate(req.URL); err != nil {
+			return err
+		}
+		if callerHook != nil {
+			// Hand the caller hook shallow-cloned via entries so mutating
+			// via[0].URL in one hop cannot alter state observed on the next hop.
+			hookVia := make([]*http.Request, len(via))
+			for i, prev := range via {
+				if prev == nil {
+					continue
+				}
+				copied := *prev
+				if prev.URL != nil {
+					u := *prev.URL
+					copied.URL = &u
+				}
+				hookVia[i] = &copied
+			}
+			if err := callerHook(req, hookVia); err != nil {
+				return err
+			}
+			if err := validate(req.URL); err != nil {
+				return err
+			}
 		}
 		if len(via) >= 10 {
 			return errors.New("stopped after 10 redirects")
@@ -1353,8 +2261,241 @@ func isLANPeerHost(ip net.IP) bool {
 	return ip4.IsLoopback() || ip4.IsPrivate() || ip4.IsLinkLocalUnicast()
 }
 
+// lanPeerLookupTimeout bounds the resolver check that proves a hostname
+// LOCATION or control URL names the announcing peer.
+const lanPeerLookupTimeout = time.Second
+
+// lookupLANPeerHost is the bounded resolver used to verify renderer hostnames.
+// A test replaces it to keep hostname pinning deterministic.
+var lookupLANPeerHost = func(ctx context.Context, host string) ([]netip.Addr, error) {
+	return net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+}
+
+// lanPeerVerifier checks the description URL, its redirects, and every service
+// URL against the announcing peer. Hostname verdicts are cached for one fetch,
+// so a description that names its renderer host in many services costs one
+// bounded lookup instead of one per service.
+type lanPeerVerifier struct {
+	ctx           context.Context
+	peer          net.IP
+	link          PeerLink
+	allowLoopback bool
+	allowAutoIP   bool
+	hostnames     map[string]bool
+}
+
+func newLANPeerVerifier(ctx context.Context, peer net.IP, allowLoopback, allowAutoIP bool) *lanPeerVerifier {
+	var link PeerLink
+	if addr, ok := netip.AddrFromSlice(peer.To4()); ok {
+		link = PeerLink{Addr: addr.Unmap(), AutoIP: allowAutoIP}
+	}
+	return &lanPeerVerifier{
+		ctx:           ctx,
+		peer:          peer,
+		link:          link,
+		allowLoopback: allowLoopback,
+		allowAutoIP:   allowAutoIP,
+		hostnames:     make(map[string]bool),
+	}
+}
+
+func newLANPeerVerifierForLink(ctx context.Context, link PeerLink, allowLoopback bool) *lanPeerVerifier {
+	return &lanPeerVerifier{
+		ctx:           ctx,
+		peer:          link.peerIP(),
+		link:          link,
+		allowLoopback: allowLoopback,
+		allowAutoIP:   link.AutoIP,
+		hostnames:     make(map[string]bool),
+	}
+}
+
+// allowed reports whether target may be contacted for the verified peer.
+func (v *lanPeerVerifier) allowed(target *url.URL) bool {
+	if !isLANPeerURL(target, v.peer) || !discoveryPeerAllowed(v.peer, v.allowLoopback, v.allowAutoIP) {
+		return false
+	}
+	host := target.Hostname()
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	verdict, seen := v.hostnames[host]
+	if !seen {
+		verdict = hostnameResolvesOnlyToPeerLink(v.ctx, host, v.link)
+		v.hostnames[host] = verdict
+	}
+	return verdict
+}
+
+// verifyLANPeerURL is the uncached form of lanPeerVerifier.allowed.
+func verifyLANPeerURL(ctx context.Context, parsed *url.URL, peer net.IP, allowLoopback, allowAutoIP bool) bool {
+	return newLANPeerVerifier(ctx, peer, allowLoopback, allowAutoIP).allowed(parsed)
+}
+
+// lanPeerSystemGrace is the head start the system resolver gets for a .local
+// hostname before the pure-Go mDNS lookup launches concurrently, preventing a
+// slow system resolver from starving the mDNS fallback under the shared
+// lanPeerLookupTimeout budget.
+const lanPeerSystemGrace = 100 * time.Millisecond
+
+// hostnameResolvesOnlyToPeer proves through the bounded resolver, or the
+// bounded mDNS fallback for a .local name, that host names the announcing
+// peer. The announcing IPv4 address must be one of the answers, every other
+// answer must stay on the local network, and a loopback or cloud-metadata
+// answer rejects the whole name. Dual-stack renderers also publish IPv6
+// addresses; those do not disqualify the name because only the announcing IPv4
+// peer is ever dialed.
+func hostnameResolvesOnlyToPeer(ctx context.Context, host string, peer net.IP) bool {
+	peerAddr, ok := netip.AddrFromSlice(peer.To4())
+	if !ok {
+		return false
+	}
+	return hostnameResolvesOnlyToPeerLink(ctx, host, PeerLink{Addr: peerAddr.Unmap()})
+}
+
+func hostnameResolvesOnlyToPeerLink(ctx context.Context, host string, link PeerLink) bool {
+	if !link.Addr.IsValid() {
+		return false
+	}
+	peerAddr := link.Addr.Unmap().WithZone("")
+	if !peerAddr.Is4() {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, lanPeerLookupTimeout)
+	defer cancel()
+
+	sysLookup := lookupLANPeerHost
+	if !isMDNSHost(host) {
+		addresses, err := sysLookup(lookupCtx, host)
+		return err == nil && peerAnswersAllowed(addresses, peerAddr)
+	}
+
+	// For .local names, run the system resolver with a short head start, then
+	// run the link-scoped mDNS lookup concurrently if the system resolver is
+	// slow or fails, so a slow DNS server can never consume the entire deadline
+	// and starve mDNS. Whichever produces a verified match cancels the other.
+	mdnsLookup := lookupMDNSPeer
+	sysCtx, sysCancel := context.WithCancel(lookupCtx)
+	defer sysCancel()
+	sysCh := make(chan bool, 1)
+	go func() {
+		addresses, err := sysLookup(sysCtx, host)
+		sysCh <- (err == nil && peerAnswersAllowed(addresses, peerAddr))
+	}()
+
+	grace := lanPeerSystemGrace
+	if deadline, ok := lookupCtx.Deadline(); ok {
+		if quarter := time.Until(deadline) / 4; quarter < grace {
+			grace = max(quarter, 0)
+		}
+	}
+	timer := time.NewTimer(grace)
+	sysDone := false
+	select {
+	case matched := <-sysCh:
+		timer.Stop()
+		if matched {
+			return true
+		}
+		sysDone = true
+	case <-timer.C:
+	case <-lookupCtx.Done():
+		timer.Stop()
+		return false
+	}
+
+	mdnsCtx, mdnsCancel := context.WithCancel(lookupCtx)
+	defer mdnsCancel()
+	if sysDone {
+		fallback, err := mdnsLookup(mdnsCtx, host, link)
+		return err == nil && peerAnswersAllowed(fallback, peerAddr)
+	}
+
+	mdnsCh := make(chan bool, 1)
+	go func() {
+		fallback, err := mdnsLookup(mdnsCtx, host, link)
+		mdnsCh <- (err == nil && peerAnswersAllowed(fallback, peerAddr))
+	}()
+
+	sysPending, mdnsPending := true, true
+	for sysPending || mdnsPending {
+		select {
+		case matched := <-sysCh:
+			sysPending = false
+			if matched {
+				mdnsCancel()
+				return true
+			}
+		case matched := <-mdnsCh:
+			mdnsPending = false
+			if matched {
+				sysCancel()
+				return true
+			}
+		case <-lookupCtx.Done():
+			sysCancel()
+			mdnsCancel()
+			return false
+		}
+	}
+	return false
+}
+
+// peerAnswersAllowed applies the peer-resolution policy to one answer set.
+func peerAnswersAllowed(addresses []netip.Addr, peerAddr netip.Addr) bool {
+	if len(addresses) == 0 {
+		return false
+	}
+	foundPeer := false
+	for _, address := range addresses {
+		address = address.Unmap().WithZone("")
+		if !lanPeerResolutionAllowed(address, peerAddr) {
+			return false
+		}
+		if address == peerAddr {
+			foundPeer = true
+		}
+	}
+	return foundPeer
+}
+
+// lanPeerResolutionAllowed reports whether one resolver answer is acceptable
+// next to the announcing peer. Loopback, cloud-metadata, unspecified and
+// multicast answers always reject the name. Another IPv4 answer must stay on
+// the local network; a public IPv4 answer suggests the name was hijacked. IPv6
+// answers are allowed so a dual-stack renderer still verifies, because the
+// dial is pinned to the announcing IPv4 peer.
+func lanPeerResolutionAllowed(address, peer netip.Addr) bool {
+	if !address.IsValid() || address.IsUnspecified() || address.IsMulticast() {
+		return false
+	}
+	if address.IsLoopback() || address == autoIPMetadata || address == dlnaAWSIPv6IMDS {
+		return false
+	}
+	if address == peer {
+		return true
+	}
+	if address.Is4() {
+		if isAutoIPAddr(address) {
+			return true
+		}
+		// The reserved /24s and the metadata endpoint live in 169.254/16 but are
+		// never renderer answers.
+		if autoIPPrefix.Contains(address) {
+			return false
+		}
+		return address.IsPrivate() || address.IsLinkLocalUnicast()
+	}
+	return true
+}
+
 // isLANPeerLocation reports whether location is an HTTP(S) URL on the
-// announcing peer's host.
+// announcing peer's host. It is the scan-time filter: a hostname URL is only a
+// candidate, and lanPeerVerifier proves the name maps to the peer before any
+// request is issued.
 func isLANPeerLocation(location string, peer net.IP) bool {
 	parsed, err := parseHTTPURL(location)
 	if err != nil {
@@ -1368,6 +2509,11 @@ func isLANPeerLocation(location string, peer net.IP) bool {
 // own address: another private or link-local host on the same LAN is still a
 // different service and may not be substituted (spoofing a renderer's LOCATION
 // must not redirect discovery to an unrelated host).
+//
+// A hostname is eligible only when it is a DHCP-style local name (single
+// label, mDNS .local, or a special-use local suffix such as .lan or
+// .home.arpa); callers must still verify it through the bounded resolver
+// (lanPeerVerifier) before letting it steer a request.
 func isLANPeerURL(parsed *url.URL, peer net.IP) bool {
 	if !isHTTPURL(parsed) {
 		return false
@@ -1376,13 +2522,40 @@ func isLANPeerURL(parsed *url.URL, peer net.IP) bool {
 	if peer4 == nil || !isLANPeerHost(peer4) {
 		return false
 	}
-	target := net.ParseIP(parsed.Hostname())
-	if target == nil || !isLANPeerHost(target) {
+	host := parsed.Hostname()
+	if target := net.ParseIP(host); target != nil {
+		if target.To4() == nil || !isLANPeerHost(target) {
+			return false
+		}
+		// net.IP.Equal normalizes IPv4-in-IPv6 forms, so ::ffff:192.168.1.20 and
+		// 192.168.1.20 count as the same peer.
+		return target.To4().Equal(peer4)
+	}
+	return lanPeerHostnameCandidate(host)
+}
+
+// lanPeerHostnameCandidate reports whether host could name the announcing
+// renderer: a single-label DHCP hostname, an mDNS .local name, or one of the
+// special-use local suffixes (.lan, .internal, .home, .home.arpa) an offline
+// router hands out. Anything else is rejected before resolver work, so a public
+// or multi-label internet domain cannot steer discovery even if it resolves
+// into the LAN.
+func lanPeerHostnameCandidate(host string) bool {
+	// A zoned IPv6 literal reaches the hostname branch through url.Hostname;
+	// never treat it as a DHCP name.
+	if host == "" || strings.ContainsAny(host, ":%") || !dlnaHostAllowed(host, false) {
 		return false
 	}
-	// net.IP.Equal normalizes IPv4-in-IPv6 forms, so ::ffff:192.168.1.20 and
-	// 192.168.1.20 count as the same peer.
-	return target.To4().Equal(peer4)
+	name := strings.ToLower(strings.TrimSuffix(host, "."))
+	if name == "local" || !strings.Contains(name, ".") {
+		return true
+	}
+	for _, suffix := range []string{".local", ".lan", ".internal", ".home", ".home.arpa"} {
+		if strings.HasSuffix(name, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 func readXMLBody(r io.Reader) ([]byte, error) {

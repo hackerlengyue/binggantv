@@ -221,7 +221,7 @@ var headerIdentitySemicolonValues = map[string]struct{}{
 	"strict-transport-security": {},
 }
 
-func splitHeaderIdentityKV(seg string) (string, string, byte, bool) {
+func splitHeaderIdentityKV(seg string, trim func(string) string) (string, string, byte, bool) {
 	eqIdx := strings.IndexByte(seg, '=')
 	colIdx := strings.IndexByte(seg, ':')
 	var delim byte
@@ -236,12 +236,20 @@ func splitHeaderIdentityKV(seg string) (string, string, byte, bool) {
 	default:
 		return "", "", 0, false
 	}
-	k := strings.TrimSpace(seg[:idx])
-	v := strings.TrimSpace(seg[idx+1:])
+	k := trim(seg[:idx])
+	v := trim(seg[idx+1:])
 	if k == "" || strings.ContainsAny(k, " \t") {
 		return "", "", 0, false
 	}
 	return k, v, delim, true
+}
+
+// headerIdentityASCIITrim matches the request parser's exact padding rules: m3u.ParseCustomHeaders
+// and source.ApplyHeaders treat only ASCII space and tab as insignificant. A Unicode space such
+// as NBSP is a significant header byte that reaches the wire, so trimming it here would collapse
+// "X-Token= " onto the empty clear "X-Token:" and give two different requests one key.
+func headerIdentityASCIITrim(s string) string {
+	return strings.Trim(s, " \t")
 }
 
 // headerIdentityNewlineReplacer normalizes CRLF and lone CR line endings in http-header.
@@ -252,10 +260,148 @@ var headerIdentityNewlineReplacer = strings.NewReplacer("\r\n", "\n", "\r", "\n"
 // (http-header, http-user-agent, http-referrer) matching source.ParseCustomHeaders syntax
 // ("Name: Value" or "Name=Value" with ';' separators), so streams differentiated only by
 // request headers retain distinct Favorite, Recently Played, and playback progress keys.
-// An RFC 9110 "Name:" line with no value is an explicit clear: it suppresses the header a
-// caller would otherwise inherit, so it is fingerprinted differently from an absent header.
+// An assignment with no value ("Name:" or "Name=") is an explicit clear: it suppresses the
+// header a caller would otherwise inherit from the source, config defaults or the built-in
+// User-Agent, so it is fingerprinted differently from an absent header.
 // Returns "" when none are set.
 func (ch Channel) RequestHeaderIdentity() string {
+	if ch == nil {
+		return ""
+	}
+	// The raw http-header text keeps the request parser's ASCII-only padding rules, but the
+	// dedicated fields must match the playback resolver (channel_manage.go), which drops a
+	// dedicated User-Agent/Referer that is blank under strings.TrimSpace. A field holding only
+	// a Unicode space such as NBSP therefore must not override a real in-header User-Agent, or
+	// two routes with distinct raw agents would collapse onto one channel key.
+	rawHeader := headerIdentityASCIITrim(ch[KeyHTTPHeader])
+	ua := strings.TrimSpace(ch[KeyHTTPUserAgent])
+	ref := strings.TrimSpace(ch[KeyHTTPReferrer])
+	if rawHeader == "" && ua == "" && ref == "" {
+		// Fast path: no per-channel header fields at all, so skip the map entirely.
+		return ""
+	}
+	hdrs := make(map[string]string)
+	setHeader := func(k, v string) {
+		k = strings.ToLower(headerIdentityASCIITrim(k))
+		v = headerIdentityASCIITrim(v)
+		if k == "" {
+			return
+		}
+		// Every explicit assignment records the effective value, including an empty
+		// one. source.ParseCustomHeaders keeps a `Name=`/`Name:` line as a present
+		// header with an empty value, and the request pipeline sends that empty header
+		// instead of the value it would otherwise inherit from the source, config
+		// defaults or the built-in User-Agent. Dropping `Name=` when no earlier value
+		// existed made a channel that explicitly clears a header collide with one that
+		// inherits it, even though the two requests differ.
+		hdrs[k] = v
+	}
+	if rawHeader != "" {
+		if strings.ContainsRune(rawHeader, '\r') {
+			rawHeader = headerIdentityNewlineReplacer.Replace(rawHeader)
+		}
+		for line := range strings.SplitSeq(rawHeader, "\n") {
+			line = headerIdentityASCIITrim(line)
+			if line == "" {
+				continue
+			}
+			if firstK, firstV, delim, ok := splitHeaderIdentityKV(line, headerIdentityASCIITrim); ok && delim == ':' {
+				setHeader(firstK, firstV)
+				continue
+			}
+			var curKey string
+			rest := line
+			for rest != "" {
+				var seg string
+				if idx := strings.IndexByte(rest, ';'); idx >= 0 {
+					seg = headerIdentityASCIITrim(rest[:idx])
+					rest = headerIdentityASCIITrim(rest[idx+1:])
+				} else {
+					seg = headerIdentityASCIITrim(rest)
+					rest = ""
+				}
+				if seg == "" {
+					continue
+				}
+				k, v, _, ok := splitHeaderIdentityKV(seg, headerIdentityASCIITrim)
+				if !ok {
+					if curKey != "" {
+						// Match m3u.ParseCustomHeaders / visitCustomHeaderLine: a continuation
+						// segment always retains its "; " separator, even when the preceding
+						// assignment was empty (e.g. "X-Token=;flag" -> "; flag", distinct from
+						// "X-Token=flag" -> "flag").
+						hdrs[curKey] = hdrs[curKey] + "; " + seg
+					}
+					continue
+				}
+				lk := strings.ToLower(k)
+				if _, wholeLine := headerIdentitySemicolonValues[lk]; wholeLine {
+					val := v
+					if rest != "" {
+						if val != "" {
+							val = val + "; " + rest
+						} else {
+							val = rest
+						}
+					}
+					setHeader(lk, val)
+					break
+				}
+				setHeader(lk, v)
+				curKey = lk
+			}
+		}
+	}
+	if ua != "" {
+		// http-user-agent overrides a raw in-header User-Agent value, but not an
+		// explicit empty one: the empty assignment wins on the wire (it suppresses
+		// the default User-Agent), so it must keep its own fingerprint.
+		if cur, exists := hdrs["user-agent"]; !exists || cur != "" {
+			hdrs["user-agent"] = ua
+		}
+	}
+	if ref != "" {
+		hdrs["referer"] = ref
+	}
+	if len(hdrs) == 0 {
+		return ""
+	}
+	var keyScratch [8]string
+	keys := keyScratch[:0]
+	size := len("hdr:") - 1 // No newline before the first header.
+	for k, v := range hdrs {
+		keys = append(keys, k)
+		size += len(k) + len(": ") + len(v) + 1
+	}
+	slices.Sort(keys)
+	var b strings.Builder
+	b.Grow(size)
+	b.WriteString("hdr:")
+	for i, k := range keys {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(k)
+		b.WriteString(": ")
+		b.WriteString(hdrs[k])
+	}
+	return b.String()
+}
+
+// LegacyRequestHeaderIdentity reproduces, byte for byte, the request-header fingerprint this
+// package computed at revision 3625505e, before explicit empty header clears ("X-Token=") and
+// empty continuation delimiters ("X-Token=;flag") were distinguished. At that revision an
+// assignment with an empty value was dropped unless it overrode an earlier value or named
+// User-Agent, an empty continuation segment was appended without its "; " delimiter, and a
+// whole-line "Name:" always won. It exists only so the store's one-time key migration can find
+// keys written by those older builds; it must never be used to derive a new identity.
+//
+// In particular, "X-Token=;flag" fingerprints as "hdr:x-token: flag" here (the empty assignment
+// is dropped, so the continuation has no previous value to extend), while the current
+// RequestHeaderIdentity records the explicit empty assignment and produces
+// "hdr:x-token: ; flag". The two must differ or the migration skips exactly the keys written by
+// 3625505e.
+func (ch Channel) LegacyRequestHeaderIdentity() string {
 	if ch == nil {
 		return ""
 	}
@@ -263,7 +409,6 @@ func (ch Channel) RequestHeaderIdentity() string {
 	ua := strings.TrimSpace(ch[KeyHTTPUserAgent])
 	ref := strings.TrimSpace(ch[KeyHTTPReferrer])
 	if rawHeader == "" && ua == "" && ref == "" {
-		// Fast path: no per-channel header fields at all, so skip the map entirely.
 		return ""
 	}
 	hdrs := make(map[string]string)
@@ -274,17 +419,6 @@ func (ch Channel) RequestHeaderIdentity() string {
 			return
 		}
 		if v == "" {
-			// A later empty assignment overrides an earlier value on the wire: the
-			// header is then present with an empty value, which must fingerprint differently
-			// from the same header carrying the overridden value AND from an absent header.
-			// The RFC 9110 colon spelling ("Cookie:") is an explicit clear, so it also counts
-			// when no earlier value was set: it suppresses a header inherited from the source
-			// or config defaults, and must not collide with a channel that inherits it.
-			// The "Name=" spelling carries no such intent, so without an earlier assignment it
-			// adds nothing — except for User-Agent: the request pipeline always defaults an
-			// absent User-Agent to the configured/browser UA, while an explicit empty one
-			// suppresses the header on the wire, so the two requests (and outcomes) must stay
-			// distinct.
 			if explicitClear {
 				hdrs[k] = ""
 				return
@@ -305,7 +439,7 @@ func (ch Channel) RequestHeaderIdentity() string {
 			if line == "" {
 				continue
 			}
-			if firstK, firstV, delim, ok := splitHeaderIdentityKV(line); ok && delim == ':' {
+			if firstK, firstV, delim, ok := splitHeaderIdentityKV(line, strings.TrimSpace); ok && delim == ':' {
 				setHeader(firstK, firstV, true)
 				continue
 			}
@@ -323,7 +457,7 @@ func (ch Channel) RequestHeaderIdentity() string {
 				if seg == "" {
 					continue
 				}
-				k, v, delim, ok := splitHeaderIdentityKV(seg)
+				k, v, delim, ok := splitHeaderIdentityKV(seg, strings.TrimSpace)
 				if !ok {
 					if curKey != "" {
 						if prev := hdrs[curKey]; prev != "" {
@@ -353,9 +487,8 @@ func (ch Channel) RequestHeaderIdentity() string {
 		}
 	}
 	if ua != "" {
-		// http-user-agent overrides a raw in-header User-Agent value, but not an
-		// explicit empty one: the empty assignment wins on the wire (it suppresses
-		// the default User-Agent), so it must keep its own fingerprint.
+		// This build never let http-user-agent override an explicit empty in-header
+		// User-Agent, only an absent or non-empty one.
 		if cur, exists := hdrs["user-agent"]; !exists || cur != "" {
 			hdrs["user-agent"] = ua
 		}
@@ -366,16 +499,12 @@ func (ch Channel) RequestHeaderIdentity() string {
 	if len(hdrs) == 0 {
 		return ""
 	}
-	var keyScratch [8]string
-	keys := keyScratch[:0]
-	size := len("hdr:") - 1 // No newline before the first header.
-	for k, v := range hdrs {
+	keys := make([]string, 0, len(hdrs))
+	for k := range hdrs {
 		keys = append(keys, k)
-		size += len(k) + len(": ") + len(v) + 1
 	}
 	slices.Sort(keys)
 	var b strings.Builder
-	b.Grow(size)
 	b.WriteString("hdr:")
 	for i, k := range keys {
 		if i > 0 {

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 const sniffPlaylistBody = "#EXTM3U\n#EXTINF:-1,News\nhttps://example.com/news\n"
@@ -84,6 +85,44 @@ func TestSnifferPreservesExplicitRange(t *testing.T) {
 	ranges := server.recorded()
 	if len(ranges) != 1 || ranges[0] != "bytes=0-9" {
 		t.Fatalf("range headers = %v, want exactly the caller's Range", ranges)
+	}
+}
+
+func TestSnifferDoesNotCacheInconclusivePartialM3U(t *testing.T) {
+	const (
+		m3uHeader = "#EXTM3U\n"
+		full      = m3uHeader + "#EXT-X-TARGETDURATION:8\n#EXTINF:8,\nsegment.ts\n"
+	)
+	for _, explicit := range []bool{false, true} {
+		t.Run(fmt.Sprintf("explicit range %t", explicit), func(t *testing.T) {
+			server := newSniffRangeServer(t, func(w http.ResponseWriter, _ *http.Request, ranged bool) {
+				if ranged {
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(m3uHeader)-1, len(full)))
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = io.WriteString(w, m3uHeader)
+					return
+				}
+				_, _ = io.WriteString(w, full)
+			})
+			sniffer := NewPlaylistSniffer(server.srv.Client())
+			var headers map[string]string
+			wantKind, wantCacheable := SniffOutcomeSingleStream, true
+			wantRanges := []string{"bytes=0-65535", ""}
+			if explicit {
+				headers = map[string]string{"Range": "bytes=0-7"}
+				wantKind, wantCacheable = SniffOutcomeRejected, false
+				wantRanges = []string{"bytes=0-7", "bytes=0-7"}
+			}
+			for range 2 {
+				got := sniffer.Sniff(t.Context(), server.srv.URL, headers, "")
+				if got.Kind != wantKind || got.Cacheable != wantCacheable {
+					t.Fatalf("classification = %+v, want %s (cacheable %t)", got, wantKind, wantCacheable)
+				}
+			}
+			if got := server.recorded(); !slices.Equal(got, wantRanges) {
+				t.Fatalf("requests carried ranges %q, want %q", got, wantRanges)
+			}
+		})
 	}
 }
 
@@ -298,5 +337,168 @@ func TestSnifferExplicitRangeRejectsTruncatedRangedGzip(t *testing.T) {
 	ranges := server.recorded()
 	if len(ranges) != 1 || ranges[0] != "bytes=0-65535" {
 		t.Fatalf("range headers = %v, want exactly the caller's Range", ranges)
+	}
+}
+
+func TestSnifferDoesNotCacheInconclusiveCappedRetry(t *testing.T) {
+	const header = "#EXTM3U\n"
+	prefix := header + "#" + strings.Repeat(" ", maxSniffPrefixBytes-len(header)-2) + "\n"
+	full := prefix + "#EXT-X-TARGETDURATION:8\n#EXTINF:8,\nseg.ts\n"
+	server := newSniffRangeServer(t, func(w http.ResponseWriter, _ *http.Request, ranged bool) {
+		if ranged {
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(prefix)-1, len(full)))
+			w.WriteHeader(http.StatusPartialContent)
+			io.WriteString(w, prefix)
+			return
+		}
+		io.WriteString(w, full)
+	})
+	sniffer := NewPlaylistSniffer(server.srv.Client())
+	for range 2 {
+		if got := sniffer.Sniff(t.Context(), server.srv.URL, nil, ""); got.Kind != SniffOutcomeRejected || got.Cacheable {
+			t.Errorf("capped retry = %+v, want uncacheable inconclusive outcome", got)
+		}
+	}
+	if got := server.recorded(); !slices.Equal(got, []string{"bytes=0-65535", "", "bytes=0-65535", ""}) {
+		t.Errorf("origin ranges = %q, want two independent ranged probes and full retries", got)
+	}
+}
+
+func TestSnifferDoesNotClassifyNonzeroRangeAsHLS(t *testing.T) {
+	const manifest = "#EXTM3U\n#EXT-X-TARGETDURATION:8\n#EXTINF:8,\nseg.ts\n"
+	for _, offset := range []int{0, 100} {
+		t.Run(fmt.Sprint(offset), func(t *testing.T) {
+			server := newSniffRangeServer(t, func(w http.ResponseWriter, _ *http.Request, _ bool) {
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/500", offset, offset+len(manifest)-1))
+				w.WriteHeader(http.StatusPartialContent)
+				io.WriteString(w, manifest)
+			})
+			sniffer := NewPlaylistSniffer(server.srv.Client())
+			rangeHeader := fmt.Sprintf("bytes=%d-", offset)
+			wantKind, wantCache := SniffOutcomeRejected, false
+			wantRanges := []string{rangeHeader, rangeHeader}
+			if offset == 0 {
+				wantKind, wantCache = SniffOutcomeSingleStream, true
+				wantRanges = wantRanges[:1]
+			}
+			for range 2 {
+				if got := sniffer.Sniff(t.Context(), server.srv.URL, map[string]string{"Range": rangeHeader}, ""); got.Kind != wantKind || got.Cacheable != wantCache {
+					t.Errorf("classification = %+v, want %s (cacheable %t)", got, wantKind, wantCache)
+				}
+			}
+			if got := server.recorded(); !slices.Equal(got, wantRanges) {
+				t.Errorf("origin ranges = %q, want %q", got, wantRanges)
+			}
+		})
+	}
+}
+
+func TestSnifferRejectsMismatchedContentRangeSpan(t *testing.T) {
+	const manifest = "#EXTM3U\n#EXT-X-TARGETDURATION:8\n#EXTINF:8,\nseg.ts\n"
+	var gzipped bytes.Buffer
+	zw := gzip.NewWriter(&gzipped)
+	if _, err := io.WriteString(zw, manifest); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		name         string
+		contentRange string
+		chunked      bool
+		gzip         bool
+	}{
+		{"longer than declared span with content-length", "bytes 0-1/100", false, false},
+		{"longer than declared span chunked", "bytes 0-1/100", true, false},
+		{"shorter than declared span at EOF", fmt.Sprintf("bytes 0-%d/200", len(manifest)+20), true, false},
+		{"gzip longer than declared span", "bytes 0-1/100", true, true},
+		{"gzip shorter than declared span", fmt.Sprintf("bytes 0-%d/200", gzipped.Len()+20), true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newSniffRangeServer(t, func(w http.ResponseWriter, _ *http.Request, ranged bool) {
+				if !ranged {
+					_, _ = io.WriteString(w, manifest)
+					return
+				}
+				w.Header().Set("Content-Range", tc.contentRange)
+				if tc.gzip {
+					w.Header().Set("Content-Encoding", "gzip")
+				}
+				w.WriteHeader(http.StatusPartialContent)
+				if tc.chunked {
+					w.(http.Flusher).Flush()
+				}
+				if tc.gzip {
+					_, _ = w.Write(gzipped.Bytes())
+				} else {
+					_, _ = io.WriteString(w, manifest)
+				}
+			})
+
+			// Explicit range: must reject and NEVER cache across repeated probes.
+			sniffer := NewPlaylistSniffer(server.srv.Client())
+			headers := map[string]string{"Range": "bytes=0-65535"}
+			for i := range 2 {
+				got := sniffer.Sniff(t.Context(), server.srv.URL, headers, "")
+				if got.Kind != SniffOutcomeRejected || got.Cacheable {
+					t.Fatalf("explicit range probe %d = %+v, want uncacheable rejection", i+1, got)
+				}
+			}
+			if got := server.recorded(); !slices.Equal(got, []string{"bytes=0-65535", "bytes=0-65535"}) {
+				t.Fatalf("explicit range probes = %q, want 2 uncached requests", got)
+			}
+
+			// Synthetic range: must reject the contradictory 206 and retry without Range.
+			sniffer.ClearCache()
+			got := sniffer.Sniff(t.Context(), server.srv.URL, nil, "")
+			if got.Kind != SniffOutcomeSingleStream || !got.Cacheable {
+				t.Fatalf("synthetic range retry outcome = %+v, want cacheable HLS after full retry", got)
+			}
+			if got := server.recorded(); !slices.Equal(got, []string{"bytes=0-65535", "bytes=0-65535", "bytes=0-65535", ""}) {
+				t.Fatalf("origin ranges after synthetic retry = %q", got)
+			}
+		})
+	}
+}
+
+func TestSnifferReturnsImmediatelyOnDecisiveCappedOpenStream(t *testing.T) {
+	const lead = "#EXTM3U\n#EXT-X-TARGETDURATION:8\n#EXTINF:8,\nseg.ts\n"
+	pad := "#" + strings.Repeat("a", maxSniffPrefixBytes-len(lead)-2) + "\n"
+	payload := lead + pad
+	if len(payload) != maxSniffPrefixBytes {
+		t.Fatalf("payload len = %d, want %d", len(payload), maxSniffPrefixBytes)
+	}
+
+	streamClosed := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, payload)
+		w.(http.Flusher).Flush()
+		// Hold the connection open after delivering exactly maxSniffPrefixBytes.
+		<-r.Context().Done()
+		close(streamClosed)
+	}))
+	t.Cleanup(srv.Close)
+
+	client := srv.Client()
+	client.Timeout = 5 * time.Second
+	sniffer := NewPlaylistSniffer(client)
+
+	start := time.Now()
+	out := sniffer.Sniff(t.Context(), srv.URL, nil, "")
+	elapsed := time.Since(start)
+	if out.Kind != SniffOutcomeSingleStream || !out.Cacheable {
+		t.Fatalf("open stream outcome = %+v, want cacheable single_stream", out)
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("Sniff blocked for %v waiting for extra probe byte on a decisive HLS prefix", elapsed)
+	}
+	select {
+	case <-streamClosed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Sniff left the open stream handler running after returning")
 	}
 }

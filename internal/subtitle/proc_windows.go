@@ -60,12 +60,19 @@ func asrCommandContext(ctx context.Context, bin string, args []string) (*exec.Cm
 	return cmd, nil
 }
 
+// startSubprocess requires a kill-on-close Job Object because subtitle helpers
+// (including cmd.exe Whisper shims and ffmpeg) may spawn descendants that must
+// be terminated when the direct helper exits.
 func startSubprocess(cmd *exec.Cmd) (func(), error) {
-	return winproc.StartInOptionalJob(cmd)
+	return winproc.StartInKillOnCloseJob(cmd)
 }
 
-// The job release handles descendants on Windows.
-func killSubprocessDescendants(cmd *exec.Cmd) {}
+// waitSubprocess waits through the job guard. WaitInJob releases the
+// kill-on-close job as soon as the root exits, so descendants cannot hold
+// inherited stdout open past the helper's exit.
+func waitSubprocess(cmd *exec.Cmd, release func()) error {
+	return winproc.WaitInJob(cmd, release)
+}
 
 func configureSubprocess(cmd *exec.Cmd) {
 	winproc.ConfigureMediaProcess(cmd, commandWaitDelay)

@@ -159,7 +159,7 @@ public class AudioRendererPlayer: AudioOutput {
             for _ in 0 ..< extraFrames {
                 guard let next = source?.getAudioOutputRender() else { break }
                 guard next.numberOfSamples > 0 else { continue }
-                guard next.audioFormat == first.audioFormat else {
+                guard next.audioFormat == first.audioFormat, next.presentationOffset == first.presentationOffset else {
                     pendingFrame = next
                     break
                 }
@@ -177,8 +177,8 @@ public class AudioRendererPlayer: AudioOutput {
                 if needsAnchor {
                     // Wait for a real sample before starting the clock. Live inputs can begin at any PTS.
                     needsAnchor = false
-                    synchronizer.setRate(desiredRate, time: frame.cmtime)
-                    source?.setAudio(time: frame.cmtime, position: -1)
+                    synchronizer.setRate(desiredRate, time: frame.presentationTime)
+                    source?.setAudio(time: frame.presentationTime, position: -1)
                 }
                 #if !os(macOS)
                 if AVAudioSession.sharedInstance().preferredInputNumberOfChannels != channelCount {

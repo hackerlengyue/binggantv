@@ -43,8 +43,10 @@ func TestWave12LaneBMediaCoreTranslations(t *testing.T) {
 					t.Errorf("missing core translation for %q", key)
 					continue
 				}
-				if !slices.Equal(formatVerbs(key), formatVerbs(value)) {
-					t.Errorf("format placeholders differ: %q -> %q", key, value)
+				kv, kerr := parseFormatArgSpec(key)
+				vv, verr := parseFormatArgSpec(value)
+				if kerr != nil || verr != nil || !slices.Equal(kv, vv) {
+					t.Errorf("format placeholders differ: %q (%v) -> %q (%v)", key, kerr, value, verr)
 				}
 				switch opt.Code {
 				case LangZhHans, LangZhHant, LangZhHK, LangJa:

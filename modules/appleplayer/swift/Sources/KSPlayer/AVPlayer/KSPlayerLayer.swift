@@ -8,6 +8,7 @@
 import AVFoundation
 import AVKit
 import MediaPlayer
+import os
 #if canImport(UIKit)
 import UIKit
 #else
@@ -101,13 +102,16 @@ open class KSPlayerLayer: NSObject {
 
     public var player: MediaPlayerProtocol {
         didSet {
+            let replacement = player
+            let stopGeneration = self.stopGeneration.withLock { $0 }
             KSLog("player is \(player)")
             // The replaced engine (e.g. after an engine fallback) must stop
             // reporting into this layer and release its decoder/network/audio
             // resources instead of running on in the background.
             if oldValue !== player {
                 hasStartedPreparing = false
-                seekGeneration &+= 1
+                needsEOFRewind = false
+                cancelEngineSeek()
                 oldValue.delegate = nil
                 oldValue.shutdown()
             }
@@ -118,7 +122,6 @@ open class KSPlayerLayer: NSObject {
                 oldController.stop(restoreUserInterface: false)
                 isPipActive = false
             }
-            state = .initialized
             runOnMainThread { [weak self] in
                 guard let self else { return }
                 if let oldView = oldValue.view, let superview = oldView.superview, let view = player.view {
@@ -148,36 +151,53 @@ open class KSPlayerLayer: NSObject {
             player.isMuted = oldValue.isMuted
             player.delegate = self
             player.contentMode = oldValue.contentMode
-            if isAutoPlay || pendingSeekTime != nil {
-                prepareToPlay()
+            state = .initialized
+            runOnMainThread { [weak self] in
+                guard let self, self.player === replacement, self.stopGeneration.withLock({ $0 == stopGeneration }),
+                      self.state == .initialized, !self.hasStartedPreparing,
+                      self.isAutoPlay || self.pendingSeekTime != nil else { return }
+                if self.isAutoPlay, self.pendingSeekTime == nil {
+                    self.prepareForPlay(intent: self.playbackIntent.current)
+                } else {
+                    self.prepareOnMainThread()
+                }
             }
         }
     }
 
     public private(set) var url: URL {
         didSet {
-            let firstPlayerType: MediaPlayerProtocol.Type
-            if isWirelessRouteActive {
-                // airplay的话，默认使用KSAVPlayer
-                firstPlayerType = KSAVPlayer.self
-            } else {
-                firstPlayerType = Self.firstPlayerType(for: options)
+            let newURL = url
+            runOnMainThread { [weak self] in
+                guard let self, self.url == newURL else { return }
+                self.updatePlayer(previousURL: oldValue)
             }
-            if type(of: player) == firstPlayerType {
-                if url == oldValue {
-                    if isAutoPlay {
-                        play()
-                    }
-                } else {
-                    stop(resetPlaybackSettings: false)
-                    player.replace(url: url, options: options)
-                    if isAutoPlay {
-                        prepareToPlay()
-                    }
+        }
+    }
+
+    @MainActor
+    private func updatePlayer(previousURL: URL, playsRetainedItem: Bool = true) {
+        let firstPlayerType = isWirelessRouteActive ? KSAVPlayer.self : Self.firstPlayerType(for: options)
+        if type(of: player) == firstPlayerType {
+            if url == previousURL {
+                if playsRetainedItem, isAutoPlay {
+                    playOnMainThread(intent: appliedPlaybackIntent, rewindsAtEOF: true)
                 }
             } else {
-                stop(resetPlaybackSettings: false)
-                player = firstPlayerType.init(url: url, options: options)
+                tearDownPlayback(resetPlaybackSettings: false)
+                player.replace(url: url, options: options)
+                let generation = stopGeneration.withLock { $0 }
+                state = .initialized
+                if isAutoPlay, !hasStartedPreparing, stopGeneration.withLock({ $0 == generation }) {
+                    prepareForPlay(intent: playbackIntent.current)
+                }
+            }
+        } else {
+            playbackIntent.submitRestart { [weak self] replacementIntent in
+                guard let self else { return }
+                self.applyReplacementIntent(replacementIntent)
+                self.tearDownPlayback(resetPlaybackSettings: false)
+                self.player = firstPlayerType.init(url: self.url, options: self.options)
             }
         }
     }
@@ -185,25 +205,67 @@ open class KSPlayerLayer: NSObject {
     /// 播发器的几种状态
 
     public private(set) var state = KSPlayerState.initialized {
-        willSet {
-            if state != newValue {
+        didSet {
+            let newState = state
+            if oldValue != newState {
                 runOnMainThread { [weak self] in
                     guard let self else { return }
-                    KSLog("playerStateDidChange - \(newValue)")
-                    self.delegate?.player(layer: self, state: newValue)
+                    KSLog("playerStateDidChange - \(newState)")
+                    self.delegate?.player(layer: self, state: newState)
                 }
             }
         }
     }
 
     open func prepareToPlay() {
-        hasStartedPreparing = true
-        state = .preparing
-        startTime = CACurrentMediaTime()
-        bufferedCount = 0
-        player.prepareToPlay()
+        if Thread.isMainThread, MainActor.assumeIsolated({
+            guard let intent = playPreparationIntent else { return false }
+            playPreparationIntent = nil
+            if playbackIntent.isCurrent(intent) { prepareOnMainThread() }
+            return true
+        }) {
+            return
+        }
+        playbackIntent.submitRestart(bindsMedia: true) { [weak self] replacementIntent in
+            guard let self else { return }
+            self.applyReplacementIntent(replacementIntent)
+            self.prepareOnMainThread()
+        }
     }
 
+    @MainActor
+    private func prepareOnMainThread() {
+        guard !playbackIntent.isStopping else { return }
+        cancelEngineSeek()
+        needsEOFRewind = false
+        let engine = player
+        let generation = stopGeneration.withLock { $0 }
+        hasStartedPreparing = true
+        state = .preparing
+        guard player === engine, stopGeneration.withLock({ $0 == generation }), !playbackIntent.isStopping else { return }
+        startTime = CACurrentMediaTime()
+        bufferedCount = 0
+        engine.prepareToPlay()
+    }
+
+    private let playbackIntent: PlaybackIntentSequence
+    @MainActor private var playPreparationIntent: UInt64?
+    // Automatic work can use an applied intent only while it remains current.
+    @MainActor private var appliedPlaybackIntent: UInt64 = 0
+
+    @MainActor
+    private func applyReplacementIntent(_ intent: UInt64?) {
+        if let intent, playbackIntent.isCurrent(intent) {
+            appliedPlaybackIntent = intent
+        }
+    }
+
+    // The engine can read a queued layer command before main applies it.
+    @MainActor
+    func pendingPlaybackState(for engine: KSMEPlayer) -> MediaPlaybackState? {
+        guard player === engine else { return nil }
+        return playbackIntent.pendingState(after: appliedPlaybackIntent)
+    }
     private var timer: Timer?
     /// Serialises the generation against off-main `play()`/`pause()` calls;
     /// timer mutation itself stays on the main thread.
@@ -288,10 +350,17 @@ open class KSPlayerLayer: NSObject {
     private var isWirelessRouteActive = false
     private var bufferedCount = 0
     private var pendingSeekTime: TimeInterval?
+    private var pendingSeekSubmission: UInt64?
+    private var engineSeekSubmission: UInt64?
+    private var needsEOFRewind = false
+    @MainActor private var deferredEOFPlay: (seek: UInt64, intent: UInt64)?
+    private var isTearingDown = false
     private var seekGeneration: UInt64 = 0
+    private let stopGeneration = OSAllocatedUnfairLock(initialState: UInt64(0))
     private var startTime: TimeInterval = 0
     public init(url: URL, isAutoPlay: Bool = KSOptions.isAutoPlay, options: KSOptions, delegate: KSPlayerLayerDelegate? = nil) {
         self.url = url
+        playbackIntent = PlaybackIntentSequence(initialMediaURL: url)
         self.options = options
         self.delegate = delegate
         player = Self.firstPlayerType(for: options).init(url: url, options: options)
@@ -366,19 +435,28 @@ open class KSPlayerLayer: NSObject {
     }
 
     public func set(url: URL, options: KSOptions) {
-        self.options = options
-        runOnMainThread {
+        playbackIntent.submitMediaUpdate(url: url) { [weak self] replacementIntent in
+            guard let self else { return }
+            self.applyReplacementIntent(replacementIntent)
+            self.options = options
             self.url = url
         }
     }
 
     public func set(urls: [URL], options: KSOptions) {
-        self.options = options
-        self.urls.removeAll()
-        self.urls.append(contentsOf: urls)
-        if let first = urls.first {
-            runOnMainThread {
-                self.url = first
+        playbackIntent.submitPlaylistCommand { [weak self] command in
+            guard let self else { return }
+            self.urls = urls
+            self.playbackIntent.submitMediaUpdate(url: urls.first, playlistEdit: command) { replacementIntent in
+                self.options = options
+                if let first = urls.first {
+                    self.applyReplacementIntent(replacementIntent)
+                    if first == self.url {
+                        self.updatePlayer(previousURL: first, playsRetainedItem: false)
+                    } else {
+                        self.url = first
+                    }
+                }
             }
         }
     }
@@ -438,6 +516,38 @@ open class KSPlayerLayer: NSObject {
     #endif
 
     open func play() {
+        playbackIntent.submit(.playing) { [weak self] intent in
+            guard let self else { return }
+            self.playbackIntent.afterMediaUpdates { [weak self] in
+                guard let self, self.playbackIntent.isCurrent(intent) else { return }
+                self.appliedPlaybackIntent = intent
+                self.playOnMainThread(intent: intent, rewindsAtEOF: true)
+            }
+        }
+    }
+
+    @MainActor
+    private func prepareForPlay(intent: UInt64) {
+        guard playbackIntent.isCurrent(intent), !playbackIntent.isStopping else { return }
+        let previousIntent = playPreparationIntent
+        playPreparationIntent = intent
+        prepareToPlay()
+        playPreparationIntent = previousIntent
+    }
+
+    @MainActor
+    private func playOnMainThread(intent: UInt64, rewindsAtEOF: Bool = false) {
+        guard playbackIntent.isCurrent(intent), !playbackIntent.isStopping else { return }
+        if rewindsAtEOF, needsEOFRewind {
+            if let seek = playbackIntent.pendingSeek {
+                deferredEOFPlay = (seek, intent)
+                return
+            }
+            if state != .error, hasStartedPreparing, player.isReadyToPlay {
+                seekReadyPlayer(time: 0, autoPlay: true, intent: intent) { _ in }
+                return
+            }
+        }
         setPlaybackSleepPrevention(true)
         isAutoPlay = true
         // A retry after a mid-stream error or a stopped layer must reopen the
@@ -448,19 +558,17 @@ open class KSPlayerLayer: NSObject {
             // Announce the pending prepare before the engine runs. A
             // `prepareToPlay()` that synchronously reports `.error` or ready
             // must win; the state below must not overwrite it afterwards.
-            state = .preparing
-            prepareToPlay()
+            let generation = stopGeneration.withLock { $0 }
+            // Dispatch through the override under the already-applied Play
+            // intent. A newer queued Stop must still win over this prepare.
+            prepareForPlay(intent: intent)
+            guard stopGeneration.withLock({ $0 == generation }), playbackIntent.isCurrent(intent) else { return }
         }
         if !needsPrepare, player.isReadyToPlay {
-            if state == .playedToTheEnd {
-                seekReadyPlayer(time: 0, autoPlay: false) { [weak self] finished in
-                    if finished {
-                        self?.player.play()
-                    }
-                }
-            } else {
-                player.play()
-            }
+            player.play()
+            // Play records the engine's resume intent during a seek.
+            // changeLoadState publishes playback when that intent takes effect.
+            guard playbackIntent.isCurrent(intent), player.playbackState != .seeking else { return }
             startPlaybackTimer()
         }
         if !needsPrepare {
@@ -469,22 +577,37 @@ open class KSPlayerLayer: NSObject {
             // Only a still-pending prepare becomes buffering.
             state = .buffering
         }
-        if options.registerRemoteControll {
-            MPNowPlayingInfoCenter.default().playbackState = .playing
-            MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyElapsedPlaybackTime] = player.currentPlaybackTime
-            MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] = player.playbackRate
-        }
+        guard playbackIntent.isCurrent(intent) else { return }
+        updateRemotePlayingInfo()
         if #available(tvOS 14.0, *) {
             KSPictureInPictureController.mute()
         }
     }
 
+    @MainActor
+    private func updateRemotePlayingInfo() {
+        guard options.registerRemoteControll else { return }
+        let center = MPNowPlayingInfoCenter.default()
+        center.playbackState = .playing
+        center.nowPlayingInfo?[MPNowPlayingInfoPropertyElapsedPlaybackTime] = player.currentPlaybackTime
+        center.nowPlayingInfo?[MPNowPlayingInfoPropertyPlaybackRate] = player.playbackRate
+    }
+
     open func pause() {
+        playbackIntent.submit(.paused) { [weak self] intent in
+            self?.pauseOnMainThread(intent: intent)
+        }
+    }
+
+    @MainActor
+    private func pauseOnMainThread(intent: UInt64) {
+        appliedPlaybackIntent = intent
         isAutoPlay = false
-        seekGeneration &+= 1
         player.pause()
+        guard playbackIntent.isCurrent(intent) else { return }
         pausePlaybackTimer()
         state = .paused
+        guard playbackIntent.isCurrent(intent) else { return }
         if options.registerRemoteControll {
             MPNowPlayingInfoCenter.default().playbackState = .paused
             MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyElapsedPlaybackTime] = player.currentPlaybackTime
@@ -493,15 +616,33 @@ open class KSPlayerLayer: NSObject {
         setPlaybackSleepPrevention(false)
     }
 
-    public func stop() {
-        stop(resetPlaybackSettings: true)
+    func cancelPendingSourceCommands() {
+        playbackIntent.invalidateSourceCommands()
     }
 
-    private func stop(resetPlaybackSettings: Bool) {
+    public func stop() {
+        playbackIntent.submit(.stopped) { [weak self] intent in
+            guard let self else { return }
+            self.appliedPlaybackIntent = intent
+            self.tearDownPlayback(resetPlaybackSettings: true)
+            self.state = .initialized
+        }
+    }
+
+    @MainActor
+    private func tearDownPlayback(resetPlaybackSettings: Bool) {
+        isTearingDown = true
+        defer { isTearingDown = false }
         KSLog("stop Player")
         hasStartedPreparing = false
-        seekGeneration &+= 1
+        needsEOFRewind = false
+        stopGeneration.withLock { $0 &+= 1 }
+        cancelEngineSeek()
         pendingSeekTime = nil
+        pendingSeekSubmission = nil
+        deferredEOFPlay = nil
+        startTime = 0
+        bufferedCount = 0
         stopPlaybackTimer()
         #if os(macOS)
         if isPipActive {
@@ -510,9 +651,7 @@ open class KSPlayerLayer: NSObject {
             controller.stop(restoreUserInterface: false)
         }
         #endif
-        state = .initialized
         player.shutdown()
-        bufferedCount = 0
         if resetPlaybackSettings {
             player.playbackRate = 1
             player.playbackVolume = 1
@@ -523,34 +662,109 @@ open class KSPlayerLayer: NSObject {
         setPlaybackSleepPrevention(false)
     }
 
+    private func cancelEngineSeek() {
+        seekGeneration &+= 1
+        if let engineSeekSubmission { playbackIntent.settleSeek(engineSeekSubmission) }
+        engineSeekSubmission = nil
+    }
+
     open func seek(time: TimeInterval, autoPlay: Bool, completion: @escaping ((Bool) -> Void)) {
         guard time.isFinite else {
-            completion(false)
+            runOnMainThread { completion(false) }
             return
         }
-        if player.isReadyToPlay, player.seekable {
+        submitSeek(time: { _ in time }, autoPlay: autoPlay, completion: completion)
+    }
+
+    private func submitSeek(time: @escaping @MainActor (KSPlayerLayer) -> TimeInterval,
+                            autoPlay: Bool? = nil, completion: @escaping (Bool) -> Void) {
+        playbackIntent.submitMediaSeek { [weak self] request in
+            guard let self else {
+                completion(false)
+                return
+            }
+            guard self.playbackIntent.isCurrent(request) else {
+                self.rejectSeek(request.id, completion: completion)
+                return
+            }
+            self.seekOnMainThread(time: time(self), autoPlay: autoPlay ?? self.options.isSeekedAutoPlay,
+                                  submission: request.id, completion: completion)
+        }
+    }
+
+    @MainActor
+    private func seekOnMainThread(time: TimeInterval, autoPlay: Bool, submission: UInt64, completion: @escaping (Bool) -> Void) {
+        guard time.isFinite, playbackIntent.currentSeek == submission,
+              player.isReadyToPlay ? player.seekable : state != .error else {
+            rejectSeek(submission, completion: completion)
+            return
+        }
+        let intent = playbackIntent.applySeek(submission, autoPlay: autoPlay)
+        if let intent {
+            appliedPlaybackIntent = intent
+        }
+        if player.isReadyToPlay {
             pendingSeekTime = nil
-            seekReadyPlayer(time: time, autoPlay: autoPlay, completion: completion)
+            pendingSeekSubmission = nil
+            seekReadyPlayer(time: time, autoPlay: autoPlay && intent != nil, intent: appliedPlaybackIntent,
+                            submission: submission, completion: completion)
         } else {
             seekGeneration &+= 1
-            isAutoPlay = autoPlay
+            if intent != nil {
+                isAutoPlay = autoPlay
+            }
             pendingSeekTime = time
+            pendingSeekSubmission = submission
             completion(false)
         }
     }
 
-    private func seekReadyPlayer(time: TimeInterval, autoPlay: Bool, resumeOnFailure: Bool = false, completion: @escaping (Bool) -> Void) {
+    @MainActor
+    private func rejectSeek(_ submission: UInt64, completion: (Bool) -> Void) {
+        playbackIntent.settleSeek(submission)
+        if let deferredEOFPlay, deferredEOFPlay.seek == submission {
+            self.deferredEOFPlay = nil
+            playOnMainThread(intent: deferredEOFPlay.intent, rewindsAtEOF: true)
+        }
+        completion(false)
+    }
+
+    @MainActor
+    private func seekReadyPlayer(time: TimeInterval, autoPlay: Bool, intent: UInt64, submission: UInt64? = nil, resumeOnFailure: Bool = false, completion: @escaping (Bool) -> Void) {
         seekGeneration &+= 1
         let generation = seekGeneration
+        engineSeekSubmission = submission
+        let submittedSeek = submission ?? playbackIntent.currentSeek
+        let source = playbackIntent.currentSource
         player.seek(time: time) { [weak self] finished in
-            guard let self, self.seekGeneration == generation else {
-                completion(false)
-                return
+            runOnMainThread { [weak self] in
+                guard let self, self.seekGeneration == generation else {
+                    completion(false)
+                    return
+                }
+                self.engineSeekSubmission = nil
+                if let submission { self.playbackIntent.settleSeek(submission) }
+                let deferredIntent = self.deferredEOFPlay.flatMap { $0.seek == submission ? $0.intent : nil }
+                if deferredIntent != nil { self.deferredEOFPlay = nil }
+                guard self.playbackIntent.currentSeek == submittedSeek,
+                      self.playbackIntent.currentSource == source else {
+                    completion(false)
+                    return
+                }
+                if finished { self.needsEOFRewind = false }
+                if let deferredIntent, self.playbackIntent.isCurrent(deferredIntent) {
+                    self.playOnMainThread(intent: deferredIntent, rewindsAtEOF: !finished)
+                } else if autoPlay, finished || resumeOnFailure {
+                    self.playOnMainThread(intent: intent)
+                }
+                if finished, submission != nil, self.state == .playedToTheEnd {
+                    self.isAutoPlay = false
+                    self.pausePlaybackTimer()
+                    self.setPlaybackSleepPrevention(false)
+                    self.state = .paused
+                }
+                completion(finished)
             }
-            if autoPlay, finished || resumeOnFailure {
-                self.play()
-            }
-            completion(finished)
         }
     }
 }
@@ -559,8 +773,10 @@ open class KSPlayerLayer: NSObject {
 
 extension KSPlayerLayer: MediaPlayerDelegate {
     public func readyToPlay(player: some MediaPlayerProtocol) {
-        guard player === self.player else { return }
+        guard player === self.player, !isTearingDown, !playbackIntent.isStopping else { return }
+        let generation = stopGeneration.withLock { $0 }
         state = .readyToPlay
+        guard player === self.player, stopGeneration.withLock({ $0 == generation }), !playbackIntent.isStopping else { return }
         #if os(macOS)
         runOnMainThread { [weak self] in
             guard let self else { return }
@@ -586,17 +802,25 @@ extension KSPlayerLayer: MediaPlayerDelegate {
         if options.registerRemoteControll {
             updateNowPlayingInfo()
         }
-        let target = pendingSeekTime
+        let submission = pendingSeekSubmission
+        let target = submission == nil || submission == playbackIntent.currentSeek ? pendingSeekTime : nil
         pendingSeekTime = nil
+        pendingSeekSubmission = nil
+        let intent = appliedPlaybackIntent
+        let shouldAutoPlay = isAutoPlay && playbackIntent.isCurrent(intent)
+        if !shouldAutoPlay {
+            player.pause()
+        }
         if let target, player.seekable {
-            seekReadyPlayer(time: target, autoPlay: isAutoPlay, resumeOnFailure: true) { _ in }
-        } else if isAutoPlay {
-            play()
+            seekReadyPlayer(time: target, autoPlay: shouldAutoPlay, intent: intent, submission: submission, resumeOnFailure: true) { _ in }
+        } else {
+            if let submission { playbackIntent.settleSeek(submission) }
+            if shouldAutoPlay { playOnMainThread(intent: intent) }
         }
     }
 
     public func changeLoadState(player: some MediaPlayerProtocol) {
-        guard player === self.player else { return }
+        guard player === self.player, !isTearingDown, !playbackIntent.isStopping else { return }
         guard player.playbackState != .seeking else { return }
         // A pause/play issued from the PiP window (KSMEPlayer) or by the
         // system controlling AVQueuePlayer changes the engine's playback state
@@ -612,13 +836,17 @@ extension KSPlayerLayer: MediaPlayerDelegate {
             }
             return
         }
-        if player.playbackState == .playing, state == .paused {
+        if player.playbackState == .playing, state == .paused || (state == .readyToPlay && isAutoPlay) {
             setPlaybackSleepPrevention(true)
             // Resume restarts the ticks the engine-driven pause stopped.
             if player.isReadyToPlay {
                 startPlaybackTimer()
             }
+            let intent = playbackIntent.current
             state = player.loadState == .playable ? .bufferFinished : .buffering
+            if playbackIntent.isCurrent(intent), player === self.player, player.playbackState == .playing {
+                updateRemotePlayingInfo()
+            }
         }
         if player.loadState == .playable, startTime > 0 {
             let diff = CACurrentMediaTime() - startTime
@@ -660,17 +888,17 @@ extension KSPlayerLayer: MediaPlayerDelegate {
     }
 
     public func changeBuffering(player: some MediaPlayerProtocol, progress: Int) {
-        guard player === self.player else { return }
+        guard player === self.player, !isTearingDown else { return }
         bufferingProgress = progress
     }
 
     public func playBack(player: some MediaPlayerProtocol, loopCount: Int) {
-        guard player === self.player else { return }
+        guard player === self.player, !isTearingDown else { return }
         self.loopCount = loopCount
     }
 
     public func finish(player: some MediaPlayerProtocol, error: Error?) {
-        guard player === self.player else { return }
+        guard player === self.player, !isTearingDown, !playbackIntent.isStopping else { return }
         if let error {
             let item = (player as? KSAVPlayer)?.player.currentItem
             let status = PlaybackHTTPError.statusCode(for: error, item: item)
@@ -680,7 +908,16 @@ extension KSPlayerLayer: MediaPlayerDelegate {
                 if pendingSeekTime == nil, player.seekable, position.isFinite, position > 0 {
                     pendingSeekTime = position
                 }
-                self.player = secondPlayerType.init(url: url, options: options)
+                let replacement = secondPlayerType.init(url: url, options: options)
+                let stopGeneration = self.stopGeneration.withLock { $0 }
+                self.player = replacement
+                // Error recovery must open the replacement even when the
+                // user paused startup and there is no seek to carry over.
+                if self.player === replacement, self.stopGeneration.withLock({ $0 == stopGeneration }),
+                   !hasStartedPreparing
+                {
+                    prepareOnMainThread()
+                }
                 return
             }
             KSLog(error as CustomStringConvertible)
@@ -690,27 +927,40 @@ extension KSPlayerLayer: MediaPlayerDelegate {
             // Deliver the error (message + HTTP status) before the `.error`
             // state transition, so the delegate never publishes a "failed"
             // snapshot with an empty error ahead of the real one.
-            runOnMainThread { [weak self] in
-                guard let self else { return }
-                delegate?.player(layer: self, finish: error)
-            }
+            let generation = stopGeneration.withLock { $0 }
+            delegate?.player(layer: self, finish: error)
+            guard player === self.player, stopGeneration.withLock({ $0 == generation }) else { return }
             state = .error
             return
         }
-        let duration = player.duration
-        runOnMainThread { [weak self] in
-            guard let self else { return }
-            delegate?.player(layer: self, currentTime: duration, totalTime: duration)
+        guard playbackIntent.canRecordEOF else { return }
+        needsEOFRewind = true
+        guard playbackIntent.canFinishMedia else { return }
+        let generation = stopGeneration.withLock { $0 }
+        let intent = playbackIntent.current
+        let seek = seekGeneration
+        let submittedSeek = playbackIntent.currentSeek
+        let source = playbackIntent.currentSource
+        func isCurrent() -> Bool {
+            player === self.player && stopGeneration.withLock { $0 == generation }
+                && seekGeneration == seek && playbackIntent.currentSeek == submittedSeek
+                && playbackIntent.isCurrent(intent) && playbackIntent.currentSource == source
+                && playbackIntent.canFinishMedia
         }
+        let duration = player.duration
+        delegate?.player(layer: self, currentTime: duration, totalTime: duration)
+        guard isCurrent() else { return }
         state = .playedToTheEnd
+        guard isCurrent() else { return }
+        delegate?.player(layer: self, finish: nil)
+        guard isCurrent() else { return }
         setPlaybackSleepPrevention(false)
         pausePlaybackTimer()
         bufferedCount = 1
-        runOnMainThread { [weak self] in
-            guard let self else { return }
-            delegate?.player(layer: self, finish: nil)
+        playbackIntent.afterMediaUpdates {
+            guard isCurrent() else { return }
+            self.moveInPlaylist(by: 1, finishing: source)
         }
-        nextPlayer()
     }
 }
 
@@ -785,23 +1035,42 @@ extension KSPlayerLayer {
         MPNowPlayingInfoCenter.default().nowPlayingInfo?[MPNowPlayingInfoPropertyCurrentLanguageOptions] = current
     }
 
-    private func nextPlayer() {
-        if urls.count > 1, let index = urls.firstIndex(of: url), index < urls.count - 1 {
-            isAutoPlay = true
-            url = urls[index + 1]
+    @MainActor
+    private func moveInPlaylist(by offset: Int, finishing source: PlaybackIntentSequence.Source? = nil, navigation: PlaybackIntentSequence.PlaylistCommand? = nil) {
+        guard let index = urls.firstIndex(of: url), urls.indices.contains(index + offset) else { return }
+        let url = urls[index + offset]
+        playbackIntent.submitMediaUpdate(url: url, finishing: source, navigation: navigation) { [weak self] replacementIntent in
+            guard let self else { return }
+            self.applyReplacementIntent(replacementIntent)
+            self.isAutoPlay = navigation.map(self.playbackIntent.playlistAutoplay(for:)) ?? true
+            // An inline Pause may already have run against the old item.
+            let pauseIntent = !self.isAutoPlay && self.state == .paused ? self.appliedPlaybackIntent : nil
+            self.url = url
+            if let pauseIntent, self.url == url, self.playbackIntent.isCurrent(pauseIntent) {
+                self.pauseOnMainThread(intent: pauseIntent)
+            }
         }
     }
 
-    private func previousPlayer() {
-        if urls.count > 1, let index = urls.firstIndex(of: url), index > 0 {
-            isAutoPlay = true
-            url = urls[index - 1]
+    func navigatePlaylist(by offset: Int) {
+        playbackIntent.submitPlaylistCommand(navigating: true) { [weak self] command in
+            self?.moveInPlaylist(by: offset, navigation: command)
         }
     }
 
     func seek(time: TimeInterval) {
-        seek(time: time, autoPlay: options.isSeekedAutoPlay) { _ in
-        }
+        guard time.isFinite else { return }
+        submitSeek(time: { _ in time }) { _ in }
+    }
+
+    func seek(relativeBy offset: TimeInterval) {
+        guard offset.isFinite else { return }
+        submitSeek(time: { $0.player.currentPlaybackTime + offset }) { _ in }
+    }
+
+    func handleRemoteStop() -> MPRemoteCommandHandlerStatus {
+        stop()
+        return .success
     }
 
     public func registerRemoteControllEvent() {
@@ -832,24 +1101,20 @@ extension KSPlayerLayer {
             return .success
         }
         remoteCommand.stopCommand.addTarget { [weak self] _ in
-            guard let self else {
-                return .commandFailed
-            }
-            self.player.shutdown()
-            return .success
+            self?.handleRemoteStop() ?? .commandFailed
         }
         remoteCommand.nextTrackCommand.addTarget { [weak self] _ in
             guard let self else {
                 return .commandFailed
             }
-            self.nextPlayer()
+            self.navigatePlaylist(by: 1)
             return .success
         }
         remoteCommand.previousTrackCommand.addTarget { [weak self] _ in
             guard let self else {
                 return .commandFailed
             }
-            self.previousPlayer()
+            self.navigatePlaylist(by: -1)
             return .success
         }
         remoteCommand.changeRepeatModeCommand.addTarget { [weak self] event in
@@ -874,7 +1139,7 @@ extension KSPlayerLayer {
             guard let self, let event = event as? MPSkipIntervalCommandEvent else {
                 return .commandFailed
             }
-            self.seek(time: self.player.currentPlaybackTime + event.interval)
+            self.seek(relativeBy: event.interval)
             return .success
         }
         remoteCommand.skipBackwardCommand.preferredIntervals = [15]
@@ -882,7 +1147,7 @@ extension KSPlayerLayer {
             guard let self, let event = event as? MPSkipIntervalCommandEvent else {
                 return .commandFailed
             }
-            self.seek(time: self.player.currentPlaybackTime - event.interval)
+            self.seek(relativeBy: -event.interval)
             return .success
         }
         remoteCommand.changePlaybackPositionCommand.addTarget { [weak self] event in

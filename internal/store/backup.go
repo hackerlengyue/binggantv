@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"net"
 	"net/url"
 	"regexp"
 	"slices"
@@ -28,11 +27,23 @@ import (
 
 	"binggantv/internal/model"
 	"binggantv/internal/parser/m3u"
+	"binggantv/internal/source"
 	"binggantv/internal/store/fileops"
 )
 
 const (
-	currentBackupVersion = 1
+	// currentBackupVersion is the envelope version exported by this build. Version 2 is the
+	// first envelope that may carry checkpointIdentityVersion, so an older strict reader that
+	// rejects unknown top-level fields refuses the file by version instead of by field.
+	// ImportBackup keeps accepting every version from 1 through currentBackupVersion.
+	currentBackupVersion = 2
+
+	// checkpointIdentityVersion is the playback_progress ID identity generation stamped into
+	// exports. Version 2 checkpoints already use the current RequestHeaderIdentity semantics
+	// (explicit empty header clears and empty continuation delimiters), so ImportBackup must
+	// not pass them through the legacy pre-v2 re-key migration. Backups written before the
+	// field existed carry 0 and keep the historical migration behavior.
+	checkpointIdentityVersion = 2
 
 	// MaxBackupBytes bounds the serialized backup on export and restore.
 	MaxBackupBytes   = 128 << 20
@@ -56,16 +67,22 @@ const (
 	maxBackupRouteKeys      = 128
 	maxBackupEPGURLs        = m3u.MaxConfigEPGURLs
 
-	// maxBackupJSONTokens bounds the total number of JSON tokens the validator walks, so a
-	// tiny-but-pathological payload (an array of millions of empty objects, or deeply nested
-	// empty arrays) is rejected in the pre-scan instead of materializing hundreds of MiB of
-	// interface values in json.Unmarshal. MaxBackupBytes alone does not bound that: a 128 MiB
-	// payload of "{}," holds ~32M objects.
+	// maxBackupJSONTokens is the fixed baseline token budget for tokens outside recognized
+	// channel snapshots. It bounds a tiny-but-pathological token stream (an array of millions
+	// of empty objects, or deeply nested empty arrays) so such a payload is rejected in the
+	// pre-scan instead of materializing hundreds of MiB of values in json.Unmarshal.
+	// Recognized channel snapshot fields are accounted separately and never subsidize this
+	// baseline budget.
 	maxBackupJSONTokens = 4_000_000
 
 	maxBackupSettings        = 256
 	maxBackupSettingKeyLen   = 128
 	maxBackupSettingValueLen = 1 << 20
+
+	// maxBackupBlockedProgressOwners bounds the retained legacy ownership metadata a restore
+	// accepts. The map only grows when a blocked pre-v2 merge leaves a destination row in place,
+	// so it can never exceed the number of restored checkpoints.
+	maxBackupBlockedProgressOwners = maxBackupRecords
 )
 
 // PublishExportFile atomically publishes a closed staging file in the destination
@@ -84,16 +101,18 @@ var requiredBackupKeys = []string{
 }
 
 var allowedBackupKeys = map[string]struct{}{
-	"version":            {},
-	"exportedAt":         {},
-	"settings":           {},
-	"configs":            {},
-	"favorites":          {},
-	"userProxies":        {},
-	"fusionCalibrations": {},
-	"recentlyPlayed":     {},
-	"playbackProgress":   {},
-	"browserBookmarks":   {},
+	"version":                     {},
+	"exportedAt":                  {},
+	"settings":                    {},
+	"configs":                     {},
+	"favorites":                   {},
+	"userProxies":                 {},
+	"fusionCalibrations":          {},
+	"recentlyPlayed":              {},
+	"playbackProgress":            {},
+	"browserBookmarks":            {},
+	"checkpointIdentityVersion":   {},
+	"blockedLegacyProgressOwners": {},
 }
 
 // BackupRestoreMode controls how ImportBackup reconciles backed-up records with existing store data.
@@ -118,6 +137,16 @@ type BackupPayload struct {
 	RecentlyPlayed     []model.RecentlyPlay      `json:"recentlyPlayed"`
 	PlaybackProgress   []model.PlaybackProgress  `json:"playbackProgress"`
 	BrowserBookmarks   []model.BrowserBookmark   `json:"browserBookmarks,omitempty"`
+	// CheckpointIdentityVersion records which playback_progress ID generation produced
+	// PlaybackProgress. Older backups omit it (0) and keep the legacy re-key repair.
+	CheckpointIdentityVersion int `json:"checkpointIdentityVersion,omitempty"`
+	// BlockedLegacyProgressOwners carries the retained legacy-row bookkeeping
+	// (legacy playback_progress ID -> canonical ID) across an export/restore. A pre-v2 merge
+	// that cannot relocate a destination legacy row records its known owner; without this
+	// metadata a restore into a fresh store would forget the row is legacy and a retry of the
+	// same backup would move or overwrite it. The field is omitted when empty, so ordinary
+	// backups remain readable by older v2 readers.
+	BlockedLegacyProgressOwners map[string]string `json:"blockedLegacyProgressOwners,omitempty"`
 }
 
 // BackupRestoreSummary reports the number of records restored by ImportBackup.
@@ -237,6 +266,9 @@ func (s *Store) ExportBackup() (data []byte, err error) {
 	if err := normalizeBackupProxyAddr(settings, proxies); err != nil {
 		return nil, err
 	}
+	if err := normalizeBackupEPGURLs(settings); err != nil {
+		return nil, err
+	}
 	calibrations, err := listFusionCalibrationsQuery(tx)
 	if err != nil {
 		return nil, fmt.Errorf("export fusion calibrations: %w", err)
@@ -254,16 +286,24 @@ func (s *Store) ExportBackup() (data []byte, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("export browser bookmarks: %w", err)
 	}
+	// Retained legacy ownership is bookkeeping, not a setting, but a restore into a fresh store
+	// needs it to recognize the legacy rows a pre-v2 merge kept in place.
+	blockedOwners, err := loadBlockedLegacyProgressOwnersTx(tx)
+	if err != nil {
+		return nil, fmt.Errorf("export blocked legacy progress owners: %w", err)
+	}
 	payload := BackupPayload{
-		Version:            currentBackupVersion,
-		ExportedAt:         time.Now().UTC(),
-		Settings:           settings,
-		Favorites:          favorites,
-		UserProxies:        proxies,
-		FusionCalibrations: calibrations,
-		RecentlyPlayed:     recentlyPlayed,
-		PlaybackProgress:   playbackProgress,
-		BrowserBookmarks:   bookmarks,
+		Version:                     currentBackupVersion,
+		ExportedAt:                  time.Now().UTC(),
+		Settings:                    settings,
+		Favorites:                   favorites,
+		UserProxies:                 proxies,
+		FusionCalibrations:          calibrations,
+		RecentlyPlayed:              recentlyPlayed,
+		PlaybackProgress:            playbackProgress,
+		BrowserBookmarks:            bookmarks,
+		CheckpointIdentityVersion:   checkpointIdentityVersion,
+		BlockedLegacyProgressOwners: sanitizeBlockedLegacyProgressOwners(blockedOwners, playbackProgress),
 	}
 	for _, fav := range favorites {
 		if err := budget.prepareExportChannel(fav.Channel, exportChannelContext{allowLocal: true}, 0); err != nil {
@@ -287,6 +327,14 @@ func (s *Store) ExportBackup() (data []byte, err error) {
 	}
 	if err := tx.Rollback(); err != nil {
 		return nil, err
+	}
+	// Export must never hand the user a file this same build refuses to restore. Run the exact
+	// import validator over the serialized bytes before returning them, so any drift between
+	// the export read path and the restore rules (a settings value the filter admits but the
+	// importer rejects, or a payload shape the token budget still does not cover) fails the
+	// export instead of producing an unrestorable backup.
+	if _, err := parseAndValidateBackup(buf.Bytes()); err != nil {
+		return nil, fmt.Errorf("备份导出内容未通过恢复校验：%w", err)
 	}
 	return buf.Bytes(), nil
 }
@@ -313,6 +361,19 @@ type preparedFavorite struct {
 	createdAt    int64
 }
 
+// reservedFavoriteSnapshot is the canonical record an incoming favorite will write at one
+// reserved address. It lets a displaced legacy occupant be compared against the incoming row
+// that takes its place, instead of being rehomed as a second copy of the same favorite.
+type reservedFavoriteSnapshot struct {
+	canonicalKey string
+	channel      model.Channel
+}
+
+func (fav preparedFavorite) reservedSnapshot() reservedFavoriteSnapshot {
+	ch, key := canonicalFavoriteChannel(mustDecodeChannel(fav.chJSON))
+	return reservedFavoriteSnapshot{canonicalKey: key, channel: ch}
+}
+
 type preparedRecentlyPlay struct {
 	key      string
 	configID string
@@ -322,15 +383,55 @@ type preparedRecentlyPlay struct {
 }
 
 type preparedBackup struct {
-	configs          []*PreparedConfigSave
-	favorites        []preparedFavorite
-	proxies          []model.UserProxy
-	settingKeys      []string
-	settings         map[string]string
-	calibrations     []model.FusionCalibration
-	recentlyPlayed   []preparedRecentlyPlay
-	playbackProgress []model.PlaybackProgress
-	bookmarks        []model.BrowserBookmark
+	configs                   []*PreparedConfigSave
+	favorites                 []preparedFavorite
+	proxies                   []model.UserProxy
+	settingKeys               []string
+	settings                  map[string]string
+	calibrations              []model.FusionCalibration
+	recentlyPlayed            []preparedRecentlyPlay
+	playbackProgress          []model.PlaybackProgress
+	bookmarks                 []model.BrowserBookmark
+	checkpointIdentityVersion int
+	// historySnapshots holds every incoming recently-played channel BEFORE key deduplication.
+	// A dropped row can be the only evidence linking a pre-v2 checkpoint to its channel.
+	historySnapshots []model.Channel
+	// blockedLegacyProgressOwners preserves the retained legacy-row ownership carried by the
+	// backup; ImportBackup merges it into the destination bookkeeping after the progress rows
+	// are written.
+	blockedLegacyProgressOwners map[string]string
+}
+
+// incomingProgressSnapshots returns the channel snapshots this backup contributes to playback
+// progress ownership discovery. Config channels are materialized with their source context,
+// matching how the runtime fingerprints them.
+func (p *preparedBackup) incomingProgressSnapshots() []model.Channel {
+	var snapshots []model.Channel
+	appendSnapshot := func(ch model.Channel) {
+		if len(ch) > 0 {
+			snapshots = append(snapshots, ch)
+		}
+	}
+	for _, prepared := range p.configs {
+		cfg := prepared.Config
+		if cfg == nil {
+			continue
+		}
+		for _, ch := range cfg.Channels {
+			appendSnapshot(source.SnapshotChannelWithSource(ch, cfg))
+		}
+		if len(cfg.LastPlay) > 0 {
+			appendSnapshot(source.SnapshotChannelWithSource(cfg.LastPlay, cfg))
+		}
+	}
+	for _, fav := range p.favorites {
+		appendSnapshot(mustDecodeChannel(fav.chJSON))
+	}
+	for _, rec := range p.recentlyPlayed {
+		appendSnapshot(mustDecodeChannel(rec.chJSON))
+	}
+	snapshots = append(snapshots, p.historySnapshots...)
+	return snapshots
 }
 
 // backupChannelBudget tracks the same decoded channel footprint on export and restore.
@@ -404,11 +505,25 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 	if err != nil {
 		return BackupRestoreSummary{}, err
 	}
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return BackupRestoreSummary{}, fmt.Errorf("begin backup import tx: %w", err)
 	}
 	defer tx.Rollback()
+
+	// Capture which playback_progress IDs the destination catalogue already owns BEFORE any
+	// restore write mutates it. A pre-v2 merge may bring a legacy checkpoint whose stored ID is
+	// the live ID of a *different* destination checkpoint; resolving the incoming ID pre-write
+	// and consulting this snapshot keeps the destination row from being overwritten or deleted.
+	var destinationProgressScan *progressOwnerScan
+	if mode == BackupRestoreMerge && prep.checkpointIdentityVersion < checkpointIdentityVersion && len(prep.playbackProgress) > 0 {
+		destinationProgressScan = newProgressOwnerScan()
+		if err := scanProgressSnapshotsInTx(tx, destinationProgressScan.noteSnapshot); err != nil {
+			return BackupRestoreSummary{}, fmt.Errorf("scan destination progress ownership: %w", err)
+		}
+	}
 
 	// Snapshot existing config revisions BEFORE mutating configs so every restored config
 	// receives a rev strictly greater than both its pre-restore rev and any pre-restore max rev.
@@ -439,6 +554,16 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 	revSeq, err := configRevSeqValueTx(tx)
 	if err != nil {
 		return BackupRestoreSummary{}, fmt.Errorf("read config rev sequence: %w", err)
+	}
+	// Read the persisted settings revision before a replace-restore clears kv_settings, so a
+	// restore always advances it (never resets it backwards) and a stale in-memory snapshot
+	// from another Store handle keeps conflicting instead of matching by accident.
+	uiRev, err := readUIStateRevision(tx)
+	if err != nil {
+		return BackupRestoreSummary{}, fmt.Errorf("read settings revision: %w", err)
+	}
+	if uiRev == ^uint64(0) {
+		return BackupRestoreSummary{}, errors.New("settings revision exhausted")
 	}
 
 	if mode == BackupRestoreReplace {
@@ -520,8 +645,33 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 	}
 
 	legacyFavorites := false
+	// Reserve every incoming favorite address before any relocation: moving an existing legacy
+	// occupant onto a key a later row of this same merge writes would destroy one record. The
+	// snapshot each address will receive is kept too, so a displaced occupant that is identical
+	// to that snapshot is recognized as the same favorite rather than rehomed twice.
+	reservedFavoriteKeys := make(map[string]struct{}, len(prep.favorites))
+	incomingFavoritesAt := make(map[string]reservedFavoriteSnapshot, len(prep.favorites))
+	for _, fav := range prep.favorites {
+		reservedFavoriteKeys[fav.key] = struct{}{}
+		incomingFavoritesAt[fav.key] = fav.reservedSnapshot()
+	}
 	for _, fav := range prep.favorites {
 		legacyFavorites = legacyFavorites || fav.key != fav.canonicalKey
+		if mode == BackupRestoreMerge {
+			// A target store upgraded from an older build can still hold a legacy favorite
+			// (stored under a key its snapshot no longer recomputes to) in the slot this
+			// incoming favorite wants. Relocate that distinct record first so the upsert
+			// below cannot silently destroy it.
+			delete(reservedFavoriteKeys, fav.key)
+			delete(incomingFavoritesAt, fav.key)
+			relocated, err := preserveFavoriteLegacyOccupantTx(tx, &fav, reservedFavoriteKeys, incomingFavoritesAt)
+			reservedFavoriteKeys[fav.key] = struct{}{}
+			incomingFavoritesAt[fav.key] = fav.reservedSnapshot()
+			if err != nil {
+				return BackupRestoreSummary{}, fmt.Errorf("import favorite: %w", err)
+			}
+			legacyFavorites = legacyFavorites || relocated
+		}
 		if _, err := tx.Exec(
 			`INSERT INTO favorites (key, channel_json, seq, created_at) VALUES (?, ?, ?, ?)
 			 ON CONFLICT(key) DO UPDATE SET
@@ -558,6 +708,18 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 		); err != nil {
 			return BackupRestoreSummary{}, fmt.Errorf("import setting %s: %w", k, err)
 		}
+	}
+	// The restored ui_state_v1 may name a proxy the restored catalogue does not contain (the
+	// backup was exported from another machine, or a merge target never had that proxy). The
+	// runtime resolves selectProxyID against user_proxies and then falls back to the cached
+	// customProxyAddr, so leaving the triple behind would route through a proxy that is not
+	// part of this store. Clear all three members in the same transaction.
+	if err := clearDanglingRestoredProxySelectionTx(tx, validProxyIDs); err != nil {
+		return BackupRestoreSummary{}, fmt.Errorf("scrub restored proxy selection: %w", err)
+	}
+	nextUIVer := uiRev + 1
+	if err := writeUIStateRevision(tx, nextUIVer); err != nil {
+		return BackupRestoreSummary{}, err
 	}
 
 	for _, cal := range prep.calibrations {
@@ -596,25 +758,276 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 			return BackupRestoreSummary{}, fmt.Errorf("scrub existing proxy references: %w", err)
 		}
 	}
-	// Preserve the revision sequence even after Replace clears kv_settings.
+	// Preserve internal bookkeeping keys even after Replace clears kv_settings.
 	if err := bumpConfigRevSeqTx(tx, revSeq); err != nil {
 		return BackupRestoreSummary{}, err
 	}
 
-	for _, prog := range prep.playbackProgress {
-		if _, err := tx.Exec(
-			`INSERT INTO playback_progress (id, kind, position_sec, duration_sec, updated_at)
-			 VALUES (?, ?, ?, ?, ?)
-			 ON CONFLICT(id) DO UPDATE SET
-				kind=excluded.kind,
-				position_sec=excluded.position_sec,
-				duration_sec=excluded.duration_sec,
-				updated_at=excluded.updated_at
-			 WHERE excluded.updated_at > playback_progress.updated_at OR ?`,
-			prog.ID, prog.Kind, prog.PositionSec, prog.DurationSec, prog.UpdatedAt.Unix(),
-			mode == BackupRestoreReplace,
-		); err != nil {
-			return BackupRestoreSummary{}, fmt.Errorf("import playback progress: %w", err)
+	// A pre-v2 backup may carry checkpoints written under the old header identity. Its own
+	// snapshots name each legacy checkpoint's current owner, so resolve the incoming IDs BEFORE
+	// writing any row: the destination may already store a different canonical checkpoint at
+	// the legacy address, and comparing timestamps there would overwrite or delete it.
+	var migrateProgressIDs map[string]struct{}
+	mergeProgressResolution := mode == BackupRestoreMerge && prep.checkpointIdentityVersion < checkpointIdentityVersion
+	var incomingProgress incomingProgressResolution
+	var blockedLegacyOwners map[string]string
+	var destinationProgressRows map[string]progressRowValue
+	if mode == BackupRestoreMerge && len(prep.playbackProgress) > 0 {
+		// Both progress paths need the destination's retained legacy rows: a pre-v2 merge plans
+		// their relocation, and a current merge must not let a canonical checkpoint turn one of
+		// them into a stale legacy address.
+		blockedLegacyOwners, err = loadBlockedLegacyProgressOwnersTx(tx)
+		if err != nil {
+			return BackupRestoreSummary{}, err
+		}
+	}
+	if prep.checkpointIdentityVersion < checkpointIdentityVersion {
+		migrateProgressIDs = make(map[string]struct{}, len(prep.playbackProgress))
+		for _, prog := range prep.playbackProgress {
+			migrateProgressIDs[prog.ID] = struct{}{}
+		}
+		preexisting, err := playbackProgressIDsTx(tx)
+		if err != nil {
+			return BackupRestoreSummary{}, fmt.Errorf("read existing playback progress: %w", err)
+		}
+		for id := range preexisting {
+			delete(migrateProgressIDs, id)
+		}
+		if mergeProgressResolution {
+			incomingProgress = resolveIncomingProgressMoves(prep)
+			involved := make(map[string]struct{}, len(prep.playbackProgress)*2)
+			for _, prog := range prep.playbackProgress {
+				involved[prog.ID] = struct{}{}
+				if target, ok := incomingProgress.moves[prog.ID]; ok {
+					involved[target] = struct{}{}
+				}
+			}
+			// Also include every destination-owned legacy relocation target reachable from an
+			// involved address, to closure: a legacy row's canonical address may itself hold a
+			// destination legacy row that has to move first. The planner must see that row (and
+			// any local checkpoint blocking it) before it can decide whether the first move is
+			// allowed. The seen-set doubles as the cycle guard.
+			for changed := true; changed; {
+				changed = false
+				for id := range involved {
+					target, ok := progressLegacyTarget(destinationProgressScan, blockedLegacyOwners, id)
+					if !ok {
+						continue
+					}
+					if _, seen := involved[target]; !seen {
+						involved[target] = struct{}{}
+						changed = true
+					}
+				}
+			}
+			destinationProgressRows, err = readPlaybackProgressRowsTx(tx, involved)
+			if err != nil {
+				return BackupRestoreSummary{}, fmt.Errorf("read destination playback progress: %w", err)
+			}
+		}
+	}
+	// A merge only accepts the retained ownership carried by the backup for a checkpoint that
+	// won its own slot. An incoming retained row older than the destination's canonical
+	// checkpoint leaves that newer row in place, and applying the backup's ownership would
+	// relabel the winner as a legacy address of another route. Redirected rows are excluded too:
+	// they already merged at their canonical target, which retires their legacy ownership.
+	var wonProgress map[string]struct{}
+	if mode == BackupRestoreMerge {
+		wonProgress = make(map[string]struct{}, len(prep.playbackProgress))
+	}
+	if mergeProgressResolution {
+		// Decide every incoming checkpoint's final address, and which destination rows must be
+		// relocated/vacated, against the pre-restore snapshot before writing anything. Deletions
+		// run first, then destination-owned legacy relocations merge into their canonical IDs,
+		// then incoming rows upsert by timestamp so a displaced destination row is never lost.
+		plan := planProgressRestoreMerge(
+			prep.playbackProgress, incomingProgress, destinationProgressScan, blockedLegacyOwners, destinationProgressRows,
+		)
+		for _, id := range plan.deletes {
+			if _, err := tx.Exec(`DELETE FROM playback_progress WHERE id = ?`, id); err != nil {
+				return BackupRestoreSummary{}, fmt.Errorf("drop superseded legacy playback progress: %w", err)
+			}
+		}
+		for _, reloc := range plan.relocations {
+			if _, err := tx.Exec(
+				`INSERT INTO playback_progress (id, kind, position_sec, duration_sec, updated_at)
+				 VALUES (?, ?, ?, ?, ?)
+				 ON CONFLICT(id) DO UPDATE SET
+					kind=excluded.kind,
+					position_sec=excluded.position_sec,
+					duration_sec=excluded.duration_sec,
+					updated_at=excluded.updated_at
+				 WHERE excluded.updated_at > playback_progress.updated_at`,
+				reloc.target, reloc.row.kind, reloc.row.position, reloc.row.duration, reloc.row.updatedAt,
+			); err != nil {
+				return BackupRestoreSummary{}, fmt.Errorf("relocate destination legacy playback progress: %w", err)
+			}
+		}
+		for _, row := range plan.rows {
+			if row.skip {
+				continue
+			}
+			result, err := tx.Exec(
+				`INSERT INTO playback_progress (id, kind, position_sec, duration_sec, updated_at)
+				 VALUES (?, ?, ?, ?, ?)
+				 ON CONFLICT(id) DO UPDATE SET
+					kind=excluded.kind,
+					position_sec=excluded.position_sec,
+					duration_sec=excluded.duration_sec,
+					updated_at=excluded.updated_at
+				 WHERE excluded.updated_at > playback_progress.updated_at`,
+				row.target, row.prog.Kind, row.prog.PositionSec, row.prog.DurationSec, row.prog.UpdatedAt.Unix(),
+			)
+			if err != nil {
+				return BackupRestoreSummary{}, fmt.Errorf("import playback progress: %w", err)
+			}
+			affected, err := result.RowsAffected()
+			if err != nil {
+				return BackupRestoreSummary{}, fmt.Errorf("import playback progress: %w", err)
+			}
+			// Ownership carried by the backup describes an incoming row at its own legacy
+			// address. A row that moved to its canonical target already realized that ownership,
+			// so only a row that stayed and won may keep it.
+			if affected > 0 && row.target == row.prog.ID {
+				wonProgress[row.prog.ID] = struct{}{}
+			}
+		}
+		if len(blockedLegacyOwners) > 0 || len(plan.retainLegacyOwners) > 0 {
+			nextOwners := make(map[string]string, len(blockedLegacyOwners)+len(plan.retainLegacyOwners))
+			for id, owner := range blockedLegacyOwners {
+				nextOwners[id] = owner
+			}
+			for _, id := range plan.deletes {
+				delete(nextOwners, id)
+			}
+			for id, owner := range plan.retainLegacyOwners {
+				nextOwners[id] = owner
+			}
+			if err := savePrunedAcyclicBlockedLegacyProgressOwnersTx(tx, nextOwners); err != nil {
+				return BackupRestoreSummary{}, err
+			}
+		}
+	} else {
+		ownersChanged := false
+		// Both sides can carry retained legacy ownership: the destination from an earlier
+		// blocked merge, the backup from exporting such a row. Plan every relocation together
+		// against the pre-write snapshot, because one side's target may be the other side's
+		// legacy row. The plan also hands back the incoming rows that must merge at a canonical
+		// address instead of being written at their legacy ID, so a replay never recreates the
+		// legacy copy of an already-relocated checkpoint.
+		redirects := make(map[string]string)
+		if mode == BackupRestoreMerge && len(prep.playbackProgress) > 0 &&
+			(len(blockedLegacyOwners) > 0 || len(prep.blockedLegacyProgressOwners) > 0) {
+			plan, err := planCurrentProgressMerge(tx, prep.playbackProgress, blockedLegacyOwners, prep.blockedLegacyProgressOwners)
+			if err != nil {
+				return BackupRestoreSummary{}, err
+			}
+			for _, id := range plan.deletes {
+				if _, err := tx.Exec(`DELETE FROM playback_progress WHERE id = ?`, id); err != nil {
+					return BackupRestoreSummary{}, fmt.Errorf("drop superseded legacy playback progress: %w", err)
+				}
+			}
+			for _, reloc := range plan.relocations {
+				if _, err := tx.Exec(
+					`INSERT INTO playback_progress (id, kind, position_sec, duration_sec, updated_at)
+					 VALUES (?, ?, ?, ?, ?)
+					 ON CONFLICT(id) DO UPDATE SET
+						kind=excluded.kind,
+						position_sec=excluded.position_sec,
+						duration_sec=excluded.duration_sec,
+						updated_at=excluded.updated_at
+					 WHERE excluded.updated_at > playback_progress.updated_at`,
+					reloc.target, reloc.row.kind, reloc.row.position, reloc.row.duration, reloc.row.updatedAt,
+				); err != nil {
+					return BackupRestoreSummary{}, fmt.Errorf("relocate destination legacy playback progress: %w", err)
+				}
+			}
+			redirects = plan.redirects
+			ownersChanged = plan.ownersChanged
+		}
+		for _, prog := range prep.playbackProgress {
+			// A current backup, or a replace restore whose destination table was just cleared,
+			// keeps the ordinary upsert (replace always overwrites; merge keeps the newer row).
+			targetID := prog.ID
+			if target, redirected := redirects[prog.ID]; redirected {
+				targetID = target
+			}
+			result, err := tx.Exec(
+				`INSERT INTO playback_progress (id, kind, position_sec, duration_sec, updated_at)
+				 VALUES (?, ?, ?, ?, ?)
+				 ON CONFLICT(id) DO UPDATE SET
+					kind=excluded.kind,
+					position_sec=excluded.position_sec,
+					duration_sec=excluded.duration_sec,
+					updated_at=excluded.updated_at
+				 WHERE excluded.updated_at > playback_progress.updated_at OR ?`,
+				targetID, prog.Kind, prog.PositionSec, prog.DurationSec, prog.UpdatedAt.Unix(),
+				mode == BackupRestoreReplace,
+			)
+			if err != nil {
+				return BackupRestoreSummary{}, fmt.Errorf("import playback progress: %w", err)
+			}
+			if mode != BackupRestoreMerge {
+				continue
+			}
+			affected, err := result.RowsAffected()
+			if err != nil {
+				return BackupRestoreSummary{}, fmt.Errorf("import playback progress: %w", err)
+			}
+			if affected == 0 {
+				continue
+			}
+			if _, redirected := redirects[prog.ID]; redirected {
+				continue
+			}
+			wonProgress[prog.ID] = struct{}{}
+			// Only an actual row replacement retires the legacy ownership. A newer destination
+			// row keeps both its data and the recorded owner that describes it.
+			if _, retained := blockedLegacyOwners[prog.ID]; retained {
+				delete(blockedLegacyOwners, prog.ID)
+				ownersChanged = true
+			}
+		}
+		if ownersChanged {
+			if err := saveBlockedLegacyProgressOwnersTx(tx, blockedLegacyOwners); err != nil {
+				return BackupRestoreSummary{}, err
+			}
+		}
+	}
+	// A pre-v2 merge already wrote every resolved checkpoint at its current ID, so there is
+	// nothing left for the post-write re-key. A replace restore still runs it: the restored
+	// catalogue is the destination catalogue now, and its snapshots name the current owner of
+	// every imported row. Checkpoints from a current (v2) export are left exactly as exported.
+	if !mergeProgressResolution && len(migrateProgressIDs) > 0 {
+		opts := progressMigrationOptions{
+			eligible: migrateProgressIDs,
+			// The inserted history has already been deduplicated; the dropped snapshots still
+			// nominate owners.
+			extraSnapshots: prep.historySnapshots,
+			// A restored local checkpoint may block a legacy move. Keep the known ownership so
+			// a later retry of this backup relocates the surviving row instead of duplicating it.
+			recordBlockedOwners: true,
+		}
+		if err := migratePlaybackProgressHeaderKeysFor(tx, opts); err != nil {
+			return BackupRestoreSummary{}, fmt.Errorf("migrate restored playback progress: %w", err)
+		}
+	}
+	// Merge the retained legacy ownership carried by the backup once every progress row has
+	// reached its final address. The destination's own records (including the ownership a v1
+	// Replace migration derived from the restored rows) stay on conflict, and incoming records
+	// are accepted only for checkpoints that won their slot. Both sides are pruned to rows that
+	// really are network checkpoints in the restored table.
+	if err := applyRestoredBlockedLegacyProgressOwnersTx(tx, prep.blockedLegacyProgressOwners, wonProgress); err != nil {
+		return BackupRestoreSummary{}, err
+	}
+	// Record completion independently of the favorite schema version below: a restore that
+	// leaves legacy favorite keys must not make the next Open re-key these checkpoints again.
+	if err := recordCheckpointIdentityMigrationTx(tx); err != nil {
+		return BackupRestoreSummary{}, err
+	}
+	if !legacyFavorites {
+		if err := recordHeaderKeyMigrationTx(tx); err != nil {
+			return BackupRestoreSummary{}, err
 		}
 	}
 
@@ -651,6 +1064,7 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 	if err := tx.Commit(); err != nil {
 		return BackupRestoreSummary{}, fmt.Errorf("commit backup import: %w", err)
 	}
+	s.recordSettingsVersion(nextUIVer)
 	// writeConfigRow persists every archived config as selected=0 and must not mutate the
 	// prepared snapshot before the transaction commits. Mirror that committed invariant onto
 	// the prepared configs now that the restore is durable.
@@ -674,6 +1088,1282 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 	}, nil
 }
 
+// incomingProgressResolution carries the pre-v2 backup's unambiguous legacy->current moves
+// along with any legacy IDs whose owner cannot be unambiguously established (two distinct
+// routes share the legacy ID, or a headered route collides with an unchanged route at it).
+type incomingProgressResolution struct {
+	moves     map[string]string
+	ambiguous map[string]struct{}
+}
+
+// resolveIncomingProgressMoves maps each legacy checkpoint ID a pre-v2 backup introduces to the
+// current ID the backup's own snapshots name, and marks legacy IDs with ambiguous ownership so
+// the merge planner preserves existing destination checkpoints at those addresses.
+func resolveIncomingProgressMoves(prep *preparedBackup) incomingProgressResolution {
+	nomination := newProgressOwnerScan()
+	for _, ch := range prep.historySnapshots {
+		nomination.noteSnapshot(ch)
+	}
+	for _, ch := range prep.incomingProgressSnapshots() {
+		nomination.noteSnapshot(ch)
+	}
+	res := incomingProgressResolution{
+		moves:     make(map[string]string, len(nomination.owners)),
+		ambiguous: make(map[string]struct{}),
+	}
+	for legacyID, currentID := range nomination.owners {
+		if _, ambiguous := nomination.ambiguous[legacyID]; ambiguous {
+			res.ambiguous[legacyID] = struct{}{}
+			continue
+		}
+		if _, live := nomination.liveUnchanged[legacyID]; live {
+			res.ambiguous[legacyID] = struct{}{}
+			continue
+		}
+		res.moves[legacyID] = currentID
+	}
+	return res
+}
+
+// progressRestoreRow is one incoming checkpoint's final placement in a pre-v2 merge.
+type progressRestoreRow struct {
+	prog   model.PlaybackProgress
+	target string
+	skip   bool
+}
+
+// progressRelocation moves a destination-owned legacy row out of a write target to its
+// canonical address so a competing incoming write never overwrites or drops it.
+type progressRelocation struct {
+	source string
+	target string
+	row    progressRowValue
+}
+
+// progressRestorePlan is the whole batch decision for a pre-v2 merge: the final address of every
+// incoming checkpoint plus any destination legacy rows that must be vacated and relocated to
+// their canonical addresses first. Planning the batch as one unit lets blocked moves propagate
+// across chains, and lets the caller apply every deletion and relocation before the first
+// incoming upsert.
+type progressRestorePlan struct {
+	rows               []progressRestoreRow
+	deletes            []string
+	relocations        []progressRelocation
+	retainLegacyOwners map[string]string
+}
+
+// planProgressRestoreMerge decides where every incoming pre-v2 checkpoint is written, using the
+// pre-restore destination snapshot and the destination catalogue's ownership evidence.
+//
+// A network checkpoint's header-derived ID is resolved to its canonical address before anything
+// is written, so the timestamp merge always happens at that canonical address. The destination
+// row stored at the legacy address is a separate record and is preserved by default: it can be
+// the live checkpoint of a headerless route whose only remaining trace is the row itself.
+//
+// Moves are planned to closure. A move is blocked when the canonical address holds a local
+// checkpoint, when another incoming checkpoint must keep that address (its own move was
+// blocked, so it falls back to its legacy ID), or when a destination-owned legacy row occupying
+// the target cannot relocate to its canonical address.
+//
+// Whenever a non-skipped competing incoming checkpoint writes to a destination-owned legacy
+// address, that destination row is relocated into its canonical address (merging by timestamp
+// there even when the backup carries an older checkpoint or none for that owner) and its legacy
+// slot is vacated first. Rows retained after a blocked relocation record their known legacy
+// owner in retainLegacyOwners so retrying the same merge still recognizes them even after the
+// incoming route has been added to the destination catalogue.
+func planProgressRestoreMerge(
+	progress []model.PlaybackProgress,
+	incoming incomingProgressResolution,
+	destination *progressOwnerScan,
+	persistedOwners map[string]string,
+	rows map[string]progressRowValue,
+) progressRestorePlan {
+	plan := progressRestorePlan{rows: make([]progressRestoreRow, len(progress))}
+	moving := make([]bool, len(progress))
+	for i, prog := range progress {
+		row := progressRestoreRow{prog: prog, target: prog.ID}
+		// Only incoming network checkpoints carry a header-derived identity. A local checkpoint
+		// whose ID happens to be nominated by a network snapshot must never be re-keyed.
+		if prog.Kind == "network" {
+			if target, ok := incoming.moves[prog.ID]; ok && target != prog.ID {
+				row.target = target
+				moving[i] = true
+			}
+		}
+		plan.rows[i] = row
+	}
+
+	// Identify pre-restore destination network rows unambiguously owned as legacy addresses.
+	destLegacyTarget := make(map[string]string)
+	for id, occ := range rows {
+		if occ.kind != "network" {
+			continue
+		}
+		if target, ok := progressLegacyTarget(destination, persistedOwners, id); ok {
+			destLegacyTarget[id] = target
+		}
+	}
+
+	recordRetainedLegacyOwner := func(legacyID string) {
+		destTarget, ok := destLegacyTarget[legacyID]
+		if !ok {
+			return
+		}
+		if plan.retainLegacyOwners == nil {
+			plan.retainLegacyOwners = make(map[string]string)
+		}
+		plan.retainLegacyOwners[legacyID] = destTarget
+	}
+
+	// recordBlockedChain retains every destination legacy row left in place because a move into
+	// the head of its relocation chain is blocked. The whole chain stays, so each link's known
+	// owner stays valid for a later retry. Rows that do move are removed again by the displaced
+	// pass below.
+	recordBlockedChain := func(legacyID string) {
+		seen := make(map[string]struct{}, 4)
+		for {
+			if _, cycle := seen[legacyID]; cycle {
+				return
+			}
+			destTarget, ok := destLegacyTarget[legacyID]
+			if !ok {
+				return
+			}
+			seen[legacyID] = struct{}{}
+			recordRetainedLegacyOwner(legacyID)
+			legacyID = destTarget
+		}
+	}
+
+	// localIncomingOccupies reports whether a non-moving incoming local checkpoint can really
+	// land at its own address. A local row that loses its timestamp upsert to the destination
+	// network row staying there never occupies the address and must not block a network move
+	// into it. The address is occupied when no row remains there, when the occupant is not a
+	// network checkpoint, or when the occupant is a destination-owned legacy row that this row
+	// itself displaces towards its canonical address.
+	localIncomingOccupies := func(id string, updatedAt int64) bool {
+		occupant, occupied := rows[id]
+		if !occupied {
+			return true
+		}
+		if _, isDestLegacy := destLegacyTarget[id]; isDestLegacy {
+			return true
+		}
+		if occupant.kind != "network" {
+			return true
+		}
+		return updatedAt > occupant.updatedAt
+	}
+
+	// buildBlockedRelocTargets collects addresses where a non-moving incoming row will write
+	// under an identity that is NOT that address's own canonical owner (a local row, an
+	// ambiguous pre-v2 row onto an empty slot, or a blocked move to another canonical ID).
+	// A destination legacy row cannot relocate onto such an address without colliding.
+	buildBlockedRelocTargets := func() map[string]struct{} {
+		blocked := make(map[string]struct{})
+		for i := range plan.rows {
+			if moving[i] {
+				continue
+			}
+			row := plan.rows[i]
+			id := row.prog.ID
+			_, isAmbiguous := incoming.ambiguous[id]
+			occ, occupied := rows[id]
+			if occupied {
+				switch {
+				case occ.kind != "network" && row.prog.Kind == "network":
+					continue
+				case row.prog.Kind == "network" && isAmbiguous:
+					continue
+				case row.target != id && !progressLegacyOwnership(destination, persistedOwners, id, row.target):
+					continue
+				}
+			}
+			if row.prog.Kind != "network" {
+				if localIncomingOccupies(id, row.prog.UpdatedAt.Unix()) {
+					blocked[id] = struct{}{}
+				}
+				continue
+			}
+			if isAmbiguous || row.target != id {
+				blocked[id] = struct{}{}
+			}
+		}
+		return blocked
+	}
+
+	destRelocationBlocked := func(legacyID string, blockedTarget map[string]struct{}) bool {
+		visiting := make(map[string]struct{}, 4)
+		var blocked func(string) bool
+		blocked = func(id string) bool {
+			destTarget, ok := destLegacyTarget[id]
+			if !ok {
+				return false
+			}
+			if _, cycle := visiting[id]; cycle {
+				// A relocation cycle cannot be applied as one batch without conflating rows.
+				return true
+			}
+			visiting[id] = struct{}{}
+			defer delete(visiting, id)
+			if occupant, occupied := rows[destTarget]; occupied && occupant.kind != "network" {
+				return true
+			}
+			if _, blockedByStaying := blockedTarget[destTarget]; blockedByStaying {
+				return true
+			}
+			// The canonical address may itself hold a destination legacy row that has to move
+			// first; the batch only vacates this row if that whole upstream chain can move.
+			return blocked(destTarget)
+		}
+		return blocked(legacyID)
+	}
+
+	// Propagate blocked moves to closure. staying names every address an incoming checkpoint
+	// keeps because it is not moving; a move into that address would merge two distinct
+	// checkpoints, so it is blocked too. A move targeting a destination-owned legacy row whose
+	// own relocation is blocked is also blocked so the destination row stays intact.
+	for changed := true; changed; {
+		changed = false
+		staying := make(map[string]struct{}, len(progress))
+		for i := range plan.rows {
+			if moving[i] {
+				continue
+			}
+			row := plan.rows[i]
+			// A network row always keeps its address. A local row keeps it only when its own
+			// upsert can occupy it; an older local row loses to the destination network row
+			// that stays and vacates nothing.
+			if row.prog.Kind == "network" || localIncomingOccupies(row.prog.ID, row.prog.UpdatedAt.Unix()) {
+				staying[row.prog.ID] = struct{}{}
+			}
+		}
+		blockedRelocTarget := buildBlockedRelocTargets()
+		for i := range plan.rows {
+			if !moving[i] {
+				continue
+			}
+			target := plan.rows[i].target
+			if occupant, occupied := rows[target]; occupied && occupant.kind != "network" {
+				moving[i] = false
+				changed = true
+				continue
+			}
+			if _, kept := staying[target]; kept {
+				moving[i] = false
+				changed = true
+				continue
+			}
+			if destRelocationBlocked(target, blockedRelocTarget) {
+				recordBlockedChain(target)
+				moving[i] = false
+				changed = true
+			}
+		}
+	}
+
+	blockedRelocTarget := buildBlockedRelocTargets()
+	for i := range plan.rows {
+		row := &plan.rows[i]
+		if moving[i] {
+			continue
+		}
+		// A blocked (or naturally unmoved) checkpoint stays at its own address. Never overwrite
+		// a local destination checkpoint, never let an ambiguous pre-v2 checkpoint overwrite an
+		// existing destination row whose owner cannot be established, never displace a
+		// destination-owned legacy row whose relocation is blocked, and only merge into a
+		// destination network row at a blocked legacy address when the destination catalogue
+		// identifies that row as this checkpoint's own legacy row.
+		if occupant, occupied := rows[row.prog.ID]; occupied {
+			_, ambiguousOwner := incoming.ambiguous[row.prog.ID]
+			destTarget, isDestLegacy := destLegacyTarget[row.prog.ID]
+			switch {
+			case occupant.kind != "network":
+				if row.prog.Kind == "network" {
+					row.skip = true
+				}
+			case row.prog.Kind == "network" && ambiguousOwner:
+				row.skip = true
+			case row.target != row.prog.ID && !progressLegacyOwnership(destination, persistedOwners, row.prog.ID, row.target):
+				row.skip = true
+			case isDestLegacy && row.target != destTarget && destRelocationBlocked(row.prog.ID, blockedRelocTarget):
+				recordBlockedChain(row.prog.ID)
+				row.skip = true
+			}
+		}
+		// A blocked network move written as a fallback at its own legacy ID becomes a
+		// destination-owned legacy row itself, even when the destination held no row there
+		// before. Record its canonical owner so a later retry relocates the fallback instead of
+		// leaving a duplicate behind.
+		if !row.skip && row.prog.Kind == "network" {
+			if moveTarget, ok := incoming.moves[row.prog.ID]; ok && moveTarget != row.prog.ID {
+				if plan.retainLegacyOwners == nil {
+					plan.retainLegacyOwners = make(map[string]string)
+				}
+				plan.retainLegacyOwners[row.prog.ID] = moveTarget
+			}
+		}
+		row.target = row.prog.ID
+	}
+
+	// Any destination-owned legacy row sitting on an address that a non-skipped competing
+	// incoming checkpoint will write is relocated into its canonical address and vacated first.
+	// Likewise, if a previously blocked legacy row (recorded in persistedOwners) can now move
+	// to its canonical target, relocate and vacate its old legacy slot too. Chains are vacated
+	// as one batch: a legacy row pushed onto an address that holds another legacy row first
+	// vacates that occupant towards its own canonical address, so two distinct checkpoints never
+	// merge at one address.
+	displaced := make(map[string]struct{})
+	displaceChain := func(legacyID string) {
+		for {
+			destTarget, ok := destLegacyTarget[legacyID]
+			if !ok {
+				return
+			}
+			if _, seen := displaced[legacyID]; seen {
+				return
+			}
+			displaced[legacyID] = struct{}{}
+			legacyID = destTarget
+		}
+	}
+	for i := range plan.rows {
+		row := plan.rows[i]
+		if row.skip {
+			continue
+		}
+		if moving[i] && persistedOwners[row.prog.ID] == row.target {
+			if _, isDestLegacy := destLegacyTarget[row.prog.ID]; isDestLegacy {
+				displaceChain(row.prog.ID)
+			}
+		}
+		destTarget, isDestLegacy := destLegacyTarget[row.target]
+		if !isDestLegacy {
+			continue
+		}
+		// A non-moving incoming row whose own blocked move shares the same canonical owner
+		// merges in place at the legacy address rather than displacing the destination row.
+		if !moving[i] && row.prog.Kind == "network" && incoming.moves[row.prog.ID] == destTarget {
+			recordRetainedLegacyOwner(row.target)
+			continue
+		}
+		displaceChain(row.target)
+	}
+	for id := range displaced {
+		delete(plan.retainLegacyOwners, id)
+		plan.deletes = append(plan.deletes, id)
+		plan.relocations = append(plan.relocations, progressRelocation{
+			source: id,
+			target: destLegacyTarget[id],
+			row:    rows[id],
+		})
+	}
+	slices.Sort(plan.deletes)
+	slices.SortFunc(plan.relocations, func(a, b progressRelocation) int {
+		if c := cmp.Compare(a.target, b.target); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.source, b.source)
+	})
+	return plan
+}
+
+// progressLegacyTarget returns the canonical current ID when either a persisted blocked-relocation
+// record or the destination catalogue unambiguously establishes that legacyID is the pre-upgrade
+// address of that route. Row-level persisted records are consulted before catalogue current-ID
+// claims so retrying a blocked merge keeps recognizing the retained legacy row.
+func progressLegacyTarget(destination *progressOwnerScan, persistedOwners map[string]string, legacyID string) (string, bool) {
+	if owner, ok := persistedOwners[legacyID]; ok && owner != "" && owner != legacyID {
+		return owner, true
+	}
+	if destination == nil {
+		return "", false
+	}
+	if _, claimedCurrent := destination.claimedCurrent[legacyID]; claimedCurrent {
+		return "", false
+	}
+	if _, live := destination.liveUnchanged[legacyID]; live {
+		return "", false
+	}
+	if _, ambiguous := destination.ambiguous[legacyID]; ambiguous {
+		return "", false
+	}
+	owner, ok := destination.owners[legacyID]
+	if !ok || owner == "" || owner == legacyID {
+		return "", false
+	}
+	return owner, true
+}
+
+// progressLegacyOwnership reports whether the destination catalogue (or persisted blocked-relocation
+// record) establishes that legacyID is the pre-upgrade address of the checkpoint the incoming row
+// resolves to currentID.
+func progressLegacyOwnership(destination *progressOwnerScan, persistedOwners map[string]string, legacyID, currentID string) bool {
+	owner, ok := progressLegacyTarget(destination, persistedOwners, legacyID)
+	return ok && owner == currentID
+}
+
+// validProgressIdentity reports whether s can be a stored playback_progress ID. IDs are stored
+// and compared verbatim: request-header identities embed NUL and newline separators, and an
+// empty header value leaves a significant trailing space, so control characters are legal here.
+// The same policy as playbackProgress applies: non-blank and bounded.
+func validProgressIdentity(s string) bool {
+	return strings.TrimSpace(s) != "" && len(s) <= maxBackupStringLen
+}
+
+// sanitizeBlockedLegacyProgressOwners keeps only ownership entries that describe a network
+// checkpoint present in progress. Export uses it so corrupted local bookkeeping can never
+// produce a backup this build's own importer rejects.
+func sanitizeBlockedLegacyProgressOwners(owners map[string]string, progress []model.PlaybackProgress) map[string]string {
+	if len(owners) == 0 {
+		return nil
+	}
+	network := make(map[string]struct{}, len(progress))
+	for _, prog := range progress {
+		if prog.Kind == "network" {
+			network[prog.ID] = struct{}{}
+		}
+	}
+	out := make(map[string]string, len(owners))
+	for id, owner := range owners {
+		if !validProgressIdentity(id) || !validProgressIdentity(owner) || id == owner {
+			continue
+		}
+		if _, ok := network[id]; !ok {
+			continue
+		}
+		out[id] = owner
+	}
+	// A corrupted store must never export metadata its own importer rejects.
+	dropProgressOwnershipCycles(out)
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// dropProgressOwnershipCycles removes every entry that participates in an ownership cycle.
+// Entries merely pointing into a cycle remain, now terminating at an absent key.
+func dropProgressOwnershipCycles(owners map[string]string) {
+	const (
+		unvisited = 0
+		visiting  = 1
+		done      = 2
+	)
+	state := make(map[string]int, len(owners))
+	cyclic := make(map[string]struct{})
+	var visit func(id string)
+	visit = func(id string) {
+		state[id] = visiting
+		if next, ok := owners[id]; ok {
+			switch state[next] {
+			case visiting:
+				for cur := next; ; {
+					cyclic[cur] = struct{}{}
+					if cur == id {
+						break
+					}
+					cur = owners[cur]
+				}
+			case unvisited:
+				visit(next)
+			}
+		}
+		state[id] = done
+	}
+	for id := range owners {
+		if state[id] == unvisited {
+			visit(id)
+		}
+	}
+	for id := range cyclic {
+		delete(owners, id)
+	}
+}
+
+// validateBackupBlockedLegacyProgressOwners strictly validates the optional retained ownership
+// metadata. Every entry names a legacy network checkpoint and the canonical ID it belongs to.
+// Ownership chains are allowed (a legacy address may itself have been re-addressed), but a chain
+// that loops back on itself cannot describe any real checkpoint and is rejected.
+func validateBackupBlockedLegacyProgressOwners(owners map[string]string) (map[string]string, error) {
+	if len(owners) == 0 {
+		return nil, nil
+	}
+	if len(owners) > maxBackupBlockedProgressOwners {
+		return nil, fmt.Errorf("备份遗留进度归属数量超过上限（最大 %d）", maxBackupBlockedProgressOwners)
+	}
+	for id, owner := range owners {
+		if !validProgressIdentity(id) || !validProgressIdentity(owner) {
+			return nil, errors.New("备份格式无效：blockedLegacyProgressOwners 包含无效的进度标识")
+		}
+		if id == owner {
+			return nil, errors.New("备份格式无效：blockedLegacyProgressOwners 的条目不能指向自身")
+		}
+	}
+	if cyclicProgressOwner(owners) != "" {
+		return nil, errors.New("备份格式无效：blockedLegacyProgressOwners 包含循环归属")
+	}
+	return owners, nil
+}
+
+// cyclicProgressOwner returns one owner ID that participates in an ownership cycle, or "" when
+// every chain terminates at an ID that is not itself a source entry.
+func cyclicProgressOwner(owners map[string]string) string {
+	const (
+		unvisited = 0
+		visiting  = 1
+		done      = 2
+	)
+	state := make(map[string]int, len(owners))
+	var found string
+	var visit func(id string)
+	visit = func(id string) {
+		if found != "" {
+			return
+		}
+		switch state[id] {
+		case visiting:
+			found = id
+			return
+		case done:
+			return
+		}
+		next, ok := owners[id]
+		if !ok {
+			return
+		}
+		state[id] = visiting
+		visit(next)
+		state[id] = done
+	}
+	for id := range owners {
+		visit(id)
+		if found != "" {
+			return found
+		}
+	}
+	return ""
+}
+
+// validateBackupBlockedLegacyOwnersAgainstProgress requires every retained-ownership key to be a
+// network checkpoint the backup itself carries. A local (or missing) source row cannot own a
+// legacy address: the restore would either silently drop the entry or attach it to an address
+// the backup never provides. Values are deliberately unconstrained — a local checkpoint at the
+// target is a legitimate blocker, not an invalid target.
+func validateBackupBlockedLegacyOwnersAgainstProgress(owners map[string]string, progress []model.PlaybackProgress) error {
+	if len(owners) == 0 {
+		return nil
+	}
+	network := make(map[string]struct{}, len(progress))
+	for _, prog := range progress {
+		if prog.Kind == "network" {
+			network[prog.ID] = struct{}{}
+		}
+	}
+	for id := range owners {
+		if _, ok := network[id]; !ok {
+			return fmt.Errorf("备份格式无效：blockedLegacyProgressOwners 的条目 %q 不是备份中的网络进度检查点", id)
+		}
+	}
+	return nil
+}
+
+// currentProgressMergePlan is the batch decision for one current-generation merge: destination
+// rows that vacate their retained legacy addresses, the incoming rows that merge at a canonical
+// address instead of being written again at their legacy ID, and whether the destination's
+// retained-ownership bookkeeping changed.
+type currentProgressMergePlan struct {
+	deletes       []string
+	relocations   []progressRelocation
+	redirects     map[string]string
+	ownersChanged bool
+}
+
+// planCurrentProgressMerge decides, against the pre-write destination snapshot, where every
+// checkpoint of a current-generation merge is written.
+//
+// Both sides may carry retained legacy ownership: the destination because an earlier blocked
+// merge kept a canonical checkpoint at its legacy address, and the backup because it exported
+// such a row. Planning them together is required because one side's relocation target can be the
+// other side's legacy row: relocating only the destination row would merge two distinct
+// checkpoints, and relocating the incoming row only after the destination write is too late.
+//
+// Every relocation moves exactly one hop (legacy -> canonical). A move is executable only when
+// its target can really receive it: a local checkpoint blocks the address, another route's
+// retained row must be able to vacate it first, and an incoming row that stays at the address is
+// a distinct checkpoint too. A blocked destination move keeps its row and its recorded ownership
+// so a later retry can act on it. An incoming retained row that cannot move stays at its own
+// address and keeps its ownership through the ordinary won-at-own-address rule.
+//
+// Two distinct routes can share one legacy ID when their canonical targets differ. At most one of
+// them can keep that address; when neither relocation can execute the merge cannot preserve both
+// checkpoints, so planning fails and the surrounding transaction rolls back. The same holds when
+// one side carries a canonical checkpoint for an address the other side retains for a different
+// route: a copy that would replace the retained row while its own canonical target stays blocked
+// drops that route's checkpoint, so planning fails instead of overwriting silently.
+func planCurrentProgressMerge(
+	tx *sql.Tx,
+	progress []model.PlaybackProgress,
+	destOwners, incomingOwners map[string]string,
+) (currentProgressMergePlan, error) {
+	plan := currentProgressMergePlan{redirects: make(map[string]string)}
+	inRows := make(map[string]model.PlaybackProgress, len(progress))
+	for _, prog := range progress {
+		inRows[prog.ID] = prog
+	}
+
+	// Snapshot every address this merge can read or write: the incoming rows plus every chain
+	// reachable through either ownership map. The seen-set doubles as the cycle guard.
+	involved := make(map[string]struct{}, len(progress)*2)
+	for _, prog := range progress {
+		involved[prog.ID] = struct{}{}
+	}
+	followOwnership := func(owners map[string]string) {
+		for changed := true; changed; {
+			changed = false
+			for id := range involved {
+				target, ok := owners[id]
+				if !ok || target == "" || target == id {
+					continue
+				}
+				if _, seen := involved[target]; !seen {
+					involved[target] = struct{}{}
+					changed = true
+				}
+			}
+		}
+	}
+	// Either map can feed the other: an incoming edge can reach a destination chain and vice
+	// versa, so the closure only ends once both maps stop growing the set.
+	for changed := true; changed; {
+		before := len(involved)
+		followOwnership(destOwners)
+		followOwnership(incomingOwners)
+		changed = len(involved) != before
+	}
+	rows, err := readPlaybackProgressRowsTx(tx, involved)
+	if err != nil {
+		return currentProgressMergePlan{}, err
+	}
+
+	// destMove and inMove name the one-hop relocation each side's ownership records.
+	destMove := make(map[string]string)
+	inMove := make(map[string]string)
+	activateDest := func(id string) {
+		target, ok := destOwners[id]
+		if !ok || target == "" || target == id {
+			return
+		}
+		if row, occupied := rows[id]; !occupied || row.kind != "network" {
+			return
+		}
+		destMove[id] = target
+	}
+	activateIncoming := func(id string) {
+		target, ok := incomingOwners[id]
+		if !ok || target == "" || target == id {
+			return
+		}
+		if prog, arriving := inRows[id]; !arriving || prog.Kind != "network" {
+			return
+		}
+		inMove[id] = target
+	}
+
+	// incomingStays names incoming retained checkpoints that beat the distinct network row stored
+	// at their own legacy address. They merge in place and keep that address, so the planner must
+	// not redirect them onto their canonical target (which would discard the win and the
+	// ownership), and no other relocation may move into the address.
+	incomingStays := make(map[string]struct{})
+	for _, prog := range progress {
+		destTarget, destOwned := destOwners[prog.ID]
+		destOwned = destOwned && destTarget != "" && destTarget != prog.ID
+		if destOwned {
+			if row, occupied := rows[prog.ID]; !occupied || row.kind != "network" {
+				destOwned = false
+			}
+		}
+		if destOwned {
+			activateDest(prog.ID)
+		}
+		if prog.Kind != "network" {
+			continue
+		}
+		incomingTarget, incomingOwned := incomingOwners[prog.ID]
+		incomingOwned = incomingOwned && incomingTarget != "" && incomingTarget != prog.ID
+		switch {
+		case destOwned:
+			// Different canonical owners mean two distinct routes sharing one legacy address;
+			// each must try to reach its own slot. Equal owners are the same retained
+			// checkpoint, whose incoming copy is redirected onto the destination relocation.
+			if incomingOwned && incomingTarget != destTarget {
+				activateIncoming(prog.ID)
+			}
+		case incomingOwned:
+			// A replayed merge whose destination entry was already retired: the canonical row
+			// is present, so writing the legacy copy again would duplicate the checkpoint.
+			// When a distinct network checkpoint occupies prog.ID instead, the incoming copy
+			// merges there by timestamp: a winning copy keeps its legacy ownership, a losing
+			// copy relocates onto its own canonical target first so the checkpoint survives.
+			if row, occupied := rows[prog.ID]; !occupied {
+				if canonical, present := rows[incomingTarget]; present && canonical.kind == "network" {
+					activateIncoming(prog.ID)
+				}
+			} else if row.kind == "network" {
+				activateIncoming(prog.ID)
+				if prog.UpdatedAt.Unix() > row.updatedAt {
+					incomingStays[prog.ID] = struct{}{}
+				}
+			}
+		}
+	}
+	// Activate the chains an executing move has to clear: the occupant of a target may be the
+	// other side's retained row, which can only vacate if its own target can receive it.
+	for changed := true; changed; {
+		changed = false
+		addDest := func(id string) {
+			if _, planned := destMove[id]; planned {
+				return
+			}
+			if _, owned := destOwners[id]; !owned {
+				return
+			}
+			activateDest(id)
+			if _, planned := destMove[id]; planned {
+				changed = true
+			}
+		}
+		addIncoming := func(id string) {
+			if _, planned := inMove[id]; planned {
+				return
+			}
+			if _, owned := incomingOwners[id]; !owned {
+				return
+			}
+			activateIncoming(id)
+			if _, planned := inMove[id]; planned {
+				changed = true
+			}
+		}
+		for _, target := range destMove {
+			addDest(target)
+			addIncoming(target)
+		}
+		for _, target := range inMove {
+			addDest(target)
+			addIncoming(target)
+		}
+	}
+
+	blockedDest := make(map[string]bool, len(destMove))
+	blockedIncoming := make(map[string]bool, len(inMove))
+	var destBlocked, incomingBlocked func(id string, visiting map[string]struct{}) bool
+	occupantVacates := func(id string, visiting map[string]struct{}) bool {
+		if _, planned := destMove[id]; !planned {
+			return false
+		}
+		return !destBlocked(id, visiting)
+	}
+	checkDestOccupant := func(target string, visiting map[string]struct{}) bool {
+		row, occupied := rows[target]
+		if !occupied {
+			return false
+		}
+		if row.kind != "network" {
+			return true
+		}
+		if owner, retained := destOwners[target]; retained && owner != "" && owner != target {
+			// The occupant belongs to another route and must vacate before anyone else can
+			// take the address.
+			return !occupantVacates(target, visiting)
+		}
+		return false
+	}
+	checkIncomingOccupant := func(target string, visiting map[string]struct{}) bool {
+		prog, arriving := inRows[target]
+		if !arriving {
+			return false
+		}
+		if prog.Kind != "network" {
+			// A local incoming row only holds the address when its own upsert lands there: it
+			// must not lose the timestamp merge to the destination network row staying put.
+			occupant, occupied := rows[target]
+			if occupied && occupant.kind == "network" && !occupantVacates(target, visiting) &&
+				prog.UpdatedAt.Unix() <= occupant.updatedAt {
+				return false
+			}
+			return true
+		}
+		if _, planned := inMove[target]; planned {
+			if _, stays := incomingStays[target]; stays {
+				// The copy wins the address and stays on it instead of relocating away.
+				return true
+			}
+			return incomingBlocked(target, visiting)
+		}
+		_, retained := incomingOwners[target]
+		return retained
+	}
+	destBlocked = func(id string, visiting map[string]struct{}) bool {
+		if result, done := blockedDest[id]; done {
+			return result
+		}
+		if _, cycle := visiting[id]; cycle {
+			return true
+		}
+		visiting[id] = struct{}{}
+		defer delete(visiting, id)
+		target := destMove[id]
+		result := checkDestOccupant(target, visiting) || checkIncomingOccupant(target, visiting)
+		blockedDest[id] = result
+		return result
+	}
+	incomingBlocked = func(id string, visiting map[string]struct{}) bool {
+		if result, done := blockedIncoming[id]; done {
+			return result
+		}
+		if _, cycle := visiting[id]; cycle {
+			return true
+		}
+		visiting[id] = struct{}{}
+		defer delete(visiting, id)
+		target := inMove[id]
+		result := checkDestOccupant(target, visiting) || checkIncomingOccupant(target, visiting)
+		blockedIncoming[id] = result
+		return result
+	}
+
+	executedDest := make(map[string]struct{}, len(destMove))
+	for id := range destMove {
+		if !destBlocked(id, make(map[string]struct{}, 4)) {
+			executedDest[id] = struct{}{}
+		}
+	}
+	executedIncoming := make(map[string]struct{}, len(inMove))
+	for id := range inMove {
+		if !incomingBlocked(id, make(map[string]struct{}, 4)) {
+			executedIncoming[id] = struct{}{}
+		}
+	}
+
+	// Two distinct routes anchored at one address: when neither can vacate it, the merge
+	// would silently drop one of their checkpoints (including when one side is a canonical
+	// network row at prog.ID and the other side retains a different route's legacy row there).
+	for _, prog := range progress {
+		if prog.Kind != "network" {
+			continue
+		}
+		row, occupied := rows[prog.ID]
+		if !occupied || row.kind != "network" {
+			continue
+		}
+		destTarget, destOwned := destOwners[prog.ID]
+		destOwned = destOwned && destTarget != "" && destTarget != prog.ID
+		incomingTarget, incomingOwned := incomingOwners[prog.ID]
+		incomingOwned = incomingOwned && incomingTarget != "" && incomingTarget != prog.ID
+		switch {
+		case destOwned && incomingOwned:
+			if incomingTarget == destTarget {
+				continue
+			}
+			if destBlocked(prog.ID, make(map[string]struct{}, 4)) &&
+				incomingBlocked(prog.ID, make(map[string]struct{}, 4)) {
+				return plan, fmt.Errorf(
+					"备份合并冲突：遗留进度地址 %q 同时属于两条不同线路（%q 与 %q），且两边都无法迁移到规范地址",
+					prog.ID, destTarget, incomingTarget,
+				)
+			}
+		case destOwned && !incomingOwned:
+			// Incoming is a canonical network row for prog.ID while destination retains
+			// another route's legacy row (destTarget) at prog.ID. Only a copy that would
+			// actually replace the retained row drops a distinct route's checkpoint; an older
+			// copy loses the upsert and leaves both the row and its ownership intact.
+			if prog.UpdatedAt.Unix() > row.updatedAt && destBlocked(prog.ID, make(map[string]struct{}, 4)) {
+				return plan, fmt.Errorf(
+					"备份合并冲突：进度地址 %q 既包含待迁移的遗留线路（%q）又收到另一条规范线路（%q），且无法迁移",
+					prog.ID, destTarget, prog.ID,
+				)
+			}
+		case !destOwned && incomingOwned:
+			// Destination holds a canonical network row for prog.ID while incoming carries
+			// another route's legacy row (incomingTarget) at prog.ID. A losing copy leaves the
+			// destination row untouched; a winning copy that cannot reach its canonical target
+			// would replace the destination row without preserving the incoming checkpoint.
+			if prog.UpdatedAt.Unix() > row.updatedAt && incomingBlocked(prog.ID, make(map[string]struct{}, 4)) {
+				return plan, fmt.Errorf(
+					"备份合并冲突：进度地址 %q 已存在规范线路，无法覆盖写入另一条待迁移线路（%q）",
+					prog.ID, incomingTarget,
+				)
+			}
+		}
+	}
+
+	for _, prog := range progress {
+		if prog.Kind != "network" {
+			continue
+		}
+		destTarget, destOwned := destOwners[prog.ID]
+		destOwned = destOwned && destTarget != "" && destTarget != prog.ID
+		incomingTarget, incomingOwned := incomingOwners[prog.ID]
+		incomingOwned = incomingOwned && incomingTarget != "" && incomingTarget != prog.ID
+		switch {
+		case destOwned && incomingOwned && destTarget == incomingTarget:
+			// The same retained checkpoint on both sides: only a destination row that really
+			// vacated its address lets the incoming copy merge there without duplication.
+			if _, moved := executedDest[prog.ID]; moved {
+				plan.redirects[prog.ID] = destTarget
+			}
+		case incomingOwned:
+			// A copy that wins the distinct row at its own address merges there and keeps its
+			// legacy ownership; only a losing copy relocates onto its canonical target.
+			if _, stays := incomingStays[prog.ID]; stays {
+				continue
+			}
+			if _, moved := executedIncoming[prog.ID]; moved {
+				plan.redirects[prog.ID] = incomingTarget
+			}
+		}
+	}
+
+	for id := range executedDest {
+		plan.deletes = append(plan.deletes, id)
+		plan.relocations = append(plan.relocations, progressRelocation{
+			source: id,
+			target: destMove[id],
+			row:    rows[id],
+		})
+		delete(destOwners, id)
+		plan.ownersChanged = true
+	}
+	// Destination bookkeeping for an arriving legacy address is stale when the destination no
+	// longer stores a network checkpoint there; drop it so a retry never acts on a missing row.
+	for id := range destOwners {
+		if _, arriving := inRows[id]; !arriving {
+			continue
+		}
+		if row, occupied := rows[id]; occupied && row.kind == "network" {
+			continue
+		}
+		delete(destOwners, id)
+		plan.ownersChanged = true
+	}
+	slices.Sort(plan.deletes)
+	slices.SortFunc(plan.relocations, func(a, b progressRelocation) int {
+		if c := cmp.Compare(a.target, b.target); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.source, b.source)
+	})
+	return plan, nil
+}
+
+// applyRestoredBlockedLegacyProgressOwnersTx merges the retained legacy ownership carried by a
+// backup into the destination bookkeeping. Existing records (the destination's own, plus any
+// ownership a v1 Replace migration derived from the restored rows) win on conflict, because they
+// describe the rows that really survived the restore. An incoming record is accepted only when
+// its own incoming checkpoint won at its own address: an older incoming retained row leaves a
+// newer canonical row in place, and a redirected row already merged at its canonical target, so
+// neither may relabel the surviving row as a legacy address of another route. Both sides are
+// pruned to IDs that really are network checkpoints in the final table, so a relocated or stale
+// row never keeps an owner a later retry would act on.
+func applyRestoredBlockedLegacyProgressOwnersTx(tx *sql.Tx, incoming map[string]string, won map[string]struct{}) error {
+	if len(incoming) == 0 {
+		return nil
+	}
+	existing, err := loadBlockedLegacyProgressOwnersTx(tx)
+	if err != nil {
+		return err
+	}
+	owners := make(map[string]string, len(existing)+len(incoming))
+	for id, owner := range existing {
+		owners[id] = owner
+	}
+	for id, owner := range incoming {
+		if _, exists := owners[id]; exists {
+			continue
+		}
+		if won != nil {
+			if _, accepted := won[id]; !accepted {
+				continue
+			}
+		}
+		owners[id] = owner
+	}
+	return savePrunedAcyclicBlockedLegacyProgressOwnersTx(tx, owners)
+}
+
+func savePrunedAcyclicBlockedLegacyProgressOwnersTx(tx *sql.Tx, owners map[string]string) error {
+	pruned := make(map[string]string, len(owners))
+	for id, owner := range owners {
+		var kind string
+		err := tx.QueryRow(`SELECT kind FROM playback_progress WHERE id = ?`, id).Scan(&kind)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("read restored playback progress %q: %w", id, err)
+		}
+		if kind == "network" {
+			pruned[id] = owner
+		}
+	}
+	// Each backup is validated on its own, but the destination's bookkeeping and the incoming
+	// graph together can loop (A -> B in the store, B -> A in the backup). A stored cycle cannot
+	// describe any real checkpoint and export would silently strip it, so reject the whole merge
+	// before committing instead of persisting metadata this store cannot round-trip.
+	if cyclic := cyclicProgressOwner(pruned); cyclic != "" {
+		return fmt.Errorf("备份合并冲突：遗留进度归属会形成循环（%q），已取消恢复", cyclic)
+	}
+	return saveBlockedLegacyProgressOwnersTx(tx, pruned)
+}
+
+// preserveFavoriteLegacyOccupantTx protects a distinct favorite stored under a merge target's
+// SQL key from being overwritten by the incoming favorite for that key. Two collisions are
+// possible:
+//
+//   - The target row at fav.key is itself legacy: its snapshot recomputes to a key different
+//     from both its stored key and the incoming favorite's canonical key. The occupant is moved
+//     to its current key (or a collision-free legacy key) before the upsert.
+//   - The target row at fav.key is canonical for a DIFFERENT record, while the incoming row
+//     arrived under a legacy key that happens to equal the occupant's canonical key. The
+//     occupant must stay where it is, so the incoming legacy row is rehomed under a fresh
+//     deterministic key ("<canonical>#legacy:N") instead of replacing an unrelated favorite.
+//
+// Identical snapshots already canonicalized elsewhere are deduplicated, and corrupt rows are
+// left to the upsert because they cannot name a favorite. fav.key is updated in place when the
+// incoming row is rehomed; the caller's upsert then uses the new key.
+//
+// reserved names the addresses other incoming favorites of the same merge still have to write,
+// and incomingAt names the canonical snapshot each of those addresses will receive. A displaced
+// occupant identical to the snapshot reserved for its recomputed key is the same favorite the
+// merge is about to restore, so it is dropped instead of being rehomed as a duplicate.
+func preserveFavoriteLegacyOccupantTx(tx *sql.Tx, fav *preparedFavorite, reserved map[string]struct{}, incomingAt map[string]reservedFavoriteSnapshot) (bool, error) {
+	var chJSON string
+	var seq int
+	var createdAt int64
+	err := tx.QueryRow(`SELECT channel_json, seq, created_at FROM favorites WHERE key = ?`, fav.key).
+		Scan(&chJSON, &seq, &createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var stored model.Channel
+	if err := json.Unmarshal([]byte(chJSON), &stored); err != nil || len(stored) == 0 {
+		return false, nil
+	}
+	storedCh, storedKey := canonicalFavoriteChannel(stored)
+	if storedKey == "" {
+		// Corrupt occupant: it cannot name a favorite, so the merge upsert leaves it alone.
+		return false, nil
+	}
+	if storedKey == fav.canonicalKey {
+		// A matching canonical key alone is not proof that two snapshots are identical. Only
+		// an identical canonicalized snapshot may dedupe. A distinct snapshot stored at the
+		// canonical key itself is the same favorite's row and the merge upsert refreshes it;
+		// a distinct snapshot stored under a legacy key is a separate record that the upsert
+		// would silently destroy, so the incoming row is rehomed instead.
+		incomingCh, incomingKey := canonicalFavoriteChannel(mustDecodeChannel(fav.chJSON))
+		if incomingKey == storedKey && favoriteChannelsEqual(incomingCh, storedCh) {
+			return false, nil
+		}
+		if storedKey == fav.key {
+			return false, nil
+		}
+		target, err := freshLegacyFavoriteKeyTx(tx, fav, reserved)
+		if err != nil {
+			return false, err
+		}
+		fav.key = target
+		return true, nil
+	}
+	if storedKey == fav.key {
+		// The occupant is canonical under the key the incoming row arrived with, and it is a
+		// different favorite. Never overwrite it: rehome the incoming legacy row under a key no
+		// canonical incoming favorite can claim, so every distinct record survives the merge.
+		target, err := freshLegacyFavoriteKeyTx(tx, fav, reserved)
+		if err != nil {
+			return false, err
+		}
+		fav.key = target
+		return true, nil
+	}
+	target := storedKey
+	if _, taken := reserved[target]; taken {
+		if incoming, ok := incomingAt[target]; ok &&
+			incoming.canonicalKey == storedKey && favoriteChannelsEqual(incoming.channel, storedCh) {
+			// The incoming favorite that will write this address restores the same record the
+			// legacy occupant holds, so the displaced row is a duplicate of it. Drop the
+			// duplicate rather than preserving a second copy under a #legacy key.
+			if _, err := tx.Exec(`DELETE FROM favorites WHERE key = ?`, fav.key); err != nil {
+				return false, err
+			}
+			return false, nil
+		}
+		// A later incoming favorite writes this address; keep the legacy record elsewhere.
+		target = ""
+	}
+	if target != "" {
+		var occupantJSON string
+		switch err := tx.QueryRow(`SELECT channel_json FROM favorites WHERE key = ?`, target).Scan(&occupantJSON); {
+		case err == nil:
+			occupantCh, occupantKey := canonicalFavoriteChannel(mustDecodeChannel(occupantJSON))
+			if occupantKey == storedKey && favoriteChannelsEqual(occupantCh, storedCh) {
+				// The canonical copy already exists; the legacy row is a duplicate.
+				if _, err := tx.Exec(`DELETE FROM favorites WHERE key = ?`, fav.key); err != nil {
+					return false, err
+				}
+				return false, nil
+			}
+			target = ""
+		case errors.Is(err, sql.ErrNoRows):
+			// The recomputed key is free.
+		default:
+			return false, err
+		}
+	}
+	if target == "" {
+		// The current key is unavailable. Preserve the legacy record under a deterministic
+		// collision-free key that the next startup migration will leave alone.
+		for n := 0; ; n++ {
+			candidate := fmt.Sprintf("%s#legacy:%d", storedKey, n)
+			if candidate == fav.key {
+				continue
+			}
+			if _, taken := reserved[candidate]; taken {
+				continue
+			}
+			var one int
+			probeErr := tx.QueryRow(`SELECT 1 FROM favorites WHERE key = ?`, candidate).Scan(&one)
+			if errors.Is(probeErr, sql.ErrNoRows) {
+				target = candidate
+				break
+			}
+			if probeErr != nil {
+				return false, probeErr
+			}
+		}
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO favorites (key, channel_json, seq, created_at) VALUES (?, ?, ?, ?)`,
+		target, chJSON, seq, createdAt,
+	); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(`DELETE FROM favorites WHERE key = ?`, fav.key); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// freshLegacyFavoriteKeyTx returns a deterministic key that is free in favorites and cannot
+// collide with a canonical key: canonical favorites never end in "#legacy:N". The incoming
+// legacy row keeps its own snapshot; only its address changes. A slot already holding an
+// identical canonicalized snapshot is reused even when a lower-numbered slot is free, so a
+// repeated merge updates that row instead of duplicating it around the hole. reserved names the
+// addresses other incoming favorites of the same merge still have to write and is never reused.
+func freshLegacyFavoriteKeyTx(tx *sql.Tx, fav *preparedFavorite, reserved map[string]struct{}) (string, error) {
+	base := fav.canonicalKey
+	if base == "" {
+		base = fav.key
+	}
+	incomingCh, incomingKey := canonicalFavoriteChannel(mustDecodeChannel(fav.chJSON))
+	prefix := base + "#legacy:"
+	rows, err := tx.Query(`SELECT key, channel_json FROM favorites`)
+	if err != nil {
+		return "", err
+	}
+	bestKey, bestSlot := "", 0
+	for rows.Next() {
+		var key, chJSON string
+		if err := rows.Scan(&key, &chJSON); err != nil {
+			_ = rows.Close()
+			return "", err
+		}
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		slot, convErr := strconv.Atoi(strings.TrimPrefix(key, prefix))
+		if convErr != nil {
+			continue
+		}
+		if _, taken := reserved[key]; taken {
+			continue
+		}
+		occupantCh, occupantKey := canonicalFavoriteChannel(mustDecodeChannel(chJSON))
+		if occupantKey != "" && occupantKey == incomingKey && favoriteChannelsEqual(occupantCh, incomingCh) {
+			if bestKey == "" || slot < bestSlot {
+				bestKey, bestSlot = key, slot
+			}
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return "", err
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	if bestKey != "" {
+		return bestKey, nil
+	}
+	for n := 0; ; n++ {
+		target := fmt.Sprintf("%s#legacy:%d", base, n)
+		if target == fav.key {
+			continue
+		}
+		if _, taken := reserved[target]; taken {
+			continue
+		}
+		var one int
+		err := tx.QueryRow(`SELECT 1 FROM favorites WHERE key = ?`, target).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			return target, nil
+		}
+		if err != nil {
+			return "", err
+		}
+	}
+}
+
+func mustDecodeChannel(chJSON string) model.Channel {
+	var ch model.Channel
+	if err := json.Unmarshal([]byte(chJSON), &ch); err != nil {
+		return model.Channel{}
+	}
+	return ch
+}
+
+// clearDanglingRestoredProxySelectionTx clears the persisted global-proxy selection when the
+// post-restore ui_state_v1 names a proxy that is absent from user_proxies. selectProxyID,
+// useCustomProxy and customProxyAddr are always cleared together, matching the runtime
+// fallback that would otherwise keep dialing the cached address.
+func clearDanglingRestoredProxySelectionTx(tx *sql.Tx, validProxyIDs map[string]struct{}) error {
+	var raw string
+	err := tx.QueryRow(`SELECT v FROM kv_settings WHERE k = ?`, uiStateSettingKey).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	selectedID, ok := effectiveSelectedProxyID(raw)
+	if !ok || selectedID == "" || selectedID == directProxyChoice {
+		return nil
+	}
+	if _, exists := validProxyIDs[selectedID]; exists {
+		return nil
+	}
+	updated, changed, err := ClearDeletedGlobalProxy(raw, selectedID)
+	if err != nil || !changed {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE kv_settings SET v = ? WHERE k = ?`, updated, uiStateSettingKey); err != nil {
+		return fmt.Errorf("clear dangling proxy selection: %w", err)
+	}
+	return nil
+}
+
 // userProxyIDsTx returns the set of user_proxies IDs that exist inside the caller's transaction.
 func userProxyIDsTx(ex sqlQueryer) (map[string]struct{}, error) {
 	rows, err := ex.Query(`SELECT id FROM user_proxies`)
@@ -691,6 +2381,28 @@ func userProxyIDsTx(ex sqlQueryer) (map[string]struct{}, error) {
 	}
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("iterate user proxy ids: %w", err)
+	}
+	return ids, nil
+}
+
+// playbackProgressIDsTx returns the set of playback_progress IDs that exist inside the
+// caller's transaction.
+func playbackProgressIDsTx(ex sqlQueryer) (map[string]struct{}, error) {
+	rows, err := ex.Query(`SELECT id FROM playback_progress`)
+	if err != nil {
+		return nil, fmt.Errorf("read playback progress ids: %w", err)
+	}
+	defer rows.Close()
+	ids := make(map[string]struct{})
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan playback progress id: %w", err)
+		}
+		ids[id] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate playback progress ids: %w", err)
 	}
 	return ids, nil
 }
@@ -1006,6 +2718,77 @@ func validateBackupJSON(raw []byte) error {
 	return scanBackupJSON(raw, nil)
 }
 
+// backupScanFrame is one open JSON container during scanBackupJSON. Objects remember the
+// member name whose value is currently being decoded, so a channel snapshot is recognized by
+// its exact container path rather than by a flag that merely saw a matching field name.
+type backupScanFrame struct {
+	kind    jsontext.Kind // jsontext.KindBeginObject or jsontext.KindBeginArray
+	member  string        // current member name of an object frame
+	channel bool          // object frame is a recognized channel snapshot
+}
+
+// isChannelSnapshotStart reports whether a BeginObject read against stack begins a
+// recognized channel snapshot. The object must be entered DIRECTLY as
+//   - an element of a config's "channels" array,
+//   - the value of a config's "lastPlay" member, or
+//   - the value of a "channel" member of a favorites/recentlyPlayed array element.
+//
+// In particular, nested objects inside an object-valued "channels" are never recognized, so
+// their fields cannot be charged outside the baseline token budget.
+func isChannelSnapshotStart(stack []backupScanFrame) bool {
+	n := len(stack)
+	if n < 3 {
+		return false
+	}
+	parent := stack[n-1]
+	if parent.kind == jsontext.KindBeginArray {
+		// root object -> "configs" array -> config object -> "channels" array
+		if n != 4 || stack[n-2].kind != jsontext.KindBeginObject ||
+			!strings.EqualFold(stack[n-2].member, "channels") ||
+			stack[n-3].kind != jsontext.KindBeginArray {
+			return false
+		}
+		return stack[n-4].kind == jsontext.KindBeginObject && stack[n-4].member == "configs"
+	}
+	if parent.kind != jsontext.KindBeginObject || n != 3 || stack[n-2].kind != jsontext.KindBeginArray {
+		return false
+	}
+	switch {
+	case strings.EqualFold(parent.member, "lastPlay"):
+		return stack[n-3].kind == jsontext.KindBeginObject && stack[n-3].member == "configs"
+	case strings.EqualFold(parent.member, "channel"):
+		return stack[n-3].kind == jsontext.KindBeginObject &&
+			(strings.EqualFold(stack[n-3].member, "favorites") || strings.EqualFold(stack[n-3].member, "recentlyPlayed"))
+	default:
+		return false
+	}
+}
+
+// backupScanChannelArray reports whether the array currently on top of stack is a config's
+// "channels" array or "urlTvgs" array, i.e. the only arrays whose direct elements are counted
+// as channel snapshots and EPG URLs.
+func backupScanChannelArray(stack []backupScanFrame) (channels, epgURLs bool) {
+	n := len(stack)
+	if n != 4 || stack[n-1].kind != jsontext.KindBeginArray {
+		return false, false
+	}
+	owner := stack[n-2]
+	if owner.kind != jsontext.KindBeginObject || stack[n-3].kind != jsontext.KindBeginArray {
+		return false, false
+	}
+	root := stack[n-4]
+	if root.kind != jsontext.KindBeginObject || root.member != "configs" {
+		return false, false
+	}
+	switch {
+	case strings.EqualFold(owner.member, "channels"):
+		return true, false
+	case strings.EqualFold(owner.member, "urlTvgs"):
+		return false, true
+	}
+	return false, false
+}
+
 // scanBackupJSON checks object names and collection sizes before materializing
 // application records. jsontext rejects duplicate names, including escaped equivalents.
 //
@@ -1015,10 +2798,11 @@ func validateBackupJSON(raw []byte) error {
 func scanBackupJSON(raw []byte, sections map[string][]byte) error {
 	// A bytes.Buffer lets jsontext scan the existing bytes without buffering a second copy.
 	dec := jsontext.NewDecoder(bytes.NewBuffer(raw))
+	var stack []backupScanFrame
 	var section string
-	var configChannels, configLastPlay, configURLTvgs, subChannels bool
+	var subChannels bool
 	var sectionStart int64
-	var records, channels, epgURLs, tokens int
+	var records, channels, epgURLs, unrelatedTokens int
 	for {
 		depth := dec.StackDepth()
 		parent, count := dec.StackIndex(depth)
@@ -1033,9 +2817,29 @@ func scanBackupJSON(raw []byte, sections map[string][]byte) error {
 			}
 			return fmt.Errorf("无效的 JSON（字节 %d）", start)
 		}
-		tokens++
-		if tokens > maxBackupJSONTokens || (parent == jsontext.KindBeginObject && count/2 > maxBackupRecords) {
-			return fmt.Errorf("备份 JSON 元素数量超过上限（最大 %d 个标记或每对象 %d 个成员）", maxBackupJSONTokens, maxBackupRecords)
+		kind := token.Kind()
+		name := parent == jsontext.KindBeginObject && count%2 == 0 &&
+			kind != jsontext.KindEndObject && kind != jsontext.KindEndArray
+		inChannelObject := len(stack) > 0 && stack[len(stack)-1].channel
+		channelObjectStart := kind == jsontext.KindBeginObject && isChannelSnapshotStart(stack)
+		// Only tokens belonging directly to a recognized channel snapshot (its braces,
+		// bounded string field names, and scalar string/null values) are charged outside
+		// the baseline budget. Every other token — including empty non-channel records,
+		// nested objects, and any member of an object-valued "channels" — consumes the
+		// fixed baseline budget, so empty or tiny records can never subsidize unrelated
+		// JSON scanning.
+		channelToken := channelObjectStart ||
+			(inChannelObject && (kind == jsontext.KindEndObject ||
+				(name && kind == jsontext.KindString && count/2 < maxBackupRouteKeys) ||
+				(!name && (kind == jsontext.KindString || kind == jsontext.KindNull))))
+		if !channelToken {
+			unrelatedTokens++
+			if unrelatedTokens > maxBackupJSONTokens {
+				return fmt.Errorf("备份 JSON 元素数量超过上限（最大 %d 个标记）", maxBackupJSONTokens)
+			}
+		}
+		if parent == jsontext.KindBeginObject && count/2 > maxBackupRecords {
+			return fmt.Errorf("备份 JSON 元素数量超过上限（每对象最多 %d 个成员）", maxBackupRecords)
 		}
 		if dec.StackDepth() > maxBackupJSONDepth {
 			return errors.New("备份 JSON 嵌套超出上限")
@@ -1043,7 +2847,6 @@ func scanBackupJSON(raw []byte, sections map[string][]byte) error {
 		if depth == 0 && count != 0 {
 			return errors.New("备份必须包含单个 JSON 对象")
 		}
-		kind := token.Kind()
 		if sections != nil {
 			switch {
 			case depth == 1 && parent == jsontext.KindBeginObject && count%2 != 0:
@@ -1056,13 +2859,12 @@ func scanBackupJSON(raw []byte, sections map[string][]byte) error {
 			}
 		}
 		if kind == jsontext.KindEndObject || kind == jsontext.KindEndArray {
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
 			continue
 		}
-		name := parent == jsontext.KindBeginObject && count%2 == 0
-		channelObject := parent == jsontext.KindBeginObject &&
-			((section == "configs" && ((depth == 5 && configChannels) || (depth == 4 && configLastPlay))) ||
-				(depth == 4 && (section == "favorites" || section == "recentlyPlayed")))
-		if channelObject && name && count/2 >= maxBackupRouteKeys {
+		if inChannelObject && name && count/2 >= maxBackupRouteKeys {
 			return errors.New("备份频道字段数量超过上限")
 		}
 		if depth == 2 && (parent == jsontext.KindBeginArray || name) {
@@ -1075,13 +2877,14 @@ func scanBackupJSON(raw []byte, sections map[string][]byte) error {
 			return fmt.Errorf("备份配置数量超过上限（最大 %d）", maxBackupConfigs)
 		}
 		if depth == 4 && parent == jsontext.KindBeginArray && section == "configs" {
+			channelsArray, epgURLArray := backupScanChannelArray(stack)
 			switch {
-			case configChannels:
+			case channelsArray:
 				channels++
 				if channels > maxBackupChannels {
 					return fmt.Errorf("备份频道数量超过上限（最大 %d）", maxBackupChannels)
 				}
-			case configURLTvgs:
+			case epgURLArray:
 				epgURLs++
 				if count >= maxBackupEPGURLs || epgURLs > maxBackupRecords {
 					return fmt.Errorf("备份 EPG 地址数量超过上限（每个配置最多 %d，总计最多 %d）", maxBackupEPGURLs, maxBackupRecords)
@@ -1107,7 +2910,7 @@ func scanBackupJSON(raw []byte, sections map[string][]byte) error {
 				limit, label = maxBackupSettingKeyLen, "备份设置的键名过长"
 			case depth == 2 && section == "settings":
 				limit, label = maxBackupSettingValueLen, "备份设置的值过大"
-			case !name && channelObject && subChannels:
+			case !name && inChannelObject && subChannels:
 				limit = maxBackupSubRoutesBytes
 			}
 			// Unescaped UTF-8 never expands. A JSON-escaped string can use up to
@@ -1120,19 +2923,20 @@ func scanBackupJSON(raw []byte, sections map[string][]byte) error {
 			}
 			if name {
 				subChannels = false
+				if len(stack) > 0 {
+					stack[len(stack)-1].member = token.String()
+				}
 				switch {
 				case depth == 1:
 					section = token.String()
-				case depth == 3 && section == "configs":
-					field := token.String()
-					configChannels = strings.EqualFold(field, "channels")
-					configLastPlay = strings.EqualFold(field, "lastPlay")
-					configURLTvgs = strings.EqualFold(field, "urlTvgs")
-				case channelObject:
+				case inChannelObject:
 					// Alternate routes are the only embedded JSON field in a channel.
 					subChannels = len(bytes.TrimLeft(raw[start:dec.InputOffset()], " \t\r\n,")) <= 6*len(model.KeySubChannels)+2 && token.String() == model.KeySubChannels
 				}
 			}
+		}
+		if kind == jsontext.KindBeginObject || kind == jsontext.KindBeginArray {
+			stack = append(stack, backupScanFrame{kind: kind, channel: channelObjectStart})
 		}
 	}
 }
@@ -1162,6 +2966,7 @@ const (
 	backupBool
 	backupNumber
 	backupEndpoint
+	backupEPGEndpoint
 	backupProxy
 	backupQuickPlayProxy
 	backupHeaders
@@ -1211,8 +3016,13 @@ var backupUIStateFields = backupSettingFields(map[backupSettingField][]string{
 		sidebarWidth
 	`),
 	backupEndpoint: strings.Fields(`
-		epgDefaultURL epgBackupURL1 epgBackupURL2 epgBackupURL3 subDeepLEndpoint subMTranURL
-		subLLMBaseURL
+		subDeepLEndpoint subMTranURL subLLMBaseURL
+	`),
+	// EPG feeds may legitimately use HTTP Basic Auth, and the settings page accepts such
+	// URLs, so restore must accept exactly what export can contain. Every other scheme,
+	// control-byte and host check still applies.
+	backupEPGEndpoint: strings.Fields(`
+		epgDefaultURL epgBackupURL1 epgBackupURL2 epgBackupURL3
 	`),
 	backupHeaders: strings.Fields(`
 		customHTTPHeaders
@@ -1272,21 +3082,230 @@ func hasForbiddenURLScheme(raw string) bool {
 	return false
 }
 
-// validateBackupEgressURL checks one ui_state_v1 URL member. An empty value is legal (the
-// user cleared it); a non-empty one must be an absolute http(s) URL with a hostname, no
-// embedded credentials, and no control characters. Credentials are rejected because a restored
-// backup would otherwise persist a username:password@ pair that the UI never shows.
-func validateBackupEgressURL(field, raw string) error {
+// ValidateBackupEPGURL validates one optional EPG URL using the same strict rules enforced
+// during backup restore: empty is legal, otherwise it must be an absolute http(s) URL with
+// a hostname, no backslashes, no raw or percent-decoded control characters (including in
+// userinfo or path), and no parent-directory ("..") path segments.
+func ValidateBackupEPGURL(raw string) error {
+	return validateBackupEgressURL("epgURL", raw, true)
+}
+
+// NormalizeBackupEPGURL validates an optional EPG URL and resolves RFC 3986 dot segments in
+// its path (for example "https://epg.example/v1/../guide.xml" -> "https://epg.example/guide.xml")
+// so previously saved settings URLs with parent segments can be exported cleanly without
+// relaxing scheme, host, backslash, or raw/decoded control-character checks.
+func NormalizeBackupEPGURL(raw string) (string, error) {
 	if hasControlChars(raw) {
-		return fmt.Errorf("备份设置 %s 包含控制字符", field)
+		return "", errors.New("备份设置 epgURL 包含控制字符")
 	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if hasForbiddenURLScheme(trimmed) {
+		return "", errors.New("备份设置 epgURL 使用了不支持的 URL 协议")
+	}
+	if strings.ContainsRune(trimmed, '\\') {
+		return "", errors.New("备份设置 epgURL 不是有效的 URL")
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return "", errors.New("备份设置 epgURL 不是有效的 URL")
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", errors.New("备份设置 epgURL 必须是 http:// 或 https:// 地址")
+	}
+	if strings.TrimSpace(u.Hostname()) == "" {
+		return "", errors.New("备份设置 epgURL 缺少主机名")
+	}
+	if u.User != nil {
+		pass, _ := u.User.Password()
+		if hasControlChars(u.User.Username()) || hasControlChars(pass) {
+			return "", errors.New("备份设置 epgURL 包含控制字符")
+		}
+	}
+	if hasControlChars(u.Path) || !m3u.IsValidHTTPURL(trimmed) {
+		return "", errors.New("备份设置 epgURL 不是有效的 URL")
+	}
+	if !hasBackupDotSegments(u.EscapedPath()) {
+		// The unchanged value must still pass the same restore-side validation the rewritten
+		// path runs. Otherwise an export can emit a URL that its own restore rejects.
+		if err := ValidateBackupEPGURL(trimmed); err != nil {
+			return "", err
+		}
+		return trimmed, nil
+	}
+	// Clean dot segments on the RFC 3986 escaped path, not the decoded path: splitting the
+	// decoded form would treat an encoded "%2F" as a segment separator and turn
+	// "/feeds/a%2Fb/../guide.xml" into "/feeds/a/guide.xml" instead of "/feeds/guide.xml".
+	// Surviving percent-escapes and empty trailing segments stay exactly as written.
+	cleanedEscaped := cleanBackupEscapedPath(u.EscapedPath())
+	cleanedPath, err := url.PathUnescape(cleanedEscaped)
+	if err != nil {
+		return "", errors.New("备份设置 epgURL 不是有效的 URL")
+	}
+	u.Path = cleanedPath
+	u.RawPath = cleanedEscaped
+	normalized := u.String()
+	if err := validateBackupEgressURL("epgURL", normalized, true); err != nil {
+		return "", err
+	}
+	return normalized, nil
+}
+
+// cleanBackupEscapedPath resolves RFC 3986 dot segments on an escaped URL path. Segments are
+// split on literal '/' only, so a percent-escaped "%2F" stays inside one segment instead of
+// splitting it, and every surviving byte (including percent-escapes) is preserved verbatim.
+// Percent-encoded dots are still recognized as dot segments (RFC 3986 §6.2.2.2), and a path
+// whose last segment is "." or ".." keeps the trailing slash that removal leaves behind.
+func cleanBackupEscapedPath(escaped string) string {
+	if escaped == "" {
+		return ""
+	}
+	absolute := strings.HasPrefix(escaped, "/")
+	body := escaped
+	if absolute {
+		body = body[1:]
+	}
+	segments := strings.Split(body, "/")
+	out := make([]string, 0, len(segments))
+	for _, segment := range segments {
+		switch escapedDotSegment(segment) {
+		case 1: // "."
+			continue
+		case 2: // ".."
+			if len(out) > 0 {
+				out = out[:len(out)-1]
+			}
+			continue
+		}
+		out = append(out, segment)
+	}
+	cleaned := strings.Join(out, "/")
+	if absolute {
+		cleaned = "/" + cleaned
+	}
+	// Removing a terminal dot segment leaves the trailing slash RFC 3986 §5.2.4 substitutes
+	// for "/." or "/..". The slash belongs to the output buffer whether or not a segment
+	// survived: "/a//." -> "/a//", and "//%2E" keeps the empty root segment -> "//", while a
+	// bare "/%2E" collapses to the root "/" because no segment preceded the dot.
+	terminalDot := escapedDotSegment(segments[len(segments)-1]) != 0
+	if terminalDot && len(out) > 0 {
+		cleaned += "/"
+	} else if absolute && cleaned != "/" && !strings.HasSuffix(cleaned, "/") && strings.HasSuffix(escaped, "/") {
+		cleaned += "/"
+	}
+	return cleaned
+}
+
+// hasBackupDotSegments reports whether an escaped URL path contains a "." or ".." segment
+// (including percent-encoded dots). Segments are split on literal '/' so "%2F" cannot create
+// one.
+func hasBackupDotSegments(escaped string) bool {
+	for segment := range strings.SplitSeq(escaped, "/") {
+		if escapedDotSegment(segment) != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// escapedDotSegment classifies one escaped path segment as ".", ".." or a normal segment.
+// Dots written as "%2E" are equivalent to literal dots under RFC 3986 path normalization;
+// any other escape (notably "%2F") is left alone.
+func escapedDotSegment(segment string) int {
+	if !strings.ContainsRune(segment, '%') {
+		switch segment {
+		case ".":
+			return 1
+		case "..":
+			return 2
+		}
+		return 0
+	}
+	var decoded strings.Builder
+	decoded.Grow(len(segment))
+	for i := 0; i < len(segment); i++ {
+		if segment[i] == '%' && i+2 < len(segment) && strings.EqualFold(segment[i+1:i+3], "2e") {
+			decoded.WriteByte('.')
+			i += 2
+			continue
+		}
+		decoded.WriteByte(segment[i])
+	}
+	switch decoded.String() {
+	case ".":
+		return 1
+	case "..":
+		return 2
+	}
+	return 0
+}
+
+// normalizeBackupEPGURLs cleans RFC 3986 dot segments in previously saved ui_state_v1 EPG
+// URLs during backup export so a settings-approved URL with ".." in its path does not block
+// export while invalid schemes, backslashes, or raw/decoded control characters are still
+// refused by the export preflight validator.
+func normalizeBackupEPGURLs(settings map[string]string) error {
+	raw := settings[uiStateSettingKey]
 	if strings.TrimSpace(raw) == "" {
 		return nil
 	}
-	if hasForbiddenURLScheme(raw) {
+	var fields map[string]jsontext.Value
+	if err := jsonv2.Unmarshal([]byte(raw), &fields); err != nil {
+		// Leave schema diagnostics (including duplicate-name errors) to the validator.
+		return nil
+	}
+	changed := false
+	for _, field := range []string{"epgDefaultURL", "epgBackupURL1", "epgBackupURL2", "epgBackupURL3"} {
+		value, ok := fields[field]
+		if !ok {
+			continue
+		}
+		var urlStr string
+		if err := jsonv2.Unmarshal(value, &urlStr); err != nil || strings.TrimSpace(urlStr) == "" {
+			continue
+		}
+		normalized, err := NormalizeBackupEPGURL(urlStr)
+		if err != nil || normalized == urlStr {
+			continue
+		}
+		encoded, err := jsonv2.Marshal(normalized)
+		if err != nil {
+			return fmt.Errorf("normalize backup setting %s: %w", field, err)
+		}
+		fields[field] = jsontext.Value(encoded)
+		changed = true
+	}
+	if !changed {
+		return nil
+	}
+	data, err := jsonv2.Marshal(fields, jsonv2.Deterministic(true))
+	if err != nil {
+		return errors.New("备份设置 ui_state_v1 无法序列化")
+	}
+	settings[uiStateSettingKey] = string(data)
+	return nil
+}
+
+// validateBackupEgressURL checks one ui_state_v1 URL member. An empty value is legal (the
+// user cleared it); a non-empty one must be an absolute http(s) URL with a hostname, no
+// control characters (raw or percent-decoded in userinfo/path), and a non-traversing path.
+// allowCredentials keeps userinfo for EPG feeds, which the settings page accepts for HTTP
+// Basic Auth; translation endpoints still reject it because a restored backup would otherwise
+// persist a username:password@ pair for a URL the app treats as a plain API endpoint.
+func validateBackupEgressURL(field, raw string, allowCredentials bool) error {
+	if hasControlChars(raw) {
+		return fmt.Errorf("备份设置 %s 包含控制字符", field)
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if hasForbiddenURLScheme(trimmed) {
 		return fmt.Errorf("备份设置 %s 使用了不支持的 URL 协议", field)
 	}
-	u, err := url.Parse(strings.TrimSpace(raw))
+	u, err := url.Parse(trimmed)
 	if err != nil {
 		return fmt.Errorf("备份设置 %s 不是有效的 URL", field)
 	}
@@ -1297,17 +3316,25 @@ func validateBackupEgressURL(field, raw string) error {
 		return fmt.Errorf("备份设置 %s 缺少主机名", field)
 	}
 	if u.User != nil {
-		return fmt.Errorf("备份设置 %s 不能包含用户名或口令", field)
+		if !allowCredentials {
+			return fmt.Errorf("备份设置 %s 不能包含用户名或口令", field)
+		}
+		pass, _ := u.User.Password()
+		if hasControlChars(u.User.Username()) || hasControlChars(pass) {
+			return fmt.Errorf("备份设置 %s 包含控制字符", field)
+		}
 	}
-	if strings.ContainsRune(raw, '\\') || hasControlChars(u.Path) || hasPathTraversal(u.Path) || !m3u.IsValidHTTPURL(raw) {
+	if strings.ContainsRune(trimmed, '\\') || hasControlChars(u.Path) || hasPathTraversal(u.Path) || !m3u.IsValidHTTPURL(trimmed) {
 		return fmt.Errorf("备份设置 %s 不是有效的 URL", field)
 	}
 	return nil
 }
 
 // validateBackupProxyAddr checks ui_state_v1.customProxyAddr, which source.ParseProxyURL
-// accepts either as a bare "host:port" or as a full proxy URL. Only http/https/socks5 are
-// allowed, the port must be a valid decimal, and no control character may appear.
+// accepts either as a bare "host:port" or as a full proxy URL. Only http/https/socks5(h) are
+// allowed, the port must be a valid decimal, and no control character may appear. Full URLs
+// are parsed directly with net/url.Parse so raw unescaped '%' IPv6 zone separators are
+// rejected and percent-escaped zones are decoded identically to runtime.
 func validateBackupProxyAddr(raw string) error {
 	addr := strings.TrimSpace(raw)
 	if hasControlChars(raw) {
@@ -1322,43 +3349,56 @@ func validateBackupProxyAddr(raw string) error {
 	if hasForbiddenURLScheme(addr) {
 		return errors.New("备份设置 customProxyAddr 使用了不支持的 URL 协议")
 	}
-	scheme := "http"
+	full := addr
 	hostPort := addr
 	if idx := strings.Index(addr, "://"); idx >= 0 {
-		scheme = strings.ToLower(addr[:idx])
+		scheme := strings.ToLower(addr[:idx])
+		switch scheme {
+		case "http", "https", "socks5", "socks5h":
+		default:
+			return errors.New("备份设置 customProxyAddr 使用了不支持的代理协议")
+		}
 		hostPort = addr[idx+3:]
+	} else {
+		full = "http://" + addr
 	}
-	switch scheme {
-	case "http", "https", "socks5", "socks5h":
-	default:
-		return errors.New("备份设置 customProxyAddr 使用了不支持的代理协议")
+	// source.ParseProxyURL accepts an optional root slash ("http://proxy.example:8080/")
+	// and drops it when dialing; a manual proxy URL saved with one must not block export or
+	// restore. Any other path, query or fragment would be silently dropped by the proxy
+	// dialer and can hide an unintended target.
+	if strings.HasSuffix(hostPort, "/") {
+		hostPort = strings.TrimSuffix(hostPort, "/")
+		full = strings.TrimSuffix(full, "/")
 	}
-	// Reject anything past the authority: a path, query or fragment would be silently
-	// dropped by the proxy dialer and can hide an unintended target.
 	if strings.ContainsAny(hostPort, "/?#") {
 		return errors.New("备份设置 customProxyAddr 只能包含主机与端口")
 	}
-	if at := strings.LastIndex(hostPort, "@"); at >= 0 {
+	if strings.ContainsRune(hostPort, '@') {
 		// Credentials in the address are legal for a proxy URL, but the UI stores them in the
 		// named-proxy table instead; an embedded pair would reach the dialer unseen.
 		return errors.New("备份设置 customProxyAddr 不能包含用户名或口令")
 	}
-	host, port := hostPort, ""
-	if h, p, err := net.SplitHostPort(hostPort); err == nil {
-		if p == "" {
+	u, err := url.Parse(full)
+	if err != nil {
+		if strings.Contains(err.Error(), "invalid port") {
 			return errors.New("备份设置 customProxyAddr 端口无效")
 		}
-		host, port = h, p
-	} else if strings.HasPrefix(hostPort, "[") && strings.HasSuffix(hostPort, "]") {
-		// A bracketed IPv6 literal with no port.
-		host = strings.Trim(hostPort, "[]")
+		return errors.New("备份设置 customProxyAddr 主机无效")
 	}
-	if net.ParseIP(strings.Trim(host, "[]")) == nil {
-		if _, err := validateCanonicalUserProxyHost(host); err != nil {
-			return errors.New("备份设置 customProxyAddr 主机无效")
-		}
+	if strings.HasSuffix(u.Host, ":") {
+		return errors.New("备份设置 customProxyAddr 端口无效")
 	}
-	if port != "" {
+	if u.Host == "" || u.Hostname() == "" ||
+		u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+		return errors.New("备份设置 customProxyAddr 主机无效")
+	}
+	if u.User != nil {
+		return errors.New("备份设置 customProxyAddr 不能包含用户名或口令")
+	}
+	if _, err := validateCanonicalUserProxyHost(u.Hostname()); err != nil {
+		return errors.New("备份设置 customProxyAddr 主机无效")
+	}
+	if port := u.Port(); port != "" {
 		if _, err := validateUserProxyPort(port); err != nil {
 			return errors.New("备份设置 customProxyAddr 端口无效")
 		}
@@ -1471,7 +3511,9 @@ func validateBackupSettingField(token jsontext.Token, rule backupSettingField, f
 	}
 	switch rule {
 	case backupEndpoint:
-		return validateBackupEgressURL(field, value)
+		return validateBackupEgressURL(field, value, false)
+	case backupEPGEndpoint:
+		return validateBackupEgressURL(field, value, true)
 	case backupProxy:
 		return validateBackupProxyAddr(value)
 	case backupQuickPlayProxy:
@@ -1658,9 +3700,13 @@ func prepareBackupSettings(raw []byte, proxies []model.UserProxy) (map[string]st
 	if err := json.UnmarshalNoCopy(raw, &settings); err != nil {
 		return nil, nil, errors.New("备份设置解析失败")
 	}
-	// Older backups may include the internal revision sequence. The local sequence
+	// Older backups may include internal bookkeeping keys. Local bookkeeping
 	// always wins, including during a replace restore.
 	delete(settings, configRevSeqKey)
+	delete(settings, headerKeyMigrationVersionKey)
+	delete(settings, uiStateRevKey)
+	delete(settings, checkpointIdentityMigrationKey)
+	delete(settings, blockedLegacyProgressOwnersKey)
 	if err := normalizeBackupProxyAddr(settings, proxies); err != nil {
 		return nil, nil, err
 	}
@@ -1720,6 +3766,7 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 	for _, section := range []string{
 		"version", "exportedAt", "settings", "configs", "favorites", "userProxies",
 		"fusionCalibrations", "recentlyPlayed", "playbackProgress", "browserBookmarks",
+		"blockedLegacyProgressOwners",
 	} {
 		rawSection, present := topLevel[section]
 		if !present {
@@ -1730,7 +3777,7 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 			return nil, fmt.Errorf("备份格式无效：字段 %q 不能为 null", section)
 		}
 		switch section {
-		case "settings":
+		case "settings", "blockedLegacyProgressOwners":
 			if len(trimmedSection) == 0 || trimmedSection[0] != '{' {
 				return nil, fmt.Errorf("备份格式无效：字段 %q 必须是 JSON 对象", section)
 			}
@@ -1759,6 +3806,8 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		{"recentlyPlayed", &payload.RecentlyPlayed},
 		{"playbackProgress", &payload.PlaybackProgress},
 		{"browserBookmarks", &payload.BrowserBookmarks},
+		{"checkpointIdentityVersion", &payload.CheckpointIdentityVersion},
+		{"blockedLegacyProgressOwners", &payload.BlockedLegacyProgressOwners},
 	} {
 		rawSection, present := topLevel[section.name]
 		if !present {
@@ -1772,6 +3821,18 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 	}
 	if payload.Version < 1 || payload.Version > currentBackupVersion {
 		return nil, fmt.Errorf("不支持的备份版本：%d（当前支持 1..%d）", payload.Version, currentBackupVersion)
+	}
+	// checkpointIdentityVersion names the playback_progress ID generation that produced the
+	// exported checkpoints. 0 is the historical "field absent" value and anything up to the
+	// current generation is understood; a newer generation cannot be re-keyed correctly, and
+	// accepting it would record the checkpoint migration as complete for rows this build never
+	// interpreted. Reject it here, before ImportBackup starts its transaction.
+	if payload.CheckpointIdentityVersion < 0 || payload.CheckpointIdentityVersion > checkpointIdentityVersion {
+		return nil, fmt.Errorf("不支持的检查点标识版本：%d（当前支持 0..%d）", payload.CheckpointIdentityVersion, checkpointIdentityVersion)
+	}
+	blockedOwners, err := validateBackupBlockedLegacyProgressOwners(payload.BlockedLegacyProgressOwners)
+	if err != nil {
+		return nil, err
 	}
 	// exportedAt must be a real, non-zero RFC3339 timestamp. A missing/null/invalid value
 	// leaves the zero time, which previously slipped through validation entirely.
@@ -1923,13 +3984,19 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 	}
 
 	// Validate and canonicalize recently played entries (recomputing canonical header-distinct keys).
+	// Every accepted entry is also kept verbatim, before key deduplication can drop one: a
+	// dropped snapshot may be the only record naming the channel that owns a legacy checkpoint.
 	recentIndexByKey := make(map[string]int, len(payload.RecentlyPlayed))
 	recentlyPlayed := make([]preparedRecentlyPlay, 0, len(payload.RecentlyPlayed))
+	historySnapshots := make([]model.Channel, 0, len(payload.RecentlyPlayed))
 	for i, rec := range payload.RecentlyPlayed {
 		configID := strings.TrimSpace(rec.ConfigID)
 		allowLocal := configID == "" || configAllowsLocal[configID]
 		if err := validateBackupChannel(rec.Channel, allowLocal, budget, 0); err != nil {
 			return nil, fmt.Errorf("备份播放历史 recentlyPlayed[%d] 无效：%w", i, err)
+		}
+		if len(rec.Channel) > 0 {
+			historySnapshots = append(historySnapshots, rec.Channel.Clone())
 		}
 		canonicalKey := rec.Channel.RecomputeKey()
 		data, err := json.Marshal(rec.Channel)
@@ -1962,8 +4029,12 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 	progIndexByID := make(map[string]int, len(payload.PlaybackProgress))
 	playbackProgress := make([]model.PlaybackProgress, 0, len(payload.PlaybackProgress))
 	for i, prog := range payload.PlaybackProgress {
-		prog.ID = strings.TrimSpace(prog.ID)
-		if prog.ID == "" {
+		// A request-header fingerprint can end in an empty header value, so a legitimate ID may
+		// have a significant trailing space (for example "net:...\x00hdr:x-token: "). Reject
+		// blank IDs, but keep the original bytes: SavePlaybackProgress, GetPlaybackProgress,
+		// deduplication and SQLite storage all use the ID verbatim, and trimming it here would
+		// make the restored checkpoint unreachable under its saved ID.
+		if strings.TrimSpace(prog.ID) == "" {
 			return nil, fmt.Errorf("备份播放进度 playbackProgress[%d] 缺少标识 ID", i)
 		}
 		prog.Kind = strings.TrimSpace(prog.Kind)
@@ -1988,6 +4059,11 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 			progIndexByID[prog.ID] = len(playbackProgress)
 			playbackProgress = append(playbackProgress, prog)
 		}
+	}
+	// Ownership may only describe a legacy address the backup itself carries as a network
+	// checkpoint; validate against the deduplicated set, before ImportBackup opens a transaction.
+	if err := validateBackupBlockedLegacyOwnersAgainstProgress(blockedOwners, playbackProgress); err != nil {
+		return nil, err
 	}
 
 	// Validate browser bookmarks (canonicalizing URLs and deduplicating by record ID).
@@ -2055,15 +4131,18 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 	}
 
 	return &preparedBackup{
-		configs:          configs,
-		favorites:        favorites,
-		proxies:          proxies,
-		settingKeys:      settingKeys,
-		settings:         settings,
-		calibrations:     calibrations,
-		recentlyPlayed:   recentlyPlayed,
-		playbackProgress: playbackProgress,
-		bookmarks:        bookmarks,
+		configs:                     configs,
+		favorites:                   favorites,
+		proxies:                     proxies,
+		settingKeys:                 settingKeys,
+		settings:                    settings,
+		calibrations:                calibrations,
+		recentlyPlayed:              recentlyPlayed,
+		playbackProgress:            playbackProgress,
+		bookmarks:                   bookmarks,
+		checkpointIdentityVersion:   payload.CheckpointIdentityVersion,
+		historySnapshots:            historySnapshots,
+		blockedLegacyProgressOwners: blockedOwners,
 	}, nil
 }
 
@@ -2494,6 +4573,10 @@ func validateBackupChannelProxy(key, raw string) error {
 	} else if isBackupUnixAbsolutePath(addr) {
 		return fmt.Errorf("频道 %s 的代理地址无效", key)
 	}
+	// The proxy dialer accepts one optional root slash ("http://proxy.example:8080/") and drops
+	// it when dialing. A Quick Play proxy saved with one must not block export or restore. Any
+	// other path, query or fragment would be silently dropped, so it stays rejected.
+	hostPort = strings.TrimSuffix(hostPort, "/")
 	if strings.ContainsAny(hostPort, "/?#") {
 		return fmt.Errorf("频道 %s 只能包含主机与端口", key)
 	}
@@ -2505,34 +4588,24 @@ func validateBackupChannelProxy(key, raw string) error {
 	if hostPort == "" || strings.ContainsAny(hostPort, " \t\r\n") {
 		return fmt.Errorf("频道 %s 的代理地址无效", key)
 	}
+	u, err := url.Parse(scheme + "://" + hostPort)
+	if err != nil || u.Host == "" || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") ||
+		u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+		return fmt.Errorf("频道 %s 的代理地址无效", key)
+	}
 	if strings.ContainsRune(hostPort, '@') {
-		// Channel proxy overrides can carry credentials. Validate the URL and check the
-		// authority separately so malformed userinfo never appears in the returned error.
-		u, err := url.Parse(scheme + "://" + hostPort)
-		if err != nil || u.User == nil || u.Hostname() == "" {
+		if u.User == nil {
 			return fmt.Errorf("频道 %s 的代理地址无效", key)
 		}
 		credential, _ := u.User.Password()
 		if hasControlChars(u.User.Username()) || hasControlChars(credential) {
 			return fmt.Errorf("频道 %s 包含控制字符", key)
 		}
-		hostPort = u.Host
 	}
-	host, port := hostPort, ""
-	if h, p, err := net.SplitHostPort(hostPort); err == nil {
-		if p == "" {
-			return fmt.Errorf("频道 %s 的代理端口无效", key)
-		}
-		host, port = h, p
-	} else if strings.HasPrefix(hostPort, "[") && strings.HasSuffix(hostPort, "]") {
-		host = strings.Trim(hostPort, "[]")
+	if _, err := validateCanonicalUserProxyHost(u.Hostname()); err != nil {
+		return fmt.Errorf("频道 %s 的主机地址无效", key)
 	}
-	if net.ParseIP(strings.Trim(host, "[]")) == nil {
-		if _, err := validateCanonicalUserProxyHost(host); err != nil {
-			return fmt.Errorf("频道 %s 的主机地址无效", key)
-		}
-	}
-	if port != "" {
+	if port := u.Port(); port != "" {
 		if _, err := validateUserProxyPort(port); err != nil {
 			return fmt.Errorf("频道 %s 的代理端口无效", key)
 		}
@@ -2789,9 +4862,12 @@ func listUserProxiesQuery(q sqlQueryer) ([]model.UserProxy, error) {
 }
 
 func listSettingsQuery(q sqlQueryer) (map[string]string, error) {
-	// The internal config revision sequence is store bookkeeping, not a user setting, so it
-	// never appears in ListSettings or an exported backup.
-	rows, err := q.Query(`SELECT k, v FROM kv_settings WHERE k <> ? ORDER BY k ASC`, configRevSeqKey)
+	// Internal bookkeeping keys are not user settings, so they never appear in ListSettings
+	// or an exported backup. The checkpoint migration marker is local bookkeeping: a restore
+	// records its own marker, and an export must never let it suppress migration on another
+	// device.
+	rows, err := q.Query(`SELECT k, v FROM kv_settings WHERE k NOT IN (?, ?, ?, ?, ?) ORDER BY k ASC`,
+		configRevSeqKey, headerKeyMigrationVersionKey, uiStateRevKey, checkpointIdentityMigrationKey, blockedLegacyProgressOwnersKey)
 	if err != nil {
 		return nil, err
 	}

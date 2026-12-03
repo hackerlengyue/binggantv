@@ -11,7 +11,12 @@ import os
 /// 这个是单生产者，多消费者的阻塞队列和单生产者，多消费者的阻塞环形队列。并且环形队列还要有排序的能力。
 /// 因为seek需要清空队列，所以导致他是多消费者。后续可以看下能不能改成单消费者的。
 public class CircularBuffer<Item: ObjectQueueItem> {
-    private var _buffer = ContiguousArray<Item?>()
+    private struct Entry {
+        let item: Item
+        let segmentEpoch: UInt64
+    }
+
+    private var _buffer = ContiguousArray<Entry?>()
 //    private let semaphore = DispatchSemaphore(value: 0)
     private let condition = NSCondition()
     private var headIndex = UInt(0)
@@ -78,7 +83,7 @@ public class CircularBuffer<Item: ObjectQueueItem> {
         let capacity = Self.roundedCapacity(initialCapacity)
         // The backing array uses a power-of-two mask and starts at capacity.
         self.maxCapacity = maxCapacity > 0 ? max(capacity, Self.roundedCapacity(maxCapacity)) : 0
-        _buffer = ContiguousArray<Item?>(repeating: nil, count: Int(capacity))
+        _buffer = ContiguousArray<Entry?>(repeating: nil, count: Int(capacity))
         maxCount = Int(capacity)
         mask = UInt(maxCount - 1)
         assert(_buffer.count == capacity)
@@ -104,7 +109,7 @@ public class CircularBuffer<Item: ObjectQueueItem> {
         push(value) { true }
     }
 
-    func push(_ value: Item, whileValid: () -> Bool) {
+    func push(_ value: Item, segmentEpoch: UInt64 = 0, whileValid: () -> Bool) {
         condition.lock()
         defer { condition.unlock() }
         let generation = flushGeneration
@@ -118,16 +123,17 @@ public class CircularBuffer<Item: ObjectQueueItem> {
         if _buffer[Int(tailIndex & mask)] != nil {
             assertionFailure("value is not nil of headIndex: \(headIndex),tailIndex: \(tailIndex), bufferCount: \(_buffer.count), mask: \(mask)")
         }
-        _buffer[Int(tailIndex & mask)] = value
+        _buffer[Int(tailIndex & mask)] = Entry(item: value, segmentEpoch: segmentEpoch)
         if sorted {
             // 不用sort进行排序，这个比较高效
+            let sortKey = (segmentEpoch, value.timestamp)
             var index = tailIndex
             while index > headIndex {
-                guard let item = _buffer[Int((index - 1) & mask)] else {
+                guard let entry = _buffer[Int((index - 1) & mask)] else {
                     assertionFailure("value is nil of index: \((index - 1) & mask) headIndex: \(headIndex),tailIndex: \(tailIndex), bufferCount: \(_buffer.count),  mask: \(mask)")
                     break
                 }
-                if item.timestamp <= _buffer[Int(index & mask)]!.timestamp {
+                if (entry.segmentEpoch, entry.item.timestamp) <= sortKey {
                     break
                 }
                 _buffer.swapAt(Int((index - 1) & mask), Int(index & mask))
@@ -162,7 +168,7 @@ public class CircularBuffer<Item: ObjectQueueItem> {
         if destroyed || headIndex == tailIndex {
             return nil
         }
-        return _buffer[Int(headIndex & mask)]
+        return _buffer[Int(headIndex & mask)]?.item
     }
 
     public func pop(wait: Bool = false, where predicate: ((Item, Int) -> Bool)? = nil) -> Item? {
@@ -185,7 +191,7 @@ public class CircularBuffer<Item: ObjectQueueItem> {
             guard !destroyed, headIndex != tailIndex else { return nil }
         }
         let index = Int(headIndex & mask)
-        guard let item = _buffer[index] else {
+        guard let item = _buffer[index]?.item else {
             assertionFailure("value is nil of index: \(index) headIndex: \(headIndex),tailIndex: \(tailIndex), bufferCount: \(_buffer.count), mask: \(mask)")
             return nil
         }
@@ -208,7 +214,7 @@ public class CircularBuffer<Item: ObjectQueueItem> {
         var newHead = headIndex
         var result = [Item]()
         for i in headIndex ..< tailIndex {
-            if let item = _buffer[Int(i & mask)] {
+            if let item = _buffer[Int(i & mask)]?.item {
                 if predicate(item) {
                     result.append(item)
                     newHead = i + 1
@@ -236,14 +242,14 @@ public class CircularBuffer<Item: ObjectQueueItem> {
         condition.lock()
         defer { condition.unlock() }
         guard !destroyed, headIndex != tailIndex else { return }
-        var kept = [Item]()
+        var kept = [Entry]()
         var removed = false
         for i in headIndex ..< tailIndex {
-            guard let item = _buffer[Int(i & mask)] else { continue }
-            if predicate(item) {
+            guard let entry = _buffer[Int(i & mask)] else { continue }
+            if predicate(entry.item) {
                 removed = true
             } else {
-                kept.append(item)
+                kept.append(entry)
             }
         }
         guard removed else { return }
@@ -289,12 +295,12 @@ public class CircularBuffer<Item: ObjectQueueItem> {
         tailIndex = 0
         publishCountLocked()
         _buffer.removeAll(keepingCapacity: !destroyed)
-        _buffer.append(contentsOf: ContiguousArray<Item?>(repeating: nil, count: destroyed ? 1 : maxCount))
+        _buffer.append(contentsOf: ContiguousArray<Entry?>(repeating: nil, count: destroyed ? 1 : maxCount))
         condition.broadcast()
     }
 
     private func _doubleCapacity() {
-        var newBacking: ContiguousArray<Item?> = []
+        var newBacking: ContiguousArray<Entry?> = []
         let newCapacity = maxCount << 1 // Double the storage.
         precondition(newCapacity > 0, "Can't double capacity of \(_buffer.count)")
         assert(newCapacity % 2 == 0)

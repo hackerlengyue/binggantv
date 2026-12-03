@@ -50,12 +50,23 @@ type UserProxy struct {
 // URLString returns the full proxy URL string (including optional basic auth credentials).
 // UserProxy.Host holds the canonical host literal (normalized once at input), so
 // url.URL.String() escapes any stored IPv6 zone separator ('%' -> "%25") exactly once.
+// An empty host names no proxy address, so URLString returns "" instead of a scheme-only
+// "http://" string. The proxy type maps to its own scheme so SOCKS5H keeps its remote-DNS
+// semantics and HTTPS is not silently downgraded to plaintext HTTP.
 func (p UserProxy) URLString() string {
-	scheme := "http"
-	if strings.EqualFold(strings.TrimSpace(p.Type), "SOCKS5") || strings.EqualFold(strings.TrimSpace(p.Type), "SOCKS5H") {
-		scheme = "socks5"
-	}
 	host := strings.TrimSpace(p.Host)
+	if host == "" {
+		return ""
+	}
+	scheme := "http"
+	switch strings.ToUpper(strings.TrimSpace(p.Type)) {
+	case "HTTPS":
+		scheme = "https"
+	case "SOCKS5":
+		scheme = "socks5"
+	case "SOCKS5H":
+		scheme = "socks5h"
+	}
 	port := strings.TrimSpace(p.Port)
 	hostPort := host
 	if port != "" {
@@ -84,13 +95,19 @@ func (p UserProxy) PortInt() int {
 
 // DisplayName returns a user-friendly label for UI lists and dropdowns.
 // Credentials never appear in the label. A pre-bracketed IPv6 host is
-// normalized to a single bracket pair, mirroring URLString.
+// normalized to a single bracket pair, mirroring URLString. net.JoinHostPort is
+// only used when a port exists: with an empty port it appends a bare trailing
+// colon, so a host-only proxy would be labelled "HTTP 127.0.0.1:".
 func (p UserProxy) DisplayName() string {
 	if n := strings.TrimSpace(p.Name); n != "" {
 		return n
 	}
+	label := strings.ToUpper(strings.TrimSpace(p.Type))
 	host := strings.Trim(strings.TrimSpace(p.Host), "[]")
-	return strings.ToUpper(strings.TrimSpace(p.Type)) + " " + net.JoinHostPort(host, strings.TrimSpace(p.Port))
+	if port := strings.TrimSpace(p.Port); port != "" {
+		return label + " " + net.JoinHostPort(host, port)
+	}
+	return strings.TrimSpace(label + " " + host)
 }
 
 // RecentlyPlay represents one recently played channel entry (APTV Ch. 3.3).

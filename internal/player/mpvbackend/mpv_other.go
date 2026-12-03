@@ -33,6 +33,7 @@ func (*Backend) SetVolume(float64)                               {}
 func (*Backend) SetMuted(bool)                                   {}
 func (*Backend) SetRate(float64)                                 {}
 func (*Backend) SetAspectMode(int)                               {}
+func (*Backend) SetDisplaySize(int, int)                         {}
 func (*Backend) SetAudioDelayMs(int)                             {}
 func (*Backend) SelectAudioTrack(int)                            {}
 func (*Backend) SelectSubtitleTrack(int)                         {}

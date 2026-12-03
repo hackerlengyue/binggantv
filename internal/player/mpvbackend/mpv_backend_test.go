@@ -209,13 +209,13 @@ func TestMediaOptionsDeinterlaceAndFilters(t *testing.T) {
 			name:       "double rate uses yadif filter instead of built-in",
 			req:        player.BackendOpenRequest{AutoDeinterlace: true, DeinterlaceDoubleRate: true},
 			wantDeint:  "no",
-			wantFilter: "yadif=mode=send_field",
+			wantFilter: "yadif=mode=send_field:deint=interlaced",
 		},
 		{
 			name:       "double rate plus quality keeps order",
 			req:        player.BackendOpenRequest{AutoDeinterlace: true, DeinterlaceDoubleRate: true, QualityEnhance: true},
 			wantDeint:  "no",
-			wantFilter: "yadif=mode=send_field," + qualityEnhanceFilter,
+			wantFilter: "yadif=mode=send_field:deint=interlaced," + qualityEnhanceFilter,
 		},
 		{
 			name:       "double rate without auto deinterlace is ignored",
@@ -570,6 +570,16 @@ func TestPlaybackState(t *testing.T) {
 			flags:      playbackFlags{IdleActive: true, EverStarted: true, LoadElapsed: time.Second},
 			wantState:  "failed",
 			wantFailed: true,
+		},
+		{
+			name:      "idle with surviving playlist sibling stays loading within timeout",
+			flags:     playbackFlags{IdleActive: true, SawBusy: true, HasPlaylistSibling: true, LoadElapsed: time.Second},
+			wantState: "loading",
+		},
+		{
+			name:      "paused playback with sibling stays paused",
+			flags:     playbackFlags{Pause: true, CoreIdle: true, EverStarted: true, HasPlaylistSibling: true, Width: 1280, LoadElapsed: loadTimeout + time.Second},
+			wantState: "paused",
 		},
 		{
 			name:      "cache pause buffers",

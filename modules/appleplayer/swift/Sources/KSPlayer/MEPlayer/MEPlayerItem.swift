@@ -10,6 +10,7 @@ import FFmpegKit
 import Libavcodec
 import Libavfilter
 import Libavformat
+import Libavutil
 import os
 
 public final class MEPlayerItem: @unchecked Sendable {
@@ -18,12 +19,24 @@ public final class MEPlayerItem: @unchecked Sendable {
     private let operationQueue = OperationQueue()
     private let condition = NSCondition()
     private let bytesLock = NSLock()
+    private var hlsTimeline = HLSPresentationTimeline() // Demux thread only.
+    private var hlsDiscontinuities: [CMTime] = []
+    private var hlsSchedule: HLSPlaylistSchedule? // Demux thread only.
+    private var hlsScheduleURL: URL? // Demux thread only.
+    private var hlsScheduleStart: TimeInterval = 0 // Demux thread only.
+    private var hlsScheduleIsComplete = false // Demux thread only.
+    private var hlsScheduleRefreshTime: CFTimeInterval = 0 // Demux thread only.
+    private let hlsIOOpenTracker = HLSIOOpenTracker()
+    private var savedIOOpen: HLSIOOpenFunction? // Open thread only.
+    private var hasHLSDiscontinuity = false
     private let clocks = OSAllocatedUnfairLock(initialState: (
         video: KSClock(), audio: KSClock(), audioStalled: true, videoPlayback: VideoPlaybackClock()
     ))
     /// Leaf lock for flags read from FFmpeg's interrupt callback and the
     /// CoreAudio render thread, which must never block on `condition`.
-    private let flags = OSAllocatedUnfairLock(initialState: (ioInterruptRequested: false, codecFinishPending: false))
+    private let flags = OSAllocatedUnfairLock(initialState: (
+        ioInterruptRequested: false, seeking: false, seekID: UInt64(0), codecFinishPending: UInt64?.none
+    ))
     /// Consecutive `av_read_frame` errors that have not been retried away yet.
     /// Demux thread only: reset on open, on seek, and on any successful read.
     private var consecutiveReadErrors = 0
@@ -71,6 +84,7 @@ public final class MEPlayerItem: @unchecked Sendable {
     /// run on the main thread while close can free it.
     private var bestAudioForVideo = [Int32: Int32]()
     private var hasManualAudioSelection = false // guarded by condition
+    // Read and updated together under condition.
     private var isFirst = true
     private var isSeek = false
     private var allPlayerItemTracks = [PlayerItemTrackProtocol]()
@@ -93,6 +107,8 @@ public final class MEPlayerItem: @unchecked Sendable {
     }
 
     private var seekTime = TimeInterval(0)
+    private var hasCompletedExplicitSeek = false // guarded by condition
+    private var discardSeekPreroll = false
     private var startTime = CMTime.zero
     public private(set) var duration: TimeInterval = 0
     public private(set) var fileSize: Double = 0
@@ -108,7 +124,10 @@ public final class MEPlayerItem: @unchecked Sendable {
             default:
                 interrupt = false
             }
-            flags.withLock { $0.ioInterruptRequested = interrupt }
+            flags.withLock {
+                $0.ioInterruptRequested = interrupt
+                $0.seeking = state == .seeking
+            }
         }
     }
 
@@ -172,7 +191,8 @@ public final class MEPlayerItem: @unchecked Sendable {
             // Skip formatting on hot decode/demux threads when the log level is
             // filtered out.
             let httpStatus = strncmp(format, "HTTP error ", 11) == 0 ? DemuxHTTPStatus.current : nil
-            guard isFilterLog || httpStatus != nil || level <= KSOptions.logLevel.rawValue else {
+            let hlsTag = strcmp(format, "Skip ('%s')\n") == 0 ? DemuxHTTPStatus.current : nil
+            guard isFilterLog || httpStatus != nil || hlsTag != nil || level <= KSOptions.logLevel.rawValue else {
                 return
             }
             // Format with C printf semantics: FFmpeg format strings use C
@@ -190,6 +210,9 @@ public final class MEPlayerItem: @unchecked Sendable {
             }
             if let httpStatus {
                 httpStatus.code = PlaybackHTTPError.statusCode(in: log)
+            }
+            if log == "Skip ('#EXT-X-DISCONTINUITY')\n" {
+                hlsTag?.hasHLSDiscontinuity = true
             }
             guard isFilterLog || level <= KSOptions.logLevel.rawValue else { return }
             if isFilterLog, let ptr {
@@ -332,7 +355,7 @@ extension MEPlayerItem {
         }
     }
 
-    private func readClocks() -> (video: KSClock, audio: KSClock) {
+    func readClocks() -> (video: KSClock, audio: KSClock) {
         clocks.withLock { ($0.video, $0.audio) }
     }
 
@@ -384,7 +407,12 @@ extension MEPlayerItem {
             closeOutputFormatContextLocked(writeTrailer: true)
             recordingTracks.removeAll()
         }
+        if formatCtx != nil {
+            formatCtx?.pointee.opaque = nil
+            formatCtx?.pointee.io_open = savedIOOpen
+        }
         avformat_close_input(&formatCtx)
+        savedIOOpen = nil
         customIO = nil
     }
 
@@ -407,6 +435,7 @@ extension MEPlayerItem {
             allPlayerItemTracks = []
             isFirst = true
             isSeek = false
+            hasCompletedExplicitSeek = false
             return previousTracks
         }
         previousTracks.forEach { $0.shutdown() }
@@ -430,6 +459,15 @@ extension MEPlayerItem {
             return formatContext.isIOInterrupted() ? 1 : 0
         }
         formatCtx.pointee.interrupt_callback = interruptCB
+        // Observe every URL FFmpeg opens through this context (the input and
+        // HLS child playlists) so the discontinuity schedule is resolved from
+        // the rendition FFmpeg actually plays, after redirects too. The hook
+        // is installed before the input opens; `opaque` is the documented
+        // user-data slot for this call.
+        hlsIOOpenTracker.reset()
+        savedIOOpen = formatCtx.pointee.io_open
+        formatCtx.pointee.opaque = Unmanaged.passUnretained(self).toOpaque()
+        formatCtx.pointee.io_open = hlsTrackedIOOpen
         setHttpProxy()
         if let source = options.process(url: url) {
             guard let io = CustomIOContext(source: source) else {
@@ -454,19 +492,6 @@ extension MEPlayerItem {
         updateBytesRead()
         guard !isClosed() else {
             closeInput()
-            return
-        }
-        if result == AVError.eof.code, httpStatus.code == 0 {
-            closeInput()
-            condition.lock()
-            let wasClosed = (state == .closed)
-            if !wasClosed {
-                state = .finished
-            }
-            condition.unlock()
-            if !wasClosed {
-                delegate?.sourceDidFinished(self)
-            }
             return
         }
         guard result == 0 else {
@@ -499,14 +524,11 @@ extension MEPlayerItem {
         }
         // FIXME: hack, ffplay maybe should not use avio_feof() to test for the end
         formatCtx.pointee.pb?.pointee.eof_reached = 0
-        let isSeekable = formatCtx.pointee.pb.map { $0.pointee.seekable > 0 } ?? true
-        condition.lock()
-        cachedSeekable = isSeekable
-        condition.unlock()
         let flags = formatCtx.pointee.iformat.pointee.flags
         maxFrameDuration = flags & AVFMT_TS_DISCONT == AVFMT_TS_DISCONT ? 10.0 : 3600.0
         options.findTime = CACurrentMediaTime()
         options.formatName = String(cString: formatCtx.pointee.iformat.pointee.name)
+        let isHLS = options.formatName == "hls"
         seekByBytes = (flags & AVFMT_NO_BYTE_SEEK == 0) && (flags & AVFMT_TS_DISCONT != 0) && options.formatName != "ogg"
         if formatCtx.pointee.start_time != Int64.min {
             condition.withLock {
@@ -516,8 +538,51 @@ extension MEPlayerItem {
         }
         duration = TimeInterval(max(formatCtx.pointee.duration, 0)) / TimeInterval(AV_TIME_BASE)
         options.isLiveStream = (duration == 0)
+        // HLS seeks by segment timestamp even when the playlist has no known
+        // duration (EVENT) or its transport does not support byte ranges.
+        let ioIsSeekable = formatCtx.pointee.pb.map { $0.pointee.seekable > 0 } ?? true
+        let demuxerIsSeekable = formatCtx.pointee.ctx_flags & AVFMTCTX_UNSEEKABLE == 0
+        condition.withLock {
+            cachedSeekable = options.formatName == "hls" ? demuxerIsSeekable : ioIsSeekable
+        }
         fileSize = Double(formatCtx.pointee.bit_rate) * duration / 8
         createCodec(formatCtx: formatCtx)
+        // Resolve the discontinuity schedule after the codec selection: the
+        // selected video/audio stream names the master variant FFmpeg will
+        // actually read, so its media playlist supplies the schedule instead
+        // of an arbitrary first variant. Normal playback (startPlayTime == 0)
+        // never seeks, so only this initial timeline can anchor a forward
+        // jump. The schedule also covers a master reached through redirects,
+        // an unavailable first variant, or custom AVIO with HTTP child
+        // playlists.
+        if isHLS {
+            let resolution = hlsDiscontinuitySchedule(
+                formatCtx.pointee.pb, url: url, options: options,
+                isCustomIO: formatCtx.pointee.flags & AVFMT_FLAG_CUSTOM_IO != 0
+            )
+            hlsSchedule = resolution.schedule
+            hlsScheduleURL = resolution.mediaPlaylistURL
+            hlsScheduleIsComplete = resolution.schedule?.isComplete ?? false
+            if let schedule = resolution.schedule {
+                hlsScheduleStart = schedule.startPosition(liveStartIndex: hlsLiveStartIndex())
+                hlsDiscontinuities = schedule.discontinuityPositions(relativeTo: hlsScheduleStart)
+                    .map { CMTime(seconds: $0) }
+            } else {
+                hlsScheduleStart = 0
+                hlsDiscontinuities = []
+            }
+        } else {
+            hlsSchedule = nil
+            hlsScheduleURL = nil
+            hlsScheduleIsComplete = true
+            hlsScheduleStart = 0
+            hlsDiscontinuities = []
+        }
+        let playlistOrigin: CMTime? = formatCtx.pointee.start_time != Int64.min
+            ? CMTime(value: formatCtx.pointee.start_time, timescale: AV_TIME_BASE) : nil
+        hlsTimeline = HLSPresentationTimeline(discontinuities: hlsDiscontinuities,
+                                              playlistOrigin: playlistOrigin)
+        hasHLSDiscontinuity = isHLS && (httpStatus.hasHLSDiscontinuity || !hlsDiscontinuities.isEmpty)
         // Snapshot the container metadata while still on the open thread, so
         // DynamicInfo never has to dereference formatCtx.
         refreshMetadataSnapshot()
@@ -721,6 +786,7 @@ extension MEPlayerItem {
                 options.process(assetTrack: first)
                 let frameCapacity = options.videoFrameMaxCount(fps: first.nominalFrameRate, naturalSize: naturalSize, isLive: duration == 0)
                 let track = options.syncDecodeVideo ? SyncPlayerItemTrack<VideoVTBFrame>(mediaType: .video, frameCapacity: frameCapacity, options: options) : AsyncPlayerItemTrack<VideoVTBFrame>(mediaType: .video, frameCapacity: frameCapacity, options: options)
+                track.timestampsMayDiscontinue = formatCtx.pointee.iformat.pointee.flags & AVFMT_TS_DISCONT != 0
                 track.delegate = self
                 newPlayerItemTracks.append(track)
                 videoTrack = track
@@ -768,6 +834,7 @@ extension MEPlayerItem {
             let fps = audios.map(\.nominalFrameRate).max() ?? 44
             let frameCapacity = options.audioFrameMaxCount(fps: fps, channelCount: Int(first.audioDescriptor?.audioFormat.channelCount ?? 2))
             let track = options.syncDecodeAudio ? SyncPlayerItemTrack<AudioFrame>(mediaType: .audio, frameCapacity: frameCapacity, options: options) : AsyncPlayerItemTrack<AudioFrame>(mediaType: .audio, frameCapacity: frameCapacity, options: options)
+            track.timestampsMayDiscontinue = formatCtx.pointee.iformat.pointee.flags & AVFMT_TS_DISCONT != 0
             track.delegate = self
             newPlayerItemTracks.append(track)
             audioTrack = track
@@ -830,6 +897,7 @@ extension MEPlayerItem {
             }
             let currentState = state
             let seekToTime = seekTime
+            let discardPreroll = discardSeekPreroll
             let requestID = seekRequestID
             let selection = selectionGeneration
             condition.unlock()
@@ -858,15 +926,20 @@ extension MEPlayerItem {
                 } else {
                     byteSeek = nil
                 }
-                let (seekMin, timeStamp, seekMax) = demuxSeekParameters(to: seekToTime, start: startTime.seconds, clock: clockTime, byteSeek: byteSeek)
+                let replayTimeline = hlsSeekNeedsPreroll(to: seekToTime)
+                let (seekMin, timeStamp, seekMax) = demuxSeekParameters(
+                    to: seekToTime, start: startTime.seconds, clock: clockTime, byteSeek: byteSeek,
+                    allowPreroll: discardPreroll || options.isAccurateSeek
+                )
                 // can not seek to key frame
                 let seekStartTime = CACurrentMediaTime()
-                var result = avformat_seek_file(formatCtx, -1, seekMin, timeStamp, seekMax, seekFlags)
-//                var result = av_seek_frame(formatCtx, -1, timeStamp, seekFlags)
+                var result = replayTimeline
+                    ? av_seek_frame(formatCtx, -1, startTime.value, AVSEEK_FLAG_BACKWARD)
+                    : avformat_seek_file(formatCtx, -1, seekMin, timeStamp, seekMax, seekFlags)
                 // When seeking before the beginning of the file, and seeking fails,
                 // try again without the backwards flag to make it seek to the
                 // beginning.
-                if result < 0, seekFlags & AVSEEK_FLAG_BACKWARD == AVSEEK_FLAG_BACKWARD {
+                if result < 0, !replayTimeline, seekFlags & AVSEEK_FLAG_BACKWARD == AVSEEK_FLAG_BACKWARD {
                     KSLog("seek to \(seekToTime) failed. seekFlags remove BACKWARD")
                     options.seekFlags &= ~AVSEEK_FLAG_BACKWARD
                     seekFlags &= ~AVSEEK_FLAG_BACKWARD
@@ -889,8 +962,28 @@ extension MEPlayerItem {
                 let succeeded = result >= 0
                 let soughtTime = startTime + CMTime(seconds: seekToTime)
                 if succeeded {
-                    isSeek = true
-                    tracksSnapshot().forEach { $0.seek(time: soughtTime.seconds) }
+                    if options.formatName == "hls" {
+                        // EVENT/live playlists keep growing; pick up tagged
+                        // boundaries added since the item opened before the
+                        // timeline restarts.
+                        refreshHLSDiscontinuitySchedule(options: options)
+                    }
+                    // Keep the known playlist origin and discontinuity
+                    // schedule across every seek. A direct seek lands after
+                    // the playlist start, so its first packet DTS cannot
+                    // rebuild the origin; a replay starts at the beginning
+                    // and learns it from the first packet.
+                    hlsTimeline.restart(discontinuities: hlsDiscontinuities,
+                                        preferPlaylistOrigin: !replayTimeline)
+                    for track in tracksSnapshot() {
+                        if (discardPreroll || replayTimeline), track.mediaType == .audio || track.mediaType == .video {
+                            // Filter both playback tracks before their bounded queues
+                            // can fill with data decoded from the earlier keyframe.
+                            track.flushDecodedFrames(seekTarget: soughtTime.seconds, onPresentationTimeline: replayTimeline)
+                        } else {
+                            track.seek(time: soughtTime.seconds)
+                        }
+                    }
                 }
                 condition.lock()
                 let becameReading = state == .seeking && requestID == seekRequestID
@@ -898,6 +991,8 @@ extension MEPlayerItem {
                 if becameReading {
                     seekingCompletionHandler = nil
                     if succeeded {
+                        isSeek = true
+                        hasCompletedExplicitSeek = true
                         updateClocks(videoTime: soughtTime, audioTime: soughtTime)
                         setAudioStalled(audioTrack == nil)
                     }
@@ -918,12 +1013,29 @@ extension MEPlayerItem {
         }
     }
 
+    private func hlsSeekNeedsPreroll(to target: TimeInterval) -> Bool {
+        guard hasHLSDiscontinuity, target > 0, duration == 0 || target < duration else { return false }
+        // FFmpeg selects the playlist segment using EXTINF, then rejects
+        // packets whose raw DTS is below that same timestamp. A reset segment
+        // can have no such packets. Seek to the known initial timestamp epoch
+        // and apply the requested cutoff on the reconstructed timeline.
+        return hlsDiscontinuities.first.map { target >= $0.seconds } ?? true
+    }
+
     private func seekToInitialPlaybackTime() {
         let startPlayTime = options.startPlayTime
         guard startPlayTime.isFinite, startPlayTime > 0 else { return }
         let timestamp = startTime + CMTime(seconds: startPlayTime)
         guard timestamp.seconds.isFinite else { return }
 
+        // An HLS playlist with a discontinuity can restart PTS in its second
+        // segment. Seeking to the absolute media time makes FFmpeg pick the
+        // segment by EXTINF and then reject every packet whose raw timestamp
+        // is below that target, draining straight to EOF without a frame.
+        // Resolve the discontinuity epoch from the container start the same
+        // way the explicit seek path does, then trim on the reconstructed
+        // presentation timeline so the resume lands inside the right segment.
+        let replayTimeline = hlsSeekNeedsPreroll(to: startPlayTime)
         let byteSeek: (position: Int64, bitRate: Int64)? = seekByBytes
             ? (formatCtx?.pointee.pb.map(avio_tell) ?? 0, formatCtx?.pointee.bit_rate ?? 0)
             : nil
@@ -932,8 +1044,25 @@ extension MEPlayerItem {
         )
         let seekFlags = seekByBytes ? AVSEEK_FLAG_BYTE : 0
         let seekStartTime = CACurrentMediaTime()
-        let result = avformat_seek_file(formatCtx, -1, seekMin, target, seekMax, seekFlags)
+        let result = replayTimeline
+            ? av_seek_frame(formatCtx, -1, startTime.value, AVSEEK_FLAG_BACKWARD)
+            : avformat_seek_file(formatCtx, -1, seekMin, target, seekMax, seekFlags)
         if result >= 0 {
+            // A replay starts at the playlist origin; a direct resume lands
+            // inside the first segment, where the first packet after the
+            // seek is not the origin. Rebuild the origin from the container
+            // start for the latter so a later forward jump stays anchored.
+            hlsTimeline.restart(discontinuities: hlsDiscontinuities,
+                                preferPlaylistOrigin: !replayTimeline)
+            if replayTimeline {
+                // The same A/V preroll cutoff the explicit seek applies: drop
+                // decoded frames from the earlier epoch before they reach the
+                // render queues, trimming audio at sample resolution.
+                for track in tracksSnapshot() where track.mediaType == .audio || track.mediaType == .video {
+                    track.flushDecodedFrames(seekTarget: timestamp.seconds, onPresentationTimeline: true)
+                }
+                condition.withLock { hasCompletedExplicitSeek = true }
+            }
             updateClocks(videoTime: timestamp, audioTime: timestamp)
         }
         KSLog("start PlayTime: \(timestamp.seconds) spend Time: \(CACurrentMediaTime() - seekStartTime) result: \(result)")
@@ -953,7 +1082,15 @@ extension MEPlayerItem {
         } else {
             updateBytesRead(force: true)
         }
-        let readStillCurrent = condition.withLock { state == .reading || state == .paused }
+        let readStillCurrent = condition.withLock {
+            guard state == .reading || state == .paused else { return false }
+            if options.formatName == "hls", let formatCtx {
+                // A playlist reload can publish ENDLIST on the final read,
+                // even when FFmpeg leaves the original duration unchanged.
+                cachedSeekable = formatCtx.pointee.ctx_flags & AVFMTCTX_UNSEEKABLE == 0
+            }
+            return true
+        }
         guard readStillCurrent else { return true }
         if readResult >= 0 {
             consecutiveReadErrors = 0
@@ -972,6 +1109,17 @@ extension MEPlayerItem {
             let first = assetTrackMap[corePacket.pointee.stream_index]
             if let first, first.isEnabled {
                 packet.assetTrack = first
+                if options.formatName == "hls", first.mediaType == .video || first.mediaType == .audio {
+                    // An open EVENT/live playlist can append a tagged
+                    // discontinuity without a seek; merge the newer schedule
+                    // before this packet's offset is anchored.
+                    refreshOpenHLSDiscontinuityScheduleIfNeeded(
+                        for: packet, stream: corePacket.pointee.stream_index, options: options
+                    )
+                    let mapped = hlsTimeline.offset(for: packet, stream: corePacket.pointee.stream_index)
+                    packet.presentationOffset = mapped.offset
+                    packet.startsTimestampDiscontinuity = mapped.startsDiscontinuity
+                }
                 if first.mediaType == .video {
                     if options.readVideoTime == 0 {
                         options.readVideoTime = CACurrentMediaTime()
@@ -1011,7 +1159,11 @@ extension MEPlayerItem {
                 {
                     guard condition.withLock({ state == .reading || state == .paused }) else { return true }
                     tracks.forEach { $0.isLoopModel = true }
-                    _ = av_seek_frame(formatCtx, -1, startTime.value, AVSEEK_FLAG_BACKWARD)
+                    if av_seek_frame(formatCtx, -1, startTime.value, AVSEEK_FLAG_BACKWARD) >= 0 {
+                        // The rewind restarts at the playlist origin; keep the
+                        // known discontinuity schedule for the next cycle.
+                        hlsTimeline.restart(discontinuities: hlsDiscontinuities)
+                    }
                 } else {
                     condition.lock()
                     guard state == .reading || state == .paused else {
@@ -1044,7 +1196,9 @@ extension MEPlayerItem {
         condition.lock()
         defer { condition.unlock() }
         guard state == .reading || state == .paused else { return true }
-        let isLiveIOError = (options.isLiveStream || !cachedSeekable)
+        let io = formatCtx?.pointee.pb
+        let ioIsSeekable = io.map { $0.pointee.seekable > 0 } ?? true
+        let isLiveIOError = (options.isLiveStream || !ioIsSeekable)
             && (readResult == -Int32(EIO) || readResult == -Int32(ETIMEDOUT))
         let maxRetries: Int
         let backoff: TimeInterval
@@ -1190,6 +1344,10 @@ extension MEPlayerItem: MediaPlayback {
     }
 
     public func seek(time: TimeInterval, completion: @escaping ((Bool) -> Void)) {
+        seek(time: time, discardPreroll: false, completion: completion)
+    }
+
+    func seek(time: TimeInterval, discardPreroll: Bool, completion: @escaping (Bool) -> Void) {
         guard time.isFinite else {
             completion(false)
             return
@@ -1226,7 +1384,9 @@ extension MEPlayerItem: MediaPlayback {
             handled = false
         }
         if handled {
+            discardSeekPreroll = discardPreroll
             seekRequestID &+= 1
+            flags.withLock { $0.seekID = seekRequestID }
         }
         let tracks = allPlayerItemTracks
         condition.unlock()
@@ -1257,17 +1417,30 @@ extension MEPlayerItem: MediaPlayback {
 
 extension MEPlayerItem: CodecCapacityDelegate {
     func codecDidChangeCapacity() {
-        guard let capacitys = bufferingCapacities() else { return }
-        var loadingState = options.playable(capacitys: capacitys, isFirst: isFirst, isSeek: isSeek)
-        if isFirst, loadingState.isPlayable, options.isLiveStream {
+        let sample = condition.withLock { (seekID: seekRequestID, isFirst: isFirst, isSeek: isSeek) }
+        guard isCurrentSeekEpoch(sample.seekID), let capacitys = bufferingCapacities() else { return }
+        var loadingState = options.playable(capacitys: capacitys, isFirst: sample.isFirst, isSeek: sample.isSeek)
+        if sample.isFirst, loadingState.isPlayable, options.isLiveStream, condition.withLock({
+            // Startup alignment must not retime a timeline positioned by a seek.
+            guard seekRequestID == sample.seekID, !hasCompletedExplicitSeek,
+                  state != .seeking, state != .closed else { return false }
             alignLiveTracksForStart()
+            return true
+        }) {
             // Trimming may have emptied a queue: only start when still playable.
-            loadingState = options.playable(capacitys: capacitys, isFirst: isFirst, isSeek: isSeek)
+            loadingState = options.playable(capacitys: capacitys, isFirst: sample.isFirst, isSeek: sample.isSeek)
         }
+        guard isCurrentSeekEpoch(sample.seekID) else { return }
         delegate?.sourceDidChange(self, loadingState: loadingState)
+        guard condition.withLock({
+            guard seekRequestID == sample.seekID, state != .seeking, state != .closed else { return false }
+            if loadingState.isPlayable {
+                isFirst = false
+                isSeek = false
+            }
+            return true
+        }) else { return }
         if loadingState.isPlayable {
-            isFirst = false
-            isSeek = false
             if loadingState.loadedTime > options.maxBufferDuration {
                 adaptableVideo(loadingState: loadingState)
                 pause()
@@ -1278,6 +1451,10 @@ extension MEPlayerItem: CodecCapacityDelegate {
             resume()
             adaptableVideo(loadingState: loadingState)
         }
+    }
+
+    private func isCurrentSeekEpoch(_ seekID: UInt64) -> Bool {
+        condition.withLock { seekRequestID == seekID && state != .seeking && state != .closed }
     }
 
     private var requiredDecoderError: NSError? {
@@ -1374,8 +1551,8 @@ extension MEPlayerItem: CodecCapacityDelegate {
             }
         }
         if let alignedV = vTrack.outputRenderQueue.peek() {
-            let alignedA = audioTrack?.outputRenderQueue.peek()?.cmtime ?? alignedV.cmtime
-            updateClocks(videoTime: alignedV.cmtime, audioTime: alignedA)
+            let alignedA = audioTrack?.outputRenderQueue.peek()?.presentationTime ?? alignedV.presentationTime
+            updateClocks(videoTime: alignedV.presentationTime, audioTime: alignedA)
         }
     }
 
@@ -1384,30 +1561,34 @@ extension MEPlayerItem: CodecCapacityDelegate {
         // never run the bookkeeping, delegate calls or seek there. Coalesce to
         // one pending main-thread pass.
         let isAudio = track.mediaType == .audio
-        let alreadyPending = flags.withLock {
-            let pending = $0.codecFinishPending
-            $0.codecFinishPending = true
-            return pending
+        let seekID = flags.withLock { flags -> UInt64? in
+            guard !flags.seeking else { return nil }
+            if isAudio { setAudioStalled(true) }
+            guard flags.codecFinishPending != flags.seekID else { return nil }
+            flags.codecFinishPending = flags.seekID
+            return flags.seekID
         }
-        if isAudio {
-            // Leaf lock store; the clock switch must not wait for main.
-            setAudioStalled(true)
-        }
-        guard !alreadyPending else { return }
+        guard let seekID else { return }
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            self.flags.withLock { $0.codecFinishPending = false }
-            self.handleCodecDidFinished()
+            self.flags.withLock {
+                if $0.codecFinishPending == seekID { $0.codecFinishPending = nil }
+            }
+            self.handleCodecDidFinished(seekID: seekID)
         }
     }
 
-    private func handleCodecDidFinished() {
-        guard videoAudioTracks.allSatisfy(\.isDrained) else { return }
+    @MainActor
+    private func handleCodecDidFinished(seekID: UInt64) {
+        guard isCurrentSeekEpoch(seekID), videoAudioTracks.allSatisfy(\.isDrained),
+              delegate?.hasPendingVideoFrame(for: self) != true,
+              isCurrentSeekEpoch(seekID) else { return }
         if let error = requiredDecoderError {
             fail(error, duringRead: true)
             return
         }
         delegate?.sourceDidFinished(self)
+        guard isCurrentSeekEpoch(seekID) else { return }
         guard options.isLoopPlay else {
             setTimerFireDate(.distantFuture)
             return
@@ -1514,6 +1695,17 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
         }
     }
 
+    var nextVideoPreviewFrame: VideoVTBFrame? {
+        guard let videoTrack else { return nil }
+        return videoTrack.outputRenderQueue.peek() ?? videoTrack.eofVideoPreviewFrame
+    }
+
+    func discardVideoPreviewFrame(_ frame: VideoVTBFrame) {
+        videoTrack?.discardVideoPreviewFrame(frame)
+    }
+
+    var hasExhaustedVideoFrames: Bool { videoTrack?.isDrained ?? true }
+
     public func getVideoOutputRender(force: Bool) -> VideoVTBFrame? {
         guard let videoTrack else {
             return nil
@@ -1527,7 +1719,7 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
         }
         var type = ClockProcessType.remain
         let frame = videoTrack.getOutputRender { frame, count in
-            (dynamicInfo.audioVideoSyncDiff, type) = options.videoClockSync(main: audioClock, nextVideoTime: frame.seconds, fps: Double(frame.fps), frameCount: count)
+            (dynamicInfo.audioVideoSyncDiff, type) = options.videoClockSync(main: audioClock, nextVideoTime: frame.presentationTime.seconds, fps: Double(frame.fps), frameCount: count)
             return type != .remain
         }
         switch type {
@@ -1543,7 +1735,7 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
             dynamicInfo.droppedVideoFrameCount += UInt32(count)
         case .seek:
             videoTrack.outputRenderQueue.flush()
-            videoTrack.seekTime = mainClock().time.seconds
+            videoTrack.seekTime = (audioClock.time - (frame?.presentationOffset ?? .zero)).seconds
         case .dropNextPacket:
             if let videoTrack = videoTrack as? AsyncPlayerItemTrack {
                 let packet = videoTrack.packetQueue.pop { item, _ -> Bool in
@@ -1572,7 +1764,7 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
     func pacedVideoFrame(from track: SyncPlayerItemTrack<VideoVTBFrame>) -> VideoVTBFrame? {
         dynamicInfo.audioVideoSyncDiff = 0
         let now = CACurrentMediaTime()
-        let headTime = track.outputRenderQueue.peek()?.seconds
+        let headTime = track.outputRenderQueue.peek()?.presentationTime.seconds
         let mediaTime = clocks.withLock { clocks -> TimeInterval? in
             guard let mediaTime = clocks.videoPlayback.time(at: now) else { return nil }
             if let headTime, headTime.isFinite, abs(headTime - mediaTime) > videoClockDiscontinuityThreshold {
@@ -1590,7 +1782,7 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
         // Keep the newest one, bounded by the frames queued at the start.
         for _ in 0 ..< max(1, track.frameCount) {
             guard let frame = track.getOutputRender(where: { frame, _ in
-                let time = frame.seconds
+                let time = frame.presentationTime.seconds
                 // A backward jump encountered within this batch stays queued
                 // so it can re-anchor the clock at the next render tick.
                 return !time.isFinite || (time <= mediaTime && mediaTime - time <= videoClockDiscontinuityThreshold)
@@ -1615,12 +1807,803 @@ extension MEPlayerItem: OutputRenderSourceDelegate {
     }
 }
 
+/// FFmpeg's HLS demuxer can reuse the same PTS range in successive
+/// segments, and a discontinuity segment can also restart ahead of the
+/// previous one (7 s -> 20 s). Assign the offset before the audio and video
+/// decode paths diverge, so both consume the same presentation timeline
+/// regardless of decode speed and jump direction.
+///
+/// The known `#EXT-X-DISCONTINUITY` schedule anchors every boundary. A
+/// tagged boundary decides what counts as a new epoch even when the raw
+/// timestamp step is small (a short forward jump), and the playlist origin
+/// known at open anchors a seek whose first packet is not that origin.
+struct HLSPresentationTimeline {
+    private struct Stream {
+        let dts: CMTime
+        let offset: CMTime
+        /// Duration of this stream's previous packet, used to tell a normal
+        /// inter-packet step from a forward discontinuity jump.
+        let duration: TimeInterval
+    }
+
+    /// The smallest inter-packet step that can start a forward epoch when the
+    /// packet also crosses a tagged boundary.
+    private static let minimumEpochStep: TimeInterval = 0.1
+    /// A step this much larger than the predecessor's duration starts a new
+    /// epoch even without a tagged boundary (an unknown schedule).
+    private static let forwardJumpTolerance: TimeInterval = 1
+    /// A packet this close before the tagged position still counts as
+    /// crossing it, absorbing a frame of rounding in the EXTINF sum.
+    private static let boundaryTolerance: TimeInterval = 0.02
+
+    private var streams: [Int32: Stream] = [:]
+    private var initialDTS: [Int32: CMTime] = [:]
+    /// The transition computed for each tagged boundary. The first stream to
+    /// reach it anchors the segment at its playlist position; a sibling that
+    /// reaches the same boundary reuses that exact offset, so the streams
+    /// keep their interleave instead of landing on different timelines.
+    private var anchorOffsets: [Int: CMTime] = [:]
+    private var offset = CMTime.zero
+    private var end: CMTime?
+    /// Playlist-relative positions of the `#EXT-X-DISCONTINUITY` tags
+    /// (`#EXTINF` sum), in playback order.
+    private var discontinuities: [CMTime] = []
+    /// Per-stream cursor into `discontinuities`. A shared cursor let the
+    /// first stream to reach a jump consume the tag, so the sibling fell
+    /// back to the packet-gap heuristic and landed on a different timeline.
+    private var nextDiscontinuity: [Int32: Int] = [:]
+    /// The last boundary a stream crossed. A sibling arriving at the same
+    /// tagged boundary applies the same playlist transition even when its
+    /// own step is just under the forward-gap threshold.
+    private var lastCrossedBoundary: Int?
+    /// Container start (`formatCtx->start_time`): the playlist origin every
+    /// stream starts at. It survives a seek so the first packet after the
+    /// seek - which is not the origin - cannot skew the anchoring.
+    private let playlistOrigin: CMTime?
+    /// Set after a seek: seed each stream's origin from `playlistOrigin`
+    /// instead of its first packet.
+    private var preferPlaylistOrigin = false
+
+    init(discontinuities: [CMTime] = [], playlistOrigin: CMTime? = nil) {
+        self.discontinuities = discontinuities
+        self.playlistOrigin = playlistOrigin
+    }
+
+    /// Forgets the packets of the previous epoch but keeps the known
+    /// schedule. `preferPlaylistOrigin` is for seeks that land inside a
+    /// segment; a rewind to the playlist start learns the origin from its
+    /// first packet as usual.
+    mutating func restart(discontinuities: [CMTime], preferPlaylistOrigin: Bool = false) {
+        streams.removeAll()
+        initialDTS.removeAll()
+        anchorOffsets.removeAll()
+        offset = .zero
+        end = nil
+        self.discontinuities = discontinuities
+        nextDiscontinuity.removeAll()
+        lastCrossedBoundary = nil
+        self.preferPlaylistOrigin = preferPlaylistOrigin
+    }
+
+    /// Replaces the schedule with a reloaded snapshot without dropping the
+    /// packet history. A live/EVENT reload only ever appends segments after
+    /// the ones playback already used, so the per-stream cursors stay valid.
+    mutating func updateDiscontinuities(_ discontinuities: [CMTime]) {
+        self.discontinuities = discontinuities
+        for (stream, cursor) in nextDiscontinuity where cursor > discontinuities.count {
+            nextDiscontinuity[stream] = discontinuities.count
+        }
+        anchorOffsets = anchorOffsets.filter { $0.key < discontinuities.count }
+        if let crossed = lastCrossedBoundary, crossed >= discontinuities.count {
+            lastCrossedBoundary = nil
+        }
+    }
+
+    /// The offset a packet is presented with, plus whether this packet is the
+    /// first of a new discontinuity epoch. The track drains delayed frames
+    /// from the old epoch before decoding it, so they keep the old offset.
+    struct PacketOffset {
+        let offset: CMTime
+        let startsDiscontinuity: Bool
+    }
+
+    mutating func offset(for packet: Packet, stream index: Int32) -> PacketOffset {
+        guard let raw = packet.corePacket?.pointee else { return PacketOffset(offset: offset, startsDiscontinuity: false) }
+        let decodeTimestamp = raw.dts == Int64.min ? (packet.assetTrack.mediaType == .audio ? raw.pts : Int64.min) : raw.dts
+        guard decodeTimestamp != Int64.min else { return PacketOffset(offset: streams[index]?.offset ?? offset, startsDiscontinuity: false) }
+        let dts = packet.timebase.cmtime(for: decodeTimestamp)
+        guard dts.isNumeric else { return PacketOffset(offset: streams[index]?.offset ?? offset, startsDiscontinuity: false) }
+        let packetDuration = packet.timebase.cmtime(for: max(0, packet.duration))
+        return apply(dts: dts, duration: packetDuration, pts: packet.cmtime, stream: index)
+    }
+
+    /// Timestamp-only form of `offset(for:stream:)`, so the boundary rules can
+    /// be exercised deterministically without building an FFmpeg packet.
+    mutating func apply(dts: CMTime, duration: CMTime, pts: CMTime?, stream index: Int32) -> PacketOffset {
+        let previous = streams[index]
+        if previous == nil {
+            initialDTS[index] = preferPlaylistOrigin ? (playlistOrigin ?? dts) : dts
+        }
+        let cursor = nextDiscontinuity[index] ?? 0
+        let streamOffset: CMTime
+        let startsDiscontinuity: Bool
+        if let previous, dts < previous.dts {
+            // A backward reset anchors the new segment at its playlist
+            // position. Each stream keeps its own cursor, so a sibling that
+            // reported this boundary first cannot make this one miss it.
+            if let anchored = discontinuityOffset(dts: dts, index: index, cursor: cursor) {
+                offset = anchored
+                nextDiscontinuity[index] = cursor + 1
+                lastCrossedBoundary = cursor
+            } else if previous.offset == offset, let end {
+                offset = end - dts
+            }
+            streamOffset = offset
+            startsDiscontinuity = true
+        } else if let previous, isForwardDiscontinuityJump(dts, previous: previous, index: index, cursor: cursor) {
+            // A forward jump (7 s -> 20 s) is the same boundary in the other
+            // direction: anchor the segment to its playlist position.
+            if let anchored = discontinuityOffset(dts: dts, index: index, cursor: cursor) {
+                offset = anchored
+                nextDiscontinuity[index] = cursor + 1
+                lastCrossedBoundary = cursor
+            }
+            streamOffset = offset
+            startsDiscontinuity = true
+        } else {
+            streamOffset = previous?.offset ?? offset
+            startsDiscontinuity = false
+        }
+        let durationSeconds = duration.isNumeric ? duration.seconds : 0
+        streams[index] = Stream(dts: dts, offset: streamOffset, duration: durationSeconds)
+        if let pts, pts.isNumeric {
+            let packetEnd = pts + duration + streamOffset
+            if packetEnd.isNumeric, end.map({ packetEnd > $0 }) ?? true { end = packetEnd }
+        }
+        return PacketOffset(offset: streamOffset, startsDiscontinuity: startsDiscontinuity)
+    }
+
+    /// Whether an open (EVENT/live) playlist should be refetched before this
+    /// packet is mapped: the packet moved past the end of the last snapshot,
+    /// jumped forward, or reset backwards. Continuous packets inside the known
+    /// schedule return false, so normal playback never fetches the playlist.
+    func needsScheduleRefresh(dts: CMTime, stream index: Int32, scheduleEnd: TimeInterval) -> Bool {
+        guard let previous = streams[index] else { return false }
+        let seconds = dts.seconds
+        guard seconds.isFinite, previous.dts.seconds.isFinite else { return false }
+        if dts < previous.dts { return true }
+        let gap = seconds - previous.dts.seconds
+        if gap > max(Self.forwardJumpTolerance, previous.duration * 2) { return true }
+        guard let origin = initialDTS[index], origin.isNumeric else { return false }
+        return seconds - origin.seconds >= scheduleEnd - Self.boundaryTolerance
+    }
+
+    func needsScheduleRefresh(for packet: Packet, stream index: Int32, scheduleEnd: TimeInterval) -> Bool {
+        guard let raw = packet.corePacket?.pointee else { return false }
+        let decodeTimestamp = raw.dts == Int64.min ? (packet.assetTrack.mediaType == .audio ? raw.pts : Int64.min) : raw.dts
+        guard decodeTimestamp != Int64.min else { return false }
+        let dts = packet.timebase.cmtime(for: decodeTimestamp)
+        guard dts.isNumeric else { return false }
+        return needsScheduleRefresh(dts: dts, stream: index, scheduleEnd: scheduleEnd)
+    }
+
+    /// A forward jump starts a new epoch when the packet crosses this stream's
+    /// next tagged `#EXT-X-DISCONTINUITY` position. With a known schedule the
+    /// tag, not the packet gap, decides: a short jump (0.8 s) across a tagged
+    /// boundary is still a boundary. Without one the step itself must be far
+    /// larger than a normal inter-packet gap (an unknown schedule).
+    private func isForwardDiscontinuityJump(_ dts: CMTime, previous: Stream,
+                                            index: Int32, cursor: Int) -> Bool {
+        let seconds = dts.seconds
+        guard seconds.isFinite, previous.dts.seconds.isFinite else { return false }
+        let gap = seconds - previous.dts.seconds
+        let extendsBoundary = gap > max(Self.minimumEpochStep, previous.duration * 2)
+        let crossing = crossesScheduledBoundary(dts, index: index, cursor: cursor)
+        // The sibling stream already crossed this stream's next tagged
+        // boundary. A real jump (however short) belongs to the same epoch
+        // transition; a normal inter-packet step does not.
+        let siblingCrossed = lastCrossedBoundary == cursor
+        if previous.offset != offset {
+            // The tag's playlist position is derived from `#EXTINF` and can
+            // sit a hair before the segment's real end. A normal packet near
+            // it is not the jump: without a real step (or the sibling already
+            // crossing this tag) it must stay on the current epoch.
+            return ((crossing || siblingCrossed) && extendsBoundary)
+                || gap > max(Self.forwardJumpTolerance, previous.duration * 2)
+        }
+        // Without a playlist position only an implausible step can start an
+        // epoch, and it cannot be anchored anyway.
+        guard crossing || siblingCrossed else { return false }
+        return extendsBoundary
+    }
+
+    /// The offset that maps this packet onto the next tagged boundary. The
+    /// first stream to reach the boundary computes it from its own origin;
+    /// every later stream at the same boundary reuses it, so a short forward
+    /// jump cannot split the audio and video timelines.
+    private mutating func discontinuityOffset(dts: CMTime, index: Int32, cursor: Int) -> CMTime? {
+        guard discontinuities.indices.contains(cursor) else { return nil }
+        if let anchored = anchorOffsets[cursor] { return anchored }
+        guard let origin = initialDTS[index], origin.isNumeric, dts.isNumeric else { return nil }
+        let anchored = origin + discontinuities[cursor] - dts
+        anchorOffsets[cursor] = anchored
+        return anchored
+    }
+
+    /// Whether `dts` reached the raw position of the next tagged
+    /// discontinuity on this stream's timeline. `initialDTS[index]` is the
+    /// decode origin in that stream's timebase, so the tag's playlist
+    /// position maps straight onto it.
+    private func crossesScheduledBoundary(_ dts: CMTime, index: Int32, cursor: Int) -> Bool {
+        guard discontinuities.indices.contains(cursor),
+              let origin = initialDTS[index], origin.isNumeric, dts.seconds.isFinite
+        else { return false }
+        return dts.seconds + Self.boundaryTolerance >= origin.seconds + discontinuities[cursor].seconds
+    }
+}
+
+
+/// `AVFormatContext.io_open` as declared by libavformat 6.1.
+typealias HLSIOOpenFunction = @convention(c) (
+    UnsafeMutablePointer<AVFormatContext>?,
+    UnsafeMutablePointer<UnsafeMutablePointer<AVIOContext>?>?,
+    UnsafePointer<CChar>?,
+    Int32,
+    UnsafeMutablePointer<OpaquePointer?>?
+) -> Int32
+
+/// `AVFormatContext.io_open` hook. It is installed on the item's own format
+/// context, whose `opaque` slot carries the item, before the input opens, so
+/// every playlist and segment FFmpeg opens is recorded with its effective URL.
+private func hlsTrackedIOOpen(
+    _ s: UnsafeMutablePointer<AVFormatContext>?,
+    _ pb: UnsafeMutablePointer<UnsafeMutablePointer<AVIOContext>?>?,
+    _ url: UnsafePointer<CChar>?,
+    _ flags: Int32,
+    _ options: UnsafeMutablePointer<OpaquePointer?>?
+) -> Int32 {
+    guard let s, let url, let opaque = s.pointee.opaque else {
+        return AVError.invalidArgument.code
+    }
+    let item = Unmanaged<MEPlayerItem>.fromOpaque(opaque).takeUnretainedValue()
+    return item.openTrackedURL(s, pb, url: String(cString: url), flags: flags, options: options)
+}
+
+/// `AVIOInterruptCB` callback for the optional playlist refetch: a monotonic
+/// wall-clock deadline in addition to the item's own interrupt flag. FFmpeg
+/// polls it while a protocol waits for the network, so a trickling response
+/// cannot hold playback startup open.
+private func hlsPlaylistFetchInterrupt(_ opaque: UnsafeMutableRawPointer?) -> Int32 {
+    guard let opaque else { return 0 }
+    let state = Unmanaged<HLSPlaylistFetchState>.fromOpaque(opaque).takeUnretainedValue()
+    if CACurrentMediaTime() >= state.deadline { return 1 }
+    return state.item.isIOInterrupted() ? 1 : 0
+}
+
+private final class HLSPlaylistFetchState: @unchecked Sendable {
+    let item: MEPlayerItem
+    let deadline: CFTimeInterval
+
+    init(item: MEPlayerItem, deadline: CFTimeInterval) {
+        self.item = item
+        self.deadline = deadline
+    }
+}
+
+/// One `io_open` FFmpeg performed through the item's format context.
+struct HLSIOOpenEntry {
+    let requested: String
+    /// The HTTP protocol's `location` option: the effective URL after
+    /// redirects. Absent for local files and custom transports.
+    let resolved: String?
+
+    func url(relativeTo base: URL?) -> URL? {
+        if let resolved, let url = URL(string: resolved), url.scheme != nil { return url }
+        if let url = URL(string: requested), url.scheme != nil { return url }
+        if requested.hasPrefix("/") { return URL(fileURLWithPath: requested) }
+        guard let base else { return nil }
+        return URL(string: requested, relativeTo: base)?.absoluteURL
+    }
+}
+
+/// Records the URLs FFmpeg opens through the item's format context so the
+/// discontinuity schedule is resolved from the rendition FFmpeg actually
+/// plays. The hook runs on the demux thread; the resolver reads it on the open
+/// thread, so entries are locked and bounded.
+final class HLSIOOpenTracker: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries = [HLSIOOpenEntry]()
+    private static let limit = 64
+
+    func reset() {
+        lock.withLock { entries.removeAll() }
+    }
+
+    func append(requested: String, resolved: String?) {
+        lock.withLock {
+            guard entries.count < Self.limit else { return }
+            entries.append(HLSIOOpenEntry(requested: requested, resolved: resolved))
+        }
+    }
+
+    func snapshot() -> [HLSIOOpenEntry] {
+        lock.withLock { entries }
+    }
+}
+
+/// One playlist fetch: the manifest text and the URL it was actually served
+/// from after redirects.
+private struct HLSPlaylistFetch {
+    let text: String
+    let resolved: URL?
+}
+
+private struct HLSDiscontinuityResolution {
+    let schedule: HLSPlaylistSchedule?
+    let mediaPlaylistURL: URL?
+}
+
+/// The optional discovery of `#EXT-X-DISCONTINUITY` positions gets one shared
+/// wall-clock budget, small enough that a slow playlist refetch never holds
+/// playback startup open.
+private let hlsScheduleFetchBudget: CFTimeInterval = 1.5
+
+/// Minimum spacing between two uninterrupted-playback schedule refreshes, so a
+/// single appended segment cannot make the demux thread refetch per packet.
+private let hlsScheduleRefreshCooldown: CFTimeInterval = 1.0
+
+/// A media playlist's segment timeline. Discontinuity boundaries are keyed by
+/// media sequence and discontinuity sequence, so a reloaded live window can be
+/// re-aligned onto the positions playback already used.
+struct HLSPlaylistSchedule {
+    struct Segment {
+        /// `#EXT-X-MEDIA-SEQUENCE` of this segment.
+        let mediaSequence: Int
+        /// Offset from the first segment in this snapshot.
+        let start: TimeInterval
+        let duration: TimeInterval
+    }
+
+    struct Boundary {
+        /// Media sequence of the first segment after the tag.
+        let mediaSequence: Int
+        /// `#EXT-X-DISCONTINUITY-SEQUENCE` of the first segment after the tag.
+        let discontinuitySequence: Int
+        /// Offset from the first segment in this snapshot.
+        let position: TimeInterval
+    }
+
+    let segments: [Segment]
+    let boundaries: [Boundary]
+    let isComplete: Bool
+
+    /// The position of the segment FFmpeg starts reading at, mirroring
+    /// `select_cur_seq_no` exactly: `live_start_index >= 0` picks that
+    /// zero-based segment (clamped to the last), a negative value counts from
+    /// the end (`max(0, count + index)`), and a completed playlist starts at
+    /// its first segment.
+    func startPosition(liveStartIndex: Int) -> TimeInterval {
+        guard !isComplete, !segments.isEmpty else { return 0 }
+        let lastIndex = segments.count - 1
+        if liveStartIndex >= 0 {
+            return segments[min(liveStartIndex, lastIndex)].start
+        }
+        // `count + a negative index` cannot overflow. Only the positive
+        // branch above could, and it is clamped before any add.
+        return segments[max(segments.count + liveStartIndex, 0)].start
+    }
+
+    /// Playlist-relative positions of the boundaries ahead of the playback
+    /// start. A boundary exactly at the start begins the start segment's
+    /// epoch; there is no jump to anchor for it. Positions are offsets from
+    /// the segment playback starts at, not from the first row of a live
+    /// window: FFmpeg skips `startPosition(liveStartIndex:)` seconds of
+    /// `#EXTINF` before its first packet.
+    func discontinuityPositions(relativeTo start: TimeInterval) -> [TimeInterval] {
+        boundaries.map(\.position).filter { $0 > start + 0.001 }.sorted().map { $0 - start }
+    }
+
+    /// Aligns a reloaded snapshot onto this one by the first shared media
+    /// sequence, so positions stay absolute to the playback start.
+    func merged(with newer: HLSPlaylistSchedule) -> HLSPlaylistSchedule {
+        guard let shared = segments.first(where: { segment in
+            newer.segments.contains { $0.mediaSequence == segment.mediaSequence }
+        }), let newerShared = newer.segments.first(where: { $0.mediaSequence == shared.mediaSequence }) else {
+            return newer
+        }
+        let shift = shared.start - newerShared.start
+        var mergedSegments = newer.segments.map {
+            Segment(mediaSequence: $0.mediaSequence, start: $0.start + shift, duration: $0.duration)
+        }
+        var mergedBoundaries = newer.boundaries.map {
+            Boundary(mediaSequence: $0.mediaSequence, discontinuitySequence: $0.discontinuitySequence,
+                     position: $0.position + shift)
+        }
+        // A slide that pruned the window must not drop a boundary playback has
+        // not crossed yet.
+        for boundary in boundaries where !mergedBoundaries.contains(where: {
+            $0.discontinuitySequence == boundary.discontinuitySequence
+        }) {
+            mergedBoundaries.append(boundary)
+        }
+        mergedSegments.sort { $0.start < $1.start }
+        mergedBoundaries.sort { $0.position < $1.position }
+        return HLSPlaylistSchedule(segments: mergedSegments, boundaries: mergedBoundaries,
+                                   isComplete: newer.isComplete)
+    }
+}
+
+/// The primary media playlist is usually still in FFmpeg's AVIO buffer.
+/// Read that snapshot without another fetch or changing the demuxer's cursor.
+/// A master playlist is resolved to the media playlist FFmpeg opens, because
+/// its `#EXT-X-DISCONTINUITY` tags live in the rendition rather than in the
+/// master. Both the snapshot and the fallback fetches are byte- and
+/// time-bounded, and relative variant URIs resolve against the URL FFmpeg
+/// actually opened after redirects.
+private extension MEPlayerItem {
+    func hlsDiscontinuitySchedule(_ io: UnsafeMutablePointer<AVIOContext>?, url: URL,
+                                  options: KSOptions, isCustomIO: Bool) -> HLSDiscontinuityResolution {
+        // One wall-clock budget covers the whole optional discovery. A
+        // trickling response aborts inside the interrupt callback instead of
+        // holding startup open, and later candidates are skipped once it is
+        // spent.
+        let deadline = CACurrentMediaTime() + hlsScheduleFetchBudget
+        let entries = hlsIOOpenTracker.snapshot()
+        // A custom transport opens no URL for its own master, so the first
+        // tracked open is one of its children: only the caller's URL can serve
+        // as the master's base. Otherwise the first tracked open is the input
+        // itself and its resolved location follows redirects.
+        let inputURL = isCustomIO ? hlsPlaylistBaseURL(url)
+            : (entries.first?.url(relativeTo: nil) ?? hlsPlaylistBaseURL(url))
+        var candidates = [URL]()
+        let buffered = hlsBufferedPlaylist(io)
+        if let buffered, hlsIsMasterPlaylist(buffered) {
+            let variants = hlsMediaPlaylistURLs(inMaster: buffered, relativeTo: inputURL)
+            // The rendition FFmpeg actually reads comes first: its selected
+            // stream belongs to that variant's program, and only its media
+            // playlist carries the discontinuity tags playback will cross.
+            if let selected = hlsSelectedVariantURL(variants: variants) {
+                candidates.append(selected)
+            }
+            candidates.append(contentsOf: hlsOpenedPlaylistURLs(entries, relativeTo: url, excluding: inputURL))
+            candidates.append(contentsOf: variants)
+        } else if let buffered, let schedule = parseHLSMediaPlaylist(buffered) {
+            // The input itself is the media playlist FFmpeg plays.
+            return HLSDiscontinuityResolution(schedule: schedule, mediaPlaylistURL: inputURL)
+        } else if !isCustomIO {
+            // The AVIO buffer no longer holds the whole playlist: refetch it.
+            candidates.append(inputURL)
+        }
+        // The playlists FFmpeg actually opened, in order (after redirects),
+        // even when the master is not re-readable or a listed variant became
+        // unavailable.
+        candidates.append(contentsOf: hlsOpenedPlaylistURLs(entries, relativeTo: url, excluding: inputURL))
+        var seen = Set<String>()
+        for candidate in candidates {
+            guard CACurrentMediaTime() < deadline else { break }
+            guard seen.insert(candidate.absoluteString).inserted else { continue }
+            if let resolution = fetchHLSPlaylistSchedule(candidate, options: options, deadline: deadline) {
+                return resolution
+            }
+        }
+        return HLSDiscontinuityResolution(schedule: nil, mediaPlaylistURL: nil)
+    }
+
+    /// Re-reads an EVENT/live media playlist and merges the new snapshot by
+    /// media sequence, so boundaries keep their playlist positions as the
+    /// window slides. Returns true when a snapshot was merged.
+    @discardableResult
+    func refreshHLSDiscontinuitySchedule(options: KSOptions) -> Bool {
+        guard !hlsScheduleIsComplete, let url = hlsScheduleURL else { return false }
+        hlsScheduleRefreshTime = CACurrentMediaTime()
+        let deadline = hlsScheduleRefreshTime + hlsScheduleFetchBudget
+        guard let fetched = fetchHLSPlaylistSchedule(url, options: options, deadline: deadline),
+              let schedule = fetched.schedule else { return false }
+        let merged = hlsSchedule?.merged(with: schedule) ?? schedule
+        if hlsSchedule == nil {
+            hlsScheduleStart = merged.startPosition(liveStartIndex: hlsLiveStartIndex())
+        }
+        hlsSchedule = merged
+        hlsScheduleIsComplete = merged.isComplete
+        hlsDiscontinuities = merged.discontinuityPositions(relativeTo: hlsScheduleStart)
+            .map { CMTime(seconds: $0) }
+        return true
+    }
+
+    /// Refreshes an open EVENT/live schedule while playback runs uninterrupted.
+    /// FFmpeg reloads the media playlist on its own, and the appended segment
+    /// can carry a new `#EXT-X-DISCONTINUITY` that the open snapshot does not
+    /// know yet. Only packets at the end of the known schedule (or an actual
+    /// timestamp jump/reset) trigger a fetch; continuous packets never do, and
+    /// the shared wall-clock budget plus the cooldown bound each attempt.
+    func refreshOpenHLSDiscontinuityScheduleIfNeeded(for packet: Packet, stream index: Int32,
+                                                     options: KSOptions) {
+        guard !hlsScheduleIsComplete, hlsSchedule != nil, hlsScheduleURL != nil else { return }
+        guard CACurrentMediaTime() - hlsScheduleRefreshTime >= hlsScheduleRefreshCooldown else { return }
+        guard hlsTimeline.needsScheduleRefresh(
+            for: packet, stream: index, scheduleEnd: hlsKnownScheduleEnd()
+        ) else { return }
+        if refreshHLSDiscontinuitySchedule(options: options) {
+            hlsTimeline.updateDiscontinuities(hlsDiscontinuities)
+        }
+    }
+
+    /// The end of the last segment in the current snapshot, relative to the
+    /// segment playback starts at.
+    func hlsKnownScheduleEnd() -> TimeInterval {
+        guard let last = hlsSchedule?.segments.last else { return 0 }
+        return last.start + last.duration - hlsScheduleStart
+    }
+
+    /// The master variant whose playlist FFmpeg reads: the selected video (or
+    /// audio) stream belongs to that variant's `AVProgram`, and FFmpeg creates
+    /// the programs in master-variant order.
+    func hlsSelectedVariantURL(variants: [URL]) -> URL? {
+        guard !variants.isEmpty, let formatCtx else { return nil }
+        let selected = assetTracks.first { $0.mediaType == .video && $0.isEnabled }
+            ?? assetTracks.first { $0.mediaType == .audio && $0.isEnabled }
+        guard let streamIndex = selected?.trackID else { return nil }
+        for i in 0 ..< Int(formatCtx.pointee.nb_programs) {
+            guard let program = formatCtx.pointee.programs[i],
+                  let streams = program.pointee.stream_index else { continue }
+            let contains = (0 ..< Int(program.pointee.nb_stream_indexes)).contains {
+                streams[$0] == streamIndex
+            }
+            guard contains else { continue }
+            return variants.indices.contains(i) ? variants[i] : nil
+        }
+        return nil
+    }
+
+    /// Playlists FFmpeg opened (after redirects), skipping the input/master
+    /// itself.
+    func hlsOpenedPlaylistURLs(_ entries: [HLSIOOpenEntry], relativeTo base: URL,
+                               excluding excluded: URL) -> [URL] {
+        entries.compactMap { entry in
+            guard let opened = entry.url(relativeTo: base), hlsLooksLikePlaylist(opened),
+                  opened.absoluteString != excluded.absoluteString,
+                  opened.path != excluded.path
+            else { return nil }
+            return opened
+        }
+    }
+
+    /// The URL FFmpeg opened, which is also the base for a master playlist's
+    /// relative variant URIs. `formatCtx.url` follows redirects; the caller's
+    /// URL is the fallback for local paths and non-URL inputs.
+    func hlsPlaylistBaseURL(_ fallback: URL) -> URL {
+        guard let opened = formatCtx?.pointee.url else { return fallback }
+        let value = String(cString: opened)
+        guard let url = URL(string: value), url.scheme != nil else { return fallback }
+        return url
+    }
+
+    /// FFmpeg's HLS demuxer picks the segment where live playback starts with
+    /// `live_start_index` (default -3). The schedule is relative to that
+    /// segment, not to the first row of a live window.
+    func hlsLiveStartIndex() -> Int {
+        guard let privData = formatCtx?.pointee.priv_data else { return -3 }
+        var value: Int64 = -3
+        if av_opt_get_int(privData, "live_start_index", 0, &value) < 0 { return -3 }
+        return Int(clamping: value)
+    }
+
+    /// Fetches one playlist (or a master and, at depth 1, its variants) and
+    /// returns the media schedule. Depth 1 stops a master from recursing.
+    func fetchHLSPlaylistSchedule(_ url: URL, options: KSOptions, deadline: CFTimeInterval,
+                                  allowMasterExpansion: Bool = true) -> HLSDiscontinuityResolution? {
+        guard CACurrentMediaTime() < deadline,
+              let playlist = fetchHLSPlaylist(url, options: options, deadline: deadline) else { return nil }
+        let resolved = playlist.resolved ?? url
+        if hlsIsMasterPlaylist(playlist.text) {
+            guard allowMasterExpansion else { return nil }
+            let variants = hlsMediaPlaylistURLs(inMaster: playlist.text, relativeTo: resolved)
+            // A refetched master still must not hand the schedule to the first
+            // listed variant when playback reads another rendition.
+            var ordered = [URL]()
+            if let selected = hlsSelectedVariantURL(variants: variants) {
+                ordered.append(selected)
+            }
+            ordered.append(contentsOf: variants)
+            var seen = Set<String>()
+            for variant in ordered where seen.insert(variant.absoluteString).inserted {
+                guard CACurrentMediaTime() < deadline else { break }
+                if let schedule = fetchHLSPlaylistSchedule(variant, options: options, deadline: deadline,
+                                                           allowMasterExpansion: false) {
+                    return schedule
+                }
+            }
+            return nil
+        }
+        guard let schedule = parseHLSMediaPlaylist(playlist.text) else { return nil }
+        return HLSDiscontinuityResolution(schedule: schedule, mediaPlaylistURL: resolved)
+    }
+
+    /// Reads one playlist through FFmpeg's own protocol stack so headers,
+    /// proxy and TLS options match the demuxer. The read is capped and aborted
+    /// by the shared wall-clock deadline inside the interrupt callback, which
+    /// FFmpeg polls while it waits on the network.
+    func fetchHLSPlaylist(_ url: URL, options: KSOptions, deadline: CFTimeInterval,
+                          limit: Int = 1 << 20) -> HLSPlaylistFetch? {
+        switch url.scheme?.lowercased() {
+        case "http", "https", "file": break
+        default: return nil
+        }
+        guard CACurrentMediaTime() < deadline else { return nil }
+        var avOptions = options.inputFormatOptions(for: url).avOptions
+        av_dict_set(&avOptions, "rw_timeout", "5000000", 0)
+        av_dict_set(&avOptions, "timeout", "5000000", 0)
+        defer { av_dict_free(&avOptions) }
+        let state = HLSPlaylistFetchState(item: self, deadline: deadline)
+        var interrupt = AVIOInterruptCB()
+        interrupt.opaque = Unmanaged.passUnretained(state).toOpaque()
+        interrupt.callback = hlsPlaylistFetchInterrupt
+        var io: UnsafeMutablePointer<AVIOContext>?
+        let urlString = url.isFileURL ? url.path : url.absoluteString
+        guard avio_open2(&io, urlString, AVIO_FLAG_READ, &interrupt, &avOptions) >= 0, let io else { return nil }
+        defer { avio_close(io) }
+        var resolved = url
+        var location: UnsafeMutablePointer<UInt8>?
+        if av_opt_get(io, "location", AV_OPT_SEARCH_CHILDREN, &location) >= 0, let location {
+            let value = String(cString: UnsafeRawPointer(location).assumingMemoryBound(to: CChar.self))
+            if let url = URL(string: value), url.scheme != nil { resolved = url }
+            av_free(location)
+        }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 16 * 1024)
+        while data.count < limit {
+            // The interrupt aborts a blocked read, but a protocol that
+            // trickles bytes makes every read return: stop between reads too.
+            guard CACurrentMediaTime() < deadline, !isIOInterrupted() else { return nil }
+            let wanted = min(buffer.count, limit - data.count)
+            let read = buffer.withUnsafeMutableBytes { bytes in
+                avio_read(io, bytes.bindMemory(to: UInt8.self).baseAddress, Int32(wanted))
+            }
+            guard read > 0 else { break }
+            data.append(contentsOf: buffer.prefix(Int(read)))
+        }
+        guard CACurrentMediaTime() < deadline, !isIOInterrupted(),
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        return HLSPlaylistFetch(text: text, resolved: resolved)
+    }
+}
+
+extension MEPlayerItem {
+    /// Forwards one `io_open` to the original hook, then records the effective
+    /// URL the protocol reported. Called by `hlsTrackedIOOpen` for every
+    /// playlist and segment FFmpeg opens through the item's context.
+    func openTrackedURL(_ s: UnsafeMutablePointer<AVFormatContext>,
+                        _ pb: UnsafeMutablePointer<UnsafeMutablePointer<AVIOContext>?>?,
+                        url: String, flags: Int32,
+                        options: UnsafeMutablePointer<OpaquePointer?>?) -> Int32 {
+        guard let open = savedIOOpen else { return AVError.invalidArgument.code }
+        let result = open(s, pb, url, flags, options)
+        guard result >= 0, let opened = pb?.pointee else { return result }
+        var location: UnsafeMutablePointer<UInt8>?
+        var resolved: String?
+        if av_opt_get(opened, "location", AV_OPT_SEARCH_CHILDREN, &location) >= 0, let location {
+            resolved = String(cString: UnsafeRawPointer(location).assumingMemoryBound(to: CChar.self))
+            av_free(location)
+        }
+        hlsIOOpenTracker.append(requested: url, resolved: resolved)
+        return result
+    }
+}
+
+/// Returns the playlist snapshot only when FFmpeg's buffer still holds the
+/// whole playlist from offset zero.
+private func hlsBufferedPlaylist(_ io: UnsafeMutablePointer<AVIOContext>?) -> String? {
+    guard let io = io?.pointee, let buffer = io.buffer, let end = io.buf_end else { return nil }
+    let count = buffer.distance(to: end)
+    guard count > 0, count <= io.buffer_size, io.pos == Int64(count) else { return nil }
+    let manifest = String(decoding: UnsafeBufferPointer(start: buffer, count: count), as: UTF8.self)
+    guard manifest.hasPrefix("#EXTM3U") else { return nil }
+    return manifest
+}
+
+private func hlsIsMasterPlaylist(_ manifest: String) -> Bool {
+    manifest.contains("#EXT-X-STREAM-INF:")
+}
+
+private func hlsLooksLikePlaylist(_ url: URL) -> Bool {
+    switch url.pathExtension.lowercased() {
+    case "m3u8", "m3u": return true
+    default: return false
+    }
+}
+
+/// Every variant URI in a master playlist, resolved against the URL the
+/// master was actually served from.
+private func hlsMediaPlaylistURLs(inMaster manifest: String, relativeTo baseURL: URL) -> [URL] {
+    var urls = [URL]()
+    var sawStreamInfo = false
+    for rawLine in manifest.split(whereSeparator: \.isNewline) {
+        let line = String(rawLine).trimmingCharacters(in: .whitespaces)
+        guard !line.isEmpty else { continue }
+        if line.hasPrefix("#EXT-X-STREAM-INF:") {
+            sawStreamInfo = true
+            continue
+        }
+        guard sawStreamInfo, !line.hasPrefix("#") else { continue }
+        sawStreamInfo = false
+        guard let url = URL(string: line, relativeTo: baseURL)?.absoluteURL else { continue }
+        switch url.scheme?.lowercased() {
+        case "http", "https", "file": urls.append(url)
+        default: break
+        }
+    }
+    return urls
+}
+
+/// Parses a media playlist's segment and discontinuity schedule. A master
+/// Playlists without segments (and masters) yield nil. Open (EVENT/live)
+/// playlists keep the discontinuities already in the snapshot; only
+/// `#EXT-X-ENDLIST` marks the schedule final.
+func parseHLSMediaPlaylist(_ manifest: String) -> HLSPlaylistSchedule? {
+    guard manifest.hasPrefix("#EXTM3U"), !hlsIsMasterPlaylist(manifest) else { return nil }
+    var mediaSequence = 0
+    var discontinuitySequence = 0
+    var segments = [HLSPlaylistSchedule.Segment]()
+    var boundaries = [HLSPlaylistSchedule.Boundary]()
+    var elapsed = 0.0
+    var pendingDuration: Double?
+    var pendingBoundary: Int?
+    var tagCount = 0
+    var isComplete = false
+    for rawLine in manifest.split(whereSeparator: \.isNewline) {
+        let line = String(rawLine).trimmingCharacters(in: .whitespaces)
+        guard !line.isEmpty else { continue }
+        if line.hasPrefix("#EXT-X-MEDIA-SEQUENCE:") {
+            mediaSequence = Int(line.dropFirst("#EXT-X-MEDIA-SEQUENCE:".count)) ?? mediaSequence
+        } else if line.hasPrefix("#EXT-X-DISCONTINUITY-SEQUENCE:") {
+            discontinuitySequence = Int(line.dropFirst("#EXT-X-DISCONTINUITY-SEQUENCE:".count)) ?? discontinuitySequence
+        } else if line == "#EXT-X-DISCONTINUITY" {
+            tagCount += 1
+            pendingBoundary = saturatingAdd(discontinuitySequence, tagCount - 1)
+        } else if line == "#EXT-X-ENDLIST" {
+            isComplete = true
+        } else if line.hasPrefix("#EXTINF:"),
+                  let duration = Double(line.dropFirst("#EXTINF:".count).prefix { $0 != "," }),
+                  duration.isFinite, duration > 0 {
+            pendingDuration = duration
+        } else if !line.hasPrefix("#"), let duration = pendingDuration {
+            let index = segments.count
+            // A hostile manifest can declare sequence numbers near `Int.max`;
+            // FFmpeg parses them as int64 and never adds to them here. Swift's
+            // `+` traps, which would crash the whole player process.
+            let sequence = saturatingAdd(mediaSequence, index)
+            segments.append(HLSPlaylistSchedule.Segment(mediaSequence: sequence,
+                                                        start: elapsed, duration: duration))
+            if let boundary = pendingBoundary {
+                boundaries.append(HLSPlaylistSchedule.Boundary(mediaSequence: sequence,
+                                                               discontinuitySequence: boundary,
+                                                               position: elapsed))
+            }
+            pendingBoundary = nil
+            elapsed += duration
+            pendingDuration = nil
+        }
+    }
+    guard !segments.isEmpty else { return nil }
+    return HLSPlaylistSchedule(segments: segments, boundaries: boundaries, isComplete: isComplete)
+}
+
+/// `lhs + rhs` saturated to `Int`. Manifest-declared sequence numbers can sit
+/// at `Int.max`, and wrapping or trapping there corrupts the schedule or kills
+/// the process.
+func saturatingAdd(_ lhs: Int, _ rhs: Int) -> Int {
+    let (result, overflow) = lhs.addingReportingOverflow(rhs)
+    guard overflow else { return result }
+    return rhs >= 0 ? .max : .min
+}
+
 /// FFmpeg folds statuses such as 410 into AVERROR_HTTP_OTHER_4XX. Its HTTP
 /// protocol reports the exact response synchronously to av_log on the demux
 /// thread, so associate that status with this input operation only.
 private final class DemuxHTTPStatus {
     private static let key = "KSPlayer.DemuxHTTPStatus"
     var code = 0
+    var hasHLSDiscontinuity = false
 
     static var current: DemuxHTTPStatus? { Thread.current.threadDictionary[key] as? DemuxHTTPStatus }
 
@@ -1683,7 +2666,7 @@ func safeSeconds(_ value: TimeInterval) -> TimeInterval {
     value.isFinite ? value : 0
 }
 
-func demuxSeekParameters(to seconds: Double, start: Double, clock: Double, byteSeek: (position: Int64, bitRate: Int64)?) -> (min: Int64, target: Int64, max: Int64) {
+func demuxSeekParameters(to seconds: Double, start: Double, clock: Double, byteSeek: (position: Int64, bitRate: Int64)?, allowPreroll: Bool = false) -> (min: Int64, target: Int64, max: Int64) {
     let absoluteTime = safeSeconds(seconds) + safeSeconds(start)
     let clock = safeSeconds(clock)
     let base: Int64
@@ -1698,7 +2681,9 @@ func demuxSeekParameters(to seconds: Double, start: Double, clock: Double, byteS
         base = clampToInt64(min(Double(Int64.max), max(Double(Int64.min), clock * scale)))
         target = clampToInt64(min(Double(Int64.max), max(Double(Int64.min), absoluteTime * scale)))
     }
-    let lower = target > base ? min(target, addClamped(base, 2)) : Int64.min
+    // A forward timestamp seek can need the same keyframe as the previous seek.
+    let boundsStartAtPlayhead = byteSeek != nil || !allowPreroll
+    let lower = boundsStartAtPlayhead && target > base ? min(target, addClamped(base, 2)) : Int64.min
     let upper = target < base ? max(target, addClamped(base, -2)) : Int64.max
     return (lower, target, upper)
 }

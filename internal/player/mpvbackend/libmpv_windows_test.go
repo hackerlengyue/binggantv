@@ -150,7 +150,13 @@ func TestLibMPVWindowsDrainsOnlyActivePlaylistErrors(t *testing.T) {
 	push(mpvEventEndFile{reason: mpvEndFileReasonError, err: -13, playlistEntryID: 104})
 	b.drainEvents()
 	b.pollStats()
+	if snap := b.Snapshot(); snap.State != "loading" || snap.Error != "" {
+		t.Fatalf("owned playlist sibling should keep loading: state=%q, error=%q", snap.State, snap.Error)
+	}
+	push(mpvEventEndFile{reason: mpvEndFileReasonError, err: -13, playlistEntryID: 103})
+	b.drainEvents()
+	b.pollStats()
 	if snap := b.Snapshot(); snap.State != "failed" || snap.Error == "" {
-		t.Fatalf("current playlist entry's error was lost: state=%q, error=%q", snap.State, snap.Error)
+		t.Fatalf("exhausted playlist should fail: state=%q, error=%q", snap.State, snap.Error)
 	}
 }

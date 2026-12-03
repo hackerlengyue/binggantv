@@ -27,11 +27,12 @@ func TestProxyConnectivityRejectsInvalidTargetBeforeDialing(t *testing.T) {
 		"[not-ipv6]:443",
 		// Brackets are reserved for IPv6 literals: a bracketed hostname or a
 		// bracketed IPv4 address must never be normalized into something valid.
+		// An IPv4-mapped IPv6 literal is a real IPv6 address and is accepted
+		// below (the SOCKS encoder unmaps it to ATYP 0x01).
 		"[EXAMPLE.COM]",
 		"[EXAMPLE.COM]:443",
 		"[127.0.0.1]",
 		"[127.0.0.1]:443",
-		"[::ffff:127.0.0.1]:443",
 		// strconv.Atoi accepts signed text, but a port that is written verbatim
 		// into an HTTP CONNECT request line must be plain ASCII digits.
 		"example.com:+443",
@@ -93,6 +94,9 @@ func TestProxyConnectivityRejectsInvalidTargetBeforeDialing(t *testing.T) {
 		"[2001:db8::1]",
 		"::1",
 		"2001:db8::1",
+		// IPv4-mapped IPv6 literals are valid IPv6 addresses.
+		"[::ffff:127.0.0.1]:443",
+		"[::ffff:192.0.2.4]",
 	}
 	for _, proxyType := range proxyTypes {
 		for _, target := range validTargets {

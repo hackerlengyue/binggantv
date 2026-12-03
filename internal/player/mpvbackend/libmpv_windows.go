@@ -104,7 +104,6 @@ func loadMPVDLL(candidates []string) (*mpvLib, error) {
 		if lib.waitEvent != nil {
 			_ = bindMPVDLLFunc(dll, &lib.observeProperty, "mpv_observe_property")
 			_ = bindMPVDLLFunc(dll, &lib.commandRet, "mpv_command_ret")
-			_ = bindMPVDLLFunc(dll, &lib.freeNodeContents, "mpv_free_node_contents")
 			_ = bindMPVDLLFunc(dll, &lib.errorString, "mpv_error_string")
 		}
 		// Keep the loader's reference for the process lifetime. Handles and
@@ -125,8 +124,10 @@ func bindRequiredMPVDLLFuncs(dll windows.Handle, lib *mpvLib) error {
 		{&lib.terminateDestroy, "mpv_terminate_destroy"},
 		{&lib.setOptionString, "mpv_set_option_string"},
 		{&lib.setPropertyString, "mpv_set_property_string"},
+		{&lib.getProperty, "mpv_get_property"},
 		{&lib.getPropertyString, "mpv_get_property_string"},
 		{&lib.free, "mpv_free"},
+		{&lib.freeNodeContents, "mpv_free_node_contents"},
 		{&lib.command, "mpv_command"},
 		{&lib.setWakeupCallback, "mpv_set_wakeup_callback"},
 		{&lib.renderSetUpdateCallback, "mpv_render_context_set_update_callback"},

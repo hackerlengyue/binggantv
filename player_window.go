@@ -55,19 +55,45 @@ var (
 	aspectLabels = []string{"自适应", "16:9", "铺满", "4:3"}
 	rateLabels   = []string{"0.5x", "0.75x", "1.0x", "1.25x", "1.5x", "2.0x"}
 	rateValues   = []float64{0.5, 0.75, 1.0, 1.25, 1.5, 2.0}
+
+	// playerEPGNow provides the wall clock for EPG calendar rendering, date
+	// normalization, and midnight refresh scheduling. Tests override it to pin
+	// deterministic timestamps.
+	playerEPGNow = time.Now
 )
+
+const playerDefaultRateIdx = 2 // 1.0x
 
 type playbackSeek struct {
 	target, duration, from time.Duration
 	appliedAt              time.Time
-	needsApply             bool
+	// deferredAt records when the seek first waited for the initial HLS
+	// liveness probe. The wait is bounded: a stream that never reports a
+	// duration and never finishes classification must not pin a seek forever.
+	deferredAt time.Time
+	needsApply bool
 }
 
-const playerSeekKeyframeGrace = time.Second
+const (
+	playerSeekKeyframeGrace = time.Second
+	playerSeekRejectTimeout = 3 * time.Second
+	// nativeHLSProbeSeekHoldTimeout bounds how long a seek may wait for the
+	// initial HLS VOD/live classification before it is discarded like any other
+	// seek on a zero-duration stream. The probe itself times out after 3 s; the
+	// margin covers scheduling and dispatch latency.
+	nativeHLSProbeSeekHoldTimeout = 6 * time.Second
+)
+
+func (s *playbackSeek) timedOut(now time.Time) bool {
+	return !s.needsApply && !s.appliedAt.IsZero() && now.Sub(s.appliedAt) >= playerSeekRejectTimeout
+}
 
 func (s *playbackSeek) reached(pos time.Duration, now time.Time) bool {
 	if s.needsApply {
 		return false
+	}
+	if s.timedOut(now) {
+		return true
 	}
 	if s.target < s.from {
 		return pos < s.from
@@ -76,6 +102,25 @@ func (s *playbackSeek) reached(pos time.Duration, now time.Time) bool {
 	// Give the decoder time to settle, then follow a playhead that moved forward.
 	return pos >= s.target || (pos > s.from && !s.appliedAt.IsZero() &&
 		now.Sub(s.appliedAt) >= playerSeekKeyframeGrace)
+}
+
+// probeHoldExpired reports whether a seek deferred for the initial HLS
+// liveness probe has waited past the bounded hold. An expired deferred seek
+// must be discarded without ever reaching the backend, even when a cached
+// duration would otherwise let the seek through.
+func (s *playbackSeek) probeHoldExpired(now time.Time) bool {
+	return s != nil && s.needsApply && !s.deferredAt.IsZero() &&
+		now.Sub(s.deferredAt) >= nativeHLSProbeSeekHoldTimeout
+}
+
+// playerSeekInFlightAt reports whether a seek is still awaiting the backend at
+// the given playhead: not yet applied, or applied but neither reached nor
+// timed out. Callers that must observe the real playhead (catch-up near-end
+// boundary detection) use this to defer while the UI still shows the
+// optimistic seek target.
+func (a *app) playerSeekInFlightAt(pos time.Duration, now time.Time) bool {
+	seek := a.player.pendingSeek
+	return seek != nil && !seek.reached(pos, now)
 }
 
 const playerControlsIdleTimeout = 3 * time.Second
@@ -127,6 +172,15 @@ type epgRowTimeLabels struct {
 	key   string
 }
 
+// dlnaCastSeekMeta is one cast request's staged timeline, keyed by its request
+// ID until the controller confirms that cast is active.
+type dlnaCastSeekMeta struct {
+	finite    bool
+	duration  time.Duration
+	sourceURL string
+	seekPos   float64
+}
+
 type playerExtraState struct {
 	playlistTrustedLocal       []bool
 	filterInputHandle          ui.Handle
@@ -158,6 +212,11 @@ type playerExtraState struct {
 	nativeHLSProbe        *nativeHLSProbe
 	nativeHLSCancel       context.CancelFunc
 	nativeHLS             nativeHLSState
+
+	// Ephemeral browser→player session cookies. They belong to one handoff and
+	// live only in memory: never in the channel, the playback history or a backup.
+	browserCookies   *browserPlaybackCookieJar
+	browserCookieKey string
 
 	// Native in-process backend telemetry helpers (appleplayer / libmpv).
 	nativeSpeedTracker          nativeSpeedTracker
@@ -345,10 +404,100 @@ type playerExtraState struct {
 
 	// The cached primary route shares the channel map. Only a replacement map
 	// or a changed subchannel payload requires rebuilding the route list.
-	routeFailoverHops  int
-	routesCachePayload string
-	routesCachePtr     uintptr
-	routesCache        []model.Channel
+	routeFailoverHops     int
+	routeZeroProgressHops int
+	routesCachePayload    string
+	routesCachePtr        uintptr
+	routesCache           []model.Channel
+
+	// Tracks whether the current explicit audio track selection originated on
+	// an in-process native surface so native-to-relay restarts revalidate the
+	// ordinal against FFmpeg's input instead of silently muting 1-track streams.
+	audioTrackFromNative bool
+
+	// Decoder/engine settings snapshot for the current load so changing decoder
+	// preferences clears nativeFallbackToRelay on reload.
+	lastDecoderSettings    playerDecoderSettingsKey
+	decoderSettingsTracked bool
+
+	// Per-store-epoch cache for savedFusionAudioOffsetMs so repeated UI rebuilds
+	// and route syncs do not query SQLite synchronously on the UI thread.
+	fusionOffsetCacheStore *store.Store
+	fusionOffsetCacheEpoch uint64
+	fusionOffsetCache      map[string]fusionOffsetCacheEntry
+
+	// Active DLNA cast timeline metadata captured from the cast source so
+	// switching the local player to another channel never corrupts the DLNA seek
+	// slider with the local player's duration. The metadata belongs to the cast
+	// the controller actually activated, independently of the latest
+	// dlnaCastReqID: a newer request that is still preparing (or was canceled)
+	// must not hide it.
+	dlnaCastFinite    bool
+	dlnaCastDuration  time.Duration
+	dlnaCastSession   uint64
+	dlnaCastCtrlID    uint64
+	dlnaCastSourceURL string
+
+	// Replacement cast timelines, staged per request ID until the controller
+	// confirms that cast is active. Keeping every staged request (instead of a
+	// single overwritten slot) means a newer request that is started and then
+	// canceled can never discard the timeline of a cast the controller already
+	// activated.
+	dlnaCastPending map[uint64]dlnaCastSeekMeta
+
+	// First playhead sample of the current load, used to distinguish a route
+	// that genuinely advances from one that merely keeps reporting the same
+	// non-zero position. Failover budgets are only refilled after a later
+	// sample on that same load moves past this baseline.
+	progressBaseline      time.Duration
+	progressBaselineReqID uint64
+	progressBaselineSet   bool
+
+	// Ephemeral browser handoff jar binding: the identity of the channel (and
+	// the open) the jar was claimed for. A jar that was already claimed never
+	// follows a later open, even one sharing the exact same stream URL.
+	browserCookieIdentity string
+	browserCookieSeen     *browserPlaybackCookieJar
+	// browserCookieRegJar/browserCookieRegIdentity record the channel identity
+	// a fresh jar was registered for. A distinct channel that happens to share
+	// the stream URL (and fusion audio URL) must not claim it on its first open.
+	browserCookieRegJar      *browserPlaybackCookieJar
+	browserCookieRegIdentity string
+
+	// browserHandoffFallback, when set, owns the built-in fallback of one
+	// offloaded browser handoff: the router calls it with the launch outcome
+	// and its own validation values instead of opening the fallback itself.
+	browserHandoffFallback browserHandoffRouterFallback
+
+	// browserHandoffMuteWaits lists the pending browser handoff mute tokens
+	// that wait for a player load's startup or terminal failure; the mutex
+	// guards it because a launch callback may resolve a token off the thread
+	// that registered it. browserHandoffLoadStarted is the last load that
+	// confirmed startup, so a token registered after a synchronous attach still
+	// resolves as a success.
+	browserHandoffMuteMu      sync.Mutex
+	browserHandoffMuteWaits   []browserHandoffMuteWait
+	browserHandoffLoadStarted uint64
+
+	// Tracks a pending libmpv EOF replay so an unloaded EOF file falls back to
+	// reopening cleanly instead of remaining stuck at EOF.
+	libmpvReplayPendingReqID uint64
+	libmpvReplayAt           time.Time
+}
+
+type playerDecoderSettingsKey struct {
+	defaultPlayer         string
+	enhancedSystemPlayer  bool
+	hardwareDecode        bool
+	autoDeinterlace       bool
+	deinterlaceDoubleRate bool
+	forceAVSync           bool
+	secondOpen            bool
+}
+
+type fusionOffsetCacheEntry struct {
+	offset int
+	found  bool
 }
 
 var (
@@ -1140,8 +1289,12 @@ func playerExternalOpenNotice(lang string, kind player.ExternalPlayerKind, title
 	return fmt.Sprintf(format, kind, title)
 }
 
-func (a *app) openChannelInPlayerFromConfig(cfgID string, ch model.Channel, playlist []model.Channel, idx int) {
-	a.openChannelInPlayerWithPlaylistConfigIDs(cfgID, ch, playlist, nil, idx)
+func (a *app) openChannelInPlayerFromConfig(cfgID string, ch model.Channel, playlist []model.Channel, idx int) bool {
+	// The browser handoff registers its jar and opens its channel in the same
+	// UI turn; binding the jar to this open lets the claim reject a distinct
+	// channel that shares the stream URL.
+	a.bindPendingBrowserHandoffCookies(ch)
+	return a.openChannelInPlayerWithPlaylistConfigIDs(cfgID, ch, playlist, nil, idx)
 }
 
 func clampFusionAudioOffsetMs(ms int) int {
@@ -1197,7 +1350,7 @@ func (a *app) fusionCastAudioOffsetMsForConfig(cfgID string, ch model.Channel) i
 
 func (a *app) savedFusionAudioOffsetMs(key, legacy string, fallback int) int {
 	fallback = clampFusionAudioOffsetMs(fallback)
-	if a.store == nil {
+	if a.store == nil || a.storeRestorePending.Load() {
 		return fallback
 	}
 	finish, err := a.beginUIStoreBarrier("")
@@ -1205,23 +1358,70 @@ func (a *app) savedFusionAudioOffsetMs(key, legacy string, fallback int) int {
 		return fallback
 	}
 	defer finish()
+	if a.storeRestorePending.Load() {
+		return fallback
+	}
+	useCache := a.hasDispatcher()
+	var ex *playerExtraState
+	epoch := a.storeEpoch.Load()
+	if useCache {
+		ex = a.playerExtra()
+		if ex.fusionOffsetCacheStore != a.store || ex.fusionOffsetCacheEpoch != epoch {
+			ex.fusionOffsetCacheStore = a.store
+			ex.fusionOffsetCacheEpoch = epoch
+			ex.fusionOffsetCache = nil
+		}
+	}
 	for i, lookup := range [2]string{key, legacy} {
 		if lookup == "" || (i == 1 && lookup == key) {
 			continue
 		}
-		if cal, ok, err := a.store.GetFusionCalibration(lookup); err == nil && ok {
-			return clampFusionAudioOffsetMs(cal.AudioDelayMs)
+		if useCache && ex.fusionOffsetCache != nil {
+			if entry, cached := ex.fusionOffsetCache[lookup]; cached {
+				if entry.found {
+					return entry.offset
+				}
+				continue
+			}
+		}
+		cal, ok, err := a.store.GetFusionCalibration(lookup)
+		if err != nil {
+			continue
+		}
+		offset := 0
+		if ok {
+			offset = clampFusionAudioOffsetMs(cal.AudioDelayMs)
+		}
+		if useCache {
+			if ex.fusionOffsetCache == nil {
+				ex.fusionOffsetCache = make(map[string]fusionOffsetCacheEntry)
+			}
+			ex.fusionOffsetCache[lookup] = fusionOffsetCacheEntry{offset: offset, found: ok}
+		}
+		if ok {
+			return offset
 		}
 	}
 	return fallback
 }
 
-func (a *app) openChannelInPlayerWithPlaylistConfigIDs(cfgID string, ch model.Channel, playlist []model.Channel, playlistCfgIDs []string, idx int) {
-	a.openChannelInPlayerWithAutoplay(cfgID, ch, playlist, playlistCfgIDs, idx, true)
+// invalidateFusionOffsetCache drops the per-store-epoch calibration cache so
+// the next savedFusionAudioOffsetMs read observes calibration rows written
+// outside that read/write path, such as the renamed-channel migration the
+// channel editor performs. Producing a new channel identity (open or switch)
+// invalidates the cache, so a renamed channel can never stay pinned to the
+// fallback offset cached under its pre-migration key.
+func (a *app) invalidateFusionOffsetCache() {
+	ex := a.playerExtra()
+	ex.fusionOffsetCache = nil
 }
 
-func (a *app) openChannelInPlayerWithAutoplay(cfgID string, ch model.Channel, playlist []model.Channel, playlistCfgIDs []string, idx int, autoplay bool) {
-	a.openPlayerChannel(cfgID, ch, playlist, playlistCfgIDs, idx, autoplay, nil)
+func (a *app) openChannelInPlayerWithPlaylistConfigIDs(cfgID string, ch model.Channel, playlist []model.Channel, playlistCfgIDs []string, idx int) bool {
+	return a.openChannelInPlayerWithAutoplay(cfgID, ch, playlist, playlistCfgIDs, idx, true)
+}
+
+func (a *app) openChannelInPlayerWithAutoplay(cfgID string, ch model.Channel, playlist []model.Channel, playlistCfgIDs []string, idx int, autoplay bool) bool {
+	return a.openPlayerChannel(cfgID, ch, playlist, playlistCfgIDs, idx, autoplay, nil)
 }
 
 func (a *app) openTrustedLocalVideo(ch model.Channel, playlist []model.Channel, idx int) {
@@ -1233,13 +1433,18 @@ func (a *app) openTrustedLocalVideo(ch model.Channel, playlist []model.Channel, 
 	a.openPlayerChannelWithProvenance("", ch, playlist, nil, idx, true, nil, true, trusted)
 }
 
-func (a *app) openPlayerChannel(cfgID string, ch model.Channel, playlist []model.Channel, playlistCfgIDs []string, idx int, autoplay bool, received *dlna.ReceivedMedia) {
-	a.openPlayerChannelWithProvenance(cfgID, ch, playlist, playlistCfgIDs, idx, autoplay, received, false, nil)
+func (a *app) openPlayerChannel(cfgID string, ch model.Channel, playlist []model.Channel, playlistCfgIDs []string, idx int, autoplay bool, received *dlna.ReceivedMedia) bool {
+	return a.openPlayerChannelWithProvenance(cfgID, ch, playlist, playlistCfgIDs, idx, autoplay, received, false, nil)
 }
 
-func (a *app) openPlayerChannelWithProvenance(cfgID string, ch model.Channel, playlist []model.Channel, playlistCfgIDs []string, idx int, autoplay bool, received *dlna.ReceivedMedia, trustedLocal bool, playlistTrustedLocal []bool) {
+// openPlayerChannelWithProvenance routes ch and reports whether it accepted the
+// Play: true when an external launch was attempted or the built-in player took
+// the channel, false when routing rejected it before either player opened. A
+// browser handoff uses the result to resolve a mute token it could otherwise
+// strand on a synchronous rejection.
+func (a *app) openPlayerChannelWithProvenance(cfgID string, ch model.Channel, playlist []model.Channel, playlistCfgIDs []string, idx int, autoplay bool, received *dlna.ReceivedMedia, trustedLocal bool, playlistTrustedLocal []bool) bool {
 	if ch == nil {
-		return
+		return false
 	}
 	a.noteLaunchIntent()
 	ex := a.playerExtra()
@@ -1256,13 +1461,13 @@ func (a *app) openPlayerChannelWithProvenance(cfgID string, ch model.Channel, pl
 		target, isLocal := classifyExternalTarget(rawTarget)
 		if target == "" {
 			a.setNotice(i18n.T(a.settings.language, "当前频道缺少直连播放地址，请使用内置播放器播放"), true)
-			return
+			return false
 		}
 		var proxyBlockErr, headerErr error
 		if isLocal {
 			if !a.allowsLocalFileOrigin(cfgID, cfg, ch, rawTarget, false, stalkerCmdForExternal, localFileLaunchDefaultExternal, trustedLocal) {
 				a.setNotice(i18n.T(a.settings.language, "远程直播源不允许访问本地文件路径"), true)
-				return
+				return false
 			}
 		} else {
 			proxyBlockErr = a.canLaunchExternalWithProxy(cfg, ch)
@@ -1275,7 +1480,7 @@ func (a *app) openPlayerChannelWithProvenance(cfgID string, ch model.Channel, pl
 			// Fail closed on invalid proxy without launching external player; when a valid proxy is configured,
 			// fall through to built-in player which enforces the channel's proxy policy.
 			if _, pErr := a.resolveProxyURLForChannel(cfg, ch); pErr != nil {
-				return
+				return false
 			}
 		} else if headerErr != nil {
 			a.setNotice(headerErr.Error(), true)
@@ -1287,6 +1492,11 @@ func (a *app) openPlayerChannelWithProvenance(cfgID string, ch model.Channel, pl
 			// clicked before this one.
 			spawnReqID := a.player.loadReqID
 			launch := a.externalHandoffLauncher()
+			// A browser handoff installs one fallback owner for exactly this
+			// routing call; it is captured synchronously, like the launcher, and
+			// replaces the generic fallback below so every guard is validated in
+			// one place.
+			fallback := a.externalHandoffFallback()
 			chSnap := ch.Clone()
 			okPrefix := i18n.T(a.settings.language, "已在 IINA 中打开「")
 			okNotice := okPrefix + chSnap.Name() + playerClosingQuote(okPrefix)
@@ -1303,6 +1513,13 @@ func (a *app) openPlayerChannelWithProvenance(cfgID string, ch model.Channel, pl
 			go func() {
 				err := launch(player.ExternalIINA, target)
 				a.dispatchTo(winScopePlayer|winScopeMain, func() {
+					if fallback != nil && err != nil {
+						// The handoff owns its fallback: it validates the browser
+						// ticket, intent, this routing sequence, the load and the
+						// store epoch before it claims cookies or opens playback.
+						fallback(err, seq, spawnReqID, epoch)
+						return
+					}
 					if a.storeEpoch.Load() != epoch || a.player.loadReqID != spawnReqID || a.playerExtra().externalHandoffSeq != seq {
 						return
 					}
@@ -1318,7 +1535,7 @@ func (a *app) openPlayerChannelWithProvenance(cfgID string, ch model.Channel, pl
 					a.openPlayerChannelBuiltin(cfgID, chSnap, playlistSnap, playlistCfgIDsSnap, idx, autoplay, receivedSnap, trustedLocal, playerStartPoint{}, playlistTrustedSnap...)
 				})
 			}()
-			return
+			return true
 		} else {
 			if err := a.launchExternalPlayer(player.ExternalIINA, target); err == nil {
 				if a.player.sessionActive && a.isCurrentDLNAReceivedMedia() {
@@ -1327,7 +1544,7 @@ func (a *app) openPlayerChannelWithProvenance(cfgID string, ch model.Channel, pl
 				a.recordRecentlyPlayed(cfgID, ch)
 				okPrefix := i18n.T(a.settings.language, "已在 IINA 中打开「")
 				a.setNotice(okPrefix+ch.Name()+playerClosingQuote(okPrefix), false)
-				return
+				return true
 			} else {
 				a.setNotice(i18n.T(a.settings.language, "唤起 IINA 失败，已回退内置播放器：")+err.Error(), true)
 			}
@@ -1335,6 +1552,14 @@ func (a *app) openPlayerChannelWithProvenance(cfgID string, ch model.Channel, pl
 	}
 
 	a.openPlayerChannelBuiltin(cfgID, ch, playlist, playlistCfgIDs, idx, autoplay, received, trustedLocal, playerStartPoint{}, playlistTrustedLocal...)
+	return true
+}
+
+// externalHandoffFallback returns the browser handoff that owns this routing
+// call's offloaded fallback, if any. It is read synchronously on the UI thread
+// while the launch is spawned, exactly like externalHandoffLauncher.
+func (a *app) externalHandoffFallback() browserHandoffRouterFallback {
+	return a.playerExtra().browserHandoffFallback
 }
 
 type playerStartPoint struct {
@@ -1365,6 +1590,7 @@ func (a *app) openPlayerChannelBuiltin(cfgID string, ch model.Channel, playlist 
 
 	a.player.configID = cfgID
 	a.player.channel = ch.Clone()
+	a.claimBrowserHandoffCookiesForOpen(ch)
 	a.player.playlist = playlist
 	a.player.playlistConfigIDs = playlistCfgIDs
 	a.playerExtra().playlistTrustedLocal = playlistTrustedLocal
@@ -1395,8 +1621,10 @@ func (a *app) openPlayerChannelBuiltin(cfgID string, ch model.Channel, playlist 
 	a.player.epgSelectedDay = ""
 	a.resetPlayerEPGDateSelection()
 	a.resetPlayerRouteControls()
+	a.player.rateIdx = playerDefaultRateIdx
 	a.restorePersistedChannelAudioTrack()
 	a.playerExtra().seekDragging = false
+	a.invalidateFusionOffsetCache()
 	a.syncActiveRouteFusionOffset()
 	a.resetPlaybackFallbackState()
 	a.player.connectLatencyMs = 0
@@ -1448,6 +1676,9 @@ func (a *app) openPlayerChannelBuiltin(cfgID string, ch model.Channel, playlist 
 }
 
 func (a *app) recordPlayerChannelVisit(cfgID string, ch model.Channel) {
+	if a.storeRestorePending.Load() {
+		return
+	}
 	if strings.TrimSpace(ch.URL()) != "" || strings.TrimSpace(ch[model.KeyStalkerCmd]) != "" ||
 		strings.TrimSpace(ch[model.KeyFusionVideo]) != "" {
 		a.recordRecentlyPlayed(cfgID, ch)
@@ -1484,11 +1715,13 @@ func (a *app) invalidatePendingEPG() {
 func (a *app) clearLivePlayerEPG() {
 	a.invalidatePendingEPG()
 	a.player.epgResult = nil
+	a.player.epgSelectedDay = ""
 	ex := a.playerExtra()
 	ex.liveEPGResult = nil
 	ex.epgLiveDay = ""
 	ex.lastLiveEPGRequest = time.Time{}
 	ex.epgFetchedDay = ""
+	ex.epgSelectedDate = time.Time{}
 	ex.epgCacheResult = nil
 	ex.epgDays = nil
 	ex.epgEffStops = nil
@@ -1623,6 +1856,7 @@ func (a *app) cancelDLNACommands() {
 // closePlayerSession tears down active media player, relay, probe, EPG, subtitle, and DLNA scan handles.
 func (a *app) closePlayerSession() {
 	a.setReceivedTransportState("STOPPED")
+	a.clearBrowserHandoffCookies()
 	a.player.sessionActive = false
 	a.syncDesktopPlaybackState()
 	a.player.trustedLocalFile = false
@@ -1638,6 +1872,7 @@ func (a *app) closePlayerSession() {
 	a.player.dlnaMediaGen = 0
 	a.player.drawerOpen = false
 	a.player.drawerTab = 0
+	a.player.rateIdx = playerDefaultRateIdx
 	a.player.channelFilter = ""
 	a.player.epgDiagOpen = false
 	a.player.dlnaScanErr = ""
@@ -1708,6 +1943,9 @@ func (a *app) stopPlayerPlaybackHandles(closeVideo bool) {
 	a.cancelDesktopPlaybackResume()
 	ex := a.playerExtra()
 	ex.playbackRecoveryDeferred = false
+	// A handoff still waiting on this load is abandoned when the load is
+	// replaced or stopped: it will never confirm startup or fail terminally.
+	a.resolveBrowserHandoffMuteForLoad(a.player.loadReqID, true)
 	a.player.loadReqID++
 	a.player.pendingSeek = nil
 	a.player.knownDuration = 0
@@ -2300,6 +2538,9 @@ func writePlaybackProgress(st *store.Store, progress model.PlaybackProgress) {
 }
 
 func (a *app) persistPlaybackProgress(progress model.PlaybackProgress) {
+	if a.storeRestorePending.Load() {
+		return
+	}
 	st := a.store
 	epoch := a.storeEpoch.Load()
 	if !a.hasDispatcher() {
@@ -2308,7 +2549,7 @@ func (a *app) persistPlaybackProgress(progress model.PlaybackProgress) {
 			return
 		}
 		defer finish()
-		if a.storeEpoch.Load() == epoch {
+		if !a.storeRestorePending.Load() && a.storeEpoch.Load() == epoch {
 			writePlaybackProgress(st, progress)
 		}
 		return
@@ -2347,7 +2588,7 @@ func (a *app) drainPlaybackProgress(st *store.Store, writer *playbackProgressWri
 		func() {
 			a.storeRestoreMu.RLock()
 			defer a.storeRestoreMu.RUnlock()
-			if a.storeEpoch.Load() == entry.epoch {
+			if !a.storeRestorePending.Load() && a.storeEpoch.Load() == entry.epoch {
 				writePlaybackProgress(st, entry.progress)
 			}
 		}()
@@ -2365,7 +2606,7 @@ func (a *app) saveActivePlaybackProgress() {
 }
 
 func (a *app) captureActivePlaybackProgress(periodic bool) {
-	if a.player.isDLNAReceived || a.player.skipPlaybackProgress || a.nativeHLSHidesDuration() {
+	if a.storeRestorePending.Load() || a.player.isDLNAReceived || a.player.skipPlaybackProgress || a.nativeHLSHidesDuration() {
 		return
 	}
 	attached := a.activePlayerAttached()
@@ -2504,6 +2745,7 @@ func (a *app) loadPlayerPlaybackRoutes(restarting, alreadyDetached bool, initial
 			}
 			a.player.activeRoute = next
 			a.playerExtra().routeFailoverHops++
+			a.playerExtra().routeZeroProgressHops++
 			// Every candidate starts with clean audio controls. A wrap back to
 			// the primary live route then re-applies its saved track; an
 			// alternate route must never inherit an ordinal restored for a
@@ -2527,6 +2769,9 @@ func (a *app) loadPlayerPlaybackRoutes(restarting, alreadyDetached bool, initial
 		if !ok || a.playerSleepProtected() {
 			if switchedRoute {
 				a.syncActiveRouteFusionOffset()
+			}
+			if a.tryAutoPlayNextChannel() {
+				return
 			}
 			a.enterTerminalPlaybackFailure(failure)
 			return
@@ -2605,12 +2850,22 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 		a.player.subStatus = subStatus
 	}
 	reqID := a.player.loadReqID
+	ex := a.playerExtra()
+	decKey := a.currentPlayerDecoderSettingsKey()
 	if !restarting {
 		// A user-driven load (channel switch, route pick, DLNA receive) retries
 		// the in-process engine; only the automatic restart chain that follows a
 		// native failure stays pinned to the relay.
 		a.player.nativeFallbackToRelay = false
+		a.player.rateIdx = playerDefaultRateIdx
+	} else if ex.decoderSettingsTracked && ex.lastDecoderSettings != decKey {
+		// Decoder or engine preferences changed (e.g. hardware decode, deinterlace,
+		// A/V sync, or default player): reset fallback latches so the native engine
+		// gets a fresh attempt instead of staying pinned to the relay.
+		a.resetPlayerEngineFallback()
 	}
+	ex.lastDecoderSettings = decKey
+	ex.decoderSettingsTracked = true
 	a.player.loadStartedAt = time.Now()
 	a.player.loading = true
 	a.player.loadErr = ""
@@ -2672,6 +2927,7 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 			refuseLocalOrigin()
 			return ""
 		}
+		playTarget = normalizeWindowsLongLocalPath(playTarget, runtime.GOOS)
 	}
 
 	splitFusion := a.player.lookback == nil && isSplitFusionChannel(activeCh)
@@ -2700,6 +2956,7 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 			if !builtInLocalPlaybackTargetAllowed(target, runtime.GOOS) {
 				return "", false, false
 			}
+			target = normalizeWindowsLongLocalPath(target, runtime.GOOS)
 			return target, true, true
 		}
 		if fv := strings.TrimSpace(activeCh[model.KeyFusionVideo]); fv != "" {
@@ -2746,6 +3003,10 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 		if err != nil {
 			return trHint("代理配置无效：") + err.Error()
 		}
+		// A browser handoff's session cookies ride with the client's transport,
+		// matched per request URL, so the relay's own cookie jar cannot drop or
+		// widen them and no Cookie header ever enters the channel.
+		client = a.browserHandoffCookieTransportForClient(client, activeCh)
 	}
 	if switchedRoute {
 		a.syncActiveRouteFusionOffset()
@@ -2797,6 +3058,9 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 	}
 
 	ua, ref, hdrs := a.resolveChannelHeaders(cfg, activeCh)
+	if stalkerCmd == "" {
+		ref, hdrs = a.scopePlaybackHeadersForTarget(cfg, activeCh, playTarget, ref, hdrs)
+	}
 	engine := a.playerEngineDecision()
 	forceTransmux, transcodeVideo, secondOpen := engine.ForceTransmux, engine.TranscodeVideo, engine.SecondOpen
 	effectiveAudioDelay := a.player.audioOffsetM
@@ -2809,6 +3073,18 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 	// both native playback (skipping live-HLS probing) and FFmpeg relay keep seeking.
 	isVOD := a.player.lookback == nil && activeCh != nil && activeCh.IsMediaVOD()
 	isFinite := initial.finite || isFile || isVOD || a.player.lookback.IsFinite(time.Now())
+	if !isFinite && restarting && restartDur > 0 {
+		// A same-media restart carries the finite classification the backend
+		// already established (an unmarked network VOD whose engine reported a
+		// real duration). Without it, the restart plans a rolling live source
+		// and resets the user's playback rate to 1x. Opening a different item
+		// never takes this path, and confirmed live media has no duration to
+		// carry.
+		isFinite = true
+	}
+	if !isFinite {
+		a.player.rateIdx = playerDefaultRateIdx
+	}
 	hwDecode := a.settings.hardwareDecode
 	rtspTCP := a.settings.rtspOverTCP
 	disableSysProxy := a.disableSystemProxyForChannel(cfg, activeCh)
@@ -2852,6 +3128,13 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 			OptimizeMulticast:      a.settings.optimizeMulticast,
 			Timeout:                time.Duration(timeoutSec) * time.Second,
 			HTTPClient:             client,
+		}
+		// A browser handoff's client already carries the channel's proxy policy.
+		// The relay rebuilds a cookie-less client whenever ProxyURL is set, which
+		// would silently drop the session cookies (and their URL scoping) exactly
+		// on proxied sources, so let it keep this client instead.
+		if client != nil && strings.TrimSpace(opts.ProxyURL) != "" && a.browserHandoffCookieJarFor(activeCh) != nil {
+			opts.ProxyURL = ""
 		}
 		if fusionAudioURL != "" {
 			opts.AudioTrackIndex = 0
@@ -3114,7 +3397,7 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 				defer a.endStoreWrite()
 				a.storeRestoreMu.RLock()
 				defer a.storeRestoreMu.RUnlock()
-				if a.storeEpoch.Load() != progressEpoch || ctx.Err() != nil {
+				if a.storeRestorePending.Load() || a.storeEpoch.Load() != progressEpoch || ctx.Err() != nil {
 					return
 				}
 				if saved, ok := readPlaybackProgress(st, lookupProgressID, lookback); ok {
@@ -3167,7 +3450,7 @@ func (a *app) tryApplySavedPlaybackProgress(id string, epoch uint64) {
 		return
 	}
 	defer finish()
-	if a.storeEpoch.Load() != epoch {
+	if a.storeRestorePending.Load() || a.storeEpoch.Load() != epoch {
 		return
 	}
 	if saved, ok := readPlaybackProgress(a.store, id, a.player.lookback); ok && saved.PositionSec > 2 {
@@ -3318,16 +3601,208 @@ func streamOptionsRequireRelay(opts player.StreamOptions) bool {
 		(opts.OptimizeMulticast && (strings.HasPrefix(url, "udp://") || strings.HasPrefix(url, "rtp://")))
 }
 
+func (a *app) currentPlayerDecoderSettingsKey() playerDecoderSettingsKey {
+	return playerDecoderSettingsKey{
+		defaultPlayer:         a.settings.defaultPlayer,
+		enhancedSystemPlayer:  a.settings.enhancedSystemPlayer,
+		hardwareDecode:        a.settings.hardwareDecode,
+		autoDeinterlace:       a.settings.autoDeinterlace,
+		deinterlaceDoubleRate: a.settings.deinterlaceDoubleRate,
+		forceAVSync:           a.settings.forceAVSync,
+		secondOpen:            a.settings.secondOpen,
+	}
+}
+
+// normalizeWindowsLongLocalPath adds the Windows extended-length prefix (`\\?\`)
+// to absolute drive-letter local paths of 248+ characters so Win32 APIs and
+// media decoders do not fail with MAX_PATH limits. URLs, non-Windows paths,
+// relative paths, UNC/device paths, and already-prefixed paths are untouched.
+func normalizeWindowsLongLocalPath(localPath, goos string) string {
+	if goos != "windows" || localPath == "" {
+		return localPath
+	}
+	if isBuiltInNetworkStreamURL(localPath) || strings.HasPrefix(strings.ToLower(localPath), "file://") {
+		return localPath
+	}
+	if strings.HasPrefix(localPath, `\\?\`) || strings.HasPrefix(localPath, `\\.\`) || strings.HasPrefix(localPath, `\\`) {
+		return localPath
+	}
+	if !isWindowsDrivePath(localPath) || len(localPath) < 3 || (localPath[2] != '\\' && localPath[2] != '/') {
+		return localPath
+	}
+	norm := strings.ReplaceAll(localPath, "/", `\`)
+	// Verbatim `\\?\` paths bypass Win32 dot-segment normalization, so refuse
+	// to add the prefix when parent traversal segments are present.
+	if slices.Contains(strings.Split(norm, `\`), "..") {
+		return localPath
+	}
+	if len(norm) < 248 {
+		return localPath
+	}
+	return `\\?\` + norm
+}
+
+// xtreamPortalOriginForChannel returns the canonical origin of the Xtream
+// portal associated with cfg/ch, or "" when the channel is not from an Xtream
+// source.
+func (a *app) xtreamPortalOriginForChannel(cfg *model.Config, ch model.Channel) string {
+	if ch != nil {
+		if srv := strings.TrimSpace(ch[model.KeyXtreamServer]); srv != "" {
+			return source.CanonicalOrigin(srv)
+		}
+	}
+	if cfg != nil && cfg.Type == model.ConfigTypeXtream {
+		if srv := strings.TrimSpace(cfg.RemoteURL); srv != "" {
+			return source.CanonicalOrigin(srv)
+		}
+	}
+	if cfg != nil && cfg.Type == model.ConfigTypeMerge && ch != nil {
+		if mergeSrcID := strings.TrimSpace(ch[model.KeyMergeSourceID]); mergeSrcID != "" {
+			if src := a.findConfigByID(mergeSrcID); src != nil && src.Type == model.ConfigTypeXtream {
+				if srv := strings.TrimSpace(src.RemoteURL); srv != "" {
+					return source.CanonicalOrigin(srv)
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// scopePlaybackHeadersForTarget prevents portal-scoped credentials (such as
+// Authorization and Cookie from an Xtream portal config) from being forwarded
+// to a third-party direct_source / playback origin.
+func (a *app) scopePlaybackHeadersForTarget(cfg *model.Config, ch model.Channel, targetURL, ref string, hdrs map[string]string) (string, map[string]string) {
+	portalOrigin := a.xtreamPortalOriginForChannel(cfg, ch)
+	if portalOrigin == "" {
+		return ref, hdrs
+	}
+	targetOrigin := source.CanonicalOrigin(targetURL)
+	if targetOrigin == "" || targetOrigin == portalOrigin {
+		return ref, hdrs
+	}
+	return "", source.StripCredentialHeaders(hdrs)
+}
+
+// dlnaCastTargetHeaders scopes the headers a DLNA cast may send to targetURL.
+// A live cast resolves the channel URL, but a catch-up cast plays
+// lookback.CatchupURL instead: that archive can live on a different origin from
+// the portal, so the same Xtream credential scoping must run against the
+// archive URL rather than being skipped merely because a lookback is active.
+func (a *app) dlnaCastTargetHeaders(cfg *model.Config, ch model.Channel, targetURL, ref string, hdrs map[string]string) (string, map[string]string) {
+	return a.scopePlaybackHeadersForTarget(cfg, ch, targetURL, ref, hdrs)
+}
+
+// dlnaCastStalkerRoute carries the Stalker resolution parameters a cast worker
+// needs after the UI thread has scoped the headers.
+type dlnaCastStalkerRoute struct {
+	cmd, portal, mac, endpoint, token string
+	needResolve                       bool
+}
+
+// dlnaCastHeaderScoping resolves the URL, referer and headers one cast target
+// may send, plus the Stalker parameters its worker must resolve. A live cast
+// may rewrite the URL through the Stalker probe resolution and scope portal
+// credentials to the resolved origin; a catch-up cast plays
+// lookback.CatchupURL instead, which can live on another origin, so its
+// headers are scoped against that archive URL too. Local files keep theirs.
+func (a *app) dlnaCastHeaderScoping(cfg *model.Config, ch model.Channel, rawURL, ref string, hdrs map[string]string, isLocal bool) (string, string, map[string]string, dlnaCastStalkerRoute) {
+	var stalker dlnaCastStalkerRoute
+	castHdrs := hdrs
+	castRef := ref
+	if a.player.lookback == nil && !isLocal {
+		stalker.cmd, stalker.portal, stalker.mac, stalker.endpoint, stalker.token = a.stalkerParamsForChannel(cfg, ch)
+		if stalker.endpoint != "" && source.CanonicalOrigin(stalker.endpoint) != source.CanonicalOrigin(stalker.portal) {
+			stalker.endpoint = ""
+			stalker.token = ""
+		}
+		if stalker.cmd != "" {
+			if resolved := strings.TrimSpace(a.player.activeProbeURL); a.activePlayerAttached() && resolved != "" && resolved != strings.TrimSpace(rawURL) {
+				rawURL = resolved
+				portalOrigin := source.CanonicalOrigin(stalker.portal)
+				if portalOrigin == "" || source.CanonicalOrigin(rawURL) != portalOrigin {
+					castHdrs = source.StripCredentialHeaders(hdrs)
+					castRef = ""
+				}
+			} else if stalker.portal != "" && stalker.mac != "" {
+				stalker.needResolve = true
+			}
+		} else {
+			castRef, castHdrs = a.scopePlaybackHeadersForTarget(cfg, ch, rawURL, castRef, castHdrs)
+		}
+	} else if !isLocal {
+		// A catch-up cast plays lookback.CatchupURL, which frequently lives on a
+		// different origin than the channel portal. Scope the portal's
+		// Authorization/Cookie/Referer against the archive URL exactly as a live
+		// cast does, instead of leaking them to the third-party origin.
+		castRef, castHdrs = a.dlnaCastTargetHeaders(cfg, ch, rawURL, castRef, castHdrs)
+	}
+	return rawURL, castRef, castHdrs, stalker
+}
+
+// ownsLocalRelayURL reports whether rawURL is the exact LocalURL of an active
+// relay session owned by this app (never guessing from /proxy/ or /hls/ paths).
+func (a *app) ownsLocalRelayURL(rawURL string) bool {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return false
+	}
+	if a.player.relaySess != nil && a.player.relaySess.LocalURL != "" && trimmed == a.player.relaySess.LocalURL {
+		return true
+	}
+	if a.player.fusionAudioRelaySess != nil && a.player.fusionAudioRelaySess.LocalURL != "" && trimmed == a.player.fusionAudioRelaySess.LocalURL {
+		return true
+	}
+	return false
+}
+
+// nativeProxyPolicyNeedsRelay reports whether opening playTarget on backendKind
+// with plannedEngine requires routing through Go's zero-FFmpeg loopback proxy:
+//
+//   - Any condition already required by player.NeedsNativeProxyRelay (custom
+//     ProxyURL, DisableSystemProxy, URL userinfo, credentialed headers,
+//     malformed HTTP(S) URLs).
+//   - Windows: every HTTP(S) target not already owned by an active app relay
+//     session, rather than exempting arbitrary loopback URLs merely shaped like
+//     /proxy/ or /hls/.
+//   - macOS KSPlayer: when KSPlayer can run (any engine other than forced
+//     AVPlayer), FFmpeg's HLS demuxer drops tls_verify=1 on child playlist /
+//     segment HTTPS fetches and KSPlayer's setHttpProxy() only mirrors the
+//     macOS HTTP proxy / inherited http_proxy env instead of Go's netx proxy
+//     policy (HTTPS/SOCKS/PAC/NO_PROXY). Routing HTTPS streams and any HTTP(S)
+//     stream affected by system/env proxy policy through StartNativeProxySession
+//     enforces strict TLS verification and Go proxy policy on every child request.
+func nativeProxyPolicyNeedsRelay(goos, backendKind, plannedEngine, playTarget, proxyURL string, disableSysProxy bool, hdrs map[string]string, ownedRelay, hasProxyPolicy bool) bool {
+	if player.NeedsNativeProxyRelay(playTarget, proxyURL, disableSysProxy, hdrs) {
+		return true
+	}
+	trimmed := strings.TrimSpace(playTarget)
+	if !isHTTPOrHTTPSURL(trimmed) {
+		return false
+	}
+	if goos == "windows" {
+		return !ownedRelay
+	}
+	if goos == "darwin" &&
+		strings.EqualFold(strings.TrimSpace(backendKind), backendKindAppleplayer) &&
+		!strings.EqualFold(strings.TrimSpace(plannedEngine), player.EngineAVPlayer) &&
+		!ownedRelay {
+		if strings.HasPrefix(strings.ToLower(trimmed), "https://") || hasProxyPolicy {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *app) nativePlaybackEligible(isFile, splitFusion bool, stalkerCmd, fusionAudioURL string, engine playbackEngineDecision, opts player.StreamOptions) bool {
 	if a.player.nativeFallbackToRelay || engine.RelayFallback || opts.TranscodeVideo || streamOptionsRequireRelay(opts) {
 		return false
 	}
-	// An in-session explicit selection needs the relay's FFmpeg track mapping.
-	// A restored per-channel preference is different: both native engines can
-	// switch audio tracks live once they publish their track list
-	// (syncNativeAudioTrack), so reopening a channel with a saved track must
-	// stay on native playback instead of being pinned to the relay.
-	audioTrackNeedsRelay := opts.ExplicitAudioTrack || (opts.AudioTrackIndex != 0 && !a.player.audioTrackRestored)
+	// An in-session explicit selection on the relay needs the relay's FFmpeg
+	// track mapping. A restored per-channel preference or a track picked on a
+	// native engine can be switched live once the native engine publishes its
+	// track list (syncNativeAudioTrack), so those stay eligible for native.
+	audioTrackNeedsRelay := opts.ExplicitAudioTrack ||
+		(opts.AudioTrackIndex != 0 && !a.player.audioTrackRestored && !a.playerExtra().audioTrackFromNative)
 	return fusionAudioURL == "" &&
 		player.ShouldUseNativeBackend(a.disableVideoOpen, a.isLiveUI(), splitFusion, isFile, stalkerCmd) &&
 		!audioTrackNeedsRelay
@@ -3363,8 +3838,60 @@ func (a *app) startNativePlayerPlayback(loadCtx context.Context, cancel context.
 		a.player.nativeSurf = surf
 	}
 
+	if !opts.IsFinite {
+		a.player.rateIdx = playerDefaultRateIdx
+	}
+	openCfg := player.NativeOpenConfig{
+		PlayURL:               playTarget,
+		DefaultPlayer:         a.settings.defaultPlayer,
+		BackendKind:           surf.BackendKind(),
+		UserAgent:             ua,
+		Referer:               ref,
+		Headers:               hdrs,
+		PreferredDPI:          string(opts.PreferredDPI),
+		TimeoutSec:            int(a.settings.playTimeout),
+		ForceAVSync:           opts.ForceAVSync,
+		HardwareDecode:        hwDecode,
+		SecondOpen:            opts.SecondOpen,
+		MiniBufferSec:         float64(a.settings.miniBufferTime),
+		AutoDeinterlace:       opts.AutoDeinterlace,
+		DeinterlaceDoubleRate: opts.DeinterlaceDoubleRate,
+		RTSPOverTCP:           rtspTCP,
+		HomePodMode:           a.settings.homePodMode,
+		AudioOffsetMs:         a.player.audioOffsetM,
+		QualityEnhance:        a.player.qualityEnhance,
+		FrameInterp:           a.player.frameInterp,
+		AspectMode:            a.player.aspectIdx,
+		AutoPlay:              a.player.playing,
+		Volume:                a.player.volume,
+		Muted:                 a.player.muted,
+		Rate:                  rateValues[a.player.rateIdx%len(rateValues)],
+	}
+	plannedReq := player.PlanNativeOpenRequest(openCfg)
+
+	ownedRelay := a.ownsLocalRelayURL(playTarget)
+	hasDarwinProxyPolicy := false
+	if runtime.GOOS == "darwin" &&
+		strings.EqualFold(strings.TrimSpace(surf.BackendKind()), backendKindAppleplayer) &&
+		!strings.EqualFold(strings.TrimSpace(plannedReq.Engine), player.EngineAVPlayer) &&
+		!ownedRelay && isHTTPOrHTTPSURL(playTarget) {
+		if source.HasSystemProxyEnv() {
+			hasDarwinProxyPolicy = true
+		} else if p, pErr := source.EffectiveSystemProxyForURLWithError(playTarget); pErr != nil || p != "" {
+			hasDarwinProxyPolicy = true
+		}
+	}
+
 	nativeURL, nativeUA, nativeRef, nativeHdrs := playTarget, ua, ref, hdrs
-	if player.NeedsNativeProxyRelay(playTarget, proxyURL, disableSysProxy, hdrs) {
+	// A browser handoff's session cookies live on the playback client. A native
+	// engine could only read them through the loopback proxy, so force that route
+	// rather than let the engine fetch upstream with no cookie at all (and no
+	// per-URL scoping).
+	handoffCookies := false
+	if opts.HTTPClient != nil {
+		_, handoffCookies = opts.HTTPClient.Transport.(*browserHandoffCookieTransport)
+	}
+	if handoffCookies || nativeProxyPolicyNeedsRelay(runtime.GOOS, surf.BackendKind(), plannedReq.Engine, playTarget, proxyURL, disableSysProxy, hdrs, ownedRelay, hasDarwinProxyPolicy) {
 		if a.relaySrv == nil {
 			return false
 		}
@@ -3405,32 +3932,11 @@ func (a *app) startNativePlayerPlayback(loadCtx context.Context, cancel context.
 		return false
 	}
 
-	req := player.PlanNativeOpenRequest(player.NativeOpenConfig{
-		PlayURL:               nativeURL,
-		DefaultPlayer:         a.settings.defaultPlayer,
-		BackendKind:           surf.BackendKind(),
-		UserAgent:             nativeUA,
-		Referer:               nativeRef,
-		Headers:               nativeHdrs,
-		PreferredDPI:          string(opts.PreferredDPI),
-		TimeoutSec:            int(a.settings.playTimeout),
-		ForceAVSync:           opts.ForceAVSync,
-		HardwareDecode:        hwDecode,
-		SecondOpen:            opts.SecondOpen,
-		MiniBufferSec:         float64(a.settings.miniBufferTime),
-		AutoDeinterlace:       opts.AutoDeinterlace,
-		DeinterlaceDoubleRate: opts.DeinterlaceDoubleRate,
-		RTSPOverTCP:           rtspTCP,
-		HomePodMode:           a.settings.homePodMode,
-		AudioOffsetMs:         a.player.audioOffsetM,
-		QualityEnhance:        a.player.qualityEnhance,
-		FrameInterp:           a.player.frameInterp,
-		AspectMode:            a.player.aspectIdx,
-		AutoPlay:              a.player.playing,
-		Volume:                a.player.volume,
-		Muted:                 a.player.muted,
-		Rate:                  rateValues[a.player.rateIdx%len(rateValues)],
-	})
+	openCfg.PlayURL = nativeURL
+	openCfg.UserAgent = nativeUA
+	openCfg.Referer = nativeRef
+	openCfg.Headers = nativeHdrs
+	req := player.PlanNativeOpenRequest(openCfg)
 	if err := openNativeSurfaceFromRequest(surf, req); err != nil {
 		if sess := a.player.relaySess; sess != nil {
 			stopPlayerRelaySession(sess)
@@ -3523,6 +4029,19 @@ func (a *app) startNativeHLSProbe(ex *playerExtraState, surf nativePlayerSurface
 			if live {
 				ex.nativeHLS = nativeHLSLive
 				a.player.knownDuration = 0
+				a.player.pendingSeek = nil
+				return
+			}
+			if seek := a.player.pendingSeek; seek != nil && seek.needsApply {
+				if seek.probeHoldExpired(time.Now()) {
+					// The probe resolved after the bounded hold: the seek is
+					// already stale and must never reach the backend.
+					a.clearRejectedPendingSeek(seek)
+					return
+				}
+				if a.activePlayerReady() {
+					a.applyPlayerSeek(seek, a.effectivePlayerDuration())
+				}
 			}
 		})
 	}()
@@ -3643,15 +4162,40 @@ func nativeSnapshotPlaybackStarted(snap player.BackendSnapshot) bool {
 }
 
 // A stream can report dimensions or readiness before its clock moves.
-// Preserve the one-pass playlist budget until playback actually advances.
-func (a *app) noteNativePlaybackProgress(prevPosition float64, snap player.BackendSnapshot) {
-	if !nativeSnapshotPlaybackStarted(snap) || a.playerSleepProtected() {
+// Preserve both the route failover budget and the one-pass playlist budget
+// until playback actually advances so broken routes cannot cycle endlessly.
+// The first playing playhead sample establishes this load's baseline; only a
+// later sample that moves past it counts as progress. A failing route whose
+// engine keeps reporting the same non-zero position therefore never refills
+// the budgets on attach.
+func (a *app) noteNativePlaybackProgress(snap player.BackendSnapshot) {
+	if a.playerSleepProtected() || !strings.EqualFold(strings.TrimSpace(snap.State), "playing") {
 		return
 	}
-	a.playerExtra().routeFailoverHops = 0
-	if nativeLiveSanitizePosition(snap.PositionSec, 0) > nativeLiveSanitizePosition(prevPosition, 0) {
-		a.player.autoNextHops = 0
+	pos := time.Duration(nativeLiveSanitizePosition(snap.PositionSec, 0) * float64(time.Second))
+	if !a.notePlaybackProgressSample(pos) {
+		return
 	}
+	ex := a.playerExtra()
+	ex.routeFailoverHops = 0
+	ex.routeZeroProgressHops = 0
+	a.player.autoNextHops = 0
+}
+
+// notePlaybackProgressSample records the first playhead sample of the current
+// load and reports whether a later sample on that same load advanced past it.
+func (a *app) notePlaybackProgressSample(pos time.Duration) (advanced bool) {
+	if a.playerSleepProtected() {
+		return false
+	}
+	ex := a.playerExtra()
+	if !ex.progressBaselineSet || ex.progressBaselineReqID != a.player.loadReqID {
+		ex.progressBaseline = pos
+		ex.progressBaselineReqID = a.player.loadReqID
+		ex.progressBaselineSet = true
+		return false
+	}
+	return pos > ex.progressBaseline
 }
 
 // attachNativePlayer publishes one successfully opened native surface as the
@@ -3707,7 +4251,7 @@ func (a *app) attachNativePlayer(surf nativePlayerSurface, reqID uint64, probeTa
 	a.player.nativeSnap = surf.Snapshot()
 	a.maybeProbeNativeHLS(ex)
 	noteNativeFirstFrame(ex, reqID, a.player.nativeSnap)
-	a.noteNativePlaybackProgress(0, a.player.nativeSnap)
+	a.noteNativePlaybackProgress(a.player.nativeSnap)
 	a.player.videoReqID = 0
 	a.player.videoAttachedURL = a.activePlayerURL()
 	a.player.activeProbeURL = probeTarget
@@ -3729,6 +4273,7 @@ func (a *app) attachNativePlayer(surf nativePlayerSurface, reqID uint64, probeTa
 	}
 	a.player.loading = false
 	a.player.loadErr = ""
+	a.confirmBrowserHandoffLoadStarted(reqID)
 	a.player.loadCancel = nil
 
 	if dur := a.activePlayerDuration(); dur > 0 {
@@ -3887,7 +4432,7 @@ func (a *app) applyNativeSnapshot(surf nativePlayerSurface, reqID uint64, snap p
 	a.reapplyNativeSubtitleTrack(reqID, surf, prev, snap)
 	ex := a.playerExtra()
 	noteNativeFirstFrame(ex, reqID, snap)
-	a.noteNativePlaybackProgress(prev.PositionSec, snap)
+	a.noteNativePlaybackProgress(snap)
 	ex.nativeSpeedTracker.Sample(time.Now(), reqID, a.preferredNativeSpeedBytes(snap))
 	// Bitrate: prime from the probe's estimate, then smooth the engine's live
 	// estimate on its one-second cadence so the HUD 码率 does not jitter at
@@ -4366,6 +4911,7 @@ func (a *app) attachVideoPlayer(
 	}
 	a.player.loading = false
 	a.player.loadErr = ""
+	a.confirmBrowserHandoffLoadStarted(reqID)
 
 	var startOffset time.Duration
 	liveDur := vp.Duration()
@@ -4405,6 +4951,7 @@ func (a *app) attachVideoPlayer(
 		fe.SetBaseRate(rate)
 		fe.SetOffsetMs(a.player.audioOffsetM)
 		fe.SetHomePodMode(a.settings.homePodMode)
+		fe.SetTransportPlaying(a.player.playing)
 		a.player.fusionEngine = fe
 	}
 	if audioVP != nil && a.player.playing {
@@ -4626,7 +5173,9 @@ func (a *app) canFallbackToEnhancedPlayer() bool {
 }
 
 func (a *app) resetPlaybackFallbackState() {
-	a.playerExtra().routeFailoverHops = 0
+	ex := a.playerExtra()
+	ex.routeFailoverHops = 0
+	ex.routeZeroProgressHops = 0
 	a.resetPlayerEngineFallback()
 }
 
@@ -4818,14 +5367,28 @@ func (a *app) handlePlaybackFailure(reqID uint64) {
 	}
 
 	// 2. If enabled, advance to next channel (bounded to one full playlist pass).
-	if a.player.playing && a.settings.autoPlayNext && len(a.player.playlist) > 1 && a.player.autoNextHops+1 < len(a.player.playlist) {
-		a.player.autoNextHops++
-		a.switchPlayerChannelInternal(1, false, true)
+	if a.tryAutoPlayNextChannel() {
 		return
 	}
 
 	// 3. Every automatic fallback is exhausted: clean up terminal playback state.
-	a.enterTerminalPlaybackFailure(a.player.loadErr)
+	errMsg := strings.TrimSpace(a.player.loadErr)
+	if errMsg == "" {
+		errMsg = a.trPlayer("所有线路均无法播放")
+	}
+	a.enterTerminalPlaybackFailure(errMsg)
+}
+
+func (a *app) tryAutoPlayNextChannel() bool {
+	if a.playerSleepProtected() {
+		return false
+	}
+	if a.player.playing && a.settings.autoPlayNext && len(a.player.playlist) > 1 && a.player.autoNextHops+1 < len(a.player.playlist) {
+		a.player.autoNextHops++
+		a.switchPlayerChannelInternal(1, false, true)
+		return true
+	}
+	return false
 }
 
 // nextPlaybackRoute visits each route once, starting after the last attempt.
@@ -4839,8 +5402,13 @@ func nextPlaybackRoute(current, hops, count int) (int, bool) {
 // A setup error belongs to the route. Retrying its engine cannot repair a
 // missing file or invalid proxy, and each alternate must validate its own.
 func (a *app) failPlayerRouteSetup(message string) {
-	if !a.playerSleepProtected() && a.tryNextPlayerRoute() {
-		return
+	if !a.playerSleepProtected() {
+		if a.tryNextPlayerRoute() {
+			return
+		}
+		if a.tryAutoPlayNextChannel() {
+			return
+		}
 	}
 	a.enterTerminalPlaybackFailure(message)
 }
@@ -4859,7 +5427,12 @@ func (a *app) nextPlayerRoute() (int, bool) {
 	if a.player.lookback != nil {
 		return 0, false
 	}
-	return nextPlaybackRoute(a.player.activeRoute, a.playerExtra().routeFailoverHops, len(a.currentPlayerRoutes()))
+	routes := a.currentPlayerRoutes()
+	ex := a.playerExtra()
+	if len(routes) > 0 && ex.routeZeroProgressHops >= len(routes) {
+		return a.player.activeRoute, false
+	}
+	return nextPlaybackRoute(a.player.activeRoute, ex.routeFailoverHops, len(routes))
 }
 
 // systemFallbackWouldRepeatFFmpeg reports whether the "自动 1" system retry
@@ -4917,6 +5490,9 @@ func (a *app) systemFallbackWouldRepeatFFmpeg() bool {
 // DLNA receiver, while preserving the error, retry position, and channel
 // context so the user can reconnect manually.
 func (a *app) enterTerminalPlaybackFailure(errMsg string) {
+	// A handoff whose accepted load never confirmed startup fails with this
+	// load: resolve its pending mute token before the load sequence moves on.
+	a.resolveBrowserHandoffMuteForLoad(a.player.loadReqID, true)
 	if strings.TrimSpace(errMsg) != "" {
 		a.player.loadErr = errMsg
 		a.player.statusHint = errMsg
@@ -4962,25 +5538,7 @@ func hasHeaderCredentials(hdrs map[string]string) bool {
 }
 
 func (a *app) isLocalRelayTarget(rawURL string) bool {
-	trimmed := strings.TrimSpace(rawURL)
-	if trimmed == "" {
-		return false
-	}
-	if a.player.relaySess != nil && a.player.relaySess.LocalURL != "" && trimmed == a.player.relaySess.LocalURL {
-		return true
-	}
-	if a.player.fusionAudioRelaySess != nil && a.player.fusionAudioRelaySess.LocalURL != "" && trimmed == a.player.fusionAudioRelaySess.LocalURL {
-		return true
-	}
-	u, err := url.Parse(trimmed)
-	if err != nil || !strings.EqualFold(u.Scheme, "http") {
-		return false
-	}
-	host := u.Hostname()
-	if host != "127.0.0.1" && host != "::1" && !strings.EqualFold(host, "localhost") {
-		return false
-	}
-	return strings.HasPrefix(u.Path, "/proxy/") || strings.HasPrefix(u.Path, "/hls/")
+	return a.ownsLocalRelayURL(rawURL)
 }
 
 // findEmbeddedSubtitleFFmpeg resolves the binary the embedded-subtitle
@@ -5229,7 +5787,7 @@ func (a *app) extractEmbeddedSubtitlesAsync(mediaTarget, ua string, hdrs map[str
 						return
 					}
 					if len(a.player.subCues) == 0 {
-						a.player.subStatus = "内嵌字幕提取失败：本地同源代理不可用"
+						a.player.subStatus = a.trPlayer("内嵌字幕提取失败：本地同源代理不可用")
 					}
 					a.restoreNativeSubtitleAfterExtractionFailure(reqID, subGen, extractIdx, false)
 				})
@@ -6094,25 +6652,41 @@ func (a *app) startLiveSubtitleSessionWithProxy(streamURL, ua string, hdrs map[s
 	// round56_player_parity_test), but do not spawn capture or set subASRCancel
 	// when no model is selected; active-capture checks gate on subASRCancel != nil.
 	if modelID == "" {
-		a.player.subStatus = "未选择模型或模型未安装"
+		a.player.subStatus = a.trPlayer("未选择模型或模型未安装")
 		a.setNotice(i18n.T(a.settings.language, "未选择模型或模型未安装"), true)
 		return
 	}
 	ctx, cancel := context.WithCancel(a.baseContext())
 	a.player.subASRCancel = cancel
-	a.player.subStatus = "AI 实时字幕监听中..."
+	a.player.subStatus = a.trPlayer("AI 实时字幕监听中...")
 
-	go func() {
-		err := sess.Run(ctx)
-		if err == nil || errors.Is(err, context.Canceled) {
-			return
-		}
+	// Track the capture goroutine on the shutdown worker group so a graceful
+	// quit joins whisper/FFmpeg subprocess reaping and temp-dir cleanup instead
+	// of leaving the capture to die with the process.
+	a.trackLiveASRWorker(func() error { return sess.Run(ctx) }, func(err error) {
 		a.dispatchTo(winScopePlayer, func() {
 			if a.player.loadReqID != reqID || a.player.subGen != subGen {
 				return
 			}
 			a.player.subStatus = a.liveASRErrorMessage(err)
 		})
+	})
+}
+
+// trackLiveASRWorker runs one live-ASR capture on a shutdown-tracked worker.
+// The group is joined by app.shutdown() with the same bounded deadline as the
+// ASR/scan workers launched from the settings surface (see main.go).
+func (a *app) trackLiveASRWorker(run func() error, onError func(error)) {
+	done := a.trackSubprocessWorker()
+	go func() {
+		defer done()
+		err := run()
+		if err == nil || errors.Is(err, context.Canceled) {
+			return
+		}
+		if onError != nil {
+			onError(err)
+		}
 	}()
 }
 
@@ -6191,7 +6765,12 @@ func (a *app) loadPlayerEPGAsyncWithForce(forceRefresh bool) {
 // that day so DIYP's one-day-per-request schedules stay reachable from the
 // drawer's backfill calendar. The stale epgReqID guard still owns delivery.
 func (a *app) loadPlayerEPGForDateAsync(date time.Time, forceRefresh bool) {
-	a.playerExtra().epgSelectedDate = normalizePlayerEPGDate(date)
+	norm := normalizePlayerEPGDate(date)
+	a.playerExtra().epgSelectedDate = norm
+	if norm.IsZero() {
+		// Reloading today's guide clears any stale yesterday selection.
+		a.player.epgSelectedDay = ""
+	}
 	a.loadPlayerEPGLookupAsync(date, forceRefresh)
 }
 
@@ -6207,7 +6786,7 @@ func (a *app) loadPlayerEPGLookupAsync(date time.Time, forceRefresh bool) {
 	}
 	date = normalizePlayerEPGDate(date)
 	if date.IsZero() {
-		a.playerExtra().lastLiveEPGRequest = time.Now()
+		a.playerExtra().lastLiveEPGRequest = playerEPGNow()
 	}
 	a.invalidatePendingEPG()
 	reqID := a.player.epgReqID
@@ -6219,7 +6798,7 @@ func (a *app) loadPlayerEPGLookupAsync(date time.Time, forceRefresh bool) {
 	sources := a.buildPlayerEPGSources(ch, forceRefresh)
 	a.playerExtra().epgSourcesDIYPAvailable = playerEPGSourcesIncludeDIYP(sources)
 	if len(sources) == 0 {
-		a.applyPlayerEPGLookup(reqID, date, time.Now(), &epg.LookupResult{})
+		a.applyPlayerEPGLookup(reqID, date, playerEPGNow(), &epg.LookupResult{})
 		return
 	}
 	ctx, cancel := context.WithTimeout(a.baseContext(), 20*time.Second)
@@ -6246,7 +6825,7 @@ func (a *app) loadPlayerEPGLookupAsync(date time.Time, forceRefresh bool) {
 			spec.Client = clonedClient
 			defer closeClone()
 		}
-		now := time.Now()
+		now := playerEPGNow()
 		var res epg.LookupResult
 		if date.IsZero() {
 			res = a.epgMgr.Lookup(ctx, nil, ch, sources, now)
@@ -6268,7 +6847,8 @@ func (a *app) applyPlayerEPGLookup(reqID uint64, date, now time.Time, res *epg.L
 	ex := a.playerExtra()
 	if date.IsZero() {
 		liveDay := now.Local().Format(time.DateOnly)
-		if ex.epgSelectedDate.IsZero() && a.player.epgSelectedDay == ex.epgLiveDay {
+		if ex.epgSelectedDate.IsZero() &&
+			(a.player.epgSelectedDay == "" || a.player.epgSelectedDay == ex.epgLiveDay || (ex.epgLiveDay == "" && a.player.epgSelectedDay < liveDay)) {
 			a.player.epgSelectedDay = liveDay
 		}
 		ex.liveEPGResult = res
@@ -6294,7 +6874,7 @@ func (a *app) tickPlayerLiveEPG(c *ui.Context) {
 		!a.hasDispatcher() || a.player.channel[model.KeySkipGlobalHeaders] == "1" {
 		return
 	}
-	now := time.Now()
+	now := playerEPGNow()
 	ex := a.playerExtra()
 	if next := nextPlayerEPGRefresh(ex.lastLiveEPGRequest, a.settings.refreshInterval); next.After(now) {
 		c.After(next.Sub(now))
@@ -6491,7 +7071,7 @@ func normalizePlayerEPGDate(date time.Time) time.Time {
 	if loc == nil {
 		loc = time.Local
 	}
-	now := time.Now().In(loc)
+	now := playerEPGNow().In(loc)
 	day := time.Date(date.Year(), date.Month(), date.Day(), 0, 0, 0, 0, loc)
 	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
 	if day.Equal(today) {
@@ -6732,6 +7312,7 @@ func (a *app) exitCatchupToLive() {
 	a.playerExtra().catchupQueueProgressIDs = nil
 	a.resetPlaybackFallbackState()
 	a.resetPlayerRouteControls()
+	a.player.rateIdx = playerDefaultRateIdx
 	// Leaving catch-up returns to the channel's live stream: re-apply its saved
 	// audio track before the reload builds the stream options.
 	a.restorePersistedChannelAudioTrack()
@@ -6829,21 +7410,22 @@ func (a *app) handleCatchupPlaybackEnded() {
 // current media before a live-following catchup hands over to the live edge.
 const catchupLiveHandoverWindow = 15 * time.Second
 
-// catchupShouldHandOverToLive reports whether live-following catchup playback is
-// actively playing close enough to the live edge that handing back to the live
-// stream is the smooth next step. Early handover requires a reliable playback-end
-// signal: with an unknown media duration the viewer's position says nothing
-// about how far behind the live edge they are, so the wall-clock programme end
-// must not yank a viewer who just started the recording over to live. Such
-// streams hand over on their actual EOF, which the render loop handles
-// separately. A paused viewer parked far behind the live edge never hands over.
-func (a *app) catchupShouldHandOverToLive(vp *ui.VideoPlayer, pos time.Duration) bool {
+// catchupNearEndAction resolves the next catch-up step at the near-end boundary
+// (advance to a queued programme that already started, or hand over to live),
+// applying the same readiness gate as catchupShouldHandOverToLive: an unknown
+// duration, a paused viewer or a playhead still far from the edge yields None.
+// An unresolved seek yields None too: its optimistic UI target says nothing
+// about where the backend actually is.
+func (a *app) catchupNearEndAction(vp *ui.VideoPlayer, pos time.Duration) player.LookBackNearEndAction {
 	lb := a.player.lookback
 	if lb == nil || !lb.FollowsLiveTimeline {
-		return false
+		return player.LookBackNearEndNone
 	}
 	if !a.player.playing {
-		return false
+		return player.LookBackNearEndNone
+	}
+	if a.playerSeekInFlightAt(pos, time.Now()) {
+		return player.LookBackNearEndNone
 	}
 	dur := a.effectivePlayerDuration()
 	if vp != nil {
@@ -6852,9 +7434,22 @@ func (a *app) catchupShouldHandOverToLive(vp *ui.VideoPlayer, pos time.Duration)
 		}
 	}
 	if dur <= 0 || dur-pos > catchupLiveHandoverWindow {
-		return false
+		return player.LookBackNearEndNone
 	}
-	return lb.ShouldTransitionToLive(time.Now(), true)
+	return lb.NearEndAction(time.Now(), true)
+}
+
+// catchupShouldHandOverToLive reports whether live-following catchup playback
+// should hand over to the live stream. Early handover requires a reliable
+// playback-end signal: with an unknown media duration the viewer's position says
+// nothing about how far behind the live edge they are, so the wall-clock
+// programme end must not yank a viewer who just started the recording over to
+// live. Such streams hand over on their actual EOF, which the render loop
+// handles separately. A paused viewer parked far behind the live edge never
+// hands over. A queued programme that has already started wins over live
+// (LookBackNearEndAdvance) and is handled by catchupNearEndAction callers.
+func (a *app) catchupShouldHandOverToLive(vp *ui.VideoPlayer, pos time.Duration) bool {
+	return a.catchupNearEndAction(vp, pos) == player.LookBackNearEndLive
 }
 
 func (a *app) addEPGProgrammeToCalendarAsync(channelName string, prog epg.Programme, effStop time.Time) {
@@ -6997,12 +7592,26 @@ func (a *app) persistFusionCalibrationOffset() error {
 	if ch != nil {
 		videoDelay, _ = strconv.Atoi(strings.TrimSpace(ch[model.KeyVideoDelay]))
 	}
-	return a.store.SaveFusionCalibration(model.FusionCalibration{
+	err = a.store.SaveFusionCalibration(model.FusionCalibration{
 		ChannelKey:   key,
 		VideoDelayMs: videoDelay,
 		AudioDelayMs: a.player.audioOffsetM,
 		UpdatedAt:    time.Now(),
 	})
+	if err == nil {
+		ex := a.playerExtra()
+		epoch := a.storeEpoch.Load()
+		if ex.fusionOffsetCacheStore != a.store || ex.fusionOffsetCacheEpoch != epoch || ex.fusionOffsetCache == nil {
+			ex.fusionOffsetCacheStore = a.store
+			ex.fusionOffsetCacheEpoch = epoch
+			ex.fusionOffsetCache = make(map[string]fusionOffsetCacheEntry)
+		}
+		ex.fusionOffsetCache[key] = fusionOffsetCacheEntry{
+			offset: clampFusionAudioOffsetMs(a.player.audioOffsetM),
+			found:  true,
+		}
+	}
+	return err
 }
 
 // beginFusionSyncHold arms the dual-ready startup gate for a split-audio fusion
@@ -7259,6 +7868,28 @@ func dlnaCastRelayRequired(channelRequiresRelay, enhanced, hasCustomCastUA bool)
 	return channelRequiresRelay || (enhanced && hasCustomCastUA)
 }
 
+// dlnaCastAudioTarget resolves the audio ordinal an enhanced cast must ask
+// FFmpeg for, plus whether it is an explicit in-session FFmpeg selection.
+// A track picked on a native surface indexes that engine's track list, not the
+// relay's input: relayAudioTargetOrdinal downgrades it to a restored target
+// (explicit=false). Forwarding the raw native ordinal as ExplicitAudioTrack
+// would map `-map 0:a:<idx>?` onto a missing track and silently mute the cast,
+// so such a pick falls back to the cast's default audio. A fusion cast always
+// carries its video leg's ordinal without an explicit override because the
+// companion leg owns the audio.
+func (a *app) dlnaCastAudioTarget(fusionAudio bool) (idx int, explicit bool) {
+	if fusionAudio {
+		return a.player.audioTrackIdx, false
+	}
+	if !a.player.audioTrackExplicit || a.player.audioTrackIdx < 0 {
+		return 0, false
+	}
+	if target, explicit, _ := a.relayAudioTargetOrdinal(); explicit && target >= 0 {
+		return target, true
+	}
+	return 0, false
+}
+
 // dlnaRelayStreamOptions converts a resolved cast target into the relay's
 // StreamOptions with the app's cast-specific streaming settings.
 func (a *app) dlnaRelayStreamOptions(t dlnaCastRelayTarget) player.StreamOptions {
@@ -7330,11 +7961,7 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 		}
 	}
 	fusionAudioOffsetMs := a.player.audioOffsetM
-	audioTrack := 0
-	explicitAudio := fusionAudioURL == "" && a.player.audioTrackExplicit && a.player.audioTrackIdx >= 0
-	if explicitAudio || fusionAudioURL != "" {
-		audioTrack = a.player.audioTrackIdx
-	}
+	audioTrack, explicitAudio := a.dlnaCastAudioTarget(fusionAudioURL != "")
 	title := a.player.channel.Name()
 	cfg := a.findConfigByID(a.player.configID)
 	channelUA, ref, hdrs := a.resolveChannelHeaders(cfg, activeCh)
@@ -7358,32 +7985,21 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 	isLocal := a.player.isLocalFile
 	isFinite := isLocal || a.player.lookback.IsFinite(time.Now()) ||
 		(a.player.lookback == nil && a.isCurrentMediaFinite(0))
+	castDur := time.Duration(0)
+	castPos := time.Duration(0)
+	if isFinite {
+		castDur = a.effectivePlayerDuration()
+		if castDur > 0 {
+			castPos = min(castDur, max(0, a.currentPlayerPosition()))
+		}
+	}
 	lanSrv := a.lanRelaySrv
 	disableSysProxy := a.disableSystemProxyForChannel(cfg, activeCh)
 
-	stalkerCmd, stalkerPortal, stalkerMAC, stalkerEndpoint, stalkerToken := "", "", "", "", ""
-	needStalkerResolve := false
-	castHdrs := hdrs
-	castRef := ref
-	if a.player.lookback == nil && !isLocal {
-		stalkerCmd, stalkerPortal, stalkerMAC, stalkerEndpoint, stalkerToken = a.stalkerParamsForChannel(cfg, activeCh)
-		if stalkerEndpoint != "" && source.CanonicalOrigin(stalkerEndpoint) != source.CanonicalOrigin(stalkerPortal) {
-			stalkerEndpoint = ""
-			stalkerToken = ""
-		}
-		if stalkerCmd != "" {
-			if resolved := strings.TrimSpace(a.player.activeProbeURL); a.activePlayerAttached() && resolved != "" && resolved != strings.TrimSpace(rawURL) {
-				rawURL = resolved
-				portalOrigin := source.CanonicalOrigin(stalkerPortal)
-				if portalOrigin == "" || source.CanonicalOrigin(rawURL) != portalOrigin {
-					castHdrs = source.StripCredentialHeaders(hdrs)
-					castRef = ""
-				}
-			} else if stalkerPortal != "" && stalkerMAC != "" {
-				needStalkerResolve = true
-			}
-		}
-	}
+	rawURL, castRef, castHdrs, stalker := a.dlnaCastHeaderScoping(cfg, activeCh, rawURL, ref, hdrs, isLocal)
+	stalkerCmd, stalkerPortal, stalkerMAC := stalker.cmd, stalker.portal, stalker.mac
+	stalkerEndpoint, stalkerToken := stalker.endpoint, stalker.token
+	needStalkerResolve := stalker.needResolve
 
 	relayRequiredNotice := "当前频道需要经代理访问或发送自定义请求头，请开启「增强投屏」后再投屏"
 	if fusionAudioURL != "" {
@@ -7432,6 +8048,21 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 		DeviceName: dev.FriendlyName,
 		Enhanced:   enhanced,
 	}
+	ex := a.playerExtra()
+	// A replacement cast's timeline is staged under its request ID and only
+	// committed when the controller actually activates that cast. Until then
+	// the still-playing previous cast keeps owning the DLNA seek metadata, so
+	// cancelling or failing the replacement leaves its duration/position/
+	// seekability intact. Staging every request separately also keeps a newer
+	// request from discarding a timeline whose cast is already active.
+	if ex.dlnaCastPending == nil {
+		ex.dlnaCastPending = make(map[uint64]dlnaCastSeekMeta)
+	}
+	meta := dlnaCastSeekMeta{finite: isFinite, duration: castDur, sourceURL: rawURL}
+	if isFinite && castDur > 0 {
+		meta.seekPos = min(1, max(0, castPos.Seconds()/castDur.Seconds()))
+	}
+	ex.dlnaCastPending[castReqID] = meta
 	if enhanced {
 		a.acquireCastSleepLock(castReqID)
 	}
@@ -7450,6 +8081,7 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 				return false
 			}
 			a.dispatchTo(winScopePlayer, func() {
+				a.discardDLNACastPendingSeekMetadata(castReqID)
 				if a.dlnaCastGen.Load() != castReqID || a.player.dlnaCastReqID != castReqID {
 					return
 				}
@@ -7492,6 +8124,7 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 				cur := ctrl.Status()
 				cur.Error = stalkerErrPrefix + cErr.Error()
 				a.dispatchTo(winScopePlayer, func() {
+					a.discardDLNACastPendingSeekMetadata(castReqID)
 					if a.dlnaCastGen.Load() != castReqID || a.player.dlnaCastReqID != castReqID {
 						return
 					}
@@ -7524,6 +8157,7 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 			cur := ctrl.Status()
 			cur.Error = relayRequiredNotice
 			a.dispatchTo(winScopePlayer, func() {
+				a.discardDLNACastPendingSeekMetadata(castReqID)
 				if a.dlnaCastGen.Load() != castReqID || a.player.dlnaCastReqID != castReqID {
 					return
 				}
@@ -7548,16 +8182,31 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 		st := ctrl.Status()
 		activeCtrlID := ctrl.ActiveCastID()
 		a.dispatchTo(winScopePlayer, func() {
-			if a.dlnaCastGen.Load() != castReqID || a.player.dlnaCastReqID != castReqID {
-				return
-			}
 			liveSt := ctrl.Status()
 			if err == nil && liveSt.State == dlna.CastIdle {
 				st = liveSt
 				activeCtrlID = 0
 			}
+			// The controller confirms this request's cast as active when it is
+			// still casting and the stable cast ID it activated is still the
+			// active one. Commit the staged timeline even when a newer request
+			// has been started or canceled in the meantime: the renderer is
+			// still playing this cast, so its duration/position/seekability
+			// must not be lost.
+			confirmed := err == nil && st.State == dlna.CastCasting && activeCtrlID != 0 &&
+				liveSt.State == dlna.CastCasting && ctrl.ActiveCastID() == activeCtrlID
+			if confirmed {
+				a.commitDLNACastPendingSeekMetadata(castReqID, activeCtrlID)
+			} else {
+				a.discardDLNACastPendingSeekMetadata(castReqID)
+			}
+			if a.dlnaCastGen.Load() != castReqID || a.player.dlnaCastReqID != castReqID {
+				// A newer request owns the UI state now, but a confirmed cast
+				// above still owns the DLNA seek timeline.
+				return
+			}
 			a.player.dlnaStatus = st
-			if err == nil && st.State == dlna.CastCasting && activeCtrlID != 0 {
+			if confirmed {
 				a.player.dlnaActiveCtrlID = activeCtrlID
 				a.player.dlnaMuted = false
 				a.player.dlnaMuteConfirmed = false
@@ -7571,6 +8220,9 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 			// replacing an older enhanced cast with a direct cast or a failed cast with no active enhanced relay).
 			if !st.Enhanced || st.State != dlna.CastCasting {
 				a.releaseCastSleepLock()
+			}
+			if st.State == dlna.CastIdle {
+				a.clearDLNACastSeekMetadata()
 			}
 			if err != nil {
 				if !errors.Is(err, context.Canceled) {
@@ -7602,6 +8254,8 @@ func (a *app) stopDLNACastAsync() {
 	a.player.dlnaCastCancel = stopCancel
 	a.player.dlnaStatus.State = dlna.CastStopping
 	a.player.dlnaStatus.Error = ""
+	// A stop supersedes any replacement still preparing: it will never activate.
+	a.playerExtra().dlnaCastPending = nil
 	beforeStop := a.testBeforeDLNAStop
 	go func() {
 		defer stopCancel()
@@ -7618,15 +8272,88 @@ func (a *app) stopDLNACastAsync() {
 				return
 			}
 			a.player.dlnaStatus = next
-			// Round 15 P2-4: only release the sleep lock when enhanced cast is actually stopped/idle.
-			if next.State == dlna.CastIdle || !next.Enhanced {
-				a.releaseCastSleepLock()
+			if next.State == dlna.CastIdle {
+				a.clearDLNACastSeekMetadata()
 			}
+			// Always release the cast sleep/power assertion once a user-initiated
+			// stop completes, times out, or errors so an unreachable renderer can
+			// never leak a wake lock.
+			a.releaseCastSleepLock()
 			if err != nil && !errors.Is(err, context.Canceled) {
 				a.setNotice(err.Error(), true)
 			}
 		})
 	}()
+}
+
+func (a *app) clearDLNACastSeekMetadata() {
+	ex := a.playerExtra()
+	ex.dlnaCastFinite = false
+	ex.dlnaCastDuration = 0
+	ex.dlnaCastSession = 0
+	ex.dlnaCastCtrlID = 0
+	ex.dlnaCastSourceURL = ""
+	ex.dlnaCastPending = nil
+	a.player.dlnaSeekPos = 0
+}
+
+// commitDLNACastPendingSeekMetadata publishes the staged timeline of the cast
+// the controller has confirmed active. The staged entry is keyed by its request
+// ID, so it survives newer requests being started or canceled in the meantime.
+func (a *app) commitDLNACastPendingSeekMetadata(reqID, ctrlID uint64) {
+	ex := a.playerExtra()
+	meta, ok := ex.dlnaCastPending[reqID]
+	if !ok {
+		return
+	}
+	delete(ex.dlnaCastPending, reqID)
+	// A newer cast that already committed supersedes every older staged
+	// request: their Cast calls can no longer be the controller's active cast.
+	for id := range ex.dlnaCastPending {
+		if id < reqID {
+			delete(ex.dlnaCastPending, id)
+		}
+	}
+	ex.dlnaCastFinite = meta.finite
+	ex.dlnaCastDuration = meta.duration
+	ex.dlnaCastSession = reqID
+	ex.dlnaCastCtrlID = ctrlID
+	ex.dlnaCastSourceURL = meta.sourceURL
+	a.player.dlnaSeekPos = meta.seekPos
+}
+
+// discardDLNACastPendingSeekMetadata drops one request's staged timeline when
+// it never activated, leaving the still-active cast's metadata untouched.
+func (a *app) discardDLNACastPendingSeekMetadata(reqID uint64) {
+	delete(a.playerExtra().dlnaCastPending, reqID)
+}
+
+// activeDLNACastSeekWindow returns whether the active DLNA cast is seekable
+// and its own media duration, isolated from the local player's current channel.
+// Pending replacement metadata is deliberately invisible here: the window keeps
+// describing the cast that is actually playing until the replacement activates.
+func (a *app) activeDLNACastSeekWindow(fallbackIsVOD bool, fallbackDur time.Duration) (bool, time.Duration) {
+	ex := a.playerExtra()
+	if ex.dlnaCastSession != 0 {
+		// The committed timeline belongs to the cast the controller activated.
+		// It is used independently of the latest dlnaCastReqID: a newer request
+		// that is still preparing, or that was canceled or failed, must neither
+		// hide it nor fall back to the local player's duration. A live cast
+		// stays explicitly non-seekable even though its duration is zero.
+		if !ex.dlnaCastFinite {
+			return false, 0
+		}
+		if ex.dlnaCastDuration <= 0 && ex.dlnaCastSourceURL != "" && a.activePlayerURL() == ex.dlnaCastSourceURL {
+			if d := a.effectivePlayerDuration(); d > 0 {
+				ex.dlnaCastDuration = d
+			}
+		}
+		return ex.dlnaCastDuration > 0, ex.dlnaCastDuration
+	}
+	if ex.dlnaCastDuration > 0 {
+		return ex.dlnaCastFinite, ex.dlnaCastDuration
+	}
+	return fallbackIsVOD && fallbackDur > 0, fallbackDur
 }
 
 func (a *app) queueDLNAVolumeAsync(v int) {
@@ -7933,6 +8660,9 @@ func (a *app) resolveDLNANextPreload(idx int) (dlnaPreloadTarget, error) {
 	cfg := a.findConfigByID(cfgID)
 	t.title = ch.Name()
 	channelUA, ref, hdrs := a.resolveChannelHeaders(cfg, ch)
+	if stalkerCmd, _, _, _, _ := a.stalkerParamsForChannel(cfg, ch); stalkerCmd == "" {
+		ref, hdrs = a.scopePlaybackHeadersForTarget(cfg, ch, t.rawURL, ref, hdrs)
+	}
 	relayUA, hasCustomCastUA := a.dlnaCastUserAgentOverride(channelUA)
 	t.hdrs = hdrs
 	proxyURL, err := a.resolveProxyURLForChannel(cfg, ch)
@@ -8066,8 +8796,13 @@ func (a *app) preloadNextChannelToDLNA() {
 	a.setNotice(a.trPlayer("已请求投屏设备预载：")+target.title, false)
 }
 
+// isCurrentDLNAReceivedMedia reports whether the active player route is the
+// media the DLNA receiver last accepted. HTTP(S) casts are opened through the
+// loopback destination-guard proxy (127.0.0.1:<port>/p/<token>), so the route
+// URL can differ from the renderer's raw URL: compare both spellings through
+// the same predicate the receiver's SOAP handlers use.
 func (a *app) isCurrentDLNAReceivedMedia() bool {
-	return a.player.isDLNAReceived && a.dlnaLastReceivedURL != "" && a.activePlayerURL() == a.dlnaLastReceivedURL
+	return a.isCurrentDLNAReceivedOrGuardedMedia()
 }
 
 func (a *app) saveOrdinaryAudioForDLNA() {
@@ -8499,6 +9234,7 @@ func (a *app) resetPlayerAudioTrackControls() {
 	a.player.audioTrackRestored = false
 	a.player.audioTrackDesiredIdx = -1
 	a.player.audioTrackDesiredSet = false
+	a.playerExtra().audioTrackFromNative = false
 }
 
 // restorePersistedChannelAudioTrack re-applies the channel's saved audio track
@@ -8556,10 +9292,15 @@ func (a *app) switchPlayerChannelInternal(delta int, fromKeyboard, isAutoFailove
 		a.player.configID = a.player.playlistConfigIDs[next]
 	}
 	a.player.channel = a.player.playlist[next].Clone()
+	// The ephemeral browser handoff jar belongs to the channel it was captured
+	// for; any channel change drops it immediately (A -> B -> A never reuses
+	// it), including a switch to a distinct channel sharing the same stream URL.
+	a.dropBrowserHandoffCookiesForChannelChange()
 	a.player.activeRoute = 0
 	a.player.lookback = nil
 	a.player.playing = true
 	a.resetPlayerRouteControls()
+	a.player.rateIdx = playerDefaultRateIdx
 	a.restorePersistedChannelAudioTrack()
 	a.playerExtra().seekDragging = false
 	a.player.epgDiagOpen = false
@@ -8573,6 +9314,7 @@ func (a *app) switchPlayerChannelInternal(delta int, fromKeyboard, isAutoFailove
 	}
 	a.player.epgSelectedDay = ""
 	a.resetPlayerEPGDateSelection()
+	a.invalidateFusionOffsetCache()
 	a.syncActiveRouteFusionOffset()
 	a.resetPlaybackFallbackState()
 	a.player.connectLatencyMs = 0
@@ -8781,12 +9523,28 @@ func appendMediaDuration(dst []byte, d time.Duration) []byte {
 		byte('0'+seconds/10), byte('0'+seconds%10))
 }
 
+func (a *app) isPlayerAtReplayableEOF() bool {
+	if a.activePlayerEnded() {
+		return true
+	}
+	if !a.player.playing {
+		if dur := a.effectivePlayerDuration(); dur > 0 && a.currentPlayerPosition() >= dur {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *app) togglePlayerPlayPause() {
 	if a.player.channel == nil || !a.player.sessionActive {
 		return
 	}
 	if a.player.loadErr != "" && !a.player.loading {
 		a.reconnectPlayerPlayback()
+		return
+	}
+	if a.isPlayerAtReplayableEOF() {
+		a.performPlayerTransportAction(playerTransportReplay)
 		return
 	}
 	a.setPlayerPlaying(!a.player.playing)
@@ -8838,6 +9596,9 @@ func (a *app) setPlayerPlaying(playing bool) {
 			if ended {
 				pos = 0
 			}
+			if a.player.fusionEngine != nil {
+				a.player.fusionEngine.SetTransportPlaying(true)
+			}
 			a.player.video.Play()
 			if a.player.fusionAudioVideo != nil {
 				a.player.fusionAudioVideo.Play()
@@ -8847,6 +9608,9 @@ func (a *app) setPlayerPlaying(playing bool) {
 				a.startCurrentLiveSubtitleSession(pos)
 			}
 		} else {
+			if a.player.fusionEngine != nil {
+				a.player.fusionEngine.SetTransportPlaying(false)
+			}
 			a.player.video.Pause()
 			if a.player.fusionAudioVideo != nil {
 				a.player.fusionAudioVideo.Pause()
@@ -8897,19 +9661,40 @@ func (a *app) currentPlayerPositionAt(now time.Time) time.Duration {
 	if seek == nil {
 		return pos
 	}
+	if seek.probeHoldExpired(now) {
+		// The initial HLS probe never resolved a playable duration. Release the
+		// deferred seek here as well as in applyPlayerSeek: an engine that
+		// suppresses unchanged paused snapshots may never trigger another
+		// apply while the seekbar stays pinned.
+		a.clearRejectedPendingSeek(seek)
+		return pos
+	}
 	if !seek.reached(pos, now) {
 		return seek.target
 	}
-	if dur := a.effectivePlayerDuration(); seek.duration <= 0 || dur > 0 {
-		if a.player.knownDuration <= 0 {
+	dur := a.effectivePlayerDuration()
+	if seek.timedOut(now) || seek.duration <= 0 || dur > 0 {
+		if a.player.knownDuration <= 0 && dur > 0 {
 			a.player.knownDuration = dur
 		}
 		if seek.from < pos && pos < seek.target {
 			a.player.videoStartPos = pos
 		}
 		a.player.pendingSeek = nil
+		if dur > 0 {
+			a.player.seekPos = min(1, max(0, pos.Seconds()/dur.Seconds()))
+		} else {
+			a.player.seekPos = 0
+		}
 	}
 	return pos
+}
+
+func nativeSnapshotCanSeek(snap player.BackendSnapshot) bool {
+	if nativeSnapshotReady(snap) {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(snap.State), "ended")
 }
 
 func (a *app) queuePlayerSeek(pos time.Duration) {
@@ -8936,7 +9721,32 @@ func (a *app) liveASRPlaybackOffsets(videoPos time.Duration, finite bool) (audio
 	return audioStart, videoPos - audioStart
 }
 
+func (a *app) clearRejectedPendingSeek(seek *playbackSeek) {
+	if a.player.pendingSeek == seek {
+		a.player.pendingSeek = nil
+	}
+	if dur := a.effectivePlayerDuration(); dur > 0 {
+		pos := a.activePlayerPosition()
+		if a.hasCurrentAttachedVideo() {
+			pos = a.player.video.Position()
+		}
+		a.player.seekPos = min(1, max(0, pos.Seconds()/dur.Seconds()))
+	} else {
+		a.player.seekPos = 0
+	}
+}
+
 func (a *app) applyPlayerSeek(seek *playbackSeek, dur time.Duration) {
+	if seek == nil {
+		return
+	}
+	if seek.probeHoldExpired(time.Now()) {
+		// Checked before any engine branch: a cached duration must not let an
+		// expired probe-deferred seek slip through to the backend, whether the
+		// probe is still checking or its callback arrives late.
+		a.clearRejectedPendingSeek(seek)
+		return
+	}
 	if dur > 0 {
 		seek.duration = dur
 	} else {
@@ -8949,8 +9759,16 @@ func (a *app) applyPlayerSeek(seek *playbackSeek, dur time.Duration) {
 		a.player.seekPos = 0
 	}
 	if a.hasCurrentAttachedVideo() {
+		if a.player.video.Err() != nil {
+			a.clearRejectedPendingSeek(seek)
+			return
+		}
 		// The system decoder may ignore a seek until its item is ready.
-		if !a.player.video.Ready() {
+		if !a.player.video.Ready() && !a.player.video.Ended() {
+			return
+		}
+		if dur <= 0 && !a.isCurrentMediaFinite(0) && !a.isCurrentDLNAReceivedMedia() {
+			a.clearRejectedPendingSeek(seek)
 			return
 		}
 		seek.from = a.player.video.Position()
@@ -8960,6 +9778,33 @@ func (a *app) applyPlayerSeek(seek *playbackSeek, dur time.Duration) {
 			a.player.fusionAudioVideo.Seek(a.fusionAudioPosition(seek.target))
 		}
 	} else if surf := a.activeNativeSurface(); surf != nil {
+		if strings.EqualFold(strings.TrimSpace(a.player.nativeSnap.State), "failed") || a.player.loadErr != "" {
+			a.clearRejectedPendingSeek(seek)
+			return
+		}
+		ex := a.playerExtra()
+		if ex.nativeHLS == nativeHLSChecking || (dur <= 0 && ex.nativeHLSProbe != nil) {
+			// Keep needsApply set while the initial HLS liveness probe is
+			// scheduled (the engine has not reported a duration yet, so the
+			// probe has not started) or in flight. A paused or playing snapshot
+			// with dur == 0 must not discard a seek queued for an unclassified
+			// HLS VOD: the probe callback applies it once classification
+			// resolves VOD/Unknown, and clears it when Live. A probe that never
+			// runs (no duration ever arrives) is bounded so the seek cannot pin
+			// the seekbar forever.
+			if seek.deferredAt.IsZero() {
+				seek.deferredAt = time.Now()
+			}
+			if time.Since(seek.deferredAt) < nativeHLSProbeSeekHoldTimeout {
+				return
+			}
+			// Deadline reached without a classification: fall through to the
+			// normal zero-duration rejection below.
+		}
+		if ex.nativeHLS == nativeHLSLive {
+			a.clearRejectedPendingSeek(seek)
+			return
+		}
 		seek.from = a.activePlayerPosition()
 		a.player.videoStartPos = seek.target
 		// A native engine silently drops a seek issued before it decoded its
@@ -8972,7 +9817,17 @@ func (a *app) applyPlayerSeek(seek *playbackSeek, dur time.Duration) {
 		// the seek to the first ready snapshot (applyNativeSnapshot applies it
 		// there), and currentPlayerPosition keeps reporting the target in the
 		// meantime instead of the engine's stale playhead.
-		if !a.activePlayerReady() {
+		// An ended native backend (e.g. libmpv with keep-open=yes) can accept
+		// a seek directly, so nativeSnapshotCanSeek permits "ended" too.
+		if !nativeSnapshotCanSeek(a.player.nativeSnap) {
+			return
+		}
+		if dur <= 0 && !a.isCurrentMediaFinite(0) && !a.isCurrentDLNAReceivedMedia() {
+			// A DLNA renderer's SOAP Seek was already accepted and published, so
+			// an attached received stream must forward the target even before its
+			// local duration is known. Known-live native HLS is still rejected by
+			// nativeHLSHidesDuration above.
+			a.clearRejectedPendingSeek(seek)
 			return
 		}
 		surf.Seek(seek.target.Seconds())
@@ -9002,9 +9857,16 @@ func (a *app) resumeSavedPlayback(pos, dur time.Duration, ready bool) time.Durat
 }
 
 func (a *app) seekPlayer(pos, dur time.Duration, local bool) {
+	// A seek queued while the engine is still loading must survive: applyPlayerSeek
+	// defers it until readiness and only rejects a live seek once the engine can
+	// actually honour it. Rejecting here dropped resume/restart and DLNA renderer
+	// seeks that were issued before the local duration became known (Round70).
 	a.queuePlayerSeek(pos)
 	seek := a.player.pendingSeek
 	a.applyPlayerSeek(seek, dur)
+	if a.player.pendingSeek != seek {
+		return
+	}
 	if a.isCurrentDLNAReceivedMedia() {
 		if local {
 			mediaGen := a.player.dlnaMediaGen
@@ -9270,8 +10132,7 @@ func (a *app) playerTransportState(tr func(string) string) playerTransportStateI
 	if a.player.loadErr != "" {
 		return playerTransportStateInfo{icon: lucide.RotateCcw(), label: tr("重新连接"), action: playerTransportRetry}
 	}
-	if a.activePlayerEnded() || (!a.player.playing && a.effectivePlayerDuration() > 0 &&
-		a.currentPlayerPosition() >= a.effectivePlayerDuration()) {
+	if a.isPlayerAtReplayableEOF() {
 		return playerTransportStateInfo{icon: lucide.RotateCcw(), label: tr("立即播放"), action: playerTransportReplay}
 	}
 	if (!a.activePlayerReady() || a.activePlayerBuffering()) && a.player.loading {
@@ -9289,16 +10150,41 @@ func (a *app) performPlayerTransportAction(action playerTransportAction) {
 	case playerTransportRetry:
 		a.reconnectPlayerPlayback()
 	case playerTransportReplay:
-		if dur := a.effectivePlayerDuration(); dur > 0 {
-			a.seekPlayerTo(0, dur)
-		}
-		a.setPlayerPlaying(true)
-		a.setReceivedTransportState("PLAYING")
+		a.replayPlayerFromBeginning()
 	case playerTransportBusy:
 		a.togglePlayerPlayPause()
 	default:
 		a.togglePlayerPlayPause()
 	}
+}
+
+func (a *app) replayPlayerFromBeginning() {
+	dur := a.effectivePlayerDuration()
+	if surf := a.activeNativeSurface(); surf != nil {
+		if dur > 0 {
+			a.seekPlayerTo(0, dur)
+		} else if a.activePlayerEnded() {
+			surf.Seek(0)
+		}
+		if surf.BackendKind() == backendKindLibmpv && a.activePlayerEnded() {
+			ex := a.playerExtra()
+			ex.libmpvReplayPendingReqID = a.player.loadReqID
+			ex.libmpvReplayAt = time.Now()
+		}
+		a.setPlayerPlaying(true)
+		a.setReceivedTransportState("PLAYING")
+		return
+	}
+	if dur > 0 {
+		a.seekPlayerTo(0, dur)
+	} else if a.hasCurrentAttachedVideo() && a.player.video.Ended() {
+		a.player.video.Seek(0)
+		if a.player.fusionAudioVideo != nil {
+			a.player.fusionAudioVideo.Seek(0)
+		}
+	}
+	a.setPlayerPlaying(true)
+	a.setReceivedTransportState("PLAYING")
 }
 
 // retryWithEnhancedEngine reconnects through the FFmpeg enhanced engine. After
@@ -9371,8 +10257,8 @@ func formatPlayerErrorSummary(raw string, tr func(string) string) string {
 		if ln == "" {
 			continue
 		}
-		if len(ln) > 140 {
-			ln = ln[:137] + "..."
+		if runes := []rune(ln); len(runes) > 140 {
+			ln = string(runes[:137]) + "..."
 		}
 		return tr(ln)
 	}
@@ -9615,6 +10501,25 @@ func (a *app) updateNativePlaybackWatchdogs(c *ui.Context, ex *playerExtraState,
 	if a.advanceEndedNativeCatchup() {
 		return liveDur
 	}
+	if ex.libmpvReplayPendingReqID == a.player.loadReqID {
+		if !a.activePlayerEnded() || !a.player.playing {
+			ex.libmpvReplayPendingReqID = 0
+			ex.libmpvReplayAt = time.Time{}
+		} else if surf := a.activeNativeSurface(); surf != nil && surf.BackendKind() == backendKindLibmpv &&
+			!ex.libmpvReplayAt.IsZero() && time.Since(ex.libmpvReplayAt) >= 400*time.Millisecond {
+			// If libmpv had unloaded the file at EOF so Seek(0) was rejected,
+			// reload cleanly from the beginning instead of staying stuck at EOF.
+			ex.libmpvReplayPendingReqID = 0
+			ex.libmpvReplayAt = time.Time{}
+			a.player.pendingSeek = nil
+			a.player.resumeSec = 0
+			a.player.appliedResume = true
+			a.loadPlayerPlaybackAttempt(false, false, playerStartPoint{finite: a.isCurrentMediaFinite(liveDur)})
+			return liveDur
+		} else {
+			c.After(150 * time.Millisecond)
+		}
+	}
 	liveEnded := a.activePlayerEnded() && a.player.lookback == nil && !a.player.isLocalFile &&
 		ex.nativeHLS != nativeHLSChecking && !a.isCurrentMediaFinite(0)
 	// An engine that ends while the machine sleeps (or while wake's reconnect for
@@ -9643,11 +10548,28 @@ func (a *app) updateNativePlaybackWatchdogs(c *ui.Context, ex *playerExtraState,
 		}
 		return liveDur
 	}
-	if a.player.lookback != nil && a.catchupShouldHandOverToLive(nil, pos) {
-		// Native catch-up follows the live timeline: hand over as soon as the
-		// live edge is within the window instead of waiting for EOF.
-		a.exitCatchupToLive()
-		return liveDur
+	// Boundary detection follows the backend playhead, never pos: the render
+	// loop's pos is the optimistic pending-seek target, so a seek toward the
+	// media edge must not advance the queue before the engine actually gets
+	// there. catchupNearEndAction also yields None while that seek is in flight.
+	playhead := a.activePlayerPosition()
+	if action := a.catchupNearEndAction(nil, playhead); action != player.LookBackNearEndNone {
+		switch action {
+		case player.LookBackNearEndAdvance:
+			// A queued programme has already started: advance into it instead of
+			// waiting for this recording's EOF or yanking the viewer to live.
+			if !ex.catchupEndedHandled || ex.catchupEndedReqID != a.player.loadReqID {
+				ex.catchupEndedHandled = true
+				ex.catchupEndedReqID = a.player.loadReqID
+				a.handleCatchupPlaybackEnded()
+				return liveDur
+			}
+		case player.LookBackNearEndLive:
+			// Native catch-up follows the live timeline: hand over as soon as the
+			// live edge is within the window instead of waiting for EOF.
+			a.exitCatchupToLive()
+			return liveDur
+		}
 	}
 	if a.player.loadErr == "" && a.player.playing &&
 		ex.nativeFirstFrameShownReqID != a.player.loadReqID &&
@@ -10172,12 +11094,28 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 			a.player.statusHint = a.player.loadErr
 			a.handlePlaybackFailure(a.player.loadReqID)
 		default:
-			if canRecover && a.player.lookback != nil && (vp.Ended() || a.catchupShouldHandOverToLive(vp, pos)) {
+			action := player.LookBackNearEndNone
+			if canRecover && a.player.lookback != nil {
+				// The boundary check uses the decoder's real playhead, not the
+				// render loop's pos (the optimistic pending-seek target). While
+				// a seek is unresolved the action stays None: the engine has
+				// not reached the media edge yet.
+				action = a.catchupNearEndAction(vp, vp.Position())
+			}
+			if canRecover && a.player.lookback != nil && (vp.Ended() || action != player.LookBackNearEndNone) {
 				if !ex.catchupEndedHandled || ex.catchupEndedReqID != a.player.loadReqID || ex.catchupEndedVP != vp {
 					ex.catchupEndedHandled = true
 					ex.catchupEndedReqID = a.player.loadReqID
 					ex.catchupEndedVP = vp
-					a.handleCatchupPlaybackEnded()
+					if !vp.Ended() && action == player.LookBackNearEndLive {
+						// The current recording does not end here; its live-following
+						// window reached the edge, so rejoin the live stream instead of
+						// advancing a queued programme the viewer has not reached.
+						a.exitCatchupToLive()
+					} else {
+						// EOF, or a queued programme that has already started: advance.
+						a.handleCatchupPlaybackEnded()
+					}
 					vp = a.player.video
 					attached = a.hasCurrentAttachedVideo()
 					pos = a.currentPlayerPositionAt(now)
@@ -10216,11 +11154,14 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 				}
 			}
 			if attached && vp != nil {
-				if vp.Ready() && canRecover && vp.Playing() && !vp.Buffering() {
+				if vp.Ready() && canRecover && vp.Playing() && !vp.Buffering() &&
+					a.notePlaybackProgressSample(vp.Position()) {
+					// Only a playhead that advanced past this load's first
+					// sample refills the route and playlist budgets; a failing
+					// route stuck on a static non-zero position must not cycle.
 					ex.routeFailoverHops = 0
-					if vp.Position() > a.player.videoStartPos {
-						a.player.autoNextHops = 0
-					}
+					ex.routeZeroProgressHops = 0
+					a.player.autoNextHops = 0
 				}
 				liveDur = vp.Duration()
 				if liveDur > 0 {
@@ -10288,9 +11229,26 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 	if !relayStallObserved {
 		ex.relayProgressSince = time.Time{}
 	}
-	// A paused native backend may publish the keyframe once and then go quiet.
-	if seek := a.player.pendingSeek; seek != nil && !seek.appliedAt.IsZero() && seek.target > seek.from {
-		if wait := seek.appliedAt.Add(playerSeekKeyframeGrace).Sub(now); wait > 0 {
+	// A paused or non-seekable backend may settle on a keyframe once or ignore
+	// the seek entirely; schedule wakeups for both the keyframe grace and the
+	// rejected-seek timeout so the seekbar never remains visually pinned. A
+	// seek deferred for the initial HLS probe gets the same treatment: the
+	// bounded hold deadline must wake the paused frame clock so an expired
+	// seek clears on time instead of waiting for the next input.
+	if seek := a.player.pendingSeek; seek != nil {
+		var deadline time.Time
+		switch {
+		case !seek.appliedAt.IsZero():
+			deadline = seek.appliedAt.Add(playerSeekRejectTimeout)
+			if seek.target > seek.from {
+				if grace := seek.appliedAt.Add(playerSeekKeyframeGrace); grace.After(now) && grace.Before(deadline) {
+					deadline = grace
+				}
+			}
+		case seek.needsApply && !seek.deferredAt.IsZero():
+			deadline = seek.deferredAt.Add(nativeHLSProbeSeekHoldTimeout)
+		}
+		if wait := deadline.Sub(now); wait > 0 {
 			c.After(wait)
 		}
 	}
@@ -11343,21 +12301,23 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 									}
 								}).ID("playback-speed")
 								m.Separator()
-								if m.Item(tr("查看节目单")).Chosen() {
-									if a.hasPlayerCompanionWindows() {
-										a.openPlayerEPGWindow()
-									} else {
-										a.player.drawerTab = 1
-										a.player.drawerOpen = true
+								if !miniChrome() || a.hasPlayerCompanionWindows() {
+									if m.Item(tr("查看节目单")).Chosen() {
+										if a.hasPlayerCompanionWindows() {
+											a.openPlayerEPGWindow()
+										} else if !miniChrome() {
+											a.player.drawerTab = 1
+											a.player.drawerOpen = true
+										}
 									}
 								}
-								if len(routes) > 1 {
+								if !miniChrome() && len(routes) > 1 {
 									if m.Item(fmt.Sprintf("%s (%d)", tr("备选线路"), len(routes))).Chosen() {
 										a.player.drawerTab = 2
 										a.player.drawerOpen = true
 									}
 								}
-								if len(a.player.playlist) > 1 {
+								if !miniChrome() && len(a.player.playlist) > 1 {
 									if m.Item(tr("频道列表")).Checked(a.player.drawerOpen && a.player.drawerTab == 3).Chosen() {
 										if a.player.drawerOpen && a.player.drawerTab == 3 {
 											a.player.drawerOpen = false
@@ -11601,7 +12561,8 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 			}
 			ex.volumeDragging = volDragging
 			// Non-blocking floating companion panel inside pw-canvas (below transparent top bar, above bottom controls).
-			if a.player.drawerOpen {
+			// Never render in-window drawers inside the compact mini window.
+			if a.player.drawerOpen && !miniChrome() {
 				// A drawer and the volume capsule never share the screen.
 				a.player.volumePopoverOpen = false
 				a.renderPlayerCompanionPanel(c, routes, bar)
@@ -11737,6 +12698,7 @@ func (a *app) renderPlayerCompanionWindow(c *ui.Context, title, scrollKey string
 
 // playerInfoWindowView renders the independent channel information window.
 func (a *app) playerInfoWindowView(c *ui.Context) {
+	a.tickPlayerLiveEPG(c)
 	a.renderPlayerCompanionWindow(c, i18n.T(a.settings.language, "频道信息"), "pw-info-win-scroll", func() {
 		a.renderPlayerInfoBody(c, true)
 	})
@@ -11744,6 +12706,7 @@ func (a *app) playerInfoWindowView(c *ui.Context) {
 
 // playerEPGWindowView renders the independent 节目单 companion window (APTV 26-player-epg.png).
 func (a *app) playerEPGWindowView(c *ui.Context) {
+	a.tickPlayerLiveEPG(c)
 	a.renderPlayerCompanionWindow(c, i18n.T(a.settings.language, "节目单"), "pw-epg-win-scroll", func() {
 		a.renderPlayerEPGDrawerPadded(c, 14, 16, 22, 16)
 	})
@@ -11912,6 +12875,8 @@ func (a *app) currentSubtitleStreamTarget(playURL string, forASR bool) (target, 
 		if source.CanonicalOrigin(target) != source.CanonicalOrigin(stalkerPortal) {
 			hdrs = source.StripCredentialHeaders(hdrs)
 		}
+	} else {
+		_, hdrs = a.scopePlaybackHeadersForTarget(cfg, activeCh, target, "", hdrs)
 	}
 	var proxyErr error
 	proxyURL, proxyErr = a.resolveProxyURLForChannel(cfg, activeCh)
@@ -12031,7 +12996,7 @@ func (a *app) renderSubtitleBubbleWithFullscreen(c *ui.Context, origText, transT
 
 func (a *app) renderSubtitleStatusPill(c *ui.Context, status string) {
 	ui.Box(c).MaxWidth(480).Padding(4, 12).Radius(6).Background(ui.Hex("#000000").Alpha(0.68)).Children(func() {
-		ui.Text(c, i18n.T(a.settings.language, status)).FontSize(12).TextColor(ui.Hex("#D4D4D8"))
+		ui.Text(c, status).FontSize(12).TextColor(ui.Hex("#D4D4D8"))
 	})
 }
 
@@ -12887,6 +13852,9 @@ func (a *app) normalizePlayerEPGSelectedDay(dayList []epgDayMeta, dayBuckets map
 			a.player.epgSelectedDay = key
 			return
 		}
+		// The pinned historical day rolled off the strip (e.g. past midnight);
+		// clear it so today's live guide takes over cleanly.
+		a.playerExtra().epgSelectedDate = time.Time{}
 	}
 	if seen[todayKey] {
 		a.player.epgSelectedDay = todayKey
@@ -12968,7 +13936,7 @@ func (a *app) renderPlayerEPGDrawerPadded(c *ui.Context, padTop, padRight, padBo
 	cfgCatchup, cfgSource := catchupConfigDefaults(cfg, activeCh)
 	canCatchup := activeCh != nil && player.SupportsCatchup(activeCh, cfgCatchup, cfgSource)
 	hasPrograms := a.player.epgResult != nil && len(a.player.epgResult.Programs) > 0
-	now := time.Now()
+	now := playerEPGNow()
 	curProg, _ := a.currentAndNextLiveEPGAt(now)
 	hasFooter := hasPrograms && curProg != nil && curProg.Title != ""
 
@@ -13709,36 +14677,41 @@ func (a *app) buildPlayerCanvasMenu(c *ui.Context, m *ui.Menu) {
 	}
 	m.Separator()
 
+	mini := a.player.miniMode && !a.player.fullScreen
 	if a.player.channel != nil && m.Item(tr("在分屏中打开")).Chosen() {
 		a.openChannelInSplitAtRoute(a.player.channel, a.player.configID, a.player.activeRoute)
 	}
-	if m.Item(tr("投屏")).Checked(a.player.dlnaModalOpen).Chosen() {
-		if a.dlnaCtrl != nil && a.player.dlnaStatus.State != dlna.CastStopping {
-			a.player.dlnaStatus = a.dlnaCtrl.Status()
+	if !mini || a.hasPlayerCompanionWindows() {
+		if m.Item(tr("投屏")).Checked(a.player.dlnaModalOpen).Chosen() {
+			if a.dlnaCtrl != nil && a.player.dlnaStatus.State != dlna.CastStopping {
+				a.player.dlnaStatus = a.dlnaCtrl.Status()
+			}
+			a.startDLNADiscoveryAsync()
+			if a.hasPlayerCompanionWindows() {
+				a.openPlayerCastWindow()
+			} else if !mini {
+				a.player.dlnaModalOpen = true
+			}
 		}
-		a.startDLNADiscoveryAsync()
-		if a.hasPlayerCompanionWindows() {
-			a.openPlayerCastWindow()
-		} else {
-			a.player.dlnaModalOpen = true
+		if m.Item(tr("查看节目单")).Chosen() {
+			if a.hasPlayerCompanionWindows() {
+				a.openPlayerEPGWindow()
+			} else if !mini {
+				a.player.drawerTab = 1
+				a.player.drawerOpen = true
+			}
 		}
-	}
-	if m.Item(tr("查看节目单")).Chosen() {
-		if a.hasPlayerCompanionWindows() {
-			a.openPlayerEPGWindow()
-		} else {
-			a.player.drawerTab = 1
-			a.player.drawerOpen = true
-		}
-	}
-	if m.Item(tr("简介")).Checked(a.player.drawerOpen && a.player.drawerTab == 0).Chosen() {
-		if a.hasPlayerCompanionWindows() {
-			a.openPlayerInfoWindow()
-		} else if a.player.drawerOpen && a.player.drawerTab == 0 {
-			a.player.drawerOpen = false
-		} else {
-			a.player.drawerTab = 0
-			a.player.drawerOpen = true
+		if m.Item(tr("简介")).Checked(a.player.drawerOpen && a.player.drawerTab == 0).Chosen() {
+			if a.hasPlayerCompanionWindows() {
+				a.openPlayerInfoWindow()
+			} else if !mini {
+				if a.player.drawerOpen && a.player.drawerTab == 0 {
+					a.player.drawerOpen = false
+				} else {
+					a.player.drawerTab = 0
+					a.player.drawerOpen = true
+				}
+			}
 		}
 	}
 	m.Separator()
@@ -13995,13 +14968,14 @@ func (a *app) renderPlayerDLNABody(c *ui.Context, isVOD bool, dur time.Duration,
 						}
 					})
 				})
-				if isVOD && dur > 0 {
+				castSeekable, castDur := a.activeDLNACastSeekWindow(isVOD, dur)
+				if castSeekable && castDur > 0 {
 					ui.Row(c).Gap(8).AlignItems(ui.Center).FillWidth().Children(func() {
 						ui.Text(c, tr("进度")).FontSize(11.5).TextColor(tk.TextDescription)
 						ui.Column(c).Grow(1).MinWidth(0).Children(func() {
 							seekSl := choice.Slider(c.Key("dlna-seek"), &a.player.dlnaSeekPos, choice.SliderProps{Min: 0, Max: 1, Disabled: controlsDisabled}).Label(tr("进度"))
 							if seekSl.Changed() && !controlsDisabled {
-								target := time.Duration(a.player.dlnaSeekPos * float64(dur))
+								target := time.Duration(a.player.dlnaSeekPos * float64(castDur))
 								a.queueDLNASeekAsync(target)
 							}
 						})

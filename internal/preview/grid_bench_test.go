@@ -1,6 +1,7 @@
 package preview
 
 import (
+	"context"
 	"image"
 	"image/jpeg"
 	"os"
@@ -25,7 +26,7 @@ func BenchmarkFullCacheCommit(b *testing.B) {
 		if err := os.WriteFile(p, []byte{1}, 0600); err != nil {
 			b.Fatal(err)
 		}
-		m.noteDiskCommitLocked(p, maxDiskCacheFiles, maxDiskCacheBytes)
+		m.noteDiskCommitLocked(p, true, maxDiskCacheFiles, maxDiskCacheBytes)
 	}
 }
 
@@ -110,6 +111,14 @@ func TestRequestThumbnailUnknownIndexAndFullQueue(t *testing.T) {
 	m.diskMu.Unlock()
 	if captures != 0 {
 		t.Fatalf("overflow submitted %d unverified captures", captures)
+	}
+	// Drain every background worker before the test's temporary directory is
+	// removed; otherwise a late warmup worker races temp-dir cleanup and fails
+	// the test with an unrelated "directory not empty" style error.
+	drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := m.Wait(drainCtx); err != nil {
+		t.Fatalf("background workers did not drain: %v", err)
 	}
 }
 

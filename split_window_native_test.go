@@ -269,8 +269,10 @@ func splitNativeFakeRenders(f *fakeNativePlayerSurface) []fakeRenderCall {
 // live tile opens on the platform engine with the channel's HTTP identity and
 // the window's transport/decode switches, renders through the surface, and
 // uses a zero-FFmpeg proxy on Windows. The request comes from the shared APTV
-// Ch. 7.1 policy, so HomePod audio advance, the buffer clamp, and the main
-// player's rate all land on the tile exactly as they do in the single player.
+// Ch. 7.1 policy, so HomePod audio advance and the buffer clamp land on the
+// tile exactly as they do in the single player. Speed is the one deliberate
+// difference: a split tile always starts at 1x instead of inheriting the
+// single player's VOD rate choice.
 func TestSplitNativeTileOpensInProcessSurface(t *testing.T) {
 	a := splitNativeTestApp(t)
 	fake := newFakeNativePlayerSurface("test-native")
@@ -366,8 +368,8 @@ func TestSplitNativeTileOpensInProcessSurface(t *testing.T) {
 	if req.Volume != 0.35 {
 		t.Fatalf("Open volume = %v, want the main player's 0.35", req.Volume)
 	}
-	if req.Rate != 1.5 {
-		t.Fatalf("Open rate = %v, want the main player's 1.5", req.Rate)
+	if req.Rate != 1 {
+		t.Fatalf("Open rate = %v, want normal 1x regardless of the main player's %v", req.Rate, rateValues[a.player.rateIdx])
 	}
 	if req.AudioDelayMs != -player.HomePodAudioDelayCompensationMs {
 		t.Fatalf("Open audio delay = %d, want only the HomePod advance", req.AudioDelayMs)
@@ -833,8 +835,8 @@ func TestSplitNativeEligibilityGates(t *testing.T) {
 
 	proxied := ch.Clone()
 	proxied[model.KeySOCKS5Proxy] = "127.0.0.1:1080"
-	if eligible(proxied) != (runtime.GOOS == "windows") {
-		t.Fatal("a channel with a custom proxy needs the relay's HTTP client")
+	if eligible(proxied) != splitNativeProxySessionSupported(runtime.GOOS) {
+		t.Fatal("a channel with a custom proxy needs a supported native proxy session or the relay")
 	}
 
 	invalidProxy := ch.Clone()
@@ -850,17 +852,17 @@ func TestSplitNativeEligibilityGates(t *testing.T) {
 	}
 
 	// The default app follows the system proxy; a channel that must bypass it
-	// needs the relay's own HTTP client, which the native engines lack.
+	// needs a supported native proxy session or the relay's HTTP client.
 	a.settings.useSystemHTTPProxy = false
-	if eligible(ch) != (runtime.GOOS == "windows") {
-		t.Fatal("a channel that must bypass the system proxy needs the relay")
+	if eligible(ch) != splitNativeProxySessionSupported(runtime.GOOS) {
+		t.Fatal("a channel that must bypass the system proxy needs a supported native proxy session or the relay")
 	}
 	a.settings.useSystemHTTPProxy = true
 
 	credentialed := ch.Clone()
 	credentialed[model.KeyHTTPHeader] = "Authorization: Bearer secret"
-	if eligible(credentialed) != (runtime.GOOS == "windows") {
-		t.Fatal("origin-scoped credential headers require the relay's scoped HTTP client")
+	if eligible(credentialed) != splitNativeProxySessionSupported(runtime.GOOS) {
+		t.Fatal("origin-scoped credential headers require a supported native proxy session or the relay")
 	}
 
 	safeHeader := ch.Clone()

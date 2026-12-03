@@ -270,7 +270,7 @@ func TestWave16LaneBDeepLinkIgnoredDuringShutdown(t *testing.T) {
 func TestWave16LaneBDeepLinkLocalizesPlaybackLabels(t *testing.T) {
 	for _, tc := range []struct{ language, name, group string }{
 		{"English", "Deep Link Playback", "Quick Play"},
-		{"日本語", "Deep Link Playback", "クイック再生"},
+		{"日本語", "ディープリンク再生", "クイック再生"},
 	} {
 		t.Run(tc.language, func(t *testing.T) {
 			a := newApp()

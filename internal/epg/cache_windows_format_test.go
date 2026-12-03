@@ -41,7 +41,7 @@ func TestFailedGuidePublishRestoresExactHopFile(t *testing.T) {
 	}
 	// Fail after the hop replacement, during publication of the staged guide.
 	m.maxDiskBytes = 0
-	m.publishCacheFilesLocked(key, filepath.Join(dir, "missing"), "", map[string]string{"new": "hop"})
+	m.publishCacheFilesLocked(key, filepath.Join(dir, "missing"), "", map[string]string{"https://guide.test/hop": "http://proxy.test:8080"}, false)
 	if data, err := os.ReadFile(dst + hopsSuffix); err != nil || string(data) != old {
 		t.Fatalf("old policy lost: size %d, %v", len(data), err)
 	}
@@ -52,8 +52,20 @@ func TestFailedGuidePublishRestoresExactHopFile(t *testing.T) {
 		t.Fatalf("rollback marker: %v", err)
 	}
 	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) != 2 {
-		t.Fatalf("staging leftovers: %v %v", entries, err)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var leftovers []string
+	for _, entry := range entries {
+		// The advisory cache-directory lock file is coordination state, not a
+		// staging leftover, and persists across publications by design.
+		if entry.Name() == cacheDirLockName {
+			continue
+		}
+		leftovers = append(leftovers, entry.Name())
+	}
+	if len(leftovers) != 2 {
+		t.Fatalf("staging leftovers: %v", leftovers)
 	}
 }
 
@@ -73,7 +85,7 @@ func TestGuideURLSidecarReplacedWithoutChangingLinkedFile(t *testing.T) {
 	if err := os.WriteFile(staged, []byte("new guide"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	m.publishCacheFilesLocked(key, staged, "https://example.test/guide.xml", nil)
+	m.publishCacheFilesLocked(key, staged, "https://example.test/guide.xml", nil, false)
 	if data, err := os.ReadFile(original); err != nil || string(data) != "original" {
 		t.Fatalf("linked source changed: %s, %v", data, err)
 	}
@@ -123,7 +135,7 @@ func TestGuideKeepsPriorEntryWhenURLPublicationFails(t *testing.T) {
 	if err := os.WriteFile(staged, []byte("new guide"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	m.publishCacheFilesLocked(key, staged, "https://example.test/guide.xml", nil)
+	m.publishCacheFilesLocked(key, staged, "https://example.test/guide.xml", nil, false)
 	if got, err := os.ReadFile(dst); err != nil || string(got) != "old guide" {
 		t.Fatalf("previous guide = %q, %v", got, err)
 	}

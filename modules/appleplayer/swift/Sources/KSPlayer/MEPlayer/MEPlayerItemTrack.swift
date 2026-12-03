@@ -22,6 +22,7 @@ protocol PlayerItemTrackProtocol: CapacityProtocol, AnyObject {
     var delegate: CodecCapacityDelegate? { get set }
     func decode()
     func seek(time: TimeInterval)
+    func flushDecodedFrames(seekTarget: TimeInterval, onPresentationTimeline: Bool)
     func putPacket(packet: Packet)
     func signalEndOfFile()
     func finishSynchronousDecoding()
@@ -37,9 +38,46 @@ private enum PacketDisposition {
 
 class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomStringConvertible {
     fileprivate var _seekTime = 0.0
+    private var seekOnPresentationTimeline = false
     var seekTime: TimeInterval {
         get { stateLock.withLock { _seekTime } }
-        set { stateLock.withLock { _seekTime = newValue } }
+        set {
+            stateLock.withLock {
+                _seekTime = newValue
+            seekOnPresentationTimeline = false
+                resetVideoSeekPreview()
+            }
+        }
+    }
+    // Keep the latest preroll frame for an EOF preview if no frame reaches
+    // the seek target. It never enters the playback queue. Guarded by stateLock.
+    private var lastVideoFrameBeforeSeek: VideoVTBFrame?
+    private var hasVideoFrameAtOrAfterSeek = false
+    private var lastPacketDecodeTime: TimeInterval?
+    // Advances under decoderLock once delayed output in the old segment
+    // has drained. Packet callbacks capture their segment at submission.
+    private var segmentEpoch: UInt64 = 0
+    private var presentationOffset = CMTime.zero
+    // Set before publishing the track. These demuxers can restart DTS at a
+    // segment boundary without restarting the track.
+    var timestampsMayDiscontinue = false
+    var eofVideoPreviewFrame: VideoVTBFrame? {
+        stateLock.withLock { _isEndOfFile && _state == .finished ? lastVideoFrameBeforeSeek : nil }
+    }
+
+    fileprivate func resetVideoSeekPreview() {
+        lastVideoFrameBeforeSeek = nil
+        hasVideoFrameAtOrAfterSeek = false
+        lastPacketDecodeTime = nil
+    }
+
+    func discardVideoPreviewFrame(_ frame: VideoVTBFrame) {
+        stateLock.withLock {
+            if lastVideoFrameBeforeSeek === frame {
+                lastVideoFrameBeforeSeek = nil
+            }
+        }
+        outputRenderQueue.removeAll { ($0 as? VideoVTBFrame) === frame }
     }
     fileprivate let options: KSOptions
     fileprivate let decoderLock = NSRecursiveLock()
@@ -83,7 +121,7 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
             stateLock.lock()
             _state = newValue
             if newValue == .finished {
-                _seekTime = 0
+                if mediaType != .video { _seekTime = 0 }
                 latestSubtitleStart = nil
             }
             stateLock.unlock()
@@ -102,7 +140,7 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
         }
         _state = newState
         if newState == .finished {
-            _seekTime = 0
+            if mediaType != .video { _seekTime = 0 }
             latestSubtitleStart = nil
         }
         stateLock.unlock()
@@ -161,7 +199,7 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
         stateLock.withLock {
             if _isEndOfFile, _state == .decoding || _state == .flush {
                 _state = .finished
-                _seekTime = 0
+                if mediaType != .video { _seekTime = 0 }
                 latestSubtitleStart = nil
             }
         }
@@ -223,6 +261,8 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
                 decoderLock.unlock()
                 return
             }
+            _seekTime = 0
+            resetVideoSeekPreview()
             let bufferedPackets = loopPackets
             let batchGeneration = loopPacketsGeneration
             loopPackets.removeAll()
@@ -321,13 +361,15 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
         flushDecodedFrames(seekTarget: options.isAccurateSeek ? time : 0)
     }
 
-    func flushDecodedFrames(seekTarget: TimeInterval = 0) {
+    func flushDecodedFrames(seekTarget: TimeInterval = 0, onPresentationTimeline: Bool = false) {
         stateLock.lock()
         guard _state != .closed else {
             stateLock.unlock()
             return
         }
         _seekTime = seekTarget
+        seekOnPresentationTimeline = onPresentationTimeline
+        resetVideoSeekPreview()
         _isEndOfFile = false
         _isLoopModel = false
         // A seek replaces the timeline: next-cycle packets buffered for the
@@ -399,6 +441,7 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
             loopPackets.removeAll()
             loopPacketsGeneration &+= 1
             latestSubtitleStart = nil
+            resetVideoSeekPreview()
         }
         outputRenderQueue.shutdown()
         shutdownDecoders()
@@ -487,9 +530,32 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
                 return OutputDecision(shouldOutput: true, supersededOpenCueStart: nil)
             }
             if _seekTime > 0 {
-                let seekTime = _seekTime
+                let offset = seekOnPresentationTimeline ? (frame as? PlaybackFrame)?.presentationOffset.seconds ?? 0 : 0
+                let seekTime = _seekTime - offset
+                if let videoFrame = frame as? VideoVTBFrame {
+                    // VideoToolbox can deliver an older PTS after an eligible
+                    // frame, including while the decoder is finishing at EOF.
+                    let reachesTarget = frame.seconds >= seekTime
+                    if reachesTarget {
+                        hasVideoFrameAtOrAfterSeek = true
+                        lastVideoFrameBeforeSeek = nil
+                    } else if !hasVideoFrameAtOrAfterSeek,
+                              frame.seconds.isFinite,
+                              lastVideoFrameBeforeSeek.map({ $0.seconds < frame.seconds }) ?? true {
+                        lastVideoFrameBeforeSeek = videoFrame
+                    }
+                    return OutputDecision(shouldOutput: reachesTarget, supersededOpenCueStart: nil)
+                }
+                if let audioFrame = frame as? AudioFrame {
+                    guard audioFrame.trimSamples(before: seekTime) else {
+                        return OutputDecision(shouldOutput: false, supersededOpenCueStart: nil)
+                    }
+                    _seekTime = 0
+                    return OutputDecision(shouldOutput: true, supersededOpenCueStart: nil)
+                }
                 let (timestamp, overflow) = frame.timestamp.addingReportingOverflow(frame.duration)
-                guard !overflow, timestamp > 0, frame.timebase.cmtime(for: timestamp).seconds >= seekTime else {
+                let overlapsTarget = !overflow && timestamp > 0 && frame.timebase.cmtime(for: timestamp).seconds >= seekTime
+                guard overlapsTarget else {
                     return OutputDecision(shouldOutput: false, supersededOpenCueStart: nil)
                 }
                 _seekTime = 0
@@ -502,9 +568,12 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     private func enqueue(
         _ frame: MEFrame,
         from assetTrack: FFmpegAssetTrack,
+        segmentEpoch: UInt64,
+        presentationOffset: CMTime,
         isCurrent: () -> Bool,
         loopBatchGeneration: UInt64? = nil
     ) {
+        (frame as? PlaybackFrame)?.presentationOffset = presentationOffset
         let decision = outputDecision(
             for: frame,
             from: assetTrack,
@@ -523,7 +592,7 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
         }
         guard decision.shouldOutput else { return }
         if let frame = frame as? Frame {
-            self.outputRenderQueue.push(frame) {
+            self.outputRenderQueue.push(frame, segmentEpoch: segmentEpoch) {
                 let state = self.state
                 return state != .flush && state != .closed && isCurrent()
                     && (loopBatchGeneration.map { self.loopBatchIsCurrent($0) } ?? true)
@@ -541,13 +610,19 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     /// takes decoderLock to flush the codec. Check validity at both boundaries.
     fileprivate func drainDecoders(whileValid: () -> Bool) {
         decoderLock.withLock {
-            for case let decoder as FFmpegDecode in decoderMap.values where decoder.assetTrack.isEnabled {
-                decoder.drain(whileValid: whileValid) { result in
-                    switch result {
-                    case let .success(frame):
-                        self.enqueue(frame, from: decoder.assetTrack, isCurrent: { true })
-                    case let .failure(error):
-                        self.failDecoding(error)
+            for decoder in decoderMap.values {
+                guard whileValid() else { break }
+                if let decoder = decoder as? VideoToolboxDecode {
+                    decoder.drain()
+                } else if let decoder = decoder as? FFmpegDecode, decoder.assetTrack.isEnabled {
+                    decoder.drain(whileValid: whileValid) { result in
+                        switch result {
+                        case let .success(frame):
+                            self.enqueue(frame, from: decoder.assetTrack, segmentEpoch: self.segmentEpoch,
+                                         presentationOffset: self.presentationOffset, isCurrent: { true })
+                        case let .failure(error):
+                            self.failDecoding(error)
+                        }
                     }
                 }
             }
@@ -591,6 +666,45 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     /// (NaN fails every comparison, so no later window ever reset it).
     var bitrate: Double {
         bitrateLock.withLock { _bitrate }
+    }
+
+    // Called under decoderLock, in each track's packet order. Use DTS to
+    // distinguish a timestamp reset from reordered video preroll. For
+    // audio, PTS also works when DTS is absent. Drain delayed frames
+    // under the old cutoff before decoding the new epoch's first packet.
+    private func handleTimestampDiscontinuity(at packet: Packet) {
+        guard timestampsMayDiscontinue, let corePacket = packet.corePacket else { return }
+        let dts = corePacket.pointee.dts
+        let timestamp = dts == Int64.min && mediaType == .audio ? corePacket.pointee.pts : dts
+        guard timestamp != Int64.min else { return }
+        let seconds = packet.timebase.cmtime(for: timestamp).seconds
+        guard seconds.isFinite else { return }
+        // The HLS presentation timeline anchored a discontinuity here. Drain
+        // delayed frames of the old epoch before this packet, so a decoder's
+        // reordered output keeps its original offset instead of inheriting the
+        // new one.
+        let startsTimelineDiscontinuity = packet.startsTimestampDiscontinuity
+        let batch = stateLock.withLock { () -> UInt64? in
+            guard _state == .decoding,
+                  startsTimelineDiscontinuity || _seekTime > 0 || mediaType == .video else { return nil }
+            defer { lastPacketDecodeTime = seconds }
+            guard let previous = lastPacketDecodeTime,
+                  startsTimelineDiscontinuity || seconds < previous || (_seekTime > 0 && seconds - previous > 10) else { return nil }
+            return loopPacketsGeneration
+        }
+        guard let batch else { return }
+        drainDecoders { self.state == .decoding && self.loopBatchIsCurrent(batch) }
+        let didEndEpoch = stateLock.withLock {
+            guard _state == .decoding, loopPacketsGeneration == batch else { return false }
+            if !seekOnPresentationTimeline { _seekTime = 0 }
+            resetVideoSeekPreview()
+            lastPacketDecodeTime = seconds
+            return true
+        }
+        if didEndEpoch {
+            segmentEpoch &+= 1
+            decoderMap.values.forEach { $0.doFlushCodec() }
+        }
     }
 
     fileprivate func doDecode(packet: Packet, loopBatchGeneration: UInt64? = nil) {
@@ -637,6 +751,11 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
         // A packet may already have been popped when a live audio switch
         // flushes the queue. Its disabled stream must not refill that queue.
         guard assetTrack.mediaType != .audio || assetTrack.isEnabled else { return }
+        handleTimestampDiscontinuity(at: packet)
+        guard state == .decoding else { return }
+        let segmentEpoch = self.segmentEpoch
+        let presentationOffset = packet.presentationOffset
+        self.presentationOffset = presentationOffset
         let trackID = packet.assetTrack.trackID
         var decoder = decoderMap.value(for: trackID, default: makeDecode(assetTrack: packet.assetTrack))
         if let fixedFormat = decoder as? VideoToolboxDecode, fixedFormat.retireIfFormatChanged(packet: packet) {
@@ -665,7 +784,9 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
                 if usesVideoToolbox {
                     self.noteHardwareFrame(isCurrent: isCurrent, loopBatchGeneration: loopBatchGeneration)
                 }
-                self.enqueue(frame, from: assetTrack, isCurrent: isCurrent, loopBatchGeneration: loopBatchGeneration)
+                self.enqueue(frame, from: assetTrack, segmentEpoch: segmentEpoch,
+                             presentationOffset: presentationOffset, isCurrent: isCurrent,
+                             loopBatchGeneration: loopBatchGeneration)
             } catch {
                 KSLog("Decoder did Failed : \(error)")
                 guard usesVideoToolbox else {
@@ -770,6 +891,8 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
                 stateLock.unlock()
                 queue.wake()
             } else if let loopPacketQueue {
+                _seekTime = 0
+                resetVideoSeekPreview()
                 _packetQueue = loopPacketQueue
                 self.loopPacketQueue = nil
                 stateLock.unlock()
@@ -887,7 +1010,7 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
                     stateLock.withLock {
                         if _state == .decoding, _isEndOfFile, _packetQueue === queue, queue.count == 0 {
                             _state = .finished
-                            _seekTime = 0
+                            if mediaType != .video { _seekTime = 0 }
                             latestSubtitleStart = nil
                         }
                     }
@@ -904,9 +1027,9 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
         }
     }
 
-    override func flushDecodedFrames(seekTarget: TimeInterval) {
+    override func flushDecodedFrames(seekTarget: TimeInterval, onPresentationTimeline: Bool = false) {
         packetFlushLock.withLock {
-            super.flushDecodedFrames(seekTarget: seekTarget)
+            super.flushDecodedFrames(seekTarget: seekTarget, onPresentationTimeline: onPresentationTimeline)
             let queues = stateLock.withLock {
                 let queues = (_packetQueue, loopPacketQueue)
                 loopPacketQueue = nil
@@ -921,6 +1044,7 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
     override func shutdown() {
         stateLock.lock()
         _state = .closed
+        resetVideoSeekPreview()
         let op = decodeOperation
         let queue = _packetQueue
         let loopQueue = loopPacketQueue

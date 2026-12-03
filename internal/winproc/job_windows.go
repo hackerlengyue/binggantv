@@ -19,20 +19,37 @@ func StartInKillOnCloseJob(cmd *exec.Cmd) (func(), error) {
 	return startInJob(cmd, true)
 }
 
-// StartInOptionalJob also supports hosts that prohibit a nested job. The
-// caller's normal cancellation policy remains in effect in that case.
+// StartInOptionalJob also supports hosts that prohibit a nested job. Its
+// fallback, used only when a job cannot be created, can signal the process tree
+// while the root is still alive; it cannot reap descendants after the root
+// exits. Callers that may spawn descendants must use StartInKillOnCloseJob,
+// because only a Job Object retains descendant ownership across root exit.
 func StartInOptionalJob(cmd *exec.Cmd) (func(), error) {
 	return startInJob(cmd, false)
 }
 
-// WaitInJob releases the job as soon as the root process exits, before Wait
-// joins the os/exec pipe copiers. A descendant may still own the write end.
+// WaitInJob releases the process guard as soon as the root process exits,
+// before Wait joins the os/exec pipe copiers (a descendant may still own the
+// write end). For a kill-on-close job the release terminates every surviving
+// descendant. An optional-job fallback release can only signal the tree while
+// the root is alive; once the root has exited it is a documented no-op, so
+// callers that need post-exit descendant cleanup must start the command with
+// StartInKillOnCloseJob.
 func WaitInJob(cmd *exec.Cmd, release func()) error {
+	if release == nil {
+		release = func() {}
+	}
+	if cmd == nil {
+		release()
+		return errors.New("nil subprocess")
+	}
 	var exited bool
-	_ = cmd.Process.WithHandle(func(h uintptr) {
-		status, err := windows.WaitForSingleObject(windows.Handle(h), windows.INFINITE)
-		exited = err == nil && status == windows.WAIT_OBJECT_0
-	})
+	if cmd.Process != nil {
+		_ = cmd.Process.WithHandle(func(h uintptr) {
+			status, err := windows.WaitForSingleObject(windows.Handle(h), windows.INFINITE)
+			exited = err == nil && status == windows.WAIT_OBJECT_0
+		})
+	}
 	if exited {
 		release()
 	} else {
@@ -73,7 +90,7 @@ func startInJob(cmd *exec.Cmd, required bool) (func(), error) {
 		if err := cmd.Start(); err != nil {
 			return nil, err
 		}
-		return func() {}, nil
+		return optionalJobFallbackRelease(cmd), nil
 	}
 	release := sync.OnceFunc(func() { _ = windows.CloseHandle(job) })
 
@@ -103,6 +120,7 @@ func startInJob(cmd *exec.Cmd, required bool) (func(), error) {
 		return nil, err
 	}
 	var setupErr error
+	jobAssigned := false
 	handleErr := cmd.Process.WithHandle(func(handle uintptr) {
 		process := windows.Handle(handle)
 		if err := windows.AssignProcessToJobObject(job, process); err != nil {
@@ -111,6 +129,8 @@ func startInJob(cmd *exec.Cmd, required bool) (func(), error) {
 				return
 			}
 			release() // host policy may forbid nesting
+		} else {
+			jobAssigned = true
 		}
 		setupErr = resumeHelperThread(process)
 	})
@@ -125,7 +145,22 @@ func startInJob(cmd *exec.Cmd, required bool) (func(), error) {
 	}
 	runCancel = true
 	close(startDone)
+	if !jobAssigned {
+		return optionalJobFallbackRelease(cmd), nil
+	}
 	return release, nil
+}
+
+// optionalJobFallbackRelease is the process-tree guard of last resort when the
+// host forbids job objects. It only has a live process tree to walk: once the
+// root has exited, killProcessTree reports os.ErrProcessDone and the release
+// intentionally does nothing. It never pretends to reap orphans that outlived
+// the root; callers requiring that guarantee must use StartInKillOnCloseJob.
+func optionalJobFallbackRelease(cmd *exec.Cmd) func() {
+	if cmd == nil {
+		return func() {}
+	}
+	return sync.OnceFunc(func() { _ = killProcessTree(cmd.Process) })
 }
 
 var ntGetNextThread = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtGetNextThread")

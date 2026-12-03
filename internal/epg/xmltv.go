@@ -261,7 +261,12 @@ func strictXMLTVPass(ctx context.Context, r io.Reader, limit int64) (*xmltvBuild
 // contiguous buffer, so the replayed payload is capped at maxLenientXMLTVBytes
 // rather than the full streaming limit.
 func parseXMLTVLenient(ctx context.Context, r io.Reader, limit int64, started time.Time, strictErr error, strict *xmltvBuilder) (*Guide, error) {
-	if limit > maxLenientXMLTVBytes {
+	// Remember whether the caller's own limit, rather than the tolerant rescan
+	// cap, bounds this read. A feed that stops at the caller's limit is
+	// genuinely oversized; one that only reaches the smaller lenient cap is a
+	// feed too large to salvage tolerantly.
+	cappedByLenient := limit > maxLenientXMLTVBytes
+	if cappedByLenient {
 		limit = maxLenientXMLTVBytes
 	}
 	reader, closeReader, err := openEPGReader(r)
@@ -289,6 +294,13 @@ func parseXMLTVLenient(ctx context.Context, r io.Reader, limit int64, started ti
 				strict = newXMLTVBuilder()
 			}
 			return strict.finish(started), nil
+		}
+		if !cappedByLenient {
+			// The cap that stopped the rescan is the caller's own limit, so the
+			// feed exceeds the limit it was given regardless of how malformed the
+			// strict pass found it. Reporting a lenient-scan failure here would
+			// misclassify an oversized response.
+			return nil, errXMLTVResponseTooLarge
 		}
 		return nil, lenientCaptureError(strictErr)
 	}

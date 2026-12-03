@@ -117,12 +117,38 @@ func resolveEXEOverride(path string) string {
 	return ""
 }
 
+// isReservedWindowsDeviceName reports whether name (with or without extensions,
+// e.g. "NUL.exe" or "COM1.foo.exe") names a Windows DOS device. Windows also
+// reserves the superscript variants COM¹–COM³ and LPT¹–LPT³.
+func isReservedWindowsDeviceName(name string) bool {
+	stem := name
+	if dot := strings.IndexByte(stem, '.'); dot >= 0 {
+		stem = stem[:dot]
+	}
+	stem = strings.TrimRight(stem, " ")
+	switch strings.ToUpper(stem) {
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
+		"COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+		"COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³":
+		return true
+	}
+	return false
+}
+
 func isEXEFile(path string) bool {
 	if !isAbsoluteDiscoveryRoot(path) || !strings.EqualFold(filepath.Ext(path), ".exe") {
 		return false
 	}
+	base := path
+	if i := strings.LastIndexAny(path, `/\`); i >= 0 {
+		base = path[i+1:]
+	}
+	if isReservedWindowsDeviceName(base) {
+		return false
+	}
 	info, err := os.Stat(path)
-	return err == nil && !info.IsDir()
+	return err == nil && info.Mode().IsRegular()
 }
 
 func mediaToolInstallPaths(name string) []string {

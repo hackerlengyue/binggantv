@@ -205,9 +205,10 @@ type wave7FusionSide struct {
 	seeks         int
 }
 
-func (p *wave7FusionSide) Ended() bool { return p.ended }
-func (p *wave7FusionSide) Play()       { p.paused = false }
-func (p *wave7FusionSide) Pause()      { p.paused = true }
+func (p *wave7FusionSide) Ended() bool   { return p.ended }
+func (p *wave7FusionSide) Playing() bool { return !p.paused && !p.ended }
+func (p *wave7FusionSide) Play()         { p.paused = false }
+func (p *wave7FusionSide) Pause()        { p.paused = true }
 func (p *wave7FusionSide) Seek(d time.Duration) {
 	p.seeks++
 	p.fusionStatusPlayable.Seek(d)

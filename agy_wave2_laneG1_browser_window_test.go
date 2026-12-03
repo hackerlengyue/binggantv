@@ -2,6 +2,7 @@ package main
 
 import (
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo"
 )
@@ -102,6 +103,11 @@ func TestAgyWave2LaneG1LoadURLSupersedesProvisionalReload(t *testing.T) {
 			if tc.liveView {
 				tab.webView = &mygo.WebView{}
 				tab.viewGen = 1
+				// A cleanup is queued only for a view a search has evaluated
+				// on; the fixture's live page carries the highlights a real
+				// Find would have recorded this epoch for.
+				st.findViewEpoch = map[*mygo.WebView]uint64{tab.webView: 1}
+				st.findViewSeq = 1
 			}
 			if req := laneG1DrainRequest(tab); st.claimBrowserManualDrain(&req) {
 				t.Fatal("provisional reload admitted a manual sniff")
@@ -112,7 +118,13 @@ func TestAgyWave2LaneG1LoadURLSupersedesProvisionalReload(t *testing.T) {
 			}
 			a.browserLoadURL(st, tab, tc.target)
 			if tc.liveView {
-				<-stopDone
+				// Bound the wait: a skipped cleanup must fail promptly instead
+				// of hanging the test's cleanup receive forever.
+				select {
+				case <-stopDone:
+				case <-time.After(2 * time.Second):
+					t.Fatal("a live view's explicit load did not clear its find highlights")
+				}
 			}
 			if tc.wantGuardClear {
 				if tab.snifferReloading {

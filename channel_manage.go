@@ -213,6 +213,30 @@ func (a *app) channelProbeCacheKey(cfg *model.Config, ch model.Channel) string {
 	return base + "#" + hex.EncodeToString(sum[:8])
 }
 
+// isCrossOriginXtreamChannel reports whether ch belongs to an Xtream config whose
+// playback URL targets a different scheme+host+port origin than the Xtream portal.
+// Portal-scoped credentials (Authorization, Cookie, Proxy-Authorization, Referer,
+// custom API keys) configured on the Xtream config must not leak to a cross-origin
+// direct_source or non-HTTP stream URL.
+func isCrossOriginXtreamChannel(cfg *model.Config, ch model.Channel) bool {
+	if cfg == nil || cfg.Type != model.ConfigTypeXtream || ch == nil {
+		return false
+	}
+	chURL := strings.TrimSpace(ch[model.KeyURL])
+	if chURL == "" {
+		return false
+	}
+	portalURL := strings.TrimSpace(cfg.RemoteURL)
+	if portalURL == "" {
+		portalURL = strings.TrimSpace(ch[model.KeyXtreamServer])
+	}
+	portalOrigin := source.CanonicalOrigin(portalURL)
+	if portalOrigin == "" {
+		return true
+	}
+	return source.CanonicalOrigin(chURL) != portalOrigin
+}
+
 // resolveChannelHeaders builds the 4-layer header map: channel > config > global custom > default UA.
 func (a *app) resolveChannelHeaders(cfg *model.Config, ch model.Channel) (ua, referer string, headers map[string]string) {
 	headers = make(map[string]string)
@@ -249,9 +273,14 @@ func (a *app) resolveChannelHeaders(cfg *model.Config, ch model.Channel) (ua, re
 	}
 
 	// 2. Config-level headers (never apply a live Stalker/Xtream config's headers to a saved
-	// snapshot pointing at a different portal/server or account, such as Recently Played after edit).
+	// snapshot pointing at a different portal/server or account, such as Recently Played after edit,
+	// and never attach portal-scoped credentials to an Xtream direct_source on a different origin).
 	if cfg != nil && !source.IsDetachedSourceSnapshot(cfg, ch) {
+		crossOriginXtream := isCrossOriginXtreamChannel(cfg, ch)
 		for k, v := range cfg.Headers {
+			if crossOriginXtream && source.IsCredentialHeader(k) {
+				continue
+			}
 			if strings.EqualFold(k, "User-Agent") && strings.TrimSpace(v) != "" {
 				ua = a.resolveUA(v)
 				continue
@@ -282,6 +311,17 @@ func (a *app) resolveChannelHeaders(cfg *model.Config, ch model.Channel) (ua, re
 			referer = cr
 			setCI("Referer", cr)
 		}
+	}
+	// 4. Origin scoping. SnapshotChannelWithSource materializes the source's
+	// origin-scoped credentials onto the channel itself, so Favorites, detached
+	// Recently Played snapshots, and Merge-config members carry Authorization,
+	// Cookie, Referer, and custom API keys even when cfg is nil or a Merge config.
+	// The portal origin is derived from the channel's own Xtream metadata (or its
+	// Merge member), and the same credential-header filter used for config headers
+	// is applied to the channel layer so a cross-origin direct_source never
+	// receives them.
+	if ch != nil {
+		referer, headers = a.scopePlaybackHeadersForTarget(cfg, ch, ch.URL(), referer, headers)
 	}
 	return ua, referer, headers
 }
@@ -2682,7 +2722,7 @@ func (a *app) runChannelLogoImport(scope channelLogoImportScope) {
 		// The picker blocks the window, not the app: the form may have been closed, reopened for
 		// another channel, or had its name edited while it was up. Only the exact form that
 		// started the import may take the logo, and the name captured then is the one it uses.
-		if !a.sameChannelLogoForm(scope) {
+		if !a.sameChannelLogoForm(scope) || a.channelModalBusy || a.addChannelModalWriteInFlight() {
 			a.setNotice(scope.staleNotice, true)
 			return
 		}
@@ -2704,12 +2744,13 @@ func (a *app) runChannelLogoImport(scope channelLogoImportScope) {
 // goroutine because it blocks until dismissed; the form scope and the button's localized texts
 // are captured here, on the UI thread, before it starts.
 func (a *app) renderChannelLogoImportButton(c *ui.Context) {
+	busy := a.channelModalBusy || a.addChannelModalWriteInFlight()
 	btn := action.Button(c.Key("ch-logo-import"), a.locText("导入本地台标..."), action.ButtonProps{
 		Variant: action.Default,
 		Size:    theme.Middle,
-	})
+	}).Disabled(busy)
 	btn.Tooltip(a.locText("从本地选择 png、jpg、jpeg 或 webp 图片，复制到内置台标目录"))
-	if btn.Clicked() {
+	if !busy && btn.Clicked() {
 		scope := a.captureChannelLogoImport()
 		go a.runChannelLogoImport(scope)
 	}
@@ -2951,17 +2992,147 @@ func (a *app) startupConfigPlaylist(cfg *model.Config) ([]model.Channel, int) {
 	return playlist, 0
 }
 
+// dlnaReceivedGroupTitle is the group the receiver gives every cast channel.
+const dlnaReceivedGroupTitle = "DLNA 接收"
+
+// keyDLNAReceivedHistory marks a Recently Played entry recorded from a DLNA
+// receiver cast. The entry keeps the renderer's raw URL (the guard proxy is
+// transient), so replay must know to route it through a new destination guard.
+const keyDLNAReceivedHistory = "dlna-received-history"
+
+// dlnaGuardLoopbackPlayURL reports whether raw has the shape of a destination-guard
+// playback URL (http://127.0.0.1:<port>/p/<token>[.ext]) rather than a user channel.
+func dlnaGuardLoopbackPlayURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Opaque != "" || !strings.EqualFold(u.Scheme, "http") {
+		return false
+	}
+	if !dlnaHostIsLoopback(u.Hostname()) {
+		return false
+	}
+	leaf, ok := strings.CutPrefix(u.Path, "/p/")
+	return ok && leaf != "" && !strings.Contains(leaf, "/")
+}
+
+// dlnaChannelHasCastProvenance reports whether ch was created by the DLNA
+// receiver (or recorded from one) rather than being an ordinary channel that
+// merely happens to look like a guard proxy URL.
+func dlnaChannelHasCastProvenance(ch model.Channel) bool {
+	if ch == nil {
+		return false
+	}
+	if strings.TrimSpace(ch[keyDLNAReceivedHistory]) == "1" {
+		return true
+	}
+	return strings.TrimSpace(ch[model.KeyGroupTitle]) == dlnaReceivedGroupTitle &&
+		strings.TrimSpace(ch[model.KeySourceDirectProxy]) == "1"
+}
+
+// dlnaReceivedHistoryChannel rewrites ch to the renderer's raw URL and records
+// explicit cast provenance so replay can reapply the destination guard.
+func dlnaReceivedHistoryChannel(ch model.Channel, origin string) model.Channel {
+	cp := ch.Clone()
+	cp[model.KeyURL] = origin
+	cp[keyDLNAReceivedHistory] = "1"
+	cp.RecomputeKey()
+	return cp
+}
+
+// sanitizeDLNARecentlyPlayedChannel replaces the transient loopback guard URL a DLNA
+// cast opened with the renderer's raw URL. The guard proxy lives only for the active
+// cast (settings_page.go stops it on Stop/unbind), so persisting 127.0.0.1:<port>/p/
+// <token> would leave a dead Recently Played entry that cannot be replayed.
+func (a *app) sanitizeDLNARecentlyPlayedChannel(ch model.Channel) model.Channel {
+	if a == nil || ch == nil {
+		return ch
+	}
+	raw := strings.TrimSpace(ch[model.KeyURL])
+	if raw == "" || a.dlnaLastReceivedURL == "" {
+		return ch
+	}
+	if v, ok := dlnaGuardProxies.Load(a); ok {
+		if p, ok := v.(*dlnaGuardProxy); ok && p != nil && p.localURL == raw && p.originURL != "" {
+			return dlnaReceivedHistoryChannel(ch, p.originURL)
+		}
+	}
+	// A stopped proxy is dropped from dlnaGuardProxies before the record lands.
+	// Only an exact match against the loopback URL the receiver actually served
+	// (host+port+path) may redirect the entry to the cast origin: an ordinary
+	// local relay can legitimately serve /p/<name>, so the URL shape alone is
+	// not proof.
+	if v, ok := dlnaGuardLastProxy.Load(a); ok {
+		if id, ok := v.(dlnaGuardProxyIdentity); ok && id.localURL == raw && id.originURL != "" {
+			return dlnaReceivedHistoryChannel(ch, id.originURL)
+		}
+	}
+	// Explicit cast provenance identifies the channel even after the proxy's
+	// exact URL is no longer known (for example a receiver restart).
+	if dlnaChannelHasCastProvenance(ch) && dlnaGuardLoopbackPlayURL(raw) {
+		return dlnaReceivedHistoryChannel(ch, a.dlnaLastReceivedURL)
+	}
+	return ch
+}
+
+// guardDLNAHistoryReplayChannel reapplies the DLNA destination guard when a
+// Recently Played entry recorded from a receiver cast is launched. The entry
+// stores the renderer's raw origin URL, so opening it through the ordinary
+// playback path would skip the guard that blocked loopback, link-local, IMDS,
+// and DNS-rebinding destinations during the original cast.
+func (a *app) guardDLNAHistoryReplayChannel(ch model.Channel) (model.Channel, bool) {
+	if a == nil || ch == nil || !dlnaChannelHasCastProvenance(ch) {
+		return ch, true
+	}
+	raw := strings.TrimSpace(ch[model.KeyURL])
+	if raw == "" {
+		return ch, false
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Opaque != "" {
+		a.setNotice(a.locText("播放失败：")+raw, true)
+		return ch, false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
+	if scheme != "http" && scheme != "https" {
+		// Non-HTTP casts were opened without a guard; keep that behavior.
+		return ch, true
+	}
+	host := parsed.Hostname()
+	if host == "" || dlnaHostIsLoopback(host) {
+		return ch, true
+	}
+	if !dlnaDestinationURLAllowed(parsed, dlnaHostIsPrivateLAN(host)) {
+		a.setNotice(a.locText("播放失败：")+raw, true)
+		return ch, false
+	}
+	guarded, proxyErr := a.ensureDLNAGuardProxyURL(a.dlnaRecvGen, raw)
+	if proxyErr != nil || guarded == "" {
+		a.setNotice(a.locText("播放失败：")+raw, true)
+		return ch, false
+	}
+	cp := ch.Clone()
+	cp[model.KeyURL] = guarded
+	cp[keyDLNAReceivedHistory] = "1"
+	cp.RecomputeKey()
+	return cp, true
+}
+
 // recordRecentlyPlayed persists a channel visit when showRecently or playback history is active.
 // Playback starts from the Player, Quick Play and Scan windows too, so the Channels page, which
 // lists 最近播放, is asked to repaint.
 func (a *app) recordRecentlyPlayed(cfgID string, ch model.Channel) {
-	if a.isShuttingDown() {
+	if a.isShuttingDown() || a.storeRestorePending.Load() {
 		return
 	}
+	expectedEpoch := a.storeEpoch.Load()
 	db := a.store
 	if db != nil {
-		// History recording must never wait for a restore on the UI thread.
+		// History recording must never wait for a restore on the UI thread or overwrite
+		// freshly restored rows during the commit→reload gap (storeRestorePending).
 		if !a.storeRestoreMu.TryRLock() {
+			return
+		}
+		if a.storeRestorePending.Load() || a.storeEpoch.Load() != expectedEpoch {
+			a.storeRestoreMu.RUnlock()
 			return
 		}
 		if !a.beginStoreWrite() {
@@ -2974,6 +3145,7 @@ func (a *app) recordRecentlyPlayed(cfgID string, ch model.Channel) {
 		}()
 	}
 	cfg := a.findConfigByID(cfgID)
+	ch = a.sanitizeDLNARecentlyPlayedChannel(ch)
 	ch = source.SnapshotChannelWithSource(ch, cfg)
 	if cfg != nil && cfgID != "" {
 		cfg.LastPlay = ch.Clone()
@@ -3270,10 +3442,49 @@ func (a *app) moveConfigOrder(id string, delta int) {
 }
 
 func (a *app) noticeChannelStoreWriteRefusal(err error) {
+	if errors.Is(err, errStoreRestorePending) {
+		msg := a.locText("正在导入...")
+		// A mutator and its UI caller may both report the same refusal; keep the
+		// standard notice single instead of stacking duplicate toasts.
+		if n := len(a.pendingToasts); n > 0 && a.pendingToasts[n-1].Title == msg {
+			a.invalidateOtherWindows()
+			return
+		}
+		a.setNotice(msg, true)
+		a.invalidateOtherWindows()
+		return
+	}
 	// beginUIStoreWrite already reports restore refusals.
 	if err.Error() == a.locText("应用正在退出") {
 		a.setNotice(err.Error(), true)
 	}
+}
+
+// beginRestoreGuardedUIStoreWrite admits a synchronous UI-thread store mutation
+// only when no backup restore is pending. beginUIStoreWrite's TryRLock serializes
+// against the import itself, but the commit→reload gap keeps storeRestorePending
+// true while storeRestoreMu is unlocked; a mutation admitted there would copy the
+// stale pre-restore in-memory snapshot over freshly restored rows. The pending flag
+// is re-read under the read lock (the same ordering recordRecentlyPlayed uses), so
+// a restore that starts mid-check either already published the flag or blocks on
+// the write lock until this mutation finishes.
+func (a *app) beginRestoreGuardedUIStoreWrite(busyPrefix string) (func(), error) {
+	if a == nil || a.storeRestorePending.Load() {
+		return nil, errStoreRestorePending
+	}
+	if a.store == nil {
+		return func() {}, nil
+	}
+	expectedEpoch := a.storeEpoch.Load()
+	finish, err := a.beginUIStoreWrite(busyPrefix)
+	if err != nil {
+		return nil, err
+	}
+	if a.storeRestorePending.Load() || a.storeEpoch.Load() != expectedEpoch {
+		finish()
+		return nil, errStoreRestorePending
+	}
+	return finish, nil
 }
 
 // moveFavoriteOrder shifts a favorite up/down and persists seq to SQLite.
@@ -3409,8 +3620,9 @@ func (a *app) batchDeleteFavorites(keys []string) error {
 		return nil
 	}
 	const errorPrefix = "批量删除收藏失败："
-	finish, err := a.beginUIStoreWrite(errorPrefix)
+	finish, err := a.beginRestoreGuardedUIStoreWrite(errorPrefix)
 	if err != nil {
+		a.noticeChannelStoreWriteRefusal(err)
 		return err
 	}
 	defer finish()
@@ -4134,7 +4346,7 @@ func (a *app) toggleBanCategory(cfg *model.Config, cat string) {
 		next = append(next, cat)
 	}
 	const errorPrefix = "更新分类可见性失败："
-	finish, err := a.beginUIStoreWrite(errorPrefix)
+	finish, err := a.beginRestoreGuardedUIStoreWrite(errorPrefix)
 	if err != nil {
 		a.noticeChannelStoreWriteRefusal(err)
 		return
@@ -4291,7 +4503,7 @@ func (a *app) setAllCategoriesBanned(cfg *model.Config, banAll bool) {
 		return
 	}
 	const errorPrefix = "更新分类可见性失败："
-	finish, err := a.beginUIStoreWrite(errorPrefix)
+	finish, err := a.beginRestoreGuardedUIStoreWrite(errorPrefix)
 	if err != nil {
 		a.noticeChannelStoreWriteRefusal(err)
 		return
@@ -4538,22 +4750,23 @@ type categoryMutationMessages struct {
 	invalidSeparator string
 	protected        string
 	notFound         string
+	notFoundNamed    string
 }
 
 // Category-specific messages without shared dictionary entries.
 var categoryMutationMessagesByLanguage = map[i18n.Lang]categoryMutationMessages{
-	i18n.LangEn:     {"Category names cannot contain commas, semicolons, quotation marks, or line breaks.", "Built-in categories cannot be renamed or deleted.", "Category not found."},
-	i18n.LangZhHant: {"分類名稱不能包含逗號、分號、引號或換行", "內建分類無法重新命名或刪除", "找不到分類"},
-	i18n.LangZhHK:   {"分類名稱不能包含逗號、分號、引號或換行", "內置分類無法重新命名或刪除", "找不到分類"},
-	i18n.LangJa:     {"カテゴリ名にコンマ、セミコロン、引用符、改行は使えません。", "組み込みカテゴリは名前の変更や削除ができません。", "カテゴリが見つかりません。"},
-	i18n.LangDe:     {"Kategorienamen dürfen keine Kommas, Semikolons, Anführungszeichen oder Zeilenumbrüche enthalten.", "Integrierte Kategorien können weder umbenannt noch gelöscht werden.", "Kategorie nicht gefunden."},
-	i18n.LangEs:     {"Los nombres de categoría no pueden contener comas, puntos y coma, comillas ni saltos de línea.", "Las categorías integradas no se pueden renombrar ni eliminar.", "Categoría no encontrada."},
-	i18n.LangPt:     {"Os nomes das categorias não podem conter vírgulas, pontos e vírgulas, aspas ou quebras de linha.", "As categorias integradas não podem ser renomeadas nem excluídas.", "Categoria não encontrada."},
-	i18n.LangRu:     {"Названия категорий не могут содержать запятые, точки с запятой, кавычки или переносы строк.", "Встроенные категории нельзя переименовывать или удалять.", "Категория не найдена."},
-	i18n.LangAr:     {"لا يجوز أن تتضمن أسماء الفئات فواصل أو فواصل منقوطة أو علامات اقتباس أو فواصل أسطر.", "لا يمكن إعادة تسمية الفئات المضمنة أو حذفها.", "لم يتم العثور على الفئة."},
-	i18n.LangTh:     {"ชื่อหมวดหมู่ต้องไม่มีเครื่องหมายจุลภาค อัฒภาค อัญประกาศ หรือการขึ้นบรรทัดใหม่", "ไม่สามารถเปลี่ยนชื่อหรือลบหมวดหมู่ที่มีมาให้ได้", "ไม่พบหมวดหมู่"},
-	i18n.LangTr:     {"Kategori adlarında virgül, noktalı virgül, tırnak işareti veya satır sonu kullanılamaz.", "Yerleşik kategoriler yeniden adlandırılamaz veya silinemez.", "Kategori bulunamadı."},
-	i18n.LangVi:     {"Tên danh mục không được chứa dấu phẩy, dấu chấm phẩy, dấu ngoặc kép hoặc dấu xuống dòng.", "Không thể đổi tên hoặc xóa danh mục tích hợp sẵn.", "Không tìm thấy danh mục."},
+	i18n.LangEn:     {"Category names cannot contain commas, semicolons, quotation marks, or line breaks.", "Built-in categories cannot be renamed or deleted.", "Category not found.", "“%s” not found"},
+	i18n.LangZhHant: {"分類名稱不能包含逗號、分號、引號或換行", "內建分類無法重新命名或刪除", "找不到分類", "未找到「%s」"},
+	i18n.LangZhHK:   {"分類名稱不能包含逗號、分號、引號或換行", "內置分類無法重新命名或刪除", "找不到分類", "未找到「%s」"},
+	i18n.LangJa:     {"カテゴリ名にコンマ、セミコロン、引用符、改行は使えません。", "組み込みカテゴリは名前の変更や削除ができません。", "カテゴリが見つかりません。", "「%s」が見つかりません"},
+	i18n.LangDe:     {"Kategorienamen dürfen keine Kommas, Semikolons, Anführungszeichen oder Zeilenumbrüche enthalten.", "Integrierte Kategorien können weder umbenannt noch gelöscht werden.", "Kategorie nicht gefunden.", "„%s“ nicht gefunden"},
+	i18n.LangEs:     {"Los nombres de categoría no pueden contener comas, puntos y coma, comillas ni saltos de línea.", "Las categorías integradas no se pueden renombrar ni eliminar.", "Categoría no encontrada.", "No se encontró «%s»"},
+	i18n.LangPt:     {"Os nomes das categorias não podem conter vírgulas, pontos e vírgulas, aspas ou quebras de linha.", "As categorias integradas não podem ser renomeadas nem excluídas.", "Categoria não encontrada.", "“%s” não encontrado"},
+	i18n.LangRu:     {"Названия категорий не могут содержать запятые, точки с запятой, кавычки или переносы строк.", "Встроенные категории нельзя переименовывать или удалять.", "Категория не найдена.", "Категория «%s» не найдена"},
+	i18n.LangAr:     {"لا يجوز أن تتضمن أسماء الفئات فواصل أو فواصل منقوطة أو علامات اقتباس أو فواصل أسطر.", "لا يمكن إعادة تسمية الفئات المضمنة أو حذفها.", "لم يتم العثور على الفئة.", "لم يتم العثور على «%s»"},
+	i18n.LangTh:     {"ชื่อหมวดหมู่ต้องไม่มีเครื่องหมายจุลภาค อัฒภาค อัญประกาศ หรือการขึ้นบรรทัดใหม่", "ไม่สามารถเปลี่ยนชื่อหรือลบหมวดหมู่ที่มีมาให้ได้", "ไม่พบหมวดหมู่", "ไม่พบ \"%s\""},
+	i18n.LangTr:     {"Kategori adlarında virgül, noktalı virgül, tırnak işareti veya satır sonu kullanılamaz.", "Yerleşik kategoriler yeniden adlandırılamaz veya silinemez.", "Kategori bulunamadı.", "“%s” bulunamadı"},
+	i18n.LangVi:     {"Tên danh mục không được chứa dấu phẩy, dấu chấm phẩy, dấu ngoặc kép hoặc dấu xuống dòng.", "Không thể đổi tên hoặc xóa danh mục tích hợp sẵn.", "Không tìm thấy danh mục.", "Không tìm thấy “%s”"},
 }
 
 // categoryMutationErrorText renders the Category Manager's inline error line.
@@ -4584,6 +4797,9 @@ func categoryMutationErrorText(lang string, err error) string {
 		return messages.protected
 	case CategoryErrNotFound:
 		if ce.Category != "" {
+			if messages.notFoundNamed != "" {
+				return fmt.Sprintf(messages.notFoundNamed, ce.Category)
+			}
 			return i18n.Tf(lang, "未找到「%s」", ce.Category)
 		}
 		return messages.notFound
@@ -5256,6 +5472,11 @@ func (a *app) handleDeepLink(rawURL string) {
 	if dl.Type == model.ConfigTypeBlank && a.focusExistingConfigForm() {
 		return
 	}
+	if a.hasUnsavedAddConfigDraft() || a.hasUnsavedEditConfigDraft() {
+		a.focusExistingConfigForm()
+		a.invalidateWindowScope(winScopeMain | winScopeSettings)
+		return
+	}
 	a.focusMainWindow()
 	a.stopLANUploadServer()
 	a.closeAddChannelModal()
@@ -5322,6 +5543,7 @@ func (a *app) handleDeepLink(rawURL string) {
 	// over by another app would otherwise point this config's traffic at a proxy the user
 	// never chose, whose operator sees every request.
 	a.applyDeepLinkDisplayPrefill(dl)
+	a.recordAddConfigDeepLinkBaseline()
 	a.setNotice(a.locText("已从深链预填配置表单"), false)
 	a.invalidateWindowScope(winScopeMain | winScopeSettings)
 }

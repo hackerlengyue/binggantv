@@ -98,7 +98,7 @@ func TestWave4LaneO1KFullSyncLiveTableWinsOverQueuedRetirement(t *testing.T) {
 	blockedURL := "https://cdn.example/reused-live-ad.m3u8"
 	liveAd := liveStream
 	liveAd.URL = blockedURL
-	c.blocked = map[streamCaptureKey]struct{}{captureKey(blockedURL, liveAd): {}}
+	c.blocked = map[streamCaptureKey]bool{captureKey(blockedURL, liveAd): true}
 	if !c.RetireFrameEpochs(syncDrain.FrameEpochs) {
 		t.Fatal("the full-sync table did not retire the superseded registration's capture")
 	}
