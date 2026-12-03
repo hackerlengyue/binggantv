@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"io"
 	"reflect"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
@@ -607,5 +609,56 @@ func TestPlayerBackendConstructorHook(t *testing.T) {
 	s, err = newNativePlayerSurface()
 	if s != nil || !errors.Is(err, errors.ErrUnsupported) {
 		t.Fatalf("unsupported hook = (%#v, %v), want (nil, errors.ErrUnsupported)", s, err)
+	}
+}
+
+func TestNativePlayerDarwinProxyLookupChecksCurrentLoad(t *testing.T) {
+	for _, action := range []string{"current", "superseded", "canceled"} {
+		t.Run(action, func(t *testing.T) {
+			a := &app{}
+			a.player.loadReqID = 1
+			queued := make(chan func(), 1)
+			a.dispatchFn = func(fn func()) { queued <- fn }
+			resolving := make(chan string, 1)
+			release := make(chan struct{})
+			completed, needsProxy := false, false
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			const target = "http://example.test/live"
+			a.deferNativePlayerProxyLookup(ctx, 1, target, func(raw string) (string, error) {
+				resolving <- raw
+				<-release
+				return "", errors.New("PAC lookup failed")
+			}, func(useProxy bool) {
+				completed, needsProxy = true, useProxy
+			})
+			select {
+			case raw := <-resolving:
+				if raw != target {
+					t.Errorf("lookup got target %q, want %q", raw, target)
+				}
+			case <-time.After(3 * time.Second):
+				t.Error("proxy lookup did not start")
+			}
+			close(release)
+			select {
+			case finish := <-queued:
+				if completed {
+					t.Fatal("native open ran off the UI dispatcher")
+				}
+				switch action {
+				case "superseded":
+					a.player.loadReqID++
+				case "canceled":
+					cancel()
+				}
+				finish()
+			case <-time.After(3 * time.Second):
+				t.Fatal("proxy lookup did not publish a continuation")
+			}
+			if want := action == "current"; completed != want || needsProxy != want {
+				t.Fatalf("completed=%v needsProxy=%v, want both %v", completed, needsProxy, want)
+			}
+		})
 	}
 }

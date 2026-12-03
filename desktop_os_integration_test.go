@@ -718,3 +718,13 @@ func TestWave3NativeOpenFileBatchKeepsPlaylist(t *testing.T) {
 		t.Fatalf("native open-file playlist: %v", current)
 	}
 }
+
+func TestNonPlayOpenURLClaimsLaunchWithoutSupersedingMedia(t *testing.T) {
+	a := &app{}
+	a.playbackIntentGen.Store(3)
+	c := newDesktopLaunchCoordinator(a, nil, nil)
+	c.onOpenURL("binggantv://blank?title=Guide")
+	if !a.launchIntentHandled.Load() || a.playbackIntentGen.Load() != 3 || len(c.pending) != 1 {
+		t.Fatalf("launch handled=%v playback generation=%d queued=%d", a.launchIntentHandled.Load(), a.playbackIntentGen.Load(), len(c.pending))
+	}
+}

@@ -389,3 +389,22 @@ func BenchmarkNativeCaptionLookup(b *testing.B) {
 		})
 	}
 }
+
+func TestSubtitleStreamTargetReusesActiveNativeProxy(t *testing.T) {
+	a, _, _ := round70TestApp(t, player.BackendSnapshot{State: "playing"})
+	a.player.audioTrackIdx = 2
+	const upstream = "https://example.test/watch.m3u8"
+	const proxy = "http://127.0.0.1:8765/proxy/watch.m3u8"
+	a.player.relaySess = &player.Session{RelayMode: "native-proxy", LocalURL: proxy}
+
+	for _, forASR := range []bool{true, false} {
+		target, ua, hdrs, proxyURL, track := a.currentSubtitleStreamTarget(upstream, forASR)
+		if target != proxy || ua != "" || hdrs != nil || proxyURL != "" || track != 2 {
+			t.Fatalf("ASR=%v target=%q UA=%q headers=%v proxy=%q track=%d", forASR, target, ua, hdrs, proxyURL, track)
+		}
+	}
+	a.player.nativeActive = false
+	if target, _, _, _, _ := a.currentSubtitleStreamTarget(upstream, true); target != upstream {
+		t.Fatalf("inactive native proxy routed subtitles to %q", target)
+	}
+}

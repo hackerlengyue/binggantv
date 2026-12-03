@@ -936,7 +936,6 @@ func (a *app) sniffQuickPlayURLAsync(raw string) {
 	}
 	qGen := a.currentQuickWinGen()
 	probeSeq := a.nextQuickProbeSeq()
-	playReqID := a.player.loadReqID
 	handoffSeq := a.playerExtra().externalHandoffSeq
 	name := strings.TrimSpace(a.quickPlayName)
 	if name == "" {
@@ -966,6 +965,7 @@ func (a *app) sniffQuickPlayURLAsync(raw string) {
 		a.quickPlayError = failurePrefix + scrubModalErrorCredentials(clientErr.Error())
 		return
 	}
+	intentGen := a.nextLaunchIntent()
 	sniffer := a.playlistSnifferForChannelRequest(probeCh, raw, client)
 	ctx, cancel := context.WithCancel(a.baseContext())
 	registerQuickProbe(a, probeSeq, cancel)
@@ -1006,7 +1006,7 @@ func (a *app) sniffQuickPlayURLAsync(raw string) {
 			case source.SniffOutcomeSingleStream:
 				a.setQuickLinkProbe(modalLinkProbe{})
 				a.quickPlayError = ""
-				if a.player.loadReqID != playReqID || a.playerExtra().externalHandoffSeq != handoffSeq {
+				if a.playbackIntentGen.Load() != intentGen || a.playerExtra().externalHandoffSeq != handoffSeq {
 					return // A newer request, such as a dropped video, owns playback.
 				}
 				a.playQuickRecord(submittedRec)

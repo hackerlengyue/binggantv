@@ -320,3 +320,73 @@ func TestNativePiPTransportControlsFiniteCaptionCapture(t *testing.T) {
 		t.Errorf("PiP Play did not create a new finite caption session: playing=%v fresh=%v", a.player.playing, a.player.subSession != nil && a.player.subSession != old)
 	}
 }
+
+func TestQuickPlaySniffSurvivesPlayerReload(t *testing.T) {
+	for _, newerIntent := range []bool{false, true} {
+		name := "automatic reload"
+		if newerIntent {
+			name = "new playback intent"
+		}
+		t.Run(name, func(t *testing.T) {
+			a := newTestAppWithStore(t)
+			probeStarted := make(chan struct{}, 1)
+			releaseProbe := make(chan struct{})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				select {
+				case probeStarted <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releaseProbe:
+				case <-r.Context().Done():
+					return
+				}
+				w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+				_, _ = io.WriteString(w, "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nsegment.ts\n")
+			}))
+			defer srv.Close()
+			queued := make(chan func(), 16)
+			a.dispatchFn = func(fn func()) { queued <- fn }
+			a.quickPlayURL = srv.URL + "/watch"
+			a.settings.useSystemHTTPProxy = false
+			a.sniffQuickPlayURLAsync(a.quickPlayURL)
+			select {
+			case <-probeStarted:
+			case <-time.After(3 * time.Second):
+				t.Fatal("Quick Play did not start the link probe")
+			}
+			a.player.loadReqID++ // An internal reconnect replaces the load only.
+			if newerIntent {
+				a.noteLaunchIntent()
+			}
+			close(releaseProbe)
+			drainDispatchUntil(t, queued, 3*time.Second, func() bool {
+				return !a.quickLinkProbeSnapshot().checking
+			})
+			played := a.player.channel != nil && a.player.channel.URL() == a.quickPlayURL
+			if played == newerIntent || a.quickPlayError != "" {
+				t.Fatalf("played=%v after newer intent=%v, error=%q", played, newerIntent, a.quickPlayError)
+			}
+		})
+	}
+}
+
+func TestEnhancedEngineRetryReclaimsSplitAudio(t *testing.T) {
+	a, _ := newDesktopMediaPowerTestApp(t)
+	openDesktopMediaPowerTestChannel(a, true)
+	ch := model.Channel{model.KeyURL: "https://example.test/split.m3u8"}
+	s := a.splitState()
+	t.Cleanup(a.closeSplitRuntime)
+	tile := newFakeNativePlayerSurface("split")
+	s.slots[0] = splitSlot{channel: &ch, nativeSurf: tile}
+	a.player.loading = true
+	a.muteMainPlayerForSplit()
+	if !a.player.muted || splitNativeFakeMuted(tile) {
+		t.Fatal("split did not take audio before retry")
+	}
+	a.enterTerminalPlaybackFailure("offline")
+	a.retryWithEnhancedEngine()
+	if a.player.muted || !splitNativeFakeMuted(tile) {
+		t.Fatal("enhanced retry did not reclaim main player audio")
+	}
+}

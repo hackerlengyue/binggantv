@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -141,7 +142,7 @@ func TestEPGPlayerCompanionTitleBarInsets(t *testing.T) {
 
 	for _, tc := range []struct {
 		title string
-		view  func(*ui.Context)
+		view  func(*ui.Context, func())
 	}{
 		{"频道信息", a.playerInfoWindowView},
 		{"节目单", a.playerEPGWindowView},
@@ -150,7 +151,10 @@ func TestEPGPlayerCompanionTitleBarInsets(t *testing.T) {
 		t.Run(tc.title, func(t *testing.T) {
 			const width = 380
 			bar := ui.TitleBar{Height: 48, Left: 78, Right: 96, Bottom: 32}
-			view := ui.NewTester(tc.view, width, 540)
+			closed := 0
+			view := ui.NewTester(func(c *ui.Context) {
+				tc.view(c, func() { closed++ })
+			}, width, 540)
 			view.SetTitleBar(bar)
 			bounds, ok := view.Find(tc.title + " · CCTV-1 综合")
 			if !ok || bounds.X < bar.Left || bounds.X+bounds.W > width-bar.Right ||
@@ -159,6 +163,11 @@ func TestEPGPlayerCompanionTitleBarInsets(t *testing.T) {
 			}
 			if _, duplicate := view.Find(tc.title); duplicate {
 				t.Fatalf("duplicate body title %q", tc.title)
+			}
+			view.Key(0, ui.KeyEscape)
+			view.KeyRepeat(0, ui.KeyEscape)
+			if closed != 1 {
+				t.Fatalf("Escape closed the companion %d times, want 1", closed)
 			}
 		})
 	}
@@ -188,7 +197,7 @@ func TestEPGHeaderAndDaysStayOutsideScrollbarAndRowsReserveGutter(t *testing.T) 
 	const width = 380
 	view := ui.NewTester(func(c *ui.Context) {
 		applyAPTVTheme(c, true, "深色")
-		a.playerEPGWindowView(c)
+		a.playerEPGWindowView(c, nil)
 	}, width, 640)
 	view.Frame()
 	view.Frame()
@@ -244,5 +253,44 @@ func TestEPGHeaderAndDaysStayOutsideScrollbarAndRowsReserveGutter(t *testing.T) 
 		if _, ok2 := view.Find("查看节目单来源详情"); !ok2 && len(view.Texts()) == 0 {
 			t.Fatalf("diagnostics view failed to render after toggle; texts=%q", view.Texts())
 		}
+	}
+}
+
+func TestPlayerEPGSourceClassification(t *testing.T) {
+	for _, tc := range []struct {
+		path, kind string
+		diyp       bool
+	}{
+		{"/guide.XML.XZ/?token=1", "", false},
+		{"/xmltv.php?token=1", "", false},
+		{"/notxmltv.php", "", true},
+		{"/guide.xml.xz", "diyp", true},
+		{"/guide", "xmltv", false},
+	} {
+		t.Run(tc.path+tc.kind, func(t *testing.T) {
+			spec := epg.SourceSpec{URL: "https://example.test" + tc.path, Kind: tc.kind}
+			if got := playerEPGSpecIsDIYP(spec); got != tc.diyp {
+				t.Fatalf("DIYP=%v, want %v", got, tc.diyp)
+			}
+		})
+	}
+}
+
+func TestOpenEndedEPGCatchupFollowsLive(t *testing.T) {
+	a := newTestAppWithStore(t)
+	a.disableVideoOpen = true
+	ch := model.Channel{model.KeyURL: "https://example.test/channel/index.m3u8", model.KeyCatchup: "flussonic"}
+	a.player.channel = ch
+	prog := epg.Programme{Start: time.Now().Add(-time.Minute)}
+	if !a.startCatchupPlaybackWithEffectiveStop(prog, time.Time{}) {
+		t.Fatal("channel should support Flussonic catchup")
+	}
+	session := a.player.lookback
+	if !session.FollowsLiveTimeline || !session.ProgramEnd.IsZero() || !strings.Contains(session.CatchupURL, "timeshift_abs-") {
+		t.Fatalf("open-ended programme got a closed archive: %+v", session)
+	}
+	closed := lookBackProgram(prog, prog.Start.Add(30*time.Second))
+	if u, ok := closed.CatchupURL(ch, "", "", false); !ok || strings.Contains(u, "timeshift_abs-") {
+		t.Fatalf("inferred closed programme should produce a finite archive, got %q", u)
 	}
 }

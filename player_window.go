@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -3089,64 +3090,7 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 	rtspTCP := a.settings.rtspOverTCP
 	disableSysProxy := a.disableSystemProxyForChannel(cfg, activeCh)
 
-	start := func() {
-		timeoutSec := max(2, int(a.settings.playTimeout))
-		loadCtx, cancel := context.WithTimeout(a.baseContext(), time.Duration(timeoutSec+12)*time.Second)
-		a.player.loadCancel = cancel
-
-		audioTrackIndex, explicitAudioTrack, restoredAudioTrack := a.relayAudioTargetOrdinal()
-		opts := player.StreamOptions{
-			URL:                   playTarget,
-			Headers:               hdrs,
-			UserAgent:             ua,
-			Referer:               ref,
-			ProxyURL:              proxyURL,
-			DisableSystemProxy:    disableSysProxy,
-			AllowLocalFile:        isFile,
-			PreferredDPI:          a.preferredDPIEnum(),
-			HLSPreselect:          a.settings.hlsVariantPreselect,
-			HardwareDecode:        hwDecode,
-			AutoDeinterlace:       a.settings.autoDeinterlace,
-			ForceAVSync:           a.settings.forceAVSync,
-			QualityEnhance:        a.player.qualityEnhance,
-			FrameInterp:           a.player.frameInterp,
-			TranscodeVideo:        transcodeVideo,
-			DeinterlaceDoubleRate: a.settings.deinterlaceDoubleRate,
-			RTSPRedirect:          a.settings.rtspRedirect,
-			RTSPOverTCP:           rtspTCP,
-			AudioDelayMs:          effectiveAudioDelay,
-			AudioTrackIndex:       audioTrackIndex,
-			ExplicitAudioTrack:    explicitAudioTrack,
-			IsFinite:              isFinite,
-			ForceTransmux:         forceTransmux,
-			SecondOpen:            secondOpen,
-			// A "自动 2" system-fallback retry must stay on the System engine's
-			// HTTP-proxy path: the probe would otherwise escalate an extensionless
-			// HTTP stream straight back into the FFmpeg engine that just failed.
-			DisableProbeEscalation: engine.DisableProbeEscalation,
-			MiniBufferTimeSec:      max(1, int(a.settings.miniBufferTime)),
-			OptimizeMulticast:      a.settings.optimizeMulticast,
-			Timeout:                time.Duration(timeoutSec) * time.Second,
-			HTTPClient:             client,
-		}
-		// A browser handoff's client already carries the channel's proxy policy.
-		// The relay rebuilds a cookie-less client whenever ProxyURL is set, which
-		// would silently drop the session cookies (and their URL scoping) exactly
-		// on proxied sources, so let it keep this client instead.
-		if client != nil && strings.TrimSpace(opts.ProxyURL) != "" && a.browserHandoffCookieJarFor(activeCh) != nil {
-			opts.ProxyURL = ""
-		}
-		if fusionAudioURL != "" {
-			opts.AudioTrackIndex = 0
-			opts.ExplicitAudioTrack = false
-		}
-		// The in-process engine gets the first attempt when it can carry this
-		// request. ForceTransmux still selects the downstream relay's engine.
-		if a.nativePlaybackEligible(isFile, splitFusion, stalkerCmd, fusionAudioURL, engine, opts) {
-			if a.startNativePlayerPlayback(loadCtx, cancel, reqID, opts, playTarget, ua, ref, hdrs, proxyURL, disableSysProxy, hwDecode, rtspTCP) {
-				return
-			}
-		}
+	startFallback := func(loadCtx context.Context, cancel context.CancelFunc, opts player.StreamOptions, audioTrackIndex int, explicitAudioTrack, restoredAudioTrack bool) {
 		if a.settings.defaultPlayer == "系统播放器" && a.settings.enhancedSystemPlayer && a.player.nativeFallbackToRelay {
 			opts.ForceTransmux = true
 		}
@@ -3376,6 +3320,68 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 				a.attachVideoPlayer(vp, audioVP, sess, audioSess, resolvedProbeTarget, ua, mediaHdrs, proxyURL, hwDecode, rtspTCP, reqID)
 			})
 		}()
+	}
+	start := func() {
+		timeoutSec := max(2, int(a.settings.playTimeout))
+		loadCtx, cancel := context.WithTimeout(a.baseContext(), time.Duration(timeoutSec+12)*time.Second)
+		a.player.loadCancel = cancel
+
+		audioTrackIndex, explicitAudioTrack, restoredAudioTrack := a.relayAudioTargetOrdinal()
+		opts := player.StreamOptions{
+			URL:                   playTarget,
+			Headers:               hdrs,
+			UserAgent:             ua,
+			Referer:               ref,
+			ProxyURL:              proxyURL,
+			DisableSystemProxy:    disableSysProxy,
+			AllowLocalFile:        isFile,
+			PreferredDPI:          a.preferredDPIEnum(),
+			HLSPreselect:          a.settings.hlsVariantPreselect,
+			HardwareDecode:        hwDecode,
+			AutoDeinterlace:       a.settings.autoDeinterlace,
+			ForceAVSync:           a.settings.forceAVSync,
+			QualityEnhance:        a.player.qualityEnhance,
+			FrameInterp:           a.player.frameInterp,
+			TranscodeVideo:        transcodeVideo,
+			DeinterlaceDoubleRate: a.settings.deinterlaceDoubleRate,
+			RTSPRedirect:          a.settings.rtspRedirect,
+			RTSPOverTCP:           rtspTCP,
+			AudioDelayMs:          effectiveAudioDelay,
+			AudioTrackIndex:       audioTrackIndex,
+			ExplicitAudioTrack:    explicitAudioTrack,
+			IsFinite:              isFinite,
+			ForceTransmux:         forceTransmux,
+			SecondOpen:            secondOpen,
+			// A "自动 2" system-fallback retry must stay on the System engine's
+			// HTTP-proxy path: the probe would otherwise escalate an extensionless
+			// HTTP stream straight back into the FFmpeg engine that just failed.
+			DisableProbeEscalation: engine.DisableProbeEscalation,
+			MiniBufferTimeSec:      max(1, int(a.settings.miniBufferTime)),
+			OptimizeMulticast:      a.settings.optimizeMulticast,
+			Timeout:                time.Duration(timeoutSec) * time.Second,
+			HTTPClient:             client,
+		}
+		// A browser handoff's client already carries the channel's proxy policy.
+		// The relay rebuilds a cookie-less client whenever ProxyURL is set, which
+		// would silently drop the session cookies (and their URL scoping) exactly
+		// on proxied sources, so let it keep this client instead.
+		if clientHasBrowserHandoffCookies(client) {
+			opts.ProxyURL = ""
+		}
+		if fusionAudioURL != "" {
+			opts.AudioTrackIndex = 0
+			opts.ExplicitAudioTrack = false
+		}
+		fallback := func() {
+			startFallback(loadCtx, cancel, opts, audioTrackIndex, explicitAudioTrack, restoredAudioTrack)
+		}
+		// The in-process engine gets the first attempt when it can carry this
+		// request. ForceTransmux still selects the downstream relay's engine.
+		if a.nativePlaybackEligible(isFile, splitFusion, stalkerCmd, fusionAudioURL, engine, opts) &&
+			a.startNativePlayerPlayback(loadCtx, cancel, reqID, opts, proxyURL, fallback) {
+			return
+		}
+		fallback()
 	}
 	if !isFile && lookupProgressID == "" {
 		start()
@@ -3808,17 +3814,10 @@ func (a *app) nativePlaybackEligible(isFile, splitFusion bool, stalkerCmd, fusio
 		!audioTrackNeedsRelay
 }
 
-// startNativePlayerPlayback opens one stream on the platform's in-process
-// engine and reports whether the surface took it. It runs on the UI thread:
-// the dispatch queue therefore serializes opens, and a channel switch can never
-// interleave two Open calls on the same warm surface.
-//
-// On every failure the surface is released (a failed engine is not reusable)
-// and the caller falls through to the unchanged RelayServer + ui/video flow.
-// A stream that needs a custom proxy or credential-stripping redirects is
-// loaded through the zero-FFmpeg loopback proxy, keeping byte accounting and
-// teardown on the usual relaySess path.
-func (a *app) startNativePlayerPlayback(loadCtx context.Context, cancel context.CancelFunc, reqID uint64, opts player.StreamOptions, playTarget, ua, ref string, hdrs map[string]string, proxyURL string, disableSysProxy, hwDecode, rtspTCP bool) bool {
+// startNativePlayerPlayback opens the in-process engine on the UI thread, or
+// defers the decision when it needs a macOS system proxy lookup. A deferred
+// attempt owns fallback as well as the native open.
+func (a *app) startNativePlayerPlayback(loadCtx context.Context, cancel context.CancelFunc, reqID uint64, opts player.StreamOptions, proxyURL string, fallback func()) bool {
 	if a.player.nativeFallbackToRelay || loadCtx.Err() != nil {
 		return false
 	}
@@ -3842,56 +3841,91 @@ func (a *app) startNativePlayerPlayback(loadCtx context.Context, cancel context.
 		a.player.rateIdx = playerDefaultRateIdx
 	}
 	openCfg := player.NativeOpenConfig{
-		PlayURL:               playTarget,
+		PlayURL:               opts.URL,
 		DefaultPlayer:         a.settings.defaultPlayer,
 		BackendKind:           surf.BackendKind(),
-		UserAgent:             ua,
-		Referer:               ref,
-		Headers:               hdrs,
+		UserAgent:             opts.UserAgent,
+		Referer:               opts.Referer,
+		Headers:               opts.Headers,
 		PreferredDPI:          string(opts.PreferredDPI),
 		TimeoutSec:            int(a.settings.playTimeout),
 		ForceAVSync:           opts.ForceAVSync,
-		HardwareDecode:        hwDecode,
+		HardwareDecode:        opts.HardwareDecode,
 		SecondOpen:            opts.SecondOpen,
 		MiniBufferSec:         float64(a.settings.miniBufferTime),
 		AutoDeinterlace:       opts.AutoDeinterlace,
 		DeinterlaceDoubleRate: opts.DeinterlaceDoubleRate,
-		RTSPOverTCP:           rtspTCP,
+		RTSPOverTCP:           opts.RTSPOverTCP,
 		HomePodMode:           a.settings.homePodMode,
 		AudioOffsetMs:         a.player.audioOffsetM,
-		QualityEnhance:        a.player.qualityEnhance,
-		FrameInterp:           a.player.frameInterp,
-		AspectMode:            a.player.aspectIdx,
-		AutoPlay:              a.player.playing,
-		Volume:                a.player.volume,
-		Muted:                 a.player.muted,
-		Rate:                  rateValues[a.player.rateIdx%len(rateValues)],
+		QualityEnhance:        opts.QualityEnhance,
+		FrameInterp:           opts.FrameInterp,
 	}
-	plannedReq := player.PlanNativeOpenRequest(openCfg)
-
-	ownedRelay := a.ownsLocalRelayURL(playTarget)
-	hasDarwinProxyPolicy := false
-	if runtime.GOOS == "darwin" &&
-		strings.EqualFold(strings.TrimSpace(surf.BackendKind()), backendKindAppleplayer) &&
-		!strings.EqualFold(strings.TrimSpace(plannedReq.Engine), player.EngineAVPlayer) &&
-		!ownedRelay && isHTTPOrHTTPSURL(playTarget) {
+	plannedEngine := player.PlanNativeOpenRequest(openCfg).Engine
+	ownedRelay := a.ownsLocalRelayURL(opts.URL)
+	// The browser handoff's per-request cookies live on the playback client,
+	// so its native engine must fetch through the loopback proxy too.
+	needsProxy := clientHasBrowserHandoffCookies(opts.HTTPClient) ||
+		nativeProxyPolicyNeedsRelay(runtime.GOOS, openCfg.BackendKind, plannedEngine,
+			opts.URL, proxyURL, opts.DisableSystemProxy, opts.Headers, ownedRelay, false)
+	open := func(useProxy bool) bool {
+		return a.openNativePlayerPlayback(loadCtx, cancel, reqID, opts, proxyURL, surf, openCfg, useProxy)
+	}
+	if !needsProxy && runtime.GOOS == "darwin" &&
+		strings.EqualFold(strings.TrimSpace(openCfg.BackendKind), backendKindAppleplayer) &&
+		!strings.EqualFold(strings.TrimSpace(plannedEngine), player.EngineAVPlayer) &&
+		!ownedRelay && isHTTPOrHTTPSURL(opts.URL) {
 		if source.HasSystemProxyEnv() {
-			hasDarwinProxyPolicy = true
-		} else if p, pErr := source.EffectiveSystemProxyForURLWithError(playTarget); pErr != nil || p != "" {
-			hasDarwinProxyPolicy = true
+			return open(true)
 		}
+		if a.hasDispatcher() {
+			a.deferNativePlayerProxyLookup(loadCtx, reqID, opts.URL, source.EffectiveSystemProxyForURLWithError, func(useProxy bool) {
+				if !open(useProxy) {
+					fallback()
+				}
+			})
+			return true
+		}
+		// Headless callers have no UI dispatcher and stay synchronous.
+		proxy, err := source.EffectiveSystemProxyForURLWithError(opts.URL)
+		needsProxy = err != nil || proxy != ""
 	}
+	return open(needsProxy)
+}
 
-	nativeURL, nativeUA, nativeRef, nativeHdrs := playTarget, ua, ref, hdrs
-	// A browser handoff's session cookies live on the playback client. A native
-	// engine could only read them through the loopback proxy, so force that route
-	// rather than let the engine fetch upstream with no cookie at all (and no
-	// per-URL scoping).
-	handoffCookies := false
-	if opts.HTTPClient != nil {
-		_, handoffCookies = opts.HTTPClient.Transport.(*browserHandoffCookieTransport)
+func clientHasBrowserHandoffCookies(client *http.Client) bool {
+	if client == nil {
+		return false
 	}
-	if handoffCookies || nativeProxyPolicyNeedsRelay(runtime.GOOS, surf.BackendKind(), plannedReq.Engine, playTarget, proxyURL, disableSysProxy, hdrs, ownedRelay, hasDarwinProxyPolicy) {
+	_, ok := client.Transport.(*browserHandoffCookieTransport)
+	return ok
+}
+
+// deferNativePlayerProxyLookup keeps PAC evaluation off the UI thread. The
+// resolver itself does not accept a context, so check the load on return before
+// the continuation can touch the warm surface.
+func (a *app) deferNativePlayerProxyLookup(ctx context.Context, reqID uint64, target string, lookup func(string) (string, error), finish func(bool)) {
+	go func() {
+		if ctx.Err() == context.Canceled {
+			return
+		}
+		proxy, err := lookup(target)
+		a.dispatchTo(winScopePlayer, func() {
+			if ctx.Err() == context.Canceled || a.player.loadReqID != reqID || a.isShuttingDown() || a.playerWakeReconnectPending() {
+				return
+			}
+			finish(err != nil || proxy != "")
+		})
+	}()
+}
+
+// openNativePlayerPlayback runs on the UI thread. The current transport
+// controls may have changed while the route was being resolved.
+func (a *app) openNativePlayerPlayback(loadCtx context.Context, cancel context.CancelFunc, reqID uint64, opts player.StreamOptions, proxyURL string, surf nativePlayerSurface, openCfg player.NativeOpenConfig, needsProxy bool) bool {
+	if loadCtx.Err() != nil {
+		return false
+	}
+	if needsProxy {
 		if a.relaySrv == nil {
 			return false
 		}
@@ -3921,8 +3955,8 @@ func (a *app) startNativePlayerPlayback(loadCtx context.Context, cancel context.
 			return false
 		}
 		a.player.relaySess = sess
-		nativeURL = sess.LocalURL
-		nativeUA, nativeRef, nativeHdrs = "", "", nil
+		openCfg.PlayURL = sess.LocalURL
+		openCfg.UserAgent, openCfg.Referer, openCfg.Headers = "", "", nil
 	}
 	if loadCtx.Err() != nil {
 		if sess := a.player.relaySess; sess != nil {
@@ -3932,10 +3966,11 @@ func (a *app) startNativePlayerPlayback(loadCtx context.Context, cancel context.
 		return false
 	}
 
-	openCfg.PlayURL = nativeURL
-	openCfg.UserAgent = nativeUA
-	openCfg.Referer = nativeRef
-	openCfg.Headers = nativeHdrs
+	openCfg.AspectMode = a.player.aspectIdx
+	openCfg.AutoPlay = a.player.playing
+	openCfg.Volume = a.player.volume
+	openCfg.Muted = a.player.muted
+	openCfg.Rate = rateValues[a.player.rateIdx%len(rateValues)]
 	req := player.PlanNativeOpenRequest(openCfg)
 	if err := openNativeSurfaceFromRequest(surf, req); err != nil {
 		if sess := a.player.relaySess; sess != nil {
@@ -3954,19 +3989,18 @@ func (a *app) startNativePlayerPlayback(loadCtx context.Context, cancel context.
 		}
 		return false
 	}
-	if !opts.IsFinite && a.player.lookback == nil && !a.player.isLocalFile && a.hasDispatcher() && nativeHLSProbeCandidate(playTarget) {
+	if !opts.IsFinite && a.player.lookback == nil && !a.player.isLocalFile && a.hasDispatcher() && nativeHLSProbeCandidate(opts.URL) {
 		client := opts.HTTPClient
-		if nativeURL != playTarget {
+		if needsProxy {
 			// Use the same loopback route and origin-scoped cookies as playback.
 			client = http.DefaultClient
 		}
 		a.playerExtra().nativeHLSProbe = &nativeHLSProbe{
-			client: client, url: nativeURL, ua: nativeUA, headers: nativeHdrs, preferredDPI: opts.PreferredDPI,
+			client: client, url: openCfg.PlayURL, ua: openCfg.UserAgent, headers: openCfg.Headers, preferredDPI: opts.PreferredDPI,
 		}
 	}
-	a.attachNativePlayer(surf, reqID, playTarget, ua, hdrs, proxyURL, hwDecode, rtspTCP)
-	// The native open completed inside this call; the load context only bounded
-	// the (optional) proxy startup, so release its timer now.
+	a.attachNativePlayer(surf, reqID, opts.URL, opts.UserAgent, opts.Headers, proxyURL, opts.HardwareDecode, opts.RTSPOverTCP)
+	// The load context only bounded startup, so release its timer now.
 	cancel()
 	return true
 }
@@ -7032,7 +7066,8 @@ func playerEPGSpecIsDIYP(spec epg.SourceSpec) bool {
 		return false
 	}
 	p := strings.ToLower(strings.TrimSuffix(u.Path, "/"))
-	if strings.HasSuffix(p, ".xml") || strings.HasSuffix(p, ".gz") || strings.HasSuffix(p, "xmltv.php") {
+	if strings.HasSuffix(p, ".xml") || strings.HasSuffix(p, ".gz") ||
+		strings.HasSuffix(p, ".xml.xz") || path.Base(p) == "xmltv.php" {
 		return false
 	}
 	return true
@@ -7145,7 +7180,11 @@ func catchupConfigDefaults(cfg *model.Config, ch model.Channel) (mode, template 
 	return "", ""
 }
 
-func lookBackProgram(prog epg.Programme, end time.Time) player.LookBackProgram {
+func lookBackProgram(prog epg.Programme, inferredStop time.Time) player.LookBackProgram {
+	end := prog.Stop
+	if end.IsZero() {
+		end = inferredStop
+	}
 	return player.LookBackProgram{Title: prog.Title, Start: prog.Start, End: end, HasXtreamClock: prog.HasXtreamClock}
 }
 
@@ -7161,15 +7200,9 @@ func (a *app) startCatchupPlaybackWithEffectiveStop(prog epg.Programme, effStop 
 	cfg := a.findConfigByID(a.player.configID)
 	cfgCatchup, cfgSource := catchupConfigDefaults(cfg, ch)
 	now := time.Now()
-	resolvedStop := prog.Stop
-	if resolvedStop.IsZero() {
-		resolvedStop = effStop
-	}
-	urlEnd := resolvedStop
-	if urlEnd.IsZero() {
-		urlEnd = now
-	}
-	u, ok := lookBackProgram(prog, urlEnd).CatchupURL(ch, cfgCatchup, cfgSource, a.settings.lookBackReplacePLTV)
+	programme := lookBackProgram(prog, effStop)
+	resolvedStop := programme.End
+	u, ok := programme.CatchupURL(ch, cfgCatchup, cfgSource, a.settings.lookBackReplacePLTV)
 	if !ok {
 		a.setNotice(i18n.T(a.settings.language, "当前频道未配置回看规则 (catchup-source)"), true)
 		return false
@@ -7212,11 +7245,7 @@ func (a *app) followingCatchupPrograms(prog epg.Programme) []player.LookBackProg
 		if p.Start.IsZero() || !p.Start.After(prog.Start) {
 			continue
 		}
-		stop := p.Stop
-		if stop.IsZero() {
-			stop = epg.EffectiveStopSorted(progs, i)
-		}
-		out = append(out, lookBackProgram(p, stop))
+		out = append(out, lookBackProgram(p, epg.EffectiveStopSorted(progs, i)))
 	}
 	slices.SortStableFunc(out, func(x, y player.LookBackProgram) int { return x.Start.Compare(y.Start) })
 	return out
@@ -7846,7 +7875,10 @@ func (a *app) dlnaCastUserAgentOverride(channelUA string) (relayUA string, hasCu
 // preference is deliberately NOT consulted here (and never read from live
 // settings), so a custom cast UA alone cannot turn a plain HTTP direct cast
 // into "needs relay" (APTV Ch. 9), while a genuine channel UA always does.
-func (a *app) dlnaCastNeedsRelay(rawURL string, hdrs map[string]string, ref, channelUA, proxyURL string, disableSysProxy, allowLocal bool, fusionAudioURL string) bool {
+func (a *app) dlnaCastNeedsRelay(rawURL string, hdrs map[string]string, ref, channelUA, proxyURL string, disableSysProxy, allowLocal bool, fusionAudioURL string, client *http.Client) bool {
+	if clientHasBrowserHandoffCookies(client) {
+		return true
+	}
 	effSysProxy := ""
 	if proxyURL == "" && !disableSysProxy {
 		effSysProxy = source.EffectiveSystemProxyForURL(rawURL)
@@ -7893,6 +7925,11 @@ func (a *app) dlnaCastAudioTarget(fusionAudio bool) (idx int, explicit bool) {
 // dlnaRelayStreamOptions converts a resolved cast target into the relay's
 // StreamOptions with the app's cast-specific streaming settings.
 func (a *app) dlnaRelayStreamOptions(t dlnaCastRelayTarget) player.StreamOptions {
+	// The handoff transport already carries this proxy policy. An explicit
+	// ProxyURL would make the relay rebuild the client and lose the cookies.
+	if clientHasBrowserHandoffCookies(t.Client) {
+		t.ProxyURL = ""
+	}
 	return player.StreamOptions{
 		URL:                 t.URL,
 		Headers:             t.Headers,
@@ -7981,6 +8018,7 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 		a.setNotice(a.player.dlnaStatus.Error, true)
 		return
 	}
+	client = a.browserHandoffCookieTransportForClient(client, activeCh)
 	enhanced := a.player.dlnaEnhanced
 	isLocal := a.player.isLocalFile
 	isFinite := isLocal || a.player.lookback.IsFinite(time.Now()) ||
@@ -8006,7 +8044,7 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 		relayRequiredNotice = "融合频道包含独立音视频流，请开启「增强投屏」后再投屏"
 	}
 	requiresRelay := func(effURL string, effHdrs map[string]string, effRef string) bool {
-		return a.dlnaCastNeedsRelay(effURL, effHdrs, effRef, channelUA, proxyURL, disableSysProxy, isLocal, fusionAudioURL)
+		return a.dlnaCastNeedsRelay(effURL, effHdrs, effRef, channelUA, proxyURL, disableSysProxy, isLocal, fusionAudioURL, client)
 	}
 	if !enhanced && (fusionAudioURL != "" || !needStalkerResolve) && requiresRelay(rawURL, castHdrs, castRef) {
 		a.player.dlnaStatus.Error = relayRequiredNotice
@@ -8673,10 +8711,11 @@ func (a *app) resolveDLNANextPreload(idx int) (dlnaPreloadTarget, error) {
 	if err != nil {
 		return t, fmt.Errorf("%s%w", a.trPlayer("代理配置无效："), err)
 	}
+	client = a.browserHandoffCookieTransportForClient(client, ch)
 	disableSysProxy := a.disableSystemProxyForChannel(cfg, ch)
 	t.enhanced = a.player.dlnaEnhanced
 	t.requiresRelay = dlnaCastRelayRequired(
-		a.dlnaCastNeedsRelay(t.rawURL, hdrs, ref, channelUA, proxyURL, disableSysProxy, false, fusionAudioURL),
+		a.dlnaCastNeedsRelay(t.rawURL, hdrs, ref, channelUA, proxyURL, disableSysProxy, false, fusionAudioURL, client),
 		t.enhanced, hasCustomCastUA,
 	)
 	t.ref, t.channelUA, t.hasCustomCastUA = ref, channelUA, hasCustomCastUA
@@ -8745,7 +8784,7 @@ func (a *app) resolveDLNAPreloadLink(ctx context.Context, t *dlnaPreloadTarget) 
 		castRef = ""
 	}
 	requiresRelay = dlnaCastRelayRequired(
-		a.dlnaCastNeedsRelay(castURL, castHdrs, castRef, t.channelUA, t.proxyURL, t.disableSysProxy, false, t.fusionAudioURL),
+		a.dlnaCastNeedsRelay(castURL, castHdrs, castRef, t.channelUA, t.proxyURL, t.disableSysProxy, false, t.fusionAudioURL, t.client),
 		t.enhanced, t.hasCustomCastUA,
 	)
 	relayOptions.URL = castURL
@@ -9271,8 +9310,11 @@ func (a *app) switchPlayerChannelInternal(delta int, fromKeyboard, isAutoFailove
 	if next < 0 {
 		next += n
 	}
-	if next == a.player.playlistIdx && !isAutoFailover {
-		return
+	if !isAutoFailover {
+		if next == a.player.playlistIdx {
+			return
+		}
+		a.noteLaunchIntent()
 	}
 	a.setReceivedTransportState("STOPPED")
 	if a.player.isDLNAReceived {
@@ -10192,6 +10234,7 @@ func (a *app) replayPlayerFromBeginning() {
 // pass was exhausted — the retry escalates straight to compat transcoding
 // instead of repeating the engine that just failed.
 func (a *app) retryWithEnhancedEngine() {
+	a.claimMainPlayerAudio()
 	if a.player.triedEnhancedFallback || a.player.compatTranscodeExhausted ||
 		(a.settings.defaultPlayer == "自动 2" && a.player.triedSystemFallback) {
 		a.player.triedCompatTranscode = true
@@ -12657,22 +12700,15 @@ func (a *app) closePlayerCompanionWindows() {
 	}
 }
 
-func (a *app) renderPlayerCompanionWindow(c *ui.Context, title, scrollKey string, body func()) {
+func (a *app) renderPlayerCompanionWindow(c *ui.Context, title, scrollKey string, closeWindow, body func()) {
 	_ = applyAPTVTheme(c, true, "")
 	lobeApplyLangDirection(c, a.settings.language)
 	tk := lobeTokens(c)
 	c.Root().Background(tk.BgLayout)
 	c.OnWindowShortcut(0, ui.KeyEscape, func() {
-		if c.ShortcutRepeated() {
-			return
+		if closeWindow != nil && !c.ShortcutRepeated() {
+			closeWindow()
 		}
-		if c.WindowActive() {
-			if win := mygo.FocusedWindow(); win != nil && !win.IsDestroyed() {
-				win.Close()
-				return
-			}
-		}
-		a.closePlayerCompanionWindows()
 	})
 	if ch := a.activeRouteChannel(); ch != nil && ch.Name() != "" {
 		title += " · " + ch.Name()
@@ -12697,25 +12733,25 @@ func (a *app) renderPlayerCompanionWindow(c *ui.Context, title, scrollKey string
 }
 
 // playerInfoWindowView renders the independent channel information window.
-func (a *app) playerInfoWindowView(c *ui.Context) {
+func (a *app) playerInfoWindowView(c *ui.Context, closeWindow func()) {
 	a.tickPlayerLiveEPG(c)
-	a.renderPlayerCompanionWindow(c, i18n.T(a.settings.language, "频道信息"), "pw-info-win-scroll", func() {
+	a.renderPlayerCompanionWindow(c, i18n.T(a.settings.language, "频道信息"), "pw-info-win-scroll", closeWindow, func() {
 		a.renderPlayerInfoBody(c, true)
 	})
 }
 
 // playerEPGWindowView renders the independent 节目单 companion window (APTV 26-player-epg.png).
-func (a *app) playerEPGWindowView(c *ui.Context) {
+func (a *app) playerEPGWindowView(c *ui.Context, closeWindow func()) {
 	a.tickPlayerLiveEPG(c)
-	a.renderPlayerCompanionWindow(c, i18n.T(a.settings.language, "节目单"), "pw-epg-win-scroll", func() {
+	a.renderPlayerCompanionWindow(c, i18n.T(a.settings.language, "节目单"), "pw-epg-win-scroll", closeWindow, func() {
 		a.renderPlayerEPGDrawerPadded(c, 14, 16, 22, 16)
 	})
 }
 
 // playerCastWindowView renders the independent 投电视 companion window (APTV 26-player-cast.png).
-func (a *app) playerCastWindowView(c *ui.Context) {
+func (a *app) playerCastWindowView(c *ui.Context, closeWindow func()) {
 	dur := a.effectivePlayerDuration()
-	a.renderPlayerCompanionWindow(c, i18n.T(a.settings.language, "投电视"), "pw-cast-win-scroll", func() {
+	a.renderPlayerCompanionWindow(c, i18n.T(a.settings.language, "投电视"), "pw-cast-win-scroll", closeWindow, func() {
 		a.renderPlayerDLNABody(c, dur > 0, dur, true)
 	})
 }
@@ -12831,6 +12867,9 @@ func (a *app) startCurrentLiveSubtitleSession(pos time.Duration) {
 
 func (a *app) currentSubtitleStreamTarget(playURL string, forASR bool) (target, ua string, hdrs map[string]string, proxyURL string, audioTrackIdx int) {
 	audioTrackIdx = a.player.audioTrackIdx
+	if sess := a.player.relaySess; a.hasNativePlayer() && sess != nil && sess.RelayMode == "native-proxy" && sess.LocalURL != "" {
+		return sess.LocalURL, "", nil, "", audioTrackIdx
+	}
 	if a.hasCurrentRelaySession() {
 		if forASR && a.player.fusionAudioRelaySess != nil && a.player.fusionAudioRelaySess.LocalURL != "" {
 			if a.player.fusionAudioRelaySess.RelayMode == "ffmpeg-hls" {
@@ -14236,20 +14275,15 @@ func (a *app) renderPlayerEPGDrawerPadded(c *ui.Context, padTop, padRight, padBo
 									Variant: action.Filled,
 									Size:    theme.Small,
 								}).Clicked() {
-									a.startCatchupPlaybackWithEffectiveStop(prog, effStop)
+									if a.startCatchupPlaybackWithEffectiveStop(prog, effStop) {
+										a.noteLaunchIntent()
+									}
 								}
 								if action.Button(c.Key("epg-copy-"+rowKey), tr("拷贝"), action.ButtonProps{
 									Variant: action.Text,
 									Size:    theme.Small,
 								}).Tooltip(tr("拷贝回看链接")).Clicked() {
-									copyEnd := prog.Stop
-									if copyEnd.IsZero() {
-										copyEnd = effStop
-									}
-									if copyEnd.IsZero() {
-										copyEnd = now
-									}
-									if u, ok := lookBackProgram(prog, copyEnd).CatchupURL(activeCh, cfgCatchup, cfgSource, a.settings.lookBackReplacePLTV); ok {
+									if u, ok := lookBackProgram(prog, effStop).CatchupURL(activeCh, cfgCatchup, cfgSource, a.settings.lookBackReplacePLTV); ok {
 										mygo.Clipboard.WriteText(u)
 										a.setNotice(tr("已拷贝回看链接"), false)
 									}
@@ -14469,6 +14503,7 @@ func (a *app) renderPlayerRoutesDrawer(c *ui.Context, routes []model.Channel) {
 			})
 			row.OnClick(func() {
 				a.saveActivePlaybackProgress()
+				a.noteLaunchIntent()
 				a.player.activeRoute = i
 				a.resetPlayerRouteControls()
 				a.syncActiveRouteFusionOffset()
