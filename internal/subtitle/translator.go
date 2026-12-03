@@ -466,7 +466,20 @@ func (t *providerMetadataGuardTransport) pinnedTransportFor(proxy *url.URL, sche
 	useTLS := scheme == "https"
 	proxyScheme := strings.ToLower(proxy.Scheme)
 	if !useTLS && (proxyScheme == "http" || proxyScheme == "https") {
+		// Numeric absolute-form URL pinning via URL.Opaque relies on HTTP/1.1
+		// Request.WriteProxy; disable HTTP/2 on https:// forward proxies so
+		// net/http does not reject the opaque :path or drop Proxy-Authorization.
 		tr.Proxy = http.ProxyURL(proxy)
+		tr.ForceAttemptHTTP2 = false
+		tr.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
+		protocols := new(http.Protocols)
+		protocols.SetHTTP1(true)
+		tr.Protocols = protocols
+		if tr.TLSClientConfig != nil {
+			cfg := tr.TLSClientConfig.Clone()
+			cfg.NextProtos = []string{"http/1.1"}
+			tr.TLSClientConfig = cfg
+		}
 	} else if useTLS {
 		tr.DialTLSContext = t.tunnelDialer(proxy, host, port, ip, true)
 		tr.TLSClientConfig = cloneASRTLSConfig(base.TLSClientConfig, host)

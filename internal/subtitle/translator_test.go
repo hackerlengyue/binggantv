@@ -181,6 +181,57 @@ func TestProviderTranslationPOSTDoesNotRetryAfterForwarding(t *testing.T) {
 	}
 }
 
+func TestProviderTranslationPOSTThroughHTTP2HTTPSForwardProxy(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	proxy := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor != 1 {
+			t.Errorf("proxy proto = %s, want HTTP/1.1", r.Proto)
+		}
+		if r.Method != http.MethodPost || r.RequestURI != "http://203.0.113.10:8989/translate?q=1" {
+			t.Errorf("proxy received %s %s", r.Method, r.RequestURI)
+		}
+		if got := r.Header.Get("Proxy-Authorization"); got == "" {
+			t.Errorf("expected Proxy-Authorization header on forward proxy request")
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil || string(body) != "text=hello" {
+			t.Errorf("proxy body = %q (%v)", body, err)
+		}
+		fmt.Fprint(w, "ok")
+	}))
+	proxy.EnableHTTP2 = true
+	proxy.StartTLS()
+	defer proxy.Close()
+
+	parsedProxy, err := url.Parse(proxy.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parsedProxy.User = url.UserPassword("alice", "secret")
+	guard := newProviderTranslationTestTransport(t, parsedProxy.String(), "203.0.113.10")
+	base := guard.base.(*http.Transport)
+	base.TLSClientConfig = proxy.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+	base.TLSClientConfig.NextProtos = []string{"h2", "http/1.1"}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://provider.example.test:8989/translate?q=1", strings.NewReader("text=hello"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := guard.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != "ok" {
+		t.Fatalf("body = %q, want ok", body)
+	}
+}
+
 type translationRecordingConn struct {
 	net.Conn
 	mu   sync.Mutex
