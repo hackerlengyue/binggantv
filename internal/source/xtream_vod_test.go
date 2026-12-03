@@ -172,7 +172,7 @@ func TestXtreamFetchSeriesAndSeriesInfo(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		switch q.Get("action") {
 		case "":
-			fmt.Fprintf(w, `{"user_info":{"auth":1,"status":"Active"},"server_info":{"url":%q,"server_protocol":"http"}}`, r.Host)
+			fmt.Fprintf(w, `{"user_info":{"auth":"TrUe","status":"Active"},"server_info":{"url":%q,"server_protocol":"http"}}`, r.Host)
 		case "get_series_categories":
 			_, _ = w.Write([]byte(`[{"category_id":"5","category_name":"Drama"}]`))
 		case "get_series":
@@ -193,19 +193,17 @@ func TestXtreamFetchSeriesAndSeriesInfo(t *testing.T) {
 			switch q.Get("series_id") {
 			case "500":
 				_, _ = w.Write([]byte(strings.ReplaceAll(`{
-					"seasons": [
-						{"season_number": 2, "name": "Season 2", "cover": "covers/dark-s2.jpg"},
-						{"season_number": 1, "name": "Season 1", "cover": "covers/dark-s1.jpg"}
-					],
+					"seasons": {
+						"2": {"season_number": 2, "name": "Season 2", "cover": "covers/dark-s2.jpg"},
+						"9": {"season_number": 1, "name": "Season 1", "cover": "covers/dark-s1.jpg"}
+					},
 					"info": {"name": "Dark", "cover": "covers/dark.jpg", "plot": "Time travel mystery", "rating": "8.7"},
 					"episodes": {
-						"2": [
-							{"id": "202", "episode_num": 2, "title": "Dark Matter", "container_extension": "mkv", "info": {"duration": "00:54:00", "plot": "LONG-METADATA"}}
-						],
-						"1": [
-							{"id": "102", "episode_num": 2, "title": "Lies", "container_extension": "mp4", "info": {"duration_secs": 2700}},
-							{"id": "101", "episode_num": 1, "title": "Secrets", "container_extension": "bad/ext", "info": {"duration": "00:51:10", "movie_image": "covers/e1.jpg"}}
-						]
+						"2": {"id": "202", "episode_num": 2, "title": "Dark Matter", "container_extension": "mkv", "info": {"duration": "00:54:00", "plot": "LONG-METADATA"}},
+						"1": {
+							"2": {"id": "102", "episode_num": 2, "title": "Lies", "container_extension": "mp4", "info": {"duration_secs": 2700}},
+							"5": {"id": "101", "episode_num": 1, "title": "Secrets", "container_extension": "bad/ext", "info": {"duration": "00:51:10", "movie_image": "covers/e1.jpg"}}
+						}
 					}
 				}`, "LONG-METADATA", longVODMetadataFixture())))
 			case "501":
@@ -416,12 +414,12 @@ func TestXtreamVODSeriesEntryIDNamespaceAndPanelScopedMediaID(t *testing.T) {
 	}
 }
 
-func TestXtreamCatalogRootsAcceptStrictEmptyObject(t *testing.T) {
+func TestXtreamCatalogRootDialects(t *testing.T) {
 	xc := &XtreamClient{Username: "u", Password: "p"}
 	base := "https://panel.example.com"
 	logoBase := base + "/player_api.php"
 
-	for _, body := range []string{`{}`, ` {} `, `[]`, ` `} {
+	for _, body := range []string{`{}`, ` {} `, `[]`, ` `, `null`} {
 		items, usedCats, err := xc.decodeVODStreams(strings.NewReader(body), base, base, logoBase, nil, 10, 1<<20, "panel.example.com")
 		if err != nil {
 			t.Fatalf("decodeVODStreams(%q) = %v, want empty catalog", body, err)
@@ -438,13 +436,34 @@ func TestXtreamCatalogRootsAcceptStrictEmptyObject(t *testing.T) {
 		}
 	}
 
-	for _, body := range []string{`{"error":"boom"}`, `{"js":"Authorization failed."}`, `{}{}`, `{} trailing`, `{"data":[]`} {
+	for _, body := range []string{`{"error":"boom"}`, `{"user_info":{"auth":0}}`, `{"js":"Authorization failed."}`, `{}{}`, `{} trailing`, `{"data":[]`, `null{}`, `{"1":5}`} {
 		if _, _, err := xc.decodeVODStreams(strings.NewReader(body), base, base, logoBase, nil, 10, 1<<20, "panel.example.com"); err == nil {
 			t.Fatalf("decodeVODStreams(%q) accepted a nonempty/malformed object", body)
 		}
 		if _, _, err := xc.decodeSeriesCatalog(strings.NewReader(body), logoBase, nil, 10, 1<<20); err == nil {
 			t.Fatalf("decodeSeriesCatalog(%q) accepted a nonempty/malformed object", body)
 		}
+	}
+}
+
+func TestXtreamSparseCatalogsPreserveOrderAndLimits(t *testing.T) {
+	xc := &XtreamClient{Username: "u", Password: "p"}
+	const base = "https://panel.example.com"
+	const vodBody = `{"7":{"stream_id":12,"container_extension":"mp4"},"2":{"stream_id":19,"container_extension":"mkv"}}`
+	const seriesBody = `{"5":{"series_id":500,"name":"First"},"8":{"series_id":"901","name":"Second"}}`
+	vod, _, err := xc.decodeVODStreams(strings.NewReader(vodBody), base, base, base, nil, 2, 1<<20, "panel.example.com")
+	if err != nil || len(vod) != 2 || vod[0][model.KeyStreamID] != "12" || vod[1][model.KeyStreamID] != "19" {
+		t.Fatalf("sparse VOD catalog = %v, %v", vod, err)
+	}
+	series, _, err := xc.decodeSeriesCatalog(strings.NewReader(seriesBody), base, nil, 2, 1<<20)
+	if err != nil || len(series) != 2 || series[0].SeriesID != "500" || series[1].SeriesID != "901" {
+		t.Fatalf("sparse series catalog = %v, %v", series, err)
+	}
+	if _, _, err := xc.decodeVODStreams(strings.NewReader(vodBody), base, base, base, nil, 1, 1<<20, "panel.example.com"); err == nil {
+		t.Fatal("sparse VOD catalog exceeded entry cap")
+	}
+	if _, _, err := xc.decodeSeriesCatalog(strings.NewReader(seriesBody), base, nil, 1, 1<<20); err == nil {
+		t.Fatal("sparse series catalog exceeded entry cap")
 	}
 }
 

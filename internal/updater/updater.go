@@ -42,9 +42,10 @@ const (
 )
 
 var (
-	// ErrNoStableRelease means the endpoint answered with a draft or (when not
-	// requested) a prerelease, so there is no public version to compare.
+	// ErrNoStableRelease means the endpoint has no eligible release to compare.
 	ErrNoStableRelease = errors.New("no stable release available")
+	// ErrRateLimited means GitHub temporarily refused further requests.
+	ErrRateLimited = errors.New("release endpoint rate limited")
 	// ErrResponseTooLarge means the release metadata exceeded maxResponseBytes.
 	ErrResponseTooLarge = errors.New("release metadata too large")
 	// ErrInvalidRelease means the metadata failed validation.
@@ -152,6 +153,13 @@ func (c *Checker) Check(ctx context.Context) (*Result, error) {
 		// Drain a bounded amount so the connection can be reused without
 		// trusting the origin's content length.
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		if resp.StatusCode == http.StatusNotFound {
+			return nil, fmt.Errorf("updater: release endpoint returned HTTP %d: %w", resp.StatusCode, ErrNoStableRelease)
+		}
+		if resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode == http.StatusForbidden &&
+			(resp.Header.Get("X-RateLimit-Remaining") == "0" || len(resp.Header.Values("Retry-After")) > 0)) {
+			return nil, fmt.Errorf("updater: release endpoint returned HTTP %d: %w", resp.StatusCode, ErrRateLimited)
+		}
 		return nil, fmt.Errorf("updater: release endpoint returned HTTP %d", resp.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
@@ -165,12 +173,12 @@ func (c *Checker) Check(ctx context.Context) (*Result, error) {
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return nil, fmt.Errorf("updater: decode release metadata: %w", err)
 	}
-	release, err := validateRelease(payload)
-	if err != nil {
-		return nil, err
-	}
 	if payload.Draft || (payload.Prerelease && !c.AllowPrerelease) {
 		return nil, ErrNoStableRelease
+	}
+	release, err := validateRelease(payload, c.AllowPrerelease)
+	if err != nil {
+		return nil, err
 	}
 	cmp, err := CompareSemver(current, release.Version)
 	if err != nil {
@@ -246,13 +254,17 @@ type releasePayload struct {
 	PublishedAt string `json:"published_at"`
 }
 
-func validateRelease(p releasePayload) (Release, error) {
+func validateRelease(p releasePayload, allowPrerelease bool) (Release, error) {
 	version := strings.TrimSpace(p.TagName)
 	if version == "" {
 		return Release{}, fmt.Errorf("%w: missing tag_name", ErrInvalidRelease)
 	}
-	if _, err := parseSemver(version); err != nil {
+	parsed, err := parseSemver(version)
+	if err != nil {
 		return Release{}, fmt.Errorf("%w: tag_name: %v", ErrInvalidRelease, err)
+	}
+	if !allowPrerelease && len(parsed.pre) > 0 {
+		return Release{}, ErrNoStableRelease
 	}
 	if !IsAllowedReleaseURL(p.HTMLURL) {
 		return Release{}, fmt.Errorf("%w: html_url is not this project's release page", ErrInvalidRelease)

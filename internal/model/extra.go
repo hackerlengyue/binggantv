@@ -198,6 +198,9 @@ var ErrUnknownDeepLinkAction = errors.New("不支持的深链操作")
 // are validated before trimming, and other prefill fields have C0 and DEL stripped
 // before they can be persisted or exported.
 func ParseDeepLink(rawURL string) (*ConfigDeepLink, error) {
+	if len(rawURL) > maxDeepLinkURLBytes {
+		return nil, errors.New("无效深链地址：长度超过上限")
+	}
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		// Never wrap the *url.Error or echo rawURL: its message repeats the whole
@@ -217,7 +220,7 @@ func ParseDeepLink(rawURL string) (*ConfigDeepLink, error) {
 	default:
 		return nil, errors.New("不支持的深链协议")
 	}
-	q, err := url.ParseQuery(u.RawQuery)
+	q, err := parseDeepLinkQuery(u.RawQuery)
 	if err != nil {
 		return nil, errors.New("无效深链地址：参数格式错误")
 	}
@@ -233,17 +236,23 @@ func ParseDeepLink(rawURL string) (*ConfigDeepLink, error) {
 	default:
 		return nil, ErrUnknownDeepLinkAction
 	}
+	title := firstQuery(q, "title", "name")
+	ua := firstRawDeepLinkQuery(q, "ua", "userAgent", "user-agent")
+	referer := firstRawDeepLinkQuery(q, "referer", "referrer")
+	if len(title) > maxDeepLinkTitleBytes || len(ua) > maxDeepLinkUABytes || len(referer) > maxDeepLinkRefererBytes {
+		return nil, errors.New("无效深链地址：参数长度超过上限")
+	}
 	dl := &ConfigDeepLink{
 		Action:          action,
-		Title:           strings.TrimSpace(firstQuery(q, "title", "name")),
+		Title:           title,
 		URL:             strings.TrimSpace(firstQuery(q, "url", "remoteUrl", "server", "portal")),
 		Username:        strings.TrimSpace(firstQuery(q, "username", "user")),
 		Password:        strings.TrimSpace(firstQuery(q, "password", "pass")),
 		MAC:             strings.TrimSpace(firstQuery(q, "mac")),
 		EPGURL:          strings.TrimSpace(firstQuery(q, "epg", "epgUrl", "epg_url")),
-		UserAgent:       sanitizeDeepLinkHeaderValue(firstRawDeepLinkQuery(q, "ua", "userAgent", "user-agent")),
-		Referer:         sanitizeDeepLinkHeaderValue(firstRawDeepLinkQuery(q, "referer", "referrer")),
-		Headers:         sanitizeDeepLinkHeaders(firstRawDeepLinkQuery(q, "headers", "header")),
+		UserAgent:       sanitizeDeepLinkHeaderValue(ua),
+		Referer:         sanitizeDeepLinkHeaderValue(referer),
+		Headers:         sanitizeDeepLinkHeaders(strings.Join(q["headers"], "\n")),
 		Proxy:           strings.TrimSpace(firstQuery(q, "proxy", "httpProxy", "http_proxy", "socks5", "socks5Proxy", "socks5_proxy")),
 		AutoRefresh:     parseDeepLinkBool(firstQuery(q, "auto_refresh", "autoRefresh", "auto-refresh")),
 		RefreshInterval: parseDeepLinkMinutes(firstQuery(q, "refresh_interval", "refreshInterval", "refresh-interval")),
@@ -255,13 +264,13 @@ func ParseDeepLink(rawURL string) (*ConfigDeepLink, error) {
 	dl.HasAutoRefresh = deepLinkQueryPresent(q, "auto_refresh", "autoRefresh", "auto-refresh")
 	dl.HasDisablePreview = deepLinkQueryPresent(q, "disable_preview", "disablePreview", "disable-preview", "no_preview", "noPreview")
 	dl.HasDisableDelay = deepLinkQueryPresent(q, "disable_delay", "disableDelay", "disable-delay", "hide_delay", "hideDelay")
-	typeParam := strings.ToLower(strings.TrimSpace(stripDeepLinkControls(q.Get("type"))))
+	typeParam := strings.ToLower(firstQuery(q, "type"))
 	// play keeps precedence over every add-shape action, exactly as before; blank is the only
 	// add shape that does not need a source URL.
 	switch {
 	case action == "play" || typeParam == "play":
 		dl.Action = "play"
-		dl.UserAgentLiteral = parseDeepLinkBool(q.Get("ua_literal"))
+		dl.UserAgentLiteral = parseDeepLinkBool(firstQuery(q, "ua_literal"))
 		if dl.URL == "" {
 			return nil, errors.New("深链缺少播放地址 url")
 		}
@@ -353,10 +362,53 @@ func parseDeepLinkMinutes(v string) int {
 	return n
 }
 
+const (
+	maxDeepLinkURLBytes     = 32 << 10
+	maxDeepLinkTitleBytes   = 1 << 10
+	maxDeepLinkUABytes      = 2 << 10
+	maxDeepLinkRefererBytes = 4 << 10
+)
+
+func parseDeepLinkQuery(raw string) (url.Values, error) {
+	q := make(url.Values)
+	for part := range strings.SplitSeq(raw, "&") {
+		if part == "" {
+			continue
+		}
+		if strings.ContainsRune(part, ';') {
+			return nil, errors.New("invalid query separator")
+		}
+		key, value, _ := strings.Cut(part, "=")
+		key, err := url.QueryUnescape(key)
+		if err != nil {
+			return nil, err
+		}
+		key = strings.ToLower(key)
+		unescape := url.QueryUnescape
+		switch key {
+		case "url", "remoteurl", "server", "portal", "epg", "epgurl", "epg_url",
+			"proxy", "httpproxy", "http_proxy", "socks5", "socks5proxy", "socks5_proxy":
+			// URL values use RFC 3986 escaping. Keep form decoding for
+			// legacy text values where a bare plus could be a space.
+			unescape = url.PathUnescape
+		case "header":
+			key = "headers"
+		}
+		value, err = unescape(value)
+		if err != nil {
+			return nil, err
+		}
+		q.Add(key, value)
+	}
+	return q, nil
+}
+
 func firstQuery(q url.Values, keys ...string) string {
 	for _, k := range keys {
-		if v := strings.TrimSpace(stripDeepLinkControls(q.Get(k))); v != "" {
-			return v
+		for _, raw := range q[strings.ToLower(k)] {
+			if v := strings.TrimSpace(stripDeepLinkControls(raw)); v != "" {
+				return v
+			}
 		}
 	}
 	return ""
@@ -364,8 +416,10 @@ func firstQuery(q url.Values, keys ...string) string {
 
 func firstRawDeepLinkQuery(q url.Values, keys ...string) string {
 	for _, k := range keys {
-		if v := q.Get(k); strings.Trim(v, " ") != "" {
-			return v
+		for _, v := range q[strings.ToLower(k)] {
+			if strings.Trim(v, " ") != "" {
+				return v
+			}
 		}
 	}
 	return ""
@@ -376,7 +430,7 @@ func firstRawDeepLinkQuery(q url.Values, keys ...string) string {
 // for both an explicit off value and an omitted flag.
 func deepLinkQueryPresent(q url.Values, keys ...string) bool {
 	for _, k := range keys {
-		if _, ok := q[k]; ok {
+		if _, ok := q[strings.ToLower(k)]; ok {
 			return true
 		}
 	}
@@ -543,38 +597,8 @@ func FormatConfigDeepLinkWithProxy(cfg *Config, proxyURL string, includeSecrets 
 	switch cfg.Type {
 	case ConfigTypeRemote:
 		action = "add"
-		u, err := shareEndpointURL(cfg.RemoteURL, false, includeSecrets)
-		if err != nil {
-			return "", err
-		}
-		q.Set("url", u)
-		if epg := firstShareEPG(cfg, includeSecrets); epg != "" {
-			q.Set("epg", epg)
-		}
-		ua, referer, headers, err := shareConfigHeaders(cfg.Headers, includeSecrets)
-		if err != nil {
-			return "", err
-		}
-		setShareHeaderFields(q, ua, referer, headers, includeSecrets)
-		if cfg.AutoRefresh {
-			q.Set("auto_refresh", "1")
-		}
-		if cfg.RefreshInterval > 0 {
-			q.Set("refresh_interval", strconv.Itoa(cfg.RefreshInterval))
-		}
-		if cfg.NoPreview {
-			q.Set("disable_preview", "1")
-		}
-		if cfg.HideDelay {
-			q.Set("disable_delay", "1")
-		}
 	case ConfigTypeXtream:
 		action = "xtream"
-		u, err := shareEndpointURL(cfg.RemoteURL, false, includeSecrets)
-		if err != nil {
-			return "", err
-		}
-		q.Set("url", u)
 		if includeSecrets {
 			if v := strings.TrimSpace(cfg.Username); v != "" {
 				if hasDeepLinkControls(v) {
@@ -591,11 +615,6 @@ func FormatConfigDeepLinkWithProxy(cfg *Config, proxyURL string, includeSecrets 
 		}
 	case ConfigTypeStalker:
 		action = "stalker"
-		u, err := shareEndpointURL(cfg.RemoteURL, false, includeSecrets)
-		if err != nil {
-			return "", err
-		}
-		q.Set("url", u)
 		// Stalker stores its MAC in Password (see Config.Password).
 		if includeSecrets {
 			if mac := strings.TrimSpace(cfg.Password); mac != "" {
@@ -610,12 +629,52 @@ func FormatConfigDeepLinkWithProxy(cfg *Config, proxyURL string, includeSecrets 
 	default:
 		return "", ErrDeepLinkUnsupportedConfig
 	}
+	if cfg.Type != ConfigTypeBlank {
+		if err := setShareConfigSourceFields(q, cfg, includeSecrets); err != nil {
+			return "", err
+		}
+	}
 	// The parser accepts a proxy prefill on every add shape, so a named-proxy
 	// selection travels with Xtream, Stalker and blank links too.
 	if proxy := shareProxyURL(proxyURL, includeSecrets); proxy != "" {
 		q.Set("proxy", proxy)
 	}
-	return finalizeShareDeepLink("aptv://"+action+"?"+q.Encode(), cfg.Type)
+	return finalizeShareDeepLink("aptv://"+action+"?"+encodeShareQuery(q), cfg.Type)
+}
+
+func setShareConfigSourceFields(q url.Values, cfg *Config, includeSecrets bool) error {
+	u, err := shareEndpointURL(cfg.RemoteURL, false, includeSecrets)
+	if err != nil {
+		return err
+	}
+	q.Set("url", u)
+	if epg := firstShareEPG(cfg, includeSecrets); epg != "" {
+		q.Set("epg", epg)
+	}
+	ua, referer, headers, err := shareConfigHeaders(cfg.Headers, includeSecrets)
+	if err != nil {
+		return err
+	}
+	setShareHeaderFields(q, ua, referer, headers, includeSecrets)
+	for key, enabled := range map[string]bool{
+		"auto_refresh": cfg.AutoRefresh,
+		"no_preview":   cfg.NoPreview,
+		"hide_delay":   cfg.HideDelay,
+	} {
+		if enabled {
+			q.Set(key, "1")
+		} else {
+			q.Set(key, "0")
+		}
+	}
+	if cfg.RefreshInterval > 0 {
+		q.Set("refresh_interval", strconv.Itoa(cfg.RefreshInterval))
+	}
+	return nil
+}
+
+func encodeShareQuery(q url.Values) string {
+	return strings.ReplaceAll(q.Encode(), "+", "%20")
 }
 
 // FormatChannelPlayDeepLink serializes one channel into an aptv://play link.
@@ -665,7 +724,7 @@ func FormatChannelPlayDeepLink(ch Channel, includeSecrets bool) (string, error) 
 	if v := shareProxyURL(proxy, includeSecrets); v != "" {
 		q.Set("proxy", v)
 	}
-	return finalizeShareDeepLink("aptv://play?"+q.Encode(), "")
+	return finalizeShareDeepLink("aptv://play?"+encodeShareQuery(q), "")
 }
 
 // shareEndpointURL validates and normalizes a URL that will travel inside a

@@ -1,6 +1,21 @@
 package i18n
 
 func init() {
+	const key = "检查更新过于频繁，请稍后重试"
+	dictEn[key] = "Too many update checks. Try again later."
+	dictZhHant[key] = "檢查更新過於頻繁，請稍後再試"
+	dictAr[key] = "تم التحقق من التحديثات مرات كثيرة. حاول مرة أخرى لاحقًا."
+	dictDe[key] = "Zu viele Update-Anfragen. Versuchen Sie es später erneut."
+	dictEs[key] = "Se han realizado demasiadas comprobaciones de actualizaciones. Inténtalo más tarde."
+	dictJa[key] = "アップデートの確認回数が上限に達しました。しばらくしてからお試しください。"
+	dictPt[key] = "Foram feitas demasiadas verificações de atualizações. Tente novamente mais tarde."
+	dictRu[key] = "Слишком много запросов на проверку обновлений. Повторите попытку позже."
+	dictTh[key] = "ตรวจสอบอัปเดตบ่อยเกินไป โปรดลองอีกครั้งในภายหลัง"
+	dictTr[key] = "Çok sık güncelleme denetlendi. Daha sonra tekrar deneyin."
+	dictVi[key] = "Bạn đã kiểm tra cập nhật quá nhiều lần. Hãy thử lại sau."
+}
+
+func init() {
 	const key = "展开后的链接总长度超过上限（%d 字节）"
 	dictEn[key] = "Total length of expanded URLs exceeds the limit (%d bytes)"
 	dictZhHant[key] = "展開後的連結總長度超過上限（%d 位元組）"

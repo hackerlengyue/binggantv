@@ -107,6 +107,30 @@ func TestCheckIgnoresDraftAndPrerelease(t *testing.T) {
 		})
 	}
 
+	t.Run("draft without a tag", func(t *testing.T) {
+		srv := newReleaseServer(t, http.StatusOK, `{"draft":true,"tag_name":""}`)
+		checker := New(srv.Client(), "0.1.4")
+		checker.testEndpointURL = srv.URL
+		checker.AllowPrerelease = true
+		if _, err := checker.Check(context.Background()); !errors.Is(err, ErrNoStableRelease) {
+			t.Fatalf("Check error = %v, want ErrNoStableRelease", err)
+		}
+	})
+
+	t.Run("prerelease tag with stable metadata", func(t *testing.T) {
+		const tag = "v0.2.0-rc.1"
+		srv := newReleaseServer(t, http.StatusOK, releaseJSON(tag, "https://github.com/hackerlengyue/binggantv/releases/tag/"+tag, ""))
+		checker := New(srv.Client(), "0.1.4")
+		checker.testEndpointURL = srv.URL
+		if _, err := checker.Check(context.Background()); !errors.Is(err, ErrNoStableRelease) {
+			t.Fatalf("Check error = %v, want ErrNoStableRelease", err)
+		}
+		checker.AllowPrerelease = true
+		if res, err := checker.Check(context.Background()); err != nil || !res.HasUpdate || res.Release.Version != tag {
+			t.Fatalf("Check = %+v, %v, want prerelease %s", res, err, tag)
+		}
+	})
+
 	t.Run("prerelease allowed", func(t *testing.T) {
 		payload := `{
 			"tag_name": "v0.2.0-beta.1",
@@ -213,8 +237,40 @@ func TestCheckRejectsHTTPError(t *testing.T) {
 	srv := newReleaseServer(t, http.StatusForbidden, `{"message":"rate limited"}`)
 	checker := New(srv.Client(), "0.1.4")
 	checker.testEndpointURL = srv.URL
-	if _, err := checker.Check(context.Background()); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
-		t.Fatalf("Check error = %v, want an HTTP 403 error", err)
+	if _, err := checker.Check(context.Background()); err == nil || !strings.Contains(err.Error(), "HTTP 403") || errors.Is(err, ErrRateLimited) {
+		t.Fatalf("Check error = %v, want a generic HTTP 403 error", err)
+	}
+}
+
+func TestCheckClassifiesGitHubHTTPStatuses(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		status   int
+		header   string
+		value    string
+		sentinel error
+	}{
+		{"no release", http.StatusNotFound, "", "", ErrNoStableRelease},
+		{"rate limit status", http.StatusTooManyRequests, "", "", ErrRateLimited},
+		{"primary rate limit", http.StatusForbidden, "X-RateLimit-Remaining", "0", ErrRateLimited},
+		{"secondary rate limit", http.StatusForbidden, "Retry-After", "60", ErrRateLimited},
+		{"empty retry header", http.StatusForbidden, "Retry-After", "", ErrRateLimited},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.header != "" {
+					w.Header().Set(tc.header, tc.value)
+				}
+				w.WriteHeader(tc.status)
+			}))
+			defer srv.Close()
+			checker := New(srv.Client(), "0.1.4")
+			checker.testEndpointURL = srv.URL + "/releases/latest"
+			_, err := checker.Check(context.Background())
+			if !errors.Is(err, tc.sentinel) || !strings.Contains(err.Error(), fmt.Sprintf("HTTP %d", tc.status)) {
+				t.Fatalf("Check error = %v, want %v with HTTP %d", err, tc.sentinel, tc.status)
+			}
+		})
 	}
 }
 

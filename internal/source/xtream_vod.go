@@ -209,7 +209,9 @@ func (x *XtreamClient) resolveAccountStreamBase(ctx context.Context, base string
 	if !userInfo.IsObject() {
 		return "", newXtreamDetailError(model.ErrKindAuth, "account", XtreamReasonAuthFailed, "Xtream 认证失败：缺少 user_info")
 	}
-	if auth := userInfo.Get("auth"); auth.Exists() && auth.Int() == 0 && strings.TrimSpace(auth.String()) != "1" {
+	auth := userInfo.Get("auth")
+	authText := strings.TrimSpace(auth.String())
+	if auth.Exists() && auth.Int() == 0 && authText != "1" && !strings.EqualFold(authText, "true") {
 		return "", newXtreamDetailError(model.ErrKindAuth, "account", XtreamReasonInvalidCredentials, "")
 	}
 	switch strings.ToLower(strings.TrimSpace(userInfo.Get("status").String())) {
@@ -245,30 +247,6 @@ func decodeXtreamCategoryList(raw []byte, stage string) (map[string]string, []st
 		})
 	}
 	return catMap, catOrder, nil
-}
-
-// consumeEmptyCatalogObject consumes a strictly empty `{}` catalog root and
-// reports whether it did. A nonempty object is left for the caller to reject
-// (it is an error/status payload, not a catalog), and a truncated object or
-// trailing data returns an error.
-func consumeEmptyCatalogObject(dec *stdjson.Decoder) (consumed bool, err error) {
-	if dec.More() {
-		return false, nil
-	}
-	endTok, err := dec.Token()
-	if err != nil {
-		return false, err
-	}
-	if delim, ok := endTok.(stdjson.Delim); !ok || delim != '}' {
-		return false, errors.New("missing closing brace")
-	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		if err == nil {
-			return false, errors.New("trailing data")
-		}
-		return false, err
-	}
-	return true, nil
 }
 
 func orderUsedCategories(catOrder []string, usedCats map[string]struct{}, fallbackOrder []string) []string {
@@ -369,23 +347,8 @@ func (x *XtreamClient) decodeVODStreams(
 		}
 		return nil, nil, classifyErr(err, "Xtream 点播接口返回无效 JSON")
 	}
-	if delim, ok := tok.(stdjson.Delim); !ok || delim != '[' {
-		// Some panels answer an empty catalog with `{}` instead of `[]`.
-		if delim, isObj := tok.(stdjson.Delim); isObj && delim == '{' {
-			consumed, objErr := consumeEmptyCatalogObject(dec)
-			if objErr != nil {
-				return nil, nil, classifyErr(objErr, "Xtream 点播列表 JSON 不完整或格式无效")
-			}
-			if consumed {
-				if lr.exceeded {
-					return nil, nil, newXtreamError(model.ErrKindInvalidContent, "vod", XtreamReasonIncompatibleData, "Xtream 点播列表体积超过上限", errPlaylistTooLarge)
-				}
-				if lr.err != nil {
-					return nil, nil, newXtreamError(model.ErrKindNetwork, "vod", classifyXtreamTransportError(lr.err), "", scrubURLError(lr.err))
-				}
-				return nil, map[string]struct{}{}, nil
-			}
-		}
+	delim, _ := tok.(stdjson.Delim)
+	if tok != nil && delim != '[' && delim != '{' {
 		return nil, nil, newXtreamDetailError(model.ErrKindInvalidContent, "vod", XtreamReasonIncompatibleData, "Xtream 点播接口返回格式无效")
 	}
 
@@ -397,7 +360,8 @@ func (x *XtreamClient) decodeVODStreams(
 	moviePrefix := streamBase + "/movie/" + url.PathEscape(x.Username) + "/" + url.PathEscape(x.Password) + "/"
 	mediaScope := xtreamPanelMediaScope(base, x.Username)
 
-	for dec.More() {
+	// PHP can serialize sparse arrays as objects. Decode member values in wire order.
+	for delim != 0 && dec.More() {
 		entryCount++
 		if entryCount > maxEntries {
 			return nil, nil, newXtreamDetailError(
@@ -406,6 +370,11 @@ func (x *XtreamClient) decodeVODStreams(
 				XtreamReasonIncompatibleData,
 				fmt.Sprintf("Xtream 点播数量超过上限（最大 %d）", maxEntries),
 			)
+		}
+		if delim == '{' {
+			if _, err := dec.Token(); err != nil {
+				return nil, nil, classifyErr(err, "Xtream 点播列表 JSON 不完整或格式无效")
+			}
 		}
 		if err := dec.Decode(&rawElem); err != nil {
 			return nil, nil, classifyErr(err, "Xtream 点播列表 JSON 不完整或格式无效")
@@ -416,6 +385,9 @@ func (x *XtreamClient) decodeVODStreams(
 		}
 
 		item := ojson.ParseBytes(rawElem)
+		if delim == '{' && (!item.IsObject() || (!item.Get("stream_id").Exists() && !item.Get("direct_source").Exists())) {
+			return nil, nil, newXtreamDetailError(model.ErrKindInvalidContent, "vod", XtreamReasonIncompatibleData, "Xtream 点播接口返回格式无效")
+		}
 		if cap(rawElem) > 64<<10 {
 			rawElem = nil
 		}
@@ -478,12 +450,14 @@ func (x *XtreamClient) decodeVODStreams(
 		channels = append(channels, ch)
 	}
 
-	endTok, err := dec.Token()
-	if err != nil {
-		return nil, nil, classifyErr(err, "Xtream 点播列表 JSON 被截断")
-	}
-	if delim, ok := endTok.(stdjson.Delim); !ok || delim != ']' {
-		return nil, nil, newXtreamDetailError(model.ErrKindInvalidContent, "vod", XtreamReasonInvalidJSON, "Xtream 点播列表 JSON 缺少闭合符")
+	if delim != 0 {
+		endTok, err := dec.Token()
+		if err != nil {
+			return nil, nil, classifyErr(err, "Xtream 点播列表 JSON 被截断")
+		}
+		if endTok != stdjson.Delim(']') && endTok != stdjson.Delim('}') {
+			return nil, nil, newXtreamDetailError(model.ErrKindInvalidContent, "vod", XtreamReasonInvalidJSON, "Xtream 点播列表 JSON 缺少闭合符")
+		}
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return nil, nil, classifyErr(err, "Xtream 点播列表包含多余或截断数据")
@@ -493,6 +467,9 @@ func (x *XtreamClient) decodeVODStreams(
 	}
 	if lr.err != nil {
 		return nil, nil, newXtreamError(model.ErrKindNetwork, "vod", classifyXtreamTransportError(lr.err), "", scrubURLError(lr.err))
+	}
+	if tok == nil {
+		return nil, nil, nil
 	}
 	return channels, usedCats, nil
 }
@@ -574,23 +551,8 @@ func (x *XtreamClient) decodeSeriesCatalog(
 		}
 		return nil, nil, classifyErr(err, "Xtream 剧集接口返回无效 JSON")
 	}
-	if delim, ok := tok.(stdjson.Delim); !ok || delim != '[' {
-		// Some panels answer an empty catalog with `{}` instead of `[]`.
-		if delim, isObj := tok.(stdjson.Delim); isObj && delim == '{' {
-			consumed, objErr := consumeEmptyCatalogObject(dec)
-			if objErr != nil {
-				return nil, nil, classifyErr(objErr, "Xtream 剧集列表 JSON 不完整或格式无效")
-			}
-			if consumed {
-				if lr.exceeded {
-					return nil, nil, newXtreamError(model.ErrKindInvalidContent, "series", XtreamReasonIncompatibleData, "Xtream 剧集列表体积超过上限", errPlaylistTooLarge)
-				}
-				if lr.err != nil {
-					return nil, nil, newXtreamError(model.ErrKindNetwork, "series", classifyXtreamTransportError(lr.err), "", scrubURLError(lr.err))
-				}
-				return nil, map[string]struct{}{}, nil
-			}
-		}
+	delim, _ := tok.(stdjson.Delim)
+	if tok != nil && delim != '[' && delim != '{' {
 		return nil, nil, newXtreamDetailError(model.ErrKindInvalidContent, "series", XtreamReasonIncompatibleData, "Xtream 剧集接口返回格式无效")
 	}
 
@@ -600,7 +562,8 @@ func (x *XtreamClient) decodeSeriesCatalog(
 	var parsedBytes int64
 	var rawElem stdjson.RawMessage
 
-	for dec.More() {
+	// PHP can serialize sparse arrays as objects. Decode member values in wire order.
+	for delim != 0 && dec.More() {
 		entryCount++
 		if entryCount > maxEntries {
 			return nil, nil, newXtreamDetailError(
@@ -609,6 +572,11 @@ func (x *XtreamClient) decodeSeriesCatalog(
 				XtreamReasonIncompatibleData,
 				fmt.Sprintf("Xtream 剧集数量超过上限（最大 %d）", maxEntries),
 			)
+		}
+		if delim == '{' {
+			if _, err := dec.Token(); err != nil {
+				return nil, nil, classifyErr(err, "Xtream 剧集列表 JSON 不完整或格式无效")
+			}
 		}
 		if err := dec.Decode(&rawElem); err != nil {
 			return nil, nil, classifyErr(err, "Xtream 剧集列表 JSON 不完整或格式无效")
@@ -619,6 +587,9 @@ func (x *XtreamClient) decodeSeriesCatalog(
 		}
 
 		item := ojson.ParseBytes(rawElem)
+		if delim == '{' && (!item.IsObject() || !item.Get("series_id").Exists()) {
+			return nil, nil, newXtreamDetailError(model.ErrKindInvalidContent, "series", XtreamReasonIncompatibleData, "Xtream 剧集接口返回格式无效")
+		}
 		if cap(rawElem) > 64<<10 {
 			rawElem = nil
 		}
@@ -655,12 +626,14 @@ func (x *XtreamClient) decodeSeriesCatalog(
 		items = append(items, si)
 	}
 
-	endTok, err := dec.Token()
-	if err != nil {
-		return nil, nil, classifyErr(err, "Xtream 剧集列表 JSON 被截断")
-	}
-	if delim, ok := endTok.(stdjson.Delim); !ok || delim != ']' {
-		return nil, nil, newXtreamDetailError(model.ErrKindInvalidContent, "series", XtreamReasonInvalidJSON, "Xtream 剧集列表 JSON 缺少闭合符")
+	if delim != 0 {
+		endTok, err := dec.Token()
+		if err != nil {
+			return nil, nil, classifyErr(err, "Xtream 剧集列表 JSON 被截断")
+		}
+		if endTok != stdjson.Delim(']') && endTok != stdjson.Delim('}') {
+			return nil, nil, newXtreamDetailError(model.ErrKindInvalidContent, "series", XtreamReasonInvalidJSON, "Xtream 剧集列表 JSON 缺少闭合符")
+		}
 	}
 	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
 		return nil, nil, classifyErr(err, "Xtream 剧集列表包含多余或截断数据")
@@ -670,6 +643,9 @@ func (x *XtreamClient) decodeSeriesCatalog(
 	}
 	if lr.err != nil {
 		return nil, nil, newXtreamError(model.ErrKindNetwork, "series", classifyXtreamTransportError(lr.err), "", scrubURLError(lr.err))
+	}
+	if tok == nil {
+		return nil, nil, nil
 	}
 	return items, usedCats, nil
 }
@@ -723,7 +699,7 @@ func (x *XtreamClient) FetchSeriesInfo(ctx context.Context, seriesID string) (*S
 		cover string
 	}
 	seasonMetaByNum := make(map[int]seasonMeta)
-	if seasonsNode := doc.Get("seasons"); seasonsNode.IsArray() {
+	if seasonsNode := doc.Get("seasons"); seasonsNode.IsArray() || seasonsNode.IsObject() {
 		seasonsNode.ForEach(func(_, s ojson.Result) bool {
 			num := int(xtreamInteger(s.Get("season_number")))
 			if num <= 0 {
@@ -824,30 +800,33 @@ func (x *XtreamClient) FetchSeriesInfo(ctx context.Context, seriesID string) (*S
 		})
 	}
 
+	appendSeasonEpisodes := func(season int, node ojson.Result) {
+		if node.IsObject() && node.Get("id").Exists() {
+			appendEpisode(season, node)
+		} else if node.IsArray() || node.IsObject() {
+			node.ForEach(func(_, ep ojson.Result) bool {
+				appendEpisode(season, ep)
+				return true
+			})
+		}
+	}
+
 	episodesNode := doc.Get("episodes")
 	switch {
 	case episodesNode.IsObject():
 		episodesNode.ForEach(func(k, v ojson.Result) bool {
-			seasonKey, _ := strconv.Atoi(strings.TrimSpace(k.String()))
-			if v.IsArray() {
-				v.ForEach(func(_, ep ojson.Result) bool {
-					appendEpisode(seasonKey, ep)
-					return true
-				})
-			}
+			season, _ := strconv.Atoi(strings.TrimSpace(k.String()))
+			appendSeasonEpisodes(season, v)
 			return true
 		})
 	case episodesNode.IsArray():
 		idx := 0
 		episodesNode.ForEach(func(_, v ojson.Result) bool {
 			idx++
-			if v.IsArray() {
-				v.ForEach(func(_, ep ojson.Result) bool {
-					appendEpisode(idx, ep)
-					return true
-				})
-			} else if v.IsObject() {
-				appendEpisode(1, v)
+			if v.IsObject() && (v.Get("id").Exists() || v.Get("direct_source").Exists()) {
+				appendEpisode(1, v) // Flat episode arrays default to the first season.
+			} else {
+				appendSeasonEpisodes(idx, v)
 			}
 			return true
 		})

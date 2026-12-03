@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"binggantv/internal/source"
+
+	"golang.org/x/text/encoding/charmap"
 )
 
 const (
@@ -121,6 +123,14 @@ func parseWebDAVEndpoint(raw string) (*url.URL, error) {
 	if err != nil || u == nil {
 		return nil, webDAVConfigError("服务器地址不是有效的 URL")
 	}
+	u.Scheme = strings.ToLower(u.Scheme)
+	// IPv6 zone identifiers are case-sensitive interface names.
+	host, zone, hasZone := strings.Cut(u.Host, "%")
+	if hasZone && strings.HasPrefix(host, "[") {
+		u.Host = strings.ToLower(host) + "%" + zone
+	} else {
+		u.Host = strings.ToLower(u.Host)
+	}
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return nil, webDAVConfigError("服务器地址必须是 http:// 或 https:// 地址")
 	}
@@ -132,7 +142,7 @@ func parseWebDAVEndpoint(raw string) (*url.URL, error) {
 		// of the URL also keeps userinfo out of every transport error and redirect log.
 		return nil, webDAVConfigError("服务器地址不能包含用户名或密码")
 	}
-	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.RawFragment != "" || u.Opaque != "" {
+	if u.RawQuery != "" || u.ForceQuery || strings.ContainsRune(trimmed, '#') || u.Opaque != "" {
 		return nil, webDAVConfigError("服务器地址不能包含查询参数或片段")
 	}
 	if strings.HasSuffix(u.Host, ":") {
@@ -150,15 +160,16 @@ func parseWebDAVEndpoint(raw string) (*url.URL, error) {
 	// The file URL is rebuilt from the decoded path. A percent-encoded separator would
 	// silently change the collection the request addresses, so reject it outright rather
 	// than guessing how the server decodes it.
-	if hasEncodedPathSeparator(u.EscapedPath()) {
+	if hasEncodedPathSeparator(u.RawPath) || hasEncodedPathSeparator(u.EscapedPath()) {
 		return nil, webDAVConfigError("服务器地址不能包含编码后的路径分隔符")
 	}
-	// A canonical round-trip rejects input that net/url would silently rewrite, so the
-	// address shown in Settings is the address the request actually uses.
-	if u.String() != trimmed {
+	// Reparse the canonical spelling so user-entered spaces and Unicode can be escaped.
+	canonical := u.String()
+	parsed, err := url.Parse(canonical)
+	if err != nil || parsed.Host != u.Host || parsed.Path != u.Path || parsed.String() != canonical {
 		return nil, webDAVConfigError("服务器地址格式不规范")
 	}
-	return u, nil
+	return parsed, nil
 }
 
 func hasEncodedPathSeparator(escaped string) bool {
@@ -434,7 +445,7 @@ func webDAVSuccess(status int) bool { return status >= 200 && status < 300 }
 // TestWebDAVConnection probes the configured folder with an authenticated Depth: 0
 // PROPFIND. OPTIONS is deliberately not used: ordinary HTTP servers answer it with 200
 // without being WebDAV or checking credentials, which used to report a false success.
-// The reply must be a DAV 207 multistatus whose XML names the collection.
+// The reply must contain a DAV multistatus whose XML names the collection.
 func TestWebDAVConnection(ctx context.Context, client *http.Client, cfg WebDAVConfig) error {
 	endpoint, _, err := cfg.validated()
 	if err != nil {
@@ -445,7 +456,12 @@ func TestWebDAVConnection(ctx context.Context, client *http.Client, cfg WebDAVCo
 	hc, cleanup := webDAVHTTPClient(client, endpoint)
 	defer cleanup()
 
-	req, err := newWebDAVRequest(ctx, "PROPFIND", endpoint, cfg, strings.NewReader(webDAVProbeRequestXML))
+	target := *endpoint
+	if !strings.HasSuffix(target.Path, "/") {
+		target.Path += "/"
+	}
+	target.RawPath = ""
+	req, err := newWebDAVRequest(ctx, "PROPFIND", &target, cfg, strings.NewReader(webDAVProbeRequestXML))
 	if err != nil {
 		return err
 	}
@@ -456,17 +472,43 @@ func TestWebDAVConnection(ctx context.Context, client *http.Client, cfg WebDAVCo
 		return err
 	}
 	defer webDAVDrainClose(resp.Body)
-	if resp.StatusCode != http.StatusMultiStatus {
-		if webDAVSuccess(resp.StatusCode) {
-			// A plain 200 means the address answered but not as a DAV collection.
-			return &WebDAVStatusError{kind: ErrWebDAVNotWebDAV, Status: resp.StatusCode}
+	switch resp.StatusCode {
+	case http.StatusMultiStatus:
+		return webDAVValidateMultistatus(resp.Body)
+	case http.StatusOK:
+		// Some servers use 200 for a DAV response. A plain HTTP 200 still
+		// lacks the DAV document needed to confirm this is a collection.
+		if err := webDAVValidateMultistatus(resp.Body); err == nil {
+			return nil
 		}
-		return webDAVEndpointStatusError(resp.StatusCode)
 	}
-	return webDAVValidateMultistatus(resp.Body)
+	if webDAVSuccess(resp.StatusCode) {
+		return &WebDAVStatusError{kind: ErrWebDAVNotWebDAV, Status: resp.StatusCode}
+	}
+	return webDAVEndpointStatusError(resp.StatusCode)
 }
 
-// webDAVValidateMultistatus parses the bounded 207 body and checks that it is a DAV
+type webDAVResourceType struct {
+	Collection *struct{} `xml:"DAV: collection"`
+}
+
+type webDAVPropstat struct {
+	Status       string              `xml:"DAV: status"`
+	ResourceType *webDAVResourceType `xml:"DAV: prop>resourcetype"`
+}
+
+func webDAVStatusCode(text string) string {
+	fields := strings.Fields(text)
+	if len(fields) >= 2 {
+		code := fields[1]
+		if len(code) == 3 && strings.Trim(code, "0123456789") == "" {
+			return code
+		}
+	}
+	return ""
+}
+
+// webDAVValidateMultistatus parses the bounded response body and checks that it is a DAV
 // multistatus with at least one resource, whose statuses (when present) include a 2xx.
 // A multistatus that only carries an error status means the folder itself is unusable.
 func webDAVValidateMultistatus(body io.Reader) error {
@@ -481,7 +523,23 @@ func webDAVValidateMultistatus(body io.Reader) error {
 		return fmt.Errorf("%w：响应过大", ErrWebDAVRequestFailed)
 	}
 	dec := xml.NewDecoder(bytes.NewReader(data))
+	dec.CharsetReader = func(charset string, input io.Reader) (io.Reader, error) {
+		switch strings.ToLower(charset) {
+		case "utf-8", "utf8":
+			return input, nil
+		case "iso-8859-1", "latin1":
+			return charmap.ISO8859_1.NewDecoder().Reader(input), nil
+		case "windows-1252":
+			return charmap.Windows1252.NewDecoder().Reader(input), nil
+		default:
+			return nil, errors.New("unsupported DAV XML charset")
+		}
+	}
 	rootSeen, responseSeen, statusSeen, okStatus := false, false, false, false
+	recordStatus := func(status string) {
+		statusSeen = statusSeen || strings.TrimSpace(status) != ""
+		okStatus = okStatus || strings.HasPrefix(webDAVStatusCode(status), "2")
+	}
 	for {
 		token, err := dec.Token()
 		if errors.Is(err, io.EOF) {
@@ -501,20 +559,22 @@ func webDAVValidateMultistatus(body io.Reader) error {
 			rootSeen = true
 			continue
 		}
-		if start.Name.Space != "DAV:" {
+		if start.Name.Space != "DAV:" || start.Name.Local != "response" {
 			continue
 		}
-		switch start.Name.Local {
-		case "response":
-			responseSeen = true
-		case "status":
-			statusSeen = true
-			var text string
-			if err := dec.DecodeElement(&text, &start); err != nil {
-				return fmt.Errorf("%w：响应不是有效的 DAV XML", ErrWebDAVRequestFailed)
-			}
-			if strings.Contains(text, " 2") {
-				okStatus = true
+		responseSeen = true
+		var resource struct {
+			Status    string           `xml:"DAV: status"`
+			Propstats []webDAVPropstat `xml:"DAV: propstat"`
+		}
+		if err := dec.DecodeElement(&resource, &start); err != nil {
+			return fmt.Errorf("%w：响应不是有效的 DAV XML", ErrWebDAVRequestFailed)
+		}
+		recordStatus(resource.Status)
+		for _, propstat := range resource.Propstats {
+			recordStatus(propstat.Status)
+			if webDAVStatusCode(propstat.Status) == "200" && propstat.ResourceType != nil && propstat.ResourceType.Collection == nil {
+				return ErrWebDAVNotWebDAV
 			}
 		}
 	}
@@ -532,8 +592,8 @@ func webDAVValidateMultistatus(body io.Reader) error {
 
 // UploadWebDAVBackup PUTs payload to the configured backup file. A 409 Conflict or
 // 404 Not Found means a collection in the path is missing, so every collection from the
-// configured endpoint down to the file's parent is created with MKCOL in ancestor order
-// and the PUT is retried once.
+// configured endpoint down to the file's parent is checked with MKCOL. If the endpoint
+// itself is missing parents, MKCOL also checks its ancestors. The PUT is retried once.
 func UploadWebDAVBackup(ctx context.Context, client *http.Client, cfg WebDAVConfig, payload []byte) error {
 	if len(payload) > MaxBackupBytes {
 		return ErrWebDAVTooLarge
@@ -591,23 +651,80 @@ func webDAVCreateCollections(ctx context.Context, client *http.Client, cfg WebDA
 	if len(chain) == 0 {
 		return false, nil
 	}
-	for _, collection := range chain {
-		req, err := newWebDAVRequest(ctx, "MKCOL", collection, cfg, nil)
+	for i, collection := range chain {
+		status, err := webDAVMakeCollection(ctx, client, cfg, collection)
 		if err != nil {
 			return false, err
 		}
-		resp, err := doWebDAV(client, req)
-		if err != nil {
-			return false, err
+		if i == 0 && (status == http.StatusConflict || status == http.StatusNotFound) {
+			status, err = webDAVCreateEndpointAncestors(ctx, client, cfg, collection, status)
+			if err != nil {
+				return false, err
+			}
 		}
-		status := resp.StatusCode
-		webDAVDrainClose(resp.Body)
 		if webDAVSuccess(status) || status == http.StatusMethodNotAllowed {
+			continue
+		}
+		// Mounted collections can refuse MKCOL on the mount itself while
+		// allowing writes within it. Let the child request test permission.
+		if i == 0 && len(chain) > 1 && (status == http.StatusForbidden || status == http.StatusConflict) {
 			continue
 		}
 		return false, webDAVStatusError(status)
 	}
 	return true, nil
+}
+
+func webDAVMakeCollection(ctx context.Context, client *http.Client, cfg WebDAVConfig, target *url.URL) (int, error) {
+	req, err := newWebDAVRequest(ctx, "MKCOL", target, cfg, nil)
+	if err != nil {
+		return 0, err
+	}
+	resp, err := doWebDAV(client, req)
+	if err != nil {
+		return 0, err
+	}
+	webDAVDrainClose(resp.Body)
+	return resp.StatusCode, nil
+}
+
+// Walk up to an existing collection or mount boundary, then retry the missing
+// collections from that boundary down to the configured endpoint.
+func webDAVCreateEndpointAncestors(ctx context.Context, client *http.Client, cfg WebDAVConfig, endpoint *url.URL, initialStatus int) (int, error) {
+	var missing []string
+	target := *endpoint
+	for {
+		lastSlash := strings.LastIndexByte(strings.TrimRight(target.Path, "/"), '/')
+		if lastSlash <= 0 {
+			break
+		}
+		missing = append(missing, target.Path)
+		target.Path = target.Path[:lastSlash+1]
+		status, err := webDAVMakeCollection(ctx, client, cfg, &target)
+		if err != nil {
+			return 0, err
+		}
+		if webDAVSuccess(status) || status == http.StatusMethodNotAllowed || status == http.StatusForbidden {
+			break
+		}
+		if status != http.StatusConflict && status != http.StatusNotFound {
+			return 0, webDAVStatusError(status)
+		}
+	}
+
+	status := initialStatus
+	for i := len(missing) - 1; i >= 0; i-- {
+		target.Path = missing[i]
+		var err error
+		status, err = webDAVMakeCollection(ctx, client, cfg, &target)
+		if err != nil {
+			return 0, err
+		}
+		if !webDAVSuccess(status) && status != http.StatusMethodNotAllowed && i > 0 {
+			return 0, webDAVStatusError(status)
+		}
+	}
+	return status, nil
 }
 
 // DownloadWebDAVBackup GETs the configured backup file, bounded by the same size cap the

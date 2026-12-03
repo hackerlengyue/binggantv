@@ -120,7 +120,7 @@ func (a *app) configShareSecretCapable(cfg *model.Config) bool {
 		return false
 	}
 	switch cfg.Type {
-	case model.ConfigTypeRemote:
+	case model.ConfigTypeRemote, model.ConfigTypeXtream, model.ConfigTypeStalker:
 		if model.ShareURLHasEmbeddedSecrets(cfg.RemoteURL) || model.ShareURLHasEmbeddedSecrets(cfg.EPGURL) {
 			return true
 		}
@@ -138,14 +138,12 @@ func (a *app) configShareSecretCapable(cfg *model.Config) bool {
 				return true
 			}
 		}
-	case model.ConfigTypeXtream:
-		if strings.TrimSpace(cfg.Username) != "" || strings.TrimSpace(cfg.Password) != "" || model.ShareURLHasEmbeddedSecrets(cfg.RemoteURL) {
-			return true
-		}
-	case model.ConfigTypeStalker:
-		if strings.TrimSpace(cfg.Password) != "" || model.ShareURLHasEmbeddedSecrets(cfg.RemoteURL) {
-			return true
-		}
+	}
+	if cfg.Type == model.ConfigTypeXtream && (strings.TrimSpace(cfg.Username) != "" || strings.TrimSpace(cfg.Password) != "") {
+		return true
+	}
+	if cfg.Type == model.ConfigTypeStalker && strings.TrimSpace(cfg.Password) != "" {
+		return true
 	}
 	if id := strings.TrimSpace(cfg.ProxyID); id != "" && id != proxyChoiceDirect {
 		if p, ok := a.userProxyByID(id); ok && (p.Username != "" || p.Password != "") {

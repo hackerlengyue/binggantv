@@ -180,6 +180,8 @@ func updaterErrorText(lang string, err error) string {
 	switch {
 	case errors.Is(err, updater.ErrNoStableRelease):
 		return i18n.T(lang, "暂无可用的正式版本")
+	case errors.Is(err, updater.ErrRateLimited):
+		return i18n.T(lang, "检查更新过于频繁，请稍后重试")
 	case errors.Is(err, updater.ErrResponseTooLarge):
 		return i18n.T(lang, "更新信息体积过大")
 	case errors.Is(err, updater.ErrInvalidRelease):

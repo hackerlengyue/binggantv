@@ -58,7 +58,9 @@ func TestWebDAVTestConnectionProbesWithPropfind(t *testing.T) {
 			_, _ = io.WriteString(w, webDAVTestMultistatus)
 		}))
 		defer ts.Close()
-		if err := TestWebDAVConnection(context.Background(), ts.Client(), webDAVTestConfig(ts.URL)); err != nil {
+		cfg := webDAVTestConfig(ts.URL)
+		cfg.EndpointURL = strings.TrimSuffix(cfg.EndpointURL, "/")
+		if err := TestWebDAVConnection(context.Background(), ts.Client(), cfg); err != nil {
 			t.Fatalf("TestWebDAVConnection: %v", err)
 		}
 		if gotMethod != "PROPFIND" || gotPath != "/dav/" {
@@ -83,6 +85,16 @@ func TestWebDAVTestConnectionProbesWithPropfind(t *testing.T) {
 		err := TestWebDAVConnection(context.Background(), ts.Client(), webDAVTestConfig(ts.URL))
 		if !errors.Is(err, ErrWebDAVNotWebDAV) {
 			t.Fatalf("error = %v, want ErrWebDAVNotWebDAV", err)
+		}
+	})
+
+	t.Run("minimal DAV response over 200", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, `<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/</d:href><d:status/></d:response></d:multistatus>`)
+		}))
+		defer ts.Close()
+		if err := TestWebDAVConnection(context.Background(), ts.Client(), webDAVTestConfig(ts.URL)); err != nil {
+			t.Fatal(err)
 		}
 	})
 
@@ -175,6 +187,91 @@ func TestWebDAVTestConnectionProbesWithPropfind(t *testing.T) {
 			t.Fatalf("error = %v, want the cancellation to stay classifiable", err)
 		}
 	})
+}
+
+func TestWebDAVMultistatusDialects(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		body string
+		want error
+	}{
+		{"file", strings.Replace(webDAVTestMultistatus, "<d:collection/>", "", 1), ErrWebDAVNotWebDAV},
+		{"missing resource type", strings.Replace(webDAVTestMultistatus, "<d:resourcetype><d:collection/></d:resourcetype>", "", 1), nil},
+		{"misleading reason phrase", strings.Replace(webDAVTestMultistatus, "200 OK", "404 See 200 Help", 1), ErrWebDAVRequestFailed},
+		{"bad status token", strings.Replace(webDAVTestMultistatus, "200 OK", "2000 OK", 1), ErrWebDAVRequestFailed},
+		{"tab status delimiter", strings.Replace(webDAVTestMultistatus, " 200", "\t200", 1), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := webDAVValidateMultistatus(strings.NewReader(tc.body)); !errors.Is(err, tc.want) {
+				t.Fatalf("multistatus validation = %v, want %v", err, tc.want)
+			}
+		})
+	}
+	for _, charset := range []string{"ISO-8859-1", "latin1", "windows-1252"} {
+		t.Run(charset, func(t *testing.T) {
+			body := strings.Replace(webDAVTestMultistatus, "utf-8", charset, 1)
+			body = strings.Replace(body, "<d:href>/dav/", "<d:href>/caf\xe9/", 1)
+			if err := webDAVValidateMultistatus(strings.NewReader(body)); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestWebDAVUploadCollectionDialects(t *testing.T) {
+	type request struct {
+		line   string
+		status int
+	}
+	for _, tc := range []struct {
+		name     string
+		endpoint string
+		requests []request
+		want     error
+	}{
+		{"forbidden mount", "/dav/", []request{
+			{"PUT /dav/child/backup.json", 409}, {"MKCOL /dav/", 403},
+			{"MKCOL /dav/child/", 201}, {"PUT /dav/child/backup.json", 204},
+		}, nil},
+		{"conflicting mount", "/dav/", []request{
+			{"PUT /dav/child/backup.json", 409}, {"MKCOL /dav/", 409},
+			{"MKCOL /dav/child/", 405}, {"PUT /dav/child/backup.json", 204},
+		}, nil},
+		{"forbidden child", "/dav/", []request{
+			{"PUT /dav/child/backup.json", 409}, {"MKCOL /dav/", 403},
+			{"MKCOL /dav/child/", 403},
+		}, ErrWebDAVForbidden},
+		{"missing ancestors", "/dav/a/b/target/", []request{
+			{"PUT /dav/a/b/target/child/backup.json", 409},
+			{"MKCOL /dav/a/b/target/", 409}, {"MKCOL /dav/a/b/", 404},
+			{"MKCOL /dav/a/", 201},
+			{"MKCOL /dav/a/b/", 201}, {"MKCOL /dav/a/b/target/", 201},
+			{"MKCOL /dav/a/b/target/child/", 201}, {"PUT /dav/a/b/target/child/backup.json", 204},
+		}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			client := &http.Client{Transport: webDAVRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.Body != nil {
+					_ = r.Body.Close()
+				}
+				if calls >= len(tc.requests) {
+					t.Fatalf("unexpected request %s %s", r.Method, r.URL.Path)
+				}
+				want := tc.requests[calls]
+				calls++
+				if got := r.Method + " " + r.URL.Path; got != want.line {
+					t.Fatalf("request %d = %q, want %q", calls, got, want.line)
+				}
+				return &http.Response{StatusCode: want.status, Body: http.NoBody}, nil
+			})}
+			cfg := WebDAVConfig{EndpointURL: "http://localhost" + tc.endpoint, RemotePath: "child/backup.json"}
+			err := UploadWebDAVBackup(context.Background(), client, cfg, []byte("{}"))
+			if !errors.Is(err, tc.want) || calls != len(tc.requests) {
+				t.Fatalf("upload error = %v, want %v, and made %d of %d requests", err, tc.want, calls, len(tc.requests))
+			}
+		})
+	}
 }
 
 func TestWebDAVUploadBackup(t *testing.T) {
@@ -583,6 +680,16 @@ func TestWebDAVConfigValidation(t *testing.T) {
 			t.Errorf("parseWebDAVEndpoint(%q): %v", raw, err)
 		}
 	}
+	for raw, want := range map[string]string{
+		"https://dav.jianguoyun.com/dav/备份/": "https://dav.jianguoyun.com/dav/%E5%A4%87%E4%BB%BD/",
+		"https://nas.local:5006/My Backups/": "https://nas.local:5006/My%20Backups/",
+		"HTTPS://NAS.LOCAL:5006/DAV/":        "https://nas.local:5006/DAV/",
+	} {
+		u, err := parseWebDAVEndpoint(raw)
+		if err != nil || u.String() != want {
+			t.Errorf("parseWebDAVEndpoint(%q) = %v, %v, want %s", raw, u, err, want)
+		}
+	}
 
 	invalidEndpoints := []struct {
 		raw  string
@@ -597,9 +704,11 @@ func TestWebDAVConfigValidation(t *testing.T) {
 		{"https://dav.example.test/a\\b", ErrWebDAVInvalidConfig},
 		{"https://dav.example.test/dav?token=1", ErrWebDAVInvalidConfig},
 		{"https://dav.example.test/dav#frag", ErrWebDAVInvalidConfig},
+		{"https://dav.example.test/dav#", ErrWebDAVInvalidConfig},
 		{"https://dav.example.test/dav/../etc", ErrWebDAVInvalidConfig},
 		{"https://dav.example.test/dav/team%2Fproject/", ErrWebDAVInvalidConfig},
 		{"https://dav.example.test/dav/team%2fproject/", ErrWebDAVInvalidConfig},
+		{"https://dav.example.test/My Backups/team%2fproject/", ErrWebDAVInvalidConfig},
 		{"https://dav.example.test/dav/team%5Cproject/", ErrWebDAVInvalidConfig},
 		{"https://dav.example.test:99999/dav", ErrWebDAVInvalidConfig},
 		{"https://dav.example.test:/dav", ErrWebDAVInvalidConfig},

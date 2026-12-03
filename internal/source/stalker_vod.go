@@ -176,7 +176,7 @@ func (s *StalkerClient) fetchStalkerCategories(ctx context.Context, mediaType st
 		return catMap, catOrder
 	}
 	cats := ojson.ParseBytes(raw).Get("js")
-	if cats.IsObject() {
+	if cats.IsObject() && cats.Get("data").Exists() {
 		cats = cats.Get("data")
 	}
 	cats.ForEach(func(_, c ojson.Result) bool {
@@ -283,7 +283,7 @@ func decodeStalkerRawPage(r io.Reader, maxEntries int, maxBytes int64) (page sta
 		return skipJSONAfterToken(dec, value)
 	}
 
-	decodeArray := func() error {
+	decodeItems := func(open stdjson.Delim) error {
 		for dec.More() {
 			entries++
 			if entries > maxEntries {
@@ -291,6 +291,11 @@ func decodeStalkerRawPage(r io.Reader, maxEntries int, maxBytes int64) (page sta
 					Kind:   model.ErrKindInvalidContent,
 					Stage:  "stalker",
 					Detail: fmt.Sprintf("Stalker 媒体数量超过上限（最大 %d）", maxEntries),
+				}
+			}
+			if open == '{' {
+				if _, err := dec.Token(); err != nil {
+					return classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
 				}
 			}
 			var rawElem stdjson.RawMessage
@@ -307,7 +312,7 @@ func decodeStalkerRawPage(r io.Reader, maxEntries int, maxBytes int64) (page sta
 		if err != nil {
 			return classifyErr(err, "Stalker 媒体列表 JSON 被截断")
 		}
-		if delim, ok := endTok.(stdjson.Delim); !ok || delim != ']' {
+		if endTok != stdjson.Delim(']') && endTok != stdjson.Delim('}') {
 			return &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 媒体列表 JSON 缺少闭合符"}
 		}
 		return nil
@@ -360,7 +365,7 @@ func decodeStalkerRawPage(r io.Reader, maxEntries int, maxBytes int64) (page sta
 			case stdjson.Delim:
 				switch v {
 				case '[':
-					if err := decodeArray(); err != nil {
+					if err := decodeItems(v); err != nil {
 						return stalkerRawPage{}, err
 					}
 				case '{':
@@ -395,8 +400,8 @@ func decodeStalkerRawPage(r io.Reader, maxEntries int, maxBytes int64) (page sta
 							if err != nil {
 								return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
 							}
-							if d, ok := dataTok.(stdjson.Delim); ok && d == '[' {
-								if err := decodeArray(); err != nil {
+							if d, ok := dataTok.(stdjson.Delim); ok && (d == '[' || d == '{') {
+								if err := decodeItems(d); err != nil {
 									return stalkerRawPage{}, err
 								}
 							} else if err := skipJSONAfterToken(dec, dataTok); err != nil {
@@ -884,7 +889,7 @@ func (s *StalkerClient) fetchSeriesInfo(ctx context.Context, item SeriesItem, bu
 
 		// Pattern A1: Season object carries an embedded `series: [1, 2, 3, ...]` episode array.
 		seriesArr := node.Get("series")
-		if seriesArr.IsArray() && len(seriesArr.Array()) > 0 {
+		if hasStalkerEpisodeList(seriesArr) {
 			seasonNum := parseStalkerSeasonNumber(node, idx+1)
 			season := ensureSeason(seasonNum, nodeName, nodeCover)
 			cmd := firstNonEmptyXtream(nodeCmd, item.StalkerCmd)
@@ -942,7 +947,7 @@ func (s *StalkerClient) fetchSeriesInfo(ctx context.Context, item SeriesItem, bu
 					epDur = durMin
 				}
 				epSeriesArr := epNode.Get("series")
-				if epSeriesArr.IsArray() && len(epSeriesArr.Array()) > 0 {
+				if hasStalkerEpisodeList(epSeriesArr) {
 					epSeriesArr.ForEach(func(_, epVal ojson.Result) bool {
 						epNum := int(xtreamInteger(epVal))
 						if epNum <= 0 {
@@ -1031,8 +1036,20 @@ func isTruthyStalkerFlag(v ojson.Result) bool {
 	}
 }
 
+func hasStalkerEpisodeList(node ojson.Result) bool {
+	if !node.IsArray() && !node.IsObject() {
+		return false
+	}
+	hasEpisode := false
+	node.ForEach(func(_, _ ojson.Result) bool {
+		hasEpisode = true
+		return false
+	})
+	return hasEpisode
+}
+
 func parseStalkerSeasonNumber(node ojson.Result, fallback int) int {
-	for _, field := range []string{"season_number", "season_id", "number"} {
+	for _, field := range []string{"season_number", "number"} {
 		if n := int(xtreamInteger(node.Get(field))); n > 0 {
 			return n
 		}
@@ -1048,6 +1065,9 @@ func parseStalkerSeasonNumber(node ojson.Result, fallback int) int {
 		if n := firstPositiveIntInString(name); n > 0 {
 			return n
 		}
+	}
+	if n := int(xtreamInteger(node.Get("season_id"))); n > 0 {
+		return n
 	}
 	return fallback
 }

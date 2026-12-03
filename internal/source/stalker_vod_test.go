@@ -2,6 +2,7 @@ package source
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -155,14 +156,14 @@ func TestStalkerFetchSeriesEmbeddedArrayAndNestedSeasons(t *testing.T) {
 		case "get_profile":
 			_, _ = w.Write([]byte(`{"js":{"id":"1"}}`))
 		case "get_categories":
-			_, _ = w.Write([]byte(`{"js":[{"id":"*","title":"All"},{"id":"9","title":"Crime"}]}`))
+			_, _ = w.Write([]byte(`{"js":{"0":{"id":"*","title":"All"},"9":{"id":"9","title":"Crime"}}}`))
 		case "get_ordered_list":
 			movieID := q.Get("movie_id")
 			seasonID := q.Get("season_id")
 			switch {
 			case movieID == "":
-				_, _ = w.Write([]byte(`{"js":{"total_items":2,"max_page_items":14,"data":[
-					{
+				_, _ = w.Write([]byte(`{"js":{"total_items":2,"max_page_items":14,"data":{
+					"1": {
 						"id":"77",
 						"name":"Breaking Bad",
 						"category_id":"9",
@@ -172,27 +173,27 @@ func TestStalkerFetchSeriesEmbeddedArrayAndNestedSeasons(t *testing.T) {
 						"year":"2008",
 						"rating_imdb":"9.5"
 					},
-					{
+					"3": {
 						"id":"88",
 						"name":"Nested Show",
 						"category_id":"9"
 					}
-				]}}`))
+				}}}`))
 			case movieID == "77" && seasonID == "":
 				// Pattern A1: seasons carry embedded `series: [1, 2, 3]` episode numbers.
 				_, _ = w.Write([]byte(`{"js":{"total_items":2,"max_page_items":14,"data":[
-					{"id":"77:2","name":"Season 2","cmd":"/media/bb_s2.mpg","series":[2,1]},
+					{"id":"77:2","season_id":48291,"name":"Season 2","cmd":"/media/bb_s2.mpg","series":{"1":2,"5":1}},
 					{"id":"77:1","name":"Season 1","cmd":"/media/bb_s1.mpg","series":[1,2,3]}
 				]}}`))
 			case movieID == "88" && seasonID == "":
 				// Pattern A2: season container requires a nested `season_id` request.
 				_, _ = w.Write([]byte(`{"js":{"total_items":1,"max_page_items":14,"data":[
-					{"id":"s1","name":"Season 1","is_season":true,"season_number":1}
+					{"id":"s1","name":"Season 1","is_season":true,"season_id":48292}
 				]}}`))
 			case movieID == "88" && seasonID == "s1":
 				_, _ = w.Write([]byte(strings.ReplaceAll(`{"js":{"total_items":2,"max_page_items":14,"data":[
 					{"id":"ep2","name":"Episode Two","cmd":"/media/n_ep2.mpg","series_number":2},
-					{"id":"ep1","name":"Episode One","cmd":"/media/n_ep1.mpg","description":"LONG-METADATA","series_number":1,"time":9223372036854775807}
+					{"id":"ep1","name":"Episode One","cmd":"/media/n_ep1.mpg","description":"LONG-METADATA","series":{"5":1},"time":9223372036854775807}
 				]}}`, "LONG-METADATA", longVODMetadataFixture())))
 			default:
 				_, _ = w.Write([]byte(`{"js":{"total_items":0,"data":[]}}`))
@@ -236,7 +237,11 @@ func TestStalkerFetchSeriesEmbeddedArrayAndNestedSeasons(t *testing.T) {
 		t.Fatalf("unexpected Stalker series catalog: %+v", catalog)
 	}
 
-	// Test Pattern A1 (embedded series array).
+	if catalog.Items[0].CategoryName != "Crime" {
+		t.Fatalf("direct category map was ignored: %+v", catalog.Items[0])
+	}
+
+	// Test Pattern A1 (embedded series array and object map).
 	infoA1, err := FetchStalkerSeriesInfo(context.Background(), srv.Client(), cfg, catalog.Items[0])
 	if err != nil {
 		t.Fatalf("FetchStalkerSeriesInfo A1 error: %v", err)
@@ -262,7 +267,7 @@ func TestStalkerFetchSeriesEmbeddedArrayAndNestedSeasons(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchStalkerSeriesInfo A2 error: %v", err)
 	}
-	if len(infoA2.Seasons) != 1 || len(infoA2.Seasons[0].Episodes) != 2 || infoA2.Seasons[0].Episodes[0].EpisodeNum != 1 {
+	if len(infoA2.Seasons) != 1 || infoA2.Seasons[0].SeasonNumber != 1 || len(infoA2.Seasons[0].Episodes) != 2 || infoA2.Seasons[0].Episodes[0].EpisodeNum != 1 {
 		t.Fatalf("unexpected Pattern A2 series info: %+v", infoA2)
 	}
 
@@ -390,6 +395,21 @@ func TestStalkerRawPageByteAccountingAndSharedMediaBudget(t *testing.T) {
 	}
 	if len(rawAgain) != 0 || pageCalls.Load() != 1 {
 		t.Fatalf("shared budget was reset between requests: items=%d requests=%d", len(rawAgain), pageCalls.Load())
+	}
+}
+
+func TestStalkerObjectPageHonorsArrayLimits(t *testing.T) {
+	const body = `{"js":{"total_items":2,"max_page_items":2,"data":{"9":{"id":"first"},"2":{"id":"second"}}}}`
+	page, err := decodeStalkerRawPage(strings.NewReader(body), 2, int64(len(body)))
+	if err != nil || page.entries != 2 || len(page.items) != 2 || page.totalItems != 2 ||
+		page.maxPageItems != 2 || page.bytes != int64(len(body)) || string(page.items[0]) != `{"id":"first"}` {
+		t.Fatalf("object page = %+v, %v", page, err)
+	}
+	if _, err := decodeStalkerRawPage(strings.NewReader(body), 1, int64(len(body))); err == nil {
+		t.Fatal("object page exceeded entry cap")
+	}
+	if _, err := decodeStalkerRawPage(strings.NewReader(body), 2, int64(len(body)-1)); !errors.Is(err, errPlaylistTooLarge) {
+		t.Fatalf("object page byte cap error = %v, want %v", err, errPlaylistTooLarge)
 	}
 }
 

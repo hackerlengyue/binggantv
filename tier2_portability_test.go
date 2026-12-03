@@ -175,27 +175,40 @@ func TestShareDeepLinkLifecycleAndDeepCopy(t *testing.T) {
 	}
 }
 
-func TestShareDeepLinkSecretCapableEPGAndRemoteOnlyHeaders(t *testing.T) {
-	a := newTestAppWithStore(t)
-	remoteEPGSecret := &model.Config{
-		ID:        "cfg-epg-secret",
-		Title:     "EPG Secret",
-		Type:      model.ConfigTypeRemote,
-		RemoteURL: "https://example.test/list.m3u",
-		URLTvgs:   []string{"https://epguser:epgpass@epg.example.test/guide.xml"},
-	}
-	if !a.configShareSecretCapable(remoteEPGSecret) {
-		t.Fatal("Remote config with EPG URLTvgs userinfo should be secret-capable")
-	}
-	xtreamWithUnusedHeaders := &model.Config{
-		ID:        "cfg-xtream-headers",
-		Title:     "Xtream",
-		Type:      model.ConfigTypeXtream,
-		RemoteURL: "http://panel.example.test:8080",
-		Headers:   map[string]string{"Authorization": "Bearer secret"},
-	}
-	if a.configShareSecretCapable(xtreamWithUnusedHeaders) {
-		t.Fatal("Xtream config must not report secret-capable solely from unemitted Headers")
+func TestShareLinkProviderEPGAndHeadersRoundTrip(t *testing.T) {
+	for _, typ := range []model.ConfigType{model.ConfigTypeRemote, model.ConfigTypeXtream, model.ConfigTypeStalker} {
+		t.Run(string(typ), func(t *testing.T) {
+			a := newTestAppWithStore(t)
+			cfg := &model.Config{
+				Title: "Test provider", Type: typ, RemoteURL: "https://example.test/portal",
+				EPGURL: "https://epg.example.test/guide.xml?token=demo",
+			}
+			if !a.configShareSecretCapable(cfg) {
+				t.Fatal("secret EPG should enable credential opt-in")
+			}
+			cfg.URLTvgs, cfg.EPGURL = []string{cfg.EPGURL}, ""
+			if !a.configShareSecretCapable(cfg) {
+				t.Fatal("secret EPG from URLTvgs should enable credential opt-in")
+			}
+			cfg.URLTvgs = nil
+			cfg.EPGURL = "https://epg.example.test/guide.xml"
+			cfg.Headers = map[string]string{"Authorization": "Bearer demo", "Accept": "application/json", "User-Agent": "TV + App"}
+			cfg.AutoRefresh, cfg.RefreshInterval, cfg.NoPreview, cfg.HideDelay = true, 90, true, true
+			a.openShareConfigDeepLink(cfg)
+			if !a.shareLinkOpen || !a.shareLinkSecretCapable || a.shareIncludeSecrets {
+				t.Fatal("sensitive header should enable credential opt-in without selecting it")
+			}
+
+			raw := a.shareLinkURL
+			a.closeShareLinkModal()
+			a.handleDeepLink(raw)
+			if a.formTitle != cfg.Title || a.formEPGURL != cfg.EPGURL || a.formUA != "TV + App" || a.formHeaders != "Accept: application/json" {
+				t.Fatalf("unexpected imported form fields: title=%q epg=%q ua=%q headers=%q", a.formTitle, a.formEPGURL, a.formUA, a.formHeaders)
+			}
+			if !a.formAutoRefresh || a.formRefreshMins != 90 || !a.formNoPreview || !a.formHideDelay {
+				t.Fatal("refresh or display settings were lost in the share round trip")
+			}
+		})
 	}
 }
 
@@ -606,5 +619,12 @@ func TestInlineUpdaterErrorScrubsCredentials(t *testing.T) {
 	if got := updaterErrorText("en", err); strings.Contains(got, "demo-user") ||
 		strings.Contains(got, "demo-pass") || strings.Contains(got, "fixture-mac") {
 		t.Fatalf("inline updater error displayed credentials: %q", got)
+	}
+}
+
+func TestUpdaterRateLimitErrorText(t *testing.T) {
+	err := errors.Join(errors.New("HTTP 429"), updater.ErrRateLimited)
+	if got := updaterErrorText("en", err); got != "Too many update checks. Try again later." {
+		t.Fatalf("rate limit message = %q", got)
 	}
 }

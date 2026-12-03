@@ -422,10 +422,8 @@ func TestShareLinksSanitizeRefererAndProviderEndpoints(t *testing.T) {
 			if got := shareQueryValue(t, raw, "url"); got != wantURL {
 				t.Errorf("%v, include=%t: endpoint = %q, want %q", typ, include, got, wantURL)
 			}
-			if typ == ConfigTypeRemote {
-				if got := shareQueryValue(t, raw, "referer"); got != wantRef {
-					t.Errorf("include=%t: config Referer = %q, want %q", include, got, wantRef)
-				}
+			if got := shareQueryValue(t, raw, "referer"); got != wantRef {
+				t.Errorf("%v, include=%t: config Referer = %q, want %q", typ, include, got, wantRef)
 			}
 		}
 	}
@@ -442,5 +440,109 @@ func TestShareLinksSanitizeRefererAndProviderEndpoints(t *testing.T) {
 		if got := mustParseShare(t, raw).Referer; got != want {
 			t.Errorf("include=%t: channel Referer = %q, want %q", include, got, want)
 		}
+	}
+}
+
+func TestDeepLinkRFC3986AndLegacyText(t *testing.T) {
+	const stream = "https://cdn.example.test/a+b.m3u8"
+	const epg = "https://epg.example.test/a+b.xml"
+	const proxy = "http://first+last@proxy.example.test:8080"
+	const title = "News + Weather"
+	const ua = "Player + TV"
+	const referer = "https://example.test/a+b"
+
+	for _, link := range []string{
+		"aptv://add?URL=&uRL=" + stream + "&TITLE=&Title=News%20%2B%20Weather&EPG=" + epg + "&PROXY=" + proxy +
+			"&UA=&ua=Player%20%2B%20TV&Referer=https%3A%2F%2Fexample.test%2Fa%2Bb",
+		"aptv://add?" + url.Values{
+			"url": {stream}, "title": {title}, "epg": {epg}, "proxy": {proxy}, "ua": {ua}, "referer": {referer},
+		}.Encode(),
+	} {
+		dl := mustParseShare(t, link)
+		if dl.URL != stream || dl.Title != title || dl.EPGURL != epg || dl.Proxy != proxy || dl.UserAgent != ua || dl.Referer != referer {
+			t.Fatalf("unexpected parsed link: %+v", dl)
+		}
+	}
+
+	link, err := FormatChannelPlayDeepLink(Channel{KeyURL: stream, KeyName: title, KeyHTTPUserAgent: ua}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(link, "+") || !strings.Contains(link, "title=News%20%2B%20Weather") {
+		t.Fatalf("play link query is not RFC 3986 encoded: %s", link)
+	}
+	dl := mustParseShare(t, link)
+	if dl.Action != "play" || dl.URL != stream || dl.Title != title || dl.UserAgent != ua {
+		t.Fatalf("unexpected play link round trip: %+v", dl)
+	}
+}
+
+func TestDeepLinkRepeatedHeadersAndIngressLimits(t *testing.T) {
+	dl := mustParseShare(t, "aptv://add?URL=https://portal.example.test&Type=&TYPE=stalker&MAC=00:1A:79:00:00:01"+
+		"&header=X-First%3A+one&HEADERS=X-Second%3A+two%0AAuthorization%3A+blocked&HEADER=X-Third%3A+three")
+	if dl.Type != ConfigTypeStalker || dl.MAC != "00:1A:79:00:00:01" ||
+		dl.Headers != "X-First: one\nX-Second: two\nX-Third: three" {
+		t.Fatalf("unexpected repeated query handling: %+v", dl)
+	}
+	for _, tc := range []struct {
+		field string
+		limit int
+	}{
+		{"padding", maxDeepLinkURLBytes - len("aptv://blank?padding=")},
+		{"title", maxDeepLinkTitleBytes},
+		{"ua", maxDeepLinkUABytes},
+		{"referer", maxDeepLinkRefererBytes},
+	} {
+		t.Run(tc.field, func(t *testing.T) {
+			link := "aptv://blank?" + tc.field + "=" + strings.Repeat("a", tc.limit)
+			mustParseShare(t, link)
+			if _, err := ParseDeepLink(link + "a"); err == nil {
+				t.Fatal("accepted a value over the length limit")
+			}
+		})
+	}
+	if _, err := ParseDeepLink("aptv://blank?TITLE=%XX"); err == nil {
+		t.Fatal("accepted a malformed query escape")
+	}
+}
+
+func TestDeepLinkProviderAdvancedSettingsRoundTrip(t *testing.T) {
+	for _, typ := range []ConfigType{ConfigTypeXtream, ConfigTypeStalker} {
+		t.Run(string(typ), func(t *testing.T) {
+			cfg := &Config{
+				Type: typ, Title: "My + Provider", RemoteURL: "https://panel.example.test/line+up",
+				EPGURL:  "https://epg.example.test/guide.xml?token=private",
+				URLTvgs: []string{"https://epg.example.test/public.xml"},
+				Headers: map[string]string{
+					"User-Agent": "Cookie TV + iOS",
+					"Referer":    "https://player.example.test/a+b",
+					"Accept":     "application/json",
+					"X-Api-Key":  "private",
+				},
+				AutoRefresh: true, RefreshInterval: 90, NoPreview: true, HideDelay: false,
+			}
+			for _, includeSecrets := range []bool{false, true} {
+				link, err := FormatConfigDeepLink(cfg, includeSecrets)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(link, "+") || !strings.Contains(link, "title=My%20%2B%20Provider") {
+					t.Fatalf("config link query is not RFC 3986 encoded: %s", link)
+				}
+				dl := mustParseShare(t, link)
+				epg, headers := cfg.URLTvgs[0], "Accept: application/json"
+				if includeSecrets {
+					epg, headers = cfg.EPGURL, headers+"\nX-Api-Key: private"
+				}
+				if dl.Type != typ || dl.Title != cfg.Title || dl.URL != cfg.RemoteURL || dl.EPGURL != epg ||
+					dl.UserAgent != cfg.Headers["User-Agent"] || dl.Referer != cfg.Headers["Referer"] || dl.Headers != headers {
+					t.Fatalf("includeSecrets = %t, unexpected provider link: %+v", includeSecrets, dl)
+				}
+				if !dl.HasAutoRefresh || !dl.AutoRefresh || dl.RefreshInterval != 90 ||
+					!dl.HasDisablePreview || !dl.DisablePreview || !dl.HasDisableDelay || dl.DisableDelay {
+					t.Fatalf("provider display or refresh settings were lost: %+v", dl)
+				}
+			}
+		})
 	}
 }
