@@ -329,3 +329,20 @@ func TestBrowserHistoryScrubsProviderCredentialsWithNilGuard(t *testing.T) {
 		t.Errorf("malformed URL retained provider credentials: %q", malformed)
 	}
 }
+
+func TestBrowserHistoryTitleCapsUnicodeAndAllocation(t *testing.T) {
+	want := strings.Repeat("📺", maxBrowserHistoryTitleRunes)
+	raw := "\t\n \u2003" + want + strings.Repeat("x", 1<<20)
+	got := sanitizeBrowserHistoryTitle(raw)
+	if got != want {
+		t.Fatalf("sanitized title length = %d bytes, want %d", len(got), len(want))
+	}
+	bench := testing.Benchmark(func(b *testing.B) {
+		for b.Loop() {
+			sanitizeBrowserHistoryTitle(raw)
+		}
+	})
+	if bytes := bench.AllocedBytesPerOp(); bytes > maxBrowserHistoryTitleRunes*4+256 {
+		t.Fatalf("sanitizing a long title allocated %d bytes", bytes)
+	}
+}

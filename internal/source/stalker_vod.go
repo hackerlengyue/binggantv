@@ -792,6 +792,7 @@ func (s *StalkerClient) fetchSeriesInfo(ctx context.Context, item SeriesItem, bu
 		return nil, &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "获取 Stalker 剧集详情失败", Err: scrubURLError(err)}
 	}
 
+	item.Name = model.LimitVODMetadata(item.Name)
 	buildEpisode := func(seasonNum, epNum int, epID, title, cmd, seriesArg, cover, plot string, durationMin int64) SeriesEpisode {
 		if title == "" {
 			if item.Name != "" {
@@ -874,6 +875,17 @@ func (s *StalkerClient) fetchSeriesInfo(ctx context.Context, item SeriesItem, bu
 		return sObj
 	}
 
+	tooLarge := &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 媒体列表体积超过上限", Err: errPlaylistTooLarge}
+	appendEpisode := func(season *SeriesSeason, ep SeriesEpisode) bool {
+		budget.entriesLeft--
+		budget.bytesLeft -= approxChannelBytes(ep.Channel)
+		if budget.exhausted() {
+			return false
+		}
+		season.Episodes = append(season.Episodes, ep)
+		return true
+	}
+
 	nestedFetches := 0
 	for idx, raw := range rawTop {
 		node := ojson.ParseBytes(raw)
@@ -901,15 +913,11 @@ func (s *StalkerClient) fetchSeriesInfo(ctx context.Context, item SeriesItem, bu
 				if epNum <= 0 {
 					return true
 				}
-				epStr := strconv.Itoa(epNum)
-				epTitle := fmt.Sprintf("S%02dE%02d", seasonNum, epNum)
-				if item.Name != "" {
-					epTitle = fmt.Sprintf("%s S%02dE%02d", item.Name, seasonNum, epNum)
-				}
-				epID := fmt.Sprintf("%s:s%d:e%d", seriesID, seasonNum, epNum)
-				season.Episodes = append(season.Episodes, buildEpisode(seasonNum, epNum, epID, epTitle, cmd, epStr, nodeCover, nodePlot, durMin))
-				return true
+				return appendEpisode(season, buildEpisode(seasonNum, epNum, "", "", cmd, strconv.Itoa(epNum), nodeCover, nodePlot, durMin))
 			})
+			if budget.exhausted() {
+				return nil, tooLarge
+			}
 			continue
 		}
 
@@ -953,15 +961,11 @@ func (s *StalkerClient) fetchSeriesInfo(ctx context.Context, item SeriesItem, bu
 						if epNum <= 0 {
 							return true
 						}
-						epStr := strconv.Itoa(epNum)
-						epTitle := fmt.Sprintf("S%02dE%02d", seasonNum, epNum)
-						if item.Name != "" {
-							epTitle = fmt.Sprintf("%s S%02dE%02d", item.Name, seasonNum, epNum)
-						}
-						epID := fmt.Sprintf("%s:s%d:e%d", seriesID, seasonNum, epNum)
-						season.Episodes = append(season.Episodes, buildEpisode(seasonNum, epNum, epID, epTitle, epCmd, epStr, epCover, epPlot, epDur))
-						return true
+						return appendEpisode(season, buildEpisode(seasonNum, epNum, "", "", epCmd, strconv.Itoa(epNum), epCover, epPlot, epDur))
 					})
+					if budget.exhausted() {
+						return nil, tooLarge
+					}
 					continue
 				}
 				epNum := parseStalkerEpisodeNumber(epNode, epIdx+1)
@@ -971,7 +975,9 @@ func (s *StalkerClient) fetchSeriesInfo(ctx context.Context, item SeriesItem, bu
 				}
 				epTitle := xtreamText(epNode.Get("name"))
 				epID := xtreamText(epNode.Get("id"))
-				season.Episodes = append(season.Episodes, buildEpisode(seasonNum, epNum, epID, epTitle, epCmd, epStr, epCover, epPlot, epDur))
+				if !appendEpisode(season, buildEpisode(seasonNum, epNum, epID, epTitle, epCmd, epStr, epCover, epPlot, epDur)) {
+					return nil, tooLarge
+				}
 			}
 			continue
 		}
@@ -985,7 +991,9 @@ func (s *StalkerClient) fetchSeriesInfo(ctx context.Context, item SeriesItem, bu
 			if epStr == "" {
 				epStr = strconv.Itoa(epNum)
 			}
-			season.Episodes = append(season.Episodes, buildEpisode(seasonNum, epNum, nodeID, nodeName, nodeCmd, epStr, nodeCover, nodePlot, durMin))
+			if !appendEpisode(season, buildEpisode(seasonNum, epNum, nodeID, nodeName, nodeCmd, epStr, nodeCover, nodePlot, durMin)) {
+				return nil, tooLarge
+			}
 		}
 	}
 

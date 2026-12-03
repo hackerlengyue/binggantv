@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -484,6 +485,16 @@ func TestUpdaterRetryAfterErrorAndStartupThrottle(t *testing.T) {
 		t.Fatalf("retry result unexpected: err=%q res=%+v", a.updateCheckErr, a.updateCheckResult)
 	}
 
+	gen := a.updateCheckGen
+	a.startUpdateCheck()
+	if a.updateCheckGen != gen || len(a.scopedNotices) != 1 {
+		t.Fatal("manual update cooldown did not produce feedback")
+	}
+	if n := a.scopedNotices[0]; n.scope != winScopeSettings || n.toast.Type != "info" ||
+		n.toast.Title != "Too many update checks. Try again later." {
+		t.Fatalf("incorrect update cooldown feedback: %+v", n)
+	}
+
 	if got := a.store.SettingsVersion(); got != rev {
 		t.Fatalf("update checks advanced the UI settings revision: %d -> %d", rev, got)
 	}
@@ -626,5 +637,66 @@ func TestUpdaterRateLimitErrorText(t *testing.T) {
 	err := errors.Join(errors.New("HTTP 429"), updater.ErrRateLimited)
 	if got := updaterErrorText("en", err); got != "Too many update checks. Try again later." {
 		t.Fatalf("rate limit message = %q", got)
+	}
+}
+
+func TestShareLinkSecretsErrorLeavesSwitchAndCopyRecovers(t *testing.T) {
+	a := &app{settings: defaultUISettings()}
+	a.settings.language = "zh-Hans"
+	a.openShareConfigDeepLink(&model.Config{
+		Type: model.ConfigTypeXtream, RemoteURL: "https://example.test",
+		Username: "user\nname",
+	})
+	tt := ui.NewTester(a.renderShareLinkModal, 720, 560)
+	const secrets = "包含账号密码与敏感请求头"
+	if err := tt.Click(secrets); err != nil {
+		t.Fatal(err)
+	}
+	if a.shareLinkErr == "" || a.shareLinkURL != "" || !tt.HasText(secrets) || !tt.HasText("复制链接") {
+		t.Fatalf("share controls disappeared after opt-in failed: %v", tt.Texts())
+	}
+	tt.SetClipboard("existing")
+	if copyRect, ok := tt.Find("复制链接"); ok {
+		tt.ClickAt(copyRect.X+copyRect.W/2, copyRect.Y+copyRect.H/2)
+	}
+	if tt.Clipboard() != "existing" || len(a.pendingToasts) != 0 {
+		t.Fatal("copy ran while link generation was failing")
+	}
+	if err := tt.Click(secrets); err != nil {
+		t.Fatal(err)
+	}
+	if a.shareLinkErr != "" || a.shareLinkURL == "" {
+		t.Fatal("turning off secrets did not regenerate the link")
+	}
+	tt.FailClipboard(errors.New("clipboard busy"))
+	if err := tt.Click("复制链接"); err != nil {
+		t.Fatal(err)
+	}
+	if tt.Clipboard() != "existing" || len(a.pendingToasts) != 1 || a.pendingToasts[0].Type != "error" ||
+		lastNoticeTitle(a) != "无法写入剪贴板" {
+		t.Fatalf("failed clipboard write produced %v", a.pendingToasts)
+	}
+	tt.FailClipboard(nil)
+	if err := tt.Click("复制链接"); err != nil {
+		t.Fatal(err)
+	}
+	if tt.Clipboard() != a.shareLinkURL || lastNoticeTitle(a) != "已复制分享链接" {
+		t.Fatal("successful clipboard write did not copy and confirm")
+	}
+}
+
+func TestUpdaterErrorsUseLocalizedCategories(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{context.DeadlineExceeded, "Connection Timed Out"},
+		{errors.Join(updater.ErrTransport, errors.New("raw transport detail")), "Could not connect to the server"},
+		{&updater.HTTPStatusError{StatusCode: 502}, "The server returned HTTP 502"},
+		{errors.Join(updater.ErrInvalidRelease, errors.New("invalid JSON syntax")), "Invalid release metadata"},
+	} {
+		if got := updaterErrorText("en", tc.err); got != tc.want {
+			t.Errorf("updater error message = %q, want %q", got, tc.want)
+		}
 	}
 }

@@ -999,3 +999,17 @@ func TestWebDAVRedirectRejectsRestrictedPivotAndDowngrade(t *testing.T) {
 		}
 	}
 }
+
+func TestWebDAVEndpointRejectsAmbiguousCollections(t *testing.T) {
+	for _, path := range []string{"/dav//backups", "/dav//", "//dav", "/dav/./backups", "/dav/%2e/backups"} {
+		if _, err := parseWebDAVEndpoint("https://example.test" + path); !errors.Is(err, ErrWebDAVInvalidConfig) {
+			t.Errorf("endpoint path %q returned %v, want invalid configuration", path, err)
+		}
+	}
+
+	endpoint := &url.URL{Scheme: "https", Host: "example.test", Path: "/dav///"}
+	chain := webDAVCollectionChain(endpoint, buildWebDAVFileURL(endpoint, "nested/backup.json"))
+	if len(chain) != 2 || chain[0].Path != "/dav/" || chain[1].Path != "/dav/nested/" {
+		t.Fatalf("collection chain = %v", chain)
+	}
+}

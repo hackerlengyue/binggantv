@@ -2,11 +2,14 @@ package main
 
 import (
 	"bytes"
+	"errors"
+	"fmt"
 	"image/png"
 	"path/filepath"
 	"testing"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
 
 	"binggantv/internal/model"
 	"binggantv/internal/store"
@@ -680,5 +683,48 @@ func TestTrayQuitCancellationResyncsDestroyedTray(t *testing.T) {
 	wm.handleQuitCanceled()
 	if wm.quitting.Load() || !wm.shouldMinimizeMainToTray() || !wm.trayActionAllowed() {
 		t.Fatal("canceled quit did not restore a working tray")
+	}
+}
+
+func TestTrayToggleReportsUnavailableAdapter(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	a.settings.language = "zh-Hans"
+	a.settings.showTrayIcon = false
+	unsupported := true
+	wm := &windowManager{
+		app:      a,
+		trayOSFn: func() string { return "linux" },
+		trayFactory: func(opts mygo.TrayOptions) (trayAdapter, error) {
+			if unsupported {
+				return nil, fmt.Errorf("AppIndicator unavailable: %w", errors.ErrUnsupported)
+			}
+			return &mockTrayAdapter{opts: opts}, nil
+		},
+	}
+	registerWindowManager(a, wm)
+	defer unregisterWindowManager(a)
+	defer wm.destroyTray()
+
+	tt := ui.NewTester(a.settingsWindowView, 1100, 1300)
+	settingsPageClick(t, tt, "显示系统托盘图标")
+	if !a.settings.showTrayIcon || a.isSettingsTrayLive() || len(a.scopedNotices) != 1 {
+		t.Fatalf("unexpected tray state after failure: %v", a.scopedNotices)
+	}
+	if n := a.scopedNotices[0]; n.scope != winScopeSettings || n.toast.Title != "当前系统环境不支持托盘图标" {
+		t.Fatalf("incorrect tray feedback: %+v", n)
+	}
+	if rect, ok := tt.Find("关闭窗口时最小化到托盘"); ok {
+		tt.ClickAt(rect.X+rect.W/2, rect.Y+rect.H/2)
+	}
+	if a.settings.minimizeToTray {
+		t.Fatal("close-to-tray toggled with no live adapter")
+	}
+	settingsPageClick(t, tt, "显示系统托盘图标")
+	unsupported = false
+	settingsPageClick(t, tt, "显示系统托盘图标")
+	settingsPageClick(t, tt, "关闭窗口时最小化到托盘")
+	if !a.isSettingsTrayLive() || !a.settings.minimizeToTray {
+		t.Fatal("close-to-tray remained unavailable after the tray recovered")
 	}
 }

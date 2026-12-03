@@ -14,7 +14,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/choice"
@@ -2097,7 +2096,7 @@ func (a *app) channelLatencyTagPropsKeyed(cfg *model.Config, ch model.Channel, p
 	} else if entry.DelayMs > 300 {
 		color = display.TagWarning
 	}
-	return formatChannelLatency(entry.DelayMs), color, true
+	return i18n.IsolateDisplayLTR(i18n.ResolveLanguage(a.settings.language), formatChannelLatency(entry.DelayMs)), color, true
 }
 
 var commonChannelLatencyLabels = func() [1001]string {
@@ -3537,7 +3536,7 @@ func (a *app) openChannelForDLNACast(cfgID string, ch model.Channel, items []mod
 	}
 }
 
-func (a *app) buildChannelMenu(m *ui.Menu, cfgID string, ch model.Channel, items []model.Channel, idx int, isFavList bool) {
+func (a *app) buildChannelMenu(c *ui.Context, m *ui.Menu, cfgID string, ch model.Channel, items []model.Channel, idx int, isFavList bool) {
 	cfg := a.findConfigByID(cfgID)
 	isFav := a.isChannelFavorited(cfg, ch)
 	if m.Item(a.locText("查看详情")).Chosen() {
@@ -3608,8 +3607,7 @@ func (a *app) buildChannelMenu(m *ui.Menu, cfgID string, ch model.Channel, items
 		}
 	}
 	if m.Item(a.locText("拷贝频道链接")).Chosen() {
-		mygo.Clipboard.WriteText(ch.URL())
-		a.setNotice(a.locText("已拷贝频道链接"), false)
+		a.copyToClipboard(c, ch.URL(), "已拷贝频道链接")
 	}
 	if m.Item(a.locText("生成分享链接...")).Chosen() {
 		a.openShareChannelDeepLink(ch)
@@ -3687,7 +3685,7 @@ func (a *app) renderChannelActionMenuButton(c *ui.Context, openKey, cfgID string
 		menuOpen = true
 	}
 	btn.PopoverMenuButton(func(m *ui.Menu) {
-		a.buildChannelMenu(m, cfgID, ch, items, idx, isFavList)
+		a.buildChannelMenu(c, m, cfgID, ch, items, idx, isFavList)
 	}, ui.PopoverMenuButtonOptions{
 		At:   ui.AnchorBottomEnd,
 		Self: ui.AnchorTopEnd,
@@ -3785,7 +3783,7 @@ func (a *app) renderChannelCardGridView(c *ui.Context, cfgID string, proj *pages
 				card := ui.Column(c).Fill().Gap(6)
 				a.registerMarqueeCard(prefix, eid, card)
 				card.ContextMenu(func(m *ui.Menu) {
-					a.buildChannelMenu(m, cfgID, ch, items, i, isFavList)
+					a.buildChannelMenu(c, m, cfgID, ch, items, i, isFavList)
 				})
 				card.Children(func() {
 					playBtn := ui.ButtonBase(c.Key("play")).
@@ -3981,7 +3979,7 @@ func (a *app) renderChannelTwoColListView(c *ui.Context, cfgID string, proj *pag
 					Radius(tk.BorderRadius).Background(tk.BgContainer).Border(1, tk.BorderSecondary)
 				a.registerMarqueeCard(prefix, eid, card)
 				card.ContextMenu(func(m *ui.Menu) {
-					a.buildChannelMenu(m, cfgID, ch, items, i, isFavList)
+					a.buildChannelMenu(c, m, cfgID, ch, items, i, isFavList)
 				})
 				var playArea ui.Element
 				card.Children(func() {
@@ -4153,7 +4151,7 @@ func (a *app) renderChannelSimpleGridView(c *ui.Context, cfgID string, proj *pag
 					Radius(tk.BorderRadius).Background(tk.BgContainer).Border(1, tk.BorderSecondary)
 				a.registerMarqueeCard(prefix, eid, row)
 				row.ContextMenu(func(m *ui.Menu) {
-					a.buildChannelMenu(m, cfgID, ch, items, i, isFavList)
+					a.buildChannelMenu(c, m, cfgID, ch, items, i, isFavList)
 				})
 				var playBtn ui.Element
 				row.Children(func() {
@@ -4581,8 +4579,7 @@ func (a *app) renderConfigsPage(c *ui.Context) {
 						}
 						m.Separator()
 						if cfg.RemoteURL != "" && m.Item(tr("拷贝链接")).Chosen() {
-							mygo.Clipboard.WriteText(cfg.RemoteURL)
-							a.setNotice(tr("已拷贝配置链接"), false)
+							a.copyToClipboard(c, cfg.RemoteURL, "已拷贝配置链接")
 						}
 						switch cfg.Type {
 						case model.ConfigTypeRemote, model.ConfigTypeXtream, model.ConfigTypeStalker, model.ConfigTypeBlank:
@@ -5099,7 +5096,7 @@ func (a *app) renderSearchPage(c *ui.Context) {
 							probeKey := a.channelProbeCacheKeyCached(cfg, ch, eid)
 							card := ui.Column(c.Key("sr-" + rowKey)).Width(196).Height(142).Gap(6).Shrink(0)
 							card.ContextMenu(func(m *ui.Menu) {
-								a.buildChannelMenu(m, cfg.ID, ch, hits, i, false)
+								a.buildChannelMenu(c, m, cfg.ID, ch, hits, i, false)
 							})
 							card.Children(func() {
 								playBtn := ui.ButtonBase(c.Key("sr-play-" + rowKey)).

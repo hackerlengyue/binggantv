@@ -195,25 +195,19 @@ func RedactBrowserDisplayURL(raw string) string {
 // and caps the result at maxBrowserHistoryTitleRunes.
 func sanitizeBrowserHistoryTitle(raw string) string {
 	var b strings.Builder
-	b.Grow(len(raw))
+	b.Grow(min(len(raw), maxBrowserHistoryTitleRunes*utf8.UTFMax))
+	count := 0
 	for _, r := range raw {
-		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+		if unicode.IsControl(r) || (count == 0 && unicode.IsSpace(r)) {
 			continue
 		}
 		b.WriteRune(r)
-	}
-	s := strings.TrimSpace(b.String())
-	if utf8.RuneCountInString(s) <= maxBrowserHistoryTitleRunes {
-		return s
-	}
-	count := 0
-	for i := range s {
-		if count == maxBrowserHistoryTitleRunes {
-			return strings.TrimSpace(s[:i])
-		}
 		count++
+		if count == maxBrowserHistoryTitleRunes {
+			break
+		}
 	}
-	return s
+	return strings.TrimSpace(b.String())
 }
 
 func scanBrowserHistoryEntry(r rowScanner) (model.BrowserHistoryEntry, error) {

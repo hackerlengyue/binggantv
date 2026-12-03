@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
+
 	"binggantv/internal/model"
 )
 
@@ -538,5 +540,48 @@ func TestPanelDurationSecondsRejectsOverflow(t *testing.T) {
 	atLimit := fmt.Sprintf("%d:%d", maxPanelDurationSec/60, maxPanelDurationSec%60)
 	if got := parseDurationSeconds(atLimit); got != maxPanelDurationSec {
 		t.Errorf("parseDurationSeconds(%q) = %d, want %d", atLimit, got, maxPanelDurationSec)
+	}
+}
+
+func TestXtreamSeriesInfoBudgetsAndFallbackTitle(t *testing.T) {
+	name := strings.Repeat("剧", 4096)
+	raw := []byte(fmt.Sprintf(`{"info":{"name":%q},"seasons":[{"season_number":1}],"episodes":{"1":[{"id":"1"},{"id":"2"}]}}`, name))
+	x := &XtreamClient{Username: "u", Password: "p"}
+	const base = "https://example.test"
+	for _, tc := range []struct {
+		name    string
+		entries int
+		bytes   int64
+	}{
+		{"season entries", 0, maxCatalogParsedBytes},
+		{"season bytes", 3, 127},
+		{"cumulative entries", 2, maxCatalogParsedBytes},
+		{"cumulative bytes", 3, 26 << 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := x.decodeSeriesInfo(raw, base, base, "example.test", "show", tc.entries, tc.bytes)
+			var detail *XtreamError
+			if got != nil || !errors.Is(err, errPlaylistTooLarge) || !errors.As(err, &detail) ||
+				detail.Kind != model.ErrKindInvalidContent || detail.Reason != XtreamReasonIncompatibleData {
+				t.Fatalf("expected a series size error, got %v", err)
+			}
+		})
+	}
+
+	got, err := x.decodeSeriesInfo(raw, base, base, "example.test", "show", 3, maxCatalogParsedBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantName := model.LimitVODMetadata(name)
+	if got.Series.Name != wantName || got.Seasons[0].Episodes[1].Title != wantName+" S01E02" {
+		t.Fatal("series metadata or fallback title was not bounded")
+	}
+}
+
+func TestXtreamIntegerRejectsOverflow(t *testing.T) {
+	for _, raw := range []string{`9223372036854775808`, `-9223372036854775809`, `"9223372036854775808"`, `"-9223372036854775809"`, `1e40`, `1.5`} {
+		if got := xtreamInteger(ojson.Parse(raw)); got != 0 {
+			t.Errorf("xtreamInteger(%s) = %d, want 0", raw, got)
+		}
 	}
 }

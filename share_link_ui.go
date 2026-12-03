@@ -5,7 +5,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/layout"
@@ -196,16 +195,16 @@ func (a *app) renderShareLinkModal(c *ui.Context) {
 			if a.shareLinkErr != "" {
 				ui.Text(c, tr("生成分享链接失败：")+tr(a.shareLinkErr)).
 					FontSize(12.5).TextColor(tk.Error)
-				return
+			} else {
+				layout.Block(c.Key("share-link-box"), layout.BlockProps{
+					Variant: layout.BlockOutlined,
+				}).FillWidth().Radius(tk.BorderRadiusLG).Padding(10, 12).Children(func() {
+					layout.ScrollArea(c.Key("share-link-scroll"), layout.ScrollAreaProps{}, func() {
+						ui.Text(c, i18n.IsolateDisplayPath(a.shareLinkURL)).
+							FontSize(12).TextColor(tk.Text)
+					}).FillWidth().MaxHeight(120)
+				})
 			}
-			layout.Block(c.Key("share-link-box"), layout.BlockProps{
-				Variant: layout.BlockOutlined,
-			}).FillWidth().Radius(tk.BorderRadiusLG).Padding(10, 12).Children(func() {
-				layout.ScrollArea(c.Key("share-link-scroll"), layout.ScrollAreaProps{}, func() {
-					ui.Text(c, i18n.IsolateDisplayPath(a.shareLinkURL)).
-						FontSize(12).TextColor(tk.Text)
-				}).FillWidth().MaxHeight(120)
-			})
 			if a.shareLinkSecretCapable {
 				if lobeSettingsSwitchRow(c, "share-link-secrets",
 					tr("包含账号密码与敏感请求头"),
@@ -218,9 +217,8 @@ func (a *app) renderShareLinkModal(c *ui.Context) {
 				if action.Button(c.Key("share-link-copy"), tr("复制链接"), action.ButtonProps{
 					Variant: action.Filled,
 					Size:    theme.Small,
-				}).Clicked() {
-					mygo.Clipboard.WriteText(a.shareLinkURL)
-					a.setNotice(tr("已复制分享链接"), false)
+				}).Disabled(a.shareLinkErr != "" || a.shareLinkURL == "").Clicked() {
+					a.copyToClipboard(c, a.shareLinkURL, "已复制分享链接")
 				}
 				if action.Button(c.Key("share-link-done"), tr("关闭"), action.ButtonProps{
 					Variant: action.Default,

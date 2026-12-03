@@ -243,6 +243,9 @@ type playerExtraState struct {
 	videoAdjustOpen      bool
 	abLoopA              float64
 	abLoopB              float64
+
+	canvasDismissedVideoAdjust bool
+
 	// Loop handoff bookkeeping: one replay/advance per loadReqID, so a stream
 	// that keeps reporting "ended" cannot spin the frame clock.
 	singleLoopReqID   uint64
@@ -8205,9 +8208,7 @@ func (a *app) applyFusionCalibrationStep(delta int, now time.Time) {
 		return
 	}
 	ex.fusionCalDraftMs = clampFusionAudioOffsetMs(ex.fusionCalDraftMs + delta)
-	ex.gestureOSD.ShowAudioDelay(now, ex.fusionCalDraftMs, func(s string) string {
-		return i18n.T(a.settings.language, s)
-	})
+	ex.gestureOSD.ShowAudioDelay(now, ex.fusionCalDraftMs, a.settings.language)
 	if a.player.audioOffsetM != ex.fusionCalDraftMs {
 		// Preview the draft now, including on engines that read it only at open.
 		a.player.audioOffsetM = ex.fusionCalDraftMs
@@ -12181,7 +12182,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 		if shortcutBlocked() || !a.playerVideoControlsAvailable() || miniChrome() {
 			return
 		}
-		ex.videoAdjustOpen = !ex.videoAdjustOpen
+		a.setPlayerVideoAdjustOpen(!ex.videoAdjustOpen)
 		a.player.volumePopoverOpen = false
 	})
 	// Fixed loop mode (L) and A-B loop ([, ], \) shortcuts.
@@ -12592,14 +12593,17 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 		// Desktop ergonomics: the canvas carries the full player action menu on
 		// right-click, including 在分屏中打开 and copy-stream-URL.
 		canvasEl.ContextMenu(func(m *ui.Menu) { a.buildPlayerCanvasMenu(c, m) })
-		// Check before click handling can dismiss the drawer.
+		// A second press can arrive in a separate frame after the first click closed the card.
 		if canvasEl.DoubleClicked() && !a.player.drawerOpen && !a.player.dlnaModalOpen &&
-			!ex.fusionCalOpen && !ex.subAdjustMode && a.player.loadErr == "" {
+			!ex.fusionCalOpen && !ex.subAdjustMode && !ex.videoAdjustOpen &&
+			!ex.canvasDismissedVideoAdjust && a.player.loadErr == "" {
 			a.togglePlayerFullScreen()
 		}
 		canvasClicked := canvasEl.Clicked()
 		if canvasClicked {
 			a.notePlayerInteraction()
+			ex.canvasDismissedVideoAdjust = ex.videoAdjustOpen
+			ex.videoAdjustOpen = false
 			a.player.volumePopoverOpen = false
 			a.player.controlsHidden = false
 			if a.player.drawerOpen {
@@ -12873,7 +12877,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 									ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 										ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Clip().AlignItems(ui.Center).Gap(7).Children(func() {
 											if resolution != "" {
-												ui.Text(c, resolution).FontSize(12).FontWeight(500).
+												ui.Text(c, i18n.IsolateDisplayLTR(i18n.ResolveLanguage(a.settings.language), resolution)).FontSize(12).FontWeight(500).
 													TextColor(ui.RGBA(255, 255, 255, 0.88)).Shrink(1).MinWidth(0).SingleLine()
 											}
 											if audioLayoutStr != "" {
@@ -12900,7 +12904,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 												ink = ui.Hex("#FBBF24")
 											}
 											ui.Box(c).Padding(2, 6).Radius(4).Shrink(0).Background(ink.Alpha(0.16)).Children(func() {
-												ui.Text(c, fmt.Sprintf("%d ms", a.player.connectLatencyMs)).FontSize(10.5).Font("monospace").
+												ui.Text(c, i18n.IsolateDisplayLTR(i18n.ResolveLanguage(a.settings.language), fmt.Sprintf("%d ms", a.player.connectLatencyMs))).FontSize(10.5).Font("monospace").
 													TextColor(ink).SingleLine()
 											})
 										}
@@ -13562,7 +13566,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 										}
 									}).Disabled(!videoOK).Tooltip(noNativeTip)
 									if sm.Item(tr("画面与色彩调节… (Shift+C)")).Disabled(!videoOK).Tooltip(noNativeTip).Chosen() && videoOK {
-										ex.videoAdjustOpen = true
+										a.setPlayerVideoAdjustOpen(true)
 										a.player.volumePopoverOpen = false
 									}
 								})
@@ -13619,7 +13623,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 											}
 										}
 									})
-									abRange := playerABLoopRange(ex.abLoopA, ex.abLoopB)
+									abRange := i18n.IsolateDisplayLTR(i18n.ResolveLanguage(a.settings.language), playerABLoopRange(ex.abLoopA, ex.abLoopB))
 									abLabel := tr("A-B 循环")
 									if abRange != "" {
 										abLabel += localeColon(a.settings.language) + abRange
@@ -14752,7 +14756,7 @@ func (a *app) renderFusionCalibrationOverlay(c *ui.Context) {
 				ui.Text(c, ex.fusionCalSaveErr).FontSize(12).TextColor(aptvCoral)
 			}
 			draft := ex.fusionCalDraftMs
-			ui.Text(c, player.FormatCalibrationOffset(draft)).FontSize(20).FontWeight(700).
+			ui.Text(c, i18n.IsolateDisplayLTR(i18n.ResolveLanguage(a.settings.language), player.FormatCalibrationOffset(draft))).FontSize(20).FontWeight(700).
 				TextColor(ui.Hex("#FFFFFF")).SingleLine()
 			// Measured drift, classified exactly as the Info drawer does.
 			driftMs := time.Duration(ex.fusionDriftMs) * time.Millisecond
@@ -14861,6 +14865,7 @@ func (a *app) renderPlayerInfoDrawer(c *ui.Context) {
 func (a *app) renderPlayerInfoBody(c *ui.Context, standalone bool) {
 	tk := lobeTokens(c)
 	tr := i18n.Translator(a.settings.language)
+	lang := i18n.ResolveLanguage(a.settings.language)
 	attached := a.activePlayerAttached()
 	// 播放内核 names the engine; 解码方式 only says hardware or software decode.
 	// The two are separate rows, so neither repeats the other (AUDIT-3).
@@ -14984,7 +14989,7 @@ func (a *app) renderPlayerInfoBody(c *ui.Context, standalone bool) {
 				if a.settings.homePodMode {
 					effOffset -= player.HomePodAudioDelayCompensationMs
 				}
-				offsetLabel := player.FormatCalibrationOffset(a.player.audioOffsetM)
+				offsetLabel := i18n.IsolateDisplayLTR(lang, player.FormatCalibrationOffset(a.player.audioOffsetM))
 				if a.settings.homePodMode {
 					offsetLabel += fmt.Sprintf(tr("（含 HomePod -200ms，合计 %d ms）"), effOffset)
 				}
@@ -15007,7 +15012,7 @@ func (a *app) renderPlayerInfoBody(c *ui.Context, standalone bool) {
 					a.player.audioOffsetM = clampFusionAudioOffsetMs(a.player.audioOffsetM + delta)
 					a.saveFusionCalibrationOffset()
 					a.applyPlayerAudioOffset(true)
-					a.playerExtra().gestureOSD.ShowAudioDelay(c.Now(), a.player.audioOffsetM, tr)
+					a.playerExtra().gestureOSD.ShowAudioDelay(c.Now(), a.player.audioOffsetM, a.settings.language)
 				}
 				ui.Row(c).FillWidth().Gap(6).Wrap().Children(func() {
 					if action.Button(c.Key("sync-minus"), "-100", action.ButtonProps{
@@ -15030,7 +15035,7 @@ func (a *app) renderPlayerInfoBody(c *ui.Context, standalone bool) {
 						a.player.audioOffsetM = 0
 						a.saveFusionCalibrationOffset()
 						a.applyPlayerAudioOffset(true)
-						a.playerExtra().gestureOSD.ShowAudioDelay(c.Now(), 0, tr)
+						a.playerExtra().gestureOSD.ShowAudioDelay(c.Now(), 0, a.settings.language)
 					}
 					if action.Button(c.Key("sync-plus-25"), "+25", action.ButtonProps{
 						Variant: action.Default,
@@ -15053,10 +15058,10 @@ func (a *app) renderPlayerInfoBody(c *ui.Context, standalone bool) {
 		// Centered APTV capability pill row (matching 26-player-info.png).
 		var pills []string
 		if resCompact != "" {
-			pills = append(pills, resCompact)
+			pills = append(pills, i18n.IsolateDisplayLTR(lang, resCompact))
 		}
 		if fpsPill != "" {
-			pills = append(pills, fpsPill)
+			pills = append(pills, i18n.IsolateDisplayLTR(lang, fpsPill))
 		}
 		if audioLayoutStr != "" {
 			pills = append(pills, audioLayoutStr)
@@ -15084,10 +15089,10 @@ func (a *app) renderPlayerInfoBody(c *ui.Context, standalone bool) {
 		}
 
 		videoRows := [][2]string{
-			{tr("分辨率"), resStr},
+			{tr("分辨率"), i18n.IsolateDisplayLTR(lang, resStr)},
 			{tr("编码格式"), videoCodecStr},
 			{tr("码率"), bitrateStr},
-			{tr("帧率"), fpsStr},
+			{tr("帧率"), i18n.IsolateDisplayLTR(lang, fpsStr)},
 		}
 		if dynamicRangeStr != "" {
 			videoRows = append(videoRows, [2]string{tr("动态范围"), dynamicRangeStr})
@@ -15778,8 +15783,7 @@ func (a *app) renderPlayerEPGDrawerPadded(c *ui.Context, searchHandle *ui.Handle
 									Size:    theme.Small,
 								}).Tooltip(tr("拷贝回看链接")).Clicked() {
 									if u, ok := lookBackProgram(prog, effStop).CatchupURL(activeCh, cfgCatchup, cfgSource, a.settings.lookBackReplacePLTV); ok {
-										mygo.Clipboard.WriteText(u)
-										a.setNotice(tr("已拷贝回看链接"), false)
+										a.copyToClipboard(c, u, "已拷贝回看链接")
 									}
 								}
 							}
@@ -16746,8 +16750,7 @@ func (a *app) buildPlayerCanvasMenu(c *ui.Context, m *ui.Menu) {
 	}
 	if streamURL := a.activePlayerURL(); streamURL != "" {
 		if m.Item(tr("复制播放地址")).Chosen() {
-			c.Services().WriteClipboard(streamURL)
-			a.setNotice(tr("已复制链接"), false)
+			a.copyToClipboard(c, streamURL, "已复制链接")
 		}
 	}
 	a.buildCurrentExternalPlayerMenu(m)

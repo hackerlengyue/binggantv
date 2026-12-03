@@ -458,14 +458,11 @@ func TestStalkerSeriesFailedSeasonsConsumeSharedBudget(t *testing.T) {
 			sc := &StalkerClient{PortalURL: srv.URL, MAC: "00:1A:79:00:00:01", Client: srv.Client()}
 			budget := &stalkerMediaBudget{entriesLeft: tc.entries, bytesLeft: int64(len(top)) + tc.remainingBytes}
 			info, err := sc.fetchSeriesInfo(context.Background(), SeriesItem{SeriesID: "show"}, budget)
-			if err != nil {
-				t.Fatal(err)
+			if info != nil || !errors.Is(err, errPlaylistTooLarge) {
+				t.Fatalf("expected size error after failed seasons, got %v", err)
 			}
 			if got := seasonRequests.Load(); got != 2 {
 				t.Errorf("nested requests = %d, want 2 before the shared budget runs out", got)
-			}
-			if len(info.Seasons) != 1 || info.Seasons[0].SeasonNumber != 4 || len(info.Seasons[0].Episodes) != 1 {
-				t.Errorf("expected only the already-fetched embedded episode: %+v", info.Seasons)
 			}
 			if !budget.exhausted() {
 				t.Errorf("expected an exhausted budget, got %+v", budget)
@@ -514,5 +511,57 @@ func TestStalkerSeriesFallbackAuthErrorRenegotiatesSession(t *testing.T) {
 	}
 	if handshakes.Load() != 2 || seriesCalls.Load() != 2 || vodCalls.Load() != 2 {
 		t.Fatalf("expected one renegotiation retry, got handshakes=%d series=%d vod=%d", handshakes.Load(), seriesCalls.Load(), vodCalls.Load())
+	}
+}
+
+func TestStalkerEmbeddedSeriesEpisodeBudget(t *testing.T) {
+	const embedded = `{"js":{"total_items":1,"data":[{"id":"s1","cmd":"/media/ep.mpg","series":[1,2]}]}}`
+	const container = `{"js":{"total_items":1,"data":[{"id":"s1","is_season":1}]}}`
+	name := strings.Repeat("剧", 4096)
+	for _, nested := range []bool{false, true} {
+		t.Run(fmt.Sprintf("nested=%t", nested), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				switch q.Get("action") {
+				case "handshake":
+					fmt.Fprint(w, `{"js":{"token":"tok"}}`)
+				case "get_profile":
+					fmt.Fprint(w, `{"js":{"id":"1"}}`)
+				case "get_ordered_list":
+					if nested && q.Get("season_id") == "" {
+						fmt.Fprint(w, container)
+					} else {
+						fmt.Fprint(w, embedded)
+					}
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+			sc := &StalkerClient{PortalURL: srv.URL, MAC: "00:1A:79:00:00:01", Client: srv.Client()}
+			item := SeriesItem{SeriesID: "show", Name: name}
+			for _, budget := range []*stalkerMediaBudget{
+				{entriesLeft: 4, bytesLeft: maxCatalogParsedBytes},
+				{entriesLeft: maxCatalogEntries, bytesLeft: 26 << 10},
+			} {
+				// One top-level row, an optional nested row, and two episodes.
+				if !nested && budget.entriesLeft == 4 {
+					budget.entriesLeft--
+				}
+				info, err := sc.fetchSeriesInfo(t.Context(), item, budget)
+				var detail *model.SourceError
+				if info != nil || !errors.Is(err, errPlaylistTooLarge) || !errors.As(err, &detail) || detail.Kind != model.ErrKindInvalidContent {
+					t.Fatalf("expected a series size error, got %v", err)
+				}
+			}
+			info, err := sc.FetchSeriesInfo(t.Context(), item)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := model.LimitVODMetadata(name) + " S01E02"
+			if len(info.Seasons) != 1 || len(info.Seasons[0].Episodes) != 2 || info.Seasons[0].Episodes[1].Title != want {
+				t.Fatal("fallback title was not bounded")
+			}
+		})
 	}
 }

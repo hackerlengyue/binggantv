@@ -6344,7 +6344,7 @@ func (a *app) renderEditChannelModal(c *ui.Context) {
 					})
 
 					ui.Field(c.Key("f-edit-tvgshift"), tr("EPG 时区偏移 (tvg-shift)"), func() {
-						input("edit-ch-tvgshift", &a.editChTvgShift, "+8 / -1 / 0.5", tvgShiftBad)
+						input("edit-ch-tvgshift", &a.editChTvgShift, i18n.IsolateDisplayLTR(i18n.ResolveLanguage(a.settings.language), "+8 / -1 / 0.5"), tvgShiftBad)
 					}).Error(fieldError(tvgShiftBad, err))
 
 					ui.Field(c.Key("f-edit-logo"), tr("台标链接 (tvg-logo)"), func() {

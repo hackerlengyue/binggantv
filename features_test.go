@@ -2149,7 +2149,7 @@ func TestHomeContextMenuReorderGuard(t *testing.T) {
 	extra := a.pagesExtra()
 	tt := ui.NewTester(func(c *ui.Context) {
 		ui.Button(c.Key("channel-menu"), "Open menu").Menu(func(m *ui.Menu) {
-			a.buildChannelMenu(m, cfg.ID, cfg.Channels[0], cfg.Channels, 0, false)
+			a.buildChannelMenu(c, m, cfg.ID, cfg.Channels[0], cfg.Channels, 0, false)
 		})
 	}, 800, 600)
 	for _, tc := range []struct {

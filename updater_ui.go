@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"time"
@@ -111,6 +112,7 @@ func (a *app) startUpdateCheckInternal(isAuto bool) bool {
 	}
 	now := time.Now()
 	if !isAuto && !a.updateCheckLastAt.IsZero() && now.Sub(a.updateCheckLastAt) < updateCheckCooldown {
+		a.setInfoNoticeFor(winScopeSettings, a.locText("检查更新过于频繁，请稍后重试"))
 		return false
 	}
 
@@ -177,7 +179,11 @@ func updaterErrorText(lang string, err error) string {
 	if err == nil {
 		return ""
 	}
+	var statusErr *updater.HTTPStatusError
+	var netErr net.Error
 	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return i18n.T(lang, "连接超时")
 	case errors.Is(err, updater.ErrNoStableRelease):
 		return i18n.T(lang, "暂无可用的正式版本")
 	case errors.Is(err, updater.ErrRateLimited):
@@ -186,8 +192,14 @@ func updaterErrorText(lang string, err error) string {
 		return i18n.T(lang, "更新信息体积过大")
 	case errors.Is(err, updater.ErrInvalidRelease):
 		return i18n.T(lang, "更新信息无效")
+	case errors.As(err, &statusErr):
+		return i18n.Tf(lang, "服务器返回 HTTP %d", statusErr.StatusCode)
+	case errors.As(err, &netErr) && netErr.Timeout():
+		return i18n.T(lang, "连接超时")
+	case errors.Is(err, updater.ErrTransport), errors.As(err, &netErr):
+		return i18n.T(lang, "无法连接到服务器")
 	default:
-		return scrubNoticeCredentials(err.Error())
+		return i18n.T(lang, "更新信息无效")
 	}
 }
 

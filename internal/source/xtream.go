@@ -1195,10 +1195,14 @@ func xtreamOffsetSuffix(offset int64) string {
 }
 
 func xtreamInteger(value ojson.Result) int64 {
-	if value.Type == ojson.Number {
-		return value.Int()
+	raw := value.Raw
+	if value.Type != ojson.Number {
+		raw = xtreamText(value)
 	}
-	n, _ := strconv.ParseInt(xtreamText(value), 10, 64)
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil {
+		return 0
+	}
 	return n
 }
 

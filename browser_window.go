@@ -515,6 +515,9 @@ func (st *browserWindowState) status() (string, bool) {
 
 // A new navigation error on the active tab supersedes older action feedback.
 func (st *browserWindowState) setTabStatusLocked(tab *browserTab, msg string) {
+	if msg != "" {
+		msg = scrubNoticeCredentials(msg)
+	}
 	tab.navStatus = msg
 	if st.activeTabLocked() == tab {
 		st.statusMsg, st.statusErr = "", false
@@ -1655,7 +1658,7 @@ func (a *app) completeBrowserDrain(st *browserWindowState, res browserDrainResul
 			st.setStatus(tr("页面无响应，已取消本次嗅探"), true)
 			return
 		}
-		st.setStatus(tr("嗅探失败：")+evalErr.Error(), true)
+		st.setStatus(tr("嗅探失败：")+tr("系统操作失败"), true)
 	case !applied:
 		return
 	case added > 0:
@@ -4028,7 +4031,7 @@ func (a *app) refreshBrowserBookmarks(st *browserWindowState) {
 func (st *browserWindowState) applyBrowserBookmarkLoad(list []model.BrowserBookmark, err error, tr func(string) string) {
 	if err != nil {
 		st.bookmarksLoaded = false
-		st.bookmarkErr = tr("读取书签失败：") + err.Error()
+		st.bookmarkErr = tr("读取书签失败：") + tr("本地存储不可用")
 		return
 	}
 	if len(list) > store.MaxBrowserBookmarks {
@@ -4212,7 +4215,7 @@ func (a *app) runBrowserBookmarkMutation(st *browserWindowState, failure, succes
 				// would otherwise pass through untranslated.
 				st.setStatus(tr("网页书签数量已达上限（100 个）"), true)
 			case err != nil:
-				st.setStatus(tr(failure)+err.Error(), true)
+				st.setStatus(tr(failure)+tr("本地存储不可用"), true)
 			default:
 				a.refreshBrowserBookmarks(st)
 				st.setStatus(tr(success), false)
@@ -4438,7 +4441,7 @@ func (a *app) ensureBrowserPrefs(st *browserWindowState) {
 			if err := errors.Join(uaErr, pauseErr); err != nil {
 				st.prefsLoadFailed = true
 				st.mu.Unlock()
-				st.setStatus(a.locText("本地存储不可用")+" ("+err.Error()+")", true)
+				st.setStatus(a.locText("本地存储不可用"), true)
 				return
 			}
 			tabs := st.snapshotBrowserUAsLocked()
@@ -4481,7 +4484,7 @@ func (a *app) persistBrowserSetting(st *browserWindowState, epoch uint64, key, v
 			closed := st.closed
 			st.mu.Unlock()
 			if !closed {
-				st.setStatus(a.locText("本地存储不可用")+" ("+err.Error()+")", true)
+				st.setStatus(a.locText("本地存储不可用"), true)
 			}
 		}
 	}, nil)
@@ -7851,13 +7854,16 @@ func (a *app) renderBrowserHistoryDrawer(c *ui.Context, st *browserWindowState, 
 					}
 				})
 			}
-			if totalCount == 0 {
+			if totalCount == 0 && historyErr == "" {
 				ui.Column(c).FillWidth().Padding(32, 18).Center().Children(func() {
 					ui.Text(c, tr("暂无历史记录")).FontSize(12.5).TextColor(tk.TextDescription)
 				})
 				return
 			}
 			if len(items) == 0 {
+				if historyErr != "" {
+					return
+				}
 				ui.Column(c).FillWidth().Padding(32, 18).Center().Children(func() {
 					ui.Text(c, tr("没有匹配的历史记录")).FontSize(12.5).TextColor(tk.TextDescription)
 				})
@@ -8217,8 +8223,7 @@ func (a *app) renderBrowserStreamCard(c *ui.Context, tab *browserTab, idx int, c
 				GlyphSize: 13,
 				Title:     tr("拷贝链接"),
 			}).Clicked() {
-				c.Services().WriteClipboard(stream.URL)
-				a.setNotice(tr("已复制链接"), false)
+				a.copyToClipboard(c, stream.URL, "已复制链接")
 			}
 		})
 	})

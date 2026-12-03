@@ -2663,7 +2663,7 @@ func (a *app) settingsWindowView(c *ui.Context) {
 			a.settings.minimizeToTray = false
 		}
 		if a.settings.showTrayIcon != prevSettings.showTrayIcon {
-			a.syncTrayFromSettings()
+			a.applyTrayToggleFromSettings()
 		}
 		if settingsChangeDecoderOrEngine(prevSettings, a.settings) {
 			a.resetNativeFallbackForSettingsChange()
@@ -3398,6 +3398,7 @@ func (a *app) performResetSettings() {
 	prevSettings := a.settings
 	hadEmbedded := a.player.subFromEmbedded
 	prevSubSel := prevSettings.subtitleSelection
+	prevSubMode := a.player.subtitleMode
 	prevPlayerVol := a.player.volume
 	prevHomePod := a.settings.homePodMode
 	prevDeint := a.settings.autoDeinterlace
@@ -3478,7 +3479,7 @@ func (a *app) performResetSettings() {
 			(prevEnhanceActive && a.player.relaySess != nil)
 		if decoderChanged {
 			a.restartPlayerPlayback()
-		} else if a.player.subtitleMode == 1 && !a.hasImportedSubtitleCues() && (hadEmbedded || prevSubSel == "关闭") && a.embeddedSubtitleTrackCount() > 0 {
+		} else if a.player.subtitleMode == 1 && !a.hasImportedSubtitleCues() && (hadEmbedded || prevSubSel == "关闭" || prevSubMode != 1) && a.embeddedSubtitleTrackCount() > 0 {
 			a.restartSettingsEmbeddedSubtitles()
 		}
 	}
@@ -4081,7 +4082,7 @@ func (a *app) exportBackupDialogAsyncWithSelection(sel store.BackupSelection) {
 		if err != nil {
 			a.dispatchTo(winScopeSettings, func() {
 				a.backupBusy = false
-				a.setNotice(tr("打开保存对话框失败：")+err.Error(), true)
+				a.setNotice(tr("打开保存对话框失败"), true)
 			})
 			return
 		}
@@ -4098,7 +4099,7 @@ func (a *app) exportBackupDialogAsyncWithSelection(sel store.BackupSelection) {
 		a.dispatchTo(winScopeSettings, func() {
 			a.backupBusy = false
 			if writeErr != nil {
-				a.setNotice(tr("导出备份失败：")+writeErr.Error(), true)
+				a.setNotice(localWebDAVExportErrorText(lang), true)
 				return
 			}
 			a.setNotice(fmt.Sprintf(tr("已导出备份到 %s"), outPath), false)
@@ -4156,7 +4157,7 @@ func (a *app) pickBackupForRestoreAsync(mode store.BackupRestoreMode) {
 			return
 		}
 		if err != nil {
-			complete("", store.BackupRestoreSummary{}, tr("打开文件对话框失败：")+err.Error())
+			complete("", store.BackupRestoreSummary{}, tr("打开文件对话框失败"))
 			return
 		}
 		if len(paths) == 0 || strings.TrimSpace(paths[0]) == "" {
@@ -4213,7 +4214,7 @@ func (a *app) importBackupDialogAsyncWithSelection(mode store.BackupRestoreMode,
 		if err != nil {
 			a.dispatchTo(winScopeSettings, func() {
 				a.backupBusy = false
-				a.setNotice(tr("打开文件对话框失败：")+err.Error(), true)
+				a.setNotice(tr("打开文件对话框失败"), true)
 			})
 			return
 		}
@@ -4543,12 +4544,7 @@ type webDAVLocalExportError struct{ err error }
 func (e *webDAVLocalExportError) Error() string { return e.err.Error() }
 func (e *webDAVLocalExportError) Unwrap() error { return e.err }
 
-// localWebDAVExportErrorText localizes a local export failure. Detailed validator text is
-// only useful in the source language; other locales get the category message.
-func localWebDAVExportErrorText(lang string, err error) string {
-	if i18n.ResolveLanguage(lang) == i18n.LangZhHans {
-		return i18n.T(lang, "导出本地备份失败：") + err.Error()
-	}
+func localWebDAVExportErrorText(lang string) string {
 	return i18n.T(lang, "导出本地备份失败")
 }
 
@@ -4615,7 +4611,7 @@ func (a *app) uploadWebDAVBackupAsync() {
 			if uploadErr != nil {
 				var localErr *webDAVLocalExportError
 				if errors.As(uploadErr, &localErr) {
-					a.setNotice(tr("WebDAV 上传失败：")+localWebDAVExportErrorText(lang, localErr.err), true)
+					a.setNotice(tr("WebDAV 上传失败：")+localWebDAVExportErrorText(lang), true)
 					return
 				}
 				if errors.Is(uploadErr, context.Canceled) {
@@ -4964,7 +4960,7 @@ func (a *app) renderAPTVSettingsGeneral(c *ui.Context) {
 			if lobeSettingsSwitchRow(c, "set-open-at-login", tr("开机自启动"), tr("登录系统时自动启动 饼干TV"), &enabled, true) {
 				if err := appSetOpenAtLogin(enabled); err != nil {
 					probes.openAtLogin = appOpenAtLogin()
-					a.setNoticeFor(winScopeSettings, tr("保存设置失败：")+err.Error(), true)
+					a.setNoticeFor(winScopeSettings, tr("保存设置失败：")+tr("系统操作失败"), true)
 				} else {
 					probes.openAtLogin = enabled
 				}
@@ -4975,7 +4971,7 @@ func (a *app) renderAPTVSettingsGeneral(c *ui.Context) {
 
 	lobeSettingsGroup(c.Key("fs-tray"), tr("系统托盘"), func() {
 		lobeSettingsSwitchRow(c, "set-show-tray-icon", tr("显示系统托盘图标"), tr("在系统菜单栏或通知区域显示托盘图标"), &a.settings.showTrayIcon, false)
-		lobeSettingsSwitchRowDisabled(c, "set-minimize-to-tray", tr("关闭窗口时最小化到托盘"), tr("关闭主窗口时隐藏到系统托盘，不退出应用"), &a.settings.minimizeToTray, true, !a.settings.showTrayIcon)
+		lobeSettingsSwitchRowDisabled(c, "set-minimize-to-tray", tr("关闭窗口时最小化到托盘"), tr("关闭主窗口时隐藏到系统托盘，不退出应用"), &a.settings.minimizeToTray, true, !a.settings.showTrayIcon || !a.isSettingsTrayLive())
 	})
 
 	lobeSettingsGroup(c.Key("fs-sidebar"), tr("侧边栏"), func() {
@@ -5039,6 +5035,7 @@ func (a *app) renderAPTVSettingsGeneral(c *ui.Context) {
 func (a *app) renderAPTVSettingsWebDAV(c *ui.Context) {
 	tk := lobeTokens(c)
 	tr := i18n.Translator(a.settings.language)
+	lang := i18n.ResolveLanguage(a.settings.language)
 	busy := a.backupBusy || a.webdavTestBusy
 	lobeSettingsGroup(c.Key("fs-webdav"), tr("WebDAV 云同步"), func() {
 		ui.Column(c).FillWidth().Padding(11, 14).Gap(10).Children(func() {
@@ -5047,7 +5044,7 @@ func (a *app) renderAPTVSettingsWebDAV(c *ui.Context) {
 			endpoint := tr("服务器地址")
 			ui.Field(c, endpoint, func() {
 				lobeInput(c.Key("set-webdav-endpoint"), &a.settings.webdavEndpointURL,
-					"https://example.com/dav/", busy, false).Label(endpoint).FillWidth()
+					i18n.IsolateDisplayLTR(lang, "https://example.com/dav/"), busy, false).Label(endpoint).FillWidth()
 			}).FillWidth()
 			username := tr("用户名")
 			ui.Field(c, username, func() {
@@ -5062,7 +5059,7 @@ func (a *app) renderAPTVSettingsWebDAV(c *ui.Context) {
 			remote := tr("远程文件名")
 			ui.Field(c, remote, func() {
 				lobeInput(c.Key("set-webdav-remote"), &a.settings.webdavRemotePath,
-					store.DefaultWebDAVRemotePath, busy, false).Label(remote).FillWidth()
+					i18n.IsolateDisplayLTR(lang, store.DefaultWebDAVRemotePath), busy, false).Label(remote).FillWidth()
 			}).FillWidth()
 			ui.Text(c, tr("留空使用 binggantv-backup.json")).FontSize(12).TextColor(tk.TextDescription)
 		})
@@ -6241,12 +6238,12 @@ func (a *app) testUserProxyAsync(p model.UserProxy) {
 	host, hostErr := validateUserProxyHost(p.Host)
 	if hostErr != nil || p.PortInt() <= 0 {
 		a.proxyTestErrors[p.ID] = true
-		a.proxyTestResults[p.ID] = tr("失败: ") + tr("代理地址或端口无效")
+		a.proxyTestResults[p.ID] = tr("失败: 代理地址或端口无效")
 		return
 	}
 	if _, parseErr := source.ParseProxyURL(p.Type, p.URLString()); parseErr != nil {
 		a.proxyTestErrors[p.ID] = true
-		a.proxyTestResults[p.ID] = tr("失败: ") + parseErr.Error()
+		a.proxyTestResults[p.ID] = tr("失败: 代理地址或端口无效")
 		return
 	}
 	a.proxyTestGen[p.ID]++
@@ -6282,7 +6279,7 @@ func (a *app) testUserProxyAsync(p model.UserProxy) {
 				if errors.Is(err, context.DeadlineExceeded) {
 					a.proxyTestResults[p.ID] = i18n.T(lang, "连接超时")
 				} else {
-					a.proxyTestResults[p.ID] = i18n.T(lang, "失败: ") + err.Error()
+					a.proxyTestResults[p.ID] = i18n.T(lang, "无法连接到服务器")
 				}
 			} else {
 				a.proxyTestResults[p.ID] = fmt.Sprintf(i18n.T(lang, "连接成功，耗时 %.2f 秒"), dur.Seconds())
@@ -6763,6 +6760,27 @@ func previewUserAgentValue(raw string) (string, error) {
 	return netx.EvaluateUAExpr(trimmed, nil, netx.DefaultMaxUAOutputLen)
 }
 
+func subtitleTestErrorText(lang string, err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return i18n.T(lang, "连接超时")
+	}
+	var providerErr *subtitle.TranslationRequestError
+	if errors.As(err, &providerErr) {
+		switch providerErr.Code {
+		case subtitle.TransErrTimeout:
+			return i18n.T(lang, "连接超时")
+		case subtitle.TransErrNetworkError:
+			return i18n.T(lang, "无法连接到服务器")
+		case subtitle.TransErrInvalidResponse:
+			return i18n.T(lang, "服务器返回了无效的 HTTP 响应")
+		}
+		if providerErr.StatusCode > 0 {
+			return i18n.Tf(lang, "服务器返回 HTTP %d", providerErr.StatusCode)
+		}
+	}
+	return i18n.T(lang, "翻译服务检测失败")
+}
+
 func (a *app) testSubtitleTranslationAsync() {
 	if a.subTestBusy {
 		return
@@ -6789,13 +6807,8 @@ func (a *app) testSubtitleTranslationAsync() {
 			}
 			a.subTestBusy = false
 			if err != nil {
-				// APTV Ch. 8.4.3: a timed-out translator probe reads as 连接超时.
-				if errors.Is(err, context.DeadlineExceeded) {
-					a.subTestErr = i18n.T(lang, "连接超时")
-				} else {
-					a.subTestErr = err.Error()
-				}
-				a.setNotice(i18n.T(lang, "翻译服务检测失败：")+err.Error(), true)
+				a.subTestErr = scrubNoticeCredentials(subtitleTestErrorText(lang, err))
+				a.setNotice(a.subTestErr, true)
 			} else {
 				a.subTestResult = fmt.Sprintf(i18n.T(lang, "连接成功，耗时 %.2f 秒"), lat.Seconds())
 				if strings.TrimSpace(sample) != "" {
@@ -7220,8 +7233,7 @@ func (a *app) renderAPTVSettingsAbout(c *ui.Context) {
 					aboutEngineLabel(), a.settings.defaultPlayer,
 					ffmpegState, a.settings.language, a.settings.appearance,
 				)
-				c.Services().WriteClipboard(diag)
-				a.setNotice(tr("已复制诊断信息"), false)
+				a.copyToClipboard(c, diag, "已复制诊断信息")
 			}
 		})
 	})

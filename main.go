@@ -6584,6 +6584,16 @@ func scrubNoticeCredentials(msg string) string {
 	return scrubModalErrorCredentials(msg)
 }
 
+func (a *app) copyToClipboard(c *ui.Context, text, success string) {
+	c.WriteClipboardThen(text, func(err error) {
+		if err != nil {
+			a.setNotice(a.locText("无法写入剪贴板"), true)
+			return
+		}
+		a.setNotice(a.locText(success), false)
+	})
+}
+
 func (a *app) setNotice(msg string, isErr bool) {
 	if strings.TrimSpace(msg) == "" {
 		return

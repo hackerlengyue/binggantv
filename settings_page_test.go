@@ -85,12 +85,21 @@ func TestSettingsSubtitleAutoReenablesNativeTrackWithoutProbeMetrics(t *testing.
 	}
 }
 
-func TestResetSettingsRestartsEmbeddedSubtitles(t *testing.T) {
-	for _, selection := range []string{"关闭", "自动"} {
-		t.Run(selection, func(t *testing.T) {
+func TestSettingsResetRestartsEmbeddedSubtitles(t *testing.T) {
+	for _, tc := range []struct {
+		name, selection string
+		mode            int
+		embedded        bool
+	}{
+		{"settings off", "关闭", 0, false},
+		{"embedded", "自动", 1, true},
+		{"player menu off", "自动", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			a, surface := newSettingsNativeSubtitleTestApp(t, nil, 7)
-			a.settings.subtitleSelection = selection
-			a.player.subFromEmbedded = selection == "自动"
+			a.settings.subtitleSelection = tc.selection
+			a.player.subtitleMode = tc.mode
+			a.player.subFromEmbedded = tc.embedded
 			surface.subtitleTrack = -1
 			cancelled := false
 			a.player.subEmbedCancel = func() { cancelled = true }
@@ -3148,7 +3157,7 @@ func TestSettingsWebDAVHTTPStatusErrorIsLocalized(t *testing.T) {
 			t.Fatalf("%s WebDAV 503 text = %q, mistranslated as a backup data error", tc.lang, got)
 		}
 	}
-	if got := localWebDAVExportErrorText("English", errors.New("disk full")); strings.Contains(got, "disk full") || !strings.Contains(got, "local backup") {
+	if got := localWebDAVExportErrorText("English"); strings.Contains(got, "disk full") || !strings.Contains(got, "local backup") {
 		t.Fatalf("English local export text = %q", got)
 	}
 }

@@ -36,6 +36,7 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 
 	"binggantv/internal/epg"
+	"binggantv/internal/i18n"
 	"binggantv/internal/model"
 	"binggantv/internal/player"
 )
@@ -420,8 +421,8 @@ func (o *playerGestureOSD) ShowSpeed(now time.Time, rate float64, tr func(string
 }
 
 // ShowAudioDelay arms the OSD for an audio/video offset change.
-func (o *playerGestureOSD) ShowAudioDelay(now time.Time, delayMs int, tr func(string) string) {
-	o.Show(playerGestureOSDAudioDelay, playerAudioDelayOSDLabel(tr, delayMs), 0, now)
+func (o *playerGestureOSD) ShowAudioDelay(now time.Time, delayMs int, lang string) {
+	o.Show(playerGestureOSDAudioDelay, playerAudioDelayOSDLabel(lang, delayMs), 0, now)
 }
 
 // ShowSubtitleOffset arms the OSD for a subtitle delay adjustment or reset.
@@ -507,14 +508,13 @@ func playerSpeedOSDLabel(tr func(string) string, rate float64) string {
 }
 
 // playerAudioDelayOSDLabel formats an audio/video offset: "音画偏移 +100ms".
-func playerAudioDelayOSDLabel(tr func(string) string, delayMs int) string {
-	if tr == nil {
-		tr = func(s string) string { return s }
-	}
+func playerAudioDelayOSDLabel(lang string, delayMs int) string {
+	resolved := i18n.ResolveLanguage(lang)
+	value := fmt.Sprintf("%dms", delayMs)
 	if delayMs > 0 {
-		return fmt.Sprintf("%s +%dms", tr("音画偏移"), delayMs)
+		value = "+" + value
 	}
-	return fmt.Sprintf("%s %dms", tr("音画偏移"), delayMs)
+	return i18n.TForLang(resolved, "音画偏移") + " " + i18n.IsolateDisplayLTR(resolved, value)
 }
 
 // formatPlayerSubOffsetSeconds renders a millisecond subtitle offset as a
@@ -1252,6 +1252,13 @@ func (a *app) renderPlayerChannelZapOSD(c *ui.Context, topOffset float32, tr fun
 		})
 }
 
+func (a *app) setPlayerVideoAdjustOpen(open bool) {
+	a.playerExtra().videoAdjustOpen = open
+	if open {
+		a.player.drawerOpen = false
+	}
+}
+
 // renderPlayerVideoAdjustCard paints the compact floating 画面与色彩调节 card
 // above the bottom-right dock. Zoom, brightness, contrast and saturation are
 // live (they reach the native engine on every drag frame); the rotate/flip
@@ -1260,7 +1267,7 @@ func (a *app) renderPlayerVideoAdjustCard(c *ui.Context, dockSideInset, barH flo
 	ex := a.playerExtra()
 	winW, winH := c.Size()
 	cardW := min(292, winW-dockSideInset-12)
-	ui.Box(c.Key("pw-video-adjust")).Absolute().Bottom(54).Right(dockSideInset).Width(cardW).
+	shieldPlayerChrome(ui.Box(c.Key("pw-video-adjust"))).Absolute().Bottom(54).Right(dockSideInset).Width(cardW).
 		KeepFocus().Children(func() {
 		ui.Box(c).Radius(18).Clip().Material(glass.Blur{Radius: 20}).Children(func() {
 			layout.ScrollArea(c.Key("pw-video-adjust-scroll"), layout.ScrollAreaProps{}, func() {
@@ -1306,7 +1313,7 @@ func (a *app) renderPlayerVideoAdjustCard(c *ui.Context, dockSideInset, barH flo
 							}
 							ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
 								ui.Text(c, tr(label)).FontSize(10.5).TextColor(ui.RGBA(255, 255, 255, 0.62)).Shrink(0)
-								ui.Text(c, fmt.Sprintf("%+d", *value)).FontSize(10.5).Font("monospace").
+								ui.Text(c, i18n.IsolateDisplayLTR(i18n.ResolveLanguage(a.settings.language), fmt.Sprintf("%+d", *value))).FontSize(10.5).Font("monospace").
 									TextColor(ui.RGBA(255, 255, 255, 0.78)).Grow(1).TextAlign(ui.End).SingleLine()
 							})
 						}

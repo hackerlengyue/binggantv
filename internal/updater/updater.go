@@ -50,7 +50,18 @@ var (
 	ErrResponseTooLarge = errors.New("release metadata too large")
 	// ErrInvalidRelease means the metadata failed validation.
 	ErrInvalidRelease = errors.New("invalid release metadata")
+	// ErrTransport identifies failures while requesting or reading release metadata.
+	ErrTransport = errors.New("update request transport failure")
 )
+
+// HTTPStatusError reports an unexpected response status from the release endpoint.
+type HTTPStatusError struct {
+	StatusCode int
+}
+
+func (e *HTTPStatusError) Error() string {
+	return fmt.Sprintf("updater: release endpoint returned HTTP %d", e.StatusCode)
+}
 
 // Release is the validated subset of a GitHub release payload.
 type Release struct {
@@ -146,7 +157,7 @@ func (c *Checker) Check(ctx context.Context) (*Result, error) {
 	req.Header.Set("User-Agent", userAgent(current))
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("updater: request release metadata: %w", source.ScrubURLError(err))
+		return nil, fmt.Errorf("%w: request release metadata: %w", ErrTransport, source.ScrubURLError(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -160,18 +171,18 @@ func (c *Checker) Check(ctx context.Context) (*Result, error) {
 			(resp.Header.Get("X-RateLimit-Remaining") == "0" || len(resp.Header.Values("Retry-After")) > 0)) {
 			return nil, fmt.Errorf("updater: release endpoint returned HTTP %d: %w", resp.StatusCode, ErrRateLimited)
 		}
-		return nil, fmt.Errorf("updater: release endpoint returned HTTP %d", resp.StatusCode)
+		return nil, &HTTPStatusError{StatusCode: resp.StatusCode}
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("updater: read release metadata: %w", source.ScrubURLError(err))
+		return nil, fmt.Errorf("%w: read release metadata: %w", ErrTransport, source.ScrubURLError(err))
 	}
 	if len(raw) > maxResponseBytes {
 		return nil, ErrResponseTooLarge
 	}
 	var payload releasePayload
 	if err := json.Unmarshal(raw, &payload); err != nil {
-		return nil, fmt.Errorf("updater: decode release metadata: %w", err)
+		return nil, fmt.Errorf("%w: decode release metadata: %w", ErrInvalidRelease, err)
 	}
 	if payload.Draft || (payload.Prerelease && !c.AllowPrerelease) {
 		return nil, ErrNoStableRelease

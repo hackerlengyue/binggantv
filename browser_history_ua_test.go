@@ -867,3 +867,18 @@ func TestBrowserUARecreationDefersBackgroundTabsAndClearsIndicators(t *testing.T
 		}
 	}
 }
+
+func TestBrowserTabStatusScrubsCredentialsBeforePublishing(t *testing.T) {
+	st := newBrowserWindowState()
+	st.setStatus("old action", true)
+	const password = "browser-test-pass"
+	st.setTabStatus(st.tabs[0], "navigation failed for https://user:"+password+"@example.test/live?token=credential")
+	msg, isErr := st.status()
+	if !isErr || !strings.Contains(msg, "navigation failed") || strings.Contains(msg, password) || strings.Contains(msg, "credential") {
+		t.Fatalf("unexpected tab navigation notice: %q, error=%t", msg, isErr)
+	}
+	st.setTabStatus(st.tabs[0], "")
+	if msg, isErr := st.status(); msg != "" || isErr {
+		t.Fatal("clearing the tab status left an error")
+	}
+}

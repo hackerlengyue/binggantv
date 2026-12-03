@@ -65,16 +65,24 @@ const (
 	splitPresetModalRename
 )
 
-// splitPresetNameError is a validation failure whose message is the zh-Hans dictionary key the
+// splitPresetError is an expected preset failure whose message is the zh-Hans dictionary key the
 // UI translates for display.
-type splitPresetNameError string
+type splitPresetError string
 
-func (e splitPresetNameError) Error() string { return string(e) }
+func (e splitPresetError) Error() string { return string(e) }
+
+func splitPresetErrorText(tr func(string) string, err error) string {
+	var presetErr splitPresetError
+	if errors.As(err, &presetErr) {
+		return tr(string(presetErr))
+	}
+	return tr("本地存储不可用")
+}
 
 const (
-	errSplitPresetNameEmpty   splitPresetNameError = "预设名称不能为空"
-	errSplitPresetNameTooLong splitPresetNameError = "预设名称不能超过 64 个字符"
-	errSplitPresetNameInvalid splitPresetNameError = "预设名称包含无效字符"
+	errSplitPresetNameEmpty   splitPresetError = "预设名称不能为空"
+	errSplitPresetNameTooLong splitPresetError = "预设名称不能超过 64 个字符"
+	errSplitPresetNameInvalid splitPresetError = "预设名称包含无效字符"
 )
 
 // splitPresetValidateName trims and validates a preset name: 1..64 runes, no control or format runes.
@@ -82,6 +90,9 @@ func splitPresetValidateName(name string) (string, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
 		return "", errSplitPresetNameEmpty
+	}
+	if !utf8.ValidString(name) {
+		return "", errSplitPresetNameInvalid
 	}
 	if utf8.RuneCountInString(name) > maxSplitPresetNameLen {
 		return "", errSplitPresetNameTooLong
@@ -124,30 +135,33 @@ func (a *app) loadSplitPresetsFromStore() []splitPreset {
 		return nil
 	}
 	out := make([]splitPreset, 0, min(len(env.Presets), maxSplitPresets))
+	seenIDs := make(map[string]bool)
+	seenNames := make(map[string]bool)
 	for _, p := range env.Presets {
 		if len(out) >= maxSplitPresets {
 			break
 		}
 		name, nameErr := splitPresetValidateName(p.Name)
-		if nameErr != nil || splitLayoutSlotCount(p.LayoutMode) == 0 {
+		id, idErr := splitPresetValidateName(p.ID)
+		slotCount := splitLayoutSlotCount(p.LayoutMode)
+		if nameErr != nil || idErr != nil || slotCount == 0 || seenIDs[id] || seenNames[name] {
 			continue
 		}
-		slotCount := splitLayoutSlotCount(p.LayoutMode)
-		p.Name = name
-		if strings.TrimSpace(p.ID) == "" {
-			p.ID = store.NewID("spr")
-		}
+		p.ID, p.Name = id, name
+		seenIDs[id], seenNames[name] = true, true
 		if p.ActiveSlot < 0 || p.ActiveSlot >= slotCount {
 			p.ActiveSlot = 0
 		}
-		refs := make([]splitPresetSlotRef, 0, len(p.Slots))
+		refs := make([]splitPresetSlotRef, 0, min(len(p.Slots), slotCount))
+		seenSlot := make([]bool, slotCount)
 		for _, ref := range p.Slots {
-			if ref.Slot < 0 || ref.Slot >= slotCount {
+			if ref.Slot < 0 || ref.Slot >= slotCount || seenSlot[ref.Slot] {
 				continue
 			}
 			if ref.Route < 0 {
 				ref.Route = 0
 			}
+			seenSlot[ref.Slot] = true
 			refs = append(refs, ref)
 		}
 		p.Slots = refs
@@ -160,10 +174,10 @@ func (a *app) loadSplitPresetsFromStore() []splitPreset {
 // store snapshot in the meantime.
 func (a *app) persistSplitPresets(s *splitWindowState) error {
 	if a.store == nil {
-		return errors.New("数据存储未初始化")
+		return splitPresetError("数据存储未初始化")
 	}
 	if a.storeRestorePending.Load() {
-		return errors.New("正在导入...")
+		return splitPresetError("正在导入...")
 	}
 	data, err := json.Marshal(splitPresetsEnvelope{Version: 1, Presets: s.presets})
 	if err != nil {
@@ -177,7 +191,7 @@ func (a *app) persistSplitPresets(s *splitWindowState) error {
 	}
 	defer finish()
 	if a.storeRestorePending.Load() || a.storeEpoch.Load() != s.presetsEpoch {
-		return errors.New("正在导入...")
+		return splitPresetError("正在导入...")
 	}
 	return a.store.SaveDeviceLocalSetting(store.SplitPresetsSettingKey, string(data))
 }
@@ -340,7 +354,7 @@ func (a *app) saveSplitPresetCurrent(s *splitWindowState, name string) (splitPre
 	}
 	refs, skipped := a.collectSplitPresetSlots(s)
 	if len(refs) == 0 {
-		return splitPreset{}, skipped, errors.New("该布局下没有可保存的画面")
+		return splitPreset{}, skipped, splitPresetError("该布局下没有可保存的画面")
 	}
 	idx := splitPresetNameIndex(s, name)
 	if idx < 0 && len(s.presets) >= maxSplitPresets {
@@ -382,11 +396,11 @@ func (a *app) overwriteSplitPreset(s *splitWindowState, id string) (int, error) 
 	a.reloadSplitPresetsIfNeeded(s)
 	idx := splitPresetIndex(s, id)
 	if idx < 0 {
-		return 0, errors.New("预设不存在")
+		return 0, splitPresetError("预设不存在")
 	}
 	refs, skipped := a.collectSplitPresetSlots(s)
 	if len(refs) == 0 {
-		return skipped, errors.New("该布局下没有可保存的画面")
+		return skipped, splitPresetError("该布局下没有可保存的画面")
 	}
 	previous := s.presets[idx]
 	preset := &s.presets[idx]
@@ -406,14 +420,14 @@ func (a *app) renameSplitPreset(s *splitWindowState, id, name string) error {
 	a.reloadSplitPresetsIfNeeded(s)
 	idx := splitPresetIndex(s, id)
 	if idx < 0 {
-		return errors.New("预设不存在")
+		return splitPresetError("预设不存在")
 	}
 	name, err := splitPresetValidateName(name)
 	if err != nil {
 		return err
 	}
 	if other := splitPresetNameIndex(s, name); other >= 0 && other != idx {
-		return errors.New("已存在同名预设")
+		return splitPresetError("已存在同名预设")
 	}
 	previous := s.presets[idx]
 	s.presets[idx].Name = name
@@ -430,7 +444,7 @@ func (a *app) deleteSplitPreset(s *splitWindowState, id string) error {
 	a.reloadSplitPresetsIfNeeded(s)
 	idx := splitPresetIndex(s, id)
 	if idx < 0 {
-		return errors.New("预设不存在")
+		return splitPresetError("预设不存在")
 	}
 	previous := s.presets
 	s.presets = slices.Delete(slices.Clone(previous), idx, idx+1)
@@ -552,13 +566,13 @@ func (a *app) submitSplitPresetModal(s *splitWindowState) {
 	tr := i18n.Translator(a.settings.language)
 	name, err := splitPresetValidateName(s.presetModalName)
 	if err != nil {
-		s.presetModalErr = tr(err.Error())
+		s.presetModalErr = splitPresetErrorText(tr, err)
 		return
 	}
 	switch s.presetModalMode {
 	case splitPresetModalRename:
 		if err := a.renameSplitPreset(s, s.presetModalID, name); err != nil {
-			s.presetModalErr = tr(err.Error())
+			s.presetModalErr = splitPresetErrorText(tr, err)
 			return
 		}
 		a.setInfoNoticeFor(winScopeSplit, i18n.Tf(a.settings.language, "已重命名预设「%s」", name))
@@ -571,7 +585,7 @@ func (a *app) submitSplitPresetModal(s *splitWindowState) {
 			return
 		}
 		if err != nil {
-			s.presetModalErr = tr(err.Error())
+			s.presetModalErr = splitPresetErrorText(tr, err)
 			return
 		}
 		if !existed {
@@ -642,7 +656,7 @@ func (a *app) renderSplitPresets(c *ui.Context, s *splitWindowState, anchor ui.E
 							if splitGlassIcon(c.Key("sp-preset-overwrite-"+preset.ID), lucide.Save(), overwriteLabel, tr("覆盖"), false, false).KeepFocus().Clicked() {
 								skipped, err := a.overwriteSplitPreset(s, preset.ID)
 								if err != nil {
-									a.setNoticeFor(winScopeSplit, tr(err.Error()), true)
+									a.setNoticeFor(winScopeSplit, splitPresetErrorText(tr, err), true)
 								} else {
 									a.setInfoNoticeFor(winScopeSplit, i18n.Tf(a.settings.language, "已更新预设「%s」", preset.Name))
 									if skipped > 0 {
@@ -657,7 +671,7 @@ func (a *app) renderSplitPresets(c *ui.Context, s *splitWindowState, anchor ui.E
 							deleteLabel := tr("删除") + " " + preset.Name
 							if splitGlassIcon(c.Key("sp-preset-delete-"+preset.ID), lucide.Trash2(), deleteLabel, tr("删除"), false, true).KeepFocus().Clicked() {
 								if err := a.deleteSplitPreset(s, preset.ID); err != nil {
-									a.setNoticeFor(winScopeSplit, tr(err.Error()), true)
+									a.setNoticeFor(winScopeSplit, splitPresetErrorText(tr, err), true)
 								} else {
 									a.setInfoNoticeFor(winScopeSplit, i18n.Tf(a.settings.language, "已删除预设「%s」", preset.Name))
 								}

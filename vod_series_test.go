@@ -1504,3 +1504,67 @@ func TestVODCategoryPillsIncludeSelectionBeyondCap(t *testing.T) {
 		t.Fatal("the toolbar no longer has the full category list")
 	}
 }
+
+func TestVODSeriesRefreshFailuresNotifyAndPreserveCachedContent(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	a := newApp()
+	defer a.shutdown()
+	a.settings.language = "zh-Hans"
+	disp := newTestUIDispatcher(a)
+	cfg := &model.Config{
+		ID: "catalog", Type: model.ConfigTypeXtream, RemoteURL: srv.URL, Username: "u", Password: "p",
+	}
+	item := source.SeriesItem{SeriesID: "series", Name: "Cached show"}
+	vod, series, info := a.vodCacheEntryFor(cfg), a.seriesCacheEntryFor(cfg), a.seriesInfoCacheEntryFor(cfg, item.SeriesID)
+	vod.loaded, series.loaded, info.loaded = true, true, true
+	vod.items = []model.Channel{{model.KeyName: "Cached movie"}}
+	series.items = []source.SeriesItem{item}
+	cachedInfo := &source.SeriesInfoResult{Series: item}
+	info.info = cachedInfo
+
+	for _, tc := range []struct {
+		name    string
+		err     *error
+		refresh func()
+	}{
+		{"vod", &vod.err, func() { a.ensureVODLoaded(cfg, true) }},
+		{"series", &series.err, func() { a.ensureSeriesLoaded(cfg, true) }},
+		{"series detail", &info.err, func() { a.ensureSeriesInfoLoaded(cfg, item, true) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkNotice := func() {
+				t.Helper()
+				want := vodSeriesErrorText(a.settings.language, *tc.err)
+				if len(a.scopedNotices) != 1 {
+					t.Fatalf("refresh error did not queue one notice: %v", a.scopedNotices)
+				}
+				n := a.scopedNotices[0]
+				if n.scope != winScopeMain || n.toast.Type != "error" || n.toast.Title != want {
+					t.Fatalf("refresh notice = %+v, want %q in Main", n, want)
+				}
+				a.scopedNotices = nil
+				if !vod.loaded || !series.loaded || !info.loaded || len(vod.items) != 1 ||
+					vod.items[0].Name() != "Cached movie" || len(series.items) != 1 || series.items[0] != item || info.info != cachedInfo {
+					t.Fatal("refresh failure replaced cached content")
+				}
+			}
+			tc.refresh()
+			disp.waitAndDrain(t, func() bool { return *tc.err != nil })
+			checkNotice()
+
+			a.settings.useCustomProxy = true
+			a.settings.customProxyType = "HTTP"
+			a.settings.customProxyAddr = "invalid proxy address"
+			tc.refresh()
+			if !errors.Is(*tc.err, errVODProxySetup) {
+				t.Fatalf("expected proxy setup failure, got %v", *tc.err)
+			}
+			checkNotice()
+			a.settings.useCustomProxy = false
+		})
+	}
+}

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -434,6 +435,9 @@ func (m *windowManager) syncTray() {
 		Menu:           menu,
 	}
 	adapter, err := m.createTrayAdapter(opts)
+	m.trayMu.Lock()
+	m.trayInitErr = err
+	m.trayMu.Unlock()
 	if err != nil {
 		log.Printf("kankan: create system tray: %v", err)
 		return
@@ -711,6 +715,35 @@ func (a *app) syncTrayFromSettings() {
 			m.syncTray()
 		}
 	}
+}
+
+func (a *app) isSettingsTrayLive() bool {
+	v, _ := windowManagers.Load(a)
+	m, _ := v.(*windowManager)
+	return m.isTrayLive()
+}
+
+func (a *app) applyTrayToggleFromSettings() {
+	v, _ := windowManagers.Load(a)
+	m, _ := v.(*windowManager)
+	if m == nil {
+		return
+	}
+	m.syncTray()
+	if !a.settings.showTrayIcon {
+		return
+	}
+	m.trayMu.Lock()
+	err := m.trayInitErr
+	m.trayMu.Unlock()
+	if err == nil {
+		return
+	}
+	key := "无法创建系统托盘图标"
+	if errors.Is(err, errors.ErrUnsupported) {
+		key = "当前系统环境不支持托盘图标"
+	}
+	a.setNoticeFor(winScopeSettings, a.locText(key), true)
 }
 
 // notifyTrayStateChanged refreshes the tray menu if playback state or player

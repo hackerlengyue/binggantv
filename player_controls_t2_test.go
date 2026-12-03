@@ -812,3 +812,51 @@ func TestPlayerChannelZapCachesHitsAndMissesForPlaylistRevision(t *testing.T) {
 	playlist = playlist[:1]
 	check("57", 0, "", false)
 }
+
+func TestPlayerVideoAdjustShieldsCanvasAndDismissesOnOutsideDoubleClick(t *testing.T) {
+	a := newTierTwoZapTestApp()
+	defer a.shutdown()
+	a.player.nativeActive = true
+	a.player.nativeSurf = &fakeNativePlayerSurface{}
+	a.player.drawerOpen = true
+	ex := a.playerExtra()
+	tt := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 600)
+	tt.Key(ui.Shift, ui.KeyC)
+	if !ex.videoAdjustOpen || a.player.drawerOpen {
+		t.Fatal("Shift+C did not open video adjustment and close the drawer")
+	}
+
+	title, ok := tt.Find("画面与色彩调节")
+	if !ok {
+		t.Fatal("video adjustment card did not render")
+	}
+	x, y := title.X+4, title.Y-3
+	tt.RightClickAt(x, y)
+	if tt.HasText("复制播放地址") {
+		t.Fatal("secondary press on video adjustment opened the canvas menu")
+	}
+	tt.ClickAt(x, y)
+	if !ex.videoAdjustOpen || a.player.fullScreen {
+		t.Fatal("press on video adjustment reached the canvas")
+	}
+
+	tt.ClickAt(100, 200)
+	if ex.videoAdjustOpen {
+		t.Fatal("outside click did not dismiss video adjustment")
+	}
+	tt.ClickAt(100, 200)
+	if a.player.fullScreen {
+		t.Fatal("the double click that dismissed video adjustment toggled fullscreen")
+	}
+}
+
+func TestPlayerArabicAudioDelayKeepsSignedValueLTR(t *testing.T) {
+	for _, tc := range []struct {
+		ms    int
+		value string
+	}{{50, "+50ms"}, {-50, "-50ms"}, {0, "0ms"}} {
+		if got := playerAudioDelayOSDLabel("ar", tc.ms); !strings.HasSuffix(got, " \u2066"+tc.value+"\u2069") {
+			t.Errorf("Arabic audio delay was not isolated: %q", got)
+		}
+	}
+}

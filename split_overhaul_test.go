@@ -1061,3 +1061,37 @@ func TestSplitPresetPopoverActionsShareTheirPresetRow(t *testing.T) {
 		t.Fatal("second preset's rename button targeted the wrong row")
 	}
 }
+
+func TestSplitPresetLoadDeduplicatesIDsNamesAndSlots(t *testing.T) {
+	a := newTestAppWithStore(t)
+	mode := splitLayoutGrid
+	data, err := json.Marshal(splitPresetsEnvelope{
+		Version: 1,
+		Presets: []splitPreset{
+			{ID: " first ", Name: " News ", LayoutMode: mode, Slots: []splitPresetSlotRef{
+				{Slot: 0, EntryID: "keep", Route: -1}, {Slot: 0, EntryID: "duplicate"}, {Slot: 99},
+			}},
+			{ID: "first", Name: "Other", LayoutMode: mode},
+			{ID: "second", Name: "News ", LayoutMode: mode},
+			{ID: "bad\u2066", Name: "Invalid ID", LayoutMode: mode},
+			{ID: " ", Name: "Empty ID", LayoutMode: mode},
+			{ID: "second", Name: "Sports", LayoutMode: mode},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.store.SetSetting(store.SplitPresetsSettingKey, string(data)); err != nil {
+		t.Fatal(err)
+	}
+	presets := a.loadSplitPresetsFromStore()
+	if len(presets) != 2 || presets[0].ID != "first" || presets[0].Name != "News" || presets[1].Name != "Sports" {
+		t.Fatalf("loaded presets = %+v", presets)
+	}
+	if slots := presets[0].Slots; len(slots) != 1 || slots[0].EntryID != "keep" || slots[0].Route != 0 {
+		t.Fatalf("loaded slots = %+v", slots)
+	}
+	if _, err := splitPresetValidateName("name\xff"); err != errSplitPresetNameInvalid {
+		t.Fatalf("invalid UTF-8 returned %v", err)
+	}
+}

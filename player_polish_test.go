@@ -486,7 +486,7 @@ func TestGestureOSDKindAndLabels(t *testing.T) {
 		t.Fatalf("speed OSD = %+v", osd)
 	}
 
-	osd.ShowAudioDelay(polishTestTime, 100, polishTestIdentity)
+	osd.ShowAudioDelay(polishTestTime, 100, "zh-Hans")
 	if osd.kind != playerGestureOSDAudioDelay || osd.label != "音画偏移 +100ms" {
 		t.Fatalf("audio-delay OSD = %+v", osd)
 	}
@@ -497,10 +497,10 @@ func TestGestureOSDKindAndLabels(t *testing.T) {
 	if got := playerSpeedOSDLabel(polishTestIdentity, 1.25); got != "播放速度 1.25x" {
 		t.Fatalf("quarter rate label = %q", got)
 	}
-	if got := playerAudioDelayOSDLabel(polishTestIdentity, -50); got != "音画偏移 -50ms" {
+	if got := playerAudioDelayOSDLabel("zh-Hans", -50); got != "音画偏移 -50ms" {
 		t.Fatalf("negative delay label = %q", got)
 	}
-	if got := playerAudioDelayOSDLabel(polishTestIdentity, 0); got != "音画偏移 0ms" {
+	if got := playerAudioDelayOSDLabel("zh-Hans", 0); got != "音画偏移 0ms" {
 		t.Fatalf("zero delay label = %q", got)
 	}
 	if got := playerVolumeOSDLabel(polishTestIdentity, 1, false); got != "音量 100%" {

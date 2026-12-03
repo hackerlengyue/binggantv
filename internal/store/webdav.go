@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -157,6 +158,9 @@ func parseWebDAVEndpoint(raw string) (*url.URL, error) {
 	if hasPathTraversal(u.Path) {
 		return nil, webDAVConfigError("服务器地址不能包含 .. 路径段")
 	}
+	if strings.Contains(u.Path, "//") || slices.Contains(strings.Split(u.Path, "/"), ".") {
+		return nil, webDAVConfigError("服务器地址格式不规范")
+	}
 	// The file URL is rebuilt from the decoded path. A percent-encoded separator would
 	// silently change the collection the request addresses, so reject it outright rather
 	// than guessing how the server decodes it.
@@ -244,13 +248,7 @@ func webDAVCollectionChain(endpoint, fileURL *url.URL) []*url.URL {
 	if endpoint == nil || fileURL == nil {
 		return nil
 	}
-	base := endpoint.Path
-	if base == "" {
-		base = "/"
-	}
-	if !strings.HasSuffix(base, "/") {
-		base += "/"
-	}
+	base := strings.TrimRight(endpoint.Path, "/") + "/"
 	dir := fileURL.Path
 	if idx := strings.LastIndex(dir, "/"); idx >= 0 {
 		dir = dir[:idx]

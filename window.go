@@ -457,6 +457,7 @@ type windowManager struct {
 	quitting           atomic.Bool
 	trayMu             sync.Mutex
 	tray               trayAdapter
+	trayInitErr        error
 	trayClickOff       func()
 	trayMenuSnap       trayMenuSnapshot
 	traySnapSet        bool
@@ -1502,7 +1503,7 @@ func (m *windowManager) modalBlocksSidebarMenu() bool {
 	settingsWin := m.settingsWin
 	m.mu.Unlock()
 	if focused != nil && settingsWin != nil && focused == settingsWin {
-		return m.app.settingsConfirmationOpen() || m.app.settingsSubSheet != "" || m.app.updateLogModalOpen || m.app.faqModalOpen
+		return m.app.settingsConfirmationOpen() || m.app.settingsSubSheet != "" || m.app.updateLogModalOpen || m.app.faqModalOpen || m.app.backupScopeOpen
 	}
 	return m.app.pageModalOpen()
 }

@@ -475,6 +475,9 @@ func (a *app) ensureVODLoaded(cfg *model.Config, force bool) {
 		st.registerCancel(slot, nil)
 		entry.loading = false
 		entry.err = errVODProxySetup
+		if entry.loaded {
+			a.setNoticeFor(winScopeMain, vodSeriesErrorText(a.settings.language, entry.err), true)
+		}
 		return
 	}
 	entry.gen++
@@ -514,6 +517,9 @@ func (a *app) ensureVODLoaded(cfg *model.Config, force bool) {
 			cur.loading = false
 			if fetchErr != nil {
 				cur.err = fetchErr
+				if cur.loaded {
+					a.setNoticeFor(winScopeMain, vodSeriesErrorText(a.settings.language, fetchErr), true)
+				}
 				return
 			}
 			cur.gen++ // A view may have cached the old items during the refresh.
@@ -546,6 +552,9 @@ func (a *app) ensureSeriesLoaded(cfg *model.Config, force bool) {
 		st.registerCancel(slot, nil)
 		entry.loading = false
 		entry.err = errVODProxySetup
+		if entry.loaded {
+			a.setNoticeFor(winScopeMain, vodSeriesErrorText(a.settings.language, entry.err), true)
+		}
 		return
 	}
 	entry.gen++
@@ -585,6 +594,9 @@ func (a *app) ensureSeriesLoaded(cfg *model.Config, force bool) {
 			cur.loading = false
 			if fetchErr != nil {
 				cur.err = fetchErr
+				if cur.loaded {
+					a.setNoticeFor(winScopeMain, vodSeriesErrorText(a.settings.language, fetchErr), true)
+				}
 				return
 			}
 			cur.gen++ // A view may have cached the old items during the refresh.
@@ -634,6 +646,9 @@ func (a *app) ensureSeriesInfoLoaded(cfg *model.Config, item source.SeriesItem, 
 		st.registerCancel(slot, nil)
 		entry.loading = false
 		entry.err = errVODProxySetup
+		if entry.loaded {
+			a.setNoticeFor(winScopeMain, vodSeriesErrorText(a.settings.language, entry.err), true)
+		}
 		return
 	}
 	entry.gen++
@@ -673,6 +688,9 @@ func (a *app) ensureSeriesInfoLoaded(cfg *model.Config, item source.SeriesItem, 
 			cur.loading = false
 			if fetchErr != nil {
 				cur.err = fetchErr
+				if cur.loaded {
+					a.setNoticeFor(winScopeMain, vodSeriesErrorText(a.settings.language, fetchErr), true)
+				}
 				return
 			}
 			cur.loaded = true

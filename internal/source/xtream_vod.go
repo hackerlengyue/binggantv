@@ -672,6 +672,10 @@ func (x *XtreamClient) FetchSeriesInfo(ctx context.Context, seriesID string) (*S
 	if err != nil {
 		return nil, err
 	}
+	return x.decodeSeriesInfo(raw, base, streamBase, portalHost, seriesID, maxCatalogEntries, maxCatalogParsedBytes)
+}
+
+func (x *XtreamClient) decodeSeriesInfo(raw []byte, base, streamBase, portalHost, seriesID string, entriesLeft int, bytesLeft int64) (*SeriesInfoResult, error) {
 	if !stdjson.Valid(raw) {
 		return nil, newXtreamDetailError(model.ErrKindInvalidContent, "series_info", XtreamReasonInvalidJSON, "Xtream 剧集详情接口返回无效 JSON")
 	}
@@ -685,7 +689,7 @@ func (x *XtreamClient) FetchSeriesInfo(ctx context.Context, seriesID string) (*S
 	info := doc.Get("info")
 	series := SeriesItem{
 		SeriesID:    seriesID,
-		Name:        xtreamText(info.Get("name")),
+		Name:        model.LimitVODMetadata(xtreamText(info.Get("name"))),
 		Cover:       resolvePortalLogoURL(logoBase, xtreamText(info.Get("cover"))),
 		Plot:        model.LimitVODMetadata(xtreamText(info.Get("plot"))),
 		Cast:        xtreamText(info.Get("cast")),
@@ -698,6 +702,14 @@ func (x *XtreamClient) FetchSeriesInfo(ctx context.Context, seriesID string) (*S
 		name  string
 		cover string
 	}
+	chargeEntry := func(size int64) bool {
+		entriesLeft--
+		bytesLeft -= size
+		return entriesLeft >= 0 && bytesLeft >= 0
+	}
+	tooLarge := func() error {
+		return newXtreamError(model.ErrKindInvalidContent, "series_info", XtreamReasonIncompatibleData, "Xtream 剧集详情体积超过上限", errPlaylistTooLarge)
+	}
 	seasonMetaByNum := make(map[int]seasonMeta)
 	if seasonsNode := doc.Get("seasons"); seasonsNode.IsArray() || seasonsNode.IsObject() {
 		seasonsNode.ForEach(func(_, s ojson.Result) bool {
@@ -705,28 +717,35 @@ func (x *XtreamClient) FetchSeriesInfo(ctx context.Context, seriesID string) (*S
 			if num <= 0 {
 				return true
 			}
-			seasonMetaByNum[num] = seasonMeta{
+			meta := seasonMeta{
 				name:  xtreamText(s.Get("name")),
 				cover: resolvePortalLogoURL(logoBase, firstNonEmptyXtream(xtreamText(s.Get("cover")), xtreamText(s.Get("cover_big")))),
 			}
+			if !chargeEntry(128 + int64(len(meta.name)+len(meta.cover))) {
+				return false
+			}
+			seasonMetaByNum[num] = meta
 			return true
 		})
+		if entriesLeft < 0 || bytesLeft < 0 {
+			return nil, tooLarge()
+		}
 	}
 
 	seriesPrefix := streamBase + "/series/" + url.PathEscape(x.Username) + "/" + url.PathEscape(x.Password) + "/"
 	mediaScope := xtreamPanelMediaScope(base, x.Username)
 	seasonsMap := make(map[int][]SeriesEpisode)
 
-	appendEpisode := func(defaultSeason int, epNode ojson.Result) {
+	appendEpisode := func(defaultSeason int, epNode ojson.Result) bool {
 		if !epNode.IsObject() {
-			return
+			return true
 		}
 		epID := xtreamText(epNode.Get("id"))
 		ext := sanitizeXtreamContainerExt(xtreamText(epNode.Get("container_extension")))
 		direct := xtreamText(epNode.Get("direct_source"))
 		playURL := resolveXtreamVODPlayURL(portalHost, direct, seriesPrefix, epID, ext)
 		if playURL == "" {
-			return
+			return true
 		}
 		seasonNum := int(xtreamInteger(epNode.Get("season")))
 		if seasonNum <= 0 {
@@ -788,6 +807,9 @@ func (x *XtreamClient) FetchSeriesInfo(ctx context.Context, seriesID string) (*S
 		ch.EnsureKey()
 		ch.EnsureEntryID(fmt.Sprintf("xep:%s:s%d:e%d:%s", seriesID, seasonNum, epNum, epID))
 
+		if !chargeEntry(approxChannelBytes(ch) + int64(len(duration))) {
+			return false
+		}
 		seasonsMap[seasonNum] = append(seasonsMap[seasonNum], SeriesEpisode{
 			ID:         epID,
 			Season:     seasonNum,
@@ -798,17 +820,19 @@ func (x *XtreamClient) FetchSeriesInfo(ctx context.Context, seriesID string) (*S
 			Cover:      cover,
 			Channel:    ch,
 		})
+		return true
 	}
 
-	appendSeasonEpisodes := func(season int, node ojson.Result) {
+	appendSeasonEpisodes := func(season int, node ojson.Result) bool {
 		if node.IsObject() && (node.Get("id").Exists() || node.Get("direct_source").Exists()) {
-			appendEpisode(season, node)
-		} else if node.IsArray() || node.IsObject() {
+			return appendEpisode(season, node)
+		}
+		if node.IsArray() || node.IsObject() {
 			node.ForEach(func(_, ep ojson.Result) bool {
-				appendEpisode(season, ep)
-				return true
+				return appendEpisode(season, ep)
 			})
 		}
+		return entriesLeft >= 0 && bytesLeft >= 0
 	}
 
 	episodesNode := doc.Get("episodes")
@@ -816,20 +840,21 @@ func (x *XtreamClient) FetchSeriesInfo(ctx context.Context, seriesID string) (*S
 	case episodesNode.IsObject():
 		episodesNode.ForEach(func(k, v ojson.Result) bool {
 			season, _ := strconv.Atoi(strings.TrimSpace(k.String()))
-			appendSeasonEpisodes(season, v)
-			return true
+			return appendSeasonEpisodes(season, v)
 		})
 	case episodesNode.IsArray():
 		idx := 0
 		episodesNode.ForEach(func(_, v ojson.Result) bool {
 			idx++
 			if v.IsObject() && (v.Get("id").Exists() || v.Get("direct_source").Exists()) {
-				appendEpisode(1, v) // Flat episode arrays default to the first season.
-			} else {
-				appendSeasonEpisodes(idx, v)
+				return appendEpisode(1, v) // Flat episode arrays default to the first season.
 			}
-			return true
+			return appendSeasonEpisodes(idx, v)
 		})
+	}
+
+	if entriesLeft < 0 || bytesLeft < 0 {
+		return nil, tooLarge()
 	}
 
 	seasonNums := make([]int, 0, len(seasonsMap))

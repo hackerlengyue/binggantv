@@ -116,7 +116,8 @@ func TestCaptureScreenshotWithFFmpegSuccessTimeoutAndRedaction(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	outPath := filepath.Join(tmpDir, "out", "capture.png")
+	t.Chdir(tmpDir)
+	outPath := filepath.Join("-capture:output", "capture.png")
 	err := CaptureScreenshotWithFFmpeg(context.Background(), ScreenshotFallbackOptions{
 		FFmpegPath:  okScript,
 		URL:         "rtsp://example.com:554/stream",
@@ -135,6 +136,10 @@ func TestCaptureScreenshotWithFFmpegSuccessTimeoutAndRedaction(t *testing.T) {
 		t.Fatalf("read args log: %v", err)
 	}
 	argText := string(loggedArgs)
+	args := strings.Split(strings.TrimSuffix(argText, "\n"), "\n")
+	if dest := args[len(args)-1]; !filepath.IsAbs(dest) || filepath.Base(filepath.Dir(dest)) != filepath.Dir(outPath) {
+		t.Fatalf("unsafe FFmpeg output argument: %q", dest)
+	}
 	for _, want := range []string{"-rtsp_transport", "-ss", "12.500", "-protocol_whitelist", "-frames:v", "1", "-vcodec", "png"} {
 		if !strings.Contains(argText, want) {
 			t.Errorf("expected ffmpeg arg %q in %q", want, argText)

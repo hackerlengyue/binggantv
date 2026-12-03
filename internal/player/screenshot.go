@@ -106,12 +106,16 @@ func CaptureScreenshotWithFFmpeg(ctx context.Context, opts ScreenshotFallbackOpt
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	outPath, err := filepath.Abs(outPath)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrScreenshotDirectory, err)
+	}
 	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
 		return fmt.Errorf("%w: %w", ErrScreenshotDirectory, err)
 	}
 
 	useProxyUpstream := isHTTP && (requiresGuardedHTTPInput(rawURL) || hasCredentialHeaders(opts.Headers))
-	err := runScreenshotFFmpeg(runCtx, ff, opts, rawURL, isHTTP, isLocal, useProxyUpstream, outPath)
+	err = runScreenshotFFmpeg(runCtx, ff, opts, rawURL, isHTTP, isLocal, useProxyUpstream, outPath)
 	var exitErr *exec.ExitError
 	if isHTTP && !useProxyUpstream && runCtx.Err() == nil && errors.As(err, &exitErr) {
 		err = runScreenshotFFmpeg(runCtx, ff, opts, rawURL, isHTTP, isLocal, true, outPath)
