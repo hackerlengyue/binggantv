@@ -190,12 +190,15 @@ func TestWebDAVTestConnectionProbesWithPropfind(t *testing.T) {
 }
 
 func TestWebDAVMultistatusDialects(t *testing.T) {
+	const child = `<d:response><d:href>/dav/backup.json</d:href><d:propstat><d:prop><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>`
 	for _, tc := range []struct {
 		name string
 		body string
 		want error
 	}{
 		{"file", strings.Replace(webDAVTestMultistatus, "<d:collection/>", "", 1), ErrWebDAVNotWebDAV},
+		{"collection with child file", strings.Replace(webDAVTestMultistatus, "</d:multistatus>", child+"</d:multistatus>", 1), nil},
+		{"child file before collection", strings.Replace(webDAVTestMultistatus, "<d:response>", child+"<d:response>", 1), nil},
 		{"missing resource type", strings.Replace(webDAVTestMultistatus, "<d:resourcetype><d:collection/></d:resourcetype>", "", 1), nil},
 		{"misleading reason phrase", strings.Replace(webDAVTestMultistatus, "200 OK", "404 See 200 Help", 1), ErrWebDAVRequestFailed},
 		{"bad status token", strings.Replace(webDAVTestMultistatus, "200 OK", "2000 OK", 1), ErrWebDAVRequestFailed},

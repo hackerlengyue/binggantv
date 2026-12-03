@@ -15,6 +15,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"binggantv/internal/dlna"
 	"binggantv/internal/epg"
 	"binggantv/internal/i18n"
 	"binggantv/internal/model"
@@ -817,6 +818,99 @@ func TestPlayerSleepTimerPreventsWakeReconnect(t *testing.T) {
 				t.Fatal("wake recovery won over an expired sleep timer")
 			}
 		})
+	}
+}
+
+func TestDLNARelayOptionsKeepBrowserHandoffClient(t *testing.T) {
+	a := &app{}
+	target := dlnaCastRelayTarget{
+		URL:      "https://video.example.test/live",
+		ProxyURL: "http://proxy.example.test:8080",
+		Client:   &http.Client{},
+	}
+	if got := a.dlnaRelayStreamOptions(target); got.ProxyURL != target.ProxyURL || got.HTTPClient != target.Client {
+		t.Fatalf("ordinary relay lost proxy or client: %+v", got)
+	}
+	target.Client = browserHandoffCookieTransportWithJar(target.Client, &browserPlaybackCookieJar{}, target.URL)
+	if got := a.dlnaRelayStreamOptions(target); got.ProxyURL != "" || got.HTTPClient != target.Client {
+		t.Fatalf("handoff relay would replace its cookie transport: %+v", got)
+	}
+}
+
+func TestDLNACastPreparationSurvivesOpeningDevicePicker(t *testing.T) {
+	a := &app{dlnaCtrl: dlna.NewController(dlna.NewClient(nil))}
+	preparing := dlna.CastStatus{State: dlna.CastPreparing, DeviceID: "renderer"}
+	a.player.dlnaStatus = preparing
+	a.refreshDLNACastStatus()
+	if got := a.player.dlnaStatus; got.State != preparing.State || got.DeviceID != preparing.DeviceID {
+		t.Fatalf("idle controller overwrote preparation: %+v", got)
+	}
+	if got := dlnaCastStateLabel(dlna.CastConnecting); got != "正在连接..." {
+		t.Fatalf("connecting state label = %q", got)
+	}
+}
+
+func TestPlayerSleepTimerCancelsPendingDLNACast(t *testing.T) {
+	for _, state := range []dlna.CastState{dlna.CastPreparing, dlna.CastConnecting, dlna.CastIdle} {
+		t.Run(string(state), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a := &app{dlnaCtrl: dlna.NewController(dlna.NewClient(nil))}
+				completion := make(chan func(), 1)
+				a.dispatchFn = func(fn func()) { completion <- fn }
+				a.player.dlnaStatus.State = state
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				if state == dlna.CastIdle {
+					a.player.dlnaCastCancel = cancel
+				}
+				now := time.Now()
+				a.playerExtra().sleepTimerDeadline = now
+				if !a.checkPlayerSleepTimer(now) || a.player.dlnaStatus.State != dlna.CastStopping {
+					t.Fatalf("sleep timer did not stop %q cast", state)
+				}
+				if state == dlna.CastIdle && ctx.Err() != context.Canceled {
+					t.Fatal("unpublished cast was not canceled")
+				}
+				synctest.Wait()
+				select {
+				case done := <-completion:
+					done()
+				default:
+					t.Fatal("cast stop did not dispatch completion")
+				}
+				if a.player.dlnaStatus.State != dlna.CastIdle || a.player.dlnaCastCancel != nil {
+					t.Fatal("cast state did not reset after stopping")
+				}
+			})
+		})
+	}
+}
+
+func TestPlayerSleepTimerUsesNextStartForOpenEndedProgramme(t *testing.T) {
+	a, _ := newDesktopMediaPowerTestApp(t)
+	now := time.Now()
+	cur := epg.Programme{Title: "News", Start: now.Add(-time.Minute)}
+	next := epg.Programme{Title: "Sports", Start: now.Add(time.Minute)}
+	update := func(programmes ...epg.Programme) {
+		a.applyPlayerEPGLookup(a.player.epgReqID, time.Time{}, now, &epg.LookupResult{Programs: programmes})
+	}
+	update(cur)
+	if a.setPlayerSleepTimerAtProgramEnd(now) {
+		t.Fatal("armed open-ended programme without a following start")
+	}
+	update(cur, next)
+	if !a.setPlayerSleepTimerAtProgramEnd(now) || !a.playerExtra().sleepTimerDeadline.Equal(next.Start) {
+		t.Fatal("did not arm sleep timer at the next start")
+	}
+	next.Start = next.Start.Add(time.Minute)
+	update(cur, next)
+	if !a.playerExtra().sleepTimerDeadline.Equal(next.Start) {
+		t.Fatal("deadline did not follow the revised next start")
+	}
+	cur.Stop = next.Start.Add(-30 * time.Second)
+	update(cur, next)
+	if !a.playerExtra().sleepTimerDeadline.Equal(cur.Stop) || !a.checkPlayerSleepTimer(cur.Stop) {
+		t.Fatal("explicit stop did not take precedence as the deadline")
 	}
 }
 

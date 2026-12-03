@@ -95,11 +95,14 @@ func resolvedTitleBarHeight(bar ui.TitleBar) float32 {
 	return float32(platformTitleBarHeight())
 }
 
-func toggleShortcutHint() string {
-	if runtime.GOOS == "darwin" {
-		return "⌥⌘S / ⌘\\"
+func (a *app) toggleShortcutHint() string {
+	b := a.shortcutReg().BindingFor("main.toggle_sidebar")
+	hint := b.DisplayString()
+	altSidebar := ShortcutBinding{Mods: ui.Cmd | ui.Alt, Key: ui.KeyS}
+	if hint != "" && b != altSidebar && a.isShortcutBindingFreeInScope(ScopeMain, altSidebar) {
+		hint += " / " + altSidebar.DisplayString()
 	}
-	return "Ctrl+Alt+S / Ctrl+\\"
+	return hint
 }
 
 func evenInt(v float64) int {

@@ -801,7 +801,7 @@ func (x *XtreamClient) FetchSeriesInfo(ctx context.Context, seriesID string) (*S
 	}
 
 	appendSeasonEpisodes := func(season int, node ojson.Result) {
-		if node.IsObject() && node.Get("id").Exists() {
+		if node.IsObject() && (node.Get("id").Exists() || node.Get("direct_source").Exists()) {
 			appendEpisode(season, node)
 		} else if node.IsArray() || node.IsObject() {
 			node.ForEach(func(_, ep ojson.Result) bool {

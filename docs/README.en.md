@@ -56,6 +56,8 @@
 
 Download prebuilt installers from [GitHub Releases](https://github.com/hackerlengyue/binggantv/releases) or grab the latest CI builds and `.sha256` checksums from [GitHub Actions](https://github.com/hackerlengyue/binggantv/actions/workflows/ci.yml).
 
+Linux requires `libgtk-3-0 | libgtk-3-0t64` and `libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37`. Recommended packages are `libmpv2 | libmpv1` for playback and `libayatana-appindicator3-1 | libappindicator3-1` for system tray support. `ffmpeg` is optional.
+
 ### Run from source
 
 Requirements:
@@ -73,6 +75,13 @@ CGO_ENABLED=0 go test -count=1 ./...
 CGO_ENABLED=0 go vet ./...
 CGO_ENABLED=0 go tool mygo vet .
 CGO_ENABLED=0 go tool mygo dev
+```
+
+After changing the Swift playback module on macOS, rebuild the native module before running the Swift tests.
+
+```sh
+CGO_ENABLED=0 go tool mygo native build -target host ./modules/appleplayer
+swift test --package-path modules/appleplayer/swift
 ```
 
 ## Build and packaging

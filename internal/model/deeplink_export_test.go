@@ -454,6 +454,8 @@ func TestDeepLinkRFC3986AndLegacyText(t *testing.T) {
 	for _, link := range []string{
 		"aptv://add?URL=&uRL=" + stream + "&TITLE=&Title=News%20%2B%20Weather&EPG=" + epg + "&PROXY=" + proxy +
 			"&UA=&ua=Player%20%2B%20TV&Referer=https%3A%2F%2Fexample.test%2Fa%2Bb",
+		"aptv://add?url=" + stream + "&title=News%20%2B%20Weather&epg=" + epg + "&proxy=" + proxy +
+			"&ua=Player%20%2B%20TV&referrer=" + referer,
 		"aptv://add?" + url.Values{
 			"url": {stream}, "title": {title}, "epg": {epg}, "proxy": {proxy}, "ua": {ua}, "referer": {referer},
 		}.Encode(),

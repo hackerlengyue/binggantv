@@ -98,6 +98,34 @@ func TestEPGBackfillFetchesCompleteDayAndIgnoresQueuedResultOnReturnToToday(t *t
 	}
 }
 
+func TestEPGShiftedDIYPDaysOutsideBackfillKeepLoadedRows(t *testing.T) {
+	today := playerEPGDayFromKey(time.Now().Format(time.DateOnly))
+	for _, offset := range []int{1, -epg.MaxEPGBackfillDays - 1} {
+		day := today.AddDate(0, 0, offset)
+		t.Run(day.Format(time.DateOnly), func(t *testing.T) {
+			a := &app{}
+			a.player.channel = model.Channel{model.KeyTvgShift: strconv.Itoa(offset * 24)}
+			result := &epg.LookupResult{UsedDIYP: true, Programs: []epg.Programme{
+				{Title: "Shifted programme", Start: day.Add(time.Hour), Stop: day.Add(2 * time.Hour)},
+			}}
+			a.player.epgResult = result
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			a.player.epgLoading = true
+			a.player.epgCancel = cancel
+
+			key := day.Format(time.DateOnly)
+			a.selectPlayerEPGDay(key, today.Format(time.DateOnly), true, true)
+			if a.player.epgResult != result || a.player.epgSelectedDay != key || !a.playerEPGSelectedDate().Equal(day) {
+				t.Fatal("selecting shifted day did not retain the loaded guide and requested date")
+			}
+			if ctx.Err() != context.Canceled || a.player.epgLoading {
+				t.Fatal("pending lookup was not invalidated")
+			}
+		})
+	}
+}
+
 func TestEPGDayPillsFitNarrowViews(t *testing.T) {
 	now := time.Date(2026, time.November, 29, 12, 0, 0, 0, time.Local)
 	todayKey := now.Format(time.DateOnly)

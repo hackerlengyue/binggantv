@@ -8685,6 +8685,7 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 				// above still owns the DLNA seek timeline.
 				return
 			}
+			a.player.dlnaCastCancel = nil
 			a.player.dlnaStatus = st
 			if confirmed {
 				a.player.dlnaActiveCtrlID = activeCtrlID
@@ -8721,6 +8722,7 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 // restoreDLNACastStatusAfterPreparation reconciles a failed preparation with
 // the controller, including an external stop that arrived during preparation.
 func (a *app) restoreDLNACastStatusAfterPreparation(ctrl *dlna.Controller, message string) {
+	a.player.dlnaCastCancel = nil
 	st := ctrl.Status()
 	if message != "" {
 		st.Error = message
@@ -8769,6 +8771,7 @@ func (a *app) stopDLNACastAsync() {
 			if a.dlnaCastGen.Load() != stopReqID || a.player.dlnaCastReqID != stopReqID {
 				return
 			}
+			a.player.dlnaCastCancel = nil
 			a.player.dlnaStatus = next
 			if next.State == dlna.CastCasting && activeCtrlID != 0 {
 				a.player.dlnaActiveCtrlID = activeCtrlID
@@ -9065,9 +9068,25 @@ func isHTTPOrHTTPSURL(raw string) bool {
 	return strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://")
 }
 
+// refreshDLNACastStatus reconciles the cast UI when opening the device picker.
+// The controller can still be idle while the app prepares the cast target.
+func (a *app) refreshDLNACastStatus() {
+	state := a.player.dlnaStatus.State
+	if a.dlnaCtrl == nil || state == dlna.CastStopping {
+		return
+	}
+	st := a.dlnaCtrl.Status()
+	if state == dlna.CastPreparing && st.State == dlna.CastIdle {
+		return
+	}
+	a.player.dlnaStatus = st
+}
+
 // dlnaCastStateLabel names a cast state in the user's language.
 func dlnaCastStateLabel(state dlna.CastState) string {
 	switch state {
+	case dlna.CastConnecting:
+		return "正在连接..."
 	case dlna.CastPreparing:
 		return "准备中"
 	case dlna.CastCasting:
@@ -13661,9 +13680,9 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 									a.togglePlayerPiP()
 								}
 								hudHidden := ex.chrome.hidden
-								hudLbl := tr("隐藏控制栏 (H)")
+								hudLbl := a.playerShortcutMenuLabel(tr, "隐藏控制栏 (H)", " (H)", "player.toggle_hud")
 								if hudHidden {
-									hudLbl = tr("显示控制栏 (H)")
+									hudLbl = a.playerShortcutMenuLabel(tr, "显示控制栏 (H)", " (H)", "player.toggle_hud")
 								}
 								if m.Item(hudLbl).Chosen() {
 									if hudHidden {
@@ -13674,9 +13693,9 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 										a.player.controlsHidden = true
 									}
 								}
-								fsLbl := tr("全屏 (F)")
+								fsLbl := a.playerShortcutMenuLabel(tr, "全屏 (F)", " (F)", "player.toggle_fullscreen")
 								if a.player.fullScreen {
-									fsLbl = tr("退出全屏 (F)")
+									fsLbl = a.playerShortcutMenuLabel(tr, "退出全屏 (F)", " (F)", "player.toggle_fullscreen")
 								}
 								if m.Item(fsLbl).Checked(a.player.fullScreen).Chosen() {
 									a.togglePlayerFullScreen()
@@ -13767,9 +13786,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 								openDLNA := func() {
 									a.notePlayerInteraction()
 									a.player.volumePopoverOpen = false
-									if a.dlnaCtrl != nil && a.player.dlnaStatus.State != dlna.CastStopping {
-										a.player.dlnaStatus = a.dlnaCtrl.Status()
-									}
+									a.refreshDLNACastStatus()
 									a.startDLNADiscoveryAsync()
 									if a.hasPlayerCompanionWindows() {
 										a.openPlayerCastWindow()
@@ -15202,6 +15219,8 @@ func (a *app) selectPlayerEPGDay(key, todayKey string, hasRows, diy bool) {
 		return
 	}
 	day := playerEPGDayFromKey(key)
+	today := playerEPGDayFromKey(todayKey)
+	outsideBackfill := day.After(today) || day.Before(today.AddDate(0, 0, -epg.MaxEPGBackfillDays))
 	ex := a.playerExtra()
 	res := a.player.epgResult
 	switch {
@@ -15210,7 +15229,7 @@ func (a *app) selectPlayerEPGDay(key, todayKey string, hasRows, diy bool) {
 		a.player.epgResult = ex.liveEPGResult
 		ex.epgFetchedDay = ""
 		a.setPlayerEPGSelectedDate(time.Time{})
-	case hasRows && (key == ex.epgFetchedDay || (res != nil && !res.UsedDIYP && ex.epgFetchedDay == "")):
+	case hasRows && (key == ex.epgFetchedDay || (ex.epgFetchedDay == "" && res != nil && (!res.UsedDIYP || outsideBackfill))):
 		a.invalidatePendingEPG()
 		a.setPlayerEPGSelectedDate(day)
 	default:
@@ -16132,20 +16151,33 @@ func (a *app) clearProgrammeEndSleepTimer() {
 	}
 }
 
+func effectiveLiveProgrammeEnd(cur, next *epg.Programme) time.Time {
+	if cur != nil {
+		if !cur.Stop.IsZero() {
+			return cur.Stop
+		}
+		if next != nil && next.Start.After(cur.Start) {
+			return next.Start
+		}
+	}
+	return time.Time{}
+}
+
 func (a *app) refreshProgrammeEndSleepTimer(now time.Time) {
 	ex := a.playerExtra()
 	if !ex.sleepTimerAtProgramEnd {
 		return
 	}
-	cur, _ := a.currentAndNextLiveEPGAt(now)
-	if cur == nil || !cur.Start.Equal(ex.sleepTimerProgramStart) || cur.Title != ex.sleepTimerProgramTitle || !cur.Stop.After(now) {
+	cur, next := a.currentAndNextLiveEPGAt(now)
+	end := effectiveLiveProgrammeEnd(cur, next)
+	if cur == nil || !cur.Start.Equal(ex.sleepTimerProgramStart) || cur.Title != ex.sleepTimerProgramTitle || !end.After(now) {
 		if !a.checkPlayerSleepTimer(now) {
 			a.clearPlayerSleepTimer()
 		}
 		return
 	}
-	if !cur.Stop.Equal(ex.sleepTimerDeadline) {
-		a.armPlayerSleepTimer(cur.Stop)
+	if !end.Equal(ex.sleepTimerDeadline) {
+		a.armPlayerSleepTimer(end)
 	}
 }
 
@@ -16174,15 +16206,16 @@ func (a *app) setPlayerSleepTimerAtProgramEnd(now time.Time) bool {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	cur, _ := a.currentAndNextLiveEPGAt(now)
-	if cur == nil || cur.Stop.IsZero() || !cur.Stop.After(now) {
+	cur, next := a.currentAndNextLiveEPGAt(now)
+	end := effectiveLiveProgrammeEnd(cur, next)
+	if !end.After(now) {
 		return false
 	}
 	ex := a.playerExtra()
 	a.clearPlayerSleepTimer()
 	ex.sleepTimerAtProgramEnd = true
 	ex.sleepTimerProgramStart, ex.sleepTimerProgramTitle = cur.Start, cur.Title
-	a.armPlayerSleepTimer(cur.Stop)
+	a.armPlayerSleepTimer(end)
 	return true
 }
 
@@ -16201,7 +16234,9 @@ func (a *app) checkPlayerSleepTimer(now time.Time) bool {
 		return false
 	}
 	a.clearPlayerSleepTimer()
-	if a.player.dlnaStatus.State == dlna.CastPreparing || a.player.dlnaStatus.State == dlna.CastCasting {
+	castState := a.player.dlnaStatus.State
+	if a.player.dlnaCastCancel != nil || castState == dlna.CastPreparing ||
+		castState == dlna.CastConnecting || castState == dlna.CastCasting {
 		a.stopDLNACastAsync()
 	}
 	a.saveActivePlaybackProgress()
@@ -16248,8 +16283,8 @@ func (a *app) buildPlayerSleepTimerMenuItems(m *ui.Menu, now time.Time) {
 		}
 	}
 	m.Separator()
-	curProg, _ := a.currentAndNextLiveEPGAt(now)
-	hasProgEnd := curProg != nil && !curProg.Stop.IsZero() && curProg.Stop.After(now)
+	cur, next := a.currentAndNextLiveEPGAt(now)
+	hasProgEnd := effectiveLiveProgrammeEnd(cur, next).After(now)
 	if m.Item(tr("当前节目结束后")).Checked(active && ex.sleepTimerAtProgramEnd).Disabled(!hasProgEnd).Chosen() && hasProgEnd {
 		a.notePlayerInteraction()
 		if a.setPlayerSleepTimerAtProgramEnd(now) {
@@ -16616,9 +16651,9 @@ func (a *app) buildPlayerCanvasMenu(c *ui.Context, m *ui.Menu) {
 		a.reportDLNAReceivedAudio(false, true)
 		a.applyPlayerAudio(false, true)
 	}
-	fsLbl := tr("全屏 (F)")
+	fsLbl := a.playerShortcutMenuLabel(tr, "全屏 (F)", " (F)", "player.toggle_fullscreen")
 	if a.player.fullScreen {
-		fsLbl = tr("退出全屏 (F)")
+		fsLbl = a.playerShortcutMenuLabel(tr, "退出全屏 (F)", " (F)", "player.toggle_fullscreen")
 	}
 	if m.Item(fsLbl).Checked(a.player.fullScreen).Chosen() {
 		a.togglePlayerFullScreen()
@@ -16639,9 +16674,7 @@ func (a *app) buildPlayerCanvasMenu(c *ui.Context, m *ui.Menu) {
 	}
 	if !mini || a.hasPlayerCompanionWindows() {
 		if m.Item(tr("投屏")).Checked(a.player.dlnaModalOpen).Chosen() {
-			if a.dlnaCtrl != nil && a.player.dlnaStatus.State != dlna.CastStopping {
-				a.player.dlnaStatus = a.dlnaCtrl.Status()
-			}
+			a.refreshDLNACastStatus()
 			a.startDLNADiscoveryAsync()
 			if a.hasPlayerCompanionWindows() {
 				a.openPlayerCastWindow()
@@ -17003,7 +17036,7 @@ func (a *app) renderPlayerDLNABody(c *ui.Context, isVOD bool, dur time.Duration,
 						if action.Button(c.Key("dlna-cast-"+dev.ID), tr("投屏"), action.ButtonProps{
 							Variant: action.Primary,
 							Size:    theme.Small,
-						}).Disabled(st.State == dlna.CastPreparing || st.State == dlna.CastStopping).Clicked() {
+						}).Disabled(st.State == dlna.CastPreparing || st.State == dlna.CastConnecting || st.State == dlna.CastStopping).Clicked() {
 							a.castToDLNADeviceAsync(dev)
 						}
 					})

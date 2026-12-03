@@ -24,7 +24,6 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 
-	"binggantv/internal/dlna"
 	"binggantv/internal/i18n"
 	"binggantv/internal/model"
 	"binggantv/internal/netx"
@@ -3529,9 +3528,7 @@ func (a *app) openChannelForDLNACast(cfgID string, ch model.Channel, items []mod
 		castCh[model.KeyForceBuiltinPlayer] = "1"
 	}
 	a.openChannelInPlayerFromConfig(cfgID, castCh, items, idx)
-	if a.dlnaCtrl != nil && a.player.dlnaStatus.State != dlna.CastStopping {
-		a.player.dlnaStatus = a.dlnaCtrl.Status()
-	}
+	a.refreshDLNACastStatus()
 	a.startDLNADiscoveryAsync()
 	if a.hasPlayerCompanionWindows() {
 		a.openPlayerCastWindow()

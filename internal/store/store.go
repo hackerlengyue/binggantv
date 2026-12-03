@@ -621,13 +621,6 @@ CREATE TABLE IF NOT EXISTS kv_settings (
 	if err := initExtraTables(tx); err != nil {
 		return err
 	}
-	// Indexes are created before the schema-version branches return: an upgraded database
-	// whose user_version already matches still needs an index for a table that a newer build
-	// added (for example browser_bookmarks on a pre-bookmark v4 database). CREATE INDEX IF NOT
-	// EXISTS is a catalog lookup, so this stays idempotent on every open.
-	if err := createIndexes(tx); err != nil {
-		return err
-	}
 	userVersion, err := schemaVersion(tx)
 	if err != nil {
 		return err
@@ -636,6 +629,13 @@ CREATE TABLE IF NOT EXISTS kv_settings (
 		if err := ensureConfigColumns(tx); err != nil {
 			return err
 		}
+	}
+	// Indexes are created before the schema-version branches return: an upgraded database
+	// whose user_version already matches still needs an index for a table that a newer build
+	// added (for example browser_bookmarks on a pre-bookmark v4 database). CREATE INDEX IF NOT
+	// EXISTS is a catalog lookup, so this stays idempotent on every open.
+	if err := createIndexes(tx); err != nil {
+		return err
 	}
 	// The archive/selection invariant is repaired and enforced on every open, even when
 	// user_version is current: another build sharing this database does not run these
@@ -3760,6 +3760,11 @@ func (s *Store) deleteSettings(keys ...string) error {
 		return err
 	}
 	defer tx.Rollback()
+	if slices.Contains(keys, uiStateSettingKey) {
+		if _, err := migrateSearchHistory(tx); err != nil {
+			return err
+		}
+	}
 	for _, key := range keys {
 		if _, err := tx.Exec(`DELETE FROM kv_settings WHERE k = ?`, key); err != nil {
 			return err

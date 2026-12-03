@@ -2804,6 +2804,40 @@ func TestSettingsWebDAVUploadAndPullMerge(t *testing.T) {
 	}
 }
 
+func TestSettingsWebDAVLegacyConnectionSurvivesEPGDefaultsMigration(t *testing.T) {
+	st := openMemoryStore(t)
+	const raw = `{"epgDefaultURL":"https://epg.aptv.app/","epgBackupURL1":"https://epg.aptv.app/pp.xml.gz",
+		"webdavEndpointURL":"https://dav.example.test/dav/","webdavUsername":"alice",
+		"webdavPassword":"legacy-fixture","webdavRemotePath":"/nested/backup.json"}`
+	if err := st.SetSetting(kvKeyUIState, raw); err != nil {
+		t.Fatal(err)
+	}
+	a := newAppWithStore(st)
+	want := webdavLocalSettings{
+		EndpointURL: "https://dav.example.test/dav/",
+		Username:    "alice",
+		Password:    "legacy-fixture",
+		RemotePath:  "nested/backup.json",
+	}
+	if got := readWebDAVLocalSettings(t, st); got != want || a.webdavLocalSnapshot() != want {
+		t.Fatal("legacy WebDAV connection was not retained in memory and device-local settings")
+	}
+	persisted, ok, err := st.GetSetting(kvKeyUIState)
+	if err != nil || !ok {
+		t.Fatalf("read migrated UI state: present=%t err=%v", ok, err)
+	}
+	var prefs persistedSettingsDTO
+	if err := json.Unmarshal([]byte(persisted), &prefs); err != nil {
+		t.Fatal(err)
+	}
+	if prefs.EPGDefaultURL != defaultEPGPrimaryURL || prefs.EPGBackupURL1 != defaultEPGBackup1URL {
+		t.Fatal("legacy EPG defaults were not rewritten")
+	}
+	if strings.Contains(persisted, "webdavPassword") {
+		t.Fatal("rewritten UI state still contains legacy WebDAV credentials")
+	}
+}
+
 func TestSettingsWebDAVSettingsStayDeviceLocal(t *testing.T) {
 	const secret = "settings-webdav-secret"
 	st := openMemoryStore(t)

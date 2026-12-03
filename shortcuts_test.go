@@ -11,9 +11,113 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"binggantv/internal/i18n"
 	"binggantv/internal/model"
 	"binggantv/internal/store"
 )
+
+func TestShortcutToolbarSearchFollowsBinding(t *testing.T) {
+	a := newApp()
+	const action = "main.focus_search"
+	original := a.shortcutReg().BindingFor(action)
+	if got := shortcutSearchHotkey(original, true); got != "mod+f" {
+		t.Fatalf("default hotkey = %q", got)
+	}
+	binding := ShortcutBinding{Mods: ui.Cmd | ui.Alt, Key: ui.KeyG}
+	if err := a.shortcutReg().SetBinding(action, binding); err != nil {
+		t.Fatal(err)
+	}
+	if got := shortcutSearchHotkey(a.shortcutReg().BindingFor(action), false); got != "mod+alt+g" {
+		t.Fatalf("rebound hotkey = %q", got)
+	}
+	var focused bool
+	tt := ui.NewTester(func(c *ui.Context) {
+		a.view(c)
+		focused = a.toolbarSearchHandle.Focused(c)
+	}, 1200, 720)
+	tt.Key(original.Mods, original.Key)
+	if focused {
+		t.Fatal("default key still focused search after rebinding")
+	}
+	tt.Key(binding.Mods, binding.Key)
+	if !focused {
+		t.Fatal("rebound key did not focus search")
+	}
+	if err := a.shortcutReg().SetBinding(action, ShortcutBinding{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := shortcutSearchHotkey(a.shortcutReg().BindingFor(action), false); got != "" {
+		t.Fatalf("unbound hotkey = %q", got)
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Key(binding.Mods, binding.Key)
+	if focused {
+		t.Fatal("unbound key still focused search")
+	}
+
+	for _, mods := range []ui.Modifiers{0, ui.Shift} {
+		bare := ShortcutBinding{Mods: mods, Key: ui.KeyG}
+		if got := shortcutSearchHotkey(bare, false); got == "" {
+			t.Fatal("bare or Shift-only key was hidden while idle")
+		}
+		if got := shortcutSearchHotkey(bare, true); got != "" {
+			t.Fatalf("text focus did not suppress %q", got)
+		}
+	}
+	if got := shortcutSearchHotkey(ShortcutBinding{Mods: ui.Cmd, Key: ui.KeyBackslash}, false); got != "" {
+		t.Fatalf("search advertised an unsupported key: %q", got)
+	}
+}
+
+func TestShortcutSidebarHintsFollowBindingAndAlias(t *testing.T) {
+	a := &app{}
+	const action = "main.toggle_sidebar"
+	alias := ShortcutBinding{Mods: ui.Cmd | ui.Alt, Key: ui.KeyS}
+	if got := a.shortcutTooltipHotkey(action); got != `mod+\` {
+		t.Fatalf("sidebar button hotkey = %q", got)
+	}
+	if got, want := a.toggleShortcutHint(), a.shortcutReg().BindingFor(action).DisplayString()+" / "+alias.DisplayString(); got != want {
+		t.Fatalf("sidebar hint = %q, want %q", got, want)
+	}
+	if err := a.shortcutReg().SetBinding("main.open_quick_play", alias); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := a.toggleShortcutHint(), a.shortcutReg().BindingFor(action).DisplayString(); got != want {
+		t.Fatalf("sidebar hint showed a claimed alias: %q, want %q", got, want)
+	}
+	if err := a.shortcutReg().SetBinding(action, ShortcutBinding{}); err != nil {
+		t.Fatal(err)
+	}
+	if a.toggleShortcutHint() != "" || a.shortcutTooltipHotkey(action) != "" {
+		t.Fatal("unbound sidebar shortcut still has a hint")
+	}
+}
+
+func TestShortcutPlayerMenuLabelFollowsBindingAndLocale(t *testing.T) {
+	a := &app{settings: uiSettings{language: "en"}}
+	const action, key, suffix = "player.toggle_hud", "隐藏控制栏 (H)", " (H)"
+	label := func() string {
+		return a.playerShortcutMenuLabel(i18n.Translator(a.settings.language), key, suffix, action)
+	}
+	if got := label(); got != "Hide Controls (H)" {
+		t.Fatalf("default player label = %q", got)
+	}
+	binding := ShortcutBinding{Mods: ui.Alt, Key: ui.KeyH}
+	if err := a.shortcutReg().SetBinding(action, binding); err != nil {
+		t.Fatal(err)
+	}
+	a.settings.language = "ar"
+	base := strings.TrimSuffix(i18n.T("ar", key), suffix)
+	if got, want := label(), base+" \u2066("+binding.DisplayString()+")\u2069"; got != want {
+		t.Fatalf("Arabic player label = %q, want %q", got, want)
+	}
+	if err := a.shortcutReg().SetBinding(action, ShortcutBinding{}); err != nil {
+		t.Fatal(err)
+	}
+	if got := label(); got != base {
+		t.Fatalf("unbound player label = %q, want %q", got, base)
+	}
+}
 
 func TestShortcutCanonicalParseAndFormatRoundTrip(t *testing.T) {
 	cases := []struct {

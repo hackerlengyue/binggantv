@@ -167,6 +167,7 @@ func TestXtreamVODContainerExtensionAndDirectSourceSecurity(t *testing.T) {
 }
 
 func TestXtreamFetchSeriesAndSeriesInfo(t *testing.T) {
+	const directEpisode = "https://video.example.test/season-3.mp4"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		w.Header().Set("Content-Type", "application/json")
@@ -216,6 +217,8 @@ func TestXtreamFetchSeriesAndSeriesInfo(t *testing.T) {
 						]
 					]
 				}`))
+			case "502":
+				fmt.Fprintf(w, `{"episodes":{"3":{"episode_num":1,"title":"Premiere","direct_source":%q}}}`, directEpisode)
 			default:
 				http.NotFound(w, r)
 			}
@@ -277,6 +280,17 @@ func TestXtreamFetchSeriesAndSeriesInfo(t *testing.T) {
 	}
 	if len(infoArr.Seasons) != 1 || len(infoArr.Seasons[0].Episodes) != 1 || !strings.HasSuffix(infoArr.Seasons[0].Episodes[0].Channel.URL(), "/series/bob/pass123/901.ts") {
 		t.Fatalf("unexpected array-shaped series info: %+v", infoArr)
+	}
+
+	infoDirect, err := FetchXtreamSeriesInfo(context.Background(), srv.Client(), cfg, "502")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(infoDirect.Seasons) != 1 || infoDirect.Seasons[0].SeasonNumber != 3 || len(infoDirect.Seasons[0].Episodes) != 1 {
+		t.Fatalf("unexpected direct-source season: %+v", infoDirect.Seasons)
+	}
+	if got := infoDirect.Seasons[0].Episodes[0].Channel.URL(); got != directEpisode {
+		t.Fatalf("direct-source episode URL = %q, want %q", got, directEpisode)
 	}
 }
 

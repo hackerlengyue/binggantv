@@ -1282,7 +1282,9 @@ func (s *Store) CatchupProgressByPrefix(prefix string) ([]model.PlaybackProgress
 	return matches, rows.Err()
 }
 
-// SavePlaybackProgress upserts playback resume progress.
+const maxPlaybackProgressEntries = 5000
+
+// SavePlaybackProgress upserts playback resume progress and keeps the newest checkpoints.
 func (s *Store) SavePlaybackProgress(p model.PlaybackProgress) error {
 	if strings.TrimSpace(p.ID) == "" {
 		return errors.New("empty playback progress id")
@@ -1305,6 +1307,11 @@ func (s *Store) SavePlaybackProgress(p model.PlaybackProgress) error {
 		return err
 	}
 	if err := clearBlockedLegacyProgressOwnersTx(tx, p.ID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM playback_progress WHERE id IN (
+		SELECT id FROM playback_progress ORDER BY updated_at DESC, id DESC LIMIT -1 OFFSET ?
+	)`, maxPlaybackProgressEntries); err != nil {
 		return err
 	}
 	return s.finishSensitiveWrite(tx.Commit())

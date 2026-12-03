@@ -386,7 +386,7 @@ func parseDeepLinkQuery(raw string) (url.Values, error) {
 		key = strings.ToLower(key)
 		unescape := url.QueryUnescape
 		switch key {
-		case "url", "remoteurl", "server", "portal", "epg", "epgurl", "epg_url",
+		case "url", "remoteurl", "server", "portal", "epg", "epgurl", "epg_url", "referer", "referrer",
 			"proxy", "httpproxy", "http_proxy", "socks5", "socks5proxy", "socks5_proxy":
 			// URL values use RFC 3986 escaping. Keep form decoding for
 			// legacy text values where a bare plus could be a space.

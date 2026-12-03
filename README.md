@@ -57,6 +57,8 @@ Cookie TV（饼干TV）是一个用纯 Go（`CGO_ENABLED=0`）和 MyGo 开发的
 
 前往 [Releases](https://github.com/hackerlengyue/binggantv/releases) 下载对应平台的安装包，或在 [Actions 构建记录](https://github.com/hackerlengyue/binggantv/actions/workflows/ci.yml) 里获取最新自动构建产物与 `.sha256` 校验文件。
 
+Linux 运行依赖包括 `libgtk-3-0 | libgtk-3-0t64` 和 `libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37`。建议为播放安装 `libmpv2 | libmpv1`，为系统托盘安装 `libayatana-appindicator3-1 | libappindicator3-1`。`ffmpeg` 可选。
+
 ### 从源码运行
 
 开发与编译环境：

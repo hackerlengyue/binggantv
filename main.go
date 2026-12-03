@@ -2181,7 +2181,7 @@ func (a *app) initEngines(diskBacked bool) {
 			}
 			// Ignore external stops from an older cast while a newer cast is preparing
 			// (e.g. resolving a Stalker URL) or after a newer cast became active.
-			if a.player.dlnaStatus.State == dlna.CastPreparing ||
+			if a.player.dlnaStatus.State == dlna.CastPreparing || a.player.dlnaStatus.State == dlna.CastConnecting ||
 				(a.player.dlnaActiveCtrlID != 0 && castID != a.player.dlnaActiveCtrlID) {
 				return
 			}
@@ -3469,6 +3469,7 @@ func (a *app) loadPersistedStateFromStore() {
 	if raw, err := a.store.SearchHistory(); err == nil {
 		a.pagesExtra().searchHistoryItems = parseSearchHistory(raw)
 	}
+	migratedEPGDefaults := false
 	if raw, ok, err := a.store.GetSetting(kvKeyUIState); err == nil {
 		a.recordCommittedUIState(raw, ok)
 		if ok && strings.TrimSpace(raw) != "" {
@@ -3476,9 +3477,7 @@ func (a *app) loadPersistedStateFromStore() {
 			if err := json.Unmarshal([]byte(raw), &dto); err == nil {
 				prevDef, prevB1 := dto.EPGDefaultURL, dto.EPGBackupURL1
 				a.applyPersistedSettings(dto)
-				if a.settings.epgDefaultURL != prevDef || a.settings.epgBackupURL1 != prevB1 {
-					a.saveUIState()
-				}
+				migratedEPGDefaults = a.settings.epgDefaultURL != prevDef || a.settings.epgBackupURL1 != prevB1
 			}
 		}
 	}
@@ -3540,9 +3539,10 @@ func (a *app) loadPersistedStateFromStore() {
 		}
 	}
 	a.loadChannelPreferenceMaps()
-	// The WebDAV connection is device-local and lives outside the DTO applied above, so a
-	// restore reloads it after the restored preferences rather than from them.
-	a.loadWebDAVLocalSettings()
+	// Preserve legacy WebDAV fields before the EPG defaults migration rewrites ui_state_v1.
+	if a.loadWebDAVLocalSettings() && migratedEPGDefaults {
+		a.saveUIState()
+	}
 	a.loadShortcutsFromStore()
 }
 
@@ -3776,20 +3776,28 @@ func (a *app) applyWebDAVLocalSettings(local webdavLocalSettings) {
 // loadWebDAVLocalSettings restores the device-local WebDAV configuration. When the
 // dedicated key is absent, a store written by the first WebDAV build still carries the
 // fields inside ui_state_v1; migrate them once so upgrading does not lose the connection.
-func (a *app) loadWebDAVLocalSettings() {
+// It reports whether the UI state can safely be rewritten.
+func (a *app) loadWebDAVLocalSettings() bool {
 	if a.store == nil {
-		return
+		return true
 	}
-	if raw, ok, err := a.store.GetSetting(store.WebDAVLocalSettingKey); err == nil && ok && strings.TrimSpace(raw) != "" {
+	raw, ok, err := a.store.GetSetting(store.WebDAVLocalSettingKey)
+	if err != nil {
+		return false
+	}
+	if ok && strings.TrimSpace(raw) != "" {
 		var local webdavLocalSettings
 		if err := json.Unmarshal([]byte(raw), &local); err == nil {
 			a.applyWebDAVLocalSettings(local)
-			return
+			return true
 		}
 	}
-	raw, ok, err := a.store.GetSetting(kvKeyUIState)
-	if err != nil || !ok || strings.TrimSpace(raw) == "" {
-		return
+	raw, ok, err = a.store.GetSetting(kvKeyUIState)
+	if err != nil {
+		return false
+	}
+	if !ok || strings.TrimSpace(raw) == "" {
+		return true
 	}
 	var legacy struct {
 		EndpointURL string `json:"webdavEndpointURL"`
@@ -3798,10 +3806,10 @@ func (a *app) loadWebDAVLocalSettings() {
 		RemotePath  string `json:"webdavRemotePath"`
 	}
 	if json.Unmarshal([]byte(raw), &legacy) != nil {
-		return
+		return false
 	}
 	if legacy.EndpointURL == "" && legacy.Username == "" && legacy.Password == "" && legacy.RemotePath == "" {
-		return
+		return true
 	}
 	local := webdavLocalSettings{
 		EndpointURL: strings.TrimSpace(legacy.EndpointURL),
@@ -3810,10 +3818,10 @@ func (a *app) loadWebDAVLocalSettings() {
 		RemotePath:  strings.TrimSpace(legacy.RemotePath),
 	}
 	a.applyWebDAVLocalSettings(local)
-	a.flushWebDAVLocalPersist()
+	return a.flushWebDAVLocalPersistIf(false)
 }
 
-func (a *app) saveWebDAVLocalSettingsSnapshot(local webdavLocalSettings, gen uint64) {
+func (a *app) saveWebDAVLocalSettingsSnapshot(local webdavLocalSettings, gen uint64) bool {
 	a.webdavLocalWriteMu.Lock()
 	defer a.webdavLocalWriteMu.Unlock()
 
@@ -3821,7 +3829,7 @@ func (a *app) saveWebDAVLocalSettingsSnapshot(local webdavLocalSettings, gen uin
 	a.webdavLocalMu.Lock()
 	if a.webdavLocalGen != gen {
 		a.webdavLocalMu.Unlock()
-		return
+		return false
 	}
 	// Track the write before clearing the timer so shutdown can see the
 	// running callback even when there is no longer a pending debounce.
@@ -3830,17 +3838,21 @@ func (a *app) saveWebDAVLocalSettingsSnapshot(local webdavLocalSettings, gen uin
 	a.webdavLocalMu.Unlock()
 
 	if !admitted {
-		return
+		return false
 	}
 	defer a.endStoreWrite()
 
 	data, err := json.Marshal(local)
 	if err != nil {
-		return
+		return false
 	}
-	if err := a.store.SaveDeviceLocalSetting(store.WebDAVLocalSettingKey, string(data)); err != nil && !a.isShuttingDown() {
-		log.Printf("kankan: 保存 WebDAV 同步设置失败: %v", err)
+	if err := a.store.SaveDeviceLocalSetting(store.WebDAVLocalSettingKey, string(data)); err != nil {
+		if !a.isShuttingDown() {
+			log.Printf("kankan: 保存 WebDAV 同步设置失败: %v", err)
+		}
+		return false
 	}
+	return true
 }
 
 // scheduleWebDAVLocalPersist debounces WebDAV field edits exactly like the other Settings
@@ -3873,14 +3885,14 @@ func (a *app) flushPendingWebDAVLocalPersist() {
 	a.flushWebDAVLocalPersistIf(true)
 }
 
-func (a *app) flushWebDAVLocalPersistIf(pendingOnly bool) {
+func (a *app) flushWebDAVLocalPersistIf(pendingOnly bool) bool {
 	if a.store == nil {
-		return
+		return false
 	}
 	a.webdavLocalMu.Lock()
 	if pendingOnly && a.webdavLocalTimer == nil {
 		a.webdavLocalMu.Unlock()
-		return
+		return false
 	}
 	local := a.webdavLocalSnapshot()
 	if a.webdavLocalTimer != nil {
@@ -3890,7 +3902,7 @@ func (a *app) flushWebDAVLocalPersistIf(pendingOnly bool) {
 	a.webdavLocalGen++
 	gen := a.webdavLocalGen
 	a.webdavLocalMu.Unlock()
-	a.saveWebDAVLocalSettingsSnapshot(local, gen)
+	return a.saveWebDAVLocalSettingsSnapshot(local, gen)
 }
 
 // settingsOperationsContext returns the lifecycle context shared by Settings probes and
@@ -9353,7 +9365,7 @@ func (a *app) renderSidebarToggleButton(c *ui.Context) {
 	if a.collapsed {
 		label = i18n.T(a.settings.language, "展开侧边栏")
 	}
-	if a.renderToolbarButton(c, "sidebar-toggle", label, label, "mod+\\", lucide.PanelLeft(), false) {
+	if a.renderToolbarButton(c, "sidebar-toggle", label, label, a.shortcutTooltipHotkey("main.toggle_sidebar"), lucide.PanelLeft(), false) {
 		a.toggleSidebarCollapsed()
 	}
 }
@@ -9437,10 +9449,14 @@ func (a *app) renderSidebarNavigation(c *ui.Context, tk *theme.Tokens, tLang fun
 		}
 
 		// Inline Settings command styled identically to SidebarItem (no footer, no divider line).
+		settingsTooltip := tLang("打开设置")
+		if hint := a.shortcutReg().BindingFor("main.open_settings").DisplayString(); hint != "" {
+			settingsTooltip += " " + i18n.IsolateDisplayLTR(i18n.ResolveLanguage(a.settings.language), "("+hint+")")
+		}
 		setBtn := ui.ButtonBase(c.Key("sidebar-settings-btn")).Row().FillWidth().
 			AlignItems(ui.Center).Justify(ui.Start).
 			Gap(th.Space(2)).Padding(th.Space(1.5), th.Space(2)).Radius(th.Radius).Shrink(0).
-			Label(tLang("设置")).Tooltip(tLang("打开设置") + " (" + cmdShortcutHint(",") + ")")
+			Label(tLang("设置")).Tooltip(settingsTooltip)
 		switch {
 		case setBtn.Pressed():
 			setBtn.Background(th.SurfacePressed)
@@ -9727,8 +9743,10 @@ func (a *app) renderToolbarSearch(c *ui.Context, query *string, placeholder, lab
 	shortKey := ""
 	minWidth := float32(92)
 	if width >= 150 && !a.isNarrowContentBar(c) && !a.pageModalOpen() && !homeGroupPopover(c).open && !favGroupPopover(c).open {
-		shortKey = "mod+f"
-		minWidth = 124
+		shortKey = shortcutSearchHotkey(a.shortcutReg().BindingFor("main.focus_search"), c.FocusTakesText())
+		if shortKey != "" {
+			minWidth = 124
+		}
 	}
 	input := lobeToolbarSearchWithShortcut(c, query, placeholder, label, shortKey, width, minWidth)
 	input.Bind(&a.toolbarSearchHandle).OnShortcut(0, ui.KeyEscape, func() {
@@ -9771,7 +9789,7 @@ func (a *app) renderHomeToolbar(c *ui.Context, cfg *model.Config, pop *homeGroup
 
 	// Match real APTV's calm top-right rhythm: Quick Play, Category Picker, Refresh, More (···), Search.
 	// Browser (⌘B) and Split View (⇧⌘M) live cleanly inside the More menu so the toolbar stays uncluttered.
-	if a.renderToolbarButton(c, "toolbar-quick-play", tr("快速播放"), tr("快速播放"), "mod+l", lucide.Tv(), false) {
+	if a.renderToolbarButton(c, "toolbar-quick-play", tr("快速播放"), tr("快速播放"), a.shortcutTooltipHotkey("main.open_quick_play"), lucide.Tv(), false) {
 		a.openQuickPlayWindow()
 	}
 
@@ -9782,7 +9800,7 @@ func (a *app) renderHomeToolbar(c *ui.Context, cfg *model.Config, pop *homeGroup
 	ui.Toolbar(c.Key("home-toolbar"), func() {
 		if isConfigRefreshable(cfg) {
 			refreshBusy := a.busyMessage != "" || a.vodSeriesBusy(cfg)
-			if a.renderToolbarButton(c, "toolbar-refresh", tr("刷新"), tr("刷新当前配置"), "mod+r", lucide.RefreshCw(), refreshBusy) {
+			if a.renderToolbarButton(c, "toolbar-refresh", tr("刷新"), tr("刷新当前配置"), a.shortcutTooltipHotkey("main.refresh"), lucide.RefreshCw(), refreshBusy) {
 				if !a.refreshActiveVODSeriesIfNeeded(cfg) {
 					a.previewPaused = false
 					a.refreshConfigAsync(cfg)
@@ -10419,7 +10437,7 @@ func (a *app) renderConfigsToolbar(c *ui.Context) {
 			Variant: action.Primary,
 			Size:    theme.Small,
 		}).Gap(2).PaddingX(6).Label(tr("添加配置"))
-		overlay.Tooltip(c, addBtn, tr("添加配置"), overlay.TooltipProps{Hotkey: "mod+n"})
+		overlay.Tooltip(c, addBtn, tr("添加配置"), overlay.TooltipProps{Hotkey: a.shortcutTooltipHotkey("main.add_config")})
 		addBtn.Children(func() {
 			ui.Icon(c, lucide.Plus()).FontSize(14)
 			ui.Icon(c, lucide.ChevronDown()).FontSize(11)

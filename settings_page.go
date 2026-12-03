@@ -1179,6 +1179,7 @@ func (a *app) dlnaReceiverOnReceive(myGen uint64) func(dlna.ReceivedMedia) {
 				}
 				pos := media.Position
 				if a.isCurrentDLNAReceivedOrGuardedMedia() && a.activePlayerAttached() {
+					a.clearPlayerABLoopOutside(pos)
 					a.seekPlayer(pos, a.effectivePlayerDuration(), false)
 				} else {
 					a.reportDLNAReceivedPosition(pos, a.player.knownDuration)
@@ -4978,7 +4979,7 @@ func (a *app) renderAPTVSettingsGeneral(c *ui.Context) {
 	})
 
 	lobeSettingsGroup(c.Key("fs-sidebar"), tr("侧边栏"), func() {
-		if lobeSettingsSwitchRow(c, "settings-collapse", tr("收起左侧菜单"), toggleShortcutHint(), &a.collapsed, false) {
+		if lobeSettingsSwitchRow(c, "settings-collapse", tr("收起左侧菜单"), a.toggleShortcutHint(), &a.collapsed, false) {
 			a.notifyCollapsedChange()
 		}
 		lobeSettingsRow(c, tr("侧边栏宽度"), tr("调整主窗口左侧导航栏的宽度（像素）"), true, func() {

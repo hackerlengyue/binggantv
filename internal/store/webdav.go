@@ -536,6 +536,7 @@ func webDAVValidateMultistatus(body io.Reader) error {
 		}
 	}
 	rootSeen, responseSeen, statusSeen, okStatus := false, false, false, false
+	var collectionSeen, nonCollectionSeen bool
 	recordStatus := func(status string) {
 		statusSeen = statusSeen || strings.TrimSpace(status) != ""
 		okStatus = okStatus || strings.HasPrefix(webDAVStatusCode(status), "2")
@@ -573,8 +574,9 @@ func webDAVValidateMultistatus(body io.Reader) error {
 		recordStatus(resource.Status)
 		for _, propstat := range resource.Propstats {
 			recordStatus(propstat.Status)
-			if webDAVStatusCode(propstat.Status) == "200" && propstat.ResourceType != nil && propstat.ResourceType.Collection == nil {
-				return ErrWebDAVNotWebDAV
+			if webDAVStatusCode(propstat.Status) == "200" && propstat.ResourceType != nil {
+				collectionSeen = collectionSeen || propstat.ResourceType.Collection != nil
+				nonCollectionSeen = nonCollectionSeen || propstat.ResourceType.Collection == nil
 			}
 		}
 	}
@@ -583,6 +585,9 @@ func webDAVValidateMultistatus(body io.Reader) error {
 	}
 	if !responseSeen {
 		return fmt.Errorf("%w：响应缺少资源记录", ErrWebDAVRequestFailed)
+	}
+	if nonCollectionSeen && !collectionSeen {
+		return ErrWebDAVNotWebDAV
 	}
 	if statusSeen && !okStatus {
 		return fmt.Errorf("%w：文件夹不可访问", ErrWebDAVRequestFailed)

@@ -10,6 +10,9 @@ import (
 	"unicode"
 
 	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/display"
+
+	"binggantv/internal/i18n"
 )
 
 const kvKeyShortcuts = "shortcuts_v1"
@@ -780,6 +783,39 @@ func (a *app) persistShortcuts() {
 	if err := a.store.SetSetting(kvKeyShortcuts, encoded); err != nil {
 		log.Printf("kankan: 保存快捷键配置失败: %v", err)
 	}
+}
+
+// shortcutSearchHotkey formats a binding that the search bar can display and register.
+func shortcutSearchHotkey(b ShortcutBinding, focusTakesText bool) string {
+	if b.IsEmpty() || (focusTakesText && normalizeShortcutModifiers(b.Mods)&^ui.Shift == 0) {
+		return ""
+	}
+	hotkey, ok := display.FormatHotkey(b.Mods, b.Key, display.HotkeyAuto)
+	if !ok {
+		return ""
+	}
+	return hotkey
+}
+
+func (a *app) shortcutTooltipHotkey(actionID string) string {
+	b := a.shortcutReg().BindingFor(actionID)
+	if hotkey, ok := display.FormatHotkey(b.Mods, b.Key, display.HotkeyAuto); ok {
+		return hotkey
+	}
+	// Tooltips only display the chord, so they can show punctuation such as backslash.
+	token := b.String()
+	if key, ok := strings.CutPrefix(token, "cmd+"); ok {
+		return "mod+" + key
+	}
+	return token
+}
+
+func (a *app) playerShortcutMenuLabel(tr func(string) string, key, defaultSuffix, actionID string) string {
+	label := strings.TrimSuffix(tr(key), defaultSuffix)
+	if disp := a.shortcutReg().BindingFor(actionID).DisplayString(); disp != "" {
+		label += " " + i18n.IsolateDisplayLTR(i18n.ResolveLanguage(a.settings.language), "("+disp+")")
+	}
+	return label
 }
 
 // bindMainShortcut registers a ScopeMain shortcut through the custom registry.

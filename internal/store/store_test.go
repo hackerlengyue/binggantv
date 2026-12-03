@@ -1263,6 +1263,67 @@ func TestSavePreparedConfigCASWithDepsRejectsStaleDep(t *testing.T) {
 	}
 }
 
+func TestPreV4UpgradeAddsConfigColumnsBeforeSelectedIndex(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := &model.Config{ID: "legacy", Title: "Legacy playlist", Type: model.ConfigTypeLocal}
+	if err := st.SaveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`PRAGMA user_version = 3;
+		DROP INDEX idx_configs_selected_order;
+		DROP TRIGGER configs_clear_selected_on_archive_insert;
+		DROP TRIGGER configs_clear_selected_on_archive_update;
+		ALTER TABLE configs DROP COLUMN archive;
+		ALTER TABLE configs DROP COLUMN selected;
+		ALTER TABLE configs DROP COLUMN seq;`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.init(); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := st.GetConfig(cfg.ID); err != nil || got == nil || got.Title != cfg.Title {
+		t.Fatalf("legacy config after upgrade = %+v, err=%v", got, err)
+	}
+	var version int
+	if err := st.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != storeSchemaVersion {
+		t.Fatalf("schema version after upgrade = %d, err=%v", version, err)
+	}
+	var index string
+	if err := st.db.QueryRow(`SELECT name FROM pragma_index_list('configs') WHERE name='idx_configs_selected_order'`).Scan(&index); err != nil {
+		t.Fatalf("missing selected-config index after upgrade: %v", err)
+	}
+}
+
+func TestResetUIPreferencesPreservesLegacySearchHistory(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	const history = `["News","Sports"]`
+	if err := st.SetSetting(uiStateSettingKey, `{"searchHistory":"[\"News\",\"Sports\"]"}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSetting(shortcutsSettingKey, `{"main.focus_search":"alt+g"}`); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.ResetUIPreferences(); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{uiStateSettingKey, shortcutsSettingKey} {
+		if _, present, err := st.GetSetting(key); present || err != nil {
+			t.Fatalf("setting %q after reset: present=%t err=%v", key, present, err)
+		}
+	}
+	if got, err := st.SearchHistory(); err != nil || got != history {
+		t.Fatalf("search history after reset = %q, err=%v", got, err)
+	}
+}
+
 func TestFailedMigrationLeavesLegacySchemaAndKeysIntact(t *testing.T) {
 	st, err := Open(":memory:")
 	if err != nil {

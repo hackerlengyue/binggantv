@@ -12,6 +12,35 @@ import (
 	"binggantv/internal/model"
 )
 
+func TestSavePlaybackProgressPrunesOldestCheckpoints(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	// Seed an oversized database as an older build could leave it.
+	if _, err := st.db.Exec(`WITH RECURSIVE seq(n) AS (
+		VALUES (1) UNION ALL SELECT n+1 FROM seq WHERE n < ?
+	)
+	INSERT INTO playback_progress (id, position_sec, updated_at)
+	SELECT 'saved-' || n, 1, n FROM seq`, maxPlaybackProgressEntries+1); err != nil {
+		t.Fatal(err)
+	}
+	newest := model.PlaybackProgress{ID: "newest", Kind: "local", PositionSec: 30, UpdatedAt: time.Unix(maxPlaybackProgressEntries+2, 0)}
+	if err := st.SavePlaybackProgress(newest); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM playback_progress`).Scan(&count); err != nil || count != maxPlaybackProgressEntries {
+		t.Fatalf("checkpoint count = %d, err=%v", count, err)
+	}
+	for id, want := range map[string]bool{"saved-1": false, "saved-2": false, "saved-3": true, newest.ID: true} {
+		if _, present, err := st.GetPlaybackProgress(id); err != nil || present != want {
+			t.Errorf("checkpoint %q present=%t, want %t, err=%v", id, present, want, err)
+		}
+	}
+}
+
 func TestExtraTablesCRUDAndReordering(t *testing.T) {
 	st, err := Open(":memory:")
 	if err != nil {
