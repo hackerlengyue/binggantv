@@ -4581,6 +4581,7 @@ func (a *app) reapplyNativeSubtitleTrack(reqID uint64, surf nativePlayerSurface,
 	// snapshot is the only authority here: the probe's ffprobe stream index is
 	// not a backend track id, and mergeBackendMetrics has already folded the
 	// snapshot's own list (in this order) into a.player.metrics.
+	applyNativeSubtitleDelay(surf, a.player.subOffsetMs)
 	applyLiveSubtitleTrack(surf, a.nativeSubtitleTrackID(a.player.subTrackIdx))
 }
 
@@ -9242,6 +9243,7 @@ func (a *app) resetPlayerRouteControls() {
 	a.resetPlayerAudioTrackControls()
 	a.player.subTrackIdx = 0
 	a.player.subOffsetMs = 0
+	applyNativeSubtitleDelay(a.activeNativeSurface(), 0)
 }
 
 // resetPlayerAudioTrackControls clears the audio-track selection and the saved

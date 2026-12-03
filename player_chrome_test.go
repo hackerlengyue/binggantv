@@ -542,11 +542,17 @@ func TestPlayerSleepTimerLifecycleAndExpiry(t *testing.T) {
 
 type subtitleDelayTestSurface struct {
 	*fakeNativePlayerSurface
-	delays []int
+	delays                 []int
+	delayWritesAtSelection int
 }
 
 func (s *subtitleDelayTestSurface) SetSubtitleDelayMs(ms int) {
 	s.delays = append(s.delays, ms)
+}
+
+func (s *subtitleDelayTestSurface) SelectSubtitleTrack(trackID int) {
+	s.delayWritesAtSelection = len(s.delays)
+	s.fakeNativePlayerSurface.SelectSubtitleTrack(trackID)
 }
 
 func TestPlayerSubtitleOffsetNativeEmbedded(t *testing.T) {
@@ -588,6 +594,51 @@ func TestPlayerSubtitleOffsetNativeEmbedded(t *testing.T) {
 	a.player.subCues = []subtitle.Cue{{Text: "sidecar"}}
 	if !a.playerSubtitleOffsetAvailable() {
 		t.Fatal("a Go-rendered sidecar should still have offset controls")
+	}
+}
+
+func TestPlayerSubtitleOffsetNativeEmbeddedRouteChange(t *testing.T) {
+	a := &app{}
+	surf := &subtitleDelayTestSurface{fakeNativePlayerSurface: newFakeNativePlayerSurface(backendKindLibmpv)}
+	a.player.nativeActive = true
+	a.player.nativeSurf = surf
+	a.player.subtitleMode = 1
+	a.player.nativeSnap = player.BackendSnapshot{
+		State:          "playing",
+		ActiveEngine:   player.EngineMPV,
+		SubtitleTracks: []player.BackendTrack{{ID: 3}},
+	}
+	now := time.Date(2026, 12, 3, 21, 0, 0, 0, time.UTC)
+	a.adjustPlayerSubtitleOffset(2000, now)
+	a.resetPlayerRouteControls()
+	if a.player.subOffsetMs != 0 || !slices.Equal(surf.delays, []int{2000, 0}) {
+		t.Errorf("after route reset: offset = %d, delay writes = %v, want 0 and [2000 0]", a.player.subOffsetMs, surf.delays)
+	}
+
+	prev := player.BackendSnapshot{State: "loading", ActiveEngine: player.EngineMPV}
+	next := player.BackendSnapshot{
+		State:          "playing",
+		ActiveEngine:   player.EngineMPV,
+		SubtitleTracks: []player.BackendTrack{{ID: 7}},
+	}
+	a.player.loadReqID++
+	a.player.nativeSnap = next
+	a.reapplyNativeSubtitleTrack(a.player.loadReqID, surf, prev, next)
+	if surf.subtitleTrack != 7 || surf.delayWritesAtSelection != 3 || !slices.Equal(surf.delays, []int{2000, 0, 0}) {
+		t.Errorf("new route: track = %d, delay writes = %v (%d before selection), want 7 and [2000 0 0] before selection",
+			surf.subtitleTrack, surf.delays, surf.delayWritesAtSelection)
+	}
+
+	// A handover on this route must preserve the offset picked for it.
+	a.adjustPlayerSubtitleOffset(-500, now)
+	prev = next
+	next.ActiveEngine = "replacement"
+	next.SubtitleTracks = []player.BackendTrack{{ID: 9}}
+	a.player.nativeSnap = next
+	a.reapplyNativeSubtitleTrack(a.player.loadReqID, surf, prev, next)
+	if surf.subtitleTrack != 9 || surf.delayWritesAtSelection != 5 || !slices.Equal(surf.delays, []int{2000, 0, 0, -500, -500}) {
+		t.Errorf("after handover: track = %d, delay writes = %v (%d before selection), want 9 and [2000 0 0 -500 -500] before selection",
+			surf.subtitleTrack, surf.delays, surf.delayWritesAtSelection)
 	}
 }
 

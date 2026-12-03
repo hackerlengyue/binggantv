@@ -118,6 +118,8 @@ func mediaOptions(req player.BackendOpenRequest) []option {
 		// re-selects a track. SelectSubtitleTrack turns visibility back on
 		// when an embedded track is really wanted.
 		{Name: "sub-visibility", Value: "no"},
+		// Subtitle delay also survives loadfile and belongs to the old route.
+		{Name: "sub-delay", Value: "0"},
 		{Name: "audio-delay", Value: secondsValue(audioDelaySeconds(req.AudioDelayMs))},
 		{Name: "volume", Value: strconv.FormatFloat(volumePercent(req.Volume), 'f', 1, 64)},
 		{Name: "mute", Value: yesNo(req.Muted)},
