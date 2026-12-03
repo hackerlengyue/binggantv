@@ -3088,7 +3088,7 @@ func (a *app) guardDLNAHistoryReplayChannel(ch model.Channel) (model.Channel, bo
 	}
 	parsed, err := url.Parse(raw)
 	if err != nil || parsed.Opaque != "" {
-		a.setNotice(a.locText("播放失败：")+raw, true)
+		a.setNotice(a.locText("播放失败")+": "+raw, true)
 		return ch, false
 	}
 	scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
@@ -3101,12 +3101,12 @@ func (a *app) guardDLNAHistoryReplayChannel(ch model.Channel) (model.Channel, bo
 		return ch, true
 	}
 	if !dlnaDestinationURLAllowed(parsed, dlnaHostIsPrivateLAN(host)) {
-		a.setNotice(a.locText("播放失败：")+raw, true)
+		a.setNotice(a.locText("播放失败")+": "+raw, true)
 		return ch, false
 	}
 	guarded, proxyErr := a.ensureDLNAGuardProxyURL(a.dlnaRecvGen, raw)
 	if proxyErr != nil || guarded == "" {
-		a.setNotice(a.locText("播放失败：")+raw, true)
+		a.setNotice(a.locText("播放失败")+": "+raw, true)
 		return ch, false
 	}
 	cp := ch.Clone()
