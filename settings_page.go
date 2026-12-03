@@ -2313,6 +2313,9 @@ func (a *app) settingsWindowView(c *ui.Context) {
 	// About → 更新日志 / 常见问题 sheets.
 	a.renderAboutInfoModals(c)
 
+	// Backup & restore section picker (opened by any of the three backup buttons).
+	a.renderBackupScopeModal(c)
+
 	// Safe confirmation dialog for Settings Reset: 取消 takes the focus and is the
 	// dialog's Enter default, so Enter cancels safely even after a click on the body.
 	resetPerformed := false
@@ -2329,10 +2332,10 @@ func (a *app) settingsWindowView(c *ui.Context) {
 	// Safe confirmation dialog for Replace-mode backup restore (取消 is the Enter default).
 	switch settingsAlertDialog(c, "alert-backup-replace", &a.backupReplaceConfirmOpen,
 		tr("覆盖还原备份"),
-		tr("覆盖还原将清空当前所有配置源、收藏、命名代理、播放进度与偏好设置，且无法撤销。确定继续吗？"),
+		tr("覆盖还原将清空当前所选范围内的数据，且无法撤销。确定继续吗？"),
 		tr("选择备份并覆盖"), tr("取消")) {
 	case 0:
-		a.importBackupDialogAsync(store.BackupRestoreReplace)
+		a.openBackupScope("replace")
 	}
 
 	// Safe confirmation dialog for deleting a downloaded local ASR model (取消 is the
@@ -2835,6 +2838,9 @@ func (a *app) settingsConfirmationOpen() bool {
 // dropping the transient work it owns, and reports whether anything was open.
 func (a *app) dismissTopSettingsSheet() bool {
 	switch {
+	case a.backupScopeOpen:
+		a.backupScopeOpen = false
+		return true
 	case a.updateLogModalOpen:
 		a.updateLogModalOpen = false
 		return true
@@ -2861,6 +2867,7 @@ func (a *app) clearSettingsConfirmationAndAboutState() {
 	a.dangerConfirmKind = ""
 	a.updateLogModalOpen = false
 	a.faqModalOpen = false
+	a.backupScopeOpen = false
 }
 
 // dismissSettingsTransientsForNavigation keeps an active model download visible.
@@ -3199,7 +3206,30 @@ func (a *app) performResetSettings() {
 	a.invalidateOtherWindows()
 }
 
+// effectiveBackupScope treats the untouched zero value as the complete v2
+// backup. The scope sheet disables Continue when the user unchecks every box,
+// so a deliberate empty selection can never reach an export or restore.
+func (a *app) effectiveBackupScope() store.BackupScope {
+	if a.backupScopeSel == (store.BackupScope{}) {
+		return store.AllBackupScope()
+	}
+	return a.backupScopeSel
+}
+
+// openBackupScope opens the shared section picker before an export or restore.
+func (a *app) openBackupScope(action string) {
+	if a.backupScopeSel == (store.BackupScope{}) {
+		a.backupScopeSel = store.AllBackupScope()
+	}
+	a.backupScopeAction = action
+	a.backupScopeOpen = true
+}
+
 func (a *app) exportBackupToPath(path string) error {
+	return a.exportBackupToPathWithScope(path, a.effectiveBackupScope())
+}
+
+func (a *app) exportBackupToPathWithScope(path string, scope store.BackupScope) error {
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	if a.store == nil {
 		return errors.New(tr("数据存储未初始化"))
@@ -3211,7 +3241,7 @@ func (a *app) exportBackupToPath(path string) error {
 	if err := a.flushUIStatePersist(false); err != nil {
 		return err
 	}
-	data, err := a.store.ExportBackup()
+	data, err := a.store.ExportBackupWithScope(scope)
 	if err != nil {
 		return err
 	}
@@ -3570,6 +3600,10 @@ func (a *app) applyRestoredBackupState(mode store.BackupRestoreMode, summary sto
 }
 
 func (a *app) importBackupFromPath(path string, mode store.BackupRestoreMode) error {
+	return a.importBackupFromPathWithScope(path, mode, a.effectiveBackupScope())
+}
+
+func (a *app) importBackupFromPathWithScope(path string, mode store.BackupRestoreMode, scope store.BackupScope) error {
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	if a.store == nil {
 		return errors.New(tr("数据存储未初始化"))
@@ -3584,7 +3618,7 @@ func (a *app) importBackupFromPath(path string, mode store.BackupRestoreMode) er
 	}
 	a.suspendUIStatePersist()
 	a.storeRestorePending.Store(true)
-	summary, err := a.restoreBackup(a.store, raw, mode)
+	summary, err := a.restoreBackupWithScope(a.store, raw, mode, scope)
 	if err != nil {
 		a.storeRestorePending.Store(false)
 		a.resumeUIStatePersist(false)
@@ -3597,6 +3631,10 @@ func (a *app) importBackupFromPath(path string, mode store.BackupRestoreMode) er
 }
 
 func (a *app) exportBackupDialogAsync() {
+	a.exportBackupDialogAsyncWithScope(a.effectiveBackupScope())
+}
+
+func (a *app) exportBackupDialogAsyncWithScope(scope store.BackupScope) {
 	lang := a.settings.language
 	tr := func(s string) string { return i18n.T(lang, s) }
 	if a.backupBusy {
@@ -3634,7 +3672,7 @@ func (a *app) exportBackupDialogAsync() {
 			a.dispatchTo(winScopeSettings, func() { a.backupBusy = false })
 			return
 		}
-		accepted, writeErr := a.runTrackedBackupExport(st, outPath)
+		accepted, writeErr := a.runTrackedBackupExportWithScope(st, outPath, scope)
 		if !accepted {
 			a.dispatchTo(winScopeSettings, func() { a.backupBusy = false })
 			return
@@ -3651,6 +3689,10 @@ func (a *app) exportBackupDialogAsync() {
 }
 
 func (a *app) importBackupDialogAsync(mode store.BackupRestoreMode) {
+	a.importBackupDialogAsyncWithScope(mode, a.effectiveBackupScope())
+}
+
+func (a *app) importBackupDialogAsyncWithScope(mode store.BackupRestoreMode, scope store.BackupScope) {
 	lang := a.settings.language
 	tr := func(s string) string { return i18n.T(lang, s) }
 	if a.backupBusy {
@@ -3689,7 +3731,7 @@ func (a *app) importBackupDialogAsync(mode store.BackupRestoreMode) {
 			a.dispatchTo(winScopeSettings, func() { a.backupBusy = false })
 			return
 		}
-		a.importBackupFromPathAsync(st, paths[0], mode, lang)
+		a.importBackupFromPathAsync(st, paths[0], mode, lang, scope)
 	}()
 }
 
@@ -3919,9 +3961,9 @@ func (a *app) finalizeRestoredCheckpoints() {
 	}
 }
 
-func (a *app) importBackupFromPathAsync(st *store.Store, path string, mode store.BackupRestoreMode, lang string) {
+func (a *app) importBackupFromPathAsync(st *store.Store, path string, mode store.BackupRestoreMode, lang string, scope store.BackupScope) {
 	go func() {
-		accepted, summary, readErr, importErr := a.runTrackedBackupImport(st, path, mode)
+		accepted, summary, readErr, importErr := a.runTrackedBackupImportWithScope(st, path, mode, scope)
 		if !accepted {
 			a.dispatchTo(winScopeSettings, func() { a.backupBusy = false })
 			return
@@ -3949,6 +3991,10 @@ func (a *app) importBackupFromPathAsync(st *store.Store, path string, mode store
 }
 
 func (a *app) runTrackedBackupExport(st *store.Store, outPath string) (accepted bool, writeErr error) {
+	return a.runTrackedBackupExportWithScope(st, outPath, store.AllBackupScope())
+}
+
+func (a *app) runTrackedBackupExportWithScope(st *store.Store, outPath string, scope store.BackupScope) (accepted bool, writeErr error) {
 	if !a.beginStoreWrite() {
 		return false, nil
 	}
@@ -3959,7 +4005,7 @@ func (a *app) runTrackedBackupExport(st *store.Store, outPath string) (accepted 
 	if err := a.flushUIStatePersist(false); err != nil {
 		return true, err
 	}
-	data, expErr := st.ExportBackup()
+	data, expErr := st.ExportBackupWithScope(scope)
 	if expErr != nil {
 		return true, expErr
 	}
@@ -3967,9 +4013,13 @@ func (a *app) runTrackedBackupExport(st *store.Store, outPath string) (accepted 
 }
 
 func (a *app) restoreBackup(st *store.Store, raw []byte, mode store.BackupRestoreMode) (store.BackupRestoreSummary, error) {
+	return a.restoreBackupWithScope(st, raw, mode, store.AllBackupScope())
+}
+
+func (a *app) restoreBackupWithScope(st *store.Store, raw []byte, mode store.BackupRestoreMode, scope store.BackupScope) (store.BackupRestoreSummary, error) {
 	a.storeRestoreMu.Lock()
 	defer a.storeRestoreMu.Unlock()
-	summary, err := st.ImportBackup(raw, mode)
+	summary, err := st.ImportBackupWithScope(raw, mode, scope)
 	if err == nil {
 		nextEpoch := a.storeEpoch.Add(1)
 		a.discardStalePendingPlaybackProgress(nextEpoch)
@@ -3978,6 +4028,10 @@ func (a *app) restoreBackup(st *store.Store, raw []byte, mode store.BackupRestor
 }
 
 func (a *app) runTrackedBackupImport(st *store.Store, inPath string, mode store.BackupRestoreMode) (accepted bool, summary store.BackupRestoreSummary, readErr error, importErr error) {
+	return a.runTrackedBackupImportWithScope(st, inPath, mode, store.AllBackupScope())
+}
+
+func (a *app) runTrackedBackupImportWithScope(st *store.Store, inPath string, mode store.BackupRestoreMode, scope store.BackupScope) (accepted bool, summary store.BackupRestoreSummary, readErr error, importErr error) {
 	if !a.beginStoreWrite() {
 		return false, store.BackupRestoreSummary{}, nil, nil
 	}
@@ -4005,7 +4059,7 @@ func (a *app) runTrackedBackupImport(st *store.Store, inPath string, mode store.
 	// the import, so the restored rows overwrite it. The flag stays set until
 	// the UI-thread reload clears it.
 	a.storeRestorePending.Store(true)
-	sum, iErr := a.restoreBackup(st, raw, mode)
+	sum, iErr := a.restoreBackupWithScope(st, raw, mode, scope)
 	if iErr != nil {
 		a.storeRestorePending.Store(false)
 		a.resumeUIStatePersist(false)
@@ -4180,7 +4234,7 @@ func (a *app) renderAPTVSettingsGeneral(c *ui.Context) {
 				Variant: action.Default,
 				Size:    theme.Small,
 			}).Disabled(a.store == nil || a.backupBusy).Clicked() {
-				a.exportBackupDialogAsync()
+				a.openBackupScope("export")
 			}
 		})
 		// Allow the two restore buttons to wrap onto a second line on narrow windows or
@@ -4196,7 +4250,7 @@ func (a *app) renderAPTVSettingsGeneral(c *ui.Context) {
 					Variant: action.Default,
 					Size:    theme.Small,
 				}).Disabled(a.store == nil || a.backupBusy).Clicked() {
-					a.importBackupDialogAsync(store.BackupRestoreMerge)
+					a.openBackupScope("merge")
 				}
 				if action.Button(c.Key("set-backup-import-replace"), tr("导入备份 (覆盖)"), action.ButtonProps{
 					Variant: action.Default,
@@ -6242,6 +6296,12 @@ func (a *app) renderAPTVSettingsAbout(c *ui.Context) {
 
 	lobeSettingsGroup(c.Key("fs-about-support"), tr("关于 饼干TV"), func() {
 		lobeSettingsRow(c, tr("版本更新"), tr("查看 饼干TV 的版本更新记录"), false, func() {
+			if action.Button(c.Key("about-check-update"), tr("检查更新"), action.ButtonProps{
+				Variant: action.Default,
+				Size:    theme.Small,
+			}).Disabled(a.updateCheckBusy).Clicked() {
+				a.startUpdateCheck()
+			}
 			if action.Button(c.Key("about-update-log"), tr("更新日志"), action.ButtonProps{
 				Variant: action.Default,
 				Size:    theme.Small,
@@ -6249,6 +6309,7 @@ func (a *app) renderAPTVSettingsAbout(c *ui.Context) {
 				a.updateLogModalOpen = true
 			}
 		})
+		a.renderUpdateCheckStatus(c)
 		lobeSettingsRow(c, tr("帮助与支持"), tr("首次使用、EPG、投屏与代理问题排查"), true, func() {
 			if action.Button(c.Key("about-faq"), tr("常见问题 (FAQ)"), action.ButtonProps{
 				Variant: action.Default,
@@ -6378,9 +6439,69 @@ func (a *app) renderAboutInfoModals(c *ui.Context) {
 	}
 }
 
-// renderDeleteUserProxyConfirm asks before removing a named proxy, since deletion also
-// unbinds every config, channel, and favorite pointing at it. 取消 is the dialog's
-// Enter default, so Enter cancels safely.
+// renderBackupScopeModal lets the user choose which sections an export or a
+// restore carries before the native file picker opens. Continue stays disabled
+// while every box is unchecked, so an empty scope can never be exported.
+func (a *app) renderBackupScopeModal(c *ui.Context) {
+	if !a.backupScopeOpen {
+		return
+	}
+	tr := i18n.Translator(a.settings.language)
+	tk := lobeTokens(c)
+	open := a.backupScopeOpen
+	m := lobeModalKeyed(c, "modal-backup-scope", &open, func() {
+		ui.Column(c).Width(modalClampedWidth(c, 500)).Gap(12).Children(func() {
+			lobeModalHeader(c, tr("备份范围"), false, "backup-scope-close", tr("关闭"), func() {
+				a.backupScopeOpen = false
+			})
+			ui.Text(c, tr("选择要导出或恢复的备份内容")).
+				FontSize(12).TextColor(tk.TextDescription)
+			layout.Block(c.Key("backup-scope-options"), layout.BlockProps{
+				Variant: layout.BlockOutlined,
+			}).FillWidth().Radius(tk.BorderRadiusLG).Clip().Children(func() {
+				ui.Column(c).FillWidth().Children(func() {
+					lobeSettingsSwitchRow(c, "backup-scope-configs", tr("配置源"), "", &a.backupScopeSel.Configs, false)
+					lobeSettingsSwitchRow(c, "backup-scope-favorites", tr("收藏"), "", &a.backupScopeSel.Favorites, true)
+					lobeSettingsSwitchRow(c, "backup-scope-bookmarks", tr("网页书签"), "", &a.backupScopeSel.Bookmarks, true)
+					lobeSettingsSwitchRow(c, "backup-scope-prefs", tr("偏好设置"), "", &a.backupScopeSel.Settings, true)
+				})
+			})
+			anySelected := a.backupScopeSel.Configs || a.backupScopeSel.Favorites ||
+				a.backupScopeSel.Bookmarks || a.backupScopeSel.Settings
+			if !anySelected {
+				ui.Text(c, tr("至少选择一项备份内容")).FontSize(12).TextColor(tk.Error)
+			}
+			ui.Row(c.Key("backup-scope-actions")).FillWidth().AlignItems(ui.Center).Justify(ui.End).Gap(8).Children(func() {
+				if action.Button(c.Key("backup-scope-cancel"), tr("取消"), action.ButtonProps{
+					Variant: action.Default,
+					Size:    theme.Small,
+				}).Clicked() {
+					a.backupScopeOpen = false
+				}
+				if action.Button(c.Key("backup-scope-continue"), tr("继续"), action.ButtonProps{
+					Variant: action.Filled,
+					Size:    theme.Small,
+				}).Disabled(!anySelected).Clicked() {
+					action := a.backupScopeAction
+					scope := a.backupScopeSel
+					a.backupScopeOpen = false
+					switch action {
+					case "export":
+						a.exportBackupDialogAsyncWithScope(scope)
+					case "merge":
+						a.importBackupDialogAsyncWithScope(store.BackupRestoreMerge, scope)
+					case "replace":
+						a.importBackupDialogAsyncWithScope(store.BackupRestoreReplace, scope)
+					}
+				}
+			})
+		})
+	})
+	if m.Dismissed() || !open {
+		a.backupScopeOpen = false
+	}
+}
+
 func (a *app) renderDeleteUserProxyConfirm(c *ui.Context, id string) {
 	tr := i18n.Translator(a.settings.language)
 	p, ok := a.userProxyByID(id)

@@ -2518,6 +2518,7 @@ func (a *app) renderModals(c *ui.Context) {
 	a.renderEditChannelModal(c)
 	a.renderCategoryManageModal(c)
 	a.renderChannelDetailModal(c)
+	a.renderShareLinkModal(c)
 }
 
 func (a *app) renderGuideModal(c *ui.Context) {

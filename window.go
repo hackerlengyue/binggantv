@@ -1815,6 +1815,7 @@ func (m *windowManager) clearSettingsWindowTransientState() {
 	}
 	a := m.app
 	a.flushUIStatePersist(false)
+	a.cancelUpdateCheck()
 	a.clearSettingsConfirmationAndAboutState()
 	sheet := a.settingsSubSheet
 	if sheet != "" {

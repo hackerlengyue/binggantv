@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/url"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -447,4 +448,433 @@ func stripDeepLinkControls(s string) string {
 		}
 	}
 	return b.String()
+}
+
+// Share-link export errors. They are deliberately constant and mention no
+// URL or credential: a notice/toast shows the whole message and may read it
+// aloud.
+var (
+	// ErrDeepLinkUnsupportedConfig identifies an add-config type that has no
+	// public aptv:// form (local, merge, like, all).
+	ErrDeepLinkUnsupportedConfig = errors.New("该配置类型不支持生成分享链接")
+	// ErrDeepLinkUnsupportedChannel identifies an internal-only channel
+	// (Stalker command or fused A/V) that another app cannot open.
+	ErrDeepLinkUnsupportedChannel = errors.New("该频道不支持生成分享链接")
+	// ErrDeepLinkLocalMedia identifies a local file or path that must not be
+	// sent to another device.
+	ErrDeepLinkLocalMedia = errors.New("该频道是本地文件，无法生成分享链接")
+	// ErrDeepLinkNoChannelURL identifies a channel without a playable URL.
+	ErrDeepLinkNoChannelURL = errors.New("该频道没有可分享的播放地址")
+	// ErrDeepLinkShareInvalid identifies a value that would corrupt the link
+	// (control characters, invalid headers, or a link the parser refuses).
+	ErrDeepLinkShareInvalid = errors.New("分享链接包含无效内容")
+)
+
+// sharedStreamSchemes mirrors the parser's supported live-stream schemes.
+var sharedStreamSchemes = []string{
+	"http", "https", "rtp", "rtsp", "rtsps", "rtmp", "rtmps", "udp", "mms", "mmsh", "mmst", "srt",
+}
+
+// FormatConfigDeepLink serializes a config into an aptv:// share link.
+// ConfigTypeLocal, ConfigTypeMerge, ConfigTypeLike and ConfigTypeAll have no
+// public form and are rejected.
+//
+// includeSecrets must stay false by default: username/password/MAC values,
+// URL and proxy userinfo, and credential headers are removed before the link
+// is emitted. Every returned link has already passed ParseDeepLink.
+func FormatConfigDeepLink(cfg *Config, includeSecrets bool) (string, error) {
+	return FormatConfigDeepLinkWithProxy(cfg, "", includeSecrets)
+}
+
+// FormatConfigDeepLinkWithProxy is FormatConfigDeepLink with an explicit proxy
+// URL (resolved by the caller from a named proxy). The proxy userinfo follows
+// the same includeSecrets rule as every other credential.
+func FormatConfigDeepLinkWithProxy(cfg *Config, proxyURL string, includeSecrets bool) (string, error) {
+	if cfg == nil {
+		return "", ErrDeepLinkUnsupportedConfig
+	}
+	title := strings.TrimSpace(cfg.Title)
+	if title == "" {
+		title = DefaultUntitledChannel
+	}
+	if hasDeepLinkControls(title) {
+		return "", ErrDeepLinkShareInvalid
+	}
+	q := url.Values{}
+	q.Set("title", title)
+	action := ""
+	switch cfg.Type {
+	case ConfigTypeRemote:
+		action = "add"
+		u, err := shareEndpointURL(cfg.RemoteURL, false, includeSecrets)
+		if err != nil {
+			return "", err
+		}
+		q.Set("url", u)
+		if epg := firstShareEPG(cfg, includeSecrets); epg != "" {
+			q.Set("epg", epg)
+		}
+		ua, referer, headers, err := shareConfigHeaders(cfg.Headers, includeSecrets)
+		if err != nil {
+			return "", err
+		}
+		setShareHeaderFields(q, ua, referer, headers)
+		if cfg.AutoRefresh {
+			q.Set("auto_refresh", "1")
+		}
+		if cfg.RefreshInterval > 0 {
+			q.Set("refresh_interval", strconv.Itoa(cfg.RefreshInterval))
+		}
+		if cfg.NoPreview {
+			q.Set("disable_preview", "1")
+		}
+		if cfg.HideDelay {
+			q.Set("disable_delay", "1")
+		}
+	case ConfigTypeXtream:
+		action = "xtream"
+		u, err := shareEndpointURL(cfg.RemoteURL, false, includeSecrets)
+		if err != nil {
+			return "", err
+		}
+		q.Set("url", u)
+		if includeSecrets {
+			if v := strings.TrimSpace(cfg.Username); v != "" {
+				if hasDeepLinkControls(v) {
+					return "", ErrDeepLinkShareInvalid
+				}
+				q.Set("username", v)
+			}
+			if v := strings.TrimSpace(cfg.Password); v != "" {
+				if hasDeepLinkControls(v) {
+					return "", ErrDeepLinkShareInvalid
+				}
+				q.Set("password", v)
+			}
+		}
+	case ConfigTypeStalker:
+		action = "stalker"
+		u, err := shareEndpointURL(cfg.RemoteURL, false, includeSecrets)
+		if err != nil {
+			return "", err
+		}
+		q.Set("url", u)
+		// Stalker stores its MAC in Password (see Config.Password).
+		if includeSecrets {
+			if mac := strings.TrimSpace(cfg.Password); mac != "" {
+				if hasDeepLinkControls(mac) {
+					return "", ErrDeepLinkShareInvalid
+				}
+				q.Set("mac", mac)
+			}
+		}
+	case ConfigTypeBlank:
+		action = "blank"
+	default:
+		return "", ErrDeepLinkUnsupportedConfig
+	}
+	// The parser accepts a proxy prefill on every add shape, so a named-proxy
+	// selection travels with Xtream, Stalker and blank links too.
+	if proxy := shareProxyURL(proxyURL, includeSecrets); proxy != "" {
+		q.Set("proxy", proxy)
+	}
+	return finalizeShareDeepLink("aptv://"+action+"?"+q.Encode(), cfg.Type)
+}
+
+// FormatChannelPlayDeepLink serializes one channel into an aptv://play link.
+// Local files, internal-only Stalker commands, fused A/V channels, and
+// channels without a supported network URL are rejected.
+func FormatChannelPlayDeepLink(ch Channel, includeSecrets bool) (string, error) {
+	if len(ch) == 0 {
+		return "", ErrDeepLinkUnsupportedChannel
+	}
+	if strings.TrimSpace(ch[KeyStalkerCmd]) != "" ||
+		strings.TrimSpace(ch[KeyStalkerPortal]) != "" ||
+		strings.TrimSpace(ch[KeyStalkerEndpt]) != "" ||
+		shareTruthy(ch[KeyIsFusion]) {
+		return "", ErrDeepLinkUnsupportedChannel
+	}
+	title := ch.Name()
+	if hasDeepLinkControls(title) {
+		return "", ErrDeepLinkShareInvalid
+	}
+	u, err := shareEndpointURL(ch.URL(), true, includeSecrets)
+	if err != nil {
+		return "", err
+	}
+	q := url.Values{}
+	q.Set("url", u)
+	q.Set("title", title)
+	ua := strings.TrimSpace(ch[KeyHTTPUserAgent])
+	referer := strings.TrimSpace(ch[KeyHTTPReferrer])
+	if hasDeepLinkControls(ua) || hasDeepLinkControls(referer) {
+		return "", ErrDeepLinkShareInvalid
+	}
+	headers, err := shareHeaderBlock(ch[KeyHTTPHeader], includeSecrets)
+	if err != nil {
+		return "", err
+	}
+	setShareHeaderFields(q, ua, referer, headers)
+	proxy := strings.TrimSpace(ch[KeyHTTPProxy])
+	if proxy == "" {
+		proxy = strings.TrimSpace(ch[KeySOCKS5Proxy])
+	}
+	if v := shareProxyURL(proxy, includeSecrets); v != "" {
+		q.Set("proxy", v)
+	}
+	return finalizeShareDeepLink("aptv://play?"+q.Encode(), "")
+}
+
+// shareEndpointURL validates and normalizes a URL that will travel inside a
+// share link. When allowStream is true any supported live-stream scheme is
+// accepted; otherwise the URL must be http(s). Userinfo is removed unless
+// includeSecrets is true.
+func shareEndpointURL(raw string, allowStream, includeSecrets bool) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", ErrDeepLinkNoChannelURL
+	}
+	if hasDeepLinkControls(raw) {
+		return "", ErrDeepLinkShareInvalid
+	}
+	lower := strings.ToLower(raw)
+	if strings.HasPrefix(lower, "file:") || strings.HasPrefix(raw, "/") ||
+		(len(raw) >= 2 && raw[1] == ':' && !strings.Contains(raw, "://")) {
+		return "", ErrDeepLinkLocalMedia
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
+		if !allowStream {
+			return "", ErrDeepLinkShareInvalid
+		}
+		return "", ErrDeepLinkLocalMedia
+	}
+	scheme := strings.ToLower(u.Scheme)
+	allowed := false
+	if allowStream {
+		allowed = slices.Contains(sharedStreamSchemes, scheme)
+	} else {
+		allowed = scheme == "http" || scheme == "https"
+	}
+	if !allowed {
+		return "", ErrDeepLinkLocalMedia
+	}
+	if !includeSecrets {
+		u.User = nil
+	}
+	return u.String(), nil
+}
+
+func shareProxyURL(raw string, includeSecrets bool) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || hasDeepLinkControls(raw) {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
+		return ""
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return ""
+	}
+	if !includeSecrets {
+		u.User = nil
+	}
+	return u.String()
+}
+
+// shareConfigHeaders extracts User-Agent and Referer (which travel as their
+// own parameters) from a config header map and filters the rest.
+func shareConfigHeaders(headers map[string]string, includeSecrets bool) (ua, referer, block string, err error) {
+	if len(headers) == 0 {
+		return "", "", "", nil
+	}
+	keys := make([]string, 0, len(headers))
+	for k := range headers {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	rest := make(map[string]string, len(headers))
+	for _, k := range keys {
+		v := headers[k]
+		switch {
+		case strings.EqualFold(k, "User-Agent"):
+			ua = strings.TrimSpace(v)
+		case strings.EqualFold(k, "Referer"):
+			referer = strings.TrimSpace(v)
+		default:
+			rest[k] = v
+		}
+	}
+	if hasDeepLinkControls(ua) || hasDeepLinkControls(referer) {
+		return "", "", "", ErrDeepLinkShareInvalid
+	}
+	block, err = formatShareHeaderMap(rest, includeSecrets)
+	if err != nil {
+		return "", "", "", err
+	}
+	return ua, referer, block, nil
+}
+
+// shareHeaderBlock parses the channel's raw "Key: Value" header block and
+// applies the same credential filtering as config headers.
+func shareHeaderBlock(raw string, includeSecrets bool) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	if hasDeepLinkControls(raw) {
+		// Newlines are the separator here; every other control byte is invalid.
+		raw = strings.ReplaceAll(raw, "\r\n", "\n")
+		if hasDeepLinkControlsExceptNewline(raw) {
+			return "", ErrDeepLinkShareInvalid
+		}
+	}
+	parsed := make(map[string]string)
+	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
+		line = strings.Trim(line, " \t")
+		if line == "" {
+			continue
+		}
+		name, value, ok := strings.Cut(line, ":")
+		name = strings.TrimSpace(name)
+		value = strings.TrimSpace(value)
+		if !ok || !httpguts.ValidHeaderFieldName(name) || !httpguts.ValidHeaderFieldValue(value) {
+			return "", ErrDeepLinkShareInvalid
+		}
+		parsed[name] = value
+	}
+	return formatShareHeaderMap(parsed, includeSecrets)
+}
+
+func formatShareHeaderMap(headers map[string]string, includeSecrets bool) (string, error) {
+	if len(headers) == 0 {
+		return "", nil
+	}
+	keys := make([]string, 0, len(headers))
+	for k := range headers {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var b strings.Builder
+	count := 0
+	for _, k := range keys {
+		v := headers[k]
+		if !httpguts.ValidHeaderFieldName(k) || !httpguts.ValidHeaderFieldValue(v) || hasDeepLinkControls(v) {
+			return "", ErrDeepLinkShareInvalid
+		}
+		if !includeSecrets && isSensitiveShareHeader(k) {
+			continue
+		}
+		if count >= maxDeepLinkHeaders {
+			break
+		}
+		separator := 0
+		if count > 0 {
+			separator = 1
+		}
+		if b.Len()+separator+len(k)+2+len(v) > maxDeepLinkHeaderBytes {
+			break
+		}
+		if count > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(k)
+		b.WriteString(": ")
+		b.WriteString(v)
+		count++
+	}
+	return b.String(), nil
+}
+
+// isSensitiveShareHeader mirrors the credentials the default (includeSecrets
+// = false) export must never carry.
+func isSensitiveShareHeader(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	switch lower {
+	case "authorization", "cookie", "proxy-authorization", "x-api-key":
+		return true
+	}
+	return strings.Contains(lower, "token") || strings.Contains(lower, "secret")
+}
+
+func setShareHeaderFields(q url.Values, ua, referer, headers string) {
+	if ua != "" {
+		q.Set("ua", ua)
+	}
+	if referer != "" {
+		q.Set("referer", referer)
+	}
+	if headers != "" {
+		q.Set("headers", headers)
+	}
+}
+
+func firstShareEPG(cfg *Config, includeSecrets bool) string {
+	candidates := make([]string, 0, 1+len(cfg.URLTvgs))
+	if strings.TrimSpace(cfg.EPGURL) != "" {
+		candidates = append(candidates, cfg.EPGURL)
+	}
+	candidates = append(candidates, cfg.URLTvgs...)
+	for _, raw := range candidates {
+		u, err := shareEndpointURL(raw, false, includeSecrets)
+		if err != nil {
+			continue
+		}
+		if v := shareProxyURL(u, includeSecrets); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func shareTruthy(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
+func hasDeepLinkControls(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func hasDeepLinkControlsExceptNewline(s string) bool {
+	for _, r := range s {
+		if r == '\n' {
+			continue
+		}
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+// finalizeShareDeepLink rejects control bytes and self-validates the link
+// through the same parser every other app uses. A config link must resolve to
+// the intended config type; play links must resolve to the play action.
+func finalizeShareDeepLink(out string, want ConfigType) (string, error) {
+	if hasDeepLinkControls(out) {
+		return "", ErrDeepLinkShareInvalid
+	}
+	dl, err := ParseDeepLink(out)
+	if err != nil {
+		return "", ErrDeepLinkShareInvalid
+	}
+	if want != "" && dl.Type != want {
+		return "", ErrDeepLinkShareInvalid
+	}
+	if want == "" && dl.Action != "play" {
+		return "", ErrDeepLinkShareInvalid
+	}
+	return out, nil
 }

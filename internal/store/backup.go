@@ -232,10 +232,32 @@ func recoverBackupPanic(op string, err *error) {
 	}
 }
 
+// BackupScope selects which top-level backup sections an export writes or a
+// restore applies. The zero value selects nothing; use AllBackupScope for the
+// complete v2 backup that ExportBackup and ImportBackup always produce.
+type BackupScope struct {
+	Configs   bool
+	Favorites bool
+	Bookmarks bool
+	Settings  bool
+}
+
+// AllBackupScope selects every user-selectable backup section.
+func AllBackupScope() BackupScope {
+	return BackupScope{Configs: true, Favorites: true, Bookmarks: true, Settings: true}
+}
+
 // ExportBackup reads all configs, favorites, user_proxies, kv_settings, fusion_calibration,
 // recently_play, and playback_progress rows inside a single read snapshot transaction and
 // returns an indented JSON backup payload.
 func (s *Store) ExportBackup() (data []byte, err error) {
+	return s.ExportBackupWithScope(AllBackupScope())
+}
+
+// ExportBackupWithScope is ExportBackup restricted to scope. Unselected sections
+// are still emitted in the v2 envelope (as [] or {}) so older readers keep
+// accepting the file; only the selected sections carry records.
+func (s *Store) ExportBackupWithScope(scope BackupScope) (data []byte, err error) {
 	defer recoverBackupPanic("export", &err)
 	if s == nil || s.db == nil {
 		return nil, errors.New("store is closed")
@@ -246,28 +268,34 @@ func (s *Store) ExportBackup() (data []byte, err error) {
 	}
 	defer tx.Rollback()
 
-	favorites, err := listFavoritesQuery(tx)
-	if err != nil {
-		return nil, fmt.Errorf("export favorites: %w", err)
+	favorites := []model.Favorite{}
+	if scope.Favorites {
+		favorites, err = listFavoritesQuery(tx)
+		if err != nil {
+			return nil, fmt.Errorf("export favorites: %w", err)
+		}
 	}
 	proxies, err := listUserProxiesQuery(tx)
 	if err != nil {
 		return nil, fmt.Errorf("export user proxies: %w", err)
 	}
-	settings, err := listSettingsQuery(tx)
-	if err != nil {
-		return nil, fmt.Errorf("export settings: %w", err)
-	}
-	for key := range settings {
-		if !isBackupSettingKey(key) {
-			delete(settings, key)
+	settings := map[string]string{}
+	if scope.Settings {
+		settings, err = listSettingsQuery(tx)
+		if err != nil {
+			return nil, fmt.Errorf("export settings: %w", err)
 		}
-	}
-	if err := normalizeBackupProxyAddr(settings, proxies); err != nil {
-		return nil, err
-	}
-	if err := normalizeBackupEPGURLs(settings); err != nil {
-		return nil, err
+		for key := range settings {
+			if !isBackupSettingKey(key) {
+				delete(settings, key)
+			}
+		}
+		if err := normalizeBackupProxyAddr(settings, proxies); err != nil {
+			return nil, err
+		}
+		if err := normalizeBackupEPGURLs(settings); err != nil {
+			return nil, err
+		}
 	}
 	calibrations, err := listFusionCalibrationsQuery(tx)
 	if err != nil {
@@ -282,9 +310,12 @@ func (s *Store) ExportBackup() (data []byte, err error) {
 	if err != nil {
 		return nil, fmt.Errorf("export playback progress: %w", err)
 	}
-	bookmarks, err := listBrowserBookmarksQuery(tx)
-	if err != nil {
-		return nil, fmt.Errorf("export browser bookmarks: %w", err)
+	bookmarks := []model.BrowserBookmark{}
+	if scope.Bookmarks {
+		bookmarks, err = listBrowserBookmarksQuery(tx)
+		if err != nil {
+			return nil, fmt.Errorf("export browser bookmarks: %w", err)
+		}
 	}
 	// Retained legacy ownership is bookkeeping, not a setting, but a restore into a fresh store
 	// needs it to recognize the legacy rows a pre-v2 merge kept in place.
@@ -313,11 +344,16 @@ func (s *Store) ExportBackup() (data []byte, err error) {
 	// The config section is emitted directly from the snapshot, one row at a time.
 	var buf bytes.Buffer
 	var rawSize int64
-	if err := tx.QueryRow(`SELECT coalesce(sum(octet_length(channels_json)),0) FROM configs`).Scan(&rawSize); err != nil {
-		return nil, err
+	if scope.Configs {
+		if err := tx.QueryRow(`SELECT coalesce(sum(octet_length(channels_json)),0) FROM configs`).Scan(&rawSize); err != nil {
+			return nil, err
+		}
 	}
 	buf.Grow(int(min(rawSize, 8<<20)))
 	configs := jsonv2.MarshalToFunc(func(enc *jsontext.Encoder, _ []*model.Config) error {
+		if !scope.Configs {
+			return writeEmptyBackupArray(enc)
+		}
 		return writeBackupConfigs(tx, enc, budget)
 	})
 	dst := &backupSizeWriter{dst: &buf}
@@ -493,6 +529,14 @@ func (b *backupChannelBudget) prepareExportChannel(ch model.Channel, ctx exportC
 // ImportBackup strictly validates raw JSON and applies the backup atomically inside a single SQLite
 // transaction according to mode (BackupRestoreMerge or BackupRestoreReplace).
 func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary BackupRestoreSummary, err error) {
+	return s.ImportBackupWithScope(raw, mode, AllBackupScope())
+}
+
+// ImportBackupWithScope is ImportBackup restricted to scope. Sections outside
+// scope keep the destination's existing rows: Replace only clears selected
+// tables, and an unselected Settings section leaves kv_settings, its revision
+// and all internal bookkeeping keys untouched.
+func (s *Store) ImportBackupWithScope(raw []byte, mode BackupRestoreMode, scope BackupScope) (summary BackupRestoreSummary, err error) {
 	defer recoverBackupPanic("import", &err)
 	if s == nil || s.db == nil {
 		return BackupRestoreSummary{}, errors.New("store is closed")
@@ -567,16 +611,22 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 	}
 
 	if mode == BackupRestoreReplace {
-		for _, table := range []string{
-			"configs",
-			"favorites",
-			"user_proxies",
-			"kv_settings",
-			"fusion_calibration",
-			"recently_play",
-			"playback_progress",
-			"browser_bookmarks",
-		} {
+		tables := make([]string, 0, 8)
+		if scope.Configs {
+			tables = append(tables, "configs")
+		}
+		if scope.Favorites {
+			tables = append(tables, "favorites")
+		}
+		tables = append(tables, "user_proxies")
+		if scope.Settings {
+			tables = append(tables, "kv_settings")
+		}
+		tables = append(tables, "fusion_calibration", "recently_play", "playback_progress")
+		if scope.Bookmarks {
+			tables = append(tables, "browser_bookmarks")
+		}
+		for _, table := range tables {
 			if _, err := tx.Exec(`DELETE FROM ` + table); err != nil {
 				return BackupRestoreSummary{}, fmt.Errorf("clear %s: %w", table, err)
 			}
@@ -625,62 +675,66 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 		hasExistingSelected = existingSelectedID != ""
 	}
 
-	for _, p := range prep.configs {
-		updateSelected := mode == BackupRestoreReplace || !hasExistingSelected
-		if mode == BackupRestoreMerge && hasExistingSelected {
-			p.Config.Selected = false
+	if scope.Configs {
+		for _, p := range prep.configs {
+			updateSelected := mode == BackupRestoreReplace || !hasExistingSelected
+			if mode == BackupRestoreMerge && hasExistingSelected {
+				p.Config.Selected = false
+			}
+			baseRev := max(existingRevByID[p.Config.ID], revSeq, 0)
+			if baseRev == math.MaxInt64 {
+				return BackupRestoreSummary{}, errors.New("config revision exhausted")
+			}
+			nextRev := baseRev + 1
+			if err := execRestoreConfig(tx, p, updateSelected, nextRev); err != nil {
+				return BackupRestoreSummary{}, fmt.Errorf("import config: %w", err)
+			}
+			revSeq = p.Config.Rev
 		}
-		baseRev := max(existingRevByID[p.Config.ID], revSeq, 0)
-		if baseRev == math.MaxInt64 {
-			return BackupRestoreSummary{}, errors.New("config revision exhausted")
+		if _, err := reconcileSelectionTx(tx, false); err != nil {
+			return BackupRestoreSummary{}, fmt.Errorf("reconcile config selection: %w", err)
 		}
-		nextRev := baseRev + 1
-		if err := execRestoreConfig(tx, p, updateSelected, nextRev); err != nil {
-			return BackupRestoreSummary{}, fmt.Errorf("import config: %w", err)
-		}
-		revSeq = p.Config.Rev
-	}
-	if _, err := reconcileSelectionTx(tx, false); err != nil {
-		return BackupRestoreSummary{}, fmt.Errorf("reconcile config selection: %w", err)
 	}
 
 	legacyFavorites := false
-	// Reserve every incoming favorite address before any relocation: moving an existing legacy
-	// occupant onto a key a later row of this same merge writes would destroy one record. The
-	// snapshot each address will receive is kept too, so a displaced occupant that is identical
-	// to that snapshot is recognized as the same favorite rather than rehomed twice.
-	reservedFavoriteKeys := make(map[string]struct{}, len(prep.favorites))
-	incomingFavoritesAt := make(map[string]reservedFavoriteSnapshot, len(prep.favorites))
-	for _, fav := range prep.favorites {
-		reservedFavoriteKeys[fav.key] = struct{}{}
-		incomingFavoritesAt[fav.key] = fav.reservedSnapshot()
-	}
-	for _, fav := range prep.favorites {
-		legacyFavorites = legacyFavorites || fav.key != fav.canonicalKey
-		if mode == BackupRestoreMerge {
-			// A target store upgraded from an older build can still hold a legacy favorite
-			// (stored under a key its snapshot no longer recomputes to) in the slot this
-			// incoming favorite wants. Relocate that distinct record first so the upsert
-			// below cannot silently destroy it.
-			delete(reservedFavoriteKeys, fav.key)
-			delete(incomingFavoritesAt, fav.key)
-			relocated, err := preserveFavoriteLegacyOccupantTx(tx, &fav, reservedFavoriteKeys, incomingFavoritesAt)
+	if scope.Favorites {
+		// Reserve every incoming favorite address before any relocation: moving an existing legacy
+		// occupant onto a key a later row of this same merge writes would destroy one record. The
+		// snapshot each address will receive is kept too, so a displaced occupant that is identical
+		// to that snapshot is recognized as the same favorite rather than rehomed twice.
+		reservedFavoriteKeys := make(map[string]struct{}, len(prep.favorites))
+		incomingFavoritesAt := make(map[string]reservedFavoriteSnapshot, len(prep.favorites))
+		for _, fav := range prep.favorites {
 			reservedFavoriteKeys[fav.key] = struct{}{}
 			incomingFavoritesAt[fav.key] = fav.reservedSnapshot()
-			if err != nil {
+		}
+		for _, fav := range prep.favorites {
+			legacyFavorites = legacyFavorites || fav.key != fav.canonicalKey
+			if mode == BackupRestoreMerge {
+				// A target store upgraded from an older build can still hold a legacy favorite
+				// (stored under a key its snapshot no longer recomputes to) in the slot this
+				// incoming favorite wants. Relocate that distinct record first so the upsert
+				// below cannot silently destroy it.
+				delete(reservedFavoriteKeys, fav.key)
+				delete(incomingFavoritesAt, fav.key)
+				relocated, err := preserveFavoriteLegacyOccupantTx(tx, &fav, reservedFavoriteKeys, incomingFavoritesAt)
+				reservedFavoriteKeys[fav.key] = struct{}{}
+				incomingFavoritesAt[fav.key] = fav.reservedSnapshot()
+				if err != nil {
+					return BackupRestoreSummary{}, fmt.Errorf("import favorite: %w", err)
+				}
+				legacyFavorites = legacyFavorites || relocated
+			}
+			if _, err := tx.Exec(
+				`INSERT INTO favorites (key, channel_json, seq, created_at) VALUES (?, ?, ?, ?)
+				 ON CONFLICT(key) DO UPDATE SET
+					channel_json=excluded.channel_json,
+					seq=excluded.seq,
+					created_at=excluded.created_at`,
+				fav.key, fav.chJSON, fav.seq, fav.createdAt,
+			); err != nil {
 				return BackupRestoreSummary{}, fmt.Errorf("import favorite: %w", err)
 			}
-			legacyFavorites = legacyFavorites || relocated
-		}
-		if _, err := tx.Exec(
-			`INSERT INTO favorites (key, channel_json, seq, created_at) VALUES (?, ?, ?, ?)
-			 ON CONFLICT(key) DO UPDATE SET
-				channel_json=excluded.channel_json,
-				seq=excluded.seq,
-				created_at=excluded.created_at`,
-			fav.key, fav.chJSON, fav.seq, fav.createdAt,
-		); err != nil {
-			return BackupRestoreSummary{}, fmt.Errorf("import favorite: %w", err)
 		}
 	}
 
@@ -701,25 +755,28 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 			}
 		}
 	}
-	for _, k := range prep.settingKeys {
-		if _, err := tx.Exec(
-			`INSERT INTO kv_settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
-			k, prep.settings[k],
-		); err != nil {
-			return BackupRestoreSummary{}, fmt.Errorf("import setting %s: %w", k, err)
+	var nextUIVer uint64
+	if scope.Settings {
+		for _, k := range prep.settingKeys {
+			if _, err := tx.Exec(
+				`INSERT INTO kv_settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
+				k, prep.settings[k],
+			); err != nil {
+				return BackupRestoreSummary{}, fmt.Errorf("import setting %s: %w", k, err)
+			}
 		}
-	}
-	// The restored ui_state_v1 may name a proxy the restored catalogue does not contain (the
-	// backup was exported from another machine, or a merge target never had that proxy). The
-	// runtime resolves selectProxyID against user_proxies and then falls back to the cached
-	// customProxyAddr, so leaving the triple behind would route through a proxy that is not
-	// part of this store. Clear all three members in the same transaction.
-	if err := clearDanglingRestoredProxySelectionTx(tx, validProxyIDs); err != nil {
-		return BackupRestoreSummary{}, fmt.Errorf("scrub restored proxy selection: %w", err)
-	}
-	nextUIVer := uiRev + 1
-	if err := writeUIStateRevision(tx, nextUIVer); err != nil {
-		return BackupRestoreSummary{}, err
+		// The restored ui_state_v1 may name a proxy the restored catalogue does not contain (the
+		// backup was exported from another machine, or a merge target never had that proxy). The
+		// runtime resolves selectProxyID against user_proxies and then falls back to the cached
+		// customProxyAddr, so leaving the triple behind would route through a proxy that is not
+		// part of this store. Clear all three members in the same transaction.
+		if err := clearDanglingRestoredProxySelectionTx(tx, validProxyIDs); err != nil {
+			return BackupRestoreSummary{}, fmt.Errorf("scrub restored proxy selection: %w", err)
+		}
+		nextUIVer = uiRev + 1
+		if err := writeUIStateRevision(tx, nextUIVer); err != nil {
+			return BackupRestoreSummary{}, err
+		}
 	}
 
 	for _, cal := range prep.calibrations {
@@ -759,8 +816,11 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 		}
 	}
 	// Preserve internal bookkeeping keys even after Replace clears kv_settings.
-	if err := bumpConfigRevSeqTx(tx, revSeq); err != nil {
-		return BackupRestoreSummary{}, err
+	// With Settings outside scope the whole kv_settings table is untouched.
+	if scope.Settings {
+		if err := bumpConfigRevSeqTx(tx, revSeq); err != nil {
+			return BackupRestoreSummary{}, err
+		}
 	}
 
 	// A pre-v2 backup may carry checkpoints written under the old header identity. Its own
@@ -892,7 +952,7 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 				wonProgress[row.prog.ID] = struct{}{}
 			}
 		}
-		if len(blockedLegacyOwners) > 0 || len(plan.retainLegacyOwners) > 0 {
+		if scope.Settings && (len(blockedLegacyOwners) > 0 || len(plan.retainLegacyOwners) > 0) {
 			nextOwners := make(map[string]string, len(blockedLegacyOwners)+len(plan.retainLegacyOwners))
 			for id, owner := range blockedLegacyOwners {
 				nextOwners[id] = owner
@@ -988,7 +1048,7 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 				ownersChanged = true
 			}
 		}
-		if ownersChanged {
+		if scope.Settings && ownersChanged {
 			if err := saveBlockedLegacyProgressOwnersTx(tx, blockedLegacyOwners); err != nil {
 				return BackupRestoreSummary{}, err
 			}
@@ -1005,8 +1065,9 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 			// nominate owners.
 			extraSnapshots: prep.historySnapshots,
 			// A restored local checkpoint may block a legacy move. Keep the known ownership so
-			// a later retry of this backup relocates the surviving row instead of duplicating it.
-			recordBlockedOwners: true,
+			// a later retry of this backup relocates the surviving row instead of duplicating it;
+			// that bookkeeping lives in kv_settings and is skipped when Settings is out of scope.
+			recordBlockedOwners: scope.Settings,
 		}
 		if err := migratePlaybackProgressHeaderKeysFor(tx, opts); err != nil {
 			return BackupRestoreSummary{}, fmt.Errorf("migrate restored playback progress: %w", err)
@@ -1017,75 +1078,94 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 	// Replace migration derived from the restored rows) stay on conflict, and incoming records
 	// are accepted only for checkpoints that won their slot. Both sides are pruned to rows that
 	// really are network checkpoints in the restored table.
-	if err := applyRestoredBlockedLegacyProgressOwnersTx(tx, prep.blockedLegacyProgressOwners, wonProgress); err != nil {
-		return BackupRestoreSummary{}, err
-	}
-	// Record completion independently of the favorite schema version below: a restore that
-	// leaves legacy favorite keys must not make the next Open re-key these checkpoints again.
-	if err := recordCheckpointIdentityMigrationTx(tx); err != nil {
-		return BackupRestoreSummary{}, err
-	}
-	if !legacyFavorites {
-		if err := recordHeaderKeyMigrationTx(tx); err != nil {
+	if scope.Settings {
+		if err := applyRestoredBlockedLegacyProgressOwnersTx(tx, prep.blockedLegacyProgressOwners, wonProgress); err != nil {
 			return BackupRestoreSummary{}, err
 		}
 	}
-
-	for _, b := range prep.bookmarks {
-		var iconUnix int64
-		if !b.IconModifiedAt.IsZero() {
-			iconUnix = b.IconModifiedAt.Unix()
+	// Record completion independently of the favorite schema version below: a restore that
+	// leaves legacy favorite keys must not make the next Open re-key these checkpoints again.
+	if scope.Settings {
+		if err := recordCheckpointIdentityMigrationTx(tx); err != nil {
+			return BackupRestoreSummary{}, err
 		}
-		if _, err := tx.Exec(
-			`INSERT INTO browser_bookmarks (record_id, title, url, icon_url, position, is_removed, modified_at, icon_modified_at)
-			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-			 ON CONFLICT(record_id) DO UPDATE SET
-				title=excluded.title,
-				url=excluded.url,
-				icon_url=excluded.icon_url,
-				position=excluded.position,
-				is_removed=excluded.is_removed,
-				modified_at=excluded.modified_at,
-				icon_modified_at=excluded.icon_modified_at
-			 WHERE (excluded.modified_at, excluded.is_removed) >= (browser_bookmarks.modified_at, browser_bookmarks.is_removed)`,
-			b.RecordID, b.Title, b.URL, b.IconURL, b.Position, boolToInt(b.IsRemoved), b.ModifiedAt.Unix(), iconUnix,
-		); err != nil {
-			return BackupRestoreSummary{}, fmt.Errorf("import browser bookmark: %w", err)
+		if !legacyFavorites {
+			if err := recordHeaderKeyMigrationTx(tx); err != nil {
+				return BackupRestoreSummary{}, err
+			}
 		}
 	}
-	// A backup may carry the same page twice under different record IDs, or be merged into a
-	// store that already holds it, and several backups together can exceed the active cap.
-	// Re-apply the invariants UpsertBrowserBookmark enforces on every normal write inside the
-	// same transaction, so a restored store never exposes duplicate tiles or >100 bookmarks.
-	if err := reconcileBrowserBookmarksTx(tx); err != nil {
-		return BackupRestoreSummary{}, err
+
+	if scope.Bookmarks {
+		for _, b := range prep.bookmarks {
+			var iconUnix int64
+			if !b.IconModifiedAt.IsZero() {
+				iconUnix = b.IconModifiedAt.Unix()
+			}
+			if _, err := tx.Exec(
+				`INSERT INTO browser_bookmarks (record_id, title, url, icon_url, position, is_removed, modified_at, icon_modified_at)
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+				 ON CONFLICT(record_id) DO UPDATE SET
+					title=excluded.title,
+					url=excluded.url,
+					icon_url=excluded.icon_url,
+					position=excluded.position,
+					is_removed=excluded.is_removed,
+					modified_at=excluded.modified_at,
+					icon_modified_at=excluded.icon_modified_at
+				 WHERE (excluded.modified_at, excluded.is_removed) >= (browser_bookmarks.modified_at, browser_bookmarks.is_removed)`,
+				b.RecordID, b.Title, b.URL, b.IconURL, b.Position, boolToInt(b.IsRemoved), b.ModifiedAt.Unix(), iconUnix,
+			); err != nil {
+				return BackupRestoreSummary{}, fmt.Errorf("import browser bookmark: %w", err)
+			}
+		}
+		// A backup may carry the same page twice under different record IDs, or be merged into a
+		// store that already holds it, and several backups together can exceed the active cap.
+		// Re-apply the invariants UpsertBrowserBookmark enforces on every normal write inside the
+		// same transaction, so a restored store never exposes duplicate tiles or >100 bookmarks.
+		if err := reconcileBrowserBookmarksTx(tx); err != nil {
+			return BackupRestoreSummary{}, err
+		}
 	}
 
 	if err := tx.Commit(); err != nil {
 		return BackupRestoreSummary{}, fmt.Errorf("commit backup import: %w", err)
 	}
-	s.recordSettingsVersion(nextUIVer)
+	if scope.Settings {
+		s.recordSettingsVersion(nextUIVer)
+	}
 	// writeConfigRow persists every archived config as selected=0 and must not mutate the
 	// prepared snapshot before the transaction commits. Mirror that committed invariant onto
 	// the prepared configs now that the restore is durable.
-	for _, p := range prep.configs {
-		if p.Config.Archive {
-			p.Config.Selected = false
+	if scope.Configs {
+		for _, p := range prep.configs {
+			if p.Config.Archive {
+				p.Config.Selected = false
+			}
 		}
 	}
 	// A restore writes proxies, configs and the settings blob straight into the WAL, so the
 	// sidecars must be re-restricted immediately rather than at the next Open.
 	s.tightenSidecarPermissions()
 
-	return BackupRestoreSummary{
-		Configs:          len(prep.configs),
-		Favorites:        len(prep.favorites),
+	summary = BackupRestoreSummary{
 		UserProxies:      len(prep.proxies),
-		Settings:         len(prep.settingKeys),
 		RecentlyPlayed:   len(prep.recentlyPlayed),
 		PlaybackProgress: len(prep.playbackProgress),
-		BrowserBookmarks: len(prep.bookmarks),
-	}, nil
+	}
+	if scope.Configs {
+		summary.Configs = len(prep.configs)
+	}
+	if scope.Favorites {
+		summary.Favorites = len(prep.favorites)
+	}
+	if scope.Settings {
+		summary.Settings = len(prep.settingKeys)
+	}
+	if scope.Bookmarks {
+		summary.BrowserBookmarks = len(prep.bookmarks)
+	}
+	return summary, nil
 }
 
 // incomingProgressResolution carries the pre-v2 backup's unambiguous legacy->current moves
@@ -4650,6 +4730,13 @@ func readBackupRoute(dec *jsontext.Decoder) (model.Channel, error) {
 		return nil, errors.New("备份备用线路格式无效")
 	}
 	return route, nil
+}
+
+func writeEmptyBackupArray(enc *jsontext.Encoder) error {
+	if err := enc.WriteToken(jsontext.BeginArray); err != nil {
+		return err
+	}
+	return enc.WriteToken(jsontext.EndArray)
 }
 
 func writeBackupConfigs(q sqlQueryer, enc *jsontext.Encoder, budget *backupChannelBudget) error {

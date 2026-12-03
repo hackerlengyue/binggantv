@@ -47,6 +47,7 @@ import (
 	"binggantv/internal/source"
 	"binggantv/internal/store"
 	"binggantv/internal/subtitle"
+	"binggantv/internal/updater"
 )
 
 const (
@@ -1267,13 +1268,34 @@ type app struct {
 
 	backupBusy               bool
 	backupReplaceConfirmOpen bool
-	proxyTestGen             map[string]uint64
-	proxyTesting             map[string]bool
-	subTestGen               uint64
-	asrDeleteConfirmOpen     bool
-	asrDeleteConfirmSpec     subtitle.ASRModelSpec
-	asrDeleteConfirmName     string
-	autoRefreshLastErrAt     map[string]time.Time
+	// Selective backup/restore scope. backupScopeSel zero value is treated as
+	// "all sections" until the user opens the scope sheet.
+	backupScopeOpen   bool
+	backupScopeAction string
+	backupScopeSel    store.BackupScope
+	// Online GitHub Releases update check state (Settings → About).
+	updateCheckBusy     bool
+	updateCheckGen      uint64
+	updateCheckCancel   context.CancelFunc
+	updateCheckResult   *updater.Result
+	updateCheckErr      string
+	updateCheckLastAt   time.Time
+	updateCheckEndpoint string // test-only override; empty uses updater.DefaultEndpoint
+	// aptv:// share-link modal.
+	shareLinkOpen          bool
+	shareLinkCfg           *model.Config
+	shareLinkChannel       model.Channel
+	shareLinkURL           string
+	shareLinkErr           string
+	shareLinkSecretCapable bool
+	shareIncludeSecrets    bool
+	proxyTestGen           map[string]uint64
+	proxyTesting           map[string]bool
+	subTestGen             uint64
+	asrDeleteConfirmOpen   bool
+	asrDeleteConfirmSpec   subtitle.ASRModelSpec
+	asrDeleteConfirmName   string
+	autoRefreshLastErrAt   map[string]time.Time
 
 	// Main window navigation: "home" / "favorites" / "configs" / "search"
 	activeTab              string
@@ -2402,6 +2424,7 @@ func (a *app) shutdown() {
 	a.resetScanSave()
 	a.cancelSettingsEPGReload()
 	a.cancelASRModelDownload()
+	a.cancelUpdateCheck()
 	if v, ok := pagesExtraByApp.LoadAndDelete(a); ok {
 		if extra, ok := v.(*pagesExtraState); ok && extra != nil {
 			extra.resetLogoDecodes()
