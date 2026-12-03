@@ -384,6 +384,67 @@ func TestStalkerRawPageByteAccountingAndSharedMediaBudget(t *testing.T) {
 	}
 }
 
+func TestStalkerSeriesFailedSeasonsConsumeSharedBudget(t *testing.T) {
+	const top = `{"js":{"total_items":4,"data":[{"id":"s1"},{"id":"s2"},{"id":"s3"},{"id":"s4","cmd":"/media/s4.mpg","series":[1]}]}}`
+	const malformed = `{"js":[{"id":"episode"}]} trailing data`
+	for _, tc := range []struct {
+		name           string
+		remainingBytes int64
+		entries        int
+		secondPage     string
+	}{
+		{"bytes", int64(len(malformed) + 64), 100, `{"js":[{"name":"` + strings.Repeat("a", 128) + `"}]}`},
+		{"entries", 4096, 6, malformed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var seasonRequests atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				switch q.Get("action") {
+				case "handshake":
+					_, _ = fmt.Fprint(w, `{"js":{"token":"tok"}}`)
+				case "get_profile":
+					_, _ = fmt.Fprint(w, `{"js":{"id":"1"}}`)
+				case "get_ordered_list":
+					season := q.Get("season_id")
+					if season != "" {
+						seasonRequests.Add(1)
+					}
+					switch season {
+					case "":
+						_, _ = fmt.Fprint(w, top)
+					case "s1":
+						_, _ = fmt.Fprint(w, malformed)
+					case "s2":
+						_, _ = fmt.Fprint(w, tc.secondPage)
+					default:
+						_, _ = fmt.Fprint(w, `{"js":[{"id":"ep-3","cmd":"/media/ep3.mpg"}]}`)
+					}
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			sc := &StalkerClient{PortalURL: srv.URL, MAC: "00:1A:79:00:00:01", Client: srv.Client()}
+			budget := &stalkerMediaBudget{entriesLeft: tc.entries, bytesLeft: int64(len(top)) + tc.remainingBytes}
+			info, err := sc.fetchSeriesInfo(context.Background(), SeriesItem{SeriesID: "show"}, budget)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := seasonRequests.Load(); got != 2 {
+				t.Errorf("nested requests = %d, want 2 before the shared budget runs out", got)
+			}
+			if len(info.Seasons) != 1 || info.Seasons[0].SeasonNumber != 4 || len(info.Seasons[0].Episodes) != 1 {
+				t.Errorf("expected only the already-fetched embedded episode: %+v", info.Seasons)
+			}
+			if !budget.exhausted() {
+				t.Errorf("expected an exhausted budget, got %+v", budget)
+			}
+		})
+	}
+}
+
 func TestStalkerSeriesFallbackAuthErrorRenegotiatesSession(t *testing.T) {
 	var handshakes, seriesCalls, vodCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

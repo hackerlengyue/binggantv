@@ -227,23 +227,44 @@ func redactRawURLForError(raw string) string {
 
 func redactStreamPath(path string) string {
 	segments := strings.Split(path, "/")
-	// The terminal provider route is the LAST route marker that still has the
-	// user/password pair after it. A panel path can itself contain a segment
-	// named movie/series/live (e.g. /movie/xtream/live/<user>/<pass>/1.ts), so
-	// masking the first marker would leave the real credentials in clear text.
-	routeIdx := -1
-	for i := 1; i+2 < len(segments); i++ {
-		segment, _ := url.PathUnescape(segments[i])
-		if strings.EqualFold(segment, "live") || strings.EqualFold(segment, "timeshift") ||
-			strings.EqualFold(segment, "movie") || strings.EqualFold(segment, "series") {
-			routeIdx = i
+	end := len(segments)
+	for end > 0 && segments[end-1] == "" {
+		end--
+	}
+
+	// Locate markers by suffix length because panel paths and credentials
+	// can themselves contain segments named after the routes.
+	stream, shift := end-4, end-6
+	streamRoute := false
+	if stream >= 1 {
+		marker, _ := url.PathUnescape(segments[stream])
+		switch strings.ToLower(marker) {
+		case "live", "movie", "series":
+			streamRoute = true
 		}
 	}
-	if routeIdx < 0 {
-		return path
+	if shift >= 1 {
+		marker, _ := url.PathUnescape(segments[shift])
+		if strings.EqualFold(marker, "timeshift") {
+			// When both markers are present, check the timeshift window before
+			// treating a panel prefix as a second credential-bearing route.
+			duration, durErr := strconv.ParseUint(segments[shift+3], 10, 64)
+			start, _ := url.PathUnescape(segments[shift+4])
+			_, timeErr := time.Parse("2006-01-02:15-04", start)
+			_, unixErr := strconv.ParseUint(start, 10, 64)
+			if !streamRoute || (durErr == nil && duration > 0 && (timeErr == nil || unixErr == nil)) {
+				segments[shift+1], segments[shift+2] = "REDACTED", "REDACTED"
+				if !streamRoute {
+					return strings.Join(segments, "/")
+				}
+			}
+		}
 	}
-	segments[routeIdx+1], segments[routeIdx+2] = "REDACTED", "REDACTED"
-	return strings.Join(segments, "/")
+	if streamRoute {
+		segments[stream+1], segments[stream+2] = "REDACTED", "REDACTED"
+		return strings.Join(segments, "/")
+	}
+	return path
 }
 
 func readInitialPrefix(r io.Reader, buf []byte, minBytes int) (int, error) {

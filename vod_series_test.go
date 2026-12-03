@@ -15,6 +15,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"binggantv/internal/model"
+	"binggantv/internal/player"
 	"binggantv/internal/source"
 	"binggantv/internal/store"
 )
@@ -617,6 +618,90 @@ func TestResolveRecentChannelNeverHijacksVODOrSeriesEntry(t *testing.T) {
 	gotEp := a.resolveRecentChannel(model.RecentlyPlay{ConfigID: cfg.ID, Channel: episode})
 	if gotEp.Name() != "S01E02" || gotEp[model.KeyStalkerSeries] != "2" {
 		t.Fatalf("recent Stalker episode resolved to %q (%+v)", gotEp.Name(), gotEp)
+	}
+}
+
+func TestXtreamVODSeriesResumeMigratesOriginCheckpointToPanel(t *testing.T) {
+	const origin = "https://panel.example:443"
+	for _, tc := range []struct {
+		kind, route string
+		oldSnapshot bool
+	}{
+		{"xtream-vod", "movie", false},
+		{"xtream-series", "series", true},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			a := newTestAppWithStore(t)
+			a.disableVideoOpen = true
+			a.settings.recordPlaybackProgress = true
+			legacyMediaID := tc.kind + ":" + origin + ":42"
+			mediaID := func(panel string) string {
+				// 0bfe935e70c3 is the account hash for "u".
+				return tc.kind + ":" + origin + "/" + panel + "#0bfe935e70c3:42"
+			}
+			channel := func(panel string) model.Channel {
+				return model.Channel{
+					model.KeyName:             "Fixture",
+					model.KeyURL:              origin + "/" + panel + "/" + tc.route + "/u/p/42.mp4",
+					model.KeyMediaMode:        "vod",
+					model.KeyMediaDurationSec: "185",
+					model.KeyMediaID:          mediaID(panel),
+					model.KeyStreamID:         "42",
+					model.KeyXtreamServer:     origin + "/" + panel,
+					model.KeyXtreamUser:       "u",
+					model.KeyHTTPUserAgent:    "Fixture Agent",
+				}
+			}
+			first := channel("a")
+			if tc.oldSnapshot {
+				first[model.KeyMediaID] = legacyMediaID
+			}
+			suffix := "\x00" + first.RequestHeaderIdentity()
+			scopedID, legacyID := "media:"+mediaID("a")+suffix, "media:"+legacyMediaID+suffix
+			save := func(id string, pos float64) {
+				t.Helper()
+				if err := a.store.SavePlaybackProgress(model.PlaybackProgress{ID: id, Kind: "network", PositionSec: pos, DurationSec: 185}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			save(legacyID, 33)
+			a.player.channel = first
+			a.startPlayerPlayback()
+			if got := a.player.resumeSec; got != 33 {
+				t.Fatalf("legacy resume position = %v, want 33", got)
+			}
+			if got, _ := a.currentPlaybackProgressID(); got != scopedID {
+				t.Fatalf("current checkpoint = %q, want %q", got, scopedID)
+			}
+			if p, ok, err := a.store.GetPlaybackProgress(scopedID); err != nil || !ok || p.PositionSec != 33 {
+				t.Fatalf("migrated checkpoint = %+v, found=%v, err=%v", p, ok, err)
+			}
+			if _, ok, err := a.store.GetPlaybackProgress(legacyID); err != nil || ok {
+				t.Fatalf("legacy checkpoint after migration found=%v, err=%v", ok, err)
+			}
+
+			a.player.nativeSurf = newFakeNativePlayerSurface(backendKindAppleplayer)
+			a.player.nativeActive = true
+			a.player.nativeSnap = player.BackendSnapshot{State: "playing", PositionSec: 77}
+			a.player.appliedResume = true
+			a.saveActivePlaybackProgress()
+			if p, ok, err := a.store.GetPlaybackProgress(scopedID); err != nil || !ok || p.PositionSec != 77 {
+				t.Fatalf("updated panel checkpoint = %+v, found=%v, err=%v", p, ok, err)
+			}
+
+			a.player.channel = channel("b")
+			a.startPlayerPlayback()
+			if got := a.player.resumeSec; got != 0 {
+				t.Fatalf("second panel inherited resume position %v", got)
+			}
+
+			save(legacyID, 50)
+			a.player.channel = first
+			a.startPlayerPlayback()
+			if got := a.player.resumeSec; got != 77 {
+				t.Fatalf("current checkpoint lost precedence over legacy: got %v, want 77", got)
+			}
+		})
 	}
 }
 

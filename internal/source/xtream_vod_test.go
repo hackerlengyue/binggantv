@@ -329,7 +329,10 @@ func TestXtreamVODSeriesEntryIDNamespaceAndPanelScopedMediaID(t *testing.T) {
 		case "get_vod_categories", "get_series_categories":
 			_, _ = w.Write([]byte(`[]`))
 		case "get_vod_streams":
-			_, _ = w.Write([]byte(`[{"stream_id":10,"name":"Dune","container_extension":"mkv"}]`))
+			_, _ = w.Write([]byte(`[
+				{"stream_id":10,"name":"Dune","container_extension":"mkv"},
+				{"stream_id":10,"name":"Dune (alternate)","container_extension":"mp4"}
+			]`))
 		case "get_series":
 			_, _ = w.Write([]byte(`[{"series_id":"500","name":"Dark"}]`))
 		case "get_series_info":
@@ -358,8 +361,11 @@ func TestXtreamVODSeriesEntryIDNamespaceAndPanelScopedMediaID(t *testing.T) {
 		if err != nil {
 			t.Fatalf("FetchXtreamVOD(%s): %v", cfg.ID, err)
 		}
-		if len(vod.Items) != 1 {
-			t.Fatalf("FetchXtreamVOD(%s) returned %d items, want 1", cfg.ID, len(vod.Items))
+		if len(vod.Items) != 2 {
+			t.Fatalf("FetchXtreamVOD(%s) returned %d items, want 2", cfg.ID, len(vod.Items))
+		}
+		if got := vod.Items[1].EntryID(); got != "xvod:10#1" {
+			t.Fatalf("duplicate Xtream VOD EntryID = %q, want xvod:10#1", got)
 		}
 		info, err := FetchXtreamSeriesInfo(context.Background(), srv.Client(), cfg, "500")
 		if err != nil {
@@ -443,9 +449,16 @@ func TestXtreamCatalogRootsAcceptStrictEmptyObject(t *testing.T) {
 func TestCredentialRedactionUsesTerminalProviderRoute(t *testing.T) {
 	cases := []struct{ raw, want string }{
 		{"https://panel.example.com/movie/xtream/live/secretUser/secretPass/123.ts", "/movie/xtream/live/REDACTED/REDACTED/123.ts"},
-		{"https://panel.example.com/series/remote/series/secretUser/secretPass/9.mkv", "/series/REDACTED/REDACTED/9.mkv"},
+		{"https://panel.example.com/series/remote/series/secretUser/secretPass/9.mkv", "/series/remote/series/REDACTED/REDACTED/9.mkv"},
 		{"https://panel.example.com/movie/secretUser/secretPass/123.mp4", "/movie/REDACTED/REDACTED/123.mp4"},
-		{"https://panel.example.com/panel/live/secretUser/secretPass/7.ts", "/live/REDACTED/REDACTED/7.ts"},
+		{"https://panel.example.com/panel/live/secretUser/secretPass/7.ts", "/panel/live/REDACTED/REDACTED/7.ts"},
+		{"https://panel.example.com/movie/series/secretPass/123.mp4", "/movie/REDACTED/REDACTED/123.mp4"},
+		{"https://panel.example.com/portal/movie/movie/secretPass/123.mp4", "/portal/movie/REDACTED/REDACTED/123.mp4"},
+		{"https://panel.example.com/series/panel/series/live/secretPass/9", "/series/panel/series/REDACTED/REDACTED/9"},
+		{"https://panel.example.com/series/panel/live/timeshift/secretPass/7.ts", "/series/panel/live/REDACTED/REDACTED/7.ts"},
+		{"https://panel.example.com/movie/panel/timeshift/series/secretPass/30/2026-12-03%3A15-04/7.ts", "/movie/panel/timeshift/REDACTED/REDACTED/30/2026-12-03%3A15-04/7.ts"},
+		{"https://panel.example.com/timeshift/panel/movie/movie/secretPass/123.mp4", "/timeshift/panel/movie/REDACTED/REDACTED/123.mp4"},
+		{"https://panel.example.com/movie/%73eries/secretPass%ZZ/123.mp4", "/movie/REDACTED/REDACTED/123.mp4"},
 	}
 	for _, tc := range cases {
 		err := ScrubURLError(&url.Error{Op: "Get", URL: tc.raw, Err: errors.New("boom")})
@@ -453,7 +466,7 @@ func TestCredentialRedactionUsesTerminalProviderRoute(t *testing.T) {
 		if strings.Contains(msg, "secretUser") || strings.Contains(msg, "secretPass") {
 			t.Fatalf("ScrubURLError leaked credentials for %q: %v", tc.raw, msg)
 		}
-		if !strings.Contains(msg, tc.want) {
+		if got := err.(*url.Error).URL; got != "https://panel.example.com"+tc.want {
 			t.Fatalf("ScrubURLError(%q) = %v, want route %q redacted", tc.raw, msg, tc.want)
 		}
 	}

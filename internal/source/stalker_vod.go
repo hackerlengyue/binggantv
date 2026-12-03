@@ -229,14 +229,12 @@ func decodeStalkerRawPage(r io.Reader, maxEntries int, maxBytes int64) (page sta
 		return &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: detail, Err: parseErr}
 	}
 
+	var entries int
 	var parsedBytes int64
 	defer func() {
-		// Named result: assigning here is visible to the caller. A defer on an
-		// unnamed result would only mutate the local copy after it was returned,
-		// leaving page.bytes zero and the cumulative byte budget unenforced.
-		if err == nil {
-			page.bytes = max(lr.read, parsedBytes)
-		}
+		// Keep usage even when decoding returns an empty page on error.
+		page.entries = entries
+		page.bytes = max(lr.read, parsedBytes)
 	}()
 
 	for {
@@ -287,8 +285,8 @@ func decodeStalkerRawPage(r io.Reader, maxEntries int, maxBytes int64) (page sta
 
 	decodeArray := func() error {
 		for dec.More() {
-			page.entries++
-			if page.entries > maxEntries {
+			entries++
+			if entries > maxEntries {
 				return &model.SourceError{
 					Kind:   model.ErrKindInvalidContent,
 					Stage:  "stalker",
@@ -455,7 +453,11 @@ type stalkerMediaBudget struct {
 }
 
 func newStalkerMediaBudget() *stalkerMediaBudget {
-	return &stalkerMediaBudget{entriesLeft: maxCatalogEntries, bytesLeft: int64(maxCatalogParsedBytes)}
+	return &stalkerMediaBudget{entriesLeft: maxCatalogEntries, bytesLeft: maxCatalogParsedBytes}
+}
+
+func (b *stalkerMediaBudget) exhausted() bool {
+	return b.entriesLeft <= 0 || b.bytesLeft <= 0
 }
 
 // fetchPaginatedMediaRaw pages through a Stalker ordered list. Every page draws
@@ -479,24 +481,29 @@ func (s *StalkerClient) fetchPaginatedMediaRaw(ctx context.Context, queryPrefix 
 	var repeatedPages int
 
 	for pageNum := 1; pageNum <= maxPages; pageNum++ {
-		if budget.entriesLeft <= 0 || budget.bytesLeft <= 0 {
+		if budget.exhausted() {
 			break
 		}
 		var page stalkerRawPage
+		var decodeErr error
 		err := s.withSession(ctx, false, func(endpoint string) error {
+			// The previous attempt may have exhausted the budget before an auth retry.
+			if budget.exhausted() {
+				return decodeErr
+			}
 			resp, err := s.openRequest(catalogCtx, endpoint+queryPrefix+"&p="+strconv.Itoa(pageNum)+"&JsHttpRequest=1-xml&token="+url.QueryEscape(s.token))
 			if err != nil {
 				return err
 			}
 			defer func() { _ = resp.Body.Close() }()
-			page, err = decodeStalkerRawPage(resp.Body, budget.entriesLeft, budget.bytesLeft)
-			return err
+			page, decodeErr = decodeStalkerRawPage(resp.Body, budget.entriesLeft, budget.bytesLeft)
+			budget.entriesLeft -= page.entries
+			budget.bytesLeft -= page.bytes
+			return decodeErr
 		})
 		if err != nil {
 			return nil, err
 		}
-		budget.entriesLeft -= page.entries
-		budget.bytesLeft -= page.bytes
 
 		addedOnPage := 0
 		for _, raw := range page.items {
@@ -619,10 +626,6 @@ func (s *StalkerClient) FetchVOD(ctx context.Context) (*MediaCatalogResult, erro
 		}
 		if id := xtreamText(item.Get("id")); id != "" {
 			ch[model.KeyStreamID] = id
-			// VOD ids come from a separate portal table that also auto-increments
-			// from 1 for Live ITV, so the plain "sid:<id>" seed would collide with a
-			// Live channel and let Recently Played resolve to the wrong entry.
-			ch.EnsureEntryID("svod:" + id)
 		}
 		if poster != "" {
 			ch[model.KeyTvgLogo] = poster
@@ -737,6 +740,11 @@ func (s *StalkerClient) FetchSeries(ctx context.Context) (*SeriesCatalogResult, 
 // Supports both Ministra's embedded `series: [1,2,...]` season arrays and
 // nested `movie_id` + `season_id` episode queries.
 func (s *StalkerClient) FetchSeriesInfo(ctx context.Context, item SeriesItem) (*SeriesInfoResult, error) {
+	// One cumulative budget covers the season list and all nested episode requests.
+	return s.fetchSeriesInfo(ctx, item, newStalkerMediaBudget())
+}
+
+func (s *StalkerClient) fetchSeriesInfo(ctx context.Context, item SeriesItem, budget *stalkerMediaBudget) (*SeriesInfoResult, error) {
 	seriesID := strings.TrimSpace(item.SeriesID)
 	if seriesID == "" {
 		return nil, &model.SourceError{Kind: model.ErrKindValidation, Stage: "stalker", Detail: "缺少剧集 ID"}
@@ -766,9 +774,6 @@ func (s *StalkerClient) FetchSeriesInfo(ctx context.Context, item SeriesItem) (*
 		return nil, err
 	}
 
-	// One cumulative budget covers the season list and every nested episode
-	// request, so a series with many seasons cannot multiply the caps.
-	budget := newStalkerMediaBudget()
 	seasonQuery := fmt.Sprintf("?type=series&action=get_ordered_list&movie_id=%s", url.QueryEscape(seriesID))
 	rawTop, err := s.fetchPaginatedMediaRaw(ctx, seasonQuery, min(s.mediaPageLimit(), 10), budget)
 	if err != nil {
@@ -905,7 +910,7 @@ func (s *StalkerClient) FetchSeriesInfo(ctx context.Context, item SeriesItem) (*
 
 		// Pattern A2: Season container requiring a nested `season_id` fetch.
 		isSeason := isTruthyStalkerFlag(node.Get("is_season")) || (nodeCmd == "" && nodeID != "")
-		if isSeason && nodeID != "" && nestedFetches < maxStalkerSeriesSeasons {
+		if isSeason && nodeID != "" && nestedFetches < maxStalkerSeriesSeasons && !budget.exhausted() {
 			nestedFetches++
 			seasonNum := parseStalkerSeasonNumber(node, idx+1)
 			season := ensureSeason(seasonNum, nodeName, nodeCover)

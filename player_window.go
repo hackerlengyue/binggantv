@@ -2370,37 +2370,50 @@ func (a *app) stopLiveASRCapture(clearLines bool) {
 }
 
 func (a *app) currentPlaybackProgressID() (id, kind string) {
+	id, kind, _ = a.playbackProgressIDs()
+	return id, kind
+}
+
+func (a *app) playbackProgressIDs() (id, kind, legacyID string) {
 	if lb := a.player.lookback; lb != nil && lb.CatchupURL != "" {
 		if lb.ProgressID != "" {
-			return lb.ProgressID, "catchup"
+			return lb.ProgressID, "catchup", ""
 		}
-		return "catchup:" + lb.CatchupURL, "catchup"
+		return "catchup:" + lb.CatchupURL, "catchup", ""
 	}
 	activeCh := a.activeRouteChannel()
 	cfg := a.findConfigByID(a.player.configID)
 	hdrID := ""
 	if activeCh != nil {
-		hdrID = source.SnapshotChannelWithSource(activeCh, cfg).RequestHeaderIdentity()
+		snapshot := source.SnapshotChannelWithSource(activeCh, cfg)
+		hdrID = snapshot.RequestHeaderIdentity()
 		if !a.player.isLocalFile {
-			if mediaID := activeCh.MediaID(); mediaID != "" {
-				if hdrID != "" {
-					return "media:" + mediaID + "\x00" + hdrID, "network"
+			if mediaID, legacyMediaID := source.XtreamPlaybackMediaIDs(snapshot); mediaID != "" {
+				id = "media:" + mediaID
+				if legacyMediaID != "" {
+					legacyID = "media:" + legacyMediaID
 				}
-				return "media:" + mediaID, "network"
+				if hdrID != "" {
+					id += "\x00" + hdrID
+					if legacyID != "" {
+						legacyID += "\x00" + hdrID
+					}
+				}
+				return id, "network", legacyID
 			}
 		}
 	}
 	if fusion := activeCh.FusionIdentity(); fusion != "" {
 		if a.player.isLocalFile {
-			return fusion, "local"
+			return fusion, "local", ""
 		}
 		if hdrID != "" {
-			return fusion + "\x00" + hdrID, "network"
+			return fusion + "\x00" + hdrID, "network", ""
 		}
-		return fusion, "network"
+		return fusion, "network", ""
 	}
 	if a.player.isLocalFile && a.player.localPath != "" {
-		return "local:" + a.player.localPath, "local"
+		return "local:" + a.player.localPath, "local", ""
 	}
 	// Match the account requirements used to resolve a Stalker playback URL.
 	cmd, portal, mac, _, _ := a.stalkerParamsForChannel(cfg, activeCh)
@@ -2413,15 +2426,15 @@ func (a *app) currentPlaybackProgressID() (id, kind string) {
 		if seriesEp != "" {
 			base += "\x00series=" + seriesEp
 		}
-		return base, "network"
+		return base, "network", ""
 	}
 	if u := a.activePlayerURL(); u != "" {
 		if hdrID != "" {
-			return "net:" + u + "\x00" + hdrID, "network"
+			return "net:" + u + "\x00" + hdrID, "network", ""
 		}
-		return "net:" + u, "network"
+		return "net:" + u, "network", ""
 	}
-	return "", ""
+	return "", "", ""
 }
 
 func (a *app) pendingPlaybackProgress(id string) (model.PlaybackProgress, bool) {
@@ -2435,12 +2448,28 @@ func (a *app) pendingPlaybackProgress(id string) (model.PlaybackProgress, bool) 
 	return model.PlaybackProgress{}, false
 }
 
-func readPlaybackProgress(st *store.Store, id string, lb *player.LookBackSession) (model.PlaybackProgress, bool) {
+func readPlaybackProgress(st *store.Store, id, legacyID string, lb *player.LookBackSession) (model.PlaybackProgress, bool) {
 	saved, ok, err := st.GetPlaybackProgress(id)
-	if err != nil || ok || lb == nil {
+	if err != nil || ok {
 		return saved, err == nil && ok
 	}
-	legacyID := "catchup:" + lb.CatchupURL
+	if legacyID != "" {
+		saved, ok, err = st.GetPlaybackProgress(legacyID)
+		if err != nil || !ok {
+			return saved, false
+		}
+		// Move the shared legacy checkpoint so reaching the end on this
+		// panel cannot revive it after the current checkpoint is cleared.
+		if st.MigratePlaybackProgress(legacyID, id) == nil {
+			saved, ok, err = st.GetPlaybackProgress(id)
+			return saved, err == nil && ok
+		}
+		return saved, true
+	}
+	if lb == nil {
+		return saved, false
+	}
+	legacyID = "catchup:" + lb.CatchupURL
 	if legacyID == id {
 		return saved, false
 	}
@@ -3027,7 +3056,7 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 		a.previewMgr.CancelAll()
 	}
 
-	var lookupProgressID string
+	var lookupProgressID, lookupLegacyProgressID string
 	progressEpoch := a.storeEpoch.Load()
 	recordProgress := !a.player.isDLNAReceived && !a.player.skipPlaybackProgress && a.settings.recordPlaybackProgress && a.store != nil
 	if initial.finite || (restarting && (restartPos > 0 || wasAppliedResume)) {
@@ -3036,13 +3065,14 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 			a.player.resumeSec = restartPos.Seconds()
 		}
 	} else if recordProgress {
-		if progID, _ := a.currentPlaybackProgressID(); progID != "" {
+		if progID, _, legacyID := a.playbackProgressIDs(); progID != "" {
 			if saved, ok := a.pendingPlaybackProgress(progID); ok {
 				a.player.resumeSec = saved.PositionSec
 			} else if !a.hasDispatcher() || a.disableVideoOpen {
-				a.tryApplySavedPlaybackProgress(progID, progressEpoch)
+				a.tryApplySavedPlaybackProgress(progID, legacyID, progressEpoch)
 			} else {
 				lookupProgressID = progID
+				lookupLegacyProgressID = legacyID
 			}
 		}
 	}
@@ -3410,7 +3440,7 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 				if a.storeRestorePending.Load() || a.storeEpoch.Load() != progressEpoch || ctx.Err() != nil {
 					return
 				}
-				if saved, ok := readPlaybackProgress(st, lookupProgressID, lookback); ok {
+				if saved, ok := readPlaybackProgress(st, lookupProgressID, lookupLegacyProgressID, lookback); ok {
 					pos = saved.PositionSec
 				}
 			}()
@@ -3453,7 +3483,7 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 	return ""
 }
 
-func (a *app) tryApplySavedPlaybackProgress(id string, epoch uint64) {
+func (a *app) tryApplySavedPlaybackProgress(id, legacyID string, epoch uint64) {
 	// A synchronous resume lookup can write when it migrates a legacy ID.
 	finish, err := a.beginUIStoreBarrier("")
 	if err != nil {
@@ -3463,7 +3493,7 @@ func (a *app) tryApplySavedPlaybackProgress(id string, epoch uint64) {
 	if a.storeRestorePending.Load() || a.storeEpoch.Load() != epoch {
 		return
 	}
-	if saved, ok := readPlaybackProgress(a.store, id, a.player.lookback); ok && saved.PositionSec > 2 {
+	if saved, ok := readPlaybackProgress(a.store, id, legacyID, a.player.lookback); ok && saved.PositionSec > 2 {
 		a.player.resumeSec = saved.PositionSec
 	}
 }

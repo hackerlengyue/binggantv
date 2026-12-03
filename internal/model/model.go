@@ -630,6 +630,13 @@ func (ch Channel) EntryID() string {
 // hashing name + url + group + tvg-id so same-name/URL entries in different groups stay distinct.
 func (ch Channel) EntryIdentitySeed() string {
 	if sid := strings.TrimSpace(ch[KeyStreamID]); sid != "" {
+		// Provider VOD tables can reuse stream IDs from the live catalog.
+		switch {
+		case strings.EqualFold(strings.TrimSpace(ch[KeyStalkerMediaType]), "vod"):
+			return "svod:" + sid
+		case strings.HasPrefix(ch.MediaID(), "xtream-vod:"):
+			return "xvod:" + sid
+		}
 		return "sid:" + sid
 	}
 	if cmd := strings.TrimSpace(ch[KeyStalkerCmd]); cmd != "" {

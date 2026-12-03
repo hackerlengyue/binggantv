@@ -322,14 +322,6 @@ func (x *XtreamClient) FetchVOD(ctx context.Context) (*MediaCatalogResult, error
 	if err != nil {
 		return nil, err
 	}
-	// VOD stream ids live in a table independent from Live channels; without a
-	// distinct namespace the "sid:<id>" seed would collide with a Live channel
-	// and Recently Played would resolve the movie to that channel.
-	for _, ch := range items {
-		if sid := strings.TrimSpace(ch[model.KeyStreamID]); sid != "" {
-			ch.EnsureEntryID("xvod:" + sid)
-		}
-	}
 	model.AssignPlaylistEntryIDs(items)
 
 	fallbackGroups := make([]string, 0, len(items))
@@ -460,9 +452,7 @@ func (x *XtreamClient) decodeVODStreams(
 		ch[model.KeyXtreamServer] = base
 		if streamID != "" {
 			ch[model.KeyStreamID] = streamID
-			if mediaScope != "" {
-				ch[model.KeyMediaID] = "xtream-vod:" + mediaScope + ":" + streamID
-			}
+			ch[model.KeyMediaID] = xtreamMediaID("xtream-vod", mediaScope, streamID)
 		}
 		if poster != "" {
 			ch[model.KeyTvgLogo] = poster
@@ -807,9 +797,7 @@ func (x *XtreamClient) FetchSeriesInfo(ctx context.Context, seriesID string) (*S
 		ch[model.KeyXtreamServer] = base
 		if epID != "" {
 			ch[model.KeyStreamID] = epID
-			if mediaScope != "" {
-				ch[model.KeyMediaID] = "xtream-series:" + mediaScope + ":" + epID
-			}
+			ch[model.KeyMediaID] = xtreamMediaID("xtream-series", mediaScope, epID)
 		}
 		if durSecs > 0 {
 			ch[model.KeyMediaDurationSec] = strconv.FormatInt(durSecs, 10)
@@ -918,6 +906,42 @@ func xtreamPanelMediaScope(base, username string) string {
 		scope += "#" + hex.EncodeToString(sum[:6])
 	}
 	return scope
+}
+
+func xtreamMediaID(kind, scope, streamID string) string {
+	if scope == "" || streamID == "" {
+		return ""
+	}
+	return kind + ":" + scope + ":" + streamID
+}
+
+// XtreamPlaybackMediaIDs returns the current media ID and an optional
+// origin-only resume key for an Xtream VOD or episode snapshot.
+func XtreamPlaybackMediaIDs(ch model.Channel) (current, legacy string) {
+	current = ch.MediaID()
+	kind, _, _ := strings.Cut(current, ":")
+	if kind != "xtream-vod" && kind != "xtream-series" {
+		return current, ""
+	}
+	base, err := normalizeServerURL(ch[model.KeyXtreamServer])
+	if err != nil {
+		return current, ""
+	}
+	streamID := strings.TrimSpace(ch[model.KeyStreamID])
+	oldID := xtreamMediaID(kind, CanonicalOrigin(base), streamID)
+	if oldID == "" {
+		return current, ""
+	}
+	if current == oldID {
+		// Older channel snapshots can be upgraded when they carry the
+		// account name, including one materialized from their source config.
+		user := strings.TrimSpace(ch[model.KeyXtreamUser])
+		if user == "" {
+			return current, ""
+		}
+		current = xtreamMediaID(kind, xtreamPanelMediaScope(base, user), streamID)
+	}
+	return current, oldID
 }
 
 func firstNonEmptyXtream(values ...string) string {

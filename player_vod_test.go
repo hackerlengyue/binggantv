@@ -67,7 +67,7 @@ func TestPlayerVODProgressUsesPageDurationForSaveAndResume(t *testing.T) {
 			}
 			a.saveActivePlaybackProgress()
 			id, _ := a.currentPlaybackProgressID()
-			saved, ok := readPlaybackProgress(a.store, id, nil)
+			saved, ok := readPlaybackProgress(a.store, id, "", nil)
 			if !ok || saved.PositionSec != 33 || saved.DurationSec != 185 {
 				t.Fatalf("saved progress = %+v (found=%v)", saved, ok)
 			}
