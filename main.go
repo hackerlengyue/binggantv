@@ -226,7 +226,6 @@ type uiSettings struct {
 	showBlankConfigTip        bool
 	addConfigAdvancedExpanded bool
 	themeColor                string
-	searchHistory             string // JSON-encoded recent global search queries (max 10)
 }
 
 type persistedSettingsDTO struct {
@@ -349,7 +348,6 @@ type persistedSettingsDTO struct {
 	ShowBlankConfigTip        *bool    `json:"showBlankConfigTip,omitempty"`
 	AddConfigAdvancedExpanded bool     `json:"addConfigAdvancedExpanded,omitempty"`
 	ThemeColor                string   `json:"themeColor,omitempty"`
-	SearchHistory             string   `json:"searchHistory,omitempty"`
 	SidebarWidth              float32  `json:"sidebarWidth"`
 	SidebarCollapsed          bool     `json:"sidebarCollapsed"`
 }
@@ -654,7 +652,6 @@ func (s uiSettings) toDTO(sideW float32, collapsed bool) persistedSettingsDTO {
 		ShowBlankConfigTip:        &showBlankConfigTip,
 		AddConfigAdvancedExpanded: s.addConfigAdvancedExpanded,
 		ThemeColor:                strings.TrimSpace(s.themeColor),
-		SearchHistory:             encodeSearchHistory(parseSearchHistory(s.searchHistory)),
 		SidebarWidth:              sanitizeFloat32(sideW, minInitSidebarW, minSidebarWidth, maxSidebarWidth),
 		SidebarCollapsed:          collapsed,
 	}
@@ -830,7 +827,6 @@ func (d persistedSettingsDTO) toSettings() uiSettings {
 		showBlankConfigTip:        showBlankConfigTip,
 		addConfigAdvancedExpanded: d.AddConfigAdvancedExpanded,
 		themeColor:                strings.TrimSpace(d.ThemeColor),
-		searchHistory:             encodeSearchHistory(parseSearchHistory(d.SearchHistory)),
 	}
 	migrateLegacyDefaultEPGURLs(&s)
 	return s
@@ -978,7 +974,6 @@ func defaultUISettings() uiSettings {
 		showBlankConfigTip:        true,
 		addConfigAdvancedExpanded: false,
 		themeColor:                "",
-		searchHistory:             "",
 	}
 }
 
@@ -1099,55 +1094,32 @@ func removeSearchHistoryItem(items []string, query string) []string {
 }
 
 func (a *app) globalSearchHistory() []string {
-	extra := a.pagesExtra()
-	if extra.searchHistoryOK && extra.searchHistoryRaw == a.settings.searchHistory {
-		return extra.searchHistoryItems
-	}
-	items := parseSearchHistory(a.settings.searchHistory)
-	extra.searchHistoryRaw = a.settings.searchHistory
-	extra.searchHistoryItems = items
-	extra.searchHistoryOK = true
-	return items
+	return a.pagesExtra().searchHistoryItems
 }
 
 func (a *app) recordGlobalSearchHistory(query string) {
-	updated := recordSearchHistory(a.globalSearchHistory(), query)
-	encoded := encodeSearchHistory(updated)
-	if encoded == a.settings.searchHistory {
-		return
-	}
-	a.settings.searchHistory = encoded
-	extra := a.pagesExtra()
-	extra.searchHistoryRaw = encoded
-	extra.searchHistoryItems = updated
-	extra.searchHistoryOK = true
-	a.saveUIState()
+	a.setGlobalSearchHistory(recordSearchHistory(a.globalSearchHistory(), query))
 }
 
 func (a *app) removeGlobalSearchHistory(query string) {
-	updated := removeSearchHistoryItem(a.globalSearchHistory(), query)
-	encoded := encodeSearchHistory(updated)
-	if encoded == a.settings.searchHistory {
-		return
-	}
-	a.settings.searchHistory = encoded
-	extra := a.pagesExtra()
-	extra.searchHistoryRaw = encoded
-	extra.searchHistoryItems = updated
-	extra.searchHistoryOK = true
-	a.saveUIState()
+	a.setGlobalSearchHistory(removeSearchHistoryItem(a.globalSearchHistory(), query))
 }
 
 func (a *app) clearGlobalSearchHistory() {
-	if a.settings.searchHistory == "" {
+	a.setGlobalSearchHistory(nil)
+}
+
+func (a *app) setGlobalSearchHistory(items []string) {
+	extra := a.pagesExtra()
+	if slices.Equal(extra.searchHistoryItems, items) {
 		return
 	}
-	a.settings.searchHistory = ""
-	extra := a.pagesExtra()
-	extra.searchHistoryRaw = ""
-	extra.searchHistoryItems = nil
-	extra.searchHistoryOK = true
-	a.saveUIState()
+	extra.searchHistoryItems = items
+	if a.store != nil {
+		if err := a.store.SetSearchHistory(encodeSearchHistory(items)); err != nil {
+			log.Printf("kankan: 保存搜索历史失败: %v", err)
+		}
+	}
 }
 
 type quickPlayRecord struct {
@@ -3166,8 +3138,7 @@ func (a *app) resetPrimaryTabSelection() {
 func (a *app) resetChannelBatchViewState() {
 	a.batchSelectMode = false
 	a.clearBatchSelection()
-	a.batchMoveModalOpen = false
-	a.batchMoveGroup = ""
+	a.closeBatchMoveDialog()
 	a.channelMenuOpenKey = ""
 }
 
@@ -3238,6 +3209,9 @@ func (a *app) syncSubtitleRuntimeFromSettings() {
 func (a *app) loadPersistedStateFromStore() {
 	if a.store == nil {
 		return
+	}
+	if raw, err := a.store.SearchHistory(); err == nil {
+		a.pagesExtra().searchHistoryItems = parseSearchHistory(raw)
 	}
 	if raw, ok, err := a.store.GetSetting(kvKeyUIState); err == nil && ok && strings.TrimSpace(raw) != "" {
 		dto := a.toPersistedSettings()
@@ -6334,6 +6308,31 @@ func (a *app) withMergedRequestHeaders(cfg *model.Config, includeConfigHeaders b
 	return cp
 }
 
+func reconcileRefreshedChannelEPG(previous, refreshed []model.Channel) {
+	model.ReconcileRefreshedEntryIDs(previous, refreshed)
+	overrides := map[string]model.Channel{}
+	for _, ch := range previous {
+		if ch[model.KeyManualTvgID] == "1" || ch[model.KeyManualTvgShift] == "1" {
+			overrides[ch.EntryID()] = ch
+		}
+	}
+	for _, ch := range refreshed {
+		override := overrides[ch.EntryID()]
+		if override == nil {
+			continue
+		}
+		ch[model.KeyEPGProviderSeed] = ch.EntryIdentitySeed()
+		if override[model.KeyManualTvgID] == "1" {
+			ch[model.KeyManualTvgID] = "1"
+			copyChannelEPGField(ch, override, model.KeyTvgID)
+		}
+		if override[model.KeyManualTvgShift] == "1" {
+			ch[model.KeyManualTvgShift] = "1"
+			copyChannelEPGField(ch, override, model.KeyTvgShift)
+		}
+	}
+}
+
 // applyRefreshResult merges ONLY provider-owned refresh fields onto the live config if it still exists,
 // has not been modified since the refresh began, and (for merge configs) none of its upstream deps changed.
 func (a *app) applyRefreshResult(targetID string, startRev uint64, depSnap map[string]depRevState, refreshed *model.Config, refreshErr error) (applied bool, err error) {
@@ -6394,7 +6393,7 @@ func (a *app) applyRefreshResult(targetID string, startRev uint64, depSnap map[s
 	for i, ch := range refreshed.Channels {
 		nextChannels[i] = ch.Clone()
 	}
-	model.ReconcileRefreshedEntryIDs(cur.Channels, nextChannels)
+	reconcileRefreshedChannelEPG(cur.Channels, nextChannels)
 
 	// Replace the FULL set of provider-owned fields (including cleared/empty values),
 	// preserving user-owned Title, EPGURL, Selected, Archive, Seq, Headers, RefreshInterval, etc.
@@ -6454,7 +6453,7 @@ func (a *app) prepareRefreshedConfig(st *store.Store, epoch uint64, base, refres
 	}
 
 	nextChannels := refreshed.Channels
-	model.ReconcileRefreshedEntryIDs(base.Channels, nextChannels)
+	reconcileRefreshedChannelEPG(base.Channels, nextChannels)
 
 	// Replace the FULL set of provider-owned fields (including cleared/empty values),
 	// preserving user-owned Title, EPGURL, Selected, Archive, Seq, Headers, RefreshInterval, etc.

@@ -895,3 +895,25 @@ func TestXMLLookingDIYPForceRefreshKeepsNewestScheduleOffline(t *testing.T) {
 		t.Fatalf("offline lookup = %+v", offline)
 	}
 }
+
+func TestParseTVGShiftRangeAndSyntax(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  time.Duration
+		valid bool
+	}{
+		{"+168:00", 168 * time.Hour, true},
+		{"-168", -168 * time.Hour, true},
+		{" +01:30 ", 90 * time.Minute, true},
+		{"168:01", 0, false},
+		{"-168.5", 0, false},
+		{"307445734561825861:00", 0, false},
+		{"+1:+30", 0, false},
+		{"1_0", 0, false},
+	} {
+		got, valid := ParseTVGShift(tc.input)
+		if got != tc.want || valid != tc.valid {
+			t.Errorf("ParseTVGShift(%q) = %v, %v, want %v, %v", tc.input, got, valid, tc.want, tc.valid)
+		}
+	}
+}

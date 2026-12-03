@@ -67,6 +67,10 @@ const (
 	KeyTvgLanguage      = "tvg-language"
 	KeyTvgChno          = "tvg-chno"
 	KeyTvgShift         = "tvg-shift"
+	// Internal attributes for explicit EPG edits. Playlist parsers do not import them.
+	KeyEPGProviderSeed  = "cookietv-epg-provider-seed"
+	KeyManualTvgID      = "cookietv-manual-tvg-id"
+	KeyManualTvgShift   = "cookietv-manual-tvg-shift"
 	KeyGroupTitle       = "group-title"
 	KeyCatchup          = "catchup"
 	KeyCatchupSource    = "catchup-source"
@@ -739,6 +743,9 @@ func ReconcileRefreshedEntryIDs(prev, next []Channel) {
 			continue
 		}
 		key := keyFor(ch)
+		if providerSeed := ch[KeyEPGProviderSeed]; providerSeed != "" {
+			key.seed = providerSeed
+		}
 		id := strings.TrimSpace(ch[KeyEntryID])
 		if id == "" {
 			id = key.seed

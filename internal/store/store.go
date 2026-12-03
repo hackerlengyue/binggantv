@@ -3428,6 +3428,58 @@ func favoriteRowMatchesSnapshot(chJSON string, seq int, created int64, snap *mod
 	return true
 }
 
+const searchHistorySettingKey = "global_search_history_v1"
+
+// SearchHistory reads device-local search history, migrating older UI state on demand.
+func (s *Store) SearchHistory() (string, error) {
+	raw, found, err := s.GetSetting(searchHistorySettingKey)
+	if found || err != nil {
+		return raw, err
+	}
+	migrated, err := migrateSearchHistory(s.db)
+	if err != nil {
+		return "", err
+	}
+	if migrated {
+		s.tightenSidecarPermissions()
+	}
+	raw, _, err = s.GetSetting(searchHistorySettingKey)
+	return raw, err
+}
+
+// migrateSearchHistory preserves any newer local value, including an explicit
+// clear, and can run inside a restore before its settings rows are replaced.
+func migrateSearchHistory(db sqlExecer) (bool, error) {
+	var raw string
+	err := db.QueryRow(`SELECT v FROM kv_settings WHERE k = ?
+		AND NOT EXISTS (SELECT 1 FROM kv_settings WHERE k = ?)`, uiStateSettingKey, searchHistorySettingKey).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	var legacy struct {
+		SearchHistory string `json:"searchHistory"`
+	}
+	if json.Unmarshal([]byte(raw), &legacy) != nil || legacy.SearchHistory == "" {
+		return false, nil
+	}
+	_, err = db.Exec(`INSERT INTO kv_settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO NOTHING`,
+		searchHistorySettingKey, legacy.SearchHistory)
+	return err == nil, err
+}
+
+// SetSearchHistory writes local history without advancing the UI settings revision.
+func (s *Store) SetSearchHistory(raw string) error {
+	_, err := s.db.Exec(`INSERT INTO kv_settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
+		searchHistorySettingKey, raw)
+	if err == nil {
+		s.tightenSidecarPermissions()
+	}
+	return err
+}
+
 // GetSetting reads a key from the isolated kv_settings table.
 func (s *Store) GetSetting(key string) (string, bool, error) {
 	var val string

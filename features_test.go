@@ -3,8 +3,13 @@ package main
 import (
 	"context"
 	"fmt"
+	"image"
+	"image/jpeg"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -465,9 +470,9 @@ func (s stubIPv6Checker) HasIPv6(_ context.Context, rawURL string) bool {
 	return s.cached[rawURL]
 }
 
-func (s stubIPv6Checker) CachedHasIPv6(rawURL string) (bool, bool) {
+func (s stubIPv6Checker) CachedHasIPv6Until(rawURL string) (bool, bool, time.Time) {
 	v, ok := s.cached[rawURL]
-	return v, ok
+	return v, ok, time.Time{}
 }
 
 func TestHomeChannelsSortAndQuickFilters(t *testing.T) {
@@ -715,20 +720,29 @@ func TestGlobalSearchScopeSwitcherAndHistoryPersistence(t *testing.T) {
 		t.Fatalf("reloaded search history = %v, want [凤凰卫视 CCTV]", got)
 	}
 
-	// Export and import backup must preserve searchHistory without error.
+	// Ensure the exported v2 UI blob has been written and has no history field.
+	a.saveUIState()
 	backupData, err := st.ExportBackup()
 	if err != nil {
-		t.Fatalf("ExportBackup failed with searchHistory: %v", err)
+		t.Fatalf("ExportBackup: %v", err)
+	}
+	if strings.Contains(string(backupData), "searchHistory") ||
+		strings.Contains(string(backupData), "global_search_history_v1") ||
+		strings.Contains(string(backupData), "凤凰卫视") {
+		t.Fatal("v2 backup contains device-local search history")
 	}
 	st2 := openMemoryStore(t)
-	if _, err := st2.ImportBackup(backupData, store.BackupRestoreReplace); err != nil {
-		t.Fatalf("ImportBackup failed with searchHistory: %v", err)
-	}
 	restored := newAppWithStore(st2)
 	defer restored.shutdown()
-	restored.loadPersistedStateFromStore()
-	if got := restored.globalSearchHistory(); !slices.Equal(got, []string{"凤凰卫视", "CCTV"}) {
-		t.Fatalf("restored search history = %v, want [凤凰卫视 CCTV]", got)
+	restored.recordGlobalSearchHistory("device-local")
+	for _, mode := range []store.BackupRestoreMode{store.BackupRestoreMerge, store.BackupRestoreReplace} {
+		if _, err := st2.ImportBackup(backupData, mode); err != nil {
+			t.Fatalf("ImportBackup(%v): %v", mode, err)
+		}
+		restored.loadPersistedStateFromStore()
+		if got := restored.globalSearchHistory(); !slices.Equal(got, []string{"device-local"}) {
+			t.Fatalf("after %v, local history = %v", mode, got)
+		}
 	}
 
 	// UI test: scope switcher + clickable history pills + clear history.
@@ -781,6 +795,18 @@ func TestGlobalSearchScopeSwitcherAndHistoryPersistence(t *testing.T) {
 		t.Fatalf("current-config totalHits = %d, want 1", proj.totalHits)
 	}
 
+	a.activeConfigID = "missing"
+	tt.Frame()
+	if _, ok := tt.Find("搜索范围"); ok {
+		t.Fatal("toolbar offered current scope for a missing config")
+	}
+	if _, ok := tt.Find("在您添加的所有配置中搜索频道"); !ok {
+		t.Fatal("toolbar did not advertise all-config search")
+	}
+	if proj := a.globalSearchProjection("cctv"); proj.totalHits != 2 {
+		t.Fatalf("stale config search hits = %d, want 2", proj.totalHits)
+	}
+
 	// Clear search query to return to empty page and click 清空历史.
 	a.globalSearchQuery = ""
 	tt.Frame()
@@ -790,5 +816,295 @@ func TestGlobalSearchScopeSwitcherAndHistoryPersistence(t *testing.T) {
 	tt.Frame()
 	if got := a.globalSearchHistory(); len(got) != 0 {
 		t.Fatalf("expected empty history after 清空历史, got %v", got)
+	}
+}
+
+type gatedIPv6Checker struct {
+	started chan string
+	release chan struct{}
+	answer  chan struct{}
+	expires time.Time
+}
+
+func (d *gatedIPv6Checker) HasIPv6(ctx context.Context, rawURL string) bool {
+	d.started <- rawURL
+	select {
+	case <-d.release:
+		close(d.answer)
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (d *gatedIPv6Checker) CachedHasIPv6Until(string) (bool, bool, time.Time) {
+	select {
+	case <-d.answer:
+		if d.expires.After(time.Now()) {
+			return true, true, d.expires
+		}
+	default:
+	}
+	return false, false, time.Time{}
+}
+
+func TestHomeCapabilityProbesRunBeforeFiltering(t *testing.T) {
+	t.Run("reachability", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "video/mp2t")
+			fmt.Fprint(w, "stream data")
+		}))
+		defer server.Close()
+		a := newApp()
+		defer a.shutdown()
+		updates := make(chan func(), 16)
+		a.dispatchFn = func(fn func()) { updates <- fn }
+		a.enableAutoProbes = true
+		a.settings.showDelay = false
+		cfg := &model.Config{ID: "reach", HideDelay: true, Channels: []model.Channel{
+			{model.KeyName: "Hidden stream", model.KeyURL: server.URL + "/live.ts"},
+		}}
+		cfg.NormalizeDefaults()
+		a.setConfigs([]*model.Config{cfg})
+		a.pagesExtra().homeFilterMask = homeFilterReachable | homeFilterHD
+		// Missing HD must not prevent latency admission.
+		cfg.NoPreview = true
+		key := a.channelProbeCacheKey(cfg, cfg.Channels[0])
+		if got := len(a.homeChannelsProjection(cfg).items); got != 0 {
+			t.Fatalf("cold stream passed capability filters: %d", got)
+		}
+		drainDispatchUntil(t, updates, 5*time.Second, func() bool {
+			entry, ok := a.previewMgr.GetLatency(key)
+			return ok && entry.Reachable
+		})
+		a.pagesExtra().homeFilterMask = homeFilterReachable
+		if got := len(a.homeChannelsProjection(cfg).items); got != 1 {
+			t.Fatalf("reachable stream was not included after probe: %d", got)
+		}
+	})
+
+	t.Run("IPv6", func(t *testing.T) {
+		a := newApp()
+		defer a.shutdown()
+		a.enableAutoProbes = true
+		a.settings.showIPv6Icon = false
+		updates := make(chan func(), 16)
+		a.dispatchFn = func(fn func()) { updates <- fn }
+		det := &gatedIPv6Checker{
+			started: make(chan string, 2), release: make(chan struct{}), answer: make(chan struct{}),
+			expires: time.Now().Add(time.Hour),
+		}
+		extra := a.pagesExtra()
+		extra.ipv6Checker = det
+		extra.homeFilterMask = homeFilterIPv6
+		cfg := &model.Config{ID: "ipv6", Channels: []model.Channel{
+			{model.KeyName: "First", model.KeyURL: "HTTP://example.test/first"},
+			{model.KeyName: "Second", model.KeyURL: "HTTPS://EXAMPLE.TEST/second"},
+		}}
+		cfg.NormalizeDefaults()
+		if got := len(a.homeChannelsProjection(cfg).items); got != 0 {
+			t.Fatalf("unprobed host passed IPv6 filter: %d", got)
+		}
+		select {
+		case rawURL := <-det.started:
+			if rawURL != "http://example.test/first" {
+				t.Fatalf("probe URL = %s", rawURL)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("no AAAA probe scheduled for the hidden uppercase URL")
+		}
+		if rev := extra.currentIPv6ProbedRev(); rev != 0 || len(extra.ipv6InFlight) != 1 {
+			t.Fatal("expected one in-flight request for the shared hostname")
+		}
+		close(det.release)
+		drainDispatchUntil(t, updates, 5*time.Second, func() bool { return extra.currentIPv6ProbedRev() != 0 })
+		if got := len(a.homeChannelsProjection(cfg).items); got != 2 {
+			t.Fatalf("IPv6 projection after probe = %d, want 2", got)
+		}
+		a.enableAutoProbes = false
+		// Establish a non-probing cache, then put its deadline and the DNS
+		// answer in the past without sleeping or advancing a probe revision.
+		a.homeChannelsProjection(cfg)
+		if !extra.homeProjUntil.Equal(det.expires) {
+			t.Fatalf("projection deadline %v, want DNS expiration %v", extra.homeProjUntil, det.expires)
+		}
+		det.expires = time.Now().Add(-time.Second)
+		extra.homeProjUntil = det.expires
+		if got := len(a.homeChannelsProjection(cfg).items); got != 0 {
+			t.Fatalf("expired AAAA answer remained in the projection: %d", got)
+		}
+	})
+
+	t.Run("resolution", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("test uses a POSIX shell as the FFmpeg fixture")
+		}
+		dir := t.TempDir()
+		frame, err := os.Create(filepath.Join(dir, "frame.jpg"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = jpeg.Encode(frame, image.NewGray(image.Rect(0, 0, 32, 32)), nil)
+		closeErr := frame.Close()
+		if err != nil || closeErr != nil {
+			t.Fatalf("write fixture: %v, %v", err, closeErr)
+		}
+		ffmpeg := filepath.Join(dir, "fake-ffmpeg")
+		if err := os.WriteFile(ffmpeg, []byte(`#!/bin/sh
+for output do :; done
+echo 'Stream #0:0: Video: h264, yuv420p, 1920x1080, 30 fps' >&2
+cp "$(dirname "$0")/frame.jpg" "$output"
+`), 0o700); err != nil {
+			t.Fatal(err)
+		}
+
+		a := newApp()
+		defer a.shutdown()
+		a.previewMgr = preview.NewManager("", ffmpeg, 1, 5*time.Second)
+		updates := make(chan func(), 16)
+		a.dispatchFn = func(fn func()) { updates <- fn }
+		a.enableAutoProbes = true
+		a.settings.showPreview = false
+		a.settings.showResolution = false
+		a.pagesExtra().homeFilterMask = homeFilterHD
+		cfg := &model.Config{ID: "hd", Channels: []model.Channel{
+			{model.KeyName: "Hidden HD stream", model.KeyURL: "http://127.0.0.1:1/live.ts"},
+		}}
+		cfg.NormalizeDefaults()
+		a.setConfigs([]*model.Config{cfg})
+		a.homeChannelsProjection(cfg)
+		key := a.channelProbeCacheKey(cfg, cfg.Channels[0])
+		drainDispatchUntil(t, updates, 6*time.Second, func() bool {
+			meta, ok := a.previewMgr.GetStreamMeta(key)
+			return ok && meta.Height == 1080
+		})
+		if got := len(a.homeChannelsProjection(cfg).items); got != 1 {
+			t.Fatalf("HD stream was not included after capture: %d", got)
+		}
+	})
+}
+
+func TestHomeLatencyProjectionExpiresAndInvalidates(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	cfg := &model.Config{ID: "latency", Channels: []model.Channel{
+		{model.KeyName: "Slow", model.KeyURL: "http://example.test/slow"},
+		{model.KeyName: "Fast", model.KeyURL: "http://example.test/fast"},
+	}}
+	cfg.NormalizeDefaults()
+	a.setConfigs([]*model.Config{cfg})
+	key := a.channelProbeCacheKey(cfg, cfg.Channels[1])
+	now := time.Now()
+	latency := preview.LatencyEntry{Reachable: true, DelayMs: 10, ProbedAt: now}
+	extra := a.pagesExtra()
+	extra.homeSortMode = homeSortLatency
+	a.previewMgr.SetLatency(key, latency)
+	if got := a.homeChannelsProjection(cfg).items[0].Name(); got != "Fast" {
+		t.Fatalf("fresh sort starts with %s", got)
+	}
+	if !extra.homeProjUntil.Equal(latency.ExpiresAt()) {
+		t.Fatalf("projection deadline %v, want %v", extra.homeProjUntil, latency.ExpiresAt())
+	}
+	// Simulate an expiry after the projection was built while its cache key
+	// still agrees with the manager's revision.
+	latency.ProbedAt = now.Add(-time.Hour)
+	a.previewMgr.SetLatency(key, latency)
+	extra.homeProjKey.probeRev = a.previewMgr.ProbeRev()
+	extra.homeProjUntil = latency.ExpiresAt()
+	if got := a.homeChannelsProjection(cfg).items[0].Name(); got != "Slow" {
+		t.Fatalf("expired latency still controls sorting: %s", got)
+	}
+
+	extra.homeFilterMask = homeFilterReachable
+	latency.ProbedAt = now
+	a.previewMgr.SetLatency(key, latency)
+	if got := len(a.homeChannelsProjection(cfg).items); got != 1 {
+		t.Fatalf("fresh reachable projection = %d", got)
+	}
+	a.previewMgr.InvalidateLatencies([]string{key})
+	if got := len(a.homeChannelsProjection(cfg).items); got != 0 {
+		t.Fatalf("invalidated result still passes the reachable filter: %d", got)
+	}
+}
+
+func TestHomeMoveGroupUsesSelectionAtDialogOpen(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	cfg := &model.Config{ID: "move", Type: model.ConfigTypeLocal, Channels: []model.Channel{
+		{model.KeyName: "Visible", model.KeyGroupTitle: "Original", model.KeyURL: "http://example.test/visible"},
+		{model.KeyName: "Pending", model.KeyGroupTitle: "Original", model.KeyURL: "http://example.test/pending"},
+	}}
+	cfg.NormalizeDefaults()
+	a.setConfigs([]*model.Config{cfg})
+	a.activeConfigID, a.activeTab = cfg.ID, "home"
+	a.batchSelectMode = true
+	a.setListedChannelSelection(cfg.Channels, false, true)
+	a.pagesExtra().homeFilterMask = homeFilterReachable
+	a.settings.language = "简体中文"
+	a.previewMgr.SetLatency(a.channelProbeCacheKey(cfg, cfg.Channels[0]), preview.LatencyEntry{Reachable: true, DelayMs: 10})
+	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt.Frame()
+	if err := tt.Click("移动分组..."); err != nil {
+		t.Fatal(err)
+	}
+	a.previewMgr.SetLatency(a.channelProbeCacheKey(cfg, cfg.Channels[1]), preview.LatencyEntry{Reachable: true, DelayMs: 20})
+	tt.Frame()
+	if got := len(a.homeChannelsProjection(cfg).items); got != 2 {
+		t.Fatalf("probe did not reveal the second selected row: %d", got)
+	}
+	a.batchMoveGroup = "Moved"
+	if err := tt.Click("移动"); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Channels[0].Group() != "Moved" || cfg.Channels[1].Group() != "Original" {
+		t.Fatalf("groups after move = %q, %q", cfg.Channels[0].Group(), cfg.Channels[1].Group())
+	}
+}
+
+func TestHomeContextMenuReorderGuard(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	a.settings.language = "简体中文"
+	cfg := &model.Config{ID: "reorder", Type: model.ConfigTypeLocal, Channels: []model.Channel{
+		{model.KeyName: "First", model.KeyURL: "http://example.test/first"},
+		{model.KeyName: "Second", model.KeyURL: "http://example.test/second"},
+	}}
+	cfg.NormalizeDefaults()
+	a.setConfigs([]*model.Config{cfg})
+	a.activeConfigID, a.activeTab = cfg.ID, "home"
+	id := cfg.Channels[0].EntryID()
+	extra := a.pagesExtra()
+	tt := ui.NewTester(func(c *ui.Context) {
+		ui.Button(c.Key("channel-menu"), "Open menu").Menu(func(m *ui.Menu) {
+			a.buildChannelMenu(m, cfg.ID, cfg.Channels[0], cfg.Channels, 0, false)
+		})
+	}, 800, 600)
+	for _, tc := range []struct {
+		sort string
+		mask uint8
+	}{
+		{homeSortName, 0}, {homeSortDefault, homeFilterHD},
+	} {
+		extra.homeSortMode, extra.homeFilterMask = tc.sort, tc.mask
+		if err := tt.Click("Open menu"); err != nil {
+			t.Fatal(err)
+		}
+		if slices.Contains(tt.Menu(), "调整顺序") {
+			t.Fatalf("reorder offered under sort %q, filter %d", tc.sort, tc.mask)
+		}
+		tt.CloseMenu()
+		if err := a.moveChannelOrderInConfig(cfg.ID, id, 1); err != nil || cfg.Channels[0].EntryID() != id {
+			t.Fatalf("blocked menu action reordered the playlist: %v", err)
+		}
+	}
+	extra.homeSortMode, extra.homeFilterMask = homeSortDefault, 0
+	if err := tt.Click("Open menu"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.ChooseMenuItem("调整顺序", "下移"); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Channels[1].EntryID() != id {
+		t.Fatal("default context-menu reorder failed")
 	}
 }

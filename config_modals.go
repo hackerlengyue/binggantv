@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -31,6 +30,7 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 
+	"binggantv/internal/epg"
 	"binggantv/internal/i18n"
 	"binggantv/internal/model"
 	"binggantv/internal/parser/m3u"
@@ -2411,6 +2411,7 @@ func (a *app) saveFavoriteCheckedAsync(origKey string, expected, updated model.F
 			if err == nil {
 				a.preserveRenamedChannelASR("", expected.Channel, updated.Channel)
 				a.preserveRenamedChannelAudioTrack("", expected.Channel, updated.Channel)
+				a.applyPlayerChannelEPGEdit("", expected.Channel, updated.Channel)
 			}
 			if !formCurrent {
 				// A late favorite edit still lands in the list, but must never touch a form the
@@ -6127,7 +6128,7 @@ func (a *app) renderEditChannelModal(c *ui.Context) {
 					fusionBad := err != "" && err == tr("请填写有效的视频流地址与音频流地址")
 					videoDelayBad := err != "" && err == tr("视频延迟必须为整数（毫秒）")
 					audioDelayBad := err != "" && err == tr("音频延迟必须为整数（毫秒）")
-					tvgShiftBad := err != "" && err == tr("EPG 时区偏移必须为 -24 至 +24 之间的数字（小时）")
+					tvgShiftBad := err != "" && err == tr("EPG 时区偏移必须为 -168 至 +168 之间的数字（小时）")
 					if err != "" && !nameBad && !urlBad && !fusionBad && !videoDelayBad && !audioDelayBad && !tvgShiftBad {
 						feedback.Alert(c.Key("edit-ch-error"), err, feedback.AlertProps{Type: feedback.Error})
 					}
@@ -6554,49 +6555,12 @@ func (a *app) validEditedFusionURLs(cfg *model.Config, video, audio string) (vid
 	return valid(video, originalVideo), valid(audio, a.editChOrigSnap[model.KeyFusionAudio])
 }
 
-// validateTVGShiftInput checks an optional EPG tvg-shift offset: empty, signed decimal hours
-// within [-24, +24] (e.g. "+8", "-1", "0.5"), or signed HH:MM within [-24:00, +24:00].
 func validateTVGShiftInput(raw string) bool {
-	s := strings.TrimSpace(raw)
-	if s == "" {
+	if strings.TrimSpace(raw) == "" {
 		return true
 	}
-	if strings.ContainsRune(s, '_') {
-		return false
-	}
-	switch s[0] {
-	case '+', '-':
-		s = s[1:]
-	}
-	if s == "" || s[0] == '+' || s[0] == '-' {
-		return false
-	}
-	if hoursPart, minutesPart, hasColon := strings.Cut(s, ":"); hasColon {
-		if hoursPart == "" || minutesPart == "" {
-			return false
-		}
-		for i := 0; i < len(hoursPart); i++ {
-			if hoursPart[i] < '0' || hoursPart[i] > '9' {
-				return false
-			}
-		}
-		for i := 0; i < len(minutesPart); i++ {
-			if minutesPart[i] < '0' || minutesPart[i] > '9' {
-				return false
-			}
-		}
-		hours, errH := strconv.Atoi(hoursPart)
-		minutes, errM := strconv.Atoi(minutesPart)
-		if errH != nil || errM != nil || hours < 0 || minutes < 0 || minutes >= 60 {
-			return false
-		}
-		return hours*60+minutes <= 24*60
-	}
-	hours, err := strconv.ParseFloat(s, 64)
-	if err != nil || math.IsNaN(hours) || math.IsInf(hours, 0) || hours < 0 || hours > 24 {
-		return false
-	}
-	return true
+	_, ok := epg.ParseTVGShift(raw)
+	return ok
 }
 
 func (a *app) saveEditedChannel() {
@@ -6644,8 +6608,9 @@ func (a *app) saveEditedChannel() {
 		a.editChError = tr("请输入有效的直播流地址（http/https/rtsp/rtmp/rtp 等）")
 		return
 	}
-	if !validateTVGShiftInput(a.editChTvgShift) {
-		a.editChError = tr("EPG 时区偏移必须为 -24 至 +24 之间的数字（小时）")
+	if strings.TrimSpace(a.editChTvgShift) != strings.TrimSpace(a.editChOrigSnap[model.KeyTvgShift]) &&
+		!validateTVGShiftInput(a.editChTvgShift) {
+		a.editChError = tr("EPG 时区偏移必须为 -168 至 +168 之间的数字（小时）")
 		return
 	}
 	if msg := a.validateChannelFormExtras(a.editChHeaders, a.editChHTTPProxy, a.editChSOCKS5Proxy); msg != "" {
@@ -6751,6 +6716,7 @@ func (a *app) saveEditedChannel() {
 		}
 		a.preserveRenamedChannelASR("", expected.Channel, updated)
 		a.preserveRenamedChannelAudioTrack("", expected.Channel, updated)
+		a.applyPlayerChannelEPGEdit("", expected.Channel, updated)
 		preserveRenamedChannelCalibration(a.store, "", expected.Channel, updated)
 		a.favSelectedID = newKey
 		a.editChModalOpen = false
@@ -6855,6 +6821,7 @@ func (a *app) saveEditedChannel() {
 		if strings.TrimSpace(ch[model.KeyCatchupSource]) != "" && strings.TrimSpace(ch[model.KeyCatchup]) == "" {
 			ch[model.KeyCatchup] = "default"
 		}
+		recordChannelEPGOverrides(ch, orig, a.editChTvgID, a.editChTvgShift)
 		ch.RecomputeKey()
 		cp.Channels[idx] = ch
 		cp.CategoryList = model.MergeCategoriesPreservingExisting(cp.CategoryList, cp.Channels)
@@ -6863,9 +6830,11 @@ func (a *app) saveEditedChannel() {
 		if a.store == nil {
 			a.preserveRenamedChannelASR(cur.ID, cur.Channels[idx], ch)
 			a.preserveRenamedChannelAudioTrack(cur.ID, cur.Channels[idx], ch)
+			previous := cur.Channels[idx]
 			cp.Selected = cur.Selected
 			*cur = *cp
 			a.bumpConfigRev(cur.ID)
+			a.applyPlayerChannelEPGEdit(cur.ID, previous, ch)
 			a.editChModalOpen = false
 			prefix := tr("已更新频道「")
 			a.setNotice(prefix+name+playerClosingQuote(prefix), false)
@@ -6881,10 +6850,12 @@ func (a *app) saveEditedChannel() {
 			a.preserveRenamedChannelASR(cur.ID, cur.Channels[idx], ch)
 			a.preserveRenamedChannelAudioTrack(cur.ID, cur.Channels[idx], ch)
 			preserveRenamedChannelCalibration(a.store, cur.ID, cur.Channels[idx], ch)
+			previous := cur.Channels[idx]
 			cp.Selected = cur.Selected
 			cp.Rev = newRev
 			*cur = *cp
 			a.bumpConfigRev(cur.ID)
+			a.applyPlayerChannelEPGEdit(cur.ID, previous, ch)
 			a.editChModalOpen = false
 			prefix := tr("已更新频道「")
 			a.setNotice(prefix+name+playerClosingQuote(prefix), false)
@@ -7028,6 +6999,7 @@ func runChannelEditWrite(st *store.Store, w channelEditSnapshot, form channelEdi
 		if strings.TrimSpace(ch[model.KeyCatchupSource]) != "" && strings.TrimSpace(ch[model.KeyCatchup]) == "" {
 			ch[model.KeyCatchup] = "default"
 		}
+		recordChannelEPGOverrides(ch, orig, w.newTvgID, w.newTvgShift)
 		ch.RecomputeKey()
 		cp.Channels[idx] = ch
 		cp.CategoryList = model.MergeCategoriesPreservingExisting(cp.CategoryList, cp.Channels)
@@ -7056,6 +7028,33 @@ func runChannelEditWrite(st *store.Store, w channelEditSnapshot, form channelEdi
 		observed = fresh
 	}
 	return nil, observed, fmt.Errorf("%s", w.msgs.busyRetry)
+}
+
+// Keep the provider identity and explicit values together in the channel's
+// string-map record. A flag also represents an intentional clearing of a field.
+func recordChannelEPGOverrides(ch, original model.Channel, tvgID, tvgShift string) {
+	idChanged := strings.TrimSpace(tvgID) != strings.TrimSpace(original[model.KeyTvgID])
+	shiftChanged := strings.TrimSpace(tvgShift) != strings.TrimSpace(original[model.KeyTvgShift])
+	if !idChanged && !shiftChanged {
+		return
+	}
+	if ch[model.KeyEPGProviderSeed] == "" {
+		ch[model.KeyEPGProviderSeed] = original.EntryIdentitySeed()
+	}
+	if idChanged {
+		ch[model.KeyManualTvgID] = "1"
+	}
+	if shiftChanged {
+		ch[model.KeyManualTvgShift] = "1"
+	}
+}
+
+func copyChannelEPGField(dst, src model.Channel, key string) {
+	if value, ok := src[key]; ok {
+		dst[key] = value
+	} else {
+		delete(dst, key)
+	}
 }
 
 // channelMergeField is the Edit Channel 3-way field merge, shared by the synchronous and the
@@ -7408,6 +7407,9 @@ func (a *app) saveEditedChannelAsync(cur *model.Config, form channelEditForm) {
 				*target = *next
 				a.markConfigChannelsLoaded(w.cfgID)
 				a.bumpConfigRev(w.cfgID)
+				if idx := findEntryIndex(next.Channels, w.entryID, false); idx >= 0 {
+					a.applyPlayerChannelEPGEdit(w.cfgID, w.origSnap, next.Channels[idx])
+				}
 			}
 			if formCurrent {
 				a.editChModalOpen = false

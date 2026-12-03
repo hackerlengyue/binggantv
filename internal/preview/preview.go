@@ -119,6 +119,7 @@ type ThumbnailRequest struct {
 	RTSPOverTCP        bool
 	NoPreview          bool
 	Force              bool
+	SkipWhenQueueFull  bool // background work leaves existing queued captures in place
 	// SuppressReferer and SuppressUserAgent record that a Connection header in
 	// Headers nominated the field as hop-by-hop for this hop (RFC 9110 §7.6.1).
 	// RequestRefresh sets them after stripping the nominated fields, so neither
@@ -141,6 +142,11 @@ type LatencyEntry struct {
 	DelayMs   int
 	Reachable bool
 	ProbedAt  time.Time
+}
+
+// ExpiresAt is the deadline for reusing this measurement.
+func (e LatencyEntry) ExpiresAt() time.Time {
+	return e.ProbedAt.Add(latencyCacheTTL)
 }
 
 const (
@@ -2263,17 +2269,25 @@ func (m *Manager) InvalidateLatencies(keys []string) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	invalidated := false
 	for _, key := range keys {
 		if key == "" {
 			continue
 		}
-		delete(m.latencies, key)
+		if _, exists := m.latencies[key]; exists {
+			delete(m.latencies, key)
+			invalidated = true
+		}
 		if job := m.latInFlight[key]; job != nil {
 			delete(m.latInFlight, key)
+			invalidated = true
 			if job.cancel != nil {
 				job.cancel()
 			}
 		}
+	}
+	if invalidated {
+		m.probeRev.Add(1)
 	}
 	m.prunePendingLatencyLocked()
 }
@@ -4802,6 +4816,9 @@ func (m *Manager) enqueueThumbCapture(parentCtx context.Context, req ThumbnailRe
 		// A canceled capture may still be exiting. Its worker retains its
 		// concurrency slot but cannot publish over the replacement.
 	}
+	if req.SkipWhenQueueFull && len(m.pending) >= maxPendingThumbJobs {
+		return
+	}
 	// Bounded queue: drop the oldest queued key when full so continuous
 	// scrolling ends up with the newest visible channels queued.
 	for len(m.pending) >= maxPendingThumbJobs {
@@ -6060,8 +6077,9 @@ func (m *Manager) getLatencyLocked(key string) (LatencyEntry, bool) {
 	if !ok {
 		return LatencyEntry{}, false
 	}
-	if time.Since(e.ProbedAt) > latencyCacheTTL {
+	if !time.Now().Before(e.ExpiresAt()) {
 		delete(m.latencies, key)
+		m.probeRev.Add(1)
 		return LatencyEntry{}, false
 	}
 	return e, true

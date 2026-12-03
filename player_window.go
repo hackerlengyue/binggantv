@@ -188,6 +188,7 @@ type playerExtraState struct {
 	filterFocused              bool
 	epgSearchQuery             string
 	epgSearchHandle            ui.Handle
+	epgCompanionSearchHandle   ui.Handle
 	adjustFocusPending         bool
 	catchupEndedHandled        bool
 	catchupEndedReqID          uint64
@@ -1703,6 +1704,63 @@ func playerChannelWindowTitle(ch model.Channel) string {
 		return ""
 	}
 	return name + " — 饼干TV"
+}
+
+// applyPlayerChannelEPGEdit updates detached playback snapshots after a committed
+// editor save. Preserve the playback route and any EPG fields the edit left alone.
+func (a *app) applyPlayerChannelEPGEdit(cfgID string, original, updated model.Channel) {
+	if !a.player.sessionActive {
+		return
+	}
+	var changed []string
+	for _, key := range [...]string{model.KeyTvgID, model.KeyTvgName, model.KeyTvgShift} {
+		if original[key] != updated[key] {
+			changed = append(changed, key)
+		}
+	}
+	if len(changed) == 0 {
+		return
+	}
+	entryID := original.EntryID()
+	update := func(ch model.Channel) model.Channel {
+		next := ch.Clone()
+		routes := next.SubChannels()
+		for _, key := range changed {
+			copyChannelEPGField(next, updated, key)
+			for _, route := range routes {
+				if route != nil {
+					copyChannelEPGField(route, updated, key)
+				}
+			}
+		}
+		if len(routes) != 0 {
+			next.SetSubChannels(routes)
+		}
+		return next
+	}
+	playlist := a.player.playlist
+	copied := false
+	for i, ch := range playlist {
+		owner := a.player.configID
+		if i < len(a.player.playlistConfigIDs) {
+			owner = a.player.playlistConfigIDs[i]
+		}
+		if owner == cfgID && ch != nil && ch.EntryID() == entryID {
+			if !copied {
+				playlist = slices.Clone(playlist)
+				copied = true
+			}
+			playlist[i] = update(ch)
+		}
+	}
+	if copied {
+		a.player.playlist = playlist
+		a.playerExtra().invalidateChannelList()
+	}
+	if a.player.configID == cfgID && a.player.channel != nil && a.player.channel.EntryID() == entryID {
+		a.player.channel = update(a.player.channel)
+		a.reloadLiveSettingsEPG()
+	}
 }
 
 func (a *app) invalidatePendingEPG() {
@@ -10762,14 +10820,10 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 		return a.player.drawerOpen && a.player.drawerTab == 3 &&
 			(ex.filterInputHandle.Focused(c) || ex.filterInputHandle.FocusWithin(c))
 	}
-	isEPGSearchFocused := func() bool {
-		return a.player.drawerOpen && a.player.drawerTab == 1 &&
-			(ex.epgSearchHandle.Focused(c) || ex.epgSearchHandle.FocusWithin(c))
-	}
 	// Text entry in the drawer filter, EPG search and the DLNA sheet must never be hijacked
 	// by single-key player shortcuts (Space/M/H/F/-/= etc.).
 	blockPlayerHotkeys := func() bool {
-		return menuWasOpen || ex.fusionCalOpen || a.player.dlnaModalOpen || c.FocusTakesText() || isFilterFocused() || isEPGSearchFocused()
+		return menuWasOpen || ex.fusionCalOpen || a.player.dlnaModalOpen || c.FocusTakesText() || isFilterFocused() || ex.isEPGSearchFocused(c)
 	}
 	adjustingSubtitle := func() bool { return ex.subAdjustMode }
 	// miniChrome is true only for the real mini window: a fullscreen mini-mode
@@ -10948,7 +11002,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 			a.player.volumePopoverOpen = false
 		} else if isFilterFocused() && a.player.channelFilter != "" {
 			a.player.channelFilter = ""
-		} else if isEPGSearchFocused() && ex.epgSearchQuery != "" {
+		} else if ex.isEPGSearchFocused(c) && ex.epgSearchQuery != "" {
 			ex.epgSearchQuery = ""
 		} else if a.player.dlnaModalOpen {
 			a.player.dlnaModalOpen = false
@@ -12668,13 +12722,18 @@ func (a *app) closePlayerCompanionWindows() {
 	}
 }
 
+func (ex *playerExtraState) isEPGSearchFocused(c *ui.Context) bool {
+	return ex.epgSearchHandle.Focused(c) || ex.epgSearchHandle.FocusWithin(c) ||
+		ex.epgCompanionSearchHandle.Focused(c) || ex.epgCompanionSearchHandle.FocusWithin(c)
+}
+
 func (a *app) renderPlayerCompanionWindow(c *ui.Context, title, scrollKey string, body func()) {
 	_ = applyAPTVTheme(c, true, "")
 	lobeApplyLangDirection(c, a.settings.language)
 	tk := lobeTokens(c)
 	c.Root().Background(tk.BgLayout)
 	c.OnWindowShortcut(0, ui.KeyEscape, func() {
-		if c.ShortcutRepeated() {
+		if c.ShortcutRepeated() || (scrollKey == "pw-epg-win-scroll" && a.playerExtra().isEPGSearchFocused(c)) {
 			return
 		}
 		if c.WindowActive() {
@@ -12719,7 +12778,7 @@ func (a *app) playerInfoWindowView(c *ui.Context) {
 func (a *app) playerEPGWindowView(c *ui.Context) {
 	a.tickPlayerLiveEPG(c)
 	a.renderPlayerCompanionWindow(c, i18n.T(a.settings.language, "节目单"), "pw-epg-win-scroll", func() {
-		a.renderPlayerEPGDrawerPadded(c, 14, 16, 22, 16)
+		a.renderPlayerEPGDrawerPadded(c, &a.playerExtra().epgCompanionSearchHandle, 14, 16, 22, 16)
 	})
 }
 
@@ -13935,10 +13994,10 @@ func (a *app) renderPlayerEPGDays(c *ui.Context, tk *theme.Tokens, dayList []epg
 }
 
 func (a *app) renderPlayerEPGDrawer(c *ui.Context) {
-	a.renderPlayerEPGDrawerPadded(c, 0, 0, 0, 0)
+	a.renderPlayerEPGDrawerPadded(c, &a.playerExtra().epgSearchHandle, 0, 0, 0, 0)
 }
 
-func (a *app) renderPlayerEPGDrawerPadded(c *ui.Context, padTop, padRight, padBottom, padLeft float32) {
+func (a *app) renderPlayerEPGDrawerPadded(c *ui.Context, searchHandle *ui.Handle, padTop, padRight, padBottom, padLeft float32) {
 	tk := lobeTokens(c)
 	lang := i18n.ResolveLanguage(a.settings.language)
 	tr := func(key string) string { return i18n.TForLang(lang, key) }
@@ -13962,7 +14021,6 @@ func (a *app) renderPlayerEPGDrawerPadded(c *ui.Context, padTop, padRight, padBo
 		*scrolledReqID = a.player.loadReqID
 		*scrolledToLive = false
 		*scrolledDay = ""
-		ex.epgSearchQuery = ""
 		*searchedQuery = ""
 	}
 	diagAtFooter := ui.Local(guide, "diagnostics-at-footer", func() bool { return false })
@@ -14054,12 +14112,12 @@ func (a *app) renderPlayerEPGDrawerPadded(c *ui.Context, padTop, padRight, padBo
 			a.renderPlayerEPGDays(c, tk, dayList, dayBuckets, todayKey, diy)
 		}
 
-		if hasPrograms {
+		if hasPrograms || ex.epgSearchQuery != "" {
 			searchEl := field.SearchBar(c.Key("epg-program-search"), &ex.epgSearchQuery, field.SearchBarProps{
 				Placeholder: tr("搜索节目..."),
 				Variant:     field.InputFilled,
 				Size:        theme.Small,
-			}).Label(tr("搜索节目")).Bind(&ex.epgSearchHandle)
+			}).Label(tr("搜索节目")).Bind(searchHandle)
 			if ex.epgSearchQuery != "" {
 				searchEl.OnShortcut(0, ui.KeyEscape, func() {
 					if c.ShortcutRepeated() {

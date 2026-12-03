@@ -10059,7 +10059,7 @@ func TestChannelSortSearchEPGTranslationsAndArabicBidi(t *testing.T) {
 		"清空历史",
 		"移除此记录",
 		"EPG 时区偏移 (tvg-shift)",
-		"EPG 时区偏移必须为 -24 至 +24 之间的数字（小时）",
+		"EPG 时区偏移必须为 -168 至 +168 之间的数字（小时）",
 		"搜索节目",
 		"搜索节目...",
 		"找到 %d / %d 档节目",
@@ -10087,7 +10087,7 @@ func TestChannelSortSearchEPGTranslationsAndArabicBidi(t *testing.T) {
 		"找到 %d / %d 档节目",
 		"未找到包含「%s」的节目",
 		"EPG 时区偏移 (tvg-shift)",
-		"EPG 时区偏移必须为 -24 至 +24 之间的数字（小时）",
+		"EPG 时区偏移必须为 -168 至 +168 之间的数字（小时）",
 		"仅看 IPv6",
 		"仅看高清/4K",
 	} {

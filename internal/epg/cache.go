@@ -1210,7 +1210,7 @@ func (m *Manager) hasFreshDIYPSchedule(spec SourceSpec, now time.Time, maxAge ti
 // overlap the shifted request window and meet the cache TTL. For today's
 // schedule, the foreground interval can shorten that TTL.
 func (m *Manager) hasFreshDIYPScheduleForChannel(spec SourceSpec, ch model.Channel, day time.Time, explicit bool, now time.Time, maxAge time.Duration) bool {
-	shift, _ := parseTVGShift(ch[model.KeyTvgShift])
+	shift, _ := ParseTVGShift(ch[model.KeyTvgShift])
 	dayStart := civilDayStart(day, day.Location())
 	start, end := dayStart.Add(-shift), addCivilDays(dayStart, 1).Add(-shift)
 	// The provider's day is the requester's day shifted by tvg-shift and can

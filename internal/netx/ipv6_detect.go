@@ -229,24 +229,32 @@ func (d *IPv6Detector) finishIPv6Flight(host string, flight *ipv6Flight) {
 // a literal nor a fresh cache entry, letting the UI show a "checking" state and
 // schedule a background HasIPv6 call.
 func (d *IPv6Detector) CachedHasIPv6(rawURL string) (hasIPv6 bool, known bool) {
+	hasIPv6, known, _ = d.CachedHasIPv6Until(rawURL)
+	return
+}
+
+// CachedHasIPv6Until also returns the deadline of a cached hostname answer.
+// Literal addresses have no cache deadline.
+func (d *IPv6Detector) CachedHasIPv6Until(rawURL string) (hasIPv6 bool, known bool, expires time.Time) {
 	if d == nil {
-		return false, false
+		return false, false, time.Time{}
 	}
 	if IsIPv6LiteralURL(rawURL) {
-		return true, true
+		return true, true, time.Time{}
 	}
 
 	host := ipv6NormalizeHost(ipv6HostFromURL(rawURL))
 	if host == "" {
-		return false, false
+		return false, false, time.Time{}
 	}
 	if _, err := netip.ParseAddr(host); err == nil {
-		return false, true
+		return false, true, time.Time{}
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.defaultsLocked()
-	return d.cachedValueLocked(host)
+	hasIPv6, known = d.cachedValueLocked(host)
+	return hasIPv6, known, d.cache[host].expires
 }
 
 // cachedValueLocked returns a fresh cached answer, evicting an expired entry.

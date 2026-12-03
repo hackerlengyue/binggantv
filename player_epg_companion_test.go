@@ -316,16 +316,65 @@ func TestPlayerEPGDrawerProgramKeywordSearch(t *testing.T) {
 		t.Fatalf("expected 清除搜索 to clear query, got %q", a.playerExtra().epgSearchQuery)
 	}
 
-	// Switching channels resets the EPG search query.
+	// Reconnecting preserves the query. A channel/route reset clears it.
 	a.playerExtra().epgSearchQuery = "news"
 	a.player.loadReqID++
 	view.Frame()
-	if a.playerExtra().epgSearchQuery != "" {
-		t.Fatalf("expected channel switch to reset epgSearchQuery, got %q", a.playerExtra().epgSearchQuery)
+	if a.playerExtra().epgSearchQuery != "news" {
+		t.Fatalf("reconnect changed epgSearchQuery to %q", a.playerExtra().epgSearchQuery)
 	}
 	a.playerExtra().epgSearchQuery = "sci-fi"
 	a.resetPlayerEPGDateSelection()
 	if a.playerExtra().epgSearchQuery != "" {
 		t.Fatalf("expected resetPlayerEPGDateSelection to clear epgSearchQuery, got %q", a.playerExtra().epgSearchQuery)
+	}
+}
+
+func TestPlayerEPGQuerySurvivesMountAndEmptyDay(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	a.settings.language = "简体中文"
+	a.player.loadReqID = 1
+	a.player.channel = model.Channel{model.KeyName: "News"}
+	a.player.epgResult = &epg.LookupResult{Programs: []epg.Programme{{Title: "Daily news"}}}
+	ex := a.playerExtra()
+	ex.epgSearchQuery = "news"
+	closed := false
+	a.closePlayerCompanionsFn = func() { closed = true }
+	drawerFocused, companionFocused := false, false
+	drawer := ui.NewTester(func(c *ui.Context) {
+		ui.Column(c).Fill().Children(func() { a.renderPlayerEPGDrawer(c) })
+		drawerFocused = ex.isEPGSearchFocused(c)
+	}, 380, 640)
+	companion := ui.NewTester(func(c *ui.Context) {
+		a.playerEPGWindowView(c)
+		companionFocused = ex.isEPGSearchFocused(c)
+	}, 380, 640)
+	drawer.Frame()
+	if err := drawer.Click("搜索节目"); err != nil {
+		t.Fatal(err)
+	}
+	companion.Frame()
+	drawer.Frame()
+	if ex.epgSearchQuery != "news" || !drawerFocused {
+		t.Fatalf("mount affected drawer query or focus: %q, %v", ex.epgSearchQuery, drawerFocused)
+	}
+	a.player.loadReqID++
+	a.player.epgResult = &epg.LookupResult{}
+	ex.epgSourcesDIYPAvailable = true
+	ex.epgSelectedDate = playerEPGNow().AddDate(0, 0, -1)
+	companion.Frame()
+	if ex.epgSearchQuery != "news" {
+		t.Fatalf("reconnect/date update changed query: %q", ex.epgSearchQuery)
+	}
+	if err := companion.Click("搜索节目"); err != nil {
+		t.Fatalf("empty date hid active search: %v", err)
+	}
+	if !companionFocused {
+		t.Fatal("companion search focus was not detected")
+	}
+	companion.Key(0, ui.KeyEscape)
+	if closed || ex.epgSearchQuery != "" {
+		t.Fatalf("Escape should clear the search without closing: closed=%v, query=%q", closed, ex.epgSearchQuery)
 	}
 }
