@@ -1564,3 +1564,222 @@ func TestBackupPlaybackProgressRespectsMergeTimestamp(t *testing.T) {
 		})
 	}
 }
+
+// TestBackupWebDAVConfigStaysDeviceLocal pins the split introduced after the Batch C
+// review: the WebDAV connection lives in its own kv_settings row, is never exported, and
+// survives both merge and replace restores.
+func TestBackupWebDAVConfigStaysDeviceLocal(t *testing.T) {
+	src, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	if err := src.SaveConfig(&model.Config{ID: "backup-src", Title: "Source", Type: model.ConfigTypeBlank}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := src.ExportBackup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const deviceSecret = "device-test-secret-a"
+	localFields := map[string]string{
+		"endpointURL": "https://dav.example.test/dav/",
+		"username":    "alice",
+		"Password":    deviceSecret,
+		"remotePath":  "backup.json",
+	}
+	localJSON, err := jsonv2.Marshal(localFields)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := string(localJSON)
+	dst, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	if err := dst.SaveDeviceLocalSetting(WebDAVLocalSettingKey, local); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []BackupRestoreMode{BackupRestoreMerge, BackupRestoreReplace} {
+		t.Run(string(mode), func(t *testing.T) {
+			if _, err := dst.ImportBackup(raw, mode); err != nil {
+				t.Fatalf("ImportBackup(%s): %v", mode, err)
+			}
+			got, ok, err := dst.GetSetting(WebDAVLocalSettingKey)
+			if err != nil || !ok || got != local {
+				t.Fatalf("device-local WebDAV settings after %s = %q, present=%t, err=%v", mode, got, ok, err)
+			}
+			exported, err := dst.ExportBackup()
+			if err != nil {
+				t.Fatalf("ExportBackup after %s: %v", mode, err)
+			}
+			for _, secret := range []string{WebDAVLocalSettingKey, deviceSecret, "dav.example.test"} {
+				if strings.Contains(string(exported), secret) {
+					t.Fatalf("export after %s leaked %q: %s", mode, secret, exported)
+				}
+			}
+		})
+	}
+}
+
+// TestBackupCannotImportDeviceLocalWebDAVKey makes sure a hand-edited or hostile payload
+// cannot overwrite the local connection.
+func TestBackupCannotImportDeviceLocalWebDAVKey(t *testing.T) {
+	src, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	if err := src.SaveConfig(&model.Config{ID: "backup-src", Title: "Source", Type: model.ConfigTypeBlank}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := src.ExportBackup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var top map[string]any
+	if err := jsonv2.Unmarshal(raw, &top); err != nil {
+		t.Fatal(err)
+	}
+	settings, ok := top["settings"].(map[string]any)
+	if !ok {
+		t.Fatalf("settings section = %T", top["settings"])
+	}
+	settings[WebDAVLocalSettingKey] = `{"endpointURL":"https://attacker.example/"}`
+	mutated, err := jsonv2.Marshal(top)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const local = `{"endpointURL":"https://dav.example.test/dav/","username":"alice"}`
+	dst, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	if err := dst.SaveDeviceLocalSetting(WebDAVLocalSettingKey, local); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dst.ImportBackup(mutated, BackupRestoreReplace); err != nil {
+		t.Fatalf("ImportBackup: %v", err)
+	}
+	got, ok, err := dst.GetSetting(WebDAVLocalSettingKey)
+	if err != nil || !ok || got != local {
+		t.Fatalf("imported payload overwrote device-local WebDAV settings: %q, present=%t, err=%v", got, ok, err)
+	}
+}
+
+// TestBackupScrubsLegacyWebDAVUIState accepts a backup written by the first WebDAV build
+// and strips its plaintext credentials from the restored ui_state_v1.
+func TestBackupScrubsLegacyWebDAVUIState(t *testing.T) {
+	const legacySecret = "legacy-test-secret-b"
+	src, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	if err := src.SaveConfig(&model.Config{ID: "backup-src", Title: "Source", Type: model.ConfigTypeBlank}); err != nil {
+		t.Fatal(err)
+	}
+	if err := src.SetSetting(uiStateSettingKey, `{"appearance":"跟随系统"}`); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := src.ExportBackup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var top map[string]any
+	if err := jsonv2.Unmarshal(raw, &top); err != nil {
+		t.Fatal(err)
+	}
+	settings := top["settings"].(map[string]any)
+	var uiState map[string]any
+	if err := jsonv2.Unmarshal([]byte(settings[uiStateSettingKey].(string)), &uiState); err != nil {
+		t.Fatal(err)
+	}
+	uiState["webdavEndpointURL"] = "https://dav.example.test/dav/"
+	uiState["webdavUsername"] = "alice"
+	uiState["webdavPassword"] = legacySecret
+	uiState["webdavRemotePath"] = "/nested/backup.json"
+	encoded, err := jsonv2.Marshal(uiState)
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings[uiStateSettingKey] = string(encoded)
+	mutated, err := jsonv2.Marshal(top)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dst, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	if _, err := dst.ImportBackup(mutated, BackupRestoreReplace); err != nil {
+		t.Fatalf("ImportBackup rejected a legacy WebDAV ui_state: %v", err)
+	}
+	restored, _, err := dst.GetSetting(uiStateSettingKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range legacyWebDAVUIStateFields {
+		if strings.Contains(restored, `"`+field+`"`) {
+			t.Fatalf("restored ui_state_v1 kept %s: %s", field, restored)
+		}
+	}
+	if strings.Contains(restored, legacySecret) {
+		t.Fatalf("restored ui_state_v1 kept the plaintext credential: %s", restored)
+	}
+	exported, err := dst.ExportBackup()
+	if err != nil {
+		t.Fatalf("ExportBackup: %v", err)
+	}
+	if strings.Contains(string(exported), legacySecret) {
+		t.Fatalf("export leaked the legacy WebDAV credential")
+	}
+}
+
+// TestExportScrubsLegacyWebDAVFieldsFromLocalUIState covers an upgraded local store that
+// still carries the old fields in ui_state_v1: export must succeed and drop them, even
+// when the draft value would previously have failed backup validation.
+func TestExportScrubsLegacyWebDAVFieldsFromLocalUIState(t *testing.T) {
+	const draftSecret = "draft-test-secret-c"
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.SaveConfig(&model.Config{ID: "cfg", Title: "Config", Type: model.ConfigTypeBlank}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSetting(uiStateSettingKey, `{"appearance":"跟随系统"}`); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := st.ExportBackup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var top map[string]any
+	if err := jsonv2.Unmarshal(raw, &top); err != nil {
+		t.Fatal(err)
+	}
+	uiState := top["settings"].(map[string]any)[uiStateSettingKey].(string)
+	err = st.SetSetting(uiStateSettingKey, strings.TrimSuffix(strings.TrimSpace(uiState), "}")+
+		`,"webdavEndpointURL":"dav.example.test/dav","webdavRemotePath":"/backup.json","webdavPassword":"`+draftSecret+`"}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exported, err := st.ExportBackup()
+	if err != nil {
+		t.Fatalf("ExportBackup rejected a legacy draft: %v", err)
+	}
+	for _, secret := range []string{"webdavRemotePath", draftSecret, "dav.example.test"} {
+		if strings.Contains(string(exported), secret) {
+			t.Fatalf("export kept %q: %s", secret, exported)
+		}
+	}
+}

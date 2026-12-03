@@ -3659,6 +3659,34 @@ func (s *Store) SetSetting(key, val string) error {
 	return nil
 }
 
+// SaveDeviceLocalSetting writes a device-local key that must never enter a backup payload.
+// It deliberately does not advance the UI settings revision: the value is not part of
+// ui_state_v1 and no persisted-settings compare-and-swap depends on it. The write shares
+// settingsMu with ImportBackup, so a Replace restore can never delete the table between a
+// local write and its commit, and ImportBackup preserves the value inside its transaction.
+func (s *Store) SaveDeviceLocalSetting(key, val string) error {
+	if s == nil || s.db == nil {
+		return errors.New("store is closed")
+	}
+	if isReservedSettingKey(key) || isBackupSettingKey(key) {
+		return fmt.Errorf("cannot store backup setting as device-local: %q", key)
+	}
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(
+		`INSERT INTO kv_settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
+		key, val,
+	); err != nil {
+		return err
+	}
+	return s.finishSensitiveWrite(tx.Commit())
+}
+
 // DeleteSetting removes one key from kv_settings without touching other persisted keys. The
 // delete and the settings revision bump share one transaction.
 func (s *Store) DeleteSetting(key string) error {
@@ -3689,9 +3717,10 @@ func (s *Store) DeleteSetting(key string) error {
 }
 
 // ResetSettings clears only kv_settings without touching configs or favorites. Internal
-// bookkeeping keys are preserved so resetting user settings can never let a stale CAS write
-// match a revision issued earlier, lose the persistent settings revision, or re-trigger
-// completed startup migrations.
+// bookkeeping keys and the device-local WebDAV sync configuration are preserved so
+// resetting user settings can never let a stale CAS write match a revision issued earlier,
+// lose the persistent settings revision, re-trigger completed startup migrations, or erase
+// credentials that are not part of the app's preference payload.
 func (s *Store) ResetSettings() error {
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
@@ -3701,8 +3730,8 @@ func (s *Store) ResetSettings() error {
 	}
 	defer tx.Rollback()
 	if _, err := tx.Exec(
-		`DELETE FROM kv_settings WHERE k NOT IN (?, ?, ?, ?, ?)`,
-		configRevSeqKey, headerKeyMigrationVersionKey, uiStateRevKey, checkpointIdentityMigrationKey, blockedLegacyProgressOwnersKey,
+		`DELETE FROM kv_settings WHERE k NOT IN (?, ?, ?, ?, ?, ?)`,
+		configRevSeqKey, headerKeyMigrationVersionKey, uiStateRevKey, checkpointIdentityMigrationKey, blockedLegacyProgressOwnersKey, WebDAVLocalSettingKey,
 	); err != nil {
 		return err
 	}

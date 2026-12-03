@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -40,53 +41,84 @@ func requireWebDAVBasicAuth(t *testing.T, r *http.Request, wantUser, wantPass st
 	}
 }
 
-func TestWebDAVTestConnectionMethodsAndFallback(t *testing.T) {
-	t.Run("options 200", func(t *testing.T) {
-		var gotMethod, gotPath string
+// webDAVTestMultistatus is a minimal Depth: 0 PROPFIND reply for the endpoint folder.
+const webDAVTestMultistatus = `<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`
+
+func TestWebDAVTestConnectionProbesWithPropfind(t *testing.T) {
+	t.Run("propfind 207", func(t *testing.T) {
+		var gotMethod, gotPath, gotDepth, gotType, gotBody string
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			gotMethod, gotPath = r.Method, r.URL.Path
+			gotDepth, gotType = r.Header.Get("Depth"), r.Header.Get("Content-Type")
+			body, _ := io.ReadAll(r.Body)
+			gotBody = string(body)
 			requireWebDAVBasicAuth(t, r, "alice", "s3cret-dav-pw")
+			w.WriteHeader(http.StatusMultiStatus)
+			_, _ = io.WriteString(w, webDAVTestMultistatus)
+		}))
+		defer ts.Close()
+		if err := TestWebDAVConnection(context.Background(), ts.Client(), webDAVTestConfig(ts.URL)); err != nil {
+			t.Fatalf("TestWebDAVConnection: %v", err)
+		}
+		if gotMethod != "PROPFIND" || gotPath != "/dav/" {
+			t.Fatalf("probe = %s %s, want PROPFIND /dav/", gotMethod, gotPath)
+		}
+		if gotDepth != "0" {
+			t.Fatalf("Depth = %q, want 0", gotDepth)
+		}
+		if !strings.Contains(gotType, "application/xml") {
+			t.Fatalf("Content-Type = %q, want application/xml", gotType)
+		}
+		if !strings.Contains(gotBody, "propfind") || !strings.Contains(gotBody, "DAV:") {
+			t.Fatalf("PROPFIND body = %q, want a DAV propfind document", gotBody)
+		}
+	})
+
+	t.Run("plain 200 is not WebDAV", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusOK)
 		}))
 		defer ts.Close()
-		if err := TestWebDAVConnection(context.Background(), ts.Client(), webDAVTestConfig(ts.URL)); err != nil {
-			t.Fatalf("TestWebDAVConnection: %v", err)
-		}
-		if gotMethod != http.MethodOptions || gotPath != "/dav/" {
-			t.Fatalf("probe = %s %s, want OPTIONS /dav/", gotMethod, gotPath)
+		err := TestWebDAVConnection(context.Background(), ts.Client(), webDAVTestConfig(ts.URL))
+		if !errors.Is(err, ErrWebDAVNotWebDAV) {
+			t.Fatalf("error = %v, want ErrWebDAVNotWebDAV", err)
 		}
 	})
 
-	t.Run("options 207", func(t *testing.T) {
+	t.Run("multistatus without resources", func(t *testing.T) {
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusMultiStatus)
+			_, _ = io.WriteString(w, `<d:multistatus xmlns:d="DAV:"></d:multistatus>`)
 		}))
 		defer ts.Close()
-		if err := TestWebDAVConnection(context.Background(), ts.Client(), webDAVTestConfig(ts.URL)); err != nil {
-			t.Fatalf("TestWebDAVConnection: %v", err)
+		err := TestWebDAVConnection(context.Background(), ts.Client(), webDAVTestConfig(ts.URL))
+		if !errors.Is(err, ErrWebDAVRequestFailed) {
+			t.Fatalf("error = %v, want ErrWebDAVRequestFailed", err)
 		}
 	})
 
-	t.Run("propfind fallback", func(t *testing.T) {
-		var methods []string
-		var depth string
+	t.Run("multistatus error status", func(t *testing.T) {
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			methods = append(methods, r.Method)
-			requireWebDAVBasicAuth(t, r, "alice", "s3cret-dav-pw")
-			if r.Method == "PROPFIND" {
-				depth = r.Header.Get("Depth")
-				w.WriteHeader(http.StatusMultiStatus)
-				return
-			}
-			w.WriteHeader(http.StatusMethodNotAllowed)
+			w.WriteHeader(http.StatusMultiStatus)
+			_, _ = io.WriteString(w, `<d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/</d:href><d:status>HTTP/1.1 403 Forbidden</d:status></d:response></d:multistatus>`)
 		}))
 		defer ts.Close()
-		if err := TestWebDAVConnection(context.Background(), ts.Client(), webDAVTestConfig(ts.URL)); err != nil {
-			t.Fatalf("TestWebDAVConnection: %v", err)
+		err := TestWebDAVConnection(context.Background(), ts.Client(), webDAVTestConfig(ts.URL))
+		if !errors.Is(err, ErrWebDAVRequestFailed) {
+			t.Fatalf("error = %v, want ErrWebDAVRequestFailed", err)
 		}
-		want := []string{http.MethodOptions, "PROPFIND"}
-		if len(methods) != 2 || methods[0] != want[0] || methods[1] != want[1] || depth != "0" {
-			t.Fatalf("methods=%v depth=%q, want %v Depth 0", methods, depth, want)
+	})
+
+	t.Run("invalid xml", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusMultiStatus)
+			_, _ = io.WriteString(w, `<not-xml`)
+		}))
+		defer ts.Close()
+		err := TestWebDAVConnection(context.Background(), ts.Client(), webDAVTestConfig(ts.URL))
+		if !errors.Is(err, ErrWebDAVRequestFailed) {
+			t.Fatalf("error = %v, want ErrWebDAVRequestFailed", err)
 		}
 	})
 
@@ -97,8 +129,9 @@ func TestWebDAVTestConnectionMethodsAndFallback(t *testing.T) {
 	}{
 		{"unauthorized", http.StatusUnauthorized, ErrWebDAVUnauthorized},
 		{"forbidden", http.StatusForbidden, ErrWebDAVForbidden},
-		{"not found", http.StatusNotFound, ErrWebDAVNotFound},
+		{"missing folder", http.StatusNotFound, ErrWebDAVEndpointNotFound},
 		{"server error", http.StatusInternalServerError, ErrWebDAVRequestFailed},
+		{"method not allowed", http.StatusMethodNotAllowed, ErrWebDAVRequestFailed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -108,6 +141,11 @@ func TestWebDAVTestConnectionMethodsAndFallback(t *testing.T) {
 			err := TestWebDAVConnection(context.Background(), ts.Client(), webDAVTestConfig(ts.URL))
 			if !errors.Is(err, tc.want) {
 				t.Fatalf("error = %v, want errors.Is %v", err, tc.want)
+			}
+			if tc.status == http.StatusNotFound {
+				if errors.Is(err, ErrWebDAVNotFound) {
+					t.Fatalf("probe 404 reported as a missing backup file: %v", err)
+				}
 			}
 		})
 	}
@@ -132,6 +170,9 @@ func TestWebDAVTestConnectionMethodsAndFallback(t *testing.T) {
 		err := TestWebDAVConnection(ctx, ts.Client(), webDAVTestConfig(ts.URL))
 		if !errors.Is(err, ErrWebDAVNetwork) {
 			t.Fatalf("error = %v, want ErrWebDAVNetwork", err)
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("error = %v, want the cancellation to stay classifiable", err)
 		}
 	})
 }
@@ -207,9 +248,100 @@ func TestWebDAVUploadBackup(t *testing.T) {
 		mu.Lock()
 		got := strings.Join(calls, ",")
 		mu.Unlock()
-		want := "PUT /dav/nested/binggantv-backup.json,MKCOL /dav/nested/,PUT /dav/nested/binggantv-backup.json"
+		want := "PUT /dav/nested/binggantv-backup.json,MKCOL /dav/,MKCOL /dav/nested/,PUT /dav/nested/binggantv-backup.json"
 		if got != want {
 			t.Fatalf("calls = %s, want %s", got, want)
+		}
+	})
+
+	t.Run("404 creates every ancestor in order", func(t *testing.T) {
+		var mu sync.Mutex
+		var calls []string
+		putCount := 0
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			calls = append(calls, r.Method+" "+r.URL.Path)
+			if r.Method == http.MethodPut {
+				putCount++
+			}
+			count := putCount
+			mu.Unlock()
+			switch {
+			case r.Method == http.MethodPut && count == 1:
+				w.WriteHeader(http.StatusNotFound)
+			case r.Method == "MKCOL":
+				w.WriteHeader(http.StatusCreated)
+			case r.Method == http.MethodPut:
+				w.WriteHeader(http.StatusCreated)
+			default:
+				w.WriteHeader(http.StatusMethodNotAllowed)
+			}
+		}))
+		defer ts.Close()
+		cfg := webDAVTestConfig(ts.URL)
+		cfg.RemotePath = "a/b/backup.json"
+		if err := UploadWebDAVBackup(context.Background(), ts.Client(), cfg, payload); err != nil {
+			t.Fatalf("UploadWebDAVBackup: %v", err)
+		}
+		mu.Lock()
+		got := strings.Join(calls, ",")
+		mu.Unlock()
+		want := "PUT /dav/a/b/backup.json,MKCOL /dav/,MKCOL /dav/a/,MKCOL /dav/a/b/,PUT /dav/a/b/backup.json"
+		if got != want {
+			t.Fatalf("calls = %s, want %s", got, want)
+		}
+	})
+
+	t.Run("unexpected success status rejected", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusAccepted)
+		}))
+		defer ts.Close()
+		err := UploadWebDAVBackup(context.Background(), ts.Client(), webDAVTestConfig(ts.URL), payload)
+		if !errors.Is(err, ErrWebDAVRequestFailed) {
+			t.Fatalf("error = %v, want ErrWebDAVRequestFailed", err)
+		}
+	})
+
+	t.Run("method-changing redirect rejected", func(t *testing.T) {
+		var gotGet bool
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodGet {
+				gotGet = true
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			http.Redirect(w, r, "/moved.json", http.StatusFound)
+		}))
+		defer ts.Close()
+		err := UploadWebDAVBackup(context.Background(), ts.Client(), webDAVTestConfig(ts.URL), payload)
+		if !errors.Is(err, ErrWebDAVUnsafeRedirect) {
+			t.Fatalf("error = %v, want ErrWebDAVUnsafeRedirect", err)
+		}
+		if gotGet {
+			t.Fatal("the 302 was followed as a GET, replaying the upload as a download")
+		}
+	})
+
+	t.Run("cross-origin 307 rejected before body replay", func(t *testing.T) {
+		var targetHits int
+		var targetBody []byte
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHits++
+			targetBody, _ = io.ReadAll(r.Body)
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		defer target.Close()
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL+"/steal", http.StatusTemporaryRedirect)
+		}))
+		defer origin.Close()
+		err := UploadWebDAVBackup(context.Background(), origin.Client(), webDAVTestConfig(origin.URL), payload)
+		if !errors.Is(err, ErrWebDAVUnsafeRedirect) {
+			t.Fatalf("error = %v, want ErrWebDAVUnsafeRedirect", err)
+		}
+		if targetHits != 0 {
+			t.Fatalf("redirect target received %d requests and body %q", targetHits, targetBody)
 		}
 	})
 
@@ -270,6 +402,19 @@ func TestWebDAVDownloadBackup(t *testing.T) {
 		}
 	})
 
+	t.Run("partial content rejected", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Range", "bytes 0-4/10")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("01234"))
+		}))
+		defer ts.Close()
+		_, err := DownloadWebDAVBackup(context.Background(), ts.Client(), webDAVTestConfig(ts.URL))
+		if !errors.Is(err, ErrWebDAVRequestFailed) {
+			t.Fatalf("error = %v, want ErrWebDAVRequestFailed", err)
+		}
+	})
+
 	t.Run("declared content length over cap", func(t *testing.T) {
 		client := &http.Client{Transport: webDAVRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 			return &http.Response{
@@ -302,23 +447,27 @@ func TestWebDAVDownloadBackup(t *testing.T) {
 	})
 }
 
-func TestWebDAVRedirectStripsAuthorization(t *testing.T) {
+func TestWebDAVDownloadCrossOriginRedirectStripsAuthorization(t *testing.T) {
 	var targetAuth string
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		targetAuth = r.Header.Get("Authorization")
-		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"version":2}`))
 	}))
 	defer target.Close()
 
 	var originAuth string
 	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		originAuth = r.Header.Get("Authorization")
-		http.Redirect(w, r, target.URL+"/dav/", http.StatusFound)
+		http.Redirect(w, r, target.URL+"/backup.json", http.StatusFound)
 	}))
 	defer origin.Close()
 
-	if err := TestWebDAVConnection(context.Background(), origin.Client(), webDAVTestConfig(origin.URL)); err != nil {
-		t.Fatalf("TestWebDAVConnection: %v", err)
+	got, err := DownloadWebDAVBackup(context.Background(), origin.Client(), webDAVTestConfig(origin.URL))
+	if err != nil {
+		t.Fatalf("DownloadWebDAVBackup: %v", err)
+	}
+	if !bytes.Equal(got, []byte(`{"version":2}`)) {
+		t.Fatalf("downloaded %q", got)
 	}
 	if originAuth == "" {
 		t.Fatal("initial same-origin request lost Basic auth")
@@ -328,22 +477,95 @@ func TestWebDAVRedirectStripsAuthorization(t *testing.T) {
 	}
 }
 
-func TestWebDAVSameOriginRedirectKeepsAuthorization(t *testing.T) {
-	var redirectedAuth string
+func TestWebDAVSameOrigin307KeepsMethodAndAuthorization(t *testing.T) {
+	var redirectedMethod, redirectedAuth string
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/dav/" {
-			http.Redirect(w, r, "/moved/", http.StatusFound)
+			http.Redirect(w, r, "/moved/", http.StatusTemporaryRedirect)
 			return
 		}
+		redirectedMethod = r.Method
 		redirectedAuth = r.Header.Get("Authorization")
-		w.WriteHeader(http.StatusOK)
+		w.WriteHeader(http.StatusMultiStatus)
+		_, _ = io.WriteString(w, webDAVTestMultistatus)
 	}))
 	defer ts.Close()
 	if err := TestWebDAVConnection(context.Background(), ts.Client(), webDAVTestConfig(ts.URL)); err != nil {
 		t.Fatalf("TestWebDAVConnection: %v", err)
 	}
+	if redirectedMethod != "PROPFIND" {
+		t.Fatalf("redirected method = %q, want PROPFIND", redirectedMethod)
+	}
 	if redirectedAuth == "" {
 		t.Fatal("same-origin redirect dropped Basic auth")
+	}
+}
+
+func TestWebDAVRedirectPolicy(t *testing.T) {
+	endpoint := mustParseURL(t, "https://dav.example.test/dav/")
+	client := webDAVHTTPClient(nil, endpoint)
+	check := func(method, target string, viaMethod, viaURL string) error {
+		t.Helper()
+		via := []*http.Request{{Method: viaMethod, URL: mustParseURL(t, viaURL)}}
+		req := &http.Request{Method: method, URL: mustParseURL(t, target), Header: make(http.Header)}
+		req.Header.Set("Authorization", "Basic abc")
+		return client.CheckRedirect(req, via)
+	}
+
+	if err := check(http.MethodPut, "https://other.example.test/x", http.MethodPut, "https://dav.example.test/dav/backup.json"); !errors.Is(err, ErrWebDAVUnsafeRedirect) {
+		t.Fatalf("cross-origin PUT redirect error = %v, want ErrWebDAVUnsafeRedirect", err)
+	}
+	if err := check(http.MethodGet, "https://other.example.test/x", http.MethodGet, "https://dav.example.test/dav/backup.json"); err != nil {
+		t.Fatalf("cross-origin GET redirect error = %v, want nil", err)
+	}
+	if err := check(http.MethodGet, "https://dav.example.test/dav/moved.json", http.MethodPut, "https://dav.example.test/dav/backup.json"); !errors.Is(err, ErrWebDAVUnsafeRedirect) {
+		t.Fatalf("same-origin method change error = %v, want ErrWebDAVUnsafeRedirect", err)
+	}
+	if err := check(http.MethodPut, "https://dav.example.test/dav/moved.json", http.MethodPut, "https://dav.example.test/dav/backup.json"); err != nil {
+		t.Fatalf("same-origin 307 PUT error = %v, want nil", err)
+	}
+	if err := check(http.MethodGet, "http://169.254.169.254/latest/meta-data/", http.MethodGet, "https://dav.example.test/dav/backup.json"); !errors.Is(err, ErrWebDAVUnsafeRedirect) {
+		t.Fatalf("restricted target error = %v, want ErrWebDAVUnsafeRedirect", err)
+	}
+	if err := check(http.MethodGet, "https://dav.example.test/dav/moved.json", http.MethodGet, "https://dav.example.test/dav/backup.json"); err != nil {
+		t.Fatalf("same-origin GET redirect error = %v, want nil", err)
+	}
+}
+
+func mustParseURL(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatalf("url.Parse(%q): %v", raw, err)
+	}
+	return u
+}
+
+func TestWebDAVOperationDeadline(t *testing.T) {
+	start := time.Now()
+	long, cancel := context.WithTimeout(context.Background(), time.Hour)
+	defer cancel()
+	ctx, cancelOp := webDAVContext(long)
+	defer cancelOp()
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		t.Fatal("operation context has no deadline")
+	}
+	if remaining := deadline.Sub(start); remaining > DefaultWebDAVTimeout+time.Second {
+		t.Fatalf("long caller deadline was not clamped: %v", remaining)
+	}
+	if remaining := deadline.Sub(start); remaining < DefaultWebDAVTimeout-time.Second {
+		t.Fatalf("operation deadline is shorter than the cap: %v", remaining)
+	}
+
+	short, cancelShort := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelShort()
+	preserved, cancelPreserved := webDAVContext(short)
+	defer cancelPreserved()
+	gotDeadline, gotOK := preserved.Deadline()
+	wantDeadline, wantOK := short.Deadline()
+	if !gotOK || !wantOK || !gotDeadline.Equal(wantDeadline) {
+		t.Fatalf("shorter caller deadline changed: got %v (%t), want %v (%t)", gotDeadline, gotOK, wantDeadline, wantOK)
 	}
 }
 
@@ -375,6 +597,9 @@ func TestWebDAVConfigValidation(t *testing.T) {
 		{"https://dav.example.test/dav?token=1", ErrWebDAVInvalidConfig},
 		{"https://dav.example.test/dav#frag", ErrWebDAVInvalidConfig},
 		{"https://dav.example.test/dav/../etc", ErrWebDAVInvalidConfig},
+		{"https://dav.example.test/dav/team%2Fproject/", ErrWebDAVInvalidConfig},
+		{"https://dav.example.test/dav/team%2fproject/", ErrWebDAVInvalidConfig},
+		{"https://dav.example.test/dav/team%5Cproject/", ErrWebDAVInvalidConfig},
 		{"https://dav.example.test:99999/dav", ErrWebDAVInvalidConfig},
 		{"https://dav.example.test:/dav", ErrWebDAVInvalidConfig},
 		{"https://dav.example.test/dav\n", ErrWebDAVInvalidConfig},
@@ -405,6 +630,8 @@ func TestWebDAVConfigValidation(t *testing.T) {
 		{"/", "", true},
 		{"a?b.json", "", true},
 		{"a#b.json", "", true},
+		{"a%2Fb.json", "", true},
+		{"a%5cb.json", "", true},
 	}
 	for _, tc := range remoteCases {
 		got, err := normalizeWebDAVRemotePath(tc.raw)
@@ -495,20 +722,37 @@ func TestWebDAVErrorsNeverLeakCredentials(t *testing.T) {
 		_, err := DownloadWebDAVBackup(context.Background(), ts.Client(), local)
 		assertScrubbed(t, err)
 	})
+
+	t.Run("redirect location is scrubbed", func(t *testing.T) {
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		defer target.Close()
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, target.URL+"/steal?token="+pass, http.StatusTemporaryRedirect)
+		}))
+		defer ts.Close()
+		local := cfg
+		local.EndpointURL = ts.URL + "/dav/"
+		err := UploadWebDAVBackup(context.Background(), ts.Client(), local, []byte(`{"version":2}`))
+		assertScrubbed(t, err)
+		if msg := err.Error(); strings.Contains(msg, "token=") || strings.Contains(msg, "?") {
+			t.Fatalf("redirect error exposed the Location query: %s", msg)
+		}
+	})
 }
 
 func TestWebDAVClientTimeoutIsBounded(t *testing.T) {
-	if got := webDAVHTTPClient(nil).Timeout; got != DefaultWebDAVTimeout {
+	endpoint := mustParseURL(t, "https://dav.example.test/dav/")
+	if got := webDAVHTTPClient(nil, endpoint).Timeout; got != DefaultWebDAVTimeout {
 		t.Fatalf("nil base timeout = %v, want %v", got, DefaultWebDAVTimeout)
 	}
-	if got := webDAVHTTPClient(&http.Client{Timeout: 5 * time.Second}).Timeout; got != 5*time.Second {
+	if got := webDAVHTTPClient(&http.Client{Timeout: 5 * time.Second}, endpoint).Timeout; got != 5*time.Second {
 		t.Fatalf("short base timeout = %v, want 5s preserved", got)
 	}
-	if got := webDAVHTTPClient(&http.Client{Timeout: time.Hour}).Timeout; got != DefaultWebDAVTimeout {
+	if got := webDAVHTTPClient(&http.Client{Timeout: time.Hour}, endpoint).Timeout; got != DefaultWebDAVTimeout {
 		t.Fatalf("long base timeout = %v, want clamp to %v", got, DefaultWebDAVTimeout)
 	}
 	base := &http.Client{}
-	_ = webDAVHTTPClient(base)
+	_ = webDAVHTTPClient(base, endpoint)
 	if base.Timeout != 0 {
 		t.Fatalf("webDAVHTTPClient mutated the caller's client: timeout=%v", base.Timeout)
 	}

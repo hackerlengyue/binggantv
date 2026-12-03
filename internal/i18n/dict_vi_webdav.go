@@ -24,5 +24,12 @@ func init() {
 		"WebDAV 请求失败：":          "Yêu cầu WebDAV thất bại: ",
 		"WebDAV 设置无效，请检查服务器地址、用户名和远程文件名": "Cài đặt WebDAV không hợp lệ. Hãy kiểm tra địa chỉ máy chủ, tên người dùng và tên tệp từ xa",
 		"无法连接 WebDAV 服务器，请检查服务器地址与网络连接":  "Không thể kết nối tới máy chủ WebDAV. Hãy kiểm tra địa chỉ máy chủ và kết nối mạng",
+		"WebDAV 服务器上不存在该文件夹":             "Không có thư mục này trên máy chủ WebDAV",
+		"服务器不是有效的 WebDAV 服务":             "Máy chủ không phải là dịch vụ WebDAV hợp lệ",
+		"WebDAV 服务器返回了不安全的跳转":            "Máy chủ WebDAV trả về chuyển hướng không an toàn",
+		"服务器返回 HTTP %d":                  "Máy chủ trả về HTTP %d",
+		"WebDAV 请求失败":                    "Yêu cầu WebDAV thất bại",
+		"导出本地备份失败":                       "Không thể xuất bản sao lưu cục bộ",
+		"导出本地备份失败：":                      "Không thể xuất bản sao lưu cục bộ: ",
 	})
 }

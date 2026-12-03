@@ -24,5 +24,12 @@ func init() {
 		"WebDAV 请求失败：":          "WebDAV-Anfrage fehlgeschlagen: ",
 		"WebDAV 设置无效，请检查服务器地址、用户名和远程文件名": "Ungültige WebDAV-Einstellungen. Serveradresse, Benutzername und Remote-Dateiname prüfen",
 		"无法连接 WebDAV 服务器，请检查服务器地址与网络连接":  "Verbindung zum WebDAV-Server nicht möglich. Serveradresse und Netzwerkverbindung prüfen",
+		"WebDAV 服务器上不存在该文件夹":             "Der Ordner ist auf dem WebDAV-Server nicht vorhanden",
+		"服务器不是有效的 WebDAV 服务":             "Der Server ist kein gültiger WebDAV-Dienst",
+		"WebDAV 服务器返回了不安全的跳转":            "Der WebDAV-Server hat eine unsichere Weiterleitung zurückgegeben",
+		"服务器返回 HTTP %d":                  "Der Server hat HTTP %d zurückgegeben",
+		"WebDAV 请求失败":                    "WebDAV-Anfrage fehlgeschlagen",
+		"导出本地备份失败":                       "Lokales Backup konnte nicht exportiert werden",
+		"导出本地备份失败：":                      "Lokales Backup konnte nicht exportiert werden: ",
 	})
 }

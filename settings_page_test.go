@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -2184,9 +2185,11 @@ func TestSettingsWebDAVCardRenders(t *testing.T) {
 
 func TestSettingsWebDAVTestConnectionClick(t *testing.T) {
 	var methods []string
+	const multistatus = `<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>`
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		methods = append(methods, r.Method)
-		w.WriteHeader(http.StatusOK)
+		w.WriteHeader(http.StatusMultiStatus)
+		_, _ = io.WriteString(w, multistatus)
 	}))
 	defer ts.Close()
 
@@ -2210,8 +2213,8 @@ func TestSettingsWebDAVTestConnectionClick(t *testing.T) {
 	if a.webdavTestBusy {
 		t.Fatal("test-connection busy state was not cleared")
 	}
-	if len(methods) != 1 || methods[0] != http.MethodOptions {
-		t.Fatalf("connection probe methods = %v, want [OPTIONS]", methods)
+	if len(methods) != 1 || methods[0] != "PROPFIND" {
+		t.Fatalf("connection probe methods = %v, want [PROPFIND]", methods)
 	}
 	if len(a.pendingToasts) != 1 || a.pendingToasts[0].Title != "WebDAV 连接成功" {
 		t.Fatalf("toasts = %+v, want the WebDAV success notice", a.pendingToasts)
@@ -2307,6 +2310,10 @@ func TestSettingsWebDAVUploadAndPullMerge(t *testing.T) {
 	if err := a.saveAndActivateConfig(&model.Config{ID: "local-b", Title: "Local B", Type: model.ConfigTypeBlank}, true); err != nil {
 		t.Fatal(err)
 	}
+	savedEndpoint := a.settings.webdavEndpointURL
+	savedUser := a.settings.webdavUsername
+	savedPass := a.settings.webdavPassword
+	savedRemote := a.settings.webdavRemotePath
 	a.pullWebDAVMergeAsync()
 	runJob()
 	if a.backupBusy {
@@ -2320,49 +2327,151 @@ func TestSettingsWebDAVUploadAndPullMerge(t *testing.T) {
 	if got, err := st.GetConfig("local-b"); err != nil || got == nil {
 		t.Fatalf("merge pull removed the local-only config: %+v, err=%v", got, err)
 	}
+	// The pulled backup was exported without WebDAV fields; applying it must not erase the
+	// device-local connection the user is currently using.
+	if a.settings.webdavEndpointURL != savedEndpoint ||
+		a.settings.webdavUsername != savedUser ||
+		a.settings.webdavPassword != savedPass ||
+		a.settings.webdavRemotePath != savedRemote {
+		t.Fatalf("merge pull changed the device-local WebDAV settings: %+v", a.settings)
+	}
 }
 
-func TestSettingsWebDAVSettingsSurviveBackupRoundTrip(t *testing.T) {
-	const secret = "webdav-backup-secret"
+func TestSettingsWebDAVSettingsStayDeviceLocal(t *testing.T) {
+	const secret = "settings-webdav-secret"
 	st := openMemoryStore(t)
 	a := newAppWithStore(st)
 	a.settings.webdavEndpointURL = "https://dav.example.test/dav/"
 	a.settings.webdavUsername = "alice"
 	a.settings.webdavPassword = secret
-	a.settings.webdavRemotePath = "nested/backup.json"
-	if err := a.persistUIState(); err != nil {
+	// A leading slash is normalized at persistence time, not rejected.
+	a.settings.webdavRemotePath = "/nested/backup.json"
+
+	dtoJSON, err := json.Marshal(a.toPersistedSettings())
+	if err != nil {
 		t.Fatal(err)
 	}
+	if strings.Contains(string(dtoJSON), "webdav") || strings.Contains(string(dtoJSON), secret) {
+		t.Fatalf("ui_state DTO still carries WebDAV fields: %s", dtoJSON)
+	}
+
+	a.flushWebDAVLocalPersist()
+	local, ok, err := st.GetSetting(store.WebDAVLocalSettingKey)
+	if err != nil || !ok {
+		t.Fatalf("device-local WebDAV row missing: present=%t err=%v", ok, err)
+	}
+	if !strings.Contains(local, secret) || !strings.Contains(local, `"remotePath":"nested/backup.json"`) {
+		t.Fatalf("device-local WebDAV row = %s", local)
+	}
+	if strings.Contains(local, "/nested/") {
+		t.Fatalf("device-local remote path was not normalized: %s", local)
+	}
+
 	raw, err := st.ExportBackup()
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	dst := openMemoryStore(t)
-	if _, err := dst.ImportBackup(raw, store.BackupRestoreReplace); err != nil {
-		t.Fatalf("ImportBackup rejected the WebDAV ui_state fields: %v", err)
-	}
-	settings, err := dst.ListSettings()
-	if err != nil {
-		t.Fatal(err)
-	}
-	uiState := settings["ui_state_v1"]
-	for _, want := range []string{
-		`"webdavEndpointURL":"https://dav.example.test/dav/"`,
-		`"webdavUsername":"alice"`,
-		`"webdavPassword":"` + secret + `"`,
-		`"webdavRemotePath":"nested/backup.json"`,
-	} {
-		if !strings.Contains(uiState, want) {
-			t.Fatalf("restored ui_state_v1 is missing %s: %s", want, uiState)
+	for _, leak := range []string{secret, "webdavEndpointURL", "webdavPassword", store.WebDAVLocalSettingKey} {
+		if strings.Contains(string(raw), leak) {
+			t.Fatalf("backup export leaked %q: %s", leak, raw)
 		}
 	}
 
-	restored := newAppWithStore(dst)
-	if restored.settings.webdavEndpointURL != "https://dav.example.test/dav/" ||
-		restored.settings.webdavUsername != "alice" ||
-		restored.settings.webdavPassword != secret ||
-		restored.settings.webdavRemotePath != "nested/backup.json" {
-		t.Fatalf("restored WebDAV settings = %+v", restored.settings)
+	// A second device has its own WebDAV connection. Importing this backup (replace mode
+	// clears kv_settings) must neither erase nor overwrite it, and the reloaded app must
+	// use the device-local value rather than anything from the backup.
+	const otherDevice = `{"endpointURL":"https://other.example.test/dav/","username":"bob","Password":"device-pass","remotePath":"b.json"}`
+	dst := openMemoryStore(t)
+	if err := dst.SaveDeviceLocalSetting(store.WebDAVLocalSettingKey, otherDevice); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dst.ImportBackup(raw, store.BackupRestoreReplace); err != nil {
+		t.Fatalf("ImportBackup rejected a backup without WebDAV fields: %v", err)
+	}
+	after, ok, err := dst.GetSetting(store.WebDAVLocalSettingKey)
+	if err != nil || !ok || after != otherDevice {
+		t.Fatalf("restore changed the device-local WebDAV connection: %q present=%t err=%v", after, ok, err)
+	}
+	reloaded := newAppWithStore(dst)
+	if reloaded.settings.webdavEndpointURL != "https://other.example.test/dav/" ||
+		reloaded.settings.webdavUsername != "bob" ||
+		reloaded.settings.webdavPassword != "device-pass" {
+		t.Fatalf("reloaded WebDAV settings = %+v", reloaded.settings)
+	}
+}
+
+func TestSettingsWebDAVPullCancelsBeforeStoreWrite(t *testing.T) {
+	src := openMemoryStore(t)
+	if err := src.SaveConfig(&model.Config{ID: "remote-only", Title: "Remote", Type: model.ConfigTypeBlank}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := src.ExportBackup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst := openMemoryStore(t)
+	a := newAppWithStore(dst)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	accepted, _, importErr := a.runTrackedBackupImportBytes(ctx, dst, raw, store.BackupRestoreMerge)
+	if !accepted {
+		t.Fatal("import was not admitted to the tracked store-write window")
+	}
+	if !errors.Is(importErr, context.Canceled) {
+		t.Fatalf("import error = %v, want context.Canceled", importErr)
+	}
+	if got, err := dst.GetConfig("remote-only"); err == nil && got != nil {
+		t.Fatal("a cancelled WebDAV pull still wrote the remote config to the store")
+	}
+}
+
+func TestSettingsOperationsContextLifecycle(t *testing.T) {
+	a := newApp()
+	first := a.settingsOperationsContext()
+	if first.Err() != nil {
+		t.Fatal("fresh settings context is already cancelled")
+	}
+	a.cancelSettingsOperations()
+	if first.Err() == nil {
+		t.Fatal("closing Settings did not cancel the in-flight operations context")
+	}
+	second := a.settingsOperationsContext()
+	if second.Err() != nil {
+		t.Fatal("reopening Settings reused a cancelled context")
+	}
+	if first == second {
+		t.Fatal("reopened Settings reused the cancelled context instance")
+	}
+}
+
+func TestSettingsWebDAVHTTPStatusErrorIsLocalized(t *testing.T) {
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer ts.Close()
+	err := store.TestWebDAVConnection(context.Background(), ts.Client(), store.WebDAVConfig{
+		EndpointURL: ts.URL + "/dav/",
+		RemotePath:  store.DefaultWebDAVRemotePath,
+	})
+	if err == nil {
+		t.Fatal("expected an HTTP 503 error")
+	}
+	for _, tc := range []struct {
+		lang string
+		want string
+	}{
+		{"English", "HTTP 503"},
+		{"简体中文", "HTTP 503"},
+	} {
+		got := webDAVErrorText(tc.lang, err)
+		if !strings.Contains(got, tc.want) {
+			t.Fatalf("%s WebDAV 503 text = %q, want it to mention %q", tc.lang, got, tc.want)
+		}
+		if strings.Contains(strings.ToLower(got), "invalid data") || strings.Contains(got, "备份文件") {
+			t.Fatalf("%s WebDAV 503 text = %q, mistranslated as a backup data error", tc.lang, got)
+		}
+	}
+	if got := localWebDAVExportErrorText("English", errors.New("disk full")); strings.Contains(got, "disk full") || !strings.Contains(got, "local backup") {
+		t.Fatalf("English local export text = %q", got)
 	}
 }

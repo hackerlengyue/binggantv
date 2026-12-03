@@ -1815,6 +1815,11 @@ func (m *windowManager) clearSettingsWindowTransientState() {
 	}
 	a := m.app
 	a.flushUIStatePersist(false)
+	// WebDAV connection fields are device-local: commit the draft with the other pending
+	// edits, then cancel any probe or sync still scoped to this Settings session so a late
+	// pull can neither merge into the store nor report into a window that is gone.
+	a.flushWebDAVLocalPersist()
+	a.cancelSettingsOperations()
 	a.clearSettingsConfirmationAndAboutState()
 	sheet := a.settingsSubSheet
 	if sheet != "" {

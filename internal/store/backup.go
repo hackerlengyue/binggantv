@@ -263,6 +263,10 @@ func (s *Store) ExportBackup() (data []byte, err error) {
 			delete(settings, key)
 		}
 	}
+	// A store written by the first WebDAV build still carries the sync credentials inside
+	// ui_state_v1. Strip them before the payload is serialized so an exported backup never
+	// contains the plaintext remote credential.
+	scrubLegacyWebDAVUIState(settings)
 	if err := normalizeBackupProxyAddr(settings, proxies); err != nil {
 		return nil, err
 	}
@@ -490,6 +494,20 @@ func (b *backupChannelBudget) prepareExportChannel(ch model.Channel, ctx exportC
 	})
 }
 
+// readBackupSettingValueTx reads one kv_settings value inside the caller's transaction.
+// A missing row reports (\"\", false, nil).
+func readBackupSettingValueTx(tx *sql.Tx, key string) (string, bool, error) {
+	var val string
+	err := tx.QueryRow(`SELECT v FROM kv_settings WHERE k = ?`, key).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return val, true, nil
+}
+
 // ImportBackup strictly validates raw JSON and applies the backup atomically inside a single SQLite
 // transaction according to mode (BackupRestoreMerge or BackupRestoreReplace).
 func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary BackupRestoreSummary, err error) {
@@ -564,6 +582,15 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 	}
 	if uiRev == ^uint64(0) {
 		return BackupRestoreSummary{}, errors.New("settings revision exhausted")
+	}
+
+	// The device-local WebDAV sync configuration lives in kv_settings but must survive a
+	// restore. A Replace restore clears the table, so capture the value inside this same
+	// transaction before the delete and write it back below. Merge never deletes it, and
+	// prepareBackupSettings already refuses to import a payload copy of this key.
+	deviceLocalWebDAV, hasDeviceLocalWebDAV, err := readBackupSettingValueTx(tx, WebDAVLocalSettingKey)
+	if err != nil {
+		return BackupRestoreSummary{}, fmt.Errorf("read local WebDAV settings: %w", err)
 	}
 
 	if mode == BackupRestoreReplace {
@@ -707,6 +734,17 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 			k, prep.settings[k],
 		); err != nil {
 			return BackupRestoreSummary{}, fmt.Errorf("import setting %s: %w", k, err)
+		}
+	}
+	// Restore the device-local WebDAV configuration captured before a Replace cleared the
+	// table. The write stays inside the restore transaction, so a rollback leaves the
+	// original value in place and no window exists where the credentials are missing.
+	if hasDeviceLocalWebDAV {
+		if _, err := tx.Exec(
+			`INSERT INTO kv_settings (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v`,
+			WebDAVLocalSettingKey, deviceLocalWebDAV,
+		); err != nil {
+			return BackupRestoreSummary{}, fmt.Errorf("preserve local WebDAV settings: %w", err)
 		}
 	}
 	// The restored ui_state_v1 may name a proxy the restored catalogue does not contain (the
@@ -2947,6 +2985,13 @@ const (
 	localVideoSettingKey   = "local_video_history_v1"
 	channelASRSettingKey   = "channel_asr_models_v1"
 	channelAudioSettingKey = "channel_audio_tracks_v1"
+
+	// WebDAVLocalSettingKey holds the device-local WebDAV sync configuration
+	// (endpoint, username, password, remote path). It deliberately lives outside
+	// ui_state_v1 and outside every backup payload: backups are plaintext JSON, and a
+	// restore from another device must never overwrite or erase this device's
+	// credentials.
+	WebDAVLocalSettingKey = "webdav_sync_local_v1"
 )
 
 func isBackupSettingKey(key string) bool {
@@ -2995,7 +3040,6 @@ var backupUIStateFields = backupSettingFields(map[backupSettingField][]string{
 		subProvider subTextColor castUserAgent subMSRegion subTencentID subTencentRegion subLLMModel
 		launchPlaySource splitLayoutMode subDisplayMode subBgMode subBgColor subOutlineColor
 		subOrigTextColor subOrigBgColor subOrigOutlineColor selectProxyID themeColor
-		webdavUsername webdavRemotePath
 	`),
 	backupBool: strings.Fields(`
 		showChannelTab showFavoriteTab showConfigTab showSearchTab videoEnhanceEnabled videoEnhanceKeep
@@ -3017,7 +3061,7 @@ var backupUIStateFields = backupSettingFields(map[backupSettingField][]string{
 		sidebarWidth
 	`),
 	backupEndpoint: strings.Fields(`
-		subDeepLEndpoint subMTranURL subLLMBaseURL webdavEndpointURL
+		subDeepLEndpoint subMTranURL subLLMBaseURL
 	`),
 	// EPG feeds may legitimately use HTTP Basic Auth, and the settings page accepts such
 	// URLs, so restore must accept exactly what export can contain. Every other scheme,
@@ -3032,7 +3076,7 @@ var backupUIStateFields = backupSettingFields(map[backupSettingField][]string{
 		customProxyAddr
 	`),
 	backupSecret: strings.Fields(`
-		subMSKey subGoogleKey subDeepLKey subTencentKey subMTranKey subLLMKey webdavPassword
+		subMSKey subGoogleKey subDeepLKey subTencentKey subMTranKey subLLMKey
 	`),
 })
 
@@ -3241,6 +3285,43 @@ func escapedDotSegment(segment string) int {
 		return 2
 	}
 	return 0
+}
+
+// legacyWebDAVUIStateFields are the ui_state_v1 members the first WebDAV build persisted.
+// They are no longer part of persistedSettingsDTO or backupUIStateFields; a legacy local
+// store or an early backup that still carries them is scrubbed instead of rejected so the
+// upgrade neither leaks the remote credential nor refuses the file.
+var legacyWebDAVUIStateFields = []string{
+	"webdavEndpointURL", "webdavUsername", "webdavPassword", "webdavRemotePath",
+}
+
+// scrubLegacyWebDAVUIState removes the device-local WebDAV fields from a raw ui_state_v1
+// value. A value that does not decode is left untouched for the regular schema validator
+// to describe.
+func scrubLegacyWebDAVUIState(settings map[string]string) {
+	raw := settings[uiStateSettingKey]
+	if strings.TrimSpace(raw) == "" {
+		return
+	}
+	var fields map[string]jsontext.Value
+	if err := jsonv2.Unmarshal([]byte(raw), &fields); err != nil {
+		return
+	}
+	changed := false
+	for _, name := range legacyWebDAVUIStateFields {
+		if _, ok := fields[name]; ok {
+			delete(fields, name)
+			changed = true
+		}
+	}
+	if !changed {
+		return
+	}
+	data, err := jsonv2.Marshal(fields, jsonv2.Deterministic(true))
+	if err != nil {
+		return
+	}
+	settings[uiStateSettingKey] = string(data)
 }
 
 // normalizeBackupEPGURLs cleans RFC 3986 dot segments in previously saved ui_state_v1 EPG
@@ -3708,6 +3789,10 @@ func prepareBackupSettings(raw []byte, proxies []model.UserProxy) (map[string]st
 	delete(settings, uiStateRevKey)
 	delete(settings, checkpointIdentityMigrationKey)
 	delete(settings, blockedLegacyProgressOwnersKey)
+	// The WebDAV sync configuration is device-local. A backup can never carry it and can
+	// never overwrite the local value, whatever keys an old or hand-edited payload holds.
+	delete(settings, WebDAVLocalSettingKey)
+	scrubLegacyWebDAVUIState(settings)
 	if err := normalizeBackupProxyAddr(settings, proxies); err != nil {
 		return nil, nil, err
 	}

@@ -24,5 +24,12 @@ func init() {
 		"WebDAV 请求失败：":          "WebDAV isteği başarısız: ",
 		"WebDAV 设置无效，请检查服务器地址、用户名和远程文件名": "Geçersiz WebDAV ayarları. Sunucu adresini, kullanıcı adını ve uzak dosya adını kontrol edin",
 		"无法连接 WebDAV 服务器，请检查服务器地址与网络连接":  "WebDAV sunucusuna bağlanılamadı. Sunucu adresini ve ağ bağlantısını kontrol edin",
+		"WebDAV 服务器上不存在该文件夹":             "Klasör WebDAV sunucusunda bulunmuyor",
+		"服务器不是有效的 WebDAV 服务":             "Sunucu geçerli bir WebDAV hizmeti değil",
+		"WebDAV 服务器返回了不安全的跳转":            "WebDAV sunucusu güvenli olmayan bir yönlendirme döndürdü",
+		"服务器返回 HTTP %d":                  "Sunucu HTTP %d döndürdü",
+		"WebDAV 请求失败":                    "WebDAV isteği başarısız",
+		"导出本地备份失败":                       "Yerel yedek dışa aktarılamadı",
+		"导出本地备份失败：":                      "Yerel yedek dışa aktarılamadı: ",
 	})
 }
