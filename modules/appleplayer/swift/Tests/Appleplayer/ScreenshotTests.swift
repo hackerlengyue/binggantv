@@ -47,6 +47,41 @@ struct ScreenshotTests {
         }
     }
 
+    @Test @MainActor func testCancelledWriterLeavesNoScreenshotOrStagingFiles() async throws {
+        let img = try Self.makeTestCGImage()
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("appleplayer-shot-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: base) }
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: false)
+
+        let target = base.appendingPathComponent("frame.png")
+        let task = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try ApplePlayerView.writeScreenshotPNG(cgImage: img, to: target.path, createParent: false)
+        }
+        await #expect(throws: CancellationError.self) {
+            try await task.value
+        }
+        #expect(try FileManager.default.contentsOfDirectory(atPath: base.path).isEmpty)
+    }
+
+    @Test func testWriterPreservesAnExistingScreenshot() throws {
+        let img = try Self.makeTestCGImage()
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("appleplayer-shot-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: base) }
+        let target = base.appendingPathComponent("frame.png")
+        try ApplePlayerView.writeScreenshotPNG(cgImage: img, to: target.path)
+        let original = try Data(contentsOf: target)
+        let replacement = try Self.makeTestCGImage(width: 1, height: 1)
+
+        #expect(throws: Error.self) {
+            try ApplePlayerView.writeScreenshotPNG(cgImage: replacement, to: target.path)
+        }
+        #expect(try Data(contentsOf: target) == original)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: base.path) == ["frame.png"])
+    }
+
     @Test @MainActor func testCaptureScreenshotFailsWhenIdleOrClosed() async throws {
         let view = ApplePlayerView(frame: .zero)
         let tmp = FileManager.default.temporaryDirectory

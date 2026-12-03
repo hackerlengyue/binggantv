@@ -1,10 +1,11 @@
 package player
 
 import (
-	"bytes"
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"image/png"
 	"io"
 	"math"
 	"os"
@@ -24,7 +25,27 @@ import (
 // process group is terminated.
 const DefaultScreenshotTimeout = 10 * time.Second
 
-var pngFileSignature = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+const (
+	screenshotMaxPNGBytes     = 128 << 20
+	screenshotMaxPNGDimension = 8192
+	screenshotMaxPNGPixels    = 36_000_000
+)
+
+var (
+	ErrScreenshotNoFrame           = errors.New("当前暂无可截图的画面")
+	ErrScreenshotFFmpegUnavailable = errors.New("未找到 FFmpeg，无法回退截图")
+	ErrScreenshotLocalFileBlocked  = errors.New("远程直播源不允许访问本地文件路径")
+	ErrScreenshotInvalidPNG        = errors.New("截图文件不是有效的 PNG 图片")
+	ErrScreenshotDirectory         = errors.New("无法创建截图保存目录")
+)
+
+type screenshotProcessError struct {
+	diagnostic string
+	cause      error
+}
+
+func (e *screenshotProcessError) Error() string { return e.diagnostic }
+func (e *screenshotProcessError) Unwrap() error { return e.cause }
 
 // ScreenshotFallbackOptions configures a single-frame PNG capture via FFmpeg
 // when the active playback backend does not support native frame capture or
@@ -60,22 +81,22 @@ func CaptureScreenshotWithFFmpeg(ctx context.Context, opts ScreenshotFallbackOpt
 	}
 	rawURL := trimRemoteRelayInput(opts.URL)
 	if rawURL == "" {
-		return errors.New("当前没有可截图的媒体地址")
+		return ErrScreenshotNoFrame
 	}
 	isLocal := isLocalRelayInput(rawURL)
 	if isLocal && !opts.AllowLocalFile {
-		return errors.New("远程直播源不允许访问本地文件路径")
+		return ErrScreenshotLocalFileBlocked
+	}
+	if strings.TrimSpace(rawURL) == "-" {
+		return errors.New("截图不支持标准输入")
+	}
+	if err := validateRelayInput(rawURL, opts.ProxyURL, opts.AllowLocalFile); err != nil {
+		return err
 	}
 	isHTTP := isHTTPRelayInput(rawURL)
-	if p := strings.TrimSpace(opts.ProxyURL); p != "" && !isHTTP && !isLocal {
-		if _, pErr := source.ParseProxyURL("", p); pErr != nil {
-			return fmt.Errorf("代理配置无效：%w", pErr)
-		}
-		return errors.New("代理设置不支持非 HTTP/HTTPS 协议截图（禁止回退直连）")
-	}
 	ff := FindFFmpeg(opts.FFmpegPath)
 	if ff == "" {
-		return errors.New("未找到 ffmpeg")
+		return ErrScreenshotFFmpegUnavailable
 	}
 
 	timeout := opts.Timeout
@@ -86,7 +107,7 @@ func CaptureScreenshotWithFFmpeg(ctx context.Context, opts ScreenshotFallbackOpt
 	defer cancel()
 
 	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
-		return fmt.Errorf("创建截图目录失败：%w", err)
+		return fmt.Errorf("%w: %w", ErrScreenshotDirectory, err)
 	}
 
 	useProxyUpstream := isHTTP && (requiresGuardedHTTPInput(rawURL) || hasCredentialHeaders(opts.Headers))
@@ -102,6 +123,11 @@ func runScreenshotFFmpeg(ctx context.Context, ff string, opts ScreenshotFallback
 	inputURL, err := ResolveMediaInput(rawURL)
 	if err != nil {
 		return errors.New("媒体地址无效")
+	}
+
+	if isLocal && !filepath.IsAbs(inputURL) && !hasWindowsDrivePrefix(inputURL) {
+		// Keep relative names containing ':' literal to FFmpeg.
+		inputURL = "." + string(os.PathSeparator) + inputURL
 	}
 
 	streamOpts := StreamOptions{
@@ -137,16 +163,19 @@ func runScreenshotFFmpeg(ctx context.Context, ff string, opts ScreenshotFallback
 		return fmt.Errorf("创建截图临时文件失败：%w", err)
 	}
 	tmpPath := tmpFile.Name()
-	_ = tmpFile.Close()
-	cleanupTmp := true
-	defer func() {
-		if cleanupTmp {
-			_ = os.Remove(tmpPath)
-		}
-	}()
+	defer os.Remove(tmpPath)
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
 
 	args := buildFFmpegScreenshotArgs(streamOpts, rawURL, inputURL, isHTTP, isLocal, useProxyUpstream, opts.SeekSec, tmpPath)
-	cmd := newFFmpegCommand(ctx, ff, args...)
+	// The owned process-group runner supplies Unix group cancellation. Keep
+	// os/exec's process-handle cancellation for the direct child.
+	cmd := exec.CommandContext(ctx, ff, args...)
+	cmd.WaitDelay = ffmpegWaitDelay
+	if runtime.GOOS == "windows" {
+		configureFFmpegProcess(cmd)
+	}
 	env, cleanupProxy, pErr := source.MediaSubprocessProxyEnv(os.Environ(), rawURL, opts.ProxyURL, isHTTP, opts.DisableSystemProxy, useProxyUpstream)
 	if pErr != nil {
 		return fmt.Errorf("代理配置无效：%w", pErr)
@@ -156,32 +185,22 @@ func runScreenshotFFmpeg(ctx context.Context, ff string, opts ScreenshotFallback
 
 	stderr := &ffmpegStderr{}
 	cmd.Stderr = stderr
-	runErr := winproc.RunInKillOnCloseJob(cmd)
-	if runtime.GOOS != "windows" && cmd.Cancel != nil {
-		_ = cmd.Cancel()
-	}
+	runErr := winproc.RunInProcessGroup(cmd)
 	if runErr != nil {
-		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return errors.New("截图超时")
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
 		}
-		if errors.Is(ctx.Err(), context.Canceled) {
-			return context.Canceled
+		diagnostic := "ffmpeg 截图失败"
+		if summary := strings.TrimSpace(stderr.summary(rawURL, inputURL)); summary != "" {
+			diagnostic += "：" + summary
 		}
-		summary := strings.TrimSpace(stderr.summary(rawURL, inputURL))
-		if summary != "" {
-			return fmt.Errorf("ffmpeg 截图失败：%s", summary)
-		}
-		return fmt.Errorf("ffmpeg 截图失败：%w", runErr)
+		return &screenshotProcessError{diagnostic: diagnostic, cause: runErr}
 	}
 
 	if err := ValidateScreenshotPNGFile(tmpPath); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, outputPath); err != nil {
-		return fmt.Errorf("保存截图文件失败：%w", err)
-	}
-	cleanupTmp = false
-	return nil
+	return PublishScreenshotPNG(ctx, tmpPath, outputPath)
 }
 
 func buildFFmpegScreenshotArgs(opts StreamOptions, rawURL, inputURL string, isHTTP, isLocal, useProxyUpstream bool, seekSec float64, outPath string) []string {
@@ -211,26 +230,47 @@ func buildFFmpegScreenshotArgs(opts StreamOptions, rawURL, inputURL string, isHT
 	return args
 }
 
-// ValidateScreenshotPNGFile verifies that path exists, is a non-empty regular
-// file, and begins with the PNG file signature.
+// ValidateScreenshotPNGFile bounds the work before decoding the complete PNG.
 func ValidateScreenshotPNGFile(path string) error {
 	info, err := os.Lstat(path)
 	if err != nil {
-		return errors.New("截图文件生成失败")
+		return err
 	}
-	if !info.Mode().IsRegular() || info.Size() <= int64(len(pngFileSignature)) {
-		return errors.New("截图文件为空或无效")
+	if !info.Mode().IsRegular() || info.Size() > screenshotMaxPNGBytes {
+		return ErrScreenshotInvalidPNG
 	}
 	f, err := os.Open(path)
 	if err != nil {
-		return errors.New("无法读取截图文件")
+		return err
 	}
 	defer f.Close()
-	var hdr [8]byte
-	if _, err := io.ReadFull(f, hdr[:]); err != nil || !bytes.Equal(hdr[:], pngFileSignature) {
-		return errors.New("截图文件不是有效的 PNG 图片")
+
+	reader := bufio.NewReader(io.LimitReader(f, screenshotMaxPNGBytes+1))
+	config, err := png.DecodeConfig(reader)
+	if err != nil || config.Width > screenshotMaxPNGDimension || config.Height > screenshotMaxPNGDimension ||
+		int64(config.Width)*int64(config.Height) > screenshotMaxPNGPixels {
+		return ErrScreenshotInvalidPNG
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	reader.Reset(io.LimitReader(f, screenshotMaxPNGBytes+1))
+	if _, err := png.Decode(reader); err != nil {
+		return ErrScreenshotInvalidPNG
+	}
+	if _, err := reader.Peek(1); err != io.EOF {
+		return ErrScreenshotInvalidPNG
 	}
 	return nil
+}
+
+// PublishScreenshotPNG atomically links a validated private staging file to
+// its destination. The caller owns cleanup of the staging file.
+func PublishScreenshotPNG(ctx context.Context, stagedPath, destination string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return os.Link(stagedPath, destination)
 }
 
 // RedactScreenshotError scrubs URLs, query tokens, and credential headers from

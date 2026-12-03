@@ -3,10 +3,14 @@ package player
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
+	"hash/crc32"
 	"image"
 	"image/color"
 	"image/png"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -110,7 +114,7 @@ func TestCaptureScreenshotWithFFmpegSuccessTimeoutAndRedaction(t *testing.T) {
 		URL:        "rtsp://example.com:554/stream",
 		Timeout:    180 * time.Millisecond,
 	}, filepath.Join(tmpDir, "timeout.png"))
-	if err == nil || !strings.Contains(err.Error(), "截图超时") {
+	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected timeout error, got: %v", err)
 	}
 	if elapsed := time.Since(start); elapsed > 4*time.Second {
@@ -131,12 +135,180 @@ func TestCaptureScreenshotWithFFmpegSuccessTimeoutAndRedaction(t *testing.T) {
 		URL:        "rtsp://alice:supersecretpass@iptv.example.com/live/ch1?token=tok999",
 		Timeout:    3 * time.Second,
 	}, filepath.Join(tmpDir, "fail.png"))
-	if err == nil {
-		t.Fatal("expected failure error")
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 || !strings.Contains(err.Error(), "403") {
+		t.Fatalf("expected a redacted stderr diagnostic with a typed exit cause, got %v", err)
 	}
 	for _, secret := range []string{"supersecretpass", "tok999", "secret-bearer-xyz", "iptv.example.com"} {
 		if strings.Contains(err.Error(), secret) {
 			t.Errorf("error leaked sensitive token %q: %v", secret, err)
 		}
+	}
+}
+
+func TestCaptureScreenshotValidatesCompleteBoundedPNG(t *testing.T) {
+	valid := makeValidTestPNG(t)
+	oversized := bytes.Clone(valid)
+	// Rewrite IHDR width and its CRC so DecodeConfig can read the large dimensions.
+	binary.BigEndian.PutUint32(oversized[16:20], screenshotMaxPNGDimension+1)
+	binary.BigEndian.PutUint32(oversized[29:33], crc32.ChecksumIEEE(oversized[12:29]))
+	for _, tc := range []struct {
+		name string
+		data []byte
+		want error
+	}{
+		{"valid", valid, nil},
+		{"truncated after signature", valid[:9], ErrScreenshotInvalidPNG},
+		{"missing IEND", valid[:len(valid)-12], ErrScreenshotInvalidPNG},
+		{"trailing bytes", append(bytes.Clone(valid), 1), ErrScreenshotInvalidPNG},
+		{"oversized IHDR", oversized, ErrScreenshotInvalidPNG},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "shot.png")
+			if err := os.WriteFile(path, tc.data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if got := ValidateScreenshotPNGFile(path); !errors.Is(got, tc.want) {
+				t.Fatalf("ValidateScreenshotPNGFile = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCaptureScreenshotFFmpegRetriesWithGuardedInputOnStderr(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX FFmpeg stub")
+	}
+	dir := t.TempDir()
+	logFile := filepath.Join(dir, "inputs")
+	fixture := filepath.Join(dir, "fixture.png")
+	if err := os.WriteFile(fixture, makeValidTestPNG(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SHOT_INPUT_LOG", logFile)
+	t.Setenv("SHOT_FIXTURE", fixture)
+	script := filepath.Join(dir, "ffmpeg")
+	if err := os.WriteFile(script, []byte(`#!/bin/sh
+while [ "$1" != "-i" ]; do shift; done
+input="$2"
+printf '%s\n' "$input" >> "$SHOT_INPUT_LOG"
+case "$input" in
+	*/proxy/*) for last; do :; done; /bin/cp "$SHOT_FIXTURE" "$last" ;;
+	*) echo 'HTTP response rejected by fixture' >&2; exit 7 ;;
+esac
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	const target = "http://127.0.0.1:18080/frame.m3u8"
+	out := filepath.Join(dir, "shot.png")
+	if err := CaptureScreenshotWithFFmpeg(t.Context(), ScreenshotFallbackOptions{
+		FFmpegPath: script, URL: target, DisableSystemProxy: true,
+	}, out); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(logFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inputs := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(inputs) != 2 || inputs[0] != target || !strings.Contains(inputs[1], "/proxy/") {
+		t.Fatalf("unexpected FFmpeg input sequence: %v", inputs)
+	}
+}
+
+func TestCaptureScreenshotFFmpegRejectsUnsupportedInputBeforeLaunching(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX FFmpeg stub")
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "ffmpeg")
+	marker := filepath.Join(dir, "launched")
+	t.Setenv("SHOT_MARKER", marker)
+	if err := os.WriteFile(script, []byte("#!/bin/sh\n: > \"$SHOT_MARKER\"\nexit 1\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	opts := ScreenshotFallbackOptions{FFmpegPath: script, AllowLocalFile: true}
+	for _, target := range []string{"tcp://fixture.example:1234", "tls://fixture.example:1234", "httpproxy://fixture.example:1234", "-"} {
+		t.Run(target, func(t *testing.T) {
+			opts.URL = target
+			err := CaptureScreenshotWithFFmpeg(t.Context(), opts, filepath.Join(dir, "shot.png"))
+			var exitErr *exec.ExitError
+			if err == nil || errors.As(err, &exitErr) {
+				t.Fatalf("unsupported input reached the FFmpeg stub: %v", err)
+			}
+		})
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("FFmpeg ran for an unsupported input: %v", err)
+	}
+}
+
+func TestCaptureScreenshotFFmpegUsesOwnedProcessGroupAndDoesNotReplace(t *testing.T) {
+	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
+		t.Skip("requires Unix process group observation")
+	}
+	dir := t.TempDir()
+	fixture := filepath.Join(dir, "fixture.png")
+	ids := filepath.Join(dir, "ids")
+	if err := os.WriteFile(fixture, makeValidTestPNG(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SHOT_FIXTURE", fixture)
+	t.Setenv("SHOT_PROCESS_IDS", ids)
+	script := filepath.Join(dir, "ffmpeg")
+	if err := os.WriteFile(script, []byte(`#!/bin/sh
+{ printf '%s ' "$$"; ps -o pgid= -p "$$"; } > "$SHOT_PROCESS_IDS"
+for last; do :; done
+/bin/cp "$SHOT_FIXTURE" "$last"
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "shot.png")
+	if err := os.WriteFile(out, []byte("existing"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := CaptureScreenshotWithFFmpeg(t.Context(), ScreenshotFallbackOptions{
+		FFmpegPath: script, URL: "rtsp://fixture.example/frame", DisableSystemProxy: true,
+	}, out)
+	if !errors.Is(err, os.ErrExist) {
+		t.Fatalf("publication error = %v, want os.ErrExist", err)
+	}
+	if got, err := os.ReadFile(out); err != nil || string(got) != "existing" {
+		t.Fatalf("FFmpeg replaced the destination: %q, %v", got, err)
+	}
+	data, err := os.ReadFile(ids)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fields := strings.Fields(string(data)); len(fields) != 2 || fields[0] == fields[1] {
+		t.Fatalf("FFmpeg process group should be anchored by a separate owner, got PID and PGID %q", data)
+	}
+}
+
+func TestCaptureScreenshotFFmpegOpensAuthorizedFilePathLiterally(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX FFmpeg stub")
+	}
+	dir := t.TempDir()
+	input := filepath.Join(dir, "video 100%.mp4")
+	fixture := filepath.Join(dir, "fixture.png")
+	if err := os.WriteFile(fixture, makeValidTestPNG(t), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("SHOT_EXPECTED_INPUT", input)
+	t.Setenv("SHOT_FIXTURE", fixture)
+	script := filepath.Join(dir, "ffmpeg")
+	if err := os.WriteFile(script, []byte(`#!/bin/sh
+while [ "$1" != "-i" ]; do shift; done
+[ "$2" = "$SHOT_EXPECTED_INPUT" ] || exit 8
+for last; do :; done
+/bin/cp "$SHOT_FIXTURE" "$last"
+`), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := CaptureScreenshotWithFFmpeg(t.Context(), ScreenshotFallbackOptions{
+		FFmpegPath: script, URL: input, AllowLocalFile: true,
+	}, filepath.Join(dir, "shot.png")); err != nil {
+		t.Fatal(err)
 	}
 }

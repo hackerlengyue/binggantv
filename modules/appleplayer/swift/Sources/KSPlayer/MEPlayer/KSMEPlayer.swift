@@ -783,8 +783,11 @@ extension KSMEPlayer: MediaPlayerProtocol {
         }
     }
 
+    @MainActor
     public func thumbnailImageAtCurrentTime() async -> CGImage? {
-        videoOutput?.pixelBuffer?.cgImage()
+        // Replacement installs and removes the video view on the main actor.
+        dispatchPrecondition(condition: .onQueue(.main))
+        return videoOutput?.pixelBuffer?.cgImage()
     }
 
     public func enterBackground() {}

@@ -471,9 +471,9 @@ type playerExtraState struct {
 
 	// In-flight player video screenshot capture guard (reset on completion,
 	// error, and player window close).
-	screenshotBusy   bool
-	screenshotGen    uint64
-	screenshotCancel context.CancelFunc
+	screenshotBusy      bool
+	screenshotRequestID uint64
+	screenshotCancel    context.CancelFunc
 
 	// browserHandoffMuteWaits lists the pending browser handoff mute tokens
 	// that wait for a player load's startup or terminal failure; the mutex
@@ -1902,7 +1902,6 @@ func (a *app) closePlayerSession() {
 		a.settings.playbackVolume = ex.volumePersistValue
 		a.saveUIState()
 	}
-	a.cancelPlayerScreenshot()
 	a.clearPlayerExtra()
 }
 
@@ -1953,6 +1952,7 @@ func (a *app) stopPlayerPlaybackHandles(closeVideo bool) {
 	// A handoff still waiting on this load is abandoned when the load is
 	// replaced or stopped: it will never confirm startup or fail terminally.
 	a.resolveBrowserHandoffMuteForLoad(a.player.loadReqID, true)
+	a.cancelPlayerScreenshot()
 	a.player.loadReqID++
 	a.player.pendingSeek = nil
 	a.player.knownDuration = 0
@@ -5513,6 +5513,7 @@ func (a *app) enterTerminalPlaybackFailure(errMsg string) {
 	// dead session.
 	a.player.playing = false
 	a.syncDesktopDisplayAwake()
+	a.cancelPlayerScreenshot()
 	a.player.loadReqID++
 	if a.player.loadCancel != nil {
 		a.player.loadCancel()
@@ -12887,8 +12888,13 @@ func (a *app) currentSubtitleStreamTarget(playURL string, forASR bool) (target, 
 			}
 		}
 	}
+	target, ua, _, hdrs, proxyURL = a.currentUpstreamMediaTarget(playURL, forASR)
+	return target, ua, hdrs, proxyURL, audioTrackIdx
+}
+
+func (a *app) currentUpstreamMediaTarget(playURL string, forASR bool) (target, ua, referer string, hdrs map[string]string, proxyURL string) {
 	if a.player.isLocalFile && a.player.localPath != "" {
-		return a.player.localPath, "", nil, "", audioTrackIdx
+		return a.player.localPath, "", "", nil, ""
 	}
 	cfg := a.findConfigByID(a.player.configID)
 	activeCh := a.activeRouteChannel()
@@ -12910,20 +12916,21 @@ func (a *app) currentSubtitleStreamTarget(playURL string, forASR bool) (target, 
 	} else if a.player.activeProbeURL != "" {
 		target = a.player.activeProbeURL
 	}
-	ua, _, hdrs = a.resolveChannelHeaders(cfg, activeCh)
+	ua, referer, hdrs = a.resolveChannelHeaders(cfg, activeCh)
 	if stalkerCmd, stalkerPortal, _, _, _ := a.stalkerParamsForChannel(cfg, activeCh); stalkerCmd != "" && stalkerPortal != "" {
 		if source.CanonicalOrigin(target) != source.CanonicalOrigin(stalkerPortal) {
+			referer = ""
 			hdrs = source.StripCredentialHeaders(hdrs)
 		}
 	} else {
-		_, hdrs = a.scopePlaybackHeadersForTarget(cfg, activeCh, target, "", hdrs)
+		referer, hdrs = a.scopePlaybackHeadersForTarget(cfg, activeCh, target, referer, hdrs)
 	}
 	var proxyErr error
 	proxyURL, proxyErr = a.resolveProxyURLForChannel(cfg, activeCh)
 	if proxyErr != nil {
 		proxyURL = "://invalid-configured-proxy"
 	}
-	return target, ua, hdrs, proxyURL, audioTrackIdx
+	return target, ua, referer, hdrs, proxyURL
 }
 
 func (a *app) launchCurrentInExternal(kind player.ExternalPlayerKind) {

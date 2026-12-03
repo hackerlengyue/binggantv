@@ -12,6 +12,11 @@ func init() {
 		"截图超时":              "Screenshot timed out",
 		"未找到 FFmpeg，无法回退截图": "FFmpeg not found; unable to capture screenshot",
 		"打开截图目录失败":          "Failed to open screenshot folder",
+		"无法创建截图保存目录":        "Could not create the screenshot folder",
+		"没有权限访问截图文件或目录":     "Permission denied for the screenshot file or folder",
+		"找不到截图文件或目录":        "Screenshot file or folder could not be found",
+		"截图文件不是有效的 PNG 图片":  "The screenshot file is not a valid PNG image",
+		"截图操作未能完成":          "Could not complete the screenshot operation",
 	})
 	mergeInto(dictZhHant, map[string]string{
 		"画面截图":              "畫面截圖",
@@ -24,18 +29,28 @@ func init() {
 		"截图超时":              "截圖逾時",
 		"未找到 FFmpeg，无法回退截图": "找不到 FFmpeg，無法回退截圖",
 		"打开截图目录失败":          "開啟截圖資料夾失敗",
+		"无法创建截图保存目录":        "無法建立截圖儲存資料夾",
+		"没有权限访问截图文件或目录":     "沒有權限存取截圖檔案或資料夾",
+		"找不到截图文件或目录":        "找不到截圖檔案或資料夾",
+		"截图文件不是有效的 PNG 图片":  "截圖檔案不是有效的 PNG 圖片",
+		"截图操作未能完成":          "無法完成截圖操作",
 	})
 	mergeInto(dictAr, map[string]string{
 		"画面截图":              "لقطة شاشة",
-		"画面截图 (S)":          "لقطة شاشة (S)",
+		"画面截图 (S)":          "لقطة شاشة \u2066(S)\u2069",
 		"正在截图...":           "جارٍ التقاط لقطة الشاشة...",
 		"当前暂无可截图的画面":        "لا يوجد إطار فيديو متاح لالتقاطه",
 		"截图已保存":             "تم حفظ لقطة الشاشة",
 		"查看文件":              "إظهار الملف",
 		"截图失败":              "فشل التقاط لقطة الشاشة",
 		"截图超时":              "انتهت مهلة التقاط لقطة الشاشة",
-		"未找到 FFmpeg，无法回退截图": "لم يتم العثور على FFmpeg؛ تعذّر التقاط لقطة الشاشة",
+		"未找到 FFmpeg，无法回退截图": "لم يتم العثور على \u2066FFmpeg\u2069؛ تعذّر التقاط لقطة الشاشة",
 		"打开截图目录失败":          "تعذّر فتح مجلد لقطات الشاشة",
+		"无法创建截图保存目录":        "تعذّر إنشاء مجلد حفظ لقطات الشاشة",
+		"没有权限访问截图文件或目录":     "لا توجد صلاحية للوصول إلى ملف لقطة الشاشة أو مجلدها",
+		"找不到截图文件或目录":        "تعذّر العثور على ملف لقطة الشاشة أو مجلدها",
+		"截图文件不是有效的 PNG 图片":  "ملف لقطة الشاشة ليس صورة \u2066PNG\u2069 صالحة",
+		"截图操作未能完成":          "تعذّر إكمال عملية لقطة الشاشة",
 	})
 	mergeInto(dictDe, map[string]string{
 		"画面截图":              "Bildschirmfoto",
@@ -48,6 +63,11 @@ func init() {
 		"截图超时":              "Zeitüberschreitung beim Bildschirmfoto",
 		"未找到 FFmpeg，无法回退截图": "FFmpeg nicht gefunden; Bildschirmfoto nicht möglich",
 		"打开截图目录失败":          "Screenshot-Ordner konnte nicht geöffnet werden",
+		"无法创建截图保存目录":        "Der Ordner für Bildschirmfotos konnte nicht erstellt werden",
+		"没有权限访问截图文件或目录":     "Keine Zugriffsberechtigung für die Bildschirmfotodatei oder den Ordner",
+		"找不到截图文件或目录":        "Bildschirmfotodatei oder Ordner nicht gefunden",
+		"截图文件不是有效的 PNG 图片":  "Die Bildschirmfotodatei ist kein gültiges PNG-Bild",
+		"截图操作未能完成":          "Der Bildschirmfoto-Vorgang konnte nicht abgeschlossen werden",
 	})
 	mergeInto(dictEs, map[string]string{
 		"画面截图":              "Captura de pantalla",
@@ -60,6 +80,11 @@ func init() {
 		"截图超时":              "Tiempo de espera agotado al capturar",
 		"未找到 FFmpeg，无法回退截图": "No se encontró FFmpeg; no se puede capturar la pantalla",
 		"打开截图目录失败":          "No se pudo abrir la carpeta de capturas",
+		"无法创建截图保存目录":        "No se pudo crear la carpeta de capturas",
+		"没有权限访问截图文件或目录":     "No tienes permiso para acceder al archivo o la carpeta de la captura",
+		"找不到截图文件或目录":        "No se encontró el archivo o la carpeta de la captura",
+		"截图文件不是有效的 PNG 图片":  "El archivo de la captura no es una imagen PNG válida",
+		"截图操作未能完成":          "No se pudo completar la operación de captura",
 	})
 	mergeInto(dictJa, map[string]string{
 		"画面截图":              "スクリーンショット",
@@ -72,6 +97,11 @@ func init() {
 		"截图超时":              "スクリーンショットがタイムアウトしました",
 		"未找到 FFmpeg，无法回退截图": "FFmpeg が見つからないためスクリーンショットを取得できません",
 		"打开截图目录失败":          "スクリーンショットフォルダを開けませんでした",
+		"无法创建截图保存目录":        "スクリーンショットの保存フォルダを作成できませんでした",
+		"没有权限访问截图文件或目录":     "スクリーンショットのファイルまたはフォルダにアクセスする権限がありません",
+		"找不到截图文件或目录":        "スクリーンショットのファイルまたはフォルダが見つかりません",
+		"截图文件不是有效的 PNG 图片":  "スクリーンショットのファイルは有効な PNG 画像ではありません",
+		"截图操作未能完成":          "スクリーンショットの操作を完了できませんでした",
 	})
 	mergeInto(dictPt, map[string]string{
 		"画面截图":              "Captura de tela",
@@ -84,6 +114,11 @@ func init() {
 		"截图超时":              "Tempo esgotado na captura de tela",
 		"未找到 FFmpeg，无法回退截图": "FFmpeg não encontrado; não é possível capturar a tela",
 		"打开截图目录失败":          "Falha ao abrir a pasta de capturas",
+		"无法创建截图保存目录":        "Não foi possível criar a pasta de capturas de tela",
+		"没有权限访问截图文件或目录":     "Sem permissão para acessar o arquivo ou a pasta da captura de tela",
+		"找不到截图文件或目录":        "Não foi possível encontrar o arquivo ou a pasta da captura de tela",
+		"截图文件不是有效的 PNG 图片":  "O arquivo da captura de tela não é uma imagem PNG válida",
+		"截图操作未能完成":          "Não foi possível concluir a operação de captura de tela",
 	})
 	mergeInto(dictRu, map[string]string{
 		"画面截图":              "Снимок экрана",
@@ -96,6 +131,11 @@ func init() {
 		"截图超时":              "Время ожидания снимка истекло",
 		"未找到 FFmpeg，无法回退截图": "FFmpeg не найден; невозможно сделать снимок",
 		"打开截图目录失败":          "Не удалось открыть папку со снимками",
+		"无法创建截图保存目录":        "Не удалось создать папку для снимков экрана",
+		"没有权限访问截图文件或目录":     "Нет доступа к файлу или папке снимка экрана",
+		"找不到截图文件或目录":        "Файл или папка снимка экрана не найдены",
+		"截图文件不是有效的 PNG 图片":  "Файл снимка экрана не является допустимым изображением PNG",
+		"截图操作未能完成":          "Не удалось завершить операцию со снимком экрана",
 	})
 	mergeInto(dictTh, map[string]string{
 		"画面截图":              "จับภาพหน้าจอ",
@@ -108,6 +148,11 @@ func init() {
 		"截图超时":              "หมดเวลาการจับภาพหน้าจอ",
 		"未找到 FFmpeg，无法回退截图": "ไม่พบ FFmpeg จึงไม่สามารถจับภาพหน้าจอได้",
 		"打开截图目录失败":          "เปิดโฟลเดอร์ภาพหน้าจอไม่สำเร็จ",
+		"无法创建截图保存目录":        "ไม่สามารถสร้างโฟลเดอร์บันทึกภาพหน้าจอได้",
+		"没有权限访问截图文件或目录":     "ไม่มีสิทธิ์เข้าถึงไฟล์หรือโฟลเดอร์ภาพหน้าจอ",
+		"找不到截图文件或目录":        "ไม่พบไฟล์หรือโฟลเดอร์ภาพหน้าจอ",
+		"截图文件不是有效的 PNG 图片":  "ไฟล์ภาพหน้าจอไม่ใช่ภาพ PNG ที่ถูกต้อง",
+		"截图操作未能完成":          "ไม่สามารถดำเนินการกับภาพหน้าจอให้เสร็จได้",
 	})
 	mergeInto(dictTr, map[string]string{
 		"画面截图":              "Ekran Görüntüsü",
@@ -120,6 +165,11 @@ func init() {
 		"截图超时":              "Ekran görüntüsü zaman aşımına uğradı",
 		"未找到 FFmpeg，无法回退截图": "FFmpeg bulunamadı; ekran görüntüsü alınamıyor",
 		"打开截图目录失败":          "Ekran görüntüsü klasörü açılamadı",
+		"无法创建截图保存目录":        "Ekran görüntülerinin kaydedileceği klasör oluşturulamadı",
+		"没有权限访问截图文件或目录":     "Ekran görüntüsü dosyasına veya klasörüne erişim izni yok",
+		"找不到截图文件或目录":        "Ekran görüntüsü dosyası veya klasörü bulunamadı",
+		"截图文件不是有效的 PNG 图片":  "Ekran görüntüsü dosyası geçerli bir PNG dosyası değil",
+		"截图操作未能完成":          "Ekran görüntüsü işlemi tamamlanamadı",
 	})
 	mergeInto(dictVi, map[string]string{
 		"画面截图":              "Chụp màn hình",
@@ -132,5 +182,10 @@ func init() {
 		"截图超时":              "Quá thời gian chụp màn hình",
 		"未找到 FFmpeg，无法回退截图": "Không tìm thấy FFmpeg, không thể chụp ảnh dự phòng",
 		"打开截图目录失败":          "Không thể mở thư mục ảnh chụp",
+		"无法创建截图保存目录":        "Không thể tạo thư mục lưu ảnh chụp màn hình",
+		"没有权限访问截图文件或目录":     "Không có quyền truy cập tệp hoặc thư mục ảnh chụp màn hình",
+		"找不到截图文件或目录":        "Không tìm thấy tệp hoặc thư mục ảnh chụp màn hình",
+		"截图文件不是有效的 PNG 图片":  "Tệp ảnh chụp màn hình không phải là ảnh PNG hợp lệ",
+		"截图操作未能完成":          "Không thể hoàn tất thao tác với ảnh chụp màn hình",
 	})
 }

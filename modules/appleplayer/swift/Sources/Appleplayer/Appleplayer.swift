@@ -719,12 +719,18 @@ final class ApplePlayerView: NSView, Player {
             )
         }
         try Task.checkCancellation()
-        try await Task.detached(priority: .userInitiated) {
-            try ApplePlayerView.writeScreenshotPNG(cgImage: cgImage, to: trimmedPath)
-        }.value
+        let writer = Task.detached(priority: .userInitiated) {
+            try ApplePlayerView.writeScreenshotPNG(cgImage: cgImage, to: trimmedPath, createParent: false)
+        }
+        try await withTaskCancellationHandler {
+            try await writer.value
+        } onCancel: {
+            writer.cancel()
+        }
     }
 
-    nonisolated static func writeScreenshotPNG(cgImage: CGImage, to outputPath: String) throws {
+    nonisolated static func writeScreenshotPNG(cgImage: CGImage, to outputPath: String, createParent: Bool = true) throws {
+        try Task.checkCancellation()
         let trimmed = outputPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             throw NSError(
@@ -736,14 +742,14 @@ final class ApplePlayerView: NSView, Player {
         let destURL = URL(fileURLWithPath: trimmed)
         let parentURL = destURL.deletingLastPathComponent()
         let fm = FileManager.default
-        try fm.createDirectory(at: parentURL, withIntermediateDirectories: true)
-
-        let tmpURL = parentURL.appendingPathComponent(".kankan-shot-\(UUID().uuidString).png")
-        defer {
-            if fm.fileExists(atPath: tmpURL.path) {
-                try? fm.removeItem(at: tmpURL)
-            }
+        if createParent {
+            try fm.createDirectory(at: parentURL, withIntermediateDirectories: true)
         }
+
+        let stage = parentURL.appendingPathComponent(".kankan-shot-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: stage) }
+        let tmpURL = stage.appendingPathComponent("frame.png")
         guard let dest = CGImageDestinationCreateWithURL(
             tmpURL as CFURL,
             UTType.png.identifier as CFString,
@@ -773,11 +779,8 @@ final class ApplePlayerView: NSView, Player {
                 userInfo: [NSLocalizedDescriptionKey: "screenshot PNG file is empty"]
             )
         }
-        if fm.fileExists(atPath: destURL.path) {
-            _ = try fm.replaceItemAt(destURL, withItemAt: tmpURL)
-        } else {
-            try fm.moveItem(at: tmpURL, to: destURL)
-        }
+        try Task.checkCancellation()
+        try fm.linkItem(at: tmpURL, to: destURL)
     }
 
     func snapshot() -> PlayerSnapshot {

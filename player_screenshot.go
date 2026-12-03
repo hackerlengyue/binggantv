@@ -10,8 +10,10 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo/ui"
 
@@ -23,6 +25,9 @@ const (
 	screenshotDefaultFolderName = "CookieTV"
 	screenshotFallbackName      = "CookieTV"
 	screenshotMaxNameRunes      = 64
+	screenshotTimestampLayout   = "20060102_150405"
+	screenshotMaxCollision      = 999
+	screenshotMaxStemBytes      = 255 - len("_"+screenshotTimestampLayout+"_999.png")
 	screenshotToastTimeout      = 6 * time.Second
 )
 
@@ -37,6 +42,9 @@ var (
 	revealScreenshotPathFn    = revealScreenshotInFileManager
 	screenshotFindFFmpegFn    = player.FindFFmpeg
 
+	screenshotRequestSeq             atomic.Uint64
+	configureScreenshotRevealProcess = func(*exec.Cmd) {}
+
 	screenshotCredentialPairRe = regexp.MustCompile(`(?i)\b(?:token|access_token|password|passwd|pass|pwd|key|apikey|api_key|auth|sig|signature|secret)=[^\s&;]+`)
 	screenshotUserInfoRe       = regexp.MustCompile(`[^\s/]+:[^\s/@]+@[^\s/]+`)
 )
@@ -49,6 +57,7 @@ var (
 // back to <UserConfigDir>/kankan/screenshots.
 func resolveDefaultScreenshotDir() (string, error) {
 	home := ""
+	var dirErr error
 	if screenshotGOOS == "windows" {
 		home = strings.TrimSpace(os.Getenv("USERPROFILE"))
 	}
@@ -59,7 +68,8 @@ func resolveDefaultScreenshotDir() (string, error) {
 	}
 	if home != "" {
 		dir := filepath.Join(home, "Pictures", screenshotDefaultFolderName)
-		if err := os.MkdirAll(dir, 0o755); err == nil {
+		dirErr = os.MkdirAll(dir, 0o755)
+		if dirErr == nil {
 			return dir, nil
 		}
 	}
@@ -68,10 +78,12 @@ func resolveDefaultScreenshotDir() (string, error) {
 			fallback := filepath.Join(strings.TrimSpace(cfgDir), "kankan", "screenshots")
 			if err := os.MkdirAll(fallback, 0o755); err == nil {
 				return fallback, nil
+			} else {
+				dirErr = errors.Join(dirErr, err)
 			}
 		}
 	}
-	return "", errors.New("无法创建截图保存目录")
+	return "", errors.Join(player.ErrScreenshotDirectory, dirErr)
 }
 
 // sanitizeScreenshotChannelName converts an untrusted channel display name into
@@ -142,8 +154,13 @@ func sanitizeScreenshotChannelName(raw string) string {
 	if out == "" {
 		return screenshotFallbackName
 	}
-	if runes := []rune(out); len(runes) > screenshotMaxNameRunes {
-		out = strings.Trim(string(runes[:screenshotMaxNameRunes]), " ._-\t")
+	runes := 0
+	for offset, r := range out {
+		if offset+utf8.RuneLen(r) > screenshotMaxStemBytes || runes == screenshotMaxNameRunes {
+			out = strings.TrimRight(out[:offset], " ._-\t")
+			break
+		}
+		runes++
 	}
 	if out == "" || out == "." || out == ".." || isReservedWindowsScreenshotName(out) {
 		return screenshotFallbackName
@@ -167,28 +184,28 @@ func isReservedWindowsScreenshotName(name string) bool {
 	}
 }
 
-// allocateScreenshotPath builds a collision-safe PNG path inside dir using
-// <sanitized_channel_name>_YYYYMMDD_HHMMSS.png (or _1, _2, ... on collision).
-func allocateScreenshotPath(dir, channelName string, now time.Time) (string, error) {
-	dir = strings.TrimSpace(dir)
-	if dir == "" {
-		return "", errors.New("截图目录为空")
-	}
-	if now.IsZero() {
-		now = time.Now()
-	}
-	stem := fmt.Sprintf("%s_%s", sanitizeScreenshotChannelName(channelName), now.Format("20060102_150405"))
-	candidate := filepath.Join(dir, stem+".png")
-	if _, err := os.Lstat(candidate); errors.Is(err, os.ErrNotExist) {
-		return candidate, nil
-	}
-	for i := 1; i <= 999; i++ {
-		candidate = filepath.Join(dir, fmt.Sprintf("%s_%d.png", stem, i))
-		if _, err := os.Lstat(candidate); errors.Is(err, os.ErrNotExist) {
-			return candidate, nil
+// publishPlayerScreenshot takes the first available filename in the capture's
+// timestamp series. Linking makes the collision check and publication one operation.
+func publishPlayerScreenshot(ctx context.Context, stagedPath, dir, channelName string, now time.Time) (string, error) {
+	stem := fmt.Sprintf("%s_%s", sanitizeScreenshotChannelName(channelName), now.Format(screenshotTimestampLayout))
+	for i := 0; i <= screenshotMaxCollision; i++ {
+		path := filepath.Join(dir, screenshotFilename(stem, i))
+		err := player.PublishScreenshotPNG(ctx, stagedPath, path)
+		if err == nil {
+			return path, nil
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return "", err
 		}
 	}
-	return filepath.Join(dir, fmt.Sprintf("%s_%d.png", stem, now.UnixNano())), nil
+	return "", os.ErrExist
+}
+
+func screenshotFilename(stem string, collision int) string {
+	if collision == 0 {
+		return stem + ".png"
+	}
+	return fmt.Sprintf("%s_%d.png", stem, collision)
 }
 
 func isScreenshotWindowsUNCOrDevicePath(raw string) bool {
@@ -204,6 +221,9 @@ func screenshotRevealCommand(goos, absPath string, isDir bool) (string, []string
 		}
 		return "open", []string{"-R", absPath}, nil
 	case "windows":
+		if strings.ContainsRune(absPath, '"') || strings.ContainsFunc(absPath, unicode.IsControl) {
+			return "", nil, errors.New("invalid Explorer path")
+		}
 		explorer := "explorer.exe"
 		if root := strings.TrimSpace(os.Getenv("SystemRoot")); root != "" {
 			candidate := filepath.Join(root, "explorer.exe")
@@ -222,6 +242,11 @@ func screenshotRevealCommand(goos, absPath string, isDir bool) (string, []string
 		}
 		return "xdg-open", []string{dir}, nil
 	}
+}
+
+// Explorer parses /select, itself and expects quotes around the path only.
+func screenshotExplorerSelectionArg(selection string) string {
+	return `/select,"` + strings.TrimPrefix(selection, "/select,") + `"`
 }
 
 // revealScreenshotInFileManager reveals a saved screenshot file (or its parent
@@ -264,6 +289,12 @@ func revealScreenshotInFileManager(path string) error {
 		return err
 	}
 	cmd := exec.Command(name, args...)
+	if screenshotGOOS != "windows" {
+		return cmd.Run()
+	}
+	configureScreenshotRevealProcess(cmd)
+	// Explorer can hand the request off to an existing shell and return an
+	// exit status that does not indicate whether selection succeeded.
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -307,7 +338,7 @@ func (a *app) cancelPlayerScreenshot() {
 		return
 	}
 	ex := a.playerExtra()
-	ex.screenshotGen++
+	ex.screenshotRequestID = 0
 	ex.screenshotBusy = false
 	if ex.screenshotCancel != nil {
 		ex.screenshotCancel()
@@ -333,50 +364,47 @@ func (a *app) buildScreenshotFallbackOptions() player.ScreenshotFallbackOptions 
 	if a.player.lookback != nil && strings.TrimSpace(a.player.lookback.CatchupURL) != "" {
 		playURL = a.player.lookback.CatchupURL
 	}
-	target, ua, hdrs, proxyURL, _ := a.currentSubtitleStreamTarget(playURL, false)
-	var hdrsCopy map[string]string
-	if len(hdrs) > 0 {
-		hdrsCopy = make(map[string]string, len(hdrs))
-		for k, v := range hdrs {
-			hdrsCopy[k] = v
+	var seekSec float64
+	if a.isCurrentMediaFinite(a.effectivePlayerDuration()) {
+		seekSec = a.currentPlayerPosition().Seconds()
+	}
+	sess := a.player.relaySess
+	if sess != nil && sess.LocalURL != "" && !sess.AudioOnly && a.activePlayerAttached() {
+		switch sess.RelayMode {
+		case "native-proxy", "hls-proxy", "ffmpeg-hls":
+			// The active video relay carries playback's own headers, proxy
+			// policy, and browser session cookies.
+			return player.ScreenshotFallbackOptions{
+				FFmpegPath:         screenshotFindFFmpegFn(""),
+				URL:                sess.LocalURL,
+				DisableSystemProxy: true,
+				SeekSec:            seekSec,
+				Timeout:            player.DefaultScreenshotTimeout,
+			}
 		}
 	}
 
+	target, ua, referer, hdrs, proxyURL := a.currentUpstreamMediaTarget(playURL, false)
 	cfg := a.findConfigByID(a.player.configID)
 	activeCh := a.activeRouteChannel()
-	referer := ""
-	if activeCh != nil {
-		_, referer, _ = a.resolveChannelHeaders(cfg, activeCh)
-	}
 	stalkerCmd, _, _, _, _ := a.stalkerParamsForChannel(cfg, activeCh)
-	allowLocal := a.allowsLocalFileOrigin(
-		a.player.configID,
-		cfg,
-		activeCh,
-		target,
-		a.player.lookback != nil,
-		stalkerCmd,
-		localFileLaunchBuiltIn,
-		a.player.trustedLocalFile,
-	)
-
-	// Prefer the already-running local relay when present (avoids opening a
-	// second upstream connection on single-session IPTV accounts).
-	usingLocalRelay := a.hasCurrentRelaySession() && a.player.relaySess != nil &&
-		a.player.relaySess.LocalURL != "" && target == a.player.relaySess.LocalURL
-	if usingLocalRelay {
-		referer = ""
-		proxyURL = ""
-	}
-
-	var seekSec float64
-	if !usingLocalRelay && a.isCurrentMediaFinite(a.effectivePlayerDuration()) {
-		if pos := a.currentPlayerPosition(); pos > 0 {
-			seekSec = pos.Seconds()
+	origin := target
+	trustedLocal := a.player.trustedLocalFile && a.player.activeRoute == 0
+	if a.player.isLocalFile && target == a.player.localPath {
+		// Provenance belongs to the original route URL. The decoder target
+		// is already a filesystem path and cannot establish that provenance.
+		origin = playURL
+		if decoded, ok := fileURLToLocalPath(playURL); !ok || decoded != target {
+			trustedLocal = false
+			origin = target
 		}
+		referer = ""
+		hdrs = nil
 	}
-
-	disableSysProxy := a.disableSystemProxyForChannel(cfg, activeCh) || usingLocalRelay
+	allowLocal := a.allowsLocalFileOrigin(
+		a.player.configID, cfg, activeCh, origin, a.player.lookback != nil,
+		stalkerCmd, localFileLaunchBuiltIn, trustedLocal,
+	)
 
 	return player.ScreenshotFallbackOptions{
 		FFmpegPath:         screenshotFindFFmpegFn(""),
@@ -384,43 +412,83 @@ func (a *app) buildScreenshotFallbackOptions() player.ScreenshotFallbackOptions 
 		AllowLocalFile:     allowLocal,
 		UserAgent:          ua,
 		Referer:            referer,
-		Headers:            hdrsCopy,
+		Headers:            hdrs,
 		ProxyURL:           proxyURL,
-		DisableSystemProxy: disableSysProxy,
+		DisableSystemProxy: a.disableSystemProxyForChannel(cfg, activeCh),
 		RTSPOverTCP:        a.settings.rtspOverTCP,
 		SeekSec:            seekSec,
 		Timeout:            player.DefaultScreenshotTimeout,
 	}
 }
 
-func formatScreenshotErrorReason(err error, streamURL string, tr func(string) string) string {
-	if tr == nil {
-		tr = func(s string) string { return s }
-	}
-	if err == nil {
-		return ""
-	}
-	if errors.Is(err, context.DeadlineExceeded) {
-		return tr("截图超时")
-	}
-	raw := strings.TrimSpace(err.Error())
+func formatScreenshotErrorReason(err error, tr func(string) string) string {
 	switch {
-	case strings.Contains(raw, "截图超时"):
+	case err == nil:
+		return ""
+	case errors.Is(err, context.DeadlineExceeded):
 		return tr("截图超时")
-	case strings.Contains(raw, "未找到 ffmpeg"):
-		return tr("未找到 FFmpeg，无法回退截图")
-	case strings.Contains(raw, "远程直播源不允许访问本地文件路径"):
-		return tr("远程直播源不允许访问本地文件路径")
+	case errors.Is(err, os.ErrPermission):
+		return tr("没有权限访问截图文件或目录")
+	case errors.Is(err, os.ErrNotExist):
+		return tr("找不到截图文件或目录")
 	}
-	redacted := player.RedactScreenshotError(raw, streamURL)
-	redacted = stripStreamURLTokens(redacted)
-	if redacted == "" || redacted == "截图失败" {
-		return tr("截图失败")
+	for _, reason := range []error{
+		player.ErrScreenshotNoFrame, player.ErrScreenshotDirectory, player.ErrScreenshotFFmpegUnavailable,
+		player.ErrScreenshotLocalFileBlocked, player.ErrScreenshotInvalidPNG,
+	} {
+		if errors.Is(err, reason) {
+			return tr(reason.Error())
+		}
 	}
-	if runes := []rune(redacted); len(runes) > 120 {
-		redacted = string(runes[:117]) + "..."
+	return tr("截图操作未能完成")
+}
+
+func screenshotDisplayFilename(path string, lang i18n.Lang) string {
+	name := filepath.Base(path)
+	if lang == i18n.LangAr {
+		return i18n.IsolateDisplayPath(name)
 	}
-	return redacted
+	return name
+}
+
+func capturePlayerScreenshot(ctx context.Context, dir, channelName string, now time.Time, native player.ScreenshotCapable, fallback func(context.Context, string) error) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(dir) == "" {
+		return "", player.ErrScreenshotDirectory
+	}
+	stage, err := os.MkdirTemp(dir, ".kankan-shot-")
+	if err != nil {
+		return "", fmt.Errorf("%w: %w", player.ErrScreenshotDirectory, err)
+	}
+	defer os.RemoveAll(stage)
+
+	if native != nil {
+		out := filepath.Join(stage, "native.png")
+		err = native.CaptureScreenshot(ctx, out)
+		if err == nil {
+			err = player.ValidateScreenshotPNGFile(out)
+		}
+		if err == nil {
+			return publishPlayerScreenshot(ctx, out, dir, channelName, now)
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+	}
+
+	out := filepath.Join(stage, "fallback.png")
+	if fallbackErr := fallback(ctx, out); fallbackErr != nil {
+		if errors.Is(fallbackErr, player.ErrScreenshotNoFrame) && err != nil && !errors.Is(err, errors.ErrUnsupported) {
+			return "", err
+		}
+		return "", fallbackErr
+	}
+	if err := player.ValidateScreenshotPNGFile(out); err != nil {
+		return "", err
+	}
+	return publishPlayerScreenshot(ctx, out, dir, channelName, now)
 }
 
 func (a *app) revealScreenshotAsync(path string) {
@@ -437,7 +505,7 @@ func (a *app) revealScreenshotAsync(path string) {
 				a.enqueuePlayerToast(ui.Toast{
 					ID:          "player-screenshot-reveal-err",
 					Title:       a.trPlayer("打开截图目录失败"),
-					Description: formatScreenshotErrorReason(err, "", i18n.Translator(a.settings.language)),
+					Description: formatScreenshotErrorReason(err, i18n.Translator(a.settings.language)),
 					Type:        "error",
 				})
 			})
@@ -467,8 +535,9 @@ func (a *app) capturePlayerScreenshotAsync() {
 	}
 
 	ex.screenshotBusy = true
-	ex.screenshotGen++
-	gen := ex.screenshotGen
+	requestID := screenshotRequestSeq.Add(1)
+	ex.screenshotRequestID = requestID
+	loadID := a.player.loadReqID
 	ctx, cancel := context.WithTimeout(a.baseContext(), player.DefaultScreenshotTimeout)
 	ex.screenshotCancel = cancel
 
@@ -494,58 +563,25 @@ func (a *app) capturePlayerScreenshotAsync() {
 		nowFn = time.Now
 	}
 
+	done := a.trackSubprocessWorker()
 	go func() {
+		defer done()
 		defer cancel()
 
 		var savedPath string
-		var finalErr error
-
-		dir, err := resolveDir()
-		if err != nil {
-			finalErr = err
-		} else {
-			outPath, allocErr := allocateScreenshotPath(dir, chName, nowFn())
-			if allocErr != nil {
-				finalErr = allocErr
-			} else {
-				captured := false
-				var nativeErr error
-				if capSurf != nil {
-					if err := capSurf.CaptureScreenshot(ctx, outPath); err == nil {
-						if vErr := player.ValidateScreenshotPNGFile(outPath); vErr == nil {
-							savedPath = outPath
-							captured = true
-						} else {
-							_ = os.Remove(outPath)
-							nativeErr = vErr
-						}
-					} else {
-						_ = os.Remove(outPath)
-						nativeErr = err
-					}
-				}
-				if !captured {
-					if ctx.Err() != nil {
-						finalErr = ctx.Err()
-					} else if ffErr := ffmpegFn(ctx, fallbackOpts, outPath); ffErr == nil {
-						savedPath = outPath
-					} else {
-						_ = os.Remove(outPath)
-						if nativeErr != nil && !errors.Is(nativeErr, errors.ErrUnsupported) && strings.TrimSpace(fallbackOpts.URL) == "" {
-							finalErr = nativeErr
-						} else {
-							finalErr = ffErr
-						}
-					}
-				}
-			}
+		dir, finalErr := resolveDir()
+		if finalErr == nil {
+			savedPath, finalErr = capturePlayerScreenshot(ctx, dir, chName, nowFn(), capSurf, func(ctx context.Context, path string) error {
+				return ffmpegFn(ctx, fallbackOpts, path)
+			})
 		}
 
 		a.dispatchTo(winScopePlayer, func() {
 			ex := a.playerExtra()
-			if ex.screenshotGen != gen {
+			if ex.screenshotRequestID != requestID || a.player.loadReqID != loadID {
 				return
 			}
+			ex.screenshotRequestID = 0
 			ex.screenshotBusy = false
 			ex.screenshotCancel = nil
 			if !a.player.sessionActive {
@@ -556,7 +592,7 @@ func (a *app) capturePlayerScreenshotAsync() {
 			}
 			tr := i18n.Translator(a.settings.language)
 			if finalErr != nil {
-				reason := formatScreenshotErrorReason(finalErr, fallbackOpts.URL, tr)
+				reason := formatScreenshotErrorReason(finalErr, tr)
 				a.enqueuePlayerToast(ui.Toast{
 					ID:          "player-screenshot-result",
 					Title:       tr("截图失败"),
@@ -569,7 +605,7 @@ func (a *app) capturePlayerScreenshotAsync() {
 			a.enqueuePlayerToast(ui.Toast{
 				ID:          "player-screenshot-result",
 				Title:       tr("截图已保存"),
-				Description: filepath.Base(filePath),
+				Description: screenshotDisplayFilename(filePath, i18n.ResolveLanguage(a.settings.language)),
 				Type:        "success",
 				Timeout:     screenshotToastTimeout,
 				Action:      tr("查看文件"),

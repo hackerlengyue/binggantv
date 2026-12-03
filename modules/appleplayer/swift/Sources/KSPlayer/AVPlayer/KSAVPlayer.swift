@@ -680,6 +680,7 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
         return event.numberOfBytesTransferred
     }
 
+    @MainActor
     public func thumbnailImageAtCurrentTime() async -> CGImage? {
         guard let playerItem = player.currentItem, isReadyToPlay else {
             return nil

@@ -7,12 +7,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"binggantv/internal/player"
 )
 
-// captureMPVScreenshot executes mpv's screenshot-to-file command in
-// "subtitles" mode first and falls back to "video" mode when subtitle
-// compositing fails or writes an empty file. Keeping the command runner
-// injectable lets unit tests verify every branch on every OS, including macOS.
+// captureMPVScreenshot races the synchronous libmpv command against context
+// cancellation. The command worker retains its private staging directory
+// until libmpv returns, including when the caller has already moved on.
 func captureMPVScreenshot(ctx context.Context, outputPath string, runCmd func(parts ...string) int32) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -27,55 +28,45 @@ func captureMPVScreenshot(ctx context.Context, outputPath string, runCmd func(pa
 	if runCmd == nil {
 		return errors.ErrUnsupported
 	}
-	if err := os.MkdirAll(filepath.Dir(outPath), 0o755); err != nil {
-		return fmt.Errorf("mpv screenshot: create directory: %w", err)
+
+	dir := filepath.Dir(outPath)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("%w: %w", player.ErrScreenshotDirectory, err)
+	}
+	stage, err := os.MkdirTemp(dir, ".kankan-mpv-shot-")
+	if err != nil {
+		return fmt.Errorf("%w: %w", player.ErrScreenshotDirectory, err)
 	}
 
-	_, statBeforeErr := os.Lstat(outPath)
-	existedBefore := statBeforeErr == nil
-
-	tryMode := func(mode string) error {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		rc := runCmd("screenshot-to-file", outPath, mode)
-		if rc < 0 {
-			cleanupEmptyScreenshotArtifact(outPath, existedBefore)
-			return fmt.Errorf("mpv screenshot-to-file (%s) failed (%d)", mode, rc)
-		}
-		info, err := os.Lstat(outPath)
-		if err != nil {
-			return fmt.Errorf("mpv screenshot-to-file (%s): output missing", mode)
-		}
-		if !info.Mode().IsRegular() || info.Size() <= 0 {
-			cleanupEmptyScreenshotArtifact(outPath, existedBefore)
-			return fmt.Errorf("mpv screenshot-to-file (%s): output empty", mode)
-		}
-		return nil
-	}
-
-	err := tryMode("subtitles")
-	if err == nil {
-		return nil
-	}
-	if ctx.Err() != nil {
+	result := make(chan error, 1)
+	go func() {
+		err := runMPVScreenshot(ctx, stage, outPath, runCmd)
+		_ = os.RemoveAll(stage)
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		return err
+	case <-ctx.Done():
 		return ctx.Err()
-	}
-	if fallbackErr := tryMode("video"); fallbackErr == nil {
-		return nil
-	} else if ctx.Err() != nil {
-		return ctx.Err()
-	} else {
-		return fallbackErr
 	}
 }
 
-func cleanupEmptyScreenshotArtifact(path string, existedBefore bool) {
-	if existedBefore {
-		return
+func runMPVScreenshot(ctx context.Context, stage, outPath string, runCmd func(parts ...string) int32) error {
+	for _, mode := range []string{"subtitles", "video"} {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		path := filepath.Join(stage, mode+".png")
+		if rc := runCmd("screenshot-to-file", path, mode); rc < 0 {
+			continue
+		}
+		if player.ValidateScreenshotPNGFile(path) == nil {
+			return player.PublishScreenshotPNG(ctx, path, outPath)
+		}
 	}
-	info, err := os.Lstat(path)
-	if err == nil && info.Mode().IsRegular() && info.Size() == 0 {
-		_ = os.Remove(path)
+	if err := ctx.Err(); err != nil {
+		return err
 	}
+	return player.ErrScreenshotNoFrame
 }

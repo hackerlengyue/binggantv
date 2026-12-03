@@ -281,6 +281,9 @@ func (s *appleNativeSurface) CaptureScreenshot(ctx context.Context, outputPath s
 		}
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	return player.ValidateScreenshotPNGFile(outputPath)
 }
 
