@@ -8903,18 +8903,7 @@ func (a *app) renderHomeToolbar(c *ui.Context, cfg *model.Config, pop *homeGroup
 					a.saveUIState()
 				}
 				m.Separator()
-				if m.Item(tr("刷新无预览频道")).Chosen() {
-					a.refreshMissingPreviewsForActive()
-				}
-				if a.previewPaused {
-					if m.Item(tr("恢复获取预览图")).Chosen() {
-						a.resumeFetchingPreviews()
-					}
-				} else {
-					if m.Item(tr("停止获取预览图")).Chosen() {
-						a.stopFetchingPreviews()
-					}
-				}
+				a.renderPreviewRefreshMenuItems(m, a.refreshAllPreviewsForActive, a.refreshMissingPreviewsForActive)
 				if isConfigWritable(cfg) {
 					m.Separator()
 					if m.Item(tr("添加单个频道")).Chosen() {
@@ -9088,6 +9077,23 @@ func (a *app) renderHomeGroupPopover(c *ui.Context, cfg *model.Config, pop *home
 	})
 }
 
+func (a *app) renderPreviewRefreshMenuItems(m *ui.Menu, refreshAll, refreshMissing func()) {
+	tr := i18n.Translator(a.settings.language)
+	if m.Item(tr("刷新全部预览图")).Chosen() {
+		refreshAll()
+	}
+	if m.Item(tr("刷新无预览频道")).Chosen() {
+		refreshMissing()
+	}
+	if a.previewPaused {
+		if m.Item(tr("恢复获取预览图")).Chosen() {
+			a.resumeFetchingPreviews()
+		}
+	} else if m.Item(tr("停止获取预览图")).Chosen() {
+		a.stopFetchingPreviews()
+	}
+}
+
 func (a *app) renderFavoritesToolbar(c *ui.Context) {
 	tr := i18n.Translator(a.settings.language)
 	ui.Toolbar(c.Key("fav-toolbar"), func() {
@@ -9128,6 +9134,15 @@ func (a *app) renderFavoritesToolbar(c *ui.Context) {
 				a.settings.listStyle = "简洁"
 				a.saveUIState()
 			}
+		})
+		moreBtn := action.ActionIcon(c.Key("fav-more-menu"), lucide.Ellipsis(), action.ActionIconProps{
+			Variant:   action.ActionIconBorderless,
+			BlockSize: 28,
+			GlyphSize: 15,
+			Title:     tr("更多操作"),
+		})
+		moreBtn.Menu(func(m *ui.Menu) {
+			a.renderPreviewRefreshMenuItems(m, a.refreshAllPreviewsForFavorites, a.refreshMissingPreviewsForFavorites)
 		})
 	}).Label(tr("收藏操作")).Shrink(1)
 

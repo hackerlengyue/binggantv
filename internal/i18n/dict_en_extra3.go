@@ -237,4 +237,9 @@ var dictEnExtra3 = map[string]string{
 	"网络错误":   "Network error",
 	"已保存":    "Saved",
 	"已删除":    "Deleted",
+
+	"刷新全部预览图":              "Refresh All Previews",
+	"当前为简洁视图，未展示预览图":       "Simple view does not show previews",
+	"已开始刷新全部 %d 个频道预览图...": "Started refreshing previews for all %d channels...",
+	"已开始刷新 %d 个选中频道预览图...": "Started refreshing previews for %d selected channels...",
 }

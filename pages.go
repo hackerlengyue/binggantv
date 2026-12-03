@@ -129,7 +129,7 @@ type pagesExtraState struct {
 	// change means the active config moved from outside the list (sidebar, deletion,
 	// deep link), so the row choice must follow it again (BUG-174).
 	configsSelectedActiveCfg string
-	// Probe keys a manual 刷新配置 asked to recapture. requestChannelProbeKeyed
+	// Probe keys a manual refresh asked to recapture. requestChannelProbeKeyed
 	// normally only re-captures stale thumbnails when cfg.AutoRefreshPreview is on;
 	// the refresh action must work regardless, so it records its keys here and the
 	// probe consumes them (BUG-173).
@@ -1546,7 +1546,10 @@ func (a *app) isActivePlaybackBlockingBackgroundPreview() bool {
 func (a *app) renderChannelThumbnailKeyed(c *ui.Context, cfg *model.Config, ch model.Channel, probeKey string) (shownLogo bool) {
 	tk := lobeTokens(c)
 	if a.isLiveUI() && !a.previewPaused {
-		if a.isActivePlaybackBlockingBackgroundPreview() {
+		// Explicit refreshes can recapture a visible card during playback.
+		_, manualRefresh := a.pagesExtra().manualPreviewKeys[probeKey]
+		canRefresh := manualRefresh && a.settings.showPreview && (cfg == nil || !cfg.NoPreview)
+		if a.isActivePlaybackBlockingBackgroundPreview() && !canRefresh {
 			// Preserve already-cached on-disk thumbnails via local disk warmup
 			// without spawning FFmpeg or network probes during active playback.
 			if a.settings.showPreview && a.previewMgr != nil && (cfg == nil || !cfg.NoPreview) && probeKey != "" {
@@ -2177,6 +2180,12 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 			}, len(items) == 0).Clicked() {
 				a.invertListedChannelSelection(items, false)
 			}
+			lobeButton(c.Key("batch-refresh-previews"), a.locText("刷新预览图"), action.ButtonProps{
+				Variant: action.Default,
+				Size:    theme.Small,
+			}, selectedCount == 0).OnClick(func() {
+				a.refreshListedPreviews(cfg, previewRefreshSelected)
+			})
 			if lobeButton(c.Key("batch-export"), a.locText("导出 M3U"), action.ButtonProps{
 				Variant: action.Default,
 				Size:    theme.Small,
@@ -2386,6 +2395,12 @@ func (a *app) renderFavoritesPage(c *ui.Context) {
 			}, len(items) == 0).Clicked() {
 				a.invertListedChannelSelection(items, true)
 			}
+			lobeButton(c.Key("fav-batch-refresh-previews"), tr("刷新预览图"), action.ButtonProps{
+				Variant: action.Default,
+				Size:    theme.Small,
+			}, selectedCount == 0).OnClick(func() {
+				a.refreshListedPreviews(nil, previewRefreshSelected)
+			})
 			// APTV Ch. 1.4: export the chosen favorites, not the whole list. Favorites span
 			// configs, so there is no single config to resolve routes through.
 			if lobeButton(c.Key("fav-batch-export"), tr("导出 M3U"), action.ButtonProps{
@@ -4133,13 +4148,7 @@ func (a *app) forceChannelProbesKeyed(keyCalc *app, cfg *model.Config, wantPrevi
 			return
 		}
 		if wantPreviews {
-			extra := a.pagesExtra()
-			if extra.manualPreviewKeys == nil {
-				extra.manualPreviewKeys = make(map[string]struct{}, len(keys))
-			}
-			for _, k := range keys {
-				extra.manualPreviewKeys[k] = struct{}{}
-			}
+			a.armManualPreviewKeys(keys)
 		}
 		if a.settings.showPreview || a.settings.showDelay {
 			// Force the card render to ask again this frame: without a repaint the

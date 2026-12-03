@@ -700,5 +700,10 @@ func init() {
 		"默认配置":    "Standardkonfiguration",
 		"（分组）":    " (Gruppe)",
 		"（隐藏 %d）": " (%d ausgeblendet)",
+
+		"刷新全部预览图":              "Alle Vorschaubilder aktualisieren",
+		"当前为简洁视图，未展示预览图":       "In der Kompaktansicht werden keine Vorschaubilder angezeigt",
+		"已开始刷新全部 %d 个频道预览图...": "Vorschaubilder für alle %d Sender werden aktualisiert …",
+		"已开始刷新 %d 个选中频道预览图...": "Vorschaubilder für %d ausgewählte Sender werden aktualisiert …",
 	})
 }

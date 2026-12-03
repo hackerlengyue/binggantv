@@ -700,5 +700,10 @@ func init() {
 		"默认配置":    "Varsayılan Yapılandırma",
 		"（分组）":    " (grup)",
 		"（隐藏 %d）": " (%d gizli)",
+
+		"刷新全部预览图":              "Tüm önizlemeleri yenile",
+		"当前为简洁视图，未展示预览图":       "Sade görünümde önizlemeler gösterilmez",
+		"已开始刷新全部 %d 个频道预览图...": "%d kanalın tümünün önizlemeleri yenileniyor...",
+		"已开始刷新 %d 个选中频道预览图...": "Seçili %d kanalın önizlemeleri yenileniyor...",
 	})
 }
