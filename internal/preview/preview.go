@@ -2273,18 +2273,58 @@ func (m *Manager) IsMemoryThumbnailStale(key string, maxAge time.Duration) bool 
 	return time.Since(ts) > maxAge
 }
 
+// CachedThumbnailKeys returns up to limit distinct keys resident in memory or
+// present in the disk index. Callers can prepare invalidation first to refresh
+// the index without decoding thumbnails.
+func (m *Manager) CachedThumbnailKeys(keys []string, limit int) []string {
+	if limit <= 0 {
+		return nil
+	}
+	var cached []string
+	seen := make(map[string]struct{}, min(len(keys), limit))
+	for _, key := range keys {
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		var name string
+		if m.cacheDir != "" {
+			name = thumbDiskName(key)
+		}
+		m.mu.Lock()
+		_, inMemory := m.thumbs[key]
+		_, onDisk := m.diskKeys[name]
+		m.mu.Unlock()
+		if inMemory || onDisk {
+			cached = append(cached, key)
+			seen[key] = struct{}{}
+			if len(cached) == limit {
+				break
+			}
+		}
+	}
+	return cached
+}
+
 // InvalidateThumbnails marks cached thumbnails for keys as stale without clearing currently
 // displayed bitmaps, and resets failure cooldowns so background refreshes run promptly.
 func (m *Manager) InvalidateThumbnails(keys []string) {
+	if invalidate := m.PrepareThumbnailInvalidation(keys); invalidate != nil {
+		invalidate()
+	}
+}
+
+// PrepareThumbnailInvalidation refreshes the disk index and returns the
+// in-memory invalidation to apply once the caller has validated its request.
+// The returned function does no disk I/O. The caller must keep keys immutable.
+func (m *Manager) PrepareThumbnailInvalidation(keys []string) func() {
 	if len(keys) == 0 {
-		return
+		return nil
 	}
 	// Refresh the disk-cache mirror before taking m.mu: the stale-map eviction
 	// below must be able to keep a mark for every disk-backed key, and the
 	// directory scan must never happen while the render-path lock is held.
 	m.refreshDiskKeys()
-	// Prehash outside m.mu. thumbDiskName is a SHA-256, and an invalidation of
-	// a whole playlist would otherwise stall every thumbnail lookup behind
+	// Prehash outside m.mu so a playlist refresh cannot stall lookups behind
 	// thousands of hashes while the render-path lock is held.
 	diskNames := make([]string, len(keys))
 	if m.cacheDir != "" {
@@ -2294,6 +2334,10 @@ func (m *Manager) InvalidateThumbnails(keys []string) {
 			}
 		}
 	}
+	return func() { m.invalidateThumbnails(keys, diskNames) }
+}
+
+func (m *Manager) invalidateThumbnails(keys, diskNames []string) {
 	oversized := len(keys) > maxThumbVersionEntries
 	m.mu.Lock()
 	defer m.mu.Unlock()

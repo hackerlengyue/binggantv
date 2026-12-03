@@ -700,5 +700,10 @@ func init() {
 		"默认配置":    "Cấu hình mặc định",
 		"（分组）":    " (nhóm)",
 		"（隐藏 %d）": " (ẩn %d)",
+
+		"刷新全部预览图":              "Làm mới tất cả ảnh xem trước",
+		"当前为简洁视图，未展示预览图":       "Chế độ xem gọn nhẹ không hiển thị ảnh xem trước",
+		"已开始刷新全部 %d 个频道预览图...": "Đang làm mới ảnh xem trước của tất cả %d kênh...",
+		"已开始刷新 %d 个选中频道预览图...": "Đang làm mới ảnh xem trước của %d kênh đã chọn...",
 	})
 }

@@ -15,6 +15,7 @@ import (
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/netip"
@@ -2963,7 +2964,7 @@ func (a *app) requestChannelPreviewAndLatency(cfg *model.Config, ch model.Channe
 }
 
 // requestChannelLatencyOnlyKeyed schedules only a non-blocking latency probe (never an FFmpeg
-// thumbnail capture) for views that display latency badges without thumbnails (such as 简洁 Simple
+// thumbnail capture) for views that display latency badges without thumbnails (such as 简洁 Compact
 // view) or manual refresh when preview thumbnails are disabled in Settings.
 func (a *app) requestChannelLatencyOnlyKeyed(cfg *model.Config, ch model.Channel, key string, force bool) {
 	a.requestChannelProbeKeyed(cfg, ch, key, false, false, false, force)
@@ -2992,34 +2993,91 @@ func scrubChannelErrorCredentials(detail string) string {
 	return channelErrorSecret.ReplaceAllString(detail, "${1}${2}=***")
 }
 
-// consumeManualPreviewKey reports whether a manual 刷新配置 asked for this probe key to be
-// recaptured, and forgets the request so only one frame forces the capture. Callers ask
-// only once they know this frame can capture, so a card that cannot show a preview leaves
-// its key armed for a later frame that can. Keys are scoped to the latest config and
-// network revision and automatically dropped if the scope goes stale.
-func (a *app) consumeManualPreviewKey(key string) bool {
-	if key == "" || a == nil {
-		return false
+type manualPreviewTarget struct {
+	cfg          *model.Config
+	revision     uint64
+	storeEpoch   uint64
+	favoritesRev uint64
+	configRev    int64
+	configMemRev uint64
+	netSig       string
+}
+
+func (a *app) clearManualPreviewKeys() {
+	if a == nil {
+		return
 	}
 	extra := a.pagesExtra()
-	if len(extra.manualPreviewKeys) == 0 {
+	extra.manualPreviewRev++
+	extra.manualPreviewTarget = manualPreviewTarget{}
+	extra.manualPreviewKeys = nil
+}
+
+func (a *app) beginManualPreviewRefresh(cfg *model.Config) manualPreviewTarget {
+	a.clearManualPreviewKeys()
+	target := manualPreviewTarget{
+		cfg:          cfg,
+		revision:     a.pagesExtra().manualPreviewRev,
+		storeEpoch:   a.storeEpoch.Load(),
+		favoritesRev: a.favoritesRev,
+		netSig:       a.pagesProbeNetSignature(),
+	}
+	if cfg != nil {
+		target.configRev = cfg.Rev
+		target.configMemRev = a.configRevs[cfg.ID]
+	}
+	return target
+}
+
+func (target manualPreviewTarget) current(a *app) bool {
+	if a.pagesExtra().manualPreviewRev != target.revision || a.storeEpoch.Load() != target.storeEpoch ||
+		a.pagesProbeNetSignature() != target.netSig {
 		return false
 	}
-	if scope := extra.manualPreviewScope; scope.cfgID != "" {
-		cur := a.findConfigByID(scope.cfgID)
-		if cur == nil || cur.Rev != scope.cfgRev || a.configRevs[scope.cfgID] != scope.memRev || a.pagesProbeNetSignature() != scope.netSig {
-			a.clearManualPreviewKeys()
-			return false
-		}
+	cfg := target.cfg
+	if cfg == nil {
+		return a.favoritesRev == target.favoritesRev
 	}
-	if _, ok := extra.manualPreviewKeys[key]; !ok {
+	return a.findConfigByID(cfg.ID) == cfg && !cfg.Archive &&
+		cfg.Rev == target.configRev && a.configRevs[cfg.ID] == target.configMemRev
+}
+
+func (a *app) armManualPreviewKeys(target manualPreviewTarget, keys []string) {
+	extra := a.pagesExtra()
+	extra.manualPreviewTarget = target
+	extra.manualPreviewKeys = make(map[string]struct{}, len(keys))
+	for _, key := range keys {
+		extra.manualPreviewKeys[key] = struct{}{}
+	}
+}
+
+func (a *app) hasManualPreviewKey(cfg *model.Config, key string) bool {
+	extra := a.pagesExtra()
+	_, armed := extra.manualPreviewKeys[key]
+	if !armed || extra.manualPreviewTarget.cfg != cfg {
 		return false
 	}
-	delete(extra.manualPreviewKeys, key)
-	if len(extra.manualPreviewKeys) == 0 {
-		extra.manualPreviewKeys = nil
-		extra.manualPreviewScope = manualPreviewScope{}
+	if !extra.manualPreviewTarget.current(a) {
+		a.clearManualPreviewKeys()
+		return false
 	}
+	return true
+}
+
+// Apply cache changes on the UI thread, with the store epoch held stable
+// against a concurrent restore. Disk indexing is done by the scan worker.
+func (a *app) applyManualPreviewInvalidation(target manualPreviewTarget, mgr *preview.Manager, invalidate func(), latencyKeys []string) bool {
+	if !a.storeRestoreMu.TryRLock() {
+		return false
+	}
+	defer a.storeRestoreMu.RUnlock()
+	if a.storeRestorePending.Load() || a.previewMgr != mgr || !target.current(a) {
+		return false
+	}
+	if invalidate != nil {
+		invalidate()
+	}
+	mgr.InvalidateLatencies(latencyKeys)
 	return true
 }
 
@@ -3032,18 +3090,14 @@ func (a *app) requestChannelProbeKeyed(cfg *model.Config, ch model.Channel, key 
 	}
 	needThumb := allowPreview && (a.settings.showPreview || forcePreview) && (cfg == nil || !cfg.NoPreview)
 	needRefresh := false
-	// A manual 刷新配置 invalidates thumbnails regardless of cfg.AutoRefreshPreview, which
-	// the automatic stale-preview refresh below is gated on. The refresh action records its
-	// keys instead, so this frame recaptures them and then forgets them (BUG-173). The key
-	// is only consumed when this call is actually able to capture, so a card that cannot
-	// render a preview leaves the flag for a later frame that can.
-	manualRefresh := needThumb && a.consumeManualPreviewKey(key)
-	if manualRefresh {
-		// Invalidation marks the cached frame stale while leaving it available to display.
-		// Bypass that cache hit to request a new capture.
-		forcePreview = true
-	}
+	manualRefresh := needThumb && a.hasManualPreviewKey(cfg, key)
 	thumbBusy, latBusy := a.previewMgr.IsPendingOrCooling(key)
+	if manualRefresh && !forcePreview {
+		// Bypass the old cached frame. Keep the intent through a rejected or
+		// evicted enqueue, and let a later render retry the capture.
+		forcePreview = true
+		needThumb = !thumbBusy
+	}
 	if needThumb && !forcePreview {
 		if _, ok := a.previewMgr.GetMemoryThumbnail(key); ok {
 			needThumb = false
@@ -3076,6 +3130,10 @@ func (a *app) requestChannelProbeKeyed(cfg *model.Config, ch model.Channel, key 
 	// this request so a Clear Preview Cache / low-memory flush that lands before
 	// the callback cannot be undone by re-inserting the stale capture.
 	bmGen := a.thumbBitmapGen
+	var manualTarget manualPreviewTarget
+	if manualRefresh {
+		manualTarget = a.pagesExtra().manualPreviewTarget
+	}
 
 	ua, ref, hdrs := a.probeHeadersForChannel(cfg, ch)
 	if needThumb {
@@ -3100,6 +3158,14 @@ func (a *app) requestChannelProbeKeyed(cfg *model.Config, ch model.Channel, key 
 				a.dispatchTo(winScopeMain, func() {
 					if a.thumbBitmapGen != bmGen {
 						return
+					}
+					if manualRefresh && manualTarget.current(a) {
+						extra := a.pagesExtra()
+						delete(extra.manualPreviewKeys, key)
+						if len(extra.manualPreviewKeys) == 0 {
+							extra.manualPreviewKeys = nil
+							extra.manualPreviewTarget = manualPreviewTarget{}
+						}
 					}
 					if res.Err == nil && res.Image != nil {
 						_ = a.applyThumbnailCapture(bmGen, res.Key, res.Image)
@@ -4786,54 +4852,105 @@ func (a *app) toggleBanCategory(cfg *model.Config, cat string) {
 	})
 }
 
-// refreshMissingPreviewsForActive triggers thumbnail fetches for channels in the active config without cached previews.
-// Disk-cache probing runs off the UI thread when a dispatcher is attached so clicking the action
-// never synchronously reads or decodes disk JPEG/PNG files on the UI thread.
+type previewRefreshMode uint8
+
+const (
+	previewRefreshAll previewRefreshMode = iota
+	previewRefreshMissing
+	previewRefreshSelected
+)
+
+func (a *app) refreshAllPreviewsForActive() {
+	if cfg := a.activeConfig(); cfg != nil {
+		a.refreshListedPreviews(cfg, previewRefreshAll)
+	}
+}
+
 func (a *app) refreshMissingPreviewsForActive() {
-	cfg := a.activeConfig()
-	if cfg == nil || a.previewMgr == nil {
+	if cfg := a.activeConfig(); cfg != nil {
+		a.refreshListedPreviews(cfg, previewRefreshMissing)
+	}
+}
+
+func (a *app) refreshAllPreviewsForFavorites() {
+	a.refreshListedPreviews(nil, previewRefreshAll)
+}
+
+func (a *app) refreshMissingPreviewsForFavorites() {
+	a.refreshListedPreviews(nil, previewRefreshMissing)
+}
+
+// refreshListedPreviews snapshots the Home or Favorites filters and scans the
+// listed channels off the UI thread. A nil config selects Favorites, whose
+// standalone channel snapshots already carry the source's network settings.
+func (a *app) refreshListedPreviews(cfg *model.Config, mode previewRefreshMode) {
+	if a.previewMgr == nil {
 		return
 	}
 	if !a.settings.showPreview {
 		a.setInfoNotice(a.locText("已在设置中关闭预览图"))
 		return
 	}
-	// Report the suppressed refresh before touching previewPaused: returning early after
-	// unpausing would silently resume background preview fetching for a config that never
-	// shows previews.
-	if cfg.NoPreview {
+	if cfg != nil && cfg.NoPreview {
 		a.setNotice(a.locText("当前配置已关闭预览图"), false)
 		return
 	}
+	if mode != previewRefreshMissing && a.settings.listStyle == "简洁" {
+		a.setInfoNotice(a.locText("当前为简洁视图，未展示预览图"))
+		return
+	}
 	a.previewPaused = false
+	target := a.beginManualPreviewRefresh(cfg)
+
+	var selected map[string]bool
+	selectionRev := a.batchSelectionRev
+	if mode == previewRefreshSelected {
+		selected = maps.Clone(a.batchSelected)
+	}
+	cfgSnap := shallowCloneConfig(cfg)
+	var favorites []model.Favorite
+	var filter, query string
+	if cfg == nil {
+		favorites = slices.Clone(a.favorites)
+		query = normalizedChannelQuery(a.favSearchQuery)
+	} else {
+		filter = a.selectedFilter
+		query = normalizedChannelQuery(a.searchQuery)
+	}
+	netSig := a.pagesProbeNetSignature()
+	bitmapGen := a.thumbBitmapGen
+	probeApp := a.snapshotProbeApp()
+	mgr := probeApp.previewMgr
+	ctx := a.baseContext()
+	const maxBatch = 32
 	type missingCandidate struct {
 		ch  model.Channel
 		key string
 	}
-	allHaveMsg := a.locText("当前列表频道均已有预览图")
-	noEligibleMsg := a.locText("暂无可用线路")
-	startedFmt := a.locText("已开始刷新 %d 个无预览频道...")
-	const maxBatch = 32
-	cfgSnap := shallowCloneConfig(cfg)
-	filter, cfgRev, netSig := a.selectedFilter, a.configRevs[cfg.ID], a.pagesProbeNetSignature()
-	// Snapshot the Channels page's other visibility filters on the UI thread so the scan
-	// below never spends its batch on channels the page is hiding: requestChannelProbeKeyed
-	// drops URL-less channels anyway, and probing banned or search-filtered channels would
-	// leave the visible ones without previews.
-	query := normalizedChannelQuery(a.searchQuery)
-	banned := groupSet(cfgSnap.BanCategoryList)
-	probeApp := &app{settings: a.settings, userProxies: slices.Clone(a.userProxies), uaSession: a.uaSession}
-	previewMgr := a.previewMgr
-	ctx := a.baseContext()
-	findMissing := func() {
-		missing := make([]missingCandidate, 0, min(len(cfgSnap.Channels), maxBatch))
+	scan := func() {
+		var banned map[string]bool
+		count := len(favorites)
+		if cfgSnap != nil {
+			count = len(cfgSnap.Channels)
+			banned = groupSet(cfgSnap.BanCategoryList)
+		}
+		var keys []string
+		var missing []missingCandidate
 		eligible := 0
-		for _, ch := range cfgSnap.Channels {
+		for i := 0; i < count; i++ {
 			if ctx.Err() != nil {
 				return
 			}
-			group := ch.Group()
-			if banned[group] || (filter != "" && group != filter) {
+			var ch model.Channel
+			if cfgSnap == nil {
+				ch = favorites[i].Channel
+			} else {
+				ch = cfgSnap.Channels[i]
+			}
+			if mode == previewRefreshSelected && !selected[itemSelectionID(ch, cfgSnap == nil)] {
+				continue
+			}
+			if group := ch.Group(); banned[group] || (filter != "" && group != filter) {
 				continue
 			}
 			if query != "" && !newPagesLoweredChannel(ch).matches(query) {
@@ -4842,50 +4959,84 @@ func (a *app) refreshMissingPreviewsForActive() {
 			if strings.TrimSpace(ch.URL()) == "" {
 				continue
 			}
-			eligible++
 			key := probeApp.channelProbeCacheKey(cfgSnap, ch)
-			if _, ok := previewMgr.GetThumbnail(key); ok {
+			if key == "" {
 				continue
 			}
-			missing = append(missing, missingCandidate{ch: ch, key: key})
-			if len(missing) == maxBatch {
-				break
+			eligible++
+			if mode != previewRefreshMissing {
+				keys = append(keys, key)
+				continue
+			}
+			if _, cached := mgr.GetThumbnail(key); !cached {
+				missing = append(missing, missingCandidate{ch: ch, key: key})
+				if len(missing) == maxBatch {
+					break
+				}
 			}
 		}
+		if ctx.Err() != nil {
+			return
+		}
+		invalidate := mgr.PrepareThumbnailInvalidation(keys)
+		var latencyKeys []string
+		if probeApp.settings.showDelay && (cfgSnap == nil || !cfgSnap.HideDelay) {
+			latencyKeys = keys
+		}
 		a.dispatchTo(winScopeMain, func() {
-			if a.previewPaused || !a.settings.showPreview || a.selectedFilter != filter ||
-				normalizedChannelQuery(a.searchQuery) != query ||
-				a.activeConfigID != cfgSnap.ID || a.configRevs[cfgSnap.ID] != cfgRev || a.pagesProbeNetSignature() != netSig {
+			if ctx.Err() != nil || a.previewPaused || !a.settings.showPreview ||
+				(mode != previewRefreshMissing && a.settings.listStyle == "简洁") ||
+				(mode == previewRefreshSelected && a.batchSelectionRev != selectionRev) ||
+				a.thumbBitmapGen != bitmapGen || a.pagesProbeNetSignature() != netSig {
 				return
 			}
-			curCfg := a.findConfigByID(cfgSnap.ID)
-			if curCfg == nil || curCfg.NoPreview || curCfg.Rev != cfgSnap.Rev {
-				return
-			}
-			for _, cand := range missing {
-				a.requestChannelPreviewAndLatencyKeyed(curCfg, cand.ch, cand.key, true, false)
-			}
-			if len(missing) == 0 {
-				if eligible == 0 {
-					a.setNotice(noEligibleMsg, false)
-				} else {
-					a.setNotice(allHaveMsg, false)
+			if cfgSnap == nil {
+				if normalizedChannelQuery(a.favSearchQuery) != query {
+					return
 				}
 			} else {
-				a.setInfoNotice(fmt.Sprintf(startedFmt, len(missing)))
+				if a.activeConfigID != cfgSnap.ID || cfg.NoPreview ||
+					a.selectedFilter != filter || normalizedChannelQuery(a.searchQuery) != query {
+					return
+				}
+			}
+			if !a.applyManualPreviewInvalidation(target, mgr, invalidate, latencyKeys) {
+				return
+			}
+			switch {
+			case eligible == 0:
+				a.setNotice(a.locText("暂无可用线路"), false)
+			case mode == previewRefreshMissing:
+				for _, cand := range missing {
+					a.requestChannelPreviewAndLatencyKeyed(cfg, cand.ch, cand.key, true, false)
+				}
+				if len(missing) == 0 {
+					a.setNotice(a.locText("当前列表频道均已有预览图"), false)
+				} else {
+					a.setInfoNotice(fmt.Sprintf(a.locText("已开始刷新 %d 个无预览频道..."), len(missing)))
+				}
+			default:
+				a.armManualPreviewKeys(target, keys)
+				a.invalidateOtherWindows()
+				if mode == previewRefreshSelected {
+					a.setInfoNotice(fmt.Sprintf(a.locText("已开始刷新 %d 个选中频道预览图..."), eligible))
+				} else {
+					a.setInfoNotice(fmt.Sprintf(a.locText("已开始刷新全部 %d 个频道预览图..."), eligible))
+				}
 			}
 		})
 	}
 	if a.hasDispatcher() {
-		go findMissing()
+		go scan()
 	} else {
-		findMissing()
+		scan()
 	}
 }
 
 // stopFetchingPreviews pauses thumbnail scheduling and cancels all in-flight thumbnail and latency probes.
 func (a *app) stopFetchingPreviews() {
 	a.previewPaused = true
+	a.clearManualPreviewKeys()
 	if a.previewMgr != nil {
 		a.previewMgr.CancelAll()
 	}

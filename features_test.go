@@ -1041,7 +1041,7 @@ func TestManualPreviewKeysScopedBoundedAndClearedOnPressure(t *testing.T) {
 		t.Fatal("expected seeded thumbnail to load into memory cache")
 	}
 
-	a.forceChannelProbesKeyed(a, cfg, true, false)
+	a.forceChannelProbes(cfg, true, false)
 	extra := a.pagesExtra()
 	if _, ok := extra.manualPreviewKeys[k0]; !ok {
 		t.Fatal("cached thumbnail key was not armed in manualPreviewKeys")
@@ -1050,10 +1050,10 @@ func TestManualPreviewKeysScopedBoundedAndClearedOnPressure(t *testing.T) {
 		t.Fatal("uncached channel key should not be armed in manualPreviewKeys")
 	}
 
-	// Bumping config rev invalidates scope on consume.
+	// Bumping config rev invalidates the armed refresh scope.
 	a.bumpConfigRev(cfg.ID)
-	if a.consumeManualPreviewKey(k0) {
-		t.Fatal("consumeManualPreviewKey accepted stale key after config rev change")
+	if a.hasManualPreviewKey(cfg, k0) {
+		t.Fatal("hasManualPreviewKey accepted stale key after config rev change")
 	}
 	if len(extra.manualPreviewKeys) != 0 {
 		t.Fatal("stale manualPreviewKeys were not cleared")
@@ -1063,7 +1063,7 @@ func TestManualPreviewKeysScopedBoundedAndClearedOnPressure(t *testing.T) {
 	if _, ok := a.previewMgr.GetThumbnail(k0); !ok {
 		t.Fatal("expected seeded thumbnail to reload")
 	}
-	a.forceChannelProbesKeyed(a, cfg, true, false)
+	a.forceChannelProbes(cfg, true, false)
 	if len(extra.manualPreviewKeys) == 0 {
 		t.Fatal("expected manualPreviewKeys armed before memory pressure")
 	}

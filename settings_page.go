@@ -3538,6 +3538,7 @@ func (a *app) reconcileRestoredModalState(mode store.BackupRestoreMode, prevActi
 }
 
 func (a *app) applyRestoredBackupState(mode store.BackupRestoreMode, summary store.BackupRestoreSummary) {
+	a.clearManualPreviewKeys()
 	a.cancelUIStatePersist()
 	// A refresh started against the pre-restore snapshot owns a busy latch and
 	// network work that no longer describes this store. Cancel both before the
@@ -3578,7 +3579,7 @@ func (a *app) applyRestoredBackupState(mode store.BackupRestoreMode, summary sto
 		a.localVideoHistory = nil
 		a.channelASRModelMap = nil
 		a.channelAudioTrackMap = nil
-		a.activeConfigID = ""
+		a.setActiveConfigID("")
 		a.selectedFilter = ""
 	}
 	a.loadPersistedStateFromStore()
