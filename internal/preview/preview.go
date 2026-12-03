@@ -6727,18 +6727,25 @@ func probeStreamTCPLatency(
 		// Keep absolute DNS names independent of the local search list.
 		host += "."
 	}
-	targets := []string{net.JoinHostPort(host, portString)}
-	if !restricted {
-		addrs, err := lookupIP(dialCtx, "ip", host)
-		if err != nil || len(addrs) == 0 {
+	// Explicit LAN origins bypass the proxy. Public probes use validated IPs.
+	var conn net.Conn
+	var err error
+	if err := dialCtx.Err(); err != nil {
+		return 0, false
+	}
+	if restricted {
+		conn, err = dial(dialCtx, "tcp", net.JoinHostPort(host, portString))
+	} else {
+		addrs, lookupErr := lookupIP(dialCtx, "ip", host)
+		if lookupErr != nil || len(addrs) == 0 {
 			return 0, false
 		}
-		targets = make([]string, 0, len(addrs))
+		ips := make([]netip.Addr, 0, len(addrs))
 		for _, ip := range addrs {
 			if !ip.IsValid() || source.IsRestrictedMediaAddr(ip) {
 				return 0, false
 			}
-			targets = append(targets, net.JoinHostPort(ip.Unmap().WithZone("").String(), portString))
+			ips = append(ips, ip.Unmap().WithZone(""))
 		}
 
 		if client != nil {
@@ -6754,26 +6761,19 @@ func probeStreamTCPLatency(
 				return 0, false
 			}
 			if proxy != nil {
-				return probeStreamTCPProxy(ctx, proxy, targets)
+				return probeStreamTCPProxy(ctx, proxy, ips, portString)
 			}
 		}
+		conn, err = netx.DialValidatedIPs(dialCtx, "tcp", portString, ips, dial)
 	}
-
-	// Explicit LAN origins bypass the proxy. Public direct probes use the validated IPs above.
-	for _, target := range targets {
-		if dialCtx.Err() != nil {
-			break
-		}
-		conn, err := dial(dialCtx, "tcp", target)
-		if err == nil {
-			_ = conn.Close()
-			return time.Since(start), true
-		}
+	if err != nil {
+		return 0, false
 	}
-	return 0, false
+	_ = conn.Close()
+	return time.Since(start), true
 }
 
-func probeStreamTCPProxy(ctx context.Context, proxy *url.URL, targets []string) (time.Duration, bool) {
+func probeStreamTCPProxy(ctx context.Context, proxy *url.URL, ips []netip.Addr, targetPort string) (time.Duration, bool) {
 	scheme := strings.ToUpper(strings.TrimSpace(proxy.Scheme))
 	var defaultPort int
 	switch scheme {
@@ -6797,11 +6797,26 @@ func probeStreamTCPProxy(ctx context.Context, proxy *url.URL, targets []string) 
 	}
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
-	for _, target := range targets {
+	// IPv4-only proxies can stall when asked to connect to an IPv6 literal.
+	slices.SortStableFunc(ips, func(a, b netip.Addr) int {
+		switch {
+		case a.Is4() == b.Is4():
+			return 0
+		case a.Is4():
+			return -1
+		default:
+			return 1
+		}
+	})
+	for i, ip := range ips {
 		if ctx.Err() != nil {
 			break
 		}
-		if elapsed, err := netx.TestProxyConnectivity(ctx, scheme, proxy.Hostname(), port, user, pass, target); err == nil {
+		attempt, cancel := netx.DialAttemptContext(ctx, len(ips)-i)
+		target := net.JoinHostPort(ip.String(), targetPort)
+		elapsed, err := netx.TestProxyConnectivity(attempt, scheme, proxy.Hostname(), port, user, pass, target)
+		cancel()
+		if err == nil {
 			return elapsed, true
 		}
 	}

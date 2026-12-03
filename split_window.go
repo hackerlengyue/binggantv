@@ -2288,6 +2288,7 @@ func (a *app) prepareSplitSlotPlayback(s *splitWindowState, idx int) string {
 	// actually reached so the one-shot engine fallback judges real modes.
 	slot.lastRelayMode = ""
 	if splitSlotPlaybackFn != nil {
+		defer closeBrowserHandoffIdleConnections(opts.HTTPClient)
 		// The hook stands in for a pipeline and may attach a relay-backed player.
 		a.releaseSplitSlotNativeSurface(slot)
 		a.claimSplitSlotAudio(s, idx)
@@ -2296,6 +2297,7 @@ func (a *app) prepareSplitSlotPlayback(s *splitWindowState, idx int) string {
 		return ""
 	}
 	if a.tryStartSplitNativeSlot(s, idx, cfg, ch, rawURL, opts) {
+		closeBrowserHandoffIdleConnections(opts.HTTPClient)
 		return ""
 	}
 	a.startSplitSlotRelay(s, idx, opts)
@@ -2312,6 +2314,7 @@ func (a *app) startSplitSlotRelay(s *splitWindowState, idx int, opts player.Stre
 	startID, winGen := slot.startID, s.windowGen
 	tr := func(text string) string { return i18n.T(a.settings.language, text) }
 	if a.relaySrv == nil || !a.hasDispatcher() {
+		closeBrowserHandoffIdleConnections(opts.HTTPClient)
 		a.finishSplitSlotRouteFailure(s, idx, tr("播放运行时未就绪"))
 		return
 	}
@@ -2332,6 +2335,7 @@ func (a *app) startSplitSlotRelay(s *splitWindowState, idx int, opts player.Stre
 	relaySrv := a.relaySrv
 	go func() {
 		defer cancel()
+		defer closeBrowserHandoffIdleConnections(opts.HTTPClient)
 		sess, err := relaySrv.StartSession(loadCtx, opts)
 		a.dispatchTo(winScopeSplit, func() {
 			a.finishSplitStartup(startID, winGen, sess, err)
@@ -3185,10 +3189,8 @@ func (a *app) splitSlotStreamOptionsForRoute(cfg *model.Config, ch model.Channel
 	}
 	if jar := slot.browserHandoffCookieJarFor(ch); jar != nil {
 		client = browserHandoffCookieTransportWithJar(client, jar, playURL)
-		if strings.TrimSpace(proxyURL) != "" {
-			proxyURL = ""
-		}
 	}
+	proxyURL, disableSystemProxy := browserHandoffRelayProxyOptions(client, proxyURL, a.disableSystemProxyForChannel(cfg, ch))
 	audioDelay := 0
 	if a.settings.homePodMode {
 		audioDelay = -player.HomePodAudioDelayCompensationMs
@@ -3211,7 +3213,7 @@ func (a *app) splitSlotStreamOptionsForRoute(cfg *model.Config, ch model.Channel
 		UserAgent:             ua,
 		Referer:               ref,
 		ProxyURL:              proxyURL,
-		DisableSystemProxy:    a.disableSystemProxyForChannel(cfg, ch),
+		DisableSystemProxy:    disableSystemProxy,
 		AllowLocalFile:        allowLocal,
 		PreferredDPI:          a.preferredDPIEnum(),
 		HLSPreselect:          a.settings.hlsVariantPreselect,
@@ -3342,6 +3344,7 @@ func (a *app) splitSlotSystemWouldRepeatFFmpeg(slot *splitSlot) bool {
 	}
 	ch := slot.routeChannel()
 	opts, err := a.splitSlotStreamOptionsForRoute(a.findConfigByID(slot.configID), ch, rawURL, slot)
+	defer closeBrowserHandoffIdleConnections(opts.HTTPClient)
 	s, _ := a.lookupSplitState()
 	applySplitLowMemoryStreamOptions(s, &opts)
 	if err != nil {

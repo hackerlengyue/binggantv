@@ -3203,7 +3203,8 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 	trHint := func(s string) string { return i18n.T(a.settings.language, s) }
 	canOpen := !a.disableVideoOpen && a.isLiveUI()
 	var proxyURL string
-	var baseClient, client, audioClient *http.Client
+	var baseClient *http.Client
+	var handoffJar *browserPlaybackCookieJar
 	if canOpen {
 		var err error
 		proxyURL, err = a.resolveProxyURLForChannel(cfg, activeCh)
@@ -3216,15 +3217,7 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 			a.stopPlayerDLNAReplayGuard()
 			return trHint("代理配置无效：") + err.Error()
 		}
-		// A browser handoff's session cookies ride with the client's transport,
-		// matched per request URL, so the relay's own cookie jar cannot drop or
-		// widen them and no Cookie header ever enters the channel. Derive the
-		// dial-guard policy separately for the video and companion-audio legs so
-		// mixed-origin FusionSync channels guard each leg by its own host class.
-		client = a.browserHandoffCookieTransportForClientTarget(baseClient, activeCh, playTarget)
-		if fusionAudioURL != "" {
-			audioClient = a.browserHandoffCookieTransportForClientTarget(baseClient, activeCh, fusionAudioURL)
-		}
+		handoffJar = a.browserHandoffCookieJarFor(activeCh)
 	}
 	if switchedRoute {
 		a.syncActiveRouteFusionOffset()
@@ -3302,11 +3295,17 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 	rtspTCP := a.settings.rtspOverTCP
 	disableSysProxy := a.disableSystemProxyForChannel(cfg, activeCh)
 
-	startFallback := func(loadCtx context.Context, cancel context.CancelFunc, opts player.StreamOptions, audioTrackIndex int, explicitAudioTrack, restoredAudioTrack bool) {
+	startFallback := func(loadCtx context.Context, cancel context.CancelFunc, opts player.StreamOptions, audioClient *http.Client, audioTrackIndex int, explicitAudioTrack, restoredAudioTrack bool) {
+		client := opts.HTTPClient
+		cleanup := func() {
+			closeBrowserHandoffIdleConnections(client)
+			closeBrowserHandoffIdleConnections(audioClient)
+		}
 		if a.settings.defaultPlayer == "系统播放器" && a.settings.enhancedSystemPlayer && a.player.nativeFallbackToRelay {
 			opts.ForceTransmux = true
 		}
 		if isFile && !splitFusion && a.nativeDecodeEligible(localPath, opts.ForceTransmux) {
+			defer cleanup()
 			cancel()
 			a.player.loadCancel = nil
 			vp, err := video.Open(localPath)
@@ -3338,6 +3337,7 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 
 		go func() {
 			defer cancel()
+			defer cleanup()
 			resolvedProbeTarget := playTarget
 			mediaHdrs := hdrs
 			if stalkerCmd != "" && stalkerPortal != "" && stalkerMAC != "" {
@@ -3533,6 +3533,13 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 		loadCtx, cancel := context.WithTimeout(a.baseContext(), time.Duration(timeoutSec+12)*time.Second)
 		a.player.loadCancel = cancel
 
+		// Cookie scoping travels with each leg's transport. Create the guarded
+		// pools after resume lookup and apply each leg's own origin policy.
+		client := browserHandoffCookieTransportWithJar(baseClient, handoffJar, playTarget)
+		var audioClient *http.Client
+		if fusionAudioURL != "" {
+			audioClient = browserHandoffCookieTransportWithJar(baseClient, handoffJar, fusionAudioURL)
+		}
 		audioTrackIndex, explicitAudioTrack, restoredAudioTrack := a.relayAudioTargetOrdinal()
 		opts := player.StreamOptions{
 			URL:                   playTarget,
@@ -3568,24 +3575,19 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 			Timeout:                time.Duration(timeoutSec) * time.Second,
 			HTTPClient:             client,
 		}
-		// A browser handoff's client already carries the channel's proxy policy.
-		// The relay rebuilds a cookie-less client whenever ProxyURL is set, which
-		// would silently drop the session cookies (and their URL scoping) exactly
-		// on proxied sources, so let it keep this client instead.
-		if clientHasBrowserHandoffCookies(client) {
-			opts.ProxyURL = ""
-		}
+		opts.ProxyURL, opts.DisableSystemProxy = browserHandoffRelayProxyOptions(client, opts.ProxyURL, opts.DisableSystemProxy)
 		if fusionAudioURL != "" {
 			opts.AudioTrackIndex = 0
 			opts.ExplicitAudioTrack = false
 		}
 		fallback := func() {
-			startFallback(loadCtx, cancel, opts, audioTrackIndex, explicitAudioTrack, restoredAudioTrack)
+			startFallback(loadCtx, cancel, opts, audioClient, audioTrackIndex, explicitAudioTrack, restoredAudioTrack)
 		}
 		// The in-process engine gets the first attempt when it can carry this
 		// request. ForceTransmux still selects the downstream relay's engine.
 		if a.nativePlaybackEligible(isFile, splitFusion, stalkerCmd, fusionAudioURL, engine, opts) &&
 			a.startNativePlayerPlayback(loadCtx, cancel, reqID, opts, proxyURL, fallback) {
+			closeBrowserHandoffIdleConnections(client)
 			return
 		}
 		fallback()
@@ -8455,11 +8457,7 @@ func (a *app) dlnaCastAudioTarget(fusionAudio bool) (idx int, explicit bool) {
 // dlnaRelayStreamOptions converts a resolved cast target into the relay's
 // StreamOptions with the app's cast-specific streaming settings.
 func (a *app) dlnaRelayStreamOptions(t dlnaCastRelayTarget) player.StreamOptions {
-	// The handoff transport already carries this proxy policy. An explicit
-	// ProxyURL would make the relay rebuild the client and lose the cookies.
-	if clientHasBrowserHandoffCookies(t.Client) {
-		t.ProxyURL = ""
-	}
+	t.ProxyURL, t.DisableSystemProxy = browserHandoffRelayProxyOptions(t.Client, t.ProxyURL, t.DisableSystemProxy)
 	return player.StreamOptions{
 		URL:                 t.URL,
 		Headers:             t.Headers,
@@ -8578,6 +8576,7 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 		return a.dlnaCastNeedsRelay(effURL, effHdrs, effRef, channelUA, proxyURL, disableSysProxy, isLocal, fusionAudioURL, client)
 	}
 	if !enhanced && (fusionAudioURL != "" || !needStalkerResolve) && requiresRelay(rawURL, castHdrs, castRef) {
+		closeBrowserHandoffIdleConnections(client)
 		a.player.dlnaStatus.Error = relayRequiredNotice
 		a.setNotice(a.trPlayer(relayRequiredNotice), true)
 		return
@@ -8640,6 +8639,7 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 	lang := i18n.ResolveLanguage(a.settings.language)
 	go func() {
 		defer castCancel()
+		defer closeBrowserHandoffIdleConnections(client)
 		abortCast := func() bool {
 			if a.dlnaCastGen.Load() != castReqID {
 				a.dispatchTo(winScopePlayer, func() { a.discardDLNACastPendingSeekMetadata(castReqID) })
@@ -9101,8 +9101,11 @@ func (a *app) dispatchDLNAMute(castGen uint64, muted bool) {
 	}()
 }
 
-func (a *app) runDLNACommandAsync(label string, fn func(context.Context) error) {
+func (a *app) runDLNACommandAsync(label string, fn func(context.Context) error, cleanup func()) {
 	if a.player.dlnaStatus.State != dlna.CastCasting || a.dlnaCtrl == nil || !a.hasDispatcher() {
+		if cleanup != nil {
+			cleanup()
+		}
 		return
 	}
 	castGen := a.dlnaCastGen.Load()
@@ -9113,6 +9116,9 @@ func (a *app) runDLNACommandAsync(label string, fn func(context.Context) error) 
 	}
 	cmdCtx := a.player.dlnaCmdCtx
 	go func() {
+		if cleanup != nil {
+			defer cleanup()
+		}
 		ctx, cancel := context.WithTimeout(cmdCtx, 6*time.Second)
 		defer cancel()
 		ctx = dlna.WithExpectedCastID(ctx, ctrlCastID)
@@ -9409,6 +9415,7 @@ func (a *app) preloadNextChannelToDLNA() {
 		return
 	}
 	if target.requiresRelay && !target.enhanced && !target.needStalkerResolve {
+		closeBrowserHandoffIdleConnections(target.client)
 		notice := a.trPlayer("下一频道需要经代理访问或发送自定义请求头，请开启「增强投屏」后再预载")
 		if target.relayOptions.FusionAudioURL != "" {
 			notice = a.trPlayer("下一频道包含独立音视频流，请开启「增强投屏」后再预载")
@@ -9428,7 +9435,7 @@ func (a *app) preloadNextChannelToDLNA() {
 		}
 		relayFn := dlnaRelayFunc(a.lanRelaySrv, relayOptions, requiresRelay, lang)
 		return a.dlnaCtrl.SetNext(ctx, target.title, castURL, castHdrs, target.enhanced, relayFn)
-	})
+	}, func() { closeBrowserHandoffIdleConnections(target.client) })
 	a.setNotice(a.trPlayer("已请求投屏设备预载：")+target.title, false)
 }
 
@@ -16995,13 +17002,13 @@ func (a *app) renderPlayerDLNABody(c *ui.Context, isVOD bool, dur time.Duration,
 						Variant: action.Default,
 						Size:    theme.Small,
 					}).Disabled(controlsDisabled).Clicked() && !controlsDisabled {
-						a.runDLNACommandAsync("投屏播放", a.dlnaCtrl.Play)
+						a.runDLNACommandAsync("投屏播放", a.dlnaCtrl.Play, nil)
 					}
 					if action.Button(c.Key("dlna-pause"), tr("暂停"), action.ButtonProps{
 						Variant: action.Default,
 						Size:    theme.Small,
 					}).Disabled(controlsDisabled).Clicked() && !controlsDisabled {
-						a.runDLNACommandAsync("投屏暂停", a.dlnaCtrl.Pause)
+						a.runDLNACommandAsync("投屏暂停", a.dlnaCtrl.Pause, nil)
 					}
 					muteLabel := tr("静音")
 					muteVariant := action.Default

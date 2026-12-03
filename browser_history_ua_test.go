@@ -1,6 +1,8 @@
 package main
 
 import (
+	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -12,8 +14,146 @@ import (
 	"binggantv/internal/browser"
 	"binggantv/internal/i18n"
 	"binggantv/internal/model"
+	"binggantv/internal/source"
 	"binggantv/internal/store"
 )
+
+type browserHandoffTestTransport struct {
+	lastCookie string
+	idleCloses int
+}
+
+func (rt *browserHandoffTestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	rt.lastCookie = req.Header.Get("Cookie")
+	return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody}, nil
+}
+
+func (rt *browserHandoffTestTransport) CloseIdleConnections() { rt.idleCloses++ }
+
+func TestBrowserHandoffCookieTransportClonesRelaySettings(t *testing.T) {
+	const origin = "https://media.example.com"
+	upstream := &browserHandoffTestTransport{}
+	base := &http.Transport{}
+	base.RegisterProtocol("https", upstream)
+	jar := &browserPlaybackCookieJar{cookies: []browserPlaybackCookie{{
+		Name: "session", Value: "scoped", Domain: "media.example.com", Path: "/video",
+		Secure: true, hostOnly: true,
+	}}}
+	client := browserHandoffCookieTransportWithJar(&http.Client{Transport: base}, jar, origin+"/video/master.m3u8")
+	defer client.CloseIdleConnections()
+
+	const startupTimeout = 2 * time.Second
+	cloned, changed := source.CloneClientTransport(client, source.TransportCloneOptions{
+		DisableCompression: true,
+		Transform: func(tr *http.Transport) {
+			tr.ResponseHeaderTimeout = startupTimeout
+		},
+	})
+	if !changed {
+		t.Fatal("cookie transport was not rebuilt")
+	}
+	defer cloned.CloseIdleConnections()
+	wrapper, ok := cloned.Transport.(*browserHandoffCookieTransport)
+	if !ok || wrapper.jar != jar || !source.IsRestrictedDialGuarded(cloned) {
+		t.Fatal("cloned client lost its cookie wrapper, jar, or restricted dial guard")
+	}
+	inner := source.BaseHTTPTransport(wrapper)
+	if inner == nil || inner.ResponseHeaderTimeout != startupTimeout || !inner.DisableCompression {
+		t.Fatal("startup timeout and compression setting did not reach the cloned transport")
+	}
+	original := source.BaseHTTPTransport(client.Transport)
+	if original.ResponseHeaderTimeout != 0 || original.DisableCompression {
+		t.Fatal("cloning modified the startup transport")
+	}
+	blocking := source.HLSBlockingReloadClient(cloned)
+	defer blocking.CloseIdleConnections()
+	if got := source.BaseHTTPTransport(blocking.Transport).ResponseHeaderTimeout; got != 20*time.Second {
+		t.Fatalf("blocking reload header timeout = %v, want 20s", got)
+	}
+	disabled, changed := source.WithDisabledCompression(client)
+	if !changed || !source.BaseHTTPTransport(disabled.Transport).DisableCompression {
+		t.Fatal("compression-only clone did not reach the cookie transport's base")
+	}
+	defer disabled.CloseIdleConnections()
+
+	for _, tt := range []struct{ url, wantCookie string }{
+		{origin + "/video/segment.ts", "session=scoped"},
+		{origin + "/audio/segment.ts", ""},
+		{"https://other.example.com/video/segment.ts", ""},
+	} {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, tt.url, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Cookie", "session=inherited")
+		resp, err := cloned.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if upstream.lastCookie != tt.wantCookie {
+			t.Errorf("Cookie for %s = %q, want %q", tt.url, upstream.lastCookie, tt.wantCookie)
+		}
+	}
+}
+
+func TestBrowserHandoffCookieTransportClosesOnlyOwnedPool(t *testing.T) {
+	shared := &browserHandoffTestTransport{}
+	client := browserHandoffCookieTransportWithJar(&http.Client{Transport: shared}, &browserPlaybackCookieJar{}, "http://127.0.0.1/live")
+	wrapper := client.Transport.(*browserHandoffCookieTransport)
+	closeBrowserHandoffIdleConnections(client)
+	if wrapper.ownsBase || shared.idleCloses != 0 {
+		t.Fatal("startup cleanup closed the borrowed pool")
+	}
+
+	private := &browserHandoffTestTransport{}
+	relay := &http.Client{Transport: wrapper.CloneWithBase(private)}
+	relay.CloseIdleConnections()
+	if private.idleCloses != 1 || shared.idleCloses != 0 {
+		t.Fatalf("relay cleanup closed private %d and shared %d times, want 1 and 0", private.idleCloses, shared.idleCloses)
+	}
+
+	const publicURL = "https://media.example.com/live"
+	guarded := browserHandoffCookieTransportWithJar(&http.Client{Transport: &http.Transport{}}, wrapper.jar, publicURL)
+	defer guarded.CloseIdleConnections()
+	guardedWrapper := guarded.Transport.(*browserHandoffCookieTransport)
+	if !guardedWrapper.ownsBase || !source.IsRestrictedDialGuarded(guarded) {
+		t.Fatal("public handoff does not own its newly guarded pool")
+	}
+	alreadyGuarded := &http.Client{Transport: guardedWrapper.Unwrap()}
+	borrowed := browserHandoffCookieTransportWithJar(alreadyGuarded, wrapper.jar, publicURL)
+	borrowedWrapper := borrowed.Transport.(*browserHandoffCookieTransport)
+	if borrowedWrapper.ownsBase || borrowedWrapper.Unwrap() != alreadyGuarded.Transport {
+		t.Fatal("preexisting guarded pool was not borrowed")
+	}
+}
+
+func TestBrowserHandoffRelayKeepsExplicitProxyWithSystemProxyDisabled(t *testing.T) {
+	const target = "https://media.example.com/live"
+	proxy := &url.URL{Scheme: "http", Host: "proxy.example.com:8080"}
+	base := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxy)}}
+	client := browserHandoffCookieTransportWithJar(base, &browserPlaybackCookieJar{}, target)
+	defer client.CloseIdleConnections()
+	opts := (&app{}).dlnaRelayStreamOptions(dlnaCastRelayTarget{
+		URL: target, Client: client, ProxyURL: proxy.String(), DisableSystemProxy: true,
+	})
+	if opts.ProxyURL != "" {
+		t.Fatal("relay options would replace the handoff client")
+	}
+	cloned, changed := source.CloneClientTransport(opts.HTTPClient, source.TransportCloneOptions{DisableSystemProxy: opts.DisableSystemProxy})
+	if !changed {
+		t.Fatal("cookie transport was not rebuilt")
+	}
+	defer cloned.CloseIdleConnections()
+	req, err := http.NewRequest(http.MethodGet, target, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := source.ResolveStreamProbeProxy(cloned.Transport, req, "http")
+	if err != nil || got == nil || got.String() != proxy.String() {
+		t.Fatalf("cloned proxy route = %v, %v, want %v", got, err, proxy)
+	}
+}
 
 func TestBrowserUASwitcherGlobalPerTabAndPersistence(t *testing.T) {
 	db := openMemoryStore(t)

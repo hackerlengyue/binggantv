@@ -1463,17 +1463,7 @@ func dialRestrictedMediaGuard(
 				return nil, errRestrictedMediaDial
 			}
 		}
-		for _, ip := range resolved {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			var conn net.Conn
-			conn, err = base(ctx, network, net.JoinHostPort(ip.String(), port))
-			if err == nil {
-				return conn, nil
-			}
-		}
-		return nil, err
+		return netx.DialValidatedIPs(ctx, network, port, resolved, base)
 	}
 }
 
@@ -1628,7 +1618,8 @@ func WithRestrictedDialGuard(client *http.Client) *http.Client {
 }
 
 // IsRestrictedDialGuarded reports whether the client's transport already uses
-// the guard installed by WithRestrictedDialGuard, including under retry layers.
+// the guard installed by WithRestrictedDialGuard, including under retry and
+// rebuildable wrapper layers.
 func IsRestrictedDialGuarded(client *http.Client) bool {
 	if client == nil {
 		return false
@@ -1642,6 +1633,8 @@ func IsRestrictedDialGuarded(client *http.Client) bool {
 		case *restrictedDialTransport:
 			return rt != nil
 		case *retryingRoundTripper:
+			transport = rt.Unwrap()
+		case TransportWrapper:
 			transport = rt.Unwrap()
 		default:
 			return false

@@ -476,25 +476,15 @@ func buildDLNAGuardHTTPClient(allowPrivateLAN bool, baseDial dlnaGuardDialFunc, 
 			if len(ips) == 0 {
 				return nil, errDLNAGuardBlocked
 			}
-			var lastErr error
+			allowed := make([]netip.Addr, 0, len(ips))
 			for _, ip := range ips {
 				ip = ip.Unmap().WithZone("")
 				if !dlnaDestinationAddrAllowed(ip, allowPrivateLAN) {
 					return nil, errDLNAGuardBlocked
 				}
+				allowed = append(allowed, ip)
 			}
-			for _, ip := range ips {
-				ip = ip.Unmap().WithZone("")
-				conn, dialErr := baseDial(ctx, network, net.JoinHostPort(ip.String(), port))
-				if dialErr == nil {
-					return conn, nil
-				}
-				lastErr = dialErr
-			}
-			if lastErr != nil {
-				return nil, lastErr
-			}
-			return nil, errDLNAGuardBlocked
+			return netx.DialValidatedIPs(ctx, network, port, allowed, baseDial)
 		},
 	}
 	return &http.Client{

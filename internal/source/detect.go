@@ -374,6 +374,15 @@ func BaseHTTPTransport(rt http.RoundTripper) *http.Transport {
 	return nil
 }
 
+// TransportWrapper preserves request policy when a transport's base is rebuilt.
+// A nil base represents http.DefaultTransport. CloneWithBase returns a new
+// wrapper that owns the replacement base's idle-connection lifecycle.
+type TransportWrapper interface {
+	http.RoundTripper
+	Unwrap() http.RoundTripper
+	CloneWithBase(http.RoundTripper) http.RoundTripper
+}
+
 // CloneClientWithProxy returns a shallow copy of client whose reachable
 // connection stack is rebuilt around a clone carrying proxyFunc. Known wrapper
 // layers are rebuilt instead of flattened: a *retryingRoundTripper keeps its
@@ -564,6 +573,12 @@ func disableCompressionRoundTripperDepth(rt http.RoundTripper, depth int) (http.
 			}
 		}
 		return guard, true
+	case TransportWrapper:
+		inner, changed := disableCompressionRoundTripperDepth(layer.Unwrap(), depth+1)
+		if !changed {
+			return rt, false
+		}
+		return layer.CloneWithBase(inner), true
 	default:
 		return rt, false
 	}
@@ -1273,6 +1288,17 @@ func cloneTransportStack(rt http.RoundTripper, opts TransportCloneOptions, fromD
 			}
 		}
 		return guard, true
+	case TransportWrapper:
+		base := layer.Unwrap()
+		fromDefault := base == nil
+		if fromDefault {
+			base = http.DefaultTransport
+		}
+		inner, changed := cloneTransportStack(base, opts, fromDefault, depth+1)
+		if !changed {
+			return rt, false
+		}
+		return layer.CloneWithBase(inner), true
 	default:
 		// An opaque RoundTripper cannot be rebuilt without losing whatever
 		// policy it implements, so the stack is kept as it is.

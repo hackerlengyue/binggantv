@@ -1790,8 +1790,11 @@ func widenHLSResponseHeaderTimeout(transport http.RoundTripper, minimum time.Dur
 	// widen clones one layer, recursing into the transports it wraps. A layer
 	// whose effective ResponseHeaderTimeout is already wide enough (or unset,
 	// meaning no timeout at all) is returned untouched.
-	var widen func(rt http.RoundTripper) (http.RoundTripper, bool)
-	widen = func(rt http.RoundTripper) (http.RoundTripper, bool) {
+	var widen func(rt http.RoundTripper, depth int) (http.RoundTripper, bool)
+	widen = func(rt http.RoundTripper, depth int) (http.RoundTripper, bool) {
+		if depth > 16 {
+			return rt, false
+		}
 		switch layer := rt.(type) {
 		case *http.Transport:
 			if layer == nil || layer.ResponseHeaderTimeout <= 0 || layer.ResponseHeaderTimeout >= minimum {
@@ -1804,7 +1807,7 @@ func widenHLSResponseHeaderTimeout(transport http.RoundTripper, minimum time.Dur
 			if layer == nil {
 				return rt, false
 			}
-			base, changed := widen(layer.Unwrap())
+			base, changed := widen(layer.Unwrap(), depth+1)
 			if !changed {
 				return rt, false
 			}
@@ -1815,8 +1818,8 @@ func widenHLSResponseHeaderTimeout(transport http.RoundTripper, minimum time.Dur
 			if layer == nil {
 				return rt, false
 			}
-			direct, directChanged := widen(layer.direct)
-			proxied, proxiedChanged := widen(layer.proxied)
+			direct, directChanged := widen(layer.direct, depth+1)
+			proxied, proxiedChanged := widen(layer.proxied, depth+1)
 			if !directChanged && !proxiedChanged {
 				return rt, false
 			}
@@ -1844,6 +1847,16 @@ func widenHLSResponseHeaderTimeout(transport http.RoundTripper, minimum time.Dur
 				externalHTTP2: layer.externalHTTP2,
 				closers:       closers,
 			}, true
+		case TransportWrapper:
+			base := layer.Unwrap()
+			if base == nil {
+				base = http.DefaultTransport
+			}
+			inner, changed := widen(base, depth+1)
+			if !changed {
+				return rt, false
+			}
+			return layer.CloneWithBase(inner), true
 		default:
 			// A foreign RoundTripper (a test double, a tracing wrapper, another
 			// package's guard) cannot be rebuilt without losing its behaviour, and
@@ -1851,7 +1864,7 @@ func widenHLSResponseHeaderTimeout(transport http.RoundTripper, minimum time.Dur
 			return rt, false
 		}
 	}
-	return widen(transport)
+	return widen(transport, 0)
 }
 
 // ExpandHLSPlaylistURIs substitutes variables in URI lines and quoted attributes.

@@ -1733,17 +1733,7 @@ func relayRestrictedDialGuard(
 				return nil, errRelayRestrictedTarget
 			}
 		}
-		for _, ip := range resolved {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			var conn net.Conn
-			conn, err = base(ctx, network, net.JoinHostPort(ip.String(), port))
-			if err == nil {
-				return conn, nil
-			}
-		}
-		return nil, err
+		return netx.DialValidatedIPs(ctx, network, port, resolved, base)
 	}
 }
 

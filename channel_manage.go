@@ -46,6 +46,7 @@ import (
 	"binggantv/internal/epg"
 	"binggantv/internal/i18n"
 	"binggantv/internal/model"
+	"binggantv/internal/netx"
 	"binggantv/internal/parser/m3u"
 	"binggantv/internal/preview"
 	"binggantv/internal/source"
@@ -856,23 +857,18 @@ func remoteLogoDialContext(
 		if err != nil {
 			return nil, err
 		}
-		lastErr := errRemoteLogoBlocked
+		allowed := make([]netip.Addr, 0, len(ips))
 		for _, ip := range ips {
 			// A resolved answer is judged by the address it really reaches: a DNS record holding
 			// a NAT64 or 6to4 literal must not smuggle in a loopback or metadata target.
-			if !ip.IsValid() || !logoHostAllowed(classifyLogoAddr(ip), origin) {
-				continue
+			if ip.IsValid() && logoHostAllowed(classifyLogoAddr(ip), origin) {
+				allowed = append(allowed, ip.Unmap())
 			}
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			conn, err := dial(ctx, network, net.JoinHostPort(ip.Unmap().String(), port))
-			if err == nil {
-				return conn, nil
-			}
-			lastErr = err
 		}
-		return nil, lastErr
+		if len(allowed) == 0 {
+			return nil, errRemoteLogoBlocked
+		}
+		return netx.DialValidatedIPs(ctx, network, port, allowed, dial)
 	}
 }
 

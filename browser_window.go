@@ -5349,8 +5349,9 @@ func (j *browserPlaybackCookieJar) names() map[string]struct{} {
 // matched against its own URL, and a cookie scoped to /video/ can never reach
 // an /audio/ request or another host.
 type browserHandoffCookieTransport struct {
-	base http.RoundTripper
-	jar  *browserPlaybackCookieJar
+	base     http.RoundTripper
+	jar      *browserPlaybackCookieJar
+	ownsBase bool
 }
 
 func (t *browserHandoffCookieTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -5372,9 +5373,17 @@ func (t *browserHandoffCookieTransport) RoundTrip(req *http.Request) (*http.Resp
 	return resp, err
 }
 
-// CloseIdleConnections forwards the client's teardown to the wrapped
-// transport, so a pooled playback client still releases its keep-alive pool.
+func (t *browserHandoffCookieTransport) Unwrap() http.RoundTripper { return t.base }
+
+func (t *browserHandoffCookieTransport) CloneWithBase(base http.RoundTripper) http.RoundTripper {
+	return &browserHandoffCookieTransport{base: base, jar: t.jar, ownsBase: true}
+}
+
+// CloseIdleConnections releases the private pool created for this wrapper.
 func (t *browserHandoffCookieTransport) CloseIdleConnections() {
+	if !t.ownsBase {
+		return
+	}
 	if closer, ok := t.base.(interface{ CloseIdleConnections() }); ok {
 		closer.CloseIdleConnections()
 	}
@@ -5419,11 +5428,8 @@ func applyBrowserHandoffCookieHeader(req *http.Request, jar *browserPlaybackCook
 // cookie transport when jar belongs to the playback of ch. The client itself is
 // shared (a pooled proxy client), so it is copied, never mutated.
 //
-// The relay normally guards a public origin's direct dials before proxying, but
-// it cannot see through this cookie layer when it rebuilds the transport stack.
-// Installing that guard underneath the cookie layer for a public origin keeps
-// the post-DNS restriction exactly where it was; a LAN/loopback origin is left
-// unguarded just as the relay leaves it.
+// Install the guard before playback startup can use the client for probes or
+// link resolution. LAN and loopback origins borrow the caller's transport.
 func (a *app) browserHandoffCookieTransportForClient(client *http.Client, ch model.Channel) *http.Client {
 	return a.browserHandoffCookieTransportForClientTarget(client, ch, browserHandoffOriginTarget(ch))
 }
@@ -5442,12 +5448,34 @@ func browserHandoffCookieTransportWithJar(client *http.Client, jar *browserPlayb
 	if jar == nil || client == nil {
 		return client
 	}
-	if host := browserHandoffTargetHost(targetURL); host != "" && !source.IsRestrictedMediaHost(host) {
-		client = source.WithRestrictedDialGuard(client)
+	ownsBase := false
+	if host := browserHandoffTargetHost(targetURL); host != "" &&
+		!source.IsRestrictedMediaHost(host) && !source.IsRestrictedDialGuarded(client) {
+		guarded := source.WithRestrictedDialGuard(client)
+		ownsBase = guarded != client
+		client = guarded
 	}
 	cp := *client
-	cp.Transport = &browserHandoffCookieTransport{base: cp.Transport, jar: jar}
+	cp.Transport = &browserHandoffCookieTransport{base: cp.Transport, jar: jar, ownsBase: ownsBase}
 	return &cp
+}
+
+// closeBrowserHandoffIdleConnections releases the startup pool. A relay
+// session owns the independent transport rebuilt by CloneWithBase.
+func closeBrowserHandoffIdleConnections(client *http.Client) {
+	if clientHasBrowserHandoffCookies(client) {
+		client.CloseIdleConnections()
+	}
+}
+
+// browserHandoffRelayProxyOptions keeps the handoff client's configured route
+// when the relay rebuilds its transport. An explicit proxy takes precedence
+// over the system-proxy setting and is already installed on the client.
+func browserHandoffRelayProxyOptions(client *http.Client, proxyURL string, disableSystemProxy bool) (string, bool) {
+	if clientHasBrowserHandoffCookies(client) && strings.TrimSpace(proxyURL) != "" {
+		return "", false
+	}
+	return proxyURL, disableSystemProxy
 }
 
 // browserHandoffOriginTarget is the primary stream URL the playback session

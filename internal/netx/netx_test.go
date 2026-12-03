@@ -12,11 +12,144 @@ import (
 	"net/http/httptest"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
+
+type dialTestConn struct {
+	net.Conn
+	closed chan struct{}
+}
+
+func (c *dialTestConn) Close() error {
+	close(c.closed)
+	return nil
+}
+
+func TestDialValidatedIPsFallsBackAfter300ms(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		ips := []netip.Addr{netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("192.0.2.1")}
+		primaryCanceled := make(chan struct{})
+		winner := &dialTestConn{closed: make(chan struct{})}
+		start := time.Now()
+		conn, err := DialValidatedIPs(ctx, "tcp", "443", ips, func(ctx context.Context, network, addr string) (net.Conn, error) {
+			switch addr {
+			case "[2001:db8::1]:443":
+				<-ctx.Done()
+				close(primaryCanceled)
+				return nil, ctx.Err()
+			case "192.0.2.1:443":
+				return winner, nil
+			default:
+				return nil, errors.New("unexpected target " + addr)
+			}
+		})
+		if err != nil || conn != winner {
+			t.Fatalf("dial = %v, %v, want IPv4 connection", conn, err)
+		}
+		defer conn.Close()
+		if got := time.Since(start); got != 300*time.Millisecond {
+			t.Fatalf("IPv4 fallback took %v, want 300ms", got)
+		}
+		synctest.Wait()
+		select {
+		case <-primaryCanceled:
+		default:
+			t.Fatal("primary dial did not observe cancellation")
+		}
+	})
+}
+
+func TestDialValidatedIPsPrimaryClosesLateAlternate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+		defer cancel()
+		ips := []netip.Addr{netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("192.0.2.1")}
+		alternateStarted := make(chan struct{})
+		primary := &dialTestConn{closed: make(chan struct{})}
+		alternate := &dialTestConn{closed: make(chan struct{})}
+		conn, err := DialValidatedIPs(ctx, "tcp", "443", ips, func(ctx context.Context, network, addr string) (net.Conn, error) {
+			if addr == "[2001:db8::1]:443" {
+				select {
+				case <-alternateStarted:
+					return primary, nil
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			close(alternateStarted)
+			// Model a connection that became available as its dial was canceled.
+			<-ctx.Done()
+			return alternate, nil
+		})
+		if err != nil || conn != primary {
+			t.Fatalf("dial = %v, %v, want primary connection", conn, err)
+		}
+		defer conn.Close()
+		synctest.Wait()
+		select {
+		case <-alternate.closed:
+		default:
+			t.Fatal("canceled alternate connection was not closed")
+		}
+		select {
+		case <-primary.closed:
+			t.Fatal("winning connection was closed")
+		default:
+		}
+	})
+}
+
+func TestDialValidatedIPsSplitsSingleFamilyDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+		defer cancel()
+		ips := []netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")}
+		winner := &dialTestConn{closed: make(chan struct{})}
+		var attempts []string
+		var deadlines []time.Duration
+		conn, err := DialValidatedIPs(ctx, "tcp", "443", ips, func(ctx context.Context, network, addr string) (net.Conn, error) {
+			attempts = append(attempts, addr)
+			deadline, _ := ctx.Deadline()
+			deadlines = append(deadlines, deadline.Sub(start))
+			if addr == "192.0.2.1:443" {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+			return winner, nil
+		})
+		if err != nil || conn != winner {
+			t.Fatalf("dial = %v, %v, want second connection", conn, err)
+		}
+		defer conn.Close()
+		if !slices.Equal(attempts, []string{"192.0.2.1:443", "192.0.2.2:443"}) {
+			t.Fatalf("dial order = %v", attempts)
+		}
+		if !slices.Equal(deadlines, []time.Duration{100 * time.Millisecond, 200 * time.Millisecond}) {
+			t.Fatalf("dial deadlines = %v, want [100ms 200ms]", deadlines)
+		}
+	})
+}
+
+func TestDialValidatedIPsCanceledBeforeDial(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	ips := []netip.Addr{netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("192.0.2.1")}
+	conn, err := DialValidatedIPs(ctx, "tcp", "443", ips, func(context.Context, string, string) (net.Conn, error) {
+		t.Error("dial called for canceled context")
+		return nil, errors.New("unexpected dial")
+	})
+	if conn != nil || !errors.Is(err, context.Canceled) {
+		t.Fatalf("dial = %v, %v, want context.Canceled", conn, err)
+	}
+}
 
 func TestUAExprParseEvaluateAndErrors(t *testing.T) {
 	rng := rand.New(rand.NewPCG(42, 99))
