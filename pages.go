@@ -52,8 +52,8 @@ func (a *app) pageModalOpen() bool {
 	extra := a.pagesExtra()
 	a.clearOrphanedBatchModals(extra)
 	if a.channelModalOpen || a.editChModalOpen || a.detailChModalOpen || a.catModalOpen ||
-		a.batchMoveModalOpen || a.configsBatchDeleteOpen || a.guideModalOpen || a.deleteConfirmOpen ||
-		a.lanModalOpen || extra.batchDeleteConfirmOpen {
+		a.favGroupModalOpen || a.batchMoveModalOpen || a.configsBatchDeleteOpen || a.guideModalOpen ||
+		a.deleteConfirmOpen || a.lanModalOpen || extra.batchDeleteConfirmOpen {
 		return true
 	}
 	if !a.hasConfigFormWindow() && (a.addModalOpen || a.editCfgModalOpen) {
@@ -69,6 +69,9 @@ func (a *app) pageModalOpen() bool {
 func (a *app) clearOrphanedBatchModals(extra *pagesExtraState) {
 	if a.configsBatchDeleteOpen && (!a.settings.showConfigTab || a.activeTab != "configs") {
 		a.clearConfigsBatchDelete()
+	}
+	if a.favGroupModalOpen && (!a.settings.showFavoriteTab || a.activeTab != "favorites") {
+		a.clearFavoriteGroupModal()
 	}
 	if !a.batchMoveModalOpen && !extra.batchDeleteConfirmOpen {
 		return
@@ -1442,9 +1445,10 @@ func (a *app) invertListedChannelSelection(items []model.Channel, isFavList bool
 // too when it holds the keyboard; both paths select the same listed set.
 func (a *app) bindChannelBatchShortcuts(c *ui.Context, items []model.Channel, isFavList bool) {
 	pop := homeGroupPopover(c)
+	favPop := favGroupPopover(c)
 	if a.batchSelectMode && !c.FocusTakesText() {
 		c.OnWindowShortcut(ui.Cmd, ui.KeyA, func() {
-			if !a.batchSelectMode || a.pageModalOpen() || pop.open {
+			if !a.batchSelectMode || a.pageModalOpen() || pop.open || favPop.open {
 				return
 			}
 			a.setListedChannelSelection(items, isFavList, true)
@@ -1457,7 +1461,7 @@ func (a *app) bindChannelBatchShortcuts(c *ui.Context, items []model.Channel, is
 		if c.ShortcutRepeated() {
 			return
 		}
-		if !a.batchSelectMode || a.pageModalOpen() || pop.open {
+		if !a.batchSelectMode || a.pageModalOpen() || pop.open || favPop.open {
 			return
 		}
 		a.batchSelectMode = false
@@ -1903,7 +1907,8 @@ func (a *app) resolveRecentChannel(rec model.RecentlyPlay) model.Channel {
 	return ch
 }
 
-// deleteRecentlyPlayedItem removes a single recently played entry from SQLite and in-memory state.
+// deleteRecentlyPlayedItem removes a single recently played entry from SQLite and in-memory state,
+// reloading from SQLite within the current store epoch so the capped strip backfills the next older row.
 func (a *app) deleteRecentlyPlayedItem(key string) error {
 	key = strings.TrimSpace(key)
 	if key == "" {
@@ -1916,20 +1921,34 @@ func (a *app) deleteRecentlyPlayedItem(key string) error {
 		return err
 	}
 	defer finish()
+	reloaded := false
 	if a.store != nil {
+		epoch := a.storeEpoch.Load()
 		if err := a.store.DeleteRecentlyPlayed(key); err != nil {
 			a.setNotice(a.locText(errorPrefix)+err.Error(), true)
 			return err
 		}
-	}
-	next := make([]model.RecentlyPlay, 0, len(a.recentPlayed))
-	for _, r := range a.recentPlayed {
-		if r.Key == key {
-			continue
+		maxRec := int(a.settings.recentlyMax)
+		if maxRec < 1 {
+			maxRec = 10
 		}
-		next = append(next, r)
+		if !a.storeRestorePending.Load() && a.storeEpoch.Load() == epoch {
+			if rec, reloadErr := a.store.ListRecentlyPlayed(maxRec); reloadErr == nil {
+				a.recentPlayed = rec
+				reloaded = true
+			}
+		}
 	}
-	a.recentPlayed = next
+	if !reloaded {
+		next := make([]model.RecentlyPlay, 0, len(a.recentPlayed))
+		for _, r := range a.recentPlayed {
+			if r.Key == key {
+				continue
+			}
+			next = append(next, r)
+		}
+		a.recentPlayed = next
+	}
 	a.setNotice(a.locText("已移除最近播放记录"), false)
 	a.invalidateOtherWindows()
 	return nil

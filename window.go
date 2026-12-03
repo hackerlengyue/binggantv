@@ -2827,6 +2827,7 @@ func (m *windowManager) clearMainWindowTransientState(hasScanWin, hasCfgFormWin 
 	a.catRenameOrig = ""
 	a.catRenameNew = ""
 	a.catModalError = ""
+	a.clearFavoriteGroupModal()
 	a.batchMoveModalOpen = false
 	a.batchMoveGroup = ""
 	// Channels / Favorites pending batch-delete confirmation, and the category

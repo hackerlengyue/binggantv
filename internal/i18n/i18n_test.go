@@ -10057,6 +10057,7 @@ func TestChannelOrgTranslationsAllLocales(t *testing.T) {
 		"已有分组",
 		"更新收藏分组失败：",
 		"已更新收藏分组",
+		"分组名称过长（最大 %d 字节）",
 	}
 	for _, opt := range SupportedLanguages() {
 		if opt.Code == LangZhHans {

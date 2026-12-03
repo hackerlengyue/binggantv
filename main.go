@@ -1289,6 +1289,8 @@ type app struct {
 	favGroupModalName      string
 	favGroupModalVal       string
 	favGroupModalErr       string
+	favGroupModalSnap      model.Favorite
+	favGroupModalHasSnap   bool
 	cfgSearchQuery         string // configs page search
 	globalSearchQuery      string // 聚合搜索 page search
 	toolbarSearchHandle    ui.Handle
@@ -2165,8 +2167,13 @@ func (a *app) beginUIStoreBarrier(busyPrefix string) (func(), error) {
 }
 
 // runStoreMutation tracks SQLite work for shutdown and serializes it against
-// backup restore. Only the store epoch that started the mutation may publish it.
+// backup restore. Only the store epoch that started the mutation may publish it,
+// and mutations admitted during a restore commit→reload gap are dropped before
+// and under storeRestoreMu.RLock so stale UI actions never mutate restored rows.
 func (a *app) runStoreMutation(work func(*store.Store) func()) {
+	if a.storeRestorePending.Load() {
+		return
+	}
 	epoch := a.storeEpoch.Load()
 	st := a.store
 	if !a.beginStoreWrite() {
@@ -2178,13 +2185,13 @@ func (a *app) runStoreMutation(work func(*store.Store) func()) {
 			defer a.endStoreWrite()
 			a.storeRestoreMu.RLock()
 			defer a.storeRestoreMu.RUnlock()
-			if a.storeEpoch.Load() == epoch {
+			if !a.storeRestorePending.Load() && a.storeEpoch.Load() == epoch {
 				complete = work(st)
 			}
 		}()
 		if complete != nil && !a.isShuttingDown() {
 			a.dispatch(func() {
-				if a.storeEpoch.Load() == epoch {
+				if !a.storeRestorePending.Load() && a.storeEpoch.Load() == epoch {
 					complete()
 				}
 			})
@@ -8415,10 +8422,11 @@ func (a *app) view(c *ui.Context) {
 	c.OnShortcut(ui.Cmd, ui.KeyL, a.openQuickPlayWindow)
 
 	pop := homeGroupPopover(c)
-	// The category popover and page modals take priority over page commands.
+	favPop := favGroupPopover(c)
+	// The category/favorites group popovers and page modals take priority over page commands.
 	guardShortcut := func(fn func()) func() {
 		return func() {
-			if a.pageModalOpen() || pop.open {
+			if a.pageModalOpen() || pop.open || favPop.open {
 				return
 			}
 			fn()
@@ -8716,6 +8724,11 @@ func (a *app) contentPane(c *ui.Context, bar ui.TitleBar, barH float32, showTogg
 		pop.open = false
 		pop.query = ""
 	}
+	favPop := favGroupPopover(c)
+	if a.activeTab != "favorites" || len(a.favorites) == 0 {
+		favPop.open = false
+		favPop.query = ""
+	}
 	leftPad, rightPad := mainContentBarPadding(c, bar, showToggle)
 	ui.Column(c.Key("content-pane")).Fill().MinWidth(0).Background(tk.BgLayout).Children(func() {
 		ui.Row(c).Height(barH).Shrink(0).AlignItems(ui.Center).
@@ -8821,7 +8834,7 @@ func (a *app) renderToolbarButton(c *ui.Context, key, label, tooltip, hotkey str
 func (a *app) renderToolbarSearch(c *ui.Context, query *string, placeholder, label string, width float32) {
 	shortKey := ""
 	minWidth := float32(92)
-	if width >= 150 && !a.isNarrowContentBar(c) && !a.pageModalOpen() && !homeGroupPopover(c).open {
+	if width >= 150 && !a.isNarrowContentBar(c) && !a.pageModalOpen() && !homeGroupPopover(c).open && !favGroupPopover(c).open {
 		shortKey = "mod+f"
 		minWidth = 124
 	}
@@ -9162,6 +9175,38 @@ func (a *app) favoriteGroupOptions() ([]favGroupOption, bool) {
 	return opts, activeValid
 }
 
+type favGroupPopoverRow struct {
+	opt      favGroupOption
+	rowLabel string
+	rowKey   string
+}
+
+func filterFavoriteGroupRows(opts []favGroupOption, query, allLabel, ungroupedLabel string) []favGroupPopoverRow {
+	q := strings.ToLower(strings.TrimSpace(query))
+	matches := make([]favGroupPopoverRow, 0, len(opts))
+	for _, opt := range opts {
+		rowLabel := opt.label
+		rowKey := "fav-grp-user-" + opt.value
+		switch opt.value {
+		case "":
+			rowLabel = allLabel
+			rowKey = "fav-grp-builtin-all"
+		case favGroupUngroupedFilter:
+			rowLabel = ungroupedLabel
+			rowKey = "fav-grp-builtin-ungrouped"
+		}
+		if q != "" && !strings.Contains(strings.ToLower(rowLabel), q) {
+			continue
+		}
+		matches = append(matches, favGroupPopoverRow{
+			opt:      opt,
+			rowLabel: rowLabel,
+			rowKey:   rowKey,
+		})
+	}
+	return matches
+}
+
 func (a *app) renderFavoritesGroupPopover(c *ui.Context, narrow bool) {
 	tr := i18n.Translator(a.settings.language)
 	tk := lobeTokens(c)
@@ -9231,29 +9276,13 @@ func (a *app) renderFavoritesGroupPopover(c *ui.Context, narrow bool) {
 				layout.Divider(c, layout.DividerProps{})
 			}
 			layout.ScrollArea(c.Key("fav-group-scroll"), layout.ScrollAreaProps{}, func() {
-				q := strings.ToLower(strings.TrimSpace(pop.query))
-				matched := 0
+				matches := filterFavoriteGroupRows(opts, pop.query, allLabel, ungroupedLabel)
 				ui.Column(c).FillWidth().Gap(2).Children(func() {
-					for _, opt := range opts {
-						rowLabel := opt.label
-						switch opt.value {
-						case "":
-							rowLabel = allLabel
-						case favGroupUngroupedFilter:
-							rowLabel = ungroupedLabel
-						}
-						if q != "" && !strings.Contains(strings.ToLower(rowLabel), q) {
-							continue
-						}
-						matched++
+					for _, item := range matches {
+						opt := item.opt
+						rowLabel := item.rowLabel
 						isActive := a.favGroupFilter == opt.value
-						rowKey := opt.value
-						if rowKey == "" {
-							rowKey = "__all__"
-						} else if rowKey == favGroupUngroupedFilter {
-							rowKey = "__ungrouped__"
-						}
-						row := ui.ButtonBase(c.Key("fav-grp-"+rowKey)).
+						row := ui.ButtonBase(c.Key(item.rowKey)).
 							Row().FillWidth().Padding(7, 10).Radius(tk.BorderRadius).
 							AlignItems(ui.Center).Justify(ui.Start).Gap(8).
 							Cursor(ui.CursorPointer).Label(tr("分组：") + rowLabel)
@@ -9278,7 +9307,7 @@ func (a *app) renderFavoritesGroupPopover(c *ui.Context, narrow bool) {
 							ui.Text(c, rowLabel).FontSize(13).FontWeight(weight).TextColor(tk.Text).Grow(1).MinWidth(0).SingleLine()
 							ui.Text(c, strconv.Itoa(opt.count)).FontSize(11).Font("monospace").TextColor(tk.TextDescription).Shrink(0).SingleLine()
 						})
-						if row.Clicked() || (submitted && matched == 1) {
+						if row.Clicked() || (submitted && len(matches) == 1) {
 							a.favGroupFilter = opt.value
 							a.favSelectedID = ""
 							pop.open = false
@@ -9286,7 +9315,7 @@ func (a *app) renderFavoritesGroupPopover(c *ui.Context, narrow bool) {
 							return
 						}
 					}
-					if matched == 0 {
+					if len(matches) == 0 {
 						ui.Column(c).FillWidth().Padding(20, 8).Center().Children(func() {
 							ui.Text(c, tr("无匹配分组")).FontSize(12).TextColor(tk.TextDescription)
 						})

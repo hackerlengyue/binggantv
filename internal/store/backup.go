@@ -60,7 +60,10 @@ const (
 	maxBackupChannelPayloadBytes = 64 << 20
 
 	maxBackupJSONDepth = 32
-	maxBackupStringLen = 64 << 10
+	// MaxBackupStringLen bounds individual channel string fields (such as group-title)
+	// so persisted edits always stay exportable by ExportBackup.
+	MaxBackupStringLen = 64 << 10
+	maxBackupStringLen = MaxBackupStringLen
 	maxBackupSubRoutes = m3u.MaxSubChannelsPerChannel
 	// Route JSON is charged both as a channel field and as decoded routes.
 	maxBackupSubRoutesBytes = maxBackupChannelPayloadBytes / 2

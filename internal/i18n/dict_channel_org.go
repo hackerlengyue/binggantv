@@ -19,9 +19,10 @@ func init() {
 		"修改分组...":   "Change Group...",
 		"修改收藏分组":    "Change Favorite Group",
 		"输入分组名称（留空为未分组）": "Enter group name (leave blank for Ungrouped)",
-		"已有分组":      "Existing Groups",
-		"更新收藏分组失败：": "Failed to update favorite group: ",
-		"已更新收藏分组":   "Favorite group updated",
+		"已有分组":             "Existing Groups",
+		"更新收藏分组失败：":        "Failed to update favorite group: ",
+		"已更新收藏分组":          "Favorite group updated",
+		"分组名称过长（最大 %d 字节）": "Group name is too long (max %d bytes)",
 	})
 	mergeInto(dictZhHant, map[string]string{
 		"置顶":        "置頂",
@@ -40,9 +41,10 @@ func init() {
 		"修改分组...":   "修改分組…",
 		"修改收藏分组":    "修改收藏分組",
 		"输入分组名称（留空为未分组）": "輸入分組名稱（留空為未分組）",
-		"已有分组":      "現有分組",
-		"更新收藏分组失败：": "更新收藏分組失敗：",
-		"已更新收藏分组":   "已更新收藏分組",
+		"已有分组":             "現有分組",
+		"更新收藏分组失败：":        "更新收藏分組失敗：",
+		"已更新收藏分组":          "已更新收藏分組",
+		"分组名称过长（最大 %d 字节）": "分組名稱過長（最大 %d 位元組）",
 	})
 	mergeInto(dictJa, map[string]string{
 		"置顶":        "先頭に固定",
@@ -61,9 +63,10 @@ func init() {
 		"修改分组...":   "グループを変更…",
 		"修改收藏分组":    "お気に入りグループを変更",
 		"输入分组名称（留空为未分组）": "グループ名を入力（空欄で未分類）",
-		"已有分组":      "既存のグループ",
-		"更新收藏分组失败：": "お気に入りグループの更新に失敗しました：",
-		"已更新收藏分组":   "お気に入りグループを更新しました",
+		"已有分组":             "既存のグループ",
+		"更新收藏分组失败：":        "お気に入りグループの更新に失敗しました：",
+		"已更新收藏分组":          "お気に入りグループを更新しました",
+		"分组名称过长（最大 %d 字节）": "グループ名が長すぎます（最大 %d バイト）",
 	})
 	mergeInto(dictDe, map[string]string{
 		"置顶":        "Nach oben anheften",
@@ -82,9 +85,10 @@ func init() {
 		"修改分组...":   "Gruppe ändern...",
 		"修改收藏分组":    "Favoritengruppe ändern",
 		"输入分组名称（留空为未分组）": "Gruppennamen eingeben (leer lassen für Ohne Gruppe)",
-		"已有分组":      "Vorhandene Gruppen",
-		"更新收藏分组失败：": "Favoritengruppe konnte nicht aktualisiert werden: ",
-		"已更新收藏分组":   "Favoritengruppe aktualisiert",
+		"已有分组":             "Vorhandene Gruppen",
+		"更新收藏分组失败：":        "Favoritengruppe konnte nicht aktualisiert werden: ",
+		"已更新收藏分组":          "Favoritengruppe aktualisiert",
+		"分组名称过长（最大 %d 字节）": "Gruppenname ist zu lang (max. %d Bytes)",
 	})
 	mergeInto(dictEs, map[string]string{
 		"置顶":        "Fijar al principio",
@@ -103,9 +107,10 @@ func init() {
 		"修改分组...":   "Cambiar grupo...",
 		"修改收藏分组":    "Cambiar grupo de favorito",
 		"输入分组名称（留空为未分组）": "Introduce el nombre del grupo (déjalo vacío para Sin grupo)",
-		"已有分组":      "Grupos existentes",
-		"更新收藏分组失败：": "Error al actualizar el grupo de favorito: ",
-		"已更新收藏分组":   "Grupo de favorito actualizado",
+		"已有分组":             "Grupos existentes",
+		"更新收藏分组失败：":        "Error al actualizar el grupo de favorito: ",
+		"已更新收藏分组":          "Grupo de favorito actualizado",
+		"分组名称过长（最大 %d 字节）": "El nombre del grupo es demasiado largo (máximo %d bytes)",
 	})
 	mergeInto(dictPt, map[string]string{
 		"置顶":        "Fixar no topo",
@@ -124,9 +129,10 @@ func init() {
 		"修改分组...":   "Alterar grupo...",
 		"修改收藏分组":    "Alterar grupo do favorito",
 		"输入分组名称（留空为未分组）": "Digite o nome do grupo (deixe em branco para Sem grupo)",
-		"已有分组":      "Grupos existentes",
-		"更新收藏分组失败：": "Falha ao atualizar o grupo do favorito: ",
-		"已更新收藏分组":   "Grupo do favorito atualizado",
+		"已有分组":             "Grupos existentes",
+		"更新收藏分组失败：":        "Falha ao atualizar o grupo do favorito: ",
+		"已更新收藏分组":          "Grupo do favorito atualizado",
+		"分组名称过长（最大 %d 字节）": "O nome do grupo é muito longo (máx. %d bytes)",
 	})
 	mergeInto(dictRu, map[string]string{
 		"置顶":        "Закрепить сверху",
@@ -145,9 +151,10 @@ func init() {
 		"修改分组...":   "Изменить группу...",
 		"修改收藏分组":    "Изменить группу избранного",
 		"输入分组名称（留空为未分组）": "Введите название группы (оставьте пустым для «Без группы»)",
-		"已有分组":      "Существующие группы",
-		"更新收藏分组失败：": "Не удалось обновить группу избранного: ",
-		"已更新收藏分组":   "Группа избранного обновлена",
+		"已有分组":             "Существующие группы",
+		"更新收藏分组失败：":        "Не удалось обновить группу избранного: ",
+		"已更新收藏分组":          "Группа избранного обновлена",
+		"分组名称过长（最大 %d 字节）": "Название группы слишком длинное (макс. %d байт)",
 	})
 	mergeInto(dictAr, map[string]string{
 		"置顶":        "تثبيت في الأعلى",
@@ -166,9 +173,10 @@ func init() {
 		"修改分组...":   "تغيير المجموعة...",
 		"修改收藏分组":    "تغيير مجموعة المفضلة",
 		"输入分组名称（留空为未分组）": "أدخل اسم المجموعة (اتركه فارغًا لجعله غير مصنّف)",
-		"已有分组":      "المجموعات الحالية",
-		"更新收藏分组失败：": "فشل تحديث مجموعة المفضلة: ",
-		"已更新收藏分组":   "تم تحديث مجموعة المفضلة",
+		"已有分组":             "المجموعات الحالية",
+		"更新收藏分组失败：":        "فشل تحديث مجموعة المفضلة: ",
+		"已更新收藏分组":          "تم تحديث مجموعة المفضلة",
+		"分组名称过长（最大 %d 字节）": "اسم المجموعة طويل جدًا (الحد الأقصى %d بايت)",
 	})
 	mergeInto(dictTh, map[string]string{
 		"置顶":        "ปักหมุดไว้บนสุด",
@@ -187,9 +195,10 @@ func init() {
 		"修改分组...":   "เปลี่ยนกลุ่ม...",
 		"修改收藏分组":    "เปลี่ยนกลุ่มรายการโปรด",
 		"输入分组名称（留空为未分组）": "ป้อนชื่อกลุ่ม (เว้นว่างไว้เพื่อไม่จัดกลุ่ม)",
-		"已有分组":      "กลุ่มที่มีอยู่",
-		"更新收藏分组失败：": "อัปเดตกลุ่มรายการโปรดไม่สำเร็จ: ",
-		"已更新收藏分组":   "อัปเดตกลุ่มรายการโปรดแล้ว",
+		"已有分组":             "กลุ่มที่มีอยู่",
+		"更新收藏分组失败：":        "อัปเดตกลุ่มรายการโปรดไม่สำเร็จ: ",
+		"已更新收藏分组":          "อัปเดตกลุ่มรายการโปรดแล้ว",
+		"分组名称过长（最大 %d 字节）": "ชื่อกลุ่มยาวเกินไป (สูงสุด %d ไบต์)",
 	})
 	mergeInto(dictTr, map[string]string{
 		"置顶":        "En Üste Sabitle",
@@ -208,9 +217,10 @@ func init() {
 		"修改分组...":   "Grubu Değiştir...",
 		"修改收藏分组":    "Favori Grubunu Değiştir",
 		"输入分组名称（留空为未分组）": "Grup adını girin (Grupsuz için boş bırakın)",
-		"已有分组":      "Mevcut Gruplar",
-		"更新收藏分组失败：": "Favori grubu güncellenemedi: ",
-		"已更新收藏分组":   "Favori grubu güncellendi",
+		"已有分组":             "Mevcut Gruplar",
+		"更新收藏分组失败：":        "Favori grubu güncellenemedi: ",
+		"已更新收藏分组":          "Favori grubu güncellendi",
+		"分组名称过长（最大 %d 字节）": "Grup adı çok uzun (en fazla %d bayt)",
 	})
 	mergeInto(dictVi, map[string]string{
 		"置顶":        "Ghim lên đầu",
@@ -229,8 +239,9 @@ func init() {
 		"修改分组...":   "Đổi nhóm...",
 		"修改收藏分组":    "Đổi nhóm yêu thích",
 		"输入分组名称（留空为未分组）": "Nhập tên nhóm (để trống nếu chưa phân nhóm)",
-		"已有分组":      "Nhóm hiện có",
-		"更新收藏分组失败：": "Không thể cập nhật nhóm yêu thích: ",
-		"已更新收藏分组":   "Đã cập nhật nhóm yêu thích",
+		"已有分组":             "Nhóm hiện có",
+		"更新收藏分组失败：":        "Không thể cập nhật nhóm yêu thích: ",
+		"已更新收藏分组":          "Đã cập nhật nhóm yêu thích",
+		"分组名称过长（最大 %d 字节）": "Tên nhóm quá dài (tối đa %d byte)",
 	})
 }

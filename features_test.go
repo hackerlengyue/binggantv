@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +17,7 @@ import (
 	"binggantv/internal/epg"
 	"binggantv/internal/model"
 	"binggantv/internal/netx"
+	"binggantv/internal/store"
 	"binggantv/internal/subtitle"
 )
 
@@ -605,5 +608,473 @@ func TestChannelPinCategoryOrderRecentDeleteAndFavoritesGrouping(t *testing.T) {
 	tt.Frame()
 	if !tt.HasText("自选") {
 		t.Fatalf("expected toolbar to show active group 自选, texts=%q", tt.Texts())
+	}
+}
+
+func TestCategoryOrderCASPreservesConcurrentRefreshCategory(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+
+	cfg := &model.Config{
+		ID:    "cfg-cat-cas",
+		Title: "Remote CAS",
+		Type:  model.ConfigTypeRemote,
+		Channels: []model.Channel{
+			{model.KeyName: "ChA", model.KeyURL: "https://example.test/a.m3u8", model.KeyGroupTitle: "A"},
+			{model.KeyName: "ChB", model.KeyURL: "https://example.test/b.m3u8", model.KeyGroupTitle: "B"},
+		},
+		CategoryList: []string{"A", "B"},
+	}
+	if err := a.saveAndActivateConfig(cfg, true); err != nil {
+		t.Fatalf("save cfg: %v", err)
+	}
+	live := a.findConfigByID("cfg-cat-cas")
+	staleRev := live.Rev
+
+	// Simulate concurrent background remote refresh writing new category "C" to SQLite.
+	refreshed, err := st.GetConfig("cfg-cat-cas")
+	if err != nil {
+		t.Fatalf("GetConfig: %v", err)
+	}
+	refreshed.Channels = append(refreshed.Channels, model.Channel{
+		model.KeyName: "ChC", model.KeyURL: "https://example.test/c.m3u8", model.KeyGroupTitle: "C",
+	})
+	refreshed.CategoryList = []string{"A", "B", "C"}
+	if err := st.SaveConfig(refreshed); err != nil {
+		t.Fatalf("SaveConfig refreshed: %v", err)
+	}
+	if live.Rev != staleRev {
+		t.Fatalf("expected live in-memory rev to remain stale %d, got %d", staleRev, live.Rev)
+	}
+
+	// Pinning "B" must hit CAS conflict, reload ["A", "B", "C"], recompute pin, and preserve "C".
+	a.pinCategoryToTop(live, "B")
+	wantPin := []string{"B", "A", "C"}
+	if !slices.Equal(live.CategoryList, wantPin) {
+		t.Fatalf("in-memory CategoryList after CAS pin = %+v, want %+v", live.CategoryList, wantPin)
+	}
+	persisted, err := st.GetConfig("cfg-cat-cas")
+	if err != nil {
+		t.Fatalf("GetConfig after pin: %v", err)
+	}
+	if !slices.Equal(persisted.CategoryList, wantPin) || persisted.CategoryMap["B"] != 0 || persisted.CategoryMap["C"] != 2 {
+		t.Fatalf("persisted CategoryList/Map after CAS pin = %+v / %+v, want %+v", persisted.CategoryList, persisted.CategoryMap, wantPin)
+	}
+
+	// Simulate another concurrent refresh adding "D" before moveCategoryOrder("A", +1).
+	persisted.Channels = append(persisted.Channels, model.Channel{
+		model.KeyName: "ChD", model.KeyURL: "https://example.test/d.m3u8", model.KeyGroupTitle: "D",
+	})
+	persisted.CategoryList = model.ApplyCategoryOrder([]string{"A", "B", "C", "D"}, persisted.CategoryMap)
+	if err := st.SaveConfig(persisted); err != nil {
+		t.Fatalf("SaveConfig second refresh: %v", err)
+	}
+	a.moveCategoryOrder(live, "A", 1)
+	wantMove := []string{"B", "C", "A", "D"}
+	if !slices.Equal(live.CategoryList, wantMove) {
+		t.Fatalf("in-memory CategoryList after CAS move = %+v, want %+v", live.CategoryList, wantMove)
+	}
+	persisted, err = st.GetConfig("cfg-cat-cas")
+	if err != nil {
+		t.Fatalf("GetConfig after move: %v", err)
+	}
+	if !slices.Equal(persisted.CategoryList, wantMove) {
+		t.Fatalf("persisted CategoryList after CAS move = %+v, want %+v", persisted.CategoryList, wantMove)
+	}
+}
+
+func TestPinningBlockedDuringStoreRestorePendingGap(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+
+	cfg := &model.Config{
+		ID:    "cfg-restore-pin",
+		Title: "Restore Guard",
+		Type:  model.ConfigTypeLocal,
+		Channels: []model.Channel{
+			{model.KeyName: "Ch1", model.KeyURL: "https://example.test/1.m3u8", model.KeyGroupTitle: "G1"},
+			{model.KeyName: "Ch2", model.KeyURL: "https://example.test/2.m3u8", model.KeyGroupTitle: "G1"},
+		},
+	}
+	if err := a.saveAndActivateConfig(cfg, true); err != nil {
+		t.Fatalf("save cfg: %v", err)
+	}
+	live := a.findConfigByID("cfg-restore-pin")
+	ch2ID := live.Channels[1].EntryID()
+
+	if err := a.toggleFavoriteFromConfig(live, live.Channels[0]); err != nil {
+		t.Fatalf("fav 0: %v", err)
+	}
+	if err := a.toggleFavoriteFromConfig(live, live.Channels[1]); err != nil {
+		t.Fatalf("fav 1: %v", err)
+	}
+	origFavOrder := []string{a.favorites[0].Key, a.favorites[1].Key}
+
+	// Simulate the backup-restore commit→reload gap: storeEpoch has already bumped,
+	// storeRestoreMu is unlocked, and storeRestorePending remains true.
+	a.storeEpoch.Add(1)
+	a.storeRestorePending.Store(true)
+
+	// 1. Synchronous pinChannelToTopInConfig must refuse and leave SQLite untouched.
+	if err := a.pinChannelToTopInConfig("cfg-restore-pin", ch2ID); !errors.Is(err, errStoreRestorePending) {
+		t.Fatalf("sync pinChannelToTopInConfig err = %v, want errStoreRestorePending", err)
+	}
+
+	// 2. Async pinChannelToTopInConfig with dispatcher must also refuse at UI admission.
+	dispatchCh := make(chan func(), 8)
+	a.dispatchFn = func(fn func()) { dispatchCh <- fn }
+	if err := a.pinChannelToTopInConfig("cfg-restore-pin", ch2ID); !errors.Is(err, errStoreRestorePending) {
+		t.Fatalf("async pinChannelToTopInConfig err = %v, want errStoreRestorePending", err)
+	}
+
+	// 3. Direct runStoreMutation while storeRestorePending flips true before worker RLock must not execute work.
+	a.storeRestorePending.Store(false)
+	a.storeRestoreMu.Lock()
+	ranWork := false
+	a.runStoreMutation(func(db *store.Store) func() {
+		ranWork = true
+		return nil
+	})
+	a.storeRestorePending.Store(true)
+	a.storeRestoreMu.Unlock()
+	a.storeWriteWG.Wait()
+	if ranWork {
+		t.Fatalf("runStoreMutation worker executed despite storeRestorePending becoming true before RLock")
+	}
+
+	// 4. pinFavoriteToTop must refuse during storeRestorePending and leave SQLite order untouched.
+	a.pinFavoriteToTop(origFavOrder[1])
+	gotCfg, err := st.GetConfig("cfg-restore-pin")
+	if err != nil {
+		t.Fatalf("GetConfig: %v", err)
+	}
+	if gotCfg.Channels[0].Name() != "Ch1" || gotCfg.Channels[1].Name() != "Ch2" {
+		t.Fatalf("restored channel order mutated during restore gap: %+v", gotCfg.Channels)
+	}
+	gotFavs, err := st.ListFavorites()
+	if err != nil || len(gotFavs) != 2 || gotFavs[0].Key != origFavOrder[0] || gotFavs[1].Key != origFavOrder[1] {
+		t.Fatalf("restored favorite order mutated during restore gap: %+v err=%v", gotFavs, err)
+	}
+}
+
+func TestFavoriteGroupModalGuardsCleanupAndRestoreProtection(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+
+	ch1 := model.Channel{model.KeyName: "FavAlpha", model.KeyURL: "https://example.test/alpha.m3u8", model.KeyGroupTitle: "旧组"}
+	ch2 := model.Channel{model.KeyName: "FavBeta", model.KeyURL: "https://example.test/beta.m3u8", model.KeyGroupTitle: "影院"}
+	if err := a.toggleFavoriteFromConfig(nil, ch1); err != nil {
+		t.Fatalf("toggle fav 1: %v", err)
+	}
+	if err := a.toggleFavoriteFromConfig(nil, ch2); err != nil {
+		t.Fatalf("toggle fav 2: %v", err)
+	}
+	favKey := a.favorites[0].Key
+	if a.favorites[0].Channel.Name() != "FavAlpha" {
+		favKey = a.favorites[1].Key
+	}
+
+	a.activeTab = "favorites"
+	a.openFavoriteGroupModal(favKey)
+	if !a.pageModalOpen() {
+		t.Fatalf("expected pageModalOpen() == true when favGroupModalOpen is true on favorites tab")
+	}
+
+	// Cmd+1 must be blocked while favGroupModalOpen is open.
+	tt := ui.NewTester(a.view, 1080, 720)
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.Key1)
+	tt.Frame()
+	if a.activeTab != "favorites" || !a.favGroupModalOpen {
+		t.Fatalf("Cmd+1 bypassed favGroupModalOpen guard: tab=%q open=%v", a.activeTab, a.favGroupModalOpen)
+	}
+
+	// Switching away from favorites tab orphans the modal; pageModalOpen clears it.
+	a.activeTab = "home"
+	if a.pageModalOpen() || a.favGroupModalOpen || a.favGroupModalHasSnap {
+		t.Fatalf("expected orphaned favGroupModal cleared off favorites tab: open=%v snap=%v", a.favGroupModalOpen, a.favGroupModalHasSnap)
+	}
+
+	// Fav group popover must block Escape from exiting batch mode and block Cmd+1 tab switch.
+	a.activeTab = "favorites"
+	a.batchSelectMode = true
+	a.setBatchSelected(favKey, true)
+	tt.Frame()
+	if err := tt.Click("收藏分组筛选"); err != nil {
+		t.Fatalf("Click 收藏分组筛选: %v", err)
+	}
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.Key1)
+	tt.Frame()
+	if a.activeTab != "favorites" {
+		t.Fatalf("Cmd+1 switched tab while favGroupPopover was open: tab=%q", a.activeTab)
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if !a.batchSelectMode || !a.batchSelected[favKey] {
+		t.Fatalf("Escape while favGroupPopover was open exited batch mode or wiped selection: mode=%v selected=%v", a.batchSelectMode, a.batchSelected)
+	}
+	a.batchSelectMode = false
+	a.clearBatchSelection()
+
+	// clearMainWindowTransientState clears favorite group modal state.
+	a.openFavoriteGroupModal(favKey)
+	(&windowManager{app: a}).clearMainWindowTransientState(false, false)
+	if a.favGroupModalOpen || a.favGroupModalKey != "" || a.favGroupModalHasSnap {
+		t.Fatalf("clearMainWindowTransientState did not clear favGroupModal")
+	}
+
+	// handleDeepLink clears favorite group modal state.
+	a.openFavoriteGroupModal(favKey)
+	a.handleDeepLink("binggantv://add?type=blank&title=DeepLinkReset")
+	if a.favGroupModalOpen || a.favGroupModalKey != "" || a.favGroupModalHasSnap {
+		t.Fatalf("handleDeepLink did not clear favGroupModal")
+	}
+	a.closeAddConfigModal()
+
+	// reconcileRestoredModalState / applyRestoredBackupState clears favorite group modal state.
+	a.activeTab = "favorites"
+	a.openFavoriteGroupModal(favKey)
+	a.reconcileRestoredModalState(store.BackupRestoreMerge, a.activeConfigID)
+	if a.favGroupModalOpen || a.favGroupModalKey != "" || a.favGroupModalHasSnap {
+		t.Fatalf("reconcileRestoredModalState(merge) did not clear favGroupModal")
+	}
+
+	// Snapshot protection: if SQLite row changes underneath an open modal, saving must fail with ErrFavoriteConflict.
+	a.openFavoriteGroupModal(favKey)
+	if _, err := st.UpdateFavoriteGroup(favKey, "恢复组"); err != nil {
+		t.Fatalf("simulate restore update in SQLite: %v", err)
+	}
+	if err := a.updateFavoriteGroup(favKey, "陈旧覆盖"); !errors.Is(err, store.ErrFavoriteConflict) {
+		t.Fatalf("expected ErrFavoriteConflict when favorite changed underneath open modal, got %v", err)
+	}
+	persistedFavs, err := st.ListFavorites()
+	if err != nil {
+		t.Fatalf("ListFavorites: %v", err)
+	}
+	for _, f := range persistedFavs {
+		if f.Key == favKey && f.Channel[model.KeyGroupTitle] != "恢复组" {
+			t.Fatalf("stale modal overwrote restored favorite group: got %q", f.Channel[model.KeyGroupTitle])
+		}
+	}
+	a.clearFavoriteGroupModal()
+
+	// Oversized group name (> 65,536 bytes) rejected in modal validation without breaking backup export.
+	a.openFavoriteGroupModal(favKey)
+	a.favGroupModalVal = strings.Repeat("x", store.MaxBackupStringLen+1)
+	if err := a.updateFavoriteGroup(a.favGroupModalKey, a.favGroupModalVal); !errors.Is(err, store.ErrFavoriteGroupTooLong) {
+		t.Fatalf("expected ErrFavoriteGroupTooLong, got %v", err)
+	}
+	if _, err := st.ExportBackup(); err != nil {
+		t.Fatalf("ExportBackup failed after oversized favorite group rejection: %v", err)
+	}
+}
+
+func TestFavoriteGroupPopoverSearchEnterAndDistinctKeys(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+
+	groups := []string{"Sports", "Sports HD", "__all__", "__ungrouped__", "News", "Movies", "Kids"}
+	for i, g := range groups {
+		ch := model.Channel{
+			model.KeyName:       fmt.Sprintf("Ch-%d", i),
+			model.KeyURL:        fmt.Sprintf("https://example.test/%d.m3u8", i),
+			model.KeyGroupTitle: g,
+		}
+		if err := a.toggleFavoriteFromConfig(nil, ch); err != nil {
+			t.Fatalf("toggle fav %s: %v", g, err)
+		}
+	}
+	// Also add an ungrouped favorite so built-in "未分组" row is present alongside custom "__ungrouped__".
+	if err := a.toggleFavoriteFromConfig(nil, model.Channel{
+		model.KeyName: "Solo",
+		model.KeyURL:  "https://example.test/solo.m3u8",
+	}); err != nil {
+		t.Fatalf("toggle ungrouped fav: %v", err)
+	}
+
+	opts, valid := a.favoriteGroupOptions()
+	if !valid || len(opts) != len(groups)+2 {
+		t.Fatalf("unexpected opts len=%d valid=%v", len(opts), valid)
+	}
+	rows := filterFavoriteGroupRows(opts, "", "全部分组", "未分组")
+	seenKeys := make(map[string]bool, len(rows))
+	for _, r := range rows {
+		if seenKeys[r.rowKey] {
+			t.Fatalf("duplicate popover row key %q", r.rowKey)
+		}
+		seenKeys[r.rowKey] = true
+	}
+	for _, wantKey := range []string{
+		"fav-grp-builtin-all",
+		"fav-grp-builtin-ungrouped",
+		"fav-grp-user-__all__",
+		"fav-grp-user-__ungrouped__",
+	} {
+		if !seenKeys[wantKey] {
+			t.Fatalf("missing expected distinct key %q in %+v", wantKey, seenKeys)
+		}
+	}
+
+	a.activeTab = "favorites"
+	tt := ui.NewTester(a.view, 1080, 720)
+	tt.Frame()
+	if err := tt.Click("收藏分组筛选"); err != nil {
+		t.Fatalf("Click 收藏分组筛选: %v", err)
+	}
+	tt.Frame()
+
+	// Typing "Sports" matches TWO groups ("Sports" and "Sports HD"): Enter must NOT select the first match.
+	tt.Type("Sports")
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if a.favGroupFilter != "" {
+		t.Fatalf("Enter selected %q when multiple groups matched 'Sports'", a.favGroupFilter)
+	}
+
+	// Narrowing to "Sports HD" leaves 1 unique match: Enter must select "Sports HD".
+	tt.Type(" HD")
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if a.favGroupFilter != "Sports HD" {
+		t.Fatalf("Enter did not select unique match 'Sports HD': got %q", a.favGroupFilter)
+	}
+
+	// Reopen popover and verify custom "__all__" and built-in "全部分组" both click cleanly without key collision.
+	if err := tt.Click("收藏分组筛选"); err != nil {
+		t.Fatalf("reopen 收藏分组筛选: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("分组：__all__"); err != nil {
+		t.Fatalf("Click custom __all__ row: %v", err)
+	}
+	tt.Frame()
+	if a.favGroupFilter != "__all__" {
+		t.Fatalf("expected favGroupFilter == __all__, got %q", a.favGroupFilter)
+	}
+}
+
+func TestFavoriteGroupModalChipsScrollKeepsFooterVisible(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+
+	for i := range 30 {
+		ch := model.Channel{
+			model.KeyName:       fmt.Sprintf("Fav-%02d", i),
+			model.KeyURL:        fmt.Sprintf("https://example.test/fav-%02d.m3u8", i),
+			model.KeyGroupTitle: fmt.Sprintf("超长测试分组名称-%02d", i),
+		}
+		if err := a.toggleFavoriteFromConfig(nil, ch); err != nil {
+			t.Fatalf("toggle fav %d: %v", i, err)
+		}
+	}
+
+	a.activeTab = "favorites"
+	a.openFavoriteGroupModal(a.favorites[0].Key)
+	tt := ui.NewTester(a.view, minWindowWidth, minWindowHeight)
+	tt.Frame()
+
+	cancelRect, okCancel := tt.Find("取消")
+	saveRect, okSave := tt.Find("保存")
+	if !okCancel || !okSave {
+		t.Fatalf("expected 取消 and 保存 buttons rendered (cancel=%v save=%v)", okCancel, okSave)
+	}
+	if cancelRect.Y+cancelRect.H > float32(minWindowHeight) || saveRect.Y+saveRect.H > float32(minWindowHeight) {
+		t.Fatalf("modal footer buttons pushed off-screen at %dx%d: cancel=%+v save=%+v", minWindowWidth, minWindowHeight, cancelRect, saveRect)
+	}
+}
+
+func TestRenameCategoryInConfigDeterministicCategoryMap(t *testing.T) {
+	// Case 1: Rank collision when CategoryMap holds a stale entry for newName ("A": 0) while oldName ("Z": 2) is mapped.
+	for trial := range 20 {
+		a := newApp()
+		cfg := &model.Config{
+			ID:    "cfg-ren-1",
+			Title: "Local",
+			Type:  model.ConfigTypeLocal,
+			Channels: []model.Channel{
+				{model.KeyName: "ChB", model.KeyURL: "https://example.test/b.m3u8", model.KeyGroupTitle: "B"},
+				{model.KeyName: "ChZ", model.KeyURL: "https://example.test/z.m3u8", model.KeyGroupTitle: "Z"},
+			},
+			CategoryList: []string{"B", "Z"},
+			CategoryMap:  map[string]int{"A": 0, "B": 1, "Z": 2},
+		}
+		a.configs = []*model.Config{cfg}
+		if err := a.renameCategoryInConfig(cfg, "Z", "A"); err != nil {
+			t.Fatalf("trial %d rename Z->A: %v", trial, err)
+		}
+		if !slices.Equal(cfg.CategoryList, []string{"B", "A"}) || cfg.CategoryMap["A"] != 2 || cfg.CategoryMap["B"] != 1 {
+			t.Fatalf("trial %d nondeterministic rank collision: list=%+v map=%+v", trial, cfg.CategoryList, cfg.CategoryMap)
+		}
+		if _, hasOld := cfg.CategoryMap["Z"]; hasOld {
+			t.Fatalf("trial %d oldName Z leaked in CategoryMap: %+v", trial, cfg.CategoryMap)
+		}
+	}
+
+	// Case 2: Stale-rank inheritance when oldName ("Z") is unmapped while newName ("A") has stale rank 0.
+	a := newApp()
+	cfg := &model.Config{
+		ID:    "cfg-ren-2",
+		Title: "Local",
+		Type:  model.ConfigTypeLocal,
+		Channels: []model.Channel{
+			{model.KeyName: "ChB", model.KeyURL: "https://example.test/b.m3u8", model.KeyGroupTitle: "B"},
+			{model.KeyName: "ChZ", model.KeyURL: "https://example.test/z.m3u8", model.KeyGroupTitle: "Z"},
+		},
+		CategoryList: []string{"B", "Z"},
+		CategoryMap:  map[string]int{"A": 0, "B": 1},
+	}
+	a.configs = []*model.Config{cfg}
+	if err := a.renameCategoryInConfig(cfg, "Z", "A"); err != nil {
+		t.Fatalf("rename unmapped Z->A: %v", err)
+	}
+	if !slices.Equal(cfg.CategoryList, []string{"B", "A"}) {
+		t.Fatalf("unmapped Z renamed to A inherited stale rank 0: list=%+v map=%+v", cfg.CategoryList, cfg.CategoryMap)
+	}
+	if _, hasStale := cfg.CategoryMap["A"]; hasStale {
+		t.Fatalf("stale rank for A was not cleared: map=%+v", cfg.CategoryMap)
+	}
+}
+
+func TestDeleteRecentlyPlayedItemBackfillsFromStore(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+
+	// Record 5 channels with distinct timestamps so SQLite holds 5 rows newest-first.
+	for i := 1; i <= 5; i++ {
+		ch := model.Channel{
+			model.KeyName: fmt.Sprintf("Recent-%d", i),
+			model.KeyURL:  fmt.Sprintf("https://example.test/r%d.m3u8", i),
+		}
+		if err := st.RecordRecentlyPlayed("cfg-r", ch, 10); err != nil {
+			t.Fatalf("RecordRecentlyPlayed %d: %v", i, err)
+		}
+	}
+	allRows, err := st.ListRecentlyPlayed(10)
+	if err != nil || len(allRows) != 5 {
+		t.Fatalf("ListRecentlyPlayed(10): len=%d err=%v", len(allRows), err)
+	}
+
+	// Lower display cap to 3; UI holds top 3 rows [0, 1, 2] while SQLite still holds [3, 4].
+	a.settings.recentlyMax = 3
+	rec, err := st.ListRecentlyPlayed(3)
+	if err != nil || len(rec) != 3 {
+		t.Fatalf("ListRecentlyPlayed(3): len=%d err=%v", len(rec), err)
+	}
+	a.recentPlayed = rec
+
+	// Deleting row[1] must backfill row[3] from SQLite so a.recentPlayed stays length 3.
+	if err := a.deleteRecentlyPlayedItem(allRows[1].Key); err != nil {
+		t.Fatalf("deleteRecentlyPlayedItem: %v", err)
+	}
+	if len(a.recentPlayed) != 3 {
+		t.Fatalf("expected backfilled len 3, got %d: %+v", len(a.recentPlayed), a.recentPlayed)
+	}
+	if a.recentPlayed[0].Key != allRows[0].Key || a.recentPlayed[1].Key != allRows[2].Key || a.recentPlayed[2].Key != allRows[3].Key {
+		t.Fatalf("unexpected backfilled order: got [%s, %s, %s], want [%s, %s, %s]",
+			a.recentPlayed[0].Key, a.recentPlayed[1].Key, a.recentPlayed[2].Key,
+			allRows[0].Key, allRows[2].Key, allRows[3].Key)
 	}
 }

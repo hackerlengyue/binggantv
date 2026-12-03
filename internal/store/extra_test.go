@@ -1,7 +1,10 @@
 package store
 
 import (
+	"errors"
 	"math"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -373,5 +376,137 @@ func TestUpdateConfigCategoryOrderAndFavoriteGroupBackupRoundTrip(t *testing.T) 
 	}
 	if byKey[favs[1].Key].Channel[model.KeyGroupTitle] != "" {
 		t.Fatalf("expected restored favorite 1 ungrouped, got %q", byKey[favs[1].Key].Channel[model.KeyGroupTitle])
+	}
+}
+
+func TestUpdateConfigCategoryOrderCASConflictAndSuccess(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	cfg := &model.Config{
+		ID:    "cfg-cas",
+		Title: "CAS Config",
+		Type:  model.ConfigTypeRemote,
+		Channels: []model.Channel{
+			{model.KeyName: "ChA", model.KeyURL: "https://example.test/a.m3u8", model.KeyGroupTitle: "A"},
+			{model.KeyName: "ChB", model.KeyURL: "https://example.test/b.m3u8", model.KeyGroupTitle: "B"},
+		},
+		CategoryList: []string{"A", "B"},
+	}
+	if err := st.SaveConfig(cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	initialRev := cfg.Rev
+
+	// Simulate a concurrent remote refresh adding category C and advancing rev.
+	refreshed := &model.Config{
+		ID:    cfg.ID,
+		Title: cfg.Title,
+		Type:  cfg.Type,
+		Channels: []model.Channel{
+			{model.KeyName: "ChA", model.KeyURL: "https://example.test/a.m3u8", model.KeyGroupTitle: "A"},
+			{model.KeyName: "ChB", model.KeyURL: "https://example.test/b.m3u8", model.KeyGroupTitle: "B"},
+			{model.KeyName: "ChC", model.KeyURL: "https://example.test/c.m3u8", model.KeyGroupTitle: "C"},
+		},
+		CategoryList: []string{"A", "B", "C"},
+	}
+	if err := st.SaveConfig(refreshed); err != nil {
+		t.Fatalf("SaveConfig refreshed: %v", err)
+	}
+	refreshedRev := refreshed.Rev
+	if refreshedRev <= initialRev {
+		t.Fatalf("expected refreshed rev > initialRev, got %d <= %d", refreshedRev, initialRev)
+	}
+
+	// Stale CAS attempt must fail with ErrConfigConflict and leave ["A", "B", "C"] intact.
+	if _, err := st.UpdateConfigCategoryOrderCAS(cfg.ID, initialRev, []string{"B", "A"}, model.BuildCategoryOrderMap([]string{"B", "A"})); !errors.Is(err, ErrConfigConflict) {
+		t.Fatalf("expected ErrConfigConflict for stale rev %d, got %v", initialRev, err)
+	}
+	got, err := st.GetConfig(cfg.ID)
+	if err != nil {
+		t.Fatalf("GetConfig after conflict: %v", err)
+	}
+	if !slices.Equal(got.CategoryList, []string{"A", "B", "C"}) {
+		t.Fatalf("stale CAS overwrote category list: got %+v", got.CategoryList)
+	}
+
+	// Recomputed CAS attempt against latest rev must succeed and preserve category C.
+	nextOrder := []string{"B", "A", "C"}
+	newRev, err := st.UpdateConfigCategoryOrderCAS(cfg.ID, got.Rev, nextOrder, model.BuildCategoryOrderMap(nextOrder))
+	if err != nil || newRev != got.Rev+1 {
+		t.Fatalf("UpdateConfigCategoryOrderCAS fresh: rev=%d err=%v", newRev, err)
+	}
+	got, err = st.GetConfig(cfg.ID)
+	if err != nil {
+		t.Fatalf("GetConfig after success: %v", err)
+	}
+	if !slices.Equal(got.CategoryList, nextOrder) || got.CategoryMap["B"] != 0 || got.CategoryMap["C"] != 2 {
+		t.Fatalf("unexpected persisted order: list=%+v map=%+v", got.CategoryList, got.CategoryMap)
+	}
+
+	// Missing config must return a not-found error rather than ErrConfigConflict.
+	if _, err := st.UpdateConfigCategoryOrderCAS("missing-cfg", 1, []string{"A"}, nil); err == nil || errors.Is(err, ErrConfigConflict) {
+		t.Fatalf("expected missing config error (not ErrConfigConflict), got %v", err)
+	}
+}
+
+func TestUpdateFavoriteGroupLimitAndCheckedSnapshot(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	ch := model.Channel{
+		model.KeyName:       "Limit Ch",
+		model.KeyURL:        "https://example.test/limit.m3u8",
+		model.KeyGroupTitle: "原始组",
+	}
+	if _, err := st.ToggleFavorite(ch); err != nil {
+		t.Fatalf("ToggleFavorite: %v", err)
+	}
+	favs, err := st.ListFavorites()
+	if err != nil || len(favs) != 1 {
+		t.Fatalf("ListFavorites: len=%d err=%v", len(favs), err)
+	}
+	orig := favs[0]
+
+	// Oversized group (> 65,536 bytes) must be rejected before persistence so ExportBackup never breaks.
+	tooLong := strings.Repeat("g", MaxBackupStringLen+1)
+	if _, err := st.UpdateFavoriteGroup(orig.Key, tooLong); !errors.Is(err, ErrFavoriteGroupTooLong) {
+		t.Fatalf("expected ErrFavoriteGroupTooLong, got %v", err)
+	}
+	if _, err := st.UpdateFavoriteGroupChecked(orig.Key, orig, tooLong); !errors.Is(err, ErrFavoriteGroupTooLong) {
+		t.Fatalf("expected ErrFavoriteGroupTooLong from checked update, got %v", err)
+	}
+
+	// Exact backup limit (65,536 bytes) is accepted and exports cleanly.
+	maxOK := strings.Repeat("g", MaxBackupStringLen)
+	updated, err := st.UpdateFavoriteGroupChecked(orig.Key, orig, maxOK)
+	if err != nil {
+		t.Fatalf("UpdateFavoriteGroupChecked at exact limit: %v", err)
+	}
+	if updated.Channel[model.KeyGroupTitle] != maxOK {
+		t.Fatalf("expected group len=%d, got %d", len(maxOK), len(updated.Channel[model.KeyGroupTitle]))
+	}
+	if _, err := st.ExportBackup(); err != nil {
+		t.Fatalf("ExportBackup failed after max-length group save: %v", err)
+	}
+
+	// Using the pre-update snapshot must now fail with ErrFavoriteConflict instead of overwriting.
+	if _, err := st.UpdateFavoriteGroupChecked(orig.Key, orig, "陈旧写入"); !errors.Is(err, ErrFavoriteConflict) {
+		t.Fatalf("expected ErrFavoriteConflict for stale snapshot, got %v", err)
+	}
+	after, err := st.ListFavorites()
+	if err != nil || len(after) != 1 || after[0].Channel[model.KeyGroupTitle] != maxOK {
+		t.Fatalf("stale UpdateFavoriteGroupChecked modified stored row: %+v err=%v", after, err)
+	}
+
+	// Missing favorite key returns ErrFavoriteNotFound.
+	if _, err := st.UpdateFavoriteGroupChecked("missing-fav", orig, "新组"); !errors.Is(err, ErrFavoriteNotFound) {
+		t.Fatalf("expected ErrFavoriteNotFound, got %v", err)
 	}
 }

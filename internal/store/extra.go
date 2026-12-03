@@ -1339,14 +1339,40 @@ func (s *Store) ReorderFavorites(orderedKeys []string) error {
 	return s.finishSensitiveWrite(tx.Commit())
 }
 
+// ErrFavoriteGroupTooLong indicates a favorite group name exceeds the backup string field limit.
+var ErrFavoriteGroupTooLong = fmt.Errorf("分组名称过长（最大 %d 字节）", MaxBackupStringLen)
+
 // UpdateFavoriteGroup atomically updates the group-title of an existing favorite without
 // changing its key, seq, or created_at. Passing an empty group clears group-title.
 func (s *Store) UpdateFavoriteGroup(key, group string) (model.Favorite, error) {
+	return s.updateFavoriteGroup(key, nil, group)
+}
+
+// UpdateFavoriteGroupChecked atomically updates the group-title of an existing favorite only
+// while the stored row still matches expected (as UpdateFavoriteChecked requires), so a stale
+// favorite-group modal can never overwrite a favorite modified or restored underneath it.
+func (s *Store) UpdateFavoriteGroupChecked(key string, expected model.Favorite, group string) (model.Favorite, error) {
+	return s.updateFavoriteGroup(key, &expected, group)
+}
+
+func (s *Store) updateFavoriteGroup(key string, expected *model.Favorite, group string) (model.Favorite, error) {
 	key = strings.TrimSpace(key)
 	if key == "" {
 		return model.Favorite{}, ErrFavoriteNotFound
 	}
 	group = strings.TrimSpace(group)
+	if len(group) > MaxBackupStringLen {
+		return model.Favorite{}, ErrFavoriteGroupTooLong
+	}
+
+	var expCh model.Channel
+	var expKey string
+	if expected != nil {
+		expCh, expKey = canonicalFavoriteChannel(expected.Channel)
+		if expKey == "" {
+			return model.Favorite{}, ErrFavoriteConflict
+		}
+	}
 
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -1369,10 +1395,25 @@ func (s *Store) UpdateFavoriteGroup(key, group string) (model.Favorite, error) {
 	}
 	var ch model.Channel
 	if err := json.Unmarshal([]byte(chJSON), &ch); err != nil {
+		if expected != nil {
+			return model.Favorite{}, ErrFavoriteConflict
+		}
 		return model.Favorite{}, err
 	}
 	if ch == nil {
+		if expected != nil {
+			return model.Favorite{}, ErrFavoriteConflict
+		}
 		ch = model.Channel{}
+	}
+	if expected != nil {
+		storedCanon, storedKey := canonicalFavoriteChannel(ch)
+		if storedKey != expKey || !favoriteChannelsEqual(storedCanon, expCh) || seq != expected.Seq {
+			return model.Favorite{}, ErrFavoriteConflict
+		}
+		if !expected.CreatedAt.IsZero() && createdUnix != expected.CreatedAt.Unix() {
+			return model.Favorite{}, ErrFavoriteConflict
+		}
 	}
 	if group == "" {
 		delete(ch, model.KeyGroupTitle)
@@ -1401,6 +1442,20 @@ func (s *Store) UpdateFavoriteGroup(key, group string) (model.Favorite, error) {
 
 // UpdateConfigCategoryOrder atomically updates category_list_json and category_map_json and increments rev.
 func (s *Store) UpdateConfigCategoryOrder(id string, categoryList []string, categoryMap map[string]int) (int64, error) {
+	return s.updateConfigCategoryOrder(id, nil, categoryList, categoryMap)
+}
+
+// UpdateConfigCategoryOrderCAS atomically updates category_list_json and category_map_json
+// ONLY when the persisted config revision matches expectedRev. Returns ErrConfigConflict on
+// revision mismatch so callers can reload and recompute the move against the latest categories.
+func (s *Store) UpdateConfigCategoryOrderCAS(id string, expectedRev int64, categoryList []string, categoryMap map[string]int) (int64, error) {
+	if expectedRev == math.MaxInt64 {
+		return 0, errors.New("config revision exhausted")
+	}
+	return s.updateConfigCategoryOrder(id, &expectedRev, categoryList, categoryMap)
+}
+
+func (s *Store) updateConfigCategoryOrder(id string, expectedRev *int64, categoryList []string, categoryMap map[string]int) (int64, error) {
 	ordered := model.ApplyCategoryOrder(categoryList, categoryMap)
 	if len(categoryMap) == 0 && len(ordered) > 0 {
 		categoryMap = model.BuildCategoryOrderMap(ordered)
@@ -1413,12 +1468,26 @@ func (s *Store) UpdateConfigCategoryOrder(id string, categoryList []string, cate
 	}
 	defer tx.Rollback()
 	var newRev int64
-	err = tx.QueryRow(
-		`UPDATE configs SET category_list_json = ?, category_map_json = ?, updated_at = ?, rev = rev + 1 WHERE id = ? RETURNING rev`,
-		catsJSON, catMapJSON, time.Now().Unix(), id,
-	).Scan(&newRev)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, fmt.Errorf("配置不存在：%s", id)
+	if expectedRev != nil {
+		err = tx.QueryRow(
+			`UPDATE configs SET category_list_json = ?, category_map_json = ?, updated_at = ?, rev = rev + 1 WHERE id = ? AND rev = ? RETURNING rev`,
+			catsJSON, catMapJSON, time.Now().Unix(), id, *expectedRev,
+		).Scan(&newRev)
+		if errors.Is(err, sql.ErrNoRows) {
+			var exists int
+			if checkErr := tx.QueryRow(`SELECT 1 FROM configs WHERE id = ?`, id).Scan(&exists); errors.Is(checkErr, sql.ErrNoRows) {
+				return 0, fmt.Errorf("配置不存在：%s", id)
+			}
+			return 0, ErrConfigConflict
+		}
+	} else {
+		err = tx.QueryRow(
+			`UPDATE configs SET category_list_json = ?, category_map_json = ?, updated_at = ?, rev = rev + 1 WHERE id = ? RETURNING rev`,
+			catsJSON, catMapJSON, time.Now().Unix(), id,
+		).Scan(&newRev)
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, fmt.Errorf("配置不存在：%s", id)
+		}
 	}
 	if err != nil {
 		return 0, err
