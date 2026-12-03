@@ -3726,6 +3726,27 @@ func prepareBackupSettings(raw []byte, proxies []model.UserProxy) (map[string]st
 			return nil, nil, err
 		}
 	}
+	if raw, ok := settings[uiStateSettingKey]; ok && strings.TrimSpace(raw) != "" {
+		var fields map[string]jsontext.Value
+		if err := jsonv2.Unmarshal([]byte(raw), &fields); err != nil {
+			return nil, nil, err
+		}
+		if value := fields["playbackVolume"]; value.Kind() == jsontext.KindNumber {
+			volume, _ := strconv.ParseFloat(value.String(), 64) // validated above
+			ceiling := 1.0
+			if fields["allowVolumeBoost"].Kind() == jsontext.KindTrue {
+				ceiling = 2
+			}
+			if clamped := min(ceiling, max(0, volume)); clamped != volume {
+				fields["playbackVolume"] = jsontext.Value(strconv.FormatFloat(clamped, 'g', -1, 64))
+				data, err := jsonv2.Marshal(fields, jsonv2.Deterministic(true))
+				if err != nil {
+					return nil, nil, err
+				}
+				settings[uiStateSettingKey] = string(data)
+			}
+		}
+	}
 	return settings, keys, nil
 }
 

@@ -2,6 +2,7 @@ package mpvbackend
 
 import (
 	"cmp"
+	"fmt"
 	"math"
 	"slices"
 	"strconv"
@@ -102,9 +103,8 @@ func mediaOptions(req player.BackendOpenRequest) []option {
 	buf := planBuffer(req.MiniBufferSec, req.SecondOpen)
 	asp := planAspect(req.AspectMode)
 	transform := player.NormalizeVideoTransform(req.VideoTransform)
-	color := player.ClampVideoColor(req.VideoColor)
 	abA, abB := req.ABLoopA, req.ABLoopB
-	if !(abA >= 0 && abB > abA) {
+	if !validABLoop(abA, abB) {
 		// A zero request means "no A-B loop"; mpv needs both endpoints reset.
 		abA, abB = -1, -1
 	}
@@ -120,16 +120,10 @@ func mediaOptions(req player.BackendOpenRequest) []option {
 		{Name: "demuxer-readahead-secs", Value: secondsValue(buf.ReadaheadSecs)},
 		{Name: "deinterlace", Value: deinterlaceValue(req)},
 		{Name: "vf", Value: videoFilterChain(req)},
-		{Name: "video-rotate", Value: videoRotateValue(transform)},
+		{Name: "video-rotate", Value: "no"},
 		{Name: "video-zoom", Value: videoZoomValue(transform)},
 		{Name: "video-aspect-override", Value: asp.Override},
 		{Name: "panscan", Value: secondsValue(asp.Panscan)},
-		// libmpv's own equalizer properties. The software renderer honors them;
-		// the Go bitmap shows the adjusted frame, so no eq= filter is stacked on
-		// top (that would apply the same correction twice).
-		{Name: "brightness", Value: strconv.Itoa(color.Brightness)},
-		{Name: "contrast", Value: strconv.Itoa(color.Contrast)},
-		{Name: "saturation", Value: strconv.Itoa(color.Saturation)},
 		// Both A-B endpoints are always reset on Open: mpv properties survive a
 		// loadfile, and a loop left over from the previous channel would trim the
 		// next one.
@@ -243,12 +237,6 @@ func volumePercent(v float64) float64 {
 		return 100
 	}
 	return math.Min(maxVolumePercent, math.Max(0, v)*100)
-}
-
-// videoRotateValue maps the normalized transform rotation onto mpv's
-// video-rotate property ("0" for every neutral session).
-func videoRotateValue(t player.VideoTransform) string {
-	return strconv.Itoa(player.NormalizeVideoTransform(t).RotateDeg)
 }
 
 // videoZoomValue converts a linear zoom factor (1.0 = fit) into mpv's
@@ -385,12 +373,8 @@ func deinterlaceValue(req player.BackendOpenRequest) string {
 	return "yes"
 }
 
-// videoFilterChain builds the vf chain. Ordering matters: deinterlace first,
-// then sharpening, then geometry flips. The flips run after every filter that
-// samples neighbors so a mirrored picture is the last operation, and
-// unsharp/yadif never see mirrored chroma. Color uses mpv's own brightness/
-// contrast/saturation properties instead of an eq= filter, so the correction
-// is applied once.
+// videoFilterChain applies geometry and color to the pixels before the
+// software render API scales them and composites subtitles.
 func videoFilterChain(req player.BackendOpenRequest) string {
 	var filters []string
 	if wantsDoubleRateDeinterlace(req) {
@@ -405,6 +389,18 @@ func videoFilterChain(req player.BackendOpenRequest) string {
 	}
 	if transform.FlipV {
 		filters = append(filters, "vflip")
+	}
+	switch transform.RotateDeg {
+	case 90:
+		filters = append(filters, "transpose=dir=clock")
+	case 180:
+		filters = append(filters, "hflip", "vflip")
+	case 270:
+		filters = append(filters, "transpose=dir=cclock")
+	}
+	if color := player.ClampVideoColor(req.VideoColor); !color.IsNeutral() {
+		filters = append(filters, fmt.Sprintf("eq=brightness=%.3f:contrast=%.3f:saturation=%.3f",
+			float64(color.Brightness)/200, 1+float64(color.Contrast)/100, 1+float64(color.Saturation)/100))
 	}
 	return strings.Join(filters, ",")
 }
@@ -795,4 +791,10 @@ func channelLayoutName(channels int, reported string) string {
 	default:
 		return strconv.Itoa(channels) + "ch"
 	}
+}
+
+// validABLoop reports whether a pair really arms a loop.
+func validABLoop(aSec, bSec float64) bool {
+	return aSec >= 0 && bSec > aSec && !math.IsNaN(aSec) && !math.IsNaN(bSec) &&
+		!math.IsInf(aSec, 0) && !math.IsInf(bSec, 0)
 }

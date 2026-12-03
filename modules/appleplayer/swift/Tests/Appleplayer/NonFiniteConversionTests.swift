@@ -1,4 +1,5 @@
 import Foundation
+import QuartzCore
 import Testing
 @testable import Appleplayer
 
@@ -148,5 +149,30 @@ struct SnapshotCounterTests {
         #expect(addTelemetryCount(Int64(9), 4) == 13)
         #expect(addTelemetryCount(Int64.max - 1, 2) == Int64.max)
         #expect(addTelemetryCount(Int.max, 1) == Int.max)
+    }
+}
+
+struct PlayerPictureControlsTests {
+    @Test func colorFilterValuesComposeWithEnhancement() {
+        let neutral = videoColorFilterValues(brightness: 0, contrast: 0, saturation: 0, enhanced: false)
+        #expect(neutral.brightness == 0)
+        #expect(neutral.contrast == 1)
+        #expect(neutral.saturation == 1)
+        let adjusted = videoColorFilterValues(brightness: 50, contrast: -100, saturation: 100, enhanced: true)
+        #expect(adjusted.brightness == 0.25)
+        #expect(abs(adjusted.contrast - 0.265) < 0.0001)
+        #expect(abs(adjusted.saturation - 2.1) < 0.0001)
+    }
+
+    @Test(arguments: [0, 90, 180, 270])
+    func rotationAndFlipKeepTheVideoCenterFixed(degrees: Int) {
+        let bounds = CGRect(x: 0, y: 0, width: 160, height: 90)
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+        let transform = centeredVideoTransform(bounds: bounds, anchor: .zero, degrees: degrees, scaleX: -2, scaleY: 2)
+        let affine = CATransform3DGetAffineTransform(transform)
+        let transformed = center.applying(affine)
+        #expect(abs(transformed.x - center.x) < 0.0001)
+        #expect(abs(transformed.y - center.y) < 0.0001)
+        #expect(CGPoint.zero.applying(affine) != .zero)
     }
 }

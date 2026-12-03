@@ -757,16 +757,14 @@ func (b *Backend) SetVideoTransform(t player.VideoTransform) {
 	req := b.lastReq
 	req.VideoTransform = t
 	b.lastReq = req
-	b.forceRender = true
 	b.mu.Unlock()
 
-	b.setProp("video-rotate", videoRotateValue(t))
 	b.setProp("video-zoom", videoZoomValue(t))
 	b.setProp("vf", videoFilterChain(req))
-	signalMPV(b.renderWake)
+	b.wakeRender()
 }
 
-// SetVideoColor applies the equalizer live through mpv's own properties.
+// SetVideoColor applies the equalizer to the software renderer's input.
 func (b *Backend) SetVideoColor(c player.VideoColor) {
 	c = player.ClampVideoColor(c)
 	b.openMu.Lock()
@@ -775,12 +773,16 @@ func (b *Backend) SetVideoColor(c player.VideoColor) {
 	req := b.lastReq
 	req.VideoColor = c
 	b.lastReq = req
-	b.forceRender = true
 	b.mu.Unlock()
 
-	b.setProp("brightness", strconv.Itoa(c.Brightness))
-	b.setProp("contrast", strconv.Itoa(c.Contrast))
-	b.setProp("saturation", strconv.Itoa(c.Saturation))
+	b.setProp("vf", videoFilterChain(req))
+	b.wakeRender()
+}
+
+func (b *Backend) wakeRender() {
+	b.mu.Lock()
+	b.forceRender = true
+	b.mu.Unlock()
 	signalMPV(b.renderWake)
 }
 
@@ -811,12 +813,6 @@ func (b *Backend) SetABLoop(aSec, bSec float64) {
 	b.mu.Unlock()
 	b.setProp("ab-loop-a", abLoopPropertyValue(aSec))
 	b.setProp("ab-loop-b", abLoopPropertyValue(bSec))
-}
-
-// validABLoop reports whether a pair really arms a loop.
-func validABLoop(aSec, bSec float64) bool {
-	return aSec >= 0 && bSec > aSec && !math.IsNaN(aSec) && !math.IsNaN(bSec) &&
-		!math.IsInf(aSec, 0) && !math.IsInf(bSec, 0)
 }
 
 func (b *Backend) Snapshot() player.BackendSnapshot {
@@ -1477,14 +1473,12 @@ func (b *Backend) pollStats() {
 }
 
 func (b *Backend) readStaticMetadata(hardwareDecode bool) player.BackendSnapshot {
-	// The display size (dw/dh) already includes the pixel aspect ratio, so an
-	// anamorphic 720x576 PAR 64:45 SD stream reports 1024x576; a quarter-turn
-	// rotation is applied as an axis swap so the rendered bitmap is upright.
+	// Filtered display dimensions include pixel aspect ratio and any pixel rotation.
 	videoW, videoH := frameDisplaySize(
-		b.getInt("video-params/dw"), b.getInt("video-params/dh"),
-		b.getInt("video-params/w"), b.getInt("video-params/h"),
+		b.getInt("video-out-params/dw", "video-params/dw"), b.getInt("video-out-params/dh", "video-params/dh"),
+		b.getInt("video-out-params/w", "video-params/w"), b.getInt("video-out-params/h", "video-params/h"),
 		b.getInt("width"), b.getInt("height"),
-		b.getInt("video-params/rotate"),
+		0,
 	)
 	snap := player.BackendSnapshot{
 		ActiveEngine:    player.EngineMPV,

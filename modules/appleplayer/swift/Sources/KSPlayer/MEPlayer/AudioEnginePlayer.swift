@@ -738,7 +738,8 @@ final class AudioEngineRenderState {
 /// softClipBoostSample keeps the 200% software boost from clipping: samples
 /// below 0.95 pass through, louder peaks bend toward 1.0 with tanh.
 @inline(__always)
-private func softClipBoostSample(_ value: Float) -> Float {
+func softClipBoostSample(_ value: Float) -> Float {
+    guard !value.isNaN else { return 0 }
     let magnitude = abs(value)
     guard magnitude > 0.95 else { return value }
     let clipped = 0.95 + 0.05 * tanh((magnitude - 0.95) / 0.05)

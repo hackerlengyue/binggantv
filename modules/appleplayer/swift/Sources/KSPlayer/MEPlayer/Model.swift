@@ -458,29 +458,48 @@ public final class AudioFrame: PlaybackFrame {
         return pcmBuffer
     }
 
-    /// applySoftwareGain scales this frame's Float32 PCM in place. The frame is
-    /// owned by the audio output that requested it, so mutating it before
-    /// `toCMSampleBuffer` is safe. Other sample formats are left untouched
-    /// rather than misread.
+    /// Scale the PCM planes before handing them to CoreMedia.
     func applySoftwareGain(_ gain: Float) {
-        guard gain > 1.0001, commonFormat == .pcmFormatFloat32, let byteCount = sampleByteCount else { return }
-        let floatCount = byteCount / MemoryLayout<Float>.size
-        guard floatCount > 0 else { return }
+        guard gain.isFinite, gain > 1.0001, let byteCount = sampleByteCount else { return }
         for plane in data {
             guard let plane else { continue }
-            let samples = UnsafeMutableRawPointer(plane).assumingMemoryBound(to: Float.self)
-            for index in 0..<floatCount {
-                samples[index] = AudioFrame.softClip(samples[index] * gain)
+            switch commonFormat {
+            case .pcmFormatInt16:
+                let count = byteCount / MemoryLayout<Int16>.size
+                plane.withMemoryRebound(to: Int16.self, capacity: count) { samples in
+                    let peak = Double(Int16.max)
+                    for index in 0..<count {
+                        let sample = Float(Double(samples[index]) / peak)
+                        samples[index] = Int16((Double(softClipBoostSample(sample * gain)) * peak).rounded())
+                    }
+                }
+            case .pcmFormatInt32:
+                let count = byteCount / MemoryLayout<Int32>.size
+                plane.withMemoryRebound(to: Int32.self, capacity: count) { samples in
+                    let peak = Double(Int32.max)
+                    for index in 0..<count {
+                        let sample = Float(Double(samples[index]) / peak)
+                        samples[index] = Int32((Double(softClipBoostSample(sample * gain)) * peak).rounded())
+                    }
+                }
+            case .pcmFormatFloat32:
+                let count = byteCount / MemoryLayout<Float>.size
+                plane.withMemoryRebound(to: Float.self, capacity: count) { samples in
+                    for index in 0..<count {
+                        samples[index] = softClipBoostSample(samples[index] * gain)
+                    }
+                }
+            case .pcmFormatFloat64:
+                let count = byteCount / MemoryLayout<Double>.size
+                plane.withMemoryRebound(to: Double.self, capacity: count) { samples in
+                    for index in 0..<count {
+                        samples[index] = Double(softClipBoostSample(Float(samples[index]) * gain))
+                    }
+                }
+            default:
+                break
             }
         }
-    }
-
-    @inline(__always)
-    private static func softClip(_ value: Float) -> Float {
-        let magnitude = abs(value)
-        guard magnitude > 0.95 else { return value }
-        let clipped = 0.95 + 0.05 * tanh((magnitude - 0.95) / 0.05)
-        return value < 0 ? -clipped : clipped
     }
 
     public func toCMSampleBuffer() -> CMSampleBuffer? {        guard let dataByteSize = sampleByteCount else { return nil }

@@ -12,11 +12,13 @@ let package = Package(
         .target(
             name: "DisplayCriteria"
         ),
+        .target(name: "AudioGainAtomic"),
         .target(
             name: "KSPlayer",
             dependencies: [
                 .product(name: "FFmpegKit", package: "FFmpegKit"),
                 "DisplayCriteria",
+                "AudioGainAtomic",
             ],
             exclude: [
                 "LICENSE",

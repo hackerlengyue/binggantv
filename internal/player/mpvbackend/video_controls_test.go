@@ -68,20 +68,11 @@ func TestMediaOptionsVideoTransformAndColor(t *testing.T) {
 		ABLoopB:    34.5,
 	}
 	opts := mediaOptions(req)
-	if got := mustOption(t, opts, "video-rotate"); got != "90" {
-		t.Fatalf("video-rotate = %q, want 90", got)
+	if got := mustOption(t, opts, "video-rotate"); got != "no" {
+		t.Fatalf("video-rotate = %q, want no (rotation is in vf)", got)
 	}
 	if got := mustOption(t, opts, "video-zoom"); got != "1.0000" {
 		t.Fatalf("video-zoom = %q, want log2(2) = 1.0000", got)
-	}
-	if got := mustOption(t, opts, "brightness"); got != "25" {
-		t.Fatalf("brightness = %q", got)
-	}
-	if got := mustOption(t, opts, "contrast"); got != "-40" {
-		t.Fatalf("contrast = %q", got)
-	}
-	if got := mustOption(t, opts, "saturation"); got != "60" {
-		t.Fatalf("saturation = %q", got)
 	}
 	if got := mustOption(t, opts, "loop-file"); got != "inf" {
 		t.Fatalf("loop-file = %q, want inf", got)
@@ -92,19 +83,16 @@ func TestMediaOptionsVideoTransformAndColor(t *testing.T) {
 	if got := mustOption(t, opts, "ab-loop-b"); got != "34.500" {
 		t.Fatalf("ab-loop-b = %q", got)
 	}
-	if got := mustOption(t, opts, "vf"); got != "hflip" {
-		t.Fatalf("vf = %q, want hflip", got)
+	if got := mustOption(t, opts, "vf"); got != "hflip,transpose=dir=clock,eq=brightness=0.125:contrast=0.600:saturation=1.600" {
+		t.Fatalf("vf = %q, want flip, rotation, then color", got)
 	}
 }
 
 func TestMediaOptionsResetNeutralControls(t *testing.T) {
 	opts := mediaOptions(player.BackendOpenRequest{URL: "http://example.test/live.ts"})
 	for name, want := range map[string]string{
-		"video-rotate": "0",
+		"video-rotate": "no",
 		"video-zoom":   "0.0000",
-		"brightness":   "0",
-		"contrast":     "0",
-		"saturation":   "0",
 		"loop-file":    "no",
 		"ab-loop-a":    "no",
 		"ab-loop-b":    "no",
@@ -149,8 +137,13 @@ func TestVideoZoomAndRotationValues(t *testing.T) {
 			t.Fatalf("videoZoomValue(%v) = %q, want %q", tc.zoom, got, tc.want)
 		}
 	}
-	if got := videoRotateValue(player.VideoTransform{RotateDeg: -90}); got != "270" {
-		t.Fatalf("videoRotateValue(-90) = %q, want 270", got)
+	for rotation, want := range map[int]string{
+		0: "", 90: "transpose=dir=clock", 180: "hflip,vflip", -90: "transpose=dir=cclock",
+	} {
+		req := player.BackendOpenRequest{VideoTransform: player.VideoTransform{RotateDeg: rotation}}
+		if got := videoFilterChain(req); got != want {
+			t.Errorf("rotation %d uses vf %q, want %q", rotation, got, want)
+		}
 	}
 	if got := loopFileValue(false); got != "no" {
 		t.Fatalf("loopFileValue(false) = %q", got)

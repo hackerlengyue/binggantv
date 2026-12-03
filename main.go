@@ -537,7 +537,7 @@ func (s uiSettings) toDTO(sideW float32, collapsed bool) persistedSettingsDTO {
 	subMainBold := s.subMainBold
 	subOrigBgOpacity := sanitizeFloat64(s.subOrigBgOpacity, def.subOrigBgOpacity, 0, 1)
 	subOrigOutlineWidth := sanitizeFloat64(s.subOrigOutlineWidth, def.subOrigOutlineWidth, 0, 5)
-	playbackVolume := sanitizeFloat64(s.playbackVolume, def.playbackVolume, 0, playerVolumeBoostMax)
+	playbackVolume := clampPlaybackVolume(s.playbackVolume, s.allowVolumeBoost)
 	showBlankConfigTip := s.showBlankConfigTip
 	return persistedSettingsDTO{
 		Appearance:                s.appearance,

@@ -53,6 +53,28 @@ private func clampedPercent(_ value: Int) -> Int {
     max(-100, min(100, value))
 }
 
+func videoColorFilterValues(brightness: Int, contrast: Int, saturation: Int, enhanced: Bool)
+    -> (brightness: Float, contrast: Float, saturation: Float)
+{
+    let contrastBase: Float = enhanced ? 1.06 : 1.0
+    let saturationBase: Float = enhanced ? 1.05 : 1.0
+    return (
+        Float(brightness) / 200,
+        contrastBase * max(0.25, min(2, 1 + Float(contrast) / 100 * 0.75)),
+        saturationBase * max(0, min(2, 1 + Float(saturation) / 100))
+    )
+}
+
+func centeredVideoTransform(bounds: CGRect, anchor: CGPoint, degrees: Int, scaleX: CGFloat, scaleY: CGFloat) -> CATransform3D {
+    // Core Animation applies the transform relative to the layer's anchor.
+    let x = bounds.width * (0.5 - anchor.x)
+    let y = bounds.height * (0.5 - anchor.y)
+    var transform = CATransform3DMakeTranslation(x, y, 0)
+    transform = CATransform3DRotate(transform, -CGFloat(degrees) * .pi / 180, 0, 0, 1)
+    transform = CATransform3DScale(transform, scaleX, scaleY, 1)
+    return CATransform3DTranslate(transform, -x, -y, 0)
+}
+
 /// normalizedRotation snaps a quarter turn into {0, 90, 180, 270}.
 private func normalizedRotation(_ degrees: Int) -> Int {
     let normalized = ((degrees % 360) + 360) % 360
@@ -399,6 +421,7 @@ final class ApplePlayerView: NSView, Player {
         desiredPlaying = false
         layer.pause()
         stateString = "paused"
+        updateABLoopTimer()
         emitSnapshot()
         if layer === playerLayer, stateString == "paused" {
             stopPolling()
@@ -1072,7 +1095,13 @@ final class ApplePlayerView: NSView, Player {
             me.setSoftwareGain(gain)
         } else if let av = player as? KSAVPlayer {
             player.playbackVolume = hardware
-            av.softwareGain = volumeBoostSupported ? gain : 1.0
+            av.softwareGain = isHLSStream ? 1.0 : gain
+            if av.onSoftwareGainReady == nil {
+                av.onSoftwareGainReady = { [weak self, weak av] in
+                    guard let self, let av, (self.playerLayer?.player as? KSAVPlayer) === av else { return }
+                    self.emitSnapshot()
+                }
+            }
         } else {
             player.playbackVolume = hardware
         }
@@ -1203,17 +1232,12 @@ final class ApplePlayerView: NSView, Player {
     private func applyVideoLayerTransform() {
         videoHostView.wantsLayer = true
         guard let layer = videoHostView.layer else { return }
-        var transform = CATransform3DIdentity
-        if videoRotateDeg != 0 {
-            transform = CATransform3DRotate(
-                transform,
-                -CGFloat(videoRotateDeg) * .pi / 180,
-                0, 0, 1
-            )
-        }
         let sx = CGFloat(videoZoom * (videoFlipH ? -1 : 1))
         let sy = CGFloat(videoZoom * (videoFlipV ? -1 : 1))
-        transform = CATransform3DScale(transform, sx, sy, 1)
+        let transform = centeredVideoTransform(
+            bounds: videoHostView.bounds, anchor: layer.anchorPoint,
+            degrees: videoRotateDeg, scaleX: sx, scaleY: sy
+        )
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer.transform = transform
@@ -1242,14 +1266,13 @@ final class ApplePlayerView: NSView, Player {
             filters.append(sharpen)
         }
         if let color = CIFilter(name: "CIColorControls") {
-            let brightness = Float(videoBrightness) / 100.0 * 0.5
-            let contrastBase = qualityEnhance ? 1.06 : 1.0
-            let contrast = contrastBase * max(0.25, min(2.0, 1.0 + Float(videoContrast) / 100.0 * 0.75))
-            let saturationBase = qualityEnhance ? 1.05 : 1.0
-            let saturation = saturationBase * max(0.0, min(2.0, 1.0 + Float(videoSaturation) / 100.0))
-            color.setValue(brightness, forKey: kCIInputBrightnessKey)
-            color.setValue(contrast, forKey: kCIInputContrastKey)
-            color.setValue(saturation, forKey: kCIInputSaturationKey)
+            let values = videoColorFilterValues(
+                brightness: videoBrightness, contrast: videoContrast,
+                saturation: videoSaturation, enhanced: qualityEnhance
+            )
+            color.setValue(values.brightness, forKey: kCIInputBrightnessKey)
+            color.setValue(values.contrast, forKey: kCIInputContrastKey)
+            color.setValue(values.saturation, forKey: kCIInputSaturationKey)
             filters.append(color)
         }
         videoHostView.contentFilters = filters

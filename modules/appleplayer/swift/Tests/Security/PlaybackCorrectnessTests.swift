@@ -2264,3 +2264,54 @@ struct Wave7PlaybackRegressionTests {
         #expect(renderer.renderer.status == .rendering)
     }
 }
+
+
+struct VolumeBoostPCMTests {
+    @Test func tapScalesOnlyTheFramesReturnedByCoreAudio() throws {
+        let gain = try #require(VolumeBoostGain())
+        gain.value = 1.5
+        let state = VolumeBoostState(gain: gain)
+        let format = try #require(AVAudioFormat(commonFormat: .pcmFormatFloat32,
+                                               sampleRate: 48_000, channels: 2, interleaved: true))
+        state.setFormat(format.streamDescription.pointee)
+        var samples: [Float] = [0.25, -0.25, 0.4, -0.4]
+        samples.withUnsafeMutableBytes { bytes in
+            var list = AudioBufferList(mNumberBuffers: 1, mBuffers:
+                AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(bytes.count), mData: bytes.baseAddress))
+            state.apply(to: &list, frames: 0)
+            state.apply(to: &list, frames: 1)
+        }
+        #expect(samples == [0.375, -0.375, 0.4, -0.4])
+        gain.value = .nan
+        #expect(gain.value == 1)
+        #expect(softClipBoostSample(.nan) == 0)
+    }
+
+    @Test func boostsIntegerRendererPCM() throws {
+        let int16 = try #require(AVAudioFormat(commonFormat: .pcmFormatInt16,
+                                              sampleRate: 48_000, channels: 2, interleaved: true))
+        let frame16 = AudioFrame(dataSize: 4, audioFormat: int16)
+        frame16.numberOfSamples = 1
+        let plane16 = try #require(frame16.data.first ?? nil)
+        plane16.withMemoryRebound(to: Int16.self, capacity: 2) { samples in
+            samples[0] = 4_000
+            samples[1] = -4_000
+        }
+        frame16.applySoftwareGain(2)
+        plane16.withMemoryRebound(to: Int16.self, capacity: 2) { samples in
+            #expect(samples[0] == 8_000)
+            #expect(samples[1] == -8_000)
+        }
+
+        let int32 = try #require(AVAudioFormat(commonFormat: .pcmFormatInt32,
+                                              sampleRate: 48_000, channels: 1, interleaved: false))
+        let frame32 = AudioFrame(dataSize: 4, audioFormat: int32)
+        frame32.numberOfSamples = 1
+        let plane32 = try #require(frame32.data.first ?? nil)
+        plane32.withMemoryRebound(to: Int32.self, capacity: 1) { $0[0] = .min }
+        frame32.applySoftwareGain(2)
+        plane32.withMemoryRebound(to: Int32.self, capacity: 1) { samples in
+            #expect(samples[0] <= -2_000_000_000)
+        }
+    }
+}

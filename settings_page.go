@@ -2422,9 +2422,9 @@ func (a *app) settingsWindowView(c *ui.Context) {
 		if a.settings.allowVolumeBoost != prevSettings.allowVolumeBoost {
 			// Turning the boost off pulls a boosted volume back to 100% on the
 			// live engine and in the persisted preference.
-			if !a.settings.allowVolumeBoost && a.player.volume > 1 {
-				a.player.volume = 1
-				a.settings.playbackVolume = min(a.settings.playbackVolume, 1)
+			if !a.settings.allowVolumeBoost {
+				a.player.volume = clampPlaybackVolume(a.player.volume, false)
+				a.settings.playbackVolume = clampPlaybackVolume(a.settings.playbackVolume, false)
 			}
 			a.reportDLNAReceivedAudio(true, false)
 			a.applyPlayerAudio(true, false)
@@ -3520,6 +3520,13 @@ func (a *app) applyRestoredBackupState(mode store.BackupRestoreMode, summary sto
 	}
 	a.playerExtra().volumePersistDirty = false
 	a.player.applyPreferences(a.settings)
+	if a.settings.loopMode != prevSettings.loopMode {
+		a.applyPlayerLoopMode()
+	}
+	if a.player.volume != prevPlayerVol || a.settings.allowVolumeBoost != prevSettings.allowVolumeBoost {
+		a.applyPlayerEngineAudio(true, false)
+		a.reportDLNAReceivedAudio(true, false)
+	}
 	if a.player.sessionActive && a.settings.subtitleSelection != "关闭" {
 		// Keep the player's selected source. Auto-realtime controls startup, so a
 		// manually started session also survives a merge with unchanged preferences.

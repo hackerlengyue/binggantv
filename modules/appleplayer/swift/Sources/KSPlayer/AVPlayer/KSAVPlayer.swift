@@ -185,11 +185,13 @@ public class KSAVPlayer {
     private nonisolated let seekState = OSAllocatedUnfairLock(initialState: SeekState())
     /// Software gain for the 100%-200% volume boost on progressive/local
     /// media. HLS has no tap (AVFoundation bypasses it), so the gain is 1.
-    private var volumeBoostTap: VolumeBoostTap?
-    public var supportsSoftwareGain: Bool { volumeBoostTap != nil }
+    private let volumeBoostGain = VolumeBoostGain()
+    private var volumeBoostLoad: Task<Void, Never>?
+    public private(set) var supportsSoftwareGain = false
+    public var onSoftwareGainReady: (() -> Void)?
     public var softwareGain: Float {
-        get { volumeBoostTap?.gain ?? 1 }
-        set { volumeBoostTap?.gain = max(1, min(2, newValue)) }
+        get { volumeBoostGain?.value ?? 1 }
+        set { volumeBoostGain?.value = newValue }
     }
     /// Orders off-main `replace` calls against the `prepareToPlay` that
     /// depends on them. See `ReplacementSequencer`.
@@ -361,6 +363,7 @@ public class KSAVPlayer {
     deinit {
         // deinit is nonisolated: invalidate directly instead of calling the
         // main-actor helper. NSKeyValueObservation.invalidate is thread-safe.
+        volumeBoostLoad?.cancel()
         itemObservation?.invalidate()
         timeControlObservation?.invalidate()
         statusObservation?.invalidate()
@@ -593,6 +596,8 @@ extension KSAVPlayer {
             return
         }
 
+        // The looper restores this value when the current replica finishes.
+        player.actionAtItemEnd = .pause
         if options.isLoopPlay {
             playerLooper = AVPlayerLooper(player: player, templateItem: playerItem)
             loopCountObservation = playerLooper?.observe(\.loopCount) { [weak self] playerLooper, _ in
@@ -614,7 +619,6 @@ extension KSAVPlayer {
             if hadLooper {
                 player.removeAllItems()
             }
-            player.actionAtItemEnd = .pause
             player.replaceCurrentItem(with: playerItem)
         }
     }
@@ -641,6 +645,7 @@ extension KSAVPlayer {
         mediaPlayerTracks.removeAll()
         alternateAudioTracks.removeAll()
         alternateSubtitleTracks.removeAll()
+        loadVolumeBoostTracks(for: playerItem)
         guard let playerItem else { return }
         NotificationCenter.default.addObserver(self, selector: #selector(moviePlayDidEnd), name: .AVPlayerItemDidPlayToEndTime, object: playerItem)
         NotificationCenter.default.addObserver(self, selector: #selector(playerItemFailedToPlayToEndTime), name: .AVPlayerItemFailedToPlayToEndTime, object: playerItem)
@@ -796,7 +801,6 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
             // sufficient media data before advancing it in forced sync mode.
             self.player.automaticallyWaitsToMinimizeStalling = self.options.forceAVSync
             self.options.openTime = CACurrentMediaTime()
-            self.installVolumeBoostTap(on: playerItem)
             self.replaceCurrentItem(playerItem: playerItem)
             self.player.volume = self.playbackVolume
         }
@@ -814,26 +818,38 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
         loopStatusObservation = nil
         playerLooper?.disableLooping()
         playerLooper = nil
+        player.actionAtItemEnd = .pause
     }
 
-    /// installVolumeBoostTap attaches one MTAudioProcessingTap per audio track
-    /// to a progressive/local item. Apple HLS ignores the tap, so those streams
-    /// report no software gain and the UI clamps at 100%.
-    private func installVolumeBoostTap(on item: AVPlayerItem) {
-        volumeBoostTap = nil
+    private func loadVolumeBoostTracks(for item: AVPlayerItem?) {
+        volumeBoostLoad?.cancel()
+        volumeBoostLoad = nil
+        supportsSoftwareGain = false
         let ext = urlAsset.url.pathExtension.lowercased()
-        guard ext != "m3u8", ext != "m3u" else { return }
-        let tracks = urlAsset.tracks(withMediaType: .audio)
-        guard !tracks.isEmpty, let tap = VolumeBoostTap(gain: 1) else { return }
-        let parameters = tracks.map { track -> AVMutableAudioMixInputParameters in
-            let parameter = AVMutableAudioMixInputParameters(track: track)
-            parameter.audioTapProcessor = tap.audioTap
-            return parameter
+        guard let item, let gain = volumeBoostGain, ext != "m3u8", ext != "m3u",
+              options.formatName != "hls" else { return }
+        volumeBoostLoad = Task { [weak self] in
+            if let asset = item.asset as? AVURLAsset,
+               let variants = try? await asset.load(.variants), !variants.isEmpty {
+                return
+            }
+            let tracks = try? await item.asset.loadTracks(withMediaType: .audio)
+            guard !Task.isCancelled, let self, self.player.currentItem === item else { return }
+            self.volumeBoostLoad = nil
+            guard let tracks, !tracks.isEmpty else { return }
+            var parameters: [AVMutableAudioMixInputParameters] = []
+            for track in tracks {
+                guard let tap = VolumeBoostTap(gain: gain) else { return }
+                let parameter = AVMutableAudioMixInputParameters(track: track)
+                parameter.audioTapProcessor = tap.audioTap
+                parameters.append(parameter)
+            }
+            let mix = AVMutableAudioMix()
+            mix.inputParameters = parameters
+            item.audioMix = mix
+            self.supportsSoftwareGain = true
+            self.onSoftwareGainReady?()
         }
-        let mix = AVMutableAudioMix()
-        mix.inputParameters = parameters
-        item.audioMix = mix
-        volumeBoostTap = tap
     }
 
     public func play() {
@@ -884,7 +900,7 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
         loadState = .idle
         mediaPlayerTracks.removeAll()
         alternateAudioTracks.removeAll()
-        volumeBoostTap = nil
+        loadVolumeBoostTracks(for: nil)
         urlAsset.cancelLoading()
         // Detach synchronously: the currentItem KVO hop that would otherwise
         // remove these runs later on the main queue.

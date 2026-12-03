@@ -7,6 +7,8 @@ import (
 
 	"binggantv/internal/model"
 	"binggantv/internal/player"
+	"binggantv/internal/store"
+	"github.com/egoist/mygo/ui"
 )
 
 func zapTestChannel(chno, name string) model.Channel {
@@ -44,16 +46,19 @@ func TestPlayerChannelZapBufferLifecycle(t *testing.T) {
 	if ratio := z.CountdownRatio(base.Add(playerChannelZapCommitDelay / 2)); math.Abs(ratio-0.5) > 0.01 {
 		t.Fatalf("CountdownRatio halfway = %v, want ~0.5", ratio)
 	}
-	if !z.Backspace() || z.digits != "02" {
+	if !z.Backspace(base.Add(playerChannelZapCommitDelay-time.Millisecond)) || z.digits != "02" {
 		t.Fatalf("Backspace left %q, want 02", z.digits)
 	}
-	if !z.Backspace() || z.digits != "0" {
+	if z.Due(base.Add(playerChannelZapCommitDelay)) {
+		t.Fatal("editing the last digit did not extend the deadline")
+	}
+	if !z.Backspace(base.Add(playerChannelZapCommitDelay-time.Millisecond)) || z.digits != "0" {
 		t.Fatalf("Backspace left %q, want 0", z.digits)
 	}
-	if z.Backspace() || z.Active() {
+	if z.Backspace(base.Add(playerChannelZapCommitDelay-time.Millisecond)) || z.Active() {
 		t.Fatal("Backspace did not empty the buffer")
 	}
-	if z.Backspace() {
+	if z.Backspace(base.Add(playerChannelZapCommitDelay - time.Millisecond)) {
 		t.Fatal("Backspace on an empty buffer reported content")
 	}
 
@@ -310,7 +315,7 @@ func TestKeyboardVolumeStepSoftStop(t *testing.T) {
 	}
 }
 
-func TestPersistedPlaybackVolumeRespectsBoostPreference(t *testing.T) {
+func TestPlayerPersistedPlaybackVolumeRespectsBoostPreference(t *testing.T) {
 	high := 1.75
 	withoutBoost := persistedSettingsDTO{PlaybackVolume: &high}
 	if got := withoutBoost.toSettings().playbackVolume; got != 1 {
@@ -320,14 +325,16 @@ func TestPersistedPlaybackVolumeRespectsBoostPreference(t *testing.T) {
 	if got := withBoost.toSettings().playbackVolume; got != high {
 		t.Fatalf("restored volume with boost = %v, want %v", got, high)
 	}
-	// Export keeps the real value so a device that opted in can restore it;
-	// the loading device clamps when it did not.
 	s := defaultUISettings()
 	s.playbackVolume = high
 	s.allowVolumeBoost = true
 	dto := s.toDTO(220, false)
 	if dto.PlaybackVolume == nil || *dto.PlaybackVolume != high {
 		t.Fatalf("exported volume = %v, want %v", dto.PlaybackVolume, high)
+	}
+	s.allowVolumeBoost = false
+	if saved := s.toDTO(220, false).PlaybackVolume; saved == nil || *saved != 1 {
+		t.Fatalf("serialized unboosted volume = %v, want 1", saved)
 	}
 	if dto.MouseWheelMode != "volume" || dto.LoopMode != "off" {
 		t.Fatalf("exported player-mode defaults = %q/%q", dto.MouseWheelMode, dto.LoopMode)
@@ -362,5 +369,189 @@ func TestSessionVideoControlsReset(t *testing.T) {
 	a.applyPlayerVideoColor(player.VideoColor{Contrast: 500})
 	if a.player.videoColor.Contrast != 100 {
 		t.Fatalf("applied color = %+v, want contrast clamped", a.player.videoColor)
+	}
+}
+
+func TestABLoopDraftArmsOnlyAfterBAndStaysOffCatchup(t *testing.T) {
+	surf := &fakeNativePlayerSurface{}
+	a := &app{}
+	a.player.nativeActive, a.player.nativeSurf = true, surf
+	a.player.nativeSnap = player.BackendSnapshot{State: "playing", DurationSec: 90, PositionSec: 12}
+	ex := a.playerExtra()
+	if ex.abLoopA != -1 || ex.abLoopB != -1 || a.setPlayerABLoopB() {
+		t.Fatal("a clean session already has an A point")
+	}
+	a.setPlayerABLoopA()
+	if ex.abLoopA != 12 || ex.abLoopB != -1 || surf.abLoopA != -1 || surf.abLoopB != -1 {
+		t.Fatalf("draft state (%v, %v), native (%v, %v)", ex.abLoopA, ex.abLoopB, surf.abLoopA, surf.abLoopB)
+	}
+	a.player.nativeSnap.PositionSec = 39
+	if !a.setPlayerABLoopB() || surf.abLoopA != 12 || surf.abLoopB != 39 || surf.seekPos != 12 {
+		t.Fatalf("armed state (%v, %v), seek %v", surf.abLoopA, surf.abLoopB, surf.seekPos)
+	}
+	if start, end := a.playerABLoopForOpen(false); start != -1 || end != -1 {
+		t.Fatalf("live native open inherited range (%v, %v)", start, end)
+	}
+	a.player.lookback = &player.LookBackSession{}
+	if start, end := a.playerABLoopForOpen(true); start != -1 || end != -1 || a.playerABLoopAvailable() {
+		t.Fatalf("catch-up exposes range (%v, %v)", start, end)
+	}
+	a.player.lookback = nil
+	a.seekPlayerTo(65*time.Second, 90*time.Second)
+	if surf.abLoopA != -1 || surf.abLoopB != -1 {
+		t.Fatal("out-of-range seek did not clear the native range")
+	}
+}
+
+func TestMouseWheelPreservesCooldownAcrossChannelSwitch(t *testing.T) {
+	a := newTierTwoZapTestApp()
+	now := time.Now()
+	a.applyPlayerWheelChannel(now, 40)
+	if a.player.playlistIdx != 1 {
+		t.Fatalf("first wheel step selected %d", a.player.playlistIdx)
+	}
+	a.applyPlayerWheelChannel(now.Add(30*time.Millisecond), 40)
+	if a.player.playlistIdx != 1 {
+		t.Fatal("cooldown was lost during the first switch")
+	}
+	a.applyPlayerWheelChannel(now.Add(230*time.Millisecond), 40)
+	if a.player.playlistIdx != 2 {
+		t.Fatal("wheel did not switch after cooldown")
+	}
+}
+
+func newTierTwoZapTestApp() *app {
+	a := &app{settings: defaultUISettings(), disableVideoOpen: true}
+	for _, name := range []string{"First", "Second", "Third"} {
+		a.player.playlist = append(a.player.playlist, model.Channel{model.KeyName: name, model.KeyURL: "https://example.test/" + name + ".ts"})
+	}
+	a.player.channel = a.player.playlist[0]
+	a.player.sessionActive = true
+	return a
+}
+
+func TestChannelZapTimeoutRespectsGuardsAndReportsSwitch(t *testing.T) {
+	base := time.Now()
+	for _, allowed := range []bool{false, true} {
+		a := newTierTwoZapTestApp()
+		ex := a.playerExtra()
+		ex.channelZap.AppendDigit('2', base)
+		var switched bool
+		tester := ui.NewTester(func(c *ui.Context) {
+			switched = a.stepPlayerSessionControls(c, ex, base.Add(playerChannelZapCommitDelay), allowed) || switched
+		}, 100, 100)
+		tester.Frame()
+		if switched != allowed || ex.channelZap.Active() || ((a.player.playlistIdx == 1) != allowed) {
+			t.Fatalf("allowed %v: switched %v, pending %v, channel %d", allowed, switched, ex.channelZap.Active(), a.player.playlistIdx)
+		}
+	}
+}
+
+func TestPlayerWheelDetentAcrossFastAndFragmentedGestures(t *testing.T) {
+	var wheel playerWheelVolumeAccumulator
+	now := time.Now()
+	if vol, _, _ := wheel.ApplyBoosted(now, 0.90, false, -120, 2); vol != 1 {
+		t.Fatalf("fast flick crossed unity to %v", vol)
+	}
+	wheel.Reset()
+	if vol, _, changed := wheel.ApplyBoosted(now, 1, false, -4, 2); vol != 1 || changed {
+		t.Fatalf("sub-step scroll changed volume to %v", vol)
+	}
+	if vol, _, _ := wheel.ApplyBoosted(now.Add(10*time.Millisecond), 1, false, -4, 2); vol != 1.01 {
+		t.Fatalf("fragmented fresh gesture reached %v, want 1.01", vol)
+	}
+}
+
+func TestLoopSingleHandlesOneTerminalEOFAndEnablesWhenDurationArrives(t *testing.T) {
+	a := newTierTwoZapTestApp()
+	a.settings.loopMode = "single"
+	a.player.playing = true
+	a.player.loadReqID = 4
+	surf := &fakeNativePlayerSurface{kind: backendKindLibmpv}
+	a.player.nativeSurf, a.player.nativeActive = surf, true
+	a.applyPlayerLoopMode()
+	if surf.loopFile {
+		t.Fatal("stream with unknown duration was armed")
+	}
+	a.player.nativeSnap = player.BackendSnapshot{State: "playing", DurationSec: 60}
+	a.applyPlayerLoopMode()
+	if !surf.loopFile {
+		t.Fatal("finite stream did not become eligible for native loop")
+	}
+
+	ex := a.playerExtra()
+	a.player.nativeSnap.State = "ended"
+	now := time.Now()
+	tester := ui.NewTester(func(c *ui.Context) {
+		a.stepPlayerSessionControls(c, ex, now, false)
+	}, 100, 100)
+	tester.Frame()
+	if !surf.playing || ex.libmpvReplayPendingReqID != a.player.loadReqID {
+		t.Fatal("terminal mpv EOF did not arm the reload fallback")
+	}
+	surf.playing = false
+	now = now.Add(3 * time.Second)
+	tester.Frame()
+	if surf.playing {
+		t.Fatal("the same terminal EOF replayed a second time")
+	}
+}
+
+func TestVolumeBoostCapsDLNAAndShowsEffectiveVolume(t *testing.T) {
+	a := &app{}
+	surf := &fakeNativePlayerSurface{}
+	a.settings.allowVolumeBoost = true
+	a.player.volume = 1.6
+	a.player.nativeSurf, a.player.nativeActive = surf, true
+	a.player.nativeSnap.VolumeBoostSupported = true
+	a.player.isDLNAReceived = true
+	a.applyPlayerEngineAudio(true, false)
+	if surf.volume != 1 || a.playerVolumeCeiling() != 1 {
+		t.Fatalf("DLNA engine volume = %v, control ceiling = %v", surf.volume, a.playerVolumeCeiling())
+	}
+	a.player.isDLNAReceived = false
+	a.player.nativeSnap.VolumeBoostSupported = false
+	if got := clampPlaybackVolume(a.player.volume, a.playerVolumeCeiling() > 1); got != 1 {
+		t.Fatalf("unboostable path displays %v", got)
+	}
+}
+
+func TestBackupMergeAppliesTierTwoSettingsToCurrentEngine(t *testing.T) {
+	a := newTestAppWithStore(t)
+	surf := &fakeNativePlayerSurface{volume: 1.5, loopFile: true}
+	a.settings.allowVolumeBoost, a.settings.loopMode = true, "single"
+	a.player.nativeSurf, a.player.nativeActive = surf, true
+	a.player.sessionActive, a.player.volume, a.player.loadReqID = true, 1.5, 8
+	a.player.nativeSnap = player.BackendSnapshot{State: "playing", DurationSec: 90, VolumeBoostSupported: true}
+	a.player.channel = zapTestChannel("1", "Test")
+	a.playerExtra().nativeLoopReqID, a.playerExtra().nativeLoopFile = a.player.loadReqID, true
+	if err := a.store.SetSetting(kvKeyUIState, `{"allowVolumeBoost":false,"loopMode":"off","playbackVolume":1.5}`); err != nil {
+		t.Fatal(err)
+	}
+	a.applyRestoredBackupState(store.BackupRestoreMerge, store.BackupRestoreSummary{})
+	if surf.volume != 1 || surf.loopFile || a.playerExtra().volumePersistDirty {
+		t.Fatalf("running engine after restore: volume %v, loop %v, pending write %v", surf.volume, surf.loopFile, a.playerExtra().volumePersistDirty)
+	}
+}
+
+func TestPlayerVideoControlsOnlyExplainMissingNativeEngine(t *testing.T) {
+	a := &app{}
+	tr := func(key string) string { return key }
+	if enabled, tooltip := a.playerVideoControlsMenuState(tr); enabled || tooltip == "" {
+		t.Fatalf("relay menu state = %v, %q", enabled, tooltip)
+	}
+	a.player.nativeActive, a.player.nativeSurf = true, &fakeNativePlayerSurface{}
+	if enabled, tooltip := a.playerVideoControlsMenuState(tr); !enabled || tooltip != "" {
+		t.Fatalf("native menu state = %v, %q", enabled, tooltip)
+	}
+}
+
+func TestChannelZapMissUsesFrameClock(t *testing.T) {
+	a := newTierTwoZapTestApp()
+	ex := a.playerExtra()
+	now := time.Unix(0, 0)
+	ex.channelZap.AppendDigit('9', now)
+	if a.commitPlayerChannelZap(now, true) || ex.channelZapErrorUntil != now.Add(1200*time.Millisecond) {
+		t.Fatalf("unexpected zap miss deadline %v", ex.channelZapErrorUntil)
 	}
 }

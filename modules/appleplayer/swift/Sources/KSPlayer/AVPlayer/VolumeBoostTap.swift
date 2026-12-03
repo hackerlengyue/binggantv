@@ -7,61 +7,73 @@
 //  caller installs no tap there and reports VolumeBoostSupported = false.
 //
 
+import AudioGainAtomic
 import AVFoundation
 import Foundation
-import os
 
 /// BoostState is shared with the tap's C callbacks. It is retained by the tap
 /// (in its init callback) and by VolumeBoostTap, so a callback can never see a
 /// deallocated gain store.
-private final class VolumeBoostState {
-    private struct Settings {
-        var gain: Float = 1
-        var isFloat32: Bool = false
+final class VolumeBoostGain {
+    private let storage: OpaquePointer
+
+    init?() {
+        guard let storage = audio_gain_create(Float(1).bitPattern) else { return nil }
+        self.storage = storage
     }
 
-    private let lock = OSAllocatedUnfairLock(initialState: Settings())
+    deinit { audio_gain_destroy(storage) }
 
-    init(gain: Float) {
-        lock.withLock { $0.gain = max(1, min(2, gain)) }
+    var value: Float {
+        get { Float(bitPattern: audio_gain_load(storage)) }
+        set {
+            let gain: Float = newValue.isFinite ? max(1, min(2, newValue)) : 1
+            audio_gain_store(storage, gain.bitPattern)
+        }
     }
+}
 
-    var gain: Float {
-        get { lock.withLock { $0.gain } }
-        set { lock.withLock { $0.gain = max(1, min(2, newValue)) } }
-    }
+final class VolumeBoostState {
+    private let gain: VolumeBoostGain
+    // The tap calls prepare before processing and unprepare after processing.
+    // Only this tap's callbacks read or write the format.
+    private var isFloat32 = false
+
+    init(gain: VolumeBoostGain) { self.gain = gain }
 
     func setFormat(_ format: AudioStreamBasicDescription) {
-        let isFloat32 = (format.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        isFloat32 = format.mFormatID == kAudioFormatLinearPCM
+            && (format.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+            && (format.mFormatFlags & kAudioFormatFlagIsPacked) != 0
+            && (format.mFormatFlags & kAudioFormatFlagIsBigEndian) == 0
             && format.mBitsPerChannel == 32
-        lock.withLock { $0.isFloat32 = isFloat32 }
     }
 
     /// apply scales every Float32 sample in the buffer list by the current
     /// gain. Buffers of other formats are left untouched rather than misread.
-    func apply(to bufferList: UnsafeMutablePointer<AudioBufferList>) {
-        let settings = lock.withLock { $0 }
-        guard settings.gain > 1.0001, settings.isFloat32 else { return }
+    func apply(to bufferList: UnsafeMutablePointer<AudioBufferList>, frames: Int) {
+        let gain = gain.value
+        guard frames > 0, gain > 1.0001, isFloat32 else { return }
         let buffers = UnsafeMutableAudioBufferListPointer(bufferList)
         for buffer in buffers {
             guard let data = buffer.mData else { continue }
-            let count = Int(buffer.mDataByteSize) / MemoryLayout<Float>.size
-            guard count > 0 else { continue }
+            let channels = Int(buffer.mNumberChannels)
+            guard channels > 0 else { continue }
+            let capacity = Int(buffer.mDataByteSize) / MemoryLayout<Float>.size
+            let count = min(frames, capacity / channels) * channels
             let samples = data.assumingMemoryBound(to: Float.self)
             for index in 0..<count {
-                samples[index] = VolumeBoostTap.softClip(samples[index] * settings.gain)
+                samples[index] = softClipBoostSample(samples[index] * gain)
             }
         }
     }
 }
 
-/// VolumeBoostTap owns one MTAudioProcessingTap and its gain store. Install
-/// `audioTap` on an AVMutableAudioMixInputParameters per audio track.
+/// Each track owns a tap with its own prepared format and shared atomic gain.
 final class VolumeBoostTap {
-    let audioTap: MTAudioProcessingTap?
-    private let state: VolumeBoostState
+    let audioTap: MTAudioProcessingTap
 
-    init?(gain: Float) {
+    init?(gain: VolumeBoostGain) {
         let state = VolumeBoostState(gain: gain)
         var callbacks = MTAudioProcessingTapCallbacks(
             version: kMTAudioProcessingTapCallbacksVersion_0,
@@ -73,31 +85,18 @@ final class VolumeBoostTap {
             process: volumeBoostTapProcess
         )
         var tap: MTAudioProcessingTap?
-        let status = MTAudioProcessingTapCreate(
-            kCFAllocatorDefault,
-            &callbacks,
-            kMTAudioProcessingTapCreationFlag_PostEffects,
-            &tap
-        )
+        let status = withExtendedLifetime(state) {
+            MTAudioProcessingTapCreate(
+                kCFAllocatorDefault,
+                &callbacks,
+                kMTAudioProcessingTapCreationFlag_PostEffects,
+                &tap
+            )
+        }
         guard status == noErr, let tap else { return nil }
-        self.state = state
         audioTap = tap
     }
 
-    var gain: Float {
-        get { state.gain }
-        set { state.gain = newValue }
-    }
-
-    /// softClip leaves samples below 0.95 untouched and bends louder peaks
-    /// toward 1.0, so a 200% boost adds loudness without hard digital clipping.
-    @inline(__always)
-    fileprivate static func softClip(_ value: Float) -> Float {
-        let magnitude = abs(value)
-        guard magnitude > 0.95 else { return value }
-        let clipped = 0.95 + 0.05 * tanh((magnitude - 0.95) / 0.05)
-        return value < 0 ? -clipped : clipped
-    }
 }
 
 private let volumeBoostTapInit: MTAudioProcessingTapInitCallback = { _, clientInfo, tapStorageOut in
@@ -131,6 +130,9 @@ private let volumeBoostTapProcess: MTAudioProcessingTapProcessCallback = {
         nil,
         numberFramesOut
     )
-    guard status == noErr else { return }
-    state.apply(to: bufferListInOut)
+    guard status == noErr else {
+        numberFramesOut.pointee = 0
+        return
+    }
+    state.apply(to: bufferListInOut, frames: Int(numberFramesOut.pointee))
 }

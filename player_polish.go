@@ -547,7 +547,8 @@ type playerWheelVolumeAccumulator struct {
 	lastAt    time.Time
 	// boostDetentDIPs is the extra upward travel accumulated at the 100%
 	// soft detent within one gesture.
-	boostDetentDIPs float64
+	boostDetentDIPs       float64
+	gestureStartedAtUnity bool
 }
 
 // Reset discards any buffered sub-step scroll delta.
@@ -784,11 +785,12 @@ func (z *playerChannelZapBuffer) AppendDigit(d byte, now time.Time) bool {
 }
 
 // Backspace removes the last digit and reports whether any remain.
-func (z *playerChannelZapBuffer) Backspace() bool {
+func (z *playerChannelZapBuffer) Backspace(now time.Time) bool {
 	if z == nil || z.digits == "" {
 		return false
 	}
 	z.digits = z.digits[:len(z.digits)-1]
+	z.updatedAt = now
 	return z.digits != ""
 }
 
@@ -955,6 +957,10 @@ func (a *playerWheelVolumeAccumulator) ApplyBoosted(now time.Time, currentVol fl
 	if freshGesture {
 		a.accumDIPs = 0
 		a.boostDetentDIPs = 0
+		a.gestureStartedAtUnity = newVol >= 1.0-1e-9
+	}
+	if deltaY > 0 {
+		a.gestureStartedAtUnity = false
 	}
 	if a.accumDIPs != 0 && (a.accumDIPs > 0) != (deltaY > 0) {
 		a.accumDIPs = 0
@@ -981,12 +987,12 @@ func (a *playerWheelVolumeAccumulator) ApplyBoosted(now time.Time, currentVol fl
 				// Crossing 100% from the top of the normal range is the detent.
 				// Once the level is already in the boost range, further steps
 				// apply freely up to the ceiling.
-				if !freshGesture && a.boostDetentDIPs < playerWheelBoostDetentDIPs {
+				if !a.gestureStartedAtUnity && a.boostDetentDIPs < playerWheelBoostDetentDIPs {
 					a.boostDetentDIPs += playerWheelVolumePercentDIPs
 					continue
 				}
 				a.boostDetentDIPs = 0
-				freshGesture = false
+				a.gestureStartedAtUnity = false
 			}
 			newVol = math.Min(maxVol, next)
 		}
