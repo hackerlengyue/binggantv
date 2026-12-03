@@ -145,10 +145,14 @@ func (a *app) disableSystemProxyForChannel(cfg *model.Config, ch model.Channel) 
 // stripping Stalker portal-scoped credentials and Referer whenever the channel media URL
 // points to a different canonical origin than the portal (preventing cross-origin leaks).
 func (a *app) probeHeadersForChannel(cfg *model.Config, ch model.Channel) (ua, referer string, headers map[string]string) {
-	ua, referer, headers = a.resolveChannelHeaders(cfg, ch)
+	return a.probeHeadersForChannelURL(cfg, ch, ch.URL())
+}
+
+func (a *app) probeHeadersForChannelURL(cfg *model.Config, ch model.Channel, streamURL string) (ua, referer string, headers map[string]string) {
+	ua, referer, headers = a.resolveChannelHeadersForTarget(cfg, ch, streamURL)
 	if stalkerCmd, stalkerPortal, _, _, _ := a.stalkerParamsForChannel(cfg, ch); stalkerCmd != "" {
 		portalOrigin := source.CanonicalOrigin(stalkerPortal)
-		mediaOrigin := source.CanonicalOrigin(ch.URL())
+		mediaOrigin := source.CanonicalOrigin(streamURL)
 		if portalOrigin == "" || mediaOrigin != portalOrigin {
 			headers = source.StripCredentialHeaders(headers)
 			referer = ""
@@ -161,11 +165,15 @@ func (a *app) probeHeadersForChannel(cfg *model.Config, ch model.Channel) (ua, r
 // headers, User-Agent, Referer, and RTSP transport so changing route/network settings never reuses
 // stale direct or differently-proxied probe results.
 func (a *app) channelProbeCacheKey(cfg *model.Config, ch model.Channel) string {
+	return a.channelProbeCacheKeyForURL(cfg, ch, ch.URL())
+}
+
+func (a *app) channelProbeCacheKeyForURL(cfg *model.Config, ch model.Channel, streamURL string) string {
 	base := ch.Key()
 	if base == "" {
 		return ""
 	}
-	ua, ref, hdrs := a.probeHeadersForChannel(cfg, ch)
+	ua, ref, hdrs := a.probeHeadersForChannelURL(cfg, ch, streamURL)
 	proxyURL, proxyErr := a.resolveProxyURLForChannel(cfg, ch)
 	proxySig := proxyURL
 	if proxyErr != nil {
@@ -179,7 +187,7 @@ func (a *app) channelProbeCacheKey(cfg *model.Config, ch model.Channel) string {
 	} else if proxySig == "" {
 		proxySig = remoteLogoSysProxyScope()
 	}
-	isRTSP := strings.HasPrefix(strings.ToLower(strings.TrimSpace(ch.URL())), "rtsp://")
+	isRTSP := strings.HasPrefix(strings.ToLower(strings.TrimSpace(streamURL)), "rtsp://")
 	rtspTCP := isRTSP && a.settings.rtspOverTCP
 	if proxySig == "" && ref == "" && len(hdrs) == 0 && ua == a.resolveUA("") && !rtspTCP {
 		return base
@@ -239,6 +247,10 @@ func isCrossOriginXtreamChannel(cfg *model.Config, ch model.Channel) bool {
 
 // resolveChannelHeaders builds the 4-layer header map: channel > config > global custom > default UA.
 func (a *app) resolveChannelHeaders(cfg *model.Config, ch model.Channel) (ua, referer string, headers map[string]string) {
+	return a.resolveChannelHeadersForTarget(cfg, ch, ch.URL())
+}
+
+func (a *app) resolveChannelHeadersForTarget(cfg *model.Config, ch model.Channel, streamURL string) (ua, referer string, headers map[string]string) {
 	headers = make(map[string]string)
 	setCI := func(k, v string) {
 		k = strings.TrimSpace(k)
@@ -321,7 +333,7 @@ func (a *app) resolveChannelHeaders(cfg *model.Config, ch model.Channel) (ua, re
 	// is applied to the channel layer so a cross-origin direct_source never
 	// receives them.
 	if ch != nil {
-		referer, headers = a.scopePlaybackHeadersForTarget(cfg, ch, ch.URL(), referer, headers)
+		referer, headers = a.scopePlaybackHeadersForTarget(cfg, ch, streamURL, referer, headers)
 	}
 	return ua, referer, headers
 }
@@ -2939,16 +2951,23 @@ func (a *app) requestChannelProbeKeyed(cfg *model.Config, ch model.Channel, key 
 		}
 	}
 	if needLatency {
-		if client, err := a.httpClientForChannel(cfg, ch); err == nil {
-			request := a.previewMgr.RequestLatency
-			if forceLatency {
-				request = a.previewMgr.RefreshLatency
-			}
-			request(a.baseContext(), client, key, ch.URL(), ua, hdrs, func(_ preview.LatencyEntry) {
-				a.dispatchTo(winScopeMain, func() {})
-			})
-		}
+		a.requestChannelLatency(cfg, ch, key, ch.URL(), ua, hdrs, forceLatency)
 	}
+}
+
+func (a *app) requestChannelLatency(cfg *model.Config, ch model.Channel, key, streamURL, ua string, headers map[string]string, force bool) bool {
+	client, err := a.httpClientForChannel(cfg, ch)
+	if err != nil {
+		return false
+	}
+	onDone := func(_ preview.LatencyEntry) {
+		a.dispatchTo(winScopeMain|winScopePlayer, func() {})
+	}
+	if force {
+		return a.previewMgr.RefreshLatency(a.baseContext(), client, key, streamURL, ua, headers, onDone)
+	}
+	a.previewMgr.RequestLatency(a.baseContext(), client, key, streamURL, ua, headers, onDone)
+	return true
 }
 
 // requestChannelPreviewAndLatencyWithToast is requestChannelPreviewAndLatency with the toast

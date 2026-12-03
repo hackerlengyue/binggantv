@@ -10038,6 +10038,8 @@ func branchIsolation() {
 
 func TestPlayerUXBatchATranslationsAllLocales(t *testing.T) {
 	keys := []string{
+		"此播放器不支持内嵌字幕偏移",
+		"有 %d 条线路未能加入测速队列",
 		"字幕偏移",
 		"字幕偏移 (%s)",
 		"字幕偏移 %s",
@@ -10070,10 +10072,24 @@ func TestPlayerUXBatchATranslationsAllLocales(t *testing.T) {
 		}
 	}
 	// Arabic templates with signed/numeric placeholders must isolate LTR runs.
-	for _, k := range []string{"字幕偏移 (%s)", "字幕偏移 %s", "重置 (0s)", "定时关闭 %s", "共 %d 条线路"} {
+	for _, k := range []string{"字幕偏移 (%s)", "字幕偏移 %s", "重置 (0s)", "定时关闭 %s", "共 %d 条线路", "有 %d 条线路未能加入测速队列"} {
 		got := T(string(LangAr), k)
 		if !strings.ContainsRune(got, bidiLRI) || !strings.ContainsRune(got, bidiPDI) {
 			t.Errorf("lang ar: key %q = %q missing LTR bidi isolate controls", k, got)
 		}
+	}
+}
+
+func TestIsolateDisplayLTR(t *testing.T) {
+	for _, value := range []string{"+0.5s", "-0.1s", "1:05:09"} {
+		if got, want := IsolateDisplayLTR(LangAr, value), "\u2066"+value+"\u2069"; got != want {
+			t.Errorf("Arabic %q = %q, want %q", value, got, want)
+		}
+		if got := IsolateDisplayLTR(LangEn, value); got != value {
+			t.Errorf("English %q = %q", value, got)
+		}
+	}
+	if got := IsolateDisplayLTR(LangAr, ""); got != "" {
+		t.Errorf("empty value = %q", got)
 	}
 }

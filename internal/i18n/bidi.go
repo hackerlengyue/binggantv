@@ -11,6 +11,14 @@ const (
 	bidiPDI = '⁩' // POP DIRECTIONAL ISOLATE
 )
 
+// IsolateDisplayLTR keeps a signed value or timestamp in LTR order in RTL UI.
+func IsolateDisplayLTR(lang Lang, value string) string {
+	if value == "" || !IsRTL(lang) {
+		return value
+	}
+	return string(bidiLRI) + value + string(bidiPDI)
+}
+
 // IsolateDisplayPath isolates a filesystem path for display inside RTL text.
 //
 // The whole path is wrapped in an LTR isolate so it reads left to right, and

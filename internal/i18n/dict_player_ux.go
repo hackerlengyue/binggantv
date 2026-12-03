@@ -2,6 +2,8 @@ package i18n
 
 func init() {
 	mergeInto(dictEn, map[string]string{
+		"此播放器不支持内嵌字幕偏移":    "This player cannot adjust embedded subtitle timing",
+		"有 %d 条线路未能加入测速队列": "%d routes could not be queued for testing",
 		"字幕偏移":      "Subtitle Offset",
 		"字幕偏移 (%s)": "Subtitle Offset (%s)",
 		"字幕偏移 %s":   "Subtitle Offset %s",
@@ -23,6 +25,8 @@ func init() {
 		"超时":       "Timeout",
 	})
 	mergeInto(dictZhHant, map[string]string{
+		"此播放器不支持内嵌字幕偏移":    "此播放器不支援內嵌字幕偏移",
+		"有 %d 条线路未能加入测速队列": "有 %d 條線路未能加入測速佇列",
 		"字幕偏移":      "字幕偏移",
 		"字幕偏移 (%s)": "字幕偏移 (%s)",
 		"字幕偏移 %s":   "字幕偏移 %s",
@@ -44,6 +48,8 @@ func init() {
 		"超时":       "逾時",
 	})
 	mergeInto(dictAr, map[string]string{
+		"此播放器不支持内嵌字幕偏移":    "هذا المشغّل لا يدعم ضبط توقيت الترجمة المضمّنة",
+		"有 %d 条线路未能加入测速队列": "تعذّرت إضافة \u2066%d\u2069 من المسارات إلى قائمة الاختبار",
 		"字幕偏移":      "إزاحة الترجمة",
 		"字幕偏移 (%s)": "إزاحة الترجمة (\u2066%s\u2069)",
 		"字幕偏移 %s":   "إزاحة الترجمة \u2066%s\u2069",
@@ -65,6 +71,8 @@ func init() {
 		"超时":       "انتهت المهلة",
 	})
 	mergeInto(dictDe, map[string]string{
+		"此播放器不支持内嵌字幕偏移":    "Dieser Player kann eingebettete Untertitel zeitlich nicht verschieben",
+		"有 %d 条线路未能加入测速队列": "%d Quellen konnten nicht zum Test vorgemerkt werden",
 		"字幕偏移":      "Untertitel-Versatz",
 		"字幕偏移 (%s)": "Untertitel-Versatz (%s)",
 		"字幕偏移 %s":   "Untertitel-Versatz %s",
@@ -86,6 +94,8 @@ func init() {
 		"超时":       "Zeitüberschreitung",
 	})
 	mergeInto(dictEs, map[string]string{
+		"此播放器不支持内嵌字幕偏移":    "Este reproductor no permite ajustar el tiempo de los subtítulos integrados",
+		"有 %d 条线路未能加入测速队列": "No se pudieron poner en cola %d fuentes para la prueba",
 		"字幕偏移":      "Desfase de subtítulos",
 		"字幕偏移 (%s)": "Desfase de subtítulos (%s)",
 		"字幕偏移 %s":   "Desfase de subtítulos %s",
@@ -107,6 +117,8 @@ func init() {
 		"超时":       "Tiempo agotado",
 	})
 	mergeInto(dictJa, map[string]string{
+		"此播放器不支持内嵌字幕偏移":    "このプレーヤーは内蔵字幕のタイミング調整に対応していません",
+		"有 %d 条线路未能加入测速队列": "%d 件の経路を速度テストの待ち行列に追加できませんでした",
 		"字幕偏移":      "字幕オフセット",
 		"字幕偏移 (%s)": "字幕オフセット (%s)",
 		"字幕偏移 %s":   "字幕オフセット %s",
@@ -128,6 +140,8 @@ func init() {
 		"超时":       "タイムアウト",
 	})
 	mergeInto(dictPt, map[string]string{
+		"此播放器不支持内嵌字幕偏移":    "Este leitor não permite ajustar o tempo das legendas incorporadas",
+		"有 %d 条线路未能加入测速队列": "Não foi possível adicionar %d fontes à fila de testes",
 		"字幕偏移":      "Deslocamento de legendas",
 		"字幕偏移 (%s)": "Deslocamento de legendas (%s)",
 		"字幕偏移 %s":   "Deslocamento de legendas %s",
@@ -149,6 +163,8 @@ func init() {
 		"超时":       "Tempo esgotado",
 	})
 	mergeInto(dictRu, map[string]string{
+		"此播放器不支持内嵌字幕偏移":    "Этот проигрыватель не поддерживает сдвиг встроенных субтитров",
+		"有 %d 条线路未能加入测速队列": "Не удалось добавить в очередь проверки %d источников",
 		"字幕偏移":      "Смещение субтитров",
 		"字幕偏移 (%s)": "Смещение субтитров (%s)",
 		"字幕偏移 %s":   "Смещение субтитров %s",
@@ -170,6 +186,8 @@ func init() {
 		"超时":       "Тайм-аут",
 	})
 	mergeInto(dictTh, map[string]string{
+		"此播放器不支持内嵌字幕偏移":    "โปรแกรมเล่นนี้ไม่รองรับการปรับเวลาคำบรรยายแบบฝัง",
+		"有 %d 条线路未能加入测速队列": "ไม่สามารถเพิ่ม %d แหล่งลงในคิวทดสอบได้",
 		"字幕偏移":      "ออฟเซ็ตคำบรรยาย",
 		"字幕偏移 (%s)": "ออฟเซ็ตคำบรรยาย (%s)",
 		"字幕偏移 %s":   "ออฟเซ็ตคำบรรยาย %s",
@@ -191,6 +209,8 @@ func init() {
 		"超时":       "หมดเวลา",
 	})
 	mergeInto(dictTr, map[string]string{
+		"此播放器不支持内嵌字幕偏移":    "Bu oynatıcı gömülü altyazı zamanlamasını ayarlamayı desteklemiyor",
+		"有 %d 条线路未能加入测速队列": "%d kaynak test sırasına alınamadı",
 		"字幕偏移":      "Altyazı kayması",
 		"字幕偏移 (%s)": "Altyazı kayması (%s)",
 		"字幕偏移 %s":   "Altyazı kayması %s",
@@ -212,6 +232,8 @@ func init() {
 		"超时":       "Zaman aşımı",
 	})
 	mergeInto(dictVi, map[string]string{
+		"此播放器不支持内嵌字幕偏移":    "Trình phát này không hỗ trợ điều chỉnh thời gian phụ đề nhúng",
+		"有 %d 条线路未能加入测速队列": "Không thể thêm %d nguồn vào hàng đợi kiểm tra",
 		"字幕偏移":      "Độ lệch phụ đề",
 		"字幕偏移 (%s)": "Độ lệch phụ đề (%s)",
 		"字幕偏移 %s":   "Độ lệch phụ đề %s",
