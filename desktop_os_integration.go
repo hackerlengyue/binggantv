@@ -410,6 +410,7 @@ func (m *windowManager) initDesktopOSIntegration() func() {
 	a.applyNativeAppearance()
 	m.setupDockMenu()
 	m.setupJumpList()
+	m.syncTray()
 
 	offTheme := mygo.Theme.OnUpdated(func() {
 		m.handleNativeThemeUpdated()
@@ -433,6 +434,7 @@ func (m *windowManager) initDesktopOSIntegration() func() {
 			if offMemory != nil {
 				offMemory()
 			}
+			m.destroyTray()
 			appProgressMu.Lock()
 			if cur, ok := appProgressHandlers[a]; ok && cur.token == tok {
 				delete(appProgressHandlers, a)

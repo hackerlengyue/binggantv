@@ -2019,7 +2019,7 @@ Installed-Size: $size
 Section: video
 Priority: optional
 Depends: libgtk-3-0 | libgtk-3-0t64, libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37
-Recommends: libmpv2 | libmpv1
+Recommends: libmpv2 | libmpv1, libayatana-appindicator3-1 | libappindicator3-1
 Suggests: ffmpeg
 Description: IPTV player with live channels, EPG and casting
  binggantv plays M3U/M3U8 IPTV playlists with EPG, channel management and
@@ -2097,7 +2097,7 @@ print_plan() {
 		log "appimagetool is not installed; would skip: $appimage"
 	fi
 	if command -v dpkg-deb >/dev/null 2>&1; then
-		log "Would create: $deb (Recommends: libmpv2 | libmpv1, Suggests: ffmpeg)"
+		log "Would create: $deb (Recommends: libmpv2 | libmpv1, libayatana-appindicator3-1 | libappindicator3-1, Suggests: ffmpeg)"
 	else
 		log "dpkg-deb is not installed; would skip: $deb"
 	fi

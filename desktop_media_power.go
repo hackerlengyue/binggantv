@@ -413,6 +413,7 @@ func (a *app) syncDesktopPlaybackState() {
 
 func (a *app) syncDesktopNowPlaying() {
 	a.publishDesktopNowPlaying(false)
+	a.notifyTrayStateChanged()
 }
 
 func (a *app) publishDesktopNowPlaying(seeked bool) {

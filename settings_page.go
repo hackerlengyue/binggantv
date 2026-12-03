@@ -1680,6 +1680,7 @@ var aptvSettingsNav = []settingsNavItem{
 	{"channel", "频道", "频道列表显示", iconListIcon, "#047857", false},
 	{"epg", "EPG", "节目单配置", iconEPG, "#0F766E", false},
 	{"advanced", "高级", "高级选项", iconSliders, "#64748B", false},
+	{"shortcuts", "快捷键", "自定义快捷键", lucide.Keyboard(), "#4F46E5", false},
 	{"ai", "AI 字幕", "实时识别与翻译", iconSubtitle, "#7447D4", false},
 	{"lab", "实验室", "实验性功能", iconFlask, "#A45408", false},
 	{"about", "关于", "版本与信息", iconInfo, "#71717A", false},
@@ -2347,12 +2348,15 @@ func (a *app) settingsWindowView(c *ui.Context) {
 	// Escape first dismisses the topmost sheet or About modal, and only with
 	// nothing open closes the Settings window; confirmation dialogs above it own
 	// the key themselves (settingsHandleEscape stands down while one is armed).
-	c.OnWindowShortcut(0, ui.KeyEscape, func() {
-		if c.ShortcutRepeated() {
-			return
-		}
-		a.settingsHandleEscape()
-	})
+	// Stand down while recording a custom shortcut so the recorder receives every key.
+	if a.shortcutRecordingID == "" {
+		c.OnWindowShortcut(0, ui.KeyEscape, func() {
+			if c.ShortcutRepeated() {
+				return
+			}
+			a.settingsHandleEscape()
+		})
+	}
 	tk := lobeTokens(c)
 	vibrant := c.Vibrancy() && a.settings.appearance == "跟随系统"
 	if vibrant {
@@ -2370,8 +2374,23 @@ func (a *app) settingsWindowView(c *ui.Context) {
 		a.toggleSidebarCollapsed()
 		a.invalidateWindowScope(winScopeMain | winScopeSettings)
 	}
-	c.OnWindowShortcut(ui.Cmd, ui.KeyBackslash, toggleSidebar)
-	c.OnWindowShortcut(ui.Cmd|ui.Alt, ui.KeyS, toggleSidebar)
+	if a.shortcutRecordingID == "" {
+		if b := a.shortcutReg().BindingFor("main.toggle_sidebar"); !b.IsEmpty() {
+			bareOrShiftOnly := normalizeShortcutModifiers(b.Mods)&^ui.Shift == 0
+			if !bareOrShiftOnly || !c.FocusTakesText() {
+				c.OnWindowShortcut(b.Mods, b.Key, func() {
+					if bareOrShiftOnly && c.FocusTakesText() {
+						return
+					}
+					toggleSidebar()
+				})
+			}
+			altSidebar := ShortcutBinding{Mods: ui.Cmd | ui.Alt, Key: ui.KeyS}
+			if b != altSidebar && a.isShortcutBindingFreeInScope(ScopeMain, altSidebar) {
+				c.OnWindowShortcut(altSidebar.Mods, altSidebar.Key, toggleSidebar)
+			}
+		}
+	}
 
 	bar := c.TitleBar()
 	barH := resolvedTitleBarHeight(bar)
@@ -2413,6 +2432,9 @@ func (a *app) settingsWindowView(c *ui.Context) {
 						// redundant at this width (Agy #2 P1-6).
 						if lobeSettingsNavRow(c, "set-nav-"+item.id, item.icon, ui.Hex(item.badgeHex),
 							tr(item.title), "", active, item.danger) {
+							if a.settingsCategoryID != item.id {
+								a.clearShortcutSettingsUIState()
+							}
 							a.settingsCategoryID = item.id
 							a.settingsSubSheet = ""
 						}
@@ -2476,6 +2498,8 @@ func (a *app) settingsWindowView(c *ui.Context) {
 						a.renderAPTVSettingsEPG(c)
 					case "advanced":
 						a.renderAPTVSettingsAdvanced(c)
+					case "shortcuts":
+						a.renderAPTVSettingsShortcuts(c)
 					case "ai":
 						a.renderAPTVSettingsAI(c)
 					case "lab":
@@ -2631,6 +2655,13 @@ func (a *app) settingsWindowView(c *ui.Context) {
 		// instead of leaving a disabled switch reading "on" (Agy #2 P1-8).
 		if prevSettings.autoDeinterlace && !a.settings.autoDeinterlace {
 			a.settings.deinterlaceDoubleRate = false
+		}
+		// 关闭窗口时最小化到托盘 depends on 显示系统托盘图标.
+		if prevSettings.showTrayIcon && !a.settings.showTrayIcon {
+			a.settings.minimizeToTray = false
+		}
+		if a.settings.showTrayIcon != prevSettings.showTrayIcon {
+			a.syncTrayFromSettings()
 		}
 		if settingsChangeDecoderOrEngine(prevSettings, a.settings) {
 			a.resetNativeFallbackForSettingsChange()
@@ -3132,6 +3163,11 @@ func (a *app) closeSettingsSubSheetState(id string) {
 // the dialog answers it; otherwise the first press dismisses an open sub-sheet or
 // About modal, and a press with nothing open closes the Settings window.
 func (a *app) settingsHandleEscape() {
+	if a.shortcutRecordingID != "" {
+		a.clearShortcutSettingsUIState()
+		a.invalidateWindowScope(winScopeSettings)
+		return
+	}
 	if a.settingsConfirmationOpen() {
 		return
 	}
@@ -3348,13 +3384,15 @@ func (a *app) performResetSettings() {
 	// 300ms timer cannot re-write pre-reset preferences right after the delete.
 	a.cancelUIStatePersist()
 	if a.store != nil {
-		if err := a.store.DeleteSetting(kvKeyUIState); err != nil {
+		if err := a.store.ResetUIPreferences(); err != nil {
 			a.scheduleUIStatePersist()
 			a.setNotice(a.locText("恢复默认设置失败：")+err.Error(), true)
 			return
 		}
 		a.recordCommittedUIState("", false)
 	}
+	a.clearShortcutSettingsUIState()
+	a.shortcutReg().ResetAll()
 	prevSettings := a.settings
 	prevPlayerVol := a.player.volume
 	prevHomePod := a.settings.homePodMode
@@ -3381,6 +3419,7 @@ func (a *app) performResetSettings() {
 	// A reset can change the UI language: refresh the OS menu bar and every open
 	// window title in the restored default language.
 	notifyLanguageChanged(a)
+	a.syncTrayFromSettings()
 	// The reset can change the ASR model, language, display mode and punctuation under a
 	// running live subtitle session: stop it instead of letting it run stale (Codex #2 P0-5).
 	a.resetSubtitlePipelines()
@@ -3722,6 +3761,9 @@ func (a *app) applyRestoredBackupStateWithSelection(mode store.BackupRestoreMode
 		a.browserCreatingConfig = false
 		a.browserPendingAdds = nil
 	}
+	if sel.Settings {
+		a.clearShortcutSettingsUIState()
+	}
 	if mode == store.BackupRestoreReplace {
 		if sel.Settings {
 			a.settings = defaultUISettings()
@@ -3732,6 +3774,10 @@ func (a *app) applyRestoredBackupStateWithSelection(mode store.BackupRestoreMode
 			a.localVideoHistory = nil
 			a.channelASRModelMap = nil
 			a.channelAudioTrackMap = nil
+			a.shortcutsLoaded = false
+			if a.shortcuts != nil {
+				a.shortcuts.ResetAll()
+			}
 		}
 		if sel.Configs {
 			a.setActiveConfigID("")
@@ -3792,6 +3838,7 @@ func (a *app) applyRestoredBackupStateWithSelection(mode store.BackupRestoreMode
 		// A restored backup can replace the UI language: rebuild the localized OS
 		// chrome at once instead of leaving the menu bar and titles in the old one.
 		notifyLanguageChanged(a)
+		a.syncTrayFromSettings()
 	}
 	if sel.Settings || closePlayer {
 		// A restore can replace the subtitle preferences under a live session: stop the
@@ -4911,6 +4958,11 @@ func (a *app) renderAPTVSettingsGeneral(c *ui.Context) {
 				probes.openAtLoginAt = now
 			}
 		}
+	})
+
+	lobeSettingsGroup(c.Key("fs-tray"), tr("系统托盘"), func() {
+		lobeSettingsSwitchRow(c, "set-show-tray-icon", tr("显示系统托盘图标"), tr("在系统菜单栏或通知区域显示托盘图标"), &a.settings.showTrayIcon, false)
+		lobeSettingsSwitchRowDisabled(c, "set-minimize-to-tray", tr("关闭窗口时最小化到托盘"), tr("关闭主窗口时隐藏到系统托盘，不退出应用"), &a.settings.minimizeToTray, true, !a.settings.showTrayIcon)
 	})
 
 	lobeSettingsGroup(c.Key("fs-sidebar"), tr("侧边栏"), func() {
@@ -8039,4 +8091,154 @@ func (a *app) renderSettingsSubSheets(c *ui.Context) {
 	if !dismissLocked && (dismissedByFreshInput(c, m, &open) || !open) {
 		a.closeSettingsSubSheetState(a.settingsSubSheet)
 	}
+}
+
+func (a *app) renderAPTVSettingsShortcuts(c *ui.Context) {
+	tk := lobeTokens(c)
+	tr := i18n.Translator(a.settings.language)
+	isRTL := i18n.IsRTL(i18n.ResolveLanguage(a.settings.language))
+	reg := a.shortcutReg()
+
+	// Top description & global Reset-to-Defaults control.
+	ui.Row(c.Key("shortcuts-header")).FillWidth().AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
+		ui.Text(c, tr("点击任意快捷键后按下新组合键，按 Esc 取消。")).
+			FontSize(12.5).TextColor(tk.TextDescription).Grow(1).MinWidth(180)
+		if action.Button(c.Key("shortcuts-reset-all"), tr("恢复默认"), action.ButtonProps{
+			Variant: action.Default,
+			Size:    theme.Small,
+		}).Disabled(!reg.HasOverrides()).Clicked() {
+			a.resetAllShortcuts()
+			a.setNoticeFor(winScopeSettings, tr("已恢复默认快捷键"), false)
+		}
+	})
+
+	// Inline conflict banner with one-click replace ("替换原有绑定").
+	if conflict := a.shortcutConflict; conflict != nil {
+		conflictDisplay := conflict.Binding.DisplayString()
+		if isRTL && conflictDisplay != "" {
+			conflictDisplay = "\u2066" + conflictDisplay + "\u2069"
+		}
+		msg := fmt.Sprintf(tr("快捷键「%s」已被「%s」占用"), conflictDisplay, tr(conflict.ExistingActionName))
+		ui.Column(c.Key("shortcuts-conflict-banner")).FillWidth().Padding(10, 12).Gap(8).
+			Radius(8).Background(tk.WarningBg).Border(1, tk.WarningBorder).Children(func() {
+			ui.Text(c, msg).FontSize(12.5).FontWeight(500).TextColor(tk.WarningText)
+			ui.Row(c).FillWidth().Gap(8).Wrap().Children(func() {
+				if action.Button(c.Key("shortcut-conflict-replace"), tr("替换原有绑定"), action.ButtonProps{
+					Variant: action.Primary,
+					Size:    theme.Small,
+				}).Clicked() {
+					a.confirmReplaceShortcutConflict()
+				}
+				if action.Button(c.Key("shortcut-conflict-cancel"), tr("取消"), action.ButtonProps{
+					Variant: action.Default,
+					Size:    theme.Small,
+				}).Clicked() {
+					a.clearShortcutSettingsUIState()
+				}
+			})
+		})
+	}
+
+	// Inline reserved-key validation banner.
+	if a.shortcutError != "" {
+		feedback.Alert(c.Key("shortcuts-error-banner"), tr(a.shortcutError), feedback.AlertProps{Type: feedback.Error})
+	}
+
+	renderScopeGroup := func(groupKey, groupTitle string, scope ShortcutScope) {
+		actions := reg.Actions(scope)
+		lobeSettingsGroup(c.Key(groupKey), groupTitle, func() {
+			for i, act := range actions {
+				actionID := act.ID
+				binding := reg.BindingFor(actionID)
+				overridden := reg.IsOverridden(actionID)
+				recording := a.shortcutRecordingID == actionID
+
+				if i > 0 {
+					layout.Divider(c, layout.DividerProps{})
+				}
+				ui.Row(c.Key("shortcut-row-"+actionID)).FillWidth().Padding(10, 14).AlignItems(ui.Center).Gap(10).Wrap().Children(func() {
+					ui.Row(c).Grow(1).MinWidth(160).AlignItems(ui.Center).Gap(8).Children(func() {
+						ui.Text(c, tr(act.Label)).FontSize(13.5).FontWeight(500).TextColor(tk.Text).SingleLine()
+						if overridden {
+							ui.Box(c).Padding(1, 6).Radius(4).Background(tk.PrimaryBg).Children(func() {
+								ui.Text(c, tr("已自定义")).FontSize(10.5).FontWeight(500).TextColor(tk.Primary).SingleLine()
+							})
+						}
+					})
+
+					ui.Row(c).AlignItems(ui.Center).Gap(6).Shrink(0).Children(func() {
+						if recording {
+							rec := ui.Box(c.Key("shortcut-rec-"+actionID)).
+								Padding(5, 10).MinWidth(120).Radius(6).
+								Background(tk.PrimaryBg).Border(1.5, tk.Primary).
+								Focusable().Bind(&a.shortcutCaptureHandle).Focus().InputMethod(false).
+								HandleInput(func(ev ui.InputEvent) bool {
+									switch ev.Kind {
+									case ui.InputKeyDown:
+										if ev.Repeat {
+											return true
+										}
+										if ev.Key == ui.KeyUnknown {
+											// Bare modifier key held while composing chord.
+											return true
+										}
+										if isUnsupportedShortcutCaptureModsForOS(shortcutRuntimeOS(), ev.Mods) {
+											a.rejectUnsupportedShortcutCapture()
+											return true
+										}
+										mods := normalizeShortcutModifiers(ev.Mods)
+										if ev.Key == ui.KeyEscape && mods == 0 {
+											a.clearShortcutSettingsUIState()
+											return true
+										}
+										a.applyCapturedShortcut(actionID, ShortcutBinding{Mods: mods, Key: ev.Key})
+										return true
+									case ui.InputText:
+										return true
+									default:
+										return false
+									}
+								}).
+								Children(func() {
+									ui.Text(c, tr("请按下快捷键…")).FontSize(12).FontWeight(600).TextColor(tk.Primary).SingleLine()
+								})
+							_ = rec
+						} else {
+							badgeLabel := binding.DisplayString()
+							if badgeLabel == "" {
+								badgeLabel = tr("未绑定")
+							} else if isRTL {
+								badgeLabel = "\u2066" + badgeLabel + "\u2069"
+							}
+							if action.Button(c.Key("shortcut-cap-"+actionID), badgeLabel, action.ButtonProps{
+								Variant: action.Default,
+								Size:    theme.Small,
+							}).MinWidth(88).Clicked() {
+								a.startShortcutRecording(actionID)
+							}
+						}
+
+						if action.Button(c.Key("shortcut-clear-"+actionID), tr("清除"), action.ButtonProps{
+							Variant: action.Default,
+							Size:    theme.Small,
+						}).Disabled(binding.IsEmpty()).Clicked() {
+							a.unbindShortcutAction(actionID)
+						}
+
+						if overridden {
+							if action.Button(c.Key("shortcut-reset-"+actionID), tr("恢复默认"), action.ButtonProps{
+								Variant: action.Default,
+								Size:    theme.Small,
+							}).Clicked() {
+								a.resetShortcutAction(actionID)
+							}
+						}
+					})
+				})
+			}
+		})
+	}
+
+	renderScopeGroup("fs-shortcuts-main", tr("主窗口"), ScopeMain)
+	renderScopeGroup("fs-shortcuts-player", tr("播放器"), ScopePlayer)
 }

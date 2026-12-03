@@ -1,0 +1,982 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"runtime"
+	"strings"
+	"unicode"
+
+	"github.com/egoist/mygo/ui"
+)
+
+const kvKeyShortcuts = "shortcuts_v1"
+
+// ShortcutScope distinguishes Main Window and Player Window keybinding domains.
+// Identical bindings in different scopes do not conflict.
+type ShortcutScope string
+
+const (
+	ScopeMain   ShortcutScope = "main"
+	ScopePlayer ShortcutScope = "player"
+)
+
+// ShortcutBinding is a platform-portable modifier + key chord.
+// A zero Key (ui.KeyUnknown) represents an explicitly unbound action ("").
+type ShortcutBinding struct {
+	Mods ui.Modifiers
+	Key  ui.Key
+}
+
+// IsEmpty reports whether the binding is unbound.
+func (b ShortcutBinding) IsEmpty() bool {
+	return b.Key == ui.KeyUnknown
+}
+
+// ShortcutAction describes one rebindable action in the default catalog.
+type ShortcutAction struct {
+	ID      string
+	Scope   ShortcutScope
+	Label   string // zh-Hans i18n key
+	Default ShortcutBinding
+}
+
+// ErrShortcutUnknownAction is returned for unrecognized shortcut action IDs.
+var ErrShortcutUnknownAction = errors.New("unknown shortcut action")
+
+// ShortcutReservedError reports that a binding uses a system- or mode-reserved key.
+type ShortcutReservedError struct {
+	Scope     ShortcutScope
+	Binding   ShortcutBinding
+	ReasonKey string // zh-Hans i18n key
+}
+
+func (e *ShortcutReservedError) Error() string {
+	return fmt.Sprintf("reserved shortcut %q in scope %s: %s", e.Binding.String(), e.Scope, e.ReasonKey)
+}
+
+// ShortcutConflictError reports an intra-scope keybinding collision.
+type ShortcutConflictError struct {
+	Scope              ShortcutScope
+	Binding            ShortcutBinding
+	ExistingActionID   string
+	ExistingActionName string // zh-Hans i18n key
+}
+
+func (e *ShortcutConflictError) Error() string {
+	return fmt.Sprintf("shortcut %q conflicts with %s (%s)", e.Binding.String(), e.ExistingActionID, e.ExistingActionName)
+}
+
+var defaultShortcutCatalog = []ShortcutAction{
+	// Main Window shortcuts (main.go)
+	{ID: "main.toggle_sidebar", Scope: ScopeMain, Label: "切换侧边栏", Default: ShortcutBinding{Mods: ui.Cmd, Key: ui.KeyBackslash}},
+	{ID: "main.open_settings", Scope: ScopeMain, Label: "打开设置", Default: ShortcutBinding{Mods: ui.Cmd, Key: ui.KeyComma}},
+	{ID: "main.open_quick_play", Scope: ScopeMain, Label: "快速播放", Default: ShortcutBinding{Mods: ui.Cmd, Key: ui.KeyL}},
+	{ID: "main.focus_search", Scope: ScopeMain, Label: "聚焦搜索框", Default: ShortcutBinding{Mods: ui.Cmd, Key: ui.KeyF}},
+	{ID: "main.tab_1", Scope: ScopeMain, Label: "切换到第 1 个标签页", Default: ShortcutBinding{Mods: ui.Cmd, Key: ui.Key1}},
+	{ID: "main.tab_2", Scope: ScopeMain, Label: "切换到第 2 个标签页", Default: ShortcutBinding{Mods: ui.Cmd, Key: ui.Key2}},
+	{ID: "main.tab_3", Scope: ScopeMain, Label: "切换到第 3 个标签页", Default: ShortcutBinding{Mods: ui.Cmd, Key: ui.Key3}},
+	{ID: "main.tab_4", Scope: ScopeMain, Label: "切换到第 4 个标签页", Default: ShortcutBinding{Mods: ui.Cmd, Key: ui.Key4}},
+	{ID: "main.refresh", Scope: ScopeMain, Label: "刷新当前列表", Default: ShortcutBinding{Mods: ui.Cmd, Key: ui.KeyR}},
+	{ID: "main.add_config", Scope: ScopeMain, Label: "添加配置源", Default: ShortcutBinding{Mods: ui.Cmd, Key: ui.KeyN}},
+	{ID: "main.open_browser", Scope: ScopeMain, Label: "网页嗅探浏览器", Default: ShortcutBinding{Mods: ui.Cmd, Key: ui.KeyB}},
+	{ID: "main.open_split", Scope: ScopeMain, Label: "多画面分屏", Default: ShortcutBinding{Mods: ui.Cmd | ui.Shift, Key: ui.KeyM}},
+
+	// Player Window shortcuts (player_window.go)
+	{ID: "player.play_pause", Scope: ScopePlayer, Label: "播放 / 暂停", Default: ShortcutBinding{Key: ui.KeySpace}},
+	{ID: "player.prev_channel", Scope: ScopePlayer, Label: "上一频道", Default: ShortcutBinding{Key: ui.KeyUp}},
+	{ID: "player.next_channel", Scope: ScopePlayer, Label: "下一频道", Default: ShortcutBinding{Key: ui.KeyDown}},
+	{ID: "player.seek_backward", Scope: ScopePlayer, Label: "快退 10 秒", Default: ShortcutBinding{Key: ui.KeyLeft}},
+	{ID: "player.seek_forward", Scope: ScopePlayer, Label: "快进 10 秒", Default: ShortcutBinding{Key: ui.KeyRight}},
+	{ID: "player.toggle_mute", Scope: ScopePlayer, Label: "静音切换", Default: ShortcutBinding{Key: ui.KeyM}},
+	{ID: "player.toggle_hud", Scope: ScopePlayer, Label: "显示 / 隐藏控制栏", Default: ShortcutBinding{Key: ui.KeyH}},
+	{ID: "player.toggle_fullscreen", Scope: ScopePlayer, Label: "切换全屏", Default: ShortcutBinding{Key: ui.KeyF}},
+	{ID: "player.volume_up", Scope: ScopePlayer, Label: "增大音量", Default: ShortcutBinding{Key: ui.KeyEqual}},
+	{ID: "player.volume_down", Scope: ScopePlayer, Label: "减小音量", Default: ShortcutBinding{Key: ui.KeyMinus}},
+	{ID: "player.toggle_info", Scope: ScopePlayer, Label: "频道信息", Default: ShortcutBinding{Key: ui.KeyI}},
+	{ID: "player.toggle_epg", Scope: ScopePlayer, Label: "节目单", Default: ShortcutBinding{Key: ui.KeyE}},
+	{ID: "player.toggle_channel_list", Scope: ScopePlayer, Label: "频道列表", Default: ShortcutBinding{Key: ui.KeyC}},
+	{ID: "player.toggle_pip", Scope: ScopePlayer, Label: "画中画 / 迷你模式", Default: ShortcutBinding{Key: ui.KeyP}},
+	{ID: "player.toggle_pin", Scope: ScopePlayer, Label: "窗口置顶", Default: ShortcutBinding{Key: ui.KeyT}},
+	{ID: "player.reconnect", Scope: ScopePlayer, Label: "重新连接", Default: ShortcutBinding{Key: ui.KeyR}},
+}
+
+var shortcutActionIndex = func() map[string]ShortcutAction {
+	m := make(map[string]ShortcutAction, len(defaultShortcutCatalog))
+	for _, act := range defaultShortcutCatalog {
+		m[act.ID] = act
+	}
+	return m
+}()
+
+type shortcutKeyInfo struct {
+	key     ui.Key
+	token   string
+	display string
+	accel   string
+}
+
+var shortcutKeyTable = []shortcutKeyInfo{
+	{ui.KeyA, "a", "A", "A"},
+	{ui.KeyB, "b", "B", "B"},
+	{ui.KeyC, "c", "C", "C"},
+	{ui.KeyD, "d", "D", "D"},
+	{ui.KeyE, "e", "E", "E"},
+	{ui.KeyF, "f", "F", "F"},
+	{ui.KeyG, "g", "G", "G"},
+	{ui.KeyH, "h", "H", "H"},
+	{ui.KeyI, "i", "I", "I"},
+	{ui.KeyJ, "j", "J", "J"},
+	{ui.KeyK, "k", "K", "K"},
+	{ui.KeyL, "l", "L", "L"},
+	{ui.KeyM, "m", "M", "M"},
+	{ui.KeyN, "n", "N", "N"},
+	{ui.KeyO, "o", "O", "O"},
+	{ui.KeyP, "p", "P", "P"},
+	{ui.KeyQ, "q", "Q", "Q"},
+	{ui.KeyR, "r", "R", "R"},
+	{ui.KeyS, "s", "S", "S"},
+	{ui.KeyT, "t", "T", "T"},
+	{ui.KeyU, "u", "U", "U"},
+	{ui.KeyV, "v", "V", "V"},
+	{ui.KeyW, "w", "W", "W"},
+	{ui.KeyX, "x", "X", "X"},
+	{ui.KeyY, "y", "Y", "Y"},
+	{ui.KeyZ, "z", "Z", "Z"},
+	{ui.Key0, "0", "0", "0"},
+	{ui.Key1, "1", "1", "1"},
+	{ui.Key2, "2", "2", "2"},
+	{ui.Key3, "3", "3", "3"},
+	{ui.Key4, "4", "4", "4"},
+	{ui.Key5, "5", "5", "5"},
+	{ui.Key6, "6", "6", "6"},
+	{ui.Key7, "7", "7", "7"},
+	{ui.Key8, "8", "8", "8"},
+	{ui.Key9, "9", "9", "9"},
+	{ui.KeyF1, "f1", "F1", "F1"},
+	{ui.KeyF2, "f2", "F2", "F2"},
+	{ui.KeyF3, "f3", "F3", "F3"},
+	{ui.KeyF4, "f4", "F4", "F4"},
+	{ui.KeyF5, "f5", "F5", "F5"},
+	{ui.KeyF6, "f6", "F6", "F6"},
+	{ui.KeyF7, "f7", "F7", "F7"},
+	{ui.KeyF8, "f8", "F8", "F8"},
+	{ui.KeyF9, "f9", "F9", "F9"},
+	{ui.KeyF10, "f10", "F10", "F10"},
+	{ui.KeyF11, "f11", "F11", "F11"},
+	{ui.KeyF12, "f12", "F12", "F12"},
+	{ui.KeySpace, "space", "Space", "Space"},
+	{ui.KeyUp, "up", "↑", "Up"},
+	{ui.KeyDown, "down", "↓", "Down"},
+	{ui.KeyLeft, "left", "←", "Left"},
+	{ui.KeyRight, "right", "→", "Right"},
+	{ui.KeyHome, "home", "Home", "Home"},
+	{ui.KeyEnd, "end", "End", "End"},
+	{ui.KeyPageUp, "pageup", "PgUp", "PageUp"},
+	{ui.KeyPageDown, "pagedown", "PgDn", "PageDown"},
+	{ui.KeyInsert, "insert", "Ins", "Insert"},
+	{ui.KeyDelete, "delete", "Del", "Delete"},
+	{ui.KeyEnter, "enter", "Enter", "Enter"},
+	{ui.KeyEscape, "escape", "Esc", "Escape"},
+	{ui.KeyTab, "tab", "Tab", "Tab"},
+	{ui.KeyBackspace, "backspace", "Backspace", "Backspace"},
+	{ui.KeyMinus, "-", "-", "-"},
+	{ui.KeyEqual, "=", "=", "="},
+	{ui.KeyComma, ",", ",", ","},
+	{ui.KeyPeriod, ".", ".", "."},
+	{ui.KeySlash, "/", "/", "/"},
+	{ui.KeySemicolon, ";", ";", ";"},
+	{ui.KeyQuote, "'", "'", "'"},
+	{ui.KeyBracketLeft, "[", "[", "["},
+	{ui.KeyBracketRight, "]", "]", "]"},
+	{ui.KeyBackslash, "\\", "\\", "\\"},
+	{ui.KeyBackquote, "`", "`", "`"},
+}
+
+var (
+	shortcutKeyToInfo   = make(map[ui.Key]shortcutKeyInfo, len(shortcutKeyTable))
+	shortcutTokenToInfo = make(map[string]shortcutKeyInfo, len(shortcutKeyTable))
+)
+
+func init() {
+	for _, info := range shortcutKeyTable {
+		shortcutKeyToInfo[info.key] = info
+		shortcutTokenToInfo[info.token] = info
+	}
+}
+
+// shortcutRuntimeOS defaults to runtime.GOOS; tests may override it to verify
+// cross-platform key-capture handling (such as rejecting ui.Super on Windows/Linux).
+var shortcutRuntimeOS = func() string { return runtime.GOOS }
+
+func isShortcutFunctionKey(k ui.Key) bool {
+	return k >= ui.KeyF1 && k <= ui.KeyF12
+}
+
+// isUnsupportedShortcutCaptureModsForOS reports whether mods contains a
+// modifier that cannot be represented canonically on goos (namely ui.Super on
+// non-darwin hosts, where ui.Cmd aliases ui.Ctrl and ui.Super is the Win/Meta key).
+func isUnsupportedShortcutCaptureModsForOS(goos string, mods ui.Modifiers) bool {
+	return goos != "darwin" && mods&ui.Super != 0
+}
+
+// IsMenuAcceleratorEligible reports whether b can be safely attached to an OS
+// menu bar item (must carry a non-Shift modifier or be a function key).
+func (b ShortcutBinding) IsMenuAcceleratorEligible() bool {
+	if b.IsEmpty() {
+		return false
+	}
+	mods := normalizeShortcutModifiers(b.Mods)
+	return mods&(ui.Cmd|ui.Ctrl|ui.Alt) != 0 || isShortcutFunctionKey(b.Key)
+}
+
+// normalizeShortcutModifiers strips unknown modifier bits.
+func normalizeShortcutModifiers(mods ui.Modifiers) ui.Modifiers {
+	return mods & (ui.Cmd | ui.Ctrl | ui.Alt | ui.Shift)
+}
+
+// String formats b into its canonical lowercase persistence token, such as
+// "cmd+shift+m", "shift+r", "[", "space", or "" when unbound.
+func (b ShortcutBinding) String() string {
+	if b.Key == ui.KeyUnknown {
+		return ""
+	}
+	info, ok := shortcutKeyToInfo[b.Key]
+	if !ok {
+		return ""
+	}
+	mods := normalizeShortcutModifiers(b.Mods)
+	var parts []string
+	if mods&ui.Cmd != 0 {
+		parts = append(parts, "cmd")
+	} else if mods&ui.Ctrl != 0 {
+		parts = append(parts, "ctrl")
+	}
+	if mods&ui.Alt != 0 {
+		parts = append(parts, "alt")
+	}
+	if mods&ui.Shift != 0 {
+		parts = append(parts, "shift")
+	}
+	parts = append(parts, info.token)
+	return strings.Join(parts, "+")
+}
+
+// DisplayString formats b for the running platform's UI badges.
+func (b ShortcutBinding) DisplayString() string {
+	return b.DisplayStringForOS(runtime.GOOS)
+}
+
+// DisplayStringForOS formats b for the named GOOS ("darwin" uses macOS glyphs).
+func (b ShortcutBinding) DisplayStringForOS(goos string) string {
+	if b.Key == ui.KeyUnknown {
+		return ""
+	}
+	info, ok := shortcutKeyToInfo[b.Key]
+	if !ok {
+		return ""
+	}
+	mods := normalizeShortcutModifiers(b.Mods)
+	if goos == "darwin" {
+		var sb strings.Builder
+		if mods&ui.Ctrl != 0 && ui.Ctrl != ui.Cmd {
+			sb.WriteString("⌃")
+		}
+		if mods&ui.Alt != 0 {
+			sb.WriteString("⌥")
+		}
+		if mods&ui.Shift != 0 {
+			sb.WriteString("⇧")
+		}
+		if mods&ui.Cmd != 0 {
+			sb.WriteString("⌘")
+		}
+		sb.WriteString(info.display)
+		return sb.String()
+	}
+	var parts []string
+	if mods&(ui.Cmd|ui.Ctrl) != 0 {
+		parts = append(parts, "Ctrl")
+	}
+	if mods&ui.Alt != 0 {
+		parts = append(parts, "Alt")
+	}
+	if mods&ui.Shift != 0 {
+		parts = append(parts, "Shift")
+	}
+	parts = append(parts, info.display)
+	return strings.Join(parts, "+")
+}
+
+// MenuAccelerator formats b for mygo.MenuItem.Accelerator ("" when unbound).
+func (b ShortcutBinding) MenuAccelerator() string {
+	if b.Key == ui.KeyUnknown {
+		return ""
+	}
+	info, ok := shortcutKeyToInfo[b.Key]
+	if !ok {
+		return ""
+	}
+	mods := normalizeShortcutModifiers(b.Mods)
+	var parts []string
+	if mods&ui.Cmd != 0 {
+		parts = append(parts, "CmdOrCtrl")
+	} else if mods&ui.Ctrl != 0 {
+		parts = append(parts, "Ctrl")
+	}
+	if mods&ui.Alt != 0 {
+		parts = append(parts, "Alt")
+	}
+	if mods&ui.Shift != 0 {
+		parts = append(parts, "Shift")
+	}
+	parts = append(parts, info.accel)
+	return strings.Join(parts, "+")
+}
+
+// ParseShortcutBinding parses a canonical shortcut binding string such as
+// "cmd+shift+m", "shift+r", "[", "space", or "" (unbound).
+func ParseShortcutBinding(raw string) (ShortcutBinding, error) {
+	if raw == "" {
+		return ShortcutBinding{}, nil
+	}
+	for _, r := range raw {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return ShortcutBinding{}, fmt.Errorf("invalid shortcut %q: unexpected whitespace or control char", raw)
+		}
+	}
+	parts := strings.Split(raw, "+")
+	if len(parts) == 0 || len(parts) > 5 {
+		return ShortcutBinding{}, fmt.Errorf("invalid shortcut %q", raw)
+	}
+	keyTok := parts[len(parts)-1]
+	info, ok := shortcutTokenToInfo[keyTok]
+	if !ok {
+		return ShortcutBinding{}, fmt.Errorf("invalid shortcut key %q", keyTok)
+	}
+	var mods ui.Modifiers
+	lastRank := 0
+	hasCmd := false
+	hasCtrl := false
+	for _, modTok := range parts[:len(parts)-1] {
+		var rank int
+		var bit ui.Modifiers
+		switch modTok {
+		case "cmd":
+			rank, bit = 1, ui.Cmd
+			hasCmd = true
+		case "ctrl":
+			rank, bit = 2, ui.Ctrl
+			hasCtrl = true
+		case "alt":
+			rank, bit = 3, ui.Alt
+		case "shift":
+			rank, bit = 4, ui.Shift
+		default:
+			return ShortcutBinding{}, fmt.Errorf("invalid shortcut modifier %q", modTok)
+		}
+		if rank <= lastRank {
+			return ShortcutBinding{}, fmt.Errorf("non-canonical modifier order in %q", raw)
+		}
+		lastRank = rank
+		mods |= bit
+	}
+	if hasCmd && hasCtrl {
+		return ShortcutBinding{}, fmt.Errorf("invalid shortcut %q: cannot combine cmd and ctrl", raw)
+	}
+	return ShortcutBinding{Mods: mods, Key: info.key}, nil
+}
+
+// IsReservedShortcut reports whether b is reserved and non-rebindable in scope.
+func IsReservedShortcut(scope ShortcutScope, b ShortcutBinding) (bool, string) {
+	if b.IsEmpty() {
+		return false, ""
+	}
+	if _, ok := shortcutKeyToInfo[b.Key]; !ok {
+		return true, "该系统保留快捷键不可修改"
+	}
+	switch b.Key {
+	case ui.KeyEscape, ui.KeyEnter, ui.KeyTab, ui.KeyBackspace:
+		return true, "该系统保留快捷键不可修改"
+	}
+	mods := normalizeShortcutModifiers(b.Mods)
+	if ui.Cmd != ui.Ctrl && mods&ui.Cmd != 0 && mods&ui.Ctrl != 0 {
+		return true, "该系统保留快捷键不可修改"
+	}
+	if mods == ui.Cmd || mods == ui.Ctrl {
+		switch b.Key {
+		case ui.KeyQ, ui.KeyW, ui.KeyC, ui.KeyV, ui.KeyX, ui.KeyA, ui.KeyZ:
+			return true, "该系统保留快捷键不可修改"
+		}
+	}
+	if scope == ScopePlayer {
+		if mods == 0 && b.Key >= ui.Key0 && b.Key <= ui.Key9 {
+			return true, "播放器中数字键 0-9 保留用于频道号快速切台"
+		}
+		// Fixed playerView commands for screenshots and picture/loop controls.
+		// Keep in sync with validateCanonicalBackupShortcut.
+		switch b.String() {
+		case "s", "shift+r", "shift+h", "shift+v", "shift+c",
+			"alt+=", "alt+-", "alt+0", "l", "[", "]", `\`:
+			return true, "该快捷键已保留给播放器内置操作"
+		}
+	}
+	return false, ""
+}
+
+// shortcutRegistry manages effective bindings and override-only persistence for
+// all cataloged Main Window and Player Window actions.
+type shortcutRegistry struct {
+	overrides map[string]ShortcutBinding
+}
+
+func newShortcutRegistry() *shortcutRegistry {
+	return &shortcutRegistry{
+		overrides: make(map[string]ShortcutBinding),
+	}
+}
+
+// Actions returns all cataloged actions in scope in deterministic display order.
+func (r *shortcutRegistry) Actions(scope ShortcutScope) []ShortcutAction {
+	var out []ShortcutAction
+	for _, act := range defaultShortcutCatalog {
+		if act.Scope == scope {
+			out = append(out, act)
+		}
+	}
+	return out
+}
+
+// ActionByID looks up a catalog action by ID.
+func (r *shortcutRegistry) ActionByID(actionID string) (ShortcutAction, bool) {
+	act, ok := shortcutActionIndex[actionID]
+	return act, ok
+}
+
+// BindingFor returns the effective binding for actionID (override if set, else default).
+func (r *shortcutRegistry) BindingFor(actionID string) ShortcutBinding {
+	if r != nil {
+		if b, ok := r.overrides[actionID]; ok {
+			return b
+		}
+	}
+	if act, ok := shortcutActionIndex[actionID]; ok {
+		return act.Default
+	}
+	return ShortcutBinding{}
+}
+
+// IsOverridden reports whether actionID currently differs from its default binding.
+func (r *shortcutRegistry) IsOverridden(actionID string) bool {
+	if r == nil {
+		return false
+	}
+	_, ok := r.overrides[actionID]
+	return ok
+}
+
+// HasOverrides reports whether any action has a custom override.
+func (r *shortcutRegistry) HasOverrides() bool {
+	return r != nil && len(r.overrides) > 0
+}
+
+// collapseShortcutCtrlToCmd normalizes modifiers and maps ui.Ctrl to ui.Cmd so
+// intra-scope conflict checks stay symmetric with validateBackupShortcutsSetting
+// across macOS (ui.Cmd != ui.Ctrl) and Windows/Linux (ui.Cmd == ui.Ctrl).
+func collapseShortcutCtrlToCmd(b ShortcutBinding) ShortcutBinding {
+	if b.IsEmpty() {
+		return ShortcutBinding{}
+	}
+	mods := normalizeShortcutModifiers(b.Mods)
+	if mods&ui.Ctrl != 0 {
+		mods = (mods &^ ui.Ctrl) | ui.Cmd
+	}
+	return ShortcutBinding{Mods: mods, Key: b.Key}
+}
+
+// FindConflict checks whether binding is already bound to another action in scope.
+func (r *shortcutRegistry) FindConflict(scope ShortcutScope, binding ShortcutBinding, excludeActionID string) (ShortcutAction, bool) {
+	if binding.IsEmpty() {
+		return ShortcutAction{}, false
+	}
+	target := collapseShortcutCtrlToCmd(binding)
+	for _, act := range defaultShortcutCatalog {
+		if act.Scope != scope || act.ID == excludeActionID {
+			continue
+		}
+		eff := r.BindingFor(act.ID)
+		if !eff.IsEmpty() && collapseShortcutCtrlToCmd(eff) == target {
+			return act, true
+		}
+	}
+	return ShortcutAction{}, false
+}
+
+// SetBinding assigns binding to actionID (or unbinds when binding.IsEmpty()),
+// enforcing reserved key guards and intra-scope conflict detection.
+func (r *shortcutRegistry) SetBinding(actionID string, binding ShortcutBinding) error {
+	act, ok := shortcutActionIndex[actionID]
+	if !ok {
+		return ErrShortcutUnknownAction
+	}
+	binding.Mods = normalizeShortcutModifiers(binding.Mods)
+	if binding.IsEmpty() {
+		binding.Mods = 0
+	}
+	if reserved, reason := IsReservedShortcut(act.Scope, binding); reserved {
+		return &ShortcutReservedError{Scope: act.Scope, Binding: binding, ReasonKey: reason}
+	}
+	if conflict, exists := r.FindConflict(act.Scope, binding, actionID); exists {
+		return &ShortcutConflictError{
+			Scope:              act.Scope,
+			Binding:            binding,
+			ExistingActionID:   conflict.ID,
+			ExistingActionName: conflict.Label,
+		}
+	}
+	r.setOverrideLocked(act, binding)
+	return nil
+}
+
+// ReplaceBinding assigns binding to actionID and unbinds any conflicting action
+// in the same scope ("替换原有绑定").
+func (r *shortcutRegistry) ReplaceBinding(actionID string, binding ShortcutBinding) error {
+	act, ok := shortcutActionIndex[actionID]
+	if !ok {
+		return ErrShortcutUnknownAction
+	}
+	binding.Mods = normalizeShortcutModifiers(binding.Mods)
+	if binding.IsEmpty() {
+		binding.Mods = 0
+	}
+	if reserved, reason := IsReservedShortcut(act.Scope, binding); reserved {
+		return &ShortcutReservedError{Scope: act.Scope, Binding: binding, ReasonKey: reason}
+	}
+	if !binding.IsEmpty() {
+		target := collapseShortcutCtrlToCmd(binding)
+		for _, other := range defaultShortcutCatalog {
+			if other.Scope != act.Scope || other.ID == actionID {
+				continue
+			}
+			eff := r.BindingFor(other.ID)
+			if !eff.IsEmpty() && collapseShortcutCtrlToCmd(eff) == target {
+				r.setOverrideLocked(other, ShortcutBinding{})
+			}
+		}
+	}
+	r.setOverrideLocked(act, binding)
+	return nil
+}
+
+func (r *shortcutRegistry) setOverrideLocked(act ShortcutAction, binding ShortcutBinding) {
+	if r.overrides == nil {
+		r.overrides = make(map[string]ShortcutBinding)
+	}
+	if binding == act.Default {
+		delete(r.overrides, act.ID)
+		return
+	}
+	r.overrides[act.ID] = binding
+}
+
+// ResetAction reverts a single action back to its default binding. If another
+// action in the same scope currently occupies that default binding, that other
+// action is unbound so intra-scope uniqueness stays intact.
+func (r *shortcutRegistry) ResetAction(actionID string) bool {
+	act, ok := shortcutActionIndex[actionID]
+	if !ok || r == nil {
+		return false
+	}
+	if !r.IsOverridden(actionID) {
+		return false
+	}
+	if conflict, exists := r.FindConflict(act.Scope, act.Default, actionID); exists {
+		r.setOverrideLocked(conflict, ShortcutBinding{})
+	}
+	delete(r.overrides, actionID)
+	return true
+}
+
+// ResetAll clears every override, restoring the full default catalog.
+func (r *shortcutRegistry) ResetAll() bool {
+	if r == nil || len(r.overrides) == 0 {
+		return false
+	}
+	clear(r.overrides)
+	return true
+}
+
+// OverridesMap returns a fresh map containing ONLY non-default overrides
+// (actionID -> canonical binding string; "" means explicitly unbound).
+func (r *shortcutRegistry) OverridesMap() map[string]string {
+	if r == nil || len(r.overrides) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(r.overrides))
+	for id, b := range r.overrides {
+		act, ok := shortcutActionIndex[id]
+		if !ok || b == act.Default {
+			continue
+		}
+		out[id] = b.String()
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// MarshalOverrides encodes ONLY non-default overrides as JSON, returning ""
+// when no overrides are active so callers delete the kv_settings key.
+func (r *shortcutRegistry) MarshalOverrides() (string, error) {
+	m := r.OverridesMap()
+	if len(m) == 0 {
+		return "", nil
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return "", err
+	}
+	return string(raw), nil
+}
+
+// LoadOverridesJSON replaces the registry's overrides from a persisted JSON
+// map, validating every entry against the catalog, reserved keys, and
+// intra-scope uniqueness. Invalid or conflicting entries are skipped so a
+// corrupt row cannot break startup.
+func (r *shortcutRegistry) LoadOverridesJSON(raw string) error {
+	if r == nil {
+		return nil
+	}
+	clear(r.overrides)
+	raw = strings.TrimSpace(raw)
+	if raw == "" || raw == "null" {
+		return nil
+	}
+	var parsed map[string]string
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return err
+	}
+	// Apply unbinds first so swapped bindings (e.g. A->B, B->A) never trigger
+	// transient collisions while loading.
+	candidate := make(map[string]ShortcutBinding, len(parsed))
+	for id, val := range parsed {
+		act, ok := shortcutActionIndex[id]
+		if !ok {
+			continue
+		}
+		b, err := ParseShortcutBinding(val)
+		if err != nil {
+			continue
+		}
+		b.Mods = normalizeShortcutModifiers(b.Mods)
+		if reserved, _ := IsReservedShortcut(act.Scope, b); reserved {
+			continue
+		}
+		candidate[id] = b
+	}
+	// Resolve effective map per scope and drop any duplicate bindings cleanly.
+	usedByScope := map[ShortcutScope]map[ShortcutBinding]string{
+		ScopeMain:   make(map[ShortcutBinding]string),
+		ScopePlayer: make(map[ShortcutBinding]string),
+	}
+	// Reserve defaults of un-overridden actions first so an override cannot
+	// silently shadow a default that wasn't rebound/unbound.
+	for _, act := range defaultShortcutCatalog {
+		if _, hasOverride := candidate[act.ID]; !hasOverride && !act.Default.IsEmpty() {
+			usedByScope[act.Scope][collapseShortcutCtrlToCmd(act.Default)] = act.ID
+		}
+	}
+	for _, act := range defaultShortcutCatalog {
+		b, hasOverride := candidate[act.ID]
+		if !hasOverride {
+			continue
+		}
+		if b.IsEmpty() {
+			r.setOverrideLocked(act, ShortcutBinding{})
+			continue
+		}
+		collapsed := collapseShortcutCtrlToCmd(b)
+		if _, taken := usedByScope[act.Scope][collapsed]; taken {
+			continue
+		}
+		usedByScope[act.Scope][collapsed] = act.ID
+		r.setOverrideLocked(act, b)
+	}
+	return nil
+}
+
+// shortcutReg returns a's live shortcut registry, automatically refreshing from
+// SQLite whenever a.storeEpoch advances (for example after a backup restore).
+func (a *app) shortcutReg() *shortcutRegistry {
+	if a == nil {
+		return newShortcutRegistry()
+	}
+	if a.shortcuts == nil {
+		a.shortcuts = newShortcutRegistry()
+	}
+	if a.store != nil {
+		epoch := a.storeEpoch.Load()
+		if !a.shortcutsLoaded || a.shortcutsEpoch != epoch {
+			a.loadShortcutsFromStore()
+		}
+	}
+	return a.shortcuts
+}
+
+func (a *app) loadShortcutsFromStore() {
+	if a == nil {
+		return
+	}
+	if a.shortcuts == nil {
+		a.shortcuts = newShortcutRegistry()
+	}
+	if a.store == nil {
+		a.shortcutsLoaded = true
+		return
+	}
+	epoch := a.storeEpoch.Load()
+	raw, ok, err := a.store.GetSetting(kvKeyShortcuts)
+	if err != nil || !ok {
+		a.shortcuts.ResetAll()
+	} else {
+		_ = a.shortcuts.LoadOverridesJSON(raw)
+	}
+	a.shortcutsEpoch = epoch
+	a.shortcutsLoaded = true
+}
+
+// persistShortcuts writes ONLY non-default overrides to kv_settings under
+// "shortcuts_v1", deleting the key when all bindings are at their defaults.
+func (a *app) persistShortcuts() {
+	if a == nil || a.store == nil {
+		return
+	}
+	expectedEpoch := a.storeEpoch.Load()
+	if a.storeRestorePending.Load() {
+		return
+	}
+	finish, err := a.beginUIStoreBarrier("")
+	if err != nil {
+		return
+	}
+	defer finish()
+	if a.storeRestorePending.Load() || a.storeEpoch.Load() != expectedEpoch {
+		return
+	}
+	encoded, err := a.shortcutReg().MarshalOverrides()
+	if err != nil {
+		log.Printf("kankan: 序列化快捷键配置失败: %v", err)
+		return
+	}
+	if encoded == "" {
+		if err := a.store.DeleteSetting(kvKeyShortcuts); err != nil {
+			log.Printf("kankan: 清除快捷键配置失败: %v", err)
+		}
+		return
+	}
+	if err := a.store.SetSetting(kvKeyShortcuts, encoded); err != nil {
+		log.Printf("kankan: 保存快捷键配置失败: %v", err)
+	}
+}
+
+// bindMainShortcut registers a ScopeMain shortcut through the custom registry.
+// When bound to a bare or Shift-only key (no Cmd/Ctrl/Alt modifier), it yields
+// to focused text inputs so normal typing is never hijacked.
+func (a *app) bindMainShortcut(c *ui.Context, actionID string, fn func()) {
+	if c == nil || fn == nil {
+		return
+	}
+	b := a.shortcutReg().BindingFor(actionID)
+	if b.IsEmpty() {
+		return
+	}
+	bareOrShiftOnly := normalizeShortcutModifiers(b.Mods)&^ui.Shift == 0
+	if bareOrShiftOnly && c.FocusTakesText() {
+		return
+	}
+	c.OnShortcut(b.Mods, b.Key, func() {
+		if bareOrShiftOnly && c.FocusTakesText() {
+			return
+		}
+		fn()
+	})
+}
+
+// bindPlayerShortcut registers a ScopePlayer shortcut through the custom
+// registry, preserving the menuWasOpen guard.
+func (a *app) bindPlayerShortcut(c *ui.Context, menuWasOpen bool, actionID string, fn func()) {
+	if c == nil || fn == nil || menuWasOpen {
+		return
+	}
+	b := a.shortcutReg().BindingFor(actionID)
+	if b.IsEmpty() {
+		return
+	}
+	c.OnShortcut(b.Mods, b.Key, fn)
+}
+
+// isShortcutBindingFreeInScope reports whether b is unassigned in scope (used
+// for secondary compatibility aliases like Cmd+Alt+S, F11, and Shift+=).
+func (a *app) isShortcutBindingFreeInScope(scope ShortcutScope, b ShortcutBinding) bool {
+	_, taken := a.shortcutReg().FindConflict(scope, b, "")
+	return !taken
+}
+
+// notifyShortcutsMenuBarChanged rebuilds the OS menu bar so its accelerators
+// match the live shortcut registry and suppress themselves while recording.
+func (a *app) notifyShortcutsMenuBarChanged() {
+	if a == nil || a.isShuttingDown() {
+		return
+	}
+	if v, ok := windowManagers.Load(a); ok {
+		if m, _ := v.(*windowManager); m != nil && !m.quitting.Load() {
+			rebuildMenuBar(m)
+		}
+	}
+}
+
+// startShortcutRecording arms the key-capture recorder for actionID and
+// rebuilds the OS menu bar without shortcut accelerators so native menu items
+// cannot swallow chords being recorded.
+func (a *app) startShortcutRecording(actionID string) {
+	if a == nil {
+		return
+	}
+	a.shortcutConflict = nil
+	a.shortcutConflictActionID = ""
+	a.shortcutError = ""
+	if a.shortcutRecordingID == actionID {
+		return
+	}
+	a.shortcutRecordingID = actionID
+	a.notifyShortcutsMenuBarChanged()
+}
+
+// rejectUnsupportedShortcutCapture ends an active capture when the user presses
+// a platform-unsupported modifier (such as the Windows/Super key on non-darwin)
+// and displays the reserved-key banner without altering the existing binding.
+func (a *app) rejectUnsupportedShortcutCapture() {
+	if a == nil {
+		return
+	}
+	wasRecording := a.shortcutRecordingID != ""
+	a.shortcutRecordingID = ""
+	a.shortcutConflict = nil
+	a.shortcutConflictActionID = ""
+	a.shortcutError = "该系统保留快捷键不可修改"
+	if wasRecording {
+		a.notifyShortcutsMenuBarChanged()
+	}
+}
+
+// clearShortcutSettingsUIState resets any active key-capture recorder, conflict
+// banner, or reserved-key error in the Settings → 快捷键 pane.
+func (a *app) clearShortcutSettingsUIState() {
+	if a == nil {
+		return
+	}
+	wasRecording := a.shortcutRecordingID != ""
+	a.shortcutRecordingID = ""
+	a.shortcutConflict = nil
+	a.shortcutConflictActionID = ""
+	a.shortcutError = ""
+	if wasRecording {
+		a.notifyShortcutsMenuBarChanged()
+	}
+}
+
+// applyCapturedShortcut attempts to bind a captured key chord to actionID from
+// the Settings → 快捷键 recorder.
+func (a *app) applyCapturedShortcut(actionID string, binding ShortcutBinding) bool {
+	if a == nil {
+		return false
+	}
+	wasRecording := a.shortcutRecordingID != ""
+	a.shortcutRecordingID = ""
+	a.shortcutConflict = nil
+	a.shortcutConflictActionID = ""
+	a.shortcutError = ""
+
+	err := a.shortcutReg().SetBinding(actionID, binding)
+	if err == nil {
+		a.persistShortcuts()
+		a.notifyShortcutsMenuBarChanged()
+		a.invalidateWindowScope(winScopeMain | winScopePlayer | winScopeSettings)
+		return true
+	}
+	if wasRecording {
+		a.notifyShortcutsMenuBarChanged()
+	}
+	var reservedErr *ShortcutReservedError
+	if errors.As(err, &reservedErr) {
+		a.shortcutError = reservedErr.ReasonKey
+		return false
+	}
+	var conflictErr *ShortcutConflictError
+	if errors.As(err, &conflictErr) {
+		a.shortcutConflict = conflictErr
+		a.shortcutConflictActionID = actionID
+		return false
+	}
+	return false
+}
+
+// confirmReplaceShortcutConflict resolves an active conflict banner by
+// unbinding the previously conflicting action and applying the new binding.
+func (a *app) confirmReplaceShortcutConflict() bool {
+	if a == nil || a.shortcutConflict == nil || a.shortcutConflictActionID == "" {
+		return false
+	}
+	actionID := a.shortcutConflictActionID
+	binding := a.shortcutConflict.Binding
+	if err := a.shortcutReg().ReplaceBinding(actionID, binding); err != nil {
+		return false
+	}
+	a.clearShortcutSettingsUIState()
+	a.persistShortcuts()
+	a.notifyShortcutsMenuBarChanged()
+	a.invalidateWindowScope(winScopeMain | winScopePlayer | winScopeSettings)
+	return true
+}
+
+// unbindShortcutAction explicitly unbinds actionID and persists the change.
+func (a *app) unbindShortcutAction(actionID string) {
+	if a == nil {
+		return
+	}
+	a.clearShortcutSettingsUIState()
+	if err := a.shortcutReg().SetBinding(actionID, ShortcutBinding{}); err == nil {
+		a.persistShortcuts()
+		a.notifyShortcutsMenuBarChanged()
+		a.invalidateWindowScope(winScopeMain | winScopePlayer | winScopeSettings)
+	}
+}
+
+// resetShortcutAction restores one action to its default binding.
+func (a *app) resetShortcutAction(actionID string) {
+	if a == nil {
+		return
+	}
+	a.clearShortcutSettingsUIState()
+	if a.shortcutReg().ResetAction(actionID) {
+		a.persistShortcuts()
+		a.notifyShortcutsMenuBarChanged()
+		a.invalidateWindowScope(winScopeMain | winScopePlayer | winScopeSettings)
+	}
+}
+
+// resetAllShortcuts restores every action to its default binding and removes
+// the shortcuts_v1 setting key.
+func (a *app) resetAllShortcuts() {
+	if a == nil {
+		return
+	}
+	a.clearShortcutSettingsUIState()
+	a.shortcutReg().ResetAll()
+	a.persistShortcuts()
+	a.notifyShortcutsMenuBarChanged()
+	a.invalidateWindowScope(winScopeMain | winScopePlayer | winScopeSettings)
+}

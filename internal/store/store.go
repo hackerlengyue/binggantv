@@ -3744,13 +3744,26 @@ func (s *Store) DeleteSetting(key string) error {
 		s.settingsMu.Lock()
 		defer s.settingsMu.Unlock()
 	}
+	return s.deleteSettings(key)
+}
+
+// ResetUIPreferences clears app preferences and shortcut overrides together.
+func (s *Store) ResetUIPreferences() error {
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	return s.deleteSettings(uiStateSettingKey, shortcutsSettingKey)
+}
+
+func (s *Store) deleteSettings(keys ...string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.Exec(`DELETE FROM kv_settings WHERE k = ?`, key); err != nil {
-		return err
+	for _, key := range keys {
+		if _, err := tx.Exec(`DELETE FROM kv_settings WHERE k = ?`, key); err != nil {
+			return err
+		}
 	}
 	next, err := bumpUIStateRevisionTx(tx)
 	if err != nil {

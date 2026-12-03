@@ -2184,3 +2184,30 @@ func TestBackupRestoreClampsPlaybackVolumeBeforePersisting(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateBackupShortcutsSettingCrossPlatformCmdCtrlAliasing(t *testing.T) {
+	// Reject simultaneous cmd+ctrl modifiers.
+	if err := ValidateBackupShortcutsSetting(`{"main.refresh":"cmd+ctrl+k"}`); err == nil {
+		t.Fatal("expected cmd+ctrl+k to be rejected")
+	}
+
+	// Reject ctrl+f when main.focus_search keeps default cmd+f (collides on Windows/Linux).
+	if err := ValidateBackupShortcutsSetting(`{"main.refresh":"ctrl+f"}`); err == nil {
+		t.Fatal("expected ctrl+f colliding with default cmd+f to be rejected")
+	}
+
+	// Reject cmd+k and ctrl+k assigned to two actions in the same scope.
+	if err := ValidateBackupShortcutsSetting(`{"main.refresh":"cmd+k","main.add_config":"ctrl+k"}`); err == nil {
+		t.Fatal("expected same-scope cmd+k and ctrl+k collision to be rejected")
+	}
+
+	// Accept ctrl+f on main.refresh once main.focus_search is explicitly unbound.
+	if err := ValidateBackupShortcutsSetting(`{"main.focus_search":"","main.refresh":"ctrl+f"}`); err != nil {
+		t.Fatalf("expected ctrl+f with main.focus_search unbound to succeed, got: %v", err)
+	}
+
+	// Accept cmd+k in ScopeMain and ctrl+k in ScopePlayer (distinct scopes).
+	if err := ValidateBackupShortcutsSetting(`{"main.refresh":"cmd+k","player.reconnect":"ctrl+k"}`); err != nil {
+		t.Fatalf("expected cross-scope cmd+k / ctrl+k to succeed, got: %v", err)
+	}
+}
