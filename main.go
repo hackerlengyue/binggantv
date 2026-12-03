@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -1282,6 +1283,12 @@ type app struct {
 	selectedFilter         string
 	searchQuery            string // channel page search
 	favSearchQuery         string // favorites page search
+	favGroupFilter         string // favorites page group filter ("" = all, favGroupUngroupedFilter = ungrouped)
+	favGroupModalOpen      bool
+	favGroupModalKey       string
+	favGroupModalName      string
+	favGroupModalVal       string
+	favGroupModalErr       string
 	cfgSearchQuery         string // configs page search
 	globalSearchQuery      string // 聚合搜索 page search
 	toolbarSearchHandle    ui.Handle
@@ -5676,8 +5683,9 @@ func filterOptionsForConfig(cfg *model.Config) []filterTabOption {
 		return opts
 	}
 	banned := groupSet(cfg.BanCategoryList)
-	seen := make(map[string]bool, len(cfg.CategoryList))
-	for _, cat := range cfg.CategoryList {
+	orderedCats := cfg.OrderedCategories()
+	seen := make(map[string]bool, len(orderedCats))
+	for _, cat := range orderedCats {
 		if banned[cat] || seen[cat] {
 			continue
 		}
@@ -5991,6 +5999,7 @@ func cloneConfig(cfg *model.Config) *model.Config {
 	cp := *cfg
 	cp.URLTvgs = slices.Clone(cfg.URLTvgs)
 	cp.CategoryList = slices.Clone(cfg.CategoryList)
+	cp.CategoryMap = maps.Clone(cfg.CategoryMap)
 	cp.BanCategoryList = slices.Clone(cfg.BanCategoryList)
 	cp.MergeSourceIDs = slices.Clone(cfg.MergeSourceIDs)
 	if cfg.Headers != nil {
@@ -6024,6 +6033,7 @@ func shallowCloneConfig(cfg *model.Config) *model.Config {
 	cp := *cfg
 	cp.URLTvgs = slices.Clone(cfg.URLTvgs)
 	cp.CategoryList = slices.Clone(cfg.CategoryList)
+	cp.CategoryMap = maps.Clone(cfg.CategoryMap)
 	cp.BanCategoryList = slices.Clone(cfg.BanCategoryList)
 	cp.MergeSourceIDs = slices.Clone(cfg.MergeSourceIDs)
 	if cfg.Headers != nil {
@@ -6224,7 +6234,7 @@ func (a *app) applyRefreshResult(targetID string, startRev uint64, depSnap map[s
 	// Replace the FULL set of provider-owned fields (including cleared/empty values),
 	// preserving user-owned Title, EPGURL, Selected, Archive, Seq, Headers, RefreshInterval, etc.
 	updated.Channels = nextChannels
-	updated.CategoryList = slices.Clone(refreshed.CategoryList)
+	updated.CategoryList = model.ApplyCategoryOrder(refreshed.CategoryList, cur.CategoryMap)
 	updated.URLTvgs = slices.Clone(refreshed.URLTvgs)
 	updated.Catchup = refreshed.Catchup
 	updated.CatchupSource = refreshed.CatchupSource
@@ -6284,7 +6294,7 @@ func (a *app) prepareRefreshedConfig(st *store.Store, epoch uint64, base, refres
 	// Replace the FULL set of provider-owned fields (including cleared/empty values),
 	// preserving user-owned Title, EPGURL, Selected, Archive, Seq, Headers, RefreshInterval, etc.
 	updated.Channels = nextChannels
-	updated.CategoryList = slices.Clone(refreshed.CategoryList)
+	updated.CategoryList = model.ApplyCategoryOrder(refreshed.CategoryList, base.CategoryMap)
 	updated.URLTvgs = slices.Clone(refreshed.URLTvgs)
 	updated.Catchup = refreshed.Catchup
 	updated.CatchupSource = refreshed.CatchupSource
@@ -9088,8 +9098,211 @@ func (a *app) renderHomeGroupPopover(c *ui.Context, cfg *model.Config, pop *home
 	})
 }
 
+const favGroupUngroupedFilter = "\x00ungrouped"
+
+type favGroupOption struct {
+	value string // "" = all, favGroupUngroupedFilter = ungrouped, else group name
+	label string
+	count int
+}
+
+type favGroupPopoverState struct {
+	open  bool
+	query string
+}
+
+func favGroupPopover(c *ui.Context) *favGroupPopoverState {
+	return ui.Local(c.Root(), "fav-group-popover-state", func() favGroupPopoverState { return favGroupPopoverState{} })
+}
+
+func favoriteGroupBucket(ch model.Channel) string {
+	if ch == nil {
+		return favGroupUngroupedFilter
+	}
+	g := strings.TrimSpace(ch[model.KeyGroupTitle])
+	if g == "" || g == model.DefaultUncategorizedGroup {
+		return favGroupUngroupedFilter
+	}
+	return g
+}
+
+func (a *app) favoriteGroupOptions() ([]favGroupOption, bool) {
+	total := len(a.favorites)
+	counts := make(map[string]int)
+	var order []string
+	ungrouped := 0
+	for _, fav := range a.favorites {
+		bucket := favoriteGroupBucket(fav.Channel)
+		if bucket == favGroupUngroupedFilter {
+			ungrouped++
+			continue
+		}
+		if _, seen := counts[bucket]; !seen {
+			order = append(order, bucket)
+		}
+		counts[bucket]++
+	}
+	opts := make([]favGroupOption, 0, len(order)+2)
+	opts = append(opts, favGroupOption{value: "", label: "全部分组", count: total})
+	for _, g := range order {
+		opts = append(opts, favGroupOption{value: g, label: g, count: counts[g]})
+	}
+	if ungrouped > 0 {
+		opts = append(opts, favGroupOption{value: favGroupUngroupedFilter, label: "未分组", count: ungrouped})
+	}
+	activeValid := a.favGroupFilter == ""
+	if !activeValid {
+		for _, opt := range opts[1:] {
+			if opt.value == a.favGroupFilter {
+				activeValid = true
+				break
+			}
+		}
+	}
+	return opts, activeValid
+}
+
+func (a *app) renderFavoritesGroupPopover(c *ui.Context, narrow bool) {
+	tr := i18n.Translator(a.settings.language)
+	tk := lobeTokens(c)
+	pop := favGroupPopover(c)
+	opts, activeValid := a.favoriteGroupOptions()
+	if !activeValid {
+		a.favGroupFilter = ""
+	}
+	allLabel := tr("全部分组")
+	ungroupedLabel := tr("未分组")
+	curLabel := allLabel
+	switch a.favGroupFilter {
+	case "":
+		curLabel = allLabel
+	case favGroupUngroupedFilter:
+		curLabel = ungroupedLabel
+	default:
+		curLabel = a.favGroupFilter
+	}
+
+	triggerActive := a.favGroupFilter != "" || pop.open
+	var triggerEl ui.Element
+	if narrow {
+		triggerEl = action.ActionIcon(c.Key("fav-group-menu"), lucide.Filter(), action.ActionIconProps{
+			Variant:   action.ActionIconBorderless,
+			Active:    triggerActive,
+			BlockSize: 28,
+			GlyphSize: 15,
+			Title:     tr("收藏分组筛选"),
+		}).Shrink(0)
+	} else {
+		triggerEl = action.StyleButton(c, ui.ButtonBase(c.Key("fav-group-menu")), "", action.ButtonProps{
+			Variant: action.Filled,
+			Size:    theme.Small,
+		}).PaddingX(9).Gap(5).MaxWidth(136).Shrink(0).
+			Label(tr("收藏分组筛选")).
+			Tooltip(tr("切换收藏分组"))
+		if triggerActive {
+			triggerEl.Border(1, tk.Border)
+		}
+		triggerEl.Children(func() {
+			ui.Text(c, curLabel).FontWeight(500).TextColor(tk.TextHeading).SingleLine().MinWidth(0).Shrink(1)
+			ui.Icon(c, lucide.ChevronDown()).FontSize(12).TextColor(tk.TextSecondary).Shrink(0)
+		})
+	}
+	if triggerEl.Clicked() {
+		pop.open = !pop.open
+		if pop.open {
+			pop.query = ""
+		}
+	}
+
+	ui.PopoverBase(c.Key("fav-group-popover"), triggerEl, &pop.open, func(panel ui.Element) {
+		panel.Width(256).Margin(6, 0, 0, 0).Padding(10).Gap(8).
+			Radius(tk.BorderRadiusLG).Background(tk.BgElevated)
+		tk.Elevate(panel, theme.BoxShadowSecondary)
+		var submitted bool
+		panel.Children(func() {
+			if len(opts) > 6 {
+				label := tr("搜索分组")
+				search := field.SearchBar(c.Key("fav-group-search"), &pop.query, field.SearchBarProps{
+					Placeholder: label,
+					Variant:     field.InputFilled,
+					Size:        theme.Small,
+				}).Label(label).AutoFocus()
+				submitted = search.Submitted()
+				layout.Divider(c, layout.DividerProps{})
+			}
+			layout.ScrollArea(c.Key("fav-group-scroll"), layout.ScrollAreaProps{}, func() {
+				q := strings.ToLower(strings.TrimSpace(pop.query))
+				matched := 0
+				ui.Column(c).FillWidth().Gap(2).Children(func() {
+					for _, opt := range opts {
+						rowLabel := opt.label
+						switch opt.value {
+						case "":
+							rowLabel = allLabel
+						case favGroupUngroupedFilter:
+							rowLabel = ungroupedLabel
+						}
+						if q != "" && !strings.Contains(strings.ToLower(rowLabel), q) {
+							continue
+						}
+						matched++
+						isActive := a.favGroupFilter == opt.value
+						rowKey := opt.value
+						if rowKey == "" {
+							rowKey = "__all__"
+						} else if rowKey == favGroupUngroupedFilter {
+							rowKey = "__ungrouped__"
+						}
+						row := ui.ButtonBase(c.Key("fav-grp-"+rowKey)).
+							Row().FillWidth().Padding(7, 10).Radius(tk.BorderRadius).
+							AlignItems(ui.Center).Justify(ui.Start).Gap(8).
+							Cursor(ui.CursorPointer).Label(tr("分组：") + rowLabel)
+						switch {
+						case row.Pressed():
+							row.Background(tk.Fill)
+						case isActive:
+							row.Background(tk.FillSecondary)
+						case row.Hovered():
+							row.Background(tk.FillQuaternary)
+						}
+						row.Children(func() {
+							ui.Box(c).Size(14, 14).Center().Shrink(0).Children(func() {
+								if isActive {
+									ui.Icon(c, lucide.Check()).FontSize(13).TextColor(tk.Primary)
+								}
+							})
+							weight := 400
+							if isActive {
+								weight = 500
+							}
+							ui.Text(c, rowLabel).FontSize(13).FontWeight(weight).TextColor(tk.Text).Grow(1).MinWidth(0).SingleLine()
+							ui.Text(c, strconv.Itoa(opt.count)).FontSize(11).Font("monospace").TextColor(tk.TextDescription).Shrink(0).SingleLine()
+						})
+						if row.Clicked() || (submitted && matched == 1) {
+							a.favGroupFilter = opt.value
+							a.favSelectedID = ""
+							pop.open = false
+							pop.query = ""
+							return
+						}
+					}
+					if matched == 0 {
+						ui.Column(c).FillWidth().Padding(20, 8).Center().Children(func() {
+							ui.Text(c, tr("无匹配分组")).FontSize(12).TextColor(tk.TextDescription)
+						})
+					}
+				})
+			}).FillWidth().MaxHeight(300)
+		})
+	})
+}
+
 func (a *app) renderFavoritesToolbar(c *ui.Context) {
 	tr := i18n.Translator(a.settings.language)
+	narrow := a.isNarrowContentBar(c)
+	if len(a.favorites) > 0 {
+		a.renderFavoritesGroupPopover(c, narrow)
+	}
 	ui.Toolbar(c.Key("fav-toolbar"), func() {
 		if a.renderToolbarButton(c, "fav-sync", tr("同步收藏"), tr("刷新收藏列表"), "", lucide.RefreshCw(), false) {
 			a.refreshFavoritesAsync()

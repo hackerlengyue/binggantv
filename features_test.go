@@ -453,3 +453,157 @@ func TestDLNAReceiverAndControllerIntegration(t *testing.T) {
 	}
 	a.shutdown()
 }
+
+func TestChannelPinCategoryOrderRecentDeleteAndFavoritesGrouping(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+
+	cfg := &model.Config{
+		ID:    "cfg-org",
+		Title: "组织测试配置",
+		Type:  model.ConfigTypeLocal,
+		Channels: []model.Channel{
+			{model.KeyName: "隐藏频道", model.KeyURL: "https://example.test/h.m3u8", model.KeyGroupTitle: "隐藏"},
+			{model.KeyName: "央视1", model.KeyURL: "https://example.test/1.m3u8", model.KeyGroupTitle: "央视"},
+			{model.KeyName: "卫视1", model.KeyURL: "https://example.test/2.m3u8", model.KeyGroupTitle: "卫视"},
+			{model.KeyName: "体育1", model.KeyURL: "https://example.test/3.m3u8", model.KeyGroupTitle: "体育"},
+		},
+		CategoryList:    []string{"隐藏", "央视", "卫视", "体育"},
+		BanCategoryList: []string{"隐藏"},
+	}
+	if err := a.saveAndActivateConfig(cfg, true); err != nil {
+		t.Fatalf("save cfg-org: %v", err)
+	}
+
+	// 1. Channel Pin-to-Top preserves hidden banned prefix and moves channel to top visible slot.
+	live := a.findConfigByID("cfg-org")
+	sportsID := live.Channels[3].EntryID()
+	if err := a.pinChannelToTopInConfig("cfg-org", sportsID); err != nil {
+		t.Fatalf("pinChannelToTopInConfig: %v", err)
+	}
+	live = a.findConfigByID("cfg-org")
+	if live.Channels[0].Name() != "隐藏频道" || live.Channels[1].Name() != "体育1" || live.Channels[2].Name() != "央视1" || live.Channels[3].Name() != "卫视1" {
+		t.Fatalf("unexpected channel order after pin: %+v", live.Channels)
+	}
+	reloadedCfg, err := st.GetConfig("cfg-org")
+	if err != nil {
+		t.Fatalf("GetConfig after pin: %v", err)
+	}
+	if reloadedCfg.Channels[1].Name() != "体育1" {
+		t.Fatalf("expected persisted pinned channel at index 1, got %q", reloadedCfg.Channels[1].Name())
+	}
+
+	// 2. Category Management Reorder & Pin persists CategoryMap + updates Home filter stats + survives refresh.
+	a.pinCategoryToTop(live, "体育")
+	a.moveCategoryOrder(live, "卫视", -1) // order: 体育, 隐藏, 卫视, 央视
+	if live.CategoryList[0] != "体育" || live.CategoryMap["体育"] != 0 {
+		t.Fatalf("expected 体育 pinned to top, got list=%+v map=%+v", live.CategoryList, live.CategoryMap)
+	}
+	stats := a.toolbarFilterStatsFor(live)
+	// Banned "隐藏" is omitted; opts[0] is "全部频道", followed by 体育, 卫视, 央视.
+	if len(stats.opts) != 4 || stats.opts[1].value != "体育" || stats.opts[2].value != "卫视" || stats.opts[3].value != "央视" {
+		t.Fatalf("toolbarFilterStatsFor did not reflect custom category order: %+v", stats.opts)
+	}
+	// Remote refresh preserves custom order and appends newly arrived upstream categories.
+	refreshedOrder := model.ApplyCategoryOrder([]string{"央视", "卫视", "体育", "新闻"}, live.CategoryMap)
+	if len(refreshedOrder) != 4 || refreshedOrder[0] != "体育" || refreshedOrder[3] != "新闻" {
+		t.Fatalf("ApplyCategoryOrder after refresh = %+v", refreshedOrder)
+	}
+	// Exercise renderCategoryManageModal UI across frames.
+	a.openCategoryManageModal(live)
+	tt := ui.NewTester(a.view, 1080, 720)
+	tt.Frame()
+	if !tt.HasText("频道分类") || !tt.HasText("体育") {
+		t.Fatalf("expected category manage modal rendered, texts=%q", tt.Texts())
+	}
+	a.catModalOpen = false
+	tt.Frame()
+
+	// 3. Recently Played single-item removal deletes only the target item.
+	a.settings.showRecently = true
+	a.openChannelInPlayerFromConfig("cfg-org", live.Channels[1], live.Channels, 1)
+	a.openChannelInPlayerFromConfig("cfg-org", live.Channels[2], live.Channels, 2)
+	a.openChannelInPlayerFromConfig("cfg-org", live.Channels[3], live.Channels, 3)
+	if len(a.recentPlayed) != 3 {
+		t.Fatalf("expected 3 recently played items, got %d", len(a.recentPlayed))
+	}
+	targetKey := a.recentPlayed[1].Key
+	keepFirst := a.recentPlayed[0].Key
+	keepLast := a.recentPlayed[2].Key
+	if err := a.deleteRecentlyPlayedItem(targetKey); err != nil {
+		t.Fatalf("deleteRecentlyPlayedItem: %v", err)
+	}
+	if len(a.recentPlayed) != 2 || a.recentPlayed[0].Key != keepFirst || a.recentPlayed[1].Key != keepLast {
+		t.Fatalf("unexpected in-memory recentPlayed after single delete: %+v", a.recentPlayed)
+	}
+	dbRecents, err := st.ListRecentlyPlayed(10)
+	if err != nil || len(dbRecents) != 2 || dbRecents[0].Key != keepFirst || dbRecents[1].Key != keepLast {
+		t.Fatalf("unexpected SQLite recentPlayed after single delete: %+v err=%v", dbRecents, err)
+	}
+	tt.Frame()
+	if !tt.HasText("最近播放") {
+		t.Fatalf("expected Recently Played strip still visible with 2 items")
+	}
+
+	// 4. Favorites Pin-to-Top + Grouping filter + Group edit modal.
+	ungroupedCh := model.Channel{model.KeyName: "独立台", model.KeyURL: "https://example.test/solo.m3u8"}
+	_ = a.toggleFavoriteFromConfig(live, live.Channels[1]) // 体育1 (体育)
+	_ = a.toggleFavoriteFromConfig(live, live.Channels[2]) // 央视1 (央视)
+	_ = a.toggleFavoriteFromConfig(nil, ungroupedCh)       // 独立台 (ungrouped)
+	if len(a.favorites) != 3 {
+		t.Fatalf("expected 3 favorites, got %d", len(a.favorites))
+	}
+	lastFavKey := a.favorites[2].Key
+	a.pinFavoriteToTop(lastFavKey)
+	if a.favorites[0].Key != lastFavKey {
+		t.Fatalf("expected pinned favorite at index 0, got %+v", a.favorites)
+	}
+	reloadedFavs, err := st.ListFavorites()
+	if err != nil || reloadedFavs[0].Key != lastFavKey {
+		t.Fatalf("expected persisted pinned favorite at index 0, got %+v err=%v", reloadedFavs, err)
+	}
+
+	opts, valid := a.favoriteGroupOptions()
+	if !valid || len(opts) != 4 || opts[0].label != "全部分组" || opts[0].count != 3 || opts[3].value != favGroupUngroupedFilter || opts[3].count != 1 {
+		t.Fatalf("unexpected favoriteGroupOptions: valid=%v opts=%+v", valid, opts)
+	}
+	a.favGroupFilter = "体育"
+	proj := a.favoritesChannelsProjection()
+	if len(proj.items) != 1 || proj.items[0].Name() != "体育1" {
+		t.Fatalf("expected 1 favorite in 体育, got %+v", proj.items)
+	}
+	a.favGroupFilter = favGroupUngroupedFilter
+	proj = a.favoritesChannelsProjection()
+	if len(proj.items) != 1 || proj.items[0].Name() != "独立台" {
+		t.Fatalf("expected 1 ungrouped favorite, got %+v", proj.items)
+	}
+
+	// Move the ungrouped favorite into "自选" via modal helper; group filter auto-resets since ungrouped is now empty.
+	soloKey := proj.items[0].Key()
+	a.openFavoriteGroupModal(soloKey)
+	if !a.favGroupModalOpen || a.favGroupModalVal != "" {
+		t.Fatalf("expected empty prefill for ungrouped favorite, got open=%v val=%q", a.favGroupModalOpen, a.favGroupModalVal)
+	}
+	a.activeTab = "favorites"
+	tt.Frame()
+	if !tt.HasText("修改收藏分组") {
+		t.Fatalf("expected favorite group modal rendered, texts=%q", tt.Texts())
+	}
+	if err := a.updateFavoriteGroup(soloKey, "自选"); err != nil {
+		t.Fatalf("updateFavoriteGroup: %v", err)
+	}
+	a.favGroupModalOpen = false
+	proj = a.favoritesChannelsProjection()
+	if a.favGroupFilter != "" || len(proj.items) != 3 {
+		t.Fatalf("expected favGroupFilter auto-reset when last item left bucket, filter=%q count=%d", a.favGroupFilter, len(proj.items))
+	}
+	a.favGroupFilter = "自选"
+	proj = a.favoritesChannelsProjection()
+	if len(proj.items) != 1 || proj.items[0].Name() != "独立台" {
+		t.Fatalf("expected 独立台 in 自选, got %+v", proj.items)
+	}
+	tt.Frame()
+	if !tt.HasText("自选") {
+		t.Fatalf("expected toolbar to show active group 自选, texts=%q", tt.Texts())
+	}
+}

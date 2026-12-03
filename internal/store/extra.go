@@ -548,6 +548,23 @@ func (s *Store) ClearRecentlyPlayed() error {
 	return s.finishSensitiveWrite(err)
 }
 
+// DeleteRecentlyPlayed removes a single recently played entry by key.
+func (s *Store) DeleteRecentlyPlayed(key string) error {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM recently_play WHERE key = ?`, key); err != nil {
+		return err
+	}
+	return s.finishSensitiveWrite(tx.Commit())
+}
+
 // ListUserProxies returns all saved user proxies ordered by seq ASC, created_at ASC.
 func (s *Store) ListUserProxies() ([]model.UserProxy, error) {
 	rows, err := s.db.Query(
@@ -1320,6 +1337,99 @@ func (s *Store) ReorderFavorites(orderedKeys []string) error {
 		}
 	}
 	return s.finishSensitiveWrite(tx.Commit())
+}
+
+// UpdateFavoriteGroup atomically updates the group-title of an existing favorite without
+// changing its key, seq, or created_at. Passing an empty group clears group-title.
+func (s *Store) UpdateFavoriteGroup(key, group string) (model.Favorite, error) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		return model.Favorite{}, ErrFavoriteNotFound
+	}
+	group = strings.TrimSpace(group)
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return model.Favorite{}, err
+	}
+	defer tx.Rollback()
+
+	var chJSON string
+	var seq int
+	var createdUnix int64
+	err = tx.QueryRow(
+		`SELECT channel_json, seq, created_at FROM favorites WHERE key = ?`,
+		key,
+	).Scan(&chJSON, &seq, &createdUnix)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.Favorite{}, ErrFavoriteNotFound
+	}
+	if err != nil {
+		return model.Favorite{}, err
+	}
+	var ch model.Channel
+	if err := json.Unmarshal([]byte(chJSON), &ch); err != nil {
+		return model.Favorite{}, err
+	}
+	if ch == nil {
+		ch = model.Channel{}
+	}
+	if group == "" {
+		delete(ch, model.KeyGroupTitle)
+	} else {
+		ch[model.KeyGroupTitle] = group
+	}
+	ch.EnsureKey()
+	ch[model.KeyEntryID] = key
+	data, err := json.Marshal(ch)
+	if err != nil {
+		return model.Favorite{}, err
+	}
+	if _, err := tx.Exec(`UPDATE favorites SET channel_json = ? WHERE key = ?`, string(data), key); err != nil {
+		return model.Favorite{}, err
+	}
+	if err := s.finishSensitiveWrite(tx.Commit()); err != nil {
+		return model.Favorite{}, err
+	}
+	return model.Favorite{
+		Key:       key,
+		Channel:   ch,
+		Seq:       seq,
+		CreatedAt: time.Unix(createdUnix, 0),
+	}, nil
+}
+
+// UpdateConfigCategoryOrder atomically updates category_list_json and category_map_json and increments rev.
+func (s *Store) UpdateConfigCategoryOrder(id string, categoryList []string, categoryMap map[string]int) (int64, error) {
+	ordered := model.ApplyCategoryOrder(categoryList, categoryMap)
+	if len(categoryMap) == 0 && len(ordered) > 0 {
+		categoryMap = model.BuildCategoryOrderMap(ordered)
+	}
+	catsJSON := mustMarshalJSON(ordered, "[]")
+	catMapJSON := mustMarshalJSON(categoryMap, "{}")
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	var newRev int64
+	err = tx.QueryRow(
+		`UPDATE configs SET category_list_json = ?, category_map_json = ?, updated_at = ?, rev = rev + 1 WHERE id = ? RETURNING rev`,
+		catsJSON, catMapJSON, time.Now().Unix(), id,
+	).Scan(&newRev)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, fmt.Errorf("配置不存在：%s", id)
+	}
+	if err != nil {
+		return 0, err
+	}
+	if err := bumpConfigRevSeqTx(tx, newRev); err != nil {
+		return 0, err
+	}
+	if err := s.finishSensitiveWrite(tx.Commit()); err != nil {
+		return 0, err
+	}
+	return newRev, nil
 }
 
 // UpdateConfigBanCategories atomically updates ban_category_list_json and increments rev.

@@ -10035,3 +10035,41 @@ func branchIsolation() {
 		}
 	})
 }
+
+func TestChannelOrgTranslationsAllLocales(t *testing.T) {
+	keys := []string{
+		"置顶",
+		"置顶分类",
+		"保存分类排序失败：",
+		"移除此条",
+		"移除最近播放失败：",
+		"已移除最近播放记录",
+		"全部分组",
+		"未分组",
+		"收藏分组筛选",
+		"切换收藏分组",
+		"搜索分组",
+		"无匹配分组",
+		"分组：",
+		"修改分组...",
+		"修改收藏分组",
+		"输入分组名称（留空为未分组）",
+		"已有分组",
+		"更新收藏分组失败：",
+		"已更新收藏分组",
+	}
+	for _, opt := range SupportedLanguages() {
+		if opt.Code == LangZhHans {
+			continue
+		}
+		for _, k := range keys {
+			got := TForLang(opt.Code, k)
+			if strings.TrimSpace(got) == "" {
+				t.Errorf("lang %s key %q translated to empty string", opt.Code, k)
+			}
+			if opt.Code != LangZhHant && opt.Code != LangZhHK && got == k {
+				t.Errorf("lang %s key %q fell back to zh-Hans source", opt.Code, k)
+			}
+		}
+	}
+}
