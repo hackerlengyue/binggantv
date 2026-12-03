@@ -1,11 +1,19 @@
 package main
 
 import (
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+
+	"binggantv/internal/epg"
+	"binggantv/internal/model"
+	"binggantv/internal/subtitle"
 )
 
 func TestPlayerChromeIdleWithoutPointer(t *testing.T) {
@@ -296,5 +304,272 @@ func TestPlayerChromeExitDuringSeek(t *testing.T) {
 	tt.Advance(playerControlsExitDelay + playerControlsFadeDuration)
 	if !a.playerExtra().chrome.hidden {
 		t.Fatal("release outside did not use short exit deadline")
+	}
+}
+
+func TestPlayerSubtitleOffsetOverlayAndReset(t *testing.T) {
+	a := newTestAppWithStore(t)
+	a.player.playing = true
+	a.player.sessionActive = true
+	a.player.loadReqID = 1
+	a.player.subtitleMode = 1
+	a.player.nativeActive = true
+	a.player.nativeSurf = newFakeNativePlayerSurface(backendKindAppleplayer)
+	a.player.nativeSnap.State = "playing"
+	a.player.nativeSnap.PositionSec = 4.4
+	a.replacePlayerSubtitleCues([]subtitle.Cue{
+		{Start: 1 * time.Second, End: 2 * time.Second, Text: "cue-early"},
+		{Start: 4800 * time.Millisecond, End: 6 * time.Second, Text: "cue-late"},
+	})
+
+	now := time.Date(2026, 12, 3, 21, 0, 0, 0, time.UTC)
+
+	// At 4.4s with 0ms offset, neither cue is active.
+	tt := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+	if tt.HasText("cue-late") || tt.HasText("cue-early") {
+		t.Fatalf("expected no active cue at 4.4s with 0ms offset; texts=%v", tt.Texts())
+	}
+
+	// Shift +500ms -> lookup at 4.9s lands in cue-late, and OSD shows +0.5s.
+	a.adjustPlayerSubtitleOffset(500, now)
+	if a.player.subOffsetMs != 500 {
+		t.Fatalf("subOffsetMs = %d, want 500", a.player.subOffsetMs)
+	}
+	if got := a.playerExtra().gestureOSD.label; got != "字幕偏移 +0.5s" {
+		t.Fatalf("OSD label = %q, want %q", got, "字幕偏移 +0.5s")
+	}
+	tt.Frame()
+	if !tt.HasText("cue-late") {
+		t.Fatalf("native ActiveCue did not apply +500ms offset; texts=%v", tt.Texts())
+	}
+
+	// Non-native SortedCueAt path also honors subOffsetMs.
+	a.player.nativeActive = false
+	a.player.isLocalFile = true
+	a.player.videoStartPos = 4400 * time.Millisecond
+	ttRelay := ui.NewTester(func(c *ui.Context) {
+		a.renderPlayerSubtitleOverlay(c, 4400*time.Millisecond, true)
+	}, 640, 360)
+	if !ttRelay.HasText("cue-late") {
+		t.Fatalf("SortedCueAt did not apply +500ms offset; texts=%v", ttRelay.Texts())
+	}
+
+	// Finite AI live captions also shift with subOffsetMs.
+	a.player.subCues = nil
+	a.player.subLiveLines = []subtitle.LiveSubtitleLine{
+		{Original: "live-shifted", MediaStart: 4800 * time.Millisecond, MediaEnd: 5200 * time.Millisecond},
+	}
+	ttLive := ui.NewTester(func(c *ui.Context) {
+		a.renderPlayerSubtitleOverlay(c, 4400*time.Millisecond, true)
+	}, 640, 360)
+	if !ttLive.HasText("live-shifted") {
+		t.Fatalf("finite live caption did not apply +500ms offset; texts=%v", ttLive.Texts())
+	}
+
+	// Bounds clamp at ±30000ms.
+	a.adjustPlayerSubtitleOffset(50000, now)
+	if a.player.subOffsetMs != playerSubOffsetMaxMs {
+		t.Fatalf("upper clamp = %d, want %d", a.player.subOffsetMs, playerSubOffsetMaxMs)
+	}
+	a.adjustPlayerSubtitleOffset(-90000, now)
+	if a.player.subOffsetMs != playerSubOffsetMinMs {
+		t.Fatalf("lower clamp = %d, want %d", a.player.subOffsetMs, playerSubOffsetMinMs)
+	}
+
+	// Explicit reset clears offset and arms reset OSD.
+	a.resetPlayerSubtitleOffset(now)
+	if a.player.subOffsetMs != 0 {
+		t.Fatalf("subOffsetMs after reset = %d, want 0", a.player.subOffsetMs)
+	}
+	if got := a.playerExtra().gestureOSD.label; got != "字幕偏移已重置" {
+		t.Fatalf("reset OSD label = %q, want %q", got, "字幕偏移已重置")
+	}
+
+	// Route/channel change and session close reset subOffsetMs to 0.
+	a.adjustPlayerSubtitleOffset(500, now)
+	a.resetPlayerRouteControls()
+	if a.player.subOffsetMs != 0 {
+		t.Fatalf("resetPlayerRouteControls left subOffsetMs = %d, want 0", a.player.subOffsetMs)
+	}
+	a.adjustPlayerSubtitleOffset(-500, now)
+	a.closePlayerSession()
+	if a.player.subOffsetMs != 0 {
+		t.Fatalf("closePlayerSession left subOffsetMs = %d, want 0", a.player.subOffsetMs)
+	}
+}
+
+func TestPlayerSleepTimerLifecycleAndExpiry(t *testing.T) {
+	a, system := newDesktopMediaPowerTestApp(t)
+	surf := newFakeNativePlayerSurface(backendKindAppleplayer)
+	a.player.channel = model.Channel{model.KeyName: "CCTV-1", model.KeyURL: "http://example.invalid/live.m3u8"}
+	a.player.playing = true
+	a.player.sessionActive = true
+	a.player.loadReqID = 1
+	a.player.nativeActive = true
+	a.player.nativeSurf = surf
+	a.player.nativeSnap.State = "playing"
+	a.syncDesktopPlaybackState()
+	if system.awake != 1 {
+		t.Fatalf("initial wake locks = %d, want 1", system.awake)
+	}
+
+	tt := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+	base := tt.Now()
+	a.setPlayerSleepTimer(15*time.Minute, base)
+	if !a.playerSleepTimerActive() {
+		t.Fatal("sleep timer should be active after setPlayerSleepTimer")
+	}
+	tt.Frame()
+	if !tt.HasText("定时 15:00") {
+		t.Fatalf("top bar missing sleep countdown pill; texts=%v", tt.Texts())
+	}
+
+	// Canvas right-click menu exposes the active sleep timer submenu.
+	tt.RightClickAt(320, 240)
+	foundSleepMenu := false
+	for _, item := range tt.Menu() {
+		if strings.HasPrefix(item, "定时关闭") {
+			foundSleepMenu = true
+			break
+		}
+	}
+	if !foundSleepMenu {
+		t.Fatalf("canvas menu missing 定时关闭 submenu: %+v", tt.Menu())
+	}
+	tt.Key(0, ui.KeyEscape)
+
+	// Before expiry, checkPlayerSleepTimer does not fire.
+	if a.checkPlayerSleepTimer(base.Add(14*time.Minute + 59*time.Second)) {
+		t.Fatal("sleep timer fired before deadline")
+	}
+	if !a.player.playing || system.awake != 1 {
+		t.Fatalf("playback stopped early: playing=%v awake=%d", a.player.playing, system.awake)
+	}
+
+	// At deadline, checkPlayerSleepTimer stops playback, releases wake lock, and notifies cleanly.
+	if !a.checkPlayerSleepTimer(base.Add(15 * time.Minute)) {
+		t.Fatal("sleep timer did not fire at deadline")
+	}
+	if a.playerSleepTimerActive() {
+		t.Fatal("sleep timer remained active after firing")
+	}
+	if a.player.playing {
+		t.Fatal("a.player.playing remained true after sleep timer fired")
+	}
+	if a.player.nativeActive {
+		t.Fatal("native playback remained active after sleep timer fired")
+	}
+	if !surf.stopped {
+		t.Fatal("native surface was not stopped when sleep timer fired")
+	}
+	if system.awake != 0 {
+		t.Fatalf("wake lock not released on sleep timer expiry: awake=%d", system.awake)
+	}
+	if a.player.statusHint != "定时关闭已生效，已停止播放" {
+		t.Fatalf("statusHint = %q, want %q", a.player.statusHint, "定时关闭已生效，已停止播放")
+	}
+	if !a.playerExtra().playbackRecoveryDeferred {
+		t.Fatal("playbackRecoveryDeferred should be armed so Play resumes cleanly")
+	}
+
+	// EPG program-end mode arms against active programme's Stop time and fails cleanly when none exists.
+	if a.setPlayerSleepTimerAtProgramEnd(base) {
+		t.Fatal("setPlayerSleepTimerAtProgramEnd should fail without active EPG programme")
+	}
+	progStart := base.Add(-10 * time.Minute)
+	progStop := base.Add(20 * time.Minute)
+	a.player.epgResult = &epg.LookupResult{
+		Programs: []epg.Programme{{Title: "晚间新闻", Start: progStart, Stop: progStop}},
+	}
+	a.player.playing = true
+	a.player.nativeActive = true
+	a.player.nativeSurf = surf
+	if !a.setPlayerSleepTimerAtProgramEnd(base) {
+		t.Fatal("setPlayerSleepTimerAtProgramEnd failed with active future EPG programme")
+	}
+	ex := a.playerExtra()
+	if !ex.sleepTimerAtProgramEnd || !ex.sleepTimerDeadline.Equal(progStop) {
+		t.Fatalf("program-end state = (atEnd=%v, deadline=%v), want (true, %v)",
+			ex.sleepTimerAtProgramEnd, ex.sleepTimerDeadline, progStop)
+	}
+	if a.checkPlayerSleepTimer(progStop.Add(-time.Second)) {
+		t.Fatal("program-end timer fired before programme stop")
+	}
+	if !a.checkPlayerSleepTimer(progStop) {
+		t.Fatal("program-end timer did not fire at programme stop")
+	}
+	if a.player.playing {
+		t.Fatal("playback still playing after program-end sleep timer fired")
+	}
+}
+
+func TestPlayerRoutesDrawerSpeedTestAndLatencyBadges(t *testing.T) {
+	a := newTestAppWithStore(t)
+	a.settings.showDelay = true
+	a.settings.previewTimeout = 1
+
+	// Fast reachable local server for route 1.
+	fastSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("#EXTM3U\n#EXT-X-VERSION:3\n"))
+	}))
+	defer fastSrv.Close()
+
+	// Closed local port for route 2 so the latency probe deterministically fails (unreachable/timeout).
+	deadLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	deadAddr := deadLn.Addr().String()
+	_ = deadLn.Close()
+
+	routes := []model.Channel{
+		{model.KeyName: "Test CH", model.KeyURL: fastSrv.URL + "/live1.m3u8"},
+		{model.KeyName: "Test CH", model.KeyURL: "http://" + deadAddr + "/live2.m3u8"},
+	}
+	a.player.channel = routes[0].Clone()
+	a.player.playing = true
+	a.player.sessionActive = true
+	a.player.drawerOpen = true
+	a.player.drawerTab = 2
+
+	tt := ui.NewTester(func(c *ui.Context) {
+		a.renderPlayerRoutesDrawer(c, routes)
+	}, 360, 480)
+
+	btn, ok := tt.Find("全部测速")
+	if !ok {
+		t.Fatalf("routes drawer missing 全部测速 button; texts=%v", tt.Texts())
+	}
+	tt.ClickAt(btn.X+btn.W/2, btn.Y+btn.H/2)
+
+	keyFast := a.channelProbeCacheKey(nil, routes[0])
+	keyDead := a.channelProbeCacheKey(nil, routes[1])
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		_, okFast := a.previewMgr.GetLatency(keyFast)
+		_, okDead := a.previewMgr.GetLatency(keyDead)
+		if okFast && okDead {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	entryFast, okFast := a.previewMgr.GetLatency(keyFast)
+	entryDead, okDead := a.previewMgr.GetLatency(keyDead)
+	if !okFast || !entryFast.Reachable || entryFast.DelayMs <= 0 {
+		t.Fatalf("fast route latency = (%+v, %v), want reachable with DelayMs > 0", entryFast, okFast)
+	}
+	if !okDead || entryDead.Reachable {
+		t.Fatalf("dead route latency = (%+v, %v), want unreachable entry", entryDead, okDead)
+	}
+
+	tt.Frame()
+	wantFastTag := formatChannelLatency(entryFast.DelayMs)
+	if !tt.HasText(wantFastTag) {
+		t.Fatalf("routes drawer missing reachable latency badge %q; texts=%v", wantFastTag, tt.Texts())
+	}
+	if !tt.HasText("超时") {
+		t.Fatalf("routes drawer missing timeout badge 超时; texts=%v", tt.Texts())
 	}
 }

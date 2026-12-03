@@ -10035,3 +10035,45 @@ func branchIsolation() {
 		}
 	})
 }
+
+func TestPlayerUXBatchATranslationsAllLocales(t *testing.T) {
+	keys := []string{
+		"字幕偏移",
+		"字幕偏移 (%s)",
+		"字幕偏移 %s",
+		"字幕偏移已重置",
+		"重置 (0s)",
+		"定时关闭",
+		"定时",
+		"关闭定时",
+		"15 分钟",
+		"30 分钟",
+		"60 分钟",
+		"90 分钟",
+		"当前节目结束后",
+		"定时关闭 %s",
+		"已取消定时关闭",
+		"定时关闭已生效，已停止播放",
+		"全部测速",
+		"共 %d 条线路",
+		"超时",
+	}
+	for _, opt := range SupportedLanguages() {
+		for _, k := range keys {
+			got := T(string(opt.Code), k)
+			if strings.TrimSpace(got) == "" {
+				t.Errorf("lang %s: key %q translated to empty string", opt.Code, k)
+			}
+			if opt.Code != LangZhHans && opt.Code != LangZhHant && opt.Code != LangZhHK && got == k {
+				t.Errorf("lang %s: key %q fell back untranslated", opt.Code, k)
+			}
+		}
+	}
+	// Arabic templates with signed/numeric placeholders must isolate LTR runs.
+	for _, k := range []string{"字幕偏移 (%s)", "字幕偏移 %s", "重置 (0s)", "定时关闭 %s", "共 %d 条线路"} {
+		got := T(string(LangAr), k)
+		if !strings.ContainsRune(got, bidiLRI) || !strings.ContainsRune(got, bidiPDI) {
+			t.Errorf("lang ar: key %q = %q missing LTR bidi isolate controls", k, got)
+		}
+	}
+}

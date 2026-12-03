@@ -1081,6 +1081,7 @@ type playerUIState struct {
 	channelFilter     string
 	audioOffsetM      int
 	subtitleMode      int // 0=关闭 1=自动 2=实时字幕 3=双语翻译
+	subOffsetMs       int // 字幕延迟偏移（ms），范围 [-30000, +30000]
 	qualityEnhance    bool
 	frameInterp       bool
 	dlnaModalOpen     bool
