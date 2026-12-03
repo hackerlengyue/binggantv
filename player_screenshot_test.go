@@ -368,13 +368,20 @@ func TestPlayerScreenshotBusyGuardNativeFallbackAndWindowClose(t *testing.T) {
 
 	// 4. Closing player session cancels in-flight capture and resets busy guard.
 	a.pendingToasts = nil
+	captureStarted := make(chan struct{})
 	canceledCh := make(chan struct{}, 1)
 	surf.captureFn = func(ctx context.Context, outputPath string) error {
+		close(captureStarted)
 		<-ctx.Done()
 		canceledCh <- struct{}{}
 		return ctx.Err()
 	}
 	a.capturePlayerScreenshotAsync()
+	select {
+	case <-captureStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("native screenshot did not start before close")
+	}
 	if !a.playerExtra().screenshotBusy {
 		t.Fatal("expected screenshotBusy=true before close")
 	}

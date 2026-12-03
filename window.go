@@ -3240,4 +3240,7 @@ func (m *windowManager) clearMainWindowTransientState(hasScanWin, hasCfgFormWin 
 	extra.batchDeleteIDs = nil
 	extra.batchDeleteCount = 0
 	extra.catDeleteConfirmName = ""
+	// The VOD/Series picker is Main-owned: closing Main must close it so a stale
+	// season list cannot pop back up when Main is reopened.
+	a.resetSeriesModal()
 }

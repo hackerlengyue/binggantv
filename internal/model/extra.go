@@ -24,6 +24,8 @@ const (
 	KeyStalkerPortal     = "stalker-portal"
 	KeyStalkerMAC        = "stalker-mac"
 	KeyStalkerEndpt      = "stalker-endpoint"
+	KeyStalkerMediaType  = "stalker-media-type"
+	KeyStalkerSeries     = "stalker-series"
 	KeySourceProxyID     = "source-proxy-id"
 	KeySourceDirectProxy = "source-direct-proxy"
 	KeyMergeSourceID     = "merge-source-id"
@@ -31,6 +33,11 @@ const (
 	KeyXtreamUser        = "xtream-user"
 	KeyXtreamPass        = "xtream-pass"
 	KeySkipGlobalHeaders = "skip-global-headers"
+	KeyVODRating         = "vod-rating"
+	KeyVODYear           = "vod-year"
+	KeyVODAdded          = "vod-added"
+	KeyVODPlot           = "vod-plot"
+	KeyVODContainerExt   = "vod-container-ext"
 )
 
 // KeyForceBuiltinPlayer selects the built-in player for a channel.

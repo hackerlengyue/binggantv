@@ -540,13 +540,20 @@ func (ch Channel) keyForIdentities(fusion, reqHdrs string) string {
 		if cmd := strings.TrimSpace(ch[KeyStalkerCmd]); cmd != "" {
 			portal := normalizePortalKey(ch[KeyStalkerPortal])
 			mac := strings.ToLower(strings.TrimSpace(ch[KeyStalkerMAC]))
+			stalkerSuffix := ""
+			if mt := strings.ToLower(strings.TrimSpace(ch[KeyStalkerMediaType])); mt != "" && mt != "itv" {
+				stalkerSuffix += "\x00type=" + mt
+			}
+			if ep := strings.TrimSpace(ch[KeyStalkerSeries]); ep != "" {
+				stalkerSuffix += "\x00series=" + ep
+			}
 			switch {
 			case mac != "":
-				identity = "stalker-mac:" + portal + "\x00" + mac + "\x00" + cmd
+				identity = "stalker-mac:" + portal + "\x00" + mac + "\x00" + cmd + stalkerSuffix
 			case portal != "":
-				identity = "stalker:" + portal + "\x00" + cmd
+				identity = "stalker:" + portal + "\x00" + cmd + stalkerSuffix
 			case identity == "":
-				identity = "stalker-cmd:" + cmd
+				identity = "stalker-cmd:" + cmd + stalkerSuffix
 			}
 		} else if identity == "" {
 			if sid := strings.TrimSpace(ch[KeyStreamID]); sid != "" {
@@ -627,10 +634,24 @@ func (ch Channel) EntryID() string {
 // hashing name + url + group + tvg-id so same-name/URL entries in different groups stay distinct.
 func (ch Channel) EntryIdentitySeed() string {
 	if sid := strings.TrimSpace(ch[KeyStreamID]); sid != "" {
+		// Provider VOD tables can reuse stream IDs from the live catalog.
+		switch {
+		case strings.EqualFold(strings.TrimSpace(ch[KeyStalkerMediaType]), "vod"):
+			return "svod:" + sid
+		case strings.HasPrefix(ch.MediaID(), "xtream-vod:"):
+			return "xvod:" + sid
+		}
 		return "sid:" + sid
 	}
 	if cmd := strings.TrimSpace(ch[KeyStalkerCmd]); cmd != "" {
-		sum := sha1.Sum([]byte("cmd\x00" + cmd))
+		seed := "cmd\x00" + cmd
+		if mt := strings.ToLower(strings.TrimSpace(ch[KeyStalkerMediaType])); mt != "" && mt != "itv" {
+			seed += "\x00type=" + mt
+		}
+		if ep := strings.TrimSpace(ch[KeyStalkerSeries]); ep != "" {
+			seed += "\x00series=" + ep
+		}
+		sum := sha1.Sum([]byte(seed))
 		return "cmd:" + hex.EncodeToString(sum[:8])
 	}
 	identity := ch.FusionIdentity()

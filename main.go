@@ -2664,6 +2664,7 @@ func (a *app) shutdown() {
 	a.resetScanSave()
 	a.cancelSettingsEPGReload()
 	a.cancelASRModelDownload()
+	a.shutdownVODSeries()
 	if v, ok := pagesExtraByApp.LoadAndDelete(a); ok {
 		if extra, ok := v.(*pagesExtraState); ok && extra != nil {
 			extra.resetLogoDecodes()
@@ -3296,6 +3297,7 @@ func (a *app) resetActiveConfigChannelFocus() {
 func (a *app) resetActiveConfigViewState() {
 	a.resetActiveConfigChannelFocus()
 	a.resetChannelBatchViewState()
+	a.resetVODSeriesOnConfigSwitch()
 }
 
 // refreshCurrentContext implements the context-aware ⌘R shortcut: it refreshes
@@ -3307,9 +3309,14 @@ func (a *app) refreshCurrentContext() {
 	case "configs":
 		a.refreshAllConfigsAsync()
 	default:
-		if cfg := a.activeConfig(); cfg != nil && isConfigRefreshable(cfg) {
-			a.previewPaused = false
-			a.refreshConfigAsync(cfg)
+		if cfg := a.activeConfig(); cfg != nil {
+			if a.refreshActiveVODSeriesIfNeeded(cfg) {
+				return
+			}
+			if isConfigRefreshable(cfg) {
+				a.previewPaused = false
+				a.refreshConfigAsync(cfg)
+			}
 		}
 	}
 }
@@ -8620,7 +8627,8 @@ func (a *app) buildExportM3U(ctx context.Context, cfg *model.Config, channels []
 		}
 		linkCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		defer cancel()
-		if u, err := client.CreateLink(linkCtx, cmd); err == nil && u != "" {
+		mediaType, seriesEp := stalkerMediaParamsForChannel(ch)
+		if u, err := client.CreateLinkForMedia(linkCtx, cmd, mediaType, seriesEp); err == nil && u != "" {
 			ch[model.KeyURL] = u
 		}
 	}
@@ -9637,13 +9645,16 @@ func (a *app) renderHomeToolbar(c *ui.Context, cfg *model.Config, pop *homeGroup
 
 	ui.Toolbar(c.Key("home-toolbar"), func() {
 		if isConfigRefreshable(cfg) {
-			if a.renderToolbarButton(c, "toolbar-refresh", tr("刷新"), tr("刷新当前配置"), "mod+r", lucide.RefreshCw(), a.busyMessage != "") {
-				a.previewPaused = false
-				a.refreshConfigAsync(cfg)
+			refreshBusy := a.busyMessage != "" || a.vodSeriesBusy(cfg)
+			if a.renderToolbarButton(c, "toolbar-refresh", tr("刷新"), tr("刷新当前配置"), "mod+r", lucide.RefreshCw(), refreshBusy) {
+				if !a.refreshActiveVODSeriesIfNeeded(cfg) {
+					a.previewPaused = false
+					a.refreshConfigAsync(cfg)
+				}
 			}
 		}
 
-		if cfg != nil {
+		if cfg != nil && !a.isVODOrSeriesMode(cfg) {
 			a.renderHomeSortFilterMenu(c)
 		}
 
@@ -9664,22 +9675,28 @@ func (a *app) renderHomeToolbar(c *ui.Context, cfg *model.Config, pop *homeGroup
 				a.openSplitWindow()
 			}
 			if cfg != nil {
+				// VOD/Series grids never apply the Live view style, batch selection
+				// or preview capture, so those live-only actions must not mutate live
+				// state or start preview probes while a VOD/Series tab is showing.
+				liveToolbar := !a.isVODOrSeriesMode(cfg)
 				m.Separator()
-				styleIsList := a.settings.listStyle == "单列表" || a.settings.listStyle == "列表"
-				if m.Item(tr("宫格")).Checked(a.settings.listStyle == "宫格" || a.settings.listStyle == "").Chosen() {
-					a.settings.listStyle = "宫格"
-					a.saveUIState()
+				if liveToolbar {
+					styleIsList := a.settings.listStyle == "单列表" || a.settings.listStyle == "列表"
+					if m.Item(tr("宫格")).Checked(a.settings.listStyle == "宫格" || a.settings.listStyle == "").Chosen() {
+						a.settings.listStyle = "宫格"
+						a.saveUIState()
+					}
+					if m.Item(tr("单列表")).Checked(styleIsList).Chosen() {
+						a.settings.listStyle = "单列表"
+						a.saveUIState()
+					}
+					if m.Item(tr("简洁")).Checked(a.settings.listStyle == "简洁").Chosen() {
+						a.settings.listStyle = "简洁"
+						a.saveUIState()
+					}
+					m.Separator()
+					a.renderPreviewRefreshMenuItems(m, a.refreshAllPreviewsForActive, a.refreshMissingPreviewsForActive)
 				}
-				if m.Item(tr("单列表")).Checked(styleIsList).Chosen() {
-					a.settings.listStyle = "单列表"
-					a.saveUIState()
-				}
-				if m.Item(tr("简洁")).Checked(a.settings.listStyle == "简洁").Chosen() {
-					a.settings.listStyle = "简洁"
-					a.saveUIState()
-				}
-				m.Separator()
-				a.renderPreviewRefreshMenuItems(m, a.refreshAllPreviewsForActive, a.refreshMissingPreviewsForActive)
 				if isConfigWritable(cfg) {
 					m.Separator()
 					if m.Item(tr("添加单个频道")).Chosen() {
@@ -9692,14 +9709,16 @@ func (a *app) renderHomeToolbar(c *ui.Context, cfg *model.Config, pop *homeGroup
 						a.openAddChannelModalTab(cfg.ID, 2)
 					}
 				}
-				m.Separator()
-				batchLbl := tr("批量选择频道")
-				if a.batchSelectMode {
-					batchLbl = tr("退出批量选择")
-				}
-				if m.Item(batchLbl).Disabled(len(cfg.Channels) == 0 && !a.batchSelectMode).Chosen() {
-					a.batchSelectMode = !a.batchSelectMode
-					a.clearBatchSelection()
+				if liveToolbar {
+					m.Separator()
+					batchLbl := tr("批量选择频道")
+					if a.batchSelectMode {
+						batchLbl = tr("退出批量选择")
+					}
+					if m.Item(batchLbl).Disabled(len(cfg.Channels) == 0 && !a.batchSelectMode).Chosen() {
+						a.batchSelectMode = !a.batchSelectMode
+						a.clearBatchSelection()
+					}
 				}
 			}
 		})
@@ -9762,8 +9781,8 @@ func (a *app) renderHomeSortFilterMenu(c *ui.Context) {
 func (a *app) renderHomeGroupPopover(c *ui.Context, cfg *model.Config, pop *homeGroupPopoverState, narrow bool) {
 	tr := i18n.Translator(a.settings.language)
 	tk := lobeTokens(c)
-	// Filter options and channel counts are cached per config generation.
-	stats := a.toolbarFilterStatsFor(cfg)
+	// Filter options and channel counts are cached per config generation (or sourced from VOD/Series).
+	stats := a.effectiveHomeToolbarFilterStats(cfg)
 	opts := stats.opts
 	groupCounts := stats.groupCounts
 	totalVisible := stats.totalVisible
@@ -9825,13 +9844,15 @@ func (a *app) renderHomeGroupPopover(c *ui.Context, cfg *model.Config, pop *home
 					}).Label(label).AutoFocus()
 					submitted = search.Submitted()
 				})
-				if action.Button(c.Key("home-group-edit"), tr("编辑分类"), action.ButtonProps{
-					Variant: action.Filled,
-					Size:    theme.Small,
-				}).Shrink(0).Clicked() {
-					pop.open = false
-					pop.query = ""
-					a.openCategoryManageModal(cfg)
+				if !a.isVODOrSeriesMode(cfg) {
+					if action.Button(c.Key("home-group-edit"), tr("编辑分类"), action.ButtonProps{
+						Variant: action.Filled,
+						Size:    theme.Small,
+					}).Shrink(0).Clicked() {
+						pop.open = false
+						pop.query = ""
+						a.openCategoryManageModal(cfg)
+					}
 				}
 			})
 			layout.Divider(c, layout.DividerProps{})

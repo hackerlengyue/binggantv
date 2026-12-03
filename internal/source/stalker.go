@@ -41,6 +41,7 @@ type StalkerClient struct {
 	resolvedEndpoint string
 	token            string
 	seededSession    bool
+	maxMediaPages    int
 }
 
 func (s *StalkerClient) opGate() chan struct{} {
@@ -333,45 +334,9 @@ func stalkerResponseToken(raw []byte) string {
 	return validStalkerToken(v.String())
 }
 
-// CreateLink resolves a Stalker channel's internal cmd string into a playable stream URL.
+// CreateLink resolves a Stalker live ITV channel's internal cmd string into a playable stream URL.
 func (s *StalkerClient) CreateLink(ctx context.Context, cmd string) (string, error) {
-	cmd = strings.TrimSpace(cmd)
-	if cmd == "" {
-		return "", &model.SourceError{Kind: model.ErrKindValidation, Stage: "stalker", Detail: "Stalker 频道缺少 cmd 参数"}
-	}
-	ctx, cancel := s.controlContext(ctx)
-	defer cancel()
-	if err := s.acquireOp(ctx); err != nil {
-		return "", &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "Stalker 请求已取消", Err: err}
-	}
-	defer s.releaseOp()
-
-	var resolved string
-	err := s.withSession(ctx, true, func(endpoint string) error {
-		raw, err := s.requestSessionData(ctx, endpoint, fmt.Sprintf("?action=create_link&type=itv&cmd=%s&JsHttpRequest=1-xml", url.QueryEscape(cmd)))
-		if err != nil {
-			return err
-		}
-		doc := ojson.ParseBytes(raw)
-		js := doc.Get("js")
-		link := xtreamText(js.Get("cmd"))
-		if js.Type == ojson.String {
-			link = xtreamText(js)
-		}
-		link = resolveStalkerLink(link, endpoint)
-		if link == "" || !m3u.IsSupportedStreamURL(link) {
-			return &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 未返回有效的网络播放地址"}
-		}
-		resolved = link
-		return nil
-	})
-	if err != nil {
-		var sourceErr *model.SourceError
-		if !errors.As(err, &sourceErr) {
-			err = &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "获取 Stalker 播放地址失败", Err: err}
-		}
-	}
-	return resolved, err
+	return s.CreateLinkForMedia(ctx, cmd, "itv", "")
 }
 
 func resolveStalkerLink(link, endpoint string) string {

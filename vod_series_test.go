@@ -1,0 +1,1081 @@
+package main
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+
+	"binggantv/internal/model"
+	"binggantv/internal/player"
+	"binggantv/internal/source"
+	"binggantv/internal/store"
+)
+
+// drainQueuedDispatch executes UI callbacks queued by background fetches on the
+// test goroutine, mimicking MyGo's single-threaded Window.Update loop.
+type testUIDispatcher struct {
+	mu  sync.Mutex
+	fns []func()
+	ch  chan struct{}
+}
+
+func newTestUIDispatcher(a *app) *testUIDispatcher {
+	d := &testUIDispatcher{ch: make(chan struct{}, 32)}
+	a.dispatchMu.Lock()
+	a.dispatchScopedFn = func(_ windowScope, fn func()) {
+		d.mu.Lock()
+		d.fns = append(d.fns, fn)
+		d.mu.Unlock()
+		select {
+		case d.ch <- struct{}{}:
+		default:
+		}
+	}
+	a.dispatchMu.Unlock()
+	return d
+}
+
+func (d *testUIDispatcher) waitAndDrain(t *testing.T, cond func() bool) {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for {
+		d.drain()
+		if cond() {
+			return
+		}
+		select {
+		case <-d.ch:
+		case <-deadline:
+			d.drain()
+			if cond() {
+				return
+			}
+			t.Fatal("timed out waiting for async VOD/Series UI update")
+		}
+	}
+}
+
+func (d *testUIDispatcher) drain() {
+	for {
+		d.mu.Lock()
+		if len(d.fns) == 0 {
+			d.mu.Unlock()
+			return
+		}
+		batch := d.fns
+		d.fns = nil
+		d.mu.Unlock()
+		for _, fn := range batch {
+			fn()
+		}
+	}
+}
+
+func TestVODSeriesSegmentedBarVisibilityAndDefaultLive(t *testing.T) {
+	var vodHits atomic.Int32
+	var seriesHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("action") {
+		case "get_vod_categories", "get_vod_streams":
+			vodHits.Add(1)
+		case "get_series_categories", "get_series":
+			seriesHits.Add(1)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	a := newApp()
+	defer a.shutdown()
+
+	// 1. Non-Xtream/Stalker config must NOT show VOD/Series segmented bar.
+	remoteCfg := &model.Config{
+		ID:       "cfg-remote",
+		Title:    "Remote Live",
+		Type:     model.ConfigTypeRemote,
+		Selected: true,
+		Channels: []model.Channel{{model.KeyName: "CCTV-1", model.KeyURL: "http://example.com/1.m3u8"}},
+	}
+	remoteCfg.NormalizeDefaults()
+	a.setConfigs([]*model.Config{remoteCfg})
+	a.activeConfigID = remoteCfg.ID
+	a.markConfigChannelsLoaded(remoteCfg.ID)
+
+	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt.Frame()
+	if tt.HasText("剧集") {
+		t.Fatalf("remote config should not render VOD/Series segmented bar, texts=%q", tt.Texts())
+	}
+
+	// 2. Xtream config defaults to Live with zero VOD/Series network fetches.
+	xtreamCfg := &model.Config{
+		ID:        "cfg-xtream",
+		Title:     "Xtream Panel",
+		Type:      model.ConfigTypeXtream,
+		RemoteURL: srv.URL,
+		Username:  "u",
+		Password:  "p",
+		Selected:  true,
+		Channels:  []model.Channel{{model.KeyName: "Live One", model.KeyURL: srv.URL + "/live/u/p/1.ts"}},
+	}
+	xtreamCfg.NormalizeDefaults()
+	a.setConfigs([]*model.Config{remoteCfg, xtreamCfg})
+	a.activeConfigID = xtreamCfg.ID
+	a.markConfigChannelsLoaded(xtreamCfg.ID)
+
+	tt.Frame()
+	if !tt.HasText("直播") || !tt.HasText("点播") || !tt.HasText("剧集") || !tt.HasText("Live One") {
+		t.Fatalf("expected Xtream home page to show Live|VOD|Series bar and live channel, texts=%q", tt.Texts())
+	}
+	if vodHits.Load() != 0 || seriesHits.Load() != 0 {
+		t.Fatalf("default Live mode must make zero VOD/Series requests, got vod=%d series=%d", vodHits.Load(), seriesHits.Load())
+	}
+}
+
+func TestVODSeriesLazyLoadCacheRefreshAndPlayback(t *testing.T) {
+	var vodStreamCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Query().Get("action") {
+		case "":
+			fmt.Fprintf(w, `{"user_info":{"auth":1,"status":"Active"},"server_info":{"url":%q,"server_protocol":"http"}}`, r.Host)
+		case "get_vod_categories":
+			_, _ = w.Write([]byte(`[{"category_id":"1","category_name":"Sci-Fi"},{"category_id":"2","category_name":"Comedy"}]`))
+		case "get_vod_streams":
+			vodStreamCalls.Add(1)
+			_, _ = w.Write([]byte(`[
+				{"stream_id":10,"name":"Dune","category_id":"1","container_extension":"mkv","rating":"8.4","year":"2021"},
+				{"stream_id":11,"name":"Superbad","category_id":"2","container_extension":"mp4","rating":"7.6","year":"2007"}
+			]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	a := newApp()
+	defer a.shutdown()
+	a.disableVideoOpen = true
+	disp := newTestUIDispatcher(a)
+	playerOpened := 0
+	a.openPlayerFn = func() { playerOpened++ }
+
+	cfg := &model.Config{
+		ID:        "cfg-xtream-vod",
+		Title:     "Xtream VOD",
+		Type:      model.ConfigTypeXtream,
+		RemoteURL: srv.URL,
+		Username:  "u",
+		Password:  "p",
+		Selected:  true,
+		Channels:  []model.Channel{{model.KeyName: "Live 1", model.KeyURL: srv.URL + "/live/u/p/1.ts"}},
+	}
+	cfg.NormalizeDefaults()
+	a.setConfigs([]*model.Config{cfg})
+	a.activeConfigID = cfg.ID
+	a.markConfigChannelsLoaded(cfg.ID)
+
+	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt.Frame()
+
+	// Switch to VOD mode -> triggers lazy load.
+	a.setHomeMediaMode(cfg, homeModeVOD)
+	disp.waitAndDrain(t, func() bool { return a.vodCacheEntryFor(cfg).loaded })
+	tt.Frame()
+
+	if vodStreamCalls.Load() != 1 {
+		t.Fatalf("expected 1 lazy VOD fetch, got %d", vodStreamCalls.Load())
+	}
+	if !tt.HasText("Dune") || !tt.HasText("Superbad") || !tt.HasText("Sci-Fi") || !tt.HasText("Comedy") {
+		t.Fatalf("expected VOD items and category pills, texts=%q", tt.Texts())
+	}
+
+	// Category pill + search query filtering.
+	if err := tt.Click("Sci-Fi"); err != nil {
+		t.Fatalf("click Sci-Fi category pill: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("Dune") || tt.HasText("Superbad") {
+		t.Fatalf("Sci-Fi filter should show Dune and hide Superbad, texts=%q", tt.Texts())
+	}
+	a.selectedFilter = ""
+	a.searchQuery = "super"
+	tt.Frame()
+	if tt.HasText("Dune") || !tt.HasText("Superbad") {
+		t.Fatalf("search query should match Superbad, texts=%q", tt.Texts())
+	}
+	a.searchQuery = ""
+	tt.Frame()
+
+	// Switching Live -> VOD reuses in-memory cache (still 1 HTTP call).
+	a.setHomeMediaMode(cfg, homeModeLive)
+	tt.Frame()
+	a.setHomeMediaMode(cfg, homeModeVOD)
+	tt.Frame()
+	if vodStreamCalls.Load() != 1 {
+		t.Fatalf("cache miss on Live->VOD roundtrip, calls=%d", vodStreamCalls.Load())
+	}
+
+	// Manual refresh forces a second fetch.
+	a.ensureVODLoaded(cfg, true)
+	disp.waitAndDrain(t, func() bool { return !a.vodCacheEntryFor(cfg).loading })
+	if vodStreamCalls.Load() != 2 {
+		t.Fatalf("manual refresh should fetch again, calls=%d", vodStreamCalls.Load())
+	}
+
+	// Clicking a VOD movie opens it directly in player with IsMediaVOD() == true.
+	if err := tt.Click("播放 Dune"); err != nil {
+		t.Fatalf("click VOD card: %v", err)
+	}
+	tt.Frame()
+	if playerOpened == 0 || a.player.channel == nil || !a.player.channel.IsMediaVOD() || a.player.channel.Name() != "Dune" {
+		t.Fatalf("expected player opened for VOD Dune (IsMediaVOD=true), opened=%d ch=%+v", playerOpened, a.player.channel)
+	}
+}
+
+func TestVODSeriesModalSeasonEpisodePlaylistAndStalkerProgress(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		w.Header().Set("Content-Type", "application/json")
+		switch q.Get("action") {
+		case "":
+			fmt.Fprintf(w, `{"user_info":{"auth":1,"status":"Active"},"server_info":{"url":%q,"server_protocol":"http"}}`, r.Host)
+		case "get_series_categories":
+			_, _ = w.Write([]byte(`[{"category_id":"1","category_name":"Drama"}]`))
+		case "get_series":
+			_, _ = w.Write([]byte(`[{"series_id":"99","name":"Andor","category_id":"1","plot":"Rebellion begins","rating":"8.5","releaseDate":"2022"}]`))
+		case "get_series_info":
+			_, _ = w.Write([]byte(`{
+				"seasons": [{"season_number":1,"name":"Season 1"},{"season_number":2,"name":"Season 2"}],
+				"info": {"name":"Andor","plot":"Rebellion begins","cast":"Diego Luna","genre":"Sci-Fi","rating":"8.5"},
+				"episodes": {
+					"1": [
+						{"id":"1001","episode_num":1,"title":"Kassa","container_extension":"mp4","info":{"duration":"00:42:00"}},
+						{"id":"1002","episode_num":2,"title":"That Would Be Me","container_extension":"mp4","info":{"duration":"00:38:00"}},
+						{"id":"1003","episode_num":3,"title":"Reckoning","container_extension":"mp4","info":{"duration":"00:41:00"}}
+					],
+					"2": [
+						{"id":"2001","episode_num":1,"title":"One Year Later","container_extension":"mkv"}
+					]
+				}
+			}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	a := newApp()
+	defer a.shutdown()
+	a.disableVideoOpen = true
+	disp := newTestUIDispatcher(a)
+	playerOpened := 0
+	a.openPlayerFn = func() { playerOpened++ }
+
+	cfg := &model.Config{
+		ID:        "cfg-xtream-series",
+		Title:     "Xtream Series",
+		Type:      model.ConfigTypeXtream,
+		RemoteURL: srv.URL,
+		Username:  "u",
+		Password:  "p",
+		Selected:  true,
+	}
+	cfg.NormalizeDefaults()
+	a.setConfigs([]*model.Config{cfg})
+	a.activeConfigID = cfg.ID
+	a.markConfigChannelsLoaded(cfg.ID)
+
+	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	a.setHomeMediaMode(cfg, homeModeSeries)
+	disp.waitAndDrain(t, func() bool { return a.seriesCacheEntryFor(cfg).loaded })
+	tt.Frame()
+
+	if !tt.HasText("Andor") {
+		t.Fatalf("expected series card Andor, texts=%q", tt.Texts())
+	}
+
+	// Clicking series card opens Season & Episode picker modal and lazy-loads episodes.
+	if err := tt.Click("选择季和剧集 Andor"); err != nil {
+		t.Fatalf("click series card: %v", err)
+	}
+	disp.waitAndDrain(t, func() bool { return a.seriesInfoCacheEntryFor(cfg, "99").loaded })
+	tt.Frame()
+
+	if !a.pageModalOpen() || !tt.HasText("Season 1") || !tt.HasText("Season 2") || !tt.HasText("That Would Be Me") {
+		t.Fatalf("expected series modal with seasons and episodes, modalOpen=%v texts=%q", a.pageModalOpen(), tt.Texts())
+	}
+
+	// Switch to Season 2 tab and verify episode changes, then switch back to Season 1.
+	if err := tt.Click("Season 2"); err != nil {
+		t.Fatalf("click Season 2 tab: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("One Year Later") {
+		t.Fatalf("expected Season 2 episode One Year Later, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("Season 1"); err != nil {
+		t.Fatalf("click Season 1 tab: %v", err)
+	}
+	tt.Frame()
+
+	// Click Episode 2 ("That Would Be Me") -> opens player with all 3 Season 1 episodes at index 1!
+	if err := tt.Click("播放 That Would Be Me"); err != nil {
+		t.Fatalf("click episode 2: %v", err)
+	}
+	tt.Frame()
+	if a.vodSeriesModalOpen() {
+		t.Fatal("expected series picker modal to close after picking an episode")
+	}
+	if playerOpened == 0 || len(a.player.playlist) != 3 || a.player.playlistIdx != 1 {
+		t.Fatalf("expected season playlist of 3 at index 1, opened=%d len=%d idx=%d", playerOpened, len(a.player.playlist), a.player.playlistIdx)
+	}
+	if a.player.channel == nil || a.player.channel.Name() != "That Would Be Me" || !a.player.channel.IsMediaVOD() {
+		t.Fatalf("unexpected active episode channel: %+v", a.player.channel)
+	}
+
+	// Verify Stalker VOD & Series playback progress IDs stay distinct while Live ITV keeps legacy format.
+	stalkerCfg := &model.Config{
+		ID:        "cfg-stalker-prog",
+		Type:      model.ConfigTypeStalker,
+		RemoteURL: "http://portal.example.com/c",
+		Password:  "00:1A:79:11:22:33",
+	}
+	a.setConfigs([]*model.Config{cfg, stalkerCfg})
+	a.player.configID = stalkerCfg.ID
+	a.player.lookback = nil
+	a.player.isLocalFile = false
+
+	liveCh := model.Channel{
+		model.KeyName:          "Live 1",
+		model.KeyStalkerCmd:    "/media/shared.mpg",
+		model.KeyStalkerPortal: stalkerCfg.RemoteURL,
+		model.KeyStalkerMAC:    stalkerCfg.Password,
+	}
+	a.player.channel = liveCh
+	liveID, _ := a.currentPlaybackProgressID()
+	if liveID != "stalker:http://portal.example.com/c\x0000:1a:79:11:22:33\x00/media/shared.mpg" {
+		t.Fatalf("legacy Stalker live progress ID changed: %q", liveID)
+	}
+
+	vodCh := liveCh.Clone()
+	vodCh[model.KeyStalkerMediaType] = "vod"
+	a.player.channel = vodCh
+	vodID, _ := a.currentPlaybackProgressID()
+
+	ep1Ch := liveCh.Clone()
+	ep1Ch[model.KeyStalkerMediaType] = "series"
+	ep1Ch[model.KeyStalkerSeries] = "1"
+	a.player.channel = ep1Ch
+	ep1ID, _ := a.currentPlaybackProgressID()
+
+	ep2Ch := liveCh.Clone()
+	ep2Ch[model.KeyStalkerMediaType] = "series"
+	ep2Ch[model.KeyStalkerSeries] = "2"
+	a.player.channel = ep2Ch
+	ep2ID, _ := a.currentPlaybackProgressID()
+
+	ids := []string{liveID, vodID, ep1ID, ep2ID}
+	slices.Sort(ids)
+	if len(slices.Compact(ids)) != 4 {
+		t.Fatalf("expected 4 distinct Stalker progress IDs, got %q", []string{liveID, vodID, ep1ID, ep2ID})
+	}
+}
+
+func TestVODSeriesStaleGenerationAndConfigSwitchCancellation(t *testing.T) {
+	reqStarted := make(chan struct{}, 1)
+	reqCanceled := make(chan struct{}, 1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case reqStarted <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done()
+		select {
+		case reqCanceled <- struct{}{}:
+		default:
+		}
+	}))
+	defer srv.Close()
+
+	a := newApp()
+	defer a.shutdown()
+	disp := newTestUIDispatcher(a)
+
+	cfg1 := &model.Config{
+		ID:        "cfg-slow",
+		Title:     "Slow Xtream",
+		Type:      model.ConfigTypeXtream,
+		RemoteURL: srv.URL,
+		Username:  "u",
+		Password:  "p",
+		Selected:  true,
+	}
+	cfg2 := &model.Config{
+		ID:    "cfg-other",
+		Title: "Other Remote",
+		Type:  model.ConfigTypeRemote,
+	}
+	cfg1.NormalizeDefaults()
+	cfg2.NormalizeDefaults()
+	a.setConfigs([]*model.Config{cfg1, cfg2})
+	a.activeConfigID = cfg1.ID
+	a.markConfigChannelsLoaded(cfg1.ID)
+	a.markConfigChannelsLoaded(cfg2.ID)
+
+	a.setHomeMediaMode(cfg1, homeModeVOD)
+	select {
+	case <-reqStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for slow VOD request to start")
+	}
+
+	// Switch config while VOD request is in flight -> cancels context & resets to Live.
+	if err := a.selectConfig(cfg2.ID); err != nil {
+		t.Fatalf("selectConfig failed: %v", err)
+	}
+	select {
+	case <-reqCanceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected config switch to cancel in-flight VOD request")
+	}
+	disp.drain()
+	if a.vodSeries().activeTab != homeModeLive {
+		t.Fatalf("expected mode reset to Live after config switch, got %d", a.vodSeries().activeTab)
+	}
+	if entry := a.vodCacheEntryFor(cfg1); entry.loading || entry.err != "" {
+		t.Fatalf("stale canceled VOD fetch must be discarded, got loading=%v err=%q", entry.loading, entry.err)
+	}
+}
+
+func TestXtreamVODCrossOriginAndNonHTTPSchemeHeaderScoping(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+
+	cfg := &model.Config{
+		ID:        "cfg-sec",
+		Type:      model.ConfigTypeXtream,
+		RemoteURL: "https://portal.example.com:8443",
+		Username:  "u",
+		Password:  "p",
+		Headers: map[string]string{
+			"Authorization": "Bearer portal-secret",
+			"Cookie":        "session=abc",
+			"X-API-Key":     "custom-secret",
+			"Referer":       "https://portal.example.com:8443/",
+			"User-Agent":    "CustomAgent/1.0",
+		},
+	}
+
+	sameOriginVOD := model.Channel{
+		model.KeyName:         "Same Origin Movie",
+		model.KeyURL:          "https://portal.example.com:8443/movie/u/p/10.mp4",
+		model.KeyMediaMode:    "vod",
+		model.KeyXtreamServer: cfg.RemoteURL,
+	}
+	crossOriginVOD := model.Channel{
+		model.KeyName:         "Cross Origin Movie",
+		model.KeyURL:          "https://cdn.thirdparty.example/movie/10.mp4",
+		model.KeyMediaMode:    "vod",
+		model.KeyXtreamServer: cfg.RemoteURL,
+	}
+	rtspTarget := "rtsp://stream.thirdparty.example/vod/10"
+
+	_, refSame, hdrsSame := a.resolveChannelHeaders(cfg, sameOriginVOD)
+	if refSame == "" || hdrsSame["Authorization"] != "Bearer portal-secret" || hdrsSame["Cookie"] != "session=abc" {
+		t.Fatalf("same-origin VOD should retain portal headers, ref=%q hdrs=%v", refSame, hdrsSame)
+	}
+
+	_, refCross, hdrsCross := a.resolveChannelHeaders(cfg, crossOriginVOD)
+	if refCross != "" || hdrsCross["Authorization"] != "" || hdrsCross["Cookie"] != "" || hdrsCross["X-API-Key"] != "" {
+		t.Fatalf("cross-origin VOD leaked portal credentials: ref=%q hdrs=%v", refCross, hdrsCross)
+	}
+
+	// Non-HTTP scheme must also strip Xtream credentials via scopePlaybackHeadersForTarget.
+	refRTSP, hdrsRTSP := a.scopePlaybackHeadersForTarget(cfg, sameOriginVOD, rtspTarget, refSame, hdrsSame)
+	if refRTSP != "" || hdrsRTSP["Authorization"] != "" || hdrsRTSP["Cookie"] != "" || hdrsRTSP["X-API-Key"] != "" {
+		t.Fatalf("non-HTTP target leaked Xtream portal credentials: ref=%q hdrs=%v", refRTSP, hdrsRTSP)
+	}
+
+	// Verify SeriesInfo metadata helper preserves non-empty fields without panicking.
+	if got := filterSeriesItems([]source.SeriesItem{{Name: "Arcane", CategoryName: "Anim", Cast: "Hailee"}}, "Anim", "hailee"); len(got) != 1 {
+		t.Fatalf("expected filterSeriesItems to match cast + category, got %+v", got)
+	}
+}
+
+func TestVODSeriesToolbarFilterIntegration(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	cfg := &model.Config{
+		ID:        "cfg-tb",
+		Type:      model.ConfigTypeStalker,
+		RemoteURL: "http://portal.example",
+		Password:  "00:1A:79:00:00:01",
+		Selected:  true,
+		Channels:  []model.Channel{{model.KeyName: "Live News", model.KeyGroupTitle: "News", model.KeyStalkerCmd: "c1"}},
+	}
+	cfg.NormalizeDefaults()
+	a.setConfigs([]*model.Config{cfg})
+	a.activeConfigID = cfg.ID
+	a.markConfigChannelsLoaded(cfg.ID)
+
+	// Live mode uses live categories.
+	liveStats := a.effectiveHomeToolbarFilterStats(cfg)
+	if liveStats.groupCounts["News"] != "1" {
+		t.Fatalf("expected live stats to contain News=1, got %+v", liveStats.groupCounts)
+	}
+
+	// VOD mode uses VOD categories.
+	entry := a.vodCacheEntryFor(cfg)
+	entry.loaded = true
+	entry.cats = []string{"Action", "Sci-Fi"}
+	entry.items = []model.Channel{
+		{model.KeyName: "M1", model.KeyGroupTitle: "Action", model.KeyMediaMode: "vod"},
+		{model.KeyName: "M2", model.KeyGroupTitle: "Action", model.KeyMediaMode: "vod"},
+		{model.KeyName: "M3", model.KeyGroupTitle: "Sci-Fi", model.KeyMediaMode: "vod"},
+	}
+	a.vodSeries().activeTab = homeModeVOD
+	a.vodSeries().lastTab = homeModeVOD
+
+	vodStats := a.effectiveHomeToolbarFilterStats(cfg)
+	if vodStats.totalVisible != "3" || vodStats.groupCounts["Action"] != "2" || vodStats.groupCounts["Sci-Fi"] != "1" {
+		t.Fatalf("unexpected VOD toolbar filter stats: %+v", vodStats)
+	}
+	if _, hasNews := vodStats.groupLabels["News"]; hasNews {
+		t.Fatalf("VOD toolbar filter stats should not contain Live category News")
+	}
+	if !strings.Contains(vodStats.opts[1].label, "Action") {
+		t.Fatalf("expected Action in VOD toolbar filter opts: %+v", vodStats.opts)
+	}
+}
+
+func TestResolveRecentChannelNeverHijacksVODOrSeriesEntry(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+
+	live := model.Channel{
+		model.KeyName:      "Live One",
+		model.KeyURL:       "http://portal.example/live/u/p/10.ts",
+		model.KeyStreamID:  "10",
+		model.KeyMediaMode: "live",
+	}
+	cfg := &model.Config{
+		ID:        "cfg-recent-collide",
+		Type:      model.ConfigTypeXtream,
+		RemoteURL: "http://portal.example",
+		Username:  "u",
+		Password:  "p",
+		Selected:  true,
+		Channels:  []model.Channel{live},
+	}
+	cfg.NormalizeDefaults()
+	a.setConfigs([]*model.Config{cfg})
+	a.activeConfigID = cfg.ID
+	a.markConfigChannelsLoaded(cfg.ID)
+	if got := cfg.Channels[0].EntryID(); got != "sid:10" {
+		t.Fatalf("fixture live EntryID = %q, want sid:10", got)
+	}
+
+	vod := model.Channel{
+		model.KeyName:      "Movie Ten",
+		model.KeyURL:       "http://portal.example/movie/u/p/10.mkv",
+		model.KeyStreamID:  "10",
+		model.KeyMediaMode: "vod",
+	}
+	vod.EnsureEntryID("xvod:10")
+	got := a.resolveRecentChannel(model.RecentlyPlay{ConfigID: cfg.ID, Channel: vod})
+	if got.Name() != "Movie Ten" || !got.IsMediaVOD() {
+		t.Fatalf("recent VOD item resolved to %q (vod=%v), want the recorded movie", got.Name(), got.IsMediaVOD())
+	}
+
+	// A legacy snapshot written before the namespace fix still carries sid:10.
+	// It must not be hydrated into the colliding Live channel either.
+	legacy := vod.Clone()
+	legacy[model.KeyEntryID] = "sid:10"
+	gotLegacy := a.resolveRecentChannel(model.RecentlyPlay{ConfigID: cfg.ID, Channel: legacy})
+	if gotLegacy.Name() != "Movie Ten" || !gotLegacy.IsMediaVOD() {
+		t.Fatalf("legacy VOD snapshot hijacked by Live channel: %q", gotLegacy.Name())
+	}
+
+	// Stalker Series episodes carry a media type but not a MediaID.
+	episode := model.Channel{
+		model.KeyName:             "S01E02",
+		model.KeyURL:              "http://portal.example/media/s1.mpg",
+		model.KeyStreamID:         "10",
+		model.KeyStalkerMediaType: "series",
+		model.KeyStalkerSeries:    "2",
+	}
+	gotEp := a.resolveRecentChannel(model.RecentlyPlay{ConfigID: cfg.ID, Channel: episode})
+	if gotEp.Name() != "S01E02" || gotEp[model.KeyStalkerSeries] != "2" {
+		t.Fatalf("recent Stalker episode resolved to %q (%+v)", gotEp.Name(), gotEp)
+	}
+}
+
+func TestXtreamVODSeriesResumeMigratesOriginCheckpointToPanel(t *testing.T) {
+	const origin = "https://panel.example:443"
+	for _, tc := range []struct {
+		kind, route string
+		oldSnapshot bool
+	}{
+		{"xtream-vod", "movie", false},
+		{"xtream-series", "series", true},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			a := newTestAppWithStore(t)
+			a.disableVideoOpen = true
+			a.settings.recordPlaybackProgress = true
+			legacyMediaID := tc.kind + ":" + origin + ":42"
+			mediaID := func(panel string) string {
+				// 0bfe935e70c3 is the account hash for "u".
+				return tc.kind + ":" + origin + "/" + panel + "#0bfe935e70c3:42"
+			}
+			channel := func(panel string) model.Channel {
+				return model.Channel{
+					model.KeyName:             "Fixture",
+					model.KeyURL:              origin + "/" + panel + "/" + tc.route + "/u/p/42.mp4",
+					model.KeyMediaMode:        "vod",
+					model.KeyMediaDurationSec: "185",
+					model.KeyMediaID:          mediaID(panel),
+					model.KeyStreamID:         "42",
+					model.KeyXtreamServer:     origin + "/" + panel,
+					model.KeyXtreamUser:       "u",
+					model.KeyHTTPUserAgent:    "Fixture Agent",
+				}
+			}
+			first := channel("a")
+			if tc.oldSnapshot {
+				first[model.KeyMediaID] = legacyMediaID
+			}
+			suffix := "\x00" + first.RequestHeaderIdentity()
+			scopedID, legacyID := "media:"+mediaID("a")+suffix, "media:"+legacyMediaID+suffix
+			save := func(id string, pos float64) {
+				t.Helper()
+				if err := a.store.SavePlaybackProgress(model.PlaybackProgress{ID: id, Kind: "network", PositionSec: pos, DurationSec: 185}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			save(legacyID, 33)
+			a.player.channel = first
+			a.startPlayerPlayback()
+			if got := a.player.resumeSec; got != 33 {
+				t.Fatalf("legacy resume position = %v, want 33", got)
+			}
+			if got, _ := a.currentPlaybackProgressID(); got != scopedID {
+				t.Fatalf("current checkpoint = %q, want %q", got, scopedID)
+			}
+			if p, ok, err := a.store.GetPlaybackProgress(scopedID); err != nil || !ok || p.PositionSec != 33 {
+				t.Fatalf("migrated checkpoint = %+v, found=%v, err=%v", p, ok, err)
+			}
+			if _, ok, err := a.store.GetPlaybackProgress(legacyID); err != nil || ok {
+				t.Fatalf("legacy checkpoint after migration found=%v, err=%v", ok, err)
+			}
+
+			a.player.nativeSurf = newFakeNativePlayerSurface(backendKindAppleplayer)
+			a.player.nativeActive = true
+			a.player.nativeSnap = player.BackendSnapshot{State: "playing", PositionSec: 77}
+			a.player.appliedResume = true
+			a.saveActivePlaybackProgress()
+			if p, ok, err := a.store.GetPlaybackProgress(scopedID); err != nil || !ok || p.PositionSec != 77 {
+				t.Fatalf("updated panel checkpoint = %+v, found=%v, err=%v", p, ok, err)
+			}
+
+			a.player.channel = channel("b")
+			a.startPlayerPlayback()
+			if got := a.player.resumeSec; got != 0 {
+				t.Fatalf("second panel inherited resume position %v", got)
+			}
+
+			save(legacyID, 50)
+			a.player.channel = first
+			a.startPlayerPlayback()
+			if got := a.player.resumeSec; got != 77 {
+				t.Fatalf("current checkpoint lost precedence over legacy: got %v, want 77", got)
+			}
+		})
+	}
+}
+
+func TestStalkerSeriesEpisodePlaybackProgressIDsStayIndependent(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+
+	cfg := &model.Config{
+		ID:        "cfg-stalker-series-progress",
+		Type:      model.ConfigTypeStalker,
+		RemoteURL: "http://portal.example/c",
+		Password:  "00:1A:79:11:22:33",
+	}
+	a.setConfigs([]*model.Config{cfg})
+	a.player.configID = cfg.ID
+	a.player.lookback = nil
+	a.player.isLocalFile = false
+
+	base := model.Channel{
+		model.KeyName:             "Episode",
+		model.KeyStalkerCmd:       "/media/shared.mpg",
+		model.KeyStalkerPortal:    cfg.RemoteURL,
+		model.KeyStalkerMAC:       cfg.Password,
+		model.KeyStalkerMediaType: "series",
+	}
+	a.player.channel = base.Clone()
+	a.player.channel[model.KeyStalkerSeries] = "1"
+	ep1, _ := a.currentPlaybackProgressID()
+	a.player.channel = base.Clone()
+	a.player.channel[model.KeyStalkerSeries] = "2"
+	ep2, _ := a.currentPlaybackProgressID()
+
+	if ep1 == "" || ep2 == "" || ep1 == ep2 {
+		t.Fatalf("series episodes share one resume checkpoint: ep1=%q ep2=%q", ep1, ep2)
+	}
+	if !strings.Contains(ep1, "type=series") || !strings.Contains(ep1, "series=1") ||
+		!strings.Contains(ep2, "series=2") {
+		t.Fatalf("progress IDs missing Stalker media/series identity: ep1=%q ep2=%q", ep1, ep2)
+	}
+}
+
+func TestVODSeriesFetchesApplyEffectiveRequestHeaders(t *testing.T) {
+	type seenHeaders struct{ ua, xGlobal, xConfig, auth string }
+	var mu sync.Mutex
+	records := make(map[string]seenHeaders)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if action := q.Get("action"); action != "" {
+			mu.Lock()
+			records[action] = seenHeaders{
+				ua:      r.Header.Get("User-Agent"),
+				xGlobal: r.Header.Get("X-Global"),
+				xConfig: r.Header.Get("X-Config"),
+				auth:    r.Header.Get("Authorization"),
+			}
+			mu.Unlock()
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch q.Get("action") {
+		case "":
+			fmt.Fprintf(w, `{"user_info":{"auth":1,"status":"Active"},"server_info":{"url":%q,"server_protocol":"http"}}`, r.Host)
+		case "get_vod_categories", "get_series_categories":
+			_, _ = w.Write([]byte(`[]`))
+		case "get_vod_streams":
+			_, _ = w.Write([]byte(`[{"stream_id":10,"name":"Dune","container_extension":"mkv"}]`))
+		case "get_series":
+			_, _ = w.Write([]byte(`[{"series_id":"500","name":"Dark"}]`))
+		case "get_series_info":
+			_, _ = w.Write([]byte(`{"info":{"name":"Dark"},"episodes":{"1":[{"id":"101","episode_num":1,"container_extension":"mp4"}]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	a := newApp()
+	defer a.shutdown()
+	a.settings.customUserAgent = "GlobalUA/9"
+	a.settings.customHTTPHeaders = "X-Global: global-1"
+	disp := newTestUIDispatcher(a)
+
+	cfg := &model.Config{
+		ID:        "cfg-effective-headers",
+		Type:      model.ConfigTypeXtream,
+		RemoteURL: srv.URL,
+		Username:  "u",
+		Password:  "p",
+		Selected:  true,
+		Headers: map[string]string{
+			"User-Agent":    "VODAgent/1|VODAgent/2",
+			"X-Config":      "cfg-1",
+			"Authorization": "Bearer token",
+		},
+	}
+	cfg.NormalizeDefaults()
+	a.setConfigs([]*model.Config{cfg})
+	a.activeConfigID = cfg.ID
+	a.markConfigChannelsLoaded(cfg.ID)
+
+	loaded := func() bool {
+		return a.vodCacheEntryFor(cfg).loaded &&
+			a.seriesCacheEntryFor(cfg).loaded &&
+			a.seriesInfoCacheEntryFor(cfg, "500").loaded
+	}
+	load := func(force bool) {
+		a.ensureVODLoaded(cfg, force)
+		a.ensureSeriesLoaded(cfg, force)
+		a.ensureSeriesInfoLoaded(cfg, source.SeriesItem{SeriesID: "500"}, force)
+		disp.waitAndDrain(t, loaded)
+	}
+	record := func(action string) seenHeaders {
+		mu.Lock()
+		defer mu.Unlock()
+		return records[action]
+	}
+
+	load(false)
+	for _, action := range []string{"get_vod_streams", "get_series", "get_series_info"} {
+		rec := record(action)
+		if rec.xGlobal != "global-1" {
+			t.Fatalf("%s missing global custom header: %+v", action, rec)
+		}
+		if rec.xConfig != "cfg-1" || rec.auth != "Bearer token" {
+			t.Fatalf("%s missing per-config headers: %+v", action, rec)
+		}
+		if rec.ua != "VODAgent/1" && rec.ua != "VODAgent/2" {
+			t.Fatalf("%s User-Agent %q was not an expanded dynamic expression", action, rec.ua)
+		}
+	}
+
+	// FetchWithHeaders=false must hide per-config headers while keeping globals.
+	cfg.SetFetchWithHeaders(false)
+	// The forced reload reuses cache entries that are already loaded, so mark
+	// them stale and drop the recorded requests to observe the new fetch only.
+	a.vodCacheEntryFor(cfg).loaded = false
+	a.seriesCacheEntryFor(cfg).loaded = false
+	a.seriesInfoCacheEntryFor(cfg, "500").loaded = false
+	mu.Lock()
+	clear(records)
+	mu.Unlock()
+	load(true)
+	for _, action := range []string{"get_vod_streams", "get_series", "get_series_info"} {
+		rec := record(action)
+		if rec.xGlobal != "global-1" || rec.ua != "GlobalUA/9" {
+			t.Fatalf("%s should fall back to global UA/headers when FetchWithHeaders=false: %+v", action, rec)
+		}
+		if rec.xConfig != "" || rec.auth != "" {
+			t.Fatalf("%s leaked per-config headers with FetchWithHeaders=false: %+v", action, rec)
+		}
+	}
+}
+
+func TestStalkerVODSeriesFetchesRetainSeededSession(t *testing.T) {
+	var handshakes atomic.Int32
+	var sawSeededToken atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		if q.Get("token") == "seeded-token" {
+			sawSeededToken.Store(true)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch q.Get("action") {
+		case "handshake":
+			handshakes.Add(1)
+			_, _ = w.Write([]byte(`{"js":{"token":"fresh-token"}}`))
+		case "get_profile":
+			_, _ = w.Write([]byte(`{"js":{"id":"1"}}`))
+		case "get_categories":
+			_, _ = w.Write([]byte(`{"js":[]}`))
+		case "get_ordered_list":
+			_, _ = w.Write([]byte(`{"js":{"total_items":0,"data":[]}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := &model.Config{
+		ID:        "cfg-stalker-seeded",
+		Type:      model.ConfigTypeStalker,
+		RemoteURL: srv.URL,
+		Password:  "00:1A:79:00:00:01",
+		MetaData:  map[string]string{"endpoint": srv.URL, "token": "seeded-token"},
+	}
+	cfg.NormalizeDefaults()
+
+	a := newApp()
+	defer a.shutdown()
+	disp := newTestUIDispatcher(a)
+	a.setConfigs([]*model.Config{cfg})
+	a.activeConfigID = cfg.ID
+	a.markConfigChannelsLoaded(cfg.ID)
+
+	a.ensureVODLoaded(cfg, false)
+	disp.waitAndDrain(t, func() bool { return a.vodCacheEntryFor(cfg).loaded })
+	if handshakes.Load() != 0 {
+		t.Fatalf("VOD fetch dropped the seeded Stalker session: %d handshakes", handshakes.Load())
+	}
+	if !sawSeededToken.Load() {
+		t.Fatal("VOD fetch did not send the seeded session token")
+	}
+}
+
+func TestDLNANextPreloadResolvesCommandOnlyStalkerEpisode(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		w.Header().Set("Content-Type", "application/json")
+		switch q.Get("action") {
+		case "handshake":
+			_, _ = w.Write([]byte(`{"js":{"token":"tok"}}`))
+		case "get_profile":
+			_, _ = w.Write([]byte(`{"js":{"id":"1"}}`))
+		case "create_link":
+			if q.Get("type") != "series" || q.Get("series") != "2" {
+				http.NotFound(w, r)
+				return
+			}
+			fmt.Fprintf(w, `{"js":{"cmd":"http://%s/play/e2.mp4"}}`, r.Host)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	a := newApp()
+	defer a.shutdown()
+	cfg := &model.Config{
+		ID:        "cfg-stalker-preload",
+		Type:      model.ConfigTypeStalker,
+		RemoteURL: srv.URL,
+		Password:  "00:1A:79:00:00:01",
+		Selected:  true,
+	}
+	cfg.NormalizeDefaults()
+	a.setConfigs([]*model.Config{cfg})
+	a.activeConfigID = cfg.ID
+	a.markConfigChannelsLoaded(cfg.ID)
+
+	// A command-only episode: KeyURL is empty because the portal minted no
+	// listed URL and CreateLink must resolve the cmd at preload time.
+	ep := model.Channel{
+		model.KeyName:             "S01E02",
+		model.KeyStalkerCmd:       "/media/s1.mpg",
+		model.KeyStalkerPortal:    cfg.RemoteURL,
+		model.KeyStalkerMAC:       cfg.Password,
+		model.KeyStalkerMediaType: "series",
+		model.KeyStalkerSeries:    "2",
+		model.KeyMediaMode:        "vod",
+	}
+	if strings.TrimSpace(ep.URL()) != "" {
+		t.Fatalf("fixture episode unexpectedly has a URL: %q", ep.URL())
+	}
+	a.player.playlist = []model.Channel{ep}
+	a.player.playlistConfigIDs = []string{cfg.ID}
+	a.player.playlistIdx = 0
+	a.player.configID = cfg.ID
+
+	target, err := a.resolveDLNANextPreload(0)
+	if err != nil {
+		t.Fatalf("resolveDLNANextPreload rejected a command-only Stalker episode: %v", err)
+	}
+	if !target.needStalkerResolve || target.stalkerSeries != "2" || target.stalkerMediaType != "series" {
+		t.Fatalf("preload target lost Stalker route: %+v", target)
+	}
+	castURL, _, _, opts, err := a.resolveDLNAPreloadLink(context.Background(), &target)
+	if err != nil {
+		t.Fatalf("resolveDLNAPreloadLink: %v", err)
+	}
+	if !strings.HasSuffix(castURL, "/play/e2.mp4") || opts.URL != castURL {
+		t.Fatalf("preload link = %q relay opts URL = %q, want minted /play/e2.mp4", castURL, opts.URL)
+	}
+}
+
+func TestSeriesPickerModalResetsOnContextSwitch(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	cfg := &model.Config{
+		ID:        "cfg-modal",
+		Type:      model.ConfigTypeXtream,
+		RemoteURL: "http://portal.example",
+		Username:  "u",
+		Password:  "p",
+		Selected:  true,
+	}
+	cfg.NormalizeDefaults()
+	a.setConfigs([]*model.Config{cfg})
+	a.activeConfigID = cfg.ID
+	a.markConfigChannelsLoaded(cfg.ID)
+
+	openModal := func() {
+		st := a.vodSeries()
+		st.modalOpen = true
+		st.modalCfgID = cfg.ID
+		st.modalSeries = source.SeriesItem{SeriesID: "500", Name: "Dark"}
+		st.modalSeasonIdx = 2
+	}
+	assertReset := func(label string) {
+		t.Helper()
+		st := a.vodSeries()
+		if st.modalOpen || st.modalCfgID != "" || st.modalSeries.SeriesID != "" || st.modalSeasonIdx != 0 {
+			t.Fatalf("%s left stale series modal state: open=%v cfg=%q series=%q season=%d",
+				label, st.modalOpen, st.modalCfgID, st.modalSeries.SeriesID, st.modalSeasonIdx)
+		}
+	}
+
+	openModal()
+	a.resetSeriesModal()
+	assertReset("resetSeriesModal")
+
+	openModal()
+	a.handleDeepLink("aptv://xtream?url=http://deep.example:8080&username=alice&password=secret&title=Deep")
+	assertReset("config deep link")
+
+	openModal()
+	a.reconcileRestoredModalState(store.BackupRestoreReplace, cfg.ID)
+	assertReset("backup restore")
+
+	openModal()
+	(&windowManager{app: a}).clearMainWindowTransientState(false, false)
+	assertReset("main window close")
+}
+
+func TestHomeToolbarHidesLiveOnlyActionsInVODSeriesMode(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	a.settings.language = "简体中文"
+
+	cfg := &model.Config{
+		ID:        "cfg-toolbar-vod",
+		Title:     "Xtream Toolbar",
+		Type:      model.ConfigTypeXtream,
+		RemoteURL: "http://portal.example",
+		Username:  "u",
+		Password:  "p",
+		Selected:  true,
+		Channels:  []model.Channel{{model.KeyName: "Live One", model.KeyURL: "http://portal.example/live/1.ts"}},
+	}
+	cfg.NormalizeDefaults()
+	a.setConfigs([]*model.Config{cfg})
+	a.activeConfigID = cfg.ID
+	a.markConfigChannelsLoaded(cfg.ID)
+
+	entry := a.vodCacheEntryFor(cfg)
+	entry.loaded = true
+	entry.items = []model.Channel{{model.KeyName: "Dune", model.KeyGroupTitle: "Movies", model.KeyMediaMode: "vod", model.KeyURL: "http://portal.example/movie/10.mkv"}}
+	entry.cats = []string{"Movies"}
+	a.vodSeries().activeTab = homeModeVOD
+	a.vodSeries().lastTab = homeModeVOD
+
+	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt.Frame()
+	if err := tt.Click("更多操作"); err != nil {
+		t.Fatalf("open toolbar menu in VOD mode: %v", err)
+	}
+	vodMenu := tt.Menu()
+	for _, liveOnly := range []string{"批量选择频道", "宫格", "单列表", "简洁", "刷新无预览频道", "停止获取预览图", "恢复获取预览图"} {
+		if slices.Contains(vodMenu, liveOnly) {
+			t.Fatalf("VOD mode menu exposes live-only action %q: %q", liveOnly, vodMenu)
+		}
+	}
+	tt.CloseMenu()
+
+	a.setHomeMediaMode(cfg, homeModeLive)
+	tt.Frame()
+	if err := tt.Click("更多操作"); err != nil {
+		t.Fatalf("open toolbar menu in Live mode: %v", err)
+	}
+	liveMenu := tt.Menu()
+	for _, liveOnly := range []string{"批量选择频道", "宫格", "单列表", "简洁", "刷新无预览频道", "停止获取预览图"} {
+		if !slices.Contains(liveMenu, liveOnly) {
+			t.Fatalf("Live mode menu lost %q: %q", liveOnly, liveMenu)
+		}
+	}
+	if a.batchSelectMode {
+		t.Fatal("VOD/Series mode must not leave batch selection active")
+	}
+}

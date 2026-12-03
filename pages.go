@@ -56,7 +56,7 @@ func (a *app) pageModalOpen() bool {
 	a.clearOrphanedBatchModals(extra)
 	if a.channelModalOpen || a.editChModalOpen || a.detailChModalOpen || a.catModalOpen ||
 		a.favGroupModalOpen || a.batchMoveModalOpen || a.configsBatchDeleteOpen || a.guideModalOpen ||
-		a.deleteConfirmOpen || a.lanModalOpen || extra.batchDeleteConfirmOpen {
+		a.deleteConfirmOpen || a.lanModalOpen || extra.batchDeleteConfirmOpen || a.vodSeriesModalOpen() {
 		return true
 	}
 	if !a.hasConfigFormWindow() && (a.addModalOpen || a.editCfgModalOpen) {
@@ -2188,6 +2188,13 @@ func (a *app) renderDestructiveConfirm(c *ui.Context, key string, open *bool, ti
 // longer contains that entry.
 func (a *app) resolveRecentChannel(rec model.RecentlyPlay) model.Channel {
 	ch := rec.Channel
+	// VOD movies and Series episodes never live in cfg.Channels, and their
+	// provider ids are independent from Live channel ids. Looking the snapshot up
+	// in the playlist would match an unrelated Live entry (e.g. Stalker itv.id=1
+	// vs video.id=1), so keep the recorded channel instead.
+	if len(ch) > 0 && (ch.IsMediaVOD() || strings.TrimSpace(ch[model.KeyStalkerMediaType]) != "") {
+		return ch
+	}
 	cfgID := strings.TrimSpace(rec.ConfigID)
 	if cfgID == "" || len(ch) == 0 {
 		return ch
@@ -2317,7 +2324,7 @@ func resolveRecentChannelsWithSnapshots(
 		recentCfgIDs[j] = rec.ConfigID
 		ch := rec.Channel
 		cfgID := strings.TrimSpace(rec.ConfigID)
-		if cfgID == "" || len(ch) == 0 {
+		if cfgID == "" || len(ch) == 0 || ch.IsMediaVOD() || strings.TrimSpace(ch[model.KeyStalkerMediaType]) != "" {
 			recentChs[j] = ch
 			continue
 		}
@@ -2715,9 +2722,12 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 		return
 	}
 
-	// Ensure selectedFilter remains valid against non-banned categories.
-	if _, ok := a.toolbarFilterStatsFor(cfg).groupLabels[a.selectedFilter]; a.selectedFilter != "" && !ok {
-		a.selectedFilter = ""
+	// Ensure selectedFilter remains valid against non-banned categories (live mode only;
+	// VOD/Series validates selectedFilter against its own catalog categories).
+	if !a.isVODOrSeriesMode(cfg) {
+		if _, ok := a.toolbarFilterStatsFor(cfg).groupLabels[a.selectedFilter]; a.selectedFilter != "" && !ok {
+			a.selectedFilter = ""
+		}
 	}
 	q := strings.ToLower(strings.TrimSpace(a.searchQuery))
 	a.resetHomeGridScroll(pagesHomeScrollScope{
@@ -2742,6 +2752,14 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 			}
 		})
 		return
+	}
+
+	if a.configSupportsVODSeries(cfg) {
+		a.renderVODSeriesModeBar(c, cfg)
+		if a.isVODOrSeriesMode(cfg) {
+			a.renderVODSeriesContent(c, cfg)
+			return
+		}
 	}
 
 	// Optional Recently Played horizontal bar (configured under 通用 -> 标签栏).

@@ -48,6 +48,38 @@ func TestNormalizeDefaultsKeepsSharedChannelMapsUntouched(t *testing.T) {
 	}
 }
 
+func TestDuplicateProviderVODEntryIDsKeepTheirNamespace(t *testing.T) {
+	for _, tc := range []struct {
+		seed string
+		vod  Channel
+	}{
+		{"xvod:42", Channel{KeyMediaMode: "vod", KeyMediaID: "xtream-vod:https://tv.example:443/panel#abcdef:42", KeyStreamID: "42"}},
+		{"svod:42", Channel{KeyMediaMode: "vod", KeyStalkerMediaType: "vod", KeyStreamID: "42"}},
+	} {
+		t.Run(tc.seed, func(t *testing.T) {
+			checkIDs := func(channels []Channel) {
+				t.Helper()
+				for i, want := range []string{"sid:42", tc.seed, tc.seed + "#1"} {
+					if got := channels[i].EntryID(); got != want {
+						t.Errorf("channel %d EntryID = %q, want %q", i, got, want)
+					}
+				}
+			}
+			live := Channel{KeyMediaMode: "live", KeyStreamID: "42"}
+			channels := []Channel{live.Clone(), tc.vod.Clone(), tc.vod.Clone()}
+			AssignPlaylistEntryIDs(channels)
+			checkIDs(channels)
+
+			// A stored catalog can already contain the same explicit VOD ID twice.
+			storedVOD := tc.vod.Clone()
+			storedVOD[KeyEntryID] = tc.seed
+			cfg := Config{Channels: []Channel{live, storedVOD, storedVOD}}
+			cfg.NormalizeDefaults()
+			checkIDs(cfg.Channels)
+		})
+	}
+}
+
 func TestReconcileProviderIDsAcrossMergeMembers(t *testing.T) {
 	channel := func(sourceID, entryID string) Channel {
 		return Channel{KeyStreamID: "42", KeyMergeSourceID: sourceID, KeyEntryID: entryID}

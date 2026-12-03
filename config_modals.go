@@ -2545,6 +2545,7 @@ func (a *app) renderModals(c *ui.Context) {
 	a.renderCategoryManageModal(c)
 	a.renderFavoriteGroupModal(c)
 	a.renderChannelDetailModal(c)
+	a.renderSeriesPickerModal(c)
 }
 
 func (a *app) renderGuideModal(c *ui.Context) {
