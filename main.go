@@ -225,6 +225,14 @@ type uiSettings struct {
 	showBlankConfigTip        bool
 	addConfigAdvancedExpanded bool
 	themeColor                string
+
+	// WebDAV 云同步 (APTV Tier-1 parity): credentials for the remote backup location.
+	// The password is stored beside the other provider secrets in ui_state_v1 and is
+	// preserved by ExportBackup exactly like subLLMKey and the other API keys.
+	webdavEndpointURL string
+	webdavUsername    string
+	webdavPassword    string
+	webdavRemotePath  string
 }
 
 type persistedSettingsDTO struct {
@@ -347,6 +355,10 @@ type persistedSettingsDTO struct {
 	ShowBlankConfigTip        *bool    `json:"showBlankConfigTip,omitempty"`
 	AddConfigAdvancedExpanded bool     `json:"addConfigAdvancedExpanded,omitempty"`
 	ThemeColor                string   `json:"themeColor,omitempty"`
+	WebDAVEndpointURL         string   `json:"webdavEndpointURL,omitempty"`
+	WebDAVUsername            string   `json:"webdavUsername,omitempty"`
+	WebDAVPassword            string   `json:"webdavPassword,omitempty"`
+	WebDAVRemotePath          string   `json:"webdavRemotePath,omitempty"`
 	SidebarWidth              float32  `json:"sidebarWidth"`
 	SidebarCollapsed          bool     `json:"sidebarCollapsed"`
 }
@@ -651,6 +663,10 @@ func (s uiSettings) toDTO(sideW float32, collapsed bool) persistedSettingsDTO {
 		ShowBlankConfigTip:        &showBlankConfigTip,
 		AddConfigAdvancedExpanded: s.addConfigAdvancedExpanded,
 		ThemeColor:                strings.TrimSpace(s.themeColor),
+		WebDAVEndpointURL:         strings.TrimSpace(s.webdavEndpointURL),
+		WebDAVUsername:            s.webdavUsername,
+		WebDAVPassword:            s.webdavPassword,
+		WebDAVRemotePath:          strings.TrimSpace(s.webdavRemotePath),
 		SidebarWidth:              sanitizeFloat32(sideW, minInitSidebarW, minSidebarWidth, maxSidebarWidth),
 		SidebarCollapsed:          collapsed,
 	}
@@ -826,6 +842,13 @@ func (d persistedSettingsDTO) toSettings() uiSettings {
 		showBlankConfigTip:        showBlankConfigTip,
 		addConfigAdvancedExpanded: d.AddConfigAdvancedExpanded,
 		themeColor:                strings.TrimSpace(d.ThemeColor),
+		webdavEndpointURL:         strings.TrimSpace(d.WebDAVEndpointURL),
+		webdavUsername:            d.WebDAVUsername,
+		webdavPassword:            d.WebDAVPassword,
+		webdavRemotePath:          strings.TrimSpace(d.WebDAVRemotePath),
+	}
+	if s.webdavRemotePath == "" {
+		s.webdavRemotePath = store.DefaultWebDAVRemotePath
 	}
 	migrateLegacyDefaultEPGURLs(&s)
 	return s
@@ -973,6 +996,12 @@ func defaultUISettings() uiSettings {
 		showBlankConfigTip:        true,
 		addConfigAdvancedExpanded: false,
 		themeColor:                "",
+
+		// WebDAV 云同步 defaults.
+		webdavEndpointURL: "",
+		webdavUsername:    "",
+		webdavPassword:    "",
+		webdavRemotePath:  store.DefaultWebDAVRemotePath,
 	}
 }
 
@@ -1266,6 +1295,7 @@ type app struct {
 	appCancel          context.CancelFunc
 
 	backupBusy               bool
+	webdavTestBusy           bool // Settings "测试连接" probe; upload/download reuse backupBusy
 	backupReplaceConfirmOpen bool
 	proxyTestGen             map[string]uint64
 	proxyTesting             map[string]bool

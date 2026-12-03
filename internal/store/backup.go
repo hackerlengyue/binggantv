@@ -2995,6 +2995,7 @@ var backupUIStateFields = backupSettingFields(map[backupSettingField][]string{
 		subProvider subTextColor castUserAgent subMSRegion subTencentID subTencentRegion subLLMModel
 		launchPlaySource splitLayoutMode subDisplayMode subBgMode subBgColor subOutlineColor
 		subOrigTextColor subOrigBgColor subOrigOutlineColor selectProxyID themeColor
+		webdavUsername webdavRemotePath
 	`),
 	backupBool: strings.Fields(`
 		showChannelTab showFavoriteTab showConfigTab showSearchTab videoEnhanceEnabled videoEnhanceKeep
@@ -3016,7 +3017,7 @@ var backupUIStateFields = backupSettingFields(map[backupSettingField][]string{
 		sidebarWidth
 	`),
 	backupEndpoint: strings.Fields(`
-		subDeepLEndpoint subMTranURL subLLMBaseURL
+		subDeepLEndpoint subMTranURL subLLMBaseURL webdavEndpointURL
 	`),
 	// EPG feeds may legitimately use HTTP Basic Auth, and the settings page accepts such
 	// URLs, so restore must accept exactly what export can contain. Every other scheme,
@@ -3031,7 +3032,7 @@ var backupUIStateFields = backupSettingFields(map[backupSettingField][]string{
 		customProxyAddr
 	`),
 	backupSecret: strings.Fields(`
-		subMSKey subGoogleKey subDeepLKey subTencentKey subMTranKey subLLMKey
+		subMSKey subGoogleKey subDeepLKey subTencentKey subMTranKey subLLMKey webdavPassword
 	`),
 })
 
