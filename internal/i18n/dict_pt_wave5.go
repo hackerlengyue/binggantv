@@ -702,7 +702,7 @@ func init() {
 		"（隐藏 %d）": " (%d ocultos)",
 
 		"刷新全部预览图":              "Atualizar todas as miniaturas",
-		"当前为简洁视图，未展示预览图":       "O modo de exibição simples não mostra miniaturas",
+		"当前为简洁视图，未展示预览图":       "O modo «Compacto» não mostra miniaturas",
 		"已开始刷新全部 %d 个频道预览图...": "Atualizando as miniaturas de todos os %d canais...",
 		"已开始刷新 %d 个选中频道预览图...": "Atualizando as miniaturas de %d canais selecionados...",
 	})

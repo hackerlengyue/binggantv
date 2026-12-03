@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -439,6 +440,7 @@ func TestRefreshAllHomePreviews(t *testing.T) {
 	// Without category/search constraints, the action still excludes banned and URL-less items.
 	a.selectedFilter, a.searchQuery, a.pendingToasts = "", "", nil
 	a.refreshAllPreviewsForActive()
+	armed = a.pagesExtra().manualPreviewKeys
 	if len(armed) != 3 {
 		t.Fatalf("unfiltered refresh armed %d covers, want 3", len(armed))
 	}
@@ -532,9 +534,16 @@ func TestRefreshAllHomePreviewGuards(t *testing.T) {
 }
 
 func TestRefreshAllHomePreviewsRejectsObsoleteDispatch(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
 	for name, change := range map[string]func(*app, *model.Config){
 		"config":          func(a *app, _ *model.Config) { a.activeConfigID = "" },
 		"revision":        func(a *app, cfg *model.Config) { a.bumpConfigRev(cfg.ID) },
+		"store epoch":     func(a *app, _ *model.Config) { a.storeEpoch.Add(1) },
+		"restore pending": func(a *app, _ *model.Config) { a.storeRestorePending.Store(true) },
+		"new request":     func(a *app, cfg *model.Config) { a.beginManualPreviewRefresh(cfg) },
 		"filter":          func(a *app, _ *model.Config) { a.selectedFilter = "other" },
 		"search":          func(a *app, _ *model.Config) { a.searchQuery = "other" },
 		"network":         func(a *app, _ *model.Config) { a.settings.customUserAgent = "new UA" },
@@ -543,7 +552,16 @@ func TestRefreshAllHomePreviewsRejectsObsoleteDispatch(t *testing.T) {
 		"config disabled": func(_ *app, cfg *model.Config) { cfg.NoPreview = true },
 	} {
 		t.Run(name, func(t *testing.T) {
-			a, cfg := newPreviewRefreshTestApp(t, model.Channel{model.KeyURL: "https://example.test/live"})
+			ch := model.Channel{model.KeyURL: server.URL}
+			a, cfg := newPreviewRefreshTestApp(t, ch)
+			a.settings.showDelay = true
+			key := a.channelProbeCacheKey(cfg, ch)
+			img := seedPreviewRefreshTest(t, a, key)
+			a.previewMgr.RequestLatency(t.Context(), server.Client(), key, ch.URL(), "", nil, nil)
+			waitPreviewRefreshTest(t, a)
+			if _, ok := a.previewMgr.GetLatency(key); !ok {
+				t.Fatal("failed to seed cached latency")
+			}
 			queued := make(chan func(), 1)
 			a.dispatchFn = func(fn func()) { queued <- fn }
 			a.refreshAllPreviewsForActive()
@@ -557,7 +575,177 @@ func TestRefreshAllHomePreviewsRejectsObsoleteDispatch(t *testing.T) {
 			if len(a.pagesExtra().manualPreviewKeys) != 0 || len(a.pendingToasts) != 0 {
 				t.Fatal("obsolete refresh published after its inputs changed")
 			}
+			if got, ok := a.previewMgr.GetMemoryThumbnail(key); !ok || got != img ||
+				a.previewMgr.IsMemoryThumbnailStale(key, time.Hour) {
+				t.Fatal("obsolete refresh changed the cached cover")
+			}
+			if _, ok := a.previewMgr.GetLatency(key); !ok {
+				t.Fatal("obsolete refresh invalidated the cached latency")
+			}
 		})
+	}
+}
+
+func TestManualPreviewRefreshRetriesDroppedCapture(t *testing.T) {
+	for _, evict := range []bool{false, true} {
+		name := "rejected"
+		if evict {
+			name = "evicted"
+		}
+		t.Run(name, func(t *testing.T) {
+			ch := model.Channel{model.KeyURL: "preview-fixture://cached"}
+			a, cfg := newPreviewRefreshTestApp(t, ch)
+			key := a.channelProbeCacheKey(cfg, ch)
+			old := seedPreviewRefreshTest(t, a, key)
+			a.refreshAllPreviewsForActive()
+
+			mgr := a.previewMgr
+			request := func() { a.requestChannelPreviewAndLatencyKeyed(cfg, ch, key, false, false) }
+			release := make(chan struct{})
+			releaseWorker := sync.OnceFunc(func() { close(release) })
+			defer releaseWorker()
+			if evict {
+				// A worker holds its slot until its callback returns. Keep the one
+				// slot occupied while filling the queue with newer visible keys.
+				started := make(chan struct{})
+				mgr.RequestThumbnail(t.Context(), preview.ThumbnailRequest{
+					Key: "blocked", StreamURL: ch.URL(), Force: true,
+				}, func(preview.ThumbnailResult) {
+					close(started)
+					<-release
+				})
+				select {
+				case <-started:
+				case <-time.After(5 * time.Second):
+					t.Fatal("capture did not occupy the worker")
+				}
+				request()
+				if busy, _ := mgr.IsPendingOrCooling(key); !busy {
+					t.Fatal("target capture did not enter the queue")
+				}
+				for i := 0; i < 1024; i++ {
+					busy, _ := mgr.IsPendingOrCooling(key)
+					if !busy {
+						break
+					}
+					mgr.RequestThumbnail(t.Context(), preview.ThumbnailRequest{
+						Key: fmt.Sprintf("newer-%d", i), StreamURL: ch.URL(), Force: true,
+					}, nil)
+				}
+				if busy, _ := mgr.IsPendingOrCooling(key); busy {
+					t.Fatal("newer captures did not evict the target from the queue")
+				}
+			} else {
+				mgr.Configure(0, time.Second)
+				request()
+				if busy, _ := mgr.IsPendingOrCooling(key); busy {
+					t.Fatal("disabled queue accepted the capture")
+				}
+				mgr.Configure(1, time.Second)
+			}
+			if img, ok := mgr.GetMemoryThumbnail(key); !ok || img != old {
+				t.Fatal("the old cover should remain available after the capture was dropped")
+			}
+			if !a.hasManualPreviewKey(cfg, key) {
+				t.Fatal("dropping the capture consumed the manual refresh")
+			}
+
+			// Count only the target's UI completion. The unsupported transport
+			// returns deterministically without running FFmpeg or using a network.
+			completions := make(chan func(), 1)
+			a.dispatchScopedFn = func(_ windowScope, fn func()) { completions <- fn }
+			request()
+			if evict {
+				if busy, _ := mgr.IsPendingOrCooling(key); !busy {
+					t.Fatal("the next render did not queue the manual capture again")
+				}
+				releaseWorker()
+			}
+			waitPreviewRefreshTest(t, a)
+			select {
+			case complete := <-completions:
+				complete()
+			default:
+				t.Fatal("the next render did not retry the capture")
+			}
+			if a.hasManualPreviewKey(cfg, key) {
+				t.Fatal("a completed capture did not retire the manual refresh")
+			}
+		})
+	}
+}
+
+func TestManualPreviewRefreshScope(t *testing.T) {
+	ch := model.Channel{model.KeyName: "News", model.KeyURL: "preview-fixture://news"}
+	other := model.Channel{model.KeyName: "Sports", model.KeyURL: "preview-fixture://sports"}
+	t.Run("new refresh replaces keys", func(t *testing.T) {
+		a, cfg := newPreviewRefreshTestApp(t, ch, other)
+		a.refreshAllPreviewsForActive()
+		a.searchQuery = "sports"
+		a.refreshAllPreviewsForActive()
+		if len(a.pagesExtra().manualPreviewKeys) != 1 || !a.hasManualPreviewKey(cfg, a.channelProbeCacheKey(cfg, other)) {
+			t.Fatal("the new refresh did not replace the previous set of keys")
+		}
+	})
+	t.Run("identical key in another scope", func(t *testing.T) {
+		a, cfg := newPreviewRefreshTestApp(t, ch)
+		a.refreshAllPreviewsForActive()
+		key := a.channelProbeCacheKey(cfg, ch)
+		if !a.hasManualPreviewKey(cfg, key) || a.hasManualPreviewKey(nil, key) {
+			t.Fatal("the armed key should only apply to the refreshed config")
+		}
+		a.bumpConfigRev(cfg.ID)
+		if a.hasManualPreviewKey(cfg, key) {
+			t.Fatal("the next config revision inherited an older manual refresh")
+		}
+	})
+	for name, reset := range map[string]func(*app){
+		"stop":                (*app).stopFetchingPreviews,
+		"bitmap clear":        (*app).clearThumbBitmaps,
+		"memory pressure":     (*app).handleMemoryPressure,
+		"desktop memory trim": (*app).trimDesktopMemoryCaches,
+		"switch away and back": func(a *app) {
+			id := a.activeConfigID
+			a.adoptActiveConfig("next")
+			a.adoptActiveConfig(id)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			a, _ := newPreviewRefreshTestApp(t, ch)
+			a.configs = append(a.configs, &model.Config{ID: "next"})
+			a.refreshAllPreviewsForActive()
+			if len(a.pagesExtra().manualPreviewKeys) != 1 {
+				t.Fatal("refresh did not arm the fixture key")
+			}
+			reset(a)
+			if a.pagesExtra().manualPreviewKeys != nil {
+				t.Fatal("lifecycle reset retained manual refresh keys")
+			}
+		})
+	}
+}
+
+func TestManualPreviewRefreshIgnoresOlderCompletion(t *testing.T) {
+	ch := model.Channel{model.KeyURL: "preview-fixture://cached"}
+	a, cfg := newPreviewRefreshTestApp(t, ch)
+	key := a.channelProbeCacheKey(cfg, ch)
+	a.refreshAllPreviewsForActive()
+
+	completions := make(chan func(), 1)
+	a.dispatchScopedFn = func(_ windowScope, fn func()) { completions <- fn }
+	a.requestChannelPreviewAndLatencyKeyed(cfg, ch, key, false, false)
+	waitPreviewRefreshTest(t, a)
+
+	a.dispatchScopedFn = nil
+	a.refreshAllPreviewsForActive()
+	select {
+	case complete := <-completions:
+		complete()
+	default:
+		t.Fatal("the first capture did not dispatch a completion")
+	}
+	if !a.hasManualPreviewKey(cfg, key) {
+		t.Fatal("the first capture retired the same key from a newer refresh")
 	}
 }
 
@@ -584,9 +772,18 @@ func TestRefreshFavoritesPreviews(t *testing.T) {
 		t.Fatal("Favorites refresh should keep the old cover until the capture replaces it")
 	}
 	a.enableAutoProbes = true
+	completions := make(chan func(), 1)
+	a.dispatchScopedFn = func(_ windowScope, fn func()) { completions <- fn }
 	ui.NewTester(a.renderFavoritesPage, fallbackWindowWidth, fallbackWindowHeight).Frame()
 	waitPreviewRefreshTest(t, a)
 	a.enableAutoProbes = false
+	a.dispatchScopedFn = nil
+	select {
+	case complete := <-completions:
+		complete()
+	default:
+		t.Fatal("card failed to dispatch the manual capture result")
+	}
 	if _, armed := a.pagesExtra().manualPreviewKeys[key]; armed {
 		t.Fatal("card failed to consume its manual refresh")
 	}

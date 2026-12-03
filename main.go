@@ -2564,6 +2564,7 @@ func (a *app) clearThumbBitmaps() {
 	a.thumbBitmapGen++
 	clear(a.thumbBitmaps)
 	a.pagesExtra().thumbLRU = pagesBitmapLRU{}
+	a.clearManualPreviewKeys()
 }
 
 // handleMemoryPressure frees memory in APTV Ch. 8.6 order: an active live ASR
@@ -4787,10 +4788,17 @@ func (a *app) refreshFavoritesAsync() {
 	}()
 }
 
+func (a *app) setActiveConfigID(id string) {
+	if a.activeConfigID != id {
+		a.activeConfigID = id
+		a.clearManualPreviewKeys()
+	}
+}
+
 // adoptActiveConfig records the active config settled by store reconciliation
 // and starts loading its channels if it was listed as a summary.
 func (a *app) adoptActiveConfig(id string) {
-	a.activeConfigID = id
+	a.setActiveConfigID(id)
 	a.activeConfig()
 }
 
@@ -4799,7 +4807,7 @@ func (a *app) reconcileActiveConfig() {
 		a.activeConfig()
 		return
 	}
-	a.activeConfigID = ""
+	a.setActiveConfigID("")
 	for _, c := range a.configs {
 		if c.Selected && !c.Archive {
 			a.adoptActiveConfig(c.ID)
@@ -4933,7 +4941,7 @@ func (a *app) selectConfigWithPageSelection(id string, keepPageSelection bool) e
 	a.selectionCommitMu.Unlock()
 	a.selectionEpoch++
 	a.activeChannelLoad = nil
-	a.activeConfigID = id
+	a.setActiveConfigID(id)
 	if keepPageSelection {
 		a.resetActiveConfigChannelFocus()
 	} else {
@@ -4965,7 +4973,7 @@ func (a *app) applyCommittedNewConfig(cfg *model.Config, activate bool) {
 	if activate {
 		a.selectionEpoch++
 		a.previewPaused = false
-		a.activeConfigID = cfg.ID
+		a.setActiveConfigID(cfg.ID)
 		a.selectedFilter = ""
 		a.homeSelectedID = ""
 		for _, c := range a.configs {
@@ -5202,7 +5210,7 @@ func (a *app) saveAndActivateConfig(cfg *model.Config, activate bool) error {
 	if effectiveActivate {
 		a.selectionEpoch++
 		a.previewPaused = false
-		a.activeConfigID = cp.ID
+		a.setActiveConfigID(cp.ID)
 		a.selectedFilter = ""
 		a.homeSelectedID = ""
 		for _, c := range a.configs {
@@ -5297,7 +5305,7 @@ func (a *app) deleteListedConfigsWithTargets(ids []string, targets []configDelet
 			}
 			if epoch == a.selectionEpoch || removed[prev] {
 				a.selectionEpoch++
-				a.activeConfigID = nextID
+				a.setActiveConfigID(nextID)
 				if cur := a.findConfigByID(nextID); cur != nil && next != nil && cur.Rev <= next.Rev {
 					next.Seq = cur.Seq
 					*cur = *next
@@ -5489,7 +5497,7 @@ func (a *app) toggleArchiveConfig(cfg *model.Config) error {
 		a.bumpConfigRev(cfg.ID)
 		a.selectionEpoch++
 		if nextArchive && cfg.ID == a.activeConfigID {
-			a.activeConfigID = ""
+			a.setActiveConfigID("")
 		}
 		a.reconcileActiveConfig()
 		for _, c := range a.configs {

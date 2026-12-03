@@ -2225,13 +2225,26 @@ func (m *Manager) IsMemoryThumbnailStale(key string, maxAge time.Duration) bool 
 // InvalidateThumbnails marks cached thumbnails for keys as stale without clearing currently
 // displayed bitmaps, and resets failure cooldowns so background refreshes run promptly.
 func (m *Manager) InvalidateThumbnails(keys []string) {
+	if invalidate := m.PrepareThumbnailInvalidation(keys); invalidate != nil {
+		invalidate()
+	}
+}
+
+// PrepareThumbnailInvalidation refreshes the disk index and returns the
+// in-memory invalidation to apply once the caller has validated its request.
+// The returned function does no disk I/O. The caller must keep keys immutable.
+func (m *Manager) PrepareThumbnailInvalidation(keys []string) func() {
 	if len(keys) == 0 {
-		return
+		return nil
 	}
 	// Refresh the disk-cache mirror before taking m.mu: the stale-map eviction
 	// below must be able to keep a mark for every disk-backed key, and the
 	// directory scan must never happen while the render-path lock is held.
 	m.refreshDiskKeys()
+	return func() { m.invalidateThumbnails(keys) }
+}
+
+func (m *Manager) invalidateThumbnails(keys []string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for _, key := range keys {

@@ -71,6 +71,18 @@ func TestSupportedLanguagesAll13(t *testing.T) {
 	}
 }
 
+func TestPreviewUnavailableNoticeUsesCompactMenuLabel(t *testing.T) {
+	for _, opt := range SupportedLanguages() {
+		t.Run(string(opt.Code), func(t *testing.T) {
+			label := T(opt.SettingValue, "简洁")
+			notice := T(opt.SettingValue, "当前为简洁视图，未展示预览图")
+			if !strings.Contains(strings.ToLower(notice), strings.ToLower(label)) {
+				t.Errorf("preview notice %q does not refer to its view by the menu label %q", notice, label)
+			}
+		})
+	}
+}
+
 func TestResolveLanguageExplicitSettings(t *testing.T) {
 	cases := []struct {
 		setting string
