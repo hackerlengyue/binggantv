@@ -10,7 +10,8 @@
 # Playback on Linux uses the in-process libmpv backend when libmpv can be
 # loaded, and falls back to other engines when it cannot, so libmpv is never a
 # hard dependency: the .deb declares it as "Recommends: libmpv2 | libmpv1",
-# never Depends. LIBMPV_SO bundles a specific libmpv.so.N into the portable
+# and recommends libayatana-appindicator3-1 | libappindicator3-1 for tray support.
+# LIBMPV_SO bundles a specific libmpv.so.N into the portable
 # AppImage and tarball for machines without a system copy. The player looks for
 # <exedir>/lib/libmpv.so.{2,1} before the system paths, so bundled copies are
 # staged in a lib directory next to the executable, with libmpv.so.2 and
@@ -2082,7 +2083,7 @@ print_plan() {
 			log "  usr/lib/mpv/  (private deps with \$ORIGIN RUNPATHs; requires patchelf)"
 		fi
 	else
-		log "  libmpv  (skipped: set LIBMPV_SO to bundle it; the .deb recommends libmpv2 | libmpv1)"
+		log "  libmpv  (skipped: set LIBMPV_SO to bundle it; the .deb recommends libmpv2 | libmpv1 and libayatana-appindicator3-1 | libappindicator3-1)"
 	fi
 	log "  $BUNDLE_ID.desktop (MimeType=$DESKTOP_MIME_TYPES)"
 	log "  binggantv.png, .DirIcon, AppRun"

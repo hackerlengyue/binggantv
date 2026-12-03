@@ -282,18 +282,24 @@ func webDAVCollectionChain(endpoint, fileURL *url.URL) []*url.URL {
 //     its Basic auth) can never be replayed to a foreign origin.
 //   - A redirect that changes the request method is refused, so a 301/302/303 cannot
 //     turn an upload into a GET that the server answers with 200.
-//   - When the configured endpoint is public, redirects to restricted (loopback, LAN,
-//     metadata) hosts are refused and direct dials go through the restricted dial guard,
-//     which also closes DNS-rebinding pivots.
+//   - Restricted redirect targets must match the configured restricted hostname.
+//     Public endpoints also use a dial guard to check resolved addresses.
+//   - HTTPS endpoints may only redirect to HTTPS.
 //   - Same-origin redirects keep Basic auth; any allowed cross-origin GET drops
 //     Authorization, Proxy-Authorization, Cookie and a custom Host.
-func webDAVHTTPClient(base *http.Client, endpoint *url.URL) *http.Client {
+//
+// The returned cleanup closes idle connections only on transports owned by this call.
+func webDAVHTTPClient(base *http.Client, endpoint *url.URL) (*http.Client, func()) {
 	if base == nil {
 		base = &http.Client{}
 	}
 	cp := *base
 	origCheck := base.CheckRedirect
-	endpointPublic := endpoint != nil && endpoint.Hostname() != "" && !source.IsRestrictedMediaHost(endpoint.Hostname())
+	var endpointHost string
+	if endpoint != nil {
+		endpointHost = source.NormalizeMediaHost(endpoint.Hostname())
+	}
+	endpointPublic := endpointHost != "" && !source.IsRestrictedMediaHost(endpointHost)
 	cp.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 		if origCheck != nil {
 			if err := origCheck(req, via); err != nil {
@@ -326,7 +332,11 @@ func webDAVHTTPClient(base *http.Client, endpoint *url.URL) *http.Client {
 		if upload && req.Method != original.Method {
 			return fmt.Errorf("%w：拒绝改变请求方法的重定向", ErrWebDAVUnsafeRedirect)
 		}
-		if endpointPublic && source.IsRestrictedMediaHost(req.URL.Hostname()) {
+		if endpoint != nil && strings.EqualFold(endpoint.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+			return fmt.Errorf("%w：拒绝降级到非 HTTPS 地址", ErrWebDAVUnsafeRedirect)
+		}
+		targetHost := source.NormalizeMediaHost(req.URL.Hostname())
+		if targetHost == "" || (source.IsRestrictedMediaHost(targetHost) && (endpointPublic || targetHost != endpointHost)) {
 			return fmt.Errorf("%w：拒绝跳转到受限地址", ErrWebDAVUnsafeRedirect)
 		}
 		if !sameOrigin {
@@ -341,10 +351,13 @@ func webDAVHTTPClient(base *http.Client, endpoint *url.URL) *http.Client {
 	if cp.Timeout <= 0 || cp.Timeout > DefaultWebDAVTimeout {
 		cp.Timeout = DefaultWebDAVTimeout
 	}
-	if endpointPublic {
-		return source.WithRestrictedDialGuard(&cp)
+	if endpointPublic && !source.IsRestrictedDialGuarded(&cp) {
+		guarded := source.WithRestrictedDialGuard(&cp)
+		if source.IsRestrictedDialGuarded(guarded) {
+			return guarded, guarded.CloseIdleConnections
+		}
 	}
-	return &cp
+	return &cp, func() {}
 }
 
 // webDAVContext gives one WebDAV operation (for example the whole PUT -> MKCOL -> PUT
@@ -429,7 +442,8 @@ func TestWebDAVConnection(ctx context.Context, client *http.Client, cfg WebDAVCo
 	}
 	ctx, cancel := webDAVContext(ctx)
 	defer cancel()
-	hc := webDAVHTTPClient(client, endpoint)
+	hc, cleanup := webDAVHTTPClient(client, endpoint)
+	defer cleanup()
 
 	req, err := newWebDAVRequest(ctx, "PROPFIND", endpoint, cfg, strings.NewReader(webDAVProbeRequestXML))
 	if err != nil {
@@ -530,7 +544,8 @@ func UploadWebDAVBackup(ctx context.Context, client *http.Client, cfg WebDAVConf
 	}
 	ctx, cancel := webDAVContext(ctx)
 	defer cancel()
-	hc := webDAVHTTPClient(client, endpoint)
+	hc, cleanup := webDAVHTTPClient(client, endpoint)
+	defer cleanup()
 
 	status, err := webDAVPut(ctx, hc, cfg, fileURL, payload)
 	if err != nil {
@@ -611,7 +626,8 @@ func downloadWebDAVBackup(ctx context.Context, client *http.Client, cfg WebDAVCo
 	}
 	ctx, cancel := webDAVContext(ctx)
 	defer cancel()
-	hc := webDAVHTTPClient(client, endpoint)
+	hc, cleanup := webDAVHTTPClient(client, endpoint)
+	defer cleanup()
 
 	req, err := newWebDAVRequest(ctx, http.MethodGet, fileURL, cfg, nil)
 	if err != nil {

@@ -2573,6 +2573,34 @@ func TestStalkerAutoRefreshEligibilityAndEditModalSwitch(t *testing.T) {
 	}
 }
 
+func TestAutoRefreshAvailabilityTracksConfigLifecycle(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	cfg := &model.Config{ID: "scheduled", Type: model.ConfigTypeRemote, Title: "Scheduled", AutoRefresh: true}
+	a.setConfigs([]*model.Config{cfg})
+	if !a.hasAutoRefreshConfigs.Load() {
+		t.Fatal("loaded scheduled source was not registered")
+	}
+	if err := a.toggleArchiveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if a.hasAutoRefreshConfigs.Load() {
+		t.Fatal("archived source kept the scheduler awake")
+	}
+	if err := a.toggleArchiveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !a.hasAutoRefreshConfigs.Load() {
+		t.Fatal("unarchiving did not restore scheduling")
+	}
+	if err := a.deleteConfig(cfg.ID); err != nil {
+		t.Fatal(err)
+	}
+	if a.hasAutoRefreshConfigs.Load() {
+		t.Fatal("deleting the last scheduled source kept the scheduler awake")
+	}
+}
+
 func TestCompactLayoutHonorsIPv6IndicatorPreference(t *testing.T) {
 	st := openMemoryStore(t)
 	a := newAppWithStore(st)

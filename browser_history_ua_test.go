@@ -707,3 +707,27 @@ func TestBrowserShortcutTooltipsAndArabicHistoryBidi(t *testing.T) {
 	}
 	a.closeBrowserRuntime()
 }
+
+func TestBrowserHistoryFiltersLegacyURLsByRedactedDisplay(t *testing.T) {
+	now := time.Now()
+	state := &browserWindowState{history: []model.BrowserHistoryEntry{{
+		URL:       "https://panel.example.test/series/account-name/fixture-password/9?page=7&token=" + "fixture-token",
+		Title:     "Movie",
+		Host:      "panel.example.test",
+		VisitedAt: now,
+	}}}
+	for _, query := range []string{"account-name", "fixture-password", "fixture-token"} {
+		state.historyQuery = query
+		if got := state.filteredBrowserHistoryItems(now); len(got) != 0 {
+			t.Errorf("search for a credential matched legacy history: %+v", got)
+		}
+	}
+	state.historyQuery = "page=7"
+	if got := state.filteredBrowserHistoryItems(now); len(got) != 2 {
+		t.Fatalf("search for public query parameter returned %+v", got)
+	}
+	state.setStatus("failed at https://panel.example.test/?mac=fixture-mac", true)
+	if msg, isErr := state.status(); !isErr || strings.Contains(msg, "fixture-mac") {
+		t.Fatalf("browser error status = %q, %t", msg, isErr)
+	}
+}

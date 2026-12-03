@@ -306,3 +306,26 @@ func TestBrowserHistoryGuardRollsBackVisitAndTitle(t *testing.T) {
 		t.Fatalf("guarded history = %+v, %v", rows, err)
 	}
 }
+
+func TestBrowserHistoryScrubsProviderCredentialsWithNilGuard(t *testing.T) {
+	st := openHistoryTestStore(t)
+	const raw = "https://panel.test/panel/%6dovie/alice/p%2Fss/42.mp4?v=1;pass=hidden&username=hidden&user=hidden&mac=hidden&api-key=hidden&access-key=hidden&access_key=hidden#hidden"
+	const want = "https://panel.test/panel/%6dovie/REDACTED/REDACTED/42.mp4?v=1"
+	if err := st.RecordBrowserHistory(raw, "Original", time.Now(), nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpdateBrowserHistoryTitle(raw, "Updated", nil); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := st.ListBrowserHistory(0)
+	if err != nil || len(entries) != 1 || entries[0].URL != want || entries[0].Title != "Updated" {
+		t.Fatalf("recorded history = %+v, %v, want updated title and %q", entries, err, want)
+	}
+	if display := RedactBrowserDisplayURL(raw); display != want {
+		t.Errorf("display = %q, want %q", display, want)
+	}
+	malformed := RedactBrowserDisplayURL("https://bad host/movie/alice/fixture-pass/42.mp4")
+	if strings.Contains(malformed, "alice") || strings.Contains(malformed, "fixture-pass") {
+		t.Errorf("malformed URL retained provider credentials: %q", malformed)
+	}
+}

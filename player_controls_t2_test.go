@@ -555,3 +555,43 @@ func TestChannelZapMissUsesFrameClock(t *testing.T) {
 		t.Fatalf("unexpected zap miss deadline %v", ex.channelZapErrorUntil)
 	}
 }
+
+func TestPlayerEnterShortcutOnlyClaimsActiveModes(t *testing.T) {
+	a := newTierTwoZapTestApp()
+	defer a.shutdown()
+	a.store = openMemoryStore(t)
+	a.player.channel.EnsureKey()
+	ex := a.playerExtra()
+	fallback := 0
+	tt := ui.NewTester(func(c *ui.Context) {
+		a.playerView(c, nil)
+		c.OnShortcut(0, ui.KeyEnter, func() { fallback++ })
+	}, 960, 540)
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	if fallback != 1 {
+		t.Fatal("idle player swallowed Enter")
+	}
+
+	ex.channelZap.AppendDigit('9', tt.Now())
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	if ex.channelZap.Active() || ex.channelZapError == "" || fallback != 1 {
+		t.Fatal("Enter did not commit the buffered channel number")
+	}
+
+	ex.fusionCalOpen = true
+	ex.fusionCalDraftMs = 125
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	if ex.fusionCalOpen || a.player.audioOffsetM != 125 || fallback != 1 {
+		t.Fatalf("Enter did not save Fusion calibration: %s", ex.fusionCalSaveErr)
+	}
+
+	ex.subAdjustMode = true
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	if ex.subAdjustMode || !a.settings.subFloating || fallback != 1 {
+		t.Fatal("Enter did not save the subtitle position")
+	}
+}

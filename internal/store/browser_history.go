@@ -31,33 +31,6 @@ var (
 	errHistoryURLTooLong   = errors.New("历史记录网址过长")
 )
 
-// browserHistorySecretQueryKeys lists query parameter names that carry tokens,
-// session secrets, or credentials and must be stripped before persisting or
-// displaying a history URL.
-var browserHistorySecretQueryKeys = map[string]struct{}{
-	"token":         {},
-	"access_token":  {},
-	"refresh_token": {},
-	"id_token":      {},
-	"auth_token":    {},
-	"auth":          {},
-	"key":           {},
-	"api_key":       {},
-	"apikey":        {},
-	"password":      {},
-	"passwd":        {},
-	"pwd":           {},
-	"secret":        {},
-	"client_secret": {},
-	"private_key":   {},
-	"sig":           {},
-	"signature":     {},
-	"session":       {},
-	"cookie":        {},
-	"ticket":        {},
-	"credential":    {},
-}
-
 // initBrowserHistoryTable creates the device-local browser_history table.
 // Called unconditionally from initExtraTables so user_version remains unchanged.
 func initBrowserHistoryTable(tx *sql.Tx) error {
@@ -102,8 +75,7 @@ func isBrowserHistorySecretQueryKey(rawKey string) bool {
 	if err != nil {
 		decoded = rawKey
 	}
-	_, secret := browserHistorySecretQueryKeys[strings.ToLower(strings.TrimSpace(decoded))]
-	return secret
+	return model.IsSensitiveURLQueryKey(decoded)
 }
 
 // scrubBrowserHistoryQuery removes sensitive query parameters (handling both '&'
@@ -129,10 +101,22 @@ func scrubBrowserHistoryQuery(rawQuery string) string {
 	return strings.Join(kept, "&")
 }
 
+func scrubBrowserHistoryURL(u *url.URL) {
+	u.User = nil
+	u.Fragment = ""
+	u.RawFragment = ""
+	u.RawQuery = scrubBrowserHistoryQuery(u.RawQuery)
+	path := u.EscapedPath()
+	if masked := model.RedactXtreamStreamPath(path); masked != path {
+		u.Path, _ = url.PathUnescape(masked)
+		u.RawPath = masked
+	}
+}
+
 // SanitizeBrowserHistoryURL validates and scrubs a URL before persisting it to
 // browser_history: enforces http/https via ValidateBookmarkURL, strips Basic Auth
-// (u.User), strips fragments, removes secret query parameters, re-validates
-// canonical round-trip, and caps length at 2048 bytes.
+// (u.User), fragments, secret query parameters and Xtream path credentials,
+// then re-validates the canonical URL and caps its length at 2048 bytes.
 func SanitizeBrowserHistoryURL(raw string) (string, error) {
 	normalized, err := model.ValidateBookmarkURL(raw)
 	if err != nil {
@@ -142,10 +126,7 @@ func SanitizeBrowserHistoryURL(raw string) (string, error) {
 	if err != nil {
 		return "", errHistoryURLMalformed
 	}
-	u.User = nil
-	u.Fragment = ""
-	u.RawFragment = ""
-	u.RawQuery = scrubBrowserHistoryQuery(u.RawQuery)
+	scrubBrowserHistoryURL(u)
 	model.NormalizeURLSchemeHost(u)
 	cleaned := u.String()
 	// Re-validate canonical form after stripping userinfo, fragment, and secret query keys.
@@ -172,12 +153,8 @@ func RedactBrowserDisplayURL(raw string) string {
 		return ""
 	}
 	if u, err := url.Parse(cleaned); err == nil && u.Host != "" {
-		cp := *u
-		cp.User = nil
-		cp.Fragment = ""
-		cp.RawFragment = ""
-		cp.RawQuery = scrubBrowserHistoryQuery(cp.RawQuery)
-		return cp.String()
+		scrubBrowserHistoryURL(u)
+		return u.String()
 	}
 	// Fallback for malformed URLs: strip credentials before '@' in the authority,
 	// strip fragments, and scrub query params.
@@ -197,7 +174,11 @@ func RedactBrowserDisplayURL(raw string) string {
 		if at := strings.LastIndexByte(auth, '@'); at >= 0 {
 			auth = auth[at+1:]
 		}
-		cleaned = prefix + auth + tail
+		path, query, hasQuery := strings.Cut(tail, "?")
+		cleaned = prefix + auth + model.RedactXtreamStreamPath(path)
+		if hasQuery {
+			cleaned += "?" + query
+		}
 	}
 	if qIdx := strings.IndexByte(cleaned, '?'); qIdx >= 0 {
 		scrubbed := scrubBrowserHistoryQuery(cleaned[qIdx+1:])
@@ -327,18 +308,19 @@ func (s *Store) UpdateBrowserHistoryTitle(rawURL, title string, guard ...func() 
 // Check the session guard after acquiring SQLite's connection and again before
 // committing. A pause while the connection is busy must cancel the queued write.
 func (s *Store) writeBrowserHistory(guard []func() bool, write func(*sql.Tx) error) error {
+	defer s.tightenSidecarPermissions()
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if len(guard) != 0 && !guard[0]() {
+	if len(guard) != 0 && guard[0] != nil && !guard[0]() {
 		return context.Canceled
 	}
 	if err := write(tx); err != nil {
 		return err
 	}
-	if len(guard) != 0 && !guard[0]() {
+	if len(guard) != 0 && guard[0] != nil && !guard[0]() {
 		return context.Canceled
 	}
 	return tx.Commit()
@@ -385,6 +367,7 @@ func (s *Store) DeleteBrowserHistory(id string) error {
 	if id == "" {
 		return ErrBrowserHistoryIDRequired
 	}
+	defer s.tightenSidecarPermissions()
 	_, err := s.db.Exec(`DELETE FROM browser_history WHERE id = ?`, id)
 	return err
 }
@@ -394,6 +377,7 @@ func (s *Store) ClearBrowserHistory() error {
 	if s == nil || s.db == nil {
 		return errBookmarkStoreClosed
 	}
+	defer s.tightenSidecarPermissions()
 	_, err := s.db.Exec(`DELETE FROM browser_history`)
 	return err
 }

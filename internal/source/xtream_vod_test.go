@@ -490,3 +490,20 @@ func assertLimitedVODMetadata(t *testing.T, ch model.Channel, keys ...string) {
 		}
 	}
 }
+
+func TestPanelDurationSecondsRejectsOverflow(t *testing.T) {
+	for _, raw := range []string{
+		"9223372036854775807:0:0",
+		"9223372036854775807:0",
+		"0:9223372036854775807",
+		fmt.Sprintf("%d:%d", maxPanelDurationSec/60, maxPanelDurationSec%60+1),
+	} {
+		if got := parseDurationSeconds(raw); got != 0 {
+			t.Errorf("parseDurationSeconds(%q) = %d, want 0", raw, got)
+		}
+	}
+	atLimit := fmt.Sprintf("%d:%d", maxPanelDurationSec/60, maxPanelDurationSec%60)
+	if got := parseDurationSeconds(atLimit); got != maxPanelDurationSec {
+		t.Errorf("parseDurationSeconds(%q) = %d, want %d", atLimit, got, maxPanelDurationSec)
+	}
+}

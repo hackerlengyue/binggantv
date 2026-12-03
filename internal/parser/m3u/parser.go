@@ -3467,18 +3467,6 @@ func ExportM3UWithStats(res *model.PlaylistResult) (content string, exported int
 	return b.String(), exported, skipped
 }
 
-// exportSensitiveCredentialKeys are query parameters that identify or
-// authenticate an account or proxy. A plain-text playlist must not carry them,
-// matching the url-tvg secret-stripping policy the application applies before
-// calling the exporter.
-var exportSensitiveCredentialKeys = map[string]struct{}{
-	"password": {}, "pass": {}, "passwd": {}, "pwd": {},
-	"username": {}, "user": {},
-	"token": {}, "apikey": {}, "api_key": {}, "key": {},
-	"auth": {}, "sig": {}, "signature": {}, "secret": {},
-	"access_token": {}, "refresh_token": {}, "session": {},
-}
-
 // exportAttributeEmbedsCredentials reports whether a playlist attribute value
 // carries credentials that must not be written into a plain-text M3U export.
 // Proxy URLs are dropped only when they embed userinfo, so unauthenticated
@@ -3491,6 +3479,11 @@ func exportAttributeEmbedsCredentials(key, value string) bool {
 		return exportValueHasUserinfo(value)
 	case model.KeyCatchupSource:
 		return exportCatchupSourceEmbedsCredentials(value)
+	case model.KeyHTTPReferrer, model.KeyTvgLogo:
+		if _, err := url.Parse(strings.TrimSpace(value)); err != nil {
+			return true
+		}
+		return model.ShareURLHasEmbeddedSecrets(value)
 	default:
 		return false
 	}
@@ -3545,11 +3538,11 @@ func exportCatchupSourceEmbedsCredentials(raw string) bool {
 		return true
 	}
 	for i := 0; i < len(s); i++ {
-		if s[i] != '?' && s[i] != '&' {
+		if s[i] != '?' && s[i] != '&' && s[i] != ';' {
 			continue
 		}
 		field := s[i+1:]
-		if j := strings.IndexAny(field, "?&#"); j >= 0 {
+		if j := strings.IndexAny(field, "?&;#"); j >= 0 {
 			field = field[:j]
 		}
 		name, _, _ := strings.Cut(field, "=")
@@ -3557,7 +3550,7 @@ func exportCatchupSourceEmbedsCredentials(raw string) bool {
 		if decoded, err := url.QueryUnescape(name); err == nil {
 			name = strings.TrimSpace(decoded)
 		}
-		if _, sensitive := exportSensitiveCredentialKeys[strings.ToLower(name)]; sensitive {
+		if model.IsSensitiveURLQueryKey(name) {
 			return true
 		}
 	}

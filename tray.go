@@ -565,13 +565,20 @@ func (m *windowManager) handleMainWindowCloseEvent(win trayMainWindowSurface, e 
 	if e != nil {
 		e.PreventDefault()
 	}
-	m.app.flushUIStatePersist(false)
-	m.trayMainHidden.Store(true)
+	m.prepareMainWindowHide()
 	if win != nil {
 		win.Hide()
 	}
 	m.refreshTrayMenu(false)
 	return true
+}
+
+func (m *windowManager) prepareMainWindowHide() {
+	if m.app.previewMgr != nil {
+		m.app.previewMgr.CancelAll()
+	}
+	m.app.flushUIStatePersist(false)
+	m.trayMainHidden.Store(true)
 }
 
 func (m *windowManager) trayActionAllowed() bool {
@@ -583,8 +590,7 @@ func (m *windowManager) toggleMainWindowFromTray() {
 		return
 	}
 	if m.isMainWindowVisibleForTray() {
-		m.app.flushUIStatePersist(false)
-		m.trayMainHidden.Store(true)
+		m.prepareMainWindowHide()
 		if m.trayHideMainFn != nil {
 			m.trayHideMainFn()
 		} else {
@@ -680,12 +686,19 @@ func (m *windowManager) quitFromTray() {
 	if m.quitting.Swap(true) {
 		return
 	}
-	m.destroyTray()
-	if m.trayQuitFn != nil {
-		m.trayQuitFn()
+	if m.trayQuitFn != nil || !m.app.isLiveUI() {
+		m.destroyTray()
+		if m.trayQuitFn != nil {
+			m.trayQuitFn()
+		}
 		return
 	}
 	mygo.App.Quit()
+}
+
+func (m *windowManager) handleQuitCanceled() {
+	m.quitting.Store(false)
+	m.syncTray()
 }
 
 // syncTrayFromSettings applies showTrayIcon changes from Settings/reset/restore.

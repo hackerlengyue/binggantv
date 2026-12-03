@@ -4647,6 +4647,7 @@ func (a *app) saveEditedConfigWithRefresh(andRefresh bool) {
 		applyConfigMetadata(cur, &meta, cur.Rev)
 	}
 	a.bumpConfigRev(cur.ID)
+	a.updateAutoRefreshAvailability()
 	a.reloadEditedConfigEPG(cur, prevEPGState)
 	a.closeEditConfigModal()
 	prefix := tr("已更新配置「")
@@ -4852,6 +4853,7 @@ func (a *app) saveEditedMergeConfig(cur, meta *model.Config, andRefresh bool) {
 			if formCurrent {
 				a.closeEditConfigModal()
 			}
+			a.updateAutoRefreshAvailability()
 			prefix := tr("已更新聚合配置「")
 			a.setNotice(prefix+current.DisplayTitle()+playerClosingQuote(prefix), false)
 			a.invalidateOtherWindows()
@@ -5149,6 +5151,7 @@ func (a *app) saveEditedStalkerConnectionAsync(cur, meta *model.Config, andRefre
 			if formCurrent {
 				a.closeEditConfigModal()
 			}
+			a.updateAutoRefreshAvailability()
 			prefix := tr("已更新配置「")
 			a.setNotice(prefix+live.DisplayTitle()+playerClosingQuote(prefix), false)
 			a.invalidateOtherWindows()
@@ -6567,7 +6570,7 @@ var (
 	modalErrorUserinfo       = regexp.MustCompile(`(^|[\s"'/(<\[])([^@:/?#\s"'<>]+:[^/?#\s"'<>]+)@`)
 	modalErrorSchemeUserinfo = regexp.MustCompile(`(://)[^@/?#\s"'<>]*@`)
 	modalErrorXtreamPath     = regexp.MustCompile(`(?i)(/(?:live|timeshift|movie|series)/)[^/?#\s]+/[^/?#\s]+/`)
-	modalErrorSecret         = regexp.MustCompile(`(?i)(^|[?&;\s"'(<\[])(password|passwd|pass|pwd|token|access_token|refresh_token|auth|sig|signature|secret|key|apikey|api_key|cookie)=[^&#;\s"'<>]*`)
+	modalErrorSecret         = regexp.MustCompile(`(?i)(^|[?&;\s"'(<\[])(username|user|password|passwd|pass|pwd|mac|token|access_token|refresh_token|id_token|auth_token|auth|sig|signature|secret|client_secret|private_key|key|apikey|api_key|api-key|access_key|access-key|session|cookie|ticket|credential)=[^&#;\s"'<>]*`)
 	modalErrorAuthHeader     = regexp.MustCompile(`(?i)(^|[\r\n])([ \t]*(?:proxy-)?authorization[ \t]*:[ \t]*|[ \t]*(?:set-)?cookie[ \t]*:[ \t]*)[^\r\n]*`)
 	modalErrorBearer         = regexp.MustCompile(`(?i)\b(bearer|basic)[ \t]+[A-Za-z0-9._~+/-]*[0-9=+/][A-Za-z0-9._~+/=-]*`)
 )

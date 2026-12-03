@@ -143,7 +143,9 @@ func (a *app) startUpdateCheckInternal(isAuto bool) bool {
 		}
 		if err == nil && st != nil && a.beginStoreWrite() {
 			// Persist device-local timestamp outside the UI thread; ignored on error.
+			a.storeRestoreMu.RLock()
 			_ = st.SaveDeviceLocalSetting(lastUpdateCheckSettingKey, strconv.FormatInt(time.Now().UTC().Unix(), 10))
+			a.storeRestoreMu.RUnlock()
 			a.endStoreWrite()
 		}
 		a.dispatchTo(winScopeSettings, func() {
@@ -183,7 +185,7 @@ func updaterErrorText(lang string, err error) string {
 	case errors.Is(err, updater.ErrInvalidRelease):
 		return i18n.T(lang, "更新信息无效")
 	default:
-		return err.Error()
+		return scrubNoticeCredentials(err.Error())
 	}
 }
 

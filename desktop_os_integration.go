@@ -869,6 +869,7 @@ func (a *app) trimDesktopMemoryCaches() {
 	if a == nil {
 		return
 	}
+	a.trimVODSeriesCaches()
 	a.clearThumbBitmaps()
 	a.clearManualPreviewKeys()
 	a.clearSearchCaches(false)

@@ -846,3 +846,26 @@ func TestWindowsExtendedLengthPathIsNotTreatedAsUNC(t *testing.T) {
 		t.Fatalf(`UNC locality = (%t, %t), want (false, true)`, local, known)
 	}
 }
+
+func TestExportDropsCredentialsFromArtworkAndReferer(t *testing.T) {
+	ch := model.Channel{
+		model.KeyURL:           "https://example.test/channel.m3u8",
+		model.KeyHTTPReferrer:  "https://account:fixture-pass@ref.example.test/",
+		model.KeyTvgLogo:       "https://example.test/series/account/fixture-pass/10.png",
+		model.KeyCatchupSource: "?start=0;%61uth_token=fixture-token",
+	}
+	out := ExportM3U(&model.PlaylistResult{Channels: []model.Channel{ch}})
+	for _, key := range []string{model.KeyHTTPReferrer, model.KeyTvgLogo, model.KeyCatchupSource} {
+		if strings.Contains(out, key+"=") {
+			t.Errorf("credential-bearing attribute %s was exported", key)
+		}
+	}
+	ch[model.KeyHTTPReferrer] = "https://ref.example.test/?watch=1"
+	ch[model.KeyTvgLogo] = "https://example.test/artwork/logo@2x.png"
+	out = ExportM3U(&model.PlaylistResult{Channels: []model.Channel{ch}})
+	for _, key := range []string{model.KeyHTTPReferrer, model.KeyTvgLogo} {
+		if !strings.Contains(out, ch[key]) {
+			t.Errorf("public %s was dropped", key)
+		}
+	}
+}

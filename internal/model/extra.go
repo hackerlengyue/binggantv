@@ -555,7 +555,7 @@ func FormatConfigDeepLinkWithProxy(cfg *Config, proxyURL string, includeSecrets 
 		if err != nil {
 			return "", err
 		}
-		setShareHeaderFields(q, ua, referer, headers)
+		setShareHeaderFields(q, ua, referer, headers, includeSecrets)
 		if cfg.AutoRefresh {
 			q.Set("auto_refresh", "1")
 		}
@@ -654,7 +654,7 @@ func FormatChannelPlayDeepLink(ch Channel, includeSecrets bool) (string, error) 
 	if err != nil {
 		return "", err
 	}
-	setShareHeaderFields(q, ua, referer, headers)
+	setShareHeaderFields(q, ua, referer, headers, includeSecrets)
 	if ch[KeyHTTPUserAgentLiteral] == "1" {
 		q.Set("ua_literal", "1")
 	}
@@ -712,7 +712,7 @@ func shareEndpointURL(raw string, allowStream, includeSecrets bool) (string, err
 // a share link omits by default.
 func ShareURLHasEmbeddedSecrets(raw string) bool {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	return err == nil && u.Hostname() != "" && redactShareURL(u)
+	return err == nil && redactShareURL(u)
 }
 
 func redactShareURL(u *url.URL) bool {
@@ -747,12 +747,26 @@ func shareQueryParamHasSecret(param string) bool {
 		if err != nil {
 			continue
 		}
-		switch strings.ToLower(strings.TrimSpace(key)) {
-		case "username", "user", "password", "pass", "token", "access_token", "key", "api_key", "auth":
+		if IsSensitiveURLQueryKey(key) {
 			return true
 		}
 	}
 	return false
+}
+
+// IsSensitiveURLQueryKey reports whether a decoded query key identifies an
+// account or carries credentials that should stay out of exports and history.
+func IsSensitiveURLQueryKey(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "username", "user", "password", "pass", "passwd", "pwd", "mac",
+		"token", "access_token", "refresh_token", "id_token", "auth_token", "auth",
+		"key", "api_key", "apikey", "api-key", "access_key", "access-key",
+		"secret", "client_secret", "private_key", "sig", "signature",
+		"session", "cookie", "ticket", "credential":
+		return true
+	default:
+		return false
+	}
 }
 
 // RedactXtreamStreamPath masks the username and password in an escaped
@@ -847,10 +861,10 @@ func shareConfigHeaders(headers map[string]string, includeSecrets bool) (ua, ref
 	rest := make(map[string]string, len(headers))
 	for _, k := range keys {
 		v := headers[k]
-		switch {
-		case strings.EqualFold(k, "User-Agent"):
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "user-agent":
 			ua = strings.TrimSpace(v)
-		case strings.EqualFold(k, "Referer"):
+		case "referer":
 			referer = strings.TrimSpace(v)
 		default:
 			rest[k] = v
@@ -941,39 +955,27 @@ func formatShareHeaderMap(headers map[string]string, includeSecrets bool) (strin
 // or session credentials that the default (includeSecrets = false) share link
 // export must never emit.
 func IsSensitiveShareHeader(name string) bool {
-	lower := strings.ToLower(strings.TrimSpace(name))
-	if lower == "" {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "", "user-agent", "accept", "accept-encoding", "accept-language",
+		"range", "if-range", "if-modified-since", "if-none-match",
+		"cache-control", "pragma":
 		return false
-	}
-	if strings.HasPrefix(lower, "x-auth") {
+	default:
 		return true
 	}
-	for _, sub := range []string{
-		"auth",
-		"cookie",
-		"token",
-		"secret",
-		"api-key",
-		"apikey",
-		"access-key",
-		"password",
-		"passwd",
-		"session",
-		"credential",
-	} {
-		if strings.Contains(lower, sub) {
-			return true
-		}
-	}
-	return false
 }
 
-func setShareHeaderFields(q url.Values, ua, referer, headers string) {
+func setShareHeaderFields(q url.Values, ua, referer, headers string, includeSecrets bool) {
 	if ua != "" {
 		q.Set("ua", ua)
 	}
 	if referer != "" {
-		q.Set("referer", referer)
+		if includeSecrets {
+			q.Set("referer", referer)
+		} else if u, err := url.Parse(referer); err == nil {
+			redactShareURL(u)
+			q.Set("referer", u.String())
+		}
 	}
 	if headers != "" {
 		q.Set("headers", headers)
@@ -987,6 +989,9 @@ func firstShareEPG(cfg *Config, includeSecrets bool) string {
 	}
 	candidates = append(candidates, cfg.URLTvgs...)
 	for _, raw := range candidates {
+		if !includeSecrets && ShareURLHasEmbeddedSecrets(raw) {
+			continue
+		}
 		u, err := shareEndpointURL(raw, false, includeSecrets)
 		if err == nil && u != "" {
 			return u

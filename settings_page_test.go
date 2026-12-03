@@ -3178,3 +3178,16 @@ func TestBackupScopeClearsCompetingSettingsModals(t *testing.T) {
 		}
 	}
 }
+
+func TestSettingsWebDAVPendingFlushSkipsUnscheduledValues(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+	a.settings.webdavUsername = "saved-user"
+	a.flushWebDAVLocalPersist()
+	a.settings.webdavUsername = "unscheduled-user"
+	a.flushPendingWebDAVLocalPersist()
+	a.shutdown()
+	if got := readWebDAVLocalSettings(t, st).Username; got != "saved-user" {
+		t.Fatalf("flushing with no pending timer changed the stored username to %q", got)
+	}
+}

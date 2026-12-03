@@ -41,7 +41,7 @@ func TestFormatConfigDeepLinkRemoteDefaultsToNoSecrets(t *testing.T) {
 			"X-Token":       "tok",
 			"Authorization": "Bearer abc",
 			"Cookie":        "tok",
-			"X-Normal":      "ok",
+			"Accept":        "ok",
 		},
 	}
 	raw, err := FormatConfigDeepLink(cfg, false)
@@ -61,7 +61,7 @@ func TestFormatConfigDeepLinkRemoteDefaultsToNoSecrets(t *testing.T) {
 	if strings.Contains(dl.Headers, "Token") || strings.Contains(dl.Headers, "Authorization") || strings.Contains(dl.Headers, "Cookie") {
 		t.Fatalf("credential headers survived the default export: %q", dl.Headers)
 	}
-	if !strings.Contains(dl.Headers, "X-Normal: ok") {
+	if !strings.Contains(dl.Headers, "Accept: ok") {
 		t.Fatalf("ordinary header missing: %q", dl.Headers)
 	}
 	if !dl.HasAutoRefresh || !dl.AutoRefresh || dl.RefreshInterval != 360 ||
@@ -186,7 +186,7 @@ func TestFormatChannelPlayDeepLink(t *testing.T) {
 		KeyURL:           "https://user:pass@live.example.com/news.m3u8",
 		KeyHTTPUserAgent: "Player/2.0",
 		KeyHTTPReferrer:  "https://ref.example.com/",
-		KeyHTTPHeader:    "X-Token: abc\nX-Normal: ok",
+		KeyHTTPHeader:    "X-Token: abc\nAccept: ok",
 		KeyHTTPProxy:     "http://puser:ppass@proxy.example.com:8080",
 	}
 	raw, err := FormatChannelPlayDeepLink(ch, false)
@@ -203,7 +203,7 @@ func TestFormatChannelPlayDeepLink(t *testing.T) {
 	if strings.Contains(dl.Headers, "Token") {
 		t.Fatalf("credential header leaked: %q", dl.Headers)
 	}
-	if !strings.Contains(dl.Headers, "X-Normal: ok") {
+	if !strings.Contains(dl.Headers, "Accept: ok") {
 		t.Fatalf("ordinary header missing: %q", dl.Headers)
 	}
 	if dl.Proxy == "" || strings.Contains(dl.Proxy, "ppass") {
@@ -280,7 +280,7 @@ func TestFormattedLinksAlwaysParse(t *testing.T) {
 	for _, secrets := range []bool{false, true} {
 		raw, err := FormatChannelPlayDeepLink(Channel{
 			KeyName: "Ch", KeyURL: "rtsp://user:pw@example.test/live",
-			KeyHTTPHeader: "X-Normal: ok",
+			KeyHTTPHeader: "Accept: ok",
 		}, secrets)
 		if err != nil {
 			t.Fatalf("channel secrets=%t: %v", secrets, err)
@@ -304,20 +304,20 @@ func TestIsSensitiveShareHeaderAndEPGUserinfo(t *testing.T) {
 		"X-Api-Key", "Api-Key", "Apikey", "X-Access-Key",
 		"X-Auth", "X-Auth-Key", "X-Auth-User", "X-Auth-Signature",
 		"X-Session-Id", "X-Password", "X-Passwd", "X-Credential",
-		"X-Custom-Token", "X-Client-Secret",
+		"X-Custom-Token", "X-Client-Secret", "X-Sign", "X-Device-ID", "X-Normal", "Origin",
 	}
 	for _, h := range sensitive {
 		if !IsSensitiveShareHeader(h) {
 			t.Errorf("IsSensitiveShareHeader(%q) = false, want true", h)
 		}
 	}
-	for _, h := range []string{"", "User-Agent", "Referer", "X-Normal", "Origin", "Accept"} {
+	for _, h := range []string{"", "User-Agent", "Accept", "If-None-Match"} {
 		if IsSensitiveShareHeader(h) {
 			t.Errorf("IsSensitiveShareHeader(%q) = true, want false", h)
 		}
 	}
 
-	headers := map[string]string{"X-Normal": "ok"}
+	headers := map[string]string{"Accept": "ok"}
 	for _, h := range sensitive {
 		headers[h] = "super-secret"
 	}
@@ -326,6 +326,7 @@ func TestIsSensitiveShareHeaderAndEPGUserinfo(t *testing.T) {
 		Type:      ConfigTypeRemote,
 		RemoteURL: "https://example.test/list.m3u",
 		EPGURL:    "https://epguser:epgpass@epg.example.test/guide.xml",
+		URLTvgs:   []string{"https://epg.example.test/public.xml"},
 		Headers:   headers,
 	}
 	raw, err := FormatConfigDeepLink(cfg, false)
@@ -336,10 +337,10 @@ func TestIsSensitiveShareHeaderAndEPGUserinfo(t *testing.T) {
 		t.Fatalf("sensitive headers or EPG userinfo leaked: %q", raw)
 	}
 	dl := mustParseShare(t, raw)
-	if dl.EPGURL != "https://epg.example.test/guide.xml" {
-		t.Fatalf("EPGURL = %q, want userinfo stripped", dl.EPGURL)
+	if dl.EPGURL != "https://epg.example.test/public.xml" {
+		t.Fatalf("EPGURL = %q, want the public fallback guide", dl.EPGURL)
 	}
-	if !strings.Contains(dl.Headers, "X-Normal: ok") {
+	if !strings.Contains(dl.Headers, "Accept: ok") {
 		t.Fatalf("ordinary header dropped: %q", dl.Headers)
 	}
 
@@ -397,6 +398,49 @@ func TestSharePlayLinkRejectsStalkerMediaSnapshots(t *testing.T) {
 		ch := Channel{KeyURL: "https://example.test/live.m3u8", key: "fixture"}
 		if _, err := FormatChannelPlayDeepLink(ch, true); !errors.Is(err, ErrDeepLinkUnsupportedChannel) {
 			t.Errorf("%s: got %v, want unsupported channel", key, err)
+		}
+	}
+}
+
+func TestShareLinksSanitizeRefererAndProviderEndpoints(t *testing.T) {
+	const referer = "https://ref-user:fixture-pass@ref.example.test/series/account/pw/9?profile=public&v=1;%61uth_token=fixture-token"
+	const cleanReferer = "https://ref.example.test/series/REDACTED/REDACTED/9?profile=public"
+	const endpoint = "https://panel.example.test/live/account/pw/9?profile=public&mac=fixture-mac&API-KEY=fixture-key"
+	const cleanEndpoint = "https://panel.example.test/live/REDACTED/REDACTED/9?profile=public"
+
+	for _, typ := range []ConfigType{ConfigTypeRemote, ConfigTypeXtream, ConfigTypeStalker} {
+		cfg := &Config{Type: typ, RemoteURL: endpoint, Headers: map[string]string{" rEfErEr ": referer}}
+		for _, include := range []bool{false, true} {
+			raw, err := FormatConfigDeepLink(cfg, include)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantURL, wantRef := cleanEndpoint, cleanReferer
+			if include {
+				wantURL, wantRef = endpoint, referer
+			}
+			if got := shareQueryValue(t, raw, "url"); got != wantURL {
+				t.Errorf("%v, include=%t: endpoint = %q, want %q", typ, include, got, wantURL)
+			}
+			if typ == ConfigTypeRemote {
+				if got := shareQueryValue(t, raw, "referer"); got != wantRef {
+					t.Errorf("include=%t: config Referer = %q, want %q", include, got, wantRef)
+				}
+			}
+		}
+	}
+
+	for _, include := range []bool{false, true} {
+		raw, err := FormatChannelPlayDeepLink(Channel{KeyURL: endpoint, KeyHTTPReferrer: referer}, include)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := cleanReferer
+		if include {
+			want = referer
+		}
+		if got := mustParseShare(t, raw).Referer; got != want {
+			t.Errorf("include=%t: channel Referer = %q, want %q", include, got, want)
 		}
 	}
 }

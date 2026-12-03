@@ -33,6 +33,10 @@ func captureMPVScreenshot(ctx context.Context, outputPath string, runCmd func(pa
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("%w: %w", player.ErrScreenshotDirectory, err)
 	}
+	// The caller can remove its stage while a canceled libmpv command is still writing.
+	if strings.HasPrefix(filepath.Base(dir), ".kankan-shot-") {
+		dir = filepath.Dir(dir)
+	}
 	stage, err := os.MkdirTemp(dir, ".kankan-mpv-shot-")
 	if err != nil {
 		return fmt.Errorf("%w: %w", player.ErrScreenshotDirectory, err)

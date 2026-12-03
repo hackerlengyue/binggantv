@@ -2858,3 +2858,53 @@ func TestFavoritePinAndGroupEditFollowQueuedToggle(t *testing.T) {
 		}
 	}
 }
+
+func TestSearchHistoryPersistenceQueuesBehindRestore(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+	defer a.shutdown()
+	a.setWindowHooks(windowHooks{dispatch: func(fn func()) { fn() }})
+	a.storeRestoreMu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			a.storeRestoreMu.Unlock()
+		}
+	}()
+	submitted := make(chan struct{})
+	go func() {
+		a.recordGlobalSearchHistory("first")
+		a.recordGlobalSearchHistory("second")
+		close(submitted)
+	}()
+	select {
+	case <-submitted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("history submission waited for backup restore")
+	}
+	a.storeRestoreMu.Unlock()
+	locked = false
+	select {
+	case <-a.storeSerialTail:
+	case <-time.After(3 * time.Second):
+		t.Fatal("queued search history was not saved")
+	}
+	reloaded := newAppWithStore(st)
+	defer reloaded.shutdown()
+	reloaded.loadPersistedStateFromStore()
+	if got := reloaded.globalSearchHistory(); !slices.Equal(got, []string{"second", "first"}) {
+		t.Fatalf("persisted search history was reordered: %v", got)
+	}
+}
+
+func TestExportSafeEPGURLsDropsCredentialKeysAndPaths(t *testing.T) {
+	const public = "https://epg.example.test/guide.xml?region=eu"
+	urls := []string{public, public, "https://epg.example.test/series/cat/pw/guide.xml"}
+	for _, key := range []string{"passwd", "key", "signature", "access_token", "refresh_token",
+		"session", "mac", "api-key", "access_key", "auth_token", "id_token"} {
+		urls = append(urls, "https://epg.example.test/guide.xml?"+key+"=fixture")
+	}
+	if got := exportSafeEPGURLs(urls); !slices.Equal(got, []string{public}) {
+		t.Fatalf("exported guide URLs = %v, want only the public guide", got)
+	}
+}

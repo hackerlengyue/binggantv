@@ -1227,3 +1227,60 @@ func TestSeriesPickerAndShareLinkRequireFreshEscape(t *testing.T) {
 		t.Fatal("fresh Escape did not clear the share link")
 	}
 }
+
+func TestVODSeriesRequestCompletionKeepsReplacementCancellation(t *testing.T) {
+	st := &vodSeriesAppState{}
+	ctx1, cancel1 := context.WithCancel(t.Context())
+	ctx2, cancel2 := context.WithCancel(t.Context())
+	old := st.registerCancel("info", cancel1)
+	newToken := st.registerCancel("info", cancel2)
+	st.finishRequest("info", old)
+	if ctx1.Err() == nil || ctx2.Err() != nil || len(st.cancels) != 1 {
+		t.Fatal("old request completion interfered with the replacement")
+	}
+	st.finishRequest("info", newToken)
+	if ctx2.Err() == nil || len(st.cancels) != 0 {
+		t.Fatal("completed request left its context or cancellation entry live")
+	}
+}
+
+func TestVODSeriesCachesBoundAndPrune(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	first := &model.Config{ID: "first", Type: model.ConfigTypeXtream}
+	second := &model.Config{ID: "second", Type: model.ConfigTypeStalker}
+	st := a.vodSeries()
+	evicted := a.seriesInfoCacheEntryFor(first, "old")
+	ctx, cancel := context.WithCancel(t.Context())
+	st.registerCancel("info:"+seriesInfoCacheKey(first.ID, "old"), cancel)
+	for i := range maxSeriesInfoCacheEntries {
+		a.seriesInfoCacheEntryFor(first, fmt.Sprint(i))
+	}
+	if len(st.seriesInfoByKey) != maxSeriesInfoCacheEntries || ctx.Err() == nil {
+		t.Fatal("cache limit did not evict and cancel the oldest series")
+	}
+	if a.seriesInfoCacheEntryFor(first, "old") == evicted {
+		t.Fatal("evicted series cache entry was reused")
+	}
+	for _, cfg := range []*model.Config{first, second} {
+		a.vodCacheEntryFor(cfg)
+		a.seriesCacheEntryFor(cfg)
+		a.seriesInfoCacheEntryFor(cfg, "kept")
+	}
+	st.modalOpen, st.modalCfgID = true, first.ID
+	a.closeModalsForDeletedConfig(first.ID)
+	if st.modalOpen || len(st.vodByCfg) != 1 || len(st.seriesByCfg) != 1 || len(st.seriesInfoByKey) != 1 ||
+		st.vodByCfg[second.ID] == nil || st.seriesByCfg[second.ID] == nil ||
+		st.seriesInfoByKey[seriesInfoCacheKey(second.ID, "kept")] == nil {
+		t.Fatal("deletion did not prune just the deleted config's media")
+	}
+	a.handleMemoryPressure()
+	if len(st.vodByCfg)+len(st.seriesByCfg)+len(st.seriesInfoByKey) != 0 {
+		t.Fatal("memory pressure left media caches populated")
+	}
+	a.vodCacheEntryFor(second)
+	a.trimDesktopMemoryCaches()
+	if len(st.vodByCfg) != 0 {
+		t.Fatal("desktop pressure left the VOD cache populated")
+	}
+}

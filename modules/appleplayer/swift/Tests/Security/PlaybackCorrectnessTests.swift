@@ -1662,7 +1662,10 @@ struct PlaybackCorrectnessTests {
         output.readNextFrame()
         #expect(output.pixelBuffer == nil)
         #expect(source.frames.count == 1)
-        try await eventually("valid Metal frame after invalid geometry") { output.pixelBuffer?.width == 64 }
+        try await eventually("valid Metal frame after invalid geometry") {
+            output.renderFrame()
+            return output.pixelBuffer?.width == 64
+        }
         #expect(source.frames.isEmpty)
     }
 

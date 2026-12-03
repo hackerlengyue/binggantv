@@ -154,7 +154,7 @@ func (s *StalkerClient) CreateLinkForMedia(ctx context.Context, cmd, mediaType, 
 	if err != nil {
 		var sourceErr *model.SourceError
 		if !errors.As(err, &sourceErr) {
-			err = &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "获取 Stalker 播放地址失败", Err: err}
+			err = &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "获取 Stalker 播放地址失败", Err: scrubURLError(err)}
 		}
 	}
 	return resolved, err
@@ -576,7 +576,7 @@ func (s *StalkerClient) FetchVOD(ctx context.Context) (*MediaCatalogResult, erro
 		if errors.As(err, &sourceErr) {
 			return nil, sourceErr
 		}
-		return nil, &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "获取 Stalker 点播列表失败", Err: err}
+		return nil, &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "获取 Stalker 点播列表失败", Err: scrubURLError(err)}
 	}
 
 	items := make([]model.Channel, 0, len(rawItems))
@@ -642,7 +642,7 @@ func (s *StalkerClient) FetchVOD(ctx context.Context) (*MediaCatalogResult, erro
 		if added != "" {
 			ch[model.KeyVODAdded] = model.LimitVODMetadata(added)
 		}
-		if durationMin > 0 {
+		if durationMin > 0 && durationMin <= maxPanelDurationSec/60 {
 			ch[model.KeyMediaDurationSec] = strconv.FormatInt(durationMin*60, 10)
 		}
 		ch.EnsureKey()
@@ -687,7 +687,7 @@ func (s *StalkerClient) FetchSeries(ctx context.Context) (*SeriesCatalogResult, 
 		if errors.As(err, &sourceErr) {
 			return nil, sourceErr
 		}
-		return nil, &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "获取 Stalker 剧集列表失败", Err: err}
+		return nil, &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "获取 Stalker 剧集列表失败", Err: scrubURLError(err)}
 	}
 
 	items := make([]SeriesItem, 0, len(rawItems))
@@ -784,7 +784,7 @@ func (s *StalkerClient) fetchSeriesInfo(ctx context.Context, item SeriesItem, bu
 		if errors.As(err, &sourceErr) {
 			return nil, sourceErr
 		}
-		return nil, &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "获取 Stalker 剧集详情失败", Err: err}
+		return nil, &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "获取 Stalker 剧集详情失败", Err: scrubURLError(err)}
 	}
 
 	buildEpisode := func(seasonNum, epNum int, epID, title, cmd, seriesArg, cover, plot string, durationMin int64) SeriesEpisode {
@@ -827,7 +827,7 @@ func (s *StalkerClient) fetchSeriesInfo(ctx context.Context, item SeriesItem, bu
 			ch[model.KeyVODPlot] = model.LimitVODMetadata(plot)
 		}
 		var durText string
-		if durationMin > 0 {
+		if durationMin > 0 && durationMin <= maxPanelDurationSec/60 {
 			ch[model.KeyMediaDurationSec] = strconv.FormatInt(durationMin*60, 10)
 			durText = fmt.Sprintf("%d min", durationMin)
 		}

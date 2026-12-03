@@ -685,6 +685,23 @@ func TestShortcutScopeMainBareAndShiftOnlyGuardFocusAndModal(t *testing.T) {
 	if quickPlayOpened != 1 {
 		t.Fatalf("bare J quickPlayOpened = %d, want 1", quickPlayOpened)
 	}
+
+	// Exercise the popover guard without text focus consuming the key.
+	a.activeTab = "favorites"
+	var openPopover bool
+	favView := ui.NewTester(func(c *ui.Context) {
+		favGroupPopover(c).open = openPopover
+		a.view(c)
+	}, 1080, 720)
+	openPopover = true
+	favView.Frame()
+	collapsedBefore = a.collapsed
+	favView.Key(0, ui.KeyK)
+	favView.Key(ui.Shift, ui.KeyO)
+	favView.Key(0, ui.KeyJ)
+	if a.collapsed != collapsedBefore || settingsOpened != 1 || quickPlayOpened != 1 {
+		t.Fatal("bare/Shift-only ScopeMain shortcuts fired while the Favorites group popover was open")
+	}
 }
 
 func TestShortcutCrossPlatformCmdCtrlAliasingAndSuperCapture(t *testing.T) {

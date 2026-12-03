@@ -490,6 +490,9 @@ func (st *browserWindowState) hostWindow() *mygo.Window {
 }
 
 func (st *browserWindowState) setStatus(msg string, isErr bool) {
+	if isErr {
+		msg = scrubNoticeCredentials(msg)
+	}
 	st.mu.Lock()
 	st.statusMsg = msg
 	st.statusErr = isErr
@@ -4607,7 +4610,6 @@ func (st *browserWindowState) filteredBrowserHistoryItems(now time.Time) []brows
 		if q != "" {
 			if !strings.Contains(strings.ToLower(entry.Title), q) &&
 				!strings.Contains(strings.ToLower(entry.Host), q) &&
-				!strings.Contains(strings.ToLower(entry.URL), q) &&
 				!strings.Contains(strings.ToLower(displayURL), q) {
 				continue
 			}

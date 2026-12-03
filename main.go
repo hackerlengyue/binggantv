@@ -1181,9 +1181,13 @@ func (a *app) setGlobalSearchHistory(items []string) {
 	}
 	extra.searchHistoryItems = items
 	if a.store != nil {
-		if err := a.store.SetSearchHistory(encodeSearchHistory(items)); err != nil {
-			log.Printf("kankan: 保存搜索历史失败: %v", err)
-		}
+		snapshot := encodeSearchHistory(items)
+		a.runSerializedStoreMutation(func(st *store.Store) func() {
+			if err := st.SetSearchHistory(snapshot); err != nil {
+				log.Printf("kankan: 保存搜索历史失败: %v", err)
+			}
+			return nil
+		})
 	}
 }
 
@@ -1589,11 +1593,12 @@ type app struct {
 	toolbarFilterCacheKey toolbarFilterStatsKey
 	toolbarFilterCacheOK  bool
 
-	configs              []*model.Config
-	configsByID          map[string]*model.Config
-	configsViewRev       uint64 // Changes when the ordered config list or its metadata changes.
-	configRevs           map[string]uint64
-	localPlaylistImports map[string]pendingLocalPlaylistImport
+	configs               []*model.Config
+	hasAutoRefreshConfigs atomic.Bool
+	configsByID           map[string]*model.Config
+	configsViewRev        uint64 // Changes when the ordered config list or its metadata changes.
+	configRevs            map[string]uint64
+	localPlaylistImports  map[string]pendingLocalPlaylistImport
 	// channelsLoaded tracks which configs' channel JSON has been hydrated from
 	// SQLite. Cold start lists summaries only and hydrates the active config plus
 	// whatever the user actually opens (Perf #1); nil bypasses lazy loading when
@@ -2855,7 +2860,7 @@ func (a *app) shutdown() {
 
 	a.memGuard = nil
 	// Commit the last WebDAV edit before closing admission to tracked writes.
-	a.flushWebDAVLocalPersist()
+	a.flushPendingWebDAVLocalPersist()
 	// Wait for in-flight tracked store writes (such as backup import) before flushing
 	// any pending sidebar width so the import outcome resolves the restore guard first.
 	storeWriteWait := a.shutdownStoreWriteTimeout
@@ -2956,6 +2961,7 @@ func (a *app) handleMemoryPressure() {
 	a.clearThumbBitmaps()
 	a.clearManualPreviewKeys()
 	a.clearSearchCaches(false)
+	a.trimVODSeriesCaches()
 	a.setNotice(i18n.T(a.settings.language, "⚠️ 低内存提醒：已暂停预览图抓取，长按频道可手动刷新预览"), true)
 	a.invalidateOtherWindows()
 }
@@ -3817,10 +3823,13 @@ func (a *app) saveWebDAVLocalSettingsSnapshot(local webdavLocalSettings, gen uin
 		a.webdavLocalMu.Unlock()
 		return
 	}
+	// Track the write before clearing the timer so shutdown can see the
+	// running callback even when there is no longer a pending debounce.
+	admitted := a.beginStoreWrite()
 	a.webdavLocalTimer = nil
 	a.webdavLocalMu.Unlock()
 
-	if !a.beginStoreWrite() {
+	if !admitted {
 		return
 	}
 	defer a.endStoreWrite()
@@ -3855,13 +3864,25 @@ func (a *app) scheduleWebDAVLocalPersist() {
 }
 
 // flushWebDAVLocalPersist writes the latest WebDAV configuration immediately.
-// Settings close, sync actions and shutdown use it to commit pending edits.
+// Settings close and sync actions use it to commit the current values.
 func (a *app) flushWebDAVLocalPersist() {
+	a.flushWebDAVLocalPersistIf(false)
+}
+
+func (a *app) flushPendingWebDAVLocalPersist() {
+	a.flushWebDAVLocalPersistIf(true)
+}
+
+func (a *app) flushWebDAVLocalPersistIf(pendingOnly bool) {
 	if a.store == nil {
 		return
 	}
-	local := a.webdavLocalSnapshot()
 	a.webdavLocalMu.Lock()
+	if pendingOnly && a.webdavLocalTimer == nil {
+		a.webdavLocalMu.Unlock()
+		return
+	}
+	local := a.webdavLocalSnapshot()
 	if a.webdavLocalTimer != nil {
 		a.webdavLocalTimer.Stop()
 		a.webdavLocalTimer = nil
@@ -5485,6 +5506,7 @@ func (a *app) setConfigs(configs []*model.Config) {
 	a.configs = configs
 	a.configsByID = index
 	a.configsViewRev++
+	a.updateAutoRefreshAvailability()
 	if state, ok := pagesExtraByApp.Load(a); ok {
 		lowered := state.(*pagesExtraState).loweredChannels
 		for id, entry := range lowered {
@@ -6040,6 +6062,7 @@ func (a *app) deleteConfig(id string) error {
 }
 
 func (a *app) closeModalsForDeletedConfig(id string) {
+	a.dropVODSeriesConfig(id)
 	a.closeEditConfigForDeletedConfig(id)
 	if a.catModalOpen && a.catModalCfgID == id {
 		a.catModalOpen = false
@@ -6174,6 +6197,7 @@ func (a *app) toggleArchiveConfig(cfg *model.Config) error {
 		a.resetActiveConfigViewState()
 	}
 
+	a.updateAutoRefreshAvailability()
 	noticeKey := "已移出归档「"
 	if nextArchive {
 		noticeKey = "已归档「"
@@ -7876,6 +7900,12 @@ func (a *app) bindEPGSourceTransports(sources []epg.SourceSpec, cfg *model.Confi
 	}
 }
 
+func (a *app) updateAutoRefreshAvailability() {
+	a.hasAutoRefreshConfigs.Store(slices.ContainsFunc(a.configs, func(cfg *model.Config) bool {
+		return isConfigRefreshable(cfg) && cfg.AutoRefresh
+	}))
+}
+
 func (a *app) startAutoRefreshScheduler(ctx context.Context) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -7890,6 +7920,9 @@ func (a *app) startAutoRefreshScheduler(ctx context.Context) {
 			case now := <-ticker.C:
 				if ctx.Err() != nil {
 					return
+				}
+				if !a.hasAutoRefreshConfigs.Load() {
+					continue
 				}
 				a.dispatchQuiet(func() windowScope {
 					if a.triggerDueAutoRefreshesWithContext(ctx, now) > 0 {
@@ -8622,21 +8655,7 @@ func sanitizeFilename(name string) string {
 	return out
 }
 
-// exportEPGSensitiveQueryKeys are query parameters that identify or authenticate the account a
-// guide URL belongs to. A URL carrying any of them is left out of an exported playlist's
-// url-tvg rather than rewritten: half a credential is still a credential, and the guide is
-// useless once the key is stripped.
-var exportEPGSensitiveQueryKeys = map[string]struct{}{
-	"password": {}, "pass": {}, "pwd": {},
-	"username": {}, "user": {},
-	"token": {}, "apikey": {}, "api_key": {},
-	"auth": {}, "sig": {}, "secret": {},
-}
-
-// exportSafeEPGURLs returns the guide URLs that may appear in an exported M3U. A URL is dropped
-// when it embeds userinfo or a sensitive query parameter (see exportEPGSensitiveQueryKeys), or
-// when any part of its query fails to parse; clean public guides such as
-// https://epg.example.com/guide.xml pass through untouched.
+// exportSafeEPGURLs keeps valid public guides for the exported playlist header.
 func exportSafeEPGURLs(urls []string) []string {
 	if len(urls) == 0 {
 		return nil
@@ -8650,21 +8669,10 @@ func exportSafeEPGURLs(urls []string) []string {
 			continue
 		}
 		u, err := url.Parse(trimmed)
-		if err != nil || u.User != nil || u.Scheme == "" || u.Host == "" {
+		if err != nil || u.Scheme == "" || u.Host == "" || model.ShareURLHasEmbeddedSecrets(trimmed) {
 			continue
 		}
-		q, err := url.ParseQuery(u.RawQuery)
-		if err != nil {
-			continue
-		}
-		sensitive := false
-		for key := range q {
-			if _, bad := exportEPGSensitiveQueryKeys[strings.ToLower(strings.TrimSpace(key))]; bad {
-				sensitive = true
-				break
-			}
-		}
-		if sensitive {
+		if _, err := url.ParseQuery(u.RawQuery); err != nil {
 			continue
 		}
 		if _, dup := seen[trimmed]; dup {
@@ -9245,12 +9253,12 @@ func (a *app) view(c *ui.Context) {
 		}
 	}
 	// Bare or Shift-only bindings for global main commands also yield when a
-	// modal or category popover is open.
+	// modal, category popover or Favorites group popover is open.
 	guardBareMainShortcut := func(actionID string, fn func()) func() {
 		b := a.shortcutReg().BindingFor(actionID)
 		bareOrShiftOnly := normalizeShortcutModifiers(b.Mods)&^ui.Shift == 0
 		return func() {
-			if bareOrShiftOnly && (a.pageModalOpen() || pop.open) {
+			if bareOrShiftOnly && (a.pageModalOpen() || pop.open || favPop.open) {
 				return
 			}
 			fn()
@@ -11155,9 +11163,7 @@ func runMain() error {
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
 		wm.quitting.Store(true)
 	})
-	mygo.App.OnQuitCanceled(func() {
-		wm.quitting.Store(false)
-	})
+	mygo.App.OnQuitCanceled(wm.handleQuitCanceled)
 	mygo.App.OnActivate(launchCoord.onActivate)
 	// macOS reports foreground transitions separately from Dock reactivation.
 	// Windows and Linux handle them through the debounced window focus callback.
@@ -11174,6 +11180,7 @@ func runMain() error {
 
 	var cleanupOS, cleanupMediaPower func()
 	cleanupDesktop := sync.OnceFunc(func() {
+		wm.closeDispatch()
 		a.flushUIStatePersist(false)
 		if cleanupOS != nil {
 			cleanupOS()
@@ -11192,7 +11199,7 @@ func runMain() error {
 		// get to run on a fast macOS/Windows logout. This is idempotent: cleanupDesktop
 		// and shutdown() flush again, and the second call is a no-op once nothing pends.
 		a.flushUIStatePersist(false)
-		wm.closeDispatch()
+		a.flushPendingWebDAVLocalPersist()
 	})
 	mygo.App.OnQuit(cleanupDesktop)
 	mygo.App.WhenReady(func() {
@@ -11230,7 +11237,6 @@ func runMain() error {
 	})
 	return runDesktopLifecycle(st, mygo.App.Run, func() {
 		cancelScheduler()
-		wm.closeDispatch()
 		cleanupDesktop()
 		a.shutdown()
 	})

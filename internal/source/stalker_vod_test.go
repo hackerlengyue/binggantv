@@ -59,7 +59,7 @@ func TestStalkerFetchVODAndCreateLink(t *testing.T) {
 						"screenshot_uri":"https://cdn.example.com/planet.jpg",
 						"year":"2006",
 						"rating_kinopoisk":"9.2",
-						"time":60
+						"time":9223372036854775807
 					}
 				]}}`))
 			default:
@@ -112,6 +112,9 @@ func TestStalkerFetchVODAndCreateLink(t *testing.T) {
 	}
 	if m0.MediaDuration() != 169*time.Minute {
 		t.Fatalf("m0 MediaDuration = %v, want 169m", m0.MediaDuration())
+	}
+	if got := res.Items[1][model.KeyMediaDurationSec]; got != "" {
+		t.Errorf("out-of-range duration was stored: %q", got)
 	}
 	// VOD ids are namespaced away from the Live "sid:<id>" seed so a portal that
 	// auto-increments itv.id and video.id from the same sequence cannot alias.
@@ -189,7 +192,7 @@ func TestStalkerFetchSeriesEmbeddedArrayAndNestedSeasons(t *testing.T) {
 			case movieID == "88" && seasonID == "s1":
 				_, _ = w.Write([]byte(strings.ReplaceAll(`{"js":{"total_items":2,"max_page_items":14,"data":[
 					{"id":"ep2","name":"Episode Two","cmd":"/media/n_ep2.mpg","series_number":2},
-					{"id":"ep1","name":"Episode One","cmd":"/media/n_ep1.mpg","description":"LONG-METADATA","series_number":1}
+					{"id":"ep1","name":"Episode One","cmd":"/media/n_ep1.mpg","description":"LONG-METADATA","series_number":1,"time":9223372036854775807}
 				]}}`, "LONG-METADATA", longVODMetadataFixture())))
 			default:
 				_, _ = w.Write([]byte(`{"js":{"total_items":0,"data":[]}}`))
@@ -263,6 +266,9 @@ func TestStalkerFetchSeriesEmbeddedArrayAndNestedSeasons(t *testing.T) {
 		t.Fatalf("unexpected Pattern A2 series info: %+v", infoA2)
 	}
 
+	if ep := infoA2.Seasons[0].Episodes[0]; ep.Duration != "" || ep.Channel[model.KeyMediaDurationSec] != "" {
+		t.Error("out-of-range duration was stored for a Stalker episode")
+	}
 	assertLimitedVODMetadata(t, infoA2.Seasons[0].Episodes[0].Channel, model.KeyVODPlot)
 
 	// Test CreateLinkForMedia with type=series & series=<ep>, plus type=vod fallback.

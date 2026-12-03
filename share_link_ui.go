@@ -129,8 +129,12 @@ func (a *app) configShareSecretCapable(cfg *model.Config) bool {
 				return true
 			}
 		}
-		for name := range cfg.Headers {
-			if model.IsSensitiveShareHeader(name) {
+		for name, value := range cfg.Headers {
+			if strings.EqualFold(strings.TrimSpace(name), "Referer") {
+				if model.ShareURLHasEmbeddedSecrets(value) {
+					return true
+				}
+			} else if model.IsSensitiveShareHeader(name) {
 				return true
 			}
 		}
@@ -155,7 +159,7 @@ func (a *app) channelShareSecretCapable(ch model.Channel) bool {
 	if len(ch) == 0 {
 		return false
 	}
-	if model.ShareURLHasEmbeddedSecrets(ch.URL()) {
+	if model.ShareURLHasEmbeddedSecrets(ch.URL()) || model.ShareURLHasEmbeddedSecrets(ch[model.KeyHTTPReferrer]) {
 		return true
 	}
 	for _, raw := range []string{ch[model.KeyHTTPProxy], ch[model.KeySOCKS5Proxy]} {

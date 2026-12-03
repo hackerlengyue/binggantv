@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -108,7 +109,7 @@ func TestShareDeepLinkChannelRejectsLocalAndFusionAndClearsState(t *testing.T) {
 	a.openShareChannelDeepLink(model.Channel{
 		model.KeyName:       "新闻台",
 		model.KeyURL:        "https://example.test/live.m3u8",
-		model.KeyHTTPHeader: "X-Auth-Key: abc\nX-Normal: ok",
+		model.KeyHTTPHeader: "X-Auth-Key: abc\nAccept: ok",
 	})
 	if !a.shareLinkOpen || !a.shareLinkSecretCapable {
 		t.Fatalf("valid channel was rejected: open=%v secretCapable=%v", a.shareLinkOpen, a.shareLinkSecretCapable)
@@ -120,7 +121,7 @@ func TestShareDeepLinkChannelRejectsLocalAndFusionAndClearsState(t *testing.T) {
 	if strings.Contains(dl.Headers, "X-Auth-Key") {
 		t.Fatalf("credential header leaked by default: %q", dl.Headers)
 	}
-	if !strings.Contains(dl.Headers, "X-Normal: ok") {
+	if !strings.Contains(dl.Headers, "Accept: ok") {
 		t.Fatalf("ordinary header missing: %q", dl.Headers)
 	}
 }
@@ -574,5 +575,36 @@ func TestConfigSwitchAndSelectedRestoreResetOnlyAffectedFilters(t *testing.T) {
 			t.Fatalf("selection %+v restored config %q, home filter %t, favorite group %q",
 				sel, a.activeConfigID, ex.hasHomeSortOrFilter(), a.favGroupFilter)
 		}
+	}
+}
+
+func TestShareDeepLinkRefererControlsCredentialOptIn(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	cfg := &model.Config{Type: model.ConfigTypeRemote, RemoteURL: "https://example.test/list.m3u"}
+	ch := model.Channel{model.KeyURL: "https://example.test/channel.m3u8"}
+	for _, tc := range []struct {
+		ref  string
+		want bool
+	}{
+		{"https://ref.example.test/page?view=tv", false},
+		{"https://ref.example.test/page?%6dac=fixture", true},
+	} {
+		cfg.Headers = map[string]string{"rEfErEr": tc.ref}
+		ch[model.KeyHTTPReferrer] = tc.ref
+		if got := a.configShareSecretCapable(cfg); got != tc.want {
+			t.Errorf("config should offer credentials=%t for %q, got %t", tc.want, tc.ref, got)
+		}
+		if got := a.channelShareSecretCapable(ch); got != tc.want {
+			t.Errorf("channel should offer credentials=%t for %q, got %t", tc.want, tc.ref, got)
+		}
+	}
+}
+
+func TestInlineUpdaterErrorScrubsCredentials(t *testing.T) {
+	err := errors.New("failed at https://panel.example.test/live/demo-user/demo-pass/9?mac=fixture-mac")
+	if got := updaterErrorText("en", err); strings.Contains(got, "demo-user") ||
+		strings.Contains(got, "demo-pass") || strings.Contains(got, "fixture-mac") {
+		t.Fatalf("inline updater error displayed credentials: %q", got)
 	}
 }

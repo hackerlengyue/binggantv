@@ -503,7 +503,8 @@ func TestWebDAVSameOrigin307KeepsMethodAndAuthorization(t *testing.T) {
 
 func TestWebDAVRedirectPolicy(t *testing.T) {
 	endpoint := mustParseURL(t, "https://dav.example.test/dav/")
-	client := webDAVHTTPClient(nil, endpoint)
+	client, cleanup := webDAVHTTPClient(nil, endpoint)
+	defer cleanup()
 	check := func(method, target string, viaMethod, viaURL string) error {
 		t.Helper()
 		via := []*http.Request{{Method: viaMethod, URL: mustParseURL(t, viaURL)}}
@@ -742,19 +743,27 @@ func TestWebDAVErrorsNeverLeakCredentials(t *testing.T) {
 
 func TestWebDAVClientTimeoutIsBounded(t *testing.T) {
 	endpoint := mustParseURL(t, "https://dav.example.test/dav/")
-	if got := webDAVHTTPClient(nil, endpoint).Timeout; got != DefaultWebDAVTimeout {
-		t.Fatalf("nil base timeout = %v, want %v", got, DefaultWebDAVTimeout)
-	}
-	if got := webDAVHTTPClient(&http.Client{Timeout: 5 * time.Second}, endpoint).Timeout; got != 5*time.Second {
-		t.Fatalf("short base timeout = %v, want 5s preserved", got)
-	}
-	if got := webDAVHTTPClient(&http.Client{Timeout: time.Hour}, endpoint).Timeout; got != DefaultWebDAVTimeout {
-		t.Fatalf("long base timeout = %v, want clamp to %v", got, DefaultWebDAVTimeout)
-	}
-	base := &http.Client{}
-	_ = webDAVHTTPClient(base, endpoint)
-	if base.Timeout != 0 {
-		t.Fatalf("webDAVHTTPClient mutated the caller's client: timeout=%v", base.Timeout)
+	for _, tc := range []struct {
+		base *http.Client
+		want time.Duration
+	}{
+		{nil, DefaultWebDAVTimeout},
+		{&http.Client{Timeout: 5 * time.Second}, 5 * time.Second},
+		{&http.Client{Timeout: time.Hour}, DefaultWebDAVTimeout},
+		{&http.Client{}, DefaultWebDAVTimeout},
+	} {
+		var before time.Duration
+		if tc.base != nil {
+			before = tc.base.Timeout
+		}
+		client, cleanup := webDAVHTTPClient(tc.base, endpoint)
+		cleanup()
+		if client.Timeout != tc.want {
+			t.Errorf("timeout = %v, want %v", client.Timeout, tc.want)
+		}
+		if tc.base != nil && tc.base.Timeout != before {
+			t.Error("webDAVHTTPClient mutated the caller's client")
+		}
 	}
 }
 
@@ -852,5 +861,29 @@ func TestWebDAVBackupUploadDownloadImportMerge(t *testing.T) {
 	}
 	if !strings.Contains(string(downloaded), `"version"`) {
 		t.Fatalf("downloaded payload is not backup JSON: %s", downloaded)
+	}
+}
+
+func TestWebDAVRedirectRejectsRestrictedPivotAndDowngrade(t *testing.T) {
+	for _, tc := range []struct {
+		endpoint, target string
+		rejected         bool
+	}{
+		{"http://192.168.1.50/dav/", "http://192.168.1.50/backup.json", false},
+		{"http://192.168.1.50/dav/", "http://127.0.0.1/backup.json", true},
+		{"http://192.168.1.50/dav/", "http://169.254.169.254/backup.json", true},
+		{"https://dav.example.test/dav/", "http://dav.example.test/backup.json", true},
+		{"https://dav.example.test/dav/", "http://other.example.test/backup.json", true},
+	} {
+		origin := mustParseURL(t, tc.endpoint)
+		target := mustParseURL(t, tc.target)
+		client, cleanup := webDAVHTTPClient(nil, origin)
+		req := &http.Request{Method: http.MethodGet, URL: target, Header: make(http.Header)}
+		via := []*http.Request{{Method: http.MethodGet, URL: origin}}
+		err := client.CheckRedirect(req, via)
+		cleanup()
+		if tc.rejected && !errors.Is(err, ErrWebDAVUnsafeRedirect) || !tc.rejected && err != nil {
+			t.Errorf("redirect %s to %s: %v, want rejected=%t", origin, target, err, tc.rejected)
+		}
 	}
 }

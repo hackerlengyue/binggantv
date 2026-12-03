@@ -82,8 +82,8 @@ CGO_ENABLED=0 go tool mygo dev
 在 macOS 上改动过 Swift 播放模块后，先重编原生模块再跑 Swift 单测：
 
 ```sh
-swift test --package-path modules/appleplayer/swift
 CGO_ENABLED=0 go tool mygo native build -target host ./modules/appleplayer
+swift test --package-path modules/appleplayer/swift
 ```
 
 ## 构建与打包

@@ -12045,23 +12045,25 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 			}
 		})
 	}
-	onPlayerShortcut(0, ui.KeyEnter, func() {
-		if c.ShortcutRepeated() {
-			return
-		}
-		if ex.fusionCalOpen {
-			a.saveFusionCalibrationOverlay()
-			return
-		}
-		if adjustingSubtitle() {
-			a.saveSubtitlePositionAdjust()
-			return
-		}
-		if ex.channelZap.Active() {
-			a.notePlayerInteraction()
-			a.commitPlayerChannelZap(c.Now(), zapAllowed())
-		}
-	})
+	if ex.fusionCalOpen || adjustingSubtitle() || ex.channelZap.Active() {
+		onPlayerShortcut(0, ui.KeyEnter, func() {
+			if c.ShortcutRepeated() {
+				return
+			}
+			if ex.fusionCalOpen {
+				a.saveFusionCalibrationOverlay()
+				return
+			}
+			if adjustingSubtitle() {
+				a.saveSubtitlePositionAdjust()
+				return
+			}
+			if ex.channelZap.Active() {
+				a.notePlayerInteraction()
+				a.commitPlayerChannelZap(c.Now(), zapAllowed())
+			}
+		})
+	}
 
 	// Fixed picture controls. These chords are reserved in the player scope.
 	rotateVideo := func() {

@@ -620,3 +620,25 @@ func TestTrayCallbacksGuardedDuringShutdownAndLockFreeSnapshot(t *testing.T) {
 	wm = wm2
 	checkBlocked("shuttingDown")
 }
+
+func TestTrayQuitCancellationResyncsDestroyedTray(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	a.settings.showTrayIcon = true
+	a.settings.minimizeToTray = true
+	wm := &windowManager{
+		app: a,
+		trayFactory: func(opts mygo.TrayOptions) (trayAdapter, error) {
+			return &mockTrayAdapter{opts: opts}, nil
+		},
+		trayOSFn: func() string { return "linux" },
+	}
+	defer wm.destroyTray()
+	wm.syncTray()
+	wm.quitting.Store(true)
+	wm.destroyTray()
+	wm.handleQuitCanceled()
+	if wm.quitting.Load() || !wm.shouldMinimizeMainToTray() || !wm.trayActionAllowed() {
+		t.Fatal("canceled quit did not restore a working tray")
+	}
+}

@@ -145,7 +145,7 @@ func (c *Checker) Check(ctx context.Context) (*Result, error) {
 	req.Header.Set("User-Agent", userAgent(current))
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("updater: request release metadata: %w", err)
+		return nil, fmt.Errorf("updater: request release metadata: %w", source.ScrubURLError(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -156,7 +156,7 @@ func (c *Checker) Check(ctx context.Context) (*Result, error) {
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("updater: read release metadata: %w", err)
+		return nil, fmt.Errorf("updater: read release metadata: %w", source.ScrubURLError(err))
 	}
 	if len(raw) > maxResponseBytes {
 		return nil, ErrResponseTooLarge

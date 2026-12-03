@@ -78,13 +78,16 @@ type seriesCatalogCacheEntry struct {
 	gen       uint64
 }
 
+const maxSeriesInfoCacheEntries = 64
+
 type seriesInfoCacheEntry struct {
-	configRev uint64
-	loaded    bool
-	loading   bool
-	err       error
-	info      *source.SeriesInfoResult
-	gen       uint64
+	insertOrder uint64
+	configRev   uint64
+	loaded      bool
+	loading     bool
+	err         error
+	info        *source.SeriesInfoResult
+	gen         uint64
 }
 
 type vodSeriesAppState struct {
@@ -108,9 +111,16 @@ type vodSeriesAppState struct {
 
 	// cancelMu guards active request cancellations so shutdown or config switch
 	// can abort in-flight background fetches cleanly from any thread.
-	cancelMu    sync.Mutex
-	cancels     map[string]context.CancelFunc
-	cancelGenMu uint64
+	cancelMu  sync.Mutex
+	cancels   map[string]vodSeriesRequest
+	cancelGen uint64
+
+	seriesInfoInsertOrder uint64
+}
+
+type vodSeriesRequest struct {
+	cancel context.CancelFunc
+	token  uint64
 }
 
 var vodSeriesStateByApp sync.Map // map[*app]*vodSeriesAppState
@@ -126,19 +136,30 @@ func (a *app) vodSeries() *vodSeriesAppState {
 	return actual.(*vodSeriesAppState)
 }
 
-func (st *vodSeriesAppState) registerCancel(slot string, cancel context.CancelFunc) {
+func (st *vodSeriesAppState) registerCancel(slot string, cancel context.CancelFunc) uint64 {
 	st.cancelMu.Lock()
 	defer st.cancelMu.Unlock()
-	if st.cancels == nil {
-		st.cancels = make(map[string]context.CancelFunc)
+	if prev, ok := st.cancels[slot]; ok {
+		prev.cancel()
 	}
-	if prev := st.cancels[slot]; prev != nil {
-		prev()
-	}
-	if cancel != nil {
-		st.cancels[slot] = cancel
-	} else {
+	if cancel == nil {
 		delete(st.cancels, slot)
+		return 0
+	}
+	if st.cancels == nil {
+		st.cancels = make(map[string]vodSeriesRequest)
+	}
+	st.cancelGen++
+	st.cancels[slot] = vodSeriesRequest{cancel: cancel, token: st.cancelGen}
+	return st.cancelGen
+}
+
+func (st *vodSeriesAppState) finishRequest(slot string, token uint64) {
+	st.cancelMu.Lock()
+	defer st.cancelMu.Unlock()
+	if req, ok := st.cancels[slot]; ok && req.token == token {
+		delete(st.cancels, slot)
+		req.cancel()
 	}
 }
 
@@ -147,10 +168,42 @@ func (st *vodSeriesAppState) cancelAllRequests() {
 	cancels := st.cancels
 	st.cancels = nil
 	st.cancelMu.Unlock()
-	for _, fn := range cancels {
-		if fn != nil {
-			fn()
+	for _, req := range cancels {
+		req.cancel()
+	}
+}
+
+func (st *vodSeriesAppState) clearCaches() {
+	st.cancelAllRequests()
+	clear(st.vodByCfg)
+	clear(st.seriesByCfg)
+	clear(st.seriesInfoByKey)
+}
+
+func (a *app) trimVODSeriesCaches() {
+	if v, ok := vodSeriesStateByApp.Load(a); ok {
+		v.(*vodSeriesAppState).clearCaches()
+	}
+}
+
+func (a *app) dropVODSeriesConfig(id string) {
+	v, ok := vodSeriesStateByApp.Load(a)
+	if !ok {
+		return
+	}
+	st := v.(*vodSeriesAppState)
+	st.registerCancel("vod:"+id, nil)
+	st.registerCancel("series:"+id, nil)
+	delete(st.vodByCfg, id)
+	delete(st.seriesByCfg, id)
+	for key := range st.seriesInfoByKey {
+		if strings.HasPrefix(key, id+"\x00") {
+			st.registerCancel("info:"+key, nil)
+			delete(st.seriesInfoByKey, key)
 		}
+	}
+	if st.modalCfgID == id {
+		a.resetSeriesModal()
 	}
 }
 
@@ -234,10 +287,7 @@ func (a *app) resetVODSeriesOnConfigSwitch() {
 func (a *app) resetVODSeriesOnRestore() {
 	if v, ok := vodSeriesStateByApp.Load(a); ok {
 		st := v.(*vodSeriesAppState)
-		st.cancelAllRequests()
-		clear(st.vodByCfg)
-		clear(st.seriesByCfg)
-		clear(st.seriesInfoByKey)
+		st.clearCaches()
 		st.vodSelectedID = ""
 		st.seriesSelected = ""
 		if !a.configSupportsVODSeries(a.activeConfig()) {
@@ -319,7 +369,19 @@ func (a *app) seriesInfoCacheEntryFor(cfg *model.Config, seriesID string) *serie
 	rev := a.configRevs[cfg.ID]
 	entry, ok := st.seriesInfoByKey[key]
 	if !ok {
-		entry = &seriesInfoCacheEntry{configRev: rev}
+		if len(st.seriesInfoByKey) >= maxSeriesInfoCacheEntries {
+			var oldestKey string
+			var oldest *seriesInfoCacheEntry
+			for k, cached := range st.seriesInfoByKey {
+				if oldest == nil || cached.insertOrder < oldest.insertOrder {
+					oldestKey, oldest = k, cached
+				}
+			}
+			st.registerCancel("info:"+oldestKey, nil)
+			delete(st.seriesInfoByKey, oldestKey)
+		}
+		st.seriesInfoInsertOrder++
+		entry = &seriesInfoCacheEntry{configRev: rev, insertOrder: st.seriesInfoInsertOrder}
 		st.seriesInfoByKey[key] = entry
 		return entry
 	}
@@ -423,10 +485,10 @@ func (a *app) ensureVODLoaded(cfg *model.Config, force bool) {
 	st := a.vodSeries()
 	ctx, cancel := context.WithCancel(a.baseContext())
 	slot := "vod:" + cfgID
-	st.registerCancel(slot, cancel)
+	token := st.registerCancel(slot, cancel)
 
 	go func() {
-		defer cancel()
+		defer st.finishRequest(slot, token)
 		var (
 			res      *source.MediaCatalogResult
 			fetchErr error
@@ -441,8 +503,8 @@ func (a *app) ensureVODLoaded(cfg *model.Config, force bool) {
 			if a.isShuttingDown() || a.storeEpoch.Load() != epoch {
 				return
 			}
-			cur := a.vodSeries().vodByCfg[cfgID]
-			if cur == nil || cur.gen != gen {
+			cur := st.vodByCfg[cfgID]
+			if cur != entry || cur.gen != gen {
 				return
 			}
 			cur.loading = false
@@ -491,10 +553,10 @@ func (a *app) ensureSeriesLoaded(cfg *model.Config, force bool) {
 	st := a.vodSeries()
 	ctx, cancel := context.WithCancel(a.baseContext())
 	slot := "series:" + cfgID
-	st.registerCancel(slot, cancel)
+	token := st.registerCancel(slot, cancel)
 
 	go func() {
-		defer cancel()
+		defer st.finishRequest(slot, token)
 		var (
 			res      *source.SeriesCatalogResult
 			fetchErr error
@@ -509,8 +571,8 @@ func (a *app) ensureSeriesLoaded(cfg *model.Config, force bool) {
 			if a.isShuttingDown() || a.storeEpoch.Load() != epoch {
 				return
 			}
-			cur := a.vodSeries().seriesByCfg[cfgID]
-			if cur == nil || cur.gen != gen {
+			cur := st.seriesByCfg[cfgID]
+			if cur != entry || cur.gen != gen {
 				return
 			}
 			cur.loading = false
@@ -575,10 +637,11 @@ func (a *app) ensureSeriesInfoLoaded(cfg *model.Config, item source.SeriesItem, 
 	itemSnap := item
 	st := a.vodSeries()
 	ctx, cancel := context.WithCancel(a.baseContext())
-	st.registerCancel("info:"+cacheKey, cancel)
+	slot := "info:" + cacheKey
+	token := st.registerCancel(slot, cancel)
 
 	go func() {
-		defer cancel()
+		defer st.finishRequest(slot, token)
 		var (
 			res      *source.SeriesInfoResult
 			fetchErr error
@@ -593,8 +656,8 @@ func (a *app) ensureSeriesInfoLoaded(cfg *model.Config, item source.SeriesItem, 
 			if a.isShuttingDown() || a.storeEpoch.Load() != epoch {
 				return
 			}
-			cur := a.vodSeries().seriesInfoByKey[cacheKey]
-			if cur == nil || cur.gen != gen {
+			cur := st.seriesInfoByKey[cacheKey]
+			if cur != entry || cur.gen != gen {
 				return
 			}
 			cur.loading = false

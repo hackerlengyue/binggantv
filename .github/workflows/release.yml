@@ -198,8 +198,8 @@ jobs:
         run: |
           swift test --package-path modules/appleplayer/swift
           CGO_ENABLED=0 go tool mygo native build -target host ./modules/appleplayer
-          CGO_ENABLED=0 go test -count=1 ./modules/appleplayer ./internal/netx ./internal/player ./internal/store ./internal/epg ./internal/subtitle
-          CGO_ENABLED=0 go test -count=1 -run 'TestPlayerBackendDarwin' .
+          CGO_ENABLED=0 go test -count=1 ./modules/appleplayer ./internal/netx ./internal/player ./internal/store ./internal/epg ./internal/subtitle ./internal/dlna ./internal/i18n ./internal/winproc
+          CGO_ENABLED=0 go test -count=1 -run 'TestPlayerBackendDarwin|TestAppleNativeSurface' .
 
       - name: Import signing certificate
         if: env.HAS_SIGNING_CERTIFICATE == 'true'

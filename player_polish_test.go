@@ -1919,3 +1919,28 @@ func TestPlayerVideoAdjustClampsToShortWindow(t *testing.T) {
 		t.Fatalf("picture controls title is clipped above the title bar: %v, found %t", title, ok)
 	}
 }
+
+func TestPlayerGesturesRejectInvalidNumbersAndBoundTravel(t *testing.T) {
+	var none *playerWheelVolumeAccumulator
+	if vol, muted, changed := none.Apply(time.Now(), math.Inf(1), true, -100); vol != 0 || !muted || changed {
+		t.Fatalf("nil accumulator returned (%v, %t, %t)", vol, muted, changed)
+	}
+	var acc playerWheelVolumeAccumulator
+	if vol, _, _ := acc.ApplyBoosted(time.Now(), math.NaN(), false, -math.MaxFloat32, math.Inf(1)); vol != 1 {
+		t.Errorf("invalid boost inputs produced volume %v, want 1", vol)
+	}
+	acc.Reset()
+	if vol, _, _ := acc.ApplyBoosted(time.Now(), 0, false, -math.MaxFloat32, 2); vol != 2 {
+		t.Errorf("extreme wheel delta produced volume %v, want 2", vol)
+	}
+	if next, _ := keyboardVolumeStep(math.Inf(-1), math.NaN(), false); next != 0.05 {
+		t.Errorf("invalid keyboard volume inputs produced %v, want 0.05", next)
+	}
+	if got := playerVolumeOSDLabel(nil, math.Inf(1), false); got != "静音" {
+		t.Errorf("infinite volume label = %q", got)
+	}
+	maxSeconds := float64(math.MaxInt64 / int64(time.Second))
+	if !playerABLoopArmed(1, maxSeconds) || playerABLoopArmed(1, maxSeconds+1) {
+		t.Fatal("A–B loop range mishandled duration boundary")
+	}
+}

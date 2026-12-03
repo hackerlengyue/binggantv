@@ -70,25 +70,14 @@ func CanonicalOrigin(rawURL string) string {
 // All other user-configured headers (Authorization, Cookie, Referer, X-API-Key, custom
 // provider tokens, etc.) are scoped strictly to the initial origin.
 func IsCrossOriginSafeHeader(name string) bool {
-	switch strings.ToLower(strings.TrimSpace(name)) {
-	case "user-agent", "accept", "accept-encoding", "accept-language",
-		"range", "if-range", "if-modified-since", "if-none-match",
-		"cache-control", "pragma":
-		return true
-	default:
-		return false
-	}
+	return strings.TrimSpace(name) != "" && !model.IsSensitiveShareHeader(name)
 }
 
 // IsCredentialHeader reports whether name is an origin-scoped header that must never
 // cross origin boundaries. Any non-empty header outside IsCrossOriginSafeHeader is
 // scoped to its original origin so custom API keys (such as X-API-Key) cannot leak.
 func IsCredentialHeader(name string) bool {
-	n := strings.TrimSpace(name)
-	if n == "" {
-		return false
-	}
-	return !IsCrossOriginSafeHeader(n)
+	return model.IsSensitiveShareHeader(name)
 }
 
 // HasCredentialHeaders reports whether headers contains a non-empty Authorization,

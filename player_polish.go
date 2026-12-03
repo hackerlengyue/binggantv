@@ -397,6 +397,7 @@ func (o *playerGestureOSD) Show(kind playerGestureOSDKind, label string, progres
 func (o *playerGestureOSD) ShowVolume(now time.Time, volume float64, muted bool, tr func(string) string) {
 	kind := playerGestureOSDVolume
 	progress := polishClamp01(volume)
+	volume = sanitizeFloat64(volume, 0, 0, playerVolumeBoostMax)
 	if muted || volume <= 0 {
 		kind = playerGestureOSDMute
 		progress = 0
@@ -464,12 +465,13 @@ func playerVolumeOSDLabel(tr func(string) string, volume float64, muted bool) st
 	if tr == nil {
 		tr = func(s string) string { return s }
 	}
+	volume = sanitizeFloat64(volume, 0, 0, playerVolumeBoostMax)
 	if muted || volume <= 0 {
 		return tr("静音")
 	}
 	// Show the real output level up to the 200% boost ceiling instead of
 	// clamping every boosted level to a misleading "100%".
-	pct := int(math.Round(math.Min(playerVolumeBoostMax, math.Max(0, volume)) * 100))
+	pct := int(math.Round(volume * 100))
 	return fmt.Sprintf("%s %d%%", tr("音量"), pct)
 }
 
@@ -603,9 +605,10 @@ func (a *playerWheelVolumeAccumulator) Reset() {
 // volume and mute state. changed is false while the gesture is still below one
 // whole 1% step or when the clamped output is unchanged.
 func (a *playerWheelVolumeAccumulator) Apply(now time.Time, currentVol float64, muted bool, deltaY float32) (newVol float64, newMuted bool, changed bool) {
-	newVol = polishClamp01(currentVol)
+	currentVol = sanitizeFloat64(currentVol, 0, 0, 1)
+	newVol = currentVol
 	newMuted = muted
-	if deltaY == 0 || math.IsNaN(float64(deltaY)) || math.IsInf(float64(deltaY), 0) {
+	if a == nil || deltaY == 0 || math.IsNaN(float64(deltaY)) || math.IsInf(float64(deltaY), 0) {
 		return newVol, newMuted, false
 	}
 	if now.IsZero() {
@@ -618,7 +621,7 @@ func (a *playerWheelVolumeAccumulator) Apply(now time.Time, currentVol float64, 
 		a.accumDIPs = 0
 	}
 	a.lastAt = now
-	a.accumDIPs += float64(deltaY)
+	a.accumDIPs = math.Max(-1e6, math.Min(1e6, a.accumDIPs+float64(deltaY)))
 
 	steps := math.Trunc(-a.accumDIPs / playerWheelVolumePercentDIPs)
 	if steps == 0 {
@@ -992,13 +995,9 @@ func (a *playerWheelChannelAccumulator) Apply(now time.Time, deltaY float32) int
 // playerWheelVolumeGestureGap) may cross immediately, which keeps an explicit
 // second scroll from feeling stuck.
 func (a *playerWheelVolumeAccumulator) ApplyBoosted(now time.Time, currentVol float64, muted bool, deltaY float32, maxVol float64) (newVol float64, newMuted bool, changed bool) {
-	maxVol = math.Min(playerVolumeBoostMax, math.Max(1, maxVol))
-	// Clamp to the boost ceiling, not polishClamp01's 100%, so a level already
-	// in the 100%-200% range stays there while the user keeps scrolling.
-	newVol = math.Min(maxVol, math.Max(0, currentVol))
-	if math.IsNaN(newVol) {
-		newVol = 0
-	}
+	maxVol = sanitizeFloat64(maxVol, 1, 1, playerVolumeBoostMax)
+	currentVol = sanitizeFloat64(currentVol, 0, 0, maxVol)
+	newVol = currentVol
 	newMuted = muted
 	if a == nil || deltaY == 0 || math.IsNaN(float64(deltaY)) || math.IsInf(float64(deltaY), 0) {
 		return newVol, newMuted, false
@@ -1021,7 +1020,7 @@ func (a *playerWheelVolumeAccumulator) ApplyBoosted(now time.Time, currentVol fl
 		a.accumDIPs = 0
 	}
 	a.lastAt = now
-	a.accumDIPs += float64(deltaY)
+	a.accumDIPs = math.Max(-1e6, math.Min(1e6, a.accumDIPs+float64(deltaY)))
 
 	steps := math.Trunc(-a.accumDIPs / playerWheelVolumePercentDIPs)
 	if steps == 0 {
@@ -1033,7 +1032,7 @@ func (a *playerWheelVolumeAccumulator) ApplyBoosted(now time.Time, currentVol fl
 		newVol = math.Round(math.Max(0, math.Min(maxVol, newVol+steps*0.01))*100) / 100
 		a.boostDetentDIPs = 0
 	} else {
-		for range int(steps) {
+		for range int(math.Min(steps, 250)) {
 			if newVol >= maxVol-1e-9 {
 				break
 			}
@@ -1094,8 +1093,8 @@ func playerLoopFileEnabled(mode string, finite, lookback bool) bool {
 
 // playerABLoopArmed reports whether (a, b) describes a usable range.
 func playerABLoopArmed(aSec, bSec float64) bool {
-	return aSec >= 0 && bSec > aSec && !math.IsNaN(aSec) && !math.IsNaN(bSec) &&
-		!math.IsInf(aSec, 0) && !math.IsInf(bSec, 0)
+	const maxSeconds = float64(math.MaxInt64 / int64(time.Second))
+	return aSec >= 0 && bSec > aSec && bSec <= maxSeconds
 }
 
 // playerABLoopRange formats an armed A-B range as "01:12 – 01:45". The caller
@@ -1142,7 +1141,8 @@ var playerZoomPresets = []float64{0.5, 0.75, 1.0, 1.25, 1.5, 2.0}
 // press that reaches it: the first press lands on full volume, and the next
 // discrete press enters the 100%-200% boost range.
 func keyboardVolumeStep(current, ceiling float64, unityStop bool) (next float64, nextUnityStop bool) {
-	ceiling = math.Min(playerVolumeBoostMax, math.Max(1, ceiling))
+	ceiling = sanitizeFloat64(ceiling, 1, 1, playerVolumeBoostMax)
+	current = sanitizeFloat64(current, 0, 0, ceiling)
 	next = math.Min(ceiling, current+0.05)
 	switch {
 	case next > 1 && current < 1-1e-9 && ceiling > 1:

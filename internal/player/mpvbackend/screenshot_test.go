@@ -15,7 +15,7 @@ import (
 
 func TestCaptureMPVScreenshotSubtitlesModeSuccess(t *testing.T) {
 	dir := t.TempDir()
-	outPath := filepath.Join(dir, "nested", "shot.png")
+	outPath := filepath.Join(dir, ".kankan-shot-publish", "shot.png")
 
 	pixels := mpvScreenshotTestPNG(t)
 	var calls [][]string
@@ -31,7 +31,7 @@ func TestCaptureMPVScreenshotSubtitlesModeSuccess(t *testing.T) {
 		t.Fatalf("captureMPVScreenshot failed: %v", err)
 	}
 	if len(calls) != 1 || calls[0][0] != "screenshot-to-file" || calls[0][2] != "subtitles" ||
-		filepath.Dir(calls[0][1]) == filepath.Dir(outPath) {
+		filepath.Dir(filepath.Dir(calls[0][1])) != dir {
 		t.Fatalf("mpv screenshot was not staged in subtitles mode: %#v", calls)
 	}
 	info, statErr := os.Stat(outPath)
@@ -145,7 +145,9 @@ func mpvScreenshotTestPNG(t *testing.T) []byte {
 }
 
 func TestCaptureMPVScreenshotReturnsWhileNativeCommandIsBlocked(t *testing.T) {
-	output := filepath.Join(t.TempDir(), "shot.png")
+	root := t.TempDir()
+	appStage := filepath.Join(root, ".kankan-shot-cancel")
+	output := filepath.Join(appStage, "shot.png")
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	started := make(chan string, 1)
@@ -171,8 +173,8 @@ func TestCaptureMPVScreenshotReturnsWhileNativeCommandIsBlocked(t *testing.T) {
 
 	select {
 	case path := <-started:
-		if path == output || filepath.Dir(path) == filepath.Dir(output) {
-			t.Errorf("native command received a public path: %q", path)
+		if path == output || filepath.Dir(filepath.Dir(path)) != root {
+			t.Errorf("native command was not staged alongside the app stage: %q", path)
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("mpv command never started")
@@ -185,6 +187,9 @@ func TestCaptureMPVScreenshotReturnsWhileNativeCommandIsBlocked(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("capture waited for the native command after cancellation")
+	}
+	if err := os.RemoveAll(appStage); err != nil {
+		t.Fatalf("removing the app stage while mpv is blocked: %v", err)
 	}
 }
 

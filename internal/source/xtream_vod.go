@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -773,7 +774,7 @@ func (x *XtreamClient) FetchSeriesInfo(ctx context.Context, seriesID string) (*S
 		}
 		duration := xtreamText(epInfo.Get("duration"))
 		durSecs := xtreamInteger(epInfo.Get("duration_secs"))
-		if durSecs <= 0 && duration != "" {
+		if (durSecs <= 0 || durSecs > maxPanelDurationSec) && duration != "" {
 			durSecs = parseDurationSeconds(duration)
 		}
 		plot := firstNonEmptyXtream(xtreamText(epInfo.Get("plot")), xtreamText(epNode.Get("plot")), series.Plot)
@@ -799,7 +800,7 @@ func (x *XtreamClient) FetchSeriesInfo(ctx context.Context, seriesID string) (*S
 			ch[model.KeyStreamID] = epID
 			ch[model.KeyMediaID] = xtreamMediaID("xtream-series", mediaScope, epID)
 		}
-		if durSecs > 0 {
+		if durSecs > 0 && durSecs <= maxPanelDurationSec {
 			ch[model.KeyMediaDurationSec] = strconv.FormatInt(durSecs, 10)
 		}
 		if cover != "" {
@@ -976,28 +977,27 @@ func extractVODYear(values ...string) string {
 	return ""
 }
 
+const maxPanelDurationSec = int64(math.MaxInt64 / int64(time.Second))
+
 func parseDurationSeconds(raw string) int64 {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return 0
 	}
 	parts := strings.Split(s, ":")
-	switch len(parts) {
-	case 3:
-		h, err1 := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64)
-		m, err2 := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
-		sec, err3 := strconv.ParseInt(strings.TrimSpace(parts[2]), 10, 64)
-		if err1 == nil && err2 == nil && err3 == nil && h >= 0 && m >= 0 && sec >= 0 {
-			return h*3600 + m*60 + sec
-		}
-	case 2:
-		m, err1 := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64)
-		sec, err2 := strconv.ParseInt(strings.TrimSpace(parts[1]), 10, 64)
-		if err1 == nil && err2 == nil && m >= 0 && sec >= 0 {
-			return m*60 + sec
-		}
+	if len(parts) != 2 && len(parts) != 3 {
+		return 0
 	}
-	return 0
+	var total int64
+	for i, part := range parts {
+		unit := [...]int64{1, 60, 3600}[len(parts)-1-i]
+		value, err := strconv.ParseInt(strings.TrimSpace(part), 10, 64)
+		if err != nil || value < 0 || value > (maxPanelDurationSec-total)/unit {
+			return 0
+		}
+		total += value * unit
+	}
+	return total
 }
 
 func approxSeriesItemBytes(s SeriesItem) int64 {
