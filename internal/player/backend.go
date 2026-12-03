@@ -1,6 +1,7 @@
 package player
 
 import (
+	"context"
 	"io"
 	"math"
 )
@@ -197,4 +198,10 @@ type PlaybackBackend interface {
 	SetFrameInterp(enabled bool)
 	Snapshot() BackendSnapshot
 	OnUpdate(fn func(BackendSnapshot)) io.Closer
+}
+
+// ScreenshotCapable is optionally implemented by PlaybackBackend engines that
+// can capture the currently displayed video frame directly to a PNG file.
+type ScreenshotCapable interface {
+	CaptureScreenshot(ctx context.Context, outputPath string) error
 }

@@ -3,9 +3,12 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
+	"os"
+	"path/filepath"
 	"reflect"
 	"sync"
 	"testing"
@@ -37,6 +40,10 @@ type fakeAppleEngine struct {
 	airPlayCalls int
 	airPlayWin   *mygo.Window
 	airPlayRect  ui.Rect
+
+	screenshotCalls []string
+	screenshotFn    func(ctx context.Context, outputPath string) error
+	screenshotErr   error
 
 	updateCalls int
 	listeners   map[uint64]func(appleplayer.PlayerSnapshot)
@@ -90,6 +97,18 @@ func (f *fakeAppleEngine) ShowAirPlayPicker(win *mygo.Window, rect ui.Rect) {
 	f.airPlayCalls++
 	f.airPlayWin = win
 	f.airPlayRect = rect
+}
+
+func (f *fakeAppleEngine) CaptureScreenshot(ctx context.Context, outputPath string) error {
+	f.mu.Lock()
+	f.screenshotCalls = append(f.screenshotCalls, outputPath)
+	fn := f.screenshotFn
+	err := f.screenshotErr
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, outputPath)
+	}
+	return err
 }
 
 func (f *fakeAppleEngine) Snapshot() appleplayer.PlayerSnapshot {
@@ -458,5 +477,26 @@ func TestPlayerBackendDarwinTeardownRace(t *testing.T) {
 
 	if !s.closed.Load() {
 		t.Fatal("closed flag not set after the concurrent Close")
+	}
+}
+
+func TestAppleNativeSurfaceCaptureScreenshot(t *testing.T) {
+	pngBytes := makeScreenshotTestPNG(t)
+	eng := &fakeAppleEngine{
+		screenshotFn: func(ctx context.Context, outputPath string) error {
+			return os.WriteFile(outputPath, pngBytes, 0o644)
+		},
+	}
+	s := &appleNativeSurface{engine: eng}
+	outPath := filepath.Join(t.TempDir(), "apple-shot.png")
+	if err := s.CaptureScreenshot(context.Background(), outPath); err != nil {
+		t.Fatalf("CaptureScreenshot failed: %v", err)
+	}
+	if err := player.ValidateScreenshotPNGFile(outPath); err != nil {
+		t.Fatalf("invalid screenshot png: %v", err)
+	}
+	_ = s.Close()
+	if err := s.CaptureScreenshot(context.Background(), filepath.Join(t.TempDir(), "after-close.png")); !errors.Is(err, errors.ErrUnsupported) {
+		t.Fatalf("CaptureScreenshot after Close = %v, want errors.ErrUnsupported", err)
 	}
 }

@@ -1,0 +1,136 @@
+package i18n
+
+func init() {
+	mergeInto(dictEn, map[string]string{
+		"画面截图":              "Screenshot",
+		"画面截图 (S)":          "Screenshot (S)",
+		"正在截图...":           "Capturing screenshot...",
+		"当前暂无可截图的画面":        "No video frame available to capture",
+		"截图已保存":             "Screenshot saved",
+		"查看文件":              "Reveal File",
+		"截图失败":              "Screenshot failed",
+		"截图超时":              "Screenshot timed out",
+		"未找到 FFmpeg，无法回退截图": "FFmpeg not found; unable to capture screenshot",
+		"打开截图目录失败":          "Failed to open screenshot folder",
+	})
+	mergeInto(dictZhHant, map[string]string{
+		"画面截图":              "畫面截圖",
+		"画面截图 (S)":          "畫面截圖 (S)",
+		"正在截图...":           "正在截圖...",
+		"当前暂无可截图的画面":        "目前暫無可截圖的畫面",
+		"截图已保存":             "截圖已儲存",
+		"查看文件":              "檢視檔案",
+		"截图失败":              "截圖失敗",
+		"截图超时":              "截圖逾時",
+		"未找到 FFmpeg，无法回退截图": "找不到 FFmpeg，無法回退截圖",
+		"打开截图目录失败":          "開啟截圖資料夾失敗",
+	})
+	mergeInto(dictAr, map[string]string{
+		"画面截图":              "لقطة شاشة",
+		"画面截图 (S)":          "لقطة شاشة (S)",
+		"正在截图...":           "جارٍ التقاط لقطة الشاشة...",
+		"当前暂无可截图的画面":        "لا يوجد إطار فيديو متاح لالتقاطه",
+		"截图已保存":             "تم حفظ لقطة الشاشة",
+		"查看文件":              "إظهار الملف",
+		"截图失败":              "فشل التقاط لقطة الشاشة",
+		"截图超时":              "انتهت مهلة التقاط لقطة الشاشة",
+		"未找到 FFmpeg，无法回退截图": "لم يتم العثور على FFmpeg؛ تعذّر التقاط لقطة الشاشة",
+		"打开截图目录失败":          "تعذّر فتح مجلد لقطات الشاشة",
+	})
+	mergeInto(dictDe, map[string]string{
+		"画面截图":              "Bildschirmfoto",
+		"画面截图 (S)":          "Bildschirmfoto (S)",
+		"正在截图...":           "Bildschirmfoto wird aufgenommen...",
+		"当前暂无可截图的画面":        "Derzeit ist kein Videobild zur Aufnahme verfügbar",
+		"截图已保存":             "Bildschirmfoto gespeichert",
+		"查看文件":              "Datei anzeigen",
+		"截图失败":              "Bildschirmfoto fehlgeschlagen",
+		"截图超时":              "Zeitüberschreitung beim Bildschirmfoto",
+		"未找到 FFmpeg，无法回退截图": "FFmpeg nicht gefunden; Bildschirmfoto nicht möglich",
+		"打开截图目录失败":          "Screenshot-Ordner konnte nicht geöffnet werden",
+	})
+	mergeInto(dictEs, map[string]string{
+		"画面截图":              "Captura de pantalla",
+		"画面截图 (S)":          "Captura de pantalla (S)",
+		"正在截图...":           "Capturando pantalla...",
+		"当前暂无可截图的画面":        "No hay ningún fotograma de vídeo disponible para capturar",
+		"截图已保存":             "Captura guardada",
+		"查看文件":              "Mostrar archivo",
+		"截图失败":              "Error al capturar pantalla",
+		"截图超时":              "Tiempo de espera agotado al capturar",
+		"未找到 FFmpeg，无法回退截图": "No se encontró FFmpeg; no se puede capturar la pantalla",
+		"打开截图目录失败":          "No se pudo abrir la carpeta de capturas",
+	})
+	mergeInto(dictJa, map[string]string{
+		"画面截图":              "スクリーンショット",
+		"画面截图 (S)":          "スクリーンショット (S)",
+		"正在截图...":           "スクリーンショットを撮影中...",
+		"当前暂无可截图的画面":        "キャプチャできる映像フレームがありません",
+		"截图已保存":             "スクリーンショットを保存しました",
+		"查看文件":              "ファイルを表示",
+		"截图失败":              "スクリーンショットに失敗しました",
+		"截图超时":              "スクリーンショットがタイムアウトしました",
+		"未找到 FFmpeg，无法回退截图": "FFmpeg が見つからないためスクリーンショットを取得できません",
+		"打开截图目录失败":          "スクリーンショットフォルダを開けませんでした",
+	})
+	mergeInto(dictPt, map[string]string{
+		"画面截图":              "Captura de tela",
+		"画面截图 (S)":          "Captura de tela (S)",
+		"正在截图...":           "Capturando tela...",
+		"当前暂无可截图的画面":        "Nenhum quadro de vídeo disponível para captura",
+		"截图已保存":             "Captura salva",
+		"查看文件":              "Mostrar arquivo",
+		"截图失败":              "Falha na captura de tela",
+		"截图超时":              "Tempo esgotado na captura de tela",
+		"未找到 FFmpeg，无法回退截图": "FFmpeg não encontrado; não é possível capturar a tela",
+		"打开截图目录失败":          "Falha ao abrir a pasta de capturas",
+	})
+	mergeInto(dictRu, map[string]string{
+		"画面截图":              "Снимок экрана",
+		"画面截图 (S)":          "Снимок экрана (S)",
+		"正在截图...":           "Создание снимка...",
+		"当前暂无可截图的画面":        "Нет доступного кадра видео для снимка",
+		"截图已保存":             "Снимок сохранён",
+		"查看文件":              "Показать файл",
+		"截图失败":              "Не удалось сделать снимок",
+		"截图超时":              "Время ожидания снимка истекло",
+		"未找到 FFmpeg，无法回退截图": "FFmpeg не найден; невозможно сделать снимок",
+		"打开截图目录失败":          "Не удалось открыть папку со снимками",
+	})
+	mergeInto(dictTh, map[string]string{
+		"画面截图":              "จับภาพหน้าจอ",
+		"画面截图 (S)":          "จับภาพหน้าจอ (S)",
+		"正在截图...":           "กำลังจับภาพหน้าจอ...",
+		"当前暂无可截图的画面":        "ไม่มีเฟรมวิดีโอที่พร้อมจับภาพ",
+		"截图已保存":             "บันทึกภาพหน้าจอแล้ว",
+		"查看文件":              "แสดงไฟล์",
+		"截图失败":              "จับภาพหน้าจอล้มเหลว",
+		"截图超时":              "หมดเวลาการจับภาพหน้าจอ",
+		"未找到 FFmpeg，无法回退截图": "ไม่พบ FFmpeg จึงไม่สามารถจับภาพหน้าจอได้",
+		"打开截图目录失败":          "เปิดโฟลเดอร์ภาพหน้าจอไม่สำเร็จ",
+	})
+	mergeInto(dictTr, map[string]string{
+		"画面截图":              "Ekran Görüntüsü",
+		"画面截图 (S)":          "Ekran Görüntüsü (S)",
+		"正在截图...":           "Ekran görüntüsü alınıyor...",
+		"当前暂无可截图的画面":        "Yakalanabilecek video karesi yok",
+		"截图已保存":             "Ekran görüntüsü kaydedildi",
+		"查看文件":              "Dosyayı Göster",
+		"截图失败":              "Ekran görüntüsü alınamadı",
+		"截图超时":              "Ekran görüntüsü zaman aşımına uğradı",
+		"未找到 FFmpeg，无法回退截图": "FFmpeg bulunamadı; ekran görüntüsü alınamıyor",
+		"打开截图目录失败":          "Ekran görüntüsü klasörü açılamadı",
+	})
+	mergeInto(dictVi, map[string]string{
+		"画面截图":              "Chụp màn hình",
+		"画面截图 (S)":          "Chụp màn hình (S)",
+		"正在截图...":           "Đang chụp màn hình...",
+		"当前暂无可截图的画面":        "Hiện không có khung hình video để chụp",
+		"截图已保存":             "Đã lưu ảnh chụp màn hình",
+		"查看文件":              "Hiển thị tệp",
+		"截图失败":              "Chụp màn hình thất bại",
+		"截图超时":              "Quá thời gian chụp màn hình",
+		"未找到 FFmpeg，无法回退截图": "Không tìm thấy FFmpeg, không thể chụp ảnh dự phòng",
+		"打开截图目录失败":          "Không thể mở thư mục ảnh chụp",
+	})
+}

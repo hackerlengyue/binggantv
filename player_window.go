@@ -469,6 +469,12 @@ type playerExtraState struct {
 	// and its own validation values instead of opening the fallback itself.
 	browserHandoffFallback browserHandoffRouterFallback
 
+	// In-flight player video screenshot capture guard (reset on completion,
+	// error, and player window close).
+	screenshotBusy   bool
+	screenshotGen    uint64
+	screenshotCancel context.CancelFunc
+
 	// browserHandoffMuteWaits lists the pending browser handoff mute tokens
 	// that wait for a player load's startup or terminal failure; the mutex
 	// guards it because a launch callback may resolve a token off the thread
@@ -1896,6 +1902,7 @@ func (a *app) closePlayerSession() {
 		a.settings.playbackVolume = ex.volumePersistValue
 		a.saveUIState()
 	}
+	a.cancelPlayerScreenshot()
 	a.clearPlayerExtra()
 }
 
@@ -11046,6 +11053,16 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 		}
 		a.reconnectPlayerPlayback()
 	})
+	onPlayerShortcut(0, ui.KeyS, func() {
+		if c.ShortcutRepeated() {
+			return
+		}
+		a.notePlayerInteraction()
+		if shortcutBlocked() || a.player.channel == nil {
+			return
+		}
+		a.capturePlayerScreenshotAsync()
+	})
 
 	vp := a.player.video
 	attached := a.activePlayerAttached()
@@ -11814,7 +11831,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 			dockWinW, _ := c.Size()
 			rightPillIcons := 2
 			if !a.player.miniMode {
-				rightPillIcons++
+				rightPillIcons += 2 // subtitle + screenshot
 				if a.settings.videoEnhanceEnabled {
 					rightPillIcons++
 				}
@@ -12240,6 +12257,25 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 										}
 									})
 								}
+
+								// Video screenshot button (APTV Camera glyph, shortcut S).
+								shotTip := tr("画面截图 (S)")
+								if ex.screenshotBusy {
+									shotTip = tr("正在截图...")
+								}
+								shotDisabled := ex.screenshotBusy || !a.canCapturePlayerScreenshot()
+								shotBtn := aptvGlassIcon(c.Key("pw-screenshot"), lucide.Camera(), tr("画面截图"), "", shotTip, ex.screenshotBusy).
+									Disabled(shotDisabled)
+								if shotBtn.Hovered() || shotBtn.Pressed() {
+									a.player.volumePopoverOpen = false
+									dockHovered = true
+								}
+								if shotBtn.Clicked() && !shotDisabled {
+									focusPlayer()
+									a.notePlayerInteraction()
+									a.player.volumePopoverOpen = false
+									a.capturePlayerScreenshotAsync()
+								}
 							}
 
 							// Real APTV Settings Gear (⚙) menu consolidating Aspect, Audio, Speed, EPG, Routes, Channels, Favorite, External, PiP, HUD, Fullscreen!
@@ -12349,6 +12385,10 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 								a.buildCurrentExternalPlayerMenu(m)
 								if m.Item(tr("多屏分屏")).Chosen() {
 									a.openSplitWindow()
+								}
+								shotMenuDisabled := ex.screenshotBusy || !a.canCapturePlayerScreenshot()
+								if m.Item(tr("画面截图 (S)")).Disabled(shotMenuDisabled).Chosen() && !shotMenuDisabled {
+									a.capturePlayerScreenshotAsync()
 								}
 								m.Separator()
 								if m.Item(tr("迷你小窗 / 画中画")).Checked(a.player.miniMode || a.player.nativeSnap.PiPActive).Chosen() {
@@ -14674,6 +14714,10 @@ func (a *app) buildPlayerCanvasMenu(c *ui.Context, m *ui.Menu) {
 	}
 	if m.Item(tr("迷你小窗 / 画中画")).Checked(a.player.miniMode || a.player.nativeSnap.PiPActive).Chosen() {
 		a.togglePlayerPiP()
+	}
+	shotCtxDisabled := ex.screenshotBusy || !a.canCapturePlayerScreenshot()
+	if m.Item(tr("画面截图 (S)")).Disabled(shotCtxDisabled).Chosen() && !shotCtxDisabled {
+		a.capturePlayerScreenshotAsync()
 	}
 	m.Separator()
 

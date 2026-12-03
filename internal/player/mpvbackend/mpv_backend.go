@@ -3,6 +3,7 @@
 package mpvbackend
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -112,7 +113,10 @@ type Backend struct {
 	stopOnce     sync.Once
 }
 
-var _ player.PlaybackBackend = (*Backend)(nil)
+var (
+	_ player.PlaybackBackend   = (*Backend)(nil)
+	_ player.ScreenshotCapable = (*Backend)(nil)
+)
 
 type playlistEntryRange struct {
 	first int64
@@ -1434,4 +1438,25 @@ func (b *Backend) readStaticMetadata(hardwareDecode bool) player.BackendSnapshot
 	}
 
 	return snap
+}
+
+// CaptureScreenshot implements player.ScreenshotCapable using libmpv's
+// screenshot-to-file command ("subtitles" mode with fallback to "video").
+func (b *Backend) CaptureScreenshot(ctx context.Context, outputPath string) error {
+	if b == nil {
+		return errors.ErrUnsupported
+	}
+	b.apiMu.RLock()
+	closed := b.closed || b.handle == 0
+	b.apiMu.RUnlock()
+	if closed {
+		return errors.New("mpv backend closed")
+	}
+	b.mu.Lock()
+	stopped := b.stopped
+	b.mu.Unlock()
+	if stopped {
+		return errors.New("mpv backend stopped")
+	}
+	return captureMPVScreenshot(ctx, outputPath, b.command)
 }

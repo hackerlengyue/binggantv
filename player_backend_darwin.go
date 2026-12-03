@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"io"
 	"sync/atomic"
@@ -36,7 +37,10 @@ type appleNativeSurface struct {
 	chromeHidden chromeHiddenDedup
 }
 
-var _ nativePlayerSurface = (*appleNativeSurface)(nil)
+var (
+	_ nativePlayerSurface      = (*appleNativeSurface)(nil)
+	_ player.ScreenshotCapable = (*appleNativeSurface)(nil)
+)
 
 // createPlatformNativePlayerSurface builds the appleplayer surface, or returns
 // the constructor's error (errors.ErrUnsupported when the Swift module or its
@@ -256,6 +260,28 @@ func (s *appleNativeSurface) SetFrameInterp(enabled bool) {
 		return
 	}
 	s.engine.SetFrameInterp(enabled)
+}
+
+// CaptureScreenshot implements player.ScreenshotCapable using the native
+// macOS player's current video frame (KSPlayer pixel buffer or AVPlayer).
+func (s *appleNativeSurface) CaptureScreenshot(ctx context.Context, outputPath string) error {
+	if !s.usable() {
+		return errors.ErrUnsupported
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err := s.engine.CaptureScreenshot(ctx, outputPath)
+	if err != nil {
+		if errors.Is(err, native.ErrClosed) {
+			return errors.ErrUnsupported
+		}
+		return err
+	}
+	return player.ValidateScreenshotPNGFile(outputPath)
 }
 
 // Snapshot implements player.PlaybackBackend. A closed surface answers the

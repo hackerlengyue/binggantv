@@ -5,7 +5,9 @@ import Combine
 import CoreImage
 import CoreMedia
 import Foundation
+import ImageIO
 import KSPlayer
+import UniformTypeIdentifiers
 
 /// safeRoundedInt converts a fractional pixel size or sample rate to `Int`
 /// without ever trapping.
@@ -680,6 +682,101 @@ final class ApplePlayerView: NSView, Player {
                     setAlpha(1)
                 }
             }
+        }
+    }
+
+    func captureScreenshot(outputPath: String) async throws {
+        guard !closed else { throw NativeError.closed }
+        let trimmedPath = outputPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPath.isEmpty else {
+            throw NSError(
+                domain: "Appleplayer",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "empty screenshot output path"]
+            )
+        }
+        guard let layer = playerLayer else {
+            throw NSError(
+                domain: "Appleplayer",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "player is not ready"]
+            )
+        }
+        let player = layer.player
+        guard player.isReadyToPlay else {
+            throw NSError(
+                domain: "Appleplayer",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "video frame is not ready"]
+            )
+        }
+        try Task.checkCancellation()
+        guard let cgImage = await player.thumbnailImageAtCurrentTime() else {
+            throw NSError(
+                domain: "Appleplayer",
+                code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "no decoded video frame available"]
+            )
+        }
+        try Task.checkCancellation()
+        try await Task.detached(priority: .userInitiated) {
+            try ApplePlayerView.writeScreenshotPNG(cgImage: cgImage, to: trimmedPath)
+        }.value
+    }
+
+    nonisolated static func writeScreenshotPNG(cgImage: CGImage, to outputPath: String) throws {
+        let trimmed = outputPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw NSError(
+                domain: "Appleplayer",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "empty screenshot output path"]
+            )
+        }
+        let destURL = URL(fileURLWithPath: trimmed)
+        let parentURL = destURL.deletingLastPathComponent()
+        let fm = FileManager.default
+        try fm.createDirectory(at: parentURL, withIntermediateDirectories: true)
+
+        let tmpURL = parentURL.appendingPathComponent(".kankan-shot-\(UUID().uuidString).png")
+        defer {
+            if fm.fileExists(atPath: tmpURL.path) {
+                try? fm.removeItem(at: tmpURL)
+            }
+        }
+        guard let dest = CGImageDestinationCreateWithURL(
+            tmpURL as CFURL,
+            UTType.png.identifier as CFString,
+            1,
+            nil
+        ) else {
+            throw NSError(
+                domain: "Appleplayer",
+                code: 4,
+                userInfo: [NSLocalizedDescriptionKey: "failed to create PNG image destination"]
+            )
+        }
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        guard CGImageDestinationFinalize(dest) else {
+            throw NSError(
+                domain: "Appleplayer",
+                code: 5,
+                userInfo: [NSLocalizedDescriptionKey: "failed to finalize PNG image"]
+            )
+        }
+        let attrs = try fm.attributesOfItem(atPath: tmpURL.path)
+        let fileSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        guard fileSize > 8 else {
+            throw NSError(
+                domain: "Appleplayer",
+                code: 6,
+                userInfo: [NSLocalizedDescriptionKey: "screenshot PNG file is empty"]
+            )
+        }
+        if fm.fileExists(atPath: destURL.path) {
+            _ = try fm.replaceItemAt(destURL, withItemAt: tmpURL)
+        } else {
+            try fm.moveItem(at: tmpURL, to: destURL)
         }
     }
 
