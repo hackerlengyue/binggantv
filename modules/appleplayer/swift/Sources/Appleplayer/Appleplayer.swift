@@ -5,7 +5,9 @@ import Combine
 import CoreImage
 import CoreMedia
 import Foundation
+import ImageIO
 import KSPlayer
+import UniformTypeIdentifiers
 
 /// safeRoundedInt converts a fractional pixel size or sample rate to `Int`
 /// without ever trapping.
@@ -683,6 +685,104 @@ final class ApplePlayerView: NSView, Player {
                 }
             }
         }
+    }
+
+    func captureScreenshot(outputPath: String) async throws {
+        guard !closed else { throw NativeError.closed }
+        let trimmedPath = outputPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPath.isEmpty else {
+            throw NSError(
+                domain: "Appleplayer",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "empty screenshot output path"]
+            )
+        }
+        guard let layer = playerLayer else {
+            throw NSError(
+                domain: "Appleplayer",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "player is not ready"]
+            )
+        }
+        let player = layer.player
+        guard player.isReadyToPlay else {
+            throw NSError(
+                domain: "Appleplayer",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "video frame is not ready"]
+            )
+        }
+        try Task.checkCancellation()
+        guard let cgImage = await player.thumbnailImageAtCurrentTime() else {
+            throw NSError(
+                domain: "Appleplayer",
+                code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "no decoded video frame available"]
+            )
+        }
+        try Task.checkCancellation()
+        let writer = Task.detached(priority: .userInitiated) {
+            try ApplePlayerView.writeScreenshotPNG(cgImage: cgImage, to: trimmedPath, createParent: false)
+        }
+        try await withTaskCancellationHandler {
+            try await writer.value
+        } onCancel: {
+            writer.cancel()
+        }
+    }
+
+    nonisolated static func writeScreenshotPNG(cgImage: CGImage, to outputPath: String, createParent: Bool = true) throws {
+        try Task.checkCancellation()
+        let trimmed = outputPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw NSError(
+                domain: "Appleplayer",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "empty screenshot output path"]
+            )
+        }
+        let destURL = URL(fileURLWithPath: trimmed)
+        let parentURL = destURL.deletingLastPathComponent()
+        let fm = FileManager.default
+        if createParent {
+            try fm.createDirectory(at: parentURL, withIntermediateDirectories: true)
+        }
+
+        let stage = parentURL.appendingPathComponent(".kankan-shot-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: stage, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? fm.removeItem(at: stage) }
+        let tmpURL = stage.appendingPathComponent("frame.png")
+        guard let dest = CGImageDestinationCreateWithURL(
+            tmpURL as CFURL,
+            UTType.png.identifier as CFString,
+            1,
+            nil
+        ) else {
+            throw NSError(
+                domain: "Appleplayer",
+                code: 4,
+                userInfo: [NSLocalizedDescriptionKey: "failed to create PNG image destination"]
+            )
+        }
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        guard CGImageDestinationFinalize(dest) else {
+            throw NSError(
+                domain: "Appleplayer",
+                code: 5,
+                userInfo: [NSLocalizedDescriptionKey: "failed to finalize PNG image"]
+            )
+        }
+        let attrs = try fm.attributesOfItem(atPath: tmpURL.path)
+        let fileSize = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+        guard fileSize > 8 else {
+            throw NSError(
+                domain: "Appleplayer",
+                code: 6,
+                userInfo: [NSLocalizedDescriptionKey: "screenshot PNG file is empty"]
+            )
+        }
+        try Task.checkCancellation()
+        try fm.linkItem(at: tmpURL, to: destURL)
     }
 
     func snapshot() -> PlayerSnapshot {

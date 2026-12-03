@@ -468,6 +468,12 @@ type playerExtraState struct {
 	// and its own validation values instead of opening the fallback itself.
 	browserHandoffFallback browserHandoffRouterFallback
 
+	// In-flight player video screenshot capture guard (reset on completion,
+	// error, and player window close).
+	screenshotBusy      bool
+	screenshotRequestID uint64
+	screenshotCancel    context.CancelFunc
+
 	// browserHandoffMuteWaits lists the pending browser handoff mute tokens
 	// that wait for a player load's startup or terminal failure; the mutex
 	// guards it because a launch callback may resolve a token off the thread
@@ -2050,6 +2056,7 @@ func (a *app) stopPlayerPlaybackHandles(closeVideo bool) {
 	// A handoff still waiting on this load is abandoned when the load is
 	// replaced or stopped: it will never confirm startup or fail terminally.
 	a.resolveBrowserHandoffMuteForLoad(a.player.loadReqID, true)
+	a.cancelPlayerScreenshot()
 	a.player.loadReqID++
 	a.player.pendingSeek = nil
 	a.player.knownDuration = 0
@@ -5884,6 +5891,7 @@ func (a *app) enterTerminalPlaybackFailure(errMsg string) {
 	// dead session.
 	a.player.playing = false
 	a.syncDesktopDisplayAwake()
+	a.cancelPlayerScreenshot()
 	a.player.loadReqID++
 	if a.player.loadCancel != nil {
 		a.player.loadCancel()
@@ -11525,6 +11533,16 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 		}
 		a.reconnectPlayerPlayback()
 	})
+	onPlayerShortcut(0, ui.KeyS, func() {
+		if c.ShortcutRepeated() {
+			return
+		}
+		a.notePlayerInteraction()
+		if shortcutBlocked() || a.player.channel == nil {
+			return
+		}
+		a.capturePlayerScreenshotAsync()
+	})
 
 	now := c.Now()
 	vp := a.player.video
@@ -12314,7 +12332,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 			dockWinW, _ := c.Size()
 			rightPillIcons := 2
 			if !a.player.miniMode {
-				rightPillIcons++
+				rightPillIcons += 2 // subtitle + screenshot
 				if a.settings.videoEnhanceEnabled {
 					rightPillIcons++
 				}
@@ -12741,6 +12759,25 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 										}
 									})
 								}
+
+								// Video screenshot button (APTV Camera glyph, shortcut S).
+								shotTip := tr("画面截图 (S)")
+								if ex.screenshotBusy {
+									shotTip = tr("正在截图...")
+								}
+								shotDisabled := ex.screenshotBusy || !a.canCapturePlayerScreenshot()
+								shotBtn := aptvGlassIcon(c.Key("pw-screenshot"), lucide.Camera(), tr("画面截图"), "", shotTip, ex.screenshotBusy).
+									Disabled(shotDisabled)
+								if shotBtn.Hovered() || shotBtn.Pressed() {
+									a.player.volumePopoverOpen = false
+									dockHovered = true
+								}
+								if shotBtn.Clicked() && !shotDisabled {
+									focusPlayer()
+									a.notePlayerInteraction()
+									a.player.volumePopoverOpen = false
+									a.capturePlayerScreenshotAsync()
+								}
 							}
 
 							// Real APTV Settings Gear (⚙) menu consolidating Aspect, Audio, Speed, EPG, Routes, Channels, Favorite, External, PiP, HUD, Fullscreen!
@@ -12851,6 +12888,10 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 								a.buildCurrentExternalPlayerMenu(m)
 								if m.Item(tr("多屏分屏")).Chosen() {
 									a.openSplitWindow()
+								}
+								shotMenuDisabled := ex.screenshotBusy || !a.canCapturePlayerScreenshot()
+								if m.Item(tr("画面截图 (S)")).Disabled(shotMenuDisabled).Chosen() && !shotMenuDisabled {
+									a.capturePlayerScreenshotAsync()
 								}
 								m.Separator()
 								if m.Item(tr("迷你小窗 / 画中画")).Checked(a.player.miniMode || a.player.nativeSnap.PiPActive).Chosen() {
@@ -13390,8 +13431,13 @@ func (a *app) currentSubtitleStreamTarget(playURL string, forASR bool) (target, 
 			}
 		}
 	}
+	target, ua, _, hdrs, proxyURL = a.currentUpstreamMediaTarget(playURL, forASR)
+	return target, ua, hdrs, proxyURL, audioTrackIdx
+}
+
+func (a *app) currentUpstreamMediaTarget(playURL string, forASR bool) (target, ua, referer string, hdrs map[string]string, proxyURL string) {
 	if a.player.isLocalFile && a.player.localPath != "" {
-		return a.player.localPath, "", nil, "", audioTrackIdx
+		return a.player.localPath, "", "", nil, ""
 	}
 	cfg := a.findConfigByID(a.player.configID)
 	activeCh := a.activeRouteChannel()
@@ -13423,28 +13469,24 @@ func (a *app) currentSubtitleStreamTarget(playURL string, forASR bool) (target, 
 	} else if a.player.activeProbeURL != "" {
 		target = a.player.activeProbeURL
 	}
-	var ref string
-	ua, ref, hdrs = a.resolveChannelHeaders(cfg, activeCh)
+	ua, referer, hdrs = a.resolveChannelHeaders(cfg, activeCh)
 	if isCompanionAudio {
-		_, hdrs = a.scopeCompanionAudioHeaders(cfg, activeCh, videoURL, target, ref, hdrs)
-		if stalkerCmd, stalkerPortal, _, _, _ := a.stalkerParamsForChannel(cfg, activeCh); stalkerCmd != "" && stalkerPortal != "" {
-			if source.CanonicalOrigin(target) != source.CanonicalOrigin(stalkerPortal) {
-				hdrs = source.StripCredentialHeaders(hdrs)
-			}
-		}
-	} else if stalkerCmd, stalkerPortal, _, _, _ := a.stalkerParamsForChannel(cfg, activeCh); stalkerCmd != "" && stalkerPortal != "" {
+		referer, hdrs = a.scopeCompanionAudioHeaders(cfg, activeCh, videoURL, target, referer, hdrs)
+	}
+	if stalkerCmd, stalkerPortal, _, _, _ := a.stalkerParamsForChannel(cfg, activeCh); stalkerCmd != "" && stalkerPortal != "" {
 		if source.CanonicalOrigin(target) != source.CanonicalOrigin(stalkerPortal) {
+			referer = ""
 			hdrs = source.StripCredentialHeaders(hdrs)
 		}
-	} else {
-		_, hdrs = a.scopePlaybackHeadersForTarget(cfg, activeCh, target, "", hdrs)
+	} else if !isCompanionAudio {
+		referer, hdrs = a.scopePlaybackHeadersForTarget(cfg, activeCh, target, referer, hdrs)
 	}
 	var proxyErr error
 	proxyURL, proxyErr = a.resolveProxyURLForChannel(cfg, activeCh)
 	if proxyErr != nil {
 		proxyURL = "://invalid-configured-proxy"
 	}
-	return target, ua, hdrs, proxyURL, audioTrackIdx
+	return target, ua, referer, hdrs, proxyURL
 }
 
 func (a *app) launchCurrentInExternal(kind player.ExternalPlayerKind) {
@@ -15744,6 +15786,10 @@ func (a *app) buildPlayerCanvasMenu(c *ui.Context, m *ui.Menu) {
 		a.togglePlayerPiP()
 	}
 	a.buildPlayerSleepTimerSubmenu(m, c.Now())
+	shotCtxDisabled := ex.screenshotBusy || !a.canCapturePlayerScreenshot()
+	if m.Item(tr("画面截图 (S)")).Disabled(shotCtxDisabled).Chosen() && !shotCtxDisabled {
+		a.capturePlayerScreenshotAsync()
+	}
 	m.Separator()
 
 	mini := a.player.miniMode && !a.player.fullScreen

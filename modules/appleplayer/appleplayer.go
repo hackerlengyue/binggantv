@@ -9,6 +9,7 @@
 package appleplayer
 
 import (
+	"context"
 	"io"
 
 	"github.com/egoist/mygo"
@@ -107,6 +108,7 @@ type Player interface {
 	TogglePictureInPicture() error
 	ShowAirPlayPicker(win *mygo.Window, rect ui.Rect)
 	SetChromeHidden(hidden bool)
+	CaptureScreenshot(ctx context.Context, outputPath string) error
 	Snapshot() PlayerSnapshot
 	OnUpdate(fn func(PlayerSnapshot)) io.Closer
 }

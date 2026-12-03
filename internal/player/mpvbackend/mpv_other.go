@@ -3,6 +3,7 @@
 package mpvbackend
 
 import (
+	"context"
 	"errors"
 	"io"
 
@@ -15,7 +16,10 @@ import (
 // playback uses modules/appleplayer (KSPlayer + full AVPlayer) instead.
 type Backend struct{}
 
-var _ player.PlaybackBackend = (*Backend)(nil)
+var (
+	_ player.PlaybackBackend   = (*Backend)(nil)
+	_ player.ScreenshotCapable = (*Backend)(nil)
+)
 
 // Available reports whether libmpv can be loaded on this platform.
 func Available() bool { return false }
@@ -43,3 +47,4 @@ func (*Backend) Snapshot() player.BackendSnapshot                { return player
 func (*Backend) OnUpdate(func(player.BackendSnapshot)) io.Closer { return nil }
 func (*Backend) Bitmap() *ui.Bitmap                              { return nil }
 func (*Backend) Frame() *ui.Bitmap                               { return nil }
+func (*Backend) CaptureScreenshot(context.Context, string) error { return errors.ErrUnsupported }

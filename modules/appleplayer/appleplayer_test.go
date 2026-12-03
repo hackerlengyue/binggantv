@@ -895,3 +895,23 @@ func assertNoOpenHLSFiles(t *testing.T) {
 	}
 	t.Logf("open files of this test binary: %d (no HLS segments)", files)
 }
+
+func TestCaptureScreenshotIdleAndClosed(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("appleplayer native bridge runs on darwin only")
+	}
+	p, err := NewPlayer()
+	if err != nil {
+		t.Fatalf("NewPlayer: %v", err)
+	}
+	outPath := filepath.Join(t.TempDir(), "idle.png")
+	if err := p.CaptureScreenshot(context.Background(), outPath); err == nil {
+		t.Fatal("expected idle CaptureScreenshot to return an error")
+	}
+	if err := p.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := p.CaptureScreenshot(context.Background(), outPath); err == nil {
+		t.Fatal("expected closed CaptureScreenshot to return an error")
+	}
+}

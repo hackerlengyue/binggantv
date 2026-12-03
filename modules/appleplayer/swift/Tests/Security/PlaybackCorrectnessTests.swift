@@ -850,6 +850,21 @@ struct PlaybackCorrectnessTests {
         #expect(item.seekable)
     }
 
+    @Test func screenshotAcquiresCurrentFrameFromDetachedCaller() async throws {
+        let player = KSMEPlayer(url: fixture("silent.mp4"), options: KSOptions())
+        defer { player.shutdown() }
+        player.prepareToPlay()
+        try await eventually("decoded screenshot frame") {
+            player.isReadyToPlay && player.videoOutput?.pixelBuffer != nil
+        }
+        let backend: any MediaPlayerProtocol = player
+        let image = await Task.detached {
+            await backend.thumbnailImageAtCurrentTime()
+        }.value
+        let frame = try #require(image)
+        #expect(frame.width > 0 && frame.height > 0)
+    }
+
     @Test func pausedSeekPresentsFreshFrameWithoutResumingPlayback() async throws {
         let options = KSOptions()
         options.hardwareDecode = false

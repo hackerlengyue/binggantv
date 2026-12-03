@@ -10313,3 +10313,16 @@ func TestChannelOrgTranslationsAllLocales(t *testing.T) {
 		}
 	}
 }
+
+func TestScreenshotArabicTechnicalLabelsAreIsolated(t *testing.T) {
+	for _, tc := range []struct{ key, token string }{
+		{"画面截图 (S)", "(S)"},
+		{"未找到 FFmpeg，无法回退截图", "FFmpeg"},
+		{"截图文件不是有效的 PNG 图片", "PNG"},
+	} {
+		got, ok := dictLookup(LangAr, tc.key)
+		if !ok || !strings.Contains(got, "\u2066"+tc.token+"\u2069") {
+			t.Errorf("Arabic text for %q does not isolate %q: %q", tc.key, tc.token, got)
+		}
+	}
+}

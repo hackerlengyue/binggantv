@@ -6,8 +6,10 @@ import (
 	"errors"
 	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/windows/registry"
 )
@@ -15,6 +17,13 @@ import (
 func init() {
 	windowsSyncFileAssociations = syncWindowsFileAssociationCommands
 	windowsRecordURLSchemeOwner = recordWindowsURLSchemeOwner
+	configureScreenshotRevealProcess = func(cmd *exec.Cmd) {
+		if len(cmd.Args) == 2 && strings.HasPrefix(cmd.Args[1], "/select,") {
+			cmd.SysProcAttr = &syscall.SysProcAttr{
+				CmdLine: syscall.EscapeArg(cmd.Path) + " " + screenshotExplorerSelectionArg(cmd.Args[1]),
+			}
+		}
+	}
 }
 
 func currentWindowsExecutable() string {

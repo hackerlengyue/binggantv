@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"io"
 	"math"
@@ -40,7 +41,10 @@ type mpvDisplaySizeBackend interface {
 	SetDisplaySize(width, height int)
 }
 
-var _ nativePlayerSurface = (*mpvNativeSurface)(nil)
+var (
+	_ nativePlayerSurface      = (*mpvNativeSurface)(nil)
+	_ player.ScreenshotCapable = (*mpvNativeSurface)(nil)
+)
 
 // createPlatformNativePlayerSurface builds the libmpv surface, or returns the
 // constructor's error (for example when libmpv is not installed) so callers
@@ -302,6 +306,19 @@ func (s *mpvNativeSurface) OnUpdate(fn func(player.BackendSnapshot)) io.Closer {
 		return nil
 	}
 	return s.backend.OnUpdate(fn)
+}
+
+// CaptureScreenshot implements player.ScreenshotCapable by delegating to the
+// underlying libmpv backend when it supports native screenshot-to-file.
+func (s *mpvNativeSurface) CaptureScreenshot(ctx context.Context, outputPath string) error {
+	if s == nil || s.backend == nil {
+		return errors.ErrUnsupported
+	}
+	capBackend, ok := s.backend.(player.ScreenshotCapable)
+	if !ok {
+		return errors.ErrUnsupported
+	}
+	return capBackend.CaptureScreenshot(ctx, outputPath)
 }
 
 // Close implements io.Closer.
