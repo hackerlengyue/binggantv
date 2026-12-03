@@ -359,12 +359,13 @@ func TestBackupExportAndReplaceRoundTrip(t *testing.T) {
 		t.Fatalf("ImportBackup(replace): %v", err)
 	}
 	wantSummary := BackupRestoreSummary{
-		Configs:          2,
-		Favorites:        2,
-		UserProxies:      2,
-		Settings:         3,
-		RecentlyPlayed:   1,
-		PlaybackProgress: 1,
+		Configs:            2,
+		Favorites:          2,
+		UserProxies:        2,
+		Settings:           3,
+		FusionCalibrations: 1,
+		RecentlyPlayed:     1,
+		PlaybackProgress:   1,
 	}
 	if summary != wantSummary {
 		t.Fatalf("summary mismatch: got %+v, want %+v", summary, wantSummary)
@@ -650,10 +651,11 @@ func TestBackupMergePreservesExistingAndDeduplicates(t *testing.T) {
 		t.Fatalf("ImportBackup(merge): %v", err)
 	}
 	wantSummary := BackupRestoreSummary{
-		Configs:     2,
-		Favorites:   2, // 3 input favorites collapsed to 2 unique canonical keys
-		UserProxies: 2,
-		Settings:    2,
+		Configs:            2,
+		Favorites:          2, // 3 input favorites collapsed to 2 unique canonical keys
+		UserProxies:        2,
+		Settings:           2,
+		FusionCalibrations: 2,
 	}
 	if summary != wantSummary {
 		t.Fatalf("merge summary mismatch: got %+v, want %+v", summary, wantSummary)

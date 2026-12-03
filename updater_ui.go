@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -17,38 +19,105 @@ import (
 	"binggantv/internal/updater"
 )
 
-// updateCheckCooldown is the anti-spam window for manual checks. The button
-// stays clickable but a second click inside the window is ignored.
-const updateCheckCooldown = 10 * time.Second
+const (
+	// updateCheckCooldown is the anti-spam window after a completed manual check.
+	updateCheckCooldown = 10 * time.Second
+	// autoUpdateCheckInterval limits automatic startup checks to once per 24h.
+	autoUpdateCheckInterval = 24 * time.Hour
+	// lastUpdateCheckSettingKey is a device-local kv_settings key (not backed up).
+	lastUpdateCheckSettingKey = "last_update_check_v1"
+)
 
-// cancelUpdateCheck retires the in-flight check (if any). The generation bump
-// makes a late worker result a no-op even when its HTTP request cannot be
-// canceled quickly.
+// startupUpdateCheckDelay is the wait after WhenReady before running the
+// optional startup update check. Tests may override it.
+var startupUpdateCheckDelay = 8 * time.Second
+
+// cancelUpdateCheck retires the in-flight check (if any) and resets the manual
+// cooldown so reopening Settings allows an immediate retry.
 func (a *app) cancelUpdateCheck() {
 	a.updateCheckGen++
 	if a.updateCheckCancel != nil {
 		a.updateCheckCancel()
 		a.updateCheckCancel = nil
 	}
+	if a.isShuttingDown() && a.startupUpdateTimer != nil {
+		// A pending startup check must not fire after teardown. Closing the
+		// Settings window also retires an in-flight check, but it must not cancel
+		// the launch check that has not run yet.
+		a.startupUpdateTimer.Stop()
+		a.startupUpdateTimer = nil
+	}
 	a.updateCheckBusy = false
+	a.updateCheckLastAt = time.Time{}
 }
 
-// startUpdateCheck runs one read-only GitHub Releases check. All values read
-// from Settings are captured on the UI thread; the worker only touches the
+// scheduleStartupUpdateCheck schedules a single delayed startup check (8s after
+// WhenReady) when the user enabled "启动时自动检查更新".
+func (a *app) scheduleStartupUpdateCheck() {
+	if a == nil || !a.settings.checkUpdatesOnLaunch || a.startupUpdateCheckScheduled || !a.hasDispatcher() || a.isShuttingDown() {
+		return
+	}
+	a.startupUpdateCheckScheduled = true
+	a.startupUpdateTimer = time.AfterFunc(startupUpdateCheckDelay, func() {
+		a.dispatch(func() {
+			a.startupUpdateTimer = nil
+			a.maybeStartStartupUpdateCheck(time.Now())
+		})
+	})
+}
+
+// maybeStartStartupUpdateCheck starts an automatic update check if enabled and
+// at least 24 hours have elapsed since last_update_check_v1.
+func (a *app) maybeStartStartupUpdateCheck(now time.Time) bool {
+	if a == nil || a.isShuttingDown() || !a.settings.checkUpdatesOnLaunch || a.updateCheckBusy {
+		return false
+	}
+	if a.store != nil {
+		if raw, ok, err := a.store.GetSetting(lastUpdateCheckSettingKey); err == nil && ok {
+			if ts, ok := parseLastUpdateCheckTime(raw); ok {
+				if elapsed := now.Sub(ts); elapsed >= 0 && elapsed < autoUpdateCheckInterval {
+					return false
+				}
+			}
+		}
+	}
+	return a.startUpdateCheckInternal(true)
+}
+
+func parseLastUpdateCheckTime(raw string) (time.Time, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return time.Time{}, false
+	}
+	if unixSec, err := strconv.ParseInt(raw, 10, 64); err == nil && unixSec > 0 {
+		return time.Unix(unixSec, 0).UTC(), true
+	}
+	if t, err := time.Parse(time.RFC3339, raw); err == nil {
+		return t, true
+	}
+	return time.Time{}, false
+}
+
+// startUpdateCheck runs one manual read-only GitHub Releases check. All values
+// read from Settings are captured on the UI thread; the worker only touches the
 // checker and its own context.
 func (a *app) startUpdateCheck() {
+	_ = a.startUpdateCheckInternal(false)
+}
+
+func (a *app) startUpdateCheckInternal(isAuto bool) bool {
 	if a == nil || a.isShuttingDown() || a.updateCheckBusy {
-		return
+		return false
 	}
 	now := time.Now()
-	if !a.updateCheckLastAt.IsZero() && now.Sub(a.updateCheckLastAt) < updateCheckCooldown {
-		return
+	if !isAuto && !a.updateCheckLastAt.IsZero() && now.Sub(a.updateCheckLastAt) < updateCheckCooldown {
+		return false
 	}
-	a.updateCheckLastAt = now
 
 	current := settingsAppVersion()
 	proxyCfg := a.currentProxyConfig()
 	endpoint := strings.TrimSpace(a.updateCheckEndpoint)
+	st := a.store
 
 	a.updateCheckGen++
 	gen := a.updateCheckGen
@@ -63,11 +132,19 @@ func (a *app) startUpdateCheck() {
 		client, err := source.NewHTTPClient(10*time.Second, proxyCfg)
 		var result *updater.Result
 		if err == nil {
+			defer client.CloseIdleConnections()
 			checker := updater.New(client, current)
 			if endpoint != "" {
-				checker.Endpoint = endpoint
+				err = checker.SetLoopbackTestEndpoint(endpoint)
 			}
-			result, err = checker.Check(ctx)
+			if err == nil {
+				result, err = checker.Check(ctx)
+			}
+		}
+		if err == nil && st != nil && a.beginStoreWrite() {
+			// Persist device-local timestamp outside the UI thread; ignored on error.
+			_ = st.SetSetting(lastUpdateCheckSettingKey, strconv.FormatInt(time.Now().UTC().Unix(), 10))
+			a.endStoreWrite()
 		}
 		a.dispatchTo(winScopeSettings, func() {
 			if gen != a.updateCheckGen {
@@ -76,14 +153,38 @@ func (a *app) startUpdateCheck() {
 			a.updateCheckBusy = false
 			a.updateCheckCancel = nil
 			if err != nil {
-				a.updateCheckErr = err.Error()
-				a.updateCheckResult = nil
+				// Clear cooldown on error so the Retry button works immediately.
+				a.updateCheckLastAt = time.Time{}
+				if !isAuto {
+					a.updateCheckErr = updaterErrorText(a.settings.language, err)
+					a.updateCheckResult = nil
+				}
 				return
+			}
+			if !isAuto {
+				a.updateCheckLastAt = time.Now()
 			}
 			a.updateCheckErr = ""
 			a.updateCheckResult = result
 		})
 	}()
+	return true
+}
+
+func updaterErrorText(lang string, err error) string {
+	if err == nil {
+		return ""
+	}
+	switch {
+	case errors.Is(err, updater.ErrNoStableRelease):
+		return i18n.T(lang, "暂无可用的正式版本")
+	case errors.Is(err, updater.ErrResponseTooLarge):
+		return i18n.T(lang, "更新信息体积过大")
+	case errors.Is(err, updater.ErrInvalidRelease):
+		return i18n.T(lang, "更新信息无效")
+	default:
+		return err.Error()
+	}
 }
 
 // renderUpdateCheckStatus paints the inline result card below the 版本更新 row.
@@ -139,7 +240,7 @@ func (a *app) renderUpdateCheckStatus(c *ui.Context) {
 				if updater.IsAllowedReleaseURL(res.Release.HTMLURL) {
 					c.Services().OpenURL(res.Release.HTMLURL)
 				} else {
-					a.setNoticeFor(winScopeSettings, tr("检查更新失败：")+updater.ErrInvalidRelease.Error(), true)
+					a.setNoticeFor(winScopeSettings, tr("检查更新失败：")+updaterErrorText(a.settings.language, updater.ErrInvalidRelease), true)
 				}
 			}
 		})
@@ -147,5 +248,9 @@ func (a *app) renderUpdateCheckStatus(c *ui.Context) {
 }
 
 func displayVersion(raw string) string {
-	return strings.TrimPrefix(strings.TrimSpace(raw), "v")
+	s := strings.TrimSpace(raw)
+	if strings.HasPrefix(s, "v") || strings.HasPrefix(s, "V") {
+		return s[1:]
+	}
+	return s
 }

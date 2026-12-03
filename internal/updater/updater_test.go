@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -47,7 +48,7 @@ func TestCheckReportsNewerRelease(t *testing.T) {
 	srv := newReleaseServer(t, http.StatusOK, releaseJSON("v0.2.0", htmlURL, "## Changes\n- Faster startup\n"))
 
 	checker := New(srv.Client(), "0.1.4")
-	checker.Endpoint = srv.URL
+	checker.testEndpointURL = srv.URL
 	res, err := checker.Check(context.Background())
 	if err != nil {
 		t.Fatalf("Check: %v", err)
@@ -69,7 +70,7 @@ func TestCheckSameOrOlderReleaseHasNoUpdate(t *testing.T) {
 			srv := newReleaseServer(t, http.StatusOK,
 				releaseJSON(tag, "https://github.com/hackerlengyue/binggantv/releases/tag/"+tag, ""))
 			checker := New(srv.Client(), "v0.1.4")
-			checker.Endpoint = srv.URL
+			checker.testEndpointURL = srv.URL
 			res, err := checker.Check(context.Background())
 			if err != nil {
 				t.Fatalf("Check: %v", err)
@@ -99,7 +100,7 @@ func TestCheckIgnoresDraftAndPrerelease(t *testing.T) {
 			}`, tc.draft, tc.prerelease)
 			srv := newReleaseServer(t, http.StatusOK, payload)
 			checker := New(srv.Client(), "0.1.4")
-			checker.Endpoint = srv.URL
+			checker.testEndpointURL = srv.URL
 			if _, err := checker.Check(context.Background()); !errors.Is(err, ErrNoStableRelease) {
 				t.Fatalf("Check error = %v, want ErrNoStableRelease", err)
 			}
@@ -114,7 +115,7 @@ func TestCheckIgnoresDraftAndPrerelease(t *testing.T) {
 		}`
 		srv := newReleaseServer(t, http.StatusOK, payload)
 		checker := New(srv.Client(), "0.1.4")
-		checker.Endpoint = srv.URL
+		checker.testEndpointURL = srv.URL
 		checker.AllowPrerelease = true
 		res, err := checker.Check(context.Background())
 		if err != nil || !res.HasUpdate {
@@ -133,12 +134,15 @@ func TestCheckRejectsUntrustedReleaseURL(t *testing.T) {
 		"https://github.com/hackerlengyue/binggantv/releases/download/v0.2.0/app.zip",
 		"https://github.com/hackerlengyue/binggantv/releases/tag/v0.2.0?redirect=https://evil.example",
 		"https://github.com@evil.example/hackerlengyue/binggantv/releases/tag/v0.2.0",
+		"https://github.com/hackerlengyue/binggantv/releases/tag/v0.2.0/../../../../attacker/malware/releases/latest",
+		"https://github.com/hackerlengyue/binggantv/releases/tag/%2e%2e",
+		"https://github.com/hackerlengyue/binggantv/releases/tag/v0.2.0%2f..%2f..%2fattacker",
 	} {
 		t.Run(raw, func(t *testing.T) {
 			payload := fmt.Sprintf(`{"tag_name":"v0.2.0","html_url":%q}`, raw)
 			srv := newReleaseServer(t, http.StatusOK, payload)
 			checker := New(srv.Client(), "0.1.4")
-			checker.Endpoint = srv.URL
+			checker.testEndpointURL = srv.URL
 			if _, err := checker.Check(context.Background()); !errors.Is(err, ErrInvalidRelease) {
 				t.Fatalf("Check error = %v, want ErrInvalidRelease", err)
 			}
@@ -149,7 +153,7 @@ func TestCheckRejectsUntrustedReleaseURL(t *testing.T) {
 func TestCheckRejectsOversizedResponse(t *testing.T) {
 	srv := newReleaseServer(t, http.StatusOK, strings.Repeat(" ", maxResponseBytes+1))
 	checker := New(srv.Client(), "0.1.4")
-	checker.Endpoint = srv.URL
+	checker.testEndpointURL = srv.URL
 	if _, err := checker.Check(context.Background()); !errors.Is(err, ErrResponseTooLarge) {
 		t.Fatalf("Check error = %v, want ErrResponseTooLarge", err)
 	}
@@ -162,16 +166,53 @@ func TestCheckRejectsRedirectToUntrustedHost(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 	checker := New(srv.Client(), "0.1.4")
-	checker.Endpoint = srv.URL
+	checker.testEndpointURL = srv.URL
 	if _, err := checker.Check(context.Background()); err == nil {
 		t.Fatal("Check followed a redirect to an untrusted host")
+	}
+}
+
+func TestCheckAndRedirectEnforceLoopbackAndHTTPS(t *testing.T) {
+	checker := New(nil, "0.1.4")
+	for _, bad := range []string{
+		"http://api.github.com/repos/hackerlengyue/binggantv/releases/latest",
+		"https://evil.example/releases/latest",
+		"http://evil.example/releases/latest",
+		"ftp://127.0.0.1/releases",
+	} {
+		if err := checker.SetLoopbackTestEndpoint(bad); err == nil {
+			t.Errorf("SetLoopbackTestEndpoint(%q) = nil, want error", bad)
+		}
+		checker.testEndpointURL = bad
+		if _, err := checker.Check(context.Background()); err == nil {
+			t.Errorf("Check with endpoint %q succeeded, want error", bad)
+		}
+	}
+	if err := checker.SetLoopbackTestEndpoint("http://127.0.0.1:8080/releases"); err != nil {
+		t.Fatalf("SetLoopbackTestEndpoint(loopback) = %v", err)
+	}
+
+	// Non-loopback endpoints must never allow HTTP redirects even to their own hostname.
+	nonLoopbackEndpoint, _ := url.Parse("https://custom.example/releases/latest")
+	httpTarget, _ := url.Parse("http://custom.example/releases/latest")
+	if err := validateRedirectTarget(httpTarget, nonLoopbackEndpoint); err == nil {
+		t.Fatal("validateRedirectTarget allowed non-loopback HTTP redirect")
+	}
+	githubHTTP, _ := url.Parse("http://github.com/hackerlengyue/binggantv/releases/latest")
+	defaultEP, _ := url.Parse(DefaultEndpoint)
+	if err := validateRedirectTarget(githubHTTP, defaultEP); err == nil {
+		t.Fatal("validateRedirectTarget allowed http redirect to github.com")
+	}
+	githubHTTPS, _ := url.Parse("https://github.com/hackerlengyue/binggantv/releases/latest")
+	if err := validateRedirectTarget(githubHTTPS, defaultEP); err != nil {
+		t.Fatalf("validateRedirectTarget rejected https github.com redirect: %v", err)
 	}
 }
 
 func TestCheckRejectsHTTPError(t *testing.T) {
 	srv := newReleaseServer(t, http.StatusForbidden, `{"message":"rate limited"}`)
 	checker := New(srv.Client(), "0.1.4")
-	checker.Endpoint = srv.URL
+	checker.testEndpointURL = srv.URL
 	if _, err := checker.Check(context.Background()); err == nil || !strings.Contains(err.Error(), "HTTP 403") {
 		t.Fatalf("Check error = %v, want an HTTP 403 error", err)
 	}
@@ -179,7 +220,7 @@ func TestCheckRejectsHTTPError(t *testing.T) {
 
 func TestCheckRejectsInvalidCurrentVersion(t *testing.T) {
 	checker := New(nil, "dev")
-	checker.Endpoint = "http://127.0.0.1:1"
+	checker.testEndpointURL = "http://127.0.0.1:1"
 	if _, err := checker.Check(context.Background()); err == nil {
 		t.Fatal("Check accepted a non-semver current version")
 	}
@@ -190,7 +231,7 @@ func TestCheckSanitizesReleaseNotes(t *testing.T) {
 		"line1\r\nline2\x00\x07\tend")
 	srv := newReleaseServer(t, http.StatusOK, payload)
 	checker := New(srv.Client(), "0.1.4")
-	checker.Endpoint = srv.URL
+	checker.testEndpointURL = srv.URL
 	res, err := checker.Check(context.Background())
 	if err != nil {
 		t.Fatalf("Check: %v", err)
@@ -207,7 +248,7 @@ func TestCheckSanitizesReleaseNotes(t *testing.T) {
 		strings.Repeat("a", maxReleaseNotesBytes+100))
 	srv = newReleaseServer(t, http.StatusOK, payload)
 	checker = New(srv.Client(), "0.1.4")
-	checker.Endpoint = srv.URL
+	checker.testEndpointURL = srv.URL
 	res, err = checker.Check(context.Background())
 	if err != nil {
 		t.Fatalf("Check: %v", err)
@@ -224,7 +265,8 @@ func TestCompareSemver(t *testing.T) {
 	}{
 		{"0.1.4", "0.1.4", 0},
 		{"v0.1.4", "0.1.4", 0},
-		{"0.1.4+build.9", "v0.1.4", 0},
+		{"V0.1.4", "0.1.4", 0},
+		{"0.1.4+build.9-rc1", "v0.1.4", 0},
 		{"0.1.3", "0.1.4", -1},
 		{"0.2.0", "0.1.9", 1},
 		{"1.0.0", "0.99.99", 1},
@@ -235,6 +277,10 @@ func TestCompareSemver(t *testing.T) {
 		{"0.1.4-beta.2", "0.1.4-beta.beta", -1},
 		{"0.1.4-alpha", "0.1.4-alpha.1", -1},
 		{"0.1.4-1", "0.1.4-alpha", -1},
+		// >19-digit numeric prerelease identifiers must not overflow int64.
+		{"0.1.4-99999999999999999999999999", "0.1.4-1", 1},
+		{"0.1.4-99999999999999999999999998", "0.1.4-99999999999999999999999999", -1},
+		{"0.1.4-00099999999999999999999999999", "0.1.4-99999999999999999999999999", 0},
 	}
 	for _, tc := range tests {
 		got, err := CompareSemver(tc.a, tc.b)
@@ -246,7 +292,18 @@ func TestCompareSemver(t *testing.T) {
 			t.Errorf("CompareSemver(%q, %q) = %d, want %d", tc.a, tc.b, got, tc.want)
 		}
 	}
-	for _, bad := range []string{"", "v", "1.2", "1.2.3.4", "1.2.x", "1..3", "1.2.3-"} {
+	for _, bad := range []string{
+		"", "v", "1.2", "1.2.3.4", "1.2.x", "1..3", "1.2.3-",
+		// Invalid / unsanitized / oversized build metadata (P1 #3).
+		"1.2.3+",
+		"1.2.3+a..b",
+		"1.2.3+.a",
+		"1.2.3+a.",
+		"1.2.3+bad/char",
+		"v0.2.0+\x00\x1b[31mred",
+		"v0.2.0\n",
+		"v0.2.0+" + strings.Repeat("a", 200),
+	} {
 		if _, err := CompareSemver(bad, "1.2.3"); err == nil {
 			t.Errorf("CompareSemver accepted invalid version %q", bad)
 		}
@@ -257,6 +314,7 @@ func TestIsAllowedReleaseURL(t *testing.T) {
 	valid := []string{
 		"https://github.com/hackerlengyue/binggantv/releases/tag/v0.2.0",
 		"https://github.com/HackerLengYue/BingGanTV/releases/tag/v0.2.0",
+		"https://github.com/hackerlengyue/binggantv/releases/tag/V0.2.0-rc.1",
 	}
 	for _, raw := range valid {
 		if !IsAllowedReleaseURL(raw) {
@@ -264,10 +322,28 @@ func TestIsAllowedReleaseURL(t *testing.T) {
 		}
 	}
 	invalid := []string{
-		"", "github.com/hackerlengyue/binggantv/releases/tag/v0.2.0",
+		"",
+		"github.com/hackerlengyue/binggantv/releases/tag/v0.2.0",
 		"https://github.com/hackerlengyue/binggantv/releases",
 		"https://github.com/hackerlengyue/binggantv/releases/tag/",
+		"https://github.com/hackerlengyue/binggantv/releases/tag/v0.2.0/",
+		"https://github.com/hackerlengyue/binggantv/releases//tag/v0.2.0",
+		"https://github.com/hackerlengyue/binggantv/releases/tag/v0.2.0/extra",
+		"https://github.com/hackerlengyue/binggantv/releases/tag/v0.2.0/../../../../attacker/malware/releases/latest",
+		"https://github.com/hackerlengyue/binggantv/releases/tag/.",
+		"https://github.com/hackerlengyue/binggantv/releases/tag/..",
+		"https://github.com/hackerlengyue/binggantv/releases/tag/%2e",
+		"https://github.com/hackerlengyue/binggantv/releases/tag/%2e%2e",
+		"https://github.com/hackerlengyue/binggantv/releases/tag/v0.2.0%2f..%2fother",
+		"https://github.com/hackerlengyue/binggantv/releases/tag/v0.2.0%5cother",
+		"https://github.com/hackerlengyue/binggantv/releases/tag/v0.2.0%00",
+		"https://github.com/hackerlengyue/binggantv/releases/tag/v0.2.0?",
+		"https://github.com/hackerlengyue/binggantv/releases/tag/v0.2.0#",
+		"https://github.com/hackerlengyue/binggantv/releases/tag/v0.2.0\\evil",
+		" https://github.com/hackerlengyue/binggantv/releases/tag/v0.2.0",
+		"https://github.com/hackerlengyue/binggantv/releases/tag/v0.2.0 ",
 		"https://github.com/hackerlengyue/binggantv/releases/tag/v0.2.0\n",
+		"https:github.com/hackerlengyue/binggantv/releases/tag/v0.2.0",
 		"https://github.com.evil.example/hackerlengyue/binggantv/releases/tag/v0.2.0",
 	}
 	for _, raw := range invalid {

@@ -69,43 +69,132 @@ func TestShareDeepLinkConfigModalDefaultsToNoSecrets(t *testing.T) {
 	}
 }
 
-func TestShareDeepLinkChannelRejectsLocalAndFusion(t *testing.T) {
+func lastNoticeTitle(a *app) string {
+	if len(a.pendingToasts) == 0 {
+		return ""
+	}
+	return a.pendingToasts[len(a.pendingToasts)-1].Title
+}
+
+func TestShareDeepLinkChannelRejectsLocalAndFusionAndClearsState(t *testing.T) {
 	a := newTestAppWithStore(t)
 
 	a.openShareChannelDeepLink(model.Channel{
 		model.KeyName: "本地文件",
 		model.KeyURL:  "file:///tmp/movie.mp4",
 	})
-	if a.shareLinkOpen || !strings.Contains(a.shareLinkErr, "本地文件") {
-		t.Fatalf("local channel was not rejected: open=%v err=%q", a.shareLinkOpen, a.shareLinkErr)
+	if a.shareLinkOpen || a.shareLinkChannel != nil || a.shareLinkCfg != nil || a.shareLinkErr != "" {
+		t.Fatalf("failed share open leaked modal state: open=%v ch=%v err=%q", a.shareLinkOpen, a.shareLinkChannel, a.shareLinkErr)
+	}
+	if msg := lastNoticeTitle(a); !strings.Contains(msg, "本地文件") {
+		t.Fatalf("notice did not explain local-file rejection: %q", msg)
 	}
 
+	// Non-Chinese locale must localize the error message without leaking Simplified Chinese.
+	a.settings.language = "en"
 	a.openShareChannelDeepLink(model.Channel{
 		model.KeyName:     "融合频道",
 		model.KeyURL:      "https://example.test/live.m3u8",
 		model.KeyIsFusion: "1",
 	})
-	if a.shareLinkOpen || a.shareLinkErr == "" {
-		t.Fatalf("fusion channel was not rejected: open=%v err=%q", a.shareLinkOpen, a.shareLinkErr)
+	if a.shareLinkOpen || a.shareLinkChannel != nil {
+		t.Fatalf("fusion channel left modal state behind: open=%v ch=%v", a.shareLinkOpen, a.shareLinkChannel)
 	}
+	if msg := lastNoticeTitle(a); !strings.Contains(msg, "Failed to create share link:") || !strings.Contains(msg, "This channel does not support share links") {
+		t.Fatalf("English error notice was not localized: %q", msg)
+	}
+	a.settings.language = "zh-Hans"
 
 	a.openShareChannelDeepLink(model.Channel{
 		model.KeyName:       "新闻台",
 		model.KeyURL:        "https://example.test/live.m3u8",
-		model.KeyHTTPHeader: "X-Token: abc\nX-Normal: ok",
+		model.KeyHTTPHeader: "X-Auth-Key: abc\nX-Normal: ok",
 	})
 	if !a.shareLinkOpen || !a.shareLinkSecretCapable {
-		t.Fatalf("valid channel was rejected: open=%v err=%q", a.shareLinkOpen, a.shareLinkErr)
+		t.Fatalf("valid channel was rejected: open=%v secretCapable=%v", a.shareLinkOpen, a.shareLinkSecretCapable)
 	}
 	dl, err := model.ParseDeepLink(a.shareLinkURL)
 	if err != nil || dl.Action != "play" {
 		t.Fatalf("channel link = %q, err=%v", a.shareLinkURL, err)
 	}
-	if strings.Contains(dl.Headers, "Token") {
+	if strings.Contains(dl.Headers, "X-Auth-Key") {
 		t.Fatalf("credential header leaked by default: %q", dl.Headers)
 	}
 	if !strings.Contains(dl.Headers, "X-Normal: ok") {
 		t.Fatalf("ordinary header missing: %q", dl.Headers)
+	}
+}
+
+func TestShareDeepLinkLifecycleAndDeepCopy(t *testing.T) {
+	a := newTestAppWithStore(t)
+	orig := &model.Config{
+		ID:        "cfg-life",
+		Title:     "Life",
+		Type:      model.ConfigTypeRemote,
+		RemoteURL: "https://example.test/list.m3u",
+		URLTvgs:   []string{"https://u:p@epg.example.test/a.xml"},
+		Headers:   map[string]string{"X-Auth-Key": "k1", "X-Normal": "v1"},
+	}
+	a.openShareConfigDeepLink(orig)
+	if !a.shareLinkOpen || !a.shareLinkSecretCapable {
+		t.Fatalf("expected share sheet open and secret-capable")
+	}
+	// Mutate original maps/slices; snapshot must be isolated.
+	orig.Headers["X-Normal"] = "mutated"
+	orig.URLTvgs[0] = "https://mutated.example.test/b.xml"
+	if a.shareLinkCfg.Headers["X-Normal"] != "v1" || a.shareLinkCfg.URLTvgs[0] != "https://u:p@epg.example.test/a.xml" {
+		t.Fatalf("shareLinkCfg shallow-copied Headers/URLTvgs: %+v", a.shareLinkCfg)
+	}
+
+	// Main window close clears sensitive share state.
+	a.shareIncludeSecrets = true
+	a.regenerateShareLink()
+	wm := &windowManager{app: a}
+	wm.clearMainWindowTransientState(false, false)
+	if a.shareLinkOpen || a.shareIncludeSecrets || a.shareLinkURL != "" || a.shareLinkCfg != nil {
+		t.Fatalf("clearMainWindowTransientState leaked share modal state")
+	}
+
+	// Deleting the targeted config closes the share modal; deleting another leaves it open.
+	a.openShareConfigDeepLink(orig)
+	a.closeModalsForDeletedConfig("other-cfg")
+	if !a.shareLinkOpen {
+		t.Fatal("deleting unrelated config closed share modal")
+	}
+	a.closeModalsForDeletedConfig("cfg-life")
+	if a.shareLinkOpen || a.shareLinkCfg != nil {
+		t.Fatal("deleting targeted config left share modal open")
+	}
+
+	// Backup restore modal reconciliation closes the share modal.
+	a.openShareConfigDeepLink(orig)
+	a.reconcileRestoredModalState(store.BackupRestoreMerge, store.BackupSelection{Favorites: true}, "")
+	if a.shareLinkOpen || a.shareLinkCfg != nil {
+		t.Fatal("reconcileRestoredModalState left share modal open")
+	}
+}
+
+func TestShareDeepLinkSecretCapableEPGAndRemoteOnlyHeaders(t *testing.T) {
+	a := newTestAppWithStore(t)
+	remoteEPGSecret := &model.Config{
+		ID:        "cfg-epg-secret",
+		Title:     "EPG Secret",
+		Type:      model.ConfigTypeRemote,
+		RemoteURL: "https://example.test/list.m3u",
+		URLTvgs:   []string{"https://epguser:epgpass@epg.example.test/guide.xml"},
+	}
+	if !a.configShareSecretCapable(remoteEPGSecret) {
+		t.Fatal("Remote config with EPG URLTvgs userinfo should be secret-capable")
+	}
+	xtreamWithUnusedHeaders := &model.Config{
+		ID:        "cfg-xtream-headers",
+		Title:     "Xtream",
+		Type:      model.ConfigTypeXtream,
+		RemoteURL: "http://panel.example.test:8080",
+		Headers:   map[string]string{"Authorization": "Bearer secret"},
+	}
+	if a.configShareSecretCapable(xtreamWithUnusedHeaders) {
+		t.Fatal("Xtream config must not report secret-capable solely from unemitted Headers")
 	}
 }
 
@@ -171,7 +260,7 @@ func TestSelectiveBackupRootScopeExportAndRestore(t *testing.T) {
 	}
 
 	path := filepath.Join(t.TempDir(), "favorites-only.json")
-	if err := src.exportBackupToPathWithScope(path, store.BackupScope{Favorites: true}); err != nil {
+	if err := src.exportBackupToPathWithSelection(path, store.BackupSelection{Favorites: true}); err != nil {
 		t.Fatalf("export favorites: %v", err)
 	}
 	raw, err := os.ReadFile(path)
@@ -211,8 +300,34 @@ func TestSelectiveBackupRootScopeExportAndRestore(t *testing.T) {
 	if err := dstStore.SetSetting("theme", "light"); err != nil {
 		t.Fatal(err)
 	}
+	dst.reloadFromStore()
+	dst.activeConfigID = "cfg-dst"
+	dst.player.sessionActive = true
+	dst.player.configID = "cfg-dst"
+	dst.player.channel = model.Channel{model.KeyName: "Live", model.KeyURL: "https://dst.example.test/live.m3u8"}
 
-	if err := dst.importBackupFromPathWithScope(path, store.BackupRestoreReplace, store.BackupScope{Favorites: true}); err != nil {
+	// InspectBackupSummary pre-selects only non-empty sections in the scope modal.
+	counts, err := store.InspectBackupSummary(raw)
+	if err != nil {
+		t.Fatalf("InspectBackupSummary: %v", err)
+	}
+	dst.openBackupRestoreScope(path, store.BackupRestoreReplace, counts)
+	if !dst.backupScopeOpen || !dst.backupScopeSel.Favorites || dst.backupScopeSel.Configs || dst.backupScopeSel.Settings {
+		t.Fatalf("openBackupRestoreScope did not pre-filter to non-empty sections: %+v", dst.backupScopeSel)
+	}
+	tt := ui.NewTester(dst.settingsWindowView, 1000, 900)
+	if !tt.HasText("备份范围") || !tt.HasText("命名代理") || !tt.HasText("音画同步校准") || !tt.HasText("1 项") {
+		t.Fatalf("selective restore scope modal missing 8-section labels/counts: %q", tt.Texts())
+	}
+	// Sidebar shortcut must be suppressed while backupScopeOpen is true.
+	prevCollapsed := dst.collapsed
+	tt.Key(ui.Cmd, ui.KeyBackslash)
+	if dst.collapsed != prevCollapsed {
+		t.Fatal("toggleSidebar shortcut fired while backupScopeOpen was open")
+	}
+	dst.closeBackupScopeModal()
+
+	if err := dst.importBackupFromPathWithSelection(path, store.BackupRestoreReplace, store.BackupSelection{Favorites: true}); err != nil {
 		t.Fatalf("import favorites: %v", err)
 	}
 	if cfgs, _ := dstStore.ListConfigs(); len(cfgs) != 1 || cfgs[0].ID != "cfg-dst" {
@@ -224,15 +339,41 @@ func TestSelectiveBackupRootScopeExportAndRestore(t *testing.T) {
 	if settings, _ := dstStore.ListSettings(); settings["theme"] != "light" {
 		t.Fatalf("settings changed by favorites-only restore: %+v", settings)
 	}
+	// Narrow-scope Replace must NOT tear down activeConfigID or active player.
+	if dst.activeConfigID != "cfg-dst" {
+		t.Fatalf("favorites-only Replace cleared activeConfigID: %q", dst.activeConfigID)
+	}
+	if !dst.player.sessionActive || dst.player.configID != "cfg-dst" {
+		t.Fatalf("favorites-only Replace tore down live player session")
+	}
+	if msg := lastNoticeTitle(dst); !strings.Contains(msg, "收藏 1") || strings.Contains(msg, "0 个配置") {
+		t.Fatalf("scoped restore notice = %q, want scoped section summary", msg)
+	}
+}
+
+// waitForUpdateCheck drains queued UI work until the in-flight update check
+// publishes its result. The Settings frame can enqueue unrelated callbacks (for
+// example the async ffmpeg probe), so a single receive is not enough.
+func waitForUpdateCheck(t *testing.T, a *app, jobs <-chan func()) {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for a.updateCheckBusy {
+		select {
+		case fn := <-jobs:
+			fn()
+		case <-deadline:
+			t.Fatal("update check did not finish")
+		}
+	}
 }
 
 func TestUpdaterAboutFetchesAndRendersRelease(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{
-			"tag_name": "v0.2.0",
+			"tag_name": "V0.2.0",
 			"name": "Cookie TV v0.2.0",
-			"html_url": "https://github.com/hackerlengyue/binggantv/releases/tag/v0.2.0",
+			"html_url": "https://github.com/hackerlengyue/binggantv/releases/tag/V0.2.0",
 			"body": "New in this release",
 			"draft": false,
 			"prerelease": false,
@@ -253,28 +394,100 @@ func TestUpdaterAboutFetchesAndRendersRelease(t *testing.T) {
 	if a.updateCheckGen != gen {
 		t.Fatal("overlapping update check was started")
 	}
-	select {
-	case fn := <-jobs:
-		fn()
-	case <-time.After(5 * time.Second):
-		t.Fatal("update check did not publish its result")
-	}
+	waitForUpdateCheck(t, a, jobs)
 	if a.updateCheckBusy || a.updateCheckErr != "" || a.updateCheckResult == nil {
 		t.Fatalf("check state: busy=%v err=%q result=%+v", a.updateCheckBusy, a.updateCheckErr, a.updateCheckResult)
 	}
-	if !a.updateCheckResult.HasUpdate || a.updateCheckResult.Release.Version != "v0.2.0" {
+	if !a.updateCheckResult.HasUpdate || a.updateCheckResult.Release.Version != "V0.2.0" {
 		t.Fatalf("result = %+v", a.updateCheckResult)
 	}
 
+	// Uppercase V-prefix must render as v0.2.0, not vV0.2.0 (P3 #15).
 	tt := ui.NewTester(a.settingsWindowView, 1000, 1100)
 	if !tt.HasText("发现新版本 v0.2.0（当前 v0.1.4）") ||
-		!tt.HasText("前往下载") || !tt.HasText("更新说明") || !tt.HasText("New in this release") {
+		!tt.HasText("前往下载") || !tt.HasText("更新说明") || !tt.HasText("New in this release") ||
+		!tt.HasText("启动时自动检查更新") {
 		t.Fatalf("About update card texts missing: %q", tt.Texts())
 	}
+
+	// Cooldown blocks immediate manual re-check after success, but cancel clears it (P2 #10).
+	genAfterSuccess := a.updateCheckGen
+	a.startUpdateCheck()
+	if a.updateCheckGen != genAfterSuccess {
+		t.Fatal("manual cooldown did not throttle immediate re-check after success")
+	}
+	a.cancelUpdateCheck()
+	a.startUpdateCheck()
+	if a.updateCheckGen == genAfterSuccess {
+		t.Fatal("cancelUpdateCheck did not clear manual cooldown")
+	}
+	waitForUpdateCheck(t, a, jobs)
 
 	a.updateCheckResult = &updater.Result{Current: "0.1.4"}
 	tt.Frame()
 	if !tt.HasText("已是最新版本（v0.1.4）") {
 		t.Fatalf("up-to-date text missing: %q", tt.Texts())
 	}
+}
+
+func TestUpdaterRetryAfterErrorAndStartupThrottle(t *testing.T) {
+	failOnce := true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if failOnce {
+			failOnce = false
+			_, _ = w.Write([]byte(`{"tag_name":"v0.2.0","html_url":"https://github.com/hackerlengyue/binggantv/releases/tag/v0.2.0","draft":true}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"tag_name":"v0.2.0","html_url":"https://github.com/hackerlengyue/binggantv/releases/tag/v0.2.0"}`))
+	}))
+	defer srv.Close()
+
+	a := newTestAppWithStore(t)
+	a.settings.language = "en"
+	a.settings.checkUpdatesOnLaunch = true
+	a.updateCheckEndpoint = srv.URL
+	jobs := make(chan func(), 4)
+	a.setWindowHooks(windowHooks{dispatch: func(fn func()) { jobs <- fn }})
+
+	// First check returns ErrNoStableRelease (localized in English) and clears cooldown.
+	a.startUpdateCheck()
+	waitForUpdateCheck(t, a, jobs)
+	if a.updateCheckErr != "No stable release available" {
+		t.Fatalf("updateCheckErr = %q, want localized English string", a.updateCheckErr)
+	}
+
+	// Immediate retry must succeed (not silently ignored by cooldown).
+	genBeforeRetry := a.updateCheckGen
+	a.startUpdateCheck()
+	if a.updateCheckGen == genBeforeRetry {
+		t.Fatal("retry after error was silently blocked by cooldown")
+	}
+	waitForUpdateCheck(t, a, jobs)
+	if a.updateCheckErr != "" || a.updateCheckResult == nil || !a.updateCheckResult.HasUpdate {
+		t.Fatalf("retry result unexpected: err=%q res=%+v", a.updateCheckErr, a.updateCheckResult)
+	}
+
+	// last_update_check_v1 must have been persisted and NOT exported in user backups.
+	tsRaw, ok, err := a.store.GetSetting(lastUpdateCheckSettingKey)
+	if err != nil || !ok || strings.TrimSpace(tsRaw) == "" {
+		t.Fatalf("last_update_check_v1 was not persisted: %q (ok=%v err=%v)", tsRaw, ok, err)
+	}
+	exported, err := a.store.ExportBackup()
+	if err != nil {
+		t.Fatalf("ExportBackup: %v", err)
+	}
+	if strings.Contains(string(exported), lastUpdateCheckSettingKey) {
+		t.Fatal("device-local last_update_check_v1 leaked into backup export")
+	}
+
+	// Startup check within 24h must be throttled; after 25h it must run.
+	now := time.Now()
+	if a.maybeStartStartupUpdateCheck(now) {
+		t.Fatal("startup check was not throttled within 24h")
+	}
+	if !a.maybeStartStartupUpdateCheck(now.Add(25 * time.Hour)) {
+		t.Fatal("startup check did not run after 24h elapsed")
+	}
+	waitForUpdateCheck(t, a, jobs)
 }

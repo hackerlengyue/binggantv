@@ -2805,6 +2805,7 @@ func (m *windowManager) clearMainWindowTransientState(hasScanWin, hasCfgFormWin 
 		m.clearConfigFormWindowTransientState()
 	}
 	a.closeAddChannelModal()
+	a.closeShareLinkModal()
 	// Configs-page delete confirmation, plus the target captured when it opened.
 	a.deleteConfirmOpen = false
 	a.deleteConfirmTarget = configDeleteTarget{}

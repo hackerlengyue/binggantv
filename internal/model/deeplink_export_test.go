@@ -297,3 +297,57 @@ func TestFormattedLinksAlwaysParse(t *testing.T) {
 		}
 	}
 }
+
+func TestIsSensitiveShareHeaderAndEPGUserinfo(t *testing.T) {
+	sensitive := []string{
+		"Authorization", "Proxy-Authorization", "Cookie", "Set-Cookie",
+		"X-Api-Key", "Api-Key", "Apikey", "X-Access-Key",
+		"X-Auth", "X-Auth-Key", "X-Auth-User", "X-Auth-Signature",
+		"X-Session-Id", "X-Password", "X-Passwd", "X-Credential",
+		"X-Custom-Token", "X-Client-Secret",
+	}
+	for _, h := range sensitive {
+		if !IsSensitiveShareHeader(h) {
+			t.Errorf("IsSensitiveShareHeader(%q) = false, want true", h)
+		}
+	}
+	for _, h := range []string{"", "User-Agent", "Referer", "X-Normal", "Origin", "Accept"} {
+		if IsSensitiveShareHeader(h) {
+			t.Errorf("IsSensitiveShareHeader(%q) = true, want false", h)
+		}
+	}
+
+	headers := map[string]string{"X-Normal": "ok"}
+	for _, h := range sensitive {
+		headers[h] = "super-secret"
+	}
+	cfg := &Config{
+		Title:     "Secrets",
+		Type:      ConfigTypeRemote,
+		RemoteURL: "https://example.test/list.m3u",
+		EPGURL:    "https://epguser:epgpass@epg.example.test/guide.xml",
+		Headers:   headers,
+	}
+	raw, err := FormatConfigDeepLink(cfg, false)
+	if err != nil {
+		t.Fatalf("FormatConfigDeepLink(false): %v", err)
+	}
+	if strings.Contains(raw, "super-secret") || strings.Contains(raw, "epgpass") {
+		t.Fatalf("sensitive headers or EPG userinfo leaked: %q", raw)
+	}
+	dl := mustParseShare(t, raw)
+	if dl.EPGURL != "https://epg.example.test/guide.xml" {
+		t.Fatalf("EPGURL = %q, want userinfo stripped", dl.EPGURL)
+	}
+	if !strings.Contains(dl.Headers, "X-Normal: ok") {
+		t.Fatalf("ordinary header dropped: %q", dl.Headers)
+	}
+
+	rawWithSecrets, err := FormatConfigDeepLink(cfg, true)
+	if err != nil {
+		t.Fatalf("FormatConfigDeepLink(true): %v", err)
+	}
+	if got := shareQueryValue(t, rawWithSecrets, "epg"); !strings.Contains(got, "epguser:epgpass@") {
+		t.Fatalf("EPG userinfo not kept with includeSecrets: %q", got)
+	}
+}

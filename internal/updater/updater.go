@@ -72,9 +72,9 @@ type Checker struct {
 	// Client performs the request. When nil, Check builds a client with the
 	// system proxy policy.
 	Client *http.Client
-	// Endpoint defaults to DefaultEndpoint. Tests may point it at an httptest
-	// server; production code always leaves it empty.
-	Endpoint string
+	// testEndpointURL is a package-private loopback override used by tests.
+	// Production code always leaves it empty so Check uses DefaultEndpoint.
+	testEndpointURL string
 	// CurrentVersion is the running build version, with or without a "v".
 	CurrentVersion string
 	// AllowPrerelease includes prereleases in the comparison when true.
@@ -84,6 +84,26 @@ type Checker struct {
 // New returns a checker for currentVersion using client.
 func New(client *http.Client, currentVersion string) *Checker {
 	return &Checker{Client: client, CurrentVersion: currentVersion}
+}
+
+// SetLoopbackTestEndpoint configures a loopback-only test endpoint override.
+// Non-loopback URLs are rejected so production code can never pivot the check
+// away from DefaultEndpoint.
+func (c *Checker) SetLoopbackTestEndpoint(raw string) error {
+	if c == nil {
+		return errors.New("updater: nil checker")
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		c.testEndpointURL = ""
+		return nil
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || !isLoopbackHost(u.Hostname()) {
+		return errors.New("updater: test endpoint must be a loopback http(s) URL")
+	}
+	c.testEndpointURL = raw
+	return nil
 }
 
 // Check fetches and validates the latest release and compares it with the
@@ -96,7 +116,7 @@ func (c *Checker) Check(ctx context.Context) (*Result, error) {
 	if _, err := parseSemver(current); err != nil {
 		return nil, fmt.Errorf("updater: current version: %w", err)
 	}
-	endpoint := strings.TrimSpace(c.Endpoint)
+	endpoint := strings.TrimSpace(c.testEndpointURL)
 	if endpoint == "" {
 		endpoint = DefaultEndpoint
 	}
@@ -104,10 +124,18 @@ func (c *Checker) Check(ctx context.Context) (*Result, error) {
 	if err != nil || endpointURL.Host == "" {
 		return nil, errors.New("updater: invalid endpoint")
 	}
+	if endpoint != DefaultEndpoint {
+		if !isLoopbackHost(endpointURL.Hostname()) || (endpointURL.Scheme != "http" && endpointURL.Scheme != "https") {
+			return nil, errors.New("updater: invalid endpoint")
+		}
+	} else if endpointURL.Scheme != "https" {
+		return nil, errors.New("updater: endpoint must use https")
+	}
 	client, err := c.httpClient(endpointURL)
 	if err != nil {
 		return nil, err
 	}
+	defer client.CloseIdleConnections()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, fmt.Errorf("updater: build request: %w", err)
@@ -163,8 +191,8 @@ func (c *Checker) httpClient(endpoint *url.URL) (*http.Client, error) {
 	// The guard applies on every redirect hop as well as the first request.
 	// Cloning the client leaves the caller's redirect policy and timeout alone.
 	// A loopback endpoint is the unit-test/httptest case: the guard would block
-	// the very address the test server listens on, and nothing but the pinned
-	// production endpoint or a test can set Endpoint.
+	// the very address the test server listens on, and the package-private
+	// override rejects any non-loopback URL.
 	guarded := client
 	if !isLoopbackHost(endpoint.Hostname()) {
 		guarded = source.WithRestrictedDialGuard(client)
@@ -199,10 +227,12 @@ func validateRedirectTarget(target, endpoint *url.URL) error {
 		}
 		return nil
 	}
-	if !strings.EqualFold(host, endpoint.Hostname()) {
+	if endpoint == nil || !isLoopbackHost(endpoint.Hostname()) || !isLoopbackHost(host) ||
+		!strings.EqualFold(host, endpoint.Hostname()) ||
+		(target.Scheme != "http" && target.Scheme != "https") {
 		return fmt.Errorf("updater: refused redirect to untrusted host %s", host)
 	}
-	// Test servers serve over http; production GitHub hosts are handled above.
+	// Loopback test servers serve over http/https; production GitHub hosts are handled above.
 	return nil
 }
 
@@ -230,7 +260,7 @@ func validateRelease(p releasePayload) (Release, error) {
 	release := Release{
 		Version: version,
 		Name:    sanitizeText(p.Name, maxReleaseNameBytes),
-		HTMLURL: strings.TrimSpace(p.HTMLURL),
+		HTMLURL: p.HTMLURL,
 		Body:    sanitizeNotes(p.Body),
 	}
 	if ts := strings.TrimSpace(p.PublishedAt); ts != "" {
@@ -246,23 +276,35 @@ func validateRelease(p releasePayload) (Release, error) {
 // before opening a browser, so a compromised API response cannot turn the
 // download button into a javascript:, file: or arbitrary-site launcher.
 func IsAllowedReleaseURL(raw string) bool {
-	if raw == "" || containsControl(raw) {
+	if raw == "" || raw != strings.TrimSpace(raw) || containsControl(raw) || strings.ContainsAny(raw, "?#\\ ") {
 		return false
 	}
-	raw = strings.TrimSpace(raw)
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Host, "github.com") ||
-		u.User != nil || u.Port() != "" || u.RawQuery != "" || u.Fragment != "" {
+	if err != nil || u.Scheme != "https" || u.Opaque != "" ||
+		!strings.EqualFold(u.Host, "github.com") ||
+		u.User != nil || u.Port() != "" ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 		return false
 	}
-	segments := strings.Split(strings.Trim(u.EscapedPath(), "/"), "/")
-	if len(segments) < 5 {
+	escaped := u.EscapedPath()
+	if !strings.HasPrefix(escaped, "/") || strings.HasSuffix(escaped, "/") {
 		return false
 	}
-	return strings.EqualFold(segments[0], releaseOwner) &&
-		strings.EqualFold(segments[1], releaseRepo) &&
-		segments[2] == "releases" && segments[3] == "tag" &&
-		segments[4] != "" && segments[4] != "." && segments[4] != ".."
+	segments := strings.Split(escaped[1:], "/")
+	if len(segments) != 5 || escaped != "/"+strings.Join(segments, "/") {
+		return false
+	}
+	if !strings.EqualFold(segments[0], releaseOwner) ||
+		!strings.EqualFold(segments[1], releaseRepo) ||
+		segments[2] != "releases" || segments[3] != "tag" {
+		return false
+	}
+	tag, err := url.PathUnescape(segments[4])
+	if err != nil || tag == "" || tag == "." || tag == ".." ||
+		strings.ContainsAny(tag, "/\\") || containsControl(tag) {
+		return false
+	}
+	return true
 }
 
 func sanitizeNotes(raw string) string {
@@ -342,18 +384,34 @@ type semver struct {
 	pre                 []string
 }
 
+const maxSemverLen = 128
+
 func parseSemver(raw string) (semver, error) {
+	if containsControl(raw) {
+		return semver{}, fmt.Errorf("version %q contains control characters", raw)
+	}
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return semver{}, errors.New("empty version")
 	}
+	if len(s) > maxSemverLen {
+		return semver{}, fmt.Errorf("version exceeds maximum length (%d)", maxSemverLen)
+	}
 	if s[0] == 'v' || s[0] == 'V' {
 		s = s[1:]
 	}
-	if i := strings.IndexByte(s, '+'); i >= 0 {
-		s = s[:i]
+	base, build, hasBuild := strings.Cut(s, "+")
+	if hasBuild {
+		if build == "" {
+			return semver{}, fmt.Errorf("version %q has empty build metadata", raw)
+		}
+		for _, id := range strings.Split(build, ".") {
+			if id == "" || !isSemverIdent(id) {
+				return semver{}, fmt.Errorf("version %q has an invalid build metadata identifier", raw)
+			}
+		}
 	}
-	core, pre, hasPre := strings.Cut(s, "-")
+	core, pre, hasPre := strings.Cut(base, "-")
 	parts := strings.Split(core, ".")
 	if len(parts) != 3 {
 		return semver{}, fmt.Errorf("version %q must be Major.Minor.Patch", raw)
@@ -380,18 +438,22 @@ func parseSemver(raw string) (semver, error) {
 		}
 		out.pre = strings.Split(pre, ".")
 		for _, id := range out.pre {
-			if id == "" {
-				return semver{}, fmt.Errorf("version %q has an empty prerelease identifier", raw)
-			}
-			for j := 0; j < len(id); j++ {
-				c := id[j]
-				if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '-') {
-					return semver{}, fmt.Errorf("version %q has an invalid prerelease identifier", raw)
-				}
+			if id == "" || !isSemverIdent(id) {
+				return semver{}, fmt.Errorf("version %q has an invalid prerelease identifier", raw)
 			}
 		}
 	}
 	return out, nil
+}
+
+func isSemverIdent(id string) bool {
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c == '-') {
+			return false
+		}
+	}
+	return true
 }
 
 func (v semver) compare(other semver) int {
@@ -421,11 +483,11 @@ func (v semver) compare(other semver) int {
 }
 
 func comparePrereleaseID(a, b string) int {
-	aNum, aIsNum := numericID(a)
-	bNum, bIsNum := numericID(b)
+	aIsNum := isAllDigits(a)
+	bIsNum := isAllDigits(b)
 	switch {
 	case aIsNum && bIsNum:
-		return cmpInt(aNum, bNum)
+		return compareUnsignedDecimal(a, b)
 	case aIsNum:
 		return -1
 	case bIsNum:
@@ -439,17 +501,32 @@ func comparePrereleaseID(a, b string) int {
 	}
 }
 
-func numericID(s string) (int, bool) {
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
 	for i := 0; i < len(s); i++ {
 		if s[i] < '0' || s[i] > '9' {
-			return 0, false
+			return false
 		}
 	}
-	n := 0
-	for i := 0; i < len(s); i++ {
-		n = n*10 + int(s[i]-'0')
+	return true
+}
+
+func compareUnsignedDecimal(a, b string) int {
+	a = strings.TrimLeft(a, "0")
+	b = strings.TrimLeft(b, "0")
+	if len(a) != len(b) {
+		return cmpInt(len(a), len(b))
 	}
-	return n, true
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	default:
+		return 0
+	}
 }
 
 func cmpInt(a, b int) int {

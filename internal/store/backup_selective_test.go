@@ -3,6 +3,7 @@ package store
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,24 +12,66 @@ import (
 
 func seedSelectiveBackupStore(t *testing.T, st *Store, tag string) {
 	t.Helper()
+	proxyID := "proxy-" + tag
+	if _, err := st.SaveUserProxy(model.UserProxy{
+		ID:       proxyID,
+		Name:     "Proxy " + tag,
+		Type:     "HTTP",
+		Host:     tag + ".proxy.example.test",
+		Port:     "8080",
+		Username: "user-" + tag,
+		Password: "secret-pass-" + tag,
+	}); err != nil {
+		t.Fatalf("SaveUserProxy: %v", err)
+	}
+	ch := model.Channel{
+		model.KeyName:          "Channel " + tag,
+		model.KeyURL:           "https://" + tag + ".example.test/live.m3u8",
+		model.KeySourceProxyID: proxyID,
+	}
 	cfg := &model.Config{
 		ID:        "cfg-" + tag,
 		Title:     "Config " + tag,
 		Type:      model.ConfigTypeRemote,
 		RemoteURL: "https://" + tag + ".example.test/list.m3u",
-		Channels: []model.Channel{{
-			model.KeyName: "Channel " + tag,
-			model.KeyURL:  "https://" + tag + ".example.test/live.m3u8",
-		}},
+		ProxyID:   proxyID,
+		Channels:  []model.Channel{ch.Clone()},
 	}
 	if err := st.SaveConfig(cfg); err != nil {
 		t.Fatalf("SaveConfig: %v", err)
 	}
-	if _, err := st.ToggleFavorite(model.Channel{
-		model.KeyName: "Favorite " + tag,
-		model.KeyURL:  "https://" + tag + ".example.test/fav.m3u8",
-	}); err != nil {
+	favCh := model.Channel{
+		model.KeyName:          "Favorite " + tag,
+		model.KeyURL:           "https://" + tag + ".example.test/fav.m3u8",
+		model.KeySourceProxyID: proxyID,
+	}
+	if _, err := st.ToggleFavorite(favCh); err != nil {
 		t.Fatalf("ToggleFavorite: %v", err)
+	}
+	if err := st.SaveFusionCalibration(model.FusionCalibration{
+		ChannelKey:   "cal-" + tag,
+		VideoDelayMs: 50,
+		AudioDelayMs: -25,
+		UpdatedAt:    time.Unix(1700001000, 0),
+	}); err != nil {
+		t.Fatalf("SaveFusionCalibration: %v", err)
+	}
+	recCh := model.Channel{
+		model.KeyName:          "Recent " + tag,
+		model.KeyURL:           "https://" + tag + ".example.test/recent.m3u8",
+		model.KeySourceProxyID: proxyID,
+	}
+	if err := st.RecordRecentlyPlayed(cfg.ID, recCh, 20); err != nil {
+		t.Fatalf("RecordRecentlyPlayed: %v", err)
+	}
+	if err := st.SavePlaybackProgress(model.PlaybackProgress{
+		ID:          "prog-" + tag,
+		Kind:        "network",
+		PositionSec: 120,
+		DurationSec: 600,
+		UpdatedAt:   time.Unix(1700002000, 0),
+	}); err != nil {
+		t.Fatalf("SavePlaybackProgress: %v", err)
 	}
 	if _, err := st.UpsertBrowserBookmark(model.BrowserBookmark{
 		RecordID:   "bm-" + tag,
@@ -43,7 +86,11 @@ func seedSelectiveBackupStore(t *testing.T, st *Store, tag string) {
 		themeValue = "dark"
 	}
 	if err := st.SetSetting("theme", themeValue); err != nil {
-		t.Fatalf("SetSetting: %v", err)
+		t.Fatalf("SetSetting(theme): %v", err)
+	}
+	uiState := `{"selectProxyID":"` + proxyID + `","useCustomProxy":true,"customProxyAddr":"http://user-` + tag + `:secret-pass-` + tag + `@` + tag + `.proxy.example.test:8080"}`
+	if err := st.SetSetting(uiStateSettingKey, uiState); err != nil {
+		t.Fatalf("SetSetting(ui_state_v1): %v", err)
 	}
 }
 
@@ -56,7 +103,7 @@ func decodeBackupPayload(t *testing.T, raw []byte) BackupPayload {
 	return payload
 }
 
-func TestSelectiveBackupExportHonorsScope(t *testing.T) {
+func TestSelectiveBackupExportHonorsAllEightSections(t *testing.T) {
 	st, err := Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -68,41 +115,68 @@ func TestSelectiveBackupExportHonorsScope(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExportBackup: %v", err)
 	}
-	full := decodeBackupPayload(t, all)
-	if len(full.Configs) != 1 || len(full.Favorites) != 1 || len(full.BrowserBookmarks) != 1 || full.Settings["theme"] != "dark" {
-		t.Fatalf("full export lost sections: %+v", full)
+	summary, err := InspectBackupSummary(all)
+	if err != nil {
+		t.Fatalf("InspectBackupSummary: %v", err)
+	}
+	wantFull := BackupRestoreSummary{
+		Configs:            1,
+		Favorites:          1,
+		UserProxies:        1,
+		Settings:           2,
+		FusionCalibrations: 1,
+		RecentlyPlayed:     1,
+		PlaybackProgress:   1,
+		BrowserBookmarks:   1,
+	}
+	if summary != wantFull {
+		t.Fatalf("InspectBackupSummary = %+v, want %+v", summary, wantFull)
 	}
 
-	configsOnly, err := st.ExportBackupWithScope(BackupScope{Configs: true})
+	// Bookmarks-only export must NOT leak user_proxies (including credentials),
+	// fusion_calibration, recently_play, playback_progress, configs, favorites, or settings.
+	bmOnly, err := st.ExportBackupSelected(BackupSelection{BrowserBookmarks: true})
 	if err != nil {
-		t.Fatalf("ExportBackupWithScope(configs): %v", err)
+		t.Fatalf("ExportBackupSelected(bookmarks): %v", err)
 	}
-	// The scope-restricted file must still pass the exact restore validator.
-	if _, err := parseAndValidateBackup(configsOnly); err != nil {
+	if strings.Contains(string(bmOnly), "secret-pass-src") {
+		t.Fatal("bookmarks-only export leaked proxy password")
+	}
+	if _, err := parseAndValidateBackup(bmOnly); err != nil {
 		t.Fatalf("scoped export failed restore validation: %v", err)
 	}
-	payload := decodeBackupPayload(t, configsOnly)
-	if len(payload.Configs) != 1 || len(payload.Favorites) != 0 || len(payload.BrowserBookmarks) != 0 || len(payload.Settings) != 0 {
-		t.Fatalf("configs-only export leaked other sections: %+v", payload)
+	bmSummary, err := InspectBackupSummary(bmOnly)
+	if err != nil {
+		t.Fatalf("InspectBackupSummary(bmOnly): %v", err)
 	}
-	if payload.Version != currentBackupVersion {
-		t.Fatalf("version = %d, want %d", payload.Version, currentBackupVersion)
+	if bmSummary != (BackupRestoreSummary{BrowserBookmarks: 1}) {
+		t.Fatalf("bmOnly summary = %+v, want only BrowserBookmarks=1", bmSummary)
+	}
+	payload := decodeBackupPayload(t, bmOnly)
+	if payload.Version != currentBackupVersion ||
+		len(payload.Configs) != 0 || len(payload.Favorites) != 0 ||
+		len(payload.UserProxies) != 0 || len(payload.Settings) != 0 ||
+		len(payload.FusionCalibrations) != 0 || len(payload.RecentlyPlayed) != 0 ||
+		len(payload.PlaybackProgress) != 0 || len(payload.BrowserBookmarks) != 1 {
+		t.Fatalf("bookmarks-only export leaked sections: %+v", payload)
 	}
 
-	settingsOnly, err := st.ExportBackupWithScope(BackupScope{Settings: true})
+	// Settings-only export must normalize cached named-proxy credentials out of ui_state_v1
+	// and never serialize userProxies.
+	settingsOnly, err := st.ExportBackupSelected(BackupSelection{Settings: true})
 	if err != nil {
-		t.Fatalf("ExportBackupWithScope(settings): %v", err)
+		t.Fatalf("ExportBackupSelected(settings): %v", err)
+	}
+	if strings.Contains(string(settingsOnly), "secret-pass-src") {
+		t.Fatal("settings-only export leaked named-proxy credentials")
 	}
 	payload = decodeBackupPayload(t, settingsOnly)
-	if len(payload.Configs) != 0 || len(payload.Favorites) != 0 || len(payload.BrowserBookmarks) != 0 {
-		t.Fatalf("settings-only export leaked other sections: %+v", payload)
-	}
-	if payload.Settings["theme"] != "dark" {
-		t.Fatalf("settings-only export lost settings: %+v", payload.Settings)
+	if len(payload.UserProxies) != 0 || len(payload.Configs) != 0 || payload.Settings["theme"] != "dark" {
+		t.Fatalf("settings-only payload unexpected: %+v", payload)
 	}
 }
 
-func TestSelectiveBackupRestorePreservesUnselectedSections(t *testing.T) {
+func TestSelectiveBackupRestorePreservesAllUnselectedTables(t *testing.T) {
 	src, err := Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -121,64 +195,42 @@ func TestSelectiveBackupRestorePreservesUnselectedSections(t *testing.T) {
 	defer dst.Close()
 	seedSelectiveBackupStore(t, dst, "dst")
 
-	// Configs only: favorites, bookmarks and settings stay exactly as they were.
-	if _, err := dst.ImportBackupWithScope(raw, BackupRestoreReplace, BackupScope{Configs: true}); err != nil {
-		t.Fatalf("restore configs: %v", err)
-	}
-	if cfgs, _ := dst.ListConfigs(); len(cfgs) != 1 || cfgs[0].ID != "cfg-src" {
-		t.Fatalf("configs = %+v, want cfg-src", cfgs)
-	}
-	if favs, _ := dst.ListFavorites(); len(favs) != 1 || favs[0].Channel.Name() != "Favorite dst" {
-		t.Fatalf("favorites changed by configs-only restore: %+v", favs)
-	}
-	if bms, _ := dst.ListBrowserBookmarks(); len(bms) != 1 || bms[0].Title != "Bookmark dst" {
-		t.Fatalf("bookmarks changed by configs-only restore: %+v", bms)
-	}
-	if settings, _ := dst.ListSettings(); settings["theme"] != "light" {
-		t.Fatalf("settings changed by configs-only restore: %+v", settings)
-	}
-
-	// Favorites only: configs, bookmarks and settings keep their destination values.
-	if _, err := dst.ImportBackupWithScope(raw, BackupRestoreReplace, BackupScope{Favorites: true}); err != nil {
-		t.Fatalf("restore favorites: %v", err)
-	}
-	if favs, _ := dst.ListFavorites(); len(favs) != 1 || favs[0].Channel.Name() != "Favorite src" {
-		t.Fatalf("favorites = %+v, want Favorite src", favs)
-	}
-	if cfgs, _ := dst.ListConfigs(); len(cfgs) != 1 || cfgs[0].ID != "cfg-src" {
-		t.Fatalf("configs changed by favorites-only restore: %+v", cfgs)
-	}
-	if bms, _ := dst.ListBrowserBookmarks(); len(bms) != 1 || bms[0].Title != "Bookmark dst" {
-		t.Fatalf("bookmarks changed by favorites-only restore: %+v", bms)
-	}
-
-	// Settings only: catalogs and bookmarks stay untouched.
-	if _, err := dst.ImportBackupWithScope(raw, BackupRestoreReplace, BackupScope{Settings: true}); err != nil {
-		t.Fatalf("restore settings: %v", err)
-	}
-	if settings, _ := dst.ListSettings(); settings["theme"] != "dark" {
-		t.Fatalf("settings = %+v, want theme src", settings)
-	}
-	if cfgs, _ := dst.ListConfigs(); len(cfgs) != 1 || cfgs[0].ID != "cfg-src" {
-		t.Fatalf("configs changed by settings-only restore: %+v", cfgs)
-	}
-	if bms, _ := dst.ListBrowserBookmarks(); len(bms) != 1 || bms[0].Title != "Bookmark dst" {
-		t.Fatalf("bookmarks changed by settings-only restore: %+v", bms)
-	}
-
-	// Bookmarks only: everything else is preserved.
-	if _, err := dst.ImportBackupWithScope(raw, BackupRestoreReplace, BackupScope{Bookmarks: true}); err != nil {
+	// Bookmarks-only Replace must preserve ALL 7 other tables (including user_proxies,
+	// fusion_calibration, recently_play, playback_progress).
+	sum, err := dst.ImportBackupSelected(raw, BackupRestoreReplace, BackupSelection{BrowserBookmarks: true})
+	if err != nil {
 		t.Fatalf("restore bookmarks: %v", err)
+	}
+	if sum != (BackupRestoreSummary{BrowserBookmarks: 1}) {
+		t.Fatalf("bookmarks restore summary = %+v", sum)
 	}
 	if bms, _ := dst.ListBrowserBookmarks(); len(bms) != 1 || bms[0].Title != "Bookmark src" {
 		t.Fatalf("bookmarks = %+v, want Bookmark src", bms)
 	}
-	if settings, _ := dst.ListSettings(); settings["theme"] != "dark" {
+	if proxies, _ := dst.ListUserProxies(); len(proxies) != 1 || proxies[0].ID != "proxy-dst" {
+		t.Fatalf("user_proxies wiped by bookmarks-only restore: %+v", proxies)
+	}
+	if cals, _ := dst.ListFusionCalibrations(); len(cals) != 1 || cals[0].ChannelKey != "cal-dst" {
+		t.Fatalf("fusion_calibration wiped by bookmarks-only restore: %+v", cals)
+	}
+	if recents, _ := dst.ListRecentlyPlayed(10); len(recents) != 1 || recents[0].Channel.Name() != "Recent dst" {
+		t.Fatalf("recently_play wiped by bookmarks-only restore: %+v", recents)
+	}
+	if progs, _ := dst.ListPlaybackProgress(); len(progs) != 1 || progs[0].ID != "prog-dst" {
+		t.Fatalf("playback_progress wiped by bookmarks-only restore: %+v", progs)
+	}
+	if cfgs, _ := dst.ListConfigs(); len(cfgs) != 1 || cfgs[0].ID != "cfg-dst" {
+		t.Fatalf("configs changed by bookmarks-only restore: %+v", cfgs)
+	}
+	if favs, _ := dst.ListFavorites(); len(favs) != 1 || favs[0].Channel.Name() != "Favorite dst" {
+		t.Fatalf("favorites changed by bookmarks-only restore: %+v", favs)
+	}
+	if settings, _ := dst.ListSettings(); settings["theme"] != "light" {
 		t.Fatalf("settings changed by bookmarks-only restore: %+v", settings)
 	}
 }
 
-func TestSelectiveBackupSettingsUncheckedLeavesKVRowsUntouched(t *testing.T) {
+func TestSelectiveBackupReplaceUserProxiesScrubsDanglingReferences(t *testing.T) {
 	src, err := Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -197,34 +249,184 @@ func TestSelectiveBackupSettingsUncheckedLeavesKVRowsUntouched(t *testing.T) {
 	defer dst.Close()
 	seedSelectiveBackupStore(t, dst, "dst")
 
-	before := allKVSettings(t, dst)
-	beforeRev := dst.SettingsVersion()
-	if _, err := dst.ImportBackupWithScope(raw, BackupRestoreReplace, BackupScope{Configs: true, Favorites: true, Bookmarks: true}); err != nil {
-		t.Fatalf("restore without settings: %v", err)
+	beforeUIVer := dst.SettingsVersion()
+	beforeRevSeq := readInternalKV(t, dst, configRevSeqKey)
+
+	// Replace ONLY UserProxies: proxy-dst is removed, proxy-src is inserted.
+	// Untouched configs, favorites, recently_play, and ui_state_v1 must have
+	// their dangling proxy-dst references scrubbed atomically.
+	sum, err := dst.ImportBackupSelected(raw, BackupRestoreReplace, BackupSelection{UserProxies: true})
+	if err != nil {
+		t.Fatalf("replace user proxies: %v", err)
 	}
-	after := allKVSettings(t, dst)
-	if !reflect.DeepEqual(before, after) {
-		t.Fatalf("kv_settings changed while Settings was unchecked:\nbefore=%v\nafter=%v", before, after)
+	if sum != (BackupRestoreSummary{UserProxies: 1}) {
+		t.Fatalf("summary = %+v, want UserProxies=1", sum)
+	}
+	proxies, _ := dst.ListUserProxies()
+	if len(proxies) != 1 || proxies[0].ID != "proxy-src" {
+		t.Fatalf("proxies = %+v, want proxy-src", proxies)
+	}
+	cfgs, _ := dst.ListConfigs()
+	if len(cfgs) != 1 || cfgs[0].ID != "cfg-dst" {
+		t.Fatalf("configs = %+v, want cfg-dst preserved", cfgs)
+	}
+	if cfgs[0].ProxyID != "" {
+		t.Fatalf("dangling config.ProxyID survived proxy Replace: %q", cfgs[0].ProxyID)
+	}
+	fullCfg, err := dst.GetConfig("cfg-dst")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fullCfg.Channels) != 1 || fullCfg.Channels[0][model.KeySourceProxyID] != "" {
+		t.Fatalf("dangling channel source_proxy_id survived proxy Replace: %+v", fullCfg.Channels)
+	}
+	favs, _ := dst.ListFavorites()
+	if len(favs) != 1 || favs[0].Channel[model.KeySourceProxyID] != "" {
+		t.Fatalf("dangling favorite source_proxy_id survived proxy Replace: %+v", favs)
+	}
+	recents, _ := dst.ListRecentlyPlayed(10)
+	if len(recents) != 1 || recents[0].Channel[model.KeySourceProxyID] != "" {
+		t.Fatalf("dangling recently_play source_proxy_id survived proxy Replace: %+v", recents)
+	}
+	uiRaw, _, err := dst.GetSetting(uiStateSettingKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(uiRaw, "proxy-dst") || strings.Contains(uiRaw, "secret-pass-dst") {
+		t.Fatalf("dangling ui_state_v1 proxy selection survived proxy Replace: %s", uiRaw)
+	}
+	if got := dst.SettingsVersion(); got <= beforeUIVer {
+		t.Fatalf("ui_state_v1 revision did not advance after scrubbing dangling proxy selection: %d -> %d", beforeUIVer, got)
+	}
+	if afterRevSeq := readInternalKV(t, dst, configRevSeqKey); afterRevSeq == beforeRevSeq {
+		t.Fatalf("__internal_config_rev_seq did not advance after scrubbing config proxy_id: %q", afterRevSeq)
+	}
+}
+
+func TestSelectiveBackupSettingsUncheckedPreservesUserKVAndUpdatesInternalBookkeeping(t *testing.T) {
+	src, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	seedSelectiveBackupStore(t, src, "src")
+	raw, err := src.ExportBackup()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dst, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	seedSelectiveBackupStore(t, dst, "dst")
+
+	beforeUserKV := userKVSettings(t, dst)
+	beforeRev := dst.SettingsVersion()
+	beforeConfigRevSeq := readInternalKV(t, dst, configRevSeqKey)
+
+	// Restore Configs + PlaybackProgress with Settings unchecked.
+	// User-facing kv_settings and SettingsVersion must stay untouched, while
+	// internal bookkeeping (__internal_config_rev_seq, __internal_checkpoint_identity_migrated_v2)
+	// must stay consistent with the mutated tables.
+	if _, err := dst.ImportBackupSelected(raw, BackupRestoreReplace, BackupSelection{
+		Configs:          true,
+		PlaybackProgress: true,
+	}); err != nil {
+		t.Fatalf("restore configs+progress without settings: %v", err)
+	}
+	if afterUserKV := userKVSettings(t, dst); !reflect.DeepEqual(beforeUserKV, afterUserKV) {
+		t.Fatalf("user kv_settings changed while Settings was unchecked:\nbefore=%v\nafter=%v", beforeUserKV, afterUserKV)
 	}
 	if got := dst.SettingsVersion(); got != beforeRev {
 		t.Fatalf("settings revision changed while Settings was unchecked: %d -> %d", beforeRev, got)
 	}
-
-	// Merge mode must honor the same rule.
-	if _, err := dst.ImportBackupWithScope(raw, BackupRestoreMerge, BackupScope{Configs: true}); err != nil {
-		t.Fatalf("merge without settings: %v", err)
+	if afterConfigRevSeq := readInternalKV(t, dst, configRevSeqKey); afterConfigRevSeq == "" || afterConfigRevSeq == beforeConfigRevSeq {
+		t.Fatalf("__internal_config_rev_seq must advance when Configs is restored (before=%q after=%q)", beforeConfigRevSeq, afterConfigRevSeq)
 	}
-	if after := allKVSettings(t, dst); !reflect.DeepEqual(before, after) {
-		t.Fatalf("merge changed kv_settings while Settings was unchecked:\nbefore=%v\nafter=%v", before, after)
+	if got := readInternalKV(t, dst, checkpointIdentityMigrationKey); got == "" {
+		t.Fatal("__internal_checkpoint_identity_migrated_v2 was not recorded when PlaybackProgress was restored")
+	}
+
+	// Merge Configs only must keep user kv_settings and SettingsVersion untouched.
+	if _, err := dst.ImportBackupSelected(raw, BackupRestoreMerge, BackupSelection{Configs: true}); err != nil {
+		t.Fatalf("merge configs without settings: %v", err)
+	}
+	if afterUserKV := userKVSettings(t, dst); !reflect.DeepEqual(beforeUserKV, afterUserKV) {
+		t.Fatalf("merge changed user kv_settings while Settings was unchecked:\nbefore=%v\nafter=%v", beforeUserKV, afterUserKV)
 	}
 	if got := dst.SettingsVersion(); got != beforeRev {
 		t.Fatalf("merge changed settings revision while Settings was unchecked: %d -> %d", beforeRev, got)
 	}
 }
 
-func allKVSettings(t *testing.T, st *Store) map[string]string {
+func TestSelectiveBackupConfigsOnlyResolvesAgainstDestinationProxies(t *testing.T) {
+	src, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	if _, err := src.SaveUserProxy(model.UserProxy{
+		ID: "shared-proxy", Name: "Shared", Type: "HTTP", Host: "shared.example.test", Port: "8080",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := src.SaveUserProxy(model.UserProxy{
+		ID: "missing-proxy", Name: "Missing", Type: "HTTP", Host: "missing.example.test", Port: "8080",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := src.SaveConfig(&model.Config{
+		ID: "cfg-shared", Title: "Shared", Type: model.ConfigTypeRemote,
+		RemoteURL: "https://a.example.test/list.m3u", ProxyID: "shared-proxy",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := src.SaveConfig(&model.Config{
+		ID: "cfg-missing", Title: "Missing", Type: model.ConfigTypeRemote,
+		RemoteURL: "https://b.example.test/list.m3u", ProxyID: "missing-proxy",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := src.ExportBackup()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	dst, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	if _, err := dst.SaveUserProxy(model.UserProxy{
+		ID: "shared-proxy", Name: "Dst Shared", Type: "HTTP", Host: "shared.example.test", Port: "8080",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := dst.ImportBackupSelected(raw, BackupRestoreReplace, BackupSelection{Configs: true}); err != nil {
+		t.Fatalf("import configs only: %v", err)
+	}
+	cShared, err := dst.GetConfig("cfg-shared")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cShared.ProxyID != "shared-proxy" {
+		t.Fatalf("existing destination proxy was wrongly scrubbed: %q", cShared.ProxyID)
+	}
+	cMissing, err := dst.GetConfig("cfg-missing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cMissing.ProxyID != "" {
+		t.Fatalf("missing proxy was not scrubbed: %q", cMissing.ProxyID)
+	}
+}
+
+func userKVSettings(t *testing.T, st *Store) map[string]string {
 	t.Helper()
-	rows, err := st.db.Query(`SELECT k, v FROM kv_settings ORDER BY k ASC`)
+	rows, err := st.db.Query(`SELECT k, v FROM kv_settings WHERE k NOT LIKE '__internal_%' ORDER BY k ASC`)
 	if err != nil {
 		t.Fatalf("read kv_settings: %v", err)
 	}
@@ -241,4 +443,10 @@ func allKVSettings(t *testing.T, st *Store) map[string]string {
 		t.Fatalf("iterate kv_settings: %v", err)
 	}
 	return out
+}
+
+func readInternalKV(t *testing.T, st *Store, key string) string {
+	t.Helper()
+	v, _, _ := st.GetSetting(key)
+	return v
 }

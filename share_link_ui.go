@@ -1,7 +1,9 @@
 package main
 
 import (
+	"maps"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/egoist/mygo"
@@ -21,6 +23,18 @@ func (a *app) openShareConfigDeepLink(cfg *model.Config) {
 		return
 	}
 	cp := *cfg
+	cp.Channels = nil
+	cp.LastPlay = nil
+	if len(cfg.Headers) > 0 {
+		cp.Headers = maps.Clone(cfg.Headers)
+	} else {
+		cp.Headers = nil
+	}
+	if len(cfg.URLTvgs) > 0 {
+		cp.URLTvgs = slices.Clone(cfg.URLTvgs)
+	} else {
+		cp.URLTvgs = nil
+	}
 	a.shareLinkCfg = &cp
 	a.shareLinkChannel = nil
 	a.shareLinkSecretCapable = a.configShareSecretCapable(&cp)
@@ -30,8 +44,9 @@ func (a *app) openShareConfigDeepLink(cfg *model.Config) {
 	a.shareLinkErr = ""
 	a.regenerateShareLink()
 	if a.shareLinkErr != "" {
-		a.shareLinkOpen = false
-		a.setNotice(i18n.T(a.settings.language, "生成分享链接失败：")+a.shareLinkErr, true)
+		errMsg := i18n.T(a.settings.language, a.shareLinkErr)
+		a.closeShareLinkModal()
+		a.setNotice(i18n.T(a.settings.language, "生成分享链接失败：")+errMsg, true)
 	}
 }
 
@@ -51,8 +66,9 @@ func (a *app) openShareChannelDeepLink(ch model.Channel) {
 	a.shareLinkErr = ""
 	a.regenerateShareLink()
 	if a.shareLinkErr != "" {
-		a.shareLinkOpen = false
-		a.setNotice(i18n.T(a.settings.language, "生成分享链接失败：")+a.shareLinkErr, true)
+		errMsg := i18n.T(a.settings.language, a.shareLinkErr)
+		a.closeShareLinkModal()
+		a.setNotice(i18n.T(a.settings.language, "生成分享链接失败：")+errMsg, true)
 	}
 }
 
@@ -105,20 +121,26 @@ func (a *app) configShareSecretCapable(cfg *model.Config) bool {
 		return false
 	}
 	switch cfg.Type {
+	case model.ConfigTypeRemote:
+		if shareURLHasUserinfo(cfg.RemoteURL) || shareURLHasUserinfo(cfg.EPGURL) {
+			return true
+		}
+		for _, epg := range cfg.URLTvgs {
+			if shareURLHasUserinfo(epg) {
+				return true
+			}
+		}
+		for name := range cfg.Headers {
+			if model.IsSensitiveShareHeader(name) {
+				return true
+			}
+		}
 	case model.ConfigTypeXtream:
-		if strings.TrimSpace(cfg.Username) != "" || strings.TrimSpace(cfg.Password) != "" {
+		if strings.TrimSpace(cfg.Username) != "" || strings.TrimSpace(cfg.Password) != "" || shareURLHasUserinfo(cfg.RemoteURL) {
 			return true
 		}
 	case model.ConfigTypeStalker:
-		if strings.TrimSpace(cfg.Password) != "" {
-			return true
-		}
-	}
-	if shareURLHasUserinfo(cfg.RemoteURL) {
-		return true
-	}
-	for name := range cfg.Headers {
-		if shareSensitiveHeader(name) {
+		if strings.TrimSpace(cfg.Password) != "" || shareURLHasUserinfo(cfg.RemoteURL) {
 			return true
 		}
 	}
@@ -144,7 +166,7 @@ func (a *app) channelShareSecretCapable(ch model.Channel) bool {
 	}
 	for _, line := range strings.Split(strings.ReplaceAll(ch[model.KeyHTTPHeader], "\r\n", "\n"), "\n") {
 		name, _, ok := strings.Cut(line, ":")
-		if ok && shareSensitiveHeader(name) {
+		if ok && model.IsSensitiveShareHeader(name) {
 			return true
 		}
 	}
@@ -165,15 +187,6 @@ func shareURLHasUserinfo(raw string) bool {
 	return err == nil && u.User != nil
 }
 
-func shareSensitiveHeader(name string) bool {
-	lower := strings.ToLower(strings.TrimSpace(name))
-	switch lower {
-	case "authorization", "cookie", "proxy-authorization", "x-api-key":
-		return true
-	}
-	return strings.Contains(lower, "token") || strings.Contains(lower, "secret")
-}
-
 // renderShareLinkModal shows the generated aptv:// link, a credential opt-in
 // (unchecked by default), and a copy action.
 func (a *app) renderShareLinkModal(c *ui.Context) {
@@ -189,7 +202,7 @@ func (a *app) renderShareLinkModal(c *ui.Context) {
 				a.closeShareLinkModal()
 			})
 			if a.shareLinkErr != "" {
-				ui.Text(c, tr("生成分享链接失败：")+a.shareLinkErr).
+				ui.Text(c, tr("生成分享链接失败：")+tr(a.shareLinkErr)).
 					FontSize(12.5).TextColor(tk.Error)
 				return
 			}

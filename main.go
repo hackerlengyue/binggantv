@@ -187,8 +187,9 @@ type uiSettings struct {
 	subFloating      bool
 
 	// 启动播放 (APTV Ch. 13.1)
-	playOnLaunch     bool
-	launchPlaySource string // "recently" / "config" / "favorite"
+	playOnLaunch         bool
+	launchPlaySource     string // "recently" / "config" / "favorite"
+	checkUpdatesOnLaunch bool
 
 	// 分屏与字幕显示 (APTV Ch. 13.1)
 	splitLayoutMode           string // "grid" / "mainSub"
@@ -319,6 +320,7 @@ type persistedSettingsDTO struct {
 	SubFloating               bool     `json:"subFloating"`
 	PlayOnLaunch              bool     `json:"playOnLaunch,omitempty"`
 	LaunchPlaySource          string   `json:"launchPlaySource,omitempty"`
+	CheckUpdatesOnLaunch      bool     `json:"checkUpdatesOnLaunch,omitempty"`
 	SplitLayoutMode           string   `json:"splitLayoutMode,omitempty"`
 	SubDisplayMode            string   `json:"subDisplayMode,omitempty"`
 	SubMainFontSizeFullscreen float64  `json:"subMainFontSizeFullscreen,omitempty"`
@@ -623,6 +625,7 @@ func (s uiSettings) toDTO(sideW float32, collapsed bool) persistedSettingsDTO {
 		SubFloating:               s.subFloating,
 		PlayOnLaunch:              s.playOnLaunch,
 		LaunchPlaySource:          sanitizeEnum(s.launchPlaySource, def.launchPlaySource, settingsDTOLaunchPlaySources...),
+		CheckUpdatesOnLaunch:      s.checkUpdatesOnLaunch,
 		SplitLayoutMode:           sanitizeEnum(s.splitLayoutMode, def.splitLayoutMode, "grid", "mainSub"),
 		SubDisplayMode:            sanitizeEnum(s.subDisplayMode, def.subDisplayMode, "实时模式", "平滑模式", "稳定模式"),
 		SubMainFontSizeFullscreen: sanitizeFloat64(s.subMainFontSizeFullscreen, def.subMainFontSizeFullscreen, 10, 150),
@@ -798,6 +801,7 @@ func (d persistedSettingsDTO) toSettings() uiSettings {
 		subFloating:               d.SubFloating,
 		playOnLaunch:              d.PlayOnLaunch,
 		launchPlaySource:          sanitizeEnum(d.LaunchPlaySource, def.launchPlaySource, settingsDTOLaunchPlaySources...),
+		checkUpdatesOnLaunch:      d.CheckUpdatesOnLaunch,
 		splitLayoutMode:           sanitizeEnum(d.SplitLayoutMode, def.splitLayoutMode, "grid", "mainSub"),
 		subDisplayMode:            sanitizeEnum(d.SubDisplayMode, def.subDisplayMode, "实时模式", "平滑模式", "稳定模式"),
 		subMainFontSizeFullscreen: sanitizeFloat64ZeroDefault(d.SubMainFontSizeFullscreen, def.subMainFontSizeFullscreen, 10, 150),
@@ -939,6 +943,7 @@ func defaultUISettings() uiSettings {
 		// APTV Ch. 13.1 启动 / 分屏 / 字幕显示 factory defaults.
 		playOnLaunch:              false,
 		launchPlaySource:          "recently",
+		checkUpdatesOnLaunch:      false,
 		splitLayoutMode:           "mainSub",
 		subDisplayMode:            "平滑模式",
 		subMainFontSizeFullscreen: 40,
@@ -1270,17 +1275,23 @@ type app struct {
 	backupReplaceConfirmOpen bool
 	// Selective backup/restore scope. backupScopeSel zero value is treated as
 	// "all sections" until the user opens the scope sheet.
-	backupScopeOpen   bool
-	backupScopeAction string
-	backupScopeSel    store.BackupScope
+	backupScopeOpen        bool
+	backupScopeAction      string // "export" or "restore"
+	backupScopeSel         store.BackupSelection
+	backupScopeCounts      store.BackupRestoreSummary
+	backupScopeHasCounts   bool
+	backupScopePendingPath string
+	backupScopePendingMode store.BackupRestoreMode
 	// Online GitHub Releases update check state (Settings → About).
-	updateCheckBusy     bool
-	updateCheckGen      uint64
-	updateCheckCancel   context.CancelFunc
-	updateCheckResult   *updater.Result
-	updateCheckErr      string
-	updateCheckLastAt   time.Time
-	updateCheckEndpoint string // test-only override; empty uses updater.DefaultEndpoint
+	updateCheckBusy             bool
+	updateCheckGen              uint64
+	updateCheckCancel           context.CancelFunc
+	updateCheckResult           *updater.Result
+	updateCheckErr              string
+	updateCheckLastAt           time.Time
+	updateCheckEndpoint         string // test-only loopback override; empty uses updater.DefaultEndpoint
+	startupUpdateCheckScheduled bool
+	startupUpdateTimer          *time.Timer
 	// aptv:// share-link modal.
 	shareLinkOpen          bool
 	shareLinkCfg           *model.Config
@@ -5414,6 +5425,9 @@ func (a *app) closeModalsForDeletedConfig(id string) {
 		a.detailChModalOpen = false
 		a.detailChCfgID = ""
 		a.detailCh = nil
+	}
+	if a.shareLinkCfg != nil && a.shareLinkCfg.ID == id {
+		a.closeShareLinkModal()
 	}
 	if a.deleteConfirmOpen && a.deleteConfirmTarget.id == id {
 		a.deleteConfirmOpen = false
@@ -10028,6 +10042,7 @@ func runMain() error {
 		// launch intent always wins.
 		if a.hasDispatcher() {
 			a.scheduleLaunchAutoPlay()
+			a.scheduleStartupUpdateCheck()
 		}
 	})
 	return runDesktopLifecycle(st, mygo.App.Run, func() {

@@ -765,7 +765,7 @@ func formatShareHeaderMap(headers map[string]string, includeSecrets bool) (strin
 		if !httpguts.ValidHeaderFieldName(k) || !httpguts.ValidHeaderFieldValue(v) || hasDeepLinkControls(v) {
 			return "", ErrDeepLinkShareInvalid
 		}
-		if !includeSecrets && isSensitiveShareHeader(k) {
+		if !includeSecrets && IsSensitiveShareHeader(k) {
 			continue
 		}
 		if count >= maxDeepLinkHeaders {
@@ -789,15 +789,35 @@ func formatShareHeaderMap(headers map[string]string, includeSecrets bool) (strin
 	return b.String(), nil
 }
 
-// isSensitiveShareHeader mirrors the credentials the default (includeSecrets
-// = false) export must never carry.
-func isSensitiveShareHeader(name string) bool {
+// IsSensitiveShareHeader reports whether a header name carries authentication
+// or session credentials that the default (includeSecrets = false) share link
+// export must never emit.
+func IsSensitiveShareHeader(name string) bool {
 	lower := strings.ToLower(strings.TrimSpace(name))
-	switch lower {
-	case "authorization", "cookie", "proxy-authorization", "x-api-key":
+	if lower == "" {
+		return false
+	}
+	if strings.HasPrefix(lower, "x-auth") {
 		return true
 	}
-	return strings.Contains(lower, "token") || strings.Contains(lower, "secret")
+	for _, sub := range []string{
+		"auth",
+		"cookie",
+		"token",
+		"secret",
+		"api-key",
+		"apikey",
+		"access-key",
+		"password",
+		"passwd",
+		"session",
+		"credential",
+	} {
+		if strings.Contains(lower, sub) {
+			return true
+		}
+	}
+	return false
 }
 
 func setShareHeaderFields(q url.Values, ua, referer, headers string) {
@@ -820,11 +840,8 @@ func firstShareEPG(cfg *Config, includeSecrets bool) string {
 	candidates = append(candidates, cfg.URLTvgs...)
 	for _, raw := range candidates {
 		u, err := shareEndpointURL(raw, false, includeSecrets)
-		if err != nil {
-			continue
-		}
-		if v := shareProxyURL(u, includeSecrets); v != "" {
-			return v
+		if err == nil && u != "" {
+			return u
 		}
 	}
 	return ""

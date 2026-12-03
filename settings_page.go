@@ -2181,7 +2181,7 @@ func (a *app) settingsWindowView(c *ui.Context) {
 	// Match the shortcut hint shown on the 侧边栏 -> 收起左侧菜单 row (toggleShortcutHint)
 	// so pressing Cmd+\ / Ctrl+\ or Option+Cmd+S / Ctrl+Alt+S in Settings works as advertised.
 	toggleSidebar := func() {
-		if c.ShortcutRepeated() || a.settingsConfirmationOpen() || a.settingsSubSheet != "" || a.updateLogModalOpen || a.faqModalOpen {
+		if c.ShortcutRepeated() || a.settingsConfirmationOpen() || a.settingsSubSheet != "" || a.updateLogModalOpen || a.faqModalOpen || a.backupScopeOpen {
 			return
 		}
 		a.toggleSidebarCollapsed()
@@ -2330,12 +2330,28 @@ func (a *app) settingsWindowView(c *ui.Context) {
 	}
 
 	// Safe confirmation dialog for Replace-mode backup restore (取消 is the Enter default).
+	// Shown AFTER the user picks a backup file, inspects section counts, and chooses scope.
+	wasReplaceConfirmOpen := a.backupReplaceConfirmOpen
 	switch settingsAlertDialog(c, "alert-backup-replace", &a.backupReplaceConfirmOpen,
 		tr("覆盖还原备份"),
 		tr("覆盖还原将清空当前所选范围内的数据，且无法撤销。确定继续吗？"),
-		tr("选择备份并覆盖"), tr("取消")) {
+		tr("确认覆盖还原"), tr("取消")) {
 	case 0:
-		a.openBackupScope("replace")
+		path := a.backupScopePendingPath
+		sel := a.effectiveBackupSelection()
+		a.clearPendingBackupRestore()
+		if path != "" {
+			if a.store == nil {
+				a.setNotice(tr("恢复备份失败：数据存储未初始化"), true)
+			} else if !a.backupBusy {
+				a.backupBusy = true
+				a.importBackupFromPathAsync(a.store, path, store.BackupRestoreReplace, a.settings.language, sel)
+			}
+		}
+	default:
+		if wasReplaceConfirmOpen && !a.backupReplaceConfirmOpen {
+			a.clearPendingBackupRestore()
+		}
 	}
 
 	// Safe confirmation dialog for deleting a downloaded local ASR model (取消 is the
@@ -2716,7 +2732,7 @@ func settingsChangeWindowScope(prev, cur uiSettings, prevCollapsed, curCollapsed
 		return winScopeAll
 	}
 	var scope windowScope
-	if prev.asrModelName != cur.asrModelName {
+	if prev.asrModelName != cur.asrModelName || prev.checkUpdatesOnLaunch != cur.checkUpdatesOnLaunch {
 		scope |= winScopeSettings
 	}
 	if prevCollapsed != curCollapsed ||
@@ -2839,7 +2855,7 @@ func (a *app) settingsConfirmationOpen() bool {
 func (a *app) dismissTopSettingsSheet() bool {
 	switch {
 	case a.backupScopeOpen:
-		a.backupScopeOpen = false
+		a.closeBackupScopeModal()
 		return true
 	case a.updateLogModalOpen:
 		a.updateLogModalOpen = false
@@ -2867,7 +2883,7 @@ func (a *app) clearSettingsConfirmationAndAboutState() {
 	a.dangerConfirmKind = ""
 	a.updateLogModalOpen = false
 	a.faqModalOpen = false
-	a.backupScopeOpen = false
+	a.closeBackupScopeModal()
 }
 
 // dismissSettingsTransientsForNavigation keeps an active model download visible.
@@ -3206,30 +3222,70 @@ func (a *app) performResetSettings() {
 	a.invalidateOtherWindows()
 }
 
-// effectiveBackupScope treats the untouched zero value as the complete v2
+// effectiveBackupSelection treats the untouched zero value as the complete v2
 // backup. The scope sheet disables Continue when the user unchecks every box,
 // so a deliberate empty selection can never reach an export or restore.
-func (a *app) effectiveBackupScope() store.BackupScope {
-	if a.backupScopeSel == (store.BackupScope{}) {
-		return store.AllBackupScope()
+func (a *app) effectiveBackupSelection() store.BackupSelection {
+	if !a.backupScopeSel.Any() {
+		return store.AllBackupSections()
 	}
 	return a.backupScopeSel
 }
 
-// openBackupScope opens the shared section picker before an export or restore.
-func (a *app) openBackupScope(action string) {
-	if a.backupScopeSel == (store.BackupScope{}) {
-		a.backupScopeSel = store.AllBackupScope()
+func selectionFromBackupSummary(s store.BackupRestoreSummary) store.BackupSelection {
+	return store.BackupSelection{
+		Configs:            s.Configs > 0,
+		Favorites:          s.Favorites > 0,
+		UserProxies:        s.UserProxies > 0,
+		Settings:           s.Settings > 0,
+		FusionCalibrations: s.FusionCalibrations > 0,
+		RecentlyPlayed:     s.RecentlyPlayed > 0,
+		PlaybackProgress:   s.PlaybackProgress > 0,
+		BrowserBookmarks:   s.BrowserBookmarks > 0,
 	}
-	a.backupScopeAction = action
+}
+
+// openBackupExportScope opens the 8-section picker before exporting a backup.
+func (a *app) openBackupExportScope() {
+	a.clearPendingBackupRestore()
+	if !a.backupScopeSel.Any() {
+		a.backupScopeSel = store.AllBackupSections()
+	}
+	a.backupScopeAction = "export"
+	a.backupScopeHasCounts = false
 	a.backupScopeOpen = true
 }
 
-func (a *app) exportBackupToPath(path string) error {
-	return a.exportBackupToPathWithScope(path, a.effectiveBackupScope())
+// openBackupRestoreScope opens the 8-section picker populated with inspected
+// counts from a selected backup file, pre-selecting only non-empty sections.
+func (a *app) openBackupRestoreScope(path string, mode store.BackupRestoreMode, counts store.BackupRestoreSummary) {
+	a.backupScopePendingPath = path
+	a.backupScopePendingMode = mode
+	a.backupScopeCounts = counts
+	a.backupScopeHasCounts = true
+	a.backupScopeSel = selectionFromBackupSummary(counts)
+	a.backupScopeAction = "restore"
+	a.backupScopeOpen = true
 }
 
-func (a *app) exportBackupToPathWithScope(path string, scope store.BackupScope) error {
+func (a *app) clearPendingBackupRestore() {
+	a.backupScopePendingPath = ""
+	a.backupScopePendingMode = ""
+	a.backupScopeCounts = store.BackupRestoreSummary{}
+	a.backupScopeHasCounts = false
+}
+
+func (a *app) closeBackupScopeModal() {
+	a.backupScopeOpen = false
+	a.backupScopeAction = ""
+	a.clearPendingBackupRestore()
+}
+
+func (a *app) exportBackupToPath(path string) error {
+	return a.exportBackupToPathWithSelection(path, a.effectiveBackupSelection())
+}
+
+func (a *app) exportBackupToPathWithSelection(path string, sel store.BackupSelection) error {
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	if a.store == nil {
 		return errors.New(tr("数据存储未初始化"))
@@ -3241,16 +3297,21 @@ func (a *app) exportBackupToPathWithScope(path string, scope store.BackupScope) 
 	if err := a.flushUIStatePersist(false); err != nil {
 		return err
 	}
-	data, err := a.store.ExportBackupWithScope(scope)
+	data, err := a.store.ExportBackupSelected(sel)
 	if err != nil {
 		return err
 	}
 	return writeFileAtomic(path, data, 0o600)
 }
 
-func (a *app) reconcileRestoredModalState(mode store.BackupRestoreMode, prevActiveConfigID string) {
-	replace := mode == store.BackupRestoreReplace
+func (a *app) reconcileRestoredModalState(mode store.BackupRestoreMode, sel store.BackupSelection, prevActiveConfigID string) {
+	replaceConfigs := mode == store.BackupRestoreReplace && sel.Configs
+	replaceFavorites := mode == store.BackupRestoreReplace && sel.Favorites
+	replaceProxies := mode == store.BackupRestoreReplace && sel.UserProxies
+	replaceSettings := mode == store.BackupRestoreReplace && sel.Settings
 	extra := a.pagesExtra()
+	// Close the share-link modal so pre-restore credentials or targets never linger.
+	a.closeShareLinkModal()
 	// Confirmations and popovers were built against the pre-restore snapshot.
 	a.channelMenuOpenKey = ""
 	a.deleteConfirmOpen = false
@@ -3265,14 +3326,16 @@ func (a *app) reconcileRestoredModalState(mode store.BackupRestoreMode, prevActi
 	proxy, proxyExists := a.userProxyByID(a.proxyEditID)
 	before, editing := proxyEditorOriginals.Load(a)
 	staleProxy := a.proxyEditID != "" && (!proxyExists || (editing && before != proxy))
-	if (a.settingsSubSheet == "proxy" && (replace || staleProxy)) ||
+	if (a.settingsSubSheet == "proxy" && (replaceProxies || staleProxy)) ||
 		strings.HasPrefix(a.settingsSubSheet, pendingProxyDeletePrefix) {
 		a.clearProxySheetState()
 		a.settingsSubSheet = ""
 	}
-	if replace {
+	if replaceSettings {
 		a.dangerConfirmKind = ""
 		a.resetConfirmOpen = false
+	}
+	if replaceConfigs || replaceFavorites {
 		a.resetPrimaryTabSelection()
 		a.resetGridSelectionCaches()
 	} else {
@@ -3285,17 +3348,17 @@ func (a *app) reconcileRestoredModalState(mode store.BackupRestoreMode, prevActi
 
 	if a.catModalOpen {
 		cfg := a.findConfigByID(a.catModalCfgID)
-		if replace || cfg == nil {
+		if replaceConfigs || cfg == nil {
 			a.catModalOpen = false
 		}
 		if !a.catModalOpen || !slices.Contains(cfg.CategoryList, a.catRenameOrig) {
 			a.catRenameOrig, a.catRenameNew, a.catModalError = "", "", ""
 		}
 	}
-	if a.channelModalOpen && (replace || !isConfigWritable(a.findConfigByID(a.channelModalCfgID))) {
+	if a.channelModalOpen && (replaceConfigs || !isConfigWritable(a.findConfigByID(a.channelModalCfgID))) {
 		a.closeAddChannelModal()
 	}
-	if a.editCfgModalOpen && (replace || a.findConfigByID(a.editCfgID) == nil) {
+	if a.editCfgModalOpen && (replaceConfigs || a.findConfigByID(a.editCfgID) == nil) {
 		a.closeEditConfigModal()
 	}
 
@@ -3311,8 +3374,8 @@ func (a *app) reconcileRestoredModalState(mode store.BackupRestoreMode, prevActi
 		})
 	}
 	if a.editChModalOpen {
-		if replace || (a.editChIsFav && !hasFavorite(a.editChOrigKey)) ||
-			(!a.editChIsFav && findEntryIndex(channels(a.editChCfgID), a.editChEntryID, false) < 0) {
+		if (a.editChIsFav && (replaceFavorites || !hasFavorite(a.editChOrigKey))) ||
+			(!a.editChIsFav && (replaceConfigs || findEntryIndex(channels(a.editChCfgID), a.editChEntryID, false) < 0)) {
 			a.editChModalOpen = false
 			a.bumpEditChannelModalGen()
 			a.clearModalWrites(modalWriteEditChannel)
@@ -3321,8 +3384,8 @@ func (a *app) reconcileRestoredModalState(mode store.BackupRestoreMode, prevActi
 	}
 	if a.detailChModalOpen {
 		var restored model.Channel
-		if !replace {
-			if a.detailChCfgID == "" {
+		if a.detailChCfgID == "" {
+			if !replaceFavorites {
 				key := itemSelectionID(a.detailCh, true)
 				for _, fav := range a.favorites {
 					if fav.Key == key {
@@ -3330,11 +3393,11 @@ func (a *app) reconcileRestoredModalState(mode store.BackupRestoreMode, prevActi
 						break
 					}
 				}
-			} else {
-				rows := channels(a.detailChCfgID)
-				if idx := findEntryIndex(rows, a.detailCh.EntryID(), false); idx >= 0 {
-					restored = rows[idx]
-				}
+			}
+		} else if !replaceConfigs {
+			rows := channels(a.detailChCfgID)
+			if idx := findEntryIndex(rows, a.detailCh.EntryID(), false); idx >= 0 {
+				restored = rows[idx]
 			}
 		}
 		if restored == nil {
@@ -3344,7 +3407,7 @@ func (a *app) reconcileRestoredModalState(mode store.BackupRestoreMode, prevActi
 		}
 	}
 
-	if !replace && (a.batchSelectMode || len(a.batchSelected) != 0 || a.batchMoveModalOpen) {
+	if !(replaceConfigs || replaceFavorites) && (a.batchSelectMode || len(a.batchSelected) != 0 || a.batchMoveModalOpen) {
 		var valid map[string]bool
 		switch a.activeTab {
 		case "favorites":
@@ -3384,13 +3447,20 @@ func (a *app) reconcileRestoredModalState(mode store.BackupRestoreMode, prevActi
 }
 
 func (a *app) applyRestoredBackupState(mode store.BackupRestoreMode, summary store.BackupRestoreSummary) {
+	a.applyRestoredBackupStateWithSelection(mode, store.AllBackupSections(), summary)
+}
+
+func (a *app) applyRestoredBackupStateWithSelection(mode store.BackupRestoreMode, sel store.BackupSelection, summary store.BackupRestoreSummary) {
 	a.cancelUIStatePersist()
 	// A refresh started against the pre-restore snapshot owns a busy latch and
-	// network work that no longer describes this store. Cancel both before the
-	// restored state is applied; its late callbacks compare generations and
-	// can never clear a newer refresh's busy message.
-	a.cancelActiveRefresh()
-	a.resetSettingsEPGURLDrafts()
+	// network work that no longer describes this store when configs, proxies, or
+	// settings changed.
+	if sel.Configs || sel.UserProxies || sel.Settings {
+		a.cancelActiveRefresh()
+	}
+	if sel.Settings {
+		a.resetSettingsEPGURLDrafts()
+	}
 	prevActiveConfigID := a.activeConfigID
 	prevSettings := a.settings
 	prevPlayerVol := a.player.volume
@@ -3405,35 +3475,43 @@ func (a *app) applyRestoredBackupState(mode store.BackupRestoreMode, summary sto
 	hadEmbedded := a.player.subFromEmbedded
 	prevSubSel := a.settings.subtitleSelection
 	prevAppearance := a.settings.appearance
-	if a.addModalOpen {
+	if a.addModalOpen && (sel.Configs || sel.UserProxies) {
 		// Retire I/O from the previous store snapshot while keeping the draft editable.
 		a.addModalGen++
 		a.addModalBusy = false
 		a.resetConfigFormTransientState()
 	}
-	a.stopLANUploadServer()
-	clear(a.localPlaylistImports)
-	a.browserCreatingConfig = false
-	a.browserPendingAdds = nil
-	if mode == store.BackupRestoreReplace {
-		a.settings = defaultUISettings()
-		a.sidebarWidth = a.resetWidth()
-		a.sidebarWidthLoaded = false
-		a.collapsed = false
-		a.quickPlayHistory = nil
-		a.localVideoHistory = nil
-		a.channelASRModelMap = nil
-		a.channelAudioTrackMap = nil
-		a.activeConfigID = ""
-		a.selectedFilter = ""
+	if sel.Configs {
+		a.stopLANUploadServer()
+		clear(a.localPlaylistImports)
+		a.browserCreatingConfig = false
+		a.browserPendingAdds = nil
 	}
-	a.loadPersistedStateFromStore()
-	a.pruneLocalVideoSizeCache()
-	if a.settings.appearance != prevAppearance {
-		a.applyNativeAppearance()
+	if mode == store.BackupRestoreReplace {
+		if sel.Settings {
+			a.settings = defaultUISettings()
+			a.sidebarWidth = a.resetWidth()
+			a.sidebarWidthLoaded = false
+			a.collapsed = false
+			a.quickPlayHistory = nil
+			a.localVideoHistory = nil
+			a.channelASRModelMap = nil
+			a.channelAudioTrackMap = nil
+		}
+		if sel.Configs {
+			a.activeConfigID = ""
+			a.selectedFilter = ""
+		}
+	}
+	if sel.Settings || (mode == store.BackupRestoreReplace && sel.UserProxies) {
+		a.loadPersistedStateFromStore()
+		a.pruneLocalVideoSizeCache()
+		if a.settings.appearance != prevAppearance {
+			a.applyNativeAppearance()
+		}
 	}
 	a.reloadFromStore()
-	closePlayer := mode == store.BackupRestoreReplace ||
+	closePlayer := (mode == store.BackupRestoreReplace && sel.Configs) ||
 		(a.player.configID != "" && a.findConfigByID(a.player.configID) == nil)
 	if closePlayer {
 		// Pending playback writes belong to the pre-restore store snapshot.
@@ -3447,7 +3525,7 @@ func (a *app) applyRestoredBackupState(mode store.BackupRestoreMode, summary sto
 		a.closePlayerCompanionWindows()
 		applyWindowClose(a.currentPlayerWindow())
 	}
-	if mode == store.BackupRestoreReplace {
+	if mode == store.BackupRestoreReplace && sel.Configs {
 		a.clearSplitSlots()
 	} else if s, ok := a.lookupSplitState(); ok {
 		for i := range s.slots {
@@ -3456,154 +3534,189 @@ func (a *app) applyRestoredBackupState(mode store.BackupRestoreMode, summary sto
 			}
 		}
 	}
-	// Named proxies can change even when the managed global route stays the same.
-	a.closePooledProxyClients(false)
-	validProxyIDs := make(map[string]struct{}, len(a.userProxies))
-	for _, proxy := range a.userProxies {
-		validProxyIDs[proxy.ID] = struct{}{}
+	if sel.UserProxies || sel.Settings || sel.Configs {
+		// Named proxies can change even when the managed global route stays the same.
+		a.closePooledProxyClients(false)
+		validProxyIDs := make(map[string]struct{}, len(a.userProxies))
+		for _, proxy := range a.userProxies {
+			validProxyIDs[proxy.ID] = struct{}{}
+		}
+		a.scrubLiveProxyIDs(func(id string) bool {
+			_, valid := validProxyIDs[id]
+			return !valid
+		})
+		a.formProxyChoice = a.resolveNamedProxyChoice(a.formProxyChoice)
+		a.editCfgProxyID = a.resolveNamedProxyChoice(a.editCfgProxyID)
 	}
-	a.scrubLiveProxyIDs(func(id string) bool {
-		_, valid := validProxyIDs[id]
-		return !valid
-	})
-	a.formProxyChoice = a.resolveNamedProxyChoice(a.formProxyChoice)
-	a.editCfgProxyID = a.resolveNamedProxyChoice(a.editCfgProxyID)
-	for _, cfg := range a.configs {
-		a.bumpConfigRev(cfg.ID)
-	}
-	if v, ok := browserStates.Load(a); ok {
-		if st, ok := v.(*browserWindowState); ok && st != nil {
-			// A bookmark mutation from the previous store epoch no longer completes.
-			st.mu.Lock()
-			st.bookmarkWriting = false
-			st.mu.Unlock()
-			a.refreshBrowserBookmarks(st)
+	if sel.Configs || sel.UserProxies {
+		for _, cfg := range a.configs {
+			a.bumpConfigRev(cfg.ID)
 		}
 	}
-	// A restored backup can replace the UI language: rebuild the localized OS
-	// chrome at once instead of leaving the menu bar and titles in the old one.
-	notifyLanguageChanged(a)
-	// A restore can replace the subtitle preferences under a live session: stop the
-	// running ASR capture and cancel in-flight translation/extraction (Codex #2 P0-5).
-	a.resetSubtitlePipelines()
-	a.favoritesRev++
-	a.selectionEpoch++
-	clear(a.proxyTestResults)
-	clear(a.proxyTestErrors)
-	if a.proxyTesting != nil {
-		clear(a.proxyTesting)
-	}
-	for id := range a.proxyTestGen {
-		a.proxyTestGen[id]++
-	}
-	if (a.activeTab == "home" && !a.settings.showChannelTab) ||
-		(a.activeTab == "favorites" && !a.settings.showFavoriteTab) ||
-		(a.activeTab == "configs" && !a.settings.showConfigTab) ||
-		(a.activeTab == "search" && !a.settings.showSearchTab) ||
-		a.activeTab == "" {
-		a.activeTab = a.resolveStartupTab()
-	}
-	// The in-memory configs, settings, favorites and proxy catalog now describe
-	// the restored snapshot, and the restore already bumped storeEpoch under the
-	// write lock. Clear the gap before modal reconciliation so its legitimate
-	// channel hydration (ensureConfigChannelsLoaded) reads the restored rows
-	// instead of being refused and closing valid edit/detail dialogs or clearing
-	// a valid batch selection (Codex 6.2 Lane 5 #6). Writers admitted against
-	// the pre-restore snapshot are still rejected by their captured epoch in
-	// persistChannelPreferenceMap, so widening this window cannot copy stale
-	// in-memory state over the restored rows.
-	// Finalize any playback_progress snapshot recorded during the commit→reload gap before
-	// clearing storeRestorePending so an async checkpoint fired during the gap cannot survive.
-	a.finalizeRestoredCheckpoints()
-	a.storeRestorePending.Store(false)
-	a.reconcileRestoredModalState(mode, prevActiveConfigID)
-	if a.uaSession != nil {
-		a.uaSession.Reset()
-	}
-	if a.previewMgr != nil {
-		a.previewMgr.Configure(int(a.settings.previewConcurrency), time.Duration(max(1, int(a.settings.previewTimeout)))*time.Second)
-	}
-	if a.epgMgr != nil {
-		a.epgMgr.SetTTL(time.Duration(max(30, int(a.settings.refreshInterval))) * time.Minute)
-	}
-	if a.player.fusionEngine != nil {
-		a.player.fusionEngine.SetHomePodMode(a.settings.homePodMode)
-	}
-	if limit := max(1, int(a.settings.recentlyMax)); len(a.recentPlayed) > limit {
-		a.recentPlayed = a.recentPlayed[:limit]
-	}
-	a.playerExtra().volumePersistDirty = false
-	a.player.applyPreferences(a.settings)
-	if a.player.sessionActive && a.settings.subtitleSelection != "关闭" {
-		// Keep the player's selected source. Auto-realtime controls startup, so a
-		// manually started session also survives a merge with unchanged preferences.
-		switch {
-		case prevSubMode == 0 && prevSubSel == a.settings.subtitleSelection:
-			a.player.subtitleMode = 0
-		case prevSubMode >= 2 && (a.hasImportedSubtitleCues() || !prevSettings.autoRealtimeSubtitle || a.settings.autoRealtimeSubtitle):
-			a.player.subtitleMode = prevSubMode
-			if prevSettings.enableSubTranslation != a.settings.enableSubTranslation {
-				a.updatePlayerSubtitleTranslationMode(a.hasImportedSubtitleCues())
+	if sel.BrowserBookmarks {
+		if v, ok := browserStates.Load(a); ok {
+			if st, ok := v.(*browserWindowState); ok && st != nil {
+				// A bookmark mutation from the previous store epoch no longer completes.
+				st.mu.Lock()
+				st.bookmarkWriting = false
+				st.mu.Unlock()
+				a.refreshBrowserBookmarks(st)
 			}
 		}
 	}
-	if surf := a.activeNativeSurface(); surf != nil {
-		if a.settings.defaultAspect != prevAspect {
-			surf.SetAspectMode(a.player.aspectIdx)
-		}
-		if !a.settings.videoEnhanceEnabled {
-			_ = applyLiveVideoEffects(surf, false, false)
-		}
-		if a.settings.subtitleSelection == "关闭" && prevSubSel != "关闭" {
-			applyLiveSubtitleTrack(surf, subtitleTrackOffID)
-		}
+	if sel.Settings {
+		// A restored backup can replace the UI language: rebuild the localized OS
+		// chrome at once instead of leaving the menu bar and titles in the old one.
+		notifyLanguageChanged(a)
 	}
-	if a.settings.subtitleSelection == "关闭" {
-		a.stopPlayerSubtitles()
+	if sel.Settings || closePlayer {
+		// A restore can replace the subtitle preferences under a live session: stop the
+		// running ASR capture and cancel in-flight translation/extraction (Codex #2 P0-5).
+		a.resetSubtitlePipelines()
 	}
-	if settingsChangeDecoderOrEngine(prevSettings, a.settings) {
-		a.resetNativeFallbackForSettingsChange()
+	if sel.Favorites || sel.UserProxies {
+		a.favoritesRev++
 	}
-	if a.player.sessionActive && a.player.channel != nil {
-		homePodNeedsRestart := a.player.fusionEngine == nil && a.settings.homePodMode != prevHomePod
-		decoderChanged := a.settings.autoDeinterlace != prevDeint ||
-			a.settings.deinterlaceDoubleRate != prevDoubleRate ||
-			a.settings.hardwareDecode != prevHW ||
-			a.settings.forceAVSync != prevSettings.forceAVSync ||
-			(prevEnhanceActive && !a.settings.videoEnhanceEnabled && a.player.relaySess != nil)
-		if homePodNeedsRestart {
-			settingsHomePodRestart(a)
-		} else if decoderChanged {
-			a.restartPlayerPlayback()
-		} else if a.player.subtitleMode >= 2 && hadLiveASR && !a.hasImportedSubtitleCues() {
-			a.startCurrentLiveSubtitleSession(a.currentPlayerPosition())
-		} else if a.player.subtitleMode == 1 && !a.hasImportedSubtitleCues() &&
-			(hadEmbedded || a.embeddedSubtitleTrackCount() > 0) {
-			// embeddedSubtitleTrackCount resolves the engine's list only while
-			// its surface is attached; a detached snapshot left over from the
-			// previous channel must not start an extraction for this one.
-			a.restartSettingsEmbeddedSubtitles()
+	if sel.Configs || sel.Favorites {
+		a.selectionEpoch++
+	}
+	if sel.UserProxies {
+		clear(a.proxyTestResults)
+		clear(a.proxyTestErrors)
+		if a.proxyTesting != nil {
+			clear(a.proxyTesting)
+		}
+		for id := range a.proxyTestGen {
+			a.proxyTestGen[id]++
 		}
 	}
-	if a.player.volume != prevPlayerVol {
-		a.applySplitAudioFocus()
+	if sel.Settings && ((a.activeTab == "home" && !a.settings.showChannelTab) ||
+		(a.activeTab == "favorites" && !a.settings.showFavoriteTab) ||
+		(a.activeTab == "configs" && !a.settings.showConfigTab) ||
+		(a.activeTab == "search" && !a.settings.showSearchTab) ||
+		a.activeTab == "") {
+		a.activeTab = a.resolveStartupTab()
 	}
-	a.splitApplySettings(prevSettings, a.settings)
-	a.syncSubtitleTranslator()
-	a.syncManagedHTTPClient()
-	a.notifyCollapsedChange()
-	if !closePlayer {
+	// Finalize any playback_progress snapshot recorded during the commit→reload gap before
+	// clearing storeRestorePending so an async checkpoint fired during the gap cannot survive.
+	if sel.PlaybackProgress {
+		a.finalizeRestoredCheckpoints()
+	}
+	a.storeRestorePending.Store(false)
+	a.reconcileRestoredModalState(mode, sel, prevActiveConfigID)
+	if sel.Settings {
+		if a.uaSession != nil {
+			a.uaSession.Reset()
+		}
+		if a.previewMgr != nil {
+			a.previewMgr.Configure(int(a.settings.previewConcurrency), time.Duration(max(1, int(a.settings.previewTimeout)))*time.Second)
+		}
+		if a.epgMgr != nil {
+			a.epgMgr.SetTTL(time.Duration(max(30, int(a.settings.refreshInterval))) * time.Minute)
+		}
+		if a.player.fusionEngine != nil {
+			a.player.fusionEngine.SetHomePodMode(a.settings.homePodMode)
+		}
+		if limit := max(1, int(a.settings.recentlyMax)); len(a.recentPlayed) > limit {
+			a.recentPlayed = a.recentPlayed[:limit]
+		}
+		a.playerExtra().volumePersistDirty = false
+		a.player.applyPreferences(a.settings)
+		if a.player.sessionActive && a.settings.subtitleSelection != "关闭" {
+			// Keep the player's selected source. Auto-realtime controls startup, so a
+			// manually started session also survives a merge with unchanged preferences.
+			switch {
+			case prevSubMode == 0 && prevSubSel == a.settings.subtitleSelection:
+				a.player.subtitleMode = 0
+			case prevSubMode >= 2 && (a.hasImportedSubtitleCues() || !prevSettings.autoRealtimeSubtitle || a.settings.autoRealtimeSubtitle):
+				a.player.subtitleMode = prevSubMode
+				if prevSettings.enableSubTranslation != a.settings.enableSubTranslation {
+					a.updatePlayerSubtitleTranslationMode(a.hasImportedSubtitleCues())
+				}
+			}
+		}
+		if surf := a.activeNativeSurface(); surf != nil {
+			if a.settings.defaultAspect != prevAspect {
+				surf.SetAspectMode(a.player.aspectIdx)
+			}
+			if !a.settings.videoEnhanceEnabled {
+				_ = applyLiveVideoEffects(surf, false, false)
+			}
+			if a.settings.subtitleSelection == "关闭" && prevSubSel != "关闭" {
+				applyLiveSubtitleTrack(surf, subtitleTrackOffID)
+			}
+		}
+		if a.settings.subtitleSelection == "关闭" {
+			a.stopPlayerSubtitles()
+		}
+		if settingsChangeDecoderOrEngine(prevSettings, a.settings) {
+			a.resetNativeFallbackForSettingsChange()
+		}
+		if a.player.sessionActive && a.player.channel != nil {
+			homePodNeedsRestart := a.player.fusionEngine == nil && a.settings.homePodMode != prevHomePod
+			decoderChanged := a.settings.autoDeinterlace != prevDeint ||
+				a.settings.deinterlaceDoubleRate != prevDoubleRate ||
+				a.settings.hardwareDecode != prevHW ||
+				a.settings.forceAVSync != prevSettings.forceAVSync ||
+				(prevEnhanceActive && !a.settings.videoEnhanceEnabled && a.player.relaySess != nil)
+			if homePodNeedsRestart {
+				settingsHomePodRestart(a)
+			} else if decoderChanged {
+				a.restartPlayerPlayback()
+			} else if a.player.subtitleMode >= 2 && hadLiveASR && !a.hasImportedSubtitleCues() {
+				a.startCurrentLiveSubtitleSession(a.currentPlayerPosition())
+			} else if a.player.subtitleMode == 1 && !a.hasImportedSubtitleCues() &&
+				(hadEmbedded || a.embeddedSubtitleTrackCount() > 0) {
+				// embeddedSubtitleTrackCount resolves the engine's list only while
+				// its surface is attached; a detached snapshot left over from the
+				// previous channel must not start an extraction for this one.
+				a.restartSettingsEmbeddedSubtitles()
+			}
+		}
+		if a.player.volume != prevPlayerVol {
+			a.applySplitAudioFocus()
+		}
+		a.splitApplySettings(prevSettings, a.settings)
+		a.syncSubtitleTranslator()
+		a.notifyCollapsedChange()
+	}
+	if sel.Settings || sel.UserProxies {
+		a.syncManagedHTTPClient()
+	}
+	if !closePlayer && (sel.Settings || sel.Configs) {
 		a.reloadLiveSettingsEPG()
 	}
-	a.setNotice(fmt.Sprintf(i18n.T(a.settings.language, "已恢复备份：%d 个配置、%d 个收藏、%d 个代理"), summary.Configs, summary.Favorites, summary.UserProxies), false)
+	a.setNotice(formatBackupRestoredNotice(a.settings.language, sel, summary), false)
 	a.invalidateOtherWindows()
 }
 
-func (a *app) importBackupFromPath(path string, mode store.BackupRestoreMode) error {
-	return a.importBackupFromPathWithScope(path, mode, a.effectiveBackupScope())
+func formatBackupRestoredNotice(lang string, sel store.BackupSelection, summary store.BackupRestoreSummary) string {
+	tr := i18n.Translator(lang)
+	if sel == store.AllBackupSections() {
+		return fmt.Sprintf(tr("已恢复备份：%d 个配置、%d 个收藏、%d 个代理"), summary.Configs, summary.Favorites, summary.UserProxies)
+	}
+	var parts []string
+	appendPart := func(selected bool, label string, count int) {
+		if selected {
+			parts = append(parts, fmt.Sprintf("%s %d", tr(label), count))
+		}
+	}
+	appendPart(sel.Configs, "配置源", summary.Configs)
+	appendPart(sel.Favorites, "收藏", summary.Favorites)
+	appendPart(sel.UserProxies, "命名代理", summary.UserProxies)
+	appendPart(sel.Settings, "偏好设置", summary.Settings)
+	appendPart(sel.FusionCalibrations, "音画同步校准", summary.FusionCalibrations)
+	appendPart(sel.RecentlyPlayed, "最近播放", summary.RecentlyPlayed)
+	appendPart(sel.PlaybackProgress, "播放进度", summary.PlaybackProgress)
+	appendPart(sel.BrowserBookmarks, "网页书签", summary.BrowserBookmarks)
+	return fmt.Sprintf(tr("已恢复备份：%s"), strings.Join(parts, " · "))
 }
 
-func (a *app) importBackupFromPathWithScope(path string, mode store.BackupRestoreMode, scope store.BackupScope) error {
+func (a *app) importBackupFromPath(path string, mode store.BackupRestoreMode) error {
+	return a.importBackupFromPathWithSelection(path, mode, a.effectiveBackupSelection())
+}
+
+func (a *app) importBackupFromPathWithSelection(path string, mode store.BackupRestoreMode, sel store.BackupSelection) error {
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	if a.store == nil {
 		return errors.New(tr("数据存储未初始化"))
@@ -3618,23 +3731,25 @@ func (a *app) importBackupFromPathWithScope(path string, mode store.BackupRestor
 	}
 	a.suspendUIStatePersist()
 	a.storeRestorePending.Store(true)
-	summary, err := a.restoreBackupWithScope(a.store, raw, mode, scope)
+	summary, err := a.restoreBackupWithSelection(a.store, raw, mode, sel)
 	if err != nil {
 		a.storeRestorePending.Store(false)
 		a.resumeUIStatePersist(false)
 		return err
 	}
-	a.snapshotRestoredCheckpoints(a.store)
-	a.applyRestoredBackupState(mode, summary)
+	if sel.PlaybackProgress {
+		a.snapshotRestoredCheckpoints(a.store)
+	}
+	a.applyRestoredBackupStateWithSelection(mode, sel, summary)
 	a.resumeUIStatePersist(true)
 	return nil
 }
 
 func (a *app) exportBackupDialogAsync() {
-	a.exportBackupDialogAsyncWithScope(a.effectiveBackupScope())
+	a.exportBackupDialogAsyncWithSelection(a.effectiveBackupSelection())
 }
 
-func (a *app) exportBackupDialogAsyncWithScope(scope store.BackupScope) {
+func (a *app) exportBackupDialogAsyncWithSelection(sel store.BackupSelection) {
 	lang := a.settings.language
 	tr := func(s string) string { return i18n.T(lang, s) }
 	if a.backupBusy {
@@ -3672,7 +3787,7 @@ func (a *app) exportBackupDialogAsyncWithScope(scope store.BackupScope) {
 			a.dispatchTo(winScopeSettings, func() { a.backupBusy = false })
 			return
 		}
-		accepted, writeErr := a.runTrackedBackupExportWithScope(st, outPath, scope)
+		accepted, writeErr := a.runTrackedBackupExportWithSelection(st, outPath, sel)
 		if !accepted {
 			a.dispatchTo(winScopeSettings, func() { a.backupBusy = false })
 			return
@@ -3688,11 +3803,74 @@ func (a *app) exportBackupDialogAsyncWithScope(scope store.BackupScope) {
 	}()
 }
 
-func (a *app) importBackupDialogAsync(mode store.BackupRestoreMode) {
-	a.importBackupDialogAsyncWithScope(mode, a.effectiveBackupScope())
+// pickBackupForRestoreAsync opens the native file picker first, runs read-only
+// InspectBackupSummary on the chosen file, and opens the selective scope sheet
+// pre-filtered to non-empty sections before any SQLite write or Replace prompt.
+func (a *app) pickBackupForRestoreAsync(mode store.BackupRestoreMode) {
+	lang := a.settings.language
+	tr := func(s string) string { return i18n.T(lang, s) }
+	if a.backupBusy {
+		return
+	}
+	if a.store == nil {
+		a.setNotice(tr("恢复备份失败：数据存储未初始化"), true)
+		return
+	}
+	a.backupBusy = true
+	win := a.settingsWindow()
+	title := tr("选择备份文件（合并导入）")
+	if mode == store.BackupRestoreReplace {
+		title = tr("选择备份文件（覆盖还原）")
+	}
+	filterName := tr("JSON 备份文件")
+	go func() {
+		paths, err := backupOpenDialog(mygo.OpenDialogOptions{
+			Parent: win,
+			Title:  title,
+			Filters: []mygo.FileFilter{
+				{Name: filterName, Extensions: []string{"json"}},
+			},
+		})
+		if err != nil {
+			a.dispatchTo(winScopeSettings, func() {
+				a.backupBusy = false
+				a.setNotice(tr("打开文件对话框失败：")+err.Error(), true)
+			})
+			return
+		}
+		if len(paths) == 0 || strings.TrimSpace(paths[0]) == "" {
+			a.dispatchTo(winScopeSettings, func() { a.backupBusy = false })
+			return
+		}
+		inPath := strings.TrimSpace(paths[0])
+		raw, readErr := readBackupFile(inPath)
+		if readErr != nil {
+			a.dispatchTo(winScopeSettings, func() {
+				a.backupBusy = false
+				a.setNotice(tr("读取备份文件失败：")+backupImportErrorText(lang, readErr), true)
+			})
+			return
+		}
+		counts, inspectErr := store.InspectBackupSummary(raw)
+		if inspectErr != nil {
+			a.dispatchTo(winScopeSettings, func() {
+				a.backupBusy = false
+				a.setNotice(tr("恢复备份失败：")+backupImportErrorText(lang, inspectErr), true)
+			})
+			return
+		}
+		a.dispatchTo(winScopeSettings, func() {
+			a.backupBusy = false
+			a.openBackupRestoreScope(inPath, mode, counts)
+		})
+	}()
 }
 
-func (a *app) importBackupDialogAsyncWithScope(mode store.BackupRestoreMode, scope store.BackupScope) {
+func (a *app) importBackupDialogAsync(mode store.BackupRestoreMode) {
+	a.importBackupDialogAsyncWithSelection(mode, a.effectiveBackupSelection())
+}
+
+func (a *app) importBackupDialogAsyncWithSelection(mode store.BackupRestoreMode, sel store.BackupSelection) {
 	lang := a.settings.language
 	tr := func(s string) string { return i18n.T(lang, s) }
 	if a.backupBusy {
@@ -3731,7 +3909,7 @@ func (a *app) importBackupDialogAsyncWithScope(mode store.BackupRestoreMode, sco
 			a.dispatchTo(winScopeSettings, func() { a.backupBusy = false })
 			return
 		}
-		a.importBackupFromPathAsync(st, paths[0], mode, lang, scope)
+		a.importBackupFromPathAsync(st, paths[0], mode, lang, sel)
 	}()
 }
 
@@ -3961,9 +4139,9 @@ func (a *app) finalizeRestoredCheckpoints() {
 	}
 }
 
-func (a *app) importBackupFromPathAsync(st *store.Store, path string, mode store.BackupRestoreMode, lang string, scope store.BackupScope) {
+func (a *app) importBackupFromPathAsync(st *store.Store, path string, mode store.BackupRestoreMode, lang string, sel store.BackupSelection) {
 	go func() {
-		accepted, summary, readErr, importErr := a.runTrackedBackupImportWithScope(st, path, mode, scope)
+		accepted, summary, readErr, importErr := a.runTrackedBackupImportWithSelection(st, path, mode, sel)
 		if !accepted {
 			a.dispatchTo(winScopeSettings, func() { a.backupBusy = false })
 			return
@@ -3985,16 +4163,16 @@ func (a *app) importBackupFromPathAsync(st *store.Store, path string, mode store
 		a.dispatchTo(winScopeSettings, func() {
 			defer a.resumeUIStatePersist(true)
 			a.backupBusy = false
-			a.applyRestoredBackupState(mode, summary)
+			a.applyRestoredBackupStateWithSelection(mode, sel, summary)
 		})
 	}()
 }
 
 func (a *app) runTrackedBackupExport(st *store.Store, outPath string) (accepted bool, writeErr error) {
-	return a.runTrackedBackupExportWithScope(st, outPath, store.AllBackupScope())
+	return a.runTrackedBackupExportWithSelection(st, outPath, store.AllBackupSections())
 }
 
-func (a *app) runTrackedBackupExportWithScope(st *store.Store, outPath string, scope store.BackupScope) (accepted bool, writeErr error) {
+func (a *app) runTrackedBackupExportWithSelection(st *store.Store, outPath string, sel store.BackupSelection) (accepted bool, writeErr error) {
 	if !a.beginStoreWrite() {
 		return false, nil
 	}
@@ -4005,7 +4183,7 @@ func (a *app) runTrackedBackupExportWithScope(st *store.Store, outPath string, s
 	if err := a.flushUIStatePersist(false); err != nil {
 		return true, err
 	}
-	data, expErr := st.ExportBackupWithScope(scope)
+	data, expErr := st.ExportBackupSelected(sel)
 	if expErr != nil {
 		return true, expErr
 	}
@@ -4013,13 +4191,13 @@ func (a *app) runTrackedBackupExportWithScope(st *store.Store, outPath string, s
 }
 
 func (a *app) restoreBackup(st *store.Store, raw []byte, mode store.BackupRestoreMode) (store.BackupRestoreSummary, error) {
-	return a.restoreBackupWithScope(st, raw, mode, store.AllBackupScope())
+	return a.restoreBackupWithSelection(st, raw, mode, store.AllBackupSections())
 }
 
-func (a *app) restoreBackupWithScope(st *store.Store, raw []byte, mode store.BackupRestoreMode, scope store.BackupScope) (store.BackupRestoreSummary, error) {
+func (a *app) restoreBackupWithSelection(st *store.Store, raw []byte, mode store.BackupRestoreMode, sel store.BackupSelection) (store.BackupRestoreSummary, error) {
 	a.storeRestoreMu.Lock()
 	defer a.storeRestoreMu.Unlock()
-	summary, err := st.ImportBackupWithScope(raw, mode, scope)
+	summary, err := st.ImportBackupSelected(raw, mode, sel)
 	if err == nil {
 		nextEpoch := a.storeEpoch.Add(1)
 		a.discardStalePendingPlaybackProgress(nextEpoch)
@@ -4028,10 +4206,10 @@ func (a *app) restoreBackupWithScope(st *store.Store, raw []byte, mode store.Bac
 }
 
 func (a *app) runTrackedBackupImport(st *store.Store, inPath string, mode store.BackupRestoreMode) (accepted bool, summary store.BackupRestoreSummary, readErr error, importErr error) {
-	return a.runTrackedBackupImportWithScope(st, inPath, mode, store.AllBackupScope())
+	return a.runTrackedBackupImportWithSelection(st, inPath, mode, store.AllBackupSections())
 }
 
-func (a *app) runTrackedBackupImportWithScope(st *store.Store, inPath string, mode store.BackupRestoreMode, scope store.BackupScope) (accepted bool, summary store.BackupRestoreSummary, readErr error, importErr error) {
+func (a *app) runTrackedBackupImportWithSelection(st *store.Store, inPath string, mode store.BackupRestoreMode, sel store.BackupSelection) (accepted bool, summary store.BackupRestoreSummary, readErr error, importErr error) {
 	if !a.beginStoreWrite() {
 		return false, store.BackupRestoreSummary{}, nil, nil
 	}
@@ -4047,25 +4225,16 @@ func (a *app) runTrackedBackupImportWithScope(st *store.Store, inPath string, mo
 		a.resumeUIStatePersist(false)
 		return true, store.BackupRestoreSummary{}, rErr, nil
 	}
-	// The import runs on a worker goroutine, so the UI thread keeps running
-	// with the pre-restore in-memory maps until applyRestoredBackupState. Mark
-	// the gap before the commit so a UI-thread audio-track write or refresh
-	// admission cannot copy the old snapshot over the restored rows. Setting it
-	// before restoreBackup takes storeRestoreMu is what pairs with the
-	// under-lock rechecks in persistChannelPreferenceMap/readConfigForEpoch:
-	// pending.Store happens-before the write lock, the lock covers the commit
-	// and the epoch bump, and any reader admitted after the unlock therefore
-	// observes pending==true; a reader admitted before the lock finishes before
-	// the import, so the restored rows overwrite it. The flag stays set until
-	// the UI-thread reload clears it.
 	a.storeRestorePending.Store(true)
-	sum, iErr := a.restoreBackupWithScope(st, raw, mode, scope)
+	sum, iErr := a.restoreBackupWithSelection(st, raw, mode, sel)
 	if iErr != nil {
 		a.storeRestorePending.Store(false)
 		a.resumeUIStatePersist(false)
 		return true, sum, nil, iErr
 	}
-	a.snapshotRestoredCheckpoints(st)
+	if sel.PlaybackProgress {
+		a.snapshotRestoredCheckpoints(st)
+	}
 	// The backup is now committed: drop any stale pre-restore drag snapshot immediately
 	// while keeping uiPersistSuspend active until the caller finishes applyRestoredBackupState
 	// and calls resumeUIStatePersist(true).
@@ -4234,7 +4403,7 @@ func (a *app) renderAPTVSettingsGeneral(c *ui.Context) {
 				Variant: action.Default,
 				Size:    theme.Small,
 			}).Disabled(a.store == nil || a.backupBusy).Clicked() {
-				a.openBackupScope("export")
+				a.openBackupExportScope()
 			}
 		})
 		// Allow the two restore buttons to wrap onto a second line on narrow windows or
@@ -4250,13 +4419,13 @@ func (a *app) renderAPTVSettingsGeneral(c *ui.Context) {
 					Variant: action.Default,
 					Size:    theme.Small,
 				}).Disabled(a.store == nil || a.backupBusy).Clicked() {
-					a.openBackupScope("merge")
+					a.pickBackupForRestoreAsync(store.BackupRestoreMerge)
 				}
 				if action.Button(c.Key("set-backup-import-replace"), tr("导入备份 (覆盖)"), action.ButtonProps{
 					Variant: action.Default,
 					Size:    theme.Small,
 				}).TextColor(tk.Error).Disabled(a.store == nil || a.backupBusy).Clicked() {
-					a.backupReplaceConfirmOpen = true
+					a.pickBackupForRestoreAsync(store.BackupRestoreReplace)
 				}
 			})
 		})
@@ -6310,6 +6479,9 @@ func (a *app) renderAPTVSettingsAbout(c *ui.Context) {
 			}
 		})
 		a.renderUpdateCheckStatus(c)
+		lobeSettingsSwitchRow(c, "about-check-updates-launch",
+			tr("启动时自动检查更新"), tr("每 24 小时最多自动检查一次更新"),
+			&a.settings.checkUpdatesOnLaunch, true)
 		lobeSettingsRow(c, tr("帮助与支持"), tr("首次使用、EPG、投屏与代理问题排查"), true, func() {
 			if action.Button(c.Key("about-faq"), tr("常见问题 (FAQ)"), action.ButtonProps{
 				Variant: action.Default,
@@ -6439,9 +6611,10 @@ func (a *app) renderAboutInfoModals(c *ui.Context) {
 	}
 }
 
-// renderBackupScopeModal lets the user choose which sections an export or a
-// restore carries before the native file picker opens. Continue stays disabled
-// while every box is unchecked, so an empty scope can never be exported.
+// renderBackupScopeModal lets the user choose which of the 8 sections an export
+// writes or a restore applies. For restore flows it displays per-section record
+// counts inspected from the chosen file and asks for Replace confirmation only
+// after the user confirms the target scope.
 func (a *app) renderBackupScopeModal(c *ui.Context) {
 	if !a.backupScopeOpen {
 		return
@@ -6449,25 +6622,52 @@ func (a *app) renderBackupScopeModal(c *ui.Context) {
 	tr := i18n.Translator(a.settings.language)
 	tk := lobeTokens(c)
 	open := a.backupScopeOpen
+	isRestore := a.backupScopeAction == "restore" && a.backupScopeHasCounts
+	isMergeRestore := isRestore && a.backupScopePendingMode == store.BackupRestoreMerge
 	m := lobeModalKeyed(c, "modal-backup-scope", &open, func() {
 		ui.Column(c).Width(modalClampedWidth(c, 500)).Gap(12).Children(func() {
 			lobeModalHeader(c, tr("备份范围"), false, "backup-scope-close", tr("关闭"), func() {
-				a.backupScopeOpen = false
+				a.closeBackupScopeModal()
 			})
 			ui.Text(c, tr("选择要导出或恢复的备份内容")).
 				FontSize(12).TextColor(tk.TextDescription)
+			type sectionItem struct {
+				key   string
+				label string
+				val   *bool
+				count int
+			}
+			items := []sectionItem{
+				{"backup-scope-configs", "配置源", &a.backupScopeSel.Configs, a.backupScopeCounts.Configs},
+				{"backup-scope-favorites", "收藏", &a.backupScopeSel.Favorites, a.backupScopeCounts.Favorites},
+				{"backup-scope-proxies", "命名代理", &a.backupScopeSel.UserProxies, a.backupScopeCounts.UserProxies},
+				{"backup-scope-prefs", "偏好设置", &a.backupScopeSel.Settings, a.backupScopeCounts.Settings},
+				{"backup-scope-calibrations", "音画同步校准", &a.backupScopeSel.FusionCalibrations, a.backupScopeCounts.FusionCalibrations},
+				{"backup-scope-recent", "最近播放", &a.backupScopeSel.RecentlyPlayed, a.backupScopeCounts.RecentlyPlayed},
+				{"backup-scope-progress", "播放进度", &a.backupScopeSel.PlaybackProgress, a.backupScopeCounts.PlaybackProgress},
+				{"backup-scope-bookmarks", "网页书签", &a.backupScopeSel.BrowserBookmarks, a.backupScopeCounts.BrowserBookmarks},
+			}
 			layout.Block(c.Key("backup-scope-options"), layout.BlockProps{
 				Variant: layout.BlockOutlined,
 			}).FillWidth().Radius(tk.BorderRadiusLG).Clip().Children(func() {
-				ui.Column(c).FillWidth().Children(func() {
-					lobeSettingsSwitchRow(c, "backup-scope-configs", tr("配置源"), "", &a.backupScopeSel.Configs, false)
-					lobeSettingsSwitchRow(c, "backup-scope-favorites", tr("收藏"), "", &a.backupScopeSel.Favorites, true)
-					lobeSettingsSwitchRow(c, "backup-scope-bookmarks", tr("网页书签"), "", &a.backupScopeSel.Bookmarks, true)
-					lobeSettingsSwitchRow(c, "backup-scope-prefs", tr("偏好设置"), "", &a.backupScopeSel.Settings, true)
-				})
+				layout.ScrollArea(c.Key("backup-scope-scroll"), layout.ScrollAreaProps{}, func() {
+					ui.Column(c).FillWidth().Children(func() {
+						for i, it := range items {
+							desc := ""
+							disabled := false
+							if isRestore {
+								desc = fmt.Sprintf(tr("%d 项"), it.count)
+								if isMergeRestore && it.count == 0 {
+									*it.val = false
+									disabled = true
+								}
+							}
+							lobeSettingsSwitchRowDisabled(c, it.key, tr(it.label), desc, it.val, i > 0, disabled)
+						}
+					})
+				}).FillWidth().MaxHeight(340)
 			})
-			anySelected := a.backupScopeSel.Configs || a.backupScopeSel.Favorites ||
-				a.backupScopeSel.Bookmarks || a.backupScopeSel.Settings
+			anySelected := a.backupScopeSel.Any()
 			if !anySelected {
 				ui.Text(c, tr("至少选择一项备份内容")).FontSize(12).TextColor(tk.Error)
 			}
@@ -6476,29 +6676,43 @@ func (a *app) renderBackupScopeModal(c *ui.Context) {
 					Variant: action.Default,
 					Size:    theme.Small,
 				}).Clicked() {
-					a.backupScopeOpen = false
+					a.closeBackupScopeModal()
 				}
 				if action.Button(c.Key("backup-scope-continue"), tr("继续"), action.ButtonProps{
 					Variant: action.Filled,
 					Size:    theme.Small,
 				}).Disabled(!anySelected).Clicked() {
-					action := a.backupScopeAction
-					scope := a.backupScopeSel
-					a.backupScopeOpen = false
-					switch action {
+					act := a.backupScopeAction
+					sel := a.backupScopeSel
+					switch act {
 					case "export":
-						a.exportBackupDialogAsyncWithScope(scope)
-					case "merge":
-						a.importBackupDialogAsyncWithScope(store.BackupRestoreMerge, scope)
-					case "replace":
-						a.importBackupDialogAsyncWithScope(store.BackupRestoreReplace, scope)
+						a.closeBackupScopeModal()
+						a.exportBackupDialogAsyncWithSelection(sel)
+					case "restore":
+						if a.backupScopePendingMode == store.BackupRestoreReplace {
+							// Keep pending path & selection alive until the Replace confirmation resolves.
+							a.backupScopeOpen = false
+							a.backupScopeAction = ""
+							a.backupReplaceConfirmOpen = true
+						} else {
+							path := a.backupScopePendingPath
+							a.closeBackupScopeModal()
+							if path != "" {
+								if a.store == nil {
+									a.setNotice(tr("恢复备份失败：数据存储未初始化"), true)
+								} else if !a.backupBusy {
+									a.backupBusy = true
+									a.importBackupFromPathAsync(a.store, path, store.BackupRestoreMerge, a.settings.language, sel)
+								}
+							}
+						}
 					}
 				}
 			})
 		})
 	})
 	if m.Dismissed() || !open {
-		a.backupScopeOpen = false
+		a.closeBackupScopeModal()
 	}
 }
 
