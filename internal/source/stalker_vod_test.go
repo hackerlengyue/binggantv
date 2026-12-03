@@ -1,0 +1,322 @@
+package source
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"binggantv/internal/model"
+)
+
+func TestStalkerFetchVODAndCreateLink(t *testing.T) {
+	var lastCreateType, lastCreateCmd string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		w.Header().Set("Content-Type", "application/json")
+		switch q.Get("action") {
+		case "handshake":
+			_, _ = w.Write([]byte(`{"js":{"token":"tok-vod-1"}}`))
+		case "get_profile":
+			_, _ = w.Write([]byte(`{"js":{"id":"1"}}`))
+		case "get_categories":
+			if q.Get("type") != "vod" {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = w.Write([]byte(`{"js":[{"id":"*","title":"All"},{"id":"1","title":"Movies"},{"id":"2","title":"Docs"}]}`))
+		case "get_ordered_list":
+			if q.Get("type") != "vod" {
+				http.NotFound(w, r)
+				return
+			}
+			switch q.Get("p") {
+			case "1":
+				_, _ = w.Write([]byte(`{"js":{"total_items":2,"max_page_items":1,"data":[
+					{
+						"id":"10",
+						"name":"Interstellar",
+						"cmd":"/media/file_10.mpg",
+						"category_id":"1",
+						"screenshot_uri":"/posters/interstellar.jpg",
+						"description":"Space odyssey",
+						"year":"2014",
+						"rating_imdb":"8.7",
+						"time":"169"
+					}
+				]}}`))
+			case "2":
+				_, _ = w.Write([]byte(`{"js":{"total_items":2,"max_page_items":1,"data":[
+					{
+						"id":"11",
+						"name":"Planet Earth",
+						"cmd":"ffmpeg https://cdn.example.com/planet.mp4",
+						"category_id":"2",
+						"screenshot_uri":"https://cdn.example.com/planet.jpg",
+						"year":"2006",
+						"rating_kinopoisk":"9.2",
+						"time":60
+					}
+				]}}`))
+			default:
+				_, _ = w.Write([]byte(`{"js":{"total_items":2,"max_page_items":1,"data":[]}}`))
+			}
+		case "create_link":
+			lastCreateType = q.Get("type")
+			lastCreateCmd = q.Get("cmd")
+			switch q.Get("type") {
+			case "vod":
+				fmt.Fprintf(w, `{"js":{"cmd":"ffmpeg %s/stream/vod_10.mp4"}}`, "http://"+r.Host)
+			case "itv":
+				fmt.Fprintf(w, `{"js":{"cmd":"ffmpeg %s/stream/live_1.ts"}}`, "http://"+r.Host)
+			default:
+				http.NotFound(w, r)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := &model.Config{
+		ID:        "stalker-vod-1",
+		Type:      model.ConfigTypeStalker,
+		RemoteURL: srv.URL + "/c",
+		Password:  "00:1A:79:11:22:33",
+	}
+	res, err := FetchStalkerVOD(context.Background(), srv.Client(), cfg)
+	if err != nil {
+		t.Fatalf("FetchStalkerVOD error: %v", err)
+	}
+	if len(res.Items) != 2 {
+		t.Fatalf("got %d Stalker VOD items, want 2", len(res.Items))
+	}
+	if strings.Join(res.Categories, "|") != "Movies|Docs" {
+		t.Fatalf("Categories = %v, want [Movies Docs]", res.Categories)
+	}
+
+	m0 := res.Items[0]
+	if !m0.IsMediaVOD() || m0[model.KeyStalkerMediaType] != "vod" || m0[model.KeyStalkerCmd] != "/media/file_10.mpg" {
+		t.Fatalf("unexpected m0 Stalker VOD fields: %+v", m0)
+	}
+	if m0[model.KeyStalkerPortal] != cfg.RemoteURL || m0[model.KeyStalkerMAC] != "00:1A:79:11:22:33" {
+		t.Fatalf("missing portal/MAC on m0: %+v", m0)
+	}
+	if m0.TvgLogo() != srv.URL+"/posters/interstellar.jpg" || m0[model.KeyVODRating] != "8.7" || m0[model.KeyVODYear] != "2014" {
+		t.Fatalf("unexpected m0 artwork/meta: logo=%q rating=%q year=%q", m0.TvgLogo(), m0[model.KeyVODRating], m0[model.KeyVODYear])
+	}
+	if m0.MediaDuration() != 169*time.Minute {
+		t.Fatalf("m0 MediaDuration = %v, want 169m", m0.MediaDuration())
+	}
+
+	sc, err := NewStalkerClientForConfig(srv.Client(), cfg)
+	if err != nil {
+		t.Fatalf("NewStalkerClientForConfig error: %v", err)
+	}
+	resolvedVOD, err := sc.CreateLinkForMedia(context.Background(), m0[model.KeyStalkerCmd], "vod", "")
+	if err != nil {
+		t.Fatalf("CreateLinkForMedia(vod) error: %v", err)
+	}
+	if lastCreateType != "vod" || lastCreateCmd != "/media/file_10.mpg" || !strings.HasSuffix(resolvedVOD, "/stream/vod_10.mp4") {
+		t.Fatalf("unexpected VOD create_link: type=%q cmd=%q resolved=%q", lastCreateType, lastCreateCmd, resolvedVOD)
+	}
+
+	// Legacy live CreateLink stays 100% backward compatible (type=itv).
+	resolvedLive, err := sc.CreateLink(context.Background(), "ffrt http://example.com/ch1")
+	if err != nil {
+		t.Fatalf("CreateLink(itv) error: %v", err)
+	}
+	if lastCreateType != "itv" || !strings.HasSuffix(resolvedLive, "/stream/live_1.ts") {
+		t.Fatalf("unexpected ITV create_link: type=%q resolved=%q", lastCreateType, resolvedLive)
+	}
+}
+
+func TestStalkerFetchSeriesEmbeddedArrayAndNestedSeasons(t *testing.T) {
+	var gotSeriesCalls []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		w.Header().Set("Content-Type", "application/json")
+		switch q.Get("action") {
+		case "handshake":
+			_, _ = w.Write([]byte(`{"js":{"token":"tok-series-1"}}`))
+		case "get_profile":
+			_, _ = w.Write([]byte(`{"js":{"id":"1"}}`))
+		case "get_categories":
+			_, _ = w.Write([]byte(`{"js":[{"id":"*","title":"All"},{"id":"9","title":"Crime"}]}`))
+		case "get_ordered_list":
+			movieID := q.Get("movie_id")
+			seasonID := q.Get("season_id")
+			switch {
+			case movieID == "":
+				_, _ = w.Write([]byte(`{"js":{"total_items":2,"max_page_items":14,"data":[
+					{
+						"id":"77",
+						"name":"Breaking Bad",
+						"category_id":"9",
+						"screenshot_uri":"/posters/bb.jpg",
+						"description":"Chemistry teacher",
+						"actors":"Bryan Cranston",
+						"year":"2008",
+						"rating_imdb":"9.5"
+					},
+					{
+						"id":"88",
+						"name":"Nested Show",
+						"category_id":"9"
+					}
+				]}}`))
+			case movieID == "77" && seasonID == "":
+				// Pattern A1: seasons carry embedded `series: [1, 2, 3]` episode numbers.
+				_, _ = w.Write([]byte(`{"js":{"total_items":2,"max_page_items":14,"data":[
+					{"id":"77:2","name":"Season 2","cmd":"/media/bb_s2.mpg","series":[2,1]},
+					{"id":"77:1","name":"Season 1","cmd":"/media/bb_s1.mpg","series":[1,2,3]}
+				]}}`))
+			case movieID == "88" && seasonID == "":
+				// Pattern A2: season container requires a nested `season_id` request.
+				_, _ = w.Write([]byte(`{"js":{"total_items":1,"max_page_items":14,"data":[
+					{"id":"s1","name":"Season 1","is_season":true,"season_number":1}
+				]}}`))
+			case movieID == "88" && seasonID == "s1":
+				_, _ = w.Write([]byte(`{"js":{"total_items":2,"max_page_items":14,"data":[
+					{"id":"ep2","name":"Episode Two","cmd":"/media/n_ep2.mpg","series_number":2},
+					{"id":"ep1","name":"Episode One","cmd":"/media/n_ep1.mpg","series_number":1}
+				]}}`))
+			default:
+				_, _ = w.Write([]byte(`{"js":{"total_items":0,"data":[]}}`))
+			}
+		case "create_link":
+			gotSeriesCalls = append(gotSeriesCalls, q.Get("type")+":"+q.Get("cmd")+":"+q.Get("series"))
+			if q.Get("cmd") == "/media/bb_s1.mpg" && q.Get("type") == "series" {
+				fmt.Fprintf(w, `{"js":{"cmd":"http://%s/play/bb_s1_e%s.mp4"}}`, r.Host, q.Get("series"))
+				return
+			}
+			// Simulate a Ministra portal where type=series returns empty and type=vod resolves it.
+			if q.Get("cmd") == "/media/fallback_s1.mpg" {
+				if q.Get("type") == "series" {
+					_, _ = w.Write([]byte(`{"js":{"cmd":""}}`))
+					return
+				}
+				if q.Get("type") == "vod" {
+					fmt.Fprintf(w, `{"js":{"cmd":"http://%s/play/fallback_e%s.mp4"}}`, r.Host, q.Get("series"))
+					return
+				}
+			}
+			http.NotFound(w, r)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfg := &model.Config{
+		ID:        "stalker-series-1",
+		Type:      model.ConfigTypeStalker,
+		RemoteURL: srv.URL,
+		Password:  "00:1A:79:AA:BB:CC",
+	}
+
+	catalog, err := FetchStalkerSeries(context.Background(), srv.Client(), cfg)
+	if err != nil {
+		t.Fatalf("FetchStalkerSeries error: %v", err)
+	}
+	if len(catalog.Items) != 2 || catalog.Items[0].Name != "Breaking Bad" || catalog.Items[0].Cast != "Bryan Cranston" {
+		t.Fatalf("unexpected Stalker series catalog: %+v", catalog)
+	}
+
+	// Test Pattern A1 (embedded series array).
+	infoA1, err := FetchStalkerSeriesInfo(context.Background(), srv.Client(), cfg, catalog.Items[0])
+	if err != nil {
+		t.Fatalf("FetchStalkerSeriesInfo A1 error: %v", err)
+	}
+	if len(infoA1.Seasons) != 2 || infoA1.Seasons[0].SeasonNumber != 1 || infoA1.Seasons[1].SeasonNumber != 2 {
+		t.Fatalf("expected sorted seasons [1,2], got %+v", infoA1.Seasons)
+	}
+	if len(infoA1.Seasons[0].Episodes) != 3 || len(infoA1.Seasons[1].Episodes) != 2 {
+		t.Fatalf("unexpected episode counts: S1=%d S2=%d", len(infoA1.Seasons[0].Episodes), len(infoA1.Seasons[1].Episodes))
+	}
+	// Verify episodes sharing the same cmd still have distinct Keys and EntryIDs!
+	e1 := infoA1.Seasons[0].Episodes[0].Channel
+	e2 := infoA1.Seasons[0].Episodes[1].Channel
+	if e1[model.KeyStalkerMediaType] != "series" || e1[model.KeyStalkerSeries] != "1" || e2[model.KeyStalkerSeries] != "2" {
+		t.Fatalf("unexpected stalker series attrs: e1=%+v e2=%+v", e1, e2)
+	}
+	if !e1.IsMediaVOD() || e1.Key() == e2.Key() || e1.EntryID() == e2.EntryID() {
+		t.Fatalf("episodes with shared cmd must have distinct Key/EntryID: e1=(%s,%s) e2=(%s,%s)", e1.Key(), e1.EntryID(), e2.Key(), e2.EntryID())
+	}
+
+	// Test Pattern A2 (nested season_id fetch).
+	infoA2, err := FetchStalkerSeriesInfo(context.Background(), srv.Client(), cfg, catalog.Items[1])
+	if err != nil {
+		t.Fatalf("FetchStalkerSeriesInfo A2 error: %v", err)
+	}
+	if len(infoA2.Seasons) != 1 || len(infoA2.Seasons[0].Episodes) != 2 || infoA2.Seasons[0].Episodes[0].EpisodeNum != 1 {
+		t.Fatalf("unexpected Pattern A2 series info: %+v", infoA2)
+	}
+
+	// Test CreateLinkForMedia with type=series & series=<ep>, plus type=vod fallback.
+	sc, _ := NewStalkerClientForConfig(srv.Client(), cfg)
+	u1, err := sc.CreateLinkForMedia(context.Background(), "/media/bb_s1.mpg", "series", "2")
+	if err != nil || !strings.HasSuffix(u1, "/play/bb_s1_e2.mp4") {
+		t.Fatalf("CreateLinkForMedia(series, 2) got %q err=%v", u1, err)
+	}
+	u2, err := sc.CreateLinkForMedia(context.Background(), "/media/fallback_s1.mpg", "series", "3")
+	if err != nil || !strings.HasSuffix(u2, "/play/fallback_e3.mp4") {
+		t.Fatalf("CreateLinkForMedia(series fallback to vod) got %q err=%v", u2, err)
+	}
+	if len(gotSeriesCalls) < 3 || gotSeriesCalls[0] != "series:/media/bb_s1.mpg:2" {
+		t.Fatalf("unexpected create_link calls: %v", gotSeriesCalls)
+	}
+}
+
+func TestStalkerVODPaginationBoundsAndAuthRetry(t *testing.T) {
+	var pageRequests atomic.Int32
+	var createAttempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		w.Header().Set("Content-Type", "application/json")
+		switch q.Get("action") {
+		case "handshake":
+			_, _ = w.Write([]byte(`{"js":{"token":"fresh-tok"}}`))
+		case "get_profile":
+			_, _ = w.Write([]byte(`{"js":{"id":"1"}}`))
+		case "get_categories":
+			_, _ = w.Write([]byte(`{"js":[]}`))
+		case "get_ordered_list":
+			p := pageRequests.Add(1)
+			fmt.Fprintf(w, `{"js":{"total_items":9999,"max_page_items":1,"data":[{"id":"%d","name":"Movie %d","cmd":"/media/m%d.mpg"}]}}`, p, p, p)
+		case "create_link":
+			if createAttempts.Add(1) == 1 {
+				_, _ = w.Write([]byte(`"Authorization failed."`))
+				return
+			}
+			fmt.Fprintf(w, `{"js":{"cmd":"http://%s/vod/ok.mp4"}}`, r.Host)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	sc := &StalkerClient{
+		PortalURL:     srv.URL,
+		MAC:           "00:1A:79:00:00:01",
+		Client:        srv.Client(),
+		maxMediaPages: 3,
+	}
+	res, err := sc.FetchVOD(context.Background())
+	if err != nil {
+		t.Fatalf("FetchVOD bounded pagination error: %v", err)
+	}
+	if len(res.Items) != 3 || pageRequests.Load() != 3 {
+		t.Fatalf("expected bounded 3 pages / 3 items, got items=%d requests=%d", len(res.Items), pageRequests.Load())
+	}
+
+	// Verify auth error on CreateLinkForMedia renegotiates session and succeeds.
+	link, err := sc.CreateLinkForMedia(context.Background(), "/media/m1.mpg", "vod", "")
+	if err != nil || !strings.HasSuffix(link, "/vod/ok.mp4") || createAttempts.Load() != 2 {
+		t.Fatalf("expected auth retry on CreateLinkForMedia, link=%q attempts=%d err=%v", link, createAttempts.Load(), err)
+	}
+}

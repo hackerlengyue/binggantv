@@ -53,7 +53,7 @@ func (a *app) pageModalOpen() bool {
 	a.clearOrphanedBatchModals(extra)
 	if a.channelModalOpen || a.editChModalOpen || a.detailChModalOpen || a.catModalOpen ||
 		a.batchMoveModalOpen || a.configsBatchDeleteOpen || a.guideModalOpen || a.deleteConfirmOpen ||
-		a.lanModalOpen || extra.batchDeleteConfirmOpen {
+		a.lanModalOpen || extra.batchDeleteConfirmOpen || a.vodSeriesModalOpen() {
 		return true
 	}
 	if !a.hasConfigFormWindow() && (a.addModalOpen || a.editCfgModalOpen) {
@@ -2054,9 +2054,12 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 		return
 	}
 
-	// Ensure selectedFilter remains valid against non-banned categories.
-	if _, ok := a.toolbarFilterStatsFor(cfg).groupLabels[a.selectedFilter]; a.selectedFilter != "" && !ok {
-		a.selectedFilter = ""
+	// Ensure selectedFilter remains valid against non-banned categories (live mode only;
+	// VOD/Series validates selectedFilter against its own catalog categories).
+	if !a.isVODOrSeriesMode(cfg) {
+		if _, ok := a.toolbarFilterStatsFor(cfg).groupLabels[a.selectedFilter]; a.selectedFilter != "" && !ok {
+			a.selectedFilter = ""
+		}
 	}
 	q := strings.ToLower(strings.TrimSpace(a.searchQuery))
 	a.resetHomeGridScroll(pagesHomeScrollScope{configID: cfg.ID, filter: a.selectedFilter, query: q})
@@ -2075,6 +2078,14 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 			}
 		})
 		return
+	}
+
+	if a.configSupportsVODSeries(cfg) {
+		a.renderVODSeriesModeBar(c, cfg)
+		if a.isVODOrSeriesMode(cfg) {
+			a.renderVODSeriesContent(c, cfg)
+			return
+		}
 	}
 
 	// Optional Recently Played horizontal bar (configured under 通用 -> 标签栏).

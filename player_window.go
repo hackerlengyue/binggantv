@@ -2405,7 +2405,15 @@ func (a *app) currentPlaybackProgressID() (id, kind string) {
 	// Match the account requirements used to resolve a Stalker playback URL.
 	cmd, portal, mac, _, _ := a.stalkerParamsForChannel(cfg, activeCh)
 	if cmd != "" && portal != "" && mac != "" {
-		return "stalker:" + portal + "\x00" + strings.ToLower(mac) + "\x00" + cmd, "network"
+		base := "stalker:" + portal + "\x00" + strings.ToLower(mac) + "\x00" + cmd
+		mediaType, seriesEp := stalkerMediaParamsForChannel(activeCh)
+		if mediaType != "" && mediaType != "itv" {
+			base += "\x00type=" + mediaType
+		}
+		if seriesEp != "" {
+			base += "\x00series=" + seriesEp
+		}
+		return base, "network"
 	}
 	if u := a.activePlayerURL(); u != "" {
 		if hdrID != "" {
@@ -2817,8 +2825,10 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 	activeCh := a.activeRouteChannel()
 
 	stalkerCmd, stalkerPortal, stalkerMAC, stalkerEndpoint, stalkerToken := "", "", "", "", ""
+	stalkerMediaType, stalkerSeries := "", ""
 	if a.player.lookback == nil {
 		stalkerCmd, stalkerPortal, stalkerMAC, stalkerEndpoint, stalkerToken = a.stalkerParamsForChannel(cfg, activeCh)
+		stalkerMediaType, stalkerSeries = stalkerMediaParamsForChannel(activeCh)
 		if stalkerEndpoint != "" && source.CanonicalOrigin(stalkerEndpoint) != source.CanonicalOrigin(stalkerPortal) {
 			stalkerEndpoint = ""
 			stalkerToken = ""
@@ -3194,7 +3204,7 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 				if stalkerEndpoint != "" && stalkerToken != "" {
 					sc.SeedSession(stalkerEndpoint, stalkerToken)
 				}
-				resolvedURL, cErr := sc.CreateLink(loadCtx, stalkerCmd)
+				resolvedURL, cErr := sc.CreateLinkForMedia(loadCtx, stalkerCmd, stalkerMediaType, stalkerSeries)
 				if cErr != nil {
 					a.dispatchTo(winScopePlayer, func() {
 						if a.player.loadReqID != reqID {
@@ -3673,11 +3683,11 @@ func (a *app) xtreamPortalOriginForChannel(cfg *model.Config, ch model.Channel) 
 // to a third-party direct_source / playback origin.
 func (a *app) scopePlaybackHeadersForTarget(cfg *model.Config, ch model.Channel, targetURL, ref string, hdrs map[string]string) (string, map[string]string) {
 	portalOrigin := a.xtreamPortalOriginForChannel(cfg, ch)
-	if portalOrigin == "" {
+	if portalOrigin == "" || strings.TrimSpace(targetURL) == "" {
 		return ref, hdrs
 	}
 	targetOrigin := source.CanonicalOrigin(targetURL)
-	if targetOrigin == "" || targetOrigin == portalOrigin {
+	if targetOrigin == portalOrigin {
 		return ref, hdrs
 	}
 	return "", source.StripCredentialHeaders(hdrs)
@@ -3696,6 +3706,7 @@ func (a *app) dlnaCastTargetHeaders(cfg *model.Config, ch model.Channel, targetU
 // needs after the UI thread has scoped the headers.
 type dlnaCastStalkerRoute struct {
 	cmd, portal, mac, endpoint, token string
+	mediaType, series                 string
 	needResolve                       bool
 }
 
@@ -3711,6 +3722,7 @@ func (a *app) dlnaCastHeaderScoping(cfg *model.Config, ch model.Channel, rawURL,
 	castRef := ref
 	if a.player.lookback == nil && !isLocal {
 		stalker.cmd, stalker.portal, stalker.mac, stalker.endpoint, stalker.token = a.stalkerParamsForChannel(cfg, ch)
+		stalker.mediaType, stalker.series = stalkerMediaParamsForChannel(ch)
 		if stalker.endpoint != "" && source.CanonicalOrigin(stalker.endpoint) != source.CanonicalOrigin(stalker.portal) {
 			stalker.endpoint = ""
 			stalker.token = ""
@@ -7999,6 +8011,7 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 	rawURL, castRef, castHdrs, stalker := a.dlnaCastHeaderScoping(cfg, activeCh, rawURL, ref, hdrs, isLocal)
 	stalkerCmd, stalkerPortal, stalkerMAC := stalker.cmd, stalker.portal, stalker.mac
 	stalkerEndpoint, stalkerToken := stalker.endpoint, stalker.token
+	stalkerMediaType, stalkerSeries := stalker.mediaType, stalker.series
 	needStalkerResolve := stalker.needResolve
 
 	relayRequiredNotice := "当前频道需要经代理访问或发送自定义请求头，请开启「增强投屏」后再投屏"
@@ -8116,7 +8129,7 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 			if stalkerEndpoint != "" && stalkerToken != "" {
 				sc.SeedSession(stalkerEndpoint, stalkerToken)
 			}
-			resolvedURL, cErr := sc.CreateLink(castCtx, stalkerCmd)
+			resolvedURL, cErr := sc.CreateLinkForMedia(castCtx, stalkerCmd, stalkerMediaType, stalkerSeries)
 			if abortCast() {
 				return
 			}
@@ -8615,6 +8628,8 @@ type dlnaPreloadTarget struct {
 	stalkerMAC         string
 	stalkerEndpoint    string
 	stalkerToken       string
+	stalkerMediaType   string
+	stalkerSeries      string
 	client             *http.Client
 
 	// Header/proxy facts kept for the post-resolution relay requirement check.
@@ -8693,6 +8708,7 @@ func (a *app) resolveDLNANextPreload(idx int) (dlnaPreloadTarget, error) {
 		t.needStalkerResolve = true
 		t.stalkerCmd, t.stalkerPortal, t.stalkerMAC = stalkerCmd, portal, mac
 		t.stalkerEndpoint, t.stalkerToken = endpoint, token
+		t.stalkerMediaType, t.stalkerSeries = stalkerMediaParamsForChannel(ch)
 	}
 	relayTarget := dlnaCastRelayTarget{
 		URL:                t.rawURL,
@@ -8731,7 +8747,7 @@ func (a *app) resolveDLNAPreloadLink(ctx context.Context, t *dlnaPreloadTarget) 
 	if t.stalkerEndpoint != "" && t.stalkerToken != "" {
 		sc.SeedSession(t.stalkerEndpoint, t.stalkerToken)
 	}
-	resolved, err := sc.CreateLink(ctx, t.stalkerCmd)
+	resolved, err := sc.CreateLinkForMedia(ctx, t.stalkerCmd, t.stalkerMediaType, t.stalkerSeries)
 	if err != nil {
 		return "", nil, false, relayOptions, err
 	}

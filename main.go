@@ -2402,6 +2402,7 @@ func (a *app) shutdown() {
 	a.resetScanSave()
 	a.cancelSettingsEPGReload()
 	a.cancelASRModelDownload()
+	a.shutdownVODSeries()
 	if v, ok := pagesExtraByApp.LoadAndDelete(a); ok {
 		if extra, ok := v.(*pagesExtraState); ok && extra != nil {
 			extra.resetLogoDecodes()
@@ -3005,6 +3006,7 @@ func (a *app) resetActiveConfigChannelFocus() {
 func (a *app) resetActiveConfigViewState() {
 	a.resetActiveConfigChannelFocus()
 	a.resetChannelBatchViewState()
+	a.resetVODSeriesOnConfigSwitch()
 }
 
 // refreshCurrentContext implements the context-aware ⌘R shortcut: it refreshes
@@ -3016,9 +3018,14 @@ func (a *app) refreshCurrentContext() {
 	case "configs":
 		a.refreshAllConfigsAsync()
 	default:
-		if cfg := a.activeConfig(); cfg != nil && isConfigRefreshable(cfg) {
-			a.previewPaused = false
-			a.refreshConfigAsync(cfg)
+		if cfg := a.activeConfig(); cfg != nil {
+			if a.refreshActiveVODSeriesIfNeeded(cfg) {
+				return
+			}
+			if isConfigRefreshable(cfg) {
+				a.previewPaused = false
+				a.refreshConfigAsync(cfg)
+			}
 		}
 	}
 }
@@ -7945,7 +7952,8 @@ func (a *app) buildExportM3U(ctx context.Context, cfg *model.Config, channels []
 		}
 		linkCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 		defer cancel()
-		if u, err := client.CreateLink(linkCtx, cmd); err == nil && u != "" {
+		mediaType, seriesEp := stalkerMediaParamsForChannel(ch)
+		if u, err := client.CreateLinkForMedia(linkCtx, cmd, mediaType, seriesEp); err == nil && u != "" {
 			ch[model.KeyURL] = u
 		}
 	}
@@ -8865,9 +8873,12 @@ func (a *app) renderHomeToolbar(c *ui.Context, cfg *model.Config, pop *homeGroup
 
 	ui.Toolbar(c.Key("home-toolbar"), func() {
 		if isConfigRefreshable(cfg) {
-			if a.renderToolbarButton(c, "toolbar-refresh", tr("刷新"), tr("刷新当前配置"), "mod+r", lucide.RefreshCw(), a.busyMessage != "") {
-				a.previewPaused = false
-				a.refreshConfigAsync(cfg)
+			refreshBusy := a.busyMessage != "" || a.vodSeriesBusy(cfg)
+			if a.renderToolbarButton(c, "toolbar-refresh", tr("刷新"), tr("刷新当前配置"), "mod+r", lucide.RefreshCw(), refreshBusy) {
+				if !a.refreshActiveVODSeriesIfNeeded(cfg) {
+					a.previewPaused = false
+					a.refreshConfigAsync(cfg)
+				}
 			}
 		}
 
@@ -8952,8 +8963,8 @@ func (a *app) renderHomeToolbar(c *ui.Context, cfg *model.Config, pop *homeGroup
 func (a *app) renderHomeGroupPopover(c *ui.Context, cfg *model.Config, pop *homeGroupPopoverState, narrow bool) {
 	tr := i18n.Translator(a.settings.language)
 	tk := lobeTokens(c)
-	// Filter options and channel counts are cached per config generation.
-	stats := a.toolbarFilterStatsFor(cfg)
+	// Filter options and channel counts are cached per config generation (or sourced from VOD/Series).
+	stats := a.effectiveHomeToolbarFilterStats(cfg)
 	opts := stats.opts
 	groupCounts := stats.groupCounts
 	totalVisible := stats.totalVisible
@@ -9015,13 +9026,15 @@ func (a *app) renderHomeGroupPopover(c *ui.Context, cfg *model.Config, pop *home
 					}).Label(label).AutoFocus()
 					submitted = search.Submitted()
 				})
-				if action.Button(c.Key("home-group-edit"), tr("编辑分类"), action.ButtonProps{
-					Variant: action.Filled,
-					Size:    theme.Small,
-				}).Shrink(0).Clicked() {
-					pop.open = false
-					pop.query = ""
-					a.openCategoryManageModal(cfg)
+				if !a.isVODOrSeriesMode(cfg) {
+					if action.Button(c.Key("home-group-edit"), tr("编辑分类"), action.ButtonProps{
+						Variant: action.Filled,
+						Size:    theme.Small,
+					}).Shrink(0).Clicked() {
+						pop.open = false
+						pop.query = ""
+						a.openCategoryManageModal(cfg)
+					}
 				}
 			})
 			layout.Divider(c, layout.DividerProps{})

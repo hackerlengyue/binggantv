@@ -230,7 +230,8 @@ func redactStreamPath(path string) string {
 	changed := false
 	for i := 1; i+2 < len(segments); i++ {
 		segment, _ := url.PathUnescape(segments[i])
-		if strings.EqualFold(segment, "live") || strings.EqualFold(segment, "timeshift") {
+		if strings.EqualFold(segment, "live") || strings.EqualFold(segment, "timeshift") ||
+			strings.EqualFold(segment, "movie") || strings.EqualFold(segment, "series") {
 			segments[i+1], segments[i+2] = "REDACTED", "REDACTED"
 			changed = true
 			i += 2
