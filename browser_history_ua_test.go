@@ -1,0 +1,616 @@
+package main
+
+import (
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+
+	"binggantv/internal/browser"
+	"binggantv/internal/model"
+	"binggantv/internal/store"
+)
+
+func TestBrowserUASwitcherGlobalPerTabAndPersistence(t *testing.T) {
+	db := openMemoryStore(t)
+	a := newAppWithStore(db)
+	st := a.browserState()
+	tab1 := a.browserEnsureTab(st)
+	tab2 := a.browserNewTab(st)
+	a.browserActivateTab(st, tab1.id)
+
+	// Switch global UA to Mobile iPhone: persists to device-local browser_ua_v1 and updates both tabs.
+	if err := a.browserApplyUserAgent(st, tab1, browser.UAPresetMobileIOS, "", false); err != nil {
+		t.Fatalf("browserApplyUserAgent(mobile_ios): %v", err)
+	}
+	raw, _, err := db.GetSetting(browser.UASettingKey)
+	if err != nil {
+		t.Fatalf("GetSetting(browser_ua_v1): %v", err)
+	}
+	cfg := browser.ParseUAConfigJSON(raw)
+	if cfg.Preset != browser.UAPresetMobileIOS {
+		t.Fatalf("persisted UA preset = %q, want %q", cfg.Preset, browser.UAPresetMobileIOS)
+	}
+	if !strings.Contains(tab1.userAgent, "iPhone") || !strings.Contains(tab2.userAgent, "iPhone") {
+		t.Fatalf("tabs did not inherit global UA: tab1=%q tab2=%q", tab1.userAgent, tab2.userAgent)
+	}
+
+	// Per-tab override on tab2 isolates tab2 from global changes without overwriting persisted global UA.
+	if err := a.browserApplyUserAgent(st, tab2, browser.UAPresetDesktopChrome, "", true); err != nil {
+		t.Fatalf("browserApplyUserAgent(tab2 desktop_chrome): %v", err)
+	}
+	if !tab2.uaOverrideEnabled || !strings.Contains(tab2.userAgent, "Chrome/134") {
+		t.Fatalf("tab2 per-tab override failed: enabled=%v ua=%q", tab2.uaOverrideEnabled, tab2.userAgent)
+	}
+	if err := a.browserApplyUserAgent(st, tab1, browser.UAPresetMobileAndroid, "", false); err != nil {
+		t.Fatalf("browserApplyUserAgent(global android): %v", err)
+	}
+	if !strings.Contains(tab1.userAgent, "Android 15") {
+		t.Fatalf("tab1 did not update to Android: %q", tab1.userAgent)
+	}
+	if !strings.Contains(tab2.userAgent, "Chrome/134") || strings.Contains(tab2.userAgent, "Android 15") {
+		t.Fatalf("tab2 per-tab override was overwritten by global switch: %q", tab2.userAgent)
+	}
+
+	// Invalid custom UA rejected with error message and leaves active UA intact.
+	if err := a.browserApplyUserAgent(st, tab1, browser.UAPresetCustom, "Bad\r\nHeader", false); err == nil {
+		t.Fatal("expected control-char custom UA to fail")
+	}
+	if st.uaDraftErr == "" {
+		t.Fatal("expected inline validation error message on st.uaDraftErr")
+	}
+
+	// Valid literal custom UA persists and reloads into a fresh browser window state.
+	if err := a.browserApplyUserAgent(st, tab1, browser.UAPresetCustom, "KanKanBrowser/2.0 [0-9]", false); err != nil {
+		t.Fatalf("browserApplyUserAgent(custom): %v", err)
+	}
+	if tab1.userAgent != "KanKanBrowser/2.0 [0-9]" {
+		t.Fatalf("tab1 custom UA = %q", tab1.userAgent)
+	}
+	a.closeBrowserRuntime()
+	st2 := a.browserState()
+	a.ensureBrowserPrefs(st2)
+	if st2.uaPreset != browser.UAPresetCustom || st2.uaCustom != "KanKanBrowser/2.0 [0-9]" {
+		t.Fatalf("reloaded UA prefs = (%q, %q)", st2.uaPreset, st2.uaCustom)
+	}
+
+	// Pure Darwin default UA helper appends suffix once without double-appending.
+	const suffix = "Version/18.0 Safari/605.1.15"
+	bare := "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)"
+	if got := resolveDarwinDefaultUA(bare, suffix); got != bare+" "+suffix {
+		t.Fatalf("resolveDarwinDefaultUA(bare) = %q", got)
+	}
+	if got := resolveDarwinDefaultUA(bare+" "+suffix, suffix); got != bare+" "+suffix {
+		t.Fatalf("resolveDarwinDefaultUA(already has Safari/) = %q", got)
+	}
+}
+
+func TestBrowserHistoryRecordingPauseAndRestoreGuard(t *testing.T) {
+	oldDebounce := browserHistoryTitleDebounce
+	browserHistoryTitleDebounce = 0
+	t.Cleanup(func() { browserHistoryTitleDebounce = oldDebounce })
+
+	db := openMemoryStore(t)
+	a := newAppWithStore(db)
+	st := a.browserState()
+	tab := a.browserEnsureTab(st)
+
+	// 1. Committed navigation records sanitized http(s) URL; about:blank is ignored.
+	if !a.applyBrowserNavigation(st, tab, nil, 0, 0, "https://user:pass@stream.example.com/watch?v=99&token=secret#frag") {
+		t.Fatal("applyBrowserNavigation failed")
+	}
+	a.applyBrowserNavigation(st, tab, nil, 0, 0, "about:blank")
+	// Reset to real page so title update targets it.
+	a.applyBrowserNavigation(st, tab, nil, 0, 0, "https://stream.example.com/watch?v=99")
+	a.applyBrowserTitle(st, tab, nil, 0, 0, "Evening Live")
+
+	rows, err := db.ListBrowserHistory(10)
+	if err != nil {
+		t.Fatalf("ListBrowserHistory: %v", err)
+	}
+	if len(rows) != 1 || rows[0].URL != "https://stream.example.com/watch?v=99" || rows[0].Title != "Evening Live" || rows[0].VisitCount != 2 {
+		t.Fatalf("history after nav+title = %+v", rows)
+	}
+
+	// 2. SPA route change records new path/query, while fragment-only change does not.
+	a.browserSyncObservedURL(st, tab, nil, 0, "https://stream.example.com/watch?v=99#comments")
+	rows, _ = db.ListBrowserHistory(10)
+	if len(rows) != 1 || rows[0].VisitCount != 2 {
+		t.Fatalf("fragment-only change should not record visit: %+v", rows)
+	}
+	a.browserSyncObservedURL(st, tab, nil, 0, "https://stream.example.com/watch?v=100")
+	rows, _ = db.ListBrowserHistory(10)
+	if len(rows) != 2 {
+		t.Fatalf("SPA route change did not record visit: %+v", rows)
+	}
+
+	// 3. Pause recording persists browser_history_paused_v1 and blocks all writes.
+	a.browserSetHistoryPaused(st, true)
+	if v, _, _ := db.GetSetting(browser.HistoryPausedSettingKey); v != "1" {
+		t.Fatalf("browser_history_paused_v1 = %q, want 1", v)
+	}
+	a.applyBrowserNavigation(st, tab, nil, 0, 0, "https://private.example.com/secret-page")
+	a.applyBrowserTitle(st, tab, nil, 0, 0, "Private Title")
+	rows, _ = db.ListBrowserHistory(10)
+	if len(rows) != 2 {
+		t.Fatalf("paused history unexpectedly recorded visit: %+v", rows)
+	}
+
+	// 4. Resume recording, but storeRestorePending must still block writes cleanly.
+	a.browserSetHistoryPaused(st, false)
+	a.storeRestorePending.Store(true)
+	a.applyBrowserNavigation(st, tab, nil, 0, 0, "https://during-restore.example.com/")
+	a.storeRestorePending.Store(false)
+	rows, _ = db.ListBrowserHistory(10)
+	if len(rows) != 2 {
+		t.Fatalf("storeRestorePending did not block history write: %+v", rows)
+	}
+}
+
+func TestBrowserHistoryDrawerAndUASwitcherUI(t *testing.T) {
+	db := openMemoryStore(t)
+	now := time.Now()
+	if err := db.RecordBrowserHistory("https://news.example.com/live", "Morning News", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RecordBrowserHistory("https://sports.example.com/match?v=7", "Football Match", now.Add(-25*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	a := newAppWithStore(db)
+	st := a.browserState()
+	tt := ui.NewTester(a.browserWindowView, 1120, 720)
+
+	// Open Bookmarks first, then Cmd+Y must open History and close Bookmarks (mutual exclusion).
+	st.setShowBookmarks(true)
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.KeyY)
+	if !st.showHistory || st.showBookmarks || st.showSniffer {
+		t.Fatalf("Cmd+Y drawer state: history=%v bookmarks=%v sniffer=%v", st.showHistory, st.showBookmarks, st.showSniffer)
+	}
+	if !tt.Focused("搜索历史标题或网址") {
+		t.Fatal("Cmd+Y did not focus history search input")
+	}
+
+	// Filter history by query.
+	st.historyQuery = "football"
+	items := st.filteredBrowserHistoryItems(now)
+	entryCount := 0
+	for _, it := range items {
+		if !it.isHeader {
+			entryCount++
+			if it.entry.Title != "Football Match" {
+				t.Fatalf("unexpected filtered item: %+v", it.entry)
+			}
+		}
+	}
+	if entryCount != 1 {
+		t.Fatalf("filtered entry count = %d, want 1", entryCount)
+	}
+	st.historyQuery = ""
+	tt.Frame()
+
+	// Cmd+Shift+U opens UA popover; Escape closes UA popover first, leaving History drawer open!
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyU)
+	if !st.uaPopoverOpen {
+		t.Fatal("Cmd+Shift+U did not open UA popover")
+	}
+	tt.Key(0, ui.KeyEscape)
+	if st.uaPopoverOpen || !st.showHistory {
+		t.Fatalf("first Escape should close UA popover only: uaOpen=%v showHistory=%v", st.uaPopoverOpen, st.showHistory)
+	}
+
+	// History clear confirmation popover: Escape closes confirm popover before closing drawer.
+	st.historyClearConfirm = true
+	tt.Frame()
+	tt.Key(0, ui.KeyEscape)
+	if st.historyClearConfirm || !st.showHistory {
+		t.Fatalf("Escape should dismiss clear-confirm popover before drawer: confirm=%v showHistory=%v", st.historyClearConfirm, st.showHistory)
+	}
+
+	// Next Escape closes History drawer.
+	tt.Key(0, ui.KeyEscape)
+	if st.showHistory {
+		t.Fatal("Escape did not close History drawer")
+	}
+
+	// Re-open History drawer, delete one entry, then clear remaining entries.
+	tt.Key(ui.Cmd, ui.KeyY)
+	a.browserDeleteHistoryEntry(st, st.history[0].ID)
+	tt.Frame()
+	if len(st.history) != 1 {
+		t.Fatalf("after single delete, len(history) = %d, want 1", len(st.history))
+	}
+	a.browserClearHistory(st)
+	tt.Frame()
+	if len(st.history) != 0 {
+		t.Fatalf("after clear, len(history) = %d, want 0", len(st.history))
+	}
+}
+
+func browserTestDispatcher(a *app) chan func() {
+	updates := make(chan func(), 64)
+	a.dispatchFn = func(fn func()) { updates <- fn }
+	return updates
+}
+
+func waitBrowserTestJob(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("browser database queue did not advance")
+	}
+}
+
+func waitBrowserTestQueue(t *testing.T, a *app) {
+	t.Helper()
+	done := make(chan struct{})
+	if !a.queueBrowserStore(a.storeEpoch.Load(), func() func() {
+		close(done)
+		return nil
+	}, nil) {
+		t.Fatal("database queue rejected test barrier")
+	}
+	waitBrowserTestJob(t, done)
+}
+
+func flushBrowserTestUpdates(t *testing.T, a *app, updates chan func()) {
+	t.Helper()
+	for range 5 {
+		waitBrowserTestQueue(t, a)
+		if len(updates) == 0 {
+			return
+		}
+		for len(updates) > 0 {
+			(<-updates)()
+		}
+	}
+	t.Fatal("browser updates failed to settle")
+}
+
+func blockBrowserTestQueue(t *testing.T, a *app) func() {
+	t.Helper()
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+	if !a.queueBrowserStore(a.storeEpoch.Load(), func() func() {
+		close(started)
+		<-release
+		return nil
+	}, nil) {
+		t.Fatal("database queue rejected test blocker")
+	}
+	waitBrowserTestJob(t, started)
+	return unblock
+}
+
+func TestBrowserHistoryBlocksWritesDuringPreferenceLoadAndPause(t *testing.T) {
+	db := openMemoryStore(t)
+	if err := db.SetSetting(browser.HistoryPausedSettingKey, "1"); err != nil {
+		t.Fatal(err)
+	}
+	a := newAppWithStore(db)
+	st := a.browserState()
+	updates := browserTestDispatcher(a)
+	a.ensureBrowserPrefs(st)
+	waitBrowserTestQueue(t, a)
+	a.recordBrowserHistoryVisit(st, "https://before-prefs.example/", "")
+	a.browserSetHistoryPaused(st, false)
+	flushBrowserTestUpdates(t, a, updates)
+	if !st.prefsLoaded || !st.historyPaused {
+		t.Fatal("saved pause was bypassed before the preference read published")
+	}
+	a.recordBrowserHistoryVisit(st, "https://paused.example/", "")
+	a.browserSetHistoryPaused(st, false)
+	flushBrowserTestUpdates(t, a, updates)
+	unblock := blockBrowserTestQueue(t, a)
+	a.recordBrowserHistoryVisit(st, "https://queued-before-pause.example/", "")
+	a.browserSetHistoryPaused(st, true)
+	a.browserSetHistoryPaused(st, false)
+	a.recordBrowserHistoryVisit(st, "https://after-resume.example/", "")
+	unblock()
+	flushBrowserTestUpdates(t, a, updates)
+	rows, err := db.ListBrowserHistory(0)
+	if err != nil || len(rows) != 1 || rows[0].URL != "https://after-resume.example/" {
+		t.Fatalf("history after pause/resume = %+v, %v", rows, err)
+	}
+}
+
+func TestBrowserHistoryClearOrdersWritesAndDiscardsLoadedSnapshot(t *testing.T) {
+	db := openMemoryStore(t)
+	if err := db.RecordBrowserHistory("https://already-visited.example/", "", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	a := newAppWithStore(db)
+	st := a.browserState()
+	a.ensureBrowserPrefs(st)
+	updates := browserTestDispatcher(a)
+	a.refreshBrowserHistory(st)
+	waitBrowserTestQueue(t, a)
+	stale := <-updates
+
+	unblock := blockBrowserTestQueue(t, a)
+	a.recordBrowserHistoryVisit(st, "https://queued-before-clear.example/", "")
+	a.browserClearHistory(st)
+	stale()
+	if len(st.history) != 0 {
+		t.Fatalf("stale history read repopulated the drawer: %+v", st.history)
+	}
+	a.recordBrowserHistoryVisit(st, "https://post-clear.example/", "")
+	unblock()
+	flushBrowserTestUpdates(t, a, updates)
+	rows, err := db.ListBrowserHistory(0)
+	if err != nil || len(rows) != 1 || rows[0].URL != "https://post-clear.example/" ||
+		len(st.history) != 1 || st.history[0].URL != rows[0].URL {
+		t.Fatalf("clear ordering: DB = %+v, UI = %+v, error = %v", rows, st.history, err)
+	}
+}
+
+func TestBrowserPrefsPersistInOrderAcrossWindowReopen(t *testing.T) {
+	db := openMemoryStore(t)
+	a := newAppWithStore(db)
+	st := a.browserState()
+	a.ensureBrowserPrefs(st)
+	updates := browserTestDispatcher(a)
+	unblock := blockBrowserTestQueue(t, a)
+	tab := st.activeTab()
+	for _, preset := range []string{browser.UAPresetMobileAndroid, browser.UAPresetMobileIOS} {
+		if err := a.browserApplyUserAgent(st, tab, preset, "", false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.browserSetHistoryPaused(st, false)
+	a.browserSetHistoryPaused(st, true)
+	a.closeBrowserRuntime()
+	reopened := a.browserState()
+	a.ensureBrowserPrefs(reopened)
+	unblock()
+	flushBrowserTestUpdates(t, a, updates)
+	if !reopened.historyPaused || reopened.uaPreset != browser.UAPresetMobileIOS ||
+		!strings.Contains(reopened.activeTab().userAgent, "iPhone") {
+		t.Fatalf("reopened prefs: paused=%t, preset=%q, tab UA=%q",
+			reopened.historyPaused, reopened.uaPreset, reopened.activeTab().userAgent)
+	}
+}
+
+func TestBrowserPrefsDiscardOldEpochAndApplyToExistingTabs(t *testing.T) {
+	db := openMemoryStore(t)
+	a := newAppWithStore(db)
+	st := a.browserState()
+	normal := st.activeTab()
+	override := a.browserNewTab(st)
+	override.uaOverrideEnabled = true
+	override.uaOverridePreset = browser.UAPresetDesktopChrome
+	override.userAgent = browser.UAPresetByID(override.uaOverridePreset).UserAgent
+	if err := db.SetSetting(browser.UASettingKey, `{"preset":"mobile_android"}`); err != nil {
+		t.Fatal(err)
+	}
+	updates := browserTestDispatcher(a)
+	a.ensureBrowserPrefs(st)
+	waitBrowserTestQueue(t, a)
+	stale := <-updates
+	a.storeEpoch.Add(1)
+	if err := db.SetSetting(browser.UASettingKey, `{"preset":"mobile_ios"}`); err != nil {
+		t.Fatal(err)
+	}
+	a.ensureBrowserPrefs(st)
+	waitBrowserTestQueue(t, a)
+	(<-updates)()
+	stale()
+	if st.uaPreset != browser.UAPresetMobileIOS || !strings.Contains(normal.userAgent, "iPhone") ||
+		!strings.Contains(override.userAgent, "Chrome/") {
+		t.Fatalf("restored UA: preset=%q, new=%q, override=%q", st.uaPreset, normal.userAgent, override.userAgent)
+	}
+}
+
+func TestBrowserDefaultUAColdSwitchAndCache(t *testing.T) {
+	st := newBrowserWindowState()
+	const native = "Native/1.0"
+	const suffix = "Version/18.0 Safari/605.1.15"
+	const custom = "Custom/2.0"
+	current := custom
+	var calls []string
+	set := func(ua string) { calls = append(calls, ua); current = ua }
+	get := func() string {
+		if current == "" {
+			return native
+		}
+		return current
+	}
+	if got := st.applyNativeBrowserUA("", suffix, set, get); got != native+" "+suffix ||
+		len(calls) != 2 || calls[0] != "" {
+		t.Fatalf("cold switch: UA %q, native calls %q", got, calls)
+	}
+	calls = nil
+	if got := st.applyNativeBrowserUA(custom, suffix, set, get); got != custom || current != custom {
+		t.Fatalf("custom switch: UA %q, native UA %q", got, current)
+	}
+	if got := st.applyNativeBrowserUA("", suffix, set, get); got != native+" "+suffix ||
+		len(calls) != 2 || calls[1] != native+" "+suffix {
+		t.Fatalf("cached switch: UA %q, native calls %q", got, calls)
+	}
+	if got := newBrowserWindowState().applyNativeBrowserUA("", suffix, set, func() string { return "" }); !strings.Contains(got, "Safari/") {
+		t.Fatalf("default UA when WebKit does not report one = %q", got)
+	}
+}
+
+func TestBrowserUALiteralPlaybackAndBackup(t *testing.T) {
+	db := openMemoryStore(t)
+	a := newAppWithStore(db)
+	const literal = "TestBrowser/[0-9]"
+	ch := a.browserChannelFromStream(browser.SniffedStream{
+		URL: "https://media.example/watch.m3u8", UserAgent: literal,
+	})
+	expression := model.Channel{model.KeyURL: ch.URL(), model.KeyHTTPUserAgent: literal}
+	if ua, _, _ := a.resolveChannelHeaders(nil, expression); ua == literal {
+		t.Fatal("existing channel expression stopped evaluating")
+	}
+	if ua, _, _ := a.resolveChannelHeaders(nil, ch); ua != literal {
+		t.Fatalf("browser playback UA = %q, want %q", ua, literal)
+	}
+	ch[model.KeyHTTPHeader] = "User-Agent:"
+	explicitClear := model.Channel{model.KeyURL: ch.URL(), model.KeyHTTPHeader: ch[model.KeyHTTPHeader]}
+	if ua, _, _, cleared := a.resolveChannelHeadersWithClear(nil, ch); ua != literal || cleared {
+		t.Fatalf("literal override after an explicit clear = (%q, cleared=%t)", ua, cleared)
+	}
+	if ch.RequestHeaderIdentity() == explicitClear.RequestHeaderIdentity() {
+		t.Fatal("literal UA override and explicit clear share a request identity")
+	}
+	if _, err := db.ToggleFavorite(ch); err != nil {
+		t.Fatal(err)
+	}
+	backup, err := db.ExportBackup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ImportBackup(backup, store.BackupRestoreReplace); err != nil {
+		t.Fatal(err)
+	}
+	favorites, err := db.ListFavorites()
+	if err != nil || len(favorites) != 1 {
+		t.Fatalf("restored favorites = %+v, %v", favorites, err)
+	}
+	if ua, _, _ := a.resolveChannelHeaders(nil, favorites[0].Channel); ua != literal {
+		t.Fatalf("restored favorite UA = %q, want %q", ua, literal)
+	}
+}
+
+func TestBrowserHistoryDrainRecordsNativeSPARouteOnce(t *testing.T) {
+	db := openMemoryStore(t)
+	a := newAppWithStore(db)
+	st := a.browserState()
+	tab := st.activeTab()
+	tab.url, tab.committedURL = "https://spa.example/start", "https://spa.example/start"
+	apply := func(href, native string) {
+		t.Helper()
+		_, ok := a.applyBrowserDrainResult(st, browserDrainResult{
+			request: browserDrainRequest{tab: tab, pageURL: tab.url},
+			drain:   browser.SnifferDrain{Page: browser.SnifferPage{Href: href}},
+			liveURL: native,
+		})
+		if !ok {
+			t.Fatalf("drain did not apply for %s", href)
+		}
+	}
+	apply("https://spa.example/route", "https://spa.example/route")
+	a.browserSyncObservedURL(st, tab, nil, 0, "https://spa.example/route")
+	apply("https://spa.example/route#fragment", "https://spa.example/route#fragment")
+	apply("https://spa.example/forged", "https://spa.example/route")
+	a.browserSyncObservedURL(st, tab, nil, 0, "https://spa.example/route#fragment")
+	rows, err := db.ListBrowserHistory(0)
+	if err != nil || len(rows) != 1 || rows[0].URL != "https://spa.example/route" || rows[0].VisitCount != 1 {
+		t.Fatalf("SPA history = %+v, %v", rows, err)
+	}
+}
+
+func TestBrowserHistoryTitleRejectsSupersededTimerAndStoreEpoch(t *testing.T) {
+	db := openMemoryStore(t)
+	a := newAppWithStore(db)
+	st := a.browserState()
+	a.ensureBrowserPrefs(st)
+	tab := st.activeTab()
+	const url = "https://title.example/"
+	a.recordBrowserHistoryVisit(st, url, "Original")
+	epoch := st.prefsEpoch
+	gen := tab.historyTitleGen
+	tab.stopHistoryTitleTimerLocked()
+	a.finishBrowserHistoryTitle(st, tab, epoch, gen, st.historyPauseGen, url, "Superseded")
+	a.storeEpoch.Add(1)
+	a.ensureBrowserPrefs(st)
+	a.finishBrowserHistoryTitle(st, tab, epoch, tab.historyTitleGen, st.historyPauseGen, url, "Before restore")
+	rows, err := db.ListBrowserHistory(0)
+	if err != nil || len(rows) != 1 || rows[0].Title != "Original" {
+		t.Fatalf("stale timer updated history: %+v, %v", rows, err)
+	}
+	a.finishBrowserHistoryTitle(st, tab, st.prefsEpoch, tab.historyTitleGen, st.historyPauseGen, url, "Current")
+	rows, err = db.ListBrowserHistory(0)
+	if err != nil || len(rows) != 1 || rows[0].Title != "Current" {
+		t.Fatalf("current timer failed to update history: %+v, %v", rows, err)
+	}
+}
+
+func TestBrowserEscapeFindBeforeCustomUAAndHistory(t *testing.T) {
+	a := newAppWithStore(openMemoryStore(t))
+	st := a.browserState()
+	st.activeTab().url = "https://find.example/"
+	st.setShowHistory(true)
+	tt := ui.NewTester(a.browserWindowView, 1120, 720)
+	tt.Frame()
+	a.browserOpenFind(st)
+	tt.Frame()
+	tt.Key(ui.Cmd|ui.Shift, ui.KeyU)
+	if err := tt.Click("自定义 UA"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.Focused("自定义 UA") {
+		t.Fatal("custom UA input did not receive focus")
+	}
+	tt.Key(0, ui.KeyEscape)
+	if st.findOpen || !st.uaPopoverOpen || !st.showHistory {
+		t.Fatal("first Escape must dismiss Find")
+	}
+	tt.Key(0, ui.KeyEscape)
+	if st.uaPopoverOpen || !st.showHistory {
+		t.Fatal("second Escape must dismiss UA")
+	}
+	if err := a.store.RecordBrowserHistory("https://history.example/", "", time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	a.refreshBrowserHistory(st)
+	st.historyClearConfirm = true
+	tt.Frame()
+	a.browserOpenFind(st)
+	tt.Frame()
+	tt.Key(0, ui.KeyEscape)
+	if st.findOpen || !st.historyClearConfirm {
+		t.Fatal("Find must also precede the clear confirmation")
+	}
+	tt.Key(0, ui.KeyEscape)
+	if st.historyClearConfirm || !st.showHistory {
+		t.Fatal("next Escape must dismiss only the clear confirmation")
+	}
+	tt.Key(0, ui.KeyEscape)
+	if st.showHistory {
+		t.Fatal("Escape did not close history")
+	}
+}
+
+func TestBrowserHistoryCalendarDaysAcrossMidnightDST(t *testing.T) {
+	loc, err := time.LoadLocation("America/Santiago")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2024, 9, 8, 12, 0, 0, 0, loc)
+	for _, tc := range []struct {
+		when         time.Time
+		group, label string
+	}{
+		{time.Date(2024, 9, 8, 1, 5, 0, 0, loc), "今天", "01:05"},
+		{time.Date(2024, 9, 7, 23, 30, 0, 0, loc), "昨天", "23:30"},
+		{time.Date(2024, 9, 7, 0, 30, 0, 0, loc), "昨天", "00:30"},
+		{time.Date(2024, 9, 6, 23, 30, 0, 0, loc), "更早", "09-06"},
+	} {
+		if group, label := browserHistoryGroupAndTime(tc.when.UTC(), now); group != tc.group || label != tc.label {
+			t.Errorf("%s grouped as %s %s; want %s %s", tc.when, group, label, tc.group, tc.label)
+		}
+	}
+}
+
+func TestBrowserPrefsPersistenceFailureIsVisible(t *testing.T) {
+	db := openMemoryStore(t)
+	a := newAppWithStore(db)
+	st := a.browserState()
+	a.ensureBrowserPrefs(st)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a.browserSetHistoryPaused(st, true)
+	if !st.historyPaused || !st.statusErr {
+		t.Fatalf("failed pause save: paused=%t, error=%t", st.historyPaused, st.statusErr)
+	}
+}

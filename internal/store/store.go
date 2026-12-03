@@ -741,6 +741,7 @@ CREATE INDEX IF NOT EXISTS idx_playback_progress_lookup ON playback_progress(kin
 CREATE INDEX IF NOT EXISTS idx_favorites_order ON favorites(seq ASC, created_at DESC, key ASC);
 CREATE INDEX IF NOT EXISTS idx_browser_bookmarks_active ON browser_bookmarks(is_removed, position ASC);
 CREATE INDEX IF NOT EXISTS idx_configs_selected_order ON configs(archive, seq, created_at, id) WHERE selected != 0;
+CREATE INDEX IF NOT EXISTS idx_browser_history_recency ON browser_history(visited_at DESC, visited_at_ns DESC, visit_order DESC, id ASC);
 `
 	if _, err := tx.Exec(indexes); err != nil {
 		return fmt.Errorf("init indexes: %w", err)

@@ -42,6 +42,7 @@ import (
 	_ "golang.org/x/image/webp"
 	"golang.org/x/net/http/httpguts"
 
+	"binggantv/internal/browser"
 	"binggantv/internal/epg"
 	"binggantv/internal/i18n"
 	"binggantv/internal/model"
@@ -348,9 +349,18 @@ func (a *app) resolveChannelHeadersWithClearForTarget(cfg *model.Config, ch mode
 	if ch != nil {
 		applyLayer(source.ParseCustomHeaders(ch[model.KeyHTTPHeader]), nil)
 		if cu := strings.TrimSpace(ch[model.KeyHTTPUserAgent]); cu != "" {
-			deleteCI("User-Agent")
-			ua = a.resolveUA(cu)
-			uaCleared = false
+			var override string
+			var err error
+			if ch[model.KeyHTTPUserAgentLiteral] == "1" {
+				override, err = browser.ValidateCustomUA(ch[model.KeyHTTPUserAgent])
+			} else {
+				override = a.resolveUA(cu)
+			}
+			if err == nil {
+				deleteCI("User-Agent")
+				ua = override
+				uaCleared = false
+			}
 		}
 		if cr := strings.TrimSpace(ch[model.KeyHTTPReferrer]); cr != "" {
 			referer = cr

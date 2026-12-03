@@ -358,6 +358,9 @@ CREATE TABLE IF NOT EXISTS fusion_calibration (
 	if err := initBookmarksTable(tx); err != nil {
 		return err
 	}
+	if err := initBrowserHistoryTable(tx); err != nil {
+		return err
+	}
 	// Table creation only: canonicalizing legacy recently-played keys is a one-time data
 	// migration and runs from init's version-gated block, not on every open.
 	return nil

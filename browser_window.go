@@ -14,9 +14,8 @@ package main
 // generation it came from so Home, a crash or a replacement view cannot be overwritten by a stale
 // event.
 //
-// Window-specific state lives in browserStates, keyed by *app, so this file never touches the
-// app struct: window.go calls attachBrowserWindow when the window opens and cleanupBrowserState
-// (via closeBrowserRuntime) when it closes.
+// Window-specific state lives in browserStates, keyed by *app. window.go calls attachBrowserWindow
+// when the window opens and cleanupBrowserState (via closeBrowserRuntime) when it closes.
 
 import (
 	"bytes"
@@ -43,6 +42,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
+	"github.com/lobehub/lobe-mygo/pkg/choice"
 	"github.com/lobehub/lobe-mygo/pkg/display"
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
 	"github.com/lobehub/lobe-mygo/pkg/field"
@@ -54,6 +54,7 @@ import (
 	"binggantv/internal/browser"
 	"binggantv/internal/i18n"
 	"binggantv/internal/model"
+	"binggantv/internal/netx"
 	"binggantv/internal/parser/m3u"
 	"binggantv/internal/player"
 	"binggantv/internal/source"
@@ -101,6 +102,10 @@ var browserFindEvalTimeout = 2 * time.Second
 // not positive when the operation was scheduled. It is a constant, so a worker never falls back
 // to (or reads) the mutable package timeout after it was scheduled.
 const browserFindFallbackTimeout = 2 * time.Second
+
+// browserHistoryTitleDebounce coalesces rapid OnPageTitleUpdated callbacks on the same page
+// into one SQLite title update. Variable so headless tests can shorten it.
+var browserHistoryTitleDebounce = 250 * time.Millisecond
 
 // browserTab is one tab of the browser window: its page, address-bar draft and sniffed streams.
 // webView is nil on the start page (a tab has no native page until it navigates) and in headless
@@ -171,6 +176,13 @@ type browserTab struct {
 	stopGen            uint64
 	lastNavAt          time.Time
 	userAgent          string
+	uaGen              uint64
+	uaReloadPending    bool
+	uaOverrideEnabled  bool
+	uaOverridePreset   string
+	uaOverrideCustom   string
+	historyTitleTimer  *time.Timer
+	historyTitleGen    uint64
 	collector          *browser.StreamCollector
 	collectorRev       uint64
 	navStatus          string
@@ -228,6 +240,7 @@ type browserWindowState struct {
 	tabs              []*browserTab
 	activeTabID       string
 	showBookmarks     bool
+	showHistory       bool
 	showSniffer       bool
 	snifferDrawerOpen atomic.Bool
 	snifferFilter     string
@@ -241,8 +254,43 @@ type browserWindowState struct {
 	bookmarkWriting    bool
 	bookmarkWriteEpoch uint64
 	bookmarkErr        string
-	statusMsg          string
-	statusErr          bool
+
+	// Persistent device-local browser history state (excluded from v2 backups).
+	history             []model.BrowserHistoryEntry
+	historyRev          uint64
+	historyLoadSeq      uint64
+	historyLoaded       bool
+	historyLoading      bool
+	historyErr          string
+	historyPaused       bool
+	historyPauseGen     uint64
+	historyQuery        string
+	historyHandle       ui.Handle
+	historyFocusPending bool
+	historyClearConfirm bool
+	historyFilterRev    uint64
+	historyFilterQuery  string
+	historyFilterDayKey int64
+	historyFilterZone   *time.Location
+	historyFiltered     []browserHistoryListItem
+
+	// Device-local User-Agent switcher & browser preference state (excluded from v2 backups).
+	uaPreset        string
+	uaCustom        string
+	uaDraftPreset   string
+	uaDraftCustom   string
+	uaDraftTabOnly  bool
+	uaDraftErr      string
+	uaPopoverOpen   bool
+	uaCustomHandle  ui.Handle
+	darwinDefaultUA string
+	prefsLoaded     bool
+	prefsLoading    bool
+	prefsLoadFailed bool
+	prefsLoadSeq    uint64
+	prefsEpoch      uint64
+	statusMsg       string
+	statusErr       bool
 	// browserPlaySeq orders the window's Play actions. Reading the session's
 	// cookies can pump UI events, so a handoff that started an older Play must
 	// prove it is still the newest one before it mutes a tab or opens playback.
@@ -320,7 +368,11 @@ func newBrowserTab() *browserTab {
 }
 
 func newBrowserWindowState() *browserWindowState {
-	st := &browserWindowState{snifferFilter: "all"}
+	st := &browserWindowState{
+		snifferFilter: "all",
+		uaPreset:      browser.UAPresetDefault,
+		uaDraftPreset: browser.UAPresetDefault,
+	}
 	tab := newBrowserTab()
 	st.tabs = []*browserTab{tab}
 	st.activeTabID = tab.id
@@ -348,6 +400,7 @@ func (a *app) attachBrowserWindow(win *mygo.Window) {
 	st.mu.Unlock()
 	a.browserEnsureTab(st)
 	a.ensureBrowserBookmarks(st)
+	a.ensureBrowserPrefs(st)
 	if win != nil {
 		a.startBrowserSnifferPolling(st)
 	}
@@ -370,6 +423,10 @@ func (a *app) closeBrowserRuntime() {
 	st.mu.Lock()
 	st.bookmarkWriting = false
 	st.bookmarkLoading = false
+	st.historyLoading = false
+	st.prefsLoading = false
+	st.uaPopoverOpen = false
+	st.historyClearConfirm = false
 	st.closeBrowserFindLocked()
 	// No find worker may keep bookkeeping for a view of the closing window: the
 	// retired views must not stay in (or be reinserted into) the maps.
@@ -382,6 +439,7 @@ func (a *app) closeBrowserRuntime() {
 	for _, tab := range tabs {
 		tab.stopWebViewInitTimerLocked()
 		tab.stopHistoryTimerLocked()
+		tab.stopHistoryTitleTimerLocked()
 		if tab.webView != nil {
 			views = append(views, tab.webView)
 			tab.webView = nil
@@ -702,6 +760,9 @@ func (st *browserWindowState) setShowSniffer(open bool) {
 	st.snifferDrawerOpen.Store(open)
 	if open {
 		st.showBookmarks = false
+		st.showHistory = false
+		st.historyClearConfirm = false
+		st.uaPopoverOpen = false
 		st.wakeBrowserSniffer()
 	}
 }
@@ -714,6 +775,27 @@ func (a *app) wakeBrowserSniffer() {
 	}
 	if v, ok := browserStates.Load(a); ok {
 		v.(*browserWindowState).wakeBrowserSniffer()
+	}
+}
+
+func (st *browserWindowState) setShowBookmarks(open bool) {
+	st.showBookmarks = open
+	if open {
+		st.setShowSniffer(false)
+		st.showHistory = false
+		st.historyClearConfirm = false
+		st.uaPopoverOpen = false
+	}
+}
+
+func (st *browserWindowState) setShowHistory(open bool) {
+	st.showHistory = open
+	if open {
+		st.setShowSniffer(false)
+		st.showBookmarks = false
+		st.uaPopoverOpen = false
+	} else {
+		st.historyClearConfirm = false
 	}
 }
 
@@ -797,6 +879,7 @@ type browserDrainRequest struct {
 	webView     *mygo.WebView
 	viewGen     uint64
 	navGen      uint64
+	uaGen       uint64
 	pageURL     string
 	title       string
 	userAgent   string
@@ -1109,13 +1192,26 @@ var browserFocusView = func(wv *mygo.WebView) {
 	}
 }
 
-// browserUserAgentOf reads the page's user agent, which its sniffed streams carry, without
-// touching a view that is gone.
-func browserUserAgentOf(wv *mygo.WebView) string {
+// browserGetViewUserAgent and browserSetViewUserAgent wrap MyGo's WebView UA
+// accessors as replaceable hooks so headless unit tests can assert UA switching.
+var browserGetViewUserAgent = func(wv *mygo.WebView) string {
 	if wv == nil || wv.IsDestroyed() {
 		return ""
 	}
 	return wv.Page().UserAgent()
+}
+
+var browserSetViewUserAgent = func(wv *mygo.WebView, ua string) {
+	if wv == nil || wv.IsDestroyed() {
+		return
+	}
+	wv.Page().SetUserAgent(ua)
+}
+
+// browserUserAgentOf reads the page's user agent, which its sniffed streams carry, without
+// touching a view that is gone.
+func browserUserAgentOf(wv *mygo.WebView) string {
+	return browserGetViewUserAgent(wv)
 }
 
 // snifferRequest snapshots the active tab and its page for a drain. ok is false when the window
@@ -1136,6 +1232,7 @@ func (st *browserWindowState) snifferRequest() (browserDrainRequest, bool) {
 		webView:   tab.webView,
 		viewGen:   tab.viewGen,
 		navGen:    tab.navGen,
+		uaGen:     tab.uaGen,
 		pageURL:   tab.url,
 		title:     tab.title,
 		userAgent: tab.userAgent,
@@ -1426,7 +1523,7 @@ func (a *app) runBrowserDrainWith(st *browserWindowState, req browserDrainReques
 		if ua := browserUserAgentOf(req.webView); ua != "" {
 			req.userAgent = ua
 			st.mu.Lock()
-			if st.viewCurrentLocked(req.tab, req.webView, req.viewGen) {
+			if st.browserDrainCurrentLocked(req) {
 				req.tab.userAgent = ua
 			}
 			st.mu.Unlock()
@@ -1507,7 +1604,7 @@ func (st *browserWindowState) browserDrainCurrent(req browserDrainRequest) bool 
 func (st *browserWindowState) browserDrainCurrentLocked(req browserDrainRequest) bool {
 	return !st.closed && st.activeTabLocked() == req.tab &&
 		st.viewCurrentLocked(req.tab, req.webView, req.viewGen) &&
-		!req.tab.snifferReloading && req.tab.navGen == req.navGen && req.tab.snifferResetGen == req.resetGen &&
+		!req.tab.snifferReloading && !req.tab.uaReloadPending && req.tab.uaGen == req.uaGen && req.tab.navGen == req.navGen && req.tab.snifferResetGen == req.resetGen &&
 		(req.seq == 0 || st.drainSeq == req.seq)
 }
 
@@ -1565,7 +1662,13 @@ func (a *app) applyBrowserDrainResult(st *browserWindowState, res browserDrainRe
 		return 0, false
 	}
 	st.mu.Lock()
-	defer st.mu.Unlock()
+	var visitedURL string
+	defer func() {
+		st.mu.Unlock()
+		if visitedURL != "" {
+			a.recordBrowserHistoryVisit(st, visitedURL, "")
+		}
+	}()
 	if !st.browserDrainCurrentLocked(req) {
 		return 0, false
 	}
@@ -1576,6 +1679,11 @@ func (a *app) applyBrowserDrainResult(st *browserWindowState, res browserDrainRe
 		return 0, false
 	}
 	page := res.drain.Page
+	pageKey := browser.SnifferPageKey(page.Href)
+	if page.Href != "" && res.liveURL != "" && pageKey != browser.SnifferPageKey(res.liveURL) {
+		// A page-provided route can lag behind the native URL or be forged.
+		return 0, true
+	}
 	if tab.stopped {
 		observed := page
 		if observed.Href == "" {
@@ -1612,7 +1720,6 @@ func (a *app) applyBrowserDrainResult(st *browserWindowState, res browserDrainRe
 		}
 		sameRoute := page.Href == tab.url
 		if !sameRoute {
-			pageKey := browser.SnifferPageKey(page.Href)
 			sameRoute = pageKey == browser.SnifferPageKey(tab.url)
 			if !sameRoute && ((req.pageURL != tab.url && pageKey == browser.SnifferPageKey(req.pageURL)) ||
 				(tab.loading && sameDocument && page.Epoch == previous.Epoch)) {
@@ -1629,6 +1736,9 @@ func (a *app) applyBrowserDrainResult(st *browserWindowState, res browserDrainRe
 		}
 		// URL updates clear the collector on a route change. Document and epoch
 		// changes also retire captures if the address stayed the same.
+		if !sameRoute {
+			visitedURL = res.liveURL
+		}
 		st.updateBrowserPageURLLocked(tab, page.Href)
 		// The page reported its own route while it was the live document, so the committed URL
 		// advances with it: a later fragment navigation must compare against the new route.
@@ -1800,9 +1910,14 @@ func (a *app) browserActivateTab(st *browserWindowState, id string) {
 			break
 		}
 	}
+	var reloadTab *browserTab
 	if changed {
 		st.addressFocus = ""
 		st.statusMsg, st.statusErr = "", false
+		st.uaPopoverOpen = false
+		if tab := st.activeTabLocked(); tab != nil && tab.uaReloadPending {
+			reloadTab = tab
+		}
 	}
 	if changed && st.findOpen {
 		if prev != nil {
@@ -1815,6 +1930,9 @@ func (a *app) browserActivateTab(st *browserWindowState, id string) {
 		st.cancelBrowserDrainFor(prev)
 		if prevWV != nil {
 			st.stopBrowserFind(prevWV)
+		}
+		if reloadTab != nil {
+			a.browserReloadPage(st, reloadTab, false)
 		}
 		if hasLiveTarget {
 			st.wakeBrowserSniffer()
@@ -1900,12 +2018,14 @@ func (a *app) browserCloseTab(st *browserWindowState, id string) {
 	closed := st.tabs[idx]
 	closed.stopWebViewInitTimerLocked()
 	closed.stopHistoryTimerLocked()
+	closed.stopHistoryTitleTimerLocked()
 	wv := closed.webView
 	wasActive := st.activeTabLocked() == closed
 	if wasActive || st.addressFocus == closed.id {
 		st.addressFocus = ""
 	}
 	wake := false
+	var reloadTab *browserTab
 	st.pruneBrowserFindViewLocked(wv)
 	closed.webView = nil
 	closed.snifferBridge = nil
@@ -1915,6 +2035,7 @@ func (a *app) browserCloseTab(st *browserWindowState, id string) {
 	st.tabs = append(st.tabs[:idx:idx], st.tabs[idx+1:]...)
 	if wasActive {
 		st.statusMsg, st.statusErr = "", false
+		st.uaPopoverOpen = false
 		st.closeBrowserFindLocked()
 		switch {
 		case len(st.tabs) == 0:
@@ -1928,11 +2049,17 @@ func (a *app) browserCloseTab(st *browserWindowState, id string) {
 		}
 		active := st.activeTabLocked()
 		wake = active != nil && active.webView != nil && !active.webView.IsDestroyed()
+		if active != nil && active.uaReloadPending {
+			reloadTab = active
+		}
 	}
 	st.mu.Unlock()
 	st.cancelBrowserDrainFor(closed)
 	if wv != nil && !wv.IsDestroyed() {
 		wv.Destroy()
+	}
+	if reloadTab != nil {
+		a.browserReloadPage(st, reloadTab, false)
 	}
 	if wake {
 		st.wakeBrowserSniffer()
@@ -2294,6 +2421,7 @@ func (a *app) browserSyncObservedURL(st *browserWindowState, tab *browserTab, wv
 		st.mu.Unlock()
 		return
 	}
+	prevURL := tab.url
 	st.updateBrowserPageURLLocked(tab, liveURL)
 	// A page that moved itself will not commit a new document, so the live
 	// view's report is the committed document. It also settles a reload guard
@@ -2302,6 +2430,9 @@ func (a *app) browserSyncObservedURL(st *browserWindowState, tab *browserTab, wv
 	tab.committedURL = liveURL
 	tab.snifferReloading = false
 	st.mu.Unlock()
+	if browser.SnifferPageKey(prevURL) != browser.SnifferPageKey(liveURL) {
+		a.recordBrowserHistoryVisit(st, liveURL, "")
+	}
 	a.browserScheduleNavRefresh(st, tab, wv, viewGen)
 }
 
@@ -2333,6 +2464,7 @@ func (a *app) browserEnsureWebView(st *browserWindowState, tab *browserTab, targ
 	}
 	existing := tab.webView
 	zoom := browserTabZoomLocked(tab)
+	effectiveUA, effectivePreset := st.effectiveTabUALocked(tab)
 	st.mu.Unlock()
 	if existing != nil && !existing.IsDestroyed() {
 		a.browserMarkLoading(st, tab)
@@ -2343,6 +2475,11 @@ func (a *app) browserEnsureWebView(st *browserWindowState, tab *browserTab, targ
 	// replaces must never be presentable by the page that replaces it, and the bridge is only
 	// committed onto the tab once the view exists, together with it (BUG-117).
 	bridge := browser.NewSnifferBridge()
+	// Always pass UserAgentSuffix: "" because MyGo's SetUserAgent appends
+	// UserAgentSuffix to non-empty custom UAs on all platforms, which would
+	// otherwise corrupt Chrome / iPhone / Android / Custom UAs. The macOS
+	// desktop Safari token for the Default preset is applied cleanly right
+	// after NewWebView below.
 	wv, err := win.NewWebView(mygo.WebViewOptions{
 		URL: "",
 		Page: mygo.PageOptions{
@@ -2353,7 +2490,8 @@ func (a *app) browserEnsureWebView(st *browserWindowState, tab *browserTab, targ
 			SwipeNavigation:  true,
 			PinchZoom:        true,
 			ZoomFactor:       zoom,
-			UserAgentSuffix:  browserDesktopUASuffix(),
+			UserAgent:        effectiveUA,
+			UserAgentSuffix:  "",
 			Autoplay:         mygo.AutoplayAllow,
 		},
 		BackgroundColor: "light-dark(#f8f8f8, #0d0d0d)",
@@ -2375,8 +2513,19 @@ func (a *app) browserEnsureWebView(st *browserWindowState, tab *browserTab, targ
 	st.mu.Lock()
 	if st.viewCurrentLocked(tab, wv, gen) {
 		tab.snifferBridge = bridge
+		tab.userAgent = effectiveUA
 	}
 	st.mu.Unlock()
+	if suffix := browserDesktopUASuffix(); effectivePreset == browser.UAPresetDefault && suffix != "" {
+		ua := st.applyNativeBrowserUA("", suffix,
+			func(ua string) { browserSetViewUserAgent(wv, ua) },
+			func() string { return browserUserAgentOf(wv) })
+		st.mu.Lock()
+		if st.viewCurrentLocked(tab, wv, gen) {
+			tab.userAgent = ua
+		}
+		st.mu.Unlock()
+	}
 	a.bindBrowserWebView(st, tab, wv, gen)
 	if runtime.GOOS == "windows" {
 		// NewWebView returns before WebView2 creates the environment and
@@ -2406,6 +2555,14 @@ func (tab *browserTab) stopHistoryTimerLocked() {
 		tab.historyTimer.Stop()
 		tab.historyTimer = nil
 	}
+}
+
+func (tab *browserTab) stopHistoryTitleTimerLocked() {
+	if tab.historyTitleTimer != nil {
+		tab.historyTitleTimer.Stop()
+		tab.historyTitleTimer = nil
+	}
+	tab.historyTitleGen++
 }
 
 func (a *app) expireBrowserWebViewInit(st *browserWindowState, tab *browserTab, wv *mygo.WebView, viewGen uint64) {
@@ -2465,6 +2622,7 @@ func browserAdoptWebView(st *browserWindowState, tab *browserTab, wv *mygo.WebVi
 	tab.stopWebViewInitTimerLocked()
 	st.pruneBrowserFindViewLocked(tab.webView)
 	tab.webView = wv
+	tab.uaReloadPending = false
 	tab.viewGen++
 	gen := tab.viewGen
 	tab.loading = true
@@ -2669,8 +2827,12 @@ func (a *app) bindBrowserWebView(st *browserWindowState, tab *browserTab, wv *my
 		title := browserOneLine(e.Title)
 		epoch := st.browserCallbackEpoch(tab)
 		a.dispatchTo(winScopeBrowser, func() {
-			if a.applyBrowserTitle(st, tab, wv, viewGen, epoch, title) {
+			st.mu.Lock()
+			current := st.callbackCurrentLocked(tab, wv, viewGen, epoch)
+			st.mu.Unlock()
+			if current {
 				a.browserSyncLivePageURL(st, tab, wv, viewGen)
+				a.applyBrowserTitle(st, tab, wv, viewGen, epoch, title)
 			}
 		})
 	})
@@ -2885,10 +3047,19 @@ func (a *app) applyBrowserNavigation(st *browserWindowState, tab *browserTab, wv
 	if st.findOpen && st.activeTabLocked() == tab {
 		st.clearBrowserFindLocked()
 	}
+	prevCommitted := tab.committedURL
+	recordedURL := ""
+	recordedTitle := ""
 	if trimmed := strings.TrimSpace(rawURL); trimmed != "" {
 		st.updateBrowserPageURLLocked(tab, trimmed)
 		// A commit replaces the document the view shows, so the committed URL follows it.
 		tab.committedURL = tab.url
+		if shouldAllowBrowserNavigation(trimmed) && !strings.EqualFold(trimmed, "about:blank") {
+			recordedURL = trimmed
+			if browser.SnifferPageKey(prevCommitted) == browser.SnifferPageKey(trimmed) {
+				recordedTitle = tab.title
+			}
+		}
 	}
 	tab.navGen++
 	tab.loading = true
@@ -2899,6 +3070,9 @@ func (a *app) applyBrowserNavigation(st *browserWindowState, tab *browserTab, wv
 	tab.attachErr = ""
 	tab.navStatus = ""
 	st.mu.Unlock()
+	if recordedURL != "" {
+		a.recordBrowserHistoryVisit(st, recordedURL, recordedTitle)
+	}
 	st.cancelBrowserDrainFor(tab)
 	return true
 }
@@ -2942,11 +3116,17 @@ func (a *app) applyBrowserTitle(st *browserWindowState, tab *browserTab, wv *myg
 		return false
 	}
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	if !st.callbackCurrentLocked(tab, wv, viewGen, stopGen) {
+		st.mu.Unlock()
 		return false
 	}
 	tab.title = title
+	committed := tab.committedURL
+	paused := st.historyPaused
+	st.mu.Unlock()
+	if !paused && committed != "" && strings.TrimSpace(title) != "" {
+		a.scheduleBrowserHistoryTitleUpdate(st, tab, committed, title)
+	}
 	return true
 }
 
@@ -2961,6 +3141,7 @@ func (a *app) browserNavigateHome(st *browserWindowState, tab *browserTab) {
 	st.mu.Lock()
 	tab.stopWebViewInitTimerLocked()
 	tab.stopHistoryTimerLocked()
+	tab.stopHistoryTitleTimerLocked()
 	wv := tab.webView
 	st.pruneBrowserFindViewLocked(wv)
 	tab.webView = nil
@@ -2985,6 +3166,7 @@ func (a *app) browserNavigateHome(st *browserWindowState, tab *browserTab) {
 	tab.canGoBack = false
 	tab.canGoForward = false
 	tab.userAgent = ""
+	tab.uaReloadPending = false
 	tab.lastNavAt = time.Time{}
 	tab.attachErr = ""
 	tab.navStatus = ""
@@ -3156,6 +3338,7 @@ func (a *app) browserReloadPage(st *browserWindowState, tab *browserTab, ignoreC
 }
 
 func (st *browserWindowState) prepareBrowserReloadLocked(tab *browserTab, live bool) {
+	tab.uaReloadPending = false
 	browserClearCollectedStreamsLocked(tab)
 	tab.snifferAckID = ""
 	tab.snifferResetPending = false
@@ -4013,6 +4196,688 @@ func (a *app) runBrowserBookmarkMutation(st *browserWindowState, failure, succes
 	run()
 }
 
+// Device-local browser preferences (UA switcher & history pause) and persistent history.
+
+// resolveDarwinDefaultUA appends the desktop Safari token on macOS when the native WKWebView
+// default UA omits "Safari/". Exposed as a pure helper so tests can verify it on every OS.
+func resolveDarwinDefaultUA(base, suffix string) string {
+	base = strings.TrimSpace(base)
+	if base == "" {
+		return ""
+	}
+	if suffix != "" && !strings.Contains(base, "Safari/") {
+		return base + " " + suffix
+	}
+	return base
+}
+
+func browserUAValidationErrorText(language string, err error) string {
+	switch {
+	case err == nil:
+		return ""
+	case errors.Is(err, browser.ErrCustomUAEmpty):
+		return i18n.T(language, "自定义 User-Agent 不能为空")
+	case errors.Is(err, browser.ErrCustomUATooLong):
+		return i18n.Tf(language, "自定义 User-Agent 长度不能超过 %d 字节", browser.MaxCustomUALen)
+	case errors.Is(err, browser.ErrCustomUAControlChar):
+		return i18n.T(language, "User-Agent 不能包含控制字符")
+	default:
+		return err.Error()
+	}
+}
+
+// effectiveTabUALocked returns the effective literal UA string and normalized preset ID for tab.
+// st.mu must be held.
+func (st *browserWindowState) effectiveTabUALocked(tab *browserTab) (ua string, preset string) {
+	if tab != nil && tab.uaOverrideEnabled {
+		return browser.ResolveUA(tab.uaOverridePreset, tab.uaOverrideCustom)
+	}
+	return browser.ResolveUA(st.uaPreset, st.uaCustom)
+}
+
+// applyNativeBrowserUA resolves the desktop default from the native default, including
+// when the view was created with an override and no default has been cached yet.
+func (st *browserWindowState) applyNativeBrowserUA(ua, defaultSuffix string, set func(string), get func() string) string {
+	if ua == "" && defaultSuffix != "" {
+		st.mu.Lock()
+		ua = st.darwinDefaultUA
+		st.mu.Unlock()
+		if ua == "" {
+			set("")
+			ua = resolveDarwinDefaultUA(get(), defaultSuffix)
+			if ua == "" {
+				// Older WebKit runtimes can withhold the default UA before the first load.
+				ua = browser.UAPresetByID(browser.UAPresetDesktopSafari).UserAgent
+			}
+			st.mu.Lock()
+			if st.darwinDefaultUA == "" {
+				st.darwinDefaultUA = ua
+			}
+			ua = st.darwinDefaultUA
+			st.mu.Unlock()
+		}
+	}
+	set(ua)
+	return ua
+}
+
+// Browser database jobs run in admission order, even across a browser window reopen.
+type browserStoreQueue struct {
+	mu      sync.Mutex
+	running bool
+	jobs    []func()
+}
+
+func (a *app) queueBrowserStore(epoch uint64, work func() func(), onSkip func()) bool {
+	if !a.browserStoreCurrent(epoch) || !a.beginStoreWrite() {
+		return false
+	}
+	job := func() {
+		defer a.endStoreWrite()
+		a.storeRestoreMu.RLock()
+		var publish func()
+		if a.browserStoreCurrent(epoch) {
+			publish = work()
+		}
+		a.storeRestoreMu.RUnlock()
+		if publish != nil || onSkip != nil {
+			a.dispatchTo(winScopeBrowser, func() {
+				if publish != nil && a.browserStoreCurrent(epoch) {
+					publish()
+				} else if onSkip != nil {
+					onSkip()
+				}
+			})
+		}
+	}
+	queue := &a.browserStoreQueue
+	queue.mu.Lock()
+	queue.jobs = append(queue.jobs, job)
+	if queue.running {
+		queue.mu.Unlock()
+		return true
+	}
+	queue.running = true
+	queue.mu.Unlock()
+	drain := func() {
+		for {
+			queue.mu.Lock()
+			if len(queue.jobs) == 0 {
+				queue.jobs = nil
+				queue.running = false
+				queue.mu.Unlock()
+				return
+			}
+			next := queue.jobs[0]
+			queue.jobs[0] = nil
+			queue.jobs = queue.jobs[1:]
+			queue.mu.Unlock()
+			next()
+		}
+	}
+	if a.hasDispatcher() {
+		go drain()
+	} else {
+		drain()
+	}
+	return true
+}
+
+func (a *app) browserStoreCurrent(epoch uint64) bool {
+	return !a.isShuttingDown() && !a.storeRestorePending.Load() && a.storeEpoch.Load() == epoch
+}
+
+func (st *browserWindowState) browserPrefsReadyLocked(epoch uint64) bool {
+	return !st.closed && st.prefsLoaded && st.prefsEpoch == epoch
+}
+
+func (a *app) ensureBrowserPrefs(st *browserWindowState) {
+	epoch := a.storeEpoch.Load()
+	if !a.browserStoreCurrent(epoch) {
+		return
+	}
+	st.mu.Lock()
+	if st.closed || st.prefsEpoch == epoch && (st.prefsLoaded || st.prefsLoading || st.prefsLoadFailed) {
+		st.mu.Unlock()
+		return
+	}
+	st.prefsLoadSeq++
+	seq := st.prefsLoadSeq
+	st.prefsEpoch = epoch
+	st.prefsLoaded = false
+	st.prefsLoadFailed = false
+	db := a.store
+	st.prefsLoading = db != nil
+	st.prefsLoaded = db == nil
+	st.mu.Unlock()
+	if db == nil {
+		return
+	}
+
+	resetLoading := func() {
+		st.mu.Lock()
+		if st.prefsLoadSeq == seq {
+			st.prefsLoading = false
+		}
+		st.mu.Unlock()
+	}
+	if !a.queueBrowserStore(epoch, func() func() {
+		st.mu.Lock()
+		current := !st.closed && st.prefsLoadSeq == seq
+		st.mu.Unlock()
+		if !current {
+			return nil
+		}
+		rawUA, _, uaErr := db.GetSetting(browser.UASettingKey)
+		rawPaused, _, pauseErr := db.GetSetting(browser.HistoryPausedSettingKey)
+		return func() {
+			st.mu.Lock()
+			if st.closed || st.prefsLoadSeq != seq {
+				st.mu.Unlock()
+				return
+			}
+			st.prefsLoading = false
+			if err := errors.Join(uaErr, pauseErr); err != nil {
+				st.prefsLoadFailed = true
+				st.mu.Unlock()
+				st.setStatus(a.locText("本地存储不可用")+" ("+err.Error()+")", true)
+				return
+			}
+			tabs := st.snapshotBrowserUAsLocked()
+			cfg := browser.ParseUAConfigJSON(rawUA)
+			st.uaPreset, st.uaCustom = cfg.Preset, cfg.Custom
+			st.resetBrowserUADraftLocked(st.activeTabLocked())
+			st.historyPaused = strings.TrimSpace(rawPaused) == "1"
+			st.prefsLoaded = true
+			needHistoryRefresh := st.showHistory || st.historyLoaded
+			st.mu.Unlock()
+			a.applyBrowserUATargets(st, tabs)
+			if needHistoryRefresh {
+				a.refreshBrowserHistory(st)
+			}
+		}
+	}, resetLoading) {
+		resetLoading()
+	}
+}
+
+func (a *app) retryBrowserPrefs(st *browserWindowState) {
+	st.mu.Lock()
+	st.prefsLoadFailed = false
+	st.mu.Unlock()
+	a.ensureBrowserPrefs(st)
+}
+
+func (a *app) persistBrowserSetting(st *browserWindowState, epoch uint64, key, val string) {
+	db := a.store
+	if db == nil {
+		return
+	}
+	a.queueBrowserStore(epoch, func() func() {
+		err := db.SetSetting(key, val)
+		if err == nil {
+			return nil
+		}
+		return func() {
+			st.mu.Lock()
+			closed := st.closed
+			st.mu.Unlock()
+			if !closed {
+				st.setStatus(a.locText("本地存储不可用")+" ("+err.Error()+")", true)
+			}
+		}
+	}, nil)
+}
+
+func (a *app) browserToggleUAPopover(st *browserWindowState, tab *browserTab) {
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	opening := !st.uaPopoverOpen
+	st.uaPopoverOpen = opening
+	if opening {
+		st.historyClearConfirm = false
+		st.resetBrowserUADraftLocked(tab)
+	}
+	st.mu.Unlock()
+	if opening {
+		a.retryBrowserPrefs(st)
+	}
+}
+
+func (st *browserWindowState) resetBrowserUADraftLocked(tab *browserTab) {
+	st.uaDraftErr = ""
+	st.uaDraftTabOnly = tab != nil && tab.uaOverrideEnabled
+	if st.uaDraftTabOnly {
+		st.uaDraftPreset = browser.NormalizeUAPreset(tab.uaOverridePreset)
+		st.uaDraftCustom = tab.uaOverrideCustom
+	} else {
+		st.uaDraftPreset = browser.NormalizeUAPreset(st.uaPreset)
+		st.uaDraftCustom = st.uaCustom
+	}
+}
+
+type browserTabUA struct {
+	tab *browserTab
+	ua  string
+}
+
+func (st *browserWindowState) snapshotBrowserUAsLocked() []browserTabUA {
+	tabs := make([]browserTabUA, 0, len(st.tabs))
+	for _, tab := range st.tabs {
+		ua, _ := st.effectiveTabUALocked(tab)
+		tabs = append(tabs, browserTabUA{tab: tab, ua: ua})
+	}
+	return tabs
+}
+
+func (a *app) applyBrowserUATargets(st *browserWindowState, previous []browserTabUA) {
+	for _, old := range previous {
+		tab := old.tab
+		st.mu.Lock()
+		ua, _ := st.effectiveTabUALocked(tab)
+		wv := tab.webView
+		st.mu.Unlock()
+		if ua == old.ua {
+			continue
+		}
+		live := wv != nil && !wv.IsDestroyed()
+		if live {
+			ua = st.applyNativeBrowserUA(ua, browserDesktopUASuffix(),
+				func(ua string) { browserSetViewUserAgent(wv, ua) },
+				func() string { return browserUserAgentOf(wv) })
+		}
+		st.mu.Lock()
+		tab.userAgent = ua
+		tab.uaGen++
+		tab.uaReloadPending = live && strings.TrimSpace(tab.url) != ""
+		browserClearCollectedStreamsLocked(tab)
+		reloadNow := tab.uaReloadPending && tab == st.activeTabLocked()
+		st.mu.Unlock()
+		if reloadNow {
+			a.browserReloadPage(st, tab, false)
+		}
+	}
+}
+
+// browserApplyUserAgent applies a preset or literal custom User-Agent either to the active tab
+// (tabOnly == true) or as the persisted window-wide default (tabOnly == false), updating live
+// views, clearing/updating tab.userAgent for sniffed streams, and reloading the active tab.
+func (a *app) browserApplyUserAgent(st *browserWindowState, tab *browserTab, preset, custom string, tabOnly bool) error {
+	if st == nil {
+		return nil
+	}
+	preset = browser.NormalizeUAPreset(preset)
+	if preset == browser.UAPresetCustom {
+		cleaned, err := browser.ValidateCustomUA(custom)
+		if err != nil {
+			st.mu.Lock()
+			st.uaDraftErr = browserUAValidationErrorText(a.settings.language, err)
+			st.mu.Unlock()
+			return err
+		}
+		custom = cleaned
+	}
+
+	a.ensureBrowserPrefs(st)
+	epoch := a.storeEpoch.Load()
+	st.mu.Lock()
+	if !a.browserStoreCurrent(epoch) || !st.browserPrefsReadyLocked(epoch) {
+		st.mu.Unlock()
+		return nil
+	}
+	tabs := st.snapshotBrowserUAsLocked()
+	st.uaDraftErr = ""
+	if tabOnly && tab != nil {
+		tab.uaOverrideEnabled = true
+		tab.uaOverridePreset = preset
+		tab.uaOverrideCustom = ""
+		if preset == browser.UAPresetCustom {
+			tab.uaOverrideCustom = custom
+		}
+	} else {
+		st.uaPreset = preset
+		if preset == browser.UAPresetCustom {
+			st.uaCustom = custom
+			st.uaDraftCustom = custom
+		}
+		st.uaDraftPreset = preset
+		if tab != nil {
+			tab.uaOverrideEnabled = false
+			tab.uaOverridePreset = ""
+			tab.uaOverrideCustom = ""
+		}
+	}
+	cfg := browser.UAConfig{Preset: st.uaPreset, Custom: st.uaCustom}
+	st.uaPopoverOpen = false
+	st.mu.Unlock()
+
+	st.setStatus(a.locText("已切换 User-Agent"), false)
+	if !tabOnly || tab == nil {
+		encoded, err := browser.MarshalUAConfigJSON(cfg)
+		if err != nil {
+			return err
+		}
+		a.persistBrowserSetting(st, epoch, browser.UASettingKey, encoded)
+	}
+	a.applyBrowserUATargets(st, tabs)
+	return nil
+}
+
+// Persistent browser history (device-local SQLite table browser_history).
+
+type browserHistoryListItem struct {
+	isHeader   bool
+	headerKey  string
+	entry      model.BrowserHistoryEntry
+	displayURL string
+	timeLabel  string
+}
+
+func browserHistoryDayKey(t time.Time) int64 {
+	return int64(t.Year())*10000 + int64(t.Month())*100 + int64(t.Day())
+}
+
+func browserHistoryGroupAndTime(visitedAt, now time.Time) (groupKey string, timeLabel string) {
+	lt := visitedAt.In(now.Location())
+	yesterday := time.Date(now.Year(), now.Month(), now.Day()-1, 0, 0, 0, 0, time.UTC)
+	switch browserHistoryDayKey(lt) {
+	case browserHistoryDayKey(now):
+		return "今天", lt.Format("15:04")
+	case browserHistoryDayKey(yesterday):
+		return "昨天", lt.Format("15:04")
+	default:
+		return "更早", lt.Format("01-02")
+	}
+}
+
+func (st *browserWindowState) filteredBrowserHistoryItems(now time.Time) []browserHistoryListItem {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	dayKey := browserHistoryDayKey(now)
+	q := strings.ToLower(strings.TrimSpace(st.historyQuery))
+	if st.historyFilterRev == st.historyRev && st.historyFilterQuery == q && st.historyFilterDayKey == dayKey && st.historyFilterZone == now.Location() && st.historyFiltered != nil {
+		return st.historyFiltered
+	}
+	items := make([]browserHistoryListItem, 0, len(st.history)+3)
+	lastGroup := ""
+	for _, entry := range st.history {
+		displayURL := redactDisplayURL(store.RedactBrowserDisplayURL(entry.URL))
+		if q != "" {
+			if !strings.Contains(strings.ToLower(entry.Title), q) &&
+				!strings.Contains(strings.ToLower(entry.Host), q) &&
+				!strings.Contains(strings.ToLower(entry.URL), q) &&
+				!strings.Contains(strings.ToLower(displayURL), q) {
+				continue
+			}
+		}
+		groupKey, timeLabel := browserHistoryGroupAndTime(entry.VisitedAt, now)
+		if groupKey != lastGroup {
+			items = append(items, browserHistoryListItem{
+				isHeader:  true,
+				headerKey: groupKey,
+			})
+			lastGroup = groupKey
+		}
+		items = append(items, browserHistoryListItem{
+			entry:      entry,
+			displayURL: displayURL,
+			timeLabel:  timeLabel,
+		})
+	}
+	st.historyFilterRev = st.historyRev
+	st.historyFilterQuery = q
+	st.historyFilterDayKey = dayKey
+	st.historyFilterZone = now.Location()
+	st.historyFiltered = items
+	return items
+}
+
+func (a *app) ensureBrowserHistory(st *browserWindowState) {
+	st.mu.Lock()
+	started := st.historyLoaded || st.historyLoading
+	st.mu.Unlock()
+	if !started {
+		a.refreshBrowserHistory(st)
+	}
+}
+
+func (a *app) refreshBrowserHistory(st *browserWindowState) {
+	if a.isShuttingDown() || a.storeRestorePending.Load() {
+		return
+	}
+	tr := i18n.Translator(a.settings.language)
+	db := a.store
+	st.mu.Lock()
+	epoch := a.storeEpoch.Load()
+	if st.closed {
+		st.mu.Unlock()
+		return
+	}
+	st.historyLoadSeq++
+	seq := st.historyLoadSeq
+	if db == nil {
+		st.historyLoading = false
+		st.history = nil
+		st.historyRev++
+		st.historyErr = tr("本地存储不可用")
+		st.mu.Unlock()
+		return
+	}
+	st.historyLoading = true
+	st.historyErr = ""
+	st.mu.Unlock()
+
+	resetLoading := func() {
+		st.mu.Lock()
+		if st.historyLoadSeq == seq {
+			st.historyLoading = false
+		}
+		st.mu.Unlock()
+	}
+	if !a.queueBrowserStore(epoch, func() func() {
+		st.mu.Lock()
+		current := !st.closed && st.historyLoadSeq == seq
+		st.mu.Unlock()
+		if !current {
+			return nil
+		}
+		list, err := db.ListBrowserHistory(store.MaxBrowserHistory)
+		return func() {
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			if st.closed || st.historyLoadSeq != seq {
+				return
+			}
+			st.historyLoading = false
+			if err != nil {
+				st.historyLoaded = false
+				st.historyErr = tr("读取历史记录失败：") + err.Error()
+				return
+			}
+			st.history = list
+			st.historyRev++
+			st.historyLoaded = true
+			st.historyErr = ""
+		}
+	}, resetLoading) {
+		resetLoading()
+	}
+}
+
+func (a *app) recordBrowserHistoryVisit(st *browserWindowState, rawURL, title string) {
+	if st == nil || a.store == nil {
+		return
+	}
+	a.ensureBrowserPrefs(st)
+	epoch := a.storeEpoch.Load()
+	st.mu.Lock()
+	pauseGen := st.historyPauseGen
+	canRecord := st.browserPrefsReadyLocked(epoch) && !st.historyPaused
+	st.mu.Unlock()
+	if !canRecord {
+		return
+	}
+	visitedAt := time.Now()
+	a.queueBrowserHistoryWrite(st, epoch, pauseGen, func(db *store.Store, guard func() bool) error {
+		return db.RecordBrowserHistory(rawURL, title, visitedAt, guard)
+	})
+}
+
+func (a *app) queueBrowserHistoryWrite(st *browserWindowState, epoch, pauseGen uint64, write func(*store.Store, func() bool) error) {
+	db := a.store
+	if db == nil {
+		return
+	}
+	a.queueBrowserStore(epoch, func() func() {
+		canRecord := func() bool {
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			return a.browserStoreCurrent(epoch) && st.browserPrefsReadyLocked(epoch) && !st.historyPaused && st.historyPauseGen == pauseGen
+		}
+		if !canRecord() || write(db, canRecord) != nil {
+			return nil
+		}
+		return func() {
+			st.mu.Lock()
+			shouldRefresh := !st.closed && (st.showHistory || st.historyLoaded)
+			st.mu.Unlock()
+			if shouldRefresh {
+				a.refreshBrowserHistory(st)
+			}
+		}
+	}, nil)
+}
+
+func (a *app) scheduleBrowserHistoryTitleUpdate(st *browserWindowState, tab *browserTab, committedURL, title string) {
+	epoch := a.storeEpoch.Load()
+	if !a.browserStoreCurrent(epoch) || a.store == nil {
+		return
+	}
+	st.mu.Lock()
+	if !st.browserPrefsReadyLocked(epoch) || st.historyPaused || !st.hasTabLocked(tab) {
+		st.mu.Unlock()
+		return
+	}
+	tab.stopHistoryTitleTimerLocked()
+	gen, pauseGen := tab.historyTitleGen, st.historyPauseGen
+	delay := browserHistoryTitleDebounce
+	finish := func() {
+		a.finishBrowserHistoryTitle(st, tab, epoch, gen, pauseGen, committedURL, title)
+	}
+	if delay > 0 {
+		tab.historyTitleTimer = time.AfterFunc(delay, func() {
+			a.dispatchTo(winScopeBrowser, finish)
+		})
+		st.mu.Unlock()
+		return
+	}
+	st.mu.Unlock()
+	finish()
+}
+
+func (a *app) finishBrowserHistoryTitle(st *browserWindowState, tab *browserTab, epoch, gen, pauseGen uint64, url, title string) {
+	st.mu.Lock()
+	valid := !st.closed && st.hasTabLocked(tab) && tab.historyTitleGen == gen
+	if valid {
+		tab.historyTitleTimer = nil
+	}
+	st.mu.Unlock()
+	if valid {
+		a.queueBrowserHistoryWrite(st, epoch, pauseGen, func(db *store.Store, guard func() bool) error {
+			return db.UpdateBrowserHistoryTitle(url, title, guard)
+		})
+	}
+}
+
+func (a *app) browserSetHistoryPaused(st *browserWindowState, paused bool) {
+	if st == nil {
+		return
+	}
+	a.ensureBrowserPrefs(st)
+	epoch := a.storeEpoch.Load()
+	st.mu.Lock()
+	if !a.browserStoreCurrent(epoch) || !st.browserPrefsReadyLocked(epoch) {
+		st.mu.Unlock()
+		return
+	}
+	st.historyPauseGen++
+	st.historyPaused = paused
+	if paused {
+		for _, t := range st.tabs {
+			t.stopHistoryTitleTimerLocked()
+		}
+	}
+	st.mu.Unlock()
+	val, status := "0", "已恢复记录浏览历史"
+	if paused {
+		val, status = "1", "已暂停记录浏览历史"
+	}
+	st.setStatus(a.locText(status), false)
+	a.persistBrowserSetting(st, epoch, browser.HistoryPausedSettingKey, val)
+}
+
+func (a *app) browserDeleteHistoryEntry(st *browserWindowState, id string) {
+	a.mutateBrowserHistory(st, "删除历史记录失败：", "", func(db *store.Store) error {
+		return db.DeleteBrowserHistory(id)
+	})
+}
+
+func (a *app) browserClearHistory(st *browserWindowState) {
+	if st == nil {
+		return
+	}
+	st.historyClearConfirm = false
+	a.mutateBrowserHistory(st, "清空历史记录失败：", "历史记录已清空", (*store.Store).ClearBrowserHistory)
+}
+
+func (a *app) mutateBrowserHistory(st *browserWindowState, failure, success string, change func(*store.Store) error) {
+	epoch := a.storeEpoch.Load()
+	if st == nil || !a.browserStoreCurrent(epoch) {
+		return
+	}
+	db := a.store
+	if db == nil {
+		st.setStatus(a.locText("本地存储不可用"), true)
+		return
+	}
+	st.mu.Lock()
+	st.historyLoadSeq++
+	st.historyLoading = false
+	st.mu.Unlock()
+	a.queueBrowserStore(epoch, func() func() {
+		err := change(db)
+		return func() {
+			st.mu.Lock()
+			closed := st.closed
+			st.mu.Unlock()
+			if closed {
+				return
+			}
+			if err != nil {
+				st.setStatus(a.locText(failure)+err.Error(), true)
+			} else if success != "" {
+				st.setStatus(a.locText(success), false)
+			}
+			a.refreshBrowserHistory(st)
+		}
+	}, nil)
+}
+
+func (a *app) browserToggleHistoryDrawer(st *browserWindowState) {
+	if st == nil {
+		return
+	}
+	opening := !st.showHistory
+	st.setShowHistory(opening)
+	if opening {
+		st.historyFocusPending = true
+		a.retryBrowserPrefs(st)
+		a.ensureBrowserHistory(st)
+	}
+}
+
 // Sniffed streams → player and configs.
 
 // browserChannelFromStream builds a playable channel that keeps the page's Referer and UA, which
@@ -4028,6 +4893,11 @@ func browserChannelForStream(stream browser.SniffedStream, tr func(string) strin
 		model.KeyURL:           stream.URL,
 		model.KeyGroupTitle:    tr("嗅探浏览器"),
 		model.KeyHTTPUserAgent: strings.TrimSpace(stream.UserAgent),
+	}
+	// Dedicated channel UAs retain expression support. A captured browser UA
+	// already went over the wire and must be replayed literally.
+	if netx.HasUAExpressionSyntax(ch[model.KeyHTTPUserAgent]) {
+		ch[model.KeyHTTPUserAgentLiteral] = "1"
 	}
 	if referer != "" {
 		ch[model.KeyHTTPReferrer] = referer
@@ -5561,6 +6431,7 @@ func (a *app) browserWindowView(c *ui.Context) {
 	st.snifferDrawerOpen.Store(st.showSniffer)
 	tab := a.browserEnsureTab(st)
 	a.ensureBrowserBookmarks(st)
+	a.ensureBrowserPrefs(st)
 	a.bindBrowserWindowShortcuts(c, st)
 
 	ui.Row(c.Key("browser-win-root")).Fill().Children(func() {
@@ -5573,6 +6444,9 @@ func (a *app) browserWindowView(c *ui.Context) {
 			}, func() {
 				if st.showBookmarks {
 					a.renderBrowserBookmarksDrawer(c, st, tk, tr)
+				}
+				if st.showHistory {
+					a.renderBrowserHistoryDrawer(c, st, tk, tr)
 				}
 				if st.showSniffer {
 					a.renderBrowserSnifferDrawer(c, st, tab, tk, tr)
@@ -5678,6 +6552,18 @@ func (a *app) bindBrowserWindowShortcuts(c *ui.Context, st *browserWindowState) 
 		}
 		st.setShowSniffer(!st.showSniffer)
 	})
+	c.OnShortcut(ui.Cmd, ui.KeyY, func() {
+		if c.ShortcutRepeated() {
+			return
+		}
+		a.browserToggleHistoryDrawer(st)
+	})
+	c.OnShortcut(ui.Cmd|ui.Shift, ui.KeyU, func() {
+		if c.ShortcutRepeated() {
+			return
+		}
+		a.browserToggleUAPopover(st, st.activeTab())
+	})
 	// Zoom in / out / reset (per-tab, clamped 50%..200%).
 	c.OnShortcut(ui.Cmd, ui.KeyEqual, func() {
 		a.browserZoomBy(st, st.activeTab(), browserZoomStep)
@@ -5741,25 +6627,55 @@ func (a *app) bindBrowserWindowShortcuts(c *ui.Context, st *browserWindowState) 
 		stepFind(true, true)
 	})
 	c.OnShortcut(0, ui.KeyEscape, func() {
-		if c.ShortcutRepeated() {
-			return
+		if !c.ShortcutRepeated() {
+			a.browserEscapeOrStop(st)
 		}
-		st.mu.Lock()
-		findOpen := st.findOpen
-		st.mu.Unlock()
-		if findOpen {
-			a.browserCloseFind(st)
-			return
+	})
+}
+
+// browserEscape is shared by the window and any focused inputs that consume Escape.
+func (a *app) browserEscape(st *browserWindowState) bool {
+	st.mu.Lock()
+	findOpen := st.findOpen
+	uaOpen := st.uaPopoverOpen
+	clearConfirm := st.historyClearConfirm
+	if !findOpen {
+		if uaOpen {
+			st.uaPopoverOpen = false
+			st.uaDraftErr = ""
+		} else if clearConfirm {
+			st.historyClearConfirm = false
 		}
-		if st.showBookmarks || st.showSniffer {
-			st.showBookmarks = false
-			st.setShowSniffer(false)
-			return
+	}
+	st.mu.Unlock()
+	if findOpen {
+		a.browserCloseFind(st)
+		return true
+	}
+	if uaOpen || clearConfirm {
+		return true
+	}
+	if st.showBookmarks || st.showSniffer || st.showHistory {
+		wasHistory := st.showHistory
+		st.setShowBookmarks(false)
+		st.setShowSniffer(false)
+		st.setShowHistory(false)
+		if wasHistory {
+			if tab := st.activeTab(); tab != nil {
+				browserFocusView(tab.webView)
+			}
 		}
+		return true
+	}
+	return false
+}
+
+func (a *app) browserEscapeOrStop(st *browserWindowState) {
+	if !a.browserEscape(st) {
 		if tab := st.activeTab(); tab != nil && tab.loading {
 			a.browserStopLoading(st, tab)
 		}
-	})
+	}
 }
 
 // renderBrowserTabBar draws the tab strip integrated into the inset titlebar with drag space,
@@ -5905,7 +6821,7 @@ func (a *app) renderBrowserToolbar(c *ui.Context, st *browserWindowState, tab *b
 				}).Label(tr("地址栏")).FillWidth()
 				in.Bind(&st.addressHandle).FocusBind(&st.addressFocus, tab.id)
 				st.addressHandle.OnShortcut(c, 0, ui.KeyEscape, func() {
-					if c.ShortcutRepeated() {
+					if c.ShortcutRepeated() || a.browserEscape(st) {
 						return
 					}
 					st.mu.Lock()
@@ -5940,6 +6856,7 @@ func (a *app) renderBrowserToolbar(c *ui.Context, st *browserWindowState, tab *b
 			if muteBtn.Clicked() {
 				a.browserToggleMute(st, tab)
 			}
+			a.renderBrowserUASwitcher(c, st, tab, tk, tr)
 			starBtn := action.ActionIcon(c.Key("bw-star"), lucide.Star(), action.ActionIconProps{
 				Variant:   action.ActionIconBorderless,
 				BlockSize: 28,
@@ -5958,10 +6875,22 @@ func (a *app) renderBrowserToolbar(c *ui.Context, st *browserWindowState, tab *b
 				Color: tk.TextSecondary,
 			}, func() {
 				if lobeActionIcon(c, lucide.Bookmark(), tr("书签"), st.showBookmarks, false) {
-					st.showBookmarks = !st.showBookmarks
-					if st.showBookmarks {
-						st.setShowSniffer(false)
-					}
+					st.setShowBookmarks(!st.showBookmarks)
+				}
+			}).AlignSelf(ui.Center)
+			st.mu.Lock()
+			historyPaused := st.historyPaused
+			st.mu.Unlock()
+			historyTooltip := tr("历史记录 (Cmd+Y)")
+			if historyPaused {
+				historyTooltip = tr("已暂停记录浏览历史")
+			}
+			feedback.Badge(c, feedback.BadgeProps{
+				Dot:   historyPaused,
+				Color: tk.Warning,
+			}, func() {
+				if lobeActionIcon(c.Key("bw-history-btn"), lucide.History(), historyTooltip, st.showHistory, false) {
+					a.browserToggleHistoryDrawer(st)
 				}
 			}).AlignSelf(ui.Center)
 			if sniffCount > 0 {
@@ -5990,6 +6919,219 @@ func (a *app) renderBrowserToolbar(c *ui.Context, st *browserWindowState, tab *b
 			}
 		})
 		layout.Divider(c, layout.DividerProps{})
+	})
+}
+
+// These popovers leave Escape to browserEscape so Find can take precedence.
+func browserPopover(c *ui.Context, key string, anchor ui.Element, open *bool, tk *theme.Tokens, content func()) {
+	if !*open {
+		return
+	}
+	ui.Overlay(c, func() {
+		panel := ui.Box(c.Key(key)).Role(ui.RolePopup).
+			AttachTo(anchor, ui.AnchorBottomStart, ui.AnchorTopStart).
+			Background(tk.BgContainer).Border(1, tk.Border).Radius(tk.BorderRadius)
+		_ = panel.Pressed() // Give the popup surface its own pointer target.
+		panel.Children(content)
+		if panel.PressedOutside() {
+			*open = false
+		}
+	})
+}
+
+// renderBrowserUASwitcher draws the toolbar User-Agent preset button and popover.
+func (a *app) renderBrowserUASwitcher(c *ui.Context, st *browserWindowState, tab *browserTab, tk *theme.Tokens, tr func(string) string) {
+	st.mu.Lock()
+	effUA, effPreset := st.effectiveTabUALocked(tab)
+	isTabOverride := tab != nil && tab.uaOverrideEnabled
+	draftPreset := browser.NormalizeUAPreset(st.uaDraftPreset)
+	draftErr := st.uaDraftErr
+	darwinDefault := st.darwinDefaultUA
+	prefsReady := st.browserPrefsReadyLocked(a.storeEpoch.Load()) && !a.storeRestorePending.Load()
+	var activeWV *mygo.WebView
+	if tab != nil {
+		activeWV = tab.webView
+	}
+	st.mu.Unlock()
+
+	spec := browser.UAPresetByID(effPreset)
+	var uaIcon *ui.SVG
+	switch effPreset {
+	case browser.UAPresetMobileIOS, browser.UAPresetMobileAndroid:
+		uaIcon = lucide.Smartphone()
+	case browser.UAPresetCustom:
+		uaIcon = lucide.SlidersHorizontal()
+	default:
+		uaIcon = lucide.Monitor()
+	}
+
+	uaTooltip := tr("切换 User-Agent (Cmd+Shift+U)")
+	if effPreset != browser.UAPresetDefault {
+		uaTooltip = tr(spec.LabelKey)
+	}
+
+	var anchor ui.Element
+	if effPreset == browser.UAPresetDefault && !isTabOverride {
+		btn := action.ActionIcon(c.Key("bw-ua-btn"), uaIcon, action.ActionIconProps{
+			Variant:   action.ActionIconBorderless,
+			BlockSize: 28,
+			GlyphSize: 15,
+			Active:    st.uaPopoverOpen,
+			Title:     uaTooltip,
+		}).Label(uaTooltip)
+		if btn.Clicked() {
+			a.browserToggleUAPopover(st, tab)
+		}
+		anchor = btn
+	} else {
+		badge := spec.ShortBadgeKey
+		if badge == "" {
+			badge = tr("系统")
+		} else if effPreset == browser.UAPresetCustom {
+			badge = tr(badge)
+		}
+		pill := ui.ButtonBase(c.Key("bw-ua-btn")).Row().Height(28).PaddingX(8).Gap(5).
+			AlignItems(ui.Center).Radius(6).Shrink(0).Cursor(ui.CursorPointer).
+			Label(uaTooltip).Tooltip(uaTooltip)
+		switch {
+		case st.uaPopoverOpen || pill.Pressed():
+			pill.Background(tk.PrimaryBgHover).Border(1, tk.PrimaryBorderHover)
+		case pill.Hovered():
+			pill.Background(tk.PrimaryBg).Border(1, tk.PrimaryBorderHover)
+		default:
+			pill.Background(tk.PrimaryBg).Border(1, tk.PrimaryBorder)
+		}
+		pill.Children(func() {
+			ui.Icon(c, uaIcon).FontSize(13).TextColor(tk.PrimaryText).Shrink(0)
+			ui.Text(c, badge).FontSize(11.5).FontWeight(500).TextColor(tk.PrimaryText).SingleLine()
+		})
+		if pill.Clicked() {
+			a.browserToggleUAPopover(st, tab)
+		}
+		anchor = pill
+	}
+
+	browserPopover(c, "bw-ua-popover", anchor, &st.uaPopoverOpen, tk, func() {
+		ui.Column(c.Key("bw-ua-popover-body")).Width(312).Padding(12).Gap(8).Children(func() {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+				ui.Icon(c, lucide.Globe()).FontSize(14).TextColor(tk.TextSecondary).Shrink(0)
+				ui.Text(c, tr("切换 User-Agent")).FontSize(13).FontWeight(600).TextColor(tk.TextHeading).Grow(1).SingleLine()
+				if isTabOverride {
+					ui.Box(c).Padding(2, 6).Radius(4).Background(tk.PrimaryBg).Border(1, tk.PrimaryBorder).Shrink(0).Children(func() {
+						ui.Text(c, tr("当前标签")).FontSize(10.5).FontWeight(500).TextColor(tk.PrimaryText).SingleLine()
+					})
+				}
+			})
+
+			ui.Column(c).FillWidth().Gap(2).Children(func() {
+				for _, opt := range browser.UAPresets() {
+					opt := opt
+					selected := draftPreset == opt.ID
+					rowBtn := ui.ButtonBase(c.Key("bw-ua-opt-"+opt.ID)).Row().FillWidth().
+						AlignItems(ui.Center).Gap(8).Padding(6, 8).Radius(tk.BorderRadius).
+						Cursor(ui.CursorPointer).Label(tr(opt.LabelKey)).Disabled(!prefsReady)
+					switch {
+					case selected:
+						rowBtn.Background(tk.PrimaryBg)
+					case rowBtn.Pressed():
+						rowBtn.Background(tk.FillSecondary)
+					case rowBtn.Hovered():
+						rowBtn.Background(tk.FillQuaternary)
+					}
+					rowBtn.Children(func() {
+						var optIcon *ui.SVG
+						switch opt.ID {
+						case browser.UAPresetMobileIOS, browser.UAPresetMobileAndroid:
+							optIcon = lucide.Smartphone()
+						case browser.UAPresetCustom:
+							optIcon = lucide.SlidersHorizontal()
+						default:
+							optIcon = lucide.Monitor()
+						}
+						iconColor := tk.TextSecondary
+						textColor := tk.Text
+						if selected {
+							iconColor = tk.PrimaryText
+							textColor = tk.PrimaryText
+						}
+						ui.Icon(c, optIcon).FontSize(13).TextColor(iconColor).Shrink(0)
+						ui.Text(c, tr(opt.LabelKey)).FontSize(12.5).FontWeight(500).
+							TextColor(textColor).Grow(1).SingleLine()
+						if selected {
+							ui.Icon(c, lucide.Check()).FontSize(13).TextColor(tk.PrimaryText).Shrink(0)
+						}
+					})
+					if rowBtn.Clicked() {
+						if opt.ID == browser.UAPresetCustom {
+							st.mu.Lock()
+							st.uaDraftPreset = browser.UAPresetCustom
+							st.uaDraftErr = ""
+							st.mu.Unlock()
+							st.uaCustomHandle.SelectAll(c)
+						} else {
+							_ = a.browserApplyUserAgent(st, tab, opt.ID, "", st.uaDraftTabOnly)
+						}
+					}
+				}
+			})
+
+			if draftPreset == browser.UAPresetCustom {
+				ui.Column(c.Key("bw-ua-custom-box")).FillWidth().Gap(6).Padding(4, 0, 2, 0).Children(func() {
+					in := field.Input(c.Key("bw-ua-custom-input"), &st.uaDraftCustom, field.InputProps{
+						Variant:     field.InputOutlined,
+						Size:        theme.Small,
+						Placeholder: tr("输入自定义 User-Agent（最多 512 字节）"),
+						Invalid:     draftErr != "",
+					}).Label(tr("自定义 UA")).FillWidth().Bind(&st.uaCustomHandle).Disabled(!prefsReady)
+					st.uaCustomHandle.OnShortcut(c, 0, ui.KeyEscape, func() {
+						if !c.ShortcutRepeated() {
+							a.browserEscapeOrStop(st)
+						}
+					})
+					if in.Changed() && draftErr != "" {
+						st.mu.Lock()
+						st.uaDraftErr = ""
+						st.mu.Unlock()
+					}
+					if in.Submitted() {
+						_ = a.browserApplyUserAgent(st, tab, browser.UAPresetCustom, st.uaDraftCustom, st.uaDraftTabOnly)
+					}
+					if draftErr != "" {
+						ui.Text(c, draftErr).FontSize(11).TextColor(tk.Error)
+					}
+					ui.Row(c).FillWidth().Justify(ui.End).Children(func() {
+						if action.Button(c.Key("bw-ua-apply"), tr("应用并刷新"), action.ButtonProps{
+							Variant: action.Primary,
+							Size:    theme.Small,
+						}).Disabled(!prefsReady).Clicked() {
+							_ = a.browserApplyUserAgent(st, tab, browser.UAPresetCustom, st.uaDraftCustom, st.uaDraftTabOnly)
+						}
+					})
+				})
+			}
+
+			layout.Divider(c, layout.DividerProps{})
+
+			choice.Checkbox(c.Key("bw-ua-tab-only"), &st.uaDraftTabOnly, tr("仅应用于当前标签页"), choice.CheckboxProps{}).Disabled(!prefsReady)
+
+			previewUA := effUA
+			if previewUA == "" {
+				if activeWV != nil && !activeWV.IsDestroyed() {
+					previewUA = browserUserAgentOf(activeWV)
+				}
+				if previewUA == "" && runtime.GOOS == "darwin" {
+					previewUA = darwinDefault
+				}
+				if previewUA == "" {
+					previewUA = tr("跟随系统默认")
+				}
+			}
+			ui.Column(c).FillWidth().Gap(2).Padding(6, 8).Radius(tk.BorderRadiusSM).
+				Background(tk.FillQuaternary).Children(func() {
+				ui.Text(c, tr("当前生效 UA")).FontSize(10.5).FontWeight(500).TextColor(tk.TextTertiary).SingleLine()
+				ui.Text(c, previewUA).FontSize(11).TextColor(tk.TextDescription).SingleLine()
+			})
+		})
 	})
 }
 
@@ -6028,7 +7170,7 @@ func (a *app) renderBrowserFindBar(c *ui.Context, st *browserWindowState, tab *b
 					if c.ShortcutRepeated() {
 						return
 					}
-					a.browserCloseFind(st)
+					a.browserEscapeOrStop(st)
 				})
 				type browserFindSubmit struct {
 					pending  bool
@@ -6139,6 +7281,7 @@ const browserHomeGridWideWidth float32 = 560
 const (
 	browserSnifferDrawerWidth   float32 = 367
 	browserBookmarksDrawerWidth float32 = 341
+	browserHistoryDrawerWidth   float32 = 341
 	browserHomeHorizontalGutter float32 = 48
 )
 
@@ -6163,6 +7306,8 @@ func browserHomeContentWidth(c *ui.Context, st *browserWindowState) float32 {
 		winW -= browserSnifferDrawerWidth
 	case st.showBookmarks:
 		winW -= browserBookmarksDrawerWidth
+	case st.showHistory:
+		winW -= browserHistoryDrawerWidth
 	}
 	return winW - browserHomeHorizontalGutter
 }
@@ -6219,8 +7364,7 @@ func (a *app) renderBrowserHome(c *ui.Context, st *browserWindowState, tab *brow
 							Variant: action.Text,
 							Size:    theme.Small,
 						}).Clicked() {
-							st.showBookmarks = true
-							st.setShowSniffer(false)
+							st.setShowBookmarks(true)
 						}
 					})
 					a.renderBrowserBookmarkError(c, st, bookmarkErr, tk, tr)
@@ -6444,6 +7588,216 @@ func (a *app) renderBrowserBookmarkRow(c *ui.Context, st *browserWindowState, bm
 			Title:     tr("删除书签"),
 		}).Clicked() {
 			a.browserRemoveBookmark(st, bm)
+		}
+	})
+}
+
+// renderBrowserHistoryDrawer draws the right-hand persistent browsing history panel.
+func (a *app) renderBrowserHistoryDrawer(c *ui.Context, st *browserWindowState, tk *theme.Tokens, tr func(string) string) {
+	st.mu.Lock()
+	totalCount := len(st.history)
+	historyErr := st.historyErr
+	historyPaused := st.historyPaused
+	prefsReady := st.browserPrefsReadyLocked(a.storeEpoch.Load()) && !a.storeRestorePending.Load()
+	focusPending := st.historyFocusPending
+	st.historyFocusPending = false
+	st.mu.Unlock()
+
+	items := st.filteredBrowserHistoryItems(time.Now())
+
+	ui.Box(c).Width(1).AlignSelf(ui.Stretch).Shrink(0).Background(tk.Border)
+	ui.Column(c.Key("bw-history-drawer")).FillHeight().AlignSelf(ui.Stretch).MinHeight(0).Width(340).Shrink(0).
+		Background(tk.BgContainer).Children(func() {
+		ui.Row(c).FillWidth().Padding(10, 14, 6, 14).AlignItems(ui.Center).Gap(8).Shrink(0).Children(func() {
+			ui.Icon(c, lucide.History()).FontSize(15).TextColor(tk.TextSecondary).Shrink(0)
+			ui.Text(c, tr("历史记录")).FontSize(14).FontWeight(600).TextColor(tk.TextHeading).Grow(1).SingleLine()
+			if totalCount > 0 {
+				ui.Text(c, fmt.Sprintf("%d", totalCount)).FontSize(11).TextColor(tk.TextTertiary).SingleLine().Shrink(0)
+			}
+			if action.ActionIcon(c.Key("bw-history-close"), lucide.X(), action.ActionIconProps{
+				Variant:   action.ActionIconBorderless,
+				BlockSize: 24,
+				GlyphSize: 13,
+				Title:     tr("关闭"),
+			}).Clicked() {
+				st.setShowHistory(false)
+			}
+		})
+
+		ui.Column(c).FillWidth().Padding(0, 14, 8, 14).Gap(8).Shrink(0).Children(func() {
+			search := field.SearchBar(c.Key("bw-history-search"), &st.historyQuery, field.SearchBarProps{
+				Placeholder: tr("搜索历史标题或网址"),
+				Variant:     field.InputOutlined,
+				Size:        theme.Small,
+			}).Label(tr("搜索历史标题或网址")).FillWidth().Bind(&st.historyHandle)
+			if focusPending {
+				st.historyHandle.SelectAll(c)
+			}
+			_ = search
+			st.historyHandle.OnShortcut(c, 0, ui.KeyEscape, func() {
+				if !c.ShortcutRepeated() {
+					a.browserEscapeOrStop(st)
+				}
+			})
+
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+				recordingOn := !historyPaused
+				choice.Switch(c.Key("bw-history-record-switch"), &recordingOn, choice.SwitchProps{
+					Size: theme.Small,
+				}).Label(tr("记录历史")).Disabled(!prefsReady).OnClick(func() {
+					a.browserSetHistoryPaused(st, !recordingOn)
+				})
+				ui.Text(c, tr("记录历史")).FontSize(12).TextColor(tk.TextSecondary).SingleLine().Shrink(0)
+				if historyPaused {
+					ui.Box(c).Padding(1, 6).Radius(4).Background(tk.WarningBg).Border(1, tk.WarningBorder).Shrink(0).Children(func() {
+						ui.Text(c, tr("已暂停")).FontSize(10.5).FontWeight(500).TextColor(tk.WarningText).SingleLine()
+					})
+				}
+				ui.Box(c).Grow(1)
+				clearBtn := action.Button(c.Key("bw-history-clear-btn"), tr("清空历史"), action.ButtonProps{
+					Variant: action.Text,
+					Size:    theme.Small,
+				}).TextColor(tk.Error).Disabled(totalCount == 0)
+				if clearBtn.Clicked() && totalCount > 0 {
+					st.historyClearConfirm = !st.historyClearConfirm
+				}
+				if totalCount > 0 {
+					browserPopover(c, "bw-history-clear-popover", clearBtn, &st.historyClearConfirm, tk, func() {
+						ui.Column(c).Padding(10, 12).Gap(8).MinWidth(200).Children(func() {
+							ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
+								ui.Icon(c, lucide.TriangleAlert()).FontSize(14).TextColor(tk.Error).Shrink(0)
+								ui.Text(c, tr("确定清空全部浏览历史？")).FontSize(12.5).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
+							})
+							ui.Row(c).FillWidth().Justify(ui.End).Gap(6).Children(func() {
+								if action.Button(c.Key("bw-history-clear-cancel"), tr("取消"), action.ButtonProps{
+									Variant: action.Default,
+									Size:    theme.Small,
+								}).KeepFocus().Clicked() {
+									st.historyClearConfirm = false
+								}
+								confirmBtn := ui.ButtonBase(c.Key("bw-history-clear-confirm")).Height(24).Padding(0, 10).
+									Radius(tk.BorderRadiusSM).Center().Cursor(ui.CursorPointer).KeepFocus().Label(tr("确认清空"))
+								if confirmBtn.Hovered() || confirmBtn.Pressed() {
+									confirmBtn.Background(tk.ErrorHover)
+								} else {
+									confirmBtn.Background(tk.Error)
+								}
+								confirmBtn.Children(func() {
+									ui.Text(c, tr("确认清空")).FontSize(12).FontWeight(600).TextColor(ui.Hex("#FFFFFF")).SingleLine()
+								})
+								if confirmBtn.Clicked() {
+									a.browserClearHistory(st)
+								}
+							})
+						})
+					})
+				}
+			})
+		})
+
+		if historyPaused {
+			ui.Row(c.Key("bw-history-paused-banner")).FillWidth().Padding(6, 14).AlignItems(ui.Center).Gap(6).
+				Background(tk.WarningBg).Shrink(0).Children(func() {
+				ui.Icon(c, lucide.Pause()).FontSize(12).TextColor(tk.WarningText).Shrink(0)
+				ui.Text(c, tr("已暂停记录浏览历史，新访问的页面不会保存到历史记录")).
+					FontSize(11).TextColor(tk.WarningText).Grow(1)
+			})
+		}
+
+		layout.Divider(c, layout.DividerProps{})
+
+		box := ui.Column(c.Key("bw-history-body")).FillWidth().Grow(1).MinHeight(0)
+		state := ui.Local(box, "rows", func() ui.ListState { return ui.ListState{} })
+		box.Children(func() {
+			if historyErr != "" {
+				ui.Column(c).FillWidth().Shrink(0).Padding(8, 12, 0, 10).Children(func() {
+					ui.Text(c, historyErr).FontSize(11.5).TextColor(tk.Error).SingleLine()
+					if a.store != nil {
+						action.Button(c.Key("bw-history-retry"), tr("重试"), action.ButtonProps{
+							Variant: action.Text,
+							Size:    theme.Small,
+						}).OnClick(func() { a.refreshBrowserHistory(st) })
+					}
+				})
+			}
+			if totalCount == 0 {
+				ui.Column(c).FillWidth().Padding(32, 18).Center().Children(func() {
+					ui.Text(c, tr("暂无历史记录")).FontSize(12.5).TextColor(tk.TextDescription)
+				})
+				return
+			}
+			if len(items) == 0 {
+				ui.Column(c).FillWidth().Padding(32, 18).Center().Children(func() {
+					ui.Text(c, tr("没有匹配的历史记录")).FontSize(12.5).TextColor(tk.TextDescription)
+				})
+				return
+			}
+			ui.List(c.Key("bw-history-list"), state, len(items)).FillWidth().Grow(1).Padding(8, 12, 8, 10).Gap(2).
+				ItemKey(func(i int) any {
+					if items[i].isHeader {
+						return "hdr-" + items[i].headerKey
+					}
+					return items[i].entry.ID
+				}).
+				Rows(func(row ui.ListRow) {
+					item := items[row.Index]
+					if item.isHeader {
+						ui.Text(c.Key("bw-hist-hdr-"+item.headerKey), tr(item.headerKey)).
+							FontSize(11).FontWeight(600).TextColor(tk.TextTertiary).
+							Padding(6, 8, 2, 8).SingleLine()
+						return
+					}
+					a.renderBrowserHistoryRow(c, st, item, tk, tr)
+				})
+		})
+	})
+}
+
+func (a *app) renderBrowserHistoryRow(c *ui.Context, st *browserWindowState, item browserHistoryListItem, tk *theme.Tokens, tr func(string) string) {
+	entry := item.entry
+	title := strings.TrimSpace(entry.Title)
+	if title == "" {
+		title = entry.Host
+	}
+	if title == "" {
+		title = item.displayURL
+	}
+	ui.Row(c.Key("bw-hist-row-" + entry.ID)).FillWidth().AlignItems(ui.Center).Gap(2).Children(func() {
+		open := ui.ButtonBase(c.Key("bw-hist-"+entry.ID)).Row().Basis(0).Grow(1).Shrink(1).MinWidth(0).
+			AlignItems(ui.Center).Gap(8).Padding(6, 8).Radius(tk.BorderRadius).
+			Cursor(ui.CursorPointer).Label(title)
+		switch {
+		case open.Pressed():
+			open.Background(tk.FillSecondary)
+		case open.Hovered():
+			open.Background(tk.FillQuaternary)
+		}
+		open.Children(func() {
+			ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
+					ui.Text(c, title).FontSize(12.5).FontWeight(500).TextColor(tk.Text).Grow(1).SingleLine()
+					if item.timeLabel != "" {
+						ui.Text(c, item.timeLabel).FontSize(10.5).TextColor(tk.TextTertiary).SingleLine().Shrink(0)
+					}
+				})
+				ui.Text(c, item.displayURL).FontSize(10.5).TextColor(tk.TextDescription).SingleLine()
+			})
+		})
+		if open.Clicked() {
+			if open.ClickModifiers()&(ui.Cmd|ui.Shift) != 0 {
+				a.browserOpenLinkInTab(st, st.activeTab(), entry.URL)
+			} else if tab := st.activeTab(); tab != nil {
+				a.browserLoadURL(st, tab, entry.URL)
+			}
+			st.setShowHistory(false)
+		}
+		if action.ActionIcon(c.Key("bw-hist-del-"+entry.ID), lucide.Trash2(), action.ActionIconProps{
+			Variant:   action.ActionIconBorderless,
+			BlockSize: 24,
+			GlyphSize: 12,
+			Title:     tr("删除历史记录"),
+		}).Clicked() {
+			a.browserDeleteHistoryEntry(st, entry.ID)
 		}
 	})
 }

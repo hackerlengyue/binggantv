@@ -26,6 +26,7 @@ import (
 	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/idna"
 
+	"binggantv/internal/browser"
 	"binggantv/internal/model"
 	"binggantv/internal/parser/m3u"
 	"binggantv/internal/source"
@@ -607,7 +608,8 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 	}
 
 	if mode == BackupRestoreReplace {
-		if _, err := tx.Exec(`DELETE FROM kv_settings WHERE k NOT IN (?, ?)`, searchHistorySettingKey, WebDAVLocalSettingKey); err != nil {
+		if _, err := tx.Exec(`DELETE FROM kv_settings WHERE k NOT IN (?, ?, ?, ?)`,
+			searchHistorySettingKey, WebDAVLocalSettingKey, browser.UASettingKey, browser.HistoryPausedSettingKey); err != nil {
 			return BackupRestoreSummary{}, fmt.Errorf("clear kv_settings: %w", err)
 		}
 		for _, table := range []string{

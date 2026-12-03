@@ -43,6 +43,9 @@ const (
 // KeyForceBuiltinPlayer selects the built-in player for a channel.
 const KeyForceBuiltinPlayer = "force-builtin-player"
 
+// KeyHTTPUserAgentLiteral tells playback to send the captured User-Agent verbatim.
+const KeyHTTPUserAgentLiteral = "http-user-agent-literal"
+
 // UserProxy represents a named HTTP or SOCKS5 proxy server (APTV Ch. 3.4).
 type UserProxy struct {
 	ID        string    `json:"id"`
