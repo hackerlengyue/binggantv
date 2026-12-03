@@ -178,3 +178,22 @@ func TestRejectedOpenUpdatesSnapshot(t *testing.T) {
 		t.Fatalf("snapshot after rejected load = %+v, returned error = %v", snap, err)
 	}
 }
+
+func TestSetSubtitleDelayMsWritesSignedSeconds(t *testing.T) {
+	props := map[string]string{}
+	b := &Backend{handle: 1, lib: &mpvLib{
+		setPropertyString: func(_ uintptr, name, value *byte) int32 {
+			props[goStringFromC(unsafe.Pointer(name))] = goStringFromC(unsafe.Pointer(value))
+			return 0
+		},
+	}}
+	for _, test := range []struct {
+		ms   int
+		want string
+	}{{500, "0.500"}, {-100, "-0.100"}, {0, "0.000"}} {
+		b.SetSubtitleDelayMs(test.ms)
+		if got := props["sub-delay"]; got != test.want {
+			t.Errorf("sub-delay after %dms = %q, want %q", test.ms, got, test.want)
+		}
+	}
+}

@@ -917,12 +917,9 @@ func TestDynamicRangeKind(t *testing.T) {
 	}
 }
 
-// TestMediaOptionsResetsSubtitleVisibility pins BUG-146 for the per-Open half.
-// sub-visibility survives loadfile, and mediaOptions is the only thing that
-// runs on every channel switch: without the reset a channel whose embedded
-// track Go had enabled would keep burning that track into the next channel's
-// picture, and into a sidecar/AI-caption channel where the Go overlay draws.
-func TestMediaOptionsResetsSubtitleVisibility(t *testing.T) {
+// Selection, visibility and delay survive loadfile. Reset them on every Open
+// so the previous channel's embedded subtitles cannot carry into the next one.
+func TestMediaOptionsResetsSubtitleProperties(t *testing.T) {
 	requests := []player.BackendOpenRequest{
 		{},
 		{URL: "http://example.test/live.m3u8"},
@@ -936,6 +933,9 @@ func TestMediaOptionsResetsSubtitleVisibility(t *testing.T) {
 		}
 		if got := values["sid"]; got != "auto" {
 			t.Errorf("mediaOptions(%q) sid = %q, want auto", req.URL, got)
+		}
+		if got := values["sub-delay"]; got != "0" {
+			t.Errorf("mediaOptions(%q) sub-delay = %q, want 0", req.URL, got)
 		}
 	}
 }

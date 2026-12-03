@@ -786,7 +786,7 @@ func (s *desktopMediaPowerState) suspend(a *app) {
 // through here so a partially populated hook set degrades to a plain timer
 // instead of panicking on a nil call.
 func (s *desktopMediaPowerState) scheduleAfterFunc(delay time.Duration, fn func()) func() {
-	if s.hooks.afterFunc != nil {
+	if s != nil && s.hooks.afterFunc != nil {
 		return s.hooks.afterFunc(delay, fn)
 	}
 	timer := time.AfterFunc(delay, fn)
@@ -798,6 +798,7 @@ func (s *desktopMediaPowerState) wake(a *app) {
 		return
 	}
 	s.suspended = false
+	a.checkPlayerSleepTimer(s.now())
 	a.syncDesktopDisplayAwake()
 	if a.splitHasPowerPausedSlots() {
 		resume := &desktopSplitResume{}
@@ -815,7 +816,7 @@ func (s *desktopMediaPowerState) wake(a *app) {
 	if resume := s.resume; resume != nil {
 		resume.cancel = s.scheduleAfterFunc(800*time.Millisecond, func() {
 			s.dispatch(a, winScopePlayer, func() {
-				if s.resume != resume {
+				if s.resume != resume || a.checkPlayerSleepTimer(s.now()) {
 					return
 				}
 				// Suspend classified this load before the backend could report

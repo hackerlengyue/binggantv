@@ -1994,6 +1994,15 @@ func (m *Manager) IsPendingOrCooling(key string) (thumbBusy bool, latBusy bool) 
 	return thumbBusy, latBusy
 }
 
+// LatencyPending reports whether a probe for key is queued or running, even
+// when an earlier measurement is still in the cache.
+func (m *Manager) LatencyPending(key string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	job := m.latInFlight[key]
+	return job != nil && job.parentCtx.Err() == nil
+}
+
 // GetThumbnail returns an already-cached decoded image from memory or disk.
 // A disk read holds the shared cache lock, so it can never observe a frame a
 // publishing manager has not committed (or is about to roll back), and it
@@ -6290,20 +6299,20 @@ func (m *Manager) RequestLatency(parentCtx context.Context, client *http.Client,
 }
 
 // RefreshLatency requests a new measurement even while a cached result is fresh.
-// A probe already running for the same key still owns the measurement.
-func (m *Manager) RefreshLatency(parentCtx context.Context, client *http.Client, key, streamURL, ua string, headers map[string]string, onDone func(LatencyEntry)) {
-	m.requestLatency(parentCtx, client, key, streamURL, ua, headers, true, onDone)
+// It reports whether the request was queued or coalesced with existing work.
+func (m *Manager) RefreshLatency(parentCtx context.Context, client *http.Client, key, streamURL, ua string, headers map[string]string, onDone func(LatencyEntry)) bool {
+	return m.requestLatency(parentCtx, client, key, streamURL, ua, headers, true, onDone)
 }
 
-func (m *Manager) requestLatency(parentCtx context.Context, client *http.Client, key, streamURL, ua string, headers map[string]string, force bool, onDone func(LatencyEntry)) {
+func (m *Manager) requestLatency(parentCtx context.Context, client *http.Client, key, streamURL, ua string, headers map[string]string, force bool, onDone func(LatencyEntry)) bool {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
 	if parentCtx.Err() != nil {
-		return
+		return false
 	}
 	if key == "" || strings.TrimSpace(streamURL) == "" {
-		return
+		return false
 	}
 	m.mu.Lock()
 	if !force {
@@ -6312,7 +6321,7 @@ func (m *Manager) requestLatency(parentCtx context.Context, client *http.Client,
 			if onDone != nil {
 				onDone(e)
 			}
-			return
+			return true
 		}
 	}
 	if m.latInFlight == nil {
@@ -6320,30 +6329,27 @@ func (m *Manager) requestLatency(parentCtx context.Context, client *http.Client,
 	}
 	if job := m.latInFlight[key]; job != nil && job.parentCtx.Err() == nil {
 		m.mu.Unlock()
-		return
+		return true
 	}
 	sem := m.ensureLatencySemLocked()
 	if force && len(m.latPending) >= maxPendingLatencyProbes {
 		m.prunePendingLatencyLocked()
 		if len(m.latPending) >= maxPendingLatencyProbes {
 			m.mu.Unlock()
-			if onDone != nil && parentCtx.Err() == nil {
-				onDone(LatencyEntry{DelayMs: -1, ProbedAt: time.Now()})
-			}
-			return
+			return false
 		}
 	}
 	if !force {
 		if len(m.latPending) > 0 {
 			m.mu.Unlock()
-			return
+			return false
 		}
 		select {
 		case sem <- struct{}{}:
 		default:
 			// Automatic probes can retry on the next render pass.
 			m.mu.Unlock()
-			return
+			return false
 		}
 	}
 	job := &latencyProbeJob{
@@ -6365,6 +6371,7 @@ func (m *Manager) requestLatency(parentCtx context.Context, client *http.Client,
 		m.startLatencyProbeLocked(job, sem)
 	}
 	m.mu.Unlock()
+	return true
 }
 
 func (m *Manager) prunePendingLatencyLocked() {
@@ -6453,6 +6460,7 @@ func (m *Manager) startLatencyProbeLocked(job *latencyProbeJob, sem chan struct{
 		stale := m.latInFlight[job.key] != job || mgrCtx.Err() != nil || job.parentCtx.Err() != nil
 		if !stale {
 			m.storeLatencyLocked(job.key, entry)
+			delete(m.latInFlight, job.key)
 		}
 		m.mu.Unlock()
 		if !stale && job.onDone != nil {

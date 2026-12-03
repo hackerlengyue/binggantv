@@ -1742,3 +1742,70 @@ func TestDLNAStalkerRelayRefusalReleasesStoppedCastAssertion(t *testing.T) {
 		t.Fatalf("refusal released assertion %d times, seek session = %d, position = %v", releases, a.dlnaCastSeek.session, a.player.dlnaSeekPos)
 	}
 }
+
+func TestPlayerPolishSubtitleOffsetAndSleepTimerOSD(t *testing.T) {
+	for _, tc := range []struct {
+		ms   int
+		want string
+	}{
+		{0, "0s"},
+		{100, "+0.1s"},
+		{500, "+0.5s"},
+		{-100, "-0.1s"},
+		{-500, "-0.5s"},
+		{30000, "+30.0s"},
+		{-30000, "-30.0s"},
+	} {
+		if got := formatPlayerSubOffsetSeconds(tc.ms); got != tc.want {
+			t.Fatalf("formatPlayerSubOffsetSeconds(%d) = %q, want %q", tc.ms, got, tc.want)
+		}
+	}
+
+	if got := playerSubtitleOffsetOSDLabel(polishTestIdentity, 500); got != "字幕偏移 +0.5s" {
+		t.Fatalf("offset +500 label = %q, want %q", got, "字幕偏移 +0.5s")
+	}
+	if got := playerSubtitleOffsetOSDLabel(polishTestIdentity, -100); got != "字幕偏移 -0.1s" {
+		t.Fatalf("offset -100 label = %q, want %q", got, "字幕偏移 -0.1s")
+	}
+	if got := playerSubtitleOffsetOSDLabel(polishTestIdentity, 0); got != "字幕偏移已重置" {
+		t.Fatalf("offset 0 label = %q, want %q", got, "字幕偏移已重置")
+	}
+
+	var osd playerGestureOSD
+	osd.ShowSubtitleOffset(polishTestTime, 500, polishTestIdentity)
+	if osd.kind != playerGestureOSDSubtitleOffset || osd.label != "字幕偏移 +0.5s" {
+		t.Fatalf("ShowSubtitleOffset = (%v, %q)", osd.kind, osd.label)
+	}
+	tt := ui.NewTester(func(c *ui.Context) {
+		renderPlayerGestureOSD(c, 32, &osd, polishTestTime.Add(playerGestureOSDFadeIn))
+	}, 640, 360)
+	if !tt.HasText("字幕偏移 +0.5s") {
+		t.Fatalf("subtitle offset OSD did not render; texts=%q", tt.Texts())
+	}
+
+	osd.ShowSleepTimer(polishTestTime, "定时关闭 15 分钟")
+	if osd.kind != playerGestureOSDSleepTimer || osd.label != "定时关闭 15 分钟" {
+		t.Fatalf("ShowSleepTimer = (%v, %q)", osd.kind, osd.label)
+	}
+	tt2 := ui.NewTester(func(c *ui.Context) {
+		renderPlayerGestureOSD(c, 32, &osd, polishTestTime.Add(playerGestureOSDFadeIn))
+	}, 640, 360)
+	if !tt2.HasText("定时关闭 15 分钟") {
+		t.Fatalf("sleep timer OSD did not render; texts=%q", tt2.Texts())
+	}
+
+	for _, tc := range []struct {
+		rem  time.Duration
+		want string
+	}{
+		{-time.Second, "00:00"},
+		{0, "00:00"},
+		{300 * time.Millisecond, "00:01"},
+		{14*time.Minute + 31*time.Second + 200*time.Millisecond, "14:32"},
+		{90 * time.Minute, "1:30:00"},
+	} {
+		if got := formatPlayerSleepCountdown(tc.rem); got != tc.want {
+			t.Fatalf("formatPlayerSleepCountdown(%v) = %q, want %q", tc.rem, got, tc.want)
+		}
+	}
+}

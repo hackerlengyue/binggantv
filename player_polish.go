@@ -347,6 +347,10 @@ const (
 	playerGestureOSDSpeed
 	// playerGestureOSDAudioDelay is an audio/video offset adjustment.
 	playerGestureOSDAudioDelay
+	// playerGestureOSDSubtitleOffset is a subtitle timing offset adjustment.
+	playerGestureOSDSubtitleOffset
+	// playerGestureOSDSleepTimer is a sleep timer confirmation or cancellation.
+	playerGestureOSDSleepTimer
 )
 
 // Gesture OSD timing: visible long enough to read after the last wheel notch,
@@ -413,6 +417,16 @@ func (o *playerGestureOSD) ShowSpeed(now time.Time, rate float64, tr func(string
 // ShowAudioDelay arms the OSD for an audio/video offset change.
 func (o *playerGestureOSD) ShowAudioDelay(now time.Time, delayMs int, tr func(string) string) {
 	o.Show(playerGestureOSDAudioDelay, playerAudioDelayOSDLabel(tr, delayMs), 0, now)
+}
+
+// ShowSubtitleOffset arms the OSD for a subtitle delay adjustment or reset.
+func (o *playerGestureOSD) ShowSubtitleOffset(now time.Time, offsetMs int, tr func(string) string) {
+	o.Show(playerGestureOSDSubtitleOffset, playerSubtitleOffsetOSDLabel(tr, offsetMs), 0, now)
+}
+
+// ShowSleepTimer arms the OSD for a sleep timer update.
+func (o *playerGestureOSD) ShowSleepTimer(now time.Time, label string) {
+	o.Show(playerGestureOSDSleepTimer, label, 0, now)
 }
 
 // Active reports whether the OSD is still within its 1.1 s lifetime.
@@ -493,6 +507,31 @@ func playerAudioDelayOSDLabel(tr func(string) string, delayMs int) string {
 		return fmt.Sprintf("%s +%dms", tr("音画偏移"), delayMs)
 	}
 	return fmt.Sprintf("%s %dms", tr("音画偏移"), delayMs)
+}
+
+// formatPlayerSubOffsetSeconds renders a millisecond subtitle offset as a
+// signed seconds string: 0 -> "0s", 500 -> "+0.5s", -100 -> "-0.1s".
+func formatPlayerSubOffsetSeconds(offsetMs int) string {
+	if offsetMs == 0 {
+		return "0s"
+	}
+	sec := float64(offsetMs) / 1000.0
+	if offsetMs > 0 {
+		return fmt.Sprintf("+%.1fs", sec)
+	}
+	return fmt.Sprintf("%.1fs", sec)
+}
+
+// playerSubtitleOffsetOSDLabel formats a subtitle offset toast:
+// "字幕偏移 +0.5s" or "字幕偏移已重置".
+func playerSubtitleOffsetOSDLabel(tr func(string) string, offsetMs int) string {
+	if tr == nil {
+		tr = func(s string) string { return s }
+	}
+	if offsetMs == 0 {
+		return tr("字幕偏移已重置")
+	}
+	return fmt.Sprintf(tr("字幕偏移 %s"), formatPlayerSubOffsetSeconds(offsetMs))
 }
 
 // applyWheelVolumeDelta turns one wheel event into a volume change.
@@ -609,6 +648,10 @@ func playerGestureOSDIcon(kind playerGestureOSDKind, progress float64) *ui.SVG {
 		return lucide.Gauge()
 	case playerGestureOSDAudioDelay:
 		return lucide.AudioLines()
+	case playerGestureOSDSubtitleOffset:
+		return lucide.Captions()
+	case playerGestureOSDSleepTimer:
+		return lucide.Moon()
 	default:
 		return lucide.Volume2()
 	}

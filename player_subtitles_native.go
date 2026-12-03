@@ -175,7 +175,7 @@ func (b *nativeSubtitleBridge) ActiveCue(cues []subtitle.Cue, gen uint64, pos ti
 		}
 	}
 	offsetMs = min(max(offsetMs, math.MinInt64/int64(time.Millisecond)), math.MaxInt64/int64(time.Millisecond))
-	t := nativeSubtitleOffsetTime(pos, offsetMs)
+	t := nativeSubtitleOffsetTime(pos, -offsetMs)
 	hi := sort.Search(len(cues), func(i int) bool { return cues[i].Start > t })
 	idx = -1
 	if hi < len(cues) {
@@ -194,7 +194,7 @@ func (b *nativeSubtitleBridge) ActiveCue(cues []subtitle.Cue, gen uint64, pos ti
 		nextChange, hasNext = cue.End, true
 	}
 	if hasNext {
-		nextChange = nativeSubtitleOffsetTime(nextChange, -offsetMs)
+		nextChange = nativeSubtitleOffsetTime(nextChange, offsetMs)
 		hasNext = nextChange > pos
 	}
 	return

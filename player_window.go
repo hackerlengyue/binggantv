@@ -478,6 +478,16 @@ type playerExtraState struct {
 	// reopening cleanly instead of remaining stuck at EOF.
 	libmpvReplayPendingReqID uint64
 	libmpvReplayAt           time.Time
+
+	// Player sleep timer ("定时关闭"): stops playback cleanly once the deadline
+	// expires or the active EPG programme ends.
+	sleepTimerDeadline      time.Time
+	sleepTimerAtProgramEnd  bool
+	sleepTimerPresetMinutes int
+	sleepTimerProgramStart  time.Time
+	sleepTimerProgramTitle  string
+	sleepTimerCancel        func()
+	sleepTimerGeneration    uint64
 }
 
 type playerDecoderSettingsKey struct {
@@ -1712,6 +1722,7 @@ func (a *app) invalidatePendingEPG() {
 
 // clearLivePlayerEPG discards the live guide and invalidates any queued lookup.
 func (a *app) clearLivePlayerEPG() {
+	a.clearProgrammeEndSleepTimer()
 	a.invalidatePendingEPG()
 	a.player.epgResult = nil
 	a.player.epgSelectedDay = ""
@@ -1857,6 +1868,7 @@ func (a *app) closePlayerSession() {
 	// Explicit player close invalidates pending async playback intents (such as
 	// an in-flight Quick Play probe) so they cannot reopen a closed player.
 	a.noteLaunchIntent()
+	a.clearPlayerSleepTimer()
 	a.setReceivedTransportState("STOPPED")
 	a.clearBrowserHandoffCookies()
 	a.player.sessionActive = false
@@ -1875,6 +1887,7 @@ func (a *app) closePlayerSession() {
 	a.player.drawerOpen = false
 	a.player.drawerTab = 0
 	a.player.rateIdx = playerDefaultRateIdx
+	a.player.subOffsetMs = 0
 	a.player.channelFilter = ""
 	a.player.epgDiagOpen = false
 	a.player.dlnaScanErr = ""
@@ -4777,6 +4790,7 @@ func (a *app) reapplyNativeSubtitleTrack(reqID uint64, surf nativePlayerSurface,
 	// snapshot is the only authority here: the probe's ffprobe stream index is
 	// not a backend track id, and mergeBackendMetrics has already folded the
 	// snapshot's own list (in this order) into a.player.metrics.
+	applyNativeSubtitleDelay(surf, a.player.subOffsetMs)
 	applyLiveSubtitleTrack(surf, a.nativeSubtitleTrackID(a.player.subTrackIdx))
 }
 
@@ -5941,6 +5955,7 @@ func (a *app) selectNativeSubtitleTrackOnce(surf nativePlayerSurface, trackIdx i
 	// Record before applying: the engine may emit a snapshot synchronously
 	// from SelectSubtitleTrack, and that snapshot re-enters this path.
 	ex.subEmbedSelectIssued, ex.subEmbedSelectKey = true, key
+	applyNativeSubtitleDelay(surf, a.player.subOffsetMs)
 	applyLiveSubtitleTrack(surf, wantID)
 	return true
 }
@@ -7138,7 +7153,7 @@ func (a *app) loadPlayerEPGLookupAsync(date time.Time, forceRefresh bool) {
 			res = a.epgMgr.LookupForDate(ctx, nil, ch, sources, now, date)
 		}
 		a.dispatchTo(winScopePlayer, func() {
-			a.applyPlayerEPGLookup(reqID, date, now, &res)
+			a.applyPlayerEPGLookup(reqID, date, playerEPGNow(), &res)
 		})
 	}()
 }
@@ -7168,6 +7183,9 @@ func (a *app) applyPlayerEPGLookup(reqID uint64, date, now time.Time, res *epg.L
 	}
 	// Keep the calendar accessible even if the next DIYP day is empty.
 	ex.epgRouteUsedDIYP = ex.epgRouteUsedDIYP || res.UsedDIYP
+	if date.IsZero() {
+		a.refreshProgrammeEndSleepTimer(now)
+	}
 	a.syncDesktopNowPlaying()
 }
 
@@ -9569,6 +9587,7 @@ func (a *app) switchPlayerChannel(delta int, fromKeyboard bool) {
 
 // Calibration, subtitle position drafts and track selections belong to the old route.
 func (a *app) resetPlayerRouteControls() {
+	a.clearProgrammeEndSleepTimer()
 	ex := a.playerExtra()
 	ex.fusionCalSaveErr = ""
 	ex.fusionCalOpen = false
@@ -9577,6 +9596,8 @@ func (a *app) resetPlayerRouteControls() {
 	ex.subAdjustMode = false
 	a.resetPlayerAudioTrackControls()
 	a.player.subTrackIdx = 0
+	a.player.subOffsetMs = 0
+	applyNativeSubtitleDelay(a.activeNativeSurface(), 0)
 }
 
 // resetPlayerAudioTrackControls clears the audio-track selection and the saved
@@ -11440,9 +11461,9 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 		a.reconnectPlayerPlayback()
 	})
 
+	now := c.Now()
 	vp := a.player.video
 	attached := a.activePlayerAttached()
-	now := c.Now()
 	pos := a.currentPlayerPositionAt(now)
 	// APTV Ch. 7.4: tick the FusionSync dual-ready gate. While it holds, the
 	// loader counts down and the frame clock keeps the countdown live.
@@ -11760,6 +11781,13 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 		hideChrome := ex.chrome.hidden
 		if hideChrome {
 			ex.hoverEligible = false
+		}
+		if rem, ok := a.playerSleepTimerRemaining(now); ok && rem > 0 {
+			if !hideChrome || a.player.loadErr != "" || a.player.drawerOpen {
+				c.After(min(rem, time.Second))
+			} else {
+				c.After(rem)
+			}
 		}
 		canvasEl := ui.Box(c.Key("pw-canvas")).Fill().Clip().Background(ui.Hex("#000000"))
 		if hideChrome {
@@ -12511,6 +12539,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 									if m.Item(tr("重置位置")).Chosen() {
 										a.resetFloatingSubtitlePosition()
 									}
+									a.buildPlayerSubtitleOffsetSubmenu(m, c.Now())
 									m.Separator()
 									if m.Item(tr("加载本地字幕 (.srt/.vtt/.ass)...")).Chosen() {
 										a.importSidecarSubtitleAsync()
@@ -12707,6 +12736,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 										}
 									}
 								}).ID("playback-speed")
+								a.buildPlayerSleepTimerSubmenu(m, now)
 								m.Separator()
 								if !miniChrome() || a.hasPlayerCompanionWindows() {
 									if m.Item(tr("查看节目单")).Chosen() {
@@ -12821,6 +12851,27 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 							lobeTag(c, tr("回看"), display.TagError, display.TagSolid).Shrink(0)
 						}
 					})
+
+					if rem, ok := a.playerSleepTimerRemaining(now); ok {
+						pillLabel, sleepTip := a.playerSleepTimerPillLabels(rem)
+						sleepPill := ui.ButtonBase(c.Key("pw-sleep-pill")).Height(24).Radius(12).Padding(0, 8).Gap(5).
+							AlignItems(ui.Center).Shrink(0).KeepFocus().Cursor(ui.CursorPointer).
+							Background(aptvCinemaGlassFill).Border(1, aptvCinemaGlassBorder).
+							Label(sleepTip).Tooltip(sleepTip)
+						if sleepPill.Hovered() || sleepPill.Pressed() {
+							topBarHovered = true
+						}
+						sleepPill.Menu(func(m *ui.Menu) {
+							a.player.volumePopoverOpen = false
+							ex.openMenuActive = true
+							a.buildPlayerSleepTimerMenuItems(m, now)
+						})
+						sleepPill.Children(func() {
+							ui.Icon(c, lucide.Moon()).FontSize(11.5).TextColor(ui.Hex("#FBBF24")).Shrink(0)
+							ui.Text(c, pillLabel).FontSize(11).FontWeight(600).Font("monospace").
+								TextColor(ui.RGBA(255, 255, 255, 0.92)).SingleLine()
+						})
+					}
 
 					// Airy smoked Liquid Glass pill matches the HUD and bottom dock:
 					// blur on the outer wrapper, translucent fill + hairline rim inside.
@@ -13543,17 +13594,27 @@ func (a *app) renderPlayerSubtitleOverlay(c *ui.Context, pos time.Duration, pain
 	ex := a.playerExtra()
 
 	var origText, transText string
+	offsetMs := int64(a.player.subOffsetMs)
 	if len(a.player.subLiveLines) > 0 {
 		finite := a.isCurrentMediaFinite(0)
 		const captionHold = 12 * time.Second
+		livePos := nativeSubtitleOffsetTime(pos, -offsetMs)
 		for i := len(a.player.subLiveLines) - 1; i >= 0; i-- {
 			line := a.player.subLiveLines[i]
 			if finite {
-				if line.MediaEnd == 0 || pos < line.MediaStart || pos-line.MediaEnd >= captionHold {
+				if line.MediaEnd == 0 || livePos < line.MediaStart || livePos-line.MediaEnd >= captionHold {
 					continue
 				}
-			} else if !line.Timestamp.IsZero() && time.Since(line.Timestamp) >= captionHold {
-				break
+			} else if !line.Timestamp.IsZero() {
+				age := nativeSubtitleOffsetTime(c.Now().Sub(line.Timestamp), -offsetMs)
+				if age < 0 {
+					c.After(-age)
+					continue
+				}
+				if age >= captionHold {
+					break
+				}
+				c.After(captionHold - age)
 			}
 			origText, transText = line.Original, line.Translated
 			break
@@ -13570,11 +13631,11 @@ func (a *app) renderPlayerSubtitleOverlay(c *ui.Context, pos time.Duration, pain
 			// translation can be written back to exactly this cue.
 			var nextChange time.Duration
 			var hasNext bool
-			cueIdx, cue, nextChange, hasNext, found = ex.nativeSubBridge.ActiveCue(a.player.subCues, ex.subCuesGen, pos, 0)
+			cueIdx, cue, nextChange, hasNext, found = ex.nativeSubBridge.ActiveCue(a.player.subCues, ex.subCuesGen, pos, offsetMs)
 			if wait := nativeSubtitleRepaintDelay(a.player.playing, hasNext, pos, nextChange, a.player.rateIdx); wait > 0 {
 				c.After(wait)
 			}
-		} else if active := ex.nativeSubBridge.SortedCueAt(a.player.subCues, ex.subCuesGen, pos); active != nil {
+		} else if active := ex.nativeSubBridge.SortedCueAt(a.player.subCues, ex.subCuesGen, nativeSubtitleOffsetTime(pos, -offsetMs)); active != nil {
 			sidecarCue = active
 			cue = *active
 			found = true
@@ -14889,6 +14950,362 @@ func (a *app) renderEPGDiagnosticsCard(c *ui.Context) {
 	})
 }
 
+const (
+	playerSubOffsetMinMs = -30000
+	playerSubOffsetMaxMs = 30000
+)
+
+func clampPlayerSubOffsetMs(ms int) int {
+	return min(playerSubOffsetMaxMs, max(playerSubOffsetMinMs, ms))
+}
+
+type nativeSubtitleDelaySetter interface {
+	SetSubtitleDelayMs(int)
+}
+
+func applyNativeSubtitleDelay(surf nativePlayerSurface, ms int) {
+	if setter, ok := surf.(nativeSubtitleDelaySetter); ok {
+		setter.SetSubtitleDelayMs(ms)
+	}
+}
+
+func (a *app) playerSubtitleOffsetAvailable() bool {
+	surf := a.activeNativeSurface()
+	if surf == nil || a.player.subtitleMode != 1 || a.hasImportedSubtitleCues() {
+		return true
+	}
+	ex := a.playerExtra()
+	nativeEmbedded := (ex.subEmbedSelectIssued && ex.subEmbedSelectKey.surface == surf &&
+		ex.subEmbedSelectKey.reqID == a.player.loadReqID && ex.subEmbedSelectKey.subGen == a.player.subGen) ||
+		(!a.cueTranslationEnabled() && a.embeddedSubtitleTrackCount() > 0)
+	_, supported := surf.(nativeSubtitleDelaySetter)
+	return !nativeEmbedded || supported
+}
+
+func (a *app) buildPlayerSubtitleOffsetSubmenu(m *ui.Menu, now time.Time) {
+	tr := i18n.Translator(a.settings.language)
+	title := tr("字幕偏移")
+	if a.player.subOffsetMs != 0 {
+		title = fmt.Sprintf(tr("字幕偏移 (%s)"), formatPlayerSubOffsetSeconds(a.player.subOffsetMs))
+	}
+	m.Submenu(title, func(sm *ui.Menu) {
+		if !a.playerSubtitleOffsetAvailable() {
+			sm.Item(tr("此播放器不支持内嵌字幕偏移")).Disabled(true)
+			return
+		}
+		lang := i18n.ResolveLanguage(a.settings.language)
+		for _, step := range []int{-500, -100, 0, 100, 500} {
+			if step == 0 {
+				if sm.Item(tr("重置 (0s)")).Checked(a.player.subOffsetMs == 0).Chosen() {
+					a.resetPlayerSubtitleOffset(now)
+				}
+				continue
+			}
+			label := i18n.IsolateDisplayLTR(lang, formatPlayerSubOffsetSeconds(step))
+			if sm.Item(label).Chosen() {
+				a.adjustPlayerSubtitleOffset(step, now)
+			}
+		}
+	})
+}
+
+func (a *app) adjustPlayerSubtitleOffset(deltaMs int, now time.Time) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	a.notePlayerInteraction()
+	a.player.subOffsetMs = clampPlayerSubOffsetMs(a.player.subOffsetMs + deltaMs)
+	applyNativeSubtitleDelay(a.activeNativeSurface(), a.player.subOffsetMs)
+	tr := i18n.Translator(a.settings.language)
+	a.playerExtra().gestureOSD.ShowSubtitleOffset(now, a.player.subOffsetMs, tr)
+}
+
+func (a *app) resetPlayerSubtitleOffset(now time.Time) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	a.notePlayerInteraction()
+	a.player.subOffsetMs = 0
+	applyNativeSubtitleDelay(a.activeNativeSurface(), 0)
+	tr := i18n.Translator(a.settings.language)
+	a.playerExtra().gestureOSD.ShowSubtitleOffset(now, 0, tr)
+}
+
+func formatPlayerSleepCountdown(remaining time.Duration) string {
+	if remaining <= 0 {
+		return "00:00"
+	}
+	secs := int64(math.Ceil(remaining.Seconds()))
+	hours := secs / 3600
+	mins := (secs % 3600) / 60
+	remSecs := secs % 60
+	if hours > 0 {
+		return fmt.Sprintf("%d:%02d:%02d", hours, mins, remSecs)
+	}
+	return fmt.Sprintf("%02d:%02d", mins, remSecs)
+}
+
+func (a *app) playerSleepTimerCountdown(remaining time.Duration) string {
+	return i18n.IsolateDisplayLTR(i18n.ResolveLanguage(a.settings.language), formatPlayerSleepCountdown(remaining))
+}
+
+func (a *app) playerSleepTimerPillLabels(remaining time.Duration) (label, tooltip string) {
+	tr := i18n.Translator(a.settings.language)
+	countdown := a.playerSleepTimerCountdown(remaining)
+	label = tr("定时") + " " + countdown
+	if a.player.miniMode {
+		label = countdown
+	}
+	return label, tr("定时关闭") + " · " + countdown
+}
+
+func (a *app) playerSleepTimerActive() bool {
+	return !a.playerExtra().sleepTimerDeadline.IsZero()
+}
+
+func (a *app) playerSleepTimerRemaining(now time.Time) (time.Duration, bool) {
+	ex := a.playerExtra()
+	if ex.sleepTimerDeadline.IsZero() {
+		return 0, false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	rem := ex.sleepTimerDeadline.Sub(now)
+	if rem < 0 {
+		rem = 0
+	}
+	return rem, true
+}
+
+func (a *app) clearPlayerSleepTimer() {
+	ex := a.playerExtra()
+	if ex.sleepTimerCancel != nil {
+		ex.sleepTimerCancel()
+		ex.sleepTimerCancel = nil
+	}
+	ex.sleepTimerGeneration++
+	ex.sleepTimerDeadline = time.Time{}
+	ex.sleepTimerAtProgramEnd = false
+	ex.sleepTimerPresetMinutes = 0
+	ex.sleepTimerProgramStart = time.Time{}
+	ex.sleepTimerProgramTitle = ""
+}
+
+func (a *app) armPlayerSleepTimer(deadline time.Time) {
+	ex := a.playerExtra()
+	if ex.sleepTimerCancel != nil {
+		ex.sleepTimerCancel()
+	}
+	ex.sleepTimerDeadline = deadline
+	ex.sleepTimerGeneration++
+	generation := ex.sleepTimerGeneration
+	clock := a.desktopMediaPower()
+	ex.sleepTimerCancel = clock.scheduleAfterFunc(deadline.Sub(clock.now()), func() {
+		a.dispatchTo(winScopePlayer, func() {
+			if a.isShuttingDown() || ex.sleepTimerGeneration != generation {
+				return
+			}
+			if !a.checkPlayerSleepTimer(clock.now()) {
+				// A wall-clock deadline from EPG can move farther away after a clock correction.
+				a.armPlayerSleepTimer(deadline)
+			}
+		})
+	})
+}
+
+func (a *app) clearProgrammeEndSleepTimer() {
+	if a.playerExtra().sleepTimerAtProgramEnd {
+		a.clearPlayerSleepTimer()
+	}
+}
+
+func (a *app) refreshProgrammeEndSleepTimer(now time.Time) {
+	ex := a.playerExtra()
+	if !ex.sleepTimerAtProgramEnd {
+		return
+	}
+	cur, _ := a.currentAndNextLiveEPGAt(now)
+	if cur == nil || !cur.Start.Equal(ex.sleepTimerProgramStart) || cur.Title != ex.sleepTimerProgramTitle || !cur.Stop.After(now) {
+		if !a.checkPlayerSleepTimer(now) {
+			a.clearPlayerSleepTimer()
+		}
+		return
+	}
+	if !cur.Stop.Equal(ex.sleepTimerDeadline) {
+		a.armPlayerSleepTimer(cur.Stop)
+	}
+}
+
+func (a *app) setPlayerSleepTimer(d time.Duration, now time.Time) {
+	if d <= 0 {
+		a.clearPlayerSleepTimer()
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	a.clearPlayerSleepTimer()
+	ex := a.playerExtra()
+	// The deadline must include time spent in system sleep, even on platforms
+	// where the monotonic clock pauses while the machine is suspended.
+	a.armPlayerSleepTimer(now.Add(d).Round(0))
+	mins := int(math.Round(d.Minutes()))
+	if d == time.Duration(mins)*time.Minute {
+		ex.sleepTimerPresetMinutes = mins
+	} else {
+		ex.sleepTimerPresetMinutes = 0
+	}
+}
+
+func (a *app) setPlayerSleepTimerAtProgramEnd(now time.Time) bool {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	cur, _ := a.currentAndNextLiveEPGAt(now)
+	if cur == nil || cur.Stop.IsZero() || !cur.Stop.After(now) {
+		return false
+	}
+	ex := a.playerExtra()
+	a.clearPlayerSleepTimer()
+	ex.sleepTimerAtProgramEnd = true
+	ex.sleepTimerProgramStart, ex.sleepTimerProgramTitle = cur.Start, cur.Title
+	a.armPlayerSleepTimer(cur.Stop)
+	return true
+}
+
+// checkPlayerSleepTimer stops playback cleanly when the armed sleep timer
+// reaches its deadline (or the active EPG programme finishes). It returns true
+// when the timer fired.
+func (a *app) checkPlayerSleepTimer(now time.Time) bool {
+	ex := a.playerExtra()
+	if ex.sleepTimerDeadline.IsZero() {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	if now.Before(ex.sleepTimerDeadline) {
+		return false
+	}
+	a.clearPlayerSleepTimer()
+	a.saveActivePlaybackProgress()
+	a.player.playing = false
+	if a.isCurrentDLNAReceivedMedia() {
+		a.setReceivedTransportState("STOPPED")
+	}
+	a.stopPlayerPlaybackHandles(true)
+	ex.playbackRecoveryDeferred = true
+	a.syncDesktopPlaybackState()
+	const noticeKey = "定时关闭已生效，已停止播放"
+	a.player.statusHint = noticeKey
+	a.setInfoNotice(a.trPlayer(noticeKey))
+	return true
+}
+
+func (a *app) buildPlayerSleepTimerMenuItems(m *ui.Menu, now time.Time) {
+	ex := a.playerExtra()
+	tr := i18n.Translator(a.settings.language)
+	active := a.playerSleepTimerActive()
+	if m.Item(tr("关闭定时")).Checked(!active).Chosen() {
+		a.notePlayerInteraction()
+		if active {
+			a.clearPlayerSleepTimer()
+			ex.gestureOSD.ShowSleepTimer(now, tr("已取消定时关闭"))
+		}
+	}
+	m.Separator()
+	presets := [...]struct {
+		mins  int
+		label string
+	}{
+		{15, tr("15 分钟")},
+		{30, tr("30 分钟")},
+		{60, tr("60 分钟")},
+		{90, tr("90 分钟")},
+	}
+	for _, p := range presets {
+		checked := active && !ex.sleepTimerAtProgramEnd && ex.sleepTimerPresetMinutes == p.mins
+		if m.Item(p.label).Checked(checked).Chosen() {
+			a.notePlayerInteraction()
+			a.setPlayerSleepTimer(time.Duration(p.mins)*time.Minute, now)
+			ex.gestureOSD.ShowSleepTimer(now, fmt.Sprintf(tr("定时关闭 %s"), p.label))
+		}
+	}
+	m.Separator()
+	curProg, _ := a.currentAndNextLiveEPGAt(now)
+	hasProgEnd := curProg != nil && !curProg.Stop.IsZero() && curProg.Stop.After(now)
+	if m.Item(tr("当前节目结束后")).Checked(active && ex.sleepTimerAtProgramEnd).Disabled(!hasProgEnd).Chosen() && hasProgEnd {
+		a.notePlayerInteraction()
+		if a.setPlayerSleepTimerAtProgramEnd(now) {
+			if rem, ok := a.playerSleepTimerRemaining(now); ok {
+				ex.gestureOSD.ShowSleepTimer(now, fmt.Sprintf(tr("定时关闭 %s"), formatPlayerSleepCountdown(rem)))
+			}
+		}
+	}
+}
+
+func (a *app) buildPlayerSleepTimerSubmenu(m *ui.Menu, now time.Time) {
+	tr := i18n.Translator(a.settings.language)
+	title := tr("定时关闭")
+	if rem, ok := a.playerSleepTimerRemaining(now); ok {
+		title = tr("定时关闭") + localeColon(a.settings.language) + a.playerSleepTimerCountdown(rem)
+	}
+	m.Submenu(title, func(sm *ui.Menu) {
+		a.buildPlayerSleepTimerMenuItems(sm, now)
+	})
+}
+
+type playerRouteProbe struct {
+	channel  model.Channel
+	url, key string
+}
+
+func (a *app) playerRouteProbeTarget(cfg *model.Config, ch model.Channel) playerRouteProbe {
+	streamURL := ch.URL()
+	if videoURL, audioURL, fusion := fusionCastStreamURLs(ch); fusion && videoURL != "" && audioURL != "" {
+		// A split Fusion route's video input is its primary latency target.
+		streamURL = videoURL
+	}
+	if streamURL == "" {
+		return playerRouteProbe{}
+	}
+	return playerRouteProbe{channel: ch, url: streamURL, key: a.channelProbeCacheKeyForURL(cfg, ch, streamURL)}
+}
+
+func (a *app) startPlayerRoutesSpeedTest(cfg *model.Config, targets []playerRouteProbe) {
+	unqueued := 0
+	for _, target := range targets {
+		if target.key == "" {
+			unqueued++
+			continue
+		}
+		ua, _, headers := a.probeHeadersForChannelURL(cfg, target.channel, target.url)
+		if !a.requestChannelLatency(cfg, target.channel, target.key, target.url, ua, headers, true) {
+			unqueued++
+		}
+	}
+	if unqueued > 0 {
+		a.setInfoNoticeFor(winScopePlayer, fmt.Sprintf(a.trPlayer("有 %d 条线路未能加入测速队列"), unqueued))
+	}
+}
+
+func (a *app) playerRouteLatencyBadge(cfg *model.Config, routeCh model.Channel, probeKey string, pending bool, tr func(string) string) (string, display.TagColor, bool) {
+	if a.previewMgr == nil || probeKey == "" || !a.settings.showDelay || (cfg != nil && cfg.HideDelay) {
+		return "", "", false
+	}
+	if pending {
+		return tr("测速中..."), display.TagInfo, true
+	}
+	if label, color, ok := a.channelLatencyTagPropsKeyed(cfg, routeCh, probeKey); ok {
+		return label, color, true
+	}
+	if entry, ok := a.previewMgr.GetLatency(probeKey); ok && !entry.Reachable {
+		return tr("超时"), display.TagError, true
+	}
+	return "", "", false
+}
+
 func (a *app) renderPlayerRoutesDrawer(c *ui.Context, routes []model.Channel) {
 	tk := lobeTokens(c)
 	tr := i18n.Translator(a.settings.language)
@@ -14897,6 +15314,31 @@ func (a *app) renderPlayerRoutesDrawer(c *ui.Context, routes []model.Channel) {
 			ui.Text(c, tr("暂无可用线路")).FontSize(13).TextColor(tk.TextDescription)
 			return
 		}
+		cfg := a.findConfigByID(a.player.configID)
+		delayEnabled := a.previewMgr != nil && a.settings.showDelay && (cfg == nil || !cfg.HideDelay)
+		anyProbing := false
+		targets := make([]playerRouteProbe, len(routes))
+		pending := make([]bool, len(routes))
+		if delayEnabled {
+			for i, route := range routes {
+				targets[i] = a.playerRouteProbeTarget(cfg, route)
+				pending[i] = a.previewMgr.LatencyPending(targets[i].key)
+				anyProbing = anyProbing || pending[i]
+			}
+		}
+		ui.Row(c.Key("pw-routes-header")).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+			ui.Text(c, fmt.Sprintf(tr("共 %d 条线路"), len(routes))).FontSize(12).TextColor(tk.TextSecondary).Grow(1).MinWidth(0).SingleLine()
+			testLbl := tr("全部测速")
+			if anyProbing {
+				testLbl = tr("测速中...")
+			}
+			action.Button(c.Key("pw-routes-speedtest"), testLbl, action.ButtonProps{
+				Variant: action.Filled,
+				Size:    theme.Small,
+			}).Disabled(!delayEnabled || anyProbing).Shrink(0).OnClick(func() {
+				a.startPlayerRoutesSpeedTest(cfg, targets)
+			})
+		})
 		for i, r := range routes {
 			selected := i == a.player.activeRoute
 			label := fmt.Sprintf(tr("线路 %d"), i+1)
@@ -14919,6 +15361,9 @@ func (a *app) renderPlayerRoutesDrawer(c *ui.Context, routes []model.Channel) {
 					ui.Text(c, label).FontSize(12.5).FontWeight(500).TextColor(tk.Text).SingleLine()
 					ui.Text(c, redactDisplayURL(r.URL())).FontSize(10.5).TextColor(tk.TextDescription).SingleLine()
 				})
+				if latLabel, latColor, hasLat := a.playerRouteLatencyBadge(cfg, r, targets[i].key, pending[i], tr); hasLat {
+					lobeTag(c, latLabel, latColor, display.TagFilled).Shrink(0)
+				}
 				if selected {
 					lobeTag(c, tr("当前"), display.TagInfo, display.TagSolid).Shrink(0)
 				} else {
@@ -15134,6 +15579,7 @@ func (a *app) buildPlayerCanvasMenu(c *ui.Context, m *ui.Menu) {
 	if m.Item(tr("迷你小窗 / 画中画")).Checked(a.player.miniMode || a.player.nativeSnap.PiPActive).Chosen() {
 		a.togglePlayerPiP()
 	}
+	a.buildPlayerSleepTimerSubmenu(m, c.Now())
 	m.Separator()
 
 	mini := a.player.miniMode && !a.player.fullScreen

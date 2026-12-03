@@ -761,6 +761,14 @@ func (b *Backend) SelectAudioTrack(trackID int) {
 	b.wakePoll()
 }
 
+// SetSubtitleDelayMs applies the signed delay to mpv-rendered subtitles.
+func (b *Backend) SetSubtitleDelayMs(ms int) {
+	b.openMu.Lock()
+	defer b.openMu.Unlock()
+	b.setProp("sub-delay", secondsValue(float64(ms)/1000))
+	b.wakePoll()
+}
+
 // SelectSubtitleTrack selects an embedded subtitle track and, with it, turns
 // mpv's own caption renderer on (or off). Both halves are needed: the backend
 // parks sub-visibility at "no" on every Open so the Go overlay can own sidecar

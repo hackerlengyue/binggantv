@@ -10154,3 +10154,61 @@ func TestSubtitlePreviewSamplesLocalized(t *testing.T) {
 		t.Errorf("zh-Hans source sample = %q, want the source line", got)
 	}
 }
+
+func TestPlayerUXBatchATranslationsAllLocales(t *testing.T) {
+	keys := []string{
+		"此播放器不支持内嵌字幕偏移",
+		"有 %d 条线路未能加入测速队列",
+		"字幕偏移",
+		"字幕偏移 (%s)",
+		"字幕偏移 %s",
+		"字幕偏移已重置",
+		"重置 (0s)",
+		"定时关闭",
+		"定时",
+		"关闭定时",
+		"15 分钟",
+		"30 分钟",
+		"60 分钟",
+		"90 分钟",
+		"当前节目结束后",
+		"定时关闭 %s",
+		"已取消定时关闭",
+		"定时关闭已生效，已停止播放",
+		"全部测速",
+		"共 %d 条线路",
+		"超时",
+	}
+	for _, opt := range SupportedLanguages() {
+		for _, k := range keys {
+			got := T(string(opt.Code), k)
+			if strings.TrimSpace(got) == "" {
+				t.Errorf("lang %s: key %q translated to empty string", opt.Code, k)
+			}
+			if opt.Code != LangZhHans && opt.Code != LangZhHant && opt.Code != LangZhHK && got == k {
+				t.Errorf("lang %s: key %q fell back untranslated", opt.Code, k)
+			}
+		}
+	}
+	// Arabic templates with signed/numeric placeholders must isolate LTR runs.
+	for _, k := range []string{"字幕偏移 (%s)", "字幕偏移 %s", "重置 (0s)", "定时关闭 %s", "共 %d 条线路", "有 %d 条线路未能加入测速队列"} {
+		got := T(string(LangAr), k)
+		if !strings.ContainsRune(got, bidiLRI) || !strings.ContainsRune(got, bidiPDI) {
+			t.Errorf("lang ar: key %q = %q missing LTR bidi isolate controls", k, got)
+		}
+	}
+}
+
+func TestIsolateDisplayLTR(t *testing.T) {
+	for _, value := range []string{"+0.5s", "-0.1s", "1:05:09"} {
+		if got, want := IsolateDisplayLTR(LangAr, value), "\u2066"+value+"\u2069"; got != want {
+			t.Errorf("Arabic %q = %q, want %q", value, got, want)
+		}
+		if got := IsolateDisplayLTR(LangEn, value); got != value {
+			t.Errorf("English %q = %q", value, got)
+		}
+	}
+	if got := IsolateDisplayLTR(LangAr, ""); got != "" {
+		t.Errorf("empty value = %q", got)
+	}
+}

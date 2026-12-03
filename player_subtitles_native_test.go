@@ -243,8 +243,9 @@ func TestNativeSubtitleBridgeActiveCue(t *testing.T) {
 		{"inside first cue", 500 * time.Millisecond, 0, 0, "one", "", time.Second, true, true},
 		{"inside second cue carries the translation", 1500 * time.Millisecond, 0, 1, "two", "二", 2 * time.Second, true, true},
 		{"gap keeps the next cue start", 3 * time.Second, 0, -1, "", "", 4 * time.Second, true, false},
-		{"positive offset shifts lookup", 4400 * time.Millisecond, 500, 2, "four", "", 5500 * time.Millisecond, true, true},
-		{"negative offset lands in cue", 2500 * time.Millisecond, -1000, 1, "two", "二", 3 * time.Second, true, true},
+		{"positive offset delays the next cue", 4400 * time.Millisecond, 500, -1, "", "", 4500 * time.Millisecond, true, false},
+		{"positive offset shifts the whole cue", 4500 * time.Millisecond, 500, 2, "four", "", 6500 * time.Millisecond, true, true},
+		{"negative offset advances the cue", 500 * time.Millisecond, -1000, 1, "two", "二", time.Second, true, true},
 		{"after the last cue", 7 * time.Second, 0, -1, "", "", 0, false, false},
 	}
 	for _, tc := range cases {

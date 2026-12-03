@@ -258,6 +258,15 @@ func (s *mpvNativeSurface) SelectAudioTrack(trackID int) {
 	s.backend.SelectAudioTrack(trackID)
 }
 
+func (s *mpvNativeSurface) SetSubtitleDelayMs(ms int) {
+	if s == nil {
+		return
+	}
+	if setter, ok := s.backend.(nativeSubtitleDelaySetter); ok {
+		setter.SetSubtitleDelayMs(ms)
+	}
+}
+
 func (s *mpvNativeSurface) SelectSubtitleTrack(trackID int) {
 	if s == nil || s.backend == nil {
 		return
