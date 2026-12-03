@@ -10746,7 +10746,13 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 			a.player.volumePopoverOpen = false
 		}
 	}
-	keyDown := active && slices.ContainsFunc(c.KeysDown(), func(k ui.Key) bool { return k != ui.KeyH })
+	hudToggleKey := ui.KeyUnknown
+	if hudBind := a.shortcutReg().BindingFor("player.toggle_hud"); !hudBind.IsEmpty() && normalizeShortcutModifiers(hudBind.Mods) == 0 {
+		hudToggleKey = hudBind.Key
+	}
+	keyDown := active && slices.ContainsFunc(c.KeysDown(), func(k ui.Key) bool {
+		return hudToggleKey == ui.KeyUnknown || k != hudToggleKey
+	})
 	if pointerMoved || keyDown && !ex.keyWasDown {
 		ex.shortExitTimeout = false
 		a.notePlayerInteraction()

@@ -840,7 +840,7 @@ func (d persistedSettingsDTO) toSettings() uiSettings {
 		addConfigAdvancedExpanded: d.AddConfigAdvancedExpanded,
 		themeColor:                strings.TrimSpace(d.ThemeColor),
 		showTrayIcon:              showTrayIcon,
-		minimizeToTray:            d.MinimizeToTray,
+		minimizeToTray:            showTrayIcon && d.MinimizeToTray,
 	}
 	migrateLegacyDefaultEPGURLs(&s)
 	return s
@@ -8422,23 +8422,6 @@ func (a *app) view(c *ui.Context) {
 	}
 	applyRootBg()
 
-	toggleSidebar := func() {
-		if c.ShortcutRepeated() {
-			return
-		}
-		a.toggleSidebarCollapsed()
-	}
-	a.bindMainShortcut(c, "main.toggle_sidebar", toggleSidebar)
-	// Preserve Cmd+Alt+S as a secondary sidebar toggle alias when not assigned elsewhere.
-	if b := a.shortcutReg().BindingFor("main.toggle_sidebar"); !b.IsEmpty() {
-		altSidebar := ShortcutBinding{Mods: ui.Cmd | ui.Alt, Key: ui.KeyS}
-		if b != altSidebar && a.isShortcutBindingFreeInScope(ScopeMain, altSidebar) {
-			c.OnShortcut(altSidebar.Mods, altSidebar.Key, toggleSidebar)
-		}
-	}
-	a.bindMainShortcut(c, "main.open_settings", a.openSettingsWindow)
-	a.bindMainShortcut(c, "main.open_quick_play", a.openQuickPlayWindow)
-
 	pop := homeGroupPopover(c)
 	// The category popover and page modals take priority over page commands.
 	guardShortcut := func(fn func()) func() {
@@ -8449,6 +8432,35 @@ func (a *app) view(c *ui.Context) {
 			fn()
 		}
 	}
+	// Bare or Shift-only bindings for global main commands also yield when a
+	// modal or category popover is open.
+	guardBareMainShortcut := func(actionID string, fn func()) func() {
+		b := a.shortcutReg().BindingFor(actionID)
+		bareOrShiftOnly := normalizeShortcutModifiers(b.Mods)&^ui.Shift == 0
+		return func() {
+			if bareOrShiftOnly && (a.pageModalOpen() || pop.open) {
+				return
+			}
+			fn()
+		}
+	}
+
+	toggleSidebar := func() {
+		if c.ShortcutRepeated() {
+			return
+		}
+		a.toggleSidebarCollapsed()
+	}
+	a.bindMainShortcut(c, "main.toggle_sidebar", guardBareMainShortcut("main.toggle_sidebar", toggleSidebar))
+	// Preserve Cmd+Alt+S as a secondary sidebar toggle alias when not assigned elsewhere.
+	if b := a.shortcutReg().BindingFor("main.toggle_sidebar"); !b.IsEmpty() {
+		altSidebar := ShortcutBinding{Mods: ui.Cmd | ui.Alt, Key: ui.KeyS}
+		if b != altSidebar && a.isShortcutBindingFreeInScope(ScopeMain, altSidebar) {
+			c.OnShortcut(altSidebar.Mods, altSidebar.Key, toggleSidebar)
+		}
+	}
+	a.bindMainShortcut(c, "main.open_settings", guardBareMainShortcut("main.open_settings", a.openSettingsWindow))
+	a.bindMainShortcut(c, "main.open_quick_play", guardBareMainShortcut("main.open_quick_play", a.openQuickPlayWindow))
 	a.bindMainShortcut(c, "main.focus_search", guardShortcut(func() {
 		if c.Resolve(a.toolbarSearchHandle).Valid() {
 			a.toolbarSearchHandle.Focus(c)

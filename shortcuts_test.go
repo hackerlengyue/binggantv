@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"binggantv/internal/model"
@@ -419,5 +420,325 @@ func TestShortcutRuntimeDispatchMainAndPlayer(t *testing.T) {
 	ttPlayer.Key(0, ui.KeyK)
 	if !a.player.muted {
 		t.Fatal("rebound K did not toggle mute")
+	}
+}
+
+func findAppMenuItemByID(items []*mygo.MenuItem, id string) *mygo.MenuItem {
+	for _, it := range items {
+		if it == nil {
+			continue
+		}
+		if it.ID == id {
+			return it
+		}
+		if found := findAppMenuItemByID(it.Submenu, id); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+func findAppMenuItemWithAccel(items []*mygo.MenuItem, accel string) *mygo.MenuItem {
+	for _, it := range items {
+		if it == nil {
+			continue
+		}
+		if it.Accelerator == accel {
+			return it
+		}
+		if found := findAppMenuItemWithAccel(it.Submenu, accel); found != nil {
+			return found
+		}
+	}
+	return nil
+}
+
+func TestMenuBarAcceleratorsReflectCustomShortcutsAndSuppressDuringRecording(t *testing.T) {
+	a := newApp()
+	a.settings.language = "English"
+	wm := &windowManager{app: a}
+	registerWindowManager(a, wm)
+	t.Cleanup(func() { unregisterWindowManager(a) })
+
+	rebuilds := 0
+	origRebuild := rebuildOSMenuBar
+	rebuildOSMenuBar = func(m *windowManager) {
+		if m == wm {
+			rebuilds++
+		}
+	}
+	t.Cleanup(func() { rebuildOSMenuBar = origRebuild })
+
+	// Default accelerators follow defaultShortcutCatalog.
+	items := wm.buildApplicationMenuItems("English", "windows")
+	if got := findAppMenuItemByID(items, "toggle-sidebar").Accelerator; got != `CmdOrCtrl+\` {
+		t.Fatalf("default toggle-sidebar accel = %q, want CmdOrCtrl+\\", got)
+	}
+	if got := findAppMenuItemByID(items, "open-settings").Accelerator; got != "CmdOrCtrl+," {
+		t.Fatalf("default open-settings accel = %q, want CmdOrCtrl+,", got)
+	}
+	if findAppMenuItemWithAccel(items, "F11") == nil {
+		t.Fatal("expected F11 accelerator on windows by default")
+	}
+
+	// Custom bindings propagate to menu bar; bare/Shift-only bindings are omitted
+	// from menu accelerators while function keys (F5) and modified chords are emitted.
+	if !a.applyCapturedShortcut("main.open_settings", ShortcutBinding{Mods: ui.Alt, Key: ui.KeyP}) {
+		t.Fatal("applyCapturedShortcut(main.open_settings, Alt+P) failed")
+	}
+	if !a.applyCapturedShortcut("main.open_quick_play", ShortcutBinding{Key: ui.KeyF5}) {
+		t.Fatal("applyCapturedShortcut(main.open_quick_play, F5) failed")
+	}
+	if !a.applyCapturedShortcut("main.open_browser", ShortcutBinding{Mods: ui.Shift, Key: ui.KeyB}) {
+		t.Fatal("applyCapturedShortcut(main.open_browser, Shift+B) failed")
+	}
+	if !a.applyCapturedShortcut("main.open_split", ShortcutBinding{Key: ui.KeyK}) {
+		t.Fatal("applyCapturedShortcut(main.open_split, K) failed")
+	}
+	if rebuilds < 4 {
+		t.Fatalf("expected menu bar rebuilds on shortcut changes, got %d", rebuilds)
+	}
+
+	items = wm.buildApplicationMenuItems("English", "windows")
+	if got := findAppMenuItemByID(items, "open-settings").Accelerator; got != "Alt+P" {
+		t.Fatalf("custom open-settings accel = %q, want Alt+P", got)
+	}
+	if got := findAppMenuItemByID(items, "open-quick-play").Accelerator; got != "F5" {
+		t.Fatalf("custom open-quick-play accel = %q, want F5", got)
+	}
+	if got := findAppMenuItemByID(items, "open-browser").Accelerator; got != "" {
+		t.Fatalf("Shift-only open-browser accel = %q, want empty", got)
+	}
+	if got := findAppMenuItemByID(items, "open-split").Accelerator; got != "" {
+		t.Fatalf("bare open-split accel = %q, want empty", got)
+	}
+
+	// Rebinding F11 to another player action removes non-darwin F11 menu accelerator.
+	if !a.applyCapturedShortcut("player.toggle_mute", ShortcutBinding{Key: ui.KeyF11}) {
+		t.Fatal("applyCapturedShortcut(player.toggle_mute, F11) failed")
+	}
+	items = wm.buildApplicationMenuItems("English", "windows")
+	if findAppMenuItemWithAccel(items, "F11") != nil {
+		t.Fatal("expected F11 menu accelerator suppressed when F11 is rebound in ScopePlayer")
+	}
+	a.resetShortcutAction("player.toggle_mute")
+	a.unbindShortcutAction("player.toggle_fullscreen")
+	items = wm.buildApplicationMenuItems("English", "windows")
+	if findAppMenuItemWithAccel(items, "F11") != nil {
+		t.Fatal("expected F11 menu accelerator suppressed when player.toggle_fullscreen is unbound")
+	}
+	a.resetShortcutAction("player.toggle_fullscreen")
+
+	// Entering recording mode rebuilds menu bar and suppresses all customizable accelerators + F11.
+	beforeRec := rebuilds
+	a.startShortcutRecording("main.open_settings")
+	if rebuilds != beforeRec+1 {
+		t.Fatalf("entering recording did not trigger menu bar rebuild (before=%d after=%d)", beforeRec, rebuilds)
+	}
+	items = wm.buildApplicationMenuItems("English", "windows")
+	for _, id := range []string{"toggle-sidebar", "open-settings", "open-quick-play", "open-browser", "open-split"} {
+		if got := findAppMenuItemByID(items, id).Accelerator; got != "" {
+			t.Fatalf("during recording, %s accel = %q, want empty", id, got)
+		}
+	}
+	if findAppMenuItemWithAccel(items, "F11") != nil {
+		t.Fatal("during recording, F11 accel should be suppressed")
+	}
+
+	// Exiting recording via clearSettingsWindowTransientState clears all UI state and rebuilds menu bar.
+	a.shortcutConflict = &ShortcutConflictError{Scope: ScopeMain, Binding: ShortcutBinding{Key: ui.KeyK}, ExistingActionID: "main.open_split"}
+	a.shortcutConflictActionID = "main.refresh"
+	a.shortcutError = "该系统保留快捷键不可修改"
+	beforeClear := rebuilds
+	wm.clearSettingsWindowTransientState()
+	if a.shortcutRecordingID != "" || a.shortcutConflict != nil || a.shortcutConflictActionID != "" || a.shortcutError != "" {
+		t.Fatalf("clearSettingsWindowTransientState left shortcut UI state armed: rec=%q conflict=%v err=%q",
+			a.shortcutRecordingID, a.shortcutConflict, a.shortcutError)
+	}
+	if rebuilds != beforeClear+1 {
+		t.Fatalf("exiting recording via clearSettingsWindowTransientState did not rebuild menu bar (before=%d after=%d)", beforeClear, rebuilds)
+	}
+
+	// Resetting all shortcuts triggers rebuild and restores defaults.
+	beforeReset := rebuilds
+	a.resetAllShortcuts()
+	if rebuilds <= beforeReset {
+		t.Fatalf("resetAllShortcuts did not trigger menu bar rebuild (before=%d after=%d)", beforeReset, rebuilds)
+	}
+
+	// Settings window sidebar shortcut honors custom main.toggle_sidebar binding.
+	if !a.applyCapturedShortcut("main.toggle_sidebar", ShortcutBinding{Mods: ui.Alt, Key: ui.KeyS}) {
+		t.Fatal("applyCapturedShortcut(main.toggle_sidebar, Alt+S) failed")
+	}
+	ttSettings := ui.NewTester(a.settingsWindowView, 960, 720)
+	ttSettings.Frame()
+	startCollapsed := a.collapsed
+	ttSettings.Key(ui.Cmd, ui.KeyBackslash)
+	if a.collapsed != startCollapsed {
+		t.Fatal("old default Cmd+\\ toggled sidebar in Settings window after rebind")
+	}
+	ttSettings.Key(ui.Alt, ui.KeyS)
+	if a.collapsed == startCollapsed {
+		t.Fatal("rebound Alt+S did not toggle sidebar in Settings window")
+	}
+}
+
+func TestShortcutScopeMainBareAndShiftOnlyGuardFocusAndModal(t *testing.T) {
+	a := newApp()
+	a.settings.language = "简体中文"
+	a.activeTab = "home"
+
+	settingsOpened := 0
+	quickPlayOpened := 0
+	a.setWindowHooks(windowHooks{
+		openSettings: func() { settingsOpened++ },
+		openQuick:    func() { quickPlayOpened++ },
+	})
+
+	if err := a.shortcutReg().SetBinding("main.toggle_sidebar", ShortcutBinding{Key: ui.KeyK}); err != nil {
+		t.Fatalf("SetBinding main.toggle_sidebar: %v", err)
+	}
+	if err := a.shortcutReg().SetBinding("main.open_settings", ShortcutBinding{Mods: ui.Shift, Key: ui.KeyO}); err != nil {
+		t.Fatalf("SetBinding main.open_settings: %v", err)
+	}
+	if err := a.shortcutReg().SetBinding("main.open_quick_play", ShortcutBinding{Key: ui.KeyJ}); err != nil {
+		t.Fatalf("SetBinding main.open_quick_play: %v", err)
+	}
+
+	tt := ui.NewTester(a.view, 1080, 720)
+	tt.Frame()
+
+	// 1. Focus search input (FocusTakesText() == true) -> bare K and Shift+O must NOT fire shortcuts.
+	tt.Key(ui.Cmd, ui.KeyF)
+	tt.Frame()
+	collapsedBefore := a.collapsed
+	tt.Key(0, ui.KeyK)
+	tt.Key(ui.Shift, ui.KeyO)
+	tt.Key(0, ui.KeyJ)
+	if a.collapsed != collapsedBefore || settingsOpened != 0 || quickPlayOpened != 0 {
+		t.Fatalf("bare/Shift-only ScopeMain shortcuts fired while text input focused (collapsed=%v->%v settings=%d quick=%d)",
+			collapsedBefore, a.collapsed, settingsOpened, quickPlayOpened)
+	}
+
+	// 2. Blur text input, open a page modal -> bare/Shift-only global main commands must NOT fire.
+	a.addModalOpen = true
+	tt.ClickAt(10, 10)
+	tt.Frame()
+	tt.Key(0, ui.KeyK)
+	tt.Key(ui.Shift, ui.KeyO)
+	tt.Key(0, ui.KeyJ)
+	if a.collapsed != collapsedBefore || settingsOpened != 0 || quickPlayOpened != 0 {
+		t.Fatalf("bare/Shift-only ScopeMain shortcuts fired while modal open (collapsed=%v->%v settings=%d quick=%d)",
+			collapsedBefore, a.collapsed, settingsOpened, quickPlayOpened)
+	}
+
+	// 3. Close modal with no text input focused -> rebound bare/Shift-only shortcuts fire normally.
+	a.addModalOpen = false
+	tt.Frame()
+	tt.ClickAt(4, 4)
+	tt.Frame()
+	tt.Key(0, ui.KeyK)
+	if a.collapsed == collapsedBefore {
+		t.Fatal("bare K did not toggle sidebar when idle")
+	}
+	tt.Key(ui.Shift, ui.KeyO)
+	if settingsOpened != 1 {
+		t.Fatalf("Shift+O settingsOpened = %d, want 1", settingsOpened)
+	}
+	tt.Key(0, ui.KeyJ)
+	if quickPlayOpened != 1 {
+		t.Fatalf("bare J quickPlayOpened = %d, want 1", quickPlayOpened)
+	}
+}
+
+func TestShortcutCrossPlatformCmdCtrlAliasingAndSuperCapture(t *testing.T) {
+	// ParseShortcutBinding rejects simultaneous cmd+ctrl.
+	if _, err := ParseShortcutBinding("cmd+ctrl+k"); err == nil {
+		t.Fatal("ParseShortcutBinding(cmd+ctrl+k) succeeded, expected error")
+	}
+
+	// DisplayStringForOS("windows") and MenuAccelerator() deduplicate Ctrl/Cmd.
+	both := ShortcutBinding{Mods: ui.Cmd | ui.Ctrl, Key: ui.KeyK}
+	if got := both.DisplayStringForOS("windows"); got != "Ctrl+K" {
+		t.Fatalf("DisplayStringForOS(windows) for Cmd|Ctrl+K = %q, want Ctrl+K", got)
+	}
+	if got := both.DisplayStringForOS("linux"); got != "Ctrl+K" {
+		t.Fatalf("DisplayStringForOS(linux) for Cmd|Ctrl+K = %q, want Ctrl+K", got)
+	}
+	if got := both.MenuAccelerator(); got != "CmdOrCtrl+K" {
+		t.Fatalf("MenuAccelerator() for Cmd|Ctrl+K = %q, want CmdOrCtrl+K", got)
+	}
+
+	// Non-darwin capture rejects ui.Super instead of silently stripping it into a bare key.
+	origOS := shortcutRuntimeOS
+	shortcutRuntimeOS = func() string { return "windows" }
+	t.Cleanup(func() { shortcutRuntimeOS = origOS })
+
+	a := newApp()
+	a.settings.language = "简体中文"
+	a.settingsCategoryID = "shortcuts"
+	tt := ui.NewTester(a.settingsWindowView, 1000, 960)
+	tt.Frame()
+
+	a.startShortcutRecording("player.toggle_mute")
+	tt.Frame()
+	tt.Key(ui.Super, ui.KeyK)
+	if a.shortcutRecordingID != "" {
+		t.Fatalf("expected recording to stop after rejected Super chord, got %q", a.shortcutRecordingID)
+	}
+	if a.shortcutError == "" {
+		t.Fatal("expected reserved/unsupported shortcut error for non-darwin ui.Super capture")
+	}
+	if got := a.shortcutReg().BindingFor("player.toggle_mute").String(); got != "m" {
+		t.Fatalf("non-darwin Super+K must not rebind player.toggle_mute, got %q", got)
+	}
+}
+
+func TestShortcutReboundToggleHUDExcludedFromWakeAndArabicBiDi(t *testing.T) {
+	// 1. Rebound player.toggle_hud key (G) is excluded from HUD wake, while old H wakes HUD.
+	a := newApp()
+	ch := model.Channel{model.KeyName: "Test Channel", model.KeyURL: "https://example.com/live.m3u8"}
+	a.player.sessionActive = true
+	a.player.channel = ch
+	a.player.playlist = []model.Channel{ch}
+	if err := a.shortcutReg().SetBinding("player.toggle_hud", ShortcutBinding{Key: ui.KeyG}); err != nil {
+		t.Fatalf("SetBinding player.toggle_hud: %v", err)
+	}
+
+	a.player.playing = true
+	a.player.controlsHidden = false
+	ttPlayer := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 540)
+	ttPlayer.Frame()
+	ex := a.playerExtra()
+
+	// Holding rebound G must stay excluded from HUD wake (keyWasDown stays false,
+	// shortExitTimeout stays true).
+	ex.shortExitTimeout = true
+	ttPlayer.KeyDown(ui.KeyG)
+	if ex.keyWasDown || !ex.shortExitTimeout {
+		t.Fatalf("rebound player.toggle_hud key G unexpectedly triggered HUD wake (keyWasDown=%v shortExitTimeout=%v)",
+			ex.keyWasDown, ex.shortExitTimeout)
+	}
+	ttPlayer.KeyUp(ui.KeyG)
+
+	// Holding old H (now an ordinary key) must wake HUD (keyWasDown becomes true
+	// and shortExitTimeout is cleared).
+	ex.shortExitTimeout = true
+	ttPlayer.KeyDown(ui.KeyH)
+	if !ex.keyWasDown || ex.shortExitTimeout {
+		t.Fatalf("old key H should wake HUD once player.toggle_hud is rebound to G (keyWasDown=%v shortExitTimeout=%v)",
+			ex.keyWasDown, ex.shortExitTimeout)
+	}
+	ttPlayer.KeyUp(ui.KeyH)
+
+	// 2. Arabic RTL wraps non-empty shortcut badge labels in LTR BiDi isolate (\u2066...\u2069).
+	a.settings.language = "العربية"
+	a.settingsCategoryID = "shortcuts"
+	ttSettings := ui.NewTester(a.settingsWindowView, 1000, 960)
+	ttSettings.Frame()
+
+	wantBadge := "\u2066" + a.shortcutReg().BindingFor("main.open_split").DisplayString() + "\u2069"
+	if !ttSettings.HasText(wantBadge) {
+		t.Fatalf("expected Arabic RTL shortcut badge wrapped in LTR BiDi isolate %q, texts=%v", wantBadge, ttSettings.Texts())
 	}
 }

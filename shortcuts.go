@@ -207,6 +207,31 @@ func init() {
 	}
 }
 
+// shortcutRuntimeOS defaults to runtime.GOOS; tests may override it to verify
+// cross-platform key-capture handling (such as rejecting ui.Super on Windows/Linux).
+var shortcutRuntimeOS = func() string { return runtime.GOOS }
+
+func isShortcutFunctionKey(k ui.Key) bool {
+	return k >= ui.KeyF1 && k <= ui.KeyF12
+}
+
+// isUnsupportedShortcutCaptureModsForOS reports whether mods contains a
+// modifier that cannot be represented canonically on goos (namely ui.Super on
+// non-darwin hosts, where ui.Cmd aliases ui.Ctrl and ui.Super is the Win/Meta key).
+func isUnsupportedShortcutCaptureModsForOS(goos string, mods ui.Modifiers) bool {
+	return goos != "darwin" && mods&ui.Super != 0
+}
+
+// IsMenuAcceleratorEligible reports whether b can be safely attached to an OS
+// menu bar item (must carry a non-Shift modifier or be a function key).
+func (b ShortcutBinding) IsMenuAcceleratorEligible() bool {
+	if b.IsEmpty() {
+		return false
+	}
+	mods := normalizeShortcutModifiers(b.Mods)
+	return mods&(ui.Cmd|ui.Ctrl|ui.Alt) != 0 || isShortcutFunctionKey(b.Key)
+}
+
 // normalizeShortcutModifiers strips unknown modifier bits.
 func normalizeShortcutModifiers(mods ui.Modifiers) ui.Modifiers {
 	return mods & (ui.Cmd | ui.Ctrl | ui.Alt | ui.Shift)
@@ -226,15 +251,11 @@ func (b ShortcutBinding) String() string {
 	var parts []string
 	if mods&ui.Cmd != 0 {
 		parts = append(parts, "cmd")
-		mods &^= ui.Cmd
-	}
-	if mods&ui.Ctrl != 0 {
+	} else if mods&ui.Ctrl != 0 {
 		parts = append(parts, "ctrl")
-		mods &^= ui.Ctrl
 	}
 	if mods&ui.Alt != 0 {
 		parts = append(parts, "alt")
-		mods &^= ui.Alt
 	}
 	if mods&ui.Shift != 0 {
 		parts = append(parts, "shift")
@@ -276,11 +297,7 @@ func (b ShortcutBinding) DisplayStringForOS(goos string) string {
 		return sb.String()
 	}
 	var parts []string
-	if mods&ui.Cmd != 0 {
-		parts = append(parts, "Ctrl")
-		mods &^= ui.Cmd
-	}
-	if mods&ui.Ctrl != 0 {
+	if mods&(ui.Cmd|ui.Ctrl) != 0 {
 		parts = append(parts, "Ctrl")
 	}
 	if mods&ui.Alt != 0 {
@@ -306,9 +323,7 @@ func (b ShortcutBinding) MenuAccelerator() string {
 	var parts []string
 	if mods&ui.Cmd != 0 {
 		parts = append(parts, "CmdOrCtrl")
-		mods &^= ui.Cmd
-	}
-	if mods&ui.Ctrl != 0 {
+	} else if mods&ui.Ctrl != 0 {
 		parts = append(parts, "Ctrl")
 	}
 	if mods&ui.Alt != 0 {
@@ -343,14 +358,18 @@ func ParseShortcutBinding(raw string) (ShortcutBinding, error) {
 	}
 	var mods ui.Modifiers
 	lastRank := 0
+	hasCmd := false
+	hasCtrl := false
 	for _, modTok := range parts[:len(parts)-1] {
 		var rank int
 		var bit ui.Modifiers
 		switch modTok {
 		case "cmd":
 			rank, bit = 1, ui.Cmd
+			hasCmd = true
 		case "ctrl":
 			rank, bit = 2, ui.Ctrl
+			hasCtrl = true
 		case "alt":
 			rank, bit = 3, ui.Alt
 		case "shift":
@@ -363,6 +382,9 @@ func ParseShortcutBinding(raw string) (ShortcutBinding, error) {
 		}
 		lastRank = rank
 		mods |= bit
+	}
+	if hasCmd && hasCtrl {
+		return ShortcutBinding{}, fmt.Errorf("invalid shortcut %q: cannot combine cmd and ctrl", raw)
 	}
 	return ShortcutBinding{Mods: mods, Key: info.key}, nil
 }
@@ -380,6 +402,9 @@ func IsReservedShortcut(scope ShortcutScope, b ShortcutBinding) (bool, string) {
 		return true, "该系统保留快捷键不可修改"
 	}
 	mods := normalizeShortcutModifiers(b.Mods)
+	if ui.Cmd != ui.Ctrl && mods&ui.Cmd != 0 && mods&ui.Ctrl != 0 {
+		return true, "该系统保留快捷键不可修改"
+	}
 	if mods == ui.Cmd || mods == ui.Ctrl {
 		switch b.Key {
 		case ui.KeyQ, ui.KeyW, ui.KeyC, ui.KeyV, ui.KeyX, ui.KeyA, ui.KeyZ:
@@ -735,6 +760,8 @@ func (a *app) persistShortcuts() {
 }
 
 // bindMainShortcut registers a ScopeMain shortcut through the custom registry.
+// When bound to a bare or Shift-only key (no Cmd/Ctrl/Alt modifier), it yields
+// to focused text inputs so normal typing is never hijacked.
 func (a *app) bindMainShortcut(c *ui.Context, actionID string, fn func()) {
 	if c == nil || fn == nil {
 		return
@@ -743,7 +770,16 @@ func (a *app) bindMainShortcut(c *ui.Context, actionID string, fn func()) {
 	if b.IsEmpty() {
 		return
 	}
-	c.OnShortcut(b.Mods, b.Key, fn)
+	bareOrShiftOnly := normalizeShortcutModifiers(b.Mods)&^ui.Shift == 0
+	if bareOrShiftOnly && c.FocusTakesText() {
+		return
+	}
+	c.OnShortcut(b.Mods, b.Key, func() {
+		if bareOrShiftOnly && c.FocusTakesText() {
+			return
+		}
+		fn()
+	})
 }
 
 // bindPlayerShortcut registers a ScopePlayer shortcut through the custom
@@ -766,16 +802,67 @@ func (a *app) isShortcutBindingFreeInScope(scope ShortcutScope, b ShortcutBindin
 	return !taken
 }
 
+// notifyShortcutsMenuBarChanged rebuilds the OS menu bar so its accelerators
+// match the live shortcut registry and suppress themselves while recording.
+func (a *app) notifyShortcutsMenuBarChanged() {
+	if a == nil || a.isShuttingDown() {
+		return
+	}
+	if v, ok := windowManagers.Load(a); ok {
+		if m, _ := v.(*windowManager); m != nil && !m.quitting.Load() {
+			rebuildMenuBar(m)
+		}
+	}
+}
+
+// startShortcutRecording arms the key-capture recorder for actionID and
+// rebuilds the OS menu bar without shortcut accelerators so native menu items
+// cannot swallow chords being recorded.
+func (a *app) startShortcutRecording(actionID string) {
+	if a == nil {
+		return
+	}
+	a.shortcutConflict = nil
+	a.shortcutConflictActionID = ""
+	a.shortcutError = ""
+	if a.shortcutRecordingID == actionID {
+		return
+	}
+	a.shortcutRecordingID = actionID
+	a.notifyShortcutsMenuBarChanged()
+}
+
+// rejectUnsupportedShortcutCapture ends an active capture when the user presses
+// a platform-unsupported modifier (such as the Windows/Super key on non-darwin)
+// and displays the reserved-key banner without altering the existing binding.
+func (a *app) rejectUnsupportedShortcutCapture() {
+	if a == nil {
+		return
+	}
+	wasRecording := a.shortcutRecordingID != ""
+	a.shortcutRecordingID = ""
+	a.shortcutConflict = nil
+	a.shortcutConflictActionID = ""
+	a.shortcutError = "该系统保留快捷键不可修改"
+	if wasRecording {
+		a.notifyShortcutsMenuBarChanged()
+	}
+}
+
 // clearShortcutSettingsUIState resets any active key-capture recorder, conflict
 // banner, or reserved-key error in the Settings → 快捷键 pane.
 func (a *app) clearShortcutSettingsUIState() {
 	if a == nil {
 		return
 	}
+	wasRecording := a.shortcutRecordingID != ""
 	a.shortcutRecordingID = ""
 	a.shortcutConflict = nil
 	a.shortcutConflictActionID = ""
 	a.shortcutError = ""
+	if wasRecording {
+		a.notifyShortcutsMenuBarChanged()
+	}
 }
 
 // applyCapturedShortcut attempts to bind a captured key chord to actionID from
@@ -784,6 +871,7 @@ func (a *app) applyCapturedShortcut(actionID string, binding ShortcutBinding) bo
 	if a == nil {
 		return false
 	}
+	wasRecording := a.shortcutRecordingID != ""
 	a.shortcutRecordingID = ""
 	a.shortcutConflict = nil
 	a.shortcutConflictActionID = ""
@@ -792,8 +880,12 @@ func (a *app) applyCapturedShortcut(actionID string, binding ShortcutBinding) bo
 	err := a.shortcutReg().SetBinding(actionID, binding)
 	if err == nil {
 		a.persistShortcuts()
+		a.notifyShortcutsMenuBarChanged()
 		a.invalidateWindowScope(winScopeMain | winScopePlayer | winScopeSettings)
 		return true
+	}
+	if wasRecording {
+		a.notifyShortcutsMenuBarChanged()
 	}
 	var reservedErr *ShortcutReservedError
 	if errors.As(err, &reservedErr) {
@@ -822,6 +914,7 @@ func (a *app) confirmReplaceShortcutConflict() bool {
 	}
 	a.clearShortcutSettingsUIState()
 	a.persistShortcuts()
+	a.notifyShortcutsMenuBarChanged()
 	a.invalidateWindowScope(winScopeMain | winScopePlayer | winScopeSettings)
 	return true
 }
@@ -834,6 +927,7 @@ func (a *app) unbindShortcutAction(actionID string) {
 	a.clearShortcutSettingsUIState()
 	if err := a.shortcutReg().SetBinding(actionID, ShortcutBinding{}); err == nil {
 		a.persistShortcuts()
+		a.notifyShortcutsMenuBarChanged()
 		a.invalidateWindowScope(winScopeMain | winScopePlayer | winScopeSettings)
 	}
 }
@@ -846,6 +940,7 @@ func (a *app) resetShortcutAction(actionID string) {
 	a.clearShortcutSettingsUIState()
 	if a.shortcutReg().ResetAction(actionID) {
 		a.persistShortcuts()
+		a.notifyShortcutsMenuBarChanged()
 		a.invalidateWindowScope(winScopeMain | winScopePlayer | winScopeSettings)
 	}
 }
@@ -859,5 +954,6 @@ func (a *app) resetAllShortcuts() {
 	a.clearShortcutSettingsUIState()
 	a.shortcutReg().ResetAll()
 	a.persistShortcuts()
+	a.notifyShortcutsMenuBarChanged()
 	a.invalidateWindowScope(winScopeMain | winScopePlayer | winScopeSettings)
 }

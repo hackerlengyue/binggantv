@@ -3739,8 +3739,14 @@ func validateBackupShortcutsSetting(raw string) error {
 		return fmt.Errorf("备份设置 %s 不是有效的 JSON 对象", shortcutsSettingKey)
 	}
 	// Check intra-scope duplicates across the resolved effective binding table
-	// (defaults overlaid with overrides).
-	seenByScope := map[string]map[string]string{
+	// (defaults overlaid with overrides), under both exact macOS keys and
+	// Windows/Linux ctrl->cmd-collapsed keys so cross-platform restores never
+	// produce colliding shortcuts.
+	seenExactByScope := map[string]map[string]string{
+		"main":   make(map[string]string),
+		"player": make(map[string]string),
+	}
+	seenCollapsedByScope := map[string]map[string]string{
 		"main":   make(map[string]string),
 		"player": make(map[string]string),
 	}
@@ -3752,12 +3758,24 @@ func validateBackupShortcutsSetting(raw string) error {
 		if eff == "" {
 			continue
 		}
-		if _, dup := seenByScope[meta.scope][eff]; dup {
+		if _, dup := seenExactByScope[meta.scope][eff]; dup {
 			return fmt.Errorf("备份设置 %s 在同一作用域内存在重复的快捷键绑定", shortcutsSettingKey)
 		}
-		seenByScope[meta.scope][eff] = actionID
+		collapsed := collapseBackupShortcutCtrlToCmd(eff)
+		if _, dup := seenCollapsedByScope[meta.scope][collapsed]; dup {
+			return fmt.Errorf("备份设置 %s 在同一作用域内存在重复的快捷键绑定", shortcutsSettingKey)
+		}
+		seenExactByScope[meta.scope][eff] = actionID
+		seenCollapsedByScope[meta.scope][collapsed] = actionID
 	}
 	return nil
+}
+
+func collapseBackupShortcutCtrlToCmd(canonical string) string {
+	if strings.HasPrefix(canonical, "ctrl+") {
+		return "cmd+" + strings.TrimPrefix(canonical, "ctrl+")
+	}
+	return canonical
 }
 
 func validateCanonicalBackupShortcut(scope, binding string) error {
@@ -3776,14 +3794,18 @@ func validateCanonicalBackupShortcut(scope, binding string) error {
 		return fmt.Errorf("备份设置 %s 包含无效的快捷键按键", shortcutsSettingKey)
 	}
 	lastRank := 0
+	hasCmd := false
+	hasCtrl := false
 	mods := parts[:len(parts)-1]
 	for _, mod := range mods {
 		var rank int
 		switch mod {
 		case "cmd":
 			rank = 1
+			hasCmd = true
 		case "ctrl":
 			rank = 2
+			hasCtrl = true
 		case "alt":
 			rank = 3
 		case "shift":
@@ -3795,6 +3817,9 @@ func validateCanonicalBackupShortcut(scope, binding string) error {
 			return fmt.Errorf("备份设置 %s 的修饰键顺序不规范", shortcutsSettingKey)
 		}
 		lastRank = rank
+	}
+	if hasCmd && hasCtrl {
+		return fmt.Errorf("备份设置 %s 不能同时包含 cmd 和 ctrl 修饰键", shortcutsSettingKey)
 	}
 	// Reserved key hijack protection.
 	switch keyTok {

@@ -409,7 +409,6 @@ func (a *app) handleDesktopMediaCommandForLoad(cmd mygo.MediaCommand, position t
 func (a *app) syncDesktopPlaybackState() {
 	a.syncDesktopDisplayAwake()
 	a.syncDesktopNowPlaying()
-	a.notifyTrayStateChanged()
 }
 
 func (a *app) syncDesktopNowPlaying() {

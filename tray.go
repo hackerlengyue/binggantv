@@ -9,6 +9,7 @@ import (
 	"math"
 	"runtime"
 	"sync"
+	"sync/atomic"
 
 	"github.com/egoist/mygo"
 
@@ -30,32 +31,43 @@ type trayAdapter interface {
 type trayFactory func(opts mygo.TrayOptions) (trayAdapter, error)
 
 type mygoTrayAdapter struct {
-	tray *mygo.Tray
+	tray atomic.Pointer[mygo.Tray]
 }
 
 func (a *mygoTrayAdapter) SetToolTip(tip string) {
-	if a != nil && a.tray != nil {
-		a.tray.SetToolTip(tip)
+	if a == nil {
+		return
+	}
+	if t := a.tray.Load(); t != nil {
+		t.SetToolTip(tip)
 	}
 }
 
 func (a *mygoTrayAdapter) SetMenu(menu *mygo.Menu) {
-	if a != nil && a.tray != nil {
-		a.tray.SetMenu(menu)
+	if a == nil {
+		return
+	}
+	if t := a.tray.Load(); t != nil {
+		t.SetMenu(menu)
 	}
 }
 
 func (a *mygoTrayAdapter) OnClick(fn func()) func() {
-	if a == nil || a.tray == nil {
+	if a == nil {
 		return func() {}
 	}
-	return a.tray.OnClick(fn)
+	if t := a.tray.Load(); t != nil {
+		return t.OnClick(fn)
+	}
+	return func() {}
 }
 
 func (a *mygoTrayAdapter) Destroy() {
-	if a != nil && a.tray != nil {
-		a.tray.Destroy()
-		a.tray = nil
+	if a == nil {
+		return
+	}
+	if t := a.tray.Swap(nil); t != nil {
+		t.Destroy()
 	}
 }
 
@@ -64,7 +76,9 @@ func newNativeTrayAdapter(opts mygo.TrayOptions) (trayAdapter, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &mygoTrayAdapter{tray: t}, nil
+	a := &mygoTrayAdapter{}
+	a.tray.Store(t)
+	return a, nil
 }
 
 // trayMainWindowSurface abstracts the Hide method on the main window so
@@ -370,8 +384,15 @@ func (m *windowManager) syncTray() {
 	if m == nil || m.app == nil {
 		return
 	}
-	if m.quitting.Load() || m.app.isShuttingDown() || !m.app.settings.showTrayIcon {
+	if m.quitting.Load() || m.app.isShuttingDown() {
 		m.destroyTray()
+		return
+	}
+	if !m.app.settings.showTrayIcon {
+		m.destroyTray()
+		if m.trayMainHidden.Load() {
+			m.restoreMainWindowFromTray()
+		}
 		return
 	}
 	if !m.isTrayReady() {
@@ -434,6 +455,9 @@ func (m *windowManager) syncTray() {
 			offClick()
 		}
 		adapter.Destroy()
+		if !m.quitting.Load() && !m.app.isShuttingDown() && !m.app.settings.showTrayIcon && m.trayMainHidden.Load() {
+			m.restoreMainWindowFromTray()
+		}
 		return
 	}
 	oldTray := m.tray
@@ -455,16 +479,22 @@ func (m *windowManager) syncTray() {
 // refreshTrayMenu rebuilds the tray menu and tooltip when the menu snapshot
 // changed (or unconditionally when force is true).
 func (m *windowManager) refreshTrayMenu(force bool) {
-	if m == nil || m.app == nil {
+	if m == nil || m.app == nil || m.quitting.Load() || m.app.isShuttingDown() {
 		return
 	}
+	if !m.isTrayLive() {
+		return
+	}
+	// Compute snapshot before acquiring trayMu so we never nest m.mu or native
+	// win.IsVisible() calls inside trayMu.
+	snap := m.currentTraySnapshot()
+
 	m.trayMu.Lock()
 	adapter := m.tray
 	if adapter == nil {
 		m.trayMu.Unlock()
 		return
 	}
-	snap := m.currentTraySnapshot()
 	if !force && m.traySnapSet && m.trayMenuSnap == snap {
 		m.trayMu.Unlock()
 		return
@@ -544,8 +574,12 @@ func (m *windowManager) handleMainWindowCloseEvent(win trayMainWindowSurface, e 
 	return true
 }
 
+func (m *windowManager) trayActionAllowed() bool {
+	return m != nil && m.app != nil && !m.quitting.Load() && !m.app.isShuttingDown() && !m.isDispatchClosed()
+}
+
 func (m *windowManager) toggleMainWindowFromTray() {
-	if m == nil || m.app == nil {
+	if !m.trayActionAllowed() {
 		return
 	}
 	if m.isMainWindowVisibleForTray() {
@@ -568,7 +602,7 @@ func (m *windowManager) toggleMainWindowFromTray() {
 }
 
 func (m *windowManager) restoreMainWindowFromTray() {
-	if m == nil || m.app == nil {
+	if !m.trayActionAllowed() {
 		return
 	}
 	m.trayMainHidden.Store(false)
@@ -581,7 +615,7 @@ func (m *windowManager) restoreMainWindowFromTray() {
 }
 
 func (m *windowManager) showPlayerFromTray() {
-	if m == nil || m.app == nil {
+	if !m.trayActionAllowed() {
 		return
 	}
 	if !m.app.player.sessionActive || m.app.player.channel == nil {
@@ -600,7 +634,7 @@ func (m *windowManager) showPlayerFromTray() {
 }
 
 func (m *windowManager) togglePlayPauseFromTray() {
-	if m == nil || m.app == nil || !m.app.player.sessionActive {
+	if !m.trayActionAllowed() || !m.app.player.sessionActive {
 		return
 	}
 	m.app.togglePlayerPlayPause()
@@ -609,7 +643,7 @@ func (m *windowManager) togglePlayPauseFromTray() {
 }
 
 func (m *windowManager) switchChannelFromTray(delta int) {
-	if m == nil || m.app == nil || !m.app.player.sessionActive || len(m.app.player.playlist) < 2 {
+	if !m.trayActionAllowed() || !m.app.player.sessionActive || len(m.app.player.playlist) < 2 {
 		return
 	}
 	m.app.switchPlayerChannel(delta, false)
@@ -618,7 +652,7 @@ func (m *windowManager) switchChannelFromTray(delta int) {
 }
 
 func (m *windowManager) toggleMuteFromTray() {
-	if m == nil || m.app == nil || !m.app.player.sessionActive {
+	if !m.trayActionAllowed() || !m.app.player.sessionActive {
 		return
 	}
 	m.app.player.muted = !m.app.player.muted
@@ -629,7 +663,7 @@ func (m *windowManager) toggleMuteFromTray() {
 }
 
 func (m *windowManager) openSettingsFromTray() {
-	if m == nil || m.app == nil {
+	if !m.trayActionAllowed() {
 		return
 	}
 	if m.trayOpenSettingsFn != nil {
@@ -640,10 +674,12 @@ func (m *windowManager) openSettingsFromTray() {
 }
 
 func (m *windowManager) quitFromTray() {
-	if m == nil {
+	if !m.trayActionAllowed() {
 		return
 	}
-	m.quitting.Store(true)
+	if m.quitting.Swap(true) {
+		return
+	}
 	m.destroyTray()
 	if m.trayQuitFn != nil {
 		m.trayQuitFn()

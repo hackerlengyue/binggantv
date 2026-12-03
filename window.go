@@ -1231,13 +1231,26 @@ func (m *windowManager) buildApplicationMenuItems(lang, goos string) []*mygo.Men
 	m.mu.Lock()
 	hasMainWin := m.mainWin != nil
 	m.mu.Unlock()
+
+	recording := m.app != nil && m.app.shortcutRecordingID != ""
+	menuAccelFor := func(actionID string) string {
+		if recording || m.app == nil {
+			return ""
+		}
+		b := m.app.shortcutReg().BindingFor(actionID)
+		if !b.IsMenuAcceleratorEligible() {
+			return ""
+		}
+		return b.MenuAccelerator()
+	}
+
 	m.sidebarItem = &mygo.MenuItem{
 		ID:          "toggle-sidebar",
 		Label:       i18n.T(lang, "显示侧边栏"),
 		Type:        mygo.MenuItemCheckbox,
 		Checked:     !m.app.collapsed,
 		Disabled:    !hasMainWin,
-		Accelerator: "CmdOrCtrl+Alt+S",
+		Accelerator: menuAccelFor("main.toggle_sidebar"),
 		Click: func(item *mygo.MenuItem, _ *mygo.Window) {
 			m.toggleSidebarFromMenu(item)
 		},
@@ -1255,7 +1268,7 @@ func (m *windowManager) buildApplicationMenuItems(lang, goos string) []*mygo.Men
 	settingsItem := &mygo.MenuItem{
 		ID:          "open-settings",
 		Label:       i18n.T(lang, "设置…"),
-		Accelerator: "CmdOrCtrl+,",
+		Accelerator: menuAccelFor("main.open_settings"),
 		Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
 			m.openSettingsWindow()
 		},
@@ -1264,7 +1277,7 @@ func (m *windowManager) buildApplicationMenuItems(lang, goos string) []*mygo.Men
 	openURLItem := &mygo.MenuItem{
 		ID:          "open-quick-play",
 		Label:       i18n.T(lang, "打开播放地址…"),
-		Accelerator: "CmdOrCtrl+L",
+		Accelerator: menuAccelFor("main.open_quick_play"),
 		Click: func(_ *mygo.MenuItem, win *mygo.Window) {
 			m.handleQuickPlayMenuClick(win)
 		},
@@ -1273,7 +1286,7 @@ func (m *windowManager) buildApplicationMenuItems(lang, goos string) []*mygo.Men
 	browserItem := &mygo.MenuItem{
 		ID:          "open-browser",
 		Label:       i18n.T(lang, "网页嗅探浏览器"),
-		Accelerator: "CmdOrCtrl+B",
+		Accelerator: menuAccelFor("main.open_browser"),
 		Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
 			m.openBrowserFromMenu()
 		},
@@ -1282,7 +1295,7 @@ func (m *windowManager) buildApplicationMenuItems(lang, goos string) []*mygo.Men
 	splitItem := &mygo.MenuItem{
 		ID:          "open-split",
 		Label:       i18n.T(lang, "多画面分屏"),
-		Accelerator: "CmdOrCtrl+Shift+M",
+		Accelerator: menuAccelFor("main.open_split"),
 		Click: func(_ *mygo.MenuItem, _ *mygo.Window) {
 			m.openSplitFromMenu()
 		},
@@ -1337,9 +1350,19 @@ func (m *windowManager) buildApplicationMenuItems(lang, goos string) []*mygo.Men
 		// An explicit submenu retains MyGo's localized Window label and prevents
 		// its default Close role from taking the File menu's accelerator.
 		windowMenu.Submenu = []*mygo.MenuItem{{Role: mygo.RoleMinimize}}
+		f11Accel := ""
+		if !recording && m.app != nil {
+			fsBinding := m.app.shortcutReg().BindingFor("player.toggle_fullscreen")
+			f11 := ShortcutBinding{Key: ui.KeyF11}
+			_, f11TakenInPlayer := m.app.shortcutReg().FindConflict(ScopePlayer, f11, "player.toggle_fullscreen")
+			_, f11TakenInMain := m.app.shortcutReg().FindConflict(ScopeMain, f11, "")
+			if !fsBinding.IsEmpty() && !f11TakenInPlayer && !f11TakenInMain {
+				f11Accel = "F11"
+			}
+		}
 		fullScreen = &mygo.MenuItem{
 			Label:       strings.TrimSuffix(i18n.T(lang, "全屏 (F)"), " (F)"),
-			Accelerator: "F11",
+			Accelerator: f11Accel,
 			Click: func(_ *mygo.MenuItem, win *mygo.Window) {
 				m.toggleFocusedWindowFullScreen(win)
 			},
@@ -1836,6 +1859,7 @@ func (m *windowManager) clearSettingsWindowTransientState() {
 	a := m.app
 	a.flushUIStatePersist(false)
 	a.clearSettingsConfirmationAndAboutState()
+	a.clearShortcutSettingsUIState()
 	sheet := a.settingsSubSheet
 	if sheet != "" {
 		a.closeSettingsSubSheetState(sheet)

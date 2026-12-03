@@ -449,4 +449,174 @@ func TestTraySettingsPersistenceAndBackupRoundTrip(t *testing.T) {
 	if !c.settings.showTrayIcon || !c.settings.minimizeToTray {
 		t.Fatalf("restored tray settings = (%v, %v), want (true, true)", c.settings.showTrayIcon, c.settings.minimizeToTray)
 	}
+
+	// Unclamped persisted/backup payload with showTrayIcon=false & minimizeToTray=true
+	// must clamp minimizeToTray to false on load.
+	falseVal := false
+	clamped := (persistedSettingsDTO{
+		ShowTrayIcon:   &falseVal,
+		MinimizeToTray: true,
+	}).toSettings()
+	if clamped.showTrayIcon || clamped.minimizeToTray {
+		t.Fatalf("toSettings() with showTrayIcon=false got (%v, %v), want (false, false)", clamped.showTrayIcon, clamped.minimizeToTray)
+	}
+}
+
+func TestTrayDisableRestoresHiddenMainWindow(t *testing.T) {
+	a := newApp()
+	a.settings.language = "简体中文"
+	a.settings.showTrayIcon = true
+	a.settings.minimizeToTray = true
+
+	var adapter *mockTrayAdapter
+	restored := 0
+	wm := &windowManager{
+		app: a,
+		trayFactory: func(opts mygo.TrayOptions) (trayAdapter, error) {
+			adapter = &mockTrayAdapter{opts: opts}
+			return adapter, nil
+		},
+		trayOSFn:          func() string { return "windows" },
+		trayMainVisibleFn: func() bool { return false },
+		trayRestoreMainFn: func() { restored++ },
+	}
+	registerWindowManager(a, wm)
+	t.Cleanup(func() { unregisterWindowManager(a) })
+
+	wm.syncTray()
+	if adapter == nil || !wm.isTrayLive() {
+		t.Fatal("expected live tray")
+	}
+
+	// Hide main window to tray.
+	surf := &mockTrayMainSurface{}
+	if !wm.handleMainWindowCloseEvent(surf, &mygo.CloseEvent{}) {
+		t.Fatal("expected close-to-tray hide")
+	}
+	if !wm.trayMainHidden.Load() {
+		t.Fatal("expected trayMainHidden=true after hiding main window")
+	}
+
+	// Disabling showTrayIcon while hidden must destroy tray AND restore main window.
+	a.settings.showTrayIcon = false
+	a.syncTrayFromSettings()
+	if !adapter.destroyed || wm.isTrayLive() {
+		t.Fatal("expected tray destroyed after disabling showTrayIcon")
+	}
+	if restored != 1 {
+		t.Fatalf("restored = %d, want 1", restored)
+	}
+	if wm.trayMainHidden.Load() {
+		t.Fatal("expected trayMainHidden cleared after restoring main window")
+	}
+
+	// During quitting/shutdown, disabling tray must NOT restore hidden main window.
+	a.settings.showTrayIcon = true
+	a.syncTrayFromSettings()
+	wm.trayMainHidden.Store(true)
+	wm.quitting.Store(true)
+	a.settings.showTrayIcon = false
+	a.syncTrayFromSettings()
+	if restored != 1 {
+		t.Fatalf("unexpected restore during quitting: restored = %d, want 1", restored)
+	}
+}
+
+func TestTrayCallbacksGuardedDuringShutdownAndLockFreeSnapshot(t *testing.T) {
+	a := newApp()
+	a.settings.language = "简体中文"
+	a.settings.showTrayIcon = true
+
+	ch1 := model.Channel{model.KeyName: "CH1", model.KeyURL: "https://example.com/1.m3u8"}
+	ch2 := model.Channel{model.KeyName: "CH2", model.KeyURL: "https://example.com/2.m3u8"}
+	a.player.sessionActive = true
+	a.player.channel = ch1
+	a.player.playlist = []model.Channel{ch1, ch2}
+	a.player.playing = true
+	a.player.muted = false
+
+	var adapter *mockTrayAdapter
+	hideCalls, restoreCalls, showPlayerCalls, settingsCalls, quitCalls := 0, 0, 0, 0, 0
+	var wm *windowManager
+	snapshotCheckedTrayMu := false
+	wm = &windowManager{
+		app: a,
+		trayFactory: func(opts mygo.TrayOptions) (trayAdapter, error) {
+			adapter = &mockTrayAdapter{opts: opts}
+			return adapter, nil
+		},
+		trayOSFn: func() string { return "windows" },
+		trayMainVisibleFn: func() bool {
+			// Acquiring trayMu via isTrayLive() inside snapshot proves refreshTrayMenu
+			// computes currentTraySnapshot() before locking trayMu (no lock nesting).
+			snapshotCheckedTrayMu = wm.isTrayLive()
+			return true
+		},
+		trayHideMainFn:     func() { hideCalls++ },
+		trayRestoreMainFn:  func() { restoreCalls++ },
+		trayShowPlayerFn:   func() { showPlayerCalls++ },
+		trayOpenSettingsFn: func() { settingsCalls++ },
+		trayQuitFn:         func() { quitCalls++ },
+	}
+	wm.syncTray()
+	if adapter == nil {
+		t.Fatal("expected tray adapter")
+	}
+
+	// Lock-free snapshot proof: calling refreshTrayMenu(true) invokes trayMainVisibleFn
+	// which acquires trayMu without deadlocking.
+	snapshotCheckedTrayMu = false
+	wm.refreshTrayMenu(true)
+	if !snapshotCheckedTrayMu {
+		t.Fatal("expected trayMainVisibleFn to observe live tray without holding trayMu")
+	}
+
+	// Nil/empty mygoTrayAdapter double-Destroy is safe.
+	var nativeAd mygoTrayAdapter
+	nativeAd.SetToolTip("x")
+	nativeAd.SetMenu(nil)
+	nativeAd.OnClick(func() {})()
+	nativeAd.Destroy()
+	nativeAd.Destroy()
+
+	// Shutdown / quitting / dispatchClosed guards block every tray callback.
+	checkBlocked := func(label string) {
+		t.Helper()
+		prevMuted := a.player.muted
+		prevPlaying := a.player.playing
+		wm.toggleMainWindowFromTray()
+		wm.restoreMainWindowFromTray()
+		wm.showPlayerFromTray()
+		wm.togglePlayPauseFromTray()
+		wm.switchChannelFromTray(1)
+		wm.toggleMuteFromTray()
+		wm.openSettingsFromTray()
+		wm.quitFromTray()
+		if hideCalls != 0 || restoreCalls != 0 || showPlayerCalls != 0 || settingsCalls != 0 || quitCalls != 0 {
+			t.Fatalf("%s: tray callback ran unexpectedly (hide=%d restore=%d player=%d settings=%d quit=%d)",
+				label, hideCalls, restoreCalls, showPlayerCalls, settingsCalls, quitCalls)
+		}
+		if a.player.muted != prevMuted || a.player.playing != prevPlaying {
+			t.Fatalf("%s: player state mutated during blocked callback", label)
+		}
+	}
+
+	wm.quitting.Store(true)
+	checkBlocked("quitting")
+	wm.quitting.Store(false)
+
+	wm.closeDispatch()
+	checkBlocked("dispatchClosed")
+
+	wm2 := &windowManager{
+		app:                a,
+		trayHideMainFn:     func() { hideCalls++ },
+		trayRestoreMainFn:  func() { restoreCalls++ },
+		trayShowPlayerFn:   func() { showPlayerCalls++ },
+		trayOpenSettingsFn: func() { settingsCalls++ },
+		trayQuitFn:         func() { quitCalls++ },
+	}
+	a.shuttingDownFlag.Store(true)
+	wm = wm2
+	checkBlocked("shuttingDown")
 }

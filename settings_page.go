@@ -2192,8 +2192,21 @@ func (a *app) settingsWindowView(c *ui.Context) {
 		a.invalidateWindowScope(winScopeMain | winScopeSettings)
 	}
 	if a.shortcutRecordingID == "" {
-		c.OnWindowShortcut(ui.Cmd, ui.KeyBackslash, toggleSidebar)
-		c.OnWindowShortcut(ui.Cmd|ui.Alt, ui.KeyS, toggleSidebar)
+		if b := a.shortcutReg().BindingFor("main.toggle_sidebar"); !b.IsEmpty() {
+			bareOrShiftOnly := normalizeShortcutModifiers(b.Mods)&^ui.Shift == 0
+			if !bareOrShiftOnly || !c.FocusTakesText() {
+				c.OnWindowShortcut(b.Mods, b.Key, func() {
+					if bareOrShiftOnly && c.FocusTakesText() {
+						return
+					}
+					toggleSidebar()
+				})
+			}
+			altSidebar := ShortcutBinding{Mods: ui.Cmd | ui.Alt, Key: ui.KeyS}
+			if b != altSidebar && a.isShortcutBindingFreeInScope(ScopeMain, altSidebar) {
+				c.OnWindowShortcut(altSidebar.Mods, altSidebar.Key, toggleSidebar)
+			}
+		}
 	}
 
 	bar := c.TitleBar()
@@ -7093,6 +7106,7 @@ func (a *app) renderSettingsSubSheets(c *ui.Context) {
 func (a *app) renderAPTVSettingsShortcuts(c *ui.Context) {
 	tk := lobeTokens(c)
 	tr := i18n.Translator(a.settings.language)
+	isRTL := i18n.IsRTL(i18n.ResolveLanguage(a.settings.language))
 	reg := a.shortcutReg()
 
 	// Top description & global Reset-to-Defaults control.
@@ -7110,7 +7124,11 @@ func (a *app) renderAPTVSettingsShortcuts(c *ui.Context) {
 
 	// Inline conflict banner with one-click replace ("替换原有绑定").
 	if conflict := a.shortcutConflict; conflict != nil {
-		msg := fmt.Sprintf(tr("快捷键「%s」已被「%s」占用"), conflict.Binding.DisplayString(), tr(conflict.ExistingActionName))
+		conflictDisplay := conflict.Binding.DisplayString()
+		if isRTL && conflictDisplay != "" {
+			conflictDisplay = "\u2066" + conflictDisplay + "\u2069"
+		}
+		msg := fmt.Sprintf(tr("快捷键「%s」已被「%s」占用"), conflictDisplay, tr(conflict.ExistingActionName))
 		ui.Column(c.Key("shortcuts-conflict-banner")).FillWidth().Padding(10, 12).Gap(8).
 			Radius(8).Background(tk.WarningBg).Border(1, tk.WarningBorder).Children(func() {
 			ui.Text(c, msg).FontSize(12.5).FontWeight(500).TextColor(tk.WarningText)
@@ -7174,9 +7192,13 @@ func (a *app) renderAPTVSettingsShortcuts(c *ui.Context) {
 											// Bare modifier key held while composing chord.
 											return true
 										}
+										if isUnsupportedShortcutCaptureModsForOS(shortcutRuntimeOS(), ev.Mods) {
+											a.rejectUnsupportedShortcutCapture()
+											return true
+										}
 										mods := normalizeShortcutModifiers(ev.Mods)
 										if ev.Key == ui.KeyEscape && mods == 0 {
-											a.shortcutRecordingID = ""
+											a.clearShortcutSettingsUIState()
 											return true
 										}
 										a.applyCapturedShortcut(actionID, ShortcutBinding{Mods: mods, Key: ev.Key})
@@ -7195,13 +7217,14 @@ func (a *app) renderAPTVSettingsShortcuts(c *ui.Context) {
 							badgeLabel := binding.DisplayString()
 							if badgeLabel == "" {
 								badgeLabel = tr("未绑定")
+							} else if isRTL {
+								badgeLabel = "\u2066" + badgeLabel + "\u2069"
 							}
 							if action.Button(c.Key("shortcut-cap-"+actionID), badgeLabel, action.ButtonProps{
 								Variant: action.Default,
 								Size:    theme.Small,
 							}).MinWidth(88).Clicked() {
-								a.clearShortcutSettingsUIState()
-								a.shortcutRecordingID = actionID
+								a.startShortcutRecording(actionID)
 							}
 						}
 
