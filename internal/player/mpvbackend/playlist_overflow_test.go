@@ -3,9 +3,11 @@
 package mpvbackend
 
 import (
+	"encoding/json"
 	"runtime"
 	"sync"
 	"testing"
+	"time"
 	"unsafe"
 
 	"binggantv/internal/player"
@@ -283,5 +285,256 @@ func TestPlaylistQueueOverflowStartFileClearsStartupTimeout(t *testing.T) {
 	b.pollStats()
 	if snap := b.Snapshot(); snap.State != "playing" || snap.Error != "" {
 		t.Fatalf("after redirected START_FILE(12) + FILE_LOADED: state=%s err=%q, want playing", snap.State, snap.Error)
+	}
+}
+
+func TestAwaitingPlaylistSiblingClearsOnActivePlayback(t *testing.T) {
+	props := map[string][]byte{
+		"playlist":             cString(`[{"id":11},{"id":12,"current":true,"playing":true}]`),
+		"playlist-playing-pos": cString("1"),
+		"idle-active":          cString("no"),
+		"core-idle":            cString("no"),
+		"width":                cString("1280"),
+		"height":               cString("720"),
+	}
+	b, queue := wave3LaneIBackend(props, 10)
+	wave6Open(t, b)
+
+	// Redirect 10 -> [11, 12], then fail 11 so awaitingPlaylistSibling is set.
+	redirect := mpvEventEndFile{reason: mpvEndFileReasonRedirect, playlistEntryID: 10, playlistInsertID: 11, playlistInsertNumItems: 2}
+	fail11 := mpvEventEndFile{reason: mpvEndFileReasonError, err: -13, playlistEntryID: 11}
+	queue.push(&mpvEvent{eventID: mpvEventIDEndFile, data: unsafe.Pointer(&redirect)}, false)
+	queue.push(&mpvEvent{eventID: mpvEventIDEndFile, data: unsafe.Pointer(&fail11)}, false)
+	b.drainEvents()
+
+	// Simulate FILE_LOADED dropped by queue overflow while sibling 12 actively plays.
+	b.pollStats()
+	if snap := b.Snapshot(); snap.State != "playing" || snap.Error != "" {
+		t.Fatalf("sibling 12 active playback = %+v, want playing", snap)
+	}
+
+	// Pausing past LoadTimeout must report "paused", not "loading" or "failed".
+	props["pause"] = cString("yes")
+	props["core-idle"] = cString("yes")
+	b.mu.Lock()
+	b.loadStarted = b.loadStarted.Add(-2 * loadTimeout)
+	b.mu.Unlock()
+	b.pollStats()
+	if snap := b.Snapshot(); snap.State != "paused" || snap.Error != "" {
+		t.Fatalf("paused sibling after dropped FILE_LOADED = %+v, want paused", snap)
+	}
+
+	// Reaching keep-open EOF on the final sibling must report "ended".
+	props["eof-reached"] = cString("yes")
+	b.pollStats()
+	if snap := b.Snapshot(); snap.State != "ended" || snap.Error != "" {
+		t.Fatalf("keep-open EOF on final sibling = %+v, want ended", snap)
+	}
+}
+
+func TestRetirePlaylistEntryBoundsSplitsAndIgnoresMissing(t *testing.T) {
+	b := &Backend{
+		activePlaylistEntries: []playlistEntryRange{{first: 1, count: 2000}},
+		maxPlaylistEntryID:    2000,
+	}
+	// Missing ID must not panic.
+	b.retirePlaylistEntry(9999)
+	// Out-of-order retirements split ranges; tracking stays bounded.
+	for id := int64(2); id < 2000; id += 2 {
+		b.retirePlaylistEntry(id)
+		if len(b.activePlaylistEntries) > maxActivePlaylistRanges {
+			t.Fatalf("activePlaylistEntries grew to %d, limit %d", len(b.activePlaylistEntries), maxActivePlaylistRanges)
+		}
+	}
+}
+
+func TestMalformedMPVNodeListDoesNotPanic(t *testing.T) {
+	nilKeysAndValues := mpvNodeList{num: 2}
+	mapNode := mpvNode{format: mpvFormatNodeMap}
+	*(**mpvNodeList)(unsafe.Pointer(&mapNode.u)) = &nilKeysAndValues
+	if got := mapNode.mapField("id"); got.format != 0 {
+		t.Fatalf("mapField on nil keys/values = %+v, want zero", got)
+	}
+
+	b := &Backend{
+		handle: 1,
+		lib: &mpvLib{
+			getProperty: func(_ uintptr, _ *byte, _ int32, result *mpvNode) int32 {
+				result.format = mpvFormatNodeArray
+				*(**mpvNodeList)(unsafe.Pointer(&result.u)) = &nilKeysAndValues
+				return 0
+			},
+			freeNodeContents: func(*mpvNode) {},
+		},
+	}
+	called := 0
+	if ok := b.visitPlaylistNode(func(playlistEntry) { called++ }); !ok || called != 0 {
+		t.Fatalf("visitPlaylistNode(nil values) = ok:%v called:%d, want true, 0", ok, called)
+	}
+	runtime.KeepAlive(nilKeysAndValues)
+}
+
+func TestDrainEventsStopsOnceClosed(t *testing.T) {
+	calls := 0
+	b := &Backend{
+		handle: 1,
+		closed: true,
+		lib: &mpvLib{
+			waitEvent: func(uintptr, float64) unsafe.Pointer {
+				calls++
+				return nil
+			},
+		},
+	}
+	if more := b.drainEvents(); more || calls != 0 {
+		t.Fatalf("drainEvents on closed backend: more=%v calls=%d, want false, 0", more, calls)
+	}
+}
+
+func TestSeekRevivalMergesAndSkipsZeroEntryID(t *testing.T) {
+	b := &Backend{
+		handle: 1,
+		lib: &mpvLib{
+			command: func(uintptr, **byte) int32 { return 0 },
+		},
+		endedEOF:             true,
+		endedPlaylistEntryID: 0,
+	}
+	b.Seek(5)
+	if len(b.activePlaylistEntries) != 0 {
+		t.Fatalf("Seek revived invalid zero entry ID: %+v", b.activePlaylistEntries)
+	}
+
+	b.endedEOF = true
+	b.endedPlaylistEntryID = 10
+	b.activePlaylistEntries = []playlistEntryRange{{first: 11, count: 1}}
+	b.maxPlaylistEntryID = 11
+	b.Seek(5)
+	if len(b.activePlaylistEntries) != 1 || b.activePlaylistEntries[0] != (playlistEntryRange{first: 10, count: 2}) {
+		t.Fatalf("Seek revival did not merge ranges: %+v", b.activePlaylistEntries)
+	}
+}
+
+func TestAwaitingPlaylistSiblingRejectsOutgoingEOF(t *testing.T) {
+	props := map[string][]byte{
+		"playlist":             cString(`[{"id":11,"playing":true},{"id":12}]`),
+		"playlist-playing-pos": cString("0"),
+		"width":                cString("1280"),
+		"eof-reached":          cString("yes"),
+	}
+	b, queue := wave3LaneIBackend(props, 0)
+	wave6Open(t, b)
+	end := mpvEventEndFile{reason: mpvEndFileReasonError, err: -13, playlistEntryID: 11}
+	queue.push(&mpvEvent{eventID: mpvEventIDEndFile, data: unsafe.Pointer(&end)}, false)
+	queue.push(&mpvEvent{eventID: mpvEventIDQueueOverflow}, false)
+	b.drainEvents()
+	for _, coreIdle := range [][]byte{nil, cString("no")} {
+		props["core-idle"] = coreIdle
+		b.pollStats()
+		if snap := b.Snapshot(); snap.State != "loading" || !b.awaitingPlaylistSibling || b.pendingSiblingError == "" {
+			t.Errorf("outgoing entry with core-idle %q = %s, awaiting=%t, pending=%q",
+				coreIdle, snap.State, b.awaitingPlaylistSibling, b.pendingSiblingError)
+		}
+	}
+}
+
+func TestPlaylistQueueOverflowRecoversSiblingThatStartsPaused(t *testing.T) {
+	props := map[string][]byte{
+		"playlist":             cString(`[{"id":11,"playing":true},{"id":12}]`),
+		"playlist-playing-pos": cString("0"),
+		"core-idle":            cString("yes"),
+		"pause":                cString("yes"),
+	}
+	b, queue := wave3LaneIBackend(props, 0)
+	wave6Open(t, b)
+	end := mpvEventEndFile{reason: mpvEndFileReasonError, err: -13, playlistEntryID: 11}
+	queue.push(&mpvEvent{eventID: mpvEventIDEndFile, data: unsafe.Pointer(&end)}, false)
+	queue.push(&mpvEvent{eventID: mpvEventIDQueueOverflow}, false)
+	b.drainEvents()
+
+	props["playlist"] = cString(`[{"id":11},{"id":12,"playing":true}]`)
+	props["playlist-playing-pos"] = cString("1")
+	b.pollStats()
+	if !b.awaitingPlaylistSibling || b.Snapshot().State != "loading" {
+		t.Fatal("pause alone confirmed playback before metadata was available")
+	}
+	props["width"], props["height"] = cString("1280"), cString("720")
+	b.metadata.dirty = allMetadata
+	b.loadStarted = time.Now().Add(-2 * time.Minute)
+	b.pollStats()
+	if snap := b.Snapshot(); snap.State != "paused" || snap.Error != "" || b.awaitingPlaylistSibling || b.pendingSiblingError != "" {
+		t.Fatalf("loaded sibling after timeout = %+v, awaiting=%t, pending=%q", snap, b.awaitingPlaylistSibling, b.pendingSiblingError)
+	}
+}
+
+func TestTruncatedPlaylistRangesRecoverLaterLowID(t *testing.T) {
+	for _, reason := range []int32{mpvEndFileReasonEOF, mpvEndFileReasonError} {
+		// Start with distinct ranges, with the lowest ID last in playback order.
+		entries := make([]map[string]any, maxActivePlaylistRanges+1)
+		for i := range entries {
+			entries[i] = map[string]any{"id": 3 + 2*i}
+		}
+		entries[len(entries)-1]["id"] = 1
+		entries[0]["playing"] = true
+		playlist, err := json.Marshal(entries)
+		if err != nil {
+			t.Fatal(err)
+		}
+		props := map[string][]byte{
+			"playlist": cString(string(playlist)), "playlist-playing-pos": cString("0"),
+			"core-idle": cString("no"), "width": cString("1280"), "height": cString("720"),
+		}
+		b, queue := wave3LaneIBackend(props, 0)
+		wave6Open(t, b)
+		if len(b.activePlaylistEntries) != maxActivePlaylistRanges || b.ownsPlaylistEntry(1) {
+			t.Fatalf("fixture did not trim the last playlist entry: %v", b.activePlaylistEntries)
+		}
+		b.pollStats()
+		for i := 0; i < len(entries)-1; i++ {
+			end := mpvEventEndFile{reason: reason, err: -13, playlistEntryID: int64(3 + 2*i)}
+			queue.push(&mpvEvent{eventID: mpvEventIDEndFile, data: unsafe.Pointer(&end)}, false)
+		}
+		b.drainEventsBounded(8)
+		props["idle-active"] = cString("yes")
+		b.pollStats()
+		if snap := b.Snapshot(); snap.State != "loading" {
+			t.Errorf("penultimate entry reason %d: %s, want loading", reason, snap.State)
+		}
+		props["idle-active"] = cString("no")
+		props["playlist"] = cString(`[{"id":1,"playing":true}]`)
+		b.pollStats()
+		if snap := b.Snapshot(); snap.State != "playing" {
+			t.Errorf("last sibling reason %d: %s, want playing", reason, snap.State)
+		}
+		end := mpvEventEndFile{reason: mpvEndFileReasonEOF, playlistEntryID: 1}
+		queue.push(&mpvEvent{eventID: mpvEventIDEndFile, data: unsafe.Pointer(&end)}, false)
+		b.drainEvents()
+		props["idle-active"] = cString("yes")
+		b.pollStats()
+		if snap := b.Snapshot(); snap.State != "ended" || snap.Error != "" {
+			t.Errorf("last sibling EOF after reason %d: %s (%q), want ended", reason, snap.State, snap.Error)
+		}
+	}
+}
+
+func TestTruncatedPlaylistRangesReconcileUntrackedEvents(t *testing.T) {
+	props := map[string][]byte{"playlist": cString(`[{"id":1,"playing":true}]`)}
+	b, queue := wave3LaneIBackend(props, 20)
+	wave6Open(t, b)
+	for i := range maxActivePlaylistRanges {
+		b.activePlaylistEntries = append(b.activePlaylistEntries, playlistEntryRange{first: int64(21 + i*2), count: 1})
+	}
+	b.trimPlaylistEntryRangesLocked()
+	b.lastError = loadFailureMessage
+	for _, id := range []int64{19, 1} {
+		queue.push(&mpvEvent{eventID: mpvEventIDStartFile, data: unsafe.Pointer(&id)}, false)
+		queue.push(&mpvEvent{eventID: mpvEventIDFileLoaded}, false)
+		b.drainEvents()
+		if id == 19 && b.lastError != loadFailureMessage {
+			t.Fatal("stale START_FILE cleared the load failure")
+		}
+	}
+	if b.lastError != "" {
+		t.Fatalf("owned, untracked START_FILE did not clear failure: %q", b.lastError)
 	}
 }

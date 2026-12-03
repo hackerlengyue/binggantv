@@ -3,6 +3,16 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -11,6 +21,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"binggantv/internal/dlna"
 	"binggantv/internal/model"
 	"binggantv/internal/player"
 	"binggantv/internal/store"
@@ -2155,5 +2166,392 @@ func TestSettingsEmbeddedSubtitleLateProbeRemapInvalidatesPendingTranslation(t *
 	}
 	if a.player.subFromEmbedded {
 		t.Fatal("the zero-cue corrected run still claims the overlay")
+	}
+}
+
+func TestReadBackupFileRejectsUnixFIFOWithoutBlocking(t *testing.T) {
+	dir := t.TempDir()
+	regPath := filepath.Join(dir, "backup.json")
+	if err := os.WriteFile(regPath, []byte(`{"ok":true}`), 0o600); err != nil {
+		t.Fatalf("write regular backup: %v", err)
+	}
+	if raw, err := readBackupFile(regPath); err != nil || string(raw) != `{"ok":true}` {
+		t.Fatalf("readBackupFile(regular) = (%q, %v), want valid payload", string(raw), err)
+	}
+
+	if runtime.GOOS == "windows" {
+		t.Skip("unix FIFO test")
+	}
+	fifoPath := filepath.Join(dir, "backup.fifo")
+	if out, err := exec.Command("mkfifo", fifoPath).CombinedOutput(); err != nil {
+		t.Fatalf("mkfifo failed: %v (%s)", err, string(out))
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := readBackupFile(fifoPath)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("readBackupFile(fifo) succeeded, want non-regular file error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("readBackupFile blocked on Unix FIFO with no writer")
+	}
+}
+
+func TestDLNAGuardProxyPartialHLSAndDASHRejection(t *testing.T) {
+	var rangeSeen atomic.Int32
+	var noRangeSeen atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/live.m3u8":
+			if r.Header.Get("Range") != "" {
+				rangeSeen.Add(1)
+				w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+				w.Header().Set("Content-Range", "bytes 0-31/64")
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = io.WriteString(w, "#EXTM3U\n#EXTINF:4,\nseg.ts\n")
+				return
+			}
+			noRangeSeen.Add(1)
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = io.WriteString(w, "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nhttps://media.example.test/seg.ts\n")
+		case "/always206.m3u8":
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = io.WriteString(w, "#EXTM3U\n#EXTINF:4,\nhttp://169.254.169.254/secret.ts\n")
+		case "/extless-hls":
+			if r.Header.Get("Range") != "" {
+				w.Header().Set("Content-Type", "application/octet-stream")
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = io.WriteString(w, "#EXTM3U\n#EXTINF:4,\nhttps://media.example.test/seg.ts\n")
+				return
+			}
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = io.WriteString(w, "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nhttps://media.example.test/seg.ts\n")
+		case "/stream.mpd":
+			w.Header().Set("Content-Type", "application/dash+xml")
+			_, _ = io.WriteString(w, `<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"></MPD>`)
+		case "/extless-dash":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = io.WriteString(w, `<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><BaseURL>http://169.254.169.254/</BaseURL></MPD>`)
+		case "/movie.mp4":
+			w.Header().Set("Content-Type", "video/mp4")
+			w.Header().Set("Content-Range", "bytes 0-15/100")
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write([]byte("\x00\x00\x00\x18ftypmp420123"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	upAddr := upstream.Listener.Addr().String()
+	dialUpstream := func(ctx context.Context, network, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, network, upAddr)
+	}
+	lookupPublic := func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+	}
+	startProxy := func(rawURL string) *dlnaGuardProxy {
+		t.Helper()
+		p, err := startDLNAGuardProxyWithPolicy(t.Context(), rawURL, false, dialUpstream, lookupPublic)
+		if err != nil {
+			t.Fatalf("startDLNAGuardProxyWithPolicy(%q): %v", rawURL, err)
+		}
+		t.Cleanup(p.stop)
+		return p
+	}
+
+	// 1. Partial 206 HLS retries once without Range and returns rewritten playlist.
+	pHLS := startProxy("http://media.example.test/live.m3u8")
+	req, _ := http.NewRequest(http.MethodGet, pHLS.localURL, nil)
+	req.Header.Set("Range", "bytes=0-31")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET partial HLS: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("partial HLS retry status = %d, want 200", resp.StatusCode)
+	}
+	if strings.Contains(string(body), "media.example.test") || !strings.Contains(string(body), "http://127.0.0.1:") {
+		t.Fatalf("retried HLS playlist was not rewritten: %q", string(body))
+	}
+	if rangeSeen.Load() == 0 || noRangeSeen.Load() == 0 {
+		t.Fatalf("expected Range retry sequence, got range=%d noRange=%d", rangeSeen.Load(), noRangeSeen.Load())
+	}
+
+	// 2. Always-206 HLS fails closed with 502.
+	pAlways206 := startProxy("http://media.example.test/always206.m3u8")
+	req2, _ := http.NewRequest(http.MethodGet, pAlways206.localURL, nil)
+	req2.Header.Set("Range", "bytes=0-31")
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("GET always206 HLS: %v", err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if resp2.StatusCode != http.StatusBadGateway || strings.Contains(string(body2), "#EXTM3U") {
+		t.Fatalf("always-206 HLS = (status=%d, body=%q), want 502 without playlist leak", resp2.StatusCode, string(body2))
+	}
+
+	// 3. Extensionless 206 HLS retries without Range and rewrites.
+	pExtlessHLS := startProxy("http://media.example.test/extless-hls")
+	req3, _ := http.NewRequest(http.MethodGet, pExtlessHLS.localURL, nil)
+	req3.Header.Set("Range", "bytes=0-63")
+	resp3, err := http.DefaultClient.Do(req3)
+	if err != nil {
+		t.Fatalf("GET extless 206 HLS: %v", err)
+	}
+	body3, _ := io.ReadAll(resp3.Body)
+	_ = resp3.Body.Close()
+	if resp3.StatusCode != http.StatusOK || strings.Contains(string(body3), "media.example.test") {
+		t.Fatalf("extless 206 HLS = (status=%d, body=%q), want 200 rewritten", resp3.StatusCode, string(body3))
+	}
+
+	// 4. DASH (.mpd suffix and extensionless 206 <MPD body) rejected with 502.
+	for _, dashPath := range []string{"http://media.example.test/stream.mpd", "http://media.example.test/extless-dash"} {
+		pDash := startProxy(dashPath)
+		reqD, _ := http.NewRequest(http.MethodGet, pDash.localURL, nil)
+		reqD.Header.Set("Range", "bytes=0-128")
+		respD, err := http.DefaultClient.Do(reqD)
+		if err != nil {
+			t.Fatalf("GET %s: %v", dashPath, err)
+		}
+		bodyD, _ := io.ReadAll(respD.Body)
+		_ = respD.Body.Close()
+		if respD.StatusCode != http.StatusBadGateway || strings.Contains(string(bodyD), "<MPD") {
+			t.Fatalf("DASH %s = (status=%d, body=%q), want 502", dashPath, respD.StatusCode, string(bodyD))
+		}
+	}
+
+	// 5. Ordinary binary 206 media is preserved intact.
+	pMP4 := startProxy("http://media.example.test/movie.mp4")
+	reqMP4, _ := http.NewRequest(http.MethodGet, pMP4.localURL, nil)
+	reqMP4.Header.Set("Range", "bytes=0-15")
+	respMP4, err := http.DefaultClient.Do(reqMP4)
+	if err != nil {
+		t.Fatalf("GET binary 206 MP4: %v", err)
+	}
+	bodyMP4, _ := io.ReadAll(respMP4.Body)
+	_ = respMP4.Body.Close()
+	if respMP4.StatusCode != http.StatusPartialContent || respMP4.Header.Get("Content-Range") != "bytes 0-15/100" || string(bodyMP4) != "\x00\x00\x00\x18ftypmp420123" {
+		t.Fatalf("binary 206 MP4 = (status=%d, cr=%q, body=%q)", respMP4.StatusCode, respMP4.Header.Get("Content-Range"), string(bodyMP4))
+	}
+}
+
+func TestDLNANonHTTPTargetHostPolicy(t *testing.T) {
+	blocked := []string{
+		"rtsp://evil.example/live",
+		"rtsps://rebind.test:554/live",
+		"rtmp://nas.local/live",
+		"rtmps://stream.example.com/app",
+		"rtp://host.example:5000",
+		"udp://localhost:5000",
+		"rtsp://169.254.169.254:554/live",
+		"rtmp://100.100.100.200/live",
+		"rtsp://[fd00:ec2::254]:554/live",
+		"udp://239.0.0.1:5000",
+		"file:///etc/passwd",
+	}
+	for _, raw := range blocked {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("parse %q: %v", raw, err)
+		}
+		if dlnaNonHTTPTargetAllowed(u) {
+			t.Fatalf("dlnaNonHTTPTargetAllowed(%q) = true, want false", raw)
+		}
+		a := newApp()
+		ch := model.Channel{model.KeyName: "Cast", model.KeyURL: raw, keyDLNAReceivedHistory: "1"}
+		if _, ok := a.guardDLNAHistoryReplayChannel(ch); ok {
+			t.Fatalf("guardDLNAHistoryReplayChannel(%q) = true, want false", raw)
+		}
+	}
+
+	allowed := []string{
+		"rtsp://192.168.1.50:554/live",
+		"rtmp://93.184.216.34/live",
+		"rtsp://127.0.0.1:8554/live",
+	}
+	for _, raw := range allowed {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("parse %q: %v", raw, err)
+		}
+		if !dlnaNonHTTPTargetAllowed(u) {
+			t.Fatalf("dlnaNonHTTPTargetAllowed(%q) = false, want true", raw)
+		}
+		a := newApp()
+		ch := model.Channel{model.KeyName: "Cast", model.KeyURL: raw, keyDLNAReceivedHistory: "1"}
+		if _, ok := a.guardDLNAHistoryReplayChannel(ch); !ok {
+			t.Fatalf("guardDLNAHistoryReplayChannel(%q) = false, want true", raw)
+		}
+	}
+}
+
+func TestDLNAHistoryReplaySessionGuardAndFavoriteSanitization(t *testing.T) {
+	a := newApp()
+	a.disableVideoOpen = true
+	t.Cleanup(a.closePlayerSession)
+
+	// 1. Central route prep guards allowed DLNA replay with a session-owned proxy
+	// while keeping the channel's raw URL unsullied, and blocks forbidden targets on switch.
+	allowedCh := model.Channel{
+		model.KeyName:          "Allowed Cast",
+		model.KeyURL:           "http://93.184.216.34/live.m3u8",
+		keyDLNAReceivedHistory: "1",
+	}
+	blockedCh := model.Channel{
+		model.KeyName:          "Blocked Cast",
+		model.KeyURL:           "http://169.254.169.254/latest",
+		keyDLNAReceivedHistory: "1",
+	}
+	playlist := []model.Channel{allowedCh, blockedCh}
+	a.openPlayerChannelBuiltin("", allowedCh, playlist, []string{"", ""}, 0, true, nil, false, playerStartPoint{})
+	if a.player.loadErr != "" {
+		t.Fatalf("allowed DLNA replay failed: %q", a.player.loadErr)
+	}
+	guard1 := a.playerExtra().dlnaReplayGuard
+	if guard1 == nil || !guard1.live() {
+		t.Fatal("main player did not own a live dlnaReplayGuard for DLNA replay")
+	}
+	if a.player.channel.URL() != allowedCh.URL() {
+		t.Fatalf("main player overwrote channel URL to %q, want original %q", a.player.channel.URL(), allowedCh.URL())
+	}
+
+	// Switch to blocked DLNA entry via player playlist next: must fail closed and stop old guard.
+	a.switchPlayerChannelInternal(1, false, false)
+	if a.player.loadErr == "" {
+		t.Fatal("switching to blocked DLNA history entry did not fail closed")
+	}
+	if guard1.live() {
+		t.Fatal("previous session-owned dlnaReplayGuard stayed alive after channel switch")
+	}
+
+	// 2. Toggling favorite on an active live DLNA cast persists original cast URL, not 127.0.0.1 guard URL.
+	aFav := newApp()
+	aFav.favorites = nil
+	aFav.rebuildFavoriteIndex()
+	aFav.disableVideoOpen = true
+	aFav.dlnaRecvRunning = true
+	aFav.dlnaRecvGen = 7
+	t.Cleanup(func() {
+		aFav.stopDLNAGuardProxy()
+		aFav.closePlayerSession()
+	})
+	originURL := "http://93.184.216.34/cast.mp4"
+	proxiedURL, err := aFav.ensureDLNAGuardProxyURL(aFav.dlnaRecvGen, originURL)
+	if err != nil {
+		t.Fatalf("ensureDLNAGuardProxyURL: %v", err)
+	}
+	aFav.applyDLNAReceivedCast(aFav.dlnaRecvGen, dlna.ReceivedMedia{URL: originURL, Title: "Cast Movie", MediaGen: 1}, originURL, proxiedURL, "Cast Movie", true)
+	if err := aFav.toggleFavoriteFromConfig(nil, aFav.player.channel); err != nil {
+		t.Fatalf("toggleFavoriteFromConfig: %v", err)
+	}
+	if len(aFav.favorites) != 1 {
+		t.Fatalf("favorites len = %d, want 1", len(aFav.favorites))
+	}
+	saved := aFav.favorites[0].Channel
+	if saved.URL() != originURL || strings.Contains(saved.URL(), "127.0.0.1") {
+		t.Fatalf("saved favorite URL = %q, want sanitized origin %q", saved.URL(), originURL)
+	}
+	if !dlnaChannelHasCastProvenance(saved) {
+		t.Fatal("saved DLNA favorite lost cast provenance")
+	}
+	if !aFav.isChannelFavorited(nil, aFav.player.channel) {
+		t.Fatal("isChannelFavorited did not match active guarded DLNA cast channel")
+	}
+}
+
+func TestPreviewUserAgentValueGatesPlainAndExpressionSyntax(t *testing.T) {
+	// Plain UA with parentheses must return literally without expression evaluation errors or mangling.
+	plain := "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36"
+	got, err := previewUserAgentValue(plain)
+	if err != nil {
+		t.Fatalf("previewUserAgentValue(plain) unexpected error: %v", err)
+	}
+	if got != plain {
+		t.Fatalf("previewUserAgentValue(plain) = %q, want %q", got, plain)
+	}
+
+	// Control runes must be rejected even without expression syntax.
+	if _, err := previewUserAgentValue("BadUA\r\nX-Injected: 1"); err == nil {
+		t.Fatal("previewUserAgentValue accepted CR/LF control runes")
+	}
+
+	// Valid random expression syntax must be evaluated.
+	exprOut, err := previewUserAgentValue("Kankan/(A|B)-[0-9]{2}")
+	if err != nil {
+		t.Fatalf("previewUserAgentValue(expr) unexpected error: %v", err)
+	}
+	if !strings.HasPrefix(exprOut, "Kankan/A-") && !strings.HasPrefix(exprOut, "Kankan/B-") {
+		t.Fatalf("previewUserAgentValue(expr) = %q, want Kankan/A-dd or Kankan/B-dd", exprOut)
+	}
+
+	// Malformed expression syntax must fail.
+	if _, err := previewUserAgentValue("Kankan/(A|"); err == nil {
+		t.Fatal("previewUserAgentValue accepted malformed expression")
+	}
+}
+
+func TestDeleteUserProxyReloadsOnlyHydratedConfigs(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	proxy := model.UserProxy{ID: "px-del", Name: "Proxy", Type: "HTTP", Host: "127.0.0.1", Port: "8080"}
+	if _, err := st.SaveUserProxy(proxy); err != nil {
+		t.Fatalf("save proxy: %v", err)
+	}
+	hydratedCfg := &model.Config{
+		ID:       "cfg-hydrated",
+		Type:     model.ConfigTypeLocal,
+		Title:    "Hydrated",
+		ProxyID:  proxy.ID,
+		Channels: []model.Channel{{model.KeyName: "H1", model.KeyURL: "http://example.com/h1.m3u8"}},
+	}
+	lazyCfg := &model.Config{
+		ID:       "cfg-lazy",
+		Type:     model.ConfigTypeLocal,
+		Title:    "Lazy",
+		ProxyID:  proxy.ID,
+		Channels: []model.Channel{{model.KeyName: "L1", model.KeyURL: "http://example.com/l1.m3u8"}},
+	}
+	if err := st.SaveConfig(hydratedCfg); err != nil {
+		t.Fatalf("save hydratedCfg: %v", err)
+	}
+	if err := st.SaveConfig(lazyCfg); err != nil {
+		t.Fatalf("save lazyCfg: %v", err)
+	}
+
+	a := newAppWithStore(st)
+	// Ensure cfg-hydrated is loaded and cfg-lazy remains unhydrated summary-only.
+	if ok := a.ensureConfigChannelsLoaded(hydratedCfg.ID); !ok {
+		t.Fatalf("ensureConfigChannelsLoaded(%s) returned false", hydratedCfg.ID)
+	}
+	lazyMem := a.findConfigByID(lazyCfg.ID)
+	lazyMem.Channels = nil
+	delete(a.channelsLoaded, lazyCfg.ID)
+
+	a.deleteUserProxy(proxy.ID)
+
+	if !a.channelsLoaded[hydratedCfg.ID] || len(a.findConfigByID(hydratedCfg.ID).Channels) != 1 {
+		t.Fatalf("hydrated config lost loaded channels: loaded=%v len=%d", a.channelsLoaded[hydratedCfg.ID], len(a.findConfigByID(hydratedCfg.ID).Channels))
+	}
+	if a.findConfigByID(hydratedCfg.ID).ProxyID != "" {
+		t.Fatalf("hydrated config ProxyID = %q, want empty", a.findConfigByID(hydratedCfg.ID).ProxyID)
+	}
+	if a.channelsLoaded[lazyCfg.ID] || len(a.findConfigByID(lazyCfg.ID).Channels) != 0 {
+		t.Fatalf("lazy config was unnecessarily hydrated on proxy delete: loaded=%v len=%d", a.channelsLoaded[lazyCfg.ID], len(a.findConfigByID(lazyCfg.ID).Channels))
+	}
+	if a.findConfigByID(lazyCfg.ID).ProxyID != "" {
+		t.Fatalf("lazy config ProxyID = %q, want empty", a.findConfigByID(lazyCfg.ID).ProxyID)
 	}
 }

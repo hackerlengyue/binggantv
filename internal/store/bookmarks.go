@@ -91,21 +91,22 @@ func sanitizeBookmarkPosition(v float64) float64 {
 
 // normalizeBookmarkIconURL keeps only plain http/https icon URLs. Icons come from arbitrary
 // pages and backups, so anything else (data:, javascript:, file:) is dropped rather than stored.
+// The page validator is reused so icons share its port (no empty or >65535 port, no
+// non-round-tripping IPv6 zone) and canonical-form invariants; a stored icon must always load.
 func normalizeBookmarkIconURL(raw string) string {
 	cleaned := strings.TrimSpace(stripControlBytes(raw))
 	if cleaned == "" || strings.ContainsRune(cleaned, '\\') {
 		return ""
 	}
-	u, err := url.Parse(cleaned)
-	if err != nil || u.User != nil {
+	normalized, err := model.ValidateBookmarkURL(cleaned)
+	if err != nil {
 		return ""
 	}
-	scheme := strings.ToLower(u.Scheme)
-	if (scheme != "http" && scheme != "https") || strings.TrimSpace(u.Hostname()) == "" {
+	// Icon URLs never need credentials; ValidateBookmarkURL accepts userinfo, so drop it here.
+	if u, err := url.Parse(normalized); err != nil || u.User != nil {
 		return ""
 	}
-	u.Scheme = scheme
-	return u.String()
+	return normalized
 }
 
 // stripControlBytes removes C0 control bytes (0x00–0x1F) and DEL (0x7F) without touching bytes
@@ -150,6 +151,7 @@ func scanBrowserBookmark(r rowScanner) (model.BrowserBookmark, error) {
 	); err != nil {
 		return model.BrowserBookmark{}, err
 	}
+	b.IconURL = normalizeBookmarkIconURL(b.IconURL)
 	b.Position = sanitizeBookmarkPosition(decodeSQLiteFloat(posRaw))
 	b.IsRemoved = removed != 0
 	b.ModifiedAt = time.Unix(modifiedUnix, 0)
@@ -246,6 +248,7 @@ func (s *Store) UpsertBrowserBookmark(b model.BrowserBookmark) (model.BrowserBoo
 	if err != nil {
 		return model.BrowserBookmark{}, err
 	}
+	defer s.tightenSidecarPermissions()
 	defer tx.Rollback()
 
 	// An active row already holding this page wins over the supplied ID: the unique page is
@@ -367,6 +370,7 @@ func (s *Store) RemoveBrowserBookmark(recordID string) error {
 	if id == "" {
 		return errors.New("书签 ID 不能为空")
 	}
+	defer s.tightenSidecarPermissions()
 	res, err := s.db.Exec(
 		`UPDATE browser_bookmarks SET is_removed = 1, modified_at = MAX(modified_at, ?)
 		 WHERE record_id = ? AND is_removed = 0`,
@@ -394,6 +398,7 @@ func (s *Store) RemoveBrowserBookmarkByURL(rawURL string) error {
 	if err != nil {
 		return err
 	}
+	defer s.tightenSidecarPermissions()
 	_, err = s.db.Exec(
 		`UPDATE browser_bookmarks SET is_removed = 1, modified_at = MAX(modified_at, ?)
 		 WHERE url = ? AND is_removed = 0`,
@@ -412,6 +417,7 @@ func (s *Store) ReorderBrowserBookmarks(recordIDs []string) error {
 	if err != nil {
 		return err
 	}
+	defer s.tightenSidecarPermissions()
 	defer tx.Rollback()
 
 	seen := make(map[string]struct{}, len(recordIDs))

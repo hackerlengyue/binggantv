@@ -170,11 +170,32 @@ public final class MetalPlayView: UIView, VideoOutput {
     }
 
     override public var contentMode: UIViewContentMode {
-        didSet {
-            _metalView?.contentMode = contentMode
+        get {
+            #if canImport(UIKit)
+            return super.contentMode
+            #else
+            // Mirror the layer that actually presents the picture. The
+            // inherited AppKit getter inspects `backingLayer`, which this
+            // container does not use, so it reported `.scaleToFill` for a
+            // display layer already running at `.resizeAspect` and callers
+            // (aspect-mode buttons, forced 16:9/4:3 on open) skipped their
+            // assignment.
+            switch displayView.displayLayer.videoGravity {
+            case .resize:
+                return .scaleToFill
+            case .resizeAspectFill:
+                return .scaleAspectFill
+            default:
+                return .scaleAspectFit
+            }
+            #endif
+        }
+        set {
+            super.contentMode = newValue
+            _metalView?.contentMode = newValue
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            switch contentMode {
+            switch newValue {
             case .scaleToFill:
                 displayView.displayLayer.videoGravity = .resize
             case .scaleAspectFit, .center:

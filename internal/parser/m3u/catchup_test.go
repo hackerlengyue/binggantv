@@ -42,3 +42,52 @@ func TestCatchupPlaceholderTimeBasesAndOffsets(t *testing.T) {
 		}
 	}
 }
+
+// TestCatchupLegacyColonFormatterKeepsLiteralZoneSuffix is the P3-1 regression:
+// an IANA zone name is recognized only after '|', so the legacy
+// colon-delimited formatter "yyyy-MM-dd:CET" keeps "CET" as literal output
+// instead of shifting the programme date into CET wall-clock time.
+func TestCatchupLegacyColonFormatterKeepsLiteralZoneSuffix(t *testing.T) {
+	start := time.Date(2026, 7, 31, 23, 30, 0, 0, time.UTC)
+	expand := func(template string) string {
+		t.Helper()
+		raw := expandCatchupURL(template, start, start.Add(time.Hour), start)
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("parse %q: %v", raw, err)
+		}
+		return u.Query().Get("start")
+	}
+	if got := expand("https://tv.example/archive?start=${(b)yyyy-MM-dd:CET}"); got != "2026-07-31:CET" {
+		t.Fatalf("legacy colon formatter = %q, want 2026-07-31:CET", got)
+	}
+	// The explicit "|Name" syntax still selects the IANA zone and shifts the
+	// date across midnight.
+	if got := expand("https://tv.example/archive?start=${(b)yyyy-MM-dd|CET}"); got != "2026-08-01" {
+		t.Fatalf("named zone formatter = %q, want 2026-08-01", got)
+	}
+}
+
+func TestCatchupIANAZoneFollowsDST(t *testing.T) {
+	const tmpl = "https://tv.example/archive?start=${(b)yyyy-MM-dd:HH-mm|America/New_York}"
+	cases := []struct {
+		name  string
+		start time.Time
+		want  string
+	}{
+		{"winter", time.Date(2026, 1, 15, 12, 0, 0, 0, time.UTC), "2026-01-15:07-00"},
+		{"summer", time.Date(2026, 7, 15, 12, 0, 0, 0, time.UTC), "2026-07-15:08-00"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := expandCatchupURL(tmpl, tc.start, tc.start.Add(time.Hour), tc.start)
+			u, err := url.Parse(raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := u.Query().Get("start"); got != tc.want {
+				t.Errorf("start = %q, want %q (raw %q)", got, tc.want, raw)
+			}
+		})
+	}
+}

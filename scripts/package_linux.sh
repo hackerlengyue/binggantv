@@ -45,6 +45,9 @@
 #   FFMPEG_BIN           explicit ffmpeg binary to bundle (implies bundling)
 #   FFPROBE_BIN          explicit ffprobe binary to bundle (implies bundling)
 #   REQUIRE_APPIMAGE=1  require appimagetool even if it is not on PATH
+#   APPIMAGETOOL_DOWNLOAD=1  download pinned appimagetool when not on PATH
+#   APPIMAGETOOL_URL     appimagetool release URL (default: pinned 1.9.1)
+#   APPIMAGETOOL_SHA256  required SHA-256 digest for downloaded appimagetool
 #   REQUIRE_PORTABLE_BUNDLE=1  fail on unresolved or non-base shared libraries
 #   LIBMPV_SO            libmpv.so.N to bundle, e.g.
 #                        /usr/lib/x86_64-linux-gnu/libmpv.so.2
@@ -84,6 +87,17 @@ LIBMPV_SRC=""
 LIBMPV_SONAME=""
 LIBMPV_SONAME_KNOWN=0
 DRY_RUN=0
+DEFAULT_APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage"
+DEFAULT_APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+APPIMAGETOOL_URL="${APPIMAGETOOL_URL:-$DEFAULT_APPIMAGETOOL_URL}"
+if [[ "$APPIMAGETOOL_URL" == "$DEFAULT_APPIMAGETOOL_URL" ]]; then
+	APPIMAGETOOL_SHA256="${APPIMAGETOOL_SHA256-$DEFAULT_APPIMAGETOOL_SHA256}"
+else
+	APPIMAGETOOL_SHA256="${APPIMAGETOOL_SHA256:-}"
+fi
+APPIMAGETOOL_DOWNLOAD="${APPIMAGETOOL_DOWNLOAD:-0}"
+APPIMAGETOOL_BIN=""
+APPIMAGETOOL_DOWNLOADED=0
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 warn() { printf '\033[1;33mwarning:\033[0m %s\n' "$*" >&2; }
@@ -536,6 +550,9 @@ done
 lock_file="$prefix/.binggantv-install.lock"
 lock_holder=""
 lock_dir=""
+lock_dir_owned=0
+lock_recover=""
+lock_recover_owned=0
 lock_fd=0
 lock_timeout=120
 
@@ -545,9 +562,15 @@ release_lock() {
 		wait "$lock_holder" 2>/dev/null || true
 		lock_holder=""
 	fi
-	if [ -n "$lock_dir" ]; then
+	if [ "$lock_recover_owned" = 1 ] && [ -n "$lock_recover" ]; then
+		rm -rf "$lock_recover"
+		lock_recover=""
+		lock_recover_owned=0
+	fi
+	if [ "$lock_dir_owned" = 1 ] && [ -n "$lock_dir" ]; then
 		rm -rf "$lock_dir"
 		lock_dir=""
+		lock_dir_owned=0
 	fi
 	if [ "$lock_fd" = 1 ]; then
 		exec 9>&-
@@ -555,76 +578,10 @@ release_lock() {
 	fi
 }
 
-if command -v flock >/dev/null 2>&1; then
-	exec 9>"$lock_file"
-	lock_fd=1
-	if ! flock -w "$lock_timeout" 9; then
-		exec 9>&-
-		lock_fd=0
-		echo "error: timed out waiting for another binggantv installer (lock: $lock_file)" >&2
-		exit 1
-	fi
-elif command -v python3 >/dev/null 2>&1; then
-	# The background holder owns the flock for as long as this installer
-	# runs. It watches its parent so an abnormally killed installer cannot
-	# leave an orphan holding the lock forever.
-	lock_ready="$lock_file.ready.$$"
-	rm -f "$lock_ready"
-	python3 - "$lock_file" "$lock_ready" "$lock_timeout" <<'PY' &
-import fcntl, os, sys, time
-
-path, ready, timeout = sys.argv[1], sys.argv[2], float(sys.argv[3])
-fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
-deadline = time.time() + timeout
-while True:
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        break
-    except OSError:
-        if time.time() >= deadline:
-            sys.exit(1)
-        time.sleep(0.2)
-open(ready, "w").close()
-parent = os.getppid()
-while True:
-    time.sleep(0.5)
-    if os.getppid() != parent:
-        break
-PY
-	lock_holder=$!
-	while [ ! -f "$lock_ready" ]; do
-		if ! kill -0 "$lock_holder" 2>/dev/null; then
-			rm -f "$lock_ready"
-			echo "error: timed out waiting for another binggantv installer (lock: $lock_file)" >&2
-			exit 1
-		fi
-		sleep 1
-	done
-	rm -f "$lock_ready"
-else
-	# Last resort: an atomic lock directory whose owner pid is checked, so a
-	# crashed owner does not block later installs forever.
-	lock_dir="$lock_file.d"
-	tries=0
-	while ! mkdir "$lock_dir" 2>/dev/null; do
-		owner="$(cat "$lock_dir/pid" 2>/dev/null || true)"
-		if [ -n "$owner" ] && [ "$owner" != "$$" ] && ! kill -0 "$owner" 2>/dev/null; then
-			rm -rf "$lock_dir"
-			continue
-		fi
-		tries=$((tries + 1))
-		if [ "$tries" -ge "$lock_timeout" ]; then
-			echo "error: timed out waiting for another binggantv installer (lock: $lock_dir)" >&2
-			exit 1
-		fi
-		sleep 1
-	done
-	printf '%s\n' "$$" > "$lock_dir/pid"
-fi
-
-mkdir -p "$libdir" "$bindir" "$prefix/share/applications" \
-	"$prefix/share/icons/hicolor/256x256/apps"
-
+# The cleanup state and the traps are in place before the lock is acquired:
+# an installer interrupted while waiting must remove the python readiness file
+# or the lock directory it may already have created, and `set -u` means every
+# variable the handlers touch has to be initialized first.
 # Stage every live entry beside its destination. Nothing in the installation
 # changes until the complete staged set has been checked and built.
 exe_new="$libdir/binggantv.binggantv-new.$$"
@@ -724,6 +681,105 @@ trap 'cleanup' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+
+if command -v flock >/dev/null 2>&1; then
+	exec 9>"$lock_file"
+	lock_fd=1
+	if ! flock -w "$lock_timeout" 9; then
+		exec 9>&-
+		lock_fd=0
+		echo "error: timed out waiting for another binggantv installer (lock: $lock_file)" >&2
+		exit 1
+	fi
+elif command -v python3 >/dev/null 2>&1; then
+	# The background holder owns the flock for as long as this installer
+	# runs. It watches its parent so an abnormally killed installer cannot
+	# leave an orphan holding the lock forever.
+	lock_ready="$lock_file.ready.$$"
+	rm -f "$lock_ready"
+	python3 - "$lock_file" "$lock_ready" "$lock_timeout" <<'PY' &
+import fcntl, os, sys, time
+
+path, ready, timeout = sys.argv[1], sys.argv[2], float(sys.argv[3])
+fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+deadline = time.time() + timeout
+while True:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except OSError:
+        if time.time() >= deadline:
+            sys.exit(1)
+        time.sleep(0.2)
+open(ready, "w").close()
+parent = os.getppid()
+while True:
+    time.sleep(0.5)
+    if os.getppid() != parent:
+        break
+PY
+	lock_holder=$!
+	while [ ! -f "$lock_ready" ]; do
+		if ! kill -0 "$lock_holder" 2>/dev/null; then
+			rm -f "$lock_ready"
+			echo "error: timed out waiting for another binggantv installer (lock: $lock_file)" >&2
+			exit 1
+		fi
+		sleep 1
+	done
+	rm -f "$lock_ready"
+else
+	# Last resort: an atomic lock directory whose owner pid is checked, so a
+	# crashed owner does not block later installs forever. Dead-PID recovery is
+	# serialized through a separate recovery directory and re-verified before
+	# removal so two contenders can never delete a freshly acquired lock. An
+	# ownerless lock directory (no valid numeric pid) is never deleted blindly:
+	# after a bounded grace period the installer fails cleanly for manual cleanup.
+	lock_dir="$lock_file.d"
+	lock_recover="$lock_file.recover.d"
+	tries=0
+	empty_tries=0
+	while ! mkdir "$lock_dir" 2>/dev/null; do
+		owner="$(cat "$lock_dir/pid" 2>/dev/null || true)"
+		case "$owner" in
+		''|*[!0-9]*)
+			empty_tries=$((empty_tries + 1))
+			if [ "$empty_tries" -ge 10 ]; then
+				echo "error: lock directory $lock_dir has no valid owner pid after ${empty_tries}s; remove it manually if no other binggantv installer is running" >&2
+				exit 1
+			fi
+			;;
+		*)
+			empty_tries=0
+			if [ "$owner" != "$$" ] && ! kill -0 "$owner" 2>/dev/null; then
+				if mkdir "$lock_recover" 2>/dev/null; then
+					lock_recover_owned=1
+					recheck="$(cat "$lock_dir/pid" 2>/dev/null || true)"
+					if [ "$recheck" = "$owner" ] && ! kill -0 "$recheck" 2>/dev/null; then
+						rm -rf "$lock_dir"
+					fi
+					rmdir "$lock_recover" 2>/dev/null || rm -rf "$lock_recover"
+					lock_recover_owned=0
+					continue
+				fi
+			fi
+			;;
+		esac
+		tries=$((tries + 1))
+		if [ "$tries" -ge "$lock_timeout" ]; then
+			echo "error: timed out waiting for another binggantv installer (lock: $lock_dir)" >&2
+			exit 1
+		fi
+		sleep 1
+	done
+	lock_dir_owned=1
+	printf '%s\n' "$$" > "$lock_dir/pid.tmp.$$" && mv -f "$lock_dir/pid.tmp.$$" "$lock_dir/pid"
+fi
+
+mkdir -p "$libdir" "$bindir" "$prefix/share/applications" \
+	"$prefix/share/icons/hicolor/256x256/apps"
+
+
 
 # validate_manifest_parents refuses any relative path in manifest $2 whose
 # parent component inside root $1 is a symbolic link (or exists but is not a
@@ -1628,7 +1684,7 @@ set_bundle_runpath() {
 bundle_libmpv_deps() {
 	local root="$1"
 	local deps="$root/mpv"
-	local dep base resolved resolved_base name soname dependencies line target bundled=0
+	local dep base resolved resolved_base name soname target_soname dependencies line target bundled=0
 
 	[[ -n "$LIBMPV_SRC" ]] || return 0
 	if [[ -n "${LIBMPV_DEPS_DIR:-}" ]]; then
@@ -1694,7 +1750,18 @@ bundle_libmpv_deps() {
 		esac
 		[[ -n "$soname" && -n "$target" && -f "$target" ]] || continue
 		[[ "$soname" == "$LIBMPV_SONAME" || "$soname" == linux-vdso.so.* ]] && continue
-		if is_base_library "$target" || is_host_abi_library "$target"; then
+		# Host-ABI and base libraries must stay on the host even when ldd
+		# resolves them from /usr/local/lib, /opt, Linuxbrew or Nix. The path
+		# check alone misses those locations, so also match the loader name,
+		# the resolved file name, and the DT_SONAME the file declares.
+		if is_base_library "$target" || is_host_abi_library "$target" ||
+			is_base_library_name "$soname" || is_host_abi_library_name "$soname" ||
+			is_base_library_name "${target##*/}" || is_host_abi_library_name "${target##*/}"; then
+			continue
+		fi
+		target_soname="$(library_soname "$target")"
+		if [[ -n "$target_soname" ]] &&
+			{ is_base_library_name "$target_soname" || is_host_abi_library_name "$target_soname"; }; then
 			continue
 		fi
 		if [[ ! -e "$deps/$soname" ]]; then
@@ -1804,12 +1871,78 @@ create_tarball() {
 	printf '%s\n' "$tarball"
 }
 
+verify_sha256_file() {
+	local file="$1" expected="$2" actual=""
+	if [[ ! "$expected" =~ ^[0-9A-Fa-f]{64}$ ]]; then
+		return 1
+	fi
+	if [[ ! -f "$file" ]]; then
+		return 1
+	fi
+	if command -v sha256sum >/dev/null 2>&1; then
+		actual="$(sha256sum "$file" | awk '{print $1}')"
+	elif command -v shasum >/dev/null 2>&1; then
+		actual="$(shasum -a 256 "$file" | awk '{print $1}')"
+	else
+		return 1
+	fi
+	[[ "$(printf '%s' "$actual" | tr '[:upper:]' '[:lower:]')" == "$(printf '%s' "$expected" | tr '[:upper:]' '[:lower:]')" ]]
+}
+
+download_appimagetool() {
+	local dest="$1"
+	local tmp="$dest.tmp.$$"
+	if [[ ! "$APPIMAGETOOL_SHA256" =~ ^[0-9A-Fa-f]{64}$ ]]; then
+		die "APPIMAGETOOL_SHA256 must be a non-empty 64-character hex SHA-256 digest before downloading appimagetool"
+	fi
+	if ! command -v curl >/dev/null 2>&1; then
+		die "curl is required to download appimagetool"
+	fi
+	log "Downloading appimagetool from $APPIMAGETOOL_URL"
+	rm -f "$tmp"
+	if ! curl --proto '=https' --proto-redir '=https' --globoff -fsSL -o "$tmp" -- "$APPIMAGETOOL_URL"; then
+		rm -f "$tmp"
+		die "failed to download appimagetool from $APPIMAGETOOL_URL"
+	fi
+	if ! verify_sha256_file "$tmp" "$APPIMAGETOOL_SHA256"; then
+		rm -f "$tmp"
+		die "appimagetool SHA-256 verification failed (expected $APPIMAGETOOL_SHA256)"
+	fi
+	chmod 0755 "$tmp"
+	mv -f "$tmp" "$dest"
+}
+
+resolve_appimagetool() {
+	APPIMAGETOOL_BIN=""
+	APPIMAGETOOL_DOWNLOADED=0
+	if command -v appimagetool >/dev/null 2>&1; then
+		APPIMAGETOOL_BIN="$(command -v appimagetool)"
+		return 0
+	fi
+	if [[ "$APPIMAGETOOL_DOWNLOAD" == "1" ]]; then
+		local downloaded="$WORK_DIR/appimagetool"
+		download_appimagetool "$downloaded"
+		APPIMAGETOOL_BIN="$downloaded"
+		APPIMAGETOOL_DOWNLOADED=1
+		return 0
+	fi
+	return 1
+}
+
 create_appimage() {
 	local appimage="$DIST_DIR/binggantv-$VERSION-linux-$ARCH.AppImage"
+	local tool="${APPIMAGETOOL_BIN:-appimagetool}"
+
+	if ((APPIMAGETOOL_DOWNLOADED)); then
+		if ! verify_sha256_file "$tool" "$APPIMAGETOOL_SHA256"; then
+			rm -f "$tool"
+			die "refusing to execute unverified downloaded appimagetool"
+		fi
+	fi
 
 	log "Creating AppImage: $appimage"
 	if ! ARCH="$(appimage_arch)" APPIMAGE_EXTRACT_AND_RUN=1 VERSION="$VERSION" \
-		appimagetool "$APPDIR" "$appimage"; then
+		"$tool" "$APPDIR" "$appimage"; then
 		return 1
 	fi
 	[[ -s "$appimage" ]]
@@ -2007,7 +2140,7 @@ main() {
 	create_tarball "$binary" "$VERSION" >/dev/null
 	artifacts+=("$tarball")
 
-	if command -v appimagetool >/dev/null 2>&1; then
+	if resolve_appimagetool; then
 		if create_appimage; then
 			artifacts+=("$appimage")
 			log "Note: the .AppImage needs libfuse2 to mount; without it, run it as"

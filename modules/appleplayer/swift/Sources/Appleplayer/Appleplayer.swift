@@ -186,6 +186,8 @@ final class ApplePlayerView: NSView, Player {
     private var frameInterp: Bool = false
 
     private var pollTimer: Timer?
+    var isPolling: Bool { pollTimer != nil }
+    private var pollingSeek: UUID?
     private var nextListenerID: UInt64 = 1
     private var listeners: [UInt64: @Sendable (PlayerSnapshot) -> Void] = [:]
     private var closed = false
@@ -327,7 +329,6 @@ final class ApplePlayerView: NSView, Player {
         attachCurrentPlayerView()
         applyPlaybackSettings()
         applyQualityEnhance()
-        startPolling()
         emitSnapshot()
     }
 
@@ -343,12 +344,9 @@ final class ApplePlayerView: NSView, Player {
     func pause() {
         guard !closed, let layer = playerLayer else { return }
         desiredPlaying = false
-        layer.pause()
         stateString = "paused"
+        layer.pause()
         emitSnapshot()
-        if layer === playerLayer, stateString == "paused" {
-            stopPolling()
-        }
     }
 
     func stop() {
@@ -364,9 +362,13 @@ final class ApplePlayerView: NSView, Player {
         // requested before the first frame) must keep playing. Reading only the
         // transient state auto-paused playback in exactly that window.
         let shouldAutoPlay = desiredPlaying || stateString == "playing" || stateString == "buffering"
+        let seek = UUID()
+        pollingSeek = seek
+        startPolling()
         layer.seek(time: target, autoPlay: shouldAutoPlay) { [weak self, weak layer] _ in
             DispatchQueue.main.async {
-                guard let self, let layer, self.playerLayer === layer else { return }
+                guard let self, let layer, self.playerLayer === layer, self.pollingSeek == seek else { return }
+                self.pollingSeek = nil
                 self.updateEmbeddedSubtitles(at: layer.player.currentPlaybackTime)
                 self.emitSnapshot()
             }
@@ -1087,11 +1089,28 @@ final class ApplePlayerView: NSView, Player {
         pollTimer = nil
     }
 
+    private func updatePolling() {
+        guard !closed, let layer = playerLayer else {
+            stopPolling()
+            return
+        }
+        // AutoPlay=false leaves the layer initialized until play or prepare.
+        let preparing = stateString == "loading" && layer.state != .initialized
+        let running = stateString == "playing" || stateString == "buffering"
+        let settlingReadySeek = stateString == "ready" && layer.player.playbackState == .seeking
+        if preparing || running || desiredPlaying || pollingSeek != nil || settlingReadySeek {
+            startPolling()
+        } else {
+            stopPolling()
+        }
+    }
+
     private func teardownLayer(resetState: Bool) {
         selectedEmbeddedTrack = nil
         embeddedSubtitles.clear()
         embeddedSubtitles.removeFromSuperview()
         desiredPlaying = false
+        pollingSeek = nil
         stopPolling()
         pipActiveCancellable?.cancel()
         pipActiveCancellable = nil
@@ -1498,15 +1517,16 @@ final class ApplePlayerView: NSView, Player {
     }
 
     private func emitSnapshot(fromTimer: Bool = false) {
+        updatePolling()
         guard !closed, !listeners.isEmpty else { return }
         let snap = buildSnapshot()
-        if fromTimer {
-            switch snap.state {
-            case "paused", "idle", "ended", "failed":
-                if snap == lastEmittedSnapshot { return }
-            default:
-                break
-            }
+        switch snap.state {
+        case "ready", "paused", "ended", "failed":
+            if snap == lastEmittedSnapshot { return }
+        case "idle":
+            if fromTimer, snap == lastEmittedSnapshot { return }
+        default:
+            break
         }
         lastEmittedSnapshot = snap
         // A callback can cancel another subscription while delivering this snapshot.
@@ -1643,6 +1663,12 @@ extension ApplePlayerView: KSPlayerLayerDelegate {
             stateString = "ready"
             invalidateTrackCache()
             applyPlaybackSettings()
+            // The layer applies a seek deferred during loading after this
+            // delegate call returns. Catch it even if ready parked the timer.
+            DispatchQueue.main.async { [weak self, weak layer] in
+                guard let self, let layer, self.playerLayer === layer, self.stateString == "ready" else { return }
+                self.emitSnapshot()
+            }
         case .buffering:
             stateString = "buffering"
             desiredPlaying = true
@@ -1669,18 +1695,7 @@ extension ApplePlayerView: KSPlayerLayerDelegate {
             stateString = "failed"
             return
         }
-        switch state {
-        case .readyToPlay, .buffering, .bufferFinished:
-            startPolling()
-        default:
-            break
-        }
         emitSnapshot()
-        if layer === playerLayer,
-           (state == .paused && stateString == "paused") || (state == .playedToTheEnd && stateString == "ended")
-        {
-            stopPolling()
-        }
     }
 
     func player(layer: KSPlayerLayer, currentTime: TimeInterval, totalTime: TimeInterval) {
@@ -1703,9 +1718,6 @@ extension ApplePlayerView: KSPlayerLayerDelegate {
             stateString = "ended"
         }
         emitSnapshot()
-        if layer === playerLayer, stateString == (error == nil ? "ended" : "failed") {
-            stopPolling()
-        }
     }
 
     func player(layer: KSPlayerLayer, bufferedCount: Int, consumeTime: TimeInterval) {

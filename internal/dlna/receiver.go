@@ -83,7 +83,10 @@ const (
 
 	receiverMediaTempPrefix = "kankan-dlna-media-"
 	legacyUploadMaxAge      = time.Hour
-	ssdpRejoinInterval      = 5 * time.Second
+	// ssdpRejoinInterval is the fallback SSDP interface scan. OS network-change
+	// events call RefreshInterfaces for an immediate re-check, so the periodic
+	// scan only has to catch memberships those events miss.
+	ssdpRejoinInterval = 30 * time.Second
 )
 
 // mediaUploadExtensions whitelists the file types a sender may push. The
@@ -176,6 +179,9 @@ type receiverRun struct {
 	ssdpMu      sync.Mutex
 	ssdp        []ssdpListener
 	ssdpChanged chan struct{}
+	// ssdpRefresh wakes the multicast interface watcher for an immediate scan
+	// instead of waiting for the slow fallback tick.
+	ssdpRefresh chan struct{}
 	cancel      context.CancelFunc
 	unwatch     func() bool
 	workers     sync.WaitGroup
@@ -211,7 +217,9 @@ type receiverRun struct {
 
 	// SSDP NOTIFY announcements (APTV Ch. 9.1.1): the run broadcasts an
 	// ssdp:alive burst on Start and every notifyInterval, and one ssdp:byebye
-	// burst on Stop. Each burst uses the address of its sending interface.
+	// burst on Stop. Each burst uses the address of its sending interface and
+	// the configured multicast group.
+	notifyAddr     string
 	notifySender   func(packets [][]byte, byebye bool) error
 	notifyInterval time.Duration
 	notifyDone     chan struct{}
@@ -363,14 +371,18 @@ func (r *Receiver) Start(ctx context.Context) (addr string, err error) {
 	}
 	if multicast {
 		run.ssdpChanged = make(chan struct{}, 1)
+		run.ssdpRefresh = make(chan struct{}, 1)
 		addr := r.SSDPAddr
 		run.workers.Go(func() { run.watchSSDPInterfaces(addr) })
 	}
 	// Announce the renderer with ssdp:alive so renderer lists populate without
 	// waiting for an M-SEARCH, matching APTV Ch. 9.1.1. The sender override in
 	// tests both captures the packets and enables announcements for a unicast
-	// SSDPAddr without touching the multicast group.
+	// SSDPAddr without touching the multicast group. The announcement
+	// destination is resolved only here: with SSDP disabled a hostname
+	// SSDPAddr must not trigger a DNS lookup during Start.
 	if !r.DisableSSDP && (r.notifySender != nil || multicast) {
+		run.notifyAddr = receiverNotifyAddr(r.SSDPAddr)
 		run.notifySender = r.notifySender
 		run.notifyInterval = r.notifyInterval
 		if run.notifyInterval <= 0 {
@@ -669,20 +681,48 @@ func listenSSDP(addr string, interfaces []ssdpInterface) ([]ssdpListener, error)
 	return nil, fmt.Errorf("启动 SSDP 监听失败: %w", err)
 }
 
+// RefreshInterfaces asks a running multicast SSDP watcher to re-check the
+// host's interfaces immediately, e.g. after a Wi-Fi or Ethernet change reported
+// by the OS. It never blocks: the scan runs on the watcher goroutine, and a
+// receiver without an SSDP watcher ignores the request.
+func (r *Receiver) RefreshInterfaces() {
+	r.mu.Lock()
+	run := r.run
+	r.mu.Unlock()
+	if run == nil {
+		return
+	}
+	select {
+	case run.ssdpRefresh <- struct{}{}:
+	default:
+	}
+}
+
 func (run *receiverRun) watchSSDPInterfaces(addr string) {
+	run.watchSSDPInterfacesWith(addr, ssdpInterfaces, listenSSDP)
+}
+
+// watchSSDPInterfacesWith is watchSSDPInterfaces with injectable discovery so
+// tests can drive interface changes without multicast sockets.
+func (run *receiverRun) watchSSDPInterfacesWith(addr string, interfaces func() []ssdpInterface, listen func(string, []ssdpInterface) ([]ssdpListener, error)) {
 	ticker := time.NewTicker(ssdpRejoinInterval)
 	defer ticker.Stop()
+	refresh := func() {
+		if run.refreshSSDP(addr, interfaces(), listen) {
+			select {
+			case run.ssdpChanged <- struct{}{}:
+			default:
+			}
+		}
+	}
 	for {
 		select {
 		case <-run.ctx.Done():
 			return
+		case <-run.ssdpRefresh:
+			refresh()
 		case <-ticker.C:
-			if run.refreshSSDP(addr, ssdpInterfaces(), listenSSDP) {
-				select {
-				case run.ssdpChanged <- struct{}{}:
-				default:
-				}
-			}
+			refresh()
 		}
 	}
 }
@@ -1331,6 +1371,20 @@ func (run *receiverRun) ssdpNotifyTargets() []string {
 	return []string{"upnp:rootdevice", run.udn, mediaRendererType, avTransportType, renderingControlType, connectionManagerType}
 }
 
+// receiverNotifyAddr selects the multicast destination for NOTIFY
+// announcements. Announcements must target the group M-SEARCH listeners are
+// bound to: an empty or unicast SSDPAddr keeps the standard group (tests may
+// still override the sender), while a configured multicast address is used
+// exactly as resolved.
+func receiverNotifyAddr(configured string) string {
+	if configured = strings.TrimSpace(configured); configured != "" {
+		if parsed, err := net.ResolveUDPAddr("udp4", configured); err == nil && parsed.IP.IsMulticast() {
+			return parsed.String()
+		}
+	}
+	return ssdpGroup
+}
+
 // notifyPackets formats one NOTIFY announcement per advertised target.
 func (run *receiverRun) notifyPackets(ip net.IP, byebye bool) [][]byte {
 	kind := SSDPAlive
@@ -1345,7 +1399,7 @@ func (run *receiverRun) notifyPackets(ip net.IP, byebye bool) [][]byte {
 		if target != run.udn {
 			usn += "::" + target
 		}
-		packets = append(packets, BuildSSDPNotifyPacket(kind, target, usn, location, receiverSSDPServer, defaultSSDPMaxAge))
+		packets = append(packets, buildSSDPNotifyPacket(run.notifyAddr, kind, target, usn, location, receiverSSDPServer, defaultSSDPMaxAge))
 	}
 	return packets
 }
@@ -1395,7 +1449,7 @@ func (run *receiverRun) sendSSDPNotify(byebye bool) error {
 	if len(interfaces) == 0 {
 		return nil
 	}
-	target, err := net.ResolveUDPAddr("udp4", ssdpGroup)
+	target, err := net.ResolveUDPAddr("udp4", run.notifyAddr)
 	if err != nil {
 		return err
 	}
@@ -1997,6 +2051,15 @@ func remoteMediaURIAllowed(ctx context.Context, raw string) bool {
 	}
 	if _, err := netip.ParseAddr(host); err == nil {
 		return true
+	}
+	// Only HTTP(S) playback can pin a hostname to the address validated here:
+	// the app wraps those in a dial-guarded loopback proxy. mpv/FFmpeg resolve
+	// an RTSP/RTMP/RTP/UDP hostname again at connect time, so a rebinding
+	// answer could reach a private destination after this check passed. A
+	// policy-approved IP literal above is still accepted.
+	switch strings.ToLower(uri.Scheme) {
+	case "rtsp", "rtsps", "rtmp", "rtmps", "rtp", "udp":
+		return false
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Second)
 	defer cancel()

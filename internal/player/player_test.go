@@ -135,6 +135,70 @@ func TestCatchupURLBuilderAllSyntaxes(t *testing.T) {
 	}
 }
 
+func TestCatchupBareQuerySuffixAppendsInEveryMode(t *testing.T) {
+	start := time.Date(2026, 5, 10, 14, 0, 0, 0, time.UTC)
+	end := start.Add(90 * time.Minute)
+	utc := strconv.FormatInt(start.UTC().Unix(), 10)
+	utcend := strconv.FormatInt(end.UTC().Unix(), 10)
+
+	const base = "https://tv.example/live/ch1.m3u8?token=secret"
+	want := base + "&utc=" + utc + "&utcend=" + utcend
+
+	modes := []string{"", "default", "append", "shift", "flussonic", "flussonic-hls", "flussonic-ts", "fs", "xtream", "xc", "vod"}
+	for _, mode := range modes {
+		for _, source := range []string{"?utc={utc}&utcend={utcend}", "&utc={utc}&utcend={utcend}"} {
+			ch := model.Channel{model.KeyURL: base, model.KeyCatchup: mode, model.KeyCatchupSource: source}
+			got, ok := BuildCatchupURL(ch, "", "", start, end, false)
+			if !ok || got != want {
+				t.Fatalf("mode %q source %q: BuildCatchupURL = %q, %v, want %q", mode, source, got, ok, want)
+			}
+		}
+	}
+}
+
+func TestCatchupBareQuerySuffixKeepsFragment(t *testing.T) {
+	start := time.Date(2026, 5, 10, 14, 0, 0, 0, time.UTC)
+	utc := strconv.FormatInt(start.UTC().Unix(), 10)
+	ch := model.Channel{
+		model.KeyURL:           "https://tv.example/live/ch1.m3u8?token=secret#edge",
+		model.KeyCatchup:       "shift",
+		model.KeyCatchupSource: "?utc={utc}",
+	}
+	got, ok := BuildCatchupURL(ch, "", "", start, start.Add(time.Hour), false)
+	want := "https://tv.example/live/ch1.m3u8?token=secret&utc=" + utc + "#edge"
+	if !ok || got != want {
+		t.Fatalf("BuildCatchupURL = %q, %v, want %q", got, ok, want)
+	}
+}
+
+func TestCatchupNonSuffixTemplatesUnchanged(t *testing.T) {
+	start := time.Date(2026, 5, 10, 14, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	utc := strconv.FormatInt(start.UTC().Unix(), 10)
+
+	// A root-relative path template still resolves against the channel host.
+	ch := model.Channel{
+		model.KeyURL:           "https://tv.example/live/ch1.m3u8?token=secret",
+		model.KeyCatchup:       "shift",
+		model.KeyCatchupSource: "/archive/ch1-{utc}.m3u8",
+	}
+	got, ok := BuildCatchupURL(ch, "", "", start, end, false)
+	if want := "https://tv.example/archive/ch1-" + utc + ".m3u8"; !ok || got != want {
+		t.Fatalf("relative template: BuildCatchupURL = %q, %v, want %q", got, ok, want)
+	}
+
+	// An absolute template still replaces the channel URL.
+	ch = model.Channel{
+		model.KeyURL:           "https://tv.example/live/ch1.m3u8?token=secret",
+		model.KeyCatchup:       "shift",
+		model.KeyCatchupSource: "https://cdn.example/archive/ch1-{utc}.m3u8",
+	}
+	got, ok = BuildCatchupURL(ch, "", "", start, end, false)
+	if want := "https://cdn.example/archive/ch1-" + utc + ".m3u8"; !ok || got != want {
+		t.Fatalf("absolute template: BuildCatchupURL = %q, %v, want %q", got, ok, want)
+	}
+}
+
 func TestRelayServerHTTPProxyHeadersRewritingAndSpeed(t *testing.T) {
 	var seenUA, seenRef, seenTok string
 	segPayload := strings.Repeat("TSDATA0123456789", 256)
@@ -346,5 +410,32 @@ func TestFlussonicArchivePreservesProviderQuery(t *testing.T) {
 		u.Query().Get("utc") != strconv.FormatInt(start.Unix(), 10) || u.Query().Get("duration") != "7200" ||
 		len(u.Query()["duration"]) != 1 || len(u.Query()["utc"]) != 1 || u.Fragment != "watch" {
 		t.Fatalf("archive query changed provider fields or failed to replace the window: %s", got)
+	}
+}
+
+// An empty query suffix ("?" or "&" alone) must not add a separator or rewrite
+// the channel's existing query; an explicit fragment override still applies.
+func TestCatchupEmptyQuerySuffixLeavesQueryUntouched(t *testing.T) {
+	start := time.Date(2026, 5, 10, 14, 0, 0, 0, time.UTC)
+	const base = "https://media.example/watch?key=1#edge"
+	for _, source := range []string{"?", "&", "?&"} {
+		ch := model.Channel{
+			model.KeyURL:           base,
+			model.KeyCatchup:       "shift",
+			model.KeyCatchupSource: source,
+		}
+		got, ok := BuildCatchupURL(ch, "", "", start, start.Add(time.Hour), false)
+		if !ok || got != base {
+			t.Fatalf("empty suffix %q: BuildCatchupURL = %q, %v, want %q", source, got, ok, base)
+		}
+	}
+	ch := model.Channel{
+		model.KeyURL:           base,
+		model.KeyCatchup:       "shift",
+		model.KeyCatchupSource: "?#newfrag",
+	}
+	got, ok := BuildCatchupURL(ch, "", "", start, start.Add(time.Hour), false)
+	if want := "https://media.example/watch?key=1#newfrag"; !ok || got != want {
+		t.Fatalf("fragment override: BuildCatchupURL = %q, %v, want %q", got, ok, want)
 	}
 }

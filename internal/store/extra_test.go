@@ -2,6 +2,9 @@ package store
 
 import (
 	"math"
+	"slices"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -232,5 +235,291 @@ func TestSaveUserProxyUpdateReturnsOriginalCreationTime(t *testing.T) {
 	}
 	if !updated.CreatedAt.Equal(stored[0].CreatedAt) || updated.Name != stored[0].Name {
 		t.Fatalf("saved proxy = %v, stored = %v", updated, stored[0])
+	}
+}
+
+func TestSaveUserProxyClearsStaleCachedSelectedAddress(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	saved, err := st.SaveUserProxy(model.UserProxy{
+		ID: "proxy-rotate", Name: "出口", Type: "HTTP",
+		Host: "127.0.0.1", Port: "7890", Username: "alice", Password: "old-pw",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob := `{"appearance":"深色","selectProxyID":"` + saved.ID + `","useCustomProxy":true,"customProxyAddr":"` + saved.URLString() + `"}`
+	// Seed a legacy cache directly to exercise the rotation repair.
+	if _, err := st.db.Exec("INSERT INTO kv_settings (k, v) VALUES (?, ?)", uiStateSettingKey, blob); err != nil {
+		t.Fatal(err)
+	}
+	// While the cache matches the row, export folds it away and succeeds.
+	if _, err := st.ExportBackup(); err != nil {
+		t.Fatalf("export before rotation: %v", err)
+	}
+
+	rotated := saved
+	rotated.Password = "new-pw"
+	if _, err := st.SaveUserProxy(rotated); err != nil {
+		t.Fatal(err)
+	}
+	raw, ok, err := st.GetSetting(uiStateSettingKey)
+	if err != nil || !ok {
+		t.Fatalf("ui_state_v1 = (%q, %t, %v)", raw, ok, err)
+	}
+	if strings.Contains(raw, "old-pw") {
+		t.Fatalf("rotated-out credential stayed in the cached address: %s", raw)
+	}
+	if !strings.Contains(raw, `"customProxyAddr":""`) {
+		t.Fatalf("cached address was not cleared: %s", raw)
+	}
+	if !strings.Contains(raw, `"selectProxyID":"proxy-rotate"`) || !strings.Contains(raw, `"appearance":"深色"`) {
+		t.Fatalf("clearing the address changed other members: %s", raw)
+	}
+	if _, err := st.ExportBackup(); err != nil {
+		t.Fatalf("export after rotation: %v", err)
+	}
+}
+
+// TestSaveUserProxyPreservesSupportedTypes covers the TLS-to-plaintext downgrade found in the
+// Wave-6 store audit: every supported proxy type must be stored verbatim (so URLString keeps
+// https off plaintext http and preserves socks5h's remote-DNS semantics), while an unknown
+// non-empty type is rejected instead of being silently rewritten to HTTP.
+func TestSaveUserProxyPreservesSupportedTypes(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	cases := []struct {
+		input, wantType, wantScheme string
+	}{
+		{"HTTP", "HTTP", "http"},
+		{"HTTPS", "HTTPS", "https"},
+		{"SOCKS5", "SOCKS5", "socks5"},
+		{"SOCKS5H", "SOCKS5H", "socks5h"},
+		{" https ", "HTTPS", "https"},
+		{"", "HTTP", "http"},
+	}
+	wantTypes := make(map[string]string, len(cases))
+	for i, tc := range cases {
+		id := "proxy-" + strconv.Itoa(i)
+		wantTypes[id] = tc.wantType
+		saved, err := st.SaveUserProxy(model.UserProxy{
+			ID: id, Name: tc.wantType, Type: tc.input,
+			Host: "proxy.example.com", Port: "8443", Username: "alice", Password: "secret",
+		})
+		if err != nil {
+			t.Fatalf("SaveUserProxy type %q: %v", tc.input, err)
+		}
+		if saved.Type != tc.wantType {
+			t.Errorf("saved type for %q = %q, want %q", tc.input, saved.Type, tc.wantType)
+		}
+		if url := saved.URLString(); !strings.HasPrefix(url, tc.wantScheme+"://alice:") {
+			t.Errorf("URLString for type %q = %q, want a %s:// scheme", tc.input, url, tc.wantScheme)
+		}
+	}
+
+	stored, err := st.ListUserProxies()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(stored) != len(cases) {
+		t.Fatalf("stored proxies = %d, want %d", len(stored), len(cases))
+	}
+	for _, p := range stored {
+		want, ok := wantTypes[p.ID]
+		if !ok {
+			t.Errorf("unexpected stored proxy %s", p.ID)
+			continue
+		}
+		if p.Type != want {
+			t.Errorf("stored proxy %s type = %q, want %q (downgraded?)", p.ID, p.Type, want)
+		}
+	}
+
+	// Unknown non-empty types must not be coerced to plaintext HTTP.
+	if _, err := st.SaveUserProxy(model.UserProxy{
+		ID: "proxy-ftp", Type: "FTP", Host: "proxy.example.com", Port: "21",
+	}); err == nil {
+		t.Fatal("SaveUserProxy accepted an unsupported proxy type")
+	}
+	if list, err := st.ListUserProxies(); err != nil {
+		t.Fatal(err)
+	} else if len(list) != len(cases) {
+		t.Fatalf("rejected proxy was persisted: %+v", list)
+	}
+}
+
+func TestUIStateWritesDropRotatedNamedProxyAddress(t *testing.T) {
+	st := openBookmarkTestStore(t)
+	saved, err := st.SaveUserProxy(model.UserProxy{
+		ID: "rotated", Name: "Named", Type: "HTTP", Host: "127.0.0.1",
+		Port: "7890", Username: "alice", Password: "old-pw",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending := `{"selectProxyID":"rotated","useCustomProxy":true,"customProxyAddr":"` + saved.URLString() + `"}`
+	saved.Password = "new-pw"
+	if _, err := st.SaveUserProxy(saved); err != nil {
+		t.Fatal(err)
+	}
+	for _, write := range []struct {
+		name string
+		save func(string) error
+	}{
+		{"unconditional", func(raw string) error { return st.SetSetting(uiStateSettingKey, raw) }},
+		{"revision checked", func(raw string) error {
+			_, err := st.SaveUIStateIfCurrent(st.SettingsVersion(), raw)
+			return err
+		}},
+	} {
+		t.Run(write.name, func(t *testing.T) {
+			if err := write.save(pending); err != nil {
+				t.Fatal(err)
+			}
+			raw, _, err := st.GetSetting(uiStateSettingKey)
+			const want = `{"selectProxyID":"rotated","useCustomProxy":true,"customProxyAddr":""}`
+			if err != nil || raw != want {
+				t.Fatalf("persisted UI state = %q, %v, want %q", raw, err, want)
+			}
+			if _, err := st.ExportBackup(); err != nil {
+				t.Fatalf("export after saving a pending UI snapshot: %v", err)
+			}
+			const adHoc = `{"useCustomProxy":true,"customProxyAddr":"http://127.0.0.1:8888"}`
+			if err := write.save(adHoc); err != nil {
+				t.Fatal(err)
+			}
+			if raw, _, err := st.GetSetting(uiStateSettingKey); err != nil || raw != adHoc {
+				t.Fatalf("ad hoc proxy state = %q, %v, want %q", raw, err, adHoc)
+			}
+		})
+	}
+}
+
+func TestDeleteUserProxyClearsUnicodeFoldedUIStateKeys(t *testing.T) {
+	st := openBookmarkTestStore(t)
+	proxy, err := st.SaveUserProxy(model.UserProxy{
+		ID: "named", Name: "Named", Type: "HTTP", Host: "127.0.0.1", Port: "7890",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const raw = `{"ſelectProxyID":"named","uſeCustomProxy":true,"cuſtomProxyAddr":"127.0.0.1:7890","theme":"dark"}`
+	if id, ok := effectiveSelectedProxyID(raw); !ok || id != proxy.ID {
+		t.Fatalf("fixture selects %q (valid %t), want %q", id, ok, proxy.ID)
+	}
+	if _, err := st.db.Exec("INSERT INTO kv_settings (k, v) VALUES (?, ?)", uiStateSettingKey, raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DeleteUserProxy(proxy.ID); err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"ſelectProxyID":"","uſeCustomProxy":false,"cuſtomProxyAddr":"","theme":"dark"}`
+	if got, _, err := st.GetSetting(uiStateSettingKey); err != nil || got != want {
+		t.Fatalf("UI state after deletion = %q, %v, want %q", got, err, want)
+	}
+}
+
+// TestDeleteUserProxyStreamsRowsAndSkipsUnchangedChannelsJSON covers the
+// streamed scrub: a metadata-only proxy binding must bump its revision without
+// rewriting channels_json, a real channel binding must rewrite it, and a
+// false-positive text match (the ID inside an unrelated URL) must leave the
+// config untouched.
+func TestDeleteUserProxyStreamsRowsAndSkipsUnchangedChannelsJSON(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	const proxyID = "px1"
+	if _, err := st.SaveUserProxy(model.UserProxy{ID: proxyID, Host: "proxy.example", Port: "8080"}); err != nil {
+		t.Fatal(err)
+	}
+
+	metadataOnly := &model.Config{
+		ID: "cfg-metadata", Title: "Metadata", Type: model.ConfigTypeLocal,
+		ProxyID:  proxyID,
+		Channels: []model.Channel{{model.KeyName: "Plain", model.KeyURL: "https://example.com/plain"}},
+	}
+	boundChannel := &model.Config{
+		ID: "cfg-bound", Title: "Bound", Type: model.ConfigTypeLocal,
+		Channels: []model.Channel{{model.KeyName: "Proxied", model.KeyURL: "https://example.com/proxied", model.KeySourceProxyID: proxyID}},
+	}
+	falsePositive := &model.Config{
+		ID: "cfg-substring", Title: "Substring", Type: model.ConfigTypeLocal,
+		Channels: []model.Channel{{model.KeyName: "Other", model.KeyURL: "https://example.com/px1/live"}},
+	}
+	for _, cfg := range []*model.Config{metadataOnly, boundChannel, falsePositive} {
+		if err := st.SaveConfig(cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var metadataRawBefore string
+	if err := st.db.QueryRow(`SELECT channels_json FROM configs WHERE id = 'cfg-metadata'`).Scan(&metadataRawBefore); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, ddl := range []string{
+		`CREATE TABLE channels_writes (id TEXT)`,
+		`CREATE TABLE rev_writes (id TEXT)`,
+		`CREATE TRIGGER record_channels_writes AFTER UPDATE OF channels_json ON configs
+		 BEGIN INSERT INTO channels_writes VALUES (NEW.id); END`,
+		`CREATE TRIGGER record_rev_writes AFTER UPDATE OF rev ON configs
+		 BEGIN INSERT INTO rev_writes VALUES (NEW.id); END`,
+	} {
+		if _, err := st.db.Exec(ddl); err != nil {
+			t.Fatal(err)
+		}
+	}
+	changedIDs := func(table string) []string {
+		t.Helper()
+		rows, err := st.db.Query(`SELECT id FROM ` + table + ` ORDER BY rowid`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		return ids
+	}
+
+	revs, err := st.DeleteUserProxyWithRevs(proxyID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(revs) != 2 || revs["cfg-metadata"] == 0 || revs["cfg-bound"] == 0 {
+		t.Fatalf("updated revs = %v, want metadata and bound configs only", revs)
+	}
+	if _, unexpected := revs["cfg-substring"]; unexpected {
+		t.Fatalf("false-positive text match bumped a revision: %v", revs)
+	}
+	if got := changedIDs("channels_writes"); !slices.Equal(got, []string{"cfg-bound"}) {
+		t.Fatalf("channels_json rewrites = %v, want [cfg-bound]", got)
+	}
+	if got := changedIDs("rev_writes"); !slices.Equal(got, []string{"cfg-metadata", "cfg-bound"}) {
+		t.Fatalf("revision writes = %v, want [cfg-metadata cfg-bound]", got)
+	}
+	var metadataRawAfter string
+	if err := st.db.QueryRow(`SELECT channels_json FROM configs WHERE id = 'cfg-metadata'`).Scan(&metadataRawAfter); err != nil {
+		t.Fatal(err)
+	}
+	if metadataRawAfter != metadataRawBefore {
+		t.Fatalf("metadata-only scrub rewrote channels_json:\nbefore %s\nafter  %s", metadataRawBefore, metadataRawAfter)
 	}
 }

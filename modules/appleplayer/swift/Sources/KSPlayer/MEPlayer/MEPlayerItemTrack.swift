@@ -1089,23 +1089,27 @@ extension SyncPlayerItemTrack {
             if mediaType == .subtitle {
                 return SubtitleDecode(assetTrack: assetTrack, options: options)
             } else {
-                // `forceSoftwareDecode` is per track; `options.hardwareDecode` stays
-                // untouched so other tracks keep their hardware path.
-                if mediaType == .video, options.asynchronousDecompression, options.hardwareDecode, !forceSoftwareDecode,
+                // `forceSoftwareDecode` is per track (either a VT failure fallback
+                // or a per-stream override such as rotation/deinterlace filters);
+                // `options.hardwareDecode` stays untouched so other tracks keep hardware.
+                let forceSoftware = forceSoftwareDecode || assetTrack.forceSoftwareDecode
+                if mediaType == .video, options.asynchronousDecompression, options.hardwareDecode, !forceSoftware,
                    let decoder = makeHardwareDecode(assetTrack: assetTrack)
                 {
                     return decoder
                 } else {
-                    return FFmpegDecode(assetTrack: assetTrack, options: options, forceSoftware: forceSoftwareDecode)
+                    return FFmpegDecode(assetTrack: assetTrack, options: options, forceSoftware: forceSoftware)
                 }
             }
         }
     }
 
     /// Builds a fresh hardware decoder for `assetTrack`, or nil when
-    /// VideoToolbox is off, shutting down, or cannot open a session.
+    /// VideoToolbox is off, software decode is forced, or a session cannot open.
     func makeHardwareDecode(assetTrack: FFmpegAssetTrack) -> VideoToolboxDecode? {
-        guard mediaType == .video, options.asynchronousDecompression, options.hardwareDecode else {
+        guard mediaType == .video, options.asynchronousDecompression, options.hardwareDecode,
+              !forceSoftwareDecode, !assetTrack.forceSoftwareDecode
+        else {
             return nil
         }
         guard let session = DecompressionSession(assetTrack: assetTrack, options: options) else {

@@ -823,10 +823,362 @@ if (scenario === "locked-globals") {
   assert.equal(Object.keys(origins).length, 0, "the oversized frame origins were kept");
   assert.ok(epochs["frame-39"] === 1, "a frame's newer epoch was lost");
   process.stdout.write("ok");
+} else if (scenario === "frame-id-canonical") {
+  // Wave-6 BY #1: a page-chosen frame ID may carry whitespace and bidi controls. Go's
+  // sanitizeFrameOrigins trims and strips exactly those, so the preload must canonicalize
+  // the ID before it becomes a JSON key on both sides.
+  const top = makeContext({ href: "https://top.example/watch", baseURI: "https://top.example/" });
+  const received = [];
+  const child = makeContext({
+    href: "https://embed.example/player",
+    baseURI: "https://embed.example/player",
+    top: top.context,
+    postMessage: function (msg) { received.push(msg); }
+  });
+  child.context.document.querySelectorAll = function () {
+    return [{ nodeType: 1, tagName: "VIDEO", currentSrc: "https://cdn.example/frame.m3u8", readyState: 1 }];
+  };
+  scanNow(child.context, secret);
+  assert.ok(received.length, "the iframe posted no discovery");
+  const report = JSON.parse(JSON.stringify(received[received.length - 1]));
+  report.__kankanSniff.frame = " f1‮ ";
+  report.__kankanSniff.epoch = 1;
+  top.context.emit("message", new top.MessageEvent({
+    data: report, source: { frame: 0 }, isTrusted: true, origin: "https://embed.example"
+  }));
+  const raw = drainPage(top.context, secret, false, "", "");
+  const batch = JSON.parse(raw);
+  const capture = batch.find(item => item && typeof item.url === "string");
+  assert.ok(capture, "the canonicalized frame capture was dropped");
+  assert.equal(capture.frame, "f1", "the capture kept an unsanitized frame ID");
+  const pageItem = batch.find(item => item && item.__kankanPage);
+  assert.ok(pageItem, "no page record");
+  const epochs = pageItem.__kankanFrameEpochs || {};
+  const regs = pageItem.__kankanFrameRegs || {};
+  assert.equal(epochs["f1"], 1, "the canonical frame epoch was not reported");
+  assert.ok(regs["f1"] > 0, "the canonical frame registration was not reported");
+  assert.ok(!(" f1‮ " in epochs), "the raw frame ID became a JSON key");
+  process.stdout.write("ok");
+} else if (scenario === "frame-id-utf8-length") {
+  // Wave-6 W6-4C P3-1: a frame ID's cap is UTF-8 bytes, not UTF-16 units. The
+  // preload counted each surrogate as two bytes, so 24 emoji (96 real bytes)
+  // counted as 144 and were dropped although Go accepts them; JavaScript's
+  // trim() also removed a leading U+FEFF that Go preserves.
+  const top = makeContext({ href: "https://top.example/watch", baseURI: "https://top.example/" });
+  const received = [];
+  const child = makeContext({
+    href: "https://embed.example/player",
+    baseURI: "https://embed.example/player",
+    top: top.context,
+    postMessage: function (msg) { received.push(msg); }
+  });
+  child.context.document.querySelectorAll = function () {
+    return [{ nodeType: 1, tagName: "VIDEO", currentSrc: "https://cdn.example/frame.m3u8", readyState: 1 }];
+  };
+  scanNow(child.context, secret);
+  assert.ok(received.length, "the iframe posted no discovery");
+  const template = JSON.parse(JSON.stringify(received[received.length - 1]));
+  const report = function (frame, epoch) {
+    const item = JSON.parse(JSON.stringify(template));
+    item.__kankanSniff.frame = frame;
+    item.__kankanSniff.epoch = epoch;
+    top.context.emit("message", new top.MessageEvent({
+      data: item, source: { frame: epoch }, isTrusted: true, origin: "https://embed.example"
+    }));
+  };
+  const emoji = "\ud83d\ude00"; // one emoji: U+1F600
+  const exact = emoji.repeat(24); // 96 UTF-8 bytes, 48 UTF-16 units
+  const over = emoji.repeat(25); // 100 UTF-8 bytes
+  const bom = "\ufefff1"; // JavaScript trim() drops the BOM; Go TrimSpace keeps it
+  const loneHigh = "f\ud800";
+  const loneLow = "f\udc00";
+  const reversedPair = "f\udc00\ud800";
+  const splitPair = "f\ud800\x00\udc00";
+  const replacement = "f\ufffd";
+  report(exact, 1);
+  report(over, 2);
+  report(bom, 3);
+  report(loneHigh, 4);
+  report(loneLow, 5);
+  report(reversedPair, 6);
+  report(splitPair, 7);
+  report(replacement, 8);
+  const batch = JSON.parse(drainPage(top.context, secret, false, "", ""));
+  const frames = batch.filter(item => item && typeof item.url === "string").map(item => item.frame);
+  assert.ok(frames.includes(exact), "the 24-emoji frame ID (96 UTF-8 bytes) was dropped");
+  assert.ok(!frames.includes(over), "the 25-emoji frame ID (100 UTF-8 bytes) was accepted");
+  assert.ok(frames.includes(bom), "the leading U+FEFF was not preserved like Go preserves it");
+  assert.ok(!frames.includes("f1"), "JavaScript trimmed a U+FEFF that Go keeps in the frame key");
+  for (const bad of [loneHigh, loneLow, reversedPair, splitPair, replacement, "f\ud800\udc00"]) {
+    assert.ok(!frames.includes(bad), "an invalid lone-surrogate or U+FFFD frame ID was accepted");
+  }
+  const pageItem = batch.find(item => item && item.__kankanPage);
+  const epochs = (pageItem && pageItem.__kankanFrameEpochs) || {};
+  assert.equal(epochs[exact], 1, "the 96-byte frame epoch was not reported");
+  assert.equal(epochs[bom], 3, "the BOM-prefixed frame epoch was not reported");
+  assert.ok(!(over in epochs), "the over-limit frame epoch was reported");
+  for (const bad of [loneHigh, loneLow, reversedPair, splitPair, replacement, "f\ud800\udc00"]) {
+    assert.ok(!(bad in epochs), "an invalid lone-surrogate or U+FFFD frame epoch was reported");
+  }
+  process.stdout.write("ok");
+} else if (scenario === "xiaohongshu-confirmed") {
+  // Wave-6 BY #2: the note object that explicitly names the route ID is episode evidence,
+  // so its stream must be confirmed instead of staying provisional forever.
+  const page = makeContext({
+    href: "https://www.xiaohongshu.com/explore/noteB",
+    baseURI: "https://www.xiaohongshu.com/explore/noteB"
+  });
+  page.context.__INITIAL_STATE__ = {
+    note: { noteDetailMap: { noteB: { note: {
+      noteId: "noteB", video: { masterUrl: "https://sns-video-b.xhscdn.com/noteB" }
+    } } } }
+  };
+  scanNow(page.context, secret);
+  const raw = drainPage(page.context, secret, false, "", "");
+  const capture = JSON.parse(raw).find(item => item && typeof item.url === "string");
+  assert.ok(capture, "the matching note produced no capture");
+  assert.equal(capture.url, "https://sns-video-b.xhscdn.com/noteB");
+  assert.equal(capture.confirmed, true, "the note that names the route ID did not confirm its stream");
+  process.stdout.write(raw);
+} else if (scenario === "xiaohongshu-note-id-late") {
+  // Wave-6 W6-4C P2-3: the note object is drained once without an explicit ID
+  // (provisional capture), then names the route on the same object. The memoized
+  // payload must be rescanned so the capture is confirmed.
+  const page = makeContext({
+    href: "https://www.xiaohongshu.com/explore/noteB",
+    baseURI: "https://www.xiaohongshu.com/explore/noteB"
+  });
+  const entry = { note: { video: { masterUrl: "https://sns-video-b.xhscdn.com/noteB" } } };
+  page.context.__INITIAL_STATE__ = { note: { noteDetailMap: { noteB: entry } } };
+  const first = JSON.parse(drainPage(page.context, secret, false, "", ""));
+  const firstCapture = first.find(item => item && typeof item.url === "string");
+  assert.ok(firstCapture, "the ID-less note produced no provisional capture");
+  assert.notEqual(firstCapture.confirmed, true, "the ID-less note was confirmed before naming the route");
+  const ack = first.at(-1).__kankanBatch;
+  assert.equal(typeof ack, "string", "the first batch carried no acknowledgement token");
+  entry.note.noteId = "noteB";
+  const second = JSON.parse(drainPage(page.context, secret, false, ack, ""));
+  const confirmed = second.find(item => item && item.url === firstCapture.url);
+  assert.ok(confirmed, "the late note ID produced no confirmation for the memoized payload");
+  assert.equal(confirmed.confirmed, true, "the late note ID did not confirm the capture");
+  process.stdout.write(JSON.stringify(second));
+} else if (scenario === "xiaohongshu-note-id-mismatch") {
+  // Wave-6 W6-4C P2-4: the same retained entry later names another note. Its
+  // provisional stream must be retracted with site.suppressed, not dropped with
+  // the silently-undefined entry.
+  const page = makeContext({
+    href: "https://www.xiaohongshu.com/explore/noteB",
+    baseURI: "https://www.xiaohongshu.com/explore/noteB"
+  });
+  const entry = { note: { video: { masterUrl: "https://sns-video-a.xhscdn.com/noteA.mp4" } } };
+  page.context.__INITIAL_STATE__ = { note: { noteDetailMap: { noteB: entry } } };
+  const first = JSON.parse(drainPage(page.context, secret, false, "", ""));
+  const firstCapture = first.find(item => item && typeof item.url === "string");
+  assert.ok(firstCapture, "the ID-less note produced no provisional capture");
+  const ack = first.at(-1).__kankanBatch;
+  entry.note.noteId = "noteA";
+  const second = JSON.parse(drainPage(page.context, secret, false, ack, ""));
+  const retraction = second.find(item => item && item.url === firstCapture.url);
+  assert.ok(retraction, "the mismatched note ID produced no retraction");
+  assert.equal(retraction.source, "site.suppressed", "the mismatched note was not suppressed");
+  assert.equal(retraction.episodeMismatch, true, "the suppression is not an episode mismatch");
+  process.stdout.write(JSON.stringify(second));
+} else if (scenario === "xiaohongshu-confirmed-note-id-mismatch" ||
+           scenario === "xiaohongshu-list-note-id-mismatch" ||
+           scenario === "xiaohongshu-bounded-confirmation-owners") {
+  // The retained note entry first confirms a stream for noteB, then mutates in
+  // place to name noteA while keeping the same URL. Because the same payload
+  // was the sole confirmer, its confirmation is contradicted and must retract
+  // authoritatively (episodeStale: true) rather than being skipped by routeConfirmed.
+  const page = makeContext({
+    href: "https://www.xiaohongshu.com/explore/noteB",
+    baseURI: "https://www.xiaohongshu.com/explore/noteB"
+  });
+  const makeCard = () => ({ noteId: "noteB", video: { masterUrl: "https://sns-video-a.xhscdn.com/noteA.mp4" } });
+  const card = makeCard();
+  const setCards = cards => {
+    page.context.__INITIAL_STATE__ = { data: { items: cards.map(note_card => ({ note_card })) } };
+  };
+  if (scenario === "xiaohongshu-confirmed-note-id-mismatch") {
+    page.context.__INITIAL_STATE__ = { note: { noteDetailMap: { noteB: { note: card } } } };
+  } else {
+    setCards([card]);
+  }
+  const firstRaw = drainPage(page.context, secret, false, "", "");
+  const first = JSON.parse(firstRaw);
+  const firstCapture = first.find(item => item && typeof item.url === "string");
+  assert.ok(firstCapture && firstCapture.confirmed === true, "the matching note did not confirm its stream");
+  let ack = first.at(-1).__kankanBatch;
+  if (scenario === "xiaohongshu-bounded-confirmation-owners") {
+    const cards = [];
+    for (let i = 0; i < 16; i++) {
+      const fresh = makeCard();
+      cards.push(fresh);
+      setCards([fresh]);
+      const batch = JSON.parse(drainPage(page.context, secret, false, ack, ""));
+      ack = batch.at(-1)?.__kankanBatch || "";
+    }
+    // Contradict the eight newest confirmations together. Older refreshes
+    // must have aged out, or they would keep this URL confirmed indefinitely.
+    const recent = cards.slice(-8);
+    setCards(recent);
+    recent.forEach(old => { old.noteId = "noteA"; });
+  } else {
+    card.noteId = "noteA";
+  }
+  const secondRaw = drainPage(page.context, secret, false, ack, "");
+  const second = JSON.parse(secondRaw);
+  const retraction = second.find(item => item && item.url === firstCapture.url);
+  assert.ok(retraction, "the contradicted confirmed note produced no retraction");
+  assert.equal(retraction.source, "site.suppressed", "the contradicted confirmed note was not suppressed");
+  assert.equal(retraction.episodeMismatch, true, "the retraction is not an episode mismatch");
+  assert.equal(retraction.episodeStale, true, "the retraction is not authoritative (episodeStale)");
+  // A subsequent drain while still mismatched does not spam duplicate retractions.
+  const ack2 = second.at(-1).__kankanBatch;
+  const third = JSON.parse(drainPage(page.context, secret, false, ack2, ""));
+  assert.ok(!third.some(item => item && item.url === firstCapture.url), "duplicate retraction emitted");
+  process.stdout.write(JSON.stringify({ first: firstRaw, second: secondRaw }));
 } else {
   process.stdout.write("unknown scenario " + scenario);
 }
 `
+
+// TestSecFixWave6FrameIDCanonicalization pins Wave-6 BY #1 end to end: the
+// preload trims and strips the same control and bidi characters Go does, so the
+// frame epoch table Go parses is keyed by a registered, canonical frame ID.
+func TestSecFixWave6FrameIDCanonicalization(t *testing.T) {
+	if out := runSecHardeningHarness(t, "frame-id-canonical"); out != "ok" {
+		t.Fatalf("harness = %q", out)
+	}
+}
+
+// TestSecFixWave6FrameIDUTF8Length pins Wave-6 W6-4C P3-1: the preload counts a
+// frame ID's UTF-8 bytes exactly (a surrogate pair is four bytes) and trims the
+// same whitespace Go's strings.TrimSpace trims, so a 24-emoji ID passes on both
+// sides, a 25-emoji ID fails on both, and a leading U+FEFF never disappears on
+// one side only.
+func TestSecFixWave6FrameIDUTF8Length(t *testing.T) {
+	if out := runSecHardeningHarness(t, "frame-id-utf8-length"); out != "ok" {
+		t.Fatalf("harness = %q", out)
+	}
+	// Go must also reject frame keys containing U+FFFD (produced when encoding/json
+	// decodes lone UTF-16 surrogates such as \ud800 / \udc00) so forged JSON cannot
+	// collapse two distinct JS surrogate keys onto one Go epoch/origin key.
+	raw := `[{"__kankanPage":{"href":"https://top.example/watch","epoch":1,"document":"doc","frameRevision":1},` +
+		`"__kankanFrameEpochs":{"f\ud800":1,"f\udc00":2,"f\ufffd":3,"ok":4},` +
+		`"__kankanFrameOrigins":{"f\ud800":"https://a.example","f\udc00":"https://b.example","ok":"https://ok.example"}}]`
+	drain := ParseSnifferDrain(raw)
+	if len(drain.FrameEpochs) != 1 || drain.FrameEpochs["ok"] != 4 {
+		t.Fatalf("FrameEpochs = %+v, want only ok=4", drain.FrameEpochs)
+	}
+	if len(drain.VerifiedFrameOrigins) != 1 || drain.VerifiedFrameOrigins["ok"] != "https://ok.example" {
+		t.Fatalf("VerifiedFrameOrigins = %+v, want only ok", drain.VerifiedFrameOrigins)
+	}
+}
+
+// TestSecFixWave6XiaohongshuNoteConfirms pins Wave-6 BY #2 part B: a note object
+// that explicitly names the route ID is episode evidence, so its stream is
+// confirmed instead of staying provisional forever.
+func TestSecFixWave6XiaohongshuNoteConfirms(t *testing.T) {
+	raw := runSecHardeningHarness(t, "xiaohongshu-confirmed")
+	streams := ParseSniffedJSON(raw, "https://www.xiaohongshu.com/explore/noteB", "", "")
+	if len(streams) != 1 || streams[0].URL != "https://sns-video-b.xhscdn.com/noteB" || !streams[0].confirmed {
+		t.Fatalf("xiaohongshu capture = %+v (drain %s)", streams, raw)
+	}
+}
+
+// TestSecFixWave6XiaohongshuLateNoteID pins Wave-6 W6-4C P2-3: a note drained
+// without an explicit ID publishes provisionally; when note.noteId later names
+// the route on the same retained object, the memoized payload must be rescanned
+// and the capture confirmed.
+func TestSecFixWave6XiaohongshuLateNoteID(t *testing.T) {
+	const page = "https://www.xiaohongshu.com/explore/noteB"
+	const target = "https://sns-video-b.xhscdn.com/noteB"
+	raw := runSecHardeningHarness(t, "xiaohongshu-note-id-late")
+	streams := ParseSniffedJSON(raw, page, "", "")
+	if len(streams) != 1 || streams[0].URL != target || !streams[0].confirmed {
+		t.Fatalf("late note ID capture = %+v (drain %s)", streams, raw)
+	}
+}
+
+// TestSecFixWave6XiaohongshuMismatchedNoteID pins Wave-6 W6-4C P2-4: when the
+// retained entry later names a different note, its provisional stream is
+// retracted through the bounded rejection walk instead of being skipped.
+func TestSecFixWave6XiaohongshuMismatchedNoteID(t *testing.T) {
+	const page = "https://www.xiaohongshu.com/explore/noteB"
+	const target = "https://sns-video-a.xhscdn.com/noteA.mp4"
+	raw := runSecHardeningHarness(t, "xiaohongshu-note-id-mismatch")
+	streams := ParseSniffedJSON(raw, page, "", "")
+	if len(streams) != 1 || streams[0].URL != target || !streams[0].suppressed || !streams[0].episodeMismatch {
+		t.Fatalf("mismatched note retraction = %+v (drain %s)", streams, raw)
+	}
+}
+
+// TestSecFixWave6XiaohongshuConfirmedNoteContradicted retracts a previously
+// confirmed stream when the exact same retained note entry later mutates to a
+// different note ID while keeping that URL. Both the preload and Go's
+// StreamCollector must retire the previously confirmed stream.
+func TestSecFixWave6XiaohongshuConfirmedNoteContradicted(t *testing.T) {
+	for _, scenario := range []string{
+		"xiaohongshu-confirmed-note-id-mismatch",
+		"xiaohongshu-list-note-id-mismatch",
+		"xiaohongshu-bounded-confirmation-owners",
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			assertXiaohongshuConfirmationRetracted(t, scenario)
+		})
+	}
+}
+
+func assertXiaohongshuConfirmationRetracted(t *testing.T, scenario string) {
+	t.Helper()
+	const page = "https://www.xiaohongshu.com/explore/noteB"
+	const target = "https://sns-video-a.xhscdn.com/noteA.mp4"
+	out := runSecHardeningHarness(t, scenario)
+	var pair struct {
+		First  string `json:"first"`
+		Second string `json:"second"`
+	}
+	if err := json.Unmarshal([]byte(out), &pair); err != nil {
+		t.Fatalf("unmarshal harness output: %v (%s)", err, out)
+	}
+	collector := NewStreamCollector()
+	firstStreams := ParseSniffedJSON(pair.First, page, "", "")
+	if len(firstStreams) != 1 || firstStreams[0].URL != target || !firstStreams[0].confirmed {
+		t.Fatalf("first drain = %+v, want confirmed %s", firstStreams, target)
+	}
+	for _, s := range firstStreams {
+		collector.Add(s)
+	}
+	if got := collector.List(); len(got) != 1 || got[0].URL != target {
+		t.Fatalf("collector after first drain = %+v", got)
+	}
+	secondStreams := ParseSniffedJSON(pair.Second, page, "", "")
+	if len(secondStreams) != 1 || secondStreams[0].URL != target ||
+		!secondStreams[0].suppressed || !secondStreams[0].episodeMismatch || !secondStreams[0].episodeStale {
+		t.Fatalf("second drain = %+v, want stale episode-mismatch suppression", secondStreams)
+	}
+	for _, s := range secondStreams {
+		collector.Add(s)
+	}
+	if got := collector.List(); len(got) != 0 {
+		t.Fatalf("collector retained contradicted confirmed stream: %+v", got)
+	}
+}
+
+// TestSecFixWave6XiaohongshuSuppressionSurvives pins Wave-6 BY #2 part A: a
+// site.suppressed retraction from the xiaohongshu extractor was dropped by the
+// Go allowlist, so a retained note's stream could never be retired.
+func TestSecFixWave6XiaohongshuSuppressionSurvives(t *testing.T) {
+	const page = "https://www.xiaohongshu.com/explore/noteB"
+	const target = "https://sns-video-a.xhscdn.com/noteA.mp4"
+	raw := `[{"url":"` + target + `","mime":"video/mp4","source":"site.suppressed","episodeMismatch":true,"href":"` + page + `","top":true,"epoch":1,"at":1},` +
+		`{"__kankanPage":{"href":"` + page + `","epoch":1,"document":"doc","frameRevision":1}}]`
+	streams := ParseSniffedJSON(raw, page, "", "")
+	if len(streams) != 1 || streams[0].URL != target || !streams[0].suppressed || !streams[0].episodeMismatch {
+		t.Fatalf("xiaohongshu suppression = %+v", streams)
+	}
+}
 
 // TestSecFix18MetadataHostParity pins RedTeam-18 P2: the browser sniffer's metadata name list
 // was missing the bare "metadata" alias and the AWS EC2-internal name that other packages in

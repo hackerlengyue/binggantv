@@ -155,7 +155,7 @@ jobs:
           dest="$(mktemp -d "$RUNNER_TEMP/ffmpeg.XXXXXX")"
           archive="$dest/archive"
           trap 'rm -f "$archive"' EXIT
-          curl --proto '=https' --proto-redir '=https' -fsSL -o "$archive" -- "$FFMPEG_URL"
+          curl --proto '=https' --proto-redir '=https' --globoff -fsSL -o "$archive" -- "$FFMPEG_URL"
           if ! printf '%s  archive\n' "$FFMPEG_SHA256" | (cd "$dest" && shasum -a 256 -c); then
             echo "::error::Portable ffmpeg archive SHA-256 verification failed." >&2
             exit 1
@@ -205,7 +205,6 @@ jobs:
         if: env.HAS_SIGNING_CERTIFICATE == 'true'
         shell: bash
         env:
-          KEYCHAIN_PASSWORD: ${{ github.run_id }}-${{ github.run_attempt }}
           MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
           NOTARY_PROFILE: ${{ secrets.NOTARY_PROFILE }}
@@ -214,6 +213,9 @@ jobs:
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
           umask 077
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 24)"
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
+          trap 'rm -f "$RUNNER_TEMP/cert.p12"' EXIT
           keychain_list="$(security list-keychains -d user)"
           existing_keychains=()
           while IFS= read -r keychain; do
@@ -221,7 +223,7 @@ jobs:
               existing_keychains+=("${BASH_REMATCH[1]}")
             fi
           done <<< "$keychain_list"
-          echo "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          printf '%s' "$MACOS_CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/cert.p12"
           security create-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
           security set-keychain-settings -lut 21600 build.keychain
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" build.keychain
@@ -322,23 +324,22 @@ jobs:
       - name: Install appimagetool
         shell: bash
         env:
-          APPIMAGETOOL_SHA256: ${{ vars.APPIMAGETOOL_SHA256 }}
+          APPIMAGETOOL_URL: https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          APPIMAGETOOL_SHA256: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
         run: |
           tools="$RUNNER_TEMP/tools"
           install -d -m 0700 "$tools"
-          curl -fsSL -o "$tools/appimagetool" \
-            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
-          if [[ -n "${APPIMAGETOOL_SHA256:-}" ]]; then
-            if [[ ! "$APPIMAGETOOL_SHA256" =~ ^[0-9A-Fa-f]{64}$ ]] ||
-              ! printf '%s  appimagetool\n' "$APPIMAGETOOL_SHA256" | (cd "$tools" && sha256sum --check --status); then
-              echo '::error::appimagetool SHA-256 verification failed' >&2
-              rm -f "$tools/appimagetool"
-              exit 1
-            fi
-            echo "appimagetool checksum verified"
+          curl --proto '=https' --proto-redir '=https' --globoff -fsSL -o "$tools/appimagetool" -- \
+            "$APPIMAGETOOL_URL"
+          if [[ ! "$APPIMAGETOOL_SHA256" =~ ^[0-9A-Fa-f]{64}$ ]] ||
+            ! printf '%s  appimagetool\n' "$APPIMAGETOOL_SHA256" | (cd "$tools" && sha256sum --check --status); then
+            echo '::error::appimagetool SHA-256 verification failed' >&2
+            rm -f "$tools/appimagetool"
+            exit 1
           fi
+          echo "appimagetool checksum verified"
           chmod +x "$tools/appimagetool"
-          echo "$tools" >> "$GITHUB_PATH"
+          printf '%s\n' "$tools" >> "$GITHUB_PATH"
 
       - name: Install libmpv for portable bundles
         shell: bash
@@ -631,7 +632,30 @@ jobs:
             echo "::error::Unexpected .deb Depends: $depends" >&2
             exit 1
           fi
-          if [[ "$recommends" != *'libmpv2 | libmpv1'* ]]; then
+          has_libmpv_recommends=0
+          IFS=',' read -r -a rec_clauses <<< "$recommends"
+          for clause in "${rec_clauses[@]}"; do
+            has_mpv2=0
+            has_mpv1=0
+            has_other=0
+            IFS='|' read -r -a alts <<< "$clause"
+            for alt in "${alts[@]}"; do
+              alt="${alt#"${alt%%[![:space:]]*}"}"
+              alt="${alt%"${alt##*[![:space:]]}"}"
+              pkg="${alt%%[[:space:]]*}"
+              pkg="${pkg%%(*}"
+              case "$pkg" in
+                libmpv2) has_mpv2=1 ;;
+                libmpv1) has_mpv1=1 ;;
+                *) has_other=1 ;;
+              esac
+            done
+            if [[ "$has_mpv2" -eq 1 && "$has_mpv1" -eq 1 && "$has_other" -eq 0 ]]; then
+              has_libmpv_recommends=1
+              break
+            fi
+          done
+          if [[ "$has_libmpv_recommends" -ne 1 ]]; then
             echo "::error::Unexpected .deb Recommends: $recommends" >&2
             exit 1
           fi
@@ -692,9 +716,16 @@ jobs:
       - name: Fetch pinned Windows player runtime
         shell: pwsh
         env:
-          LIBMPV_URL: ${{ vars.WINDOWS_LIBMPV_AMD64_URL || 'https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261111/mpv-dev-x86_64-20261111-git-bcde6b93cc.7z' }}
-          LIBMPV_SHA256: ${{ vars.WINDOWS_LIBMPV_AMD64_SHA256 || '273c079b11ea5575822f972756f4c9a71149a5c10130353abeb8586738938452' }}
+          LIBMPV_URL: ${{ vars.WINDOWS_LIBMPV_AMD64_URL }}
+          LIBMPV_SHA256: ${{ vars.WINDOWS_LIBMPV_AMD64_SHA256 }}
         run: |
+          if (-not $env:LIBMPV_URL -and -not $env:LIBMPV_SHA256) {
+            $env:LIBMPV_URL = 'https://github.com/shinchiro/mpv-winbuild-cmake/releases/download/20261111/mpv-dev-x86_64-20261111-git-bcde6b93cc.7z'
+            $env:LIBMPV_SHA256 = '273c079b11ea5575822f972756f4c9a71149a5c10130353abeb8586738938452'
+          } elseif (-not $env:LIBMPV_URL -or -not $env:LIBMPV_SHA256) {
+            Write-Host '::error::Overriding Windows libmpv requires setting both WINDOWS_LIBMPV_AMD64_URL (HTTPS) and WINDOWS_LIBMPV_AMD64_SHA256 (64 hex digits).'
+            throw 'Incomplete Windows libmpv archive override'
+          }
           $dest = Join-Path $env:RUNNER_TEMP "player-$([guid]::NewGuid())"
           ./scripts/package_windows.ps1 -FetchPlayerRuntimeTo $dest
           "LIBMPV_DLL=$dest\libmpv-2.dll" >> $env:GITHUB_ENV
@@ -706,8 +737,13 @@ jobs:
           FFMPEG_URL: ${{ vars.WINDOWS_FFMPEG_AMD64_URL }}
           FFMPEG_SHA256: ${{ vars.WINDOWS_FFMPEG_AMD64_SHA256 }}
         run: |
-          if (-not $env:FFMPEG_URL) { $env:FFMPEG_URL = 'https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip' }
-          if (-not $env:FFMPEG_SHA256) { $env:FFMPEG_SHA256 = 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd' }
+          if (-not $env:FFMPEG_URL -and -not $env:FFMPEG_SHA256) {
+            $env:FFMPEG_URL = 'https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip'
+            $env:FFMPEG_SHA256 = 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd'
+          } elseif (-not $env:FFMPEG_URL -or -not $env:FFMPEG_SHA256) {
+            Write-Host '::error::Overriding Windows ffmpeg requires setting both WINDOWS_FFMPEG_AMD64_URL (HTTPS) and WINDOWS_FFMPEG_AMD64_SHA256 (64 hex digits).'
+            throw 'Incomplete Windows ffmpeg archive override'
+          }
           $dest = Join-Path $env:RUNNER_TEMP "ffmpeg-$([guid]::NewGuid())"
           $archive = "$dest.zip"
           try {
@@ -870,6 +906,7 @@ jobs:
       - package-windows
       - verify-linux-runtime
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     # A tag inferred from mygo.json only becomes available after prepare.
     concurrency:
       group: release-tag-${{ needs.prepare.outputs.tag }}
@@ -894,8 +931,48 @@ jobs:
         shell: bash
         working-directory: dist
         run: |
-          find . -maxdepth 1 -type f ! -name 'SHA256SUMS' ! -name '*.sha256' -printf '%f\0' \
-            | sort -z | xargs -0 -r sha256sum -- > SHA256SUMS
+          shopt -s nullglob dotglob
+          checksums=(*.sha256)
+          if [[ ${#checksums[@]} -eq 0 ]]; then
+            echo "::error::No per-artifact .sha256 files found in dist/." >&2
+            exit 1
+          fi
+          record_pattern='^([0-9A-Fa-f]{64}) [ *](.+)$'
+          for sidecar in "${checksums[@]}"; do
+            expected="${sidecar%.sha256}"
+            if [[ -z "$expected" || "$expected" == "SHA256SUMS" || "$expected" == *.sha256 || ! -f "$expected" ]]; then
+              echo "::error::Checksum sidecar '$sidecar' has no matching payload file '$expected'." >&2
+              exit 1
+            fi
+            mapfile -t lines < "$sidecar"
+            if [[ ${#lines[@]} -ne 1 ]]; then
+              echo "::error::Checksum sidecar '$sidecar' must contain exactly one record (found ${#lines[@]})." >&2
+              exit 1
+            fi
+            line="${lines[0]}"
+            if [[ ! "$line" =~ $record_pattern ]]; then
+              echo "::error::Checksum sidecar '$sidecar' has an invalid record format." >&2
+              exit 1
+            fi
+            recorded_name="${BASH_REMATCH[2]}"
+            if [[ "$recorded_name" != "$expected" ]]; then
+              echo "::error::Checksum sidecar '$sidecar' names '$recorded_name', expected '$expected'." >&2
+              exit 1
+            fi
+          done
+          payloads=()
+          for payload in *; do
+            if [[ ! -f "$payload" || "$payload" == "SHA256SUMS" || "$payload" == *.sha256 ]]; then
+              continue
+            fi
+            if [[ ! -f "$payload.sha256" ]]; then
+              echo "::error::Payload '$payload' is missing its checksum sidecar." >&2
+              exit 1
+            fi
+            payloads+=("$payload")
+          done
+          sha256sum --check --strict -- "${checksums[@]}"
+          sha256sum -- "${payloads[@]}" > SHA256SUMS
           cat SHA256SUMS
 
       - name: Publish GitHub Release
@@ -907,6 +984,12 @@ jobs:
           RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
+          shopt -s nullglob
+          assets=(dist/*)
+          if [[ ${#assets[@]} -eq 0 ]]; then
+            echo "::error::No release assets found in dist/." >&2
+            exit 1
+          fi
           ref="refs/tags/$RELEASE_TAG"
           # Read the remote again after the build and after acquiring the
           # publication lock. A manual dispatch can create a missing tag.
@@ -930,8 +1013,8 @@ jobs:
           fi
 
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" dist/* --clobber
+            gh release upload --clobber -- "$RELEASE_TAG" "${assets[@]}"
           else
-            gh release create "$RELEASE_TAG" dist/* \
-              --verify-tag --title "Cookie TV $RELEASE_TAG" --generate-notes
+            gh release create --verify-tag --title "Cookie TV $RELEASE_TAG" --generate-notes -- \
+              "$RELEASE_TAG" "${assets[@]}"
           fi

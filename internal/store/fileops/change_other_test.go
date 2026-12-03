@@ -90,6 +90,56 @@ func TestRestoreNoClobberFallbackTiers(t *testing.T) {
 	}
 }
 
+// TestRestoreNoClobberIgnoresSourceUnlinkedDuringCleanup pins the TOCTOU
+// window between the source-identity check and the unlink: when a concurrent
+// cleaner removes src in that window, dst is already fully published, so the
+// vanished source must not turn the restore into a reported failure.
+func TestRestoreNoClobberIgnoresSourceUnlinkedDuringCleanup(t *testing.T) {
+	tiers := []struct {
+		name  string
+		setup func(t *testing.T)
+	}{
+		{
+			name: "hardlink_fallback",
+			setup: func(t *testing.T) {
+				origRename := renameNoReplaceFn
+				t.Cleanup(func() { renameNoReplaceFn = origRename })
+				renameNoReplaceFn = func(_, _ string) error { return syscall.ENOTSUP }
+			},
+		},
+		{
+			name: "excl_copy_fallback",
+			setup: func(t *testing.T) {
+				origRename, origLink := renameNoReplaceFn, linkFileFn
+				t.Cleanup(func() { renameNoReplaceFn, linkFileFn = origRename, origLink })
+				renameNoReplaceFn = func(_, _ string) error { return syscall.ENOTSUP }
+				linkFileFn = func(_, _ string) error { return syscall.ENOTSUP }
+			},
+		},
+	}
+	for _, tc := range tiers {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.setup(t)
+			origRemove := removeFileFn
+			t.Cleanup(func() { removeFileFn = origRemove })
+			removeFileFn = func(string) error { return os.ErrNotExist }
+
+			dir := t.TempDir()
+			src := filepath.Join(dir, "backup.jpg")
+			dst := filepath.Join(dir, "live.jpg")
+			if err := os.WriteFile(src, []byte("recovered-bytes"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := RestoreNoClobber(src, dst); err != nil {
+				t.Fatalf("a source unlinked during cleanup failed the restore: %v", err)
+			}
+			if got, err := os.ReadFile(dst); err != nil || string(got) != "recovered-bytes" {
+				t.Fatalf("restored dst = %q, %v", got, err)
+			}
+		})
+	}
+}
+
 func TestRestoreNoClobberCheckpointsBeforeExclusiveCopy(t *testing.T) {
 	dir := t.TempDir()
 	stage, live := filepath.Join(dir, "stage"), filepath.Join(dir, "live")

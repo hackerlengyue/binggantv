@@ -620,6 +620,13 @@ CREATE TABLE IF NOT EXISTS kv_settings (
 	if err := initExtraTables(tx); err != nil {
 		return err
 	}
+	// Indexes are created before the schema-version branches return: an upgraded database
+	// whose user_version already matches still needs an index for a table that a newer build
+	// added (for example browser_bookmarks on a pre-bookmark v4 database). CREATE INDEX IF NOT
+	// EXISTS is a catalog lookup, so this stays idempotent on every open.
+	if err := createIndexes(tx); err != nil {
+		return err
+	}
 	userVersion, err := schemaVersion(tx)
 	if err != nil {
 		return err
@@ -678,9 +685,6 @@ CREATE TABLE IF NOT EXISTS kv_settings (
 		}
 		return tx.Commit()
 	}
-	if err := createIndexes(tx); err != nil {
-		return err
-	}
 	canonical, err := migrateFavoriteKeys(tx)
 	if err != nil {
 		return err
@@ -736,6 +740,7 @@ CREATE INDEX IF NOT EXISTS idx_recently_play_order ON recently_play(played_at DE
 CREATE INDEX IF NOT EXISTS idx_playback_progress_lookup ON playback_progress(kind, id, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_favorites_order ON favorites(seq ASC, created_at DESC, key ASC);
 CREATE INDEX IF NOT EXISTS idx_browser_bookmarks_active ON browser_bookmarks(is_removed, position ASC);
+CREATE INDEX IF NOT EXISTS idx_configs_selected_order ON configs(archive, seq, created_at, id) WHERE selected != 0;
 `
 	if _, err := tx.Exec(indexes); err != nil {
 		return fmt.Errorf("init indexes: %w", err)
@@ -1944,6 +1949,7 @@ func PrepareConfigSaveNormalized(cfg *model.Config) (*PreparedConfigSave, error)
 	if strings.TrimSpace(cfg.ID) == "" {
 		cfg.ID = NewID("cfg")
 	}
+	clearInvalidAggregateRemoteURL(cfg)
 	cfg.UpdatedAt = time.Now()
 	return &PreparedConfigSave{
 		Config:          cfg,
@@ -3531,32 +3537,26 @@ func (s *Store) cachedSettingsVersion() uint64 {
 	return s.settingsVersion.Load()
 }
 
-// sanitizeDeletedProxyInUIStateTx clears a persisted global-proxy selection whenever the
-// selected ID has no user_proxies row, inside the same transaction that writes ui_state_v1.
-// Only the shared SQLite catalogue, read through this transaction, decides whether the ID still
-// resolves: a second Store handle on the same database (or a restore performed by another
-// window) can delete the proxy while this handle still believes the selection is valid.
-func (s *Store) sanitizeDeletedProxyInUIStateTx(tx *sql.Tx, raw string) (string, error) {
+// sanitizeProxyInUIStateTx uses the transaction's catalogue to decide whether
+// the selected proxy has a named row. A named row supplies its own address,
+// while a missing row requires clearing the selection and any cached fallback.
+func sanitizeProxyInUIStateTx(tx *sql.Tx, raw string) (string, error) {
 	selectedID, ok := effectiveSelectedProxyID(raw)
 	if !ok || selectedID == "" || selectedID == directProxyChoice {
 		return raw, nil
 	}
 	var one int
 	err := tx.QueryRow(`SELECT 1 FROM user_proxies WHERE id = ?`, selectedID).Scan(&one)
-	if err == nil {
-		return raw, nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
+	switch {
+	case err == nil:
+		cleaned, _, err := clearSelectedProxyAddr(raw, selectedID)
+		return cleaned, err
+	case errors.Is(err, sql.ErrNoRows):
+		cleaned, _, err := clearDeletedGlobalProxyJSON(raw)
+		return cleaned, err
+	default:
 		return "", err
 	}
-	cleaned, changed, err := ClearDeletedGlobalProxy(raw, selectedID)
-	if err != nil {
-		return "", err
-	}
-	if changed {
-		return cleaned, nil
-	}
-	return raw, nil
 }
 
 // SaveUIStateIfCurrent writes val to ui_state_v1 only if the persisted settings revision still
@@ -3566,7 +3566,7 @@ func (s *Store) sanitizeDeletedProxyInUIStateTx(tx *sql.Tx, raw string) (string,
 // returning (currentVersion, ErrSettingsConflict). A snapshot that passes the revision check but
 // still names a global proxy absent from user_proxies (another handle deleted it before this
 // call read the revision) is written with selectProxyID, useCustomProxy and customProxyAddr
-// cleared, because only the transaction-local catalogue read is authoritative.
+// cleared. For a named proxy that still exists, only the cached address is cleared.
 func (s *Store) SaveUIStateIfCurrent(expectedVersion uint64, val string) (uint64, error) {
 	if s == nil || s.db == nil {
 		return 0, errors.New("store is closed")
@@ -3589,7 +3589,7 @@ func (s *Store) SaveUIStateIfCurrent(expectedVersion uint64, val string) (uint64
 		s.recordSettingsVersion(current)
 		return current, ErrSettingsConflict
 	}
-	persisted, err := s.sanitizeDeletedProxyInUIStateTx(tx, val)
+	persisted, err := sanitizeProxyInUIStateTx(tx, val)
 	if err != nil {
 		return current, err
 	}
@@ -3616,9 +3616,7 @@ func (s *Store) SaveUIStateIfCurrent(expectedVersion uint64, val string) (uint64
 
 // SetSetting writes a key to kv_settings. Every write advances the persisted settings revision
 // in the same transaction. For ui_state_v1, it is also serialized with DeleteUserProxyWithRevs
-// and strips any global proxy selection whose proxy ID has no user_proxies row inside the same
-// transaction, so a debounced UI-state write from any handle cannot resurrect a proxy that was
-// deleted elsewhere.
+// and reconciles the selected proxy and its cached address with the current catalogue.
 func (s *Store) SetSetting(key, val string) error {
 	if isReservedSettingKey(key) {
 		return fmt.Errorf("cannot set reserved settings key %q", key)
@@ -3634,7 +3632,7 @@ func (s *Store) SetSetting(key, val string) error {
 	defer tx.Rollback()
 	persisted := val
 	if key == uiStateSettingKey {
-		persisted, err = s.sanitizeDeletedProxyInUIStateTx(tx, val)
+		persisted, err = sanitizeProxyInUIStateTx(tx, val)
 		if err != nil {
 			return err
 		}

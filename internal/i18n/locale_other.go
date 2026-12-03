@@ -6,29 +6,48 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
+type unixLocaleCacheEntry struct {
+	locale string
+}
+
 var (
-	unixLocaleOnce sync.Once
-	unixLocaleVal  string
+	unixLocaleCache atomic.Pointer[unixLocaleCacheEntry]
+	unixLocaleMu    sync.Mutex
 )
 
 // platformSystemLocale reads system locale config files on Linux/BSD when
 // process locale environment variables are absent.
 func platformSystemLocale() string {
-	unixLocaleOnce.Do(func() {
-		for _, path := range []string{"/etc/locale.conf", "/etc/default/locale"} {
-			data, err := os.ReadFile(path)
-			if err != nil {
-				continue
-			}
-			if locale := posixLocaleFromConfig(string(data)); locale != "" {
-				unixLocaleVal = locale
-				return
-			}
+	if cached := unixLocaleCache.Load(); cached != nil {
+		return cached.locale
+	}
+	unixLocaleMu.Lock()
+	defer unixLocaleMu.Unlock()
+	if cached := unixLocaleCache.Load(); cached != nil {
+		return cached.locale
+	}
+	var locale string
+	for _, path := range []string{"/etc/locale.conf", "/etc/default/locale"} {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			continue
 		}
-	})
-	return unixLocaleVal
+		if v := posixLocaleFromConfig(string(data)); v != "" {
+			locale = v
+			break
+		}
+	}
+	unixLocaleCache.Store(&unixLocaleCacheEntry{locale: locale})
+	return locale
+}
+
+func invalidatePlatformLocaleCache() {
+	unixLocaleMu.Lock()
+	unixLocaleCache.Store(nil)
+	unixLocaleMu.Unlock()
 }
 
 func posixLocaleFromConfig(data string) string {

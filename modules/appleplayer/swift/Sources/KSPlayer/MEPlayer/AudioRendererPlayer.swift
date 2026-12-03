@@ -12,6 +12,12 @@ public class AudioRendererPlayer: AudioOutput {
     public var playbackRate: Float {
         get { serializationQueue.sync { desiredRate } }
         set {
+            // A NaN or non-positive rate makes AVSampleBufferRenderSynchronizer
+            // drop to zero and never resume; ignore it but keep the last rate.
+            guard newValue.isFinite, newValue > 0 else {
+                KSLog("[audio] ignoring invalid playbackRate \(newValue)")
+                return
+            }
             serializationQueue.sync {
                 desiredRate = newValue
                 if isPlaying, !needsAnchor {

@@ -15,7 +15,7 @@ import (
 // through the owning handle can never collide with the locked range.
 const thumbCacheLockOffset = 0x7FFF0000
 
-func lockThumbCacheFileContext(ctx context.Context, path string) (func(), func(), error) {
+func lockThumbCacheFileContext(ctx context.Context, path string) (func(), func() (thumbCacheDirStamp, bool), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -57,14 +57,37 @@ func lockThumbCacheFileContext(ctx context.Context, path string) (func(), func()
 				_ = windows.CloseHandle(handle)
 				return nil, nil, ctxErr
 			}
-			// touch records a committed mutation for other processes: the lock
-			// file only grows while its holder changes the cache directory.
-			touch := func() {
-				if _, err := windows.SetFilePointer(handle, 0, nil, windows.FILE_END); err != nil {
-					return
+			// touch records a committed mutation for other processes: the holder
+			// overwrites the fixed-width monotonic generation token at offset 0,
+			// so the observable state always changes and the file never grows
+			// past thumbCacheLockTokenSize. The stamp is read through this
+			// handle, not by path: NTFS may not refresh the directory entry
+			// os.Stat consults until the write handle is flushed or closed, so a
+			// path-based stat here would record the pre-write state and make
+			// this manager's own commit look like an external change.
+			touch := func() (thumbCacheDirStamp, bool) {
+				cur, have := readThumbCacheLockToken(handle)
+				next := nextThumbCacheLockToken(cur, have)
+				if _, err := windows.SetFilePointer(handle, 0, nil, windows.FILE_BEGIN); err != nil {
+					return thumbCacheDirStamp{}, false
 				}
 				var written uint32
-				_ = windows.WriteFile(handle, []byte{0}, &written, nil)
+				if err := windows.WriteFile(handle, next[:], &written, nil); err != nil || written != uint32(len(next)) {
+					return thumbCacheDirStamp{}, false
+				}
+				// Legacy holders appended bytes; clamp any such file back to the
+				// fixed token width so this metadata file stays bounded.
+				if err := windows.SetEndOfFile(handle); err != nil {
+					return thumbCacheDirStamp{}, false
+				}
+				// Flush so the content (and the metadata other processes read)
+				// is durable before the stamp is taken from the live handle.
+				_ = windows.FlushFileBuffers(handle)
+				var info windows.ByHandleFileInformation
+				if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
+					return thumbCacheDirStamp{}, false
+				}
+				return thumbCacheWindowsStamp(&info, next), true
 			}
 			return func() {
 				_ = windows.UnlockFileEx(handle, 0, 1, 0, &lock)
@@ -90,6 +113,37 @@ func isReadOnlyCacheLockError(err error) bool {
 	return errors.Is(err, windows.ERROR_ACCESS_DENIED) ||
 		errors.Is(err, windows.ERROR_WRITE_PROTECT) ||
 		errors.Is(err, os.ErrPermission)
+}
+
+// readThumbCacheLockToken reads the fixed-width mutation token through the
+// open lock handle. An empty, short (legacy) or unreadable file reports
+// have=false so the next token starts a fresh random epoch.
+func readThumbCacheLockToken(handle windows.Handle) (thumbCacheLockToken, bool) {
+	var token thumbCacheLockToken
+	if _, err := windows.SetFilePointer(handle, 0, nil, windows.FILE_BEGIN); err != nil {
+		return token, false
+	}
+	var read uint32
+	if err := windows.ReadFile(handle, token[:], &read, nil); err != nil || read != uint32(len(token)) {
+		return token, false
+	}
+	return token, true
+}
+
+// thumbCacheWindowsStamp converts handle metadata and the token just written
+// into the same observable state thumbCacheChangeStamp reads by path, so a
+// stamp recorded from the handle compares equal to the file after the lock is
+// released.
+func thumbCacheWindowsStamp(info *windows.ByHandleFileInformation, token thumbCacheLockToken) thumbCacheDirStamp {
+	return thumbCacheDirStamp{
+		modTime: time.Unix(0, info.LastWriteTime.Nanoseconds()),
+		size:    thumbWindowsFileSize(info),
+		token:   token,
+	}
+}
+
+func thumbWindowsFileSize(info *windows.ByHandleFileInformation) int64 {
+	return int64(info.FileSizeHigh)<<32 | int64(info.FileSizeLow)
 }
 
 // thumbDirectoryIdentity returns a stable in-process key for the directory at

@@ -1,6 +1,17 @@
 package source
 
-import "testing"
+import (
+	"context"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"binggantv/internal/model"
+)
 
 func TestSecStalkerResolveStalkerLinkRejectsRestrictedHosts(t *testing.T) {
 	const endpoint = "http://portal.example:8080/portal.php"
@@ -97,5 +108,90 @@ func TestSecStalkerResolveStalkerLinkStillRejectsSystemDirs(t *testing.T) {
 				t.Fatalf("resolveStalkerLink(%q) = %q, want \"\"", link, got)
 			}
 		}
+	}
+}
+
+// TestStalkerProfileAuthFailureSurfacesAuthError is the CD-6 regression: a
+// portal that issues a handshake token but rejects the blocked MAC on
+// get_profile must fail the session with ErrKindAuth instead of pretending the
+// portal has no channels.
+func TestStalkerProfileAuthFailureSurfacesAuthError(t *testing.T) {
+	var catalogueRequests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		switch {
+		case query.Get("action") == "handshake":
+			_, _ = io.WriteString(w, `{"js":{"token":"handshake-token"}}`)
+		case query.Get("metrics") != "":
+			w.WriteHeader(http.StatusUnauthorized)
+		default:
+			catalogueRequests.Add(1)
+			http.Error(w, "catalogue must not be fetched", http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	client := &StalkerClient{PortalURL: srv.URL + "/portal.php", MAC: "00:1A:79:11:22:33", Client: srv.Client()}
+	_, err := client.FetchLive(context.Background())
+	var sourceErr *model.SourceError
+	if !errors.As(err, &sourceErr) || sourceErr.Kind != model.ErrKindAuth {
+		t.Fatalf("FetchLive error = %v, want ErrKindAuth", err)
+	}
+	if got := catalogueRequests.Load(); got != 0 {
+		t.Fatalf("catalogue requests after a rejected profile = %d, want 0", got)
+	}
+}
+
+// TestStalkerProfileAuthBodyRejectsSession is the P2-4 regression: a portal
+// that answers get_profile with HTTP 200 and an authorization failure body
+// must not produce a usable session from the handshake token.
+func TestStalkerProfileAuthBodyRejectsSession(t *testing.T) {
+	bodies := map[string]string{
+		"js error object": `{"js":{"error":"Authorization failed."}}`,
+		"bare token text": `"Invalid token"`,
+	}
+	for name, body := range bodies {
+		t.Run(name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Query().Get("action") == "handshake" {
+					_, _ = io.WriteString(w, `{"js":{"token":"handshake-token"}}`)
+					return
+				}
+				_, _ = io.WriteString(w, body)
+			}))
+			defer srv.Close()
+
+			client := &StalkerClient{PortalURL: srv.URL, MAC: "00:1A:79:11:22:33", Client: srv.Client()}
+			_, err := client.ensureSession(context.Background())
+			var sourceErr *model.SourceError
+			if !errors.As(err, &sourceErr) || sourceErr.Kind != model.ErrKindAuth {
+				t.Fatalf("ensureSession error = %v, want ErrKindAuth", err)
+			}
+			if client.token != "" || client.resolvedEndpoint != "" {
+				t.Fatalf("accepted a rejected profile session: token=%q endpoint=%q", client.token, client.resolvedEndpoint)
+			}
+		})
+	}
+}
+
+// TestStalkerControlContextLeavesPerRequestTimeouts is the P2-5 regression:
+// endpoint candidates must each get the per-request default timeout instead of
+// sharing one overall deadline, while a caller deadline still applies.
+func TestStalkerControlContextLeavesPerRequestTimeouts(t *testing.T) {
+	client := &StalkerClient{}
+	ctx, cancel := client.controlContext(context.Background())
+	defer cancel()
+	if deadline, ok := ctx.Deadline(); ok {
+		t.Fatalf("control context installed a shared deadline %v", deadline)
+	}
+
+	parent, parentCancel := context.WithTimeout(context.Background(), time.Minute)
+	defer parentCancel()
+	want, _ := parent.Deadline()
+	ctx, cancel = client.controlContext(parent)
+	defer cancel()
+	got, ok := ctx.Deadline()
+	if !ok || !got.Equal(want) {
+		t.Fatalf("caller deadline = %v (present=%t), want %v", got, ok, want)
 	}
 }

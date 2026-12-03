@@ -13,11 +13,23 @@ import (
 // stale lock behind, and two processes can never steal each other's live lock.
 // The file description stays open for as long as the lock is held.
 func lockASRFlatFile(f *os.File) error {
-	return syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+	for {
+		// Go's asynchronous preemption can interrupt flock(2) with EINTR;
+		// retrying keeps a model install or delete from failing spuriously.
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if !errors.Is(err, syscall.EINTR) {
+			return err
+		}
+	}
 }
 
 func unlockASRFlatFile(f *os.File) error {
-	return syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		if !errors.Is(err, syscall.EINTR) {
+			return err
+		}
+	}
 }
 
 // asrFlatLockBusy reports whether a failed lock attempt lost a race for the

@@ -1,6 +1,8 @@
 package player
 
 import (
+	"bytes"
+	"compress/gzip"
 	"fmt"
 	"io"
 	"net/http"
@@ -493,5 +495,375 @@ func TestRelayDoesNotHangDrainingRedirectBody(t *testing.T) {
 	body, err := io.ReadAll(resp.Body)
 	if err != nil || resp.StatusCode != http.StatusOK || !strings.Contains(string(body), "/proxy/") {
 		t.Fatalf("playlist after stalled redirect = HTTP %d, %q, %v", resp.StatusCode, body, err)
+	}
+}
+
+// TestRelayManifestContentEncodingHardening pins Wave-7 R2-C1: identity is not
+// a coding, so an identity-labelled manifest must still be sniffed and
+// rewritten, while a coding this relay cannot decode must fail closed instead
+// of streaming unrewritten manifest bytes to the player.
+func TestRelayManifestContentEncodingHardening(t *testing.T) {
+	const manifest = "#EXTM3U\n#EXTINF:4,\nsegment-1.ts\n"
+	for _, tc := range []struct {
+		name         string
+		path         string
+		contentType  string
+		encodings    []string
+		wantStatus   int
+		wantRewrites bool
+	}{
+		{"identity extensionless manifest", "/live", "application/octet-stream", []string{"identity"}, http.StatusOK, true},
+		{"identity m3u8 manifest", "/live.m3u8", "application/vnd.apple.mpegurl", []string{"identity"}, http.StatusOK, true},
+		{"deflate manifest", "/live.m3u8", "application/vnd.apple.mpegurl", []string{"deflate"}, http.StatusBadGateway, false},
+		{"br manifest", "/live.m3u8", "application/vnd.apple.mpegurl", []string{"br"}, http.StatusBadGateway, false},
+		// Header.Get only sees the first line; the empty one must not hide gzip.
+		{"multi-header coding", "/live.m3u8", "application/vnd.apple.mpegurl", []string{"", "gzip"}, http.StatusBadGateway, false},
+		// An extensionless URL with a generic label is still a manifest
+		// candidate: an undecodable coding must not stream it unrewritten.
+		{"deflate extensionless octet-stream", "/live", "application/octet-stream", []string{"deflate"}, http.StatusBadGateway, false},
+		{"br extensionless empty type", "/live", "", []string{"br"}, http.StatusBadGateway, false},
+		{"multi-header extensionless xml", "/live", "application/xml", []string{"", "gzip"}, http.StatusBadGateway, false},
+		{"duplicate gzip extensionless text", "/live", "text/plain", []string{"gzip", "gzip"}, http.StatusBadGateway, false},
+		// A .mpd URL mislabeled as media must be identified by its DASH hint,
+		// not by the origin's Content-Type.
+		{"deflate mpd mislabeled video", "/manifest.mpd", "video/mp4", []string{"deflate"}, http.StatusBadGateway, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				for _, encoding := range tc.encodings {
+					w.Header().Add("Content-Encoding", encoding)
+				}
+				_, _ = io.WriteString(w, manifest)
+			}))
+			defer origin.Close()
+			relay := NewRelayServer(false)
+			defer relay.Close()
+			sess, err := relay.StartHTTPProxySession(t.Context(), StreamOptions{
+				URL: origin.URL + tc.path, DisableSystemProxy: true, HTTPClient: origin.Client(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, body := nativeProxyGet(t, origin.Client(), sess.LocalURL)
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("HTTP %d, want %d: %q", resp.StatusCode, tc.wantStatus, body)
+			}
+			if tc.wantRewrites {
+				if !strings.Contains(string(body), "/proxy/") || strings.Contains(string(body), "segment-1.ts") {
+					t.Fatalf("identity manifest was not rewritten: %q", body)
+				}
+				if got := resp.Header.Get("Content-Type"); got != "application/vnd.apple.mpegurl" {
+					t.Fatalf("rewritten Content-Type = %q", got)
+				}
+			}
+		})
+	}
+}
+
+// TestRelayForwardsOrdinaryMediaAndRanges pins the other half of R2-C1: plain
+// media, including a binary 206 slice, still streams through untouched.
+func TestRelayForwardsOrdinaryMediaAndRanges(t *testing.T) {
+	payload := make([]byte, 64<<10)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		http.ServeContent(w, r, "movie.mp4", time.Time{}, bytes.NewReader(payload))
+	}))
+	defer origin.Close()
+	relay := NewRelayServer(false)
+	defer relay.Close()
+	sess, err := relay.StartHTTPProxySession(t.Context(), StreamOptions{
+		URL: origin.URL + "/movie.mp4", DisableSystemProxy: true, HTTPClient: origin.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, body := nativeProxyGet(t, origin.Client(), sess.LocalURL)
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(body, payload) {
+		t.Fatalf("full media = HTTP %d, %d bytes", resp.StatusCode, len(body))
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, sess.LocalURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Range", "bytes=10-19")
+	rangeResp, err := origin.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rangeResp.Body.Close()
+	rangeBody, err := io.ReadAll(rangeResp.Body)
+	if err != nil || rangeResp.StatusCode != http.StatusPartialContent ||
+		!bytes.Equal(rangeBody, payload[10:20]) || rangeResp.Header.Get("Content-Range") == "" {
+		t.Fatalf("range media = HTTP %d, %q, %v", rangeResp.StatusCode, rangeBody, err)
+	}
+}
+
+// TestRelayRejectsEncodedManifestOnGenericURLs checks that the relay rejects
+// opaque bodies regardless of the URL suffix or claimed media type.
+func TestRelayRejectsEncodedManifestOnGenericURLs(t *testing.T) {
+	const manifest = "#EXTM3U\n#EXTINF:4,\nsegment-1.ts\n"
+	for _, tc := range []struct {
+		name        string
+		path        string
+		contentType string
+		status      int
+		encodings   []string
+		rangeHeader string
+	}{
+		{"extensionless deflate 200", "/live", "application/octet-stream", http.StatusOK, []string{"deflate"}, ""},
+		{"extensionless br 206", "/live", "application/octet-stream", http.StatusPartialContent, []string{"br"}, "bytes=0-15"},
+		{"empty content type multi-header 200", "/live", "", http.StatusOK, []string{"", "gzip"}, ""},
+		{"xml text duplicate gzip 200", "/live", "application/xml", http.StatusOK, []string{"gzip", "gzip"}, ""},
+		{"plain text deflate 206", "/live", "text/plain", http.StatusPartialContent, []string{"deflate"}, "bytes=0-15"},
+		{"mpd mislabeled video deflate", "/manifest.mpd", "video/mp4", http.StatusOK, []string{"deflate"}, ""},
+		{"php deflate 200", "/live.php", "application/octet-stream", http.StatusOK, []string{"deflate"}, ""},
+		{"xml br 206", "/manifest.xml", "application/xml", http.StatusPartialContent, []string{"br"}, "bytes=0-15"},
+		{"numeric suffix duplicate gzip 200", "/stream.1", "application/octet-stream", http.StatusOK, []string{"gzip, gzip"}, ""},
+		{"extensionless binary octet-stream 200", "/live", "binary/octet-stream", http.StatusOK, []string{"br"}, ""},
+		{"extensionless binary octet-stream 206", "/live", "binary/octet-stream", http.StatusPartialContent, []string{"deflate"}, "bytes=0-15"},
+		{"extensionless video 200", "/live", "video/mp4", http.StatusOK, []string{"deflate"}, ""},
+		{"extensionless video 206", "/live", "video/mp4", http.StatusPartialContent, []string{"gzip, gzip"}, "bytes=0-15"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				for _, encoding := range tc.encodings {
+					w.Header().Add("Content-Encoding", encoding)
+				}
+				if tc.status == http.StatusPartialContent {
+					w.Header().Set("Content-Range", "bytes 0-15/16")
+					w.WriteHeader(http.StatusPartialContent)
+				}
+				_, _ = io.WriteString(w, manifest)
+			}))
+			defer origin.Close()
+			relay := NewRelayServer(false)
+			defer relay.Close()
+			sess, err := relay.StartHTTPProxySession(t.Context(), StreamOptions{
+				URL: origin.URL + tc.path, DisableSystemProxy: true, HTTPClient: origin.Client(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, sess.LocalURL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.rangeHeader != "" {
+				req.Header.Set("Range", tc.rangeHeader)
+			}
+			resp, err := origin.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			body, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode != http.StatusBadGateway {
+				t.Fatalf("%s = HTTP %d %q; want 502", tc.name, resp.StatusCode, body)
+			}
+		})
+	}
+}
+
+func TestRelayRetriesGzipPartialWithOversizedManifestPrelude(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		manifest string
+	}{
+		{"DASH comment", "<!--" + strings.Repeat("x", maxPartialGzipDASHPrefix) + "--><MPD><Period/></MPD>"},
+		{"HLS whitespace", strings.Repeat("\u00a0", maxPartialGzipHLSPlaintext/2) + "#EXTM3U\n#EXTINF:4,\nsegment.ts\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire := testmedia.GzipPayload(t, []byte(tc.manifest), 0, "")
+			contentRange := fmt.Sprintf("bytes 0-%d/%d", len(wire)-1, len(wire))
+			var fullHits atomic.Int32
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/octet-stream")
+				w.Header().Set("Content-Encoding", "gzip")
+				if r.Header.Get("Range") != "" {
+					w.Header().Set("Content-Range", contentRange)
+					w.WriteHeader(http.StatusPartialContent)
+				} else {
+					fullHits.Add(1)
+				}
+				_, _ = w.Write(wire)
+			}))
+			defer origin.Close()
+			relay := NewRelayServer(false)
+			defer relay.Close()
+			sess, err := relay.StartHTTPProxySession(t.Context(), StreamOptions{
+				URL: origin.URL + "/live", DisableSystemProxy: true, HTTPClient: origin.Client(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, sess.LocalURL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", len(wire)-1))
+			resp, err := origin.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusBadGateway || fullHits.Load() != 1 {
+				t.Fatalf("oversized prelude = HTTP %d, %d full requests; want 502 after one unranged retry", resp.StatusCode, fullHits.Load())
+			}
+		})
+	}
+}
+
+// TestRelayInspectsCompressedPartialDASHManifest pins the DASH half of
+// Wave-7 R2-C1: an extensionless 206 whose gzip member decompresses to an MPD
+// is recognized, retried without a Range, decoded, and rewritten instead of
+// streaming raw manifest XML to the player.
+func TestRelayInspectsCompressedPartialDASHManifest(t *testing.T) {
+	var origin *httptest.Server
+	var compressed bytes.Buffer
+	var rangeHits, fullHits atomic.Int32
+	origin = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "" {
+			rangeHits.Add(1)
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", compressed.Len()-1, compressed.Len()))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(compressed.Bytes())
+			return
+		}
+		fullHits.Add(1)
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = w.Write(compressed.Bytes())
+	}))
+	defer origin.Close()
+	manifest := fmt.Sprintf(`<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic"><Period><AdaptationSet><Representation><SegmentTemplate media="%s/media/seg$Number$.m4s" initialization="%s/media/init.mp4"/></Representation></AdaptationSet></Period></MPD>`, origin.URL, origin.URL)
+	writer := gzip.NewWriter(&compressed)
+	if _, err := io.WriteString(writer, manifest); err != nil {
+		t.Fatal(err)
+	}
+	if err := writer.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	relay := NewRelayServer(false)
+	defer relay.Close()
+	sess, err := relay.StartHTTPProxySession(t.Context(), StreamOptions{
+		URL: origin.URL + "/dash-entry", DisableSystemProxy: true, HTTPClient: origin.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, sess.LocalURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", compressed.Len()-1))
+	resp, err := origin.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != dashMediaType {
+		t.Fatalf("compressed partial DASH = HTTP %d %q, type %q", resp.StatusCode, body, resp.Header.Get("Content-Type"))
+	}
+	if !strings.Contains(string(body), "/proxy/") || !strings.Contains(string(body), "seg$Number$.m4s") {
+		t.Fatalf("DASH manifest was not rewritten: %q", body)
+	}
+	if rangeHits.Load() != 1 || fullHits.Load() < 1 {
+		t.Fatalf("origin hits = range %d full %d; want one ranged probe and a full refetch", rangeHits.Load(), fullHits.Load())
+	}
+}
+
+// TestRelayForwardsExtensionlessBinaryPartial pins the passthrough half of
+// R2-C1: an identity-coded extensionless 206 slice of binary media carries no
+// coding for the relay to decode, so it streams through untouched.
+func TestRelayForwardsExtensionlessBinaryPartial(t *testing.T) {
+	payload := make([]byte, 64<<10)
+	for i := range payload {
+		payload[i] = byte(i * 7)
+	}
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		http.ServeContent(w, r, "stream", time.Time{}, bytes.NewReader(payload))
+	}))
+	defer origin.Close()
+	relay := NewRelayServer(false)
+	defer relay.Close()
+	sess, err := relay.StartHTTPProxySession(t.Context(), StreamOptions{
+		URL: origin.URL + "/stream", DisableSystemProxy: true, HTTPClient: origin.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, sess.LocalURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Range", "bytes=100-199")
+	resp, err := origin.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusPartialContent || !bytes.Equal(body, payload[100:200]) {
+		t.Fatalf("binary 206 = HTTP %d, %d bytes", resp.StatusCode, len(body))
+	}
+}
+
+func TestRelayForwardsDecisiveGzipBinaryPartial(t *testing.T) {
+	wire := testmedia.GzipPayload(t, []byte("\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom"), 0, "")
+	contentRange := fmt.Sprintf("bytes 0-%d/%d", len(wire)-1, len(wire))
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") == "" {
+			t.Error("binary gzip response triggered an unranged retry")
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Range", contentRange)
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(wire)
+	}))
+	defer origin.Close()
+	relay := NewRelayServer(false)
+	defer relay.Close()
+	sess, err := relay.StartHTTPProxySession(t.Context(), StreamOptions{
+		URL: origin.URL + "/live", DisableSystemProxy: true, HTTPClient: origin.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, sess.LocalURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", len(wire)-1))
+	resp, err := origin.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusPartialContent || resp.Header.Get("Content-Encoding") != "gzip" ||
+		resp.Header.Get("Content-Range") != contentRange || !bytes.Equal(body, wire) {
+		t.Fatalf("gzip binary response = HTTP %d, headers %v, body %x", resp.StatusCode, resp.Header, body)
 	}
 }

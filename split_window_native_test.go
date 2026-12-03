@@ -6,10 +6,12 @@ import (
 	"math"
 	"reflect"
 	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"binggantv/internal/i18n"
@@ -321,7 +323,7 @@ func TestSplitNativeTileOpensInProcessSurface(t *testing.T) {
 	if slot.nativeUnsub == nil {
 		t.Fatal("native surface subscription was not kept")
 	}
-	if slot.vp != nil || (slot.relaySess != nil) != (runtime.GOOS == "windows") {
+	if slot.vp != nil || (slot.relaySess != nil) != (runtime.GOOS == "windows" || runtime.GOOS == "linux") {
 		t.Fatal("a native tile must not open the relay + ui/video pipeline")
 	}
 	if slot.loading || slot.errMsg != "" {
@@ -334,7 +336,7 @@ func TestSplitNativeTileOpensInProcessSurface(t *testing.T) {
 	if req.Engine != player.EngineKSPlayer {
 		t.Fatalf("Open engine = %q, want %q", req.Engine, player.EngineKSPlayer)
 	}
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
 		if req.URL != slot.relaySess.LocalURL || req.UserAgent != "" || req.Referer != "" || len(req.Headers) != 0 {
 			t.Fatalf("expected a credential-free native relay open, got %+v", req)
 		}
@@ -981,7 +983,7 @@ func TestSplitNativeWarmSurfaceReuseOnChannelChange(t *testing.T) {
 		t.Fatalf("warm detach = closed:%t stopped:%t, want stopped but not closed", closed, stopped)
 	}
 	wantURL := second.URL()
-	if runtime.GOOS == "windows" {
+	if runtime.GOOS == "windows" || runtime.GOOS == "linux" {
 		if slot.relaySess == nil {
 			t.Fatal("missing native proxy on channel change")
 		}
@@ -1171,5 +1173,253 @@ func TestSplitNativeIdleTilePlayMutesMainPlayer(t *testing.T) {
 	}
 	if splitNativeFakeMuted(fake) {
 		t.Fatal("the played tile must be audible")
+	}
+}
+
+func TestSplitSlotDLNAReplayGuardAndHeaderScoping(t *testing.T) {
+	// 1. Split Screen enforces DLNA replay guard centrally and owns the guard per slot.
+	a := newApp()
+	a.disableVideoOpen = true
+	t.Cleanup(a.closeSplitRuntime)
+
+	s := a.splitState()
+	blockedCh := model.Channel{
+		model.KeyName:          "Blocked Cast",
+		model.KeyURL:           "http://169.254.169.254/secret.m3u8",
+		keyDLNAReceivedHistory: "1",
+	}
+	a.setSplitSlotChannel(&s.slots[0], "", blockedCh, 0)
+	if fail := a.prepareSplitSlotPlayback(s, 0); fail == "" {
+		t.Fatal("split slot accepted blocked HTTP DLNA replay URL")
+	}
+
+	blockedRTSP := model.Channel{
+		model.KeyName:          "Blocked RTSP Cast",
+		model.KeyURL:           "rtsp://evil.example/live",
+		keyDLNAReceivedHistory: "1",
+	}
+	a.setSplitSlotChannel(&s.slots[0], "", blockedRTSP, 0)
+	if fail := a.prepareSplitSlotPlayback(s, 0); fail == "" {
+		t.Fatal("split slot accepted hostname-based RTSP DLNA replay URL")
+	}
+
+	allowedCh := model.Channel{
+		model.KeyName:          "Allowed Cast",
+		model.KeyURL:           "http://93.184.216.34/live.m3u8",
+		keyDLNAReceivedHistory: "1",
+	}
+	a.setSplitSlotChannel(&s.slots[0], "", allowedCh, 0)
+	prevHook := splitSlotPlaybackFn
+	splitSlotPlaybackFn = func(*app, int, model.Channel) {}
+	t.Cleanup(func() { splitSlotPlaybackFn = prevHook })
+	if fail := a.prepareSplitSlotPlayback(s, 0); fail != "" {
+		t.Fatalf("split slot rejected allowed DLNA replay URL: %q", fail)
+	}
+	guard := s.slots[0].dlnaReplayGuard
+	if guard == nil || !guard.live() {
+		t.Fatal("split slot did not retain a live dlnaReplayGuard")
+	}
+	detachSplitSlotPlayback(&s.slots[0])
+	if guard.live() || s.slots[0].dlnaReplayGuard != nil {
+		t.Fatal("detachSplitSlotPlayback did not stop and clear slot dlnaReplayGuard")
+	}
+
+	// 2. splitSlotStreamOptionsForRoute calls scopePlaybackHeadersForTarget against resolved playURL.
+	xtCfg := &model.Config{
+		ID:        "xt-split",
+		Type:      model.ConfigTypeXtream,
+		RemoteURL: "https://portal.example.com:8080/player_api.php",
+		Headers: map[string]string{
+			"Authorization": "Bearer portal-tok",
+			"Cookie":        "sid=portal",
+			"Referer":       "https://portal.example.com:8080/",
+		},
+	}
+	a.setConfigs([]*model.Config{xtCfg})
+	crossCh := model.Channel{
+		model.KeyName:         "Cross Xtream",
+		model.KeyURL:          "https://cdn.thirdparty.example/live/1.m3u8",
+		model.KeyXtreamServer: xtCfg.RemoteURL,
+	}
+	opts, err := a.splitSlotStreamOptions(xtCfg, crossCh, crossCh.URL())
+	if err != nil {
+		t.Fatalf("splitSlotStreamOptions(cross): %v", err)
+	}
+	if opts.Referer != "" || opts.Headers["Authorization"] != "" || opts.Headers["Cookie"] != "" {
+		t.Fatalf("split slot leaked portal headers to cross-origin playURL: ref=%q hdrs=%v", opts.Referer, opts.Headers)
+	}
+
+	sameCh := model.Channel{
+		model.KeyName:         "Same Xtream",
+		model.KeyURL:          "https://portal.example.com:8080/live/u/p/1.m3u8",
+		model.KeyXtreamServer: xtCfg.RemoteURL,
+	}
+	sameOpts, err := a.splitSlotStreamOptions(xtCfg, sameCh, sameCh.URL())
+	if err != nil {
+		t.Fatalf("splitSlotStreamOptions(same): %v", err)
+	}
+	if sameOpts.Headers["Authorization"] != "Bearer portal-tok" {
+		t.Fatalf("split slot dropped same-origin portal Authorization: %v", sameOpts.Headers)
+	}
+}
+
+func TestSplitSlotRetainsAndReleasesBrowserHandoffCookies(t *testing.T) {
+	a := newApp()
+	a.disableVideoOpen = true
+	t.Cleanup(func() {
+		a.closeSplitRuntime()
+		a.closePlayerSession()
+	})
+	prevHook := splitSlotPlaybackFn
+	splitSlotPlaybackFn = func(*app, int, model.Channel) {}
+	t.Cleanup(func() { splitSlotPlaybackFn = prevHook })
+
+	ch := model.Channel{
+		model.KeyName:       "Browser Stream",
+		model.KeyURL:        "https://cdn.example.com/live.m3u8",
+		model.KeyGroupTitle: "嗅探浏览器",
+		model.KeyHTTPProxy:  "http://127.0.0.1:8888",
+	}
+	ch.RecomputeKey()
+	jar := newBrowserPlaybackCookieJar([]mygo.Cookie{{Name: "session", Value: "tok", Domain: "cdn.example.com", Path: "/"}})
+	a.setBrowserHandoffCookies(ch, jar)
+	a.player.channel = ch.Clone()
+
+	// 1. Auto-seed retains matching cookie jar.
+	a.seedSplitSlotFromCurrentPlayer()
+	s := a.splitState()
+	if s.slots[0].browserCookies != jar {
+		t.Fatal("seedSplitSlotFromCurrentPlayer did not retain matching browser cookie jar")
+	}
+
+	// 2. Stream options wrap HTTPClient with cookie transport, clear ProxyURL so relay keeps it,
+	//    and native proxy planning forces proxy relay without Darwin PAC lookup.
+	opts, err := a.splitSlotStreamOptionsForRoute(nil, ch, ch.URL(), &s.slots[0])
+	if err != nil {
+		t.Fatalf("splitSlotStreamOptionsForRoute: %v", err)
+	}
+	if !splitOptsHasBrowserHandoffCookies(opts) {
+		t.Fatal("splitSlotStreamOptionsForRoute did not wrap HTTPClient with browserHandoffCookieTransport")
+	}
+	if strings.TrimSpace(opts.ProxyURL) != "" {
+		t.Fatalf("splitSlotStreamOptionsForRoute kept ProxyURL=%q on cookie-wrapped client", opts.ProxyURL)
+	}
+	needsProxy, lookupNeeded := a.splitSlotNativeProxyPlan("darwin", backendKindAppleplayer, player.EngineKSPlayer, ch.URL(), opts)
+	if !needsProxy || lookupNeeded {
+		t.Fatalf("splitSlotNativeProxyPlan = (needsProxy=%v, lookupNeeded=%v), want (true, false)", needsProxy, lookupNeeded)
+	}
+	if !a.splitSlotNeedsNativeProxyWithPolicy("linux", backendKindLibmpv, player.EngineMPV, ch.URL(), opts, false) {
+		t.Fatal("splitSlotNeedsNativeProxyWithPolicy returned false for cookie-wrapped client")
+	}
+	if a.splitSlotNativeEligibleForOS("darwin", &s.slots[0], ch, opts, false) {
+		t.Fatal("splitSlotNativeEligibleForOS allowed direct native open without proxy for cookie-wrapped client")
+	}
+
+	// 3. Explicit handoff (openChannelInSplitAtRoute) retains jar on target slot.
+	a.closeSplitRuntime()
+	a.openChannelInSplitAtRoute(ch, "", 0)
+	s2 := a.splitState()
+	if s2.slots[0].browserCookies != jar {
+		t.Fatal("openChannelInSplitAtRoute did not retain matching browser cookie jar")
+	}
+
+	// 4. Replacing slot releases cookie jar cleanly.
+	other := model.Channel{model.KeyName: "Other", model.KeyURL: "https://other.example.com/2.m3u8"}
+	a.assignSplitSlotChannel(0, "", other)
+	if s2.slots[0].browserCookies != nil || s2.slots[0].browserCookieKey != "" {
+		t.Fatal("assignSplitSlotChannel did not release previous slot's browser cookie jar")
+	}
+
+	// 5. Closing split runtime releases cookie jar cleanly.
+	a.openChannelInSplitAtRoute(ch, "", 0)
+	s3 := a.splitState()
+	a.closeSplitRuntime()
+	if s3.slots[0].browserCookies != nil || s3.slots[0].browserCookieKey != "" {
+		t.Fatal("closeSplitRuntime did not release slot browser cookie jar")
+	}
+}
+
+func TestSplitSlotLinuxNativeProxyPolicyAndEligibility(t *testing.T) {
+	a := newApp()
+	a.disableVideoOpen = false
+	a.enableAutoProbes = true
+	a.dispatchFn = func(fn func()) { fn() }
+	t.Cleanup(func() { a.closeSplitRuntime() })
+
+	s := a.splitState()
+	ch := model.Channel{model.KeyName: "LinuxLive", model.KeyURL: "http://stream.example.com/live.m3u8"}
+	opts := player.StreamOptions{URL: ch.URL()}
+
+	// Non-owned HTTP(S) on Linux libmpv requires native proxy relay with no Darwin PAC lookup.
+	needsProxy, lookupNeeded := a.splitSlotNativeProxyPlan("linux", backendKindLibmpv, player.EngineMPV, ch.URL(), opts)
+	if !needsProxy || lookupNeeded {
+		t.Fatalf("linux HTTP splitSlotNativeProxyPlan = (needsProxy=%v, lookupNeeded=%v), want (true, false)", needsProxy, lookupNeeded)
+	}
+	if !a.splitSlotNeedsNativeProxyWithPolicy("linux", backendKindLibmpv, player.EngineMPV, "http://127.0.0.1:9999/hls/unowned.m3u8", opts, false) {
+		t.Fatal("linux unowned loopback /hls/ URL must still require native proxy relay")
+	}
+	// Owned local relay URL on Linux skips double relay and remains native-eligible even with ProxyURL set.
+	ownedURL := "http://127.0.0.1:18080/proxy/owned-token/index.m3u8"
+	a.player.relaySess = &player.Session{LocalURL: ownedURL}
+	ownedOpts := player.StreamOptions{URL: ownedURL, ProxyURL: "http://127.0.0.1:8080"}
+	if a.splitSlotNeedsNativeProxyWithPolicy("linux", backendKindLibmpv, player.EngineMPV, ownedURL, ownedOpts, false) {
+		t.Fatal("owned local relay URL on Linux should not require a second native proxy")
+	}
+	if !a.splitSlotNativeEligibleForOS("linux", &s.slots[0], ch, ownedOpts, false) {
+		t.Fatal("splitSlotNativeEligibleForOS should accept owned local relay URL on Linux")
+	}
+}
+
+func TestSplitRelayHealthPollParksPausedAndHeldTiles(t *testing.T) {
+	a := newApp()
+	t.Cleanup(func() { a.closeSplitRuntime() })
+	s := a.splitState()
+	ch := model.Channel{model.KeyName: "Live1", model.KeyURL: "http://example.com/live.m3u8"}
+
+	origRunning := splitRelayProcessRunning
+	t.Cleanup(func() { splitRelayProcessRunning = origRunning })
+
+	running := false
+	splitRelayProcessRunning = func(*player.Session) bool { return running }
+
+	// 1. Paused live relay tile with settled process stops ticking.
+	vpPaused, err := ui.NewVideoPlayer(&round58SplitDecoder{})
+	if err != nil {
+		t.Fatalf("NewVideoPlayer: %v", err)
+	}
+	vpPaused.Pause()
+	s.slots[0] = splitSlot{
+		startID:   1,
+		channel:   &ch,
+		vp:        vpPaused,
+		relaySess: &player.Session{RelayMode: "ffmpeg-hls"},
+	}
+	now := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	if a.reapSplitSlotRuntimeFailures(s, now, false) {
+		t.Fatal("paused relay tile with exited relay process should stop health polling")
+	}
+
+	// 2. Reduce Motion-held muted tile with settled process also stops ticking.
+	vpMuted, err := ui.NewVideoPlayer(&round58SplitDecoder{})
+	if err != nil {
+		t.Fatalf("NewVideoPlayer: %v", err)
+	}
+	vpMuted.Play()
+	vpMuted.SetMuted(true)
+	s.slots[0].vp = vpMuted
+	t.Cleanup(func() { vpPaused.Close() })
+	if a.reapSplitSlotRuntimeFailures(s, now.Add(time.Second), true) {
+		t.Fatal("Reduce Motion-held relay tile with settled process should stop health polling")
+	}
+
+	// 3. Racing relay exit: process still running before first check keeps polling for one more tick,
+	//    then observes the published exit on the next tick without needing a decoder redraw.
+	running = true
+	if !a.reapSplitSlotRuntimeFailures(s, now.Add(2*time.Second), true) {
+		t.Fatal("held tile with running relay process must keep polling until exit is settled")
+	}
+	running = false
+	if a.reapSplitSlotRuntimeFailures(s, now.Add(3*time.Second), true) {
+		t.Fatal("once relay process has exited cleanly, held tile must stop polling")
 	}
 }

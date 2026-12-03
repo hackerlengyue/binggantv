@@ -23,7 +23,9 @@ func TestWindowsNativeProxyRouting(t *testing.T) {
 	} {
 		for _, os := range []string{"windows", "linux", "darwin"} {
 			want := tc.other
-			if os == "windows" {
+			// Both libmpv backends (Windows and Linux) rely on the loopback
+			// relay for the app's proxy policy; macOS keeps direct playback.
+			if os == "windows" || os == "linux" {
 				want = tc.windows
 			}
 			if got := needsNativeProxyRelayForOS(os, tc.url, "", false, nil); got != want {

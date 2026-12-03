@@ -46,11 +46,9 @@ func DetectNetworkStatus() NetworkStatus {
 	if err != nil {
 		return StatusUnknown
 	}
-	var hasV4, hasV6 bool
+	snapshots := make([]networkInterfaceSnapshot, 0, len(ifaces))
 	for _, iface := range ifaces {
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
-			continue
-		}
+		snapshot := networkInterfaceSnapshot{Name: iface.Name, Flags: iface.Flags}
 		addrs, err := iface.Addrs()
 		if err != nil {
 			continue
@@ -70,13 +68,65 @@ func DetectNetworkStatus() NetworkStatus {
 			if !ok {
 				continue
 			}
+			snapshot.Addrs = append(snapshot.Addrs, addr.Unmap())
+		}
+		snapshots = append(snapshots, snapshot)
+	}
+	return networkStatusFromSnapshots(snapshots)
+}
+
+// networkInterfaceSnapshot is one host interface reduced to plain values so the
+// status classifier can be table-tested without depending on host adapters.
+type networkInterfaceSnapshot struct {
+	Name  string
+	Flags net.Flags
+	Addrs []netip.Addr
+}
+
+// hostOnlyInterfacePrefixes lists adapters that exist only inside the host:
+// container bridges, VM switches, and Apple peer-to-peer/low-latency links.
+// They stay up and carry addresses even when the machine has no real network
+// path, so counting them would report connectivity that LAN peers cannot
+// actually reach. VPN tunnels are deliberately absent: a VPN can be the host's
+// only working route.
+var hostOnlyInterfacePrefixes = []string{
+	"docker", "br-", "vmnet", "vboxnet", "virbr", "veth", "awdl", "llw", "vethernet",
+}
+
+// isHostOnlyNetworkInterface reports whether an adapter is a host-only
+// container/VM/peer-to-peer bridge rather than a real network path.
+func isHostOnlyNetworkInterface(name string) bool {
+	return hasAnyPrefix(name, hostOnlyInterfacePrefixes)
+}
+
+// networkStatusFromSnapshots classifies interface snapshots. Down, loopback,
+// and host-only bridges are ignored; so are non-unicast addresses (multicast,
+// link-local, unspecified, loopback). IPv6 ULA addresses (fc00::/7) do not set
+// the IPv6 indicator because they are not publicly routable — a host with only
+// a ULA address is not an "IPv6 only" network for playback purposes.
+func networkStatusFromSnapshots(ifaces []networkInterfaceSnapshot) NetworkStatus {
+	var hasV4, hasV6 bool
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if isHostOnlyNetworkInterface(iface.Name) {
+			continue
+		}
+		for _, addr := range iface.Addrs {
 			addr = addr.Unmap()
-			if addr.IsLoopback() || addr.IsUnspecified() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() {
+			if !addr.IsValid() || addr.IsLoopback() || addr.IsUnspecified() ||
+				addr.IsLinkLocalUnicast() || addr.IsMulticast() {
 				continue
 			}
-			if addr.Is4() {
+			switch {
+			case addr.Is4():
 				hasV4 = true
-			} else if addr.Is6() {
+			case addr.Is6():
+				if addr.IsPrivate() {
+					// fc00::/7 unique-local: not a public IPv6 path.
+					continue
+				}
 				hasV6 = true
 			}
 		}

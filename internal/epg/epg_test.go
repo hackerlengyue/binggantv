@@ -779,6 +779,186 @@ func TestXtreamWallClockEndsInRepeatedHour(t *testing.T) {
 	}
 }
 
+func TestXtreamFallBackRepeatedHourProgrammes(t *testing.T) {
+	zone, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// New York repeats 01:00-02:00 on 2026-11-01: EDT (-04:00) first, then
+	// EST (-05:00). A one-hour programme listed as 01:30-01:30 spans the whole
+	// repeated hour, and the following 01:30 row starts the EST occurrence.
+	body := []byte(`{"epg_listings":[
+		{"title":"Folded","start":"2026-11-01 01:30:00","end":"2026-11-01 01:30:00"},
+		{"title":"Repeat","start":"2026-11-01 01:30:00","end":"2026-11-01 02:00:00"},
+		{"title":"After","start":"2026-11-01 02:00:00","end":"2026-11-01 03:00:00"}]}`)
+	rows, err := parseXtreamEPG(body, zone)
+	if err != nil || len(rows) != 3 {
+		t.Fatalf("fall-back listing = %v, %v", rows, err)
+	}
+	want := []struct {
+		title      string
+		start, end time.Time
+	}{
+		{"Folded", time.Date(2026, 11, 1, 5, 30, 0, 0, time.UTC), time.Date(2026, 11, 1, 6, 30, 0, 0, time.UTC)},
+		{"Repeat", time.Date(2026, 11, 1, 6, 30, 0, 0, time.UTC), time.Date(2026, 11, 1, 7, 0, 0, 0, time.UTC)},
+		{"After", time.Date(2026, 11, 1, 7, 0, 0, 0, time.UTC), time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)},
+	}
+	for i := range want {
+		if rows[i].Title != want[i].title || !rows[i].Start.Equal(want[i].start) || !rows[i].Stop.Equal(want[i].end) {
+			t.Errorf("programme %d (%q) = %s to %s, want %s to %s", i, rows[i].Title, rows[i].Start, rows[i].Stop, want[i].start, want[i].end)
+		}
+	}
+}
+
+func TestXtreamMixedTimestampStopAcrossDST(t *testing.T) {
+	zone, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A start with start_timestamp resolves to a fixed offset, but a naive
+	// stop after a DST transition must still be resolved in the DST-aware zone.
+	tests := []struct {
+		name       string
+		start      time.Time
+		startClock string
+		stopClock  string
+		wantStop   time.Time
+	}{
+		{
+			// Fall-back 2026-11-01 02:00 EDT -> 01:00 EST: start is 01:00 EDT,
+			// the naive stop 02:30 is already EST and exactly 2.5h later.
+			"fall back", time.Date(2026, 11, 1, 5, 0, 0, 0, time.UTC),
+			"2026-11-01 01:00:00", "2026-11-01 02:30:00",
+			time.Date(2026, 11, 1, 7, 30, 0, 0, time.UTC),
+		},
+		{
+			// Spring-forward 2026-03-08 02:00 EST -> 03:00 EDT: start is
+			// 01:30 EST, the naive stop 03:00 is already EDT, 30min later.
+			"spring forward", time.Date(2026, 3, 8, 6, 30, 0, 0, time.UTC),
+			"2026-03-08 01:30:00", "2026-03-08 03:00:00",
+			time.Date(2026, 3, 8, 7, 0, 0, 0, time.UTC),
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			body := []byte(fmt.Sprintf(
+				`{"epg_listings":[{"title":"Mixed","start_timestamp":"%d","start":%q,"end":%q}]}`,
+				test.start.Unix(), test.startClock, test.stopClock))
+			rows, err := parseXtreamEPG(body, zone)
+			if err != nil || len(rows) != 1 {
+				t.Fatalf("mixed listing = %v, %v", rows, err)
+			}
+			if !rows[0].Start.Equal(test.start) || !rows[0].Stop.Equal(test.wantStop) {
+				t.Fatalf("interval = %s to %s, want %s to %s", rows[0].Start, rows[0].Stop, test.start, test.wantStop)
+			}
+		})
+	}
+}
+
+// TestXtreamFallBackRowsAreOrderIndependent pins Wave-6 Lane W6-4D P2-1: the
+// previous stop that disambiguates a repeated fall-back wall clock is tracked
+// per channel and applied in provisional chronological order, so a descending
+// or channel-interleaved panel response resolves exactly like an ascending one.
+func TestXtreamFallBackRowsAreOrderIndependent(t *testing.T) {
+	zone, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	listings := []struct {
+		channel, title, start, stop string
+	}{
+		{"a", "A1", "2026-11-01 00:30:00", "2026-11-01 01:30:00"},
+		{"a", "A2", "2026-11-01 01:30:00", "2026-11-01 01:30:00"},
+		{"a", "A3", "2026-11-01 01:30:00", "2026-11-01 02:00:00"},
+		{"a", "A4", "2026-11-01 02:00:00", "2026-11-01 03:00:00"},
+		{"b", "B1", "2026-11-01 01:15:00", "2026-11-01 02:15:00"},
+		{"b", "B2", "2026-11-01 02:15:00", "2026-11-01 03:15:00"},
+	}
+	body := func(order []int) []byte {
+		var schedule strings.Builder
+		for i, index := range order {
+			if i != 0 {
+				schedule.WriteByte(',')
+			}
+			row := listings[index]
+			fmt.Fprintf(&schedule, `{"channel_id":%q,"title":%q,"start":%q,"end":%q}`,
+				row.channel, row.title, row.start, row.stop)
+		}
+		return []byte(`{"epg_listings":[` + schedule.String() + `]}`)
+	}
+	// New York repeats 01:00-02:00 on 2026-11-01 (EDT -04:00, then EST
+	// -05:00). A2 spans the repeated hour; A3 starts at its second occurrence;
+	// channel B is interleaved without shifting either channel's cursor.
+	intervals := map[string][2]time.Time{
+		"A1": {time.Date(2026, 11, 1, 4, 30, 0, 0, time.UTC), time.Date(2026, 11, 1, 5, 30, 0, 0, time.UTC)},
+		"B1": {time.Date(2026, 11, 1, 5, 15, 0, 0, time.UTC), time.Date(2026, 11, 1, 7, 15, 0, 0, time.UTC)},
+		"A2": {time.Date(2026, 11, 1, 5, 30, 0, 0, time.UTC), time.Date(2026, 11, 1, 6, 30, 0, 0, time.UTC)},
+		"A3": {time.Date(2026, 11, 1, 6, 30, 0, 0, time.UTC), time.Date(2026, 11, 1, 7, 0, 0, 0, time.UTC)},
+		"A4": {time.Date(2026, 11, 1, 7, 0, 0, 0, time.UTC), time.Date(2026, 11, 1, 8, 0, 0, 0, time.UTC)},
+		"B2": {time.Date(2026, 11, 1, 7, 15, 0, 0, time.UTC), time.Date(2026, 11, 1, 8, 15, 0, 0, time.UTC)},
+	}
+	want, err := parseXtreamEPG(body([]int{0, 1, 2, 3, 4, 5}), zone)
+	if err != nil || len(want) != len(listings) {
+		t.Fatalf("ascending listing = %v, %v", want, err)
+	}
+	for _, program := range want {
+		interval, ok := intervals[program.Title]
+		if !ok || !program.Start.Equal(interval[0]) || !program.Stop.Equal(interval[1]) {
+			t.Fatalf("ascending %q = %s to %s, want %v", program.Title, program.Start, program.Stop, interval)
+		}
+	}
+	for name, order := range map[string][]int{
+		"descending":  {5, 4, 3, 2, 1, 0},
+		"interleaved": {3, 5, 0, 2, 4, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got, err := parseXtreamEPG(body(order), zone)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(got) != len(want) {
+				t.Fatalf("programmes = %d, want %d", len(got), len(want))
+			}
+			for i := range want {
+				if got[i].Title != want[i].Title || got[i].ChannelID != want[i].ChannelID ||
+					got[i].HasXtreamClock != want[i].HasXtreamClock ||
+					!got[i].Start.Equal(want[i].Start) || !got[i].Stop.Equal(want[i].Stop) {
+					t.Errorf("programme %d (%q) = %s to %s, want %q = %s to %s", i,
+						got[i].Title, got[i].Start, got[i].Stop, want[i].Title, want[i].Start, want[i].Stop)
+				}
+			}
+		})
+	}
+}
+
+// TestXtreamRemotePanelStopZone pins Wave-6 Lane W6-4D P2-2: production
+// ParseXtreamEPG resolves naive clocks in time.Local, so a naive stop must use
+// the panel offset carried by a zoned start instead of the viewer's zone, which
+// would place the stop before the start and drop the row.
+func TestXtreamRemotePanelStopZone(t *testing.T) {
+	viewer, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The panel is at +01:00, the viewer at +08:00. Both rows start at
+	// 2026-11-01T00:00:00Z and end at 03:00 panel wall clock: two hours.
+	const startUnix = 1793491200
+	body := []byte(fmt.Sprintf(`{"epg_listings":[
+		{"title":"Zoned","start":"2026-11-01T01:00:00+01:00","end":"2026-11-01 03:00:00"},
+		{"title":"Timestamp","start":"2026-11-01 01:00:00","start_timestamp":"%d","end":"2026-11-01 03:00:00"}]}`, startUnix))
+	rows, err := parseXtreamEPG(body, viewer)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("remote-panel listing = %v, %v", rows, err)
+	}
+	wantStart := time.Unix(startUnix, 0).UTC()
+	for _, program := range rows {
+		if !program.Start.Equal(wantStart) || !program.Stop.Equal(wantStart.Add(2*time.Hour)) || !program.HasXtreamClock {
+			t.Errorf("%q = %s to %s (clock %v), want %s to %s", program.Title,
+				program.Start, program.Stop, program.HasXtreamClock, wantStart, wantStart.Add(2*time.Hour))
+		}
+	}
+}
+
 func TestXMLTVRecoveryMatchesStrictTitleLimit(t *testing.T) {
 	prefix := strings.Repeat("x", maxProgrammeTitleBytes-1)
 	body := `<tv><programme start="20261129010000 +0000" channel="one"><title>` + prefix + `<![CDATA[节目]]></title></programme></tv>`
@@ -893,5 +1073,114 @@ func TestXMLLookingDIYPForceRefreshKeepsNewestScheduleOffline(t *testing.T) {
 	offline := m.Lookup(ctx, offlineClient, ch, []SourceSpec{spec}, now)
 	if !offline.UsedDIYP || offline.Current == nil || offline.Current.Title != "Fresh" || requests != calls.Load() {
 		t.Fatalf("offline lookup = %+v", offline)
+	}
+}
+
+func TestXtreamFallBackTiesPreferAuthoritativeEndpoint(t *testing.T) {
+	zone, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const naive = `{"channel_id":"one","title":"Naive","start":"2026-11-01 01:00:00","end":"2026-11-01 01:30:00"}`
+	const bounded = `{"channel_id":"one","title":"Explicit","start":"2026-11-01 01:00:00","end":"2026-11-01 01:30:00 -04:00"}`
+	for _, listings := range []string{naive + "," + bounded, bounded + "," + naive} {
+		programs, err := parseXtreamEPG([]byte(`{"epg_listings":[`+listings+`]}`), zone)
+		if err != nil || len(programs) != 2 {
+			t.Fatalf("fall-back programmes = %+v, %v, want two", programs, err)
+		}
+		for i, wantTitle := range []string{"Explicit", "Naive"} {
+			start := time.Date(2026, 11, 1, 5+i, 0, 0, 0, time.UTC)
+			got := programs[i]
+			if got.Title != wantTitle || !got.Start.Equal(start) || !got.Stop.Equal(start.Add(30*time.Minute)) {
+				t.Errorf("programme %d = %+v, want %s at %s for 30 minutes", i, got, wantTitle, start)
+			}
+		}
+	}
+}
+
+func TestXtreamRemotePanelKeepsOffsetAcrossViewerDST(t *testing.T) {
+	zone, err := time.LoadLocation("Europe/London")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, nextFields string
+		wantStop         time.Time
+	}{
+		{"fixed UTC", `"start":"2026-03-29T03:00:00Z"`, time.Date(2026, 3, 29, 3, 0, 0, 0, time.UTC)},
+		{"epoch only", fmt.Sprintf(`"start_timestamp":%d`, time.Date(2026, 3, 29, 3, 0, 0, 0, time.UTC).Unix()), time.Date(2026, 3, 29, 3, 0, 0, 0, time.UTC)},
+		{"viewer DST", `"start":"2026-03-29T03:00:00+01:00"`, time.Date(2026, 3, 29, 2, 0, 0, 0, time.UTC)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := []byte(fmt.Sprintf(`{"epg_listings":[
+				{"channel_id":"one","title":"Before","start":"2026-03-29T00:30:00Z","end":"2026-03-29 03:00:00"},
+				{"channel_id":"one","title":"After",%s,"end":"2026-03-29T05:00:00Z"}
+			]}`, tc.nextFields))
+			programs, err := parseXtreamEPG(body, zone)
+			if err != nil || len(programs) != 2 {
+				t.Fatalf("DST programmes = %+v, %v, want two", programs, err)
+			}
+			if !programs[0].Stop.Equal(tc.wantStop) || !programs[0].Stop.Equal(programs[1].Start) {
+				t.Errorf("first programme ends at %s, second starts at %s, want both at %s",
+					programs[0].Stop, programs[1].Start, tc.wantStop)
+			}
+		})
+	}
+}
+
+// TestXMLTVOpenEndedFinalProgrammeStaysOnItsStartDay pins Wave-7 HB-3: a
+// final XMLTV programme with no stop has no next start to bound it, so it
+// belongs only to the day containing its own start instead of matching every
+// future date. A bounded overnight programme still overlaps the next day.
+func TestXMLTVOpenEndedFinalProgrammeStaysOnItsStartDay(t *testing.T) {
+	day := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	openEnded := []Programme{{Start: day.Add(-4 * time.Hour), Title: "Open"}}
+	if hasProgrammeOnDay(openEnded, day) {
+		t.Fatal("open-ended final programme matched a later day")
+	}
+	if got := programmesOnDay(openEnded, day); len(got) != 0 {
+		t.Fatalf("programmesOnDay(open-ended later day) = %+v", got)
+	}
+	if got := programmesOnDayShifted(openEnded, day, time.Hour); len(got) != 0 {
+		t.Fatalf("shifted open-ended later day = %+v", got)
+	}
+	bounded := []Programme{{Start: day.Add(-4 * time.Hour), Stop: day.Add(2 * time.Hour), Title: "Overnight"}}
+	if !hasProgrammeOnDay(bounded, day) || len(programmesOnDay(bounded, day)) != 1 {
+		t.Fatal("bounded overnight control stopped overlapping the next day")
+	}
+	// A row that only becomes today's after the channel shift still belongs to
+	// today: its displayed start falls inside the shifted bounds.
+	shiftedToday := []Programme{{Start: day.Add(-30 * time.Minute), Title: "Open"}}
+	if got := programmesOnDayShifted(shiftedToday, day, time.Hour); len(got) != 1 {
+		t.Fatalf("shifted open-ended programme = %+v, want the displayed day", got)
+	}
+}
+
+// TestXMLTVOpenEndedProgrammeFallsThroughToNextSource pins the manager-level
+// consequence of HB-3: a stale guide whose only matching row is open-ended
+// must not match a later requested day and shadow a source that has that day's
+// programme.
+func TestXMLTVOpenEndedProgrammeFallsThroughToNextSource(t *testing.T) {
+	stale := `<?xml version="1.0"?><tv><channel id="c1"><display-name>News</display-name></channel>` +
+		`<programme start="20251225100000" channel="c1"><title>Open End</title></programme></tv>`
+	fresh := `<?xml version="1.0"?><tv><channel id="c2"><display-name>News</display-name></channel>` +
+		`<programme start="20260101120000" stop="20260101130000" channel="c2"><title>Today</title></programme></tv>`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/stale.xml":
+			_, _ = io.WriteString(w, stale)
+		case "/fresh.xml":
+			_, _ = io.WriteString(w, fresh)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	sources := []SourceSpec{{URL: server.URL + "/stale.xml"}, {URL: server.URL + "/fresh.xml"}}
+	now := time.Date(2026, 1, 1, 12, 30, 0, 0, time.UTC)
+	ch := model.Channel{model.KeyName: "News"}
+	result := NewManager("", time.Hour).LookupForDate(t.Context(), server.Client(), ch, sources, now, now)
+	if result.SourceURL != sources[1].URL || result.Current == nil || result.Current.Title != "Today" {
+		t.Fatalf("lookup chose %q with current %+v; want the fresh source", result.SourceURL, result.Current)
 	}
 }

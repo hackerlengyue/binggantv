@@ -28,12 +28,22 @@ var playlistLocalFilesystemTypes = map[string]struct{}{}
 // and an undeterminable volume is reported as unknown, so the caller keeps the
 // historical last-comma split instead of probing.
 func playlistPathLocality(path string) (local, known bool) {
+	// Resolve relative paths first, exactly like the Linux/Darwin probes, so a
+	// path is classified by the volume it actually lands on.
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
 	volume := filepath.VolumeName(path)
 	if volume == "" {
 		return false, false
 	}
-	if strings.HasPrefix(volume, `\\`) {
-		// UNC share (\\server\share): remote by definition.
+	// Extended-length local paths (\\?\C:\...) are ordinary drive paths, not
+	// UNC shares. Strip the extended prefix before asking GetDriveTypeW. The
+	// extended UNC form (\\?\UNC\server\share) stays remote.
+	if len(volume) == 6 && strings.HasPrefix(volume, `\\?\`) && volume[5] == ':' {
+		volume = volume[4:]
+	} else if strings.HasPrefix(volume, `\\`) {
+		// UNC share (\\server\share or \\?\UNC\server\share): remote by definition.
 		return false, true
 	}
 	root, err := syscall.UTF16PtrFromString(volume + `\`)

@@ -442,3 +442,23 @@ func processRunning(t *testing.T, pid int) bool {
 	}
 	return !strings.HasPrefix(state, "Z")
 }
+
+func TestJobHelpersHandleNilGuardsOnUnix(t *testing.T) {
+	if _, err := StartInKillOnCloseJob(nil); err == nil {
+		t.Fatal("StartInKillOnCloseJob(nil) = nil error, want error")
+	}
+	released := false
+	if err := WaitInJob(nil, func() { released = true }); err == nil || !released {
+		t.Fatalf("WaitInJob(nil, release) = %v, released=%v; want error and release", err, released)
+	}
+	if err := WaitInJob(nil, nil); err == nil {
+		t.Fatal("WaitInJob(nil, nil) = nil error, want error")
+	}
+	cmd := exec.Command("/bin/sh", "-c", "exit 0")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("cmd.Start: %v", err)
+	}
+	if err := WaitInJob(cmd, nil); err != nil {
+		t.Fatalf("WaitInJob(cmd, nil) = %v, want nil", err)
+	}
+}

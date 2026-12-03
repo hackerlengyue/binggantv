@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -338,5 +339,86 @@ func TestDeviceCacheRefreshDoesNotReviveStaleDescription(t *testing.T) {
 				t.Fatalf("refreshed entry = %+v, present %v", got, ok)
 			}
 		})
+	}
+}
+
+func TestReceiverNotifyAddrUsesConfiguredMulticast(t *testing.T) {
+	if got := receiverNotifyAddr(""); got != ssdpGroup {
+		t.Fatalf("default notify address = %q, want %q", got, ssdpGroup)
+	}
+	if got := receiverNotifyAddr("127.0.0.1:0"); got != ssdpGroup {
+		t.Fatalf("unicast SSDPAddr changed the notify address to %q", got)
+	}
+	const configured = "239.255.255.250:1901"
+	if got := receiverNotifyAddr(configured); got != configured {
+		t.Fatalf("configured notify address = %q, want %q", got, configured)
+	}
+
+	run := &receiverRun{
+		httpAddr:   &net.TCPAddr{IP: net.IPv4zero, Port: 8080},
+		udn:        "uuid:receiver",
+		notifyAddr: configured,
+	}
+	for _, packet := range run.notifyPackets(net.IPv4(127, 0, 0, 1), false) {
+		if !strings.Contains(string(packet), "HOST: "+configured+"\r\n") {
+			t.Fatalf("NOTIFY packet does not address the configured group: %s", packet)
+		}
+	}
+}
+
+type fakeUDPMsgReader struct {
+	n, oobn, flags int
+	from           *net.UDPAddr
+	err            error
+}
+
+func (f fakeUDPMsgReader) ReadMsgUDP([]byte, []byte) (int, int, int, *net.UDPAddr, error) {
+	return f.n, f.oobn, f.flags, f.from, f.err
+}
+
+func (f fakeUDPMsgReader) SetReadDeadline(time.Time) error { return nil }
+func (f fakeUDPMsgReader) Close() error                    { return nil }
+
+func TestWinPktInfoReaderDiscardsTruncatedControlDatagram(t *testing.T) {
+	from := &net.UDPAddr{IP: net.IPv4(192, 0, 2, 9), Port: 1900}
+	reader := &winPktInfoDatagramReader{
+		conn:    fakeUDPMsgReader{n: 32, flags: winsockMsgCTrunc, from: from, err: errors.New("WSAEMSGSIZE")},
+		ptrSize: 8,
+	}
+	_, _, addr, err := reader.ReadFrom(make([]byte, 64))
+	if !errors.Is(err, errDatagramTruncated) {
+		t.Fatalf("ReadFrom error = %v, want errDatagramTruncated", err)
+	}
+	if addr == nil || addr.String() != from.String() {
+		t.Fatalf("truncated datagram lost its source address: %v", addr)
+	}
+}
+
+// TestReceiverDisabledSSDPDoesNotResolveNotifyAddr is the P3-3 regression: a
+// hostname SSDPAddr must not be resolved during Start when announcements are
+// disabled entirely.
+func TestReceiverDisabledSSDPDoesNotResolveNotifyAddr(t *testing.T) {
+	receiver := &Receiver{
+		FriendlyName: "Test",
+		ListenAddr:   "127.0.0.1:0",
+		DisableSSDP:  true,
+		SSDPAddr:     "announce.invalid:1900",
+	}
+	if _, err := receiver.Start(t.Context()); err != nil {
+		t.Fatalf("Receiver.Start: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := receiver.Stop(); err != nil {
+			t.Errorf("Receiver.Stop: %v", err)
+		}
+	})
+	receiver.mu.Lock()
+	run := receiver.run
+	receiver.mu.Unlock()
+	if run == nil {
+		t.Fatal("receiver did not keep its run")
+	}
+	if run.notifyAddr != "" || run.notifyDone != nil {
+		t.Fatalf("disabled SSDP started announcements: addr=%q done=%v", run.notifyAddr, run.notifyDone != nil)
 	}
 }

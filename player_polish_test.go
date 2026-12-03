@@ -1,13 +1,28 @@
 package main
 
 import (
+	"context"
+	"io"
 	"math"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"binggantv/internal/dlna"
 	"binggantv/internal/epg"
+	"binggantv/internal/i18n"
+	"binggantv/internal/model"
+	"binggantv/internal/player"
+	"binggantv/internal/source"
+	"binggantv/internal/subtitle"
 )
 
 // polishTestTime is a fixed wall clock for deterministic fade/OSD tests.
@@ -613,5 +628,1117 @@ func TestPlayerPolishSeekHoverTooltipRender(t *testing.T) {
 	}, 400, 200)
 	if empty.HasText("01:30") {
 		t.Fatalf("empty tooltip should paint nothing; texts=%q", empty.Texts())
+	}
+}
+
+func TestStripStreamURLTokensRedactsCredentialForms(t *testing.T) {
+	line := "Opening 'http://alice:s3cret@example.com:8080/live/alice/s3cret/1.ts?token=abc123' failed; Authorization: Bearer xyz.def; password=hunter2"
+	got := stripStreamURLTokens(line)
+	for _, secret := range []string{"alice", "s3cret", "abc123", "xyz.def", "hunter2"} {
+		if strings.Contains(got, secret) {
+			t.Fatalf("stripStreamURLTokens leaked %q in %q", secret, got)
+		}
+	}
+	if !strings.Contains(got, "http://example.com:8080") {
+		t.Fatalf("stripStreamURLTokens dropped the public origin: %q", got)
+	}
+
+	got = stripStreamURLTokens("login alice:s3cret@example.com failed")
+	if strings.Contains(got, "alice") || strings.Contains(got, "s3cret") {
+		t.Fatalf("stripStreamURLTokens leaked bare userinfo: %q", got)
+	}
+	if !strings.Contains(got, "example.com") {
+		t.Fatalf("stripStreamURLTokens dropped the host: %q", got)
+	}
+}
+
+func TestNativeHLSProbeDestinationAndRelayOriginPolicy(t *testing.T) {
+	// 1. App-owned loopback relay must stay pinned to its own origin (variants/redirects off-origin rejected).
+	var offOriginHits atomic.Int32
+	otherSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		offOriginHits.Add(1)
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		_, _ = io.WriteString(w, "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nseg.ts\n")
+	}))
+	t.Cleanup(otherSrv.Close)
+
+	relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/escape-variant.m3u8":
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = io.WriteString(w, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\n"+otherSrv.URL+"/var.m3u8\n")
+		case "/escape-redirect.m3u8":
+			http.Redirect(w, r, otherSrv.URL+"/live.m3u8", http.StatusFound)
+		case "/same-origin.m3u8":
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = io.WriteString(w, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\n/media.m3u8\n")
+		case "/media.m3u8":
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = io.WriteString(w, "#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nseg.ts\n")
+		}
+	}))
+	t.Cleanup(relaySrv.Close)
+
+	for _, path := range []string{"/escape-variant.m3u8", "/escape-redirect.m3u8"} {
+		probe := nativeHLSProbe{client: relaySrv.Client(), url: relaySrv.URL + path, ownedRelay: true}
+		if probe.isLive(t.Context()) {
+			t.Fatalf("ownedRelay probe unexpectedly succeeded for off-origin %s", path)
+		}
+	}
+	if offOriginHits.Load() != 0 {
+		t.Fatalf("ownedRelay probe contacted off-origin server %d times", offOriginHits.Load())
+	}
+	okProbe := nativeHLSProbe{client: relaySrv.Client(), url: relaySrv.URL + "/same-origin.m3u8", ownedRelay: true}
+	if !okProbe.isLive(t.Context()) {
+		t.Fatal("ownedRelay probe rejected legitimate same-origin variant")
+	}
+
+	// 2. Public entry must block restricted redirects, restricted master variants, and metadata entries.
+	var restrictedHits atomic.Int32
+	rtClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if req.URL.Hostname() != "public.example.com" {
+				restrictedHits.Add(1)
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/vnd.apple.mpegurl"}},
+					Body:       io.NopCloser(strings.NewReader("#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nseg.ts\n")),
+					Request:    req,
+				}, nil
+			}
+			switch req.URL.Path {
+			case "/redirect-loopback.m3u8":
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header:     http.Header{"Location": []string{"http://127.0.0.1:8080/live.m3u8"}},
+					Body:       io.NopCloser(strings.NewReader("")),
+					Request:    req,
+				}, nil
+			case "/variant-lan.m3u8":
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/vnd.apple.mpegurl"}},
+					Body:       io.NopCloser(strings.NewReader("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000\nhttp://192.168.1.50/var.m3u8\n")),
+					Request:    req,
+				}, nil
+			default:
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader("")),
+					Request:    req,
+				}, nil
+			}
+		}),
+	}
+	for _, u := range []string{
+		"https://public.example.com/redirect-loopback.m3u8",
+		"https://public.example.com/variant-lan.m3u8",
+		"http://169.254.169.254/live.m3u8",
+	} {
+		p := nativeHLSProbe{client: rtClient, url: u}
+		if p.isLive(t.Context()) {
+			t.Fatalf("nativeHLSProbe allowed restricted target %q", u)
+		}
+	}
+	if restrictedHits.Load() != 0 {
+		t.Fatalf("nativeHLSProbe dialed restricted destination %d times", restrictedHits.Load())
+	}
+}
+
+func TestCompanionAudioHeaderScopingAndSubtitleTarget(t *testing.T) {
+	a := newApp()
+	rawHdrs := map[string]string{
+		"Authorization": "Bearer video-secret",
+		"Cookie":        "sid=video-cookie",
+		"Connection":    "X-Hop",
+		"X-Hop":         "hop-secret",
+		"Accept":        "*/*",
+	}
+	ch := model.Channel{
+		model.KeyName:         "Fusion",
+		model.KeyURL:          "https://video.example.com/v.m3u8",
+		model.KeyIsFusion:     "1",
+		model.KeyFusionVideo:  "https://video.example.com/v.m3u8",
+		model.KeyFusionAudio:  "https://audio.other.example/a.m3u8",
+		model.KeyHTTPReferrer: "https://video.example.com/watch",
+		model.KeyHTTPHeader:   "Authorization: Bearer video-secret\nCookie: sid=video-cookie",
+	}
+
+	// Cross-origin companion audio must strip credentials, nominated headers, and Referer.
+	videoOpts := player.StreamOptions{URL: ch[model.KeyFusionVideo], Referer: "https://video.example.com/watch", Headers: rawHdrs}
+	aOpts := a.companionAudioStreamOptions(videoOpts, nil, nil, ch, ch[model.KeyFusionAudio], false, 0, false, "https://video.example.com/watch", rawHdrs)
+	if aOpts.Referer != "" {
+		t.Fatalf("cross-origin companion audio kept Referer %q", aOpts.Referer)
+	}
+	for _, stripped := range []string{"Authorization", "Cookie", "X-Hop", "Connection"} {
+		if got := aOpts.Headers[stripped]; got != "" {
+			t.Fatalf("cross-origin companion audio leaked %s=%q", stripped, got)
+		}
+	}
+
+	// Same-origin companion audio retains headers and Referer.
+	sameAudio := "https://video.example.com/a.m3u8"
+	sameOpts := a.companionAudioStreamOptions(videoOpts, nil, nil, ch, sameAudio, false, 0, false, "https://video.example.com/watch", rawHdrs)
+	if sameOpts.Referer != "https://video.example.com/watch" || sameOpts.Headers["Authorization"] != "Bearer video-secret" {
+		t.Fatalf("same-origin companion audio dropped credentials/referer: ref=%q hdrs=%v", sameOpts.Referer, sameOpts.Headers)
+	}
+
+	// currentSubtitleStreamTarget for ASR on cross-origin FusionSync strips video credentials/Referer.
+	a.player.channel = ch
+	target, _, subHdrs, _, _ := a.currentSubtitleStreamTarget(ch[model.KeyFusionVideo], true)
+	if target != ch[model.KeyFusionAudio] {
+		t.Fatalf("currentSubtitleStreamTarget = %q, want %q", target, ch[model.KeyFusionAudio])
+	}
+	for _, stripped := range []string{"Authorization", "Cookie", "Referer"} {
+		if got := subHdrs[stripped]; got != "" {
+			t.Fatalf("currentSubtitleStreamTarget leaked %s=%q to cross-origin companion audio", stripped, got)
+		}
+	}
+}
+
+func TestScopePlaybackHeadersForTargetNonHTTPAndCrossOrigin(t *testing.T) {
+	a := newApp()
+	cfg := &model.Config{
+		ID:        "xt1",
+		Type:      model.ConfigTypeXtream,
+		RemoteURL: "https://portal.example.com:8443/player_api.php",
+	}
+	ch := model.Channel{
+		model.KeyName:         "Xtream",
+		model.KeyXtreamServer: cfg.RemoteURL,
+	}
+	hdrs := map[string]string{
+		"Authorization": "Bearer portal-secret",
+		"Cookie":        "sid=portal",
+		"Accept":        "*/*",
+	}
+	ref := "https://portal.example.com:8443/index"
+
+	// Empty target skips stripping.
+	gotRef, gotHdrs := a.scopePlaybackHeadersForTarget(cfg, ch, "   ", ref, hdrs)
+	if gotRef != ref || gotHdrs["Authorization"] != "Bearer portal-secret" {
+		t.Fatalf("empty target stripped headers: ref=%q hdrs=%v", gotRef, gotHdrs)
+	}
+
+	// Positive origin match keeps credentials and Referer.
+	gotRef, gotHdrs = a.scopePlaybackHeadersForTarget(cfg, ch, "https://portal.example.com:8443/live/u/p/1.ts", ref, hdrs)
+	if gotRef != ref || gotHdrs["Authorization"] != "Bearer portal-secret" {
+		t.Fatalf("same-origin target stripped headers: ref=%q hdrs=%v", gotRef, gotHdrs)
+	}
+
+	// Cross-origin HTTP and non-HTTP schemes must strip credentials and Referer.
+	for _, target := range []string{
+		"https://cdn.other.example/live/1.ts",
+		"rtsp://portal.example.com:8443/live/1",
+		"rtmp://portal.example.com/live/1",
+		"file:///tmp/video.mp4",
+		"://bad-url",
+	} {
+		gotRef, gotHdrs = a.scopePlaybackHeadersForTarget(cfg, ch, target, ref, hdrs)
+		if gotRef != "" || gotHdrs["Authorization"] != "" || gotHdrs["Cookie"] != "" {
+			t.Fatalf("target %q retained portal credentials/referer: ref=%q hdrs=%v", target, gotRef, gotHdrs)
+		}
+	}
+}
+
+func TestResolveDLNANextPreloadStalkerLocalAndVOD(t *testing.T) {
+	a := newApp()
+	stalkerCfg := &model.Config{
+		ID:        "stk-1",
+		Type:      model.ConfigTypeStalker,
+		RemoteURL: "http://portal.example.com/c/",
+		Password:  "00:1A:79:11:22:33",
+	}
+	a.setConfigs([]*model.Config{stalkerCfg})
+
+	localFile := filepath.Join(t.TempDir(), "clip.mp4")
+	if err := os.WriteFile(localFile, []byte("mp4"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	localFileURL := "file://" + filepath.ToSlash(localFile)
+
+	stalkerCmdOnly := model.Channel{
+		model.KeyName:       "Stalker Cmd Only",
+		model.KeyURL:        "",
+		model.KeyStalkerCmd: "ffrt http://portal.example.com/ch/1",
+	}
+	trustedLocalCh := model.Channel{
+		model.KeyName: "Local Clip",
+		model.KeyURL:  localFileURL,
+	}
+	untrustedLocalCh := model.Channel{
+		model.KeyName: "Untrusted Local",
+		model.KeyURL:  localFileURL,
+	}
+	vodCh := model.Channel{
+		model.KeyName:      "Network VOD",
+		model.KeyURL:       "https://cdn.example.com/movie.mp4",
+		model.KeyMediaMode: "vod",
+	}
+
+	a.player.playlist = []model.Channel{stalkerCmdOnly, trustedLocalCh, untrustedLocalCh, vodCh}
+	a.player.playlistConfigIDs = []string{stalkerCfg.ID, "", "", ""}
+	a.playerExtra().playlistTrustedLocal = []bool{false, true, false, false}
+
+	// 1. Command-only Stalker channel accepted with needStalkerResolve.
+	tStk, err := a.resolveDLNANextPreload(0)
+	if err != nil {
+		t.Fatalf("resolveDLNANextPreload(stalker cmd-only): %v", err)
+	}
+	if !tStk.needStalkerResolve || tStk.stalkerCmd != stalkerCmdOnly[model.KeyStalkerCmd] {
+		t.Fatalf("stalker preload missing resolve params: %+v", tStk)
+	}
+
+	// 2. Trusted local file propagates AllowLocalFile, IsFinite, and requiresRelay.
+	tLoc, err := a.resolveDLNANextPreload(1)
+	if err != nil {
+		t.Fatalf("resolveDLNANextPreload(trusted local): %v", err)
+	}
+	if !tLoc.relayOptions.AllowLocalFile || !tLoc.relayOptions.IsFinite || !tLoc.requiresRelay {
+		t.Fatalf("trusted local preload options = (allowLocal=%v isFinite=%v reqRelay=%v), want all true",
+			tLoc.relayOptions.AllowLocalFile, tLoc.relayOptions.IsFinite, tLoc.requiresRelay)
+	}
+
+	// 3. Untrusted local file rejected.
+	if _, err := a.resolveDLNANextPreload(2); err == nil {
+		t.Fatal("untrusted local file preload succeeded, want error")
+	}
+
+	// 4. Network VOD sets IsFinite.
+	tVOD, err := a.resolveDLNANextPreload(3)
+	if err != nil {
+		t.Fatalf("resolveDLNANextPreload(vod): %v", err)
+	}
+	if !tVOD.relayOptions.IsFinite || tVOD.relayOptions.AllowLocalFile {
+		t.Fatalf("vod preload options = (isFinite=%v allowLocal=%v), want (true, false)",
+			tVOD.relayOptions.IsFinite, tVOD.relayOptions.AllowLocalFile)
+	}
+}
+
+func TestExternalSubtitleNoticeIsolatesBiDiPath(t *testing.T) {
+	a := newApp()
+	a.settings.language = "العربية"
+	a.player.loadReqID = 1
+	a.player.sidecarImportSeq = 1
+	a.dispatchFn = func(fn func()) { fn() }
+
+	srtPath := filepath.Join(t.TempDir(), "episode_01.srt")
+	srtContent := "1\n00:00:01,000 --> 00:00:03,000\nHello world\n"
+	if err := os.WriteFile(srtPath, []byte(srtContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	a.loadSidecarSubtitleFile(context.Background(), srtPath, 1, 1)
+	wantIsolated := i18n.IsolateDisplayPath("episode_01.srt")
+	if len(a.pendingToasts) == 0 || !strings.Contains(a.pendingToasts[len(a.pendingToasts)-1].Title, wantIsolated) {
+		t.Fatalf("external subtitle notice %+v did not isolate basename with %q", a.pendingToasts, wantIsolated)
+	}
+}
+
+func TestBrowserHandoffMixedOriginFusionDialGuard(t *testing.T) {
+	jar := newBrowserPlaybackCookieJar([]mygo.Cookie{{Name: "sid", Value: "1", Domain: "example.com", Path: "/"}})
+	base := &http.Client{Transport: &http.Transport{}}
+	isWrappedGuarded := func(c *http.Client) bool {
+		if c == nil {
+			return false
+		}
+		bt, ok := c.Transport.(*browserHandoffCookieTransport)
+		if !ok {
+			return false
+		}
+		return source.IsRestrictedDialGuarded(&http.Client{Transport: bt.base})
+	}
+
+	// Case 1: LAN video + public audio -> video unguarded, audio guarded.
+	a1 := newApp()
+	ch1 := model.Channel{
+		model.KeyName:        "LANVideoPublicAudio",
+		model.KeyIsFusion:    "1",
+		model.KeyFusionVideo: "http://192.168.1.50/video.mp4",
+		model.KeyFusionAudio: "https://cdn.example.com/audio.m4s",
+	}
+	a1.setBrowserHandoffCookies(ch1, jar)
+	vClient1 := a1.browserHandoffCookieTransportForClientTarget(base, ch1, ch1[model.KeyFusionVideo])
+	aClient1 := a1.browserHandoffCookieTransportForClientTarget(base, ch1, ch1[model.KeyFusionAudio])
+	if isWrappedGuarded(vClient1) {
+		t.Fatal("LAN video leg unexpectedly installed restricted dial guard")
+	}
+	if !isWrappedGuarded(aClient1) {
+		t.Fatal("public audio leg missing restricted dial guard when video is LAN")
+	}
+
+	// Case 2: Public video + LAN audio -> video guarded, audio unguarded.
+	a2 := newApp()
+	ch2 := model.Channel{
+		model.KeyName:        "PublicVideoLANAudio",
+		model.KeyIsFusion:    "1",
+		model.KeyFusionVideo: "https://cdn.example.com/video.mp4",
+		model.KeyFusionAudio: "http://192.168.1.50/audio.m4s",
+	}
+	a2.setBrowserHandoffCookies(ch2, jar)
+	vClient2 := a2.browserHandoffCookieTransportForClientTarget(base, ch2, ch2[model.KeyFusionVideo])
+	aClient2 := a2.browserHandoffCookieTransportForClientTarget(base, ch2, ch2[model.KeyFusionAudio])
+	if !isWrappedGuarded(vClient2) {
+		t.Fatal("public video leg missing restricted dial guard")
+	}
+	if isWrappedGuarded(aClient2) {
+		t.Fatal("LAN audio leg unexpectedly blocked by video leg's restricted dial guard")
+	}
+}
+
+func TestNativeProxyPolicyHonorsExplicitGOOSAndLinuxRelay(t *testing.T) {
+	httpURL := "http://stream.example.com/live.m3u8"
+	loopbackFake := "http://127.0.0.1:9999/hls/unowned.m3u8"
+
+	// Linux libmpv routes non-owned HTTP(S) and unowned loopback relay-shaped URLs through native proxy.
+	if !nativeProxyPolicyNeedsRelay("linux", backendKindLibmpv, player.EngineMPV, httpURL, "", false, nil, false, false) {
+		t.Fatal("linux libmpv non-owned HTTP stream should require native proxy relay")
+	}
+	if !nativeProxyPolicyNeedsRelay("linux", backendKindLibmpv, player.EngineMPV, loopbackFake, "", false, nil, false, false) {
+		t.Fatal("linux libmpv unowned loopback /hls/ URL should require native proxy relay")
+	}
+	if nativeProxyPolicyNeedsRelay("linux", backendKindLibmpv, player.EngineMPV, loopbackFake, "", false, nil, true, false) {
+		t.Fatal("linux libmpv owned local relay URL should not double-relay")
+	}
+	// Explicit darwin goos must NOT inherit host Windows/Linux relay forcing for plain HTTP without proxy policy.
+	if nativeProxyPolicyNeedsRelay("darwin", backendKindAppleplayer, player.EngineKSPlayer, httpURL, "", false, nil, false, false) {
+		t.Fatal("darwin plain HTTP without proxy policy should stay direct")
+	}
+	if !nativeProxyPolicyNeedsRelay("darwin", backendKindAppleplayer, player.EngineKSPlayer, httpURL, "", false, nil, false, true) {
+		t.Fatal("darwin plain HTTP with system proxy policy should require relay")
+	}
+	if !nativeProxyPolicyNeedsRelay("windows", backendKindLibmpv, player.EngineMPV, httpURL, "", false, nil, false, false) {
+		t.Fatal("windows non-owned HTTP should require native proxy relay")
+	}
+}
+
+func TestNormalizeWindowsLongLocalPathCollapsesDotsAndSlashes(t *testing.T) {
+	// Path whose raw length >= 248 ONLY due to `.` and duplicate separators must NOT receive `\\?\`.
+	padded := `C:\media` + strings.Repeat(`\.\`, 90) + `clip.mp4`
+	if got := normalizeWindowsLongLocalPath(padded, "windows"); got != padded {
+		t.Fatalf("padded short path unexpectedly prefixed: %q", got)
+	}
+
+	// Path containing `..` must stay untouched.
+	traversal := `C:\` + strings.Repeat(`segment\`, 36) + `..\clip.mp4`
+	if got := normalizeWindowsLongLocalPath(traversal, "windows"); got != traversal {
+		t.Fatalf("traversal path unexpectedly prefixed: %q", got)
+	}
+
+	// Genuinely long path containing `.` and empty segments must collapse them before `\\?\`.
+	longBase := strings.Repeat(`dir12345\`, 32)
+	longDirty := `C:\` + longBase + `\.\sub\\movie.mp4`
+	got := normalizeWindowsLongLocalPath(longDirty, "windows")
+	want := `\\?\C:\` + longBase + `sub\movie.mp4`
+	if got != want {
+		t.Fatalf("normalizeWindowsLongLocalPath = %q, want %q", got, want)
+	}
+}
+
+type fakeCueTranslatorWithSource struct {
+	gotSource string
+	gotText   string
+}
+
+func (f *fakeCueTranslatorWithSource) TranslateWithSource(_ context.Context, text string, _ []string, _ subtitle.MediaContext, sourceLang string) (string, error) {
+	f.gotSource = sourceLang
+	f.gotText = text
+	return "translated:" + text, nil
+}
+
+func TestCueTranslationAutoSourceAndChannelSwitchSync(t *testing.T) {
+	a := newApp()
+	a.disableVideoOpen = true
+	a.settings.asrModelName = "日语"
+	a.player.subtitleMode = 1
+	a.player.subCues = []subtitle.Cue{{Start: 0, End: 2 * time.Second, Text: "Hola mundo"}}
+
+	// Sidecar/embedded cue mode must never inherit global ASR model language ("ja").
+	if got := a.translatorSourceLang(); got != "auto" {
+		t.Fatalf("translatorSourceLang with sidecar cues = %q, want auto", got)
+	}
+	if cfg := a.buildTranslatorConfig(); cfg.SourceLang != "auto" {
+		t.Fatalf("buildTranslatorConfig SourceLang = %q, want auto", cfg.SourceLang)
+	}
+
+	// translateSubtitleCue supplies "auto" when translator exposes TranslateWithSource.
+	fakeTr := &fakeCueTranslatorWithSource{}
+	out, err := translateSubtitleCue(context.Background(), fakeTr, "Hola mundo", nil, subtitle.MediaContext{})
+	if err != nil || out != "translated:Hola mundo" || fakeTr.gotSource != "auto" {
+		t.Fatalf("translateSubtitleCue = (%q, %v, src=%q), want (translated:Hola mundo, nil, src=auto)", out, err, fakeTr.gotSource)
+	}
+
+	// Live ASR mode uses channel override or global ASR model language, and channel switch refreshes subTranslator.
+	a.player.subCues = nil
+	a.settings.subtitleSelection = "自动"
+	a.settings.autoRealtimeSubtitle = true
+	a.settings.enableSubTranslation = true
+	a.player.subtitleMode = 3
+	chEn := model.Channel{model.KeyName: "BBC", model.KeyURL: "http://example.com/bbc.m3u8"}
+	chJa := model.Channel{model.KeyName: "NHK", model.KeyURL: "http://example.com/nhk.m3u8"}
+	a.setChannelASRModel(chEn, "english")
+	a.setChannelASRModel(chJa, "japanese")
+
+	prevVer := a.subTranslator.ConfigVersion()
+	a.openPlayerChannel("", chEn, []model.Channel{chEn, chJa}, nil, 0, false, nil)
+	if a.subTranslator.ConfigVersion() == prevVer {
+		t.Fatal("openPlayerChannel did not sync subTranslator on channel switch")
+	}
+	if got := a.translatorSourceLang(); got != "en" {
+		t.Fatalf("live ASR translatorSourceLang on chEn = %q, want en", got)
+	}
+	verAfterEn := a.subTranslator.ConfigVersion()
+	a.openPlayerChannel("", chJa, []model.Channel{chEn, chJa}, nil, 1, false, nil)
+	if a.subTranslator.ConfigVersion() == verAfterEn {
+		t.Fatal("switching to chJa did not refresh subTranslator")
+	}
+	if got := a.translatorSourceLang(); got != "ja" {
+		t.Fatalf("live ASR translatorSourceLang on chJa = %q, want ja", got)
+	}
+}
+
+func TestLiveStreamASRPausesAndRestartsOnceOnResume(t *testing.T) {
+	a := newApp()
+	a.dispatchFn = func(fn func()) { fn() }
+	a.player.sessionActive = true
+	a.player.subtitleMode = 2
+	a.player.channel = model.Channel{model.KeyName: "LiveNews", model.KeyURL: "http://example.com/live.m3u8"}
+	a.player.playing = false
+
+	// Live stream must follow transport play/pause state.
+	if !a.captionCaptureFollowsTransport() {
+		t.Fatal("captionCaptureFollowsTransport = false for live stream, want true")
+	}
+
+	// Startup while paused must not spawn live ASR capture.
+	a.startCurrentLiveSubtitleSession(0)
+	if a.player.subSession != nil || a.player.subASRCancel != nil {
+		t.Fatal("startCurrentLiveSubtitleSession started capture while live stream was paused")
+	}
+
+	// Simulate active live ASR capture on a native surface, pause, then resume twice.
+	surf := newFakeNativePlayerSurface(backendKindAppleplayer)
+	a.player.nativeActive = true
+	a.player.nativeSurf = surf
+	a.player.playing = true
+	cancelled := 0
+	oldSess := &subtitle.LiveASRSession{}
+	a.player.subSession = oldSess
+	a.player.subASRCancel = func() { cancelled++ }
+
+	a.setPlayerPlaying(false)
+	if cancelled != 1 || a.player.subSession != nil || a.player.subASRCancel != nil {
+		t.Fatalf("pausing live stream did not stop ASR capture cleanly: cancelled=%d sess=%v", cancelled, a.player.subSession)
+	}
+
+	// Resume restarts ASR once; redundant setPlayerPlaying(true) does not restart again.
+	a.settings.asrModelName = ""
+	a.setPlayerPlaying(true)
+	restartedSess := a.player.subSession
+	if restartedSess == nil || restartedSess == oldSess {
+		t.Fatal("resuming live stream did not restart ASR session")
+	}
+	a.setPlayerPlaying(true)
+	if a.player.subSession != restartedSess {
+		t.Fatal("redundant Play restarted live ASR session a second time")
+	}
+}
+
+func TestDLNACastSeekWindowSurvivesClosePlayerSession(t *testing.T) {
+	// 1. Live cast -> closePlayerSession -> open local VOD: seek window stays non-seekable (live TV cast).
+	a1 := newApp()
+	a1.player.dlnaStatus = dlna.CastStatus{State: dlna.CastCasting, DeviceName: "TV"}
+	a1.dlnaCastSeek.pending = map[uint64]dlnaCastSeekMeta{
+		1: {finite: false, duration: 0, sourceURL: "http://example.com/live.m3u8"},
+	}
+	a1.commitDLNACastPendingSeekMetadata(1, 10)
+	a1.closePlayerSession()
+	seekable, dur := a1.activeDLNACastSeekWindow(true, 10*time.Minute)
+	if seekable || dur != 0 {
+		t.Fatalf("live cast after close -> local VOD = (%v, %v), want (false, 0)", seekable, dur)
+	}
+
+	// 2. VOD cast -> closePlayerSession -> open live: seek window keeps VOD duration.
+	a2 := newApp()
+	a2.player.dlnaStatus = dlna.CastStatus{State: dlna.CastCasting, DeviceName: "TV"}
+	a2.dlnaCastSeek.pending = map[uint64]dlnaCastSeekMeta{
+		2: {finite: true, duration: 45 * time.Minute, sourceURL: "http://example.com/movie.mp4"},
+	}
+	a2.commitDLNACastPendingSeekMetadata(2, 20)
+	a2.closePlayerSession()
+	seekable, dur = a2.activeDLNACastSeekWindow(false, 0)
+	if !seekable || dur != 45*time.Minute {
+		t.Fatalf("VOD cast after close -> live = (%v, %v), want (true, 45m)", seekable, dur)
+	}
+
+	// 3. Close while preparing -> commit pending metadata succeeds and follows TV cast.
+	a3 := newApp()
+	a3.player.dlnaStatus = dlna.CastStatus{State: dlna.CastPreparing, DeviceName: "TV"}
+	a3.dlnaCastSeek.pending = map[uint64]dlnaCastSeekMeta{
+		3: {finite: true, duration: 30 * time.Minute, sourceURL: "http://example.com/ep.mp4"},
+	}
+	a3.closePlayerSession()
+	a3.player.dlnaStatus.State = dlna.CastCasting
+	a3.commitDLNACastPendingSeekMetadata(3, 30)
+	seekable, dur = a3.activeDLNACastSeekWindow(false, 0)
+	if !seekable || dur != 30*time.Minute {
+		t.Fatalf("preparing cast committed after close = (%v, %v), want (true, 30m)", seekable, dur)
+	}
+}
+
+func TestDLNAPowerAssertionLifecycleOnExternalStopAndRestoredStop(t *testing.T) {
+	// Case 1: Failed replacement bumped dlnaCastReqID, then external stop observes CastIdle -> releases assertion once.
+	a := newApp()
+	a.dispatchFn = func(fn func()) { fn() }
+	var releases atomic.Int32
+	a.castSleepRelease = func() { releases.Add(1) }
+	a.castSleepCastReqID = 1
+	a.player.dlnaCastReqID = 2 // newer failed replacement request ID
+	a.player.dlnaActiveCtrlID = 11
+	a.player.dlnaStatus = dlna.CastStatus{State: dlna.CastCasting, Enhanced: true}
+
+	// Trigger the same idle-release path wired in initEngines' SetOnExternalStop callback.
+	ctrl := a.dlnaCtrl
+	if ctrl == nil {
+		t.Fatal("dlnaCtrl nil")
+	}
+	// Simulate the guarded external-stop callback observing idle after cast 11 stops.
+	if a.player.dlnaStatus.State != dlna.CastPreparing && a.player.dlnaActiveCtrlID == 11 {
+		st := ctrl.Status()
+		a.player.dlnaStatus = st
+		if st.State == dlna.CastIdle {
+			a.player.dlnaActiveCtrlID = 0
+			a.clearDLNACastSeekMetadata()
+			a.releaseCastSleepLock()
+		}
+	}
+	if got := releases.Load(); got != 1 {
+		t.Fatalf("external stop after failed replacement released assertion %d times, want 1", got)
+	}
+
+	// Case 2: Explicit Stop() canceled before detach restores active enhanced cast on controller:
+	// dlnaActiveCtrlID is restored and sleep assertion is kept (0 releases).
+	gateHeld := make(chan struct{})
+	ctrlGateRelease := make(chan struct{})
+	var releaseGateOnce atomic.Bool
+	releaseGate := func() {
+		if releaseGateOnce.CompareAndSwap(false, true) {
+			close(ctrlGateRelease)
+		}
+	}
+	t.Cleanup(releaseGate)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		soapAction := strings.Trim(r.Header.Get("SOAPACTION"), `"`)
+		_, actionName, _ := strings.Cut(soapAction, "#")
+		if actionName == "" {
+			actionName = "Action"
+		}
+		w.WriteHeader(http.StatusOK)
+		if actionName == "GetTransportInfo" {
+			_, _ = io.WriteString(w, `<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:GetTransportInfoResponse xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"><CurrentTransportState>PLAYING</CurrentTransportState></u:GetTransportInfoResponse></s:Body></s:Envelope>`)
+			return
+		}
+		_, _ = io.WriteString(w, `<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:`+actionName+`Response xmlns:u="urn:schemas-upnp-org:service:AVTransport:1"/></s:Body></s:Envelope>`)
+	}))
+	defer srv.Close()
+
+	baseRT := srv.Client().Transport
+	gatedClient := &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if strings.Contains(req.Header.Get("SOAPACTION"), "#SetVolume") {
+				close(gateHeld)
+				<-ctrlGateRelease
+			}
+			return baseRT.RoundTrip(req)
+		}),
+	}
+
+	a2 := newApp()
+	dispatchCh := make(chan func(), 16)
+	a2.dispatchFn = func(fn func()) { dispatchCh <- fn }
+	c2 := dlna.NewController(dlna.NewClient(gatedClient))
+	a2.dlnaCtrl = c2
+	dev := dlna.Device{
+		ID:                  "uuid:test-tv",
+		FriendlyName:        "Test TV",
+		AVTransportURL:      srv.URL + "/avt",
+		RenderingControlURL: srv.URL + "/rc",
+	}
+	relayFn := func(ctx context.Context, rawURL string, headers map[string]string) (string, func(), error) {
+		return "http://192.168.1.50:18080/lan/stream.ts", func() {}, nil
+	}
+	if err := c2.Cast(context.Background(), dev, "Live", "http://example.com/live.ts", nil, true, relayFn); err != nil {
+		t.Fatalf("Cast: %v", err)
+	}
+	t.Cleanup(c2.Close)
+
+	origCtrlID := c2.ActiveCastID()
+	if origCtrlID == 0 {
+		t.Fatal("expected non-zero ActiveCastID after Cast")
+	}
+	var releases2 atomic.Int32
+	a2.castSleepRelease = func() { releases2.Add(1) }
+	a2.castSleepCastReqID = 1
+	a2.player.dlnaStatus = c2.Status()
+	a2.player.dlnaActiveCtrlID = origCtrlID
+
+	// Hold the controller's command gate with an in-flight SetVolume, then cancel stopDLNACastAsync before detach.
+	volDone := make(chan error, 1)
+	go func() { volDone <- c2.SetVolume(context.Background(), 50) }()
+	<-gateHeld
+
+	a2.testBeforeDLNAStop = func(uint64) {
+		go func() {
+			time.Sleep(25 * time.Millisecond)
+			if a2.player.dlnaCastCancel != nil {
+				a2.player.dlnaCastCancel()
+			}
+		}()
+	}
+	a2.stopDLNACastAsync()
+	drainDispatchUntil(t, dispatchCh, 3*time.Second, func() bool {
+		return a2.player.dlnaStatus.State == dlna.CastCasting
+	})
+	releaseGate()
+	<-volDone
+
+	if a2.player.dlnaActiveCtrlID != origCtrlID {
+		t.Fatalf("dlnaActiveCtrlID after restored stop = %d, want %d", a2.player.dlnaActiveCtrlID, origCtrlID)
+	}
+	if got := releases2.Load(); got != 0 {
+		t.Fatalf("restored active enhanced cast released power assertion %d times, want 0", got)
+	}
+}
+
+func TestAuto2FallbackEntersCompatTranscodeAndResetsStallBudget(t *testing.T) {
+	a := newApp()
+	a.disableVideoOpen = true
+	a.settings.defaultPlayer = "自动 2"
+	a.player.sessionActive = true
+	a.player.playing = true
+	a.player.channel = model.Channel{model.KeyName: "CCTV-1", model.KeyURL: "http://example.com/live.m3u8"}
+	a.player.playlist = []model.Channel{a.player.channel}
+
+	// Stage 1: FFmpeg copy fails after exhausting same-engine stall budget (3 reconnects).
+	a.player.loadReqID = 1
+	a.player.relaySess = &player.Session{RelayMode: "ffmpeg-hls"}
+	a.playerExtra().lastRelayMode = "ffmpeg-hls"
+	a.playerExtra().liveStallReconnects = 3
+	a.playerExtra().lastStallReconnectAt = polishTestTime
+
+	a.handlePlaybackFailure(1)
+	if !a.player.triedSystemFallback || a.player.triedCompatTranscode {
+		t.Fatalf("after FFmpeg copy failure: triedSystem=%v triedCompat=%v, want (true, false)", a.player.triedSystemFallback, a.player.triedCompatTranscode)
+	}
+	if a.playerExtra().liveStallReconnects != 0 || !a.playerExtra().lastStallReconnectAt.IsZero() {
+		t.Fatalf("engine-stage transition did not reset stall budget/cooldown: count=%d at=%v", a.playerExtra().liveStallReconnects, a.playerExtra().lastStallReconnectAt)
+	}
+
+	// Stage 2: System (hls-proxy) retry fails -> Auto 2 must escalate to H.264 compat transcode once!
+	a.player.failoverHandled = false
+	a.player.loadErr = "hls-proxy decode failed"
+	a.player.relaySess = &player.Session{RelayMode: "hls-proxy"}
+	a.playerExtra().lastRelayMode = "hls-proxy"
+	a.playerExtra().liveStallReconnects = 3
+	a.playerExtra().lastStallReconnectAt = polishTestTime
+
+	req2 := a.player.loadReqID
+	a.handlePlaybackFailure(req2)
+	if !a.player.triedCompatTranscode || !a.player.triedEnhancedFallback {
+		t.Fatalf("after Auto 2 System retry failure: triedCompat=%v triedEnhanced=%v, want (true, true)", a.player.triedCompatTranscode, a.player.triedEnhancedFallback)
+	}
+	if a.playerExtra().liveStallReconnects != 0 || !a.playerExtra().lastStallReconnectAt.IsZero() {
+		t.Fatal("compat transcode transition did not reset stall budget/cooldown")
+	}
+	dec := a.playerEngineDecision()
+	if !dec.ForceTransmux || !dec.TranscodeVideo {
+		t.Fatalf("Auto 2 compat decision = %+v, want ForceTransmux=true TranscodeVideo=true", dec)
+	}
+
+	// Stage 3: Compat transcode fails -> must enter terminal failure without looping compat transcode again.
+	a.player.failoverHandled = false
+	a.player.loadErr = "compat transcode failed"
+	a.player.relaySess = &player.Session{RelayMode: "ffmpeg-hls"}
+	a.playerExtra().lastRelayMode = "ffmpeg-hls"
+	req3 := a.player.loadReqID
+	a.handlePlaybackFailure(req3)
+	if a.player.loading || a.player.relaySess != nil || a.player.loadErr == "" {
+		t.Fatalf("Auto 2 did not settle in terminal failure after compat transcode exhaustion: loading=%v sess=%v err=%q", a.player.loading, a.player.relaySess, a.player.loadErr)
+	}
+}
+
+func TestCatchupRelayFinitenessAuthoritativeAcrossRestart(t *testing.T) {
+	now := time.Date(2026, 12, 3, 14, 0, 0, 0, time.UTC)
+	dvrDur := 15 * time.Minute
+
+	// 1. Live-following catchup (FollowsLiveTimeline) stays rolling even with positive prior DVR duration on restart.
+	liveFollowing := &player.LookBackSession{
+		ProgramStart:        now.Add(-20 * time.Minute),
+		ProgramEnd:          now.Add(10 * time.Minute),
+		FollowsLiveTimeline: true,
+	}
+	if resolvePlaybackStreamFinite(liveFollowing, now, false, false, false, true, dvrDur) {
+		t.Fatal("live-following catchup flipped to finite on restart with positive DVR duration")
+	}
+
+	// 2. Template-less shift catchup (IsShift with zero ProgramEnd) stays rolling on restart.
+	shiftNoStop := &player.LookBackSession{
+		ProgramStart: now.Add(-30 * time.Minute),
+		IsShift:      true,
+	}
+	if resolvePlaybackStreamFinite(shiftNoStop, now, false, false, false, true, dvrDur) {
+		t.Fatal("template-less shift catchup flipped to finite on restart with positive DVR duration")
+	}
+
+	// 3. Completed bounded archive stays finite.
+	completedArchive := &player.LookBackSession{
+		ProgramStart: now.Add(-2 * time.Hour),
+		ProgramEnd:   now.Add(-1 * time.Hour),
+	}
+	if !resolvePlaybackStreamFinite(completedArchive, now, false, false, false, true, dvrDur) {
+		t.Fatal("completed bounded catchup archive should be finite")
+	}
+
+	// 4. Unmarked non-catchup VOD restart still preserves positive duration finiteness.
+	if !resolvePlaybackStreamFinite(nil, now, false, false, false, true, dvrDur) {
+		t.Fatal("non-catchup restart with positive duration should stay finite")
+	}
+}
+
+func TestPlayerIdleRedrawTimersParkWhenPausedEndedOrSleep(t *testing.T) {
+	a := newApp()
+	a.player.sessionActive = true
+	a.player.relaySess = &player.Session{RelayMode: "ffmpeg-hls"}
+	a.player.drawerOpen = true
+
+	// Native 1 Hz timer: stops when paused, sleep-protected, ended, or errored.
+	a.player.nativeActive = true
+	a.player.nativeSurf = newFakeNativePlayerSurface(backendKindAppleplayer)
+	a.player.playing = true
+	a.player.nativeSnap = player.BackendSnapshot{State: "playing"}
+	if !a.shouldScheduleNativePlayerTick() {
+		t.Fatal("active playing native session should schedule 1 Hz tick")
+	}
+	a.player.playing = false
+	if a.shouldScheduleNativePlayerTick() {
+		t.Fatal("paused native session should not schedule 1 Hz tick")
+	}
+	a.player.playing = true
+	a.player.nativeSnap = player.BackendSnapshot{State: "ended"}
+	if a.shouldScheduleNativePlayerTick() {
+		t.Fatal("ended native finite session should not schedule 1 Hz tick")
+	}
+	a.player.nativeSnap = player.BackendSnapshot{State: "playing"}
+	powerState := &desktopMediaPowerState{suspended: true}
+	desktopMediaPowerByApp.Store(a, powerState)
+	t.Cleanup(func() { desktopMediaPowerByApp.Delete(a) })
+	if a.shouldScheduleNativePlayerTick() {
+		t.Fatal("sleep-protected native session should not schedule 1 Hz tick")
+	}
+	powerState.suspended = false
+
+	// Relay 2 Hz timer: stops when paused or sleep-protected, runs when playing or FusionSync holding.
+	vp := &ui.VideoPlayer{}
+	a.player.playing = false
+	if a.shouldScheduleRelayPlayerTick(vp, 0) {
+		t.Fatal("paused relay session should not schedule 500ms redraw timer")
+	}
+	a.playerExtra().fusionSyncHoldActive = true
+	if !a.shouldScheduleRelayPlayerTick(vp, 0) {
+		t.Fatal("FusionSync hold should keep relay timer alive")
+	}
+	a.playerExtra().fusionSyncHoldActive = false
+	a.player.playing = true
+	if !a.shouldScheduleRelayPlayerTick(vp, 0) {
+		t.Fatal("playing relay session should schedule 500ms redraw timer")
+	}
+	powerState.suspended = true
+	if a.shouldScheduleRelayPlayerTick(vp, 0) {
+		t.Fatal("sleep-protected relay session should not schedule 500ms redraw timer")
+	}
+}
+
+func TestAudioOnlyStreamSuppressesPermanentBufferingSpinner(t *testing.T) {
+	a := newApp()
+	a.player.sessionActive = true
+	a.player.playing = true
+	a.player.loadReqID = 1
+	a.player.relaySess = &player.Session{RelayMode: "ffmpeg-hls", AudioOnly: true}
+	a.player.video = &ui.VideoPlayer{}
+	a.player.videoReqID = 1
+
+	// Healthy audio-only playback has no video first frame, yet must NOT show permanent buffering spinner.
+	if a.shouldShowPlayerBufferingOverlay() {
+		t.Fatal("confirmed audio-only relay playback should not mount permanent buffering spinner")
+	}
+
+	// Real buffering underrun on native audio-only stream MUST still show buffering indicator.
+	a.player.nativeActive = true
+	a.player.nativeSurf = newFakeNativePlayerSurface(backendKindAppleplayer)
+	a.player.nativeSnap = player.BackendSnapshot{State: "buffering", AudioCodec: "aac"}
+	if !a.shouldShowPlayerBufferingOverlay() {
+		t.Fatal("real audio buffering underrun should show buffering overlay")
+	}
+
+	// Paused or ended state suppresses buffering overlay even if buffering flag was last seen.
+	a.player.playing = false
+	if a.shouldShowPlayerBufferingOverlay() {
+		t.Fatal("paused playback should suppress buffering overlay")
+	}
+	a.player.playing = true
+	a.player.nativeSnap = player.BackendSnapshot{State: "ended"}
+	if a.shouldShowPlayerBufferingOverlay() {
+		t.Fatal("ended playback should suppress buffering overlay")
+	}
+
+	// Normal video stream before first frame MUST still show loader while playing.
+	a.player.relaySess = &player.Session{RelayMode: "ffmpeg-hls", AudioOnly: false}
+	a.player.nativeSnap = player.BackendSnapshot{State: "loading", VideoCodec: "h264", Width: 0, Height: 0}
+	if !a.shouldShowPlayerBufferingOverlay() {
+		t.Fatal("initial video load before first frame should show buffering overlay")
+	}
+}
+
+type fakePlayerCaptionWin struct {
+	minClicks, maxClicks, closeClicks int
+	maximized                         bool
+}
+
+func (f *fakePlayerCaptionWin) Minimize()         { f.minClicks++ }
+func (f *fakePlayerCaptionWin) IsMaximized() bool { return f.maximized }
+func (f *fakePlayerCaptionWin) ToggleMaximize()   { f.maxClicks++; f.maximized = !f.maximized }
+func (f *fakePlayerCaptionWin) Close()            { f.closeClicks++ }
+
+func TestPlayerCaptionButtonsStayRightLTRInArabicRTL(t *testing.T) {
+	origHook := playerCaptionSourceHook
+	t.Cleanup(func() { playerCaptionSourceHook = origHook })
+
+	for _, lang := range []string{"English", "العربية"} {
+		a := newApp()
+		a.settings.language = lang
+		a.player.sessionActive = true
+		a.player.channel = model.Channel{model.KeyName: "Al Jazeera", model.KeyURL: "http://example.com/aj.m3u8"}
+		a.player.loadErr = "offline" // keeps top bar visible without needing pointer hover
+
+		win := &fakePlayerCaptionWin{}
+		playerCaptionSourceHook = func(*app) (mygo.WindowButtons, playerCaptionWindow) {
+			return mygo.WindowButtons{End: []string{"minimize", "maximize", "close"}}, win
+		}
+
+		tt := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 900, 520)
+		tt.Frame()
+
+		minLbl := i18n.T(lang, "最小化")
+		maxLbl := i18n.T(lang, "最大化")
+		closeLbl := i18n.T(lang, "关闭窗口")
+		minB, okMin := tt.Find(minLbl)
+		maxB, okMax := tt.Find(maxLbl)
+		closeB, okClose := tt.Find(closeLbl)
+		if !okMin || !okMax || !okClose {
+			t.Fatalf("lang=%s: caption buttons missing: min=%v max=%v close=%v", lang, okMin, okMax, okClose)
+		}
+		if !(minB.X > 450 && minB.X < maxB.X && maxB.X < closeB.X) {
+			t.Fatalf("lang=%s: caption buttons not on physical right edge in LTR order: min=%v max=%v close=%v", lang, minB.X, maxB.X, closeB.X)
+		}
+
+		// Verify clicking each button hits the right action in Arabic RTL as well as English.
+		tt.ClickAt(minB.X+minB.W/2, minB.Y+minB.H/2)
+		tt.Frame()
+		tt.ClickAt(maxB.X+maxB.W/2, maxB.Y+maxB.H/2)
+		tt.Frame()
+		tt.ClickAt(closeB.X+closeB.W/2, closeB.Y+closeB.H/2)
+		tt.Frame()
+		if win.minClicks != 1 || win.maxClicks != 1 || win.closeClicks != 1 {
+			t.Fatalf("lang=%s: caption click counts = (min=%d, max=%d, close=%d), want (1, 1, 1)", lang, win.minClicks, win.maxClicks, win.closeClicks)
+		}
+	}
+}
+
+func TestBufferingOverlayContrastOverWhiteAndBlackFrames(t *testing.T) {
+	compositeOver := func(fg, bg ui.Color) (r, g, b float64) {
+		a := float64(fg.A) / 255.0
+		r = (float64(fg.R)/255.0)*a + (float64(bg.R)/255.0)*(1-a)
+		g = (float64(fg.G)/255.0)*a + (float64(bg.G)/255.0)*(1-a)
+		b = (float64(fg.B)/255.0)*a + (float64(bg.B)/255.0)*(1-a)
+		return r, g, b
+	}
+	lin := func(v float64) float64 {
+		if v <= 0.03928 {
+			return v / 12.92
+		}
+		return math.Pow((v+0.055)/1.055, 2.4)
+	}
+	lum := func(r, g, b float64) float64 {
+		return 0.2126*lin(r) + 0.7152*lin(g) + 0.0722*lin(b)
+	}
+	contrast := func(fg ui.Color, backdrop ui.Color) float64 {
+		sr, sg, sb := compositeOver(playerBufferingScrimBg, backdrop)
+		scrimCol := ui.RGBA(uint8(math.Round(sr*255)), uint8(math.Round(sg*255)), uint8(math.Round(sb*255)), 1)
+		fr, fgC, fb := compositeOver(fg, scrimCol)
+		l1 := lum(fr, fgC, fb)
+		l2 := lum(sr, sg, sb)
+		if l1 < l2 {
+			l1, l2 = l2, l1
+		}
+		return (l1 + 0.05) / (l2 + 0.05)
+	}
+
+	for name, bg := range map[string]ui.Color{
+		"white": ui.Hex("#FFFFFF"),
+		"black": ui.Hex("#000000"),
+	} {
+		if cr := contrast(playerBufferingStatusColor, bg); cr < 4.5 {
+			t.Fatalf("status label contrast over %s frame = %.2f, want >= 4.5", name, cr)
+		}
+		if cr := contrast(playerBufferingSpeedColor, bg); cr < 4.5 {
+			t.Fatalf("speed readout contrast over %s frame = %.2f, want >= 4.5", name, cr)
+		}
+	}
+
+	// Render a live buffering native state and confirm the centered loader mounts.
+	a := newApp()
+	a.player.sessionActive = true
+	a.player.playing = true
+	a.player.nativeActive = true
+	a.player.nativeSurf = newFakeNativePlayerSurface(backendKindAppleplayer)
+	a.player.nativeSnap = player.BackendSnapshot{State: "buffering", BufferingProgress: 42}
+	a.player.channel = model.Channel{model.KeyName: "Live", model.KeyURL: "http://example.com/live.m3u8"}
+	tt := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 800, 480)
+	tt.Frame()
+	if !tt.HasText("正在缓冲 42%") {
+		t.Fatalf("centered buffering loader missing during mid-playback buffering; texts=%v", tt.Texts())
+	}
+}
+
+func TestRollingCatchupASRUsesLiveCaptureOnResume(t *testing.T) {
+	for _, rolling := range []bool{true, false} {
+		name := "bounded archive"
+		if rolling {
+			name = "rolling catchup"
+		}
+		t.Run(name, func(t *testing.T) {
+			a := newApp()
+			a.dispatchFn = func(fn func()) { fn() }
+			a.settings.asrModelName = ""
+			a.player.playing = true
+			a.player.subtitleMode = 2
+			a.player.knownDuration = 30 * time.Minute
+			a.player.lookback = &player.LookBackSession{
+				ProgramStart:        time.Now().Add(-2 * time.Hour),
+				ProgramEnd:          time.Now().Add(-time.Hour),
+				CatchupURL:          "https://example.com/catchup.m3u8",
+				FollowsLiveTimeline: rolling,
+			}
+			pos := 10 * time.Minute
+			a.startCurrentLiveSubtitleSession(pos)
+			if a.player.subSession == nil || a.player.subSessionFinite == rolling {
+				t.Fatalf("ASR session exists = %v, finite = %v", a.player.subSession != nil, a.player.subSessionFinite)
+			}
+			seek, offset := a.liveASRPlaybackOffsets(pos, a.player.subSessionFinite)
+			wantSeek := pos
+			if rolling {
+				wantSeek = 0
+			}
+			if seek != wantSeek || offset != 0 {
+				t.Fatalf("ASR seek = %v, caption offset = %v, want (%v, 0)", seek, offset, wantSeek)
+			}
+		})
+	}
+}
+
+func TestDLNAStopKeepsStagedSeekUntilControllerDetaches(t *testing.T) {
+	tv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, actionName, _ := strings.Cut(strings.Trim(r.Header.Get("SOAPACTION"), `"`), "#")
+		body := ""
+		if actionName == "GetTransportInfo" {
+			body = "<CurrentTransportState>PLAYING</CurrentTransportState>"
+		}
+		_, _ = io.WriteString(w, `<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:`+actionName+`Response xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">`+body+`</u:`+actionName+`Response></s:Body></s:Envelope>`)
+	}))
+	defer tv.Close()
+	a := newApp()
+	a.dlnaCtrl = dlna.NewController(dlna.NewClient(tv.Client()))
+	defer a.dlnaCtrl.Close()
+	jobs := make(chan func(), 8)
+	a.dispatchFn = func(fn func()) { jobs <- fn }
+
+	a.player.channel = model.Channel{
+		model.KeyName:              "Clip",
+		model.KeyURL:               "https://example.com/clip.mp4",
+		model.KeyMediaMode:         "vod",
+		model.KeySourceDirectProxy: "1",
+	}
+	const duration = 24 * time.Minute
+	a.player.knownDuration = duration
+	a.castToDLNADeviceAsync(dlna.Device{ID: "uuid:seek-stop", FriendlyName: "TV", AVTransportURL: tv.URL})
+	publishCast := takeUICompletion(t, jobs)
+	castID := a.dlnaCtrl.ActiveCastID()
+	if castID == 0 || a.player.dlnaStatus.State != dlna.CastPreparing {
+		t.Fatalf("expected a controller cast waiting to publish to the UI, controller = %+v, UI = %+v", a.dlnaCtrl.Status(), a.player.dlnaStatus)
+	}
+
+	allowStop := make(chan struct{})
+	a.testBeforeDLNAStop = func(uint64) { <-allowStop }
+	a.stopDLNACastAsync()
+	a.player.dlnaCastCancel()
+	close(allowStop)
+	publishStop := takeUICompletion(t, jobs)
+	publishCast()
+	publishStop()
+
+	seekable, dur := a.activeDLNACastSeekWindow(false, 0)
+	if a.player.dlnaStatus.State != dlna.CastCasting || a.dlnaCastSeek.ctrlID != castID || !seekable || dur != duration {
+		t.Fatalf("cast after canceled Stop = %v, controller ID = %d, seek window = (%v, %v)", a.player.dlnaStatus.State, a.dlnaCastSeek.ctrlID, seekable, dur)
+	}
+}
+
+func TestDLNAStalkerRelayRefusalReleasesStoppedCastAssertion(t *testing.T) {
+	portal := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("action") {
+		case "create_link":
+			_, _ = io.WriteString(w, `{"js":{"cmd":"ffmpeg https://example.com/news.m3u8"}}`)
+		default:
+			http.Error(w, "unexpected Stalker request", http.StatusBadRequest)
+		}
+	}))
+	defer portal.Close()
+	a := newApp()
+	defer a.dlnaCtrl.Close()
+	jobs := make(chan func(), 8)
+	a.dispatchFn = func(fn func()) { jobs <- fn }
+	cfg := &model.Config{
+		ID: "portal", Type: model.ConfigTypeStalker, RemoteURL: portal.URL + "/c/",
+		Password: "00:1A:79:11:22:33",
+		MetaData: map[string]string{"endpoint": portal.URL + "/portal.php", "token": "fixture-token"},
+	}
+	a.setConfigs([]*model.Config{cfg})
+	a.player.configID = cfg.ID
+	a.player.channel = model.Channel{
+		model.KeyName:              "Portal",
+		model.KeyStalkerCmd:        "ffrt /ch/1",
+		model.KeyHTTPUserAgent:     "Required-Renderer-UA",
+		model.KeySourceDirectProxy: "1",
+	}
+	// The controller has already stopped the previous enhanced cast. Its UI
+	// completion was ignored while a replacement was preparing.
+	a.player.dlnaStatus = dlna.CastStatus{State: dlna.CastCasting, Enhanced: true}
+	a.dlnaCastSeek = dlnaCastSeekState{session: 1, finite: true, duration: time.Hour}
+	a.player.dlnaSeekPos = 0.5
+	releases := 0
+	a.castSleepRelease = func() { releases++ }
+	a.castSleepCastReqID = 1
+	a.dlnaCastGen.Store(1)
+
+	a.castToDLNADeviceAsync(dlna.Device{ID: "uuid:replacement", FriendlyName: "TV"})
+	if a.player.dlnaStatus.State != dlna.CastPreparing {
+		t.Fatal("expected Stalker preflight to reach async preparation")
+	}
+	takeUICompletion(t, jobs)()
+	if a.player.dlnaStatus.State != dlna.CastIdle || !strings.Contains(a.player.dlnaStatus.Error, "当前频道需要经代理访问") {
+		t.Fatalf("expected direct Stalker relay refusal with idle controller, got %+v", a.player.dlnaStatus)
+	}
+	if releases != 1 || a.castSleepRelease != nil || a.dlnaCastSeek.session != 0 || a.player.dlnaSeekPos != 0 {
+		t.Fatalf("refusal released assertion %d times, seek session = %d, position = %v", releases, a.dlnaCastSeek.session, a.player.dlnaSeekPos)
 	}
 }

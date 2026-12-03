@@ -5,6 +5,30 @@ import (
 	"testing"
 )
 
+// TestFrameEpochsDropsNonCanonicalOwners pins Wave-6 BY #1: a frame ID Go would
+// reject as an epoch owner must not survive as an unregistered plain key, and a
+// canonical registered key must replace its plain entry.
+func TestFrameEpochsDropsNonCanonicalOwners(t *testing.T) {
+	epochs := frameEpochs(
+		map[string]uint64{" f1 ": 3, "f2": 4, "f3‮": 5, "": 6},
+		map[string]uint64{" f1 ": 7, "f2": 8},
+	)
+	for _, rejected := range []string{" f1 ", "f3‮", ""} {
+		if _, ok := epochs[rejected]; ok {
+			t.Fatalf("non-canonical frame ID %q kept as a plain key: %v", rejected, epochs)
+		}
+	}
+	if got := epochs[frameEpochKey("f2", 8)]; got != 4 {
+		t.Fatalf("registered epoch = %d, want 4 (%v)", got, epochs)
+	}
+	if _, ok := epochs["f2"]; ok {
+		t.Fatalf("registered frame kept its plain key too: %v", epochs)
+	}
+	if len(epochs) != 1 {
+		t.Fatalf("epoch table = %v, want only the registered key", epochs)
+	}
+}
+
 func TestCollectorClearsDiscardedStreamSlots(t *testing.T) {
 	t.Run("iframe retirement", func(t *testing.T) {
 		c := NewStreamCollector()

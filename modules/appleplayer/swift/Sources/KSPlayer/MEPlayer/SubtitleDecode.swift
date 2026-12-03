@@ -68,8 +68,12 @@ class SubtitleDecode: DecodeProtocol {
             return
         }
         let timestamp = packet.timestamp
-        let start = (packet.timebase.cmtime(for: timestamp) - containerStartTime).seconds
-            + TimeInterval(subtitle.start_display_time) / 1000.0
+        // `AV_NOPTS_VALUE` converts to an invalid CMTime whose `seconds` is
+        // NaN; a NaN cue start poisons the subtitle timeline forever.
+        let packetStart = packet.timebase.cmtime(for: timestamp)
+        let startOffset = packetStart.isNumeric ? (packetStart - containerStartTime).seconds : 0
+        var start = startOffset + TimeInterval(subtitle.start_display_time) / 1000.0
+        if !start.isFinite { start = 0 }
         let timebase = packet.assetTrack.timebase
         var duration = 0.0
         // Keep the cue's span in whole ticks. Converting the duration through
@@ -84,12 +88,19 @@ class SubtitleDecode: DecodeProtocol {
                 durationTicks = Self.ticks(fromMilliseconds: Int64(subtitle.end_display_time), timebase: timebase)
             }
         }
-        if duration == 0, packet.duration != 0 {
-            duration = timebase.cmtime(for: packet.duration).seconds
-            durationTicks = addClamped(
-                packet.duration,
-                Self.ticks(fromMilliseconds: Int64(subtitle.start_display_time), timebase: timebase)
-            )
+        if duration == 0, packet.duration > 0 {
+            let packetDuration = timebase.cmtime(for: packet.duration)
+            if packetDuration.isNumeric {
+                duration = packetDuration.seconds
+                durationTicks = addClamped(
+                    packet.duration,
+                    Self.ticks(fromMilliseconds: Int64(subtitle.start_display_time), timebase: timebase)
+                )
+            }
+        }
+        if !duration.isFinite || duration < 0 {
+            duration = 0
+            durationTicks = 0
         }
         var parts = text(subtitle: subtitle)
         /// 不用preSubtitleFrame来进行更新end。而是插入一个空的字幕来更新字幕。

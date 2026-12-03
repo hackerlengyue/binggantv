@@ -356,10 +356,7 @@ func (x *XtreamClient) FetchSimpleEPG(ctx context.Context, streamID string) ([]X
 	listings := listingsDoc.Array()
 	out := make([]XtreamEPGItem, 0, len(listings))
 	for _, item := range listings {
-		title := xtreamText(item.Get("title"))
-		if decoded, err := base64.StdEncoding.DecodeString(title); err == nil && isPrintableXtreamTitle(decoded) {
-			title = string(decoded)
-		}
+		title := decodeXtreamEPGTitle(xtreamText(item.Get("title")))
 		out = append(out, XtreamEPGItem{
 			ID:             xtreamText(item.Get("id")),
 			Title:          title,
@@ -372,13 +369,32 @@ func (x *XtreamClient) FetchSimpleEPG(ctx context.Context, streamID string) ([]X
 	return out, nil
 }
 
+// decodeXtreamEPGTitle decodes a panel's Base64 EPG title. Panels emit padded
+// and unpadded standard Base64, and URL-safe Base64 whose "-" and "_" alphabet
+// must not be mistaken for plain text. Standard padding is a transport detail,
+// not a different payload; a title that decodes to non-printable bytes keeps
+// its original text.
+func decodeXtreamEPGTitle(title string) string {
+	for _, encoding := range [...]*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	} {
+		if decoded, err := encoding.DecodeString(title); err == nil && isPrintableXtreamTitle(decoded) {
+			return string(decoded)
+		}
+	}
+	return title
+}
+
 func isPrintableXtreamTitle(raw []byte) bool {
 	if len(bytes.TrimSpace(raw)) == 0 || !utf8.Valid(raw) {
 		return false
 	}
 	for len(raw) > 0 {
 		r, size := utf8.DecodeRune(raw)
-		if !unicode.IsPrint(r) {
+		if !unicode.IsPrint(r) && !unicode.IsSpace(r) {
 			return false
 		}
 		raw = raw[size:]
@@ -423,7 +439,7 @@ func (x *XtreamClient) openAPI(ctx context.Context, base, action, stage string) 
 	}
 	if err := netx.DecodeGzipResponse(resp); err != nil {
 		_ = resp.Body.Close()
-		return nil, newXtreamError(model.ErrKindNetwork, stage, classifyXtreamTransportError(err), "", err)
+		return nil, newXtreamError(model.ErrKindNetwork, stage, classifyXtreamTransportError(err), "", scrubURLError(err))
 	}
 	return resp, nil
 }
@@ -443,7 +459,7 @@ func (x *XtreamClient) getAPI(ctx context.Context, base, action, stage string) (
 		} else if isDownloadTimeout(err) {
 			reason = XtreamReasonTimeout
 		}
-		return nil, newXtreamError(model.ErrKindNetwork, stage, reason, "", err)
+		return nil, newXtreamError(model.ErrKindNetwork, stage, reason, "", scrubURLError(err))
 	}
 	raw = stripUTF8BOM(raw)
 	if len(raw) == 0 && stage != "categories" {
@@ -572,7 +588,9 @@ func (x *XtreamClient) decodeLiveStreamsWithZone(
 			return newXtreamError(model.ErrKindInvalidContent, "channels", XtreamReasonIncompatibleData, "Xtream 频道列表体积超过上限", errPlaylistTooLarge)
 		}
 		if lr.err != nil {
-			return newXtreamError(model.ErrKindNetwork, "channels", classifyXtreamTransportError(lr.err), "", lr.err)
+			// The response body may fail with a wrapped *url.Error that still
+			// names the player_api.php account URL; scrub before attaching.
+			return newXtreamError(model.ErrKindNetwork, "channels", classifyXtreamTransportError(lr.err), "", scrubURLError(lr.err))
 		}
 		return newXtreamError(model.ErrKindInvalidContent, "channels", XtreamReasonInvalidJSON, fallbackDetail, parseErr)
 	}
@@ -705,7 +723,7 @@ func (x *XtreamClient) decodeLiveStreamsWithZone(
 		return nil, nil, newXtreamError(model.ErrKindInvalidContent, "channels", XtreamReasonIncompatibleData, "Xtream 频道列表体积超过上限", errPlaylistTooLarge)
 	}
 	if lr.err != nil {
-		return nil, nil, newXtreamError(model.ErrKindNetwork, "channels", classifyXtreamTransportError(lr.err), "", lr.err)
+		return nil, nil, newXtreamError(model.ErrKindNetwork, "channels", classifyXtreamTransportError(lr.err), "", scrubURLError(lr.err))
 	}
 	return channels, usedCats, nil
 }
@@ -1061,6 +1079,24 @@ func normalizeXtreamOutputExt(raw string) string {
 	return ""
 }
 
+// xtreamCatchupZoneName accepts the subset of IANA timezone names that is safe
+// to embed verbatim in a catchup formatter suffix. "Local" is excluded because
+// the panel's wall clock, not this device's, is what the catchup URL encodes.
+func xtreamCatchupZoneName(name string) bool {
+	if name == "" || len(name) > 64 || strings.EqualFold(name, "local") {
+		return false
+	}
+	for _, r := range name {
+		switch {
+		case r >= 'A' && r <= 'Z', r >= 'a' && r <= 'z':
+		case r >= '0' && r <= '9', r == '/', r == '_', r == '-', r == '+':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func xtreamCatchupZone(serverInfo ojson.Result) string {
 	timestamp, timestampErr := strconv.ParseInt(xtreamText(serverInfo.Get("timestamp_now")), 10, 64)
 	name := xtreamText(serverInfo.Get("timezone"))
@@ -1070,14 +1106,14 @@ func xtreamCatchupZone(serverInfo ojson.Result) string {
 		}
 		return xtreamOffsetSuffix(offset)
 	}
-	if name != "" && name != "Local" {
-		if location, err := time.LoadLocation(name); err == nil {
-			at := time.Now()
-			if timestampErr == nil {
-				at = time.Unix(timestamp, 0)
-			}
-			_, offset := at.In(location).Zone()
-			return xtreamOffsetSuffix(int64(offset))
+	if xtreamCatchupZoneName(name) {
+		if _, err := time.LoadLocation(name); err == nil {
+			// Keep the IANA name in the template instead of a resolved offset.
+			// Catchup URLs outlive the catalog fetch: formatting in the named
+			// zone follows its DST rules for the replayed programme's own date,
+			// while a frozen offset silently shifts requests by an hour across
+			// every transition.
+			return "|" + name
 		}
 	}
 	if timestampErr != nil {

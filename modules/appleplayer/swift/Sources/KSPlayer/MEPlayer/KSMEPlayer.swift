@@ -119,17 +119,35 @@ public class KSMEPlayer: NSObject {
 
     public var playbackRate: Float = 1 {
         didSet {
+            // NaN, zero and negative values wedge the render synchronizer and
+            // make `atempo` fail to configure, so keep the last usable rate.
+            guard playbackRate.isFinite, playbackRate > 0 else {
+                KSLog("[player] ignoring invalid playbackRate \(playbackRate)")
+                playbackRate = oldValue
+                return
+            }
+            if audioOutput is AudioUnitPlayer {
+                // FFmpeg's `atempo` filter accepts 0.5...100; normalize the
+                // player rate to the same effective range so video, audio
+                // output, `atempo`, and published `playbackRate` always agree.
+                let effectiveRate = min(100, max(0.5, playbackRate))
+                if playbackRate != effectiveRate {
+                    playbackRate = effectiveRate
+                }
+            }
             playerItem.setVideoPlaybackRate(playbackRate)
             if playbackRate != audioOutput.playbackRate {
                 audioOutput.playbackRate = playbackRate
                 if audioOutput is AudioUnitPlayer {
-                    var audioFilters = options.audioFilters.filter {
-                        !$0.hasPrefix("atempo=")
+                    options.updateAudioFilters { filters in
+                        var filters = filters.filter {
+                            !$0.hasPrefix("atempo=")
+                        }
+                        if playbackRate != 1 {
+                            filters.append("atempo=\(playbackRate)")
+                        }
+                        return filters
                     }
-                    if playbackRate != 1 {
-                        audioFilters.append("atempo=\(playbackRate)")
-                    }
-                    options.audioFilters = audioFilters
                 }
             }
         }
@@ -157,10 +175,14 @@ public class KSMEPlayer: NSObject {
         }
     }
 
-    public required init(url: URL, options: KSOptions) {
+    public required convenience init(url: URL, options: KSOptions) {
+        self.init(url: url, options: options, audioOutput: KSOptions.audioPlayerType.init())
+    }
+
+    init(url: URL, options: KSOptions, audioOutput: AudioOutput) {
         KSOptions.setAudioSession()
         self.url = url
-        audioOutput = KSOptions.audioPlayerType.init()
+        self.audioOutput = audioOutput
         playerItem = MEPlayerItem(url: url, options: options)
         if options.videoDisable {
             videoOutput = nil

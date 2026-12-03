@@ -2,6 +2,7 @@ package scan
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,6 +21,7 @@ import (
 	"time"
 
 	"binggantv/internal/model"
+	"binggantv/internal/source"
 )
 
 func TestExpandTemplate(t *testing.T) {
@@ -717,5 +719,105 @@ func TestMediaMetadataExcludesAudioCoverArt(t *testing.T) {
 	meta, err := parseMediaMetadata(ProbeMetadata{}, data)
 	if err != nil || meta.Codec != "mp3" || meta.DPI != "" || meta.Width != 0 || meta.Height != 0 || meta.AudioLayout != "2 channels" {
 		t.Fatalf("audio metadata = %+v, %v", meta, err)
+	}
+}
+
+func TestHTTPProbeRetriesPartialGzipChecksumBeyond4KiB(t *testing.T) {
+	gzipBytes := func(raw []byte) []byte {
+		var buf bytes.Buffer
+		zw := gzip.NewWriter(&buf)
+		if _, err := zw.Write(raw); err != nil {
+			t.Fatalf("gzip write: %v", err)
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatalf("gzip close: %v", err)
+		}
+		return buf.Bytes()
+	}
+
+	// Build a >4 KiB comment preamble so netx.DoHTTPProbe's 4 KiB sample peek
+	// succeeds without hitting the corrupted gzip trailer, leaving checkHTTPMediaWithRange
+	// to encounter gzip.ErrChecksum while scanning for an HLS directive.
+	preamble := "#EXTM3U\n" + strings.Repeat("# padding-comment-line-for-gzip-range-retry-regression-test\n", 140)
+	fullPlaylist := preamble + "#EXT-X-TARGETDURATION:10\n#EXTINF:10,\nseg0.ts\n"
+
+	badRangeGzip := gzipBytes([]byte(preamble))
+	badRangeGzip[len(badRangeGzip)-1] ^= 0xff // damage gzip trailer -> gzip.ErrChecksum
+	goodFullGzip := gzipBytes([]byte(fullPlaylist))
+
+	var calls atomic.Int32
+	var sawRange, sawNoRange atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		w.Header().Set("Content-Encoding", "gzip")
+		if r.Header.Get("Range") != "" {
+			sawRange.Store(true)
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(badRangeGzip)-1, len(goodFullGzip)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(badRangeGzip)
+			return
+		}
+		sawNoRange.Store(true)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(goodFullGzip)
+	}))
+	defer srv.Close()
+
+	meta, err := HTTPProbe(t.Context(), srv.Client(), srv.URL+"/live.m3u8", "", nil)
+	if err != nil {
+		t.Fatalf("HTTPProbe failed instead of retrying without Range on gzip.ErrChecksum: %v", err)
+	}
+	if meta.StatusCode != http.StatusOK {
+		t.Fatalf("StatusCode = %d, want 200 after retry", meta.StatusCode)
+	}
+	if got := calls.Load(); got != 2 || !sawRange.Load() || !sawNoRange.Load() {
+		t.Fatalf("calls=%d sawRange=%v sawNoRange=%v, want 2 calls (Range then no-Range)", got, sawRange.Load(), sawNoRange.Load())
+	}
+
+	// Explicit caller Range must not be stripped/retried automatically.
+	calls.Store(0)
+	if _, err := HTTPProbe(t.Context(), srv.Client(), srv.URL+"/live.m3u8", "", map[string]string{"Range": "bytes=0-65535"}); err == nil {
+		t.Fatal("expected explicit Range request with corrupted gzip trailer to fail without retry")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("explicit Range calls = %d, want 1", got)
+	}
+}
+
+// TestEnhancedRelayedProbeUsesOriginalProxyWithoutBridge pins Wave-7 R2-C6:
+// Go HTTP upstream clients receive the original normalized proxy, so a relayed
+// probe never inserts the ephemeral FFprobe bridge endpoint into the
+// process-global pooled transport cache.
+func TestEnhancedRelayedProbeUsesOriginalProxyWithoutBridge(t *testing.T) {
+	ffprobe := fakeFFprobe(t, `{"streams":[{"codec_type":"video","width":1280,"height":720}]}`)
+	baseline := source.PooledHTTPTransportKeys()
+	baselineSet := make(map[string]struct{}, len(baseline))
+	for _, key := range baseline {
+		baselineSet[key] = struct{}{}
+	}
+	cfg := scanConfig("http://media.example.test/(1-1)")
+	cfg.Mode = ModeEnhanced
+	cfg.FFprobePath = ffprobe
+	cfg.ProxyURL = "socks5://127.0.0.1:1"
+	cfg.Headers = map[string]string{"Authorization": "Bearer fixture"}
+	results, phase, err := Run(t.Context(), cfg, nil)
+	if err != nil || phase != PhaseCompleted || len(results) != 1 || !results[0].Reachable {
+		t.Fatalf("enhanced run = %v, %v, %v", results, phase, err)
+	}
+	usedProxy := false
+	for _, key := range source.PooledHTTPTransportKeys() {
+		if _, existed := baselineSet[key]; existed {
+			continue
+		}
+		if strings.Contains(key, "kankan@") {
+			t.Fatalf("relayed probe inserted the ephemeral FFprobe bridge: %q", key)
+		}
+		if strings.Contains(key, "socks5://127.0.0.1:1") {
+			usedProxy = true
+		}
+	}
+	if !usedProxy {
+		t.Fatalf("relayed probe did not reach the configured proxy; pool = %v", source.PooledHTTPTransportKeys())
 	}
 }

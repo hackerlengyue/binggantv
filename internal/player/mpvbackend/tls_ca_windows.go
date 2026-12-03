@@ -34,6 +34,9 @@ var windowsRootPEM = sync.OnceValue(func() []byte {
 			}
 			return nil
 		}
+		if cert == nil || cert.EncodedCert == nil || cert.Length == 0 {
+			continue
+		}
 		der := unsafe.Slice(cert.EncodedCert, cert.Length)
 		_ = pem.Encode(&bundle, &pem.Block{Type: "CERTIFICATE", Bytes: der})
 	}

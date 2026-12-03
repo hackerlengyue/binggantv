@@ -718,6 +718,11 @@ const (
 	langSpanish              = "es"
 	langRussian              = "ru"
 	langArabic               = "ar"
+	// langCantonese is a spoken source language (yue) rather than one of the
+	// APTV target choices. Keeping it canonical lets every provider mapper
+	// translate it to a code it actually accepts instead of passing the
+	// friendly name "cantonese" through.
+	langCantonese = "yue"
 )
 
 // languageAliases maps lower-case friendly names and legacy tags onto the
@@ -747,10 +752,16 @@ var languageAliases = map[string]string{
 	// 繁體中文-香港 Traditional Chinese (Hong Kong)
 	"zh-hk": langTraditionalChineseHK, "zh-hant-hk": langTraditionalChineseHK,
 	"zh-mo": langTraditionalChineseHK, "zh-hant-mo": langTraditionalChineseHK,
-	"hk": langTraditionalChineseHK, "cantonese": langTraditionalChineseHK,
+	"hk":      langTraditionalChineseHK,
 	"繁體中文-香港": langTraditionalChineseHK, "繁体中文-香港": langTraditionalChineseHK,
 	"繁體中文(香港)": langTraditionalChineseHK, "繁体中文(香港)": langTraditionalChineseHK,
-	"香港中文": langTraditionalChineseHK, "粤语": langTraditionalChineseHK, "粵語": langTraditionalChineseHK,
+	"香港中文": langTraditionalChineseHK,
+
+	// 粤语 Cantonese. This is a spoken language, not written Traditional
+	// Chinese: the ASR models identify it as "yue", and translating it as
+	// zh-Hant-HK would claim a different source than the audio actually is.
+	"yue": langCantonese, "cantonese": langCantonese,
+	"粤语": langCantonese, "粵語": langCantonese,
 
 	// English
 	"en": langEnglish, "en-us": langEnglish, "en-gb": langEnglish, "en-au": langEnglish,
@@ -842,6 +853,9 @@ func microsoftLanguage(code string) string {
 		return "zh-Hans"
 	case langTraditionalChineseTW, langTraditionalChineseHK:
 		return "zh-Hant"
+	case langCantonese:
+		// Microsoft supports Cantonese under its own yue code.
+		return "yue"
 	default:
 		return canonical
 	}
@@ -855,6 +869,10 @@ func googleLanguage(code string) string {
 		return "zh-CN"
 	case langTraditionalChineseTW, langTraditionalChineseHK:
 		return "zh-TW"
+	case langCantonese:
+		// Google supports Cantonese (yue) as its own language code; mapping it
+		// to zh-TW would translate it as Mandarin written in Traditional script.
+		return "yue"
 	default:
 		return canonical
 	}
@@ -881,7 +899,9 @@ func deepLLanguage(code string, target bool) string {
 		switch canonical {
 		case langSimplifiedChinese:
 			return "ZH-HANS"
-		case langTraditionalChineseTW, langTraditionalChineseHK:
+		case langTraditionalChineseTW, langTraditionalChineseHK, langCantonese:
+			// DeepL has no Cantonese target; written Traditional Chinese is the
+			// closest supported output, so a Cantonese source is never rejected.
 			return "ZH-HANT"
 		}
 		switch strings.ToUpper(canonical) {
@@ -900,7 +920,9 @@ func deepLLanguage(code string, target bool) string {
 		return "EN"
 	case "PT-PT", "PT-BR":
 		return "PT"
-	case "ZH", "ZH-HANS", "ZH-HANT", "ZH-HANT-TW", "ZH-HANT-HK":
+	case "ZH", "ZH-HANS", "ZH-HANT", "ZH-HANT-TW", "ZH-HANT-HK", "YUE":
+		// DeepL accepts a single Chinese source code and has no Cantonese
+		// code; sending YUE would make the API reject the request.
 		return "ZH"
 	default:
 		return strings.ToUpper(canonical)
@@ -1092,6 +1114,9 @@ func tencentLanguage(code string) string {
 		return "zh"
 	case langTraditionalChineseTW, langTraditionalChineseHK:
 		return "zh-TW"
+	case langCantonese:
+		// Tencent TMT exposes Cantonese as its own yue code.
+		return "yue"
 	default:
 		base, _, _ := strings.Cut(canonical, "-")
 		return strings.ToLower(base)
@@ -1170,7 +1195,10 @@ func mtranserverLanguage(code string) string {
 		return "auto"
 	}
 	switch canonical := canonicalLanguage(code); canonical {
-	case langTraditionalChineseTW, langTraditionalChineseHK:
+	case langTraditionalChineseTW, langTraditionalChineseHK, langCantonese:
+		// MTranServer exposes one Traditional Chinese code and has no Cantonese
+		// code of its own; Cantonese subtitles are written in Traditional
+		// characters, so this keeps them translatable instead of unsupported.
 		return "zh-Hant"
 	default:
 		return canonical

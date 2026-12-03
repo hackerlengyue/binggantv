@@ -25,20 +25,24 @@ var (
 	getFileInformationByHandle = windows.GetFileInformationByHandle
 	getFileInformationByEx     = windows.GetFileInformationByHandleEx
 	setFileInformationByHandle = windows.SetFileInformationByHandle
-	linkFileFn                 = os.Link
+	linkFileFn                 = linkFromHandle
 	moveFileExFn               = windows.MoveFileEx
 	fullPathFn                 = windows.FullPath
 )
 
-type replaceRollbackError struct{ error }
+// rollbackFailureError marks an error whose rollback already failed. Retry
+// must stop immediately: reopening the file cannot restore the original state
+// (for example a read-only attribute that was cleared but could not be put
+// back), so blind retries only repeat the damage.
+type rollbackFailureError struct{ error }
 
-func (e *replaceRollbackError) Unwrap() error { return e.error }
+func (e *rollbackFailureError) Unwrap() error { return e.error }
 
 // Retry allows a scanner or another reader a bounded time to release a handle.
 func Retry(change func() error) error {
 	for delay := 10 * time.Millisecond; ; delay *= 2 {
 		err := change()
-		var rollback *replaceRollbackError
+		var rollback *rollbackFailureError
 		if err == nil || errors.As(err, &rollback) || delay > 160*time.Millisecond ||
 			!(errors.Is(err, windows.ERROR_SHARING_VIOLATION) || errors.Is(err, windows.ERROR_LOCK_VIOLATION) ||
 				errors.Is(err, windows.ERROR_DELETE_PENDING) || errors.Is(err, windows.ERROR_ACCESS_DENIED)) {
@@ -96,9 +100,12 @@ func ReplaceIn(root *os.Root, src, dst string) error {
 // Remove deletes path, retrying brief sharing violations and, when the file
 // system refuses an ordinary delete because the file is read-only, clearing the
 // read-only attribute through the same open handle that performs the deletion.
-// os.Remove fails with ERROR_ACCESS_DENIED for a read-only file on Windows, so
-// a cache or logo file marked read-only by an older process or a backup tool
-// could otherwise never be deleted.
+// The delete always runs through one handle opened relative to the parent
+// directory: Go's path-based delete clears FILE_ATTRIBUTE_READONLY itself in
+// its legacy fallback and, when that delete then fails, leaves the surviving
+// file writable with no way for us to restore the original attribute. Owning
+// the handle keeps the original attributes (and the rollback that puts them
+// back) with this package.
 func Remove(path string) error {
 	root, err := os.OpenRoot(filepath.Dir(path))
 	if err != nil {
@@ -109,58 +116,109 @@ func Remove(path string) error {
 }
 
 func removeIn(root *os.Root, name string) error {
-	return removeInWith(root, name, func(r *os.Root, name string) error { return r.Remove(name) })
+	return Retry(func() error { return removeThroughHandle(root, name) })
 }
 
-// removeInWith is removeIn with the ordinary delete injectable. Tests use it to
-// force access-denied removals so the removeReadOnly fallback runs even on
-// Windows versions whose own os.Remove already clears FILE_ATTRIBUTE_READONLY.
-func removeInWith(root *os.Root, name string, remove func(*os.Root, string) error) error {
-	return Retry(func() error {
-		err := remove(root, name)
-		if err == nil || !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
-			return err
-		}
-		return removeReadOnly(root, name)
-	})
-}
-
-// removeReadOnly deletes name through an open handle instead of by path. The
-// handle is verified non-directory and is opened without following a reparse
-// point, and the delete uses FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE so the
-// read-only attribute never needs to be cleared on a file that survives a
-// failed delete. FILE_WRITE_ATTRIBUTES is part of the access mask because the
-// MS-FSA disposition check requires it to honour that flag; opening with only
-// DELETE makes some file systems return STATUS_CANNOT_DELETE for a read-only
-// file, and SYNCHRONIZE is required by FILE_SYNCHRONOUS_IO_NONALERT.
-func removeReadOnly(root *os.Root, name string) error {
+// removeThroughHandle deletes name through a handle opened relative to root.
+// The handle never follows a reparse point and must name a regular file, so a
+// directory, symlink or other non-thumbnail entry is refused rather than
+// unlinked. The read-only attribute is captured from that same handle, which
+// means the rollback below always sees the attributes the file actually had.
+func removeThroughHandle(root *os.Root, name string) error {
 	if !filepath.IsLocal(name) || name != filepath.Base(name) {
 		return os.ErrInvalid
 	}
+	handle, err := openFileHandle(root, name, windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE)
+	if err != nil {
+		return removeError(name, err)
+	}
+	defer func() { _ = ntCloseHandle(handle) }()
+	return deleteThroughHandle(name, handle)
+}
+
+// openFileHandle opens name relative to root for access without following a
+// reparse point, requiring a regular file. The FILE_WRITE_ATTRIBUTES access is
+// required by the MS-FSA disposition check for
+// FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE and by the legacy fallback that
+// clears and restores the read-only bit; SYNCHRONIZE is required by
+// FILE_SYNCHRONOUS_IO_NONALERT. Shared read/write/delete lets a scanner, an
+// antivirus filter or another cache reader keep its own handle open.
+func openFileHandle(root *os.Root, name string, access uint32) (windows.Handle, error) {
+	if !filepath.IsLocal(name) || name != filepath.Base(name) {
+		return 0, os.ErrInvalid
+	}
 	dir, err := root.Open(".")
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer dir.Close()
 	ntName, err := windows.NewNTUnicodeString(name)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	attr := windows.OBJECT_ATTRIBUTES{RootDirectory: windows.Handle(dir.Fd()), ObjectName: ntName, Attributes: windows.OBJ_CASE_INSENSITIVE}
 	attr.Length = uint32(unsafe.Sizeof(attr))
 	var status windows.IO_STATUS_BLOCK
 	var handle windows.Handle
-	err = ntCreateFile(&handle, windows.DELETE|windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE, &attr, &status, nil, 0,
+	err = ntCreateFile(&handle, access, &attr, &status, nil, 0,
 		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, windows.FILE_OPEN,
 		windows.FILE_OPEN_REPARSE_POINT|windows.FILE_NON_DIRECTORY_FILE|windows.FILE_SYNCHRONOUS_IO_NONALERT, 0, 0)
 	if err != nil {
+		return 0, err
+	}
+	return handle, nil
+}
+
+// deleteThroughHandle marks the file the handle refers to for deletion. It
+// first uses POSIX disposition so a delete-sharing reader can keep reading
+// after the name is unlinked. IGNORE_READONLY_ATTRIBUTE avoids an attribute
+// change on file systems that support it. FAT32, exFAT, SMB shares and Windows < 10 1709
+// reject that class or flag, so the legacy class is tried after clearing
+// FILE_ATTRIBUTE_READONLY through this same handle; the original attributes are
+// restored if the legacy delete still fails. Every failure path joins the
+// errors that caused it, and a failed restore is marked as a rollback failure
+// so Retry stops instead of reopening a file whose attribute state it can no
+// longer recover.
+func deleteThroughHandle(name string, handle windows.Handle) error {
+	var status windows.IO_STATUS_BLOCK
+	flags := uint32(windows.FILE_DISPOSITION_DELETE | windows.FILE_DISPOSITION_POSIX_SEMANTICS | windows.FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE)
+	err := ntSetInformationFile(handle, &status, (*byte)(unsafe.Pointer(&flags)), uint32(unsafe.Sizeof(flags)), windows.FileDispositionInformationEx)
+	if err == nil {
+		return nil
+	}
+	if !unsupportedRenameSemantics(err) && !statusIs(err, windows.STATUS_ACCESS_DENIED) && !statusIs(err, windows.STATUS_CANNOT_DELETE) {
 		return removeError(name, err)
 	}
-	defer ntCloseHandle(handle)
-	flags := uint32(windows.FILE_DISPOSITION_DELETE | windows.FILE_DISPOSITION_IGNORE_READONLY_ATTRIBUTE)
-	const fileDispositionInformationEx = 64
-	err = ntSetInformationFile(handle, &status, (*byte)(unsafe.Pointer(&flags)), uint32(unsafe.Sizeof(flags)), fileDispositionInformationEx)
-	return removeError(name, err)
+	var basic fileBasicInfo
+	if infoErr := getFileInformationByEx(handle, windows.FileBasicInfo, (*byte)(unsafe.Pointer(&basic)), uint32(unsafe.Sizeof(basic))); infoErr != nil {
+		// The Ex disposition failure explains why the delete failed; the
+		// attribute read explains why no rollback path was available.
+		return errors.Join(removeError(name, err), removeError(name, infoErr))
+	}
+	original := basic.fileAttributes
+	cleared := original&windows.FILE_ATTRIBUTE_READONLY != 0
+	if cleared {
+		payload := fileBasicInfo{fileAttributes: original &^ windows.FILE_ATTRIBUTE_READONLY}
+		if payload.fileAttributes == 0 {
+			payload.fileAttributes = windows.FILE_ATTRIBUTE_NORMAL
+		}
+		if setErr := setFileInformationByHandle(handle, windows.FileBasicInfo, (*byte)(unsafe.Pointer(&payload)), uint32(unsafe.Sizeof(payload))); setErr != nil {
+			return errors.Join(removeError(name, err), removeError(name, setErr))
+		}
+	}
+	var deleteFlag byte = 1
+	if legacyErr := ntSetInformationFile(handle, &status, &deleteFlag, 1, windows.FileDispositionInformation); legacyErr != nil {
+		if cleared {
+			restore := fileBasicInfo{fileAttributes: original}
+			if restoreErr := setFileInformationByHandle(handle, windows.FileBasicInfo, (*byte)(unsafe.Pointer(&restore)), uint32(unsafe.Sizeof(restore))); restoreErr != nil {
+				// The file survives with its read-only attribute stripped: a
+				// retry cannot restore what the failed rollback already lost.
+				return &rollbackFailureError{errors.Join(removeError(name, legacyErr), restoreErr)}
+			}
+		}
+		return removeError(name, legacyErr)
+	}
+	return nil
 }
 
 // A read-only destination needs FILE_RENAME_IGNORE_READONLY_ATTRIBUTE. Clearing the
@@ -256,7 +314,7 @@ func replaceReadOnly(root *os.Root, src, dst string) error {
 	if retryErr != nil {
 		renameErr := renameError(src, dst, retryErr)
 		if restoreErr := restoreDestinationReadOnly(root, dst, original); restoreErr != nil {
-			return &replaceRollbackError{errors.Join(renameErr, restoreErr)}
+			return &rollbackFailureError{errors.Join(renameErr, restoreErr)}
 		}
 		return renameErr
 	}
@@ -460,11 +518,78 @@ func normalizeWindowsLongPath(path string) (string, error) {
 // fails when dst exists. Both paths are normalized to extended-length form
 // before calling MoveFileEx so long paths remain supported on fallback volumes.
 func RestoreNoClobber(src, dst string) error {
-	if err := linkFileFn(src, dst); err == nil {
-		return os.Remove(src)
-	} else if !errors.Is(err, windows.ERROR_NOT_SUPPORTED) && !errors.Is(err, windows.ERROR_INVALID_FUNCTION) {
+	srcRoot, err := os.OpenRoot(filepath.Dir(src))
+	if err != nil {
+		return &os.LinkError{Op: "restore", Old: src, New: dst, Err: err}
+	}
+	defer srcRoot.Close()
+
+	name := filepath.Base(src)
+	var handle windows.Handle
+	err = Retry(func() error {
+		var openErr error
+		handle, openErr = openFileHandle(srcRoot, name, windows.FILE_READ_ATTRIBUTES|windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE)
+		return removeError(src, openErr)
+	})
+	if err != nil {
+		return &os.LinkError{Op: "restore", Old: src, New: dst, Err: err}
+	}
+	// Keep the source handle open through publication and cleanup so its file
+	// identity cannot be reused even if another writer removes both names.
+	defer func() {
+		if handle != 0 {
+			_ = ntCloseHandle(handle)
+		}
+	}()
+	linked, err := regularFileIdentity(handle)
+	if err != nil {
+		return &os.LinkError{Op: "restore", Old: src, New: dst, Err: err}
+	}
+	err = Retry(func() error { return linkFileFn(handle, dst) })
+	if err == nil {
+		err = Retry(func() error { return removeIfIdentity(srcRoot, name, linked) })
+		if err != nil && !os.IsNotExist(err) {
+			return &os.LinkError{Op: "restore", Old: src, New: dst, Err: err}
+		}
+		return nil
+	}
+	if !errors.Is(err, windows.ERROR_NOT_SUPPORTED) && !errors.Is(err, windows.ERROR_INVALID_FUNCTION) {
+		return &os.LinkError{Op: "restore", Old: src, New: dst, Err: err}
+	}
+	_ = ntCloseHandle(handle)
+	handle = 0
+	return moveRestoreNoClobber(src, dst)
+}
+
+func linkFromHandle(handle windows.Handle, dst string) error {
+	dir, err := os.Open(filepath.Dir(dst))
+	if err != nil {
 		return err
 	}
+	defer dir.Close()
+	// FILE_LINK_INFORMATION uses the same layout as FILE_RENAME_INFORMATION.
+	// Its initial ReplaceIfExists field is false and the name is relative
+	// to the open destination directory.
+	buf, err := buildRenameInfo(windows.Handle(dir.Fd()), filepath.Base(dst), 0)
+	if err != nil {
+		return err
+	}
+	const fileLinkInformation = 11
+	var status windows.IO_STATUS_BLOCK
+	err = ntSetInformationFile(handle, &status, &buf[0], uint32(len(buf)), fileLinkInformation)
+	if statusIs(err, windows.STATUS_INVALID_INFO_CLASS) || statusIs(err, windows.STATUS_NOT_IMPLEMENTED) {
+		return windows.ERROR_NOT_SUPPORTED
+	}
+	if statusIs(err, windows.STATUS_OBJECT_NAME_COLLISION) {
+		return os.ErrExist
+	}
+	if nt, ok := err.(windows.NTStatus); ok {
+		return nt.Errno()
+	}
+	return err
+}
+
+func moveRestoreNoClobber(src, dst string) error {
 	normSrc, err := normalizeWindowsLongPath(src)
 	if err != nil {
 		return &os.LinkError{Op: "restore", Old: src, New: dst, Err: err}
@@ -481,10 +606,46 @@ func RestoreNoClobber(src, dst string) error {
 	if err != nil {
 		return &os.LinkError{Op: "restore", Old: src, New: dst, Err: err}
 	}
-	if err := moveFileExFn(from, to, 0); err != nil {
+	if err := Retry(func() error { return moveFileExFn(from, to, 0) }); err != nil {
 		return &os.LinkError{Op: "restore", Old: src, New: dst, Err: err}
 	}
 	return nil
+}
+
+// removeIfIdentity opens name relative to root for deletion, verifies through
+// that exact handle that it still names the linked file, and deletes through
+// the same handle. A name now holding a different file is left untouched, and
+// a name that cannot be verified (a directory, or a handle whose identity
+// cannot be read) is skipped: this cleanup is optional once dst is published.
+func removeIfIdentity(root *os.Root, name string, linked destinationFileIdentity) error {
+	handle, err := openFileHandle(root, name, windows.DELETE|windows.FILE_READ_ATTRIBUTES|windows.FILE_WRITE_ATTRIBUTES|windows.SYNCHRONIZE)
+	if err != nil {
+		if statusIs(err, windows.STATUS_FILE_IS_A_DIRECTORY) {
+			return nil
+		}
+		return removeError(name, err)
+	}
+	defer func() { _ = ntCloseHandle(handle) }()
+	current, err := regularFileIdentity(handle)
+	if err != nil || current != linked {
+		return nil
+	}
+	return deleteThroughHandle(name, handle)
+}
+
+func regularFileIdentity(handle windows.Handle) (destinationFileIdentity, error) {
+	var info windows.ByHandleFileInformation
+	if err := getFileInformationByHandle(handle, &info); err != nil {
+		return destinationFileIdentity{}, err
+	}
+	if info.FileAttributes&(windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+		return destinationFileIdentity{}, os.ErrInvalid
+	}
+	return destinationFileIdentity{
+		volumeSerial: info.VolumeSerialNumber,
+		fileIndexHi:  info.FileIndexHigh,
+		fileIndexLo:  info.FileIndexLow,
+	}, nil
 }
 
 // RestoreNoClobberWithCopyCheckpoint publishes a synced staging file. Windows

@@ -3,6 +3,9 @@ package main
 import (
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
 
 	"binggantv/internal/model"
 	"binggantv/internal/store"
@@ -1256,4 +1259,250 @@ func TestEditChannelConcurrentFusionEnableWithConflictingExplicitVideoRejects(t 
 		}
 		checkUntouched(t, mustStoredConfig(t, a.store, cfg.ID).Channels[0])
 	})
+}
+
+func TestIsHLSSingleStreamSnippet(t *testing.T) {
+	hlsMedia := "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:10\n#EXTINF:10,\nseg.ts\n#EXT-X-ENDLIST\n"
+	if !isHLSSingleStreamSnippet(hlsMedia) {
+		t.Fatal("HLS media playlist should be rejected as a channel list")
+	}
+	hlsMaster := "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000\nlow/index.m3u8\n"
+	if !isHLSSingleStreamSnippet(hlsMaster) {
+		t.Fatal("HLS master playlist should be rejected as a channel list")
+	}
+	iptv := "#EXTM3U\n#EXTINF:-1 tvg-id=\"c1\" group-title=\"News\",Channel 1\nhttp://example.com/live.m3u8\n"
+	if isHLSSingleStreamSnippet(iptv) {
+		t.Fatal("IPTV channel list must stay accepted")
+	}
+	if isHLSSingleStreamSnippet("http://example.com/live.m3u8") {
+		t.Fatal("a bare URL must stay accepted")
+	}
+}
+
+func TestEPGSourceStateDetectsDirectProxyToggle(t *testing.T) {
+	cfg := &model.Config{
+		ID:        "epg-direct-toggle",
+		Type:      model.ConfigTypeRemote,
+		RemoteURL: "https://example.com/list.m3u",
+		EPGURL:    "https://example.com/epg.xml",
+		ProxyID:   "",
+	}
+	before := captureEPGSourceState(cfg)
+	cfg.SetDirectProxy(true)
+	afterDirect := captureEPGSourceState(cfg)
+	if before.sameAs(afterDirect) {
+		t.Fatal("epgSourceState failed to detect default proxy -> Direct switch (ProxyID remained empty)")
+	}
+	cfg.SetDirectProxy(false)
+	afterDefault := captureEPGSourceState(cfg)
+	if !before.sameAs(afterDefault) {
+		t.Fatal("epgSourceState should match again after switching Direct -> default proxy")
+	}
+}
+
+func TestLANUploadCommitPublishesAfterModalClosed(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	a := newAppWithStore(st)
+	dispatchCh := make(chan func(), 16)
+	a.dispatchFn = func(fn func()) { dispatchCh <- fn }
+
+	cfg := &model.Config{
+		ID:       "lan-committed-after-close",
+		Type:     model.ConfigTypeLocal,
+		Title:    "LAN Upload",
+		Channels: []model.Channel{{model.KeyName: "CCTV-1", model.KeyURL: "http://example.com/1.m3u8"}},
+	}
+	prepared, err := store.PrepareConfigSaveNormalized(cfg)
+	if err != nil {
+		t.Fatalf("prepare config: %v", err)
+	}
+
+	a.lanSessionID = 7
+	a.lanModalOpen = true
+	a.lanPendingQueue = []lanPendingUpload{{session: 7, title: cfg.Title, prepared: prepared}}
+	a.syncLANPendingHead()
+
+	writeStarted := make(chan struct{})
+	allowCommit := make(chan struct{})
+	a.testBeforeStoreWrite = func() {
+		close(writeStarted)
+		<-allowCommit
+	}
+
+	a.confirmPendingLANUpload()
+	<-writeStarted
+	// Close the LAN modal while the SQLite commit is in flight.
+	a.stopLANUploadServer()
+	a.lanStatus = "reopened-clean"
+	close(allowCommit)
+
+	drainDispatchUntil(t, dispatchCh, 2*time.Second, func() bool {
+		return a.findConfigByID(cfg.ID) != nil
+	})
+	if a.lanStatus != "reopened-clean" {
+		t.Fatalf("closed modal UI state was mutated: lanStatus = %q, want %q", a.lanStatus, "reopened-clean")
+	}
+}
+
+func TestConfigAndChannelModalErrorBannersStayOutsideScrollArea(t *testing.T) {
+	const errMsg = "提交失败：测试错误横幅必须固定可见"
+	cases := []struct {
+		name      string
+		footerLbl string
+		render    func(a *app, c *ui.Context)
+	}{
+		{
+			name:      "add-remote",
+			footerLbl: "保存",
+			render: func(a *app, c *ui.Context) {
+				a.addModalOpen = true
+				a.addTabIndex = 0
+				a.formError = errMsg
+				a.renderAddConfigModal(c)
+			},
+		},
+		{
+			name:      "add-blank",
+			footerLbl: "创建",
+			render: func(a *app, c *ui.Context) {
+				a.addModalOpen = true
+				a.addTabIndex = 2
+				a.formError = errMsg
+				a.renderAddConfigModal(c)
+			},
+		},
+		{
+			name:      "add-merge",
+			footerLbl: "保存",
+			render: func(a *app, c *ui.Context) {
+				a.addModalOpen = true
+				a.addTabIndex = 3
+				a.formError = errMsg
+				a.renderAddConfigModal(c)
+			},
+		},
+		{
+			name:      "add-xtream",
+			footerLbl: "保存",
+			render: func(a *app, c *ui.Context) {
+				a.addModalOpen = true
+				a.addTabIndex = 4
+				a.formError = errMsg
+				a.renderAddConfigModal(c)
+			},
+		},
+		{
+			name:      "add-stalker",
+			footerLbl: "保存",
+			render: func(a *app, c *ui.Context) {
+				a.addModalOpen = true
+				a.addTabIndex = 5
+				a.formError = errMsg
+				a.renderAddConfigModal(c)
+			},
+		},
+		{
+			name:      "edit-config",
+			footerLbl: "保存修改",
+			render: func(a *app, c *ui.Context) {
+				a.editCfgModalOpen = true
+				a.editCfgType = model.ConfigTypeRemote
+				a.editCfgTitle = "Demo"
+				a.editCfgURL = "https://example.com/list.m3u"
+				a.editCfgError = errMsg
+				a.renderEditConfigModal(c)
+			},
+		},
+		{
+			name:      "add-channel-single",
+			footerLbl: "保存频道",
+			render: func(a *app, c *ui.Context) {
+				a.channelModalOpen = true
+				a.channelModalCfgID = a.activeConfigID
+				a.channelModalTab = 0
+				a.channelFormError = errMsg
+				a.renderAddChannelModal(c)
+			},
+		},
+		{
+			name:      "add-channel-fusion",
+			footerLbl: "保存融合频道",
+			render: func(a *app, c *ui.Context) {
+				a.channelModalOpen = true
+				a.channelModalCfgID = a.activeConfigID
+				a.channelModalTab = 2
+				a.channelFormError = errMsg
+				a.renderAddChannelModal(c)
+			},
+		},
+		{
+			name:      "edit-channel",
+			footerLbl: "保存修改",
+			render: func(a *app, c *ui.Context) {
+				a.editChModalOpen = true
+				a.editChCfgID = a.activeConfigID
+				a.editChName = "CCTV-1"
+				a.editChURL = "http://example.com/live.m3u8"
+				a.editChError = errMsg
+				a.renderEditChannelModal(c)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newApp()
+			tt := ui.NewTester(func(c *ui.Context) {
+				tc.render(a, c)
+			}, 720, 380)
+			tt.Frame()
+			// Scroll aggressively down in the modal body; pinned alert and footer must remain visible.
+			tt.Scroll(360, 200, 0, -1200)
+			tt.Frame()
+			if !tt.HasText(errMsg) {
+				t.Fatalf("%s: error alert %q not visible after scrolling", tc.name, errMsg)
+			}
+			if !tt.HasText(tc.footerLbl) {
+				t.Fatalf("%s: footer button %q not visible after scrolling", tc.name, tc.footerLbl)
+			}
+			alertRect, ok := tt.Find(errMsg)
+			if !ok || alertRect.Y < 0 || alertRect.Y+alertRect.H > 380 {
+				t.Fatalf("%s: error alert bounds %+v clipped outside short viewport (h=380)", tc.name, alertRect)
+			}
+			footerRect, ok := tt.Find(tc.footerLbl)
+			if !ok || footerRect.Y < 0 || footerRect.Y+footerRect.H > 380 {
+				t.Fatalf("%s: footer bounds %+v clipped outside short viewport (h=380)", tc.name, footerRect)
+			}
+		})
+	}
+}
+
+func TestLANUploadCommitPublishesWhileRestoreIsPending(t *testing.T) {
+	a := newTestAppWithStore(t)
+	jobs := make(chan func(), 8)
+	a.dispatchFn = func(fn func()) { jobs <- fn }
+	cfg := &model.Config{ID: "lan-before-failed-restore", Type: model.ConfigTypeLocal, Title: "LAN Upload"}
+	prepared, err := store.PrepareConfigSaveNormalized(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.lanSessionID = 1
+	a.lanModalOpen = true
+	a.lanPendingQueue = []lanPendingUpload{{session: 1, prepared: prepared}}
+	a.confirmPendingLANUpload()
+	publish := takeUICompletion(t, jobs)
+	a.storeRestorePending.Store(true)
+	publish()
+	if _, err := a.restoreBackup(a.store, []byte("invalid backup"), store.BackupRestoreMerge); err == nil {
+		t.Fatal("expected fixture restore to fail")
+	}
+	a.storeRestorePending.Store(false)
+	if a.findConfigByID(cfg.ID) == nil || a.lanConfirmBusy || len(a.lanPendingQueue) != 0 {
+		t.Fatal("the already committed upload did not finish publishing")
+	}
 }

@@ -112,6 +112,27 @@ func runSubtitleFixture(name string, args []string) error {
 			if i < 0 || i+1 >= len(args) || args[len(args)-1] != "pipe:1" {
 				return fmt.Errorf("invalid PCM capture arguments %q", args)
 			}
+			var readrateErr error
+			if log := os.Getenv("KANKAN_TEST_PACING_LOG"); log != "" {
+				pace := "-re"
+				if j := slices.Index(args[:i], "-readrate"); j >= 0 && j+1 < i {
+					pace = "-readrate " + args[j+1]
+					readrateErr = errors.New(os.Getenv("KANKAN_TEST_READRATE_ERROR"))
+				} else if !slices.Contains(args[:i], "-re") {
+					return fmt.Errorf("missing pacing option in %q", args)
+				}
+				f, err := os.OpenFile(log, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+				if err != nil {
+					return err
+				}
+				_, writeErr := fmt.Fprintln(f, pace)
+				if err := errors.Join(writeErr, f.Close()); err != nil {
+					return err
+				}
+				if readrateErr != nil && os.Getenv("KANKAN_TEST_READRATE_ERROR_AFTER_PCM") != "1" {
+					return readrateErr
+				}
+			}
 			wav, err := os.ReadFile(args[i+1])
 			if err != nil {
 				return err
@@ -120,7 +141,7 @@ func runSubtitleFixture(name string, args []string) error {
 				return errors.New("missing fixture WAV header")
 			}
 			_, err = os.Stdout.Write(wav[44:])
-			return err
+			return errors.Join(err, readrateErr)
 		}
 		if err := os.WriteFile(os.Getenv("KANKAN_TEST_ARGS"), []byte(strings.Join(args, "\x00")), 0600); err != nil {
 			return err

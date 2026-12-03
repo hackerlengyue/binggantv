@@ -2,11 +2,130 @@ package source
 
 import (
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
+
+func TestSecSameOriginProxyRetriesIncompleteManifestRange(t *testing.T) {
+	const mpd = "<MPD><Period/></MPD>"
+	for _, tc := range []struct {
+		name          string
+		prefix        string
+		rangeHeader   string
+		contentRange  string
+		retryBody     string
+		retryEncoding string
+		retryStatus   int
+		wantStatus    int
+	}{
+		{"XML declaration", "<?xm", "bytes=0-3", "bytes 0-3/64", `<?xml version="1.0"?>` + mpd, "", http.StatusOK, http.StatusBadGateway},
+		{"XML comment", "<!--", "bytes=0-3", "bytes 0-3/64", "<!-- comment -->" + mpd, "", http.StatusOK, http.StatusBadGateway},
+		{"SDP version", "v=", "bytes=0-1", "bytes 0-1/64", "v=0\r\ns=stream\r\n", "", http.StatusOK, http.StatusBadGateway},
+		{"retry still partial", "<!--", "bytes=0-3", "bytes 0-3/64", "<!--", "", http.StatusPartialContent, http.StatusBadGateway},
+		{"retry still incomplete", "<?xm", "bytes=0-3", "bytes 0-3/64", "<?xm", "", http.StatusOK, http.StatusBadGateway},
+		{"retry encoded", "<!--", "bytes=0-3", "bytes 0-3/64", "opaque", "br", http.StatusOK, http.StatusBadGateway},
+		{"retry confirms binary", "v=", "bytes=0-1", "bytes 0-1/64", "v=\x00\xff", "", http.StatusOK, http.StatusOK},
+		{"midstream binary", "<?xm", "bytes=16-19", "bytes 16-19/64", "", "", 0, http.StatusPartialContent},
+		{"midstream SDP fragment", "v=0", "bytes=16-18", "bytes 16-18/64", "", "", 0, http.StatusPartialContent},
+		{"unsolicited partial", "<!--", "", "bytes 0-3/64", "", "", 0, http.StatusBadGateway},
+		{"tiny full binary", "v=0", "", "", "", "", 0, http.StatusOK},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var retries atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/octet-stream")
+				if r.Header.Get("Range") == "" && tc.rangeHeader != "" {
+					retries.Add(1)
+					if tc.retryStatus == 0 {
+						t.Error("unexpected unranged retry")
+						w.WriteHeader(http.StatusBadGateway)
+						return
+					}
+					if tc.retryStatus == http.StatusPartialContent {
+						w.Header().Set("Content-Range", tc.contentRange)
+					}
+					if tc.retryEncoding != "" {
+						w.Header().Set("Content-Encoding", tc.retryEncoding)
+					}
+					w.WriteHeader(tc.retryStatus)
+					_, _ = io.WriteString(w, tc.retryBody)
+					return
+				}
+				if tc.contentRange != "" {
+					w.Header().Set("Content-Range", tc.contentRange)
+					w.WriteHeader(http.StatusPartialContent)
+				}
+				_, _ = io.WriteString(w, tc.prefix)
+			}))
+			defer upstream.Close()
+
+			local, stop, err := StartSameOriginHTTPProxyWithOptions(t.Context(), upstream.URL+"/live", SameOriginProxyOptions{DisableSystemProxy: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer stop()
+			req := secProxyRequest(t, local)
+			if tc.rangeHeader != "" {
+				req.Header.Set("Range", tc.rangeHeader)
+			}
+			resp, err := upstream.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if resp.StatusCode != tc.wantStatus {
+				t.Fatalf("HTTP %d %q, want %d", resp.StatusCode, body, tc.wantStatus)
+			}
+			if tc.retryStatus != 0 && retries.Load() != 1 {
+				t.Fatalf("unranged requests = %d, want 1", retries.Load())
+			}
+			switch tc.wantStatus {
+			case http.StatusOK:
+				want := tc.prefix
+				if tc.retryStatus != 0 {
+					want = tc.retryBody
+				}
+				if string(body) != want {
+					t.Fatalf("full binary body = %q, want %q", body, want)
+				}
+			case http.StatusPartialContent:
+				if string(body) != tc.prefix || resp.Header.Get("Content-Range") != tc.contentRange {
+					t.Fatalf("partial binary body = %q, headers %v", body, resp.Header)
+				}
+			}
+		})
+	}
+}
+
+func TestSecPlaylistSniffReadsSplitSDPVersionLine(t *testing.T) {
+	const version = "v=0\r\n"
+	prelude := strings.Repeat(" ", 64)
+	for split := 1; split <= len("v=0"); split++ {
+		t.Run(fmt.Sprintf("after %q", version[:split]), func(t *testing.T) {
+			// MultiReader puts the prelude and each piece of the version line
+			// in separate reads, independent of TCP packet coalescing.
+			reader := io.MultiReader(strings.NewReader(prelude), strings.NewReader(version[:split]), strings.NewReader(version[split:]))
+			prefix, _, _, err := readPlaylistSniffPrefix(reader, make([]byte, 512), 16)
+			if err != nil && err != io.EOF {
+				t.Fatal(err)
+			}
+			if string(prefix) != prelude+version || !unsupportedSameOriginManifest(nil, "application/octet-stream", prefix) {
+				t.Fatalf("SDP sniff stopped at %q", prefix)
+			}
+		})
+	}
+}
 
 func TestSecHLSProxyURISchemePolicy(t *testing.T) {
 	base, err := url.Parse("https://media.example.test/live/master.m3u8")
@@ -259,5 +378,36 @@ func TestHLSVariableRefSpans(t *testing.T) {
 	}
 	if want := []string{"{$dir}", "{$GOOD_2-}", "{$next}", "{$last}"}; !slices.Equal(refs, want) {
 		t.Fatalf("references = %q, want %q", refs, want)
+	}
+}
+
+func TestParseHLSAttrListSkipsWhitespaceAfterEquals(t *testing.T) {
+	got := ParseHLSAttrList(`BANDWIDTH= 1280000, CODECS= "avc1.4d401f,mp4a.40.2", RESOLUTION=	1280x720`)
+	want := map[string]string{
+		"BANDWIDTH":  "1280000",
+		"CODECS":     "avc1.4d401f,mp4a.40.2",
+		"RESOLUTION": "1280x720",
+	}
+	for key, value := range want {
+		if got[key] != value {
+			t.Errorf("%s = %q, want %q (all: %v)", key, got[key], value, got)
+		}
+	}
+}
+
+// TestParseHLSAttrListKeepsEscapedQuoteInsideQuotedValue is the P3-2
+// regression: a backslash-escaped quote inside a quoted attribute value must
+// not terminate the value, and the attributes after it must survive.
+func TestParseHLSAttrListKeepsEscapedQuoteInsideQuotedValue(t *testing.T) {
+	got := ParseHLSAttrList(`X = "a\"b,c", Y = yes`)
+	if got["X"] != `a\"b,c` {
+		t.Fatalf("X = %q, want the full escaped value", got["X"])
+	}
+	if got["Y"] != "yes" {
+		t.Fatalf("Y = %q, want yes", got["Y"])
+	}
+	got = ParseHLSAttrList(`A = "one\\two", B = "three"`)
+	if got["A"] != `one\\two` || got["B"] != "three" {
+		t.Fatalf("escaped backslash attrs = %#v", got)
 	}
 }

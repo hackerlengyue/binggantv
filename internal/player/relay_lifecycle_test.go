@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"binggantv/internal/source"
+	"binggantv/internal/testmedia"
 )
 
 func TestSessionRelayProcessRunning(t *testing.T) {
@@ -366,5 +367,436 @@ func TestRelayRecoversAfterListenerFailure(t *testing.T) {
 	body, err := io.ReadAll(resp.Body)
 	if err != nil || resp.StatusCode != http.StatusOK || string(body) != "clip" {
 		t.Fatalf("replacement session response: %d %q %v", resp.StatusCode, body, err)
+	}
+}
+
+// A 206 body may start a representation just like a 200 body. Content-Range is
+// origin-supplied metadata, so a manifest must be sniffed and rewritten even
+// when the origin claims a mid-representation slice; otherwise SSRF/URI guards
+// are bypassed and the raw manifest reaches the player.
+func TestNativeProxySniffsPartialManifestRegardlessOfContentRange(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		contentType string
+		body        string
+	}{
+		{
+			"hls non-zero start",
+			"video/mp2t",
+			"#EXTM3U\n#EXTINF:2,\nhttp://169.254.169.254/latest/meta-data/\n",
+		},
+		{
+			"dash non-zero start",
+			"application/octet-stream",
+			`<MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><BaseURL>http://127.0.0.1:9/</BaseURL></MPD>`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes 10-%d/%d", 10+len(tc.body)-1, len(tc.body)+500))
+				w.WriteHeader(http.StatusPartialContent)
+				_, _ = io.WriteString(w, tc.body)
+			}))
+			defer origin.Close()
+
+			relay := NewRelayServer(false)
+			defer relay.Close()
+			sess, err := relay.StartNativeProxySession(t.Context(), StreamOptions{
+				URL:                origin.URL + "/live",
+				DisableSystemProxy: true,
+				HTTPClient:         origin.Client(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sess.Stop()
+
+			resp, err := origin.Client().Get(sess.LocalURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			body, _ := io.ReadAll(resp.Body)
+			if resp.StatusCode != http.StatusBadGateway {
+				t.Fatalf("partial manifest relayed as HTTP %d %q; want 502 so raw manifest URIs never reach the player", resp.StatusCode, body)
+			}
+		})
+	}
+}
+
+// Duplicate Content-Range fields are ambiguous; a 200 carrying them cannot be
+// treated as one complete representation (mirrors source.completeResponseRangeSize).
+func TestPartialHLSResponseRejectsRepeatedContentRange(t *testing.T) {
+	const complete = "bytes 0-9/10"
+	for _, tc := range []struct {
+		name   string
+		header http.Header
+		want   bool
+	}{
+		{"no range", http.Header{}, false},
+		{"single complete", http.Header{"Content-Range": {complete}}, false},
+		{"single partial", http.Header{"Content-Range": {"bytes 0-4/10"}}, true},
+		{"repeated complete", http.Header{"Content-Range": {complete, complete}}, true},
+		{"empty then complete", http.Header{"Content-Range": {"", complete}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &http.Response{StatusCode: http.StatusOK, Header: tc.header, ContentLength: 10}
+			if got := partialHLSResponse(resp); got != tc.want {
+				t.Fatalf("partialHLSResponse = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// The HLS attribute grammar accepts blanks and '=' as separators between
+// attributes. Preselection validation must scan with that same grammar: a
+// comma-only split glues a whitespace-separated URI= onto the previous
+// attribute name and skips the scheme/SSRF allowlist entirely.
+func TestHLSPreselectRejectsWhitespaceSeparatedURI(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		master string
+	}{
+		{
+			"session key",
+			"#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=AES-128 URI=\"file:///etc/passwd\"\n" +
+				"#EXT-X-STREAM-INF:BANDWIDTH=1000\nvideo.m3u8\n",
+		},
+		{
+			"media rendition",
+			"#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"main\" URI=\"http://169.254.169.254/audio.m3u8\"\n" +
+				"#EXT-X-STREAM-INF:BANDWIDTH=1000,AUDIO=\"aud\"\nvideo.m3u8\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &http.Client{Transport: round28ProbeTransport(func(req *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"application/vnd.apple.mpegurl"}},
+					Body:       io.NopCloser(strings.NewReader(tc.master)),
+					Request:    req,
+				}, nil
+			})}
+			res, err := ResolveHLSPreselect(t.Context(), client, "http://origin.example.test/master.m3u8", DPIHigh, nil, "")
+			if !errors.Is(err, source.ErrHLSDisallowedURI) || res != nil {
+				t.Fatalf("whitespace-separated URI was not rejected: res=%+v err=%v", res, err)
+			}
+		})
+	}
+}
+
+// A zero remaining budget must fail before source.ResolveHLSURIAttributesBounded
+// sees it: a non-positive per-line cap is widened to the 16 MiB default there.
+func TestBuildMiniMasterRejectsExhaustedBudget(t *testing.T) {
+	const master = "#EXTM3U\n#EXT-X-SESSION-KEY:METHOD=AES-128,URI=\"key.bin\"\n" +
+		"#EXT-X-STREAM-INF:BANDWIDTH=1000\nvideo.m3u8\n"
+	mp, err := ParseMasterPlaylist(master)
+	if err != nil || mp == nil || len(mp.sessionKeys) != 1 {
+		t.Fatalf("ParseMasterPlaylist = %+v, %v", mp, err)
+	}
+	chosen, ok := SelectVariant(mp, DPIHigh)
+	if !ok {
+		t.Fatal("SelectVariant failed")
+	}
+	base, err := url.Parse("https://origin.example.test/live/master.m3u8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// "#EXTM3U\n" already fills 8 of 9 bytes, leaving no room for a line.
+	if out, err := BuildMiniMasterBounded(mp, chosen, base, 9); !errors.Is(err, source.ErrHLSPlaylistTooLarge) || out != "" {
+		t.Fatalf("exhausted budget = %q, %v; want ErrHLSPlaylistTooLarge", out, err)
+	}
+}
+
+// A valid mid-representation 206 is ordinary media even when its payload
+// happens to start with an HLS header line (for example an MP4 `free` box
+// payload). The unranged representation does not start with a manifest, so the
+// confirmation probe must leave the original 206 intact instead of rejecting or
+// rewriting the whole file.
+func TestNativeProxyKeepsValidPartialMediaWithPlaylistLookingPayload(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		probeStatus int
+		manifest    bool
+	}{
+		{"ordinary media", http.StatusOK, false},
+		{"manifest-looking HTTP error", http.StatusInternalServerError, true},
+		{"confirmed partial playlist", http.StatusPartialContent, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			full := make([]byte, 4096)
+			copy(full, []byte("\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2avc1mp41"))
+			copy(full[100:], "#EXTM3U\n")
+			for i := 112; i < len(full); i++ {
+				full[i] = byte(i % 251)
+			}
+			const offset = 100
+			var ranged, unranged atomic.Int32
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Range") != "" {
+					ranged.Add(1)
+					w.Header().Set("Content-Type", "video/mp4")
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", offset, len(full)-1, len(full)))
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = w.Write(full[offset:])
+					return
+				}
+				unranged.Add(1)
+				w.Header().Set("Content-Type", "video/mp4")
+				const playlist = "#EXTM3U\n#EXTINF:1,\nseg.ts\n"
+				if tc.probeStatus == http.StatusPartialContent {
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(playlist)-1, len(playlist)+50))
+				}
+				w.WriteHeader(tc.probeStatus)
+				if tc.manifest {
+					_, _ = io.WriteString(w, playlist)
+				} else {
+					_, _ = w.Write(full)
+				}
+			}))
+			defer origin.Close()
+
+			relay := NewRelayServer(false)
+			defer relay.Close()
+			sess, err := relay.StartNativeProxySession(t.Context(), StreamOptions{
+				URL:                origin.URL + "/movie.mp4",
+				DisableSystemProxy: true,
+				HTTPClient:         origin.Client(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sess.Stop()
+
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, sess.LocalURL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+			resp, err := origin.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ranged.Load() != 1 || unranged.Load() != 1 {
+				t.Fatalf("upstream requests = %d ranged, %d unranged; want one each", ranged.Load(), unranged.Load())
+			}
+			if tc.probeStatus == http.StatusPartialContent {
+				if resp.StatusCode != http.StatusBadGateway || !strings.Contains(string(body), "partial HLS playlist") {
+					t.Fatalf("confirmed partial playlist = HTTP %d %q, want partial-playlist rejection", resp.StatusCode, body)
+				}
+				return
+			}
+			if resp.StatusCode != http.StatusPartialContent {
+				t.Fatalf("status = %d, want the original 206", resp.StatusCode)
+			}
+			wantRange := fmt.Sprintf("bytes %d-%d/%d", offset, len(full)-1, len(full))
+			if cr := resp.Header.Get("Content-Range"); cr != wantRange {
+				t.Fatalf("Content-Range = %q, want %q", cr, wantRange)
+			}
+			if string(body) != string(full[offset:]) {
+				t.Fatalf("ranged body differs from the upstream slice (%d bytes)", len(body))
+			}
+		})
+	}
+}
+
+// A single "#" at a nonzero offset can never begin a manifest. The relay must
+// not spend a second upstream request confirming it.
+func TestNativeProxySkipsUnrangedProbeForShortPartialPrefix(t *testing.T) {
+	var requests atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if r.Header.Get("Range") != "bytes=100-100" {
+			http.Error(w, "unexpected request", http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Content-Range", "bytes 100-100/4096")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = io.WriteString(w, "#")
+	}))
+	defer origin.Close()
+
+	relay := NewRelayServer(false)
+	defer relay.Close()
+	sess, err := relay.StartNativeProxySession(t.Context(), StreamOptions{
+		URL:                origin.URL + "/movie.mp4",
+		DisableSystemProxy: true,
+		HTTPClient:         origin.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Stop()
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, sess.LocalURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Range", "bytes=100-100")
+	resp, err := origin.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusPartialContent || string(body) != "#" {
+		t.Fatalf("response = HTTP %d %q, want 206 %q", resp.StatusCode, body, "#")
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("upstream requests = %d, want a single ranged request", got)
+	}
+}
+
+// A gzip member beginning in a ranged response can carry a playlist even
+// when the range starts after byte zero or the offset cannot be established.
+func TestNativeProxyRewritesGzipPlaylistFromAmbiguousPartial(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		ranges      []string
+		passthrough bool
+	}{
+		{"nonzero", nil, false},
+		{"missing", nil, false},
+		{"malformed", []string{"bytes invalid"}, false},
+		{"repeated", []string{"bytes 0-9/20", "bytes 10-19/20"}, false},
+		{"ordinary encoded media with unknown offset", nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := "#EXTM3U\n#EXTINF:1,\nseg.ts\n"
+			if tc.passthrough {
+				payload = "ordinary media bytes"
+			}
+			wire := testmedia.GzipPayload(t, []byte(payload), 0, "")
+			ranges := tc.ranges
+			if tc.name == "nonzero" {
+				const start = 10
+				ranges = []string{fmt.Sprintf("bytes %d-%d/%d", start, start+len(wire)-1, start+len(wire))}
+			}
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/octet-stream")
+				w.Header().Set("Content-Encoding", "gzip")
+				if r.Header.Get("Range") != "" {
+					for _, value := range ranges {
+						w.Header().Add("Content-Range", value)
+					}
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = w.Write(wire)
+					return
+				}
+				_, _ = w.Write(wire)
+			}))
+			defer origin.Close()
+
+			relay := NewRelayServer(false)
+			defer relay.Close()
+			sess, err := relay.StartNativeProxySession(t.Context(), StreamOptions{
+				URL:                origin.URL + "/live",
+				DisableSystemProxy: true,
+				HTTPClient:         origin.Client(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sess.Stop()
+
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, sess.LocalURL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Range", "bytes=10-")
+			resp, err := origin.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.passthrough {
+				if resp.StatusCode != http.StatusPartialContent || resp.Header.Get("Content-Encoding") != "gzip" ||
+					string(body) != string(wire) {
+					t.Fatalf("encoded media response = HTTP %d %v %q; want unchanged gzip 206", resp.StatusCode, resp.Header, body)
+				}
+				return
+			}
+			if resp.StatusCode != http.StatusOK || resp.Header.Get("Content-Type") != "application/vnd.apple.mpegurl" {
+				t.Fatalf("gzip manifest response = HTTP %d %q %q", resp.StatusCode, resp.Header.Get("Content-Type"), body)
+			}
+			if !strings.Contains(string(body), "/proxy/") || !strings.Contains(string(body), "#EXTM3U") {
+				t.Fatalf("manifest was not rewritten: %q", body)
+			}
+		})
+	}
+}
+
+// With chunked framing the representation size can only be verified after
+// reading the body. For gzip the range describes encoded bytes.
+func TestHLSValidatesChunkedRangeBodyWireLength(t *testing.T) {
+	const master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100\nlow.m3u8\n"
+	for _, encoding := range []string{"identity", "gzip"} {
+		for _, delta := range []int{-1, 0, 1} {
+			t.Run(fmt.Sprintf("%s/%+d", encoding, delta), func(t *testing.T) {
+				wire := []byte(master)
+				if encoding == "gzip" {
+					wire = testmedia.GzipPayload(t, wire, 0, "")
+				}
+				declared := len(wire) + delta
+				origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+					if encoding == "gzip" {
+						w.Header().Set("Content-Encoding", encoding)
+					}
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", declared-1, declared))
+					w.WriteHeader(http.StatusOK)
+					w.(http.Flusher).Flush()
+					_, _ = w.Write(wire)
+				}))
+				defer origin.Close()
+
+				target := origin.URL + "/master.m3u8"
+				res, err := ResolveHLSPreselect(t.Context(), origin.Client(), target, DPIMain, nil, "")
+				if delta == 0 {
+					if err != nil || res == nil || res.URL != origin.URL+"/low.m3u8" {
+						t.Fatalf("exact-length chunked master = %+v, %v", res, err)
+					}
+				} else if res != nil || err == nil || !strings.Contains(err.Error(), "partial HLS playlist") {
+					t.Fatalf("mismatched chunked master = %+v, %v; want partial-playlist rejection", res, err)
+				}
+
+				relay := NewRelayServer(false)
+				defer relay.Close()
+				sess, err := relay.StartHTTPProxySession(t.Context(), StreamOptions{
+					URL: target, DisableSystemProxy: true, HTTPClient: origin.Client(),
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer sess.Stop()
+				resp, err := origin.Client().Get(sess.LocalURL)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer resp.Body.Close()
+				raw, err := io.ReadAll(resp.Body)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if delta == 0 {
+					if resp.StatusCode != http.StatusOK || !strings.Contains(string(raw), "/proxy/") {
+						t.Fatalf("exact-length relay response = HTTP %d %q; want rewritten playlist", resp.StatusCode, raw)
+					}
+				} else if resp.StatusCode != http.StatusBadGateway || !strings.Contains(string(raw), "partial HLS playlist") {
+					t.Fatalf("mismatched relay response = HTTP %d %q; want partial-playlist rejection", resp.StatusCode, raw)
+				}
+			})
+		}
 	}
 }

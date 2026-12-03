@@ -2,8 +2,16 @@
 
 package winproc
 
-import "os/exec"
+import (
+	"errors"
+	"os/exec"
+)
 
-func RunInProcessGroup(cmd *exec.Cmd) error { return cmd.Run() }
+func RunInProcessGroup(cmd *exec.Cmd) error {
+	if cmd == nil {
+		return errors.New("nil subprocess")
+	}
+	return cmd.Run()
+}
 
 func ProcessIsAlive(pid int) bool { return true }

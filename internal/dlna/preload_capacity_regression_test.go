@@ -461,3 +461,67 @@ func TestOpenHomeCastRequiresAssignedTrack(t *testing.T) {
 		t.Fatalf("cast error %v, subsequent commands %d, active cast %d", err, followups.Load(), c.ActiveCastID())
 	}
 }
+
+// TestPromoteQueuedRelayClosesRetainedRelays is the BUG-2 regression: once the
+// renderer is confirmed on the queued entry, every retained relay from earlier
+// unconfirmed transitions is closed and the retention budget is released.
+func TestPromoteQueuedRelayClosesRetainedRelays(t *testing.T) {
+	const host = "192.0.2.10:9011"
+	castURI := "http://192.0.2.10:9010/cast.m3u8"
+	fake := newRoundNewFakeRenderer(t, castURI)
+	controller := NewController(nil)
+	t.Cleanup(func() { _ = controller.Stop(context.Background()) })
+	if err := controller.Cast(t.Context(), fake.device(), "First", castURI, nil, false, nil); err != nil {
+		t.Fatalf("Cast: %v", err)
+	}
+
+	var mu sync.Mutex
+	closed := make(map[string]int)
+	relay := func(name string) RelayFunc {
+		return func(context.Context, string, map[string]string) (string, func(), error) {
+			return "http://" + host + "/" + name + ".m3u8", func() {
+				mu.Lock()
+				closed[name]++
+				mu.Unlock()
+			}, nil
+		}
+	}
+
+	// The renderer cannot report its track, so each preload retains the relay
+	// it supersedes until the session holds the maximum number.
+	fake.failPosition.Store(true)
+	for i := 0; roundNewRetainedCount(t, controller) < maxRetainedRelays; i++ {
+		if i > maxRetainedRelays*2 {
+			t.Fatalf("retained relays stuck at %d, want %d", roundNewRetainedCount(t, controller), maxRetainedRelays)
+		}
+		name := fmt.Sprintf("fill%d", i)
+		if err := controller.SetNext(t.Context(), name, "rtsp://example.test/"+name, nil, true, relay(name)); err != nil {
+			t.Fatalf("SetNext %s: %v", name, err)
+		}
+	}
+	queued := roundNewQueuedURI(t, controller)
+	if queued == "" {
+		t.Fatal("no queued relay before the promotion")
+	}
+	if got := roundNewRetainedCount(t, controller); got != maxRetainedRelays {
+		t.Fatalf("retained relays = %d, want %d", got, maxRetainedRelays)
+	}
+
+	// The renderer now reports the queued entry as playing.
+	fake.failPosition.Store(false)
+	fake.trackURI.Store(queued)
+	if err := controller.SetNext(t.Context(), "after", "rtsp://example.test/after", nil, true, relay("after")); err != nil {
+		t.Fatalf("SetNext after promotion: %v", err)
+	}
+	if got := roundNewRetainedCount(t, controller); got != 0 {
+		t.Fatalf("retained relays after promotion = %d, want 0", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	for i := 0; i < maxRetainedRelays; i++ {
+		name := fmt.Sprintf("fill%d", i)
+		if closed[name] != 1 {
+			t.Errorf("retained relay %s closed %d times, want 1", name, closed[name])
+		}
+	}
+}

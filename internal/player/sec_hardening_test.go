@@ -833,3 +833,265 @@ func TestSecFix24ShareHostPredicateBoundary(t *testing.T) {
 		}
 	}
 }
+
+// Negative audio delay must advance audio relative to its own clock. An
+// atrim=start/asetpts=PTS-STARTPTS pair trims nothing on a live stream with a
+// large non-zero PTS and then rebases audio to zero while stream-copy video
+// keeps the original clock, desynchronising (or stalling) playback.
+func TestSecFixW6NegativeAudioDelayKeepsStreamClock(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts StreamOptions
+		want string
+	}{
+		{
+			"negative delay",
+			StreamOptions{URL: "https://origin.example/live", AudioDelayMs: -200},
+			"asetpts=PTS-0.200/TB,atrim=start=0",
+		},
+		{
+			"negative delay with forced sync",
+			StreamOptions{URL: "https://origin.example/live", AudioDelayMs: -200, ForceAVSync: true},
+			"asetpts=PTS-0.200/TB,atrim=start=0,aresample=async=1",
+		},
+		{
+			"forced sync only",
+			StreamOptions{URL: "https://origin.example/live", ForceAVSync: true},
+			"aresample=async=1",
+		},
+		{
+			"positive delay",
+			StreamOptions{URL: "https://origin.example/live", AudioDelayMs: 200},
+			"adelay=200:all=1",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := BuildFFmpegHLSArgs(tc.opts, tc.opts.URL, "seg_%05d.ts", "index.m3u8", false)
+			audioFilter, ok := argPair(args, "-af")
+			if !ok || audioFilter != tc.want {
+				t.Fatalf("-af = %q (present %t), want %q", audioFilter, ok, tc.want)
+			}
+			for _, forbidden := range []string{"PTS-STARTPTS", "first_pts=0"} {
+				if strings.Contains(audioFilter, forbidden) {
+					t.Fatalf("audio filter %q rebases timestamps via %q", audioFilter, forbidden)
+				}
+			}
+		})
+	}
+}
+
+// Probe requests must follow the relay's header precedence: a per-channel
+// User-Agent header wins over the fallback field, and an invalid Referer must
+// be dropped instead of making net/http reject the whole probe request.
+func TestSecFixW6ProbeHeadersMatchRelayPrecedence(t *testing.T) {
+	opts := StreamOptions{
+		Headers:   map[string]string{"User-Agent": "channel-agent", "Referer": "https://channel.example/"},
+		UserAgent: "fallback-agent",
+		Referer:   "https://override.example/",
+	}
+	req := httptest.NewRequest(http.MethodGet, "https://origin.example/live", nil)
+	applyRelayProbeHeaders(req, opts, nil)
+	if got := req.Header.Get("User-Agent"); got != "channel-agent" {
+		t.Fatalf("probe User-Agent = %q, want the per-channel %q", got, "channel-agent")
+	}
+	if got := req.Header.Get("Referer"); got != "https://override.example/" {
+		t.Fatalf("probe Referer = %q, want the dedicated override", got)
+	}
+
+	invalid := StreamOptions{UserAgent: "fallback-agent", Referer: "https://origin.example/\x01bad"}
+	req = httptest.NewRequest(http.MethodGet, "https://origin.example/live", nil)
+	applyRelayProbeHeaders(req, invalid, nil)
+	if got := req.Header.Get("Referer"); got != "" {
+		t.Fatalf("invalid Referer reached the probe request: %q", got)
+	}
+	if got := req.Header.Get("User-Agent"); got != "fallback-agent" {
+		t.Fatalf("fallback User-Agent = %q", got)
+	}
+}
+
+// ProbeStreamInfoWithProxyOpts must enforce the same input allowlist as
+// StartSession: unvalidated FFmpeg protocols bypass the HTTP SSRF guard, and a
+// bare "-" names FFmpeg's stdin.
+func TestSecFixW6ProbeRejectsUnvalidatedInput(t *testing.T) {
+	ffprobe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		target string
+		want   string
+	}{
+		{"tcp://127.0.0.1:6379", "不支持的流媒体协议或地址格式"},
+		{"tls://origin.example.test:443", "不支持的流媒体协议或地址格式"},
+		{"httpproxy://origin.example.test/stream", "不支持的流媒体协议或地址格式"},
+		{"crypto+http://origin.example.test/stream", "不支持的流媒体协议或地址格式"},
+		{"-", "不支持的探测地址"},
+		{"", "不支持的探测地址"},
+		{"   ", "不支持的探测地址"},
+		{"pipe:0", "不支持的探测地址"},
+		{"PIPE:0", "不支持的探测地址"},
+		{"fd:3", "不支持的探测地址"},
+		{"concat:/tmp/a.ts|/tmp/b.ts", "不支持的探测地址"},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			if _, err := ProbeStreamInfoWithProxyOpts(t.Context(), ffprobe, tc.target, "", nil, "", true, false); err == nil || err.Error() != tc.want {
+				t.Fatalf("probe error = %v, want %q (ffprobe must not be started)", err, tc.want)
+			}
+		})
+	}
+	// A literal local path that merely contains a protocol name is not a
+	// pseudo-protocol and stays probeable.
+	for _, literal := range []string{"/tmp/pipe:0.ts", "/media/fd:3", "C:\\media\\concat:1.ts", "clip.mp4"} {
+		if isProbePseudoProtocol(literal) {
+			t.Errorf("isProbePseudoProtocol(%q) = true, want a literal path", literal)
+		}
+	}
+}
+
+// The entire preselection tag rewrite must stay allocation-bounded when
+// hundreds of thousands of unrelated attributes precede the actual URI.
+func TestHLSPreselectAttributeScanIsAllocationBounded(t *testing.T) {
+	const padding = `X="a",`
+	const absolute = "https://origin.example/live/audio.m3u8"
+	prefix := "#EXT-X-MEDIA:" + strings.Repeat(padding, (1<<20)/len(padding)) + `URI="`
+	line, want := prefix+`audio.m3u8"`, prefix+absolute+`"`
+	base, err := url.Parse("https://origin.example/live/master.m3u8")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	allocs := testing.AllocsPerRun(3, func() {
+		got, err = resolveHLSPreselectTag(line, base, source.MaxExpandedHLSPlaylistBytes, false, false)
+	})
+	if err != nil || got != want {
+		t.Fatalf("preselection attribute rewrite returned %d bytes, %v; want %d bytes with the URI resolved", len(got), err, len(want))
+	}
+	if allocs > 64 {
+		t.Fatalf("preselection attribute rewrite allocated %.0f times for %d bytes; want at most 64 allocations", allocs, len(line))
+	}
+
+	// A URI hidden after the padding is still found, and the grammar matches
+	// only what the attribute anchor allows: a second URI glued directly to a
+	// closing quote is not a new attribute because the name cannot start there.
+	hidden := strings.Repeat(padding, 1024) + `URI="file:///etc/passwd"`
+	var found []string
+	if err := forEachHLSPreselectURI(hidden, func(value string) error {
+		found = append(found, value)
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(found) != 1 || found[0] != "file:///etc/passwd" {
+		t.Fatalf("hidden URI scan = %q, want the trailing URI", found)
+	}
+
+	for _, tc := range []struct {
+		attrs string
+		want  string
+	}{
+		{`URI="a"`, "a"},
+		{`URI = "a"`, "a"},
+		{`=URI="a"`, "a"},
+		{`METHOD=AES-128,URI="key.bin"`, "key.bin"},
+		{`METHOD=AES-128 URI="file:///etc/passwd"`, "file:///etc/passwd"},
+		{`X="a",SERVER-URI="https://origin.example/key"`, "https://origin.example/key"},
+		{`URI="a"URI="b"`, "a"},
+	} {
+		found = found[:0]
+		if err := forEachHLSPreselectURI(tc.attrs, func(value string) error {
+			found = append(found, value)
+			return nil
+		}); err != nil {
+			t.Fatalf("scan %q: %v", tc.attrs, err)
+		}
+		if len(found) != 1 || found[0] != tc.want {
+			t.Fatalf("scan %q = %q, want only %q", tc.attrs, found, tc.want)
+		}
+	}
+}
+
+// The probe and the standalone relay session must normalize the dedicated
+// Referer identically: an unusable dedicated value must not drop the valid
+// Referer entry from one request while the other keeps it.
+func TestRelayRefererNormalizationMatchesProbeAndPlayback(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		key       string
+		mapRef    string
+		dedicated string
+		nominated map[string]struct{}
+		want      string
+	}{
+		{
+			name: "invalid dedicated keeps the map value", key: "Referer",
+			mapRef: "https://good.example/", dedicated: "\x01bad", want: "https://good.example/",
+		},
+		{
+			name: "valid dedicated overrides the map value", key: "Referer",
+			mapRef: "https://map.example/", dedicated: " https://dedicated.example/ ", want: "https://dedicated.example/",
+		},
+		{
+			name: "differently spelled map entry is replaced", key: "referer",
+			mapRef: "https://map.example/", dedicated: "https://dedicated.example/", want: "https://dedicated.example/",
+		},
+		{
+			name: "invalid dedicated and map value", key: "Referer",
+			mapRef: "\x01bad", dedicated: "\x01other", want: "",
+		},
+		{
+			name: "nominated referer is hop-by-hop", key: "Referer",
+			mapRef: "https://map.example/", dedicated: "https://dedicated.example/",
+			nominated: map[string]struct{}{"referer": {}}, want: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := StreamOptions{Referer: tc.dedicated, Headers: map[string]string{}}
+			if tc.mapRef != "" {
+				opts.Headers[tc.key] = tc.mapRef
+			}
+			probe := httptest.NewRequest(http.MethodGet, "https://origin.example/live", nil)
+			applyRelayProbeHeaders(probe, opts, tc.nominated)
+
+			hdrs := make(map[string]string, len(opts.Headers))
+			for name, value := range opts.Headers {
+				hdrs[name] = value
+			}
+			foldRelayReferer(hdrs, opts.Referer, tc.nominated)
+			playback := relayHeaderTemplateNominated(hdrs, "", tc.nominated)
+
+			probeRef, playbackRef := probe.Header.Get("Referer"), playback.header.Get("Referer")
+			if probeRef != playbackRef {
+				t.Fatalf("probe Referer %q != playback Referer %q", probeRef, playbackRef)
+			}
+			if probeRef != tc.want {
+				t.Fatalf("effective Referer = %q, want %q", probeRef, tc.want)
+			}
+		})
+	}
+}
+
+// TestSecFFmpegExplicitEmptyUserAgentSuppressesDefault pins the W6-6 P2-8
+// companion: RFC 9110 "User-Agent:" with no value is header merging's explicit
+// clear, so FFmpeg must not receive the default application agent through
+// -user_agent. A dedicated non-empty UserAgent still wins, as before.
+func TestSecFFmpegExplicitEmptyUserAgentSuppressesDefault(t *testing.T) {
+	build := func(headers map[string]string, ua string) []string {
+		t.Helper()
+		opts := StreamOptions{URL: "https://origin.example/live", Headers: headers, UserAgent: ua}
+		return BuildFFmpegHLSArgs(opts, opts.URL, "seg_%05d.ts", "index.m3u8", false)
+	}
+	for _, headers := range []map[string]string{
+		{"User-Agent": ""},
+		{"user-agent": "  "},
+	} {
+		if got, ok := argPair(build(headers, ""), "-user_agent"); ok {
+			t.Fatalf("explicit clear %v still injected -user_agent %q", headers, got)
+		}
+	}
+	if got, ok := argPair(build(nil, ""), "-user_agent"); !ok || got != source.DefaultUserAgent() {
+		t.Fatalf("default agent = %q (present %t)", got, ok)
+	}
+	if got, ok := argPair(build(map[string]string{"User-Agent": ""}, "Agent/1.0"), "-user_agent"); !ok || got != "Agent/1.0" {
+		t.Fatalf("dedicated UserAgent = %q (present %t)", got, ok)
+	}
+}

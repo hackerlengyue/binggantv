@@ -4,6 +4,7 @@ package i18n
 
 import (
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -19,7 +20,10 @@ type windowsLocaleCacheEntry struct {
 	expires time.Time
 }
 
-var windowsLocaleCache atomic.Pointer[windowsLocaleCacheEntry]
+var (
+	windowsLocaleCache atomic.Pointer[windowsLocaleCacheEntry]
+	windowsLocaleMu    sync.Mutex
+)
 
 // platformSystemLocale queries kernel32 GetUserPreferredUILanguages (display UI language,
 // falling back to GetUserDefaultLocaleName) without CGO so Windows desktop launches honor
@@ -30,12 +34,24 @@ func platformSystemLocale() string {
 	if cached := windowsLocaleCache.Load(); cached != nil && now.Before(cached.expires) {
 		return cached.locale
 	}
+	windowsLocaleMu.Lock()
+	defer windowsLocaleMu.Unlock()
+	now = time.Now()
+	if cached := windowsLocaleCache.Load(); cached != nil && now.Before(cached.expires) {
+		return cached.locale
+	}
 	locale := queryWindowsSystemLocale(kernel32DLL)
 	windowsLocaleCache.Store(&windowsLocaleCacheEntry{
 		locale:  locale,
 		expires: now.Add(windowsLocaleCacheTTL),
 	})
 	return locale
+}
+
+func invalidatePlatformLocaleCache() {
+	windowsLocaleMu.Lock()
+	windowsLocaleCache.Store(nil)
+	windowsLocaleMu.Unlock()
 }
 
 func queryWindowsSystemLocale(kernel32 *syscall.LazyDLL) string {

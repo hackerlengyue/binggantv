@@ -803,8 +803,8 @@ func (a *app) playSmartSingleStream() {
 	}
 	if a.formProxyChoice == proxyChoiceDirect {
 		ch[model.KeySourceDirectProxy] = "1"
-	} else if a.formProxyChoice != "" {
-		ch[model.KeySourceProxyID] = a.formProxyChoice
+	} else if pid := a.resolveNamedProxyChoice(a.formProxyChoice); pid != "" {
+		ch[model.KeySourceProxyID] = pid
 	}
 	a.openChannelInPlayerFromConfig("", ch, []model.Channel{ch}, 0)
 }
@@ -1367,16 +1367,33 @@ func splitStandardHeaders(h map[string]string) (ua, ref, rest string) {
 	if len(h) == 0 {
 		return "", "", ""
 	}
+	keys := make([]string, 0, len(h))
+	for k := range h {
+		keys = append(keys, k)
+	}
+	// Sorted application mirrors source.ApplyHeaders, so case-insensitive
+	// duplicates resolve to the same winner the wire request uses.
+	sort.Strings(keys)
 	other := make(map[string]string, len(h))
-	for k, v := range h {
+	var uaKey, refKey string
+	for _, k := range keys {
 		switch {
 		case strings.EqualFold(k, "User-Agent"):
-			ua = v
+			ua, uaKey = h[k], k
 		case strings.EqualFold(k, "Referer"):
-			ref = v
+			ref, refKey = h[k], k
 		default:
-			other[k] = v
+			other[k] = h[k]
 		}
+	}
+	// An explicit empty value is an RFC 9110 clear, not a value the dedicated
+	// form field can represent. Keep it in the advanced textarea so saving the
+	// form round-trips the clear instead of silently dropping it.
+	if uaKey != "" && strings.TrimSpace(ua) == "" {
+		other[uaKey] = ua
+	}
+	if refKey != "" && strings.TrimSpace(ref) == "" {
+		other[refKey] = ref
 	}
 	return ua, ref, formatHeadersString(other)
 }
@@ -1539,6 +1556,12 @@ func formatHeadersString(h map[string]string) string {
 	sort.Strings(keys)
 	parts := make([]string, 0, len(keys))
 	for _, k := range keys {
+		if strings.TrimSpace(h[k]) == "" {
+			// Keep an explicit clear visible as "Name:" so the textarea round-trip
+			// preserves it instead of producing a blank line the parser drops.
+			parts = append(parts, k+":")
+			continue
+		}
 		parts = append(parts, k+": "+h[k])
 	}
 	return strings.Join(parts, "\n")
@@ -1875,11 +1898,8 @@ func (a *app) confirmPendingLANUpload() {
 			saveErr = st.SavePreparedConfigWithDeps(prepared, nil)
 		}()
 		a.dispatchTo(winScopeSettings|winScopeMain, func() {
-			if a.lanSessionID != mySession || a.lanConfirmGen != myConfirmGen {
-				return
-			}
 			if restoreRefused || errors.Is(saveErr, errStoreRestorePending) ||
-				a.storeEpoch.Load() != epoch || a.storeRestorePending.Load() {
+				a.storeEpoch.Load() != epoch {
 				refuseRestore()
 				return
 			}
@@ -1887,6 +1907,9 @@ func (a *app) confirmPendingLANUpload() {
 				onErr(saveErr)
 				return
 			}
+			// SQLite already committed this config in the current store epoch:
+			// publish it into a.configs independently of the LAN modal session
+			// token, which only gates modal UI updates inside onOK.
 			a.applyCommittedNewConfig(prepared.Config, false)
 			onOK(prepared.Config)
 		})
@@ -2906,8 +2929,24 @@ func (a *app) configFormWindowView(c *ui.Context) {
 // consistently for both the independent window (maxBodyH <= 0, fills remaining height) and the
 // fallback in-window modal (maxBodyH > 0, bounded height).
 func (a *app) renderConfigFormShell(c *ui.Context, scrollKey string, maxBodyH float32, body func(), footer func()) {
+	a.renderConfigFormShellWithAlert(c, scrollKey, maxBodyH, "", "", body, footer)
+}
+
+// renderConfigFormShellWithAlert pins any form-level feedback.Alert outside the
+// ScrollArea above the scroll body so scrolled forms always keep validation and
+// submit errors visible alongside the footer.
+func (a *app) renderConfigFormShellWithAlert(c *ui.Context, scrollKey string, maxBodyH float32, alertKey, alertMsg string, body func(), footer func()) {
 	tk := lobeTokens(c)
 	inWindow := maxBodyH <= 0
+	if alertMsg != "" {
+		slot := ui.Column(c).FillWidth().Shrink(0)
+		if inWindow {
+			slot.Padding(12, 20, 0, 20)
+		}
+		slot.Children(func() {
+			feedback.Alert(c.Key(alertKey), alertMsg, feedback.AlertProps{Type: feedback.Error})
+		})
+	}
 	scroll := layout.ScrollArea(c.Key(scrollKey), layout.ScrollAreaProps{}, func() {
 		padTop, padRight, padBottom, padLeft := float32(4), float32(14), float32(6), float32(2)
 		if inWindow {
@@ -2918,7 +2957,11 @@ func (a *app) renderConfigFormShell(c *ui.Context, scrollKey string, maxBodyH fl
 	if inWindow {
 		scroll.Grow(1).MinHeight(0)
 	} else {
-		scroll.MaxHeight(maxBodyH)
+		scrollMaxH := maxBodyH
+		if alertMsg != "" {
+			scrollMaxH = max(float32(120), maxBodyH-56)
+		}
+		scroll.MaxHeight(scrollMaxH)
 	}
 
 	if inWindow {
@@ -3009,12 +3052,13 @@ func (a *app) renderAddRemoteForm(c *ui.Context, maxBodyH float32) {
 	tk := lobeTokens(c)
 	winW, _ := c.Size()
 	probe := a.addLinkProbeView()
-	a.renderConfigFormShell(c, "add-remote-scroll", maxBodyH, func() {
+	urlBad := a.formError == tr("请输入有效的 http:// 或 https:// 订阅地址")
+	bannerErr := ""
+	if a.formError != "" && !urlBad && !a.advancedConfigFieldShowsError(a.formError, a.formAdvancedOpen) {
+		bannerErr = a.formError
+	}
+	a.renderConfigFormShellWithAlert(c, "add-remote-scroll", maxBodyH, "add-rem-error", bannerErr, func() {
 		configFormColumns(c, winW, func() {
-			urlBad := a.formError == tr("请输入有效的 http:// 或 https:// 订阅地址")
-			if a.formError != "" && !urlBad && !a.advancedConfigFieldShowsError(a.formError, a.formAdvancedOpen) {
-				feedback.Alert(c.Key("add-rem-error"), a.formError, feedback.AlertProps{Type: feedback.Error})
-			}
 			ui.Field(c.Key("f-remote-url"), tr("订阅地址 *"), func() {
 				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 					var in ui.Element
@@ -3322,12 +3366,13 @@ func (a *app) advancedConfigFieldShowsError(message string, expanded bool) bool 
 func (a *app) renderAddBlankForm(c *ui.Context, maxBodyH float32) {
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	winW, _ := c.Size()
-	a.renderConfigFormShell(c, "add-blank-scroll", maxBodyH, func() {
+	titleBad := a.formError == tr("配置名称不能为空")
+	bannerErr := ""
+	if a.formError != "" && !titleBad && !a.advancedConfigFieldShowsError(a.formError, a.formAdvancedOpen) {
+		bannerErr = a.formError
+	}
+	a.renderConfigFormShellWithAlert(c, "add-blank-scroll", maxBodyH, "add-blank-error", bannerErr, func() {
 		configFormColumns(c, winW, func() {
-			titleBad := a.formError == tr("配置名称不能为空")
-			if a.formError != "" && !titleBad && !a.advancedConfigFieldShowsError(a.formError, a.formAdvancedOpen) {
-				feedback.Alert(c.Key("add-blank-error"), a.formError, feedback.AlertProps{Type: feedback.Error})
-			}
 			ui.Field(c.Key("f-blank-title"), tr("配置名称 *"), func() {
 				clearOnChange(lobeInput(c.Key("form-blank-title"), &a.formTitle, tr("例如：自建频道"), false, titleBad), &a.formError)
 			}).Error(fieldError(titleBad, a.formError))
@@ -3370,14 +3415,15 @@ func (a *app) submitBlankConfig() {
 func (a *app) renderAddMergeForm(c *ui.Context, maxBodyH float32) {
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	winW, _ := c.Size()
-	a.renderConfigFormShell(c, "add-merge-scroll", maxBodyH, func() {
+	err := a.formError
+	sourceBad := err != "" && (err == tr("请至少选择一个配置进行聚合") ||
+		err == tr("所选来源配置在聚合期间已变更、归档或删除，请重试"))
+	bannerErr := ""
+	if err != "" && !sourceBad && !a.advancedConfigFieldShowsError(err, a.formAdvancedOpen) {
+		bannerErr = err
+	}
+	a.renderConfigFormShellWithAlert(c, "add-merge-scroll", maxBodyH, "add-merge-error", bannerErr, func() {
 		configFormColumns(c, winW, func() {
-			err := a.formError
-			sourceBad := err != "" && (err == tr("请至少选择一个配置进行聚合") ||
-				err == tr("所选来源配置在聚合期间已变更、归档或删除，请重试"))
-			if err != "" && !sourceBad && !a.advancedConfigFieldShowsError(err, a.formAdvancedOpen) {
-				feedback.Alert(c.Key("add-merge-error"), err, feedback.AlertProps{Type: feedback.Error})
-			}
 			ui.Field(c.Key("f-merge-title"), tr("配置名称"), func() {
 				clearOnChange(lobeInput(c.Key("form-merge-title"), &a.formTitle, tr("例如：聚合配置"), a.addModalBusy, false), &a.formError)
 			})
@@ -3764,17 +3810,18 @@ func (a *app) submitMergeConfigAsync() {
 func (a *app) renderAddXtreamForm(c *ui.Context, maxBodyH float32) {
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	winW, _ := c.Size()
-	a.renderConfigFormShell(c, "add-xt-scroll", maxBodyH, func() {
+	urlBad := a.formError == tr("请输入有效的 http:// 或 https:// 服务地址")
+	missing := a.formError == tr("请完整填写服务地址、用户名和密码")
+	urlInvalid := urlBad || missing && strings.TrimSpace(a.formURL) == ""
+	userMissing := missing && strings.TrimSpace(a.formUsername) == ""
+	passwordMissing := missing && strings.TrimSpace(a.formPassword) == ""
+	bannerErr := ""
+	if a.formError != "" && !urlBad && !a.advancedConfigFieldShowsError(a.formError, a.formAdvancedOpen) {
+		bannerErr = a.formError
+	}
+	a.renderConfigFormShellWithAlert(c, "add-xt-scroll", maxBodyH, "add-xt-error", bannerErr, func() {
 		configFormColumns(c, winW, func() {
 			// Matches real APTV 06-xtream-top.png: Server, Username, Password first, optional Name last.
-			urlBad := a.formError == tr("请输入有效的 http:// 或 https:// 服务地址")
-			missing := a.formError == tr("请完整填写服务地址、用户名和密码")
-			urlInvalid := urlBad || missing && strings.TrimSpace(a.formURL) == ""
-			userMissing := missing && strings.TrimSpace(a.formUsername) == ""
-			passwordMissing := missing && strings.TrimSpace(a.formPassword) == ""
-			if a.formError != "" && !urlBad && !a.advancedConfigFieldShowsError(a.formError, a.formAdvancedOpen) {
-				feedback.Alert(c.Key("add-xt-error"), a.formError, feedback.AlertProps{Type: feedback.Error})
-			}
 			ui.Field(c.Key("f-xt-url"), tr("服务地址 *"), func() {
 				in := lobeInput(c.Key("form-xt-url"), &a.formURL, tr("http://域名或IP:端口"), a.addModalBusy, urlInvalid)
 				clearOnChange(in, &a.formError)
@@ -3828,17 +3875,18 @@ func (a *app) renderAddStalkerForm(c *ui.Context, maxBodyH float32) {
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	tk := lobeTokens(c)
 	winW, _ := c.Size()
-	a.renderConfigFormShell(c, "add-sp-scroll", maxBodyH, func() {
+	urlBad := a.formError == tr("请输入有效的 http:// 或 https:// Portal 地址")
+	missing := a.formError == tr("请填写 Portal 地址和 MAC 地址")
+	macBad := a.formError == tr("请输入有效的 MAC 地址（如 00:1A:79:00:00:01）")
+	urlInvalid := urlBad || missing && strings.TrimSpace(a.formURL) == ""
+	macInvalid := macBad || missing && normalizeStalkerMAC(strings.TrimSpace(a.formMAC)) == ""
+	bannerErr := ""
+	if a.formError != "" && !urlBad && !macBad && !a.advancedConfigFieldShowsError(a.formError, a.formAdvancedOpen) {
+		bannerErr = a.formError
+	}
+	a.renderConfigFormShellWithAlert(c, "add-sp-scroll", maxBodyH, "add-sp-error", bannerErr, func() {
 		configFormColumns(c, winW, func() {
 			// Matches real APTV 07-stalker-top.png: Portal URL, MAC first, optional Name last.
-			urlBad := a.formError == tr("请输入有效的 http:// 或 https:// Portal 地址")
-			missing := a.formError == tr("请填写 Portal 地址和 MAC 地址")
-			macBad := a.formError == tr("请输入有效的 MAC 地址（如 00:1A:79:00:00:01）")
-			urlInvalid := urlBad || missing && strings.TrimSpace(a.formURL) == ""
-			macInvalid := macBad || missing && normalizeStalkerMAC(strings.TrimSpace(a.formMAC)) == ""
-			if a.formError != "" && !urlBad && !macBad && !a.advancedConfigFieldShowsError(a.formError, a.formAdvancedOpen) {
-				feedback.Alert(c.Key("add-sp-error"), a.formError, feedback.AlertProps{Type: feedback.Error})
-			}
 			ui.Field(c.Key("f-sp-url"), tr("Portal 地址 *"), func() {
 				in := lobeInput(c.Key("form-sp-url"), &a.formURL, "http://portal.example.com/c/", a.addModalBusy, urlInvalid)
 				clearOnChange(in, &a.formError)
@@ -4263,23 +4311,24 @@ func (a *app) renderEditConfigFormBody(c *ui.Context, maxBodyH float32) {
 		})
 	}
 
-	a.renderConfigFormShell(c, "ecfg-scroll", maxBodyH, func() {
+	err := a.editCfgError
+	titleBad := err != "" && err == tr("配置名称不能为空")
+	advancedBad := a.advancedConfigFieldShowsError(err, a.editCfgAdvancedOpen)
+	urlBad := err != "" && (err == tr("订阅地址必须为有效的 http:// 或 https:// 地址") ||
+		err == tr("服务地址必须为有效的 http:// 或 https:// 地址") ||
+		err == tr("Portal 地址必须为有效的 http:// 或 https:// 地址"))
+	credentialsMissing := err != "" && (err == tr("请完整填写服务地址、用户名和密码") ||
+		err == tr("请填写 Portal 地址和 MAC 地址"))
+	mergeBad := err != "" && (err == tr("请至少选择一个有效的来源配置") ||
+		err == tr("部分来源配置已被删除或归档，请重新选择"))
+	bannerErr := ""
+	if credentialsMissing || err != "" && !titleBad && !advancedBad && !urlBad && !mergeBad {
+		bannerErr = err
+	}
+
+	a.renderConfigFormShellWithAlert(c, "ecfg-scroll", maxBodyH, "ecfg-error", bannerErr, func() {
 		ui.Column(c).FillWidth().Gap(14).Disabled(savingCurrent).Children(func() {
 			configFormColumns(c, winW, func() {
-				err := a.editCfgError
-				titleBad := err != "" && err == tr("配置名称不能为空")
-				advancedBad := a.advancedConfigFieldShowsError(err, a.editCfgAdvancedOpen)
-				urlBad := err != "" && (err == tr("订阅地址必须为有效的 http:// 或 https:// 地址") ||
-					err == tr("服务地址必须为有效的 http:// 或 https:// 地址") ||
-					err == tr("Portal 地址必须为有效的 http:// 或 https:// 地址"))
-				credentialsMissing := err != "" && (err == tr("请完整填写服务地址、用户名和密码") ||
-					err == tr("请填写 Portal 地址和 MAC 地址"))
-				mergeBad := err != "" && (err == tr("请至少选择一个有效的来源配置") ||
-					err == tr("部分来源配置已被删除或归档，请重新选择"))
-				if credentialsMissing || err != "" && !titleBad && !advancedBad && !urlBad && !mergeBad {
-					feedback.Alert(c.Key("ecfg-error"), err, feedback.AlertProps{Type: feedback.Error})
-				}
-
 				input := func(key string, val *string, invalid bool) {
 					clearOnChange(lobeInput(c.Key(key), val, "", false, invalid), &a.editCfgError).OnSubmit(a.submitEditConfigPrimary)
 				}
@@ -4404,7 +4453,7 @@ func (a *app) saveEditedConfigWithRefresh(andRefresh bool) {
 		a.editCfgError = tr("目标配置不存在或已被删除")
 		return
 	}
-	prevEPGURL := cur.EPGURL
+	prevEPGState := captureEPGSourceState(cur)
 	title := strings.TrimSpace(a.editCfgTitle)
 	if title == "" {
 		a.editCfgError = tr("配置名称不能为空")
@@ -4592,7 +4641,7 @@ func (a *app) saveEditedConfigWithRefresh(andRefresh bool) {
 		applyConfigMetadata(cur, &meta, cur.Rev)
 	}
 	a.bumpConfigRev(cur.ID)
-	a.reloadEditedConfigEPG(cur, prevEPGURL)
+	a.reloadEditedConfigEPG(cur, prevEPGState)
 	a.closeEditConfigModal()
 	prefix := tr("已更新配置「")
 	a.setNotice(prefix+cur.DisplayTitle()+playerClosingQuote(prefix), false)
@@ -4602,8 +4651,73 @@ func (a *app) saveEditedConfigWithRefresh(andRefresh bool) {
 	}
 }
 
-func (a *app) reloadEditedConfigEPG(cfg *model.Config, prevEPGURL string) {
-	if cfg.ID == a.player.configID && cfg.EPGURL != prevEPGURL {
+// epgSourceState captures the config fields that decide which EPG requests the
+// live player issues: the guide URL, per-channel TVG guides, fetch headers and
+// account credentials, the proxy route, and (for a merge) its member list.
+type epgSourceState struct {
+	epgURL      string
+	urlTvgs     []string
+	headers     map[string]string
+	remoteURL   string
+	username    string
+	password    string
+	proxyID     string
+	directProxy bool
+	mergeIDs    []string
+}
+
+func captureEPGSourceState(cfg *model.Config) epgSourceState {
+	if cfg == nil {
+		return epgSourceState{}
+	}
+	var headers map[string]string
+	if len(cfg.Headers) > 0 {
+		headers = make(map[string]string, len(cfg.Headers))
+		for k, v := range cfg.Headers {
+			headers[k] = v
+		}
+	}
+	return epgSourceState{
+		epgURL:      cfg.EPGURL,
+		urlTvgs:     slices.Clone(cfg.URLTvgs),
+		headers:     headers,
+		remoteURL:   cfg.RemoteURL,
+		username:    cfg.Username,
+		password:    cfg.Password,
+		proxyID:     cfg.ProxyID,
+		directProxy: cfg.DirectProxy(),
+		mergeIDs:    slices.Clone(cfg.MergeSourceIDs),
+	}
+}
+
+func (s epgSourceState) sameAs(o epgSourceState) bool {
+	return s.epgURL == o.epgURL &&
+		slices.Equal(s.urlTvgs, o.urlTvgs) &&
+		maps.Equal(s.headers, o.headers) &&
+		s.remoteURL == o.remoteURL &&
+		s.username == o.username &&
+		s.password == o.password &&
+		s.proxyID == o.proxyID &&
+		s.directProxy == o.directProxy &&
+		slices.Equal(s.mergeIDs, o.mergeIDs)
+}
+
+// reloadEditedConfigEPG reloads the live guide when an edit changed how the
+// playing config (or a member of the playing merge) supplies EPG. A merge row
+// draws guide URLs, Xtream credentials and headers from every member, so a
+// member edit changes the player's request set even though the playing config's
+// own EPGURL did not change. Unrelated edits are a no-op.
+func (a *app) reloadEditedConfigEPG(cfg *model.Config, prev epgSourceState) {
+	if cfg == nil || captureEPGSourceState(cfg).sameAs(prev) {
+		return
+	}
+	if cfg.ID == a.player.configID {
+		a.reloadLiveSettingsEPG()
+		return
+	}
+	if playing := a.findConfigByID(a.player.configID); playing != nil &&
+		playing.Type == model.ConfigTypeMerge &&
+		slices.Contains(playing.MergeSourceIDs, cfg.ID) {
 		a.reloadLiveSettingsEPG()
 	}
 }
@@ -4722,12 +4836,12 @@ func (a *app) saveEditedMergeConfig(cur, meta *model.Config, andRefresh bool) {
 				return
 			}
 			if current.Rev <= rebuilt.Rev {
-				prevEPGURL := current.EPGURL
+				prevEPGState := captureEPGSourceState(current)
 				rebuilt.Selected, rebuilt.Seq = current.Selected, current.Seq
 				*current = *rebuilt
 				a.markConfigChannelsLoaded(current.ID)
 				a.bumpConfigRev(current.ID)
-				a.reloadEditedConfigEPG(current, prevEPGURL)
+				a.reloadEditedConfigEPG(current, prevEPGState)
 			}
 			if formCurrent {
 				a.closeEditConfigModal()
@@ -4933,6 +5047,11 @@ func (a *app) saveEditedStalkerConnection(cur, meta *model.Config) error {
 	if err != nil {
 		return fmt.Errorf("%s%w", a.locText("保存失败："), err)
 	}
+	if written == nil {
+		// A nil snapshot with no error means the row disappeared under the write;
+		// surface it as a conflict instead of panicking on the dereference.
+		return fmt.Errorf("%s%w", a.locText("保存失败："), store.ErrConfigConflict)
+	}
 	*cur = *written
 	a.markConfigChannelsLoaded(cur.ID)
 	return nil
@@ -5004,13 +5123,22 @@ func (a *app) saveEditedStalkerConnectionAsync(cur, meta *model.Config, andRefre
 			if live == nil {
 				return
 			}
+			// A write that returned neither a config nor an error (the store was
+			// replaced under the write) must not be dereferenced or reported as a
+			// success that never happened.
+			if written == nil {
+				if formCurrent {
+					a.reloadAfterEditConfigConflict()
+				}
+				return
+			}
 			if live.Rev < written.Rev {
-				prevEPGURL := live.EPGURL
+				prevEPGState := captureEPGSourceState(live)
 				written.Selected, written.Seq = live.Selected, live.Seq
 				*live = *written
 				a.markConfigChannelsLoaded(id)
 				a.bumpConfigRev(id)
-				a.reloadEditedConfigEPG(live, prevEPGURL)
+				a.reloadEditedConfigEPG(live, prevEPGState)
 			}
 			if formCurrent {
 				a.closeEditConfigModal()
@@ -5147,12 +5275,14 @@ func (a *app) renderAddChannelModal(c *ui.Context) {
 
 			switch a.channelModalTab {
 			case 0:
+				urlBad := a.channelFormError == tr("请输入有效的直播流地址（http/https/rtsp/rtmp/rtp 等）")
+				addChScrollH := maxBodyH
+				if a.channelFormError != "" && !urlBad {
+					feedback.Alert(c.Key("add-ch-error"), a.channelFormError, feedback.AlertProps{Type: feedback.Error})
+					addChScrollH = max(float32(120), maxBodyH-56)
+				}
 				layout.ScrollArea(c.Key("add-ch-scroll"), layout.ScrollAreaProps{}, func() {
 					ui.Column(c).FillWidth().Gap(10).Padding(2, 14, 6, 2).Children(func() {
-						urlBad := a.channelFormError == tr("请输入有效的直播流地址（http/https/rtsp/rtmp/rtp 等）")
-						if a.channelFormError != "" && !urlBad {
-							feedback.Alert(c.Key("add-ch-error"), a.channelFormError, feedback.AlertProps{Type: feedback.Error})
-						}
 						ui.Field(c.Key("f-ch-url"), tr("频道链接 *"), func() {
 							input("ch-url", &a.chFormURL, "http:// / rtsp:// / rtmp:// / rtp://", urlBad)
 						}).Error(fieldError(urlBad, a.channelFormError))
@@ -5215,7 +5345,7 @@ func (a *app) renderAddChannelModal(c *ui.Context) {
 							})
 						})
 					})
-				}).FillWidth().MaxHeight(maxBodyH)
+				}).FillWidth().MaxHeight(addChScrollH)
 
 			case 1:
 				// The paste area scrolls inside a bounded region so the 批量添加 footer
@@ -5231,11 +5361,13 @@ func (a *app) renderAddChannelModal(c *ui.Context) {
 
 			case 2:
 				// Fusion Channel Creator (APTV 27-add-fusion-top.png): video + audio streams with A/V offsets.
+				addFusionScrollH := maxBodyH
+				if a.channelFormError != "" && a.channelFormError != tr("请填写有效的视频流地址与音频流地址") {
+					feedback.Alert(c.Key("add-fusion-error"), a.channelFormError, feedback.AlertProps{Type: feedback.Error})
+					addFusionScrollH = max(float32(120), maxBodyH-56)
+				}
 				layout.ScrollArea(c.Key("add-fusion-scroll"), layout.ScrollAreaProps{}, func() {
 					ui.Column(c).FillWidth().Gap(10).Padding(2, 14, 6, 2).Children(func() {
-						if a.channelFormError != "" && a.channelFormError != tr("请填写有效的视频流地址与音频流地址") {
-							feedback.Alert(c.Key("add-fusion-error"), a.channelFormError, feedback.AlertProps{Type: feedback.Error})
-						}
 						configFormFieldRow(c, fieldWidth, func() {
 							ui.Field(c.Key("f-fus-name"), tr("频道名称 *"), func() {
 								input("fus-name", &a.chFormName, tr("例如：CCTV-1 融合流"), false)
@@ -5267,7 +5399,7 @@ func (a *app) renderAddChannelModal(c *ui.Context) {
 							})
 						})
 					})
-				}).FillWidth().MaxHeight(maxBodyH)
+				}).FillWidth().MaxHeight(addFusionScrollH)
 
 			case 3:
 				session := ui.Local(c.Root(), "add-favorite-session", func() addFavoriteSession { return addFavoriteSession{} })
@@ -5299,7 +5431,7 @@ func (a *app) renderAddChannelModal(c *ui.Context) {
 									ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
 										ui.Text(c, favCh.Name()).FontSize(13).FontWeight(500).TextColor(tk.Text).SingleLine()
 										sub := favCh.Group()
-										if u := favCh.URL(); u != "" {
+										if u := redactDisplayURL(favCh.URL()); u != "" {
 											sub = sub + " · " + u
 										}
 										ui.Text(c, sub).FontSize(11).TextColor(tk.TextDescription).SingleLine()
@@ -5745,6 +5877,25 @@ func (a *app) commitAddedChannelToConfigAsync(cur *model.Config, ch model.Channe
 	return true
 }
 
+// isHLSSingleStreamSnippet reports whether a pasted batch body is one HLS
+// media/master playlist (an #EXTM3U header plus a recognized #EXT-X- tag)
+// rather than an IPTV channel list. The batch modal bypasses
+// source.AddBatchChannels, which owns this guard for playlist imports; without
+// it every segment of a pasted .m3u8 was added as a channel.
+func isHLSSingleStreamSnippet(raw string) bool {
+	text := strings.TrimSpace(m3u.DecodeToUTF8([]byte(raw)))
+	const header = "#EXTM3U"
+	if len(text) < len(header) || !strings.EqualFold(text[:len(header)], header) {
+		return false
+	}
+	for _, line := range strings.Split(text, "\n") {
+		if source.IsHLSDirective(line) {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *app) submitBatchChannelsAsync() {
 	if a.channelModalBusy || a.addChannelModalWriteInFlight() {
 		return
@@ -5762,6 +5913,12 @@ func (a *app) submitBatchChannelsAsync() {
 	snippet := a.chFormBatchText
 	if strings.TrimSpace(snippet) == "" {
 		a.channelFormError = tr("请先粘贴 M3U 或 TXT 频道内容")
+		return
+	}
+	if isHLSSingleStreamSnippet(snippet) {
+		// Matches the wording source.AddBatchChannels uses for the same input, so
+		// batch-add and playlist import reject an HLS stream identically.
+		a.channelFormError = "输入内容为单个 HLS 流而非频道列表"
 		return
 	}
 	cfgID, myGen := cur.ID, a.channelModalGen
@@ -6117,17 +6274,19 @@ func (a *app) renderEditChannelModal(c *ui.Context) {
 				videoValid, audioValid = a.validEditedFusionURLs(a.editChannelEditConfig(),
 					strings.TrimSpace(a.editChFusionVideo), strings.TrimSpace(a.editChFusionAudio))
 			}
+			err := a.editChError
+			nameBad := err != "" && err == tr("频道名称不能为空")
+			urlBad := err != "" && err == tr("请输入有效的直播流地址（http/https/rtsp/rtmp/rtp 等）")
+			fusionBad := err != "" && err == tr("请填写有效的视频流地址与音频流地址")
+			videoDelayBad := err != "" && err == tr("视频延迟必须为整数（毫秒）")
+			audioDelayBad := err != "" && err == tr("音频延迟必须为整数（毫秒）")
+			editChScrollH := maxBodyH
+			if err != "" && !nameBad && !urlBad && !fusionBad && !videoDelayBad && !audioDelayBad {
+				feedback.Alert(c.Key("edit-ch-error"), err, feedback.AlertProps{Type: feedback.Error})
+				editChScrollH = max(float32(120), maxBodyH-56)
+			}
 			layout.ScrollArea(c.Key("edit-ch-scroll"), layout.ScrollAreaProps{}, func() {
 				ui.Column(c).FillWidth().Gap(10).Padding(2, 14, 6, 2).Children(func() {
-					err := a.editChError
-					nameBad := err != "" && err == tr("频道名称不能为空")
-					urlBad := err != "" && err == tr("请输入有效的直播流地址（http/https/rtsp/rtmp/rtp 等）")
-					fusionBad := err != "" && err == tr("请填写有效的视频流地址与音频流地址")
-					videoDelayBad := err != "" && err == tr("视频延迟必须为整数（毫秒）")
-					audioDelayBad := err != "" && err == tr("音频延迟必须为整数（毫秒）")
-					if err != "" && !nameBad && !urlBad && !fusionBad && !videoDelayBad && !audioDelayBad {
-						feedback.Alert(c.Key("edit-ch-error"), err, feedback.AlertProps{Type: feedback.Error})
-					}
 					ui.Field(c.Key("f-edit-name"), tr("频道名称 *"), func() {
 						input("edit-ch-name", &a.editChName, "", nameBad)
 					}).Error(fieldError(nameBad, err))
@@ -6220,7 +6379,7 @@ func (a *app) renderEditChannelModal(c *ui.Context) {
 						})
 					})
 				})
-			}).FillWidth().MaxHeight(maxBodyH)
+			}).FillWidth().MaxHeight(editChScrollH)
 
 			renderChannelModalFooter(c, func() {
 				saving := a.editChannelModalWriteInFlight()
@@ -6394,16 +6553,25 @@ func isValidEditableChannelURLForConfig(cfg *model.Config, rawURL, origURL strin
 }
 
 var (
-	modalErrorUserinfo = regexp.MustCompile(`(^|[\s"'/(<\[])([^@:/?#\s"'<>]+:[^/?#\s"'<>]+)@`)
-	modalErrorSecret   = regexp.MustCompile(`(?i)(^|[?&;\s"'(<\[])(password|passwd|pass|pwd|token|access_token|refresh_token|auth|sig|signature|secret|key|apikey|api_key)=[^&#;\s"'<>]*`)
+	modalErrorUserinfo       = regexp.MustCompile(`(^|[\s"'/(<\[])([^@:/?#\s"'<>]+:[^/?#\s"'<>]+)@`)
+	modalErrorSchemeUserinfo = regexp.MustCompile(`(://)[^@/?#\s"'<>]*@`)
+	modalErrorXtreamPath     = regexp.MustCompile(`(?i)(/(?:live|timeshift|movie|series)/)[^/?#\s]+/[^/?#\s]+/`)
+	modalErrorSecret         = regexp.MustCompile(`(?i)(^|[?&;\s"'(<\[])(password|passwd|pass|pwd|token|access_token|refresh_token|auth|sig|signature|secret|key|apikey|api_key|cookie)=[^&#;\s"'<>]*`)
+	modalErrorAuthHeader     = regexp.MustCompile(`(?i)(^|[\r\n])([ \t]*(?:proxy-)?authorization[ \t]*:[ \t]*|[ \t]*(?:set-)?cookie[ \t]*:[ \t]*)[^\r\n]*`)
+	modalErrorBearer         = regexp.MustCompile(`(?i)\b(bearer|basic)[ \t]+[A-Za-z0-9._~+/-]*[0-9=+/][A-Za-z0-9._~+/=-]*`)
 )
 
 // scrubModalErrorCredentials keeps a diagnostic readable while hiding the credentials that
-// HTTP clients, proxy setup and source importers print in their error text: user:pass@ in a URL
-// and password/token/key style query parameters.
+// HTTP clients, proxy setup and source importers print in their error text: user:pass@ in a URL,
+// a lone token as userinfo, Xtream username/password path segments,
+// password/token/key style query parameters, and Authorization/Cookie/Bearer values.
 func scrubModalErrorCredentials(s string) string {
+	s = modalErrorSchemeUserinfo.ReplaceAllString(s, "${1}***@")
 	s = modalErrorUserinfo.ReplaceAllString(s, "${1}***@")
-	return modalErrorSecret.ReplaceAllString(s, "${1}${2}=***")
+	s = modalErrorXtreamPath.ReplaceAllString(s, "${1}***/***/")
+	s = modalErrorSecret.ReplaceAllString(s, "${1}${2}=***")
+	s = modalErrorAuthHeader.ReplaceAllString(s, "${1}${2}***")
+	return modalErrorBearer.ReplaceAllString(s, "${1} ***")
 }
 
 func (a *app) applyEditedChannelExtras(ch model.Channel) {

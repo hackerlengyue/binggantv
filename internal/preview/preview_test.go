@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"testing"
 	"time"
@@ -86,6 +87,93 @@ func TestLatencyProbeAndThumbnailCacheStats(t *testing.T) {
 	}
 	if files, bytes := mgr.CacheStats(); files != 0 || bytes != 0 {
 		t.Fatalf("expected empty cache after ClearCache, got files=%d bytes=%d", files, bytes)
+	}
+}
+
+// TestIsThumbnailStaleKeepsRejectedReplacementMarked is the P1-1 regression: a
+// publisher that replaces the cached frame and binds a tombstone to the
+// replacement must not interleave between IsThumbnailStale's stat and its
+// tombstone decision. The tombstone records the replacement's identity, so
+// comparing it against the older stat would look like a proven replacement and
+// clear the mark, making the rejected frame servable again.
+func TestIsThumbnailStaleKeepsRejectedReplacementMarked(t *testing.T) {
+	dir := t.TempDir()
+	mgr := NewManager(dir, "", 1, time.Second)
+	t.Cleanup(mgr.CancelAll)
+	mgr.WaitDiskIndexReady()
+
+	key := "stale-replacement-race"
+	live := mgr.diskPath(key)
+	if err := os.WriteFile(live, []byte("frame-a"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mgr.refreshDiskKeys()
+	name := filepath.Base(live)
+	mgr.mu.Lock()
+	_, indexed := mgr.diskKeys[name]
+	ready := mgr.diskKeysReady.Load()
+	mgr.mu.Unlock()
+	if !ready || !indexed {
+		t.Fatalf("disk index ready=%t indexed=%t, want the fixture frame indexed", ready, indexed)
+	}
+
+	pubStarted := make(chan struct{})
+	pubDone := make(chan error, 1)
+	go func() {
+		close(pubStarted)
+		mgr.diskMu.Lock()
+		defer mgr.diskMu.Unlock()
+		replacement := filepath.Join(dir, "replacement.tmp")
+		if err := os.WriteFile(replacement, []byte("frame-b"), 0o600); err != nil {
+			pubDone <- err
+			return
+		}
+		// A true replacement needs a new file identity; rewriting in place
+		// would keep the inode and cannot trigger the identity comparison.
+		if err := os.Rename(replacement, live); err != nil {
+			pubDone <- err
+			return
+		}
+		stamp, ok := thumbStampForPath(live)
+		mgr.mu.Lock()
+		if mgr.diskRejected == nil {
+			mgr.diskRejected = make(map[string]struct{})
+		}
+		if mgr.diskRejectedIdent == nil {
+			mgr.diskRejectedIdent = make(map[string]thumbFileStamp)
+		}
+		mgr.diskRejected[name] = struct{}{}
+		if ok {
+			mgr.diskRejectedIdent[name] = stamp
+		} else {
+			delete(mgr.diskRejectedIdent, name)
+		}
+		mgr.mu.Unlock()
+		pubDone <- nil
+	}()
+
+	mgr.testThumbStaleAfterStat = func() {
+		<-pubStarted
+		// Without the fix the read lock is already released here, so the
+		// publisher completes during this window and the decision below sees a
+		// tombstone bound to the newer file. With the fix it stays blocked on
+		// the diskMu write lock until the decision has been made.
+		time.Sleep(20 * time.Millisecond)
+	}
+	_ = mgr.IsThumbnailStale(key, time.Minute)
+	if err := <-pubDone; err != nil {
+		t.Fatalf("publisher: %v", err)
+	}
+
+	if data, err := os.ReadFile(live); err != nil || string(data) != "frame-b" {
+		t.Fatalf("live frame = %q, %v, want the replacement", data, err)
+	}
+	mgr.mu.Lock()
+	_, rejected := mgr.diskRejected[name]
+	_, bound := mgr.diskRejectedIdent[name]
+	mgr.mu.Unlock()
+	if !rejected || !bound {
+		t.Fatalf("replacement tombstone was cleared (rejected=%t bound=%t): the rejected frame became servable", rejected, bound)
 	}
 }
 
@@ -178,5 +266,27 @@ func TestThumbnailCacheDirectoryWithSequencePattern(t *testing.T) {
 	img, path, err := m.grabFrameSync(t.Context(), ff, ThumbnailRequest{Key: "pattern", StreamURL: input})
 	if err != nil || img == nil || filepath.Dir(path) != cache {
 		t.Fatalf("capture in %q produced %q, %v", cache, path, err)
+	}
+}
+
+// TestPreviewCacheDirectoryIsPrivate pins the cache directory mode: captured
+// channel frames are private, so the manager creates the directory 0o700
+// instead of the old 0o755 that let other local users list its contents.
+func TestPreviewCacheDirectoryIsPrivate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not map Unix permission bits")
+	}
+	cacheDir := filepath.Join(t.TempDir(), "nested", "thumbnails")
+	mgr := NewManager(cacheDir, "", 1, time.Second)
+	t.Cleanup(mgr.CancelAll)
+	// Let the startup index finish creating the lock file before TempDir's
+	// cleanup races it.
+	mgr.WaitDiskIndexReady()
+	info, err := os.Stat(cacheDir)
+	if err != nil {
+		t.Fatalf("stat cache dir: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		t.Fatalf("cache directory mode = %o, want owner-only access", perm)
 	}
 }

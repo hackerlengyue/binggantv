@@ -429,12 +429,47 @@ func NewBlankConfig(title string, initialChannel *model.Channel) *model.Config {
 	return cfg
 }
 
+// hasStalkerPlaybackIdentity reports whether ch carries a complete, valid
+// Stalker playback identity that can resolve its stream URL at playback time:
+// a cmd, an HTTP(S) portal address and a well-formed MAC. An incomplete
+// snapshot still requires an ordinary supported stream URL.
+func hasStalkerPlaybackIdentity(ch model.Channel) bool {
+	cmd := strings.TrimSpace(ch[model.KeyStalkerCmd])
+	portal := strings.TrimSpace(ch[model.KeyStalkerPortal])
+	mac := strings.TrimSpace(ch[model.KeyStalkerMAC])
+	if cmd == "" || portal == "" || mac == "" {
+		return false
+	}
+	if strings.IndexFunc(cmd, unicode.IsControl) >= 0 || strings.ContainsRune(cmd, '\\') || !m3u.IsValidHTTPURL(portal) {
+		return false
+	}
+	normalized := normalizeMAC(mac)
+	if len(normalized) != 17 {
+		return false
+	}
+	for i, r := range normalized {
+		if i%3 == 2 {
+			if r != ':' {
+				return false
+			}
+			continue
+		}
+		if !(r >= '0' && r <= '9' || r >= 'A' && r <= 'F') {
+			return false
+		}
+	}
+	return true
+}
+
 // AddSingleChannel validates and appends a single channel to an existing Config.
 func AddSingleChannel(cfg *model.Config, ch model.Channel) error {
 	if cfg == nil {
 		return &model.SourceError{Kind: model.ErrKindValidation, Detail: "配置为空"}
 	}
-	if !m3u.IsSupportedStreamURL(ch.URL()) {
+	// A Stalker snapshot may legitimately have no static URL: its stream is
+	// resolved from the portal at playback. Only an empty URL is exempt; a
+	// non-empty but unsupported spelling is still rejected.
+	if !m3u.IsSupportedStreamURL(ch.URL()) && !(ch.URL() == "" && hasStalkerPlaybackIdentity(ch)) {
 		return &model.SourceError{
 			Kind:   model.ErrKindValidation,
 			Detail: "频道链接必须以 http/https/rtp/rtsp/rtmp/udp 开头",

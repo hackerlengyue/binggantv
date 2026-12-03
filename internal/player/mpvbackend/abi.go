@@ -63,6 +63,15 @@ type mpvNode struct {
 	_      uint32
 }
 
+// mpvNodeList mirrors mpv_node_list from mpv/client.h: a 4-byte count with
+// 4-byte alignment padding before the values and keys pointers.
+type mpvNodeList struct {
+	num    int32
+	_      uint32
+	values *mpvNode
+	keys   **byte
+}
+
 // mpv_render_param_type values (mpv/render.h).
 const (
 	mpvRenderParamInvalid  = 0
@@ -101,6 +110,7 @@ const (
 	sizeOfEventEndFile = int(unsafe.Sizeof(mpvEventEndFile{}))
 	sizeOfLogMessage   = int(unsafe.Sizeof(mpvEventLogMessage{}))
 	sizeOfNode         = int(unsafe.Sizeof(mpvNode{}))
+	sizeOfNodeList     = int(unsafe.Sizeof(mpvNodeList{}))
 )
 
 var (
@@ -114,4 +124,6 @@ var (
 	_ [32 - sizeOfLogMessage]byte
 	_ [sizeOfNode - 16]byte
 	_ [16 - sizeOfNode]byte
+	_ [sizeOfNodeList - 24]byte
+	_ [24 - sizeOfNodeList]byte
 )

@@ -11,7 +11,7 @@ func BenchmarkMPVHeaderFields(b *testing.B) {
 		"Accept": "*/*", "accept": "video/*", "X-Zeta": "last", "X-Test": "a,b",
 		"X-Path": `C:\a,b`, "Host": "example.test", "Referer": "https://example.test/",
 	}
-	const want = `Accept: */*,accept: video/*,X-Path: C:\\a\,b,X-Test: a\,b,X-Zeta: last`
+	const want = `Accept: */*,X-Path: C:\\a\,b,X-Test: a\,b,X-Zeta: last`
 	b.ReportAllocs()
 	for b.Loop() {
 		if got := headerFields(headers); got != want {

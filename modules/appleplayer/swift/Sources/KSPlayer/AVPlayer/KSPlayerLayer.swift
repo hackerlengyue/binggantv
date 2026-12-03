@@ -71,6 +71,20 @@ open class KSPlayerLayer: NSObject {
     public var bufferingProgress: Int = 0
     @Published
     public var loopCount: Int = 0
+    /// Suppresses `isPipActive.didSet`'s controller start/stop action when
+    /// clearing the flag after an explicit `stop(restoreUserInterface: false)`
+    /// (teardown, player replacement, system stop/failure). `@Published`
+    /// notifications and macOS sleep-assertion updates still run.
+    private var suppressPipActiveObserverAction = false
+
+    private func clearPipActiveWithoutControllerAction() {
+        guard isPipActive else { return }
+        let previous = suppressPipActiveObserverAction
+        suppressPipActiveObserverAction = true
+        isPipActive = false
+        suppressPipActiveObserverAction = previous
+    }
+
     @Published
     public var isPipActive = false {
         didSet {
@@ -80,6 +94,7 @@ open class KSPlayerLayer: NSObject {
                 self?.updateDisplaySleepAssertion()
             }
             #endif
+            guard !suppressPipActiveObserverAction else { return }
             if #available(tvOS 14.0, *) {
                 guard let pipController = player.pipController else {
                     return
@@ -120,10 +135,11 @@ open class KSPlayerLayer: NSObject {
             if #available(tvOS 14.0, *), let oldController = oldValue.pipController,
                isPipActive || oldController.isPictureInPictureActive {
                 oldController.stop(restoreUserInterface: false)
-                isPipActive = false
             }
+            clearPipActiveWithoutControllerAction()
             runOnMainThread { [weak self] in
                 guard let self else { return }
+                self.interruptionResumeRecord = nil
                 if let oldView = oldValue.view, let superview = oldView.superview, let view = player.view {
                     #if canImport(UIKit)
                     superview.insertSubview(view, belowSubview: oldView)
@@ -204,6 +220,18 @@ open class KSPlayerLayer: NSObject {
 
     /// 播发器的几种状态
 
+    private struct InterruptionResumeRecord: Equatable {
+        let pauseIntent: UInt64
+        let source: PlaybackIntentSequence.Source
+        let url: URL
+    }
+
+    /// Non-nil only while an audio interruption that paused active playback is
+    /// in progress for this exact item and intent. `.ended(.shouldResume)` may
+    /// resume playback only while all three tokens still match; a user pause,
+    /// stop, seek, or item replacement invalidates it.
+    @MainActor private var interruptionResumeRecord: InterruptionResumeRecord?
+
     public private(set) var state = KSPlayerState.initialized {
         didSet {
             let newState = state
@@ -235,6 +263,7 @@ open class KSPlayerLayer: NSObject {
 
     @MainActor
     private func prepareOnMainThread() {
+        interruptionResumeRecord = nil
         guard !playbackIntent.isStopping else { return }
         cancelEngineSeek()
         needsEOFRewind = false
@@ -537,6 +566,7 @@ open class KSPlayerLayer: NSObject {
 
     @MainActor
     private func playOnMainThread(intent: UInt64, rewindsAtEOF: Bool = false) {
+        interruptionResumeRecord = nil
         guard playbackIntent.isCurrent(intent), !playbackIntent.isStopping else { return }
         if rewindsAtEOF, needsEOFRewind {
             if let seek = playbackIntent.pendingSeek {
@@ -601,6 +631,7 @@ open class KSPlayerLayer: NSObject {
 
     @MainActor
     private func pauseOnMainThread(intent: UInt64) {
+        interruptionResumeRecord = nil
         appliedPlaybackIntent = intent
         isAutoPlay = false
         player.pause()
@@ -634,6 +665,7 @@ open class KSPlayerLayer: NSObject {
         isTearingDown = true
         defer { isTearingDown = false }
         KSLog("stop Player")
+        interruptionResumeRecord = nil
         hasStartedPreparing = false
         needsEOFRewind = false
         stopGeneration.withLock { $0 &+= 1 }
@@ -644,13 +676,15 @@ open class KSPlayerLayer: NSObject {
         startTime = 0
         bufferedCount = 0
         stopPlaybackTimer()
-        #if os(macOS)
-        if isPipActive {
-            isPipActive = false
-        } else if #available(tvOS 14.0, *), let controller = player.pipController, controller.isPictureInPictureActive {
+        // PiP is not macOS-only: on iOS/tvOS an active picture-in-picture
+        // window (and the controller/static that owns it) outlived the layer
+        // forever because this teardown skipped it. Stop without UI
+        // restoration so teardown/replacement never pops back or submits `play()`.
+        if #available(tvOS 14.0, *), let controller = player.pipController,
+           isPipActive || controller.isPictureInPictureActive {
             controller.stop(restoreUserInterface: false)
         }
-        #endif
+        clearPipActiveWithoutControllerAction()
         player.shutdown()
         if resetPlaybackSettings {
             player.playbackRate = 1
@@ -837,6 +871,7 @@ extension KSPlayerLayer: MediaPlayerDelegate {
             return
         }
         if player.playbackState == .playing, state == .paused || (state == .readyToPlay && isAutoPlay) {
+            interruptionResumeRecord = nil
             setPlaybackSleepPrevention(true)
             // Resume restarts the ticks the engine-driven pause stopped.
             if player.isReadyToPlay {
@@ -968,16 +1003,22 @@ extension KSPlayerLayer: MediaPlayerDelegate {
 
 @available(tvOS 14.0, *)
 extension KSPlayerLayer: AVPictureInPictureControllerDelegate {
+    public func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
+        guard controller === player.pipController else { return }
+        player.pipController?.didStartPictureInPicture()
+    }
+
     public func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
         guard controller === player.pipController else { return }
         player.pipController?.stop(restoreUserInterface: false)
-        isPipActive = false
+        clearPipActiveWithoutControllerAction()
     }
 
     public func pictureInPictureController(_ controller: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
         guard controller === player.pipController else { return }
         KSLog("Picture in Picture failed: \(error)")
-        isPipActive = false
+        player.pipController?.stop(restoreUserInterface: false)
+        clearPipActiveWithoutControllerAction()
     }
 
     public func pictureInPictureController(_ controller: AVPictureInPictureController, restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
@@ -1205,6 +1246,59 @@ extension KSPlayerLayer {
         isWirelessRouteActive = volumeView.isWirelessRouteActive
     }
     #endif
+    func handleAudioInterruptionBegan() {
+        runOnMainThread { [weak self] in
+            self?.handleAudioInterruptionBeganOnMainThread()
+        }
+    }
+
+    func handleAudioInterruptionEnded(shouldResume: Bool) {
+        runOnMainThread { [weak self] in
+            self?.handleAudioInterruptionEndedOnMainThread(shouldResume: shouldResume)
+        }
+    }
+
+    @MainActor
+    private func handleAudioInterruptionBeganOnMainThread() {
+        // Only an interruption that actually stops active playback may resume
+        // it later, and only if the same item and pause intent remain current.
+        let pending = playbackIntent.pendingState(after: appliedPlaybackIntent)
+        let wasPlaying = state.isPlaying && pending != .paused && pending != .stopped
+        interruptionResumeRecord = nil
+        guard wasPlaying else { return }
+        let source = playbackIntent.currentSource
+        let interruptedURL = url
+        playbackIntent.submit(.paused) { [weak self] intent in
+            guard let self else { return }
+            self.pauseOnMainThread(intent: intent)
+            guard self.playbackIntent.isCurrent(intent),
+                  self.playbackIntent.currentSource == source,
+                  self.url == interruptedURL
+            else { return }
+            self.interruptionResumeRecord = InterruptionResumeRecord(
+                pauseIntent: intent,
+                source: source,
+                url: interruptedURL
+            )
+        }
+    }
+
+    @MainActor
+    private func handleAudioInterruptionEndedOnMainThread(shouldResume: Bool) {
+        let record = interruptionResumeRecord
+        interruptionResumeRecord = nil
+        guard shouldResume, let record else { return }
+        playbackIntent.afterMediaUpdates { [weak self] in
+            guard let self else { return }
+            guard self.playbackIntent.isCurrent(record.pauseIntent),
+                  self.playbackIntent.currentSource == record.source,
+                  self.url == record.url,
+                  !self.playbackIntent.isStopping
+            else { return }
+            self.play()
+        }
+    }
+
     #if !os(macOS)
     @objc private func audioInterrupted(notification: Notification) {
         guard let userInfo = notification.userInfo,
@@ -1215,16 +1309,16 @@ extension KSPlayerLayer {
         }
         switch type {
         case .began:
-            pause()
+            handleAudioInterruptionBegan()
 
         case .ended:
-            // An interruption ended. Resume playback, if appropriate.
-
-            guard let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt else { return }
-            let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
-            if options.contains(.shouldResume) {
-                play()
+            let shouldResume: Bool
+            if let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt {
+                shouldResume = AVAudioSession.InterruptionOptions(rawValue: optionsValue).contains(.shouldResume)
+            } else {
+                shouldResume = false
             }
+            handleAudioInterruptionEnded(shouldResume: shouldResume)
 
         default:
             break

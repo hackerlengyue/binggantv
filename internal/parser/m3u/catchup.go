@@ -4,6 +4,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	_ "time/tzdata" // catchup templates may carry IANA zone names; keep them resolvable on every platform
 
 	"github.com/MoeForge/moego/regexp"
 )
@@ -137,6 +138,9 @@ func formatCatchupTimeTokenInContext(spec string, t time.Time, inQuery bool) str
 func catchupTimeZone(spec string, t time.Time) (string, time.Time) {
 	// A colon inside a numeric timezone or a quoted literal belongs to the
 	// formatter. Only consume an unquoted suffix that parses as a timezone.
+	// IANA zone names are recognized only after '|', the explicit named-zone
+	// syntax: a legacy colon-delimited formatter such as "yyyy-MM-dd:CET"
+	// keeps "CET" as literal output instead of shifting the programme's date.
 	quoted := false
 	for i := 0; i < len(spec); i++ {
 		if spec[i] == '\'' {
@@ -146,7 +150,9 @@ func catchupTimeZone(spec string, t time.Time) (string, time.Time) {
 		if quoted || (spec[i] != ':' && spec[i] != '|') {
 			continue
 		}
-		tail := strings.ToLower(strings.TrimSpace(spec[i+1:]))
+		separator := spec[i]
+		rawTail := strings.TrimSpace(spec[i+1:])
+		tail := strings.ToLower(rawTail)
 		switch tail {
 		case "utc", "gmt", "z":
 			return strings.TrimSpace(spec[:i]), t.UTC()
@@ -156,11 +162,46 @@ func catchupTimeZone(spec string, t time.Time) (string, time.Time) {
 		if offset, ok := catchupNumericOffset(tail); ok {
 			return strings.TrimSpace(spec[:i]), t.In(time.FixedZone(tail, offset))
 		}
+		if separator == '|' {
+			if location, ok := catchupIANAZone(rawTail); ok {
+				return strings.TrimSpace(spec[:i]), t.In(location)
+			}
+		}
 	}
 	if offset, ok := catchupNumericOffset(spec); ok {
 		return "", t.In(time.FixedZone(spec, offset))
 	}
 	return spec, t
+}
+
+// catchupIANAZone loads an IANA timezone name carried as a catch-up formatter
+// suffix. Keeping the name (instead of a numeric offset) makes the formatter
+// follow the zone's DST rules for the programme's own date, so a catchup URL
+// built across a DST transition still names the panel's wall clock. "Local"
+// and names containing anything but the characters IANA zone names use are
+// rejected so a formatting spec can never be mistaken for a zone.
+func catchupIANAZone(name string) (*time.Location, bool) {
+	if name == "" || len(name) > 64 || strings.EqualFold(name, "local") {
+		return nil, false
+	}
+	hasLetter := false
+	for _, r := range name {
+		switch {
+		case r >= 'A' && r <= 'Z', r >= 'a' && r <= 'z':
+			hasLetter = true
+		case r >= '0' && r <= '9', r == '/', r == '_', r == '-', r == '+':
+		default:
+			return nil, false
+		}
+	}
+	if !hasLetter {
+		return nil, false
+	}
+	location, err := time.LoadLocation(name)
+	if err != nil || location == nil {
+		return nil, false
+	}
+	return location, true
 }
 
 func catchupNumericOffset(zone string) (int, bool) {

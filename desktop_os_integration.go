@@ -868,10 +868,23 @@ func (a *app) trimDesktopMemoryCaches() {
 		return
 	}
 	a.clearThumbBitmaps()
+	a.clearManualPreviewKeys()
+	a.clearSearchCaches(false)
 	clear(a.logoBitmaps)
 	extra := a.pagesExtra()
 	extra.logoLRU.reset()
 	extra.resetLogoDecodes()
+	// Preview captures hold decoded frames in the manager's own memory cache and
+	// in-flight decode buffers, and the built-in logo resolver keeps decoded
+	// images next to the on-disk assets. Drop both on an OS pressure warning;
+	// disk caches stay so previews/logo art reload lazily. Neither touches the
+	// live playback pipeline.
+	if a.previewMgr != nil {
+		a.previewMgr.HandleMemoryPressure()
+	}
+	if a.logoResolver != nil {
+		a.logoResolver.ClearDecodedCache()
+	}
 
 	a.remoteLogoMu.Lock()
 	a.remoteLogoEpoch++

@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"net/url"
 	"path"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -20,6 +21,7 @@ import (
 	"sync/atomic"
 	"time"
 	"unicode"
+	"unsafe"
 
 	"golang.org/x/net/http/httpguts"
 
@@ -131,6 +133,12 @@ func SameOriginClient(base *http.Client) *http.Client {
 		if req.URL == nil || NormalizeMediaHost(req.URL.Hostname()) == "" {
 			return errRestrictedMediaRedirect
 		}
+		if len(via) > 0 && sameOriginRedirect(req, via) {
+			// net/http only carries req.Host across relative Location values, so
+			// an absolute same-origin hop would bypass the caller's virtual-host
+			// override. Restore it before the caller's hook observes the hop.
+			restoreSameOriginHost(req, via[0])
+		}
 		if origCheck != nil {
 			if err := origCheck(req, via); err != nil {
 				return err
@@ -141,31 +149,68 @@ func SameOriginClient(base *http.Client) *http.Client {
 		if req.URL == nil || NormalizeMediaHost(req.URL.Hostname()) == "" {
 			return errRestrictedMediaRedirect
 		}
-		if len(via) > 0 {
-			startOrigin := CanonicalOrigin(via[0].URL.String())
-			same := startOrigin != "" && CanonicalOrigin(req.URL.String()) == startOrigin
-			if same {
-				for _, prev := range via[1:] {
-					if CanonicalOrigin(prev.URL.String()) != startOrigin {
-						same = false
-						break
-					}
+		if len(via) > 0 && !sameOriginRedirect(req, via) {
+			for k := range req.Header {
+				if !IsCrossOriginSafeHeader(k) {
+					delete(req.Header, k)
 				}
 			}
-			if !same {
-				for k := range req.Header {
-					if !IsCrossOriginSafeHeader(k) {
-						delete(req.Header, k)
-					}
-				}
-				if req.URL != nil {
-					req.URL.User = nil
-				}
+			if req.URL != nil {
+				req.URL.User = nil
 			}
+			clearCrossOriginHost(req)
 		}
 		return nil
 	}
 	return &cp
+}
+
+// sameOriginRedirect reports whether req stays on the origin where the exchange
+// started and every already-visited hop also stayed there.
+func sameOriginRedirect(req *http.Request, via []*http.Request) bool {
+	if len(via) == 0 || req == nil || req.URL == nil || via[0] == nil || via[0].URL == nil {
+		return false
+	}
+	startOrigin := CanonicalOrigin(via[0].URL.String())
+	if startOrigin == "" || CanonicalOrigin(req.URL.String()) != startOrigin {
+		return false
+	}
+	for _, prev := range via[1:] {
+		if prev == nil || prev.URL == nil || CanonicalOrigin(prev.URL.String()) != startOrigin {
+			return false
+		}
+	}
+	return true
+}
+
+// restoreSameOriginHost puts a caller Host override back on a verified
+// same-origin redirect hop. net/http copies req.Host only when the Location is
+// relative; an absolute same-origin Location arrives with the URL's host, which
+// would send the origin's default virtual host instead of the configured one.
+func restoreSameOriginHost(req *http.Request, initial *http.Request) {
+	if req == nil || req.URL == nil || initial == nil || initial.URL == nil {
+		return
+	}
+	if req.Host != "" || initial.Host == "" || strings.EqualFold(initial.Host, initial.URL.Host) {
+		return
+	}
+	req.Host = initial.Host
+}
+
+// clearCrossOriginHost drops a caller-supplied Host override on a cross-origin
+// redirect hop. net/http copies req.Host across any redirect whose Location is
+// not absolute (including scheme-relative "//other.example/path"), which would
+// send the original virtual host to the redirect target.
+func clearCrossOriginHost(req *http.Request) {
+	if req == nil {
+		return
+	}
+	req.Host = ""
+	for k := range req.Header {
+		if strings.EqualFold(k, "Host") {
+			delete(req.Header, k)
+		}
+	}
 }
 
 // ScrubURLError redacts userinfo, query strings, and provider credentials in the
@@ -175,13 +220,273 @@ func ScrubURLError(err error) error {
 }
 
 func scrubURLError(err error) error {
-	uerr, ok := err.(*url.Error)
-	if !ok || uerr == nil {
+	if err == nil {
+		return nil
+	}
+	urls := make(map[string]string)
+	collectErrorURLs(err, urls)
+	if len(urls) == 0 {
 		return err
 	}
-	scrubbed := *uerr
-	scrubbed.URL = redactURLForError(uerr.URL)
-	return &scrubbed
+	redactions := make([]scrubbedURLRedaction, 0, len(urls))
+	for from, to := range urls {
+		redactions = append(redactions, scrubbedURLRedaction{from: from, to: to})
+	}
+	tree := errorTreeScrubber{urls: urls, text: scrubbedURLReplacer(redactions)}
+	scrubbed, _ := tree.scrub(err)
+	return scrubbed
+}
+
+// scrubbedURLRedaction records one URL whose textual form changed so wrapper
+// messages that embed the original text can be rewritten as well.
+type scrubbedURLRedaction struct {
+	from string
+	to   string
+}
+
+// scrubbedWrappedError keeps a wrapper's message (with embedded URLs redacted)
+// and its unwrap chain, so errors.Is/errors.As still classify the scrubbed
+// error exactly like the original. classifier is the original wrapper: it is
+// consulted only for the wrapper's own Is and As classification. Unwrap
+// exposes the scrubbed child.
+type scrubbedWrappedError struct {
+	msg        string
+	err        error
+	classifier error
+}
+
+func (e *scrubbedWrappedError) Error() string { return e.msg }
+func (e *scrubbedWrappedError) Unwrap() error { return e.err }
+
+func (e *scrubbedWrappedError) Is(target error) bool {
+	if is, ok := e.classifier.(interface{ Is(error) bool }); ok {
+		return is.Is(target)
+	}
+	return false
+}
+
+func (e *scrubbedWrappedError) As(target any) bool {
+	if as, ok := e.classifier.(interface{ As(any) bool }); ok {
+		return as.As(target)
+	}
+	return false
+}
+
+// scrubbedMultiWrappedError is the Unwrap() []error form of scrubbedWrappedError.
+type scrubbedMultiWrappedError struct {
+	msg        string
+	errs       []error
+	classifier error
+}
+
+func (e *scrubbedMultiWrappedError) Error() string   { return e.msg }
+func (e *scrubbedMultiWrappedError) Unwrap() []error { return e.errs }
+
+func (e *scrubbedMultiWrappedError) Is(target error) bool {
+	if is, ok := e.classifier.(interface{ Is(error) bool }); ok {
+		return is.Is(target)
+	}
+	return false
+}
+
+func (e *scrubbedMultiWrappedError) As(target any) bool {
+	if as, ok := e.classifier.(interface{ As(any) bool }); ok {
+		return as.As(target)
+	}
+	return false
+}
+
+// Collect URLs across all branches before rewriting any message. A wrapper can
+// quote the URL from another branch, including a URL that extends a shorter
+// one already present in its own child.
+func collectErrorURLs(err error, urls map[string]string) {
+	if uerr, ok := err.(*url.Error); ok && uerr != nil {
+		if masked := redactURLForError(uerr.URL); masked != uerr.URL {
+			urls[uerr.URL] = masked
+		}
+	}
+	switch wrapped := err.(type) {
+	case interface{ Unwrap() []error }:
+		for _, child := range wrapped.Unwrap() {
+			collectErrorURLs(child, urls)
+		}
+	case interface{ Unwrap() error }:
+		collectErrorURLs(wrapped.Unwrap(), urls)
+	}
+}
+
+type errorTreeScrubber struct {
+	urls map[string]string
+	text *strings.Replacer
+}
+
+func (tree errorTreeScrubber) scrub(err error) (error, bool) {
+	if err == nil {
+		return nil, false
+	}
+	if uerr, ok := err.(*url.Error); ok && uerr != nil {
+		scrubbed := *uerr
+		if masked, ok := tree.urls[uerr.URL]; ok {
+			scrubbed.URL = masked
+		}
+		scrubbed.Op = tree.text.Replace(uerr.Op)
+		inner, changed := tree.scrub(uerr.Err)
+		if !changed && scrubbed.URL == uerr.URL && scrubbed.Op == uerr.Op {
+			return err, false
+		}
+		scrubbed.Err = inner
+		return &scrubbed, true
+	}
+	original := err.Error()
+	msg := tree.text.Replace(original)
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		children := multi.Unwrap()
+		scrubbed := make([]error, len(children))
+		changed := msg != original
+		for i, child := range children {
+			scrubbedChild, childChanged := tree.scrub(child)
+			scrubbed[i] = scrubbedChild
+			changed = changed || childChanged
+		}
+		if !changed {
+			return err, false
+		}
+		return &scrubbedMultiWrappedError{msg: msg, errs: scrubbed, classifier: err}, true
+	}
+	if wrapped, ok := err.(interface{ Unwrap() error }); ok {
+		inner, changed := tree.scrub(wrapped.Unwrap())
+		if !changed && msg == original {
+			return err, false
+		}
+		if rebuilt := tree.rebuildWrapper(err); rebuilt != nil {
+			return rebuilt, true
+		}
+		return &scrubbedWrappedError{msg: msg, err: inner, classifier: err}, true
+	}
+	if msg != original {
+		return &scrubbedWrappedError{msg: msg, classifier: err}, true
+	}
+	return err, false
+}
+
+// rebuildWrapper returns a copy of wrapper with its own dynamic type and
+// every error-bearing field replaced by its scrubbed form, so errors.As can
+// still find the wrapper type after scrubbing. It returns nil when the wrapper
+// cannot be rebuilt safely or when the copy still renders a redacted URL (for
+// example a wrapper that formats a precomputed message string); the caller then
+// falls back to scrubbedWrappedError, whose message is rewritten textually.
+func (tree errorTreeScrubber) rebuildWrapper(wrapper error) error {
+	value := reflect.ValueOf(wrapper)
+	if !value.IsValid() {
+		return nil
+	}
+	var fields reflect.Value
+	var rebuiltError func() error
+	switch value.Kind() {
+	case reflect.Pointer:
+		if value.IsNil() || value.Elem().Kind() != reflect.Struct {
+			return nil
+		}
+		clone := reflect.New(value.Elem().Type())
+		clone.Elem().Set(value.Elem())
+		fields = clone.Elem()
+		rebuiltError = func() error {
+			rebuilt, _ := clone.Interface().(error)
+			return rebuilt
+		}
+	case reflect.Struct:
+		clone := reflect.New(value.Type()).Elem()
+		clone.Set(value)
+		fields = clone
+		rebuiltError = func() error {
+			rebuilt, _ := clone.Interface().(error)
+			return rebuilt
+		}
+	default:
+		return nil
+	}
+	replaced := false
+	for i := 0; i < fields.NumField(); i++ {
+		field := settableField(fields.Field(i))
+		if !field.IsValid() || !field.CanInterface() {
+			return nil
+		}
+		held, ok := field.Interface().(error)
+		if !ok || held == nil {
+			continue
+		}
+		scrubbed, changed := tree.scrub(held)
+		if !changed {
+			continue
+		}
+		scrubbedValue := reflect.ValueOf(scrubbed)
+		if !scrubbedValue.Type().AssignableTo(field.Type()) {
+			return nil
+		}
+		field.Set(scrubbedValue)
+		replaced = true
+	}
+	if !replaced {
+		return nil
+	}
+	rebuilt := rebuiltError()
+	if rebuilt == nil {
+		return nil
+	}
+	if msg := rebuilt.Error(); tree.text.Replace(msg) != msg {
+		return nil
+	}
+	return rebuilt
+}
+
+// settableField returns a view of field that can be read and written even when
+// the struct field is unexported. The view belongs to the caller's fresh copy,
+// never to the original error value.
+func settableField(field reflect.Value) reflect.Value {
+	if !field.IsValid() || !field.CanAddr() {
+		return reflect.Value{}
+	}
+	if field.CanSet() {
+		return field
+	}
+	return reflect.NewAt(field.Type(), unsafe.Pointer(field.UnsafeAddr())).Elem()
+}
+
+// scrubbedURLReplacer builds a single-pass replacer over every redacted URL.
+// Longest patterns come first so an overlapping shorter URL can never rewrite a
+// prefix of a longer one (joined errors commonly share a prefix: "?start=1" is a
+// prefix of "?start=1&token=..."). Go-quoted forms are included because
+// url.Error renders its URL with %q, where a literal quote appears escaped.
+func scrubbedURLReplacer(redactions []scrubbedURLRedaction) *strings.Replacer {
+	type replacerPair struct{ from, to string }
+	pairs := make([]replacerPair, 0, len(redactions)*2)
+	seen := make(map[string]struct{}, len(redactions)*2)
+	for _, redaction := range redactions {
+		if redaction.from == "" || redaction.from == redaction.to {
+			continue
+		}
+		for _, candidate := range [2]replacerPair{
+			{redaction.from, redaction.to},
+			{strconv.Quote(redaction.from), strconv.Quote(redaction.to)},
+		} {
+			if _, duplicate := seen[candidate.from]; duplicate {
+				continue
+			}
+			seen[candidate.from] = struct{}{}
+			pairs = append(pairs, candidate)
+		}
+	}
+	if len(pairs) == 0 {
+		return nil
+	}
+	sort.SliceStable(pairs, func(i, j int) bool {
+		return len(pairs[i].from) > len(pairs[j].from)
+	})
+	args := make([]string, 0, len(pairs)*2)
+	for _, pair := range pairs {
+		args = append(args, pair.from, pair.to)
+	}
+	return strings.NewReplacer(args...)
 }
 
 func redactURLForError(raw string) string {
@@ -230,7 +535,8 @@ func redactStreamPath(path string) string {
 	changed := false
 	for i := 1; i+2 < len(segments); i++ {
 		segment, _ := url.PathUnescape(segments[i])
-		if strings.EqualFold(segment, "live") || strings.EqualFold(segment, "timeshift") {
+		if strings.EqualFold(segment, "live") || strings.EqualFold(segment, "timeshift") ||
+			strings.EqualFold(segment, "movie") || strings.EqualFold(segment, "series") {
 			segments[i+1], segments[i+2] = "REDACTED", "REDACTED"
 			changed = true
 			i += 2
@@ -259,6 +565,11 @@ func readInitialPrefix(r io.Reader, buf []byte, minBytes int) (int, error) {
 // whitespace, or unfinished signature the sniff may consume before it has to
 // decide that the body cannot be a playlist.
 const maxProxyPlaylistBytes = 8 << 20
+
+// maxProxyXMLPreambleBytes bounds the extra prefix buffered to classify a DASH
+// manifest whose XML declaration, comments, or DOCTYPE precede the root. It
+// matches the relay's plaintext DASH preamble budget.
+const maxProxyXMLPreambleBytes = 256 << 10
 
 // maxSniffBudgetProbes bounds how many zero-byte reads the sniff tolerates at
 // the playlist budget while it waits for the byte that decides whether the body
@@ -330,6 +641,38 @@ func readPlaylistSniffPrefix(r io.Reader, initial []byte, minBytes int) ([]byte,
 		total += n
 		if readErr != nil {
 			return buf[:total], errors.Is(readErr, io.EOF), scanner.Finish(), readErr
+		}
+	}
+	// The HLS scanner rules out a playlist at the first non-signature byte, but
+	// an XML preamble is not decisive there: a DASH manifest can begin with an
+	// XML declaration, one or more comments, a DOCTYPE, or a namespace-prefixed
+	// root (<dash:MPD>). A read boundary that delivers only "<" (even after a
+	// long whitespace prelude flushed in an earlier chunk) must not end the
+	// sniff before the root is classified. An SDP version line can span reads
+	// in the same way, so continue within the preamble budget for either format.
+	emptyReads := 0
+	for unsupportedManifestPrefixIncomplete(buf[:total]) {
+		if total >= maxProxyXMLPreambleBytes {
+			return buf[:total], false, state, errPlaylistSniffInconclusive
+		}
+		if total == len(buf) {
+			grown := make([]byte, min(2*len(buf), maxProxyXMLPreambleBytes))
+			copy(grown, buf[:total])
+			buf = grown
+		}
+		n, readErr := r.Read(buf[total:min(len(buf), maxProxyXMLPreambleBytes)])
+		total += n
+		if readErr != nil {
+			return buf[:total], errors.Is(readErr, io.EOF), scanner.Finish(), readErr
+		}
+		if n > 0 {
+			emptyReads = 0
+			continue
+		}
+		// A reader that neither produces bytes nor fails must not hang the
+		// sniff; the consumed prefix is still classified by the caller.
+		if emptyReads++; emptyReads >= maxSniffBudgetProbes {
+			break
 		}
 	}
 	return buf[:total], false, state, nil
@@ -613,6 +956,221 @@ func copyProxyHeaders(w http.ResponseWriter, resp *http.Response, names ...strin
 func isKnownPlaylistPath(path string) bool {
 	path = strings.ToLower(path)
 	return strings.HasSuffix(path, ".m3u8") || strings.HasSuffix(path, ".m3u")
+}
+
+// xmlManifestPrefixState classifies a body prefix against the XML preamble a
+// DASH manifest may carry.
+type xmlManifestPrefixState uint8
+
+const (
+	// xmlManifestPrefixNo reports that the prefix cannot begin a DASH manifest.
+	xmlManifestPrefixNo xmlManifestPrefixState = iota
+	// xmlManifestPrefixYes reports an MPD root element, allowing an optional
+	// BOM, whitespace, an XML declaration, processing instructions, comments, a
+	// DOCTYPE, and a namespace prefix on the root name.
+	xmlManifestPrefixYes
+	// xmlManifestPrefixIncomplete reports that more bytes are needed before the
+	// root can be classified.
+	xmlManifestPrefixIncomplete
+)
+
+// classifyXMLManifestPrefix inspects a body prefix for a DASH MPD root element.
+// A manifest may precede its root with an XML declaration, comments, a DOCTYPE
+// with an internal subset, or a namespace-prefixed root (<dash:MPD>), none of
+// which the HLS signature scanner recognizes: it rules out a playlist at the
+// first byte of the XML preamble. A still-open construct reports incomplete so
+// the caller keeps reading instead of streaming a manifest it never saw.
+func classifyXMLManifestPrefix(prefix []byte) xmlManifestPrefixState {
+	rest := bytes.TrimSpace(bytes.TrimPrefix(prefix, playlistSniffBOM))
+	for {
+		if len(rest) == 0 {
+			return xmlManifestPrefixIncomplete
+		}
+		if rest[0] != '<' {
+			return xmlManifestPrefixNo
+		}
+		if len(rest) < 2 {
+			return xmlManifestPrefixIncomplete
+		}
+		switch rest[1] {
+		case '?':
+			end := bytes.Index(rest[2:], []byte("?>"))
+			if end < 0 {
+				return xmlManifestPrefixIncomplete
+			}
+			rest = bytes.TrimSpace(rest[2+end+2:])
+		case '!':
+			if len(rest) < 3 {
+				return xmlManifestPrefixIncomplete
+			}
+			if rest[2] == '-' {
+				if len(rest) < 4 {
+					return xmlManifestPrefixIncomplete
+				}
+				if rest[3] != '-' {
+					return xmlManifestPrefixNo
+				}
+				end := bytes.Index(rest[4:], []byte("-->"))
+				if end < 0 {
+					return xmlManifestPrefixIncomplete
+				}
+				rest = bytes.TrimSpace(rest[4+end+3:])
+				continue
+			}
+			const doctype = "<!DOCTYPE"
+			if len(rest) < len(doctype) {
+				if bytes.HasPrefix([]byte(doctype), rest) {
+					return xmlManifestPrefixIncomplete
+				}
+				return xmlManifestPrefixNo
+			}
+			if !bytes.HasPrefix(rest, []byte(doctype)) {
+				return xmlManifestPrefixNo
+			}
+			if len(rest) == len(doctype) {
+				return xmlManifestPrefixIncomplete
+			}
+			if !isXMLManifestSpace(rest[len(doctype)]) {
+				return xmlManifestPrefixNo
+			}
+			next, closed := skipXMLDoctypePrefix(rest[len(doctype):])
+			if !closed {
+				return xmlManifestPrefixIncomplete
+			}
+			rest = bytes.TrimSpace(next)
+		default:
+			i := 1
+			for i < len(rest) && isXMLManifestNameByte(rest[i]) {
+				i++
+			}
+			if i == len(rest) {
+				// The buffer ends inside the root name. A complete "MPD" local
+				// name already identifies the manifest (as the byte-prefix
+				// classifier always did); everything else needs more bytes.
+				if string(xmlManifestLocalName(rest[1:i])) == "MPD" {
+					return xmlManifestPrefixYes
+				}
+				return xmlManifestPrefixIncomplete
+			}
+			if string(xmlManifestLocalName(rest[1:i])) == "MPD" {
+				return xmlManifestPrefixYes
+			}
+			return xmlManifestPrefixNo
+		}
+	}
+}
+
+func xmlManifestLocalName(name []byte) []byte {
+	if colon := bytes.LastIndexByte(name, ':'); colon >= 0 {
+		return name[colon+1:]
+	}
+	return name
+}
+
+func isXMLManifestSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n'
+}
+
+// isXMLManifestNameByte reports whether c may continue an XML element name. A
+// non-ASCII byte is accepted so a Unicode namespace prefix is not misread as a
+// decisive delimiter; a control byte rules the name out immediately.
+func isXMLManifestNameByte(c byte) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+		c == '_' || c == '.' || c == '-' || c == ':' || c >= 0x80
+}
+
+// skipXMLDoctypePrefix consumes a DOCTYPE declaration up to and including its
+// closing '>' outside quoted values and an optional internal subset. b starts
+// immediately after "<!DOCTYPE". It reports false while the declaration is
+// still open, so the caller can keep reading.
+func skipXMLDoctypePrefix(b []byte) ([]byte, bool) {
+	var quote byte
+	bracketDepth := 0
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		if bracketDepth > 0 && bytes.HasPrefix(b[i:], []byte("<!--")) {
+			end := bytes.Index(b[i+4:], []byte("-->"))
+			if end < 0 {
+				return nil, false
+			}
+			i += 4 + end + 2
+			continue
+		}
+		if bracketDepth > 0 && bytes.HasPrefix(b[i:], []byte("<?")) {
+			end := bytes.Index(b[i+2:], []byte("?>"))
+			if end < 0 {
+				return nil, false
+			}
+			i += 2 + end + 1
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			quote = c
+		case '[':
+			bracketDepth++
+		case ']':
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+		case '>':
+			if bracketDepth == 0 {
+				return b[i+1:], true
+			}
+		}
+	}
+	return nil, false
+}
+
+func sdpPrefixIncomplete(prefix []byte) bool {
+	switch string(trimPlaylistSniffPrefix(prefix)) {
+	case "v", "v=", "v=0":
+		return true
+	}
+	return false
+}
+
+func unsupportedManifestPrefixIncomplete(prefix []byte) bool {
+	return classifyXMLManifestPrefix(prefix) == xmlManifestPrefixIncomplete || sdpPrefixIncomplete(prefix)
+}
+
+// unsupportedSameOriginManifest reports whether the upstream response is a
+// manifest format this loopback proxy cannot rewrite. Streaming a DASH manifest
+// or an SDP session description raw would hand the player unproxied media URLs
+// that skip credential scoping and the restricted-destination policy, so those
+// formats fail closed. The prefix is the decoded body sample the playlist sniff
+// already gathered; it is only inspected when the body was actually decoded.
+func unsupportedSameOriginManifest(paths []string, contentType string, prefix []byte) bool {
+	for _, p := range paths {
+		switch strings.ToLower(path.Ext(p)) {
+		case ".mpd", ".sdp":
+			return true
+		}
+	}
+	switch netx.HTTPMediaType(contentType) {
+	case "application/dash+xml", "application/sdp":
+		return true
+	}
+	p := trimPlaylistSniffPrefix(prefix)
+	// Media segments never start with an XML declaration. Any XML document
+	// reaching a player through this proxy is a manifest it cannot rewrite.
+	if bytes.HasPrefix(p, []byte("<?xml")) {
+		return true
+	}
+	// A DASH manifest may hide its root behind comments, a DOCTYPE, or a
+	// namespace prefix; classify the whole preamble, not just the first tag.
+	if classifyXMLManifestPrefix(prefix) == xmlManifestPrefixYes {
+		return true
+	}
+	// SDP always begins with its version line "v=0".
+	return len(p) > len("v=0") && bytes.HasPrefix(p, []byte("v=0")) &&
+		(p[3] == '\r' || p[3] == '\n')
 }
 
 type storedProxyCookie struct {
@@ -1221,6 +1779,11 @@ func sameOriginClientWithJarSuppressingHopFields(base *http.Client, jar *originS
 		if !allowed(req.URL) {
 			return errRestrictedMediaRedirect
 		}
+		if len(via) > 0 && sameOriginRedirect(req, via) {
+			// Restore a virtual-host override before the caller's hook runs:
+			// net/http drops req.Host on absolute redirects.
+			restoreSameOriginHost(req, via[0])
+		}
 		if origCheck != nil {
 			if err := origCheck(req, via); err != nil {
 				return err
@@ -1231,28 +1794,17 @@ func sameOriginClientWithJarSuppressingHopFields(base *http.Client, jar *originS
 		if !allowed(req.URL) {
 			return errRestrictedMediaRedirect
 		}
-		if len(via) > 0 {
-			startOrigin := CanonicalOrigin(via[0].URL.String())
-			same := startOrigin != "" && CanonicalOrigin(req.URL.String()) == startOrigin
-			if same {
-				for _, prev := range via[1:] {
-					if CanonicalOrigin(prev.URL.String()) != startOrigin {
-						same = false
-						break
-					}
+		if len(via) > 0 && !sameOriginRedirect(req, via) {
+			leftOrigin.Store(true)
+			for k := range req.Header {
+				if !IsCrossOriginSafeHeader(k) {
+					delete(req.Header, k)
 				}
 			}
-			if !same {
-				leftOrigin.Store(true)
-				for k := range req.Header {
-					if !IsCrossOriginSafeHeader(k) {
-						delete(req.Header, k)
-					}
-				}
-				if req.URL != nil {
-					req.URL.User = nil
-				}
+			if req.URL != nil {
+				req.URL.User = nil
 			}
+			clearCrossOriginHost(req)
 		}
 		if suppressUserAgent {
 			// net/http copies the initial request's headers onto every redirect
@@ -1659,12 +2211,19 @@ func startSameOriginHTTPProxy(
 		}
 
 		ct := resp.Header.Get("Content-Type")
-		mediaType := netx.HTTPMediaType(ct)
 		// A HEAD probe needs no body. Answer from the upstream headers before any
 		// sniffing, playlist buffering or rewriting: those steps read the body,
 		// which a HEAD response never forwards, and would let an origin that
 		// stalls its body hold the probe open.
 		if head {
+			// A GET rejects a DASH manifest or SDP session description this
+			// proxy cannot rewrite. Mirror that decision from the extension
+			// and Content-Type instead of answering 200 with headers that
+			// promise a body the GET path would never forward.
+			if unsupportedSameOriginManifest([]string{targetURL.Path, resp.Request.URL.Path}, ct, nil) {
+				http.Error(w, "upstream manifest format is not supported by this proxy", http.StatusBadGateway)
+				return
+			}
 			// GET can detect and rewrite a manifest regardless of the
 			// target's extension or Content-Type, so omit origin validators,
 			// length, and range headers that describe unrewritten bytes.
@@ -1696,23 +2255,8 @@ func startSameOriginHTTPProxy(
 				return
 			}
 		}
-		finalPlaylist := entry.kind.isPlaylist(resp.Request.URL.Path)
-		// A playlist-shaped URL is a playlist whatever Content-Type the origin
-		// attaches. A generic video/* or audio/* label must not be able to turn a
-		// manifest into an opaque stream that skips rewriting and SSRF validation.
-		isPlaylist := knownPlaylist || strings.Contains(mediaType, "mpegurl") || finalPlaylist
-		typedMedia := strings.HasPrefix(mediaType, "video/") || strings.HasPrefix(mediaType, "audio/")
-		redirected := resp.Request.Response != nil
-		playlistRetried := false
-		if !isPlaylist {
-			state := netx.InspectPartialGzipHLS(resp)
-			isPlaylist = state == netx.PartialGzipHLS ||
-				(state == netx.PartialGzipTruncated && !withoutRange && clientHasRange)
-		}
-
 		var sniffed []byte
 		var sniffEOF bool
-		var sniffedTS bool
 		var sniffState netx.HLSPrefixState
 		// A genuine mid-stream slice is one the client asked for at a non-zero
 		// offset and the origin confirmed with a trustworthy non-zero
@@ -1721,11 +2265,15 @@ func startSameOriginHTTPProxy(
 		// ordinary binary data rather than a truncated manifest.
 		genuineMidStreamSlice := clientHasRange && !isByteZeroRangeHeader(rng) &&
 			contentRangeHasNonZeroStart(resp.Header.Values("Content-Range"))
-		if !netx.HasContentEncoding(resp) && canSniffPlaylist(resp.StatusCode) {
+		manifestRetried := false
+		for !netx.HasContentEncoding(resp) && canSniffPlaylist(resp.StatusCode) {
 			headBuf := make([]byte, 512)
 			var sErr error
 			sniffed, sniffEOF, sniffState, sErr = readPlaylistSniffPrefix(resp.Body, headBuf, 16)
-			if sErr != nil && sErr != io.EOF {
+			incomplete := unsupportedManifestPrefixIncomplete(sniffed)
+			partialAtStart := proxyPartialResponse(resp) && !genuineMidStreamSlice
+			retry := incomplete && partialAtStart && !withoutRange && clientHasRange
+			if sErr != nil && sErr != io.EOF && !(retry && errors.Is(sErr, errPlaylistSniffInconclusive)) {
 				message := "upstream media read failed"
 				switch {
 				case errors.Is(sErr, io.ErrUnexpectedEOF):
@@ -1740,53 +2288,102 @@ func startSameOriginHTTPProxy(
 				http.Error(w, message, http.StatusBadGateway)
 				return
 			}
-			if len(sniffed) > 0 {
-				switch sniffState {
-				case netx.HLSPrefixPlaylist:
-					isPlaylist = true
-				case netx.HLSPrefixMalformed:
-					// An extended token such as "#EXTM3Ujunk" or junk later on the
-					// signature line ("#EXTM3U junk") is not a manifest for any
-					// media type or status. Fail closed before the streaming path
-					// instead of forwarding raw bytes whose internal URIs would
-					// skip rewriting and validation.
-					http.Error(w, "upstream returned invalid HLS playlist", http.StatusBadGateway)
+			if retry {
+				// A range can end inside an XML preamble or an SDP version line.
+				// Verify the full representation before any bytes reach the player.
+				resp.Body.Close()
+				resp, err = fetch(true, false)
+				if err != nil {
+					http.Error(w, "upstream media request failed", http.StatusBadGateway)
 					return
-				case netx.HLSPrefixIncompleteSignature, netx.HLSPrefixIncompletePrelude:
-					// A body that ends inside the manifest signature ("#", "#E",
-					// ...) or after only the optional BOM/whitespace prelude.
-					// readPlaylistSniffPrefix keeps reading past a partial
-					// token, so only a body that actually ends there reaches this
-					// branch. A byte-zero client range explains the truncation:
-					// retry without Range to verify the full body instead of
-					// streaming a manifest prefix, or a prelude whose signature
-					// follows the requested window, as media. A genuine
-					// mid-stream 206 is not a truncated manifest: the slice
-					// begins inside the representation, so the bytes stream
-					// through unchanged with their status and Content-Range
-					// intact.
-					if sniffEOF && proxyPartialResponse(resp) &&
-						clientHasRange && !genuineMidStreamSlice {
-						isPlaylist = true
-					}
-				case netx.HLSPrefixNotPlaylist:
-					// The scanner ruled out a signature, so the bytes are
-					// ordinary media. These bodies override a playlist-shaped
-					// MIME type: a transport stream keeps its video/mp2t label,
-					// a typed audio/video segment or a redirect target streams
-					// instead of being buffered against the playlist cap. Any
-					// other body keeps its MIME-derived treatment so a manifest
-					// appearing after junk is still rewritten, or rejected.
-					switch {
-					case HasMPEGTransportStreamPrefix(sniffed):
-						isPlaylist, sniffedTS = false, true
-					case typedMedia:
-						isPlaylist = false
-					case redirected && resp.StatusCode == http.StatusOK:
-						isPlaylist = false
-					}
+				}
+				if resp.StatusCode != http.StatusOK || proxyPartialResponse(resp) || netx.HasContentEncoding(resp) {
+					http.Error(w, "upstream did not return a complete unencoded body", http.StatusBadGateway)
+					return
+				}
+				ct = resp.Header.Get("Content-Type")
+				withoutRange, manifestRetried = true, true
+				continue
+			}
+			if incomplete && (!sniffEOF || partialAtStart || manifestRetried) {
+				http.Error(w, "upstream returned an incomplete manifest prefix", http.StatusBadGateway)
+				return
+			}
+			break
+		}
+
+		mediaType := netx.HTTPMediaType(ct)
+		finalPlaylist := entry.kind.isPlaylist(resp.Request.URL.Path)
+		// A playlist-shaped URL is a playlist whatever Content-Type the origin
+		// attaches. A generic video/* or audio/* label must not be able to turn a
+		// manifest into an opaque stream that skips rewriting and SSRF validation.
+		isPlaylist := knownPlaylist || strings.Contains(mediaType, "mpegurl") || finalPlaylist
+		typedMedia := strings.HasPrefix(mediaType, "video/") || strings.HasPrefix(mediaType, "audio/")
+		redirected := resp.Request.Response != nil
+		playlistRetried := false
+		if !isPlaylist {
+			state := netx.InspectPartialGzipHLS(resp)
+			isPlaylist = state == netx.PartialGzipHLS ||
+				(state == netx.PartialGzipTruncated && !withoutRange && clientHasRange)
+		}
+
+		var sniffedTS bool
+		if len(sniffed) > 0 {
+			switch sniffState {
+			case netx.HLSPrefixPlaylist:
+				isPlaylist = true
+			case netx.HLSPrefixMalformed:
+				// An extended token such as "#EXTM3Ujunk" or junk later on the
+				// signature line ("#EXTM3U junk") is not a manifest for any
+				// media type or status. Fail closed before the streaming path
+				// instead of forwarding raw bytes whose internal URIs would
+				// skip rewriting and validation.
+				http.Error(w, "upstream returned invalid HLS playlist", http.StatusBadGateway)
+				return
+			case netx.HLSPrefixIncompleteSignature, netx.HLSPrefixIncompletePrelude:
+				// A body that ends inside the manifest signature ("#", "#E",
+				// ...) or after only the optional BOM/whitespace prelude.
+				// readPlaylistSniffPrefix keeps reading past a partial
+				// token, so only a body that actually ends there reaches this
+				// branch. A byte-zero client range explains the truncation:
+				// retry without Range to verify the full body instead of
+				// streaming a manifest prefix, or a prelude whose signature
+				// follows the requested window, as media. A genuine
+				// mid-stream 206 is not a truncated manifest: the slice
+				// begins inside the representation, so the bytes stream
+				// through unchanged with their status and Content-Range
+				// intact.
+				if sniffEOF && proxyPartialResponse(resp) &&
+					clientHasRange && !genuineMidStreamSlice {
+					isPlaylist = true
+				}
+			case netx.HLSPrefixNotPlaylist:
+				// The scanner ruled out a signature, so the bytes are
+				// ordinary media. These bodies override a playlist-shaped
+				// MIME type: a transport stream keeps its video/mp2t label,
+				// a typed audio/video segment or a redirect target streams
+				// instead of being buffered against the playlist cap. Any
+				// other body keeps its MIME-derived treatment so a manifest
+				// appearing after junk is still rewritten, or rejected.
+				switch {
+				case HasMPEGTransportStreamPrefix(sniffed):
+					isPlaylist, sniffedTS = false, true
+				case typedMedia:
+					isPlaylist = false
+				case redirected && resp.StatusCode == http.StatusOK:
+					isPlaylist = false
 				}
 			}
+		}
+
+		// A DASH manifest or SDP session description forwarded through this
+		// proxy would hand the player media URLs that bypass both credential
+		// scoping and the restricted-destination policy. This proxy can only
+		// rewrite HLS, so those formats fail closed before any passthrough,
+		// while ordinary binary segments (including a 206 slice) stay intact.
+		if unsupportedSameOriginManifest([]string{targetURL.Path, resp.Request.URL.Path}, ct, sniffed) {
+			http.Error(w, "upstream manifest format is not supported by this proxy", http.StatusBadGateway)
+			return
 		}
 
 		if isPlaylist && proxyPartialResponse(resp) {

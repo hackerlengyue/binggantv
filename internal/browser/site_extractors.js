@@ -35,8 +35,67 @@ var parsedState = null;
 var routeExcluded = new Set();
 var routeRejected = new Set();
 var routeConfirmed = new Set();
+// routeConfirmedOwners maps each confirmed URL (for routeConfirmedEpoch) to the
+// confirmation owners (retained state payload objects, or "response" for an
+// independent API response) that confirmed it on this route. When a retained
+// payload's own identity is later contradicted, removing that payload from a
+// URL's owner set reveals whether any independent confirmation remains; if none
+// does, the prior confirmation is void and must be retracted.
+var routeConfirmedOwners = create(null);
+var routeConfirmedEpoch = 0;
+var maxStateOwnersPerURL = 8;
 var apiReads = 0;
 var maxJSONBytes = 512 * 1024;
+
+function resetRouteConfirmedOwners() {
+  if (routeConfirmedEpoch !== epoch) {
+    routeConfirmedOwners = create(null);
+    routeConfirmedEpoch = epoch;
+  }
+}
+
+function recordConfirmedOwner(url, owner) {
+  if (!url) { return; }
+  resetRouteConfirmedOwners();
+  var owners = routeConfirmedOwners[url];
+  if (!owners) {
+    if (objectKeys(routeConfirmedOwners).length >= 512) { return; }
+    owners = new Set();
+    routeConfirmedOwners[url] = owners;
+  }
+  if (!owner) {
+    owners.add("response");
+    return;
+  }
+  // Keep recent state owners across refreshes. An independent API response
+  // remains evidence even if the page replaces its state many times.
+  owners.delete(owner);
+  owners.add(owner);
+  if (owners.size > maxStateOwnersPerURL + Number(owners.has("response"))) {
+    var oldest = null;
+    owners.forEach(function (candidate) {
+      if (oldest === null && candidate !== "response") { oldest = candidate; }
+    });
+    owners.delete(oldest);
+  }
+}
+
+function retractPayloadConfirmation(url, owner, ownedByPayload) {
+  if (!url || !owner) { return false; }
+  resetRouteConfirmedOwners();
+  var owners = routeConfirmedOwners[url];
+  if (owners) {
+    if (!owners.has(owner)) { return false; }
+    owners.delete(owner);
+    if (owners.size > 0) { return false; }
+    delete routeConfirmedOwners[url];
+    retractStaleCapture(url);
+    return true;
+  }
+  if (!ownedByPayload) { return false; }
+  retractStaleCapture(url);
+  return true;
+}
 
 function currentBlobTimeline() {
   return blobVideo && blobVideo.isConnected !== false && blobVideo.readyState >= 1 && blobVideo.currentSrc === blobSource ? blobTimeline : null;
@@ -503,7 +562,9 @@ function revalidateRouteCaptures(route, cid) {
 // retire the entry even when it is marked confirmed.
 function retractStaleCapture(url) {
   if (!url) { return; }
+  resetRouteConfirmedOwners();
   routeConfirmed.delete(url);
+  delete routeConfirmedOwners[url];
   if (routeRejected.size < 512) { routeRejected.add(url); }
   report(url, "", "site.suppressed", undefined, { __proto__: null, episodeMismatch: true, episodeStale: true });
 }
@@ -728,21 +789,42 @@ function siteIdentity(identity) {
   return (site.id === "tencent-video" ? "tencent" : site.id) + ":" + identity.id;
 }
 
-function selectCurrentNote(root, id) {
+// selectCurrentNote resolves the note object for the route ID. It also reports
+// whether the matched top-level entry/item/note/card itself names that ID.
+// Only that explicit match is episode evidence: the noteDetailMap key alone
+// (or a nested video.id, which objectMedia never reads here) is not.
+function selectCurrentNote(root, id, contradicted) {
   if (!id) { return undefined; }
   var map = own(own(root, "note"), "noteDetailMap");
   if (map) {
     var entry = own(map, id);
     var entryID = objectMedia(own(entry, "note")).id || objectMedia(entry).id;
-    return !entryID || entryID === id ? entry : undefined;
+    if (!entryID || entryID === id) { return { obj: entry, evidenced: entryID === id }; }
+    // The entry under this route's key explicitly names a different note. It
+    // is still returned, with its real ID, so the caller can retract its
+    // streams instead of leaving a provisional capture from the wrong note in
+    // place: dropping it here silently skips the rejection walk.
+    return { obj: entry, evidenced: false, id: entryID, mismatched: true };
   }
   var items = own(own(root, "data"), "items") || own(root, "items");
   if (!Array.isArray(items)) { return undefined; }
+  var selected;
   for (var i = 0; i < Math.min(items.length, 128); i++) {
     var item = own(items, i);
     var card = own(item, "note_card") || own(item, "noteCard");
-    if ((objectMedia(card).id || objectMedia(item).id) === id) { return card || item; }
+    var obj = card || item;
+    var noteID = objectMedia(card).id || objectMedia(item).id;
+    if (noteID === id) {
+      if (!selected) { selected = { obj: obj, evidenced: true }; }
+      if (!contradicted) { break; }
+    } else if (contradicted && noteID) {
+      var previous = stateSeen.get(obj);
+      if (previous && previous.epoch === epoch) {
+        arrayPush(contradicted, { obj: obj, id: noteID });
+      }
+    }
   }
+  return selected;
 }
 
 function playbackObject(obj) {
@@ -794,7 +876,7 @@ function conflictingBilibiliAliases(known, local) {
 // query parameter) rather than from the page route. Only an explicit request or
 // response episode ID matching the route may confirm a URL; a route-derived ID
 // is used for display and compatibility checks but never as episode evidence.
-function extractSite(root, route, requestMedia, requestEvidenced, forceRejected) {
+function extractSite(root, route, requestMedia, requestEvidenced, forceRejected, owner, priorConfirmed, confirmedOut) {
   var remaining = 1600, rejectionRemaining = 1600;
   var visitedAccepted = new WeakSet(), visitedConfirmed = new WeakSet();
   var visitedSuppressed = new WeakSet(), visitedRejected = new WeakSet();
@@ -938,8 +1020,10 @@ function extractSite(root, route, requestMedia, requestEvidenced, forceRejected)
       // Matching episode evidence takes precedence over any prior episode-
       // mismatch suppression for this route.
       confirmedURLs.add(url);
+      if (confirmedOut) { confirmedOut.add(url); }
       routeRejected.delete(url);
       if (routeConfirmed.size < 512) { routeConfirmed.add(url); }
+      recordConfirmedOwner(url, owner);
     } else if (routeRejected.has(url)) {
       // Still rejected for this route: an ID-less response cannot restore it.
       return;
@@ -1108,9 +1192,26 @@ function extractSite(root, route, requestMedia, requestEvidenced, forceRejected)
   walk(root, 0, "", programDuration, rootMedia, false, rootRejected, rootEvidenced);
   if (!hasManifest) { chapters.forEach(args => publish.apply(null, args)); }
   rejectedURLs.forEach(function (url) {
-    if (!confirmedURLs.has(url)) { excludeRejectedURL(url); }
+    if (!confirmedURLs.has(url)) {
+      if (owner && retractPayloadConfirmation(url, owner, !!(priorConfirmed && priorConfirmed.has(url)))) { return; }
+      excludeRejectedURL(url);
+    }
   });
+  if (owner && priorConfirmed && rootRejected) {
+    priorConfirmed.forEach(function (url) {
+      if (!confirmedURLs.has(url) && !rejectedURLs.has(url)) {
+        retractPayloadConfirmation(url, owner, true);
+      }
+    });
+  }
   return publishedURLs.size;
+}
+
+function rejectMismatchedNote(obj, route, id) {
+  var previous = stateSeen.get(obj);
+  var priorConfirmed = previous && previous.epoch === epoch ? previous.confirmedURLs : null;
+  extractSite(obj, route, { id: id }, false, true, obj, priorConfirmed);
+  if (previous && previous.epoch === epoch) { stateSeen.delete(obj); }
 }
 
 function scanSiteState(force) {
@@ -1118,23 +1219,40 @@ function scanSiteState(force) {
   var route = routeMedia();
   var routeVerified = routeCIDVerified(route);
   for (var i = 0; i < site.globals.length; i++) {
+    var contradicted = site.id === "xiaohongshu" ? privateList() : undefined;
     try {
       var root = own(pageWindow, site.globals[i]);
-      var obj = site.id === "xiaohongshu" ? selectCurrentNote(root, route.id) : playbackObject(root);
+      var selected = contradicted ? selectCurrentNote(root, route.id, contradicted) : undefined;
+      var obj = site.id === "xiaohongshu" ? (selected && selected.obj) : playbackObject(root);
       if (!obj || typeof obj !== "object") { continue; }
       // Track the playback payload so a reused state container can publish a
       // replacement without recycling the previous route's streams.
-      var payload = own(obj, "dash") || own(obj, "durl") || own(obj, "dynamic_video") || obj;
+      var payload = contradicted ? obj : own(obj, "dash") || own(obj, "durl") || own(obj, "dynamic_video") || obj;
       if (typeof payload !== "object") { payload = obj; }
       var previous = stateSeen.get(payload);
+      var priorConfirmed = previous && previous.epoch === epoch ? previous.confirmedURLs : null;
       var identity = objectMedia(obj);
       // The playback payload's own ID is episode evidence; the route ID that
       // replaces a missing one is display-only.
       var evidenced = identity.id !== "";
-      if (site.id === "xiaohongshu") { identity.id = route.id; evidenced = false; }
+      if (site.id === "xiaohongshu") {
+        // The note object is evidence only when it explicitly names this route's
+        // note; the map key or a nested video.id is not.
+        evidenced = !!(selected && selected.evidenced);
+        identity.id = route.id;
+        if (selected && selected.mismatched) {
+          // The entry under the route's key names another note. Walk it as
+          // rejected with the note's real ID, so its streams are retracted
+          // (site.suppressed) instead of a provisional or previously confirmed
+          // capture from the same entry staying in the collector.
+          rejectMismatchedNote(obj, route, selected.id);
+          continue;
+        }
+      }
       if (!compatibleMedia(route, identity)) {
         // Even retained state can identify URLs belonging to another episode.
-        extractSite(obj, route, identity, evidenced);
+        extractSite(obj, route, identity, evidenced, false, payload, priorConfirmed);
+        if (previous && previous.epoch === epoch) { stateSeen.delete(payload); }
         continue;
       }
       if (previous) {
@@ -1149,8 +1267,14 @@ function scanSiteState(force) {
         var routeCIDChanged = routeVerified && (!previous.route ||
           previous.route.id !== route.id || previous.route.part !== route.part ||
           previous.route.cid !== route.cid);
+        // Explicit episode evidence that appeared after the payload was first
+        // memoized must rescan it: an ID-less note publishes provisionally, and
+        // only a rescan can upgrade that capture to confirmed when note.noteId
+        // finally names the route. Evidence that merely disappears does not
+        // rescan, so a later confirmation is never downgraded.
+        var evidenceUpgraded = evidenced && previous.evidenced !== true;
         if (previous.epoch === epoch && previous.emitted && !force &&
-            (previous.routeVerified || !routeVerified) && !routeCIDChanged) { continue; }
+            (previous.routeVerified || !routeVerified) && !routeCIDChanged && !evidenceUpgraded) { continue; }
         // History edits and cached back navigation can present the same object
         // for the same media. A retained object cannot establish a new identity,
         // so route it through the bounded rejection walk to reject/retract its
@@ -1184,11 +1308,32 @@ function scanSiteState(force) {
       }
       // Only a payload that actually published on this route is bound to it: a
       // payload rejected on the wrong route must stay eligible on its real one.
-      var published = extractSite(obj, route, identity, evidenced);
+      var payloadConfirmed = new Set();
+      var published = extractSite(obj, route, identity, evidenced, false, payload, priorConfirmed, payloadConfirmed);
       if (published > 0) {
-        stateSeen.set(payload, { epoch: epoch, route: route, identity: identityKey(identity), emitted: true, routeVerified: routeVerified });
+        var trackedConfirmed = priorConfirmed ? new Set(priorConfirmed) : new Set();
+        payloadConfirmed.forEach(function (url) { trackedConfirmed.add(url); });
+        stateSeen.set(payload, { epoch: epoch, route: route, identity: identityKey(identity), evidenced: evidenced, emitted: true, routeVerified: routeVerified, confirmedURLs: trackedConfirmed.size ? trackedConfirmed : null });
+      } else if (evidenceUpgraded && previous && previous.epoch === epoch) {
+        // Remember the upgrade even when nothing new was published (the URL
+        // may already be confirmed or excluded), so the payload is not
+        // rescanned on every later drain.
+        previous.evidenced = true;
+        if (payloadConfirmed.size) {
+          if (!previous.confirmedURLs) { previous.confirmedURLs = new Set(); }
+          payloadConfirmed.forEach(function (url) { previous.confirmedURLs.add(url); });
+        }
       }
-    } catch (e) {}
+    } catch (e) {} finally {
+      // Process a matching card first so its independent confirmation
+      // survives when another retained card changes identity.
+      if (contradicted) {
+        for (var j = 0; j < contradicted.length; j++) {
+          var note = contradicted[j];
+          try { rejectMismatchedNote(note.obj, route, note.id); } catch (e) {}
+        }
+      }
+    }
   }
 }
 
@@ -1196,8 +1341,15 @@ function extractResponse(body, raw) {
   var route = routeMedia();
   if (site.id === "xiaohongshu") {
     // The route ID only selected the note; the note object itself must name
-    // the matching ID before the response counts as episode evidence.
-    extractSite(selectCurrentNote(body, route.id), route, { id: route.id }, false);
+    // the matching ID before the response counts as episode evidence. An entry
+    // that explicitly names another note is walked as rejected so its streams
+    // are retracted instead of being published for this route.
+    var selected = selectCurrentNote(body, route.id);
+    if (selected && selected.mismatched) {
+      extractSite(selected.obj, route, { id: selected.id }, false, true);
+      return;
+    }
+    extractSite(selected && selected.obj, route, { id: route.id }, !!(selected && selected.evidenced));
     return;
   }
   var request = apiMedia(raw);

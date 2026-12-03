@@ -27,8 +27,43 @@ timeout_seconds=600
 if command -v flock >/dev/null 2>&1; then
 	# util-linux flock: fd 9 stays open, and inherited by the command, until
 	# this shell exits; the kernel drops the lock at that point.
-	exec 9>"$lock"
-	if ! flock -w "$timeout_seconds" 9; then
+	#
+	# Opening the lock file itself can fail while a Windows packager holds it
+	# without sharing (FileShare.None): retry transient open errors, fail
+	# promptly on permanent errors (such as a directory path or non-directory
+	# parent), and share a single deadline across open and lock acquisition.
+	deadline=$((SECONDS + timeout_seconds))
+	if [[ -d "$lock" ]]; then
+		printf 'cannot open %s for locking: Is a directory\n' "$lock" >&2
+		exit 1
+	fi
+	while ! { exec 9>>"$lock"; } 2>/dev/null; do
+		if [[ -d "$lock" ]]; then
+			printf 'cannot open %s for locking: Is a directory\n' "$lock" >&2
+			exit 1
+		fi
+		open_err="$(LC_ALL=C sh -c ': >>"$1"' _ "$lock" 2>&1 || true)"
+		case "$open_err" in
+		"" | *"Permission denied"* | *"Device or resource busy"* | *"Resource temporarily unavailable"* | *"Text file busy"* | *"No such file or directory"*)
+			;;
+		*)
+			printf 'cannot open %s for locking: %s\n' "$lock" "$open_err" >&2
+			exit 1
+			;;
+		esac
+		if (( SECONDS >= deadline )); then
+			printf 'timed out opening %s for locking%s\n' "$lock" "${open_err:+ ($open_err)}" >&2
+			exit 1
+		fi
+		sleep 0.2
+	done
+	remaining=$((deadline - SECONDS))
+	if (( remaining <= 0 )); then
+		if ! flock -n 9; then
+			printf 'timed out waiting for %s\n' "$lock" >&2
+			exit 1
+		fi
+	elif ! flock -w "$remaining" 9; then
 		printf 'timed out waiting for %s\n' "$lock" >&2
 		exit 1
 	fi
@@ -39,21 +74,33 @@ fi
 
 if command -v python3 >/dev/null 2>&1 && python3 -c 'import fcntl' >/dev/null 2>&1; then
 	# fcntl.flock travels across exec, so the command itself holds the lock
-	# and the kernel releases it when the command exits.
+	# and the kernel releases it when the command exits. Both the open and the
+	# lock retry: a Windows holder that opened the file without sharing fails
+	# the open with EACCES until it exits.
 	exec python3 -c '
-import fcntl, os, sys, time
+import errno, fcntl, os, sys, time
 path, command = sys.argv[1], sys.argv[2:]
-fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
 deadline = time.time() + 600
+retry_errnos = (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK, errno.EBUSY, errno.EPERM, errno.ENOENT)
+fd = -1
 while True:
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        break
-    except BlockingIOError:
-        if time.time() >= deadline:
-            sys.stderr.write("timed out waiting for %s\n" % path)
-            sys.exit(1)
-        time.sleep(0.5)
+    if fd < 0:
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+        except OSError as e:
+            if e.errno not in retry_errnos:
+                raise
+    if fd >= 0:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except OSError as e:
+            if e.errno not in retry_errnos:
+                raise
+    if time.time() >= deadline:
+        sys.stderr.write("timed out waiting for %s\n" % path)
+        sys.exit(1)
+    time.sleep(0.5)
 fcntl.fcntl(fd, fcntl.F_SETFD, 0)
 os.execvp(command[0], command)
 ' "$lock" "$@"

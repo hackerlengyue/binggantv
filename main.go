@@ -1230,6 +1230,8 @@ type app struct {
 	storeWriteMu          sync.Mutex
 	storeWriteClosed      bool
 	storeWriteWG          sync.WaitGroup
+	storeSerialMu         sync.Mutex
+	storeSerialTail       chan struct{}
 	storeRestoreMu        sync.RWMutex
 	uiStoreBarrierDepth   int // UI thread only, including barrier release
 	storeEpoch            atomic.Uint64
@@ -1256,6 +1258,11 @@ type app struct {
 	httpClient          *http.Client
 	managedHTTPClient   *http.Client
 	managedProxyCfg     source.ProxyConfig
+	// detachedSnapshot marks the copy returned by exportRequestSnapshot: a
+	// background export may build its own clients but must never repoint the
+	// process-global image client or close the live app's pooled connections.
+	detachedSnapshot bool
+	detachedClients  []*http.Client
 	// Per-proxy clients are pooled so repeated per-channel construction reuses one
 	// *http.Transport (and its keep-alive pool) instead of leaking a transport per call.
 	proxyClientsMu     sync.Mutex
@@ -1350,17 +1357,23 @@ type app struct {
 	// uiPersistMu guards only short-lived in-memory state (never held across
 	// SQLite or filesystem I/O); uiPersistWriteMu serializes the actual writes
 	// off uiPersistMu. Lock order is always uiPersistWriteMu -> uiPersistMu.
-	uiPersistWriteMu     sync.Mutex
-	uiPersistMu          sync.Mutex
-	uiPersistGen         uint64
-	uiPersistClosed      bool
-	uiPersistSuspend     int
-	shuttingDown         bool
-	shuttingDownFlag     atomic.Bool
-	sidebarPersistTimer  *time.Timer
-	sidebarPersistDTO    *persistedSettingsDTO
-	sidebarPersistVer    uint64
-	sidebarPersistHasVer bool
+	uiPersistWriteMu        sync.Mutex
+	uiPersistMu             sync.Mutex
+	uiPersistGen            uint64
+	uiPersistClosed         bool
+	uiPersistSuspend        int
+	shuttingDown            bool
+	shuttingDownFlag        atomic.Bool
+	sidebarPersistTimer     *time.Timer
+	sidebarPersistDTO       *persistedSettingsDTO
+	sidebarPersistVer       uint64
+	sidebarPersistHasVer    bool
+	sidebarPersistBaseRaw   string
+	sidebarPersistBaseOK    bool
+	sidebarPersistBaseKnown bool
+	uiCommittedRaw          string
+	uiCommittedOK           bool
+	uiCommittedKnown        bool
 	// shutdownVolumeMerge carries the playback volume that was still pending
 	// when shutdown began. If the closing snapshot conflicts with a newer
 	// committed revision, the flush reloads the persisted settings and merges
@@ -1643,6 +1656,7 @@ type app struct {
 	dlnaMuteSeq           uint64 // guarded by dlnaPositionMu
 	dlnaPendingSeekCount  atomic.Int32
 	dlnaCastGen           atomic.Uint64
+	dlnaCastSeek          dlnaCastSeekState
 	testBeforeDLNACast    func(reqID uint64)
 	testBeforeDLNAStop    func(reqID uint64)
 	dlnaRecvAddr          string
@@ -1887,7 +1901,7 @@ func (a *app) initEngines(diskBacked bool) {
 			if st.State == dlna.CastIdle {
 				a.player.dlnaActiveCtrlID = 0
 				a.clearDLNACastSeekMetadata()
-				a.releaseCastSleepLockFor(a.player.dlnaCastReqID)
+				a.releaseCastSleepLock()
 				a.setNotice(i18n.T(a.settings.language, "投屏设备已结束播放"), false)
 			}
 			a.invalidateOtherWindows()
@@ -2033,10 +2047,15 @@ func asrModelLanguageForID(id string) string {
 	return builtinASRModelLang[strings.ToLower(strings.TrimSpace(id))]
 }
 
-// translatorSourceLang resolves APTV Ch. 14.1 L2778: when the selected ASR
-// model advertises a known language, translation uses that language as the
-// source instead of auto-detection.
+// translatorSourceLang resolves APTV Ch. 14.1 L2778: when live ASR is driving
+// translation and the selected ASR model advertises a known language,
+// translation uses that language as the source instead of auto-detection.
+// Sidecar and embedded subtitle cues are independent of the ASR model and must
+// keep "auto".
 func (a *app) translatorSourceLang() string {
+	if a.player.subtitleMode < 2 || a.hasImportedSubtitleCues() || a.player.subFromEmbedded || len(a.player.subCues) > 0 {
+		return "auto"
+	}
 	id := a.channelASRModel(a.player.channel)
 	if id == "" {
 		id = globalASRModelID(a.settings.asrModelName)
@@ -2160,6 +2179,9 @@ func (a *app) beginUIStoreBarrier(busyPrefix string) (func(), error) {
 // runStoreMutation tracks SQLite work for shutdown and serializes it against
 // backup restore. Only the store epoch that started the mutation may publish it.
 func (a *app) runStoreMutation(work func(*store.Store) func()) {
+	if a.storeRestorePending.Load() {
+		return
+	}
 	epoch := a.storeEpoch.Load()
 	st := a.store
 	if !a.beginStoreWrite() {
@@ -2171,13 +2193,13 @@ func (a *app) runStoreMutation(work func(*store.Store) func()) {
 			defer a.endStoreWrite()
 			a.storeRestoreMu.RLock()
 			defer a.storeRestoreMu.RUnlock()
-			if a.storeEpoch.Load() == epoch {
+			if !a.storeRestorePending.Load() && a.storeEpoch.Load() == epoch {
 				complete = work(st)
 			}
 		}()
 		if complete != nil && !a.isShuttingDown() {
 			a.dispatch(func() {
-				if a.storeEpoch.Load() == epoch {
+				if !a.storeRestorePending.Load() && a.storeEpoch.Load() == epoch {
 					complete()
 				}
 			})
@@ -2188,6 +2210,56 @@ func (a *app) runStoreMutation(work func(*store.Store) func()) {
 	} else {
 		run()
 	}
+}
+
+// runSerializedStoreMutation runs work on a background worker serialized in
+// strict FIFO order when a dispatcher is attached, or inline in headless mode.
+// Every queued mutation honors the same shutdown and restore-epoch barriers as
+// runStoreMutation without holding an idle worker goroutine between actions.
+func (a *app) runSerializedStoreMutation(work func(*store.Store) func()) {
+	if a.storeRestorePending.Load() {
+		return
+	}
+	epoch := a.storeEpoch.Load()
+	st := a.store
+	if !a.beginStoreWrite() {
+		return
+	}
+	runOne := func() {
+		var complete func()
+		func() {
+			defer a.endStoreWrite()
+			a.storeRestoreMu.RLock()
+			defer a.storeRestoreMu.RUnlock()
+			if !a.storeRestorePending.Load() && a.storeEpoch.Load() == epoch {
+				complete = work(st)
+			}
+		}()
+		if complete != nil && !a.isShuttingDown() {
+			a.dispatch(func() {
+				// A restore only supersedes a completed mutation once it commits.
+				if a.storeEpoch.Load() == epoch {
+					complete()
+				}
+			})
+		}
+	}
+	if !a.hasDispatcher() {
+		runOne()
+		return
+	}
+	a.storeSerialMu.Lock()
+	prev := a.storeSerialTail
+	done := make(chan struct{})
+	a.storeSerialTail = done
+	a.storeSerialMu.Unlock()
+	go func() {
+		defer close(done)
+		if prev != nil {
+			<-prev
+		}
+		runOne()
+	}()
 }
 
 func (a *app) endStoreWrite() {
@@ -2585,8 +2657,13 @@ func (a *app) handleMemoryPressure() {
 	if a.previewMgr != nil {
 		a.previewMgr.HandleMemoryPressure()
 	}
+	if a.logoResolver != nil {
+		a.logoResolver.ClearDecodedCache()
+	}
 	a.previewPaused = true
 	a.clearThumbBitmaps()
+	a.clearManualPreviewKeys()
+	a.clearSearchCaches(false)
 	a.setNotice(i18n.T(a.settings.language, "⚠️ 低内存提醒：已暂停预览图抓取，长按频道可手动刷新预览"), true)
 	a.invalidateOtherWindows()
 }
@@ -2691,6 +2768,11 @@ func (a *app) syncManagedHTTPClient() {
 	if a.httpClient != nil && a.httpClient != a.managedHTTPClient {
 		return
 	}
+	if a.detachedSnapshot {
+		// A background export snapshot must not repoint process-global image
+		// fetching at its stale proxy view or close the live app's pools.
+		return
+	}
 	cfg := a.currentProxyConfig()
 	if a.managedHTTPClient != nil && a.managedProxyCfg == cfg {
 		return
@@ -2729,6 +2811,20 @@ func (a *app) effectiveHTTPClient() (*http.Client, error) {
 	cfg := a.currentProxyConfig()
 	if a.managedHTTPClient != nil && a.managedProxyCfg == cfg {
 		return a.managedHTTPClient, nil
+	}
+	if a.detachedSnapshot {
+		// Build a private client for this export snapshot: never repoint the
+		// process-global image client, never close a client borrowed from the
+		// live app, and remember the new one so the worker can close it.
+		c, err := source.NewHTTPClient(0, cfg)
+		if err != nil {
+			return nil, err
+		}
+		a.managedHTTPClient = c
+		a.managedProxyCfg = cfg
+		a.httpClient = c
+		a.detachedClients = append(a.detachedClients, c)
+		return c, nil
 	}
 	prev := a.managedHTTPClient
 	if prev != nil {
@@ -2986,6 +3082,9 @@ func (a *app) resetPrimaryTabSelection() {
 	a.resetChannelBatchViewState()
 	a.configsEditMode = false
 	clear(a.configsEditSelected)
+	if a.activeTab != "search" {
+		a.clearSearchCaches(true)
+	}
 }
 
 func (a *app) resetChannelBatchViewState() {
@@ -3064,13 +3163,16 @@ func (a *app) loadPersistedStateFromStore() {
 	if a.store == nil {
 		return
 	}
-	if raw, ok, err := a.store.GetSetting(kvKeyUIState); err == nil && ok && strings.TrimSpace(raw) != "" {
-		dto := a.toPersistedSettings()
-		if err := json.Unmarshal([]byte(raw), &dto); err == nil {
-			prevDef, prevB1 := dto.EPGDefaultURL, dto.EPGBackupURL1
-			a.applyPersistedSettings(dto)
-			if a.settings.epgDefaultURL != prevDef || a.settings.epgBackupURL1 != prevB1 {
-				a.saveUIState()
+	if raw, ok, err := a.store.GetSetting(kvKeyUIState); err == nil {
+		a.recordCommittedUIState(raw, ok)
+		if ok && strings.TrimSpace(raw) != "" {
+			dto := a.toPersistedSettings()
+			if err := json.Unmarshal([]byte(raw), &dto); err == nil {
+				prevDef, prevB1 := dto.EPGDefaultURL, dto.EPGBackupURL1
+				a.applyPersistedSettings(dto)
+				if a.settings.epgDefaultURL != prevDef || a.settings.epgBackupURL1 != prevB1 {
+					a.saveUIState()
+				}
 			}
 		}
 	}
@@ -3352,6 +3454,17 @@ func (a *app) isShuttingDown() bool {
 	return shuttingDown
 }
 
+// recordCommittedUIState remembers the exact ui_state_v1 row that this app last
+// loaded, wrote, or reset, so a CAS conflict retry can distinguish an unrelated
+// kv_settings revision bump from a concurrent ui_state_v1 commit.
+func (a *app) recordCommittedUIState(raw string, ok bool) {
+	a.uiPersistMu.Lock()
+	a.uiCommittedRaw = raw
+	a.uiCommittedOK = ok
+	a.uiCommittedKnown = true
+	a.uiPersistMu.Unlock()
+}
+
 // persistUIState snapshots the live settings and writes them synchronously.
 // Serializing writes under uiPersistWriteMu (off uiPersistMu) keeps explicit
 // and debounced writes in a single commit order without blocking UI-thread
@@ -3374,13 +3487,17 @@ func (a *app) persistUIState() error {
 	a.sidebarPersistDTO = &dto
 	a.sidebarPersistVer = expectedVer
 	a.sidebarPersistHasVer = true
+	baseRaw, baseOK, baseKnown := a.uiCommittedRaw, a.uiCommittedOK, a.uiCommittedKnown
+	a.sidebarPersistBaseRaw = baseRaw
+	a.sidebarPersistBaseOK = baseOK
+	a.sidebarPersistBaseKnown = baseKnown
 	if a.uiPersistSuspend > 0 {
 		a.uiPersistMu.Unlock()
 		return nil
 	}
 	writeGen := a.uiPersistGen
 	a.uiPersistMu.Unlock()
-	return a.writeSnapshottedUIState(dto, expectedVer, true, writeGen, false)
+	return a.writeSnapshottedUIState(dto, expectedVer, true, baseRaw, baseOK, baseKnown, writeGen, false)
 }
 
 // persistSettingsDTO writes one already-snapshotted settings DTO to kv_settings.
@@ -3388,28 +3505,38 @@ func (a *app) persistUIState() error {
 // debounced and explicit writes commit serially without blocking UI-thread
 // state reads on SQLite or sidecar chmod I/O.
 func (a *app) persistSettingsDTO(dto persistedSettingsDTO) error {
-	_, err := a.persistSettingsDTOWithVersion(dto, 0, false)
+	_, _, _, err := a.persistSettingsDTOWithVersion(dto, 0, false)
 	return err
 }
 
-func (a *app) persistSettingsDTOWithVersion(dto persistedSettingsDTO, expectedVer uint64, hasExpectedVer bool) (uint64, error) {
+func (a *app) persistSettingsDTOWithVersion(dto persistedSettingsDTO, expectedVer uint64, hasExpectedVer bool) (uint64, string, bool, error) {
 	if a.store == nil {
-		return 0, nil
+		return 0, "", false, nil
 	}
 	if hook := a.testBeforeUIPersistWrite; hook != nil {
 		hook()
 	}
 	data, err := json.Marshal(dto)
 	if err != nil {
-		return 0, err
+		return 0, "", false, err
 	}
+	var nextVer uint64
 	if hasExpectedVer {
-		return a.store.SaveUIStateIfCurrent(expectedVer, string(data))
+		nextVer, err = a.store.SaveUIStateIfCurrent(expectedVer, string(data))
+		if err != nil {
+			return nextVer, "", false, err
+		}
+	} else {
+		if err := a.store.SetSetting(kvKeyUIState, string(data)); err != nil {
+			return 0, "", false, err
+		}
+		nextVer = a.store.SettingsVersion()
 	}
-	if err := a.store.SetSetting(kvKeyUIState, string(data)); err != nil {
-		return 0, err
+	committedRaw, committedOK := string(data), true
+	if stored, ok, readErr := a.store.GetSetting(kvKeyUIState); readErr == nil {
+		committedRaw, committedOK = stored, ok
 	}
-	return a.store.SettingsVersion(), nil
+	return nextVer, committedRaw, committedOK, nil
 }
 
 // reloadPersistedSettingsDTO reads the last committed UI settings snapshot.
@@ -3454,8 +3581,13 @@ func (a *app) writeVolumeOnlyUIState(volume float64) error {
 			current = a.toPersistedSettings()
 		}
 		current.PlaybackVolume = &volume
-		_, err = a.persistSettingsDTOWithVersion(current, expectedVer, true)
+		var committedRaw string
+		var committedOK bool
+		_, committedRaw, committedOK, err = a.persistSettingsDTOWithVersion(current, expectedVer, true)
 		if !errors.Is(err, store.ErrSettingsConflict) {
+			if err == nil {
+				a.recordCommittedUIState(committedRaw, committedOK)
+			}
 			return err
 		}
 	}
@@ -3466,13 +3598,37 @@ func (a *app) writeVolumeOnlyUIState(volume float64) error {
 // uiPersistWriteMu), then updates the pending snapshot under uiPersistMu only
 // if no newer snapshot superseded writeGen while I/O was in flight.
 //
-// When SaveUIStateIfCurrent reports store.ErrSettingsConflict (for example
-// because DeleteUserProxyWithRevs or ImportBackup updated kv_settings after
-// this snapshot was taken), the stale snapshot is discarded without overwriting
-// kv_settings or re-arming with stale state; when the app is still live, a
-// clean UI-thread re-snapshot is scheduled from current in-memory state.
-func (a *app) writeSnapshottedUIState(dto persistedSettingsDTO, expectedVer uint64, hasExpectedVer bool, writeGen uint64, closed bool) error {
-	nextVer, err := a.persistSettingsDTOWithVersion(dto, expectedVer, hasExpectedVer)
+// When SaveUIStateIfCurrent reports store.ErrSettingsConflict, we retry the
+// snapshotted DTO ONLY if the ui_state_v1 row itself has not changed since the
+// snapshot's base (meaning an unrelated kv_settings key advanced the shared
+// revision). If ui_state_v1 changed (for example due to a language change
+// committed elsewhere, DeleteUserProxyWithRevs, or ImportBackup), the stale
+// snapshot is never written onto the newer revision: on shutdown, only a
+// pending playback volume is merged via CAS; when live, a clean UI-thread
+// re-snapshot is scheduled from current in-memory state.
+func (a *app) writeSnapshottedUIState(dto persistedSettingsDTO, expectedVer uint64, hasExpectedVer bool, baseRaw string, baseOK, baseKnown bool, writeGen uint64, closed bool) error {
+	origExpectedVer := expectedVer
+	epoch := a.storeEpoch.Load()
+	nextVer, committedRaw, committedOK, err := a.persistSettingsDTOWithVersion(dto, expectedVer, hasExpectedVer)
+	for attempts := 0; attempts < 2 && hasExpectedVer && errors.Is(err, store.ErrSettingsConflict); attempts++ {
+		if a.store == nil || a.storeRestorePending.Load() || a.storeEpoch.Load() != epoch {
+			break
+		}
+		// Read the revision before reading ui_state_v1 so a commit landing
+		// between the check and SaveUIStateIfCurrent fails CAS instead of being
+		// overwritten by this stale DTO.
+		curVer := a.store.SettingsVersion()
+		curRaw, curOK, readErr := a.store.GetSetting(kvKeyUIState)
+		if readErr != nil {
+			break
+		}
+		unchanged := (!baseKnown && !curOK) || (baseKnown && curOK == baseOK && curRaw == baseRaw)
+		if !unchanged {
+			break
+		}
+		expectedVer = curVer
+		nextVer, committedRaw, committedOK, err = a.persistSettingsDTOWithVersion(dto, curVer, true)
+	}
 	if closed && errors.Is(err, store.ErrSettingsConflict) {
 		// The closing snapshot predates a newer committed revision (for example
 		// a language change committed while playback volume was still pending).
@@ -3486,12 +3642,14 @@ func (a *app) writeSnapshottedUIState(dto persistedSettingsDTO, expectedVer uint
 		}
 		a.uiPersistMu.Unlock()
 		for attempts := 0; mergeVolume != nil && attempts < 3 && errors.Is(err, store.ErrSettingsConflict); attempts++ {
+			curVer := a.store.SettingsVersion()
 			current, ok := a.reloadPersistedSettingsDTO()
 			if !ok {
 				break
 			}
 			current.PlaybackVolume = mergeVolume
-			nextVer, err = a.persistSettingsDTOWithVersion(current, nextVer, true)
+			expectedVer = curVer
+			nextVer, committedRaw, committedOK, err = a.persistSettingsDTOWithVersion(current, curVer, true)
 		}
 	}
 	shouldResnapshot := false
@@ -3523,13 +3681,20 @@ func (a *app) writeSnapshottedUIState(dto persistedSettingsDTO, expectedVer uint
 		a.uiPersistMu.Unlock()
 		return err
 	}
+	a.uiCommittedRaw = committedRaw
+	a.uiCommittedOK = committedOK
+	a.uiCommittedKnown = true
 	if a.uiPersistGen == writeGen {
 		a.sidebarPersistDTO = nil
 		a.sidebarPersistHasVer = false
-	} else if hasExpectedVer && a.sidebarPersistDTO != nil && a.sidebarPersistHasVer && a.sidebarPersistVer == expectedVer {
+	} else if hasExpectedVer && a.sidebarPersistDTO != nil && a.sidebarPersistHasVer &&
+		(a.sidebarPersistVer == origExpectedVer || a.sidebarPersistVer == expectedVer) {
 		// A newer UI snapshot was captured while this write was in flight against
 		// the same base version that this write just advanced to nextVer.
 		a.sidebarPersistVer = nextVer
+		a.sidebarPersistBaseRaw = committedRaw
+		a.sidebarPersistBaseOK = committedOK
+		a.sidebarPersistBaseKnown = true
 	}
 	a.uiPersistMu.Unlock()
 	return nil
@@ -3578,6 +3743,9 @@ func (a *app) scheduleUIStatePersist() {
 	a.sidebarPersistDTO = &dto
 	a.sidebarPersistVer = expectedVer
 	a.sidebarPersistHasVer = true
+	a.sidebarPersistBaseRaw = a.uiCommittedRaw
+	a.sidebarPersistBaseOK = a.uiCommittedOK
+	a.sidebarPersistBaseKnown = a.uiCommittedKnown
 	a.stopSidebarPersistTimerLocked()
 	if a.uiPersistSuspend > 0 {
 		// Record the latest snapshot while suspended, without arming a timer:
@@ -3618,8 +3786,11 @@ func (a *app) flushUIStatePersistFor(gen uint64) {
 	dto := *a.sidebarPersistDTO
 	expectedVer := a.sidebarPersistVer
 	hasExpectedVer := a.sidebarPersistHasVer
+	baseRaw := a.sidebarPersistBaseRaw
+	baseOK := a.sidebarPersistBaseOK
+	baseKnown := a.sidebarPersistBaseKnown
 	a.uiPersistMu.Unlock()
-	if err := a.writeSnapshottedUIState(dto, expectedVer, hasExpectedVer, writeGen, false); err != nil && !errors.Is(err, store.ErrSettingsConflict) {
+	if err := a.writeSnapshottedUIState(dto, expectedVer, hasExpectedVer, baseRaw, baseOK, baseKnown, writeGen, false); err != nil && !errors.Is(err, store.ErrSettingsConflict) {
 		log.Printf("kankan: 保存界面设置失败: %v", err)
 	}
 }
@@ -3706,11 +3877,16 @@ func (a *app) flushUIStatePersist(closed bool) error {
 	var dto *persistedSettingsDTO
 	var expectedVer uint64
 	var hasExpectedVer bool
+	var baseRaw string
+	var baseOK, baseKnown bool
 	if a.uiPersistSuspend == 0 && a.sidebarPersistDTO != nil {
 		cp := *a.sidebarPersistDTO
 		dto = &cp
 		expectedVer = a.sidebarPersistVer
 		hasExpectedVer = a.sidebarPersistHasVer
+		baseRaw = a.sidebarPersistBaseRaw
+		baseOK = a.sidebarPersistBaseOK
+		baseKnown = a.sidebarPersistBaseKnown
 	}
 	var volumeOnly float64
 	hasVolumeOnly := false
@@ -3732,7 +3908,7 @@ func (a *app) flushUIStatePersist(closed bool) error {
 	switch {
 	case dto != nil:
 		lang = dto.Language
-		err = a.writeSnapshottedUIState(*dto, expectedVer, hasExpectedVer, writeGen, closed)
+		err = a.writeSnapshottedUIState(*dto, expectedVer, hasExpectedVer, baseRaw, baseOK, baseKnown, writeGen, closed)
 	case hasVolumeOnly:
 		err = a.writeVolumeOnlyUIState(volumeOnly)
 	}
@@ -5002,6 +5178,12 @@ func (a *app) commitPreparedNewConfigForEpochWithActivate(epoch uint64, prepared
 	if a.storeEpoch.Load() != epoch {
 		return
 	}
+	if a.storeRestorePending.Load() {
+		if onError != nil {
+			onError(errors.New(a.locText("正在导入...")))
+		}
+		return
+	}
 	if prepared == nil || prepared.Config == nil {
 		if onError != nil {
 			onError(fmt.Errorf("配置为空"))
@@ -5066,24 +5248,29 @@ func (a *app) commitPreparedNewConfigForEpochWithActivate(epoch uint64, prepared
 			}
 			a.storeRestoreMu.RLock()
 			defer a.storeRestoreMu.RUnlock()
-			if a.storeEpoch.Load() == epoch {
-				if activate {
-					a.selectionCommitMu.Lock()
-					if a.selectionCommitSeq.Load() == startCommitSeq {
-						saveErr = st.SavePreparedAndSelectConfigWithDeps(prepared, expectedDeps)
-						if saveErr == nil {
-							committedSelected = true
-							a.selectionCommitSeq.Add(1)
-						}
-					} else {
-						// A newer manual selection already committed before this import reached
-						// SQLite. Persist the imported config without overwriting that selection.
-						saveErr = st.SavePreparedConfigWithDeps(prepared, expectedDeps)
+			if a.storeEpoch.Load() != epoch {
+				return
+			}
+			if a.storeRestorePending.Load() {
+				saveErr = errors.New(a.locText("正在导入..."))
+				return
+			}
+			if activate {
+				a.selectionCommitMu.Lock()
+				if a.selectionCommitSeq.Load() == startCommitSeq {
+					saveErr = st.SavePreparedAndSelectConfigWithDeps(prepared, expectedDeps)
+					if saveErr == nil {
+						committedSelected = true
+						a.selectionCommitSeq.Add(1)
 					}
-					a.selectionCommitMu.Unlock()
 				} else {
+					// A newer manual selection already committed before this import reached
+					// SQLite. Persist the imported config without overwriting that selection.
 					saveErr = st.SavePreparedConfigWithDeps(prepared, expectedDeps)
 				}
+				a.selectionCommitMu.Unlock()
+			} else {
+				saveErr = st.SavePreparedConfigWithDeps(prepared, expectedDeps)
 			}
 		}()
 		dispatchCompletion(func() {
@@ -5093,6 +5280,12 @@ func (a *app) commitPreparedNewConfigForEpochWithActivate(epoch uint64, prepared
 			if saveErr != nil {
 				if onError != nil {
 					onError(saveErr)
+				}
+				return
+			}
+			if a.storeRestorePending.Load() {
+				if onError != nil {
+					onError(errors.New(a.locText("正在导入...")))
 				}
 				return
 			}
@@ -5531,6 +5724,7 @@ func (a *app) isChannelFavorited(cfg *model.Config, ch model.Channel) bool {
 		// expensive source snapshot/re-key is never needed (Perf #3).
 		return false
 	}
+	ch = a.sanitizeDLNARecentlyPlayedChannel(ch)
 	chKey := ch.Key()
 	if cfg == nil {
 		return a.favoriteKeys[chKey]
@@ -5556,6 +5750,7 @@ func (a *app) isChannelFavorited(cfg *model.Config, ch model.Channel) bool {
 }
 
 func (a *app) toggleFavorite(ch model.Channel) error {
+	ch = a.sanitizeDLNARecentlyPlayedChannel(ch)
 	var ownerCfg *model.Config
 	if active := a.activeConfig(); active != nil {
 		eid := ch.EntryID()
@@ -5572,45 +5767,53 @@ func (a *app) toggleFavorite(ch model.Channel) error {
 
 func (a *app) toggleFavoriteFromConfig(cfg *model.Config, ch model.Channel) error {
 	tr := i18n.Translator(a.settings.language)
-	finish, err := a.beginUIStoreWrite("更新收藏失败：")
-	if err != nil {
-		return err
-	}
-	defer finish()
+	ch = a.sanitizeDLNARecentlyPlayedChannel(ch)
 	// Snapshot source-config proxy/direct policy, auth headers, and Stalker/Xtream context
 	// onto BOTH primary channel and all alternate routes (Round 17 P1-1 & P2-12).
 	cp := source.SnapshotChannelWithSource(ch, cfg)
 	key := cp.RecomputeKey()
 	cp[model.KeyEntryID] = key
+	if a.store != nil && a.hasDispatcher() {
+		if a.storeRestorePending.Load() {
+			err := &storeRestorePendingError{message: a.locText("正在导入...")}
+			a.setNotice(tr("更新收藏失败：")+err.Error(), true)
+			return err
+		}
+		if a.isShuttingDown() {
+			return errors.New("应用正在退出")
+		}
+		lang := a.settings.language
+		a.runSerializedStoreMutation(func(st *store.Store) func() {
+			added, err := st.ToggleFavorite(cp)
+			var favs []model.Favorite
+			var reloadErr error
+			if err == nil {
+				favs, reloadErr = st.ListFavorites()
+			}
+			return func() {
+				trUI := i18n.Translator(lang)
+				if err != nil {
+					a.setNotice(trUI("更新收藏失败：")+err.Error(), true)
+					return
+				}
+				a.applyToggledFavorite(cp, key, added, favs, reloadErr, lang)
+			}
+		})
+		return nil
+	}
+	finish, err := a.beginUIStoreWrite("更新收藏失败：")
+	if err != nil {
+		return err
+	}
+	defer finish()
 	if st := a.store; st != nil {
 		added, err := st.ToggleFavorite(cp)
 		if err != nil {
 			a.setNotice(tr("更新收藏失败：")+err.Error(), true)
 			return err
 		}
-		a.favoritesRev++
-		if favs, reloadErr := st.ListFavorites(); reloadErr == nil {
-			a.favorites = favs
-		} else if added {
-			a.favorites = append([]model.Favorite{{Key: key, Channel: cp, CreatedAt: time.Now()}}, slices.DeleteFunc(a.favorites, func(f model.Favorite) bool { return f.Key == key })...)
-			sortFavorites(a.favorites)
-		} else {
-			a.favorites = slices.DeleteFunc(a.favorites, func(f model.Favorite) bool { return f.Key == key })
-		}
-		a.rebuildFavoriteIndex()
-		prefix := tr("已取消收藏「")
-		if added {
-			prefix = tr("已收藏「")
-		}
-		// The German dictionary falls back to English for these two notices.
-		if i18n.ResolveLanguage(a.settings.language) == i18n.LangDe {
-			prefix = "Aus Favoriten entfernt «"
-			if added {
-				prefix = "Als Favorit gespeichert «"
-			}
-		}
-		a.setNotice(prefix+cp.Name()+playerClosingQuote(prefix), false)
-		a.invalidateOtherWindows()
+		favs, reloadErr := st.ListFavorites()
+		a.applyToggledFavorite(cp, key, added, favs, reloadErr, a.settings.language)
 		return nil
 	}
 	a.favoritesRev++
@@ -5623,6 +5826,33 @@ func (a *app) toggleFavoriteFromConfig(cfg *model.Config, ch model.Channel) erro
 	a.rebuildFavoriteIndex()
 	a.invalidateOtherWindows()
 	return nil
+}
+
+func (a *app) applyToggledFavorite(cp model.Channel, key string, added bool, favs []model.Favorite, reloadErr error, lang string) {
+	tr := i18n.Translator(lang)
+	a.favoritesRev++
+	if reloadErr == nil {
+		a.favorites = favs
+	} else if added {
+		a.favorites = append([]model.Favorite{{Key: key, Channel: cp, CreatedAt: time.Now()}}, slices.DeleteFunc(a.favorites, func(f model.Favorite) bool { return f.Key == key })...)
+		sortFavorites(a.favorites)
+	} else {
+		a.favorites = slices.DeleteFunc(a.favorites, func(f model.Favorite) bool { return f.Key == key })
+	}
+	a.rebuildFavoriteIndex()
+	prefix := tr("已取消收藏「")
+	if added {
+		prefix = tr("已收藏「")
+	}
+	// The German dictionary falls back to English for these two notices.
+	if i18n.ResolveLanguage(lang) == i18n.LangDe {
+		prefix = "Aus Favoriten entfernt «"
+		if added {
+			prefix = "Als Favorit gespeichert «"
+		}
+	}
+	a.setNotice(prefix+cp.Name()+playerClosingQuote(prefix), false)
+	a.invalidateOtherWindows()
 }
 
 type filterTabOption struct {
@@ -5826,13 +6056,13 @@ func (a *app) setBackgroundNoticeFor(scope windowScope, msg string, isErr bool) 
 }
 
 // scrubNoticeCredentials hides the credentials a toast can inherit from an error string:
-// user:pass@ userinfo and password/token/key style query values. Plain URLs - the LAN upload
-// address, a stream origin, an EPG link - keep their scheme, host and harmless query so the
-// notice still tells the user what happened.
+// user:pass@ userinfo, Xtream username/password path segments,
+// password/token/key style query values, and Authorization/Cookie values. Plain URLs - the
+// LAN upload address, a stream origin, an EPG link - keep their scheme, host and harmless query
+// so the notice still tells the user what happened.
 func scrubNoticeCredentials(msg string) string {
-	if !strings.Contains(msg, "@") && !strings.Contains(msg, "=") {
-		return msg
-	}
+	// No cheap "@"/"=" pre-check: Xtream path credentials and Bearer-style header values
+	// contain neither, and those are exactly what a source error pastes into a toast.
 	return scrubModalErrorCredentials(msg)
 }
 
@@ -6140,16 +6370,31 @@ func (a *app) withMergedRequestHeaders(cfg *model.Config, includeConfigHeaders b
 		}
 	}
 	// 2. Global custom HTTP headers from Advanced Settings.
-	for k, v := range source.ParseCustomHeaders(a.settings.customHTTPHeaders) {
-		if strings.EqualFold(k, "User-Agent") {
+	customHeaders := source.ParseCustomHeaders(a.settings.customHTTPHeaders)
+	customKeys := make([]string, 0, len(customHeaders))
+	for k := range customHeaders {
+		customKeys = append(customKeys, k)
+	}
+	slices.Sort(customKeys)
+	for _, k := range customKeys {
+		v := customHeaders[k]
+		// An empty User-Agent is an explicit clear: resolving it would put the
+		// platform default back and silently undo the clear.
+		if strings.EqualFold(k, "User-Agent") && strings.TrimSpace(v) != "" {
 			v = a.resolveUA(v)
 		}
 		setHeaderCI(k, v)
 	}
 	// 3. Per-config explicit headers override global defaults.
 	if includeConfigHeaders {
-		for k, v := range cp.Headers {
-			if strings.EqualFold(k, "User-Agent") {
+		cfgKeys := make([]string, 0, len(cp.Headers))
+		for k := range cp.Headers {
+			cfgKeys = append(cfgKeys, k)
+		}
+		slices.Sort(cfgKeys)
+		for _, k := range cfgKeys {
+			v := cp.Headers[k]
+			if strings.EqualFold(k, "User-Agent") && strings.TrimSpace(v) != "" {
 				v = a.resolveUA(v)
 			}
 			setHeaderCI(k, v)
@@ -6438,6 +6683,10 @@ type mergeMemberRefreshJob struct {
 	baseSnap      *model.Config
 	snapshot      *model.Config
 	client        *http.Client
+	// clientErr records that the member's proxy client could not be built. The
+	// job is still queued so the failure is counted instead of silently
+	// refreshing the merge from a member nobody tried to refresh.
+	clientErr error
 }
 
 // mergeMemberRefreshOutcome is one upstream member's refresh result, applied to
@@ -6468,10 +6717,7 @@ func (a *app) mergeMemberRefreshJobs(cfg *model.Config) []mergeMemberRefreshJob 
 		if member == nil || member.Archive || !isConfigRefreshable(member) || member.Type == model.ConfigTypeMerge {
 			continue
 		}
-		client, err := a.httpClientForConfig(member)
-		if err != nil {
-			continue
-		}
+		client, clientErr := a.httpClientForConfig(member)
 		jobs = append(jobs, mergeMemberRefreshJob{
 			id:            member.ID,
 			startRev:      a.configRevs[member.ID],
@@ -6479,6 +6725,7 @@ func (a *app) mergeMemberRefreshJobs(cfg *model.Config) []mergeMemberRefreshJob 
 			baseSnap:      shallowCloneConfig(member),
 			snapshot:      a.withEffectiveRequestHeaders(member),
 			client:        client,
+			clientErr:     clientErr,
 		})
 	}
 	return jobs
@@ -6669,13 +6916,29 @@ func (a *app) refreshConfigForEpochAsync(cfg *model.Config, scope configChannelL
 			if reqCtx.Err() != nil {
 				break
 			}
+			out := mergeMemberRefreshOutcome{id: mj.id, startRev: mj.startRev}
+			if mj.clientErr != nil {
+				// No probe could run for this member; report it below instead of
+				// letting the merge refresh look fully successful.
+				out.failed = true
+				memberIdx[mj.id] = len(memberOutcomes)
+				memberOutcomes = append(memberOutcomes, out)
+				continue
+			}
 			merr := source.RefreshConfig(reqCtx, mj.client, mj.snapshot, nil)
 			if reqCtx.Err() != nil || errors.Is(merr, context.Canceled) {
 				break
 			}
-			out := mergeMemberRefreshOutcome{id: mj.id, startRev: mj.startRev}
 			if merr != nil {
 				out.failed = true
+				// Mirror a single-config refresh failure: keep the member's saved
+				// channels and persist Invalid=true, so the merge build consumes the
+				// same channel list the store holds and the member shows as failed.
+				out.prepared, out.saveErr = a.prepareRefreshedConfig(st, epoch, mj.baseSnap, nil, merr)
+				if out.saveErr == nil && st != nil && out.prepared != nil {
+					out.newRev, out.saveErr = a.savePreparedRefreshForEpoch(st, epoch, out.prepared, mj.expectedDBRev, nil)
+					out.persisted = out.saveErr == nil
+				}
 			} else {
 				out.prepared, out.saveErr = a.prepareRefreshedConfig(st, epoch, mj.baseSnap, mj.snapshot, nil)
 				if out.saveErr == nil && st != nil && out.prepared != nil {
@@ -6737,7 +7000,11 @@ func (a *app) refreshConfigForEpochAsync(cfg *model.Config, scope configChannelL
 			}
 			// Upstream member results land first so memory holds the same member
 			// revisions the merge build consumed.
+			failedMembers := 0
 			for _, out := range memberOutcomes {
+				if out.failed {
+					failedMembers++
+				}
 				if out.prepared == nil || out.saveErr != nil {
 					continue
 				}
@@ -6762,7 +7029,16 @@ func (a *app) refreshConfigForEpochAsync(cfg *model.Config, scope configChannelL
 				a.setNoticeFor(winScopeMain, i18n.T(a.settings.language, "刷新失败：")+err.Error(), true)
 				return
 			}
-			a.setNoticeFor(winScopeMain, fmt.Sprintf(i18n.T(a.settings.language, "已刷新「%s」，共 %d 个频道"), targetTitle, prepared.Config.ChannelCount), false)
+			notice := fmt.Sprintf(i18n.T(a.settings.language, "已刷新「%s」，共 %d 个频道"), targetTitle, prepared.Config.ChannelCount)
+			if failedMembers > 0 {
+				// The merge was rebuilt from member playlists that were not
+				// refreshed (or could not be probed), so this is not a clean
+				// success: say how many upstream members failed.
+				failure := fmt.Sprintf(i18n.T(a.settings.language, "%d 个配置刷新失败"), failedMembers)
+				a.setNoticeFor(winScopeMain, notice+" · "+failure, true)
+				return
+			}
+			a.setNoticeFor(winScopeMain, notice, false)
 		})
 	}()
 }
@@ -7984,18 +8260,20 @@ func (a *app) buildExportM3U(ctx context.Context, cfg *model.Config, channels []
 		if owner != nil && owner.Type != model.ConfigTypeStalker && !source.IsDetachedSourceSnapshot(owner, route) && len(owner.Headers) > 0 {
 			chHdrs := source.ParseCustomHeaders(route[model.KeyHTTPHeader])
 			hasChHeader := func(name string) bool {
-				for k, v := range chHdrs {
-					if strings.EqualFold(strings.TrimSpace(k), name) && strings.TrimSpace(v) != "" {
+				for k := range chHdrs {
+					if strings.EqualFold(strings.TrimSpace(k), name) {
+						// Presence counts even with an empty value: that is an
+						// explicit clear and must suppress the owner's value.
 						return true
 					}
 				}
 				return false
 			}
 			merged := make(map[string]string, len(owner.Headers)+len(chHdrs))
-			setCI := func(k, v string) {
+			setCI := func(k, v string, preserveEmpty bool) {
 				k = strings.TrimSpace(k)
 				v = strings.TrimSpace(v)
-				if k == "" || v == "" {
+				if k == "" {
 					return
 				}
 				for existing := range merged {
@@ -8004,36 +8282,63 @@ func (a *app) buildExportM3U(ctx context.Context, cfg *model.Config, channels []
 						break
 					}
 				}
+				if v == "" && !preserveEmpty {
+					// Explicit clear of a non-UA header: drop the inherited field
+					// rather than exporting an empty header.
+					return
+				}
 				merged[k] = v
 			}
 			addedCustom := false
-			for k, v := range owner.Headers {
-				k = strings.TrimSpace(k)
-				v = strings.TrimSpace(v)
-				if k == "" || v == "" {
+			ownerKeys := make([]string, 0, len(owner.Headers))
+			for k := range owner.Headers {
+				ownerKeys = append(ownerKeys, k)
+			}
+			slices.Sort(ownerKeys)
+			for _, rawKey := range ownerKeys {
+				k := strings.TrimSpace(rawKey)
+				v := strings.TrimSpace(owner.Headers[rawKey])
+				if k == "" {
 					continue
 				}
 				switch strings.ToLower(k) {
 				case "user-agent":
 					if strings.TrimSpace(route[model.KeyHTTPUserAgent]) == "" && !hasChHeader("User-Agent") {
-						route[model.KeyHTTPUserAgent] = v
+						if v != "" {
+							route[model.KeyHTTPUserAgent] = v
+						} else {
+							// Preserve an owner-level explicit User-Agent clear so
+							// re-importing does not re-apply the app default UA.
+							setCI("User-Agent", "", true)
+							addedCustom = true
+						}
 					}
 				case "referer":
-					if strings.TrimSpace(route[model.KeyHTTPReferrer]) == "" && !hasChHeader("Referer") {
+					if v != "" && strings.TrimSpace(route[model.KeyHTTPReferrer]) == "" && !hasChHeader("Referer") {
 						route[model.KeyHTTPReferrer] = v
 					}
 				default:
 					// Never export origin-scoped/secret headers (Authorization, Cookie, X-API-Key, etc.)
 					// into plain-text M3U files.
-					if !source.IsCredentialHeader(k) {
-						setCI(k, v)
+					if v != "" && !source.IsCredentialHeader(k) {
+						setCI(k, v, false)
 						addedCustom = true
 					}
 				}
 			}
 			if addedCustom {
-				for k, v := range chHdrs {
-					setCI(k, v)
+				chKeys := make([]string, 0, len(chHdrs))
+				for k := range chHdrs {
+					chKeys = append(chKeys, k)
+				}
+				slices.Sort(chKeys)
+				for _, k := range chKeys {
+					// Preserve explicit User-Agent: clears when no explicit
+					// http-user-agent attribute overrides it, so rebuilding
+					// http-header with safe owner headers never drops the clear.
+					preserveEmpty := strings.EqualFold(strings.TrimSpace(k), "User-Agent") &&
+						strings.TrimSpace(route[model.KeyHTTPUserAgent]) == ""
+					setCI(k, chHdrs[k], preserveEmpty)
 				}
 				if len(merged) > 0 {
 					keys := make([]string, 0, len(merged))
@@ -8043,7 +8348,11 @@ func (a *app) buildExportM3U(ctx context.Context, cfg *model.Config, channels []
 					slices.Sort(keys)
 					lines := make([]string, len(keys))
 					for i, k := range keys {
-						lines[i] = k + ": " + merged[k]
+						if merged[k] == "" {
+							lines[i] = k + ":"
+						} else {
+							lines[i] = k + ": " + merged[k]
+						}
 					}
 					route[model.KeyHTTPHeader] = strings.Join(lines, "\n")
 				}
@@ -8073,7 +8382,11 @@ func (a *app) buildExportM3U(ctx context.Context, cfg *model.Config, channels []
 					slices.Sort(keys)
 					lines := make([]string, len(keys))
 					for i, k := range keys {
-						lines[i] = k + ": " + parsed[k]
+						if v := strings.TrimSpace(parsed[k]); v == "" {
+							lines[i] = k + ":"
+						} else {
+							lines[i] = k + ": " + v
+						}
 					}
 					route[model.KeyHTTPHeader] = strings.Join(lines, "\n")
 				}
@@ -8118,9 +8431,24 @@ func (a *app) exportRequestSnapshot() *app {
 		managedHTTPClient: a.managedHTTPClient,
 		managedProxyCfg:   a.managedProxyCfg,
 		uaSession:         a.uaSession,
+		detachedSnapshot:  true,
 	}
 	snapshot.setConfigs(configs)
 	return snapshot
+}
+
+// closeDetachedSnapshotClients closes every client an export snapshot built for
+// its worker, so a finished export does not leave transport pools behind.
+func (a *app) closeDetachedSnapshotClients() {
+	if a == nil {
+		return
+	}
+	for _, c := range a.detachedClients {
+		if c != nil {
+			c.CloseIdleConnections()
+		}
+	}
+	a.detachedClients = nil
 }
 
 func (a *app) writeM3UExport(path string, content string, exported, skipped int, err error) {
@@ -8211,6 +8539,7 @@ func (a *app) exportConfigM3UAsync(cfg *model.Config) {
 
 	go func() {
 		defer a.configM3UExports.Delete(target.id)
+		defer requests.closeDetachedSnapshotClients()
 		defer requests.closePooledProxyClients(true)
 		if needsRead {
 			// Export can also target an archived config. Read a private snapshot for
@@ -8308,6 +8637,7 @@ func (a *app) exportFavoritesM3UAsync() {
 	win := a.mainWindow()
 
 	go func() {
+		defer requests.closeDetachedSnapshotClients()
 		defer requests.closePooledProxyClients(true)
 		outPath := a.saveM3UExportPath(win, dialog)
 		if strings.TrimSpace(outPath) == "" {
@@ -9915,6 +10245,10 @@ func runMain() error {
 		a.setNotice(dbRecoveredNotice(a.settings.language, recoveredBackup), true)
 	}
 	wm := &windowManager{app: a}
+	// Install before the first StateKey window is created: the wrapper keeps
+	// MyGo's window-state.json semantics but refuses to persist a compact Mini
+	// frame as the player's normal bounds.
+	mygo.App.SetWindowStateStore(playerWindowStateStore{manager: wm})
 	a.onCollapsedChange = wm.syncSidebarMenu
 	wm.bindAppHooks()
 	wm.setupMenu()

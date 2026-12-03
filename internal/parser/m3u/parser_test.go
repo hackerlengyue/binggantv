@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -640,5 +641,208 @@ func TestExportRoundTripSplitFusionWithEmptyPrimaryURL(t *testing.T) {
 	if ch.URL() != "" || ch.FusionIdentity() != fusion.FusionIdentity() || len(subs) != 1 ||
 		subs[0].URL() != "" || subs[0].FusionIdentity() != alternate.FusionIdentity() {
 		t.Fatalf("reimported fusion = %+v, routes = %+v", ch, subs)
+	}
+}
+
+func TestPlaylistSocks5ProxyOptionIsNotAnHTTPHeader(t *testing.T) {
+	const proxy = "socks5://alice:pw@127.0.0.1:1080"
+	playlists := map[string]string{
+		"pipe":     "#EXTM3U\n#EXTINF:-1,Pipe\nhttps://example.test/live.m3u8|socks5-proxy=" + proxy + "\n",
+		"vlcopt":   "#EXTM3U\n#EXTVLCOPT:socks5-proxy=" + proxy + "\n#EXTINF:-1,VLC\nhttps://example.test/live.m3u8\n",
+		"kodiprop": "#EXTM3U\n#KODIPROP:socks5-proxy=" + proxy + "\n#EXTINF:-1,Kodi\nhttps://example.test/live.m3u8\n",
+		"kodiheaders": "#EXTM3U\n#KODIPROP:inputstream.adaptive.stream_headers=socks5-proxy=" + proxy +
+			"\n#EXTINF:-1,Kodi\nhttps://example.test/live.m3u8\n",
+	}
+	for name, playlist := range playlists {
+		t.Run(name, func(t *testing.T) {
+			res, err := ParseString(playlist)
+			if err != nil || len(res.Channels) != 1 {
+				t.Fatalf("parse = %+v, %v", res, err)
+			}
+			ch := res.Channels[0]
+			if got := ch[model.KeySOCKS5Proxy]; got != proxy {
+				t.Errorf("socks5-proxy = %q, want %q", got, proxy)
+			}
+			if hdr := ch[model.KeyHTTPHeader]; hdr != "" {
+				t.Errorf("socks5-proxy leaked into http-header: %q", hdr)
+			}
+		})
+	}
+}
+
+func TestTXTSkipsSpacelessProtocolRelativeBanners(t *testing.T) {
+	base, err := url.Parse("https://example.com/lists/main.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	playlist := "//-----央视频道-----\n" +
+		"//=====\n" +
+		"//cdn.example.com/live.m3u8\n" +
+		"News,https://example.com/news.m3u8\n"
+	res, err := ParseBytesWithBase([]byte(playlist), base)
+	if err != nil {
+		t.Fatalf("ParseBytesWithBase: %v", err)
+	}
+	if len(res.Channels) != 2 {
+		t.Fatalf("parsed %d channels, want 2: %+v", len(res.Channels), res.Channels)
+	}
+	if ch := res.Channels[0]; ch.Name() != model.DefaultUntitledChannel || ch.URL() != "https://cdn.example.com/live.m3u8" {
+		t.Errorf("protocol-relative stream = %v", ch)
+	}
+	if ch := res.Channels[1]; ch.Name() != "News" || ch.URL() != "https://example.com/news.m3u8" {
+		t.Errorf("named stream = %v", ch)
+	}
+}
+
+func TestTXTAcceptsProtocolRelativeRootAuthorities(t *testing.T) {
+	base, err := url.Parse("https://example.com/lists/main.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	playlist := "//root.example.test:8080\n" +
+		"//stream.example.test|User-Agent=Player\n" +
+		"//CCTV|User-Agent=Banner\n" +
+		"//---\n" +
+		"//cdn.example.test/live.m3u8\n" +
+		"//[2001:db8::1]:8080\n" +
+		"//127.0.0.1:8080\n"
+	res, err := ParseBytesWithBase([]byte(playlist), base)
+	if err != nil {
+		t.Fatalf("ParseBytesWithBase: %v", err)
+	}
+	want := []string{
+		"https://root.example.test:8080",
+		"https://stream.example.test",
+		"https://cdn.example.test/live.m3u8",
+		"https://[2001:db8::1]:8080",
+		"https://127.0.0.1:8080",
+	}
+	if len(res.Channels) != len(want) {
+		t.Fatalf("parsed %d channels, want %d: %+v", len(res.Channels), len(want), res.Channels)
+	}
+	for i, value := range want {
+		if got := res.Channels[i].URL(); got != value {
+			t.Errorf("channel %d URL = %q, want %q", i, got, value)
+		}
+	}
+	if got := res.Channels[1][model.KeyHTTPUserAgent]; got != "Player" {
+		t.Errorf("root stream user agent = %q, want Player", got)
+	}
+}
+
+func TestExportDropsCatchupSourcePathAndEncodedQueryCredentials(t *testing.T) {
+	credentialSources := []string{
+		"timeshift/alice/pw/60/{utc}/7.ts",
+		"https://portal.example.test/timeshift/alice/pw/60/${(b)%Y-%m-%d}/7.ts",
+		"/timeshift/alice/pw/60/2026-01-01/7.ts",
+		"http://portal.example.test/live/alice/pw/1.ts",
+		"http://portal.example.test/movie/alice/pw/9.mkv",
+		"http://portal.example.test/series/alice/pw/s1/e1.mkv",
+		"?%74oken=sample",
+		"?start=1&token=sample",
+		"&token=sample",
+		"?pass%77ord=sample",
+	}
+	for _, source := range credentialSources {
+		playlistLevel := ExportM3U(&model.PlaylistResult{CatchupSource: source})
+		if strings.Contains(playlistLevel, "catchup-source=") || strings.Contains(playlistLevel, "alice") ||
+			strings.Contains(playlistLevel, "token") || strings.Contains(playlistLevel, "sample") {
+			t.Errorf("playlist catchup-source %q leaked: %s", source, playlistLevel)
+		}
+		channelLevel := ExportM3U(&model.PlaylistResult{Channels: []model.Channel{{
+			model.KeyName:          "Secret",
+			model.KeyURL:           "https://example.test/live.m3u8",
+			model.KeyCatchupSource: source,
+		}}})
+		if strings.Contains(channelLevel, "catchup-source=") || strings.Contains(channelLevel, "alice") {
+			t.Errorf("channel catchup-source %q leaked: %s", source, channelLevel)
+		}
+	}
+
+	cleanSources := []string{
+		"?playseek=${(b)yyyyMMddHHmmss}",
+		"&start=${(b)timestamp}&end=${(e)timestamp}",
+		"https://portal.example.test/archive?start=${(b)yyyyMMddHHmmss}",
+		"https://example.test/archive/${(b)%Y-%m-%d}.ts",
+	}
+	for _, source := range cleanSources {
+		out := ExportM3U(&model.PlaylistResult{
+			CatchupSource: source,
+			Channels: []model.Channel{{
+				model.KeyName:          "Clean",
+				model.KeyURL:           "https://example.test/live.m3u8",
+				model.KeyCatchupSource: source,
+			}},
+		})
+		if count := strings.Count(out, `catchup-source="`+escapeAttr(source)+`"`); count != 2 {
+			t.Errorf("clean catchup-source %q appeared %d times, want it in both attributes: %s", source, count, out)
+		}
+	}
+}
+
+func TestPlaylistProxyOptionKeepsURIEscapesAndExportDropsCredentials(t *testing.T) {
+	const uriProxy = "socks5://name%2Fchild:zzzpw@proxy.example.test:1080"
+	res, err := ParseString("#EXTM3U\n#EXTINF:-1,Pipe\nhttps://example.test/live.m3u8|socks5-proxy=" + uriProxy + "\n")
+	if err != nil || len(res.Channels) != 1 {
+		t.Fatalf("parse = %+v, %v", res, err)
+	}
+	if got := res.Channels[0][model.KeySOCKS5Proxy]; got != uriProxy {
+		t.Fatalf("socks5-proxy = %q, want the URI with escapes preserved", got)
+	}
+	if out := ExportM3U(res); strings.Contains(out, "socks5-proxy") || strings.Contains(out, "zzzpw") {
+		t.Fatalf("export leaked an escaped proxy credential: %s", out)
+	}
+
+	const bareProxy = "name%2Fchild:pw@proxy.example.test:1080"
+	res, err = ParseString("#EXTM3U\n#EXTINF:-1,Bare\nhttps://example.test/live.m3u8|socks5-proxy=" + bareProxy + "\n")
+	if err != nil || len(res.Channels) != 1 {
+		t.Fatalf("parse bare proxy = %+v, %v", res, err)
+	}
+	gotBareProxy := res.Channels[0][model.KeySOCKS5Proxy]
+	if gotBareProxy != bareProxy {
+		t.Fatalf("bare socks5-proxy = %q, want %q", gotBareProxy, bareProxy)
+	}
+	proxy, err := url.Parse("socks5://" + gotBareProxy)
+	if err != nil || proxy.User.Username() != "name/child" || proxy.Host != "proxy.example.test:1080" {
+		t.Fatalf("parse imported SOCKS URI = %v, %v", proxy, err)
+	}
+	if out := ExportM3U(res); strings.Contains(out, "socks5-proxy") || strings.Contains(out, "name%2Fchild") {
+		t.Fatalf("export leaked a scheme-less proxy credential: %s", out)
+	}
+
+	// A fully percent-encoded proxy option still decodes exactly once.
+	const encoded = "socks5%3A%2F%2Fname%3Azzzpw%40proxy.example.test%3A1080"
+	res, err = ParseString("#EXTM3U\n#EXTINF:-1,Encoded\nhttps://example.test/live.m3u8|socks5-proxy=" + encoded + "\n")
+	if err != nil || len(res.Channels) != 1 {
+		t.Fatalf("parse encoded = %+v, %v", res, err)
+	}
+	if got := res.Channels[0][model.KeySOCKS5Proxy]; got != "socks5://name:zzzpw@proxy.example.test:1080" {
+		t.Fatalf("decoded socks5-proxy = %q", got)
+	}
+
+	// A proxy value whose authority was already corrupted into a path still
+	// must never be written to a plain-text export.
+	corrupted := &model.PlaylistResult{Channels: []model.Channel{{
+		model.KeyName:        "Corrupt",
+		model.KeyURL:         "https://example.test/live.m3u8",
+		model.KeySOCKS5Proxy: "socks5://name/child:zzzpw@proxy.example.test:1080",
+	}}}
+	if out := ExportM3U(corrupted); strings.Contains(out, "socks5-proxy") || strings.Contains(out, "zzzpw") {
+		t.Fatalf("export leaked a malformed credential-bearing proxy: %s", out)
+	}
+}
+
+func TestWindowsExtendedLengthPathIsNotTreatedAsUNC(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("playlistPathLocality uses the Windows drive-type API")
+	}
+	plainLocal, plainKnown := playlistPathLocality(`C:\Windows`)
+	extLocal, extKnown := playlistPathLocality(`\\?\C:\Windows`)
+	if extKnown != plainKnown || extLocal != plainLocal {
+		t.Fatalf(`\\?\C:\Windows locality = (%t, %t), want the C: drive result (%t, %t)`,
+			extLocal, extKnown, plainLocal, plainKnown)
+	}
+	if local, known := playlistPathLocality(`\\server\share\playlist.txt`); local || !known {
+		t.Fatalf(`UNC locality = (%t, %t), want (false, true)`, local, known)
 	}
 }

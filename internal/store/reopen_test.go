@@ -123,3 +123,32 @@ func TestConcurrentOpenRecoversOnlyOnce(t *testing.T) {
 		t.Errorf("quarantines = %d", count)
 	}
 }
+
+func TestUpgradedSchemaRecreatesBrowserBookmarkIndex(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "upgraded-index.db")
+	st, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a database last opened by a build that created user_version 4
+	// before the bookmark index was added.
+	if _, err := st.db.Exec(`DROP INDEX idx_browser_bookmarks_active`); err != nil {
+		t.Fatalf("drop index: %v", err)
+	}
+	if _, err := st.db.Exec(`PRAGMA user_version = 4`); err != nil {
+		t.Fatalf("mark schema: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened, err := Open(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	defer reopened.Close()
+	var name string
+	if err := reopened.db.QueryRow(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_browser_bookmarks_active'`).Scan(&name); err != nil {
+		t.Fatalf("bookmark index missing after reopening an upgraded schema: %v", err)
+	}
+}

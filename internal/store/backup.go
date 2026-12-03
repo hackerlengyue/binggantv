@@ -14,6 +14,7 @@ import (
 	"io"
 	"math"
 	"net/url"
+	"path"
 	"regexp"
 	"slices"
 	"strconv"
@@ -472,6 +473,13 @@ func (b *backupChannelBudget) prepareExportChannel(ch model.Channel, ctx exportC
 	}
 	ctx.allowLocal = channelAllowsLocal(ch, ctx.allowLocal)
 	ctx.merged = ctx.merged || strings.TrimSpace(ch[model.KeyMergeSourceID]) != ""
+	if !ctx.allowLocal && isAppManagedCustomLogoPath(ch[model.KeyTvgLogo]) {
+		// An imported custom logo lives in this machine's own logo directory.
+		// A provider snapshot cannot carry that file to another machine, so the
+		// artwork is omitted and the route exports cleanly. Arbitrary local
+		// paths still reach normalizeBackupChannelLogo and fail validation.
+		delete(ch, model.KeyTvgLogo)
+	}
 	if ctx.merged && !ctx.allowLocal {
 		// Older merge snapshots copied artwork relative to a local member's playlist.
 		// Strip every local reference (file URL, POSIX/drive path, or UNC share) so a
@@ -511,6 +519,7 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 	if err != nil {
 		return BackupRestoreSummary{}, fmt.Errorf("begin backup import tx: %w", err)
 	}
+	defer s.tightenSidecarPermissions()
 	defer tx.Rollback()
 
 	// Capture which playback_progress IDs the destination catalogue already owns BEFORE any
@@ -709,12 +718,7 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 			return BackupRestoreSummary{}, fmt.Errorf("import setting %s: %w", k, err)
 		}
 	}
-	// The restored ui_state_v1 may name a proxy the restored catalogue does not contain (the
-	// backup was exported from another machine, or a merge target never had that proxy). The
-	// runtime resolves selectProxyID against user_proxies and then falls back to the cached
-	// customProxyAddr, so leaving the triple behind would route through a proxy that is not
-	// part of this store. Clear all three members in the same transaction.
-	if err := clearDanglingRestoredProxySelectionTx(tx, validProxyIDs); err != nil {
+	if err := scrubRestoredProxySelectionTx(tx); err != nil {
 		return BackupRestoreSummary{}, fmt.Errorf("scrub restored proxy selection: %w", err)
 	}
 	nextUIVer := uiRev + 1
@@ -1073,10 +1077,6 @@ func (s *Store) ImportBackup(raw []byte, mode BackupRestoreMode) (summary Backup
 			p.Config.Selected = false
 		}
 	}
-	// A restore writes proxies, configs and the settings blob straight into the WAL, so the
-	// sidecars must be re-restricted immediately rather than at the next Open.
-	s.tightenSidecarPermissions()
-
 	return BackupRestoreSummary{
 		Configs:          len(prep.configs),
 		Favorites:        len(prep.favorites),
@@ -2334,11 +2334,9 @@ func mustDecodeChannel(chJSON string) model.Channel {
 	return ch
 }
 
-// clearDanglingRestoredProxySelectionTx clears the persisted global-proxy selection when the
-// post-restore ui_state_v1 names a proxy that is absent from user_proxies. selectProxyID,
-// useCustomProxy and customProxyAddr are always cleared together, matching the runtime
-// fallback that would otherwise keep dialing the cached address.
-func clearDanglingRestoredProxySelectionTx(tx *sql.Tx, validProxyIDs map[string]struct{}) error {
+// scrubRestoredProxySelectionTx applies the normal UI-state write policy
+// after the restore has written both its settings and the proxy catalogue.
+func scrubRestoredProxySelectionTx(tx *sql.Tx) error {
 	var raw string
 	err := tx.QueryRow(`SELECT v FROM kv_settings WHERE k = ?`, uiStateSettingKey).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -2347,21 +2345,12 @@ func clearDanglingRestoredProxySelectionTx(tx *sql.Tx, validProxyIDs map[string]
 	if err != nil {
 		return err
 	}
-	selectedID, ok := effectiveSelectedProxyID(raw)
-	if !ok || selectedID == "" || selectedID == directProxyChoice {
-		return nil
-	}
-	if _, exists := validProxyIDs[selectedID]; exists {
-		return nil
-	}
-	updated, changed, err := ClearDeletedGlobalProxy(raw, selectedID)
-	if err != nil || !changed {
+	updated, err := sanitizeProxyInUIStateTx(tx, raw)
+	if err != nil || updated == raw {
 		return err
 	}
-	if _, err := tx.Exec(`UPDATE kv_settings SET v = ? WHERE k = ?`, updated, uiStateSettingKey); err != nil {
-		return fmt.Errorf("clear dangling proxy selection: %w", err)
-	}
-	return nil
+	_, err = tx.Exec(`UPDATE kv_settings SET v = ? WHERE k = ?`, updated, uiStateSettingKey)
+	return err
 }
 
 // userProxyIDsTx returns the set of user_proxies IDs that exist inside the caller's transaction.
@@ -3854,7 +3843,11 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 			p.ID = NewID("proxy")
 		}
 		p.Type = strings.ToUpper(strings.TrimSpace(p.Type))
-		if p.Type != "HTTP" && p.Type != "SOCKS5" {
+		// Accept every type the runtime supports; importing an HTTPS or SOCKS5H entry must
+		// not fail (or silently degrade the route) just because older code only knew two.
+		switch p.Type {
+		case "HTTP", "HTTPS", "SOCKS5", "SOCKS5H":
+		default:
 			return nil, fmt.Errorf("备份代理 userProxies[%d] 类型无效", i)
 		}
 		host, err := validateCanonicalUserProxyHost(p.Host)
@@ -3916,6 +3909,13 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 			}
 		case model.ConfigTypeLocal, model.ConfigTypeBlank:
 			if !allowLocal && !isOptionalBackupHTTPURL(cfg.RemoteURL) {
+				return nil, fmt.Errorf("备份配置 configs[%d] 的订阅地址无效", i)
+			}
+		default:
+			// like/all/merge configs never fetch a remote URL, but a stored
+			// value must still obey the backup egress invariant instead of
+			// carrying a file: or control-character payload through import.
+			if !isOptionalBackupHTTPURL(cfg.RemoteURL) {
 				return nil, fmt.Errorf("备份配置 configs[%d] 的订阅地址无效", i)
 			}
 		}
@@ -4511,6 +4511,34 @@ func isUnresolvedLogo(raw string) bool {
 		!hasControlChars(ref.Path) && !hasPathTraversal(ref.Path)
 }
 
+// isAppManagedCustomLogoPath recognizes artwork written by the app's channel
+// logo importer: <UserConfigDir>/kankan/logos/<stem>.png, with either path
+// separator. Provider snapshots may reference such a file after the user picked
+// a custom logo, but it only exists on this machine. Export omits it instead of
+// failing validation on a path that could never resolve after a restore, while
+// every other local path still fails the provider logo policy.
+func isAppManagedCustomLogoPath(raw string) bool {
+	logo := strings.TrimSpace(raw)
+	if logo == "" || hasControlChars(logo) {
+		return false
+	}
+	p := strings.ReplaceAll(logo, `\`, "/")
+	// Absolute POSIX/UNC paths, or a Windows drive path. A drive-relative
+	// spelling (C:foo) is not a path the importer can produce.
+	if !path.IsAbs(p) && !(len(p) >= 3 && p[1] == ':' && p[2] == '/') {
+		return false
+	}
+	p = path.Clean(p)
+	base := path.Base(p)
+	ext := path.Ext(base)
+	if base == "." || base == ".." || !strings.EqualFold(ext, ".png") || len(base) == len(ext) {
+		return false
+	}
+	dir := path.Dir(p)
+	return strings.EqualFold(path.Base(dir), "logos") &&
+		strings.EqualFold(path.Base(path.Dir(dir)), "kankan")
+}
+
 func normalizeBackupChannelLogo(ch model.Channel, allowLocal bool) error {
 	logo := ch[model.KeyTvgLogo]
 	err := validateBackupChannelLogo(logo, allowLocal)
@@ -4691,9 +4719,21 @@ ORDER BY seq ASC, created_at ASC, id ASC;
 	return enc.WriteToken(jsontext.EndArray)
 }
 
+// Aggregate configs do not fetch a subscription URL. Drop invalid legacy
+// values at the save and export boundaries so they cannot block a backup.
+func clearInvalidAggregateRemoteURL(cfg *model.Config) {
+	switch cfg.Type {
+	case model.ConfigTypeMerge, model.ConfigTypeLike, model.ConfigTypeAll:
+		if !isOptionalBackupHTTPURL(cfg.RemoteURL) {
+			cfg.RemoteURL = ""
+		}
+	}
+}
+
 // Stream each channel while checking the stored []map[string]string shape. Only
 // the small config metadata passes through a separate encoder.
 func writeBackupConfig(enc *jsontext.Encoder, cfg *model.Config, raw []byte, budget *backupChannelBudget) error {
+	clearInvalidAggregateRemoteURL(cfg)
 	ctx := exportChannelContext{allowLocal: backupConfigAllowsLocal(cfg.Type, cfg.RemoteURL), merged: cfg.Type == model.ConfigTypeMerge}
 	if len(cfg.LastPlay) > 0 {
 		if err := budget.prepareExportChannel(cfg.LastPlay, ctx, 0); err != nil {

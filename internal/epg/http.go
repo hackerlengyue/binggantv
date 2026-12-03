@@ -346,6 +346,11 @@ func wrapSameOriginRedirects(base *http.Client, initialURL *url.URL, guardRestri
 					}
 				}
 				req.URL.User = nil
+				// net/http preserves req.Host across a scheme-relative redirect
+				// (Location: //other.example/...), which would leak a custom
+				// virtual-host header to the new origin. Clear it with the
+				// credentials; the Host header itself is already gone above.
+				req.Host = ""
 			}
 		}
 		return nil
@@ -944,7 +949,9 @@ func epgFetchClientWithCleanup(client *http.Client, endpoint *url.URL) (*http.Cl
 }
 
 func epgHasRestrictedDialGuard(client *http.Client) bool {
-	for {
+	// Cap the walk like source.IsRestrictedDialGuarded: a caller-supplied wrapper
+	// whose Unwrap returns itself or an ancestor must not hang the fetch.
+	for depth := 0; depth < 16 && client != nil; depth++ {
 		if source.IsRestrictedDialGuarded(client) {
 			return true
 		}
@@ -953,8 +960,16 @@ func epgHasRestrictedDialGuard(client *http.Client) bool {
 		if !ok {
 			return false
 		}
-		client = &http.Client{Transport: wrapper.Unwrap()}
+		next := wrapper.Unwrap()
+		if next == nil {
+			// The depth bound above terminates a self-cycle or an N-cycle
+			// without comparing the transports, whose dynamic types need not
+			// be comparable.
+			return false
+		}
+		client = &http.Client{Transport: next}
 	}
+	return false
 }
 
 func openResponseWithLimits(

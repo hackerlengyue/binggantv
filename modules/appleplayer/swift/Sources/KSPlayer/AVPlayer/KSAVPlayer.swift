@@ -180,6 +180,9 @@ public class KSAVPlayer {
         var epoch: UInt64 = 0
         // Non-nil while seeking. Play and pause update the state to restore.
         var resumeState: MediaPlaybackState?
+        // Active unsettled seek completion for `epoch`. Settled immediately
+        // with `false` on supersession, invalidation, or `deinit`.
+        var pendingCompletion: ((Bool) -> Void)?
     }
 
     private nonisolated let seekState = OSAllocatedUnfairLock(initialState: SeekState())
@@ -189,6 +192,7 @@ public class KSAVPlayer {
     /// Holds reentrant source commands until the replacement that a delegate
     /// callback interrupted has installed its asset. See `SourceCommandGate`.
     private let sourceCommandGate = SourceCommandGate()
+    private var deliveringReplacedSeekCancellation = false
     private var error: Error? {
         didSet {
             if let error {
@@ -365,6 +369,17 @@ public class KSAVPlayer {
         playerLooper?.disableLooping()
         cancellable?.cancel()
         NotificationCenter.default.removeObserver(self)
+        let pendingSeekCompletion = seekState.withLock { state -> ((Bool) -> Void)? in
+            state.epoch &+= 1
+            state.resumeState = nil
+            defer { state.pendingCompletion = nil }
+            return state.pendingCompletion
+        }
+        if let pendingSeekCompletion {
+            runOnMainThread {
+                pendingSeekCompletion(false)
+            }
+        }
     }
 }
 
@@ -449,11 +464,27 @@ extension KSAVPlayer {
             error = NSError(errorCode: .videoTracksUnplayable)
             return
         }
-        duration = item.duration.seconds
-        fileSize = Double(mediaPlayerTracks.reduce(Float.zero) { $0 + $1.estimatedDataRate }) * duration / 8
+        duration = Self.finiteDuration(item.duration.seconds)
+        fileSize = Self.estimatedFileSize(
+            bitRate: mediaPlayerTracks.reduce(Float.zero) { $0 + $1.estimatedDataRate },
+            duration: duration
+        )
         updateBufferState(item: item)
         updatePlayableDuration(item: item)
         isReadyToPlay = true
+    }
+
+    /// An indefinite / invalid `CMTime` (live HLS, an opening stream) yields a
+    /// NaN or negative duration. Report 0 so the UI shows a live stream instead
+    /// of `nan` and the progress math stays finite.
+    static func finiteDuration(_ seconds: TimeInterval) -> TimeInterval {
+        guard seconds.isFinite, seconds > 0 else { return 0 }
+        return seconds
+    }
+
+    static func estimatedFileSize(bitRate: Float, duration: TimeInterval) -> Double {
+        guard bitRate.isFinite, bitRate > 0, duration.isFinite, duration > 0 else { return 0 }
+        return Double(bitRate) * duration / 8
     }
 
     private func configureAudioTracks(item: AVPlayerItem) {
@@ -694,49 +725,84 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
     public func seek(time: TimeInterval, completion: @escaping ((Bool) -> Void)) {
         seek(time: time, performSeek: { time, completion in
             let tolerance: CMTime = options.isAccurateSeek ? .zero : .positiveInfinity
-            player.seek(to: CMTime(seconds: time), toleranceBefore: tolerance, toleranceAfter: tolerance,
+            // A NaN or absurd time makes an invalid CMTime here and AVPlayer
+            // then never calls the completion handler.
+            let target = CMTime(seconds: time, preferredTimescale: 600)
+            guard target.isValid, target.isNumeric else {
+                completion(false)
+                return
+            }
+            player.seek(to: target, toleranceBefore: tolerance, toleranceAfter: tolerance,
                         completionHandler: completion)
         }, completion: completion)
     }
 
     func seek(time: TimeInterval, performSeek: (TimeInterval, @escaping @Sendable (Bool) -> Void) -> Void,
               completion: @escaping (Bool) -> Void) {
+        guard time.isFinite else {
+            KSLog("ignoring invalid seek time \(time)")
+            completion(false)
+            return
+        }
+        // Reject seeks started reentrantly while a source mutation is tearing
+        // down or swapping state, or after teardown (`playbackState == .stopped`).
+        guard !sourceCommandGate.isMutatingOnCurrentThread, !deliveringReplacedSeekCancellation,
+              playbackState != .stopped else {
+            completion(false)
+            return
+        }
         let time = max(time, 0)
         shouldSeekTo = time
         // Restoring `.finished` would re-fire finish(); a sought-back
-        // ended item is paused until play() is called.
-        let resumeState = playbackState == .finished ? .paused : playbackState
-        let epoch = seekState.withLock { state in
+        // ended item is paused until play() is called. Never save `.seeking`
+        // as a resume target.
+        let resumeState: MediaPlaybackState = (playbackState == .finished || playbackState == .seeking) ? .paused : playbackState
+        let (epoch, superseded) = seekState.withLock { state -> (UInt64, ((Bool) -> Void)?) in
+            let previous = state.pendingCompletion
             state.resumeState = state.resumeState ?? resumeState
             state.epoch &+= 1
-            return state.epoch
+            state.pendingCompletion = completion
+            return (state.epoch, previous)
+        }
+        // Settle any superseded seek immediately outside the lock so callers
+        // never wait on a held or dropped backend callback.
+        superseded?(false)
+        guard seekState.withLock({ $0.epoch == epoch }) else {
+            return
         }
         playbackState = .seeking
         runOnMainThread { [weak self] in
             self?.bufferingProgress = 0
         }
         // State and buffering delegates can submit a newer seek synchronously.
+        // Any superseding seek or invalidation already took and settled our completion.
         guard seekState.withLock({ $0.epoch == epoch }) else {
-            completion(false)
             return
         }
         performSeek(time) { [weak self] finished in
             runOnMainThread { [weak self] in
-                guard let self else { return }
-                // A superseded seek reports finished == false; only the latest
-                // one may settle the state. Never leave the player in .seeking.
-                let resumeState = self.seekState.withLock { state -> MediaPlaybackState? in
-                    guard state.epoch == epoch else { return nil }
-                    defer { state.resumeState = nil }
-                    return state.resumeState
+                guard let self else {
+                    // `deinit` already settled any unsettled seek completion.
+                    return
                 }
-                guard let resumeState else {
-                    completion(false)
+                // Only the latest, still-unsettled epoch may settle the state
+                // and invoke the completion. Late callbacks for superseded or
+                // invalidated epochs are ignored.
+                let settled = self.seekState.withLock { state -> (MediaPlaybackState, (Bool) -> Void)? in
+                    guard state.epoch == epoch,
+                          let resumeState = state.resumeState,
+                          let pendingCompletion = state.pendingCompletion
+                    else { return nil }
+                    state.resumeState = nil
+                    state.pendingCompletion = nil
+                    return (resumeState, pendingCompletion)
+                }
+                guard let (resumeState, pendingCompletion) = settled else {
                     return
                 }
                 self.shouldSeekTo = 0
                 self.playbackState = resumeState
-                completion(finished)
+                pendingCompletion(finished)
             }
         }
     }
@@ -756,6 +822,7 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
 
     @MainActor
     private func prepareOnMainThread() {
+        var cancelledSeek: ((Bool) -> Void)?
         sourceCommandGate.performMutation {
             self.options.prepareTime = CACurrentMediaTime()
             // A retry after a mid-stream error must forget the failed item's
@@ -765,7 +832,7 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
             // The stale playback intent is reset first: a `.playing` left over
             // from the failed item made the replacement start on its own even
             // when the retry only issued a paused seek.
-            self.invalidateSeek()
+            cancelledSeek = self.takeInvalidatedSeekCompletion()
             self.shouldSeekTo = 0
             self.playbackState = .idle
             self.isReadyToPlay = false
@@ -783,6 +850,7 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
             self.replaceCurrentItem(playerItem: playerItem)
             self.player.volume = self.playbackVolume
         }
+        cancelledSeek?(false)
     }
 
     public func play() {
@@ -804,10 +872,15 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
         if !isSeeking { self.playbackState = playbackState }
     }
 
-    private func invalidateSeek() {
-        seekState.withLock {
-            $0.epoch &+= 1
-            $0.resumeState = nil
+    /// Invalidates any pending seek and returns its completion handler so the
+    /// caller can invoke it AFTER source mutation and state teardown complete.
+    private func takeInvalidatedSeekCompletion() -> ((Bool) -> Void)? {
+        shouldSeekTo = 0
+        return seekState.withLock { state -> ((Bool) -> Void)? in
+            state.epoch &+= 1
+            state.resumeState = nil
+            defer { state.pendingCompletion = nil }
+            return state.pendingCompletion
         }
     }
 
@@ -819,14 +892,18 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
         let submission = replacementSequencer.submitShutdown()
         let apply: @MainActor () -> Void = { [weak self] in
             guard let self, self.replacementSequencer.shouldApplyShutdown(submission) else { return }
-            self.sourceCommandGate.performMutation { self.shutdownOnMainThread() }
+            var cancelledSeek: ((Bool) -> Void)?
+            self.sourceCommandGate.performMutation {
+                cancelledSeek = self.shutdownOnMainThread()
+            }
+            cancelledSeek?(false)
         }
         if sourceCommandGate.deferIfMutating(apply) { return }
         runOnMainThread(block: apply)
     }
 
-    private func shutdownOnMainThread() {
-        invalidateSeek()
+    private func shutdownOnMainThread() -> ((Bool) -> Void)? {
+        let cancelledSeek = takeInvalidatedSeekCompletion()
         shouldSeekTo = 0
         isReadyToPlay = false
         playbackState = .stopped
@@ -838,6 +915,7 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
         // remove these runs later on the main queue.
         removeItemObservers()
         replaceCurrentItem(playerItem: nil)
+        return cancelledSeek
     }
 
     public func replace(url: URL, options: KSOptions) {
@@ -848,11 +926,20 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
         let submission = replacementSequencer.submitReplacement()
         let apply: @MainActor () -> Void = { [weak self] in
             guard let self, self.replacementSequencer.shouldApplyReplacement(submission) else { return }
-            self.replaceOnMainThread(url: url, options: options)
+            let cancelledSeek = self.replaceOnMainThread(url: url, options: options)
             if self.replacementSequencer.completeReplacement(submission) {
                 // A prepare submitted behind this replacement waited for it;
                 // run it now against the asset that is actually installed.
                 self.prepareOnMainThread()
+            }
+            if let cancelledSeek {
+                // A queued prepare may already have put the replacement in
+                // .idle. A seek from the old completion still belongs to the
+                // replaced item.
+                let wasDeliveringCancellation = self.deliveringReplacedSeekCancellation
+                self.deliveringReplacedSeekCancellation = true
+                defer { self.deliveringReplacedSeekCancellation = wasDeliveringCancellation }
+                cancelledSeek(false)
             }
         }
         if sourceCommandGate.deferIfMutating(apply) {
@@ -862,13 +949,15 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
     }
 
     @MainActor
-    private func replaceOnMainThread(url: URL, options: KSOptions) {
+    private func replaceOnMainThread(url: URL, options: KSOptions) -> ((Bool) -> Void)? {
+        var cancelledSeek: ((Bool) -> Void)?
         sourceCommandGate.performMutation {
             KSLog("replaceUrl \(self)")
-            self.shutdownOnMainThread()
+            cancelledSeek = self.shutdownOnMainThread()
             self.urlAsset = AVURLAsset(url: url, options: options.avOptions)
             self.options = options
         }
+        return cancelledSeek
     }
 
     public var contentMode: UIViewContentMode {

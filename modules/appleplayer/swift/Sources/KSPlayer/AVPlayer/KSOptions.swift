@@ -81,7 +81,25 @@ open class KSOptions {
     }
 
     // audio
-    public var audioFilters = [String]()
+    private let audioFilterLock = NSLock()
+    private var storedAudioFilters = [String]()
+    /// Mirrors `videoFilters`: the audio decode thread joins this array while
+    /// the control thread rewrites the `atempo` entry on a rate change.
+    public var audioFilters: [String] {
+        get { audioFilterLock.withLock { storedAudioFilters } }
+        set { audioFilterLock.withLock { storedAudioFilters = newValue } }
+        _modify {
+            audioFilterLock.lock()
+            defer { audioFilterLock.unlock() }
+            yield &storedAudioFilters
+        }
+    }
+
+    /// Replaces the audio filter chain under one lock, so a control-thread
+    /// rewrite cannot interleave with a decode-thread read.
+    func updateAudioFilters(_ transform: ([String]) -> [String]) {
+        audioFilterLock.withLock { storedAudioFilters = transform(storedAudioFilters) }
+    }
     public var syncDecodeAudio = false
     // sutile
     public var autoSelectEmbedSubtitle = true
@@ -222,6 +240,105 @@ open class KSOptions {
         var options = Self.tlsDefaults.merging(formatContextOptions) { _, caller in caller }
         options["protocol_whitelist"] = KSHTTPHeaderSanitizer.protocolWhitelist(for: url)
         return options
+    }
+
+    /// Builds FFmpeg input/AVIO options for fetching a nested resource (such as
+    /// an HLS media playlist) belonging to `rootURL`.
+    /// - `protocol_whitelist` stays pinned to `rootURL`'s local/remote class.
+    /// - Origin-scoped headers (`headers` entries such as `Authorization`,
+    ///   `Cookie`, `Referer`, custom API keys, plus `referer` and `cookies`)
+    ///   are forwarded only when `requestURL` shares `rootURL`'s canonical
+    ///   HTTP(S) origin; cross-origin hops strip them.
+    func inputFormatOptions(for requestURL: URL, rootURL: URL) -> [String: Any] {
+        var options = inputFormatOptions(for: rootURL)
+        if !KSHTTPHeaderSanitizer.isSameOrigin(requestURL, rootURL) {
+            let headerFilter = (options["headers"] as? String).map(KSHTTPHeaderSanitizer.filterCrossOriginHeaders)
+            options.removeValue(forKey: "referer")
+            options.removeValue(forKey: "cookies")
+            options["headers"] = headerFilter?.filtered
+        }
+        return options
+    }
+
+    /// Custom TLS or proxy settings keep playlist redirects on the same origin.
+    var hasCustomFFmpegTransportOptions: Bool {
+        if skipsPlaylistTLSVerification {
+            return true
+        }
+        for key in ["ca_file", "cert_file", "key_file", "http_proxy"] {
+            if let value = formatContextOptions[key] as? String, !value.isEmpty {
+                return true
+            }
+        }
+        return false
+    }
+
+    var skipsPlaylistTLSVerification: Bool {
+        (formatContextOptions["tls_verify"] as? Int) == 0 || (formatContextOptions["tls_verify"] as? String) == "0"
+    }
+
+    /// Builds the origin-scoped HTTP header dictionary for a single playlist
+    /// request hop belonging to `rootURL`.
+    func httpPlaylistHeaders(for requestURL: URL, rootURL: URL) -> [String: String] {
+        let scoped = inputFormatOptions(for: requestURL, rootURL: rootURL)
+        var result = [String: String]()
+        var seenLowercased = Set<String>()
+        if let rawHeaders = scoped["headers"] as? String {
+            for rawLine in rawHeaders.split(whereSeparator: \.isNewline) {
+                let line = String(rawLine)
+                guard let colon = line.firstIndex(of: ":") else { continue }
+                let name = line[..<colon].trimmingCharacters(in: .whitespaces)
+                let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                guard !name.isEmpty, !value.isEmpty else { continue }
+                result[name] = value
+                seenLowercased.insert(name.lowercased())
+            }
+        }
+        if let referer = scoped["referer"] as? String, !referer.isEmpty, !seenLowercased.contains("referer") {
+            result["Referer"] = referer
+            seenLowercased.insert("referer")
+        }
+        if let records = scoped["cookies"] as? String, !seenLowercased.contains("cookie") {
+            result["Cookie"] = Self.playlistCookieHeader(records, for: requestURL, rootURL: rootURL)
+        }
+        if let userAgent = scoped["user_agent"] as? String, !userAgent.isEmpty, !seenLowercased.contains("user-agent") {
+            result["User-Agent"] = userAgent
+        }
+        return result
+    }
+
+    private static func playlistCookieHeader(_ records: String, for url: URL, rootURL: URL) -> String? {
+        guard let origin = KSHTTPHeaderSanitizer.canonicalOrigin(for: url),
+              let rootPath = URLComponents(url: rootURL, resolvingAgainstBaseURL: true)?.percentEncodedPath,
+              let urlPath = URLComponents(url: url, resolvingAgainstBaseURL: true)?.percentEncodedPath
+        else { return nil }
+        let path = urlPath.isEmpty ? "/" : urlPath
+        let defaultPath = rootPath.lastIndex(of: "/").map { String(rootPath[..<$0]) } ?? ""
+        let now = Date()
+        let pairs: [(name: String, value: String)] = records.split(whereSeparator: \.isNewline).compactMap { record in
+            let attributes = record.split(separator: ";").dropFirst().reduce(into: [String: String]()) { attributes, field in
+                let parts = field.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+                let name = parts[0].trimmingCharacters(in: .whitespaces).lowercased()
+                attributes[name] = parts.count == 2 ? parts[1].trimmingCharacters(in: .whitespaces) : ""
+            }
+            if let domain = attributes["domain"]?.lowercased() {
+                let suffix = domain.hasPrefix(".") ? String(domain.dropFirst()) : domain
+                guard !suffix.isEmpty, origin.host == suffix || origin.host.hasSuffix("." + suffix) else { return nil }
+            }
+            let cookiePath = attributes["path"].flatMap { $0.hasPrefix("/") ? $0 : nil }
+                ?? (defaultPath.isEmpty ? "/" : defaultPath)
+            guard path == cookiePath || path.hasPrefix(cookiePath.hasSuffix("/") ? cookiePath : cookiePath + "/"),
+                  attributes["secure"] == nil || origin.scheme == "https",
+                  let cookie = HTTPCookie.cookies(withResponseHeaderFields: ["Set-Cookie": String(record)], for: rootURL).first
+            else { return nil }
+            if let maxAge = attributes["max-age"].flatMap(Int64.init) {
+                guard maxAge > 0 else { return nil }
+            } else if let expires = cookie.expiresDate, expires <= now {
+                return nil
+            }
+            return (cookie.name, cookie.value)
+        }
+        return cookieHeaderValue(pairs)
     }
 
     // 缓冲算法函数
@@ -385,14 +502,61 @@ open class KSOptions {
 
     private var idetTypeMap = [VideoInterlacingType: Int]()
 
-    func videoFilterChain(softwareFrame: Bool) -> String {
-        videoFilterLock.withLock {
-            if detectsInterlacing, softwareFrame,
-               !storedVideoFilters.contains(where: { $0.hasPrefix("idet") || $0.hasPrefix("yadif") })
-            {
-                storedVideoFilters.append("idet")
+    private static func videoFilterNames(in graph: String) -> [String] {
+        var names = [String]()
+        var start = graph.startIndex
+        var quoted = false
+        var escaped = false
+        for index in graph.indices {
+            let character = graph[index]
+            if escaped {
+                escaped = false
+            } else if character == "\\" {
+                escaped = true
+            } else if character == "'" {
+                quoted.toggle()
+            } else if !quoted, character == "," || character == ";" {
+                names.append(videoFilterName(graph[start..<index]))
+                start = graph.index(after: index)
             }
-            return storedVideoFilters.joined(separator: ",")
+        }
+        names.append(videoFilterName(graph[start...]))
+        return names
+    }
+
+    private static func videoFilterName(_ entry: Substring) -> String {
+        var filter = entry.drop(while: \.isWhitespace)
+        while filter.first == "[", let end = filter.firstIndex(of: "]") {
+            filter = filter[filter.index(after: end)...].drop(while: \.isWhitespace)
+        }
+        return String(filter.prefix { !$0.isWhitespace && $0 != "=" && $0 != "@" && $0 != "[" })
+    }
+
+    /// Builds the per-frame video filter chain. Derived filters (rotation from
+    /// the current item, yadif for an interlaced current item) are passed in by
+    /// the decoder instead of being appended to the shared `videoFilters`: a
+    /// playlist or retry reuses this options object, so a stored derived filter
+    /// used to rotate/deinterlace the next item too.
+    func videoFilterChain(softwareFrame: Bool, additional: [String] = []) -> String {
+        videoFilterLock.withLock {
+            var filters = storedVideoFilters
+            var names = Set(filters.flatMap(Self.videoFilterNames))
+            let additionalNames = additional.map(Self.videoFilterNames)
+            if detectsInterlacing, softwareFrame,
+               names.isDisjoint(with: ["idet", "yadif"]),
+               additionalNames.joined().allSatisfy({ $0 != "idet" && $0 != "yadif" })
+            {
+                filters.append("idet")
+                names.insert("idet")
+            }
+            for (filter, filterNames) in zip(additional, additionalNames) where !filter.isEmpty {
+                if filterNames == ["idet"], names.contains("idet") {
+                    continue
+                }
+                filters.append(filter)
+                names.formUnion(filterNames)
+            }
+            return filters.joined(separator: ",")
         }
     }
 
@@ -448,20 +612,32 @@ open class KSOptions {
             // with 自动反交错 off, halving effective quality and CPU headroom.
             if autoDeInterlace, [FFmpegFieldOrder.bb, .bt, .tt, .tb].contains(assetTrack.fieldOrder) {
                 // todo 先不要用yadif_videotoolbox，不然会crash。这个后续在看下要怎么解决
-                hardwareDecode = false
-                asynchronousDecompression = false
+                // The derived filter and software-decode override live on this
+                // track, not on the shared options. `options` is reused by a
+                // retry and by every item of a playlist, so appending yadif or
+                // flipping `hardwareDecode` here corrupted later playbacks.
+                guard let track = assetTrack as? FFmpegAssetTrack else { return }
+                track.forceSoftwareDecode = true
                 let yadifMode = deinterlaceMode ?? KSOptions.yadifMode
-                let addedYadif = videoFilterLock.withLock {
-                    guard !storedVideoFilters.contains(where: { $0.hasPrefix("yadif") }) else { return false }
-                    if KSOptions.deInterlaceAddIdet, !storedVideoFilters.contains(where: { $0.hasPrefix("idet") }) {
-                        storedVideoFilters.append("idet")
+                let existingOptionsFilters = videoFilters
+                let addedYadif: Bool
+                if track.additionalVideoFilters.contains(where: { $0.hasPrefix("yadif") })
+                    || existingOptionsFilters.contains(where: { $0.hasPrefix("yadif") })
+                {
+                    addedYadif = false
+                } else {
+                    if KSOptions.deInterlaceAddIdet,
+                       !track.additionalVideoFilters.contains(where: { $0.hasPrefix("idet") }),
+                       !existingOptionsFilters.contains(where: { $0.hasPrefix("idet") })
+                    {
+                        track.additionalVideoFilters.append("idet")
                     }
-                    storedVideoFilters.append("yadif=mode=\(yadifMode):parity=-1:deint=1")
-                    return true
+                    track.additionalVideoFilters.append("yadif=mode=\(yadifMode):parity=-1:deint=1")
+                    addedYadif = true
                 }
                 if addedYadif, yadifMode == 1 || yadifMode == 3 {
-                    (assetTrack as? FFmpegAssetTrack)?.sourceFrameRate = assetTrack.nominalFrameRate
-                    assetTrack.nominalFrameRate *= 2
+                    track.sourceFrameRate = assetTrack.nominalFrameRate
+                    track.nominalFrameRate *= 2
                 }
             }
         }
@@ -674,6 +850,67 @@ public enum KSHTTPHeaderSanitizer {
     /// else is treated as remote even when its scheme is unknown.
     public static func protocolWhitelist(for url: URL) -> String {
         url.isFileURL ? localProtocols : remoteProtocols
+    }
+
+    public struct HTTPOrigin: Equatable, Hashable, Sendable {
+        public let scheme: String
+        public let host: String
+        public let port: Int
+    }
+
+    /// Canonical HTTP(S) origin `(scheme, normalized host, effective port)`.
+    /// Returns `nil` for non-HTTP(S) URLs or URLs without a host.
+    public static func canonicalOrigin(for url: URL) -> HTTPOrigin? {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              let rawScheme = components.scheme?.lowercased(),
+              rawScheme == "http" || rawScheme == "https",
+              let rawHost = components.host, !rawHost.isEmpty
+        else {
+            return nil
+        }
+        var normalizedHost = rawHost.lowercased()
+        if normalizedHost.hasPrefix("["), normalizedHost.hasSuffix("]"), normalizedHost.count > 2 {
+            normalizedHost = String(normalizedHost.dropFirst().dropLast())
+        }
+        let defaultPort = rawScheme == "https" ? 443 : 80
+        let effectivePort = components.port ?? defaultPort
+        return HTTPOrigin(scheme: rawScheme, host: normalizedHost, port: effectivePort)
+    }
+
+    public static func isSameOrigin(_ lhs: URL, _ rhs: URL) -> Bool {
+        guard let left = canonicalOrigin(for: lhs), let right = canonicalOrigin(for: rhs) else {
+            return false
+        }
+        return left == right
+    }
+
+    /// Non-credential headers safe to forward across HTTP origins.
+    private static let crossOriginSafeHeaderNames: Set<String> = [
+        "user-agent", "accept", "accept-language", "accept-encoding",
+    ]
+
+    /// Filters CRLF/LF-delimited FFmpeg `headers` lines down to headers safe
+    /// for cross-origin hops, reporting whether any origin-scoped header
+    /// (`Authorization`, `Cookie`, `Referer`, custom API keys, etc.) was found.
+    static func filterCrossOriginHeaders(_ rawHeaders: String) -> (filtered: String?, strippedAny: Bool) {
+        var kept = [String]()
+        var strippedAny = false
+        for rawLine in rawHeaders.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine)
+            guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
+            guard let colon = line.firstIndex(of: ":") else {
+                strippedAny = true
+                continue
+            }
+            let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+            if crossOriginSafeHeaderNames.contains(name) {
+                kept.append(line)
+            } else {
+                strippedAny = true
+            }
+        }
+        guard !kept.isEmpty else { return (nil, strippedAny) }
+        return (kept.joined(separator: "\r\n") + "\r\n", strippedAny)
     }
 }
 
@@ -905,5 +1142,13 @@ public struct KSClock: Sendable {
 
     func getTime() -> TimeInterval {
         time.seconds + CACurrentMediaTime() - lastMediaTime
+    }
+
+    /// Starts a new extrapolation window without changing the media time.
+    /// Called when playback resumes: the audio clock freezes while paused or
+    /// buffering, so the first display ticks after resume would otherwise
+    /// extrapolate the whole pause and make the video clock jump backwards.
+    mutating func reanchor(at now: CFTimeInterval = CACurrentMediaTime()) {
+        lastMediaTime = now
     }
 }

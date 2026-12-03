@@ -1,6 +1,7 @@
 import AppKit
 import AudioToolbox
 import AVFoundation
+import Libavcodec
 import Libavfilter
 import Libavutil
 import Metal
@@ -629,22 +630,36 @@ struct SwiftSafetyTests {
         #expect(positions.map(\.verticalMargin) == [23, 23])
     }
 
-    @Test func assInlineStylesClampShadowExpansionAndObliqueness() throws {
-        let cases: [(String, Double?, CGFloat?)] = [
-            ("NaN", nil, nil), ("Inf", nil, nil), ("-Inf", nil, nil),
-            ("1e300", 4, 100), ("-1e300", -4, 0), ("2", 2, 2),
+    @Test func assInlineStylesClampShadowAndObliquenessAndMapBoldToWeight() throws {
+        let baseFont = try #require(NSFont(name: "Helvetica", size: 20))
+        let cases: [(String, Bool, CGFloat?)] = [
+            ("NaN", false, nil), ("Inf", false, nil), ("-Inf", false, nil),
+            ("1e300", true, 100), ("-1e300", false, 0), ("2", true, 2),
         ]
-        for (input, expectedStyle, expectedShadow) in cases {
+        for (input, expectedBold, expectedShadow) in cases {
             var position = TextPosition()
             let text = "{\\b\(input)\\i\(input)\\shad\(input)}text"
-                .build(textPosition: &position)
+                .build(textPosition: &position, attributed: [.font: baseFont])
             let attrs = text.attributes(at: 0, effectiveRange: nil)
-            #expect((attrs[.expansion] as? NSNumber)?.doubleValue == expectedStyle)
-            #expect((attrs[.obliqueness] as? NSNumber)?.doubleValue == expectedStyle)
+            // ASS bold is a font weight, not a horizontal glyph stretch.
+            #expect(attrs[.expansion] == nil)
+            let font = try #require(attrs[.font] as? NSFont)
+            #expect(font.fontDescriptor.symbolicTraits.contains(.bold) == expectedBold)
+            #expect((attrs[.obliqueness] as? NSNumber)?.doubleValue == expectedStyle(for: input))
             let shadow = attrs[.shadow] as? NSShadow
             #expect(shadow?.shadowBlurRadius == expectedShadow)
             #expect(shadow?.shadowOffset.width == expectedShadow)
             #expect(shadow?.shadowOffset.height == expectedShadow)
+        }
+    }
+
+    /// The old `\b` handling clamped its argument to -4...4 like an expansion.
+    private func expectedStyle(for input: String) -> Double? {
+        switch input {
+        case "1e300": return 4
+        case "-1e300": return -4
+        case "2": return 2
+        default: return nil
         }
     }
 
@@ -660,6 +675,212 @@ struct SwiftSafetyTests {
         #expect(timebase.getPosition(from: -1e100) == Int64.min)
         #expect(Timebase.defaultValue.getPosition(from: Double(Int64.max)) == Int64.max)
         #expect(Timebase.defaultValue.getPosition(from: Double(Int64.min)) == Int64.min)
+    }
+
+    @Test func m3uParserKeepsEntriesWithDirectivesAndIndentedTags() throws {
+        let playlist = Data("""
+        #EXTM3U
+        #EXTINF:-1 tvg-id="ch1",Channel One
+        #EXTVLCOPT:http-user-agent=hello
+        http://example.com/one.m3u8
+        #EXTINF:-1,Channel Two
+          #EXTVLCOPT:http-referrer=http://ref.example/
+          #KODIPROP:inputstream.adaptive.license_type=clearkey
+          # ordinary comment
+
+          http://example.com/two.m3u8
+        #EXTINF:-1,Missing URL
+        #EXTVLCOPT:http-user-agent=dropped
+        #EXTINF:-1,Channel Three
+        http://example.com/three.m3u8
+        """.utf8)
+        let entries = playlist.parsePlaylist()
+        #expect(entries.count == 3)
+        #expect(entries[0].0 == "Channel One")
+        #expect(entries[0].1.absoluteString == "http://example.com/one.m3u8")
+        #expect(entries[0].2["http-user-agent"] == "hello")
+        #expect(entries[1].0 == "Channel Two")
+        #expect(entries[1].1.absoluteString == "http://example.com/two.m3u8")
+        #expect(entries[1].2["http-referrer"] == "http://ref.example/")
+        #expect(entries[1].2["inputstream.adaptive.license_type"] == "clearkey")
+        #expect(entries[2].0 == "Channel Three")
+        #expect(entries[2].1.absoluteString == "http://example.com/three.m3u8")
+        #expect(entries[2].2["http-user-agent"] == nil)
+    }
+
+    @Test func audioFiltersInPlaceMutationSerializesWithConcurrentTempoUpdates() {
+        let options = KSOptions()
+        let tempoDone = DispatchSemaphore(value: 0)
+        let editDone = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            for step in 1 ... 400 {
+                let rate = step.isMultiple(of: 2) ? "1.5" : "2.0"
+                options.updateAudioFilters { filters in
+                    var next = filters.filter { !$0.hasPrefix("atempo=") }
+                    next.append("atempo=\(rate)")
+                    return next
+                }
+            }
+            tempoDone.signal()
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            for step in 1 ... 400 {
+                if step.isMultiple(of: 2) {
+                    options.audioFilters.append("dynaudnorm")
+                } else {
+                    options.audioFilters.removeAll { $0 == "dynaudnorm" }
+                }
+            }
+            editDone.signal()
+        }
+        #expect(tempoDone.wait(timeout: .now() + 10) == .success)
+        #expect(editDone.wait(timeout: .now() + 10) == .success)
+        // Because `_modify` holds `audioFilterLock` across the whole in-place
+        // mutation, neither the final tempo filter written by `updateAudioFilters`
+        // (step 400 -> 1.5) nor the final in-place append (step 400 -> dynaudnorm)
+        // can be clobbered by a stale copy.
+        #expect(options.audioFilters.contains("atempo=1.5"))
+        #expect(options.audioFilters.filter { $0.hasPrefix("atempo=") }.count == 1)
+        #expect(options.audioFilters.contains("dynaudnorm"))
+    }
+
+    @Test func audioGraphPreservesTriggeringFrameAcrossFormatChangeAndDropsOnRejection() async throws {
+        let graph = AudioGraphPlayer()
+        try #require(graph.timePitchUnitForTesting != nil)
+        let format48k = try #require(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 1, interleaved: false))
+        let format44k = try #require(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 44_100, channels: 1, interleaved: false))
+        let format32k = try #require(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 32_000, channels: 1, interleaved: false))
+
+        graph.prepare(audioFormat: format48k)
+        try #require(graph.callbackAudioFormatForTesting == format48k)
+
+        let source = SwiftSafetyAudioSource([audioFrame(format: format44k, sample: 0.75)])
+        graph.renderSource = source
+
+        // First render pulls the 44.1 kHz frame, zero-fills, and queues prepare.
+        let beforeSwitch = renderSamples { ioData, frames in
+            graph.audioPlayerShouldInputData(ioData: ioData, numberOfFrames: frames)
+        }
+        #expect(beforeSwitch == [0, 0, 0, 0])
+        #expect(source.frames.isEmpty)
+
+        // Drain the queued main-thread format switch.
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(graph.callbackAudioFormatForTesting == format44k)
+
+        // The triggering 44.1 kHz frame must be rendered on the next pass, not dropped.
+        let afterSwitch = renderSamples { ioData, frames in
+            graph.audioPlayerShouldInputData(ioData: ioData, numberOfFrames: frames)
+        }
+        #expect(afterSwitch[0] == 0.75)
+        #expect(Array(afterSwitch[1...]) == [0, 0, 0])
+
+        // If a subsequent format switch is rejected, the triggering frame must be dropped.
+        source.frames = [audioFrame(format: format32k, sample: 0.5)]
+        graph.failNextGraphInitializeForTesting()
+        _ = renderSamples { ioData, frames in
+            graph.audioPlayerShouldInputData(ioData: ioData, numberOfFrames: frames)
+        }
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(graph.callbackAudioFormatForTesting == format44k)
+        let afterRejection = renderSamples { ioData, frames in
+            graph.audioPlayerShouldInputData(ioData: ioData, numberOfFrames: frames)
+        }
+        #expect(afterRejection == [0, 0, 0, 0])
+    }
+
+    @Test func autoDeinterlaceDoesNotInsertIdetTwice() throws {
+        var parameters = AVCodecParameters()
+        parameters.codec_type = AVMEDIA_TYPE_VIDEO
+        parameters.codec_id = AV_CODEC_ID_RAWVIDEO
+        parameters.field_order = AV_FIELD_TT
+        parameters.width = 720
+        parameters.height = 480
+        let track = try #require(FFmpegAssetTrack(codecpar: parameters))
+
+        let options = KSOptions()
+        options.autoDeInterlace = true
+        options.process(assetTrack: track)
+
+        let chain = options.videoFilterChain(softwareFrame: true, additional: track.additionalVideoFilters)
+        let parts = chain.split(separator: ",").map(String.init)
+        #expect(parts.filter { $0.hasPrefix("idet") }.count <= 1)
+        #expect(parts.filter { $0.hasPrefix("yadif") }.count == 1)
+
+        // Even when `additional` already contains `idet`, `videoFilterChain` must not add another.
+        let manualChain = options.videoFilterChain(softwareFrame: true, additional: ["idet", "transpose=clock"])
+        #expect(manualChain.split(separator: ",").filter { $0.hasPrefix("idet") }.count == 1)
+
+        // And when `options.videoFilters` already carries `idet`, `process(assetTrack:)` must not duplicate it.
+        let track2 = try #require(FFmpegAssetTrack(codecpar: parameters))
+        options.videoFilters = ["idet"]
+        options.process(assetTrack: track2)
+        let combined = options.videoFilterChain(softwareFrame: true, additional: track2.additionalVideoFilters)
+        #expect(combined.split(separator: ",").filter { $0.hasPrefix("idet") }.count == 1)
+
+        // When `process(assetTrack:)` derived `idet` first and the caller LATER adds `idet` to
+        // `options.videoFilters`, `videoFilterChain` must deduplicate the derived `idet`.
+        let lateOptions = KSOptions()
+        lateOptions.autoDeInterlace = true
+        let track3 = try #require(FFmpegAssetTrack(codecpar: parameters))
+        lateOptions.process(assetTrack: track3)
+        lateOptions.videoFilters = ["hflip", "idet=intl_thres=1.5"]
+        for softwareFrame in [true, false] {
+            let mergedFromTrack = lateOptions.videoFilterChain(
+                softwareFrame: softwareFrame,
+                additional: track3.additionalVideoFilters
+            ).split(separator: ",").map(String.init)
+            #expect(mergedFromTrack.filter { $0.hasPrefix("idet") } == ["idet=intl_thres=1.5"])
+            #expect(mergedFromTrack.filter { $0.hasPrefix("yadif") }.count == 1)
+
+            let mergedExplicit = lateOptions.videoFilterChain(
+                softwareFrame: softwareFrame,
+                additional: ["idet", "yadif=mode=1:parity=-1:deint=1"]
+            ).split(separator: ",").map(String.init)
+            #expect(mergedExplicit.filter { $0.hasPrefix("idet") } == ["idet=intl_thres=1.5"])
+            #expect(mergedExplicit.filter { $0.hasPrefix("yadif") }.count == 1)
+        }
+    }
+
+    @Test func filterGraphDeduplicatesIdetAfterOtherFilters() {
+        let options = KSOptions()
+        options.autoDeInterlace = true
+        for graph in ["scale=1280:720,idet", "[in]null[tmp];[tmp] idet@scan=intl_thres=1.5[out]"] {
+            options.videoFilters = [graph]
+            #expect(options.videoFilterChain(softwareFrame: true) == graph)
+            #expect(options.videoFilterChain(softwareFrame: false, additional: ["idet", "hflip"]) == graph + ",hflip")
+        }
+        options.videoFilters = ["drawtext=text='hello,idet;world'"]
+        #expect(options.videoFilterChain(softwareFrame: true) == "drawtext=text='hello,idet;world',idet")
+    }
+
+    @Test func m3uParserMatchesMixedCaseDirectivesAndPreservesValues() throws {
+        let playlist = Data("""
+        #extm3u
+        #ExtInf:-1 tvg-id="Mix1",Mixed Channel
+          #extvlcopt:http-referrer=http://Ref.Example/KeepCase?Token=AbCd==
+          #KodiProp:inputstream.adaptive.license_key=KeyValMixed==
+          #ExtGrp:News & Sports
+          http://example.com/mixed.m3u8
+        #EXTINF:-1,URL-less Entry
+          #extvlcopt:http-user-agent=ShouldNotLeak
+          #extinf:-1,Recovered Lowercase
+        http://example.com/recovered.m3u8
+        """.utf8)
+        let entries = playlist.parsePlaylist()
+        #expect(entries.count == 2)
+        #expect(entries[0].0 == "Mixed Channel")
+        #expect(entries[0].1.absoluteString == "http://example.com/mixed.m3u8")
+        #expect(entries[0].2["http-referrer"] == "http://Ref.Example/KeepCase?Token=AbCd==")
+        #expect(entries[0].2["inputstream.adaptive.license_key"] == "KeyValMixed==")
+        #expect(entries[0].2["Grp"] == "News & Sports")
+        #expect(entries[1].0 == "Recovered Lowercase")
+        #expect(entries[1].1.absoluteString == "http://example.com/recovered.m3u8")
+        #expect(entries[1].2["http-user-agent"] == nil)
     }
 
     private func audioFrame(format: AVAudioFormat, sample: Float) -> AudioFrame {

@@ -12,6 +12,7 @@ import Libavfilter
 import Libavformat
 import Libavutil
 import os
+import Security
 
 public final class MEPlayerItem: @unchecked Sendable {
     private let url: URL
@@ -89,10 +90,28 @@ public final class MEPlayerItem: @unchecked Sendable {
     private var isSeek = false
     private var allPlayerItemTracks = [PlayerItemTrackProtocol]()
     private var maxFrameDuration = 10.0
-    private var videoAudioTracks = [PlayerItemTrackProtocol]()
-    private var videoTrack: SyncPlayerItemTrack<VideoVTBFrame>?
+    /// Guards the published track/chapter snapshot. The open thread builds a
+    /// new set and publishes it in one step, so main-thread readers never
+    /// observe a half-rebuilt array or an unsynchronized optional reference
+    /// write (a Swift `Array` CoW race can free a buffer under the reader).
+    private let trackLock = NSLock()
+    private var storedVideoAudioTracks = [PlayerItemTrackProtocol]()
+    private var storedVideoTrack: SyncPlayerItemTrack<VideoVTBFrame>?
+    private var storedAudioTrack: SyncPlayerItemTrack<AudioFrame>?
+    private var storedChapters = [Chapter]()
+    private var videoAudioTracks: [PlayerItemTrackProtocol] {
+        get { trackLock.withLock { storedVideoAudioTracks } }
+        set { trackLock.withLock { storedVideoAudioTracks = newValue } }
+    }
+    private var videoTrack: SyncPlayerItemTrack<VideoVTBFrame>? {
+        get { trackLock.withLock { storedVideoTrack } }
+        set { trackLock.withLock { storedVideoTrack = newValue } }
+    }
     var isHardwareDecoding: Bool { videoTrack?.isHardwareDecoding ?? false }
-    private var audioTrack: SyncPlayerItemTrack<AudioFrame>?
+    private var audioTrack: SyncPlayerItemTrack<AudioFrame>? {
+        get { trackLock.withLock { storedAudioTrack } }
+        set { trackLock.withLock { storedAudioTrack = newValue } }
+    }
     private var selectionGeneration: UInt64 = 0 // guarded by condition
     private var _assetTracks = [FFmpegAssetTrack]()
     var assetTracks: [FFmpegAssetTrack] { condition.withLock { _assetTracks } }
@@ -101,7 +120,7 @@ public final class MEPlayerItem: @unchecked Sendable {
     private var videoDisplayCount = 0
     private var seekByBytes = false
     private var lastVideoDisplayTime = CACurrentMediaTime()
-    public private(set) var chapters: [Chapter] = []
+    public var chapters: [Chapter] { trackLock.withLock { storedChapters } }
     public var currentPlaybackTime: TimeInterval {
         condition.withLock { (mainClock().time - startTime).seconds }
     }
@@ -252,6 +271,15 @@ public final class MEPlayerItem: @unchecked Sendable {
             condition.withLock { hasManualAudioSelection = true }
         }
         guard !track.isEnabled else { return false }
+        if let assetTrack = track as? FFmpegAssetTrack, assetTrack.mediaType == .video {
+            // Configure per-stream filters (rotation, YADIF) and software-decode
+            // overrides BEFORE enabling the track so its decoder cannot be
+            // created without them.
+            configureVideoTrack(assetTrack)
+            let rotation = assetTrack.rotation
+            naturalSize = abs(rotation - 90) <= 1 || abs(rotation - 270) <= 1
+                ? assetTrack.naturalSize.reverse : assetTrack.naturalSize
+        }
         for candidate in tracks where candidate.mediaType == track.mediaType {
             candidate.isEnabled = (candidate === track)
         }
@@ -378,11 +406,25 @@ extension MEPlayerItem {
     }
 
     func setVideoPlaybackRate(_ rate: Float) {
+        // The clock extrapolates with this rate on every read; a NaN or
+        // non-positive value would make every reported time NaN.
+        guard rate.isFinite, rate > 0 else { return }
         clocks.withLock { $0.videoPlayback.setRate(Double(rate), at: CACurrentMediaTime()) }
     }
 
     func setVideoPlaybackRunning(_ running: Bool) {
-        clocks.withLock { $0.videoPlayback.setRunning(running, at: CACurrentMediaTime()) }
+        let now = CACurrentMediaTime()
+        clocks.withLock {
+            $0.videoPlayback.setRunning(running, at: now)
+            // Both KSClock values extrapolate from `lastMediaTime`. While the
+            // engine is paused or buffering neither clock is refreshed, so on
+            // resume the first display ticks would add the whole pause to the
+            // media time and flush the video queue. Start a fresh window.
+            if running {
+                $0.video.reanchor(at: now)
+                $0.audio.reanchor(at: now)
+            }
+        }
     }
 
     // The serial demux queue owns formatCtx and samples it while it is alive.
@@ -586,8 +628,9 @@ extension MEPlayerItem {
         // Snapshot the container metadata while still on the open thread, so
         // DynamicInfo never has to dereference formatCtx.
         refreshMetadataSnapshot()
+        var newChapters = [Chapter]()
         if formatCtx.pointee.nb_chapters > 0 {
-            chapters.removeAll()
+            newChapters.reserveCapacity(Int(formatCtx.pointee.nb_chapters))
             for i in 0 ..< formatCtx.pointee.nb_chapters {
                 if let chapter = formatCtx.pointee.chapters[Int(i)]?.pointee {
                     let timeBase = Timebase(chapter.time_base)
@@ -595,10 +638,15 @@ extension MEPlayerItem {
                     let end = timeBase.cmtime(for: chapter.end).seconds
                     let metadata = toDictionary(chapter.metadata)
                     let title = metadata["title"] ?? ""
-                    chapters.append(Chapter(start: start, end: end, title: title))
+                    newChapters.append(Chapter(start: start, end: end, title: title))
                 }
             }
         }
+        // Publish the whole array in one locked step. Incremental mutation on
+        // the open thread raced main-thread readers (Swift Array CoW buffers
+        // are not atomic), and a reopened item without chapters kept the old
+        // source's list.
+        trackLock.withLock { storedChapters = newChapters }
 
         let tracks = assetTracks
         guard videoTrack != nil || audioTrack != nil else {
@@ -731,9 +779,12 @@ extension MEPlayerItem {
         var newPlayerItemTracks = [PlayerItemTrackProtocol]()
         assetTrackMap.removeAll(keepingCapacity: true)
         videoAdaptation = nil
-        videoTrack = nil
-        audioTrack = nil
-        videoAudioTracks.removeAll()
+        // Build the new track set as locals and publish it once at the end.
+        // Mutating the published properties one by one let main-thread readers
+        // observe a half-built state and raced their ARC/Array accesses.
+        var newVideoTrack: SyncPlayerItemTrack<VideoVTBFrame>?
+        var newAudioTrack: SyncPlayerItemTrack<AudioFrame>?
+        var newVideoAudioTracks = [PlayerItemTrackProtocol]()
         var bestAudioForVideo = [Int32: Int32]()
         let assetTracks: [FFmpegAssetTrack] = (0 ..< Int(formatCtx.pointee.nb_streams)).compactMap { i in
             if let coreStream = formatCtx.pointee.streams[i] {
@@ -766,32 +817,25 @@ extension MEPlayerItem {
                 wantedStreamNb = -1
             }
             videoIndex = av_find_best_stream(formatCtx, AVMEDIA_TYPE_VIDEO, wantedStreamNb, -1, nil, 0)
+            // Configure every selectable video stream before playback starts so
+            // switching to another video track (manual or adaptive) creates its
+            // decoder with its rotation/deinterlacing filters and software-decode
+            // override already applied.
+            for video in videos {
+                configureVideoTrack(video)
+            }
             if let first = videos.first(where: { $0.trackID == videoIndex }) {
                 first.isEnabled = true
                 let rotation = first.rotation
-                if rotation > 0, options.autoRotate {
-                    options.hardwareDecode = false
-                    if abs(rotation - 90) <= 1 {
-                        options.videoFilters.append("transpose=clock")
-                    } else if abs(rotation - 180) <= 1 {
-                        options.videoFilters.append("hflip")
-                        options.videoFilters.append("vflip")
-                    } else if abs(rotation - 270) <= 1 {
-                        options.videoFilters.append("transpose=cclock")
-                    } else if abs(rotation) > 1 {
-                        options.videoFilters.append("rotate=\(rotation)*PI/180")
-                    }
-                }
                 naturalSize = abs(rotation - 90) <= 1 || abs(rotation - 270) <= 1 ? first.naturalSize.reverse : first.naturalSize
-                options.process(assetTrack: first)
                 let frameCapacity = options.videoFrameMaxCount(fps: first.nominalFrameRate, naturalSize: naturalSize, isLive: duration == 0)
                 let track = options.syncDecodeVideo ? SyncPlayerItemTrack<VideoVTBFrame>(mediaType: .video, frameCapacity: frameCapacity, options: options) : AsyncPlayerItemTrack<VideoVTBFrame>(mediaType: .video, frameCapacity: frameCapacity, options: options)
                 track.timestampsMayDiscontinue = formatCtx.pointee.iformat.pointee.flags & AVFMT_TS_DISCONT != 0
                 track.delegate = self
                 newPlayerItemTracks.append(track)
-                videoTrack = track
+                newVideoTrack = track
                 if !first.isAttachedPicture {
-                    videoAudioTracks.append(track)
+                    newVideoAudioTracks.append(track)
                 }
                 let isAdaptive = options.formatName.split(separator: ",").contains {
                     $0 == "hls" || $0 == "applehttp" || $0 == "dash"
@@ -837,16 +881,21 @@ extension MEPlayerItem {
             track.timestampsMayDiscontinue = formatCtx.pointee.iformat.pointee.flags & AVFMT_TS_DISCONT != 0
             track.delegate = self
             newPlayerItemTracks.append(track)
-            audioTrack = track
-            videoAudioTracks.append(track)
+            newAudioTrack = track
+            newVideoAudioTracks.append(track)
             setAudioStalled(false)
-        } else if let videoTrack, videoAudioTracks.isEmpty {
-            videoAudioTracks.append(videoTrack)
+        } else if let newVideoTrack, newVideoAudioTracks.isEmpty {
+            newVideoAudioTracks.append(newVideoTrack)
         }
         condition.lock()
         _assetTracks = assetTracks
         self.bestAudioForVideo = bestAudioForVideo
         allPlayerItemTracks = newPlayerItemTracks
+        trackLock.withLock {
+            storedVideoTrack = newVideoTrack
+            storedAudioTrack = newAudioTrack
+            storedVideoAudioTracks = newVideoAudioTracks
+        }
         condition.unlock()
     }
 
@@ -941,7 +990,9 @@ extension MEPlayerItem {
                 // beginning.
                 if result < 0, !replayTimeline, seekFlags & AVSEEK_FLAG_BACKWARD == AVSEEK_FLAG_BACKWARD {
                     KSLog("seek to \(seekToTime) failed. seekFlags remove BACKWARD")
-                    options.seekFlags &= ~AVSEEK_FLAG_BACKWARD
+                    // Only this retry drops the flag. Mutating `options.seekFlags`
+                    // here permanently disabled backward seeking for every later
+                    // seek in the session.
                     seekFlags &= ~AVSEEK_FLAG_BACKWARD
                     result = avformat_seek_file(formatCtx, -1, seekMin, timeStamp, seekMax, seekFlags)
                 }
@@ -1628,12 +1679,35 @@ extension MEPlayerItem: CodecCapacityDelegate {
         else {
             return
         }
+        configureVideoTrack(newFFmpegAssetTrack)
         assetTracks.first { $0.mediaType == .video && $0.isEnabled }?.isEnabled = false
         newFFmpegAssetTrack.isEnabled = true
         findBestAudio(videoTrack: newFFmpegAssetTrack)
         let bitRateState = VideoAdaptationState.BitRateState(bitRate: newBitrate, time: CACurrentMediaTime())
         videoAdaptation?.bitRateStates.append(bitRateState)
         delegate?.sourceDidChange(oldBitRate: oldBitRate, newBitrate: newBitrate)
+    }
+
+    private func configureVideoTrack(_ track: FFmpegAssetTrack) {
+        let rotation = track.rotation
+        if rotation > 0, options.autoRotate, !track.didConfigureAutoRotate {
+            track.didConfigureAutoRotate = true
+            // Rotation is a property of this stream, not of the shared
+            // options: a retry or the next playlist item must not
+            // inherit `transpose=clock` and stay software-decoded.
+            track.forceSoftwareDecode = true
+            if abs(rotation - 90) <= 1 {
+                track.additionalVideoFilters.append("transpose=clock")
+            } else if abs(rotation - 180) <= 1 {
+                track.additionalVideoFilters.append("hflip")
+                track.additionalVideoFilters.append("vflip")
+            } else if abs(rotation - 270) <= 1 {
+                track.additionalVideoFilters.append("transpose=cclock")
+            } else if abs(rotation) > 1 {
+                track.additionalVideoFilters.append("rotate=\(rotation)*PI/180")
+            }
+        }
+        options.process(assetTrack: track)
     }
 
     private func findBestAudio(videoTrack: FFmpegAssetTrack) {
@@ -2133,7 +2207,7 @@ final class HLSIOOpenTracker: @unchecked Sendable {
 
 /// One playlist fetch: the manifest text and the URL it was actually served
 /// from after redirects.
-private struct HLSPlaylistFetch {
+struct HLSPlaylistFetch {
     let text: String
     let resolved: URL?
 }
@@ -2253,12 +2327,13 @@ private extension MEPlayerItem {
         // tracked open is one of its children: only the caller's URL can serve
         // as the master's base. Otherwise the first tracked open is the input
         // itself and its resolved location follows redirects.
-        let inputURL = isCustomIO ? hlsPlaylistBaseURL(url)
+        let rawInputURL = isCustomIO ? hlsPlaylistBaseURL(url)
             : (entries.first?.url(relativeTo: nil) ?? hlsPlaylistBaseURL(url))
+        let inputURL = hlsAllowsPlaylistURL(rawInputURL, forRootURL: self.url) ? rawInputURL : self.url
         var candidates = [URL]()
         let buffered = hlsBufferedPlaylist(io)
         if let buffered, hlsIsMasterPlaylist(buffered) {
-            let variants = hlsMediaPlaylistURLs(inMaster: buffered, relativeTo: inputURL)
+            let variants = hlsMediaPlaylistURLs(inMaster: buffered, relativeTo: inputURL, rootURL: self.url)
             // The rendition FFmpeg actually reads comes first: its selected
             // stream belongs to that variant's program, and only its media
             // playlist carries the discontinuity tags playback will cross.
@@ -2269,8 +2344,9 @@ private extension MEPlayerItem {
             candidates.append(contentsOf: variants)
         } else if let buffered, let schedule = parseHLSMediaPlaylist(buffered) {
             // The input itself is the media playlist FFmpeg plays.
-            return HLSDiscontinuityResolution(schedule: schedule, mediaPlaylistURL: inputURL)
-        } else if !isCustomIO {
+            let mediaURL = hlsAllowsPlaylistURL(inputURL, forRootURL: self.url) ? inputURL : nil
+            return HLSDiscontinuityResolution(schedule: schedule, mediaPlaylistURL: mediaURL)
+        } else if !isCustomIO, hlsAllowsPlaylistURL(inputURL, forRootURL: self.url) {
             // The AVIO buffer no longer holds the whole playlist: refetch it.
             candidates.append(inputURL)
         }
@@ -2281,6 +2357,7 @@ private extension MEPlayerItem {
         var seen = Set<String>()
         for candidate in candidates {
             guard CACurrentMediaTime() < deadline else { break }
+            guard hlsAllowsPlaylistURL(candidate, forRootURL: self.url) else { continue }
             guard seen.insert(candidate.absoluteString).inserted else { continue }
             if let resolution = fetchHLSPlaylistSchedule(candidate, options: options, deadline: deadline) {
                 return resolution
@@ -2294,7 +2371,8 @@ private extension MEPlayerItem {
     /// window slides. Returns true when a snapshot was merged.
     @discardableResult
     func refreshHLSDiscontinuitySchedule(options: KSOptions) -> Bool {
-        guard !hlsScheduleIsComplete, let url = hlsScheduleURL else { return false }
+        guard !hlsScheduleIsComplete, let url = hlsScheduleURL,
+              hlsAllowsPlaylistURL(url, forRootURL: self.url) else { return false }
         hlsScheduleRefreshTime = CACurrentMediaTime()
         let deadline = hlsScheduleRefreshTime + hlsScheduleFetchBudget
         guard let fetched = fetchHLSPlaylistSchedule(url, options: options, deadline: deadline),
@@ -2356,11 +2434,12 @@ private extension MEPlayerItem {
     }
 
     /// Playlists FFmpeg opened (after redirects), skipping the input/master
-    /// itself.
+    /// itself and any URL that violates the root media URL's local/remote policy.
     func hlsOpenedPlaylistURLs(_ entries: [HLSIOOpenEntry], relativeTo base: URL,
                                excluding excluded: URL) -> [URL] {
         entries.compactMap { entry in
             guard let opened = entry.url(relativeTo: base), hlsLooksLikePlaylist(opened),
+                  hlsAllowsPlaylistURL(opened, forRootURL: self.url),
                   opened.absoluteString != excluded.absoluteString,
                   opened.path != excluded.path
             else { return nil }
@@ -2374,7 +2453,7 @@ private extension MEPlayerItem {
     func hlsPlaylistBaseURL(_ fallback: URL) -> URL {
         guard let opened = formatCtx?.pointee.url else { return fallback }
         let value = String(cString: opened)
-        guard let url = URL(string: value), url.scheme != nil else { return fallback }
+        guard let url = URL(string: value), hlsAllowsPlaylistURL(url, forRootURL: self.url) else { return fallback }
         return url
     }
 
@@ -2393,11 +2472,12 @@ private extension MEPlayerItem {
     func fetchHLSPlaylistSchedule(_ url: URL, options: KSOptions, deadline: CFTimeInterval,
                                   allowMasterExpansion: Bool = true) -> HLSDiscontinuityResolution? {
         guard CACurrentMediaTime() < deadline,
+              hlsAllowsPlaylistURL(url, forRootURL: self.url),
               let playlist = fetchHLSPlaylist(url, options: options, deadline: deadline) else { return nil }
-        let resolved = playlist.resolved ?? url
+        let resolved = playlist.resolved.flatMap { hlsAllowsPlaylistURL($0, forRootURL: self.url) ? $0 : nil } ?? url
         if hlsIsMasterPlaylist(playlist.text) {
             guard allowMasterExpansion else { return nil }
-            let variants = hlsMediaPlaylistURLs(inMaster: playlist.text, relativeTo: resolved)
+            let variants = hlsMediaPlaylistURLs(inMaster: playlist.text, relativeTo: resolved, rootURL: self.url)
             // A refetched master still must not hand the schedule to the first
             // listed variant when playback reads another rendition.
             var ordered = [URL]()
@@ -2418,37 +2498,27 @@ private extension MEPlayerItem {
         guard let schedule = parseHLSMediaPlaylist(playlist.text) else { return nil }
         return HLSDiscontinuityResolution(schedule: schedule, mediaPlaylistURL: resolved)
     }
+}
 
-    /// Reads one playlist through FFmpeg's own protocol stack so headers,
-    /// proxy and TLS options match the demuxer. The read is capped and aborted
-    /// by the shared wall-clock deadline inside the interrupt callback, which
-    /// FFmpeg polls while it waits on the network.
+extension MEPlayerItem {
+    /// Reads one playlist under the root URL's protocol and credential policy.
     func fetchHLSPlaylist(_ url: URL, options: KSOptions, deadline: CFTimeInterval,
                           limit: Int = 1 << 20) -> HLSPlaylistFetch? {
-        switch url.scheme?.lowercased() {
-        case "http", "https", "file": break
-        default: return nil
-        }
+        guard hlsAllowsPlaylistURL(url, forRootURL: self.url) else { return nil }
         guard CACurrentMediaTime() < deadline else { return nil }
-        var avOptions = options.inputFormatOptions(for: url).avOptions
-        av_dict_set(&avOptions, "rw_timeout", "5000000", 0)
-        av_dict_set(&avOptions, "timeout", "5000000", 0)
+        if !url.isFileURL {
+            return fetchHTTPPlaylist(url, options: options, deadline: deadline, limit: limit)
+        }
+        var avOptions = options.inputFormatOptions(for: url, rootURL: self.url).avOptions
         defer { av_dict_free(&avOptions) }
         let state = HLSPlaylistFetchState(item: self, deadline: deadline)
+        defer { withExtendedLifetime(state) {} }
         var interrupt = AVIOInterruptCB()
         interrupt.opaque = Unmanaged.passUnretained(state).toOpaque()
         interrupt.callback = hlsPlaylistFetchInterrupt
         var io: UnsafeMutablePointer<AVIOContext>?
-        let urlString = url.isFileURL ? url.path : url.absoluteString
-        guard avio_open2(&io, urlString, AVIO_FLAG_READ, &interrupt, &avOptions) >= 0, let io else { return nil }
+        guard avio_open2(&io, url.path, AVIO_FLAG_READ, &interrupt, &avOptions) >= 0, let io else { return nil }
         defer { avio_close(io) }
-        var resolved = url
-        var location: UnsafeMutablePointer<UInt8>?
-        if av_opt_get(io, "location", AV_OPT_SEARCH_CHILDREN, &location) >= 0, let location {
-            let value = String(cString: UnsafeRawPointer(location).assumingMemoryBound(to: CChar.self))
-            if let url = URL(string: value), url.scheme != nil { resolved = url }
-            av_free(location)
-        }
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 16 * 1024)
         while data.count < limit {
@@ -2464,7 +2534,273 @@ private extension MEPlayerItem {
         }
         guard CACurrentMediaTime() < deadline, !isIOInterrupted(),
               let text = String(data: data, encoding: .utf8) else { return nil }
-        return HLSPlaylistFetch(text: text, resolved: resolved)
+        return HLSPlaylistFetch(text: text, resolved: url)
+    }
+
+    /// Fetches one HTTP(S) playlist with per-hop origin-scoped headers so a
+    /// 3xx redirect from the original origin to a different origin strips
+    /// credentials/Referer before sending the redirected request, and a
+    /// redirect to a disallowed scheme (such as `file://`) is refused.
+    private func fetchHTTPPlaylist(_ url: URL, options: KSOptions, deadline: CFTimeInterval,
+                                   limit: Int) -> HLSPlaylistFetch? {
+        let remaining = deadline - CACurrentMediaTime()
+        guard remaining > 0, !isIOInterrupted() else { return nil }
+        guard let fetcher = HLSHTTPPlaylistFetcher(
+            item: self,
+            rootURL: self.url,
+            options: options,
+            deadline: deadline,
+            limit: limit
+        ) else { return nil }
+        return fetcher.fetch(url: url)
+    }
+}
+
+private final class HLSHTTPPlaylistFetcher: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let item: MEPlayerItem
+    private let rootURL: URL
+    private let options: KSOptions
+    private let deadline: CFTimeInterval
+    private let limit: Int
+    private let maxRedirects: Int
+    private let sameOriginRedirectsOnly: Bool
+    private let lock = NSLock()
+    private let finished = DispatchSemaphore(value: 0)
+    private var redirectCount = 0
+    private var receivedData = Data()
+    private var resolvedURL: URL?
+    private var failed = false
+    private let proxy: URL?
+    private let trustAnchors: [SecCertificate]?
+    private let clientCredential: URLCredential?
+
+    init?(item: MEPlayerItem, rootURL: URL, options: KSOptions, deadline: CFTimeInterval, limit: Int) {
+        self.item = item
+        self.rootURL = rootURL
+        self.options = options
+        self.deadline = deadline
+        self.limit = limit
+        let format = options.formatContextOptions
+        let redirects = (format["max_redirects"] as? Int) ?? (format["max_redirects"] as? String).flatMap(Int.init)
+        maxRedirects = max(0, redirects ?? 7)
+        // The bundled AVIO HTTP implementation follows redirects internally.
+        // URLSession validates each destination before any request is sent.
+        sameOriginRedirectsOnly = options.hasCustomFFmpegTransportOptions
+
+        if let value = format["http_proxy"] as? String, !value.isEmpty {
+            guard let url = URL(string: value), url.scheme?.lowercased() == "http", url.host != nil else { return nil }
+            proxy = url
+        } else {
+            proxy = nil
+        }
+
+        if rootURL.scheme?.lowercased() == "https" {
+            if let path = format["ca_file"] as? String, !path.isEmpty {
+                let certificates = Self.certificates(at: path)
+                guard !certificates.isEmpty else { return nil }
+                trustAnchors = certificates
+            } else {
+                trustAnchors = nil
+            }
+            if let path = format["cert_file"] as? String, !path.isEmpty {
+                #if os(macOS)
+                let keyPath = (format["key_file"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? path
+                let certificates = Self.certificates(at: path)
+                guard let certificate = certificates.first,
+                      let keyData = try? Data(contentsOf: URL(fileURLWithPath: keyPath)) else { return nil }
+                var imported: CFArray?
+                guard SecItemImport(keyData as CFData, nil, nil, nil, [], nil, nil, &imported) == errSecSuccess,
+                      let keys = imported as? [SecKey], let privateKey = keys.first,
+                      let identity = SecIdentityCreate(nil, certificate, privateKey) else { return nil }
+                clientCredential = URLCredential(identity: identity, certificates: certificates, persistence: .forSession)
+                #else
+                return nil
+                #endif
+            } else {
+                clientCredential = nil
+            }
+        } else {
+            trustAnchors = nil
+            clientCredential = nil
+        }
+    }
+
+    private static func certificates(at path: String) -> [SecCertificate] {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return [] }
+        if let certificate = SecCertificateCreateWithData(nil, data as CFData) {
+            return [certificate]
+        }
+        return String(decoding: data, as: UTF8.self).components(separatedBy: "-----BEGIN CERTIFICATE-----")
+            .dropFirst().compactMap { block in
+                guard let end = block.range(of: "-----END CERTIFICATE-----"),
+                      let bytes = Data(base64Encoded: String(block[..<end.lowerBound]), options: .ignoreUnknownCharacters)
+                else { return nil }
+                return SecCertificateCreateWithData(nil, bytes as CFData)
+            }
+    }
+
+    func fetch(url: URL) -> HLSPlaylistFetch? {
+        let remaining = max(0.05, deadline - CACurrentMediaTime())
+        let config = URLSessionConfiguration.ephemeral
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        config.timeoutIntervalForRequest = min(5.0, remaining)
+        config.timeoutIntervalForResource = min(5.0, remaining)
+        if let proxy, let host = proxy.host {
+            config.connectionProxyDictionary = [
+                "HTTPEnable": 1, "HTTPProxy": host, "HTTPPort": proxy.port ?? 80,
+                "HTTPSEnable": 1, "HTTPSProxy": host, "HTTPSPort": proxy.port ?? 80,
+            ]
+        } else if !KSOptions.useSystemHTTPProxy {
+            config.connectionProxyDictionary = [:]
+        }
+        let session = URLSession(configuration: config, delegate: self, delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.httpShouldHandleCookies = false
+        request.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        request.allHTTPHeaderFields = options.httpPlaylistHeaders(for: url, rootURL: rootURL)
+
+        let task = session.dataTask(with: request)
+        task.resume()
+
+        while true {
+            if finished.wait(timeout: .now() + .milliseconds(50)) == .success {
+                break
+            }
+            if CACurrentMediaTime() >= deadline || item.isIOInterrupted() {
+                lock.withLock { failed = true }
+                task.cancel()
+                _ = finished.wait(timeout: .now() + .milliseconds(250))
+                break
+            }
+        }
+
+        guard CACurrentMediaTime() < deadline, !item.isIOInterrupted() else { return nil }
+        let (isFailed, data, finalURL) = lock.withLock { (failed, receivedData, resolvedURL) }
+        guard !isFailed, let text = String(data: data, encoding: .utf8) else { return nil }
+        return HLSPlaylistFetch(text: text, resolved: finalURL ?? url)
+    }
+
+    func urlSession(_: URLSession, task _: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void)
+    {
+        guard CACurrentMediaTime() < deadline, !item.isIOInterrupted(),
+              let targetURL = request.url,
+              hlsAllowsPlaylistURL(targetURL, forRootURL: rootURL),
+              !sameOriginRedirectsOnly || response.url.map({ KSHTTPHeaderSanitizer.isSameOrigin(targetURL, $0) }) == true
+        else {
+            lock.withLock { failed = true }
+            completionHandler(nil)
+            return
+        }
+        let allowed = lock.withLock { () -> Bool in
+            guard redirectCount < maxRedirects else {
+                failed = true
+                return false
+            }
+            redirectCount += 1
+            return true
+        }
+        guard allowed else {
+            completionHandler(nil)
+            return
+        }
+        // Build a fresh request so Foundation never carries origin-scoped
+        // headers (Authorization, Cookie, Referer, custom API keys) across
+        // origins on redirect.
+        var next = URLRequest(url: targetURL)
+        next.httpMethod = "GET"
+        next.httpShouldHandleCookies = false
+        next.cachePolicy = .reloadIgnoringLocalAndRemoteCacheData
+        next.allHTTPHeaderFields = options.httpPlaylistHeaders(for: targetURL, rootURL: rootURL)
+        completionHandler(next)
+    }
+
+    func urlSession(_: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void)
+    {
+        let space = challenge.protectionSpace
+        let origin = KSHTTPHeaderSanitizer.canonicalOrigin(for: rootURL)
+        guard !space.isProxy(), origin?.scheme == "https", space.host.lowercased() == origin?.host,
+              space.port == origin?.port else {
+            completionHandler(.performDefaultHandling, nil)
+            return
+        }
+        if space.authenticationMethod == NSURLAuthenticationMethodClientCertificate, let clientCredential {
+            completionHandler(.useCredential, clientCredential)
+        } else if space.authenticationMethod == NSURLAuthenticationMethodServerTrust, let trust = space.serverTrust {
+            if options.skipsPlaylistTLSVerification {
+                completionHandler(.useCredential, URLCredential(trust: trust))
+            } else if let trustAnchors {
+                let trusted = SecTrustSetAnchorCertificates(trust, trustAnchors as CFArray) == errSecSuccess
+                    && SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess
+                    && SecTrustEvaluateWithError(trust, nil)
+                completionHandler(trusted ? .useCredential : .cancelAuthenticationChallenge,
+                                  trusted ? URLCredential(trust: trust) : nil)
+            } else {
+                completionHandler(.performDefaultHandling, nil)
+            }
+        } else {
+            completionHandler(.performDefaultHandling, nil)
+        }
+    }
+
+    func urlSession(_: URLSession, task _: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void)
+    {
+        let space = challenge.protectionSpace
+        if space.isProxy(), challenge.previousFailureCount == 0, let proxy, let user = proxy.user,
+           space.host.lowercased() == proxy.host?.lowercased(), space.port == (proxy.port ?? 80) {
+            completionHandler(.useCredential, URLCredential(user: user, password: proxy.password ?? "", persistence: .forSession))
+        } else {
+            completionHandler(.performDefaultHandling, nil)
+        }
+    }
+
+    func urlSession(_: URLSession, dataTask _: URLSessionDataTask, didReceive response: URLResponse,
+                    completionHandler: @escaping (URLSession.ResponseDisposition) -> Void)
+    {
+        guard let http = response as? HTTPURLResponse,
+              (200 ..< 300).contains(http.statusCode),
+              let finalURL = http.url,
+              hlsAllowsPlaylistURL(finalURL, forRootURL: rootURL)
+        else {
+            lock.withLock { failed = true }
+            completionHandler(.cancel)
+            return
+        }
+        lock.withLock { resolvedURL = finalURL }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let shouldCancel = lock.withLock { () -> Bool in
+            guard !failed, CACurrentMediaTime() < deadline, !item.isIOInterrupted(),
+                  receivedData.count + data.count <= limit
+            else {
+                failed = true
+                return true
+            }
+            receivedData.append(data)
+            return false
+        }
+        if shouldCancel {
+            dataTask.cancel()
+        }
+    }
+
+    func urlSession(_: URLSession, task _: URLSessionTask, didCompleteWithError error: Error?) {
+        if error != nil {
+            lock.withLock { failed = true }
+        }
+        finished.signal()
     }
 }
 
@@ -2512,9 +2848,20 @@ private func hlsLooksLikePlaylist(_ url: URL) -> Bool {
     }
 }
 
-/// Every variant URI in a master playlist, resolved against the URL the
-/// master was actually served from.
-private func hlsMediaPlaylistURLs(inMaster manifest: String, relativeTo baseURL: URL) -> [URL] {
+/// Enforces the root media URL's local/remote policy on any nested HLS playlist
+/// URL: a local (`file://`) root may only open `file://` playlists, and a
+/// remote root may only open `http://`/`https://` playlists.
+func hlsAllowsPlaylistURL(_ candidate: URL, forRootURL rootURL: URL) -> Bool {
+    guard let scheme = candidate.scheme?.lowercased() else { return false }
+    if rootURL.isFileURL {
+        return scheme == "file"
+    }
+    return scheme == "http" || scheme == "https"
+}
+
+/// Every variant URI in a master playlist that obeys `rootURL`'s local/remote
+/// policy, resolved against the URL the master was actually served from.
+func hlsMediaPlaylistURLs(inMaster manifest: String, relativeTo baseURL: URL, rootURL: URL) -> [URL] {
     var urls = [URL]()
     var sawStreamInfo = false
     for rawLine in manifest.split(whereSeparator: \.isNewline) {
@@ -2527,9 +2874,8 @@ private func hlsMediaPlaylistURLs(inMaster manifest: String, relativeTo baseURL:
         guard sawStreamInfo, !line.hasPrefix("#") else { continue }
         sawStreamInfo = false
         guard let url = URL(string: line, relativeTo: baseURL)?.absoluteURL else { continue }
-        switch url.scheme?.lowercased() {
-        case "http", "https", "file": urls.append(url)
-        default: break
+        if hlsAllowsPlaylistURL(url, forRootURL: rootURL) {
+            urls.append(url)
         }
     }
     return urls

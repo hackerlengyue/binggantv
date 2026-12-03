@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"image/png"
 	"io"
@@ -22,6 +23,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/ncruces/go-sqlite3"
 
+	"binggantv/internal/browser"
 	"binggantv/internal/i18n"
 	"binggantv/internal/model"
 	"binggantv/internal/source"
@@ -2851,5 +2853,316 @@ func focusWave3Input(t *testing.T, tt *ui.Tester, label string) {
 	}
 	if !tt.Focused(label) {
 		t.Fatalf("could not focus input %q", label)
+	}
+}
+
+func TestResolveRecentChannelMergeMembershipAndRoutes(t *testing.T) {
+	member := &model.Config{
+		ID:    "m1",
+		Title: "成员",
+		Type:  model.ConfigTypeBlank,
+		Channels: []model.Channel{{
+			model.KeyEntryID: "e1",
+			model.KeyName:    "Member Channel",
+			model.KeyURL:     "http://member.example/live.ts",
+		}},
+	}
+	mergedEntry := model.Channel{
+		model.KeyEntryID:       "e1",
+		model.KeyName:          "Merged Channel",
+		model.KeyURL:           "http://merged.example/live.ts",
+		model.KeyMergeSourceID: "m1",
+	}
+	mergedEntry.SetSubChannels([]model.Channel{{
+		model.KeyEntryID: "e2",
+		model.KeyName:    "Alternate",
+		model.KeyURL:     "http://alt.example/live.ts",
+	}})
+	merge := &model.Config{
+		ID:             "merge1",
+		Title:          "聚合",
+		Type:           model.ConfigTypeMerge,
+		MergeSourceIDs: []string{"m1"},
+		Channels:       []model.Channel{mergedEntry},
+	}
+	a := newApp()
+	a.setConfigs([]*model.Config{member, merge})
+
+	// A provenance ID that no longer names a merge member must not resolve: an
+	// imported or stale KeyMergeSourceID could otherwise hand back an unrelated
+	// source's route.
+	stale := model.Channel{
+		model.KeyEntryID:       "e1",
+		model.KeyMergeSourceID: "removed-member",
+		model.KeyName:          "Stale",
+		model.KeyURL:           "http://stale.example/live.ts",
+	}
+	got := a.resolveRecentChannel(model.RecentlyPlay{ConfigID: "merge1", Channel: stale})
+	if got.URL() != "http://stale.example/live.ts" {
+		t.Fatalf("stale merge provenance resolved to %q", got.URL())
+	}
+
+	// A live member route hydrates from the member playlist and keeps both the
+	// provenance and the merge-materialized alternate routes.
+	snapshot := model.Channel{
+		model.KeyEntryID:       "e1",
+		model.KeyMergeSourceID: "m1",
+		model.KeyName:          "Old",
+		model.KeyURL:           "http://old.example/live.ts",
+	}
+	got = a.resolveRecentChannel(model.RecentlyPlay{ConfigID: "merge1", Channel: snapshot})
+	if got.URL() != "http://member.example/live.ts" {
+		t.Fatalf("member route resolved to %q, want the member playlist URL", got.URL())
+	}
+	if got[model.KeyMergeSourceID] != "m1" {
+		t.Fatalf("merge provenance lost: %+v", got)
+	}
+	subs := got.SubChannels()
+	if len(subs) != 1 || subs[0].URL() != "http://alt.example/live.ts" {
+		t.Fatalf("alternate routes not preserved from the merged entry: %+v", subs)
+	}
+}
+
+func TestResolveRecentMergedChannelEmptyAlternatesAuthoritative(t *testing.T) {
+	member := &model.Config{
+		ID:    "m1",
+		Title: "成员",
+		Type:  model.ConfigTypeBlank,
+		Channels: []model.Channel{{
+			model.KeyEntryID: "e1",
+			model.KeyName:    "Member Channel",
+			model.KeyURL:     "http://member.example/live.ts",
+		}},
+	}
+	// Live merged entry has NO alternates (the last alternate was removed).
+	liveMerged := model.Channel{
+		model.KeyEntryID:       "e1",
+		model.KeyName:          "Merged Channel",
+		model.KeyURL:           "http://member.example/live.ts",
+		model.KeyMergeSourceID: "m1",
+	}
+	merge := &model.Config{
+		ID:             "merge1",
+		Title:          "聚合",
+		Type:           model.ConfigTypeMerge,
+		MergeSourceIDs: []string{"m1"},
+		Channels:       []model.Channel{liveMerged},
+	}
+	a := newApp()
+	a.setConfigs([]*model.Config{member, merge})
+
+	// Recent snapshot still carries the previously removed alternate.
+	recentSnapshot := model.Channel{
+		model.KeyEntryID:       "e1",
+		model.KeyMergeSourceID: "m1",
+		model.KeyName:          "Merged Channel",
+		model.KeyURL:           "http://old.example/live.ts",
+	}
+	recentSnapshot.SetSubChannels([]model.Channel{{
+		model.KeyEntryID: "removed-alt",
+		model.KeyName:    "Removed Alternate",
+		model.KeyURL:     "http://removed.example/live.ts",
+	}})
+
+	got := a.resolveRecentChannel(model.RecentlyPlay{ConfigID: "merge1", Channel: recentSnapshot})
+	if got.URL() != "http://member.example/live.ts" {
+		t.Fatalf("resolved URL = %q, want live member URL", got.URL())
+	}
+	if subs := got.SubChannels(); len(subs) != 0 {
+		t.Fatalf("removed alternate resurrected from recent snapshot: %+v", subs)
+	}
+}
+
+func TestUIStateRetryPreservesNewerCommit(t *testing.T) {
+	t.Run("unrelated kv_settings write allows retry", func(t *testing.T) {
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		a := newApp()
+		a.store = st
+		a.settings.language = "简体中文"
+		if err := a.persistUIState(); err != nil {
+			t.Fatalf("initial persistUIState: %v", err)
+		}
+
+		// Queue a debounced sidebar edit (within [minSidebarWidth, maxSidebarWidth]).
+		a.sidebarWidth = 240
+		a.scheduleUIStatePersist()
+		a.uiPersistMu.Lock()
+		a.stopSidebarPersistTimerLocked()
+		a.uiPersistMu.Unlock()
+
+		// Advance the shared revision via an unrelated key (ui_state_v1 unchanged).
+		if err := st.SetSetting(kvKeyQuickPlayHist, "[]"); err != nil {
+			t.Fatalf("SetSetting unrelated: %v", err)
+		}
+
+		if err := a.flushUIStatePersist(false); err != nil {
+			t.Fatalf("flushUIStatePersist after unrelated write: %v", err)
+		}
+		got, ok := a.reloadPersistedSettingsDTO()
+		if !ok {
+			t.Fatal("missing ui_state_v1 after retry")
+		}
+		if got.SidebarWidth != 240 {
+			t.Fatalf("SidebarWidth = %v, want 240 (debounced edit should survive unrelated write)", got.SidebarWidth)
+		}
+	})
+
+	t.Run("newer ui_state_v1 commit is never overwritten by stale retry", func(t *testing.T) {
+		st, err := store.Open(":memory:")
+		if err != nil {
+			t.Fatalf("open store: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+		a := newApp()
+		a.store = st
+		a.settings.language = "简体中文"
+		if err := a.persistUIState(); err != nil {
+			t.Fatalf("initial persistUIState: %v", err)
+		}
+
+		// Capture a stale debounced snapshot carrying the old language and a new sidebar width.
+		a.sidebarWidth = 295
+		a.scheduleUIStatePersist()
+		a.uiPersistMu.Lock()
+		a.stopSidebarPersistTimerLocked()
+		vol := 0.42
+		a.shutdownVolumeMerge = &vol
+		a.uiPersistMu.Unlock()
+
+		// Another window/handle commits a newer language change to ui_state_v1.
+		newerDTO, ok := a.reloadPersistedSettingsDTO()
+		if !ok {
+			t.Fatal("reload base dto failed")
+		}
+		newerDTO.Language = "English"
+		rawNewer, err := json.Marshal(newerDTO)
+		if err != nil {
+			t.Fatalf("marshal newer dto: %v", err)
+		}
+		if err := st.SetSetting(kvKeyUIState, string(rawNewer)); err != nil {
+			t.Fatalf("commit newer language: %v", err)
+		}
+
+		// Live flush must NOT overwrite the newer language with the stale DTO.
+		if err := a.flushUIStatePersist(false); err != nil {
+			t.Fatalf("live flushUIStatePersist: %v", err)
+		}
+		afterLive, ok := a.reloadPersistedSettingsDTO()
+		if !ok {
+			t.Fatal("reload after live flush failed")
+		}
+		if afterLive.Language != "English" {
+			t.Fatalf("stale retry overwrote newer language commit: got %q, want English", afterLive.Language)
+		}
+
+		// Closing flush with a pending shutdownVolumeMerge must merge ONLY volume and keep English.
+		if err := a.flushUIStatePersist(true); err != nil {
+			t.Fatalf("closing flushUIStatePersist: %v", err)
+		}
+		afterClose, ok := a.reloadPersistedSettingsDTO()
+		if !ok {
+			t.Fatal("reload after closing flush failed")
+		}
+		if afterClose.Language != "English" {
+			t.Fatalf("closing flush overwrote newer language commit: got %q, want English", afterClose.Language)
+		}
+		if afterClose.PlaybackVolume == nil || math.Abs(*afterClose.PlaybackVolume-0.42) > 1e-6 {
+			t.Fatalf("closing flush did not merge volume: got %v, want 0.42", afterClose.PlaybackVolume)
+		}
+	})
+}
+
+func TestStoreRestorePendingGuardsBrowserAndAsyncWrites(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newApp()
+	a.store = st
+	a.dispatchFn = func(fn func()) { fn() }
+
+	// 1. Bookmark write rejected at admission when storeRestorePending is true.
+	bs := a.browserState()
+	t.Cleanup(a.closeBrowserRuntime)
+	a.storeRestorePending.Store(true)
+	a.runBrowserBookmarkMutation(bs, "保存书签失败：", "书签已保存", func(db *store.Store) error {
+		_, err := db.UpsertBrowserBookmark(model.BrowserBookmark{Title: "Should Not Save", URL: "https://example.com/"})
+		return err
+	})
+	if bms, err := st.ListBrowserBookmarks(); err != nil || len(bms) != 0 {
+		t.Fatalf("bookmark written while storeRestorePending=true: %v %v", bms, err)
+	}
+	bs.mu.Lock()
+	writing := bs.bookmarkWriting
+	bs.mu.Unlock()
+	if writing {
+		t.Fatal("bookmarkWriting remained stuck after storeRestorePending admission rejection")
+	}
+
+	// 2. Browser add-to-config rejected at admission (both existing writable config and new config),
+	//    without leaving browserCreatingConfig wedged.
+	stream := browser.SniffedStream{URL: "https://example.com/live.m3u8", PageTitle: "Live"}
+	if err := a.browserAddStreamToConfig(stream); err == nil {
+		t.Fatal("browserAddStreamToConfig succeeded while storeRestorePending=true")
+	}
+	if a.browserCreatingConfig {
+		t.Fatal("browserCreatingConfig wedged after storeRestorePending rejection")
+	}
+
+	// 3. runStoreMutation skipped when storeRestorePending is true.
+	ran := false
+	a.runStoreMutation(func(*store.Store) func() {
+		ran = true
+		return nil
+	})
+	a.waitStoreWrites(time.Second)
+	if ran {
+		t.Fatal("runStoreMutation executed while storeRestorePending=true")
+	}
+
+	// 4. Async commitPreparedNewConfigAsync rechecks storeRestorePending under storeRestoreMu.RLock()
+	//    and clears browserCreatingConfig on rejection without writing to SQLite.
+	a2 := newApp()
+	a2.setConfigs(nil)
+	a2.store = st
+	started, release, jobs := make(chan struct{}), make(chan struct{}), make(chan func(), 1)
+	a2.dispatchFn = func(fn func()) { jobs <- fn }
+	t.Cleanup(func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		a2.waitStoreWrites(time.Second)
+	})
+	a2.testBeforeStoreWrite = func() {
+		close(started)
+		<-release
+	}
+	if err := a2.browserAddStreamToConfig(stream); err != nil {
+		t.Fatalf("browserAddStreamToConfig launch: %v", err)
+	}
+	if !a2.browserCreatingConfig {
+		t.Fatal("expected browserCreatingConfig=true while async create is in flight")
+	}
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("async new-config write did not reach barrier")
+	}
+	a2.storeRestorePending.Store(true)
+	close(release)
+	select {
+	case fn := <-jobs:
+		fn()
+	case <-time.After(3 * time.Second):
+		t.Fatal("async new-config rejection did not dispatch completion")
+	}
+	if a2.browserCreatingConfig {
+		t.Fatal("browserCreatingConfig was not cleared after storeRestorePending rejection under RLock")
+	}
+	if rows, err := st.ListConfigSummaries(); err != nil || len(rows) != 0 {
+		t.Fatalf("new config persisted during storeRestorePending: %v %v", rows, err)
 	}
 }

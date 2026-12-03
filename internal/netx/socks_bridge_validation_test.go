@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -552,4 +554,102 @@ func TestProxyConnectivityLeadingZeroPortWireEncoding(t *testing.T) {
 			t.Fatalf("SOCKS5 CONNECT wire port = %d, want 80", gotPort)
 		}
 	})
+}
+
+func TestDynamicProxyBridgeRejectsZonedIPv6ForUpstreamHTTPProxy(t *testing.T) {
+	for _, scheme := range []string{"http", "https"} {
+		for _, tc := range []struct {
+			name string
+			req  string
+		}{
+			{
+				name: "CONNECT",
+				req:  "CONNECT [fe80::1%25en0]:443 HTTP/1.1\r\nHost: [fe80::1%25en0]:443\r\n\r\n",
+			},
+			{
+				name: "GET",
+				req:  "GET http://[fe80::1%25en0]:8080/live.ts HTTP/1.1\r\nHost: [fe80::1%25en0]:8080\r\n\r\n",
+			},
+		} {
+			t.Run(scheme+"/"+tc.name, func(t *testing.T) {
+				upstreamLn, err := net.Listen("tcp", "127.0.0.1:0")
+				if err != nil {
+					t.Fatalf("listen upstream: %v", err)
+				}
+				defer upstreamLn.Close()
+				upstreamDialed := make(chan struct{}, 1)
+				go func() {
+					conn, err := upstreamLn.Accept()
+					if err == nil {
+						_ = conn.Close()
+						upstreamDialed <- struct{}{}
+					}
+				}()
+
+				proxyURL := &url.URL{
+					Scheme: scheme,
+					User:   url.UserPassword("proxy-user", "proxy-secret"),
+					Host:   upstreamLn.Addr().String(),
+				}
+				bridge := NewDynamicProxyBridge(func(*http.Request) (*url.URL, error) {
+					cp := *proxyURL
+					return &cp, nil
+				})
+				localProxy, err := bridge.Start()
+				if err != nil {
+					t.Fatalf("bridge.Start: %v", err)
+				}
+				defer func() { _ = bridge.Close() }()
+
+				pu, err := url.Parse(localProxy)
+				if err != nil {
+					t.Fatalf("parse local proxy %q: %v", localProxy, err)
+				}
+				conn, err := net.DialTimeout("tcp", pu.Host, 2*time.Second)
+				if err != nil {
+					t.Fatalf("dial bridge: %v", err)
+				}
+				defer conn.Close()
+				_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+				if _, err := io.WriteString(conn, tc.req); err != nil {
+					t.Fatalf("write request: %v", err)
+				}
+				resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: tc.name})
+				if err != nil {
+					t.Fatalf("read response: %v", err)
+				}
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusBadGateway {
+					t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusBadGateway)
+				}
+				select {
+				case <-upstreamDialed:
+					t.Fatal("upstream proxy was dialed for a zoned IPv6 target")
+				default:
+				}
+			})
+		}
+	}
+
+	// Direct guard in connectThroughProxy refuses zoned targets without writing to upstream.
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	pipeDeadline := time.Now().Add(time.Second)
+	_ = c1.SetDeadline(pipeDeadline)
+	_ = c2.SetDeadline(pipeDeadline)
+	wrote := make(chan []byte, 1)
+	go func() {
+		buf := make([]byte, 64)
+		n, _ := c2.Read(buf)
+		wrote <- buf[:n]
+	}()
+	proxyURL, _ := url.Parse("http://user:pass@proxy.example:8080")
+	if err := connectThroughProxy(c1, bufio.NewReader(c1), "[fe80::1%en0]:443", proxyURL); !errors.Is(err, errInvalidProxyConnectTarget) {
+		t.Fatalf("connectThroughProxy err = %v, want errInvalidProxyConnectTarget", err)
+	}
+	_ = c1.Close()
+	if got := <-wrote; len(got) != 0 {
+		t.Fatalf("connectThroughProxy wrote %q to upstream for zoned IPv6 target", string(got))
+	}
 }

@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestSecMediaRedirectDestinationPolicy(t *testing.T) {
@@ -498,3 +499,205 @@ func TestSecRestrictedDialGuardKeepsCustomRoundTripper(t *testing.T) {
 type secProxyRoundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f secProxyRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestSameOriginClientDropsHostOnSchemeRelativeRedirect(t *testing.T) {
+	client := SameOriginClient(&http.Client{})
+	if client.CheckRedirect == nil {
+		t.Fatal("SameOriginClient returned no redirect policy")
+	}
+	origin := httptest.NewRequest(http.MethodGet, "https://origin.example.test/start", nil)
+	redirect := httptest.NewRequest(http.MethodGet, "https://other.example.test/next", nil)
+	redirect.Host = "virtual.example.test"
+	redirect.Header.Set("Host", "virtual.example.test")
+	if err := client.CheckRedirect(redirect, []*http.Request{origin}); err != nil {
+		t.Fatalf("CheckRedirect: %v", err)
+	}
+	if redirect.Host != "" {
+		t.Fatalf("cross-origin redirect kept Host override %q", redirect.Host)
+	}
+	if value := redirect.Header.Get("Host"); value != "" {
+		t.Fatalf("cross-origin redirect kept Host header %q", value)
+	}
+
+	// A same-origin hop must keep the caller's virtual host.
+	same := httptest.NewRequest(http.MethodGet, "https://origin.example.test/next", nil)
+	same.Host = "virtual.example.test"
+	same.Header.Set("Host", "virtual.example.test")
+	if err := client.CheckRedirect(same, []*http.Request{origin}); err != nil {
+		t.Fatalf("CheckRedirect same origin: %v", err)
+	}
+	if same.Host != "virtual.example.test" {
+		t.Fatalf("same-origin redirect lost Host override %q", same.Host)
+	}
+}
+
+// TestSameOriginClientRestoresHostOnAbsoluteSameOriginRedirect is the P2-3
+// regression: net/http only carries req.Host across relative Location values,
+// so an absolute same-origin hop would otherwise send the URL host instead of
+// the caller's virtual-host override.
+func TestSameOriginClientRestoresHostOnAbsoluteSameOriginRedirect(t *testing.T) {
+	client := SameOriginClient(&http.Client{})
+	origin := httptest.NewRequest(http.MethodGet, "https://origin.example.test/start", nil)
+	origin.Host = "virtual.example.test"
+
+	redirect := httptest.NewRequest(http.MethodGet, "https://origin.example.test/next", nil)
+	redirect.Host = ""
+	if err := client.CheckRedirect(redirect, []*http.Request{origin}); err != nil {
+		t.Fatalf("CheckRedirect: %v", err)
+	}
+	if redirect.Host != "virtual.example.test" {
+		t.Fatalf("same-origin absolute redirect lost Host override: %q", redirect.Host)
+	}
+
+	cross := httptest.NewRequest(http.MethodGet, "https://other.example.test/next", nil)
+	cross.Host = "virtual.example.test"
+	if err := client.CheckRedirect(cross, []*http.Request{origin}); err != nil {
+		t.Fatalf("CheckRedirect cross origin: %v", err)
+	}
+	if cross.Host != "" {
+		t.Fatalf("cross-origin redirect kept Host override %q", cross.Host)
+	}
+}
+
+// TestSameOriginProxyRejectsDASHandSDPManifests pins Wave-7 HB-2: this proxy
+// can only rewrite HLS, so a DASH manifest or SDP session description must
+// fail closed instead of handing the player unproxied media URLs. A manifest
+// may hide its root behind a comment, a DOCTYPE, or a namespace prefix, and a
+// read boundary may split the preamble from the root; all of those must still
+// be detected. Ordinary binary segments, including a 206 slice, still pass
+// through untouched, and HEAD mirrors the GET rejection.
+func TestSameOriginProxyRejectsDASHandSDPManifests(t *testing.T) {
+	const mpd = `<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><Period/></MPD>`
+	const sdp = "v=0\r\no=- 0 0 IN IP4 127.0.0.1\r\ns=stream\r\n"
+	segment := make([]byte, 512)
+	for _, off := range []int{0, 188, 376} {
+		segment[off] = 0x47
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/manifest.mpd":
+			w.Header().Set("Content-Type", "application/dash+xml")
+			_, _ = io.WriteString(w, mpd)
+		case "/extensionless-dash":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = io.WriteString(w, mpd)
+		case "/commented-dash":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = io.WriteString(w, `<!-- leading comment --><MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><Period/></MPD>`)
+		case "/doctype-dash":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = io.WriteString(w, `<!DOCTYPE MPD [<!ENTITY x "y">]><MPD><Period/></MPD>`)
+		case "/prefixed-dash":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = io.WriteString(w, `<dash:MPD xmlns:dash="urn:mpeg:dash:schema:mpd:2011"><dash:Period/></dash:MPD>`)
+		case "/chunked-dash":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = io.WriteString(w, "                ")
+			_, _ = io.WriteString(w, "<")
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			time.Sleep(20 * time.Millisecond)
+			_, _ = io.WriteString(w, `MPD xmlns="urn:mpeg:dash:schema:mpd:2011"><Period/></MPD>`)
+		case "/typed-dash":
+			w.Header().Set("Content-Type", "application/dash+xml")
+			_, _ = io.WriteString(w, mpd)
+		case "/typed-sdp":
+			w.Header().Set("Content-Type", "application/sdp")
+			_, _ = io.WriteString(w, sdp)
+		case "/session.sdp":
+			w.Header().Set("Content-Type", "application/sdp")
+			_, _ = io.WriteString(w, sdp)
+		case "/extensionless-sdp":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			_, _ = io.WriteString(w, sdp)
+		case "/index.m3u8":
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = io.WriteString(w, "#EXTM3U\n#EXTINF:1,\nsegment.ts\n")
+		case "/segment.ts":
+			w.Header().Set("Content-Type", "video/mp2t")
+			http.ServeContent(w, r, "segment.ts", time.Time{}, bytes.NewReader(segment))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer upstream.Close()
+
+	do := func(t *testing.T, method, path, rangeHeader string) (*http.Response, []byte) {
+		t.Helper()
+		local, stop, err := StartSameOriginHTTPProxyWithOptions(t.Context(), upstream.URL+path, SameOriginProxyOptions{DisableSystemProxy: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(stop)
+		req := secProxyRequest(t, local)
+		req.Method = method
+		if rangeHeader != "" {
+			req.Header.Set("Range", rangeHeader)
+		}
+		resp, err := upstream.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return resp, body
+	}
+	get := func(t *testing.T, path, rangeHeader string) (*http.Response, []byte) {
+		t.Helper()
+		return do(t, http.MethodGet, path, rangeHeader)
+	}
+	head := func(t *testing.T, path string) (*http.Response, []byte) {
+		t.Helper()
+		return do(t, http.MethodHead, path, "")
+	}
+
+	for _, tc := range []struct{ name, path, message string }{
+		{"dash extension", "/manifest.mpd", "not supported"},
+		{"extensionless dash", "/extensionless-dash", "not supported"},
+		{"commented dash", "/commented-dash", "not supported"},
+		{"doctype dash", "/doctype-dash", "not supported"},
+		{"prefixed dash", "/prefixed-dash", "not supported"},
+		{"chunked preamble dash", "/chunked-dash", "not supported"},
+		{"sdp extension", "/session.sdp", "not supported"},
+		{"extensionless sdp", "/extensionless-sdp", "not supported"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, body := get(t, tc.path, "")
+			if resp.StatusCode != http.StatusBadGateway || !bytes.Contains(body, []byte(tc.message)) {
+				t.Fatalf("%s = HTTP %d %q; want 502 %q", tc.name, resp.StatusCode, body, tc.message)
+			}
+		})
+	}
+
+	// HEAD probes mirror the GET rejection instead of answering 200 with
+	// headers that promise a body the GET path would never forward.
+	for _, tc := range []struct{ name, path string }{
+		{"head dash extension", "/manifest.mpd"},
+		{"head sdp extension", "/session.sdp"},
+		{"head typed dash", "/typed-dash"},
+		{"head typed sdp", "/typed-sdp"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp, _ := head(t, tc.path)
+			if resp.StatusCode != http.StatusBadGateway {
+				t.Fatalf("%s = HTTP %d; want 502", tc.name, resp.StatusCode)
+			}
+		})
+	}
+
+	if resp, _ := head(t, "/segment.ts"); resp.StatusCode != http.StatusOK {
+		t.Fatalf("HEAD of a binary segment = HTTP %d; want 200", resp.StatusCode)
+	}
+	resp, body := get(t, "/index.m3u8", "")
+	if resp.StatusCode != http.StatusOK || !bytes.Contains(body, []byte("/p/")) || bytes.Contains(body, []byte("segment.ts\n")) {
+		t.Fatalf("HLS rewrite regressed: HTTP %d %q", resp.StatusCode, body)
+	}
+	resp, body = get(t, "/segment.ts", "bytes=0-187")
+	if resp.StatusCode != http.StatusPartialContent || !bytes.Equal(body, segment[:188]) || resp.Header.Get("Content-Range") == "" {
+		t.Fatalf("binary 206 regressed: HTTP %d, %d bytes", resp.StatusCode, len(body))
+	}
+}

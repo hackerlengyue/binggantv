@@ -3,11 +3,14 @@
 package epg
 
 import (
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"golang.org/x/sys/windows"
 )
 
 func TestOpenReadShareDeleteOnWindowsLongPath(t *testing.T) {
@@ -63,5 +66,50 @@ func TestICSReplaceWhileEarlierExportOpen(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
 		t.Fatalf("calendar staging leftovers: %v %v", entries, err)
+	}
+}
+
+func TestRequireRegularDiskHandleRejectsDirectoriesAndLinks(t *testing.T) {
+	dir := t.TempDir()
+	dirPath, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dirHandle, err := windows.CreateFile(
+		dirPath,
+		windows.FILE_READ_ATTRIBUTES,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(dirHandle)
+	if err := requireRegularDiskHandle(dirHandle); !errors.Is(err, errEPGNotRegularDisk) {
+		t.Fatalf("directory handle error = %v, want errEPGNotRegularDisk", err)
+	}
+
+	path := filepath.Join(dir, "guide.xmltv")
+	if err := os.WriteFile(path, []byte("<tv/>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	file, err := openReadShareDelete(path)
+	if err != nil {
+		t.Fatalf("regular guide rejected: %v", err)
+	}
+	defer file.Close()
+	if raw, err := io.ReadAll(file); err != nil || string(raw) != "<tv/>" {
+		t.Fatalf("guide read = %q, %v", raw, err)
+	}
+
+	// A final-component symlink must be opened as the link itself and then
+	// rejected, never followed to the target whose identity was validated.
+	link := filepath.Join(dir, "guide-link.xmltv")
+	if err := os.Symlink(path, link); err != nil {
+		t.Skipf("symlink creation unavailable: %v", err)
+	}
+	if linkFile, err := openReadShareDelete(link); err == nil {
+		linkFile.Close()
+		t.Fatal("reparse-point guide path was accepted")
 	}
 }

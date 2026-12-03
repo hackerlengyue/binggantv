@@ -17,6 +17,9 @@ class MEFilter {
     let timebase: Timebase
     private let isAudio: Bool
     private let options: KSOptions
+    /// Filters derived for this stream (rotation, deinterlacing). They stay
+    /// on the track so a retry or the next playlist item cannot inherit them.
+    private let additionalVideoFilters: [String]
     /// `params.ch_layout` is an owned deep copy, released by
     /// `uninitParams()`; struct-assigning an AVChannelLayout aliases its
     /// CUSTOM map and either double-frees it or reads freed memory.
@@ -26,11 +29,12 @@ class MEFilter {
         flush()
     }
 
-    public init(timebase: Timebase, isAudio: Bool, nominalFrameRate: Float, options: KSOptions) {
+    public init(timebase: Timebase, isAudio: Bool, nominalFrameRate: Float, options: KSOptions, additionalVideoFilters: [String] = []) {
         self.options = options
         self.timebase = timebase
         self.isAudio = isAudio
         self.nominalFrameRate = nominalFrameRate
+        self.additionalVideoFilters = additionalVideoFilters
     }
 
     /// Releases the owned channel layout and every other reference held in
@@ -104,7 +108,10 @@ class MEFilter {
         if isAudio {
             filters = options.audioFilters.joined(separator: ",")
         } else {
-            filters = options.videoFilterChain(softwareFrame: inputFrame.pointee.format != AV_PIX_FMT_VIDEOTOOLBOX.rawValue)
+            filters = options.videoFilterChain(
+                softwareFrame: inputFrame.pointee.format != AV_PIX_FMT_VIDEOTOOLBOX.rawValue,
+                additional: additionalVideoFilters
+            )
         }
         guard !filters.isEmpty else {
             if graph != nil { flush() }

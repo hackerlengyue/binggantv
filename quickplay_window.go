@@ -161,15 +161,25 @@ func (a *app) renderQuickPlayNetworkTab(c *ui.Context, rootHandle *ui.Handle) {
 		}
 
 		ui.Field(c.Key("qp-name-field"), tr("频道名称"), func() {
-			lobeInput(c.Key("qp-name"), &a.quickPlayName, tr("频道名称（可选）"), false, false)
+			if lobeInput(c.Key("qp-name"), &a.quickPlayName, tr("频道名称（可选）"), false, false).Submitted() {
+				a.submitQuickPlayNetwork()
+			}
 		})
 
 		ui.Row(c).FillWidth().Gap(12).Children(func() {
 			ui.Field(c.Key("qp-ua-field"), "User-Agent", func() {
-				a.cancelQuickPlayProbeOnEdit(lobeInput(c.Key("qp-ua"), &a.quickPlayUA, tr("Mozilla/5.0（可选）"), false, false))
+				in := lobeInput(c.Key("qp-ua"), &a.quickPlayUA, tr("Mozilla/5.0（可选）"), false, false)
+				a.cancelQuickPlayProbeOnEdit(in)
+				if in.Submitted() {
+					a.submitQuickPlayNetwork()
+				}
 			}).Grow(1).MinWidth(0)
 			ui.Field(c.Key("qp-ref-field"), "Referer", func() {
-				a.cancelQuickPlayProbeOnEdit(lobeInput(c.Key("qp-ref"), &a.quickPlayReferer, tr("https://example.com（可选）"), false, false))
+				in := lobeInput(c.Key("qp-ref"), &a.quickPlayReferer, tr("https://example.com（可选）"), false, false)
+				a.cancelQuickPlayProbeOnEdit(in)
+				if in.Submitted() {
+					a.submitQuickPlayNetwork()
+				}
 			}).Grow(1).MinWidth(0)
 		})
 
@@ -179,10 +189,18 @@ func (a *app) renderQuickPlayNetworkTab(c *ui.Context, rootHandle *ui.Handle) {
 
 		ui.Row(c).FillWidth().Gap(12).Children(func() {
 			ui.Field(c.Key("qp-http-field"), tr("HTTP 代理"), func() {
-				a.cancelQuickPlayProbeOnEdit(lobeInput(c.Key("qp-http-proxy"), &a.quickPlayHTTPProxy, tr("host:port（可选）"), false, false))
+				in := lobeInput(c.Key("qp-http-proxy"), &a.quickPlayHTTPProxy, tr("host:port（可选）"), false, false)
+				a.cancelQuickPlayProbeOnEdit(in)
+				if in.Submitted() {
+					a.submitQuickPlayNetwork()
+				}
 			}).Grow(1).MinWidth(0)
 			ui.Field(c.Key("qp-socks5-field"), tr("SOCKS5 代理"), func() {
-				a.cancelQuickPlayProbeOnEdit(lobeInput(c.Key("qp-socks5-proxy"), &a.quickPlaySOCKS5Proxy, tr("host:port（可选）"), false, false))
+				in := lobeInput(c.Key("qp-socks5-proxy"), &a.quickPlaySOCKS5Proxy, tr("host:port（可选）"), false, false)
+				a.cancelQuickPlayProbeOnEdit(in)
+				if in.Submitted() {
+					a.submitQuickPlayNetwork()
+				}
 			}).Grow(1).MinWidth(0)
 		})
 
@@ -270,7 +288,7 @@ func (a *app) renderQuickPlayNetworkTab(c *ui.Context, rootHandle *ui.Handle) {
 				fill := func() { a.fillQuickPlayRecord(rec) }
 				quickPlayHistoryRowButton(c.Key("qp-hist-name-"+rowID), rec.Name, fill, func() {
 					ui.Text(c, rec.Name).FontSize(13).FontWeight(500).TextColor(tk.Text).SingleLine()
-					ui.Text(c, rec.URL).FontSize(11).TextColor(tk.TextDescription).SingleLine()
+					ui.Text(c, redactDisplayURL(rec.URL)).FontSize(11).TextColor(tk.TextDescription).SingleLine()
 				})
 				action.Button(c.Key("qp-hist-fill-"+rowID), tr("填入"), action.ButtonProps{
 					Variant: action.Default,
@@ -1093,9 +1111,68 @@ func (a *app) refineQuickPlayDASHOutcome(ctx context.Context, client *http.Clien
 	return dash
 }
 
+// errQuickPlayRestrictedRedirect signals that a Quick Play probe redirect tried
+// to reach a restricted or non-HTTP destination.
+var errQuickPlayRestrictedRedirect = errors.New("quick play redirect to restricted destination")
+
+// quickPlayGuardedSourceClient wraps base with the same-origin credential strip,
+// destination redirect checks, and (for public entry hosts) post-DNS restricted
+// dial guard used by source fetches.
+func quickPlayGuardedSourceClient(base *http.Client, entryURL *url.URL) (*http.Client, func()) {
+	client := source.SameOriginClient(base)
+	cleanup := func() {}
+	entryHost := ""
+	if entryURL != nil {
+		entryHost = entryURL.Hostname()
+	}
+	initialRestricted := entryHost == "" || source.IsRestrictedMediaHost(entryHost)
+	redirectDenied := func(next *http.Request) bool {
+		if next == nil || next.URL == nil || next.URL.Opaque != "" {
+			return true
+		}
+		scheme := strings.ToLower(strings.TrimSpace(next.URL.Scheme))
+		if scheme != "http" && scheme != "https" {
+			return true
+		}
+		host := next.URL.Hostname()
+		if source.NormalizeMediaHost(host) == "" {
+			return true
+		}
+		if !initialRestricted {
+			return source.IsRestrictedMediaHost(host)
+		}
+		return !quickPlayAutoSniffAllowed(next.URL.String())
+	}
+	prevCheck := client.CheckRedirect
+	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if redirectDenied(next) {
+			return errQuickPlayRestrictedRedirect
+		}
+		if prevCheck != nil {
+			if err := prevCheck(next, via); err != nil {
+				return err
+			}
+		}
+		if redirectDenied(next) {
+			return errQuickPlayRestrictedRedirect
+		}
+		return nil
+	}
+	if !initialRestricted && !source.IsRestrictedDialGuarded(client) {
+		client = source.WithRestrictedDialGuard(client)
+		if source.IsRestrictedDialGuarded(client) {
+			cleanup = client.CloseIdleConnections
+		}
+	}
+	return client, cleanup
+}
+
 // quickPlayDASHManifestPayload performs the bounded confirmation request for a
 // manifest served under a generic XML or binary MIME type.
 func quickPlayDASHManifestPayload(ctx context.Context, client *http.Client, raw string, headers map[string]string) bool {
+	if !quickPlayAutoSniffAllowed(raw) {
+		return false
+	}
 	if client == nil {
 		client = http.DefaultClient
 	}
@@ -1105,9 +1182,11 @@ func quickPlayDASHManifestPayload(ctx context.Context, client *http.Client, raw 
 	if err != nil {
 		return false
 	}
+	guardedClient, cleanup := quickPlayGuardedSourceClient(client, req.URL)
+	defer cleanup()
 	source.ApplyHeaders(req, headers, "")
 	req.Header.Set("Accept", "application/dash+xml, application/xml;q=0.9, text/xml;q=0.8, */*;q=0.1")
-	resp, err := client.Do(req)
+	resp, err := guardedClient.Do(req)
 	if err != nil || resp == nil {
 		return false
 	}

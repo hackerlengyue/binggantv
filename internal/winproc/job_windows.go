@@ -94,9 +94,10 @@ func startInJob(cmd *exec.Cmd, required bool) (func(), error) {
 	}
 	release := sync.OnceFunc(func() { _ = windows.CloseHandle(job) })
 
+	origAttrs := cmd.SysProcAttr
 	var attrs syscall.SysProcAttr
-	if cmd.SysProcAttr != nil {
-		attrs = *cmd.SysProcAttr
+	if origAttrs != nil {
+		attrs = *origAttrs
 	}
 	attrs.CreationFlags |= windows.CREATE_SUSPENDED
 	cmd.SysProcAttr = &attrs
@@ -105,16 +106,19 @@ func startInJob(cmd *exec.Cmd, required bool) (func(), error) {
 	// not race assignment, thread resumption or reaping a failed start.
 	startDone := make(chan struct{})
 	runCancel := false
-	if cancel := cmd.Cancel; cancel != nil {
+	origCancel := cmd.Cancel
+	if origCancel != nil {
 		cmd.Cancel = func() error {
 			<-startDone
 			if !runCancel {
 				return os.ErrProcessDone
 			}
-			return cancel()
+			return origCancel()
 		}
 	}
 	if err := cmd.Start(); err != nil {
+		cmd.SysProcAttr = origAttrs
+		cmd.Cancel = origCancel
 		release()
 		close(startDone)
 		return nil, err

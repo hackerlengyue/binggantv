@@ -323,6 +323,111 @@ func dlnaDestinationURLAllowed(u *url.URL, allowPrivateLAN bool) bool {
 	return dlnaDestinationHostAllowed(u.Hostname(), allowPrivateLAN)
 }
 
+// dlnaNonHTTPTargetAllowed validates non-HTTP DLNA receiver/replay media targets.
+// Non-HTTP backends resolve hostnames directly without a dial-pinned proxy, so
+// hostname-based targets (which could DNS-rebind to loopback, link-local, or
+// cloud metadata addresses) are rejected while policy-approved IP literals stay
+// playable.
+func dlnaNonHTTPTargetAllowed(u *url.URL) bool {
+	if u == nil || u.Opaque != "" {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(u.Scheme)) {
+	case "rtsp", "rtsps", "rtmp", "rtmps", "rtp", "udp":
+	default:
+		return false
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return false
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	ip = ip.Unmap().WithZone("")
+	if ip.IsLoopback() {
+		return true
+	}
+	return dlnaDestinationAddrAllowed(ip, dlnaHostIsPrivateLAN(ip.String()))
+}
+
+func dlnaGuardStatusHasBody(code int) bool {
+	return code >= 200 && code != http.StatusNoContent && code != http.StatusNotModified
+}
+
+func dlnaGuardIsHLSMeta(mediaType, lowerPath string) bool {
+	return strings.Contains(mediaType, "mpegurl") ||
+		strings.HasSuffix(lowerPath, ".m3u8") ||
+		strings.HasSuffix(lowerPath, ".m3u")
+}
+
+func dlnaGuardIsDASHMeta(mediaType, lowerPath string) bool {
+	return strings.EqualFold(mediaType, "application/dash+xml") ||
+		strings.HasSuffix(lowerPath, ".mpd")
+}
+
+// dlnaGuardLooksLikeDASHPrefix reports whether body starts with a DASH MPD XML
+// document (including a truncated opening <MPD tag within a sniff prefix).
+func dlnaGuardLooksLikeDASHPrefix(body []byte) bool {
+	if quickPlayLooksLikeDASHManifest(body) {
+		return true
+	}
+	b := bytes.TrimPrefix(body, []byte{0xEF, 0xBB, 0xBF})
+	for {
+		b = bytes.TrimLeft(b, " \t\r\n")
+		switch {
+		case bytes.HasPrefix(b, []byte("<?")):
+			end := bytes.Index(b[2:], []byte("?>"))
+			if end < 0 {
+				return false
+			}
+			b = b[2+end+2:]
+		case bytes.HasPrefix(b, []byte("<!--")):
+			end := bytes.Index(b[4:], []byte("-->"))
+			if end < 0 {
+				return false
+			}
+			b = b[4+end+3:]
+		case bytes.HasPrefix(b, []byte("<!DOCTYPE")):
+			end := bytes.IndexByte(b[9:], '>')
+			if end < 0 {
+				return false
+			}
+			b = b[9+end+1:]
+		default:
+			if len(b) < 4 || b[0] != '<' {
+				return false
+			}
+			tag := b[1:]
+			// Allow an optional namespace prefix such as <mpd:MPD ...>.
+			if colon := bytes.IndexByte(tag, ':'); colon > 0 && colon < 32 {
+				validPrefix := true
+				for _, ch := range tag[:colon] {
+					if !((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-' || ch == '.') {
+						validPrefix = false
+						break
+					}
+				}
+				if validPrefix {
+					tag = tag[colon+1:]
+				}
+			}
+			if !bytes.HasPrefix(tag, []byte("MPD")) {
+				return false
+			}
+			if len(tag) == 3 {
+				return true
+			}
+			switch tag[3] {
+			case ' ', '\t', '\r', '\n', '>', '/':
+				return true
+			}
+			return false
+		}
+	}
+}
+
 type dlnaGuardDialFunc func(ctx context.Context, network, addr string) (net.Conn, error)
 type dlnaGuardLookupFunc func(ctx context.Context, network, host string) ([]netip.Addr, error)
 
@@ -470,139 +575,217 @@ func startDLNAGuardProxyWithPolicy(
 			http.Error(w, "forbidden target", http.StatusForbidden)
 			return
 		}
-		upReq, reqErr := http.NewRequestWithContext(req.Context(), req.Method, target, nil)
-		if reqErr != nil {
-			http.Error(w, "invalid upstream media URL", http.StatusBadGateway)
+		if dlnaGuardIsDASHMeta("", strings.ToLower(targetURL.Path)) {
+			http.Error(w, "upstream DASH manifest is not supported", http.StatusBadGateway)
 			return
 		}
-		source.ForwardHLSDeliveryDirectives(upReq.URL, req.URL.Query())
-		upReq.Header.Set("User-Agent", ua)
-		if rng := strings.TrimSpace(req.Header.Get("Range")); rng != "" {
-			upReq.Header.Set("Range", rng)
-			if ifRange := strings.TrimSpace(req.Header.Get("If-Range")); ifRange != "" {
-				upReq.Header.Set("If-Range", ifRange)
+		doUpstream := func(withRange bool) (*http.Response, error) {
+			upReq, reqErr := http.NewRequestWithContext(req.Context(), req.Method, target, nil)
+			if reqErr != nil {
+				return nil, reqErr
 			}
-			upReq.Header.Set("Accept-Encoding", "identity")
-		} else {
+			source.ForwardHLSDeliveryDirectives(upReq.URL, req.URL.Query())
+			upReq.Header.Set("User-Agent", ua)
+			if withRange {
+				if rng := strings.TrimSpace(req.Header.Get("Range")); rng != "" {
+					upReq.Header.Set("Range", rng)
+					if ifRange := strings.TrimSpace(req.Header.Get("If-Range")); ifRange != "" {
+						upReq.Header.Set("If-Range", ifRange)
+					}
+					upReq.Header.Set("Accept-Encoding", "identity")
+					return client.Do(upReq)
+				}
+			}
 			upReq.Header.Set("Accept-Encoding", "gzip")
+			return client.Do(upReq)
 		}
-		resp, doErr := client.Do(upReq)
-		if doErr != nil {
-			if errors.Is(doErr, errDLNAGuardBlocked) {
+		hadRange := strings.TrimSpace(req.Header.Get("Range")) != ""
+		for attempt := 0; attempt < 2; attempt++ {
+			resp, doErr := doUpstream(attempt == 0 && hadRange)
+			if doErr != nil {
+				if errors.Is(doErr, errDLNAGuardBlocked) {
+					http.Error(w, "forbidden target", http.StatusForbidden)
+					return
+				}
+				http.Error(w, "upstream media request failed", http.StatusBadGateway)
+				return
+			}
+			if resp.Request != nil && resp.Request.URL != nil && !dlnaDestinationURLAllowed(resp.Request.URL, allowPrivateLAN) {
+				_ = resp.Body.Close()
 				http.Error(w, "forbidden target", http.StatusForbidden)
 				return
 			}
-			http.Error(w, "upstream media request failed", http.StatusBadGateway)
-			return
-		}
-		defer func() { _ = resp.Body.Close() }()
-		if resp.Request != nil && resp.Request.URL != nil && !dlnaDestinationURLAllowed(resp.Request.URL, allowPrivateLAN) {
-			http.Error(w, "forbidden target", http.StatusForbidden)
-			return
-		}
-		if req.Method == http.MethodHead {
-			for _, h := range []string{"Content-Type", "Content-Length", "Accept-Ranges", "ETag", "Last-Modified"} {
+			ct := resp.Header.Get("Content-Type")
+			mediaType := netx.HTTPMediaType(ct)
+			finalURL := targetURL
+			if resp.Request != nil && resp.Request.URL != nil {
+				finalURL = resp.Request.URL
+			}
+			lowerPath := strings.ToLower(finalURL.Path)
+			if dlnaGuardIsDASHMeta(mediaType, lowerPath) {
+				_ = resp.Body.Close()
+				http.Error(w, "upstream DASH manifest is not supported", http.StatusBadGateway)
+				return
+			}
+			if req.Method == http.MethodHead {
+				for _, h := range []string{"Content-Type", "Content-Length", "Accept-Ranges", "ETag", "Last-Modified"} {
+					if v := resp.Header.Get(h); v != "" {
+						w.Header().Set(h, v)
+					}
+				}
+				w.WriteHeader(resp.StatusCode)
+				_ = resp.Body.Close()
+				return
+			}
+			if !dlnaGuardStatusHasBody(resp.StatusCode) {
+				for _, h := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"} {
+					if v := resp.Header.Get(h); v != "" {
+						w.Header().Set(h, v)
+					}
+				}
+				w.WriteHeader(resp.StatusCode)
+				_ = resp.Body.Close()
+				return
+			}
+			netx.NormalizeIdentityContentEncoding(resp)
+			isPlaylist := dlnaGuardIsHLSMeta(mediaType, lowerPath)
+			if resp.StatusCode == http.StatusPartialContent && isPlaylist {
+				_ = resp.Body.Close()
+				if attempt == 0 && hadRange {
+					continue
+				}
+				http.Error(w, "upstream partial HLS playlist rejected", http.StatusBadGateway)
+				return
+			}
+			if netx.HasGzipEncoding(resp) {
+				if resp.StatusCode == http.StatusPartialContent {
+					_ = resp.Body.Close()
+					if attempt == 0 && hadRange {
+						continue
+					}
+					http.Error(w, "upstream media request failed", http.StatusBadGateway)
+					return
+				}
+				if decErr := netx.DecodeGzipResponse(resp); decErr != nil {
+					_ = resp.Body.Close()
+					http.Error(w, "upstream media request failed", http.StatusBadGateway)
+					return
+				}
+			} else if netx.HasContentEncoding(resp) {
+				_ = resp.Body.Close()
+				http.Error(w, "upstream media encoding unsupported", http.StatusBadGateway)
+				return
+			}
+
+			buf := make([]byte, 64)
+			n, _ := io.ReadFull(resp.Body, buf)
+			prefix := buf[:n]
+			trimmed := bytes.TrimLeft(bytes.TrimPrefix(prefix, []byte{0xEF, 0xBB, 0xBF}), " \t\r\n")
+			if bytes.HasPrefix(trimmed, []byte("<")) || strings.EqualFold(mediaType, "application/xml") || strings.EqualFold(mediaType, "text/xml") {
+				more := make([]byte, 4096-len(prefix))
+				m, _ := io.ReadFull(resp.Body, more)
+				if m > 0 {
+					prefix = append(prefix, more[:m]...)
+				}
+			}
+			if dlnaGuardLooksLikeDASHPrefix(prefix) {
+				_ = resp.Body.Close()
+				http.Error(w, "upstream DASH manifest is not supported", http.StatusBadGateway)
+				return
+			}
+			if !isPlaylist && (bytes.HasPrefix(trimmed, []byte("#EXTM3U")) ||
+				(resp.StatusCode == http.StatusPartialContent && (bytes.HasPrefix(trimmed, []byte("#EXT-X-")) || bytes.HasPrefix(trimmed, []byte("#EXTINF:"))))) {
+				isPlaylist = true
+			}
+			if isPlaylist {
+				if resp.StatusCode == http.StatusPartialContent {
+					_ = resp.Body.Close()
+					if attempt == 0 && hadRange {
+						continue
+					}
+					http.Error(w, "upstream partial HLS playlist rejected", http.StatusBadGateway)
+					return
+				}
+				var body strings.Builder
+				_, _ = body.Write(prefix)
+				limit := int64(maxDLNAGuardPlaylistBytes+1) - int64(len(prefix))
+				_, cpErr := io.Copy(&body, io.LimitReader(resp.Body, limit))
+				_ = resp.Body.Close()
+				if cpErr != nil || body.Len() > maxDLNAGuardPlaylistBytes {
+					http.Error(w, "upstream HLS playlist read failed", http.StatusBadGateway)
+					return
+				}
+				text := body.String()
+				if dlnaGuardLooksLikeDASHPrefix([]byte(text)) {
+					http.Error(w, "upstream DASH manifest is not supported", http.StatusBadGateway)
+					return
+				}
+				if strings.Contains(text, "#EXTM3U") {
+					if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+						http.Error(w, "upstream HLS playlist status rejected", http.StatusBadGateway)
+						return
+					}
+					batch := allowed.NewBatch()
+					rewritten, rwErr := source.RewriteProxyHLSPlaylistWithVariablesBoundedErr(
+						text,
+						finalURL,
+						inherited,
+						maxDLNAGuardPlaylistBytes,
+						func(absURL, ext string, childVars source.HLSVariables) (string, error) {
+							childURL, cErr := url.Parse(absURL)
+							if cErr != nil || !dlnaDestinationURLAllowed(childURL, allowPrivateLAN) {
+								return "", errDLNAGuardBlocked
+							}
+							childTok, regErr := batch.Register(absURL, childVars)
+							if regErr != nil {
+								return "", regErr
+							}
+							return "http://" + baseAddr + "/p/" + childTok + ext, nil
+						},
+					)
+					if rwErr != nil {
+						batch.Abort()
+						if errors.Is(rwErr, errDLNAGuardBlocked) {
+							http.Error(w, "forbidden target", http.StatusForbidden)
+							return
+						}
+						http.Error(w, "upstream HLS playlist rewrite failed", http.StatusBadGateway)
+						return
+					}
+					if cErr := batch.Commit(); cErr != nil {
+						batch.Abort()
+						http.Error(w, "upstream HLS playlist rewrite failed", http.StatusBadGateway)
+						return
+					}
+					w.Header().Set("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8")
+					w.Header().Set("Cache-Control", "no-store")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, rewritten)
+					return
+				}
+				if ct != "" {
+					w.Header().Set("Content-Type", ct)
+				}
+				w.WriteHeader(resp.StatusCode)
+				_, _ = io.WriteString(w, text)
+				return
+			}
+			for _, h := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"} {
 				if v := resp.Header.Get(h); v != "" {
 					w.Header().Set(h, v)
 				}
 			}
 			w.WriteHeader(resp.StatusCode)
-			return
-		}
-		netx.NormalizeIdentityContentEncoding(resp)
-		if netx.HasGzipEncoding(resp) && resp.StatusCode == http.StatusOK {
-			if decErr := netx.DecodeGzipResponse(resp); decErr != nil {
-				http.Error(w, "upstream media request failed", http.StatusBadGateway)
-				return
-			}
-		}
-		ct := resp.Header.Get("Content-Type")
-		mediaType := netx.HTTPMediaType(ct)
-		finalURL := targetURL
-		if resp.Request != nil && resp.Request.URL != nil {
-			finalURL = resp.Request.URL
-		}
-		lowerPath := strings.ToLower(finalURL.Path)
-		isPlaylist := strings.Contains(mediaType, "mpegurl") ||
-			strings.HasSuffix(lowerPath, ".m3u8") || strings.HasSuffix(lowerPath, ".m3u")
-
-		var prefix []byte
-		if !isPlaylist && resp.StatusCode == http.StatusOK && !netx.HasContentEncoding(resp) {
-			buf := make([]byte, 64)
-			n, _ := io.ReadFull(resp.Body, buf)
-			prefix = buf[:n]
-			trimmed := bytes.TrimLeft(bytes.TrimPrefix(prefix, []byte{0xEF, 0xBB, 0xBF}), " \t\r\n")
-			if bytes.HasPrefix(trimmed, []byte("#EXTM3U")) {
-				isPlaylist = true
-			}
-		}
-		if isPlaylist && resp.StatusCode == http.StatusOK {
-			var body strings.Builder
-			_, _ = body.Write(prefix)
-			limit := int64(maxDLNAGuardPlaylistBytes+1) - int64(len(prefix))
-			if _, cpErr := io.Copy(&body, io.LimitReader(resp.Body, limit)); cpErr != nil || body.Len() > maxDLNAGuardPlaylistBytes {
-				http.Error(w, "upstream HLS playlist read failed", http.StatusBadGateway)
-				return
-			}
-			text := body.String()
-			if strings.Contains(text, "#EXTM3U") {
-				batch := allowed.NewBatch()
-				rewritten, rwErr := source.RewriteProxyHLSPlaylistWithVariablesBoundedErr(
-					text,
-					finalURL,
-					inherited,
-					maxDLNAGuardPlaylistBytes,
-					func(absURL, ext string, childVars source.HLSVariables) (string, error) {
-						childURL, cErr := url.Parse(absURL)
-						if cErr != nil || !dlnaDestinationURLAllowed(childURL, allowPrivateLAN) {
-							return "", errDLNAGuardBlocked
-						}
-						childTok, regErr := batch.Register(absURL, childVars)
-						if regErr != nil {
-							return "", regErr
-						}
-						return "http://" + baseAddr + "/p/" + childTok + ext, nil
-					},
-				)
-				if rwErr != nil {
-					batch.Abort()
-					if errors.Is(rwErr, errDLNAGuardBlocked) {
-						http.Error(w, "forbidden target", http.StatusForbidden)
-						return
-					}
-					http.Error(w, "upstream HLS playlist rewrite failed", http.StatusBadGateway)
+			if len(prefix) > 0 {
+				if _, wErr := w.Write(prefix); wErr != nil {
+					_ = resp.Body.Close()
 					return
 				}
-				if cErr := batch.Commit(); cErr != nil {
-					batch.Abort()
-					http.Error(w, "upstream HLS playlist rewrite failed", http.StatusBadGateway)
-					return
-				}
-				w.Header().Set("Content-Type", "application/vnd.apple.mpegurl; charset=utf-8")
-				w.Header().Set("Cache-Control", "no-store")
-				w.WriteHeader(http.StatusOK)
-				_, _ = io.WriteString(w, rewritten)
-				return
 			}
-			if ct != "" {
-				w.Header().Set("Content-Type", ct)
-			}
-			w.WriteHeader(http.StatusOK)
-			_, _ = io.WriteString(w, text)
+			_, _ = io.Copy(w, resp.Body)
+			_ = resp.Body.Close()
 			return
 		}
-		for _, h := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "ETag", "Last-Modified"} {
-			if v := resp.Header.Get(h); v != "" {
-				w.Header().Set(h, v)
-			}
-		}
-		w.WriteHeader(resp.StatusCode)
-		if len(prefix) > 0 {
-			if _, wErr := w.Write(prefix); wErr != nil {
-				return
-			}
-		}
-		_, _ = io.Copy(w, resp.Body)
 	})
 
 	srv := &http.Server{
@@ -915,9 +1098,9 @@ func (a *app) dlnaReceiverOnReceive(myGen uint64) func(dlna.ReceivedMedia) {
 					return
 				}
 				playURL := u
-				if !dlnaHostIsLoopback(host) {
-					allowPrivateLAN := dlnaHostIsPrivateLAN(host)
-					if scheme == "http" || scheme == "https" {
+				if scheme == "http" || scheme == "https" {
+					if !dlnaHostIsLoopback(host) {
+						allowPrivateLAN := dlnaHostIsPrivateLAN(host)
 						if !dlnaDestinationURLAllowed(parsed, allowPrivateLAN) {
 							return
 						}
@@ -941,12 +1124,12 @@ func (a *app) dlnaReceiverOnReceive(myGen uint64) func(dlna.ReceivedMedia) {
 						// publishes only after both generations are revalidated.
 						a.startDLNAReceivedCastGuardAsync(myGen, media, u, title, play)
 						return
-					} else if host == "" || !dlnaDestinationHostAllowed(host, allowPrivateLAN) {
-						return
-					} else {
-						a.stopDLNAGuardProxy()
 					}
+					a.stopDLNAGuardProxy()
 				} else {
+					if !dlnaNonHTTPTargetAllowed(parsed) {
+						return
+					}
 					a.stopDLNAGuardProxy()
 				}
 				a.applyDLNAReceivedCast(myGen, media, u, playURL, title, play)
@@ -3117,6 +3300,7 @@ func (a *app) performResetSettings() {
 			a.setNotice(a.locText("恢复默认设置失败：")+err.Error(), true)
 			return
 		}
+		a.recordCommittedUIState("", false)
 	}
 	prevSettings := a.settings
 	prevPlayerVol := a.player.volume
@@ -4020,7 +4204,7 @@ func (a *app) runTrackedBackupImport(st *store.Store, inPath string, mode store.
 }
 
 func readBackupFile(path string) ([]byte, error) {
-	file, err := os.Open(path)
+	file, err := openBackupFileForRead(path)
 	if err != nil {
 		return nil, err
 	}
@@ -4028,6 +4212,12 @@ func readBackupFile(path string) ([]byte, error) {
 	info, err := file.Stat()
 	if err != nil {
 		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		// A directory, FIFO or device can open successfully and then block the
+		// restore's read (FIFO with no writer) or fail halfway; a backup is a
+		// regular file.
+		return nil, errors.New("备份文件必须是普通文件")
 	}
 	if info.Size() > store.MaxBackupBytes {
 		return nil, store.ErrBackupTooLarge
@@ -4946,6 +5136,21 @@ func validateUserProxyHost(raw string) (string, error) {
 	return unwrapped, nil
 }
 
+var supportedUserProxyTypes = []string{"HTTP", "HTTPS", "SOCKS5", "SOCKS5H"}
+
+func normalizeUserProxyType(raw string) string {
+	switch strings.ToUpper(strings.TrimSpace(raw)) {
+	case "HTTPS":
+		return "HTTPS"
+	case "SOCKS5":
+		return "SOCKS5"
+	case "SOCKS5H":
+		return "SOCKS5H"
+	default:
+		return "HTTP"
+	}
+}
+
 func (a *app) saveUserProxyForm() {
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	// Captured before the save clears it: an edit of an existing named proxy leaves
@@ -4965,10 +5170,7 @@ func (a *app) saveUserProxyForm() {
 		a.proxyFormErr = tr(hostErr.Error())
 		return
 	}
-	pType := strings.ToUpper(strings.TrimSpace(a.proxyFormType))
-	if pType != "SOCKS5" {
-		pType = "HTTP"
-	}
+	pType := normalizeUserProxyType(a.proxyFormType)
 	seq := int64(len(a.userProxies))
 	if a.proxyEditID != "" {
 		if idx := slices.IndexFunc(a.userProxies, func(x model.UserProxy) bool { return x.ID == a.proxyEditID }); idx >= 0 {
@@ -5111,13 +5313,24 @@ func (a *app) deleteUserProxy(id string) {
 		a.applyDeletedProxy(id, nil, nil)
 		return
 	}
+	hydrated := make(map[string]bool, len(a.channelsLoaded))
+	for cfgID, ok := range a.channelsLoaded {
+		if ok {
+			hydrated[cfgID] = true
+		}
+	}
 	a.runStoreMutation(func(st *store.Store) func() {
 		revs, err := st.DeleteUserProxyWithRevs(id)
-		loaded := make(map[string]*model.Config, len(revs))
-		for key := range revs {
-			if cfg, e := st.GetConfig(key); e == nil {
-				cfg.NormalizeDefaults()
-				loaded[key] = cfg
+		loaded := make(map[string]*model.Config, len(hydrated))
+		if err == nil {
+			for key := range revs {
+				if !hydrated[key] {
+					continue
+				}
+				if cfg, e := st.GetConfig(key); e == nil {
+					cfg.NormalizeDefaults()
+					loaded[key] = cfg
+				}
 			}
 		}
 		return func() {
@@ -5548,7 +5761,7 @@ func (a *app) renderAPTVSettingsAdvanced(c *ui.Context) {
 							Variant: action.Default,
 							Size:    theme.Small,
 						}).Clicked() {
-							if out, err := netx.EvaluateUAExpr(a.settings.customUserAgent, nil, netx.DefaultMaxUAOutputLen); err == nil {
+							if out, err := previewUserAgentValue(a.settings.customUserAgent); err == nil {
 								a.uaPreviewResult = out
 							} else {
 								a.uaPreviewResult = tr("表达式错误：") + err.Error()
@@ -5659,14 +5872,12 @@ func (a *app) renderAPTVSettingsAdvanced(c *ui.Context) {
 			// A named line owns the address: show host:port read-only (never expose raw
 			// credentials in Settings text).
 			if p, ok := a.userProxyByID(a.settings.selectProxyID); ok {
-				scheme := strings.ToLower(strings.TrimSpace(p.Type))
-				if scheme == "" {
-					scheme = "http"
-				}
+				pType := normalizeUserProxyType(p.Type)
+				scheme := strings.ToLower(pType)
 				displayAddr := scheme + "://" + net.JoinHostPort(strings.Trim(strings.TrimSpace(p.Host), "[]"), strings.TrimSpace(p.Port))
 				ui.Column(c).FillWidth().Padding(0, 14, 12, 14).Gap(6).Children(func() {
 					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-						lobeTag(c, p.Type, display.TagInfo, display.TagFilled)
+						lobeTag(c, pType, display.TagInfo, display.TagFilled)
 						ui.Text(c, displayAddr).FontSize(12).TextColor(tk.TextSecondary).MinWidth(0).Shrink(1).SingleLine()
 						if strings.TrimSpace(p.Username) != "" || strings.TrimSpace(p.Password) != "" {
 							lobeTag(c, tr("已认证"), "", display.TagFilled)
@@ -5679,7 +5890,7 @@ func (a *app) renderAPTVSettingsAdvanced(c *ui.Context) {
 			prevAddr := a.settings.customProxyAddr
 			ui.Column(c).FillWidth().Padding(0, 14, 12, 14).Gap(6).Children(func() {
 				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-					lobeSelectString(c.Key("set-proxy-type"), &a.settings.customProxyType, []string{"HTTP", "SOCKS5"}, 110, false)
+					lobeSelectString(c.Key("set-proxy-type"), &a.settings.customProxyType, supportedUserProxyTypes, 120, false)
 					ui.Column(c).Grow(1).MinWidth(0).Children(func() {
 						lobeInput(c.Key("set-proxy-addr"), &a.settings.customProxyAddr, "host:port", false, customProxyErr != "")
 					})
@@ -5711,7 +5922,7 @@ func (a *app) renderAPTVSettingsAdvanced(c *ui.Context) {
 					ui.Row(c).FillWidth().MinWidth(0).AlignItems(ui.Center).Gap(6).Children(func() {
 						ui.Text(c, p.DisplayName()).FontSize(13).FontWeight(500).TextColor(tk.Text).
 							MinWidth(0).Shrink(1).SingleLine()
-						lobeTag(c, p.Type, display.TagInfo, display.TagFilled)
+						lobeTag(c, normalizeUserProxyType(p.Type), display.TagInfo, display.TagFilled)
 					})
 					// The test result rides beside host:port on the metadata line, shrinking
 					// and eliding instead of pushing the row past a narrow window (Agy #2 P2-7).
@@ -5741,7 +5952,7 @@ func (a *app) renderAPTVSettingsAdvanced(c *ui.Context) {
 					a.proxyEditID = p.ID
 					a.proxyEditCanonical = true
 					a.proxyFormName = p.Name
-					a.proxyFormType = p.Type
+					a.proxyFormType = normalizeUserProxyType(p.Type)
 					a.proxyFormHost = p.Host
 					a.proxyFormPort = p.Port
 					a.proxyFormUser = p.Username
@@ -5830,6 +6041,21 @@ func (a *app) renderAPTVSettingsAdvanced(c *ui.Context) {
 			ui.Text(c, lanAddr).FontSize(12).TextColor(tk.TextSecondary).SingleLine()
 		})
 	})
+}
+
+// previewUserAgentValue previews a User-Agent input using the same validation
+// and plain-vs-expression rules as runtime header resolution: control runes are
+// rejected first, plain UAs without expression syntax are returned literally,
+// and EvaluateUAExpr runs only when expression syntax is present.
+func previewUserAgentValue(raw string) (string, error) {
+	if err := netx.ValidateUAExpr(raw); err != nil {
+		return "", err
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !netx.HasUAExpressionSyntax(trimmed) {
+		return trimmed, nil
+	}
+	return netx.EvaluateUAExpr(trimmed, nil, netx.DefaultMaxUAOutputLen)
 }
 
 func (a *app) testSubtitleTranslationAsync() {
@@ -6701,7 +6927,11 @@ func (a *app) renderSettingsSubSheets(c *ui.Context) {
 					// the real values.
 					a.settings.subMainFontSize = min(mainSz, previewMaxFont)
 					a.settings.subOrigFontSize = min(origSz, previewMaxFont)
-					a.renderSubtitleBubbleWithFullscreen(c, "Breaking news live tonight", "今晚直播突发新闻", false)
+					original := "Breaking news live tonight"
+					if i18n.ResolveLanguage(a.settings.language) == i18n.LangEn {
+						original = "今晚直播突发新闻"
+					}
+					a.renderSubtitleBubbleWithFullscreen(c, original, tr("今晚直播突发新闻"), false)
 					a.settings.subMainFontSize = mainSz
 					a.settings.subOrigFontSize = origSz
 				})
@@ -6998,7 +7228,7 @@ func (a *app) renderSettingsSubSheets(c *ui.Context) {
 								nameIn = lobeInput(c.Key("uproxy-name"), &a.proxyFormName, tr("例如：香港线路（可选）"), false, false)
 							}).Grow(1).MinWidth(0)
 							ui.Field(c.Key("f-uproxy-type"), tr("类型"), func() {
-								typeChanged = lobeSelectString(c.Key("uproxy-type"), &a.proxyFormType, []string{"HTTP", "SOCKS5"}, 110, false)
+								typeChanged = lobeSelectString(c.Key("uproxy-type"), &a.proxyFormType, supportedUserProxyTypes, 120, false)
 							}).Shrink(0)
 						})
 						ui.Row(c).FillWidth().Gap(10).Children(func() {

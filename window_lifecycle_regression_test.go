@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -318,5 +319,223 @@ func TestNativePiPTransportControlsFiniteCaptionCapture(t *testing.T) {
 	a.applyNativeSnapshot(surf, req, playing)
 	if !a.player.playing || a.player.subSession == nil || a.player.subSession == old || !a.player.subSessionFinite {
 		t.Errorf("PiP Play did not create a new finite caption session: playing=%v fresh=%v", a.player.playing, a.player.subSession != nil && a.player.subSession != old)
+	}
+}
+
+type fakeMiniModeWindow struct {
+	bounds           mygo.Rectangle
+	fullScreen       bool
+	maximized        bool
+	unmaximizeClears bool
+	restoreClears    bool
+	unmaximizeCalls  int
+	restoreCalls     int
+	setBoundsCalls   int
+	setSizeCalls     int
+	alwaysOnTop      bool
+}
+
+func (f *fakeMiniModeWindow) Bounds() mygo.Rectangle     { return f.bounds }
+func (f *fakeMiniModeWindow) IsFullScreen() bool         { return f.fullScreen }
+func (f *fakeMiniModeWindow) IsMaximized() bool          { return f.maximized }
+func (f *fakeMiniModeWindow) SetMinimumSize(int, int)    {}
+func (f *fakeMiniModeWindow) SetBounds(r mygo.Rectangle) { f.bounds = r; f.setBoundsCalls++ }
+func (f *fakeMiniModeWindow) SetSize(w, h int) {
+	f.bounds.Width, f.bounds.Height = w, h
+	f.setSizeCalls++
+}
+func (f *fakeMiniModeWindow) SetAlwaysOnTop(v bool) { f.alwaysOnTop = v }
+func (f *fakeMiniModeWindow) Invalidate()           {}
+func (f *fakeMiniModeWindow) Maximize()             { f.maximized = true }
+func (f *fakeMiniModeWindow) Unmaximize() {
+	f.unmaximizeCalls++
+	if f.unmaximizeClears {
+		f.maximized = false
+	}
+}
+func (f *fakeMiniModeWindow) Restore() {
+	f.restoreCalls++
+	if f.restoreClears {
+		f.maximized = false
+	}
+}
+
+func TestMiniUnmaximizeFallbackAbortsWhenStillMaximized(t *testing.T) {
+	t.Run("remains maximized on GTK-like Restore", func(t *testing.T) {
+		a := newApp()
+		win := &mygo.Window{}
+		fake := &fakeMiniModeWindow{
+			bounds:    mygo.Rectangle{X: 0, Y: 0, Width: 1920, Height: 1080},
+			maximized: true,
+		}
+		wm := &windowManager{
+			app:                        a,
+			playerWin:                  win,
+			playerMiniWindowOverride:   fake,
+			pendingMiniAfterUnmaximize: true,
+		}
+		wm.handlePlayerMiniUnmaximizeTimeout(win)
+		if a.player.miniMode {
+			t.Fatal("entered Mini mode while window was still maximized")
+		}
+		if fake.alwaysOnTop || fake.setBoundsCalls != 0 || fake.setSizeCalls != 0 {
+			t.Fatalf("mutated maximized window geometry/pin state: alwaysOnTop=%v setBounds=%d setSize=%d",
+				fake.alwaysOnTop, fake.setBoundsCalls, fake.setSizeCalls)
+		}
+		if wm.pendingMiniAfterUnmaximize {
+			t.Fatal("pendingMiniAfterUnmaximize remained wedged after fallback abort")
+		}
+	})
+
+	t.Run("enters Mini once Restore clears maximized state", func(t *testing.T) {
+		a := newApp()
+		win := &mygo.Window{}
+		fake := &fakeMiniModeWindow{
+			bounds:        mygo.Rectangle{X: 100, Y: 100, Width: 1280, Height: 720},
+			maximized:     true,
+			restoreClears: true,
+		}
+		wm := &windowManager{
+			app:                        a,
+			playerWin:                  win,
+			playerMiniWindowOverride:   fake,
+			pendingMiniAfterUnmaximize: true,
+		}
+		wm.handlePlayerMiniUnmaximizeTimeout(win)
+		if !a.player.miniMode || !fake.alwaysOnTop {
+			t.Fatalf("did not complete Mini mode after unmaximize succeeded: mini=%v alwaysOnTop=%v",
+				a.player.miniMode, fake.alwaysOnTop)
+		}
+	})
+}
+
+func TestClosingFromMiniPreservesNativePixelBounds(t *testing.T) {
+	normalRect := mygo.Rectangle{X: 100, Y: 120, Width: 1280, Height: 720}
+	preMiniState := mygo.WindowState{
+		X: 100, Y: 120, Width: 1280, Height: 720,
+		PixelX: 150, PixelY: 180, PixelWidth: 1920, PixelHeight: 1080,
+	}
+
+	// Case 1: Closing while minimized leaves MyGo reporting compact Mini bounds;
+	// override preserves the pre-Mini native pixel bounds recorded before Mini.
+	wm := &windowManager{
+		app:                      newApp(),
+		playerLastNormalState:    preMiniState,
+		playerLastNormalStateSet: true,
+	}
+	wm.recordPlayerWindowStateOverride(normalRect, false)
+	compactMini := mygo.WindowState{
+		X: 100, Y: 120, Width: 480, Height: 270,
+		PixelX: 150, PixelY: 180, PixelWidth: 720, PixelHeight: 405,
+	}
+	got := mergePlayerWindowStateOverride(compactMini, true, wm.playerStateOverride, wm.playerStateOverrideClamped, wm.playerStateOverrideHasClamped)
+	if got.Width != 1280 || got.Height != 720 || got.PixelX != 150 || got.PixelY != 180 || got.PixelWidth != 1920 || got.PixelHeight != 1080 {
+		t.Fatalf("compact close discarded pre-Mini pixel bounds: %+v", got)
+	}
+
+	// Case 2: Closing from Mini after exitPlayerMiniMode lets MyGo capture fresh
+	// mixed-DPI native pixel bounds for the restored normal window; merge keeps them.
+	wmFresh := &windowManager{app: newApp()}
+	wmFresh.recordPlayerWindowStateOverride(normalRect, true)
+	freshNormal := mygo.WindowState{
+		X: 100, Y: 120, Width: 1280, Height: 720,
+		PixelX: 200, PixelY: 240, PixelWidth: 2560, PixelHeight: 1440,
+	}
+	gotFresh := mergePlayerWindowStateOverride(freshNormal, true, wmFresh.playerStateOverride, wmFresh.playerStateOverrideClamped, wmFresh.playerStateOverrideHasClamped)
+	if gotFresh.PixelX != 200 || gotFresh.PixelY != 240 || gotFresh.PixelWidth != 2560 || gotFresh.PixelHeight != 1440 || !gotFresh.Maximized {
+		t.Fatalf("fresh normal capture lost pixel bounds or maximized flag: %+v", gotFresh)
+	}
+}
+
+func TestMiniUnmaximizeTimerInvalidatedOnTransitionsAndShutdown(t *testing.T) {
+	oldDelay := playerMiniUnmaximizeFallbackDelay
+	playerMiniUnmaximizeFallbackDelay = 20 * time.Millisecond
+	t.Cleanup(func() { playerMiniUnmaximizeFallbackDelay = oldDelay })
+
+	newWM := func() (*windowManager, *mygo.Window, *fakeMiniModeWindow) {
+		a := newApp()
+		win := &mygo.Window{}
+		fake := &fakeMiniModeWindow{
+			bounds:        mygo.Rectangle{X: 100, Y: 100, Width: 1280, Height: 720},
+			maximized:     true,
+			restoreClears: true,
+		}
+		wm := &windowManager{
+			app:                        a,
+			playerWin:                  win,
+			playerMiniWindowOverride:   fake,
+			pendingMiniAfterUnmaximize: true,
+		}
+		wm.setDispatchRunner(func(fn func()) { fn() })
+		t.Cleanup(wm.closeDispatch)
+		return wm, win, fake
+	}
+
+	// 1. Every transition cancels and invalidates the armed fallback timer.
+	transitions := []struct {
+		name string
+		run  func(wm *windowManager, win *mygo.Window)
+	}{
+		{"maximize", func(wm *windowManager, win *mygo.Window) { wm.handlePlayerMaximize(win) }},
+		{"enterFullScreen", func(wm *windowManager, win *mygo.Window) { wm.handlePlayerEnterFullScreen(win) }},
+		{"toggleFullScreen", func(wm *windowManager, _ *mygo.Window) { wm.togglePlayerFullScreen() }},
+		{"windowClosed", func(wm *windowManager, win *mygo.Window) { wm.handlePlayerWindowClosed(win) }},
+		{"shutdown", func(wm *windowManager, _ *mygo.Window) { wm.closeDispatch() }},
+	}
+	for _, tc := range transitions {
+		t.Run(tc.name, func(t *testing.T) {
+			wm, win, _ := newWM()
+			wm.armPlayerMiniUnmaximizeFallback(win)
+			wm.mu.Lock()
+			genBefore := wm.playerMiniUnmaximizeTimerGen
+			armed := wm.playerMiniUnmaximizeTimer != nil
+			wm.mu.Unlock()
+			if !armed {
+				t.Fatal("timer was not armed")
+			}
+			tc.run(wm, win)
+			wm.mu.Lock()
+			genAfter := wm.playerMiniUnmaximizeTimerGen
+			timerAfter := wm.playerMiniUnmaximizeTimer
+			pendingAfter := wm.pendingMiniAfterUnmaximize
+			wm.mu.Unlock()
+			if timerAfter != nil || pendingAfter || genAfter == genBefore {
+				t.Fatalf("%s did not invalidate timer: timer=%v pending=%v gen=%d->%d",
+					tc.name, timerAfter != nil, pendingAfter, genBefore, genAfter)
+			}
+		})
+	}
+
+	// 2. Stale timer generation callback must not touch a newer pending transition.
+	wm, win, _ := newWM()
+	wm.armPlayerMiniUnmaximizeFallback(win)
+	wm.mu.Lock()
+	staleGen := wm.playerMiniUnmaximizeTimerGen
+	wm.mu.Unlock()
+	wm.armPlayerMiniUnmaximizeFallback(win) // re-arms with a newer generation
+	wm.handlePlayerMiniUnmaximizeTimeoutGen(win, staleGen)
+	wm.mu.Lock()
+	stillPending := wm.pendingMiniAfterUnmaximize
+	stillHasTimer := wm.playerMiniUnmaximizeTimer != nil
+	wm.stopPlayerMiniUnmaximizeTimerLocked()
+	wm.mu.Unlock()
+	if !stillPending || !stillHasTimer || wm.app.player.miniMode {
+		t.Fatalf("stale generation mutated newer timer state: pending=%v timer=%v mini=%v",
+			stillPending, stillHasTimer, wm.app.player.miniMode)
+	}
+
+	// 3. Shutdown-aware dispatch queue drops timer callbacks after closeDispatch.
+	wmShut, winShut, fakeShut := newWM()
+	var ran atomic.Int32
+	wmShut.setDispatchRunner(func(fn func()) {
+		ran.Add(1)
+		fn()
+	})
+	wmShut.armPlayerMiniUnmaximizeFallback(winShut)
+	wmShut.closeDispatch()
+	time.Sleep(40 * time.Millisecond)
+	if ran.Load() != 0 || wmShut.app.player.miniMode || fakeShut.alwaysOnTop {
+		t.Fatalf("timer fired past shutdown dispatch close: ran=%d mini=%v alwaysOnTop=%v",
+			ran.Load(), wmShut.app.player.miniMode, fakeShut.alwaysOnTop)
 	}
 }

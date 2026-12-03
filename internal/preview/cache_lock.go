@@ -2,8 +2,11 @@ package preview
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -26,14 +29,63 @@ var errCacheLockReadOnly = errors.New("preview cache lock unavailable on read-on
 // another holder to release the OS file lock.
 const thumbCacheLockPollInterval = 5 * time.Millisecond
 
+// thumbCacheLockTokenSize is the fixed width of the change-detection token
+// every holder overwrites at offset 0 of the lock file. A fixed-width
+// monotonic generation plus a random nonce keeps the observable state moving
+// on every mutation without ever growing the file, so the stamp cannot wrap
+// into an earlier value the way an appended-byte counter did.
+const thumbCacheLockTokenSize = 16
+
+// thumbCacheLockToken is the cross-process mutation token: an 8-byte
+// big-endian generation followed by an 8-byte nonce that is regenerated when
+// the file is created or holds a stale legacy payload. The generation is
+// incremented under the exclusive file lock, so every cooperating process
+// observes a strict progression, and the nonce keeps a recreated file from
+// repeating an earlier token.
+type thumbCacheLockToken [thumbCacheLockTokenSize]byte
+
+// nextThumbCacheLockToken returns the token a holder must publish after a
+// mutation. cur is the token currently stored in the lock file (have is false
+// for an empty, legacy or unreadable file); a missing nonce makes the next
+// token start a fresh random epoch instead of counting from a zero payload.
+func nextThumbCacheLockToken(cur thumbCacheLockToken, have bool) thumbCacheLockToken {
+	next := cur
+	nonceEmpty := true
+	for _, b := range cur[8:] {
+		if b != 0 {
+			nonceEmpty = false
+			break
+		}
+	}
+	if !have || nonceEmpty {
+		next = thumbCacheLockToken{}
+		if _, err := rand.Read(next[8:]); err != nil {
+			// crypto/rand does not fail in practice; keep the token moving with
+			// a time-derived nonce rather than repeating the previous value.
+			binary.BigEndian.PutUint64(next[8:], uint64(time.Now().UnixNano()))
+		}
+	}
+	gen := binary.BigEndian.Uint64(next[:8]) + 1
+	if gen == 0 {
+		gen = 1
+	}
+	binary.BigEndian.PutUint64(next[:8], gen)
+	return next
+}
+
 func isCacheLockReadOnlyError(err error) bool {
 	return errors.Is(err, errCacheLockReadOnly)
 }
 
 type localThumbCacheLock struct {
-	sem   chan struct{}
-	refs  int
-	touch func()
+	sem  chan struct{}
+	refs int
+	// touch rewrites the fixed-width mutation token through the descriptor that
+	// currently holds the lock and returns the stamp the file carries after the
+	// write. Reading the stamp through the held descriptor matters on Windows,
+	// where the directory entry os.Stat consults can lag a write made through
+	// an open handle.
+	touch func() (thumbCacheDirStamp, bool)
 }
 
 var thumbCacheLocks = struct {
@@ -173,10 +225,14 @@ func thumbCacheDirRefOf(dir string) (thumbCacheDirRef, error) {
 var thumbCacheDirRefs sync.Map // resolved path -> thumbCacheDirRef
 
 // thumbCacheDirStamp is the observable state used to detect changes made by
-// another process, which cannot share this process's generation.
+// another process, which cannot share this process's generation. token is the
+// fixed-width mutation token stored in the shared lock file; modTime and size
+// remain part of the stamp so a legacy writer that still appends bytes, or a
+// lock file that cannot be read token-wise, is still detected.
 type thumbCacheDirStamp struct {
 	modTime time.Time
 	size    int64
+	token   thumbCacheLockToken
 }
 
 func thumbCacheDirStampOf(info os.FileInfo) thumbCacheDirStamp {
@@ -184,22 +240,43 @@ func thumbCacheDirStampOf(info os.FileInfo) thumbCacheDirStamp {
 }
 
 func (s thumbCacheDirStamp) equal(other thumbCacheDirStamp) bool {
-	return s.modTime.Equal(other.modTime) && s.size == other.size
+	return s.modTime.Equal(other.modTime) && s.size == other.size && s.token == other.token
 }
 
 // thumbCacheChangeStamp reads the state every cooperating writer updates while
-// holding the shared lock. Writers extend the lock file after each mutation, so
-// a manager's own staging files, which also change the cache directory mtime,
-// never look like an external change. The directory itself is only the fallback
-// when the lock file cannot be inspected (read-only mounts).
+// holding the shared lock. Writers overwrite a fixed-width token at offset 0 of
+// the lock file after each mutation, so a manager's own staging files, which
+// also change the cache directory mtime, never look like an external change.
+// The directory itself is only the fallback when the lock file cannot be
+// inspected (read-only mounts, or a non-regular entry squatting on the name).
 func thumbCacheChangeStamp(dir string) thumbCacheDirStamp {
-	if info, err := os.Stat(filepath.Join(dir, thumbCacheLockName)); err == nil {
-		return thumbCacheDirStampOf(info)
+	if stamp, ok := thumbCacheLockStamp(filepath.Join(dir, thumbCacheLockName)); ok {
+		return stamp
 	}
 	if info, err := os.Stat(dir); err == nil {
 		return thumbCacheDirStampOf(info)
 	}
 	return thumbCacheDirStamp{}
+}
+
+// thumbCacheLockStamp reads the lock file's metadata and mutation token without
+// following a symlink. A lock file that is absent, non-regular or unreadable
+// reports false so the caller can fall back to the directory stamp.
+func thumbCacheLockStamp(path string) (thumbCacheDirStamp, bool) {
+	f, err := openPreviewFileNoFollow(path)
+	if err != nil {
+		return thumbCacheDirStamp{}, false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return thumbCacheDirStamp{}, false
+	}
+	var token thumbCacheLockToken
+	if _, err := f.ReadAt(token[:], 0); err != nil && err != io.EOF {
+		return thumbCacheDirStamp{}, false
+	}
+	return thumbCacheDirStamp{modTime: info.ModTime(), size: info.Size(), token: token}, true
 }
 
 type thumbCacheSharedDir struct {
@@ -241,8 +318,12 @@ func noteSharedThumbCacheMutation(dir string) (uint64, thumbCacheDirStamp) {
 	if err != nil {
 		return 0, thumbCacheDirStamp{}
 	}
-	touchSharedThumbCacheLock(ref.key)
-	stamp := thumbCacheChangeStamp(ref.path)
+	stamp, haveStamp := touchSharedThumbCacheLock(ref.key)
+	if !haveStamp {
+		// No descriptor of ours holds the lock (or the write failed): fall back
+		// to the observable file state so the generation still advances.
+		stamp = thumbCacheChangeStamp(ref.path)
+	}
 	thumbCacheShared.Lock()
 	st := thumbCacheShared.byDir[ref.key]
 	if st == nil {
@@ -256,22 +337,26 @@ func noteSharedThumbCacheMutation(dir string) (uint64, thumbCacheDirStamp) {
 	return gen, stamp
 }
 
-// touchSharedThumbCacheLock extends the lock file through the descriptor that
-// currently holds it. The growth is the cross-process signal that a mutation
-// happened; the in-process generation map already covers managers in this
-// process. Best effort: a read-only or exotic filesystem just leaves the stamp
-// unchanged.
-func touchSharedThumbCacheLock(key string) {
+// touchSharedThumbCacheLock publishes a mutation through the descriptor that
+// currently holds the lock. The fixed-width token overwrite is the
+// cross-process signal that a mutation happened; the in-process generation map
+// already covers managers in this process. Best effort: a read-only or exotic
+// filesystem just leaves the stamp unchanged. The descriptor is only valid
+// while its holder owns the per-directory semaphore, so callers must hold the
+// shared cache lock; the release path clears touch before closing the
+// descriptor.
+func touchSharedThumbCacheLock(key string) (thumbCacheDirStamp, bool) {
 	thumbCacheLocks.Lock()
 	local := thumbCacheLocks.byDir[key]
-	var touch func()
+	var touch func() (thumbCacheDirStamp, bool)
 	if local != nil {
 		touch = local.touch
 	}
 	thumbCacheLocks.Unlock()
 	if touch != nil {
-		touch()
+		return touch()
 	}
+	return thumbCacheDirStamp{}, false
 }
 
 // lockThumbCacheForRead acquires the shared cache lock for a disk read. A

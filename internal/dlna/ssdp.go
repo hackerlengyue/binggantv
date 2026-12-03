@@ -296,12 +296,23 @@ func parseSSDPMaxAge(cacheControl string) time.Duration {
 	return 0
 }
 
-// BuildSSDPNotifyPacket formats one NOTIFY * HTTP/1.1 announcement. Alive
-// announcements carry CACHE-CONTROL, LOCATION and SERVER; byebye announcements
-// carry only the mandatory header set.
+// BuildSSDPNotifyPacket formats one NOTIFY * HTTP/1.1 announcement for the
+// standard SSDP multicast group. Alive announcements carry CACHE-CONTROL,
+// LOCATION and SERVER; byebye announcements carry only the mandatory header set.
 func BuildSSDPNotifyPacket(kind SSDPAnnouncementKind, nt, usn, location, server string, maxAge time.Duration) []byte {
+	return buildSSDPNotifyPacket(ssdpGroup, kind, nt, usn, location, server, maxAge)
+}
+
+// buildSSDPNotifyPacket formats one NOTIFY announcement addressed to host. A
+// receiver configured with a non-default multicast SSDPAddr must announce on
+// that group and spell it in HOST, otherwise M-SEARCH listeners bound to the
+// configured group never see it.
+func buildSSDPNotifyPacket(host string, kind SSDPAnnouncementKind, nt, usn, location, server string, maxAge time.Duration) []byte {
+	if strings.TrimSpace(host) == "" {
+		host = ssdpGroup
+	}
 	var b strings.Builder
-	b.WriteString("NOTIFY * HTTP/1.1\r\nHOST: " + ssdpGroup + "\r\n")
+	b.WriteString("NOTIFY * HTTP/1.1\r\nHOST: " + host + "\r\n")
 	if kind == SSDPAlive {
 		if maxAge <= 0 {
 			maxAge = defaultSSDPMaxAge

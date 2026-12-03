@@ -381,7 +381,14 @@ func buildMiniMasterBounded(mp *MasterPlaylist, chosen Variant, baseURL *url.URL
 		b.WriteString(defs)
 	}
 	for _, line := range mp.sessionKeys {
-		resolved, err := resolveHLSPreselectTag(line, baseURL, maxBytes-b.Len()-1, allowRestricted, true)
+		// A non-positive budget would make source.ResolveHLSURIAttributesBounded
+		// fall back to its 16 MiB default per-line cap, so reject the line before
+		// it can allocate beyond the caller's bound.
+		remaining := maxBytes - b.Len() - 1
+		if remaining <= 0 {
+			return "", source.ErrHLSPlaylistTooLarge
+		}
+		resolved, err := resolveHLSPreselectTag(line, baseURL, remaining, allowRestricted, true)
 		if err != nil {
 			return "", err
 		}
@@ -391,7 +398,11 @@ func buildMiniMasterBounded(mp *MasterPlaylist, chosen Variant, baseURL *url.URL
 	}
 	renditions := ReferencedRenditions(mp, chosen)
 	for _, r := range renditions {
-		resolved, err := resolveHLSPreselectTag(r.Line, baseURL, maxBytes-b.Len()-1, allowRestricted, false)
+		remaining := maxBytes - b.Len() - 1
+		if remaining <= 0 {
+			return "", source.ErrHLSPlaylistTooLarge
+		}
+		resolved, err := resolveHLSPreselectTag(r.Line, baseURL, remaining, allowRestricted, false)
 		if err != nil {
 			return "", err
 		}
@@ -414,11 +425,18 @@ func partialHLSResponse(resp *http.Response) bool {
 	if resp.StatusCode != http.StatusOK {
 		return resp.StatusCode == http.StatusPartialContent
 	}
-	value := resp.Header.Get("Content-Range")
-	if value == "" {
+	values := resp.Header.Values("Content-Range")
+	if len(values) == 0 {
 		return false
 	}
-	match := probeContentRange.FindStringSubmatch(strings.ToLower(strings.TrimSpace(value)))
+	// Repeated Content-Range fields are ambiguous: the origin cannot prove the
+	// body is one complete representation. Reject like a partial response
+	// instead of trusting the first field (mirrors source.completeResponseRangeSize).
+	if len(values) != 1 {
+		return true
+	}
+	// Trim only HTTP optional whitespace; other Unicode spaces are not OWS.
+	match := probeContentRange.FindStringSubmatch(strings.ToLower(strings.Trim(values[0], " \t")))
 	if match == nil {
 		return true
 	}
@@ -426,6 +444,36 @@ func partialHLSResponse(resp *http.Response) bool {
 	total, totalErr := strconv.ParseInt(match[2], 10, 64)
 	return endErr != nil || totalErr != nil || total <= 0 || end != total-1 ||
 		(resp.ContentLength >= 0 && resp.ContentLength != total)
+}
+
+// hlsRangeBodyLengthMismatch reports whether a 200 response that declares a
+// complete representation through Content-Range delivered a different number of
+// body bytes. partialHLSResponse can only compare the declared total against a
+// known Content-Length, so a chunked 200 would otherwise let a short body pass
+// as complete. When gzip decoding changed the body length, use the decoder's
+// count of the original bytes.
+func hlsRangeBodyLengthMismatch(resp *http.Response, bodyLen int) bool {
+	if resp == nil || resp.StatusCode != http.StatusOK {
+		return false
+	}
+	values := resp.Header.Values("Content-Range")
+	if len(values) != 1 {
+		return false
+	}
+	match := probeContentRange.FindStringSubmatch(strings.ToLower(strings.Trim(values[0], " \t")))
+	if match == nil {
+		return false
+	}
+	end, endErr := strconv.ParseInt(match[1], 10, 64)
+	total, totalErr := strconv.ParseInt(match[2], 10, 64)
+	if endErr != nil || totalErr != nil || total <= 0 || end != total-1 {
+		return false
+	}
+	if resp.Uncompressed {
+		wireLen, ok := netx.WireBytesRead(resp.Body)
+		return !ok || wireLen != total
+	}
+	return int64(bodyLen) != total
 }
 
 // ResolveHLSPreselect fetches masterURL and applies APTV's 3-path preselection:
@@ -519,6 +567,17 @@ func resolveHLSPreselectNominated(
 	}
 	// Variant selection needs the complete master playlist.
 	req.Header.Del("Range")
+	// Let the local decoder count wire bytes for Content-Range validation.
+	// Match net/http's default gzip negotiation when it is enabled.
+	transport := client.Transport
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	if req.Header.Get("Accept-Encoding") == "" && !nominatedHas(nominated, "accept-encoding") {
+		if tr := baseHTTPTransport(transport); tr != nil && !tr.DisableCompression {
+			req.Header.Set("Accept-Encoding", "gzip")
+		}
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -558,6 +617,12 @@ func resolveHLSPreselectNominated(
 			return nil, source.ErrHLSPlaylistTooLarge
 		}
 		bodyBytes = append(head[:headN], rest...)
+	}
+	// A 200 that declares the whole representation through Content-Range but
+	// streams fewer bytes (a chunked body has no Content-Length to check up
+	// front) is a truncated manifest, not a complete one.
+	if hlsRangeBodyLengthMismatch(resp, len(bodyBytes)) {
+		return nil, fmt.Errorf("partial HLS playlist (HTTP %d)", resp.StatusCode)
 	}
 	mp, err := ParseMasterPlaylist(string(bodyBytes), resp.Request.URL)
 	if err != nil {
@@ -670,23 +735,111 @@ func resolveHLSPreselectURI(base *url.URL, ref string, allowRestricted, sessionK
 	return resolved, nil
 }
 
+// hlsAttributeNameByte reports whether c can continue an HLS attribute name.
+// The grammar accepted by source.ResolveHLSURIAttributesBounded names an
+// attribute with [A-Za-z0-9-] only; '_' separates attributes but cannot appear
+// in a name.
+func hlsAttributeNameByte(c byte) bool {
+	return c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-'
+}
+
+// hlsAttributeAnchor reports whether a quoted-attribute match may start at i:
+// at the beginning of the text, or on a byte that cannot continue an attribute
+// name. The anchor byte is consumed by the match, so the attribute name starts
+// at i+1 for i > 0.
+func hlsAttributeAnchor(attrs string, i int) bool {
+	if i == 0 {
+		return true
+	}
+	switch c := attrs[i]; {
+	case c >= 'A' && c <= 'Z', c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '_', c == '-':
+		return false
+	}
+	return true
+}
+
+// forEachHLSPreselectURI visits every URI=/SERVER-URI= attribute that the HLS
+// attribute grammar recognizes, with the exact shape the previous
+// FindAllStringSubmatch implementation matched: an anchor byte (start of text
+// or a byte outside [A-Za-z0-9_-]), a name, optional spaces or tabs, '=', and a
+// quoted value. The scan is single-pass and allocates nothing per attribute, so
+// a multi-megabyte tag packed with unrelated attributes cannot materialize a
+// slice for every match. It stops at the first callback error, and when the
+// value of one attribute has no closing quote (no later match can succeed
+// either) it ends the scan.
+func forEachHLSPreselectURI(attrs string, fn func(value string) error) error {
+	for m := 0; m < len(attrs); {
+		// At the start of the text the zero-width '^' anchor lets the name
+		// begin immediately; everywhere else (and at the start when the first
+		// byte cannot begin a name) an anchor byte is consumed first.
+		var nameStart int
+		if m == 0 && hlsAttributeNameByte(attrs[0]) {
+			nameStart = 0
+		} else {
+			if !hlsAttributeAnchor(attrs, m) {
+				m++
+				continue
+			}
+			nameStart = m + 1
+		}
+		nameEnd := nameStart
+		for nameEnd < len(attrs) && hlsAttributeNameByte(attrs[nameEnd]) {
+			nameEnd++
+		}
+		if nameEnd == nameStart {
+			m++
+			continue
+		}
+		name := attrs[nameStart:nameEnd]
+		i := nameEnd
+		for i < len(attrs) && (attrs[i] == ' ' || attrs[i] == '\t') {
+			i++
+		}
+		if i >= len(attrs) || attrs[i] != '=' {
+			m++
+			continue
+		}
+		i++
+		for i < len(attrs) && (attrs[i] == ' ' || attrs[i] == '\t') {
+			i++
+		}
+		if i >= len(attrs) || attrs[i] != '"' {
+			m++
+			continue
+		}
+		valueStart := i + 1
+		quote := strings.IndexByte(attrs[valueStart:], '"')
+		if quote < 0 {
+			return nil
+		}
+		valueEnd := valueStart + quote
+		if strings.EqualFold(name, "URI") || strings.EqualFold(name, "SERVER-URI") {
+			if err := fn(attrs[valueStart:valueEnd]); err != nil {
+				return err
+			}
+		}
+		m = valueEnd + 1
+	}
+	return nil
+}
+
 func resolveHLSPreselectTag(line string, base *url.URL, maxBytes int, allowRestricted, sessionKey bool) (string, error) {
 	resolved, err := source.ResolveHLSURIAttributesBounded(line, base, maxBytes)
 	if err != nil {
 		return "", err
 	}
-	// Inspect each occurrence so duplicate attributes cannot hide a URI from validation.
-	for attr := range hlsTagAttributes(resolved) {
-		name, value := streamInfAttribute(attr)
-		if name != "URI" && name != "SERVER-URI" {
-			continue
-		}
-		if len(value) < 2 || value[0] != '"' || value[len(value)-1] != '"' {
-			return "", source.ErrHLSDisallowedURI
-		}
-		if _, err := resolveHLSPreselectURI(base, value[1:len(value)-1], allowRestricted, sessionKey); err != nil {
-			return "", err
-		}
+	_, attrs, ok := strings.Cut(resolved, ":")
+	if !ok {
+		attrs = ""
+	}
+	// Inspect each occurrence with the source package's attribute grammar so
+	// duplicate attributes and whitespace-separated spellings cannot hide a URI
+	// from validation.
+	if err := forEachHLSPreselectURI(attrs, func(value string) error {
+		_, err := resolveHLSPreselectURI(base, value, allowRestricted, sessionKey)
+		return err
+	}); err != nil {
+		return "", err
 	}
 	return resolved, nil
 }

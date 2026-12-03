@@ -2,6 +2,7 @@ package scan
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
@@ -235,7 +236,8 @@ func httpProbeWithClient(ctx context.Context, client *http.Client, rawURL, userA
 		_ = resp.Body.Close()
 		// The scanner reads beyond the shared probe sample when it needs more bytes.
 		if !addedRange || resp.StatusCode != http.StatusPartialContent || !resp.Uncompressed ||
-			resp.Request == nil || resp.Request.Header.Get("Range") == "" || !errors.Is(err, io.ErrUnexpectedEOF) {
+			resp.Request == nil || resp.Request.Header.Get("Range") == "" ||
+			(!errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, gzip.ErrChecksum)) {
 			return meta, newProbeContentError(err)
 		}
 		req = req.Clone(ctx)
@@ -755,6 +757,10 @@ type scanProbeOptions struct {
 	proxyURL           string
 	disableSystemProxy bool
 	rtspOverTCP        bool
+	// proxyBridge lazily supplies the loopback proxy FFprobe needs when it
+	// connects to the origin directly. Go HTTP upstream traffic uses proxyURL
+	// itself and leaves the bridge untouched.
+	proxyBridge *scanProxyBridge
 	// fast requests a small demuxer probe window, suitable for one-shot live scans.
 	fast bool
 }
@@ -809,19 +815,19 @@ func probeMediaWithScanOptions(ctx context.Context, ffprobe string, streamURL *u
 		DisableSystemProxy: probeOpts.disableSystemProxy,
 	}
 	useProxyUpstream := isHTTP && (source.HasCredentialHeaders(headers) || !source.IsRestrictedMediaHost(streamURL.Hostname()) || streamURL.User != nil)
-	meta, err := runMediaProbe(ctx, ffprobe, streamURL, httpArgs, opts, useProxyUpstream, probeOpts.rtspOverTCP, probeOpts.fast)
+	meta, err := runMediaProbe(ctx, ffprobe, streamURL, httpArgs, opts, probeOpts.proxyBridge, useProxyUpstream, probeOpts.rtspOverTCP, probeOpts.fast)
 	var exitErr *exec.ExitError
 	if isHTTP && !useProxyUpstream && ctx.Err() == nil && errors.As(err, &exitErr) && !errors.Is(err, errDefinitiveProbeHTTP) {
 		// A playlist can reject FFprobe's initial Range request even when its URL
 		// has no extension. The proxy retries that request without Range.
-		retryMeta, retryErr := runMediaProbe(ctx, ffprobe, streamURL, httpArgs, opts, true, probeOpts.rtspOverTCP, probeOpts.fast)
+		retryMeta, retryErr := runMediaProbe(ctx, ffprobe, streamURL, httpArgs, opts, probeOpts.proxyBridge, true, probeOpts.rtspOverTCP, probeOpts.fast)
 		retryMeta.Latency += meta.Latency
 		return retryMeta, classifyMediaProbeError(retryErr)
 	}
 	return meta, classifyMediaProbeError(err)
 }
 
-func runMediaProbe(ctx context.Context, ffprobe string, streamURL *url.URL, httpArgs []string, opts source.SameOriginProxyOptions, useProxyUpstream, rtspOverTCP, fast bool) (ProbeMetadata, error) {
+func runMediaProbe(ctx context.Context, ffprobe string, streamURL *url.URL, httpArgs []string, opts source.SameOriginProxyOptions, proxyBridge *scanProxyBridge, useProxyUpstream, rtspOverTCP, fast bool) (ProbeMetadata, error) {
 	scheme := strings.ToLower(streamURL.Scheme)
 	isHTTP := scheme == "http" || scheme == "https"
 	inputTarget := streamURL.String()
@@ -848,7 +854,18 @@ func runMediaProbe(ctx context.Context, ffprobe string, streamURL *url.URL, http
 	args := mediaProbeArgs(scheme, inputTarget, argsHTTP, rtspOverTCP, fast)
 	cmd := exec.CommandContext(ctx, ffprobe, args...)
 	configureScanSubprocess(cmd)
-	env, cleanupProxy, pErr := source.MediaSubprocessProxyEnv(os.Environ(), streamURL.String(), opts.ProxyURL, isHTTP, opts.DisableSystemProxy, useProxyUpstream)
+	// A direct FFprobe connection needs a proxy endpoint it can speak itself.
+	// The Go relay above dials the original proxy natively, so the ephemeral
+	// bridge is only materialized for this direct path.
+	ffprobeProxy := opts.ProxyURL
+	if !useProxyUpstream && proxyBridge != nil && strings.TrimSpace(ffprobeProxy) != "" {
+		localProxy, bridgeErr := proxyBridge.open()
+		if bridgeErr != nil {
+			return ProbeMetadata{}, bridgeErr
+		}
+		ffprobeProxy = localProxy
+	}
+	env, cleanupProxy, pErr := source.MediaSubprocessProxyEnv(os.Environ(), streamURL.String(), ffprobeProxy, isHTTP, opts.DisableSystemProxy, useProxyUpstream)
 	if pErr != nil {
 		return ProbeMetadata{}, fmt.Errorf("invalid scan proxy: %w", pErr)
 	}

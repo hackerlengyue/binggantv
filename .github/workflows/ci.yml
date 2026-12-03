@@ -110,22 +110,22 @@ jobs:
       - name: Install appimagetool
         shell: bash
         env:
-          APPIMAGETOOL_SHA256: ${{ vars.APPIMAGETOOL_SHA256 }}
+          APPIMAGETOOL_URL: https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-x86_64.AppImage
+          APPIMAGETOOL_SHA256: ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0
         run: |
           tools="$RUNNER_TEMP/tools"
           install -d -m 0700 "$tools"
-          curl -fsSL -o "$tools/appimagetool" \
-            https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
-          if [[ -n "${APPIMAGETOOL_SHA256:-}" ]]; then
-            if [[ ! "$APPIMAGETOOL_SHA256" =~ ^[0-9A-Fa-f]{64}$ ]] ||
-              ! printf '%s  appimagetool\n' "$APPIMAGETOOL_SHA256" | (cd "$tools" && sha256sum --check --status); then
-              echo '::error::appimagetool SHA-256 verification failed' >&2
-              rm -f "$tools/appimagetool"
-              exit 1
-            fi
+          curl --proto '=https' --proto-redir '=https' --globoff -fsSL -o "$tools/appimagetool" -- \
+            "$APPIMAGETOOL_URL"
+          if [[ ! "$APPIMAGETOOL_SHA256" =~ ^[0-9A-Fa-f]{64}$ ]] ||
+            ! printf '%s  appimagetool\n' "$APPIMAGETOOL_SHA256" | (cd "$tools" && sha256sum --check --status); then
+            echo '::error::appimagetool SHA-256 verification failed' >&2
+            rm -f "$tools/appimagetool"
+            exit 1
           fi
+          echo "appimagetool checksum verified"
           chmod +x "$tools/appimagetool"
-          echo "$tools" >> "$GITHUB_PATH"
+          printf '%s\n' "$tools" >> "$GITHUB_PATH"
 
       - name: Package Linux (amd64)
         env:
@@ -133,10 +133,49 @@ jobs:
         run: ./scripts/package_linux.sh
 
       - name: Check Debian runtime dependencies
+        shell: bash
         run: |
-          depends="$(dpkg-deb -f dist/*.deb Depends)"
+          shopt -s nullglob
+          debs=(dist/*.deb)
+          if [[ ${#debs[@]} -ne 1 ]]; then
+            echo "::error::Expected one Debian package in dist/, found ${#debs[@]}." >&2
+            exit 1
+          fi
+          depends="$(dpkg-deb -f "${debs[0]}" Depends)"
+          recommends="$(dpkg-deb -f "${debs[0]}" Recommends)"
           echo "Depends: $depends"
-          [[ "$depends" == 'libgtk-3-0 | libgtk-3-0t64, libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37' ]]
+          echo "Recommends: $recommends"
+          if [[ "$depends" != 'libgtk-3-0 | libgtk-3-0t64, libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37' ]]; then
+            echo "::error::Unexpected .deb Depends: $depends" >&2
+            exit 1
+          fi
+          has_libmpv_recommends=0
+          IFS=',' read -r -a rec_clauses <<< "$recommends"
+          for clause in "${rec_clauses[@]}"; do
+            has_mpv2=0
+            has_mpv1=0
+            has_other=0
+            IFS='|' read -r -a alts <<< "$clause"
+            for alt in "${alts[@]}"; do
+              alt="${alt#"${alt%%[![:space:]]*}"}"
+              alt="${alt%"${alt##*[![:space:]]}"}"
+              pkg="${alt%%[[:space:]]*}"
+              pkg="${pkg%%(*}"
+              case "$pkg" in
+                libmpv2) has_mpv2=1 ;;
+                libmpv1) has_mpv1=1 ;;
+                *) has_other=1 ;;
+              esac
+            done
+            if [[ "$has_mpv2" -eq 1 && "$has_mpv1" -eq 1 && "$has_other" -eq 0 ]]; then
+              has_libmpv_recommends=1
+              break
+            fi
+          done
+          if [[ "$has_libmpv_recommends" -ne 1 ]]; then
+            echo "::error::Unexpected .deb Recommends: $recommends" >&2
+            exit 1
+          fi
 
       - uses: actions/upload-artifact@v7
         with:

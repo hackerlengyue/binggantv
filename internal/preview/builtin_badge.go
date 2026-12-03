@@ -104,12 +104,16 @@ func (r *LogoResolver) ResolveOrGenerateBadge(channelName string, lightTheme boo
 	if ok {
 		r.touchLocked(cacheKey)
 	}
+	gen := r.gen
 	r.mu.Unlock()
 	if ok {
 		return img, true
 	}
 	img = GenerateChannelBadge(channelName, lightTheme)
-	r.storeDecoded(cacheKey, img)
+	if r.testBeforeStoreDecoded != nil {
+		r.testBeforeStoreDecoded()
+	}
+	r.storeDecodedIfGen(cacheKey, img, gen)
 	return img, true
 }
 

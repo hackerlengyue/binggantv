@@ -2,8 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
+	"io/fs"
 	"log"
+	"maps"
 	"math"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -60,6 +66,12 @@ const (
 	configFormMinWidth  = 580
 	configFormMinHeight = 460
 )
+
+// playerMiniUnmaximizeFallbackDelay bounds how long a deferred Mini transition
+// waits for the platform's OnUnmaximize. A platform that drops the callback (or
+// ignores Unmaximize) would otherwise leave pendingMiniAfterUnmaximize set and
+// wedge the player in a maximized window that ignores every Mini toggle.
+var playerMiniUnmaximizeFallbackDelay = 500 * time.Millisecond
 
 func platformTitleBarHeight() int {
 	if runtime.GOOS == "darwin" {
@@ -394,6 +406,22 @@ type windowManager struct {
 	// GTK reports unmaximize asynchronously. Wait until the window has
 	// returned to its normal state before reading or changing its bounds.
 	pendingMiniAfterUnmaximize bool
+	// playerMiniUnmaximizeTimer finishes a deferred Mini transition when the
+	// platform never delivers OnUnmaximize (or leaves IsMaximized reporting true
+	// after Unmaximize), which would otherwise wedge Mini mode forever.
+	playerMiniUnmaximizeTimer    *time.Timer
+	playerMiniUnmaximizeTimerGen uint64
+	// playerStateOverride replaces the player's stored normal bounds when a
+	// close/minimize path cannot rely on the window-state capture (CH2 #4).
+	playerStateOverride           mygo.WindowState
+	playerStateOverrideSet        bool
+	playerStateOverrideClamped    mygo.Rectangle
+	playerStateOverrideHasClamped bool
+	// playerLastNormalState caches the last normal-mode WindowState seen from
+	// MyGo (including Windows mixed-DPI PixelX/Y/Width/Height), so closing from
+	// Mini mode preserves native pixel bounds instead of discarding them.
+	playerLastNormalState    mygo.WindowState
+	playerLastNormalStateSet bool
 	// playerFullScreenFromMini records that fullscreen was entered straight
 	// from Mini mode. The mini layout and pin state are cleared immediately so
 	// fullscreen never renders mini chrome; the pre-mini bounds stay saved and
@@ -446,6 +474,10 @@ func (m *windowManager) closeDispatch() {
 	// The worker may be waiting in RunOnMain, including when quit runs on
 	// that same thread. It exits after the main loop drains its last batch.
 	m.dispatchMu.Unlock()
+	m.mu.Lock()
+	m.pendingMiniAfterUnmaximize = false
+	m.stopPlayerMiniUnmaximizeTimerLocked()
+	m.mu.Unlock()
 }
 
 // setDispatchRunner installs the main-thread runner used by the dispatch
@@ -1367,6 +1399,19 @@ func (m *windowManager) setupMenu() {
 // the item is unchecked. Repaints Main and Settings so any open Settings window
 // reflects the live sidebar state without redrawing player/scan/quick windows.
 func (m *windowManager) toggleSidebarFromMenu(item *mygo.MenuItem) {
+	if m == nil || m.app == nil {
+		return
+	}
+	// A modal owns the window it covers: the global sidebar accelerator must not
+	// toggle behind a Settings confirmation/sub-sheet/update-log/FAQ dialog or a
+	// main-window page modal. Restore the check state so the menu still mirrors
+	// the sidebar.
+	if m.modalBlocksSidebarMenu() {
+		if item != nil {
+			item.SetChecked(!m.app.collapsed)
+		}
+		return
+	}
 	m.mu.Lock()
 	win := m.mainWin
 	m.mu.Unlock()
@@ -1379,6 +1424,24 @@ func (m *windowManager) toggleSidebarFromMenu(item *mygo.MenuItem) {
 	checked := item != nil && item.Checked
 	m.app.setCollapsed(!checked)
 	m.invalidateScope(winScopeMain | winScopeSettings)
+}
+
+// modalBlocksSidebarMenu reports whether the focused window currently shows a
+// modal that must swallow the sidebar accelerator. Settings dialogs are checked
+// on the Settings window only; the main window's page modals block the toggle
+// the same way they block the other layout menu actions.
+func (m *windowManager) modalBlocksSidebarMenu() bool {
+	if m == nil || m.app == nil {
+		return false
+	}
+	focused := m.resolveMenuTargetWindow(nil)
+	m.mu.Lock()
+	settingsWin := m.settingsWin
+	m.mu.Unlock()
+	if focused != nil && settingsWin != nil && focused == settingsWin {
+		return m.app.settingsConfirmationOpen() || m.app.settingsSubSheet != "" || m.app.updateLogModalOpen || m.app.faqModalOpen
+	}
+	return m.app.pageModalOpen()
 }
 
 func (m *windowManager) syncSidebarMenu(collapsed bool) {
@@ -1558,6 +1621,7 @@ func (m *windowManager) openBrowserWindow() *mygo.Window {
 		win := m.browserWin
 		m.mu.Unlock()
 		m.presentSecondaryWindow(win, title)
+		m.app.wakeBrowserSniffer()
 		return win
 	}
 	m.mu.Unlock()
@@ -1581,6 +1645,10 @@ func (m *windowManager) openBrowserWindow() *mygo.Window {
 	m.browserWin = win
 	m.mu.Unlock()
 	m.trackWindowVisibility(win)
+	win.OnMinimize(func() { m.app.wakeBrowserSniffer() })
+	win.OnHide(func() { m.app.wakeBrowserSniffer() })
+	win.OnRestore(func() { m.app.wakeBrowserSniffer() })
+	win.OnShow(func() { m.app.wakeBrowserSniffer() })
 
 	win.OnClosed(func() {
 		m.mu.Lock()
@@ -1997,6 +2065,12 @@ func playerWindowOptions(title string, pinned bool, content mygo.Content) mygo.W
 
 func (m *windowManager) openPlayerWindow() *mygo.Window {
 	m.mu.Lock()
+	// A reopened player starts from MyGo's stored state; the close-time Mini
+	// geometry override has served its purpose and must not outlive this window.
+	m.playerStateOverride = mygo.WindowState{}
+	m.playerStateOverrideSet = false
+	m.playerStateOverrideClamped = mygo.Rectangle{}
+	m.playerStateOverrideHasClamped = false
 	if m.playerWin != nil {
 		win := m.playerWin
 		m.mu.Unlock()
@@ -2165,6 +2239,7 @@ func (m *windowManager) handlePlayerMaximize(win *mygo.Window) {
 	}
 	m.pendingMiniAfterFullScreenExit = false
 	m.pendingMiniAfterUnmaximize = false
+	m.stopPlayerMiniUnmaximizeTimerLocked()
 	m.playerFullScreenFromMini = false
 	wasMini := m.app.player.miniMode
 	prevPinned := m.playerMiniPrevPinned
@@ -2201,6 +2276,7 @@ func (m *windowManager) handlePlayerEnterFullScreen(win *mygo.Window) {
 		// Entering fullscreen cancels a deferred mini transition.
 		m.pendingMiniAfterFullScreenExit = false
 		m.pendingMiniAfterUnmaximize = false
+		m.stopPlayerMiniUnmaximizeTimerLocked()
 		wasMini = m.app.player.miniMode
 		if wasMini {
 			prevPinned = m.playerMiniPrevPinned
@@ -2239,9 +2315,17 @@ func (m *windowManager) handlePlayerWindowClosing(win *mygo.Window) {
 	// saved normal bounds while the window is still alive.
 	restoreFromMini := current && !mini && m.playerFullScreenFromMini
 	var savedBounds mygo.Rectangle
+	var overrideBounds mygo.Rectangle
+	overrideOK := false
+	wasMaximized := false
 	if current {
+		wasMaximized = m.playerMiniWasMaximized
+		if (mini || restoreFromMini) && m.playerMiniHasBounds {
+			overrideBounds, overrideOK = m.playerMiniSavedBounds, true
+		}
 		m.playerMiniWasMaximized = false
 		m.pendingMiniAfterUnmaximize = false
+		m.stopPlayerMiniUnmaximizeTimerLocked()
 	}
 	if restoreFromMini {
 		if m.playerMiniHasBounds {
@@ -2254,6 +2338,14 @@ func (m *windowManager) handlePlayerWindowClosing(win *mygo.Window) {
 	m.mu.Unlock()
 	if !current {
 		return
+	}
+	if overrideOK {
+		// MyGo captured the compact Mini frame as this window's normal bounds and
+		// may consider its in-memory state clean, so a close/quit while minimized
+		// would persist 480x270 without ever asking the store to save. Record the
+		// real pre-mini bounds for every later save and rewrite the file now.
+		m.recordPlayerWindowStateOverride(overrideBounds, wasMaximized)
+		m.persistPlayerWindowStateNow()
 	}
 	// A minimized window reports a compact/iconic frame that MyGo would persist
 	// as the StateKey. Restore it while it is still alive so the close-time
@@ -2339,6 +2431,7 @@ func (m *windowManager) handlePlayerWindowClosed(win *mygo.Window) {
 		m.playerMiniWasMaximized = false
 		m.pendingMiniAfterFullScreenExit = false
 		m.pendingMiniAfterUnmaximize = false
+		m.stopPlayerMiniUnmaximizeTimerLocked()
 		m.playerFullScreenFromMini = false
 	}
 	m.mu.Unlock()
@@ -2369,8 +2462,9 @@ func (m *windowManager) togglePlayerFullScreen() {
 	// Toggling fullscreen abandons any deferred Mini-mode transition.
 	m.pendingMiniAfterFullScreenExit = false
 	m.pendingMiniAfterUnmaximize = false
+	m.stopPlayerMiniUnmaximizeTimerLocked()
 	m.mu.Unlock()
-	if win == nil || win.IsDestroyed() {
+	if win == nil || win.IsDestroyed() || !mygo.App.IsReady() {
 		m.app.player.fullScreen = !m.app.player.fullScreen
 		return
 	}
@@ -2464,6 +2558,206 @@ var restoreMinimizedPlayerWindowForClose = func(win *mygo.Window) bool {
 	return true
 }
 
+// playerWindowStateKey is the MyGo StateKey of the player window.
+const playerWindowStateKey = "player-window"
+
+// playerWindowStateFileName mirrors MyGo's default window-state store file.
+const playerWindowStateFileName = "window-state.json"
+
+// playerWindowStateStore keeps MyGo's window states in the default
+// window-state.json, with one correction: while a pre-mini normal geometry is
+// recorded for the player window, every save writes those bounds instead of the
+// compact Mini frame. MyGo captures the 480x270 frame shortly after Mini mode
+// starts and treats it as the window's normal geometry, so a quit, OS logout or
+// a close while minimized/fullscreen would otherwise persist 480x270 as the
+// player's window size.
+type playerWindowStateStore struct {
+	manager *windowManager
+}
+
+func (s playerWindowStateStore) windowStatePath() (string, error) {
+	dir, err := mygo.App.Path(mygo.PathUserData)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, playerWindowStateFileName), nil
+}
+
+func windowStateHasPixelBounds(ws mygo.WindowState) bool {
+	return ws.PixelWidth > 0 && ws.PixelHeight > 0
+}
+
+func windowStateSameLogicalBounds(a, b mygo.WindowState) bool {
+	return a.X == b.X && a.Y == b.Y && a.Width == b.Width && a.Height == b.Height
+}
+
+func windowStateMatchesRect(ws mygo.WindowState, r mygo.Rectangle) bool {
+	return ws.X == r.X && ws.Y == r.Y && ws.Width == r.Width && ws.Height == r.Height
+}
+
+func windowStateIsUsableNormal(ws mygo.WindowState) bool {
+	return playerWindowBoundsUsable(mygo.Rectangle{
+		X: ws.X, Y: ws.Y, Width: ws.Width, Height: ws.Height,
+	}) && ws.Width >= playerWindowMinWidth && ws.Height >= playerWindowMinHeight
+}
+
+// mergePlayerWindowStateOverride reconciles a pre-mini normal-bounds override
+// with an existing/incoming MyGo WindowState so mixed-DPI Windows native pixel
+// bounds are never discarded when closing from Mini mode.
+func mergePlayerWindowStateOverride(
+	existing mygo.WindowState,
+	hasExisting bool,
+	override mygo.WindowState,
+	clamped mygo.Rectangle,
+	hasClamped bool,
+) mygo.WindowState {
+	if hasExisting && windowStateIsUsableNormal(existing) && windowStateHasPixelBounds(existing) {
+		if windowStateSameLogicalBounds(existing, override) || (hasClamped && windowStateMatchesRect(existing, clamped)) {
+			merged := existing
+			merged.Maximized = existing.Maximized || override.Maximized
+			merged.FullScreen = false
+			return merged
+		}
+	}
+	merged := override
+	if !windowStateHasPixelBounds(merged) && hasExisting && windowStateSameLogicalBounds(existing, override) && windowStateHasPixelBounds(existing) {
+		merged.PixelX = existing.PixelX
+		merged.PixelY = existing.PixelY
+		merged.PixelWidth = existing.PixelWidth
+		merged.PixelHeight = existing.PixelHeight
+	}
+	return merged
+}
+
+func (s playerWindowStateStore) LoadWindowStates() (map[string]mygo.WindowState, error) {
+	path, err := s.windowStatePath()
+	if err != nil {
+		return nil, err
+	}
+	data, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var states map[string]mygo.WindowState
+	if err := json.Unmarshal(data, &states); err != nil {
+		return nil, err // a damaged file is ignored and replaced by the next save
+	}
+	if s.manager != nil {
+		if ws, ok := states[playerWindowStateKey]; ok && windowStateIsUsableNormal(ws) {
+			s.manager.mu.Lock()
+			if !s.manager.playerStateOverrideSet {
+				s.manager.playerLastNormalState = ws
+				s.manager.playerLastNormalStateSet = true
+			}
+			s.manager.mu.Unlock()
+		}
+	}
+	return states, nil
+}
+
+func (s playerWindowStateStore) SaveWindowStates(states map[string]mygo.WindowState) error {
+	if len(states) > 0 && s.manager != nil {
+		s.manager.mu.Lock()
+		override, ok := s.manager.playerStateOverride, s.manager.playerStateOverrideSet
+		clamped, hasClamped := s.manager.playerStateOverrideClamped, s.manager.playerStateOverrideHasClamped
+		inMiniOrFromMini := s.manager.playerFullScreenFromMini || (s.manager.app != nil && s.manager.app.player.miniMode)
+		if !ok && !inMiniOrFromMini {
+			if ws, hasWS := states[playerWindowStateKey]; hasWS && windowStateIsUsableNormal(ws) {
+				s.manager.playerLastNormalState = ws
+				s.manager.playerLastNormalStateSet = true
+			}
+		}
+		s.manager.mu.Unlock()
+		if ok {
+			states = maps.Clone(states)
+			incoming, hasIncoming := states[playerWindowStateKey]
+			states[playerWindowStateKey] = mergePlayerWindowStateOverride(incoming, hasIncoming, override, clamped, hasClamped)
+		}
+	}
+	path, err := s.windowStatePath()
+	if err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(states, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(path, data, 0o644)
+}
+
+// recordPlayerWindowStateOverride stores the pre-mini normal bounds that every
+// subsequent window-state save must use for the player window, preserving any
+// matching pre-mini Windows mixed-DPI native pixel bounds.
+func (m *windowManager) recordPlayerWindowStateOverride(bounds mygo.Rectangle, maximized bool) {
+	if !playerWindowBoundsUsable(bounds) {
+		return
+	}
+	ws := mygo.WindowState{
+		X: bounds.X, Y: bounds.Y, Width: bounds.Width, Height: bounds.Height, Maximized: maximized,
+	}
+	var clamped mygo.Rectangle
+	hasClamped := false
+	if m.app != nil {
+		clamped = m.app.clampBoundsToWorkArea(bounds)
+		hasClamped = playerWindowBoundsUsable(clamped)
+	}
+	m.mu.Lock()
+	if m.playerLastNormalStateSet && windowStateSameLogicalBounds(m.playerLastNormalState, ws) && windowStateHasPixelBounds(m.playerLastNormalState) {
+		ws.PixelX = m.playerLastNormalState.PixelX
+		ws.PixelY = m.playerLastNormalState.PixelY
+		ws.PixelWidth = m.playerLastNormalState.PixelWidth
+		ws.PixelHeight = m.playerLastNormalState.PixelHeight
+	}
+	m.playerStateOverride = ws
+	m.playerStateOverrideSet = true
+	m.playerStateOverrideClamped = clamped
+	m.playerStateOverrideHasClamped = hasClamped
+	m.mu.Unlock()
+}
+
+func (m *windowManager) clearPlayerWindowStateOverride() {
+	m.mu.Lock()
+	m.playerStateOverride = mygo.WindowState{}
+	m.playerStateOverrideSet = false
+	m.playerStateOverrideClamped = mygo.Rectangle{}
+	m.playerStateOverrideHasClamped = false
+	m.mu.Unlock()
+}
+
+// persistPlayerWindowStateNow rewrites window-state.json with the recorded
+// override. MyGo saves only when its in-memory states are dirty; a close from a
+// minimized Mini window can leave them clean with the compact frame already on
+// disk, in which case SaveWindowStates never runs and the override would only
+// apply at some later unrelated save.
+func (m *windowManager) persistPlayerWindowStateNow() {
+	m.mu.Lock()
+	override, ok := m.playerStateOverride, m.playerStateOverrideSet
+	clamped, hasClamped := m.playerStateOverrideClamped, m.playerStateOverrideHasClamped
+	m.mu.Unlock()
+	if !ok {
+		return
+	}
+	store := playerWindowStateStore{manager: m}
+	states, err := store.LoadWindowStates()
+	if err != nil || states == nil {
+		states = make(map[string]mygo.WindowState)
+	}
+	existing, hasExisting := states[playerWindowStateKey]
+	states[playerWindowStateKey] = mergePlayerWindowStateOverride(existing, hasExisting, override, clamped, hasClamped)
+	path, err := store.windowStatePath()
+	if err != nil {
+		return
+	}
+	data, err := json.MarshalIndent(states, "", "  ")
+	if err != nil {
+		return
+	}
+	_ = writeFileAtomic(path, data, 0o644)
+}
+
 // playerNativeSurfaceCloseAsync runs one detached player-window engine's
 // blocking Stop/Close off the UI thread. Tests replace it to run the work
 // inline and observe the detach-before-close order.
@@ -2487,6 +2781,7 @@ type playerMiniWindow interface {
 	Bounds() mygo.Rectangle
 	IsFullScreen() bool
 	IsMaximized() bool
+	Restore()
 	Unmaximize()
 	Maximize()
 	SetMinimumSize(int, int)
@@ -2583,10 +2878,85 @@ func (m *windowManager) applyPlayerMiniMode(win *mygo.Window) {
 		m.mu.Unlock()
 		w.Unmaximize()
 		if w.IsMaximized() {
-			return // The OnUnmaximize callback will finish the transition.
+			// The OnUnmaximize callback normally finishes the transition. Arm a
+			// fallback so a platform that never delivers it cannot wedge Mini mode.
+			m.armPlayerMiniUnmaximizeFallback(win)
+			return
 		}
 	}
 	m.finishPlayerMiniMode(w, wasMaximized)
+}
+
+// stopPlayerMiniUnmaximizeTimerLocked cancels and invalidates the fallback timer.
+// The caller must hold m.mu.
+func (m *windowManager) stopPlayerMiniUnmaximizeTimerLocked() {
+	m.playerMiniUnmaximizeTimerGen++
+	if m.playerMiniUnmaximizeTimer != nil {
+		m.playerMiniUnmaximizeTimer.Stop()
+		m.playerMiniUnmaximizeTimer = nil
+	}
+}
+
+// armPlayerMiniUnmaximizeFallback schedules the timer that finishes a deferred
+// Mini transition when the platform never reports the unmaximize.
+func (m *windowManager) armPlayerMiniUnmaximizeFallback(win *mygo.Window) {
+	if win == nil || m.isDispatchClosed() || (m.app != nil && m.app.isShuttingDown()) {
+		return
+	}
+	m.mu.Lock()
+	m.stopPlayerMiniUnmaximizeTimerLocked()
+	if m.playerWin != win || !m.pendingMiniAfterUnmaximize {
+		m.mu.Unlock()
+		return
+	}
+	gen := m.playerMiniUnmaximizeTimerGen
+	m.playerMiniUnmaximizeTimer = time.AfterFunc(playerMiniUnmaximizeFallbackDelay, func() {
+		m.enqueueDispatchScoped(winScopePlayer, func() {
+			m.handlePlayerMiniUnmaximizeTimeoutGen(win, gen)
+		})
+	})
+	m.mu.Unlock()
+}
+
+// handlePlayerMiniUnmaximizeTimeout finishes the transition after the fallback
+// delay. It runs on the UI thread.
+func (m *windowManager) handlePlayerMiniUnmaximizeTimeout(win *mygo.Window) {
+	m.mu.Lock()
+	gen := m.playerMiniUnmaximizeTimerGen
+	m.mu.Unlock()
+	m.handlePlayerMiniUnmaximizeTimeoutGen(win, gen)
+}
+
+func (m *windowManager) handlePlayerMiniUnmaximizeTimeoutGen(win *mygo.Window, gen uint64) {
+	if m.isDispatchClosed() || (m.app != nil && m.app.isShuttingDown()) {
+		return
+	}
+	m.mu.Lock()
+	if m.playerMiniUnmaximizeTimerGen != gen || m.playerWin != win || !m.pendingMiniAfterUnmaximize {
+		m.mu.Unlock()
+		return
+	}
+	m.stopPlayerMiniUnmaximizeTimerLocked()
+	m.pendingMiniAfterUnmaximize = false
+	m.mu.Unlock()
+	w := m.miniModeWindow(win)
+	if w == nil || w.IsFullScreen() {
+		return
+	}
+	if w.IsMaximized() {
+		// Retry unmaximize first (on GTK, Restore only deiconifies and does not
+		// unmaximize), then fall back to Restore for platforms where Restore
+		// exits maximized state. Enter Mini mode only if unmaximize actually
+		// succeeded; otherwise abort so we never enter Mini while maximized.
+		w.Unmaximize()
+		if w.IsMaximized() {
+			w.Restore()
+		}
+		if w.IsMaximized() {
+			return
+		}
+	}
+	m.finishPlayerMiniMode(w, true)
 }
 
 func (m *windowManager) handlePlayerUnmaximize(win *mygo.Window) {
@@ -2597,6 +2967,7 @@ func (m *windowManager) handlePlayerUnmaximize(win *mygo.Window) {
 	}
 	// The deferred callback can run after the OS has already maximized again.
 	m.pendingMiniAfterUnmaximize = false
+	m.stopPlayerMiniUnmaximizeTimerLocked()
 	m.mu.Unlock()
 	if w := m.miniModeWindow(win); w != nil && !w.IsFullScreen() && !w.IsMaximized() {
 		m.finishPlayerMiniMode(w, true)
@@ -2608,10 +2979,12 @@ func (m *windowManager) finishPlayerMiniMode(w playerMiniWindow, wasMaximized bo
 	hasBounds := false
 	if w != nil {
 		savedBounds = w.Bounds()
-		// A minimized frame (Windows iconic bounds) or any invalid rect is not
-		// a usable pre-mini geometry: falling back to the default Mini size is
-		// safer than later restoring 480x270 as the normal player window.
-		hasBounds = playerWindowBoundsUsable(savedBounds) && !playerMiniWindowIsMinimized(w)
+		// A minimized frame (Windows iconic bounds), a maximized frame (the
+		// deferred transition ran before the unmaximize took effect) or any
+		// invalid rect is not a usable pre-mini geometry: falling back to the
+		// default Mini size is safer than later restoring 480x270 as the normal
+		// player window.
+		hasBounds = !w.IsMaximized() && playerWindowBoundsUsable(savedBounds) && !playerMiniWindowIsMinimized(w)
 	}
 	miniW, miniH := playerMiniDefaultWidth, playerMiniDefaultHeight
 	if metrics := m.app.player.metrics; metrics != nil {
@@ -2620,6 +2993,7 @@ func (m *windowManager) finishPlayerMiniMode(w playerMiniWindow, wasMaximized bo
 	m.mu.Lock()
 	m.pendingMiniAfterFullScreenExit = false
 	m.pendingMiniAfterUnmaximize = false
+	m.stopPlayerMiniUnmaximizeTimerLocked()
 	m.playerMiniPrevPinned = m.app.player.pinned
 	// Fullscreen entered from Mini mode keeps the true pre-mini bounds. If the
 	// user asks for Mini again while leaving that fullscreen, the frame the
@@ -2666,6 +3040,7 @@ func (m *windowManager) exitPlayerMiniMode(win *mygo.Window) {
 	m.playerMiniWasMaximized = false
 	m.pendingMiniAfterFullScreenExit = false
 	m.pendingMiniAfterUnmaximize = false
+	m.stopPlayerMiniUnmaximizeTimerLocked()
 	m.playerFullScreenFromMini = false
 	m.mu.Unlock()
 	m.app.player.miniMode = false

@@ -17,6 +17,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"binggantv/internal/netx"
 	"binggantv/internal/source"
 )
 
@@ -34,6 +35,10 @@ const (
 	dashRelativeSegment     = ".kankan-dash-relative"
 	maxDASHNetPathHops      = 16
 	dashXLinkNamespace      = "http://www.w3.org/1999/xlink"
+	// Only the direct UTC timing scheme carries its clock inline. Every other
+	// scheme names an external clock source the DASH client would contact
+	// outside this relay.
+	dashDirectUTCTimingScheme = "urn:mpeg:dash:utc:direct:2014"
 	// Resolving a manifest materializes every effective BaseURL alternative at
 	// every level. Nested alternatives multiply into a Cartesian product, so
 	// cap both the alternatives kept per level and the cumulative resolutions
@@ -637,15 +642,17 @@ func (s *Session) resolveDASHRequest(tok, localPath, rawQuery string, forceQuery
 }
 
 func (s *Session) serveDASHManifest(w http.ResponseWriter, resp *http.Response, prefix []byte, headOnly, fragment bool) {
+	// A coding this relay cannot decode was never inspected, and a HEAD probe
+	// must not promise a manifest body the GET path would reject.
+	if netx.HasContentEncoding(resp) {
+		http.Error(w, "unsupported DASH manifest encoding", http.StatusBadGateway)
+		return
+	}
 	if headOnly {
 		w.Header().Set("Content-Type", dashMediaType)
 		w.Header().Set("Cache-Control", "no-cache")
 		extendRelayWriteDeadline(w)
 		w.WriteHeader(http.StatusOK)
-		return
-	}
-	if resp.Header.Get("Content-Encoding") != "" {
-		http.Error(w, "unsupported DASH manifest encoding", http.StatusBadGateway)
 		return
 	}
 	raw, err := io.ReadAll(io.LimitReader(io.MultiReader(bytes.NewReader(prefix), resp.Body), maxDASHManifestBytes+1))
@@ -1122,10 +1129,16 @@ func (s *Session) rewriteDASHManifest(raw []byte, origin *url.URL, fragment bool
 			// Network-path references inherit the selected parent's scheme,
 			// including scheme-relative xml:base across mixed-scheme BaseURLs.
 			rewritten, err = proxyNetPathURL(first)
-		case ref.Scheme == "" && ref.Host == "" && samePath:
-			// A common path can inherit the selected parent's origin.
+		case ref.Scheme == "" && ref.Host == "" && samePath && !xlink:
+			// A common path can inherit the selected parent's origin. XLink
+			// references stay absolute so the client fetches the exact manifest
+			// the relay registered instead of a relative hop it would resolve
+			// outside the scoped proxy path.
 			rewritten, err = proxyRootPathURL(first)
-		case relative && !withinAll && len(targets) > 1:
+		case relative && !withinAll && len(targets) > 1 && !xlink:
+			// XLink references must fall through to the absolute proxy URL for
+			// the same reason: a relative hop is resolved against the local
+			// manifest URL without the DASH scope token, which the relay rejects.
 			rewritten, err = proxyRelativeURL(dirs, targets)
 		default:
 			rewritten, err = proxyURL(first)
@@ -1164,6 +1177,13 @@ func (s *Session) rewriteDASHManifest(raw []byte, origin *url.URL, fragment bool
 	var writeElement func(*dashElement, *dashBaseLevel, *url.URL, []dashAddressing) error
 	writeElement = func(elem *dashElement, level *dashBaseLevel, docBase *url.URL, inherited []dashAddressing) error {
 		bases := level.urls
+		if elem.start.Name.Local == "UTCTiming" && !dashDirectUTCTiming(elem.start) {
+			// An HTTP/NTP timing scheme names a clock source the DASH client
+			// would contact directly, outside this relay's proxy and
+			// destination policy. Only an inline direct timestamp is safe to
+			// forward unchanged; the rest is omitted.
+			return nil
+		}
 		if elem.start.Name.Local == "PatchLocation" {
 			// The relay serves patch documents unrewritten, so an advertised
 			// patch could replace scoped media URLs with unproxied ones. Omit
@@ -1424,6 +1444,37 @@ func dashURLAttribute(element, attr string) bool {
 		return attr == "media" || attr == "index"
 	case "Initialization", "RepresentationIndex", "BitstreamSwitching":
 		return attr == "sourceURL"
+	}
+	return false
+}
+
+// dashDirectUTCTiming reports whether a UTCTiming element carries its clock
+// inline with a parseable timestamp (ISO/IEC 23009-1 §5.8.4.11). Any other
+// scheme, including HTTP ISO/xsdate/head/NTP, NTP and unknown values, makes the
+// client fetch an external clock source that this relay never validated.
+func dashDirectUTCTiming(start xml.StartElement) bool {
+	var scheme, value string
+	for _, attr := range start.Attr {
+		// Only unprefixed attributes name the scheme and value. A namespaced
+		// attribute such as x:schemeIdUri is foreign metadata and must not
+		// shadow an unprefixed external clock URL the client would contact.
+		if attr.Name.Space != "" {
+			continue
+		}
+		switch attr.Name.Local {
+		case "schemeIdUri":
+			scheme = strings.TrimSpace(attr.Value)
+		case "value":
+			value = strings.TrimSpace(attr.Value)
+		}
+	}
+	if !strings.EqualFold(scheme, dashDirectUTCTimingScheme) || value == "" {
+		return false
+	}
+	for _, layout := range [...]string{time.RFC3339Nano, "2006-01-02T15:04:05.999999999"} {
+		if _, err := time.Parse(layout, value); err == nil {
+			return true
+		}
 	}
 	return false
 }

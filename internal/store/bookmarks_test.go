@@ -548,3 +548,107 @@ func TestBrowserBookmarksBackupBackwardCompatibility(t *testing.T) {
 		t.Fatal("unknown section should be rejected")
 	}
 }
+
+// TestNormalizeBookmarkIconURL covers the Wave-6 icon URL audit: icons must obey the same
+// port and canonical-round-trip rules as bookmark URLs, because a stored icon must always be
+// loadable again, and userinfo in an icon URL is never legitimate.
+func TestNormalizeBookmarkIconURL(t *testing.T) {
+	cases := []struct {
+		in, want string
+	}{
+		{in: "https://icons.example.com/fav.ico", want: "https://icons.example.com/fav.ico"},
+		{in: "  HTTPS://Icons.Example.COM/Fav.ico  ", want: "https://icons.example.com/Fav.ico"},
+		{in: "https://icons.example.com:8443/fav.ico", want: "https://icons.example.com:8443/fav.ico"},
+		{in: "http://[FE80::1%25En0]/fav.ico", want: "http://[fe80::1%25En0]/fav.ico"},
+		{in: "javascript:alert(1)"},
+		{in: "data:image/png;base64,AAAA"},
+		{in: "file:///tmp/fav.ico"},
+		{in: `https://icons.example.com\@evil.example/fav.ico`},
+		{in: "https://icons.example.com:/fav.ico"},
+		{in: "https://icons.example.com:0/fav.ico"},
+		{in: "https://icons.example.com:99999/fav.ico"},
+		{in: "https://icons.example.com:70000/fav.ico"},
+		{in: "http://[fe80::1%Ä]/fav.ico"},
+		{in: "https://user:pw@icons.example.com/fav.ico"},
+		{in: ""},
+		{in: "   "},
+	}
+	for _, tc := range cases {
+		if got := normalizeBookmarkIconURL(tc.in); got != tc.want {
+			t.Errorf("normalizeBookmarkIconURL(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+// TestBrowserBookmarkUpsertDropsUnroutableIconURL checks the icon normalizer at the write
+// path: an icon with an out-of-range or empty port must not be persisted.
+func TestBrowserBookmarkUpsertDropsUnroutableIconURL(t *testing.T) {
+	st := openBookmarkTestStore(t)
+
+	for i, icon := range []string{
+		"https://icons.example.com:99999/fav.ico",
+		"https://icons.example.com:/fav.ico",
+		"http://[fe80::1%Ä]/fav.ico",
+	} {
+		b, err := st.UpsertBrowserBookmark(model.BrowserBookmark{
+			URL:     fmt.Sprintf("https://page.example.com/%d", i),
+			IconURL: icon,
+		})
+		if err != nil {
+			t.Fatalf("Upsert with icon %q: %v", icon, err)
+		}
+		if b.IconURL != "" {
+			t.Errorf("invalid icon %q stored as %q", icon, b.IconURL)
+		}
+	}
+}
+
+func TestLegacyBookmarkIconsNormalizedOnReadExportAndImport(t *testing.T) {
+	st := openBookmarkTestStore(t)
+	for i, tc := range []struct {
+		icon, want string
+	}{
+		{"https://example.test:65536/icon.png", ""},
+		{"https://[fe80::1%25eth0%2Fbad]/icon.png", ""},
+		{"https://example.test:443/icon.png", "https://example.test/icon.png"},
+	} {
+		id := fmt.Sprint(i)
+		b, err := st.UpsertBrowserBookmark(model.BrowserBookmark{
+			RecordID: id, URL: "https://example.test/" + id,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.db.Exec("UPDATE browser_bookmarks SET icon_url = ? WHERE record_id = ?", tc.icon, b.RecordID); err != nil {
+			t.Fatal(err)
+		}
+		active, err := st.ListBrowserBookmarks()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := findBookmark(t, active, b.RecordID).IconURL; got != tc.want {
+			t.Errorf("listed icon %q = %q, want %q", tc.icon, got, tc.want)
+		}
+		data, err := st.ExportBackup()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var payload BackupPayload
+		if err := json.Unmarshal(data, &payload); err != nil {
+			t.Fatal(err)
+		}
+		if got := findBookmark(t, payload.BrowserBookmarks, b.RecordID).IconURL; got != tc.want {
+			t.Errorf("exported icon %q = %q, want %q", tc.icon, got, tc.want)
+		}
+		b.IconURL = tc.icon
+		payload.BrowserBookmarks = []model.BrowserBookmark{b}
+		restored := openBookmarkTestStore(t)
+		if _, err := restored.ImportBackup(secMarshal(t, payload), BackupRestoreReplace); err != nil {
+			t.Fatal(err)
+		}
+		var icon string
+		if err := restored.db.QueryRow("SELECT icon_url FROM browser_bookmarks WHERE record_id = ?", b.RecordID).Scan(&icon); err != nil || icon != tc.want {
+			t.Errorf("imported icon %q = %q, %v, want %q", tc.icon, icon, err, tc.want)
+		}
+	}
+}

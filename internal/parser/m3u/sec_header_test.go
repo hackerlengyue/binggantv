@@ -73,3 +73,44 @@ func TestSecM3UValidatesEachCustomHeader(t *testing.T) {
 		t.Fatalf("filtered custom headers = %q (%v)", filtered, got)
 	}
 }
+
+func TestExportDropsCredentialBearingProxyAndCatchupAttributes(t *testing.T) {
+	const catchupSecret = "https://portal.example.test/timeshift.php?username=alice&password=pw&start=${(b)yyyyMMddHHmmss}"
+	res := &model.PlaylistResult{
+		Channels: []model.Channel{{
+			model.KeyName:          "Secret",
+			model.KeyURL:           "https://example.test/live.m3u8",
+			model.KeyHTTPProxy:     "http://alice:pw@proxy.example.test:8080",
+			model.KeySOCKS5Proxy:   "socks5://alice:pw@127.0.0.1:1080",
+			model.KeyCatchupSource: catchupSecret,
+		}},
+		Catchup:       "append",
+		CatchupSource: catchupSecret,
+	}
+	data := ExportM3U(res)
+	for _, secret := range []string{"alice:pw@", "username=alice", "password=pw"} {
+		if strings.Contains(data, secret) {
+			t.Fatalf("export leaked %q: %s", secret, data)
+		}
+	}
+	if strings.Contains(data, "http-proxy=") || strings.Contains(data, "socks5-proxy=") ||
+		strings.Contains(data, "catchup-source=") {
+		t.Fatalf("export retained credential-bearing attributes: %s", data)
+	}
+
+	// Clean proxy and catch-up values must still round-trip.
+	clean := &model.PlaylistResult{
+		Channels: []model.Channel{{
+			model.KeyName:          "Clean",
+			model.KeyURL:           "https://example.test/live.m3u8",
+			model.KeyHTTPProxy:     "127.0.0.1:7890",
+			model.KeyCatchupSource: "?playseek=${(b)yyyyMMddHHmmss}",
+		}},
+	}
+	out := ExportM3U(clean)
+	for _, want := range []string{`http-proxy="127.0.0.1:7890"`, `catchup-source="?playseek=`} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("export dropped clean attribute %q: %s", want, out)
+		}
+	}
+}

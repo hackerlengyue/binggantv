@@ -64,13 +64,6 @@ const (
 	maxActivePlaylistRanges  = 256
 )
 
-// mpvNodeList mirrors mpv_node_list from mpv/client.h.
-type mpvNodeList struct {
-	num    int32
-	values *mpvNode
-	keys   **byte
-}
-
 // Callback trampolines cannot be freed on Windows. Register one for the
 // process, and give mpv an integer cookie, never a pointer into the Go heap.
 var (
@@ -113,7 +106,10 @@ func (lib *mpvLib) loadMPVPlaylistEntry(handle uintptr, url string) (int64, int3
 	args := [...]*byte{&command[0], &filename[0], &mode[0], nil}
 	var result mpvNode
 	rc := lib.commandRet(handle, &args[0], &result)
-	runtime.KeepAlive(args)
+	runtime.KeepAlive(command)
+	runtime.KeepAlive(filename)
+	runtime.KeepAlive(mode)
+	runtime.KeepAlive(&args)
 	if rc < 0 {
 		return 0, rc
 	}
@@ -130,7 +126,7 @@ func (n *mpvNode) mapField(name string) mpvNode {
 		return mpvNode{}
 	}
 	list := n.list()
-	if list == nil || list.num <= 0 {
+	if list == nil || list.num <= 0 || list.keys == nil || list.values == nil {
 		return mpvNode{}
 	}
 	keys := unsafe.Slice(list.keys, list.num)
@@ -165,14 +161,17 @@ func (b *Backend) visitPlaylistNode(visit func(playlistEntry)) bool {
 		}
 		ok = true
 		list := result.list()
-		if list == nil || list.num <= 0 {
+		if list == nil || list.num <= 0 || list.values == nil {
 			return
 		}
 		entries := unsafe.Slice(list.values, list.num)
 		for i := range entries {
 			playing := entries[i].mapField("playing")
+			current := entries[i].mapField("current")
 			visit(playlistEntry{
-				ID: entries[i].int64Field("id"), Playing: playing.format == mpvFormatFlag && int32(playing.u) != 0,
+				ID:      entries[i].int64Field("id"),
+				Playing: playing.format == mpvFormatFlag && int32(playing.u) != 0,
+				Current: current.format == mpvFormatFlag && int32(current.u) != 0,
 			})
 		}
 	})
@@ -238,16 +237,19 @@ func (b *Backend) mergePlaylistEntryRangesLocked() {
 	b.activePlaylistEntries = merged
 }
 
-// redirectPlaylistEntry tracks the inserted entries and retires the redirected
-// entry. Ranges stay sorted and disjoint so adjacent IDs take one slot. It
-// reports whether the redirect matched an entry this backend owns: a stale
-// event from an earlier Open must not disturb the current load's bookkeeping.
-func (b *Backend) redirectPlaylistEntry(end *mpvEventEndFile) bool {
-	// Check ownership before the insertion below widens the range set, so the
-	// redirecting entry can only match an entry tracked before this event.
-	if !b.ownsPlaylistEntry(end.playlistEntryID) {
-		return false
+func (b *Backend) trimPlaylistEntryRangesLocked() {
+	ranges := b.activePlaylistEntries
+	if excess := len(ranges) - maxActivePlaylistRanges; excess > 0 {
+		// mpv assigns new entries increasing IDs. Prefer newer ranges when
+		// a highly fragmented playlist exceeds the tracking limit.
+		b.activePlaylistEntries = slices.Delete(ranges, 0, excess)
+		b.activePlaylistRangesTruncated = true
 	}
+}
+
+// redirectPlaylistEntry tracks inserted entries and retires the redirecting
+// entry after the caller has verified that it belongs to this load.
+func (b *Backend) redirectPlaylistEntry(end *mpvEventEndFile) {
 	first, count := end.playlistInsertID, int64(end.playlistInsertNumItems)
 	if first > 0 && count > 0 && first <= math.MaxInt64-(count-1) {
 		b.activePlaylistEntries = append(b.activePlaylistEntries, playlistEntryRange{first: first, count: count})
@@ -255,19 +257,16 @@ func (b *Backend) redirectPlaylistEntry(end *mpvEventEndFile) bool {
 	}
 
 	b.retirePlaylistEntry(end.playlistEntryID)
-	ranges := b.activePlaylistEntries
-	if excess := len(ranges) - maxActivePlaylistRanges; excess > 0 {
-		// mpv assigns new entries increasing IDs. Prefer newer ranges when
-		// a highly fragmented playlist exceeds the tracking limit.
-		b.activePlaylistEntries = slices.Delete(ranges, 0, excess)
-	}
-	return true
+	b.trimPlaylistEntryRangesLocked()
 }
 
 // retirePlaylistEntry removes an ID already verified to belong to this load.
 func (b *Backend) retirePlaylistEntry(id int64) {
 	ranges := b.activePlaylistEntries
 	i := slices.IndexFunc(ranges, func(r playlistEntryRange) bool { return r.contains(id) })
+	if i < 0 {
+		return
+	}
 	entry := &ranges[i]
 	offset := id - entry.first
 	switch {
@@ -284,6 +283,7 @@ func (b *Backend) retirePlaylistEntry(id int64) {
 		ranges = slices.Insert(ranges, i+1, right)
 	}
 	b.activePlaylistEntries = ranges
+	b.trimPlaylistEntryRangesLocked()
 }
 
 // drainEvents consumes the mpv event queue without blocking. It runs on the
@@ -316,13 +316,12 @@ func (b *Backend) drainEventsCount() (int, bool) {
 	b.openMu.Lock()
 	defer b.openMu.Unlock()
 
-	handle := b.handle
-	if handle == 0 {
-		return 0, false
-	}
 	drained := 0
 	for n := 0; n < 64; n++ {
-		eventPtr := b.lib.waitEvent(handle, 0)
+		var eventPtr unsafe.Pointer
+		b.withHandle(func(handle uintptr) {
+			eventPtr = b.lib.waitEvent(handle, 0)
+		})
 		if eventPtr == nil {
 			return drained, false
 		}
@@ -338,11 +337,7 @@ func (b *Backend) drainEventsCount() (int, bool) {
 			// mpv_event_start_file contains one int64_t playlist_entry_id.
 			if event.data != nil {
 				entryID := *(*int64)(event.data)
-				owned := b.ownsPlaylistEntry(entryID)
-				if !owned && b.playlistEventsLost {
-					owned = b.reconcilePlaylistEntryLocked(entryID)
-				}
-				b.awaitingCurrentFileLoaded = owned
+				b.awaitingCurrentFileLoaded = b.ownsOrReconcilePlaylistEntryLocked(entryID)
 			} else {
 				b.awaitingCurrentFileLoaded = false
 			}
@@ -365,10 +360,8 @@ func (b *Backend) drainEventsCount() (int, bool) {
 				continue
 			}
 			end := (*mpvEventEndFile)(event.data)
-			if !b.ownsPlaylistEntry(end.playlistEntryID) {
-				if !b.playlistEventsLost || !b.reconcilePlaylistEntryLocked(end.playlistEntryID) {
-					continue
-				}
+			if !b.ownsOrReconcilePlaylistEntryLocked(end.playlistEntryID) {
+				continue
 			}
 			b.awaitingCurrentFileLoaded = false
 			switch end.reason {
@@ -377,22 +370,23 @@ func (b *Backend) drainEventsCount() (int, bool) {
 				// tracked entry, and libmpv goes idle before the stats poll
 				// can confirm playback. Record the failure now instead of
 				// leaving "loading" until the load timeout expires.
-				if b.redirectPlaylistEntry(end) {
-					b.mu.Lock()
-					b.awaitingPlaylistSibling = len(b.activePlaylistEntries) != 0
-					if b.awaitingPlaylistSibling {
-						b.restartPlaylistSiblingTimeoutLocked()
-					} else {
-						if !b.endedEOF && b.lastError == "" {
-							b.lastError = b.pendingSiblingError
-							if b.lastError == "" {
-								b.lastError = loadFailureMessage
-							}
+				b.redirectPlaylistEntry(end)
+				hasSibling := b.hasRemainingPlaylistEntriesLocked(end.playlistEntryID)
+				b.playlistSiblingAfterID = end.playlistEntryID
+				b.mu.Lock()
+				b.awaitingPlaylistSibling = hasSibling
+				if hasSibling {
+					b.restartPlaylistSiblingTimeoutLocked()
+				} else {
+					if !b.endedEOF && b.lastError == "" {
+						b.lastError = b.pendingSiblingError
+						if b.lastError == "" {
+							b.lastError = loadFailureMessage
 						}
-						b.pendingSiblingError = ""
 					}
-					b.mu.Unlock()
+					b.pendingSiblingError = ""
 				}
+				b.mu.Unlock()
 			case mpvEndFileReasonEOF, mpvEndFileReasonError:
 				message := ""
 				if end.reason == mpvEndFileReasonError {
@@ -405,9 +399,11 @@ func (b *Backend) drainEventsCount() (int, bool) {
 					}
 				}
 				b.retirePlaylistEntry(end.playlistEntryID)
+				hasSibling := b.hasRemainingPlaylistEntriesLocked(end.playlistEntryID)
+				b.playlistSiblingAfterID = end.playlistEntryID
 				b.mu.Lock()
-				b.awaitingPlaylistSibling = len(b.activePlaylistEntries) != 0
-				if b.awaitingPlaylistSibling {
+				b.awaitingPlaylistSibling = hasSibling
+				if hasSibling {
 					b.pendingSiblingError = message
 					b.restartPlaylistSiblingTimeoutLocked()
 				} else {

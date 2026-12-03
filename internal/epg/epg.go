@@ -1162,7 +1162,14 @@ func programmesOnDayShifted(programs []Programme, day time.Time, offset time.Dur
 			continue
 		}
 		stop := EffectiveStopSorted(programs, i)
-		if !stop.IsZero() && !stop.After(start) {
+		if stop.IsZero() {
+			// The final open-ended row has no next start to bound it. It belongs
+			// only to the day containing its own start, otherwise it would
+			// match every future date.
+			if p.Start.Before(start) {
+				continue
+			}
+		} else if !stop.After(start) {
 			continue
 		}
 		if p.Stop.IsZero() && !stop.IsZero() && !stop.Before(end) {

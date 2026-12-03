@@ -347,30 +347,58 @@ typealias SwrContext = OpaquePointer
 
 class AudioSwresample: FrameChange {
     private var swrContext: SwrContext?
-    private var descriptor: AudioDescriptor
+    /// The asset track's descriptor owns the *output* configuration. A route or
+    /// spatial-audio change rewrites it on a notification thread while this
+    /// converter runs on the decode thread, so every read of the output config
+    /// goes through `outputSnapshot()`.
+    private let descriptor: AudioDescriptor
+    /// The decoded frame's *input* configuration. Kept separate from
+    /// `descriptor` so a frame whose layout differs from the container header
+    /// never decouples this converter from later output changes.
+    private var inputDescriptor: AudioDescriptor
     /// Owned deep copy of the output layout `swrContext` was configured with.
     /// `AVChannelLayout` must never be struct-assigned (see `ownedCopy()`), so
     /// this is allocated once here and released in `deinit`/`shutdown()`.
     private var outChannel: AVChannelLayout
+    /// Output format `swrContext` was configured with. The frame allocation and
+    /// `swr_convert` must both use exactly this value: re-reading the shared
+    /// descriptor between them is the heap-overflow race this guards.
+    private var outputFormat: AVAudioFormat?
 
     init(audioDescriptor: AudioDescriptor) {
         descriptor = audioDescriptor
+        inputDescriptor = audioDescriptor
         outChannel = AVChannelLayout()
-        _ = setup(descriptor: descriptor)
+        var initialOutput = descriptor.outputSnapshot()
+        defer { av_channel_layout_uninit(&initialOutput.outChannel) }
+        _ = setup(input: inputDescriptor, output: initialOutput)
     }
 
     deinit {
         shutdown()
     }
 
-    private func setup(descriptor: AudioDescriptor) -> Bool {
-        guard (1 ... 64).contains(descriptor.channel.nb_channels) else {
+    private func matchesConfiguredOutput(_ target: (outChannel: AVChannelLayout, audioFormat: AVAudioFormat)) -> Bool {
+        guard let configuredFormat = outputFormat else { return false }
+        return outChannel == target.outChannel
+            && configuredFormat == target.audioFormat
+            && configuredFormat.sampleFormat == target.audioFormat.sampleFormat
+            && configuredFormat.isInterleaved == target.audioFormat.isInterleaved
+            && configuredFormat.sampleRate == target.audioFormat.sampleRate
+    }
+
+    private func setup(input: AudioDescriptor, output: (outChannel: AVChannelLayout, audioFormat: AVAudioFormat)) -> Bool {
+        guard (1 ... 64).contains(input.channel.nb_channels) else {
             shutdown()
             return false
         }
+        var targetOut = output.outChannel
+        let targetRate = output.audioFormat.sampleRate > 0
+            ? Int32(output.audioFormat.sampleRate.rounded())
+            : descriptor.outputSampleRate
         let allocResult = swr_alloc_set_opts2(&swrContext,
-                                            &descriptor.outChannel, descriptor.audioFormat.sampleFormat, descriptor.outputSampleRate,
-                                            &descriptor.channel, descriptor.sampleFormat, descriptor.sourceSampleRate, 0, nil)
+                                            &targetOut, output.audioFormat.sampleFormat, targetRate,
+                                            &input.channel, input.sampleFormat, input.sourceSampleRate, 0, nil)
         guard allocResult >= 0, swrContext != nil else {
             shutdown()
             return false
@@ -382,45 +410,51 @@ class AudioSwresample: FrameChange {
         } else {
             // Replace the owned copy instead of struct-assigning it: the old one
             // may hold a CUSTOM map that would leak, and the new one must not
-            // alias `descriptor`'s storage (it is freed with the AVFrame).
+            // alias `output`'s storage (it is freed with the AVFrame).
             av_channel_layout_uninit(&outChannel)
-            outChannel = descriptor.outChannel.ownedCopy()
+            outChannel = output.outChannel.ownedCopy()
+            outputFormat = output.audioFormat
             return true
         }
     }
 
     func change(avframe: UnsafeMutablePointer<AVFrame>, hasHDRVivid _: Bool) throws -> MEFrame {
-        if swrContext == nil || !(descriptor == avframe.pointee) || !(outChannel == descriptor.outChannel) {
+        var currentOutput = descriptor.outputSnapshot()
+        defer { av_channel_layout_uninit(&currentOutput.outChannel) }
+        if swrContext == nil || !(inputDescriptor == avframe.pointee) || !matchesConfiguredOutput(currentOutput) {
             // AudioDescriptor(frame:) deep-copies the layout: the AVFrame's own
             // `ch_layout` is uninitialised by `av_frame_unref` right after this
-            // call, which used to leave `descriptor.channel` dangling.
-            let newDescriptor = AudioDescriptor(frame: avframe.pointee)
-            if setup(descriptor: newDescriptor) {
-                descriptor = newDescriptor
+            // call, which used to leave the input layout dangling.
+            let newInput = AudioDescriptor(frame: avframe.pointee)
+            if setup(input: newInput, output: currentOutput) {
+                inputDescriptor = newInput
             } else {
-                throw NSError(errorCode: .auidoSwrInit, userInfo: ["outChannel": newDescriptor.outChannel.description, "inChannel": newDescriptor.channel.description])
+                throw NSError(errorCode: .auidoSwrInit, userInfo: ["outChannel": currentOutput.outChannel.description, "inChannel": newInput.channel.description])
             }
         }
-        guard let swrContext else {
-            throw NSError(errorCode: .auidoSwrInit, userInfo: ["outChannel": descriptor.outChannel.description, "inChannel": descriptor.channel.description])
+        guard let swrContext, let outputFormat else {
+            throw NSError(errorCode: .auidoSwrInit, userInfo: ["outChannel": currentOutput.outChannel.description, "inChannel": inputDescriptor.channel.description])
         }
         let numberOfSamples = avframe.pointee.nb_samples
         let outSamples = swr_get_out_samples(swrContext, numberOfSamples)
         guard outSamples > 0 else {
-            return AudioFrame(dataSize: 0, audioFormat: descriptor.audioFormat)
+            return AudioFrame(dataSize: 0, audioFormat: outputFormat)
         }
-        let channels = descriptor.outChannel.nb_channels
+        // `outChannel`/`outputFormat` are the exact pair `swrContext` was
+        // initialized with, so the plane allocation below always matches what
+        // `swr_convert` writes.
+        let channels = outChannel.nb_channels
         var linesize: Int32 = 0
-        let bufferSize = av_samples_get_buffer_size(&linesize, channels, outSamples, descriptor.audioFormat.sampleFormat, 1)
+        let bufferSize = av_samples_get_buffer_size(&linesize, channels, outSamples, outputFormat.sampleFormat, 1)
         guard bufferSize > 0, bufferSize <= AudioFrame.maxDataSize else {
-            return AudioFrame(dataSize: 0, audioFormat: descriptor.audioFormat)
+            return AudioFrame(dataSize: 0, audioFormat: outputFormat)
         }
-        let frame = AudioFrame(dataSize: Int(linesize), audioFormat: descriptor.audioFormat)
-        let outputPlanes = descriptor.audioFormat.isInterleaved ? 1 : Int(channels)
+        let frame = AudioFrame(dataSize: Int(linesize), audioFormat: outputFormat)
+        let outputPlanes = outputFormat.isInterleaved ? 1 : Int(channels)
         guard frame.dataSize > 0, frame.data.count == outputPlanes else { return frame }
         // `extended_data` covers every plane, including planar layouts with more than
         // AV_NUM_DATA_POINTERS (8) channels where `data` would be truncated.
-        let inputPlanes = av_sample_fmt_is_planar(descriptor.sampleFormat) != 0 ? descriptor.sourceChannelCount : 1
+        let inputPlanes = av_sample_fmt_is_planar(inputDescriptor.sampleFormat) != 0 ? inputDescriptor.sourceChannelCount : 1
         let converted: Int32
         if let extendedData = avframe.pointee.extended_data {
             converted = extendedData.withMemoryRebound(to: UnsafePointer<UInt8>?.self, capacity: inputPlanes) { inputPtr in
@@ -441,23 +475,30 @@ class AudioSwresample: FrameChange {
     func shutdown() {
         swr_free(&swrContext)
         av_channel_layout_uninit(&outChannel)
+        outputFormat = nil
     }
 }
 
 public class AudioDescriptor: Equatable {
     private static let defaultSampleRate: Int32 = 48_000
+    /// Guards the mutable output configuration (`outChannel` and the format
+    /// built from it). A route/spatial change rewrites both from a notification
+    /// thread while the decode thread allocates output frames from them; they
+    /// must always be observed as one consistent pair.
+    private let outputLock = NSLock()
     // Keep the source rate available to FFmpeg and to track metadata.
     public var sampleRate: Int32 { sourceSampleRate }
     let sourceSampleRate: Int32
     let outputSampleRate: Int32
-    public private(set) var audioFormat: AVAudioFormat
+    private var storedAudioFormat: AVAudioFormat
+    public var audioFormat: AVAudioFormat { outputLock.withLock { storedAudioFormat } }
     /// Owned deep copy of the source layout. Never struct-assigned: with
     /// `AV_CHANNEL_ORDER_CUSTOM` the union holds a heap `AVChannelCustom *map`
     /// that `av_channel_layout_uninit` frees, so a shallow copy aliases freed
     /// memory once the AVFrame/AVCodecParameters owning it is unref'd.
     fileprivate(set) var channel: AVChannelLayout
     fileprivate let sampleFormat: AVSampleFormat
-    fileprivate var outChannel: AVChannelLayout
+    private var outChannel: AVChannelLayout
 
     /// Channel count declared by the container/codec, before the output is
     /// remapped. On macOS `outChannel` is always forced to stereo, so this is
@@ -493,12 +534,18 @@ public class AudioDescriptor: Equatable {
         #else
         let channelCount = KSOptions.outputNumberOfChannels(channelCount: AVAudioChannelCount(clamping: outChannel.safeChannelCount))
         #endif
-        audioFormat = AudioDescriptor.audioFormat(sampleFormat: sampleFormat, sampleRate: outputSampleRate, outChannel: &outChannel, channelCount: channelCount)
+        storedAudioFormat = AudioDescriptor.audioFormat(sampleFormat: sampleFormat, sampleRate: outputSampleRate, outChannel: &outChannel, channelCount: channelCount)
     }
 
     deinit {
         av_channel_layout_uninit(&channel)
         av_channel_layout_uninit(&outChannel)
+    }
+
+    /// A consistent copy of the output configuration. The caller owns the
+    /// returned layout and must release it with `av_channel_layout_uninit`.
+    func outputSnapshot() -> (outChannel: AVChannelLayout, audioFormat: AVAudioFormat) {
+        outputLock.withLock { (outChannel.ownedCopy(), storedAudioFormat) }
     }
 
     public static func == (lhs: AudioDescriptor, rhs: AudioDescriptor) -> Bool {
@@ -586,6 +633,26 @@ public class AudioDescriptor: Equatable {
         #else
         let channelCount = KSOptions.outputNumberOfChannels(channelCount: AVAudioChannelCount(clamping: channel.safeChannelCount))
         #endif
-        audioFormat = AudioDescriptor.audioFormat(sampleFormat: sampleFormat, sampleRate: outputSampleRate, outChannel: &outChannel, channelCount: channelCount)
+        outputLock.withLock {
+            storedAudioFormat = AudioDescriptor.audioFormat(sampleFormat: sampleFormat, sampleRate: outputSampleRate, outChannel: &outChannel, channelCount: channelCount)
+        }
+    }
+
+    /// Reconfigures the output layout in one locked step, the way a route or
+    /// spatial-audio change rewrites it. Exposed for the concurrency regression
+    /// test so it can alternate layouts while the decode thread resamples.
+    func setOutputChannelCountForTesting(_ channelCount: AVAudioChannelCount) {
+        outputLock.withLock {
+            storedAudioFormat = AudioDescriptor.audioFormat(sampleFormat: sampleFormat, sampleRate: outputSampleRate, outChannel: &outChannel, channelCount: channelCount)
+        }
+    }
+
+    /// Rewrites `storedAudioFormat` under `outputLock` without touching global
+    /// `KSOptions.audioPlayerType`, so tests can verify same-channel format switches
+    /// (e.g. interleaved S16 -> planar Float32) safely under parallel execution.
+    func setOutputFormatForTesting(_ audioFormat: AVAudioFormat) {
+        outputLock.withLock {
+            storedAudioFormat = audioFormat
+        }
     }
 }

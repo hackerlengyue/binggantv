@@ -155,6 +155,28 @@ func networkTimeoutSec(timeoutSec int) int {
 	return 10
 }
 
+// loadTimeoutDuration converts a request timeout in seconds to a time.Duration
+// without overflowing int64 when a caller passes an extreme value.
+func loadTimeoutDuration(timeoutSec int) time.Duration {
+	if timeoutSec <= 0 {
+		return loadTimeout
+	}
+	const maxTimeoutSec = math.MaxInt64 / int64(time.Second)
+	if int64(timeoutSec) >= maxTimeoutSec {
+		return time.Duration(math.MaxInt64)
+	}
+	return time.Duration(timeoutSec) * time.Second
+}
+
+// finiteFloat rejects the readings strconv.ParseFloat happily accepts but mpv
+// numbers cannot mean: NaN and the infinities. A NaN position latched into a
+// stall tracker poisons every later comparison (all of them are false), which
+// turns the >12 s live-stall watchdog into an endless reconnect loop, and NaN
+// frame dimensions or bitrates would show up in the HUD.
+func finiteFloat(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
 func yesNo(v bool) string {
 	if v {
 		return "yes"
@@ -276,7 +298,7 @@ type bufferPlan struct {
 // appears sooner at the cost of a shallower safety margin.
 func planBuffer(miniBufferSec float64, secondOpen bool) bufferPlan {
 	mini := miniBufferSec
-	if math.IsNaN(mini) || mini <= 0 {
+	if !finiteFloat(mini) || mini <= 0 {
 		mini = defaultMiniBufferSec
 	}
 	mini = math.Min(maxMiniBufferSec, math.Max(minMiniBufferSec, mini))
@@ -433,19 +455,19 @@ func validHeaderName(name string) bool {
 var listValueEscaper = strings.NewReplacer(`\`, `\\`, ",", `\,`)
 
 // totalBitrateBps reports the stream's approximate total bitrate, which is
-// what the HUD shows. Negative/NaN readings are treated as missing.
+// what the HUD shows. Negative or non-finite readings are treated as missing.
 func totalBitrateBps(video, audio float64) int64 {
 	var sum float64
-	if !math.IsNaN(video) && video > 0 {
+	if finiteFloat(video) && video > 0 {
 		sum += video
 	}
-	if !math.IsNaN(audio) && audio > 0 {
+	if finiteFloat(audio) && audio > 0 {
 		sum += audio
 	}
 	if sum <= 0 {
 		return 0
 	}
-	if sum > 9e18 {
+	if !finiteFloat(sum) || sum > 9e18 {
 		return math.MaxInt64
 	}
 	return int64(sum)
@@ -500,7 +522,7 @@ func playbackState(f playbackFlags) (string, string) {
 		f.LoadTimeout = loadTimeout
 	}
 	switch {
-	case f.AwaitingSibling && (f.IdleActive || f.CoreIdle):
+	case f.AwaitingSibling:
 		if f.LoadElapsed < f.LoadTimeout {
 			return "loading", ""
 		}

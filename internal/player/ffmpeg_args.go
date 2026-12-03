@@ -117,20 +117,41 @@ func connectionNominatedHeaders(headers map[string]string) map[string]struct{} {
 	return nominated
 }
 
+// explicitUserAgentClear reports whether headers carries a User-Agent field
+// whose value is deliberately empty (RFC 9110 "Name:" with no value). Header
+// merging uses that spelling as the explicit clear sentinel, so the default
+// application agent must not be reintroduced behind it.
+func explicitUserAgentClear(headers map[string]string) bool {
+	for k, v := range headers {
+		name, ok := sanitizeHeaderName(k)
+		if !ok || !strings.EqualFold(name, "User-Agent") {
+			continue
+		}
+		if val, ok := sanitizeHeaderValue(v); ok && val == "" {
+			return true
+		}
+	}
+	return false
+}
+
 // appendHTTPInputHeaders appends the direct-HTTP input header arguments shared
 // by the FFmpeg transmuxer and the FFprobe stream-info probe. A Connection
 // header that nominates user-agent suppresses the dedicated -user_agent
 // argument, exactly like writeFFmpegHeaderBlock suppresses the dedicated
 // Referer line: the field was declared hop-by-hop for this hop, so the
-// configured agent must not be reintroduced through a separate argument.
+// configured agent must not be reintroduced through a separate argument. An
+// explicit empty User-Agent header is the same kind of clear: the app's default
+// agent must not be injected over it.
 func appendHTTPInputHeaders(args []string, opts StreamOptions, referer string, skipRange bool) []string {
 	nominated := opts.connectionNominated()
 	if _, hopByHop := nominated["user-agent"]; !hopByHop {
 		ua := sanitizedUserAgent(opts.UserAgent)
-		if ua == "" {
+		if ua == "" && !explicitUserAgentClear(opts.Headers) {
 			ua = source.DefaultUserAgent()
 		}
-		args = append(args, "-user_agent", ua)
+		if ua != "" {
+			args = append(args, "-user_agent", ua)
+		}
 	}
 	var hdrBuf strings.Builder
 	writeFFmpegHeaderBlock(&hdrBuf, referer, opts.Headers, skipRange)
@@ -258,7 +279,9 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 		argCapacity = 80
 	}
 	args := make([]string, 0, argCapacity)
-	args = append(args, "-y", "-loglevel", "error", "-fflags", fflags)
+	// -nostdin is a global option: FFmpeg must never read the parent's stdin,
+	// even for an input that names a pipe or a bare "-".
+	args = append(args, "-y", "-nostdin", "-loglevel", "error", "-fflags", fflags)
 	if isMulticast && opts.OptimizeMulticast {
 		args = append(args, "-flags", "low_delay", "-max_delay", "500000")
 	}
@@ -373,17 +396,26 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 
 	// Audio codec + optional manual/HomePod delay compensation (APTV Ch. 7.4).
 	// ForceAVSync appends an async resampler so a jittering upstream audio clock
-	// is continuously re-locked to the first video timestamp instead of drifting.
+	// is continuously re-locked to the output timestamps instead of drifting.
 	var audioFilterStorage [3]string
 	audioFilters := audioFilterStorage[:0]
 	if opts.AudioDelayMs > 0 {
 		audioFilters = append(audioFilters, "adelay="+strconv.Itoa(opts.AudioDelayMs)+":all=1")
 	} else if opts.AudioDelayMs < 0 {
+		// Advance audio by shifting every timestamp on its own clock. atrim=start
+		// compares against the absolute PTS, which drops no samples on a live
+		// stream whose clock starts at a large non-zero value, and a PTS-STARTPTS
+		// rebase would then move audio to zero while stream-copy video keeps the
+		// original clock. Shifting and trimming negative timestamps preserves the
+		// video/audio offset for both 0-based and non-zero live PTS.
 		sec := strconv.FormatFloat(float64(-opts.AudioDelayMs)/1000.0, 'f', 3, 64)
-		audioFilters = append(audioFilters, "atrim=start="+sec+",asetpts=PTS-STARTPTS")
+		audioFilters = append(audioFilters, "asetpts=PTS-"+sec+"/TB,atrim=start=0")
 	}
 	if opts.ForceAVSync {
-		audioFilters = append(audioFilters, "aresample=async=1:first_pts=0")
+		// first_pts=0 would rebase audio to zero while video timestamps stay on
+		// their original (possibly non-zero live) clock, so only enable the
+		// async drift compensation.
+		audioFilters = append(audioFilters, "aresample=async=1")
 	}
 	if padFusionAudio {
 		// Pad an early companion EOF with silence so the video is always

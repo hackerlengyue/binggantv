@@ -706,29 +706,61 @@ func (st *browserWindowState) setShowSniffer(open bool) {
 	}
 }
 
+// wakeBrowserSniffer wakes the app's active browser sniffer loop (if any) so
+// window visibility transitions immediately park or re-arm polling.
+func (a *app) wakeBrowserSniffer() {
+	if a == nil {
+		return
+	}
+	if v, ok := browserStates.Load(a); ok {
+		v.(*browserWindowState).wakeBrowserSniffer()
+	}
+}
+
 // nextSnifferPollInterval picks an adaptive polling cadence: fast while the page is loading,
 // recently navigated, audible without streams, or while the sniffer drawer is open; relaxed when
-// steady and the drawer is closed.
+// steady and the drawer is closed; and 0 (parked) when the window is hidden/minimized, closed,
+// has no live WebView, or sits on a blank/home page.
 func (st *browserWindowState) nextSnifferPollInterval() time.Duration {
 	if st == nil {
-		return browserSnifferIdlePollInterval
+		return 0
 	}
 	drawerOpen := st.snifferDrawerOpen.Load()
 	st.mu.Lock()
+	closed := st.closed
+	hostWin := st.hostWin
 	tab := st.activeTabLocked()
-	if tab == nil || tab.webView == nil || tab.viewGen == 0 {
-		st.mu.Unlock()
-		return browserSnifferIdlePollInterval
+	var (
+		wv                *mygo.WebView
+		viewGen           uint64
+		pageURL           string
+		loading, audible  bool
+		recentlyNavigated bool
+		hasStreams        bool
+	)
+	if tab != nil {
+		wv = tab.webView
+		viewGen = tab.viewGen
+		pageURL = strings.TrimSpace(tab.url)
+		loading = tab.loading
+		audible = tab.audible
+		recentlyNavigated = !tab.lastNavAt.IsZero() && time.Since(tab.lastNavAt) < browserSnifferBurstWindow
+		hasStreams = tab.collector != nil && tab.collector.Count() > 0
 	}
-	loading := tab.loading
-	audible := tab.audible
-	recentlyNavigated := !tab.lastNavAt.IsZero() && time.Since(tab.lastNavAt) < browserSnifferBurstWindow
-	collector := tab.collector
 	st.mu.Unlock()
+	if closed || hostWin == nil || tab == nil || viewGen == 0 || !browserWebViewAlive(wv) {
+		return 0
+	}
+	if !browserHostWindowActive(hostWin) {
+		return 0
+	}
+	if pageURL == "" || strings.EqualFold(pageURL, "about:blank") {
+		return 0
+	}
 	if loading || drawerOpen || recentlyNavigated {
 		return browserSnifferFastPollInterval
 	}
-	if audible && (collector == nil || collector.Count() == 0) {
+	if audible && !hasStreams {
 		return browserSnifferFastPollInterval
 	}
 	return browserSnifferIdlePollInterval
@@ -1245,18 +1277,35 @@ func (a *app) startBrowserSnifferPolling(st *browserWindowState) {
 	st.mu.Unlock()
 	appDone := a.baseContext().Done()
 	go func() {
-		timer := time.NewTimer(st.nextSnifferPollInterval())
-		defer timer.Stop()
-		var lastDrain time.Time
-		resetTimer := func() {
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
+		var timer *time.Timer
+		var timerCh <-chan time.Time
+		stopTimer := func() {
+			if timer != nil {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
 				}
 			}
-			timer.Reset(st.nextSnifferPollInterval())
+			timerCh = nil
 		}
+		defer stopTimer()
+		rearmTimer := func() {
+			stopTimer()
+			d := st.nextSnifferPollInterval()
+			if d <= 0 {
+				return
+			}
+			if timer == nil {
+				timer = time.NewTimer(d)
+			} else {
+				timer.Reset(d)
+			}
+			timerCh = timer.C
+		}
+		rearmTimer()
+		var lastDrain time.Time
 		for {
 			select {
 			case <-stop:
@@ -1264,6 +1313,10 @@ func (a *app) startBrowserSnifferPolling(st *browserWindowState) {
 			case <-appDone:
 				return
 			case <-wake:
+				if st.nextSnifferPollInterval() <= 0 {
+					stopTimer()
+					continue
+				}
 				if gap := browserSnifferWakeMinGap - time.Since(lastDrain); gap > 0 {
 					coalesce := time.NewTimer(gap)
 					select {
@@ -1276,17 +1329,18 @@ func (a *app) startBrowserSnifferPolling(st *browserWindowState) {
 					case <-coalesce.C:
 					}
 				}
-				if !st.manualDrainOwnsSlot() && browserHostWindowActive(st.hostWindow()) {
+				if st.nextSnifferPollInterval() > 0 && !st.manualDrainOwnsSlot() && browserHostWindowActive(st.hostWindow()) {
 					lastDrain = time.Now()
 					a.drainBrowserSniffer(st)
 				}
-				resetTimer()
-			case <-timer.C:
-				if !st.manualDrainOwnsSlot() && browserHostWindowActive(st.hostWindow()) {
+				rearmTimer()
+			case <-timerCh:
+				timerCh = nil
+				if st.nextSnifferPollInterval() > 0 && !st.manualDrainOwnsSlot() && browserHostWindowActive(st.hostWindow()) {
 					lastDrain = time.Now()
 					a.drainBrowserSniffer(st)
 				}
-				resetTimer()
+				rearmTimer()
 			}
 		}
 	}()
@@ -3888,6 +3942,10 @@ func (a *app) runBrowserBookmarkMutation(st *browserWindowState, failure, succes
 		return
 	}
 	tr := i18n.Translator(a.settings.language)
+	if a.storeRestorePending.Load() {
+		st.setStatus(tr(failure)+tr("正在导入..."), true)
+		return
+	}
 	db := a.store
 	if db == nil {
 		st.setStatus(tr("本地存储不可用"), true)
@@ -3895,7 +3953,7 @@ func (a *app) runBrowserBookmarkMutation(st *browserWindowState, failure, succes
 	}
 	st.mu.Lock()
 	epoch := a.storeEpoch.Load()
-	if st.closed || st.bookmarkWriteInProgress(epoch) || st.bookmarkLoading || !a.beginStoreWrite() {
+	if st.closed || st.bookmarkWriteInProgress(epoch) || st.bookmarkLoading || a.storeRestorePending.Load() || !a.beginStoreWrite() {
 		st.mu.Unlock()
 		return
 	}
@@ -3920,13 +3978,13 @@ func (a *app) runBrowserBookmarkMutation(st *browserWindowState, failure, succes
 			defer a.endStoreWrite()
 			a.storeRestoreMu.RLock()
 			defer a.storeRestoreMu.RUnlock()
-			if a.isShuttingDown() || a.storeEpoch.Load() != epoch {
+			if a.isShuttingDown() || a.storeRestorePending.Load() || a.storeEpoch.Load() != epoch {
 				return false
 			}
 			err = mutate(db)
 			return true
 		}()
-		if !wrote || a.isShuttingDown() || a.storeEpoch.Load() != epoch {
+		if !wrote || a.isShuttingDown() || a.storeRestorePending.Load() || a.storeEpoch.Load() != epoch {
 			finish()
 			return
 		}
@@ -4385,11 +4443,24 @@ func applyBrowserHandoffCookieHeader(req *http.Request, jar *browserPlaybackCook
 // the post-DNS restriction exactly where it was; a LAN/loopback origin is left
 // unguarded just as the relay leaves it.
 func (a *app) browserHandoffCookieTransportForClient(client *http.Client, ch model.Channel) *http.Client {
+	return a.browserHandoffCookieTransportForClientTarget(client, ch, browserHandoffOriginTarget(ch))
+}
+
+// browserHandoffCookieTransportForClientTarget derives the dial-guard policy
+// specifically for targetURL rather than assuming all legs of a FusionSync
+// channel share the primary video leg's origin class.
+func (a *app) browserHandoffCookieTransportForClientTarget(client *http.Client, ch model.Channel, targetURL string) *http.Client {
 	jar := a.browserHandoffCookieJarFor(ch)
+	return browserHandoffCookieTransportWithJar(client, jar, targetURL)
+}
+
+// browserHandoffCookieTransportWithJar wraps client with jar and installs the
+// restricted dial guard whenever targetURL names a public HTTP(S) host.
+func browserHandoffCookieTransportWithJar(client *http.Client, jar *browserPlaybackCookieJar, targetURL string) *http.Client {
 	if jar == nil || client == nil {
 		return client
 	}
-	if host := browserHandoffOriginHost(ch); host != "" && !source.IsRestrictedMediaHost(host) {
+	if host := browserHandoffTargetHost(targetURL); host != "" && !source.IsRestrictedMediaHost(host) {
 		client = source.WithRestrictedDialGuard(client)
 	}
 	cp := *client
@@ -4397,19 +4468,28 @@ func (a *app) browserHandoffCookieTransportForClient(client *http.Client, ch mod
 	return &cp
 }
 
-// browserHandoffOriginHost is the origin the playback session opens upstream:
-// the fusion video leg when present (the session's main URL), the stream URL
-// otherwise.
-func browserHandoffOriginHost(ch model.Channel) string {
+// browserHandoffOriginTarget is the primary stream URL the playback session
+// opens upstream: the fusion video leg when present, the stream URL otherwise.
+func browserHandoffOriginTarget(ch model.Channel) string {
 	raw := strings.TrimSpace(ch[model.KeyFusionVideo])
 	if raw == "" {
 		raw = strings.TrimSpace(ch[model.KeyURL])
 	}
-	u, err := url.Parse(raw)
+	return raw
+}
+
+func browserHandoffTargetHost(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
 		return ""
 	}
 	return u.Hostname()
+}
+
+// browserHandoffOriginHost is the origin host the playback session opens
+// upstream: the fusion video leg when present, the stream URL otherwise.
+func browserHandoffOriginHost(ch model.Channel) string {
+	return browserHandoffTargetHost(browserHandoffOriginTarget(ch))
 }
 
 // browserPlaybackCookieOf converts a session cookie to the handoff form,
@@ -5189,6 +5269,11 @@ func (a *app) browserAddStreamToConfig(stream browser.SniffedStream) error {
 	if !m3u.IsSupportedStreamURL(stream.URL) {
 		return errors.New(tr("该视频流地址无法作为频道播放"))
 	}
+	if a.storeRestorePending.Load() {
+		a.browserCreatingConfig = false
+		a.browserPendingAdds = nil
+		return errors.New(tr("正在导入..."))
+	}
 	ch := a.browserChannelFromStream(stream)
 	if cfg := a.browserWritableConfig(); cfg != nil {
 		return a.addBrowserChannel(cfg, ch)
@@ -5247,6 +5332,9 @@ func (a *app) browserAddStreamToConfig(stream browser.SniffedStream) error {
 }
 
 func (a *app) addBrowserChannel(cfg *model.Config, ch model.Channel) error {
+	if a.storeRestorePending.Load() {
+		return errors.New(i18n.T(a.settings.language, "正在导入..."))
+	}
 	mutate := func(cp *model.Config) error { return source.AddSingleChannel(cp, ch) }
 	done := func(saved *model.Config) {
 		a.setNotice(i18n.Tf(a.settings.language, "已添加到配置「%s」", saved.DisplayTitle()), false)
@@ -6340,7 +6428,7 @@ func (a *app) renderBrowserBookmarkRow(c *ui.Context, st *browserWindowState, bm
 		open.Children(func() {
 			ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
 				ui.Text(c, bm.Title).FontSize(12.5).FontWeight(500).TextColor(tk.Text).SingleLine()
-				ui.Text(c, bm.URL).FontSize(10.5).TextColor(tk.TextDescription).SingleLine()
+				ui.Text(c, redactDisplayURL(bm.URL)).FontSize(10.5).TextColor(tk.TextDescription).SingleLine()
 			})
 		})
 		if open.Clicked() {
@@ -6610,7 +6698,7 @@ func (a *app) renderBrowserStreamCard(c *ui.Context, tab *browserTab, idx int, c
 			ui.Text(c, card.time).FontSize(10).TextColor(tk.TextTertiary).
 				Grow(1).SingleLine()
 		})
-		ui.Text(c, stream.URL).FontSize(11).TextColor(tk.TextDescription).SingleLine().MinWidth(0).Shrink(1)
+		ui.Text(c, redactDisplayURL(stream.URL)).FontSize(11).TextColor(tk.TextDescription).SingleLine().MinWidth(0).Shrink(1)
 		// Wrap keeps the actions of a narrow drawer readable: non-CJK labels run past a 366-DIP
 		// panel when they share one line, so the row flows onto a second line instead of clipping.
 		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Wrap().Children(func() {

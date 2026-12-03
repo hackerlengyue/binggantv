@@ -3,9 +3,13 @@
 package subtitle
 
 import (
+	"bufio"
 	"context"
+	"crypto/tls"
+	"encoding/base64"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -253,7 +257,19 @@ type providerMetadataGuardTransport struct {
 	base        http.RoundTripper
 	proxy       func(*http.Request) (*url.URL, error)
 	lookupNetIP func(context.Context, string, string) ([]netip.Addr, error)
+
+	// pinned caches one connection stack per (proxy, scheme, host, port,
+	// validated IP). Every stack dials the proxy itself and hands it only the
+	// numeric destination, so the proxy can never resolve the hostname. The
+	// table is bounded so CDN rotation cannot grow it without limit.
+	mu     sync.Mutex
+	pinned map[string]*http.Transport
 }
+
+// maxPinnedProviderTransports bounds the per-transport cache. A provider
+// rotating through CDN edges would otherwise keep one connection stack per
+// observed address for the process lifetime.
+const maxPinnedProviderTransports = 64
 
 type providerSelectedProxyKey struct{}
 
@@ -301,28 +317,304 @@ func (t *providerMetadataGuardTransport) RoundTrip(req *http.Request) (*http.Res
 	if proxy == nil {
 		return t.base.RoundTrip(req)
 	}
-	if !providerLiteralIP(host).IsValid() {
+
+	// Resolve the destination locally and validate every answer before the
+	// proxy is contacted. The request target is then pinned to one of these
+	// addresses, so a split-horizon or rebinding answer on the proxy side can
+	// never redirect the request to cloud metadata.
+	var ips []netip.Addr
+	if literal := providerLiteralIP(host); literal.IsValid() {
+		ips = []netip.Addr{literal}
+	} else {
 		// Keep any trailing DNS root dot so the lookup uses the exact name
-		// that the proxy receives, including for internationalized names.
+		// that the proxy would receive, including for internationalized names.
 		lookupHost, err := idna.Lookup.ToASCII(rawHost)
 		if err != nil {
 			return reject(errProviderMetadataEndpoint)
 		}
-		ips, err := t.lookupNetIP(req.Context(), "ip", lookupHost)
+		ips, err = t.lookupNetIP(req.Context(), "ip", lookupHost)
 		if err != nil {
 			return reject(fmt.Errorf("resolve provider host before proxying: %w", err))
 		}
 		if len(ips) == 0 {
 			return reject(errProviderMetadataEndpoint)
 		}
-		for _, ip := range ips {
-			if !ip.IsValid() || isProviderMetadataAddr(ip) {
-				return reject(errProviderMetadataEndpoint)
-			}
+	}
+	normalized := make([]netip.Addr, 0, len(ips))
+	seen := make(map[netip.Addr]struct{}, len(ips))
+	for _, ip := range ips {
+		// The lookup may answer with a 4-in-6 mapped address or a zoned IPv6
+		// address. Normalize before validating and pinning: the zone would leak
+		// into the CONNECT target and make SOCKS5's AsSlice panic, and the
+		// mapped form would be sent as a 16-byte address instead of IPv4.
+		ip = ip.Unmap().WithZone("")
+		if !ip.IsValid() || isProviderMetadataAddr(ip) {
+			return reject(errProviderMetadataEndpoint)
+		}
+		if _, dup := seen[ip]; dup {
+			continue
+		}
+		seen[ip] = struct{}{}
+		normalized = append(normalized, ip)
+	}
+	if len(normalized) == 0 {
+		return reject(errProviderMetadataEndpoint)
+	}
+	ips = normalized
+
+	scheme := strings.ToLower(req.URL.Scheme)
+	port := req.URL.Port()
+	if port == "" {
+		switch scheme {
+		case "https":
+			port = "443"
+		case "http":
+			port = "80"
+		default:
+			return reject(errProviderMetadataEndpoint)
 		}
 	}
-	ctx := context.WithValue(req.Context(), providerSelectedProxyKey{}, proxy)
-	return t.base.RoundTrip(req.WithContext(ctx))
+	originalHost := req.URL.Host
+	retryable := req.Body == nil || req.Body == http.NoBody
+	requestCtx := req.Context()
+	var lastErr error
+	attempted := false
+	for _, ip := range ips {
+		if err := requestCtx.Err(); err != nil {
+			lastErr = err
+			break
+		}
+		pinned := t.pinnedTransportFor(proxy, scheme, host, port, ip)
+		if pinned == nil {
+			return reject(errProviderMetadataEndpoint)
+		}
+		// net/http dials with a context detached from the request
+		// (context.WithoutCancel), which keeps values but drops cancellation and
+		// the caller's deadline. Carry the live request context as a value so the
+		// tunnel dialer binds the proxy dial, CONNECT/SOCKS5 and both TLS
+		// handshakes to it, aborting a stalled handshake as soon as the caller
+		// cancels or its deadline expires.
+		attempt := req.Clone(context.WithValue(requestCtx, asrTunnelRequestContextKey{}, requestCtx))
+		attempt.URL.Host = net.JoinHostPort(ip.String(), port)
+		if attempt.Host == "" {
+			// The proxy receives the validated numeric CONNECT target while
+			// the HTTP Host header keeps the origin authority.
+			attempt.Host = originalHost
+		}
+		attempted = true
+		resp, err := pinned.RoundTrip(attempt)
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+		if !retryable {
+			break
+		}
+	}
+	if !attempted {
+		// http.Transport closes the body of any request it received; only a
+		// request that was never attempted may be closed here.
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+	}
+	if lastErr == nil {
+		lastErr = errProviderMetadataEndpoint
+	}
+	return nil, lastErr
+}
+
+// pinnedTransportFor returns the connection stack pinned to one proxy, one
+// validated destination IP and one port. The stack speaks to the proxy itself:
+// it opens the proxy socket (with its own TLS handshake for an https:// proxy)
+// and then CONNECTs to the numeric address, so the proxy never resolves the
+// provider hostname. For an HTTPS origin the inner TLS handshake still uses the
+// original hostname as SNI, and the HTTP Host header is preserved by RoundTrip.
+func (t *providerMetadataGuardTransport) pinnedTransportFor(proxy *url.URL, scheme, host, port string, ip netip.Addr) *http.Transport {
+	base := source.BaseHTTPTransport(t.base)
+	if base == nil {
+		// An opaque transport cannot be rebuilt around a pinned dialer, so the
+		// request fails closed instead of falling back to proxy-side DNS.
+		return nil
+	}
+	key := proxy.String() + "\x00" + scheme + "\x00" + host + "\x00" + port + "\x00" + ip.String()
+	t.mu.Lock()
+	if tr := t.pinned[key]; tr != nil {
+		t.mu.Unlock()
+		return tr
+	}
+	tr := base.Clone()
+	tr.Proxy = nil
+	tr.DialTLS = nil
+	tr.DialTLSContext = nil
+	useTLS := scheme == "https"
+	if useTLS {
+		tr.DialTLSContext = t.tunnelDialer(proxy, host, port, ip, true)
+		tr.TLSClientConfig = cloneASRTLSConfig(base.TLSClientConfig, host)
+		// A cleartext fallback would bypass the pinned tunnel.
+		tr.DialContext = func(context.Context, string, string) (net.Conn, error) {
+			return nil, errProviderMetadataEndpoint
+		}
+	} else {
+		tr.DialContext = t.tunnelDialer(proxy, host, port, ip, false)
+	}
+	if t.pinned == nil {
+		t.pinned = make(map[string]*http.Transport)
+	}
+	// Evict an arbitrary stale stack when the cache is full. An in-flight
+	// request keeps its own reference, and closing only idle connections
+	// releases the evicted stack's pool without disturbing it.
+	var evicted []*http.Transport
+	for len(t.pinned) >= maxPinnedProviderTransports {
+		for staleKey, stale := range t.pinned {
+			delete(t.pinned, staleKey)
+			evicted = append(evicted, stale)
+			break
+		}
+	}
+	t.pinned[key] = tr
+	t.mu.Unlock()
+	for _, stale := range evicted {
+		stale.CloseIdleConnections()
+	}
+	return tr
+}
+
+func (t *providerMetadataGuardTransport) tunnelDialer(proxy *url.URL, host, port string, ip netip.Addr, useTLS bool) func(context.Context, string, string) (net.Conn, error) {
+	expected := net.JoinHostPort(ip.String(), port)
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr != expected {
+			return nil, errProviderMetadataEndpoint
+		}
+		return t.dialPinnedTunnel(ctx, proxy, host, ip, port, useTLS)
+	}
+}
+
+// dialPinnedTunnel establishes one proxy tunnel (HTTP CONNECT or SOCKS5,
+// including SOCKS5 authentication) to the validated numeric destination. The
+// origin TLS handshake, when the target is https, is layered on top with the
+// original hostname as ServerName. No proxy ever receives a hostname.
+func (t *providerMetadataGuardTransport) dialPinnedTunnel(dialCtx context.Context, proxy *url.URL, host string, ip netip.Addr, port string, useTLS bool) (net.Conn, error) {
+	requestCtx := asrTunnelRequestContext(dialCtx)
+	setupDeadline := asrTunnelDeadline(requestCtx, time.Now())
+	setupCtx, cancelSetup := context.WithDeadline(requestCtx, setupDeadline)
+	defer cancelSetup()
+	proxyScheme := strings.ToLower(proxy.Scheme)
+	switch proxyScheme {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return nil, fmt.Errorf("字幕服务代理协议不受支持：%q", proxy.Scheme)
+	}
+	if !ip.IsValid() || isProviderMetadataAddr(ip) {
+		return nil, errProviderMetadataEndpoint
+	}
+	proxyPort := proxy.Port()
+	if proxyPort == "" {
+		switch proxyScheme {
+		case "https":
+			proxyPort = "443"
+		case "http":
+			proxyPort = "80"
+		default:
+			proxyPort = "1080"
+		}
+	}
+	proxyAddr := net.JoinHostPort(proxy.Hostname(), proxyPort)
+	base := source.BaseHTTPTransport(t.base)
+	if base == nil {
+		return nil, errProviderMetadataEndpoint
+	}
+	dial := base.DialContext
+	if dial == nil {
+		dial = (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
+	}
+	raw, err := dial(setupCtx, "tcp", proxyAddr)
+	if err != nil {
+		return nil, err
+	}
+	conn := net.Conn(raw)
+	_ = raw.SetDeadline(setupDeadline)
+	// Raw I/O (CONNECT, SOCKS5 negotiation) has no context hook of its own;
+	// cancellation closes the socket instead of leaving a hung handshake.
+	stop := context.AfterFunc(setupCtx, func() {
+		_ = raw.SetDeadline(time.Now())
+		_ = raw.Close()
+	})
+	fail := func(err error) (net.Conn, error) {
+		stop()
+		_ = raw.Close()
+		return nil, err
+	}
+	if proxyScheme == "https" {
+		// Outer TLS authenticates the proxy, never the origin.
+		proxyTLS := tls.Client(raw, cloneASRTLSConfig(base.TLSClientConfig, proxy.Hostname()))
+		if err := proxyTLS.HandshakeContext(setupCtx); err != nil {
+			return fail(fmt.Errorf("字幕服务代理 TLS 握手失败：%w", err))
+		}
+		conn = proxyTLS
+	}
+	target := net.JoinHostPort(ip.String(), port)
+	if proxyScheme == "socks5" || proxyScheme == "socks5h" {
+		if err := asrSOCKS5Tunnel(conn, proxy, ip, port); err != nil {
+			return fail(err)
+		}
+	} else {
+		headers := make(http.Header)
+		if base.GetProxyConnectHeader != nil {
+			connectHeaders, hErr := base.GetProxyConnectHeader(setupCtx, proxy, net.JoinHostPort(host, port))
+			if hErr != nil {
+				return fail(fmt.Errorf("字幕服务代理请求头生成失败：%w", hErr))
+			}
+			for key, values := range connectHeaders {
+				headers[key] = append([]string(nil), values...)
+			}
+		} else {
+			for key, values := range base.ProxyConnectHeader {
+				headers[key] = append([]string(nil), values...)
+			}
+		}
+		if proxy.User != nil {
+			username := proxy.User.Username()
+			pass, _ := proxy.User.Password()
+			headers.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(username+":"+pass)))
+		}
+		var request strings.Builder
+		fmt.Fprintf(&request, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n", target, target)
+		for key, values := range headers {
+			for _, value := range values {
+				if strings.ContainsAny(key, "\r\n") || strings.ContainsAny(value, "\r\n") {
+					return fail(errProviderMetadataEndpoint)
+				}
+				fmt.Fprintf(&request, "%s: %s\r\n", key, value)
+			}
+		}
+		request.WriteString("\r\n")
+		if _, err := io.WriteString(conn, request.String()); err != nil {
+			return fail(err)
+		}
+		reader := bufio.NewReader(conn)
+		if err := asrProxyConnectResponse(reader); err != nil {
+			return fail(err)
+		}
+		if reader.Buffered() > 0 {
+			conn = &asrBufferedConn{Conn: conn, reader: reader}
+		}
+	}
+	if !useTLS {
+		stop()
+		_ = conn.SetDeadline(time.Time{})
+		return conn, nil
+	}
+	// Inner TLS authenticates the origin even though CONNECT went to the IP.
+	originTLS := tls.Client(conn, cloneASRTLSConfig(base.TLSClientConfig, host))
+	if err := originTLS.HandshakeContext(setupCtx); err != nil {
+		return fail(fmt.Errorf("字幕服务 TLS 握手失败：%w", err))
+	}
+	// The handshake is done; idle keep-alive connections are no longer tied to
+	// the request that opened them.
+	stop()
+	_ = originTLS.SetDeadline(time.Time{})
+	return originTLS, nil
 }
 
 func (t *providerMetadataGuardTransport) Unwrap() http.RoundTripper { return t.base }
@@ -330,6 +622,15 @@ func (t *providerMetadataGuardTransport) Unwrap() http.RoundTripper { return t.b
 func (t *providerMetadataGuardTransport) CloseIdleConnections() {
 	if closer, ok := t.base.(interface{ CloseIdleConnections() }); ok {
 		closer.CloseIdleConnections()
+	}
+	t.mu.Lock()
+	transports := make([]*http.Transport, 0, len(t.pinned))
+	for _, tr := range t.pinned {
+		transports = append(transports, tr)
+	}
+	t.mu.Unlock()
+	for _, tr := range transports {
+		tr.CloseIdleConnections()
 	}
 }
 
@@ -553,6 +854,19 @@ func (c TranslatorConfig) resolved() (TranslatorConfig, error) {
 // Translate translates one subtitle. For LLM requests, only the context sent
 // with the request participates in the cache key.
 func (t *Translator) Translate(ctx context.Context, text string, contextLines []string, media MediaContext) (string, error) {
+	return t.TranslateWithSource(ctx, text, contextLines, media, "")
+}
+
+// TranslateWithSource translates one subtitle with an optional per-request
+// source language override. An empty sourceLang uses the configured source
+// language, so existing callers keep their exact behavior.
+//
+// The effective source language is part of the cache key and the in-flight
+// coalescing key. Cue translation may request auto-detection while live ASR
+// knows the model's language (for example en or yue); without the source in
+// the key, one result would be served for the other and their provider
+// requests would be merged even though they ask different questions.
+func (t *Translator) TranslateWithSource(ctx context.Context, text string, contextLines []string, media MediaContext, sourceLang string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
@@ -561,17 +875,25 @@ func (t *Translator) Translate(ctx context.Context, text string, contextLines []
 		return "", nil
 	}
 	text = truncateRunes(text, maxTranslateTextRunes)
+	override := strings.TrimSpace(sourceLang)
 
 	t.mu.Lock()
-	config, err := normalizeConfig(t.config).resolved()
+	config := t.config
+	if override != "" {
+		config.SourceLang = override
+	}
+	config, err := normalizeConfig(config).resolved()
 	if err != nil {
 		t.mu.Unlock()
 		return "", err
 	}
-	key := text
+	var llmMessage string
+	cacheText := text
 	if config.Provider == ProviderLLM {
-		key = llmUserMessage(config, text, contextLines, media)
+		llmMessage = llmUserMessage(config, text, contextLines, media)
+		cacheText = llmMessage
 	}
+	key := "src=" + config.SourceLang + "\x00" + cacheText
 	if result, ok := t.cache[key]; ok {
 		t.mu.Unlock()
 		return result, nil
@@ -602,7 +924,7 @@ func (t *Translator) Translate(ctx context.Context, text string, contextLines []
 		call = &inFlightCall{done: make(chan struct{}), cancel: cancel}
 		t.inFlight[key] = call
 		t.activeCalls++
-		go t.translateShared(requestCtx, call, version, config, t.edge, proxyClient, proxyErr, t.sem, text, key)
+		go t.translateShared(requestCtx, call, version, config, t.edge, proxyClient, proxyErr, t.sem, text, llmMessage, key)
 	}
 	call.waiters++
 	t.mu.Unlock()
@@ -633,7 +955,7 @@ func recentFailure(cause error) error {
 	return fmt.Errorf("%w: %w", ErrTranslationRecentlyFailed, cause)
 }
 
-func (t *Translator) translateShared(ctx context.Context, call *inFlightCall, version uint64, config TranslatorConfig, edge *edgeTokenCache, proxyClient *http.Client, proxyErr error, sem chan struct{}, text, key string) {
+func (t *Translator) translateShared(ctx context.Context, call *inFlightCall, version uint64, config TranslatorConfig, edge *edgeTokenCache, proxyClient *http.Client, proxyErr error, sem chan struct{}, text, llmMessage, key string) {
 	// close(call.done) must run on every path (it is registered first, so it
 	// runs last): a waiter blocked on done would otherwise hang forever.
 	defer close(call.done)
@@ -674,7 +996,7 @@ func (t *Translator) translateShared(ctx context.Context, call *inFlightCall, ve
 		}
 	}
 	t.mu.Unlock()
-	call.result, call.err = runProviderRequest(ctx, config, edge, proxyClient, proxyErr, text, key)
+	call.result, call.err = runProviderRequest(ctx, config, edge, proxyClient, proxyErr, text, llmMessage)
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -702,13 +1024,13 @@ func (t *Translator) translateShared(ctx context.Context, call *inFlightCall, ve
 }
 
 // runProviderRequest converts a provider panic into an error for its subscribers.
-func runProviderRequest(ctx context.Context, config TranslatorConfig, edge *edgeTokenCache, proxyClient *http.Client, proxyErr error, text, key string) (result string, err error) {
+func runProviderRequest(ctx context.Context, config TranslatorConfig, edge *edgeTokenCache, proxyClient *http.Client, proxyErr error, text, llmMessage string) (result string, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			result, err = "", fmt.Errorf("%s translation: provider panic: %v", config.Provider, r)
 		}
 	}()
-	return requestTranslation(ctx, config, edge, proxyClient, proxyErr, text, key)
+	return requestTranslation(ctx, config, edge, proxyClient, proxyErr, text, llmMessage)
 }
 
 func (t *Translator) providerBackoffLocked(provider Provider) error {

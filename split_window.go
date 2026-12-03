@@ -273,6 +273,9 @@ type splitSlot struct {
 	channel           *model.Channel
 	configID          string
 	trustedLocalFile  bool
+	browserCookies    *browserPlaybackCookieJar
+	browserCookieKey  string
+	dlnaReplayGuard   *dlnaGuardProxy
 	title             string
 	streamURL         string
 	activeRoute       int
@@ -560,7 +563,11 @@ func (a *app) splitWindowView(c *ui.Context) {
 	now := c.Now()
 	if !now.Before(s.nextHealthCheck) {
 		s.pollHealth = a.reapSplitSlotRuntimeFailures(s, now, c.Preferences().ReduceMotion)
-		s.nextHealthCheck = now.Add(splitLivePollInterval)
+		if s.pollHealth {
+			s.nextHealthCheck = now.Add(splitLivePollInterval)
+		} else {
+			s.nextHealthCheck = time.Time{}
+		}
 	}
 	if s.pollHealth {
 		// A stalled backend can stop asking for frames and publishing snapshots.
@@ -733,8 +740,14 @@ func (a *app) closeSplitRuntime() {
 			slot.cancel()
 			slot.cancel = nil
 		}
+		if slot.dlnaReplayGuard != nil {
+			slot.dlnaReplayGuard.stop()
+			slot.dlnaReplayGuard = nil
+		}
 		slot.channel = nil
 		slot.trustedLocalFile = false
+		slot.browserCookies = nil
+		slot.browserCookieKey = ""
 		slot.loading = false
 		slot.errMsg = ""
 		slot.powerPaused = false
@@ -793,6 +806,7 @@ func (a *app) seedSplitSlotFromCurrentPlayer() {
 	slot := &s.slots[0]
 	a.setSplitSlotChannel(slot, a.player.configID, ch, a.player.activeRoute)
 	slot.trustedLocalFile = a.player.trustedLocalFile && a.player.activeRoute == 0
+	a.captureSplitSlotBrowserCookies(slot, slot.routeChannel())
 	s.activeSlot = 0
 	if _, refused := a.splitSlotLocalOriginGate(a.findConfigByID(slot.configID), slot.routeChannel(), slot.configID, slot.streamURL, slot.isTrustedLocalRoute()); refused {
 		a.refuseSplitLocalOrigin(s, 0)
@@ -1702,6 +1716,10 @@ func (a *app) assignSplitSlotChannel(idx int, cfgID string, ch model.Channel) {
 }
 
 func (a *app) assignSplitSlotChannelAtRoute(idx int, cfgID string, ch model.Channel, route int, trustedLocal bool) {
+	a.assignSplitSlotChannelAtRouteWithCookies(idx, cfgID, ch, route, trustedLocal, nil)
+}
+
+func (a *app) assignSplitSlotChannelAtRouteWithCookies(idx int, cfgID string, ch model.Channel, route int, trustedLocal bool, jar *browserPlaybackCookieJar) {
 	if idx < 0 || idx >= maxSplitSlots || ch == nil {
 		return
 	}
@@ -1710,6 +1728,13 @@ func (a *app) assignSplitSlotChannelAtRoute(idx int, cfgID string, ch model.Chan
 	slot := &s.slots[idx]
 	a.setSplitSlotChannel(slot, cfgID, ch, route)
 	slot.trustedLocalFile = trustedLocal
+	if jar != nil {
+		routeCh := slot.routeChannel()
+		if key := browserHandoffChannelKey(routeCh); key != "" {
+			slot.browserCookies = jar
+			slot.browserCookieKey = key
+		}
+	}
 	beginSplitAudioClaim(s, idx)
 	s.pickerSlot = -1
 	s.pickerQuery = ""
@@ -1722,6 +1747,8 @@ func (a *app) setSplitSlotChannel(slot *splitSlot, cfgID string, ch model.Channe
 	slot.channel = &cloned
 	slot.configID = cfgID
 	slot.trustedLocalFile = false
+	slot.browserCookies = nil
+	slot.browserCookieKey = ""
 	slot.title = splitChannelTitle(a.settings.language, cloned)
 	slot.routes = append([]model.Channel{cloned}, cloned.SubChannels()...)
 	slot.activeRoute = min(max(route, 0), len(slot.routes)-1)
@@ -1730,6 +1757,48 @@ func (a *app) setSplitSlotChannel(slot *splitSlot, cfgID string, ch model.Channe
 	slot.triedAltEngine = false
 	slot.nativeFallbackToRelay = false
 	slot.liveReconnects = 0
+}
+
+func (a *app) matchingBrowserHandoffCookies(ch model.Channel) *browserPlaybackCookieJar {
+	if a == nil || ch == nil {
+		return nil
+	}
+	jar := a.browserHandoffCookieJarFor(ch)
+	if jar == nil {
+		return nil
+	}
+	ex := a.playerExtra()
+	identity := browserHandoffChannelIdentity(ch)
+	if ex.browserCookieIdentity != "" && ex.browserCookieIdentity != identity {
+		return nil
+	}
+	if ex.browserCookieRegJar == jar && ex.browserCookieRegIdentity != "" && ex.browserCookieRegIdentity != identity {
+		return nil
+	}
+	return jar
+}
+
+func (a *app) captureSplitSlotBrowserCookies(slot *splitSlot, ch model.Channel) {
+	if slot == nil || ch == nil {
+		return
+	}
+	if jar := a.matchingBrowserHandoffCookies(ch); jar != nil {
+		slot.browserCookies = jar
+		slot.browserCookieKey = browserHandoffChannelKey(ch)
+		return
+	}
+	slot.browserCookies = nil
+	slot.browserCookieKey = ""
+}
+
+func (slot *splitSlot) browserHandoffCookieJarFor(ch model.Channel) *browserPlaybackCookieJar {
+	if slot == nil || ch == nil || slot.browserCookies == nil || slot.browserCookieKey == "" {
+		return nil
+	}
+	if slot.browserCookieKey != browserHandoffChannelKey(ch) {
+		return nil
+	}
+	return slot.browserCookies
 }
 
 func (slot *splitSlot) isTrustedLocalRoute() bool {
@@ -1850,8 +1919,25 @@ func (a *app) prepareSplitSlotPlayback(s *splitWindowState, idx int) string {
 	case rawURL == "":
 		return tr("播放地址为空")
 	}
+	if dlnaChannelHasCastProvenance(ch) {
+		guardedURL, guard, ok := a.prepareDLNAReplayGuard(ch, rawURL)
+		if !ok {
+			return tr("播放失败") + ": " + redactDisplayURL(rawURL)
+		}
+		if guard != nil {
+			if slot.dlnaReplayGuard != nil && slot.dlnaReplayGuard != guard {
+				slot.dlnaReplayGuard.stop()
+			}
+			slot.dlnaReplayGuard = guard
+			rawURL = guardedURL
+		}
+	}
 	opts, optsErr := a.splitSlotStreamOptionsForRoute(cfg, ch, rawURL, slot)
 	if optsErr != nil {
+		if slot.dlnaReplayGuard != nil {
+			slot.dlnaReplayGuard.stop()
+			slot.dlnaReplayGuard = nil
+		}
 		if errors.Is(optsErr, errSplitLocalOrigin) {
 			a.refuseSplitLocalOrigin(s, idx)
 			return ""
@@ -1946,6 +2032,14 @@ func (a *app) splitSlotNativeEligible(slot *splitSlot, ch model.Channel, opts pl
 	return a.splitSlotNativeEligibleForOS(runtime.GOOS, slot, ch, opts, needsProxy)
 }
 
+func splitOptsHasBrowserHandoffCookies(opts player.StreamOptions) bool {
+	if opts.HTTPClient == nil {
+		return false
+	}
+	_, ok := opts.HTTPClient.Transport.(*browserHandoffCookieTransport)
+	return ok
+}
+
 func (a *app) splitSlotNativeEligibleForOS(goos string, slot *splitSlot, ch model.Channel, opts player.StreamOptions, needsProxy bool) bool {
 	if a.disableVideoOpen || !a.isLiveUI() {
 		return false
@@ -1959,7 +2053,10 @@ func (a *app) splitSlotNativeEligibleForOS(goos string, slot *splitSlot, ch mode
 	if needsProxy {
 		return splitNativeProxySessionSupported(goos) && a.relaySrv != nil
 	}
-	if goos == "windows" && a.ownsLocalRelayURL(opts.URL) {
+	if splitOptsHasBrowserHandoffCookies(opts) {
+		return false
+	}
+	if (goos == "windows" || goos == "linux") && a.ownsLocalRelayURL(opts.URL) {
 		return true
 	}
 	return opts.ProxyURL == "" && !opts.DisableSystemProxy
@@ -2013,6 +2110,9 @@ func (a *app) splitSlotNeedsNativeProxy(goos, backendKind, plannedEngine, rawURL
 // splitSlotNeedsNativeProxyWithPolicy applies the shared native-proxy policy
 // with an already-resolved macOS system proxy verdict.
 func (a *app) splitSlotNeedsNativeProxyWithPolicy(goos, backendKind, plannedEngine, rawURL string, opts player.StreamOptions, hasDarwinProxyPolicy bool) bool {
+	if splitOptsHasBrowserHandoffCookies(opts) {
+		return true
+	}
 	ownedRelay := a.ownsLocalRelayURL(rawURL)
 	return nativeProxyPolicyNeedsRelay(goos, backendKind, plannedEngine, rawURL, opts.ProxyURL, opts.DisableSystemProxy, opts.Headers, ownedRelay, hasDarwinProxyPolicy)
 }
@@ -2025,6 +2125,9 @@ func (a *app) splitSlotNeedsNativeProxyWithPolicy(goos, backendKind, plannedEngi
 // Windows' non-owned loopback, or HTTPS on appleplayer) never triggers the
 // lookup, so its PAC script is never evaluated.
 func (a *app) splitSlotNativeProxyPlan(goos, backendKind, plannedEngine, rawURL string, opts player.StreamOptions) (needsProxy, lookupNeeded bool) {
+	if splitOptsHasBrowserHandoffCookies(opts) {
+		return true, false
+	}
 	ownedRelay := a.ownsLocalRelayURL(rawURL)
 	if nativeProxyPolicyNeedsRelay(goos, backendKind, plannedEngine, rawURL, opts.ProxyURL, opts.DisableSystemProxy, opts.Headers, ownedRelay, false) {
 		return true, false
@@ -2295,10 +2398,11 @@ func (a *app) startSplitNativeOpen(s *splitWindowState, idx int, rawURL string, 
 	}
 	if !opts.IsFinite && !(*slot.channel).IsMediaVOD() && a.hasDispatcher() && nativeHLSProbeCandidate(rawURL) {
 		client := opts.HTTPClient
+		ownedRelay := sess != nil || a.ownsLocalRelayURL(openCfg.PlayURL)
 		if sess != nil {
 			client = http.DefaultClient
 		}
-		slot.nativeHLSProbe = &nativeHLSProbe{client: client, url: openCfg.PlayURL, ua: openCfg.UserAgent, headers: openCfg.Headers, preferredDPI: opts.PreferredDPI}
+		slot.nativeHLSProbe = &nativeHLSProbe{client: client, url: openCfg.PlayURL, ua: openCfg.UserAgent, headers: openCfg.Headers, preferredDPI: opts.PreferredDPI, ownedRelay: ownedRelay}
 	}
 	slot.nativeUnsub = a.subscribeSplitNativeSlot(slot.startID, s.windowGen, surf)
 	a.syncDesktopDisplayAwake()
@@ -2595,6 +2699,10 @@ func detachSplitSlotPlayback(slot *splitSlot) {
 		slot.cancel()
 		slot.cancel = nil
 	}
+	if slot.dlnaReplayGuard != nil {
+		slot.dlnaReplayGuard.stop()
+		slot.dlnaReplayGuard = nil
+	}
 	slot.loading = false
 	slot.errMsg = ""
 	slot.nativeSnap = player.BackendSnapshot{}
@@ -2691,6 +2799,7 @@ func (a *app) splitSlotStreamOptionsForRoute(cfg *model.Config, ch model.Channel
 		return player.StreamOptions{}, errSplitLocalOrigin
 	}
 	ua, ref, hdrs := a.resolveChannelHeaders(cfg, ch)
+	ref, hdrs = a.scopePlaybackHeadersForTarget(cfg, ch, playURL, ref, hdrs)
 	proxyURL, proxyErr := a.resolveProxyURLForChannel(cfg, ch)
 	if proxyErr != nil {
 		return player.StreamOptions{}, proxyErr
@@ -2698,6 +2807,12 @@ func (a *app) splitSlotStreamOptionsForRoute(cfg *model.Config, ch model.Channel
 	client, clientErr := a.httpClientForChannel(cfg, ch)
 	if clientErr != nil {
 		return player.StreamOptions{}, clientErr
+	}
+	if jar := slot.browserHandoffCookieJarFor(ch); jar != nil {
+		client = browserHandoffCookieTransportWithJar(client, jar, playURL)
+		if strings.TrimSpace(proxyURL) != "" {
+			proxyURL = ""
+		}
 	}
 	audioDelay := 0
 	if a.settings.homePodMode {
@@ -3053,26 +3168,31 @@ func (a *app) reapSplitSlotRuntimeFailures(s *splitWindowState, now time.Time, r
 				keepPolling = keepPolling || slot.startID != 0
 				continue
 			}
+			pausedOrHeld := !vp.Playing() || (reduceMotion && vp.Muted())
 			// An FFmpeg live session can advertise a positive duration once it
-			// writes ENDLIST. Let the decoder drain those segments before reloading,
-			// and keep polling until FFmpeg had already published its exit status
-			// before handleSplitRelayTerminal checked it. Only once the finite tile
-			// has both ended and its relay process had exited before the check does
-			// the static idle card stop the 1 Hz health poll.
-			if !slot.relayEnded || relayRunningBefore {
-				keepPolling = true
-			}
+			// writes ENDLIST. Let active tiles drain those segments before reloading,
+			// and keep polling while FFmpeg was still running before
+			// handleSplitRelayTerminal checked it so a racing exit is observed once.
+			// Paused or Reduce-Motion-held tiles with a settled relay stop ticking.
 			if splitSlotFinite(slot) && !sess.LiveEOFAfterEndList() {
 				slot.liveProgress = splitLiveProgress{}
+				if (!slot.relayEnded && !pausedOrHeld) || relayRunningBefore {
+					keepPolling = true
+				}
 				continue
 			}
 			switch {
-			case !vp.Playing() || (reduceMotion && vp.Muted()):
+			case pausedOrHeld:
 				state = "paused"
+				if relayRunningBefore {
+					keepPolling = true
+				}
 			case vp.Buffering() || !vp.Ready():
 				state = "buffering"
+				keepPolling = true
 			default:
 				state, positionSec = "playing", vp.Position().Seconds()
+				keepPolling = true
 			}
 		default:
 			continue
@@ -3240,6 +3360,10 @@ func (a *app) stopSplitSlotResources(idx int) {
 	if slot.cancel != nil {
 		slot.cancel()
 		slot.cancel = nil
+	}
+	if slot.dlnaReplayGuard != nil {
+		slot.dlnaReplayGuard.stop()
+		slot.dlnaReplayGuard = nil
 	}
 	slot.loading = false
 	a.syncDesktopDisplayAwake()
@@ -3853,6 +3977,8 @@ func (a *app) openSplitSlotInPlayer(idx int) {
 	}
 	initial := splitSlotPlayerStartPoint(slot)
 	trustedLocal := slot.isTrustedLocalRoute()
+	handoffJar := slot.browserHandoffCookieJarFor(slot.routeChannel())
+	handoffRouteCh := slot.routeChannel().Clone()
 	a.stopSplitSlotResources(idx)
 	slot.loading = false
 	slot.errMsg = ""
@@ -3880,6 +4006,9 @@ func (a *app) openSplitSlotInPlayer(idx int) {
 		playlist = append(playlist, s.slots[i].channel.Clone())
 		playlistCfgIDs = append(playlistCfgIDs, s.slots[i].configID)
 		playlistTrustedLocal = append(playlistTrustedLocal, s.slots[i].trustedLocalFile)
+	}
+	if handoffJar != nil {
+		a.setBrowserHandoffCookies(handoffRouteCh, handoffJar)
 	}
 	if initial == (playerStartPoint{}) {
 		a.openPlayerChannelWithProvenance(slot.configID, *slot.channel, playlist, playlistCfgIDs, playIdx, true, nil, trustedLocal, playlistTrustedLocal)
@@ -3916,7 +4045,10 @@ func (a *app) openChannelInSplitAtRoute(ch model.Channel, cfgID string, route in
 	trustedLocal := a.player.trustedLocalFile && a.player.channel != nil && route == 0 &&
 		a.player.activeRoute == 0 && cfgID == a.player.configID &&
 		ch.URL() == a.player.channel.URL() && ch.Key() == a.player.channel.Key()
-	a.assignSplitSlotChannelAtRoute(target, cfgID, ch, route, trustedLocal)
+	routes := append([]model.Channel{ch}, ch.SubChannels()...)
+	routeIdx := min(max(route, 0), len(routes)-1)
+	jar := a.matchingBrowserHandoffCookies(routes[routeIdx])
+	a.assignSplitSlotChannelAtRouteWithCookies(target, cfgID, ch, route, trustedLocal, jar)
 	a.openSplitWindow()
 }
 

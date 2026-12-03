@@ -5,6 +5,7 @@ package winurlhandler
 import (
 	"errors"
 	"fmt"
+	"runtime"
 	"syscall"
 	"unsafe"
 
@@ -93,6 +94,10 @@ func setValueEx(key registry.Key, name string, valueType uint32, data []byte) er
 		uintptr(valueType),
 		uintptr(unsafe.Pointer(dataPtr)),
 		uintptr(len(data)))
+	// The syscall package cannot see the Go pointers passed as uintptr
+	// arguments; keep the backing arrays alive until the API call returns.
+	runtime.KeepAlive(namePtr)
+	runtime.KeepAlive(data)
 	if status != 0 {
 		return syscall.Errno(status)
 	}

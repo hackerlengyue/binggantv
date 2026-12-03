@@ -313,6 +313,22 @@ func TestSetRuntimeSystemLocaleOverride(t *testing.T) {
 		t.Fatalf("ResolveLanguage(FollowSystem) after zh-HK = %q, want %q", got, LangZhHK)
 	}
 
+	// Switching live override to an unsupported locale must not fall back to
+	// stale LANG or a contradictory startup platform locale.
+	SetRuntimeSystemLocale("fr-FR")
+	if got := ResolveLanguage(FollowSystem); got != LangZhHans {
+		t.Fatalf("ResolveLanguage(FollowSystem) after unsupported fr-FR = %q, want %q", got, LangZhHans)
+	}
+
+	// When the refreshed platform preferred-language list starts with the same
+	// primary language as the live unsupported locale, honor its secondary fallback.
+	detectSystemLocale = func() string { return "fr-FR,ja-JP,en-US" }
+	SetRuntimeSystemLocale("fr-FR")
+	if got := ResolveLanguage(FollowSystem); got != LangJa {
+		t.Fatalf("ResolveLanguage(FollowSystem) with fr-FR secondary ja-JP = %q, want %q", got, LangJa)
+	}
+	detectSystemLocale = func() string { return "de-DE" }
+
 	// Clearing the override falls back to normal resolution.
 	SetRuntimeSystemLocale("")
 	if got := RuntimeSystemLocale(); got != "" {
@@ -9611,6 +9627,18 @@ func TestReview10Regressions(t *testing.T) {
 		if !strings.Contains(backupTL, "⁦%s⁩") {
 			t.Fatalf("Arabic backup notice %q must isolate the path with LRI/PDI", backupTL)
 		}
+		for _, tc := range []struct {
+			key  string
+			want string
+		}{
+			{"检测到本地数据库损坏，已隔离备份至 %s 并重建数据库", "\u2066%s\u2069"},
+			{"仅支持 http/https 网页地址：%q", "\u2066%q\u2069"},
+			{"已导入台标：%s", "\u2066%s\u2069"},
+		} {
+			if got := TForLang(LangAr, tc.key); !strings.Contains(got, tc.want) {
+				t.Errorf("Arabic translation for %q = %q, want LRI/PDI-isolated placeholder %q", tc.key, got, tc.want)
+			}
+		}
 		formattedBackup := fmt.Sprintf(backupTL, path)
 		if !strings.Contains(formattedBackup, "⁦"+path+"⁩") {
 			t.Errorf("Arabic backup notice did not isolate the path: %q", formattedBackup)
@@ -10034,4 +10062,83 @@ func branchIsolation() {
 			t.Errorf("expected exactly 1 make-alias duplicate, got %d: %v", len(dups), dups)
 		}
 	})
+}
+
+// TestArabicTechnicalTokensIsolated pins the Wave-7 UX fixes for mixed-
+// direction Arabic text: Latin/technical tokens in otherwise RTL sentences are
+// wrapped in LRI/PDI isolates so schemes and %q names render left to right
+// without reordering the surrounding Arabic.
+func TestArabicTechnicalTokensIsolated(t *testing.T) {
+	checks := []struct {
+		key  string
+		want string
+	}{
+		{
+			"增强投屏启动失败，已尝试使用原频道地址。当前频道不是 http/https 地址，多数电视无法直接打开，可能投屏后没有画面。如无法播放请开启「增强投屏」",
+			"⁦http/https⁩",
+		},
+		{
+			"当前频道不是 http/https 地址，多数电视无法直接打开，可能投屏后没有画面。如无法播放请开启「增强投屏」",
+			"⁦http/https⁩",
+		},
+		{"渠道绑定的代理 %q 不存在或已被删除", "⁦%q⁩"},
+		{"配置绑定的代理 %q 不存在或已被删除", "⁦%q⁩"},
+		{"频道绑定的代理 %q 不存在或已被删除", "⁦%q⁩"},
+	}
+	for _, tc := range checks {
+		got := TForLang(LangAr, tc.key)
+		if !strings.Contains(got, tc.want) {
+			t.Errorf("Arabic translation for %q = %q, missing bidi isolate %q", tc.key, got, tc.want)
+		}
+	}
+	// The isolated placeholder still formats with the proxy name intact.
+	formatted := fmt.Sprintf(TForLang(LangAr, "渠道绑定的代理 %q 不存在或已被删除"), "office")
+	if !strings.Contains(formatted, "⁦\"office\"⁩") {
+		t.Errorf("formatted Arabic proxy notice = %q, want the quoted name inside LRI/PDI", formatted)
+	}
+}
+
+// TestSubtitlePreviewSamplesLocalized pins the Wave-7 UX fix for the Subtitle
+// Style live preview: every non-Simplified-Chinese locale translates the
+// source sample, and the English preview pairs it with a distinct English
+// original so its two lines are genuinely bilingual instead of both Chinese.
+func TestSubtitlePreviewSamplesLocalized(t *testing.T) {
+	const sourceSample = "今晚直播突发新闻"
+	const originalSample = "Breaking news live tonight"
+
+	nonZhHans := []Lang{
+		LangEn, LangZhHant, LangJa, LangDe, LangEs,
+		LangPt, LangRu, LangAr, LangTh, LangTr, LangVi,
+	}
+	for _, lang := range nonZhHans {
+		translated := TForLang(lang, sourceSample)
+		if strings.TrimSpace(translated) == "" || translated == sourceSample {
+			t.Errorf("%s source sample = %q, want a localized translation", lang, translated)
+		}
+		original := TForLang(lang, originalSample)
+		if strings.TrimSpace(original) == "" {
+			t.Errorf("%s English sample has no translation", lang)
+		}
+		if lang != LangEn && original == originalSample {
+			t.Errorf("%s English sample = %q, want a localized translation", lang, original)
+		}
+	}
+
+	englishMain := TForLang(LangEn, sourceSample)
+	englishOriginal := TForLang(LangEn, originalSample)
+	if englishOriginal != originalSample {
+		t.Errorf("English original sample = %q, want %q", englishOriginal, originalSample)
+	}
+	if englishMain == englishOriginal {
+		t.Errorf("English preview lines are identical (%q); want a distinct original", englishMain)
+	}
+	if strings.ContainsFunc(englishMain, func(r rune) bool { return r >= 0x4E00 && r <= 0x9FFF }) {
+		t.Errorf("English translation sample = %q, still contains CJK text", englishMain)
+	}
+	if got := TForLang(LangAr, sourceSample); !strings.Contains(got, "أخبار") {
+		t.Errorf("Arabic source sample = %q, want an Arabic translation", got)
+	}
+	if got := TForLang(LangZhHans, sourceSample); got != sourceSample {
+		t.Errorf("zh-Hans source sample = %q, want the source line", got)
+	}
 }

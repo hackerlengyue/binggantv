@@ -31,7 +31,11 @@ type asrFileIdentity struct {
 // identity and callers fail closed instead of assuming the occupant is
 // unchanged.
 func asrFileIdentityOf(path string, info os.FileInfo) asrFileIdentity {
-	p, err := windows.UTF16PtrFromString(path)
+	longPath, err := asrWindowsLongPath(path)
+	if err != nil {
+		return asrFileIdentity{}
+	}
+	p, err := windows.UTF16PtrFromString(longPath)
 	if err != nil {
 		return asrFileIdentity{}
 	}

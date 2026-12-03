@@ -141,7 +141,10 @@ func browserGTKWidgetChildren(containerKids func(uintptr) uintptr, listFree func
 	}
 	defer listFree(list)
 	out := make([]uintptr, 0, 8)
-	for node := list; node != 0 && len(out) < browserGTKMaxWidgetChildren; node = browserGTKPtr(node, 8) {
+	// GList's second field is the next pointer; its width follows the
+	// architecture instead of assuming 64-bit.
+	nextOffset := unsafe.Sizeof(uintptr(0))
+	for node := list; node != 0 && len(out) < browserGTKMaxWidgetChildren; node = browserGTKPtr(node, nextOffset) {
 		out = append(out, browserGTKPtr(node, 0))
 	}
 	return out

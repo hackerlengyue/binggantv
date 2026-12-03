@@ -282,11 +282,17 @@ func (p LookBackProgram) catchupURLAt(ch model.Channel, cfgCatchup, cfgCatchupSo
 			tpl = prepareXtreamCatchupTemplate(tpl, start, end, ch[model.KeyStreamID] != "", p.HasXtreamClock)
 		}
 		expanded := m3u.ExpandCatchupURL(tpl, start, end)
-		target, _, _ := strings.Cut(expanded, "#")
+		suffix := strings.TrimSpace(expanded)
+		target, _, _ := strings.Cut(suffix, "#")
 		target, _, _ = strings.Cut(target, "?")
+		// A bare query suffix can never stand alone as a stream URL, and it is a
+		// query fragment of the channel URL rather than a replacement reference.
+		// Append it in every catch-up mode so shift/flussonic/xtream/vod routes
+		// keep the provider's own query (tokens, credentials) instead of letting
+		// RFC 3986 resolution replace the query or overwrite the last path segment.
 		if baseURL != "" && ((mode == "append" && !strings.Contains(target, "://") && !strings.HasPrefix(target, "//")) ||
-			((mode == "" || mode == "default") && isCatchupQuerySuffix(expanded))) {
-			raw = appendCatchupTemplate(baseURL, expanded)
+			isCatchupQuerySuffix(suffix)) {
+			raw = appendCatchupTemplate(baseURL, suffix)
 		} else {
 			raw = strings.TrimSpace(expanded)
 			if strings.ContainsRune(raw, '\\') {
@@ -434,7 +440,13 @@ func appendCatchupTemplate(baseURL, expanded string) string {
 		fragment, hasFragment = override, true
 	}
 	if strings.HasPrefix(suffix, "?") || strings.HasPrefix(suffix, "&") {
-		base = appendCatchupQuery(base, strings.TrimLeft(suffix, "?&"))
+		// A bare "?" or "&" carries no query content. Appending its empty
+		// remainder would still add a separator (and turn "?key=1" into
+		// "?key=1&"), changing the request; leave the original query untouched
+		// while still honoring a fragment override such as "?#newfrag".
+		if query := strings.TrimLeft(suffix, "?&"); query != "" {
+			base = appendCatchupQuery(base, query)
+		}
 	} else {
 		path, baseQuery, hasBaseQuery := strings.Cut(base, "?")
 		pathSuffix, suffixQuery, hasSuffixQuery := strings.Cut(suffix, "?")

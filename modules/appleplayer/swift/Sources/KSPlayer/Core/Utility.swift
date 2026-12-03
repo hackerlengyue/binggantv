@@ -39,18 +39,25 @@ open class LayerContainerView: UIView {
 }
 
 class GIFCreator {
-    private let destination: CGImageDestination
+    private let destination: CGImageDestination?
     private let frameProperties: CFDictionary
     private(set) var firstImage: UIImage?
-    init(savePath: URL, imagesCount: Int) {
+    /// Fails instead of trapping when the destination cannot hold `imagesCount`
+    /// frames (bad/unwritable path, zero frames).
+    init?(savePath: URL, imagesCount: Int) {
+        guard imagesCount > 0 else { return nil }
         try? FileManager.default.removeItem(at: savePath)
         frameProperties = [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFDelayTime: 0.25]] as CFDictionary
-        destination = CGImageDestinationCreateWithURL(savePath as CFURL, UTType.gif.identifier as CFString, imagesCount, nil)!
+        guard let destination = CGImageDestinationCreateWithURL(savePath as CFURL, UTType.gif.identifier as CFString, imagesCount, nil) else {
+            return nil
+        }
+        self.destination = destination
         let fileProperties = [kCGImagePropertyGIFDictionary: [kCGImagePropertyGIFLoopCount: 0]]
         CGImageDestinationSetProperties(destination, fileProperties as CFDictionary)
     }
 
     func add(image: CGImage) {
+        guard let destination else { return }
         if firstImage == nil {
             firstImage = UIImage(cgImage: image)
         }
@@ -58,8 +65,8 @@ class GIFCreator {
     }
 
     func finalize() -> Bool {
-        let result = CGImageDestinationFinalize(destination)
-        return result
+        guard let destination else { return false }
+        return CGImageDestinationFinalize(destination)
     }
 }
 
@@ -160,34 +167,83 @@ public extension UIColor {
 }
 
 extension AVAsset {
+    /// GIF export writes every frame before finalizing; thousands of queued
+    /// frames are a memory and CPU trap, not a usable GIF.
+    static var maxGIFFrameCount: Int { 600 }
+
+    static func gifError(_ description: String = "Generate Gif Failed!") -> NSError {
+        NSError(domain: AVFoundationErrorDomain, code: -1, userInfo: [NSLocalizedDescriptionKey: description])
+    }
+
     public func generateGIF(beginTime: TimeInterval, endTime: TimeInterval, interval: Double = 0.2, savePath: URL, progress: @escaping (Double) -> Void, completion: @escaping (Error?) -> Void) {
-        let count = Int(ceil((endTime - beginTime) / interval))
+        let duration = endTime - beginTime
+        guard duration.isFinite, duration > 0, interval.isFinite, interval > 0 else {
+            completion(Self.gifError("Invalid GIF time range"))
+            return
+        }
+        let frameCount = (duration / interval).rounded(.up)
+        guard frameCount.isFinite, frameCount >= 1, frameCount <= Double(Self.maxGIFFrameCount),
+              let count = Int(exactly: frameCount)
+        else {
+            completion(Self.gifError("Invalid GIF frame count"))
+            return
+        }
+        guard let gifCreator = GIFCreator(savePath: savePath, imagesCount: count) else {
+            completion(Self.gifError("Cannot create the GIF file"))
+            return
+        }
         let timesM = (0 ..< count).map { NSValue(time: CMTime(seconds: beginTime + Double($0) * interval)) }
         let imageGenerator = createImageGenerator()
-        let gifCreator = GIFCreator(savePath: savePath, imagesCount: count)
-        var i = 0
+        // `generateCGImagesAsynchronously` delivers callbacks on its own queue;
+        // `i` used to be mutated unsynchronized, and a failed frame called
+        // completion once per failure without ever finalizing the file.
+        let stateLock = NSLock()
+        var completed = 0
+        var finished = false
+        func finish(_ error: Error?) {
+            stateLock.lock()
+            guard !finished else {
+                stateLock.unlock()
+                return
+            }
+            finished = true
+            let finalized = gifCreator.finalize()
+            stateLock.unlock()
+            if let error {
+                completion(error)
+            } else if finalized {
+                completion(nil)
+            } else {
+                completion(Self.gifError())
+            }
+        }
         imageGenerator.generateCGImagesAsynchronously(forTimes: timesM) { _, imageRef, _, result, error in
             switch result {
             case .succeeded:
-                guard let imageRef else { return }
-                i += 1
+                guard let imageRef else {
+                    finish(error ?? Self.gifError())
+                    return
+                }
+                stateLock.lock()
+                if finished {
+                    stateLock.unlock()
+                    return
+                }
                 gifCreator.add(image: imageRef)
-                progress(Double(i) / Double(count))
-                guard i == count else { return }
-                if gifCreator.finalize() {
-                    completion(nil)
-                } else {
-                    let error = NSError(domain: AVFoundationErrorDomain, code: -1, userInfo: [NSLocalizedDescriptionKey: "Generate Gif Failed!"])
-                    completion(error)
+                completed += 1
+                let progressValue = Double(completed) / Double(count)
+                let isLast = completed == count
+                stateLock.unlock()
+                progress(progressValue)
+                if isLast {
+                    finish(nil)
                 }
             case .failed:
-                if let error {
-                    completion(error)
-                }
+                finish(error ?? Self.gifError())
             case .cancelled:
-                break
+                finish(error ?? Self.gifError("GIF generation was cancelled"))
             @unknown default:
-                break
+                finish(error ?? Self.gifError())
             }
         }
     }
@@ -208,7 +264,10 @@ extension AVAsset {
 
     func createExportSession(beginTime: TimeInterval, endTime: TimeInterval) async throws -> AVAssetExportSession? {
         let compositionM = try await createComposition(beginTime: beginTime, endTime: endTime)
-        guard let exportSession = AVAssetExportSession(asset: compositionM, presetName: "") else {
+        guard !compositionM.tracks.isEmpty else { return nil }
+        // An empty preset name makes AVAssetExportSession return nil, so every
+        // export used to fail before it started.
+        guard let exportSession = AVAssetExportSession(asset: compositionM, presetName: AVAssetExportPresetPassthrough) else {
             return nil
         }
         exportSession.shouldOptimizeForNetworkUse = true
@@ -217,11 +276,18 @@ extension AVAsset {
     }
 
     func exportMp4(beginTime: TimeInterval, endTime: TimeInterval, outputURL: URL, progress: @escaping (Double) -> Void, completion: @escaping (Result<URL, Error>) -> Void) throws {
-        try FileManager.default.removeItem(at: outputURL)
+        // removeItem throws when the file does not exist, which made a fresh
+        // export path fail before the export session was created.
+        if FileManager.default.fileExists(atPath: outputURL.path) {
+            try FileManager.default.removeItem(at: outputURL)
+        }
         Task {
             let exportSession: AVAssetExportSession
             do {
-                guard let session = try await createExportSession(beginTime: beginTime, endTime: endTime) else { return }
+                guard let session = try await createExportSession(beginTime: beginTime, endTime: endTime) else {
+                    completion(.failure(NSError(domain: AVFoundationErrorDomain, code: -1, userInfo: [NSLocalizedDescriptionKey: "Cannot create an export session"])))
+                    return
+                }
                 exportSession = session
             } catch {
                 completion(.failure(error))
@@ -239,21 +305,29 @@ extension AVAsset {
             case .failed:
                 if let error = exportSession.error {
                     completion(.failure(error))
+                } else {
+                    completion(.failure(NSError(domain: AVFoundationErrorDomain, code: -1, userInfo: [NSLocalizedDescriptionKey: "Export failed"])))
                 }
                 exportSession.cancelExport()
             case .cancelled:
+                completion(.failure(NSError(domain: AVFoundationErrorDomain, code: -1, userInfo: [NSLocalizedDescriptionKey: "Export was cancelled"])))
                 exportSession.cancelExport()
             case .unknown, .waiting:
-                break
+                completion(.failure(NSError(domain: AVFoundationErrorDomain, code: -1, userInfo: [NSLocalizedDescriptionKey: "Export did not complete"])))
             @unknown default:
-                break
+                completion(.failure(NSError(domain: AVFoundationErrorDomain, code: -1, userInfo: [NSLocalizedDescriptionKey: "Export did not complete"])))
             }
         }
     }
 
     func exportMp4(beginTime: TimeInterval, endTime: TimeInterval, progress: @escaping (Double) -> Void, completion: @escaping (Result<URL, Error>) -> Void) throws {
-        guard var exportURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
-        exportURL = exportURL.appendingPathExtension("Export.mp4")
+        guard let documentsURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            completion(.failure(NSError(domain: NSCocoaErrorDomain, code: NSFileNoSuchFileError, userInfo: [NSLocalizedDescriptionKey: "Documents directory is unavailable"])))
+            return
+        }
+        // `appendingPathExtension` turned `.../Documents` into
+        // `.../Documents.Export.mp4`, next to the Documents folder.
+        let exportURL = documentsURL.appendingPathComponent("Export.mp4")
         try exportMp4(beginTime: beginTime, endTime: endTime, outputURL: exportURL, progress: progress, completion: completion)
     }
 }
@@ -486,6 +560,12 @@ final class SourceCommandGate {
     private var mutationDepth = 0
     private var draining = false
     private var deferred = [@MainActor () -> Void]()
+
+    /// Whether a source mutation is currently in progress on the main thread.
+    var isMutatingOnCurrentThread: Bool {
+        guard Thread.isMainThread else { return false }
+        return lock.withLock { mutationDepth > 0 }
+    }
 
     /// Returns true when the command must stop now: it was queued behind the
     /// replacement currently mutating engine state on this thread. Commands
@@ -1032,7 +1112,8 @@ public extension Data {
         }
         let scanner = Scanner(string: string)
         var entrys = [(String, URL, [String: String])]()
-        guard let symbol = scanner.scanUpToCharacters(from: .newlines), symbol.contains("#EXTM3U") else {
+        guard let symbol = scanner.scanUpToCharacters(from: .newlines),
+              symbol.range(of: "#EXTM3U", options: .caseInsensitive) != nil else {
             return []
         }
         while !scanner.isAtEnd {
@@ -1065,6 +1146,9 @@ extension Scanner {
         // #EXTINF available to the playlist scanner.
         let line = string[currentIndex...].prefix(while: { !$0.isNewline })
         currentIndex = line.endIndex
+        if !isAtEnd, string[currentIndex].isNewline {
+            currentIndex = string.index(after: currentIndex)
+        }
         let metadata = Scanner(string: String(line))
         var extinf = [String: String]()
         if let duration = metadata.scanDouble() {
@@ -1088,28 +1172,60 @@ extension Scanner {
         }
         guard hasTitleSeparator else { return nil }
         let title = metadata.scanUpToCharacters(from: .newlines)
-        while scanString("#EXT") != nil {
-            if scanString("VLCOPT:") != nil {
-                let key = scanUpToString("=")
-                _ = scanString("=")
-                let value = scanUpToCharacters(from: .newlines)
-                if let key, let value {
-                    extinf[key] = value
-                }
-            } else {
-                let key = scanUpToString(":")
-                _ = scanString(":")
-                let value = scanUpToCharacters(from: .newlines)
-                if let key, let value {
-                    extinf[key] = value
-                }
+        // Consume this entry's blanks, comments, and directives line by line
+        // until the URL line or the next #EXTINF. Stopping before #EXTINF leaves
+        // a URL-less entry from swallowing the next entry.
+        while !isAtEnd {
+            let rawLine = string[currentIndex...].prefix(while: { !$0.isNewline })
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.droppingCaseInsensitivePrefix("#EXTINF:") != nil {
+                return nil
             }
-        }
-        let urlString = scanUpToCharacters(from: .newlines)
-        if let urlString, let url = URL(string: urlString) {
+            currentIndex = rawLine.endIndex
+            if !isAtEnd, string[currentIndex].isNewline {
+                currentIndex = string.index(after: currentIndex)
+            }
+            if trimmed.isEmpty {
+                continue
+            }
+            if let contents = trimmed.droppingCaseInsensitivePrefix("#EXT") {
+                if let body = contents.droppingCaseInsensitivePrefix("VLCOPT:") {
+                    if let equals = body.firstIndex(of: "=") {
+                        let key = String(body[..<equals])
+                        let value = String(body[body.index(after: equals)...])
+                        extinf[key] = value
+                    }
+                } else if let colon = contents.firstIndex(of: ":") {
+                    let key = String(contents[..<colon])
+                    let value = String(contents[contents.index(after: colon)...])
+                    extinf[key] = value
+                }
+                continue
+            }
+            if let body = trimmed.droppingCaseInsensitivePrefix("#KODIPROP:") {
+                if let equals = body.firstIndex(of: "=") {
+                    let key = String(body[..<equals])
+                    let value = String(body[body.index(after: equals)...])
+                    extinf[key] = value
+                }
+                continue
+            }
+            if trimmed.hasPrefix("#") {
+                continue
+            }
+            guard let url = URL(string: trimmed) else { return nil }
             return (title ?? url.lastPathComponent, url, extinf)
         }
         return nil
+    }
+}
+
+private extension StringProtocol {
+    func droppingCaseInsensitivePrefix(_ prefix: String) -> SubSequence? {
+        guard let range = range(of: prefix, options: [.caseInsensitive, .anchored]) else {
+            return nil
+        }
+        return self[range.upperBound...]
     }
 }
 

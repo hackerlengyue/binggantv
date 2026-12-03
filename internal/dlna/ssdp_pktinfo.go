@@ -49,7 +49,11 @@ func (r *winPktInfoDatagramReader) ReadFrom(p []byte) (int, *ipv4.ControlMessage
 	var oob [256]byte
 	n, oobn, flags, from, err := r.conn.ReadMsgUDP(p, oob[:])
 	if err != nil {
-		if flags&winsockMsgTrunc != 0 {
+		// Winsock can report WSAEMSGSIZE without MSG_TRUNC in msg.Flags (for
+		// example when the control buffer overflows). Treat every truncation
+		// signal as a discarded datagram so the discovery reader loop keeps
+		// running instead of ending the scan on one oversized packet.
+		if isDatagramTruncated(flags, err) || flags&winsockMsgCTrunc != 0 {
 			if from == nil {
 				return n, nil, nil, errDatagramTruncated
 			}

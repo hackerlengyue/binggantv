@@ -13,6 +13,7 @@ import (
 var (
 	renameNoReplaceFn = renameNoReplaceNative
 	linkFileFn        = os.Link
+	removeFileFn      = os.Remove
 )
 
 func Retry(change func() error) error { return change() }
@@ -61,7 +62,12 @@ func RestoreNoClobberWithCopyRecovery(src, dst string, prepare func() error, che
 		// never consumed.
 		if linked, err := os.Lstat(dst); err == nil {
 			if cur, err := os.Lstat(src); err == nil && os.SameFile(linked, cur) {
-				return os.Remove(src)
+				// A cleaner may unlink src between the Lstat above and the
+				// removal; dst is already published, so a vanished source is
+				// success, not a failed restore.
+				if err := removeFileFn(src); err != nil && !os.IsNotExist(err) {
+					return err
+				}
 			}
 		}
 		return nil
@@ -158,9 +164,13 @@ func restoreCopyExclusive(src, dst string, prepare func() error, checkpoint func
 	ok = true
 	// The copy consumed sf, but a concurrent writer may have moved that file
 	// aside and created a replacement at src. Only unlink the path when it
-	// still names the file this restore copied.
+	// still names the file this restore copied. A source unlinked in the window
+	// between the lookup and the removal is not a restore failure: dst is
+	// already fully published.
 	if cur, err := os.Lstat(src); err == nil && os.SameFile(info, cur) {
-		return os.Remove(src)
+		if err := removeFileFn(src); err != nil && !os.IsNotExist(err) {
+			return err
+		}
 	}
 	return nil
 }

@@ -317,6 +317,8 @@ func TestPlanBuffer(t *testing.T) {
 		{name: "default", mini: 0, wantCache: 3, wantRead: 3},
 		{name: "negative default", mini: -2, wantCache: 3, wantRead: 3},
 		{name: "NaN default", mini: math.NaN(), wantCache: 3, wantRead: 3},
+		{name: "+Inf default", mini: math.Inf(1), wantCache: 3, wantRead: 3},
+		{name: "-Inf default", mini: math.Inf(-1), wantCache: 3, wantRead: 3},
 		{name: "six seconds", mini: 6, wantCache: 6, wantRead: 6},
 		{name: "six seconds fast start", mini: 6, secondOpen: true, wantCache: 6, wantRead: 3},
 		{name: "one second fast start", mini: 1, secondOpen: true, wantCache: 1, wantRead: 0.5},
@@ -523,11 +525,29 @@ func TestTotalBitrateBps(t *testing.T) {
 		{0, 0, 0},
 		{-1, -1, 0},
 		{math.NaN(), 100, 100},
+		{math.Inf(1), 192_000, 192_000},
+		{192_000, math.Inf(1), 192_000},
+		{math.Inf(1), math.Inf(-1), 0},
 	}
 	for _, tc := range tests {
 		if got := totalBitrateBps(tc.video, tc.audio); got != tc.want {
 			t.Errorf("totalBitrateBps(%v, %v) = %d, want %d", tc.video, tc.audio, got, tc.want)
 		}
+	}
+}
+
+func TestLoadTimeoutDuration(t *testing.T) {
+	if got := loadTimeoutDuration(0); got != loadTimeout {
+		t.Errorf("loadTimeoutDuration(0) = %v, want %v", got, loadTimeout)
+	}
+	if got := loadTimeoutDuration(-5); got != loadTimeout {
+		t.Errorf("loadTimeoutDuration(-5) = %v, want %v", got, loadTimeout)
+	}
+	if got := loadTimeoutDuration(15); got != 15*time.Second {
+		t.Errorf("loadTimeoutDuration(15) = %v, want 15s", got)
+	}
+	if got := loadTimeoutDuration(math.MaxInt); got != time.Duration(math.MaxInt64) {
+		t.Errorf("loadTimeoutDuration(MaxInt) = %v, want MaxInt64 duration", got)
 	}
 }
 

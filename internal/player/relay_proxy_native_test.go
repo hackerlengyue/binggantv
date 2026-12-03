@@ -761,9 +761,49 @@ func TestNeedsNativeProxyRelay(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := needsNativeProxyRelayForOS("linux", tc.rawURL, tc.proxyURL, tc.disableSys, tc.headers); got != tc.want {
+			// macOS keeps direct native playback, so these credential and
+			// proxy conditions are the only relay triggers there. Windows and
+			// Linux relay every non-owned HTTP(S) target; that policy is
+			// covered explicitly by TestNeedsNativeProxyRelayForOSPolicy.
+			if got := needsNativeProxyRelayForOS("darwin", tc.rawURL, tc.proxyURL, tc.disableSys, tc.headers); got != tc.want {
 				t.Fatalf("NeedsNativeProxyRelay(%q, %q, %v, %v) = %v, want %v",
 					tc.rawURL, tc.proxyURL, tc.disableSys, tc.headers, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestNeedsNativeProxyRelayForOSPolicy(t *testing.T) {
+	const relayURL = "http://127.0.0.1:8080/proxy/a/stream.ts"
+	cases := []struct {
+		name    string
+		goos    string
+		rawURL  string
+		proxy   string
+		disable bool
+		headers map[string]string
+		want    bool
+	}{
+		{name: "windows non-owned http", goos: "windows", rawURL: "http://provider.example/live.ts", want: true},
+		{name: "windows non-owned https", goos: "windows", rawURL: "https://provider.example/live.m3u8", want: true},
+		{name: "linux non-owned http", goos: "linux", rawURL: "http://provider.example/live.ts", want: true},
+		{name: "linux non-owned https", goos: "linux", rawURL: "https://provider.example/live.m3u8", want: true},
+		{name: "darwin plain direct", goos: "darwin", rawURL: "https://provider.example/live.ts", want: false},
+		{name: "darwin custom proxy", goos: "darwin", rawURL: "https://provider.example/live.ts", proxy: "socks5://127.0.0.1:1080", want: true},
+		{name: "darwin disable system proxy", goos: "darwin", rawURL: "https://provider.example/live.ts", disable: true, want: true},
+		{name: "windows owned relay", goos: "windows", rawURL: relayURL, want: false},
+		{name: "linux owned relay", goos: "linux", rawURL: relayURL, want: false},
+		{name: "linux relay-shaped non-loopback", goos: "linux", rawURL: "http://provider.example/proxy/a/stream.ts", want: true},
+		{name: "windows owned relay with credential", goos: "windows", rawURL: relayURL, headers: map[string]string{"Authorization": "Bearer token"}, want: true},
+		{name: "linux owned relay with credential", goos: "linux", rawURL: relayURL, headers: map[string]string{"Authorization": "Bearer token"}, want: true},
+		{name: "windows rtsp never relayed", goos: "windows", rawURL: "rtsp://camera.example/live", want: false},
+		{name: "linux rtsp never relayed", goos: "linux", rawURL: "rtsp://camera.example/live", want: false},
+		{name: "linux local file never relayed", goos: "linux", rawURL: "file:///tmp/demo.mp4", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := NeedsNativeProxyRelayForOS(tc.goos, tc.rawURL, tc.proxy, tc.disable, tc.headers); got != tc.want {
+				t.Fatalf("NeedsNativeProxyRelayForOS(%q, %q) = %v, want %v", tc.goos, tc.rawURL, got, tc.want)
 			}
 		})
 	}

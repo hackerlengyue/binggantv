@@ -45,8 +45,14 @@ func TestAbandonedTranslationDoesNotOpenCircuitBreaker(t *testing.T) {
 	}()
 	awaitSignal(t, started, "provider request")
 	tr.mu.Lock()
-	call := tr.inFlight["first"]
+	var call *inFlightCall
+	for _, active := range tr.inFlight {
+		call = active
+	}
 	tr.mu.Unlock()
+	if call == nil {
+		t.Fatal("provider request was not registered")
+	}
 	cancel()
 	if err := <-first; !errors.Is(err, context.Canceled) {
 		t.Fatalf("abandoned subscriber returned %v", err)

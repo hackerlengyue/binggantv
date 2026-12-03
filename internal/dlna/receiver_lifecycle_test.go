@@ -1,7 +1,9 @@
 package dlna
 
 import (
+	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -113,5 +115,63 @@ func TestReceiverStopJoinsDetachedRun(t *testing.T) {
 		if err := <-done; err != nil {
 			t.Fatal(err)
 		}
+	})
+}
+
+// TestRefreshInterfacesWakesSSDPWatcher verifies that an OS network-change
+// hint reaches the multicast watcher immediately while the fallback interface
+// scan stays on its slow cadence, and that Stop joins the watcher without
+// hanging.
+func TestRefreshInterfacesWakesSSDPWatcher(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// A receiver that never started has no watcher to wake.
+		(&Receiver{}).RefreshInterfaces()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		run := &receiverRun{
+			ctx:         ctx,
+			cancel:      cancel,
+			ssdpRefresh: make(chan struct{}, 1),
+			ssdpChanged: make(chan struct{}, 1),
+		}
+		var scans atomic.Int64
+		done := make(chan struct{})
+		run.workers.Go(func() {
+			run.watchSSDPInterfacesWith("239.255.255.250:1900",
+				func() []ssdpInterface { return nil },
+				func(string, []ssdpInterface) ([]ssdpListener, error) {
+					scans.Add(1)
+					return nil, nil
+				})
+			close(done)
+		})
+		receiver := &Receiver{run: run}
+		synctest.Wait()
+		if got := scans.Load(); got != 0 {
+			t.Fatalf("watcher scanned %d times before a hint", got)
+		}
+
+		receiver.RefreshInterfaces()
+		synctest.Wait()
+		if got := scans.Load(); got != 1 {
+			t.Fatalf("network-change hint produced %d scans, want 1", got)
+		}
+
+		// The fallback tick must not fire early: 29 quiet seconds stay scan-free.
+		time.Sleep(29 * time.Second)
+		synctest.Wait()
+		if got := scans.Load(); got != 1 {
+			t.Fatalf("fallback scanned %d times within 29s, want the 30s cadence", got)
+		}
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		if got := scans.Load(); got != 2 {
+			t.Fatalf("fallback tick produced %d total scans, want 2", got)
+		}
+
+		if err := receiver.Stop(); err != nil {
+			t.Fatalf("Stop: %v", err)
+		}
+		<-done
 	})
 }

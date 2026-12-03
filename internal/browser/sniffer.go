@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"binggantv/internal/model"
 
@@ -1530,12 +1531,17 @@ func frameEpochs(epochs, regs map[string]uint64) map[string]uint64 {
 		if frame == frameRetireSyncKey {
 			continue
 		}
+		// A frame ID Go would reject as an epoch owner must not be left in the table as an
+		// unregistered entry: it could never match a sanitized registration key, and
+		// frameEpochRetired would then treat the owner as legacy instead of registered.
+		if !validFrameEpochOwner(frame) {
+			continue
+		}
 		combined[frame] = epoch
 	}
 	for frame, reg := range regs {
 		epoch, ok := epochs[frame]
-		if !ok || reg == 0 || frame == "" || len(frame) > 96 ||
-			frame != strings.TrimSpace(stripControlBytes(frame)) {
+		if !ok || reg == 0 || !validFrameEpochOwner(frame) {
 			continue
 		}
 		// The plain entry described the same frame under the registration now reported with it.
@@ -1545,6 +1551,16 @@ func frameEpochs(epochs, regs map[string]uint64) map[string]uint64 {
 		combined[frameEpochKey(frame, reg)] = epoch
 	}
 	return combined
+}
+
+// validFrameEpochOwner reports whether frame is a canonical frame ID Go may key an epoch
+// table by. The preload applies the same trim/control strip and rejects lone UTF-16
+// surrogates (which JSON decoding collapses to U+FFFD) as well as U+FFFD itself, so a
+// mismatch here can only come from a forged or legacy payload.
+func validFrameEpochOwner(frame string) bool {
+	return frame != "" && len(frame) <= 96 && utf8.ValidString(frame) &&
+		!strings.ContainsRune(frame, utf8.RuneError) &&
+		frame == strings.TrimSpace(stripControlBytes(frame))
 }
 
 // frameEpoch reports the epoch the drain recorded for a capture's own owner identity. A
@@ -1576,7 +1592,7 @@ func sanitizeFrameOrigins(raw map[string]string) map[string]string {
 	}
 	out := make(map[string]string, len(raw))
 	for frame, origin := range raw {
-		if frame == "" || len(frame) > 96 || frame != strings.TrimSpace(stripControlBytes(frame)) {
+		if !validFrameEpochOwner(frame) {
 			continue
 		}
 		if !bareWebOrigin(origin) {
@@ -2087,7 +2103,7 @@ func (drain SnifferDrain) streams(pageURL, pageTitle, userAgent string, perFrame
 		}
 		if suppressed {
 			switch siteID {
-			case "bilibili", "ixigua", "douyin", "youku", "tencent-video", "mgtv":
+			case "bilibili", "ixigua", "douyin", "youku", "tencent-video", "mgtv", "xiaohongshu":
 			default:
 				continue
 			}
@@ -2682,6 +2698,11 @@ const snifferPreloadScript = `(function () {
       }
       var confirmedSource = entry.confirmed === true && siteExtractorSource(entry.source) ? entry.source :
         prior.confirmed === true && siteExtractorSource(prior.source) ? prior.source : "";
+      // Capture both confirmations before sourceRank can overwrite entry.source.
+      // confirmedSource already describes the unmutated observation; evaluating
+      // entryConfirmed afterwards would see a promoted source and disagree.
+      var entryConfirmed = entry.confirmed === true && siteExtractorSource(entry.source);
+      var priorConfirmed = prior.confirmed === true && siteExtractorSource(prior.source);
       var chapter = entry.source === "site.chapter" || prior.source === "site.chapter";
       var oldMimeRank = evidence(prior.url, prior.mime, prior.source);
       var newMimeRank = evidence(entry.url, entry.mime, entry.source);
@@ -2697,8 +2718,6 @@ const snifferPreloadScript = `(function () {
       if (oldSourceRank > newSourceRank || oldSourceRank === newSourceRank && keepPriorMime) {
         entry.source = prior.source;
       }
-      var entryConfirmed = entry.confirmed === true && siteExtractorSource(entry.source);
-      var priorConfirmed = prior.confirmed === true && siteExtractorSource(prior.source);
       if (priorConfirmed && !entryConfirmed) {
         // A confirmed DASH pairing carries episode provenance. An unconfirmed
         // or ID-less observation must neither replace nor attach companion audio
@@ -3269,12 +3288,44 @@ const snifferPreloadScript = `(function () {
       emittedMedia[key] = item;
     }
 
+    // hasInvalidFrameRune reports unpaired UTF-16 surrogates or U+FFFD. Lone surrogates
+    // form distinct object keys in JavaScript but all collapse to U+FFFD when JSON crosses
+    // into Go, which would let two distinct JS frame keys alias one Go epoch/origin key.
+    function hasInvalidFrameRune(value) {
+      for (var i = 0; i < value.length; i++) {
+        var ch = charCodeAt(value, i);
+        if (ch === 0xfffd) { return true; }
+        if (ch >= 0xd800 && ch <= 0xdbff) {
+          if (i + 1 >= value.length) { return true; }
+          var next = charCodeAt(value, i + 1);
+          if (next < 0xdc00 || next > 0xdfff) { return true; }
+          i++;
+        } else if (ch >= 0xdc00 && ch <= 0xdfff) {
+          return true;
+        }
+      }
+      return false;
+    }
+
     function utf8Size(encoded) {
-      // Counting each UTF-16 surrogate separately gives an upper bound on UTF-8.
-      var size = encoded.length;
+      // Exact UTF-8 length: a surrogate pair is one four-byte rune, not two
+      // three-byte runes. Go's len() over the decoded frame ID is the same
+      // count, so a 24-emoji ID (96 bytes) passes the 96-byte cap on both
+      // sides and a 25-emoji ID fails on both. A lone surrogate becomes U+FFFD
+      // (three bytes) when the JSON crosses into Go.
+      var size = 0;
       for (var i = 0; i < encoded.length; i++) {
         var ch = charCodeAt(encoded, i);
-        if (ch >= 0x80) { size += ch < 0x800 ? 1 : 2; }
+        if (ch < 0x80) {
+          size += 1;
+        } else if (ch < 0x800) {
+          size += 2;
+        } else if (ch >= 0xd800 && ch <= 0xdbff && i + 1 < encoded.length) {
+          var next = charCodeAt(encoded, i + 1);
+          if (next >= 0xdc00 && next <= 0xdfff) { size += 4; i++; } else { size += 3; }
+        } else {
+          size += 3;
+        }
       }
       return size;
     }
@@ -3754,21 +3805,41 @@ const snifferPreloadScript = `(function () {
       try { sendToTop({ __proto__: null, __kankanSniff: item, nonce: nonce }, "*"); } catch (e) {}
     }
 
-    // controlFree removes the C0/C1 control bytes (and DEL) a frame message may carry, matching
-    // Go's sanitizeFrameOrigins. Frame IDs and hrefs from a cross-origin iframe are page text: they
-    // must never carry a line break into a log, a header, or a JSON key Go rejects.
+    // controlFree mirrors Go's strings.TrimSpace(stripControlBytes(value)) for the frame IDs
+    // and hrefs a frame message carries. A frame ID becomes a JSON object key on both sides,
+    // so Go's sanitizeFrameOrigins must accept exactly what this produces: strip the C0/C1
+    // control bytes, DEL and the Unicode bidi controls Go strips, then trim exactly the
+    // whitespace Go's TrimSpace trims. JavaScript's trim() also removes U+FEFF and keeps
+    // U+0085, while Go does the reverse, so it cannot be used here: a leading U+FEFF would be
+    // trimmed on one side only and the two sides would key the frame differently.
+    function goSpace(code) {
+      return code === 0x20 || (code >= 0x09 && code <= 0x0d) || code === 0xa0 ||
+        code === 0x1680 || (code >= 0x2000 && code <= 0x200a) ||
+        code === 0x2028 || code === 0x2029 || code === 0x202f ||
+        code === 0x205f || code === 0x3000;
+    }
+
+    function goTrim(value) {
+      var start = 0, end = value.length;
+      while (start < end && goSpace(charCodeAt(value, start))) { start++; }
+      while (end > start && goSpace(charCodeAt(value, end - 1))) { end--; }
+      return start === 0 && end === value.length ? value : stringSlice(value, start, end);
+    }
+
     function controlFree(value) {
       if (typeof value !== "string") { return ""; }
       var start = 0;
       var out = "";
       for (var i = 0; i < value.length; i++) {
         var code = charCodeAt(value, i);
-        if (code < 0x20 || (code >= 0x7f && code <= 0x9f)) {
+        if (code < 0x20 || (code >= 0x7f && code <= 0x9f) || code === 0x061c ||
+            code === 0x200e || code === 0x200f || (code >= 0x202a && code <= 0x202e) ||
+            (code >= 0x2066 && code <= 0x206f)) {
           out += stringSlice(value, start, i);
           start = i + 1;
         }
       }
-      return start ? out + stringSlice(value, start) : value;
+      return goTrim(start ? out + stringSlice(value, start) : value);
     }
 
     var rules = {{SITE_RULES}};
@@ -3839,10 +3910,12 @@ const snifferPreloadScript = `(function () {
               !isSafeInteger(item.epoch) || item.epoch < 0) { return; }
           var origin = verifiedFrameOrigin(event);
           // A frame ID becomes a JSON object key in Go and the page's own script chooses it, so
-          // strip the header/log control bytes Go's sanitizeFrameOrigins strips: both sides must
-          // agree on the key, and neither may carry a line break into a log or a header.
+          // strip the header/log control bytes Go's sanitizeFrameOrigins strips and reject lone
+          // UTF-16 surrogates (which JSON collapses to U+FFFD in Go): both sides must agree on
+          // the key, and neither may carry a line break into a log or a header.
+          if (hasInvalidFrameRune(item.frame)) { return; }
           var frameID = controlFree(item.frame);
-          if (!frameID) { return; }
+          if (!frameID || hasInvalidFrameRune(frameID) || utf8Size(frameID) > 96) { return; }
           var href = hasOwn(item, "href") && typeof item.href === "string" && item.href.length <= MAX_URL_LEN ?
             controlFree(item.href) : "";
           if (origin && webOriginOf(href) !== origin) { href = origin + "/"; }

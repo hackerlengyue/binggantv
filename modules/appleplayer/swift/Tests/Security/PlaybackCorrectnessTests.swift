@@ -1,4 +1,6 @@
+import AppKit
 import AVFoundation
+import AVKit
 import Libavformat
 import Metal
 import Network
@@ -245,14 +247,19 @@ private final class PlaybackHTTPFixture {
         let status: Int
         var type = "text/plain"
         var body = Data()
+        var headers: [String: String] = [:]
     }
 
     private let queue = DispatchQueue(label: "PlaybackHTTPFixture")
     private let listener: NWListener
-    private let respond: (String) -> Response
+    private let respond: (String, [String: String]) -> Response
 
-    init(respond: @escaping (String) -> Response) throws {
-        self.respond = respond
+    convenience init(respond: @escaping (String) -> Response) throws {
+        try self.init(handleRequest: { path, _ in respond(path) })
+    }
+
+    init(handleRequest: @escaping (String, [String: String]) -> Response) throws {
+        self.respond = handleRequest
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         listener = try NWListener(using: parameters)
@@ -279,8 +286,8 @@ private final class PlaybackHTTPFixture {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, done, error in
             guard let self, let data, error == nil else { connection.cancel(); return }
             let request = buffered + data
-            let headers = String(decoding: request, as: UTF8.self)
-            guard headers.contains("\r\n\r\n") else {
+            let rawHead = String(decoding: request, as: UTF8.self)
+            guard rawHead.contains("\r\n\r\n") else {
                 if done || request.count > 16384 {
                     connection.cancel()
                 } else {
@@ -288,10 +295,24 @@ private final class PlaybackHTTPFixture {
                 }
                 return
             }
-            let startLine = headers.components(separatedBy: "\r\n")[0].split(separator: " ")
+            let lines = rawHead.components(separatedBy: "\r\n")
+            let startLine = lines[0].split(separator: " ")
             guard startLine.count >= 2 else { connection.cancel(); return }
-            let response = self.respond(String(startLine[1]))
-            let head = "HTTP/1.1 \(response.status) Fixture\r\nContent-Type: \(response.type)\r\nContent-Length: \(response.body.count)\r\nConnection: close\r\n\r\n"
+            var requestHeaders = [String: String]()
+            for line in lines.dropFirst() {
+                if line.isEmpty { break }
+                if let colon = line.firstIndex(of: ":") {
+                    let name = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                    let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                    requestHeaders[name] = value
+                }
+            }
+            let response = self.respond(String(startLine[1]), requestHeaders)
+            var extraHeaders = ""
+            for (name, value) in response.headers {
+                extraHeaders.append("\(name): \(value)\r\n")
+            }
+            let head = "HTTP/1.1 \(response.status) Fixture\r\nContent-Type: \(response.type)\r\n\(extraHeaders)Content-Length: \(response.body.count)\r\nConnection: close\r\n\r\n"
             let body = startLine[0] == "HEAD" ? Data() : response.body
             connection.send(content: Data(head.utf8) + body, completion: .contentProcessed { _ in connection.cancel() })
         }
@@ -1964,6 +1985,91 @@ struct PlaybackCorrectnessTests {
         #expect(!result)
         #expect(item.currentPlaybackTime == before)
     }
+
+    @Test func clockReanchorStartsANewExtrapolationWindowWithoutMovingMediaTime() {
+        var clock = KSClock()
+        let media = CMTime(seconds: 42, preferredTimescale: 600)
+        clock.time = media
+        // Model a resume notification that arrives after the pause: the clock
+        // must extrapolate from the resume instant instead of adding the whole
+        // pause to the last reported media time.
+        clock.reanchor(at: clock.lastMediaTime - 5)
+        let resumed = clock.getTime()
+        #expect(abs(resumed - 47) < 0.5)
+        #expect(clock.time == media)
+        #expect(clock.position == 0)
+
+        // A reanchor without a pause keeps the current media position.
+        clock.reanchor()
+        #expect(clock.getTime() >= 42)
+        #expect(clock.getTime() < 43)
+    }
+
+    @Test func avPlayerReportedDurationAndSizeStayFiniteForLiveStreams() {
+        #expect(KSAVPlayer.finiteDuration(.nan) == 0)
+        #expect(KSAVPlayer.finiteDuration(.infinity) == 0)
+        #expect(KSAVPlayer.finiteDuration(-1) == 0)
+        #expect(KSAVPlayer.finiteDuration(0) == 0)
+        #expect(KSAVPlayer.finiteDuration(12.5) == 12.5)
+        #expect(KSAVPlayer.estimatedFileSize(bitRate: .nan, duration: 10) == 0)
+        #expect(KSAVPlayer.estimatedFileSize(bitRate: 0, duration: 10) == 0)
+        #expect(KSAVPlayer.estimatedFileSize(bitRate: 800_000, duration: .infinity) == 0)
+        #expect(KSAVPlayer.estimatedFileSize(bitRate: -1, duration: 10) == 0)
+        #expect(KSAVPlayer.estimatedFileSize(bitRate: 800_000, duration: 10) == 1_000_000)
+    }
+
+    @Test func avPlayerRejectsNonFiniteSeeksWithoutPerformingThem() throws {
+        let engine = KSAVPlayer(url: fixture("silent.mp4"), options: KSOptions())
+        defer { engine.shutdown() }
+        var performed = 0
+        for invalid: TimeInterval in [.nan, .infinity, -.infinity] {
+            var result: Bool?
+            engine.seek(time: invalid, performSeek: { _, _ in performed += 1 }, completion: { result = $0 })
+            // The caller owns the completion and must not hang when AVPlayer
+            // would otherwise be handed an invalid CMTime.
+            #expect(result == false)
+        }
+        #expect(performed == 0)
+    }
+
+    @Test func audioRendererIgnoresInvalidPlaybackRates() {
+        let renderer = AudioRendererPlayer()
+        #expect(renderer.playbackRate == 1)
+        for invalid: Float in [.nan, .infinity, -.infinity, 0, -2] {
+            renderer.playbackRate = invalid
+            #expect(renderer.playbackRate == 1)
+        }
+        renderer.playbackRate = 1.5
+        #expect(renderer.playbackRate == 1.5)
+    }
+
+    @Test func mePlayerIgnoresInvalidPlaybackRates() throws {
+        let player = KSMEPlayer(url: fixture("silent.mp4"), options: KSOptions())
+        defer { player.shutdown() }
+        player.playbackRate = 2
+        for invalid: Float in [.nan, .infinity, -.infinity, 0, -1] {
+            player.playbackRate = invalid
+            #expect(player.playbackRate == 2)
+        }
+    }
+
+    @Test func metalPlayViewContentModeMirrorsDisplayLayerGravity() {
+        let output = MetalPlayView(options: PreviewOutputOptions())
+        defer { output.invalidate() }
+        output.contentMode = .scaleAspectFit
+        #expect(output.contentMode == .scaleAspectFit)
+        #expect(output.displayLayer.videoGravity == .resizeAspect)
+        let expectations: [(UIViewContentMode, AVLayerVideoGravity)] = [
+            (.scaleToFill, .resize),
+            (.scaleAspectFit, .resizeAspect),
+            (.scaleAspectFill, .resizeAspectFill),
+        ]
+        for (mode, gravity) in expectations {
+            output.contentMode = mode
+            #expect(output.contentMode == mode)
+            #expect(output.displayLayer.videoGravity == gravity)
+        }
+    }
 }
 
 private final class LiveSelectionOptions: KSOptions {
@@ -2263,4 +2369,654 @@ struct Wave7PlaybackRegressionTests {
         #expect(resumedTime?.seconds == 9)
         #expect(renderer.renderer.status == .rendering)
     }
+
+    @Test func avPlayerSeekSettlesImmediatelyOnSupersessionInvalidationAndDeinit() async throws {
+        var heldCallbacks = [@Sendable (Bool) -> Void]()
+        var player: KSAVPlayer? = KSAVPlayer(url: fixture("silent.mp4"), options: KSOptions())
+        var results1 = [Bool]()
+        var results2 = [Bool]()
+
+        player?.seek(time: 1.0, performSeek: { _, cb in heldCallbacks.append(cb) }) {
+            results1.append($0)
+        }
+        #expect(results1.isEmpty)
+        #expect(player?.playbackState == .seeking)
+
+        // Superseding seek must settle the previous completion immediately without
+        // waiting for the held backend callback.
+        player?.seek(time: 2.0, performSeek: { _, cb in heldCallbacks.append(cb) }) {
+            results2.append($0)
+        }
+        #expect(results1 == [false])
+        #expect(results2.isEmpty)
+        #expect(heldCallbacks.count == 2)
+
+        // Late backend callback for the superseded seek must be ignored.
+        heldCallbacks[0](true)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(results1 == [false])
+        #expect(results2.isEmpty)
+        #expect(player?.playbackState == .seeking)
+
+        // Releasing the player while seek 2 is still held must settle it immediately.
+        player = nil
+        #expect(results2 == [false])
+        heldCallbacks[1](true)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(results2 == [false])
+
+        // Invalidation via shutdown() must also settle an in-flight seek immediately.
+        let secondPlayer = KSAVPlayer(url: fixture("silent.mp4"), options: KSOptions())
+        var heldShutdownCallback: (@Sendable (Bool) -> Void)?
+        var results3 = [Bool]()
+        secondPlayer.seek(time: 1.0, performSeek: { _, cb in heldShutdownCallback = cb }) {
+            results3.append($0)
+        }
+        #expect(results3.isEmpty)
+        secondPlayer.shutdown()
+        #expect(results3 == [false])
+        heldShutdownCallback?(true)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(results3 == [false])
+    }
+
+    @Test func mePlayerWithAudioUnitNormalizesPlaybackRateToAtempoBounds() {
+        let options = KSOptions()
+        options.videoDisable = true
+        let audioUnit = AudioUnitPlayer(findOutputComponent: { _ in nil })
+        let player = KSMEPlayer(url: fixture("silent.mp4"), options: options, audioOutput: audioUnit)
+        defer { player.shutdown() }
+
+        player.playbackRate = 0.25
+        #expect(player.playbackRate == 0.5)
+        #expect(audioUnit.playbackRate == 0.5)
+        #expect(options.audioFilters == ["atempo=0.5"])
+
+        player.playbackRate = 120
+        #expect(player.playbackRate == 100)
+        #expect(audioUnit.playbackRate == 100)
+        #expect(options.audioFilters == ["atempo=100.0"])
+
+        player.playbackRate = 1.0
+        #expect(player.playbackRate == 1.0)
+        #expect(audioUnit.playbackRate == 1.0)
+        #expect(options.audioFilters.isEmpty)
+    }
+
+    @Test func audioInterruptionEndedNeverAutoplaysReplacementItem() async throws {
+        let options = KSOptions()
+        options.registerRemoteControll = false
+        options.firstPlayerTypeOverride = KSAVPlayer.self
+        options.disableFallbackPlayer = true
+        let urlA = fixture("silent.mp4")
+        let urlB = fixture("variants.mp4")
+        let layer = KSPlayerLayer(url: urlA, isAutoPlay: false, options: options)
+        defer { layer.stop() }
+
+        // Start item A, pause it via audio interruption, then replace with item B.
+        layer.play()
+        try await eventually("item A playing") { layer.player.isReadyToPlay && layer.state.isPlaying }
+        layer.handleAudioInterruptionBegan()
+        #expect(layer.state == .paused)
+
+        layer.set(url: urlB, options: options)
+        #expect(layer.url == urlB)
+
+        // Interruption ending for item A must never start replacement item B.
+        layer.handleAudioInterruptionEnded(shouldResume: true)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!layer.state.isPlaying)
+        #expect(layer.url == urlB)
+
+        // Same-item interruption still resumes when nothing intervened.
+        layer.play()
+        try await eventually("item B playing") { layer.player.isReadyToPlay && layer.state.isPlaying }
+        layer.handleAudioInterruptionBegan()
+        #expect(layer.state == .paused)
+        layer.handleAudioInterruptionEnded(shouldResume: true)
+        try await eventually("item B resumed after interruption") { layer.state.isPlaying }
+
+        // An explicit user pause during the interruption suppresses auto-resume.
+        layer.handleAudioInterruptionBegan()
+        #expect(layer.state == .paused)
+        layer.pause()
+        layer.handleAudioInterruptionEnded(shouldResume: true)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(layer.state == .paused)
+        #expect(!layer.state.isPlaying)
+    }
+
+    @Test func failedPiPStartDoesNotDismissUIOrResumePlayback() async throws {
+        let options = KSOptions()
+        options.registerRemoteControll = false
+        options.disableFallbackPlayer = true
+        let layer = KSPlayerLayer(url: fixture("silent.mp4"), isAutoPlay: false, options: options)
+        defer { layer.stop() }
+        let engine = MockPiPAVPlayer(url: layer.url, options: options)
+        let window = NSWindow(contentRect: .zero, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentView = engine.view
+        defer { window.close() }
+        layer.player = engine
+        layer.pause()
+        engine.isMuted = true
+
+        let controller = engine.mockController
+        controller.popsViewControllerForTesting = true
+        var dismissCount = 0
+        var restoreCount = 0
+        controller.onDismissUserInterfaceForTesting = { dismissCount += 1 }
+        controller.onRestoreUserInterfaceForTesting = { restoreCount += 1 }
+
+        // Request PiP; UI dismissal must wait until AVKit confirms active start.
+        layer.isPipActive = true
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(dismissCount == 0)
+        #expect(!controller.didDismissUserInterface)
+
+        // When PiP fails to start, the UI was never dismissed and playback stays paused/muted.
+        layer.pictureInPictureController(
+            controller,
+            failedToStartPictureInPictureWithError: NSError(domain: "PiPTest", code: 1)
+        )
+        #expect(!layer.isPipActive)
+        #expect(dismissCount == 0)
+        #expect(restoreCount == 0)
+        #expect(layer.state == .paused)
+        #expect(engine.isMuted)
+
+        // Once AVKit confirms active start, dismissal runs and restore brings UI & playback back.
+        layer.isPipActive = true
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        controller.mockActive = true
+        layer.pictureInPictureControllerDidStartPictureInPicture(controller)
+        #expect(dismissCount == 1)
+        #expect(controller.didDismissUserInterface)
+
+        var restored = false
+        layer.pictureInPictureController(controller, restoreUserInterfaceForPictureInPictureStopWithCompletionHandler: { restored = $0 })
+        #expect(restored)
+        #expect(restoreCount == 1)
+        #expect(!layer.isPipActive)
+        #expect(!engine.isMuted)
+        #expect(layer.state != .paused)
+    }
+
+    @Test func stoppingOrReplacingDuringActivePiPDoesNotRestoreUIOrResumePlayback() async throws {
+        // Case A: stop() during active PiP with isPipPopViewController enabled.
+        let options = KSOptions()
+        options.registerRemoteControll = false
+        options.disableFallbackPlayer = true
+        let layer = KSPlayerLayer(url: fixture("silent.mp4"), isAutoPlay: false, options: options)
+        defer { layer.stop() }
+        let engine = MockPiPAVPlayer(url: layer.url, options: options)
+        layer.player = engine
+        layer.pause()
+        engine.isMuted = true
+
+        let controller = engine.mockController
+        controller.popsViewControllerForTesting = true
+        var restoreCount = 0
+        controller.onRestoreUserInterfaceForTesting = { restoreCount += 1 }
+
+        layer.isPipActive = true
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        controller.mockActive = true
+        layer.pictureInPictureControllerDidStartPictureInPicture(controller)
+        #expect(controller.didDismissUserInterface)
+        #expect(layer.isPipActive)
+
+        layer.stop()
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!layer.isPipActive)
+        #expect(!controller.isPictureInPictureActive)
+        #expect(!controller.didDismissUserInterface)
+        #expect(restoreCount == 0)
+        #expect(layer.state == .initialized)
+        #expect(engine.isMuted)
+
+        // Case B: replacing URL during active PiP with isAutoPlay == false.
+        let replaceOptions = KSOptions()
+        replaceOptions.registerRemoteControll = false
+        replaceOptions.firstPlayerTypeOverride = KSAVPlayer.self
+        replaceOptions.disableFallbackPlayer = true
+        let replaceLayer = KSPlayerLayer(url: fixture("silent.mp4"), isAutoPlay: false, options: replaceOptions)
+        defer { replaceLayer.stop() }
+        let replaceEngine = MockPiPAVPlayer(url: replaceLayer.url, options: replaceOptions)
+        replaceLayer.player = replaceEngine
+        replaceLayer.pause()
+        replaceEngine.isMuted = true
+
+        let replaceController = replaceEngine.mockController
+        replaceController.popsViewControllerForTesting = true
+        var replaceRestoreCount = 0
+        replaceController.onRestoreUserInterfaceForTesting = { replaceRestoreCount += 1 }
+
+        replaceLayer.isPipActive = true
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        replaceController.mockActive = true
+        replaceLayer.pictureInPictureControllerDidStartPictureInPicture(replaceController)
+        #expect(replaceLayer.isPipActive)
+
+        replaceLayer.set(url: fixture("variants.mp4"), options: replaceOptions)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        #expect(!replaceLayer.isPipActive)
+        #expect(!replaceController.isPictureInPictureActive)
+        #expect(replaceRestoreCount == 0)
+        #expect(!replaceLayer.state.isPlaying)
+        #expect(replaceEngine.isMuted)
+
+        // Case C: swapping layer.player directly stops old controller without restoring or touching new controller.
+        let swapEngine1 = MockPiPAVPlayer(url: fixture("silent.mp4"), options: replaceOptions)
+        let swapEngine2 = MockPiPAVPlayer(url: fixture("variants.mp4"), options: replaceOptions)
+        let swapLayer = KSPlayerLayer(url: fixture("silent.mp4"), isAutoPlay: false, options: replaceOptions)
+        defer { swapLayer.stop() }
+        swapLayer.player = swapEngine1
+        swapEngine1.isMuted = true
+        swapEngine1.mockController.popsViewControllerForTesting = true
+        var swapRestoreCount = 0
+        swapEngine1.mockController.onRestoreUserInterfaceForTesting = { swapRestoreCount += 1 }
+
+        swapLayer.isPipActive = true
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        swapEngine1.mockController.mockActive = true
+        swapLayer.pictureInPictureControllerDidStartPictureInPicture(swapEngine1.mockController)
+        #expect(swapLayer.isPipActive)
+
+        swapLayer.player = swapEngine2
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(!swapLayer.isPipActive)
+        #expect(!swapEngine1.mockController.isPictureInPictureActive)
+        #expect(swapRestoreCount == 0)
+        #expect(swapEngine2.mockController.stopPictureInPictureCallCount == 0)
+        #expect(!swapLayer.state.isPlaying)
+    }
+
+    @Test func avPlayerReentrantSeekInCancelledCallbackNeverSavesSeekingOrSurvivesTeardown() async throws {
+        // 1. Shutdown: reentrant seek in cancelled callback is rejected and state stays .stopped.
+        let shutdownPlayer = KSAVPlayer(url: fixture("silent.mp4"), options: KSOptions())
+        var heldShutdown1: (@Sendable (Bool) -> Void)?
+        var reentrantPerformedOnShutdown = 0
+        var reentrantResultOnShutdown: Bool?
+        var observedStateInShutdownCallback: MediaPlaybackState?
+        var seek1ShutdownResult: Bool?
+        shutdownPlayer.seek(time: 1.0, performSeek: { _, cb in heldShutdown1 = cb }) { finished in
+            seek1ShutdownResult = finished
+            observedStateInShutdownCallback = shutdownPlayer.playbackState
+            shutdownPlayer.seek(time: 2.0, performSeek: { _, _ in
+                reentrantPerformedOnShutdown += 1
+            }) { reentrantResultOnShutdown = $0 }
+        }
+        #expect(shutdownPlayer.playbackState == .seeking)
+        shutdownPlayer.shutdown()
+        #expect(seek1ShutdownResult == false)
+        #expect(observedStateInShutdownCallback == .stopped)
+        #expect(reentrantResultOnShutdown == false)
+        #expect(reentrantPerformedOnShutdown == 0)
+        #expect(shutdownPlayer.playbackState == .stopped)
+        heldShutdown1?(true)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(shutdownPlayer.playbackState == .stopped)
+
+        // 2. Replace: reentrant seek in cancelled callback cannot survive replacement or restore .seeking.
+        let replacePlayer = KSAVPlayer(url: fixture("silent.mp4"), options: KSOptions())
+        defer { replacePlayer.shutdown() }
+        var reentrantPerformedOnReplace = 0
+        var reentrantResultOnReplace: Bool?
+        var observedStateInReplaceCallback: MediaPlaybackState?
+        replacePlayer.seek(time: 1.0, performSeek: { _, _ in }) { _ in
+            observedStateInReplaceCallback = replacePlayer.playbackState
+            replacePlayer.seek(time: 3.0, performSeek: { _, _ in
+                reentrantPerformedOnReplace += 1
+            }) { reentrantResultOnReplace = $0 }
+        }
+        #expect(replacePlayer.playbackState == .seeking)
+        replacePlayer.replace(url: fixture("variants.mp4"), options: KSOptions())
+        #expect(observedStateInReplaceCallback == .stopped)
+        #expect(reentrantResultOnReplace == false)
+        #expect(reentrantPerformedOnReplace == 0)
+        #expect(replacePlayer.playbackState == .stopped)
+
+        // 3. prepareToPlay: cancelled callback runs AFTER playbackState becomes .idle, so a reentrant
+        //    seek never captures .seeking as its saved resume state.
+        let preparePlayer = KSAVPlayer(url: fixture("silent.mp4"), options: KSOptions())
+        defer { preparePlayer.shutdown() }
+        var heldPrepareReentrant: (@Sendable (Bool) -> Void)?
+        var observedStateInPrepareCallback: MediaPlaybackState?
+        var prepareReentrantResult: Bool?
+        preparePlayer.seek(time: 1.0, performSeek: { _, _ in }) { _ in
+            observedStateInPrepareCallback = preparePlayer.playbackState
+            preparePlayer.seek(time: 2.0, performSeek: { _, cb in heldPrepareReentrant = cb }) {
+                prepareReentrantResult = $0
+            }
+        }
+        #expect(preparePlayer.playbackState == .seeking)
+        preparePlayer.prepareToPlay()
+        #expect(observedStateInPrepareCallback == .idle)
+        #expect(heldPrepareReentrant != nil)
+        heldPrepareReentrant?(true)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(prepareReentrantResult == true)
+        #expect(preparePlayer.playbackState == .idle)
+    }
+
+    @Test func replacementPreparedBeforeOldSeekCancellationRejectsReentrantSeek() async throws {
+        let player = KSAVPlayer(url: fixture("silent.mp4"), options: KSOptions())
+        defer { player.shutdown() }
+        let replacement = fixture("variants.mp4")
+        let replacementOptions = KSOptions()
+        var cancellationResults = [Bool]()
+        var stateInCancellation: MediaPlaybackState?
+        var reentrantResult: Bool?
+        var reentrantSeekStarted = false
+        player.seek(time: 1, performSeek: { _, _ in }) { result in
+            cancellationResults.append(result)
+            stateInCancellation = player.playbackState
+            player.seek(time: 2, performSeek: { _, _ in reentrantSeekStarted = true }) {
+                reentrantResult = $0
+            }
+        }
+        // Submit replace on a worker while main is occupied, then submit
+        // prepare on main before the queued replacement can be applied.
+        let engine: any MediaPlayerProtocol = player
+        let submitted = DispatchSemaphore(value: 0)
+        Thread.detachNewThread {
+            engine.replace(url: replacement, options: replacementOptions)
+            submitted.signal()
+        }
+        let waitForSubmission = { submitted.wait(timeout: .now() + 5) == .success }
+        try #require(waitForSubmission())
+        player.prepareToPlay()
+        #expect(player.player.currentItem == nil)
+        try await eventually("old seek cancellation") { !cancellationResults.isEmpty }
+        #expect(cancellationResults == [false])
+        #expect(stateInCancellation == .idle)
+        #expect((player.player.currentItem?.asset as? AVURLAsset)?.url == replacement)
+        #expect(reentrantResult == false)
+        #expect(!reentrantSeekStarted)
+
+        var newResult: Bool?
+        player.seek(time: 1, performSeek: { _, finish in finish(true) }) { newResult = $0 }
+        #expect(newResult == true)
+    }
+
+    @Test func hlsCustomTransportFollowsSameOriginRedirectWithScopedHeaders() async throws {
+        let body = Data("#EXTM3U\n#EXT-X-ENDLIST\n".utf8)
+        let outsideRequests = OSAllocatedUnfairLock(initialState: [[String: String]]())
+        let outside = try PlaybackHTTPFixture { _, headers in
+            outsideRequests.withLock { $0.append(headers) }
+            return .init(status: 200, type: "application/vnd.apple.mpegurl", body: body)
+        }
+        defer { outside.stop() }
+        let outsideURL = try await outside.url("/outside.m3u8")
+        let finalRequests = OSAllocatedUnfairLock(initialState: [[String: String]]())
+        let server = try PlaybackHTTPFixture { path, headers in
+            switch path {
+            case "/start.m3u8":
+                guard headers["authorization"] == "Bearer fixture" else {
+                    return .init(status: 401, type: "text/plain", body: Data())
+                }
+                return .init(status: 302, type: "text/plain", body: Data(), headers: ["Location": "/final.m3u8"])
+            case "/outside.m3u8":
+                return .init(status: 302, type: "text/plain", body: Data(), headers: ["Location": outsideURL.absoluteString])
+            default:
+                finalRequests.withLock { $0.append(headers) }
+                return .init(status: 200, type: "application/vnd.apple.mpegurl", body: body)
+            }
+        }
+        defer { server.stop() }
+        let start = try await server.url("/start.m3u8")
+        let final = try await server.url("/final.m3u8")
+        let outsideRedirect = try await server.url("/outside.m3u8")
+        let options = KSOptions()
+        options.formatContextOptions["tls_verify"] = 0 // Exercise redirect policy for a custom transport.
+        options.appendHeader(["Authorization": "Bearer fixture", "X-Playlist-Key": "fixture"])
+        let item = MEPlayerItem(url: start, options: options)
+        let result = try #require(item.fetchHLSPlaylist(start, options: options, deadline: CACurrentMediaTime() + 5))
+        #expect(result.resolved == final)
+        #expect(result.text == String(decoding: body, as: UTF8.self))
+        #expect(finalRequests.withLock { $0.last?["authorization"] } == "Bearer fixture")
+        #expect(finalRequests.withLock { $0.last?["x-playlist-key"] } == "fixture")
+
+        #expect(item.fetchHLSPlaylist(outsideRedirect, options: options, deadline: CACurrentMediaTime() + 5) == nil)
+        let crossOriginRequests = outsideRequests.withLock { $0 }
+        #expect(crossOriginRequests.isEmpty)
+
+        options.formatContextOptions["max_redirects"] = 0
+        #expect(item.fetchHLSPlaylist(start, options: options, deadline: CACurrentMediaTime() + 5) == nil)
+    }
+
+    @Test func hlsURLSessionCookieHeaderUsesSetCookieScopeForEachHop() throws {
+        let options = KSOptions()
+        options.formatContextOptions["cookies"] = """
+        matching=one; Domain=.example.test; Path=/media
+        hostOnly=two; Path=/
+        secure=three; Domain=sub.example.test; Path=/media; Secure
+        unrelated=four; Domain=notexample.test; Path=/
+        wrongPath=five; Domain=example.test; Path=/media-private
+        expired=six; Path=/; Expires=Sat, 01 Jan 2000 00:00:00 GMT
+        deleted=seven; Path=/; Max-Age=0
+        """
+        let root = try #require(URL(string: "https://sub.example.test/master.m3u8"))
+        let variant = try #require(URL(string: "https://sub.example.test/media/variant.m3u8"))
+        #expect(options.httpPlaylistHeaders(for: variant, rootURL: root)["Cookie"] == "matching=one; hostOnly=two; secure=three")
+
+        let siblingPath = try #require(URL(string: "https://sub.example.test/mediastore/variant.m3u8"))
+        #expect(options.httpPlaylistHeaders(for: siblingPath, rootURL: root)["Cookie"] == "hostOnly=two")
+
+        let httpRoot = try #require(URL(string: "http://sub.example.test/master.m3u8"))
+        let httpVariant = try #require(URL(string: "http://sub.example.test/media/variant.m3u8"))
+        #expect(options.httpPlaylistHeaders(for: httpVariant, rootURL: httpRoot)["Cookie"] == "matching=one; hostOnly=two")
+
+        let anotherOrigin = try #require(URL(string: "https://sub.example.test:8443/media/variant.m3u8"))
+        #expect(options.httpPlaylistHeaders(for: anotherOrigin, rootURL: root)["Cookie"] == nil)
+    }
+
+    @Test func hlsDiscontinuityFetchEnforcesRootPolicyAndScopesHeadersByOrigin() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        let mediaPlaylistText = "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:1.0,\nseg0.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:1.0,\nseg1.ts\n#EXT-X-ENDLIST\n"
+        let localSecretURL = directory.appendingPathComponent("secret.m3u8")
+        try Data(mediaPlaylistText.utf8).write(to: localSecretURL)
+        let localMasterURL = directory.appendingPathComponent("master.m3u8")
+        try Data("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=100000\nsecret.m3u8\n".utf8).write(to: localMasterURL)
+
+        let originRequests = OSAllocatedUnfairLock(initialState: [(path: String, headers: [String: String])]())
+        let crossOriginRequests = OSAllocatedUnfairLock(initialState: [(path: String, headers: [String: String])]())
+
+        let crossOriginServer = try PlaybackHTTPFixture { path, headers in
+            crossOriginRequests.withLock { $0.append((path, headers)) }
+            return .init(status: 200, type: "application/vnd.apple.mpegurl", body: Data(mediaPlaylistText.utf8))
+        }
+        defer { crossOriginServer.stop() }
+        let crossVariantURL = try await crossOriginServer.url("/cross.m3u8")
+        let crossRedirectTargetURL = try await crossOriginServer.url("/redirect-target.m3u8")
+
+        let originServer = try PlaybackHTTPFixture { path, headers in
+            originRequests.withLock { $0.append((path, headers)) }
+            if path == "/redirect-to-cross.m3u8" {
+                return .init(status: 302, type: "text/plain", body: Data(),
+                             headers: ["Location": crossRedirectTargetURL.absoluteString])
+            }
+            if path == "/redirect-to-file.m3u8" {
+                return .init(status: 302, type: "text/plain", body: Data(),
+                             headers: ["Location": localSecretURL.absoluteString])
+            }
+            return .init(status: 200, type: "application/vnd.apple.mpegurl", body: Data(mediaPlaylistText.utf8))
+        }
+        defer { originServer.stop() }
+        let originMasterURL = try await originServer.url("/master.m3u8")
+        let originVariantURL = try await originServer.url("/variant.m3u8")
+        let originRedirectURL = try await originServer.url("/redirect-to-cross.m3u8")
+        let originFileRedirectURL = try await originServer.url("/redirect-to-file.m3u8")
+
+        // 1. Canonical origin normalization (scheme, host case, default port).
+        #expect(KSHTTPHeaderSanitizer.isSameOrigin(
+            try #require(URL(string: "http://Example.COM:80/a.m3u8")),
+            try #require(URL(string: "http://example.com/b.m3u8"))
+        ))
+        #expect(KSHTTPHeaderSanitizer.isSameOrigin(
+            try #require(URL(string: "https://Example.COM:443/a.m3u8")),
+            try #require(URL(string: "https://example.com/b.m3u8"))
+        ))
+        #expect(!KSHTTPHeaderSanitizer.isSameOrigin(originMasterURL, crossVariantURL))
+        #expect(!KSHTTPHeaderSanitizer.isSameOrigin(
+            try #require(URL(string: "http://example.com/a.m3u8")),
+            try #require(URL(string: "https://example.com/a.m3u8"))
+        ))
+
+        // 2. Policy & master variant filtering block http->file and file->http pivots.
+        #expect(!hlsAllowsPlaylistURL(localSecretURL, forRootURL: originMasterURL))
+        #expect(hlsAllowsPlaylistURL(originVariantURL, forRootURL: originMasterURL))
+        #expect(!hlsAllowsPlaylistURL(originVariantURL, forRootURL: localMasterURL))
+        #expect(hlsAllowsPlaylistURL(localSecretURL, forRootURL: localMasterURL))
+
+        let hostileRemoteMaster = """
+        #EXTM3U
+        #EXT-X-STREAM-INF:BANDWIDTH=100000
+        \(localSecretURL.absoluteString)
+        #EXT-X-STREAM-INF:BANDWIDTH=200000
+        variant.m3u8
+        """
+        #expect(hlsMediaPlaylistURLs(inMaster: hostileRemoteMaster, relativeTo: originMasterURL, rootURL: originMasterURL) == [originVariantURL])
+
+        let hostileLocalMaster = """
+        #EXTM3U
+        #EXT-X-STREAM-INF:BANDWIDTH=100000
+        \(originVariantURL.absoluteString)
+        #EXT-X-STREAM-INF:BANDWIDTH=200000
+        secret.m3u8
+        """
+        #expect(hlsMediaPlaylistURLs(inMaster: hostileLocalMaster, relativeTo: localMasterURL, rootURL: localMasterURL) == [localSecretURL])
+
+        // 3. Configure origin-scoped credentials/Referer/custom API key.
+        let options = KSOptions()
+        options.userAgent = "KankanTestUA"
+        options.referer = "https://origin.referer.test/"
+        options.appendHeader([
+            "Authorization": "Bearer top-secret",
+            "Cookie": "sid=secret-cookie",
+            "Referer": "https://origin.referer.test/",
+            "X-API-Key": "api-secret-key",
+            "User-Agent": "KankanTestUA",
+        ])
+
+        // Verify inputFormatOptions pins protocol_whitelist to rootURL and scopes headers.
+        let pinnedRemoteForFile = options.inputFormatOptions(for: localSecretURL, rootURL: originMasterURL)
+        #expect(pinnedRemoteForFile["protocol_whitelist"] as? String == KSHTTPHeaderSanitizer.remoteProtocols)
+        #expect(pinnedRemoteForFile["referer"] == nil)
+
+        let pinnedLocalForHTTP = options.inputFormatOptions(for: originVariantURL, rootURL: localMasterURL)
+        #expect(pinnedLocalForHTTP["protocol_whitelist"] as? String == KSHTTPHeaderSanitizer.localProtocols)
+        #expect(pinnedLocalForHTTP["referer"] == nil)
+
+        let sameOriginOpts = options.inputFormatOptions(for: originVariantURL, rootURL: originMasterURL)
+        #expect(sameOriginOpts["max_redirects"] == nil)
+        #expect((sameOriginOpts["headers"] as? String)?.contains("Authorization: Bearer top-secret") == true)
+
+        let crossOriginOpts = options.inputFormatOptions(for: crossVariantURL, rootURL: originMasterURL)
+        #expect(crossOriginOpts["referer"] == nil)
+        let crossHeaderText = crossOriginOpts["headers"] as? String ?? ""
+        #expect(!crossHeaderText.contains("Authorization"))
+        #expect(!crossHeaderText.contains("Cookie"))
+        #expect(!crossHeaderText.contains("Referer"))
+        #expect(!crossHeaderText.contains("X-API-Key"))
+
+        let remoteItem = MEPlayerItem(url: originMasterURL, options: options)
+        let localItem = MEPlayerItem(url: localMasterURL, options: options)
+        let deadline = CACurrentMediaTime() + 5
+
+        // 4. Remote-to-local policy blocks the file.
+        #expect(remoteItem.fetchHLSPlaylist(localSecretURL, options: options, deadline: deadline) == nil)
+
+        // 5. Local-to-remote policy blocks the HTTP request.
+        #expect(localItem.fetchHLSPlaylist(originVariantURL, options: options, deadline: deadline) == nil)
+        #expect(originRequests.withLock { $0.isEmpty })
+
+        // 6. Same-origin variant retains headers on the wire.
+        let sameOriginFetch = try #require(remoteItem.fetchHLSPlaylist(originVariantURL, options: options, deadline: deadline))
+        #expect(sameOriginFetch.text.contains("#EXT-X-DISCONTINUITY"))
+        let sameReq = try #require(originRequests.withLock { $0.first { $0.path == "/variant.m3u8" } })
+        #expect(sameReq.headers["authorization"] == "Bearer top-secret")
+        #expect(sameReq.headers["cookie"] == "sid=secret-cookie")
+        #expect(sameReq.headers["referer"] == "https://origin.referer.test/")
+        #expect(sameReq.headers["x-api-key"] == "api-secret-key")
+
+        // 7. Cross-origin variant strips credentials/Referer/custom API key.
+        let crossOriginFetch = try #require(remoteItem.fetchHLSPlaylist(crossVariantURL, options: options, deadline: deadline))
+        #expect(crossOriginFetch.text.contains("#EXT-X-DISCONTINUITY"))
+        let crossReq = try #require(crossOriginRequests.withLock { $0.first { $0.path == "/cross.m3u8" } })
+        #expect(crossReq.headers["authorization"] == nil)
+        #expect(crossReq.headers["cookie"] == nil)
+        #expect(crossReq.headers["referer"] == nil)
+        #expect(crossReq.headers["x-api-key"] == nil)
+        #expect(crossReq.headers["user-agent"]?.contains("KankanTestUA") == true)
+
+        // 8. Real HTTP redirect checks:
+        //    8a. Same-origin 302 redirect to cross-origin server strips credentials/Referer/custom API key.
+        let redirectedFetch = try #require(remoteItem.fetchHLSPlaylist(originRedirectURL, options: options, deadline: deadline))
+        #expect(redirectedFetch.resolved == crossRedirectTargetURL)
+        let redirectTargetReq = try #require(crossOriginRequests.withLock { $0.first { $0.path == "/redirect-target.m3u8" } })
+        #expect(redirectTargetReq.headers["authorization"] == nil)
+        #expect(redirectTargetReq.headers["cookie"] == nil)
+        #expect(redirectTargetReq.headers["referer"] == nil)
+        #expect(redirectTargetReq.headers["x-api-key"] == nil)
+        #expect(redirectTargetReq.headers["user-agent"]?.contains("KankanTestUA") == true)
+
+        //    8b. Same-origin 302 redirect attempting a scheme pivot to file:// is refused.
+        #expect(remoteItem.fetchHLSPlaylist(originFileRedirectURL, options: options, deadline: deadline) == nil)
+    }
+}
+
+private final class MockPiPController: KSPictureInPictureController {
+    var mockActive = false
+    private(set) var stopPictureInPictureCallCount = 0
+    override var isPictureInPictureActive: Bool { mockActive }
+    override var isPictureInPicturePossible: Bool { true }
+    override func startPictureInPicture() {}
+    override func stopPictureInPicture() {
+        stopPictureInPictureCallCount += 1
+        mockActive = false
+    }
+}
+
+private final class MockPiPAVPlayer: KSAVPlayer {
+    let mockController = MockPiPController(contentSource: .init(playerLayer: AVPlayerLayer()))
+    override var pipController: KSPictureInPictureController? { mockController }
 }

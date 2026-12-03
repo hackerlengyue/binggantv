@@ -3,11 +3,13 @@ package model
 import (
 	"errors"
 	"net"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"golang.org/x/net/http/httpguts"
 )
@@ -208,7 +210,10 @@ func ParseDeepLink(rawURL string) (*ConfigDeepLink, error) {
 	}
 	action := strings.ToLower(strings.TrimSpace(u.Host))
 	if action == "" {
-		action = strings.ToLower(strings.Trim(u.Path, "/"))
+		action = strings.ToLower(strings.Trim(strings.TrimSpace(u.Path), "/"))
+	}
+	if action == "" {
+		action = strings.ToLower(strings.Trim(strings.TrimSpace(u.Opaque), "/"))
 	}
 	switch action {
 	case "", "add", "remote", "subscribe", "play", "blank", "xtream", "stalker":
@@ -278,12 +283,31 @@ func ParseDeepLink(rawURL string) (*ConfigDeepLink, error) {
 }
 
 func validDeepLinkEndpoint(raw string, allowedSchemes ...string) bool {
-	if raw == "" || strings.Contains(raw, " ") {
+	if raw == "" || strings.ContainsRune(raw, '\\') ||
+		strings.ContainsFunc(raw, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
 		return false
 	}
 	u, err := url.Parse(raw)
 	if err != nil || !slices.Contains(allowedSchemes, u.Scheme) || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
 		return false
+	}
+	if strings.ContainsRune(u.Host, '\\') ||
+		strings.ContainsFunc(u.Host, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		return false
+	}
+	if strings.HasPrefix(u.Host, "[") || strings.ContainsAny(u.Host, "[]") || strings.Contains(u.Hostname(), ":") {
+		if !strings.HasPrefix(u.Host, "[") {
+			return false
+		}
+		ip, err := netip.ParseAddr(u.Hostname())
+		if err != nil || !ip.Is6() {
+			return false
+		}
+		normalized := *u
+		NormalizeURLSchemeHost(&normalized)
+		if !canonicalURLRoundTrips(normalized.String()) {
+			return false
+		}
 	}
 	if port := u.Port(); port != "" {
 		n, err := strconv.Atoi(port)

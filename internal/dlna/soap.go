@@ -4,16 +4,19 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/tls"
 	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"path"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -865,7 +868,8 @@ func enforcePeerPinnedClient(ctx context.Context, client *http.Client) *http.Cli
 	}
 	enforced := *client
 	transport := client.Transport
-	if transport == nil {
+	usingDefaultTransport := transport == nil
+	if usingDefaultTransport {
 		// A nil Transport uses DefaultTransport in net/http. Only inherit
 		// options from a standard transport when using that default.
 		if tr, ok := http.DefaultTransport.(*http.Transport); ok {
@@ -879,24 +883,31 @@ func enforcePeerPinnedClient(ctx context.Context, client *http.Client) *http.Cli
 	case interface{ pinAwareTransport() }:
 		inner = transport
 	case *http.Transport:
+		var stockProtocols bool
 		if tr != nil {
 			// Synchronize with net/http.Transport's lazy HTTP/2 initialization
-			// (nextProtoOnce.Do(onceSetNextProtoDefaults)) before reading
-			// TLSClientConfig, HTTP2, or TLSNextProto. Inspect tr itself
-			// rather than the returned clone so TLSNextProto["h2"] semantics
-			// match net/http.Transport's own initialized state.
-			_ = tr.Clone()
+			// before reading its TLS and protocol settings.
+			clone := tr.Clone()
+			stockProtocols = usingDefaultTransport && tr == stockDefaultTransport &&
+				defaultTransportHasStockProtocols(tr, clone)
 		}
-		if hasCustomPinnedTransportOptions(tr) {
+		if usingDefaultTransport && (stockProtocols || !defaultTransportHasCustomProtocols(tr)) {
+			inner = enforcedPeerPool.transportFor(link)
+			break
+		}
+		switch {
+		case hasCustomPinnedTransportOptions(tr) || usingDefaultTransport:
 			// Preserve caller-supplied safe transport options (TLS config,
 			// protocol/HTTP2 settings, timeouts, keep-alive and limits) on a
 			// package-owned pinned transport that is closed after the exchange,
 			// so a per-request clone never strands idle connections or adopts
-			// arbitrary dialers/proxies.
+			// arbitrary dialers/proxies. A replaced http.DefaultTransport with
+			// explicit TLS or protocol settings takes this path even when the
+			// remaining fields match the stock defaults.
 			inner = &singleUsePinnedTransport{
 				transport: newPinnedTransportFrom(link, tr),
 			}
-		} else {
+		default:
 			inner = enforcedPeerPool.transportFor(link)
 		}
 	default:
@@ -908,6 +919,43 @@ func enforcePeerPinnedClient(ctx context.Context, client *http.Client) *http.Cli
 		link:      link,
 	}
 	return &enforced
+}
+
+var stockDefaultTransport, _ = http.DefaultTransport.(*http.Transport)
+
+// Use an independent default to distinguish net/http's lazy HTTP/2 settings
+// from configuration added to the original transport by a caller.
+var initializedStockProtocols = sync.OnceValue(func() *http.Transport {
+	tr := &http.Transport{ForceAttemptHTTP2: true}
+	_ = tr.Clone()
+	return tr
+})
+
+func defaultTransportHasStockProtocols(tr, clone *http.Transport) bool {
+	stock := initializedStockProtocols()
+	return tr.ForceAttemptHTTP2 == stock.ForceAttemptHTTP2 &&
+		tr.Protocols == nil && tr.DialTLS == nil && tr.DialTLSContext == nil &&
+		reflect.DeepEqual(clone.TLSClientConfig, stock.TLSClientConfig) &&
+		reflect.DeepEqual(clone.HTTP2, stock.HTTP2) &&
+		(tr.TLSNextProto == nil) == (stock.TLSNextProto == nil) &&
+		maps.EqualFunc(tr.TLSNextProto, stock.TLSNextProto, func(a, b func(string, *tls.Conn) http.RoundTripper) bool {
+			return reflect.ValueOf(a).Pointer() == reflect.ValueOf(b).Pointer()
+		})
+}
+
+// defaultTransportHasCustomProtocols reports whether a transport installed as
+// http.DefaultTransport carries explicit TLS trust/identity or protocol
+// selection configuration that the shared pool would discard. A replacement
+// may request HTTP/2 either explicitly or through net/http's lazy defaults.
+func defaultTransportHasCustomProtocols(tr *http.Transport) bool {
+	if tr == nil {
+		return false
+	}
+	if tr.ForceAttemptHTTP2 || tr.TLSClientConfig != nil || tr.HTTP2 != nil || tr.Protocols != nil ||
+		tr.TLSNextProto != nil || tr.DialTLS != nil || tr.DialTLSContext != nil {
+		return true
+	}
+	return tr.Dial != nil || tr.DialContext != nil
 }
 
 // hasCustomPinnedTransportOptions reports whether tr sets any safe transport

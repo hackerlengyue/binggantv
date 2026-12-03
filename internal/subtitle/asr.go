@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -1090,26 +1091,89 @@ func captureASRPinRecordLocked(clean string) *asrPinRecord {
 		writtenBase:         base,
 		resolvedPath:        clean,
 	}
+	var lstatInfo os.FileInfo
+	var lstatMeta asrPinIdentity
+	var hasLstatMeta bool
 	if info, err := os.Lstat(clean); err == nil {
-		if id, ok := asrPinLstatIdentity(clean, info); ok {
-			rec.writtenIdentity, rec.hasWritten = id, true
+		lstatInfo = info
+		lstatMeta = asrPinMetadataOf(clean, info)
+		hasLstatMeta = true
+		if lstatMeta.isSymlink() || lstatMeta.isDir {
+			rec.writtenIdentity, rec.hasWritten = lstatMeta, true
 		}
+	}
+	if asrPinCaptureAfterLstatHook != nil {
+		asrPinCaptureAfterLstatHook(clean)
 	}
 	if resolved := asrResolvedPathSpelling(clean); resolved != "" {
 		rec.resolvedPath = resolved
 	}
 	_, rec.resolvedParentID, rec.resolvedBase = asrWrittenSlotInfo(rec.resolvedPath)
 	if info, err := os.Stat(rec.resolvedPath); err == nil {
+		// Always capture and hash the resolved target after EvalSymlinks/Stat
+		// instead of trusting size+mtime+mode from Lstat: a same-size in-place
+		// rewrite that preserves mtime and mode keeps SameFile and metadata
+		// identical while changing the bytes on disk.
 		if id, ok := asrPinIdentityOf(rec.resolvedPath, info); ok {
 			rec.targetIdentity, rec.hasTarget = id, true
 		}
-	} else if rec.hasWritten && !rec.writtenIdentity.isSymlink() {
-		// For a non-symlink, Lstat and Stat describe the same object; reuse the
-		// captured identity if the second stat failed transiently.
-		rec.targetIdentity, rec.hasTarget = rec.writtenIdentity, true
+		if hasLstatMeta && !lstatMeta.isSymlink() && !lstatMeta.isDir {
+			if rec.hasTarget && os.SameFile(lstatInfo, info) && asrPinIdentityStillMatches(lstatMeta, info) {
+				// Lstat and Stat observed the same regular file with unchanged
+				// metadata; share the freshly hashed target identity so the
+				// weight is hashed only once under asrDirMu and never carries a
+				// stale pre-rewrite digest.
+				rec.writtenIdentity, rec.hasWritten = rec.targetIdentity, true
+			} else {
+				rec.writtenIdentity, rec.hasWritten = lstatMeta, true
+			}
+		}
+	} else if hasLstatMeta && !lstatMeta.isSymlink() {
+		// For a non-symlink, Lstat and Stat describe the same object; compute
+		// the digest from the Lstat snapshot if the second stat failed transiently.
+		if !lstatMeta.isDir && lstatMeta.hasMeta {
+			if sum, ok := asrPinDigest(clean, lstatMeta); ok {
+				lstatMeta.sha256, lstatMeta.hasSHA = sum, true
+			}
+		}
+		rec.writtenIdentity, rec.hasWritten = lstatMeta, true
+		rec.targetIdentity, rec.hasTarget = lstatMeta, true
 	}
 	rec.ancestors = captureASRPinAncestorsLocked(rec.writtenPath, rec.resolvedPath)
 	return rec
+}
+
+// asrPinCaptureAfterLstatHook runs between the written (Lstat) snapshot and the
+// resolved (Stat) snapshot so tests can model an in-place rewrite in that
+// window. It is nil in production. Callers hold asrDirMu.
+var asrPinCaptureAfterLstatHook func(path string)
+
+// asrPinIdentityStillMatches reports whether a fresh Stat still matches the
+// metadata observed at Lstat. It is used only to decide whether the written
+// snapshot can share the freshly hashed target identity (avoiding a second
+// hash pass on unchanged regular files), never to skip hashing the resolved
+// target.
+func asrPinIdentityStillMatches(pin asrPinIdentity, info os.FileInfo) bool {
+	return info != nil && !info.IsDir() && pin.hasMeta &&
+		pin.size == info.Size() &&
+		pin.modTime == info.ModTime().UnixNano() &&
+		pin.mode == uint32(info.Mode())
+}
+
+// asrPinMetadataOf captures the stat metadata and OS file identity of path
+// without hashing its contents.
+func asrPinMetadataOf(path string, info os.FileInfo) asrPinIdentity {
+	if info == nil {
+		return asrPinIdentity{}
+	}
+	return asrPinIdentity{
+		size:    info.Size(),
+		modTime: info.ModTime().UnixNano(),
+		mode:    uint32(info.Mode()),
+		fileID:  asrFileIdentityOf(path, info),
+		isDir:   info.IsDir(),
+		hasMeta: !info.IsDir(),
+	}
 }
 
 // asrPinLstatIdentity captures the written occupant without following a final
@@ -1120,14 +1184,7 @@ func asrPinLstatIdentity(path string, info os.FileInfo) (asrPinIdentity, bool) {
 	if info == nil {
 		return asrPinIdentity{}, false
 	}
-	pin := asrPinIdentity{
-		size:    info.Size(),
-		modTime: info.ModTime().UnixNano(),
-		mode:    uint32(info.Mode()),
-		fileID:  asrFileIdentityOf(path, info),
-		isDir:   info.IsDir(),
-		hasMeta: !info.IsDir(),
-	}
+	pin := asrPinMetadataOf(path, info)
 	if pin.hasMeta && info.Mode()&os.ModeSymlink == 0 {
 		if sum, ok := asrPinDigest(path, pin); ok {
 			pin.sha256, pin.hasSHA = sum, true
@@ -1280,6 +1337,26 @@ const (
 	asrCaseInsensitive
 	asrCaseUnknown
 )
+
+// asrDirCaseSensitiveFlag is FILE_CASE_SENSITIVE_INFO.Flags' "directory is
+// case sensitive" bit. It is defined here, next to the platform-neutral
+// classifier, so the Windows probe and its regression test share one value.
+const asrDirCaseSensitiveFlag = 0x00000001
+
+// asrCaseSensitivityFromDirFlags classifies one directory case-sensitivity
+// query. A failed query is unknown, not insensitive: treating an unreadable or
+// access-denied probe as "case-insensitive" would let two distinct files whose
+// names differ only by case collapse onto one ASR slot; unknown instead makes
+// sameASRSlotBase fall back to identity checks that cannot merge them.
+func asrCaseSensitivityFromDirFlags(flags uint32, queryOK bool) asrDirCaseSensitivity {
+	if !queryOK {
+		return asrCaseUnknown
+	}
+	if flags&asrDirCaseSensitiveFlag != 0 {
+		return asrCaseSensitive
+	}
+	return asrCaseInsensitive
+}
 
 func sameASRSlotBase(dir, a, b string, dirCase func(string) asrDirCaseSensitivity) bool {
 	if a == b {
@@ -3350,11 +3427,16 @@ type LiveSubtitleLine struct {
 }
 
 type LiveASRConfig struct {
-	ModelDir           string
-	ModelID            string // a built-in ID, a local model name, or a Whisper model file
-	StreamURL          string
-	IsFinite           bool          // pace audio capture and preserve every chunk for finite media
-	StartOffset        time.Duration // seek to this position before capturing audio
+	ModelDir    string
+	ModelID     string // a built-in ID, a local model name, or a Whisper model file
+	StreamURL   string
+	IsFinite    bool          // pace audio capture and preserve every chunk for finite media
+	StartOffset time.Duration // seek to this position before capturing audio
+	// PlaybackRate is the player's current speed for a finite input (VOD or a
+	// local file). Capture is read at the same rate so subtitles stay aligned
+	// with the audio at 0.5x/2x. Positive finite rates are clamped to
+	// [0.25, 4.0]. Other values mean normal speed.
+	PlaybackRate       float64
 	UserAgent          string
 	Headers            map[string]string
 	ProxyURL           string
@@ -3411,6 +3493,7 @@ func NewLiveASRSession(config LiveASRConfig, onLine func(LiveSubtitleLine)) *Liv
 		config.ChunkSeconds = 4
 	}
 	config.ChunkSeconds = min(config.ChunkSeconds, 30)
+	config.PlaybackRate = sanitizeASRPlaybackRate(config.PlaybackRate)
 	// No disk I/O here: constructors run on the UI thread. The stale-stage
 	// sweep happens in Run, via acquireBackend, on the caller's worker.
 	session := &LiveASRSession{config: config, onLine: onLine, gate: make(chan struct{}, 1)}
@@ -3421,6 +3504,13 @@ func NewLiveASRSession(config LiveASRConfig, onLine func(LiveSubtitleLine)) *Liv
 		session.punctuation = NewPunctuationRestorer(config.ModelDir, "")
 	}
 	return session
+}
+
+func sanitizeASRPlaybackRate(rate float64) float64 {
+	if math.IsNaN(rate) || math.IsInf(rate, 0) || rate <= 0 {
+		return 1
+	}
+	return min(max(rate, 0.25), 4)
 }
 
 // FeedCaption emits a caption. Partial updates and their final line reuse one
@@ -4032,15 +4122,34 @@ func (s *LiveASRSession) Run(ctx context.Context) error {
 		return errors.New("proxy routing is not supported for non-HTTP ASR streams")
 	}
 	useProxyUpstream := isHTTP && subtitleHTTPInputNeedsProxy(trimmedURL, s.config.Headers)
-	retryable, err := s.runAudioCapture(ctx, bin, trimmedURL, dir, args, backend, isHTTP, useProxyUpstream)
-	if retryable && isHTTP && !useProxyUpstream && ctx.Err() == nil {
-		_, err = s.runAudioCapture(ctx, bin, trimmedURL, dir, args, backend, true, true)
+	legacyPacing := false
+	for {
+		retry, err := s.runAudioCapture(ctx, bin, trimmedURL, dir, args, backend, isHTTP, useProxyUpstream, legacyPacing)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		switch {
+		case retry == retryWithLegacyPacing:
+			legacyPacing = true
+		case retry == retryThroughProxy && isHTTP && !useProxyUpstream:
+			useProxyUpstream = true
+		default:
+			return err
+		}
 	}
-	return err
 }
 
-// runAudioCapture reports whether FFmpeg exited before supplying any PCM.
-func (s *LiveASRSession) runAudioCapture(ctx context.Context, bin, streamURL, dir string, args []string, backend localASR, isHTTP, useProxyUpstream bool) (bool, error) {
+type audioCaptureRetry uint8
+
+const (
+	noCaptureRetry audioCaptureRetry = iota
+	retryThroughProxy
+	retryWithLegacyPacing
+)
+
+// runAudioCapture attempts capture once and reports whether a failure before
+// FFmpeg supplied any PCM qualifies for a retry.
+func (s *LiveASRSession) runAudioCapture(ctx context.Context, bin, streamURL, dir string, args []string, backend localASR, isHTTP, useProxyUpstream, legacyPacing bool) (audioCaptureRetry, error) {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	if useProxyUpstream {
@@ -4049,28 +4158,41 @@ func (s *LiveASRSession) runAudioCapture(ctx context.Context, bin, streamURL, di
 			ProxyURL: s.config.ProxyURL, DisableSystemProxy: s.config.DisableSystemProxy,
 		})
 		if sErr != nil {
-			return false, fmt.Errorf("start same-origin ASR proxy: %w", sErr)
+			return noCaptureRetry, fmt.Errorf("start same-origin ASR proxy: %w", sErr)
 		}
 		defer stopProxy()
 		args = s.appendAudioCaptureInput([]string{"-nostdin", "-v", "error"}, localURL)
+	}
+	readrate := -1
+	if s.isFinite() && sanitizeASRPlaybackRate(s.config.PlaybackRate) != 1 {
+		// The pacing flag follows any user-agent and header arguments.
+		for i, arg := range slices.Backward(args) {
+			if arg == "-readrate" {
+				readrate = i
+				break
+			}
+		}
+	}
+	if legacyPacing && readrate >= 0 {
+		args = slices.Replace(slices.Clone(args), readrate, readrate+2, "-re")
 	}
 	cmd := exec.CommandContext(runCtx, bin, args...)
 	configureSubprocess(cmd)
 	env, cleanupProxy, pErr := source.MediaSubprocessProxyEnv(os.Environ(), streamURL, s.config.ProxyURL, isHTTP, s.config.DisableSystemProxy, useProxyUpstream)
 	if pErr != nil {
-		return false, fmt.Errorf("invalid ASR proxy: %w", pErr)
+		return noCaptureRetry, fmt.Errorf("invalid ASR proxy: %w", pErr)
 	}
 	defer cleanupProxy()
 	cmd.Env = env
 	stderrTail, stderrPipe, err := newStderrTail(cmd)
 	if err != nil {
-		return false, fmt.Errorf("start FFmpeg audio capture: %w", err)
+		return noCaptureRetry, fmt.Errorf("start FFmpeg audio capture: %w", err)
 	}
 	capturePipe, err := startCapturedStdout(cmd)
 	stderrPipe.started()
 	if err != nil {
 		stderrPipe.finish()
-		return false, fmt.Errorf("start FFmpeg audio capture: %w", err)
+		return noCaptureRetry, fmt.Errorf("start FFmpeg audio capture: %w", err)
 	}
 	defer stderrPipe.finish()
 	stopClosingAudio := context.AfterFunc(runCtx, func() { _ = capturePipe.Close() })
@@ -4097,24 +4219,50 @@ func (s *LiveASRSession) runAudioCapture(ctx context.Context, bin, streamURL, di
 	waitErr := capturePipe.finish()
 	stderrPipe.finish() // flush what FFmpeg wrote before it exited
 	if ctx.Err() != nil {
-		return false, ctx.Err()
+		return noCaptureRetry, ctx.Err()
 	}
 	if stalled.Load() {
 		// Retry through the proxy path only if the stream never produced audio,
 		// matching the exit-before-PCM rule below.
-		return !capture.receivedAudio, withFFmpegStderr(
+		retry := noCaptureRetry
+		if !capture.receivedAudio {
+			retry = retryThroughProxy
+		}
+		return retry, withFFmpegStderr(
 			fmt.Errorf("%w: no PCM data for %s", ErrASRCaptureStalled, asrCaptureStallTimeout),
 			stderrTail, streamURL, s.config.Headers)
 	}
 	if decodeErr != nil {
-		return false, decodeErr
+		return noCaptureRetry, decodeErr
 	}
 	if waitErr != nil {
 		var exitErr *exec.ExitError
-		return !capture.receivedAudio && errors.As(waitErr, &exitErr), withFFmpegStderr(
+		retry := noCaptureRetry
+		if !capture.receivedAudio && errors.As(waitErr, &exitErr) {
+			retry = retryThroughProxy
+			// Older FFmpeg builds only support -re. Retrying before PCM
+			// avoids feeding any of the same audio to the recognizer twice.
+			if readrate >= 0 && !legacyPacing && ffmpegReadrateUnsupported(stderrTail.String()) {
+				retry = retryWithLegacyPacing
+			}
+		}
+		return retry, withFFmpegStderr(
 			fmt.Errorf("FFmpeg audio capture: %w", waitErr), stderrTail, streamURL, s.config.Headers)
 	}
-	return false, nil
+	return noCaptureRetry, nil
+}
+
+func ffmpegReadrateUnsupported(stderr string) bool {
+	for line := range strings.SplitSeq(stderr, "\n") {
+		line = strings.ToLower(strings.TrimSpace(line))
+		if strings.HasPrefix(line, "unrecognized option 'readrate'") ||
+			strings.HasPrefix(line, "option readrate not found") ||
+			strings.HasPrefix(line, "option 'readrate' not found") ||
+			(strings.HasPrefix(line, "failed to set value ") && strings.HasSuffix(line, " for option 'readrate': option not found")) {
+			return true
+		}
+	}
+	return false
 }
 
 const (
@@ -4340,7 +4488,15 @@ func (s *LiveASRSession) audioCaptureArgs() ([]string, error) {
 func (s *LiveASRSession) appendAudioCaptureInput(args []string, input string) []string {
 	tail := make([]string, 0, len(args)+16)
 	if s.isFinite() {
-		tail = append(tail, "-re")
+		// Pace a finite input at the player's speed so captions keep matching
+		// the audio after a 0.5x/2x rate change. -re is exactly -readrate 1;
+		// keeping it for normal speed preserves the historical argument shape.
+		rate := sanitizeASRPlaybackRate(s.config.PlaybackRate)
+		if rate == 1 {
+			tail = append(tail, "-re")
+		} else {
+			tail = append(tail, "-readrate", strconv.FormatFloat(rate, 'f', -1, 64))
+		}
 	}
 	if s.config.StartOffset > 0 {
 		tail = append(tail, "-ss", fmt.Sprintf("%.3f", s.config.StartOffset.Seconds()))
@@ -4640,37 +4796,58 @@ func asrDownloadLoopbackHost(host string) bool {
 // it to model private DNS answers deterministically.
 var asrDownloadLookupIPFn = net.DefaultResolver.LookupIPAddr
 
-// resolveASRProxiedDownloadIP resolves a proxied destination and returns the
-// public address to pin into the CONNECT target. Every answer must be public:
-// one private answer means the name could be rebound to it, and resolution
-// failure fails closed because the proxy would use an answer we cannot verify.
-func resolveASRProxiedDownloadIP(ctx context.Context, host string) (netip.Addr, error) {
+// resolveASRProxiedDownloadIPs resolves a proxied destination and returns every
+// public address to pin into the CONNECT target, IPv4 before IPv6. Every answer
+// must be public: one private answer means the name could be rebound to it, and
+// resolution failure fails closed because the proxy would use an answer we
+// cannot verify. Returning the whole validated set lets the tunnel fail over
+// when a proxy rejects one address family (an IPv4-only proxy rejects the IPv6
+// answer DNS lists first) or when one edge address is unreachable.
+func resolveASRProxiedDownloadIPs(ctx context.Context, host string) ([]netip.Addr, error) {
 	norm := source.NormalizeMediaHost(host)
 	if norm == "" {
-		return netip.Addr{}, asrDownloadRestrictedError
+		return nil, asrDownloadRestrictedError
 	}
 	addrs, err := asrDownloadLookupIPFn(ctx, norm)
 	if err != nil {
-		return netip.Addr{}, fmt.Errorf("模型下载地址无法验证：%w", err)
+		return nil, fmt.Errorf("模型下载地址无法验证：%w", err)
 	}
 	if len(addrs) == 0 {
-		return netip.Addr{}, asrDownloadRestrictedError
+		return nil, asrDownloadRestrictedError
 	}
-	var chosen netip.Addr
+	ips := make([]netip.Addr, 0, len(addrs))
+	seen := make(map[netip.Addr]struct{}, len(addrs))
 	for _, addr := range addrs {
 		ip, ok := netip.AddrFromSlice(addr.IP)
 		if !ok {
-			return netip.Addr{}, asrDownloadRestrictedError
+			return nil, asrDownloadRestrictedError
 		}
 		ip = ip.Unmap().WithZone("")
 		if source.IsRestrictedMediaAddr(ip) {
-			return netip.Addr{}, asrDownloadRestrictedError
+			return nil, asrDownloadRestrictedError
 		}
-		if !chosen.IsValid() {
-			chosen = ip
+		if _, dup := seen[ip]; dup {
+			continue
 		}
+		seen[ip] = struct{}{}
+		ips = append(ips, ip)
 	}
-	return chosen, nil
+	if len(ips) == 0 {
+		return nil, asrDownloadRestrictedError
+	}
+	// Most proxies are IPv4-only while dual-stack DNS lists AAAA first, so try
+	// IPv4 candidates first and keep IPv6 for hosts that only have one.
+	slices.SortStableFunc(ips, func(a, b netip.Addr) int {
+		switch {
+		case a.Is4() == b.Is4():
+			return 0
+		case a.Is4():
+			return -1
+		default:
+			return 1
+		}
+	})
+	return ips, nil
 }
 
 // asrPinnedProxyTransport sends public model-download requests through the
@@ -4735,7 +4912,7 @@ func (t *asrPinnedProxyTransport) RoundTrip(req *http.Request) (*http.Response, 
 		closeASRRequestBody(req)
 		return nil, asrDownloadSchemeError
 	}
-	ip, err := resolveASRProxiedDownloadIP(req.Context(), host)
+	ips, err := resolveASRProxiedDownloadIPs(req.Context(), host)
 	if err != nil {
 		closeASRRequestBody(req)
 		return nil, err
@@ -4744,20 +4921,49 @@ func (t *asrPinnedProxyTransport) RoundTrip(req *http.Request) (*http.Response, 
 	if port == "" {
 		port = "443"
 	}
-	pinned := t.transportFor(proxy, host, port, ip)
 	requestCtx := req.Context()
-	// net/http dials with a context detached from the request
-	// (context.WithoutCancel), which keeps values but drops cancellation and
-	// the caller's deadline. Carry the live request context as a value so the
-	// tunnel dialer can bind proxy dial, CONNECT/SOCKS5 and both TLS handshakes
-	// to it.
-	clone := req.Clone(context.WithValue(requestCtx, asrTunnelRequestContextKey{}, requestCtx))
 	originalHost := req.URL.Host
-	clone.URL.Host = net.JoinHostPort(ip.String(), port)
-	if clone.Host == "" {
-		clone.Host = originalHost
+	// A proxy may reject the first validated address (most often the IPv6
+	// answer of a dual-stack name on an IPv4-only proxy), and one CDN edge may
+	// be unreachable. Every candidate was validated locally, so trying the next
+	// one keeps the pinning guarantee while letting the download succeed.
+	retryable := req.Body == nil || req.Body == http.NoBody
+	var lastErr error
+	attempted := false
+	for _, ip := range ips {
+		if err := requestCtx.Err(); err != nil {
+			lastErr = err
+			break
+		}
+		pinned := t.transportFor(proxy, host, port, ip)
+		// net/http dials with a context detached from the request
+		// (context.WithoutCancel), which keeps values but drops cancellation and
+		// the caller's deadline. Carry the live request context as a value so the
+		// tunnel dialer can bind proxy dial, CONNECT/SOCKS5 and both TLS handshakes
+		// to it.
+		clone := req.Clone(context.WithValue(requestCtx, asrTunnelRequestContextKey{}, requestCtx))
+		clone.URL.Host = net.JoinHostPort(ip.String(), port)
+		if clone.Host == "" {
+			clone.Host = originalHost
+		}
+		attempted = true
+		resp, err := pinned.RoundTrip(clone)
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+		if !retryable {
+			break
+		}
 	}
-	return pinned.RoundTrip(clone)
+	if !attempted {
+		// http.Transport owns and closes the request body as soon as RoundTrip
+		// is called, on success or failure. Only an attempt that never reached
+		// the transport may be closed here; closing after a failed RoundTrip
+		// would close the caller's body a second time.
+		closeASRRequestBody(req)
+	}
+	return nil, lastErr
 }
 
 // asrTunnelRequestContextKey carries the cancellation-bearing request context
@@ -4969,15 +5175,8 @@ func (t *asrPinnedProxyTransport) dialPinnedTunnel(dialCtx context.Context, prox
 			return fail(err)
 		}
 		reader := bufio.NewReader(conn)
-		response, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
-		if err != nil {
-			return fail(fmt.Errorf("模型下载代理 CONNECT 失败：%w", err))
-		}
-		if response.Body != nil {
-			_ = response.Body.Close()
-		}
-		if response.StatusCode != http.StatusOK {
-			return fail(fmt.Errorf("模型下载代理 CONNECT 失败：HTTP %d", response.StatusCode))
+		if err := asrProxyConnectResponse(reader); err != nil {
+			return fail(err)
 		}
 		if reader.Buffered() > 0 {
 			// Keep bytes the proxy already sent after the CONNECT response.
@@ -4996,6 +5195,30 @@ func (t *asrPinnedProxyTransport) dialPinnedTunnel(dialCtx context.Context, prox
 	stop()
 	_ = tlsOrigin.SetDeadline(time.Time{})
 	return tlsOrigin, nil
+}
+
+// asrProxyConnectResponse reads the proxy's answer to CONNECT. A rejected
+// answer is returned before its body is touched: a proxy may declare a
+// Content-Length and keep the socket open without sending it, and draining
+// that body would block until the tunnel setup deadline, consuming the window
+// in which the next validated IP candidate should be tried. The caller closes
+// the raw socket on error, which discards the unread response.
+//
+// Per RFC 9110 §9.3.6, any 2xx CONNECT response immediately switches to tunnel
+// mode after its header section and any Content-Length or Transfer-Encoding
+// header must be ignored. Calling response.Body.Close() on a 2xx response that
+// mistakenly carries a positive Content-Length would drain declared body bytes
+// from reader and either stall until the deadline or consume buffered tunnel
+// handshake bytes, so return directly with reader intact.
+func asrProxyConnectResponse(reader *bufio.Reader) error {
+	response, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		return fmt.Errorf("模型下载代理 CONNECT 失败：%w", err)
+	}
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		return fmt.Errorf("模型下载代理 CONNECT 失败：HTTP %d", response.StatusCode)
+	}
+	return nil
 }
 
 // asrSOCKS5Tunnel performs an RFC 1928 CONNECT against a SOCKS5 proxy, with
@@ -6168,7 +6391,11 @@ func downloadASRModelFilesWithLimit(ctx context.Context, client *http.Client, sp
 	}
 	for _, file := range spec.Files {
 		relative, ok := cleanASRDownloadPath(file.RelativePath)
-		if !ok || strings.TrimSpace(file.URL) == "" {
+		// Normalize once: validation and http.NewRequestWithContext must see the
+		// same spelling, or a URL with surrounding whitespace passes the trimmed
+		// check and then fails when the request is built.
+		file.URL = strings.TrimSpace(file.URL)
+		if !ok || file.URL == "" {
 			return "", fmt.Errorf("模型文件清单非法：%q", file.RelativePath)
 		}
 		// Catalog specs already root each file in the model directory; callers

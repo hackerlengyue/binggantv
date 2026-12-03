@@ -5,6 +5,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -690,4 +691,57 @@ func TestSecHardeningFFmpegFailureDetailRedactsURLCredentials(t *testing.T) {
 			t.Errorf("ffmpegFailureDetail = %q, want configured input redacted", got)
 		}
 	})
+}
+
+func TestFiniteASRCapturePacesAtPlaybackRate(t *testing.T) {
+	cases := []struct {
+		name     string
+		rate     float64
+		wantRate float64
+		wantPace []string
+	}{
+		{"half speed", 0.5, 0.5, []string{"-readrate", "0.5"}},
+		{"normal speed", 1, 1, []string{"-re"}},
+		{"double speed", 2, 2, []string{"-readrate", "2"}},
+		{"zero defaults to normal", 0, 1, []string{"-re"}},
+		{"negative defaults to normal", -2, 1, []string{"-re"}},
+		{"NaN defaults to normal", math.NaN(), 1, []string{"-re"}},
+		{"positive infinity defaults to normal", math.Inf(1), 1, []string{"-re"}},
+		{"negative infinity defaults to normal", math.Inf(-1), 1, []string{"-re"}},
+		{"low rate clamps to minimum", 1e-9, 0.25, []string{"-readrate", "0.25"}},
+		{"high rate clamps to maximum", 1e300, 4, []string{"-readrate", "4"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			config := LiveASRConfig{
+				StreamURL:    "/tmp/movie.mkv",
+				PlaybackRate: tc.rate,
+			}
+			if got := NewLiveASRSession(config, nil).config.PlaybackRate; got != tc.wantRate {
+				t.Errorf("configured rate = %v, want %v", got, tc.wantRate)
+			}
+			// Check argument construction with the raw rate independently of the constructor.
+			args, err := (&LiveASRSession{config: config}).audioCaptureArgs()
+			if err != nil {
+				t.Fatal(err)
+			}
+			idx := slices.Index(args, "-i")
+			if idx < 0 {
+				t.Fatalf("capture args lack -i: %q", args)
+			}
+			input := args[:idx]
+			if !slices.Contains(input, tc.wantPace[0]) {
+				t.Fatalf("input pacing = %q, want %q", input, tc.wantPace)
+			}
+			if len(tc.wantPace) > 1 {
+				at := slices.Index(input, tc.wantPace[0])
+				if at+1 >= len(input) || input[at+1] != tc.wantPace[1] {
+					t.Fatalf("pacing value after %q = %q, want %q", tc.wantPace[0], input[at+1:], tc.wantPace[1])
+				}
+			}
+			if tc.wantPace[0] != "-re" && slices.Contains(input, "-re") {
+				t.Fatalf("rate %v kept -re alongside -readrate: %q", tc.rate, input)
+			}
+		})
+	}
 }

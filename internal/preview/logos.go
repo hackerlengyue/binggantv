@@ -63,8 +63,8 @@ type LogoResolver struct {
 	// then replaced (and Reloaded) cannot repopulate the cleared cache with the
 	// stale image. Guarded by mu.
 	gen uint64
-	// testBeforeStoreDecoded runs between a successful decode and the cache
-	// publication so tests can interleave a Reload with an in-flight decode.
+	// testBeforeStoreDecoded runs before publishing a decoded logo or generated
+	// badge so tests can interleave cache invalidation with the in-flight work.
 	testBeforeStoreDecoded func()
 	// indexed is set once the filename index has been published. It is atomic
 	// so UI render passes can ask whether a non-blocking lookup is possible
@@ -182,18 +182,44 @@ func (r *LogoResolver) rebuild(reload bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if reload {
-		r.gen++
-		clear(r.decoded)
-		r.decodedBytes = 0
-		if r.lru != nil {
-			r.lru.Init()
-		}
-		clear(r.lruIndex)
+		r.clearDecodedLocked()
 	}
 	r.normal = normMap
 	r.light = lightMap
 	r.hashed = hashedMap
 	r.indexed.Store(true)
+}
+
+// ClearDecodedCache drops every decoded logo image and its byte/LRU
+// accounting while keeping the filename index intact, so the next render pass
+// can resolve and decode the same assets again. It is the memory-pressure and
+// exit companion to Reload: it takes only r.mu and never scanMu, os.ReadDir or
+// os.Stat, so a caller under memory pressure cannot block behind a directory
+// scan or extend it.
+//
+// The resolver generation is advanced in the same acquisition, exactly like
+// Reload, so a decode that read a logo file before this call and has not
+// published its result yet cannot repopulate the cleared cache with an image
+// that is now stale.
+func (r *LogoResolver) ClearDecodedCache() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.clearDecodedLocked()
+}
+
+// clearDecodedLocked resets the decoded cache and advances the generation.
+// Caller holds r.mu (or is the single publisher during construction).
+func (r *LogoResolver) clearDecodedLocked() {
+	r.gen++
+	clear(r.decoded)
+	r.decodedBytes = 0
+	if r.lru != nil {
+		r.lru.Init()
+	}
+	clear(r.lruIndex)
 }
 
 // Reload re-scans the configured directories and clears the decoded-image cache, so logos

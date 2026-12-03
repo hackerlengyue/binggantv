@@ -1951,3 +1951,174 @@ func TestDASHSegmentTemplateBitstreamSwitchingPreserved(t *testing.T) {
 		t.Fatalf("media was not rewritten through the relay: %q", template.Media)
 	}
 }
+
+// XLink references name a manifest fetch and must always be rewritten to an
+// absolute proxy URL. With multiple BaseURL alternatives the rewriter used to
+// emit a relative hop for same-path and directory-escaping references; a DASH
+// client resolves that against the local manifest URL without the DASH scope
+// token, and the relay answers 403.
+func TestDASHMultiBaseURLXLinkUsesAbsoluteProxyURL(t *testing.T) {
+	const periodXML = `<Period xmlns="urn:mpeg:dash:schema:mpd:2011"><BaseURL>video/</BaseURL></Period>`
+	for _, tc := range []struct {
+		name  string
+		bases []string
+		href  string
+		path  string
+	}{
+		{"same path", []string{"%s/live/", "%s/live/"}, "period.xml", "/live/period.xml"},
+		{"relative escape", []string{"%s/a/b/", "%s/c/d/"}, "../ads/period.xml", "/a/ads/period.xml"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var originURL string
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/live/stream.mpd":
+					w.Header().Set("Content-Type", dashMediaType)
+					var manifest strings.Builder
+					manifest.WriteString(`<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:xlink="` + dashXLinkNamespace + `" type="static">`)
+					for _, base := range tc.bases {
+						manifest.WriteString("<BaseURL>" + strings.ReplaceAll(base, "%s", originURL) + "</BaseURL>")
+					}
+					manifest.WriteString(`<Period xlink:href="` + tc.href + `" xlink:actuate="onLoad"/></MPD>`)
+					_, _ = io.WriteString(w, manifest.String())
+				case tc.path:
+					w.Header().Set("Content-Type", dashMediaType)
+					_, _ = io.WriteString(w, periodXML)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer origin.Close()
+			originURL = origin.URL
+
+			relay := NewRelayServer(false)
+			defer relay.Close()
+			sess, err := relay.StartNativeProxySession(t.Context(), StreamOptions{
+				URL:                origin.URL + "/live/stream.mpd",
+				DisableSystemProxy: true,
+				HTTPClient:         origin.Client(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sess.Stop()
+
+			_, raw := nativeProxyGet(t, origin.Client(), sess.LocalURL)
+			var href string
+			dec := xml.NewDecoder(bytes.NewReader(raw))
+			for {
+				tok, err := dec.Token()
+				if err == io.EOF {
+					break
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				start, ok := tok.(xml.StartElement)
+				if !ok || start.Name.Local != "Period" {
+					continue
+				}
+				for _, attr := range start.Attr {
+					if attr.Name.Local == "href" && attr.Name.Space == dashXLinkNamespace {
+						href = attr.Value
+					}
+				}
+			}
+			if href == "" {
+				t.Fatalf("xlink href missing from rewritten manifest: %s", raw)
+			}
+			manifestURL, err := url.Parse(sess.LocalURL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := resolveDASHFixtureURL(t, manifestURL, href)
+			if target.Host != manifestURL.Host || !strings.HasPrefix(target.Path, "/proxy/"+sess.ID+"/dash/") {
+				t.Fatalf("xlink href is not an absolute scoped proxy URL: %q", href)
+			}
+			resp, body := nativeProxyGet(t, origin.Client(), target.String())
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("xlink fetch = HTTP %d %q", resp.StatusCode, body)
+			}
+		})
+	}
+}
+
+// TestDASHUTCTimingOnlyForwardsInlineDirectTiming pins Wave-7 R2-C2: a
+// non-direct UTCTiming value names an external clock source the DASH client
+// would contact outside the relay, so only an inline direct timestamp survives
+// the rewrite. A namespaced x:schemeIdUri/x:value pair must not shadow the
+// unprefixed external http-xsdate scheme and turn it into an inline clock.
+func TestDASHUTCTimingOnlyForwardsInlineDirectTiming(t *testing.T) {
+	const manifest = `<?xml version="1.0"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic">
+  <UTCTiming schemeIdUri="urn:mpeg:dash:utc:direct:2014" value="2026-01-01T00:00:00Z"/>
+  <UTCTiming schemeIdUri="urn:mpeg:dash:utc:direct:2014" value="not-a-timestamp"/>
+  <UTCTiming schemeIdUri="urn:mpeg:dash:utc:http-xsdate:2014" value="http://169.254.169.254/latest/meta-data/"/>
+  <UTCTiming schemeIdUri="urn:mpeg:dash:utc:ntp:2014" value="pool.ntp.org"/>
+  <UTCTiming schemeIdUri="urn:example:custom" value="http://metadata.example.test/"/>
+  <UTCTiming xmlns:x="urn:example:shadow" schemeIdUri="urn:mpeg:dash:utc:http-xsdate:2014" value="http://169.254.169.254/latest/meta-data/" x:schemeIdUri="urn:mpeg:dash:utc:direct:2014" x:value="2026-01-01T00:00:00Z"/>
+  <Period><AdaptationSet><Representation>
+    <SegmentTemplate media="s$Number$.m4s" initialization="i.mp4"/>
+  </Representation></AdaptationSet></Period>
+</MPD>`
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", dashMediaType)
+		_, _ = io.WriteString(w, manifest)
+	}))
+	defer origin.Close()
+	relay := NewRelayServer(false)
+	defer relay.Close()
+	sess, err := relay.StartNativeProxySession(t.Context(), StreamOptions{
+		URL: origin.URL + "/manifest.mpd", DisableSystemProxy: true, HTTPClient: origin.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, body := nativeProxyGet(t, origin.Client(), sess.LocalURL)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("manifest HTTP %d: %q", resp.StatusCode, body)
+	}
+	text := string(body)
+	if strings.Count(text, "<UTCTiming") != 1 || !strings.Contains(text, "2026-01-01T00:00:00Z") {
+		t.Fatalf("direct timing not preserved exclusively: %q", text)
+	}
+	for _, forbidden := range []string{"not-a-timestamp", "169.254.169.254", "pool.ntp.org", "urn:example:custom", "metadata.example.test"} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("rewritten manifest still carries %q: %q", forbidden, text)
+		}
+	}
+}
+
+// TestDASHHEADRejectsEncodedManifest pins the HEAD half of Wave-7 R2-C1: a
+// HEAD probe must not answer 200 for a DASH manifest whose body the GET path
+// would refuse to decode, because that response advertises a manifest the
+// relay never inspected.
+func TestDASHHEADRejectsEncodedManifest(t *testing.T) {
+	const manifest = `<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic"><Period/></MPD>`
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", dashMediaType)
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = io.WriteString(w, manifest)
+	}))
+	defer origin.Close()
+	relay := NewRelayServer(false)
+	defer relay.Close()
+	sess, err := relay.StartNativeProxySession(t.Context(), StreamOptions{
+		URL: origin.URL + "/manifest.mpd", DisableSystemProxy: true, HTTPClient: origin.Client(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodHead, sess.LocalURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := origin.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("encoded DASH HEAD = HTTP %d; want 502", resp.StatusCode)
+	}
+}

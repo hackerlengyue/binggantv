@@ -222,6 +222,7 @@ func Run(ctx context.Context, cfg Config, onProgress func(Progress)) ([]Result, 
 		}
 	}
 	probeProxy := cfg.ProxyURL
+	var probeBridge *scanProxyBridge
 	if cfg.Mode == ModeEnhanced && strings.TrimSpace(cfg.ProxyURL) != "" {
 		// Reject a proxy that FFprobe cannot honor before the shared bridge starts and
 		// before PhaseRunning is reported. Otherwise every candidate would fail with a
@@ -230,15 +231,23 @@ func Run(ctx context.Context, cfg Config, onProgress func(Progress)) ([]Result, 
 		if proxyErr := validateScanProxyForStreams(cfg.ProxyURL, streamURLs); proxyErr != nil {
 			return nil, PhaseIdle, proxyErr
 		}
-		// FFprobe only understands plain HTTP proxy environment variables. SOCKS5 and
-		// HTTPS proxies are bridged through one loopback listener for the whole scan
-		// instead of starting (and tearing down) a listener for every candidate.
-		localProxy, closeBridge, bridgeErr := startSharedScanProxyBridge(cfg.ProxyURL)
-		if bridgeErr != nil {
-			return nil, PhaseIdle, bridgeErr
+		normalizedProxy, proxyErr := scanProxyURL(cfg.ProxyURL)
+		if proxyErr != nil {
+			return nil, PhaseIdle, &ConfigurationError{
+				Reason: ConfigurationReasonInvalidProxy,
+				Detail: fmt.Sprintf("invalid scan proxy: %v", proxyErr),
+				Err:    proxyErr,
+			}
 		}
-		defer closeBridge()
-		probeProxy = localProxy
+		// Go HTTP clients speak SOCKS5/HTTPS proxies natively, so they receive
+		// the original normalized proxy. Only FFprobe, which understands just a
+		// plain HTTP proxy environment, needs the loopback bridge — and only
+		// when it connects directly. That bridge is created lazily on first use
+		// so a scan whose probes all use the Go relay never starts one, and its
+		// ephemeral URL is never inserted into the process-wide transport pool.
+		probeProxy = normalizedProxy.String()
+		probeBridge = newScanProxyBridge(probeProxy)
+		defer probeBridge.Close()
 	}
 	progress.setPhase(PhaseRunning)
 
@@ -266,6 +275,7 @@ func Run(ctx context.Context, cfg Config, onProgress func(Progress)) ([]Result, 
 				} else {
 					meta, err = probeMediaWithScanOptions(probeCtx, ffprobe, streamURLs[i], wireUA, cfg.Headers, scanProbeOptions{
 						proxyURL:           probeProxy,
+						proxyBridge:        probeBridge,
 						disableSystemProxy: cfg.DisableSystemProxy,
 						rtspOverTCP:        cfg.RTSPOverTCP,
 						fast:               true,
@@ -368,6 +378,55 @@ func validateScanProxyForStreams(rawProxyURL string, streamURLs []*url.URL) *Con
 		}
 	}
 	return nil
+}
+
+// scanProxyBridge lazily starts the single loopback HTTP bridge FFprobe needs
+// for proxy schemes it cannot speak (SOCKS5 and HTTPS). Go HTTP upstream
+// clients use the original normalized proxy directly and never touch it, so a
+// scan whose probes all traverse the loopback relay neither starts a bridge
+// nor inserts its ephemeral URL into the process-wide transport pool.
+type scanProxyBridge struct {
+	raw   string
+	once  sync.Once
+	mu    sync.Mutex
+	local string
+	stop  func()
+	err   error
+}
+
+func newScanProxyBridge(raw string) *scanProxyBridge {
+	return &scanProxyBridge{raw: raw}
+}
+
+// open returns the loopback proxy URL for direct FFprobe attempts, starting
+// the shared bridge on first use.
+func (b *scanProxyBridge) open() (string, error) {
+	if b == nil {
+		return "", nil
+	}
+	b.once.Do(func() {
+		local, stop, err := startSharedScanProxyBridge(b.raw)
+		b.mu.Lock()
+		b.local, b.stop, b.err = local, stop, err
+		b.mu.Unlock()
+	})
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.local, b.err
+}
+
+// Close stops the bridge if it was ever started.
+func (b *scanProxyBridge) Close() {
+	if b == nil {
+		return
+	}
+	b.mu.Lock()
+	stop := b.stop
+	b.stop = nil
+	b.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
 }
 
 // startSharedScanProxyBridge starts the single loopback HTTP bridge that serves every

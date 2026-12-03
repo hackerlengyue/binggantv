@@ -649,4 +649,85 @@ extension SubtitleReliabilityTests {
         #expect(part.start == 2 && part.end == 5)
         #expect(part.text?.string == "Hello")
     }
+
+    @Test func assCommentAndNonDialogueEventsNeverBecomeVisibleCues() throws {
+        let subtitle = KSSubtitle()
+        try subtitle.parse(data: Data("""
+        [Script Info]
+        ScriptType: v4.00+
+        [Events]
+        Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+        Comment: 0,0:00:01.00,0:00:05.00,Default,,0,0,0,,Hidden note
+        Picture: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,,image.png
+        Sound: 0,0:00:00.00,0:00:00.00,Default,,0,0,0,,sound.wav
+        Dialogue: 0,0:00:02.00,0:00:03.00,Default,,0,0,0,,Visible
+        """.utf8))
+        #expect(subtitle.parts.map { $0.text?.string } == ["Visible"])
+        #expect(subtitle.parts.map(\.start) == [2])
+    }
+
+    @Test func assInlineBoldUsesFontWeightAndSurvivesParentTags() throws {
+        let base = try #require(NSFont(name: "Helvetica", size: 20))
+        var position = TextPosition()
+        let text = "{\\b1}A{\\bord2\\blur2}B".build(textPosition: &position, attributed: [.font: base])
+        let first = text.attributes(at: 0, effectiveRange: nil)
+        // Bold is a weight, not a horizontal expansion.
+        #expect(first[.expansion] == nil)
+        #expect((first[.font] as? NSFont)?.fontDescriptor.symbolicTraits.contains(.bold) == true)
+        // `\bord` and `\blur` are not `\b`: B must stay bold.
+        let second = text.attributes(at: text.length - 1, effectiveRange: nil)
+        #expect((second[.font] as? NSFont)?.fontDescriptor.symbolicTraits.contains(.bold) == true)
+    }
+
+    @Test func assAdjacentOverrideBlocksAndFullTagNamesKeepEarlierStyles() throws {
+        let base = try #require(NSFont(name: "Helvetica", size: 20))
+        var position = TextPosition()
+        let adjacent = "{\\b1}{\\i1}both".build(textPosition: &position, attributed: [.font: base])
+        let attributes = adjacent.attributes(at: 0, effectiveRange: nil)
+        #expect((attributes[.font] as? NSFont)?.fontDescriptor.symbolicTraits.contains(.bold) == true)
+        #expect((attributes[.obliqueness] as? NSNumber)?.doubleValue == 1)
+
+        // `\clip(...)` used to be read as `\c` and cleared the colour.
+        var clipPosition = TextPosition()
+        let clip = "{\\c&H0000FF&}red{\\clip(0,0,10,10)}kept"
+            .build(textPosition: &clipPosition)
+        let red = clip.attributes(at: 0, effectiveRange: nil)
+        let kept = clip.attributes(at: clip.length - 1, effectiveRange: nil)
+        #expect(red[.foregroundColor] != nil)
+        #expect((kept[.foregroundColor] as? NSColor) == (red[.foregroundColor] as? NSColor))
+    }
+
+    @Test func assFontNameAloneChangesTheFace() throws {
+        let base = try #require(NSFont(name: "Helvetica", size: 20))
+        var position = TextPosition()
+        let text = "{\\fnCourier}text".build(textPosition: &position, attributed: [.font: base])
+        let font = try #require(text.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
+        #expect(font.fontName.contains("Courier"))
+        #expect(font.pointSize == 20)
+    }
+
+    @Test func assFontNamePreservesInheritedBoldUntilCleared() throws {
+        let base = try #require(NSFont(name: "Courier", size: 20))
+        var position = TextPosition()
+        let text = "{\\b1}A{\\fnHelvetica}B{\\b0}C".build(textPosition: &position, attributed: [.font: base])
+        #expect(text.string == "ABC")
+        let fontA = try #require(text.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
+        let fontB = try #require(text.attribute(.font, at: 1, effectiveRange: nil) as? NSFont)
+        let fontC = try #require(text.attribute(.font, at: 2, effectiveRange: nil) as? NSFont)
+        #expect(fontA.fontDescriptor.symbolicTraits.contains(.bold))
+        #expect(fontB.fontName.contains("Helvetica"))
+        #expect(fontB.fontDescriptor.symbolicTraits.contains(.bold))
+        #expect(fontC.fontName.contains("Helvetica"))
+        #expect(!fontC.fontDescriptor.symbolicTraits.contains(.bold))
+
+        // Style-level bold must also survive an inline `\fn` face change.
+        let boldStyle = ["Fontname": "Courier", "Fontsize": "18", "Bold": "1"].parseASSStyle()
+        var stylePosition = TextPosition()
+        let styled = "A{\\fnHelvetica}B{\\b0}C".build(textPosition: &stylePosition, attributed: boldStyle.attrs)
+        let styledB = try #require(styled.attribute(.font, at: 1, effectiveRange: nil) as? NSFont)
+        let styledC = try #require(styled.attribute(.font, at: 2, effectiveRange: nil) as? NSFont)
+        #expect(styledB.fontName.contains("Helvetica"))
+        #expect(styledB.fontDescriptor.symbolicTraits.contains(.bold))
+        #expect(!styledC.fontDescriptor.symbolicTraits.contains(.bold))
+    }
 }

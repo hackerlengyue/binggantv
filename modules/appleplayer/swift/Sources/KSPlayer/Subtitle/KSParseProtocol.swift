@@ -105,6 +105,14 @@ public class AssParse: KSParseProtocol {
         let isDialogue = line.prefix("Dialogue:".count).lowercased() == "dialogue:"
         if isDialogue {
             line = line.dropFirst("Dialogue:".count)
+        } else if let colon = line.firstIndex(of: ":"),
+                  !line[..<colon].isEmpty,
+                  line[..<colon].allSatisfy({ $0.isLetter })
+        {
+            // `[Events]` also carries Comment/Picture/Sound/Movie/Command
+            // rows. Parsed as an FFmpeg rectangle they produced a visible cue
+            // at t=0; only Dialogue (and prefix-free libass rectangles) render.
+            return nil
         }
         let keys = isDialogue ? eventKeys : eventKeys.enumerated().compactMap { $0.offset == 1 ? nil : $0.element }
         guard !keys.isEmpty else { return nil }
@@ -175,14 +183,53 @@ private func assMargin(_ value: String?, inheritsOnZero: Bool = false) -> CGFloa
     return assClamped(margin, to: 0 ... 4096)
 }
 
+/// ASS booleans are `0`/`1`, and some writers use `-1` for true.
+private func assFlag(_ value: String?) -> Bool {
+    guard let value = value?.trimmingCharacters(in: .whitespaces).lowercased() else { return false }
+    return value == "1" || value == "-1" || value == "true"
+}
+
+/// ASS bold is a font weight, not the horizontal expansion the parser used to
+/// set: `.expansion` stretched the glyphs instead of thickening them.
+private func assBoldFont(_ font: UIFont, bold: Bool) -> UIFont {
+    var traits = font.fontDescriptor.symbolicTraits
+    if bold {
+        traits.insert(.traitBold)
+    } else {
+        traits.remove(.traitBold)
+    }
+    #if canImport(UIKit)
+    guard let descriptor = font.fontDescriptor.withSymbolicTraits(traits) else {
+        return bold ? UIFont.boldSystemFont(ofSize: font.pointSize) : UIFont.systemFont(ofSize: font.pointSize)
+    }
+    return UIFont(descriptor: descriptor, size: font.pointSize)
+    #else
+    let descriptor = font.fontDescriptor.withSymbolicTraits(traits)
+    guard let resolved = UIFont(descriptor: descriptor, size: font.pointSize) else {
+        return bold ? UIFont.boldSystemFont(ofSize: font.pointSize) : UIFont.systemFont(ofSize: font.pointSize)
+    }
+    return resolved
+    #endif
+}
+
 // swiftlint:disable cyclomatic_complexity
 extension String {
     func build(textPosition: inout TextPosition, attributed: [NSAttributedString.Key: Any]? = nil) -> NSAttributedString {
         let lineCodes = splitStyle()
         let attributedStr = NSMutableAttributedString()
         var attributed = attributed ?? [:]
+        // Track active bold independently of the resolved font so `\fn` changes
+        // preserve inherited bold from the base style or an earlier `\b1`.
+        var activeBold: Bool? = ((attributed[.font] as? UIFont)?.fontDescriptor.symbolicTraits.contains(.traitBold) == true) ? true : nil
         for lineCode in lineCodes {
-            attributedStr.append(lineCode.0.parseStyle(attributes: &attributed, style: lineCode.1, textPosition: &textPosition))
+            attributedStr.append(
+                lineCode.0.parseStyle(
+                    attributes: &attributed,
+                    style: lineCode.1,
+                    textPosition: &textPosition,
+                    activeBold: &activeBold
+                )
+            )
         }
         return attributedStr
     }
@@ -191,14 +238,27 @@ extension String {
         let scanner = Scanner(string: self)
         scanner.charactersToBeSkipped = nil
         var result = [(String, String?)]()
-        var sytle: String?
+        var style: String?
         while !scanner.isAtEnd {
             let start = scanner.currentIndex
             if scanner.scanString("{") != nil {
-                sytle = scanner.scanUpToString("}")
+                let block = scanner.scanUpToString("}") ?? ""
                 _ = scanner.scanString("}")
+                // Adjacent override blocks with no text between them apply
+                // together: `{\b1}{\i1}x` used to keep only the last block, so
+                // its bold was lost and later blocks could also clear earlier
+                // tags by replacing the style string.
+                if let existing = style {
+                    style = block.isEmpty ? existing : existing + "\\" + block
+                } else {
+                    style = block
+                }
             } else if let text = scanner.scanUpToString("{") {
-                result.append((text, sytle))
+                result.append((text, style))
+                // Attribute state carries over through `attributes`, so the
+                // next block only needs its own tags; keeping them all would
+                // re-parse every earlier tag for each karaoke segment.
+                style = nil
             }
             guard scanner.currentIndex > start else { break }
         }
@@ -206,36 +266,75 @@ extension String {
     }
 
     func parseStyle(attributes: inout [NSAttributedString.Key: Any], style: String?, textPosition: inout TextPosition) -> NSAttributedString {
+        var activeBold: Bool? = ((attributes[.font] as? UIFont)?.fontDescriptor.symbolicTraits.contains(.traitBold) == true) ? true : nil
+        return parseStyle(attributes: &attributes, style: style, textPosition: &textPosition, activeBold: &activeBold)
+    }
+
+    private func parseStyle(
+        attributes: inout [NSAttributedString.Key: Any],
+        style: String?,
+        textPosition: inout TextPosition,
+        activeBold: inout Bool?
+    ) -> NSAttributedString {
         guard let style else {
             return NSAttributedString(string: self, attributes: attributes)
         }
         var fontName: String?
         var fontSize: CGFloat?
+        var bold: Bool?
         let subStyleArr = style.components(separatedBy: "\\")
         var shadow = attributes[.shadow] as? NSShadow
         for item in subStyleArr {
-            let itemStr = item.replacingOccurrences(of: " ", with: "")
-            let scanner = Scanner(string: itemStr)
-            let char = scanner.scanCharacter()
-            switch char {
+            let scanner = Scanner(string: item)
+            scanner.charactersToBeSkipped = nil
+            guard let head = scanner.scanCharacter() else { continue }
+            func rest() -> Substring {
+                item[scanner.currentIndex...]
+            }
+            // Match the whole tag name, not just its first letter: `\bord`
+            // and `\blur` are not `\b` (they used to clear the bold state),
+            // `\clip` is not `\c` (it cleared the colour), and `\iclip` is
+            // not `\i`.
+            switch head {
             case "a":
-                let char = scanner.scanCharacter()
-                if char == "n" {
+                if scanner.scanString("n") != nil {
                     textPosition.ass(alignment: scanner.scanUpToCharacters(from: .newlines))
                 }
             case "b":
-                attributes[.expansion] = assClamped(scanner.scanDouble(), to: -4 ... 4)
+                let tail = rest()
+                // `\b` (bold/weight). `\bord`, `\blur` and `\be` continue with
+                // a letter and are handled (ignored) elsewhere.
+                if tail.isEmpty {
+                    bold = true
+                } else if tail.first == "+" || tail.first == "-" || tail.first?.isNumber == true,
+                          let weight = scanner.scanDouble()
+                {
+                    bold = weight > 0
+                }
             case "c":
-                attributes[.foregroundColor] = scanner.scanUpToCharacters(from: .newlines).flatMap(UIColor.init(assColor:))
+                let tail = rest()
+                if tail.first == "&" || tail.first?.isHexDigit == true {
+                    let color = scanner.scanUpToCharacters(from: .newlines)?
+                        .trimmingCharacters(in: .whitespaces)
+                    attributes[.foregroundColor] = color.flatMap(UIColor.init(assColor:))
+                }
             case "f":
-                let char = scanner.scanCharacter()
-                if char == "n" {
-                    fontName = scanner.scanUpToCharacters(from: .newlines)
-                } else if char == "s" {
+                switch scanner.scanCharacter() {
+                case "n":
+                    // Font names may contain spaces; trim only the edges.
+                    let name = scanner.scanUpToCharacters(from: .newlines)?
+                        .trimmingCharacters(in: .whitespaces) ?? ""
+                    fontName = name.isEmpty ? nil : name
+                case "s":
                     fontSize = scanner.scanDouble().flatMap(assFontSize)
+                default:
+                    break
                 }
             case "i":
-                attributes[.obliqueness] = assClamped(scanner.scanDouble(), to: -4 ... 4)
+                let tail = rest()
+                if tail.isEmpty || tail.first == "+" || tail.first == "-" || tail.first?.isNumber == true {
+                    attributes[.obliqueness] = assClamped(scanner.scanDouble(), to: -4 ... 4)
+                }
             case "s":
                 if scanner.scanString("had") != nil {
                     if let size = assClamped(scanner.scanDouble(), to: 0 ... 100) {
@@ -245,22 +344,29 @@ extension String {
                     }
                     attributes[.shadow] = shadow
                 } else {
-                    attributes[.strikethroughStyle] = scanner.scanInt()
+                    let tail = rest()
+                    if tail.isEmpty || tail.first == "+" || tail.first == "-" || tail.first?.isNumber == true {
+                        attributes[.strikethroughStyle] = scanner.scanInt()
+                    }
                 }
             case "u":
-                attributes[.underlineStyle] = scanner.scanInt()
+                let tail = rest()
+                if tail.isEmpty || tail.first == "+" || tail.first == "-" || tail.first?.isNumber == true {
+                    attributes[.underlineStyle] = scanner.scanInt()
+                }
             case "1", "2", "3", "4":
-                let twoChar = scanner.scanCharacter()
-                if twoChar == "c" {
-                    let color = scanner.scanUpToCharacters(from: .newlines).flatMap(UIColor.init(assColor:))
-                    if char == "1" {
+                if scanner.scanString("c") != nil {
+                    let colorString = scanner.scanUpToCharacters(from: .newlines)?
+                        .trimmingCharacters(in: .whitespaces)
+                    let color = colorString.flatMap(UIColor.init(assColor:))
+                    if head == "1" {
                         attributes[.foregroundColor] = color
-                    } else if char == "2" {
+                    } else if head == "2" {
                         // 还不知道这个要设置到什么颜色上
 //                        attributes[.backgroundColor] = color
-                    } else if char == "3" {
+                    } else if head == "3" {
                         attributes[.strokeColor] = color
-                    } else if char == "4" {
+                    } else if head == "4" {
                         shadow = shadow ?? NSShadow()
                         shadow?.shadowColor = color
                         attributes[.shadow] = shadow
@@ -270,13 +376,39 @@ extension String {
                 break
             }
         }
-        if let fontSize {
-            if let fontName {
-                attributes[.font] = UIFont(name: fontName, size: fontSize) ?? UIFont.systemFont(ofSize: fontSize)
-            } else if let font = attributes[.font] as? UIFont {
-                attributes[.font] = UIFont(descriptor: font.fontDescriptor, size: fontSize) ?? UIFont.systemFont(ofSize: fontSize)
+        if let bold {
+            activeBold = bold
+        }
+        let font = attributes[.font] as? UIFont
+        if let fontName {
+            // `\fn` alone must still change the face, keeping the inherited
+            // size and active bold state; it used to require `\fs` and drop `\b1`.
+            let size = fontSize ?? font?.pointSize ?? UIFont.systemFontSize
+            var resolved = UIFont(name: fontName, size: size) ?? UIFont.systemFont(ofSize: size)
+            if let effectiveBold = bold ?? activeBold {
+                resolved = assBoldFont(resolved, bold: effectiveBold)
+            }
+            attributes[.font] = resolved
+        } else if let fontSize {
+            var resolved: UIFont
+            if let current = font {
+                #if canImport(UIKit)
+                resolved = UIFont(descriptor: current.fontDescriptor, size: fontSize)
+                #else
+                resolved = UIFont(descriptor: current.fontDescriptor, size: fontSize) ?? UIFont.systemFont(ofSize: fontSize)
+                #endif
             } else {
-                attributes[.font] = UIFont.systemFont(ofSize: fontSize)
+                resolved = UIFont.systemFont(ofSize: fontSize)
+            }
+            if let effectiveBold = bold ?? activeBold {
+                resolved = assBoldFont(resolved, bold: effectiveBold)
+            }
+            attributes[.font] = resolved
+        } else if let bold {
+            if let font {
+                attributes[.font] = assBoldFont(font, bold: bold)
+            } else if bold {
+                attributes[.font] = UIFont.boldSystemFont(ofSize: UIFont.systemFontSize)
             }
         }
         return NSAttributedString(string: self, attributes: attributes)
@@ -304,8 +436,14 @@ public extension [String: String] {
         if let assColor = self["PrimaryColour"] {
             attributes[.foregroundColor] = UIColor(assColor: assColor)
         }
-        if self["Bold"] == "1" {
-            attributes[.expansion] = 1
+        if assFlag(self["Bold"]) {
+            // Bold is a font weight. Writing `.expansion` stretched the glyphs
+            // horizontally and never made them heavier.
+            if let font = attributes[.font] as? UIFont {
+                attributes[.font] = assBoldFont(font, bold: true)
+            } else if let fontSize = self["Fontsize"].flatMap(Double.init).flatMap(assFontSize) {
+                attributes[.font] = UIFont.boldSystemFont(ofSize: fontSize)
+            }
         }
         if self["Italic"] == "1" {
             attributes[.obliqueness] = 1

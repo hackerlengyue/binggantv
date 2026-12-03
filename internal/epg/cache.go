@@ -1338,7 +1338,14 @@ func hasProgrammeInInterval(programs []Programme, start, end time.Time) bool {
 		if p.Start.IsZero() || !p.Start.Before(end) {
 			continue
 		}
-		if stop := EffectiveStopSorted(programs, i); !stop.IsZero() && !stop.After(start) {
+		stop := EffectiveStopSorted(programs, i)
+		if stop.IsZero() {
+			// A final open-ended row only overlaps the interval containing its
+			// own start; without this bound it would match every later day.
+			if p.Start.Before(start) {
+				continue
+			}
+		} else if !stop.After(start) {
 			continue
 		}
 		return true

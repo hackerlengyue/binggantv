@@ -6,7 +6,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"syscall"
 	"time"
@@ -14,7 +13,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func lockThumbCacheFileContext(ctx context.Context, path string) (func(), func(), error) {
+func lockThumbCacheFileContext(ctx context.Context, path string) (func(), func() (thumbCacheDirStamp, bool), error) {
 	if err := ctx.Err(); err != nil {
 		return nil, nil, err
 	}
@@ -43,12 +42,29 @@ func lockThumbCacheFileContext(ctx context.Context, path string) (func(), func()
 				_ = f.Close()
 				return nil, nil, ctxErr
 			}
-			// touch records a committed mutation for other processes: the lock
-			// file only grows while its holder changes the cache directory.
-			touch := func() {
-				if _, err := f.Seek(0, io.SeekEnd); err == nil {
-					_, _ = f.Write([]byte{0})
+			// touch records a committed mutation for other processes: the holder
+			// overwrites a fixed-width monotonic generation token at offset 0, so
+			// the observable state always changes and the file never grows past
+			// thumbCacheLockTokenSize. The token is read back through this
+			// descriptor, which always reflects the write.
+			touch := func() (thumbCacheDirStamp, bool) {
+				var cur thumbCacheLockToken
+				n, readErr := f.ReadAt(cur[:], 0)
+				have := readErr == nil && n == len(cur)
+				next := nextThumbCacheLockToken(cur, have)
+				if _, err := unix.Pwrite(int(f.Fd()), next[:], 0); err != nil {
+					return thumbCacheDirStamp{}, false
 				}
+				// Legacy holders appended bytes; clamp any such file back to the
+				// fixed token width so this metadata file stays bounded.
+				if err := f.Truncate(thumbCacheLockTokenSize); err != nil {
+					return thumbCacheDirStamp{}, false
+				}
+				info, err := f.Stat()
+				if err != nil {
+					return thumbCacheDirStamp{}, false
+				}
+				return thumbCacheDirStamp{modTime: info.ModTime(), size: info.Size(), token: next}, true
 			}
 			return func() { _ = f.Close() }, touch, nil
 		}

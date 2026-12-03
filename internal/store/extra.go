@@ -595,8 +595,17 @@ func (s *Store) saveUserProxy(p model.UserProxy) (model.UserProxy, error) {
 		p.CreatedAt = time.Now()
 	}
 	p.Type = strings.ToUpper(strings.TrimSpace(p.Type))
-	if p.Type != "SOCKS5" {
+	switch p.Type {
+	case "":
+		// Callers that predate typed proxies leave Type empty; keep the historical default.
 		p.Type = "HTTP"
+	case "HTTP", "HTTPS", "SOCKS5", "SOCKS5H":
+		// Every supported type is stored verbatim so URLString keeps HTTPS off plaintext
+		// HTTP and preserves SOCKS5H's remote-DNS semantics.
+	default:
+		// Silently rewriting an unsupported type to HTTP would downgrade a TLS/SOCKS
+		// proxy to a plaintext or wrong-protocol route.
+		return model.UserProxy{}, errors.New("无效代理类型")
 	}
 	host, err := normalizeAndValidateUserProxyHost(p.Host)
 	if err != nil {
@@ -614,8 +623,13 @@ func (s *Store) saveUserProxy(p model.UserProxy) (model.UserProxy, error) {
 	}
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return model.UserProxy{}, err
+	}
+	defer tx.Rollback()
 	var createdUnix int64
-	err = s.db.QueryRow(
+	err = tx.QueryRow(
 		`INSERT INTO user_proxies (id, name, proxy_type, host, port, username, password, seq, created_at)
 		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(id) DO UPDATE SET
@@ -631,6 +645,28 @@ func (s *Store) saveUserProxy(p model.UserProxy) (model.UserProxy, error) {
 	).Scan(&createdUnix)
 	if err != nil {
 		return model.UserProxy{}, err
+	}
+	// ui_state_v1 caches the selected proxy's resolved address. The row updated
+	// above is the source of truth, so drop the cached copy in the same
+	// transaction: it would otherwise keep the previous (rotated-out) password
+	// in plaintext and make ExportBackup reject settings it reads as
+	// credential-bearing.
+	addrCleared, err := clearSelectedProxyAddrTx(tx, p.ID)
+	if err != nil {
+		return model.UserProxy{}, err
+	}
+	var nextRev uint64
+	if addrCleared {
+		nextRev, err = bumpUIStateRevisionTx(tx)
+		if err != nil {
+			return model.UserProxy{}, err
+		}
+	}
+	if err := s.finishSensitiveWrite(tx.Commit()); err != nil {
+		return model.UserProxy{}, err
+	}
+	if addrCleared {
+		s.recordSettingsVersion(nextRev)
 	}
 	p.CreatedAt = time.Unix(createdUnix, 0)
 	// user_proxies holds proxy usernames and passwords in plaintext; keep the WAL sidecars
@@ -689,6 +725,36 @@ func ClearDeletedGlobalProxy(raw, deletedID string) (string, bool, error) {
 // all occurrences keeps last-non-null-key-wins decoding cleared even when the blob repeats a
 // name; both spellings of a case-variant duplicate are rewritten.
 func clearDeletedGlobalProxyJSON(raw string) (string, bool, error) {
+	return rewriteUIStateMembers(raw, map[string]string{
+		"selectproxyid":   `""`,
+		"usecustomproxy":  `false`,
+		"customproxyaddr": `""`,
+	})
+}
+
+// clearSelectedProxyAddr removes the cached address from a persisted
+// ui_state_v1 object when (and only when) it selects selectedID. The named
+// user_proxies record is the sole source of truth for the selected proxy's
+// address: a cached copy goes stale as soon as the proxy is edited, keeps the
+// rotated-out password in plaintext, and makes ExportBackup reject settings it
+// reads as credential-bearing. The selection itself is left untouched.
+func clearSelectedProxyAddr(raw, selectedID string) (string, bool, error) {
+	selectedID = strings.TrimSpace(selectedID)
+	if selectedID == "" {
+		return raw, false, nil
+	}
+	effective, ok := effectiveSelectedProxyID(raw)
+	if !ok || effective != selectedID {
+		return raw, false, nil
+	}
+	return rewriteUIStateMembers(raw, map[string]string{"customproxyaddr": `""`})
+}
+
+// rewriteUIStateMembers replaces the named top-level ui_state_v1 members with
+// the supplied JSON literals, preserving every other byte (including member
+// order and duplicate or case-variant keys, which are all rewritten). The
+// caller's map keys are lower-case member names.
+func rewriteUIStateMembers(raw string, replacements map[string]string) (string, bool, error) {
 	pos := skipJSONSpace(raw, 0)
 	if pos >= len(raw) || raw[pos] != '{' {
 		return raw, false, nil
@@ -725,20 +791,14 @@ func clearDeletedGlobalProxyJSON(raw string) (string, bool, error) {
 		if !ok {
 			return raw, false, nil
 		}
-		replacement := ""
-		switch {
-		case strings.EqualFold(member, "selectProxyID"):
-			replacement = `""`
-		case strings.EqualFold(member, "useCustomProxy"):
-			replacement = `false`
-		case strings.EqualFold(member, "customProxyAddr"):
-			replacement = `""`
-		}
-		if replacement != "" {
-			out.WriteString(raw[last:valueStart])
-			out.WriteString(replacement)
-			last = valueEnd
-			changed = true
+		for name, replacement := range replacements {
+			if strings.EqualFold(member, name) && raw[valueStart:valueEnd] != replacement {
+				out.WriteString(raw[last:valueStart])
+				out.WriteString(replacement)
+				last = valueEnd
+				changed = true
+				break
+			}
 		}
 		pos = skipJSONSpace(raw, valueEnd)
 		if pos >= len(raw) {
@@ -837,6 +897,28 @@ func skipJSONValue(raw string, i int) (int, bool) {
 	}
 }
 
+// clearSelectedProxyAddrTx clears the cached address of selectedID from
+// ui_state_v1 inside the caller's transaction. It reports whether the blob
+// changed.
+func clearSelectedProxyAddrTx(tx *sql.Tx, selectedID string) (bool, error) {
+	var raw string
+	err := tx.QueryRow(`SELECT v FROM kv_settings WHERE k = ?`, uiStateSettingKey).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	updated, changed, err := clearSelectedProxyAddr(raw, selectedID)
+	if err != nil || !changed {
+		return false, err
+	}
+	if _, err := tx.Exec(`UPDATE kv_settings SET v = ? WHERE k = ?`, updated, uiStateSettingKey); err != nil {
+		return false, fmt.Errorf("clear selected proxy address: %w", err)
+	}
+	return true, nil
+}
+
 // clearDeletedGlobalProxyTx drops a persisted global-proxy selection that still names the
 // proxy being deleted, inside the same transaction as the delete. On startup the app resolves
 // selectProxyID against the named-proxy table and falls back to the cached customProxyAddr
@@ -893,12 +975,6 @@ func (s *Store) DeleteUserProxyWithRevs(id string) (map[string]int64, error) {
 		return nil, err
 	}
 
-	type rowItem struct {
-		cfgID        string
-		proxyID      string
-		channelsJSON string
-		lastPlayJSON string
-	}
 	// Generated IDs occur verbatim at every JSON nesting level. Other IDs
 	// may be escaped several times inside alternate routes. For those,
 	// find the stable field name and compare its decoded value below.
@@ -911,34 +987,58 @@ func (s *Store) DeleteUserProxyWithRevs(id string) (map[string]int64, error) {
 	}
 	const matchChannels = "instr(channels_json, ?1) > 0"
 	const matchLastPlay = "instr(last_play_json, ?1) > 0"
-	rows, err := tx.Query(
-		`SELECT id, proxy_id,
-		        CASE WHEN `+matchChannels+` THEN channels_json ELSE '' END,
-		        CASE WHEN `+matchLastPlay+` THEN last_play_json ELSE '' END
-		 FROM configs LEFT JOIN config_last_play lp ON lp.config_id=configs.id
-		 WHERE proxy_id = ?2 OR `+matchChannels+` OR `+matchLastPlay, needle, id,
+	// Collect only the candidate IDs first: a config row can carry a multi-MB
+	// channels_json, and the old single query materialized every matching row's
+	// JSON before the transaction did any work. Each candidate is then fetched
+	// and scrubbed one at a time inside the same transaction, so peak memory is
+	// one row regardless of how many configs reference the proxy.
+	idRows, err := tx.Query(
+		`SELECT id FROM configs LEFT JOIN config_last_play lp ON lp.config_id=configs.id
+		 WHERE proxy_id = ?2 OR `+matchChannels+` OR `+matchLastPlay,
+		needle, id,
 	)
 	if err != nil {
 		return nil, err
 	}
-	var items []rowItem
-	for rows.Next() {
-		var it rowItem
-		if err := rows.Scan(&it.cfgID, &it.proxyID, &it.channelsJSON, &it.lastPlayJSON); err != nil {
-			_ = rows.Close()
+	var candidateIDs []string
+	for idRows.Next() {
+		var cfgID string
+		if err := idRows.Scan(&cfgID); err != nil {
+			_ = idRows.Close()
 			return nil, err
 		}
-		items = append(items, it)
+		candidateIDs = append(candidateIDs, cfgID)
 	}
-	if err := rows.Close(); err != nil {
+	if err := idRows.Close(); err != nil {
 		return nil, err
 	}
-	if err := rows.Err(); err != nil {
+	if err := idRows.Err(); err != nil {
 		return nil, err
 	}
 
 	updatedRevs := make(map[string]int64)
-	for _, it := range items {
+	for _, cfgID := range candidateIDs {
+		type rowItem struct {
+			cfgID        string
+			proxyID      string
+			channelsJSON string
+			lastPlayJSON string
+		}
+		var it rowItem
+		err := tx.QueryRow(
+			`SELECT id, proxy_id,
+			        CASE WHEN `+matchChannels+` THEN channels_json ELSE '' END,
+			        CASE WHEN `+matchLastPlay+` THEN last_play_json ELSE '' END
+			 FROM configs LEFT JOIN config_last_play lp ON lp.config_id=configs.id
+			 WHERE configs.id = ?2`,
+			needle, cfgID,
+		).Scan(&it.cfgID, &it.proxyID, &it.channelsJSON, &it.lastPlayJSON)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
 		changed := false
 		nextProxyID := it.proxyID
 		if nextProxyID == id {
@@ -946,6 +1046,7 @@ func (s *Store) DeleteUserProxyWithRevs(id string) (map[string]int64, error) {
 			changed = true
 		}
 		nextChannelsJSON := it.channelsJSON
+		channelsChanged := false
 		if nextChannelsJSON != "" {
 			var chs []model.Channel
 			if uErr := json.Unmarshal([]byte(nextChannelsJSON), &chs); uErr == nil {
@@ -958,6 +1059,7 @@ func (s *Store) DeleteUserProxyWithRevs(id string) (map[string]int64, error) {
 				if chChanged {
 					if raw, mErr := json.Marshal(chs); mErr == nil {
 						nextChannelsJSON = string(raw)
+						channelsChanged = true
 						changed = true
 					}
 				}
@@ -989,12 +1091,17 @@ func (s *Store) DeleteUserProxyWithRevs(id string) (map[string]int64, error) {
 				return nil, err
 			}
 		}
-		if it.channelsJSON == "" {
-			err = tx.QueryRow(`UPDATE configs SET proxy_id=?,rev=rev+1 WHERE id=? RETURNING rev`, nextProxyID, it.cfgID).Scan(&newRev)
-		} else {
-			err = tx.QueryRow(`UPDATE configs SET proxy_id=?,channels_json=?,rev=rev+1 WHERE id=? RETURNING rev`, nextProxyID, nextChannelsJSON, it.cfgID).Scan(&newRev)
+		// Include channels_json only when stripping actually changed it: a
+		// metadata-only match (proxy_id) or a false-positive text match must not
+		// rewrite an unchanged multi-MB JSON column.
+		sets := "proxy_id=?,rev=rev+1"
+		args := []any{nextProxyID}
+		if channelsChanged {
+			sets = "proxy_id=?,channels_json=?,rev=rev+1"
+			args = append(args, nextChannelsJSON)
 		}
-		if err != nil {
+		args = append(args, it.cfgID)
+		if err := tx.QueryRow(`UPDATE configs SET `+sets+` WHERE id=? RETURNING rev`, args...).Scan(&newRev); err != nil {
 			return nil, err
 		}
 		updatedRevs[it.cfgID] = newRev
@@ -1283,6 +1390,7 @@ func (s *Store) SaveFusionCalibration(cal model.FusionCalibration) error {
 	if cal.UpdatedAt.IsZero() {
 		cal.UpdatedAt = time.Now()
 	}
+	defer s.tightenSidecarPermissions()
 	_, err := s.db.Exec(
 		`INSERT INTO fusion_calibration (channel_key, video_delay_ms, audio_delay_ms, updated_at)
 		 VALUES (?, ?, ?, ?)
@@ -1292,7 +1400,11 @@ func (s *Store) SaveFusionCalibration(cal model.FusionCalibration) error {
 	return err
 }
 
-// ReorderConfigs transactionally persists seq values matching orderedIDs.
+// ReorderConfigs transactionally persists seq values matching orderedIDs. A row
+// whose seq already equals its target position is left untouched: SQLite still
+// writes a full row version (and fires UPDATE OF triggers) for a same-value
+// UPDATE, so skipping unchanged rows keeps a large drag reorder proportional to
+// the rows that actually moved.
 func (s *Store) ReorderConfigs(orderedIDs []string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -1300,7 +1412,7 @@ func (s *Store) ReorderConfigs(orderedIDs []string) error {
 	}
 	defer tx.Rollback()
 	for i, id := range orderedIDs {
-		if _, err := tx.Exec(`UPDATE configs SET seq = ? WHERE id = ?`, i, id); err != nil {
+		if _, err := tx.Exec(`UPDATE configs SET seq = ? WHERE id = ? AND seq != ?`, i, id, i); err != nil {
 			return err
 		}
 	}

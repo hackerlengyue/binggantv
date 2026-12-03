@@ -1564,3 +1564,253 @@ func TestBackupPlaybackProgressRespectsMergeTimestamp(t *testing.T) {
 		})
 	}
 }
+
+func TestBackupMergeClearsStaleCachedSelectedProxyAddress(t *testing.T) {
+	dst, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+
+	proxy := model.UserProxy{
+		ID: "merge-proxy", Name: "出口", Type: "HTTP",
+		Host: "127.0.0.1", Port: "7890", Username: "alice", Password: "old-pw",
+		CreatedAt: time.Unix(1700000300, 0),
+	}
+	saved, err := dst.SaveUserProxy(proxy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob := `{"selectProxyID":"` + saved.ID + `","useCustomProxy":true,"customProxyAddr":"` + saved.URLString() + `"}`
+	// Seed a legacy cache directly to exercise the rotation repair.
+	if _, err := dst.db.Exec("INSERT INTO kv_settings (k, v) VALUES (?, ?)", uiStateSettingKey, blob); err != nil {
+		t.Fatal(err)
+	}
+
+	payload := secPayload(nil)
+	rotated := saved
+	rotated.Password = "new-pw"
+	payload.UserProxies = []model.UserProxy{rotated}
+	if _, err := dst.ImportBackup(secMarshal(t, payload), BackupRestoreMerge); err != nil {
+		t.Fatalf("merge import: %v", err)
+	}
+
+	raw, ok, err := dst.GetSetting(uiStateSettingKey)
+	if err != nil || !ok {
+		t.Fatalf("ui_state_v1 = (%q, %t, %v)", raw, ok, err)
+	}
+	if strings.Contains(raw, "old-pw") {
+		t.Fatalf("merge kept the target's stale cached credentials: %s", raw)
+	}
+	if !strings.Contains(raw, `"customProxyAddr":""`) {
+		t.Fatalf("merge did not clear the cached address: %s", raw)
+	}
+	if _, err := dst.ExportBackup(); err != nil {
+		t.Fatalf("export after merge: %v", err)
+	}
+}
+
+func TestBackupRejectsNonHTTPRemoteURLForMergeConfig(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	payload := secPayload(nil)
+	payload.Configs = []*model.Config{{
+		ID:        "merge-1",
+		Title:     "合并源",
+		Type:      model.ConfigTypeMerge,
+		RemoteURL: "file:///etc/passwd",
+	}}
+	if _, err := st.ImportBackup(secMarshal(t, payload), BackupRestoreMerge); err == nil ||
+		!strings.Contains(err.Error(), "备份配置 configs[0] 的订阅地址无效") {
+		t.Fatalf("ImportBackup error = %v, want the merge remote URL rejection", err)
+	}
+}
+
+// TestBackupImportPreservesSupportedProxyTypes covers the backup half of the Wave-6
+// TLS-to-plaintext downgrade: an export carrying HTTPS/SOCKS5H proxies must import intact
+// instead of failing the type check or being rewritten to HTTP.
+func TestBackupImportPreservesSupportedProxyTypes(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	payload := secPayload(nil)
+	payload.UserProxies = []model.UserProxy{
+		{ID: "p-http", Name: "http", Type: "http", Host: "proxy.example.com", Port: "8080"},
+		{ID: "p-https", Name: "https", Type: "https", Host: "proxy.example.com", Port: "443"},
+		{ID: "p-socks5", Name: "socks5", Type: "SOCKS5", Host: "proxy.example.com", Port: "1080"},
+		{ID: "p-socks5h", Name: "socks5h", Type: "SOCKS5H", Host: "proxy.example.com", Port: "1080"},
+	}
+	if _, err := st.ImportBackup(secMarshal(t, payload), BackupRestoreReplace); err != nil {
+		t.Fatalf("ImportBackup: %v", err)
+	}
+
+	wantScheme := map[string]string{
+		"p-http":    "http",
+		"p-https":   "https",
+		"p-socks5":  "socks5",
+		"p-socks5h": "socks5h",
+	}
+	proxies, err := st.ListUserProxies()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(proxies) != len(wantScheme) {
+		t.Fatalf("imported proxies = %d, want %d: %+v", len(proxies), len(wantScheme), proxies)
+	}
+	for _, p := range proxies {
+		scheme, ok := wantScheme[p.ID]
+		if !ok {
+			t.Errorf("unexpected imported proxy %+v", p)
+			continue
+		}
+		if p.Type != strings.ToUpper(scheme) {
+			t.Errorf("proxy %s type = %q, want %q", p.ID, p.Type, strings.ToUpper(scheme))
+		}
+		if url := p.URLString(); !strings.HasPrefix(url, scheme+"://") {
+			t.Errorf("proxy %s URLString = %q, want a %s:// scheme", p.ID, url, scheme)
+		}
+	}
+}
+
+func TestBackupOmitsInvalidAggregateRemoteURLs(t *testing.T) {
+	const legacyURL = "file:///tmp/old-list.m3u"
+	st := openBookmarkTestStore(t)
+	for _, typ := range []model.ConfigType{model.ConfigTypeMerge, model.ConfigTypeLike, model.ConfigTypeAll} {
+		id := string(typ)
+		if err := st.SaveConfig(&model.Config{ID: id, Type: typ, RemoteURL: legacyURL}); err != nil {
+			t.Fatal(err)
+		}
+		t.Run("save "+id, func(t *testing.T) {
+			cfg, err := st.GetConfig(id)
+			if err != nil || cfg == nil || cfg.RemoteURL != "" {
+				t.Fatalf("saved aggregate config = %+v, %v, want empty RemoteURL", cfg, err)
+			}
+		})
+		// Simulate a database written by an earlier version.
+		if _, err := st.db.Exec("UPDATE configs SET remote_url = ? WHERE id = ?", legacyURL, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, err := st.ExportBackup()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var payload BackupPayload
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Configs) != 3 {
+		t.Fatalf("exported %d configs, want 3", len(payload.Configs))
+	}
+	for _, cfg := range payload.Configs {
+		if cfg.RemoteURL != "" {
+			t.Errorf("exported %s RemoteURL = %q, want empty", cfg.Type, cfg.RemoteURL)
+		}
+		cfg.RemoteURL = legacyURL
+	}
+	if _, err := st.ImportBackup(secMarshal(t, payload), BackupRestoreReplace); err == nil ||
+		!strings.Contains(err.Error(), "订阅地址无效") {
+		t.Fatalf("import with legacy URL = %v, want invalid subscription URL", err)
+	}
+}
+
+func TestBackupReplaceClearsStaleCachedSelectedProxyAddress(t *testing.T) {
+	st := openBookmarkTestStore(t)
+	// An older backup can contain a valid address that no longer matches the named row.
+	const raw = `{"selectProxyID":"named","useCustomProxy":true,"customProxyAddr":"127.0.0.1:7890"}`
+	payload := secPayload(map[string]string{uiStateSettingKey: raw})
+	payload.UserProxies = []model.UserProxy{{
+		ID: "named", Name: "Named", Type: "HTTP", Host: "127.0.0.1", Port: "8080",
+	}}
+	if _, err := st.ImportBackup(secMarshal(t, payload), BackupRestoreReplace); err != nil {
+		t.Fatal(err)
+	}
+	const want = `{"selectProxyID":"named","useCustomProxy":true,"customProxyAddr":""}`
+	if got, _, err := st.GetSetting(uiStateSettingKey); err != nil || got != want {
+		t.Fatalf("restored UI state = %q, %v, want %q", got, err, want)
+	}
+}
+
+// TestBackupExportOmitsAppManagedCustomLogo pins Wave-7 R1-5: a provider
+// snapshot carrying a logo imported into this machine's own logo directory
+// exports cleanly without the artwork, while an arbitrary local path still
+// fails validation.
+func TestBackupExportOmitsAppManagedCustomLogo(t *testing.T) {
+	managedLogo := filepath.Join(t.TempDir(), "kankan", "logos", "news.png")
+	for _, tc := range []struct {
+		name string
+		kind model.ConfigType
+	}{
+		{"remote", model.ConfigTypeRemote},
+		{"xtream", model.ConfigTypeXtream},
+		{"stalker", model.ConfigTypeStalker},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st, err := Open(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			cfg := &model.Config{
+				ID: "provider-" + tc.name, Title: "Provider", Type: tc.kind, RemoteURL: "https://portal.example/list",
+				Channels: []model.Channel{{
+					model.KeyName: "News", model.KeyURL: "https://cdn.example/live.m3u8", model.KeyTvgLogo: managedLogo,
+				}},
+			}
+			if err := st.SaveConfig(cfg); err != nil {
+				t.Fatal(err)
+			}
+			raw, err := st.ExportBackup()
+			if err != nil {
+				t.Fatalf("export with imported custom logo: %v", err)
+			}
+			dst, err := Open(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer dst.Close()
+			if _, err := dst.ImportBackup(raw, BackupRestoreReplace); err != nil {
+				t.Fatal(err)
+			}
+			got, err := dst.GetConfig(cfg.ID)
+			if err != nil || len(got.Channels) != 1 || got.Channels[0][model.KeyTvgLogo] != "" {
+				t.Fatalf("restored config = %+v, err = %v", got, err)
+			}
+
+			cfg.Channels[0][model.KeyTvgLogo] = filepath.Join(t.TempDir(), "pictures", "news.png")
+			if err := st.SaveConfig(cfg); err != nil {
+				t.Fatal(err)
+			}
+			if data, err := st.ExportBackup(); err == nil || len(data) != 0 {
+				t.Fatalf("arbitrary local logo exported %d bytes, err = %v", len(data), err)
+			}
+		})
+	}
+
+	for _, raw := range []string{
+		"/home/viewer/.config/kankan/logos/news.png",
+		`C:\Users\viewer\AppData\Roaming\kankan\logos\news.png`,
+		`\\nas\share\kankan\logos\h~0123456789abcdef.png`,
+	} {
+		if !isAppManagedCustomLogoPath(raw) {
+			t.Errorf("isAppManagedCustomLogoPath(%q) = false", raw)
+		}
+	}
+	for _, raw := range []string{
+		"/home/viewer/pictures/news.png",
+		"/home/viewer/kankan/other/news.png",
+		"kankan/logos/news.png",
+		"/home/viewer/kankan/logos/news.jpg",
+		"/home/viewer/kankan/logos/.png",
+	} {
+		if isAppManagedCustomLogoPath(raw) {
+			t.Errorf("isAppManagedCustomLogoPath(%q) = true", raw)
+		}
+	}
+}

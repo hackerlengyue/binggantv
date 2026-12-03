@@ -13,11 +13,21 @@ import (
 // instead of replacing it. Checking os.Stat first and then renaming has a
 // TOCTOU window in which another process can create an entry at dst.
 func renameNoReplace(src, dst string) error {
-	from, err := windows.UTF16PtrFromString(src)
+	// MoveFileEx does not add the \\?\ long-path prefix the way os.Rename
+	// does, so normalize both sides before the raw call.
+	srcPath, err := asrWindowsLongPath(src)
+	if err != nil {
+		return &os.LinkError{Op: "rename", Old: src, New: dst, Err: err}
+	}
+	dstPath, err := asrWindowsLongPath(dst)
+	if err != nil {
+		return &os.LinkError{Op: "rename", Old: src, New: dst, Err: err}
+	}
+	from, err := windows.UTF16PtrFromString(srcPath)
 	if err != nil {
 		return err
 	}
-	to, err := windows.UTF16PtrFromString(dst)
+	to, err := windows.UTF16PtrFromString(dstPath)
 	if err != nil {
 		return err
 	}

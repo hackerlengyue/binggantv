@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"strings"
 	"sync"
@@ -312,5 +313,61 @@ func TestGzipPlaylistRetryRequiresCompleteHLSToken(t *testing.T) {
 		if (resp != nil) != tc.want {
 			t.Errorf("retry accepted split #EXTM3U%q = %v, want %v", tc.tail, resp != nil, tc.want)
 		}
+	}
+}
+
+func TestNetworkStatusFromSnapshots(t *testing.T) {
+	addr := func(raw string) netip.Addr {
+		t.Helper()
+		a, err := netip.ParseAddr(raw)
+		if err != nil {
+			t.Fatalf("ParseAddr(%q): %v", raw, err)
+		}
+		return a
+	}
+	up := net.FlagUp | net.FlagMulticast
+	iface := func(name string, flags net.Flags, addrs ...string) networkInterfaceSnapshot {
+		snapshot := networkInterfaceSnapshot{Name: name, Flags: flags}
+		for _, raw := range addrs {
+			snapshot.Addrs = append(snapshot.Addrs, addr(raw))
+		}
+		return snapshot
+	}
+	cases := []struct {
+		name   string
+		ifaces []networkInterfaceSnapshot
+		want   NetworkStatus
+	}{
+		{"no interfaces", nil, StatusOffline},
+		{"down interface", []networkInterfaceSnapshot{iface("en0", net.FlagMulticast, "192.168.1.20")}, StatusOffline},
+		{"loopback interface", []networkInterfaceSnapshot{iface("lo0", net.FlagUp|net.FlagLoopback, "127.0.0.1", "::1")}, StatusOffline},
+		{"ipv4 only", []networkInterfaceSnapshot{iface("en0", up, "192.168.1.20", "fe80::1")}, StatusIPv4Only},
+		{"dual stack", []networkInterfaceSnapshot{iface("en0", up, "192.168.1.20", "2001:db8::1")}, StatusDualStack},
+		{"public ipv6 only", []networkInterfaceSnapshot{iface("en0", up, "2606:4700::1")}, StatusIPv6Only},
+		{"ula only is not connectivity", []networkInterfaceSnapshot{iface("en0", up, "fd12:3456::1")}, StatusOffline},
+		{"ula does not add ipv6 to ipv4", []networkInterfaceSnapshot{iface("en0", up, "192.168.1.20", "fc00::1")}, StatusIPv4Only},
+		{"docker0 ignored", []networkInterfaceSnapshot{iface("docker0", up, "172.17.0.2", "fd00::1")}, StatusOffline},
+		{"br- ignored", []networkInterfaceSnapshot{iface("br-3f2a", up, "172.18.0.1")}, StatusOffline},
+		{"veth ignored", []networkInterfaceSnapshot{iface("veth12ab", up, "10.0.0.2")}, StatusOffline},
+		{"vmnet ignored", []networkInterfaceSnapshot{iface("vmnet8", up, "192.168.64.1")}, StatusOffline},
+		{"vboxnet ignored", []networkInterfaceSnapshot{iface("vboxnet0", up, "192.168.56.1")}, StatusOffline},
+		{"virbr ignored", []networkInterfaceSnapshot{iface("virbr0", up, "192.168.122.1")}, StatusOffline},
+		{"awdl and llw ignored", []networkInterfaceSnapshot{iface("awdl0", up, "fe80::1234"), iface("llw0", up, "fe80::5678")}, StatusOffline},
+		{"vEthernet ignored", []networkInterfaceSnapshot{iface("vEthernet (WSL)", up, "172.20.0.1")}, StatusOffline},
+		{"multicast ignored", []networkInterfaceSnapshot{iface("en0", up, "239.1.2.3")}, StatusOffline},
+		{"link local ignored", []networkInterfaceSnapshot{iface("en0", up, "169.254.7.9", "fe80::1")}, StatusOffline},
+		{"ipv4 mapped ipv6 counted as ipv4", []networkInterfaceSnapshot{iface("en0", up, "::ffff:192.168.1.9")}, StatusIPv4Only},
+		{"vpn tunnel counts", []networkInterfaceSnapshot{iface("utun3", up, "10.8.0.2")}, StatusIPv4Only},
+		{"host bridge does not hide real link", []networkInterfaceSnapshot{
+			iface("docker0", up, "172.17.0.2"),
+			iface("en0", up, "192.168.1.20"),
+		}, StatusIPv4Only},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := networkStatusFromSnapshots(tc.ifaces); got != tc.want {
+				t.Fatalf("networkStatusFromSnapshots = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

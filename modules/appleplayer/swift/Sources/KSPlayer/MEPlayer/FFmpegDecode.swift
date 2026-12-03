@@ -27,14 +27,15 @@ class FFmpegDecode: DecodeProtocol {
     init(assetTrack: FFmpegAssetTrack, options: KSOptions, forceSoftware: Bool = false) {
         self.options = options
         self.assetTrack = assetTrack
-        hardwareDecode = assetTrack.mediaType == .video && options.hardwareDecode && !forceSoftware
-        filter = MEFilter(timebase: assetTrack.timebase, isAudio: assetTrack.mediaType == .audio, nominalFrameRate: assetTrack.sourceFrameRate ?? assetTrack.nominalFrameRate, options: options)
+        let forceSoftwareContext = forceSoftware || assetTrack.forceSoftwareDecode
+        hardwareDecode = assetTrack.mediaType == .video && options.hardwareDecode && !forceSoftwareContext
+        filter = MEFilter(timebase: assetTrack.timebase, isAudio: assetTrack.mediaType == .audio, nominalFrameRate: assetTrack.sourceFrameRate ?? assetTrack.nominalFrameRate, options: options, additionalVideoFilters: assetTrack.additionalVideoFilters)
         if assetTrack.mediaType == .video {
             frameChange = VideoSwresample(fps: assetTrack.nominalFrameRate, isDovi: assetTrack.dovi != nil)
         } else {
             frameChange = AudioSwresample(audioDescriptor: assetTrack.audioDescriptor!)
         }
-        if !openCodec(hardware: forceSoftware ? false : nil), hardwareDecode {
+        if !openCodec(hardware: forceSoftwareContext ? false : nil), hardwareDecode {
             _ = openSoftwareCodec()
         }
     }

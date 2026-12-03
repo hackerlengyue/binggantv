@@ -848,10 +848,42 @@ func launchUnixVLC(target string) error {
 	return errors.New("当前系统未安装 VLC")
 }
 
+// externalDeepLinkKind returns the player kind that owns a deep-link scheme.
+func externalDeepLinkKind(raw string) (ExternalPlayerKind, bool) {
+	switch {
+	case hasURLPrefix(raw, "iina://"):
+		return ExternalIINA, true
+	case hasURLPrefix(raw, "vlc://"):
+		return ExternalVLC, true
+	case hasURLPrefix(raw, "infuse://"):
+		return ExternalInfuse, true
+	default:
+		return "", false
+	}
+}
+
+// validateExternalDeepLinkKind rejects a deep link addressed to a different
+// player before any platform dispatch. Only macOS used to compare the scheme,
+// so Windows and Linux (and mpv everywhere) handed foreign iina://, vlc:// or
+// infuse:// links to a binary that cannot open them.
+func validateExternalDeepLinkKind(kind ExternalPlayerKind, target string) error {
+	if !isDeepLinkURL(target) {
+		return nil
+	}
+	owner, ok := externalDeepLinkKind(target)
+	if !ok || owner != kind {
+		return errors.New("深链协议与所选外部播放器不匹配")
+	}
+	return nil
+}
+
 // LaunchExternalPlayer opens streamURL in a supported external desktop player.
 func LaunchExternalPlayer(kind ExternalPlayerKind, streamURL string) error {
 	target, isLocal, err := prepareExternalTarget(streamURL, externalGOOS)
 	if err != nil {
+		return err
+	}
+	if err := validateExternalDeepLinkKind(kind, target); err != nil {
 		return err
 	}
 	if externalGOOS == "windows" {
@@ -1100,30 +1132,88 @@ func AcquireSleepLock() (*SleepLock, error) { return defaultSleepPreventer.acqui
 // goroutine reaps the process and then closes done, so stop() returns with no
 // zombie left behind.
 type processSleepHolder struct {
-	cmd      *exec.Cmd
-	exited   chan struct{}
-	release  func()        // optional; runs before grace wait / kill, e.g. to close our pipe end
-	cleanup  func()        // optional; runs after Wait returns so FDs close on unexpected exit too
-	grace    time.Duration // optional; wait for clean exit after release before sending SIGKILL
-	kill     func()        // optional; custom kill hook on timeout (defaults to cmd.Process.Kill)
-	stopOnce sync.Once
+	cmd        *exec.Cmd
+	exited     chan struct{}
+	release    func()        // optional; runs before grace wait / kill, e.g. to close our pipe end
+	cleanup    func()        // optional; runs after Wait returns so FDs close on unexpected exit too
+	grace      time.Duration // optional; wait for clean exit after release before sending SIGKILL
+	kill       func()        // optional; custom kill hook on timeout (defaults to cmd.Process.Kill)
+	beforeReap func()        // optional; runs after the helper is known to have exited, before cmd.Wait reaps it
+	stopOnce   sync.Once
+}
+
+// waitSleepHolderProcess waits for the helper and invokes beforeReap at the
+// point where the platform owns the process group teardown. Linux does not use
+// this default: its holder is started in an owned process group and passes that
+// group's wait function to newGracefulProcessSleepHolderWithWait, so the reap
+// barrier fires only after the helper was reaped and the group torn down.
+// Platforms without a grouped kill never call beforeReap: their process handles
+// stay valid after the direct child is reaped.
+var waitSleepHolderProcess = func(cmd *exec.Cmd, beforeReap func()) error {
+	return cmd.Wait()
+}
+
+// sleepGroupGuard owns a helper's process-group ID and serializes a timeout
+// SIGKILL against the reaper. beforeReap is published only once the helper has
+// been reaped and its owned process group torn down; from then on the PGID may
+// be recycled and must never be signaled.
+type sleepGroupGuard struct {
+	mu      sync.Mutex
+	pgid    int
+	reaping bool
+}
+
+// markReaping publishes the reap barrier. It must run after cmd.Wait returned
+// (or the owned group was torn down) and never while the helper is still alive,
+// so a failed exit observation can never suppress the timeout kill.
+func (g *sleepGroupGuard) markReaping() {
+	g.mu.Lock()
+	g.reaping = true
+	g.mu.Unlock()
+}
+
+// beginKill runs signal while holding the guard and reports whether it was
+// allowed to: false means the reap barrier was already crossed or no group ID
+// was recorded, so the caller must not signal anything.
+func (g *sleepGroupGuard) beginKill(signal func(pgid int) error) (err error, armed bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.reaping || g.pgid <= 0 {
+		return nil, false
+	}
+	return signal(g.pgid), true
 }
 
 func newProcessSleepHolder(cmd *exec.Cmd, release func()) *processSleepHolder {
-	return newGracefulProcessSleepHolder(cmd, release, nil, 0, nil)
+	return newGracefulProcessSleepHolder(cmd, release, nil, 0, nil, nil)
 }
 
-func newGracefulProcessSleepHolder(cmd *exec.Cmd, release, cleanup func(), grace time.Duration, kill func()) *processSleepHolder {
+func newGracefulProcessSleepHolder(cmd *exec.Cmd, release, cleanup func(), grace time.Duration, kill, beforeReap func()) *processSleepHolder {
+	return newGracefulProcessSleepHolderWithWait(cmd, nil, release, cleanup, grace, kill, beforeReap)
+}
+
+// newGracefulProcessSleepHolderWithWait is newGracefulProcessSleepHolder with a
+// platform wait function that owns the reap barrier. A platform that starts the
+// helper in an owned process group needs a wait bound to that group (so the
+// barrier can never be published while the helper is still alive); passing the
+// wait here keeps the holder from reaching for the default, ungrouped wait.
+// A nil wait keeps waitSleepHolderProcess.
+func newGracefulProcessSleepHolderWithWait(cmd *exec.Cmd, wait func(beforeReap func()) error, release, cleanup func(), grace time.Duration, kill, beforeReap func()) *processSleepHolder {
 	h := &processSleepHolder{
-		cmd:     cmd,
-		exited:  make(chan struct{}),
-		release: release,
-		cleanup: cleanup,
-		grace:   grace,
-		kill:    kill,
+		cmd:        cmd,
+		exited:     make(chan struct{}),
+		release:    release,
+		cleanup:    cleanup,
+		grace:      grace,
+		kill:       kill,
+		beforeReap: beforeReap,
 	}
 	go func() {
-		_ = cmd.Wait()
+		if wait != nil {
+			_ = wait(h.beforeReap)
+		} else {
+			_ = waitSleepHolderProcess(cmd, h.beforeReap)
+		}
 		if h.cleanup != nil {
 			h.cleanup()
 		}

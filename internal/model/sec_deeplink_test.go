@@ -211,6 +211,77 @@ func TestSecParseDeepLinkKeepsPlainHeaders(t *testing.T) {
 	}
 }
 
+func TestSecParseDeepLinkRejectsMalformedEndpoints(t *testing.T) {
+	badEndpoints := []struct {
+		name string
+		raw  string
+	}{
+		{"backslash_authority", `https://trusted.example\@evil.example/list.m3u`},
+		{"backslash_path", `https://trusted.example/a\b.m3u`},
+		{"unicode_nbsp", "https://example.test/list\u00a0.m3u"},
+		{"unicode_ideographic_space", "https://example.test/list\u3000.m3u"},
+		{"bracketed_non_ip", "http://[not-an-ip]/list.m3u"},
+		{"bracketed_ipv4", "http://[127.0.0.1]:8080/list.m3u"},
+		{"encoded_space_ipv6_zone", "http://[fe80::1%25en0%20bad]:8080/list.m3u"},
+		{"encoded_nbsp_host", "http://%c2%a0/list.m3u"},
+		{"encoded_nel_host", "http://foo%c2%85bar/list.m3u"},
+		{"encoded_ideographic_space_host", "http://foo%e3%80%80bar/list.m3u"},
+		{"non_ascii_ipv6_zone", "http://[fe80::1%25日本語]:8080/list.m3u"},
+	}
+	for _, tc := range badEndpoints {
+		t.Run("url/"+tc.name, func(t *testing.T) {
+			dl, err := ParseDeepLink("aptv://add?url=" + url.QueryEscape(tc.raw))
+			if err == nil || dl != nil {
+				t.Fatalf("ParseDeepLink accepted bad target url %q: %+v", tc.raw, dl)
+			}
+		})
+		t.Run("optional_epg_and_proxy/"+tc.name, func(t *testing.T) {
+			q := url.Values{
+				"url":   {"https://example.test/list.m3u"},
+				"epg":   {tc.raw},
+				"proxy": {tc.raw},
+			}
+			dl, err := ParseDeepLink("aptv://add?" + q.Encode())
+			if err != nil {
+				t.Fatalf("ParseDeepLink valid url with bad optional fields: %v", err)
+			}
+			if dl.EPGURL != "" {
+				t.Errorf("bad EPGURL %q was kept as %q", tc.raw, dl.EPGURL)
+			}
+			if dl.Proxy != "" {
+				t.Errorf("bad Proxy %q was kept as %q", tc.raw, dl.Proxy)
+			}
+		})
+	}
+
+	// Valid IPv6 endpoints remain accepted, including uppercase hex and explicit default ports,
+	// while preserving the caller's original URL string verbatim.
+	q := url.Values{
+		"url":   {"https://[2001:DB8::1]:443/list.m3u"},
+		"epg":   {"http://[2001:DB8::1]:80/epg.xml"},
+		"proxy": {"socks5h://[::1]:1080"},
+	}
+	dl, err := ParseDeepLink("aptv://add?" + q.Encode())
+	if err != nil {
+		t.Fatalf("ParseDeepLink valid IPv6 endpoints: %v", err)
+	}
+	if dl.URL != "https://[2001:DB8::1]:443/list.m3u" || dl.EPGURL != "http://[2001:DB8::1]:80/epg.xml" || dl.Proxy != "socks5h://[::1]:1080" {
+		t.Fatalf("valid IPv6 endpoints altered: %+v", dl)
+	}
+	// Plain lowercase IPv6 with non-default port and default-omitted port also stay accepted.
+	q2 := url.Values{
+		"url": {"http://[2001:db8::1]:8080/list.m3u"},
+		"epg": {"https://[::1]/epg.xml"},
+	}
+	dl2, err := ParseDeepLink("aptv://add?" + q2.Encode())
+	if err != nil {
+		t.Fatalf("ParseDeepLink lowercase IPv6 endpoints: %v", err)
+	}
+	if dl2.URL != "http://[2001:db8::1]:8080/list.m3u" || dl2.EPGURL != "https://[::1]/epg.xml" {
+		t.Fatalf("lowercase IPv6 endpoints altered: %+v", dl2)
+	}
+}
+
 // urlQueryEscape escapes a header block for the headers query parameter the same way a
 // browser or another app would percent-encode it.
 func urlQueryEscape(s string) string {

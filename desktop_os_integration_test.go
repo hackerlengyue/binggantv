@@ -2,6 +2,7 @@ package main
 
 import (
 	"image"
+	"image/png"
 	"math"
 	"os"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 
 	"binggantv/internal/i18n"
 	"binggantv/internal/model"
+	"binggantv/internal/preview"
 )
 
 func TestDesktopOSApplyNativeAppearanceMapping(t *testing.T) {
@@ -716,5 +718,49 @@ func TestWave3NativeOpenFileBatchKeepsPlaylist(t *testing.T) {
 	jobs[0]()
 	if len(current) != 2 || current[0].Name() != "B.mp4" || current[1].Name() != "A.mp4" {
 		t.Fatalf("native open-file playlist: %v", current)
+	}
+}
+
+func TestMemoryPressureEvictsDecodedLogosWithoutRescanning(t *testing.T) {
+	dir := t.TempDir()
+	writeLogo := func(name string) {
+		t.Helper()
+		f, err := os.Create(filepath.Join(dir, name+".png"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		encodeErr := png.Encode(f, image.NewRGBA(image.Rect(0, 0, 2, 2)))
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if encodeErr != nil {
+			t.Fatal(encodeErr)
+		}
+	}
+	a := newApp()
+	a.logoResolver = preview.NewLogoResolver(dir)
+	a.trimDesktopMemoryCaches()
+	if a.logoResolver.IsIndexed() {
+		t.Fatal("memory pressure indexed an unused resolver")
+	}
+
+	writeLogo("News")
+	if _, ok := a.logoResolver.ResolveImage("News", false); !ok {
+		t.Fatal("could not decode the logo fixture")
+	}
+	_, indexedPath, cached := a.logoResolver.GetCachedImage("News", false)
+	if indexedPath == "" || !cached {
+		t.Fatal("decoded fixture was not cached")
+	}
+	writeLogo("Sports")
+	a.trimDesktopMemoryCaches()
+	if _, path, cached := a.logoResolver.GetCachedImage("News", false); path != indexedPath || cached {
+		t.Fatalf("after trim, path = %q, decoded cache hit = %v", path, cached)
+	}
+	if count, indexed := a.logoResolver.CachedCount(); !indexed || count != 1 {
+		t.Fatalf("index after trim = (%d, %v), want original single entry", count, indexed)
+	}
+	if _, ok := a.logoResolver.ResolveImage("News", false); !ok {
+		t.Fatal("could not resolve the original logo after eviction")
 	}
 }

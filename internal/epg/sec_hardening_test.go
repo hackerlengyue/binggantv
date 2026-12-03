@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -773,6 +774,116 @@ func TestSecHardeningEPGFetchClientInstallsDialGuard(t *testing.T) {
 	})}
 	if got := source.WithRestrictedDialGuard(fake); got != fake {
 		t.Fatal("a custom RoundTripper must come back unchanged: it has no dialer to guard")
+	}
+}
+
+// epgCyclicTransport's Unwrap returns itself, like a hostile custom RoundTripper.
+type epgCyclicTransport struct{}
+
+func (epgCyclicTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("unused")
+}
+func (t *epgCyclicTransport) Unwrap() http.RoundTripper { return t }
+
+// epgLoopTransport's Unwrap follows a pointer that can cycle between wrappers.
+type epgLoopTransport struct{ next http.RoundTripper }
+
+func (t *epgLoopTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("unused")
+}
+func (t *epgLoopTransport) Unwrap() http.RoundTripper { return t.next }
+
+// TestEPGRestrictedDialGuardWalkIsBounded pins Wave-6 CI #5: a custom
+// RoundTripper whose Unwrap cycles used to hang epgHasRestrictedDialGuard in an
+// unbounded loop during every public EPG fetch.
+func TestEPGRestrictedDialGuardWalkIsBounded(t *testing.T) {
+	cyclic := &epgCyclicTransport{}
+	if epgHasRestrictedDialGuard(&http.Client{Transport: cyclic}) {
+		t.Fatal("self-unwrapping transport reported a guard")
+	}
+	a := &epgLoopTransport{}
+	b := &epgLoopTransport{next: a}
+	a.next = b
+	if epgHasRestrictedDialGuard(&http.Client{Transport: a}) {
+		t.Fatal("cyclic transport pair reported a guard")
+	}
+	// A real guard behind a wrapper is still found.
+	guarded := source.WithRestrictedDialGuard(&http.Client{Transport: &http.Transport{}})
+	if !epgHasRestrictedDialGuard(&http.Client{Transport: &epgLoopTransport{next: guarded.Transport}}) {
+		t.Fatal("guarded transport behind a wrapper was not found")
+	}
+}
+
+// epgSliceTransport is a RoundTripper whose dynamic type is a slice, so
+// comparing two transports holding it panics. An empty value unwraps to itself,
+// forming the same self-cycle as epgCyclicTransport.
+type epgSliceTransport []http.RoundTripper
+
+func (epgSliceTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("unused")
+}
+func (t epgSliceTransport) Unwrap() http.RoundTripper {
+	if len(t) == 0 {
+		return t
+	}
+	return t[0]
+}
+
+// TestEPGRestrictedDialGuardWalkNonComparableTransport pins Wave-6 Lane W6-4D
+// P3-1: epgHasRestrictedDialGuard compared the unwrapped transport with the
+// current one, which panicked for a non-comparable custom RoundTripper before
+// the depth bound could terminate the walk.
+func TestEPGRestrictedDialGuardWalkNonComparableTransport(t *testing.T) {
+	if epgHasRestrictedDialGuard(&http.Client{Transport: epgSliceTransport{}}) {
+		t.Fatal("slice-backed self-unwrapping transport reported a guard")
+	}
+	guarded := source.WithRestrictedDialGuard(&http.Client{Transport: &http.Transport{}})
+	if !epgHasRestrictedDialGuard(&http.Client{Transport: epgSliceTransport{guarded.Transport}}) {
+		t.Fatal("guarded transport behind a non-comparable wrapper was not found")
+	}
+}
+
+// TestEPGCrossOriginRedirectDropsCustomHost pins Wave-6 CF #2: Go preserves a
+// custom req.Host across a scheme-relative redirect, so the EPG redirect hook
+// must clear it when the redirect leaves the origin.
+func TestEPGCrossOriginRedirectDropsCustomHost(t *testing.T) {
+	var gotHost, gotSecret string
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotHost, gotSecret = r.Host, r.Header.Get("X-EPG-Secret")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+	targetURL, err := url.Parse(target.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Scheme-relative cross-origin redirect: the different port is a different origin.
+		w.Header().Set("Location", "//"+targetURL.Host+"/final")
+		w.WriteHeader(http.StatusFound)
+	}))
+	defer origin.Close()
+	originURL, err := url.Parse(origin.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := epgFetchClient(&http.Client{}, originURL)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, origin.URL+"/start", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = "internal-vhost.example"
+	req.Header.Set("X-EPG-Secret", "secret")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if gotHost != targetURL.Host {
+		t.Fatalf("redirect target Host = %q, want %q", gotHost, targetURL.Host)
+	}
+	if gotSecret != "" {
+		t.Fatalf("custom header leaked across origin: %q", gotSecret)
 	}
 }
 

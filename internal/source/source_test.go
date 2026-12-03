@@ -1155,3 +1155,392 @@ func TestStalkerOverlappingCatalogPagesStillMakeProgress(t *testing.T) {
 		t.Fatalf("overlapping catalog = %+v, %v", result, err)
 	}
 }
+
+func TestXtreamFetchSimpleEPGAcceptsUnpaddedBase64AndWhitespaceTitles(t *testing.T) {
+	padded := base64.StdEncoding.EncodeToString([]byte("Evening\nNews\tNow"))
+	unpadded := base64.RawStdEncoding.EncodeToString([]byte("Live at 19"))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/player_api.php" || r.URL.Query().Get("action") != "get_simple_data_table" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.WriteString(w, `{"epg_listings":[{"id":"1","title":"`+padded+`"},{"id":"2","title":"`+unpadded+`"},{"id":"3","title":"not base64!!"}]}`)
+	}))
+	defer srv.Close()
+
+	xc := &XtreamClient{ServerURL: srv.URL, Username: "u", Password: "p", Client: srv.Client()}
+	items, err := xc.FetchSimpleEPG(context.Background(), "7")
+	if err != nil || len(items) != 3 {
+		t.Fatalf("FetchSimpleEPG = %+v, %v", items, err)
+	}
+	if items[0].Title != "Evening\nNews\tNow" || items[1].Title != "Live at 19" || items[2].Title != "not base64!!" {
+		t.Fatalf("decoded titles = %q, %q, %q", items[0].Title, items[1].Title, items[2].Title)
+	}
+}
+
+func TestScrubURLErrorRedactsWrappedURLTrees(t *testing.T) {
+	sentinel := errors.New("dial failed")
+	inner := &url.Error{Op: "Get", URL: "http://panel.example:8080/series/alice/pw/show/1.mkv?username=alice&password=pw", Err: sentinel}
+	outer := &url.Error{Op: "Get", URL: "http://panel.example:8080/movie/alice/pw/123.mp4?token=abc#frag", Err: inner}
+	got := ScrubURLError(fmt.Errorf("fetch catalogue: %w", outer))
+	msg := got.Error()
+	for _, secret := range []string{"alice", "password=pw", "token=abc", "/pw/"} {
+		if strings.Contains(msg, secret) {
+			t.Fatalf("scrubbed error still contains %q: %s", secret, msg)
+		}
+	}
+	if !strings.Contains(msg, "/movie/REDACTED/REDACTED/") || !strings.Contains(msg, "/series/REDACTED/REDACTED/") {
+		t.Fatalf("scrubbed error lost the redacted provider paths: %s", msg)
+	}
+	if !errors.Is(got, sentinel) {
+		t.Fatal("scrubbing broke errors.Is classification")
+	}
+	var scrubbed *url.Error
+	if !errors.As(got, &scrubbed) {
+		t.Fatal("scrubbing broke *url.Error classification")
+	}
+	if strings.Contains(scrubbed.URL, "alice") || strings.Contains(scrubbed.URL, "token=abc") {
+		t.Fatalf("outer url.Error was not redacted: %q", scrubbed.URL)
+	}
+	nested, ok := scrubbed.Err.(*url.Error)
+	if !ok || strings.Contains(nested.URL, "username=alice") {
+		t.Fatalf("nested url.Error was not redacted: %#v", scrubbed.Err)
+	}
+}
+
+func TestXtreamCatchupZoneKeepsIANAZoneName(t *testing.T) {
+	info := ojson.ParseBytes([]byte(`{"timezone":"America/New_York","timestamp_now":"1795690800","time_now":"2026-11-27 15:00:00"}`))
+	if got := xtreamCatchupZone(info); got != "|America/New_York" {
+		t.Fatalf("IANA catchup zone suffix = %q, want |America/New_York", got)
+	}
+	// Fixed-offset panels still get a static suffix; only named zones stay named.
+	fixed := ojson.ParseBytes([]byte(`{"timezone":"UTC+8"}`))
+	if got := xtreamCatchupZone(fixed); got != "|+08:00" {
+		t.Fatalf("fixed catchup zone suffix = %q, want |+08:00", got)
+	}
+}
+
+type scrubWrapperError struct {
+	inner    error
+	sentinel error
+}
+
+func (e *scrubWrapperError) Error() string        { return "catalogue: " + e.inner.Error() }
+func (e *scrubWrapperError) Unwrap() error        { return e.inner }
+func (e *scrubWrapperError) Is(target error) bool { return target == e.sentinel }
+
+type scrubFailingReader struct{ err error }
+
+func (r scrubFailingReader) Read([]byte) (int, error) { return 0, r.err }
+
+func TestScrubURLErrorJoinsOverlappingURLsLongestFirst(t *testing.T) {
+	sentinel := errors.New("dial failed")
+	base := "http://panel.example.test/series/alice/hunterpw/show/1.ts"
+	shorter := &url.Error{Op: "Get", URL: base + "?start=1", Err: sentinel}
+	longer := &url.Error{Op: "Get", URL: base + "?start=1&token=sample", Err: sentinel}
+	got := ScrubURLError(errors.Join(shorter, longer))
+	msg := got.Error()
+	for _, secret := range []string{"alice", "hunterpw", "token=sample", "start=1"} {
+		if strings.Contains(msg, secret) {
+			t.Fatalf("scrubbed join still contains %q: %s", secret, msg)
+		}
+	}
+	if !strings.Contains(msg, "/series/REDACTED/REDACTED/") {
+		t.Fatalf("scrubbed join lost the redacted provider path: %s", msg)
+	}
+	if !errors.Is(got, sentinel) {
+		t.Fatal("scrubbing a joined error broke errors.Is classification")
+	}
+	var scrubbed *url.Error
+	if !errors.As(got, &scrubbed) || strings.Contains(scrubbed.URL, "token=sample") {
+		t.Fatalf("joined child URL was not scrubbed: %#v", scrubbed)
+	}
+}
+
+func TestScrubURLErrorUsesLaterSiblingURLWhenRedactingEarlierWrapper(t *testing.T) {
+	const base = "https://panel.example.test/timeshift/alice/pw/60/1.ts"
+	shorter := &url.Error{Op: "Get", URL: base + "?start=1", Err: errors.New("dial failed")}
+	longer := &url.Error{Op: "Get", URL: shorter.URL + "&token=sibling-secret", Err: errors.New("read failed")}
+	earlier := fmt.Errorf("retry %s: %w", longer.URL, shorter)
+	leaf := errors.New("previous request " + longer.URL)
+	scrubbed := ScrubURLError(errors.Join(earlier, leaf, longer))
+	branches := scrubbed.(interface{ Unwrap() []error }).Unwrap()
+	for _, err := range append([]error{scrubbed}, branches...) {
+		if msg := err.Error(); strings.Contains(msg, "sibling-secret") || strings.Contains(msg, "?start=1") {
+			t.Errorf("scrubbed message contains URL credentials: %q", msg)
+		}
+	}
+	if want := "retry https://panel.example.test/timeshift/REDACTED/REDACTED/60/1.ts:"; !strings.HasPrefix(branches[0].Error(), want) {
+		t.Errorf("earlier wrapper = %q, want prefix %q", branches[0], want)
+	}
+}
+
+type scrubErrorClass struct{ code int }
+
+func (e *scrubErrorClass) Error() string { return "classified error" }
+
+type scrubErrorClassification struct {
+	message string
+	class   *scrubErrorClass
+}
+
+func (e scrubErrorClassification) Error() string { return e.message }
+
+func (e scrubErrorClassification) As(target any) bool {
+	if class, ok := target.(**scrubErrorClass); ok {
+		*class = e.class
+		return true
+	}
+	return false
+}
+
+type scrubClassifiedWrapper struct {
+	scrubErrorClassification
+	inner error
+}
+
+func (e scrubClassifiedWrapper) Unwrap() error { return e.inner }
+
+type scrubClassifiedJoin struct {
+	scrubErrorClassification
+	children []error
+}
+
+func (e scrubClassifiedJoin) Unwrap() []error { return e.children }
+
+func TestScrubURLErrorPreservesFallbackWrapperAs(t *testing.T) {
+	inner := &url.Error{Op: "Get", URL: "https://panel.example.test/stream?token=fixture", Err: errors.New("dial failed")}
+	classification := scrubErrorClassification{message: "stored message " + inner.URL, class: &scrubErrorClass{code: 42}}
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"single wrapper", scrubClassifiedWrapper{classification, inner}},
+		{"multi wrapper", scrubClassifiedJoin{classification, []error{inner}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ScrubURLError(tc.err)
+			if strings.Contains(got.Error(), "token=fixture") {
+				t.Fatalf("fallback exposed the original wrapper message: %v", got)
+			}
+			var classified *scrubErrorClass
+			if !errors.As(got, &classified) || classified != classification.class {
+				t.Fatalf("errors.As = %v, expected the wrapper's classification", classified)
+			}
+			var urlErr *url.Error
+			if !errors.As(got, &urlErr) || urlErr.URL != "https://panel.example.test/stream" {
+				t.Fatalf("errors.As returned an incorrect URL error: %v", urlErr)
+			}
+		})
+	}
+}
+
+func TestScrubURLErrorRewritesQuotedURLForms(t *testing.T) {
+	const rawURL = "http://panel.example.test/live/alice/hunterpw/1.ts?token=sample\"tail"
+	outer := fmt.Errorf("catalogue: %w", &url.Error{Op: "Get", URL: rawURL, Err: errors.New("boom")})
+	msg := ScrubURLError(outer).Error()
+	for _, secret := range []string{"alice", "hunterpw", "token=sample"} {
+		if strings.Contains(msg, secret) {
+			t.Fatalf("quoted wrapper message still contains %q: %s", secret, msg)
+		}
+	}
+	if !strings.Contains(msg, "catalogue:") {
+		t.Fatalf("wrapper text was lost: %s", msg)
+	}
+}
+
+func TestScrubURLErrorPreservesWrapperClassification(t *testing.T) {
+	sentinel := errors.New("wrapper sentinel")
+	inner := &url.Error{Op: "Get", URL: "http://panel.example.test/series/alice/hunterpw/1.ts?token=sample", Err: errors.New("boom")}
+	got := ScrubURLError(&scrubWrapperError{inner: inner, sentinel: sentinel})
+	if !errors.Is(got, sentinel) {
+		t.Fatal("scrubbing lost the wrapper's own Is classification")
+	}
+	var wrapper *scrubWrapperError
+	if !errors.As(got, &wrapper) {
+		t.Fatalf("scrubbing lost the wrapper type: %T", got)
+	}
+	if strings.Contains(wrapper.Error(), "alice") || strings.Contains(wrapper.Error(), "token=sample") {
+		t.Fatalf("rebuilt wrapper renders an un-scrubbed URL: %s", wrapper.Error())
+	}
+	var scrubbed *url.Error
+	if !errors.As(wrapper, &scrubbed) || strings.Contains(scrubbed.URL, "token=sample") {
+		t.Fatalf("rebuilt wrapper exposes an un-scrubbed child: %#v", scrubbed)
+	}
+}
+
+func TestXtreamCatalogReadErrorScrubsCredentialURL(t *testing.T) {
+	const catalogURL = "http://panel.example.test/player_api.php?username=alice&password=pw&action=get_live_streams"
+	readErr := fmt.Errorf("read catalog: %w", &url.Error{Op: "Get", URL: catalogURL, Err: errors.New("connection reset")})
+	client := &XtreamClient{Username: "alice", Password: "pw"}
+	_, _, err := client.decodeLiveStreamsWithZone(scrubFailingReader{err: readErr},
+		"http://panel.example.test", "http://panel.example.test/player_api.php", "ts", nil, 10, 1<<20, "", "panel.example.test")
+	if err == nil {
+		t.Fatal("expected a catalog read error")
+	}
+	var scrubbed *url.Error
+	if !errors.As(err, &scrubbed) {
+		t.Fatalf("catalog error lost its *url.Error: %v", err)
+	}
+	if strings.Contains(scrubbed.URL, "alice") || strings.Contains(scrubbed.URL, "password") {
+		t.Fatalf("catalog read error kept credentials: %q", scrubbed.URL)
+	}
+}
+
+func TestStalkerCatalogReadErrorScrubsCredentialURL(t *testing.T) {
+	const portalURL = "http://portal.example.test/server/load.php?type=itv&action=get_all_channels&token=sample"
+	readErr := &url.Error{Op: "Get", URL: portalURL, Err: errors.New("connection reset")}
+	_, _, err := decodeStalkerChannels(scrubFailingReader{err: readErr},
+		"http://portal.example.test", "00:1A:79:11:22:33", nil, 10, 1<<20)
+	if err == nil {
+		t.Fatal("expected a catalog read error")
+	}
+	var scrubbed *url.Error
+	if !errors.As(err, &scrubbed) {
+		t.Fatalf("catalog error lost its *url.Error: %v", err)
+	}
+	if strings.Contains(scrubbed.URL, "token=sample") {
+		t.Fatalf("catalog read error kept the portal token: %q", scrubbed.URL)
+	}
+}
+
+func TestXtreamFetchSimpleEPGDecodesURLSafeBase64Titles(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/player_api.php" || r.URL.Query().Get("action") != "get_simple_data_table" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.WriteString(w, `{"epg_listings":[{"id":"1","title":"8J-MvyBub3c="},{"id":"2","title":"8J-MvyBub3c"}]}`)
+	}))
+	defer srv.Close()
+
+	xc := &XtreamClient{ServerURL: srv.URL, Username: "u", Password: "p", Client: srv.Client()}
+	items, err := xc.FetchSimpleEPG(context.Background(), "7")
+	if err != nil || len(items) != 2 {
+		t.Fatalf("FetchSimpleEPG = %+v, %v", items, err)
+	}
+	if items[0].Title != "🌿 now" || items[1].Title != "🌿 now" {
+		t.Fatalf("URL-safe titles = %q, %q; want 🌿 now", items[0].Title, items[1].Title)
+	}
+}
+
+// TestMaterializeXtreamSnapshotScopesPortalCredentials pins Wave-7 R1-7: an
+// Xtream snapshot whose stream left the portal origin must not carry the
+// portal's Authorization/Cookie/token headers or Referer, while a route still
+// on the portal origin keeps them.
+func TestMaterializeXtreamSnapshotScopesPortalCredentials(t *testing.T) {
+	headers := map[string]string{
+		"Authorization":   "Bearer portal",
+		"Cookie":          "session=portal",
+		"X-Api-Key":       "portal-key",
+		"Referer":         "https://portal.example/ui",
+		"User-Agent":      "PortalAgent/1.0",
+		"Accept-Language": "en-US",
+	}
+	xtream := &model.Config{Type: model.ConfigTypeXtream, RemoteURL: "https://portal.example", Headers: headers}
+	prep := newMergeSourceHeaders(xtream)
+	for _, tc := range []struct {
+		name       string
+		chURL      string
+		keepPortal bool
+	}{
+		{"portal origin", "https://portal.example/media/1.m3u8", true},
+		{"third-party origin", "https://cdn.example/live/1.m3u8", false},
+		{"non-HTTP scheme", "rtsp://cdn.example/live", false},
+		{"scheme-relative host change", "http://portal.example:8443/live", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cp := model.Channel{model.KeyName: "News", model.KeyURL: tc.chURL}
+			out := materializeSourceContextWithHeaders(cp, xtream, prep)
+			parsed := ParseCustomHeaders(out[model.KeyHTTPHeader])
+			if tc.keepPortal {
+				if parsed["Authorization"] != "Bearer portal" || parsed["Cookie"] != "session=portal" ||
+					parsed["X-Api-Key"] != "portal-key" || out[model.KeyHTTPReferrer] != "https://portal.example/ui" {
+					t.Fatalf("portal-origin snapshot lost credentials: %v / %q", parsed, out[model.KeyHTTPReferrer])
+				}
+			} else {
+				if len(parsed) != 1 || parsed["Accept-Language"] != "en-US" {
+					t.Fatalf("off-portal snapshot kept credential headers: %v", parsed)
+				}
+				if out[model.KeyHTTPReferrer] != "" {
+					t.Fatalf("off-portal snapshot kept Referer %q", out[model.KeyHTTPReferrer])
+				}
+			}
+			if out[model.KeyHTTPUserAgent] != "PortalAgent/1.0" {
+				t.Fatalf("cross-origin-safe User-Agent changed: %q", out[model.KeyHTTPUserAgent])
+			}
+		})
+	}
+
+	// Two unknown origins prove nothing: a route whose URL is empty or
+	// malformed and a portal whose RemoteURL is likewise unknown must still
+	// lose the portal credentials instead of matching on "" == "".
+	for _, tc := range []struct{ name, portalURL, chURL string }{
+		{"empty portal and route origins", "", ""},
+		{"malformed portal and route origins", "not a url", "file:///clip.mp4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			uncertain := &model.Config{Type: model.ConfigTypeXtream, RemoteURL: tc.portalURL, Headers: headers}
+			out := materializeSourceContextWithHeaders(
+				model.Channel{model.KeyName: "News", model.KeyURL: tc.chURL},
+				uncertain, newMergeSourceHeaders(uncertain),
+			)
+			if parsed := ParseCustomHeaders(out[model.KeyHTTPHeader]); len(parsed) != 1 || parsed["Accept-Language"] != "en-US" {
+				t.Fatalf("unknown-origin snapshot kept credential headers: %v", parsed)
+			}
+			if out[model.KeyHTTPReferrer] != "" {
+				t.Fatalf("unknown-origin snapshot kept Referer %q", out[model.KeyHTTPReferrer])
+			}
+		})
+	}
+
+	// A non-Xtream source keeps its configured headers on any destination.
+	remote := &model.Config{Type: model.ConfigTypeRemote, RemoteURL: "https://example.test/list.m3u8", Headers: headers}
+	out := materializeSourceContextWithHeaders(
+		model.Channel{model.KeyName: "News", model.KeyURL: "https://cdn.example/live/1.m3u8"},
+		remote, newMergeSourceHeaders(remote),
+	)
+	if parsed := ParseCustomHeaders(out[model.KeyHTTPHeader]); parsed["Authorization"] != "Bearer portal" || out[model.KeyHTTPReferrer] == "" {
+		t.Fatalf("non-Xtream source was scoped: %v / %q", parsed, out[model.KeyHTTPReferrer])
+	}
+}
+
+// TestAddSingleChannelAllowsCompleteStalkerIdentityWithoutURL pins Wave-7
+// R1-11: a Stalker snapshot resolves its stream from the portal, so an empty
+// URL is valid when cmd, portal and MAC are complete. Incomplete or malformed
+// snapshots, and a non-empty unsupported URL, are still rejected.
+func TestAddSingleChannelAllowsCompleteStalkerIdentityWithoutURL(t *testing.T) {
+	complete := model.Channel{
+		model.KeyName:          "News",
+		model.KeyStalkerCmd:    "ffmpeg http://portal.example/stalker_portal/c/",
+		model.KeyStalkerPortal: "http://portal.example/stalker_portal/c/",
+		model.KeyStalkerMAC:    "00:1a:79:aa:bb:cc",
+	}
+	cfg := &model.Config{Type: model.ConfigTypeStalker}
+	if err := AddSingleChannel(cfg, complete); err != nil || len(cfg.Channels) != 1 {
+		t.Fatalf("complete Stalker snapshot = %d channels, %v", len(cfg.Channels), err)
+	}
+	if got := cfg.Channels[0].URL(); got != "" {
+		t.Fatalf("materialized URL = %q, want empty", got)
+	}
+
+	for _, tc := range []struct {
+		name string
+		edit func(model.Channel)
+	}{
+		{"missing cmd", func(ch model.Channel) { delete(ch, model.KeyStalkerCmd) }},
+		{"missing portal", func(ch model.Channel) { delete(ch, model.KeyStalkerPortal) }},
+		{"missing mac", func(ch model.Channel) { delete(ch, model.KeyStalkerMAC) }},
+		{"non-HTTP portal", func(ch model.Channel) { ch[model.KeyStalkerPortal] = "ftp://portal.example/" }},
+		{"malformed mac", func(ch model.Channel) { ch[model.KeyStalkerMAC] = "00:1A:79:ZZ:BB:CC" }},
+		{"URL with unsupported scheme", func(ch model.Channel) { ch[model.KeyURL] = "ftp://cdn.example/live" }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bad := complete.Clone()
+			tc.edit(bad)
+			if err := AddSingleChannel(&model.Config{}, bad); err == nil {
+				t.Fatalf("%s snapshot was accepted", tc.name)
+			}
+		})
+	}
+}

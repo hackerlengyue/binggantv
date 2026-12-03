@@ -1379,6 +1379,19 @@ func pooledHTTPTransport(key string, proxyURL *url.URL, system bool) *retryingRo
 	return entry.retrier
 }
 
+// PooledHTTPTransportKeys returns the cache keys of the process-wide pooled
+// HTTP transports. It exists so regression tests can prove a code path reused
+// the configured proxy instead of inserting an ephemeral loopback endpoint.
+func PooledHTTPTransportKeys() []string {
+	pooledHTTPTransports.mu.Lock()
+	defer pooledHTTPTransports.mu.Unlock()
+	keys := make([]string, len(pooledHTTPTransports.entries))
+	for i := range pooledHTTPTransports.entries {
+		keys[i] = pooledHTTPTransports.entries[i].key
+	}
+	return keys
+}
+
 func newBaseHTTPTransport() *http.Transport {
 	base, ok := http.DefaultTransport.(*http.Transport)
 	if !ok || base == nil {
@@ -1704,6 +1717,10 @@ func IsRestrictedMediaHost(host string) bool {
 //     spellings are read with os.Getenv, so a decision allocates no environment snapshot.
 //  3. Otherwise delegate to MyGo's native OS proxy resolver (CFNetwork / WinHTTP / GIO).
 func systemProxyDynamic(req *http.Request) (*url.URL, error) {
+	return systemProxyWithFallback(req, "")
+}
+
+func systemProxyWithFallback(req *http.Request, fallbackScheme string) (*url.URL, error) {
 	if req == nil || req.URL == nil {
 		return nil, nil
 	}
@@ -1711,7 +1728,7 @@ func systemProxyDynamic(req *http.Request) (*url.URL, error) {
 		return nil, nil
 	}
 	if noProxy, found := systemNoProxyEnvGetenv(os.Getenv); found || hasStandardProxyEnv() {
-		return proxyFromEnvironment(req, os.Getenv, noProxy)
+		return proxyFromEnvironmentWithFallback(req, os.Getenv, noProxy, fallbackScheme)
 	}
 	proxy, err := nativeSystemProxy(req)
 	return withDefaultSOCKSPort(proxy), err
@@ -1721,6 +1738,42 @@ func systemProxyDynamic(req *http.Request) (*url.URL, error) {
 // (HTTP_PROXY/HTTPS_PROXY/ALL_PROXY in upper, lower or title case, plus NO_PROXY and native OS proxy).
 func SystemProxyDynamic(req *http.Request) (*url.URL, error) {
 	return systemProxyDynamic(req)
+}
+
+// ResolveStreamProbeProxy resolves the proxy for a raw TCP media probe using
+// an HTTP-family request. The known dynamic resolver can borrow the other
+// scheme's environment rule when the primary rule is absent. Other policies
+// get one request so their DIRECT decision is honored.
+func ResolveStreamProbeProxy(rt http.RoundTripper, req *http.Request, fallbackScheme string) (*url.URL, error) {
+	var policy func(*http.Request) (*url.URL, error)
+	for depth := 0; rt != nil && depth < 16; depth++ {
+		switch layer := rt.(type) {
+		case *http.Transport:
+			if layer != nil {
+				policy = layer.Proxy
+			}
+		case *restrictedDialTransport:
+			if layer != nil {
+				policy = layer.policy
+			}
+		case interface{ Unwrap() http.RoundTripper }:
+			rt = layer.Unwrap()
+			continue
+		}
+		break
+	}
+	if policy == nil {
+		return nil, nil
+	}
+	// Compare the entry points of the two named resolver functions. Arbitrary
+	// closures, including those using the environment internally, own their
+	// result and may return DIRECT intentionally.
+	switch reflect.ValueOf(policy).Pointer() {
+	case reflect.ValueOf(SystemProxyDynamic).Pointer(), reflect.ValueOf(systemProxyDynamic).Pointer():
+		return systemProxyWithFallback(req, fallbackScheme)
+	default:
+		return policy(req)
+	}
 }
 
 // EffectiveSystemProxyForURL resolves the effective system proxy URL string for rawURL
@@ -1772,6 +1825,10 @@ func firstProxyEnv(getenv func(string) string, keys ...string) string {
 }
 
 func proxyFromEnvironment(req *http.Request, getenv func(string) string, noProxy string) (*url.URL, error) {
+	return proxyFromEnvironmentWithFallback(req, getenv, noProxy, "")
+}
+
+func proxyFromEnvironmentWithFallback(req *http.Request, getenv func(string) string, noProxy, fallbackScheme string) (*url.URL, error) {
 	if req == nil || req.URL == nil {
 		return nil, nil
 	}
@@ -1782,7 +1839,11 @@ func proxyFromEnvironment(req *http.Request, getenv func(string) string, noProxy
 	if matchesNoProxy(req.URL.Scheme, req.URL.Host, host, noProxy) {
 		return nil, nil
 	}
-	return proxyForScheme(req.URL.Scheme, getenv)
+	proxy, err := proxyForScheme(req.URL.Scheme, getenv)
+	if proxy == nil && err == nil && fallbackScheme != "" {
+		return proxyForScheme(fallbackScheme, getenv)
+	}
+	return proxy, err
 }
 
 func proxyForSchemeFromEnv(scheme string) (*url.URL, error) {

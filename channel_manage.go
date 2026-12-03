@@ -26,6 +26,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 
@@ -40,6 +41,7 @@ import (
 	_ "golang.org/x/image/webp"
 	"golang.org/x/net/http/httpguts"
 
+	"binggantv/internal/epg"
 	"binggantv/internal/i18n"
 	"binggantv/internal/model"
 	"binggantv/internal/parser/m3u"
@@ -238,21 +240,73 @@ func isCrossOriginXtreamChannel(cfg *model.Config, ch model.Channel) bool {
 }
 
 // resolveChannelHeaders builds the 4-layer header map: channel > config > global custom > default UA.
+// A header given an empty value is an RFC 9110 explicit clear: it removes the inherited value
+// instead of being stored as an empty field, so a config or channel can suppress a global
+// User-Agent/Referer/custom header. Layer keys are applied in sorted order, so case-insensitive
+// duplicates resolve deterministically instead of by Go's randomized map iteration.
 func (a *app) resolveChannelHeaders(cfg *model.Config, ch model.Channel) (ua, referer string, headers map[string]string) {
+	ua, referer, headers, _ = a.resolveChannelHeadersWithClear(cfg, ch)
+	return ua, referer, headers
+}
+
+// resolveChannelHeadersWithClear resolves channel headers like resolveChannelHeaders and
+// additionally reports whether User-Agent was explicitly cleared (e.g. "User-Agent:" or
+// "User-Agent="), distinguishing an explicit clear from an unset default.
+func (a *app) resolveChannelHeadersWithClear(cfg *model.Config, ch model.Channel) (ua, referer string, headers map[string]string, uaCleared bool) {
 	headers = make(map[string]string)
+	deleteCI := func(k string) {
+		for existing := range headers {
+			if strings.EqualFold(existing, k) {
+				delete(headers, existing)
+			}
+		}
+	}
 	setCI := func(k, v string) {
 		k = strings.TrimSpace(k)
 		v = strings.TrimSpace(v)
 		if k == "" {
 			return
 		}
-		for existing := range headers {
-			if strings.EqualFold(existing, k) {
-				delete(headers, existing)
-				break
-			}
+		deleteCI(k)
+		if v == "" {
+			// Explicit clear: drop the inherited field and never store an empty one.
+			return
 		}
 		headers[k] = v
+	}
+	applyLayer := func(pairs map[string]string, skip func(string) bool) {
+		if len(pairs) == 0 {
+			return
+		}
+		keys := make([]string, 0, len(pairs))
+		for k := range pairs {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			if skip != nil && skip(k) {
+				continue
+			}
+			v := pairs[k]
+			switch {
+			case strings.EqualFold(strings.TrimSpace(k), "User-Agent"):
+				deleteCI(k)
+				if strings.TrimSpace(v) == "" {
+					// A clear suppresses the inherited configured UA; no empty
+					// User-Agent field is left for callers to apply next to ua.
+					ua = ""
+					uaCleared = true
+				} else {
+					ua = a.resolveUA(v)
+					uaCleared = false
+				}
+			case strings.EqualFold(strings.TrimSpace(k), "Referer"):
+				deleteCI(k)
+				referer = strings.TrimSpace(v)
+			default:
+				setCI(k, v)
+			}
+		}
 	}
 
 	// 1. Default / Global UA + global custom headers (skipped for untrusted LAN/DLNA-received URLs).
@@ -260,16 +314,7 @@ func (a *app) resolveChannelHeaders(cfg *model.Config, ch model.Channel) (ua, re
 		ua = defaultPlatformUserAgent()
 	} else {
 		ua = a.resolveUA(a.settings.customUserAgent)
-		for k, v := range source.ParseCustomHeaders(a.settings.customHTTPHeaders) {
-			if strings.EqualFold(k, "User-Agent") && strings.TrimSpace(v) != "" {
-				ua = a.resolveUA(v)
-				continue
-			}
-			if strings.EqualFold(k, "Referer") && strings.TrimSpace(v) != "" {
-				referer = strings.TrimSpace(v)
-			}
-			setCI(k, v)
-		}
+		applyLayer(source.ParseCustomHeaders(a.settings.customHTTPHeaders), nil)
 	}
 
 	// 2. Config-level headers (never apply a live Stalker/Xtream config's headers to a saved
@@ -277,35 +322,19 @@ func (a *app) resolveChannelHeaders(cfg *model.Config, ch model.Channel) (ua, re
 	// and never attach portal-scoped credentials to an Xtream direct_source on a different origin).
 	if cfg != nil && !source.IsDetachedSourceSnapshot(cfg, ch) {
 		crossOriginXtream := isCrossOriginXtreamChannel(cfg, ch)
-		for k, v := range cfg.Headers {
-			if crossOriginXtream && source.IsCredentialHeader(k) {
-				continue
-			}
-			if strings.EqualFold(k, "User-Agent") && strings.TrimSpace(v) != "" {
-				ua = a.resolveUA(v)
-				continue
-			}
-			if strings.EqualFold(k, "Referer") && strings.TrimSpace(v) != "" {
-				referer = strings.TrimSpace(v)
-			}
-			setCI(k, v)
+		skipCredential := func(k string) bool {
+			return crossOriginXtream && source.IsCredentialHeader(k)
 		}
+		applyLayer(cfg.Headers, skipCredential)
 	}
 
 	// 3. Channel-level overrides (highest priority).
 	if ch != nil {
-		for k, v := range source.ParseCustomHeaders(ch[model.KeyHTTPHeader]) {
-			if strings.EqualFold(k, "User-Agent") && strings.TrimSpace(v) != "" {
-				ua = a.resolveUA(v)
-				continue
-			}
-			if strings.EqualFold(k, "Referer") && strings.TrimSpace(v) != "" {
-				referer = strings.TrimSpace(v)
-			}
-			setCI(k, v)
-		}
+		applyLayer(source.ParseCustomHeaders(ch[model.KeyHTTPHeader]), nil)
 		if cu := strings.TrimSpace(ch[model.KeyHTTPUserAgent]); cu != "" {
+			deleteCI("User-Agent")
 			ua = a.resolveUA(cu)
+			uaCleared = false
 		}
 		if cr := strings.TrimSpace(ch[model.KeyHTTPReferrer]); cr != "" {
 			referer = cr
@@ -323,7 +352,7 @@ func (a *app) resolveChannelHeaders(cfg *model.Config, ch model.Channel) (ua, re
 	if ch != nil {
 		referer, headers = a.scopePlaybackHeadersForTarget(cfg, ch, ch.URL(), referer, headers)
 	}
-	return ua, referer, headers
+	return ua, referer, headers, uaCleared
 }
 
 // getCachedBitmap caches GPU ui.Bitmap instances by cacheKey to avoid per-frame pixel re-uploads.
@@ -621,15 +650,18 @@ func parseLogoIP(host string) netip.Addr {
 }
 
 // logoOriginTier grants LAN and loopback access to a configured local source. Favorites, history,
-// deep links and detached snapshots use the public tier whenever the source config is missing or
-// does not match. A remote playlist requires its own RemoteURL to establish its origin.
+// deep links, detached snapshots and merge configs without an explicit local member use the public
+// tier whenever the source config is missing or does not match. A remote playlist requires its own
+// RemoteURL to establish its origin.
 func logoOriginTier(cfg *model.Config, ch model.Channel) logoHostTier {
 	if cfg == nil || source.IsDetachedSourceSnapshot(cfg, ch) {
 		return logoHostPublic
 	}
 	switch cfg.Type {
-	case model.ConfigTypeLocal, model.ConfigTypeMerge:
+	case model.ConfigTypeLocal:
 		return logoHostLoopback
+	case model.ConfigTypeMerge:
+		return logoHostPublic
 	case model.ConfigTypeRemote:
 		if strings.TrimSpace(cfg.RemoteURL) == "" {
 			return logoHostPublic
@@ -637,6 +669,30 @@ func logoOriginTier(cfg *model.Config, ch model.Channel) logoHostTier {
 	}
 	// A channel's playback URL is independent of the source that supplied the logo.
 	return logoOriginTierFrom(cfg.RemoteURL, ch[model.KeyStalkerPortal], ch[model.KeyXtreamServer])
+}
+
+// logoOriginTierForChannel resolves a merged channel's logo trust tier from its
+// owning member config (KeyMergeSourceID), defaulting to logoHostPublic unless
+// that owning member establishes local trust.
+func (a *app) logoOriginTierForChannel(cfg *model.Config, ch model.Channel) logoHostTier {
+	if cfg != nil && cfg.Type == model.ConfigTypeMerge {
+		if a == nil || ch == nil {
+			return logoHostPublic
+		}
+		memberID := strings.TrimSpace(ch[model.KeyMergeSourceID])
+		if memberID == "" {
+			return logoHostPublic
+		}
+		if len(cfg.MergeSourceIDs) > 0 && !slices.Contains(cfg.MergeSourceIDs, memberID) {
+			return logoHostPublic
+		}
+		memberCfg := a.findConfigByID(memberID)
+		if memberCfg == nil || memberCfg.Type == model.ConfigTypeMerge {
+			return logoHostPublic
+		}
+		return logoOriginTier(memberCfg, ch)
+	}
+	return logoOriginTier(cfg, ch)
 }
 
 // logoOriginTierFrom requires at least one local origin URL. Every supplied origin must be local.
@@ -789,31 +845,39 @@ func remoteLogoDialContext(
 	}
 }
 
-func guardRemoteLogoTransport(client *http.Client, origin logoHostTier) {
+// guardRemoteLogoTransport installs the tier guard on client and returns the
+// cleanup for the transport clone it may build (the caller owns the clone).
+func guardRemoteLogoTransport(client *http.Client, origin logoHostTier) func() {
+	noop := func() {}
 	if client.Transport == nil {
 		client.Transport = http.DefaultTransport
 	}
 	base := source.BaseHTTPTransport(client.Transport)
 	if base == nil {
-		return
+		return noop
 	}
 	proxy := base.Proxy
 	if proxy != nil {
+		baseProxy := proxy
 		proxy = func(req *http.Request) (*url.URL, error) {
-			selected, err := base.Proxy(req)
-			if err == nil && selected != nil {
-				// A forward proxy can resolve the destination independently.
-				// Refuse this route without falling back to a direct request.
-				return nil, errRemoteLogoBlocked
+			selected, err := baseProxy(req)
+			if err != nil || selected == nil {
+				return selected, err
 			}
-			return nil, err
+			// A forward proxy resolves destination hostnames on its own side, so
+			// this transport cannot enforce the resolved-address guard against
+			// DNS rebinding or split-horizon names resolving to loopback, LAN, or
+			// metadata endpoints. Refuse forward-proxied logo fetches for
+			// restricted origins (public/private); direct routes (selected == nil)
+			// continue through remoteLogoDialContext.
+			return nil, errRemoteLogoBlocked
 		}
 	}
-	cloned, _ := source.CloneClientWithProxy(client, proxy)
+	cloned, cleanup := source.CloneClientWithProxy(client, proxy)
 	if _, native := cloned.Transport.(*http.Transport); native && client.Transport != base {
 		// The clone helper preserves the app's retry wrapper. Keep other
 		// wrappers intact when it can only clone their underlying transport.
-		return
+		return cleanup
 	}
 	client.Transport = cloned.Transport
 	transport := source.BaseHTTPTransport(client.Transport)
@@ -837,18 +901,19 @@ func guardRemoteLogoTransport(client *http.Client, origin logoHostTier) {
 			return tlsDial(network, addr)
 		})
 	}
+	return cleanup
 }
 
-// remoteLogoGuardedClient installs request restrictions on clones of the
-// shared client and, for restricted origins, its standard HTTP transport.
-func remoteLogoGuardedClient(c *http.Client, origin logoHostTier) *http.Client {
+// remoteLogoGuardedClient installs request and transport restrictions on clones
+// of the shared client for every origin tier (including logoHostLoopback) so
+// blocked metadata and link-local destinations can never reach the dialer. The
+// returned cleanup releases the transport clone the guard may have built.
+func remoteLogoGuardedClient(c *http.Client, origin logoHostTier) (*http.Client, func()) {
 	if c == nil {
 		c = http.DefaultClient
 	}
 	cp := *c
-	if origin == logoHostPublic || origin == logoHostPrivate {
-		guardRemoteLogoTransport(&cp, origin)
-	}
+	cleanup := guardRemoteLogoTransport(&cp, origin)
 	// Chain any guard the client already carries so a proxy client keeps its own restrictions.
 	existing := c.CheckRedirect
 	guard := remoteLogoRedirectGuard(origin)
@@ -862,7 +927,7 @@ func remoteLogoGuardedClient(c *http.Client, origin logoHostTier) *http.Client {
 		}
 		return guard(req, via)
 	}
-	return &cp
+	return &cp, cleanup
 }
 
 type remoteLogoFetchPool struct {
@@ -1517,11 +1582,78 @@ type remoteLogoNativeProxyState struct {
 	expires time.Time
 }
 
-var remoteLogoNativeProxyResolver = source.SystemProxyDynamic
+var (
+	remoteLogoNativeProxyResolver = source.SystemProxyDynamic
+	remoteLogoSysProxyScopeCalls  atomic.Int64
+)
+
+type remoteLogoPassKey struct {
+	cfgID         string
+	cfgRev        int64
+	memRev        uint64
+	netSig        string
+	originTier    logoHostTier
+	chProxyID     string
+	chHTTPProxy   string
+	chSOCKS5Proxy string
+	chDisableSys  string
+	chMergeSrcID  string
+	logoURL       string
+}
+
+type remoteLogoPassEntry struct {
+	cacheKey string
+	ok       bool
+}
+
+type remoteLogoPassCache struct {
+	active      bool
+	netSig      string
+	sysScope    string
+	sysScopeSet bool
+	keys        map[remoteLogoPassKey]remoteLogoPassEntry
+}
+
+func (a *app) beginRemoteLogoRenderPass() func() {
+	if a == nil {
+		return func() {}
+	}
+	extra := a.pagesExtra()
+	pass := &extra.remoteLogoPass
+	if pass.active {
+		return func() {}
+	}
+	pass.active = true
+	pass.netSig = extra.probeNetSig
+	pass.sysScope = ""
+	pass.sysScopeSet = false
+	clear(pass.keys)
+	return func() {
+		pass.active = false
+		pass.sysScope = ""
+		pass.sysScopeSet = false
+		clear(pass.keys)
+	}
+}
+
+func (a *app) remoteLogoSysProxyScopeForPass() string {
+	if a != nil {
+		pass := &a.pagesExtra().remoteLogoPass
+		if pass.active {
+			if !pass.sysScopeSet {
+				pass.sysScope = remoteLogoSysProxyScope()
+				pass.sysScopeSet = true
+			}
+			return pass.sysScope
+		}
+	}
+	return remoteLogoSysProxyScope()
+}
 
 // remoteLogoSysProxyScope is safe during paint. Include the full environment
 // policy because a redirect can use a different proxy from the starting URL.
 func remoteLogoSysProxyScope() string {
+	remoteLogoSysProxyScopeCalls.Add(1)
 	var policy []byte
 	for _, name := range [...]string{
 		"HTTP_PROXY", "http_proxy", "Http_Proxy",
@@ -1596,7 +1728,7 @@ func (r *remoteLogoProxyRoutes) matches(ctx context.Context, state *remoteLogoNa
 func (job remoteLogoFetchJob) prepareClient(routes *remoteLogoProxyRoutes) (*http.Client, func()) {
 	client := job.client
 	if routes == nil {
-		return remoteLogoGuardedClient(client, job.originTier), func() {}
+		return remoteLogoGuardedClient(client, job.originTier)
 	}
 	if client.Transport == nil {
 		withTransport := *client
@@ -1604,7 +1736,11 @@ func (job remoteLogoFetchJob) prepareClient(routes *remoteLogoProxyRoutes) (*htt
 		client = &withTransport
 	}
 	client, cleanup := source.CloneClientWithProxy(client, routes.proxy)
-	return remoteLogoGuardedClient(client, job.originTier), cleanup
+	guarded, guardedCleanup := remoteLogoGuardedClient(client, job.originTier)
+	return guarded, func() {
+		guardedCleanup()
+		cleanup()
+	}
 }
 
 // getRemoteLogoBitmap fetches remote tvg-logo images through the channel/config's dedicated HTTP client
@@ -1618,14 +1754,51 @@ func (a *app) getRemoteLogoBitmap(cfg *model.Config, ch model.Channel, logoURL s
 // system-proxy branch must stay resolution-free (see remoteLogoSysProxyScope); the returned bool is
 // false when the channel's proxy configuration is malformed and the fetch must be refused.
 func (a *app) remoteLogoCacheKey(cfg *model.Config, ch model.Channel, logoURL string, originTier logoHostTier) (string, bool) {
+	var pass *remoteLogoPassCache
+	var pKey remoteLogoPassKey
+	if a != nil {
+		if p := &a.pagesExtra().remoteLogoPass; p.active {
+			pass = p
+			var cfgID string
+			var cfgRev int64
+			var memRev uint64
+			if cfg != nil {
+				cfgID, cfgRev, memRev = cfg.ID, cfg.Rev, a.configRevs[cfg.ID]
+			}
+			pKey = remoteLogoPassKey{
+				cfgID:         cfgID,
+				cfgRev:        cfgRev,
+				memRev:        memRev,
+				netSig:        pass.netSig,
+				originTier:    originTier,
+				chProxyID:     ch[model.KeySourceProxyID],
+				chHTTPProxy:   ch[model.KeyHTTPProxy],
+				chSOCKS5Proxy: ch[model.KeySOCKS5Proxy],
+				chDisableSys:  ch[model.KeySourceDirectProxy],
+				chMergeSrcID:  ch[model.KeyMergeSourceID],
+				logoURL:       logoURL,
+			}
+			if cached, hit := pass.keys[pKey]; hit {
+				return cached.cacheKey, cached.ok
+			}
+		}
+	}
 	proxySig, proxyErr := a.resolveProxyURLForChannel(cfg, ch)
 	if proxyErr != nil {
+		if pass != nil {
+			if pass.keys == nil {
+				pass.keys = make(map[remoteLogoPassKey]remoteLogoPassEntry, 64)
+			}
+			if len(pass.keys) < 512 {
+				pass.keys[pKey] = remoteLogoPassEntry{ok: false}
+			}
+		}
 		return "", false
 	}
 	if a.disableSystemProxyForChannel(cfg, ch) {
 		proxySig += "|nosys"
 	} else if proxySig == "" {
-		proxySig = remoteLogoSysProxyScope()
+		proxySig = a.remoteLogoSysProxyScopeForPass()
 	}
 	// Origins with different redirect permissions cannot share bitmaps.
 	switch originTier {
@@ -1634,7 +1807,16 @@ func (a *app) remoteLogoCacheKey(cfg *model.Config, ch model.Channel, logoURL st
 	case logoHostPrivate:
 		proxySig += "|private"
 	}
-	return proxySig + "|" + logoURL, true
+	key := proxySig + "|" + logoURL
+	if pass != nil {
+		if pass.keys == nil {
+			pass.keys = make(map[remoteLogoPassKey]remoteLogoPassEntry, 64)
+		}
+		if len(pass.keys) < 512 {
+			pass.keys[pKey] = remoteLogoPassEntry{cacheKey: key, ok: true}
+		}
+	}
+	return key, true
 }
 
 func (a *app) getRemoteLogoBitmapWithContext(c *ui.Context, cfg *model.Config, ch model.Channel, logoURL string) *ui.Bitmap {
@@ -1646,7 +1828,7 @@ func (a *app) getRemoteLogoBitmapWithContext(c *ui.Context, cfg *model.Config, c
 	// An untrusted public playlist must not be able to make the app send a blind GET to this
 	// device (127.0.0.1), the local LAN or a cloud metadata service just because one of its
 	// channels carries such a tvg-logo. Refuse before any cache or network work.
-	originTier := logoOriginTier(cfg, ch)
+	originTier := a.logoOriginTierForChannel(cfg, ch)
 	if !logoFetchTargetAllowed(logoURL, originTier) {
 		return nil
 	}
@@ -2813,7 +2995,8 @@ func scrubChannelErrorCredentials(detail string) string {
 // consumeManualPreviewKey reports whether a manual 刷新配置 asked for this probe key to be
 // recaptured, and forgets the request so only one frame forces the capture. Callers ask
 // only once they know this frame can capture, so a card that cannot show a preview leaves
-// its key armed for a later frame that can.
+// its key armed for a later frame that can. Keys are scoped to the latest config and
+// network revision and automatically dropped if the scope goes stale.
 func (a *app) consumeManualPreviewKey(key string) bool {
 	if key == "" || a == nil {
 		return false
@@ -2822,10 +3005,21 @@ func (a *app) consumeManualPreviewKey(key string) bool {
 	if len(extra.manualPreviewKeys) == 0 {
 		return false
 	}
+	if scope := extra.manualPreviewScope; scope.cfgID != "" {
+		cur := a.findConfigByID(scope.cfgID)
+		if cur == nil || cur.Rev != scope.cfgRev || a.configRevs[scope.cfgID] != scope.memRev || a.pagesProbeNetSignature() != scope.netSig {
+			a.clearManualPreviewKeys()
+			return false
+		}
+	}
 	if _, ok := extra.manualPreviewKeys[key]; !ok {
 		return false
 	}
 	delete(extra.manualPreviewKeys, key)
+	if len(extra.manualPreviewKeys) == 0 {
+		extra.manualPreviewKeys = nil
+		extra.manualPreviewScope = manualPreviewScope{}
+	}
 	return true
 }
 
@@ -3039,20 +3233,30 @@ func dlnaReceivedHistoryChannel(ch model.Channel, origin string) model.Channel {
 }
 
 // sanitizeDLNARecentlyPlayedChannel replaces the transient loopback guard URL a DLNA
-// cast opened with the renderer's raw URL. The guard proxy lives only for the active
-// cast (settings_page.go stops it on Stop/unbind), so persisting 127.0.0.1:<port>/p/
-// <token> would leave a dead Recently Played entry that cannot be replayed.
+// cast or guarded replay opened with the renderer's raw URL. The guard proxy lives
+// only for the active cast or playback session, so persisting 127.0.0.1:<port>/p/
+// <token> would leave a dead Recently Played or Favorite entry that cannot be replayed.
 func (a *app) sanitizeDLNARecentlyPlayedChannel(ch model.Channel) model.Channel {
 	if a == nil || ch == nil {
 		return ch
 	}
 	raw := strings.TrimSpace(ch[model.KeyURL])
-	if raw == "" || a.dlnaLastReceivedURL == "" {
+	if raw == "" {
 		return ch
 	}
 	if v, ok := dlnaGuardProxies.Load(a); ok {
 		if p, ok := v.(*dlnaGuardProxy); ok && p != nil && p.localURL == raw && p.originURL != "" {
 			return dlnaReceivedHistoryChannel(ch, p.originURL)
+		}
+	}
+	if ex := a.playerExtra(); ex != nil && ex.dlnaReplayGuard != nil && ex.dlnaReplayGuard.localURL == raw && ex.dlnaReplayGuard.originURL != "" {
+		return dlnaReceivedHistoryChannel(ch, ex.dlnaReplayGuard.originURL)
+	}
+	if s, ok := a.lookupSplitState(); ok && s != nil {
+		for i := range s.slots {
+			if p := s.slots[i].dlnaReplayGuard; p != nil && p.localURL == raw && p.originURL != "" {
+				return dlnaReceivedHistoryChannel(ch, p.originURL)
+			}
 		}
 	}
 	// A stopped proxy is dropped from dlnaGuardProxies before the record lands.
@@ -3067,10 +3271,86 @@ func (a *app) sanitizeDLNARecentlyPlayedChannel(ch model.Channel) model.Channel 
 	}
 	// Explicit cast provenance identifies the channel even after the proxy's
 	// exact URL is no longer known (for example a receiver restart).
-	if dlnaChannelHasCastProvenance(ch) && dlnaGuardLoopbackPlayURL(raw) {
+	if a.dlnaLastReceivedURL != "" && dlnaChannelHasCastProvenance(ch) && dlnaGuardLoopbackPlayURL(raw) {
 		return dlnaReceivedHistoryChannel(ch, a.dlnaLastReceivedURL)
 	}
 	return ch
+}
+
+// ownsDLNAGuardProxyURL reports whether rawURL is the exact local loopback URL
+// of an active app-owned DLNA destination-guard proxy (live receiver cast, main
+// player replay session, or split-screen replay slot).
+func (a *app) ownsDLNAGuardProxyURL(rawURL string) bool {
+	if a == nil {
+		return false
+	}
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return false
+	}
+	if v, ok := dlnaGuardProxies.Load(a); ok {
+		if p, ok := v.(*dlnaGuardProxy); ok && p != nil && p.live() && p.localURL == trimmed {
+			return true
+		}
+	}
+	if ex := a.playerExtra(); ex != nil && ex.dlnaReplayGuard != nil && ex.dlnaReplayGuard.live() && ex.dlnaReplayGuard.localURL == trimmed {
+		return true
+	}
+	if s, ok := a.lookupSplitState(); ok && s != nil {
+		for i := range s.slots {
+			if p := s.slots[i].dlnaReplayGuard; p != nil && p.live() && p.localURL == trimmed {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// prepareDLNAReplayGuard validates a DLNA-provenance channel target and creates
+// a playback-session-owned destination-guard proxy for non-loopback HTTP(S)
+// URLs. Non-HTTP targets are restricted to policy-approved IP literals so
+// hostname-based RTSP/RTMP/RTP/UDP URLs cannot DNS-rebind.
+func (a *app) prepareDLNAReplayGuard(ch model.Channel, rawURL string) (string, *dlnaGuardProxy, bool) {
+	if a == nil || ch == nil || !dlnaChannelHasCastProvenance(ch) {
+		return rawURL, nil, true
+	}
+	raw := strings.TrimSpace(rawURL)
+	if raw == "" {
+		return "", nil, false
+	}
+	if a.isCurrentDLNAReceivedOrGuardedMedia() && a.ownsDLNAGuardProxyURL(raw) {
+		return raw, nil, true
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Opaque != "" {
+		return "", nil, false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
+	if scheme != "http" && scheme != "https" {
+		if !dlnaNonHTTPTargetAllowed(parsed) {
+			return "", nil, false
+		}
+		return raw, nil, true
+	}
+	host := parsed.Hostname()
+	if host == "" {
+		return "", nil, false
+	}
+	if dlnaHostIsLoopback(host) {
+		// Reject stale ephemeral loopback guard URLs that are no longer live.
+		if dlnaGuardLoopbackPlayURL(raw) && !a.ownsDLNAGuardProxyURL(raw) {
+			return "", nil, false
+		}
+		return raw, nil, true
+	}
+	p, proxyErr := a.createDLNAGuardProxy(raw)
+	if proxyErr != nil || p == nil || !p.live() {
+		if p != nil {
+			p.stop()
+		}
+		return "", nil, false
+	}
+	return p.localURL, p, true
 }
 
 // guardDLNAHistoryReplayChannel reapplies the DLNA destination guard when a
@@ -3088,25 +3368,40 @@ func (a *app) guardDLNAHistoryReplayChannel(ch model.Channel) (model.Channel, bo
 	}
 	parsed, err := url.Parse(raw)
 	if err != nil || parsed.Opaque != "" {
-		a.setNotice(a.locText("播放失败")+": "+raw, true)
+		a.setNotice(a.locText("播放失败")+": "+redactDisplayURL(raw), true)
 		return ch, false
 	}
 	scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
 	if scheme != "http" && scheme != "https" {
-		// Non-HTTP casts were opened without a guard; keep that behavior.
+		if !dlnaNonHTTPTargetAllowed(parsed) {
+			a.setNotice(a.locText("播放失败")+": "+redactDisplayURL(raw), true)
+			return ch, false
+		}
 		return ch, true
 	}
 	host := parsed.Hostname()
-	if host == "" || dlnaHostIsLoopback(host) {
+	if host == "" {
+		a.setNotice(a.locText("播放失败")+": "+redactDisplayURL(raw), true)
+		return ch, false
+	}
+	if dlnaHostIsLoopback(host) {
+		if dlnaGuardLoopbackPlayURL(raw) && !a.ownsDLNAGuardProxyURL(raw) {
+			a.setNotice(a.locText("播放失败")+": "+redactDisplayURL(raw), true)
+			return ch, false
+		}
 		return ch, true
 	}
-	if !dlnaDestinationURLAllowed(parsed, dlnaHostIsPrivateLAN(host)) {
-		a.setNotice(a.locText("播放失败")+": "+raw, true)
+	allowPrivateLAN := dlnaHostIsPrivateLAN(host)
+	if !allowPrivateLAN {
+		allowPrivateLAN = dlnaPrivateLANHostAllowed(host)
+	}
+	if !dlnaDestinationURLAllowed(parsed, allowPrivateLAN) {
+		a.setNotice(a.locText("播放失败")+": "+redactDisplayURL(raw), true)
 		return ch, false
 	}
 	guarded, proxyErr := a.ensureDLNAGuardProxyURL(a.dlnaRecvGen, raw)
 	if proxyErr != nil || guarded == "" {
-		a.setNotice(a.locText("播放失败")+": "+raw, true)
+		a.setNotice(a.locText("播放失败")+": "+redactDisplayURL(raw), true)
 		return ch, false
 	}
 	cp := ch.Clone()
@@ -3362,6 +3657,7 @@ func (a *app) runExportSelectedChannelsM3U(ctx context.Context, requests *app, w
 	}
 	go func() {
 		if requests != nil {
+			defer requests.closeDetachedSnapshotClients()
 			defer requests.closePooledProxyClients(true)
 		}
 		outPath := a.saveM3UExportPath(win, dialog)
@@ -3490,42 +3786,80 @@ func (a *app) beginRestoreGuardedUIStoreWrite(busyPrefix string) (func(), error)
 // moveFavoriteOrder shifts a favorite up/down and persists seq to SQLite.
 // Every window that marks channels as favorites is asked to repaint.
 func (a *app) moveFavoriteOrder(key string, delta int) {
-	idx := -1
-	for i, f := range a.favorites {
-		if f.Key == key {
-			idx = i
-			break
-		}
-	}
-	target := idx + delta
-	if delta == 0 || idx < 0 || target < 0 || target >= len(a.favorites) {
+	if delta == 0 {
 		return
 	}
-	next := slices.Clone(a.favorites)
-	next[idx], next[target] = next[target], next[idx]
-	keys := make([]string, len(next))
-	for i := range next {
-		keys[i] = next[i].Key
-	}
+	a.persistFavoriteOrder(func(current []model.Favorite) []model.Favorite {
+		idx := slices.IndexFunc(current, func(f model.Favorite) bool { return f.Key == key })
+		target := idx + delta
+		if idx < 0 || target < 0 || target >= len(current) {
+			return current
+		}
+		next := slices.Clone(current)
+		next[idx], next[target] = next[target], next[idx]
+		return next
+	})
+}
+
+// persistFavoriteOrder applies a reorder to the latest list on the same FIFO
+// worker as toggles and deletes, then publishes the committed order on the UI thread.
+func (a *app) persistFavoriteOrder(reorder func([]model.Favorite) []model.Favorite) bool {
 	const errorPrefix = "保存收藏排序失败："
-	finish, err := a.beginUIStoreWrite(errorPrefix)
+	write := func(st *store.Store, current []model.Favorite) ([]model.Favorite, error) {
+		next := reorder(current)
+		if sameOrder(next, current, func(f model.Favorite) string { return f.Key }) {
+			return nil, nil
+		}
+		if st != nil {
+			keys := make([]string, len(next))
+			for i, fav := range next {
+				keys[i] = fav.Key
+			}
+			if err := st.ReorderFavorites(keys); err != nil {
+				return nil, err
+			}
+		}
+		for i := range next {
+			next[i].Seq = i
+		}
+		return next, nil
+	}
+	publish := func(next []model.Favorite, err error) bool {
+		if err != nil {
+			a.setNotice(a.locText(errorPrefix)+err.Error(), true)
+			return false
+		}
+		if next == nil {
+			return false
+		}
+		a.favorites = next
+		a.rebuildFavoriteIndex()
+		a.favoritesRev++
+		a.invalidateOtherWindows()
+		return true
+	}
+	if a.store != nil && a.hasDispatcher() {
+		if a.storeRestorePending.Load() {
+			a.noticeChannelStoreWriteRefusal(errStoreRestorePending)
+			return false
+		}
+		a.runSerializedStoreMutation(func(st *store.Store) func() {
+			current, err := st.ListFavorites()
+			var next []model.Favorite
+			if err == nil {
+				next, err = write(st, current)
+			}
+			return func() { publish(next, err) }
+		})
+		return true
+	}
+	finish, err := a.beginRestoreGuardedUIStoreWrite(errorPrefix)
 	if err != nil {
 		a.noticeChannelStoreWriteRefusal(err)
-		return
+		return false
 	}
 	defer finish()
-	if a.store != nil {
-		if err := a.store.ReorderFavorites(keys); err != nil {
-			a.setNotice(a.locText(errorPrefix)+err.Error(), true)
-			return
-		}
-	}
-	a.favorites = next
-	for i := range a.favorites {
-		a.favorites[i].Seq = i
-	}
-	a.favoritesRev++
-	a.invalidateOtherWindows()
+	return publish(write(a.store, a.favorites))
 }
 
 // moveIndicesBefore returns list with the items at positions from moved together, keeping
@@ -3620,6 +3954,22 @@ func (a *app) batchDeleteFavorites(keys []string) error {
 		return nil
 	}
 	const errorPrefix = "批量删除收藏失败："
+	if a.store != nil && a.hasDispatcher() {
+		if a.storeRestorePending.Load() {
+			return errStoreRestorePending
+		}
+		a.runSerializedStoreMutation(func(st *store.Store) func() {
+			deleted, err := st.DeleteFavorites(cleanKeys)
+			return func() {
+				if err != nil {
+					a.setNotice(a.locText(errorPrefix)+err.Error(), true)
+					return
+				}
+				a.applyDeletedFavorites(keySet, deleted)
+			}
+		})
+		return nil
+	}
 	finish, err := a.beginRestoreGuardedUIStoreWrite(errorPrefix)
 	if err != nil {
 		a.noticeChannelStoreWriteRefusal(err)
@@ -3628,13 +3978,17 @@ func (a *app) batchDeleteFavorites(keys []string) error {
 	defer finish()
 	var deleted int
 	if a.store != nil {
-		n, err := a.store.DeleteFavorites(cleanKeys)
+		deleted, err = a.store.DeleteFavorites(cleanKeys)
 		if err != nil {
 			a.setNotice(a.locText(errorPrefix)+err.Error(), true)
 			return err
 		}
-		deleted = n
 	}
+	a.applyDeletedFavorites(keySet, deleted)
+	return nil
+}
+
+func (a *app) applyDeletedFavorites(keySet map[string]bool, deleted int) {
 	before := len(a.favorites)
 	next := make([]model.Favorite, 0, len(a.favorites))
 	for _, f := range a.favorites {
@@ -3649,7 +4003,7 @@ func (a *app) batchDeleteFavorites(keys []string) error {
 		if len(a.favorites) == 0 {
 			a.batchSelectMode = false
 		}
-		return nil
+		return
 	}
 	a.favorites = next
 	a.rebuildFavoriteIndex()
@@ -3666,7 +4020,6 @@ func (a *app) batchDeleteFavorites(keys []string) error {
 	}
 	a.setNotice(fmt.Sprintf(a.locText("已取消收藏 %d 个频道"), removed), false)
 	a.invalidateOtherWindows()
-	return nil
 }
 
 // reorderListedFavorites moves the favorites at the listed positions before listed position
@@ -3686,33 +4039,41 @@ func (a *app) reorderListedFavorites(listed []model.Channel, from []int, to int)
 			return false
 		}
 	}
-	next := moveIndicesBefore(a.favorites, from, to)
-	if sameOrder(next, a.favorites, func(f model.Favorite) string { return f.Key }) {
+	if sameOrder(moveIndicesBefore(a.favorites, from, to), a.favorites, func(f model.Favorite) string { return f.Key }) {
 		return false
 	}
-	keys := make([]string, len(next))
-	for i := range next {
-		keys[i] = next[i].Key
-	}
-	const errorPrefix = "保存收藏排序失败："
-	finish, err := a.beginUIStoreWrite(errorPrefix)
-	if err != nil {
-		return false
-	}
-	defer finish()
-	if a.store != nil {
-		if err := a.store.ReorderFavorites(keys); err != nil {
-			a.setNotice(a.locText(errorPrefix)+err.Error(), true)
-			return false
+	moved := make(map[string]bool, len(from))
+	for _, idx := range from {
+		if idx >= 0 && idx < len(listed) {
+			moved[a.favorites[idx].Key] = true
 		}
 	}
-	for i := range next {
-		next[i].Seq = i
+	// Store the drop location by key so an earlier queued toggle or delete can
+	// change row positions without redirecting the drag to another favorite.
+	var anchors []string
+	for _, fav := range a.favorites[to:] {
+		if !moved[fav.Key] {
+			anchors = append(anchors, fav.Key)
+		}
 	}
-	a.favorites = next
-	a.favoritesRev++
-	a.invalidateOtherWindows()
-	return true
+	return a.persistFavoriteOrder(func(current []model.Favorite) []model.Favorite {
+		positions := make(map[string]int, len(current))
+		selected := make([]int, 0, len(moved))
+		for i, fav := range current {
+			positions[fav.Key] = i
+			if moved[fav.Key] {
+				selected = append(selected, i)
+			}
+		}
+		target := len(current)
+		for _, key := range anchors {
+			if i, ok := positions[key]; ok {
+				target = i
+				break
+			}
+		}
+		return moveIndicesBefore(current, selected, target)
+	})
 }
 
 // reorderListedChannels moves the listed channels at positions from before listed position to
@@ -4339,52 +4700,90 @@ func (a *app) toggleBanCategory(cfg *model.Config, cat string) {
 	if cfg == nil || cat == "" {
 		return
 	}
-	next := slices.Clone(cfg.BanCategoryList)
-	if idx := slices.Index(next, cat); idx >= 0 {
-		next = slices.Delete(next, idx, idx+1)
-	} else {
-		next = append(next, cat)
-	}
 	const errorPrefix = "更新分类可见性失败："
-	finish, err := a.beginRestoreGuardedUIStoreWrite(errorPrefix)
-	if err != nil {
-		a.noticeChannelStoreWriteRefusal(err)
+	if a.store == nil {
+		next := slices.Clone(cfg.BanCategoryList)
+		if idx := slices.Index(next, cat); idx >= 0 {
+			next = slices.Delete(next, idx, idx+1)
+		} else {
+			next = append(next, cat)
+		}
+		cfg.BanCategoryList = next
+		a.bumpConfigRev(cfg.ID)
+		if a.activeConfigID == cfg.ID && a.selectedFilter == cat && slices.Contains(next, cat) {
+			a.selectedFilter = ""
+		}
+		a.invalidateOtherWindows()
 		return
 	}
-	defer finish()
-	if a.store != nil {
-		newRev, err := a.store.UpdateConfigBanCategories(cfg.ID, next)
-		if err != nil {
-			a.setNotice(a.locText(errorPrefix)+err.Error(), true)
-			return
-		}
-		if newRev != cfg.Rev+1 {
-			// A concurrent background refresh committed before this toggle; reload full row so channels stay in sync.
-			if fresh, getErr := a.store.GetConfig(cfg.ID); getErr == nil {
-				fresh.NormalizeDefaults()
-				fresh.Selected = cfg.Selected
-				*cfg = *fresh
-				a.markConfigChannelsLoaded(cfg.ID)
-			} else {
-				cfg.BanCategoryList = next
-				cfg.Rev = newRev
-				// Never keep stale channels under a current revision: a later channel
-				// mutation would CAS them over the intervening write. Force a reload.
-				cfg.Channels = nil
-				delete(a.channelsLoaded, cfg.ID)
-			}
+	if a.storeRestorePending.Load() {
+		a.noticeChannelStoreWriteRefusal(&storeRestorePendingError{message: a.locText("正在导入...")})
+		return
+	}
+	cfgID := cfg.ID
+	wasHydrated := a.channelsLoaded[cfgID]
+	a.runSerializedStoreMutation(func(st *store.Store) func() {
+		var (
+			next   []string
+			newRev int64
+			fresh  *model.Config
+			err    error
+		)
+		base, getErr := st.GetConfig(cfgID)
+		if getErr != nil {
+			err = getErr
 		} else {
-			cfg.BanCategoryList = next
-			cfg.Rev = newRev
+			base.NormalizeDefaults()
+			next = slices.Clone(base.BanCategoryList)
+			if idx := slices.Index(next, cat); idx >= 0 {
+				next = slices.Delete(next, idx, idx+1)
+			} else {
+				next = append(next, cat)
+			}
+			newRev, err = st.UpdateConfigBanCategories(cfgID, next)
+			if err == nil && wasHydrated && newRev != base.Rev+1 {
+				if reloaded, rErr := st.GetConfig(cfgID); rErr == nil {
+					reloaded.NormalizeDefaults()
+					fresh = reloaded
+				}
+			} else if err == nil && wasHydrated {
+				base.BanCategoryList = next
+				base.Rev = newRev
+				fresh = base
+			}
 		}
-	} else {
-		cfg.BanCategoryList = next
-	}
-	a.bumpConfigRev(cfg.ID)
-	if a.activeConfigID == cfg.ID && a.selectedFilter == cat && slices.Contains(next, cat) {
-		a.selectedFilter = ""
-	}
-	a.invalidateOtherWindows()
+		return func() {
+			if err != nil {
+				a.setNotice(a.locText(errorPrefix)+err.Error(), true)
+				return
+			}
+			cur := a.findConfigByID(cfgID)
+			if cur == nil {
+				return
+			}
+			if cur.Rev < newRev {
+				if fresh != nil {
+					fresh.Selected = cur.Selected
+					fresh.Seq = cur.Seq
+					*cur = *fresh
+					a.markConfigChannelsLoaded(cfgID)
+				} else if newRev != cur.Rev+1 {
+					cur.BanCategoryList = next
+					cur.Rev = newRev
+					cur.Channels = nil
+					delete(a.channelsLoaded, cfgID)
+				} else {
+					cur.BanCategoryList = next
+					cur.Rev = newRev
+				}
+				a.bumpConfigRev(cfgID)
+			}
+			if a.activeConfigID == cfgID && a.selectedFilter == cat && slices.Contains(cur.BanCategoryList, cat) {
+				a.selectedFilter = ""
+			}
+			a.invalidateOtherWindows()
+		}
+	})
 }
 
 // refreshMissingPreviewsForActive triggers thumbnail fetches for channels in the active config without cached previews.
@@ -4503,36 +4902,7 @@ func (a *app) setAllCategoriesBanned(cfg *model.Config, banAll bool) {
 		return
 	}
 	const errorPrefix = "更新分类可见性失败："
-	finish, err := a.beginRestoreGuardedUIStoreWrite(errorPrefix)
-	if err != nil {
-		a.noticeChannelStoreWriteRefusal(err)
-		return
-	}
-	defer finish()
-	if a.store != nil {
-		newRev, next, err := a.store.SetAllCategoriesBanned(cfg.ID, banAll)
-		if err != nil {
-			a.setNotice(a.locText(errorPrefix)+err.Error(), true)
-			return
-		}
-		if newRev != cfg.Rev+1 {
-			if fresh, getErr := a.store.GetConfig(cfg.ID); getErr == nil {
-				fresh.NormalizeDefaults()
-				fresh.Selected = cfg.Selected
-				*cfg = *fresh
-				a.markConfigChannelsLoaded(cfg.ID)
-			} else {
-				cfg.BanCategoryList = next
-				cfg.Rev = newRev
-				// Same rule as toggleBanCategory: stale channels must not carry a current rev.
-				cfg.Channels = nil
-				delete(a.channelsLoaded, cfg.ID)
-			}
-		} else {
-			cfg.BanCategoryList = next
-			cfg.Rev = newRev
-		}
-	} else {
+	if a.store == nil {
 		var next []string
 		if banAll {
 			cats := cfg.CategoryList
@@ -4542,12 +4912,62 @@ func (a *app) setAllCategoriesBanned(cfg *model.Config, banAll bool) {
 			next = slices.Clone(cats)
 		}
 		cfg.BanCategoryList = next
+		a.bumpConfigRev(cfg.ID)
+		if a.activeConfigID == cfg.ID && banAll {
+			a.selectedFilter = ""
+		}
+		a.invalidateOtherWindows()
+		return
 	}
-	a.bumpConfigRev(cfg.ID)
-	if a.activeConfigID == cfg.ID && banAll {
-		a.selectedFilter = ""
+	if a.storeRestorePending.Load() {
+		a.noticeChannelStoreWriteRefusal(&storeRestorePendingError{message: a.locText("正在导入...")})
+		return
 	}
-	a.invalidateOtherWindows()
+	cfgID := cfg.ID
+	prevRev := cfg.Rev
+	wasHydrated := a.channelsLoaded[cfgID]
+	a.runSerializedStoreMutation(func(st *store.Store) func() {
+		newRev, next, err := st.SetAllCategoriesBanned(cfgID, banAll)
+		var fresh *model.Config
+		if err == nil && wasHydrated && newRev != prevRev+1 {
+			if reloaded, getErr := st.GetConfig(cfgID); getErr == nil {
+				reloaded.NormalizeDefaults()
+				fresh = reloaded
+			}
+		}
+		return func() {
+			if err != nil {
+				a.setNotice(a.locText(errorPrefix)+err.Error(), true)
+				return
+			}
+			cur := a.findConfigByID(cfgID)
+			if cur == nil {
+				return
+			}
+			if cur.Rev < newRev {
+				if fresh != nil {
+					fresh.Selected = cur.Selected
+					fresh.Seq = cur.Seq
+					*cur = *fresh
+					a.markConfigChannelsLoaded(cfgID)
+				} else if newRev != cur.Rev+1 {
+					cur.BanCategoryList = next
+					cur.Rev = newRev
+					// Same rule as toggleBanCategory: stale channels must not carry a current rev.
+					cur.Channels = nil
+					delete(a.channelsLoaded, cfgID)
+				} else {
+					cur.BanCategoryList = next
+					cur.Rev = newRev
+				}
+				a.bumpConfigRev(cfgID)
+			}
+			if a.activeConfigID == cfgID && banAll {
+				a.selectedFilter = ""
+			}
+			a.invalidateOtherWindows()
+		}
+	})
 }
 
 var errChannelsUnchanged = errors.New("channels unchanged")
@@ -4975,6 +5395,231 @@ func (a *app) deleteCategoryInConfig(cfg *model.Config, cat string) error {
 	return nil
 }
 
+// commitCategoryMutationCASAsync executes a category mutation with 4-attempt
+// SQLite CAS retry on the serialized store worker when a dispatcher and store
+// are active, keeping large-playlist category edits off the UI thread.
+func (a *app) commitCategoryMutationCASAsync(cfg *model.Config, readOnlyMsg string, mutate func(cp *model.Config) error, onDone func(err error)) {
+	if cfg == nil {
+		if onDone != nil {
+			onDone(errors.New("目标配置不存在"))
+		}
+		return
+	}
+	if a.store == nil || !a.hasDispatcher() {
+		err := a.commitConfigMutationCAS(cfg, mutate)
+		if onDone != nil {
+			onDone(err)
+		}
+		return
+	}
+	if a.storeRestorePending.Load() {
+		if onDone != nil {
+			onDone(&storeRestorePendingError{message: a.locText("正在导入...")})
+		}
+		return
+	}
+	cfgID := cfg.ID
+	a.runSerializedStoreMutation(func(st *store.Store) func() {
+		var updated *model.Config
+		var err error
+		for range 4 {
+			var fresh *model.Config
+			fresh, err = st.GetConfig(cfgID)
+			if err != nil {
+				break
+			}
+			if !isConfigWritable(fresh) {
+				err = errors.New(readOnlyMsg)
+				break
+			}
+			fresh.NormalizeDefaults()
+			if err = mutate(fresh); err != nil {
+				break
+			}
+			var prep *store.PreparedConfigSave
+			prep, err = store.PrepareConfigSaveNormalized(fresh)
+			if err != nil {
+				break
+			}
+			fresh.Rev, err = st.SavePreparedConfigCAS(prep, fresh.Rev)
+			if !errors.Is(err, store.ErrConfigConflict) {
+				if err == nil {
+					updated = fresh
+				}
+				break
+			}
+		}
+		return func() {
+			if err == nil && updated != nil {
+				if cur := a.findConfigByID(cfgID); cur != nil && cur.Rev < updated.Rev {
+					updated.Selected = cur.Selected
+					updated.Seq = cur.Seq
+					*cur = *updated
+					a.markConfigChannelsLoaded(cfgID)
+					a.bumpConfigRev(cfgID)
+				}
+				a.invalidateOtherWindows()
+			}
+			if onDone != nil {
+				onDone(err)
+			}
+		}
+	})
+}
+
+func (a *app) addCategoryToConfigAsync(cfg *model.Config, name string, onDone func(error)) {
+	name = strings.TrimSpace(name)
+	if cfg == nil {
+		if onDone != nil {
+			onDone(errors.New("目标配置不存在"))
+		}
+		return
+	}
+	const readOnly = "仅本地配置和空白配置支持添加分类"
+	if !isConfigWritable(cfg) {
+		if onDone != nil {
+			onDone(errors.New(readOnly))
+		}
+		return
+	}
+	if err := validateNewCategoryName(name); err != nil {
+		if onDone != nil {
+			onDone(err)
+		}
+		return
+	}
+	a.commitCategoryMutationCASAsync(cfg, readOnly, func(cp *model.Config) error {
+		if !isConfigWritable(cp) {
+			return errors.New(readOnly)
+		}
+		if categoryConfigHas(cp, name) {
+			return &ChannelCategoryMutationError{Kind: CategoryErrDuplicateName, Category: name}
+		}
+		cp.CategoryList = append(cp.CategoryList, name)
+		return nil
+	}, onDone)
+}
+
+func (a *app) renameCategoryInConfigAsync(cfg *model.Config, oldName, newName string, onDone func(error)) {
+	newName = strings.TrimSpace(newName)
+	if cfg == nil || oldName == "" {
+		if onDone != nil {
+			onDone(nil)
+		}
+		return
+	}
+	if newName == "" {
+		if onDone != nil {
+			onDone(ErrCategoryEmptyName)
+		}
+		return
+	}
+	if err := validateNewCategoryName(newName); err != nil {
+		if onDone != nil {
+			onDone(err)
+		}
+		return
+	}
+	if oldName == newName {
+		if onDone != nil {
+			onDone(nil)
+		}
+		return
+	}
+	if oldName == model.FilterAllChannels || oldName == model.DefaultUncategorizedGroup {
+		if onDone != nil {
+			onDone(&ChannelCategoryMutationError{Kind: CategoryErrProtected, Category: oldName})
+		}
+		return
+	}
+	const readOnly = "仅本地配置和空白配置支持重命名分类"
+	if !isConfigWritable(cfg) {
+		if onDone != nil {
+			onDone(errors.New(readOnly))
+		}
+		return
+	}
+	cfgID := cfg.ID
+	a.commitCategoryMutationCASAsync(cfg, readOnly, func(cp *model.Config) error {
+		if !categoryConfigHas(cp, oldName) {
+			return &ChannelCategoryMutationError{Kind: CategoryErrNotFound, Category: oldName}
+		}
+		if categoryConfigHas(cp, newName) {
+			return &ChannelCategoryMutationError{Kind: CategoryErrDuplicateName, Category: newName}
+		}
+		for i := range cp.Channels {
+			if cp.Channels[i].Group() == oldName {
+				cp.Channels[i][model.KeyGroupTitle] = newName
+			}
+		}
+		for i, cat := range cp.CategoryList {
+			if cat == oldName {
+				cp.CategoryList[i] = newName
+			}
+		}
+		for i, cat := range cp.BanCategoryList {
+			if cat == oldName {
+				cp.BanCategoryList[i] = newName
+			}
+		}
+		cp.CategoryList = model.MergeCategoriesPreservingExisting(cp.CategoryList, cp.Channels)
+		cp.NormalizeDefaults()
+		return nil
+	}, func(err error) {
+		if err == nil && a.activeConfigID == cfgID && a.selectedFilter == oldName {
+			a.selectedFilter = newName
+		}
+		if onDone != nil {
+			onDone(err)
+		}
+	})
+}
+
+func (a *app) deleteCategoryInConfigAsync(cfg *model.Config, cat string, onDone func(error)) {
+	if cfg == nil || cat == "" {
+		if onDone != nil {
+			onDone(nil)
+		}
+		return
+	}
+	if cat == model.FilterAllChannels || cat == model.DefaultUncategorizedGroup {
+		if onDone != nil {
+			onDone(&ChannelCategoryMutationError{Kind: CategoryErrProtected, Category: cat})
+		}
+		return
+	}
+	const readOnly = "仅本地配置和空白配置支持删除分类"
+	if !isConfigWritable(cfg) {
+		if onDone != nil {
+			onDone(errors.New(readOnly))
+		}
+		return
+	}
+	cfgID := cfg.ID
+	a.commitCategoryMutationCASAsync(cfg, readOnly, func(cp *model.Config) error {
+		if !categoryConfigHas(cp, cat) {
+			return &ChannelCategoryMutationError{Kind: CategoryErrNotFound, Category: cat}
+		}
+		for i := range cp.Channels {
+			if cp.Channels[i].Group() == cat {
+				cp.Channels[i][model.KeyGroupTitle] = model.DefaultUncategorizedGroup
+			}
+		}
+		cp.CategoryList = slices.DeleteFunc(cp.CategoryList, func(s string) bool { return s == cat })
+		cp.BanCategoryList = slices.DeleteFunc(cp.BanCategoryList, func(s string) bool { return s == cat })
+		cp.CategoryList = model.MergeCategoriesPreservingExisting(cp.CategoryList, cp.Channels)
+		cp.NormalizeDefaults()
+		return nil
+	}, func(err error) {
+		if err == nil && a.activeConfigID == cfgID && a.selectedFilter == cat {
+			a.selectedFilter = ""
+		}
+		if onDone != nil {
+			onDone(err)
+		}
+	})
+}
+
 // categoryChannelCounts returns per-group channel counts for cfg, cached by config identity
 // and revisions so the category management modal never rescans all N channels every frame.
 func (a *app) categoryChannelCounts(cfg *model.Config) map[string]int {
@@ -5133,12 +5778,14 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 
 			if writable {
 				addCategory := func() {
-					if err := a.addCategoryToConfig(cfg, a.catNewName); err != nil {
-						a.catModalError = categoryMutationErrorText(a.settings.language, err)
-					} else {
-						a.catNewName = ""
-						a.catModalError = ""
-					}
+					a.addCategoryToConfigAsync(cfg, a.catNewName, func(err error) {
+						if err != nil {
+							a.catModalError = categoryMutationErrorText(a.settings.language, err)
+						} else {
+							a.catNewName = ""
+							a.catModalError = ""
+						}
+					})
 				}
 				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 					ui.Column(c).Grow(1).MinWidth(0).Children(func() {
@@ -5197,12 +5844,14 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 							ui.Row(c.Key("cat-row-"+cat)).FillWidth().AlignItems(ui.Center).Gap(8).Padding(5, 0).Children(func() {
 								if canEditCategory && a.catRenameOrig == cat {
 									saveRename := func() {
-										if err := a.renameCategoryInConfig(cfg, cat, a.catRenameNew); err != nil {
-											a.catModalError = categoryMutationErrorText(a.settings.language, err)
-										} else {
-											cancelRename()
-											extra.catDeleteConfirmName = ""
-										}
+										a.renameCategoryInConfigAsync(cfg, cat, a.catRenameNew, func(err error) {
+											if err != nil {
+												a.catModalError = categoryMutationErrorText(a.settings.language, err)
+											} else {
+												cancelRename()
+												extra.catDeleteConfirmName = ""
+											}
+										})
 									}
 									ui.Column(c).Grow(1).MinWidth(0).Children(func() {
 										in := lobeInput(c.Key("cat-ren-in-"+cat), &a.catRenameNew, a.locText("分类名称"), false, a.catModalError != "")
@@ -5241,12 +5890,14 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 											Variant: action.Default,
 											Size:    theme.Small,
 										}).TextColor(tk.Error).Clicked() {
-											if err := a.deleteCategoryInConfig(cfg, cat); err != nil {
-												a.catModalError = categoryMutationErrorText(a.settings.language, err)
-											} else {
-												extra.catDeleteConfirmName = ""
-												a.catModalError = ""
-											}
+											a.deleteCategoryInConfigAsync(cfg, cat, func(err error) {
+												if err != nil {
+													a.catModalError = categoryMutationErrorText(a.settings.language, err)
+												} else {
+													extra.catDeleteConfirmName = ""
+													a.catModalError = ""
+												}
+											})
 										}
 										if action.Button(c.Key("cat-del-cancel-"+cat), a.locText("取消"), action.ButtonProps{
 											Variant: action.Text,
@@ -5323,6 +5974,69 @@ func (a *app) renderChannelDetailModal(c *ui.Context) {
 	})
 }
 
+// displayXtreamPathCredentials matches the username/password path segments Xtream
+// Codes servers embed in stream URLs. It needs a third segment after the pair so a
+// plain HLS path such as /live/stream/index.m3u8 is not over-masked.
+var displayXtreamPathCredentials = regexp.MustCompile(`(?i)(/(?:live|timeshift|movie|series)/)[^/?#\s]+/[^/?#\s]+/`)
+
+// redactDisplayURL masks userinfo, secret query values and Xtream path credentials
+// before a stream URL is shown in a detail row or drawer. The copy buttons keep the
+// real value, so inspection and playback still work while the screen (and any
+// screenshot or screen share) does not expose the account.
+func redactDisplayURL(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	redacted := epg.RedactURL(trimmed)
+	return displayXtreamPathCredentials.ReplaceAllString(redacted, "${1}***/***/")
+}
+
+// redactDisplayEndpoint masks the credentials of a proxy endpoint, including the
+// bare "user:pass@host:port" spelling that has no URL scheme for url.Parse.
+func redactDisplayEndpoint(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if at := strings.LastIndexByte(trimmed, '@'); at > 0 && !strings.Contains(trimmed[:at], "/") {
+		return "***@" + trimmed[at+1:]
+	}
+	return redactDisplayURL(trimmed)
+}
+
+// redactDisplayHeaders keeps header names readable but masks the value of every
+// header the app itself treats as origin-scoped (Authorization, Cookie, API keys
+// and other custom credentials). It renders from the shared header parser so
+// both ":" and "=" (and semicolon-separated) header syntax are masked consistently.
+func redactDisplayHeaders(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return raw
+	}
+	parsed := source.ParseCustomHeaders(raw)
+	if len(parsed) == 0 {
+		return "***"
+	}
+	keys := make([]string, 0, len(parsed))
+	for k := range parsed {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	lines := make([]string, 0, len(keys))
+	for _, k := range keys {
+		v := strings.TrimSpace(parsed[k])
+		if source.IsCredentialHeader(k) && v != "" {
+			v = "***"
+		}
+		if v == "" {
+			lines = append(lines, k+":")
+		} else {
+			lines = append(lines, k+": "+v)
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
 func (a *app) renderChannelDetailRows(c *ui.Context, ch model.Channel, maxBodyH float32) {
 	tk := lobeTokens(c)
 	type detailRow struct {
@@ -5334,19 +6048,19 @@ func (a *app) renderChannelDetailRows(c *ui.Context, ch model.Channel, maxBodyH 
 		{a.locText("所属分类"), ch.Group(), false},
 		{"EPG ID", ch.TvgID(), false},
 		{a.locText("EPG 名称"), ch.TvgName(), false},
-		{a.locText("台标链接"), ch.TvgLogo(), true},
-		{a.locText(chDetailURLRowLabel), ch.URL(), true},
+		{a.locText("台标链接"), redactDisplayURL(ch.TvgLogo()), true},
+		{a.locText(chDetailURLRowLabel), redactDisplayURL(ch.URL()), true},
 	}
 	for _, row := range []detailRow{
-		{strings.TrimSuffix(a.locText("融合视频流地址 *"), " *"), ch[model.KeyFusionVideo], true},
-		{strings.TrimSuffix(a.locText("融合音频流地址 *"), " *"), ch[model.KeyFusionAudio], true},
+		{strings.TrimSuffix(a.locText("融合视频流地址 *"), " *"), redactDisplayURL(ch[model.KeyFusionVideo]), true},
+		{strings.TrimSuffix(a.locText("融合音频流地址 *"), " *"), redactDisplayURL(ch[model.KeyFusionAudio]), true},
 		{a.locText("视频延迟 (ms)"), ch[model.KeyVideoDelay], true},
 		{a.locText("音频延迟 (ms)"), ch[model.KeyAudioDelay], true},
 		{"User-Agent", ch[model.KeyHTTPUserAgent], false},
-		{"Referer", ch[model.KeyHTTPReferrer], true},
-		{a.locText("HTTP 请求头"), ch[model.KeyHTTPHeader], true},
-		{a.locText("HTTP 代理"), ch[model.KeyHTTPProxy], true},
-		{a.locText("SOCKS5 代理"), ch[model.KeySOCKS5Proxy], true},
+		{"Referer", redactDisplayURL(ch[model.KeyHTTPReferrer]), true},
+		{a.locText("HTTP 请求头"), redactDisplayHeaders(ch[model.KeyHTTPHeader]), true},
+		{a.locText("HTTP 代理"), redactDisplayEndpoint(ch[model.KeyHTTPProxy]), true},
+		{a.locText("SOCKS5 代理"), redactDisplayEndpoint(ch[model.KeySOCKS5Proxy]), true},
 		{a.locText("回看规则"), ch[model.KeyCatchupSource], true},
 	} {
 		if strings.TrimSpace(row.value) != "" {

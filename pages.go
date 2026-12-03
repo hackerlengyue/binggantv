@@ -132,8 +132,10 @@ type pagesExtraState struct {
 	// Probe keys a manual 刷新配置 asked to recapture. requestChannelProbeKeyed
 	// normally only re-captures stale thumbnails when cfg.AutoRefreshPreview is on;
 	// the refresh action must work regardless, so it records its keys here and the
-	// probe consumes them (BUG-173).
-	manualPreviewKeys map[string]struct{}
+	// probe consumes them (BUG-173). Scoped to the latest config+network revision
+	// and bounded to invalidated cached thumbnails.
+	manualPreviewKeys  map[string]struct{}
+	manualPreviewScope manualPreviewScope
 
 	// The query the global search strip limits belong to, and its normalized form.
 	globalSearchQuerySeen string
@@ -223,7 +225,9 @@ type pagesExtraState struct {
 	favLowerOK      bool
 
 	// O(1) remote logo LRU and byte accounting; guarded by a.remoteLogoMu.
-	remoteLogoLRU remoteLogoLRU
+	remoteLogoLRU  remoteLogoLRU
+	remoteLogoPass remoteLogoPassCache
+	batchMoveError string
 
 	// ipv6Checker is the lazily created AAAA detector of this app; tests replace it.
 	ipv6Checker   pagesIPv6Checker
@@ -1837,12 +1841,19 @@ func (a *app) resolveRecentChannel(rec model.RecentlyPlay) model.Channel {
 	}
 	lookupCfg := cfg
 	memberID := ""
+	mergedEntry := model.Channel(nil)
 	if cfg.Type == model.ConfigTypeMerge {
 		// Merge-config members carry materialized Xtream/Stalker identity, which
 		// makes IsDetachedSourceSnapshot reject the merge config itself. Resolve the
 		// member that produced this route (KeyMergeSourceID) and hydrate the entry
 		// from the member's live playlist instead.
 		memberID = strings.TrimSpace(ch[model.KeyMergeSourceID])
+		// The stored provenance must still name a member of this merge: a stale
+		// (member removed by an edit) or imported (restored) KeyMergeSourceID must
+		// not resolve against an unrelated config and hand back its route.
+		if memberID == "" || !slices.Contains(cfg.MergeSourceIDs, memberID) {
+			return ch
+		}
 		member := a.findConfigByID(memberID)
 		if member == nil || member.Archive || member.Type == model.ConfigTypeMerge {
 			return ch
@@ -1855,6 +1866,20 @@ func (a *app) resolveRecentChannel(rec model.RecentlyPlay) model.Channel {
 	entryID := ch.EntryID()
 	if entryID == "" {
 		return ch
+	}
+	if cfg.Type == model.ConfigTypeMerge {
+		if len(cfg.Channels) == 0 && cfg.ChannelCount > 0 {
+			a.ensureConfigChannelsLoaded(cfg.ID)
+		}
+		// The merge's own entry carries the materialized merge context and the
+		// alternate routes rebuilt by the last merge refresh; the member's raw
+		// playlist has neither.
+		for _, candidate := range cfg.Channels {
+			if candidate.EntryID() == entryID {
+				mergedEntry = candidate
+				break
+			}
+		}
 	}
 	if len(lookupCfg.Channels) == 0 && lookupCfg.ChannelCount > 0 {
 		a.ensureConfigChannelsLoaded(lookupCfg.ID)
@@ -1871,9 +1896,13 @@ func (a *app) resolveRecentChannel(rec model.RecentlyPlay) model.Channel {
 					fresh[model.KeyMergeSourceID] = memberID
 				}
 				// The merge built alternate routes from the member snapshot; the
-				// member config itself does not carry them, so keep the stored
-				// alternates or a refreshed entry silently loses its other routes.
-				if subs := ch.SubChannels(); len(subs) > 0 {
+				// member config itself does not carry them. When a matching live
+				// merged entry exists, its SubChannels list is authoritative even
+				// when empty (all alternates were removed). Only fall back to the
+				// stored snapshot's alternates when no live merged entry matched.
+				if mergedEntry != nil {
+					fresh.SetSubChannels(mergedEntry.SubChannels())
+				} else if subs := ch.SubChannels(); len(subs) > 0 {
 					fresh.SetSubChannels(subs)
 				}
 				return fresh
@@ -1881,7 +1910,216 @@ func (a *app) resolveRecentChannel(rec model.RecentlyPlay) model.Channel {
 			return candidate
 		}
 	}
+	if mergedEntry != nil {
+		// The member no longer has the entry (or its channels could not be loaded)
+		// but the merge still serves this route; use the live merged materialization
+		// instead of the stale stored snapshot.
+		return mergedEntry
+	}
 	return ch
+}
+
+type recentConfigSnapshot struct {
+	cfg        *model.Config
+	needSQLite bool
+}
+
+// resolveRecentChannelsWithSnapshots resolves every recently played entry against
+// captured config snapshots, building at most one entryID index per referenced
+// config instead of linearly scanning each config per pill.
+func resolveRecentChannelsWithSnapshots(
+	recs []model.RecentlyPlay,
+	snapshots map[string]*model.Config,
+	onIndexBuild func(cfgID string),
+) ([]model.Channel, []string) {
+	indexByCfg := make(map[string]map[string]model.Channel, len(snapshots))
+	indexFor := func(cfg *model.Config) map[string]model.Channel {
+		if cfg == nil {
+			return nil
+		}
+		if idx, ok := indexByCfg[cfg.ID]; ok {
+			return idx
+		}
+		if onIndexBuild != nil {
+			onIndexBuild(cfg.ID)
+		}
+		idx := make(map[string]model.Channel, len(cfg.Channels))
+		for _, candidate := range cfg.Channels {
+			if eid := candidate.EntryID(); eid != "" {
+				if _, exists := idx[eid]; !exists {
+					idx[eid] = candidate
+				}
+			}
+		}
+		indexByCfg[cfg.ID] = idx
+		return idx
+	}
+	recentChs := make([]model.Channel, len(recs))
+	recentCfgIDs := make([]string, len(recs))
+	for j, rec := range recs {
+		recentCfgIDs[j] = rec.ConfigID
+		ch := rec.Channel
+		cfgID := strings.TrimSpace(rec.ConfigID)
+		if cfgID == "" || len(ch) == 0 {
+			recentChs[j] = ch
+			continue
+		}
+		cfg := snapshots[cfgID]
+		if cfg == nil {
+			recentChs[j] = ch
+			continue
+		}
+		lookupCfg := cfg
+		memberID := ""
+		var mergedEntry model.Channel
+		if cfg.Type == model.ConfigTypeMerge {
+			memberID = strings.TrimSpace(ch[model.KeyMergeSourceID])
+			if memberID == "" || !slices.Contains(cfg.MergeSourceIDs, memberID) {
+				recentChs[j] = ch
+				continue
+			}
+			member := snapshots[memberID]
+			if member == nil || member.Archive || member.Type == model.ConfigTypeMerge {
+				recentChs[j] = ch
+				continue
+			}
+			lookupCfg = member
+		}
+		if source.IsDetachedSourceSnapshot(lookupCfg, ch) {
+			recentChs[j] = ch
+			continue
+		}
+		entryID := ch.EntryID()
+		if entryID == "" {
+			recentChs[j] = ch
+			continue
+		}
+		if cfg.Type == model.ConfigTypeMerge {
+			mergedEntry = indexFor(cfg)[entryID]
+		}
+		if candidate := indexFor(lookupCfg)[entryID]; candidate != nil {
+			if lookupCfg != cfg {
+				fresh := source.SnapshotChannelWithSource(candidate, lookupCfg)
+				if memberID != "" {
+					fresh[model.KeyMergeSourceID] = memberID
+				}
+				if mergedEntry != nil {
+					fresh.SetSubChannels(mergedEntry.SubChannels())
+				} else if subs := ch.SubChannels(); len(subs) > 0 {
+					fresh.SetSubChannels(subs)
+				}
+				recentChs[j] = fresh
+				continue
+			}
+			recentChs[j] = candidate
+			continue
+		}
+		if mergedEntry != nil {
+			recentChs[j] = mergedEntry
+			continue
+		}
+		recentChs[j] = ch
+	}
+	return recentChs, recentCfgIDs
+}
+
+// openRecentlyPlayedAt resolves the recently played playlist off the UI thread
+// from captured config snapshots (hydrating any unhydrated referenced configs
+// on a worker with at most one entry-ID index per config) and opens the chosen
+// item only if the launch intent and store epoch are still current.
+func (a *app) openRecentlyPlayedAt(visibleRecent []model.RecentlyPlay, idx int) {
+	if idx < 0 || idx >= len(visibleRecent) {
+		return
+	}
+	recs := slices.Clone(visibleRecent)
+	gen := a.nextLaunchIntent()
+	epoch := a.storeEpoch.Load()
+	startLoadReqID := a.player.loadReqID
+
+	snaps := make(map[string]recentConfigSnapshot)
+	captureCfg := func(id string) *model.Config {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			return nil
+		}
+		if existing, ok := snaps[id]; ok {
+			return existing.cfg
+		}
+		cfg := a.findConfigByID(id)
+		if cfg == nil {
+			return nil
+		}
+		needSQLite := a.store != nil && !a.channelsLoaded[id] && len(cfg.Channels) == 0 && cfg.ChannelCount > 0
+		cp := shallowCloneConfig(cfg)
+		snaps[id] = recentConfigSnapshot{cfg: cp, needSQLite: needSQLite}
+		return cp
+	}
+	for _, rec := range recs {
+		cfg := captureCfg(rec.ConfigID)
+		if cfg != nil && cfg.Type == model.ConfigTypeMerge {
+			memberID := strings.TrimSpace(rec.Channel[model.KeyMergeSourceID])
+			if memberID != "" && slices.Contains(cfg.MergeSourceIDs, memberID) {
+				captureCfg(memberID)
+			}
+		}
+	}
+
+	st := a.store
+	resolve := func() ([]model.Channel, []string, map[string]*model.Config) {
+		resolvedSnaps := make(map[string]*model.Config, len(snaps))
+		var hydrated map[string]*model.Config
+		for id, snap := range snaps {
+			resolvedSnaps[id] = snap.cfg
+			if !snap.needSQLite || st == nil {
+				continue
+			}
+			var fresh *model.Config
+			a.storeRestoreMu.RLock()
+			if !a.storeRestorePending.Load() && a.storeEpoch.Load() == epoch {
+				if loaded, err := st.GetConfig(id); err == nil && loaded != nil {
+					loaded.NormalizeDefaults()
+					fresh = loaded
+				}
+			}
+			a.storeRestoreMu.RUnlock()
+			if fresh != nil {
+				resolvedSnaps[id] = fresh
+				if hydrated == nil {
+					hydrated = make(map[string]*model.Config)
+				}
+				hydrated[id] = fresh
+			}
+		}
+		chs, cfgIDs := resolveRecentChannelsWithSnapshots(recs, resolvedSnaps, nil)
+		return chs, cfgIDs, hydrated
+	}
+
+	publish := func(recentChs []model.Channel, recentCfgIDs []string, hydrated map[string]*model.Config) {
+		if a.isShuttingDown() || a.storeEpoch.Load() != epoch || a.storeRestorePending.Load() {
+			return
+		}
+		if a.playbackIntentGen.Load() != gen || a.player.loadReqID != startLoadReqID {
+			return
+		}
+		for id, fresh := range hydrated {
+			if snap, ok := snaps[id]; ok && snap.cfg != nil {
+				a.installConfigChannels(id, snap.cfg.Rev, fresh)
+			}
+		}
+		a.openChannelInPlayerWithPlaylistConfigIDs(recs[idx].ConfigID, recentChs[idx], recentChs, recentCfgIDs, idx)
+	}
+
+	if !a.hasDispatcher() {
+		recentChs, recentCfgIDs, hydrated := resolve()
+		publish(recentChs, recentCfgIDs, hydrated)
+		return
+	}
+	go func() {
+		recentChs, recentCfgIDs, hydrated := resolve()
+		a.dispatchTo(winScopeMain|winScopePlayer, func() {
+			publish(recentChs, recentCfgIDs, hydrated)
+		})
+	}()
 }
 
 // renderRecentlyPlayedStrip renders the capped 最近播放 pills and the 清空 action.
@@ -1905,18 +2143,7 @@ func (a *app) renderRecentlyPlayedStrip(c *ui.Context, tk *theme.Tokens) {
 						Variant: action.Filled,
 						Size:    theme.Small,
 					}).MaxWidth(160).Clip().Clicked() {
-						recentChs := make([]model.Channel, len(visibleRecent))
-						recentCfgIDs := make([]string, len(visibleRecent))
-						for j, r := range visibleRecent {
-							recentChs[j] = a.resolveRecentChannel(r)
-							recentCfgIDs[j] = r.ConfigID
-						}
-						launchCh, ok := a.guardDLNAHistoryReplayChannel(recentChs[i])
-						if !ok {
-							return
-						}
-						recentChs[i] = launchCh
-						a.openChannelInPlayerWithPlaylistConfigIDs(rec.ConfigID, launchCh, recentChs, recentCfgIDs, i)
+						a.openRecentlyPlayedAt(visibleRecent, i)
 					}
 				}
 			})
@@ -2024,6 +2251,7 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 	cfg := a.activeConfig()
 	extra := a.pagesExtra()
 	extra.probeNetSig = a.pagesProbeNetSignature()
+	defer a.beginRemoteLogoRenderPass()()
 
 	if cfg == nil {
 		a.resetHomeGridScroll(pagesHomeScrollScope{})
@@ -2117,6 +2345,12 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 							before := len(cp.Channels)
 							cp.Channels = slices.DeleteFunc(cp.Channels, func(ch model.Channel) bool { return ids[ch.EntryID()] })
 							removed = before - len(cp.Channels)
+							if removed == 0 {
+								// Every selected id had already disappeared (another window
+								// deleted them): skip the CAS write and the misleading
+								// "已删除 0 个频道" success notice.
+								return errChannelsUnchanged
+							}
 							cp.CategoryList = model.MergeCategoriesPreservingExisting(cp.CategoryList, cp.Channels)
 							cp.NormalizeDefaults()
 							return nil
@@ -2189,6 +2423,7 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 					Size:    theme.Small,
 				}, selectedCount == 0).Clicked() {
 					a.batchMoveGroup = ""
+					extra.batchMoveError = ""
 					a.batchMoveModalOpen = true
 				}
 				if lobeButton(c.Key("batch-delete"), a.locText("删除选中"), action.ButtonProps{
@@ -2222,10 +2457,11 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 	}
 	lobeModalKeyed(c, "modal-batch-move", &a.batchMoveModalOpen, func() {
 		// 移动分组... opens the modal for a listed selection, which a refresh can empty before
-		// 移动 is pressed. Nothing listed is selected then, so nothing may move.
+		// 移动 is pressed. Surface an inline error instead of silently doing nothing.
 		moveSelected := func() {
 			selectedIDs := a.materializeSelectedIDs(items, false)
 			if len(selectedIDs) == 0 {
+				extra.batchMoveError = a.locText("未选择频道")
 				return
 			}
 			// The listed selection only, the channels 删除选中 acts on.
@@ -2234,22 +2470,27 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 				ids[id] = true
 			}
 			if err := a.batchMoveChannelsGroup(cfg.ID, ids, a.batchMoveGroup); err != nil {
-				a.setNotice(categoryMutationErrorText(a.settings.language, err), true)
+				msg := categoryMutationErrorText(a.settings.language, err)
+				extra.batchMoveError = msg
+				a.setNotice(msg, true)
 			} else {
+				extra.batchMoveError = ""
 				a.batchMoveModalOpen = false
 			}
 		}
 		ui.Column(c).Width(batchMoveW).Gap(12).Children(func() {
 			lobeModalHeader(c, a.locText("批量移动分组"), false, "batch-move-cancel", a.locText("取消"), func() {
+				extra.batchMoveError = ""
 				a.batchMoveModalOpen = false
 			})
 			ui.Field(c.Key("f-batch-move-grp"), a.locText("目标分组名称"), func() {
-				in := lobeInput(c.Key("batch-move-input"), &a.batchMoveGroup, a.locText("例如：央视频道"), false, false)
+				in := lobeInput(c.Key("batch-move-input"), &a.batchMoveGroup, a.locText("例如：央视频道"), false, extra.batchMoveError != "")
+				clearOnChange(in, &extra.batchMoveError)
 				in.AutoFocus()
 				if in.Submitted() {
 					moveSelected()
 				}
-			})
+			}).Error(extra.batchMoveError)
 			ui.Row(c).Justify(ui.End).Gap(8).Children(func() {
 				if lobeButton(c.Key("batch-move-ok"), a.locText("移动"), action.ButtonProps{
 					Variant: action.Primary,
@@ -2274,6 +2515,15 @@ func (a *app) renderChannelsPage(c *ui.Context) {
 		}
 		a.renderEmptyCentered(c, func() {
 			ui.Text(c, msg).FontSize(14.5).FontWeight(600).TextColor(tk.TextHeading)
+			if len(cfg.Channels) > 0 && (a.selectedFilter != "" || strings.TrimSpace(a.searchQuery) != "") {
+				if action.Button(c.Key("empty-reset-filter"), a.locText("重置"), action.ButtonProps{
+					Variant: action.Default,
+					Size:    theme.Small,
+				}).Margin(4, 0, 0, 0).Clicked() {
+					a.selectedFilter = ""
+					a.searchQuery = ""
+				}
+			}
 			if len(cfg.Channels) == 0 && isConfigWritable(cfg) {
 				ui.Row(c).Gap(8).Margin(4, 0, 0, 0).Children(func() {
 					if action.Button(c.Key("empty-add-ch"), a.locText("添加单个频道"), action.ButtonProps{
@@ -2320,6 +2570,7 @@ func (a *app) renderFavoritesPage(c *ui.Context) {
 	tr := i18n.Translator(a.settings.language)
 	extra := a.pagesExtra()
 	extra.probeNetSig = a.pagesProbeNetSignature()
+	defer a.beginRemoteLogoRenderPass()()
 
 	if extra.favSearchQuerySeen != a.favSearchQuery {
 		extra.favSearchQuerySeen = a.favSearchQuery
@@ -2425,6 +2676,14 @@ func (a *app) renderFavoritesPage(c *ui.Context) {
 		a.favSelectedID = ""
 		a.renderEmptyCentered(c, func() {
 			ui.Text(c, tr("暂无匹配的收藏频道")).FontSize(14).TextColor(tk.TextDescription)
+			if len(a.favorites) > 0 && strings.TrimSpace(a.favSearchQuery) != "" {
+				if action.Button(c.Key("fav-empty-reset-filter"), a.locText("重置"), action.ButtonProps{
+					Variant: action.Default,
+					Size:    theme.Small,
+				}).Margin(4, 0, 0, 0).Clicked() {
+					a.favSearchQuery = ""
+				}
+			}
 		})
 		return
 	}
@@ -4070,6 +4329,57 @@ func (a *app) refreshLoadedLocalConfigAssets(cfg *model.Config) {
 	}
 }
 
+// clearManualPreviewKeys drops any armed manual preview recapture keys and their scope.
+func (a *app) clearManualPreviewKeys() {
+	if a == nil {
+		return
+	}
+	extra := a.pagesExtra()
+	extra.manualPreviewKeys = nil
+	extra.manualPreviewScope = manualPreviewScope{}
+}
+
+// clearSearchCaches cancels any in-flight global search and releases its
+// snapshots and projections. When keepActiveLowered is true, only inactive
+// configs' lowered channel indexes are dropped; when false (memory pressure),
+// all lowered indexes are evicted.
+func (a *app) clearSearchCaches(keepActiveLowered bool) {
+	if a == nil {
+		return
+	}
+	extra := a.pagesExtra()
+	if extra.searchCancel != nil {
+		extra.searchCancel()
+		extra.searchCancel = nil
+	}
+	extra.searchCatalog = nil
+	extra.searchProj = pagesSearchProjection{}
+	a.searchStripLimit = nil
+	if len(extra.loweredChannels) > 0 {
+		if keepActiveLowered && a.activeConfigID != "" {
+			for id := range extra.loweredChannels {
+				if id != a.activeConfigID {
+					delete(extra.loweredChannels, id)
+				}
+			}
+		} else {
+			clear(extra.loweredChannels)
+		}
+	}
+}
+
+type manualPreviewScope struct {
+	cfgID  string
+	cfgRev int64
+	memRev uint64
+	netSig string
+}
+
+const (
+	maxManualPreviewKeys          = 2048
+	manualPreviewStaleProbeMaxAge = time.Duration(1<<62 - 1)
+)
+
 // forceChannelProbes re-captures the previews and re-measures the latency of every
 // channel in cfg, bypassing the cfg.AutoRefreshPreview / previewPaused gates the
 // per-frame render path applies. Only cfg's own keys are invalidated (preserving
@@ -4079,6 +4389,8 @@ func (a *app) forceChannelProbes(cfg *model.Config, wantPreviews, wantLatency bo
 	if cfg == nil || a.previewMgr == nil || (!wantPreviews && !wantLatency) {
 		return
 	}
+	memRev := a.configRevs[cfg.ID]
+	netSig := a.pagesProbeNetSignature()
 	if a.hasDispatcher() && a.store != nil && !a.store.IsInMemory() {
 		// channelProbeCacheKey resolves headers and proxies per channel: hashing a whole
 		// playlist of them on the UI thread would stall the frame that clicked refresh.
@@ -4086,11 +4398,11 @@ func (a *app) forceChannelProbes(cfg *model.Config, wantPreviews, wantLatency bo
 		cfgSnap := shallowCloneConfig(cfg)
 		appSnap := a.snapshotProbeApp()
 		go func() {
-			a.forceChannelProbesKeyed(appSnap, cfgSnap, wantPreviews, wantLatency)
+			a.forceChannelProbesKeyedWithScope(appSnap, cfgSnap, memRev, netSig, wantPreviews, wantLatency)
 		}()
 		return
 	}
-	a.forceChannelProbesKeyed(a, cfg, wantPreviews, wantLatency)
+	a.forceChannelProbesKeyedWithScope(a, cfg, memRev, netSig, wantPreviews, wantLatency)
 }
 
 // snapshotProbeApp copies the settings and proxies channelProbeCacheKey reads, so an
@@ -4109,6 +4421,13 @@ func (a *app) snapshotProbeApp() *app {
 // invalidates only cfg's own thumbnails/latencies, then arms manualPreviewKeys
 // on the live app `a`.
 func (a *app) forceChannelProbesKeyed(keyCalc *app, cfg *model.Config, wantPreviews, wantLatency bool) {
+	if cfg == nil {
+		return
+	}
+	a.forceChannelProbesKeyedWithScope(keyCalc, cfg, a.configRevs[cfg.ID], a.pagesProbeNetSignature(), wantPreviews, wantLatency)
+}
+
+func (a *app) forceChannelProbesKeyedWithScope(keyCalc *app, cfg *model.Config, memRev uint64, netSig string, wantPreviews, wantLatency bool) {
 	if keyCalc == nil || cfg == nil || keyCalc.previewMgr == nil || len(cfg.Channels) == 0 {
 		return
 	}
@@ -4121,24 +4440,53 @@ func (a *app) forceChannelProbesKeyed(keyCalc *app, cfg *model.Config, wantPrevi
 	if len(keys) == 0 {
 		return
 	}
+	var armedKeys []string
 	if wantPreviews {
 		keyCalc.previewMgr.InvalidateThumbnails(keys)
+		// Only keys with an existing cached thumbnail need manualPreviewKeys to
+		// bypass the cached-frame hit; uncached keys capture automatically.
+		seen := make(map[string]struct{}, min(len(keys), maxManualPreviewKeys))
+		for _, k := range keys {
+			if len(armedKeys) >= maxManualPreviewKeys {
+				break
+			}
+			if _, dup := seen[k]; dup {
+				continue
+			}
+			_, inMem := keyCalc.previewMgr.GetMemoryThumbnail(k)
+			if inMem || keyCalc.previewMgr.IsThumbnailStale(k, manualPreviewStaleProbeMaxAge) {
+				seen[k] = struct{}{}
+				armedKeys = append(armedKeys, k)
+			}
+		}
 	}
 	if wantLatency {
 		keyCalc.previewMgr.InvalidateLatencies(keys)
 	}
+	cfgID, cfgRev, cfgNoPreview, cfgChLen := cfg.ID, cfg.Rev, cfg.NoPreview, len(cfg.Channels)
 	a.dispatchTo(winScopeMain, func() {
-		cur := a.findConfigByID(cfg.ID)
-		if cur == nil || cur.NoPreview != cfg.NoPreview || len(cur.Channels) != len(cfg.Channels) {
+		cur := a.findConfigByID(cfgID)
+		if cur == nil || cur.NoPreview != cfgNoPreview || len(cur.Channels) != cfgChLen ||
+			cur.Rev != cfgRev || a.configRevs[cfgID] != memRev || a.pagesProbeNetSignature() != netSig {
 			return
 		}
 		if wantPreviews {
 			extra := a.pagesExtra()
-			if extra.manualPreviewKeys == nil {
-				extra.manualPreviewKeys = make(map[string]struct{}, len(keys))
-			}
-			for _, k := range keys {
-				extra.manualPreviewKeys[k] = struct{}{}
+			if len(armedKeys) == 0 {
+				extra.manualPreviewKeys = nil
+				extra.manualPreviewScope = manualPreviewScope{}
+			} else {
+				next := make(map[string]struct{}, len(armedKeys))
+				for _, k := range armedKeys {
+					next[k] = struct{}{}
+				}
+				extra.manualPreviewKeys = next
+				extra.manualPreviewScope = manualPreviewScope{
+					cfgID:  cfgID,
+					cfgRev: cfgRev,
+					memRev: memRev,
+					netSig: netSig,
+				}
 			}
 		}
 		if a.settings.showPreview || a.settings.showDelay {
@@ -4166,6 +4514,7 @@ func (a *app) renderSearchPage(c *ui.Context) {
 	tr := i18n.Translator(a.settings.language)
 	extra := a.pagesExtra()
 	extra.probeNetSig = a.pagesProbeNetSignature()
+	defer a.beginRemoteLogoRenderPass()()
 	// A new query is a new result set: strip limits of the old one must not hide its hits.
 	if extra.globalSearchQuerySeen != a.globalSearchQuery {
 		extra.searchQueryRevision++
@@ -4175,11 +4524,7 @@ func (a *app) renderSearchPage(c *ui.Context) {
 	}
 	q := extra.globalSearchQueryNorm
 	if q == "" {
-		if extra.searchCancel != nil {
-			extra.searchCancel()
-			extra.searchCancel = nil
-			extra.searchProj = pagesSearchProjection{}
-		}
+		a.clearSearchCaches(true)
 		a.renderEmptyCentered(c, func() {
 			ui.Icon(c, lucide.Search()).FontSize(34).TextColor(tk.TextQuaternary)
 			ui.Text(c, tr("请输入您想要搜索的频道名称")).FontSize(15).FontWeight(600).TextColor(tk.TextHeading)

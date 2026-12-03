@@ -286,8 +286,12 @@ func (r *sessionResources) queuedRelay() (*relayHandle, string) {
 }
 
 // promoteQueuedRelay records that the renderer advanced to the queued entry.
-// Every relay the renderer has left (the initially cast one and any previously
-// promoted entry) is closed; the promoted relay itself stays open.
+// Every relay the renderer has left (the initially cast one, any previously
+// promoted entry, and every retained relay whose transition stayed unconfirmed
+// earlier) is closed; the promoted relay itself stays open. Once the renderer
+// is confirmed on the queued entry, no retained relay can still be playing, so
+// keeping them would leak LAN relay servers and permanently consume the
+// retention budget.
 func (r *sessionResources) promoteQueuedRelay() {
 	if r == nil {
 		return
@@ -299,13 +303,18 @@ func (r *sessionResources) promoteQueuedRelay() {
 	}
 	previous := r.promotedRelay
 	active := r.activeRelay
+	retained := r.retainedRelays
 	r.promotedRelay = r.nextRelay
 	r.activeRelay = nil
 	r.nextRelay = nil
 	r.nextURI = ""
+	r.retainedRelays = nil
 	r.relayMu.Unlock()
 	previous.close()
 	active.close()
+	for _, handle := range retained {
+		handle.close()
+	}
 }
 
 // retainQueuedRelay keeps a queued relay whose transition could not be

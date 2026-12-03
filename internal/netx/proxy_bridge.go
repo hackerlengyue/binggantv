@@ -451,6 +451,9 @@ func (b *DynamicProxyBridge) dialRoute(ctx context.Context, dial func(context.Co
 		conn, err := DialSOCKS5(ctx, dial, proxyTCPAddr(proxy), user, pass, target)
 		return conn, false, err
 	case "http", "https":
+		if proxyTargetHasIPv6Zone(target) {
+			return nil, false, errInvalidProxyConnectTarget
+		}
 		conn, err := dial(ctx, "tcp", proxyTCPAddr(proxy))
 		if err != nil {
 			return nil, false, err
@@ -512,7 +515,22 @@ func proxyTCPAddr(u *url.URL) string {
 	return net.JoinHostPort(host, port)
 }
 
+func proxyTargetHasIPv6Zone(target string) bool {
+	host, _, err := net.SplitHostPort(target)
+	if err != nil {
+		host = stripHostBrackets(target)
+	}
+	if strings.Contains(host, "%") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.Zone() != ""
+}
+
 func connectThroughProxy(upstream net.Conn, reader *bufio.Reader, target string, proxy *url.URL) error {
+	if proxyTargetHasIPv6Zone(target) {
+		return errInvalidProxyConnectTarget
+	}
 	req := &http.Request{Method: http.MethodConnect, URL: &url.URL{Host: target}, Host: target, Header: http.Header{"User-Agent": nil}}
 	setProxyAuthorization(req.Header, proxy)
 	if err := req.Write(upstream); err != nil {

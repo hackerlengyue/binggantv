@@ -172,6 +172,18 @@ type epgRowTimeLabels struct {
 	key   string
 }
 
+// dlnaCastSeekState holds the committed and pending DLNA cast timeline metadata
+// on app (outside playerExtraState) so local player teardown in
+// closePlayerSession never wipes an active or preparing TV cast's seek window.
+type dlnaCastSeekState struct {
+	finite    bool
+	duration  time.Duration
+	session   uint64
+	ctrlID    uint64
+	sourceURL string
+	pending   map[uint64]dlnaCastSeekMeta
+}
+
 // dlnaCastSeekMeta is one cast request's staged timeline, keyed by its request
 // ID until the controller confirms that cast is active.
 type dlnaCastSeekMeta struct {
@@ -212,6 +224,7 @@ type playerExtraState struct {
 	nativeHLSProbe        *nativeHLSProbe
 	nativeHLSCancel       context.CancelFunc
 	nativeHLS             nativeHLSState
+	dlnaReplayGuard       *dlnaGuardProxy
 
 	// Ephemeral browser→player session cookies. They belong to one handoff and
 	// live only in memory: never in the channel, the playback history or a backup.
@@ -425,25 +438,6 @@ type playerExtraState struct {
 	fusionOffsetCacheStore *store.Store
 	fusionOffsetCacheEpoch uint64
 	fusionOffsetCache      map[string]fusionOffsetCacheEntry
-
-	// Active DLNA cast timeline metadata captured from the cast source so
-	// switching the local player to another channel never corrupts the DLNA seek
-	// slider with the local player's duration. The metadata belongs to the cast
-	// the controller actually activated, independently of the latest
-	// dlnaCastReqID: a newer request that is still preparing (or was canceled)
-	// must not hide it.
-	dlnaCastFinite    bool
-	dlnaCastDuration  time.Duration
-	dlnaCastSession   uint64
-	dlnaCastCtrlID    uint64
-	dlnaCastSourceURL string
-
-	// Replacement cast timelines, staged per request ID until the controller
-	// confirms that cast is active. Keeping every staged request (instead of a
-	// single overwritten slot) means a newer request that is started and then
-	// canceled can never discard the timeline of a cast the controller already
-	// activated.
-	dlnaCastPending map[uint64]dlnaCastSeekMeta
 
 	// First playhead sample of the current load, used to distinguish a route
 	// that genuinely advances from one that merely keeps reporting the same
@@ -1446,7 +1440,7 @@ func (a *app) openPlayerChannelWithProvenance(cfgID string, ch model.Channel, pl
 	if ch == nil {
 		return false
 	}
-	a.noteLaunchIntent()
+	intentGen := a.nextLaunchIntent()
 	ex := a.playerExtra()
 	ex.externalHandoffSeq++
 	seq := ex.externalHandoffSeq
@@ -1455,6 +1449,7 @@ func (a *app) openPlayerChannelWithProvenance(cfgID string, ch model.Channel, pl
 	if a.settings.defaultPlayer == "IINA" && isSplitFusionChannel(ch) {
 		a.setInfoNotice(a.trPlayer("融合频道包含独立音视频流，已切换到内置播放器"))
 	} else if a.settings.defaultPlayer == "IINA" && strings.TrimSpace(ch[model.KeyForceBuiltinPlayer]) != "1" &&
+		!dlnaChannelHasCastProvenance(ch) &&
 		a.hasDispatcher() && strings.TrimSpace(ch.URL()) != "" && stalkerCmdForExternal == "" {
 		cfg := cfgForExternal
 		rawTarget := ch.URL()
@@ -1520,7 +1515,8 @@ func (a *app) openPlayerChannelWithProvenance(cfgID string, ch model.Channel, pl
 						fallback(err, seq, spawnReqID, epoch)
 						return
 					}
-					if a.storeEpoch.Load() != epoch || a.player.loadReqID != spawnReqID || a.playerExtra().externalHandoffSeq != seq {
+					if a.storeEpoch.Load() != epoch || a.playbackIntentGen.Load() != intentGen ||
+						a.player.loadReqID != spawnReqID || a.playerExtra().externalHandoffSeq != seq {
 						return
 					}
 					if err == nil {
@@ -1616,6 +1612,7 @@ func (a *app) openPlayerChannelBuiltin(cfgID string, ch model.Channel, playlist 
 	if a.player.dlnaStatus.State == "" || a.player.dlnaStatus.State == dlna.CastIdle {
 		a.player.dlnaStatus.Error = ""
 		a.player.dlnaStatus.Warning = ""
+		a.clearDLNACastSeekMetadata()
 	}
 	a.player.epgDiagOpen = false
 	a.player.epgSelectedDay = ""
@@ -1667,6 +1664,7 @@ func (a *app) openPlayerChannelBuiltin(cfgID string, ch model.Channel, playlist 
 		return // The window callback closed or replaced this load.
 	}
 	a.setPlayerWindowTitle(playerChannelWindowTitle(a.player.channel))
+	a.syncSubtitleTranslator()
 
 	route := a.player.activeRoute
 	a.loadPlayerPlaybackAttempt(false, true, initial)
@@ -1879,6 +1877,7 @@ func (a *app) closePlayerSession() {
 	if a.player.dlnaStatus.State == "" || a.player.dlnaStatus.State == dlna.CastIdle {
 		a.player.dlnaStatus.Error = ""
 		a.player.dlnaStatus.Warning = ""
+		a.clearDLNACastSeekMetadata()
 	}
 	a.clearLivePlayerEPG()
 	a.cancelDLNADiscovery()
@@ -1939,8 +1938,34 @@ func (a *app) hasCurrentRelaySession() bool {
 	return a.player.videoReqID == a.player.loadReqID
 }
 
+func (a *app) stopPlayerDLNAReplayGuard() {
+	if a == nil {
+		return
+	}
+	ex := a.playerExtra()
+	if ex.dlnaReplayGuard != nil {
+		ex.dlnaReplayGuard.stop()
+		ex.dlnaReplayGuard = nil
+	}
+}
+
+func (a *app) setPlayerDLNAReplayGuard(p *dlnaGuardProxy) {
+	if a == nil {
+		if p != nil {
+			p.stop()
+		}
+		return
+	}
+	ex := a.playerExtra()
+	if ex.dlnaReplayGuard != nil && ex.dlnaReplayGuard != p {
+		ex.dlnaReplayGuard.stop()
+	}
+	ex.dlnaReplayGuard = p
+}
+
 func (a *app) stopPlayerPlaybackHandles(closeVideo bool) {
 	a.cancelDesktopPlaybackResume()
+	a.stopPlayerDLNAReplayGuard()
 	ex := a.playerExtra()
 	ex.playbackRecoveryDeferred = false
 	// A handoff still waiting on this load is abandoned when the load is
@@ -2982,6 +3007,18 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 		a.player.localPath = ""
 		return "播放地址为空"
 	}
+	if activeCh != nil && dlnaChannelHasCastProvenance(activeCh) && a.player.lookback == nil {
+		guardedURL, guard, ok := a.prepareDLNAReplayGuard(activeCh, playTarget)
+		if !ok {
+			a.player.isLocalFile = false
+			a.player.localPath = ""
+			return a.trPlayer("播放失败") + ": " + redactDisplayURL(playTarget)
+		}
+		if guard != nil {
+			a.setPlayerDLNAReplayGuard(guard)
+			playTarget = guardedURL
+		}
+	}
 	if isFile {
 		localPath = playTarget
 	}
@@ -2992,21 +3029,28 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 	trHint := func(s string) string { return i18n.T(a.settings.language, s) }
 	canOpen := !a.disableVideoOpen && a.isLiveUI()
 	var proxyURL string
-	var client *http.Client
+	var baseClient, client, audioClient *http.Client
 	if canOpen {
 		var err error
 		proxyURL, err = a.resolveProxyURLForChannel(cfg, activeCh)
 		if err != nil {
+			a.stopPlayerDLNAReplayGuard()
 			return trHint("代理配置无效：") + err.Error()
 		}
-		client, err = a.httpClientForChannel(cfg, activeCh)
+		baseClient, err = a.httpClientForChannel(cfg, activeCh)
 		if err != nil {
+			a.stopPlayerDLNAReplayGuard()
 			return trHint("代理配置无效：") + err.Error()
 		}
 		// A browser handoff's session cookies ride with the client's transport,
 		// matched per request URL, so the relay's own cookie jar cannot drop or
-		// widen them and no Cookie header ever enters the channel.
-		client = a.browserHandoffCookieTransportForClient(client, activeCh)
+		// widen them and no Cookie header ever enters the channel. Derive the
+		// dial-guard policy separately for the video and companion-audio legs so
+		// mixed-origin FusionSync channels guard each leg by its own host class.
+		client = a.browserHandoffCookieTransportForClientTarget(baseClient, activeCh, playTarget)
+		if fusionAudioURL != "" {
+			audioClient = a.browserHandoffCookieTransportForClientTarget(baseClient, activeCh, fusionAudioURL)
+		}
 	}
 	if switchedRoute {
 		a.syncActiveRouteFusionOffset()
@@ -3057,7 +3101,8 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 		return ""
 	}
 
-	ua, ref, hdrs := a.resolveChannelHeaders(cfg, activeCh)
+	rawUA, rawRef, rawHdrs := a.resolveChannelHeaders(cfg, activeCh)
+	ua, ref, hdrs := rawUA, rawRef, rawHdrs
 	if stalkerCmd == "" {
 		ref, hdrs = a.scopePlaybackHeadersForTarget(cfg, activeCh, playTarget, ref, hdrs)
 	}
@@ -3068,20 +3113,12 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 		effectiveAudioDelay -= player.HomePodAudioDelayCompensationMs
 	}
 	// LookBackSession.IsFinite is the single authority on bounded catchup windows:
-	// malformed windows (start == stop) and live-following sessions stay rolling.
+	// malformed windows (start == stop) and live-following sessions stay rolling,
+	// even when a restart carries a positive DVR duration from the prior player.
 	// Explicit browser-sniffed VOD channels also start as finite seekable media so
 	// both native playback (skipping live-HLS probing) and FFmpeg relay keep seeking.
 	isVOD := a.player.lookback == nil && activeCh != nil && activeCh.IsMediaVOD()
-	isFinite := initial.finite || isFile || isVOD || a.player.lookback.IsFinite(time.Now())
-	if !isFinite && restarting && restartDur > 0 {
-		// A same-media restart carries the finite classification the backend
-		// already established (an unmarked network VOD whose engine reported a
-		// real duration). Without it, the restart plans a rolling live source
-		// and resets the user's playback rate to 1x. Opening a different item
-		// never takes this path, and confirmed live media has no duration to
-		// carry.
-		isFinite = true
-	}
+	isFinite := resolvePlaybackStreamFinite(a.player.lookback, time.Now(), initial.finite, isFile, isVOD, restarting, restartDur)
 	if !isFinite {
 		a.player.rateIdx = playerDefaultRateIdx
 	}
@@ -3223,6 +3260,13 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 				resolvedProbeTarget = resolvedURL
 			}
 
+			var aOpts player.StreamOptions
+			var companionAudioProbeHdrs map[string]string
+			if fusionAudioURL != "" {
+				aOpts = a.companionAudioStreamOptions(opts, audioClient, cfg, activeCh, fusionAudioURL, fusionAudioLocal, audioTrackIndex, explicitAudioTrack, rawRef, rawHdrs)
+				companionAudioProbeHdrs = relayAudioProbeHeaders(aOpts.Headers, aOpts.Referer)
+			}
+
 			// A restored per-channel preference is not an in-session choice:
 			// FFmpeg's optional `-map 0:a:<idx>?` silently drops the audio output
 			// when the ordinal does not exist, so confirm the track through the
@@ -3259,29 +3303,17 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 			var audioSess *player.Session
 			var audioErr error
 			if err == nil && fusionAudioURL != "" {
-				aOpts := opts
-				aOpts.URL = fusionAudioURL
-				aOpts.AllowLocalFile = fusionAudioLocal
-				aOpts.IsFinite = aOpts.IsFinite || fusionAudioLocal
-				aOpts.AudioDelayMs = 0
-				aOpts.AutoDeinterlace = false
-				aOpts.QualityEnhance = false
-				aOpts.FrameInterp = false
-				aOpts.DeinterlaceDoubleRate = false
-				aOpts.AudioTrackIndex = audioTrackIndex
-				aOpts.ExplicitAudioTrack = explicitAudioTrack
 				// The companion is a different stream with its own track list:
 				// a restored preference must be confirmed against it separately.
 				// This is also the only leg whose outcome may mark the shared
 				// target as fallen back.
 				if restoredAudioTrack {
-					companionHdrs := relayAudioProbeHeaders(aOpts.Headers, aOpts.Referer)
 					if validateRestoredRelayAudioTrack(loadCtx, &aOpts, func(resolveCtx context.Context) (*player.HLSResolution, error) {
-						return player.ResolveHLSPreselect(resolveCtx, client, aOpts.URL, opts.PreferredDPI, companionHdrs, probeUA)
+						return player.ResolveHLSPreselect(resolveCtx, aOpts.HTTPClient, aOpts.URL, opts.PreferredDPI, companionAudioProbeHdrs, probeUA)
 					}, func(probeCtx context.Context, target string) (*player.StreamMetrics, error) {
 						// The companion is its own origin: scope its probe
 						// headers the same way as the primary leg.
-						hdrs := relayAudioProbeHeadersForTarget(companionHdrs, aOpts.URL, target)
+						hdrs := relayAudioProbeHeadersForTarget(companionAudioProbeHdrs, aOpts.URL, target)
 						return player.ProbeStreamInfoWithProxyOpts(probeCtx, "", target, probeUA, hdrs, proxyURL, disableSysProxy, rtspTCP)
 					}) {
 						relayAudioFellBack = true
@@ -3373,7 +3405,7 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 					}
 				}
 				a.applyRelayAudioStartupResult(relayAudioFellBack, audioTrackIndex)
-				a.attachVideoPlayer(vp, audioVP, sess, audioSess, resolvedProbeTarget, ua, mediaHdrs, proxyURL, hwDecode, rtspTCP, reqID)
+				a.attachVideoPlayerWithAudioHeaders(vp, audioVP, sess, audioSess, resolvedProbeTarget, ua, mediaHdrs, companionAudioProbeHdrs, proxyURL, hwDecode, rtspTCP, reqID)
 			})
 		}()
 	}
@@ -3631,11 +3663,21 @@ func normalizeWindowsLongLocalPath(localPath, goos string) string {
 		return localPath
 	}
 	norm := strings.ReplaceAll(localPath, "/", `\`)
-	// Verbatim `\\?\` paths bypass Win32 dot-segment normalization, so refuse
-	// to add the prefix when parent traversal segments are present.
-	if slices.Contains(strings.Split(norm, `\`), "..") {
+	// Verbatim `\\?\` paths bypass Win32 dot-segment and separator normalization:
+	// refuse to add the prefix when parent traversal segments are present, and
+	// collapse empty and `.` components before checking length or prepending `\\?\`.
+	parts := strings.Split(norm[3:], `\`)
+	if slices.Contains(parts, "..") {
 		return localPath
 	}
+	cleaned := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		cleaned = append(cleaned, part)
+	}
+	norm = norm[:3] + strings.Join(cleaned, `\`)
 	if len(norm) < 248 {
 		return localPath
 	}
@@ -3670,17 +3712,67 @@ func (a *app) xtreamPortalOriginForChannel(cfg *model.Config, ch model.Channel) 
 
 // scopePlaybackHeadersForTarget prevents portal-scoped credentials (such as
 // Authorization and Cookie from an Xtream portal config) from being forwarded
-// to a third-party direct_source / playback origin.
+// to a third-party direct_source / playback origin or non-HTTP scheme.
 func (a *app) scopePlaybackHeadersForTarget(cfg *model.Config, ch model.Channel, targetURL, ref string, hdrs map[string]string) (string, map[string]string) {
 	portalOrigin := a.xtreamPortalOriginForChannel(cfg, ch)
-	if portalOrigin == "" {
+	if portalOrigin == "" || strings.TrimSpace(targetURL) == "" {
 		return ref, hdrs
 	}
 	targetOrigin := source.CanonicalOrigin(targetURL)
-	if targetOrigin == "" || targetOrigin == portalOrigin {
+	if targetOrigin != "" && targetOrigin == portalOrigin {
 		return ref, hdrs
 	}
 	return "", source.StripCredentialHeaders(hdrs)
+}
+
+// scopeCompanionAudioHeaders derives the Referer and headers a FusionSync
+// companion audio stream may send. Cross-origin companion audio must never
+// inherit credentials, Connection-nominated headers, or Referer from either an
+// Xtream portal or the primary video leg.
+func (a *app) scopeCompanionAudioHeaders(cfg *model.Config, ch model.Channel, videoURL, audioURL, ref string, hdrs map[string]string) (string, map[string]string) {
+	ref, hdrs = a.scopePlaybackHeadersForTarget(cfg, ch, audioURL, ref, hdrs)
+	audioOrigin := source.CanonicalOrigin(audioURL)
+	videoOrigin := source.CanonicalOrigin(videoURL)
+	if audioOrigin == "" || videoOrigin == "" || audioOrigin != videoOrigin {
+		hdrs = source.StripCredentialHeaders(player.FilterNominatedHeaders(hdrs))
+		ref = ""
+	}
+	return ref, hdrs
+}
+
+// companionAudioStreamOptions derives origin-scoped StreamOptions for a
+// FusionSync companion audio leg, including its own dial-guarded HTTP client
+// and cross-origin-stripped headers/Referer.
+func (a *app) companionAudioStreamOptions(
+	videoOpts player.StreamOptions,
+	audioClient *http.Client,
+	cfg *model.Config,
+	ch model.Channel,
+	fusionAudioURL string,
+	fusionAudioLocal bool,
+	audioTrackIndex int,
+	explicitAudioTrack bool,
+	rawRef string,
+	rawHdrs map[string]string,
+) player.StreamOptions {
+	aOpts := videoOpts
+	aOpts.URL = fusionAudioURL
+	aOpts.AllowLocalFile = fusionAudioLocal
+	aOpts.IsFinite = aOpts.IsFinite || fusionAudioLocal
+	aOpts.AudioDelayMs = 0
+	aOpts.AutoDeinterlace = false
+	aOpts.QualityEnhance = false
+	aOpts.FrameInterp = false
+	aOpts.DeinterlaceDoubleRate = false
+	aOpts.AudioTrackIndex = audioTrackIndex
+	aOpts.ExplicitAudioTrack = explicitAudioTrack
+	if audioClient != nil {
+		aOpts.HTTPClient = audioClient
+	}
+	aRef, aHdrs := a.scopeCompanionAudioHeaders(cfg, ch, videoOpts.URL, fusionAudioURL, rawRef, rawHdrs)
+	aOpts.Referer = aRef
+	aOpts.Headers = aHdrs
+	return aOpts
 }
 
 // dlnaCastTargetHeaders scopes the headers a DLNA cast may send to targetURL.
@@ -3752,7 +3844,7 @@ func (a *app) ownsLocalRelayURL(rawURL string) bool {
 	if a.player.fusionAudioRelaySess != nil && a.player.fusionAudioRelaySess.LocalURL != "" && trimmed == a.player.fusionAudioRelaySess.LocalURL {
 		return true
 	}
-	return false
+	return a.ownsDLNAGuardProxyURL(trimmed)
 }
 
 // nativeProxyPolicyNeedsRelay reports whether opening playTarget on backendKind
@@ -3772,14 +3864,14 @@ func (a *app) ownsLocalRelayURL(rawURL string) bool {
 //     stream affected by system/env proxy policy through StartNativeProxySession
 //     enforces strict TLS verification and Go proxy policy on every child request.
 func nativeProxyPolicyNeedsRelay(goos, backendKind, plannedEngine, playTarget, proxyURL string, disableSysProxy bool, hdrs map[string]string, ownedRelay, hasProxyPolicy bool) bool {
-	if player.NeedsNativeProxyRelay(playTarget, proxyURL, disableSysProxy, hdrs) {
+	if player.NeedsNativeProxyRelayForOS(goos, playTarget, proxyURL, disableSysProxy, hdrs) {
 		return true
 	}
 	trimmed := strings.TrimSpace(playTarget)
 	if !isHTTPOrHTTPSURL(trimmed) {
 		return false
 	}
-	if goos == "windows" {
+	if goos == "windows" || goos == "linux" {
 		return !ownedRelay
 	}
 	if goos == "darwin" &&
@@ -3956,12 +4048,13 @@ func (a *app) startNativePlayerPlayback(loadCtx context.Context, cancel context.
 	}
 	if !opts.IsFinite && a.player.lookback == nil && !a.player.isLocalFile && a.hasDispatcher() && nativeHLSProbeCandidate(playTarget) {
 		client := opts.HTTPClient
+		ownedRelay := nativeURL != playTarget || a.ownsLocalRelayURL(nativeURL)
 		if nativeURL != playTarget {
 			// Use the same loopback route and origin-scoped cookies as playback.
 			client = http.DefaultClient
 		}
 		a.playerExtra().nativeHLSProbe = &nativeHLSProbe{
-			client: client, url: nativeURL, ua: nativeUA, headers: nativeHdrs, preferredDPI: opts.PreferredDPI,
+			client: client, url: nativeURL, ua: nativeUA, headers: nativeHdrs, preferredDPI: opts.PreferredDPI, ownedRelay: ownedRelay,
 		}
 	}
 	a.attachNativePlayer(surf, reqID, playTarget, ua, hdrs, proxyURL, hwDecode, rtspTCP)
@@ -4008,7 +4101,10 @@ type nativeHLSProbe struct {
 	url, ua      string
 	headers      map[string]string
 	preferredDPI player.PreferredDPI
+	ownedRelay   bool
 }
+
+var errNativeHLSProbeRestricted = errors.New("native HLS probe destination restricted")
 
 // A native backend can report the length of its seekable live window as a
 // duration. Inspect the playlist only when this would affect classification.
@@ -4049,14 +4145,82 @@ func (a *app) startNativeHLSProbe(ex *playerExtraState, surf nativePlayerSurface
 
 func (p nativeHLSProbe) isLive(ctx context.Context) bool {
 	const maxPlaylistBytes = 4 << 20
+	entry, err := url.Parse(strings.TrimSpace(p.url))
+	if err != nil || entry.Opaque != "" {
+		return false
+	}
+	entryScheme := strings.ToLower(strings.TrimSpace(entry.Scheme))
+	if entryScheme != "http" && entryScheme != "https" {
+		return false
+	}
+	entryHost := entry.Hostname()
+	if source.NormalizeMediaHost(entryHost) == "" {
+		return false
+	}
+	relayOrigin := ""
+	if p.ownedRelay {
+		relayOrigin = source.CanonicalOrigin(entry.String())
+		if relayOrigin == "" {
+			return false
+		}
+	}
+	entryTier := classifyLogoHost(entryHost)
+	if !p.ownedRelay && entryTier == logoHostUnreachable {
+		return false
+	}
+	publicOnly := !p.ownedRelay && !source.IsRestrictedMediaHost(entryHost)
+	destinationAllowed := func(u *url.URL) bool {
+		if u == nil || u.Opaque != "" {
+			return false
+		}
+		scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+		if scheme != "http" && scheme != "https" {
+			return false
+		}
+		host := u.Hostname()
+		if source.NormalizeMediaHost(host) == "" {
+			return false
+		}
+		if p.ownedRelay {
+			return source.CanonicalOrigin(u.String()) == relayOrigin
+		}
+		if publicOnly {
+			return !source.IsRestrictedMediaHost(host)
+		}
+		return logoHostAllowed(classifyLogoHost(host), entryTier)
+	}
+	if !destinationAllowed(entry) {
+		return false
+	}
 	client := source.SameOriginClient(p.client)
+	prevCheck := client.CheckRedirect
+	client.CheckRedirect = func(next *http.Request, via []*http.Request) error {
+		if next == nil || !destinationAllowed(next.URL) {
+			return errNativeHLSProbeRestricted
+		}
+		if prevCheck != nil {
+			if err := prevCheck(next, via); err != nil {
+				return err
+			}
+		}
+		if next == nil || !destinationAllowed(next.URL) {
+			return errNativeHLSProbeRestricted
+		}
+		return nil
+	}
+	if publicOnly && !source.IsRestrictedDialGuarded(client) {
+		client = source.WithRestrictedDialGuard(client)
+		if source.IsRestrictedDialGuarded(client) {
+			defer client.CloseIdleConnections()
+		}
+	}
 	// Honor the Connection nomination computed from the original headers before
 	// any credential strip removes Connection: the cross-origin variant leg
 	// filters the header map, and without the carried set a nominated
 	// User-Agent/Referer would be restored from the dedicated fallback fields.
 	nominated := player.NominatedHeaders(p.headers)
 	getPlaylist := func(target *url.URL, reqHeaders map[string]string) (string, *url.URL) {
-		if target.Scheme != "http" && target.Scheme != "https" {
+		if !destinationAllowed(target) {
 			return "", nil
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
@@ -4068,6 +4232,10 @@ func (p nativeHLSProbe) isLive(ctx context.Context) bool {
 		req.Header.Del("Range")
 		resp, err := client.Do(req)
 		if err != nil {
+			return "", nil
+		}
+		if resp.Request != nil && resp.Request.URL != nil && !destinationAllowed(resp.Request.URL) {
+			_ = resp.Body.Close()
 			return "", nil
 		}
 		if resp.StatusCode != http.StatusOK || netx.DecodeGzipResponse(resp) != nil {
@@ -4093,10 +4261,6 @@ func (p nativeHLSProbe) isLive(ctx context.Context) bool {
 		}
 		return string(head) + string(rest), target
 	}
-	entry, err := url.Parse(p.url)
-	if err != nil {
-		return false
-	}
 	headers := p.headers
 	playlist, base := getPlaylist(entry, headers)
 	if playlist == "" {
@@ -4112,7 +4276,7 @@ func (p nativeHLSProbe) isLive(ctx context.Context) bool {
 			return false
 		}
 		target, err := base.Parse(variant.URI)
-		if err != nil {
+		if err != nil || !destinationAllowed(target) {
 			return false
 		}
 		if origin := source.CanonicalOrigin(p.url); origin != source.CanonicalOrigin(base.String()) || origin != source.CanonicalOrigin(target.String()) {
@@ -4327,7 +4491,7 @@ func (a *app) attachNativePlayer(surf nativePlayerSurface, reqID uint64, probeTa
 	}
 
 	if a.player.subtitleMode >= 2 && len(a.player.subCues) == 0 {
-		if !a.player.playing && (a.isCurrentMediaFinite(0) || a.isCurrentDLNAReceivedMedia()) {
+		if !a.player.playing {
 			a.stopLiveASRCapture(false)
 			return
 		}
@@ -4681,7 +4845,9 @@ func (a *app) startNativePlayerProbe(reqID uint64, probeTarget, ua string, hdrs 
 	}
 	probeCtx, probeCancel := context.WithTimeout(a.baseContext(), 8*time.Second)
 	a.player.probeCancel = probeCancel
+	probeDone := a.trackSubprocessWorker()
 	go func() {
+		defer probeDone()
 		defer probeCancel()
 		m, _ := player.ProbeStreamInfoWithProxyOpts(probeCtx, "", probeURL, probeUA, probeHdrs, probeProxy, probeDisableSysProxy, rtspTCP)
 		if m == nil {
@@ -4875,6 +5041,18 @@ func (a *app) attachVideoPlayer(
 	hwDecode, rtspTCP bool,
 	reqID uint64,
 ) {
+	a.attachVideoPlayerWithAudioHeaders(vp, audioVP, sess, audioSess, probeTarget, ua, hdrs, nil, proxyURL, hwDecode, rtspTCP, reqID)
+}
+
+func (a *app) attachVideoPlayerWithAudioHeaders(
+	vp, audioVP *ui.VideoPlayer,
+	sess, audioSess *player.Session,
+	probeTarget, ua string,
+	hdrs, companionAudioHdrs map[string]string,
+	proxyURL string,
+	hwDecode, rtspTCP bool,
+	reqID uint64,
+) {
 	defer a.syncDesktopPlaybackState()
 	// A native→relay fallback must never leave a live native engine painting
 	// under the ui/video player. Keep the surface warm (P0-1) and halt it.
@@ -5020,13 +5198,19 @@ func (a *app) attachVideoPlayer(
 
 		probeCtx, probeCancel := context.WithTimeout(a.baseContext(), 8*time.Second)
 		a.player.probeCancel = probeCancel
+		goProbeDone := a.trackSubprocessWorker()
 		go func() {
+			defer goProbeDone()
 			defer probeCancel()
 			var audioMetrics *player.StreamMetrics
 			var probes sync.WaitGroup
 			if audioSess != nil {
+				scopedAudioHdrs := companionAudioHdrs
+				if scopedAudioHdrs == nil {
+					_, scopedAudioHdrs = a.scopeCompanionAudioHeaders(activeCfg, activeCh, probeTarget, audioSess.OriginalURL, "", hdrs)
+				}
 				probes.Go(func() {
-					target, audioUA, audioHdrs, audioProxy := audioSess.OriginalURL, ua, hdrs, proxyURL
+					target, audioUA, audioHdrs, audioProxy := audioSess.OriginalURL, ua, scopedAudioHdrs, proxyURL
 					disableAudioSysProxy := disableSysProxy
 					if audioSess.RelayMode == "hls-proxy" && audioSess.LocalURL != "" {
 						target, audioUA, audioHdrs, audioProxy = audioSess.LocalURL, "", nil, ""
@@ -5072,7 +5256,7 @@ func (a *app) attachVideoPlayer(
 	}
 
 	if a.player.subtitleMode >= 2 && len(a.player.subCues) == 0 {
-		if !a.player.playing && (a.isCurrentMediaFinite(0) || a.isCurrentDLNAReceivedMedia()) {
+		if !a.player.playing {
 			a.stopLiveASRCapture(false)
 			return
 		}
@@ -5085,7 +5269,14 @@ func (a *app) isConfirmedAudioOnlyStream() bool {
 	if a.player.relaySess != nil && a.player.relaySess.AudioOnly {
 		return true
 	}
-	if a.player.metrics != nil && strings.TrimSpace(a.player.metrics.VideoCodec) == "" && strings.TrimSpace(a.player.metrics.AudioCodec) != "" {
+	if a.player.metrics != nil {
+		return strings.TrimSpace(a.player.metrics.VideoCodec) == "" && strings.TrimSpace(a.player.metrics.AudioCodec) != ""
+	}
+	if a.player.nativeActive &&
+		strings.EqualFold(strings.TrimSpace(a.player.nativeSnap.State), "playing") &&
+		a.player.nativeSnap.Width == 0 && a.player.nativeSnap.Height == 0 &&
+		strings.TrimSpace(a.player.nativeSnap.VideoCodec) == "" &&
+		strings.TrimSpace(a.player.nativeSnap.AudioCodec) != "" {
 		return true
 	}
 	if a.player.isLocalFile && a.player.localPath != "" {
@@ -5095,6 +5286,42 @@ func (a *app) isConfirmedAudioOnlyStream() bool {
 		}
 	}
 	return false
+}
+
+// shouldShowPlayerBufferingOverlay reports whether the centered buffering
+// indicator should mount over an active video/audio surface. Confirmed
+// audio-only streams are exempt from the missing-first-frame check so healthy
+// radio playback never spins a 60 FPS GPU loader permanently; real buffering
+// underruns during active play still show it, while paused/ended states hide it.
+func (a *app) shouldShowPlayerBufferingOverlay() bool {
+	if !a.player.playing || a.activePlayerEnded() || a.player.loadErr != "" {
+		return false
+	}
+	if a.activePlayerBuffering() {
+		return true
+	}
+	if a.isConfirmedAudioOnlyStream() {
+		return false
+	}
+	return !a.activePlayerHasShownFirstFrame()
+}
+
+func (a *app) shouldScheduleNativePlayerTick() bool {
+	return a.player.playing && !a.playerSleepProtected() && !a.activePlayerEnded() && a.player.loadErr == ""
+}
+
+func (a *app) shouldScheduleRelayPlayerTick(vp *ui.VideoPlayer, liveDur time.Duration) bool {
+	if vp == nil || a.playerSleepProtected() || a.player.loadErr != "" {
+		return false
+	}
+	if a.playerExtra().fusionSyncHoldActive {
+		return true
+	}
+	if !a.player.playing || vp.Ended() {
+		return false
+	}
+	return a.player.drawerOpen || a.player.subtitleMode > 0 || a.isCurrentMediaFinite(liveDur) ||
+		a.player.fusionEngine != nil || a.player.relaySess != nil || a.player.loading || vp.Buffering() || !vp.Ready()
 }
 
 func (a *app) firstFrameWatchdogDeadline() time.Duration {
@@ -5179,6 +5406,28 @@ func (a *app) resetPlaybackFallbackState() {
 	a.resetPlayerEngineFallback()
 }
 
+// resolvePlaybackStreamFinite determines whether the relay/native stream options
+// represent finite seekable media. When a LookBackSession is active,
+// lookback.IsFinite(now) is authoritative even if a restart carries a positive
+// DVR window duration from the previous player.
+func resolvePlaybackStreamFinite(lookback *player.LookBackSession, now time.Time, initialFinite, isFile, isVOD, restarting bool, restartDur time.Duration) bool {
+	if lookback != nil {
+		return lookback.IsFinite(now)
+	}
+	if initialFinite || isFile || isVOD {
+		return true
+	}
+	return restarting && restartDur > 0
+}
+
+func (a *app) resetLiveStallRecoveryBudget() {
+	ex := a.playerExtra()
+	ex.liveStallReconnects = 0
+	ex.liveStallSince = time.Time{}
+	ex.relayProgressSince = time.Time{}
+	ex.lastStallReconnectAt = time.Time{}
+}
+
 func (a *app) resetPlayerEngineFallback() {
 	a.player.triedEnhancedFallback = false
 	a.player.triedSystemFallback = false
@@ -5218,6 +5467,7 @@ func (a *app) handleNoVideoFrameEscalation(reqID uint64, reason string) {
 			(a.player.relaySess == nil || a.player.relaySess.RelayMode != "ffmpeg-hls") {
 			a.player.triedEnhancedFallback = true
 			a.player.statusHint = reason + a.trPlayer("，正在切换增强引擎重试...")
+			a.resetLiveStallRecoveryBudget()
 			a.restartPlayerPlayback()
 			return
 		}
@@ -5238,6 +5488,7 @@ func (a *app) handleNoVideoFrameEscalation(reqID uint64, reason string) {
 				a.player.triedEnhancedFallback = false
 				a.player.triedCompatTranscode = false
 				a.player.statusHint = reason + a.trPlayer("，正在切换系统引擎重试...")
+				a.resetLiveStallRecoveryBudget()
 				a.restartPlayerPlayback()
 				return
 			}
@@ -5247,6 +5498,7 @@ func (a *app) handleNoVideoFrameEscalation(reqID uint64, reason string) {
 			a.player.triedEnhancedFallback = true
 			a.player.triedCompatTranscode = true
 			a.player.statusHint = reason + a.trPlayer("，正在切换兼容转码模式 (H.264)...")
+			a.resetLiveStallRecoveryBudget()
 			a.restartPlayerPlayback()
 			return
 		}
@@ -5309,6 +5561,7 @@ func (a *app) handlePlaybackFailure(reqID uint64) {
 		if lastRelayMode == "native" && (a.player.nativeActive || a.player.nativeFallbackToRelay) && a.canFallbackToEnhancedPlayer() && !a.player.triedEnhancedFallback {
 			a.player.triedEnhancedFallback = true
 			a.player.statusHint = "原生引擎异常，自动切换至增强引擎重试..."
+			a.resetLiveStallRecoveryBudget()
 			a.restartPlayerPlayback()
 			return
 		}
@@ -5328,6 +5581,7 @@ func (a *app) handlePlaybackFailure(reqID uint64) {
 				a.player.triedEnhancedFallback = false
 				a.player.triedCompatTranscode = false
 				a.player.statusHint = "增强引擎异常，自动切换至系统引擎重试..."
+				a.resetLiveStallRecoveryBudget()
 				a.restartPlayerPlayback()
 				return
 			}
@@ -5342,20 +5596,23 @@ func (a *app) handlePlaybackFailure(reqID uint64) {
 			lastRelayMode != "ffmpeg-hls" {
 			a.player.triedEnhancedFallback = true
 			a.player.statusHint = "系统引擎异常，自动切换至增强引擎重试..."
+			a.resetLiveStallRecoveryBudget()
 			a.restartPlayerPlayback()
 			return
 		}
 		// 0c. If an FFmpeg HLS relay failed before full H.264 compatibility
-		// transcode, escalate once. The evidence may be a live session or, after a
-		// failed startup (including probe-driven FFmpeg escalation), the mode
-		// StartSession reported; the compatibility pass plans a different FFmpeg
-		// command (H.264 yuv420p transcode), not the engine that just failed.
+		// transcode — or "自动 2" fell back from Enhanced to System and that
+		// System retry also failed — escalate once to H.264 compatibility
+		// transcode (preserving permanent-error and exhaustion guards).
+		auto2AfterSystem := a.settings.defaultPlayer == "自动 2" && a.player.triedSystemFallback
 		if a.canFallbackToEnhancedPlayer() && !a.player.triedCompatTranscode && !a.player.compatTranscodeExhausted &&
-			((a.player.relaySess != nil && a.player.relaySess.RelayMode == "ffmpeg-hls") ||
+			(auto2AfterSystem ||
+				(a.player.relaySess != nil && a.player.relaySess.RelayMode == "ffmpeg-hls") ||
 				lastRelayMode == "ffmpeg-hls") {
 			a.player.triedEnhancedFallback = true
 			a.player.triedCompatTranscode = true
 			a.player.statusHint = "增强引擎异常，正在切换兼容转码模式 (H.264)..."
+			a.resetLiveStallRecoveryBudget()
 			a.restartPlayerPlayback()
 			return
 		}
@@ -5771,7 +6028,9 @@ func (a *app) extractEmbeddedSubtitlesAsync(mediaTarget, ua string, hdrs map[str
 		extractedCues.Add(1)
 		batcher.add(cue)
 	}
+	extractDone := a.trackSubprocessWorker()
 	go func() {
+		defer extractDone()
 		defer cancel()
 		defer batcher.stop()
 		target := mediaTarget
@@ -6493,10 +6752,11 @@ func (a *app) loadSidecarSubtitleFile(ctx context.Context, path string, reqID, s
 		if a.player.subtitleMode == 0 || a.player.subtitleMode == 2 {
 			a.player.subtitleMode = 1
 		}
+		a.syncSubtitleTranslator()
 		// An external sidecar replaces embedded captions; keep the engine from
 		// painting its own track underneath the Go overlay.
 		applyLiveSubtitleTrack(a.activeNativeSurface(), subtitleTrackOffID)
-		a.setNotice(i18n.Tf(a.settings.language, "已加载外挂字幕：%s（%d 条）", filepath.Base(path), len(cues)), false)
+		a.setNotice(i18n.Tf(a.settings.language, "已加载外挂字幕：%s（%d 条）", i18n.IsolateDisplayPath(filepath.Base(path)), len(cues)), false)
 	})
 }
 
@@ -6602,7 +6862,7 @@ func (a *app) startLiveSubtitleSessionWithProxy(streamURL, ua string, hdrs map[s
 		disableSysProxy = true
 	}
 
-	finite := a.isCurrentMediaFinite(0)
+	finite := a.liveASRInputFinite()
 	audioStart, captionOffset := a.liveASRPlaybackOffsets(startOffset, finite)
 
 	sess := subtitle.NewLiveASRSession(subtitle.LiveASRConfig{
@@ -8048,21 +8308,20 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 		DeviceName: dev.FriendlyName,
 		Enhanced:   enhanced,
 	}
-	ex := a.playerExtra()
 	// A replacement cast's timeline is staged under its request ID and only
 	// committed when the controller actually activates that cast. Until then
 	// the still-playing previous cast keeps owning the DLNA seek metadata, so
 	// cancelling or failing the replacement leaves its duration/position/
 	// seekability intact. Staging every request separately also keeps a newer
 	// request from discarding a timeline whose cast is already active.
-	if ex.dlnaCastPending == nil {
-		ex.dlnaCastPending = make(map[uint64]dlnaCastSeekMeta)
+	if a.dlnaCastSeek.pending == nil {
+		a.dlnaCastSeek.pending = make(map[uint64]dlnaCastSeekMeta)
 	}
 	meta := dlnaCastSeekMeta{finite: isFinite, duration: castDur, sourceURL: rawURL}
 	if isFinite && castDur > 0 {
 		meta.seekPos = min(1, max(0, castPos.Seconds()/castDur.Seconds()))
 	}
-	ex.dlnaCastPending[castReqID] = meta
+	a.dlnaCastSeek.pending[castReqID] = meta
 	if enhanced {
 		a.acquireCastSleepLock(castReqID)
 	}
@@ -8074,6 +8333,7 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 		defer castCancel()
 		abortCast := func() bool {
 			if a.dlnaCastGen.Load() != castReqID {
+				a.dispatchTo(winScopePlayer, func() { a.discardDLNACastPendingSeekMetadata(castReqID) })
 				return true
 			}
 			err := castCtx.Err()
@@ -8085,12 +8345,7 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 				if a.dlnaCastGen.Load() != castReqID || a.player.dlnaCastReqID != castReqID {
 					return
 				}
-				st := ctrl.Status()
-				a.player.dlnaStatus = st
-				a.player.dlnaActiveCtrlID = ctrl.ActiveCastID()
-				if !st.Enhanced || st.State != dlna.CastCasting {
-					a.releaseCastSleepLock()
-				}
+				a.restoreDLNACastStatusAfterPreparation(ctrl, "")
 				if errors.Is(err, context.DeadlineExceeded) {
 					a.setNotice(a.trPlayer("连接超时"), true)
 				}
@@ -8121,23 +8376,14 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 				return
 			}
 			if cErr != nil {
-				cur := ctrl.Status()
-				cur.Error = stalkerErrPrefix + cErr.Error()
+				message := stalkerErrPrefix + cErr.Error()
 				a.dispatchTo(winScopePlayer, func() {
 					a.discardDLNACastPendingSeekMetadata(castReqID)
 					if a.dlnaCastGen.Load() != castReqID || a.player.dlnaCastReqID != castReqID {
 						return
 					}
-					a.player.dlnaStatus = cur
-					if cur.State == dlna.CastCasting {
-						a.player.dlnaActiveCtrlID = ctrl.ActiveCastID()
-					} else {
-						a.player.dlnaActiveCtrlID = 0
-					}
-					if !cur.Enhanced || cur.State != dlna.CastCasting {
-						a.releaseCastSleepLock()
-					}
-					a.setNotice(cur.Error, true)
+					a.restoreDLNACastStatusAfterPreparation(ctrl, message)
+					a.setNotice(message, true)
 				})
 				return
 			}
@@ -8154,15 +8400,12 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 			if abortCast() {
 				return
 			}
-			cur := ctrl.Status()
-			cur.Error = relayRequiredNotice
 			a.dispatchTo(winScopePlayer, func() {
 				a.discardDLNACastPendingSeekMetadata(castReqID)
 				if a.dlnaCastGen.Load() != castReqID || a.player.dlnaCastReqID != castReqID {
 					return
 				}
-				a.player.dlnaStatus = cur
-				a.player.dlnaActiveCtrlID = ctrl.ActiveCastID()
+				a.restoreDLNACastStatusAfterPreparation(ctrl, relayRequiredNotice)
 				a.setNotice(a.trPlayer(relayRequiredNotice), true)
 			})
 			return
@@ -8193,8 +8436,7 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 			// has been started or canceled in the meantime: the renderer is
 			// still playing this cast, so its duration/position/seekability
 			// must not be lost.
-			confirmed := err == nil && st.State == dlna.CastCasting && activeCtrlID != 0 &&
-				liveSt.State == dlna.CastCasting && ctrl.ActiveCastID() == activeCtrlID
+			confirmed := err == nil && activeCtrlID != 0 && ctrl.ActiveCastID() == activeCtrlID
 			if confirmed {
 				a.commitDLNACastPendingSeekMetadata(castReqID, activeCtrlID)
 			} else {
@@ -8238,6 +8480,23 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 	}()
 }
 
+// restoreDLNACastStatusAfterPreparation reconciles a failed preparation with
+// the controller, including an external stop that arrived during preparation.
+func (a *app) restoreDLNACastStatusAfterPreparation(ctrl *dlna.Controller, message string) {
+	st := ctrl.Status()
+	if message != "" {
+		st.Error = message
+	}
+	a.player.dlnaStatus = st
+	a.player.dlnaActiveCtrlID = ctrl.ActiveCastID()
+	if st.State != dlna.CastCasting || !st.Enhanced {
+		a.releaseCastSleepLock()
+	}
+	if st.State == dlna.CastIdle {
+		a.clearDLNACastSeekMetadata()
+	}
+}
+
 func (a *app) stopDLNACastAsync() {
 	if a.player.dlnaStatus.State == dlna.CastStopping || a.dlnaCtrl == nil || !a.hasDispatcher() {
 		return
@@ -8254,8 +8513,8 @@ func (a *app) stopDLNACastAsync() {
 	a.player.dlnaCastCancel = stopCancel
 	a.player.dlnaStatus.State = dlna.CastStopping
 	a.player.dlnaStatus.Error = ""
-	// A stop supersedes any replacement still preparing: it will never activate.
-	a.playerExtra().dlnaCastPending = nil
+	// The cast may already be active in the controller with its UI completion
+	// queued. Keep its timeline until Stop confirms that it detached the cast.
 	beforeStop := a.testBeforeDLNAStop
 	go func() {
 		defer stopCancel()
@@ -8267,18 +8526,28 @@ func (a *app) stopDLNACastAsync() {
 		}
 		err := a.dlnaCtrl.Stop(stopCtx)
 		next := a.dlnaCtrl.Status()
+		activeCtrlID := a.dlnaCtrl.ActiveCastID()
 		a.dispatchTo(winScopePlayer, func() {
 			if a.dlnaCastGen.Load() != stopReqID || a.player.dlnaCastReqID != stopReqID {
 				return
 			}
 			a.player.dlnaStatus = next
+			if next.State == dlna.CastCasting && activeCtrlID != 0 {
+				a.player.dlnaActiveCtrlID = activeCtrlID
+			} else {
+				a.player.dlnaActiveCtrlID = 0
+			}
 			if next.State == dlna.CastIdle {
 				a.clearDLNACastSeekMetadata()
 			}
-			// Always release the cast sleep/power assertion once a user-initiated
-			// stop completes, times out, or errors so an unreachable renderer can
-			// never leak a wake lock.
-			a.releaseCastSleepLock()
+			// Keep the sleep/power assertion when Stop was canceled or timed out
+			// before detaching and the controller restored an active enhanced cast;
+			// otherwise release it so an idle or unreachable renderer never leaks.
+			if next.State == dlna.CastCasting && activeCtrlID != 0 && next.Enhanced {
+				a.acquireCastSleepLock(stopReqID)
+			} else {
+				a.releaseCastSleepLock()
+			}
 			if err != nil && !errors.Is(err, context.Canceled) {
 				a.setNotice(err.Error(), true)
 			}
@@ -8287,13 +8556,7 @@ func (a *app) stopDLNACastAsync() {
 }
 
 func (a *app) clearDLNACastSeekMetadata() {
-	ex := a.playerExtra()
-	ex.dlnaCastFinite = false
-	ex.dlnaCastDuration = 0
-	ex.dlnaCastSession = 0
-	ex.dlnaCastCtrlID = 0
-	ex.dlnaCastSourceURL = ""
-	ex.dlnaCastPending = nil
+	a.dlnaCastSeek = dlnaCastSeekState{}
 	a.player.dlnaSeekPos = 0
 }
 
@@ -8301,31 +8564,30 @@ func (a *app) clearDLNACastSeekMetadata() {
 // the controller has confirmed active. The staged entry is keyed by its request
 // ID, so it survives newer requests being started or canceled in the meantime.
 func (a *app) commitDLNACastPendingSeekMetadata(reqID, ctrlID uint64) {
-	ex := a.playerExtra()
-	meta, ok := ex.dlnaCastPending[reqID]
+	meta, ok := a.dlnaCastSeek.pending[reqID]
 	if !ok {
 		return
 	}
-	delete(ex.dlnaCastPending, reqID)
+	delete(a.dlnaCastSeek.pending, reqID)
 	// A newer cast that already committed supersedes every older staged
 	// request: their Cast calls can no longer be the controller's active cast.
-	for id := range ex.dlnaCastPending {
+	for id := range a.dlnaCastSeek.pending {
 		if id < reqID {
-			delete(ex.dlnaCastPending, id)
+			delete(a.dlnaCastSeek.pending, id)
 		}
 	}
-	ex.dlnaCastFinite = meta.finite
-	ex.dlnaCastDuration = meta.duration
-	ex.dlnaCastSession = reqID
-	ex.dlnaCastCtrlID = ctrlID
-	ex.dlnaCastSourceURL = meta.sourceURL
+	a.dlnaCastSeek.finite = meta.finite
+	a.dlnaCastSeek.duration = meta.duration
+	a.dlnaCastSeek.session = reqID
+	a.dlnaCastSeek.ctrlID = ctrlID
+	a.dlnaCastSeek.sourceURL = meta.sourceURL
 	a.player.dlnaSeekPos = meta.seekPos
 }
 
 // discardDLNACastPendingSeekMetadata drops one request's staged timeline when
 // it never activated, leaving the still-active cast's metadata untouched.
 func (a *app) discardDLNACastPendingSeekMetadata(reqID uint64) {
-	delete(a.playerExtra().dlnaCastPending, reqID)
+	delete(a.dlnaCastSeek.pending, reqID)
 }
 
 // activeDLNACastSeekWindow returns whether the active DLNA cast is seekable
@@ -8333,25 +8595,24 @@ func (a *app) discardDLNACastPendingSeekMetadata(reqID uint64) {
 // Pending replacement metadata is deliberately invisible here: the window keeps
 // describing the cast that is actually playing until the replacement activates.
 func (a *app) activeDLNACastSeekWindow(fallbackIsVOD bool, fallbackDur time.Duration) (bool, time.Duration) {
-	ex := a.playerExtra()
-	if ex.dlnaCastSession != 0 {
+	if a.dlnaCastSeek.session != 0 {
 		// The committed timeline belongs to the cast the controller activated.
 		// It is used independently of the latest dlnaCastReqID: a newer request
 		// that is still preparing, or that was canceled or failed, must neither
 		// hide it nor fall back to the local player's duration. A live cast
 		// stays explicitly non-seekable even though its duration is zero.
-		if !ex.dlnaCastFinite {
+		if !a.dlnaCastSeek.finite {
 			return false, 0
 		}
-		if ex.dlnaCastDuration <= 0 && ex.dlnaCastSourceURL != "" && a.activePlayerURL() == ex.dlnaCastSourceURL {
+		if a.dlnaCastSeek.duration <= 0 && a.dlnaCastSeek.sourceURL != "" && a.activePlayerURL() == a.dlnaCastSeek.sourceURL {
 			if d := a.effectivePlayerDuration(); d > 0 {
-				ex.dlnaCastDuration = d
+				a.dlnaCastSeek.duration = d
 			}
 		}
-		return ex.dlnaCastDuration > 0, ex.dlnaCastDuration
+		return a.dlnaCastSeek.duration > 0, a.dlnaCastSeek.duration
 	}
-	if ex.dlnaCastDuration > 0 {
-		return ex.dlnaCastFinite, ex.dlnaCastDuration
+	if a.dlnaCastSeek.duration > 0 {
+		return a.dlnaCastSeek.finite, a.dlnaCastSeek.duration
 	}
 	return fallbackIsVOD && fallbackDur > 0, fallbackDur
 }
@@ -8638,16 +8899,6 @@ func (a *app) resolveDLNANextPreload(idx int) (dlnaPreloadTarget, error) {
 		return t, errors.New(a.trPlayer("播放列表中没有可预载的下一频道"))
 	}
 	ch := a.player.playlist[idx]
-	t.rawURL = strings.TrimSpace(ch.URL())
-	// A fusion entry preloads its fused video stream and relays the independent
-	// audio track, exactly as casting that channel live would.
-	fusionVideoURL, fusionAudioURL, isFusion := fusionCastStreamURLs(ch)
-	if isFusion && fusionVideoURL != "" {
-		t.rawURL = fusionVideoURL
-	}
-	if t.rawURL == "" {
-		return t, errors.New(a.trPlayer("下一频道没有可用的播放地址"))
-	}
 	// The next entry owns its config: mixed-source playlists must not resolve
 	// headers, proxy or relay options through the currently playing channel.
 	// An explicitly stored empty ID marks a standalone entry (such as a recent
@@ -8658,9 +8909,63 @@ func (a *app) resolveDLNANextPreload(idx int) (dlnaPreloadTarget, error) {
 		cfgID = strings.TrimSpace(a.player.playlistConfigIDs[idx])
 	}
 	cfg := a.findConfigByID(cfgID)
+
+	// Resolve Stalker identity before checking for a blank URL so command-only
+	// Stalker entries (whose stream URL is minted by CreateLink) are accepted.
+	stalkerCmd, stalkerPortal, stalkerMAC, stalkerEndpoint, stalkerToken := a.stalkerParamsForChannel(cfg, ch)
+	if stalkerEndpoint != "" && source.CanonicalOrigin(stalkerEndpoint) != source.CanonicalOrigin(stalkerPortal) {
+		stalkerEndpoint, stalkerToken = "", ""
+	}
+	hasStalkerLink := stalkerCmd != "" && stalkerPortal != "" && stalkerMAC != ""
+
+	t.rawURL = strings.TrimSpace(ch.URL())
+	// A fusion entry preloads its fused video stream and relays the independent
+	// audio track, exactly as casting that channel live would.
+	fusionVideoURL, fusionAudioURL, isFusion := fusionCastStreamURLs(ch)
+	if isFusion && fusionVideoURL != "" {
+		t.rawURL = fusionVideoURL
+	}
+	if t.rawURL == "" && !hasStalkerLink {
+		return t, errors.New(a.trPlayer("下一频道没有可用的播放地址"))
+	}
+
+	trusted := a.playerExtra().playlistTrustedLocal
+	trustedEntry := idx < len(trusted) && trusted[idx]
+	allowLocal := false
+	if t.rawURL != "" && stalkerCmd == "" && !isBuiltInNetworkStreamURL(t.rawURL) {
+		trustedTarget := trustedEntry && t.rawURL == strings.TrimSpace(ch.URL())
+		if !a.allowsLocalFileOrigin(cfgID, cfg, ch, t.rawURL, false, stalkerCmd, localFileLaunchBuiltIn, trustedTarget) ||
+			!builtInLocalPlaybackTargetAllowed(t.rawURL, runtime.GOOS) {
+			return t, errors.New(a.trPlayer(remoteLocalPlaybackError))
+		}
+		if path, ok := fileURLToLocalPath(t.rawURL); ok {
+			t.rawURL = path
+		}
+		if !builtInLocalPlaybackTargetAllowed(t.rawURL, runtime.GOOS) {
+			return t, errors.New(a.trPlayer(remoteLocalPlaybackError))
+		}
+		t.rawURL = normalizeWindowsLongLocalPath(t.rawURL, runtime.GOOS)
+		allowLocal = true
+	}
+	if fusionAudioURL != "" && !isBuiltInNetworkStreamURL(fusionAudioURL) {
+		trustedAudio := trustedEntry && fusionAudioURL == strings.TrimSpace(ch.URL())
+		if !a.allowsLocalFileOrigin(cfgID, cfg, ch, fusionAudioURL, false, stalkerCmd, localFileLaunchBuiltIn, trustedAudio) ||
+			!builtInLocalPlaybackTargetAllowed(fusionAudioURL, runtime.GOOS) {
+			return t, errors.New(a.trPlayer(remoteLocalPlaybackError))
+		}
+		if path, ok := fileURLToLocalPath(fusionAudioURL); ok {
+			fusionAudioURL = path
+		}
+		if !builtInLocalPlaybackTargetAllowed(fusionAudioURL, runtime.GOOS) {
+			return t, errors.New(a.trPlayer(remoteLocalPlaybackError))
+		}
+		fusionAudioURL = normalizeWindowsLongLocalPath(fusionAudioURL, runtime.GOOS)
+		allowLocal = true
+	}
+
 	t.title = ch.Name()
 	channelUA, ref, hdrs := a.resolveChannelHeaders(cfg, ch)
-	if stalkerCmd, _, _, _, _ := a.stalkerParamsForChannel(cfg, ch); stalkerCmd == "" {
+	if stalkerCmd == "" {
 		ref, hdrs = a.scopePlaybackHeadersForTarget(cfg, ch, t.rawURL, ref, hdrs)
 	}
 	relayUA, hasCustomCastUA := a.dlnaCastUserAgentOverride(channelUA)
@@ -8676,7 +8981,7 @@ func (a *app) resolveDLNANextPreload(idx int) (dlnaPreloadTarget, error) {
 	disableSysProxy := a.disableSystemProxyForChannel(cfg, ch)
 	t.enhanced = a.player.dlnaEnhanced
 	t.requiresRelay = dlnaCastRelayRequired(
-		a.dlnaCastNeedsRelay(t.rawURL, hdrs, ref, channelUA, proxyURL, disableSysProxy, false, fusionAudioURL),
+		a.dlnaCastNeedsRelay(t.rawURL, hdrs, ref, channelUA, proxyURL, disableSysProxy, allowLocal, fusionAudioURL),
 		t.enhanced, hasCustomCastUA,
 	)
 	t.ref, t.channelUA, t.hasCustomCastUA = ref, channelUA, hasCustomCastUA
@@ -8686,13 +8991,10 @@ func (a *app) resolveDLNANextPreload(idx int) (dlnaPreloadTarget, error) {
 	// APTV Ch. 9: a Stalker entry's playlist URL is a command, not a stream.
 	// Resolve it through CreateLink before SetNext so the renderer receives the
 	// same minted link (and header scoping) a live cast of that channel would.
-	if stalkerCmd, portal, mac, endpoint, token := a.stalkerParamsForChannel(cfg, ch); stalkerCmd != "" && portal != "" && mac != "" {
-		if endpoint != "" && source.CanonicalOrigin(endpoint) != source.CanonicalOrigin(portal) {
-			endpoint, token = "", ""
-		}
+	if hasStalkerLink {
 		t.needStalkerResolve = true
-		t.stalkerCmd, t.stalkerPortal, t.stalkerMAC = stalkerCmd, portal, mac
-		t.stalkerEndpoint, t.stalkerToken = endpoint, token
+		t.stalkerCmd, t.stalkerPortal, t.stalkerMAC = stalkerCmd, stalkerPortal, stalkerMAC
+		t.stalkerEndpoint, t.stalkerToken = stalkerEndpoint, stalkerToken
 	}
 	relayTarget := dlnaCastRelayTarget{
 		URL:                t.rawURL,
@@ -8701,6 +9003,8 @@ func (a *app) resolveDLNANextPreload(idx int) (dlnaPreloadTarget, error) {
 		Referer:            ref,
 		ProxyURL:           proxyURL,
 		DisableSystemProxy: disableSysProxy,
+		AllowLocalFile:     allowLocal,
+		IsFinite:           allowLocal || ch.IsMediaVOD(),
 		Client:             client,
 	}
 	if fusionAudioURL != "" {
@@ -9311,6 +9615,7 @@ func (a *app) switchPlayerChannelInternal(delta int, fromKeyboard, isAutoFailove
 	if a.player.dlnaStatus.State == "" || a.player.dlnaStatus.State == dlna.CastIdle {
 		a.player.dlnaStatus.Error = ""
 		a.player.dlnaStatus.Warning = ""
+		a.clearDLNACastSeekMetadata()
 	}
 	a.player.epgSelectedDay = ""
 	a.resetPlayerEPGDateSelection()
@@ -9556,8 +9861,7 @@ func (a *app) togglePlayerPlayPause() {
 }
 
 func (a *app) captionCaptureFollowsTransport() bool {
-	return a.player.subtitleMode >= 2 && len(a.player.subCues) == 0 &&
-		(a.isCurrentMediaFinite(0) || a.isCurrentDLNAReceivedMedia())
+	return a.player.subtitleMode >= 2 && len(a.player.subCues) == 0
 }
 
 func (a *app) setPlayerPlaying(playing bool) {
@@ -9714,8 +10018,11 @@ func (a *app) fusionAudioPosition(videoPos time.Duration) time.Duration {
 }
 
 func (a *app) liveASRPlaybackOffsets(videoPos time.Duration, finite bool) (audioStart, captionOffset time.Duration) {
+	if !finite {
+		return 0, 0
+	}
 	audioStart = videoPos
-	if finite && a.player.fusionAudioVideo != nil {
+	if a.player.fusionAudioVideo != nil {
 		audioStart = a.fusionAudioPosition(videoPos)
 	}
 	return audioStart, videoPos - audioStart
@@ -10268,10 +10575,20 @@ func formatPlayerErrorSummary(raw string, tr func(string) string) string {
 var streamURLLikeScheme = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://`)
 var streamURLHost = regexp.MustCompile(`(?i)^(?:\[[a-z0-9:.%_~-]+\]|[a-z0-9.-]+)(?::[0-9]+)?`)
 var streamURLSensitiveQuery = regexp.MustCompile(`(?i)([?&#;](?:token|access_token|password|passwd|pass|pwd|key|apikey|api_key|auth|sig|signature|secret)=)[^&\s]+`)
+var streamURLHeaderSecret = regexp.MustCompile(`(?i)\b((?:proxy-)?authorization|set-cookie|cookie|x-api-key|api-key)([ \t]*:[ \t]*)[^\r\n]*`)
+var streamURLBearerSecret = regexp.MustCompile(`(?i)\b(bearer|basic)[ \t]+[A-Za-z0-9._~+/-]*[0-9=+/][A-Za-z0-9._~+/=-]*`)
+var streamURLBareUserinfo = regexp.MustCompile(`(^|[\s"'(\[])([^@\s:/?#"'<>]+:[^@\s/?#"'<>]+)@([^@\s]+)`)
+var streamURLBareSecret = regexp.MustCompile(`(?i)(^|[\s;,&"'(<\[])((?:token|access_token|password|passwd|pass|pwd|key|apikey|api_key|auth|sig|signature|secret|cookie)=)[^&\s]+`)
 
 // stripStreamURLTokens keeps only the public origin of a URL. Stream paths can
 // contain account credentials too, and query parameter names vary by provider.
 func stripStreamURLTokens(line string) string {
+	// Header values and bare userinfo appear field-wise in FFmpeg diagnostics and
+	// often carry no scheme or query, so scrub the whole line before projecting
+	// URL fields down to their public origin.
+	line = streamURLHeaderSecret.ReplaceAllString(line, "${1}${2}***")
+	line = streamURLBearerSecret.ReplaceAllString(line, "${1} ***")
+	line = streamURLBareUserinfo.ReplaceAllString(line, "${1}***@${3}")
 	fields := strings.Fields(line)
 	kept := fields[:0]
 	for _, f := range fields {
@@ -10281,7 +10598,9 @@ func stripStreamURLTokens(line string) string {
 		}
 		scheme := streamURLLikeScheme.FindStringIndex(f)
 		if scheme == nil {
-			kept = append(kept, streamURLSensitiveQuery.ReplaceAllString(f, "$1***"))
+			f = streamURLSensitiveQuery.ReplaceAllString(f, "$1***")
+			f = streamURLBareSecret.ReplaceAllString(f, "${1}${2}***")
+			kept = append(kept, f)
 			continue
 		}
 		protocol := f[scheme[0]:scheme[1]]
@@ -10597,7 +10916,7 @@ func (a *app) updateNativePlaybackWatchdogs(c *ui.Context, ex *playerExtraState,
 	}
 	if dur := a.effectivePlayerDuration(); dur > 0 {
 		pos = a.resumeSavedPlayback(pos, dur, a.activePlayerReady())
-		if a.player.subtitleMode >= 2 && len(a.player.subCues) == 0 && a.player.subSession != nil && a.player.subASRCancel != nil && !a.player.subSessionFinite {
+		if a.player.subtitleMode >= 2 && len(a.player.subCues) == 0 && a.player.subSession != nil && a.player.subASRCancel != nil && !a.player.subSessionFinite && a.liveASRInputFinite() {
 			if a.player.playing {
 				a.startCurrentLiveSubtitleSession(pos)
 			} else {
@@ -10609,10 +10928,16 @@ func (a *app) updateNativePlaybackWatchdogs(c *ui.Context, ex *playerExtraState,
 			a.captureActivePlaybackProgress(true)
 		}
 	}
-	if a.player.playing {
+	if a.shouldScheduleNativePlayerTick() {
 		// No GPU video element drives repaints on the native path; one frame a
 		// second keeps the HUD's 1 s speed sample and the live badge current.
 		c.After(playerSpeedSampleInterval)
+	} else if a.player.drawerOpen && a.player.drawerTab == 1 && !a.playerSleepProtected() {
+		if cur := a.currentLiveEPGProgramme(); cur != nil {
+			if wait := cur.Stop.Sub(playerEPGNow()); wait > 0 {
+				c.After(wait)
+			}
+		}
 	}
 	return liveDur
 }
@@ -10636,6 +10961,20 @@ type playerCaptionWindow interface {
 	ToggleMaximize()
 	Close()
 }
+
+// Contrast-tested buffering overlay colors: over pure white (#FFFFFF) frames,
+// playerBufferingScrimBg composited behind status and speed labels exceeds
+// WCAG AA 4.5:1 for both readouts.
+var (
+	playerBufferingScrimBg     = ui.RGBA(12, 14, 18, 0.78)
+	playerBufferingScrimBorder = ui.RGBA(255, 255, 255, 0.14)
+	playerBufferingStatusColor = ui.RGBA(255, 255, 255, 0.94)
+	playerBufferingSpeedColor  = ui.RGBA(255, 255, 255, 0.82)
+)
+
+// playerCaptionSourceHook allows UI tests to inject Windows/Linux caption button
+// layouts and a fake window handle without requiring a native OS window.
+var playerCaptionSourceHook func(a *app) (mygo.WindowButtons, playerCaptionWindow)
 
 // The hidden-titlebar API fixes native button visibility at window creation.
 // On Windows and Linux the player draws the desktop's button layout inside
@@ -11208,7 +11547,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 				}
 				if dur := a.effectivePlayerDuration(); dur > 0 {
 					pos = a.resumeSavedPlayback(pos, dur, vp.Ready())
-					if a.player.subtitleMode >= 2 && len(a.player.subCues) == 0 && a.player.subSession != nil && a.player.subASRCancel != nil && !a.player.subSessionFinite {
+					if a.player.subtitleMode >= 2 && len(a.player.subCues) == 0 && a.player.subSession != nil && a.player.subASRCancel != nil && !a.player.subSessionFinite && a.liveASRInputFinite() {
 						if a.player.playing {
 							a.startCurrentLiveSubtitleSession(pos)
 						} else {
@@ -11220,8 +11559,14 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 						a.captureActivePlaybackProgress(true)
 					}
 				}
-				if a.player.drawerOpen || a.player.subtitleMode > 0 || a.isCurrentMediaFinite(liveDur) || a.player.fusionEngine != nil || a.player.relaySess != nil {
+				if a.shouldScheduleRelayPlayerTick(vp, liveDur) {
 					c.After(500 * time.Millisecond)
+				} else if a.player.drawerOpen && a.player.drawerTab == 1 && !a.playerSleepProtected() {
+					if cur := a.currentLiveEPGProgramme(); cur != nil {
+						if wait := cur.Stop.Sub(playerEPGNow()); wait > 0 {
+							c.After(wait)
+						}
+					}
 				}
 			}
 		}
@@ -11420,25 +11765,33 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 			// connection, first-frame decode, and mid-playback rebuffering so there
 			// is only one calm centered indicator and zero layout jump):
 			// exact-centered spinner + concise caption + live network speed.
-			renderCenteredBuffering := func(progressPct float64) {
+			renderCenteredBuffering := func(progressPct float64, overVideo bool) {
 				var loadSpeedBps float64
 				if !a.player.isLocalFile {
 					loadSpeedBps = a.currentPlayerDisplaySpeedBps(c.Now())
 				}
 				bufLabel := playerBufferingStatusLabel(tr("正在缓冲"), progressPct)
-				ui.Column(c.Key("pw-entry-loader")).AlignItems(ui.Center).Justify(ui.Center).Gap(6).Children(func() {
+				loader := ui.Column(c.Key("pw-entry-loader")).AlignItems(ui.Center).Justify(ui.Center).Gap(6)
+				statusColor := playerBufferingStatusColor
+				speedColor := playerBufferingSpeedColor
+				if overVideo {
+					loader.Padding(14, 20).Radius(14).
+						Background(playerBufferingScrimBg).
+						Border(1, playerBufferingScrimBorder)
+				}
+				loader.Children(func() {
 					ui.Box(c).Size(24, 24).Center().Children(func() {
-						feedback.Spin(c, feedback.SpinProps{Size: theme.Middle}, nil).AlignSelf(ui.Center).TextColor(ui.RGBA(255, 255, 255, 0.88))
+						feedback.Spin(c, feedback.SpinProps{Size: theme.Middle}, nil).AlignSelf(ui.Center).TextColor(ui.RGBA(255, 255, 255, 0.92))
 					})
 					ui.Text(c, bufLabel).FontSize(12).FontWeight(500).
-						TextColor(ui.RGBA(255, 255, 255, 0.62)).TextAlign(ui.Center).SingleLine()
+						TextColor(statusColor).TextAlign(ui.Center).SingleLine()
 					if !a.player.isLocalFile {
 						spdText := "0 KB/s"
 						if loadSpeedBps > 0 {
 							spdText = ex.networkSpeedReadout(loadSpeedBps)
 						}
 						ui.Text(c, spdText).FontSize(11).Font("monospace").
-							TextColor(ui.RGBA(255, 255, 255, 0.44)).TextAlign(ui.Center).SingleLine()
+							TextColor(speedColor).TextAlign(ui.Center).SingleLine()
 					}
 				})
 			}
@@ -11469,7 +11822,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 				ui.Column(c).Fill().Center().Gap(14).Padding(barH+16, 28, 88, 28).Children(func() {
 					switch {
 					case a.player.loading:
-						renderCenteredBuffering(0)
+						renderCenteredBuffering(0, false)
 					case a.player.loadErr != "":
 						// APTV Ch. 7.8: minimalist cinema error state — headline,
 						// one muted reason line and a single reconnect pill. The
@@ -11535,13 +11888,13 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 							ui.Text(c, fmt.Sprintf(tr("正在同步音画，还剩 %d 秒"), max(0, secs))).FontSize(12).TextColor(ui.Hex("#FFFFFF"))
 						})
 					})
-				} else if !a.activePlayerHasShownFirstFrame() || a.activePlayerBuffering() {
+				} else if a.shouldShowPlayerBufferingOverlay() {
 					progressPct := 0.0
 					if a.activePlayerBuffering() {
 						progressPct = a.player.nativeSnap.BufferingProgress
 					}
 					ui.Column(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).Center().PassThrough().Padding(barH+16, 28, 88, 28).Children(func() {
-						renderCenteredBuffering(progressPct)
+						renderCenteredBuffering(progressPct, true)
 					})
 				}
 			}
@@ -12381,22 +12734,32 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 				})
 			}
 			// Completely transparent floating top titlebar over the full-bleed video canvas.
-			topBarEl := ui.Row(c.Key("pw-top-bar")).Absolute().Top(0).Left(0).Right(0).Height(max(barH, float32(30))).
+			// Keep outer titlebar layout LTR so Windows/Linux caption buttons (Min/Max/Close)
+			// remain pinned to their physical OS edge in LTR order even under Arabic RTL,
+			// while the inner title group honors the active locale direction.
+			localeDir := lobeLangDirection(a.settings.language)
+			topBarEl := ui.Row(c.Key("pw-top-bar")).Direction(ui.LeftToRight).Absolute().Top(0).Left(0).Right(0).Height(max(barH, float32(30))).
 				AlignItems(ui.Center).Padding(2, bar.Right+14, 0, max(bar.Left+12, 16)).Gap(8).DragWindow()
 			topBarHovered = paintControls && topBarEl.Hovered()
 			if paintControls || a.player.loadErr != "" || a.player.drawerOpen {
 				topBarEl.Opacity(fade)
 				topBarEl.Children(func() {
 					var buttons mygo.WindowButtons
-					var win *mygo.Window
-					if (runtime.GOOS == "windows" || runtime.GOOS == "linux") && !a.player.fullScreen && mygo.App.IsReady() {
-						win = a.currentPlayerWindow()
-						if win != nil {
+					var win playerCaptionWindow
+					if playerCaptionSourceHook != nil {
+						if !a.player.fullScreen {
+							buttons, win = playerCaptionSourceHook(a)
+						}
+					} else if (runtime.GOOS == "windows" || runtime.GOOS == "linux") && !a.player.fullScreen && mygo.App.IsReady() {
+						if w := a.currentPlayerWindow(); w != nil {
+							win = w
 							buttons = mygo.Theme.WindowButtons()
 						}
 					}
-					playerCaptionButtons(c, buttons.Start, win, a.player.miniMode, tr)
-					ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(8).Children(func() {
+					if win != nil {
+						playerCaptionButtons(c, buttons.Start, win, a.player.miniMode, tr)
+					}
+					ui.Row(c).Direction(localeDir).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(8).Children(func() {
 						ui.Text(c, chName).FontSize(13.5).FontWeight(600).
 							TextColor(ui.Hex("#FFFFFF")).
 							TextShadow(0, 1, 5, ui.RGBA(0, 0, 0, 0.85)).MinWidth(0).Shrink(1).SingleLine()
@@ -12486,7 +12849,9 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 						toolbarEl.Height(26).Radius(13).Padding(0, 4).Gap(1).Clip().KeepFocus().
 							Background(aptvCinemaGlassFill).Border(1, aptvCinemaGlassBorder)
 					})
-					playerCaptionButtons(c, buttons.End, win, a.player.miniMode, tr)
+					if win != nil {
+						playerCaptionButtons(c, buttons.End, win, a.player.miniMode, tr)
+					}
 				})
 			}
 
@@ -12804,12 +13169,18 @@ func (a *app) renderPlayerCompanionPanel(c *ui.Context, routes []model.Channel, 
 	})
 }
 
+func (a *app) liveASRInputFinite() bool {
+	if lb := a.player.lookback; lb != nil {
+		return lb.IsFinite(time.Now())
+	}
+	return a.isCurrentMediaFinite(0)
+}
+
 func (a *app) startCurrentLiveSubtitleSession(pos time.Duration) {
 	if a.hasImportedSubtitleCues() {
 		return
 	}
-	finite := a.isCurrentMediaFinite(0)
-	if !a.player.playing && (finite || a.isCurrentDLNAReceivedMedia()) {
+	if !a.player.playing {
 		if len(a.player.subCues) > 0 {
 			a.stopPlayerSubtitles()
 		} else {
@@ -12817,9 +13188,6 @@ func (a *app) startCurrentLiveSubtitleSession(pos time.Duration) {
 			a.stopLiveASRCapture(false)
 		}
 		return
-	}
-	if !finite {
-		pos = 0
 	}
 	playURL := a.activePlayerURL()
 	if a.player.lookback != nil {
@@ -12853,6 +13221,15 @@ func (a *app) currentSubtitleStreamTarget(playURL string, forASR bool) (target, 
 	cfg := a.findConfigByID(a.player.configID)
 	activeCh := a.activeRouteChannel()
 	target = playURL
+	isCompanionAudio := false
+	videoURL := playURL
+	if a.player.activeProbeURL != "" {
+		videoURL = a.player.activeProbeURL
+	} else if a.player.lookback == nil && activeCh != nil {
+		if fv := strings.TrimSpace(activeCh[model.KeyFusionVideo]); fv != "" {
+			videoURL = fv
+		}
+	}
 	if !forASR {
 		if a.player.activeProbeURL != "" {
 			target = a.player.activeProbeURL
@@ -12866,12 +13243,21 @@ func (a *app) currentSubtitleStreamTarget(playURL string, forASR bool) (target, 
 		(strings.TrimSpace(activeCh[model.KeyIsFusion]) == "1" || (strings.TrimSpace(activeCh[model.KeyFusionVideo]) != "" && strings.TrimSpace(activeCh[model.KeyFusionAudio]) != "")) {
 		if fa := strings.TrimSpace(activeCh[model.KeyFusionAudio]); fa != "" {
 			target = fa
+			isCompanionAudio = true
 		}
 	} else if a.player.activeProbeURL != "" {
 		target = a.player.activeProbeURL
 	}
-	ua, _, hdrs = a.resolveChannelHeaders(cfg, activeCh)
-	if stalkerCmd, stalkerPortal, _, _, _ := a.stalkerParamsForChannel(cfg, activeCh); stalkerCmd != "" && stalkerPortal != "" {
+	var ref string
+	ua, ref, hdrs = a.resolveChannelHeaders(cfg, activeCh)
+	if isCompanionAudio {
+		_, hdrs = a.scopeCompanionAudioHeaders(cfg, activeCh, videoURL, target, ref, hdrs)
+		if stalkerCmd, stalkerPortal, _, _, _ := a.stalkerParamsForChannel(cfg, activeCh); stalkerCmd != "" && stalkerPortal != "" {
+			if source.CanonicalOrigin(target) != source.CanonicalOrigin(stalkerPortal) {
+				hdrs = source.StripCredentialHeaders(hdrs)
+			}
+		}
+	} else if stalkerCmd, stalkerPortal, _, _, _ := a.stalkerParamsForChannel(cfg, activeCh); stalkerCmd != "" && stalkerPortal != "" {
 		if source.CanonicalOrigin(target) != source.CanonicalOrigin(stalkerPortal) {
 			hdrs = source.StripCredentialHeaders(hdrs)
 		}
@@ -12897,6 +13283,32 @@ func (a *app) launchCurrentInExternal(kind player.ExternalPlayerKind) {
 		return
 	}
 	a.launchChannelInExternal(cfgID, ch, kind)
+}
+
+// translateSubtitleCue translates a sidecar or embedded subtitle cue using
+// "auto" source language so an unrelated global ASR model language never
+// poisons cue translation. Uses TranslateWithSource when available on the
+// translator and falls back to Translate cleanly.
+func translateSubtitleCue(ctx context.Context, tr any, text string, contextLines []string, media subtitle.MediaContext) (string, error) {
+	if tr == nil {
+		return "", nil
+	}
+	if tws, ok := tr.(interface {
+		TranslateWithSource(context.Context, string, []string, subtitle.MediaContext, string) (string, error)
+	}); ok {
+		return tws.TranslateWithSource(ctx, text, contextLines, media, "auto")
+	}
+	if tws, ok := tr.(interface {
+		TranslateWithSource(context.Context, string, string) (string, error)
+	}); ok {
+		return tws.TranslateWithSource(ctx, text, "auto")
+	}
+	if t, ok := tr.(interface {
+		Translate(context.Context, string, []string, subtitle.MediaContext) (string, error)
+	}); ok {
+		return t.Translate(ctx, text, contextLines, media)
+	}
+	return "", nil
 }
 
 func sanitizeHexColor(raw, fallback string) string {
@@ -13143,7 +13555,7 @@ func (a *app) renderPlayerSubtitleOverlay(c *ui.Context, pos time.Duration, pain
 				go func() {
 					ctx, cancel := context.WithTimeout(a.baseContext(), 8*time.Second)
 					defer cancel()
-					res, err := tr.Translate(ctx, textCopy, ctxLines, mediaCtx)
+					res, err := translateSubtitleCue(ctx, tr, textCopy, ctxLines, mediaCtx)
 					if err != nil {
 						// APTV Ch. 14.3: a failed sidecar translation must surface next
 						// to the untranslated original instead of being discarded.
@@ -14459,7 +14871,7 @@ func (a *app) renderPlayerRoutesDrawer(c *ui.Context, routes []model.Channel) {
 			row.Children(func() {
 				ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
 					ui.Text(c, label).FontSize(12.5).FontWeight(500).TextColor(tk.Text).SingleLine()
-					ui.Text(c, r.URL()).FontSize(10.5).TextColor(tk.TextDescription).SingleLine()
+					ui.Text(c, redactDisplayURL(r.URL())).FontSize(10.5).TextColor(tk.TextDescription).SingleLine()
 				})
 				if selected {
 					lobeTag(c, tr("当前"), display.TagInfo, display.TagSolid).Shrink(0)

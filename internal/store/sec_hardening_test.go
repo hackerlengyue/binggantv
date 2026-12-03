@@ -478,6 +478,148 @@ func TestSecFix06SidecarPermissionsRetightenedMidSession(t *testing.T) {
 		assertTight(t, "after SaveConfig")
 	})
 
+	// Bookmark writes persist full page URLs, including user:pass credentials and query
+	// tokens, through the same lazily created WAL/SHM sidecars; they must retighten too.
+	t.Run("upsert_browser_bookmark", func(t *testing.T) {
+		for _, p := range widened {
+			if err := os.Chmod(p, 0o644); err != nil {
+				t.Fatalf("Chmod %s 0644: %v", filepath.Base(p), err)
+			}
+		}
+		assertWide(t, "before UpsertBrowserBookmark")
+		if _, err := st.UpsertBrowserBookmark(model.BrowserBookmark{
+			URL: "https://alice:s3cret@iptv.example/watch?token=abc",
+		}); err != nil {
+			t.Fatalf("UpsertBrowserBookmark: %v", err)
+		}
+		assertTight(t, "after UpsertBrowserBookmark")
+	})
+
+	t.Run("remove_browser_bookmark", func(t *testing.T) {
+		b, err := st.UpsertBrowserBookmark(model.BrowserBookmark{
+			URL: "https://bob:hunter2@iptv.example/remove-me",
+		})
+		if err != nil {
+			t.Fatalf("UpsertBrowserBookmark: %v", err)
+		}
+		for _, p := range widened {
+			if err := os.Chmod(p, 0o644); err != nil {
+				t.Fatalf("Chmod %s 0644: %v", filepath.Base(p), err)
+			}
+		}
+		assertWide(t, "before RemoveBrowserBookmark")
+		if err := st.RemoveBrowserBookmark(b.RecordID); err != nil {
+			t.Fatalf("RemoveBrowserBookmark: %v", err)
+		}
+		assertTight(t, "after RemoveBrowserBookmark")
+	})
+
+	t.Run("remove_browser_bookmark_by_url", func(t *testing.T) {
+		const target = "https://carol:hunter2@iptv.example/remove-by-url"
+		if _, err := st.UpsertBrowserBookmark(model.BrowserBookmark{URL: target}); err != nil {
+			t.Fatalf("UpsertBrowserBookmark: %v", err)
+		}
+		for _, p := range widened {
+			if err := os.Chmod(p, 0o644); err != nil {
+				t.Fatalf("Chmod %s 0644: %v", filepath.Base(p), err)
+			}
+		}
+		assertWide(t, "before RemoveBrowserBookmarkByURL")
+		if err := st.RemoveBrowserBookmarkByURL(target); err != nil {
+			t.Fatalf("RemoveBrowserBookmarkByURL: %v", err)
+		}
+		assertTight(t, "after RemoveBrowserBookmarkByURL")
+	})
+
+	t.Run("reorder_browser_bookmarks", func(t *testing.T) {
+		first, err := st.UpsertBrowserBookmark(model.BrowserBookmark{URL: "https://dave:hunter2@iptv.example/reorder-1"})
+		if err != nil {
+			t.Fatalf("UpsertBrowserBookmark first: %v", err)
+		}
+		second, err := st.UpsertBrowserBookmark(model.BrowserBookmark{URL: "https://dave:hunter2@iptv.example/reorder-2"})
+		if err != nil {
+			t.Fatalf("UpsertBrowserBookmark second: %v", err)
+		}
+		for _, p := range widened {
+			if err := os.Chmod(p, 0o644); err != nil {
+				t.Fatalf("Chmod %s 0644: %v", filepath.Base(p), err)
+			}
+		}
+		assertWide(t, "before ReorderBrowserBookmarks")
+		if err := st.ReorderBrowserBookmarks([]string{second.RecordID, first.RecordID}); err != nil {
+			t.Fatalf("ReorderBrowserBookmarks: %v", err)
+		}
+		assertTight(t, "after ReorderBrowserBookmarks")
+	})
+
+	t.Run("save_fusion_calibration", func(t *testing.T) {
+		for _, p := range widened {
+			if err := os.Chmod(p, 0o644); err != nil {
+				t.Fatalf("Chmod %s 0644: %v", filepath.Base(p), err)
+			}
+		}
+		assertWide(t, "before SaveFusionCalibration")
+		if err := st.SaveFusionCalibration(model.FusionCalibration{ChannelKey: "cal-widen", VideoDelayMs: 20}); err != nil {
+			t.Fatalf("SaveFusionCalibration: %v", err)
+		}
+		assertTight(t, "after SaveFusionCalibration")
+	})
+
+	for _, tc := range []struct {
+		name, trigger string
+		write         func() error
+	}{
+		{"bookmark insert", "BEFORE INSERT ON browser_bookmarks", func() error {
+			_, err := st.UpsertBrowserBookmark(model.BrowserBookmark{URL: "https://example.test/abort"})
+			return err
+		}},
+		{"bookmark reorder", "BEFORE UPDATE ON browser_bookmarks", func() error {
+			return st.ReorderBrowserBookmarks([]string{"reorder-abort"})
+		}},
+		{"bookmark remove by ID", "BEFORE UPDATE ON browser_bookmarks", func() error {
+			return st.RemoveBrowserBookmark("reorder-abort")
+		}},
+		{"bookmark remove by URL", "BEFORE UPDATE ON browser_bookmarks", func() error {
+			return st.RemoveBrowserBookmarkByURL("https://example.test/reorder-abort")
+		}},
+		{"calibration save", "BEFORE INSERT ON fusion_calibration", func() error {
+			return st.SaveFusionCalibration(model.FusionCalibration{ChannelKey: "abort"})
+		}},
+		{"calibration import", "BEFORE INSERT ON fusion_calibration", func() error {
+			payload := secPayload(nil)
+			payload.FusionCalibrations = []model.FusionCalibration{{ChannelKey: "abort"}}
+			_, err := st.ImportBackup(secMarshal(t, payload), BackupRestoreMerge)
+			return err
+		}},
+	} {
+		t.Run(tc.name+" rollback", func(t *testing.T) {
+			if _, err := st.UpsertBrowserBookmark(model.BrowserBookmark{
+				RecordID: "reorder-abort", URL: "https://example.test/reorder-abort",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.db.Exec("CREATE TRIGGER abort_sensitive " + tc.trigger +
+				" BEGIN SELECT RAISE(ABORT, 'test sensitive write abort'); END"); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() {
+				if _, err := st.db.Exec("DROP TRIGGER abort_sensitive"); err != nil {
+					t.Error(err)
+				}
+			})
+			for _, p := range widened {
+				if err := os.Chmod(p, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			assertWide(t, "before aborted write")
+			if err := tc.write(); err == nil || !strings.Contains(err.Error(), "test sensitive write abort") {
+				t.Fatalf("failed write returned %v, want trigger abort", err)
+			}
+			assertTight(t, "after aborted write")
+		})
+	}
+
 	t.Run("import_backup", func(t *testing.T) {
 		for _, p := range widened {
 			if err := os.Chmod(p, 0o644); err != nil {

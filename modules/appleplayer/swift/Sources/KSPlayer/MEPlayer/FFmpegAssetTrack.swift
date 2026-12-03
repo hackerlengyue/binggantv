@@ -76,6 +76,26 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
     }
     let isConvertNALSize: Bool
     var seekByBytes = false
+    private var _additionalVideoFilters = [String]()
+    private var _forceSoftwareDecode = false
+    private var _didConfigureAutoRotate = false
+    /// Derived per-item video filters (rotation, yadif). They belong to this
+    /// track alone: `KSOptions` is shared by retries and playlist items, so
+    /// appending to `options.videoFilters` used to rotate every later item too.
+    var additionalVideoFilters: [String] {
+        get { streamLock.withLock { _additionalVideoFilters } }
+        set { streamLock.withLock { _additionalVideoFilters = newValue } }
+    }
+    /// Set when this track must decode in software (rotation filters, yadif).
+    /// Kept per track for the same reason; `options.hardwareDecode` is shared.
+    var forceSoftwareDecode: Bool {
+        get { streamLock.withLock { _forceSoftwareDecode } }
+        set { streamLock.withLock { _forceSoftwareDecode = newValue } }
+    }
+    var didConfigureAutoRotate: Bool {
+        get { streamLock.withLock { _didConfigureAutoRotate } }
+        set { streamLock.withLock { _didConfigureAutoRotate = newValue } }
+    }
     public var description: String {
         var description = codecName
         if let formatName {

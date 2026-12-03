@@ -1,15 +1,26 @@
 package subtitle
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
+	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -413,7 +424,7 @@ func TestTranslationFailureCache(t *testing.T) {
 	if err := translate("ttl"); err == nil || !strings.Contains(err.Error(), "503") {
 		t.Fatalf("initial failure = %v", err)
 	}
-	if err := translate("ttl"); !errors.Is(err, ErrTranslationRecentlyFailed) {
+	if _, err := tr.TranslateWithSource(t.Context(), "ttl", nil, MediaContext{}, "auto"); !errors.Is(err, ErrTranslationRecentlyFailed) {
 		t.Fatalf("cached failure = %v", err)
 	}
 	equal(t, "cached failure calls", calls.Load(), int32(1))
@@ -421,7 +432,10 @@ func TestTranslationFailureCache(t *testing.T) {
 
 	// Advance the failed entry's age without a 30-second test sleep.
 	tr.mu.Lock()
-	tr.failureCache["ttl"] = failureEntry{at: time.Now().Add(-failureCacheTTL), err: errors.New("stale")}
+	for key, failed := range tr.failureCache {
+		failed.at = time.Now().Add(-failureCacheTTL)
+		tr.failureCache[key] = failed
+	}
 	tr.mu.Unlock()
 	if err := translate("ttl"); err == nil || errors.Is(err, ErrTranslationRecentlyFailed) {
 		t.Fatalf("expired failure should be retried: %v", err)
@@ -473,8 +487,15 @@ func TestTranslationDeduplicatesAndCancelsSubscribersIndependently(t *testing.T)
 	awaitSignal(t, started, "first request")
 
 	results := make(chan answer, waiters)
-	for range waiters {
-		go translate(t.Context(), results)
+	for i := range waiters {
+		if i%2 == 0 {
+			go translate(t.Context(), results)
+		} else {
+			go func() {
+				text, err := tr.TranslateWithSource(t.Context(), "same", nil, MediaContext{}, "auto")
+				results <- answer{text, err}
+			}()
+		}
 	}
 	deadline := time.NewTimer(5 * time.Second)
 	defer deadline.Stop()
@@ -482,11 +503,15 @@ func TestTranslationDeduplicatesAndCancelsSubscribersIndependently(t *testing.T)
 	defer ticker.Stop()
 	for {
 		tr.mu.Lock()
-		var attached int
-		if call := tr.inFlight["same"]; call != nil {
-			attached = call.waiters
+		n := len(tr.inFlight)
+		attached := 0
+		for _, call := range tr.inFlight {
+			attached += call.waiters
 		}
 		tr.mu.Unlock()
+		if n != 1 {
+			t.Fatalf("default and explicit auto created %d in-flight requests, want 1", n)
+		}
 		if attached == waiters+1 {
 			break
 		}
@@ -509,6 +534,10 @@ func TestTranslationDeduplicatesAndCancelsSubscribersIndependently(t *testing.T)
 		}
 	}
 	expectTranslation(t, tr, "same", "共有", nil, MediaContext{})
+	text, err := tr.TranslateWithSource(t.Context(), "same", nil, MediaContext{}, "auto")
+	if err != nil || text != "共有" {
+		t.Fatalf("cached explicit auto translation = %q, %v", text, err)
+	}
 	equal(t, "concurrent request count", calls.Load(), int32(1))
 }
 
@@ -701,6 +730,21 @@ func ffmpegForTest(t *testing.T) string {
 	return bin
 }
 
+// TestStreamEmbeddedSubtitlesNilContext pins Wave-6 CI #7: a nil context must
+// default to Background instead of panicking inside context.WithCancel or
+// ctx.Err(), matching FetchSubtitleFromURL and the punctuation helper.
+func TestStreamEmbeddedSubtitlesNilContext(t *testing.T) {
+	ffmpeg := filepath.Join(t.TempDir(), "no-such-ffmpeg")
+	const media = "https://example.com/video.m3u8"
+	err := StreamEmbeddedSubtitlesWithOptions(nil, ffmpeg, media, "", nil, "", false, 0, func(Cue) {})
+	if err == nil || !strings.Contains(err.Error(), "FFmpeg") {
+		t.Fatalf("StreamEmbeddedSubtitlesWithOptions(nil ctx) = %v", err)
+	}
+	if _, err := ExtractEmbeddedSubtitles(nil, ffmpeg, media, 0); err == nil || !strings.Contains(err.Error(), "FFmpeg") {
+		t.Fatalf("ExtractEmbeddedSubtitles(nil ctx) = %v", err)
+	}
+}
+
 func TestExtractEmbeddedSubtitles(t *testing.T) {
 	ffmpeg := ffmpegForTest(t)
 	dir := t.TempDir()
@@ -881,6 +925,65 @@ func modelFixture(t *testing.T, parent, name string, files ...string) string {
 func TestLiveASRRunWhisperWithFFmpeg(t *testing.T) {
 	t.Run("native fixture", func(t *testing.T) { checkWhisperChunks(t, executableFixture(t, "ffmpeg")) })
 	t.Run("installed FFmpeg", func(t *testing.T) { checkWhisperChunks(t, ffmpegForTest(t)) })
+}
+
+func TestFiniteASRCaptureFallsBackToLegacyPacing(t *testing.T) {
+	const unrecognized = "Unrecognized option 'readrate'.\nError splitting the argument list: Option not found"
+	for _, tc := range []struct {
+		name, diagnostic string
+		afterPCM, retry  bool
+	}{
+		{name: "unrecognized readrate", diagnostic: unrecognized, retry: true},
+		{name: "readrate not found", diagnostic: "Option readrate not found.", retry: true},
+		{name: "unrelated option", diagnostic: "Unrecognized option 'rw_timeout'.\nError splitting the argument list: Option not found"},
+		{name: "readrate error after PCM", diagnostic: unrecognized, afterPCM: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ffmpeg := executableFixture(t, "ffmpeg")
+			whisper := executableFixture(t, asrWhisperCLI)
+			dir := t.TempDir()
+			wav := filepath.Join(dir, "input.wav")
+			attemptLog := filepath.Join(dir, "attempts")
+			if err := writeASRWAV(wav, make([]byte, 32000)); err != nil {
+				t.Fatal(err)
+			}
+			modelFixture(t, dir, "english", "model.bin")
+			t.Setenv("KANKAN_TEST_CHUNKS", dir)
+			t.Setenv("KANKAN_TEST_PACING_LOG", attemptLog)
+			t.Setenv("KANKAN_TEST_READRATE_ERROR", tc.diagnostic)
+			if tc.afterPCM {
+				t.Setenv("KANKAN_TEST_READRATE_ERROR_AFTER_PCM", "1")
+			}
+			var lines []LiveSubtitleLine
+			session := NewLiveASRSession(LiveASRConfig{
+				StreamURL: wav, ModelDir: dir, ModelID: "english", PlaybackRate: 2,
+				FFmpegPath: ffmpeg, WhisperBinPath: whisper,
+			}, func(line LiveSubtitleLine) { lines = append(lines, line) })
+			err := session.Run(t.Context())
+			if tc.retry && err != nil {
+				t.Errorf("legacy pacing capture failed: %v", err)
+			}
+			if !tc.retry && (err == nil || !strings.Contains(err.Error(), "Option not found")) {
+				t.Errorf("capture error = %v, want option failure", err)
+			}
+			attempts, err := os.ReadFile(attemptLog)
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantAttempts := "-readrate 2\n"
+			if tc.retry {
+				wantAttempts += "-re\n"
+			}
+			equal(t, "pacing attempts", string(attempts), wantAttempts)
+			if tc.retry || tc.afterPCM {
+				if len(lines) != 1 || lines[0].Original != "Speech 1" {
+					t.Fatalf("transcribed lines = %+v, want one fixture chunk", lines)
+				}
+			} else if len(lines) != 0 {
+				t.Fatalf("capture without PCM emitted %+v", lines)
+			}
+		})
+	}
 }
 
 func checkWhisperChunks(t *testing.T, ffmpeg string) {
@@ -1107,5 +1210,438 @@ func TestTencentJSONErrorsStartCooldown(t *testing.T) {
 			}
 			equal(t, "provider requests", requests.Load(), int32(1))
 		})
+	}
+}
+
+// providerPinnedTestCA issues a certificate for host signed by a throwaway CA,
+// plus the root pool the pinned transport must verify it against.
+func providerPinnedTestCA(t *testing.T, host string) (tls.Certificate, *x509.CertPool) {
+	t.Helper()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	caTemplate := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "Provider Test CA"},
+		NotBefore:             now.Add(-time.Hour),
+		NotAfter:              now.Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	leafTemplate := &x509.Certificate{
+		SerialNumber: big.NewInt(2),
+		Subject:      pkix.Name{CommonName: host},
+		DNSNames:     []string{host},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, caCert, &leafKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(caCert)
+	return tls.Certificate{Certificate: [][]byte{leafDER}, PrivateKey: leafKey}, pool
+}
+
+// TestProviderMetadataGuardPinsProxiedTarget pins Wave-7 R2-C3: a proxied
+// provider request is resolved and validated locally, the proxy receives only
+// the numeric CONNECT target, TLS SNI and the HTTP Host header keep the real
+// provider name, and a local DNS failure never reaches the proxy.
+func TestProviderMetadataGuardPinsProxiedTarget(t *testing.T) {
+	const host = "provider.example.test"
+	cert, roots := providerPinnedTestCA(t, host)
+	type observed struct {
+		connectTarget string
+		sni           string
+		httpHost      string
+		path          string
+		err           error
+	}
+	serveProxy := func(t *testing.T, useTLS bool) (string, <-chan observed, *atomic.Int32) {
+		t.Helper()
+		connects := &atomic.Int32{}
+		seen := make(chan observed, 1)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			connects.Add(1)
+			result := observed{connectTarget: r.Host}
+			conn, buffered, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				result.err = err
+				seen <- result
+				return
+			}
+			_, _ = buffered.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n")
+			_ = buffered.Flush()
+			var stream net.Conn = conn
+			if useTLS {
+				tlsConn := tls.Server(conn, &tls.Config{Certificates: []tls.Certificate{cert}})
+				if err := tlsConn.Handshake(); err != nil {
+					result.err = err
+					_ = conn.Close()
+					seen <- result
+					return
+				}
+				result.sni = tlsConn.ConnectionState().ServerName
+				stream = tlsConn
+			}
+			req, err := http.ReadRequest(bufio.NewReader(stream))
+			if err != nil {
+				result.err = err
+				_ = stream.Close()
+				seen <- result
+				return
+			}
+			result.httpHost, result.path = req.Host, req.URL.Path
+			_, _ = io.WriteString(stream, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+			_ = stream.Close()
+			seen <- result
+		}))
+		t.Cleanup(server.Close)
+		return server.URL, seen, connects
+	}
+	newGuard := func(t *testing.T, rawProxy string, lookup func(context.Context, string, string) ([]netip.Addr, error)) *providerMetadataGuardTransport {
+		t.Helper()
+		base := http.DefaultTransport.(*http.Transport).Clone()
+		base.Proxy = nil
+		base.TLSClientConfig = &tls.Config{RootCAs: roots}
+		t.Cleanup(base.CloseIdleConnections)
+		proxyURL, err := url.Parse(rawProxy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &providerMetadataGuardTransport{
+			base:        base,
+			proxy:       func(*http.Request) (*url.URL, error) { return proxyURL, nil },
+			lookupNetIP: lookup,
+		}
+	}
+	resolver := func(_ context.Context, network, name string) ([]netip.Addr, error) {
+		if network != "ip" || name != host {
+			t.Fatalf("lookup = %s %s", network, name)
+		}
+		return []netip.Addr{netip.MustParseAddr("203.0.113.10")}, nil
+	}
+
+	t.Run("https", func(t *testing.T) {
+		rawProxy, seen, _ := serveProxy(t, true)
+		guard := newGuard(t, rawProxy, resolver)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+host+"/translate?x=1", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := guard.RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode != http.StatusOK || string(body) != "ok" {
+			t.Fatalf("response = HTTP %d %q", resp.StatusCode, body)
+		}
+		got := <-seen
+		if got.err != nil || got.connectTarget != "203.0.113.10:443" || got.sni != host ||
+			got.httpHost != host || got.path != "/translate" {
+			t.Fatalf("proxied request = %+v", got)
+		}
+	})
+
+	t.Run("http", func(t *testing.T) {
+		rawProxy, seen, _ := serveProxy(t, false)
+		guard := newGuard(t, rawProxy, resolver)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+host+"/translate?x=1", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := guard.RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		got := <-seen
+		if got.err != nil || got.connectTarget != "203.0.113.10:80" || got.httpHost != host || got.path != "/translate" {
+			t.Fatalf("proxied request = %+v", got)
+		}
+	})
+
+	t.Run("mapped IPv6 answer is normalized", func(t *testing.T) {
+		rawProxy, seen, _ := serveProxy(t, false)
+		guard := newGuard(t, rawProxy, func(context.Context, string, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("::ffff:203.0.113.10")}, nil
+		})
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+host+"/translate", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := guard.RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		got := <-seen
+		if got.err != nil || got.connectTarget != "203.0.113.10:80" {
+			t.Fatalf("mapped IPv6 CONNECT target = %+v, want the IPv4 form", got)
+		}
+	})
+
+	t.Run("zoned IPv6 answer is normalized", func(t *testing.T) {
+		rawProxy, seen, _ := serveProxy(t, false)
+		guard := newGuard(t, rawProxy, func(context.Context, string, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("2001:4860:4860::8888%eth0")}, nil
+		})
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+host+"/translate", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := guard.RoundTrip(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		got := <-seen
+		if got.err != nil || got.connectTarget != "[2001:4860:4860::8888]:80" {
+			t.Fatalf("zoned IPv6 CONNECT target = %+v, want the zone stripped", got)
+		}
+	})
+
+	t.Run("local dns failure fails closed", func(t *testing.T) {
+		rawProxy, _, connects := serveProxy(t, true)
+		guard := newGuard(t, rawProxy, func(context.Context, string, string) ([]netip.Addr, error) {
+			return nil, errors.New("fixture lookup failure")
+		})
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+host+"/translate", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := guard.RoundTrip(req); err == nil || !strings.Contains(err.Error(), "fixture lookup failure") {
+			t.Fatalf("RoundTrip = %v, want the local lookup failure", err)
+		}
+		if connects.Load() != 0 {
+			t.Fatalf("proxy contacted %d times after local DNS failure", connects.Load())
+		}
+	})
+}
+
+func TestTranslateWithSourceKeepsCacheKeysSeparate(t *testing.T) {
+	var calls atomic.Int32
+	server := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		source := r.URL.Query().Get("sl")
+		fmt.Fprintf(w, `[[["T-%s","orig"]],null,"en"]`, source)
+	})
+	tr := NewTranslator(TranslatorConfig{
+		Provider:         ProviderGoogle,
+		SourceLang:       "auto",
+		EndpointOverride: server.URL + "/translate_a/single",
+	})
+
+	translate := func(source string) string {
+		t.Helper()
+		got, err := tr.TranslateWithSource(t.Context(), "hello", nil, MediaContext{}, source)
+		if err != nil {
+			t.Fatalf("TranslateWithSource(%q): %v", source, err)
+		}
+		return got
+	}
+
+	if got := expectTranslated(t, tr); got != "T-auto" {
+		t.Fatalf("default source translation = %q, want T-auto", got)
+	}
+	if got := translate("auto"); got != "T-auto" {
+		t.Fatalf("explicit auto translation = %q, want T-auto", got)
+	}
+	if got := translate("en"); got != "T-en" {
+		t.Fatalf("override en translation = %q, want T-en", got)
+	}
+	if got := translate("EN"); got != "T-en" {
+		t.Fatalf("canonicalized override translation = %q, want T-en", got)
+	}
+	if n := calls.Load(); n != 2 {
+		t.Fatalf("provider requests = %d, want 2 shared cache entries for auto and en", n)
+	}
+	if got := translate("yue"); got != "T-yue" {
+		t.Fatalf("Cantonese override translation = %q, want T-yue", got)
+	}
+	if n := calls.Load(); n != 3 {
+		t.Fatalf("provider requests = %d, want 3", n)
+	}
+	if got := translate("yue"); got != "T-yue" {
+		t.Fatalf("cached Cantonese translation = %q, want T-yue", got)
+	}
+	if n := calls.Load(); n != 3 {
+		t.Fatalf("cached Cantonese override made a provider request: %d", n)
+	}
+}
+
+func TestTranslateSourcePrefixInTextDoesNotCollide(t *testing.T) {
+	var calls atomic.Int32
+	server := testServer(t, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		fmt.Fprintf(w, `[[["T-%s","orig"]],null,"en"]`, r.URL.Query().Get("sl"))
+	})
+	tr := NewTranslator(TranslatorConfig{
+		Provider:         ProviderGoogle,
+		SourceLang:       "en",
+		EndpointOverride: server.URL + "/translate_a/single",
+	})
+	expectTranslation(t, tr, "src=auto\x00hello", "T-en", nil, MediaContext{})
+	got, err := tr.TranslateWithSource(t.Context(), "hello", nil, MediaContext{}, "auto")
+	if err != nil || got != "T-auto" {
+		t.Fatalf("auto translation = %q, %v, want T-auto", got, err)
+	}
+	expectTranslation(t, tr, "src=auto\x00hello", "T-en", nil, MediaContext{})
+	equal(t, "provider requests", calls.Load(), int32(2))
+}
+
+func expectTranslated(t *testing.T, tr *Translator) string {
+	t.Helper()
+	got, err := tr.Translate(t.Context(), "hello", nil, MediaContext{})
+	if err != nil {
+		t.Fatalf("Translate: %v", err)
+	}
+	return got
+}
+
+func TestCantoneseLanguageMapping(t *testing.T) {
+	for _, code := range []string{"yue", "YUE", "cantonese", "Cantonese", "粤语", "粵語"} {
+		if got := canonicalLanguage(code); got != langCantonese {
+			t.Errorf("canonicalLanguage(%q) = %q, want %q", code, got, langCantonese)
+		}
+	}
+	cases := []struct {
+		name string
+		got  string
+		want string
+	}{
+		{"Google source", googleLanguage("cantonese"), "yue"},
+		{"Google target", googleLanguage("yue"), "yue"},
+		{"Microsoft", microsoftLanguage("yue"), "yue"},
+		{"DeepL source", deepLLanguage("yue", false), "ZH"},
+		{"DeepL target", deepLLanguage("cantonese", true), "ZH-HANT"},
+		{"Tencent", tencentLanguage("cantonese"), "yue"},
+		{"MTranServer", mtranserverLanguage("yue"), "zh-Hant"},
+	}
+	for _, tc := range cases {
+		if tc.got != tc.want {
+			t.Errorf("%s mapping = %q, want %q", tc.name, tc.got, tc.want)
+		}
+	}
+}
+
+// TestProviderMetadataGuardCancellationAbortsStalledTunnel pins the context
+// half of Wave-7 R2-C3: net/http detaches the dial context from the request,
+// so the pinned tunnel carries the live request context explicitly. Canceling
+// the request must abort a proxy CONNECT that never answers instead of waiting
+// out the tunnel timeout.
+func TestProviderMetadataGuardCancellationAbortsStalledTunnel(t *testing.T) {
+	const host = "provider.example.test"
+	connectSeen := make(chan struct{}, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		// The CONNECT request itself was consumed by the HTTP server before
+		// the handler ran; signal it and hold the socket until the client
+		// aborts.
+		select {
+		case connectSeen <- struct{}{}:
+		default:
+		}
+		var request [1024]byte
+		_, _ = conn.Read(request[:])
+	}))
+	defer server.Close()
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	base.Proxy = nil
+	t.Cleanup(base.CloseIdleConnections)
+	proxyURL, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	guard := &providerMetadataGuardTransport{
+		base:  base,
+		proxy: func(*http.Request) (*url.URL, error) { return proxyURL, nil },
+		lookupNetIP: func(context.Context, string, string) ([]netip.Addr, error) {
+			return []netip.Addr{netip.MustParseAddr("203.0.113.10")}, nil
+		},
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+host+"/translate", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := guard.RoundTrip(req)
+		done <- err
+	}()
+	select {
+	case <-connectSeen:
+	case err := <-done:
+		t.Fatalf("RoundTrip failed before the proxy was contacted: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("proxy never received the CONNECT request")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("canceled tunnel returned no error")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("canceled request did not abort the stalled proxy handshake")
+	}
+}
+
+// TestProviderMetadataGuardBoundsPinnedTransports pins the cache half of
+// Wave-7 R2-C3: the per-(proxy, host, port, IP) transport table is bounded so
+// CDN rotation cannot grow it for the lifetime of the process, and a repeated
+// key still reuses the cached stack.
+func TestProviderMetadataGuardBoundsPinnedTransports(t *testing.T) {
+	base := http.DefaultTransport.(*http.Transport).Clone()
+	base.Proxy = nil
+	t.Cleanup(base.CloseIdleConnections)
+	guard := &providerMetadataGuardTransport{base: base}
+	proxyURL, err := url.Parse("http://127.0.0.1:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ip := func(i int) netip.Addr {
+		return netip.AddrFrom4([4]byte{203, 0, 113, byte(i%254 + 1)})
+	}
+	for i := 0; i < maxPinnedProviderTransports*2; i++ {
+		if tr := guard.pinnedTransportFor(proxyURL, "https", "provider.example.test", "443", ip(i)); tr == nil {
+			t.Fatal("pinned transport is nil")
+		}
+	}
+	guard.mu.Lock()
+	size := len(guard.pinned)
+	guard.mu.Unlock()
+	if size == 0 || size > maxPinnedProviderTransports {
+		t.Fatalf("pinned transport cache holds %d entries, want 1..%d", size, maxPinnedProviderTransports)
+	}
+	first := guard.pinnedTransportFor(proxyURL, "https", "provider.example.test", "443", ip(0))
+	second := guard.pinnedTransportFor(proxyURL, "https", "provider.example.test", "443", ip(0))
+	if first != second {
+		t.Fatal("pinned transport was not reused for the same key")
 	}
 }

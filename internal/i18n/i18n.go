@@ -98,6 +98,8 @@ var runtimeSystemLocale atomic.Pointer[runtimeLocaleOverride]
 // language setting is "跟随系统". Pass an empty string to clear the override.
 func SetRuntimeSystemLocale(tag string) {
 	tag = strings.TrimSpace(tag)
+	invalidatePlatformLocaleCache()
+	envLocaleMemo.Store(nil)
 	if tag == "" {
 		runtimeSystemLocale.Store(nil)
 		return
@@ -308,14 +310,58 @@ type envLocaleMemoEntry struct {
 // pure waste; the key includes every input so t.Setenv changes still take effect.
 var envLocaleMemo atomic.Pointer[envLocaleMemoEntry]
 
+// localePrimaryLanguage extracts the primary language subtag from the first
+// non-separator token in a POSIX or BCP-47 locale value without allocating.
+func localePrimaryLanguage(raw string) string {
+	s := strings.TrimSpace(raw)
+	for i := 0; i < len(s); {
+		for i < len(s) && localeTokenSeparator(s[i]) {
+			i++
+		}
+		start := i
+		for i < len(s) && !localeTokenSeparator(s[i]) {
+			i++
+		}
+		if start == i {
+			continue
+		}
+		token := s[start:i]
+		if suffix := strings.IndexAny(token, ".@"); suffix >= 0 {
+			token = token[:suffix]
+		}
+		if base, _ := cutLocaleSubtag(token); base != "" {
+			return base
+		}
+	}
+	return ""
+}
+
 // resolveEnvironmentLanguage resolves the Lang used when the setting is not a concrete
 // language ("跟随系统" or unrecognized). It honors live runtime OS locale overrides first.
 // On Windows, the OS display language API is checked before POSIX environment variables
 // (falling back to env vars only when the platform locale is empty/unknown); on POSIX
 // platforms, explicit LC_ALL/LC_MESSAGES/LANGUAGE/LANG overrides precede platformSystemLocale.
 func resolveEnvironmentLanguage() Lang {
-	if ov := runtimeSystemLocale.Load(); ov != nil && ov.ok {
-		return ov.lang
+	if ov := runtimeSystemLocale.Load(); ov != nil {
+		if ov.ok {
+			return ov.lang
+		}
+		// Live OS locale is not itself a supported language (for example "fr-FR").
+		// Consult the refreshed platform preferred-language list when its primary
+		// language matches the live OS locale (preserving secondary preferred
+		// languages such as "fr-FR,en-US"), but never fall back to a stale
+		// startup locale or environment variable that disagrees with the live event.
+		system := ""
+		if detectSystemLocale != nil {
+			system = detectSystemLocale()
+		}
+		if wantBase := localePrimaryLanguage(ov.tag); wantBase != "" &&
+			strings.EqualFold(localePrimaryLanguage(system), wantBase) {
+			if resolved, ok := parseLocaleLang(system); ok {
+				return resolved
+			}
+		}
+		return LangZhHans
 	}
 
 	preferPlatform := preferPlatformLocaleBeforeEnv != nil && preferPlatformLocaleBeforeEnv()

@@ -18,12 +18,18 @@ import (
 // os.Open on Windows shares only read and write access, so a cached guide that
 // is being parsed cannot be deleted (or replaced) by the disk-cache pruner.
 // Sharing delete keeps warmup reads from blocking eviction and refresh.
+//
+// The open never follows a final-component reparse point: the guide cache
+// captures the target's identity before opening (cache.go), so following a
+// symlink or mount point here would let the handle refer to a different object
+// than the one that was validated. openReadShareDeleteWithFlags rejects any
+// non-regular, non-disk handle before returning it.
 func openReadShareDelete(path string) (*os.File, error) {
-	return openReadShareDeleteWithFlags(path, syscall.FILE_ATTRIBUTE_NORMAL)
+	return openReadShareDeleteWithFlags(path, syscall.FILE_ATTRIBUTE_NORMAL|syscall.FILE_FLAG_OPEN_REPARSE_POINT)
 }
 
 func openEPGSidecarFile(path string) (*os.File, error) {
-	return openReadShareDeleteWithFlags(path, syscall.FILE_FLAG_OPEN_REPARSE_POINT)
+	return openReadShareDeleteWithFlags(path, syscall.FILE_ATTRIBUTE_NORMAL|syscall.FILE_FLAG_OPEN_REPARSE_POINT)
 }
 
 // fileIdentity eagerly captures a Windows volume serial number and file ID
@@ -185,10 +191,44 @@ func openReadShareDeleteWithFlags(path string, flags uint32) (*os.File, error) {
 	if err != nil {
 		return nil, &os.PathError{Op: "open", Path: path, Err: err}
 	}
+	if err := requireRegularDiskHandle(windows.Handle(handle)); err != nil {
+		_ = syscall.CloseHandle(handle)
+		return nil, &os.PathError{Op: "open", Path: path, Err: err}
+	}
 	file := os.NewFile(uintptr(handle), path)
 	if file == nil {
 		_ = syscall.CloseHandle(handle)
 		return nil, &os.PathError{Op: "open", Path: path, Err: syscall.EINVAL}
 	}
 	return file, nil
+}
+
+// errEPGNotRegularDisk reports a handle that is not a regular file stored on a
+// disk volume. The guide parser may only read such handles: a reparse point
+// opened with FILE_FLAG_OPEN_REPARSE_POINT is the link itself (not the target
+// whose identity was validated), and a directory, pipe, or device has no guide
+// bytes to parse.
+var errEPGNotRegularDisk = errors.New("epg: guide path is not a regular file on disk")
+
+// requireRegularDiskHandle verifies an opened handle before it can be read as a
+// cached guide. GetFileType rejects pipes, character devices, and console
+// handles; the attributes reject directories and reparse points (symlinks,
+// junction points, mount points) that the OPEN_REPARSE_POINT open returned
+// instead of following.
+func requireRegularDiskHandle(handle windows.Handle) error {
+	fileType, err := windows.GetFileType(handle)
+	if err != nil {
+		return err
+	}
+	if fileType != windows.FILE_TYPE_DISK {
+		return errEPGNotRegularDisk
+	}
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
+		return err
+	}
+	if info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY) != 0 {
+		return errEPGNotRegularDisk
+	}
+	return nil
 }

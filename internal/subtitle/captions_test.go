@@ -10,7 +10,11 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/text/encoding"
+	"golang.org/x/text/encoding/charmap"
+	"golang.org/x/text/encoding/japanese"
 	"golang.org/x/text/encoding/simplifiedchinese"
+	"golang.org/x/text/encoding/traditionalchinese"
 )
 
 // captionSRTText is ASCII so it encodes identically in every charset, which
@@ -220,6 +224,110 @@ func TestDecodeCaptionBytesLegacyChinese(t *testing.T) {
 	})
 }
 
+// TestDecodeCaptionBytesUnlabeledLegacyScripts pins the Wave-6 W6-4C fix: an
+// unlabeled non-UTF-8 caption is chosen from the whole document, so valid GBK
+// extension pairs, Big5 and Shift-JIS no longer decode as Windows-1252 mojibake
+// and Windows-1252 prose is no longer rewritten as CJK.
+func TestDecodeCaptionBytesUnlabeledLegacyScripts(t *testing.T) {
+	encode := func(t *testing.T, enc encoding.Encoding, text string) []byte {
+		t.Helper()
+		raw, err := enc.NewEncoder().Bytes([]byte(text))
+		if err != nil {
+			t.Fatalf("encode fixture: %v", err)
+		}
+		return raw
+	}
+	srt := func(text string) string {
+		return "1\r\n00:00:01,000 --> 00:00:03,000\r\n" + text + "\r\n"
+	}
+	for _, tc := range []struct {
+		name  string
+		enc   encoding.Encoding
+		text  string
+		bytes []byte // overrides enc when set
+	}{
+		{
+			name: "Windows-1252 euro",
+			enc:  charmap.Windows1252,
+			text: "Price: 5€",
+		},
+		{
+			name: "Windows-1252 inverted marks",
+			enc:  charmap.Windows1252,
+			text: "¡Ánimo!",
+		},
+		{
+			name: "Windows-1252 smart punctuation",
+			enc:  charmap.Windows1252,
+			text: "“Hello” — café €5…",
+		},
+		{
+			name: "Windows-1252 accented word start",
+			enc:  charmap.Windows1252,
+			text: "Ça va très bien",
+		},
+		{
+			// The exact bytes from the review repro: 兩個 in GBK's extension area.
+			name:  "GBK extension ideographs",
+			text:  "兩個",
+			bytes: []byte{0x83, 0xc9, 0x82, 0x80},
+		},
+		{
+			// Short GBK caption ending in 82 80 must not regress to Windows-1252 "1‚€".
+			name:  "GBK short digit plus extension ideograph",
+			text:  "1個",
+			bytes: []byte{0x31, 0x82, 0x80},
+		},
+		{
+			name:  "GBK phone with Windows-1252 lookalikes",
+			text:  "電話",
+			bytes: []byte{0xeb, 0x8a, 0xd4, 0x92},
+		},
+		{
+			name: "GB2312 Chinese",
+			enc:  simplifiedchinese.GBK,
+			text: "你好，世界",
+		},
+		{
+			name: "GB18030 four-byte extension",
+			enc:  simplifiedchinese.GB18030,
+			text: "𠀀中文",
+		},
+		{
+			name: "Big5 traditional Chinese",
+			enc:  traditionalchinese.Big5,
+			text: "你好，世界",
+		},
+		{
+			name: "Shift-JIS Japanese",
+			enc:  japanese.ShiftJIS,
+			text: "こんにちは",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := tc.bytes
+			if raw == nil {
+				raw = encode(t, tc.enc, srt(tc.text))
+			} else {
+				raw = append([]byte("1\r\n00:00:01,000 --> 00:00:03,000\r\n"), raw...)
+				raw = append(raw, []byte("\r\n")...)
+			}
+			want := []Cue{{Start: time.Second, End: 3 * time.Second, Text: tc.text}}
+			if got := DecodeCaptionBytes(raw); got != srt(tc.text) {
+				t.Fatalf("DecodeCaptionBytes = %q, want %q", got, srt(tc.text))
+			}
+			for name, cues := range map[string][]Cue{
+				"ParseAutoBytes": ParseAutoBytes(raw),
+				"ParseAuto":      ParseAuto(string(raw)),
+			} {
+				if !slices.Equal(cues, want) {
+					t.Fatalf("%s = %+v, want %+v", name, cues, want)
+				}
+			}
+		})
+	}
+}
+
 // TestDecodeCaptionBytesKeepsValidUTF8 proves the new detection never rewrites
 // text that is already correct UTF-8, BOM or no BOM.
 func TestDecodeCaptionBytesKeepsValidUTF8(t *testing.T) {
@@ -293,6 +401,29 @@ func TestParseWindows1252Captions(t *testing.T) {
 	const want = "“Un élan”"
 	if got := ParseAutoBytes([]byte(raw)); len(got) != 1 || got[0].Text != want {
 		t.Errorf("Windows-1252 cues = %+v, want %q", got, want)
+	}
+}
+
+// TestDecodeCaptionBytesKeepsWindows1252Punctuation pins Wave-6 CI #1: the euro
+// sign and the curly punctuation bytes are also valid GB18030 lead/trail bytes,
+// and treating any adjacent high bytes as GBK evidence decoded Western
+// subtitles into CJK mojibake. Every case below must stay Windows-1252.
+func TestDecodeCaptionBytesKeepsWindows1252Punctuation(t *testing.T) {
+	for _, tc := range []struct{ name, raw, want string }{
+		{"euro and apostrophe", "It costs \x8050, don\x92t miss it.", "It costs €50, don’t miss it."},
+		{"ellipsis and closing quote", "Wait\x85\x94", "Wait…”"},
+		{"opening quote and ellipsis", "\x93Wait\x85", "“Wait…"},
+		{"em dash and opening quote", "Stop\x97\x93", "Stop—“"},
+		{"accented letter and ellipsis", "caf\xe9\x85", "café…"},
+		{"inverted exclamation and closing quote", "\x93\xa1Hola!\x94", "“¡Hola!”"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte("1\r\n00:00:01,000 --> 00:00:03,000\r\n" + tc.raw + "\r\n")
+			cues := ParseAutoBytes(raw)
+			if len(cues) != 1 || cues[0].Text != tc.want {
+				t.Fatalf("ParseAutoBytes = %+v, want text %q", cues, tc.want)
+			}
+		})
 	}
 }
 

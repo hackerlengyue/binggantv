@@ -351,8 +351,11 @@ extension AudioUnitPlayer {
             defer { state.pendingClock = nil }
             return (state.pendingClock, state.outputLatency, state.source)
         }
-        if let (frame, offset) = clock, let position = frame.timestamp(afterReading: offset), position > 0 {
+        if let (frame, offset) = clock, let position = frame.timestamp(afterReading: offset) {
             var time = frame.presentationTime(for: position)
+            // Negative and zero PTS values are valid stream starts; only an
+            // invalid/indefinite conversion means there is no clock yet.
+            guard time.isNumeric else { return }
             if latency != 0 {
                 time = time - CMTime(seconds: latency, preferredTimescale: time.timescale)
             }

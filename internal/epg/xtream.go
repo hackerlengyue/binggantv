@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -22,13 +23,32 @@ func ParseXtreamEPG(body []byte) ([]Programme, error) {
 	return parseXtreamEPG(body, time.Local)
 }
 
+// xtreamRow is one listing held until every row has been read. sortStart and
+// sortStop order the row against its channel-mates without applying a previous
+// stop, so that ordering never depends on the panel's row order.
+type xtreamRow struct {
+	channelKey               string
+	startUnix, stopUnix      string
+	startRaw, stopRaw        string
+	channelName, title, desc string
+	sortStart, sortStop      time.Time
+	startClockKnown          bool
+	authoritativeStart       bool
+	authoritativeStop        bool
+}
+
 func parseXtreamEPG(body []byte, zone *time.Location) ([]Programme, error) {
+	if zone == nil {
+		zone = time.Local
+	}
 	_, items, err := programmeJSON(body, "Xtream", "epg_listings")
 	if err != nil {
 		return nil, err
 	}
-	var programs []Programme
-	var capErr error
+	var (
+		rows   []xtreamRow
+		capErr error
+	)
 	items.ForEach(func(index, row ojson.Result) bool {
 		if index.Int() >= maxParsedProgrammes {
 			capErr = errTooManyProgrammes
@@ -41,9 +61,12 @@ func parseXtreamEPG(body []byte, zone *time.Location) ([]Programme, error) {
 		stopRaw := jsonProgrammeTime(row.Get("end"))
 		startUnix := jsonProgrammeTime(row.Get("start_timestamp"))
 		stopUnix := jsonProgrammeTime(row.Get("stop_timestamp"))
-		start, hasXtreamClock := xtreamTimeInLocation(startUnix, startRaw, zone, time.Time{})
-		stop, _ := xtreamTimeInLocation(stopUnix, stopRaw, start.Location(), start)
-		if start.IsZero() || stop.IsZero() || stop.Before(start) {
+		// Provisional resolution applies no preceding boundary: it only gives
+		// the row a key that sorts chronologically within its channel. The
+		// repeated-hour disambiguation runs later on the sorted rows.
+		start, startClockKnown, authoritativeStart := xtreamTimeInLocation(startUnix, startRaw, zone, time.Time{}, false)
+		stop, _, authoritativeStop := xtreamTimeInLocation(stopUnix, stopRaw, xtreamStopZone(start, zone), time.Time{}, true)
+		if start.IsZero() || stop.IsZero() {
 			return true
 		}
 		if startRaw == "" {
@@ -56,21 +79,115 @@ func parseXtreamEPG(body []byte, zone *time.Location) ([]Programme, error) {
 		if id == "" {
 			id = strings.TrimSpace(jsonString(row.Get("stream_id")))
 		}
-		programs = append(programs, Programme{
-			HasXtreamClock: hasXtreamClock,
-			StartRaw:       strings.Clone(startRaw), StopRaw: strings.Clone(stopRaw), Start: start, Stop: stop,
-			ChannelID:   cloneProgrammeText(id, maxXMLTVChannelIDBytes),
-			ChannelName: cloneProgrammeText(jsonString(row.Get("channel_name")), maxXMLTVChannelIDBytes),
-			Title:       decodeXtreamText(jsonString(row.Get("title")), maxProgrammeTitleBytes),
-			Desc:        decodeXtreamText(jsonString(row.Get("description")), maxJSONProgrammeDescBytes),
+		rows = append(rows, xtreamRow{
+			channelKey: cloneProgrammeText(id, maxXMLTVChannelIDBytes),
+			startUnix:  startUnix, stopUnix: stopUnix,
+			startRaw: strings.Clone(startRaw), stopRaw: strings.Clone(stopRaw),
+			channelName: jsonString(row.Get("channel_name")),
+			title:       jsonString(row.Get("title")),
+			desc:        jsonString(row.Get("description")),
+			sortStart:   start, sortStop: stop,
+			startClockKnown: startClockKnown, authoritativeStart: authoritativeStart, authoritativeStop: authoritativeStop,
 		})
 		return true
 	})
 	if capErr != nil {
 		return nil, capErr
 	}
+	// Resolve each channel in provisional start order. When a wall clock
+	// repeats, an authoritative endpoint anchors the first occurrence before
+	// a fully naive row uses that boundary to resolve the second occurrence.
+	slices.SortStableFunc(rows, func(a, b xtreamRow) int {
+		if c := strings.Compare(a.channelKey, b.channelKey); c != 0 {
+			return c
+		}
+		if c := a.sortStart.Compare(b.sortStart); c != 0 {
+			return c
+		}
+		aAnchored := a.authoritativeStart || a.authoritativeStop
+		bAnchored := b.authoritativeStart || b.authoritativeStop
+		if aAnchored != bAnchored {
+			if aAnchored {
+				return -1
+			}
+			return 1
+		}
+		return a.sortStop.Compare(b.sortStop)
+	})
+	programs := make([]Programme, 0, len(rows))
+	previousStop := make(map[string]time.Time)
+	for i, row := range rows {
+		start, hasXtreamClock, _ := xtreamTimeInLocation(row.startUnix, row.startRaw, zone, previousStop[row.channelKey], false)
+		stopZone := xtreamStopZone(start, zone)
+		stop, _, authoritativeStop := xtreamTimeInLocation(row.stopUnix, row.stopRaw, stopZone, start, true)
+		if !authoritativeStop && hasXtreamClock && stopZone == zone && i+1 < len(rows) {
+			next := rows[i+1]
+			if next.channelKey == row.channelKey {
+				stop = xtreamStopWithNextStart(row.stopRaw, start, stop, next, zone)
+			}
+		}
+		if start.IsZero() || stop.IsZero() || stop.Before(start) {
+			continue
+		}
+		programs = append(programs, Programme{
+			HasXtreamClock: hasXtreamClock,
+			StartRaw:       row.startRaw, StopRaw: row.stopRaw, Start: start, Stop: stop,
+			ChannelID:   row.channelKey,
+			ChannelName: cloneProgrammeText(row.channelName, maxXMLTVChannelIDBytes),
+			Title:       decodeXtreamText(row.title, maxProgrammeTitleBytes),
+			Desc:        decodeXtreamText(row.desc, maxJSONProgrammeDescBytes),
+		})
+		previousStop[row.channelKey] = stop
+	}
 	sortProgrammes(programs)
 	return programs, nil
+}
+
+// xtreamStopZone picks the location a naive stop is resolved in. A start with
+// an explicit offset, or a panel offset inferred from start_timestamp and the
+// wall clock, carries the panel's fixed offset; when the viewer's zone does not
+// share that offset at the start instant, resolving the naive stop in the
+// viewer's zone can land before the start and drop a valid row. Such a start
+// keeps its own offset instead. When both offsets agree, the DST-aware zone
+// resolves the stop so a programme crossing a transition keeps its real length.
+func xtreamStopZone(start time.Time, zone *time.Location) *time.Location {
+	if zone == nil {
+		zone = time.Local
+	}
+	if start.IsZero() {
+		return zone
+	}
+	_, startOff := start.Zone()
+	_, zoneOff := start.In(zone).Zone()
+	if zoneOff != startOff {
+		return start.Location()
+	}
+	return zone
+}
+
+// An authoritative start after the viewer's transition can show that the
+// panel retained its offset. The next start can anchor the stop directly or
+// carry its own wall clock and establish that the panel offset stayed fixed.
+func xtreamStopWithNextStart(clock string, start, stop time.Time, next xtreamRow, zone *time.Location) time.Time {
+	if !next.authoritativeStart || !next.sortStart.After(start) {
+		return stop
+	}
+	_, transition := start.In(zone).ZoneBounds()
+	if transition.IsZero() || next.sortStart.Before(transition) {
+		return stop
+	}
+	_, offset := start.Zone()
+	fixedStop, _, _ := xtreamTimeInLocation("", clock, xmltvFixedZone(offset), start, true)
+	if stop.Before(transition) && fixedStop.Before(transition) {
+		return stop
+	}
+	_, nextOffset := next.sortStart.Zone()
+	_, viewerOffset := next.sortStart.In(zone).Zone()
+	if fixedStop.Equal(next.sortStart) ||
+		(next.startClockKnown && nextOffset == offset && nextOffset != viewerOffset && !fixedStop.After(next.sortStart)) {
+		return fixedStop
+	}
+	return stop
 }
 
 var (
@@ -112,7 +229,16 @@ func decodeXtreamText(text string, limit int) string {
 	return cloneProgrammeText(value, limit)
 }
 
-func xtreamTimeInLocation(timestamp, clock string, fallback *time.Location, earliest time.Time) (time.Time, bool) {
+// xtreamTimeInLocation resolves an Xtream start/stop pair. When the clock is a
+// naive wall clock it is resolved in fallback; earliest is the preceding
+// boundary on the same stream, and preferAfter selects the stop rule (first
+// occurrence strictly after the start) instead of the start rule (first
+// occurrence at or after the previous stop). The booleans report whether a
+// panel wall clock is known and whether the instant is authoritative.
+func xtreamTimeInLocation(timestamp, clock string, fallback *time.Location, earliest time.Time, preferAfter bool) (t time.Time, hasPanelClock, authoritative bool) {
+	if fallback == nil {
+		fallback = time.Local
+	}
 	// Accept both string and number JSON representations, including fractional seconds.
 	var stamp time.Time
 	ts := strings.TrimSpace(timestamp)
@@ -124,7 +250,7 @@ func xtreamTimeInLocation(timestamp, clock string, fallback *time.Location, earl
 	}
 	clock = strings.TrimSpace(clock)
 	if clock == "" {
-		return stamp, false
+		return stamp, false, !stamp.IsZero()
 	}
 	for _, layout := range []string{
 		time.RFC3339Nano, "2006-01-02 15:04:05Z07:00", "2006-01-02 15:04:05 -07:00",
@@ -133,20 +259,28 @@ func xtreamTimeInLocation(timestamp, clock string, fallback *time.Location, earl
 		if t, err := time.Parse(layout, clock); err == nil {
 			if !stamp.IsZero() {
 				_, offset := t.Zone()
-				return stamp.In(xmltvFixedZone(offset)), true
+				return stamp.In(xmltvFixedZone(offset)), true, true
 			}
-			return t, true
+			return t, true, true
 		}
 	}
 	for _, layout := range []string{time.DateTime, "2006-01-02 15:04"} {
 		if wall, err := time.Parse(layout, clock); err == nil {
 			if stamp.IsZero() {
 				// A naive clock can occur twice on a fall-back day. The
-				// programme start disambiguates its end in the repeated hour.
+				// preceding boundary disambiguates the occurrence: a start
+				// prefers the first occurrence at or after the previous stop,
+				// while a stop prefers the first occurrence strictly after its
+				// start, so a 01:30-01:30 programme spans the repeated hour
+				// instead of collapsing to zero length.
 				date := civilDate{year: wall.Year(), month: wall.Month(), day: wall.Day()}
 				seconds := wall.Hour()*3600 + wall.Minute()*60 + wall.Second()
 				fraction := time.Duration(wall.Nanosecond())
-				return atClock(date, seconds, fallback, earliest.Add(-fraction)).Add(fraction), false
+				threshold := earliest
+				if !threshold.IsZero() {
+					threshold = threshold.Add(-fraction)
+				}
+				return resolveClock(date, seconds, fallback, []time.Time{threshold}, preferAfter).Add(fraction), false, false
 			}
 			// The epoch is authoritative for the instant. Interpret the naive
 			// clock as UTC temporarily to recover the panel's wall offset.
@@ -156,17 +290,17 @@ func xtreamTimeInLocation(timestamp, clock string, fallback *time.Location, earl
 			}
 			offset := wall.Unix() - reference.Unix()
 			if offset > -24*3600 && offset < 24*3600 {
-				return stamp.In(xmltvFixedZone(int(offset))), true
+				return stamp.In(xmltvFixedZone(int(offset))), true, true
 			}
-			return stamp, false
+			return stamp, false, !stamp.IsZero()
 		}
 	}
 	if !stamp.IsZero() {
-		return stamp, false
+		return stamp, false, !stamp.IsZero()
 	}
 	t, ok := parseXMLTVTime(clock)
 	// The compact XMLTV form defaults to UTC when the clock has no zone.
-	return t, ok && strings.TrimLeft(clock, "0123456789.") != ""
+	return t, ok && strings.TrimLeft(clock, "0123456789.") != "", ok
 }
 
 // wrapBareIPv6Endpoint brackets a bare IPv6 host that carries no scheme, and truncates a

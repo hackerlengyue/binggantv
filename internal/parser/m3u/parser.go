@@ -741,7 +741,7 @@ func buildM3UChannelMeta(
 	if attrs[model.KeyHTTPHeader] == "" && pendingHeaders != "" {
 		hint++
 	}
-	if attrs[model.KeySOCKS5Proxy] == "" && globalSOCKS5 != "" {
+	if attrs[model.KeySOCKS5Proxy] == "" && (pending.socks5Proxy != "" || globalSOCKS5 != "") {
 		hint++
 	}
 	ch := make(model.Channel, min(hint, maxChannelMapHint))
@@ -802,8 +802,12 @@ func buildM3UChannelMeta(
 	if pendingHeaders != "" {
 		ch[model.KeyHTTPHeader] = joinPlaylistHeaders(pendingHeaders, ch[model.KeyHTTPHeader])
 	}
-	if ch[model.KeySOCKS5Proxy] == "" && globalSOCKS5 != "" {
-		ch[model.KeySOCKS5Proxy] = globalSOCKS5
+	if ch[model.KeySOCKS5Proxy] == "" {
+		if pending.socks5Proxy != "" {
+			ch[model.KeySOCKS5Proxy] = pending.socks5Proxy
+		} else if globalSOCKS5 != "" {
+			ch[model.KeySOCKS5Proxy] = globalSOCKS5
+		}
 	}
 
 	return ch
@@ -826,7 +830,8 @@ func parseTXT(firstLine string, lr *playlistLineReader, base *url.URL) (*model.P
 
 	processLine := func(line string) error {
 		trimmed := playlistLine(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") || (base == nil && strings.HasPrefix(trimmed, "//")) {
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") ||
+			(strings.HasPrefix(trimmed, "//") && (base == nil || !playlistProtocolRelativeStream(trimmed))) {
 			return nil
 		}
 		addChannel := func(name string, routes []streamRoute) error {
@@ -1122,6 +1127,117 @@ func looksLikeRelativeStreamPath(path string) bool {
 		case ".m3u8", ".m3u", ".ts", ".mpd", ".mp4", ".aac", ".mp3":
 			return true
 		}
+	}
+	return false
+}
+
+// playlistProtocolRelativeStream reports whether a "//"-prefixed TXT line is a
+// protocol-relative stream reference rather than a spaceless comment banner.
+// A network-path reference needs an authority followed by a path, query, or
+// fragment; banners such as "//------央视频道------" or "//=====" have no
+// such separator and would otherwise be resolved into a bogus host and
+// imported as an untitled channel. An authority that is unmistakably a host —
+// a dotted hostname, an IP literal, or an explicit host:port — is also a stream
+// even without a trailing path, so "//root.example.test:8080" is not dropped.
+func playlistProtocolRelativeStream(line string) bool {
+	line, _, _ = strings.Cut(line, "|")
+	if !strings.HasPrefix(line, "//") {
+		return false
+	}
+	rest := line[2:]
+	// The separator must follow a non-empty authority; "///path" and "//?x"
+	// carry no host and stay banners.
+	if strings.IndexAny(rest, "/?#") > 0 {
+		return true
+	}
+	return playlistProtocolRelativeAuthority(rest)
+}
+
+// playlistProtocolRelativeAuthority reports whether an authority alone names a
+// real host: a bracketed IPv6 literal, an IPv4 literal, a dotted hostname with
+// valid domain labels, or another hostname carrying an explicit port. Plain
+// spaceless words such as "CCTV" or "---" are comment banners, not hosts.
+func playlistProtocolRelativeAuthority(authority string) bool {
+	if authority == "" || strings.ContainsAny(authority, " \t\r\n") {
+		return false
+	}
+	host, port := authority, ""
+	if strings.HasPrefix(host, "[") {
+		end := strings.IndexByte(host, ']')
+		if end < 0 {
+			return false
+		}
+		if _, err := netip.ParseAddr(host[1:end]); err != nil {
+			return false
+		}
+		rest := host[end+1:]
+		if rest != "" {
+			if rest[0] != ':' {
+				return false
+			}
+			port = rest[1:]
+		}
+		if port != "" {
+			return validPlaylistAuthorityPort(port)
+		}
+		return true
+	}
+	if i := strings.LastIndexByte(host, ':'); i >= 0 {
+		// More than one colon outside brackets is an unbracketed IPv6 address,
+		// which is not a valid authority in a URL.
+		if strings.IndexByte(host, ':') != i {
+			return false
+		}
+		host, port = host[:i], host[i+1:]
+	}
+	if port != "" && !validPlaylistAuthorityPort(port) {
+		return false
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		return ip.Is4() || port != ""
+	}
+	if !validPlaylistAuthorityHostname(host) {
+		return false
+	}
+	return port != "" || strings.ContainsRune(host, '.')
+}
+
+func validPlaylistAuthorityPort(port string) bool {
+	if port == "" {
+		return false
+	}
+	value, err := strconv.Atoi(port)
+	return err == nil && value >= 1 && value <= 65535 && !strings.HasPrefix(port, "+")
+}
+
+// validPlaylistAuthorityHostname accepts ASCII domain labels only: letters,
+// digits and interior hyphens. The final label must look like a TLD (at least
+// two characters and not all digits) for a bare dotted host to count.
+func validPlaylistAuthorityHostname(host string) bool {
+	if host == "" || len(host) > 253 || strings.HasPrefix(host, ".") || strings.HasSuffix(host, ".") {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-') {
+				return false
+			}
+		}
+	}
+	tld := host[strings.LastIndexByte(host, '.')+1:]
+	if len(tld) < 2 {
+		return false
+	}
+	for i := 0; i < len(tld); i++ {
+		c := tld[i]
+		if c >= '0' && c <= '9' {
+			continue
+		}
+		return true
 	}
 	return false
 }
@@ -2751,10 +2867,11 @@ func sanitizePlaylistLogo(logo string, base *url.URL) string {
 }
 
 type playlistRequestOptions struct {
-	userAgent string
-	referrer  string
-	proxy     string
-	headers   string
+	userAgent   string
+	referrer    string
+	proxy       string
+	socks5Proxy string
+	headers     string
 }
 
 func (o *playlistRequestOptions) setOption(key, value string) {
@@ -2772,6 +2889,8 @@ func (o *playlistRequestOptions) setOption(key, value string) {
 		o.referrer = value
 	case "http-proxy":
 		o.proxy = value
+	case "socks5-proxy":
+		o.socks5Proxy = value
 	}
 }
 
@@ -2784,6 +2903,9 @@ func (o playlistRequestOptions) merge(dst *playlistRequestOptions) {
 	}
 	if o.proxy != "" {
 		dst.proxy = o.proxy
+	}
+	if o.socks5Proxy != "" {
+		dst.socks5Proxy = o.socks5Proxy
 	}
 }
 
@@ -3025,7 +3147,9 @@ func parsePlaylistHeaderOptions(raw string) (playlistRequestOptions, bool) {
 		case "referer", "referrer", "http-referer", "http-referrer":
 			options.referrer = value
 		case "http-proxy":
-			options.proxy = value
+			options.proxy = playlistProxyOptionValue(rawValue)
+		case "socks5-proxy":
+			options.socks5Proxy = playlistProxyOptionValue(rawValue)
 		default:
 			if headers.Len() > 0 {
 				headers.WriteByte('\n')
@@ -3037,6 +3161,20 @@ func parsePlaylistHeaderOptions(raw string) (playlistRequestOptions, bool) {
 	}
 	options.headers = headers.String()
 	return options, found
+}
+
+// playlistProxyOptionValue decodes a player-option proxy value. A value that is
+// already a URI keeps its percent escapes: decoding them would turn an escaped
+// '/' inside userinfo into a path separator, so the export scanner would stop
+// before the '@' and write credentials to a plain-text playlist, and the proxy
+// URL would no longer name the same host. A fully percent-encoded proxy value
+// still decodes once. A scheme-less address with literal '@' also already
+// has a userinfo delimiter and must keep the escapes inside its credentials.
+func playlistProxyOptionValue(raw string) string {
+	if strings.Contains(raw, "://") || strings.HasPrefix(raw, "//") || strings.Contains(raw, "@") {
+		return raw
+	}
+	return unescapePlaylistHeaderOption(raw)
 }
 
 func unescapePlaylistHeaderOption(raw string) string {
@@ -3082,6 +3220,9 @@ func (r streamRoute) materializedBytes() int {
 	if r.options.proxy != "" {
 		size += len(model.KeyHTTPProxy) + len(r.options.proxy)
 	}
+	if r.options.socks5Proxy != "" {
+		size += len(model.KeySOCKS5Proxy) + len(r.options.socks5Proxy)
+	}
 	if r.options.headers != "" {
 		size += len(model.KeyHTTPHeader) + len(r.options.headers) + 1
 	}
@@ -3098,6 +3239,9 @@ func (r streamRoute) apply(ch model.Channel) {
 	}
 	if r.options.proxy != "" {
 		ch[model.KeyHTTPProxy] = r.options.proxy
+	}
+	if r.options.socks5Proxy != "" {
+		ch[model.KeySOCKS5Proxy] = r.options.socks5Proxy
 	}
 	if r.options.headers != "" {
 		ch[model.KeyHTTPHeader] = joinPlaylistHeaders(ch[model.KeyHTTPHeader], r.options.headers)
@@ -3252,7 +3396,7 @@ func ExportM3UWithStats(res *model.PlaylistResult) (content string, exported int
 		b.WriteString(escapeAttr(res.Catchup))
 		b.WriteByte('"')
 	}
-	if res.CatchupSource != "" {
+	if res.CatchupSource != "" && !exportAttributeEmbedsCredentials(model.KeyCatchupSource, res.CatchupSource) {
 		b.WriteString(` catchup-source="`)
 		b.WriteString(escapeAttr(res.CatchupSource))
 		b.WriteByte('"')
@@ -3277,7 +3421,7 @@ func ExportM3UWithStats(res *model.PlaylistResult) (content string, exported int
 			b.WriteString("-1")
 		}
 		for _, k := range exportAttrOrder {
-			if val := ch[k]; val != "" {
+			if val := ch[k]; val != "" && !exportAttributeEmbedsCredentials(k, val) {
 				b.WriteByte(' ')
 				b.WriteString(k)
 				b.WriteString(`="`)
@@ -3321,6 +3465,136 @@ func ExportM3UWithStats(res *model.PlaylistResult) (content string, exported int
 		}
 	}
 	return b.String(), exported, skipped
+}
+
+// exportSensitiveCredentialKeys are query parameters that identify or
+// authenticate an account or proxy. A plain-text playlist must not carry them,
+// matching the url-tvg secret-stripping policy the application applies before
+// calling the exporter.
+var exportSensitiveCredentialKeys = map[string]struct{}{
+	"password": {}, "pass": {}, "passwd": {}, "pwd": {},
+	"username": {}, "user": {},
+	"token": {}, "apikey": {}, "api_key": {}, "key": {},
+	"auth": {}, "sig": {}, "signature": {}, "secret": {},
+	"access_token": {}, "refresh_token": {}, "session": {},
+}
+
+// exportAttributeEmbedsCredentials reports whether a playlist attribute value
+// carries credentials that must not be written into a plain-text M3U export.
+// Proxy URLs are dropped only when they embed userinfo, so unauthenticated
+// proxies still round-trip; catch-up templates are dropped when they embed
+// userinfo or an account-identifying query parameter (for example an Xtream
+// timeshift.php URL with username/password).
+func exportAttributeEmbedsCredentials(key, value string) bool {
+	switch key {
+	case model.KeyHTTPProxy, model.KeySOCKS5Proxy:
+		return exportValueHasUserinfo(value)
+	case model.KeyCatchupSource:
+		return exportCatchupSourceEmbedsCredentials(value)
+	default:
+		return false
+	}
+}
+
+// exportValueHasUserinfo reports whether a URL or bare host:port value embeds
+// credentials in its authority. The check fails closed: an '@' anywhere in the
+// value is treated as userinfo, and a value that claims a URL scheme but does
+// not parse is dropped too, because its opaque authority may still hide a
+// username and password (for example "socks5://user/child:pw@host" after an
+// over-eager pipe-option decode).
+func exportValueHasUserinfo(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	if strings.Contains(s, "@") {
+		return true
+	}
+	if i := strings.Index(s, "://"); i >= 0 {
+		if _, err := url.Parse(s); err != nil {
+			return true
+		}
+	} else if strings.HasPrefix(s, "//") {
+		if _, err := url.Parse(s); err != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// exportCatchupSourceEmbedsCredentials reports whether a catch-up template
+// carries credentials that must not be written into a plain-text M3U export.
+// It covers userinfo, Xtream-style /timeshift|live|movie|series/user/pass/
+// path credentials, and credential-named query fields in both the "?first"
+// and the append-form "&later" spellings. Query parameter names are
+// percent-decoded before comparison, so "?%74oken=..." is still a token.
+func exportCatchupSourceEmbedsCredentials(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return false
+	}
+	// Format strings can contain percent directives that are only valid after
+	// expansion. Mask the recognized placeholders for the URL syntax check.
+	if strings.Contains(s, "@") || exportValueHasUserinfo(reCatchupAnyPlaceholder.ReplaceAllString(s, "0")) {
+		return true
+	}
+	if i := strings.IndexByte(s, '#'); i >= 0 {
+		s = s[:i]
+	}
+	if exportPathEmbedsProviderCredentials(s) {
+		return true
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] != '?' && s[i] != '&' {
+			continue
+		}
+		field := s[i+1:]
+		if j := strings.IndexAny(field, "?&#"); j >= 0 {
+			field = field[:j]
+		}
+		name, _, _ := strings.Cut(field, "=")
+		name = strings.TrimSpace(name)
+		if decoded, err := url.QueryUnescape(name); err == nil {
+			name = strings.TrimSpace(decoded)
+		}
+		if _, sensitive := exportSensitiveCredentialKeys[strings.ToLower(name)]; sensitive {
+			return true
+		}
+	}
+	return false
+}
+
+// exportPathEmbedsProviderCredentials reports whether the URL path places an
+// account username and password directly after an Xtream stream-kind segment
+// (/timeshift/user/pass/..., /live/user/pass/..., /movie/..., /series/...).
+func exportPathEmbedsProviderCredentials(raw string) bool {
+	pathPart := raw
+	if i := strings.Index(pathPart, "://"); i >= 0 {
+		rest := pathPart[i+3:]
+		if j := strings.IndexByte(rest, '/'); j < 0 {
+			return false
+		} else {
+			pathPart = rest[j:]
+		}
+	} else if strings.HasPrefix(pathPart, "//") {
+		rest := pathPart[2:]
+		if j := strings.IndexByte(rest, '/'); j < 0 {
+			return false
+		} else {
+			pathPart = rest[j:]
+		}
+	} else if i := strings.IndexAny(pathPart, "?#"); i >= 0 {
+		pathPart = pathPart[:i]
+	}
+	segments := strings.Split(pathPart, "/")
+	for i := 0; i+2 < len(segments); i++ {
+		segment, _ := url.PathUnescape(segments[i])
+		switch strings.ToLower(segment) {
+		case "live", "timeshift", "movie", "series":
+			return true
+		}
+	}
+	return false
 }
 
 // A split Fusion entry uses its video as the standard M3U URL. The marker lets

@@ -105,11 +105,19 @@ func nativeProxyInputLabel(raw string) string {
 // NeedsNativeProxyRelay reports whether a native player must load rawURL
 // through RelayServer.StartNativeProxySession instead of opening it directly.
 //
-// Windows uses the Go HTTP client for OS trust and system proxy resolution.
-// On other platforms direct native playback is preferred: the backend opens the upstream itself
-// with the configured User-Agent/Referer/Headers and no local hop. The proxy is
-// required only when rawURL is HTTP(S) and at least one of the following holds:
+// Windows and Linux native backends do not apply this app's proxy policy
+// themselves: Windows libmpv resolves the OS proxy separately from Go's
+// transport, and Linux libmpv only honors the legacy environment variables, so
+// a per-URL bypass list, PAC result, or credential-scoped proxy never reaches
+// it. Any HTTP(S) input that is not already an active relay endpoint therefore
+// goes through the loopback relay, where the user's system-proxy setting and
+// proxy policy are applied consistently. macOS native playback is preferred
+// directly unless one of the credential conditions below applies.
 //
+// The proxy is required when rawURL is HTTP(S) and at least one of the
+// following holds:
+//
+//   - the host is Windows or Linux and rawURL is not an app-owned relay URL,
 //   - a custom SOCKS5/HTTP proxy is configured (proxyURL),
 //   - the system proxy must be bypassed (disableSystemProxy),
 //   - the stream URL includes userinfo,
@@ -126,7 +134,14 @@ func nativeProxyInputLabel(raw string) string {
 // return false because the HTTP proxy cannot carry them; those callers keep the
 // FFmpeg path.
 func NeedsNativeProxyRelay(rawURL, proxyURL string, disableSystemProxy bool, headers map[string]string) bool {
-	return needsNativeProxyRelayForOS(runtime.GOOS, rawURL, proxyURL, disableSystemProxy, headers)
+	return NeedsNativeProxyRelayForOS(runtime.GOOS, rawURL, proxyURL, disableSystemProxy, headers)
+}
+
+// NeedsNativeProxyRelayForOS is NeedsNativeProxyRelay with an explicit GOOS,
+// so platform policy can be exercised in table tests and shared by callers
+// that already evaluated the target OS. It never mutates its inputs.
+func NeedsNativeProxyRelayForOS(goos, rawURL, proxyURL string, disableSystemProxy bool, headers map[string]string) bool {
+	return needsNativeProxyRelayForOS(goos, rawURL, proxyURL, disableSystemProxy, headers)
 }
 
 // IsLoopbackHTTPURL recognizes literal loopback addresses and localhost without DNS.
@@ -164,14 +179,19 @@ func needsNativeProxyRelayForOS(goos, rawURL, proxyURL string, disableSystemProx
 		// instead of a native player receiving it raw.
 		return true
 	}
-	if goos == "windows" {
+	switch goos {
+	case "windows", "linux":
+		// Windows and Linux native engines do not share Go's proxy policy.
+		// Every non-owned HTTP(S) target takes the loopback hop; a relay-shaped
+		// loopback URL is already local and falls through to the credential
+		// checks below.
 		if !isLoopbackRelayOutput(u) {
 			return true
 		}
-		// The local hop already applied proxy policy. Still scope credentials
-		// for a local provider using a relay-shaped path.
-	} else if strings.TrimSpace(proxyURL) != "" || disableSystemProxy {
-		return true
+	default:
+		if strings.TrimSpace(proxyURL) != "" || disableSystemProxy {
+			return true
+		}
 	}
 	if u.User != nil {
 		return true

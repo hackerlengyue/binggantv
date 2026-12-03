@@ -2,6 +2,7 @@ package store
 
 import (
 	"slices"
+	"strings"
 	"testing"
 
 	"binggantv/internal/model"
@@ -107,4 +108,100 @@ func TestConfigSelectionOnlyWritesAffectedRows(t *testing.T) {
 		t.Fatal(err)
 	}
 	assertWrites()
+}
+
+// TestConfigSelectionPartialIndexAndReorderWrites verifies the selection index
+// shape and that a reorder only rewrites rows whose seq actually changes.
+func TestConfigSelectionPartialIndexAndReorderWrites(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	rows, err := st.db.Query(`EXPLAIN QUERY PLAN
+		SELECT id FROM configs WHERE archive = 0 AND selected != 0
+		ORDER BY seq ASC, created_at ASC LIMIT 1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plan strings.Builder
+	for rows.Next() {
+		var id, parent, notUsed int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notUsed, &detail); err != nil {
+			_ = rows.Close()
+			t.Fatal(err)
+		}
+		plan.WriteString(detail)
+		plan.WriteByte('\n')
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plan.String(), "idx_configs_selected_order") {
+		t.Fatalf("selection query does not use idx_configs_selected_order:\n%s", plan.String())
+	}
+
+	for i, id := range []string{"cfg-a", "cfg-b", "cfg-c"} {
+		cfg := &model.Config{ID: id, Title: id, Type: model.ConfigTypeLocal, Seq: i}
+		if err := st.SaveConfig(cfg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec := func(query string) {
+		t.Helper()
+		if _, err := st.db.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`CREATE TABLE seq_writes (id TEXT)`)
+	exec(`CREATE TRIGGER record_seq_writes AFTER UPDATE OF seq ON configs
+		BEGIN INSERT INTO seq_writes VALUES (NEW.id); END`)
+	written := func() []string {
+		t.Helper()
+		rows, err := st.db.Query(`SELECT id FROM seq_writes ORDER BY rowid`)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rows.Close()
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				t.Fatal(err)
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			t.Fatal(err)
+		}
+		exec(`DELETE FROM seq_writes`)
+		return ids
+	}
+
+	// An unchanged order must not rewrite any row.
+	if err := st.ReorderConfigs([]string{"cfg-a", "cfg-b", "cfg-c"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := written(); len(got) != 0 {
+		t.Fatalf("unchanged reorder rewrote rows: %v", got)
+	}
+
+	// Swapping two rows rewrites exactly those two.
+	if err := st.ReorderConfigs([]string{"cfg-b", "cfg-a", "cfg-c"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := written(); !slices.Equal(got, []string{"cfg-b", "cfg-a"}) {
+		t.Fatalf("moved rows = %v, want [cfg-b cfg-a]", got)
+	}
+	if err := st.ReorderConfigs([]string{"cfg-b", "cfg-a", "cfg-c"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := written(); len(got) != 0 {
+		t.Fatalf("repeated reorder rewrote rows: %v", got)
+	}
 }

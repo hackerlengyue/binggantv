@@ -285,6 +285,22 @@ func formatMergeHeaders(headers map[string]string) string {
 	return strings.Join(lines, "\n")
 }
 
+// stripMaterializedPortalCredentials removes origin-scoped headers from a
+// materialized Xtream route whose stream URL left the portal origin. The
+// dedicated Referer is cleared with the header block because it is just as
+// origin-bound; cross-origin-safe fields (User-Agent, Accept, Range, ...) stay.
+func stripMaterializedPortalCredentials(cp model.Channel) {
+	if raw := cp[model.KeyHTTPHeader]; raw != "" {
+		headers := StripCredentialHeaders(ParseCustomHeaders(raw))
+		if len(headers) == 0 {
+			delete(cp, model.KeyHTTPHeader)
+		} else {
+			cp[model.KeyHTTPHeader] = formatMergeHeaders(headers)
+		}
+	}
+	delete(cp, model.KeyHTTPReferrer)
+}
+
 // materializeSourceContextWithHeaders mutates a route owned by its caller.
 func materializeSourceContextWithHeaders(cp model.Channel, src *model.Config, prep *mergeSourceHeaders) model.Channel {
 	if cp == nil {
@@ -296,6 +312,20 @@ func materializeSourceContextWithHeaders(cp model.Channel, src *model.Config, pr
 	materializeCatchupDefaults(cp, src)
 	if prep != nil {
 		applyMergeSourceHeaders(cp, prep)
+	}
+	// An Xtream portal's credential headers and Referer are scoped to the
+	// portal origin. A materialized route pointing anywhere else (including a
+	// non-HTTP scheme, whose CanonicalOrigin is empty) must not carry them:
+	// playback would replay the portal's Authorization/Cookie/token fields or
+	// Referer to a third-party direct source. A match requires both origins to
+	// be known: two empty origins say nothing, so an empty or malformed
+	// RemoteURL must fail safe and strip.
+	if src.Type == model.ConfigTypeXtream {
+		portalOrigin := CanonicalOrigin(src.RemoteURL)
+		routeOrigin := CanonicalOrigin(cp.URL())
+		if portalOrigin == "" || routeOrigin == "" || routeOrigin != portalOrigin {
+			stripMaterializedPortalCredentials(cp)
+		}
 	}
 	if strings.TrimSpace(cp[model.KeyHTTPProxy]) == "" &&
 		strings.TrimSpace(cp[model.KeySOCKS5Proxy]) == "" &&

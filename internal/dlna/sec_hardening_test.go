@@ -2,12 +2,14 @@ package dlna
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -851,5 +853,125 @@ func TestSecHardeningMetadataTitleStripsControlRunes(t *testing.T) {
 	// Ordinary text, including legitimate non-ASCII, survives untouched.
 	if got := metadataTitle(`<DIDL-Lite><item><title>看 &amp; listen</title></item></DIDL-Lite>`); got != "看 & listen" {
 		t.Fatalf("plain title = %q", got)
+	}
+}
+
+func TestEnforcePeerPinnedClientPreservesCustomizedDefaultTransportTLS(t *testing.T) {
+	original := http.DefaultTransport
+	http.DefaultTransport = &http.Transport{
+		TLSClientConfig:   &tls.Config{ServerName: "peer.example.test", MinVersion: tls.VersionTLS12},
+		ForceAttemptHTTP2: true,
+	}
+	t.Cleanup(func() { http.DefaultTransport = original })
+
+	link := PeerLink{Addr: netip.MustParseAddr("192.0.2.44")}
+	client := enforcePeerPinnedClient(withPeerLink(t.Context(), link), &http.Client{})
+	exchange, ok := client.Transport.(*exchangePinnedTransport)
+	if !ok {
+		t.Fatalf("transport = %T, want *exchangePinnedTransport", client.Transport)
+	}
+	single, ok := exchange.inner.(*singleUsePinnedTransport)
+	if !ok {
+		t.Fatalf("inner transport = %T, want *singleUsePinnedTransport preserving TLS settings", exchange.inner)
+	}
+	if got := single.transport.TLSClientConfig; got == nil || got.ServerName != "peer.example.test" || got.MinVersion != tls.VersionTLS12 {
+		t.Fatalf("pinned transport TLS config = %#v, want the caller's TLS settings", got)
+	}
+	if !single.transport.ForceAttemptHTTP2 {
+		t.Fatal("pinned transport dropped ForceAttemptHTTP2")
+	}
+}
+
+func TestEnforcePeerPinnedClientPreservesInPlaceDefaultTransportChanges(t *testing.T) {
+	original := http.DefaultTransport
+	http.DefaultTransport = stockDefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	_ = stockDefaultTransport.Clone()
+
+	link := PeerLink{Addr: netip.MustParseAddr("192.0.2.44")}
+	ctx := withPeerLink(t.Context(), link)
+	t.Run("TLS", func(t *testing.T) {
+		tlsConfig := stockDefaultTransport.TLSClientConfig
+		t.Cleanup(func() { stockDefaultTransport.TLSClientConfig = tlsConfig })
+		stockDefaultTransport.TLSClientConfig = &tls.Config{ServerName: "peer.example.test", MinVersion: tls.VersionTLS13}
+		exchange := enforcePeerPinnedClient(ctx, &http.Client{}).Transport.(*exchangePinnedTransport)
+		single, ok := exchange.inner.(*singleUsePinnedTransport)
+		if !ok {
+			t.Fatalf("inner transport = %T, want a pinned transport with the stock transport's TLS changes", exchange.inner)
+		}
+		got := single.transport.TLSClientConfig
+		if got == nil || got.ServerName != "peer.example.test" || got.MinVersion != tls.VersionTLS13 {
+			t.Fatalf("pinned transport TLS config = %#v", got)
+		}
+	})
+	t.Run("protocols", func(t *testing.T) {
+		protocols := stockDefaultTransport.Protocols
+		t.Cleanup(func() { stockDefaultTransport.Protocols = protocols })
+		stockDefaultTransport.Protocols = &http.Protocols{}
+		stockDefaultTransport.Protocols.SetHTTP1(true)
+		exchange := enforcePeerPinnedClient(ctx, &http.Client{}).Transport.(*exchangePinnedTransport)
+		single, ok := exchange.inner.(*singleUsePinnedTransport)
+		if !ok {
+			t.Fatalf("inner transport = %T, want a pinned transport with the stock transport's protocol changes", exchange.inner)
+		}
+		if got := single.transport.Protocols; got == nil || !got.HTTP1() || got.HTTP2() {
+			t.Fatalf("pinned protocols = %v, want HTTP/1 only", got)
+		}
+	})
+}
+
+func TestEnforcePeerPinnedClientPreservesDefaultForceAttemptHTTP2(t *testing.T) {
+	original := http.DefaultTransport
+	http.DefaultTransport = &http.Transport{ForceAttemptHTTP2: true}
+	t.Cleanup(func() { http.DefaultTransport = original })
+
+	link := PeerLink{Addr: netip.MustParseAddr("192.0.2.44")}
+	exchange := enforcePeerPinnedClient(withPeerLink(t.Context(), link), &http.Client{}).Transport.(*exchangePinnedTransport)
+	single, ok := exchange.inner.(*singleUsePinnedTransport)
+	if !ok || !transportEnablesHTTP2(single.transport) {
+		t.Fatalf("inner transport = %T, want a pinned transport with HTTP/2 enabled", exchange.inner)
+	}
+}
+
+func TestEnforcePeerPinnedClientPoolsDefaultTransport(t *testing.T) {
+	link := PeerLink{Addr: netip.MustParseAddr("192.0.2.44")}
+	client := enforcePeerPinnedClient(withPeerLink(t.Context(), link), &http.Client{})
+	exchange, ok := client.Transport.(*exchangePinnedTransport)
+	if !ok {
+		t.Fatalf("transport = %T, want *exchangePinnedTransport", client.Transport)
+	}
+	if _, ok := exchange.inner.(*pinnedPeerTransport); !ok {
+		t.Fatalf("inner transport = %T, want the shared per-peer pool", exchange.inner)
+	}
+}
+
+// TestRemoteMediaURIRejectsHostnameNonHTTPTargets pins Wave-7 R2-C4: only the
+// HTTP(S) path can pin a hostname to the address validated at SOAP time. mpv
+// and FFmpeg resolve an RTSP/RTMP/RTP/UDP hostname again when they connect, so
+// a rebinding answer could reach a private destination; those schemes accept
+// only policy-approved IP literals from remote SOAP callers.
+func TestRemoteMediaURIRejectsHostnameNonHTTPTargets(t *testing.T) {
+	for _, tc := range []struct {
+		uri  string
+		want bool
+	}{
+		{"rtsp://203.0.113.10:554/live", true},
+		{"rtsps://[2001:db8::1]:554/live", true},
+		{"rtmp://203.0.113.10/live", true},
+		{"udp://@198.51.100.7:5004", true},
+		{"http://203.0.113.10/live.m3u8", true},
+		{"https://[2001:db8::1]/live.m3u8", true},
+		{"rtsp://media.example.test/live", false},
+		{"rtsps://media.example.test/live", false},
+		{"rtmp://media.example.test/live", false},
+		{"rtmps://media.example.test/live", false},
+		{"rtp://media.example.test:5004", false},
+		{"udp://@media.example.test:5004", false},
+	} {
+		t.Run(tc.uri, func(t *testing.T) {
+			if got := remoteMediaURIAllowed(t.Context(), tc.uri); got != tc.want {
+				t.Fatalf("remoteMediaURIAllowed(%q) = %t, want %t", tc.uri, got, tc.want)
+			}
+		})
 	}
 }

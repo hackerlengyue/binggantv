@@ -752,7 +752,7 @@ function Invoke-GoWithArguments([string]$Arguments) {
     $urlHandlerSource = Join-Path $PSScriptRoot 'winurlhandler\cmd\winurlhandler'
     if (Test-Path -LiteralPath $urlHandlerSource) {
         Write-Step "Building URL scheme helper for windows/$Arch"
-        Invoke-GoWithArguments ('build -trimpath -ldflags "-s -w" -o ' + (ConvertTo-WindowsCommandLineArgument $UrlHandlerExe) + ' ./scripts/winurlhandler/cmd/winurlhandler')
+        Invoke-GoWithArguments ('build -trimpath -ldflags "-s -w -H windowsgui" -o ' + (ConvertTo-WindowsCommandLineArgument $UrlHandlerExe) + ' ./scripts/winurlhandler/cmd/winurlhandler')
     } else {
         $UrlHandlerExe = $null
         Write-Warning "URL scheme helper source is missing at $urlHandlerSource; the .msi will not manage shared URL schemes."
@@ -1054,11 +1054,12 @@ $protocolComponents = foreach ($scheme in $schemes) {
             # ICE63: with MajorUpgrade scheduled afterInstallInitialize,
             # RemoveExistingProducts runs immediately after InstallInitialize
             # and must precede every deferred or rollback (script-generating)
-            # custom action. The rollback restore is therefore scheduled before
-            # WriteRegistryValues: that is after RemoveExistingProducts and
-            # before the registry writes it reverses. Scheduling it before
-            # RemoveExistingProducts (as an earlier revision did) violates
-            # ICE63 because the rollback action generates a script entry.
+            # custom action. The rollback restore therefore runs immediately
+            # after RemoveExistingProducts, before InstallFiles: scheduling it
+            # before RemoveExistingProducts violates ICE63, and scheduling it
+            # after InstallFiles (as an earlier revision did) leaves the
+            # capture unrolled when file copy fails or the user cancels,
+            # because the rollback entry was never reached.
             # WiX v4 requires a Condition attribute; inner text on <Custom> is
             # rejected by 4.0.6.
             $protocolSequence += @"
@@ -1066,7 +1067,7 @@ $protocolComponents = foreach ($scheme in $schemes) {
       <Custom Action="RestoreUrlSchemeState_$schemeId" After="RemoveRegistryValues" Condition="REMOVE~=&quot;ALL&quot;" />
       <Custom Action="CaptureUrlSchemeUpgrade_$schemeId" Before="RemoveExistingProducts" Condition="WIX_UPGRADE_DETECTED AND NOT REMOVE~=&quot;ALL&quot;" />
       <Custom Action="RestoreUrlSchemeUpgrade_$schemeId" After="InstallFinalize" Condition="WIX_UPGRADE_DETECTED AND NOT REMOVE~=&quot;ALL&quot;" />
-      <Custom Action="RollbackUrlSchemeState_$schemeId" Before="WriteRegistryValues" Condition="WIX_UPGRADE_DETECTED AND NOT REMOVE~=&quot;ALL&quot;" />
+      <Custom Action="RollbackUrlSchemeState_$schemeId" After="RemoveExistingProducts" Condition="WIX_UPGRADE_DETECTED AND NOT REMOVE~=&quot;ALL&quot;" />
 "@
         }
         @"

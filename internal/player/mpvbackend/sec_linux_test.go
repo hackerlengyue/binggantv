@@ -129,3 +129,23 @@ func TestSecLinuxLibMPVOverrideRejectionIsReported(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadLinuxMPVRejectsNullHandleWithoutDlclose(t *testing.T) {
+	for _, env := range libMPVOverrideEnv {
+		t.Setenv(env, "")
+	}
+	lib, err := loadLinuxMPV(
+		func(string, int) (uintptr, error) { return 0, nil },
+		func(uintptr, *mpvLib) error {
+			t.Fatal("bind must not be called with a null handle")
+			return nil
+		},
+		func(uintptr) error {
+			t.Fatal("dlclose must not be called with a null handle")
+			return nil
+		},
+	)
+	if lib != nil || err == nil {
+		t.Fatalf("loadLinuxMPV(null handle) = (%v, %v), want (nil, error)", lib, err)
+	}
+}

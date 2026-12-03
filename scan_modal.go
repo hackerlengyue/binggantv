@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"slices"
@@ -413,10 +414,16 @@ func (a *app) startScanTool() {
 		a.setScanErr(scanTemplateErrorText(a.settings.language, err))
 		return
 	}
-	client, err := a.effectiveHTTPClient()
-	if err != nil {
-		a.setScanErr(err.Error())
-		return
+	// The scan owns its probe client. Leaving cfg.Client nil lets scan.Run build
+	// the managed probe client (no retry wrapper, MaxIdleConnsPerHost sized to the
+	// worker count, proxy policy from ProxyURL/DisableSystemProxy); passing the
+	// app-wide retrying client made every candidate probe retry and share a
+	// 2-per-host pool. Only a test-injected client is forwarded, with the scan's
+	// per-probe timeout applied.
+	var scanClient *http.Client
+	if a.httpClient != nil && a.httpClient != a.managedHTTPClient {
+		cp := *a.httpClient
+		scanClient = &cp
 	}
 	mode := scan.ModeHTTP
 	if a.scanMode == 1 {
@@ -438,8 +445,9 @@ func (a *app) startScanTool() {
 	}
 
 	timeout := time.Duration(toSec) * time.Second
-	scanClient := *client
-	scanClient.Timeout = timeout
+	if scanClient != nil {
+		scanClient.Timeout = timeout
+	}
 
 	scanUA := strings.TrimSpace(a.scanCustomUA)
 	hdrs := source.ParseCustomHeaders(a.settings.customHTTPHeaders)
@@ -493,7 +501,7 @@ func (a *app) startScanTool() {
 		ProxyURL:           scanProxyURL,
 		DisableSystemProxy: !a.settings.useSystemHTTPProxy,
 		RTSPOverTCP:        a.settings.rtspOverTCP,
-		Client:             &scanClient,
+		Client:             scanClient,
 	}
 	// Resolve every localized completion string on the UI thread: the goroutine below (and
 	// a dispatch that runs inline when no dispatcher is wired) must never read a.settings.
@@ -526,7 +534,9 @@ func (a *app) startScanTool() {
 	}
 	a.setWindowProgress(winScopeScan, 0, mygo.ProgressIndeterminate)
 
+	done := a.trackSubprocessWorker()
 	go func() {
+		defer done()
 		var lastDispatch time.Time
 		var lastTotal int
 		var batchMu sync.Mutex
@@ -1241,7 +1251,7 @@ func (a *app) renderScanToolBody(c *ui.Context, standalone bool) {
 							ui.Text(c, labels.fps).FontSize(11.5).TextColor(tk.TextSecondary).Width(46).SingleLine().Shrink(0)
 						}
 						ui.Text(c, labels.lat).FontSize(11.5).TextColor(tk.TextSecondary).Width(56).SingleLine().Shrink(0)
-						ui.Text(c, r.Candidate.URL).Font("monospace").FontSize(11.5).TextColor(tk.TextDescription).Grow(1).MinWidth(0).SingleLine()
+						ui.Text(c, redactDisplayURL(r.Candidate.URL)).Font("monospace").FontSize(11.5).TextColor(tk.TextDescription).Grow(1).MinWidth(0).SingleLine()
 						if action.Button(c.Key(labels.playKey), playLabel, action.ButtonProps{
 							Variant: action.Filled,
 							Size:    theme.Small,

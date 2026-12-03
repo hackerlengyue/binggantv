@@ -1,4 +1,5 @@
 import AppKit
+import os
 import Testing
 @testable import Appleplayer
 @testable import KSPlayer
@@ -6,6 +7,66 @@ import Testing
 @MainActor
 @Suite(.mediaFixture)
 struct SwiftMEPlayerEmbeddedSubtitleTests {
+    @Test func settledSnapshotsDeduplicateAndParkPollingUntilPlaybackWork() async throws {
+        let view = ApplePlayerView(frame: .zero)
+        defer { try? view.close() }
+        let updates = OSAllocatedUnfairLock(initialState: [PlayerSnapshot]())
+        let listener = view.onUpdate { snapshot in updates.withLock { $0.append(snapshot) } }
+        defer { try? listener.close() }
+
+        try view.open(req: request(engine: "ksplayer"))
+        let layer = try #require(view.playerLayer)
+        #expect(updates.withLock { $0.map(\.state) } == ["loading"])
+        #expect(!view.isPolling)
+
+        // Drive delegate events against the cold layer so playback time and
+        // telemetry stay fixed while testing duplicate delivery.
+        view.player(layer: layer, state: .readyToPlay)
+        view.player(layer: layer, state: .readyToPlay)
+        #expect(updates.withLock { $0.map(\.state) } == ["loading", "ready"])
+        #expect(!view.isPolling)
+
+        view.seek(posSec: 1)
+        #expect(view.isPolling)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+        #expect(!view.isPolling)
+
+        view.player(layer: layer, state: .bufferFinished)
+        #expect(view.isPolling)
+        view.player(layer: layer, bufferedCount: 1, consumeTime: 0)
+        #expect(updates.withLock { $0.filter { $0.state == "playing" }.count } == 2)
+
+        view.pause()
+        view.pause()
+        #expect(!view.isPolling)
+        #expect(updates.withLock { $0.filter { $0.state == "paused" }.count } == 1)
+        layer.bufferingProgress = 30
+        view.player(layer: layer, bufferedCount: 2, consumeTime: 0)
+        #expect(updates.withLock { $0.last?.bufferingProgress } == 30)
+
+        view.player(layer: layer, state: .playedToTheEnd)
+        view.player(layer: layer, finish: nil)
+        #expect(!view.isPolling)
+        #expect(updates.withLock { $0.filter { $0.state == "ended" }.count } == 1)
+        let error = NSError(domain: "Test", code: 1)
+        view.player(layer: layer, finish: error)
+        view.player(layer: layer, finish: error)
+        #expect(!view.isPolling)
+        #expect(updates.withLock { $0.filter { $0.state == "failed" }.count } == 1)
+
+        view.play()
+        #expect(view.isPolling)
+        try view.open(req: request(engine: "ksplayer"))
+        let reopened = try #require(view.playerLayer)
+        #expect(updates.withLock { $0.last?.state } == "loading")
+        #expect(!view.isPolling)
+        reopened.prepareToPlay()
+        try await waitFor("cold open to reach ready") { view.snapshot().state == "ready" }
+        #expect(!view.isPolling)
+    }
+
     @Test func snapshotRemainsPausedUntilOrdinarySeekSettles() async throws {
         let view = ApplePlayerView(frame: NSRect(x: 0, y: 0, width: 640, height: 360))
         defer { try? view.close() }

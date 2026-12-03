@@ -36,9 +36,25 @@ public final class AudioGraphPlayer: AudioOutput, AudioDynamicsProcessor {
     private var nodeForDynamicsProcessor = AUNode()
     private var nodeForMixer = AUNode()
     private var nodeForOutput = AUNode()
-    private var currentRenderReadOffset = UInt32(0)
-    private var sourceNodeAudioFormat: AVAudioFormat?
-    private var sampleSize = UInt32(MemoryLayout<Float>.size)
+    /// Everything the realtime callbacks read or write. The control thread
+    /// (prepare/flush/teardown) replaces pieces of it, so the input callback
+    /// works on a snapshot, pulls frames outside the lock, and publishes its
+    /// cursor only if the generation is unchanged. `AUGraphStop` waits for the
+    /// render callback, so nothing reached from that callback may take
+    /// `lifecycleLock`; it takes only this lock.
+    private struct RenderState {
+        weak var source: OutputRenderSourceDelegate?
+        var frame: AudioFrame?
+        var readOffset: UInt32 = 0
+        var format: AVAudioFormat?
+        var sampleSize = UInt32(MemoryLayout<Float>.size)
+        var pendingClock: (frame: AudioFrame, offset: UInt32)?
+        var outputLatency = TimeInterval(0)
+        var generation: UInt64 = 0
+        var pendingFormatChange = false
+    }
+
+    private let renderState = OSAllocatedUnfairLock(initialState: RenderState())
     /// The volume and mute state the user asked for, kept apart from the
     /// mixer's single gain parameter. On macOS muting *is* gain 0, so the
     /// applied gain is derived as `isMuted ? 0 : volume`; reading `volume`
@@ -99,13 +115,27 @@ public final class AudioGraphPlayer: AudioOutput, AudioDynamicsProcessor {
     /// `AudioUnitGetParameter` so tests can pause before readback or return `nil`.
     /// Guarded by `lifecycleLock`.
     private var playbackRateReadbackHookForTesting: ((() -> Float?) -> Float?)?
-    private var outputLatency = TimeInterval(0)
-    public weak var renderSource: OutputRenderSourceDelegate?
-    private var currentRender: AudioFrame? {
-        didSet {
-            if currentRender == nil {
-                currentRenderReadOffset = 0
+    private var outputLatency: TimeInterval {
+        get { renderState.withLock { $0.outputLatency } }
+        set { renderState.withLock { $0.outputLatency = newValue } }
+    }
+
+    public var renderSource: OutputRenderSourceDelegate? {
+        get { renderState.withLock { $0.source } }
+        set {
+            let droppedFrame = renderState.withLock { state -> AudioFrame? in
+                let changed = state.source !== newValue
+                state.source = newValue
+                guard changed else { return nil }
+                let previous = state.frame
+                state.frame = nil
+                state.readOffset = 0
+                state.pendingClock = nil
+                state.generation &+= 1
+                state.pendingFormatChange = false
+                return previous
             }
+            withExtendedLifetime(droppedFrame) {}
         }
     }
 
@@ -340,15 +370,26 @@ public final class AudioGraphPlayer: AudioOutput, AudioDynamicsProcessor {
     }
 
     public func prepare(audioFormat: AVAudioFormat) {
+        prepare(audioFormat: audioFormat, generation: nil)
+    }
+
+    private func prepare(audioFormat: AVAudioFormat, generation: UInt64?) {
         lifecycleLock.lock()
         defer { lifecycleLock.unlock() }
-        guard sourceNodeAudioFormat != audioFormat else { return }
+        let needsFormat = renderState.withLock { state in
+            if let generation, state.generation != generation { return false }
+            // Whether this call succeeds or not, the callback may dispatch the
+            // next attempt now that this one has been handled.
+            state.pendingFormatChange = false
+            return state.format != audioFormat
+        }
+        guard needsFormat else { return }
+        let previousFormat = renderState.withLock { $0.format }
         // A format change is only safe on a stopped, uninitialized graph:
         // `AudioUnitSetProperty(kAudioUnitProperty_StreamFormat)` fails with
         // `kAudioUnitErr_Initialized` otherwise, and the callback would then
         // render with a format Core Audio never accepted.
         guard let resume = stopGraphIfRunningLocked() else { return }
-        let previousFormat = sourceNodeAudioFormat
         guard uninitializeGraphLocked() else {
             if resume { playLocked() }
             return
@@ -366,18 +407,16 @@ public final class AudioGraphPlayer: AudioOutput, AudioDynamicsProcessor {
                 applyStoredGainLocked()
                 if resume { playLocked() }
             } else {
-                sourceNodeAudioFormat = nil
-                sampleSize = 0
-                currentRender = nil
+                resetRender(publishingFormat: nil)
             }
             return
         }
-        currentRender = nil
         // Until Core Audio accepts the new format, publish nothing: the render
         // callback matches frames against `nil` and zero-fills, which is the
         // safe state compared with a format the graph does not actually use.
-        sourceNodeAudioFormat = nil
-        sampleSize = 0
+        // Preserve a pending frame that already matches `audioFormat` so the
+        // triggering frame of a format change is rendered instead of dropped.
+        resetRender(publishingFormat: nil, preservingFrameWithFormat: audioFormat)
         #if !os(macOS)
         try? AVAudioSession.sharedInstance().setPreferredOutputNumberOfChannels(Int(audioFormat.channelCount))
         KSLog("[audio] set preferredOutputNumberOfChannels: \(audioFormat.channelCount)")
@@ -388,10 +427,12 @@ public final class AudioGraphPlayer: AudioOutput, AudioDynamicsProcessor {
             if resume { playLocked() }
             return
         }
-        // The new format was rejected. Restore the last known-good format so
-        // the published callback format never disagrees with Core Audio. The
-        // mixer output bus is restored from the snapshot because the failed
-        // attempt may have left a new output format behind.
+        // The new format was rejected. Drop any preserved frame for that
+        // rejected format, then restore the last known-good format so the
+        // published callback format never disagrees with Core Audio. The mixer
+        // output bus is restored from the snapshot because the failed attempt
+        // may have left a new output format behind.
+        resetRender(publishingFormat: nil)
         if let previousFormat,
            configureFormatLocked(previousFormat, restoringMixerOutput: previousMixerOutput),
            initializeGraphLocked()
@@ -406,8 +447,54 @@ public final class AudioGraphPlayer: AudioOutput, AudioDynamicsProcessor {
 
     /// Caller holds `lifecycleLock`.
     private func publishFormatLocked(_ format: AVAudioFormat) {
-        sourceNodeAudioFormat = format
-        sampleSize = format.sampleSize
+        renderState.withLock { state in
+            state.format = format
+            state.sampleSize = format.sampleSize
+        }
+    }
+
+    /// Caller holds `lifecycleLock`. Invalidates any render snapshot taken by
+    /// an in-flight callback and clears the frame cursor unless a pending frame
+    /// already matches `preservedFormat`. When `format` is nil the callback
+    /// also stops matching frames until a new format is accepted.
+    private func resetRender(publishingFormat format: AVAudioFormat?,
+                             preservingFrameWithFormat preservedFormat: AVAudioFormat? = nil)
+    {
+        let droppedFrame = renderState.withLock { state -> AudioFrame? in
+            let dropped: AudioFrame?
+            if let preservedFormat, state.frame?.audioFormat == preservedFormat {
+                dropped = nil
+            } else {
+                dropped = state.frame
+                state.frame = nil
+                state.readOffset = 0
+            }
+            state.pendingClock = nil
+            state.generation &+= 1
+            state.pendingFormatChange = false
+            if let format {
+                state.format = format
+                state.sampleSize = format.sampleSize
+            } else {
+                state.format = nil
+                state.sampleSize = 0
+            }
+            return dropped
+        }
+        withExtendedLifetime(droppedFrame) {}
+    }
+
+    /// Caller holds `lifecycleLock`. Drops the buffered frame and its pending
+    /// clock but keeps the callback format, so a flush does not silence a
+    /// graph that is still configured.
+    private func resetRenderBuffer() {
+        renderState.withLock { state in
+            state.frame = nil
+            state.readOffset = 0
+            state.pendingClock = nil
+            state.generation &+= 1
+            state.pendingFormatChange = false
+        }
     }
 
     /// Caller holds `lifecycleLock`, and the graph is stopped and uninitialized.
@@ -668,7 +755,7 @@ public final class AudioGraphPlayer: AudioOutput, AudioDynamicsProcessor {
         lifecycleLock.lock()
         defer { lifecycleLock.unlock() }
         guard let resume = stopGraphIfRunningLocked() else { return }
-        currentRender = nil
+        resetRenderBuffer()
         #if !os(macOS)
         outputLatency = AVAudioSession.sharedInstance().outputLatency
         #endif
@@ -694,9 +781,7 @@ public final class AudioGraphPlayer: AudioOutput, AudioDynamicsProcessor {
         AUGraphUninitialize(graph)
         AUGraphClose(graph)
         DisposeAUGraph(graph)
-        sourceNodeAudioFormat = nil
-        sampleSize = 0
-        currentRender = nil
+        resetRender(publishingFormat: nil)
         self.graph = nil
         audioUnitForTimePitch = nil
         audioUnitForMixer = nil
@@ -727,7 +812,7 @@ extension AudioGraphPlayer {
     var callbackAudioFormatForTesting: AVAudioFormat? {
         lifecycleLock.lock()
         defer { lifecycleLock.unlock() }
-        return sourceNodeAudioFormat
+        return renderState.withLock { $0.format }
     }
 
     /// Simulates `AUGraphNodeInfo` failing to resolve the mixer node, so the
@@ -822,33 +907,40 @@ extension AudioGraphPlayer {
     }
 
     func audioPlayerShouldInputData(ioData: UnsafeMutableAudioBufferListPointer, numberOfFrames: UInt32) {
+        // Pulling a frame can enter the decoder, so do it on a snapshot and
+        // publish the cursor only if prepare/flush hasn't replaced the state.
+        // Everything the control thread writes (source, frame, format) is
+        // reached through `renderState`, never as an unsynchronized property.
+        var render = renderState.withLock { $0 }
         var ioDataWriteOffset = 0
         var numberOfSamples = numberOfFrames
-        let sampleByteSize = Int(sampleSize)
+        let sampleByteSize = Int(render.sampleSize)
+        var pendingClock: (frame: AudioFrame, offset: UInt32)?
+        var newFormat: AVAudioFormat?
         while numberOfSamples > 0 {
-            if currentRender == nil {
-                currentRender = renderSource?.getAudioOutputRender()
+            if render.frame == nil {
+                render.frame = render.source?.getAudioOutputRender()
+                render.readOffset = 0
             }
-            guard let render = currentRender else {
+            guard let frame = render.frame else {
                 break
             }
-            let readOffset = currentRenderReadOffset
-            guard readOffset < render.numberOfSamples else {
-                currentRender = nil
+            let readOffset = render.readOffset
+            guard readOffset < frame.numberOfSamples else {
+                render.frame = nil
                 continue
             }
-            let residueLinesize = render.numberOfSamples - readOffset
-            if sourceNodeAudioFormat != render.audioFormat {
-                let format = render.audioFormat
-                DispatchQueue.main.async { [weak self] in
-                    self?.prepare(audioFormat: format)
-                }
+            if render.format != frame.audioFormat {
+                // Reconfigure on the main thread once per outstanding request;
+                // every callback used to enqueue another prepare while the
+                // main queue was busy.
+                newFormat = frame.audioFormat
                 break
             }
-            let framesToCopy = min(numberOfSamples, residueLinesize)
+            let framesToCopy = min(numberOfSamples, frame.numberOfSamples - readOffset)
             let bytesToCopy = Int(framesToCopy) * sampleByteSize
             let offset = Int(readOffset) * sampleByteSize
-            let sourceSize = render.dataSize
+            let sourceSize = frame.dataSize
             let readable = offset < sourceSize ? sourceSize - offset : 0
             // Realtime thread: touch every destination buffer, never write past
             // it, and zero-fill what the frame does not supply (unmapped
@@ -860,7 +952,7 @@ extension AudioGraphPlayer {
                 let output = destination + ioDataWriteOffset
                 let writable = min(bytesToCopy, capacity - ioDataWriteOffset)
                 var copied = 0
-                if sampleByteSize > 0, readable > 0, i < render.data.count, let source = render.data[i] {
+                if sampleByteSize > 0, readable > 0, i < frame.data.count, let source = frame.data[i] {
                     // Copy whole samples; a truncated sample is silence.
                     let available = min(writable, readable)
                     copied = available - available % sampleByteSize
@@ -874,24 +966,51 @@ extension AudioGraphPlayer {
             }
             numberOfSamples -= framesToCopy
             ioDataWriteOffset += bytesToCopy
-            currentRenderReadOffset = readOffset + framesToCopy
+            render.readOffset = readOffset + framesToCopy
+            // Keep the last copied sample reachable for the post-render clock
+            // even when the callback ends exactly on a frame boundary.
+            pendingClock = (frame, render.readOffset)
         }
         for i in ioData.indices {
             let capacity = Int(ioData[i].mDataByteSize)
             guard ioDataWriteOffset < capacity, let destination = ioData[i].mData else { continue }
             memset(destination + ioDataWriteOffset, 0, capacity - ioDataWriteOffset)
         }
+
+        let generation = render.generation
+        let frame = render.frame
+        let readOffset = render.readOffset
+        let hasNewFormat = newFormat != nil
+        let shouldPrepare = renderState.withLock { state in
+            guard state.generation == generation else { return false }
+            state.pendingClock = pendingClock
+            state.frame = frame
+            state.readOffset = readOffset
+            guard hasNewFormat, !state.pendingFormatChange else { return false }
+            state.pendingFormatChange = true
+            return true
+        }
+        if shouldPrepare, let newFormat {
+            DispatchQueue.main.async { [weak self] in
+                self?.prepare(audioFormat: newFormat, generation: generation)
+            }
+        }
     }
 
     private func audioPlayerDidRenderSample(sampleTimestamp _: AudioTimeStamp) {
-        if let render = currentRender, let currentPreparePosition = render.timestamp(afterReading: currentRenderReadOffset) {
-            if currentPreparePosition > 0 {
-                var time = render.presentationTime(for: currentPreparePosition)
-                if outputLatency != 0 {
-                    time = time - CMTime(seconds: outputLatency, preferredTimescale: time.timescale)
-                }
-                renderSource?.setAudio(time: time, position: render.position)
+        let (clock, latency, source) = renderState.withLock { state in
+            defer { state.pendingClock = nil }
+            return (state.pendingClock, state.outputLatency, state.source)
+        }
+        if let (frame, offset) = clock, let position = frame.timestamp(afterReading: offset) {
+            var time = frame.presentationTime(for: position)
+            // A negative or zero PTS can be a valid stream start; only the
+            // invalid/indefinite conversion means there is no clock yet.
+            guard time.isNumeric else { return }
+            if latency != 0 {
+                time = time - CMTime(seconds: latency, preferredTimescale: time.timescale)
             }
+            source?.setAudio(time: time, position: frame.position)
         }
     }
 }

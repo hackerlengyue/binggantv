@@ -2296,6 +2296,146 @@ func isPartialHLSPrefix(sniffed []byte) bool {
 	return len(rest) <= len(playlistMagic) && bytes.HasPrefix([]byte(playlistMagic), rest)
 }
 
+// partialResponseOffset returns the offset only when a 206 has a single,
+// well-formed Content-Range.
+func partialResponseOffset(resp *http.Response) (uint64, bool) {
+	if resp == nil || resp.StatusCode != http.StatusPartialContent {
+		return 0, false
+	}
+	values := resp.Header.Values("Content-Range")
+	if len(values) != 1 {
+		return 0, false
+	}
+	first, _, _, _, ok := netx.ParseByteContentRange(values[0])
+	return first, ok
+}
+
+// relayReplayedBody replays the bytes an inspection sampled before continuing
+// with the untouched upstream body, so a response that turns out not to be the
+// inspected manifest still streams through byte for byte.
+type relayReplayedBody struct {
+	prefix   *bytes.Buffer
+	upstream io.ReadCloser
+}
+
+func (b *relayReplayedBody) Read(p []byte) (int, error) {
+	if b.prefix != nil && b.prefix.Len() > 0 {
+		return b.prefix.Read(p)
+	}
+	return b.upstream.Read(p)
+}
+
+func (b *relayReplayedBody) Close() error {
+	return b.upstream.Close()
+}
+
+const (
+	// maxPartialGzipHLSSample matches netx's compressed sample cap for a
+	// zero-offset partial response.
+	maxPartialGzipHLSSample = 128 << 10
+	// maxPartialGzipHLSPlaintext bounds the decompressed prefix examined for the
+	// HLS signature, matching the relay's playlist budget.
+	maxPartialGzipHLSPlaintext = 8 << 20
+	// maxPartialGzipDASHPrefix bounds the decompressed XML preamble buffered to
+	// classify a DASH manifest, matching the plaintext preamble budget.
+	maxPartialGzipDASHPrefix = maxDASHXMLPreambleBytes
+)
+
+// relayGzipManifestKind classifies the manifest a gzip-encoded 206 body starts
+// with.
+type relayGzipManifestKind uint8
+
+const (
+	relayGzipNotManifest relayGzipManifestKind = iota
+	relayGzipHLSManifest
+	relayGzipDASHManifest
+)
+
+// inspectRelayPartialGzipManifest inspects a 206 for a gzip-encoded HLS
+// playlist or DASH manifest, including ranges with a nonzero or unknown
+// offset. A gzip member can begin anywhere. Every byte the inspection consumes
+// is replayed on resp.Body. The boolean reports an inconclusive sample due
+// to a truncated body or an exhausted sniff budget, so the caller can retry
+// once without a Range. HLS and DASH are classified from the same sample, so a
+// compressed partial DASH manifest is never treated as opaque media merely
+// because it is not an HLS playlist.
+func inspectRelayPartialGzipManifest(resp *http.Response, dashScoped bool) (relayGzipManifestKind, bool) {
+	if resp == nil || !netx.HasGzipEncoding(resp) ||
+		resp.StatusCode != http.StatusPartialContent {
+		return relayGzipNotManifest, false
+	}
+	upstream := resp.Body
+	var sampled bytes.Buffer
+	resp.Body = &relayReplayedBody{prefix: &sampled, upstream: upstream}
+	wire := io.TeeReader(io.LimitReader(upstream, maxPartialGzipHLSSample), &sampled)
+	reader, err := gzip.NewReader(bufio.NewReader(wire))
+	if err != nil {
+		// A truncated gzip header is ambiguous; only bytes that do start like a
+		// gzip member qualify as a cut-off manifest.
+		if bytes.HasPrefix(sampled.Bytes(), []byte{0x1f, 0x8b}) &&
+			(errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+			return relayGzipNotManifest, true
+		}
+		return relayGzipNotManifest, false
+	}
+	defer func() { _ = reader.Close() }()
+	var hls netx.HLSPrefixScanner
+	hlsState := netx.HLSPrefixNeedMore
+	dashPrefix := make([]byte, 0, 4096)
+	dashDecided := false
+	var buf [4096]byte
+	total := 0
+	for {
+		n, readErr := reader.Read(buf[:])
+		if n > 0 {
+			total += n
+			if hlsState == netx.HLSPrefixNeedMore {
+				hlsState = hls.Feed(buf[:n])
+				if hlsState == netx.HLSPrefixPlaylist {
+					return relayGzipHLSManifest, false
+				}
+			}
+			if !dashDecided {
+				if room := maxPartialGzipDASHPrefix - len(dashPrefix); room > 0 {
+					dashPrefix = append(dashPrefix, buf[:min(n, room)]...)
+				}
+				if looksLikeDASH(dashPrefix, dashScoped) {
+					return relayGzipDASHManifest, false
+				}
+				if !dashXMLPreambleIncomplete(dashPrefix) {
+					dashDecided = true
+				} else if len(dashPrefix) >= maxPartialGzipDASHPrefix {
+					return relayGzipNotManifest, true
+				}
+			}
+			if hlsState != netx.HLSPrefixNeedMore && dashDecided {
+				return relayGzipNotManifest, false
+			}
+			if total >= maxPartialGzipHLSPlaintext {
+				return relayGzipNotManifest, true
+			}
+		}
+		if readErr == nil {
+			continue
+		}
+		if errors.Is(readErr, io.ErrUnexpectedEOF) {
+			return relayGzipNotManifest, true
+		}
+		if !errors.Is(readErr, io.EOF) {
+			return relayGzipNotManifest, false
+		}
+		// A complete gzip member ended before either manifest type was
+		// confirmed and the other was ruled out.
+		if hls.Finish() == netx.HLSPrefixPlaylist {
+			return relayGzipHLSManifest, false
+		}
+		if !dashDecided && looksLikeDASH(dashPrefix, dashScoped) {
+			return relayGzipDASHManifest, false
+		}
+		return relayGzipNotManifest, true
+	}
+}
+
 // nominatedHas reports whether name is in the Connection nomination set.
 // Names are normally stored lower-cased by connectionNominatedHeaders, but
 // callers and tests may supply a hand-built set, so match case-insensitively.
@@ -3023,19 +3163,17 @@ func probeEntryPlaylistPrefix(ctx context.Context, opts StreamOptions) bool {
 }
 
 func probePreselectionHeadersCompatible(opts StreamOptions) bool {
-	// The probe gives dedicated overrides precedence over opts.Headers.
-	// Preserve the standalone preselection request when they could differ.
-	ua, referer := strings.TrimSpace(opts.UserAgent), strings.TrimSpace(opts.Referer)
+	// The probe and startHTTPProxySession share the same User-Agent precedence
+	// (opts.Headers first, then opts.UserAgent) and normalize the dedicated
+	// Referer with relayRefererHeader before folding it into the header map. A
+	// differently spelled Referer entry can no longer win in the standalone
+	// request; keep the conservative check anyway so an unusual map key can
+	// never make the two requests disagree.
+	referer := relayRefererHeader(opts.Referer, opts.connectionNominated())
 	for name, value := range opts.Headers {
-		switch strings.ToLower(strings.TrimSpace(name)) {
-		case "user-agent":
-			if ua != "" && strings.TrimSpace(value) != ua {
-				return false
-			}
-		case "referer":
-			if name != "Referer" && referer != "" && strings.TrimSpace(value) != referer {
-				return false
-			}
+		if strings.EqualFold(strings.TrimSpace(name), "referer") &&
+			name != "Referer" && referer != "" && strings.TrimSpace(value) != referer {
+			return false
 		}
 	}
 	return true
@@ -3273,13 +3411,17 @@ func (r *RelayServer) startHTTPProxySession(ctx context.Context, baseAddr string
 		}
 	}()
 	allowRestricted := isRelayRestrictedHost(relayURLHostname(opts.URL))
+	// Capture the origin's hop-by-hop nomination once, before any credential
+	// strip drops the Connection header that carries it.
+	nominated := opts.connectionNominated()
 	hdrs := make(map[string]string, len(opts.Headers)+1)
 	for k, v := range opts.Headers {
 		hdrs[k] = v
 	}
-	if strings.TrimSpace(opts.Referer) != "" {
-		hdrs["Referer"] = strings.TrimSpace(opts.Referer)
-	}
+	// Fold the dedicated Referer with the same normalization the probe uses, so
+	// an unusable value cannot silently drop a valid Referer entry from one
+	// request while the other keeps it.
+	foldRelayReferer(hdrs, opts.Referer, nominated)
 	ua := strings.TrimSpace(opts.UserAgent)
 	if ua == "" {
 		ua = source.DefaultUserAgent()
@@ -3291,10 +3433,6 @@ func (r *RelayServer) startHTTPProxySession(ctx context.Context, baseAddr string
 	var inherited source.HLSVariables
 	var skippedReason string
 	var jar *originScopedCookieJar
-
-	// Capture the origin's hop-by-hop nomination once, before any credential
-	// strip drops the Connection header that carries it.
-	nominated := opts.connectionNominated()
 
 	if opts.HLSPreselect && isHTTPRelayInput(targetURL) && (localExt == ".m3u8" || opts.probedPlaylist || !isLikelyFiniteMedia(targetURL)) {
 		var res *HLSResolution
@@ -3414,24 +3552,58 @@ func applyRelayRequestHeadersNominated(req *http.Request, headers map[string]str
 	}
 }
 
-// applyRelayProbeHeaders applies the effective origin headers to one probe
-// request: the configured header map plus the dedicated Referer/User-Agent
-// overrides, with the origin's Connection nomination honored for every field
-// (Host included). The entry-prefix sniff and the full media probe share this
-// helper so the two requests can never disagree about the headers they send;
-// an origin that only serves HLS to the configured Referer is detected by the
-// prefix sniff exactly as by the full probe.
-func applyRelayProbeHeaders(req *http.Request, opts StreamOptions, nominated map[string]struct{}) {
-	applyRelayRequestHeadersNominated(req, opts.Headers, opts.UserAgent, nominated)
-	if ref := strings.TrimSpace(opts.Referer); ref != "" {
-		if !nominatedHas(nominated, "referer") {
-			req.Header.Set("Referer", ref)
+// relayRefererHeader normalizes the dedicated Referer field once for both the
+// probe request and the standalone relay session. It passes the same
+// field-value validation as every other header, so an unimpersonatable value
+// ("\x01", CR/LF, NUL) never overrides a usable Referer entry in the header
+// map. A Connection nomination makes Referer hop-by-hop for this hop, in which
+// case neither path sends it.
+func relayRefererHeader(referer string, nominated map[string]struct{}) string {
+	if nominatedHas(nominated, "referer") {
+		return ""
+	}
+	ref, ok := sanitizeHeaderValue(referer)
+	if !ok {
+		return ""
+	}
+	return ref
+}
+
+// foldRelayReferer applies the normalized dedicated Referer to a header map the
+// same way applyRelayProbeHeaders applies it to a probe request, so the probe
+// and the standalone session always send the same Referer. Every spelling of
+// the field is replaced because source.ApplyHeaders canonicalizes and
+// deduplicates them when the map is applied.
+func foldRelayReferer(headers map[string]string, referer string, nominated map[string]struct{}) {
+	ref := relayRefererHeader(referer, nominated)
+	if ref == "" {
+		return
+	}
+	for name := range headers {
+		if strings.EqualFold(strings.TrimSpace(name), "Referer") {
+			delete(headers, name)
 		}
 	}
-	if ua := strings.TrimSpace(opts.UserAgent); ua != "" {
-		if !nominatedHas(nominated, "user-agent") {
-			req.Header.Set("User-Agent", ua)
-		}
+	headers["Referer"] = ref
+}
+
+// applyRelayProbeHeaders applies the effective origin headers to one probe
+// request: the configured header map, its User-Agent precedence, and the
+// dedicated Referer override, with the origin's Connection nomination honored
+// for every field (Host included). The entry-prefix sniff and the full media
+// probe share this helper so the two requests can never disagree about the
+// headers they send; an origin that only serves HLS to the configured Referer
+// is detected by the prefix sniff exactly as by the full probe.
+func applyRelayProbeHeaders(req *http.Request, opts StreamOptions, nominated map[string]struct{}) {
+	// opts.UserAgent is the fallback only: a User-Agent entry in opts.Headers
+	// wins, exactly as in startHTTPProxySession. Overwriting it here would
+	// clobber a per-channel agent and bypass ApplyHeaders' value validation.
+	applyRelayRequestHeadersNominated(req, opts.Headers, opts.UserAgent, nominated)
+	// The dedicated Referer overrides the header map like startHTTPProxySession,
+	// but it must pass the same field-value validation as every other header: an
+	// invalid value would make net/http reject the entire probe request.
+	if ref := relayRefererHeader(opts.Referer, nominated); ref != "" {
+		req.Header.Set("Referer", ref)
 	}
 }
 
@@ -3810,7 +3982,7 @@ func startFFmpegHLSAttempt(ctx context.Context, baseAddr, ff string, opts Stream
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	releaseJob, err := winproc.StartInKillOnCloseJob(cmd)
+	releaseJob, err := startFFmpegHLSProcess(cmd)
 	if err != nil {
 		return nil, fmt.Errorf("启动 ffmpeg 本地 HLS 中继失败：%w", err)
 	}
@@ -3905,16 +4077,6 @@ func startFFmpegHLSAttempt(ctx context.Context, baseAddr, ff string, opts Stream
 
 const ffmpegWaitDelay = 3 * time.Second
 
-func waitFFmpegHLSProcess(cmd *exec.Cmd, releaseJob func()) error {
-	err := winproc.WaitInJob(cmd, releaseJob)
-	if runtime.GOOS != "windows" && cmd.Cancel != nil {
-		// The root may exit without cancellation, leaving members of its
-		// Unix process group behind.
-		_ = cmd.Cancel()
-	}
-	return err
-}
-
 func newFFmpegCommand(ctx context.Context, executable string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, executable, args...)
 	cmd.WaitDelay = ffmpegWaitDelay
@@ -3944,10 +4106,13 @@ func (b *boundedOutputWriter) Write(p []byte) (int, error) {
 }
 
 // runBoundedFFprobe runs a probe with a capped stdout and returns what it read.
+// RunInProcessGroup anchors a private process group on Unix (an owned, unreaped
+// PGID) and a kill-on-close job on Windows, so cancellation and post-exit
+// teardown never signal a recycled PGID while still reaching descendants.
 func runBoundedFFprobe(cmd *exec.Cmd) ([]byte, error) {
 	out := &boundedOutputWriter{limit: ffprobeOutputLimit}
 	cmd.Stdout = out
-	if err := winproc.RunInKillOnCloseJob(cmd); err != nil {
+	if err := winproc.RunInProcessGroup(cmd); err != nil {
 		return nil, err
 	}
 	if out.truncated {
@@ -4521,6 +4686,10 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 			resp.Body.Close()
 			return nil, errRelayRestrictedTarget
 		}
+		// "identity" is not a coding at all (RFC 9110 §8.4). Dropping it here
+		// keeps the sniff and rewrite paths in charge of the body instead of
+		// treating the response as an opaque, undecodable stream.
+		netx.NormalizeIdentityContentEncoding(resp)
 		if !headOnly && resp.StatusCode == http.StatusOK {
 			if err = netx.DecodeGzipResponse(resp); err != nil {
 				resp.Body.Close()
@@ -4586,19 +4755,64 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 	isPlaylist := explicitHLS ||
 		(!typedMedia && (isLikelyHLSURL(finalURL) || (!redirected && playlistHint && (headOnly || partialHLSResponse(resp)))))
 	playlistRetried := false
+	var sniffed []byte
+	var sniffEOF bool
+	var sniffedTS bool
+	// gzipMediaDecided records that a single-gzip 206 was decompressed and
+	// decisively ruled out as either manifest: the bytes are ordinary media and
+	// may stream through in their original coding.
+	gzipMediaDecided := false
 	if !headOnly && !isPlaylist && !isDASH {
-		switch netx.InspectPartialGzipHLS(resp) {
-		case netx.PartialGzipHLS:
+		gzipPartial := netx.HasGzipEncoding(resp) && resp.StatusCode == http.StatusPartialContent
+		gzipKind, gzipTruncated := inspectRelayPartialGzipManifest(resp, dashScoped)
+		switch gzipKind {
+		case relayGzipHLSManifest:
 			isPlaylist = true
-		case netx.PartialGzipTruncated:
-			if !withoutRange && resp.Request.Header.Get("Range") != "" {
-				fullResp := netx.FetchFullGzipHLS(func() (*http.Response, error) { return fetch(upCtx, http.MethodGet, true) })
-				if fullResp != nil {
-					_ = resp.Body.Close()
-					resp = fullResp
-					ct = resp.Header.Get("Content-Type")
-					isPlaylist = true
-					playlistRetried = true
+		case relayGzipDASHManifest:
+			// A compressed 206 DASH manifest is inspected exactly like an HLS
+			// playlist: the partial body below is replaced by one unranged fetch
+			// the relay can decode and rewrite.
+			isDASH = true
+		}
+		if gzipPartial && gzipKind == relayGzipNotManifest && !gzipTruncated {
+			gzipMediaDecided = true
+		}
+		if gzipTruncated && !isPlaylist && !isDASH && !withoutRange &&
+			resp.Request != nil && resp.Request.Header.Get("Range") != "" {
+			// The sample was cut off before either manifest type could be
+			// confirmed or both ruled out. One unranged GET owns the
+			// classification; its plaintext prefix must itself confirm a
+			// manifest before it replaces the original partial response.
+			withoutRange = true
+			fullResp, fullErr := fetch(upCtx, http.MethodGet, true)
+			if fullErr == nil && fullResp != nil {
+				adopted := false
+				if (fullResp.StatusCode == http.StatusOK || fullResp.StatusCode == http.StatusPartialContent) &&
+					!netx.HasContentEncoding(fullResp) {
+					probeBufp := relayCopyBufPool.Get().(*[32 << 10]byte)
+					probeData, pErr := readProxyManifestPrefix(fullResp.Body, probeBufp[:512:512], true)
+					relayCopyBufPool.Put(probeBufp)
+					confirmed := pErr == nil || pErr == io.EOF
+					fullIsDASH := confirmed && looksLikeDASH(probeData, dashScoped)
+					fullIsHLS := !fullIsDASH && confirmed &&
+						netx.HasExtendedM3UHeader(bytes.TrimPrefix(probeData, []byte("\xef\xbb\xbf")), pErr == io.EOF)
+					if fullIsDASH || fullIsHLS {
+						_ = resp.Body.Close()
+						resp = fullResp
+						ct = resp.Header.Get("Content-Type")
+						sniffed = append([]byte(nil), probeData...)
+						sniffEOF = pErr == io.EOF
+						if fullIsDASH {
+							isDASH = true
+						} else {
+							isPlaylist = true
+							playlistRetried = true
+						}
+						adopted = true
+					}
+				}
+				if !adopted {
+					_ = fullResp.Body.Close()
 				}
 			}
 		}
@@ -4610,13 +4824,24 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 			relayCopyBufPool.Put(bufp)
 		}
 	}()
-	var sniffed []byte
-	var sniffEOF bool
-	var sniffedTS bool
-	canSniff := resp.StatusCode == http.StatusOK ||
-		(resp.StatusCode == http.StatusPartialContent &&
-			strings.HasPrefix(strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Range"))), "bytes 0-"))
-	if !headOnly && !playlistRetried && canSniff && resp.Header.Get("Content-Encoding") == "" {
+	// A 206 that begins after byte zero is a slice out of the middle of the
+	// representation, so its first bytes cannot prove that a manifest starts
+	// the representation: an MP4 `free` box payload is free to begin with
+	// "#EXTM3U\n". Such a prefix only schedules the unranged confirmation
+	// below; the response becomes a playlist or DASH manifest only when that
+	// fetch shows a manifest at the start of the body.
+	partialOffset, offsetKnown := partialResponseOffset(resp)
+	partialAfterZero := !withoutRange && resp.Request != nil &&
+		resp.Request.Header.Get("Range") != "" && offsetKnown && partialOffset > 0
+	suspectHLS, suspectDASH := false, false
+	// Sniff every forwardable body that may start a representation, including a
+	// 206. Content-Range is untrusted, origin-supplied metadata: a manifest body
+	// must never skip rewriting and URI validation just because the origin
+	// claims to answer with a mid-representation slice. A genuine mid-stream 206
+	// whose bytes are ordinary media still streams through with its status and
+	// Content-Range intact.
+	canSniff := resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent
+	if !headOnly && !playlistRetried && canSniff && !netx.HasContentEncoding(resp) {
 		// Sniff the initial prefix so extensionless HLS playlists served with generic content types
 		// (even when the player/ffprobe sent Range: bytes=0-) are detected and have URIs rewritten.
 		bufp = relayCopyBufPool.Get().(*[32 << 10]byte)
@@ -4624,13 +4849,22 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 		sniffed, sErr = readProxyManifestPrefix(resp.Body, bufp[:512:512], !confirmedDASH)
 		if len(sniffed) > 0 {
 			trimmed := bytes.TrimSpace(bytes.TrimPrefix(sniffed, []byte("\xef\xbb\xbf")))
-			if looksLikeDASH(sniffed, dashScoped) {
-				isDASH, isPlaylist = true, false
-			} else if !confirmedDASH && netx.HasExtendedM3UHeader(bytes.TrimPrefix(sniffed, []byte("\xef\xbb\xbf")), sErr == io.EOF && resp.StatusCode != http.StatusPartialContent) {
-				isDASH, isPlaylist = false, true
-			} else if source.HasMPEGTransportStreamPrefix(sniffed) {
+			switch {
+			case looksLikeDASH(sniffed, dashScoped):
+				if partialAfterZero {
+					suspectDASH = true
+				} else {
+					isDASH, isPlaylist = true, false
+				}
+			case !confirmedDASH && netx.HasExtendedM3UHeader(bytes.TrimPrefix(sniffed, []byte("\xef\xbb\xbf")), sErr == io.EOF && resp.StatusCode != http.StatusPartialContent):
+				if partialAfterZero {
+					suspectHLS = true
+				} else {
+					isDASH, isPlaylist = false, true
+				}
+			case source.HasMPEGTransportStreamPrefix(sniffed):
 				isPlaylist, sniffedTS = false, true
-			} else if redirected && resp.StatusCode == http.StatusOK && !bytes.HasPrefix([]byte("#EXTM3U"), trimmed) {
+			case redirected && resp.StatusCode == http.StatusOK && !bytes.HasPrefix([]byte("#EXTM3U"), trimmed):
 				// A redirect may advertise the entry's MIME type even when its
 				// bytes describe another media format. Stream that body directly.
 				isPlaylist = false
@@ -4648,37 +4882,51 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 
-	// An uncompressed extensionless manifest (HLS or DASH) cut off by a short
-	// range probe cannot be recognized from a truncated preamble (for example
-	// "<!", UTF-8 BOM, or "#E"). Probe the same URI once without a Range and
-	// adopt the full response only when it really is a manifest; otherwise the
-	// original 206 body stays the answer. An empty sniffed prefix means the
-	// body was never inspected (or was HEAD), so there is nothing to recover.
-	wantHLSPrefixRetry := isPartialHLSPrefix(sniffed)
-	wantDASHPrefixRetry := dashXMLPreambleIncomplete(sniffed)
+	// An uncompressed manifest (HLS or DASH) cut off by a short range probe
+	// cannot be recognized from a truncated preamble (for example "<!", UTF-8
+	// BOM, or "#E"), and a manifest-looking prefix inside a mid-representation
+	// slice may be ordinary media. Probe the same URI once without a Range and
+	// adopt the full response only when its own bytes really are a manifest;
+	// otherwise the original 206 body stays the answer. Short ambiguous
+	// prefixes at a nonzero offset are not worth a retry: a one-byte "#" at an
+	// offset can never be the beginning of a manifest. An empty sniffed prefix
+	// means the body was never inspected (or was HEAD), so there is nothing to
+	// recover.
+	wantHLSPrefixRetry := isPartialHLSPrefix(sniffed) && !partialAfterZero
+	wantDASHPrefixRetry := dashXMLPreambleIncomplete(sniffed) && !partialAfterZero
+	wantManifestConfirm := suspectHLS || suspectDASH
 	if len(sniffed) > 0 && !isDASH && !isPlaylist && !sniffedTS && resp.StatusCode == http.StatusPartialContent &&
 		!withoutRange && resp.Request != nil && resp.Request.Header.Get("Range") != "" &&
-		(wantHLSPrefixRetry || wantDASHPrefixRetry) {
+		(wantHLSPrefixRetry || wantDASHPrefixRetry || wantManifestConfirm) {
+		// The probe drops the Range, so the original response can no longer be
+		// recovered by another unranged fetch: record that this is the final try.
+		withoutRange = true
 		fullResp, fullErr := fetch(upCtx, http.MethodGet, true)
-		if fullErr == nil && fullResp != nil && fullResp.StatusCode == http.StatusOK && fullResp.Header.Get("Content-Encoding") == "" && !partialHLSResponse(fullResp) {
+		if fullErr == nil && fullResp != nil &&
+			(fullResp.StatusCode == http.StatusOK || fullResp.StatusCode == http.StatusPartialContent) &&
+			!netx.HasContentEncoding(fullResp) {
 			// The probe must not share storage with sniffed: bufp still backs
 			// the original 206 prefix, which is written out verbatim when the
 			// probe does not confirm a manifest.
 			probeBufp := relayCopyBufPool.Get().(*[32 << 10]byte)
-			probeData, pErr := readProxyManifestPrefix(fullResp.Body, probeBufp[:512:512], wantDASHPrefixRetry)
+			probeData, pErr := readProxyManifestPrefix(fullResp.Body, probeBufp[:512:512], wantDASHPrefixRetry || suspectDASH)
 			if errors.Is(pErr, errDASHManifest) {
 				relayCopyBufPool.Put(probeBufp)
 				_ = fullResp.Body.Close()
 				http.Error(w, "upstream XML preamble exceeds size limit", http.StatusBadGateway)
 				return
 			}
-			// Adopt the retried full response only when its bytes confirm a
-			// DASH manifest or an HLS playlist. A misleading Content-Type (for
-			// example application/dash+xml on non-MPD HTML) must not discard
-			// the original 206 range response.
-			fullIsDASH := wantDASHPrefixRetry && (pErr == nil || pErr == io.EOF) &&
+			// Adopt the retried response only when its bytes confirm a DASH
+			// manifest or an HLS playlist at the start of the body. A
+			// misleading Content-Type (for example application/dash+xml on
+			// non-MPD HTML) and a 206 whose only manifest-looking bytes were the
+			// original slice's payload must not discard the original range
+			// response. A manifest-bearing 206 confirms that the resource is
+			// a manifest, but is rejected as incomplete below.
+			confirmedPrefix := pErr == nil || pErr == io.EOF
+			fullIsDASH := (wantDASHPrefixRetry || suspectDASH) && confirmedPrefix &&
 				looksLikeDASH(probeData, dashScoped)
-			fullIsHLS := !fullIsDASH && wantHLSPrefixRetry && (pErr == nil || pErr == io.EOF) &&
+			fullIsHLS := !fullIsDASH && (wantHLSPrefixRetry || suspectHLS) && confirmedPrefix &&
 				netx.HasExtendedM3UHeader(bytes.TrimPrefix(probeData, []byte("\xef\xbb\xbf")), pErr == io.EOF)
 			if fullIsDASH || fullIsHLS {
 				_ = resp.Body.Close()
@@ -4740,6 +4988,14 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 
+	// An undecodable coding can hide a manifest under any URL or media type.
+	// A single-gzip 206 may retain its coding once the decoded prefix rules
+	// out both HLS and DASH.
+	if canSniff && !gzipMediaDecided && !relayManifestBodyInspectable(resp) {
+		http.Error(w, "upstream manifest has an unsupported content encoding", http.StatusBadGateway)
+		return
+	}
+
 	if headOnly {
 		setProxyResponseHeaders(w.Header(), resp, leaf)
 		// A full GET decodes a single gzip coding before copying or rewriting
@@ -4748,7 +5004,7 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 			w.Header().Del("Content-Encoding")
 			w.Header().Del("Content-Length")
 		}
-		if isPlaylist && resp.StatusCode == http.StatusOK && w.Header().Get("Content-Encoding") == "" &&
+		if isPlaylist && resp.StatusCode == http.StatusOK && relayManifestBodyInspectable(resp) &&
 			!netx.IsHTMLMediaType(netx.HTTPMediaType(ct)) {
 			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
 			w.Header().Set("Cache-Control", "no-cache")
@@ -4763,11 +5019,11 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 
 	badPlaylistType := (isPlaylist || knownPlaylist || playlistHint) &&
 		(netx.IsHTMLMediaType(netx.HTTPMediaType(ct)) || netx.LooksLikeHTML(sniffed))
-	if resp.StatusCode == http.StatusOK && (badPlaylistType || (playlistRetried && resp.Header.Get("Content-Encoding") != "")) {
+	if resp.StatusCode == http.StatusOK && (badPlaylistType || (playlistRetried && netx.HasContentEncoding(resp))) {
 		http.Error(w, "upstream returned invalid HLS playlist", http.StatusBadGateway)
 		return
 	}
-	if isPlaylist && resp.StatusCode == http.StatusOK && resp.Header.Get("Content-Encoding") == "" {
+	if isPlaylist && resp.StatusCode == http.StatusOK && !netx.HasContentEncoding(resp) {
 		const maxPlaylistBytes = 8 << 20
 		var raw []byte
 		if sniffEOF {
@@ -4789,6 +5045,10 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 			}
 		}
 		sess.recordBytes(int64(len(raw)))
+		if hlsRangeBodyLengthMismatch(resp, len(raw)) {
+			http.Error(w, "upstream returned a partial HLS playlist", http.StatusBadGateway)
+			return
+		}
 		text := string(raw)
 		hasPlaylistHeader := strings.Contains(text, "#EXTM3U")
 		if netx.LooksLikeHTML(raw) || (playlistRetried && !hasPlaylistHeader) {
@@ -4874,6 +5134,19 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 			panic(http.ErrAbortHandler)
 		}
 	}
+}
+
+// relayManifestBodyInspectable reports whether the GET path decodes and
+// inspects this response before a manifest is forwarded. Identity was
+// normalized away during the fetch, and a single gzip coding on a full 200 is
+// decoded (a 206 keeps its bytes for range handling, and any other object or
+// multi-coding chain stays opaque). A HEAD probe mirrors that GET, so its
+// headers must not promise a playlist body the GET path would reject.
+func relayManifestBodyInspectable(resp *http.Response) bool {
+	if resp == nil || !netx.HasContentEncoding(resp) {
+		return true
+	}
+	return resp.StatusCode == http.StatusOK && netx.HasGzipEncoding(resp)
 }
 
 func setProxyResponseHeaders(dst http.Header, resp *http.Response, leaf string) {
@@ -5325,6 +5598,21 @@ func ProbeStreamInfoWithProxy(ctx context.Context, ffprobeOverride, rawURL, user
 	return ProbeStreamInfoWithProxyOpts(ctx, ffprobeOverride, rawURL, userAgent, headers, proxyURL, false, rtspOverTCP)
 }
 
+// isProbePseudoProtocol reports whether input names an FFmpeg protocol that
+// demultiplexes another stream (pipe:, fd:, concat:) instead of a media
+// resource. These spellings pass isLocalRelayInput because they carry no
+// "://", so the probe must reject them by name before ffprobe opens them. A
+// literal local path that merely contains the same text (for example
+// "/media/pipe:0.ts") is not a protocol prefix and stays probeable.
+func isProbePseudoProtocol(input string) bool {
+	for _, prefix := range []string{"pipe:", "fd:", "concat:"} {
+		if hasURLPrefix(input, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // ProbeStreamInfoWithProxyOpts inspects stream metadata via ffprobe with explicit proxy and system-proxy policy.
 func ProbeStreamInfoWithProxyOpts(ctx context.Context, ffprobeOverride, rawURL, userAgent string, headers map[string]string, proxyURL string, disableSystemProxy, rtspOverTCP bool) (*StreamMetrics, error) {
 	fp := FindFFprobe(ffprobeOverride)
@@ -5332,8 +5620,27 @@ func ProbeStreamInfoWithProxyOpts(ctx context.Context, ffprobeOverride, rawURL, 
 		return nil, errors.New("未找到 ffprobe")
 	}
 	rawURL = trimRemoteRelayInput(rawURL)
+	trimmedInput := strings.TrimSpace(rawURL)
+	// FFprobe must never receive an input outside the same allowlist StartSession
+	// enforces: an unvalidated scheme (tcp://, tls://, httpproxy://, ...) would
+	// bypass the HTTP SSRF guard, and "-", an empty input, or an FFmpeg
+	// protocol-demultiplexer (pipe:, fd:, concat:) names something other than a
+	// media resource. Local files stay probeable because callers use this API
+	// for local playback, but the path still goes through the shared
+	// media-input decoder.
+	if trimmedInput == "" || trimmedInput == "-" || isProbePseudoProtocol(trimmedInput) {
+		return nil, errors.New("不支持的探测地址")
+	}
 	isHTTP := isHTTPRelayInput(rawURL)
 	isLocal := isLocalRelayInput(rawURL)
+	if !isLocal && (!m3u.IsSupportedStreamURL(rawURL) || source.NormalizeMediaHost(relayURLHostname(rawURL)) == "") {
+		return nil, errors.New("不支持的流媒体协议或地址格式")
+	}
+	if isLocal {
+		if _, err := ResolveMediaInput(rawURL); err != nil {
+			return nil, err
+		}
+	}
 	if p := strings.TrimSpace(proxyURL); p != "" && !isHTTP && !isLocal {
 		if _, pErr := source.ParseProxyURL("", p); pErr != nil {
 			return nil, fmt.Errorf("代理配置无效：%w", pErr)
@@ -5362,6 +5669,9 @@ func ProbeStreamInfoWithProxyOpts(ctx context.Context, ffprobeOverride, rawURL, 
 }
 
 func runStreamInfoProbe(ctx context.Context, fp string, opts StreamOptions, isHTTP, useProxyUpstream bool) ([]byte, error) {
+	// FFprobe has no -nostdin option; it is never handed stdin because "-" is
+	// rejected by ProbeStreamInfoWithProxyOpts and os/exec defaults Stdin to the
+	// null device.
 	args := []string{"-v", "quiet", "-print_format", "json", "-show_streams", "-show_format"}
 	probeURL, err := ResolveMediaInput(opts.URL)
 	if err != nil {

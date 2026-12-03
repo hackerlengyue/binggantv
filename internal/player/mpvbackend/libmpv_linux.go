@@ -182,6 +182,9 @@ func loadLinuxMPV(dlopen func(string, int) (uintptr, error), bind func(uintptr, 
 		if err != nil {
 			return 0, err
 		}
+		if handle == 0 {
+			return 0, errors.New("dlopen returned null handle")
+		}
 		candidate := &mpvLib{}
 		if err := bind(handle, candidate); err != nil {
 			_ = dlclose(handle)

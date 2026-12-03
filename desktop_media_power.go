@@ -854,6 +854,9 @@ func (a *app) reconnectDesktopPlayer(userInitiated bool) {
 }
 
 func (s *desktopMediaPowerState) networkChanged(a *app, status mygo.NetworkStatus) {
+	if a != nil && a.dlnaRecv != nil {
+		a.dlnaRecv.RefreshInterfaces()
+	}
 	if s.online == status.Online {
 		return
 	}

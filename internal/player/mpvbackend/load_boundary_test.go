@@ -5,6 +5,8 @@ package mpvbackend
 import (
 	"image"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -326,4 +328,547 @@ func TestStartupStatsWakeRendererAfterEarlyFrameNotification(t *testing.T) {
 	if len(b.renderWake) != 0 {
 		t.Fatal("unchanged dimensions generated a spurious render wakeup")
 	}
+}
+
+func TestPollStatsClampsNegativeAndOutOfRangeTelemetry(t *testing.T) {
+	props := map[string][]byte{
+		"playlist-playing-pos":       cString("0"),
+		"width":                      cString("1280"),
+		"height":                     cString("720"),
+		"time-pos":                   cString("-1.25"),
+		"duration":                   cString("-5"),
+		"cache-buffering-state":      cString("145"),
+		"estimated-vf-fps":           cString("-24"),
+		"frame-drop-count":           cString("-3"),
+		"audio-params/channel-count": cString("-2"),
+		"audio-params/samplerate":    cString("-48000"),
+	}
+	b := &Backend{
+		handle: 1,
+		lib: &mpvLib{
+			command:           func(uintptr, **byte) int32 { return 0 },
+			setPropertyString: func(uintptr, *byte, *byte) int32 { return 0 },
+			getPropertyString: func(_ uintptr, key *byte) unsafe.Pointer {
+				if v := props[goStringFromC(unsafe.Pointer(key))]; v != nil {
+					return unsafe.Pointer(&v[0])
+				}
+				return nil
+			},
+			free: func(unsafe.Pointer) {},
+		},
+	}
+	if err := b.Open(player.BackendOpenRequest{URL: "https://example.test/live.m3u8"}); err != nil {
+		t.Fatal(err)
+	}
+	b.pollStats()
+	snap := b.Snapshot()
+	if snap.PositionSec != 0 || snap.DurationSec != 0 || snap.FPS != 0 ||
+		snap.BufferingProgress != 100 || snap.DroppedFrames != 0 ||
+		snap.AudioChannels != 0 || snap.AudioSampleRate != 0 {
+		t.Fatalf("unclamped telemetry in snapshot: %+v", snap)
+	}
+	props["cache-buffering-state"] = cString("-10")
+	b.pollStats()
+	if got := b.Snapshot().BufferingProgress; got != 0 {
+		t.Fatalf("negative BufferingProgress = %v, want 0", got)
+	}
+}
+
+// pollLoopProps is a thread-safe simulated libmpv property store for the stats
+// loop. It counts full property reads so a test can prove a parked loop does no
+// work, and it captures the native wakeup cookie so event-driven resumes can be
+// injected deterministically.
+type pollLoopProps struct {
+	mu     sync.Mutex
+	values map[string]string
+	reads  int
+	events []*mpvEvent
+	wakeID uintptr
+}
+
+func newPollLoopProps(values map[string]string) *pollLoopProps {
+	store := make(map[string]string, len(values))
+	for name, value := range values {
+		store[name] = value
+	}
+	return &pollLoopProps{values: store}
+}
+
+func (p *pollLoopProps) set(name, value string) {
+	p.mu.Lock()
+	p.values[name] = value
+	p.mu.Unlock()
+}
+
+func (p *pollLoopProps) readCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.reads
+}
+
+func (p *pollLoopProps) setWakeID(id uintptr) {
+	p.mu.Lock()
+	p.wakeID = id
+	p.mu.Unlock()
+}
+
+func (p *pollLoopProps) wake() uintptr {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.wakeID
+}
+
+func (p *pollLoopProps) pushEvent(event *mpvEvent) {
+	p.mu.Lock()
+	p.events = append(p.events, event)
+	p.mu.Unlock()
+}
+
+func (p *pollLoopProps) popEvent() *mpvEvent {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.events) == 0 {
+		return nil
+	}
+	event := p.events[0]
+	p.events = p.events[1:]
+	return event
+}
+
+func (p *pollLoopProps) lib() *mpvLib {
+	return &mpvLib{
+		command: func(uintptr, **byte) int32 { return 0 },
+		setPropertyString: func(_ uintptr, name, value *byte) int32 {
+			p.set(goStringFromC(unsafe.Pointer(name)), goStringFromC(unsafe.Pointer(value)))
+			return 0
+		},
+		getPropertyString: func(_ uintptr, name *byte) unsafe.Pointer {
+			key := goStringFromC(unsafe.Pointer(name))
+			p.mu.Lock()
+			p.reads++
+			value, ok := p.values[key]
+			p.mu.Unlock()
+			if !ok {
+				return nil
+			}
+			buf := cString(value)
+			return unsafe.Pointer(&buf[0])
+		},
+		free:              func(unsafe.Pointer) {},
+		setWakeupCallback: func(_ uintptr, _ uintptr, id uintptr) { p.setWakeID(id) },
+		waitEvent: func(uintptr, float64) unsafe.Pointer {
+			if event := p.popEvent(); event != nil {
+				return unsafe.Pointer(event)
+			}
+			return nil
+		},
+		observeProperty: func(uintptr, uint64, *byte, int32) int32 { return 0 },
+	}
+}
+
+func newStatsLoopBackend(lib *mpvLib) *Backend {
+	return &Backend{
+		handle:        1,
+		lib:           lib,
+		listeners:     make(map[uint64]func(player.BackendSnapshot)),
+		snapshot:      player.BackendSnapshot{State: "idle", ActiveEngine: player.EngineMPV},
+		renderWake:    make(chan struct{}, 1),
+		stopCh:        make(chan struct{}),
+		doneCh:        make(chan struct{}),
+		notifyCh:      make(chan struct{}, 1),
+		frameNotifyCh: make(chan struct{}, 1),
+		pollWake:      make(chan struct{}, 1),
+	}
+}
+
+func startStatsLoop(t *testing.T, b *Backend) *atomic.Int64 {
+	t.Helper()
+	ready := make(chan struct{})
+	go b.pollLoop(ready)
+	<-ready
+	go b.notifyLoop()
+	var emitted atomic.Int64
+	b.OnUpdate(func(player.BackendSnapshot) { emitted.Add(1) })
+	return &emitted
+}
+
+// TestSettledSnapshotsAreDeduplicated covers the notification half of the idle
+// fix: an unchanged settled snapshot must not wake the UI again, while changed
+// values, track slices and active states still publish.
+func TestSettledSnapshotsAreDeduplicated(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := &Backend{
+			notifyCh:      make(chan struct{}, 1),
+			stopCh:        make(chan struct{}),
+			listeners:     make(map[uint64]func(player.BackendSnapshot)),
+			snapshot:      player.BackendSnapshot{State: "paused", ActiveEngine: player.EngineMPV, PositionSec: 12},
+			frameNotifyCh: make(chan struct{}, 1),
+		}
+		defer close(b.stopCh)
+		go b.notifyLoop()
+		var emitted atomic.Int64
+		b.OnUpdate(func(player.BackendSnapshot) { emitted.Add(1) })
+		emit := func() {
+			b.emitSnapshot()
+			synctest.Wait()
+		}
+
+		emit()
+		if got := emitted.Load(); got != 1 {
+			t.Fatalf("first settled emission = %d, want 1", got)
+		}
+		emit()
+		if got := emitted.Load(); got != 1 {
+			t.Fatalf("identical paused snapshot emitted %d times, want 1", got)
+		}
+
+		b.mu.Lock()
+		b.snapshot.PositionSec = 13
+		b.mu.Unlock()
+		emit()
+		if got := emitted.Load(); got != 2 {
+			t.Fatalf("changed position emission = %d, want 2", got)
+		}
+
+		b.mu.Lock()
+		b.snapshot.AudioTracks = []player.BackendTrack{{ID: 1, Name: "main"}}
+		b.mu.Unlock()
+		emit()
+		b.mu.Lock()
+		// A fresh slice with equal contents must compare equal.
+		b.snapshot.AudioTracks = []player.BackendTrack{{ID: 1, Name: "main"}}
+		b.mu.Unlock()
+		emit()
+		if got := emitted.Load(); got != 3 {
+			t.Fatalf("equal track slices emitted %d times, want 3", got)
+		}
+
+		// Active states are never deduplicated: every poll is a fresh frame.
+		b.mu.Lock()
+		b.snapshot.State = "playing"
+		b.mu.Unlock()
+		emit()
+		emit()
+		if got := emitted.Load(); got != 5 {
+			t.Fatalf("active-state emissions = %d, want 5", got)
+		}
+	})
+}
+
+// TestSettledPollingParksAndResumesOnWake covers the polling half of the idle
+// fix with the simulated libmpv backend: paused, ended and failed states stop
+// full property reads and duplicate notifications, while a resume, seek, event
+// or new open samples immediately and restarts the periodic cadence.
+func TestSettledPollingParksAndResumesOnWake(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		props := newPollLoopProps(map[string]string{
+			"playlist-playing-pos": "0",
+			"width":                "1280",
+			"height":               "720",
+			"pause":                "yes",
+			"time-pos":             "5",
+			"duration":             "300",
+			"core-idle":            "no",
+			"audio-codec-name":     "aac",
+		})
+		b := newStatsLoopBackend(props.lib())
+		defer close(b.stopCh)
+		emitted := startStatsLoop(t, b)
+
+		if err := b.Open(player.BackendOpenRequest{URL: "https://example.test/live.m3u8", TimeoutSec: 60}); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if snap := b.Snapshot(); snap.State != "paused" || snap.PositionSec != 5 {
+			t.Fatalf("settled paused snapshot = %+v", snap)
+		}
+
+		settledEmits := emitted.Load()
+		settledReads := props.readCount()
+		time.Sleep(4 * statsTickInterval)
+		synctest.Wait()
+		if got := props.readCount(); got != settledReads {
+			t.Fatalf("parked paused poll read %d properties, want %d", got, settledReads)
+		}
+		if got := emitted.Load(); got != settledEmits {
+			t.Fatalf("parked paused poll emitted %d extra snapshots", got-settledEmits)
+		}
+		// A command wake samples but an identical snapshot stays quiet.
+		b.wakePoll()
+		synctest.Wait()
+		if got := emitted.Load(); got != settledEmits {
+			t.Fatalf("identical paused wake emitted %d extra snapshots", got-settledEmits)
+		}
+
+		// Resume: Play changes the pause property and wakes the parked loop.
+		props.set("pause", "no")
+		b.Play()
+		synctest.Wait()
+		if snap := b.Snapshot(); snap.State != "playing" {
+			t.Fatalf("resume state = %q, want playing", snap.State)
+		}
+		resumed := emitted.Load()
+		if resumed <= settledEmits {
+			t.Fatal("resume did not emit a fresh snapshot")
+		}
+		props.set("time-pos", "6")
+		time.Sleep(statsTickInterval)
+		synctest.Wait()
+		if got := b.Snapshot().PositionSec; got != 6 {
+			t.Fatalf("resumed position = %v, want 6 (stats timer did not re-arm)", got)
+		}
+
+		// Pause parks again, including the notification channel.
+		b.Pause()
+		synctest.Wait()
+		if snap := b.Snapshot(); snap.State != "paused" {
+			t.Fatalf("pause state = %q, want paused", snap.State)
+		}
+		pausedEmits := emitted.Load()
+		pausedReads := props.readCount()
+		time.Sleep(4 * statsTickInterval)
+		synctest.Wait()
+		if got := props.readCount(); got != pausedReads {
+			t.Fatalf("re-paused poll read %d properties, want %d", got, pausedReads)
+		}
+		if got := emitted.Load(); got != pausedEmits {
+			t.Fatalf("re-paused poll emitted %d extra snapshots", got-pausedEmits)
+		}
+
+		// Seek while paused samples once through the command wake, then parks.
+		props.set("time-pos", "42")
+		b.Seek(42)
+		synctest.Wait()
+		if got := b.Snapshot().PositionSec; got != 42 {
+			t.Fatalf("seek position = %v, want 42", got)
+		}
+		if emitted.Load() <= pausedEmits {
+			t.Fatal("seek did not emit a fresh snapshot")
+		}
+		seekReads := props.readCount()
+		time.Sleep(4 * statsTickInterval)
+		synctest.Wait()
+		if got := props.readCount(); got != seekReads {
+			t.Fatalf("paused seek kept reading properties (%d, want %d)", got, seekReads)
+		}
+
+		// Opening a new file while paused resumes polling immediately.
+		props.set("pause", "no")
+		props.set("time-pos", "0")
+		if err := b.Open(player.BackendOpenRequest{URL: "https://example.test/next.m3u8", TimeoutSec: 60, AutoPlay: true}); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if snap := b.Snapshot(); snap.State != "playing" {
+			t.Fatalf("reopen state = %q, want playing", snap.State)
+		}
+		props.set("time-pos", "1")
+		time.Sleep(statsTickInterval)
+		synctest.Wait()
+		if got := b.Snapshot().PositionSec; got != 1 {
+			t.Fatalf("reopened position = %v, want 1 (stats timer did not re-arm)", got)
+		}
+
+		// An event reaches a parked ended loop and parks it again.
+		props.set("eof-reached", "yes")
+		props.set("time-pos", "300")
+		props.pushEvent(&mpvEvent{eventID: mpvEventIDFileLoaded})
+		dispatchMPVWakeup(props.wake())
+		synctest.Wait()
+		if snap := b.Snapshot(); snap.State != "ended" {
+			t.Fatalf("EOF state = %q, want ended", snap.State)
+		}
+		endedEmits := emitted.Load()
+		endedReads := props.readCount()
+		time.Sleep(4 * statsTickInterval)
+		synctest.Wait()
+		if got := props.readCount(); got != endedReads {
+			t.Fatalf("parked ended poll read %d properties, want %d", got, endedReads)
+		}
+		if got := emitted.Load(); got != endedEmits {
+			t.Fatalf("parked ended poll emitted %d extra snapshots", got-endedEmits)
+		}
+		// A spurious wakeup with no event must not read or emit.
+		dispatchMPVWakeup(props.wake())
+		synctest.Wait()
+		if got := props.readCount(); got != endedReads {
+			t.Fatalf("spurious ended wakeup read %d properties, want %d", got, endedReads)
+		}
+		if got := emitted.Load(); got != endedEmits {
+			t.Fatalf("spurious ended wakeup emitted %d extra snapshots", got-endedEmits)
+		}
+
+		// Seeking out of ended resumes the cadence.
+		props.set("eof-reached", "no")
+		props.set("time-pos", "10")
+		b.Seek(10)
+		synctest.Wait()
+		if snap := b.Snapshot(); snap.State != "playing" || snap.PositionSec != 10 {
+			t.Fatalf("seek out of ended snapshot = %+v", snap)
+		}
+		props.set("time-pos", "11")
+		time.Sleep(statsTickInterval)
+		synctest.Wait()
+		if got := b.Snapshot().PositionSec; got != 11 {
+			t.Fatalf("position after ended seek = %v, want 11", got)
+		}
+	})
+}
+
+// TestFailedPollingParksAndNewOpenResumes verifies that a rejected load stops
+// the periodic cadence and that a later successful open samples immediately.
+func TestFailedPollingParksAndNewOpenResumes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		props := newPollLoopProps(map[string]string{
+			"playlist-playing-pos": "0",
+			"width":                "1280",
+			"height":               "720",
+			"pause":                "no",
+			"time-pos":             "0",
+			"duration":             "300",
+			"core-idle":            "no",
+		})
+		var reject atomic.Bool
+		reject.Store(true)
+		lib := props.lib()
+		lib.command = func(uintptr, **byte) int32 {
+			if reject.Load() {
+				return -1
+			}
+			return 0
+		}
+		b := newStatsLoopBackend(lib)
+		defer close(b.stopCh)
+		emitted := startStatsLoop(t, b)
+
+		if err := b.Open(player.BackendOpenRequest{URL: "https://example.test/bad.m3u8", TimeoutSec: 60}); err == nil {
+			t.Fatal("rejected loadfile did not return an error")
+		}
+		synctest.Wait()
+		if snap := b.Snapshot(); snap.State != "failed" {
+			t.Fatalf("rejected load state = %q, want failed", snap.State)
+		}
+		failedEmits := emitted.Load()
+		failedReads := props.readCount()
+		time.Sleep(4 * statsTickInterval)
+		synctest.Wait()
+		if got := props.readCount(); got != failedReads {
+			t.Fatalf("parked failed poll read %d properties, want %d", got, failedReads)
+		}
+		if got := emitted.Load(); got != failedEmits {
+			t.Fatalf("parked failed poll emitted %d extra snapshots", got-failedEmits)
+		}
+
+		reject.Store(false)
+		if err := b.Open(player.BackendOpenRequest{URL: "https://example.test/good.m3u8", TimeoutSec: 60, AutoPlay: true}); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if snap := b.Snapshot(); snap.State != "playing" {
+			t.Fatalf("recovered load state = %q, want playing", snap.State)
+		}
+		props.set("time-pos", "2")
+		time.Sleep(statsTickInterval)
+		synctest.Wait()
+		if got := b.Snapshot().PositionSec; got != 2 {
+			t.Fatalf("recovered position = %v, want 2 (stats timer did not re-arm)", got)
+		}
+	})
+}
+
+func TestConsecutiveRejectedOpensNotifyAfterLoading(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		secondLoadStarted := make(chan struct{})
+		rejectSecondLoad := make(chan struct{})
+		defer close(rejectSecondLoad)
+		lib := newPollLoopProps(nil).lib()
+		b := newStatsLoopBackend(lib)
+		defer close(b.stopCh)
+		var states []string
+		b.OnUpdate(func(snap player.BackendSnapshot) { states = append(states, snap.State) })
+		req := player.BackendOpenRequest{URL: "https://example.test/rejected.m3u8"}
+
+		lib.command = func(uintptr, **byte) int32 { return -1 }
+		if err := b.Open(req); err == nil {
+			t.Fatal("first open did not return a loadfile error")
+		}
+		// Leave the notification queued until the next open is in loading.
+		lib.command = func(uintptr, **byte) int32 {
+			close(secondLoadStarted)
+			<-rejectSecondLoad
+			return -1
+		}
+		secondResult := make(chan error, 1)
+		go func() { secondResult <- b.Open(req) }()
+		<-secondLoadStarted
+		go b.notifyLoop()
+		synctest.Wait()
+		if want := []string{"loading"}; !slices.Equal(states, want) {
+			t.Fatalf("listener states before second rejection = %v, want %v", states, want)
+		}
+
+		rejectSecondLoad <- struct{}{}
+		if err := <-secondResult; err == nil {
+			t.Fatal("second open did not return a loadfile error")
+		}
+		synctest.Wait()
+		if want := []string{"loading", "failed"}; !slices.Equal(states, want) {
+			t.Fatalf("listener states after second rejection = %v, want %v", states, want)
+		}
+	})
+}
+
+func TestPausedTrackSelectionRefreshesWithoutObservation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		props := newPollLoopProps(map[string]string{
+			"playlist-playing-pos": "0",
+			"width":                "1280",
+			"height":               "720",
+			"core-idle":            "no",
+			"track-list":           `[{"id":1,"type":"audio","selected":true},{"id":2,"type":"sub"}]`,
+		})
+		lib := props.lib()
+		lib.observeProperty = func(_ uintptr, _ uint64, name *byte, _ int32) int32 {
+			if goStringFromC(unsafe.Pointer(name)) == "track-list" {
+				return -1
+			}
+			return 0
+		}
+		b := newStatsLoopBackend(lib)
+		defer close(b.stopCh)
+		var latest player.BackendSnapshot
+		b.OnUpdate(func(snap player.BackendSnapshot) { latest = snap })
+		startStatsLoop(t, b)
+		if err := b.Open(player.BackendOpenRequest{URL: "https://example.test/stream"}); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		assertSelection := func(audio, subtitle bool) {
+			t.Helper()
+			if latest.State != "paused" || len(latest.AudioTracks) != 1 || len(latest.SubtitleTracks) != 1 ||
+				latest.AudioTracks[0].Selected != audio || latest.SubtitleTracks[0].Selected != subtitle {
+				t.Fatalf("listener state = %q, audio = %+v, subtitles = %+v, want paused with audio selected = %t, subtitle selected = %t",
+					latest.State, latest.AudioTracks, latest.SubtitleTracks, audio, subtitle)
+			}
+		}
+		assertSelection(true, false)
+
+		reads := props.readCount()
+		time.Sleep(2 * statsTickInterval)
+		synctest.Wait()
+		if got := props.readCount(); got != reads {
+			t.Fatalf("paused loop read %d extra properties before track selection", got-reads)
+		}
+
+		// The mock reflects mpv's selections without producing a property event.
+		props.set("track-list", `[{"id":1,"type":"audio"},{"id":2,"type":"sub"}]`)
+		b.SelectAudioTrack(-1)
+		synctest.Wait()
+		assertSelection(false, false)
+
+		props.set("track-list", `[{"id":1,"type":"audio"},{"id":2,"type":"sub","selected":true}]`)
+		b.SelectSubtitleTrack(2)
+		synctest.Wait()
+		assertSelection(false, true)
+	})
 }

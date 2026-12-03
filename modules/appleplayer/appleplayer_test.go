@@ -173,6 +173,51 @@ func TestNewPlayerLifecycle(t *testing.T) {
 	if err := p.Close(); !errors.Is(err, native.ErrClosed) {
 		t.Errorf("second Close = %v, want native.ErrClosed", err)
 	}
+	// Every method called after Close must fail closed (or be a safe no-op for
+	// void setters) without reaching a freed native object or leaking callbacks.
+	if err := p.Open(OpenRequest{URL: "https://example.invalid/stream.m3u8"}); !errors.Is(err, native.ErrClosed) {
+		t.Errorf("Open after Close = %v, want native.ErrClosed", err)
+	}
+	if err := p.TogglePictureInPicture(); !errors.Is(err, native.ErrClosed) {
+		t.Errorf("TogglePictureInPicture after Close = %v, want native.ErrClosed", err)
+	}
+	postCloseFired := make(chan PlayerSnapshot, 1)
+	postCloseSub := p.OnUpdate(func(snap PlayerSnapshot) {
+		select {
+		case postCloseFired <- snap:
+		default:
+		}
+	})
+	if postCloseSub == nil {
+		t.Errorf("OnUpdate after Close returned nil closer, want closed closer")
+	}
+	p.Play()
+	p.Pause()
+	p.Stop()
+	p.Seek(1)
+	p.SetVolume(0.5)
+	p.SetMuted(false)
+	p.SetRate(1)
+	p.SetAspectMode(0)
+	p.SetAudioDelayMs(0)
+	p.SelectAudioTrack(0)
+	p.SelectSubtitleTrack(-1)
+	p.SetQualityEnhance(false)
+	p.SetFrameInterp(false)
+	p.SetChromeHidden(false)
+	// Keep the returned subscription open through a bounded observation window
+	// before unsubscribing, so any leaked registration or delayed async callback
+	// cannot escape the assertion.
+	select {
+	case snap := <-postCloseFired:
+		t.Errorf("OnUpdate callback registered after Close unexpectedly fired: %+v", snap)
+	case <-time.After(400 * time.Millisecond):
+	}
+	if postCloseSub != nil {
+		if err := postCloseSub.Close(); !errors.Is(err, native.ErrClosed) {
+			t.Errorf("OnUpdate closer after Close = %v, want native.ErrClosed", err)
+		}
+	}
 }
 
 func TestSwitchWhileStreamOpening(t *testing.T) {

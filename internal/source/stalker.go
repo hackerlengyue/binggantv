@@ -508,15 +508,14 @@ func stalkerErrorText(raw []byte) (string, bool) {
 	return string(trimmed), true
 }
 
-func (s *StalkerClient) requestSessionData(ctx context.Context, endpoint, query string) ([]byte, error) {
-	raw, err := s.doRequest(ctx, endpoint+query+"&token="+url.QueryEscape(s.token))
-	if err != nil {
-		return nil, err
-	}
+// stalkerBodyReportsAuthError reports whether a 200 response body carries an
+// authorization failure. Ministra portals put these in error/message fields, in
+// the nested js object, or return a bare JSON string such as "Invalid token".
+func stalkerBodyReportsAuthError(raw []byte) bool {
 	doc := ojson.ParseBytes(raw)
 	if (!doc.Exists() && isStalkerAuthErrorText(string(bytes.TrimSpace(raw)))) ||
 		(doc.Type == ojson.String && isStalkerAuthErrorText(doc.Str)) {
-		return nil, &model.SourceError{Kind: model.ErrKindAuth, Stage: "stalker"}
+		return true
 	}
 	for _, field := range []string{"error", "message", "js.error", "js.message", "js"} {
 		value := doc.Get(field)
@@ -524,8 +523,19 @@ func (s *StalkerClient) requestSessionData(ctx context.Context, endpoint, query 
 			continue
 		}
 		if isStalkerAuthErrorText(value.Str) {
-			return nil, &model.SourceError{Kind: model.ErrKindAuth, Stage: "stalker"}
+			return true
 		}
+	}
+	return false
+}
+
+func (s *StalkerClient) requestSessionData(ctx context.Context, endpoint, query string) ([]byte, error) {
+	raw, err := s.doRequest(ctx, endpoint+query+"&token="+url.QueryEscape(s.token))
+	if err != nil {
+		return nil, err
+	}
+	if stalkerBodyReportsAuthError(raw) {
+		return nil, &model.SourceError{Kind: model.ErrKindAuth, Stage: "stalker"}
 	}
 	return raw, nil
 }
@@ -562,7 +572,9 @@ func decodeStalkerChannelPage(
 			return &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 频道列表体积超过上限", Err: errPlaylistTooLarge}
 		}
 		if lr.err != nil {
-			return &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "读取 Stalker 频道列表失败", Err: lr.err}
+			// A wrapped *url.Error from the body may still name the portal URL
+			// (including ?token=); scrub it before attaching to the error.
+			return &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "读取 Stalker 频道列表失败", Err: scrubURLError(lr.err)}
 		}
 		return &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: detail, Err: parseErr}
 	}
@@ -831,7 +843,7 @@ func decodeStalkerChannelPage(
 		return nil, nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 频道列表体积超过上限", Err: errPlaylistTooLarge}
 	}
 	if lr.err != nil {
-		return nil, nil, &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "读取 Stalker 频道列表失败", Err: lr.err}
+		return nil, nil, &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "读取 Stalker 频道列表失败", Err: scrubURLError(lr.err)}
 	}
 	return channels, usedCats, nil
 }
@@ -841,8 +853,14 @@ func (s *StalkerClient) ensureSession(ctx context.Context) (string, error) {
 		return s.resolvedEndpoint, nil
 	}
 	s.token = ""
-	ctx, cancel := s.controlContext(ctx)
-	defer cancel()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// Each candidate request carries its own sourceRequestTimeout (doSourceRequest
+	// installs one for a client without a Timeout). An enclosing deadline for the
+	// whole candidate list would let a stalled first endpoint starve the fallback
+	// endpoints, which is exactly what a portal mounted on /portal.php cannot
+	// afford. Callers that need a total bound pass their own context deadline.
 	candidates, err := stalkerEndpointCandidates(s.PortalURL)
 	if err != nil {
 		return "", &model.SourceError{Kind: model.ErrKindValidation, Stage: "stalker", Detail: "Stalker 服务地址格式不正确", Err: err}
@@ -891,11 +909,39 @@ func (s *StalkerClient) ensureSession(ctx context.Context) (string, error) {
 			profileURL += "&token=" + url.QueryEscape(tok)
 		}
 		profileTok := ""
-		if pRaw, pErr := s.doRequest(ctx, profileURL); pErr == nil {
+		pRaw, pErr := s.doRequest(ctx, profileURL)
+		profileAuth := false
+		var profileErr *model.SourceError
+		if pErr != nil {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			profileAuth = errors.As(pErr, &profileErr) && profileErr.Kind == model.ErrKindAuth
+		} else if stalkerBodyReportsAuthError(pRaw) {
+			// A profile rejection can arrive as HTTP 200 with an auth message in
+			// the body ({"js":{"error":"Authorization failed."}} or a bare
+			// "Invalid token"); a handshake token alone must not accept it.
+			profileErr = &model.SourceError{Kind: model.ErrKindAuth, Stage: "stalker"}
+			profileAuth = true
+		} else {
 			profileTok = stalkerResponseToken(pRaw)
 			if profileTok != "" {
 				tok = profileTok
 			}
+		}
+		if profileAuth {
+			// Many Ministra portals issue a token on handshake regardless of
+			// the MAC and reject a blocked MAC only on get_profile. A
+			// rejected profile means this candidate must not produce a
+			// session; the next candidate (or the caller) surfaces the
+			// auth error instead of a bogus zero-channel catalogue. A
+			// 404/500 from portals that omit get_profile is still ignored.
+			if authErr == nil {
+				authErr = profileErr
+			}
+			lastErr = profileErr
+			s.token = ""
+			continue
 		}
 
 		switch {
@@ -957,9 +1003,11 @@ func (s *StalkerClient) controlContext(ctx context.Context) (context.Context, co
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if s.Client == nil || s.Client.Timeout <= 0 {
-		return context.WithTimeout(ctx, sourceRequestTimeout)
-	}
+	// Each endpoint candidate's request receives its own sourceRequestTimeout
+	// from doSourceRequest. An overall deadline here would be shared by every
+	// candidate, so a stalled first endpoint could starve the fallback (for
+	// example a portal mounted on /portal.php after /server/load.php). A
+	// caller-supplied deadline still applies because it travels on ctx.
 	return ctx, func() {}
 }
 
@@ -1004,7 +1052,7 @@ func (s *StalkerClient) openRequest(ctx context.Context, targetURL string) (*htt
 	}
 	if err := netx.DecodeGzipResponse(resp); err != nil {
 		_ = resp.Body.Close()
-		return nil, err
+		return nil, scrubURLError(err)
 	}
 	return resp, nil
 }
@@ -1016,7 +1064,10 @@ func (s *StalkerClient) doRequest(ctx context.Context, targetURL string) ([]byte
 	}
 	defer func() { _ = resp.Body.Close() }()
 	raw, err := readLimitedStrict(resp.Body, maxPlaylistBytes)
-	return stripUTF8BOM(raw), err
+	if err != nil {
+		return stripUTF8BOM(raw), scrubURLError(err)
+	}
+	return stripUTF8BOM(raw), nil
 }
 
 func stalkerEndpointCandidates(rawPortal string) ([]string, error) {

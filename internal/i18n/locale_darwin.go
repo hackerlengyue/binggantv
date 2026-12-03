@@ -7,21 +7,40 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
+type darwinLocaleCacheEntry struct {
+	locale string
+}
+
 var (
-	darwinLocaleOnce sync.Once
-	darwinLocaleVal  string
+	darwinLocaleCache        atomic.Pointer[darwinLocaleCacheEntry]
+	darwinLocaleMu           sync.Mutex
+	readDarwinSystemLocaleFn = readDarwinSystemLocale
 )
 
 // platformSystemLocale reads macOS user preferred language / locale directly from
 // NSGlobalDomain so GUI launches (where LC_ALL and LANG are unset) honor System Settings.
 func platformSystemLocale() string {
-	darwinLocaleOnce.Do(func() {
-		darwinLocaleVal = readDarwinSystemLocale()
-	})
-	return darwinLocaleVal
+	if cached := darwinLocaleCache.Load(); cached != nil {
+		return cached.locale
+	}
+	darwinLocaleMu.Lock()
+	defer darwinLocaleMu.Unlock()
+	if cached := darwinLocaleCache.Load(); cached != nil {
+		return cached.locale
+	}
+	locale := readDarwinSystemLocaleFn()
+	darwinLocaleCache.Store(&darwinLocaleCacheEntry{locale: locale})
+	return locale
+}
+
+func invalidatePlatformLocaleCache() {
+	darwinLocaleMu.Lock()
+	darwinLocaleCache.Store(nil)
+	darwinLocaleMu.Unlock()
 }
 
 func readDarwinSystemLocale() string {

@@ -33,7 +33,9 @@ import (
 	"golang.org/x/text/encoding/charmap"
 	"golang.org/x/text/encoding/htmlindex"
 	"golang.org/x/text/encoding/ianaindex"
+	"golang.org/x/text/encoding/japanese"
 	"golang.org/x/text/encoding/simplifiedchinese"
+	"golang.org/x/text/encoding/traditionalchinese"
 
 	"binggantv/internal/parser/m3u"
 	"binggantv/internal/source"
@@ -540,15 +542,240 @@ func decodeCaptionBytes(raw []byte, charset string) string {
 	if utf8.Valid(raw) {
 		return string(raw)
 	}
-	if hasGB18030CaptionEvidence(raw) {
-		if decoded, err := simplifiedchinese.GB18030.NewDecoder().Bytes(raw); err == nil && isLegibleCaptionText(decoded) {
-			return strings.TrimPrefix(string(decoded), "\ufeff")
-		}
-	}
-	if decoded, err := charmap.Windows1252.NewDecoder().Bytes(raw); err == nil && isLegibleCaptionText(decoded) {
-		return string(decoded)
+	return decodeLegacyCaptionBytes(raw)
+}
+
+// decodeLegacyCaptionBytes chooses a reading for an unlabeled, non-UTF-8
+// caption by decoding the whole document with every supported legacy encoding
+// and keeping the candidate whose byte structure and characters are plausible.
+//
+// A single two-byte sequence proves nothing: the Windows-1252 reading of
+// "\u00a1\u00c1nimo!" (A1 C1) is also a valid GBK pair, the GBK reading of a Big5 note is
+// often valid, and Shift-JIS text reads as plausible (if rare) GB18030
+// ideographs. The decision therefore looks at the document as a whole. Full
+// width kana are decisive for Shift-JIS, an unreadable GB18030 candidate points
+// at Big5, strong GB2312/GB18030 structures stand on their own, and a GBK
+// extension pair is accepted only when the Windows-1252 reading is implausible
+// mojibake rather than Western prose.
+func decodeLegacyCaptionBytes(raw []byte) string {
+	gb, gbOK := decodeLegacyCaptionCandidate(simplifiedchinese.GB18030, raw)
+	big5, big5OK := decodeLegacyCaptionCandidate(traditionalchinese.Big5, raw)
+	sjis, sjisOK := decodeLegacyCaptionCandidate(japanese.ShiftJIS, raw)
+	win, winOK := decodeLegacyCaptionCandidate(charmap.Windows1252, raw)
+	winPlausible := winOK && plausibleWindows1252CaptionText(win)
+	switch {
+	case sjisOK && captionKanaDominates(sjis):
+		return strings.TrimPrefix(sjis, "\ufeff")
+	case big5OK && hasCaptionHan(big5) && (!(gbOK && hasCaptionHan(gb)) || hasCaptionKana(gb)):
+		return strings.TrimPrefix(big5, "\ufeff")
+	case gbOK && (hasGB18030CaptionEvidence(raw) ||
+		hasGB18030CaptionPairEvidence(raw) && !winPlausible):
+		return strings.TrimPrefix(gb, "\ufeff")
+	case winPlausible:
+		return win
+	case gbOK && hasCaptionHan(gb):
+		return strings.TrimPrefix(gb, "\ufeff")
+	case big5OK && hasCaptionHan(big5):
+		return strings.TrimPrefix(big5, "\ufeff")
+	case winOK:
+		return win
 	}
 	return string(raw)
+}
+
+// decodeLegacyCaptionCandidate decodes raw with one legacy encoding and rejects
+// a reading that produced replacement characters, controls or private-use
+// runes. A decoder does not report those as errors, so the decoded text is the
+// only signal that the bytes did not belong to this encoding.
+func decodeLegacyCaptionCandidate(enc encoding.Encoding, raw []byte) (string, bool) {
+	decoded, err := enc.NewDecoder().Bytes(raw)
+	if err != nil || !isLegibleCaptionText(decoded) {
+		return "", false
+	}
+	return string(decoded), true
+}
+
+// hasCaptionHan reports whether decoded contains a Han ideograph. Kana and
+// fullwidth punctuation do not count, so a GB18030 reading of Big5 text (whose
+// kana rows decode to hiragana) never stands in for Chinese.
+func hasCaptionHan(decoded string) bool {
+	return strings.ContainsFunc(decoded, func(r rune) bool { return unicode.Is(unicode.Han, r) })
+}
+
+// isCaptionKana reports fullwidth Japanese kana. Halfwidth katakana is not
+// included: it is what a Chinese GBK pair usually becomes under Shift-JIS, so
+// counting it would make every legacy Chinese caption look Japanese.
+func isCaptionKana(r rune) bool {
+	return r >= 0x3041 && r <= 0x309f || r >= 0x30a1 && r <= 0x30ff || r >= 0x31f0 && r <= 0x31ff
+}
+
+func hasCaptionKana(decoded string) bool {
+	return strings.ContainsFunc(decoded, isCaptionKana)
+}
+
+// captionKanaDominates reports a coherent Japanese reading: at least two kana
+// and kana making up at least half of the non-ASCII text. One stray kana in an
+// otherwise Chinese document must not select Shift-JIS.
+func captionKanaDominates(decoded string) bool {
+	kana, nonASCII := 0, 0
+	for _, r := range decoded {
+		if r > 0x7e {
+			nonASCII++
+		}
+		if isCaptionKana(r) {
+			kana++
+		}
+	}
+	return kana >= 2 && kana*2 >= nonASCII
+}
+
+// plausibleWindows1252CaptionText reports whether decoded looks like Western
+// prose rather than the output of reading CJK bytes as Windows-1252. The
+// Windows-1252 symbol block (\u0192, \u02c6, \u02dc, \u00a4 and their neighbours) is typical of
+// mojibake and is rejected; the euro sign, smart quotes, dashes, ellipsis,
+// bullets and the Latin-1 letters and punctuation are ordinary caption text
+// only when they appear in plausible context rather than isolated mojibake
+// clusters such as "1‚€" (GBK "1個").
+func plausibleWindows1252CaptionText(decoded string) bool {
+	runes := []rune(decoded)
+	for _, r := range runes {
+		if !isAllowedWindows1252CaptionRune(r) {
+			return false
+		}
+	}
+	for i := 0; i < len(runes); {
+		if !isWin1252NonASCIIPunctOrSymbol(runes[i]) {
+			i++
+			continue
+		}
+		j := i + 1
+		for j < len(runes) && isWin1252NonASCIIPunctOrSymbol(runes[j]) {
+			j++
+		}
+		if !plausibleWin1252PunctSymbolCluster(runes, i, j) {
+			return false
+		}
+		i = j
+	}
+	return true
+}
+
+func isAllowedWindows1252CaptionRune(r rune) bool {
+	switch {
+	case r == '\r' || r == '\n' || r == '\t':
+		return true
+	case r >= 0x20 && r <= 0x7e:
+		return true
+	case r >= 0xc0 && r <= 0xff: // Latin-1 letters plus × (0xd7) and ÷ (0xf7).
+		return true
+	case r == 0xa1 || r == 0xa2 || r == 0xa3 || r == 0xa5 || r == 0xa7 ||
+		r == 0xa9 || r == 0xaa || r == 0xab || r == 0xae ||
+		r == 0xb0 || r == 0xb1 || r == 0xb2 || r == 0xb3 || r == 0xb5 ||
+		r == 0xb7 || r == 0xb9 || r == 0xba || r == 0xbb ||
+		r == 0xbc || r == 0xbd || r == 0xbe || r == 0xbf:
+		return true
+	case r == 0x20ac: // €
+		return true
+	case r == 0x2018 || r == 0x2019 || r == 0x201a || r == 0x201c || r == 0x201d || r == 0x201e:
+		return true
+	case r == 0x2013 || r == 0x2014 || r == 0x2026 || r == 0x2022 || r == 0x2122:
+		return true
+	case r == 0x0152 || r == 0x0153 || r == 0x0160 || r == 0x0161 || r == 0x017d || r == 0x017e || r == 0x0178:
+		return true
+	default:
+		return false
+	}
+}
+
+func isWin1252NonASCIIPunctOrSymbol(r rune) bool {
+	return r > 0x7e && !unicode.IsLetter(r)
+}
+
+func isWin1252OpenQuote(r rune) bool {
+	return r == 0x2018 || r == 0x201c || r == 0x201a || r == 0x201e || r == 0x00ab
+}
+
+func isWin1252CloseQuote(r rune) bool {
+	return r == 0x2019 || r == 0x201d || r == 0x00bb
+}
+
+func isWin1252Dash(r rune) bool {
+	return r == 0x2013 || r == 0x2014
+}
+
+func isWin1252Inverted(r rune) bool {
+	return r == 0x00a1 || r == 0x00bf
+}
+
+func isWin1252Currency(r rune) bool {
+	return r == 0x20ac || r == 0x00a3 || r == 0x00a5 || r == 0x00a2
+}
+
+func isWin1252NumericSuffix(r rune) bool {
+	return r == 0x00b0 || r == 0x00b2 || r == 0x00b3 || r == 0x00b9 ||
+		r == 0x00bc || r == 0x00bd || r == 0x00be
+}
+
+// plausibleWin1252PunctSymbolCluster checks a maximal contiguous run of
+// non-ASCII punctuation/symbol runes in context. Low-9 quotes (‚ „) only open
+// Western quotations (never directly after a word/digit or ending a line), and
+// multi-rune clusters must consist of natural Western typographic pairs.
+func plausibleWin1252PunctSymbolCluster(runes []rune, start, end int) bool {
+	if end-start > 3 {
+		return false
+	}
+	for k := start; k < end; k++ {
+		if runes[k] == 0x201a || runes[k] == 0x201e {
+			if k > 0 && (unicode.IsLetter(runes[k-1]) || unicode.IsDigit(runes[k-1])) {
+				return false
+			}
+			if k+1 >= len(runes) || unicode.IsSpace(runes[k+1]) {
+				return false
+			}
+			right := runes[k+1]
+			if isWin1252Currency(right) && (k+2 >= len(runes) || !unicode.IsDigit(runes[k+2])) {
+				return false
+			}
+		}
+	}
+	for k := start; k+1 < end; k++ {
+		var prev, next rune
+		if k > 0 {
+			prev = runes[k-1]
+		}
+		if k+2 < len(runes) {
+			next = runes[k+2]
+		}
+		if !plausibleWin1252PunctPair(runes[k], runes[k+1], prev, next) {
+			return false
+		}
+	}
+	return true
+}
+
+func plausibleWin1252PunctPair(a, b, prev, next rune) bool {
+	switch {
+	case a == 0x2026 && (isWin1252CloseQuote(b) || b == 0x2018 || b == 0x201c || isWin1252Dash(b)):
+		return true
+	case isWin1252OpenQuote(a) && (b == 0x2026 || isWin1252Inverted(b) || isWin1252OpenQuote(b)):
+		return true
+	case isWin1252Dash(a) && (isWin1252OpenQuote(b) || b == 0x2026 || isWin1252Inverted(b)):
+		return true
+	case (isWin1252CloseQuote(a) || a == 0x2018 || a == 0x201c) && (isWin1252Dash(b) || isWin1252CloseQuote(b)):
+		return true
+	case isWin1252Inverted(a) && isWin1252OpenQuote(b):
+		return true
+	case isWin1252OpenQuote(a) && isWin1252Currency(b) && unicode.IsDigit(next):
+		return true
+	case (isWin1252Currency(a) || isWin1252NumericSuffix(a)) && unicode.IsDigit(prev) &&
+		(isWin1252CloseQuote(b) || b == 0x2026 || isWin1252Dash(b)):
+		return true
+	case (a == 0x2122 || a == 0x00ae) && (unicode.IsLetter(prev) || unicode.IsDigit(prev)) &&
+		(isWin1252CloseQuote(b) || b == 0x2026 || isWin1252Dash(b)):
+		return true
+	default:
+		return false
+	}
 }
 
 func decodeUTF16Caption(raw []byte, order binary.ByteOrder) string {
@@ -636,23 +863,97 @@ func detectBOMlessCaptionUTF16(raw []byte) (binary.ByteOrder, bool) {
 
 // A GBK lead byte paired with an ASCII letter can also be a Windows-1252
 // accent or quote followed by an ordinary letter. Look for stronger evidence
-// or a standalone pair before replacing the original bytes with a legacy decode.
+// before replacing the original bytes with a legacy decode.
+//
+// Windows-1252 subtitles routinely contain single high bytes (0x80 is the euro
+// sign, 0x85/0x91-0x97 are ellipsis, quotes and dashes) and pairs such as
+// "…”" or "café…". Every one of those byte pairs decodes as a valid
+// two-byte GB18030 ideograph, so treating any adjacent high bytes as GB18030
+// evidence silently turns Western text into CJK mojibake.
+//
+// Strong evidence is a structure a Windows-1252 document cannot produce: a
+// byte undefined in Windows-1252, a complete four-byte GB18030 sequence, a
+// GB2312 ideograph pair (lead 0xB0..0xF7, trail 0xA1..0xFE), or a GBK ideograph
+// with an ASCII trail that cannot continue a Latin word ("語" but not "Ça").
+// GBK extension pairs such as 83 C9 / 82 80 ("兩個") are handled separately:
+// they are also a Windows-1252 symbol pair, so they only count when that
+// reading is implausible.
 func hasGB18030CaptionEvidence(raw []byte) bool {
-	for i, lead := range raw {
+	for i := 0; i < len(raw); i++ {
+		lead := raw[i]
 		switch lead {
-		case 0x80, 0x81, 0x8d, 0x8f, 0x90, 0x9d:
-			// The euro sign is shared. The other bytes are undefined in Windows-1252.
+		case 0x81, 0x8d, 0x8f, 0x90, 0x9d:
+			// Undefined in Windows-1252, so these bytes only occur in GBK/GB18030 text.
 			return true
 		}
-		if lead >= 0x81 && lead < 0xff && i+1 < len(raw) {
-			trail := raw[i+1]
-			if trail >= 0x80 || (trail >= '0' && trail <= '9') {
-				return true
-			}
-			if trail >= 0x40 && trail < 0x7f && (i == 0 || raw[i-1] <= ' ') && (i+2 == len(raw) || raw[i+2] <= ' ') {
-				return true
-			}
+		if lead < 0x81 || lead == 0xff || i+1 >= len(raw) {
+			continue
 		}
+		trail := raw[i+1]
+		if trail >= '0' && trail <= '9' {
+			// A four-byte GB18030 sequence is lead, digit, lead, digit. A lone
+			// digit after a lead is neither a GBK pair nor a Windows-1252
+			// letter-plus-digit ("N°2") worth re-decoding.
+			if i+3 < len(raw) && raw[i+2] >= 0x81 && raw[i+2] <= 0xfe &&
+				raw[i+3] >= '0' && raw[i+3] <= '9' {
+				return true
+			}
+			continue
+		}
+		// Common GB2312/GBK ideographs pair a lead in 0xB0..0xF7 with a trail
+		// in 0xA1..0xFE. Windows-1252 reaches this pair only with an unusual
+		// adjacent accent pair, so it is strong evidence. The 0xA1..0xAF rows
+		// are GBK symbols, Greek and Cyrillic, which Windows-1252 text can
+		// reproduce ("¡Ánimo!"), so they are not counted here.
+		if lead >= 0xb0 && lead <= 0xf7 && trail >= 0xa1 && trail <= 0xfe {
+			return true
+		}
+		// Two adjacent GBK Han extension pairs can look like alternating
+		// Latin-1 accents and Windows-1252 extensions (電話 reads as ëŠÔ’).
+		// Require an extended letter in that pattern so ordinary smart
+		// punctuation adjoining an accented letter is still plausible.
+		if i+3 < len(raw) && lead >= 0xb0 && lead <= 0xf7 &&
+			trail >= 0x80 && trail <= 0x9f &&
+			raw[i+2] >= 0xb0 && raw[i+2] <= 0xf7 &&
+			raw[i+3] >= 0x80 && raw[i+3] <= 0x9f &&
+			(unicode.IsLetter(charmap.Windows1252.DecodeByte(trail)) ||
+				unicode.IsLetter(charmap.Windows1252.DecodeByte(raw[i+3]))) {
+			return true
+		}
+		// A standalone GBK pair with an ASCII trail (for example "語") is
+		// delimited by whitespace on both sides. The same bytes inside an
+		// ASCII word are a Windows-1252 accent or quote ("don’t"), and a
+		// lowercase trail is a natural accented word start ("Ça va"), so only
+		// an uppercase letter or a symbol counts here.
+		if trail >= 0x40 && trail < 0x7f && (trail < 'a' || trail > 'z') &&
+			(i == 0 || raw[i-1] <= ' ') &&
+			(i+2 == len(raw) || raw[i+2] <= ' ') {
+			return true
+		}
+	}
+	return false
+}
+
+// hasGB18030CaptionPairEvidence reports a valid two-byte GB18030 pair without
+// deciding what it means: the same bytes are a GBK extension ideograph
+// ("兩個") or a Western accented word or symbol pair. The caller accepts this
+// softer evidence only when the Windows-1252 reading is implausible.
+func hasGB18030CaptionPairEvidence(raw []byte) bool {
+	for i := 0; i < len(raw); i++ {
+		lead := raw[i]
+		if lead < 0x81 || lead == 0xff || i+1 >= len(raw) {
+			continue
+		}
+		trail := raw[i+1]
+		if trail < 0x40 || trail == 0x7f || trail == 0xff {
+			continue
+		}
+		if trail >= '0' && trail <= '9' {
+			// A lone digit after a lead belongs to neither a GBK pair nor a
+			// Western accent; four-byte sequences are strong evidence above.
+			continue
+		}
+		return true
 	}
 	return false
 }
@@ -1430,6 +1731,11 @@ func StreamEmbeddedSubtitlesWithOptions(
 	trackIdx int,
 	onCue func(Cue),
 ) error {
+	// Defensive default, matching FetchSubtitleFromURL and the punctuation
+	// helper: a nil context must not panic inside WithCancel or ctx.Err().
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if trackIdx < 0 {
 		return errors.New("provide a non-negative subtitle track index")
 	}

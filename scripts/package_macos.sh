@@ -586,34 +586,118 @@ check_native_module() {
 	check_native_links "$frameworks"
 }
 
+# macho_archs prints the space-separated architecture names carried by a Mach-O
+# file (using lipo -archs when available and falling back to otool -arch all -hv),
+# or prints nothing if the file is not a Mach-O image.
+macho_archs() {
+	local file="$1" archs=""
+	if command -v lipo >/dev/null 2>&1; then
+		archs="$(lipo -archs "$file" 2>/dev/null)" || archs=""
+		if [[ -n "$archs" ]]; then
+			printf '%s\n' "$archs"
+			return 0
+		fi
+	fi
+	if command -v otool >/dev/null 2>&1; then
+		archs="$(otool -arch all -hv "$file" 2>/dev/null | awk '
+			/^MH_MAGIC/ {
+				arch = tolower($2)
+				if (arch == "arm64" && tolower($3) ~ /^(e|arm64e)$/) arch = "arm64e"
+				if (!seen[arch]++) out = (out == "" ? arch : out " " arch)
+			}
+			END { if (out != "") print out }
+		')" || archs=""
+		if [[ -n "$archs" ]]; then
+			printf '%s\n' "$archs"
+			return 0
+		fi
+	fi
+	return 1
+}
+
+# macho_default_slice prints the real architecture name for a thin Mach-O file,
+# or "default" when the image is universal or its architecture cannot be read.
+macho_default_slice() {
+	local file="$1" archs=""
+	archs="$(macho_archs "$file")" || archs=""
+	if [[ -n "$archs" && "$archs" != *" "* ]]; then
+		printf '%s\n' "$archs"
+		return 0
+	fi
+	printf 'default\n'
+}
+
+# slice_in_archs reports whether SLICE can be loaded by an executable carrying
+# the space-separated architectures in ARCHS. Empty ARCHS or "default" fails
+# open to checking the slice so an uninspected executable never skips checks.
+slice_in_archs() {
+	local slice="$1" archs="$2"
+	if [[ -z "$archs" || "$slice" == "default" ]]; then
+		return 0
+	fi
+	case " $archs " in
+	*" $slice "*) return 0 ;;
+	esac
+	if [[ "$slice" == "arm64" ]]; then
+		case " $archs " in
+		*" arm64e "*) return 0 ;;
+		esac
+	fi
+	return 1
+}
+
 # otool_dependency_lines prints the libraries a Mach-O file links to, one per
 # line, tagged with the architecture slice that links them as "slice<TAB>path".
-# Every arch slice has its own unindented header (with an "(architecture ...)"
-# suffix on universal files); dependency lines are indented and end in
-# "(compatibility version ...)", so this inspects all slices and keeps paths
-# with spaces intact. otool's "is not an object file" note for resource files
-# is unindented and therefore ignored. Returns nonzero when otool itself fails,
-# so callers can fail closed in strict mode instead of mistaking a failed
-# inspection for a clean one.
+# It reads the load commands instead of `otool -L`: -L also prints the file's
+# own LC_ID_DYLIB install name as its first entry, and that is not a
+# dependency (a framework whose ID is "@rpath/Foo.framework/..." would
+# otherwise be reported as an unbundled dependency of itself). Every arch slice
+# has its own unindented header (with an "(architecture ...)" suffix on
+# universal files); thin binaries have their header resolved to their actual
+# architecture via macho_default_slice so slices never cross-match. A dependency
+# is the "name ... (offset ...)" line that follows LC_LOAD_DYLIB,
+# LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB, LC_LOAD_UPWARD_DYLIB or
+# LC_LAZY_LOAD_DYLIB, so this inspects all slices and keeps paths with spaces
+# intact. otool's "is not an object file" note for resource files is unindented
+# and does not end in a colon, so it is ignored.
+# Returns nonzero when otool itself fails, so callers can fail closed in strict
+# mode instead of mistaking a failed inspection for a clean one.
 otool_dependency_lines() {
-	local file="$1" out
-	if ! out="$(otool -arch all -L "$file" 2>&1)"; then
+	local file="$1" out default_slice
+	if ! out="$(otool -arch all -l "$file" 2>&1)"; then
 		printf '%s\n' "$out" >&2
 		return 1
 	fi
+	default_slice="$(macho_default_slice "$file")"
 	printf '%s\n' "$out" |
-		awk '
+		awk -v default_slice="$default_slice" '
+			BEGIN {
+				slice = default_slice
+				cmd = ""
+			}
 			/^[^[:space:]]/ {
-				slice = "default"
-				if (match($0, / \(architecture [^)]*\):$/)) {
-					slice = substr($0, RSTART + 15, RLENGTH - 17)
+				if ($0 ~ /:$/) {
+					slice = default_slice
+					if (match($0, / \(architecture [^)]*\):$/)) {
+						slice = substr($0, RSTART + 15, RLENGTH - 17)
+					}
 				}
+				cmd = ""
 				next
 			}
-			/^[[:space:]]/ {
-				sub(/^[[:space:]]+/, "")
-				sub(/ \(compatibility version .*\)$/, "")
-				printf "%s\t%s\n", slice, $0
+			/^[[:space:]]+cmd / {
+				cmd = $0
+				sub(/^[[:space:]]+cmd /, "", cmd)
+				next
+			}
+			/^[[:space:]]+name .* \(offset [0-9]+\)$/ {
+				if (cmd != "LC_LOAD_DYLIB" && cmd != "LC_LOAD_WEAK_DYLIB" &&
+					cmd != "LC_REEXPORT_DYLIB" && cmd != "LC_LOAD_UPWARD_DYLIB" &&
+					cmd != "LC_LAZY_LOAD_DYLIB") next
+				dep = $0
+				sub(/^[[:space:]]+name /, "", dep)
+				sub(/ \(offset [0-9]+\)$/, "", dep)
+				printf "%s\t%s\n", slice, dep
 			}
 		'
 }
@@ -622,20 +706,28 @@ otool_dependency_lines() {
 # "slice<TAB>path", one per line. The slice tag matters: dyld resolves an
 # @rpath dependency against the LC_RPATH entries of the slice that carries the
 # dependency, so pooling them across slices would accept a library the loader
-# cannot find. Only a "path ... (offset ...)" line that follows "cmd LC_RPATH"
-# is a runpath; other load commands carry "name ... (offset ...)" lines.
-# Returns nonzero when otool cannot inspect the file.
+# cannot find. Thin binaries are tagged with their real architecture via
+# macho_default_slice so a thin ARM executable never lends its runpath to an
+# x86_64 slice of a universal dylib. Only a "path ... (offset ...)" line that
+# follows "cmd LC_RPATH" is a runpath; other load commands carry
+# "name ... (offset ...)" lines. Returns nonzero when otool cannot inspect the
+# file.
 otool_runpaths() {
-	local file="$1" out
+	local file="$1" out default_slice
 	if ! out="$(otool -arch all -l "$file" 2>&1)"; then
 		printf '%s\n' "$out" >&2
 		return 1
 	fi
+	default_slice="$(macho_default_slice "$file")"
 	printf '%s\n' "$out" |
-		awk '
+		awk -v default_slice="$default_slice" '
+			BEGIN {
+				slice = default_slice
+				cmd = ""
+			}
 			/^[^[:space:]]/ {
 				if ($0 ~ /:$/) {
-					slice = "default"
+					slice = default_slice
 					if (match($0, / \(architecture [^)]*\):$/)) {
 						slice = substr($0, RSTART + 15, RLENGTH - 17)
 					}
@@ -725,8 +817,9 @@ expand_runpath() {
 # runpath_resolves_in_bundle SLICE SUFFIX BINARY_DIR APP_BUNDLE APP_CANONICAL
 # RPATH_LINES reports whether joining SUFFIX to one of the LC_RPATH entries for
 # SLICE yields a canonical file inside the app bundle. RPATH_LINES is
-# otool_runpaths output; entries of other architecture slices do not count,
-# because dyld only searches the slice that carries the dependency.
+# otool_runpaths output (with thin images resolved to their real architecture);
+# entries of other architecture slices never count, because dyld only searches
+# the slice that carries the dependency.
 runpath_resolves_in_bundle() {
 	local slice="$1" suffix="$2" binary_dir="$3" app_bundle="$4" app_canonical="$5" rpath_lines="$6"
 	local entry_slice rpath expanded resolved
@@ -744,16 +837,19 @@ runpath_resolves_in_bundle() {
 	return 1
 }
 
-# rpath_dependency_in_bundle SLICE DEP FILE APP_BUNDLE APP_CANONICAL reports
-# whether an @rpath dependency resolves, the way dyld does, to a canonical file
-# inside the app bundle: the complete @rpath suffix is joined to every
-# LC_RPATH entry of the dependency's own matching architecture slice, and the
-# result must exist inside the bundle. Contents/Frameworks is deliberately not
-# searched on its own: a same-named file there only counts when an LC_RPATH
-# actually points at it. Returns 0 when resolved, 1 when not, and 2 when the
-# binary's LC_RPATH entries cannot be inspected.
+# rpath_dependency_in_bundle SLICE DEP FILE APP_BUNDLE APP_CANONICAL
+# EXEC_RPATH_LINES reports whether an @rpath dependency resolves, the way dyld
+# does, to a canonical file inside the app bundle: the complete @rpath suffix is
+# joined to every LC_RPATH entry of the dependency's own matching architecture
+# slice, then to the main executable's entries for the same slice, because dyld
+# also searches the run paths of the images that loaded the dependency up to the
+# main executable. EXEC_RPATH_LINES is otool_runpaths output for the main
+# executable and may be empty. Contents/Frameworks is deliberately not searched
+# on its own: a same-named file there only counts when an LC_RPATH actually
+# points at it. Returns 0 when resolved, 1 when not, and 2 when the binary's
+# LC_RPATH entries cannot be inspected.
 rpath_dependency_in_bundle() {
-	local slice="$1" dep="$2" file="$3" app_bundle="$4" app_canonical="$5"
+	local slice="$1" dep="$2" file="$3" app_bundle="$4" app_canonical="$5" exec_rpath_lines="${6:-}"
 	local suffix runpaths
 
 	suffix="${dep#@rpath/}"
@@ -762,6 +858,10 @@ rpath_dependency_in_bundle() {
 	fi
 	if runpath_resolves_in_bundle "$slice" "$suffix" "$(dirname "$file")" \
 		"$app_bundle" "$app_canonical" "$runpaths"; then
+		return 0
+	fi
+	if [[ -n "$exec_rpath_lines" ]] && runpath_resolves_in_bundle "$slice" "$suffix" \
+		"$app_bundle/Contents/MacOS" "$app_bundle" "$app_canonical" "$exec_rpath_lines"; then
 		return 0
 	fi
 	return 1
@@ -773,6 +873,7 @@ rpath_dependency_in_bundle() {
 check_native_links() {
 	local frameworks="$1"
 	local app_bundle app_canonical file deps dep slice status issues=0
+	local app_exec="" exec_name="" exec_runpaths="" exec_archs="" expanded="" resolved=""
 
 	if ! command -v otool >/dev/null 2>&1; then
 		if [[ "${REQUIRE_PORTABLE_BUNDLE:-0}" == "1" ]]; then
@@ -786,6 +887,27 @@ check_native_links() {
 	app_bundle="$(dirname "$(dirname "$frameworks")")"
 	app_canonical="$(cd -P -- "$app_bundle" 2>/dev/null && pwd -P)" || app_canonical=""
 
+	# dyld resolves an @rpath dependency against the run paths of the image
+	# that loads it and of the images that loaded that image, up to the main
+	# executable. The executable's LC_RPATH entries are the part of that chain
+	# a framework binary cannot see in its own load commands, so collect them
+	# once and use them as a fallback. The executable name comes from
+	# CFBundleExecutable when the plist is already readable, otherwise from the
+	# name this script builds.
+	if [[ -r "$app_bundle/Contents/Info.plist" && -x /usr/libexec/PlistBuddy ]]; then
+		exec_name="$(/usr/libexec/PlistBuddy -c "Print :CFBundleExecutable" "$app_bundle/Contents/Info.plist" 2>/dev/null)" || exec_name=""
+	fi
+	if [[ -z "$exec_name" ]]; then
+		exec_name="$APP_NAME"
+	fi
+	if [[ -f "$app_bundle/Contents/MacOS/$exec_name" ]]; then
+		app_exec="$app_bundle/Contents/MacOS/$exec_name"
+		exec_archs="$(macho_archs "$app_exec")" || exec_archs=""
+		if ! exec_runpaths="$(otool_runpaths "$app_exec")"; then
+			exec_runpaths=""
+		fi
+	fi
+
 	while IFS= read -r -d '' file; do
 		if ! deps="$(otool_dependency_lines "$file")"; then
 			if [[ "${REQUIRE_PORTABLE_BUNDLE:-0}" == "1" ]]; then
@@ -796,11 +918,32 @@ check_native_links() {
 			continue
 		fi
 		while IFS=$'\t' read -r slice dep; do
+			# Check only slices reachable from the packaged executable so an
+			# unexecuted slice (e.g. x86_64 in a universal dylib beside a thin
+			# arm64 executable) neither borrows another slice's runpath nor
+			# triggers false positives/negatives.
+			if [[ -n "$exec_archs" ]] && ! slice_in_archs "$slice" "$exec_archs"; then
+				continue
+			fi
 			case "$dep" in
-			"" | @executable_path/* | @loader_path/* | /usr/lib/* | /System/*) continue ;;
+			"" | /usr/lib/* | /System/*) continue ;;
+			@executable_path | @executable_path/* | @loader_path | @loader_path/*)
+				# dyld honors these without an LC_RPATH, so they must point at
+				# a real file inside the bundle; skipping them let a dylib
+				# reference a Homebrew library through @loader_path and still
+				# pass the portability check.
+				expanded="$(expand_runpath "$dep" "$(dirname "$file")" "$app_bundle")"
+				resolved=""
+				if [[ -n "$expanded" ]] && resolved="$(canonical_path "$expanded")" &&
+					path_within_bundle "$resolved" "$app_canonical"; then
+					continue
+				fi
+				warn "$(basename "$file") needs $dep, which does not resolve to a bundled file"
+				issues=$((issues + 1))
+				;;
 			@rpath/*)
 				status=0
-				rpath_dependency_in_bundle "$slice" "$dep" "$file" "$app_bundle" "$app_canonical" || status=$?
+				rpath_dependency_in_bundle "$slice" "$dep" "$file" "$app_bundle" "$app_canonical" "$exec_runpaths" || status=$?
 				if ((status == 0)); then
 					continue
 				fi

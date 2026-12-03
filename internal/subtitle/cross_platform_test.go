@@ -95,6 +95,40 @@ func TestWindowsDottedBinaryNamesAndWhisperShims(t *testing.T) {
 	}
 }
 
+// TestASRWindowsDevicePathPrefix pins Wave-6 W6-4C P3-3: a slash-spelled
+// device path such as "//./C:/models/model.onnx" was not recognized as a
+// device path, so windows.FullPath canonicalized it to "\\\\.\\C:\\..." and the
+// UNC branch rewrote it to "\\?\UNC\.\C:\...". Both separator spellings must be
+// recognized before and after expansion; a real UNC share must still look like
+// one.
+func TestASRWindowsDevicePathPrefix(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		want bool
+	}{
+		{`\\.\C:\models\model.onnx`, true},
+		{`\\?\C:\models\model.onnx`, true},
+		{`\??\C:\models\model.onnx`, true},
+		{`\\?\UNC\server\share\model.onnx`, true},
+		{`//./C:/models/model.onnx`, true},
+		{`//?/C:/models/model.onnx`, true},
+		{`//??/C:/models/model.onnx`, true},
+		{`/??/C:/models/model.onnx`, true},
+		{`\\server\share\models\model.onnx`, false},
+		{`//server/share/models/model.onnx`, false},
+		{`C:\models\model.onnx`, false},
+		{`C:/models/model.onnx`, false},
+		{`models/model.onnx`, false},
+		{`\\`, false},
+		{`//`, false},
+		{`.`, false},
+	} {
+		if got := asrWindowsPathHasDevicePrefix(tc.path); got != tc.want {
+			t.Errorf("asrWindowsPathHasDevicePrefix(%q) = %v, want %v", tc.path, got, tc.want)
+		}
+	}
+}
+
 func TestSherpaTranscribesJSONFromEitherStream(t *testing.T) {
 	for _, kind := range []string{asrSherpa, asrSherpaOffline} {
 		t.Run(kind, func(t *testing.T) {
@@ -219,5 +253,40 @@ func TestBuiltinTranslationIgnoresStaleCustomSettings(t *testing.T) {
 				t.Errorf("translation = %q, %v", got, err)
 			}
 		})
+	}
+}
+
+func TestASRDirectoryCaseSensitivityClassification(t *testing.T) {
+	// A completed query with the case-sensitive bit is sensitive; a completed
+	// query without it is insensitive; a failed query must be unknown so the
+	// identity fallback runs instead of merging case-only spellings.
+	cases := []struct {
+		name    string
+		flags   uint32
+		queryOK bool
+		want    asrDirCaseSensitivity
+	}{
+		{"sensitive", asrDirCaseSensitiveFlag, true, asrCaseSensitive},
+		{"insensitive", 0, true, asrCaseInsensitive},
+		{"other flags do not imply sensitivity", 0xfffffffe, true, asrCaseInsensitive},
+		{"failed query is unknown", asrDirCaseSensitiveFlag, false, asrCaseUnknown},
+		{"failed query with zero flags is unknown", 0, false, asrCaseUnknown},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := asrCaseSensitivityFromDirFlags(tc.flags, tc.queryOK); got != tc.want {
+				t.Fatalf("asrCaseSensitivityFromDirFlags(%#x, %v) = %v, want %v", tc.flags, tc.queryOK, got, tc.want)
+			}
+		})
+	}
+
+	// sameASRSlotBase treats unknown conservatively: two missing spellings stay
+	// pinned together rather than being declared distinct. (The one-existing /
+	// one-missing branch cannot be exercised portably: on a case-insensitive
+	// filesystem the "missing" spelling resolves to the same file.)
+	dir := t.TempDir()
+	unknown := func(string) asrDirCaseSensitivity { return asrCaseUnknown }
+	if !sameASRSlotBase(dir, "missing.mp4", "MISSING.mp4", unknown) {
+		t.Fatal("unknown case sensitivity must keep two missing spellings pinned")
 	}
 }
