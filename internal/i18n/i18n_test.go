@@ -9615,7 +9615,7 @@ func TestReview10Regressions(t *testing.T) {
 		if !strings.Contains(formattedBackup, "⁦"+path+"⁩") {
 			t.Errorf("Arabic backup notice did not isolate the path: %q", formattedBackup)
 		}
-		if got := fmt.Sprintf(T("", "已导出备份到 %s"), path); got != "已导出备份到 "+path {
+		if got := fmt.Sprintf(TForLang(LangZhHans, "已导出备份到 %s"), path); got != "已导出备份到 "+path {
 			t.Errorf("zh-Hans backup notice = %q, want the templated path", got)
 		}
 

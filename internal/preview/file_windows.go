@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 
+	"binggantv/internal/store/fileops"
 	"golang.org/x/sys/windows"
 )
 
@@ -72,7 +73,13 @@ func createExclusiveRegularFile(name string) (*os.File, error) {
 }
 
 func openPreviewFileForSync(name string) (*os.File, error) {
-	return openPreviewFileFlags(name, windows.GENERIC_READ|windows.GENERIC_WRITE, windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT)
+	var f *os.File
+	err := fileops.Retry(func() error {
+		var openErr error
+		f, openErr = openPreviewFileFlags(name, windows.GENERIC_READ|windows.GENERIC_WRITE, windows.FILE_ATTRIBUTE_NORMAL|windows.FILE_FLAG_OPEN_REPARSE_POINT)
+		return openErr
+	})
+	return f, err
 }
 
 func thumbFileIdentity(os.FileInfo) (dev, ino uint64, ok bool) {

@@ -1526,7 +1526,10 @@ is_host_abi_library_name() {
 	libstdc++.so | libgcc_s.so | \
 	libGL.so | libGLX.so | libGLdispatch.so | libEGL.so | libOpenGL.so | \
 	libdrm.so | libgbm.so | libvulkan.so | \
-	libX11.so | libX11-xcb.so | libxcb*.so | libXext.so | libXfixes.so | \
+	libX11.so | libX11-xcb.so | libxcb.so | \
+	libxcb-dri2.so | libxcb-dri3.so | libxcb-glx.so | libxcb-present.so | \
+	libxcb-randr.so | libxcb-render.so | libxcb-shm.so | libxcb-sync.so | \
+	libxcb-xfixes.so | libXext.so | libXfixes.so | \
 	libXrender.so | libXrandr.so | libXss.so | libXv.so | libXpresent.so | \
 	libwayland-*.so | libasound.so | libpulse*.so | libpipewire-*.so | \
 	libglib-2.0.so | libgobject-2.0.so | libgmodule-2.0.so | libgio-2.0.so | \

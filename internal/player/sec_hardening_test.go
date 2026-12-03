@@ -69,7 +69,7 @@ func TestSecFix10HLSArgsCarryRemoteProtocolWhitelist(t *testing.T) {
 }
 
 func TestSecFix10HLSArgsLocalInputGetsFileOnlyWhitelist(t *testing.T) {
-	opts := StreamOptions{URL: "/srv/media/movie.mp4", AllowLocalFile: true, cacheHTTPInput: true}
+	opts := StreamOptions{URL: filepath.Join(t.TempDir(), "movie.mp4"), AllowLocalFile: true, cacheHTTPInput: true}
 	args := BuildFFmpegHLSArgs(opts, opts.URL, "seg_%05d.ts", "index.m3u8", false)
 	whitelist, ok := argPair(args, "-protocol_whitelist")
 	if !ok || whitelist != "file,pipe" {

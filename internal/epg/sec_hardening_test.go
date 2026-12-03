@@ -341,6 +341,20 @@ func secSetTempDir(t *testing.T, dir string) {
 	t.Setenv("TEMP", dir)
 }
 
+func secSetPrivateTempDir(t *testing.T, dir string) {
+	t.Helper()
+	secSetTempDir(t, dir)
+	cacheDir := t.TempDir()
+	prevCacheDir := calendarUserCacheDir
+	t.Cleanup(func() { calendarUserCacheDir = prevCacheDir })
+	calendarUserCacheDir = func() (string, error) { return cacheDir, nil }
+	if runtime.GOOS == "windows" {
+		if err := restrictCalendarDir(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func requireSymlink(t *testing.T, target, link string) {
 	t.Helper()
 	err := os.Symlink(target, link)
@@ -379,7 +393,7 @@ func secCalendarProbe() Programme {
 // falls back to a fresh private directory instead.
 func TestSecFixCalendarRejectsSymlinkedDefaultDir(t *testing.T) {
 	base := t.TempDir()
-	secSetTempDir(t, base)
+	secSetPrivateTempDir(t, base)
 
 	victim := filepath.Join(base, "victim")
 	if err := os.Mkdir(victim, 0o700); err != nil {
@@ -461,7 +475,7 @@ func TestSecFixCalendarRejectsWritableDefaultDir(t *testing.T) {
 }
 
 func TestSecFixCalendarPrunesOnlyGeneratedFiles(t *testing.T) {
-	secSetTempDir(t, t.TempDir())
+	secSetPrivateTempDir(t, t.TempDir())
 	shared := filepath.Join(os.TempDir(), defaultCalendarDirName)
 	if err := os.Mkdir(shared, 0o700); err != nil {
 		t.Fatal(err)
@@ -763,7 +777,7 @@ func TestSecHardeningEPGFetchClientInstallsDialGuard(t *testing.T) {
 }
 
 func TestCleanupCalendarPrunesExpiredFallbackExports(t *testing.T) {
-	secSetTempDir(t, t.TempDir())
+	secSetPrivateTempDir(t, t.TempDir())
 	shared := filepath.Join(os.TempDir(), defaultCalendarDirName)
 	if err := os.WriteFile(shared, []byte("occupy default directory name"), 0o600); err != nil {
 		t.Fatal(err)
