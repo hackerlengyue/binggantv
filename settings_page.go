@@ -2348,22 +2348,22 @@ func (a *app) settingsWindowView(c *ui.Context) {
 		}
 	}
 
-	if !resetPerformed && (a.settings != prevSettings || a.collapsed != prevCollapsed || a.sidebarWidth != prevSideW) {
-		inputSettings := a.settings
-		if prevSettings.webdavEndpointURL != a.settings.webdavEndpointURL ||
+	if !resetPerformed &&
+		(prevSettings.webdavEndpointURL != a.settings.webdavEndpointURL ||
 			prevSettings.webdavUsername != a.settings.webdavUsername ||
 			prevSettings.webdavPassword != a.settings.webdavPassword ||
-			prevSettings.webdavRemotePath != a.settings.webdavRemotePath {
-			// WebDAV connection fields are device-local and never enter ui_state_v1. Normalize
-			// the remote path immediately so the field, the persisted value and the request
-			// URL all name the same file.
-			if remote := strings.TrimSpace(a.settings.webdavRemotePath); remote != "" {
-				if normalized, err := store.NormalizeWebDAVRemotePath(remote); err == nil {
-					a.settings.webdavRemotePath = normalized
-				}
-			}
-			a.scheduleWebDAVLocalPersist()
-		}
+			prevSettings.webdavRemotePath != a.settings.webdavRemotePath) {
+		a.scheduleWebDAVLocalPersist()
+		// Exclude device-local edits from the UI settings diff. The snapshots
+		// normalize the remote path while the input retains the user's draft.
+		prevSettings.webdavEndpointURL = a.settings.webdavEndpointURL
+		prevSettings.webdavUsername = a.settings.webdavUsername
+		prevSettings.webdavPassword = a.settings.webdavPassword
+		prevSettings.webdavRemotePath = a.settings.webdavRemotePath
+	}
+
+	if !resetPerformed && (a.settings != prevSettings || a.collapsed != prevCollapsed || a.sidebarWidth != prevSideW) {
+		inputSettings := a.settings
 		// A guarded toggle turned on is a request, not a change: the stored value goes back
 		// to off before anything below persists it or acts on it, and the confirmation is
 		// queued instead. The warning fires whether or not a stream is playing (APTV Ch. 1.5:
@@ -2694,10 +2694,6 @@ func settingsOnlyTextOrNumericChanged(prev, cur uiSettings, prevCollapsed, curCo
 	masked.subOrigTextColor = cur.subOrigTextColor
 	masked.subOrigBgColor = cur.subOrigBgColor
 	masked.subOrigOutlineColor = cur.subOrigOutlineColor
-	masked.webdavEndpointURL = cur.webdavEndpointURL
-	masked.webdavUsername = cur.webdavUsername
-	masked.webdavPassword = cur.webdavPassword
-	masked.webdavRemotePath = cur.webdavRemotePath
 	// Numeric fields
 	masked.playTimeout = cur.playTimeout
 	masked.miniBufferTime = cur.miniBufferTime

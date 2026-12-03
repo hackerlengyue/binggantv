@@ -1289,9 +1289,10 @@ type app struct {
 	// WebDAV sync configuration is device-local: it is persisted under
 	// store.WebDAVLocalSettingKey by a dedicated debounce, never inside ui_state_v1 or a
 	// backup payload. webdavLocalMu guards only the timer/generation, never SQLite I/O.
-	webdavLocalMu    sync.Mutex
-	webdavLocalTimer *time.Timer
-	webdavLocalGen   uint64
+	webdavLocalMu      sync.Mutex
+	webdavLocalTimer   *time.Timer
+	webdavLocalGen     uint64
+	webdavLocalWriteMu sync.Mutex
 	// settingsOpsCtx scopes in-flight Settings probes and WebDAV sync work to the Settings
 	// window lifecycle, so closing Settings cancels a pull before it can commit a restore.
 	settingsOpsCtxMu     sync.Mutex
@@ -2523,6 +2524,8 @@ func (a *app) shutdown() {
 	a.waitShutdownTasks(shutdownTimeout)
 
 	a.memGuard = nil
+	// Commit the last WebDAV edit before closing admission to tracked writes.
+	a.flushWebDAVLocalPersist()
 	// Wait for in-flight tracked store writes (such as backup import) before flushing
 	// any pending sidebar width so the import outcome resolves the restore guard first.
 	storeWriteWait := a.shutdownStoreWriteTimeout
@@ -3431,13 +3434,27 @@ func (a *app) loadWebDAVLocalSettings() {
 		RemotePath:  strings.TrimSpace(legacy.RemotePath),
 	}
 	a.applyWebDAVLocalSettings(local)
-	a.saveWebDAVLocalSettingsSnapshot(a.webdavLocalSnapshot())
+	a.flushWebDAVLocalPersist()
 }
 
-func (a *app) saveWebDAVLocalSettingsSnapshot(local webdavLocalSettings) {
-	if a.store == nil {
+func (a *app) saveWebDAVLocalSettingsSnapshot(local webdavLocalSettings, gen uint64) {
+	a.webdavLocalWriteMu.Lock()
+	defer a.webdavLocalWriteMu.Unlock()
+
+	// A flush may have committed a newer snapshot while this callback waited.
+	a.webdavLocalMu.Lock()
+	if a.webdavLocalGen != gen {
+		a.webdavLocalMu.Unlock()
 		return
 	}
+	a.webdavLocalTimer = nil
+	a.webdavLocalMu.Unlock()
+
+	if !a.beginStoreWrite() {
+		return
+	}
+	defer a.endStoreWrite()
+
 	data, err := json.Marshal(local)
 	if err != nil {
 		return
@@ -3462,21 +3479,13 @@ func (a *app) scheduleWebDAVLocalPersist() {
 	a.webdavLocalGen++
 	gen := a.webdavLocalGen
 	a.webdavLocalTimer = time.AfterFunc(uiStatePersistDebounce, func() {
-		a.webdavLocalMu.Lock()
-		if a.webdavLocalGen != gen {
-			a.webdavLocalMu.Unlock()
-			return
-		}
-		a.webdavLocalTimer = nil
-		a.webdavLocalMu.Unlock()
-		a.saveWebDAVLocalSettingsSnapshot(local)
+		a.saveWebDAVLocalSettingsSnapshot(local, gen)
 	})
 	a.webdavLocalMu.Unlock()
 }
 
-// flushWebDAVLocalPersist writes the latest WebDAV configuration immediately. Settings
-// close, sync actions and restores use it so the device-local value is committed before
-// the window (or the store snapshot it feeds) goes away.
+// flushWebDAVLocalPersist writes the latest WebDAV configuration immediately.
+// Settings close, sync actions and shutdown use it to commit pending edits.
 func (a *app) flushWebDAVLocalPersist() {
 	if a.store == nil {
 		return
@@ -3488,8 +3497,9 @@ func (a *app) flushWebDAVLocalPersist() {
 		a.webdavLocalTimer = nil
 	}
 	a.webdavLocalGen++
+	gen := a.webdavLocalGen
 	a.webdavLocalMu.Unlock()
-	a.saveWebDAVLocalSettingsSnapshot(local)
+	a.saveWebDAVLocalSettingsSnapshot(local, gen)
 }
 
 // settingsOperationsContext returns the lifecycle context shared by Settings probes and
