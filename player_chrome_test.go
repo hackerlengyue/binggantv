@@ -963,6 +963,33 @@ func TestDLNACastPreparationSurvivesOpeningDevicePicker(t *testing.T) {
 	}
 }
 
+func TestDLNAReplacementPreparationSurvivesOpeningDevicePicker(t *testing.T) {
+	tv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer tv.Close()
+
+	ctrl := dlna.NewController(dlna.NewClient(tv.Client()))
+	defer ctrl.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	dev := dlna.Device{ID: "uuid:active-renderer", AVTransportURL: tv.URL}
+	if err := ctrl.Cast(ctx, dev, "News", "https://example.test/live.m3u8", nil, false, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := ctrl.Status(); got.State != dlna.CastCasting || got.DeviceID != dev.ID {
+		t.Fatalf("controller status = %+v, want active cast on %q", got, dev.ID)
+	}
+
+	a := &app{dlnaCtrl: ctrl}
+	preparing := dlna.CastStatus{State: dlna.CastPreparing, DeviceID: "uuid:replacement-renderer"}
+	a.player.dlnaStatus = preparing
+	a.refreshDLNACastStatus()
+	if got := a.player.dlnaStatus; got != preparing {
+		t.Fatalf("picker refresh status = %+v, want %+v", got, preparing)
+	}
+}
+
 func TestPlayerSleepTimerCancelsPendingDLNACast(t *testing.T) {
 	for _, state := range []dlna.CastState{dlna.CastPreparing, dlna.CastConnecting, dlna.CastIdle} {
 		t.Run(string(state), func(t *testing.T) {
@@ -1281,6 +1308,40 @@ func TestPlayerRoutesSpeedTestReportsQueueOverflow(t *testing.T) {
 	want := fmt.Sprintf("有 %d 条线路未能加入测速队列", overflow)
 	if notices := a.scopedNotices; len(notices) != 1 || notices[0].scope != winScopePlayer || notices[0].toast.Title != want {
 		t.Fatalf("queue saturation notice = %+v, want %q in the player", notices, want)
+	}
+}
+
+func TestEPGFetchedDIYPDayKeepsShiftedRowsOutsideBackfill(t *testing.T) {
+	a := &app{}
+	t.Cleanup(a.clearPlayerExtra)
+	today := time.Date(2026, time.January, 12, 0, 0, 0, 0, time.Local)
+	fetchedDay := today.AddDate(0, 0, -epg.MaxEPGBackfillDays)
+	shiftedDay := fetchedDay.AddDate(0, 0, -1)
+	res := &epg.LookupResult{UsedDIYP: true, Programs: epg.ApplyTVGShift([]epg.Programme{
+		{Title: "Overnight news", Start: fetchedDay.Add(30 * time.Minute), Stop: fetchedDay.Add(3 * time.Hour)},
+	}, "-2")}
+	a.setPlayerEPGSelectedDate(fetchedDay)
+	a.applyPlayerEPGLookup(a.player.epgReqID, fetchedDay, today, res)
+
+	todayKey, shiftedKey := today.Format(time.DateOnly), shiftedDay.Format(time.DateOnly)
+	_, _, buckets := a.cachedEPGDays(todayKey, "en", i18n.Translator("en"))
+	if len(buckets[shiftedKey]) != 1 {
+		t.Fatalf("shifted day %q buckets = %v", shiftedKey, buckets)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	a.player.epgLoading = true
+	a.player.epgCancel = cancel
+
+	a.selectPlayerEPGDay(shiftedKey, todayKey, len(buckets[shiftedKey]) > 0, true)
+	if a.player.epgResult != res || a.player.epgSelectedDay != shiftedKey || !a.playerEPGSelectedDate().Equal(shiftedDay) {
+		t.Fatal("selecting the shifted day did not retain the fetched guide and select the shifted date")
+	}
+	if got := a.playerExtra().epgFetchedDay; got != fetchedDay.Format(time.DateOnly) {
+		t.Fatalf("fetched day = %q, want %s", got, fetchedDay.Format(time.DateOnly))
+	}
+	if ctx.Err() != context.Canceled || a.player.epgLoading {
+		t.Fatal("selecting cached rows did not invalidate the pending lookup")
 	}
 }
 

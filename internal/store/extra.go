@@ -1309,8 +1309,8 @@ func (s *Store) SavePlaybackProgress(p model.PlaybackProgress) error {
 	if err := clearBlockedLegacyProgressOwnersTx(tx, p.ID); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`DELETE FROM playback_progress WHERE id IN (
-		SELECT id FROM playback_progress ORDER BY updated_at DESC, id DESC LIMIT -1 OFFSET ?
+	if _, err := tx.Exec(`DELETE FROM playback_progress WHERE rowid IN (
+		SELECT rowid FROM playback_progress ORDER BY updated_at DESC, rowid DESC LIMIT -1 OFFSET ?
 	)`, maxPlaybackProgressEntries); err != nil {
 		return err
 	}

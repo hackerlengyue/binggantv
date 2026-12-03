@@ -12,7 +12,7 @@ import (
 	"binggantv/internal/model"
 )
 
-func TestSavePlaybackProgressPrunesOldestCheckpoints(t *testing.T) {
+func TestPlaybackProgressPrunesOldestCheckpoints(t *testing.T) {
 	st, err := Open(":memory:")
 	if err != nil {
 		t.Fatal(err)
@@ -37,6 +37,40 @@ func TestSavePlaybackProgressPrunesOldestCheckpoints(t *testing.T) {
 	for id, want := range map[string]bool{"saved-1": false, "saved-2": false, "saved-3": true, newest.ID: true} {
 		if _, present, err := st.GetPlaybackProgress(id); err != nil || present != want {
 			t.Errorf("checkpoint %q present=%t, want %t, err=%v", id, present, want, err)
+		}
+	}
+}
+
+func TestPlaybackProgressPruneRetainsNewestSameSecondInsert(t *testing.T) {
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	var column string
+	if err := st.db.QueryRow(`SELECT name FROM pragma_index_info('idx_playback_progress_updated')`).Scan(&column); err != nil || column != "updated_at" {
+		t.Fatalf("playback progress pruning index column = %q, err = %v", column, err)
+	}
+
+	const updatedAt = 1_800_000_000
+	if _, err := st.db.Exec(`WITH RECURSIVE seq(n) AS (
+		VALUES (1) UNION ALL SELECT n+1 FROM seq WHERE n < ?
+	)
+	INSERT INTO playback_progress (id, position_sec, updated_at)
+	SELECT 'saved-' || n, 1, ? FROM seq`, maxPlaybackProgressEntries, updatedAt); err != nil {
+		t.Fatal(err)
+	}
+	newest := model.PlaybackProgress{ID: "a-newest", Kind: "local", PositionSec: 30, UpdatedAt: time.Unix(updatedAt, 0)}
+	if err := st.SavePlaybackProgress(newest); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := st.db.QueryRow(`SELECT COUNT(*) FROM playback_progress`).Scan(&count); err != nil || count != maxPlaybackProgressEntries {
+		t.Fatalf("checkpoint count = %d, want %d, err = %v", count, maxPlaybackProgressEntries, err)
+	}
+	for id, want := range map[string]bool{"saved-1": false, "saved-2": true, newest.ID: true} {
+		if _, present, err := st.GetPlaybackProgress(id); err != nil || present != want {
+			t.Errorf("checkpoint %q present = %t, want %t, err = %v", id, present, want, err)
 		}
 	}
 }

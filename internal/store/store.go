@@ -739,6 +739,7 @@ func createIndexes(tx *sql.Tx) error {
 	const indexes = `
 CREATE INDEX IF NOT EXISTS idx_recently_play_order ON recently_play(played_at DESC, seq DESC);
 CREATE INDEX IF NOT EXISTS idx_playback_progress_lookup ON playback_progress(kind, id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_playback_progress_updated ON playback_progress(updated_at ASC);
 CREATE INDEX IF NOT EXISTS idx_favorites_order ON favorites(seq ASC, created_at DESC, key ASC);
 CREATE INDEX IF NOT EXISTS idx_browser_bookmarks_active ON browser_bookmarks(is_removed, position ASC);
 CREATE INDEX IF NOT EXISTS idx_configs_selected_order ON configs(archive, seq, created_at, id) WHERE selected != 0;

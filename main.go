@@ -69,15 +69,6 @@ func defaultPlatformUserAgent() string {
 	return source.DefaultUserAgent()
 }
 
-// cmdShortcutHint formats a command-shortcut hint for the running platform:
-// ⌘F on macOS and Ctrl+F elsewhere, so tooltips never teach the wrong chord.
-func cmdShortcutHint(key string) string {
-	if runtime.GOOS == "darwin" {
-		return "⌘" + key
-	}
-	return "Ctrl+" + key
-}
-
 // uiSettings holds preferences aligned with APTV Ch. 1.5 & Ch. 13.1 factory defaults.
 type uiSettings struct {
 	// 通用

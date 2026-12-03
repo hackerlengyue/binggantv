@@ -9073,14 +9073,14 @@ func isHTTPOrHTTPSURL(raw string) bool {
 }
 
 // refreshDLNACastStatus reconciles the cast UI when opening the device picker.
-// The controller can still be idle while the app prepares the cast target.
+// The controller can still report the previous cast while the app prepares its replacement.
 func (a *app) refreshDLNACastStatus() {
 	state := a.player.dlnaStatus.State
 	if a.dlnaCtrl == nil || state == dlna.CastStopping {
 		return
 	}
 	st := a.dlnaCtrl.Status()
-	if state == dlna.CastPreparing && st.State == dlna.CastIdle {
+	if state == dlna.CastPreparing && (st.State != dlna.CastConnecting || (a.player.dlnaStatus.DeviceID != "" && st.DeviceID != a.player.dlnaStatus.DeviceID)) {
 		return
 	}
 	a.player.dlnaStatus = st
@@ -15246,7 +15246,7 @@ func (a *app) selectPlayerEPGDay(key, todayKey string, hasRows, diy bool) {
 	}
 	day := playerEPGDayFromKey(key)
 	today := playerEPGDayFromKey(todayKey)
-	outsideBackfill := day.After(today) || day.Before(today.AddDate(0, 0, -epg.MaxEPGBackfillDays))
+	outsideBackfill := !day.IsZero() && !today.IsZero() && (day.After(today) || day.Before(today.AddDate(0, 0, -epg.MaxEPGBackfillDays)))
 	ex := a.playerExtra()
 	res := a.player.epgResult
 	switch {
@@ -15255,7 +15255,7 @@ func (a *app) selectPlayerEPGDay(key, todayKey string, hasRows, diy bool) {
 		a.player.epgResult = ex.liveEPGResult
 		ex.epgFetchedDay = ""
 		a.setPlayerEPGSelectedDate(time.Time{})
-	case hasRows && (key == ex.epgFetchedDay || (ex.epgFetchedDay == "" && res != nil && (!res.UsedDIYP || outsideBackfill))):
+	case hasRows && (key == ex.epgFetchedDay || outsideBackfill || (ex.epgFetchedDay == "" && res != nil && !res.UsedDIYP)):
 		a.invalidatePendingEPG()
 		a.setPlayerEPGSelectedDate(day)
 	default:
