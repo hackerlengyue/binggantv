@@ -246,3 +246,86 @@ func TestEPGHeaderAndDaysStayOutsideScrollbarAndRowsReserveGutter(t *testing.T) 
 		}
 	}
 }
+
+func TestPlayerEPGDrawerProgramKeywordSearch(t *testing.T) {
+	now := time.Now()
+	dayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	progs := []epg.Programme{
+		{Title: "Morning News", Desc: "Daily headlines and weather", Start: dayStart.Add(7 * time.Hour), Stop: dayStart.Add(8 * time.Hour)},
+		{Title: "晚间体育", Desc: "UEFA Champions League Live", Start: dayStart.Add(20 * time.Hour), Stop: dayStart.Add(22 * time.Hour)},
+		{Title: "深夜电影", Desc: "Classic sci-fi feature", Start: dayStart.Add(22 * time.Hour), Stop: dayStart.Add(23*time.Hour + 30*time.Minute)},
+	}
+
+	// Pure filter helper matches both Title and Desc case-insensitively.
+	if got := filterEPGProgrammeIndices(progs, nil, true, "news"); !slices.Equal(got, []int{0}) {
+		t.Fatalf("title search = %v, want [0]", got)
+	}
+	if got := filterEPGProgrammeIndices(progs, nil, true, "champions"); !slices.Equal(got, []int{1}) {
+		t.Fatalf("desc search = %v, want [1]", got)
+	}
+	if got := filterEPGProgrammeIndices(progs, nil, true, "nomatch"); len(got) != 0 {
+		t.Fatalf("non-matching search = %v, want empty", got)
+	}
+
+	a := newApp()
+	defer a.shutdown()
+	a.settings.language = "简体中文"
+	a.player.loadReqID = 1
+	a.player.channel = model.Channel{model.KeyName: "CCTV-5"}
+	a.player.epgResult = &epg.LookupResult{
+		Programs:  progs,
+		SourceURL: "https://epg.example.test/xmltv.xml",
+	}
+
+	view := ui.NewTester(func(c *ui.Context) {
+		applyAPTVTheme(c, true, "深色")
+		a.playerEPGWindowView(c)
+	}, 380, 640)
+	view.Frame()
+	view.Frame()
+
+	// Search input is visible.
+	if _, ok := view.Find("搜索节目"); !ok {
+		t.Fatalf("missing 搜索节目 search input; texts=%q", view.Texts())
+	}
+
+	// Filtering by description substring narrows list and updates count.
+	a.playerExtra().epgSearchQuery = "champions"
+	view.Frame()
+	if _, ok := view.Find("找到 1 / 3 档节目"); !ok {
+		t.Fatalf("expected filtered count label, texts=%q", view.Texts())
+	}
+	if _, ok := view.Find("晚间体育"); !ok {
+		t.Fatalf("expected matching programme 晚间体育, texts=%q", view.Texts())
+	}
+	if _, ok := view.Find("Morning News"); ok {
+		t.Fatalf("non-matching programme Morning News should be hidden")
+	}
+
+	// Non-matching query renders empty-match state with 清除搜索 button.
+	a.playerExtra().epgSearchQuery = "不存在的节目"
+	view.Frame()
+	if _, ok := view.Find("未找到包含「不存在的节目」的节目"); !ok {
+		t.Fatalf("expected empty-match message, texts=%q", view.Texts())
+	}
+	if err := view.Click("清除搜索"); err != nil {
+		t.Fatalf("click 清除搜索: %v", err)
+	}
+	view.Frame()
+	if a.playerExtra().epgSearchQuery != "" {
+		t.Fatalf("expected 清除搜索 to clear query, got %q", a.playerExtra().epgSearchQuery)
+	}
+
+	// Switching channels resets the EPG search query.
+	a.playerExtra().epgSearchQuery = "news"
+	a.player.loadReqID++
+	view.Frame()
+	if a.playerExtra().epgSearchQuery != "" {
+		t.Fatalf("expected channel switch to reset epgSearchQuery, got %q", a.playerExtra().epgSearchQuery)
+	}
+	a.playerExtra().epgSearchQuery = "sci-fi"
+	a.resetPlayerEPGDateSelection()
+	if a.playerExtra().epgSearchQuery != "" {
+		t.Fatalf("expected resetPlayerEPGDateSelection to clear epgSearchQuery, got %q", a.playerExtra().epgSearchQuery)
+	}
+}

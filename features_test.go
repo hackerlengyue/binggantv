@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +16,8 @@ import (
 	"binggantv/internal/epg"
 	"binggantv/internal/model"
 	"binggantv/internal/netx"
+	"binggantv/internal/preview"
+	"binggantv/internal/store"
 	"binggantv/internal/subtitle"
 )
 
@@ -452,4 +455,340 @@ func TestDLNAReceiverAndControllerIntegration(t *testing.T) {
 		t.Fatalf("dlna stop failed: %v", err)
 	}
 	a.shutdown()
+}
+
+type stubIPv6Checker struct {
+	cached map[string]bool
+}
+
+func (s stubIPv6Checker) HasIPv6(_ context.Context, rawURL string) bool {
+	return s.cached[rawURL]
+}
+
+func (s stubIPv6Checker) CachedHasIPv6(rawURL string) (bool, bool) {
+	v, ok := s.cached[rawURL]
+	return v, ok
+}
+
+func TestHomeChannelsSortAndQuickFilters(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	a.previewMgr = preview.NewManager(t.TempDir(), "", 2, 2*time.Second)
+	a.pagesExtra().ipv6Checker = stubIPv6Checker{
+		cached: map[string]bool{
+			"http://v6domain.example/live.m3u8": true,
+		},
+	}
+
+	chA := model.Channel{
+		model.KeyEntryID: "ch-a", model.KeyName: "zeta HD", model.KeyGroupTitle: "News",
+		model.KeyURL: "http://[2001:db8::1]/live.m3u8", model.KeyCatchup: "default",
+		model.KeyCatchupSource: "http://[2001:db8::1]/replay?s=${(b)yyyyMMddHHmmss}",
+	}
+	chB := model.Channel{
+		model.KeyEntryID: "ch-b", model.KeyName: "Alpha 4K", model.KeyGroupTitle: "Sports",
+		model.KeyURL: "http://v6domain.example/live.m3u8", "dpi": "4K",
+	}
+	chC := model.Channel{
+		model.KeyEntryID: "ch-c", model.KeyName: "Beta SD", model.KeyGroupTitle: "News",
+		model.KeyURL: "http://v4.example/sd.m3u8", "dpi": "576P",
+	}
+	chD := model.Channel{
+		model.KeyEntryID: "ch-d", model.KeyName: "Gamma Unprobed", model.KeyGroupTitle: "Movies",
+		model.KeyURL: "http://v4.example/PLTV/88888888/224/3221225/index.m3u8",
+	}
+	cfg := &model.Config{
+		ID:       "cfg-sort",
+		Title:    "Sort Test",
+		Type:     model.ConfigTypeLocal,
+		Channels: []model.Channel{chA, chB, chC, chD},
+	}
+	cfg.NormalizeDefaults()
+	a.setConfigs([]*model.Config{cfg})
+	a.activeConfigID = cfg.ID
+
+	// Record latencies: chB=45ms (reachable), chA=180ms (reachable), chC=failed, chD=unprobed.
+	a.previewMgr.SetLatency(a.channelProbeCacheKey(cfg, chA), preview.LatencyEntry{DelayMs: 180, Reachable: true})
+	a.previewMgr.SetLatency(a.channelProbeCacheKey(cfg, chB), preview.LatencyEntry{DelayMs: 45, Reachable: true})
+	a.previewMgr.SetLatency(a.channelProbeCacheKey(cfg, chC), preview.LatencyEntry{DelayMs: 0, Reachable: false})
+	a.previewMgr.SetResolution(a.channelProbeCacheKey(cfg, chA), 1920, 1080)
+
+	names := func(proj *pagesChannelProjection) []string {
+		out := make([]string, len(proj.items))
+		for i, ch := range proj.items {
+			out[i] = ch.Name()
+		}
+		return out
+	}
+
+	extra := a.pagesExtra()
+
+	// Default order preserves config order.
+	p0 := a.homeChannelsProjection(cfg)
+	if got := names(p0); !slices.Equal(got, []string{"zeta HD", "Alpha 4K", "Beta SD", "Gamma Unprobed"}) {
+		t.Fatalf("default order = %v", got)
+	}
+	// Cached O(1) reuse returns the same revision.
+	if p0Again := a.homeChannelsProjection(cfg); p0Again.rev != p0.rev {
+		t.Fatalf("expected cached projection reuse, rev changed %d -> %d", p0.rev, p0Again.rev)
+	}
+
+	// Name sort (case-insensitive) without mutating cfg.Channels.
+	extra.homeSortMode = homeSortName
+	if got := names(a.homeChannelsProjection(cfg)); !slices.Equal(got, []string{"Alpha 4K", "Beta SD", "Gamma Unprobed", "zeta HD"}) {
+		t.Fatalf("name sort = %v", got)
+	}
+	if cfg.Channels[0].Name() != "zeta HD" {
+		t.Fatal("sorting mutated cfg.Channels in place")
+	}
+
+	// Group sort (group then name, case-insensitive).
+	extra.homeSortMode = homeSortGroup
+	if got := names(a.homeChannelsProjection(cfg)); !slices.Equal(got, []string{"Gamma Unprobed", "Beta SD", "zeta HD", "Alpha 4K"}) {
+		t.Fatalf("group sort = %v", got)
+	}
+
+	// Latency sort: reachable asc (45ms, 180ms) -> unprobed (chD) -> failed (chC).
+	extra.homeSortMode = homeSortLatency
+	pLat := a.homeChannelsProjection(cfg)
+	if got := names(pLat); !slices.Equal(got, []string{"Alpha 4K", "zeta HD", "Gamma Unprobed", "Beta SD"}) {
+		t.Fatalf("latency sort = %v", got)
+	}
+	// Updating a latency invalidates latency-sorted projection automatically.
+	a.previewMgr.SetLatency(a.channelProbeCacheKey(cfg, chD), preview.LatencyEntry{DelayMs: 20, Reachable: true})
+	if got := names(a.homeChannelsProjection(cfg)); !slices.Equal(got, []string{"Gamma Unprobed", "Alpha 4K", "zeta HD", "Beta SD"}) {
+		t.Fatalf("latency sort after new probe = %v", got)
+	}
+
+	// Quick filter: Reachable only.
+	extra.homeSortMode = homeSortDefault
+	extra.homeFilterMask = homeFilterReachable
+	if got := names(a.homeChannelsProjection(cfg)); !slices.Equal(got, []string{"zeta HD", "Alpha 4K", "Gamma Unprobed"}) {
+		t.Fatalf("reachable filter = %v", got)
+	}
+
+	// Quick filter: IPv6 only (literal + cached AAAA).
+	extra.homeFilterMask = homeFilterIPv6
+	if got := names(a.homeChannelsProjection(cfg)); !slices.Equal(got, []string{"zeta HD", "Alpha 4K"}) {
+		t.Fatalf("ipv6 filter = %v", got)
+	}
+
+	// Quick filter: Catchup only (explicit catchup-source + /PLTV/).
+	extra.homeFilterMask = homeFilterCatchup
+	if got := names(a.homeChannelsProjection(cfg)); !slices.Equal(got, []string{"zeta HD", "Gamma Unprobed"}) {
+		t.Fatalf("catchup filter = %v", got)
+	}
+
+	// Quick filter: HD/4K only (1080P from previewMgr + 4K from dpi; excludes 576P and unprobed).
+	extra.homeFilterMask = homeFilterHD
+	if got := names(a.homeChannelsProjection(cfg)); !slices.Equal(got, []string{"zeta HD", "Alpha 4K"}) {
+		t.Fatalf("hd filter = %v", got)
+	}
+
+	// Resolution label parser edge cases.
+	for _, tc := range []struct {
+		label string
+		want  bool
+	}{
+		{"4K", true},
+		{"8K", true},
+		{"2160P", true},
+		{"1080P", true},
+		{"1080i", true},
+		{"1080P60", true},
+		{"720P", true},
+		{"1920x1080", true},
+		{"1280×720", true},
+		{"576P", false},
+		{"480P", false},
+		{"720x576", false},
+		{"SD", false},
+		{"", false},
+	} {
+		if got := isResolutionLabelHD(tc.label); got != tc.want {
+			t.Errorf("isResolutionLabelHD(%q) = %v, want %v", tc.label, got, tc.want)
+		}
+	}
+}
+
+func TestHomeSortFilterToolbarMenuAndEmptyStateClear(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	a.settings.language = "简体中文"
+	a.previewMgr = preview.NewManager(t.TempDir(), "", 2, 2*time.Second)
+	cfg := &model.Config{
+		ID:    "cfg-menu",
+		Title: "Menu Test",
+		Type:  model.ConfigTypeLocal,
+		Channels: []model.Channel{
+			{model.KeyEntryID: "c1", model.KeyName: "CCTV-1", model.KeyGroupTitle: "央视", model.KeyURL: "http://example.test/1.m3u8"},
+		},
+	}
+	cfg.NormalizeDefaults()
+	a.setConfigs([]*model.Config{cfg})
+	a.activeConfigID = cfg.ID
+	a.activeTab = "home"
+
+	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt.Frame()
+
+	// Open 排序与筛选 menu and enable 仅看可用 (no probes yet -> 0 matches).
+	if err := tt.Click("排序与筛选"); err != nil {
+		t.Fatalf("open 排序与筛选 menu: %v", err)
+	}
+	if err := tt.ChooseMenuItem("仅看可用"); err != nil {
+		t.Fatalf("choose 仅看可用: %v", err)
+	}
+	tt.Frame()
+	if a.pagesExtra().homeFilterMask&homeFilterReachable == 0 {
+		t.Fatal("expected homeFilterReachable to be enabled")
+	}
+	if _, ok := tt.Find("暂无符合筛选条件的频道"); !ok {
+		t.Fatalf("expected filtered empty state text, got %q", tt.Texts())
+	}
+	if err := tt.Click("清除筛选"); err != nil {
+		t.Fatalf("click 清除筛选: %v", err)
+	}
+	tt.Frame()
+	if a.pagesExtra().homeFilterMask != 0 {
+		t.Fatalf("expected 清除筛选 to clear homeFilterMask, got %d", a.pagesExtra().homeFilterMask)
+	}
+
+	// Enable 按名称排序 and verify 重置筛选与排序 clears it.
+	if err := tt.Click("排序与筛选"); err != nil {
+		t.Fatalf("reopen 排序与筛选 menu: %v", err)
+	}
+	if err := tt.ChooseMenuItem("按名称排序"); err != nil {
+		t.Fatalf("choose 按名称排序: %v", err)
+	}
+	tt.Frame()
+	if a.pagesExtra().homeSortMode != homeSortName {
+		t.Fatalf("homeSortMode = %q, want %q", a.pagesExtra().homeSortMode, homeSortName)
+	}
+	if err := tt.Click("排序与筛选"); err != nil {
+		t.Fatalf("reopen 排序与筛选 menu for reset: %v", err)
+	}
+	if err := tt.ChooseMenuItem("重置筛选与排序"); err != nil {
+		t.Fatalf("choose 重置筛选与排序: %v", err)
+	}
+	tt.Frame()
+	if a.pagesExtra().hasHomeSortOrFilter() {
+		t.Fatal("expected 重置筛选与排序 to reset sort and filter state")
+	}
+}
+
+func TestGlobalSearchScopeSwitcherAndHistoryPersistence(t *testing.T) {
+	// Pure history helpers: deduplication, newest-first ordering, max 10 cap, control-char stripping.
+	var hist []string
+	for i := 1; i <= 12; i++ {
+		hist = recordSearchHistory(hist, fmt.Sprintf("Query %d", i))
+	}
+	if len(hist) != maxGlobalSearchHistory {
+		t.Fatalf("history len = %d, want %d", len(hist), maxGlobalSearchHistory)
+	}
+	if hist[0] != "Query 12" || hist[len(hist)-1] != "Query 3" {
+		t.Fatalf("unexpected bounded history order: %v", hist)
+	}
+	// Case-insensitive dedup promotes existing term to front with latest casing.
+	hist = recordSearchHistory(hist, "  query 5\n\t ")
+	if hist[0] != "query 5" || len(hist) != maxGlobalSearchHistory {
+		t.Fatalf("dedup failed: %v", hist)
+	}
+	hist = removeSearchHistoryItem(hist, "QUERY 5")
+	if slices.Contains(hist, "query 5") {
+		t.Fatalf("removeSearchHistoryItem did not remove term: %v", hist)
+	}
+
+	// Store persistence + backup/restore round-trip.
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+	defer a.shutdown()
+	a.settings.language = "简体中文"
+	a.recordGlobalSearchHistory("CCTV")
+	a.recordGlobalSearchHistory("凤凰卫视")
+
+	// Reload into a fresh app from SQLite.
+	reloaded := newAppWithStore(st)
+	defer reloaded.shutdown()
+	reloaded.loadPersistedStateFromStore()
+	if got := reloaded.globalSearchHistory(); !slices.Equal(got, []string{"凤凰卫视", "CCTV"}) {
+		t.Fatalf("reloaded search history = %v, want [凤凰卫视 CCTV]", got)
+	}
+
+	// Export and import backup must preserve searchHistory without error.
+	backupData, err := st.ExportBackup()
+	if err != nil {
+		t.Fatalf("ExportBackup failed with searchHistory: %v", err)
+	}
+	st2 := openMemoryStore(t)
+	if _, err := st2.ImportBackup(backupData, store.BackupRestoreReplace); err != nil {
+		t.Fatalf("ImportBackup failed with searchHistory: %v", err)
+	}
+	restored := newAppWithStore(st2)
+	defer restored.shutdown()
+	restored.loadPersistedStateFromStore()
+	if got := restored.globalSearchHistory(); !slices.Equal(got, []string{"凤凰卫视", "CCTV"}) {
+		t.Fatalf("restored search history = %v, want [凤凰卫视 CCTV]", got)
+	}
+
+	// UI test: scope switcher + clickable history pills + clear history.
+	cfg1 := &model.Config{
+		ID: "cfg-s1", Title: "Config One", Type: model.ConfigTypeLocal,
+		Channels: []model.Channel{{model.KeyEntryID: "s1", model.KeyName: "CCTV-1", model.KeyURL: "http://example.test/1.m3u8"}},
+	}
+	cfg2 := &model.Config{
+		ID: "cfg-s2", Title: "Config Two", Type: model.ConfigTypeLocal,
+		Channels: []model.Channel{{model.KeyEntryID: "s2", model.KeyName: "CCTV-5", model.KeyURL: "http://example.test/5.m3u8"}},
+	}
+	cfg1.NormalizeDefaults()
+	cfg2.NormalizeDefaults()
+	a.setConfigs([]*model.Config{cfg1, cfg2})
+	a.activeConfigID = cfg1.ID
+	a.activeTab = "search"
+	a.globalSearchQuery = ""
+
+	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt.Frame()
+
+	// Empty search page displays recent search pills.
+	if _, ok := tt.Find("最近搜索"); !ok {
+		t.Fatalf("expected 最近搜索 heading on empty search page, texts=%q", tt.Texts())
+	}
+	if err := tt.Click("CCTV"); err != nil {
+		t.Fatalf("click history pill CCTV: %v", err)
+	}
+	tt.Frame()
+	if a.globalSearchQuery != "CCTV" {
+		t.Fatalf("globalSearchQuery = %q, want CCTV", a.globalSearchQuery)
+	}
+	// All-config scope returns both hits.
+	if proj := a.globalSearchProjection("cctv"); proj.totalHits != 2 {
+		t.Fatalf("all-configs totalHits = %d, want 2", proj.totalHits)
+	}
+
+	// Switch scope to 当前配置 via toolbar switcher.
+	if err := tt.Click("搜索范围"); err != nil {
+		t.Fatalf("open 搜索范围 menu: %v", err)
+	}
+	if err := tt.ChooseMenuItem("当前配置"); err != nil {
+		t.Fatalf("choose 当前配置: %v", err)
+	}
+	tt.Frame()
+	if a.pagesExtra().searchScope != pagesSearchScopeCurrent {
+		t.Fatalf("searchScope = %q, want %q", a.pagesExtra().searchScope, pagesSearchScopeCurrent)
+	}
+	if proj := a.globalSearchProjection("cctv"); proj.totalHits != 1 {
+		t.Fatalf("current-config totalHits = %d, want 1", proj.totalHits)
+	}
+
+	// Clear search query to return to empty page and click 清空历史.
+	a.globalSearchQuery = ""
+	tt.Frame()
+	if err := tt.Click("清空历史"); err != nil {
+		t.Fatalf("click 清空历史: %v", err)
+	}
+	tt.Frame()
+	if got := a.globalSearchHistory(); len(got) != 0 {
+		t.Fatalf("expected empty history after 清空历史, got %v", got)
+	}
 }

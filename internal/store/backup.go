@@ -2974,6 +2974,7 @@ const (
 	backupMediaURL
 	backupLocalPath
 	backupFingerprint
+	backupSearchHistory
 )
 
 func backupSettingFields(groups map[backupSettingField][]string) map[string]backupSettingField {
@@ -3033,6 +3034,7 @@ var backupUIStateFields = backupSettingFields(map[backupSettingField][]string{
 	backupSecret: strings.Fields(`
 		subMSKey subGoogleKey subDeepLKey subTencentKey subMTranKey subLLMKey
 	`),
+	backupSearchHistory: []string{"searchHistory"},
 })
 
 var backupUIStateEnums = map[string][]string{
@@ -3535,12 +3537,35 @@ func validateBackupSettingField(token jsontext.Token, rule backupSettingField, f
 		if _, isFilePath := model.LocalFileURL(value, nil); hasPathTraversal(value) || isFilePath || hasForbiddenURLScheme(value) {
 			return fmt.Errorf("备份设置 %s 包含不支持的路径", field)
 		}
+	case backupSearchHistory:
+		if err := validateBackupSearchHistory(value); err != nil {
+			return err
+		}
 	}
 	if hasControlChars(value) {
 		return fmt.Errorf("备份设置 %s 包含控制字符", field)
 	}
 	if choices, ok := backupUIStateEnums[field]; ok && value != "" && !slices.Contains(choices, value) {
 		return fmt.Errorf("备份设置 %s 的值无效", field)
+	}
+	return nil
+}
+
+func validateBackupSearchHistory(raw string) error {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+	var items []string
+	if err := json.Unmarshal([]byte(raw), &items); err != nil {
+		return errors.New("备份设置 searchHistory 格式无效")
+	}
+	if len(items) > 10 {
+		return errors.New("备份设置 searchHistory 记录数量超过上限")
+	}
+	for _, item := range items {
+		if len(item) > 512 || hasControlChars(item) {
+			return errors.New("备份设置 searchHistory 包含无效记录")
+		}
 	}
 	return nil
 }

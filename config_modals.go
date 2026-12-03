@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -2488,6 +2489,7 @@ func (a *app) openEditChannelModal(cfgID string, ch model.Channel, isFav bool) {
 	a.editChGroup = ch.Group()
 	a.editChTvgID = ch[model.KeyTvgID]
 	a.editChTvgName = ch[model.KeyTvgName]
+	a.editChTvgShift = ch[model.KeyTvgShift]
 	a.editChLogo = ch[model.KeyTvgLogo]
 	a.editChUA = ch[model.KeyHTTPUserAgent]
 	a.editChReferer = ch[model.KeyHTTPReferrer]
@@ -6125,7 +6127,8 @@ func (a *app) renderEditChannelModal(c *ui.Context) {
 					fusionBad := err != "" && err == tr("请填写有效的视频流地址与音频流地址")
 					videoDelayBad := err != "" && err == tr("视频延迟必须为整数（毫秒）")
 					audioDelayBad := err != "" && err == tr("音频延迟必须为整数（毫秒）")
-					if err != "" && !nameBad && !urlBad && !fusionBad && !videoDelayBad && !audioDelayBad {
+					tvgShiftBad := err != "" && err == tr("EPG 时区偏移必须为 -24 至 +24 之间的数字（小时）")
+					if err != "" && !nameBad && !urlBad && !fusionBad && !videoDelayBad && !audioDelayBad && !tvgShiftBad {
 						feedback.Alert(c.Key("edit-ch-error"), err, feedback.AlertProps{Type: feedback.Error})
 					}
 					ui.Field(c.Key("f-edit-name"), tr("频道名称 *"), func() {
@@ -6173,6 +6176,10 @@ func (a *app) renderEditChannelModal(c *ui.Context) {
 							input("edit-ch-tvgname", &a.editChTvgName, "", false)
 						})
 					})
+
+					ui.Field(c.Key("f-edit-tvgshift"), tr("EPG 时区偏移 (tvg-shift)"), func() {
+						input("edit-ch-tvgshift", &a.editChTvgShift, "+8 / -1 / 0.5", tvgShiftBad)
+					}).Error(fieldError(tvgShiftBad, err))
 
 					ui.Field(c.Key("f-edit-logo"), tr("台标链接 (tvg-logo)"), func() {
 						ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
@@ -6417,6 +6424,7 @@ func (a *app) applyEditedChannelExtras(ch model.Channel) {
 	}
 	setOrDel(model.KeyTvgID, a.editChTvgID)
 	setOrDel(model.KeyTvgName, a.editChTvgName)
+	setOrDel(model.KeyTvgShift, a.editChTvgShift)
 	setOrDel(model.KeyTvgLogo, a.editChLogo)
 	setOrDel(model.KeyHTTPUserAgent, a.editChUA)
 	setOrDel(model.KeyHTTPReferrer, a.editChReferer)
@@ -6546,10 +6554,56 @@ func (a *app) validEditedFusionURLs(cfg *model.Config, video, audio string) (vid
 	return valid(video, originalVideo), valid(audio, a.editChOrigSnap[model.KeyFusionAudio])
 }
 
+// validateTVGShiftInput checks an optional EPG tvg-shift offset: empty, signed decimal hours
+// within [-24, +24] (e.g. "+8", "-1", "0.5"), or signed HH:MM within [-24:00, +24:00].
+func validateTVGShiftInput(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return true
+	}
+	if strings.ContainsRune(s, '_') {
+		return false
+	}
+	switch s[0] {
+	case '+', '-':
+		s = s[1:]
+	}
+	if s == "" || s[0] == '+' || s[0] == '-' {
+		return false
+	}
+	if hoursPart, minutesPart, hasColon := strings.Cut(s, ":"); hasColon {
+		if hoursPart == "" || minutesPart == "" {
+			return false
+		}
+		for i := 0; i < len(hoursPart); i++ {
+			if hoursPart[i] < '0' || hoursPart[i] > '9' {
+				return false
+			}
+		}
+		for i := 0; i < len(minutesPart); i++ {
+			if minutesPart[i] < '0' || minutesPart[i] > '9' {
+				return false
+			}
+		}
+		hours, errH := strconv.Atoi(hoursPart)
+		minutes, errM := strconv.Atoi(minutesPart)
+		if errH != nil || errM != nil || hours < 0 || minutes < 0 || minutes >= 60 {
+			return false
+		}
+		return hours*60+minutes <= 24*60
+	}
+	hours, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(hours) || math.IsInf(hours, 0) || hours < 0 || hours > 24 {
+		return false
+	}
+	return true
+}
+
 func (a *app) saveEditedChannel() {
 	if a.editChannelModalWriteInFlight() {
 		return
 	}
+	a.editChError = ""
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	name := strings.TrimSpace(a.editChName)
 	rawURL := strings.TrimSpace(a.editChURL)
@@ -6588,6 +6642,10 @@ func (a *app) saveEditedChannel() {
 		rawURL = vid
 	} else if !a.validEditedChannelURL(editCfg, rawURL) {
 		a.editChError = tr("请输入有效的直播流地址（http/https/rtsp/rtmp/rtp 等）")
+		return
+	}
+	if !validateTVGShiftInput(a.editChTvgShift) {
+		a.editChError = tr("EPG 时区偏移必须为 -24 至 +24 之间的数字（小时）")
 		return
 	}
 	if msg := a.validateChannelFormExtras(a.editChHeaders, a.editChHTTPProxy, a.editChSOCKS5Proxy); msg != "" {
@@ -6776,6 +6834,7 @@ func (a *app) saveEditedChannel() {
 			mergeField(ch, model.KeyGroupTitle, ch.Group(), a.editChOrigGroup, group, false) &&
 			mergeField(ch, model.KeyTvgID, ch[model.KeyTvgID], a.editChOrigTvgID, a.editChTvgID, true) &&
 			mergeField(ch, model.KeyTvgName, ch[model.KeyTvgName], orig[model.KeyTvgName], a.editChTvgName, true) &&
+			mergeField(ch, model.KeyTvgShift, ch[model.KeyTvgShift], orig[model.KeyTvgShift], a.editChTvgShift, true) &&
 			mergeField(ch, model.KeyTvgLogo, ch[model.KeyTvgLogo], a.editChOrigLogo, a.editChLogo, true) &&
 			mergeField(ch, model.KeyHTTPUserAgent, ch[model.KeyHTTPUserAgent], orig[model.KeyHTTPUserAgent], a.editChUA, true) &&
 			mergeField(ch, model.KeyHTTPReferrer, ch[model.KeyHTTPReferrer], orig[model.KeyHTTPReferrer], a.editChReferer, true) &&
@@ -6873,6 +6932,7 @@ type channelEditSnapshot struct {
 	origSnap         model.Channel
 	newTvgID         string
 	newTvgName       string
+	newTvgShift      string
 	newLogo          string
 	newUA            string
 	newReferer       string
@@ -6949,6 +7009,7 @@ func runChannelEditWrite(st *store.Store, w channelEditSnapshot, form channelEdi
 			mergeField(ch, model.KeyGroupTitle, ch.Group(), w.origGroup, form.group, false) &&
 			mergeField(ch, model.KeyTvgID, ch[model.KeyTvgID], w.origTvgID, w.newTvgID, true) &&
 			mergeField(ch, model.KeyTvgName, ch[model.KeyTvgName], orig[model.KeyTvgName], w.newTvgName, true) &&
+			mergeField(ch, model.KeyTvgShift, ch[model.KeyTvgShift], orig[model.KeyTvgShift], w.newTvgShift, true) &&
 			mergeField(ch, model.KeyTvgLogo, ch[model.KeyTvgLogo], w.origLogo, w.newLogo, true) &&
 			mergeField(ch, model.KeyHTTPUserAgent, ch[model.KeyHTTPUserAgent], orig[model.KeyHTTPUserAgent], w.newUA, true) &&
 			mergeField(ch, model.KeyHTTPReferrer, ch[model.KeyHTTPReferrer], orig[model.KeyHTTPReferrer], w.newReferer, true) &&
@@ -7254,6 +7315,7 @@ func (a *app) saveEditedChannelAsync(cur *model.Config, form channelEditForm) {
 		origSnap:         a.editChOrigSnap.Clone(),
 		newTvgID:         a.editChTvgID,
 		newTvgName:       a.editChTvgName,
+		newTvgShift:      a.editChTvgShift,
 		newLogo:          a.editChLogo,
 		newUA:            a.editChUA,
 		newReferer:       a.editChReferer,

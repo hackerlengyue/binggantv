@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/egoist/mygo/ui"
+
 	"binggantv/internal/model"
 	"binggantv/internal/store"
 )
@@ -85,6 +87,7 @@ func editChannelSnapshotFor(cfg *model.Config, ch model.Channel) channelEditSnap
 		origTvgID:   ch[model.KeyTvgID],
 		origLogo:    ch[model.KeyTvgLogo],
 		origSnap:    ch.Clone(),
+		newTvgShift: ch[model.KeyTvgShift],
 		isFusion:    fusion,
 		fusionVideo: fusionVideo,
 		fusionAudio: ch[model.KeyFusionAudio],
@@ -1256,4 +1259,142 @@ func TestEditChannelConcurrentFusionEnableWithConflictingExplicitVideoRejects(t 
 		}
 		checkUntouched(t, mustStoredConfig(t, a.store, cfg.ID).Channels[0])
 	})
+}
+
+func TestEditChannelTVGShiftValidationAndPersistence(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{"", true},
+		{"  ", true},
+		{"0", true},
+		{"+0", true},
+		{"-0", true},
+		{"+8", true},
+		{"-1", true},
+		{"0.5", true},
+		{"-0.5", true},
+		{"+24", true},
+		{"-24", true},
+		{"+01:30", true},
+		{"-02:15", true},
+		{"24:00", true},
+		{"+25", false},
+		{"-25", false},
+		{"24:01", false},
+		{"12:60", false},
+		{"abc", false},
+		{"NaN", false},
+		{"Inf", false},
+		{"++1", false},
+		{"1_0", false},
+		{"+", false},
+		{"-", false},
+	} {
+		if got := validateTVGShiftInput(tc.raw); got != tc.want {
+			t.Errorf("validateTVGShiftInput(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
+
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+	defer a.shutdown()
+	a.settings.language = "简体中文"
+
+	ch := model.Channel{
+		model.KeyEntryID:    "ch-epg-shift",
+		model.KeyName:       "CCTV-1",
+		model.KeyGroupTitle: "央视",
+		model.KeyURL:        "http://example.test/cctv1.m3u8",
+		model.KeyTvgShift:   "+2",
+	}
+	ch.EnsureKey()
+	cfg := &model.Config{
+		ID:       "cfg-tvg-shift",
+		Title:    "Shift Config",
+		Type:     model.ConfigTypeLocal,
+		Channels: []model.Channel{ch},
+	}
+	cfg.NormalizeDefaults()
+	if err := st.SaveConfig(cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	a.setConfigs([]*model.Config{cfg})
+	a.activeConfigID = cfg.ID
+
+	// Opening the editor loads KeyTvgShift cleanly.
+	a.openEditChannelModal(cfg.ID, cfg.Channels[0], false)
+	if a.editChTvgShift != "+2" {
+		t.Fatalf("editChTvgShift = %q, want +2", a.editChTvgShift)
+	}
+
+	// Render modal and confirm the EPG 时区偏移 (tvg-shift) field is present.
+	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt.Frame()
+	if _, ok := tt.Find("EPG 时区偏移 (tvg-shift)"); !ok {
+		t.Fatalf("missing EPG 时区偏移 (tvg-shift) field in modal; texts=%q", tt.Texts())
+	}
+
+	// Invalid offset is rejected and keeps modal open.
+	a.editChTvgShift = "+30"
+	a.saveEditedChannel()
+	if !a.editChModalOpen || a.editChError == "" {
+		t.Fatalf("expected invalid tvg-shift to fail validation; open=%v err=%q", a.editChModalOpen, a.editChError)
+	}
+
+	// Valid offset persists through sync save.
+	a.editChTvgShift = "-1.5"
+	a.saveEditedChannel()
+	if a.editChModalOpen || a.editChError != "" {
+		t.Fatalf("saveEditedChannel failed: open=%v err=%q", a.editChModalOpen, a.editChError)
+	}
+	saved := mustStoredConfig(t, st, cfg.ID).Channels[0]
+	if got := saved[model.KeyTvgShift]; got != "-1.5" {
+		t.Fatalf("saved KeyTvgShift = %q, want -1.5", got)
+	}
+
+	// Async worker path preserves/updates KeyTvgShift via 3-way merge.
+	w := editChannelSnapshotFor(mustStoredConfig(t, st, cfg.ID), saved)
+	w.newTvgShift = "+0.5"
+	next, _, err := runChannelEditWrite(st, w, channelEditForm{name: saved.Name(), rawURL: saved.URL(), group: saved.Group()})
+	if err != nil || next == nil {
+		t.Fatalf("runChannelEditWrite failed: next=%v err=%v", next, err)
+	}
+	if got := next.Channels[0][model.KeyTvgShift]; got != "+0.5" {
+		t.Fatalf("async saved KeyTvgShift = %q, want +0.5", got)
+	}
+	*a.findConfigByID(cfg.ID) = *next
+	a.bumpConfigRev(cfg.ID)
+
+	// Clearing tvg-shift deletes the attribute from the channel.
+	a.openEditChannelModal(cfg.ID, next.Channels[0], false)
+	a.editChTvgShift = "  "
+	a.saveEditedChannel()
+	if a.editChModalOpen || a.editChError != "" {
+		t.Fatalf("clear tvg-shift failed: open=%v err=%q", a.editChModalOpen, a.editChError)
+	}
+	cleared := mustStoredConfig(t, st, cfg.ID).Channels[0]
+	if _, exists := cleared[model.KeyTvgShift]; exists {
+		t.Fatalf("expected cleared KeyTvgShift to be removed, got %q", cleared[model.KeyTvgShift])
+	}
+
+	// Favorite edit path also persists KeyTvgShift.
+	favCh := cleared.Clone()
+	favKey := favCh.RecomputeKey()
+	favCh[model.KeyEntryID] = favKey
+	fav := model.Favorite{Key: favKey, Channel: favCh}
+	if err := st.UpsertFavorite(fav); err != nil {
+		t.Fatalf("UpsertFavorite: %v", err)
+	}
+	_ = a.reloadFavoritesFromStore()
+	a.openEditChannelModal("", a.favorites[0].Channel, true)
+	a.editChTvgShift = "+8"
+	a.saveEditedChannel()
+	if a.editChModalOpen || a.editChError != "" {
+		t.Fatalf("favorite tvg-shift save failed: open=%v err=%q", a.editChModalOpen, a.editChError)
+	}
+	if got := a.favorites[0].Channel[model.KeyTvgShift]; got != "+8" {
+		t.Fatalf("favorite KeyTvgShift = %q, want +8", got)
+	}
 }

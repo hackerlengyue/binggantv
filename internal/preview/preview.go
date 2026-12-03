@@ -948,6 +948,7 @@ type Manager struct {
 	latDispatching       bool
 	activeRun            map[*thumbJob]context.CancelFunc
 	gen                  uint64
+	probeRev             atomic.Uint64
 	runCtx               context.Context
 	runCancel            context.CancelFunc
 	latencySem           chan struct{}
@@ -3306,6 +3307,7 @@ func (m *Manager) storeResolutionLocked(key, label string) {
 		}
 	}
 	m.resolutions[key] = label
+	m.probeRev.Add(1)
 }
 
 // storeStreamMetaLocked records capture metadata while bounding the map by
@@ -3335,6 +3337,7 @@ func (m *Manager) storeStreamMetaLocked(key string, meta StreamMeta) {
 		}
 	}
 	m.streamMeta[key] = current
+	m.probeRev.Add(1)
 	if label := FormatResolutionLabel(current.Width, current.Height); label != "" {
 		m.storeResolutionLocked(key, label)
 	}
@@ -3448,6 +3451,7 @@ func (m *Manager) storeLatencyLocked(key string, entry LatencyEntry) {
 		}
 	}
 	m.latencies[key] = entry
+	m.probeRev.Add(1)
 }
 
 func (m *Manager) ensureLatencySemLocked() chan struct{} {
@@ -6022,6 +6026,28 @@ func (m *Manager) HandleMemoryPressure() int {
 	return cancelled + evicted
 }
 
+// ProbeRev returns a monotonic revision bumped whenever cached latency,
+// resolution, or stream metadata changes.
+func (m *Manager) ProbeRev() uint64 {
+	if m == nil {
+		return 0
+	}
+	return m.probeRev.Load()
+}
+
+// SetLatency records a latency probe entry in the cache.
+func (m *Manager) SetLatency(key string, entry LatencyEntry) {
+	if m == nil || key == "" {
+		return
+	}
+	if entry.ProbedAt.IsZero() {
+		entry.ProbedAt = time.Now()
+	}
+	m.mu.Lock()
+	m.storeLatencyLocked(key, entry)
+	m.mu.Unlock()
+}
+
 // GetLatency returns a cached latency probe if fresh.
 func (m *Manager) GetLatency(key string) (LatencyEntry, bool) {
 	m.mu.Lock()
@@ -6609,6 +6635,7 @@ func (m *Manager) ClearCache() error {
 	clear(m.failedAt)
 	clear(m.latencies)
 	clear(m.diskKeys)
+	m.probeRev.Add(1)
 	cacheDir := m.cacheDir
 	afterGen := m.testAfterClearGen
 	m.mu.Unlock()
@@ -6796,6 +6823,7 @@ func (m *Manager) ClearCache() error {
 	clear(m.failedAt)
 	clear(m.latencies)
 	clear(m.diskKeys)
+	m.probeRev.Add(1)
 	if diskIncomplete {
 		// A managed file survived the clear (or the directory could not be
 		// listed). The emptied mirror no longer proves anything about the disk,
