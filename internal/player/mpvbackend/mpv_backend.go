@@ -725,8 +725,10 @@ func (b *Backend) SetAspectMode(mode int) {
 	signalMPV(b.renderWake)
 }
 
-// SetDisplaySize updates the tile dimensions used for Fill mode. Zero or
-// negative dimensions restore the source-aspect fallback.
+// SetDisplaySize updates the tile dimensions that bound the software render
+// target for every aspect mode. Zero or negative dimensions restore the
+// source-size fallback. A changed size forces one re-render so zooming a tile
+// to the full surface restores full resolution even while the stream is paused.
 func (b *Backend) SetDisplaySize(width, height int) {
 	b.mu.Lock()
 	if b.lastReq.DisplayWidth == width && b.lastReq.DisplayHeight == height {
@@ -734,14 +736,9 @@ func (b *Backend) SetDisplaySize(width, height int) {
 		return
 	}
 	b.lastReq.DisplayWidth, b.lastReq.DisplayHeight = width, height
-	fill := b.lastReq.AspectMode == 2
-	if fill {
-		b.forceRender = true
-	}
+	b.forceRender = true
 	b.mu.Unlock()
-	if fill {
-		signalMPV(b.renderWake)
-	}
+	signalMPV(b.renderWake)
 }
 
 func (b *Backend) SetAudioDelayMs(ms int) {
@@ -794,6 +791,9 @@ func (b *Backend) SetQualityEnhance(enabled bool) {
 	defer b.openMu.Unlock()
 	b.mu.Lock()
 	req := b.lastReq
+	if req.LowMemoryProfile {
+		enabled = false
+	}
 	req.QualityEnhance = enabled
 	b.lastReq = req
 	b.mu.Unlock()
@@ -809,6 +809,9 @@ func (b *Backend) SetFrameInterp(enabled bool) {
 	defer b.openMu.Unlock()
 	b.mu.Lock()
 	req := b.lastReq
+	if req.LowMemoryProfile {
+		enabled = false
+	}
 	req.FrameInterp = enabled
 	b.lastReq = req
 	b.mu.Unlock()

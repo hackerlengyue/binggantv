@@ -192,7 +192,7 @@ type uiSettings struct {
 	launchPlaySource string // "recently" / "config" / "favorite"
 
 	// 分屏与字幕显示 (APTV Ch. 13.1)
-	splitLayoutMode           string // "grid" / "mainSub"
+	splitLayoutMode           string // "grid2" / "mainSub" / "grid" / "grid6" / "grid9"
 	subDisplayMode            string // "实时模式" / "平滑模式" / "稳定模式"
 	subMainFontSizeFullscreen float64
 	subOrigFontSizeFullscreen float64
@@ -633,7 +633,7 @@ func (s uiSettings) toDTO(sideW float32, collapsed bool) persistedSettingsDTO {
 		SubFloating:               s.subFloating,
 		PlayOnLaunch:              s.playOnLaunch,
 		LaunchPlaySource:          sanitizeEnum(s.launchPlaySource, def.launchPlaySource, settingsDTOLaunchPlaySources...),
-		SplitLayoutMode:           sanitizeEnum(s.splitLayoutMode, def.splitLayoutMode, "grid", "mainSub"),
+		SplitLayoutMode:           sanitizeEnum(s.splitLayoutMode, def.splitLayoutMode, "grid2", "mainSub", "grid", "grid6", "grid9"),
 		SubDisplayMode:            sanitizeEnum(s.subDisplayMode, def.subDisplayMode, "实时模式", "平滑模式", "稳定模式"),
 		SubMainFontSizeFullscreen: sanitizeFloat64(s.subMainFontSizeFullscreen, def.subMainFontSizeFullscreen, 10, 150),
 		SubOrigFontSizeFullscreen: sanitizeFloat64(s.subOrigFontSizeFullscreen, def.subOrigFontSizeFullscreen, 10, 150),
@@ -808,7 +808,7 @@ func (d persistedSettingsDTO) toSettings() uiSettings {
 		subFloating:               d.SubFloating,
 		playOnLaunch:              d.PlayOnLaunch,
 		launchPlaySource:          sanitizeEnum(d.LaunchPlaySource, def.launchPlaySource, settingsDTOLaunchPlaySources...),
-		splitLayoutMode:           sanitizeEnum(d.SplitLayoutMode, def.splitLayoutMode, "grid", "mainSub"),
+		splitLayoutMode:           sanitizeEnum(d.SplitLayoutMode, def.splitLayoutMode, "grid2", "mainSub", "grid", "grid6", "grid9"),
 		subDisplayMode:            sanitizeEnum(d.SubDisplayMode, def.subDisplayMode, "实时模式", "平滑模式", "稳定模式"),
 		subMainFontSizeFullscreen: sanitizeFloat64ZeroDefault(d.SubMainFontSizeFullscreen, def.subMainFontSizeFullscreen, 10, 150),
 		subOrigFontSizeFullscreen: sanitizeFloat64ZeroDefault(d.SubOrigFontSizeFullscreen, def.subOrigFontSizeFullscreen, 10, 150),

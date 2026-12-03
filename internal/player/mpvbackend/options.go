@@ -28,6 +28,11 @@ const (
 	maxRenderWidth  = 1920
 	maxRenderHeight = 1080
 
+	// minRenderWidth/minRenderHeight floor a downscaled tile target: below these
+	// the bitmap reads as mush and the savings are not worth the quality.
+	minRenderWidth  = 320
+	minRenderHeight = 180
+
 	// loadTimeout bounds how long a stream may stay "loading" before the
 	// backend reports a failure if mpv never supplies a matching END_FILE.
 	loadTimeout = 20 * time.Second
@@ -94,6 +99,13 @@ func baseOptions() []option {
 func mediaOptions(req player.BackendOpenRequest) []option {
 	buf := planBuffer(req.MiniBufferSec, req.SecondOpen)
 	asp := planAspect(req.AspectMode)
+	// Dense split grids cap the demuxer cache and decoder threads, and force the
+	// enhancement filters off. Every open writes these back, so a warm surface
+	// that previously ran low-memory is restored to the full budget.
+	demuxerMax, demuxerBack, decoderThreads := "64MiB", "16MiB", "0"
+	if req.LowMemoryProfile {
+		demuxerMax, demuxerBack, decoderThreads = "16MiB", "4MiB", "2"
+	}
 	opts := []option{
 		{Name: "hwdec", Value: hardwareDecodeValue(req.HardwareDecode)},
 		{Name: "user-agent", Value: userAgentValue(req.UserAgent)},
@@ -104,6 +116,9 @@ func mediaOptions(req player.BackendOpenRequest) []option {
 		{Name: "network-timeout", Value: strconv.Itoa(networkTimeoutSec(req.TimeoutSec))},
 		{Name: "cache-secs", Value: secondsValue(buf.CacheSecs)},
 		{Name: "demuxer-readahead-secs", Value: secondsValue(buf.ReadaheadSecs)},
+		{Name: "demuxer-max-bytes", Value: demuxerMax},
+		{Name: "demuxer-max-back-bytes", Value: demuxerBack},
+		{Name: "vd-lavc-threads", Value: decoderThreads},
 		{Name: "deinterlace", Value: deinterlaceValue(req)},
 		{Name: "vf", Value: videoFilterChain(req)},
 		{Name: "video-aspect-override", Value: asp.Override},
@@ -125,7 +140,7 @@ func mediaOptions(req player.BackendOpenRequest) []option {
 		{Name: "mute", Value: yesNo(req.Muted)},
 		{Name: "speed", Value: secondsValue(rateValue(req.Rate))},
 		{Name: "pause", Value: yesNo(!req.AutoPlay)},
-		{Name: "interpolation", Value: yesNo(req.FrameInterp)},
+		{Name: "interpolation", Value: yesNo(req.FrameInterp && !req.LowMemoryProfile)},
 	}
 	if req.ForceAVSync {
 		opts = append(opts, option{Name: "video-sync", Value: "audio"})
@@ -357,7 +372,7 @@ func videoFilterChain(req player.BackendOpenRequest) string {
 	if wantsDoubleRateDeinterlace(req) {
 		filters = append(filters, "yadif=mode=send_field:deint=interlaced")
 	}
-	if req.QualityEnhance {
+	if req.QualityEnhance && !req.LowMemoryProfile {
 		filters = append(filters, qualityEnhanceFilter)
 	}
 	return strings.Join(filters, ",")
@@ -598,13 +613,45 @@ func renderTargetForAspect(videoW, videoH, aspectMode int) (int, int) {
 	return renderTargetSize(w, h, maxRenderWidth, maxRenderHeight)
 }
 
-// Fill renders at the tile's aspect so mpv's panscan crops the video before
-// mpv composites subtitles. Cap the tile-sized target as for source sizes.
+// renderTargetForDisplay picks the software-render surface size for one tile.
+// The tile size is in DIPs, so doubling it keeps the bitmap crisp on HiDPI.
+// Fit and forced-aspect modes downscale the source into that budget.
 func renderTargetForDisplay(videoW, videoH, aspectMode, displayW, displayH int) (int, int) {
-	if aspectMode == 2 && videoW > 0 && videoH > 0 && displayW > 0 && displayH > 0 {
-		return renderTargetSize(displayW, displayH, maxRenderWidth, maxRenderHeight)
+	baseW, baseH := renderTargetForAspect(videoW, videoH, aspectMode)
+	if baseW <= 0 || baseH <= 0 || displayW <= 0 || displayH <= 0 {
+		return baseW, baseH
 	}
-	return renderTargetForAspect(videoW, videoH, aspectMode)
+	if aspectMode == 2 {
+		// Fill keeps the tile's aspect so mpv panscan crops the video before
+		// compositing subtitles. Scale both axes together through floor and cap.
+		w, h := float64(displayW), float64(displayH)
+		scale := max(2, minRenderWidth/w, minRenderHeight/h)
+		scale = min(scale, maxRenderWidth/w, maxRenderHeight/h)
+		return max(1, int(math.Round(w*scale))), max(1, int(math.Round(h*scale)))
+	}
+	maxW, maxH := displayW*2, displayH*2
+	if baseW <= maxW && baseH <= maxH {
+		return baseW, baseH
+	}
+	scale := math.Min(float64(maxW)/float64(baseW), float64(maxH)/float64(baseH))
+	w := max(1, int(math.Round(float64(baseW)*scale)))
+	h := max(1, int(math.Round(float64(baseH)*scale)))
+	// Floor the downscaled target, never growing past the source dimensions.
+	floorScale := 1.0
+	if w < minRenderWidth {
+		floorScale = math.Max(floorScale, float64(minRenderWidth)/float64(w))
+	}
+	if h < minRenderHeight {
+		floorScale = math.Max(floorScale, float64(minRenderHeight)/float64(h))
+	}
+	if floorScale > 1 {
+		// Never let the floor overshoot the source: capping the factor keeps the
+		// bitmap aspect exact instead of clamping one axis independently.
+		floorScale = math.Min(floorScale, math.Min(float64(baseW)/float64(w), float64(baseH)/float64(h)))
+		w = max(1, int(math.Round(float64(w)*floorScale)))
+		h = max(1, int(math.Round(float64(h)*floorScale)))
+	}
+	return renderTargetSize(w, h, maxRenderWidth, maxRenderHeight)
 }
 
 // frameDisplaySize resolves the frame's display dimensions from mpv's video

@@ -35,13 +35,17 @@ type BackendOpenRequest struct {
 	AudioDelayMs          int
 	QualityEnhance        bool
 	FrameInterp           bool
-	AspectMode            int
-	DisplayWidth          int // optional tile width for libmpv Fill mode
-	DisplayHeight         int // optional tile height for libmpv Fill mode
-	AutoPlay              bool
-	Volume                float64
-	Muted                 bool
-	Rate                  float64
+	// LowMemoryProfile asks the engine to trade buffering and enhancement work
+	// for a smaller footprint, as dense split-screen grids require. It caps the
+	// demuxer cache, limits decoder threads and disables enhancement filters.
+	LowMemoryProfile bool
+	AspectMode       int
+	DisplayWidth     int // optional tile width bounding the software render target
+	DisplayHeight    int // optional tile height bounding the software render target
+	AutoPlay         bool
+	Volume           float64
+	Muted            bool
+	Rate             float64
 }
 
 // BackendTrack describes one live audio or embedded subtitle track reported by
