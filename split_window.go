@@ -716,11 +716,12 @@ func (a *app) bindSplitWindowShortcuts(c *ui.Context, s *splitWindowState) {
 			}
 			// The open picker owns the keyboard: number keys type into its
 			// search field instead of moving the background audio focus.
-			if c.FocusTakesText() || s.pickerSlot >= 0 {
+			if c.FocusTakesText() || s.pickerSlot >= 0 || s.presetModalOpen {
 				return
 			}
 			if s.slots[slot].channel != nil {
 				s.clearConfirmOpen = false
+				s.presetMenuOpen = false
 				if s.zoomedSlot >= 0 {
 					// While zoomed, a number key switches the zoomed picture so
 					// the sound never comes from a hidden tile.
@@ -735,20 +736,22 @@ func (a *app) bindSplitWindowShortcuts(c *ui.Context, s *splitWindowState) {
 		if c.ShortcutRepeated() {
 			return
 		}
-		if c.FocusTakesText() || s.pickerSlot >= 0 {
+		if c.FocusTakesText() || s.pickerSlot >= 0 || s.presetModalOpen {
 			return
 		}
 		s.clearConfirmOpen = false
+		s.presetMenuOpen = false
 		a.toggleSplitGlobalMute()
 	})
 	c.OnShortcut(0, ui.KeyL, func() {
 		if c.ShortcutRepeated() {
 			return
 		}
-		if c.FocusTakesText() || s.pickerSlot >= 0 {
+		if c.FocusTakesText() || s.pickerSlot >= 0 || s.presetModalOpen {
 			return
 		}
 		s.clearConfirmOpen = false
+		s.presetMenuOpen = false
 		a.toggleSplitLayoutMode()
 	})
 	c.OnShortcut(0, ui.KeyP, func() {
@@ -772,8 +775,8 @@ func (a *app) bindSplitWindowShortcuts(c *ui.Context, s *splitWindowState) {
 			if c.ShortcutRepeated() || !zoomActive() {
 				return
 			}
-			if s.slots[s.activeSlot].channel != nil {
-				a.toggleSplitZoom(s.activeSlot)
+			if active := s.activeSlot; active >= 0 && active < visible && s.slots[active].channel != nil {
+				a.toggleSplitZoom(active)
 			}
 		})
 	}
@@ -1198,10 +1201,10 @@ func (a *app) renderSplitToolbar(c *ui.Context, s *splitWindowState) {
 		})
 		if clearBtn.Clicked() && populated > 0 {
 			s.toolbarFocus = splitFocusNone
+			s.presetMenuOpen = false
 			s.clearConfirmOpen = !s.clearConfirmOpen
 		}
 	})
-	a.renderSplitPresets(c, s, presetsBtn)
 	if populated > 0 {
 		ui.Popover(c.Key("sp-clear-popover"), clearBtn, &s.clearConfirmOpen, func() {
 			ui.Column(c).Padding(10, 12).Gap(8).MinWidth(180).Children(func() {
@@ -1237,6 +1240,7 @@ func (a *app) renderSplitToolbar(c *ui.Context, s *splitWindowState) {
 			})
 		})
 	}
+	a.renderSplitPresets(c, s, presetsBtn)
 	layout.Divider(c, layout.DividerProps{})
 }
 
@@ -1285,46 +1289,57 @@ func (a *app) renderSplitSurface(c *ui.Context, s *splitWindowState) {
 			return
 		}
 		// The zoomed tile was cleared or the layout shrank under it.
-		s.zoomedSlot = -1
+		a.exitSplitZoom(s)
 	}
 
 	visible := splitLayoutSlotCount(s.layoutMode)
 	if visible <= 0 {
 		return
 	}
+	var dropFrom, dropTo int
+	var dropped bool
+	renderTile := func(idx int) {
+		if from, ok := a.renderSplitSlotTile(c, s, idx); ok {
+			dropFrom, dropTo, dropped = from, idx, true
+		}
+	}
 	switch s.layoutMode {
 	case splitLayoutMainSub:
 		surface.Children(func() {
 			ui.Row(c.Key("sp-main-sub")).FillWidth().Grow(1).Gap(6).Children(func() {
 				ui.Column(c).Grow(3).FillHeight().AlignItems(ui.Stretch).Children(func() {
-					a.renderSplitSlotTile(c, s, 0)
+					renderTile(0)
 				})
 				ui.Column(c).Grow(1).FillHeight().Gap(6).AlignItems(ui.Stretch).Children(func() {
 					for i := 1; i < visible; i++ {
-						a.renderSplitSlotTile(c, s, i)
+						renderTile(i)
 					}
 				})
 			})
 		})
 	case splitLayout2x1:
-		a.renderSplitGrid(c, s, 2, 1)
+		renderSplitGrid(c, 2, 1, renderTile)
 	case splitLayout3x2:
-		a.renderSplitGrid(c, s, 3, 2)
+		renderSplitGrid(c, 3, 2, renderTile)
 	case splitLayout3x3:
-		a.renderSplitGrid(c, s, 3, 3)
+		renderSplitGrid(c, 3, 3, renderTile)
 	default:
-		a.renderSplitGrid(c, s, 2, 2)
+		renderSplitGrid(c, 2, 2, renderTile)
+	}
+	// Swap only after every tile has mounted its original surface for this build.
+	if dropped && a.swapSplitSlots(dropFrom, dropTo) {
+		c.Invalidate()
 	}
 }
 
 // renderSplitGrid lays out rows x cols tiles in reading order.
-func (a *app) renderSplitGrid(c *ui.Context, s *splitWindowState, cols, rows int) {
+func renderSplitGrid(c *ui.Context, cols, rows int, renderTile func(int)) {
 	ui.Column(c).FillWidth().Grow(1).Gap(6).Children(func() {
 		for row := 0; row < rows; row++ {
 			row := row
 			ui.Row(c.Key("sp-grid-row-" + strconv.Itoa(row))).FillWidth().Grow(1).Gap(6).Children(func() {
 				for col := 0; col < cols; col++ {
-					a.renderSplitSlotTile(c, s, row*cols+col)
+					renderTile(row*cols + col)
 				}
 			})
 		}
@@ -1334,7 +1349,7 @@ func (a *app) renderSplitGrid(c *ui.Context, s *splitWindowState, cols, rows int
 // renderSplitSlotTile renders one live view with its overlay title, audio-focus marker, and
 // compact controls. The audio-focus slot carries a calm cinema-blue border; every tile keeps
 // the same 2px frame so moving focus never resizes the picture.
-func (a *app) renderSplitSlotTile(c *ui.Context, s *splitWindowState, idx int) {
+func (a *app) renderSplitSlotTile(c *ui.Context, s *splitWindowState, idx int) (dropFrom int, dropped bool) {
 	tr := i18n.Translator(a.settings.language)
 	tk := lobeTokens(c)
 	slot := &s.slots[idx]
@@ -1377,8 +1392,8 @@ func (a *app) renderSplitSlotTile(c *ui.Context, s *splitWindowState, idx int) {
 		if slot.channel != nil {
 			tile.Drag(splitSlotDragPayload{fromIdx: idx})
 		}
-		if payload, dropped := ui.Drop[splitSlotDragPayload](tile); dropped {
-			a.swapSplitSlots(payload.fromIdx, idx)
+		if payload, ok := ui.Drop[splitSlotDragPayload](tile); ok {
+			dropFrom, dropped = payload.fromIdx, true
 		}
 		if payload, over := ui.DragOver[splitSlotDragPayload](tile); over && payload.fromIdx != idx {
 			draggingOver = true
@@ -1442,6 +1457,7 @@ func (a *app) renderSplitSlotTile(c *ui.Context, s *splitWindowState, idx int) {
 			a.renderSplitSlotOverlay(c, s, idx, tileHovered, tileFocused)
 		}
 	})
+	return dropFrom, dropped
 }
 
 func (a *app) renderSplitRelayVideo(c *ui.Context, tile ui.Element, layoutMode, id string, vp *ui.VideoPlayer) {
@@ -1615,7 +1631,7 @@ func (a *app) renderSplitSlotOverlay(c *ui.Context, s *splitWindowState, idx int
 			if splitGlassIcon(c, zoomIcon, zoomTitle, zoomTitle, zoomed, false).KeepFocus().Clicked() {
 				a.toggleSplitZoom(idx)
 			}
-			if splitGlassIcon(c, lucide.Maximize2(), singleTitle, singleTitle, false, false).KeepFocus().Clicked() {
+			if splitGlassIcon(c, lucide.ExternalLink(), singleTitle, singleTitle, false, false).KeepFocus().Clicked() {
 				a.openSplitSlotInPlayer(idx)
 			}
 			if splitGlassIcon(c, lucide.ListVideo(), changeTitle, changeTitle, false, false).KeepFocus().Clicked() {
@@ -1911,6 +1927,7 @@ func (a *app) openSplitPicker(idx int) {
 		return
 	}
 	s.clearConfirmOpen = false
+	s.presetMenuOpen = false
 	s.pickerSlot = idx
 	s.pickerQuery = ""
 	s.pickerSelected = -1
@@ -3924,15 +3941,7 @@ func (a *app) pauseSplitSlotsForSuspend() bool {
 	paused := false
 	for i := range s.slots {
 		slot := &s.slots[i]
-		if slot.zoomPaused {
-			// The zoom bar paused this sibling. Sleep now owns the reconnect:
-			// hand it to powerPaused so wake starts a fresh pipeline instead of
-			// resuming a stream that went stale during sleep.
-			slot.zoomPaused = false
-			slot.powerPaused = true
-			paused = true
-			continue
-		}
+		zoomPaused := slot.zoomPaused
 		connecting := slot.loading && slot.cancel != nil
 		finite := splitSlotFinite(slot)
 		liveEnded := slot.channel != nil && slot.errMsg == "" && slot.nativeSurf != nil &&
@@ -3945,11 +3954,13 @@ func (a *app) pauseSplitSlotsForSuspend() bool {
 			slot.cancel = nil
 			slot.nativeHLS = nativeHLSUnknown
 		}
-		if slot.powerPaused || (!connecting && !splitSlotActivelyPlaying(slot) && !liveEnded) {
+		if slot.powerPaused || (!zoomPaused && !connecting && !splitSlotActivelyPlaying(slot) && !liveEnded) {
 			continue
 		}
-		// A native Pause can publish a snapshot before it returns.
+		// Sleep owns the reconnect, including for siblings zoom already paused.
+		// Set the flag before a native Pause can publish a snapshot.
 		slot.powerPaused = true
+		slot.zoomPaused = false
 		paused = true
 		if connecting {
 			// Retire the startup before canceling it so a queued result cannot
@@ -3959,17 +3970,21 @@ func (a *app) pauseSplitSlotsForSuspend() bool {
 			slot.cancel = nil
 			continue
 		}
-		if slot.vp != nil {
-			if finite && !slot.relaySess.LiveEOFAfterEndList() && slot.wakePosition == 0 {
+		if finite && slot.wakePosition == 0 {
+			if slot.vp != nil && !slot.relaySess.LiveEOFAfterEndList() {
 				slot.wakePosition = max(0, slot.vp.Position())
-			}
-			slot.vp.Pause()
-		}
-		if slot.nativeSurf != nil {
-			if finite && slot.wakePosition == 0 {
+			} else if slot.nativeSurf != nil {
 				pos := nativeLiveSanitizePosition(slot.nativeSnap.PositionSec, 0)
 				slot.wakePosition = max(0, time.Duration(pos*float64(time.Second)))
 			}
+		}
+		if zoomPaused {
+			continue
+		}
+		if slot.vp != nil {
+			slot.vp.Pause()
+		}
+		if slot.nativeSurf != nil {
 			slot.nativeSurf.Pause()
 		}
 	}
@@ -3991,16 +4006,20 @@ func (a *app) splitHasPowerPausedSlots() bool {
 	return false
 }
 
-// resumeSplitSlotsAfterSuspend opens a fresh pipeline for each paused tile.
-// Live tiles reconnect at the live edge; finite tiles seek when ready.
+// resumeSplitSlotsAfterSuspend opens a fresh pipeline for each eligible paused tile.
+// Hidden tiles stay parked until they are shown or the zoom pause is turned off.
 func (a *app) resumeSplitSlotsAfterSuspend() {
+	if power := a.desktopMediaPower(); power != nil && (power.suspended || power.splitResume != nil) {
+		return
+	}
 	s, ok := a.lookupSplitState()
 	if !ok {
 		return
 	}
-	for i := range s.slots {
+	resumed := false
+	for i := 0; i < splitLayoutSlotCount(s.layoutMode); i++ {
 		slot := &s.slots[i]
-		if !slot.powerPaused {
+		if !slot.powerPaused || (s.pauseOthersOnZoom && s.zoomedSlot >= 0 && i != s.zoomedSlot) {
 			continue
 		}
 		slot.powerPaused = false
@@ -4009,15 +4028,18 @@ func (a *app) resumeSplitSlotsAfterSuspend() {
 		}
 		slot.liveReconnects = 0
 		a.startSlotPlayback(i)
+		resumed = true
 	}
-	a.applySplitAudioFocus()
-	a.syncDesktopDisplayAwake()
+	if resumed {
+		a.applySplitAudioFocus()
+		a.syncDesktopDisplayAwake()
+	}
 }
 
 // swapSplitSlots exchanges two visible tiles in place. The whole splitSlot struct moves, so a
 // live stream keeps its startup token, native surface, relay session and snapshot: the picture
-// continues without a restart or a dropped frame. Audio focus and a deferred EOF handoff follow
-// the tile they pointed at.
+// continues without a restart or a dropped frame. Audio focus, picker, zoom and deferred EOF
+// handoff follow the tile they pointed at.
 func (a *app) swapSplitSlots(from, to int) bool {
 	s, ok := a.lookupSplitState()
 	if !ok {
@@ -4028,19 +4050,21 @@ func (a *app) swapSplitSlots(from, to int) bool {
 		return false
 	}
 	s.slots[from], s.slots[to] = s.slots[to], s.slots[from]
-	switch s.activeSlot {
-	case from:
-		s.activeSlot = to
-	case to:
-		s.activeSlot = from
-	}
-	if s.deferredAudioHandoff {
-		switch s.deferredAudioHandoffIdx {
+	remap := func(idx int) int {
+		switch idx {
 		case from:
-			s.deferredAudioHandoffIdx = to
+			return to
 		case to:
-			s.deferredAudioHandoffIdx = from
+			return from
+		default:
+			return idx
 		}
+	}
+	s.activeSlot = remap(s.activeSlot)
+	s.pickerSlot = remap(s.pickerSlot)
+	s.zoomedSlot = remap(s.zoomedSlot)
+	if s.deferredAudioHandoff {
+		s.deferredAudioHandoffIdx = remap(s.deferredAudioHandoffIdx)
 	}
 	a.applySplitAudioFocus()
 	return true
@@ -4169,7 +4193,7 @@ func (a *app) clearSplitSlots() {
 	if !ok {
 		return
 	}
-	a.exitSplitZoom(s)
+	s.zoomedSlot = -1
 	var surfaces []nativePlayerSurface
 	for i := range s.slots {
 		if surf := detachSplitSlotNativeSurface(&s.slots[i]); surf != nil {
@@ -4180,7 +4204,6 @@ func (a *app) clearSplitSlots() {
 	}
 	a.teardownSplitNativeSurfaces(surfaces)
 	s.activeSlot = 0
-	s.zoomedSlot = -1
 	a.clearDeferredSplitAudioHandoff(s)
 	s.pickerSlot = -1
 	s.pickerQuery = ""
@@ -4193,9 +4216,8 @@ func (a *app) clearSplitSlots() {
 	a.syncDesktopDisplayAwake()
 }
 
-// setSplitLayoutMode switches layouts and persists the preference. A layout change always
-// leaves zoom first, and shrinking the grid tears the now-hidden slots down synchronously
-// before the new layout paints.
+// setSplitLayoutMode switches layouts and persists the preference. A layout change leaves zoom,
+// and shrinking tears the now-hidden slots down before resuming the remaining tiles.
 func (a *app) setSplitLayoutMode(mode string) {
 	if splitLayoutSlotCount(mode) == 0 {
 		return
@@ -4227,10 +4249,9 @@ func (a *app) applySplitLayoutModeLocked(s *splitWindowState, mode string) bool 
 		return false
 	}
 	oldCount := splitLayoutSlotCount(s.layoutMode)
-	// Any layout change leaves zoom so the new grid is immediately visible.
-	a.exitSplitZoom(s)
-	s.layoutMode = mode
 	if newCount >= oldCount {
+		s.layoutMode = mode
+		a.exitSplitZoom(s)
 		return true
 	}
 	var surfaces []nativePlayerSurface
@@ -4263,9 +4284,13 @@ func (a *app) applySplitLayoutModeLocked(s *splitWindowState, mode string) bool 
 	if s.deferredAudioHandoff && s.deferredAudioHandoffIdx >= newCount {
 		a.clearDeferredSplitAudioHandoff(s)
 	}
+	s.layoutMode = mode
+	a.exitSplitZoom(s)
 	if s.activeSlot >= newCount {
 		a.reconcileSplitAudioOwner(s)
 		a.applySplitAudioFocus()
+	} else if !splitAnySlotAttached(s) && !splitAnySlotLoading(s) {
+		a.restoreMainPlayerAudioAfterSplit(s)
 	}
 	a.syncDesktopDisplayAwake()
 	return true

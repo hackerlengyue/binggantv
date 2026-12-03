@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -30,6 +31,8 @@ const (
 	maxSplitPresets        = 24
 	maxSplitPresetNameLen  = 64
 )
+
+var errSplitPresetLimitReached = errors.New("split preset limit reached")
 
 // splitPresetSlotRef names one saved tile. ConfigID == "" resolves through Favorites.
 type splitPresetSlotRef struct {
@@ -75,7 +78,7 @@ const (
 	errSplitPresetNameInvalid splitPresetNameError = "预设名称包含无效字符"
 )
 
-// splitPresetValidateName trims and validates a preset name: 1..64 runes, no control runes.
+// splitPresetValidateName trims and validates a preset name: 1..64 runes, no control or format runes.
 func splitPresetValidateName(name string) (string, error) {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -85,7 +88,7 @@ func splitPresetValidateName(name string) (string, error) {
 		return "", errSplitPresetNameTooLong
 	}
 	for _, r := range name {
-		if unicode.IsControl(r) {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			return "", errSplitPresetNameInvalid
 		}
 	}
@@ -157,13 +160,12 @@ func (a *app) loadSplitPresetsFromStore() []splitPreset {
 // persistSplitPresets writes the device-local envelope unless a backup restore replaced the
 // store snapshot in the meantime.
 func (a *app) persistSplitPresets(s *splitWindowState) error {
-	if a.store == nil || s == nil {
-		return nil
+	if a.store == nil {
+		return errors.New("数据存储未初始化")
 	}
 	if a.storeRestorePending.Load() {
-		return nil
+		return errors.New("正在导入...")
 	}
-	expectedEpoch := a.storeEpoch.Load()
 	data, err := json.Marshal(splitPresetsEnvelope{Version: 1, Presets: s.presets})
 	if err != nil {
 		return err
@@ -175,8 +177,8 @@ func (a *app) persistSplitPresets(s *splitWindowState) error {
 		return err
 	}
 	defer finish()
-	if a.storeRestorePending.Load() || a.storeEpoch.Load() != expectedEpoch {
-		return nil
+	if a.storeRestorePending.Load() || a.storeEpoch.Load() != s.presetsEpoch {
+		return errors.New("正在导入...")
 	}
 	return a.store.SetSetting(splitPresetsSettingKey, string(data))
 }
@@ -348,7 +350,7 @@ func (a *app) saveSplitPresetCurrent(s *splitWindowState, name string) (splitPre
 	}
 	idx := splitPresetNameIndex(s, name)
 	if idx < 0 && len(s.presets) >= maxSplitPresets {
-		return splitPreset{}, skipped, fmt.Errorf("预设数量已达上限（%d）", maxSplitPresets)
+		return splitPreset{}, skipped, errSplitPresetLimitReached
 	}
 	now := timeNowUnix()
 	if idx >= 0 {
@@ -419,9 +421,14 @@ func (a *app) renameSplitPreset(s *splitWindowState, id, name string) error {
 	if other := splitPresetNameIndex(s, name); other >= 0 && other != idx {
 		return errors.New("已存在同名预设")
 	}
+	previous := s.presets[idx]
 	s.presets[idx].Name = name
 	s.presets[idx].UpdatedAt = timeNowUnix()
-	return a.persistSplitPresets(s)
+	if err := a.persistSplitPresets(s); err != nil {
+		s.presets[idx] = previous
+		return err
+	}
+	return nil
 }
 
 // deleteSplitPreset removes one saved preset.
@@ -431,8 +438,13 @@ func (a *app) deleteSplitPreset(s *splitWindowState, id string) error {
 	if idx < 0 {
 		return errors.New("预设不存在")
 	}
-	s.presets = append(s.presets[:idx], s.presets[idx+1:]...)
-	return a.persistSplitPresets(s)
+	previous := s.presets
+	s.presets = slices.Delete(slices.Clone(previous), idx, idx+1)
+	if err := a.persistSplitPresets(s); err != nil {
+		s.presets = previous
+		return err
+	}
+	return nil
 }
 
 func clampedSplitActiveSlot(s *splitWindowState, active int) int {
@@ -455,7 +467,6 @@ func (a *app) loadSplitPreset(s *splitWindowState, preset splitPreset) (loaded, 
 	if s == nil || splitLayoutSlotCount(preset.LayoutMode) == 0 {
 		return 0, len(preset.Slots)
 	}
-	a.exitSplitZoom(s)
 	a.clearSplitSlots()
 	a.setSplitLayoutMode(preset.LayoutMode)
 	count := splitLayoutSlotCount(preset.LayoutMode)
@@ -558,8 +569,13 @@ func (a *app) submitSplitPresetModal(s *splitWindowState) {
 		}
 		a.setInfoNoticeFor(winScopeSplit, i18n.Tf(a.settings.language, "已重命名预设「%s」", name))
 	default:
+		a.reloadSplitPresetsIfNeeded(s)
 		existed := splitPresetNameIndex(s, name) >= 0
 		preset, skipped, err := a.saveSplitPresetCurrent(s, name)
+		if errors.Is(err, errSplitPresetLimitReached) {
+			s.presetModalErr = i18n.Tf(a.settings.language, "预设数量已达上限（%d）", maxSplitPresets)
+			return
+		}
 		if err != nil {
 			s.presetModalErr = tr(err.Error())
 			return
@@ -595,7 +611,7 @@ func (a *app) renderSplitPresets(c *ui.Context, s *splitWindowState, anchor ui.E
 					Variant: action.Primary,
 					Size:    theme.Small,
 				}).KeepFocus()
-				saveBtn.Disabled(populated == 0 || len(s.presets) >= maxSplitPresets)
+				saveBtn.Disabled(populated == 0)
 				if saveBtn.Clicked() {
 					a.openSplitPresetSaveModal(s)
 				}
@@ -607,8 +623,7 @@ func (a *app) renderSplitPresets(c *ui.Context, s *splitWindowState, anchor ui.E
 			}
 			layout.ScrollArea(c.Key("sp-presets-scroll"), layout.ScrollAreaProps{}, func() {
 				ui.Column(c).FillWidth().Gap(3).Children(func() {
-					for i := range s.presets {
-						preset := &s.presets[i]
+					for _, preset := range s.presets {
 						rowKey := "sp-preset-row-" + preset.ID
 						row := ui.Row(c.Key(rowKey)).FillWidth().Padding(4, 5).Gap(4).AlignItems(ui.Center).Radius(6)
 						if row.Hovered() {

@@ -6,9 +6,9 @@ import (
 	"binggantv/internal/player"
 )
 
-// TestRenderTargetForDisplayDownscalesAllAspectModes covers the dense split-grid budget: every
-// aspect mode renders at min(source, tile*2), floored at 320x180 and capped at 1920x1080.
-func TestRenderTargetForDisplayDownscalesAllAspectModes(t *testing.T) {
+// TestRenderTargetForDisplay covers the dense split-grid budget and the tile aspect
+// Fill needs to composite subtitles inside the cropped video.
+func TestRenderTargetForDisplay(t *testing.T) {
 	tests := []struct {
 		name                       string
 		videoW, videoH, aspectMode int
@@ -31,9 +31,24 @@ func TestRenderTargetForDisplayDownscalesAllAspectModes(t *testing.T) {
 			wantW: 571, wantH: 428,
 		},
 		{
-			name:   "fill at a HiDPI tile keeps the full source within display*2",
-			videoW: 1920, videoH: 1080, aspectMode: 2, displayW: 960, displayH: 544,
-			wantW: 1920, wantH: 1080,
+			name:   "fill matches a portrait tile at twice the DIP size",
+			videoW: 1920, videoH: 1080, aspectMode: 2, displayW: 250, displayH: 400,
+			wantW: 500, wantH: 800,
+		},
+		{
+			name:   "fill floor preserves the tile aspect",
+			videoW: 1920, videoH: 1080, aspectMode: 2, displayW: 100, displayH: 75,
+			wantW: 320, wantH: 240,
+		},
+		{
+			name:   "fill cap preserves the tile aspect",
+			videoW: 640, videoH: 360, aspectMode: 2, displayW: 2000, displayH: 2000,
+			wantW: 1080, wantH: 1080,
+		},
+		{
+			name:   "fill without a tile size falls back to source aspect",
+			videoW: 640, videoH: 360, aspectMode: 2,
+			wantW: 640, wantH: 360,
 		},
 		{
 			name:   "tiny tile floors at 320x180",

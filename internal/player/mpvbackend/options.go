@@ -590,17 +590,20 @@ func renderTargetForAspect(videoW, videoH, aspectMode int) (int, int) {
 }
 
 // renderTargetForDisplay picks the software-render surface size for one tile.
-// All aspect modes downscale to min(source, display*2): the display size is in
-// DIPs, so doubling keeps the bitmap crisp on HiDPI screens while a dense grid
-// tile renders roughly a quarter of the pixels per axis instead of paying for a
-// full 1080p software conversion nine times. The target is floored at 320x180
-// (below that the picture is unreadably soft) and capped at the renderer's
-// maximum. When the window zooms a tile to the full surface, SetDisplaySize
-// immediately restores the larger target.
+// The tile size is in DIPs, so doubling it keeps the bitmap crisp on HiDPI.
+// Fit and forced-aspect modes downscale the source into that budget.
 func renderTargetForDisplay(videoW, videoH, aspectMode, displayW, displayH int) (int, int) {
 	baseW, baseH := renderTargetForAspect(videoW, videoH, aspectMode)
 	if baseW <= 0 || baseH <= 0 || displayW <= 0 || displayH <= 0 {
 		return baseW, baseH
+	}
+	if aspectMode == 2 {
+		// Fill keeps the tile's aspect so mpv panscan crops the video before
+		// compositing subtitles. Scale both axes together through floor and cap.
+		w, h := float64(displayW), float64(displayH)
+		scale := max(2, minRenderWidth/w, minRenderHeight/h)
+		scale = min(scale, maxRenderWidth/w, maxRenderHeight/h)
+		return max(1, int(math.Round(w*scale))), max(1, int(math.Round(h*scale)))
 	}
 	maxW, maxH := displayW*2, displayH*2
 	if baseW <= maxW && baseH <= maxH {

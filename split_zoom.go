@@ -50,6 +50,7 @@ func (a *app) enterSplitZoom(s *splitWindowState, idx int) bool {
 	if s.pauseOthersOnZoom {
 		a.pauseSplitBackgroundSlots(s, idx)
 	}
+	a.resumeSplitSlotsAfterSuspend()
 	return true
 }
 
@@ -61,6 +62,7 @@ func (a *app) exitSplitZoom(s *splitWindowState) bool {
 	}
 	s.zoomedSlot = -1
 	a.resumeSplitZoomPausedSlots(s)
+	a.resumeSplitSlotsAfterSuspend()
 	return true
 }
 
@@ -141,6 +143,7 @@ func (a *app) toggleSplitPauseOthersOnZoom(s *splitWindowState) {
 		return
 	}
 	a.resumeSplitZoomPausedSlots(s)
+	a.resumeSplitSlotsAfterSuspend()
 }
 
 // renderSplitZoomBar draws the floating smoked-glass pill over a zoomed tile: return-to-grid,
@@ -154,16 +157,17 @@ func (a *app) renderSplitZoomBar(c *ui.Context, s *splitWindowState) {
 	ui.Row(c.Key("sp-zoom-bar")).Absolute().Left(14).Top(14).
 		Padding(5, 7).Gap(6).AlignItems(ui.Center).Radius(999).
 		Background(splitGlassBarFill).Border(1, splitGlassBorder).Children(func() {
+		backLabel := tr("返回分屏") + " (Esc)"
 		back := ui.ButtonBase(c.Key("sp-zoom-back")).Row().Height(26).Padding(0, 10).
 			Radius(999).Gap(5).AlignItems(ui.Center).Cursor(ui.CursorPointer).KeepFocus().
-			Label(tr("返回分屏")).Tooltip(tr("← 返回分屏 (Esc)"))
+			Label(tr("返回分屏")).Tooltip(backLabel)
 		back.Background(splitGlassFill).Border(1, splitGlassBorder)
 		if back.Hovered() || back.Pressed() {
 			back.Background(splitGlassFillHover)
 		}
 		back.Children(func() {
-			ui.Icon(c, lucide.ArrowLeft()).FontSize(13).TextColor(splitGlassInk).Shrink(0)
-			ui.Text(c, tr("← 返回分屏 (Esc)")).FontSize(12).FontWeight(500).TextColor(splitGlassInk).SingleLine()
+			ui.Icon(c, lobeDirectionalIcon(c, lucide.ArrowLeft(), lucide.ArrowRight())).FontSize(13).TextColor(splitGlassInk).Shrink(0)
+			ui.Text(c, backLabel).FontSize(12).FontWeight(500).TextColor(splitGlassInk).SingleLine()
 		})
 		if back.Clicked() {
 			a.exitSplitZoom(s)

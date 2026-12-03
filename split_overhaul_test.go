@@ -3,12 +3,14 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/egoist/mygo/ui"
 
+	"binggantv/internal/i18n"
 	"binggantv/internal/model"
 	"binggantv/internal/player"
 )
@@ -154,6 +156,8 @@ func TestSplitSwapSlotsMovesAudioAndHandoff(t *testing.T) {
 	s.activeSlot = 2
 	s.deferredAudioHandoff = true
 	s.deferredAudioHandoffIdx = 4
+	s.pickerSlot = 2
+	s.zoomedSlot = 7
 
 	if !a.swapSplitSlots(2, 7) {
 		t.Fatal("swapSplitSlots refused a valid visible pair")
@@ -169,6 +173,9 @@ func TestSplitSwapSlotsMovesAudioAndHandoff(t *testing.T) {
 	}
 	if !s.deferredAudioHandoff || s.deferredAudioHandoffIdx != 4 {
 		t.Fatalf("unrelated deferred handoff moved: %+v", s)
+	}
+	if s.pickerSlot != 7 || s.zoomedSlot != 2 {
+		t.Fatalf("picker = %d, zoom = %d, want 7/2 after swap", s.pickerSlot, s.zoomedSlot)
 	}
 	// Dropping onto an empty tile also swaps, leaving the source empty.
 	if !a.swapSplitSlots(7, 8) || s.slots[8].channel != &ch2 || s.slots[7].channel != nil {
@@ -240,29 +247,61 @@ func TestSplitZoomPausesBackgroundAndRestores(t *testing.T) {
 	}
 }
 
-// TestSplitZoomBackgroundPauseSurvivesSleepHandoff checks that system sleep takes ownership of a
-// zoom-paused tile: wake must reconnect it instead of resuming a stale stream.
 func TestSplitZoomBackgroundPauseSurvivesSleepHandoff(t *testing.T) {
-	a := splitNativeTestApp(t)
-	s := a.splitState()
-	s.layoutMode = splitLayoutGrid
-	s.zoomedSlot = 0
-	s.pauseOthersOnZoom = true
-	ch0 := splitNativeTestChannel("睡眠缩放一", 1)
-	ch1 := splitNativeTestChannel("睡眠缩放二", 2)
-	s.slots[0] = splitSlot{channel: &ch0, startID: 1, nativeSurf: newFakeNativePlayerSurface("test-native"), nativeSnap: player.BackendSnapshot{State: "playing"}}
-	s.slots[1] = splitSlot{channel: &ch1, startID: 2, nativeSurf: newFakeNativePlayerSurface("test-native"), nativeSnap: player.BackendSnapshot{State: "playing"}, zoomPaused: true}
+	for _, action := range []string{"exit", "unpause", "switch tile"} {
+		t.Run(action, func(t *testing.T) {
+			a := splitNativeTestApp(t)
+			s := a.splitState()
+			s.zoomedSlot = 0
+			s.pauseOthersOnZoom = true
+			var fakes [3]*fakeNativePlayerSurface
+			for i := range fakes {
+				ch := splitNativeTestChannel("Sleep and zoom", i)
+				ch[model.KeyMediaMode] = "vod"
+				fakes[i] = newFakeNativePlayerSurface("test-native")
+				s.slots[i] = splitSlot{
+					channel: &ch, startID: nextSplitStartID(), nativeSurf: fakes[i],
+					nativeSnap: player.BackendSnapshot{State: "playing", PositionSec: 38.5},
+					zoomPaused: i != 0,
+				}
+			}
 
-	if !a.pauseSplitSlotsForSuspend() {
-		t.Fatal("suspend did not mark any tile")
-	}
-	if !s.slots[1].powerPaused || s.slots[1].zoomPaused {
-		t.Fatalf("sleep handoff = powerPaused:%t zoomPaused:%t, want true/false", s.slots[1].powerPaused, s.slots[1].zoomPaused)
+			frontID, backgroundID, otherID := s.slots[0].startID, s.slots[1].startID, s.slots[2].startID
+			if !a.pauseSplitSlotsForSuspend() || !s.slots[1].powerPaused || s.slots[1].zoomPaused {
+				t.Fatal("suspend did not take ownership of the zoom-paused slot")
+			}
+			a.resumeSplitSlotsAfterSuspend()
+			if s.slots[0].startID == frontID || s.slots[1].startID != backgroundID || s.slots[2].startID != otherID {
+				t.Errorf("wake must reconnect the zoomed slot and defer the background")
+			}
+			const wantPosition = 38500 * time.Millisecond
+			if got := s.slots[1].wakePosition; got != wantPosition {
+				t.Errorf("background wake position = %v, want %v", got, wantPosition)
+			}
+			switch action {
+			case "exit":
+				a.exitSplitZoom(s)
+			case "unpause":
+				a.toggleSplitPauseOthersOnZoom(s)
+			case "switch tile":
+				a.enterSplitZoom(s, 1)
+				if s.slots[2].startID != otherID {
+					t.Error("switching zoom targets also reconnected a hidden tile")
+				}
+			}
+			if s.slots[1].startID == backgroundID || s.slots[1].powerPaused {
+				t.Fatal("releasing the zoom pause must reconnect the VOD")
+			}
+			a.applySplitNativeSnapshot(s.slots[1].startID, s.windowGen, fakes[1], player.BackendSnapshot{State: "ready"})
+			if fakes[1].seekPos != wantPosition.Seconds() || s.slots[1].wakePosition != 0 {
+				t.Fatalf("reconnected VOD seek = %v, pending = %v", fakes[1].seekPos, s.slots[1].wakePosition)
+			}
+		})
 	}
 }
 
 func TestSplitPresetNameValidation(t *testing.T) {
-	for _, name := range []string{"", "   ", strings.Repeat("a", maxSplitPresetNameLen+1), "bad\x00name"} {
+	for _, name := range []string{"", "   ", strings.Repeat("a", maxSplitPresetNameLen+1), "bad\x00name", "\u200b", "name\u202e"} {
 		if _, err := splitPresetValidateName(name); err == nil {
 			t.Fatalf("splitPresetValidateName(%q) accepted an invalid name", name)
 		}
@@ -544,6 +583,9 @@ func TestSplitDoubleClickZoomsAndEscapeRestores(t *testing.T) {
 	if s.zoomedSlot != 0 {
 		t.Fatalf("double click did not zoom slot 0 (zoomedSlot=%d, texts=%q)", s.zoomedSlot, view.Texts())
 	}
+	if !view.HasText("返回分屏 (Esc)") || view.HasText("← 返回分屏 (Esc)") {
+		t.Fatalf("zoom bar has incorrect back text: %q", view.Texts())
+	}
 	view.Key(0, ui.KeyEscape)
 	view.Frame()
 	if s.zoomedSlot != -1 {
@@ -613,5 +655,274 @@ func TestSplitPresetPopoverAndModalRender(t *testing.T) {
 	view.Frame()
 	if !view.HasText("保存预设") || !view.HasText("将覆盖同名预设「界面预设」") {
 		t.Fatalf("save modal missing validation hint: %q", view.Texts())
+	}
+}
+
+func TestSplitZoomTeardownDoesNotPlayRemovedTiles(t *testing.T) {
+	for _, action := range []string{"clear", "load preset", "shrink"} {
+		t.Run(action, func(t *testing.T) {
+			a := splitNativeTestApp(t)
+			s := a.splitState()
+			s.layoutMode = splitLayout3x3
+			s.zoomedSlot = 0
+			s.pauseOthersOnZoom = true
+			fake := newFakeNativePlayerSurface("test-native")
+			fake.Pause()
+			ch := splitNativeTestChannel("Hidden tile", 7)
+			s.slots[6] = splitSlot{channel: &ch, nativeSurf: fake, zoomPaused: true}
+			visible := newFakeNativePlayerSurface("test-native")
+			visible.Pause()
+			s.slots[1] = splitSlot{channel: &ch, nativeSurf: visible, zoomPaused: true}
+			switch action {
+			case "clear":
+				a.clearSplitSlots()
+			case "load preset":
+				a.loadSplitPreset(s, splitPreset{LayoutMode: splitLayout3x2})
+			case "shrink":
+				a.setSplitLayoutMode(splitLayout3x2)
+			}
+			if s.zoomedSlot != -1 || fake.playing {
+				t.Fatalf("zoom = %d, Play called on removed background = %t, want -1/false", s.zoomedSlot, fake.playing)
+			}
+			if action == "shrink" && !visible.playing {
+				t.Fatal("shrinking must resume a background tile that stays visible")
+			}
+			if action != "shrink" && visible.playing {
+				t.Fatal("clear and preset load must not resume any removed tile")
+			}
+		})
+	}
+}
+
+func TestSplitShrinkRestoresMainAudioWithIdleActiveSlot(t *testing.T) {
+	a := splitNativeTestApp(t)
+	s := a.splitState()
+	s.layoutMode = splitLayout3x3
+	ch := splitNativeTestChannel("Idle seed", 1)
+	s.slots[0] = splitSlot{channel: &ch}
+	s.slots[6] = splitSlot{channel: &ch, nativeSurf: newFakeNativePlayerSurface("test-native")}
+	s.activeSlot = 0
+	s.mutedMainPlayerBySplit = true
+	a.player.muted = true
+	a.setSplitLayoutMode(splitLayout3x2)
+	if a.player.muted || s.mutedMainPlayerBySplit {
+		t.Fatal("removing the last playing split slot must restore main-player audio")
+	}
+}
+
+func TestSplitPresetMutationsRollBackOnPersistenceFailure(t *testing.T) {
+	a, cfg, ch, _ := splitPresetTestApp(t)
+	s := a.splitState()
+	s.slots[0] = splitPresetTestSlot(ch, cfg.ID, ch.Name(), false)
+	for _, name := range []string{"First", "Second", "Third"} {
+		if _, _, err := a.saveSplitPresetCurrent(s, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	before := append([]splitPreset(nil), s.presets...)
+	id := before[1].ID
+	for _, failure := range []string{"restore pending", "restore lock busy"} {
+		t.Run(failure, func(t *testing.T) {
+			if failure == "restore pending" {
+				a.storeRestorePending.Store(true)
+				defer a.storeRestorePending.Store(false)
+			} else {
+				a.storeRestoreMu.Lock()
+				defer a.storeRestoreMu.Unlock()
+			}
+			for _, tc := range []struct {
+				name   string
+				mutate func() error
+			}{
+				{"rename", func() error { return a.renameSplitPreset(s, id, "Changed") }},
+				{"delete", func() error { return a.deleteSplitPreset(s, id) }},
+				{"overwrite", func() error { _, err := a.overwriteSplitPreset(s, id); return err }},
+				{"save", func() error { _, _, err := a.saveSplitPresetCurrent(s, "New"); return err }},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					if err := tc.mutate(); err == nil {
+						t.Error("preset mutation reported success while a restore blocked the write")
+					}
+					if !reflect.DeepEqual(s.presets, before) {
+						t.Errorf("failed mutation modified the preset cache: %+v", s.presets)
+						s.presets = append([]splitPreset(nil), before...)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestSplitPresetPersistenceRefusesStaleEpoch(t *testing.T) {
+	a, _, _, _ := splitPresetTestApp(t)
+	s := a.splitState()
+	a.reloadSplitPresetsIfNeeded(s)
+	a.storeEpoch.Add(1)
+	if err := a.persistSplitPresets(s); err == nil {
+		t.Fatal("persist accepted a cache from before a store epoch change")
+	}
+	if _, ok, err := a.store.GetSetting(splitPresetsSettingKey); ok || err != nil {
+		t.Fatalf("store read = present:%t err:%v after stale write", ok, err)
+	}
+}
+
+func TestSplitPresetSaveAtCapacityThroughPopover(t *testing.T) {
+	a, cfg, ch, _ := splitPresetTestApp(t)
+	a.settings.language = string(i18n.LangEn)
+	s := a.splitState()
+	s.slots[0] = splitPresetTestSlot(ch, cfg.ID, ch.Name(), false)
+	for i := 1; i <= maxSplitPresets; i++ {
+		if _, _, err := a.saveSplitPresetCurrent(s, fmt.Sprintf("Preset %d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	firstID := s.presets[0].ID
+	s.presetMenuOpen = true
+	view := ui.NewTester(a.splitWindowView, 960, 600)
+	view.Frame()
+	if view.Click(i18n.T(string(i18n.LangEn), "保存当前布局…")) != nil || !s.presetModalOpen {
+		t.Error("Save Current Layout must open the modal at capacity")
+		a.openSplitPresetSaveModal(s)
+	}
+	s.presetModalName = "Over the limit"
+	a.submitSplitPresetModal(s)
+	want := i18n.Tf(string(i18n.LangEn), "预设数量已达上限（%d）", maxSplitPresets)
+	if s.presetModalErr != want || !s.presetModalOpen {
+		t.Errorf("capacity error = %q, modal open = %t, want %q and open", s.presetModalErr, s.presetModalOpen, want)
+	}
+	s.presetModalName = "Preset 1"
+	a.submitSplitPresetModal(s)
+	if s.presetModalOpen || len(s.presets) != maxSplitPresets || s.presets[0].ID != firstID {
+		t.Fatal("submitting the existing name at capacity must overwrite the same preset")
+	}
+}
+
+func TestSplitDeletePresetReportsDeletedName(t *testing.T) {
+	a, cfg, ch, _ := splitPresetTestApp(t)
+	s := a.splitState()
+	s.slots[0] = splitPresetTestSlot(ch, cfg.ID, ch.Name(), false)
+	for _, name := range []string{"首个预设", "下个预设"} {
+		if _, _, err := a.saveSplitPresetCurrent(s, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.presetMenuOpen = true
+	view := ui.NewTester(a.splitWindowView, 960, 600)
+	view.Frame()
+	if view.Click("删除 首个预设") != nil || len(s.presets) != 1 || s.presets[0].Name != "下个预设" {
+		t.Fatalf("delete did not remove the first preset: %+v", s.presets)
+	}
+	if len(a.scopedNotices) != 1 || a.scopedNotices[0].scope != winScopeSplit ||
+		a.scopedNotices[0].toast.Title != "已删除预设「首个预设」" {
+		t.Fatalf("delete notice did not name the deleted preset: %+v", a.scopedNotices)
+	}
+}
+
+func TestSplitPresetPopoverEscapeAndMutualExclusion(t *testing.T) {
+	for _, action := range []string{"escape", "clear", "picker", "digit", "mute", "layout"} {
+		t.Run(action, func(t *testing.T) {
+			a := splitNativeTestApp(t)
+			s := a.splitState()
+			ch := splitNativeTestChannel("Channel", 1)
+			s.slots[1] = splitPresetTestSlot(ch, "", ch.Name(), false)
+			s.presetMenuOpen = true
+			s.clearConfirmOpen = action == "escape"
+			view := ui.NewTester(a.splitWindowView, 960, 600)
+			view.Frame()
+			switch action {
+			case "escape":
+				view.Key(0, ui.KeyEscape)
+				if !s.clearConfirmOpen {
+					t.Error("Escape must dismiss Presets before Clear All")
+				}
+			case "clear":
+				if view.Click("清空全部") != nil || !s.clearConfirmOpen {
+					t.Fatal("Clear All did not open its confirmation")
+				}
+			case "picker":
+				a.openSplitPicker(0)
+			case "digit":
+				view.Key(0, ui.Key2)
+			case "mute":
+				view.Key(0, ui.KeyM)
+			case "layout":
+				view.Key(0, ui.KeyL)
+			}
+			if s.presetMenuOpen {
+				t.Fatal("Presets should be closed")
+			}
+		})
+	}
+}
+
+type splitRenderRecorder struct {
+	*fakeNativePlayerSurface
+	record func(string)
+}
+
+func (f *splitRenderRecorder) Render(_ *ui.Context, key string, _ int) {
+	f.record(key)
+}
+
+func TestSplitDragSwapRendersEachSurfaceOncePerBuild(t *testing.T) {
+	for _, mode := range []string{splitLayoutGrid, splitLayoutMainSub} {
+		t.Run(mode, func(t *testing.T) {
+			a := splitNativeTestApp(t)
+			s := a.splitState()
+			s.layoutMode = mode
+			a.settings.splitLayoutMode = mode
+			var keys [2][]string
+			for i := range keys {
+				ch := splitNativeTestChannel("Draggable", i)
+				s.slots[i] = splitSlot{
+					channel: &ch,
+					nativeSurf: &splitRenderRecorder{
+						fakeNativePlayerSurface: newFakeNativePlayerSurface("test-native"),
+						record:                  func(key string) { keys[i] = append(keys[i], key) },
+					},
+				}
+			}
+			first := s.slots[0].nativeSurf
+			var builds [][2][]string
+			view := ui.NewTester(func(c *ui.Context) {
+				keys = [2][]string{}
+				a.splitWindowView(c)
+				builds = append(builds, keys)
+			}, 1100, 650)
+			from, ok1 := view.Find("画面 1")
+			to, ok2 := view.Find("画面 2")
+			if !ok1 || !ok2 {
+				t.Fatal("drag tiles are missing")
+			}
+			view.Press(from.X+16, from.Y+16)
+			view.Move(from.X+40, from.Y+16)
+			view.Move(to.X+16, to.Y+16)
+			builds = nil
+			view.Release(to.X+16, to.Y+16)
+			view.Frame()
+			if s.slots[1].nativeSurf != first {
+				t.Fatal("drop did not swap the surfaces")
+			}
+			for _, build := range builds {
+				if len(build[0]) != 1 || len(build[1]) != 1 || build[0][0] == build[1][0] {
+					t.Fatalf("a build should mount both surfaces exactly once: %v", build)
+				}
+			}
+		})
+	}
+}
+
+func TestSplitZoomShortcutsIgnoreInvalidActiveSlot(t *testing.T) {
+	a := splitNativeTestApp(t)
+	s := a.splitState()
+	view := ui.NewTester(a.splitWindowView, 960, 600)
+	for _, active := range []int{-1, maxSplitSlots} {
+		s.activeSlot = active
+		view.Frame()
+		view.Key(0, ui.KeySpace)
+		view.Key(0, ui.KeyF)
+		if s.zoomedSlot != -1 {
+			t.Fatalf("invalid active slot %d triggered zoom", active)
+		}
 	}
 }
