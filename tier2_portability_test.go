@@ -419,7 +419,7 @@ func TestUpdaterAboutFetchesAndRendersRelease(t *testing.T) {
 
 	// Uppercase V-prefix must render as v0.2.0, not vV0.2.0 (P3 #15).
 	tt := ui.NewTester(a.settingsWindowView, 1000, 1100)
-	if !tt.HasText("发现新版本 v0.2.0（当前 v0.1.4）") ||
+	if !tt.HasText("发现新版本 v0.2.0（当前 v"+desktopAppVersion+"）") ||
 		!tt.HasText("前往下载") || !tt.HasText("更新说明") || !tt.HasText("New in this release") ||
 		!tt.HasText("启动时自动检查更新") {
 		t.Fatalf("About update card texts missing: %q", tt.Texts())
