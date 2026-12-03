@@ -497,6 +497,116 @@ func TestLoopSingleHandlesOneTerminalEOFAndEnablesWhenDurationArrives(t *testing
 	}
 }
 
+func TestPlayerLoopListHandlesEOF(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		size       int
+		start      int
+		want       int
+		handledEOF bool
+	}{
+		{name: "advance", size: 3, start: 0, want: 1},
+		{name: "wrap", size: 3, start: 2, want: 0},
+		{name: "duplicate EOF", size: 3, start: 1, want: 1, handledEOF: true},
+		{name: "one item", size: 1, start: 0, want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newTierTwoZapTestApp()
+			a.settings.loopMode = "list"
+			a.player.playlist = a.player.playlist[:tc.size]
+			a.player.playlistIdx = tc.start
+			a.player.channel = a.player.playlist[tc.start]
+			const reqID = 4
+			a.player.loadReqID = reqID
+			a.player.playing = true
+			a.player.nativeSurf, a.player.nativeActive = &fakeNativePlayerSurface{}, true
+			a.player.nativeSnap = player.BackendSnapshot{State: "ended", DurationSec: 60}
+			ex := a.playerExtra()
+			if tc.handledEOF {
+				// A terminal snapshot can be sampled again while its request is current.
+				ex.listLoopReqID = reqID
+			}
+			now := time.Unix(100, 0)
+			switches := 0
+			tester := ui.NewTester(func(c *ui.Context) {
+				if a.stepPlayerSessionControls(c, ex, now, false) {
+					switches++
+				}
+			}, 100, 100)
+			tester.Frame()
+			now = now.Add(time.Second)
+			tester.Frame()
+
+			if got := a.player.playlistIdx; got != tc.want || a.player.channel[model.KeyURL] != a.player.playlist[tc.want][model.KeyURL] {
+				t.Fatalf("playlist index = %d, channel = %v, want index %d", got, a.player.channel, tc.want)
+			}
+			wantSwitches, wantReqID := 0, uint64(reqID)
+			if tc.start != tc.want {
+				wantSwitches, wantReqID = 1, reqID+1
+			}
+			if switches != wantSwitches || a.player.loadReqID != wantReqID {
+				t.Fatalf("switches = %d, load request = %d, want %d and %d", switches, a.player.loadReqID, wantSwitches, wantReqID)
+			}
+		})
+	}
+}
+
+func TestPlayerABLoopRelaySeeksBackAtBoundary(t *testing.T) {
+	a := newTierTwoZapTestApp()
+	a.player.loadReqID = 4
+	a.player.playing = true
+	video, err := ui.NewVideoPlayer(&zeroDurationVODDecoder{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(video.Close)
+	a.player.video, a.player.videoReqID = video, a.player.loadReqID
+	a.player.knownDuration = time.Minute
+	const start, end = 12*time.Second + 250*time.Millisecond, 20 * time.Second
+	ex := a.playerExtra()
+	a.applyPlayerABLoop(start.Seconds(), end.Seconds())
+	now := time.Unix(100, 0)
+	beforeEnd := end - time.Millisecond
+	video.Seek(beforeEnd)
+	tester := ui.NewTester(func(c *ui.Context) {
+		if a.stepPlayerSessionControls(c, ex, now, false) {
+			t.Error("an A-B loop tick switched channels")
+		}
+	}, 100, 100)
+	if got := video.Position(); got != beforeEnd || a.player.pendingSeek != nil {
+		t.Fatalf("before B: position = %v, pending seek = %+v", got, a.player.pendingSeek)
+	}
+
+	now = now.Add(100 * time.Millisecond)
+	video.Seek(end)
+	tester.Frame()
+	first := a.player.pendingSeek
+	if got := video.Position(); got != start || first == nil || first.target != start || first.needsApply {
+		t.Fatalf("at B: position = %v, pending seek = %+v, want an applied seek to %v", got, first, start)
+	}
+
+	// The decoder can still report a stale position while a seek is pending.
+	now = now.Add(100 * time.Millisecond)
+	afterEnd := end + time.Millisecond
+	video.Seek(afterEnd)
+	tester.Frame()
+	if got := video.Position(); got != afterEnd || a.player.pendingSeek != first {
+		t.Fatalf("pending seek was repeated: position = %v, pending seek = %+v", got, a.player.pendingSeek)
+	}
+
+	// Complete the first seek at its target before simulating another pass.
+	video.Seek(start)
+	if got := a.currentPlayerPosition(); got != start || a.player.pendingSeek != nil {
+		t.Fatalf("settled seek: position = %v, pending seek = %+v", got, a.player.pendingSeek)
+	}
+	now = now.Add(time.Second)
+	video.Seek(afterEnd)
+	tester.Frame()
+	if got := video.Position(); got != start || a.player.pendingSeek == nil || a.player.pendingSeek == first {
+		t.Fatalf("past B after settling: position = %v, pending seek = %+v, want another seek to %v", got, a.player.pendingSeek, start)
+	}
+}
+
 func TestVolumeBoostCapsDLNAAndShowsEffectiveVolume(t *testing.T) {
 	a := &app{}
 	surf := &fakeNativePlayerSurface{}

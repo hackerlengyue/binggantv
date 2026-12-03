@@ -238,9 +238,9 @@ final class ApplePlayerView: NSView, Player {
     /// Loop and A-B loop state, mirrored from Go. The A-B timer is armed only
     /// while a range exists and playback is running.
     private var loopFileEnabled = false
-    private var abLoopA: Double = -1
-    private var abLoopB: Double = -1
-    private var abLoopTimer: Timer?
+    private(set) var abLoopA: Double = -1
+    private(set) var abLoopB: Double = -1
+    private(set) var abLoopTimer: Timer?
     private var abLoopLastSeekAt: TimeInterval = 0
     /// Bookkeeping for the AVPlayer HLS boost limitation in the snapshot.
     private var volumeBoostSupported = false
@@ -1393,26 +1393,29 @@ final class ApplePlayerView: NSView, Player {
         guard abLoopTimer == nil else { return }
         let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.stepABLoop()
+                guard let self else { return }
+                self.stepABLoop(
+                    position: self.playerLayer?.player.currentPlaybackTime ?? .nan,
+                    now: CACurrentMediaTime(),
+                    seekTo: self.seek
+                )
             }
         }
         RunLoop.main.add(timer, forMode: .common)
         abLoopTimer = timer
     }
 
-    private func stepABLoop() {
-        guard abLoopB > abLoopA, abLoopA >= 0, stateString == "playing", let layer = playerLayer else {
+    func stepABLoop(position: Double, now: TimeInterval, seekTo: (Double) -> Void) {
+        guard abLoopB > abLoopA, abLoopA >= 0, stateString == "playing", playerLayer != nil else {
             updateABLoopTimer()
             return
         }
-        let position = layer.player.currentPlaybackTime
         guard position.isFinite, position >= abLoopB else { return }
         // A seek takes a moment to land; re-seeking every 50 ms would flood the
         // engine, so the position is only pulled back once per 300 ms.
-        let now = CACurrentMediaTime()
         guard now - abLoopLastSeekAt >= 0.3 else { return }
         abLoopLastSeekAt = now
-        seek(posSec: abLoopA)
+        seekTo(abLoopA)
     }
 
     private func startPolling() {
