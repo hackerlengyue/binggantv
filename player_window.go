@@ -1873,6 +1873,9 @@ func (a *app) openPlayerChannelWithProvenance(cfgID string, ch model.Channel, pl
 		} else if headerErr != nil {
 			a.setNotice(headerErr.Error(), true)
 		} else if a.externalLaunchOffloads(player.ExternalIINA) {
+			if received == nil {
+				a.supersedePendingDLNACast()
+			}
 			// IINA is spawned by LaunchServices, which can block for hundreds of
 			// milliseconds while it resolves and starts the app. Offload the handoff
 			// off the UI thread, and gate the built-in fallback behind a request
@@ -1926,6 +1929,9 @@ func (a *app) openPlayerChannelWithProvenance(cfgID string, ch model.Channel, pl
 			}()
 			return true
 		} else {
+			if received == nil {
+				a.supersedePendingDLNACast()
+			}
 			if err := a.launchExternalPlayer(player.ExternalIINA, target); err == nil {
 				if a.player.sessionActive && a.isCurrentDLNAReceivedMedia() {
 					a.closePlayerSession()
@@ -1967,6 +1973,7 @@ func (a *app) openPlayerChannelBuiltin(cfgID string, ch model.Channel, playlist 
 	}
 	if received == nil {
 		a.setReceivedTransportState("STOPPED")
+		a.supersedePendingDLNACast()
 		a.restoreOrdinaryAudioFromDLNA()
 	} else {
 		a.saveOrdinaryAudioForDLNA()
@@ -1994,8 +2001,10 @@ func (a *app) openPlayerChannelBuiltin(cfgID string, ch model.Channel, playlist 
 	a.player.isDLNAReceived = received != nil
 	a.player.skipPlaybackProgress = received != nil
 	a.player.dlnaMediaGen = 0
+	a.player.dlnaCommandSeq = 0
 	if received != nil {
 		a.player.dlnaMediaGen = received.MediaGen
+		a.player.dlnaCommandSeq = received.CommandSeq
 	}
 	if a.player.dlnaMediaGen != previousMediaGen && !a.hasDLNAPendingSeekFor(a.dlnaRecvGen, a.player.dlnaMediaGen) {
 		a.resetDLNAReceivedPosition()
@@ -2336,6 +2345,7 @@ func (a *app) closePlayerSession() {
 	a.noteLaunchIntent()
 	a.clearPlayerSleepTimer()
 	a.setReceivedTransportState("STOPPED")
+	a.supersedePendingDLNACast()
 	a.clearBrowserHandoffCookies()
 	a.player.sessionActive = false
 	a.syncDesktopPlaybackState()
@@ -2350,6 +2360,7 @@ func (a *app) closePlayerSession() {
 	a.player.isDLNAReceived = false
 	a.player.skipPlaybackProgress = false
 	a.player.dlnaMediaGen = 0
+	a.player.dlnaCommandSeq = 0
 	a.player.drawerOpen = false
 	a.player.drawerTab = 0
 	a.player.rateIdx = playerDefaultRateIdx
@@ -10358,12 +10369,15 @@ func (a *app) reportDLNAReceivedAudio(volumeChanged, muteChanged bool) {
 
 func (a *app) setReceivedTransportState(state string) {
 	if a.player.sessionActive && a.player.dlnaMediaGen != 0 && a.isCurrentDLNAReceivedMedia() && a.dlnaRecv != nil {
+		mediaGen := a.player.dlnaMediaGen
+		cmdSeq := a.player.dlnaCommandSeq
 		if a.dlnaDeferRecvState {
 			a.dlnaDeferredRecvState = state
-			a.dlnaDeferredRecvMediaGen = a.player.dlnaMediaGen
+			a.dlnaDeferredRecvMediaGen = mediaGen
+			a.dlnaDeferredRecvCmdSeq = cmdSeq
 			return
 		}
-		a.dlnaRecv.SetTransportStateForMedia(a.player.dlnaMediaGen, state)
+		a.writeDLNAReceivedTransportState(a.dlnaRecv, mediaGen, cmdSeq, state, false)
 	}
 }
 
@@ -10413,7 +10427,7 @@ func (a *app) resetDLNAReceivedPositionLocked() {
 func (a *app) reportDLNAReceivedPosition(pos, dur time.Duration) {
 	a.dlnaPositionMu.Lock()
 	defer a.dlnaPositionMu.Unlock()
-	if a.player.dlnaMediaGen != a.dlnaActiveMediaGen {
+	if a.player.dlnaMediaGen == 0 || a.player.dlnaMediaGen != a.dlnaActiveMediaGen {
 		return
 	}
 	if dur > 0 {
@@ -10438,6 +10452,11 @@ func (a *app) startDLNAReceiver() {
 	}
 	if a.dlnaRecv.PositionProvider == nil {
 		a.dlnaRecv.PositionProvider = func() (time.Duration, time.Duration) {
+			a.dlnaPositionMu.Lock()
+			defer a.dlnaPositionMu.Unlock()
+			if a.dlnaRecvActiveGen != myGen {
+				return -1, 0
+			}
 			pos := time.Duration(a.dlnaPosNano.Load())
 			dur := time.Duration(a.dlnaDurNano.Load())
 			if pos == 0 && !a.dlnaPosKnown.Load() {
@@ -10445,6 +10464,19 @@ func (a *app) startDLNAReceiver() {
 			}
 			return pos, dur
 		}
+	}
+	a.dlnaRecv.MediaPositionProvider = func(mediaGen uint64) (time.Duration, time.Duration) {
+		a.dlnaPositionMu.Lock()
+		defer a.dlnaPositionMu.Unlock()
+		if a.dlnaRecvActiveGen != myGen || a.dlnaActiveMediaGen != mediaGen {
+			return -1, 0
+		}
+		pos := time.Duration(a.dlnaPosNano.Load())
+		dur := time.Duration(a.dlnaDurNano.Load())
+		if pos == 0 && !a.dlnaPosKnown.Load() {
+			return -1, dur
+		}
+		return pos, dur
 	}
 	a.dlnaRecv.MediaDurationProvider = func(mediaGen uint64) time.Duration {
 		a.dlnaPositionMu.Lock()
@@ -10486,6 +10518,7 @@ func (a *app) clearDLNAReceivedMedia(throughSeq ...uint64) {
 	}
 	a.player.isDLNAReceived = false
 	a.player.dlnaMediaGen = 0
+	a.player.dlnaCommandSeq = 0
 	a.dlnaLastReceivedURL = ""
 	a.dlnaLastReceivedTitle = ""
 	a.clearDLNAPendingSeek()
@@ -10529,12 +10562,14 @@ func (a *app) stopDLNAReceiver() {
 	}
 	a.player.isDLNAReceived = false
 	a.player.dlnaMediaGen = 0
+	a.player.dlnaCommandSeq = 0
 	a.dlnaLastReceivedURL = ""
 	a.dlnaLastReceivedTitle = ""
 	a.clearDLNAPendingSeek()
 	a.dlnaPositionMu.Lock()
 	a.dlnaRecvActiveGen = 0
 	a.dlnaActiveMediaGen = 0
+	a.dlnaActiveCommandSeq = 0
 	a.dlnaSeekSeq++
 	a.dlnaVolumeSeq++
 	a.dlnaMuteSeq++
@@ -10926,6 +10961,7 @@ func (a *app) switchPlayerChannelInternal(delta int, fromKeyboard, isAutoFailove
 		a.noteLaunchIntent()
 	}
 	a.setReceivedTransportState("STOPPED")
+	a.supersedePendingDLNACast()
 	if a.player.isDLNAReceived {
 		a.restoreOrdinaryAudioFromDLNA()
 	}
@@ -10933,6 +10969,7 @@ func (a *app) switchPlayerChannelInternal(delta int, fromKeyboard, isAutoFailove
 	a.player.isDLNAReceived = false
 	a.player.skipPlaybackProgress = false
 	a.player.dlnaMediaGen = 0
+	a.player.dlnaCommandSeq = 0
 	a.clearLivePlayerEPG()
 	a.cancelDLNADiscovery()
 

@@ -161,15 +161,23 @@ func TestReceiverLinkLocalUploadUsesLoopbackLocalURLAndKeepsLANResponse(t *testi
 		t.Fatalf("local upload body = %q, want %q", string(gotBody), payload)
 	}
 
-	// Verify GetMediaInfo still reports the LAN/link-local URL to the sender.
+	// Verify GetMediaInfo and GetPositionInfo never leak the secret upload token
+	// (nor the loopback LocalURL) over unauthenticated SOAP queries.
 	client := NewClient(httpClient)
 	controlURL := "http://" + loopbackAddr + avTransportPath + "/control"
 	mediaInfo, err := client.GetMediaInfo(t.Context(), controlURL)
 	if err != nil {
 		t.Fatalf("GetMediaInfo: %v", err)
 	}
-	if mediaInfo.CurrentURI != uploaded.URL {
-		t.Fatalf("GetMediaInfo CurrentURI = %q, want %q", mediaInfo.CurrentURI, uploaded.URL)
+	if mediaInfo.CurrentURI != "" || strings.Contains(mediaInfo.CurrentURI, token) {
+		t.Fatalf("GetMediaInfo CurrentURI leaked upload URI/token: %q", mediaInfo.CurrentURI)
+	}
+	posInfo, err := client.GetPositionInfo(t.Context(), controlURL)
+	if err != nil {
+		t.Fatalf("GetPositionInfo: %v", err)
+	}
+	if posInfo.TrackURI != "" || strings.Contains(posInfo.TrackURI, token) {
+		t.Fatalf("GetPositionInfo TrackURI leaked upload URI/token: %q", posInfo.TrackURI)
 	}
 
 	// Verify a subsequent SetAVTransportURI clears LocalURL so sender URIs never

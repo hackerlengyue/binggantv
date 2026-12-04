@@ -547,9 +547,9 @@ func (c *fakeLocalAddrConn) LocalAddr() net.Addr {
 // on Addr() and accepted connections' LocalAddr().
 type fakeBoundLinkLocalListener struct {
 	net.Listener
-	fakeIP         net.IP
-	reportBoundIP  bool
-	port           int
+	fakeIP        net.IP
+	reportBoundIP bool
+	port          int
 }
 
 func (l *fakeBoundLinkLocalListener) Addr() net.Addr {
@@ -1063,19 +1063,36 @@ func TestDLNASupersededAsyncCastDoesNotOpenAndClosesGuard(t *testing.T) {
 		client := dlna.NewClient(&http.Client{Timeout: 5 * time.Second})
 
 		const castAURL = "http://192.168.1.60/superseded-stop.mp4"
-		var capturedProxy *dlnaGuardProxy
-		var hookCalled bool
+		releaseCreate := make(chan struct{})
+		var releaseOnce sync.Once
+		unlockCreate := func() { releaseOnce.Do(func() { close(releaseCreate) }) }
+		prevCreateHook := dlnaCastGuardCreateHook
+		dlnaCastGuardCreateHook = func(target *app, rawURL string) {
+			if target == a && rawURL == castAURL {
+				<-releaseCreate
+			}
+		}
+		t.Cleanup(func() {
+			unlockCreate()
+			dlnaCastGuardCreateHook = prevCreateHook
+		})
+
+		var capturedProxy atomic.Pointer[dlnaGuardProxy]
+		var hookDone atomic.Bool
+		var hookOnce sync.Once
 		prevHook := dlnaCastGuardBeforeApplyHook
 		dlnaCastGuardBeforeApplyHook = func(target *app, rawURL string, proxy *dlnaGuardProxy) {
 			if target != a || rawURL != castAURL {
 				return
 			}
-			hookCalled = true
-			capturedProxy = proxy
-			// Inject Stop right between guard completion's check and applyDLNAReceivedCast.
-			if stopErr := client.Stop(t.Context(), avControlURL); stopErr != nil {
-				t.Errorf("Stop during before-apply window: %v", stopErr)
-			}
+			hookOnce.Do(func() {
+				capturedProxy.Store(proxy)
+				// Inject Stop right between guard completion's check and applyDLNAReceivedCast.
+				if stopErr := client.Stop(t.Context(), avControlURL); stopErr != nil {
+					t.Errorf("Stop during before-apply window: %v", stopErr)
+				}
+				hookDone.Store(true)
+			})
 		}
 		t.Cleanup(func() {
 			dlnaCastGuardBeforeApplyHook = prevHook
@@ -1093,10 +1110,12 @@ func TestDLNASupersededAsyncCastDoesNotOpenAndClosesGuard(t *testing.T) {
 		if err := client.Play(t.Context(), avControlURL); err != nil {
 			t.Fatalf("Play: %v", err)
 		}
+		drain()
+		unlockCreate()
 
 		waitUntilCondition(t, 3*time.Second, func() bool {
 			drain()
-			return hookCalled
+			return hookDone.Load()
 		}, "before-apply hook to run")
 		drain()
 
@@ -1116,10 +1135,11 @@ func TestDLNASupersededAsyncCastDoesNotOpenAndClosesGuard(t *testing.T) {
 		if sessionActive || lastURL != "" {
 			t.Fatalf("superseded cast mutated state: sessionActive=%v lastURL=%q, want false/empty", sessionActive, lastURL)
 		}
-		if capturedProxy == nil {
+		gotCapturedProxy := capturedProxy.Load()
+		if gotCapturedProxy == nil {
 			t.Fatal("expected guard proxy to be created before Stop")
 		}
-		if capturedProxy.live() {
+		if gotCapturedProxy.live() {
 			t.Fatal("superseded cast guard proxy stayed live after Stop")
 		}
 		if v, ok := dlnaGuardProxies.Load(a); ok {
@@ -1695,6 +1715,1412 @@ func TestDLNASupersededAsyncCastDoesNotOpenAndClosesGuard(t *testing.T) {
 		gotID, _ := v.(dlnaGuardProxyIdentity)
 		if gotID.localURL != proxyBURL || gotID.originURL != castBURL {
 			t.Fatalf("dlnaGuardLastProxy = %+v, want Cast B (%q, %q)", gotID, proxyBURL, castBURL)
+		}
+	})
+}
+
+// TestDLNASupersededByNewerLocalPlayback verifies Round-7 Bug 1 (P2):
+// when an earlier DLNA cast has an in-flight async guard setup and the user
+// starts newer local/non-DLNA playback (or closes the player) before that
+// async guard finishes, the stale cast must NOT replace the newer local
+// playback, must close its guard proxy, must report STOPPED to the receiver,
+// and must still allow subsequent newer DLNA casts to play cleanly.
+func TestDLNASupersededByNewerLocalPlayback(t *testing.T) {
+	t.Run("newer local channel opened while async guard is in flight is not replaced and subsequent cast still works", func(t *testing.T) {
+		a := newApp()
+		a.disableVideoOpen = true
+		t.Cleanup(func() {
+			a.stopDLNAGuardProxy()
+			a.stopDLNAReceiver()
+			a.shutdown()
+		})
+		drain := newFIFOTestDispatcher(t, a)
+
+		a.dlnaRecv = &dlna.Receiver{
+			FriendlyName: "Local Supersede TV",
+			ListenAddr:   "127.0.0.1:0",
+			DisableSSDP:  true,
+		}
+		a.startDLNAReceiver()
+		if !a.dlnaRecvRunning || a.dlnaRecvAddr == "" {
+			t.Fatalf("startDLNAReceiver failed: err=%q", a.dlnaRecvErr)
+		}
+		avControlURL := "http://" + a.dlnaRecvAddr + "/AVTransport/control"
+		client := dlna.NewClient(&http.Client{
+			Timeout:   5 * time.Second,
+			Transport: &http.Transport{DisableKeepAlives: true},
+		})
+
+		const (
+			castAURL  = "http://192.168.1.80/stale-cast-a.mp4"
+			castBURL  = "http://192.168.1.81/newer-cast-b.mp4"
+			local1URL = "http://example.test/local-channel-1.m3u8"
+			local2URL = "http://example.test/local-channel-2.m3u8"
+		)
+
+		guardEntered := make(chan struct{})
+		releaseGuard := make(chan struct{})
+		var enterOnce, releaseOnce sync.Once
+		unlockGuard := func() { releaseOnce.Do(func() { close(releaseGuard) }) }
+		prevCreateHook := dlnaCastGuardCreateHook
+		dlnaCastGuardCreateHook = func(target *app, rawURL string) {
+			if target == a && rawURL == castAURL {
+				enterOnce.Do(func() { close(guardEntered) })
+				<-releaseGuard
+			}
+		}
+		var proxyA atomic.Pointer[dlnaGuardProxy]
+		prevCreateFunc := dlnaCastGuardCreateFunc
+		dlnaCastGuardCreateFunc = func(target *app, rawURL string) (*dlnaGuardProxy, error) {
+			p, err := target.createDLNAGuardProxy(rawURL)
+			if target == a && rawURL == castAURL {
+				proxyA.Store(p)
+			}
+			return p, err
+		}
+		t.Cleanup(func() {
+			unlockGuard()
+			dlnaCastGuardCreateHook = prevCreateHook
+			dlnaCastGuardCreateFunc = prevCreateFunc
+		})
+
+		// Start earlier DLNA Cast A; async guard blocks in create hook.
+		if err := client.SetAVTransportURI(t.Context(), avControlURL, castAURL, "Stale Cast A"); err != nil {
+			t.Fatalf("SetAVTransportURI(A): %v", err)
+		}
+		if err := client.Play(t.Context(), avControlURL); err != nil {
+			t.Fatalf("Play(A): %v", err)
+		}
+		drain()
+
+		select {
+		case <-guardEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for Cast A async guard worker to start")
+		}
+
+		// User opens newer local playback (twice, to prove repeated local opens
+		// never desync Receiver.mediaSequence and block future casts).
+		for _, locURL := range []string{local1URL, local2URL} {
+			ch := model.Channel{
+				model.KeyName:               "Local Channel",
+				model.KeyURL:                locURL,
+				model.KeyForceBuiltinPlayer: "1",
+			}
+			ch.EnsureKey()
+			a.dispatchFn(func() {
+				a.openPlayerChannel("", ch, []model.Channel{ch}, nil, 0, true, nil)
+			})
+			drain()
+		}
+
+		// Receiver should already have been notified that superseded Cast A is STOPPED.
+		trInfo, err := client.GetTransportInfo(t.Context(), avControlURL)
+		if err != nil {
+			t.Fatalf("GetTransportInfo after local supersede: %v", err)
+		}
+		if trInfo.CurrentTransportState != "STOPPED" {
+			t.Fatalf("transport after local supersede = %q, want STOPPED", trInfo.CurrentTransportState)
+		}
+
+		// Now let stale Cast A's async guard finish and dispatch back to the UI thread.
+		unlockGuard()
+		waitUntilCondition(t, 3*time.Second, func() bool {
+			drain()
+			p := proxyA.Load()
+			return p != nil && !p.live()
+		}, "stale Cast A guard proxy to be created and closed")
+		drain()
+
+		var gotURL string
+		var isDLNA bool
+		var sessionActive bool
+		a.dispatchFn(func() {
+			if a.player.channel != nil {
+				gotURL = a.player.channel.URL()
+			}
+			isDLNA = a.player.isDLNAReceived
+			sessionActive = a.player.sessionActive
+		})
+		drain()
+		if !sessionActive || isDLNA || gotURL != local2URL {
+			t.Fatalf("stale Cast A replaced local playback: sessionActive=%v isDLNA=%v url=%q, want local2=%q",
+				sessionActive, isDLNA, gotURL, local2URL)
+		}
+
+		// Verify a genuinely newer DLNA Cast B arriving AFTER the local channels still works.
+		if err := client.SetAVTransportURI(t.Context(), avControlURL, castBURL, "Newer Cast B"); err != nil {
+			t.Fatalf("SetAVTransportURI(B): %v", err)
+		}
+		if err := client.Play(t.Context(), avControlURL); err != nil {
+			t.Fatalf("Play(B): %v", err)
+		}
+		waitUntilCondition(t, 3*time.Second, func() bool {
+			drain()
+			var ok bool
+			a.dispatchFn(func() {
+				ok = a.player.sessionActive && a.player.isDLNAReceived && a.dlnaLastReceivedURL == castBURL
+			})
+			drain()
+			return ok
+		}, "subsequent newer Cast B to open cleanly")
+	})
+
+	t.Run("local playback opened right before applyDLNAReceivedCastWithProxy rejects stale cast", func(t *testing.T) {
+		a := newApp()
+		a.disableVideoOpen = true
+		t.Cleanup(func() {
+			a.stopDLNAGuardProxy()
+			a.stopDLNAReceiver()
+			a.shutdown()
+		})
+		drain := newFIFOTestDispatcher(t, a)
+
+		a.dlnaRecv = &dlna.Receiver{
+			FriendlyName: "BeforeApply Local Supersede TV",
+			ListenAddr:   "127.0.0.1:0",
+			DisableSSDP:  true,
+		}
+		a.startDLNAReceiver()
+		if !a.dlnaRecvRunning || a.dlnaRecvAddr == "" {
+			t.Fatalf("startDLNAReceiver failed: err=%q", a.dlnaRecvErr)
+		}
+		avControlURL := "http://" + a.dlnaRecvAddr + "/AVTransport/control"
+		client := dlna.NewClient(&http.Client{
+			Timeout:   5 * time.Second,
+			Transport: &http.Transport{DisableKeepAlives: true},
+		})
+
+		const (
+			castAURL = "http://192.168.1.82/before-apply-stale.mp4"
+			localURL = "http://example.test/local-wins.m3u8"
+		)
+		var capturedProxy *dlnaGuardProxy
+		var hookCalled bool
+		prevHook := dlnaCastGuardAfterValidateHook
+		dlnaCastGuardAfterValidateHook = func(target *app, rawURL string, proxy *dlnaGuardProxy) {
+			if target != a || rawURL != castAURL {
+				return
+			}
+			hookCalled = true
+			capturedProxy = proxy
+			localCh := model.Channel{
+				model.KeyName:               "Local Wins",
+				model.KeyURL:                localURL,
+				model.KeyForceBuiltinPlayer: "1",
+			}
+			localCh.EnsureKey()
+			a.openPlayerChannel("", localCh, []model.Channel{localCh}, nil, 0, true, nil)
+		}
+		t.Cleanup(func() {
+			dlnaCastGuardAfterValidateHook = prevHook
+		})
+
+		if err := client.SetAVTransportURI(t.Context(), avControlURL, castAURL, "Stale A"); err != nil {
+			t.Fatalf("SetAVTransportURI(A): %v", err)
+		}
+		if err := client.Play(t.Context(), avControlURL); err != nil {
+			t.Fatalf("Play(A): %v", err)
+		}
+		waitUntilCondition(t, 3*time.Second, func() bool {
+			drain()
+			return hookCalled
+		}, "after-validate hook to run")
+		drain()
+
+		if capturedProxy == nil || capturedProxy.live() {
+			t.Fatalf("expected superseded guard proxy to be closed, proxy=%v", capturedProxy)
+		}
+		var gotURL string
+		var isDLNA bool
+		a.dispatchFn(func() {
+			if a.player.channel != nil {
+				gotURL = a.player.channel.URL()
+			}
+			isDLNA = a.player.isDLNAReceived
+		})
+		drain()
+		if isDLNA || gotURL != localURL {
+			t.Fatalf("player state = (isDLNA=%v, url=%q), want local %q", isDLNA, gotURL, localURL)
+		}
+	})
+
+	t.Run("closing player session while async guard is in flight prevents stale cast from reopening player", func(t *testing.T) {
+		a := newApp()
+		a.disableVideoOpen = true
+		t.Cleanup(func() {
+			a.stopDLNAGuardProxy()
+			a.stopDLNAReceiver()
+			a.shutdown()
+		})
+		drain := newFIFOTestDispatcher(t, a)
+
+		a.dlnaRecv = &dlna.Receiver{
+			FriendlyName: "Close Supersede TV",
+			ListenAddr:   "127.0.0.1:0",
+			DisableSSDP:  true,
+		}
+		a.startDLNAReceiver()
+		if !a.dlnaRecvRunning || a.dlnaRecvAddr == "" {
+			t.Fatalf("startDLNAReceiver failed: err=%q", a.dlnaRecvErr)
+		}
+		avControlURL := "http://" + a.dlnaRecvAddr + "/AVTransport/control"
+		client := dlna.NewClient(&http.Client{
+			Timeout:   5 * time.Second,
+			Transport: &http.Transport{DisableKeepAlives: true},
+		})
+
+		const castAURL = "http://192.168.1.83/closed-cast.mp4"
+		guardEntered := make(chan struct{})
+		releaseGuard := make(chan struct{})
+		var enterOnce, releaseOnce sync.Once
+		unlockGuard := func() { releaseOnce.Do(func() { close(releaseGuard) }) }
+		prevCreateHook := dlnaCastGuardCreateHook
+		dlnaCastGuardCreateHook = func(target *app, rawURL string) {
+			if target == a && rawURL == castAURL {
+				enterOnce.Do(func() { close(guardEntered) })
+				<-releaseGuard
+			}
+		}
+		var proxyA atomic.Pointer[dlnaGuardProxy]
+		prevCreateFunc := dlnaCastGuardCreateFunc
+		dlnaCastGuardCreateFunc = func(target *app, rawURL string) (*dlnaGuardProxy, error) {
+			p, err := target.createDLNAGuardProxy(rawURL)
+			if target == a && rawURL == castAURL {
+				proxyA.Store(p)
+			}
+			return p, err
+		}
+		t.Cleanup(func() {
+			unlockGuard()
+			dlnaCastGuardCreateHook = prevCreateHook
+			dlnaCastGuardCreateFunc = prevCreateFunc
+		})
+
+		if err := client.SetAVTransportURI(t.Context(), avControlURL, castAURL, "Closed Cast"); err != nil {
+			t.Fatalf("SetAVTransportURI: %v", err)
+		}
+		if err := client.Play(t.Context(), avControlURL); err != nil {
+			t.Fatalf("Play: %v", err)
+		}
+		drain()
+
+		select {
+		case <-guardEntered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for guard worker")
+		}
+
+		a.dispatchFn(func() {
+			a.closePlayerSession()
+		})
+		drain()
+
+		unlockGuard()
+		waitUntilCondition(t, 3*time.Second, func() bool {
+			drain()
+			p := proxyA.Load()
+			return p != nil && !p.live()
+		}, "closed-session guard proxy to stop")
+		drain()
+
+		var sessionActive bool
+		a.dispatchFn(func() {
+			sessionActive = a.player.sessionActive
+		})
+		drain()
+		if sessionActive {
+			t.Fatal("stale DLNA cast reopened player after closePlayerSession")
+		}
+	})
+}
+
+// TestDLNAUploadResetsPreviousClipPositionAndDuration verifies Round-9 Bug 2 (P2):
+// uploading a new local clip must immediately reset the receiver and app cached
+// position/duration to zero and reject late position reports from the outgoing
+// clip so GetPositionInfo and GetMediaInfo never report the previous clip's
+// timing for the new upload.
+func TestDLNAUploadResetsPreviousClipPositionAndDuration(t *testing.T) {
+	a := newApp()
+	a.disableVideoOpen = true
+	t.Cleanup(func() {
+		a.stopDLNAGuardProxy()
+		a.stopDLNAReceiver()
+		a.shutdown()
+	})
+	drain := newFIFOTestDispatcher(t, a)
+
+	a.dlnaRecv = &dlna.Receiver{
+		FriendlyName: "Upload Position Reset App TV",
+		ListenAddr:   "127.0.0.1:0",
+		DisableSSDP:  true,
+	}
+	a.startDLNAReceiver()
+	if !a.dlnaRecvRunning || a.dlnaRecvAddr == "" {
+		t.Fatalf("startDLNAReceiver failed: err=%q", a.dlnaRecvErr)
+	}
+
+	httpClient := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	}
+	client := dlna.NewClient(httpClient)
+	avControlURL := "http://" + a.dlnaRecvAddr + "/AVTransport/control"
+
+	postUpload := func(title, body string) {
+		t.Helper()
+		resp, err := httpClient.Post(
+			"http://"+a.dlnaRecvAddr+"/media/upload?ext=.mp4&title="+url.QueryEscape(title),
+			"application/octet-stream",
+			strings.NewReader(body),
+		)
+		if err != nil {
+			t.Fatalf("POST /media/upload(%s): %v", title, err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			raw, _ := io.ReadAll(resp.Body)
+			t.Fatalf("upload(%s) status=%d: %s", title, resp.StatusCode, raw)
+		}
+	}
+
+	// Upload Clip 1, open it on UI thread, and report playback progress 45s / 5m.
+	postUpload("ClipOne", "clip-one-bytes")
+	drain()
+
+	var clip1Gen uint64
+	a.dispatchFn(func() {
+		clip1Gen = a.player.dlnaMediaGen
+		a.reportDLNAReceivedPosition(45*time.Second, 5*time.Minute)
+	})
+	drain()
+	if clip1Gen == 0 {
+		t.Fatal("Clip 1 did not open with a non-zero dlnaMediaGen")
+	}
+
+	pos1, err := client.GetPositionInfo(t.Context(), avControlURL)
+	if err != nil {
+		t.Fatalf("GetPositionInfo(clip1): %v", err)
+	}
+	if pos1.RelTime != 45*time.Second || pos1.TrackDuration != 5*time.Minute {
+		t.Fatalf("Clip 1 position = %+v, want 45s / 5m", pos1)
+	}
+	media1, err := client.GetMediaInfo(t.Context(), avControlURL)
+	if err != nil {
+		t.Fatalf("GetMediaInfo(clip1): %v", err)
+	}
+	if media1.MediaDuration != 5*time.Minute {
+		t.Fatalf("Clip 1 MediaDuration = %v, want 5m", media1.MediaDuration)
+	}
+
+	// Pause the UI dispatcher before uploading Clip 2 so we deterministically
+	// observe the window AFTER Receiver published Clip 2 and BEFORE the UI thread
+	// opens Clip 2 (while a.player.dlnaMediaGen still points to Clip 1).
+	uiPaused := make(chan struct{})
+	releaseUI := make(chan struct{})
+	tickDone := make(chan struct{})
+	var releaseOnce sync.Once
+	unlockUI := func() { releaseOnce.Do(func() { close(releaseUI) }) }
+	t.Cleanup(unlockUI)
+	a.dispatchFn(func() {
+		close(uiPaused)
+		<-releaseUI
+		// Simulate an outgoing Clip 1 progress tick arriving on the UI thread
+		// right before Clip 2's queued open runs: a.player.dlnaMediaGen is still
+		// clip1Gen while a.dlnaActiveMediaGen is already clip2's gen.
+		a.reportDLNAReceivedPosition(46*time.Second, 5*time.Minute)
+		close(tickDone)
+	})
+	select {
+	case <-uiPaused:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for UI dispatcher to pause")
+	}
+
+	postUpload("ClipTwo", "clip-two-bytes")
+
+	// Immediate GetPositionInfo and GetMediaInfo must report 0/0, NEVER Clip 1's 45s/5m.
+	pos2BeforeOpen, err := client.GetPositionInfo(t.Context(), avControlURL)
+	if err != nil {
+		t.Fatalf("GetPositionInfo(clip2 before open): %v", err)
+	}
+	if pos2BeforeOpen.RelTime != 0 || pos2BeforeOpen.TrackDuration != 0 {
+		t.Fatalf("Clip 2 leaked Clip 1 timing before open: %+v, want 0/0", pos2BeforeOpen)
+	}
+	media2BeforeOpen, err := client.GetMediaInfo(t.Context(), avControlURL)
+	if err != nil {
+		t.Fatalf("GetMediaInfo(clip2 before open): %v", err)
+	}
+	if media2BeforeOpen.MediaDuration != 0 {
+		t.Fatalf("Clip 2 GetMediaInfo leaked Clip 1 duration: %v, want 0", media2BeforeOpen.MediaDuration)
+	}
+
+	// Release UI thread so Clip 1's late progress tick runs (must be ignored)
+	// and then Clip 2's open runs cleanly.
+	unlockUI()
+	select {
+	case <-tickDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for outgoing Clip 1 tick to run")
+	}
+	drain()
+
+	// Even after Clip 1's late tick and Clip 2 opening (before Clip 2 reports its
+	// own progress), GetPositionInfo and GetMediaInfo must STILL be 0/0.
+	pos2AfterOpen, err := client.GetPositionInfo(t.Context(), avControlURL)
+	if err != nil {
+		t.Fatalf("GetPositionInfo(clip2 after open): %v", err)
+	}
+	if pos2AfterOpen.RelTime != 0 || pos2AfterOpen.TrackDuration != 0 {
+		t.Fatalf("Clip 2 leaked late Clip 1 tick after open: %+v, want 0/0", pos2AfterOpen)
+	}
+
+	var clip2Gen uint64
+	a.dispatchFn(func() {
+		clip2Gen = a.player.dlnaMediaGen
+		a.reportDLNAReceivedPosition(10*time.Second, 2*time.Minute)
+	})
+	drain()
+	if clip2Gen <= clip1Gen {
+		t.Fatalf("Clip 2 dlnaMediaGen=%d <= Clip 1 dlnaMediaGen=%d", clip2Gen, clip1Gen)
+	}
+
+	pos2Live, err := client.GetPositionInfo(t.Context(), avControlURL)
+	if err != nil {
+		t.Fatalf("GetPositionInfo(clip2 live): %v", err)
+	}
+	if pos2Live.RelTime != 10*time.Second || pos2Live.TrackDuration != 2*time.Minute {
+		t.Fatalf("Clip 2 live position = %+v, want 10s / 2m", pos2Live)
+	}
+}
+
+// TestDLNAGuardFailureReportsStoppedTransportState verifies Round-10 Bug 3 (P2):
+// when async guard setup fails (or a cast destination is rejected) after
+// SetAVTransportURI + Play transitioned the receiver to PLAYING, the receiver
+// must transition back to STOPPED for that mediaGen — without stopping any
+// newer succeeding cast.
+func TestDLNAGuardFailureReportsStoppedTransportState(t *testing.T) {
+	t.Run("async guard failure after Play resets transport state to STOPPED", func(t *testing.T) {
+		a := newApp()
+		a.disableVideoOpen = true
+		t.Cleanup(func() {
+			a.stopDLNAGuardProxy()
+			a.stopDLNAReceiver()
+			a.shutdown()
+		})
+		drain := newFIFOTestDispatcher(t, a)
+
+		a.dlnaRecv = &dlna.Receiver{
+			FriendlyName: "Guard Failure TV",
+			ListenAddr:   "127.0.0.1:0",
+			DisableSSDP:  true,
+		}
+		a.startDLNAReceiver()
+		if !a.dlnaRecvRunning || a.dlnaRecvAddr == "" {
+			t.Fatalf("startDLNAReceiver failed: err=%q", a.dlnaRecvErr)
+		}
+		avControlURL := "http://" + a.dlnaRecvAddr + "/AVTransport/control"
+		client := dlna.NewClient(&http.Client{
+			Timeout:   5 * time.Second,
+			Transport: &http.Transport{DisableKeepAlives: true},
+		})
+
+		const failingURL = "http://192.168.1.90/guard-fail.mp4"
+		guardStarted := make(chan struct{})
+		releaseFail := make(chan struct{})
+		var startOnce, releaseOnce sync.Once
+		unlockFail := func() { releaseOnce.Do(func() { close(releaseFail) }) }
+
+		prevCreateFunc := dlnaCastGuardCreateFunc
+		dlnaCastGuardCreateFunc = func(target *app, rawURL string) (*dlnaGuardProxy, error) {
+			if target == a && rawURL == failingURL {
+				startOnce.Do(func() { close(guardStarted) })
+				<-releaseFail
+				return nil, errDLNAGuardBlocked
+			}
+			return target.createDLNAGuardProxy(rawURL)
+		}
+		t.Cleanup(func() {
+			unlockFail()
+			dlnaCastGuardCreateFunc = prevCreateFunc
+		})
+
+		if err := client.SetAVTransportURI(t.Context(), avControlURL, failingURL, "Failing Cast"); err != nil {
+			t.Fatalf("SetAVTransportURI: %v", err)
+		}
+		if err := client.Play(t.Context(), avControlURL); err != nil {
+			t.Fatalf("Play: %v", err)
+		}
+		drain()
+
+		select {
+		case <-guardStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for async guard worker")
+		}
+
+		// While guard is still running, Receiver has transitioned to PLAYING.
+		trBefore, err := client.GetTransportInfo(t.Context(), avControlURL)
+		if err != nil {
+			t.Fatalf("GetTransportInfo(before fail): %v", err)
+		}
+		if trBefore.CurrentTransportState != "PLAYING" {
+			t.Fatalf("transport before failure = %q, want PLAYING", trBefore.CurrentTransportState)
+		}
+
+		// Release async guard failure and drain UI thread.
+		unlockFail()
+		waitUntilCondition(t, 3*time.Second, func() bool {
+			drain()
+			tr, trErr := client.GetTransportInfo(t.Context(), avControlURL)
+			return trErr == nil && tr.CurrentTransportState == "STOPPED"
+		}, "receiver transport state to become STOPPED after async guard failure")
+
+		var sessionActive bool
+		a.dispatchFn(func() {
+			sessionActive = a.player.sessionActive
+		})
+		drain()
+		if sessionActive {
+			t.Fatal("player unexpectedly opened after async guard failure")
+		}
+	})
+
+	t.Run("blocked destination rejection after Play reports STOPPED", func(t *testing.T) {
+		a := newApp()
+		a.disableVideoOpen = true
+		t.Cleanup(func() {
+			a.stopDLNAGuardProxy()
+			a.stopDLNAReceiver()
+			a.shutdown()
+		})
+		drain := newFIFOTestDispatcher(t, a)
+
+		a.dlnaRecv = &dlna.Receiver{
+			FriendlyName: "Blocked Target TV",
+			ListenAddr:   "127.0.0.1:0",
+			DisableSSDP:  true,
+		}
+		a.startDLNAReceiver()
+		if !a.dlnaRecvRunning || a.dlnaRecvAddr == "" {
+			t.Fatalf("startDLNAReceiver failed: err=%q", a.dlnaRecvErr)
+		}
+		avControlURL := "http://" + a.dlnaRecvAddr + "/AVTransport/control"
+		client := dlna.NewClient(&http.Client{
+			Timeout:   5 * time.Second,
+			Transport: &http.Transport{DisableKeepAlives: true},
+		})
+
+		for _, blockedURL := range []string{
+			"http://169.254.169.254/latest/meta-data/",
+			"rtsp://example.test/blocked-hostname-stream",
+		} {
+			if err := client.SetAVTransportURI(t.Context(), avControlURL, blockedURL, "Blocked"); err != nil {
+				t.Fatalf("SetAVTransportURI(%q): %v", blockedURL, err)
+			}
+			if err := client.Play(t.Context(), avControlURL); err != nil {
+				t.Fatalf("Play(%q): %v", blockedURL, err)
+			}
+			drain()
+
+			tr, err := client.GetTransportInfo(t.Context(), avControlURL)
+			if err != nil {
+				t.Fatalf("GetTransportInfo(%q): %v", blockedURL, err)
+			}
+			if tr.CurrentTransportState != "STOPPED" {
+				t.Fatalf("transport for rejected %q = %q, want STOPPED", blockedURL, tr.CurrentTransportState)
+			}
+		}
+	})
+
+	t.Run("stale failing async guard never stops a newer succeeding cast", func(t *testing.T) {
+		a := newApp()
+		a.disableVideoOpen = true
+		t.Cleanup(func() {
+			a.stopDLNAGuardProxy()
+			a.stopDLNAReceiver()
+			a.shutdown()
+		})
+		drain := newFIFOTestDispatcher(t, a)
+
+		a.dlnaRecv = &dlna.Receiver{
+			FriendlyName: "Stale Failure Isolation TV",
+			ListenAddr:   "127.0.0.1:0",
+			DisableSSDP:  true,
+		}
+		a.startDLNAReceiver()
+		if !a.dlnaRecvRunning || a.dlnaRecvAddr == "" {
+			t.Fatalf("startDLNAReceiver failed: err=%q", a.dlnaRecvErr)
+		}
+		avControlURL := "http://" + a.dlnaRecvAddr + "/AVTransport/control"
+		client := dlna.NewClient(&http.Client{
+			Timeout:   5 * time.Second,
+			Transport: &http.Transport{DisableKeepAlives: true},
+		})
+
+		const (
+			staleFailURL = "http://192.168.1.91/stale-fail.mp4"
+			goodCastURL  = "http://192.168.1.92/good-cast.mp4"
+		)
+		staleStarted := make(chan struct{})
+		releaseStale := make(chan struct{})
+		staleDone := make(chan struct{})
+		var startOnce, releaseOnce sync.Once
+		unlockStale := func() { releaseOnce.Do(func() { close(releaseStale) }) }
+
+		prevCreateFunc := dlnaCastGuardCreateFunc
+		dlnaCastGuardCreateFunc = func(target *app, rawURL string) (*dlnaGuardProxy, error) {
+			if target == a && rawURL == staleFailURL {
+				startOnce.Do(func() { close(staleStarted) })
+				<-releaseStale
+				defer close(staleDone)
+				return nil, errDLNAGuardBlocked
+			}
+			return target.createDLNAGuardProxy(rawURL)
+		}
+		t.Cleanup(func() {
+			unlockStale()
+			dlnaCastGuardCreateFunc = prevCreateFunc
+		})
+
+		// Start Cast A (will fail once released).
+		if err := client.SetAVTransportURI(t.Context(), avControlURL, staleFailURL, "Stale Fail"); err != nil {
+			t.Fatalf("SetAVTransportURI(stale): %v", err)
+		}
+		if err := client.Play(t.Context(), avControlURL); err != nil {
+			t.Fatalf("Play(stale): %v", err)
+		}
+		drain()
+
+		select {
+		case <-staleStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for stale async guard worker")
+		}
+
+		// Start newer Cast B which succeeds.
+		if err := client.SetAVTransportURI(t.Context(), avControlURL, goodCastURL, "Good Cast"); err != nil {
+			t.Fatalf("SetAVTransportURI(good): %v", err)
+		}
+		if err := client.Play(t.Context(), avControlURL); err != nil {
+			t.Fatalf("Play(good): %v", err)
+		}
+		waitUntilCondition(t, 3*time.Second, func() bool {
+			drain()
+			var ok bool
+			a.dispatchFn(func() {
+				ok = a.player.sessionActive && a.dlnaLastReceivedURL == goodCastURL
+			})
+			drain()
+			return ok
+		}, "newer Cast B to open")
+
+		// Release stale Cast A's failure and wait for its UI callback to delete its job entry.
+		unlockStale()
+		<-staleDone
+		waitUntilCondition(t, 3*time.Second, func() bool {
+			drain()
+			hasStaleJob := false
+			dlnaCastGuardJobs.Range(func(k, _ any) bool {
+				if key, ok := k.(dlnaCastGuardJobKey); ok && key.app == a {
+					hasStaleJob = true
+					return false
+				}
+				return true
+			})
+			return !hasStaleJob
+		}, "stale async guard failure callback to complete on UI thread")
+		drain()
+
+		tr, err := client.GetTransportInfo(t.Context(), avControlURL)
+		if err != nil {
+			t.Fatalf("GetTransportInfo after stale failure: %v", err)
+		}
+		if tr.CurrentTransportState != "PLAYING" {
+			t.Fatalf("stale guard failure clobbered newer cast transport state: got %q, want PLAYING", tr.CurrentTransportState)
+		}
+		var activeURL string
+		a.dispatchFn(func() {
+			activeURL = a.dlnaLastReceivedURL
+		})
+		drain()
+		if activeURL != goodCastURL {
+			t.Fatalf("dlnaLastReceivedURL = %q, want %q", activeURL, goodCastURL)
+		}
+	})
+}
+
+// TestDLNADelayedStoppedWritebackDoesNotOverwriteNewerPlayForSameMediaGen
+// verifies that a delayed STOPPED writeback from either supersedePendingDLNACast
+// or failDLNAReceivedCast cannot overwrite a newer SOAP Play for the SAME
+// mediaGen (because the receiver tracks monotonic CommandSeq alongside MediaGen).
+func TestDLNADelayedStoppedWritebackDoesNotOverwriteNewerPlayForSameMediaGen(t *testing.T) {
+	t.Run("supersedePendingDLNACast racing newer Play for same mediaGen", func(t *testing.T) {
+		a := newApp()
+		a.disableVideoOpen = true
+		t.Cleanup(func() {
+			a.stopDLNAGuardProxy()
+			a.stopDLNAReceiver()
+			a.shutdown()
+		})
+		drain := newFIFOTestDispatcher(t, a)
+
+		a.dlnaRecv = &dlna.Receiver{
+			FriendlyName: "Supersede CmdSeq TV",
+			ListenAddr:   "127.0.0.1:0",
+			DisableSSDP:  true,
+		}
+		a.startDLNAReceiver()
+		if !a.dlnaRecvRunning || a.dlnaRecvAddr == "" {
+			t.Fatalf("startDLNAReceiver failed: err=%q", a.dlnaRecvErr)
+		}
+		avControlURL := "http://" + a.dlnaRecvAddr + "/AVTransport/control"
+		client := dlna.NewClient(&http.Client{
+			Timeout:   5 * time.Second,
+			Transport: &http.Transport{DisableKeepAlives: true},
+		})
+
+		const castURL = "http://192.168.1.93/supersede-race.mp4"
+		if err := client.SetAVTransportURI(t.Context(), avControlURL, castURL, "Supersede Race"); err != nil {
+			t.Fatalf("SetAVTransportURI: %v", err)
+		}
+		if err := client.Play(t.Context(), avControlURL); err != nil {
+			t.Fatalf("Play #1: %v", err)
+		}
+		drain()
+
+		var injected sync.Once
+		var injectErr error
+		prevHook := dlnaBeforeTransportStateWritebackHook
+		dlnaBeforeTransportStateWritebackHook = func(target *app, mediaGen, cmdSeq uint64, state string) {
+			if target == a && state == "STOPPED" {
+				injected.Do(func() {
+					// Inject a fresh SOAP Play for the SAME mediaGen right after
+					// supersedePendingDLNACast released app locks and before it
+					// sends STOPPED to the receiver.
+					injectErr = client.Play(t.Context(), avControlURL)
+				})
+			}
+		}
+		t.Cleanup(func() {
+			dlnaBeforeTransportStateWritebackHook = prevHook
+		})
+
+		a.dispatchFn(func() {
+			a.supersedePendingDLNACast()
+		})
+		drain()
+
+		if injectErr != nil {
+			t.Fatalf("injected Play #2 failed: %v", injectErr)
+		}
+		waitUntilCondition(t, 3*time.Second, func() bool {
+			drain()
+			var ok bool
+			a.dispatchFn(func() {
+				ok = a.player.sessionActive && a.player.isDLNAReceived && a.dlnaLastReceivedURL == castURL
+			})
+			drain()
+			return ok
+		}, "injected Play #2 to finish opening")
+		tr, err := client.GetTransportInfo(t.Context(), avControlURL)
+		if err != nil {
+			t.Fatalf("GetTransportInfo: %v", err)
+		}
+		if tr.CurrentTransportState != "PLAYING" {
+			t.Fatalf("delayed supersede STOPPED overwrote newer Play: got %q, want PLAYING", tr.CurrentTransportState)
+		}
+	})
+
+	t.Run("failDLNAReceivedCast racing newer Play for same mediaGen", func(t *testing.T) {
+		a := newApp()
+		a.disableVideoOpen = true
+		t.Cleanup(func() {
+			a.stopDLNAGuardProxy()
+			a.stopDLNAReceiver()
+			a.shutdown()
+		})
+		drain := newFIFOTestDispatcher(t, a)
+
+		a.dlnaRecv = &dlna.Receiver{
+			FriendlyName: "Fail CmdSeq TV",
+			ListenAddr:   "127.0.0.1:0",
+			DisableSSDP:  true,
+		}
+		a.startDLNAReceiver()
+		if !a.dlnaRecvRunning || a.dlnaRecvAddr == "" {
+			t.Fatalf("startDLNAReceiver failed: err=%q", a.dlnaRecvErr)
+		}
+		avControlURL := "http://" + a.dlnaRecvAddr + "/AVTransport/control"
+		client := dlna.NewClient(&http.Client{
+			Timeout:   5 * time.Second,
+			Transport: &http.Transport{DisableKeepAlives: true},
+		})
+
+		const castURL = "http://192.168.1.94/fail-race.mp4"
+		failStarted := make(chan struct{})
+		releaseFail := make(chan struct{})
+		var startOnce, releaseOnce sync.Once
+		unlockFail := func() { releaseOnce.Do(func() { close(releaseFail) }) }
+
+		var attempt atomic.Int32
+		prevCreateFunc := dlnaCastGuardCreateFunc
+		dlnaCastGuardCreateFunc = func(target *app, rawURL string) (*dlnaGuardProxy, error) {
+			if target == a && rawURL == castURL {
+				if attempt.Add(1) == 1 {
+					startOnce.Do(func() { close(failStarted) })
+					<-releaseFail
+					return nil, errDLNAGuardBlocked
+				}
+			}
+			return target.createDLNAGuardProxy(rawURL)
+		}
+		t.Cleanup(func() {
+			unlockFail()
+			dlnaCastGuardCreateFunc = prevCreateFunc
+		})
+
+		var hookRan atomic.Bool
+		var injectErr error
+		var injectOnce sync.Once
+		prevHook := dlnaBeforeTransportStateWritebackHook
+		dlnaBeforeTransportStateWritebackHook = func(target *app, mediaGen, cmdSeq uint64, state string) {
+			if target == a && state == "STOPPED" {
+				injectOnce.Do(func() {
+					// Inject a fresh SOAP Play for the SAME mediaGen right before
+					// the failing guard writes STOPPED back to the receiver.
+					injectErr = client.Play(t.Context(), avControlURL)
+					hookRan.Store(true)
+				})
+			}
+		}
+		t.Cleanup(func() {
+			dlnaBeforeTransportStateWritebackHook = prevHook
+		})
+
+		if err := client.SetAVTransportURI(t.Context(), avControlURL, castURL, "Fail Race"); err != nil {
+			t.Fatalf("SetAVTransportURI: %v", err)
+		}
+		if err := client.Play(t.Context(), avControlURL); err != nil {
+			t.Fatalf("Play #1: %v", err)
+		}
+		drain()
+
+		select {
+		case <-failStarted:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for first failing guard worker")
+		}
+
+		unlockFail()
+		waitUntilCondition(t, 3*time.Second, func() bool {
+			drain()
+			return hookRan.Load()
+		}, "failDLNAReceivedCast writeback hook to run")
+		drain()
+
+		if injectErr != nil {
+			t.Fatalf("injected Play #2 failed: %v", injectErr)
+		}
+		waitUntilCondition(t, 3*time.Second, func() bool {
+			drain()
+			var ok bool
+			a.dispatchFn(func() {
+				ok = a.player.sessionActive && a.player.isDLNAReceived && a.dlnaLastReceivedURL == castURL
+			})
+			drain()
+			return ok
+		}, "injected Play #2 after fail hook to finish opening")
+		tr, err := client.GetTransportInfo(t.Context(), avControlURL)
+		if err != nil {
+			t.Fatalf("GetTransportInfo: %v", err)
+		}
+		if tr.CurrentTransportState != "PLAYING" {
+			t.Fatalf("delayed failDLNAReceivedCast STOPPED overwrote newer Play: got %q, want PLAYING", tr.CurrentTransportState)
+		}
+	})
+
+	t.Run("setReceivedTransportState uses player session CommandSeq and never clobbers newer same-media Play", func(t *testing.T) {
+		a := newApp()
+		a.disableVideoOpen = true
+		t.Cleanup(func() {
+			a.stopDLNAGuardProxy()
+			a.stopDLNAReceiver()
+			a.shutdown()
+		})
+		drain := newFIFOTestDispatcher(t, a)
+
+		a.dlnaRecv = &dlna.Receiver{
+			FriendlyName: "Session CmdSeq TV",
+			ListenAddr:   "127.0.0.1:0",
+			DisableSSDP:  true,
+		}
+		a.startDLNAReceiver()
+		if !a.dlnaRecvRunning || a.dlnaRecvAddr == "" {
+			t.Fatalf("startDLNAReceiver failed: err=%q", a.dlnaRecvErr)
+		}
+		avControlURL := "http://" + a.dlnaRecvAddr + "/AVTransport/control"
+		client := dlna.NewClient(&http.Client{
+			Timeout:   5 * time.Second,
+			Transport: &http.Transport{DisableKeepAlives: true},
+		})
+
+		const castURL = "http://192.168.1.99/session-cmdseq.mp4"
+		if err := client.SetAVTransportURI(t.Context(), avControlURL, castURL, "Session CmdSeq"); err != nil {
+			t.Fatalf("SetAVTransportURI: %v", err)
+		}
+		if err := client.Play(t.Context(), avControlURL); err != nil {
+			t.Fatalf("Play #1: %v", err)
+		}
+		waitUntilCondition(t, 3*time.Second, func() bool {
+			drain()
+			var ok bool
+			a.dispatchFn(func() {
+				ok = a.player.sessionActive && a.player.isDLNAReceived && a.player.dlnaCommandSeq != 0
+			})
+			drain()
+			return ok
+		}, "Play #1 to open player session with dlnaCommandSeq")
+
+		// Hold the UI dispatcher occupied (simulating an old session closing on
+		// the UI thread) while a fresh same-media SOAP Play #2 arrives on the
+		// HTTP goroutine and advances a.dlnaActiveCommandSeq ahead of
+		// a.player.dlnaCommandSeq.
+		uiEntered := make(chan struct{})
+		play2Done := make(chan error, 1)
+		var sessionCmdBefore, activeCmdDuring uint64
+		a.dispatchFn(func() {
+			sessionCmdBefore = a.player.dlnaCommandSeq
+			close(uiEntered)
+			if err := <-play2Done; err != nil {
+				t.Errorf("Play #2 failed: %v", err)
+				return
+			}
+			a.dlnaPositionMu.Lock()
+			activeCmdDuring = a.dlnaActiveCommandSeq
+			a.dlnaPositionMu.Unlock()
+			// Old player session reports STOPPED using its own dlnaCommandSeq;
+			// must NOT adopt a.dlnaActiveCommandSeq or overwrite Play #2.
+			a.setReceivedTransportState("STOPPED")
+		})
+		<-uiEntered
+		play2Done <- client.Play(t.Context(), avControlURL)
+		drain()
+
+		if activeCmdDuring <= sessionCmdBefore {
+			t.Fatalf("active command seq (%d) did not advance past session seq (%d)", activeCmdDuring, sessionCmdBefore)
+		}
+		tr, err := client.GetTransportInfo(t.Context(), avControlURL)
+		if err != nil {
+			t.Fatalf("GetTransportInfo after stale session STOPPED: %v", err)
+		}
+		if tr.CurrentTransportState != "PLAYING" {
+			t.Fatalf("old session setReceivedTransportState(STOPPED) clobbered newer same-media Play: got %q, want PLAYING", tr.CurrentTransportState)
+		}
+
+		// After Play #2's UI callback runs (already drained above), the active
+		// session adopts Play #2's CommandSeq, so a legitimate local Pause now succeeds.
+		var sessionCmdAfter uint64
+		a.dispatchFn(func() {
+			sessionCmdAfter = a.player.dlnaCommandSeq
+			a.setReceivedTransportState("PAUSED_PLAYBACK")
+		})
+		drain()
+		if sessionCmdAfter != activeCmdDuring {
+			t.Fatalf("a.player.dlnaCommandSeq after Play #2 = %d, want %d", sessionCmdAfter, activeCmdDuring)
+		}
+		tr, err = client.GetTransportInfo(t.Context(), avControlURL)
+		if err != nil {
+			t.Fatalf("GetTransportInfo after session PAUSED_PLAYBACK: %v", err)
+		}
+		if tr.CurrentTransportState != "PAUSED_PLAYBACK" {
+			t.Fatalf("transport state after updated session PAUSED_PLAYBACK = %q, want PAUSED_PLAYBACK", tr.CurrentTransportState)
+		}
+	})
+}
+
+// TestDLNAFreshPlayAfterLocalSupersedeDoesNotReviveSupersededSeek verifies that
+// when a pending HTTP(S) cast had a queued Seek and is superseded by local
+// playback, a subsequent fresh SOAP Play for the SAME mediaGen creates a clean
+// guard job keyed by the new localSeq and never revives the superseded seek.
+func TestDLNAFreshPlayAfterLocalSupersedeDoesNotReviveSupersededSeek(t *testing.T) {
+	a := newApp()
+	a.disableVideoOpen = true
+	t.Cleanup(func() {
+		a.stopDLNAGuardProxy()
+		a.stopDLNAReceiver()
+		a.shutdown()
+	})
+	drain := newFIFOTestDispatcher(t, a)
+
+	a.dlnaRecv = &dlna.Receiver{
+		FriendlyName: "No Seek Revival TV",
+		ListenAddr:   "127.0.0.1:0",
+		DisableSSDP:  true,
+	}
+	a.startDLNAReceiver()
+	if !a.dlnaRecvRunning || a.dlnaRecvAddr == "" {
+		t.Fatalf("startDLNAReceiver failed: err=%q", a.dlnaRecvErr)
+	}
+	avControlURL := "http://" + a.dlnaRecvAddr + "/AVTransport/control"
+	client := dlna.NewClient(&http.Client{
+		Timeout:   5 * time.Second,
+		Transport: &http.Transport{DisableKeepAlives: true},
+	})
+
+	const castURL = "http://192.168.1.95/same-gen-seek.mp4"
+	firstStarted := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var firstOnce, releaseOnce sync.Once
+	unlockFirst := func() { releaseOnce.Do(func() { close(releaseFirst) }) }
+
+	var calls atomic.Int32
+	var staleProxyMu sync.Mutex
+	var staleProxy *dlnaGuardProxy
+	prevCreateFunc := dlnaCastGuardCreateFunc
+	dlnaCastGuardCreateFunc = func(target *app, rawURL string) (*dlnaGuardProxy, error) {
+		if target == a && rawURL == castURL {
+			n := calls.Add(1)
+			if n == 1 {
+				firstOnce.Do(func() { close(firstStarted) })
+				<-releaseFirst
+				p, err := target.createDLNAGuardProxy(rawURL)
+				staleProxyMu.Lock()
+				staleProxy = p
+				staleProxyMu.Unlock()
+				return p, err
+			}
+		}
+		return target.createDLNAGuardProxy(rawURL)
+	}
+	t.Cleanup(func() {
+		unlockFirst()
+		dlnaCastGuardCreateFunc = prevCreateFunc
+	})
+
+	// 1. Start Cast A and wait until its async guard job J1 is in flight.
+	if err := client.SetAVTransportURI(t.Context(), avControlURL, castURL, "Seek Revival Clip"); err != nil {
+		t.Fatalf("SetAVTransportURI: %v", err)
+	}
+	drain()
+	select {
+	case <-firstStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first guard worker")
+	}
+
+	// 2. Send Seek(45s) while J1 is still pending (records hasSeek=true on J1
+	// and sets a.dlnaPendingSeek).
+	if err := client.Seek(t.Context(), avControlURL, 45*time.Second); err != nil {
+		t.Fatalf("Seek(45s): %v", err)
+	}
+	drain()
+
+	// 3. User starts local playback, superseding J1 and clearing pending seek.
+	localCh := model.Channel{
+		model.KeyName: "Local Channel",
+		model.KeyURL:  "http://127.0.0.1:9999/local.ts",
+	}
+	localCh.EnsureKey()
+	a.dispatchFn(func() {
+		a.openChannelInPlayerWithAutoplay("", localCh, []model.Channel{localCh}, nil, 0, true)
+	})
+	drain()
+
+	// 4. A fresh SOAP Play arrives for the SAME mediaGen while J1 is STILL blocked.
+	if err := client.Play(t.Context(), avControlURL); err != nil {
+		t.Fatalf("Play after local supersede: %v", err)
+	}
+	waitUntilCondition(t, 3*time.Second, func() bool {
+		drain()
+		var opened bool
+		a.dispatchFn(func() {
+			opened = a.player.sessionActive && a.player.isDLNAReceived && a.dlnaLastReceivedURL == castURL
+		})
+		drain()
+		return opened
+	}, "fresh Play for same mediaGen to create a clean guard job and open")
+
+	if gotCalls := calls.Load(); gotCalls < 2 {
+		t.Fatalf("buildDLNAGuardProxy calls = %d, want >= 2 (fresh Play must start a new job for new localSeq)", gotCalls)
+	}
+
+	var gotPendingSeek *time.Duration
+	var gotPlayerPendingSeek bool
+	var gotSeekPos float64
+	var gotPlaying bool
+	a.dispatchFn(func() {
+		gotPendingSeek = a.dlnaPendingSeek
+		gotPlayerPendingSeek = a.player.pendingSeek != nil
+		gotSeekPos = a.player.seekPos
+		gotPlaying = a.player.playing
+	})
+	drain()
+	if gotPendingSeek != nil {
+		t.Fatalf("a.dlnaPendingSeek = %v, want nil (revived superseded seek)", *gotPendingSeek)
+	}
+	if gotPlayerPendingSeek || gotSeekPos != 0 {
+		t.Fatalf("player revived superseded seek: pendingSeek=%v seekPos=%v", gotPlayerPendingSeek, gotSeekPos)
+	}
+	if !gotPlaying {
+		t.Fatal("fresh Play did not start playing")
+	}
+
+	// 5. Release the superseded J1 worker; its proxy must be stopped and must
+	// not disturb the active cast or revive the superseded seek.
+	unlockFirst()
+	waitUntilCondition(t, 3*time.Second, func() bool {
+		drain()
+		staleProxyMu.Lock()
+		p := staleProxy
+		staleProxyMu.Unlock()
+		return p != nil && !p.live()
+	}, "superseded J1 proxy to stop after completion")
+
+	a.dispatchFn(func() {
+		gotPendingSeek = a.dlnaPendingSeek
+		gotPlayerPendingSeek = a.player.pendingSeek != nil
+	})
+	drain()
+	if gotPendingSeek != nil || gotPlayerPendingSeek {
+		t.Fatalf("superseded J1 completion revived seek: dlnaPendingSeek=%v playerPendingSeek=%v", gotPendingSeek, gotPlayerPendingSeek)
+	}
+}
+
+// TestDLNAOpenPlayerChannelFailureRollsBackGuardProxyAndRestoresPrevious
+// verifies that when openPlayerChannel returns false after pendingProxy was
+// swapped into dlnaGuardProxies, the stopped pendingProxy is never left
+// registered and any previous live proxy + dlnaGuardLastProxy identity are
+// cleanly restored.
+func TestDLNAOpenPlayerChannelFailureRollsBackGuardProxyAndRestoresPrevious(t *testing.T) {
+	t.Run("restores previous live proxy and last-proxy identity when openPlayerChannel fails", func(t *testing.T) {
+		a := newApp()
+		a.disableVideoOpen = true
+		t.Cleanup(func() {
+			a.stopDLNAGuardProxy()
+			a.stopDLNAReceiver()
+			a.shutdown()
+		})
+		drain := newFIFOTestDispatcher(t, a)
+
+		a.dlnaRecv = &dlna.Receiver{
+			FriendlyName: "Rollback Proxy TV",
+			ListenAddr:   "127.0.0.1:0",
+			DisableSSDP:  true,
+		}
+		a.startDLNAReceiver()
+		if !a.dlnaRecvRunning || a.dlnaRecvAddr == "" {
+			t.Fatalf("startDLNAReceiver failed: err=%q", a.dlnaRecvErr)
+		}
+		avControlURL := "http://" + a.dlnaRecvAddr + "/AVTransport/control"
+		client := dlna.NewClient(&http.Client{
+			Timeout:   5 * time.Second,
+			Transport: &http.Transport{DisableKeepAlives: true},
+		})
+
+		const (
+			castAURL = "http://192.168.1.96/cast-a.mp4"
+			castBURL = "http://192.168.1.97/cast-b.mp4"
+		)
+
+		// Open Cast A normally so prevProxy is active in dlnaGuardProxies and dlnaGuardLastProxy.
+		if err := client.SetAVTransportURI(t.Context(), avControlURL, castAURL, "Cast A"); err != nil {
+			t.Fatalf("SetAVTransportURI(A): %v", err)
+		}
+		if err := client.Play(t.Context(), avControlURL); err != nil {
+			t.Fatalf("Play(A): %v", err)
+		}
+		waitUntilCondition(t, 3*time.Second, func() bool {
+			drain()
+			var ok bool
+			a.dispatchFn(func() {
+				ok = a.player.sessionActive && a.dlnaLastReceivedURL == castAURL
+			})
+			drain()
+			return ok
+		}, "Cast A to open")
+
+		vPrev, okPrev := dlnaGuardProxies.Load(a)
+		if !okPrev {
+			t.Fatal("dlnaGuardProxies missing Cast A proxy")
+		}
+		prevProxy, _ := vPrev.(*dlnaGuardProxy)
+		if prevProxy == nil || !prevProxy.live() {
+			t.Fatal("Cast A proxy not live before Cast B attempt")
+		}
+		prevLast, okPrevLast := dlnaGuardLastProxy.Load(a)
+		if !okPrevLast {
+			t.Fatal("dlnaGuardLastProxy missing Cast A identity")
+		}
+		wantPrevLast, _ := prevLast.(dlnaGuardProxyIdentity)
+
+		// Capture Cast B's pendingProxy and force openPlayerChannel to return false for Cast B.
+		var proxyBMu sync.Mutex
+		var proxyB *dlnaGuardProxy
+		prevCreateFunc := dlnaCastGuardCreateFunc
+		dlnaCastGuardCreateFunc = func(target *app, rawURL string) (*dlnaGuardProxy, error) {
+			p, err := target.createDLNAGuardProxy(rawURL)
+			if target == a && rawURL == castBURL {
+				proxyBMu.Lock()
+				proxyB = p
+				proxyBMu.Unlock()
+			}
+			return p, err
+		}
+		t.Cleanup(func() {
+			dlnaCastGuardCreateFunc = prevCreateFunc
+		})
+
+		var rejectedB atomic.Bool
+		prevOpenFunc := dlnaCastOpenChannelFunc
+		dlnaCastOpenChannelFunc = func(target *app, ch model.Channel, play bool, media *dlna.ReceivedMedia) bool {
+			if target == a && media != nil && media.URL == castBURL {
+				rejectedB.Store(true)
+				return false
+			}
+			return target.openPlayerChannel("", ch, []model.Channel{ch}, nil, 0, play, media)
+		}
+		t.Cleanup(func() {
+			dlnaCastOpenChannelFunc = prevOpenFunc
+		})
+
+		if err := client.SetAVTransportURI(t.Context(), avControlURL, castBURL, "Cast B"); err != nil {
+			t.Fatalf("SetAVTransportURI(B): %v", err)
+		}
+		if err := client.Play(t.Context(), avControlURL); err != nil {
+			t.Fatalf("Play(B): %v", err)
+		}
+		waitUntilCondition(t, 3*time.Second, func() bool {
+			drain()
+			return rejectedB.Load()
+		}, "openPlayerChannel to reject Cast B")
+		drain()
+
+		proxyBMu.Lock()
+		gotProxyB := proxyB
+		proxyBMu.Unlock()
+		if gotProxyB == nil {
+			t.Fatal("Cast B guard proxy was never created")
+		}
+		if gotProxyB.live() {
+			t.Fatal("failed Cast B proxy is still live; want stopped")
+		}
+
+		// Previous live proxy and identity must be intact and restored.
+		curProxyVal, curProxyOK := dlnaGuardProxies.Load(a)
+		if !curProxyOK || curProxyVal != prevProxy {
+			t.Fatalf("dlnaGuardProxies = (%v, %v), want restored prevProxy %p", curProxyVal, curProxyOK, prevProxy)
+		}
+		if !prevProxy.live() {
+			t.Fatal("restored prevProxy was unexpectedly stopped")
+		}
+		curLastVal, curLastOK := dlnaGuardLastProxy.Load(a)
+		if !curLastOK || curLastVal != wantPrevLast {
+			t.Fatalf("dlnaGuardLastProxy = (%+v, %v), want %+v", curLastVal, curLastOK, wantPrevLast)
+		}
+		var gotURL, gotTitle string
+		a.dispatchFn(func() {
+			gotURL = a.dlnaLastReceivedURL
+			gotTitle = a.dlnaLastReceivedTitle
+		})
+		drain()
+		if gotURL != castAURL || gotTitle != "Cast A" {
+			t.Fatalf("dlnaLastReceived = (%q, %q), want (%q, %q)", gotURL, gotTitle, castAURL, "Cast A")
+		}
+		tr, err := client.GetTransportInfo(t.Context(), avControlURL)
+		if err != nil {
+			t.Fatalf("GetTransportInfo: %v", err)
+		}
+		if tr.CurrentTransportState != "STOPPED" {
+			t.Fatalf("transport state after openPlayerChannel failure = %q, want STOPPED", tr.CurrentTransportState)
+		}
+	})
+
+	t.Run("deletes stopped proxy registration when no previous proxy existed", func(t *testing.T) {
+		a := newApp()
+		a.disableVideoOpen = true
+		t.Cleanup(func() {
+			a.stopDLNAGuardProxy()
+			a.stopDLNAReceiver()
+			a.shutdown()
+		})
+		drain := newFIFOTestDispatcher(t, a)
+
+		a.dlnaRecv = &dlna.Receiver{
+			FriendlyName: "Rollback Empty Proxy TV",
+			ListenAddr:   "127.0.0.1:0",
+			DisableSSDP:  true,
+		}
+		a.startDLNAReceiver()
+		if !a.dlnaRecvRunning || a.dlnaRecvAddr == "" {
+			t.Fatalf("startDLNAReceiver failed: err=%q", a.dlnaRecvErr)
+		}
+		avControlURL := "http://" + a.dlnaRecvAddr + "/AVTransport/control"
+		client := dlna.NewClient(&http.Client{
+			Timeout:   5 * time.Second,
+			Transport: &http.Transport{DisableKeepAlives: true},
+		})
+
+		const castURL = "http://192.168.1.98/cast-fail-empty.mp4"
+		var proxyMu sync.Mutex
+		var createdProxy *dlnaGuardProxy
+		prevCreateFunc := dlnaCastGuardCreateFunc
+		dlnaCastGuardCreateFunc = func(target *app, rawURL string) (*dlnaGuardProxy, error) {
+			p, err := target.createDLNAGuardProxy(rawURL)
+			if target == a && rawURL == castURL {
+				proxyMu.Lock()
+				createdProxy = p
+				proxyMu.Unlock()
+			}
+			return p, err
+		}
+		t.Cleanup(func() {
+			dlnaCastGuardCreateFunc = prevCreateFunc
+		})
+
+		var rejected atomic.Bool
+		prevOpenFunc := dlnaCastOpenChannelFunc
+		dlnaCastOpenChannelFunc = func(target *app, ch model.Channel, play bool, media *dlna.ReceivedMedia) bool {
+			if target == a && media != nil && media.URL == castURL {
+				rejected.Store(true)
+				return false
+			}
+			return target.openPlayerChannel("", ch, []model.Channel{ch}, nil, 0, play, media)
+		}
+		t.Cleanup(func() {
+			dlnaCastOpenChannelFunc = prevOpenFunc
+		})
+
+		if err := client.SetAVTransportURI(t.Context(), avControlURL, castURL, "Fail Empty"); err != nil {
+			t.Fatalf("SetAVTransportURI: %v", err)
+		}
+		if err := client.Play(t.Context(), avControlURL); err != nil {
+			t.Fatalf("Play: %v", err)
+		}
+		waitUntilCondition(t, 3*time.Second, func() bool {
+			drain()
+			return rejected.Load()
+		}, "openPlayerChannel to reject cast")
+		drain()
+
+		proxyMu.Lock()
+		gotProxy := createdProxy
+		proxyMu.Unlock()
+		if gotProxy == nil || gotProxy.live() {
+			t.Fatalf("failed cast proxy = %v (live=%v), want created and stopped", gotProxy, gotProxy != nil && gotProxy.live())
+		}
+		if v, ok := dlnaGuardProxies.Load(a); ok {
+			t.Fatalf("stopped proxy leaked in dlnaGuardProxies: %v", v)
+		}
+		if v, ok := dlnaGuardLastProxy.Load(a); ok {
+			t.Fatalf("stale identity leaked in dlnaGuardLastProxy: %+v", v)
+		}
+		tr, err := client.GetTransportInfo(t.Context(), avControlURL)
+		if err != nil {
+			t.Fatalf("GetTransportInfo: %v", err)
+		}
+		if tr.CurrentTransportState != "STOPPED" {
+			t.Fatalf("transport state after openPlayerChannel failure = %q, want STOPPED", tr.CurrentTransportState)
 		}
 	})
 }

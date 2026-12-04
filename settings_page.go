@@ -109,6 +109,13 @@ var (
 	// opens, and stale generations can never clobber a newer cast.
 	dlnaPendingRenderings sync.Map // map[*app]*dlnaPendingRendering
 
+	// dlnaLocalPlaybackSeqs tracks a monotonic per-app sequence incremented
+	// whenever the user initiates local/non-DLNA playback, switches channels,
+	// or closes the player. All reads and writes run under app.dlnaPositionMu
+	// so any earlier DLNA cast (including an in-flight async guard setup) sees
+	// that local playback superseded it and never replaces the newer session.
+	dlnaLocalPlaybackSeqs sync.Map // map[*app]uint64
+
 	// pendingRestoreCheckpoints stores the playback_progress snapshot committed by a
 	// backup restore while storeRestorePending is true so applyRestoredBackupState
 	// can invalidate and roll back any async checkpoint written during the gap.
@@ -169,23 +176,38 @@ type dlnaGuardProxyIdentity struct {
 }
 
 // dlnaCastGuardJobKey identifies one asynchronous guard-proxy setup. The media
-// generation advances on every SetAVTransportURI and Stop, so a job whose key
-// no longer matches the receiver's current media is stale and must not reach the
-// player.
+// generation advances on every SetAVTransportURI and Stop, and localSeq
+// advances whenever user-initiated local playback supersedes a pending cast, so
+// a fresh Play after local supersede gets its own clean guard job instead of
+// reusing an older job's pending seek or pause state.
 type dlnaCastGuardJobKey struct {
 	app      *app
 	recvGen  uint64
 	mediaGen uint64
+	localSeq uint64
 }
 
-// dlnaCastGuardJob carries the latest Play/Pause and Seek transport intent for
-// a SetAVTransportURI that is still resolving its guard proxy. The receive
-// callbacks run on the UI thread, so these fields are updated on receipt and
-// applied atomically once the proxy finishes opening.
+// dlnaCastGuardJob carries the latest Play/Pause, Seek, and receiver command
+// sequence intent for a SetAVTransportURI that is still resolving its guard
+// proxy. The receive callbacks run on the UI thread, so these fields are
+// updated on receipt and applied atomically once the proxy finishes opening.
 type dlnaCastGuardJob struct {
 	play    atomic.Bool
 	hasSeek atomic.Bool
 	seekPos atomic.Int64 // time.Duration nanoseconds
+	cmdSeq  atomic.Uint64
+}
+
+func (j *dlnaCastGuardJob) bumpCmdSeq(seq uint64) {
+	if j == nil || seq == 0 {
+		return
+	}
+	for {
+		prev := j.cmdSeq.Load()
+		if seq <= prev || j.cmdSeq.CompareAndSwap(prev, seq) {
+			return
+		}
+	}
 }
 
 // dlnaPendingRendering holds the latest rendering controls received for one
@@ -205,6 +227,10 @@ type dlnaPendingRendering struct {
 // open while SOAP transport commands arrive. Nil in production.
 var dlnaCastGuardCreateHook func(a *app, rawURL string)
 
+// dlnaCastGuardCreateFunc is an optional test seam replacing createDLNAGuardProxy
+// so tests can deterministically simulate guard proxy startup failures. Nil in production.
+var dlnaCastGuardCreateFunc func(a *app, rawURL string) (*dlnaGuardProxy, error)
+
 // dlnaCastGuardBeforeApplyHook is an optional test seam invoked on the UI thread
 // after async guard completion checks dlnaActiveMediaGen and before
 // applyDLNAReceivedCastWithProxy adopts the proxy and opens playback, so tests
@@ -218,6 +244,17 @@ var dlnaCastGuardBeforeApplyHook func(a *app, rawURL string, proxy *dlnaGuardPro
 // SetAVTransportURI right before the serialized cast-open critical section.
 // Nil in production.
 var dlnaCastGuardAfterValidateHook func(a *app, rawURL string, proxy *dlnaGuardProxy)
+
+// dlnaBeforeTransportStateWritebackHook is an optional test seam invoked right
+// before writing transport state back to the DLNA receiver (after app locks
+// have been released), so tests can deterministically inject a concurrent SOAP
+// Play in that window. Nil in production.
+var dlnaBeforeTransportStateWritebackHook func(a *app, mediaGen, cmdSeq uint64, state string)
+
+// dlnaCastOpenChannelFunc is an optional test seam replacing openPlayerChannel
+// inside applyDLNAReceivedCastWithProxyForSeq so tests can deterministically
+// exercise openPlayerChannel returning false after proxy swap. Nil in production.
+var dlnaCastOpenChannelFunc func(a *app, ch model.Channel, play bool, media *dlna.ReceivedMedia) bool
 
 func dlnaISATAPEmbeddedIPv4Addr(ip netip.Addr) (netip.Addr, bool) {
 	if !ip.Is6() || ip.Is4In6() {
@@ -990,6 +1027,7 @@ func (a *app) ensureAppShutdownCleanup() {
 		})
 		a.dlnaPositionMu.Lock()
 		dlnaPendingRenderings.Delete(a)
+		dlnaLocalPlaybackSeqs.Delete(a)
 		a.dlnaPositionMu.Unlock()
 		appShutdownCleanupOnce.Delete(a)
 	})
@@ -1051,6 +1089,138 @@ func (a *app) dlnaRecvTransitioning() bool {
 	return a.settingsJobRunning("dlnaRecv")
 }
 
+func (a *app) buildDLNAGuardProxy(rawURL string) (*dlnaGuardProxy, error) {
+	if fn := dlnaCastGuardCreateFunc; fn != nil {
+		return fn(a, rawURL)
+	}
+	return a.createDLNAGuardProxy(rawURL)
+}
+
+// currentDLNALocalPlaybackSeqLocked returns the current local-playback
+// superseding sequence for a. Callers must hold a.dlnaPositionMu.
+func (a *app) currentDLNALocalPlaybackSeqLocked() uint64 {
+	if a == nil {
+		return 0
+	}
+	if v, ok := dlnaLocalPlaybackSeqs.Load(a); ok {
+		if seq, ok := v.(uint64); ok {
+			return seq
+		}
+	}
+	return 0
+}
+
+// isDLNAMediaCurrentLocked reports whether (myGen, mediaGen) is still the
+// active DLNA cast and has not been superseded by newer local playback.
+// Callers must hold a.dlnaPositionMu.
+func (a *app) isDLNAMediaCurrentLocked(myGen, mediaGen, castLocalSeq uint64) bool {
+	if a == nil || a.dlnaRecvActiveGen != myGen || a.dlnaActiveMediaGen != mediaGen {
+		return false
+	}
+	return a.currentDLNALocalPlaybackSeqLocked() == castLocalSeq
+}
+
+func (a *app) writeDLNAReceivedTransportState(recv *dlna.Receiver, mediaGen, cmdSeq uint64, state string, asyncWhenNoDispatcher bool) {
+	if recv == nil || mediaGen == 0 || state == "" {
+		return
+	}
+	apply := func() {
+		if hook := dlnaBeforeTransportStateWritebackHook; hook != nil {
+			hook(a, mediaGen, cmdSeq, state)
+		}
+		if cmdSeq != 0 {
+			recv.SetTransportStateForCommand(mediaGen, cmdSeq, state)
+		} else {
+			recv.SetTransportStateForMedia(mediaGen, state)
+		}
+	}
+	if asyncWhenNoDispatcher && a != nil && !a.hasDispatcher() {
+		go apply()
+		return
+	}
+	apply()
+}
+
+// supersedePendingDLNACast records that user-initiated local playback (or
+// explicit player close/channel switch) has superseded any earlier DLNA cast
+// that may still be completing async guard setup, and notifies the receiver
+// that the superseded (mediaGen, commandSeq) revision is STOPPED without
+// violating the lock order (receiver cmdLock -> dlnaCastOpenMu -> dlnaPositionMu).
+func (a *app) supersedePendingDLNACast() {
+	if a == nil {
+		return
+	}
+	a.ensureAppShutdownCleanup()
+	a.clearDLNAPendingSeek()
+	if !a.dlnaDeferRecvState {
+		a.dlnaCastOpenMu.Lock()
+	}
+	a.dlnaPositionMu.Lock()
+	nextSeq := a.currentDLNALocalPlaybackSeqLocked() + 1
+	dlnaLocalPlaybackSeqs.Store(a, nextSeq)
+	supersededGen := a.dlnaActiveMediaGen
+	supersededCmdSeq := a.dlnaActiveCommandSeq
+	recvActive := a.dlnaRecvActiveGen != 0 && supersededGen != 0
+	a.dlnaSeekSeq++
+	a.dlnaVolumeSeq++
+	a.dlnaMuteSeq++
+	dlnaPendingRenderings.Delete(a)
+	a.resetDLNAReceivedPositionLocked()
+	recv := a.dlnaRecv
+	a.dlnaPositionMu.Unlock()
+	if !a.dlnaDeferRecvState {
+		a.dlnaCastOpenMu.Unlock()
+	}
+	if recvActive && recv != nil {
+		if a.dlnaDeferRecvState {
+			a.dlnaDeferredRecvState = "STOPPED"
+			a.dlnaDeferredRecvMediaGen = supersededGen
+			a.dlnaDeferredRecvCmdSeq = supersededCmdSeq
+			return
+		}
+		a.writeDLNAReceivedTransportState(recv, supersededGen, supersededCmdSeq, "STOPPED", false)
+	}
+}
+
+// failDLNAReceivedCast reports STOPPED to the DLNA receiver when a cast is
+// rejected or its guard proxy fails to start, provided that (myGen, mediaGen,
+// cmdSeq, castLocalSeq) is still the current non-superseded command revision.
+func (a *app) failDLNAReceivedCast(myGen, mediaGen, cmdSeq, castLocalSeq uint64) {
+	if a == nil || mediaGen == 0 {
+		return
+	}
+	a.dlnaPositionMu.Lock()
+	current := a.dlnaRecvRunning && a.dlnaRecvGen == myGen &&
+		a.isDLNAMediaCurrentLocked(myGen, mediaGen, castLocalSeq) &&
+		(cmdSeq == 0 || a.dlnaActiveCommandSeq == cmdSeq)
+	if current {
+		if cmdSeq == 0 {
+			cmdSeq = a.dlnaActiveCommandSeq
+		}
+		a.dlnaSeekSeq++
+		a.dlnaVolumeSeq++
+		a.dlnaMuteSeq++
+		dlnaPendingRenderings.Delete(a)
+		a.resetDLNAReceivedPositionLocked()
+	}
+	recv := a.dlnaRecv
+	a.dlnaPositionMu.Unlock()
+	if !current {
+		return
+	}
+	a.clearDLNAPendingSeek()
+	if recv == nil {
+		return
+	}
+	if a.dlnaDeferRecvState {
+		a.dlnaDeferredRecvState = "STOPPED"
+		a.dlnaDeferredRecvMediaGen = mediaGen
+		a.dlnaDeferredRecvCmdSeq = cmdSeq
+		return
+	}
+	a.writeDLNAReceivedTransportState(recv, mediaGen, cmdSeq, "STOPPED", true)
+}
+
 // dlnaReceiverOnReceive builds the DLNA Receive callback for receiver generation myGen.
 // It is the same body startDLNAReceiver installs, lifted out so the Settings async
 // start path can install it on the UI thread (where it reads live app state) before
@@ -1066,7 +1236,12 @@ func (a *app) dlnaReceiverOnReceive(myGen uint64) func(dlna.ReceivedMedia) {
 			a.dlnaCastOpenMu.Unlock()
 			return
 		}
+		newMedia := media.MediaGen != a.dlnaActiveMediaGen
 		a.dlnaActiveMediaGen = media.MediaGen
+		if newMedia || media.CommandSeq > a.dlnaActiveCommandSeq {
+			a.dlnaActiveCommandSeq = media.CommandSeq
+		}
+		castLocalSeq := a.currentDLNALocalPlaybackSeqLocked()
 		switch media.Action {
 		case "Seek":
 			// Publish the target before the SOAP handler acknowledges the command.
@@ -1079,6 +1254,16 @@ func (a *app) dlnaReceiverOnReceive(myGen uint64) func(dlna.ReceivedMedia) {
 			a.dlnaVolumeSeq++
 			a.dlnaMuteSeq++
 			a.resetDLNAReceivedPositionLocked()
+		case "Play":
+			if newMedia {
+				// Direct media uploads emit Action="Play" with a new MediaGen
+				// without a preceding SetAVTransportURI; reset position, duration,
+				// and pending sequences atomically before the HTTP handler replies.
+				a.dlnaSeekSeq++
+				a.dlnaVolumeSeq++
+				a.dlnaMuteSeq++
+				a.resetDLNAReceivedPositionLocked()
+			}
 		case "SetVolume":
 			a.dlnaVolumeSeq++
 		case "SetMute":
@@ -1107,6 +1292,7 @@ func (a *app) dlnaReceiverOnReceive(myGen uint64) func(dlna.ReceivedMedia) {
 					// currently hosted upload token so sender-supplied URLs can never
 					// bypass the destination policy.
 					if a.dlnaRecv == nil || !a.dlnaRecv.OwnsUploadedMediaURL(localUploadURL) {
+						a.failDLNAReceivedCast(myGen, media.MediaGen, media.CommandSeq, castLocalSeq)
 						return
 					}
 					u = localUploadURL
@@ -1127,10 +1313,11 @@ func (a *app) dlnaReceiverOnReceive(myGen uint64) func(dlna.ReceivedMedia) {
 					u = a.dlnaLastReceivedURL
 				}
 				if u == "" {
+					a.failDLNAReceivedCast(myGen, media.MediaGen, media.CommandSeq, castLocalSeq)
 					return
 				}
 				a.dlnaPositionMu.Lock()
-				currentMedia := a.dlnaRecvActiveGen == myGen && a.dlnaActiveMediaGen == media.MediaGen
+				currentMedia := a.isDLNAMediaCurrentLocked(myGen, media.MediaGen, castLocalSeq)
 				a.dlnaPositionMu.Unlock()
 				if !currentMedia {
 					return
@@ -1151,6 +1338,9 @@ func (a *app) dlnaReceiverOnReceive(myGen uint64) func(dlna.ReceivedMedia) {
 				attached := a.activePlayerAttached() && (a.player.videoAttachedURL == u || (guardedURL != "" && a.player.videoAttachedURL == guardedURL))
 				if play && sameMedia && a.player.sessionActive && a.isCurrentDLNAReceivedOrGuardedMedia() &&
 					a.player.dlnaMediaGen == media.MediaGen && (attached || a.player.loading) {
+					if media.CommandSeq > a.player.dlnaCommandSeq {
+						a.player.dlnaCommandSeq = media.CommandSeq
+					}
 					a.setPlayerPlaying(true)
 					return
 				}
@@ -1158,11 +1348,13 @@ func (a *app) dlnaReceiverOnReceive(myGen uint64) func(dlna.ReceivedMedia) {
 				// never reach the player unvalidated.
 				parsed, parseErr := url.Parse(u)
 				if parseErr != nil {
+					a.failDLNAReceivedCast(myGen, media.MediaGen, media.CommandSeq, castLocalSeq)
 					return
 				}
 				scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
 				host := parsed.Hostname()
 				if scheme == "" || scheme == "file" {
+					a.failDLNAReceivedCast(myGen, media.MediaGen, media.CommandSeq, castLocalSeq)
 					return
 				}
 				playURL := u
@@ -1170,46 +1362,59 @@ func (a *app) dlnaReceiverOnReceive(myGen uint64) func(dlna.ReceivedMedia) {
 					if !receiverOwnedUpload && !dlnaHostIsLoopback(host) {
 						allowPrivateLAN := dlnaHostIsPrivateLAN(host)
 						if !dlnaDestinationURLAllowed(parsed, allowPrivateLAN) {
+							a.failDLNAReceivedCast(myGen, media.MediaGen, media.CommandSeq, castLocalSeq)
 							return
 						}
 						if guardedURL != "" {
-							a.applyDLNAReceivedCast(myGen, media, u, guardedURL, title, play)
+							a.applyDLNAReceivedCastForSeq(myGen, media, u, guardedURL, title, play, castLocalSeq)
 							return
 						}
 						if !a.hasDispatcher() {
 							// Headless callers keep the deterministic synchronous
 							// setup; there is no UI frame to stall.
-							p, proxyErr := a.createDLNAGuardProxy(u)
+							p, proxyErr := a.buildDLNAGuardProxy(u)
 							if proxyErr != nil || p == nil || !p.live() {
 								if p != nil {
 									p.stop()
 								}
+								a.failDLNAReceivedCast(myGen, media.MediaGen, media.CommandSeq, castLocalSeq)
 								return
 							}
-							a.applyDLNAReceivedCastWithProxy(myGen, media, u, "", p, title, play, false, 0)
+							a.applyDLNAReceivedCastWithProxyForSeq(myGen, media, u, "", p, title, play, false, 0, true, castLocalSeq)
 							return
 						}
 						// DNS policy resolution and listener setup must not run on the
 						// UI thread: a resolver that ignores cancellation would stall
 						// frame handling for the whole pre-check budget. The worker
 						// publishes only after both generations are revalidated.
-						a.startDLNAReceivedCastGuardAsync(myGen, media, u, title, play)
+						a.startDLNAReceivedCastGuardAsync(myGen, media, u, title, play, castLocalSeq)
 						return
 					}
 				} else {
 					if !dlnaNonHTTPTargetAllowed(parsed) {
+						a.failDLNAReceivedCast(myGen, media.MediaGen, media.CommandSeq, castLocalSeq)
 						return
 					}
 				}
-				a.applyDLNAReceivedCast(myGen, media, u, playURL, title, play)
+				a.applyDLNAReceivedCastForSeq(myGen, media, u, playURL, title, play, castLocalSeq)
 			case "Pause":
-				key := dlnaCastGuardJobKey{app: a, recvGen: myGen, mediaGen: media.MediaGen}
+				a.dlnaPositionMu.Lock()
+				current := a.isDLNAMediaCurrentLocked(myGen, media.MediaGen, castLocalSeq)
+				a.dlnaPositionMu.Unlock()
+				if !current {
+					return
+				}
+				key := dlnaCastGuardJobKey{app: a, recvGen: myGen, mediaGen: media.MediaGen, localSeq: castLocalSeq}
 				if existing, ok := dlnaCastGuardJobs.Load(key); ok {
 					if job, ok := existing.(*dlnaCastGuardJob); ok && job != nil {
 						job.play.Store(false)
+						job.bumpCmdSeq(media.CommandSeq)
 					}
 				}
 				if a.player.sessionActive && a.player.dlnaMediaGen == media.MediaGen && a.isCurrentDLNAReceivedOrGuardedMedia() {
+					if media.CommandSeq > a.player.dlnaCommandSeq {
+						a.player.dlnaCommandSeq = media.CommandSeq
+					}
 					a.setPlayerPlaying(false)
 				}
 			case "Stop":
@@ -1240,7 +1445,7 @@ func (a *app) dlnaReceiverOnReceive(myGen uint64) func(dlna.ReceivedMedia) {
 				a.applyPlayerAudio(false, true)
 			case "Seek":
 				a.dlnaPositionMu.Lock()
-				stale := a.dlnaSeekSeq != seekSeq
+				stale := a.dlnaSeekSeq != seekSeq || !a.isDLNAMediaCurrentLocked(myGen, media.MediaGen, castLocalSeq)
 				a.dlnaPositionMu.Unlock()
 				if stale {
 					return
@@ -1266,9 +1471,9 @@ func (a *app) dlnaReceiverOnReceive(myGen uint64) func(dlna.ReceivedMedia) {
 					// Incoming cast B has not replaced cast A in the player yet
 					// (for example, its async guard proxy is still opening).
 					// Never seek cast A; bind the seek target to B's generation
-					// so it is applied once B opens (whether playing or paused).
+					// and local playback epoch so it is applied once B opens.
 					a.setDLNAPendingSeek(myGen, media.MediaGen, pos)
-					key := dlnaCastGuardJobKey{app: a, recvGen: myGen, mediaGen: media.MediaGen}
+					key := dlnaCastGuardJobKey{app: a, recvGen: myGen, mediaGen: media.MediaGen, localSeq: castLocalSeq}
 					if existing, ok := dlnaCastGuardJobs.Load(key); ok {
 						if job, ok := existing.(*dlnaCastGuardJob); ok && job != nil {
 							job.seekPos.Store(int64(pos))
@@ -1410,7 +1615,11 @@ func (a *app) mergeDLNAPendingRenderingLocked(myGen uint64, media dlna.ReceivedM
 // because a Stop, newer SetAVTransportURI, upload, or receiver restart can
 // advance dlnaActiveMediaGen after guard setup finished its earlier check.
 func (a *app) applyDLNAReceivedCast(myGen uint64, media dlna.ReceivedMedia, rawURL, playURL, title string, play bool) {
-	a.applyDLNAReceivedCastWithProxy(myGen, media, rawURL, playURL, nil, title, play, false, 0)
+	a.applyDLNAReceivedCastWithProxyForSeq(myGen, media, rawURL, playURL, nil, title, play, false, 0, false, 0)
+}
+
+func (a *app) applyDLNAReceivedCastForSeq(myGen uint64, media dlna.ReceivedMedia, rawURL, playURL, title string, play bool, castLocalSeq uint64) {
+	a.applyDLNAReceivedCastWithProxyForSeq(myGen, media, rawURL, playURL, nil, title, play, false, 0, true, castLocalSeq)
 }
 
 func (a *app) applyDLNAReceivedCastWithProxy(
@@ -1422,6 +1631,21 @@ func (a *app) applyDLNAReceivedCastWithProxy(
 	play bool,
 	hasSeek bool,
 	seekPos time.Duration,
+) bool {
+	return a.applyDLNAReceivedCastWithProxyForSeq(myGen, media, rawURL, playURL, pendingProxy, title, play, hasSeek, seekPos, false, 0)
+}
+
+func (a *app) applyDLNAReceivedCastWithProxyForSeq(
+	myGen uint64,
+	media dlna.ReceivedMedia,
+	rawURL, playURL string,
+	pendingProxy *dlnaGuardProxy,
+	title string,
+	play bool,
+	hasSeek bool,
+	seekPos time.Duration,
+	checkLocalSeq bool,
+	castLocalSeq uint64,
 ) bool {
 	stopPending := func() {
 		if pendingProxy != nil {
@@ -1443,14 +1667,21 @@ func (a *app) applyDLNAReceivedCastWithProxy(
 
 	// Hold dlnaCastOpenMu continuously across the generation check, guard-proxy
 	// adoption, and openPlayerChannel so a concurrent SOAP Stop, newer
-	// SetAVTransportURI, or upload cannot advance dlnaActiveMediaGen in any gap
-	// before the player opens. Transport state writebacks triggered during
+	// SetAVTransportURI, upload, or user-initiated local playback cannot race
+	// openPlayerChannel. Transport state writebacks triggered during
 	// openPlayerChannel are deferred until after dlnaCastOpenMu unlocks to
 	// preserve the strict lock order (receiver cmdLock -> dlnaCastOpenMu ->
 	// dlnaPositionMu).
 	var prevProxy *dlnaGuardProxy
+	var prevLastProxy any
+	var hadPrevLastProxy bool
+	var swappedProxy bool
+	var removedPrevProxy bool
 	var deferredState string
 	var deferredMediaGen uint64
+	var deferredCmdSeq uint64
+	var proxyDeadWhileCurrent bool
+	var effectiveLocalSeq uint64
 	shuttingDown := a.isShuttingDown()
 
 	opened := func() bool {
@@ -1458,27 +1689,34 @@ func (a *app) applyDLNAReceivedCastWithProxy(
 		defer a.dlnaCastOpenMu.Unlock()
 
 		a.dlnaPositionMu.Lock()
-		current := !shuttingDown && a.dlnaRecvRunning && a.dlnaRecvGen == myGen &&
-			a.dlnaRecvActiveGen == myGen && a.dlnaActiveMediaGen == media.MediaGen
+		effectiveLocalSeq = a.currentDLNALocalPlaybackSeqLocked()
+		stillCurrent := !shuttingDown && a.dlnaRecvRunning && a.dlnaRecvGen == myGen &&
+			a.dlnaRecvActiveGen == myGen && a.dlnaActiveMediaGen == media.MediaGen &&
+			(!checkLocalSeq || effectiveLocalSeq == castLocalSeq)
+		current := stillCurrent
 		if current {
 			media = a.mergeDLNAPendingRenderingLocked(myGen, media)
 			if pendingProxy != nil {
 				if !pendingProxy.live() {
 					current = false
+					proxyDeadWhileCurrent = true
 				} else {
 					pendingProxy.gen = myGen
+					prevLastProxy, hadPrevLastProxy = dlnaGuardLastProxy.Load(a)
 					if prev, loaded := dlnaGuardProxies.Swap(a, pendingProxy); loaded {
 						if old, ok := prev.(*dlnaGuardProxy); ok && old != nil && old != pendingProxy {
 							prevProxy = old
 						}
 					}
 					dlnaGuardLastProxy.Store(a, dlnaGuardProxyIdentity{localURL: pendingProxy.localURL, originURL: pendingProxy.originURL})
+					swappedProxy = true
 					playURL = pendingProxy.localURL
 				}
 			} else if !a.ownsDLNAGuardProxyURL(playURL) {
 				if prev, loaded := dlnaGuardProxies.LoadAndDelete(a); loaded {
 					if old, ok := prev.(*dlnaGuardProxy); ok && old != nil {
 						prevProxy = old
+						removedPrevProxy = true
 					}
 				}
 			}
@@ -1488,12 +1726,17 @@ func (a *app) applyDLNAReceivedCastWithProxy(
 			return false
 		}
 
+		prevPendingSeek := a.dlnaPendingSeek
+		prevPendingSeekRecvGen := a.dlnaPendingSeekRecvGen
+		prevPendingSeekMediaGen := a.dlnaPendingSeekMediaGen
 		if hasSeek {
 			a.setDLNAPendingSeek(myGen, media.MediaGen, seekPos)
 		}
 		if a.dlnaPendingSeek != nil && !a.hasDLNAPendingSeekFor(myGen, media.MediaGen) {
 			a.clearDLNAPendingSeek()
 		}
+		prevLastReceivedURL := a.dlnaLastReceivedURL
+		prevLastReceivedTitle := a.dlnaLastReceivedTitle
 		a.dlnaLastReceivedURL = rawURL
 		a.dlnaLastReceivedTitle = title
 		ch := model.Channel{
@@ -1508,30 +1751,65 @@ func (a *app) applyDLNAReceivedCastWithProxy(
 		a.dlnaDeferRecvState = true
 		a.dlnaDeferredRecvState = ""
 		a.dlnaDeferredRecvMediaGen = 0
+		a.dlnaDeferredRecvCmdSeq = 0
 		defer func() {
 			deferredState = a.dlnaDeferredRecvState
 			deferredMediaGen = a.dlnaDeferredRecvMediaGen
+			deferredCmdSeq = a.dlnaDeferredRecvCmdSeq
 			a.dlnaDeferRecvState = false
 			a.dlnaDeferredRecvState = ""
 			a.dlnaDeferredRecvMediaGen = 0
+			a.dlnaDeferredRecvCmdSeq = 0
 		}()
-		a.openPlayerChannel("", ch, []model.Channel{ch}, nil, 0, play, &media)
+		openOK := false
+		if fn := dlnaCastOpenChannelFunc; fn != nil {
+			openOK = fn(a, ch, play, &media)
+		} else {
+			openOK = a.openPlayerChannel("", ch, []model.Channel{ch}, nil, 0, play, &media)
+		}
+		if !openOK {
+			a.dlnaPendingSeek = prevPendingSeek
+			a.dlnaPendingSeekRecvGen = prevPendingSeekRecvGen
+			a.dlnaPendingSeekMediaGen = prevPendingSeekMediaGen
+			a.dlnaLastReceivedURL = prevLastReceivedURL
+			a.dlnaLastReceivedTitle = prevLastReceivedTitle
+			if swappedProxy {
+				if prevProxy != nil {
+					dlnaGuardProxies.Store(a, prevProxy)
+				} else {
+					dlnaGuardProxies.Delete(a)
+				}
+				if hadPrevLastProxy {
+					dlnaGuardLastProxy.Store(a, prevLastProxy)
+				} else {
+					dlnaGuardLastProxy.Delete(a)
+				}
+				prevProxy = nil
+			} else if removedPrevProxy && prevProxy != nil {
+				dlnaGuardProxies.Store(a, prevProxy)
+				prevProxy = nil
+			}
+			a.dlnaDeferredRecvState = "STOPPED"
+			a.dlnaDeferredRecvMediaGen = media.MediaGen
+			a.dlnaDeferredRecvCmdSeq = media.CommandSeq
+			return false
+		}
 		return true
 	}()
 	if !opened {
 		stopPending()
+		if proxyDeadWhileCurrent {
+			a.failDLNAReceivedCast(myGen, media.MediaGen, media.CommandSeq, effectiveLocalSeq)
+		} else if deferredState != "" && a.dlnaRecv != nil {
+			a.writeDLNAReceivedTransportState(a.dlnaRecv, deferredMediaGen, deferredCmdSeq, deferredState, true)
+		}
 		return false
 	}
 	if prevProxy != nil {
 		prevProxy.stop()
 	}
 	if deferredState != "" && a.dlnaRecv != nil {
-		recv := a.dlnaRecv
-		if a.hasDispatcher() {
-			recv.SetTransportStateForMedia(deferredMediaGen, deferredState)
-		} else {
-			go recv.SetTransportStateForMedia(deferredMediaGen, deferredState)
-		}
+		a.writeDLNAReceivedTransportState(a.dlnaRecv, deferredMediaGen, deferredCmdSeq, deferredState, true)
 	}
 	if !play {
 		prefix := i18n.T(a.settings.language, "已接收投屏：「")
@@ -1544,38 +1822,46 @@ func (a *app) applyDLNAReceivedCastWithProxy(
 // HTTP(S) cast on a worker. A hostname destination resolves through
 // dlnaPrivateLANHostAllowed's bounded DNS pre-check, so doing it inline would
 // block the UI thread for the full resolver budget. The result is published on
-// the UI thread only when the receiver generation and the media generation both
-// still match; a superseded proxy is closed instead of leaking its listener.
-func (a *app) startDLNAReceivedCastGuardAsync(myGen uint64, media dlna.ReceivedMedia, rawURL, title string, play bool) {
+// the UI thread only when the receiver generation, media generation, and local
+// playback sequence all still match; a superseded proxy is closed instead of
+// leaking its listener.
+func (a *app) startDLNAReceivedCastGuardAsync(myGen uint64, media dlna.ReceivedMedia, rawURL, title string, play bool, castLocalSeq uint64) {
 	if a == nil {
 		return
 	}
-	key := dlnaCastGuardJobKey{app: a, recvGen: myGen, mediaGen: media.MediaGen}
+	key := dlnaCastGuardJobKey{app: a, recvGen: myGen, mediaGen: media.MediaGen, localSeq: castLocalSeq}
 	state := &dlnaCastGuardJob{}
 	state.play.Store(play)
+	state.cmdSeq.Store(media.CommandSeq)
 	if existing, loaded := dlnaCastGuardJobs.LoadOrStore(key, state); loaded {
-		if job, ok := existing.(*dlnaCastGuardJob); ok && job != nil && play {
-			// The Play that follows a SetAVTransportURI for the same media must
-			// autoplay once the pending guard setup completes.
-			job.play.Store(true)
+		if job, ok := existing.(*dlnaCastGuardJob); ok && job != nil {
+			if play {
+				// The Play that follows a SetAVTransportURI for the same media
+				// and local playback epoch must autoplay once the pending guard
+				// setup completes.
+				job.play.Store(true)
+			}
+			job.bumpCmdSeq(media.CommandSeq)
 		}
 		return
 	}
 	stopJobCleanup := context.AfterFunc(a.baseContext(), func() {
-		dlnaCastGuardJobs.Delete(key)
+		dlnaCastGuardJobs.CompareAndDelete(key, state)
 	})
 	go func() {
 		if hook := dlnaCastGuardCreateHook; hook != nil {
 			hook(a, rawURL)
 		}
-		p, err := a.createDLNAGuardProxy(rawURL)
+		p, err := a.buildDLNAGuardProxy(rawURL)
 		a.dispatchTo(winScopePlayer, func() {
 			stopJobCleanup()
-			dlnaCastGuardJobs.Delete(key)
+			dlnaCastGuardJobs.CompareAndDelete(key, state)
+			jobCmdSeq := state.cmdSeq.Load()
 			if p == nil || err != nil || !p.live() {
 				if p != nil {
 					p.stop()
 				}
+				a.failDLNAReceivedCast(myGen, media.MediaGen, jobCmdSeq, castLocalSeq)
 				return
 			}
 			if a.isShuttingDown() || !a.dlnaRecvRunning || a.dlnaRecvGen != myGen {
@@ -1583,7 +1869,7 @@ func (a *app) startDLNAReceivedCastGuardAsync(myGen uint64, media dlna.ReceivedM
 				return
 			}
 			a.dlnaPositionMu.Lock()
-			current := a.dlnaRecvActiveGen == myGen && a.dlnaActiveMediaGen == media.MediaGen
+			current := a.isDLNAMediaCurrentLocked(myGen, media.MediaGen, castLocalSeq)
 			a.dlnaPositionMu.Unlock()
 			if !current {
 				p.stop()
@@ -1592,9 +1878,11 @@ func (a *app) startDLNAReceivedCastGuardAsync(myGen uint64, media dlna.ReceivedM
 			if hook := dlnaCastGuardBeforeApplyHook; hook != nil {
 				hook(a, rawURL, p)
 			}
-			a.applyDLNAReceivedCastWithProxy(
+			applyMedia := media
+			applyMedia.CommandSeq = state.cmdSeq.Load()
+			a.applyDLNAReceivedCastWithProxyForSeq(
 				myGen,
-				media,
+				applyMedia,
 				rawURL,
 				"",
 				p,
@@ -1602,6 +1890,8 @@ func (a *app) startDLNAReceivedCastGuardAsync(myGen uint64, media dlna.ReceivedM
 				state.play.Load(),
 				state.hasSeek.Load(),
 				time.Duration(state.seekPos.Load()),
+				true,
+				castLocalSeq,
 			)
 		})
 	}()
@@ -1665,6 +1955,24 @@ func (a *app) startDLNAReceiverFromSettings() {
 	a.dlnaRecvGen++
 	myGen := a.dlnaRecvGen
 	recv.PositionProvider = func() (time.Duration, time.Duration) {
+		a.dlnaPositionMu.Lock()
+		defer a.dlnaPositionMu.Unlock()
+		if a.dlnaRecvActiveGen != myGen {
+			return -1, 0
+		}
+		pos := time.Duration(a.dlnaPosNano.Load())
+		dur := time.Duration(a.dlnaDurNano.Load())
+		if pos == 0 && !a.dlnaPosKnown.Load() {
+			return -1, dur
+		}
+		return pos, dur
+	}
+	recv.MediaPositionProvider = func(mediaGen uint64) (time.Duration, time.Duration) {
+		a.dlnaPositionMu.Lock()
+		defer a.dlnaPositionMu.Unlock()
+		if a.dlnaRecvActiveGen != myGen || a.dlnaActiveMediaGen != mediaGen {
+			return -1, 0
+		}
 		pos := time.Duration(a.dlnaPosNano.Load())
 		dur := time.Duration(a.dlnaDurNano.Load())
 		if pos == 0 && !a.dlnaPosKnown.Load() {
@@ -1800,6 +2108,7 @@ func (a *app) detachDLNAReceiverState() {
 	a.clearDLNAPendingSeek()
 	a.dlnaPositionMu.Lock()
 	a.dlnaActiveMediaGen = 0
+	a.dlnaActiveCommandSeq = 0
 	a.dlnaSeekSeq++
 	a.dlnaVolumeSeq++
 	a.dlnaMuteSeq++

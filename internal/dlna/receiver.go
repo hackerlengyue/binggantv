@@ -3,6 +3,7 @@ package dlna
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/xml"
 	"errors"
@@ -116,6 +117,7 @@ type ReceivedMedia struct {
 	HasRenderingState bool
 	Position          time.Duration
 	MediaGen          uint64
+	CommandSeq        uint64
 }
 
 // Receiver serves a MediaRenderer on the LAN. Set its configuration fields
@@ -130,6 +132,11 @@ type Receiver struct {
 	DisableSSDP      bool
 	OnReceive        func(ReceivedMedia)
 	PositionProvider func() (position, duration time.Duration)
+	// MediaPositionProvider reports live playback position and duration scoped
+	// to a specific media generation so stale updates from an outgoing clip
+	// cannot bleed into a newly uploaded or loaded track. Return a negative
+	// position and zero duration when the generation is not current or unknown.
+	MediaPositionProvider func(mediaGen uint64) (position, duration time.Duration)
 	// MediaDurationProvider reports the duration of a specific media generation,
 	// including a prepared track while stopped. Return zero until it is known.
 	MediaDurationProvider func(mediaGen uint64) time.Duration
@@ -165,10 +172,11 @@ type Receiver struct {
 	// non-Windows hosts can simulate Windows sharing-violation failures.
 	removeFile func(string) error
 
-	mu            sync.Mutex
-	id            string
-	run           *receiverRun
-	mediaSequence atomic.Uint64 // shared across restarts, including overlapping shutdowns
+	mu                   sync.Mutex
+	id                   string
+	run                  *receiverRun
+	mediaSequence        atomic.Uint64 // shared across restarts, including overlapping shutdowns
+	transportCmdSequence atomic.Uint64 // monotonic across transport-state-changing SOAP/upload commands
 	// Runs share a UDN. A replacement advertises only after its predecessor
 	// has finished announcing departure.
 	lastNotifyDone <-chan struct{}
@@ -208,6 +216,7 @@ type receiverRun struct {
 	descriptionXML        []byte
 	onReceive             func(ReceivedMedia)
 	positionProvider      func() (position, duration time.Duration)
+	mediaPositionProvider func(mediaGen uint64) (position, duration time.Duration)
 	mediaDurationProvider func(mediaGen uint64) time.Duration
 
 	mediaDir       string
@@ -254,17 +263,15 @@ type receiverRun struct {
 	// callbacks, providers, and local hooks remain strictly serialized under
 	// the same command lock. Acquire cmdLock (when non-nil) before commands,
 	// and release commands before cmdLock.
-	cmdLock  chan struct{}
-	commands sync.Mutex
-	media    ReceivedMedia
-	// uriMetaData is the bounded, validated CurrentURIMetaData supplied with
-	// the current URI. GetMediaInfo and GetPositionInfo return it instead of a
-	// regenerated document, and fall back to generated DIDL-Lite when empty.
-	uriMetaData   string
-	mediaGen      uint64
-	mediaSequence *atomic.Uint64
-	duration      time.Duration
-	transport     string
+	cmdLock              chan struct{}
+	commands             sync.Mutex
+	media                ReceivedMedia
+	mediaGen             uint64
+	mediaSequence        *atomic.Uint64
+	transportCmdSeq      uint64
+	transportCmdSequence *atomic.Uint64
+	duration             time.Duration
+	transport            string
 }
 
 type ssdpListener struct {
@@ -349,6 +356,7 @@ func (r *Receiver) Start(ctx context.Context) (addr string, err error) {
 	run := &receiverRun{
 		ctx:                   lifetime,
 		mediaSequence:         &r.mediaSequence,
+		transportCmdSequence:  &r.transportCmdSequence,
 		httpAddr:              listener.Addr().(*net.TCPAddr),
 		localLoopbackIP:       localLoopbackIP,
 		cancel:                cancel,
@@ -356,6 +364,7 @@ func (r *Receiver) Start(ctx context.Context) (addr string, err error) {
 		friendlyName:          name,
 		onReceive:             r.OnReceive,
 		positionProvider:      r.PositionProvider,
+		mediaPositionProvider: r.MediaPositionProvider,
 		mediaDurationProvider: r.MediaDurationProvider,
 		mediaDir:              mediaDir,
 		maxUploadBytes:        maxUpload,
@@ -443,15 +452,23 @@ func (r *Receiver) SSDPAddress() string {
 
 // SetTransportState reports a local playback change.
 func (r *Receiver) SetTransportState(state string) {
-	r.setTransportState(state, nil)
+	r.setTransportState(state, nil, nil)
 }
 
 // SetTransportStateForMedia reports a local transport change for the given media generation.
 func (r *Receiver) SetTransportStateForMedia(mediaGen uint64, state string) {
-	r.setTransportState(state, &mediaGen)
+	r.setTransportState(state, &mediaGen, nil)
 }
 
-func (r *Receiver) setTransportState(state string, mediaGen *uint64) {
+// SetTransportStateForCommand reports a local transport change only if the
+// receiver is still on the exact (mediaGen, commandSeq) revision. A delayed
+// writeback (for example a cast failure or local-playback supersede) can
+// therefore never overwrite a newer SOAP Play/Pause/Stop for the same mediaGen.
+func (r *Receiver) SetTransportStateForCommand(mediaGen, commandSeq uint64, state string) {
+	r.setTransportState(state, &mediaGen, &commandSeq)
+}
+
+func (r *Receiver) setTransportState(state string, mediaGen, commandSeq *uint64) {
 	switch state {
 	case "PLAYING", "PAUSED_PLAYBACK", "STOPPED", "NO_MEDIA_PRESENT":
 	default:
@@ -464,7 +481,9 @@ func (r *Receiver) setTransportState(state string, mediaGen *uint64) {
 		return
 	}
 	run.lockCommands()
-	if mediaGen == nil || (run.mediaGen == *mediaGen && run.media.URL != "") {
+	mediaMatch := mediaGen == nil || (run.mediaGen == *mediaGen && run.media.URL != "")
+	cmdMatch := commandSeq == nil || run.transportCmdSeq == *commandSeq
+	if mediaMatch && cmdMatch {
 		run.transport = state
 	}
 	run.unlockCommands()
@@ -1190,7 +1209,7 @@ func (run *receiverRun) handleMediaServe(w http.ResponseWriter, r *http.Request)
 	run.pushedMu.RLock()
 	pushed := run.pushed
 	run.pushedMu.RUnlock()
-	if pushed == nil || pushed.token != token {
+	if pushed == nil || subtle.ConstantTimeCompare([]byte(pushed.token), []byte(token)) != 1 {
 		http.NotFound(w, r)
 		return
 	}
@@ -1319,6 +1338,7 @@ func (run *receiverRun) notifyPushedMedia(pushed *pushedMedia, mediaURL, localUR
 		return
 	}
 	run.advanceMediaGen()
+	run.advanceTransportCmdSeq()
 	run.media = ReceivedMedia{
 		Title:             pushed.title,
 		URL:               mediaURL,
@@ -1327,15 +1347,12 @@ func (run *receiverRun) notifyPushedMedia(pushed *pushedMedia, mediaURL, localUR
 		Muted:             run.media.Muted,
 		HasRenderingState: run.media.HasRenderingState,
 	}
-	// The pushed upload replaces the current media, so the DIDL-Lite supplied
-	// with the previous SOAP SetAVTransportURI no longer describes it.
-	// GetMediaInfo and GetPositionInfo must report fresh upload metadata.
-	run.uriMetaData = ""
 	run.duration = 0
 	run.transport = "PLAYING"
 	event := run.media
 	event.Action = "Play"
 	event.MediaGen = run.mediaGen
+	event.CommandSeq = run.transportCmdSeq
 	if run.onReceive != nil {
 		run.onReceive(event)
 	}
@@ -1972,6 +1989,7 @@ func (run *receiverRun) executeSOAPAction(ctx context.Context, action string, ar
 		event := run.media
 		event.Action = action
 		event.MediaGen = run.mediaGen
+		event.CommandSeq = run.transportCmdSeq
 		run.onReceive(event)
 	}
 	return response, nil, false
@@ -1984,6 +2002,17 @@ func (run *receiverRun) advanceMediaGen() {
 		run.mediaSequence = new(atomic.Uint64)
 	}
 	run.mediaGen = run.mediaSequence.Add(1)
+}
+
+// advanceTransportCmdSeq runs under the command lock on every transport-state-
+// changing action (SetAVTransportURI, Play, Pause, Stop, and pushed uploads)
+// so delayed app writebacks can never clobber a newer command for the same
+// media generation.
+func (run *receiverRun) advanceTransportCmdSeq() {
+	if run.transportCmdSequence == nil {
+		run.transportCmdSequence = new(atomic.Uint64)
+	}
+	run.transportCmdSeq = run.transportCmdSequence.Add(1)
 }
 
 func (run *receiverRun) applyAction(action string, args map[string]string) (response string, changed bool, fault *SOAPFault) {
@@ -2000,24 +2029,18 @@ func (run *receiverRun) applyAction(action string, args map[string]string) (resp
 		if uri != "" && !canReceiveURI(uri) {
 			return "", false, &SOAPFault{Code: 714, Description: "Illegal MIME-type"}
 		}
-		// Validate the sender's DIDL-Lite before it can supply anything to the
-		// receiver state. The strict framing checks reject the whole document,
-		// so rejected DIDL must not leak a title into the UI or the regenerated
-		// DIDL-Lite either.
+		// Validate the sender's DIDL-Lite before extracting its title for local
+		// UI display via OnReceive. The strict framing checks reject the whole
+		// document so malformed DIDL cannot smuggle a title into the app.
+		// Unauthenticated SOAP replies never echo URIs, titles, or DIDL-Lite.
 		metadata := sanitizeCurrentURIMetaData(args["CurrentURIMetaData"])
 		run.advanceMediaGen()
+		run.advanceTransportCmdSeq()
 		run.media.URL = uri
 		run.media.LocalURL = ""
 		run.media.Title = metadataTitle(metadata)
 		run.media.Position = 0
 		run.duration = 0
-		run.uriMetaData = ""
-		if uri != "" {
-			// Keep the sender's metadata for the current URI so GetMediaInfo can
-			// return it unchanged; only a bounded, well-formed DIDL-Lite
-			// document is stored, otherwise the receiver regenerates one.
-			run.uriMetaData = metadata
-		}
 		run.transport = "STOPPED"
 		if uri == "" {
 			run.transport = "NO_MEDIA_PRESENT"
@@ -2029,14 +2052,17 @@ func (run *receiverRun) applyAction(action string, args map[string]string) (resp
 		if speed := strings.TrimSpace(args["Speed"]); speed != "" && speed != "1" {
 			return "", false, &SOAPFault{Code: 717, Description: "Play speed not supported"}
 		}
+		run.advanceTransportCmdSeq()
 		run.transport = "PLAYING"
 	case "Pause":
 		if run.media.URL == "" || run.transport == "STOPPED" || run.transport == "NO_MEDIA_PRESENT" {
 			return "", false, &SOAPFault{Code: 701, Description: "Transition not available"}
 		}
+		run.advanceTransportCmdSeq()
 		run.transport = "PAUSED_PLAYBACK"
 	case "Stop":
 		run.advanceMediaGen()
+		run.advanceTransportCmdSeq()
 		if run.media.URL != "" {
 			run.transport = "STOPPED"
 		}
@@ -2063,8 +2089,8 @@ func (run *receiverRun) applyAction(action string, args map[string]string) (resp
 			"<CurrentTransportStatus>OK</CurrentTransportStatus><CurrentSpeed>1</CurrentSpeed>", false, nil
 	case "GetMediaInfo":
 		// GetMediaInfo is mandatory on AVTransport:1. Report the media the
-		// receiver currently holds, reusing the sender-supplied metadata and the
-		// same live duration resolution as GetPositionInfo.
+		// receiver currently holds without leaking upload bearer tokens or
+		// stream credentials to unrelated peers.
 		media := run.media
 		_, duration := run.mediaStateLocked()
 		playMedium := "NONE"
@@ -2075,8 +2101,8 @@ func (run *receiverRun) applyAction(action string, args map[string]string) (resp
 		}
 		return soapArgument("NrTracks", tracks) +
 			soapArgument("MediaDuration", formatUPnPTime(duration)) +
-			soapArgument("CurrentURI", media.URL) +
-			soapArgument("CurrentURIMetaData", run.currentMetaDataLocked()) +
+			soapArgument("CurrentURI", run.reportedMediaURILocked()) +
+			soapArgument("CurrentURIMetaData", run.reportedMetaDataLocked()) +
 			"<NextURI>NOT_IMPLEMENTED</NextURI>" +
 			"<NextURIMetaData>NOT_IMPLEMENTED</NextURIMetaData>" +
 			soapArgument("PlayMedium", playMedium) +
@@ -2229,31 +2255,49 @@ func (run *receiverRun) mediaDurationLocked() time.Duration {
 func (run *receiverRun) mediaStateLocked() (pos, dur time.Duration) {
 	dur = run.mediaDurationLocked()
 	pos = run.media.Position
-	if run.transport != "STOPPED" && run.transport != "NO_MEDIA_PRESENT" &&
-		run.positionProvider != nil && run.media.URL != "" {
-		livePos, liveDur := run.positionProvider()
-		if livePos >= 0 {
-			pos = livePos
+	if run.transport != "STOPPED" && run.transport != "NO_MEDIA_PRESENT" && run.media.URL != "" {
+		var (
+			livePos time.Duration
+			liveDur time.Duration
+			hasLive bool
+		)
+		if run.mediaPositionProvider != nil {
+			livePos, liveDur = run.mediaPositionProvider(run.mediaGen)
+			hasLive = true
+		} else if run.positionProvider != nil {
+			livePos, liveDur = run.positionProvider()
+			hasLive = true
 		}
-		if liveDur > 0 {
-			dur = liveDur
-			run.duration = dur
+		if hasLive {
+			if livePos >= 0 {
+				pos = livePos
+			}
+			if liveDur > 0 {
+				dur = liveDur
+				run.duration = dur
+			}
 		}
 	}
 	return pos, dur
 }
 
-// currentMetaDataLocked returns the DIDL-Lite describing the current URI. The
-// sender's own metadata is preserved when it was valid and bounded; otherwise
-// the receiver generates a document from the stored title and URL.
-func (run *receiverRun) currentMetaDataLocked() string {
-	if run.media.URL == "" {
-		return ""
-	}
-	if run.uriMetaData != "" {
-		return run.uriMetaData
-	}
-	return BuildDIDLLite(run.media.Title, run.media.URL)
+// reportedMediaURILocked returns the URI reported in unauthenticated SOAP
+// GetMediaInfo and GetPositionInfo responses. Stream URLs, query parameters,
+// embedded credentials, and uploaded media tokens are never disclosed over
+// unauthenticated SOAP reads — even to controllers sharing a source IP (such as
+// same-host, NAT, or proxy peers).
+func (run *receiverRun) reportedMediaURILocked() string {
+	return ""
+}
+
+// reportedMetaDataLocked returns the DIDL-Lite reported in unauthenticated SOAP
+// GetMediaInfo and GetPositionInfo responses. Sender-supplied titles and
+// metadata are kept strictly for local UI display via OnReceive and are never
+// echoed over unauthenticated SOAP reads, preventing credential-bearing URLs or
+// sensitive strings embedded in <dc:title> from leaking to other controllers
+// sharing the same IP/NAT/host.
+func (run *receiverRun) reportedMetaDataLocked() string {
+	return ""
 }
 
 func (run *receiverRun) positionInfoLocked() string {
@@ -2264,7 +2308,8 @@ func (run *receiverRun) positionInfoLocked() string {
 		track = "1"
 	}
 	return soapArgument("Track", track) + soapArgument("TrackDuration", formatUPnPTime(dur)) +
-		soapArgument("TrackMetaData", run.currentMetaDataLocked()) + soapArgument("TrackURI", media.URL) +
+		soapArgument("TrackMetaData", run.reportedMetaDataLocked()) +
+		soapArgument("TrackURI", run.reportedMediaURILocked()) +
 		soapArgument("RelTime", formatUPnPTime(pos)) +
 		"<AbsTime>NOT_IMPLEMENTED</AbsTime><RelCount>2147483647</RelCount><AbsCount>2147483647</AbsCount>"
 }

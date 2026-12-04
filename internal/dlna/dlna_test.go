@@ -205,7 +205,7 @@ func TestControllerReceiverRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	if position, err := client.GetPositionInfo(ctx, dev.AVTransportURL); err != nil ||
-		position != (PositionInfo{RelTime: target, TrackURI: stream}) {
+		position != (PositionInfo{RelTime: target}) {
 		t.Fatalf("position = %+v, %v", position, err)
 	}
 	if err := controller.SetVolume(ctx, 42); err != nil {

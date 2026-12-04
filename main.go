@@ -1326,6 +1326,7 @@ type playerUIState struct {
 	isDLNAReceived           bool
 	skipPlaybackProgress     bool // Remains set for received media after the receiver stops.
 	dlnaMediaGen             uint64
+	dlnaCommandSeq           uint64
 	savedOrdinaryVolume      float64
 	savedOrdinaryMuted       bool
 	hasSavedOrdinaryAudio    bool
@@ -1930,9 +1931,11 @@ type app struct {
 	dlnaDeferRecvState       bool       // UI thread only: defer setReceivedTransportState while holding dlnaCastOpenMu
 	dlnaDeferredRecvState    string
 	dlnaDeferredRecvMediaGen uint64
+	dlnaDeferredRecvCmdSeq   uint64
 	dlnaPositionMu           sync.Mutex
 	dlnaRecvActiveGen     uint64 // guarded by dlnaPositionMu
 	dlnaActiveMediaGen    uint64 // guarded by dlnaPositionMu
+	dlnaActiveCommandSeq  uint64 // guarded by dlnaPositionMu
 	dlnaSeekSeq           uint64 // guarded by dlnaPositionMu
 	dlnaVolumeSeq         uint64 // guarded by dlnaPositionMu
 	dlnaMuteSeq           uint64 // guarded by dlnaPositionMu
