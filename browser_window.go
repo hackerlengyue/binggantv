@@ -7007,20 +7007,38 @@ func (a *app) bindBrowserWindowShortcuts(c *ui.Context, st *browserWindowState) 
 		st.addressHandle.SelectAll(c)
 	}
 	c.OnShortcut(ui.Cmd, ui.KeyL, focusAddress)
-	c.OnShortcut(ui.Alt, ui.KeyD, focusAddress)
-	c.OnShortcut(0, ui.KeyF6, focusAddress)
+	quickPlayBinding := ShortcutBinding{}
+	if a.shortcutRecordingID == "" {
+		if b := a.shortcutReg().BindingFor("main.open_quick_play"); !b.IsEmpty() && b != browserAddressBarShortcut {
+			quickPlayBinding = b
+			a.bindMainShortcut(c, "main.open_quick_play", func() {
+				if c.ShortcutRepeated() {
+					return
+				}
+				a.openQuickPlayWindow()
+			})
+		}
+	}
+	if quickPlayBinding != (ShortcutBinding{Mods: ui.Alt, Key: ui.KeyD}) {
+		c.OnShortcut(ui.Alt, ui.KeyD, focusAddress)
+	}
+	if quickPlayBinding != (ShortcutBinding{Key: ui.KeyF6}) {
+		c.OnShortcut(0, ui.KeyF6, focusAddress)
+	}
 	c.OnShortcut(ui.Cmd, ui.KeyR, func() {
 		if c.ShortcutRepeated() {
 			return
 		}
 		a.browserReload(st, st.activeTab())
 	})
-	c.OnShortcut(0, ui.KeyF5, func() {
-		if c.ShortcutRepeated() {
-			return
-		}
-		a.browserReloadPage(st, st.activeTab(), false)
-	})
+	if quickPlayBinding != (ShortcutBinding{Key: ui.KeyF5}) {
+		c.OnShortcut(0, ui.KeyF5, func() {
+			if c.ShortcutRepeated() {
+				return
+			}
+			a.browserReloadPage(st, st.activeTab(), false)
+		})
+	}
 	reloadIgnoringCache := func() {
 		if c.ShortcutRepeated() {
 			return

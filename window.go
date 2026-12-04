@@ -433,6 +433,8 @@ type windowManager struct {
 	playerFullScreenFromMini bool
 	app                      *app
 	sidebarItem              *mygo.MenuItem
+	browserSidebarItem       *mygo.MenuItem
+	darwinBrowserMenu        bool
 
 	dispatchMu     sync.Mutex
 	dispatchQueue  []dispatchEntry
@@ -1197,25 +1199,50 @@ func (m *windowManager) isBrowserWindowTarget(win *mygo.Window) (*mygo.Window, b
 	return nil, false
 }
 
-// handleQuickPlayMenuClick routes CmdOrCtrl+L to the built-in browser address
-// bar when the browser window is focused (preventing the global menu
-// accelerator from hijacking Ctrl+L away from the browser), and opens Quick
-// Play from every other window.
-func (m *windowManager) handleQuickPlayMenuClick(win *mygo.Window) {
-	if m == nil || m.app == nil {
-		return
+var browserAddressBarShortcut = ShortcutBinding{Mods: ui.Cmd, Key: ui.KeyL}
+
+func isBrowserAddressBarAccelerator(accel, goos string) bool {
+	if strings.EqualFold(accel, browserAddressBarShortcut.MenuAccelerator()) {
+		return true
 	}
-	if bw, isBrowser := m.isBrowserWindowTarget(win); isBrowser {
-		st := m.app.browserState()
-		if tab := st.activeTab(); tab != nil {
-			st.addressFocus = tab.id
-		}
-		st.addressHandle.SelectAll()
-		if mygo.App.IsReady() && bw != nil && !bw.IsDestroyed() {
-			bw.Focus()
-		}
-		browserSurfaceFocus(bw)
-		m.invalidateScope(winScopeBrowser)
+	return goos != "darwin" && strings.EqualFold(accel, "Ctrl+L")
+}
+
+func (m *windowManager) isBrowserWindowFocused() bool {
+	_, ok := m.isBrowserWindowTarget(nil)
+	return ok
+}
+
+// focusBrowserAddressBar focuses and selects the built-in browser address bar
+// when the browser window is active (including when focus sits inside WebView2
+// or WKWebView and Cmd/Ctrl+L arrives via the native menu accelerator).
+func (m *windowManager) focusBrowserAddressBar(win *mygo.Window) bool {
+	if m == nil || m.app == nil {
+		return false
+	}
+	bw, isBrowser := m.isBrowserWindowTarget(win)
+	if !isBrowser {
+		return false
+	}
+	st := m.app.browserState()
+	if tab := st.activeTab(); tab != nil {
+		st.addressFocus = tab.id
+	}
+	st.addressHandle.SelectAll()
+	if mygo.App.IsReady() && bw != nil && !bw.IsDestroyed() {
+		bw.Focus()
+	}
+	browserSurfaceFocus(bw)
+	m.invalidateScope(winScopeBrowser)
+	return true
+}
+
+// handleQuickPlayMenuClick always opens Quick Play, even when the built-in
+// browser window is active. The browser's CmdOrCtrl+L address-bar shortcut is
+// bound to its own menu item so direct menu clicks and remapped Quick Play
+// chords never get diverted to the address bar.
+func (m *windowManager) handleQuickPlayMenuClick(_ *mygo.Window) {
+	if m == nil || m.app == nil {
 		return
 	}
 	m.app.quickPlayError = ""
@@ -1278,6 +1305,14 @@ func (m *windowManager) menuOwnsPlayerF11(goos string) bool {
 }
 
 func (m *windowManager) buildApplicationMenuItems(lang, goos string) []*mygo.MenuItem {
+	return m.buildApplicationMenuItemsForContext(lang, goos, goos == "darwin" && m.isBrowserWindowFocused())
+}
+
+func (m *windowManager) buildBrowserWindowMenuItems(lang, goos string) []*mygo.MenuItem {
+	return m.buildApplicationMenuItemsForContext(lang, goos, true)
+}
+
+func (m *windowManager) buildApplicationMenuItemsForContext(lang, goos string, browserMenu bool) []*mygo.MenuItem {
 	m.mu.Lock()
 	hasMainWin := m.mainWin != nil
 	m.mu.Unlock()
@@ -1300,10 +1335,14 @@ func (m *windowManager) buildApplicationMenuItems(lang, goos string) []*mygo.Men
 				return ""
 			}
 		}
-		return b.MenuAccelerator()
+		accel := b.MenuAccelerator()
+		if browserMenu && isBrowserAddressBarAccelerator(accel, goos) {
+			return ""
+		}
+		return accel
 	}
 
-	m.sidebarItem = &mygo.MenuItem{
+	sidebarItem := &mygo.MenuItem{
 		ID:          "toggle-sidebar",
 		Label:       i18n.T(lang, "显示侧边栏"),
 		Type:        mygo.MenuItemCheckbox,
@@ -1314,7 +1353,12 @@ func (m *windowManager) buildApplicationMenuItems(lang, goos string) []*mygo.Men
 			m.toggleSidebarFromMenu(item)
 		},
 	}
-	m.sidebarItem.SetEnabled(hasMainWin)
+	sidebarItem.SetEnabled(hasMainWin)
+	if browserMenu && goos != "darwin" {
+		m.browserSidebarItem = sidebarItem
+	} else {
+		m.sidebarItem = sidebarItem
+	}
 
 	aboutItem := &mygo.MenuItem{
 		ID:    "about-binggantv",
@@ -1333,13 +1377,30 @@ func (m *windowManager) buildApplicationMenuItems(lang, goos string) []*mygo.Men
 		},
 	}
 
+	quickPlayAccel := menuAccelFor("main.open_quick_play")
 	openURLItem := &mygo.MenuItem{
 		ID:          "open-quick-play",
 		Label:       i18n.T(lang, "打开播放地址…"),
-		Accelerator: menuAccelFor("main.open_quick_play"),
+		Accelerator: quickPlayAccel,
 		Click: func(_ *mygo.MenuItem, win *mygo.Window) {
 			m.handleQuickPlayMenuClick(win)
 		},
+	}
+
+	var focusAddressItem *mygo.MenuItem
+	if browserMenu {
+		addrAccel := browserAddressBarShortcut.MenuAccelerator()
+		if recording {
+			addrAccel = ""
+		}
+		focusAddressItem = &mygo.MenuItem{
+			ID:          "focus-browser-address",
+			Label:       i18n.T(lang, "地址栏"),
+			Accelerator: addrAccel,
+			Click: func(_ *mygo.MenuItem, win *mygo.Window) {
+				m.focusBrowserAddressBar(win)
+			},
+		}
 	}
 
 	browserItem := &mygo.MenuItem{
@@ -1391,16 +1452,40 @@ func (m *windowManager) buildApplicationMenuItems(lang, goos string) []*mygo.Men
 
 	fileSub := []*mygo.MenuItem{
 		openURLItem,
+	}
+	if focusAddressItem != nil {
+		fileSub = append(fileSub, focusAddressItem)
+	}
+	fileSub = append(fileSub,
 		mygo.Separator(),
 		browserItem,
 		splitItem,
-	}
+	)
 	if goos != "darwin" {
 		fileSub = append(fileSub, mygo.Separator(), settingsItem)
 	}
 	fileSub = append(fileSub, mygo.Separator(), closeWindowItem)
 	if goos != "darwin" {
 		fileSub = append(fileSub, mygo.Separator(), &mygo.MenuItem{Role: mygo.RoleQuit})
+	}
+
+	editMenu := &mygo.MenuItem{Role: mygo.RoleEditMenu}
+	if goos != "darwin" {
+		redoAccel := "Shift+CmdOrCtrl+Z"
+		if goos == "windows" {
+			redoAccel = "Ctrl+Y"
+		}
+		editMenu.Submenu = []*mygo.MenuItem{
+			{Role: mygo.RoleUndo},
+			{Role: mygo.RoleRedo, Accelerator: redoAccel},
+			mygo.Separator(),
+			{Role: mygo.RoleCut},
+			{Role: mygo.RoleCopy},
+			{Role: mygo.RolePaste},
+			{Role: mygo.RoleDelete},
+			mygo.Separator(),
+			{Role: mygo.RoleSelectAll},
+		}
 	}
 
 	windowMenu := &mygo.MenuItem{Role: mygo.RoleWindowMenu}
@@ -1426,11 +1511,11 @@ func (m *windowManager) buildApplicationMenuItems(lang, goos string) []*mygo.Men
 			Label:   i18n.T(lang, "文件"),
 			Submenu: fileSub,
 		},
-		&mygo.MenuItem{Role: mygo.RoleEditMenu},
+		editMenu,
 		&mygo.MenuItem{
 			Label: i18n.T(lang, "显示"),
 			Submenu: []*mygo.MenuItem{
-				m.sidebarItem,
+				sidebarItem,
 				mygo.Separator(),
 				fullScreen,
 			},
@@ -1447,12 +1532,180 @@ func (m *windowManager) buildApplicationMenuItems(lang, goos string) []*mygo.Men
 	return topMenus
 }
 
+// canonicalMenuAccelerator normalizes an Electron/MyGo accelerator string for
+// goos so collisions such as "CmdOrCtrl+Y" vs "Ctrl+Y" on Windows or
+// "CmdOrCtrl+Shift+Z" vs "Shift+CmdOrCtrl+Z" are detected reliably.
+func canonicalMenuAccelerator(accel, goos string) string {
+	raw := strings.TrimSpace(accel)
+	if raw == "" {
+		return ""
+	}
+	var parts []string
+	switch {
+	case raw == "+":
+		parts = []string{"+"}
+	case strings.HasSuffix(raw, "++"):
+		parts = append(strings.Split(raw[:len(raw)-2], "+"), "+")
+	default:
+		parts = strings.Split(raw, "+")
+	}
+	var hasCmd, hasCtrl, hasAlt, hasShift bool
+	for i, part := range parts {
+		tok := strings.ToLower(strings.TrimSpace(part))
+		if tok == "" {
+			return ""
+		}
+		if i < len(parts)-1 {
+			switch tok {
+			case "cmd", "command", "super", "meta", "win":
+				hasCmd = true
+			case "ctrl", "control":
+				hasCtrl = true
+			case "cmdorctrl", "commandorcontrol":
+				if goos == "darwin" {
+					hasCmd = true
+				} else {
+					hasCtrl = true
+				}
+			case "alt", "option", "altgr":
+				hasAlt = true
+			case "shift":
+				hasShift = true
+			default:
+				return ""
+			}
+			continue
+		}
+		switch tok {
+		case "plus":
+			tok = "+"
+		case "return":
+			tok = "enter"
+		case "esc":
+			tok = "escape"
+		case "del":
+			tok = "delete"
+		case "ins":
+			tok = "insert"
+		case "spacebar":
+			tok = "space"
+		}
+		var out []string
+		if hasCmd {
+			out = append(out, "cmd")
+		}
+		if hasCtrl {
+			out = append(out, "ctrl")
+		}
+		if hasAlt {
+			out = append(out, "alt")
+		}
+		if hasShift {
+			out = append(out, "shift")
+		}
+		out = append(out, tok)
+		return strings.Join(out, "+")
+	}
+	return ""
+}
+
+// stripConflictingRoleAccelerators clears default accelerators on standard
+// MyGo role items (such as Edit -> Redo's Ctrl+Y on Windows or Window ->
+// Minimize's CmdOrCtrl+M) whenever an app-owned menu item explicitly claims
+// that same accelerator. On Windows, MyGo's menu builder populates its
+// accelerator dispatch map in traversal order, so a later Edit/Window role item
+// would otherwise overwrite a File menu shortcut like Quick Play.
+func stripConflictingRoleAccelerators(items []*mygo.MenuItem, goos string) {
+	claimed := make(map[string]struct{})
+	var collect func([]*mygo.MenuItem)
+	collect = func(list []*mygo.MenuItem) {
+		for _, item := range list {
+			if item == nil || item.Hidden {
+				continue
+			}
+			if item.Role == "" && item.Accelerator != "" {
+				if key := canonicalMenuAccelerator(item.Accelerator, goos); key != "" {
+					claimed[key] = struct{}{}
+				}
+			}
+			collect(item.Submenu)
+		}
+	}
+	collect(items)
+	if len(claimed) == 0 {
+		return
+	}
+	var strip func([]*mygo.MenuItem)
+	strip = func(list []*mygo.MenuItem) {
+		for _, item := range list {
+			if item == nil || item.Hidden {
+				continue
+			}
+			if item.Role != "" && item.Accelerator != "" {
+				if key := canonicalMenuAccelerator(item.Accelerator, goos); key != "" {
+					if _, conflict := claimed[key]; conflict {
+						item.SetAccelerator("")
+					}
+				}
+			}
+			strip(item.Submenu)
+		}
+	}
+	strip(items)
+}
+
+func buildMenuForOS(items []*mygo.MenuItem, goos string) *mygo.Menu {
+	menu := mygo.NewMenu(items)
+	stripConflictingRoleAccelerators(menu.Items(), goos)
+	return menu
+}
+
+func (m *windowManager) buildApplicationMenu(lang, goos string) *mygo.Menu {
+	return buildMenuForOS(m.buildApplicationMenuItems(lang, goos), goos)
+}
+
+func (m *windowManager) buildBrowserWindowMenu(lang, goos string) *mygo.Menu {
+	return buildMenuForOS(m.buildBrowserWindowMenuItems(lang, goos), goos)
+}
+
+func (m *windowManager) applyBrowserWindowMenu(win *mygo.Window, lang, goos string) {
+	if m == nil || win == nil || win.IsDestroyed() || goos == "darwin" {
+		return
+	}
+	win.SetMenu(m.buildBrowserWindowMenu(lang, goos))
+}
+
+func (m *windowManager) syncMenuForBrowserFocus() {
+	if m == nil || m.app == nil || runtime.GOOS != "darwin" || !mygo.App.IsReady() {
+		return
+	}
+	browserFocused := m.isBrowserWindowFocused()
+	m.mu.Lock()
+	changed := m.darwinBrowserMenu != browserFocused
+	m.mu.Unlock()
+	if !changed {
+		return
+	}
+	m.setupMenu()
+}
+
 func (m *windowManager) setupMenu() {
 	lang := m.app.settings.language
-	topMenus := m.buildApplicationMenuItems(lang, runtime.GOOS)
+	goos := runtime.GOOS
+	browserMenu := goos == "darwin" && m.isBrowserWindowFocused()
+	topMenus := m.buildApplicationMenuItemsForContext(lang, goos, browserMenu)
+	m.mu.Lock()
+	if goos == "darwin" {
+		m.darwinBrowserMenu = browserMenu
+	}
+	bw := m.browserWin
+	m.mu.Unlock()
 
-	menu := mygo.NewMenu(topMenus)
+	menu := buildMenuForOS(topMenus, goos)
 	mygo.App.SetMenu(menu)
+	if goos != "darwin" && bw != nil && !bw.IsDestroyed() {
+		m.applyBrowserWindowMenu(bw, lang, goos)
+	}
 	if m.app != nil && (m.app.isLiveUI() || mygo.App.IsReady()) {
 		m.setupDockMenu()
 		m.setupJumpList()
@@ -1511,6 +1764,9 @@ func (m *windowManager) modalBlocksSidebarMenu() bool {
 func (m *windowManager) syncSidebarMenu(collapsed bool) {
 	if m.sidebarItem != nil {
 		m.sidebarItem.SetChecked(!collapsed)
+	}
+	if m.browserSidebarItem != nil {
+		m.browserSidebarItem.SetChecked(!collapsed)
 	}
 }
 
@@ -1709,6 +1965,12 @@ func (m *windowManager) openBrowserWindow() *mygo.Window {
 	m.browserWin = win
 	m.mu.Unlock()
 	m.trackWindowVisibility(win)
+	if runtime.GOOS == "darwin" {
+		win.OnFocus(func() { m.syncMenuForBrowserFocus() })
+		win.OnBlur(func() { m.syncMenuForBrowserFocus() })
+	} else {
+		m.applyBrowserWindowMenu(win, m.app.settings.language, runtime.GOOS)
+	}
 	win.OnMinimize(func() { m.app.wakeBrowserSniffer() })
 	win.OnHide(func() { m.app.wakeBrowserSniffer() })
 	win.OnRestore(func() { m.app.wakeBrowserSniffer() })
@@ -1719,10 +1981,12 @@ func (m *windowManager) openBrowserWindow() *mygo.Window {
 		closedBrowser := m.browserWin == win
 		if closedBrowser {
 			m.browserWin = nil
+			m.browserSidebarItem = nil
 		}
 		m.mu.Unlock()
 		if closedBrowser {
 			m.app.closeBrowserRuntime()
+			m.syncMenuForBrowserFocus()
 		}
 	})
 	return win
@@ -1956,7 +2220,7 @@ func (m *windowManager) clearSettingsWindowTransientState() {
 	// pull can neither merge into the store nor report into a window that is gone.
 	a.flushWebDAVLocalPersist()
 	a.cancelSettingsOperations()
-	a.cancelUpdateCheck()
+	a.cancelSettingsUpdateCheck()
 	a.clearSettingsConfirmationAndAboutState()
 	a.clearShortcutSettingsUIState()
 	sheet := a.settingsSubSheet
@@ -3265,6 +3529,10 @@ func (m *windowManager) openMainWindow() *mygo.Window {
 		m.sidebarItem.SetEnabled(true)
 		m.sidebarItem.SetChecked(!m.app.collapsed)
 	}
+	if m.browserSidebarItem != nil {
+		m.browserSidebarItem.SetEnabled(true)
+		m.browserSidebarItem.SetChecked(!m.app.collapsed)
+	}
 
 	win.OnClose(func(e *mygo.CloseEvent) {
 		if m.handleMainWindowCloseEvent(win, e) {
@@ -3293,6 +3561,9 @@ func (m *windowManager) openMainWindow() *mygo.Window {
 			m.clearMainWindowTransientState(hasScanWin, hasCfgFormWin)
 			if m.sidebarItem != nil {
 				m.sidebarItem.SetEnabled(false)
+			}
+			if m.browserSidebarItem != nil {
+				m.browserSidebarItem.SetEnabled(false)
 			}
 			m.refreshTrayMenu(false)
 		}

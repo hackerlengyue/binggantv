@@ -112,10 +112,16 @@ func (p PeerLink) dialHost() string {
 }
 
 // dedupKey identifies one verified network path, including the ingress
-// interface binding, so two peers on different attached LANs with overlapping
-// addresses never collapse into one candidate or share a pooled transport.
+// interface binding and local dial source, so two peers on different attached
+// LANs with overlapping addresses never collapse or share a pooled transport.
 func (p PeerLink) dedupKey() string {
 	return p.Addr.String() + "|" + strconv.Itoa(p.InterfaceIndex) + "|" + p.Interface + "|" + p.LocalAddr.String() + "|" + strconv.FormatBool(p.AutoIP)
+}
+
+// peerPathKey identifies one (peer, ingress interface, AutoIP) path without
+// multiplying discovery budget slots across same-subnet local source aliases.
+func (p PeerLink) peerPathKey() string {
+	return p.Addr.String() + "|" + strconv.Itoa(p.InterfaceIndex) + "|" + p.Interface + "|" + strconv.FormatBool(p.AutoIP)
 }
 
 type Device struct {
@@ -987,22 +993,30 @@ func discoverScan(ctx context.Context, client *http.Client, timeout time.Duratio
 		return devices, sendErr
 	}
 
-	locations := make(chan discoveryCandidate, maxDiscoveryLocations)
-	sink := &discoveryLocationSink{ctx: scan, locations: locations, seen: make(map[string]struct{})}
+	locations := make(chan *discoveryCandidateEntry, maxDiscoveryLocations)
+	sink := newDiscoveryLocationSink(scan, locations)
 	var workers sync.WaitGroup
 	var resultsMu sync.Mutex
 	byID := make(map[string]Device)
 	for range 8 {
 		workers.Go(func() {
-			for candidate := range locations {
-				if scan.Err() != nil {
-					return
-				}
-				foundDevices, err := fetchDiscoveredDescriptionsForLink(scan, client, candidate.location, candidate.link, allowLoopback)
-				if err == nil {
-					resultsMu.Lock()
-					mergeDiscoveredDevices(byID, foundDevices)
-					resultsMu.Unlock()
+			for entry := range locations {
+				for {
+					if scan.Err() != nil {
+						return
+					}
+					link, ok := sink.nextLink(entry)
+					if !ok {
+						break
+					}
+					foundDevices, err := fetchDiscoveredDescriptionsForLink(scan, client, entry.location, link, allowLoopback)
+					if err == nil {
+						sink.markSucceeded(entry)
+						resultsMu.Lock()
+						mergeDiscoveredDevices(byID, foundDevices)
+						resultsMu.Unlock()
+						break
+					}
 				}
 			}
 		})
@@ -1032,9 +1046,13 @@ func discoverScan(ctx context.Context, client *http.Client, timeout time.Duratio
 	// socket: a renderer answers the exact source address that sent the probe,
 	// so the reply arrives only on that probe's socket.
 	var searchReaders sync.WaitGroup
-	for _, reader := range append([]ssdpDatagramReader{searchReader}, probeReaders...) {
+	searchReaders.Go(func() {
+		readSearchResponses(searchCtx, searchReader, sink, allowLoopback, interfaces)
+	})
+	for i, reader := range probeReaders {
+		probe := probes[i]
 		searchReaders.Go(func() {
-			readSearchResponses(searchCtx, reader, sink, allowLoopback, interfaces)
+			readSearchResponsesForProbe(searchCtx, reader, probe, sink, allowLoopback, interfaces)
 		})
 	}
 	searchReaders.Wait()
@@ -1124,62 +1142,139 @@ func peerLinkMoreScoped(candidate, existing PeerLink) bool {
 	return candidate.dedupKey() < existing.dedupKey()
 }
 
-// maxDiscoveryLocations bounds how many distinct description URLs one scan
-// fetches, from M-SEARCH responses and multicast announcements together.
+// maxDiscoveryLocations bounds how many distinct (location, peer, interface)
+// candidates one scan fetches, from M-SEARCH responses and multicast
+// announcements together.
 const maxDiscoveryLocations = 256
+
+// maxCandidateSourceAlternatives bounds how many distinct LocalAddr source
+// alternatives one candidate retains for fallback dialing.
+const maxCandidateSourceAlternatives = maxMSearchProbeSourcesPerInterface
 
 // discoveryCandidate is one description URL found during a scan. link is the
 // verified network path the packet arrived on: the LAN host that sent it, plus
-// the ingress interface scope for an Auto-IP peer. Every candidate carries it,
+// the ingress interface scope when verified. Every candidate carries it,
 // so the description fetch and its control URLs stay pinned to a host that
 // actually announced itself on this LAN, and two peers that advertise the same
 // LOCATION are fetched and verified independently.
 type discoveryCandidate struct {
 	location string
 	link     PeerLink
+	// probeInterfaceIndex and probeInterfaceName distinguish probe NICs when
+	// kernel ingress metadata is unavailable (so link leaves Interface and
+	// InterfaceIndex unset). They are used only for discovery budget grouping
+	// so overlapping private LANs on separate NICs do not collapse into one
+	// entry while same-NIC IPv4 aliases still share a single budget slot.
+	probeInterfaceIndex int
+	probeInterfaceName  string
 }
 
-// dedupKey scopes a pending candidate to (location URL, peer address, ingress
-// interface). An unverified sender that advertises a hostname LOCATION must not
-// suppress the real renderer's identical announcement: the two candidates are
-// verified separately and only the proven one survives.
-func (c discoveryCandidate) dedupKey() string {
-	return c.location + "\x00" + c.link.dedupKey()
+// budgetKey scopes a candidate budget slot to (location URL, peer address,
+// ingress or probe interface, AutoIP) without multiplying slots across local
+// IPv4 aliases on the same interface. An unverified sender that advertises a
+// hostname LOCATION still gets its own slot separate from the real renderer.
+func (c discoveryCandidate) budgetKey() string {
+	return c.location + "\x00" + c.link.peerPathKey() + "|" + strconv.Itoa(c.probeInterfaceIndex) + "|" + c.probeInterfaceName
+}
+
+// discoveryCandidateEntry aggregates distinct LocalAddr dial alternatives for
+// one budgeted (location, peer, interface) candidate. All mutable fields are
+// guarded by the owning discoveryLocationSink's mutex.
+type discoveryCandidateEntry struct {
+	location  string
+	links     []PeerLink
+	seenLinks map[string]struct{}
+	nextIdx   int
+	queued    bool
+	succeeded bool
 }
 
 // discoveryLocationSink deduplicates description URLs produced by the M-SEARCH
-// read loop and the multicast announcement listener, and stops accepting them
-// once the scan ends or the location budget is exhausted.
+// read loops and multicast announcement listeners, budgeting distinct peers and
+// locations while retaining bounded source alternatives for dialing.
 type discoveryLocationSink struct {
 	ctx       context.Context
-	locations chan<- discoveryCandidate
+	locations chan<- *discoveryCandidateEntry
 	mu        sync.Mutex
-	seen      map[string]struct{}
+	entries   map[string]*discoveryCandidateEntry
 }
 
-// offer queues one candidate and reports whether the scan should keep going.
-// Duplicate (location, peer, interface) candidates are accepted silently so the
-// caller keeps reading. The same location from a different peer is a distinct
-// candidate, because only the description fetch can prove which sender owns it.
+func newDiscoveryLocationSink(ctx context.Context, locations chan<- *discoveryCandidateEntry) *discoveryLocationSink {
+	return &discoveryLocationSink{
+		ctx:       ctx,
+		locations: locations,
+		entries:   make(map[string]*discoveryCandidateEntry),
+	}
+}
+
+// offer registers one candidate and reports whether the reader should keep
+// reading. Replies from the same (location, peer, interface) across multiple
+// local IPv4 aliases share one budget slot while retaining distinct LocalAddr
+// alternatives up to maxCandidateSourceAlternatives so alias duplicates never
+// starve other renderers. Once maxDiscoveryLocations distinct entries are
+// admitted, unseen candidates are dropped silently while offer still returns
+// true (until ctx ends) so later source aliases can still reach existing
+// entries.
 func (s *discoveryLocationSink) offer(candidate discoveryCandidate) bool {
+	bkey := candidate.budgetKey()
+	lkey := candidate.link.dedupKey()
+
 	s.mu.Lock()
-	key := candidate.dedupKey()
-	if _, duplicate := s.seen[key]; duplicate {
-		s.mu.Unlock()
-		return true
+	entry, exists := s.entries[bkey]
+	needSend := false
+	if !exists {
+		if len(s.entries) >= maxDiscoveryLocations {
+			s.mu.Unlock()
+			return s.ctx.Err() == nil
+		}
+		entry = &discoveryCandidateEntry{
+			location:  candidate.location,
+			links:     []PeerLink{candidate.link},
+			seenLinks: map[string]struct{}{lkey: {}},
+			queued:    true,
+		}
+		s.entries[bkey] = entry
+		needSend = true
+	} else if !entry.succeeded {
+		if _, dup := entry.seenLinks[lkey]; !dup && len(entry.links) < maxCandidateSourceAlternatives {
+			entry.seenLinks[lkey] = struct{}{}
+			entry.links = append(entry.links, candidate.link)
+			if !entry.queued {
+				entry.queued = true
+				needSend = true
+			}
+		}
 	}
-	if len(s.seen) >= maxDiscoveryLocations {
-		s.mu.Unlock()
-		return false
-	}
-	s.seen[key] = struct{}{}
 	s.mu.Unlock()
+
+	if !needSend {
+		return s.ctx.Err() == nil
+	}
 	select {
-	case s.locations <- candidate:
+	case s.locations <- entry:
 		return true
 	case <-s.ctx.Done():
 		return false
 	}
+}
+
+func (s *discoveryLocationSink) nextLink(entry *discoveryCandidateEntry) (PeerLink, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if entry.succeeded || entry.nextIdx >= len(entry.links) {
+		entry.queued = false
+		return PeerLink{}, false
+	}
+	link := entry.links[entry.nextIdx]
+	entry.nextIdx++
+	return link, true
+}
+
+func (s *discoveryLocationSink) markSucceeded(entry *discoveryCandidateEntry) {
+	s.mu.Lock()
+	entry.succeeded = true
+	entry.queued = false
+	s.mu.Unlock()
 }
 
 // discoveryScope is the packet-source policy of one discovery socket. A known
@@ -1206,6 +1301,10 @@ func (s discoveryScope) peerAllowed(peer net.IP, allowLoopback bool) bool {
 // not dial the wrong link or share a pooled transport, while keeping the
 // Auto-IP exemption strictly separate.
 func peerLinkFor(peer net.IP, scope discoveryScope) PeerLink {
+	return peerLinkForProbe(peer, scope, msearchProbeSocket{})
+}
+
+func peerLinkForProbe(peer net.IP, scope discoveryScope, probe msearchProbeSocket) PeerLink {
 	addr, ok := netip.AddrFromSlice(peer.To4())
 	if !ok {
 		return PeerLink{}
@@ -1225,12 +1324,27 @@ func peerLinkFor(peer net.IP, scope discoveryScope) PeerLink {
 		link.LocalAddr = local
 		return link
 	}
-	if link.Addr.Is4() && link.Addr.IsPrivate() && scope.known &&
-		(scope.iface.device.Index > 0 || scope.iface.device.Name != "") {
-		link.Interface = scope.iface.device.Name
-		link.InterfaceIndex = scope.iface.device.Index
-		if localAddr, ok := scope.iface.localAddrForPeer(link.Addr); ok {
-			link.LocalAddr = localAddr
+	var hint netip.Addr
+	if probe.source != [4]byte{} {
+		hint = netip.AddrFrom4(probe.source)
+	}
+	if link.Addr.Is4() && link.Addr.IsPrivate() {
+		if scope.known && (scope.iface.device.Index > 0 || scope.iface.device.Name != "") {
+			link.Interface = scope.iface.device.Name
+			link.InterfaceIndex = scope.iface.device.Index
+			if localAddr, ok := scope.iface.localAddrForPeerWithHint(link.Addr, hint); ok {
+				link.LocalAddr = localAddr
+			}
+		} else if !scope.known && hint.IsValid() {
+			// When per-packet ingress metadata is unavailable (and the socket
+			// does not have an OS-enforced receive interface binding), binding
+			// the UDP socket to probe.source establishes the packet's local
+			// destination IP rather than verified ingress on a multihomed host
+			// with overlapping private subnets. Retain only LocalAddr as the
+			// source hint and leave the egress interface pin unset.
+			if localAddr, ok := probe.iface.localAddrForPeerWithHint(link.Addr, hint); ok && localAddr == hint {
+				link.LocalAddr = localAddr
+			}
 		}
 	}
 	return link
@@ -1271,13 +1385,18 @@ func (iface ssdpInterface) autoIPLocalAddr(peer netip.Addr) netip.Addr {
 // unset so the kernel picks one while the dial still egresses through the
 // pinned interface.
 func (iface ssdpInterface) localAddrForPeer(peer netip.Addr) (netip.Addr, bool) {
+	return iface.localAddrForPeerWithHint(peer, netip.Addr{})
+}
+
+func (iface ssdpInterface) localAddrForPeerWithHint(peer, hint netip.Addr) (netip.Addr, bool) {
 	if len(iface.locals) > 0 {
 		var best netip.Prefix
 		for _, local := range iface.locals {
 			if !local.IsValid() || !local.Contains(peer) {
 				continue
 			}
-			if !best.IsValid() || local.Bits() > best.Bits() {
+			if !best.IsValid() || local.Bits() > best.Bits() ||
+				(local.Bits() == best.Bits() && hint.IsValid() && local.Addr() == hint) {
 				best = local
 			}
 		}
@@ -1365,6 +1484,11 @@ func readSSDPAnnouncements(ctx context.Context, reader ssdpDatagramReader, fallb
 // address the renderer answered.
 func readSearchResponses(ctx context.Context, reader ssdpDatagramReader, sink *discoveryLocationSink,
 	allowLoopback bool, interfaces []ssdpInterface) {
+	readSearchResponsesForProbe(ctx, reader, msearchProbeSocket{}, sink, allowLoopback, interfaces)
+}
+
+func readSearchResponsesForProbe(ctx context.Context, reader ssdpDatagramReader, probe msearchProbeSocket, sink *discoveryLocationSink,
+	allowLoopback bool, interfaces []ssdpInterface) {
 	if reader == nil {
 		return
 	}
@@ -1410,8 +1534,13 @@ func readSearchResponses(ctx context.Context, reader ssdpDatagramReader, sink *d
 		if !scope.peerAllowed(fromUDP.IP, allowLoopback) || !isLANPeerLocation(location, fromUDP.IP) {
 			continue
 		}
-		link := peerLinkFor(fromUDP.IP, scope)
-		if !sink.offer(discoveryCandidate{location: location, link: link}) {
+		link := peerLinkForProbe(fromUDP.IP, scope, probe)
+		cand := discoveryCandidate{location: location, link: link}
+		if link.InterfaceIndex == 0 && link.Interface == "" {
+			cand.probeInterfaceIndex = probe.iface.device.Index
+			cand.probeInterfaceName = probe.iface.device.Name
+		}
+		if !sink.offer(cand) {
 			return
 		}
 	}
@@ -1499,16 +1628,28 @@ func sendMSearchVia(probes msearchProbeSet, target *net.UDPAddr, mx int, interfa
 	return total, lastErr
 }
 
+const (
+	// maxMSearchProbeSourcesPerInterface caps how many distinct local IPv4
+	// sources one NIC probes from so a host with dozens of virtual aliases
+	// cannot exhaust UDP sockets or flood the LAN with M-SEARCH bursts.
+	maxMSearchProbeSourcesPerInterface = 16
+	// maxMSearchProbeSockets caps total dedicated source-bound M-SEARCH
+	// sockets opened across all interfaces during one discovery scan.
+	maxMSearchProbeSockets = 32
+)
+
 // msearchProbeSocket is one receive-enabled UDP socket bound directly to a
 // specific probe source address. Binding the source address (rather than only
 // selecting it with IP_MULTICAST_IF on a wildcard socket) is what makes the
 // kernel transmit the M-SEARCH from that exact address on macOS and FreeBSD,
 // where the interface-selection option alone still uses the NIC's primary
 // address. It also gives each source its own unicast reply path, so a renderer
-// that answers the Auto-IP probe is heard on the socket that sent it.
+// that answers a secondary-subnet or Auto-IP probe is heard on the socket that
+// sent it.
 type msearchProbeSocket struct {
 	conn   *net.UDPConn
 	source [4]byte
+	iface  ssdpInterface
 }
 
 // listenMSearchProbeSocket opens one dedicated receive-enabled probe socket
@@ -1526,16 +1667,38 @@ var listenMSearchProbeSocket = func(source [4]byte) (*net.UDPConn, error) {
 	return conn, nil
 }
 
+// writeMSearchProbePacket transmits one M-SEARCH packet from a source-bound
+// probe socket. Tests replace it to observe probes without real multicast I/O.
+var writeMSearchProbePacket = func(probe msearchProbeSocket, packet []byte, target *net.UDPAddr) (int, error) {
+	return probe.conn.WriteToUDP(packet, target)
+}
+
 // openMSearchProbeSockets opens one dedicated socket for every distinct probe
-// source of every selected interface. A source whose socket cannot be opened is
-// skipped, so one unusable Auto-IP alias never takes the remaining probes down
-// with it; when none can be opened the caller falls back to the wildcard
-// discovery socket.
+// source of every selected interface (round-robin across interfaces up to
+// maxMSearchProbeSockets so no single NIC with many aliases crowds out others).
+// A source whose socket cannot be opened is skipped, so one unusable alias
+// never takes the remaining probes down with it; when none can be opened the
+// caller falls back to the wildcard discovery socket.
 func openMSearchProbeSockets(interfaces []ssdpInterface) []msearchProbeSocket {
+	perIface := make([][][4]byte, len(interfaces))
+	maxRounds := 0
+	for i, iface := range interfaces {
+		perIface[i] = msearchProbeSources(iface)
+		if len(perIface[i]) > maxRounds {
+			maxRounds = len(perIface[i])
+		}
+	}
 	var sockets []msearchProbeSocket
 	seen := make(map[[4]byte]struct{})
-	for _, iface := range interfaces {
-		for _, source := range msearchProbeSources(iface) {
+	for round := 0; round < maxRounds && len(sockets) < maxMSearchProbeSockets; round++ {
+		for i, iface := range interfaces {
+			if len(sockets) >= maxMSearchProbeSockets {
+				break
+			}
+			if round >= len(perIface[i]) {
+				continue
+			}
+			source := perIface[i][round]
 			if _, duplicate := seen[source]; duplicate {
 				continue
 			}
@@ -1544,7 +1707,7 @@ func openMSearchProbeSockets(interfaces []ssdpInterface) []msearchProbeSocket {
 			if err != nil || conn == nil {
 				continue
 			}
-			sockets = append(sockets, msearchProbeSocket{conn: conn, source: source})
+			sockets = append(sockets, msearchProbeSocket{conn: conn, source: source, iface: iface})
 		}
 	}
 	return sockets
@@ -1565,7 +1728,7 @@ func sendMSearchOnProbeSockets(sockets []msearchProbeSocket, target *net.UDPAddr
 	var lastErr error
 	for _, socket := range sockets {
 		for _, packet := range packets {
-			if _, err := socket.conn.WriteToUDP(packet, target); err != nil {
+			if _, err := writeMSearchProbePacket(socket, packet, target); err != nil {
 				lastErr = err
 				continue
 			}
@@ -1575,29 +1738,89 @@ func sendMSearchOnProbeSockets(sockets []msearchProbeSocket, target *net.UDPAddr
 	return sent, lastErr
 }
 
-// msearchProbeSources returns the local IPv4 sources an SSDP interface must
-// probe from, preferred address first. A NIC can carry both a configured
-// private address and an RFC 3927 Auto-IP alias (for example when DHCP failed
-// on one attached subnet). A renderer reachable only through the link-local
-// alias never sees a probe sent from the preferred private source, so every
-// usable Auto-IP alias that differs from the preferred address gets its own
-// probe set. Duplicate sources are sent once.
+// msearchProbeSources returns the distinct usable local IPv4 sources an SSDP
+// interface must probe from, preferred address first, bounded to
+// maxMSearchProbeSourcesPerInterface. A single NIC can carry multiple
+// configured IPv4 subnets (e.g. a primary and secondary private subnet) as well
+// as an RFC 3927 Auto-IP alias. Renderers on a secondary subnet with no return
+// route to the preferred subnet never answer a probe sent from the primary
+// address, so each distinct subnet and usable address gets its own probe set
+// (with one source per distinct subnet prioritized before extra aliases on the
+// same subnet). Duplicate sources are sent once.
 func msearchProbeSources(iface ssdpInterface) [][4]byte {
-	sources := make([][4]byte, 0, 1+len(iface.locals))
-	sources = append(sources, iface.ip)
+	sources := make([][4]byte, 0, min(1+len(iface.locals)+len(iface.addrs), maxMSearchProbeSourcesPerInterface))
+	seenSubnets := make(map[netip.Prefix]struct{}, len(iface.locals))
+	addSource := func(raw [4]byte) bool {
+		if raw == [4]byte{} || len(sources) >= maxMSearchProbeSourcesPerInterface {
+			return false
+		}
+		if slices.Contains(sources, raw) {
+			return false
+		}
+		sources = append(sources, raw)
+		return true
+	}
+	if iface.ip != [4]byte{} {
+		addSource(iface.ip)
+		preferred := netip.AddrFrom4(iface.ip)
+		for _, local := range iface.locals {
+			if local.IsValid() && local.Addr().Unmap() == preferred {
+				seenSubnets[local.Masked()] = struct{}{}
+			}
+		}
+	}
+	// Pass 1: ensure one usable address per distinct configured subnet is added
+	// first so extra aliases on one subnet cannot crowd out secondary subnets.
 	for _, local := range iface.locals {
+		if len(sources) >= maxMSearchProbeSourcesPerInterface {
+			break
+		}
 		if !local.IsValid() {
 			continue
 		}
 		addr := local.Addr().Unmap()
-		if !isAutoIPAddr(addr) {
+		if !addr.Is4() {
 			continue
 		}
-		alias := addr.As4()
-		if alias == iface.ip || slices.Contains(sources, alias) {
+		if _, ok := isUsableSSDPIPv4(net.IP(addr.AsSlice())); !ok {
 			continue
 		}
-		sources = append(sources, alias)
+		subnet := local.Masked()
+		if _, covered := seenSubnets[subnet]; covered {
+			continue
+		}
+		if addSource(addr.As4()) {
+			seenSubnets[subnet] = struct{}{}
+		}
+	}
+	// Pass 2: include any remaining distinct usable IPv4 addresses on already
+	// covered subnets up to the per-interface cap.
+	for _, local := range iface.locals {
+		if len(sources) >= maxMSearchProbeSourcesPerInterface {
+			break
+		}
+		if !local.IsValid() {
+			continue
+		}
+		addr := local.Addr().Unmap()
+		if !addr.Is4() {
+			continue
+		}
+		if _, ok := isUsableSSDPIPv4(net.IP(addr.AsSlice())); !ok {
+			continue
+		}
+		addSource(addr.As4())
+	}
+	// Pass 3: include any usable maskless IPv4 addresses (*net.IPAddr) seen on
+	// the interface.
+	for _, raw := range iface.addrs {
+		if len(sources) >= maxMSearchProbeSourcesPerInterface {
+			break
+		}
+		if _, ok := isUsableSSDPIPv4(net.IP(raw[:])); !ok {
+			continue
+		}
+		addSource(raw)
 	}
 	return sources
 }
@@ -1611,6 +1834,9 @@ type ssdpInterface struct {
 	// contains the peer, because the preferred ip may belong to a different
 	// subnet on a multi-homed NIC.
 	locals []netip.Prefix
+	// addrs records every usable IPv4 address seen on the interface, including
+	// maskless *net.IPAddr entries that cannot participate in prefix matching.
+	addrs [][4]byte
 }
 
 type ssdpInterfaceCandidate struct {
@@ -1699,6 +1925,7 @@ func selectSSDPInterfaces(candidates []ssdpInterfaceCandidate) []ssdpInterface {
 		}
 		var chosen net.IP
 		var prefixes, locals []netip.Prefix
+		var addrs [][4]byte
 		for _, addr := range candidate.addrs {
 			var raw net.IP
 			var mask net.IPMask
@@ -1717,6 +1944,10 @@ func selectSSDPInterfaces(candidates []ssdpInterfaceCandidate) []ssdpInterface {
 			}
 			ones, bits := mask.Size()
 			local := netip.AddrFrom4([4]byte(ip4))
+			addr4 := local.As4()
+			if !slices.Contains(addrs, addr4) {
+				addrs = append(addrs, addr4)
+			}
 			if (bits != 32 || ones == 0) && isAutoIPAddr(local) {
 				ones, bits = autoIPPrefix.Bits(), 32
 			}
@@ -1734,7 +1965,7 @@ func selectSSDPInterfaces(candidates []ssdpInterfaceCandidate) []ssdpInterface {
 		if chosen == nil {
 			continue
 		}
-		entry := ssdpInterface{device: candidate.device, ip: [4]byte(chosen), prefixes: prefixes, locals: locals}
+		entry := ssdpInterface{device: candidate.device, ip: [4]byte(chosen), prefixes: prefixes, locals: locals, addrs: addrs}
 		switch {
 		case netx.IsVirtualLANInterface(candidate.device.Name):
 			virtual = append(virtual, entry)

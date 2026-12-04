@@ -120,7 +120,12 @@ func TestWindowsUIBrowserKeyboardFocus(t *testing.T) {
 			view := ui.NewTester(a.browserWindowView, 1080, 720)
 			if tc.name == "menu Ctrl+L" {
 				m := &windowManager{app: a, browserWin: host}
-				m.handleQuickPlayMenuClick(host)
+				items := m.buildBrowserWindowMenuItems("English", "windows")
+				addrItem := findAppMenuItemByID(items, "focus-browser-address")
+				if addrItem == nil || addrItem.Accelerator != "CmdOrCtrl+L" || addrItem.Click == nil {
+					t.Fatalf("browser menu missing CmdOrCtrl+L address bar item: %+v", addrItem)
+				}
+				addrItem.Click(addrItem, host)
 				view.Frame()
 			} else {
 				view.Key(tc.mods, tc.key)

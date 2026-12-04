@@ -5,9 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"weak"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
@@ -33,23 +36,112 @@ const (
 // optional startup update check. Tests may override it.
 var startupUpdateCheckDelay = 8 * time.Second
 
-// cancelUpdateCheck retires the in-flight check (if any) and resets the manual
-// cooldown so reopening Settings allows an immediate retry.
-func (a *app) cancelUpdateCheck() {
+// updateCheckExtraState separates app-lifetime automatic startup checks from
+// Settings-window-owned manual checks so closing Settings never aborts an
+// in-flight startup check, while preserving result ordering across both tracks.
+type updateCheckExtraState struct {
+	manualBusy   bool
+	autoBusy     bool
+	autoGen      uint64
+	autoSeq      uint64
+	autoCancel   context.CancelFunc
+	resultSeq    uint64
+	publishedSeq uint64
+}
+
+var (
+	updateCheckExtraMu    sync.Mutex
+	updateCheckExtraByApp = make(map[weak.Pointer[app]]*updateCheckExtraState)
+)
+
+func (a *app) updateCheckExtra() *updateCheckExtraState {
+	if a == nil {
+		return &updateCheckExtraState{}
+	}
+	wp := weak.Make(a)
+	updateCheckExtraMu.Lock()
+	defer updateCheckExtraMu.Unlock()
+	st := updateCheckExtraByApp[wp]
+	if st == nil {
+		st = &updateCheckExtraState{}
+		updateCheckExtraByApp[wp] = st
+		runtime.AddCleanup(a, func(key weak.Pointer[app]) {
+			updateCheckExtraMu.Lock()
+			delete(updateCheckExtraByApp, key)
+			updateCheckExtraMu.Unlock()
+		}, wp)
+	}
+	return st
+}
+
+func (a *app) clearUpdateCheckExtra() {
+	if a == nil {
+		return
+	}
+	wp := weak.Make(a)
+	updateCheckExtraMu.Lock()
+	delete(updateCheckExtraByApp, wp)
+	updateCheckExtraMu.Unlock()
+}
+
+func (a *app) syncUpdateCheckBusy(st *updateCheckExtraState) {
+	if a == nil || st == nil {
+		return
+	}
+	a.updateCheckBusy = st.manualBusy || st.autoBusy
+}
+
+// cancelSettingsUpdateCheck retires any Settings-window-owned manual update
+// check and resets the manual cooldown so reopening Settings allows an
+// immediate retry. App-lifetime automatic startup checks continue undisturbed.
+func (a *app) cancelSettingsUpdateCheck() {
+	if a == nil {
+		return
+	}
+	st := a.updateCheckExtra()
 	a.updateCheckGen++
 	if a.updateCheckCancel != nil {
 		a.updateCheckCancel()
 		a.updateCheckCancel = nil
 	}
-	if a.isShuttingDown() && a.startupUpdateTimer != nil {
-		// A pending startup check must not fire after teardown. Closing the
-		// Settings window also retires an in-flight check, but it must not cancel
-		// the launch check that has not run yet.
+	st.manualBusy = false
+	a.updateCheckLastAt = time.Time{}
+	a.syncUpdateCheckBusy(st)
+}
+
+// cancelStartupUpdateCheck cancels any pending startup timer and any in-flight
+// automatic startup update check.
+func (a *app) cancelStartupUpdateCheck() {
+	if a == nil {
+		return
+	}
+	st := a.updateCheckExtra()
+	st.autoGen++
+	if st.autoCancel != nil {
+		st.autoCancel()
+		st.autoCancel = nil
+	}
+	st.autoBusy = false
+	st.autoSeq = 0
+	if a.startupUpdateTimer != nil {
 		a.startupUpdateTimer.Stop()
 		a.startupUpdateTimer = nil
 	}
-	a.updateCheckBusy = false
-	a.updateCheckLastAt = time.Time{}
+	a.syncUpdateCheckBusy(st)
+}
+
+// cancelUpdateCheck retires the Settings-owned manual check (if any) and resets
+// the manual cooldown. During app shutdown it also cancels any pending or
+// in-flight automatic startup check.
+func (a *app) cancelUpdateCheck() {
+	if a == nil {
+		return
+	}
+	a.cancelSettingsUpdateCheck()
+	if a.isShuttingDown() {
+		a.cancelStartupUpdateCheck()
+		a.clearUpdateCheckExtra()
+	}
 }
 
 // scheduleStartupUpdateCheck schedules a single delayed startup check (8s after
@@ -70,7 +162,7 @@ func (a *app) scheduleStartupUpdateCheck() {
 // maybeStartStartupUpdateCheck starts an automatic update check if enabled and
 // at least 24 hours have elapsed since last_update_check_v1.
 func (a *app) maybeStartStartupUpdateCheck(now time.Time) bool {
-	if a == nil || a.isShuttingDown() || !a.settings.checkUpdatesOnLaunch || a.updateCheckBusy {
+	if a == nil || a.isShuttingDown() || !a.settings.checkUpdatesOnLaunch || a.updateCheckExtra().autoBusy {
 		return false
 	}
 	if a.store != nil {
@@ -107,13 +199,23 @@ func (a *app) startUpdateCheck() {
 }
 
 func (a *app) startUpdateCheckInternal(isAuto bool) bool {
-	if a == nil || a.isShuttingDown() || a.updateCheckBusy {
+	if a == nil || a.isShuttingDown() {
 		return false
 	}
-	now := time.Now()
-	if !isAuto && !a.updateCheckLastAt.IsZero() && now.Sub(a.updateCheckLastAt) < updateCheckCooldown {
-		a.setInfoNoticeFor(winScopeSettings, a.locText("检查更新过于频繁，请稍后重试"))
-		return false
+	state := a.updateCheckExtra()
+	if isAuto {
+		if state.autoBusy {
+			return false
+		}
+	} else {
+		if state.manualBusy {
+			return false
+		}
+		now := time.Now()
+		if !a.updateCheckLastAt.IsZero() && now.Sub(a.updateCheckLastAt) < updateCheckCooldown {
+			a.setInfoNoticeFor(winScopeSettings, a.locText("检查更新过于频繁，请稍后重试"))
+			return false
+		}
 	}
 
 	current := settingsAppVersion()
@@ -121,13 +223,23 @@ func (a *app) startUpdateCheckInternal(isAuto bool) bool {
 	endpoint := strings.TrimSpace(a.updateCheckEndpoint)
 	st := a.store
 
-	a.updateCheckGen++
-	gen := a.updateCheckGen
+	state.resultSeq++
+	seq := state.resultSeq
 	ctx, cancel := context.WithCancel(a.baseContext())
-	a.updateCheckCancel = cancel
-	a.updateCheckBusy = true
-	a.updateCheckErr = ""
-	a.updateCheckResult = nil
+	var gen uint64
+	if isAuto {
+		state.autoGen++
+		gen = state.autoGen
+		state.autoSeq = seq
+		state.autoCancel = cancel
+		state.autoBusy = true
+	} else {
+		a.updateCheckGen++
+		gen = a.updateCheckGen
+		a.updateCheckCancel = cancel
+		state.manualBusy = true
+	}
+	a.syncUpdateCheckBusy(state)
 
 	go func() {
 		defer cancel()
@@ -143,7 +255,7 @@ func (a *app) startUpdateCheckInternal(isAuto bool) bool {
 				result, err = checker.Check(ctx)
 			}
 		}
-		if err == nil && st != nil && a.beginStoreWrite() {
+		if err == nil && ctx.Err() == nil && !a.isShuttingDown() && st != nil && a.beginStoreWrite() {
 			// Persist device-local timestamp outside the UI thread; ignored on error.
 			a.storeRestoreMu.RLock()
 			_ = st.SaveDeviceLocalSetting(lastUpdateCheckSettingKey, strconv.FormatInt(time.Now().UTC().Unix(), 10))
@@ -151,25 +263,70 @@ func (a *app) startUpdateCheckInternal(isAuto bool) bool {
 			a.endStoreWrite()
 		}
 		a.dispatchTo(winScopeSettings, func() {
+			if a.isShuttingDown() {
+				return
+			}
+			cur := a.updateCheckExtra()
+			if isAuto {
+				if gen != cur.autoGen {
+					return
+				}
+				cur.autoBusy = false
+				cur.autoSeq = 0
+				cur.autoCancel = nil
+				a.syncUpdateCheckBusy(cur)
+				if err != nil {
+					return
+				}
+				if seq < cur.publishedSeq {
+					return
+				}
+				cur.publishedSeq = seq
+				a.updateCheckErr = ""
+				a.updateCheckResult = result
+				return
+			}
 			if gen != a.updateCheckGen {
 				return
 			}
-			a.updateCheckBusy = false
+			cur.manualBusy = false
 			a.updateCheckCancel = nil
 			if err != nil {
 				// Clear cooldown on error so the Retry button works immediately.
 				a.updateCheckLastAt = time.Time{}
-				if !isAuto {
+				if seq >= cur.publishedSeq {
+					cur.publishedSeq = seq
 					a.updateCheckErr = updaterErrorText(a.settings.language, err)
 					a.updateCheckResult = nil
+					if cur.autoBusy && cur.autoSeq < seq {
+						cur.autoGen++
+						if cur.autoCancel != nil {
+							cur.autoCancel()
+							cur.autoCancel = nil
+						}
+						cur.autoBusy = false
+						cur.autoSeq = 0
+					}
 				}
+				a.syncUpdateCheckBusy(cur)
 				return
 			}
-			if !isAuto {
-				a.updateCheckLastAt = time.Now()
+			a.updateCheckLastAt = time.Now()
+			if seq >= cur.publishedSeq {
+				cur.publishedSeq = seq
+				a.updateCheckErr = ""
+				a.updateCheckResult = result
+				if cur.autoBusy && cur.autoSeq < seq {
+					cur.autoGen++
+					if cur.autoCancel != nil {
+						cur.autoCancel()
+						cur.autoCancel = nil
+					}
+					cur.autoBusy = false
+					cur.autoSeq = 0
+				}
 			}
-			a.updateCheckErr = ""
-			a.updateCheckResult = result
+			a.syncUpdateCheckBusy(cur)
 		})
 	}()
 	return true
