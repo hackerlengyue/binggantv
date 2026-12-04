@@ -2498,6 +2498,10 @@ func TestDLNAHistoryReplaySessionGuardAndFavoriteSanitization(t *testing.T) {
 	aFav.disableVideoOpen = true
 	aFav.dlnaRecvRunning = true
 	aFav.dlnaRecvGen = 7
+	aFav.dlnaPositionMu.Lock()
+	aFav.dlnaRecvActiveGen = aFav.dlnaRecvGen
+	aFav.dlnaActiveMediaGen = 1
+	aFav.dlnaPositionMu.Unlock()
 	t.Cleanup(func() {
 		aFav.stopDLNAGuardProxy()
 		aFav.closePlayerSession()

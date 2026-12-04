@@ -9795,6 +9795,11 @@ func (a *app) reportDLNAReceivedAudio(volumeChanged, muteChanged bool) {
 
 func (a *app) setReceivedTransportState(state string) {
 	if a.player.sessionActive && a.player.dlnaMediaGen != 0 && a.isCurrentDLNAReceivedMedia() && a.dlnaRecv != nil {
+		if a.dlnaDeferRecvState {
+			a.dlnaDeferredRecvState = state
+			a.dlnaDeferredRecvMediaGen = a.player.dlnaMediaGen
+			return
+		}
 		a.dlnaRecv.SetTransportStateForMedia(a.player.dlnaMediaGen, state)
 	}
 }
@@ -9878,161 +9883,15 @@ func (a *app) startDLNAReceiver() {
 			return pos, dur
 		}
 	}
-	if a.dlnaRecv.MediaDurationProvider == nil {
-		a.dlnaRecv.MediaDurationProvider = func(mediaGen uint64) time.Duration {
-			a.dlnaPositionMu.Lock()
-			defer a.dlnaPositionMu.Unlock()
-			if a.dlnaRecvActiveGen == 0 || a.dlnaActiveMediaGen != mediaGen {
-				return 0
-			}
-			return time.Duration(a.dlnaDurNano.Load())
-		}
-	}
-	a.dlnaRecv.OnReceive = func(media dlna.ReceivedMedia) {
-		seek := media.Action == "Seek"
+	a.dlnaRecv.MediaDurationProvider = func(mediaGen uint64) time.Duration {
 		a.dlnaPositionMu.Lock()
-		if a.dlnaRecvActiveGen != myGen {
-			a.dlnaPositionMu.Unlock()
-			return
+		defer a.dlnaPositionMu.Unlock()
+		if a.dlnaRecvActiveGen != myGen || a.dlnaActiveMediaGen != mediaGen {
+			return 0
 		}
-		a.dlnaActiveMediaGen = media.MediaGen
-		switch media.Action {
-		case "Seek":
-			// Publish the target before the SOAP handler acknowledges the command.
-			a.dlnaSeekSeq++
-			a.dlnaPendingSeekCount.Add(1)
-			a.dlnaPosNano.Store(int64(media.Position))
-			a.dlnaPosKnown.Store(true)
-		case "SetAVTransportURI", "Stop":
-			a.dlnaSeekSeq++
-			a.dlnaVolumeSeq++
-			a.dlnaMuteSeq++
-			a.resetDLNAReceivedPositionLocked()
-		case "SetVolume":
-			a.dlnaVolumeSeq++
-		case "SetMute":
-			a.dlnaMuteSeq++
-		}
-		seekSeq := a.dlnaSeekSeq
-		volSeq, muteSeq := a.dlnaVolumeSeq, a.dlnaMuteSeq
-		a.dlnaPositionMu.Unlock()
-
-		a.dispatchTo(winScopePlayer, func() {
-			if seek {
-				defer a.dlnaPendingSeekCount.Add(-1)
-			}
-			if !a.dlnaRecvRunning || a.dlnaRecvGen != myGen {
-				return
-			}
-			switch media.Action {
-			case "SetAVTransportURI", "Play":
-				play := media.Action == "Play"
-				if !play {
-					a.clearDLNAPendingSeek()
-					a.resetDLNAReceivedPosition()
-				}
-				u := strings.TrimSpace(media.URL)
-				if u == "" {
-					if !play {
-						if a.player.dlnaMediaGen < media.MediaGen {
-							a.clearDLNAReceivedMedia(seekSeq)
-						}
-						return
-					}
-					u = a.dlnaLastReceivedURL
-				}
-				if u == "" {
-					return
-				}
-				sameMedia := u == a.dlnaLastReceivedURL
-				title := strings.TrimSpace(media.Title)
-				if title == "" && play && sameMedia {
-					title = a.dlnaLastReceivedTitle
-				}
-				if title == "" {
-					title = "接收投屏内容"
-				}
-				attached := a.activePlayerAttached() && a.player.videoAttachedURL == u
-				if play && sameMedia && a.player.sessionActive && a.isCurrentDLNAReceivedMedia() &&
-					a.player.dlnaMediaGen == media.MediaGen && (attached || a.player.loading) {
-					a.setPlayerPlaying(true)
-					return
-				}
-				if a.dlnaPendingSeek != nil && !a.hasDLNAPendingSeekFor(myGen, media.MediaGen) {
-					a.clearDLNAPendingSeek()
-				}
-				a.dlnaLastReceivedURL = u
-				a.dlnaLastReceivedTitle = title
-				ch := model.Channel{
-					model.KeyName:               title,
-					model.KeyURL:                u,
-					model.KeyGroupTitle:         "DLNA 接收",
-					model.KeySkipGlobalHeaders:  "1",
-					model.KeyForceBuiltinPlayer: "1",
-				}
-				ch.EnsureKey()
-				a.openPlayerChannel("", ch, []model.Channel{ch}, nil, 0, play, &media)
-				if !play {
-					recvPrefix := i18n.T(a.settings.language, "已接收投屏：「")
-					a.setNotice(recvPrefix+title+playerClosingQuote(recvPrefix), false)
-				}
-			case "Pause":
-				if a.player.sessionActive && a.player.dlnaMediaGen == media.MediaGen && a.isCurrentDLNAReceivedMedia() {
-					a.setPlayerPlaying(false)
-				}
-			case "Stop":
-				if a.player.dlnaMediaGen < media.MediaGen {
-					a.clearDLNAReceivedMedia(seekSeq)
-				}
-			case "SetVolume":
-				a.dlnaPositionMu.Lock()
-				current := a.dlnaVolumeSeq == volSeq
-				a.dlnaPositionMu.Unlock()
-				if !current || a.player.dlnaMediaGen != media.MediaGen || !a.isCurrentDLNAReceivedMedia() {
-					return
-				}
-				v := float64(media.Volume) / 100.0
-				a.player.volume = min(1, max(0, v))
-				a.applyPlayerAudio(true, false)
-			case "SetMute":
-				a.dlnaPositionMu.Lock()
-				current := a.dlnaMuteSeq == muteSeq
-				a.dlnaPositionMu.Unlock()
-				if !current || a.player.dlnaMediaGen != media.MediaGen || !a.isCurrentDLNAReceivedMedia() {
-					return
-				}
-				a.player.muted = media.Muted
-				a.applyPlayerAudio(false, true)
-			case "Seek":
-				a.dlnaPositionMu.Lock()
-				stale := a.dlnaSeekSeq != seekSeq
-				a.dlnaPositionMu.Unlock()
-				if stale {
-					return
-				}
-				u := strings.TrimSpace(media.URL)
-				if u == "" {
-					u = a.dlnaLastReceivedURL
-				}
-				if u == "" {
-					return
-				}
-				pos := media.Position
-				sameGen := a.isCurrentDLNAReceivedMedia() && a.player.dlnaMediaGen == media.MediaGen
-				if sameGen && a.activePlayerAttached() {
-					a.clearPlayerABLoopOutside(pos)
-					a.seekPlayer(pos, a.effectivePlayerDuration(), false)
-				} else if sameGen {
-					a.reportDLNAReceivedPosition(pos, a.player.knownDuration)
-					a.setDLNAPendingSeek(myGen, media.MediaGen, pos)
-					a.queuePlayerSeek(pos)
-					a.applyPlayerSeek(a.player.pendingSeek, a.player.knownDuration)
-				} else {
-					a.setDLNAPendingSeek(myGen, media.MediaGen, pos)
-				}
-			}
-		})
+		return time.Duration(a.dlnaDurNano.Load())
 	}
+	a.dlnaRecv.OnReceive = a.dlnaReceiverOnReceive(myGen)
 	a.dlnaPositionMu.Lock()
 	a.dlnaRecvActiveGen = myGen
 	a.dlnaPositionMu.Unlock()
@@ -10116,8 +9975,10 @@ func (a *app) stopDLNAReceiver() {
 	a.dlnaSeekSeq++
 	a.dlnaVolumeSeq++
 	a.dlnaMuteSeq++
+	dlnaPendingRenderings.Delete(a)
 	a.resetDLNAReceivedPositionLocked()
 	a.dlnaPositionMu.Unlock()
+	a.stopDLNAGuardProxy()
 	if a.dlnaRecv != nil {
 		_ = a.dlnaRecv.Stop()
 	}

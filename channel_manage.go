@@ -3428,6 +3428,9 @@ func (a *app) prepareDLNAReplayGuard(ch model.Channel, rawURL string) (string, *
 	if a.isCurrentDLNAReceivedOrGuardedMedia() && a.ownsDLNAGuardProxyURL(raw) {
 		return raw, nil, true
 	}
+	if a.dlnaRecv != nil && a.dlnaRecv.OwnsUploadedMediaURL(raw) {
+		return raw, nil, true
+	}
 	parsed, err := url.Parse(raw)
 	if err != nil || parsed.Opaque != "" {
 		return "", nil, false
@@ -3472,6 +3475,9 @@ func (a *app) guardDLNAHistoryReplayChannel(ch model.Channel) (model.Channel, bo
 	raw := strings.TrimSpace(ch[model.KeyURL])
 	if raw == "" {
 		return ch, false
+	}
+	if a.dlnaRecv != nil && a.dlnaRecv.OwnsUploadedMediaURL(raw) {
+		return ch, true
 	}
 	parsed, err := url.Parse(raw)
 	if err != nil || parsed.Opaque != "" {

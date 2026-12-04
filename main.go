@@ -1921,9 +1921,13 @@ type app struct {
 	userProxies           []model.UserProxy
 	netStatus             netx.NetworkStatus
 	netStatusRequest      uint64
-	dlnaRecvRunning       bool
-	dlnaRecvGen           uint64
-	dlnaPositionMu        sync.Mutex
+	dlnaRecvRunning          bool
+	dlnaRecvGen              uint64
+	dlnaCastOpenMu           sync.Mutex // lock order: receiver cmdLock -> dlnaCastOpenMu -> dlnaPositionMu
+	dlnaDeferRecvState       bool       // UI thread only: defer setReceivedTransportState while holding dlnaCastOpenMu
+	dlnaDeferredRecvState    string
+	dlnaDeferredRecvMediaGen uint64
+	dlnaPositionMu           sync.Mutex
 	dlnaRecvActiveGen     uint64 // guarded by dlnaPositionMu
 	dlnaActiveMediaGen    uint64 // guarded by dlnaPositionMu
 	dlnaSeekSeq           uint64 // guarded by dlnaPositionMu

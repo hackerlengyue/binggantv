@@ -102,9 +102,14 @@ var ErrSSDPPortInUse = errors.New("SSDP 端口 1900 已被占用，请重新尝�
 // ReceivedMedia is the receiver's current playback state when an action arrives.
 // Action is the UPnP action name. Position is the requested playback position.
 // HasRenderingState marks Volume (0–100) and Muted as receiver state.
+// LocalURL is populated only for media uploaded directly to this receiver and
+// carries the receiver-owned local URL (loopback on wildcard/loopback binds, or
+// the exact bound listener address on interface-specific binds), while URL
+// keeps the LAN address returned to the sender.
 type ReceivedMedia struct {
 	Title             string
 	URL               string
+	LocalURL          string
 	Action            string
 	Volume            int
 	Muted             bool
@@ -132,6 +137,9 @@ type Receiver struct {
 	// local video file upload it to the receiver, which serves it back on the
 	// LAN and starts playback. A non-positive value uses the 512 MiB default.
 	MaxUploadBytes int64
+	// ListenFunc optionally overrides how Start opens the HTTP TCP listener.
+	// Production leaves it nil so Start binds ListenAddr directly.
+	ListenFunc func(ctx context.Context, addr string) (net.Listener, error)
 
 	// uploadIdleTimeout and uploadTotalTimeout tune the upload read deadlines.
 	// Zero values select the production defaults; tests set them before Start.
@@ -173,12 +181,13 @@ type receiverShutdown struct {
 }
 
 type receiverRun struct {
-	ctx         context.Context
-	server      *http.Server
-	httpAddr    *net.TCPAddr
-	ssdpMu      sync.Mutex
-	ssdp        []ssdpListener
-	ssdpChanged chan struct{}
+	ctx             context.Context
+	server          *http.Server
+	httpAddr        *net.TCPAddr
+	localLoopbackIP net.IP
+	ssdpMu          sync.Mutex
+	ssdp            []ssdpListener
+	ssdpChanged     chan struct{}
 	// ssdpRefresh wakes the multicast interface watcher for an immediate scan
 	// instead of waiting for the slow fallback tick.
 	ssdpRefresh chan struct{}
@@ -294,6 +303,9 @@ func (r *Receiver) Start(ctx context.Context) (addr string, err error) {
 	}
 	listen := r.listen
 	if listen == nil {
+		listen = r.ListenFunc
+	}
+	if listen == nil {
 		listen = func(ctx context.Context, addr string) (net.Listener, error) {
 			return (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
 		}
@@ -328,10 +340,17 @@ func (r *Receiver) Start(ctx context.Context) (addr string, err error) {
 		downloadIdle = defaultDownloadIdleTimeout
 	}
 	lifetime, cancel := context.WithCancel(ctx)
+	localLoopbackIP := net.IPv4(127, 0, 0, 1)
+	if host, _, splitErr := net.SplitHostPort(addr); splitErr == nil {
+		if parsedHost, parseErr := netip.ParseAddr(host); parseErr == nil && parsedHost.Is6() && !parsedHost.Is4In6() && parsedHost.IsUnspecified() {
+			localLoopbackIP = net.IPv6loopback
+		}
+	}
 	run := &receiverRun{
 		ctx:                   lifetime,
 		mediaSequence:         &r.mediaSequence,
 		httpAddr:              listener.Addr().(*net.TCPAddr),
+		localLoopbackIP:       localLoopbackIP,
 		cancel:                cancel,
 		udn:                   r.id,
 		friendlyName:          name,
@@ -802,6 +821,66 @@ func (run *receiverRun) uploadAddress(r *http.Request) string {
 	return run.addressFor(firstSSDPInterfaceIP(ssdpInterfaces()), nil)
 }
 
+// localMediaAddress returns the local TCP host:port that connects back to this
+// receiver's own HTTP listener. Wildcard binds (0.0.0.0 / ::) map to loopback
+// on the same port so local playback works even when the sender uploaded over
+// an IPv4 link-local interface; interface-specific binds keep their exact bound
+// address because loopback would not reach this listener.
+func (run *receiverRun) localMediaAddress() string {
+	if run == nil || run.httpAddr == nil {
+		return ""
+	}
+	addr := *run.httpAddr
+	if addr.IP == nil || addr.IP.IsUnspecified() {
+		if run.localLoopbackIP != nil {
+			addr.IP = run.localLoopbackIP
+		} else if addr.IP != nil && addr.IP.To4() == nil {
+			addr.IP = net.IPv6loopback
+		} else {
+			addr.IP = net.IPv4(127, 0, 0, 1)
+		}
+		addr.Zone = ""
+	}
+	if addr.Zone != "" {
+		return net.JoinHostPort(addr.IP.String()+"%25"+addr.Zone, strconv.Itoa(addr.Port))
+	}
+	return addr.String()
+}
+
+func (run *receiverRun) localMediaURL(token string) string {
+	if token == "" {
+		return ""
+	}
+	addr := run.localMediaAddress()
+	if addr == "" {
+		return ""
+	}
+	return "http://" + addr + mediaServePrefix + token
+}
+
+// OwnsUploadedMediaURL reports whether rawURL is the exact local playback URL
+// for the media file currently hosted by this running receiver.
+func (r *Receiver) OwnsUploadedMediaURL(rawURL string) bool {
+	if r == nil || rawURL == "" {
+		return false
+	}
+	r.mu.Lock()
+	run := r.run
+	r.mu.Unlock()
+	if run == nil {
+		return false
+	}
+	run.pushedMu.RLock()
+	pushed := run.pushed
+	stopped := run.stopped()
+	run.pushedMu.RUnlock()
+	if stopped || pushed == nil {
+		return false
+	}
+	want := run.localMediaURL(pushed.token)
+	return want != "" && rawURL == want
+}
+
 // pushedMedia is a local file a sender streamed to the receiver, served back
 // on /media/<token>.
 type pushedMedia struct {
@@ -920,10 +999,11 @@ func (run *receiverRun) handleMediaUpload(w http.ResponseWriter, r *http.Request
 
 	pushed := &pushedMedia{token: token, path: path, ext: ext, title: title, size: written}
 	mediaURL := "http://" + run.uploadAddress(r) + mediaServePrefix + token
+	localURL := run.localMediaURL(token)
 	// Installing the file and notifying the app are one serialized step: until
 	// this upload's callback has run, no later upload can replace and unlink
 	// the file the callback is about to announce.
-	if !run.publishPushedMedia(pushed, mediaURL) {
+	if !run.publishPushedMedia(pushed, mediaURL, localURL) {
 		run.removeOrDefer(path)
 		http.Error(w, "接收服务已停止", http.StatusServiceUnavailable)
 		return
@@ -938,7 +1018,7 @@ func (run *receiverRun) handleMediaUpload(w http.ResponseWriter, r *http.Request
 // the app while holding publishMu, so uploads publish in replacement order and
 // an older upload can never announce a URL a newer upload already unlinked.
 // It reports false when the run stopped before publication.
-func (run *receiverRun) publishPushedMedia(pushed *pushedMedia, mediaURL string) bool {
+func (run *receiverRun) publishPushedMedia(pushed *pushedMedia, mediaURL, localURL string) bool {
 	run.publishMu.Lock()
 	defer run.publishMu.Unlock()
 	run.pushedMu.Lock()
@@ -955,7 +1035,7 @@ func (run *receiverRun) publishPushedMedia(pushed *pushedMedia, mediaURL string)
 	if previous != nil {
 		run.removeOrDefer(previous.path)
 	}
-	run.notifyPushedMedia(pushed, mediaURL)
+	run.notifyPushedMedia(pushed, mediaURL, localURL)
 	return true
 }
 
@@ -1224,7 +1304,7 @@ func (run *receiverRun) clearPushedMedia() {
 // and tells the app to start playing it. The SOAP command lock keeps the
 // callback ordered with SOAP-driven events, and the current-entry check keeps
 // a superseded upload from ever being announced.
-func (run *receiverRun) notifyPushedMedia(pushed *pushedMedia, mediaURL string) {
+func (run *receiverRun) notifyPushedMedia(pushed *pushedMedia, mediaURL, localURL string) {
 	run.lockCommands()
 	defer run.unlockCommands()
 	// Re-check under pushedMu (the same lock that guards the pushed file) and
@@ -1242,6 +1322,7 @@ func (run *receiverRun) notifyPushedMedia(pushed *pushedMedia, mediaURL string) 
 	run.media = ReceivedMedia{
 		Title:             pushed.title,
 		URL:               mediaURL,
+		LocalURL:          localURL,
 		Volume:            run.media.Volume,
 		Muted:             run.media.Muted,
 		HasRenderingState: run.media.HasRenderingState,
@@ -1926,6 +2007,7 @@ func (run *receiverRun) applyAction(action string, args map[string]string) (resp
 		metadata := sanitizeCurrentURIMetaData(args["CurrentURIMetaData"])
 		run.advanceMediaGen()
 		run.media.URL = uri
+		run.media.LocalURL = ""
 		run.media.Title = metadataTitle(metadata)
 		run.media.Position = 0
 		run.duration = 0

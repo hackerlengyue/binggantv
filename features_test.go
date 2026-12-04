@@ -465,7 +465,8 @@ func TestDLNAReceiverAndControllerIntegration(t *testing.T) {
 		t.Fatalf("dlna cast failed: %v", err)
 	}
 	drainDispatchUntil(t, dispatchCh, 3*time.Second, func() bool {
-		return a.player.channel != nil && a.player.channel.URL() == "http://live.example/cast.m3u8"
+		return a.player.channel != nil && a.dlnaLastReceivedURL == "http://live.example/cast.m3u8" &&
+			a.ownsDLNAGuardProxyURL(a.player.channel.URL())
 	})
 	if a.player.channel.Name() != "投屏测试频道" {
 		t.Fatalf("expected received title 投屏测试频道, got %q", a.player.channel.Name())
