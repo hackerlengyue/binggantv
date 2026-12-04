@@ -73,6 +73,26 @@ struct TapStorage {
     }
 }
 
+/// Compatibility overloads bridging macOS 15 (`Unmanaged<MTAudioProcessingTap>?`)
+/// and macOS 26+ (`MTAudioProcessingTap?`) SDK annotations for `MTAudioProcessingTapCreate`.
+private func createAudioProcessingTap(
+    _ callbacks: inout MTAudioProcessingTapCallbacks,
+    _ create: (CFAllocator?, UnsafePointer<MTAudioProcessingTapCallbacks>, MTAudioProcessingTapCreationFlags, UnsafeMutablePointer<MTAudioProcessingTap?>) -> OSStatus
+) -> MTAudioProcessingTap? {
+    var tap: MTAudioProcessingTap?
+    let status = create(kCFAllocatorDefault, &callbacks, kMTAudioProcessingTapCreationFlag_PostEffects, &tap)
+    return status == noErr ? tap : nil
+}
+
+private func createAudioProcessingTap(
+    _ callbacks: inout MTAudioProcessingTapCallbacks,
+    _ create: (CFAllocator?, UnsafePointer<MTAudioProcessingTapCallbacks>, MTAudioProcessingTapCreationFlags, UnsafeMutablePointer<Unmanaged<MTAudioProcessingTap>?>) -> OSStatus
+) -> MTAudioProcessingTap? {
+    var tap: Unmanaged<MTAudioProcessingTap>?
+    let status = create(kCFAllocatorDefault, &callbacks, kMTAudioProcessingTapCreationFlag_PostEffects, &tap)
+    return status == noErr ? tap?.takeRetainedValue() : nil
+}
+
 /// Each track owns a tap with its own prepared format and shared atomic gain.
 final class VolumeBoostTap {
     let audioTap: MTAudioProcessingTap
@@ -87,16 +107,10 @@ final class VolumeBoostTap {
             unprepare: volumeBoostTapUnprepare,
             process: volumeBoostTapProcess
         )
-        var tap: MTAudioProcessingTap?
-        let status = withExtendedLifetime(gain) {
-            MTAudioProcessingTapCreate(
-                kCFAllocatorDefault,
-                &callbacks,
-                kMTAudioProcessingTapCreationFlag_PostEffects,
-                &tap
-            )
+        let tap = withExtendedLifetime(gain) {
+            createAudioProcessingTap(&callbacks, MTAudioProcessingTapCreate)
         }
-        guard status == noErr, let tap else { return nil }
+        guard let tap else { return nil }
         audioTap = tap
     }
 }
