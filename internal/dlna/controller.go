@@ -8,6 +8,7 @@ import (
 	"log"
 	"maps"
 	"net"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"sync"
@@ -56,6 +57,11 @@ var (
 	// relays. Queuing another entry would force one that may still be playing to
 	// close, so the preload is rejected instead.
 	ErrPreloadQueueFull = errors.New("设备暂不支持查询当前曲目，已达到预加载保留上限")
+	// ErrStaleTrack reports that a playback command bound with
+	// WithExpectedTrackURI arrived after the active cast had already advanced
+	// to a different track, so the command was rejected before reaching the
+	// renderer.
+	ErrStaleTrack = errors.New("投屏曲目已切换，定位请求已取消")
 
 	claimMu          sync.Mutex
 	claimedDeviceIDs = make(map[string]struct{})
@@ -125,8 +131,10 @@ type Controller struct {
 	closeCtx       context.Context
 	cancelClose    context.CancelFunc
 	stopping       *inFlightStop
-	pollInterval   time.Duration
-	onExternalStop func(castID uint64)
+	pollInterval     time.Duration
+	onExternalStop   func(castID uint64)
+	onPositionUpdate func(castID uint64, pos PositionInfo)
+	positionEpoch    uint64 // monotonic ordering epoch for Cast/Seek/SetNext vs polled PositionInfo, guarded by mu
 
 	// The command gate orders SOAP calls and protects the active session.
 	// Holding it across teardown keeps a stale Stop from interrupting a new cast.
@@ -242,12 +250,17 @@ type sessionResources struct {
 	// relayMu guards the session's LAN relays. A relay is closed only once the
 	// renderer is confirmed to have left it (or the session ends): the renderer
 	// can still be playing a SetNext queue entry when the next one is queued.
-	relayMu        sync.Mutex
-	activeRelay    *relayHandle   // relay backing the entry that was cast
-	promotedRelay  *relayHandle   // queued relay the renderer has advanced to
-	nextRelay      *relayHandle   // relay backing the queued SetNextAVTransportURI entry
-	nextURI        string         // renderer URI served by nextRelay
-	retainedRelays []*relayHandle // queued relays whose transition could not be confirmed
+	relayMu            sync.Mutex
+	closed             bool
+	activeRelay        *relayHandle   // relay backing the entry that was cast
+	promotedRelay      *relayHandle   // queued relay the renderer has advanced to
+	nextRelay          *relayHandle   // relay backing the queued SetNextAVTransportURI entry
+	nextURI            string         // renderer URI served by nextRelay
+	nextAmbiguous      bool           // nextRelay was installed after an ambiguous SetNext outcome
+	ambiguousPrevRelay *relayHandle   // prior queued relay kept when an ambiguous timeout hits retention cap
+	ambiguousPrevURI   string         // renderer URI served by ambiguousPrevRelay
+	queuedTrackURI     string         // renderer URI last queued via SetNext (relayed or direct)
+	retainedRelays     []*relayHandle // queued relays whose transition could not be confirmed
 
 	// openHomeEntryID is the playlist entry a cast inserted on an OpenHome
 	// renderer, so teardown removes only that entry instead of clearing the
@@ -285,13 +298,63 @@ func (r *sessionResources) queuedRelay() (*relayHandle, string) {
 	return r.nextRelay, r.nextURI
 }
 
+// queuedRelayState returns the queued SetNext relay, its URI, and whether it
+// was retained after an ambiguous SetNext outcome.
+func (r *sessionResources) queuedRelayState() (*relayHandle, string, bool) {
+	if r == nil {
+		return nil, "", false
+	}
+	r.relayMu.Lock()
+	defer r.relayMu.Unlock()
+	return r.nextRelay, r.nextURI, r.nextAmbiguous
+}
+
+// markQueuedRelayAmbiguous flags the current queued relay as ambiguous without
+// closing it (for example, when a direct-URL SetNext times out while a prior
+// relayed entry is still queued).
+func (r *sessionResources) markQueuedRelayAmbiguous() {
+	if r == nil {
+		return
+	}
+	r.relayMu.Lock()
+	if !r.closed && r.nextRelay != nil {
+		r.nextAmbiguous = true
+	}
+	r.relayMu.Unlock()
+}
+
+// ambiguousPreviousRelay returns the prior queued relay preserved in the
+// bounded overflow slot after an ambiguous SetNext at retention cap, if any.
+func (r *sessionResources) ambiguousPreviousRelay() (*relayHandle, string) {
+	if r == nil {
+		return nil, ""
+	}
+	r.relayMu.Lock()
+	defer r.relayMu.Unlock()
+	return r.ambiguousPrevRelay, r.ambiguousPrevURI
+}
+
+// retireAmbiguousPrevious closes and clears the preserved ambiguous previous
+// relay once the renderer confirms it is neither playing nor queued.
+func (r *sessionResources) retireAmbiguousPrevious() {
+	if r == nil {
+		return
+	}
+	r.relayMu.Lock()
+	prev := r.ambiguousPrevRelay
+	r.ambiguousPrevRelay = nil
+	r.ambiguousPrevURI = ""
+	r.relayMu.Unlock()
+	prev.close()
+}
+
 // promoteQueuedRelay records that the renderer advanced to the queued entry.
 // Every relay the renderer has left (the initially cast one, any previously
-// promoted entry, and every retained relay whose transition stayed unconfirmed
-// earlier) is closed; the promoted relay itself stays open. Once the renderer
-// is confirmed on the queued entry, no retained relay can still be playing, so
-// keeping them would leak LAN relay servers and permanently consume the
-// retention budget.
+// promoted entry, any ambiguous previous relay, and every retained relay whose
+// transition stayed unconfirmed earlier) is closed; the promoted relay itself
+// stays open. Once the renderer is confirmed on the queued entry, no retained
+// relay can still be playing, so keeping them would leak LAN relay servers and
+// permanently consume the retention budget.
 func (r *sessionResources) promoteQueuedRelay() {
 	if r == nil {
 		return
@@ -303,18 +366,78 @@ func (r *sessionResources) promoteQueuedRelay() {
 	}
 	previous := r.promotedRelay
 	active := r.activeRelay
+	ambigPrev := r.ambiguousPrevRelay
 	retained := r.retainedRelays
 	r.promotedRelay = r.nextRelay
 	r.activeRelay = nil
 	r.nextRelay = nil
 	r.nextURI = ""
+	r.nextAmbiguous = false
+	r.ambiguousPrevRelay = nil
+	r.ambiguousPrevURI = ""
+	r.queuedTrackURI = ""
 	r.retainedRelays = nil
 	r.relayMu.Unlock()
 	previous.close()
 	active.close()
+	ambigPrev.close()
 	for _, handle := range retained {
 		handle.close()
 	}
+}
+
+// promoteMatchingRelay promotes whichever tracked candidate relay (queued or
+// ambiguous-previous) matches trackURI under normalized URI comparison and
+// reports whether a promotion occurred. Promoting ambiguousPrevRelay keeps
+// nextRelay open because the renderer may have advanced to the previous item
+// while also installing nextRelay as its new NextURI.
+func (r *sessionResources) promoteMatchingRelay(trackURI string) bool {
+	if r == nil || positionProbeInconclusive(trackURI) {
+		return false
+	}
+	r.relayMu.Lock()
+	if r.nextRelay != nil && SameMediaURI(trackURI, r.nextURI) {
+		previous := r.promotedRelay
+		active := r.activeRelay
+		ambigPrev := r.ambiguousPrevRelay
+		retained := r.retainedRelays
+		r.promotedRelay = r.nextRelay
+		r.activeRelay = nil
+		r.nextRelay = nil
+		r.nextURI = ""
+		r.nextAmbiguous = false
+		r.ambiguousPrevRelay = nil
+		r.ambiguousPrevURI = ""
+		r.queuedTrackURI = ""
+		r.retainedRelays = nil
+		r.relayMu.Unlock()
+		previous.close()
+		active.close()
+		ambigPrev.close()
+		for _, handle := range retained {
+			handle.close()
+		}
+		return true
+	}
+	if r.ambiguousPrevRelay != nil && SameMediaURI(trackURI, r.ambiguousPrevURI) {
+		previous := r.promotedRelay
+		active := r.activeRelay
+		retained := r.retainedRelays
+		r.promotedRelay = r.ambiguousPrevRelay
+		r.activeRelay = nil
+		r.ambiguousPrevRelay = nil
+		r.ambiguousPrevURI = ""
+		r.retainedRelays = nil
+		r.relayMu.Unlock()
+		previous.close()
+		active.close()
+		for _, handle := range retained {
+			handle.close()
+		}
+		return true
+	}
+	r.relayMu.Unlock()
+	return false
 }
 
 // retainQueuedRelay keeps a queued relay whose transition could not be
@@ -337,6 +460,7 @@ func (r *sessionResources) retainQueuedRelay() error {
 	}
 	r.nextRelay = nil
 	r.nextURI = ""
+	r.nextAmbiguous = false
 	r.retainedRelays = append(r.retainedRelays, handle)
 	return nil
 }
@@ -352,6 +476,46 @@ func (r *sessionResources) retainedCount() int {
 	return len(r.retainedRelays)
 }
 
+// keepAmbiguousRelay installs handle as the ambiguous queued relay while
+// preserving previous (when still queued) either in retainedRelays or, if the
+// retention cap is already full, in the single bounded ambiguousPrevRelay slot
+// so a timed-out SetNext never kills a prior relay the renderer may still need.
+func (r *sessionResources) keepAmbiguousRelay(previous, handle *relayHandle, uri string) {
+	if r == nil {
+		handle.close()
+		return
+	}
+	r.relayMu.Lock()
+	if r.closed {
+		r.relayMu.Unlock()
+		handle.close()
+		return
+	}
+	var displaced *relayHandle
+	if r.nextRelay != nil && r.nextRelay == previous {
+		if len(r.retainedRelays) < maxRetainedRelays {
+			r.retainedRelays = append(r.retainedRelays, r.nextRelay)
+		} else if r.ambiguousPrevRelay == nil {
+			r.ambiguousPrevRelay = r.nextRelay
+			r.ambiguousPrevURI = r.nextURI
+		} else {
+			displaced = r.nextRelay
+		}
+	} else {
+		displaced = r.nextRelay
+	}
+	r.nextRelay = handle
+	r.nextURI = ""
+	if handle != nil {
+		r.nextURI = uri
+		r.nextAmbiguous = true
+	} else {
+		r.nextAmbiguous = false
+	}
+	r.relayMu.Unlock()
+	displaced.close()
+}
+
 // replaceNextRelay installs handle as the queued entry's relay, closing the
 // entry it supersedes. Callers confirm first that the renderer is not playing
 // that entry (see Controller.settleQueuedRelay).
@@ -361,14 +525,40 @@ func (r *sessionResources) replaceNextRelay(handle *relayHandle, uri string) {
 		return
 	}
 	r.relayMu.Lock()
+	if r.closed {
+		r.relayMu.Unlock()
+		handle.close()
+		return
+	}
 	previous := r.nextRelay
 	r.nextRelay = handle
 	r.nextURI = ""
+	r.nextAmbiguous = false
 	if handle != nil {
 		r.nextURI = uri
 	}
 	r.relayMu.Unlock()
 	previous.close()
+}
+
+func (r *sessionResources) setQueuedTrackURI(uri string) {
+	if r == nil {
+		return
+	}
+	r.relayMu.Lock()
+	if !r.closed {
+		r.queuedTrackURI = strings.TrimSpace(uri)
+	}
+	r.relayMu.Unlock()
+}
+
+func (r *sessionResources) queuedTrack() string {
+	if r == nil {
+		return ""
+	}
+	r.relayMu.Lock()
+	defer r.relayMu.Unlock()
+	return r.queuedTrackURI
 }
 
 func (r *sessionResources) setOpenHomeEntry(id uint64) {
@@ -399,15 +589,20 @@ func (r *sessionResources) closeRelay() {
 		return
 	}
 	r.relayMu.Lock()
-	active, promoted, next := r.activeRelay, r.promotedRelay, r.nextRelay
+	r.closed = true
+	active, promoted, next, ambigPrev := r.activeRelay, r.promotedRelay, r.nextRelay, r.ambiguousPrevRelay
 	retained := r.retainedRelays
-	r.activeRelay, r.promotedRelay, r.nextRelay = nil, nil, nil
+	r.activeRelay, r.promotedRelay, r.nextRelay, r.ambiguousPrevRelay = nil, nil, nil, nil
 	r.nextURI = ""
+	r.nextAmbiguous = false
+	r.ambiguousPrevURI = ""
+	r.queuedTrackURI = ""
 	r.retainedRelays = nil
 	r.relayMu.Unlock()
 	active.close()
 	promoted.close()
 	next.close()
+	ambigPrev.close()
 	for _, handle := range retained {
 		handle.close()
 	}
@@ -424,9 +619,13 @@ type castSession struct {
 	device      Device
 	key         string
 	stopRelay   func()
-	commandsCtx context.Context
-	resources   *sessionResources
-	stopOutcome *castStopOutcome
+	commandsCtx      context.Context
+	resources        *sessionResources
+	stopOutcome      *castStopOutcome
+	lastPosition     PositionInfo
+	hasLastPosition  bool
+	observedTrackURI string
+	trackAdvanced    bool
 }
 
 // recordStopOutcome publishes the session's terminal teardown result. The
@@ -571,12 +770,73 @@ func (c *Controller) SetOnExternalStop(fn func(castID uint64)) {
 	c.onExternalStop = fn
 }
 
+// SetOnPositionUpdate registers the callback invoked with the active cast ID
+// and polled renderer position whenever the casting monitor observes a
+// GetPositionInfo update. Pass nil to clear the callback.
+func (c *Controller) SetOnPositionUpdate(fn func(castID uint64, pos PositionInfo)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.onPositionUpdate = fn
+}
+
+// LastPosition returns the most recent PositionInfo polled for castID, if that
+// cast is still active and has produced at least one sample.
+func (c *Controller) LastPosition(castID uint64) (PositionInfo, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.active == nil || (castID != 0 && c.active.originID != castID) || !c.active.hasLastPosition {
+		return PositionInfo{}, false
+	}
+	return c.active.lastPosition, true
+}
+
+// PositionEpoch returns the controller's current monotonic ordering epoch. It
+// advances on Cast activation, successful Seek, and successful SetNext so UI
+// callbacks can ignore polled PositionInfo samples captured before a seek.
+func (c *Controller) PositionEpoch() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.positionEpoch
+}
+
+func (c *Controller) bumpPositionEpoch() uint64 {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.positionEpoch++
+	return c.positionEpoch
+}
+
+// QueuedStreamURL returns the renderer URI most recently queued on the active
+// cast via SetNext (whether relayed or direct), or "" if none is queued.
+func (c *Controller) QueuedStreamURL() string {
+	c.mu.Lock()
+	session := c.active
+	c.mu.Unlock()
+	if session == nil || session.resources == nil {
+		return ""
+	}
+	return session.resources.queuedTrack()
+}
+
 type expectedCastIDKey struct{}
+type expectedTrackURIKey struct{}
 
 // WithExpectedCastID binds a control command to the given cast session.
 // A zero ID rejects the command even if a new cast has since started.
 func WithExpectedCastID(ctx context.Context, castID uint64) context.Context {
 	return context.WithValue(ctx, expectedCastIDKey{}, castID)
+}
+
+// WithExpectedTrackURI binds a playback command (such as Seek) to the given
+// renderer track URI. Checked under the command gate before sending the SOAP
+// command, any observed move to a different track (under SameMediaURI) rejects
+// the command with ErrStaleTrack.
+func WithExpectedTrackURI(ctx context.Context, trackURI string) context.Context {
+	trackURI = strings.TrimSpace(trackURI)
+	if trackURI == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, expectedTrackURIKey{}, trackURI)
 }
 
 func (c *Controller) Cast(ctx context.Context, dev Device, title, streamURL string, headers map[string]string, enhanced bool, relay RelayFunc) (err error) {
@@ -795,11 +1055,57 @@ func (c *Controller) Pause(ctx context.Context) error {
 
 func (c *Controller) Seek(ctx context.Context, d time.Duration) error {
 	return c.runPlaybackCommand(ctx, func(ctx context.Context, dev Device) error {
-		if dev.usesOpenHomePlaylist() {
-			return c.client.openHomeSeekSecondAbsolute(ctx, dev.OpenHomePlaylistControlURL, d)
+		if expectedURI, ok := ctx.Value(expectedTrackURIKey{}).(string); ok && expectedURI != "" {
+			if curURI := c.currentObservedTrackURI(); curURI != "" && !SameMediaURI(curURI, expectedURI) {
+				return ErrStaleTrack
+			}
 		}
-		return c.client.SeekWithService(ctx, dev.AVTransportURL, dev.AVTransportService(), d)
+		var err error
+		if dev.usesOpenHomePlaylist() {
+			err = c.client.openHomeSeekSecondAbsolute(ctx, dev.OpenHomePlaylistControlURL, d)
+		} else {
+			err = c.client.SeekWithService(ctx, dev.AVTransportURL, dev.AVTransportService(), d)
+		}
+		if err == nil {
+			c.bumpPositionEpoch()
+		}
+		return err
 	})
+}
+
+func (c *Controller) currentObservedTrackURI() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.active == nil {
+		return ""
+	}
+	if !positionProbeInconclusive(c.active.observedTrackURI) {
+		return strings.TrimSpace(c.active.observedTrackURI)
+	}
+	if c.active.hasLastPosition && !positionProbeInconclusive(c.active.lastPosition.TrackURI) {
+		return strings.TrimSpace(c.active.lastPosition.TrackURI)
+	}
+	return strings.TrimSpace(c.status.StreamURL)
+}
+
+func (c *Controller) noteObservedTrackURI(session *castSession, trackURI string) {
+	trackURI = strings.TrimSpace(trackURI)
+	if session == nil || positionProbeInconclusive(trackURI) {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.active == nil || c.active.resources != session.resources {
+		return
+	}
+	prev := strings.TrimSpace(c.active.observedTrackURI)
+	if positionProbeInconclusive(prev) {
+		prev = strings.TrimSpace(c.status.StreamURL)
+	}
+	if !positionProbeInconclusive(prev) && !SameMediaURI(trackURI, prev) {
+		c.active.trackAdvanced = true
+	}
+	c.active.observedTrackURI = trackURI
 }
 
 func (c *Controller) SetVolume(ctx context.Context, volume int) error {
@@ -1257,25 +1563,42 @@ func (c *Controller) SetNext(ctx context.Context, title, rawURL string, headers 
 		// renderer is told about it. A conclusive probe either promoted the
 		// queued relay or found another track playing, so at this point no
 		// retained slot is needed.
-		if err := c.checkPreloadCapacity(session, previous, needsRetention); err != nil {
+		if err := c.checkPreloadCapacity(ctx, session, previous, needsRetention); err != nil {
 			detach()
 			handle.close()
 			return err
 		}
-		if err := c.client.SetNextAVTransportURIWithService(ctx, device.AVTransportURL, device.AVTransportService(), address, title); err != nil {
-			detach()
-			handle.close()
-			return err
-		}
+		// Detach the relay from the caller's command context before putting
+		// NextURI on the wire: if the SOAP call later times out or is canceled
+		// after reaching the renderer, the renderer may already have installed
+		// NextURI, so automatic context cancellation must not tear the relay down.
 		if !detach() {
-			// The caller's context canceled while the entry was being
-			// installed; the relay is already being torn down with it.
 			handle.close()
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
 			return context.Canceled
 		}
+		var gotConn, everWroteRequest atomic.Bool
+		soapCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			GetConn:      func(string) { gotConn.Store(true) },
+			WroteHeaders: func() { everWroteRequest.Store(true) },
+			WroteRequest: func(httptrace.WroteRequestInfo) { everWroteRequest.Store(true) },
+		})
+		if err := c.client.SetNextAVTransportURIWithService(soapCtx, device.AVTransportURL, device.AVTransportService(), address, title); err != nil {
+			if setNextDefinitivelyRejected(err, gotConn.Load(), everWroteRequest.Load()) {
+				handle.close()
+				return err
+			}
+			// Ambiguous failure after the request may have reached the renderer
+			// (such as a client-side deadline exceeded, plain HTTP 500 without
+			// SOAP fault, or post-redirect transport error): keep the candidate
+			// relay under bounded session ownership so a renderer that installed
+			// NextURI does not advance to a dead URL.
+			c.keepAmbiguousNextRelay(session, handle, address, previous)
+			return err
+		}
+		c.bumpPositionEpoch()
 		// Only retain the old entry once the renderer has accepted its
 		// replacement. Otherwise a rejected replacement would spend a slot
 		// while the old relay still backs the renderer's queued entry.
@@ -1295,6 +1618,7 @@ func (c *Controller) SetNext(ctx context.Context, title, rawURL string, headers 
 			c.settleReplacedQueuedRelay(ctx, session, previous, previousURI)
 		}
 		session.resources.replaceNextRelay(handle, address)
+		session.resources.setQueuedTrackURI(address)
 		if handle != nil && !c.sessionAlive(session) {
 			// The session was torn down while the SOAP call was in flight and
 			// may have closed the queued relay before it was registered.
@@ -1302,6 +1626,71 @@ func (c *Controller) SetNext(ctx context.Context, title, rawURL string, headers 
 		}
 		return nil
 	})
+}
+
+// setNextDefinitivelyRejected reports whether an error from
+// SetNextAVTransportURI proves the renderer did not install NextURI: either
+// the request failed before any HTTP headers or body bytes were written on any
+// hop, or the renderer explicitly answered with a UPnP SOAP Fault XML. Once a
+// request may have reached the renderer (everWroteRequest), plain non-2xx HTTP
+// responses (e.g. HTTP 500 after a side effect) and subsequent redirect or
+// transport errors are ambiguous and must retain the candidate relay.
+func setNextDefinitivelyRejected(err error, gotConn, everWroteRequest bool) bool {
+	if err == nil {
+		return false
+	}
+	var preSend *soapPreSendError
+	if errors.As(err, &preSend) {
+		return true
+	}
+	var fault *SOAPFault
+	if errors.As(err, &fault) {
+		return true
+	}
+	if everWroteRequest {
+		return false
+	}
+	var httpErr *soapHTTPError
+	if errors.As(err, &httpErr) {
+		// Receiving an HTTP status proves the request reached a server even if
+		// a custom RoundTripper bypassed httptrace callbacks.
+		return false
+	}
+	if errors.Is(err, errDisallowedLANHost) || errors.Is(err, errNoLANAddress) {
+		return true
+	}
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return true
+	}
+	if gotConn {
+		return true
+	}
+	return false
+}
+
+// keepAmbiguousNextRelay places a candidate SetNext relay whose SOAP outcome
+// was ambiguous (for example, timed out after request transmission) under
+// bounded session ownership without closing a previous queued relay that the
+// renderer may still have queued or started playing.
+func (c *Controller) keepAmbiguousNextRelay(session *castSession, handle *relayHandle, address string, previous *relayHandle) {
+	if !c.sessionAlive(session) {
+		handle.close()
+		return
+	}
+	session.resources.setQueuedTrackURI(address)
+	if handle == nil {
+		session.resources.markQueuedRelayAmbiguous()
+		return
+	}
+	session.resources.keepAmbiguousRelay(previous, handle, address)
+	if !c.sessionAlive(session) {
+		handle.close()
+	}
 }
 
 // startQueuedRelay starts the LAN relay for a queued SetNext entry. The
@@ -1340,12 +1729,14 @@ func (c *Controller) startQueuedRelay(ctx context.Context, rawURL string, header
 }
 
 // settleQueuedRelay compares the renderer's current track with the queued
-// SetNext URI. A matching URI promotes the relay to the playing entry. An
-// inconclusive probe tells the caller to retain the relay if SetNext succeeds.
-// A report of another URI leaves the queued relay for the post-call probe.
+// SetNext URI (and any preserved ambiguous previous relay). A matching URI
+// promotes that relay to the playing entry. An inconclusive probe tells the
+// caller to retain the relay if SetNext succeeds. A report of another URI
+// leaves the queued relay for the post-call probe.
 func (c *Controller) settleQueuedRelay(ctx context.Context, session *castSession) (bool, error) {
 	handle, uri := session.resources.queuedRelay()
-	if handle == nil || uri == "" {
+	ambig, _ := session.resources.ambiguousPreviousRelay()
+	if (handle == nil || uri == "") && ambig == nil {
 		return false, nil
 	}
 	info, err := c.client.GetPositionInfoWithService(ctx, session.device.AVTransportURL, session.device.AVTransportService())
@@ -1355,23 +1746,62 @@ func (c *Controller) settleQueuedRelay(ctx context.Context, session *castSession
 	if err != nil || positionProbeInconclusive(info.TrackURI) {
 		return true, nil
 	}
-	if strings.TrimSpace(info.TrackURI) == strings.TrimSpace(uri) {
-		session.resources.promoteQueuedRelay()
-	}
+	c.noteObservedTrackURI(session, info.TrackURI)
+	session.resources.promoteMatchingRelay(info.TrackURI)
 	return false, nil
 }
 
-// checkPreloadCapacity rejects a new SetNext entry whose installation would
-// require retaining the superseded queued relay beyond the retention cap.
-// needsRetention is the pre-call probe's verdict from settleQueuedRelay.
-func (c *Controller) checkPreloadCapacity(session *castSession, previous *relayHandle, needsRetention bool) error {
-	if previous == nil || !needsRetention || session.resources.retainedCount() < maxRetainedRelays {
+// checkPreloadCapacity rejects a new SetNext entry before touching the renderer
+// whenever installing or timing out on it would exceed the bounded retention
+// capacity or force closing an unconfirmed/ambiguous relay that the renderer
+// may still have queued or playing.
+func (c *Controller) checkPreloadCapacity(ctx context.Context, session *castSession, previous *relayHandle, needsRetention bool) error {
+	if ambig, ambigURI := session.resources.ambiguousPreviousRelay(); ambig != nil {
+		if !needsRetention && c.rendererConfirmsRelayRetired(ctx, session, ambigURI) {
+			session.resources.retireAmbiguousPrevious()
+		} else {
+			return ErrPreloadQueueFull
+		}
+	}
+	if previous == nil || session.resources.retainedCount() < maxRetainedRelays {
 		return nil
 	}
-	if current, _ := session.resources.queuedRelay(); current == previous {
+	current, currentURI, currentAmbiguous := session.resources.queuedRelayState()
+	if current != previous {
+		return nil
+	}
+	if needsRetention {
+		return ErrPreloadQueueFull
+	}
+	if currentAmbiguous && !c.rendererConfirmsRelayRetired(ctx, session, currentURI) {
 		return ErrPreloadQueueFull
 	}
 	return nil
+}
+
+// rendererConfirmsRelayRetired queries GetMediaInfo to check whether the
+// renderer conclusively reports both a current URI and a non-empty next URI
+// that differ from uri.
+func (c *Controller) rendererConfirmsRelayRetired(ctx context.Context, session *castSession, uri string) bool {
+	if positionProbeInconclusive(uri) || ctx.Err() != nil {
+		return false
+	}
+	media, err := c.client.GetMediaInfoWithService(ctx, session.device.AVTransportURL, session.device.AVTransportService())
+	if err != nil {
+		return false
+	}
+	curURI := strings.TrimSpace(media.CurrentURI)
+	nextURI := strings.TrimSpace(media.NextURI)
+	if !positionProbeInconclusive(curURI) {
+		c.noteObservedTrackURI(session, curURI)
+	}
+	if positionProbeInconclusive(curURI) || SameMediaURI(curURI, uri) {
+		return false
+	}
+	if positionProbeInconclusive(nextURI) || SameMediaURI(nextURI, uri) {
+		return false
+	}
+	return true
 }
 
 // settleReplacedQueuedRelay re-checks the renderer after a successful
@@ -1390,7 +1820,7 @@ func (c *Controller) settleReplacedQueuedRelay(ctx context.Context, session *cas
 	}
 	// A pre-call probe may already have promoted this relay.
 	current, currentURI := session.resources.queuedRelay()
-	if current != previous || currentURI != uri {
+	if current != previous || !SameMediaURI(currentURI, uri) {
 		return
 	}
 	info, err := c.client.GetPositionInfoWithService(ctx, session.device.AVTransportURL, session.device.AVTransportService())
@@ -1401,7 +1831,8 @@ func (c *Controller) settleReplacedQueuedRelay(ctx context.Context, session *cas
 		_ = session.resources.retainQueuedRelay()
 		return
 	}
-	if strings.TrimSpace(info.TrackURI) == strings.TrimSpace(uri) {
+	c.noteObservedTrackURI(session, info.TrackURI)
+	if SameMediaURI(info.TrackURI, uri) {
 		session.resources.promoteQueuedRelay()
 	}
 }
@@ -1619,6 +2050,7 @@ func (c *Controller) activate(request context.Context, id uint64, status CastSta
 	c.cancelCommands = cancel
 	c.cancelRequest = nil
 	c.status = status
+	c.positionEpoch++
 	// Watch for the renderer stopping the cast on its own (remote control,
 	// screensaver, standby) so relays and device claims do not outlive it.
 	c.startMonitorLocked()
@@ -2072,6 +2504,11 @@ func (c *Controller) monitorSession(monitor *castMonitor, interval time.Duration
 			return
 		}
 
+		var (
+			posUpdate   PositionInfo
+			hasPos      bool
+			onPosUpdate func(uint64, PositionInfo)
+		)
 		disconnected := false
 		if err != nil {
 			stoppedStreak = 0
@@ -2094,6 +2531,10 @@ func (c *Controller) monitorSession(monitor *castMonitor, interval time.Duration
 				stoppedStreak++
 			} else {
 				stoppedStreak = 0
+				if pos, ok := c.pollPositionInfoLocked(monitor); ok {
+					posUpdate, onPosUpdate = c.recordPositionInfoLocked(monitor, pos)
+					hasPos = onPosUpdate != nil
+				}
 			}
 		}
 		if disconnected || stoppedStreak >= 2 {
@@ -2109,6 +2550,9 @@ func (c *Controller) monitorSession(monitor *castMonitor, interval time.Duration
 			return
 		}
 		c.unlockCommands()
+		if hasPos && onPosUpdate != nil {
+			onPosUpdate(monitor.castID, posUpdate)
+		}
 		timer.Reset(delay)
 	}
 }
@@ -2164,6 +2608,134 @@ func (c *Controller) pollTransportStateLocked(monitor *castMonitor) (string, err
 	}
 	info, err := c.client.GetTransportInfoWithService(ctx, monitor.device.AVTransportURL, monitor.device.AVTransportService())
 	return info.CurrentTransportState, err
+}
+
+// pollPositionInfoLocked best-effort polls GetPositionInfo (and falls back to
+// GetMediaInfo when GetPositionInfo faults, TrackURI is absent, or
+// TrackDuration is still missing) while holding the command gate. Errors never
+// retire the cast.
+func (c *Controller) pollPositionInfoLocked(monitor *castMonitor) (PositionInfo, bool) {
+	if monitor.commandsCtx.Err() != nil || monitor.device.usesOpenHomePlaylist() || monitor.device.AVTransportURL == "" {
+		return PositionInfo{}, false
+	}
+	ctx, cancel := context.WithTimeout(monitor.commandsCtx, monitorPollTimeout)
+	defer cancel()
+	ctx = monitor.device.withPeerPin(ctx)
+
+	c.mu.Lock()
+	castURI := strings.TrimSpace(c.status.StreamURL)
+	prevURI := ""
+	sessionTrackAdvanced := false
+	if c.active != nil && c.active.requestID == monitor.requestID {
+		sessionTrackAdvanced = c.active.trackAdvanced
+		if !positionProbeInconclusive(c.active.observedTrackURI) {
+			prevURI = strings.TrimSpace(c.active.observedTrackURI)
+		} else if c.active.hasLastPosition {
+			prevURI = strings.TrimSpace(c.active.lastPosition.TrackURI)
+		}
+	}
+	if positionProbeInconclusive(prevURI) && castURI != "" {
+		prevURI = castURI
+	}
+	c.mu.Unlock()
+
+	pos, err := c.client.GetPositionInfoWithService(ctx, monitor.device.AVTransportURL, monitor.device.AVTransportService())
+	if err != nil {
+		if ctx.Err() != nil {
+			return PositionInfo{}, false
+		}
+		media, mErr := c.client.GetMediaInfoWithService(ctx, monitor.device.AVTransportURL, monitor.device.AVTransportService())
+		if mErr != nil {
+			return PositionInfo{}, false
+		}
+		curURI := strings.TrimSpace(media.CurrentURI)
+		if positionProbeInconclusive(curURI) && media.MediaDuration <= 0 {
+			return PositionInfo{}, false
+		}
+		out := PositionInfo{
+			TrackDuration:   media.MediaDuration,
+			RelTime:         0,
+			PositionUnknown: true,
+		}
+		if !positionProbeInconclusive(curURI) {
+			out.TrackURI = curURI
+			monitor.session.resources.promoteMatchingRelay(curURI)
+		}
+		return out, true
+	}
+
+	trackURI := strings.TrimSpace(pos.TrackURI)
+	posURIMissing := positionProbeInconclusive(trackURI)
+	if !posURIMissing {
+		monitor.session.resources.promoteMatchingRelay(trackURI)
+	}
+	// Retry GetMediaInfo whenever TrackURI is unidentified OR TrackDuration is
+	// still missing, so a track whose first GetMediaInfo failed or returned 0
+	// while initializing recovers its duration on subsequent polls.
+	needMediaFallback := posURIMissing || pos.TrackDuration <= 0
+	var mediaFallbackDur time.Duration
+	if needMediaFallback && ctx.Err() == nil {
+		if media, mErr := c.client.GetMediaInfoWithService(ctx, monitor.device.AVTransportURL, monitor.device.AVTransportService()); mErr == nil {
+			curURI := strings.TrimSpace(media.CurrentURI)
+			if posURIMissing && !positionProbeInconclusive(curURI) {
+				promoted := monitor.session.resources.promoteMatchingRelay(curURI)
+				trackChanged := !positionProbeInconclusive(prevURI) && !SameMediaURI(curURI, prevURI)
+				beyondInitialCast := !positionProbeInconclusive(castURI) && !SameMediaURI(curURI, castURI)
+				pos.TrackURI = curURI
+				trackURI = curURI
+				if trackChanged || promoted || beyondInitialCast || sessionTrackAdvanced {
+					// GetPositionInfo did not identify the track after the cast
+					// advanced past the initial URI, so its RelTime and
+					// TrackDuration may still belong to the previous track on
+					// both the first and every subsequent URI-less poll. Use
+					// only GetMediaInfo's duration and mark position unknown.
+					pos.RelTime = 0
+					pos.TrackDuration = media.MediaDuration
+					pos.PositionUnknown = true
+				} else if pos.TrackDuration <= 0 && media.MediaDuration > 0 {
+					pos.TrackDuration = media.MediaDuration
+				}
+			} else if pos.TrackDuration <= 0 && media.MediaDuration > 0 &&
+				(positionProbeInconclusive(curURI) || posURIMissing || SameMediaURI(curURI, trackURI)) {
+				pos.TrackDuration = media.MediaDuration
+			}
+			if media.MediaDuration > 0 {
+				mediaFallbackDur = media.MediaDuration
+			}
+		}
+	}
+	if posURIMissing && positionProbeInconclusive(trackURI) && sessionTrackAdvanced {
+		// Neither GetPositionInfo nor GetMediaInfo identified the current track
+		// after the cast already advanced past the initial URI. Never publish the
+		// unidentified GetPositionInfo's RelTime/TrackDuration as Track B's.
+		if mediaFallbackDur > 0 {
+			return PositionInfo{TrackDuration: mediaFallbackDur, PositionUnknown: true}, true
+		}
+		return PositionInfo{}, false
+	}
+	return pos, true
+}
+
+func (c *Controller) recordPositionInfoLocked(monitor *castMonitor, pos PositionInfo) (PositionInfo, func(uint64, PositionInfo)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.castRequestID != monitor.requestID || c.active == nil || c.active.requestID != monitor.requestID {
+		return PositionInfo{}, nil
+	}
+	pos.Epoch = c.positionEpoch
+	if !positionProbeInconclusive(pos.TrackURI) {
+		prev := strings.TrimSpace(c.active.observedTrackURI)
+		if positionProbeInconclusive(prev) {
+			prev = strings.TrimSpace(c.status.StreamURL)
+		}
+		if !positionProbeInconclusive(prev) && !SameMediaURI(pos.TrackURI, prev) {
+			c.active.trackAdvanced = true
+		}
+		c.active.observedTrackURI = strings.TrimSpace(pos.TrackURI)
+	}
+	c.active.lastPosition = pos
+	c.active.hasLastPosition = true
+	return pos, c.onPositionUpdate
 }
 
 // tryLockCommands acquires the command gate without blocking so the monitor

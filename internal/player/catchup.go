@@ -20,6 +20,7 @@ type LookBackProgram struct {
 	Title          string
 	Start          time.Time
 	End            time.Time
+	ProgressID     string
 }
 
 func (p LookBackProgram) ongoing(now time.Time) bool {
@@ -129,7 +130,7 @@ func (s *LookBackSession) NextFollowingProgram(now time.Time) (LookBackProgram, 
 // programme popped from FollowingPrograms survives time zone differences in
 // the stored instants.
 func sameLookBackProgram(a, b LookBackProgram) bool {
-	return a.Title == b.Title && a.Start.Equal(b.Start) && a.End.Equal(b.End)
+	return a.Title == b.Title && a.Start.Equal(b.Start) && a.End.Equal(b.End) && a.ProgressID == b.ProgressID
 }
 
 // AdvanceToNextProgram rolls continuous catchup playback forward (APTV Ch. 7.7).
@@ -190,6 +191,7 @@ func (s *LookBackSession) AdvanceToNextProgram(
 		ProgramStart:        prog.Start,
 		ProgramEnd:          prog.End,
 		CatchupURL:          catchupURL,
+		ProgressID:          prog.ProgressID,
 		IsShift:             mode == "shift" && template == "",
 		FollowsLiveTimeline: ongoing,
 		FollowingPrograms:   append([]LookBackProgram(nil), remaining...),

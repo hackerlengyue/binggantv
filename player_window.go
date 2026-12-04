@@ -187,12 +187,27 @@ type epgRowTimeLabels struct {
 // on app (outside playerExtraState) so local player teardown in
 // closePlayerSession never wipes an active or preparing TV cast's seek window.
 type dlnaCastSeekState struct {
-	finite    bool
-	duration  time.Duration
-	session   uint64
-	ctrlID    uint64
-	sourceURL string
-	pending   map[uint64]dlnaCastSeekMeta
+	finite        bool
+	duration      time.Duration
+	session       uint64
+	ctrlID        uint64
+	sourceURL     string
+	trackURI      string
+	trackAdvanced bool
+	trackRev      uint64
+	minPosEpoch   uint64
+	rendererPos   float64
+	dragging      bool
+	dragChanged   bool
+	queued        map[string]dlnaCastQueuedTrack
+	pending       map[uint64]dlnaCastSeekMeta
+}
+
+// dlnaCastQueuedTrack records optional metadata for a URI queued via SetNext
+// on the active cast session.
+type dlnaCastQueuedTrack struct {
+	finite   bool
+	duration time.Duration
 }
 
 // dlnaCastSeekMeta is one cast request's staged timeline, keyed by its request
@@ -201,7 +216,6 @@ type dlnaCastSeekMeta struct {
 	finite    bool
 	duration  time.Duration
 	sourceURL string
-	seekPos   float64
 }
 
 type playerExtraState struct {
@@ -444,13 +458,6 @@ type playerExtraState struct {
 	subAdjustDraftFullScreen bool
 	subAdjustDraftX          float64
 	subAdjustDraftY          float64
-
-	// Canonical progress IDs for the active catchup queue, keyed by programme
-	// schedule identity. Auto-advance must keep using the ID captured when the
-	// queue was built: a guide refresh that drops a queued programme would
-	// otherwise rebuild the ID from an inferred stop without its description and
-	// lose the saved resume row.
-	catchupQueueProgressIDs map[string]string
 
 	// Translation failure surfaced alongside the original caption. Kept apart
 	// from subStatus so an ASR line tick never wipes the warning.
@@ -1661,7 +1668,7 @@ func (a *app) openPlayerChannelBuiltin(cfgID string, ch model.Channel, playlist 
 	if received != nil {
 		a.player.dlnaMediaGen = received.MediaGen
 	}
-	if a.player.dlnaMediaGen != previousMediaGen {
+	if a.player.dlnaMediaGen != previousMediaGen && !a.hasDLNAPendingSeekFor(a.dlnaRecvGen, a.player.dlnaMediaGen) {
 		a.resetDLNAReceivedPosition()
 	}
 	a.player.dlnaModalOpen = false
@@ -1987,6 +1994,8 @@ func (a *app) cancelDLNACommands() {
 	a.player.dlnaVolHasPending = false
 	a.player.dlnaSeekInFlight = false
 	a.player.dlnaSeekHasPending = false
+	a.dlnaCastSeek.dragging = false
+	a.dlnaCastSeek.dragChanged = false
 	a.player.dlnaMuteInFlight = false
 	a.player.dlnaMuteHasPending = false
 }
@@ -3093,7 +3102,7 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 	a.player.seekPos = 0
 	a.player.resumeSec = 0
 	receivedMedia := a.isCurrentDLNAReceivedMedia()
-	if receivedMedia && a.dlnaPendingSeek != nil {
+	if receivedMedia && a.hasDLNAPendingSeekFor(a.dlnaRecvGen, a.player.dlnaMediaGen) {
 		a.queuePlayerSeek(*a.dlnaPendingSeek)
 		a.applyPlayerSeek(a.player.pendingSeek, a.player.knownDuration)
 		a.reportDLNAReceivedPosition(a.player.pendingSeek.target, a.player.knownDuration)
@@ -4704,7 +4713,7 @@ func (a *app) attachNativePlayer(surf nativePlayerSurface, reqID uint64, probeTa
 		a.player.seekPos = min(1, max(0, pos.Seconds()/effDur.Seconds()))
 	}
 	if a.isCurrentDLNAReceivedMedia() {
-		a.dlnaPendingSeek = nil
+		a.clearDLNAPendingSeekFor(a.dlnaRecvGen, a.player.dlnaMediaGen)
 		a.reportDLNAReceivedPosition(pos, effDur)
 	}
 
@@ -5358,7 +5367,7 @@ func (a *app) attachVideoPlayerWithAudioHeaders(
 		a.player.seekPos = min(1, max(0, pos.Seconds()/effDur.Seconds()))
 	}
 	if a.isCurrentDLNAReceivedMedia() {
-		a.dlnaPendingSeek = nil
+		a.clearDLNAPendingSeekFor(a.dlnaRecvGen, a.player.dlnaMediaGen)
 		a.reportDLNAReceivedPosition(pos, effDur)
 	}
 
@@ -7790,9 +7799,8 @@ func (a *app) startCatchupPlaybackWithEffectiveStop(prog epg.Programme, effStop 
 		ProgressID:          progressID,
 		IsShift:             mode == "shift" && template == "",
 		FollowsLiveTimeline: resolvedStop.IsZero() || resolvedStop.After(now),
-		FollowingPrograms:   a.followingCatchupPrograms(prog),
+		FollowingPrograms:   a.followingCatchupPrograms(ch, prog, mode, template),
 	}
-	a.playerExtra().catchupQueueProgressIDs = a.buildCatchupQueueProgressIDs(prog, mode, template, progressID)
 	a.resetPlayerRouteControls()
 	// Choosing a programme is an explicit play request; a prior terminal
 	// failure left playing=false and the catchup attach would open paused.
@@ -7803,8 +7811,11 @@ func (a *app) startCatchupPlaybackWithEffectiveStop(prog epg.Programme, effStop 
 }
 
 // followingCatchupPrograms lists the guide programmes scheduled after prog so
-// continuous catchup playback can roll forward from the session itself.
-func (a *app) followingCatchupPrograms(prog epg.Programme) []player.LookBackProgram {
+// continuous catchup playback can roll forward from the session itself. Each
+// queued entry carries its own canonical ProgressID captured from the exact
+// guide programme (including explicit stop and description), so entries that
+// share a start time and title never collide on auto-advance or guide refresh.
+func (a *app) followingCatchupPrograms(ch model.Channel, prog epg.Programme, mode, template string) []player.LookBackProgram {
 	if a.player.epgResult == nil || prog.Start.IsZero() {
 		return nil
 	}
@@ -7814,7 +7825,9 @@ func (a *app) followingCatchupPrograms(prog epg.Programme) []player.LookBackProg
 		if p.Start.IsZero() || !p.Start.After(prog.Start) {
 			continue
 		}
-		out = append(out, lookBackProgram(p, epg.EffectiveStopSorted(progs, i)))
+		lp := lookBackProgram(p, epg.EffectiveStopSorted(progs, i))
+		lp.ProgressID = catchupProgressID(ch, p, mode, template)
+		out = append(out, lp)
 	}
 	slices.SortStableFunc(out, func(x, y player.LookBackProgram) int { return x.Start.Compare(y.Start) })
 	return out
@@ -7846,56 +7859,29 @@ func catchupProgressID(ch model.Channel, prog epg.Programme, mode, template stri
 	)
 }
 
-// catchupQueueProgrammeKey identifies one catchup queue entry across EPG
-// refreshes by schedule identity. Stop and description are deliberately
-// excluded: they are exactly what a refreshed or truncated guide loses, while
-// the canonical progress ID captured at queue time still carries them.
-func catchupQueueProgrammeKey(title string, start time.Time) string {
-	return fmt.Sprintf("%d|%s", start.Unix(), strings.TrimSpace(title))
-}
-
-// buildCatchupQueueProgressIDs snapshots the canonical progress ID of the
-// active catchup programme and every queued following programme. Auto-advance
-// consults this snapshot, so a guide refresh that drops a queued entry cannot
-// rebuild its key from an inferred stop without the description and lose the
-// saved resume point.
-func (a *app) buildCatchupQueueProgressIDs(prog epg.Programme, mode, template, currentID string) map[string]string {
-	ids := make(map[string]string)
-	if prog.Start.IsZero() {
-		return ids
-	}
-	if currentID != "" {
-		ids[catchupQueueProgrammeKey(prog.Title, prog.Start)] = currentID
-	}
-	ch := a.activeRouteChannel()
-	if ch == nil || a.player.epgResult == nil {
-		return ids
-	}
-	for _, p := range a.player.epgResult.Programs {
-		if p.Start.IsZero() || !p.Start.After(prog.Start) {
-			continue
-		}
-		if id := catchupProgressID(ch, p, mode, template); id != "" {
-			ids[catchupQueueProgrammeKey(p.Title, p.Start)] = id
-		}
-	}
-	return ids
-}
-
 // catchupGuideProgramme resolves the guide entry a LookBackProgram was derived
 // from, so auto-advance key building sees the guide's exact Programme fields
 // (explicit stop and description) instead of an inferred stop. The LookBack
 // schedule is the fallback when the guide no longer lists the programme.
 func (a *app) catchupGuideProgramme(p player.LookBackProgram) epg.Programme {
 	if a.player.epgResult != nil {
-		for _, prog := range a.player.epgResult.Programs {
+		var fallback *epg.Programme
+		for i, prog := range a.player.epgResult.Programs {
 			if prog.Start.IsZero() || !prog.Start.Equal(p.Start) {
 				continue
 			}
 			if strings.TrimSpace(prog.Title) != strings.TrimSpace(p.Title) {
 				continue
 			}
-			return prog
+			if !p.End.IsZero() && prog.Stop.Equal(p.End) {
+				return prog
+			}
+			if fallback == nil {
+				fallback = &a.player.epgResult.Programs[i]
+			}
+		}
+		if fallback != nil {
+			return *fallback
 		}
 	}
 	return epg.Programme{Title: p.Title, Start: p.Start, Stop: p.End}
@@ -7908,7 +7894,6 @@ func (a *app) exitCatchupToLive() {
 	a.saveActivePlaybackProgress()
 	a.player.lookback = nil
 	a.applyPlayerABLoop(-1, -1)
-	a.playerExtra().catchupQueueProgressIDs = nil
 	a.resetPlaybackFallbackState()
 	a.resetPlayerRouteControls()
 	a.player.rateIdx = playerDefaultRateIdx
@@ -7957,10 +7942,9 @@ func (a *app) handleCatchupPlaybackEnded() {
 				return
 			}
 			a.saveActivePlaybackProgress()
-			// Reuse the canonical ID captured when the queue was built: the
-			// programme may have dropped out of a refreshed guide, and deriving
-			// the key from the inferred stop would lose the saved resume point.
-			next.ProgressID = a.playerExtra().catchupQueueProgressIDs[catchupQueueProgrammeKey(next.ProgramTitle, next.ProgramStart)]
+			// Each queued LookBackProgram carries its own canonical ProgressID
+			// captured at queue time; only fall back to guide resolution when a
+			// session was constructed without pre-populated queue IDs.
 			if next.ProgressID == "" {
 				next.ProgressID = catchupProgressID(ch, a.catchupGuideProgramme(player.LookBackProgram{
 					Title: next.ProgramTitle,
@@ -8589,12 +8573,8 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 	isFinite := isLocal || a.player.lookback.IsFinite(time.Now()) ||
 		(a.player.lookback == nil && a.isCurrentMediaFinite(0))
 	castDur := time.Duration(0)
-	castPos := time.Duration(0)
 	if isFinite {
 		castDur = a.effectivePlayerDuration()
-		if castDur > 0 {
-			castPos = min(castDur, max(0, a.currentPlayerPosition()))
-		}
 	}
 	lanSrv := a.lanRelaySrv
 	disableSysProxy := a.disableSystemProxyForChannel(cfg, activeCh)
@@ -8659,13 +8639,11 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 	// cancelling or failing the replacement leaves its duration/position/
 	// seekability intact. Staging every request separately also keeps a newer
 	// request from discarding a timeline whose cast is already active.
+	a.ensureDLNAPositionHook(ctrl)
 	if a.dlnaCastSeek.pending == nil {
 		a.dlnaCastSeek.pending = make(map[uint64]dlnaCastSeekMeta)
 	}
 	meta := dlnaCastSeekMeta{finite: isFinite, duration: castDur, sourceURL: rawURL}
-	if isFinite && castDur > 0 {
-		meta.seekPos = min(1, max(0, castPos.Seconds()/castDur.Seconds()))
-	}
 	a.dlnaCastSeek.pending[castReqID] = meta
 	if enhanced {
 		a.acquireCastSleepLock(castReqID)
@@ -8784,13 +8762,18 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 			// must not be lost.
 			confirmed := err == nil && activeCtrlID != 0 && ctrl.ActiveCastID() == activeCtrlID
 			if confirmed {
-				a.commitDLNACastPendingSeekMetadata(castReqID, activeCtrlID)
+				a.commitDLNACastPendingSeekMetadata(castReqID, activeCtrlID, st.StreamURL)
 			} else {
 				a.discardDLNACastPendingSeekMetadata(castReqID)
 			}
 			if a.dlnaCastGen.Load() != castReqID || a.player.dlnaCastReqID != castReqID {
 				// A newer request owns the UI state now, but a confirmed cast
 				// above still owns the DLNA seek timeline.
+				if confirmed {
+					if pos, ok := ctrl.LastPosition(activeCtrlID); ok {
+						a.applyDLNAPositionUpdate(ctrl, activeCtrlID, pos)
+					}
+				}
 				return
 			}
 			a.player.dlnaCastCancel = nil
@@ -8799,6 +8782,9 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 				a.player.dlnaActiveCtrlID = activeCtrlID
 				a.player.dlnaMuted = false
 				a.player.dlnaMuteConfirmed = false
+				if pos, ok := ctrl.LastPosition(activeCtrlID); ok {
+					a.applyDLNAPositionUpdate(ctrl, activeCtrlID, pos)
+				}
 			} else if st.State == dlna.CastCasting && activeCtrlID != 0 {
 				// New cast failed while an older cast remained active on the controller.
 				a.player.dlnaActiveCtrlID = activeCtrlID
@@ -8905,14 +8891,16 @@ func (a *app) stopDLNACastAsync() {
 }
 
 func (a *app) clearDLNACastSeekMetadata() {
-	a.dlnaCastSeek = dlnaCastSeekState{}
+	nextRev := a.dlnaCastSeek.trackRev + 1
+	a.dlnaCastSeek = dlnaCastSeekState{trackRev: nextRev}
 	a.player.dlnaSeekPos = 0
+	a.player.dlnaSeekHasPending = false
 }
 
 // commitDLNACastPendingSeekMetadata publishes the staged timeline of the cast
 // the controller has confirmed active. The staged entry is keyed by its request
 // ID, so it survives newer requests being started or canceled in the meantime.
-func (a *app) commitDLNACastPendingSeekMetadata(reqID, ctrlID uint64) {
+func (a *app) commitDLNACastPendingSeekMetadata(reqID, ctrlID uint64, streamURI ...string) {
 	meta, ok := a.dlnaCastSeek.pending[reqID]
 	if !ok {
 		return
@@ -8930,7 +8918,140 @@ func (a *app) commitDLNACastPendingSeekMetadata(reqID, ctrlID uint64) {
 	a.dlnaCastSeek.session = reqID
 	a.dlnaCastSeek.ctrlID = ctrlID
 	a.dlnaCastSeek.sourceURL = meta.sourceURL
-	a.player.dlnaSeekPos = meta.seekPos
+	a.dlnaCastSeek.trackURI = ""
+	if len(streamURI) > 0 {
+		a.dlnaCastSeek.trackURI = strings.TrimSpace(streamURI[0])
+	}
+	a.dlnaCastSeek.trackAdvanced = false
+	a.dlnaCastSeek.trackRev++
+	a.dlnaCastSeek.minPosEpoch = 0
+	a.dlnaCastSeek.rendererPos = 0
+	a.dlnaCastSeek.dragging = false
+	a.dlnaCastSeek.dragChanged = false
+	a.dlnaCastSeek.queued = nil
+	a.player.dlnaSeekHasPending = false
+	// AVTransport startup begins at 00:00:00 with no initial Seek; reflect the
+	// renderer's actual start position instead of copying the local playhead.
+	a.player.dlnaSeekPos = 0
+}
+
+// ensureDLNAPositionHook registers the controller's GetPositionInfo callback
+// so the cast slider and seek window track the renderer's actual playback
+// position and preloaded track transitions.
+func (a *app) ensureDLNAPositionHook(ctrl *dlna.Controller) {
+	if a == nil || ctrl == nil {
+		return
+	}
+	ctrl.SetOnPositionUpdate(func(castID uint64, pos dlna.PositionInfo) {
+		a.dispatchTo(winScopePlayer, func() {
+			a.applyDLNAPositionUpdate(ctrl, castID, pos)
+		})
+	})
+}
+
+// recordDLNAQueuedTrack stores optional metadata for a preloaded SetNext URI
+// under the active cast session.
+func (a *app) recordDLNAQueuedTrack(ctrlID uint64, rendererURI string, finite bool, dur time.Duration) {
+	key := dlna.NormalizeMediaURI(rendererURI)
+	if a == nil || ctrlID == 0 || key == "" || a.dlnaCastSeek.session == 0 || a.dlnaCastSeek.ctrlID != ctrlID {
+		return
+	}
+	if a.dlnaCastSeek.queued == nil {
+		a.dlnaCastSeek.queued = make(map[string]dlnaCastQueuedTrack)
+	}
+	if len(a.dlnaCastSeek.queued) >= 8 {
+		clear(a.dlnaCastSeek.queued)
+	}
+	a.dlnaCastSeek.queued[key] = dlnaCastQueuedTrack{finite: finite, duration: dur}
+}
+
+// applyDLNAPositionUpdate reconciles a polled renderer PositionInfo against
+// the active cast session. When TrackURI advances to a preloaded or different
+// track, the previous track's duration and local source fallback are dropped so
+// seeking either uses the new track's duration or stays disabled until known.
+func (a *app) applyDLNAPositionUpdate(ctrl *dlna.Controller, castID uint64, pos dlna.PositionInfo) {
+	if a == nil || a.isShuttingDown() || a.dlnaCtrl != ctrl || castID == 0 {
+		return
+	}
+	if a.player.dlnaStatus.State != dlna.CastCasting {
+		return
+	}
+	if a.dlnaCastSeek.session == 0 || a.dlnaCastSeek.ctrlID != castID {
+		return
+	}
+	// Ignore polls captured before a completed seek so an older pre-seek poll
+	// dispatched after Seek finished cannot snap the slider backwards.
+	if pos.Epoch > 0 && a.dlnaCastSeek.minPosEpoch > 0 && pos.Epoch < a.dlnaCastSeek.minPosEpoch {
+		return
+	}
+	trackURI := strings.TrimSpace(pos.TrackURI)
+	if strings.EqualFold(trackURI, "NOT_IMPLEMENTED") {
+		trackURI = ""
+	}
+	curURI := strings.TrimSpace(a.dlnaCastSeek.trackURI)
+	if trackURI != "" {
+		if curURI == "" && ctrl != nil {
+			curURI = strings.TrimSpace(ctrl.Status().StreamURL)
+			a.dlnaCastSeek.trackURI = curURI
+		}
+		if curURI != "" && !dlna.SameMediaURI(trackURI, curURI) {
+			a.dlnaCastSeek.trackURI = trackURI
+			a.dlnaCastSeek.sourceURL = ""
+			a.dlnaCastSeek.trackAdvanced = true
+			a.dlnaCastSeek.trackRev++
+			a.dlnaCastSeek.minPosEpoch = 0
+			a.dlnaCastSeek.duration = 0
+			a.dlnaCastSeek.finite = false
+			a.dlnaCastSeek.rendererPos = 0
+			a.dlnaCastSeek.dragging = false
+			a.dlnaCastSeek.dragChanged = false
+			a.player.dlnaSeekHasPending = false
+			a.player.dlnaSeekPos = 0
+			normTrack := dlna.NormalizeMediaURI(trackURI)
+			if q, ok := a.dlnaCastSeek.queued[normTrack]; ok {
+				delete(a.dlnaCastSeek.queued, normTrack)
+				if q.finite && q.duration > 0 {
+					a.dlnaCastSeek.finite = true
+					a.dlnaCastSeek.duration = q.duration
+				}
+			}
+			if pos.TrackDuration > 0 {
+				a.dlnaCastSeek.finite = true
+				a.dlnaCastSeek.duration = pos.TrackDuration
+			}
+		} else if a.dlnaCastSeek.trackAdvanced {
+			if pos.TrackDuration > 0 {
+				a.dlnaCastSeek.finite = true
+				a.dlnaCastSeek.duration = pos.TrackDuration
+			}
+		} else if a.dlnaCastSeek.finite && pos.TrackDuration > 0 {
+			a.dlnaCastSeek.duration = pos.TrackDuration
+		}
+	} else if a.dlnaCastSeek.trackAdvanced && pos.TrackDuration > 0 {
+		a.dlnaCastSeek.finite = true
+		a.dlnaCastSeek.duration = pos.TrackDuration
+	} else if a.dlnaCastSeek.finite && a.dlnaCastSeek.duration <= 0 && pos.TrackDuration > 0 {
+		a.dlnaCastSeek.duration = pos.TrackDuration
+	}
+
+	if pos.PositionUnknown {
+		// TrackURI and TrackDuration updates above still apply (and an actual
+		// track change already reset rendererPos and dlnaSeekPos to 0). On the
+		// same track, keep the existing slider/renderer position instead of
+		// snapping to 0 when RelTime could not be measured.
+		return
+	}
+
+	nextPos := 0.0
+	if a.dlnaCastSeek.finite && a.dlnaCastSeek.duration > 0 {
+		rel := max(time.Duration(0), pos.RelTime)
+		nextPos = min(1, max(0, rel.Seconds()/a.dlnaCastSeek.duration.Seconds()))
+	}
+	a.dlnaCastSeek.rendererPos = nextPos
+	if a.player.dlnaSeekInFlight || a.dlnaCastSeek.dragging {
+		return
+	}
+	a.player.dlnaSeekPos = nextPos
 }
 
 // discardDLNACastPendingSeekMetadata drops one request's staged timeline when
@@ -9026,24 +9147,34 @@ func (a *app) queueDLNASeekAsync(target time.Duration) {
 	}
 	target = target.Truncate(time.Second)
 	castGen := a.dlnaCastGen.Load()
+	trackRev := a.dlnaCastSeek.trackRev
 	if a.player.dlnaSeekGen != castGen {
 		a.player.dlnaSeekGen = castGen
 		a.player.dlnaSeekInFlight = false
 		a.player.dlnaSeekHasPending = false
+		a.player.dlnaSeekTrackRev = 0
+		a.player.dlnaSeekPendingTrackRev = 0
 	}
 	if a.player.dlnaSeekInFlight {
 		a.player.dlnaSeekPending = target
+		a.player.dlnaSeekPendingTrackRev = trackRev
 		a.player.dlnaSeekHasPending = true
 		return
 	}
 	a.player.dlnaSeekInFlight = true
 	a.player.dlnaSeekHasPending = false
-	a.dispatchDLNASeek(castGen, target)
+	a.player.dlnaSeekTrackRev = trackRev
+	a.dispatchDLNASeek(castGen, trackRev, target)
 }
 
-func (a *app) dispatchDLNASeek(castGen uint64, target time.Duration) {
+func (a *app) dispatchDLNASeek(castGen, trackRev uint64, target time.Duration) {
 	castReqID := a.player.dlnaCastReqID
-	ctrlCastID := a.dlnaCtrl.ActiveCastID()
+	ctrl := a.dlnaCtrl
+	ctrlCastID := ctrl.ActiveCastID()
+	expectedTrackURI := strings.TrimSpace(a.dlnaCastSeek.trackURI)
+	if expectedTrackURI == "" && ctrl != nil {
+		expectedTrackURI = strings.TrimSpace(ctrl.Status().StreamURL)
+	}
 	if a.player.dlnaCmdCtx == nil {
 		a.player.dlnaCmdCtx, a.player.dlnaCmdCancel = context.WithCancel(a.baseContext())
 	}
@@ -9052,25 +9183,43 @@ func (a *app) dispatchDLNASeek(castGen uint64, target time.Duration) {
 		ctx, cancel := context.WithTimeout(cmdCtx, 6*time.Second)
 		defer cancel()
 		ctx = dlna.WithExpectedCastID(ctx, ctrlCastID)
-		var err error
+		ctx = dlna.WithExpectedTrackURI(ctx, expectedTrackURI)
+		var (
+			err            error
+			completedEpoch uint64
+		)
 		if a.dlnaCastGen.Load() == castGen && ctx.Err() == nil {
-			err = a.dlnaCtrl.Seek(ctx, target)
+			err = ctrl.Seek(ctx, target)
+			if err == nil {
+				completedEpoch = ctrl.PositionEpoch()
+			}
 		}
 		a.dispatchTo(winScopePlayer, func() {
 			if a.player.dlnaSeekGen != castGen {
 				return
 			}
-			if err != nil && a.dlnaCastGen.Load() == castGen && a.player.dlnaCastReqID == castReqID && cmdCtx.Err() == nil {
+			sameTrack := a.dlnaCastSeek.trackRev == trackRev
+			if err == nil && completedEpoch > 0 && sameTrack && completedEpoch > a.dlnaCastSeek.minPosEpoch {
+				a.dlnaCastSeek.minPosEpoch = completedEpoch
+			}
+			if err != nil && !errors.Is(err, dlna.ErrStaleTrack) && sameTrack && a.dlnaCastGen.Load() == castGen && a.player.dlnaCastReqID == castReqID && cmdCtx.Err() == nil {
 				a.player.dlnaStatus.Error = a.trPlayer("投屏定位失败：") + err.Error()
 				a.setNotice(a.player.dlnaStatus.Error, true)
 			}
 			if a.player.dlnaSeekHasPending && a.player.dlnaStatus.State == dlna.CastCasting && a.dlnaCastGen.Load() == castGen {
 				next := a.player.dlnaSeekPending
+				nextRev := a.player.dlnaSeekPendingTrackRev
 				a.player.dlnaSeekHasPending = false
-				a.dispatchDLNASeek(castGen, next)
-				return
+				if nextRev == a.dlnaCastSeek.trackRev {
+					a.player.dlnaSeekTrackRev = nextRev
+					a.dispatchDLNASeek(castGen, nextRev, next)
+					return
+				}
 			}
 			a.player.dlnaSeekInFlight = false
+			if !sameTrack && !a.dlnaCastSeek.dragging {
+				a.player.dlnaSeekPos = a.dlnaCastSeek.rendererPos
+			}
 		})
 	}()
 }
@@ -9235,6 +9384,7 @@ type dlnaPreloadTarget struct {
 	hdrs          map[string]string
 	enhanced      bool
 	requiresRelay bool
+	isFinite      bool
 	relayOptions  player.StreamOptions
 
 	// Stalker entries mint their playback link at SetNext time, exactly as a
@@ -9371,6 +9521,7 @@ func (a *app) resolveDLNANextPreload(idx int) (dlnaPreloadTarget, error) {
 		t.stalkerEndpoint, t.stalkerToken = stalkerEndpoint, stalkerToken
 		t.stalkerMediaType, t.stalkerSeries = stalkerMediaParamsForChannel(ch)
 	}
+	t.isFinite = allowLocal || ch.IsMediaVOD()
 	relayTarget := dlnaCastRelayTarget{
 		URL:                t.rawURL,
 		Headers:            hdrs,
@@ -9379,7 +9530,7 @@ func (a *app) resolveDLNANextPreload(idx int) (dlnaPreloadTarget, error) {
 		ProxyURL:           proxyURL,
 		DisableSystemProxy: disableSysProxy,
 		AllowLocalFile:     allowLocal,
-		IsFinite:           allowLocal || ch.IsMediaVOD(),
+		IsFinite:           t.isFinite,
 		Client:             client,
 	}
 	if fusionAudioURL != "" {
@@ -9462,6 +9613,9 @@ func (a *app) preloadNextChannelToDLNA() {
 	}
 	requiresEnhancedMessage := a.trPlayer("下一频道需要特定的 header 才可以播放，请开启「增强投屏」后再预载")
 	lang := i18n.ResolveLanguage(a.settings.language)
+	ctrl := a.dlnaCtrl
+	ctrlCastID := ctrl.ActiveCastID()
+	a.ensureDLNAPositionHook(ctrl)
 	a.runDLNACommandAsync("预载下一频道", func(ctx context.Context) error {
 		castURL, castHdrs, requiresRelay, relayOptions, err := a.resolveDLNAPreloadLink(ctx, &target)
 		if err != nil {
@@ -9471,7 +9625,17 @@ func (a *app) preloadNextChannelToDLNA() {
 			return errors.New(requiresEnhancedMessage)
 		}
 		relayFn := dlnaRelayFunc(a.lanRelaySrv, relayOptions, requiresRelay, lang)
-		return a.dlnaCtrl.SetNext(ctx, target.title, castURL, castHdrs, target.enhanced, relayFn)
+		if err := ctrl.SetNext(ctx, target.title, castURL, castHdrs, target.enhanced, relayFn); err != nil {
+			return err
+		}
+		queuedURI := strings.TrimSpace(ctrl.QueuedStreamURL())
+		if queuedURI == "" {
+			queuedURI = strings.TrimSpace(castURL)
+		}
+		a.dispatchTo(winScopePlayer, func() {
+			a.recordDLNAQueuedTrack(ctrlCastID, queuedURI, target.isFinite, 0)
+		})
+		return nil
 	}, func() { closeBrowserHandoffIdleConnections(target.client) })
 	a.setNotice(a.trPlayer("已请求投屏设备预载：")+target.title, false)
 }
@@ -9605,6 +9769,35 @@ func (a *app) setReceivedTransportState(state string) {
 	}
 }
 
+func (a *app) setDLNAPendingSeek(recvGen, mediaGen uint64, pos time.Duration) {
+	p := pos
+	a.dlnaPendingSeek = &p
+	a.dlnaPendingSeekRecvGen = recvGen
+	a.dlnaPendingSeekMediaGen = mediaGen
+}
+
+func (a *app) clearDLNAPendingSeek() {
+	a.dlnaPendingSeek = nil
+	a.dlnaPendingSeekRecvGen = 0
+	a.dlnaPendingSeekMediaGen = 0
+}
+
+func (a *app) clearDLNAPendingSeekFor(recvGen, mediaGen uint64) {
+	if a.hasDLNAPendingSeekFor(recvGen, mediaGen) {
+		a.clearDLNAPendingSeek()
+	}
+}
+
+func (a *app) hasDLNAPendingSeekFor(recvGen, mediaGen uint64) bool {
+	if a.dlnaPendingSeek == nil {
+		return false
+	}
+	if a.dlnaPendingSeekRecvGen == 0 && a.dlnaPendingSeekMediaGen == 0 {
+		return true
+	}
+	return a.dlnaPendingSeekRecvGen == recvGen && a.dlnaPendingSeekMediaGen == mediaGen
+}
+
 func (a *app) resetDLNAReceivedPosition() {
 	a.dlnaPositionMu.Lock()
 	defer a.dlnaPositionMu.Unlock()
@@ -9705,7 +9898,7 @@ func (a *app) startDLNAReceiver() {
 			case "SetAVTransportURI", "Play":
 				play := media.Action == "Play"
 				if !play {
-					a.dlnaPendingSeek = nil
+					a.clearDLNAPendingSeek()
 					a.resetDLNAReceivedPosition()
 				}
 				u := strings.TrimSpace(media.URL)
@@ -9734,6 +9927,9 @@ func (a *app) startDLNAReceiver() {
 					a.player.dlnaMediaGen == media.MediaGen && (attached || a.player.loading) {
 					a.setPlayerPlaying(true)
 					return
+				}
+				if a.dlnaPendingSeek != nil && !a.hasDLNAPendingSeekFor(myGen, media.MediaGen) {
+					a.clearDLNAPendingSeek()
 				}
 				a.dlnaLastReceivedURL = u
 				a.dlnaLastReceivedTitle = title
@@ -9792,16 +9988,17 @@ func (a *app) startDLNAReceiver() {
 					return
 				}
 				pos := media.Position
-				if a.isCurrentDLNAReceivedMedia() && a.activePlayerAttached() {
+				sameGen := a.isCurrentDLNAReceivedMedia() && a.player.dlnaMediaGen == media.MediaGen
+				if sameGen && a.activePlayerAttached() {
 					a.clearPlayerABLoopOutside(pos)
 					a.seekPlayer(pos, a.effectivePlayerDuration(), false)
-				} else {
+				} else if sameGen {
 					a.reportDLNAReceivedPosition(pos, a.player.knownDuration)
-					a.dlnaPendingSeek = &pos
-					if a.isCurrentDLNAReceivedMedia() {
-						a.queuePlayerSeek(pos)
-						a.applyPlayerSeek(a.player.pendingSeek, a.player.knownDuration)
-					}
+					a.setDLNAPendingSeek(myGen, media.MediaGen, pos)
+					a.queuePlayerSeek(pos)
+					a.applyPlayerSeek(a.player.pendingSeek, a.player.knownDuration)
+				} else {
+					a.setDLNAPendingSeek(myGen, media.MediaGen, pos)
 				}
 			}
 		})
@@ -9839,7 +10036,7 @@ func (a *app) clearDLNAReceivedMedia(throughSeq ...uint64) {
 	a.player.dlnaMediaGen = 0
 	a.dlnaLastReceivedURL = ""
 	a.dlnaLastReceivedTitle = ""
-	a.dlnaPendingSeek = nil
+	a.clearDLNAPendingSeek()
 	a.dlnaPositionMu.Lock()
 	// SOAP resets already invalidated older seek and audio commands on receipt.
 	// The UI cleanup can also run after a subsequent URI and seek arrive.
@@ -9882,7 +10079,7 @@ func (a *app) stopDLNAReceiver() {
 	a.player.dlnaMediaGen = 0
 	a.dlnaLastReceivedURL = ""
 	a.dlnaLastReceivedTitle = ""
-	a.dlnaPendingSeek = nil
+	a.clearDLNAPendingSeek()
 	a.dlnaPositionMu.Lock()
 	a.dlnaRecvActiveGen = 0
 	a.dlnaActiveMediaGen = 0
@@ -16969,8 +17166,12 @@ func (a *app) renderPlayerDLNAModal(c *ui.Context, isVOD bool, dur time.Duration
 			a.renderPlayerDLNABody(c, isVOD, dur, false)
 		})
 	}).Width(width)
-	if m.Dismissed() {
-		a.cancelDLNADiscovery()
+	if m.Dismissed() || !a.player.dlnaModalOpen {
+		a.dlnaCastSeek.dragging = false
+		a.dlnaCastSeek.dragChanged = false
+		if m.Dismissed() {
+			a.cancelDLNADiscovery()
+		}
 	}
 }
 
@@ -17099,12 +17300,28 @@ func (a *app) renderPlayerDLNABody(c *ui.Context, isVOD bool, dur time.Duration,
 						ui.Text(c, tr("进度")).FontSize(11.5).TextColor(tk.TextDescription)
 						ui.Column(c).Grow(1).MinWidth(0).Children(func() {
 							seekSl := choice.Slider(c.Key("dlna-seek"), &a.player.dlnaSeekPos, choice.SliderProps{Min: 0, Max: 1, Disabled: controlsDisabled}).Label(tr("进度"))
+							_, _, seekPressing := seekSl.Dragged()
+							dragging := seekPressing && !controlsDisabled
+							wasDragging := a.dlnaCastSeek.dragging
+							a.dlnaCastSeek.dragging = dragging
 							if seekSl.Changed() && !controlsDisabled {
+								if dragging {
+									a.dlnaCastSeek.dragChanged = true
+								}
 								target := time.Duration(a.player.dlnaSeekPos * float64(castDur))
 								a.queueDLNASeekAsync(target)
+							} else if wasDragging && !dragging {
+								changed := a.dlnaCastSeek.dragChanged
+								a.dlnaCastSeek.dragChanged = false
+								if !changed && !a.player.dlnaSeekInFlight {
+									a.player.dlnaSeekPos = a.dlnaCastSeek.rendererPos
+								}
 							}
 						})
 					})
+				} else {
+					a.dlnaCastSeek.dragging = false
+					a.dlnaCastSeek.dragChanged = false
 				}
 			})
 		}

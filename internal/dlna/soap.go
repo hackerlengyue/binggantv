@@ -1236,7 +1236,39 @@ type PositionInfo struct {
 	TrackDuration time.Duration
 	RelTime       time.Duration
 	TrackURI      string
+	// Epoch is the controller's monotonic ordering epoch when this sample was
+	// captured under the command gate. Seek, SetNext, and Cast advance the
+	// epoch so UI callbacks can ignore polls captured before a completed seek.
+	Epoch uint64
+	// PositionUnknown is true when RelTime was not reliably measured for
+	// TrackURI (for example, GetPositionInfo faulted and GetMediaInfo provided
+	// fallback metadata, or GetPositionInfo omitted TrackURI after a track
+	// transition so its RelTime/TrackDuration cannot be trusted).
+	PositionUnknown bool
 }
+
+// MediaInfo is the active media summary reported by AVTransport GetMediaInfo.
+type MediaInfo struct {
+	MediaDuration time.Duration
+	CurrentURI    string
+	NextURI       string
+}
+
+type soapHTTPError struct {
+	action     string
+	statusCode int
+}
+
+func (e *soapHTTPError) Error() string {
+	return fmt.Sprintf("%s: HTTP %d", e.action, e.statusCode)
+}
+
+type soapPreSendError struct {
+	err error
+}
+
+func (e *soapPreSendError) Error() string { return e.err.Error() }
+func (e *soapPreSendError) Unwrap() error { return e.err }
 
 const instanceZero = "<InstanceID>0</InstanceID>"
 
@@ -1350,6 +1382,31 @@ func (c *Client) GetPositionInfoWithService(ctx context.Context, controlURL, ser
 	return PositionInfo{TrackDuration: duration, RelTime: position, TrackURI: message.childText("TrackURI")}, nil
 }
 
+func (c *Client) GetMediaInfo(ctx context.Context, controlURL string) (MediaInfo, error) {
+	return c.GetMediaInfoWithService(ctx, controlURL, avTransportType)
+}
+
+// GetMediaInfoWithService targets a device advertising a specific AVTransport
+// service version and returns its current URI, next URI, and media duration.
+func (c *Client) GetMediaInfoWithService(ctx context.Context, controlURL, serviceType string) (MediaInfo, error) {
+	message, err := c.call(ctx, controlURL, avTransportServiceOrDefault(serviceType), "GetMediaInfo", instanceZero)
+	if err != nil {
+		return MediaInfo{}, err
+	}
+	if message.Inner == "" {
+		return MediaInfo{}, fmt.Errorf("GetMediaInfo response has no media information")
+	}
+	duration, err := parseOptionalUPnPTime(message.childText("MediaDuration"))
+	if err != nil {
+		return MediaInfo{}, fmt.Errorf("invalid MediaDuration: %w", err)
+	}
+	return MediaInfo{
+		MediaDuration: duration,
+		CurrentURI:    message.childText("CurrentURI"),
+		NextURI:       message.childText("NextURI"),
+	}, nil
+}
+
 // TransportInfo is the renderer playback state reported by GetTransportInfo.
 type TransportInfo struct {
 	CurrentTransportState  string
@@ -1434,12 +1491,12 @@ func (c *Client) renderService(ctx context.Context, endpoint, serviceType, actio
 func (c *Client) call(ctx context.Context, endpoint, service, action, argumentXML string) (soapElement, error) {
 	controlURL, err := parseHTTPURL(endpoint)
 	if err != nil {
-		return soapElement{}, fmt.Errorf("%s control URL: %w", action, err)
+		return soapElement{}, &soapPreSendError{err: fmt.Errorf("%s control URL: %w", action, err)}
 	}
 	// A verified Auto-IP peer is allowed through the URL guard only while the
 	// pin is present; the reserved ranges and metadata endpoint stay blocked.
 	if !soapControlTargetAllowed(ctx, controlURL.Hostname(), true) {
-		return soapElement{}, fmt.Errorf("%s control URL is not a reachable host", action)
+		return soapElement{}, &soapPreSendError{err: fmt.Errorf("%s control URL is not a reachable host", action)}
 	}
 	ctx, cancel := context.WithTimeout(ctx, commandTimeout)
 	defer cancel()
@@ -1451,7 +1508,7 @@ func (c *Client) call(ctx context.Context, endpoint, service, action, argumentXM
 	body := BuildSOAPEnvelope(service, action, argumentXML)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
-		return soapElement{}, fmt.Errorf("%s: %w", action, err)
+		return soapElement{}, &soapPreSendError{err: fmt.Errorf("%s: %w", action, err)}
 	}
 	req.Header.Set("Content-Type", "text/xml; charset=\"utf-8\"")
 	req.Header.Set("SOAPAction", `"`+service+"#"+action+`"`)
@@ -1494,7 +1551,7 @@ func (c *Client) call(ctx context.Context, endpoint, service, action, argumentXM
 		return soapElement{}, decodeSOAPFault(action, message)
 	}
 	if !success {
-		return soapElement{}, fmt.Errorf("%s: HTTP %d", action, resp.StatusCode)
+		return soapElement{}, &soapHTTPError{action: action, statusCode: resp.StatusCode}
 	}
 	if decodeErr != nil {
 		return soapElement{}, fmt.Errorf("decode %s SOAP response: %w", action, decodeErr)

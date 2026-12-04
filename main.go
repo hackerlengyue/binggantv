@@ -1408,10 +1408,12 @@ type playerUIState struct {
 	dlnaVolHasPending  bool
 	dlnaVolPending     int
 	dlnaVolGen         uint64
-	dlnaSeekInFlight   bool
-	dlnaSeekHasPending bool
-	dlnaSeekPending    time.Duration
-	dlnaSeekGen        uint64
+	dlnaSeekInFlight        bool
+	dlnaSeekHasPending      bool
+	dlnaSeekPending         time.Duration
+	dlnaSeekGen             uint64
+	dlnaSeekTrackRev        uint64
+	dlnaSeekPendingTrackRev uint64
 	dlnaMuteInFlight   bool
 	dlnaMuteHasPending bool
 	dlnaMutePending    bool
@@ -1934,9 +1936,11 @@ type app struct {
 	testBeforeDLNAStop    func(reqID uint64)
 	dlnaRecvAddr          string
 	dlnaRecvErr           string
-	dlnaLastReceivedURL   string
-	dlnaPendingSeek       *time.Duration
-	dlnaLastReceivedTitle string
+	dlnaLastReceivedURL     string
+	dlnaPendingSeek         *time.Duration
+	dlnaPendingSeekRecvGen  uint64
+	dlnaPendingSeekMediaGen uint64
+	dlnaLastReceivedTitle   string
 	dlnaPosNano           atomic.Int64
 	dlnaPosKnown          atomic.Bool
 	dlnaDurNano           atomic.Int64

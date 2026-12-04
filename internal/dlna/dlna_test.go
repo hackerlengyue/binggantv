@@ -288,7 +288,7 @@ func TestSOAPClient(t *testing.T) {
 		t.Fatalf("invalid SetNextAVTransportURI arguments: %+v, %v", args, err)
 	}
 	position, err := client.GetPositionInfo(t.Context(), server.URL)
-	if err != nil || position != (PositionInfo{25 * time.Hour, 2*time.Hour + 3*time.Minute + 4125*time.Millisecond, "rtsp://example.test/stream"}) {
+	if err != nil || position != (PositionInfo{TrackDuration: 25 * time.Hour, RelTime: 2*time.Hour + 3*time.Minute + 4125*time.Millisecond, TrackURI: "rtsp://example.test/stream"}) {
 		t.Fatalf("position = %+v, %v", position, err)
 	}
 
