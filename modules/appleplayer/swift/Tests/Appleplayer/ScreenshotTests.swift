@@ -1,5 +1,6 @@
 import CoreGraphics
 import CoreVideo
+import Darwin
 import Foundation
 import KSPlayer
 import QuartzCore
@@ -132,6 +133,482 @@ struct ScreenshotTests {
         }
         #expect(try Data(contentsOf: target) == original)
         #expect(try FileManager.default.contentsOfDirectory(atPath: base.path) == ["frame.png"])
+    }
+
+    @Test(arguments: [ENOTSUP, EOPNOTSUPP, EXDEV, EPERM])
+    func testWriteScreenshotPNGFallsBackWhenHardLinksUnsupported(errnoCode: Int32) throws {
+        let img = try Self.makeTestCGImage(width: 24, height: 16)
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("appleplayer-shot-fallback-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: base) }
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+
+        // Direct POSIX error (e.g. ENOTSUP / EOPNOTSUPP / EXDEV / EPERM on exFAT/FAT32/SMB)
+        let target = base.appendingPathComponent("frame-posix.png")
+        try ApplePlayerView.writeScreenshotPNG(cgImage: img, to: target.path, createParent: false) { _, _ in
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errnoCode))
+        }
+        let data = try Data(contentsOf: target)
+        #expect(data.count > 8)
+        let pngSig: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        #expect(Array(data.prefix(8)) == pngSig)
+
+        // Cocoa-wrapped error carrying underlying POSIX errno, matching FileManager.linkItem
+        let wrappedTarget = base.appendingPathComponent("frame-cocoa.png")
+        try ApplePlayerView.writeScreenshotPNG(cgImage: img, to: wrappedTarget.path, createParent: false) { _, _ in
+            let underlying = NSError(domain: NSPOSIXErrorDomain, code: Int(errnoCode))
+            throw NSError(
+                domain: NSCocoaErrorDomain,
+                code: NSFileWriteUnknownError,
+                userInfo: [NSUnderlyingErrorKey: underlying]
+            )
+        }
+        let wrappedData = try Data(contentsOf: wrappedTarget)
+        #expect(wrappedData == data)
+
+        // Staging directories must be cleaned up.
+        let entries = try FileManager.default.contentsOfDirectory(atPath: base.path).sorted()
+        #expect(entries == ["frame-cocoa.png", "frame-posix.png"])
+    }
+
+    @Test(arguments: [ENOTSUP, EOPNOTSUPP])
+    func testHardLinkFallbackRejectsExistingDestinationAndSymlinksWithoutClobbering(errnoCode: Int32) throws {
+        let img = try Self.makeTestCGImage(width: 16, height: 12)
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("appleplayer-shot-noclobber-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: base) }
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+
+        // Existing regular file must be rejected with EEXIST and remain untouched.
+        let existing = base.appendingPathComponent("existing.png")
+        let sentinel = Data("existing-screenshot-bytes".utf8)
+        try sentinel.write(to: existing)
+
+        do {
+            try ApplePlayerView.writeScreenshotPNG(cgImage: img, to: existing.path, createParent: false) { _, _ in
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errnoCode))
+            }
+            Issue.record("expected fallback publish to reject existing destination with EEXIST")
+        } catch let error as NSError {
+            #expect(error.domain == NSPOSIXErrorDomain)
+            #expect(error.code == Int(EEXIST))
+        }
+        #expect(try Data(contentsOf: existing) == sentinel)
+
+        // Dangling symlink must be rejected with EEXIST and never followed.
+        let danglingTarget = base.appendingPathComponent("outside.png")
+        let symlink = base.appendingPathComponent("link.png")
+        try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: danglingTarget)
+
+        do {
+            try ApplePlayerView.writeScreenshotPNG(cgImage: img, to: symlink.path, createParent: false) { _, _ in
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errnoCode))
+            }
+            Issue.record("expected fallback publish to reject symlink destination with EEXIST")
+        } catch let error as NSError {
+            #expect(error.domain == NSPOSIXErrorDomain)
+            #expect(error.code == Int(EEXIST))
+        }
+        #expect(!FileManager.default.fileExists(atPath: danglingTarget.path))
+
+        let entries = try FileManager.default.contentsOfDirectory(atPath: base.path).sorted()
+        #expect(entries == ["existing.png", "link.png"])
+    }
+
+    @Test func testRenameExclPublishesAtomicallyWithZeroPartialPNGExposure() throws {
+        let img = try Self.makeTestCGImage(width: 24, height: 16)
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("appleplayer-shot-rename-excl-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: base) }
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+
+        let target = base.appendingPathComponent("atomic.png")
+        var renameObserved = false
+        let pngSig: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        try ApplePlayerView.writeScreenshotPNG(
+            cgImage: img,
+            to: target.path,
+            createParent: false,
+            linkItem: { _, _ in
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTSUP))
+            },
+            renameExclusive: { sourceDirFD, sourceName, destDirFD, destName in
+                renameObserved = true
+                // Before the atomic renameatx_np(..., RENAME_EXCL), destination
+                // must NOT exist (zero partial PNG exposed), sourceDirFD must
+                // point to a private 0700 directory, and staged file must
+                // already contain a complete valid PNG.
+                #expect(!FileManager.default.fileExists(atPath: target.path))
+                var dirStat = stat()
+                #expect(Darwin.fstat(sourceDirFD, &dirStat) == 0)
+                #expect((dirStat.st_mode & S_IFMT) == S_IFDIR)
+                #expect((dirStat.st_mode & 0o777) == 0o700)
+                let stagedFD = Darwin.openat(sourceDirFD, sourceName, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+                #expect(stagedFD >= 0)
+                if stagedFD >= 0 {
+                    defer { _ = Darwin.close(stagedFD) }
+                    var head = [UInt8](repeating: 0, count: 16)
+                    let n = head.withUnsafeMutableBytes { raw -> Int in
+                        guard let base = raw.baseAddress else { return 0 }
+                        return Darwin.read(stagedFD, base, raw.count)
+                    }
+                    #expect(n > 8)
+                    #expect(Array(head.prefix(8)) == pngSig)
+                }
+                return ApplePlayerView.defaultRenameExclusive(
+                    sourceDirFD: sourceDirFD,
+                    sourceName: sourceName,
+                    destDirFD: destDirFD,
+                    destName: destName
+                )
+            }
+        )
+
+        #expect(renameObserved)
+        let published = try Data(contentsOf: target)
+        #expect(published.count > 8)
+        #expect(Array(published.prefix(8)) == pngSig)
+        let entries = try FileManager.default.contentsOfDirectory(atPath: base.path).sorted()
+        #expect(entries == ["atomic.png"])
+    }
+
+    @Test func testRenameExclIgnoresStageDirSymlinkSwapInNonStickyParent() throws {
+        let img = try Self.makeTestCGImage(width: 24, height: 16)
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("appleplayer-shot-swap-\(UUID().uuidString)")
+        let decoyDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("appleplayer-shot-decoy-\(UUID().uuidString)")
+        defer {
+            try? FileManager.default.removeItem(at: base)
+            try? FileManager.default.removeItem(at: decoyDir)
+        }
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: decoyDir, withIntermediateDirectories: true)
+        let decoyPayload = Data("attacker-decoy-bytes".utf8)
+        let decoyFrame = decoyDir.appendingPathComponent("frame.png")
+        try decoyPayload.write(to: decoyFrame)
+
+        let target = base.appendingPathComponent("safe.png")
+        let pngSig: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+        var swappedName: String?
+
+        try ApplePlayerView.writeScreenshotPNG(
+            cgImage: img,
+            to: target.path,
+            createParent: false,
+            linkItem: { _, _ in throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTSUP)) },
+            renameExclusive: { sourceDirFD, sourceName, destDirFD, destName in
+                // Simulate an attacker swapping `.kankan-tmp-*` in the writable
+                // parent directory with a symlink pointing to `decoyDir`.
+                if let stageName = (try? FileManager.default.contentsOfDirectory(atPath: base.path))?
+                    .first(where: { $0.hasPrefix(".kankan-tmp-") })
+                {
+                    swappedName = stageName
+                    let stagePath = base.appendingPathComponent(stageName)
+                    let displaced = base.appendingPathComponent("displaced-stage")
+                    try? FileManager.default.moveItem(at: stagePath, to: displaced)
+                    try? FileManager.default.createSymbolicLink(at: stagePath, withDestinationURL: decoyDir)
+                }
+                return ApplePlayerView.defaultRenameExclusive(
+                    sourceDirFD: sourceDirFD,
+                    sourceName: sourceName,
+                    destDirFD: destDirFD,
+                    destName: destName
+                )
+            }
+        )
+
+        #expect(swappedName != nil)
+        let published = try Data(contentsOf: target)
+        #expect(published.count > 8)
+        #expect(Array(published.prefix(8)) == pngSig, "FD-anchored renameatx_np must publish our staged PNG, never the symlink decoy")
+        #expect(try Data(contentsOf: decoyFrame) == decoyPayload, "Decoy target must remain completely untouched")
+    }
+
+    @Test func testRenameExclVerifiesStageDirOwnershipAndPermissions() throws {
+        let img = try Self.makeTestCGImage(width: 24, height: 16)
+        let pngSig: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+
+        // 1. Foreign-owned stage directory must throw EPERM without unlinking
+        //    the directory or publishing a screenshot.
+        let foreignBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("appleplayer-shot-foreign-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: foreignBase) }
+        try FileManager.default.createDirectory(at: foreignBase, withIntermediateDirectories: true)
+        let foreignTarget = foreignBase.appendingPathComponent("blocked.png")
+        var renameCalledForForeign = false
+        do {
+            try ApplePlayerView.writeScreenshotPNG(
+                cgImage: img,
+                to: foreignTarget.path,
+                createParent: false,
+                linkItem: { _, _ in throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTSUP)) },
+                renameExclusive: { _, _, _, _ in
+                    renameCalledForForeign = true
+                    return 0
+                },
+                statStageDir: { fd, out in
+                    let rc = Darwin.fstat(fd, out)
+                    if rc == 0 {
+                        out.pointee.st_uid = Darwin.geteuid() &+ 1
+                        out.pointee.st_mode = mode_t(S_IFDIR | 0o700)
+                    }
+                    return rc
+                }
+            )
+            Issue.record("expected EPERM for foreign-owned staging directory")
+        } catch let error as NSError {
+            #expect(error.domain == NSPOSIXErrorDomain)
+            #expect(error.code == Int(EPERM))
+        }
+        #expect(!renameCalledForForeign)
+        #expect(!FileManager.default.fileExists(atPath: foreignTarget.path))
+        let foreignEntries = try FileManager.default.contentsOfDirectory(atPath: foreignBase.path)
+        #expect(foreignEntries.contains(where: { $0.hasPrefix(".kankan-tmp-") }), "Foreign-owned directory must not be unlinked")
+
+        // 2. Owner-matched directory with non-0700 permissions (e.g. FAT32/exFAT
+        //    reporting 0755) must clean up its empty staging directory, skip
+        //    renameatx_np, and fall back safely to copyScreenshotFileExclusively.
+        let looseBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("appleplayer-shot-loose-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: looseBase) }
+        try FileManager.default.createDirectory(at: looseBase, withIntermediateDirectories: true)
+        let looseTarget = looseBase.appendingPathComponent("fallback.png")
+        var renameCalledForLoose = false
+        try ApplePlayerView.writeScreenshotPNG(
+            cgImage: img,
+            to: looseTarget.path,
+            createParent: false,
+            linkItem: { _, _ in throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTSUP)) },
+            renameExclusive: { _, _, _, _ in
+                renameCalledForLoose = true
+                return 0
+            },
+            statStageDir: { fd, out in
+                let rc = Darwin.fstat(fd, out)
+                if rc == 0 {
+                    out.pointee.st_uid = Darwin.geteuid()
+                    out.pointee.st_mode = mode_t(S_IFDIR | 0o755)
+                }
+                return rc
+            }
+        )
+        #expect(!renameCalledForLoose)
+        let fallbackData = try Data(contentsOf: looseTarget)
+        #expect(fallbackData.count > 8)
+        #expect(Array(fallbackData.prefix(8)) == pngSig)
+        let looseEntries = try FileManager.default.contentsOfDirectory(atPath: looseBase.path).sorted()
+        #expect(looseEntries == ["fallback.png"])
+
+        // 3. Real inherited macOS ACL on a local APFS parent directory grants
+        //    non-owners search/add_file/delete_child even when `mkdirat` sets
+        //    mode `0700`: `defaultStageDirIsStrictlyPrivate` must detect the
+        //    extended ACL on `stageDirFD`, clean up the empty staging dir,
+        //    skip `renameatx_np`, and fall back to `copyScreenshotFileExclusively`.
+        let aclBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("appleplayer-shot-acl-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: aclBase) }
+        try FileManager.default.createDirectory(at: aclBase, withIntermediateDirectories: true)
+        let chmodProc = Process()
+        chmodProc.executableURL = URL(fileURLWithPath: "/bin/chmod")
+        chmodProc.arguments = ["+a", "everyone allow list,search,add_file,delete_child,directory_inherit", aclBase.path]
+        try chmodProc.run()
+        chmodProc.waitUntilExit()
+        try #require(chmodProc.terminationStatus == 0)
+
+        let aclTarget = aclBase.appendingPathComponent("acl-fallback.png")
+        var renameCalledForACL = false
+        try ApplePlayerView.writeScreenshotPNG(
+            cgImage: img,
+            to: aclTarget.path,
+            createParent: false,
+            linkItem: { _, _ in throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTSUP)) },
+            renameExclusive: { _, _, _, _ in
+                renameCalledForACL = true
+                return 0
+            }
+        )
+        #expect(!renameCalledForACL, "Inherited ACL on 0700 staging dir must bypass renameatx_np and fall back to O_EXCL copy")
+        let aclData = try Data(contentsOf: aclTarget)
+        #expect(aclData.count > 8)
+        #expect(Array(aclData.prefix(8)) == pngSig)
+        let aclEntries = try FileManager.default.contentsOfDirectory(atPath: aclBase.path).sorted()
+        #expect(aclEntries == ["acl-fallback.png"])
+
+        // 4. When strict privacy cannot be proven (e.g. non-local mount or
+        //    unreadable/ENOTSUP ACL via `verifyStageDirPrivate == false`),
+        //    clean up the empty staging dir and fall back to `O_EXCL` copy.
+        let unverifiedBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("appleplayer-shot-unverified-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: unverifiedBase) }
+        try FileManager.default.createDirectory(at: unverifiedBase, withIntermediateDirectories: true)
+        let unverifiedTarget = unverifiedBase.appendingPathComponent("unverified-fallback.png")
+        var renameCalledForUnverified = false
+        var verifiedFD: Int32 = -1
+        try ApplePlayerView.writeScreenshotPNG(
+            cgImage: img,
+            to: unverifiedTarget.path,
+            createParent: false,
+            linkItem: { _, _ in throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTSUP)) },
+            renameExclusive: { _, _, _, _ in
+                renameCalledForUnverified = true
+                return 0
+            },
+            verifyStageDirPrivate: { fd in
+                verifiedFD = fd
+                return false
+            }
+        )
+        #expect(verifiedFD >= 0)
+        #expect(!renameCalledForUnverified)
+        let unverifiedData = try Data(contentsOf: unverifiedTarget)
+        #expect(unverifiedData.count > 8)
+        #expect(Array(unverifiedData.prefix(8)) == pngSig)
+        let unverifiedEntries = try FileManager.default.contentsOfDirectory(atPath: unverifiedBase.path).sorted()
+        #expect(unverifiedEntries == ["unverified-fallback.png"])
+    }
+
+    @Test func testStageDirMountFlagsRejectNonLocalAndIgnoreOwnership() {
+        #expect(ApplePlayerView.stageDirMountFlagsAllowPrivateStaging(UInt32(MNT_LOCAL)))
+        #expect(!ApplePlayerView.stageDirMountFlagsAllowPrivateStaging(UInt32(MNT_LOCAL) | UInt32(MNT_IGNORE_OWNERSHIP)))
+        #expect(!ApplePlayerView.stageDirMountFlagsAllowPrivateStaging(0))
+        #expect(!ApplePlayerView.stageDirMountFlagsAllowPrivateStaging(UInt32(MNT_IGNORE_OWNERSHIP)))
+    }
+
+    @Test(arguments: [true, false])
+    func testFallbackPreservesExistingFileAndSymlinkAcrossRenameExclAndDirectPaths(useRenameExcl: Bool) throws {
+        let img = try Self.makeTestCGImage(width: 16, height: 12)
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("appleplayer-shot-eexist-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: base) }
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+
+        let renameFn: (Int32, String, Int32, String) -> Int32 = useRenameExcl
+            ? ApplePlayerView.defaultRenameExclusive
+            : { _, _, _, _ in ENOTSUP }
+
+        let existing = base.appendingPathComponent("existing.png")
+        let sentinel = Data("keep-me".utf8)
+        try sentinel.write(to: existing)
+        do {
+            try ApplePlayerView.writeScreenshotPNG(
+                cgImage: img,
+                to: existing.path,
+                createParent: false,
+                linkItem: { _, _ in throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTSUP)) },
+                renameExclusive: renameFn
+            )
+            Issue.record("expected EEXIST for existing regular file")
+        } catch let error as NSError {
+            #expect(error.domain == NSPOSIXErrorDomain)
+            #expect(error.code == Int(EEXIST))
+        }
+        #expect(try Data(contentsOf: existing) == sentinel)
+
+        let danglingTarget = base.appendingPathComponent("outside.png")
+        let symlink = base.appendingPathComponent("link.png")
+        try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: danglingTarget)
+        do {
+            try ApplePlayerView.writeScreenshotPNG(
+                cgImage: img,
+                to: symlink.path,
+                createParent: false,
+                linkItem: { _, _ in throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTSUP)) },
+                renameExclusive: renameFn
+            )
+            Issue.record("expected EEXIST for dangling symlink")
+        } catch let error as NSError {
+            #expect(error.domain == NSPOSIXErrorDomain)
+            #expect(error.code == Int(EEXIST))
+        }
+        #expect(!FileManager.default.fileExists(atPath: danglingTarget.path))
+        let entries = try FileManager.default.contentsOfDirectory(atPath: base.path).sorted()
+        #expect(entries == ["existing.png", "link.png"])
+    }
+
+    @Test func testDirectFallbackFailureNeverUnlinksReplacementFileOrSymlink() throws {
+        let img = try Self.makeTestCGImage(width: 16, height: 12)
+        let base = FileManager.default.temporaryDirectory
+            .appendingPathComponent("appleplayer-shot-replace-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: base) }
+        try FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+
+        // 1. Another process replaces the destination with a new regular file
+        //    while we are copying, then our write fails: deferred cleanup must
+        //    NOT unlink the replacement file (different inode).
+        let replacedTarget = base.appendingPathComponent("replaced-file.png")
+        let replacementBytes = Data("other-process-replacement".utf8)
+        do {
+            try ApplePlayerView.writeScreenshotPNG(
+                cgImage: img,
+                to: replacedTarget.path,
+                createParent: false,
+                linkItem: { _, _ in throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTSUP)) },
+                renameExclusive: { _, _, _, _ in ENOTSUP },
+                onBeforeDirectWrite: { destURL in
+                    let otherTmp = base.appendingPathComponent("other-writer.tmp")
+                    try replacementBytes.write(to: otherTmp)
+                    try #require(Darwin.rename(otherTmp.path, destURL.path) == 0)
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(EIO))
+                }
+            )
+            Issue.record("expected simulated write error")
+        } catch let error as NSError {
+            #expect(error.domain == NSPOSIXErrorDomain)
+            #expect(error.code == Int(EIO))
+        }
+        #expect(try Data(contentsOf: replacedTarget) == replacementBytes)
+
+        // 2. Another process replaces the destination with a symlink while we
+        //    are copying, then cancellation hits: deferred cleanup must NOT
+        //    unlink the replacement symlink.
+        let replacedLink = base.appendingPathComponent("replaced-link.png")
+        let linkDest = base.appendingPathComponent("real-target.png")
+        do {
+            try ApplePlayerView.writeScreenshotPNG(
+                cgImage: img,
+                to: replacedLink.path,
+                createParent: false,
+                linkItem: { _, _ in throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTSUP)) },
+                renameExclusive: { _, _, _, _ in ENOTSUP },
+                onBeforeDirectWrite: { destURL in
+                    try #require(Darwin.unlink(destURL.path) == 0)
+                    try FileManager.default.createSymbolicLink(at: destURL, withDestinationURL: linkDest)
+                    throw CancellationError()
+                }
+            )
+            Issue.record("expected CancellationError")
+        } catch is CancellationError {
+            // Expected.
+        }
+        var linkStat = stat()
+        #expect(Darwin.lstat(replacedLink.path, &linkStat) == 0)
+        #expect((linkStat.st_mode & S_IFMT) == S_IFLNK)
+
+        // 3. Direct fallback never unlinks `destURL` by path on write failure
+        //    (avoiding any lstat+unlink TOCTOU window in shared directories),
+        //    while cleaning up all private staging directories.
+        let ownPartial = base.appendingPathComponent("own-partial.png")
+        do {
+            try ApplePlayerView.writeScreenshotPNG(
+                cgImage: img,
+                to: ownPartial.path,
+                createParent: false,
+                linkItem: { _, _ in throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOTSUP)) },
+                renameExclusive: { _, _, _, _ in ENOTSUP },
+                onBeforeDirectWrite: { _ in
+                    throw NSError(domain: NSPOSIXErrorDomain, code: Int(ENOSPC))
+                }
+            )
+            Issue.record("expected simulated ENOSPC")
+        } catch let error as NSError {
+            #expect(error.domain == NSPOSIXErrorDomain)
+            #expect(error.code == Int(ENOSPC))
+        }
+        var partialStat = stat()
+        #expect(Darwin.lstat(ownPartial.path, &partialStat) == 0)
+        let entries = try FileManager.default.contentsOfDirectory(atPath: base.path)
+        #expect(entries.allSatisfy { !$0.hasPrefix(".kankan-") })
     }
 
     @Test @MainActor func testCaptureScreenshotFailsWhenIdleOrClosed() async throws {

@@ -200,6 +200,11 @@ final class Packet: ObjectQueueItem {
     /// The HLS presentation timeline anchored a discontinuity at this packet,
     /// so the decode track must drain its old epoch before decoding it.
     var startsTimestampDiscontinuity = false
+    /// Monotonic timeline epoch stamped when a packet is demuxed (and inherited
+    /// by in-band CEA-608 caption packets extracted from its decoded video
+    /// frame). Tracks drop packets whose epoch predates their latest seek or
+    /// loop flush so stale in-flight captions cannot contaminate a flushed codec.
+    var timelineEpoch: UInt64?
     var duration: Int64 = 0
     var timestamp: Int64 = 0
     var position: Int64 = 0

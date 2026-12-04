@@ -9,8 +9,85 @@ import AVFoundation
 import FFmpegKit
 import Libavformat
 
+/// Shares a single logical in-band CEA-608 closed-caption track across every
+/// video variant of an `MEPlayerItem`. Adaptive or manual video switches keep
+/// the same logical caption track ID, selection state, and overlay binding
+/// without dropping captions until the user re-selects a new entry.
+final class ClosedCaptionsRegistry {
+    private let lock = NSLock()
+    private var _track: FFmpegAssetTrack?
+    private var _lastSourceVideoTrackID: Int32?
+    private var _minimumTimelineEpoch: UInt64 = 0
+
+    var track: FFmpegAssetTrack? {
+        lock.withLock { _track }
+    }
+
+    func setMinimumTimelineEpoch(_ epoch: UInt64) {
+        lock.withLock {
+            if epoch > _minimumTimelineEpoch {
+                _minimumTimelineEpoch = epoch
+            }
+        }
+    }
+
+    func ensureTrack(for videoTrack: FFmpegAssetTrack, options: KSOptions) -> FFmpegAssetTrack? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !videoTrack.isDetached else { return nil }
+        if let existing = _track, !existing.isDetached {
+            return existing
+        }
+        guard let created = FFmpegAssetTrack(
+            closedCaptionsFor: videoTrack,
+            options: options,
+            sharedTrackID: FFmpegAssetTrack.closedCaptionsTrackIDBase
+        ) else {
+            return nil
+        }
+        if _minimumTimelineEpoch > 0 {
+            created.subtitle?.setMinimumTimelineEpoch(_minimumTimelineEpoch)
+        }
+        _track = created
+        return created
+    }
+
+    /// Records the video stream feeding in-band captions and returns true when
+    /// the caption source switched from a different video variant.
+    func noteSourceVideoTrackID(_ videoTrackID: Int32) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let switched = _lastSourceVideoTrackID.map { $0 != videoTrackID } ?? false
+        _lastSourceVideoTrackID = videoTrackID
+        return switched
+    }
+
+    func reset() {
+        let old: FFmpegAssetTrack? = lock.withLock {
+            let track = _track
+            _track = nil
+            _lastSourceVideoTrackID = nil
+            return track
+        }
+        old?.detachStream()
+        old?.subtitle?.shutdown()
+    }
+}
+
 public class FFmpegAssetTrack: MediaPlayerTrack {
-    public private(set) var trackID: Int32 = 0
+    /// Synthetic track ID base for in-band CEA-608 closed-caption tracks derived
+    /// from video streams. Offset far above container stream indices so closed
+    /// captions never collide with demuxed stream 0 and remain strictly positive
+    /// (negative IDs mean "subtitles off" in the Appleplayer bridge).
+    static let closedCaptionsTrackIDBase: Int32 = 1_000_000
+
+    static func closedCaptionsTrackID(forVideoTrackID videoTrackID: Int32) -> Int32 {
+        let normalized = max(0, videoTrackID)
+        let (id, overflow) = closedCaptionsTrackIDBase.addingReportingOverflow(normalized)
+        return overflow ? .max : id
+    }
+
+    public internal(set) var trackID: Int32 = 0
     public let codecName: String
     public var name: String = ""
     public private(set) var languageCode: String?
@@ -33,8 +110,11 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
     /// `isEnabled` read dereferenced a freed `AVStream` after shutdown.
     private let streamLock = NSLock()
     private var _stream: UnsafeMutablePointer<AVStream>?
+    private var _isDetached = false
     private var streamEnabled = false
     private var selectionChanged: (() -> Void)?
+
+    var isDetached: Bool { streamLock.withLock { _isDetached } }
 
     /// Forgets the `AVStream` before its `AVFormatContext` is freed. Called on
     /// the close thread for every asset track, so no later `isEnabled` access
@@ -42,6 +122,7 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
     func detachStream() {
         streamLock.withLock {
             _stream = nil
+            _isDetached = true
             streamEnabled = false
         }
     }
@@ -70,9 +151,49 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
     public let fieldOrder: FFmpegFieldOrder
     public let formatDescription: CMFormatDescription?
     private var _closedCaptionsTrack: FFmpegAssetTrack?
+    private var _closedCaptionsRegistry: ClosedCaptionsRegistry?
+    var closedCaptionsRegistry: ClosedCaptionsRegistry? {
+        get { streamLock.withLock { _closedCaptionsRegistry } }
+        set { streamLock.withLock { _closedCaptionsRegistry = newValue } }
+    }
     var closedCaptionsTrack: FFmpegAssetTrack? {
-        get { streamLock.withLock { _closedCaptionsTrack } }
+        get {
+            let (registry, local) = streamLock.withLock { (_closedCaptionsRegistry, _closedCaptionsTrack) }
+            return registry?.track ?? local
+        }
         set { streamLock.withLock { _closedCaptionsTrack = newValue } }
+    }
+
+    func ensureClosedCaptionsTrack(options: KSOptions) -> FFmpegAssetTrack? {
+        if let registry = streamLock.withLock({ _closedCaptionsRegistry }) {
+            return registry.ensureTrack(for: self, options: options)
+        }
+        guard !isDetached else { return nil }
+        if let existing = streamLock.withLock({ _closedCaptionsTrack }), !existing.isDetached {
+            return existing
+        }
+        guard let created = FFmpegAssetTrack(closedCaptionsFor: self, options: options) else {
+            return nil
+        }
+        return streamLock.withLock {
+            if _isDetached {
+                created.detachStream()
+                created.subtitle?.shutdown()
+                return nil
+            }
+            if let existing = _closedCaptionsTrack, !existing.isDetached {
+                created.detachStream()
+                created.subtitle?.shutdown()
+                return existing
+            }
+            _closedCaptionsTrack = created
+            return created
+        }
+    }
+
+    func noteClosedCaptionsSourceVideo() -> Bool {
+        guard let registry = streamLock.withLock({ _closedCaptionsRegistry }) else { return false }
+        return registry.noteSourceVideoTrackID(trackID)
     }
     let isConvertNALSize: Bool
     var seekByBytes = false
@@ -192,6 +313,26 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
     convenience init?(codecpar: AVCodecParameters) {
         var codecpar = codecpar
         self.init(copying: &codecpar)
+    }
+
+    /// Creates a synthetic in-band CEA-608 closed-caption track paired with a
+    /// video stream. Always discoverable regardless of `autoSelectEmbedSubtitle`,
+    /// and starts disabled when automatic subtitle selection is off so the
+    /// picker can expose and toggle it manually.
+    convenience init?(closedCaptionsFor videoTrack: FFmpegAssetTrack, options: KSOptions, sharedTrackID: Int32? = nil) {
+        var codecpar = AVCodecParameters()
+        codecpar.codec_type = AVMEDIA_TYPE_SUBTITLE
+        codecpar.codec_id = AV_CODEC_ID_EIA_608
+        self.init(copying: &codecpar)
+        trackID = sharedTrackID ?? Self.closedCaptionsTrackID(forVideoTrackID: videoTrack.trackID)
+        name = "Closed Captions"
+        startTime = videoTrack.startTime
+        timebase = videoTrack.timebase
+        let subtitle = SyncPlayerItemTrack<SubtitleFrame>(mediaType: .subtitle, frameCapacity: 255, options: options)
+        subtitle.timestampsMayDiscontinue = true
+        self.subtitle = subtitle
+        subtitle.decode()
+        isEnabled = options.autoSelectEmbedSubtitle
     }
 
     private init?(copying source: UnsafePointer<AVCodecParameters>) {
@@ -387,7 +528,11 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
     func createContext(options: KSOptions, hardwareDecode: Bool? = nil) throws -> UnsafeMutablePointer<AVCodecContext> {
         try withExtendedLifetime(self) {
             var parameters = codecpar.pointee
-            return try parameters.createContext(options: options, hardwareDecode: hardwareDecode)
+            let context = try parameters.createContext(options: options, hardwareDecode: hardwareDecode)
+            if mediaType == .subtitle {
+                context.pointee.pkt_timebase = timebase.rational
+            }
+            return context
         }
     }
 
@@ -399,7 +544,7 @@ public class FFmpegAssetTrack: MediaPlayerTrack {
             // subtitles used to be forced to DEFAULT here, so deselecting them
             // kept every subtitle decoder running for nothing.
             let changed = streamLock.withLock {
-                let enabled = _stream != nil && newValue
+                let enabled = !_isDetached && newValue
                 guard enabled != streamEnabled else { return false }
                 streamEnabled = enabled
                 return true

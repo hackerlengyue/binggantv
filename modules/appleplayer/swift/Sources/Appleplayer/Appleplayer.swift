@@ -4,6 +4,7 @@ import AVKit
 import Combine
 import CoreImage
 import CoreMedia
+import Darwin
 import Foundation
 import ImageIO
 import KSPlayer
@@ -477,6 +478,7 @@ final class ApplePlayerView: NSView, Player {
         let generation: UInt64
         let avItemID: ObjectIdentifier?
         let videoTrackID: Int32?
+        let meSubtitleTrackIDs: [Int32]
         let avAudioTrackID: Int32?
         let avAudioFormat: CMFormatDescription?
         let avSubtitleTrackID: Int32?
@@ -1276,6 +1278,37 @@ final class ApplePlayerView: NSView, Player {
     }
 
     nonisolated static func writeScreenshotPNG(cgImage: CGImage, to outputPath: String, createParent: Bool = true) throws {
+        try writeScreenshotPNG(cgImage: cgImage, to: outputPath, createParent: createParent) { source, destination in
+            try FileManager.default.linkItem(at: source, to: destination)
+        }
+    }
+
+    nonisolated static func writeScreenshotPNG(
+        cgImage: CGImage,
+        to outputPath: String,
+        createParent: Bool = true,
+        linkItem: (URL, URL) throws -> Void
+    ) throws {
+        try writeScreenshotPNG(
+            cgImage: cgImage,
+            to: outputPath,
+            createParent: createParent,
+            linkItem: linkItem,
+            renameExclusive: defaultRenameExclusive,
+            onBeforeDirectWrite: nil
+        )
+    }
+
+    nonisolated static func writeScreenshotPNG(
+        cgImage: CGImage,
+        to outputPath: String,
+        createParent: Bool = true,
+        linkItem: (URL, URL) throws -> Void,
+        renameExclusive: (Int32, String, Int32, String) -> Int32,
+        statStageDir: (Int32, UnsafeMutablePointer<stat>) -> Int32 = { Darwin.fstat($0, $1) },
+        verifyStageDirPrivate: (Int32) -> Bool = defaultStageDirIsStrictlyPrivate,
+        onBeforeDirectWrite: ((URL) throws -> Void)? = nil
+    ) throws {
         try Task.checkCancellation()
         let trimmed = outputPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -1326,7 +1359,330 @@ final class ApplePlayerView: NSView, Player {
             )
         }
         try Task.checkCancellation()
-        try fm.linkItem(at: tmpURL, to: destURL)
+        try publishScreenshotFile(
+            from: tmpURL,
+            to: destURL,
+            linkItem: linkItem,
+            renameExclusive: renameExclusive,
+            statStageDir: statStageDir,
+            verifyStageDirPrivate: verifyStageDirPrivate,
+            onBeforeDirectWrite: onBeforeDirectWrite
+        )
+    }
+
+    nonisolated static func defaultRenameExclusive(
+        sourceDirFD: Int32,
+        sourceName: String,
+        destDirFD: Int32,
+        destName: String
+    ) -> Int32 {
+        Darwin.renameatx_np(sourceDirFD, sourceName, destDirFD, destName, UInt32(RENAME_EXCL)) == 0 ? 0 : errno
+    }
+
+    /// Returns true only when mount flags indicate a local volume that enforces
+    /// POSIX ownership (`MNT_LOCAL` set and `MNT_IGNORE_OWNERSHIP` / `noowners`
+    /// unset). Volumes mounted with `noowners` treat any local user as the
+    /// directory's owner despite mode `0700`, so staging falls back to `O_EXCL`.
+    nonisolated static func stageDirMountFlagsAllowPrivateStaging(_ flags: UInt32) -> Bool {
+        (flags & UInt32(MNT_LOCAL)) != 0 && (flags & UInt32(MNT_IGNORE_OWNERSHIP)) == 0
+    }
+
+    /// Verifies that an owner-matched `0700` staging directory resides on a
+    /// local ownership-enforcing filesystem (`MNT_LOCAL`, not `noowners`) and
+    /// carries no extended ACL entries (such as inherited `directory_inherit`
+    /// ACEs granting non-owners search, add-file, or delete-child access
+    /// despite mode `0700`). Returns `false` whenever strict privacy cannot be
+    /// proven (any ACL entry, any non-`ENOENT` ACL error such as
+    /// `ENOTSUP`/`EACCES`, non-local mount, or `MNT_IGNORE_OWNERSHIP`).
+    nonisolated static func defaultStageDirIsStrictlyPrivate(fd: Int32) -> Bool {
+        var fs = statfs()
+        guard Darwin.fstatfs(fd, &fs) == 0,
+              stageDirMountFlagsAllowPrivateStaging(fs.f_flags)
+        else {
+            return false
+        }
+        errno = 0
+        if let acl = Darwin.acl_get_fd_np(fd, ACL_TYPE_EXTENDED) {
+            defer { _ = Darwin.acl_free(UnsafeMutableRawPointer(acl)) }
+            var entry: acl_entry_t?
+            return Darwin.acl_get_entry(acl, ACL_FIRST_ENTRY.rawValue, &entry) != 0
+        }
+        return errno == ENOENT
+    }
+
+    /// Publishes the staged PNG into `destURL` without clobbering an existing
+    /// file or following symlinks. On volumes without hard links (e.g. exFAT,
+    /// FAT32, SMB/network mounts), stages a complete PNG inside an FD-pinned
+    /// private `0700` sibling directory (verified local, owner-only, and free
+    /// of extended ACLs) and atomically publishes it via
+    /// `renameatx_np(..., RENAME_EXCL)` so no partial PNG is ever visible at
+    /// `destURL` and a parent-directory symlink swap cannot redirect rename or
+    /// cleanup; falls back to direct `O_CREAT | O_EXCL | O_NOFOLLOW` copy
+    /// (without path-based unlink on failure) whenever the volume lacks
+    /// `RENAME_EXCL` or strict staging privacy cannot be established.
+    nonisolated static func publishScreenshotFile(
+        from sourceURL: URL,
+        to destURL: URL,
+        linkItem: (URL, URL) throws -> Void = { try FileManager.default.linkItem(at: $0, to: $1) },
+        renameExclusive: (Int32, String, Int32, String) -> Int32 = defaultRenameExclusive,
+        statStageDir: (Int32, UnsafeMutablePointer<stat>) -> Int32 = { Darwin.fstat($0, $1) },
+        verifyStageDirPrivate: (Int32) -> Bool = defaultStageDirIsStrictlyPrivate,
+        onBeforeDirectWrite: ((URL) throws -> Void)? = nil
+    ) throws {
+        try Task.checkCancellation()
+        do {
+            try linkItem(sourceURL, destURL)
+            return
+        } catch {
+            guard isHardLinkUnsupportedError(error) else {
+                throw error
+            }
+        }
+        if try publishScreenshotViaRenameExcl(
+            from: sourceURL,
+            to: destURL,
+            renameExclusive: renameExclusive,
+            statStageDir: statStageDir,
+            verifyStageDirPrivate: verifyStageDirPrivate
+        ) {
+            return
+        }
+        try copyScreenshotFileExclusively(
+            from: sourceURL,
+            to: destURL,
+            onBeforeWrite: onBeforeDirectWrite
+        )
+    }
+
+    private nonisolated static func isHardLinkUnsupportedError(_ error: Error) -> Bool {
+        var current: NSError? = error as NSError
+        var depth = 0
+        while let ns = current, depth < 6 {
+            if ns.domain == NSPOSIXErrorDomain {
+                let code = Int32(ns.code)
+                if code == EEXIST { return false }
+                if code == ENOTSUP || code == EOPNOTSUPP || code == EXDEV || code == EPERM || code == ENOSYS {
+                    return true
+                }
+            } else if ns.domain == NSCocoaErrorDomain {
+                if ns.code == NSFileWriteFileExistsError { return false }
+                if ns.code == NSFeatureUnsupportedError { return true }
+            }
+            current = ns.userInfo[NSUnderlyingErrorKey] as? NSError
+            depth += 1
+        }
+        return false
+    }
+
+    private nonisolated static func posixError(_ code: Int32, path: String? = nil) -> NSError {
+        var userInfo: [String: Any] = [
+            NSLocalizedDescriptionKey: String(cString: strerror(code)),
+        ]
+        if let path {
+            userInfo[NSFilePathErrorKey] = path
+        }
+        return NSError(domain: NSPOSIXErrorDomain, code: Int(code), userInfo: userInfo)
+    }
+
+    private nonisolated static func copyFileContents(
+        from srcFD: Int32,
+        sourcePath: String,
+        to dstFD: Int32,
+        destPath: String
+    ) throws {
+        var buffer = [UInt8](repeating: 0, count: 65536)
+        while true {
+            try Task.checkCancellation()
+            let bytesRead = buffer.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return 0 }
+                while true {
+                    let n = Darwin.read(srcFD, base, raw.count)
+                    if n < 0 && errno == EINTR { continue }
+                    return n
+                }
+            }
+            if bytesRead == 0 {
+                break
+            }
+            if bytesRead < 0 {
+                throw posixError(errno, path: sourcePath)
+            }
+            try buffer.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var offset = 0
+                while offset < bytesRead {
+                    try Task.checkCancellation()
+                    let written = Darwin.write(dstFD, base.advanced(by: offset), bytesRead - offset)
+                    if written < 0 {
+                        if errno == EINTR { continue }
+                        throw posixError(errno, path: destPath)
+                    }
+                    offset += written
+                }
+            }
+        }
+        if Darwin.fsync(dstFD) != 0 {
+            let err = errno
+            if err != EINVAL && err != ENOTSUP && err != EOPNOTSUPP {
+                throw posixError(err, path: destPath)
+            }
+        }
+    }
+
+    /// Stages a complete PNG inside an FD-pinned private `0700` sibling
+    /// directory in `destURL`'s parent directory and atomically publishes it
+    /// via `renameatx_np(..., RENAME_EXCL)`. Because every operation after
+    /// `openat(..., O_NOFOLLOW)` is anchored to `stageDirFD` and `destDirFD`,
+    /// replacing the staging directory entry with a symlink in a non-sticky
+    /// parent cannot redirect staging, publish, or cleanup. Returns `true` on
+    /// publish, `false` when the filesystem does not support `RENAME_EXCL`,
+    /// and throws on `EEXIST` or any other failure.
+    private nonisolated static func publishScreenshotViaRenameExcl(
+        from sourceURL: URL,
+        to destURL: URL,
+        renameExclusive: (Int32, String, Int32, String) -> Int32,
+        statStageDir: (Int32, UnsafeMutablePointer<stat>) -> Int32 = { Darwin.fstat($0, $1) },
+        verifyStageDirPrivate: (Int32) -> Bool = defaultStageDirIsStrictlyPrivate
+    ) throws -> Bool {
+        try Task.checkCancellation()
+        let destDirURL = destURL.deletingLastPathComponent()
+        let destFileName = destURL.lastPathComponent
+        guard !destFileName.isEmpty, destFileName != ".", destFileName != ".." else {
+            throw posixError(EINVAL, path: destURL.path)
+        }
+
+        let srcFD = Darwin.open(sourceURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard srcFD >= 0 else {
+            throw posixError(errno, path: sourceURL.path)
+        }
+        defer { _ = Darwin.close(srcFD) }
+
+        let destDirFD = Darwin.open(destDirURL.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard destDirFD >= 0 else {
+            throw posixError(errno, path: destDirURL.path)
+        }
+        defer { _ = Darwin.close(destDirFD) }
+
+        let stageDirName = ".kankan-tmp-\(UUID().uuidString)"
+        let stageDirPath = destDirURL.appendingPathComponent(stageDirName).path
+        try Task.checkCancellation()
+        guard Darwin.mkdirat(destDirFD, stageDirName, mode_t(0o700)) == 0 else {
+            throw posixError(errno, path: stageDirPath)
+        }
+
+        let stageDirFD = Darwin.openat(destDirFD, stageDirName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard stageDirFD >= 0 else {
+            let err = errno
+            _ = Darwin.unlinkat(destDirFD, stageDirName, AT_REMOVEDIR)
+            throw posixError(err, path: stageDirPath)
+        }
+        var stageStat = stat()
+        guard statStageDir(stageDirFD, &stageStat) == 0 else {
+            let err = errno
+            _ = Darwin.close(stageDirFD)
+            throw posixError(err, path: stageDirPath)
+        }
+        guard stageStat.st_uid == Darwin.geteuid() else {
+            // Another user replaced `stageDirName` with their own directory
+            // between `mkdirat` and `openat`: refuse without unlinking it.
+            _ = Darwin.close(stageDirFD)
+            throw posixError(EPERM, path: stageDirPath)
+        }
+        guard (stageStat.st_mode & mode_t(0o077)) == 0,
+              verifyStageDirPrivate(stageDirFD)
+        else {
+            // The filesystem ignored `0700` (e.g. FAT32/exFAT), is non-local,
+            // carries an inherited/extended ACL, or ACL privacy cannot be
+            // proven: remove our empty dir and fall back to direct `O_EXCL`.
+            _ = Darwin.close(stageDirFD)
+            _ = Darwin.unlinkat(destDirFD, stageDirName, AT_REMOVEDIR)
+            return false
+        }
+        let stagedFileName = "frame.png"
+        let stagedFilePath = destDirURL.appendingPathComponent(stageDirName).appendingPathComponent(stagedFileName).path
+        var createdTemp = false
+        var renamed = false
+        defer {
+            if createdTemp, !renamed {
+                _ = Darwin.unlinkat(stageDirFD, stagedFileName, 0)
+            }
+            _ = Darwin.close(stageDirFD)
+            _ = Darwin.unlinkat(destDirFD, stageDirName, AT_REMOVEDIR)
+        }
+
+        try Task.checkCancellation()
+        let tmpFD = Darwin.openat(
+            stageDirFD,
+            stagedFileName,
+            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+            mode_t(0o644)
+        )
+        guard tmpFD >= 0 else {
+            throw posixError(errno, path: stagedFilePath)
+        }
+        createdTemp = true
+        var tmpOpen = true
+        defer {
+            if tmpOpen {
+                _ = Darwin.close(tmpFD)
+            }
+        }
+
+        try copyFileContents(from: srcFD, sourcePath: sourceURL.path, to: tmpFD, destPath: stagedFilePath)
+        try Task.checkCancellation()
+        tmpOpen = false
+        if Darwin.close(tmpFD) != 0 {
+            throw posixError(errno, path: stagedFilePath)
+        }
+        try Task.checkCancellation()
+        let err = renameExclusive(stageDirFD, stagedFileName, destDirFD, destFileName)
+        if err == 0 {
+            renamed = true
+            return true
+        }
+        if err == ENOTSUP || err == EOPNOTSUPP || err == ENOSYS || err == EINVAL {
+            return false
+        }
+        throw posixError(err, path: destURL.path)
+    }
+
+    private nonisolated static func copyScreenshotFileExclusively(
+        from sourceURL: URL,
+        to destURL: URL,
+        onBeforeWrite: ((URL) throws -> Void)? = nil
+    ) throws {
+        try Task.checkCancellation()
+        let srcFD = Darwin.open(sourceURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard srcFD >= 0 else {
+            throw posixError(errno, path: sourceURL.path)
+        }
+        defer { _ = Darwin.close(srcFD) }
+
+        try Task.checkCancellation()
+        let dstFD = Darwin.open(destURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o644))
+        guard dstFD >= 0 else {
+            throw posixError(errno, path: destURL.path)
+        }
+        var dstOpen = true
+        defer {
+            // Never unlink `destURL` by path on failure or cancellation:
+            // check-then-unlink in a shared directory has a TOCTOU gap that
+            // could delete a replacement file or symlink created by another
+            // process. Closing `dstFD` and propagating the error is strictly
+            // safer on the rare fallback volumes lacking both hard links and
+            // `RENAME_EXCL`.
+            if dstOpen {
+                _ = Darwin.close(dstFD)
+            }
+        }
+
+        try onBeforeWrite?(destURL)
+        try copyFileContents(from: srcFD, sourcePath: sourceURL.path, to: dstFD, destPath: destURL.path)
+        try Task.checkCancellation()
+        dstOpen = false
+        if Darwin.close(dstFD) != 0 {
+            throw posixError(errno, path: destURL.path)
+        }
     }
 
     func snapshot() -> PlayerSnapshot {
@@ -2103,10 +2459,13 @@ final class ApplePlayerView: NSView, Player {
             let avSubtitleTracks = avPlayer?.tracks(mediaType: .subtitle)
             let activeAVSubtitle = avSubtitleTracks?.first(where: \.isEnabled)
             let avSubtitleTrackCount = avSubtitleTracks?.count ?? 0
+            let meSubtitleTracks = mePlayer?.tracks(mediaType: .subtitle)
+            let meSubtitleTrackIDs = meSubtitleTracks?.map(\.trackID) ?? []
             let meta: CachedTrackMetadata
             if let existing = cachedTrackMetadata, existing.playerID == playerID,
                existing.generation == trackCacheGeneration, existing.avItemID == avItemID,
                existing.videoTrackID == activeVideo?.trackID,
+               existing.meSubtitleTrackIDs == meSubtitleTrackIDs,
                existing.avAudioTrackID == activeAVAudio?.trackID, existing.avAudioFormat == activeAVAudioFormat,
                existing.avSubtitleTrackID == activeAVSubtitle?.trackID,
                existing.avSubtitleTrackCount == avSubtitleTrackCount
@@ -2176,7 +2535,7 @@ final class ApplePlayerView: NSView, Player {
                     )
                 }
 
-                let rawSubtitleTracks = avSubtitleTracks ?? player.tracks(mediaType: .subtitle)
+                let rawSubtitleTracks = avSubtitleTracks ?? meSubtitleTracks ?? player.tracks(mediaType: .subtitle)
                 let builtSubtitleTracks: [TrackInfo] = rawSubtitleTracks.map { track in
                     let codec: String
                     if let ff = track as? FFmpegAssetTrack {
@@ -2202,6 +2561,7 @@ final class ApplePlayerView: NSView, Player {
                     generation: trackCacheGeneration,
                     avItemID: avItemID,
                     videoTrackID: activeVideo?.trackID,
+                    meSubtitleTrackIDs: meSubtitleTrackIDs,
                     avAudioTrackID: activeAVAudio?.trackID,
                     avAudioFormat: activeAVAudioFormat,
                     avSubtitleTrackID: activeAVSubtitle?.trackID,

@@ -22,12 +22,18 @@ protocol PlayerItemTrackProtocol: CapacityProtocol, AnyObject {
     var delegate: CodecCapacityDelegate? { get set }
     func decode()
     func seek(time: TimeInterval)
-    func flushDecodedFrames(seekTarget: TimeInterval, onPresentationTimeline: Bool)
+    func flushDecodedFrames(seekTarget: TimeInterval, onPresentationTimeline: Bool, timelineEpoch: UInt64?)
     func putPacket(packet: Packet)
     func signalEndOfFile()
     func finishSynchronousDecoding()
 //    func getOutputRender<Frame: ObjectQueueItem>(where predicate: ((Frame) -> Bool)?) -> Frame?
     func shutdown()
+}
+
+extension PlayerItemTrackProtocol {
+    func flushDecodedFrames(seekTarget: TimeInterval, onPresentationTimeline: Bool) {
+        flushDecodedFrames(seekTarget: seekTarget, onPresentationTimeline: onPresentationTimeline, timelineEpoch: nil)
+    }
 }
 
 private enum PacketDisposition {
@@ -222,6 +228,21 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     /// be decoded (or published) into a timeline that has already moved on.
     /// Guarded by `stateLock`.
     private var loopPacketsGeneration: UInt64 = 0
+    /// Minimum accepted `Packet.timelineEpoch`. Advanced by seeks and seamless
+    /// loop cycle transitions so stale in-flight packets (such as CEA-608
+    /// captions emitted from an old video decode after a seek flush) are
+    /// dropped before they can consume `.flush` or seed the flushed decoder.
+    /// Guarded by `stateLock`.
+    fileprivate var _timelineEpoch: UInt64 = 0
+    var currentTimelineEpoch: UInt64 { stateLock.withLock { _timelineEpoch } }
+
+    func setMinimumTimelineEpoch(_ epoch: UInt64) {
+        stateLock.withLock {
+            if epoch > _timelineEpoch {
+                _timelineEpoch = epoch
+            }
+        }
+    }
     /// Cue-relative start of the newest subtitle cue observed in the current
     /// seek/loop epoch. An open-ended cue that arrives out of order after a
     /// newer cue already superseded it must not be revived: the newer cue may
@@ -358,10 +379,10 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     }
 
     func seek(time: TimeInterval) {
-        flushDecodedFrames(seekTarget: options.isAccurateSeek ? time : 0)
+        flushDecodedFrames(seekTarget: options.isAccurateSeek ? time : 0, onPresentationTimeline: false, timelineEpoch: nil)
     }
 
-    func flushDecodedFrames(seekTarget: TimeInterval = 0, onPresentationTimeline: Bool = false) {
+    func flushDecodedFrames(seekTarget: TimeInterval = 0, onPresentationTimeline: Bool = false, timelineEpoch: UInt64? = nil) {
         stateLock.lock()
         guard _state != .closed else {
             stateLock.unlock()
@@ -377,6 +398,13 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
         // must stop. The subtitle watermark belongs to the old epoch too.
         loopPackets.removeAll()
         loopPacketsGeneration &+= 1
+        if let timelineEpoch {
+            if timelineEpoch > _timelineEpoch {
+                _timelineEpoch = timelineEpoch
+            }
+        } else {
+            _timelineEpoch &+= 1
+        }
         latestSubtitleStart = nil
         _state = .flush
         stateLock.unlock()
@@ -386,6 +414,9 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     func putPacket(packet: Packet) {
         let disposition: PacketDisposition = stateLock.withLock {
             guard _state != .closed, _state != .failed else { return .drop }
+            if let packetEpoch = packet.timelineEpoch, packetEpoch < _timelineEpoch {
+                return .drop
+            }
             guard _isLoopModel else { return .decode }
             // Buffer the next cycle's packets instead of decoding them into
             // the current cycle's render queue. Same hard ceiling idea as the
@@ -674,6 +705,23 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
     // under the old cutoff before decoding the new epoch's first packet.
     private func handleTimestampDiscontinuity(at packet: Packet) {
         guard timestampsMayDiscontinue, let corePacket = packet.corePacket else { return }
+        let startsTimelineDiscontinuity = packet.startsTimestampDiscontinuity
+        if mediaType == .subtitle {
+            // Subtitles are sparse: long gaps between cues are normal, not
+            // discontinuities. Only advance the epoch when the HLS timeline
+            // explicitly transitions this stream onto a new offset.
+            guard startsTimelineDiscontinuity else { return }
+            let didEndEpoch = stateLock.withLock { () -> Bool in
+                guard _state == .decoding else { return false }
+                if !seekOnPresentationTimeline { _seekTime = 0 }
+                return true
+            }
+            if didEndEpoch {
+                segmentEpoch &+= 1
+                decoderMap.values.forEach { $0.doFlushCodec() }
+            }
+            return
+        }
         let dts = corePacket.pointee.dts
         let timestamp = dts == Int64.min && mediaType == .audio ? corePacket.pointee.pts : dts
         guard timestamp != Int64.min else { return }
@@ -683,7 +731,6 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
         // delayed frames of the old epoch before this packet, so a decoder's
         // reordered output keeps its original offset instead of inheriting the
         // new one.
-        let startsTimelineDiscontinuity = packet.startsTimestampDiscontinuity
         let batch = stateLock.withLock { () -> UInt64? in
             guard _state == .decoding,
                   startsTimelineDiscontinuity || _seekTime > 0 || mediaType == .video else { return nil }
@@ -747,7 +794,14 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
 
     // Called with decoderLock held, including synchronous retries of this packet.
     private func decodePacket(_ packet: Packet, loopBatchGeneration: UInt64? = nil) {
-        guard state == .decoding, let assetTrack = packet.assetTrack else { return }
+        let decodeGeneration: UInt64? = stateLock.withLock {
+            guard _state == .decoding else { return nil }
+            if let packetEpoch = packet.timelineEpoch, packetEpoch < _timelineEpoch {
+                return nil
+            }
+            return loopPacketsGeneration
+        }
+        guard let decodeGeneration, let assetTrack = packet.assetTrack else { return }
         // A packet may already have been popped when a live audio switch
         // flushes the queue. Its disabled stream must not refill that queue.
         guard assetTrack.mediaType != .audio || assetTrack.isEnabled else { return }
@@ -827,8 +881,15 @@ class SyncPlayerItemTrack<Frame: MEFrame>: PlayerItemTrackProtocol, CustomString
             stateLock.withLock { _isHardwareDecoding = decoder.isHardwareDecoding }
             decoder.decodeFrameWithValidity(from: packet, completionHandler: completion)
         } else if let decoder = decoder as? FFmpegDecode, mediaType == .video {
-            decoder.decodeFrame(from: packet) { result in
+            let isStillCurrent = {
+                self.stateLock.withLock {
+                    self._state == .decoding && self.loopPacketsGeneration == decodeGeneration
+                }
+            }
+            decoder.decodeFrame(from: packet, whileValid: isStillCurrent) { result in
                 self.stateLock.withLock { self._isHardwareDecoding = decoder.isHardwareDecoding }
+                // `completion`'s `isCurrent` runs inside `outputDecision`'s
+                // `stateLock` critical section and must not take `stateLock` again.
                 completion(result) { true }
             }
             // Codec re-open can switch to software before another frame arrives.
@@ -914,6 +975,9 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
     override func putPacket(packet: Packet) {
         let queue: CircularBuffer<Packet>? = stateLock.withLock {
             guard _state != .closed, _state != .failed else { return nil }
+            if let packetEpoch = packet.timelineEpoch, packetEpoch < _timelineEpoch {
+                return nil
+            }
             return _isLoopModel ? loopPacketQueue : _packetQueue
         }
         queue?.push(packet) {
@@ -1027,9 +1091,9 @@ final class AsyncPlayerItemTrack<Frame: MEFrame>: SyncPlayerItemTrack<Frame> {
         }
     }
 
-    override func flushDecodedFrames(seekTarget: TimeInterval, onPresentationTimeline: Bool = false) {
+    override func flushDecodedFrames(seekTarget: TimeInterval, onPresentationTimeline: Bool = false, timelineEpoch: UInt64? = nil) {
         packetFlushLock.withLock {
-            super.flushDecodedFrames(seekTarget: seekTarget, onPresentationTimeline: onPresentationTimeline)
+            super.flushDecodedFrames(seekTarget: seekTarget, onPresentationTimeline: onPresentationTimeline, timelineEpoch: timelineEpoch)
             let queues = stateLock.withLock {
                 let queues = (_packetQueue, loopPacketQueue)
                 loopPacketQueue = nil

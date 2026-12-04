@@ -844,14 +844,22 @@ extension KSMEPlayer: MediaPlayerProtocol {
     }
 
     public func tracks(mediaType: AVFoundation.AVMediaType) -> [MediaPlayerTrack] {
-        playerItem.assetTracks.compactMap { track -> MediaPlayerTrack? in
-            if track.mediaType == mediaType {
-                return track
-            } else if mediaType == .subtitle {
-                return track.closedCaptionsTrack
+        let tracks = playerItem.assetTracks
+        var result: [MediaPlayerTrack] = tracks.filter { $0.mediaType == mediaType }
+        if mediaType == .subtitle {
+            if let sharedCC = playerItem.sharedClosedCaptionsTrack {
+                result.append(sharedCC)
+            } else {
+                let hasEnabledVideo = tracks.contains { $0.mediaType == .video && $0.isEnabled }
+                var seen = Set<ObjectIdentifier>()
+                for track in tracks where track.mediaType == .video && (!hasEnabledVideo || track.isEnabled) {
+                    if let cc = track.closedCaptionsTrack, seen.insert(ObjectIdentifier(cc)).inserted {
+                        result.append(cc)
+                    }
+                }
             }
-            return nil
         }
+        return result
     }
 
     public func select(track: some MediaPlayerTrack) {

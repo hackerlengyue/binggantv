@@ -89,6 +89,12 @@ extension AVCodecParameters {
             codecContext.pointee.flags |= AV_CODEC_FLAG_LOW_DELAY
         }
         var avOptions = options?.decoderOptions.avOptions
+        if codec_type == AVMEDIA_TYPE_SUBTITLE, codec.pointee.id == AV_CODEC_ID_EIA_608 {
+            // Emit CEA-608 captions as soon as EOC/EDM arrives rather than
+            // buffering them until the following caption change (which delays
+            // cues until after their on-screen window).
+            av_dict_set(&avOptions, "real_time", "1", 0)
+        }
         if codec_type == AVMEDIA_TYPE_VIDEO, useHardwareDecode {
             switch codec.pointee.id {
             case AV_CODEC_ID_H264, AV_CODEC_ID_HEVC, AV_CODEC_ID_VP9, AV_CODEC_ID_AV1,

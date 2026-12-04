@@ -75,6 +75,15 @@ public final class MEPlayerItem: @unchecked Sendable {
     private var closeOperation: BlockOperation?
     private var seekingCompletionHandler: ((Bool) -> Void)?
     private var seekRequestID: UInt64 = 0
+    /// Monotonic epoch bumped on every seek and seamless-loop rewind. Stamped
+    /// onto demuxed packets (and inherited by in-band CEA-608 packets) so
+    /// flushed tracks drop stale in-flight packets from earlier epochs.
+    /// Guarded by `condition`.
+    private var timelineEpoch: UInt64 = 1
+    /// Single logical in-band CEA-608 track shared across all video variants of
+    /// this item so adaptive/manual video switches preserve caption selection.
+    /// Reference guarded by `condition`.
+    private var closedCaptionsRegistry = ClosedCaptionsRegistry()
     private var seekFlushPending = false
     /// Snapshot of `formatCtx->metadata`, rebuilt on the demux thread. Reading
     /// `formatCtx?.pointee.metadata` from `DynamicInfo` raced the demux thread
@@ -283,8 +292,26 @@ public final class MEPlayerItem: @unchecked Sendable {
             naturalSize = abs(rotation - 90) <= 1 || abs(rotation - 270) <= 1
                 ? assetTrack.naturalSize.reverse : assetTrack.naturalSize
         }
-        for candidate in tracks where candidate.mediaType == track.mediaType {
-            candidate.isEnabled = (candidate === track)
+        if track.mediaType == .subtitle {
+            var subtitleTracks = [FFmpegAssetTrack]()
+            var seen = Set<ObjectIdentifier>()
+            for candidate in tracks {
+                let sub: FFmpegAssetTrack? = candidate.mediaType == .subtitle ? candidate : candidate.closedCaptionsTrack
+                if let sub, seen.insert(ObjectIdentifier(sub)).inserted {
+                    subtitleTracks.append(sub)
+                }
+            }
+            if let sharedCC = sharedClosedCaptionsTrack, seen.insert(ObjectIdentifier(sharedCC)).inserted {
+                subtitleTracks.append(sharedCC)
+            }
+            guard subtitleTracks.contains(where: { $0 === track }) else { return false }
+            for candidate in subtitleTracks {
+                candidate.isEnabled = (candidate === track)
+            }
+        } else {
+            for candidate in tracks where candidate.mediaType == track.mediaType {
+                candidate.isEnabled = (candidate === track)
+            }
         }
         guard let assetTrack = track as? FFmpegAssetTrack else { return false }
         if assetTrack.mediaType == .video {
@@ -305,7 +332,8 @@ public final class MEPlayerItem: @unchecked Sendable {
         // Both audio streams use the same decode queue. Drop the old stream's
         // buffered audio, leaving the video queue and demux position intact.
         if assetTrack.mediaType == .audio {
-            audioTrack?.flushDecodedFrames()
+            let epoch = condition.withLock { timelineEpoch }
+            audioTrack?.flushDecodedFrames(seekTarget: 0, onPresentationTimeline: false, timelineEpoch: epoch)
             return true
         }
         return false
@@ -346,12 +374,42 @@ extension MEPlayerItem {
         flags.withLock { $0.ioInterruptRequested }
     }
 
+    var sharedClosedCaptionsTrack: FFmpegAssetTrack? {
+        condition.withLock { closedCaptionsRegistry }.track
+    }
+
+    /// Snapshot of demux-fed tracks (`allPlayerItemTracks`), excluding
+    /// video-decoder-fed closed-caption tracks that continue receiving packets
+    /// after demux EOF.
+    private func demuxTracksSnapshot() -> [PlayerItemTrackProtocol] {
+        condition.withLock { allPlayerItemTracks }
+    }
+
+    /// Snapshot of dynamically discovered in-band closed-caption decode tracks,
+    /// deduplicated across adaptive video variants.
+    private func closedCaptionTracksSnapshot() -> [PlayerItemTrackProtocol] {
+        let (assets, registry) = condition.withLock { (_assetTracks, closedCaptionsRegistry) }
+        var result = [PlayerItemTrackProtocol]()
+        var seen = Set<ObjectIdentifier>()
+        if let subtitle = registry.track?.subtitle, seen.insert(ObjectIdentifier(subtitle)).inserted {
+            result.append(subtitle)
+        }
+        for asset in assets {
+            if let subtitle = asset.closedCaptionsTrack?.subtitle, seen.insert(ObjectIdentifier(subtitle)).inserted {
+                result.append(subtitle)
+            }
+        }
+        return result
+    }
+
     /// Snapshot of the track list; it is replaced on the open thread while the
-    /// main thread (seek/shutdown) and the close thread iterate it.
+    /// main thread (seek/shutdown) and the close thread iterate it. Includes
+    /// any dynamically discovered in-band closed-caption tracks so seeks,
+    /// loops, and shutdown stay synchronized with video/audio tracks.
     private func tracksSnapshot() -> [PlayerItemTrackProtocol] {
-        condition.lock()
-        defer { condition.unlock() }
-        return allPlayerItemTracks
+        let demuxTracks = demuxTracksSnapshot()
+        let closedCaptions = closedCaptionTracksSnapshot()
+        return closedCaptions.isEmpty ? demuxTracks : demuxTracks + closedCaptions
     }
 
     private func setTimerFireDate(_ date: Date) {
@@ -475,16 +533,26 @@ extension MEPlayerItem {
         // previous attempt's tracks still hold packets, frames and decoders.
         // Detach them atomically here, on the serial open queue, and tear each
         // one down so retrying never leaks the prior decode pipeline.
-        let previousTracks = condition.withLock { () -> [PlayerItemTrackProtocol] in
+        let (previousTracks, previousRegistry) = condition.withLock { () -> ([PlayerItemTrackProtocol], ClosedCaptionsRegistry) in
             let previousTracks = allPlayerItemTracks
+            let previousRegistry = closedCaptionsRegistry
             allPlayerItemTracks = []
+            closedCaptionsRegistry = ClosedCaptionsRegistry()
+            timelineEpoch = 1
             isFirst = true
             isSeek = false
             hasCompletedExplicitSeek = false
-            return previousTracks
+            return (previousTracks, previousRegistry)
         }
         previousTracks.forEach { $0.shutdown() }
-        assetTracks.forEach { $0.detachStream() }
+        previousRegistry.reset()
+        assetTracks.forEach { track in
+            track.closedCaptionsRegistry = nil
+            track.closedCaptionsTrack?.detachStream()
+            track.closedCaptionsTrack?.subtitle?.shutdown()
+            track.closedCaptionsTrack = nil
+            track.detachStream()
+        }
         closeInput()
         guard !isClosed() else {
             return
@@ -789,6 +857,9 @@ extension MEPlayerItem {
         var newAudioTrack: SyncPlayerItemTrack<AudioFrame>?
         var newVideoAudioTracks = [PlayerItemTrackProtocol]()
         var bestAudioForVideo = [Int32: Int32]()
+        let ccRegistry = ClosedCaptionsRegistry()
+        let initialEpoch = condition.withLock { timelineEpoch }
+        ccRegistry.setMinimumTimelineEpoch(initialEpoch)
         let assetTracks: [FFmpegAssetTrack] = (0 ..< Int(formatCtx.pointee.nb_streams)).compactMap { i in
             if let coreStream = formatCtx.pointee.streams[i] {
                 coreStream.pointee.discard = AVDISCARD_ALL
@@ -796,8 +867,11 @@ extension MEPlayerItem {
                     guard let self else { return }
                     self.condition.withLock { self.selectionGeneration &+= 1 }
                 }) {
-                    if assetTrack.mediaType == .subtitle {
+                    if assetTrack.mediaType == .video {
+                        assetTrack.closedCaptionsRegistry = ccRegistry
+                    } else if assetTrack.mediaType == .subtitle {
                         let subtitle = SyncPlayerItemTrack<SubtitleFrame>(mediaType: .subtitle, frameCapacity: 255, options: options)
+                        subtitle.timestampsMayDiscontinue = formatCtx.pointee.iformat.pointee.flags & AVFMT_TS_DISCONT != 0
                         assetTrack.subtitle = subtitle
                         newPlayerItemTracks.append(subtitle)
                     }
@@ -893,6 +967,7 @@ extension MEPlayerItem {
         condition.lock()
         _assetTracks = assetTracks
         self.bestAudioForVideo = bestAudioForVideo
+        closedCaptionsRegistry = ccRegistry
         allPlayerItemTracks = newPlayerItemTracks
         trackLock.withLock {
             storedVideoTrack = newVideoTrack
@@ -923,7 +998,10 @@ extension MEPlayerItem {
 
     private func readThread() {
         let httpStatus = DemuxHTTPStatus.begin()
-        defer { httpStatus.end() }
+        defer {
+            hlsTimeline.clearPendingSubtitles()
+            httpStatus.end()
+        }
         condition.lock()
         let isOpened = (state == .opened)
         condition.unlock()
@@ -951,6 +1029,7 @@ extension MEPlayerItem {
             let seekToTime = seekTime
             let discardPreroll = discardSeekPreroll
             let requestID = seekRequestID
+            let seekEpoch = timelineEpoch
             let selection = selectionGeneration
             condition.unlock()
             guard currentState == .seeking || currentState == .reading else {
@@ -1029,13 +1108,21 @@ extension MEPlayerItem {
                     // and learns it from the first packet.
                     hlsTimeline.restart(discontinuities: hlsDiscontinuities,
                                         preferPlaylistOrigin: !replayTimeline)
+                    let registry = condition.withLock { closedCaptionsRegistry }
+                    registry.setMinimumTimelineEpoch(seekEpoch)
                     for track in tracksSnapshot() {
-                        if (discardPreroll || replayTimeline), track.mediaType == .audio || track.mediaType == .video {
+                        if replayTimeline {
+                            // Filter every track (including subtitles) on the
+                            // reconstructed presentation timeline across the
+                            // HLS discontinuity boundary.
+                            track.flushDecodedFrames(seekTarget: soughtTime.seconds, onPresentationTimeline: true, timelineEpoch: seekEpoch)
+                        } else if discardPreroll, track.mediaType == .audio || track.mediaType == .video {
                             // Filter both playback tracks before their bounded queues
                             // can fill with data decoded from the earlier keyframe.
-                            track.flushDecodedFrames(seekTarget: soughtTime.seconds, onPresentationTimeline: replayTimeline)
+                            track.flushDecodedFrames(seekTarget: soughtTime.seconds, onPresentationTimeline: false, timelineEpoch: seekEpoch)
                         } else {
-                            track.seek(time: soughtTime.seconds)
+                            let target = options.isAccurateSeek ? soughtTime.seconds : 0
+                            track.flushDecodedFrames(seekTarget: target, onPresentationTimeline: false, timelineEpoch: seekEpoch)
                         }
                     }
                 }
@@ -1109,17 +1196,28 @@ extension MEPlayerItem {
             hlsTimeline.restart(discontinuities: hlsDiscontinuities,
                                 preferPlaylistOrigin: !replayTimeline)
             if replayTimeline {
-                // The same A/V preroll cutoff the explicit seek applies: drop
-                // decoded frames from the earlier epoch before they reach the
-                // render queues, trimming audio at sample resolution.
-                for track in tracksSnapshot() where track.mediaType == .audio || track.mediaType == .video {
-                    track.flushDecodedFrames(seekTarget: timestamp.seconds, onPresentationTimeline: true)
+                // The same presentation-timeline preroll cutoff the explicit
+                // seek applies: drop decoded frames and subtitle cues from the
+                // earlier epoch before they reach the render queues, trimming
+                // audio at sample resolution.
+                let initialEpoch = condition.withLock { timelineEpoch }
+                for track in tracksSnapshot() {
+                    track.flushDecodedFrames(seekTarget: timestamp.seconds, onPresentationTimeline: true, timelineEpoch: initialEpoch)
                 }
                 condition.withLock { hasCompletedExplicitSeek = true }
             }
             updateClocks(videoTime: timestamp, audioTime: timestamp)
         }
         KSLog("start PlayTime: \(timestamp.seconds) spend Time: \(CACurrentMediaTime() - seekStartTime) result: \(result)")
+    }
+
+    private func dispatchHLSSubtitlePackets(_ packets: [(Packet, HLSPresentationTimeline.PacketOffset)]) {
+        for (subtitlePacket, mapped) in packets {
+            guard subtitlePacket.assetTrack.isEnabled else { continue }
+            subtitlePacket.presentationOffset = mapped.offset
+            subtitlePacket.startsTimestampDiscontinuity = mapped.startsDiscontinuity
+            subtitlePacket.assetTrack.subtitle?.putPacket(packet: subtitlePacket)
+        }
     }
 
     /// Returns false once this read operation has published terminal EOF. A
@@ -1136,14 +1234,14 @@ extension MEPlayerItem {
         } else {
             updateBytesRead(force: true)
         }
-        let readStillCurrent = condition.withLock {
-            guard state == .reading || state == .paused else { return false }
+        let (readStillCurrent, packetEpoch): (Bool, UInt64) = condition.withLock {
+            guard state == .reading || state == .paused else { return (false, timelineEpoch) }
             if options.formatName == "hls", let formatCtx {
                 // A playlist reload can publish ENDLIST on the final read,
                 // even when FFmpeg leaves the original duration unchanged.
                 cachedSeekable = formatCtx.pointee.ctx_flags & AVFMTCTX_UNSEEKABLE == 0
             }
-            return true
+            return (true, timelineEpoch)
         }
         guard readStillCurrent else { return true }
         if readResult >= 0 {
@@ -1163,16 +1261,30 @@ extension MEPlayerItem {
             let first = assetTrackMap[corePacket.pointee.stream_index]
             if let first, first.isEnabled {
                 packet.assetTrack = first
-                if options.formatName == "hls", first.mediaType == .video || first.mediaType == .audio {
-                    // An open EVENT/live playlist can append a tagged
-                    // discontinuity without a seek; merge the newer schedule
-                    // before this packet's offset is anchored.
-                    refreshOpenHLSDiscontinuityScheduleIfNeeded(
-                        for: packet, stream: corePacket.pointee.stream_index, options: options
-                    )
-                    let mapped = hlsTimeline.offset(for: packet, stream: corePacket.pointee.stream_index)
-                    packet.presentationOffset = mapped.offset
-                    packet.startsTimestampDiscontinuity = mapped.startsDiscontinuity
+                packet.timelineEpoch = packetEpoch
+                if options.formatName == "hls" {
+                    if first.mediaType == .video || first.mediaType == .audio {
+                        // An open EVENT/live playlist can append a tagged
+                        // discontinuity without a seek; merge the newer schedule
+                        // before this packet's offset is anchored.
+                        refreshOpenHLSDiscontinuityScheduleIfNeeded(
+                            for: packet, stream: corePacket.pointee.stream_index, options: options
+                        )
+                        let priorOffset = hlsTimeline.currentOffset
+                        let mapped = hlsTimeline.offset(for: packet, stream: corePacket.pointee.stream_index)
+                        packet.presentationOffset = mapped.offset
+                        packet.startsTimestampDiscontinuity = mapped.startsDiscontinuity
+                        let readySubtitles = hlsTimeline.drainReadyPendingSubtitles(
+                            offsetChanged: mapped.offset != priorOffset
+                        )
+                        dispatchHLSSubtitlePackets(readySubtitles)
+                    } else if first.mediaType == .subtitle {
+                        let readySubtitles = hlsTimeline.routeSubtitle(
+                            packet: packet, stream: corePacket.pointee.stream_index
+                        )
+                        dispatchHLSSubtitlePackets(readySubtitles)
+                        return true
+                    }
                 }
                 if first.mediaType == .video {
                     if options.readVideoTime == 0 {
@@ -1199,7 +1311,12 @@ extension MEPlayerItem {
             }
             let ioReachedEOF = io?.pointee.eof_reached == 1 && io?.pointee.error == 0
             if httpStatus.code == 0, readError == AVError.eof.code || ioReachedEOF {
-                let tracks = tracksSnapshot()
+                // Deliver any deferred HLS subtitles before EOF or seamless
+                // loop restarts the timeline, so trailing cues are never lost.
+                if options.formatName == "hls" {
+                    dispatchHLSSubtitlePackets(hlsTimeline.drainAllPendingSubtitles())
+                }
+                let demuxTracks = demuxTracksSnapshot()
                 // Only the queued (async) tracks can pre-buffer the next
                 // cycle while the current one renders. A synchronous track
                 // (e.g. an embedded subtitle track, or video/audio when
@@ -1207,13 +1324,19 @@ extension MEPlayerItem {
                 // next cycle's packets into the current cycle's render queue
                 // and corrupt it, or stall waiting for render space. Those
                 // fall back to the EOF + seek-to-start loop below.
+                //
+                // In-band closed-caption tracks are excluded from `isLoopModel`
+                // here because they are fed by the video decoder while cycle 1
+                // finishes draining; they flush and advance to cycle 2 in
+                // `handleCodecDidFinished` once video has fully drained.
                 if options.isLoopPlay,
                    videoAudioTracks.allSatisfy(\.supportsSeamlessLoop),
-                   tracks.allSatisfy({ !$0.isLoopModel })
+                   demuxTracks.allSatisfy({ !$0.isLoopModel })
                 {
                     guard condition.withLock({ state == .reading || state == .paused }) else { return true }
-                    tracks.forEach { $0.isLoopModel = true }
+                    demuxTracks.forEach { $0.isLoopModel = true }
                     if av_seek_frame(formatCtx, -1, startTime.value, AVSEEK_FLAG_BACKWARD) >= 0 {
+                        condition.withLock { timelineEpoch &+= 1 }
                         // The rewind restarts at the playlist origin; keep the
                         // known discontinuity schedule for the next cycle.
                         hlsTimeline.restart(discontinuities: hlsDiscontinuities)
@@ -1224,12 +1347,14 @@ extension MEPlayerItem {
                         condition.unlock()
                         return true
                     }
-                    // Publish EOF on every track before a synchronous decoder
-                    // can block on a full render queue. A seek can still wake it.
+                    // Publish EOF on demux-fed tracks before a synchronous
+                    // decoder can block on a full render queue. In-band closed
+                    // captions are fed asynchronously by the video decoder
+                    // thread after demux EOF, so they must stay in .decoding.
                     state = .finished
-                    tracks.forEach { $0.signalEndOfFile() }
+                    demuxTracks.forEach { $0.signalEndOfFile() }
                     condition.unlock()
-                    tracks.forEach { $0.finishSynchronousDecoding() }
+                    demuxTracks.forEach { $0.finishSynchronousDecoding() }
                     return false
                 }
             } else {
@@ -1339,10 +1464,22 @@ extension MEPlayerItem: MediaPlayback {
         let readOperation = self.readOperation
         let openOperation = self.openOperation
         let tracks = allPlayerItemTracks
+        let assets = _assetTracks
+        let registry = closedCaptionsRegistry
         let pendingSeek = seekingCompletionHandler
         seekingCompletionHandler = nil
         condition.broadcast()
         condition.unlock()
+        var shutdownTracks = tracks
+        var seenTracks = Set(shutdownTracks.map { ObjectIdentifier($0) })
+        if let subtitle = registry.track?.subtitle, seenTracks.insert(ObjectIdentifier(subtitle)).inserted {
+            shutdownTracks.append(subtitle)
+        }
+        for asset in assets {
+            if let subtitle = asset.closedCaptionsTrack?.subtitle, seenTracks.insert(ObjectIdentifier(subtitle)).inserted {
+                shutdownTracks.append(subtitle)
+            }
+        }
         if let pendingSeek {
             DispatchQueue.main.async {
                 pendingSeek(false)
@@ -1352,6 +1489,7 @@ extension MEPlayerItem: MediaPlayback {
         // 故意循环引用。等结束了。才释放
         let closeOperation = BlockOperation {
             Thread.current.name = (self.operationQueue.name ?? "") + "_close"
+            self.hlsTimeline.clearPendingSubtitles()
             self.tracksSnapshot().forEach { $0.shutdown() }
             KSLog("清空formatCtx")
             self.updateBytesRead()
@@ -1360,7 +1498,9 @@ extension MEPlayerItem: MediaPlayback {
             // Drop every AVStream pointer *before* the context is freed: a
             // main-thread isEnabled read or a late select(track:) would
             // otherwise dereference freed memory.
+            registry.reset()
             self.assetTracks.forEach { track in
+                track.closedCaptionsRegistry = nil
                 track.closedCaptionsTrack?.detachStream()
                 track.closedCaptionsTrack?.subtitle?.shutdown()
                 track.closedCaptionsTrack = nil
@@ -1389,7 +1529,7 @@ extension MEPlayerItem: MediaPlayback {
         // Immediately wake and tear down track buffers so decode threads release
         // 4K CVPixelBuffers right away instead of waiting for readOperation to exit.
         DispatchQueue.global(qos: .userInitiated).async {
-            tracks.forEach { $0.shutdown() }
+            shutdownTracks.forEach { $0.shutdown() }
         }
     }
 
@@ -1440,9 +1580,13 @@ extension MEPlayerItem: MediaPlayback {
         if handled {
             discardSeekPreroll = discardPreroll
             seekRequestID &+= 1
+            timelineEpoch &+= 1
             flags.withLock { $0.seekID = seekRequestID }
         }
+        let seekEpoch = timelineEpoch
         let tracks = allPlayerItemTracks
+        let assets = _assetTracks
+        let registry = closedCaptionsRegistry
         condition.unlock()
         if let replacedHandler {
             // Superseded by a newer target: report it instead of dropping it.
@@ -1454,10 +1598,21 @@ extension MEPlayerItem: MediaPlayback {
             completion(false)
             return
         }
+        registry.setMinimumTimelineEpoch(seekEpoch)
         if shouldFlushTracks {
             // Unblock a producer waiting on a full queue. The accurate seek
             // target is applied after the demuxer confirms the seek.
-            tracks.forEach { $0.seek(time: 0) }
+            var allTracks = tracks
+            var seen = Set(allTracks.map { ObjectIdentifier($0) })
+            if let subtitle = registry.track?.subtitle, seen.insert(ObjectIdentifier(subtitle)).inserted {
+                allTracks.append(subtitle)
+            }
+            for asset in assets {
+                if let subtitle = asset.closedCaptionsTrack?.subtitle, seen.insert(ObjectIdentifier(subtitle)).inserted {
+                    allTracks.append(subtitle)
+                }
+            }
+            allTracks.forEach { $0.flushDecodedFrames(seekTarget: 0, onPresentationTimeline: false, timelineEpoch: seekEpoch) }
             condition.withLock {
                 seekFlushPending = false
                 condition.broadcast()
@@ -1650,17 +1805,25 @@ extension MEPlayerItem: CodecCapacityDelegate {
 
         setAudioStalled(audioTrack == nil)
         clocks.withLock { $0.videoPlayback.reset() }
-        tracksSnapshot().forEach { $0.isLoopModel = false }
-        let sourceState = condition.withLock { state }
+        let (sourceState, nextEpoch, registry) = condition.withLock { (state, timelineEpoch, closedCaptionsRegistry) }
         switch sourceState {
         case .finished:
+            demuxTracksSnapshot().forEach { $0.isLoopModel = false }
             setTimerFireDate(.distantFuture)
             seek(time: 0) { _ in }
         case .reading, .paused:
+            // Video has fully drained cycle 1. Flush in-band closed captions
+            // and advance their epoch before videoTrack begins decoding cycle 2
+            // so cycle-1 captions never bleed into cycle 2.
+            registry.setMinimumTimelineEpoch(nextEpoch)
+            closedCaptionTracksSnapshot().forEach {
+                $0.flushDecodedFrames(seekTarget: 0, onPresentationTimeline: false, timelineEpoch: nextEpoch)
+            }
+            demuxTracksSnapshot().forEach { $0.isLoopModel = false }
             resume()
             setTimerFireDate(.distantPast)
         default:
-            break
+            demuxTracksSnapshot().forEach { $0.isLoopModel = false }
         }
     }
 
@@ -1912,6 +2075,38 @@ struct HLSPresentationTimeline {
     /// A packet this close before the tagged position still counts as
     /// crossing it, absorbing a frame of rounding in the EXTINF sum.
     private static let boundaryTolerance: TimeInterval = 0.02
+    /// Subtitle backward jump below `latestMediaPresentation` that signals a
+    /// post-discontinuity cue arriving before audio/video anchored the new
+    /// segment (when no `#EXT-X-DISCONTINUITY` schedule is known).
+    private static let subtitleBackwardResetThreshold: TimeInterval = 0.5
+    /// Tighter backward threshold when an upcoming `#EXT-X-DISCONTINUITY` tag
+    /// is already known in the playlist schedule.
+    private static let subtitleScheduledBackwardThreshold: TimeInterval = 0.25
+    /// Small backward mux-jitter tolerance near a scheduled boundary so a late
+    /// outgoing cue (e.g. 0.96 s arriving when A/V is at 0.98 s) is not treated
+    /// as a backward reset into the incoming segment.
+    private static let subtitleBackwardJitterTolerance: TimeInterval = 0.05
+    /// Large forward jump ahead of `latestMediaPresentation` when no scheduled
+    /// discontinuity is loaded yet (e.g. live/EVENT playlist before reload).
+    private static let subtitleUnscheduledForwardJumpThreshold: TimeInterval = 10
+    /// How much monotonic media progress without an offset change expires a
+    /// deferred subtitle and flushes it on the current epoch.
+    private static let subtitleDeferWindow: TimeInterval = 1
+    /// Upper bound on holding a subtitle while waiting for a scheduled boundary.
+    private static let subtitleScheduledDeferMaxWait: TimeInterval = 15
+    /// Maximum lead after a freshly anchored boundary that a backward-arrived
+    /// deferred subtitle is still treated as belonging to the incoming segment
+    /// rather than a trailing cue from the outgoing segment.
+    private static let subtitleIncomingSegmentLeadTolerance: TimeInterval = 2
+    private static let maxPendingSubtitles = 128
+
+    private struct PendingSubtitle {
+        let packet: Packet
+        let streamIndex: Int32
+        let timestamp: CMTime?
+        let deferredAtMediaSeconds: TimeInterval
+        let wasBackwardAtArrival: Bool
+    }
 
     private var streams: [Int32: Stream] = [:]
     private var initialDTS: [Int32: CMTime] = [:]
@@ -1921,6 +2116,11 @@ struct HLSPresentationTimeline {
     /// keep their interleave instead of landing on different timelines.
     private var anchorOffsets: [Int: CMTime] = [:]
     private var offset = CMTime.zero
+    private var previousEpochOffset: CMTime?
+    private var latestMediaPresentation: CMTime?
+    private var subtitleOffsets: [Int32: CMTime] = [:]
+    private var lastSubtitleRawTimestamp: [Int32: CMTime] = [:]
+    private var pendingSubtitles: [PendingSubtitle] = []
     private var end: CMTime?
     /// Playlist-relative positions of the `#EXT-X-DISCONTINUITY` tags
     /// (`#EXTINF` sum), in playback order.
@@ -1941,6 +2141,9 @@ struct HLSPresentationTimeline {
     /// instead of its first packet.
     private var preferPlaylistOrigin = false
 
+    var currentOffset: CMTime { offset }
+    var pendingSubtitleCount: Int { pendingSubtitles.count }
+
     init(discontinuities: [CMTime] = [], playlistOrigin: CMTime? = nil) {
         self.discontinuities = discontinuities
         self.playlistOrigin = playlistOrigin
@@ -1955,11 +2158,20 @@ struct HLSPresentationTimeline {
         initialDTS.removeAll()
         anchorOffsets.removeAll()
         offset = .zero
+        previousEpochOffset = nil
+        latestMediaPresentation = nil
+        subtitleOffsets.removeAll()
+        lastSubtitleRawTimestamp.removeAll()
+        pendingSubtitles.removeAll()
         end = nil
         self.discontinuities = discontinuities
         nextDiscontinuity.removeAll()
         lastCrossedBoundary = nil
         self.preferPlaylistOrigin = preferPlaylistOrigin
+    }
+
+    mutating func clearPendingSubtitles() {
+        pendingSubtitles.removeAll()
     }
 
     /// Replaces the schedule with a reloaded snapshot without dropping the
@@ -2001,6 +2213,7 @@ struct HLSPresentationTimeline {
         if previous == nil {
             initialDTS[index] = preferPlaylistOrigin ? (playlistOrigin ?? dts) : dts
         }
+        let priorOffset = offset
         let cursor = nextDiscontinuity[index] ?? 0
         let streamOffset: CMTime
         let startsDiscontinuity: Bool
@@ -2031,13 +2244,244 @@ struct HLSPresentationTimeline {
             streamOffset = previous?.offset ?? offset
             startsDiscontinuity = false
         }
+        if offset != priorOffset {
+            previousEpochOffset = priorOffset
+        }
         let durationSeconds = duration.isNumeric ? duration.seconds : 0
         streams[index] = Stream(dts: dts, offset: streamOffset, duration: durationSeconds)
+        if streamOffset == offset {
+            let reference = (pts?.isNumeric == true ? pts! : dts) + streamOffset
+            if reference.isNumeric {
+                latestMediaPresentation = reference
+            }
+        }
         if let pts, pts.isNumeric {
             let packetEnd = pts + duration + streamOffset
             if packetEnd.isNumeric, end.map({ packetEnd > $0 }) ?? true { end = packetEnd }
         }
         return PacketOffset(offset: streamOffset, startsDiscontinuity: startsDiscontinuity)
+    }
+
+    /// Extracts the raw presentation timestamp of a subtitle packet.
+    private func rawSubtitleTimestamp(for packet: Packet) -> CMTime? {
+        if packet.cmtime.isNumeric {
+            return packet.cmtime
+        } else if let raw = packet.corePacket?.pointee, raw.dts != Int64.min {
+            let dts = packet.timebase.cmtime(for: raw.dts)
+            return dts.isNumeric ? dts : nil
+        }
+        return nil
+    }
+
+    /// Maps a subtitle packet onto the active HLS media epoch without letting
+    /// sparse subtitle gaps disturb audio/video boundary anchoring or `end`.
+    mutating func subtitleOffset(for packet: Packet, stream index: Int32) -> PacketOffset {
+        applySubtitle(timestamp: rawSubtitleTimestamp(for: packet), stream: index)
+    }
+
+    /// Routes an HLS subtitle packet: if its timestamp appears to cross a
+    /// discontinuity before the first audio/video packet of the new segment
+    /// has anchored the new offset, defers it briefly until audio/video anchors
+    /// (or expires on monotonic media progress / EOF). Returns any packets
+    /// ready to dispatch now, in FIFO order.
+    mutating func routeSubtitle(packet: Packet, stream index: Int32) -> [(Packet, PacketOffset)] {
+        let rawTime = rawSubtitleTimestamp(for: packet)
+        guard let deferred = shouldDeferSubtitle(timestamp: rawTime, stream: index) else {
+            let mapped = applySubtitle(timestamp: rawTime, stream: index)
+            return [(packet, mapped)]
+        }
+        var flushed: [(Packet, PacketOffset)] = []
+        if pendingSubtitles.count >= Self.maxPendingSubtitles {
+            let oldest = pendingSubtitles.removeFirst()
+            let mapped = applySubtitle(timestamp: oldest.timestamp, stream: oldest.streamIndex)
+            flushed.append((oldest.packet, mapped))
+        }
+        pendingSubtitles.append(PendingSubtitle(
+            packet: packet,
+            streamIndex: index,
+            timestamp: rawTime,
+            deferredAtMediaSeconds: deferred.mediaSeconds,
+            wasBackwardAtArrival: deferred.wasBackward
+        ))
+        return flushed
+    }
+
+    /// Releases deferred HLS subtitle packets once an audio/video packet has
+    /// anchored a new offset (`offsetChanged == true`) or monotonic media
+    /// progress confirms no discontinuity occurred.
+    mutating func drainReadyPendingSubtitles(offsetChanged: Bool) -> [(Packet, PacketOffset)] {
+        guard !pendingSubtitles.isEmpty else { return [] }
+        if offsetChanged {
+            let buffered = pendingSubtitles
+            pendingSubtitles.removeAll()
+            return buffered.map { entry in
+                let allowPreviousEpochFallback: Bool
+                if entry.wasBackwardAtArrival,
+                   let timestamp = entry.timestamp, timestamp.isNumeric,
+                   let mediaTime = latestMediaPresentation, mediaTime.isNumeric
+                {
+                    let newLead = (timestamp + offset).seconds - mediaTime.seconds
+                    allowPreviousEpochFallback = newLead > Self.subtitleIncomingSegmentLeadTolerance
+                } else {
+                    allowPreviousEpochFallback = true
+                }
+                let mapped = applySubtitle(
+                    timestamp: entry.timestamp,
+                    stream: entry.streamIndex,
+                    allowPreviousEpochFallback: allowPreviousEpochFallback
+                )
+                return (entry.packet, mapped)
+            }
+        }
+        guard let mediaTime = latestMediaPresentation, mediaTime.isNumeric else { return [] }
+        let mediaSeconds = mediaTime.seconds
+        guard mediaSeconds.isFinite else { return [] }
+        let nextBoundary = nextScheduledBoundaryPresentation()
+        var ready: [(Packet, PacketOffset)] = []
+        var remaining: [PendingSubtitle] = []
+        var blockedStreams = Set<Int32>()
+        for entry in pendingSubtitles {
+            if blockedStreams.contains(entry.streamIndex) {
+                remaining.append(entry)
+                continue
+            }
+            let elapsed = mediaSeconds - entry.deferredAtMediaSeconds
+            let waitingForScheduledBoundary: Bool
+            if let nextBoundary {
+                waitingForScheduledBoundary = mediaSeconds < nextBoundary + Self.subtitleDeferWindow
+                    && elapsed < Self.subtitleScheduledDeferMaxWait
+            } else {
+                waitingForScheduledBoundary = false
+            }
+            let expired = !waitingForScheduledBoundary && elapsed >= Self.subtitleDeferWindow
+            if expired {
+                let mapped = applySubtitle(timestamp: entry.timestamp, stream: entry.streamIndex)
+                ready.append((entry.packet, mapped))
+            } else {
+                blockedStreams.insert(entry.streamIndex)
+                remaining.append(entry)
+            }
+        }
+        pendingSubtitles = remaining
+        return ready
+    }
+
+    /// Flushes every remaining deferred subtitle packet with the current offset
+    /// (called before EOF or seamless-loop rewind so final cues are never lost).
+    mutating func drainAllPendingSubtitles() -> [(Packet, PacketOffset)] {
+        guard !pendingSubtitles.isEmpty else { return [] }
+        let buffered = pendingSubtitles
+        pendingSubtitles.removeAll()
+        return buffered.map { entry in
+            let mapped = applySubtitle(timestamp: entry.timestamp, stream: entry.streamIndex)
+            return (entry.packet, mapped)
+        }
+    }
+
+    private func nextScheduledBoundaryPresentation() -> TimeInterval? {
+        var earliest: TimeInterval?
+        for (stream, origin) in initialDTS where origin.isNumeric {
+            let cursor = nextDiscontinuity[stream] ?? 0
+            guard discontinuities.indices.contains(cursor) else { continue }
+            let boundary = (origin + discontinuities[cursor]).seconds
+            guard boundary.isFinite else { continue }
+            earliest = earliest.map { min($0, boundary) } ?? boundary
+        }
+        return earliest
+    }
+
+    private func shouldDeferSubtitle(timestamp: CMTime?, stream index: Int32) -> (mediaSeconds: TimeInterval, wasBackward: Bool)? {
+        guard let mediaTime = latestMediaPresentation, mediaTime.isNumeric else { return nil }
+        let mediaSeconds = mediaTime.seconds
+        guard mediaSeconds.isFinite else { return nil }
+        let mappedSeconds: TimeInterval? = {
+            guard let timestamp, timestamp.isNumeric else { return nil }
+            let seconds = (timestamp + offset).seconds
+            return seconds.isFinite ? seconds : nil
+        }()
+        let wasBackward = mappedSeconds.map { mediaSeconds - $0 > Self.subtitleBackwardJitterTolerance } ?? false
+        // Preserve per-stream FIFO order while an earlier packet from the same
+        // subtitle stream is already waiting for the next segment's anchor.
+        if pendingSubtitles.contains(where: { $0.streamIndex == index }) {
+            return (mediaSeconds, wasBackward)
+        }
+        guard let timestamp, let mappedSeconds else { return nil }
+        // When one media stream already crossed the boundary and anchored the
+        // new offset while a sibling is still draining the outgoing segment,
+        // both offsets are known and `applySubtitle` can resolve immediately.
+        let inSplitEpochTransition = previousEpochOffset != nil
+            && previousEpochOffset != offset
+            && streams.values.contains(where: { $0.offset == previousEpochOffset })
+        if inSplitEpochTransition {
+            return nil
+        }
+        let nextBoundary = nextScheduledBoundaryPresentation()
+        let backwardDelta = mediaSeconds - mappedSeconds
+        if let nextBoundary, mediaSeconds >= nextBoundary - Self.subtitleDeferWindow {
+            // Near a scheduled `#EXT-X-DISCONTINUITY`, a backward step beyond
+            // small mux jitter (even on a short segment with no prior subtitle
+            // cue) or crossing the boundary must wait for A/V to anchor the new
+            // epoch.
+            if backwardDelta > Self.subtitleBackwardJitterTolerance || mappedSeconds >= nextBoundary - Self.boundaryTolerance {
+                return (mediaSeconds, wasBackward)
+            }
+        }
+        let backwardThreshold = nextBoundary != nil
+            ? Self.subtitleScheduledBackwardThreshold
+            : Self.subtitleBackwardResetThreshold
+        if backwardDelta > backwardThreshold {
+            return (mediaSeconds, wasBackward)
+        }
+        if let lastRaw = lastSubtitleRawTimestamp[index], lastRaw.isNumeric,
+           timestamp < lastRaw, backwardDelta > Self.subtitleBackwardJitterTolerance
+        {
+            return (mediaSeconds, wasBackward)
+        }
+        let forwardDelta = mappedSeconds - mediaSeconds
+        if let nextBoundary,
+           mappedSeconds >= nextBoundary - Self.boundaryTolerance,
+           forwardDelta > Self.forwardJumpTolerance
+        {
+            return (mediaSeconds, wasBackward)
+        }
+        if forwardDelta > Self.subtitleUnscheduledForwardJumpThreshold {
+            return (mediaSeconds, wasBackward)
+        }
+        return nil
+    }
+
+    /// Timestamp-only form of `subtitleOffset(for:stream:)` for deterministic tests.
+    mutating func applySubtitle(
+        timestamp: CMTime?,
+        stream index: Int32,
+        allowPreviousEpochFallback: Bool = false
+    ) -> PacketOffset {
+        let previous = subtitleOffsets[index]
+        var chosen = offset
+        // While a sibling audio/video stream is still draining the outgoing
+        // segment (or when flushing a subtitle that was deferred right before
+        // the boundary crossed), a trailing subtitle packet from the outgoing
+        // segment stays on `previousEpochOffset` if that aligns closer to the
+        // active media clock.
+        if let previousEpochOffset,
+           previousEpochOffset != offset,
+           previous == nil || previous == previousEpochOffset,
+           allowPreviousEpochFallback || streams.values.contains(where: { $0.offset == previousEpochOffset }),
+           let timestamp, timestamp.isNumeric,
+           let mediaTime = latestMediaPresentation, mediaTime.isNumeric
+        {
+            let newDelta = abs((timestamp + offset).seconds - mediaTime.seconds)
+            let oldDelta = abs((timestamp + previousEpochOffset).seconds - mediaTime.seconds)
+            if oldDelta < newDelta {
+                chosen = previousEpochOffset
+            }
+        }
+        let startsDiscontinuity = previous.map { $0 != chosen } ?? false
+        subtitleOffsets[index] = chosen
+        if let timestamp, timestamp.isNumeric {
+            lastSubtitleRawTimestamp[index] = timestamp
+        }
+        return PacketOffset(offset: chosen, startsDiscontinuity: startsDiscontinuity)
     }
 
     /// Whether an open (EVENT/live) playlist should be refetched before this

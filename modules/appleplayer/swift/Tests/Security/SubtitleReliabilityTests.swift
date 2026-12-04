@@ -811,4 +811,686 @@ extension SubtitleReliabilityTests {
         #expect(multiPart.imageRect == CGRect(x: 0, y: 0, width: 316, height: 908))
         #expect(multiPart.canvasSize == CGSize(width: 1920, height: 1080))
     }
+
+    @Test func hlsTimelineSubtitleOffsetTracksDiscontinuityEpochsAndTrailingCues() {
+        let origin = CMTime(seconds: 1.4, preferredTimescale: 90_000)
+        var timeline = HLSPresentationTimeline(
+            discontinuities: [CMTime(seconds: 7.0, preferredTimescale: 90_000)],
+            playlistOrigin: origin
+        )
+        let step = CMTime(seconds: 0.1, preferredTimescale: 90_000)
+        let videoStream: Int32 = 0
+        let audioStream: Int32 = 1
+        let subtitleStream: Int32 = 2
+
+        // Segment 1 (raw 1.4 .. 8.3s, offset 0)
+        let v1 = timeline.apply(dts: origin, duration: step, pts: origin, stream: videoStream)
+        let a1 = timeline.apply(dts: origin, duration: step, pts: origin, stream: audioStream)
+        #expect(v1.offset == .zero && a1.offset == .zero)
+        let s1 = timeline.applySubtitle(timestamp: CMTime(seconds: 2.4, preferredTimescale: 90_000), stream: subtitleStream)
+        #expect(s1.offset == .zero && !s1.startsDiscontinuity)
+
+        let seg1End = CMTime(seconds: 8.3, preferredTimescale: 90_000)
+        _ = timeline.apply(dts: seg1End, duration: step, pts: seg1End, stream: videoStream)
+        _ = timeline.apply(dts: seg1End, duration: step, pts: seg1End, stream: audioStream)
+
+        // Video crosses #EXT-X-DISCONTINUITY first (raw resets to 1.4s -> offset +7.0s),
+        // while audio still has a trailing packet on segment 1.
+        let v2 = timeline.apply(dts: origin, duration: step, pts: origin, stream: videoStream)
+        #expect(abs(v2.offset.seconds - 7.0) < 0.001 && v2.startsDiscontinuity)
+
+        // Trailing segment 1 subtitle near 8.0s stays on the outgoing epoch.
+        let trailingS1 = timeline.applySubtitle(timestamp: CMTime(seconds: 8.0, preferredTimescale: 90_000), stream: subtitleStream)
+        #expect(trailingS1.offset == .zero && !trailingS1.startsDiscontinuity)
+
+        // Audio crosses the discontinuity; both media streams are now on +7.0s.
+        let a2 = timeline.apply(dts: origin, duration: step, pts: origin, stream: audioStream)
+        #expect(abs(a2.offset.seconds - 7.0) < 0.001 && a2.startsDiscontinuity)
+
+        // Segment 2 sparse subtitle (raw PTS 3.0s > segment 1's 2.4s) still transitions cleanly.
+        let s2 = timeline.applySubtitle(timestamp: CMTime(seconds: 3.0, preferredTimescale: 90_000), stream: subtitleStream)
+        #expect(abs(s2.offset.seconds - 7.0) < 0.001 && s2.startsDiscontinuity)
+
+        // Subsequent segment 2 subtitle stays on +7.0s without re-triggering discontinuity.
+        let s3 = timeline.applySubtitle(timestamp: CMTime(seconds: 5.0, preferredTimescale: 90_000), stream: subtitleStream)
+        #expect(abs(s3.offset.seconds - 7.0) < 0.001 && !s3.startsDiscontinuity)
+    }
+
+    @Test func subtitleDecodeAppliesPresentationOffsetToTextAndBitmapCuesAcrossResetAndSeek() throws {
+        // 1. Text subtitles across a timestamp reset (segment 2 raw PTS < segment 1 raw PTS)
+        var textParams = AVCodecParameters()
+        textParams.codec_type = AVMEDIA_TYPE_SUBTITLE
+        textParams.codec_id = AV_CODEC_ID_SUBRIP
+        let textAsset = try #require(FFmpegAssetTrack(codecpar: textParams))
+        textAsset.timebase = Timebase(num: 1, den: 1000)
+        textAsset.startTime = CMTime(value: 1400, timescale: 1000)
+        let options = KSOptions()
+        options.isAccurateSeek = true
+        let textTrack = SyncPlayerItemTrack<SubtitleFrame>(mediaType: .subtitle, frameCapacity: 255, options: options)
+        textTrack.timestampsMayDiscontinue = true
+        defer { textTrack.shutdown() }
+        textTrack.decode()
+
+        // Segment 1 cue at raw 2.4s (playlist 1.0..2.0s)
+        let seg1Packet = try subtitlePacket(textAsset, at: 2.4, duration: 1.0, text: "seg1 cue")
+        // Segment 2 cue resets to raw 2.0s with presentationOffset +7.0s (playlist 7.6..8.6s)
+        let seg2Packet = try subtitlePacket(textAsset, at: 2.0, duration: 1.0, text: "seg2 cue")
+        seg2Packet.presentationOffset = CMTime(value: 7000, timescale: 1000)
+        seg2Packet.startsTimestampDiscontinuity = true
+
+        textTrack.putPacket(packet: seg1Packet)
+        textTrack.putPacket(packet: seg2Packet)
+
+        // Searching for segment 1 cue must NOT evict segment 2 cue despite smaller raw PTS.
+        let firstVisible = textTrack.outputRenderQueue.search { $0.part == 1.5 }
+        #expect(firstVisible.map { $0.part.text?.string } == ["seg1 cue"])
+        let secondVisible = textTrack.outputRenderQueue.search { $0.part == 8.0 }
+        #expect(secondVisible.map { $0.part.text?.string } == ["seg2 cue"])
+        #expect(abs((secondVisible.first?.part.start ?? -1) - 7.6) < 0.001)
+        #expect(abs((secondVisible.first?.part.end ?? -1) - 8.6) < 0.001)
+
+        // Seeking across the discontinuity replays segment 1 then segment 2 on the presentation timeline.
+        textTrack.flushDecodedFrames(seekTarget: 1.4 + 8.0, onPresentationTimeline: true)
+        textTrack.putPacket(packet: try subtitlePacket(textAsset, at: 2.4, duration: 1.0, text: "seg1 cue"))
+        #expect(textTrack.outputRenderQueue.count == 0, "Segment 1 preroll cue must be filtered out")
+        let seg2SeekPacket = try subtitlePacket(textAsset, at: 2.0, duration: 1.0, text: "seg2 cue")
+        seg2SeekPacket.presentationOffset = CMTime(value: 7000, timescale: 1000)
+        seg2SeekPacket.startsTimestampDiscontinuity = true
+        textTrack.putPacket(packet: seg2SeekPacket)
+        let soughtVisible = textTrack.outputRenderQueue.search { $0.part == 8.0 }
+        #expect(soughtVisible.map { $0.part.text?.string } == ["seg2 cue"])
+
+        // 2. Bitmap subtitle (DVB) decoded via SubtitleDecode with a non-zero
+        //    HLS presentationOffset.
+        let dvbPacketData = Self.minimalDVBSubtitlePacket()
+        var dvbParams = AVCodecParameters()
+        dvbParams.codec_type = AVMEDIA_TYPE_SUBTITLE
+        dvbParams.codec_id = AV_CODEC_ID_DVB_SUBTITLE
+        let dvbAsset = try #require(FFmpegAssetTrack(codecpar: dvbParams))
+        dvbAsset.timebase = Timebase(num: 1, den: 90_000)
+        dvbAsset.startTime = CMTime(value: 90_000, timescale: 90_000) // 1.0s container start
+        let dvbDecoder = SubtitleDecode(assetTrack: dvbAsset, options: KSOptions())
+        defer { dvbDecoder.shutdown() }
+
+        let dvbPacket = Packet()
+        let core = try #require(dvbPacket.corePacket)
+        try #require(av_new_packet(core, Int32(dvbPacketData.count)) == 0)
+        dvbPacketData.withUnsafeBytes { raw in
+            if let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self), let dst = core.pointee.data {
+                dst.update(from: base, count: raw.count)
+            }
+        }
+        core.pointee.pts = 180_000 // raw 2.0s
+        core.pointee.dts = 180_000
+        dvbPacket.assetTrack = dvbAsset
+        dvbPacket.presentationOffset = CMTime(value: 630_000, timescale: 90_000) // +7.0s
+
+        var decodedBitmap: SubtitleFrame?
+        dvbDecoder.decodeFrame(from: dvbPacket) { result in
+            decodedBitmap = try? result.get() as? SubtitleFrame
+        }
+        let bitmapFrame = try #require(decodedBitmap)
+        #expect(bitmapFrame.part.image != nil)
+        // Continuous cue start: (2.0 + 7.0) - 1.0 = 8.0s, page_time_out = 30s -> 38.0s
+        #expect(abs(bitmapFrame.part.start - 8.0) < 0.01)
+        #expect(abs(bitmapFrame.part.end - 38.0) < 0.01)
+        #expect(bitmapFrame.timestamp == 810_000)
+    }
+
+    /// Minimal ETSI EN 300 743 DVB bitmap subtitle display set encoded by
+    /// FFmpeg's `dvbsub` encoder (8x4 white bitmap, page_time_out = 30s).
+    private static func minimalDVBSubtitlePacket() -> Data {
+        Data([
+            0x0F, 0x10, 0x00, 0x01, 0x00, 0x08, 0x1E, 0x0B, 0x00, 0xFF, 0x00, 0x00, 0x00, 0x00,
+            0x0F, 0x12, 0x00, 0x01, 0x00, 0x0E, 0x00, 0x0F, 0x00, 0x5F, 0x10, 0x80, 0x80, 0xFF,
+            0x01, 0x5F, 0xEB, 0x80, 0x80, 0x00, 0x0F, 0x11, 0x00, 0x01, 0x00, 0x10, 0x00, 0x07,
+            0x00, 0x08, 0x00, 0x04, 0x4B, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0xF0, 0x00,
+            0x0F, 0x13, 0x00, 0x01, 0x00, 0x1B, 0x00, 0x00, 0x01, 0x00, 0x0A, 0x00, 0x0A, 0x11,
+            0x10, 0xB1, 0x00, 0xF0, 0x11, 0x10, 0xB1, 0x00, 0xF0, 0x11, 0x10, 0xB1, 0x00, 0xF0,
+            0x11, 0x10, 0xB1, 0x00, 0xF0, 0x0F, 0x80, 0x00, 0x01, 0x00, 0x00,
+        ])
+    }
+
+    @Test func inBandClosedCaptionsDiscoverWithoutAutoSelectAndPreserveStableTrackID() throws {
+        let fixtureURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/cea608-only.mp4")
+
+        var formatCtx: UnsafeMutablePointer<AVFormatContext>?
+        try #require(avformat_open_input(&formatCtx, fixtureURL.path, nil, nil) == 0)
+        defer { avformat_close_input(&formatCtx) }
+        let ctx = try #require(formatCtx)
+        try #require(avformat_find_stream_info(ctx, nil) >= 0)
+
+        let videoStream = try #require((0 ..< Int(ctx.pointee.nb_streams)).compactMap { ctx.pointee.streams[$0] }
+            .first { $0.pointee.codecpar?.pointee.codec_type == AVMEDIA_TYPE_VIDEO })
+        let videoTrack = try #require(FFmpegAssetTrack(stream: videoStream, containerStartTime: .zero, selectionChanged: {}))
+        defer {
+            videoTrack.closedCaptionsTrack?.detachStream()
+            videoTrack.closedCaptionsTrack?.subtitle?.shutdown()
+            videoTrack.closedCaptionsTrack = nil
+            videoTrack.detachStream()
+        }
+
+        let options = KSOptions()
+        options.hardwareDecode = false
+        options.autoSelectEmbedSubtitle = false
+
+        let decoder = FFmpegDecode(assetTrack: videoTrack, options: options, forceSoftware: true)
+        defer { decoder.shutdown() }
+
+        while true {
+            let packet = Packet()
+            let raw = try #require(packet.corePacket)
+            if av_read_frame(ctx, raw) < 0 { break }
+            guard raw.pointee.stream_index == videoTrack.trackID else { continue }
+            packet.assetTrack = videoTrack
+            packet.presentationOffset = CMTime(value: 2000, timescale: 1000)
+            decoder.decodeFrame(from: packet) { _ in }
+        }
+        decoder.drain(whileValid: { true }) { _ in }
+
+        let ccTrack = try #require(videoTrack.closedCaptionsTrack)
+        #expect(ccTrack.trackID == FFmpegAssetTrack.closedCaptionsTrackID(forVideoTrackID: videoTrack.trackID))
+        #expect(ccTrack.trackID >= FFmpegAssetTrack.closedCaptionsTrackIDBase)
+        #expect(ccTrack.trackID != videoTrack.trackID)
+        #expect(ccTrack.codecName == "eia_608")
+        #expect(!ccTrack.isEnabled, "In-band CEA-608 track must start unselected when autoSelectEmbedSubtitle is false")
+
+        // Synthetic CC track has no AVStream yet must allow manual enable/disable until detached.
+        ccTrack.isEnabled = true
+        #expect(ccTrack.isEnabled)
+        ccTrack.isEnabled = false
+        #expect(!ccTrack.isEnabled)
+
+        // Presentation offset from the video packet must propagate onto the CEA-608 cue.
+        var dumped: [(Double, Double, String?)] = []
+        while let f = ccTrack.subtitle?.outputRenderQueue.pop() {
+            dumped.append((f.part.start, f.part.end, f.part.text?.string))
+        }
+        #expect(
+            dumped.contains { $0.2?.contains("HELLO CC") == true && abs($0.0 - 2.1) < 0.05 },
+            "Unexpected CEA-608 decoded cues: \(dumped)"
+        )
+    }
+
+    @Test func hlsPreAnchorPostDiscontinuitySubtitleDefersAndDisplaysAtAnchoredTime() throws {
+        var textParams = AVCodecParameters()
+        textParams.codec_type = AVMEDIA_TYPE_SUBTITLE
+        textParams.codec_id = AV_CODEC_ID_SUBRIP
+        let subAsset = try #require(FFmpegAssetTrack(codecpar: textParams))
+        subAsset.timebase = Timebase(num: 1, den: 1000)
+        subAsset.startTime = .zero
+        let options = KSOptions()
+        let subTrack = SyncPlayerItemTrack<SubtitleFrame>(mediaType: .subtitle, frameCapacity: 255, options: options)
+        subTrack.timestampsMayDiscontinue = true
+        defer { subTrack.shutdown() }
+        subTrack.decode()
+
+        let origin = CMTime(seconds: 1.4, preferredTimescale: 90_000)
+        var timeline = HLSPresentationTimeline(
+            discontinuities: [CMTime(seconds: 7.0, preferredTimescale: 90_000)],
+            playlistOrigin: origin
+        )
+        let step = CMTime(seconds: 0.1, preferredTimescale: 90_000)
+        let videoStream: Int32 = 0
+        let audioStream: Int32 = 1
+        let subtitleStream: Int32 = 2
+
+        // Segment 1 runs 1.4s .. 8.3s (offset 0).
+        _ = timeline.apply(dts: origin, duration: step, pts: origin, stream: videoStream)
+        _ = timeline.apply(dts: origin, duration: step, pts: origin, stream: audioStream)
+        let seg1End = CMTime(seconds: 8.3, preferredTimescale: 90_000)
+        _ = timeline.apply(dts: seg1End, duration: step, pts: seg1End, stream: videoStream)
+        _ = timeline.apply(dts: seg1End, duration: step, pts: seg1End, stream: audioStream)
+
+        // Post-discontinuity subtitle packet (raw 1.5s, needing +7.0s offset)
+        // arrives BEFORE the first post-discontinuity audio/video packet.
+        let postResetPacket = try subtitlePacket(subAsset, at: 1.5, duration: 1.0, text: "post-reset cue")
+        let immediate = timeline.routeSubtitle(packet: postResetPacket, stream: subtitleStream)
+        #expect(immediate.isEmpty, "Post-discontinuity subtitle before audio/video anchor must be deferred")
+        #expect(timeline.pendingSubtitleCount == 1)
+
+        // First post-discontinuity video packet arrives (raw 1.4s -> offset +7.0s).
+        let priorOffset = timeline.currentOffset
+        let v2 = timeline.apply(dts: origin, duration: step, pts: origin, stream: videoStream)
+        #expect(abs(v2.offset.seconds - 7.0) < 0.001 && v2.startsDiscontinuity)
+        let drained = timeline.drainReadyPendingSubtitles(offsetChanged: v2.offset != priorOffset)
+        #expect(drained.count == 1)
+        #expect(timeline.pendingSubtitleCount == 0)
+
+        let (resolvedPacket, mapped) = try #require(drained.first)
+        #expect(abs(mapped.offset.seconds - 7.0) < 0.001)
+        resolvedPacket.presentationOffset = mapped.offset
+        resolvedPacket.startsTimestampDiscontinuity = mapped.startsDiscontinuity
+        subTrack.putPacket(packet: resolvedPacket)
+
+        // Must NOT display at raw 1.5s; must display at anchored 8.5s..9.5s.
+        #expect(subTrack.outputRenderQueue.search { $0.part == 1.6 }.isEmpty)
+        let visible = subTrack.outputRenderQueue.search { $0.part == 8.6 }
+        #expect(visible.map { $0.part.text?.string } == ["post-reset cue"])
+        #expect(abs((visible.first?.part.start ?? -1) - 8.5) < 0.01)
+        #expect(abs((visible.first?.part.end ?? -1) - 9.5) < 0.01)
+
+        // Forward-jump discontinuity (8.4s -> raw 20.0s, offset -11.6s) also defers
+        // a subtitle packet arriving before the first video/audio packet of segment 2.
+        var forwardTimeline = HLSPresentationTimeline(
+            discontinuities: [CMTime(seconds: 7.0, preferredTimescale: 90_000)],
+            playlistOrigin: origin
+        )
+        _ = forwardTimeline.apply(dts: origin, duration: step, pts: origin, stream: videoStream)
+        _ = forwardTimeline.apply(dts: seg1End, duration: step, pts: seg1End, stream: videoStream)
+        let forwardSub = try subtitlePacket(subAsset, at: 20.5, duration: 1.0, text: "forward-jump cue")
+        #expect(forwardTimeline.routeSubtitle(packet: forwardSub, stream: subtitleStream).isEmpty)
+        let priorFwd = forwardTimeline.currentOffset
+        let fwdV2 = forwardTimeline.apply(
+            dts: CMTime(seconds: 20.0, preferredTimescale: 90_000),
+            duration: step,
+            pts: CMTime(seconds: 20.0, preferredTimescale: 90_000),
+            stream: videoStream
+        )
+        let fwdDrained = forwardTimeline.drainReadyPendingSubtitles(offsetChanged: fwdV2.offset != priorFwd)
+        #expect(fwdDrained.count == 1)
+        #expect(abs((fwdDrained.first?.1.offset.seconds ?? 0) - (-11.6)) < 0.01)
+
+        // Seek / restart clears deferred packets without leaking them across epochs.
+        let leaked = try subtitlePacket(subAsset, at: 1.5, duration: 1.0, text: "discarded on seek")
+        var seekTimeline = HLSPresentationTimeline(
+            discontinuities: [CMTime(seconds: 7.0, preferredTimescale: 90_000)],
+            playlistOrigin: origin
+        )
+        _ = seekTimeline.apply(dts: origin, duration: step, pts: origin, stream: videoStream)
+        _ = seekTimeline.apply(dts: seg1End, duration: step, pts: seg1End, stream: videoStream)
+        #expect(seekTimeline.routeSubtitle(packet: leaked, stream: subtitleStream).isEmpty)
+        #expect(seekTimeline.pendingSubtitleCount == 1)
+        seekTimeline.restart(discontinuities: [CMTime(seconds: 7.0, preferredTimescale: 90_000)])
+        #expect(seekTimeline.pendingSubtitleCount == 0)
+
+        // EOF drains any deferred subtitle packet instead of losing it.
+        var eofTimeline = HLSPresentationTimeline(playlistOrigin: origin)
+        _ = eofTimeline.apply(dts: origin, duration: step, pts: origin, stream: videoStream)
+        _ = eofTimeline.apply(dts: seg1End, duration: step, pts: seg1End, stream: videoStream)
+        let tailSub = try subtitlePacket(subAsset, at: 1.5, duration: 1.0, text: "eof cue")
+        #expect(eofTimeline.routeSubtitle(packet: tailSub, stream: subtitleStream).isEmpty)
+        let eofDrained = eofTimeline.drainAllPendingSubtitles()
+        #expect(eofDrained.count == 1)
+        #expect(eofTimeline.pendingSubtitleCount == 0)
+    }
+
+    @Test func hlsNearScheduledBoundaryDefersSmallBackwardSubtitleAndPreservesOutgoingCue() throws {
+        var textParams = AVCodecParameters()
+        textParams.codec_type = AVMEDIA_TYPE_SUBTITLE
+        textParams.codec_id = AV_CODEC_ID_SUBRIP
+        let subAsset = try #require(FFmpegAssetTrack(codecpar: textParams))
+        subAsset.timebase = Timebase(num: 1, den: 1000)
+        subAsset.startTime = .zero
+        let options = KSOptions()
+        let subTrack = SyncPlayerItemTrack<SubtitleFrame>(mediaType: .subtitle, frameCapacity: 255, options: options)
+        subTrack.timestampsMayDiscontinue = true
+        defer { subTrack.shutdown() }
+        subTrack.decode()
+
+        // Short 1.0s segment: origin 0.0s, scheduled #EXT-X-DISCONTINUITY at 1.0s,
+        // media currently at 0.95s, and NO prior subtitle packet on stream 2.
+        let origin = CMTime.zero
+        let step = CMTime(seconds: 0.05, preferredTimescale: 90_000)
+        let videoStream: Int32 = 0
+        let subtitleStream: Int32 = 2
+        var timeline = HLSPresentationTimeline(
+            discontinuities: [CMTime(seconds: 1.0, preferredTimescale: 90_000)],
+            playlistOrigin: origin
+        )
+        _ = timeline.apply(dts: origin, duration: step, pts: origin, stream: videoStream)
+        let at095 = CMTime(seconds: 0.95, preferredTimescale: 90_000)
+        _ = timeline.apply(dts: at095, duration: step, pts: at095, stream: videoStream)
+
+        // Incoming segment-2 subtitle at raw 0.85s (backwardDelta = 0.10s < 0.25s,
+        // no prior subtitle cue) arrives BEFORE seg-2 A/V (raw 0.0s).
+        let incomingCue = try subtitlePacket(subAsset, at: 0.85, duration: 0.5, text: "seg2-small-reset")
+        let immediate = timeline.routeSubtitle(packet: incomingCue, stream: subtitleStream)
+        #expect(immediate.isEmpty, "Small backward subtitle near scheduled boundary must defer until A/V anchors")
+        #expect(timeline.pendingSubtitleCount == 1)
+
+        // First seg-2 A/V packet resets to raw 0.0s -> anchors offset +1.0s.
+        let priorOffset = timeline.currentOffset
+        let seg2Video = timeline.apply(dts: origin, duration: step, pts: origin, stream: videoStream)
+        #expect(abs(seg2Video.offset.seconds - 1.0) < 0.001 && seg2Video.startsDiscontinuity)
+        let drained = timeline.drainReadyPendingSubtitles(offsetChanged: seg2Video.offset != priorOffset)
+        #expect(drained.count == 1)
+
+        let (resolvedIncoming, mappedIncoming) = try #require(drained.first)
+        #expect(abs(mappedIncoming.offset.seconds - 1.0) < 0.001)
+        resolvedIncoming.presentationOffset = mappedIncoming.offset
+        resolvedIncoming.startsTimestampDiscontinuity = mappedIncoming.startsDiscontinuity
+        subTrack.putPacket(packet: resolvedIncoming)
+        #expect(subTrack.outputRenderQueue.search { $0.part == 0.9 }.isEmpty)
+        let visible = subTrack.outputRenderQueue.search { $0.part == 1.9 }
+        #expect(visible.map { $0.part.text?.string } == ["seg2-small-reset"])
+        #expect(abs((visible.first?.part.start ?? -1) - 1.85) < 0.01)
+
+        // Outgoing seg-1 cue at raw 0.96s (in the same window near 1.0s) stays at 0.96s,
+        // and a cue right on the boundary edge (raw 0.99s, deferred before A/V) also
+        // maps to 0.99s via previousEpochFallback once seg-2 A/V arrives.
+        var outgoingTimeline = HLSPresentationTimeline(
+            discontinuities: [CMTime(seconds: 1.0, preferredTimescale: 90_000)],
+            playlistOrigin: origin
+        )
+        _ = outgoingTimeline.apply(dts: origin, duration: step, pts: origin, stream: videoStream)
+        _ = outgoingTimeline.apply(dts: at095, duration: step, pts: at095, stream: videoStream)
+        let outgoing096 = try subtitlePacket(subAsset, at: 0.96, duration: 0.2, text: "seg1-096")
+        let immediate096 = outgoingTimeline.routeSubtitle(packet: outgoing096, stream: subtitleStream)
+        #expect(immediate096.count == 1)
+        #expect(abs((immediate096.first?.1.offset.seconds ?? -1) - 0.0) < 0.001)
+
+        let outgoing099 = try subtitlePacket(subAsset, at: 0.99, duration: 0.2, text: "seg1-099")
+        #expect(outgoingTimeline.routeSubtitle(packet: outgoing099, stream: subtitleStream).isEmpty)
+        let priorOut = outgoingTimeline.currentOffset
+        let outSeg2 = outgoingTimeline.apply(dts: origin, duration: step, pts: origin, stream: videoStream)
+        let drainedOut = outgoingTimeline.drainReadyPendingSubtitles(offsetChanged: outSeg2.offset != priorOut)
+        #expect(drainedOut.count == 1)
+        #expect(abs((drainedOut.first?.1.offset.seconds ?? -1) - 0.0) < 0.001)
+
+        // Late outgoing cue (0.96s arriving when A/V is already at 0.98s, within
+        // small 0.05s mux jitter near the 1.0s boundary) must NOT shift to 1.96s:
+        // (a) standalone -> dispatches immediately at 0.96s,
+        // (b) queued behind an earlier pending cue on the same stream -> still
+        //     maps to 0.96s via previousEpochFallback when seg-2 A/V anchors.
+        let at098 = CMTime(seconds: 0.98, preferredTimescale: 90_000)
+        var lateStandalone = HLSPresentationTimeline(
+            discontinuities: [CMTime(seconds: 1.0, preferredTimescale: 90_000)],
+            playlistOrigin: origin
+        )
+        _ = lateStandalone.apply(dts: origin, duration: step, pts: origin, stream: videoStream)
+        _ = lateStandalone.apply(dts: at095, duration: step, pts: at095, stream: videoStream)
+        _ = lateStandalone.apply(dts: at098, duration: step, pts: at098, stream: videoStream)
+        let late096Standalone = try subtitlePacket(subAsset, at: 0.96, duration: 0.2, text: "late-096-standalone")
+        let immediateLate = lateStandalone.routeSubtitle(packet: late096Standalone, stream: subtitleStream)
+        #expect(immediateLate.count == 1, "0.02s mux jitter behind media must dispatch immediately on outgoing epoch")
+        #expect(abs((immediateLate.first?.1.offset.seconds ?? -1) - 0.0) < 0.001)
+
+        var lateQueued = HLSPresentationTimeline(
+            discontinuities: [CMTime(seconds: 1.0, preferredTimescale: 90_000)],
+            playlistOrigin: origin
+        )
+        _ = lateQueued.apply(dts: origin, duration: step, pts: origin, stream: videoStream)
+        _ = lateQueued.apply(dts: at095, duration: step, pts: at095, stream: videoStream)
+        let earlierEdge = try subtitlePacket(subAsset, at: 0.99, duration: 0.2, text: "earlier-099")
+        #expect(lateQueued.routeSubtitle(packet: earlierEdge, stream: subtitleStream).isEmpty)
+        _ = lateQueued.apply(dts: at098, duration: step, pts: at098, stream: videoStream)
+        let late096Queued = try subtitlePacket(subAsset, at: 0.96, duration: 0.2, text: "late-096-queued")
+        #expect(lateQueued.routeSubtitle(packet: late096Queued, stream: subtitleStream).isEmpty)
+        let priorLate = lateQueued.currentOffset
+        let lateSeg2 = lateQueued.apply(dts: origin, duration: step, pts: origin, stream: videoStream)
+        let drainedLate = lateQueued.drainReadyPendingSubtitles(offsetChanged: lateSeg2.offset != priorLate)
+        #expect(drainedLate.count == 2)
+        #expect(abs((drainedLate[0].1.offset.seconds) - 0.0) < 0.001)
+        #expect(abs((drainedLate[1].1.offset.seconds) - 0.0) < 0.001, "Queued 0.96s outgoing cue at media 0.98s must stay at 0.96s, not 1.96s")
+    }
+
+    @Test func staleInFlightCEA608PacketFromOlderSeekGenerationIsDroppedAfterFlush() throws {
+        var videoParams = AVCodecParameters()
+        videoParams.codec_type = AVMEDIA_TYPE_VIDEO
+        videoParams.codec_id = AV_CODEC_ID_H264
+        let videoAsset = try #require(FFmpegAssetTrack(codecpar: videoParams))
+        videoAsset.timebase = Timebase(num: 1, den: 1000)
+
+        let options = KSOptions()
+        options.autoSelectEmbedSubtitle = true
+        let ccTrack = try #require(FFmpegAssetTrack(closedCaptionsFor: videoAsset, options: options))
+        let ccSubtitle = try #require(ccTrack.subtitle)
+        defer {
+            ccTrack.detachStream()
+            ccSubtitle.shutdown()
+        }
+
+        let spy = CountingSubtitleDecoder(text: "epoch-cue")
+        ccSubtitle.decoderMap[ccTrack.trackID] = spy
+        ccSubtitle.setMinimumTimelineEpoch(1)
+
+        // Seek advances the caption track to epoch 2 and sets state = .flush.
+        ccSubtitle.flushDecodedFrames(seekTarget: 5.0, onPresentationTimeline: false, timelineEpoch: 2)
+        #expect(ccSubtitle.currentTimelineEpoch == 2)
+
+        // A stale in-flight CEA-608 packet from pre-seek video decode (epoch 1)
+        // arrives after the seek flush: it must be dropped without consuming
+        // `.flush` or touching the flushed decoder.
+        let staleCaption = try subtitlePacket(ccTrack, at: 1.0, duration: 1.0, text: "stale-pre-seek")
+        staleCaption.timelineEpoch = 1
+        ccSubtitle.putPacket(packet: staleCaption)
+        #expect(spy.decodeCount == 0, "Stale pre-seek caption packet must not reach decoder")
+        #expect(spy.flushCount == 0, "Stale pre-seek caption packet must not consume the pending .flush")
+        #expect(ccSubtitle.outputRenderQueue.count == 0)
+
+        // First valid post-seek caption packet (epoch 2) flushes the codec and decodes cleanly.
+        let freshCaption = try subtitlePacket(ccTrack, at: 6.0, duration: 1.0, text: "post-seek")
+        freshCaption.timelineEpoch = 2
+        ccSubtitle.putPacket(packet: freshCaption)
+        #expect(spy.flushCount == 1)
+        #expect(spy.decodeCount == 1)
+        #expect(ccSubtitle.outputRenderQueue.count == 1)
+
+        // Also verify FFmpegDecode.decodeFrame stops emitting CEA-608 when
+        // whileValid() turns false (concurrent seek flush during video decode).
+        let fixtureURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/cea608-only.mp4")
+        var formatCtx: UnsafeMutablePointer<AVFormatContext>?
+        try #require(avformat_open_input(&formatCtx, fixtureURL.path, nil, nil) == 0)
+        defer { avformat_close_input(&formatCtx) }
+        let ctx = try #require(formatCtx)
+        try #require(avformat_find_stream_info(ctx, nil) >= 0)
+        let videoStream = try #require((0 ..< Int(ctx.pointee.nb_streams)).compactMap { ctx.pointee.streams[$0] }
+            .first { $0.pointee.codecpar?.pointee.codec_type == AVMEDIA_TYPE_VIDEO })
+        let liveVideo = try #require(FFmpegAssetTrack(stream: videoStream, containerStartTime: .zero, selectionChanged: {}))
+        defer {
+            liveVideo.closedCaptionsTrack?.detachStream()
+            liveVideo.closedCaptionsTrack?.subtitle?.shutdown()
+            liveVideo.closedCaptionsTrack = nil
+            liveVideo.detachStream()
+        }
+        let decoder = FFmpegDecode(assetTrack: liveVideo, options: options, forceSoftware: true)
+        defer { decoder.shutdown() }
+        while true {
+            let packet = Packet()
+            let raw = try #require(packet.corePacket)
+            if av_read_frame(ctx, raw) < 0 { break }
+            guard raw.pointee.stream_index == liveVideo.trackID else { continue }
+            packet.assetTrack = liveVideo
+            packet.timelineEpoch = 1
+            decoder.decodeFrame(from: packet, whileValid: { false }) { _ in }
+        }
+        #expect(liveVideo.closedCaptionsTrack == nil, "Invalidated video decode must not create or feed closed captions")
+    }
+
+    @Test func seamlessLoopDoesNotBleedTrailingCycle1CaptionsIntoCycle2() throws {
+        var videoParams = AVCodecParameters()
+        videoParams.codec_type = AVMEDIA_TYPE_VIDEO
+        videoParams.codec_id = AV_CODEC_ID_H264
+        let videoAsset = try #require(FFmpegAssetTrack(codecpar: videoParams))
+        videoAsset.timebase = Timebase(num: 1, den: 1000)
+
+        let options = KSOptions()
+        options.autoSelectEmbedSubtitle = true
+        let ccTrack = try #require(FFmpegAssetTrack(closedCaptionsFor: videoAsset, options: options))
+        let ccSubtitle = try #require(ccTrack.subtitle)
+        defer {
+            ccTrack.detachStream()
+            ccSubtitle.shutdown()
+        }
+
+        let decoder = EchoSubtitleDecoder()
+        ccSubtitle.decoderMap[ccTrack.trackID] = decoder
+        ccSubtitle.setMinimumTimelineEpoch(1)
+
+        // At seamless-loop demux EOF, demux-fed tracks enter `isLoopModel = true`
+        // while `ccSubtitle` stays in `.decoding` (NOT `isLoopModel`) so trailing
+        // cycle-1 captions emitted while video drains stay in cycle 1.
+        #expect(!ccSubtitle.isLoopModel)
+        let trailingCycle1 = try subtitlePacket(ccTrack, at: 9.5, duration: 0.5, text: "cycle1-tail")
+        trailingCycle1.timelineEpoch = 1
+        ccSubtitle.putPacket(packet: trailingCycle1)
+        let cycle1Cues = ccSubtitle.outputRenderQueue.search { $0.part == 9.6 }.compactMap { $0.part.text?.string }
+        #expect(cycle1Cues == ["cycle1-tail"], "Trailing cycle-1 caption must decode into cycle 1, not wait in cycle 2")
+
+        // Video finishes draining cycle 1; handleCodecDidFinished flushes
+        // `ccSubtitle` and advances its epoch to 2 BEFORE cycle 2 decodes.
+        ccSubtitle.flushDecodedFrames(seekTarget: 0, onPresentationTimeline: false, timelineEpoch: 2)
+        #expect(ccSubtitle.outputRenderQueue.count == 0, "Cycle-1 captions must be cleared before cycle 2 begins")
+
+        // A stray late cycle-1 caption packet (epoch 1) cannot bleed into cycle 2.
+        let lateCycle1 = try subtitlePacket(ccTrack, at: 9.8, duration: 0.5, text: "late-cycle1-bleed")
+        lateCycle1.timelineEpoch = 1
+        ccSubtitle.putPacket(packet: lateCycle1)
+        #expect(ccSubtitle.outputRenderQueue.count == 0)
+
+        // Cycle-2 captions (epoch 2) flush the CEA-608 codec and decode cleanly.
+        let cycle2Start = try subtitlePacket(ccTrack, at: 0.2, duration: 1.0, text: "cycle2-head")
+        cycle2Start.timelineEpoch = 2
+        ccSubtitle.putPacket(packet: cycle2Start)
+        let cycle2Cues = ccSubtitle.outputRenderQueue.search { $0.part == 0.5 }.compactMap { $0.part.text?.string }
+        #expect(cycle2Cues == ["cycle2-head"])
+    }
+
+    @Test func adaptiveVideoVariantSwitchPreservesSelectedClosedCaptionsAcrossVariantsAndTimebases() throws {
+        let fixtureURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/cea608-only.mp4")
+
+        func openVideoTrack(trackID: Int32, registry: ClosedCaptionsRegistry) throws -> (UnsafeMutablePointer<AVFormatContext>, FFmpegAssetTrack) {
+            var formatCtx: UnsafeMutablePointer<AVFormatContext>?
+            try #require(avformat_open_input(&formatCtx, fixtureURL.path, nil, nil) == 0)
+            let ctx = try #require(formatCtx)
+            try #require(avformat_find_stream_info(ctx, nil) >= 0)
+            let stream = try #require((0 ..< Int(ctx.pointee.nb_streams)).compactMap { ctx.pointee.streams[$0] }
+                .first { $0.pointee.codecpar?.pointee.codec_type == AVMEDIA_TYPE_VIDEO })
+            let track = try #require(FFmpegAssetTrack(stream: stream, containerStartTime: .zero, selectionChanged: {}))
+            track.trackID = trackID
+            track.closedCaptionsRegistry = registry
+            return (ctx, track)
+        }
+
+        let registry = ClosedCaptionsRegistry()
+        defer { registry.reset() }
+
+        let (ctx1, variant1) = try openVideoTrack(trackID: 0, registry: registry)
+        defer {
+            variant1.detachStream()
+            var mutableCtx: UnsafeMutablePointer<AVFormatContext>? = ctx1
+            avformat_close_input(&mutableCtx)
+        }
+        let (ctx2, variant2) = try openVideoTrack(trackID: 2, registry: registry)
+        defer {
+            variant2.detachStream()
+            var mutableCtx: UnsafeMutablePointer<AVFormatContext>? = ctx2
+            avformat_close_input(&mutableCtx)
+        }
+        variant1.isEnabled = true
+        variant2.isEnabled = false
+
+        let options = KSOptions()
+        options.hardwareDecode = false
+        options.autoSelectEmbedSubtitle = false
+
+        // Decode variant 1 -> discovers shared CEA-608 track (unselected initially).
+        let decoder1 = FFmpegDecode(assetTrack: variant1, options: options, forceSoftware: true)
+        defer { decoder1.shutdown() }
+        while true {
+            let packet = Packet()
+            let raw = try #require(packet.corePacket)
+            if av_read_frame(ctx1, raw) < 0 { break }
+            guard raw.pointee.stream_index == 0 else { continue }
+            packet.assetTrack = variant1
+            decoder1.decodeFrame(from: packet) { _ in }
+        }
+        decoder1.drain(whileValid: { true }) { _ in }
+
+        let ccTrack = try #require(variant1.closedCaptionsTrack)
+        #expect(ccTrack.trackID == FFmpegAssetTrack.closedCaptionsTrackIDBase)
+        #expect(!ccTrack.isEnabled)
+
+        // User selects CEA-608 captions on variant 1.
+        ccTrack.isEnabled = true
+        #expect(ccTrack.isEnabled)
+
+        // Simulate adaptive video switch to variant 2 (different stream ID).
+        variant1.isEnabled = false
+        variant2.isEnabled = true
+        #expect(variant2.closedCaptionsTrack === ccTrack, "New video variant must share the same logical CEA-608 track")
+        #expect(ccTrack.isEnabled, "Adaptive video switch must preserve the user's CEA-608 selection")
+        #expect(ccTrack.trackID == FFmpegAssetTrack.closedCaptionsTrackIDBase)
+
+        // Clear variant 1 cues and decode variant 2 at +5.0s presentation offset.
+        ccTrack.subtitle?.outputRenderQueue.flush()
+        let decoder2 = FFmpegDecode(assetTrack: variant2, options: options, forceSoftware: true)
+        defer { decoder2.shutdown() }
+        while true {
+            let packet = Packet()
+            let raw = try #require(packet.corePacket)
+            if av_read_frame(ctx2, raw) < 0 { break }
+            guard raw.pointee.stream_index == 0 else { continue }
+            packet.assetTrack = variant2
+            packet.presentationOffset = CMTime(value: 5000, timescale: 1000)
+            decoder2.decodeFrame(from: packet) { _ in }
+        }
+        decoder2.drain(whileValid: { true }) { _ in }
+
+        var variant2Cues: [(Double, Double, String?)] = []
+        while let f = ccTrack.subtitle?.outputRenderQueue.pop() {
+            variant2Cues.append((f.part.start, f.part.end, f.part.text?.string))
+        }
+        #expect(
+            variant2Cues.contains { $0.2?.contains("HELLO CC") == true && abs($0.0 - 5.1) < 0.05 },
+            "Variant 2 must continue decoding CEA-608 into the selected shared track: \(variant2Cues)"
+        )
+    }
+}
+
+private final class CountingSubtitleDecoder: DecodeProtocol {
+    let text: String
+    var decodeCount = 0
+    var flushCount = 0
+
+    init(text: String) {
+        self.text = text
+    }
+
+    func decode() {}
+
+    func decodeFrame(from packet: Packet, completionHandler: @escaping (Result<MEFrame, Error>) -> Void) {
+        decodeCount += 1
+        let start = packet.cmtime.isNumeric ? packet.cmtime.seconds : 0
+        let frame = SubtitleFrame(part: SubtitlePart(start, start + 1, text), timebase: packet.timebase)
+        frame.timestamp = packet.timestamp
+        completionHandler(.success(frame))
+    }
+
+    func doFlushCodec() {
+        flushCount += 1
+    }
+
+    func shutdown() {}
+}
+
+private final class EchoSubtitleDecoder: DecodeProtocol {
+    func decode() {}
+
+    func decodeFrame(from packet: Packet, completionHandler: @escaping (Result<MEFrame, Error>) -> Void) {
+        let start = packet.cmtime.isNumeric ? packet.cmtime.seconds : 0
+        let duration = packet.duration > 0 ? packet.timebase.cmtime(for: packet.duration).seconds : 1.0
+        var text = ""
+        if let raw = packet.corePacket?.pointee, let data = raw.data, raw.size > 0 {
+            let bytes = UnsafeBufferPointer(start: data, count: Int(raw.size))
+            text = String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let frame = SubtitleFrame(part: SubtitlePart(start, start + duration, text), timebase: packet.timebase)
+        frame.timestamp = packet.timestamp
+        completionHandler(.success(frame))
+    }
+
+    func doFlushCodec() {}
+
+    func shutdown() {}
 }

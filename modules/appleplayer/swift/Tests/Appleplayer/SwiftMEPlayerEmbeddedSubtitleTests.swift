@@ -703,23 +703,208 @@ struct SwiftMEPlayerEmbeddedSubtitleTests {
         }
     }
 
-    private func request(engine: String) -> OpenRequest {
-        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
-            .deletingLastPathComponent().appendingPathComponent("Fixtures/loop-subtitles.mp4")
-        return OpenRequest(url: url.path, engine: engine, userAgent: "", referer: "", preferredDPI: "",
+    @Test func hlsDiscontinuitySubtitlesStaySyncedDuringPlaybackAndSeek() async throws {
+        let fixturesDir = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Fixtures")
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("appleplayer-hls-sub-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        for name in ["hls-dvb-reset-first.ts", "hls-dvb-reset-second.ts"] {
+            try FileManager.default.copyItem(
+                at: fixturesDir.appendingPathComponent(name),
+                to: tempDir.appendingPathComponent(name)
+            )
+        }
+        let playlistURL = tempDir.appendingPathComponent("vod.m3u8")
+        let playlist = """
+        #EXTM3U
+        #EXT-X-TARGETDURATION:2
+        #EXTINF:2.0,
+        hls-dvb-reset-first.ts
+        #EXT-X-DISCONTINUITY
+        #EXTINF:2.0,
+        hls-dvb-reset-second.ts
+        #EXT-X-ENDLIST
+
+        """
+        try Data(playlist.utf8).write(to: playlistURL)
+
+        let view = ApplePlayerView(frame: NSRect(x: 0, y: 0, width: 640, height: 360))
+        defer { try? view.close() }
+        try view.open(req: request(url: playlistURL.path, engine: "ksplayer", rate: 1.0))
+        let layer = try #require(view.playerLayer)
+        layer.prepareToPlay()
+        try await waitFor("HLS MEPlayer to prepare") { layer.player.isReadyToPlay }
+
+        let overlay = try #require(view.subviews.compactMap { $0 as? EmbeddedSubtitleView }.first)
+        let imageView = try #require(overlay.subviews.compactMap { $0 as? NSImageView }.first)
+        let track = try #require(layer.player.tracks(mediaType: .subtitle).first)
+
+        func bitmapCueColor(_ image: NSImage?) -> String {
+            guard let image,
+                  let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+            else { return "none" }
+            var rgba = [UInt8](repeating: 0, count: 4)
+            guard let ctx = CGContext(
+                data: &rgba, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                space: CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return "none" }
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            if rgba[1] > 150 && rgba[1] > rgba[0] + 50 { return "green" }
+            if rgba[0] > 150 && rgba[0] > rgba[1] + 50 { return "red" }
+            if rgba[2] > 150 && rgba[2] > rgba[1] + 50 { return "blue" }
+            return "other(\(rgba[0]),\(rgba[1]),\(rgba[2]),\(rgba[3]))"
+        }
+
+        // 1. Continuous playback across #EXT-X-DISCONTINUITY:
+        //    segment 1 bitmap cue (non-green) at ~0.4..1.6s, segment 2 bitmap cue (green)
+        //    at continuous ~2.4..3.6s after the raw PTS resets to 1.4s.
+        view.selectSubtitleTrack(trackID: Int(track.trackID))
+        view.play()
+        try await waitFor("segment 1 DVB cue (t=\(layer.player.currentPlaybackTime), state=\(layer.player.playbackState), color=\(bitmapCueColor(imageView.image)), hidden=\(overlay.isHidden))") {
+            !overlay.isHidden && imageView.image != nil && bitmapCueColor(imageView.image) != "green"
+        }
+        let seg1Color = bitmapCueColor(imageView.image)
+        try await waitFor("segment 2 DVB cue at continuous playlist time (t=\(layer.player.currentPlaybackTime), state=\(layer.player.playbackState), color=\(bitmapCueColor(imageView.image)), hidden=\(overlay.isHidden))") {
+            !overlay.isHidden
+                && layer.player.currentPlaybackTime >= 2.2
+                && bitmapCueColor(imageView.image) == "green"
+        }
+        #expect(seg1Color != "green")
+
+        // 2. Seeking directly across the discontinuity boundary into segment 2's cue:
+        view.seek(posSec: 2.6)
+        view.play()
+        try await waitFor("segment 2 DVB cue after seeking across HLS discontinuity (t=\(layer.player.currentPlaybackTime), state=\(layer.player.playbackState), color=\(bitmapCueColor(imageView.image)), hidden=\(overlay.isHidden))") {
+            layer.player.playbackState != .seeking
+                && layer.player.currentPlaybackTime >= 2.4
+                && !overlay.isHidden
+                && bitmapCueColor(imageView.image) == "green"
+        }
+    }
+
+    @Test func inBandClosedCaptionsAppearUnselectedAndToggleInPicker() async throws {
+        let ccURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/cea608-only.mp4")
+
+        let view = ApplePlayerView(frame: NSRect(x: 0, y: 0, width: 640, height: 360))
+        defer { try? view.close() }
+        try view.open(req: request(url: ccURL.path, engine: "ksplayer", rate: 0.5))
+        let layer = try #require(view.playerLayer)
+        layer.prepareToPlay()
+        try await waitFor("in-band CEA-608 track to appear in snapshot") {
+            layer.player.isReadyToPlay && !view.snapshot().subtitleTracks.isEmpty
+        }
+
+        let overlay = try #require(view.subviews.compactMap { $0 as? EmbeddedSubtitleView }.first)
+        let label = try #require(overlay.subviews.compactMap { $0 as? NSTextField }.first)
+        let initialTracks = view.snapshot().subtitleTracks
+        #expect(initialTracks.count == 1)
+        let ccTrack = try #require(initialTracks.first)
+        #expect(!ccTrack.selected, "In-band CEA-608 track must be unselected while autoSelectEmbedSubtitle is off")
+        #expect(ccTrack.id >= Int(FFmpegAssetTrack.closedCaptionsTrackIDBase))
+        #expect(ccTrack.codec == "eia_608")
+        #expect(overlay.isHidden)
+
+        // Manual selection enables the in-band caption track and displays its cue.
+        view.selectSubtitleTrack(trackID: ccTrack.id)
+        #expect(view.snapshot().subtitleTracks.first?.selected == true)
+        #expect(view.snapshot().subtitleTracks.first?.id == ccTrack.id)
+        view.play()
+        try await waitFor("in-band CEA-608 caption cue (t=\(layer.player.currentPlaybackTime), state=\(layer.player.playbackState), snap=\(view.snapshot().state), label=\(label.stringValue), hidden=\(overlay.isHidden))") {
+            !overlay.isHidden && label.stringValue.contains("HELLO CC")
+        }
+
+        // Deselecting clears and hides the caption cue cleanly.
+        view.selectSubtitleTrack(trackID: -1)
+        #expect(view.snapshot().subtitleTracks.first?.selected == false)
+        #expect(overlay.isHidden && label.stringValue.isEmpty)
+        view.player(layer: layer, currentTime: 0.5, totalTime: 2)
+        #expect(overlay.isHidden && label.stringValue.isEmpty)
+    }
+
+    @Test func adaptiveVideoSwitchKeepsSelectedClosedCaptionsEnabledAndRendering() async throws {
+        let ccURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Fixtures/cea608-only.mp4")
+
+        let view = ApplePlayerView(frame: NSRect(x: 0, y: 0, width: 640, height: 360))
+        defer { try? view.close() }
+        try view.open(req: request(url: ccURL.path, engine: "ksplayer", rate: 0.5))
+        let layer = try #require(view.playerLayer)
+        let mePlayer = try #require(layer.player as? KSMEPlayer)
+        layer.prepareToPlay()
+        try await waitFor("in-band CEA-608 track discovery before variant switch") {
+            layer.player.isReadyToPlay && !view.snapshot().subtitleTracks.isEmpty
+        }
+
+        let overlay = try #require(view.subviews.compactMap { $0 as? EmbeddedSubtitleView }.first)
+        let label = try #require(overlay.subviews.compactMap { $0 as? NSTextField }.first)
+        let initialCC = try #require(view.snapshot().subtitleTracks.first)
+        view.selectSubtitleTrack(trackID: initialCC.id)
+        try await waitFor("initial CEA-608 selection seek to settle") {
+            layer.player.playbackState != .seeking && view.snapshot().subtitleTracks.first?.selected == true
+        }
+        view.pause()
+
+        // Simulate an adaptive video variant switch: the previously active video
+        // track is disabled and a new variant video track (sharing the item's
+        // ClosedCaptionsRegistry) takes over.
+        let activeVideo = try #require(mePlayer.tracks(mediaType: .video).first as? FFmpegAssetTrack)
+        let sharedRegistry = try #require(activeVideo.closedCaptionsRegistry)
+        let sharedCC = try #require(activeVideo.closedCaptionsTrack)
+
+        let secondVariant = try #require(FFmpegAssetTrack(codecpar: activeVideo.codecpar.pointee))
+        secondVariant.closedCaptionsRegistry = sharedRegistry
+        secondVariant.timebase = activeVideo.timebase
+        secondVariant.startTime = activeVideo.startTime
+        defer { secondVariant.detachStream() }
+
+        activeVideo.isEnabled = false
+        secondVariant.isEnabled = true
+
+        // Without re-selecting subtitles, the picker must still expose the exact
+        // same selected CEA-608 track and the overlay must render cues emitted
+        // by the new variant's decoder.
+        let tracksAfterSwitch = view.snapshot().subtitleTracks
+        #expect(tracksAfterSwitch.count == 1)
+        #expect(tracksAfterSwitch.first?.id == initialCC.id)
+        #expect(tracksAfterSwitch.first?.selected == true)
+        #expect(secondVariant.closedCaptionsTrack === sharedCC)
+        #expect(sharedCC.isEnabled)
+
+        sharedCC.subtitle?.outputRenderQueue.flush()
+        let variantCue = SubtitlePart(4.0, 5.0, attributedString: NSAttributedString(string: "VARIANT 2 CC"))
+        sharedCC.subtitle?.outputRenderQueue.push(SubtitleFrame(part: variantCue, timebase: sharedCC.timebase))
+        view.player(layer: layer, currentTime: 4.2, totalTime: 10)
+        #expect(!overlay.isHidden && label.stringValue == "VARIANT 2 CC")
+    }
+
+    private func request(url: String? = nil, engine: String, rate: Double = 0.5) -> OpenRequest {
+        let resolved = url ?? URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Fixtures/loop-subtitles.mp4").path
+        return OpenRequest(url: resolved, engine: engine, userAgent: "", referer: "", preferredDPI: "",
                            timeoutSec: 0, forceAVSync: false, hardwareDecode: false, secondOpen: false,
                            miniBufferSec: 0.2, autoDeinterlace: false, deinterlaceDoubleRate: false,
                            rtspOverTCP: false, audioDelayMs: 0, qualityEnhance: false, frameInterp: false,
-                           aspectMode: 0, autoPlay: false, volume: 0, muted: true, rate: 0.5,
+                           aspectMode: 0, autoPlay: false, volume: 0, muted: true, rate: rate,
                            videoRotateDeg: 0, videoFlipH: false, videoFlipV: false, videoZoom: 1,
                            videoBrightness: 0, videoContrast: 0, videoSaturation: 0,
                            loopFile: false, abLoopA: -1, abLoopB: -1)
     }
 
-    private func waitFor(_ description: String, until condition: () -> Bool) async throws {
+    private func waitFor(_ description: @autoclosure () -> String, until condition: () -> Bool) async throws {
         let deadline = ContinuousClock.now + .seconds(20)
         while !condition() {
-            try #require(ContinuousClock.now < deadline, "Timed out waiting for \(description)")
+            try #require(ContinuousClock.now < deadline, "Timed out waiting for \(description())")
             try await Task.sleep(for: .milliseconds(10))
         }
     }

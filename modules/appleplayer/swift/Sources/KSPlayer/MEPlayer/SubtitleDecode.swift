@@ -68,13 +68,21 @@ class SubtitleDecode: DecodeProtocol {
             return
         }
         let timestamp = packet.timestamp
+        let timebase = packet.assetTrack.timebase
         // `AV_NOPTS_VALUE` converts to an invalid CMTime whose `seconds` is
         // NaN; a NaN cue start poisons the subtitle timeline forever.
         let packetStart = packet.timebase.cmtime(for: timestamp)
-        let startOffset = packetStart.isNumeric ? (packetStart - containerStartTime).seconds : 0
+        let presentationOffset = packet.presentationOffset
+        let hasPresentationOffset = presentationOffset.isNumeric && presentationOffset != .zero
+        let adjustedPacketStart: CMTime
+        if packetStart.isNumeric, hasPresentationOffset {
+            adjustedPacketStart = packetStart + presentationOffset
+        } else {
+            adjustedPacketStart = packetStart
+        }
+        let startOffset = adjustedPacketStart.isNumeric ? (adjustedPacketStart - containerStartTime).seconds : 0
         var start = startOffset + TimeInterval(subtitle.start_display_time) / 1000.0
         if !start.isFinite { start = 0 }
-        let timebase = packet.assetTrack.timebase
         var duration = 0.0
         // Keep the cue's span in whole ticks. Converting the duration through
         // `Double` truncated 1001 ms at 1/1000 to 1000 ticks, which made the
@@ -108,6 +116,17 @@ class SubtitleDecode: DecodeProtocol {
         if parts.isEmpty {
             parts.append(SubtitlePart(0, 0, attributedString: nil))
         }
+        let frameTimestamp: Int64
+        if timestamp != Int64.min, hasPresentationOffset, timebase.num > 0, timebase.den > 0, presentationOffset.timescale > 0 {
+            let offsetTicks = av_rescale_q(
+                presentationOffset.value,
+                AVRational(num: 1, den: presentationOffset.timescale),
+                timebase.rational
+            )
+            frameTimestamp = addClamped(timestamp, offsetTicks)
+        } else {
+            frameTimestamp = timestamp
+        }
         for part in parts {
             part.start = start
             if duration == 0 {
@@ -116,7 +135,7 @@ class SubtitleDecode: DecodeProtocol {
                 part.end = start + duration
             }
             let frame = SubtitleFrame(part: part, timebase: timebase)
-            frame.timestamp = timestamp
+            frame.timestamp = frameTimestamp
             frame.duration = durationTicks
             completionHandler(.success(frame))
         }
@@ -132,7 +151,11 @@ class SubtitleDecode: DecodeProtocol {
         av_rescale_q_rnd(milliseconds, AVRational(num: 1, den: 1000), timebase.rational, AV_ROUND_UP)
     }
 
-    func doFlushCodec() {}
+    func doFlushCodec() {
+        if let codecContext {
+            avcodec_flush_buffers(codecContext)
+        }
+    }
 
     deinit {
         // `FFmpegDecode.shutdown()` is not always reached (a subtitle track

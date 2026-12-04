@@ -915,3 +915,112 @@ func TestCaptureScreenshotIdleAndClosed(t *testing.T) {
 		t.Fatal("expected closed CaptureScreenshot to return an error")
 	}
 }
+
+func TestInBandClosedCaptionsListedUnselectedAndToggle(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("appleplayer native bridge runs on darwin only")
+	}
+	fixture := filepath.Join("swift", "Tests", "Fixtures", "cea608-only.mp4")
+	absFixture, err := filepath.Abs(fixture)
+	if err != nil {
+		t.Fatalf("abs fixture path: %v", err)
+	}
+	p, err := NewPlayer()
+	if err != nil {
+		t.Fatalf("NewPlayer: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	if err := p.Open(OpenRequest{
+		URL:            absFixture,
+		Engine:         "ksplayer",
+		HardwareDecode: false,
+		AutoPlay:       true,
+		Muted:          true,
+		Rate:           0.5,
+	}); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	var snap PlayerSnapshot
+	waitFor(t, 8*time.Second, "in-band CEA-608 track discovery", func() bool {
+		snap = p.Snapshot()
+		return len(snap.SubtitleTracks) > 0
+	})
+	if len(snap.SubtitleTracks) != 1 {
+		t.Fatalf("SubtitleTracks = %+v, want 1 in-band CEA-608 track", snap.SubtitleTracks)
+	}
+	cc := snap.SubtitleTracks[0]
+	if cc.Selected {
+		t.Fatalf("initial in-band CEA-608 track Selected = true, want false: %+v", cc)
+	}
+	if cc.ID <= 0 {
+		t.Fatalf("in-band CEA-608 track ID = %d, want stable positive ID", cc.ID)
+	}
+	if cc.Codec != "eia_608" {
+		t.Fatalf("in-band CEA-608 track Codec = %q, want eia_608", cc.Codec)
+	}
+
+	p.SelectSubtitleTrack(cc.ID)
+	waitFor(t, 5*time.Second, "in-band CEA-608 selection", func() bool {
+		snap = p.Snapshot()
+		return len(snap.SubtitleTracks) == 1 && snap.SubtitleTracks[0].ID == cc.ID && snap.SubtitleTracks[0].Selected
+	})
+
+	p.SelectSubtitleTrack(-1)
+	waitFor(t, 5*time.Second, "in-band CEA-608 deselection", func() bool {
+		snap = p.Snapshot()
+		return len(snap.SubtitleTracks) == 1 && snap.SubtitleTracks[0].ID == cc.ID && !snap.SubtitleTracks[0].Selected
+	})
+}
+
+func TestInBandClosedCaptionsSurviveLoopAndSeek(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("appleplayer native bridge runs on darwin only")
+	}
+	fixture := filepath.Join("swift", "Tests", "Fixtures", "cea608-only.mp4")
+	absFixture, err := filepath.Abs(fixture)
+	if err != nil {
+		t.Fatalf("abs fixture path: %v", err)
+	}
+	p, err := NewPlayer()
+	if err != nil {
+		t.Fatalf("NewPlayer: %v", err)
+	}
+	defer func() { _ = p.Close() }()
+
+	if err := p.Open(OpenRequest{
+		URL:            absFixture,
+		Engine:         "ksplayer",
+		HardwareDecode: false,
+		AutoPlay:       true,
+		Muted:          true,
+		Rate:           1.0,
+	}); err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	var snap PlayerSnapshot
+	waitFor(t, 8*time.Second, "in-band CEA-608 track discovery", func() bool {
+		snap = p.Snapshot()
+		return len(snap.SubtitleTracks) == 1
+	})
+	cc := snap.SubtitleTracks[0]
+	p.SetLoopFile(true)
+	p.SelectSubtitleTrack(cc.ID)
+	waitFor(t, 5*time.Second, "in-band CEA-608 selected before seek/loop", func() bool {
+		snap = p.Snapshot()
+		return len(snap.SubtitleTracks) == 1 && snap.SubtitleTracks[0].ID == cc.ID && snap.SubtitleTracks[0].Selected
+	})
+
+	// Seek and keep looping; the single logical CEA-608 track must remain
+	// selected with the exact same stable track ID without errors.
+	p.Seek(0.1)
+	waitFor(t, 5*time.Second, "playback continues after seek with CEA-608 selected", func() bool {
+		snap = p.Snapshot()
+		return snap.State != "failed" &&
+			len(snap.SubtitleTracks) == 1 &&
+			snap.SubtitleTracks[0].ID == cc.ID &&
+			snap.SubtitleTracks[0].Selected
+	})
+}
