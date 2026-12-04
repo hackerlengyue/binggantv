@@ -1,0 +1,181 @@
+package main
+
+import (
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"binggantv/internal/source"
+)
+
+func TestQuickPlayURLNeedsSniffM3U8Variants(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want bool
+	}{
+		{"http://iptv.example/channels.m3u8", true},
+		{"https://iptv.example/CHANNELS.M3U8?token=abc&type=m3u", true},
+		{"http://127.0.0.1:8080/live/stream.m3u8#frag", true},
+		{"https://iptv.example/list.m3u", true},
+		{"rtsp://iptv.example/live.m3u8", false},
+		{"file:///tmp/channels.m3u8", false},
+		{"https://cdn.example/movie.mp4", false},
+		{"https://cdn.example/live.ts", false},
+	}
+	for _, tc := range cases {
+		if got := quickPlayURLNeedsSniff(tc.raw); got != tc.want {
+			t.Errorf("quickPlayURLNeedsSniff(%q) = %t, want %t", tc.raw, got, tc.want)
+		}
+	}
+}
+
+// TestQuickPlayM3U8SubscriptionDetectionAndHLSPlayback verifies end-to-end
+// through submitQuickPlayNetwork that HTTP(S) .m3u8 URLs are sniffed: an IPTV
+// channel list triggers the subscription import banner while valid HLS media
+// and master manifests proceed directly to stream playback.
+func TestQuickPlayM3U8SubscriptionDetectionAndHLSPlayback(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/channels.m3u8", "/CHANNELS.M3U8":
+			w.Header().Set("Content-Type", "audio/x-mpegurl")
+			_, _ = io.WriteString(w, "#EXTM3U\n#EXTINF:-1,CCTV-1\nhttp://stream.example/cctv1.ts\n#EXTINF:-1,CCTV-2\nhttp://stream.example/cctv2.ts\n")
+		case "/live.m3u8":
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = io.WriteString(w, "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nsegment0.ts\n")
+		case "/master.M3U8":
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = io.WriteString(w, "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1280000,RESOLUTION=1280x720\n720p.m3u8\n")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	for _, tc := range []struct {
+		name         string
+		pathAndQuery string
+		wantPlaylist bool
+	}{
+		{
+			name:         "IPTV channel list at .m3u8 with query triggers subscription import",
+			pathAndQuery: "/channels.m3u8?token=secret",
+			wantPlaylist: true,
+		},
+		{
+			name:         "IPTV channel list at uppercase .M3U8 triggers subscription import",
+			pathAndQuery: "/CHANNELS.M3U8",
+			wantPlaylist: true,
+		},
+		{
+			name:         "HLS media manifest at .m3u8 starts direct playback",
+			pathAndQuery: "/live.m3u8",
+			wantPlaylist: false,
+		},
+		{
+			name:         "HLS master manifest at uppercase .M3U8 with query starts direct playback",
+			pathAndQuery: "/master.M3U8?hd=1",
+			wantPlaylist: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newTestAppWithStore(t)
+			a.disableVideoOpen = true
+			a.settings.useSystemHTTPProxy = false
+			playerOpened := 0
+			queued := make(chan func(), 16)
+			a.setWindowHooks(windowHooks{
+				dispatch:   func(fn func()) { queued <- fn },
+				openPlayer: func() { playerOpened++ },
+			})
+
+			raw := srv.URL + tc.pathAndQuery
+			a.quickPlayURL = raw
+			a.submitQuickPlayNetwork()
+
+			drainDispatchUntil(t, queued, 3*time.Second, func() bool {
+				return !a.quickLinkProbeSnapshot().checking
+			})
+
+			if a.quickPlayError != "" {
+				t.Fatalf("unexpected quickPlayError = %q", a.quickPlayError)
+			}
+			if tc.wantPlaylist {
+				probe := a.quickLinkProbeSnapshot()
+				if probe.kind != source.SniffOutcomePlaylist {
+					t.Fatalf("probe.kind = %v, want SniffOutcomePlaylist (probe=%+v)", probe.kind, probe)
+				}
+				if got := a.quickPlayPlaylistBannerURL(); got != raw {
+					t.Fatalf("quickPlayPlaylistBannerURL() = %q, want %q", got, raw)
+				}
+				if playerOpened != 0 || a.player.channel != nil {
+					t.Fatalf("IPTV playlist unexpectedly started playback: opened=%d ch=%+v", playerOpened, a.player.channel)
+				}
+			} else {
+				if got := a.quickPlayPlaylistBannerURL(); got != "" {
+					t.Fatalf("HLS manifest unexpectedly offered subscription import banner: %q", got)
+				}
+				if playerOpened != 1 || a.player.channel == nil || a.player.channel.URL() != raw {
+					t.Fatalf("HLS manifest did not start direct playback: opened=%d ch=%+v", playerOpened, a.player.channel)
+				}
+				if len(a.quickPlayHistory) != 1 || a.quickPlayHistory[0].URL != raw {
+					t.Fatalf("HLS manifest not recorded in Quick Play history: %+v", a.quickPlayHistory)
+				}
+			}
+		})
+	}
+
+	t.Run("hls_m3u8_origin_rejecting_range_with_403_still_plays", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Range") != "" {
+				http.Error(w, "range forbidden", http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = w.Write([]byte("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n"))
+		}))
+		defer srv.Close()
+
+		a := newApp()
+		a.quickPlayURL = srv.URL + "/live.m3u8"
+		a.submitQuickPlayNetwork() // No dispatcher: classifies synchronously!
+		if a.quickPlayError != "" {
+			t.Fatalf("unexpected quickPlayError = %q", a.quickPlayError)
+		}
+		if a.player.channel == nil || a.player.channel.URL() != srv.URL+"/live.m3u8" {
+			t.Fatalf("expected direct HLS playback without Range 403 rejection, got ch=%+v", a.player.channel)
+		}
+	})
+
+	t.Run("history_play_and_headless_classify_m3u8_playlist", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("X-Saved-Token") != "secret-123" || r.Header.Get("Referer") != "https://ref.example.test/" {
+				http.Error(w, "missing saved headers", http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = w.Write([]byte("#EXTM3U\n#EXTINF:-1,CCTV-1\nhttp://media.example/cctv1.ts\n#EXTINF:-1,CCTV-2\nhttp://media.example/cctv2.ts\n"))
+		}))
+		defer srv.Close()
+
+		a := newApp()
+		a.quickPlayURL = "http://other.example/stale.ts"
+		rec := quickPlayRecord{
+			ID:      "qp-hist-1",
+			Name:    "Saved List",
+			URL:     srv.URL + "/channels.m3u8",
+			Headers: "X-Saved-Token: secret-123\nReferer: https://ref.example.test/",
+		}
+		a.submitQuickPlayRecord(rec) // Synchronous classification without dispatcher!
+		if a.quickPlayError != "" {
+			t.Fatalf("unexpected quickPlayError = %q", a.quickPlayError)
+		}
+		if got := a.quickPlayPlaylistBannerURL(); got != rec.URL {
+			t.Fatalf("quickPlayPlaylistBannerURL() = %q, want %q (view=%+v)", got, rec.URL, a.quickLinkProbeView())
+		}
+		if a.player.channel != nil {
+			t.Fatalf("history .m3u8 playlist unexpectedly started playback: %+v", a.player.channel)
+		}
+	})
+}

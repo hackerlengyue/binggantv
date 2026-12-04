@@ -4840,9 +4840,9 @@ func (m *Manager) RequestThumbnail(parentCtx context.Context, req ThumbnailReque
 // and reported through suppressReferer (and a nominated User-Agent through
 // suppressUserAgent), so the dedicated ThumbnailRequest fields cannot
 // reintroduce a field the nomination removed.
-func splitPreviewRefererHeaders(headers map[string]string) (referer string, out map[string]string, suppressReferer, suppressUserAgent bool) {
+func splitPreviewRefererHeaders(headers map[string]string) (referer string, hasReferer bool, out map[string]string, suppressReferer, suppressUserAgent bool) {
 	if len(headers) == 0 {
-		return "", nil, false, false
+		return "", false, nil, false, false
 	}
 	nominated := previewConnectionNominatedHeaders(headers)
 	_, suppressReferer = nominated["referer"]
@@ -4875,6 +4875,7 @@ func splitPreviewRefererHeaders(headers map[string]string) (referer string, out 
 				continue
 			}
 			referer = value
+			hasReferer = true
 			continue
 		}
 		// Validate before selecting the winner so a malformed duplicate cannot
@@ -4892,23 +4893,29 @@ func splitPreviewRefererHeaders(headers map[string]string) (referer string, out 
 		winners[lk] = winner{name: name, value: value}
 	}
 	if len(winners) == 0 {
-		return referer, nil, suppressReferer, suppressUserAgent
+		return referer, hasReferer, nil, suppressReferer, suppressUserAgent
 	}
 	out = make(map[string]string, len(winners))
 	for _, w := range winners {
 		out[w.name] = w.value
 	}
-	return referer, out, suppressReferer, suppressUserAgent
+	return referer, hasReferer, out, suppressReferer, suppressUserAgent
 }
 
 // RequestRefresh schedules a background thumbnail re-capture for key without deleting or clearing
 // the currently cached thumbnail until the new frame succeeds. onDone is invoked with key on success.
-func (m *Manager) RequestRefresh(key, streamURL, ua string, headers map[string]string, client *http.Client, proxyURL string, disableSystemProxy, rtspTCP bool, onDone func(string)) {
+func (m *Manager) RequestRefresh(key, streamURL, ua, referer string, headers map[string]string, client *http.Client, proxyURL string, disableSystemProxy, rtspTCP bool, onDone func(string)) {
 	_ = client
 	if key == "" || strings.TrimSpace(streamURL) == "" {
 		return
 	}
-	referer, hdrs, suppressReferer, suppressUserAgent := splitPreviewRefererHeaders(headers)
+	headerReferer, hasHeaderReferer, hdrs, suppressReferer, suppressUserAgent := splitPreviewRefererHeaders(headers)
+	switch {
+	case suppressReferer:
+		referer = ""
+	case hasHeaderReferer:
+		referer = headerReferer
+	}
 	req := ThumbnailRequest{
 		Key:                key,
 		StreamURL:          streamURL,

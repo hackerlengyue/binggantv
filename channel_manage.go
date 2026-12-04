@@ -3213,7 +3213,7 @@ func (a *app) requestChannelProbeKeyed(cfg *model.Config, ch model.Channel, key 
 			// RequestRefresh builds its own transport from proxyURL and ignores client
 			// (it opens with `_ = client`), so resolving a pooled *http.Client here only
 			// allocated a proxy config per frame for a value nothing reads (BUG-083b).
-			a.previewMgr.RequestRefresh(key, ch.URL(), ua, hdrs, nil, proxyURL, disableSysProxy, a.settings.rtspOverTCP, func(refreshedKey string) {
+			a.previewMgr.RequestRefresh(key, ch.URL(), ua, ref, hdrs, nil, proxyURL, disableSysProxy, a.settings.rtspOverTCP, func(refreshedKey string) {
 				a.dispatchTo(winScopeMain, func() {
 					if a.thumbBitmapGen != bmGen {
 						return

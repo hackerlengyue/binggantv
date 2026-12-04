@@ -25,6 +25,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -274,21 +275,42 @@ func sniffCacheKey(rawURL string, headers map[string]string, fallbackUA string) 
 		b.WriteString(hex.EncodeToString(sum[:8]))
 	}
 	b.WriteString("#headers=")
-	b.WriteString(sniffHeaderScopeDigest(headers, fallbackUA))
+	b.WriteString(sniffHeaderScopeDigestForURL(rawURL, headers, fallbackUA))
 	return b.String(), true
 }
 
+func sniffURLSkipsSyntheticRange(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(path.Ext(u.Path), ".m3u8")
+}
+
 // applySniffRequestHeaders builds the exact headers the sniffer's outgoing
-// request carries: the bounded prefix Range, then ApplyHeaders' defaults and the
-// configured headers. fetchOutcome and the cache-key digest both go through this
-// one function so the key always reflects what is actually put on the wire.
+// request carries: the bounded prefix Range (unless skipped for .m3u8 URLs),
+// then ApplyHeaders' defaults and the configured headers. fetchOutcome and
+// the cache-key digest both go through this one function so the key always
+// reflects what is actually put on the wire.
 // ApplyHeaders resolves case-insensitive duplicate keys in sorted raw-key order,
 // so repeated calls on the same map deterministically agree on one winner.
 func applySniffRequestHeaders(req *http.Request, headers map[string]string, fallbackUA string) {
+	applySniffRequestHeadersWithRange(req, headers, fallbackUA, true)
+}
+
+func applySniffRequestHeadersWithRange(req *http.Request, headers map[string]string, fallbackUA string, includeSyntheticRange bool) {
 	// Ask for just the prefix when the server honors Range; configured headers
 	// applied below intentionally win over this default.
-	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", maxSniffPrefixBytes-1))
+	if includeSyntheticRange {
+		req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", maxSniffPrefixBytes-1))
+	}
 	ApplyHeaders(req, headers, fallbackUA)
+	if !includeSyntheticRange && !hasExplicitSniffRange(headers) {
+		req.Header.Del("Range")
+		if req.Header.Get("Accept-Encoding") == "" {
+			req.Header.Set("Accept-Encoding", "gzip")
+		}
+	}
 }
 
 // sniffHeaderScopeDigest hashes the headers the sniffer will actually send,
@@ -299,8 +321,12 @@ func applySniffRequestHeaders(req *http.Request, headers map[string]string, fall
 // custom provider tokens out of the in-memory cache key while still scoping each
 // outcome to them.
 func sniffHeaderScopeDigest(headers map[string]string, fallbackUA string) string {
+	return sniffHeaderScopeDigestForURL("", headers, fallbackUA)
+}
+
+func sniffHeaderScopeDigestForURL(rawURL string, headers map[string]string, fallbackUA string) string {
 	req := &http.Request{Header: make(http.Header)}
-	applySniffRequestHeaders(req, headers, fallbackUA)
+	applySniffRequestHeadersWithRange(req, headers, fallbackUA, !sniffURLSkipsSyntheticRange(rawURL))
 	lines := make([]string, 0, len(req.Header)+2)
 	for name, values := range req.Header {
 		canonical := strings.ToLower(strings.TrimSpace(name))
@@ -361,24 +387,22 @@ func (s *PlaylistSniffer) fetchOutcome(ctx context.Context, rawURL string, heade
 	}
 
 	// A caller-supplied Range must win: only a Range this function adds may be
-	// dropped for the one full-body retry below.
-	addedRange := !hasExplicitSniffRange(headers)
+	// dropped for the one full-body retry below. For .m3u8 URLs without an
+	// explicit Range, use a bounded unranged GET from the start so HLS origins
+	// that reject Range with HTTP 400/403 are still classified cleanly.
+	explicitRange := hasExplicitSniffRange(headers)
+	useSyntheticRange := !explicitRange && !sniffURLSkipsSyntheticRange(rawURL)
+	addedRange := useSyntheticRange
 	doFetch := func(includeRange bool) (*http.Response, error) {
 		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if reqErr != nil {
 			return nil, reqErr
 		}
-		applySniffRequestHeaders(req, headers, fallbackUA)
-		if !includeRange {
-			req.Header.Del("Range")
-			if req.Header.Get("Accept-Encoding") == "" {
-				req.Header.Set("Accept-Encoding", "gzip")
-			}
-		}
+		applySniffRequestHeadersWithRange(req, headers, fallbackUA, includeRange && !explicitRange)
 		return doSourceRequest(s.httpClient(), req, false)
 	}
 
-	resp, err := doFetch(true)
+	resp, err := doFetch(useSyntheticRange)
 	if err != nil {
 		return SniffOutcome{Kind: SniffOutcomeRejected, Cacheable: false, Detail: sniffRequestFailureDetail(err)}
 	}

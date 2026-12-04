@@ -298,7 +298,7 @@ func (a *app) renderQuickPlayNetworkTab(c *ui.Context, rootHandle *ui.Handle) {
 					Variant: action.Filled,
 					Size:    theme.Small,
 				}).Clicked() {
-					a.playQuickRecord(rec)
+					a.submitQuickPlayRecord(rec)
 				}
 				action.ActionIcon(c.Key("qp-hist-del-"+rowID), lucide.X(), action.ActionIconProps{
 					Variant: action.ActionIconBorderless,
@@ -683,10 +683,9 @@ var quickPlaySniffAsync = func(a *app, raw string) { a.sniffQuickPlayURLAsync(ra
 // probe the response before handing it to the player.
 //
 //   - Extensionless HTTP(S) endpoints were always ambiguous.
-//   - .m3u is ambiguous too: an HLS media/master playlist is a single stream
-//     (the sniffer recognizes #EXT-X-* directives), while an IPTV channel list
-//     must be imported. Treating every .m3u as a subscription refused playable
-//     HLS streams.
+//   - .m3u and .m3u8 are ambiguous too: an HLS media/master playlist is a single
+//     stream (the sniffer recognizes #EXT-X-* directives), while IPTV providers
+//     frequently serve multi-channel M3U lists under either extension.
 //   - .txt lists stay a subscription format but are still classified by the
 //     sniffer, which also recognizes a single stream URL in the file.
 //   - Dynamic script endpoints (.php/.asp/...) select their output from query
@@ -703,7 +702,7 @@ func quickPlayURLNeedsSniff(raw string) bool {
 		return false
 	}
 	switch strings.ToLower(path.Ext(u.Path)) {
-	case "", ".m3u", ".txt", ".php", ".asp", ".aspx", ".cgi", ".jsp":
+	case "", ".m3u", ".m3u8", ".txt", ".php", ".asp", ".aspx", ".cgi", ".jsp":
 		return true
 	}
 	return false
@@ -738,8 +737,8 @@ func (a *app) submitQuickPlayNetwork() {
 		return
 	}
 	// An address whose path cannot decide between a single stream and a
-	// subscription must be classified before playing: an HLS .m3u playlist
-	// plays directly, an IPTV .m3u/.txt list raises the import banner, and a
+	// subscription must be classified before playing: an HLS .m3u/.m3u8 playlist
+	// plays directly, an IPTV .m3u/.m3u8/.txt list raises the import banner, and a
 	// dynamic endpoint such as Xtream's get.php is checked for a channel list
 	// instead of being handed to the player as one stream.
 	if quickPlayURLNeedsSniff(raw) {
@@ -943,18 +942,39 @@ func quickPlayDeniedProbeAddr(addr netip.Addr) bool {
 
 // sniffQuickPlayURLAsync classifies an extensionless address before playback: a playlist
 // raises the import banner, a direct stream plays, and rejected content reports the
-// sniffer's sanitized detail instead of failing silently in the player.
-func (a *app) sniffQuickPlayURLAsync(raw string) {
-	failurePrefix := i18n.T(a.settings.language, "链接检测失败：")
-	if !quickPlayAutoSniffAllowed(raw) {
-		// No request is issued: automatic sniffing follows the address without asking, so a
-		// link-local, metadata or local-file destination is refused before the socket opens.
-		a.quickPlayError = failurePrefix + i18n.T(a.settings.language, "不支持自动检测该地址")
+// submitQuickPlayRecord routes a saved Quick Play history entry through the
+// same URL validation and subscription classifier as form submissions while
+// preserving the record's saved UA, Referer, headers, and proxy settings.
+func (a *app) submitQuickPlayRecord(rec quickPlayRecord) {
+	if a.quickLinkProbeView().checking {
 		return
 	}
-	qGen := a.currentQuickWinGen()
-	probeSeq := a.nextQuickProbeSeq()
-	handoffSeq := a.playerExtra().externalHandoffSeq
+	raw := strings.TrimSpace(rec.URL)
+	if raw == "" {
+		return
+	}
+	rec.URL = raw
+	if quickPlayURLNeedsSniff(raw) {
+		if msg := a.quickPlayRecordInputError(rec); msg != "" {
+			a.quickPlayError = msg
+			a.setNotice(msg, true)
+			return
+		}
+		// Load the saved record into the Quick Play form so quickLinkProbeView
+		// and the "Import as subscription" banner stay bound to this URL/headers.
+		a.fillQuickPlayRecord(rec)
+		a.quickPlayError = ""
+		a.sniffQuickPlayRecordAsync(rec, true)
+		return
+	}
+	a.playQuickRecord(rec)
+}
+
+// sniffQuickPlayURLAsync classifies an ambiguous Quick Play URL from the form
+// before playback: an IPTV playlist switches the banner to "Import as subscription"
+// while a single stream plays directly. When no UI dispatcher is attached,
+// classification runs synchronously instead of bypassing the sniffer.
+func (a *app) sniffQuickPlayURLAsync(raw string) {
 	name := strings.TrimSpace(a.quickPlayName)
 	if name == "" {
 		name = i18n.T(a.settings.language, "快速播放")
@@ -969,6 +989,30 @@ func (a *app) sniffQuickPlayURLAsync(raw string) {
 		HTTPProxy:   strings.TrimSpace(a.quickPlayHTTPProxy),
 		SOCKS5Proxy: strings.TrimSpace(a.quickPlaySOCKS5Proxy),
 	}
+	a.sniffQuickPlayRecordAsync(submittedRec, true)
+}
+
+func (a *app) sniffQuickPlayRecordAsync(submittedRec quickPlayRecord, fromForm bool) {
+	raw := strings.TrimSpace(submittedRec.URL)
+	failurePrefix := i18n.T(a.settings.language, "链接检测失败：")
+	if !quickPlayAutoSniffAllowed(raw) {
+		// No request is issued: automatic sniffing follows the address without asking, so a
+		// link-local, metadata or local-file destination is refused before the socket opens.
+		a.quickPlayError = failurePrefix + i18n.T(a.settings.language, "不支持自动检测该地址")
+		return
+	}
+	qGen := a.currentQuickWinGen()
+	probeSeq := a.nextQuickProbeSeq()
+	handoffSeq := a.playerExtra().externalHandoffSeq
+	submittedRec.URL = raw
+	if strings.TrimSpace(submittedRec.Name) == "" {
+		submittedRec.Name = i18n.T(a.settings.language, "快速播放")
+	}
+	submittedRec.UA = strings.TrimSpace(submittedRec.UA)
+	submittedRec.Referer = strings.TrimSpace(submittedRec.Referer)
+	submittedRec.Headers = strings.TrimSpace(submittedRec.Headers)
+	submittedRec.HTTPProxy = strings.TrimSpace(submittedRec.HTTPProxy)
+	submittedRec.SOCKS5Proxy = strings.TrimSpace(submittedRec.SOCKS5Proxy)
 	probeCh := model.Channel{
 		model.KeyURL:           raw,
 		model.KeyHTTPProxy:     submittedRec.HTTPProxy,
@@ -993,49 +1037,66 @@ func (a *app) sniffQuickPlayURLAsync(raw string) {
 	registerQuickProbe(a, probeSeq, cancel)
 	// Keep the import draft independent of the defaults used by this request.
 	explicitHeaders := combineStandardHeaders(submittedRec.UA, submittedRec.Referer, submittedRec.Headers)
-	ua, _, probeHeaders := a.resolveChannelHeaders(nil, probeCh)
+	ua, ref, probeHeaders := a.resolveChannelHeaders(nil, probeCh)
 	probeHeaders["User-Agent"] = ua
+	if ref != "" {
+		probeHeaders["Referer"] = ref
+	}
 	a.setQuickLinkProbe(modalLinkProbe{checking: true, url: raw})
-	go func() {
+
+	applyVerdict := func(out source.SniffOutcome) {
+		if a.currentQuickWinGen() != qGen || a.currentQuickProbeSeq() != probeSeq {
+			// Window closed/cancelled or a newer Quick Play submission owns the UI.
+			return
+		}
+		if fromForm && (strings.TrimSpace(a.quickPlayURL) != raw ||
+			strings.TrimSpace(a.quickPlayHTTPProxy) != submittedRec.HTTPProxy ||
+			strings.TrimSpace(a.quickPlaySOCKS5Proxy) != submittedRec.SOCKS5Proxy ||
+			strings.TrimSpace(a.quickPlayUA) != submittedRec.UA ||
+			strings.TrimSpace(a.quickPlayReferer) != submittedRec.Referer ||
+			strings.TrimSpace(a.quickPlayHeaders) != submittedRec.Headers) {
+			// Any routing/auth/URL field changed while probing: drop the stale probe.
+			if p := a.quickLinkProbeSnapshot(); p.url == raw {
+				a.setQuickLinkProbe(modalLinkProbe{})
+			}
+			return
+		}
+		switch out.Kind {
+		case source.SniffOutcomePlaylist:
+			a.quickPlayError = ""
+			a.setQuickLinkProbe(modalLinkProbe{kind: out.Kind, detail: out.Detail, url: raw, headers: explicitHeaders,
+				httpProxy: submittedRec.HTTPProxy, socks5Proxy: submittedRec.SOCKS5Proxy})
+		case source.SniffOutcomeSingleStream:
+			a.setQuickLinkProbe(modalLinkProbe{})
+			a.quickPlayError = ""
+			if a.playbackIntentGen.Load() != intentGen || a.playerExtra().externalHandoffSeq != handoffSeq {
+				return // A newer request, such as a dropped video, owns playback.
+			}
+			a.playQuickRecord(submittedRec)
+		default:
+			a.setQuickLinkProbe(modalLinkProbe{})
+			a.quickPlayError = failurePrefix + out.Detail
+		}
+	}
+
+	runProbe := func() source.SniffOutcome {
 		defer releaseQuickProbe(a, probeSeq)
 		defer cancel()
 		out := sniffer.Sniff(ctx, raw, probeHeaders, "")
 		if out.Kind == source.SniffOutcomeRejected {
 			out = a.refineQuickPlayDASHOutcome(ctx, client, raw, probeHeaders, out)
 		}
+		return out
+	}
+
+	if !a.hasDispatcher() {
+		applyVerdict(runProbe())
+		return
+	}
+	go func() {
+		out := runProbe()
 		a.dispatchTo(winScopeQuick, func() {
-			if a.currentQuickWinGen() != qGen || a.currentQuickProbeSeq() != probeSeq {
-				// Window closed/cancelled or a newer Quick Play submission owns the UI.
-				return
-			}
-			if strings.TrimSpace(a.quickPlayURL) != raw ||
-				strings.TrimSpace(a.quickPlayHTTPProxy) != submittedRec.HTTPProxy ||
-				strings.TrimSpace(a.quickPlaySOCKS5Proxy) != submittedRec.SOCKS5Proxy ||
-				strings.TrimSpace(a.quickPlayUA) != submittedRec.UA ||
-				strings.TrimSpace(a.quickPlayReferer) != submittedRec.Referer ||
-				strings.TrimSpace(a.quickPlayHeaders) != submittedRec.Headers {
-				// Any routing/auth/URL field changed while probing: drop the stale probe.
-				if p := a.quickLinkProbeSnapshot(); p.url == raw {
-					a.setQuickLinkProbe(modalLinkProbe{})
-				}
-				return
-			}
-			switch out.Kind {
-			case source.SniffOutcomePlaylist:
-				a.quickPlayError = ""
-				a.setQuickLinkProbe(modalLinkProbe{kind: out.Kind, detail: out.Detail, url: raw, headers: explicitHeaders,
-					httpProxy: submittedRec.HTTPProxy, socks5Proxy: submittedRec.SOCKS5Proxy})
-			case source.SniffOutcomeSingleStream:
-				a.setQuickLinkProbe(modalLinkProbe{})
-				a.quickPlayError = ""
-				if a.playbackIntentGen.Load() != intentGen || a.playerExtra().externalHandoffSeq != handoffSeq {
-					return // A newer request, such as a dropped video, owns playback.
-				}
-				a.playQuickRecord(submittedRec)
-			default:
-				a.setQuickLinkProbe(modalLinkProbe{})
-				a.quickPlayError = failurePrefix + out.Detail
-			}
+			applyVerdict(out)
 		})
 	}()
 }

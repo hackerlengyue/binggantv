@@ -1620,7 +1620,7 @@ func TestQuickPlayHistoryDedupeFillEnterAndFileURL(t *testing.T) {
 	})
 
 	qt := ui.NewTester(a.quickPlayWindowView, 560, 640)
-	a.quickPlayURL = "http://live.example/1.m3u8"
+	a.quickPlayURL = "http://live.example/1.ts"
 	a.quickPlayName = "测试频道"
 	a.quickPlayUA = "UA-One/1.0"
 	a.quickPlayReferer = "https://ref.one/"
@@ -1654,7 +1654,7 @@ func TestQuickPlayHistoryDedupeFillEnterAndFileURL(t *testing.T) {
 	}
 
 	// Add a second record with EMPTY headers/proxies, then verify 填入 clears stale headers/proxies.
-	a.quickPlayURL = "http://live.example/2.m3u8"
+	a.quickPlayURL = "http://live.example/2.ts"
 	a.quickPlayName = "纯净流"
 	a.quickPlayUA = ""
 	a.quickPlayReferer = ""
@@ -1672,7 +1672,7 @@ func TestQuickPlayHistoryDedupeFillEnterAndFileURL(t *testing.T) {
 	if err := qt.Click("填入"); err != nil {
 		t.Fatalf("click 填入: %v", err)
 	}
-	if a.quickPlayURL != "http://live.example/2.m3u8" || a.quickPlayUA != "" || a.quickPlayHTTPProxy != "" {
+	if a.quickPlayURL != "http://live.example/2.ts" || a.quickPlayUA != "" || a.quickPlayHTTPProxy != "" {
 		t.Fatalf("填入 left stale fields behind: url=%q ua=%q proxy=%q", a.quickPlayURL, a.quickPlayUA, a.quickPlayHTTPProxy)
 	}
 

@@ -39,19 +39,53 @@ func (a *app) enterSplitZoom(s *splitWindowState, idx int) bool {
 	if s.zoomedSlot == idx {
 		return true
 	}
-	if s.zoomedSlot >= 0 {
-		// Switching zoom targets resumes the previous background tiles first.
-		a.resumeSplitZoomPausedSlots(s)
-	}
+	prevZoom := s.zoomedSlot
+	// Set the new zoom target before resuming or reconnecting so a synchronous
+	// native open for idx sees itself as the foreground tile rather than hidden
+	// behind the previous zoom target.
 	s.zoomedSlot = idx
 	s.clearConfirmOpen = false
 	s.presetMenuOpen = false
+	if prevZoom >= 0 {
+		if s.pauseOthersOnZoom {
+			if a.resumeSplitZoomPausedSlot(s, idx) {
+				a.syncDesktopDisplayAwake()
+			}
+		} else {
+			a.resumeSplitZoomPausedSlots(s)
+		}
+	}
 	a.focusSplitSlot(idx)
 	if s.pauseOthersOnZoom {
 		a.pauseSplitBackgroundSlots(s, idx)
 	}
+	a.applySplitAudioFocus()
 	a.resumeSplitSlotsAfterSuspend()
 	return true
+}
+
+// splitSlotShouldPauseBehindZoom reports whether slot idx is currently hidden
+// behind a zoomed sibling while background pause is enabled.
+func splitSlotShouldPauseBehindZoom(s *splitWindowState, idx int) bool {
+	return s != nil && s.pauseOthersOnZoom && s.zoomedSlot >= 0 && s.zoomedSlot != idx
+}
+
+// splitZoomBlocksDeferredAudioHandoff reports whether slot idx is zoomed while
+// background siblings are held paused, so EOF audio handoff must wait until
+// zoom exits or background pause turns off.
+func splitZoomBlocksDeferredAudioHandoff(s *splitWindowState, idx int) bool {
+	if s == nil || s.zoomedSlot != idx {
+		return false
+	}
+	if s.pauseOthersOnZoom {
+		return true
+	}
+	for i := range s.slots {
+		if i != idx && s.slots[i].zoomPaused {
+			return true
+		}
+	}
+	return false
 }
 
 // exitSplitZoom restores the grid and resumes every tile the zoom bar paused. It reports whether
@@ -63,6 +97,8 @@ func (a *app) exitSplitZoom(s *splitWindowState) bool {
 	s.zoomedSlot = -1
 	a.resumeSplitZoomPausedSlots(s)
 	a.resumeSplitSlotsAfterSuspend()
+	a.applyDeferredSplitAudioHandoff(s)
+	a.applySplitAudioFocus()
 	return true
 }
 
@@ -90,39 +126,56 @@ func (a *app) pauseSplitBackgroundSlots(s *splitWindowState, idx int) {
 		slot.liveProgress = splitLiveProgress{}
 		slot.zoomPaused = true
 	}
+	a.applySplitAudioFocus()
 	a.syncDesktopDisplayAwake()
 }
 
+func (a *app) resumeSplitZoomPausedSlot(s *splitWindowState, i int) bool {
+	if s == nil || i < 0 || i >= len(s.slots) {
+		return false
+	}
+	slot := &s.slots[i]
+	if !slot.zoomPaused {
+		return false
+	}
+	slot.zoomPaused = false
+	slot.liveProgress = splitLiveProgress{}
+	if slot.channel == nil || slot.powerPaused {
+		return true
+	}
+	if slot.vp != nil {
+		if slot.vp.Ended() && !splitSlotFinite(slot) {
+			a.startSlotPlayback(i)
+			return true
+		}
+		if !slot.vp.Playing() && !slot.vp.Ended() {
+			slot.vp.Play()
+		}
+	}
+	if slot.nativeSurf != nil {
+		if !splitSlotFinite(slot) && strings.EqualFold(strings.TrimSpace(slot.nativeSnap.State), "ended") {
+			a.startSlotPlayback(i)
+			return true
+		}
+		if strings.EqualFold(strings.TrimSpace(slot.nativeSnap.State), "paused") {
+			slot.nativeSnap.State = "playing"
+		}
+		slot.nativeSurf.Play()
+	}
+	return true
+}
+
 // resumeSplitZoomPausedSlots resumes the tiles the zoom bar paused: finite streams continue from
-// their playhead, a live native stream that reached EOF while paused reconnects, and every other
-// tile just plays.
+// their playhead, a live stream (native or relay) that reached EOF while paused reconnects, and
+// every other tile just plays.
 func (a *app) resumeSplitZoomPausedSlots(s *splitWindowState) {
 	if s == nil {
 		return
 	}
 	resumed := false
 	for i := range s.slots {
-		slot := &s.slots[i]
-		if !slot.zoomPaused {
-			continue
-		}
-		slot.zoomPaused = false
-		slot.liveProgress = splitLiveProgress{}
-		resumed = true
-		if slot.channel == nil || slot.powerPaused {
-			continue
-		}
-		if slot.vp != nil {
-			if !slot.vp.Playing() && !slot.vp.Ended() {
-				slot.vp.Play()
-			}
-		}
-		if slot.nativeSurf != nil {
-			if !splitSlotFinite(slot) && strings.EqualFold(strings.TrimSpace(slot.nativeSnap.State), "ended") {
-				a.startSlotPlayback(i)
-				continue
-			}
-			slot.nativeSurf.Play()
+		if a.resumeSplitZoomPausedSlot(s, i) {
+			resumed = true
 		}
 	}
 	if resumed {
@@ -146,6 +199,8 @@ func (a *app) toggleSplitPauseOthersOnZoom(s *splitWindowState) {
 	}
 	a.resumeSplitZoomPausedSlots(s)
 	a.resumeSplitSlotsAfterSuspend()
+	a.applyDeferredSplitAudioHandoff(s)
+	a.applySplitAudioFocus()
 }
 
 // renderSplitZoomBar draws the floating smoked-glass pill over a zoomed tile: return-to-grid,

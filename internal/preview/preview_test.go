@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 )
@@ -303,5 +304,187 @@ func TestLatencyRevisionChangesWhenResultsAreRemoved(t *testing.T) {
 	rev = m.ProbeRev()
 	if _, ok := m.GetLatency("expired"); ok || m.ProbeRev() <= rev {
 		t.Fatal("TTL eviction did not remove the result and update the revision")
+	}
+}
+
+// TestPreviewAutoRefreshPreservesSubscriptionReferer verifies that automatic
+// stale thumbnail refreshes forward the resolved subscription-level Referer
+// (even when Referer is not duplicated in headers), replace the cached image,
+// and still omit Referer when empty, explicitly cleared, or Connection-suppressed.
+func TestPreviewAutoRefreshPreservesSubscriptionReferer(t *testing.T) {
+	const wantReferer = "https://portal.example/sub/"
+
+	var (
+		mu       sync.Mutex
+		referers []string
+	)
+	requireRefSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got := r.Header.Get("Referer")
+		mu.Lock()
+		referers = append(referers, got)
+		mu.Unlock()
+		if got != wantReferer {
+			http.Error(w, "missing or wrong referer", http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "video/mp2t")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer requireRefSrv.Close()
+
+	dir := t.TempDir()
+	samplePath := filepath.Join(dir, "sample.jpg")
+	blueJPEG := makeRound54JPEGBytes(t, 160, 90, color.RGBA{R: 20, G: 60, B: 230, A: 255})
+	redJPEG := makeRound54JPEGBytes(t, 160, 90, color.RGBA{R: 230, G: 30, B: 30, A: 255})
+	if err := os.WriteFile(samplePath, blueJPEG, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KANKAN_PREVIEW_TEST_DIR", dir)
+	shim := fakePreviewFFmpeg(t, "fetch")
+
+	mgr := NewManager(filepath.Join(dir, "cache"), shim, 1, 5*time.Second)
+	t.Cleanup(mgr.CancelAll)
+	mgr.WaitDiskIndexReady()
+
+	const key = "sub-referer-chan"
+	streamURL := requireRefSrv.URL + "/live.ts"
+	headersWithoutReferer := map[string]string{"X-Sub-Token": "abc"}
+
+	// 1. Initial capture carries subscription Referer in ThumbnailRequest.Referer.
+	initDone := make(chan ThumbnailResult, 1)
+	mgr.RequestThumbnail(t.Context(), ThumbnailRequest{
+		Key:                key,
+		StreamURL:          streamURL,
+		UserAgent:          "TestUA/1.0",
+		Referer:            wantReferer,
+		Headers:            headersWithoutReferer,
+		DisableSystemProxy: true,
+	}, func(res ThumbnailResult) {
+		initDone <- res
+	})
+	select {
+	case res := <-initDone:
+		if res.Err != nil || res.Image == nil {
+			t.Fatalf("initial RequestThumbnail failed: img=%v err=%v", res.Image, res.Err)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("initial RequestThumbnail timed out")
+	}
+
+	img1, ok := mgr.GetMemoryThumbnail(key)
+	if !ok || img1 == nil {
+		t.Fatal("expected initial thumbnail in memory cache")
+	}
+	r1, _, b1, _ := img1.At(80, 45).RGBA()
+	if b1 <= r1 {
+		t.Fatalf("expected blue initial frame, got pixel R=%d B=%d", r1>>8, b1>>8)
+	}
+
+	// 2. Age cached frame and swap upstream sample to red, then trigger auto-refresh.
+	mgr.mu.Lock()
+	mgr.capturedAt[key] = time.Now().Add(-time.Hour)
+	mgr.mu.Unlock()
+	if !mgr.IsMemoryThumbnailStale(key, 5*time.Minute) {
+		t.Fatal("expected aged thumbnail to report stale")
+	}
+	if err := os.WriteFile(samplePath, redJPEG, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	refreshDone := make(chan string, 1)
+	mgr.RequestRefresh(key, streamURL, "TestUA/1.0", wantReferer, headersWithoutReferer, nil, "", true, false, func(refreshedKey string) {
+		refreshDone <- refreshedKey
+	})
+	select {
+	case gotKey := <-refreshDone:
+		if gotKey != key {
+			t.Fatalf("refreshed key = %q, want %q", gotKey, key)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("RequestRefresh timed out")
+	}
+
+	img2, ok := mgr.GetMemoryThumbnail(key)
+	if !ok || img2 == nil {
+		t.Fatal("expected refreshed thumbnail in memory cache")
+	}
+	r2, _, b2, _ := img2.At(80, 45).RGBA()
+	if r2 <= b2 {
+		t.Fatalf("expected red refreshed frame replacing blue frame, got pixel R=%d B=%d", r2>>8, b2>>8)
+	}
+
+	mu.Lock()
+	gotRefs := append([]string(nil), referers...)
+	mu.Unlock()
+	if len(gotRefs) != 2 || gotRefs[0] != wantReferer || gotRefs[1] != wantReferer {
+		t.Fatalf("upstream Referer headers = %q, want [%q %q]", gotRefs, wantReferer, wantReferer)
+	}
+
+	// 3. Verify empty, explicitly cleared, and Connection-suppressed Referer remain omitted on refresh.
+	var (
+		omitMu   sync.Mutex
+		omitRefs []string
+	)
+	recordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		omitMu.Lock()
+		omitRefs = append(omitRefs, r.Header.Get("Referer"))
+		omitMu.Unlock()
+		w.Header().Set("Content-Type", "video/mp2t")
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer recordSrv.Close()
+
+	for _, tc := range []struct {
+		name    string
+		referer string
+		headers map[string]string
+		wantRef string
+	}{
+		{
+			name:    "empty referer",
+			referer: "",
+			headers: map[string]string{"X-Test": "1"},
+			wantRef: "",
+		},
+		{
+			name:    "connection suppressed referer",
+			referer: wantReferer,
+			headers: map[string]string{"Connection": "Referer"},
+			wantRef: "",
+		},
+		{
+			name:    "explicitly cleared referer header",
+			referer: wantReferer,
+			headers: map[string]string{"Referer": ""},
+			wantRef: "",
+		},
+		{
+			name:    "explicit header override",
+			referer: wantReferer,
+			headers: map[string]string{"Referer": "https://override.example/ch"},
+			wantRef: "https://override.example/ch",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			omitMu.Lock()
+			omitRefs = nil
+			omitMu.Unlock()
+
+			done := make(chan string, 1)
+			mgr.RequestRefresh("omit-"+tc.name, recordSrv.URL+"/live.ts", "TestUA/1.0", tc.referer, tc.headers, nil, "", true, false, func(k string) {
+				done <- k
+			})
+			select {
+			case <-done:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("RequestRefresh(%s) timed out", tc.name)
+			}
+			omitMu.Lock()
+			got := append([]string(nil), omitRefs...)
+			omitMu.Unlock()
+			if len(got) != 1 || got[0] != tc.wantRef {
+				t.Fatalf("RequestRefresh(%s) sent Referer %q, want [%q]", tc.name, got, tc.wantRef)
+			}
+		})
 	}
 }
