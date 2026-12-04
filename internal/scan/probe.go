@@ -434,9 +434,12 @@ type httpMediaSampleScan struct {
 	hls              netx.HLSPrefixScanner
 	hlsState         netx.HLSPrefixState
 	iptv             netx.IPTVHeaderScanner
+	dash             dashPrefixScanner
+	dashState        dashPrefixState
 	fedBytes         int
 	prefixStart      int
 	iptvFed          int
+	dashFed          int
 	bomSeen          bool
 	htmlChecked      int
 	jsonSettled      bool
@@ -457,15 +460,19 @@ func (s *httpMediaSampleScan) observe(data []byte, windowFull, noMoreData, repre
 	if newStart := len(data) - len(prefix); newStart != s.prefixStart {
 		s.prefixStart = newStart
 		s.iptvFed = newStart
+		s.dashFed = newStart
 		s.htmlChecked = 0
 		s.jsonSettled = false
 	}
 	if s.iptvFed < s.prefixStart {
 		s.iptvFed = s.prefixStart
 	}
+	if s.dashFed < s.prefixStart {
+		s.dashFed = s.prefixStart
+	}
 	// The HLS scanner consumes raw body bytes (it performs its own prelude
-	// handling); the IPTV scanner consumes the normalized prefix, holding back
-	// while a leading multi-byte rune is split across reads.
+	// handling); the IPTV and DASH scanners consume the normalized prefix,
+	// holding back while a leading multi-byte rune is split across reads.
 	if s.fedBytes < len(data) {
 		s.hlsState = s.hls.Feed(data[s.fedBytes:])
 		s.fedBytes = len(data)
@@ -474,16 +481,24 @@ func (s *httpMediaSampleScan) observe(data []byte, windowFull, noMoreData, repre
 		s.iptv.Feed(data[s.iptvFed:])
 		s.iptvFed = len(data)
 	}
+	if !partialRune && s.dashFed < len(data) {
+		s.dashState = s.dash.Feed(data[s.dashFed:])
+		s.dashFed = len(data)
+	}
 
 	// Mislabeled HTML is sniffed from the normalized prefix, so a long
 	// whitespace/BOM preamble cannot hide the document (finding 6). The checks
 	// are rate-limited to a constant number of bytes so a 64 KiB short-read
-	// stream stays linear.
-	if len(prefix) > s.htmlChecked || noMoreData || windowFull {
-		if len(prefix) <= 64 || len(prefix)-s.htmlChecked >= 512 || noMoreData || windowFull {
-			s.htmlChecked = len(prefix)
-			if netx.LooksLikeHTML(prefix[:min(len(prefix), netx.HTTPHTMLSampleSize)]) {
-				return true, errUnsupportedContent, false
+	// stream stays linear. Defer HTML rejection while a valid XML/DASH prolog
+	// (for example <!DOCTYPE MPD> before <MPD>) is still being scanned, and
+	// skip HTML rejection once <MPD> is confirmed.
+	if s.dashState == dashPrefixNotDASH || (s.dashState != dashPrefixMPD && (noMoreData || windowFull)) {
+		if s.htmlChecked == 0 || len(prefix) > s.htmlChecked || noMoreData || windowFull {
+			if s.htmlChecked == 0 || len(prefix) <= 64 || len(prefix)-s.htmlChecked >= 512 || noMoreData || windowFull {
+				s.htmlChecked = len(prefix)
+				if netx.LooksLikeHTML(prefix[:min(len(prefix), netx.HTTPHTMLSampleSize)]) {
+					return true, errUnsupportedContent, false
+				}
 			}
 		}
 	}
@@ -557,6 +572,7 @@ func (s *httpMediaSampleScan) observe(data []byte, windowFull, noMoreData, repre
 		(!noMoreData && partialRune)
 	last := noMoreData || windowFull
 	if looksLikeMedia(data, last) ||
+		s.dashState == dashPrefixMPD ||
 		(s.mediaTypeMatches && len(prefix) > 0 && (!uncertainPrefix || representationEOF)) {
 		return true, nil, false
 	}
@@ -623,6 +639,416 @@ func isJSONText(prefix []byte) bool {
 		}
 	}
 	return true
+}
+
+type dashPrefixState uint8
+
+const (
+	dashPrefixNeedMore dashPrefixState = iota
+	dashPrefixMPD
+	dashPrefixNotDASH
+)
+
+type dashScanStage uint8
+
+const (
+	dashStageProlog dashScanStage = iota
+	dashStageAfterLT
+	dashStagePIStart
+	dashStagePIBody
+	dashStagePIQuestion
+	dashStageBang
+	dashStageCommentOpen2
+	dashStageCommentBody
+	dashStageCommentDash1
+	dashStageCommentDash2
+	dashStageDoctypeKeyword
+	dashStageDoctypeBody
+	dashStageRootName
+	dashStageRootSelfClose
+)
+
+const (
+	dashDoctypeSubNone uint8 = iota
+	dashDoctypeSubLT
+	dashDoctypeSubBang
+	dashDoctypeSubBangDash
+	dashDoctypeSubComment
+	dashDoctypeSubCommentDash1
+	dashDoctypeSubCommentDash2
+	dashDoctypeSubPI
+	dashDoctypeSubPIQuestion
+)
+
+// dashPrefixScanner incrementally classifies whether an XML document's root
+// element is an MPEG-DASH <MPD> (with an optional XML namespace prefix),
+// skipping XML declarations/processing instructions, comments, DOCTYPE
+// declarations, and whitespace in a single O(n) pass. It mirrors the root-name
+// rules in internal/player's looksLikeDASH so valid MPDs are accepted while
+// arbitrary XML and HTML error pages are rejected.
+type dashPrefixScanner struct {
+	state               dashPrefixState
+	stage               dashScanStage
+	doctypeMatch        int
+	doctypeQuote        byte
+	doctypeBracketDepth int
+	doctypeSub          uint8
+	seenColon           bool
+	hasPrefix           bool
+	localBuf            [4]byte
+	localLen            int
+	runeBuf             [utf8.UTFMax]byte
+	runeLen             int
+}
+
+func (s *dashPrefixScanner) Feed(chunk []byte) dashPrefixState {
+	if s.state != dashPrefixNeedMore {
+		return s.state
+	}
+	for _, b := range chunk {
+		s.feedByte(b)
+		if s.state != dashPrefixNeedMore {
+			return s.state
+		}
+	}
+	return s.state
+}
+
+func (s *dashPrefixScanner) feedByte(b byte) {
+	switch s.stage {
+	case dashStageProlog:
+		if isXMLSpace(b) {
+			return
+		}
+		if b == '<' {
+			s.stage = dashStageAfterLT
+			return
+		}
+		s.state = dashPrefixNotDASH
+	case dashStageAfterLT:
+		switch b {
+		case '?':
+			s.stage = dashStagePIStart
+		case '!':
+			s.stage = dashStageBang
+		default:
+			s.stage = dashStageRootName
+			s.feedRootNameByte(b)
+		}
+	case dashStagePIStart:
+		if s.runeLen > 0 || b >= utf8.RuneSelf {
+			r, ok, needMore := s.feedRune(b)
+			if needMore {
+				return
+			}
+			if !ok || !isXMLNameStartRune(r) {
+				s.state = dashPrefixNotDASH
+				return
+			}
+			s.stage = dashStagePIBody
+			return
+		}
+		if isXMLASCIINameStart(b) {
+			s.stage = dashStagePIBody
+			return
+		}
+		s.state = dashPrefixNotDASH
+	case dashStagePIBody:
+		if b == 0 {
+			s.state = dashPrefixNotDASH
+			return
+		}
+		if b == '?' {
+			s.stage = dashStagePIQuestion
+		}
+	case dashStagePIQuestion:
+		switch b {
+		case '>':
+			s.stage = dashStageProlog
+		case '?':
+		case 0:
+			s.state = dashPrefixNotDASH
+		default:
+			s.stage = dashStagePIBody
+		}
+	case dashStageBang:
+		switch b {
+		case '-':
+			s.stage = dashStageCommentOpen2
+		case 'D':
+			s.stage = dashStageDoctypeKeyword
+			s.doctypeMatch = 1
+		default:
+			s.state = dashPrefixNotDASH
+		}
+	case dashStageCommentOpen2:
+		if b == '-' {
+			s.stage = dashStageCommentBody
+			return
+		}
+		s.state = dashPrefixNotDASH
+	case dashStageCommentBody:
+		if b == 0 {
+			s.state = dashPrefixNotDASH
+			return
+		}
+		if b == '-' {
+			s.stage = dashStageCommentDash1
+		}
+	case dashStageCommentDash1:
+		switch b {
+		case '-':
+			s.stage = dashStageCommentDash2
+		case 0:
+			s.state = dashPrefixNotDASH
+		default:
+			s.stage = dashStageCommentBody
+		}
+	case dashStageCommentDash2:
+		switch b {
+		case '>':
+			s.stage = dashStageProlog
+		case '-':
+		case 0:
+			s.state = dashPrefixNotDASH
+		default:
+			s.stage = dashStageCommentBody
+		}
+	case dashStageDoctypeKeyword:
+		const keyword = "DOCTYPE"
+		if s.doctypeMatch < len(keyword) {
+			if b == keyword[s.doctypeMatch] {
+				s.doctypeMatch++
+				return
+			}
+			s.state = dashPrefixNotDASH
+			return
+		}
+		if isXMLSpace(b) {
+			s.stage = dashStageDoctypeBody
+			s.doctypeQuote = 0
+			s.doctypeBracketDepth = 0
+			s.doctypeSub = dashDoctypeSubNone
+			return
+		}
+		s.state = dashPrefixNotDASH
+	case dashStageDoctypeBody:
+		s.feedDoctypeBodyByte(b)
+	case dashStageRootName:
+		s.feedRootNameByte(b)
+	case dashStageRootSelfClose:
+		if b == '>' {
+			s.state = dashPrefixMPD
+			return
+		}
+		s.state = dashPrefixNotDASH
+	}
+}
+
+func (s *dashPrefixScanner) feedDoctypeBodyByte(b byte) {
+	if b == 0 {
+		s.state = dashPrefixNotDASH
+		return
+	}
+	if s.doctypeQuote != 0 {
+		if b == s.doctypeQuote {
+			s.doctypeQuote = 0
+		}
+		return
+	}
+	switch s.doctypeSub {
+	case dashDoctypeSubComment:
+		if b == '-' {
+			s.doctypeSub = dashDoctypeSubCommentDash1
+		}
+		return
+	case dashDoctypeSubCommentDash1:
+		if b == '-' {
+			s.doctypeSub = dashDoctypeSubCommentDash2
+		} else {
+			s.doctypeSub = dashDoctypeSubComment
+		}
+		return
+	case dashDoctypeSubCommentDash2:
+		switch b {
+		case '>':
+			s.doctypeSub = dashDoctypeSubNone
+		case '-':
+		default:
+			s.doctypeSub = dashDoctypeSubComment
+		}
+		return
+	case dashDoctypeSubPI:
+		if b == '?' {
+			s.doctypeSub = dashDoctypeSubPIQuestion
+		}
+		return
+	case dashDoctypeSubPIQuestion:
+		switch b {
+		case '>':
+			s.doctypeSub = dashDoctypeSubNone
+		case '?':
+		default:
+			s.doctypeSub = dashDoctypeSubPI
+		}
+		return
+	case dashDoctypeSubLT:
+		switch b {
+		case '!':
+			s.doctypeSub = dashDoctypeSubBang
+			return
+		case '?':
+			s.doctypeSub = dashDoctypeSubPI
+			return
+		case '<':
+			return
+		default:
+			s.doctypeSub = dashDoctypeSubNone
+		}
+	case dashDoctypeSubBang:
+		if b == '-' {
+			s.doctypeSub = dashDoctypeSubBangDash
+			return
+		}
+		s.doctypeSub = dashDoctypeSubNone
+	case dashDoctypeSubBangDash:
+		if b == '-' {
+			s.doctypeSub = dashDoctypeSubComment
+			return
+		}
+		s.doctypeSub = dashDoctypeSubNone
+	}
+	if s.doctypeBracketDepth > 0 && b == '<' {
+		s.doctypeSub = dashDoctypeSubLT
+		return
+	}
+	switch b {
+	case '"', '\'':
+		s.doctypeQuote = b
+	case '[':
+		s.doctypeBracketDepth++
+	case ']':
+		if s.doctypeBracketDepth > 0 {
+			s.doctypeBracketDepth--
+		}
+	case '>':
+		if s.doctypeBracketDepth == 0 {
+			s.stage = dashStageProlog
+		}
+	}
+}
+
+func (s *dashPrefixScanner) feedRootNameByte(b byte) {
+	if s.runeLen > 0 || b >= utf8.RuneSelf {
+		r, ok, needMore := s.feedRune(b)
+		if needMore {
+			return
+		}
+		if !ok || s.seenColon {
+			s.state = dashPrefixNotDASH
+			return
+		}
+		if !s.hasPrefix {
+			if !isXMLNameStartRune(r) {
+				s.state = dashPrefixNotDASH
+				return
+			}
+			s.hasPrefix = true
+		} else if !isXMLNameRune(r) {
+			s.state = dashPrefixNotDASH
+			return
+		}
+		// A non-ASCII rune can only belong to a namespace prefix, not "MPD".
+		s.localLen = len(s.localBuf)
+		return
+	}
+	if b == ':' {
+		if s.seenColon || !s.hasPrefix {
+			s.state = dashPrefixNotDASH
+			return
+		}
+		s.seenColon = true
+		s.localLen = 0
+		return
+	}
+	if isXMLSpace(b) || b == '>' {
+		if s.localLen == 3 && s.localBuf[0] == 'M' && s.localBuf[1] == 'P' && s.localBuf[2] == 'D' {
+			s.state = dashPrefixMPD
+		} else {
+			s.state = dashPrefixNotDASH
+		}
+		return
+	}
+	if b == '/' {
+		if s.localLen == 3 && s.localBuf[0] == 'M' && s.localBuf[1] == 'P' && s.localBuf[2] == 'D' {
+			s.stage = dashStageRootSelfClose
+		} else {
+			s.state = dashPrefixNotDASH
+		}
+		return
+	}
+	atStart := (!s.seenColon && !s.hasPrefix) || (s.seenColon && s.localLen == 0)
+	if atStart {
+		if !isXMLASCIINameStart(b) {
+			s.state = dashPrefixNotDASH
+			return
+		}
+	} else if !isXMLASCIINameChar(b) {
+		s.state = dashPrefixNotDASH
+		return
+	}
+	if !s.seenColon {
+		s.hasPrefix = true
+	}
+	if s.localLen < len(s.localBuf) {
+		s.localBuf[s.localLen] = b
+		s.localLen++
+	}
+}
+
+func (s *dashPrefixScanner) feedRune(b byte) (r rune, ok, needMore bool) {
+	s.runeBuf[s.runeLen] = b
+	s.runeLen++
+	if !utf8.FullRune(s.runeBuf[:s.runeLen]) {
+		return 0, false, true
+	}
+	r, size := utf8.DecodeRune(s.runeBuf[:s.runeLen])
+	s.runeLen = 0
+	if r == utf8.RuneError && size == 1 {
+		return 0, false, false
+	}
+	return r, true, false
+}
+
+func isXMLSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+func isXMLASCIINameStart(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '_'
+}
+
+func isXMLASCIINameChar(b byte) bool {
+	return isXMLASCIINameStart(b) || (b >= '0' && b <= '9') || b == '-' || b == '.'
+}
+
+func isXMLNameStartRune(r rune) bool {
+	return (r >= 0xC0 && r <= 0xD6) ||
+		(r >= 0xD8 && r <= 0xF6) ||
+		(r >= 0xF8 && r <= 0x2FF) ||
+		(r >= 0x370 && r <= 0x37D) ||
+		(r >= 0x37F && r <= 0x1FFF) ||
+		(r >= 0x200C && r <= 0x200D) ||
+		(r >= 0x2070 && r <= 0x218F) ||
+		(r >= 0x2C00 && r <= 0x2FEF) ||
+		(r >= 0x3001 && r <= 0xD7FF) ||
+		(r >= 0xF900 && r <= 0xFDCF) ||
+		(r >= 0xFDF0 && r <= 0xFFFD) ||
+		(r >= 0x10000 && r <= 0xEFFFF)
+}
+
+func isXMLNameRune(r rune) bool {
+	return isXMLNameStartRune(r) || r == 0xB7 || (r >= 0x0300 && r <= 0x036F) || (r >= 0x203F && r <= 0x2040)
 }
 
 func looksLikeMedia(data []byte, last bool) bool {

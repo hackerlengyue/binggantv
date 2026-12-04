@@ -1013,3 +1013,367 @@ func TestWebDAVEndpointRejectsAmbiguousCollections(t *testing.T) {
 		t.Fatalf("collection chain = %v", chain)
 	}
 }
+
+func TestWebDAVUploadIntermediateCollectionForbidden(t *testing.T) {
+	const collectionMultistatus = `<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/team/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>`
+	const fileMultistatus = `<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/team</D:href><D:propstat><D:prop><D:resourcetype/></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>`
+	const missingTypeMultistatus = `<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/team</D:href><D:propstat><D:prop/><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>`
+	const wrongHrefMultistatus = `<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response><D:href>/dav/team/</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>
+  <D:response><D:href>/dav/other/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+</D:multistatus>`
+	const otherOnlyHrefMultistatus = `<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav/other/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>`
+	const doubleSlashHrefMultistatus = `<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:"><D:response><D:href>/dav//team/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>`
+
+	payload := []byte(`{"version":2,"configs":[]}`)
+
+	t.Run("continues past existing intermediate collection confirmed by PROPFIND 207", func(t *testing.T) {
+		var mu sync.Mutex
+		var calls []string
+		var propfindDepth, propfindBody string
+		putCount := 0
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			requireWebDAVBasicAuth(t, r, "alice", "s3cret-dav-pw")
+			mu.Lock()
+			calls = append(calls, r.Method+" "+r.URL.Path)
+			if r.Method == http.MethodPut {
+				putCount++
+			}
+			count := putCount
+			mu.Unlock()
+			switch {
+			case r.Method == http.MethodPut && r.URL.Path == "/dav/team/backups/backup.json" && count == 1:
+				w.WriteHeader(http.StatusConflict)
+			case r.Method == "MKCOL" && r.URL.Path == "/dav/":
+				w.WriteHeader(http.StatusMethodNotAllowed)
+			case r.Method == "MKCOL" && r.URL.Path == "/dav/team/":
+				w.WriteHeader(http.StatusForbidden)
+			case r.Method == "PROPFIND" && r.URL.Path == "/dav/team/":
+				body, _ := io.ReadAll(r.Body)
+				mu.Lock()
+				propfindDepth = r.Header.Get("Depth")
+				propfindBody = string(body)
+				mu.Unlock()
+				w.WriteHeader(http.StatusMultiStatus)
+				_, _ = io.WriteString(w, collectionMultistatus)
+			case r.Method == "MKCOL" && r.URL.Path == "/dav/team/backups/":
+				w.WriteHeader(http.StatusCreated)
+			case r.Method == http.MethodPut && r.URL.Path == "/dav/team/backups/backup.json":
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+		}))
+		defer ts.Close()
+
+		cfg := webDAVTestConfig(ts.URL)
+		cfg.RemotePath = "team/backups/backup.json"
+		if err := UploadWebDAVBackup(context.Background(), ts.Client(), cfg, payload); err != nil {
+			t.Fatalf("UploadWebDAVBackup: %v", err)
+		}
+		mu.Lock()
+		gotCalls := strings.Join(calls, ",")
+		gotDepth, gotBody := propfindDepth, propfindBody
+		mu.Unlock()
+		wantCalls := "PUT /dav/team/backups/backup.json,MKCOL /dav/,MKCOL /dav/team/,PROPFIND /dav/team/,MKCOL /dav/team/backups/,PUT /dav/team/backups/backup.json"
+		if gotCalls != wantCalls {
+			t.Fatalf("calls = %s, want %s", gotCalls, wantCalls)
+		}
+		if gotDepth != "0" {
+			t.Fatalf("PROPFIND Depth = %q, want 0", gotDepth)
+		}
+		if !strings.Contains(gotBody, "propfind") || !strings.Contains(gotBody, "resourcetype") {
+			t.Fatalf("PROPFIND body = %q, want DAV resourcetype request", gotBody)
+		}
+	})
+
+	t.Run("accepts PROPFIND 200 with DAV collection multistatus", func(t *testing.T) {
+		putCount := 0
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPut && putCount == 0:
+				putCount++
+				w.WriteHeader(http.StatusConflict)
+			case r.Method == "MKCOL" && r.URL.Path == "/dav/":
+				w.WriteHeader(http.StatusForbidden)
+			case r.Method == "MKCOL" && r.URL.Path == "/dav/team/":
+				w.WriteHeader(http.StatusForbidden)
+			case r.Method == "PROPFIND" && r.URL.Path == "/dav/team/":
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, collectionMultistatus)
+			case r.Method == "MKCOL" && r.URL.Path == "/dav/team/backups/":
+				w.WriteHeader(http.StatusCreated)
+			case r.Method == http.MethodPut:
+				w.WriteHeader(http.StatusNoContent)
+			default:
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+		}))
+		defer ts.Close()
+
+		cfg := webDAVTestConfig(ts.URL)
+		cfg.RemotePath = "team/backups/backup.json"
+		if err := UploadWebDAVBackup(context.Background(), ts.Client(), cfg, payload); err != nil {
+			t.Fatalf("UploadWebDAVBackup: %v", err)
+		}
+	})
+
+	for _, tc := range []struct {
+		name           string
+		propfindStatus int
+		propfindBody   string
+	}{
+		{"propfind 404", http.StatusNotFound, ""},
+		{"propfind 403", http.StatusForbidden, ""},
+		{"propfind non-collection file", http.StatusMultiStatus, fileMultistatus},
+		{"propfind missing resourcetype", http.StatusMultiStatus, missingTypeMultistatus},
+		{"propfind missing target with other collection href", http.StatusMultiStatus, wrongHrefMultistatus},
+		{"propfind mismatched href collection", http.StatusMultiStatus, otherOnlyHrefMultistatus},
+		{"propfind duplicate slash href collection", http.StatusMultiStatus, doubleSlashHrefMultistatus},
+		{"propfind plain 200", http.StatusOK, "<html>ok</html>"},
+	} {
+		t.Run("fails cleanly on "+tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var calls []string
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				calls = append(calls, r.Method+" "+r.URL.Path)
+				mu.Unlock()
+				switch {
+				case r.Method == http.MethodPut:
+					w.WriteHeader(http.StatusConflict)
+				case r.Method == "MKCOL" && r.URL.Path == "/dav/":
+					w.WriteHeader(http.StatusMethodNotAllowed)
+				case r.Method == "MKCOL" && r.URL.Path == "/dav/team/":
+					w.WriteHeader(http.StatusForbidden)
+				case r.Method == "PROPFIND" && r.URL.Path == "/dav/team/":
+					w.WriteHeader(tc.propfindStatus)
+					_, _ = io.WriteString(w, tc.propfindBody)
+				default:
+					t.Errorf("unexpected request after failed PROPFIND: %s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusInternalServerError)
+				}
+			}))
+			defer ts.Close()
+
+			cfg := webDAVTestConfig(ts.URL)
+			cfg.RemotePath = "team/backups/backup.json"
+			err := UploadWebDAVBackup(context.Background(), ts.Client(), cfg, payload)
+			if !errors.Is(err, ErrWebDAVForbidden) {
+				t.Fatalf("error = %v, want ErrWebDAVForbidden", err)
+			}
+			mu.Lock()
+			gotCalls := strings.Join(calls, ",")
+			mu.Unlock()
+			wantCalls := "PUT /dav/team/backups/backup.json,MKCOL /dav/,MKCOL /dav/team/,PROPFIND /dav/team/"
+			if gotCalls != wantCalls {
+				t.Fatalf("calls = %s, want %s", gotCalls, wantCalls)
+			}
+		})
+	}
+
+	t.Run("refuses cross-origin redirect during intermediate PROPFIND", func(t *testing.T) {
+		var targetHits int
+		target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetHits++
+			w.WriteHeader(http.StatusMultiStatus)
+			_, _ = io.WriteString(w, collectionMultistatus)
+		}))
+		defer target.Close()
+
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPut:
+				w.WriteHeader(http.StatusConflict)
+			case r.Method == "MKCOL" && r.URL.Path == "/dav/":
+				w.WriteHeader(http.StatusMethodNotAllowed)
+			case r.Method == "MKCOL" && r.URL.Path == "/dav/team/":
+				w.WriteHeader(http.StatusForbidden)
+			case r.Method == "PROPFIND" && r.URL.Path == "/dav/team/":
+				http.Redirect(w, r, target.URL+"/dav/team/", http.StatusTemporaryRedirect)
+			default:
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+		}))
+		defer origin.Close()
+
+		cfg := webDAVTestConfig(origin.URL)
+		cfg.RemotePath = "team/backups/backup.json"
+		err := UploadWebDAVBackup(context.Background(), origin.Client(), cfg, payload)
+		if !errors.Is(err, ErrWebDAVUnsafeRedirect) {
+			t.Fatalf("error = %v, want ErrWebDAVUnsafeRedirect", err)
+		}
+		if targetHits != 0 {
+			t.Fatalf("redirect target received %d requests, want 0", targetHits)
+		}
+	})
+
+	t.Run("root endpoint verifies first intermediate collection via PROPFIND", func(t *testing.T) {
+		const rootTeamMultistatus = `<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:"><D:response><D:href>/team</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>`
+		for _, confirm := range []bool{true, false} {
+			name := "confirmed"
+			if !confirm {
+				name = "rejected"
+			}
+			t.Run(name, func(t *testing.T) {
+				var mu sync.Mutex
+				var calls []string
+				putCount := 0
+				ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					mu.Lock()
+					calls = append(calls, r.Method+" "+r.URL.Path)
+					if r.Method == http.MethodPut {
+						putCount++
+					}
+					count := putCount
+					mu.Unlock()
+					switch {
+					case r.Method == http.MethodPut && r.URL.Path == "/team/backups/backup.json" && count == 1:
+						w.WriteHeader(http.StatusConflict)
+					case r.Method == "MKCOL" && r.URL.Path == "/team/":
+						w.WriteHeader(http.StatusForbidden)
+					case r.Method == "PROPFIND" && r.URL.Path == "/team/":
+						if confirm {
+							w.WriteHeader(http.StatusMultiStatus)
+							_, _ = io.WriteString(w, rootTeamMultistatus)
+						} else {
+							w.WriteHeader(http.StatusNotFound)
+						}
+					case r.Method == "MKCOL" && r.URL.Path == "/team/backups/" && confirm:
+						w.WriteHeader(http.StatusCreated)
+					case r.Method == http.MethodPut && r.URL.Path == "/team/backups/backup.json" && confirm:
+						w.WriteHeader(http.StatusNoContent)
+					default:
+						t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+						w.WriteHeader(http.StatusInternalServerError)
+					}
+				}))
+				defer ts.Close()
+
+				cfg := webDAVTestConfig(ts.URL)
+				cfg.EndpointURL = ts.URL + "/"
+				cfg.RemotePath = "team/backups/backup.json"
+				err := UploadWebDAVBackup(context.Background(), ts.Client(), cfg, payload)
+				mu.Lock()
+				gotCalls := strings.Join(calls, ",")
+				mu.Unlock()
+				if confirm {
+					if err != nil {
+						t.Fatalf("UploadWebDAVBackup: %v", err)
+					}
+					want := "PUT /team/backups/backup.json,MKCOL /team/,PROPFIND /team/,MKCOL /team/backups/,PUT /team/backups/backup.json"
+					if gotCalls != want {
+						t.Fatalf("calls = %s, want %s", gotCalls, want)
+					}
+				} else {
+					if !errors.Is(err, ErrWebDAVForbidden) {
+						t.Fatalf("error = %v, want ErrWebDAVForbidden", err)
+					}
+					want := "PUT /team/backups/backup.json,MKCOL /team/,PROPFIND /team/"
+					if gotCalls != want {
+						t.Fatalf("calls = %s, want %s", gotCalls, want)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("accepts matching absolute href and rejects foreign-origin href", func(t *testing.T) {
+		for _, foreign := range []bool{false, true} {
+			name := "same-origin absolute href"
+			if foreign {
+				name = "foreign-origin absolute href"
+			}
+			t.Run(name, func(t *testing.T) {
+				putCount := 0
+				var tsURL string
+				ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.Method == http.MethodPut && putCount == 0:
+						putCount++
+						w.WriteHeader(http.StatusConflict)
+					case r.Method == "MKCOL" && r.URL.Path == "/dav/":
+						w.WriteHeader(http.StatusMethodNotAllowed)
+					case r.Method == "MKCOL" && r.URL.Path == "/dav/team/":
+						w.WriteHeader(http.StatusForbidden)
+					case r.Method == "PROPFIND" && r.URL.Path == "/dav/team/":
+						href := tsURL + "/dav/team"
+						if foreign {
+							href = "http://other.example/dav/team/"
+						}
+						w.WriteHeader(http.StatusMultiStatus)
+						_, _ = io.WriteString(w, `<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:"><D:response><D:href>`+href+`</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response></D:multistatus>`)
+					case r.Method == "MKCOL" && r.URL.Path == "/dav/team/backups/":
+						w.WriteHeader(http.StatusCreated)
+					case r.Method == http.MethodPut:
+						w.WriteHeader(http.StatusNoContent)
+					default:
+						w.WriteHeader(http.StatusInternalServerError)
+					}
+				}))
+				tsURL = ts.URL
+				defer ts.Close()
+
+				cfg := webDAVTestConfig(ts.URL)
+				cfg.RemotePath = "team/backups/backup.json"
+				err := UploadWebDAVBackup(context.Background(), ts.Client(), cfg, payload)
+				if foreign {
+					if !errors.Is(err, ErrWebDAVForbidden) {
+						t.Fatalf("error = %v, want ErrWebDAVForbidden", err)
+					}
+				} else if err != nil {
+					t.Fatalf("UploadWebDAVBackup: %v", err)
+				}
+			})
+		}
+	})
+
+	t.Run("same-origin redirect to different collection does not confirm requested path", func(t *testing.T) {
+		var mu sync.Mutex
+		var calls []string
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			calls = append(calls, r.Method+" "+r.URL.Path)
+			mu.Unlock()
+			switch {
+			case r.Method == http.MethodPut:
+				w.WriteHeader(http.StatusConflict)
+			case r.Method == "MKCOL" && r.URL.Path == "/dav/":
+				w.WriteHeader(http.StatusMethodNotAllowed)
+			case r.Method == "MKCOL" && r.URL.Path == "/dav/team/":
+				w.WriteHeader(http.StatusForbidden)
+			case r.Method == "PROPFIND" && r.URL.Path == "/dav/team/":
+				http.Redirect(w, r, "/dav/other/", http.StatusTemporaryRedirect)
+			case r.Method == "PROPFIND" && r.URL.Path == "/dav/other/":
+				w.WriteHeader(http.StatusMultiStatus)
+				_, _ = io.WriteString(w, otherOnlyHrefMultistatus)
+			default:
+				t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+		}))
+		defer ts.Close()
+
+		cfg := webDAVTestConfig(ts.URL)
+		cfg.RemotePath = "team/backups/backup.json"
+		err := UploadWebDAVBackup(context.Background(), ts.Client(), cfg, payload)
+		if !errors.Is(err, ErrWebDAVForbidden) {
+			t.Fatalf("error = %v, want ErrWebDAVForbidden", err)
+		}
+		mu.Lock()
+		gotCalls := strings.Join(calls, ",")
+		mu.Unlock()
+		want := "PUT /dav/team/backups/backup.json,MKCOL /dav/,MKCOL /dav/team/,PROPFIND /dav/team/,PROPFIND /dav/other/"
+		if gotCalls != want {
+			t.Fatalf("calls = %s, want %s", gotCalls, want)
+		}
+	})
+}

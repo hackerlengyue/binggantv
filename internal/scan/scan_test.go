@@ -821,3 +821,81 @@ func TestEnhancedRelayedProbeUsesOriginalProxyWithoutBridge(t *testing.T) {
 		t.Fatalf("relayed probe did not reach the configured proxy; pool = %v", source.PooledHTTPTransportKeys())
 	}
 }
+
+func TestHTTPProbeMPEGDASH(t *testing.T) {
+	const minimalMPD = `<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic" minBufferTime="PT2S"><Period id="0"/></MPD>`
+	const fullMPD = "\xef\xbb\xbf  \n<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- DASH manifest -->\n<MPD xmlns=\"urn:mpeg:dash:schema:mpd:2011\" profiles=\"urn:mpeg:dash:profile:isoff-live:2011\" type=\"static\">\n  <Period><AdaptationSet mimeType=\"video/mp4\"/></Period>\n</MPD>\n"
+
+	tests := []struct {
+		name        string
+		contentType string
+		body        string
+		wantErr     bool
+	}{
+		{"MPD with dash+xml", "application/dash+xml", minimalMPD, false},
+		{"MPD with BOM xml decl and comment", "application/dash+xml; charset=utf-8", fullMPD, false},
+		{"MPD with DOCTYPE prolog", "application/dash+xml", `<!DOCTYPE MPD><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static"><Period/></MPD>`, false},
+		{"MPD with xml decl and DOCTYPE prolog", "application/dash+xml", `<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE MPD SYSTEM "urn:mpeg:dash:schema:mpd:2011"><MPD type="dynamic"/>`, false},
+		{"MPD with namespace prefix", "application/dash+xml", `<?xml version="1.0"?><dash:MPD xmlns:dash="urn:mpeg:dash:schema:mpd:2011"><dash:Period/></dash:MPD>`, false},
+		{"MPD with unicode namespace prefix", "application/dash+xml", `<?xml version="1.0"?><é:MPD xmlns:é="urn:mpeg:dash:schema:mpd:2011"/>`, false},
+		{"MPD with self-closing root", "application/xml", `<MPD/>`, false},
+		{"MPD with text/xml", "text/xml", minimalMPD, false},
+		{"MPD with octet-stream", "application/octet-stream", fullMPD, false},
+		{"MPD with text/html MIME rejected", "text/html", minimalMPD, true},
+		{"DOCTYPE MPD without root rejected", "application/dash+xml", `<!DOCTYPE MPD>`, true},
+		{"HTML error page with dash+xml rejected", "application/dash+xml", `<!DOCTYPE html><html><body>404 Not Found</body></html>`, true},
+		{"HTML after long XML comment with dash+xml rejected", "application/dash+xml", "<!-- " + strings.Repeat("x", 5000) + " --><html><body>Error</body></html>", true},
+		{"non-MPD XML with dash+xml rejected", "application/dash+xml", `<?xml version="1.0"?><Error><Code>AccessDenied</Code></Error>`, true},
+		{"lowercase mpd rejected", "application/dash+xml", `<?xml version="1.0"?><mpd xmlns="urn:mpeg:dash:schema:mpd:2011"/>`, true},
+		{"MPD prefix collision rejected", "application/dash+xml", `<?xml version="1.0"?><MPDError>offline</MPDError>`, true},
+		{"MPD inside comment before error XML rejected", "application/dash+xml", `<!-- <MPD/> --><error>offline</error>`, true},
+		{"truncated MPD tag rejected", "application/dash+xml", `<?xml version="1.0"?><MPD`, true},
+		{"invalid self-closing MPD rejected", "application/dash+xml", `<MPD/bad>`, true},
+		{"empty namespace prefix rejected", "application/dash+xml", `<:MPD/>`, true},
+		{"double colon QName rejected", "application/dash+xml", `<a:b:MPD/>`, true},
+		{"MPD as namespace prefix rejected", "application/dash+xml", `<MPD:error/>`, true},
+		{"invalid UTF-8 namespace prefix rejected", "application/dash+xml", "<\x80:MPD/>", true},
+		{"plain text with dash+xml rejected", "application/dash+xml", "Not Found", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tt.contentType)
+				w.WriteHeader(http.StatusOK)
+				_, _ = io.WriteString(w, tt.body)
+			}))
+			defer srv.Close()
+
+			_, err := HTTPProbe(t.Context(), srv.Client(), srv.URL+"/manifest.mpd", "", nil)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("HTTPProbe(%s) err = %v, wantErr = %v", tt.name, err, tt.wantErr)
+			}
+			// Also verify 1-byte incremental delivery produces the exact same classification.
+			incErr := checkHTTPMedia(iotest.OneByteReader(strings.NewReader(tt.body)), tt.contentType)
+			if (incErr != nil) != tt.wantErr {
+				t.Fatalf("incremental checkHTTPMedia(%s) err = %v, wantErr = %v", tt.name, incErr, tt.wantErr)
+			}
+		})
+	}
+
+	t.Run("Run marks valid DASH reachable and rejects HTML error page", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/dash+xml")
+			if r.URL.Path == "/1.mpd" {
+				_, _ = io.WriteString(w, fullMPD)
+				return
+			}
+			_, _ = io.WriteString(w, `<html><body>Channel offline</body></html>`)
+		}))
+		defer srv.Close()
+
+		results, phase, err := Run(t.Context(), scanConfig(srv.URL+"/(1-2).mpd"), nil)
+		if err != nil || phase != PhaseCompleted || len(results) != 2 {
+			t.Fatalf("Run = %+v, phase=%v, err=%v", results, phase, err)
+		}
+		if !results[0].Reachable || results[1].Reachable {
+			t.Fatalf("results reachability = [%v, %v], want [true, false]", results[0].Reachable, results[1].Reachable)
+		}
+	})
+}
