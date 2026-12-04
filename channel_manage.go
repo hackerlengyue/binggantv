@@ -255,6 +255,38 @@ func isCrossOriginXtreamChannel(cfg *model.Config, ch model.Channel) bool {
 	return source.CanonicalOrigin(chURL) != portalOrigin
 }
 
+// isCrossOriginStalkerDirectChannel reports whether ch is a direct (non-Stalker-command)
+// route inside a Stalker config whose playback URL targets a different canonical origin
+// than the Stalker portal. Portal-scoped credentials configured on the Stalker config
+// must not follow a direct replacement URL to a third-party origin.
+func isCrossOriginStalkerDirectChannel(cfg *model.Config, ch model.Channel, streamURL string) bool {
+	if cfg == nil || cfg.Type != model.ConfigTypeStalker || ch == nil {
+		return false
+	}
+	if strings.TrimSpace(ch[model.KeyStalkerCmd]) != "" {
+		return false
+	}
+	targetURL := strings.TrimSpace(streamURL)
+	if targetURL == "" {
+		targetURL = strings.TrimSpace(ch[model.KeyFusionVideo])
+	}
+	if targetURL == "" {
+		targetURL = strings.TrimSpace(ch[model.KeyURL])
+	}
+	if targetURL == "" {
+		return false
+	}
+	portalURL := strings.TrimSpace(cfg.RemoteURL)
+	if portalURL == "" && cfg.MetaData != nil {
+		portalURL = strings.TrimSpace(cfg.MetaData["endpoint"])
+	}
+	portalOrigin := source.CanonicalOrigin(portalURL)
+	if portalOrigin == "" {
+		return true
+	}
+	return source.CanonicalOrigin(targetURL) != portalOrigin
+}
+
 // resolveChannelHeaders builds the 4-layer header map: channel > config > global custom > default UA.
 // A header given an empty value is an RFC 9110 explicit clear: it removes the inherited value
 // instead of being stored as an empty field, so a config or channel can suppress a global
@@ -342,11 +374,12 @@ func (a *app) resolveChannelHeadersWithClearForTarget(cfg *model.Config, ch mode
 
 	// 2. Config-level headers (never apply a live Stalker/Xtream config's headers to a saved
 	// snapshot pointing at a different portal/server or account, such as Recently Played after edit,
-	// and never attach portal-scoped credentials to an Xtream direct_source on a different origin).
+	// and never attach portal-scoped credentials to an Xtream direct_source or a Stalker direct
+	// replacement URL on a different origin).
 	if cfg != nil && !source.IsDetachedSourceSnapshot(cfg, ch) {
-		crossOriginXtream := isCrossOriginXtreamChannel(cfg, ch)
+		crossOriginPortal := isCrossOriginXtreamChannel(cfg, ch) || isCrossOriginStalkerDirectChannel(cfg, ch, streamURL)
 		skipCredential := func(k string) bool {
-			return crossOriginXtream && source.IsCredentialHeader(k)
+			return crossOriginPortal && source.IsCredentialHeader(k)
 		}
 		applyLayer(cfg.Headers, skipCredential)
 	}

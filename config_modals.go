@@ -6858,6 +6858,24 @@ func (a *app) saveEditedChannel() {
 		updated[model.KeyURL] = rawURL
 		updated[model.KeyGroupTitle] = group
 		a.applyEditedChannelExtras(updated)
+		origFusion := channelEditFusionActive(expected.Channel)
+		baseline := fusionVideoBaselineFor(expected.Channel, origFusion)
+		urlChanged := rawURL != strings.TrimSpace(expected.Channel[model.KeyURL])
+		if a.editChIsFusion {
+			urlChanged = rawURL != baseline.effective
+		}
+		if urlChanged && hasStalkerRouteMetadata(expected.Channel) {
+			fallbackPortal := a.stalkerFallbackPortalForChannel(expected.Channel)
+			clearStalkerRouteMetadataForReplacement(
+				nil,
+				updated,
+				expected.Channel,
+				fallbackPortal,
+				expected.Channel[model.KeyHTTPHeader],
+				a.editChReferer,
+				a.editChHeaders,
+			)
+		}
 		newKey := updated.RecomputeKey()
 		updated[model.KeyEntryID] = newKey
 		updatedFav := model.Favorite{
@@ -6983,15 +7001,21 @@ func (a *app) saveEditedChannel() {
 		// keeps its video only in KeyURL (KeyFusionVideo empty), so the fusion merge must
 		// compare against the value the row actually held, not the URL the user just saved.
 		prevURL := ch.URL()
-		ok := mergeField(ch, model.KeyName, ch.Name(), a.editChOrigName, name, false) &&
-			mergeEditedFusionFields(ch, orig, prevURL, channelFusionEdit{
+		prevHeaders := ch[model.KeyHTTPHeader]
+		hadStalker := hasStalkerRouteMetadata(ch) || hasStalkerRouteMetadata(orig)
+		nameOK := mergeField(ch, model.KeyName, ch.Name(), a.editChOrigName, name, false)
+		fusionOK, urlChanged := false, false
+		if nameOK {
+			fusionOK, urlChanged = mergeEditedFusionFields(ch, orig, prevURL, channelFusionEdit{
 				submitted:  a.editChIsFusion,
 				url:        rawURL,
 				video:      a.editChFusionVideo,
 				audio:      a.editChFusionAudio,
 				videoDelay: a.editChVideoDelay,
 				audioDelay: a.editChAudioDelay,
-			}) &&
+			})
+		}
+		ok := nameOK && fusionOK &&
 			mergeField(ch, model.KeyGroupTitle, ch.Group(), a.editChOrigGroup, group, false) &&
 			mergeField(ch, model.KeyTvgID, ch[model.KeyTvgID], a.editChOrigTvgID, a.editChTvgID, true) &&
 			mergeField(ch, model.KeyTvgName, ch[model.KeyTvgName], orig[model.KeyTvgName], a.editChTvgName, true) &&
@@ -7007,6 +7031,13 @@ func (a *app) saveEditedChannel() {
 		if !ok {
 			a.editChError = tr("目标频道在刷新后已变更，请关闭后重新编辑")
 			return
+		}
+		if urlChanged && hadStalker {
+			fallbackPortal := a.stalkerFallbackPortalForChannel(ch)
+			if fallbackPortal == "" {
+				fallbackPortal = a.stalkerFallbackPortalForChannel(orig)
+			}
+			clearStalkerRouteMetadataForReplacement(cp, ch, orig, fallbackPortal, prevHeaders, a.editChReferer, a.editChHeaders)
 		}
 		// The field merge can retain stream addresses from a newer snapshot.
 		if !configAcceptsLocalChannelFiles(cp) && !remoteEditedChannelURLsValid(ch, orig) {
@@ -7091,11 +7122,12 @@ type channelEditSnapshot struct {
 	entryID  string
 	selected bool
 
-	origName         string
-	origGroup        string
-	origTvgID        string
-	origLogo         string
-	origSnap         model.Channel
+	origName          string
+	origGroup         string
+	origTvgID         string
+	origLogo          string
+	origStalkerPortal string
+	origSnap          model.Channel
 	newTvgID         string
 	newTvgName       string
 	newTvgShift      string
@@ -7163,15 +7195,21 @@ func runChannelEditWrite(st *store.Store, w channelEditSnapshot, form channelEdi
 		// keeps its video only in KeyURL (KeyFusionVideo empty), so the fusion merge must
 		// compare against the value the row actually held, not the URL the user just saved.
 		prevURL := ch.URL()
-		ok := mergeField(ch, model.KeyName, ch.Name(), w.origName, form.name, false) &&
-			mergeEditedFusionFields(ch, orig, prevURL, channelFusionEdit{
+		prevHeaders := ch[model.KeyHTTPHeader]
+		hadStalker := hasStalkerRouteMetadata(ch) || hasStalkerRouteMetadata(orig)
+		nameOK := mergeField(ch, model.KeyName, ch.Name(), w.origName, form.name, false)
+		fusionOK, urlChanged := false, false
+		if nameOK {
+			fusionOK, urlChanged = mergeEditedFusionFields(ch, orig, prevURL, channelFusionEdit{
 				submitted:  w.isFusion,
 				url:        form.rawURL,
 				video:      w.fusionVideo,
 				audio:      w.fusionAudio,
 				videoDelay: w.videoDelay,
 				audioDelay: w.audioDelay,
-			}) &&
+			})
+		}
+		ok := nameOK && fusionOK &&
 			mergeField(ch, model.KeyGroupTitle, ch.Group(), w.origGroup, form.group, false) &&
 			mergeField(ch, model.KeyTvgID, ch[model.KeyTvgID], w.origTvgID, w.newTvgID, true) &&
 			mergeField(ch, model.KeyTvgName, ch[model.KeyTvgName], orig[model.KeyTvgName], w.newTvgName, true) &&
@@ -7186,6 +7224,9 @@ func runChannelEditWrite(st *store.Store, w channelEditSnapshot, form channelEdi
 			mergeField(ch, model.KeySOCKS5Proxy, ch[model.KeySOCKS5Proxy], orig[model.KeySOCKS5Proxy], w.newSOCKS5Proxy, true)
 		if !ok {
 			return nil, observed, fmt.Errorf("%s", w.msgs.changedDuring)
+		}
+		if urlChanged && hadStalker {
+			clearStalkerRouteMetadataForReplacement(cp, ch, orig, w.origStalkerPortal, prevHeaders, w.newReferer, w.newHeaders)
 		}
 		// The field merge can retain stream addresses from a newer snapshot.
 		if !configAcceptsLocalChannelFiles(cp) && !remoteEditedChannelURLsValid(ch, orig) {
@@ -7323,6 +7364,195 @@ func fusionVideoBaselineFor(orig model.Channel, origFusion bool) fusionVideoBase
 	}
 }
 
+// hasStalkerRouteMetadata reports whether ch carries any Stalker portal resolution keys.
+func hasStalkerRouteMetadata(ch model.Channel) bool {
+	if ch == nil {
+		return false
+	}
+	return strings.TrimSpace(ch[model.KeyStalkerCmd]) != "" ||
+		strings.TrimSpace(ch[model.KeyStalkerPortal]) != "" ||
+		strings.TrimSpace(ch[model.KeyStalkerMAC]) != "" ||
+		strings.TrimSpace(ch[model.KeyStalkerEndpt]) != "" ||
+		strings.TrimSpace(ch[model.KeyStalkerMediaType]) != "" ||
+		strings.TrimSpace(ch[model.KeyStalkerSeries]) != ""
+}
+
+// stalkerFallbackPortalForChannel resolves the Stalker portal URL for a merged route
+// whose owning member config is known via KeyMergeSourceID.
+func (a *app) stalkerFallbackPortalForChannel(ch model.Channel) string {
+	if a == nil || ch == nil {
+		return ""
+	}
+	mergeSrcID := strings.TrimSpace(ch[model.KeyMergeSourceID])
+	if mergeSrcID == "" {
+		return ""
+	}
+	src := a.findConfigByID(mergeSrcID)
+	if src == nil || src.Type != model.ConfigTypeStalker {
+		return ""
+	}
+	if p := strings.TrimSpace(src.RemoteURL); p != "" {
+		return p
+	}
+	if src.MetaData != nil {
+		return strings.TrimSpace(src.MetaData["endpoint"])
+	}
+	return ""
+}
+
+func stalkerPortalURLForEdit(cfg *model.Config, ch, orig model.Channel, fallbackPortal string) string {
+	for _, candidate := range []string{
+		ch[model.KeyStalkerPortal],
+		orig[model.KeyStalkerPortal],
+		ch[model.KeyStalkerEndpt],
+		orig[model.KeyStalkerEndpt],
+	} {
+		if s := strings.TrimSpace(candidate); s != "" {
+			return s
+		}
+	}
+	if cfg != nil && cfg.Type == model.ConfigTypeStalker {
+		if s := strings.TrimSpace(cfg.RemoteURL); s != "" {
+			return s
+		}
+		if cfg.MetaData != nil {
+			if s := strings.TrimSpace(cfg.MetaData["endpoint"]); s != "" {
+				return s
+			}
+		}
+	}
+	return strings.TrimSpace(fallbackPortal)
+}
+
+// clearStalkerRouteMetadata removes Stalker portal resolution keys when the user
+// replaces a Stalker route's URL with a direct stream URL, so playback, casting,
+// and M3U export honor the saved direct URL instead of calling create_link against
+// the old portal.
+func clearStalkerRouteMetadata(ch model.Channel) {
+	if ch == nil {
+		return
+	}
+	delete(ch, model.KeyStalkerCmd)
+	delete(ch, model.KeyStalkerPortal)
+	delete(ch, model.KeyStalkerMAC)
+	delete(ch, model.KeyStalkerEndpt)
+	delete(ch, model.KeyStalkerMediaType)
+	delete(ch, model.KeyStalkerSeries)
+}
+
+// allChannelTargetsMatchOrigin reports whether ch has at least one playback URL
+// (fusion-video, primary URL, or fusion-audio) and every populated target shares
+// portalOrigin.
+func allChannelTargetsMatchOrigin(ch model.Channel, portalOrigin string) bool {
+	if portalOrigin == "" || ch == nil {
+		return false
+	}
+	hasTarget := false
+	check := func(raw string) bool {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return true
+		}
+		hasTarget = true
+		return source.CanonicalOrigin(raw) == portalOrigin
+	}
+	return check(ch[model.KeyFusionVideo]) && check(ch.URL()) && check(ch[model.KeyFusionAudio]) && hasTarget
+}
+
+// clearStalkerRouteMetadataForReplacement clears Stalker resolution metadata and,
+// when any populated playback target (primary URL, fusion-video, or fusion-audio)
+// leaves the old Stalker portal's canonical origin (or the portal origin cannot
+// be determined), strips materialized/inherited portal credential headers
+// (Authorization, Cookie, Referer, API keys, etc.) that were not explicitly
+// entered or modified by the user for the replacement URL.
+func clearStalkerRouteMetadataForReplacement(
+	cfg *model.Config,
+	ch, orig model.Channel,
+	fallbackPortal, prevHeaders, newReferer, newHeaders string,
+) {
+	if ch == nil {
+		return
+	}
+	oldPortal := stalkerPortalURLForEdit(cfg, ch, orig, fallbackPortal)
+	clearStalkerRouteMetadata(ch)
+
+	portalOrigin := source.CanonicalOrigin(oldPortal)
+	if allChannelTargetsMatchOrigin(ch, portalOrigin) {
+		return
+	}
+	stripInheritedStalkerCredentials(ch, orig, prevHeaders, newReferer, newHeaders)
+}
+
+func stripInheritedStalkerCredentials(ch, orig model.Channel, prevHeaders, newReferer, newHeaders string) {
+	if ch == nil {
+		return
+	}
+	origRef := strings.TrimSpace(orig[model.KeyHTTPReferrer])
+	if strings.TrimSpace(newReferer) == origRef {
+		delete(ch, model.KeyHTTPReferrer)
+	}
+	rawCur := strings.TrimSpace(ch[model.KeyHTTPHeader])
+	if rawCur == "" {
+		return
+	}
+	curHdrs := source.ParseCustomHeaders(rawCur)
+	if len(curHdrs) == 0 {
+		return
+	}
+	origRawHdrs := strings.TrimSpace(orig[model.KeyHTTPHeader])
+	userEditedHdrs := strings.TrimSpace(newHeaders) != origRawHdrs
+	var filtered map[string]string
+	if !userEditedHdrs {
+		filtered = source.StripCredentialHeaders(curHdrs)
+	} else {
+		origHdrs := source.ParseCustomHeaders(origRawHdrs)
+		prevHdrs := source.ParseCustomHeaders(strings.TrimSpace(prevHeaders))
+		matchesInherited := func(name, val string) bool {
+			val = strings.TrimSpace(val)
+			for k, v := range origHdrs {
+				if strings.EqualFold(strings.TrimSpace(k), name) && strings.TrimSpace(v) == val {
+					return true
+				}
+			}
+			for k, v := range prevHdrs {
+				if strings.EqualFold(strings.TrimSpace(k), name) && strings.TrimSpace(v) == val {
+					return true
+				}
+			}
+			return false
+		}
+		for k, v := range curHdrs {
+			if source.IsCredentialHeader(k) && matchesInherited(strings.TrimSpace(k), v) {
+				continue
+			}
+			if filtered == nil {
+				filtered = make(map[string]string, len(curHdrs))
+			}
+			filtered[k] = v
+		}
+	}
+	if len(filtered) == 0 {
+		delete(ch, model.KeyHTTPHeader)
+		return
+	}
+	keys := make([]string, 0, len(filtered))
+	for k := range filtered {
+		keys = append(keys, k)
+	}
+	slices.SortFunc(keys, func(a, b string) int {
+		return strings.Compare(strings.ToLower(a), strings.ToLower(b))
+	})
+	lines := make([]string, 0, len(keys))
+	for _, k := range keys {
+		if v := strings.TrimSpace(filtered[k]); v != "" {
+			lines = append(lines, k+": "+v)
+		} else {
+			lines = append(lines, k+":")
+		}
+	}
+	ch[model.KeyHTTPHeader] = strings.Join(lines, "\n")
+}
+
 // mergeEditedFusionFields applies the Edit Channel 3-way merge to the fusion toggle, the
 // fusion-only fields, and KeyURL, which on a fusion row is the same logical video stream. The
 // synchronous and asynchronous save paths both call it so their behavior can never diverge.
@@ -7333,7 +7563,11 @@ func fusionVideoBaselineFor(orig model.Channel, origFusion bool) fusionVideoBase
 // copies instead of stripping them. The video is merged as ONE logical field: each stored copy
 // is compared against its own loaded value, which tells a concurrent refresh's video apart from
 // the submitted edit even when the two copies no longer agree.
-func mergeEditedFusionFields(ch, orig model.Channel, prevURL string, edit channelFusionEdit) bool {
+//
+// It also reports whether the edit changed the route's primary/video URL so callers clear
+// Stalker portal resolution metadata only when the URL actually moved (not on a rename or
+// other non-URL edit of an existing Stalker Fusion entry).
+func mergeEditedFusionFields(ch, orig model.Channel, prevURL string, edit channelFusionEdit) (ok bool, urlChanged bool) {
 	origFusion := channelEditFusionActive(orig)
 	curFusion := channelEditFusionActive(ch)
 	baseline := fusionVideoBaselineFor(orig, origFusion)
@@ -7375,17 +7609,20 @@ func mergeEditedFusionFields(ch, orig model.Channel, prevURL string, edit channe
 				strings.TrimSpace(edit.audio) != strings.TrimSpace(orig[model.KeyFusionAudio]) ||
 				strings.TrimSpace(edit.videoDelay) != strings.TrimSpace(orig[model.KeyVideoDelay]) ||
 				strings.TrimSpace(edit.audioDelay) != strings.TrimSpace(orig[model.KeyAudioDelay]) {
-				return false
+				return false, false
 			}
-			return true
+			return true, false
 		}
-		return channelMergeField(ch, model.KeyURL, prevURL, orig[model.KeyURL], edit.url, false)
+		if !channelMergeField(ch, model.KeyURL, prevURL, orig[model.KeyURL], edit.url, false) {
+			return false, false
+		}
+		return true, strings.TrimSpace(edit.url) != strings.TrimSpace(orig[model.KeyURL])
 	}
 
-	acceptedVideo, ok := mergeEditedFusionVideo(baseline, curFusion,
+	acceptedVideo, mergedOK := mergeEditedFusionVideo(baseline, curFusion,
 		strings.TrimSpace(prevURL), strings.TrimSpace(ch[model.KeyFusionVideo]), submittedVideo)
-	if !ok {
-		return false
+	if !mergedOK {
+		return false, false
 	}
 	// The accepted merge leaves one logical video: a legacy audio-only fusion row becomes
 	// canonical (is-fusion set, both copies filled) instead of losing its paired stream.
@@ -7396,9 +7633,13 @@ func mergeEditedFusionFields(ch, orig model.Channel, prevURL string, edit channe
 	} else {
 		ch[model.KeyFusionVideo] = acceptedVideo
 	}
-	return channelMergeField(ch, model.KeyFusionAudio, ch[model.KeyFusionAudio], orig[model.KeyFusionAudio], edit.audio, false) &&
+	fieldsOK := channelMergeField(ch, model.KeyFusionAudio, ch[model.KeyFusionAudio], orig[model.KeyFusionAudio], edit.audio, false) &&
 		channelMergeField(ch, model.KeyVideoDelay, ch[model.KeyVideoDelay], orig[model.KeyVideoDelay], edit.videoDelay, true) &&
 		channelMergeField(ch, model.KeyAudioDelay, ch[model.KeyAudioDelay], orig[model.KeyAudioDelay], edit.audioDelay, true)
+	if !fieldsOK {
+		return false, false
+	}
+	return true, strings.TrimSpace(submittedVideo) != baseline.effective
 }
 
 // resolveRefreshedFusionVideoPair extracts the single video from two freshly written fusion
@@ -7502,11 +7743,12 @@ func (a *app) saveEditedChannelAsync(cur *model.Config, form channelEditForm) {
 		editGen:          a.editChannelModalGen(),
 		entryID:          a.editChEntryID,
 		selected:         cur.Selected,
-		origName:         a.editChOrigName,
-		origGroup:        a.editChOrigGroup,
-		origTvgID:        a.editChOrigTvgID,
-		origLogo:         a.editChOrigLogo,
-		origSnap:         a.editChOrigSnap.Clone(),
+		origName:          a.editChOrigName,
+		origGroup:         a.editChOrigGroup,
+		origTvgID:         a.editChOrigTvgID,
+		origLogo:          a.editChOrigLogo,
+		origStalkerPortal: a.stalkerFallbackPortalForChannel(a.editChOrigSnap),
+		origSnap:          a.editChOrigSnap.Clone(),
 		newTvgID:         a.editChTvgID,
 		newTvgName:       a.editChTvgName,
 		newTvgShift:      a.editChTvgShift,

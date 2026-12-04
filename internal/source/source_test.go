@@ -1550,6 +1550,111 @@ func TestMaterializeXtreamSnapshotScopesPortalCredentials(t *testing.T) {
 	if parsed := ParseCustomHeaders(out[model.KeyHTTPHeader]); parsed["Authorization"] != "Bearer portal" || out[model.KeyHTTPReferrer] == "" {
 		t.Fatalf("non-Xtream source was scoped: %v / %q", parsed, out[model.KeyHTTPReferrer])
 	}
+
+	// An Xtream Fusion route whose primary URL stays on the portal but whose
+	// fusion-video or fusion-audio leaves the portal origin must also strip
+	// materialized portal credentials and Referer.
+	for _, tc := range []struct {
+		name  string
+		video string
+		audio string
+		keep  bool
+	}{
+		{"portal video and audio", "https://portal.example/media/v.m3u8", "https://portal.example/media/a.m3u8", true},
+		{"cross-origin fusion-video", "https://cdn.example/media/v.m3u8", "https://portal.example/media/a.m3u8", false},
+		{"cross-origin fusion-audio", "https://portal.example/media/v.m3u8", "https://cdn.example/media/a.m3u8", false},
+	} {
+		t.Run("xtream fusion "+tc.name, func(t *testing.T) {
+			cp := model.Channel{
+				model.KeyName:        "Fusion",
+				model.KeyURL:         "https://portal.example/media/1.ts",
+				model.KeyIsFusion:    "1",
+				model.KeyFusionVideo: tc.video,
+				model.KeyFusionAudio: tc.audio,
+			}
+			got := materializeSourceContextWithHeaders(cp, xtream, prep)
+			parsed := ParseCustomHeaders(got[model.KeyHTTPHeader])
+			if tc.keep {
+				if parsed["Authorization"] != "Bearer portal" || got[model.KeyHTTPReferrer] != "https://portal.example/ui" {
+					t.Fatalf("same-origin Xtream fusion lost credentials: %v / %q", parsed, got[model.KeyHTTPReferrer])
+				}
+			} else {
+				if len(parsed) != 1 || parsed["Accept-Language"] != "en-US" || got[model.KeyHTTPReferrer] != "" {
+					t.Fatalf("cross-origin Xtream fusion kept portal credentials: %v / %q", parsed, got[model.KeyHTTPReferrer])
+				}
+			}
+		})
+	}
+
+	// A direct (non-Stalker-command) cross-origin route inside a Stalker config
+	// must not inherit portal credentials/Referer from the Stalker config, while
+	// preserving explicit per-channel headers and cross-origin-safe defaults.
+	stalker := &model.Config{Type: model.ConfigTypeStalker, RemoteURL: "https://portal.example/c", Headers: headers}
+	stalkerPrep := newMergeSourceHeaders(stalker)
+	directNoHdrs := materializeSourceContextWithHeaders(
+		model.Channel{model.KeyName: "Direct", model.KeyURL: "https://cdn.example/live/1.m3u8"},
+		stalker, stalkerPrep,
+	)
+	if parsed := ParseCustomHeaders(directNoHdrs[model.KeyHTTPHeader]); len(parsed) != 1 || parsed["Accept-Language"] != "en-US" {
+		t.Fatalf("Stalker direct cross-origin route inherited portal credentials: %v", parsed)
+	}
+	if directNoHdrs[model.KeyHTTPReferrer] != "" {
+		t.Fatalf("Stalker direct cross-origin route inherited portal Referer: %q", directNoHdrs[model.KeyHTTPReferrer])
+	}
+	if directNoHdrs[model.KeyHTTPUserAgent] != "PortalAgent/1.0" {
+		t.Fatalf("Stalker direct cross-origin route lost safe User-Agent: %q", directNoHdrs[model.KeyHTTPUserAgent])
+	}
+	directExplicit := materializeSourceContextWithHeaders(
+		model.Channel{
+			model.KeyName:         "Direct Explicit",
+			model.KeyURL:          "https://cdn.example/live/2.m3u8",
+			model.KeyHTTPReferrer: "https://cdn.example/embed",
+			model.KeyHTTPHeader:   "Authorization: Bearer cdn-tok",
+		},
+		stalker, stalkerPrep,
+	)
+	if parsed := ParseCustomHeaders(directExplicit[model.KeyHTTPHeader]); parsed["Authorization"] != "Bearer cdn-tok" ||
+		parsed["Cookie"] != "" || parsed["X-Api-Key"] != "" || parsed["Accept-Language"] != "en-US" {
+		t.Fatalf("Stalker direct explicit headers mismatch: %v", parsed)
+	}
+	if directExplicit[model.KeyHTTPReferrer] != "https://cdn.example/embed" {
+		t.Fatalf("Stalker direct explicit Referer mismatch: %q", directExplicit[model.KeyHTTPReferrer])
+	}
+
+	// A Stalker config configured via MetaData["endpoint"] (empty RemoteURL)
+	// must recognize same-origin routes against that endpoint and still strip
+	// portal credentials when any route target (URL, fusion-video, fusion-audio)
+	// leaves the endpoint origin.
+	endpointStalker := &model.Config{
+		Type:     model.ConfigTypeStalker,
+		Headers:  headers,
+		MetaData: map[string]string{"endpoint": "https://portal.example/server/load.php"},
+	}
+	endpointPrep := newMergeSourceHeaders(endpointStalker)
+	sameEndpoint := materializeSourceContextWithHeaders(
+		model.Channel{model.KeyName: "Endpoint Same", model.KeyURL: "https://portal.example/live/1.m3u8"},
+		endpointStalker, endpointPrep,
+	)
+	if parsed := ParseCustomHeaders(sameEndpoint[model.KeyHTTPHeader]); parsed["Authorization"] != "Bearer portal" ||
+		parsed["Cookie"] != "session=portal" || parsed["X-Api-Key"] != "portal-key" ||
+		sameEndpoint[model.KeyHTTPReferrer] != "https://portal.example/ui" {
+		t.Fatalf("endpoint-only same-origin Stalker route lost portal credentials: %v / %q", parsed, sameEndpoint[model.KeyHTTPReferrer])
+	}
+	crossEndpointAudio := materializeSourceContextWithHeaders(
+		model.Channel{
+			model.KeyName:        "Endpoint Cross Audio",
+			model.KeyURL:         "https://portal.example/live/1.m3u8",
+			model.KeyIsFusion:    "1",
+			model.KeyFusionVideo: "https://portal.example/live/1.m3u8",
+			model.KeyFusionAudio: "https://cdn.example/audio/1.aac",
+		},
+		endpointStalker, endpointPrep,
+	)
+	if parsed := ParseCustomHeaders(crossEndpointAudio[model.KeyHTTPHeader]); len(parsed) != 1 || parsed["Accept-Language"] != "en-US" ||
+		crossEndpointAudio[model.KeyHTTPReferrer] != "" {
+		t.Fatalf("endpoint-only Stalker route with cross-origin fusion-audio kept portal credentials: %v / %q",
+			parsed, crossEndpointAudio[model.KeyHTTPReferrer])
+	}
 }
 
 // TestAddSingleChannelAllowsCompleteStalkerIdentityWithoutURL pins Wave-7

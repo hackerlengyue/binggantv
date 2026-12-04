@@ -305,6 +305,62 @@ func stripMaterializedPortalCredentials(cp model.Channel) {
 	delete(cp, model.KeyHTTPReferrer)
 }
 
+// safeOnlyMergeSourceHeaders returns a copy of prep with portal-scoped
+// credentials (Authorization, Cookie, Referer, API keys, etc.) removed so
+// cross-origin direct routes inside a Stalker config still inherit safe headers
+// like User-Agent and Accept without leaking portal secrets or overriding
+// explicit per-channel headers.
+func safeOnlyMergeSourceHeaders(prep *mergeSourceHeaders) *mergeSourceHeaders {
+	if prep == nil {
+		return nil
+	}
+	safeHdrs := StripCredentialHeaders(prep.headers)
+	safe := &mergeSourceHeaders{
+		userAgent:      prep.userAgent,
+		clearUserAgent: prep.clearUserAgent,
+		headers:        safeHdrs,
+		formatted:      formatMergeHeaders(safeHdrs),
+	}
+	if safe.userAgent == "" && !safe.clearUserAgent && len(safe.headers) == 0 {
+		return nil
+	}
+	return safe
+}
+
+// allRouteTargetsMatchOrigin reports whether cp has at least one playback URL
+// (primary URL, fusion video, or fusion audio) and every populated target shares
+// portalOrigin.
+func allRouteTargetsMatchOrigin(cp model.Channel, portalOrigin string) bool {
+	if portalOrigin == "" || cp == nil {
+		return false
+	}
+	hasTarget := false
+	check := func(raw string) bool {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return true
+		}
+		hasTarget = true
+		return CanonicalOrigin(raw) == portalOrigin
+	}
+	return check(cp[model.KeyFusionVideo]) && check(cp.URL()) && check(cp[model.KeyFusionAudio]) && hasTarget
+}
+
+// stalkerConfigPortalURL returns the Stalker portal address configured on src,
+// falling back to MetaData["endpoint"] when RemoteURL is empty.
+func stalkerConfigPortalURL(src *model.Config) string {
+	if src == nil || src.Type != model.ConfigTypeStalker {
+		return ""
+	}
+	if p := strings.TrimSpace(src.RemoteURL); p != "" {
+		return p
+	}
+	if src.MetaData != nil {
+		return strings.TrimSpace(src.MetaData["endpoint"])
+	}
+	return ""
+}
+
 // materializeSourceContextWithHeaders mutates a route owned by its caller.
 func materializeSourceContextWithHeaders(cp model.Channel, src *model.Config, prep *mergeSourceHeaders) model.Channel {
 	if cp == nil {
@@ -315,19 +371,28 @@ func materializeSourceContextWithHeaders(cp model.Channel, src *model.Config, pr
 	}
 	materializeCatchupDefaults(cp, src)
 	if prep != nil {
-		applyMergeSourceHeaders(cp, prep)
+		applyPrep := prep
+		if src.Type == model.ConfigTypeStalker && strings.TrimSpace(cp[model.KeyStalkerCmd]) == "" {
+			portalOrigin := CanonicalOrigin(stalkerConfigPortalURL(src))
+			if portalOrigin == "" || !allRouteTargetsMatchOrigin(cp, portalOrigin) {
+				applyPrep = safeOnlyMergeSourceHeaders(prep)
+			}
+		}
+		if applyPrep != nil {
+			applyMergeSourceHeaders(cp, applyPrep)
+		}
 	}
 	// An Xtream portal's credential headers and Referer are scoped to the
 	// portal origin. A materialized route pointing anywhere else (including a
-	// non-HTTP scheme, whose CanonicalOrigin is empty) must not carry them:
-	// playback would replay the portal's Authorization/Cookie/token fields or
-	// Referer to a third-party direct source. A match requires both origins to
-	// be known: two empty origins say nothing, so an empty or malformed
-	// RemoteURL must fail safe and strip.
+	// non-HTTP scheme or a cross-origin Fusion stream, whose CanonicalOrigin
+	// differs or is empty) must not carry them: playback would replay the
+	// portal's Authorization/Cookie/token fields or Referer to a third-party
+	// direct source. A match requires both origins to be known: two empty
+	// origins say nothing, so an empty or malformed RemoteURL must fail safe
+	// and strip.
 	if src.Type == model.ConfigTypeXtream {
 		portalOrigin := CanonicalOrigin(src.RemoteURL)
-		routeOrigin := CanonicalOrigin(cp.URL())
-		if portalOrigin == "" || routeOrigin == "" || routeOrigin != portalOrigin {
+		if portalOrigin == "" || !allRouteTargetsMatchOrigin(cp, portalOrigin) {
 			stripMaterializedPortalCredentials(cp)
 		}
 	}

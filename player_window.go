@@ -3305,7 +3305,11 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 		return ""
 	}
 
-	rawUA, rawRef, rawHdrs := a.resolveChannelHeaders(cfg, activeCh)
+	headerTarget := activeCh.URL()
+	if stalkerCmd == "" && strings.TrimSpace(playTarget) != "" {
+		headerTarget = playTarget
+	}
+	rawUA, rawRef, rawHdrs := a.resolveChannelHeadersForTarget(cfg, activeCh, headerTarget)
 	ua, ref, hdrs := rawUA, rawRef, rawHdrs
 	if stalkerCmd == "" {
 		ref, hdrs = a.scopePlaybackHeadersForTarget(cfg, activeCh, playTarget, ref, hdrs)
@@ -3902,42 +3906,52 @@ func normalizeWindowsLongLocalPath(localPath, goos string) string {
 	return `\\?\` + norm
 }
 
-// xtreamPortalOriginForChannel returns the canonical origin of the Xtream
-// portal associated with cfg/ch, or "" when the channel is not from an Xtream
-// source.
-func (a *app) xtreamPortalOriginForChannel(cfg *model.Config, ch model.Channel) string {
+// xtreamPortalContextForChannel reports whether cfg/ch belongs to an Xtream
+// portal and returns that portal's canonical origin (or "" when the portal URL
+// is missing or malformed).
+func (a *app) xtreamPortalContextForChannel(cfg *model.Config, ch model.Channel) (string, bool) {
 	if ch != nil {
 		if srv := strings.TrimSpace(ch[model.KeyXtreamServer]); srv != "" {
-			return source.CanonicalOrigin(srv)
+			return source.CanonicalOrigin(srv), true
 		}
 	}
 	if cfg != nil && cfg.Type == model.ConfigTypeXtream {
 		if srv := strings.TrimSpace(cfg.RemoteURL); srv != "" {
-			return source.CanonicalOrigin(srv)
+			return source.CanonicalOrigin(srv), true
 		}
+		return "", true
 	}
 	if cfg != nil && cfg.Type == model.ConfigTypeMerge && ch != nil {
 		if mergeSrcID := strings.TrimSpace(ch[model.KeyMergeSourceID]); mergeSrcID != "" {
 			if src := a.findConfigByID(mergeSrcID); src != nil && src.Type == model.ConfigTypeXtream {
 				if srv := strings.TrimSpace(src.RemoteURL); srv != "" {
-					return source.CanonicalOrigin(srv)
+					return source.CanonicalOrigin(srv), true
 				}
+				return "", true
 			}
 		}
 	}
-	return ""
+	return "", false
+}
+
+// xtreamPortalOriginForChannel returns the canonical origin of the Xtream
+// portal associated with cfg/ch, or "" when the channel is not from an Xtream
+// source.
+func (a *app) xtreamPortalOriginForChannel(cfg *model.Config, ch model.Channel) string {
+	origin, _ := a.xtreamPortalContextForChannel(cfg, ch)
+	return origin
 }
 
 // scopePlaybackHeadersForTarget prevents portal-scoped credentials (such as
 // Authorization and Cookie from an Xtream portal config) from being forwarded
 // to a third-party direct_source / playback origin or non-HTTP scheme.
 func (a *app) scopePlaybackHeadersForTarget(cfg *model.Config, ch model.Channel, targetURL, ref string, hdrs map[string]string) (string, map[string]string) {
-	portalOrigin := a.xtreamPortalOriginForChannel(cfg, ch)
-	if portalOrigin == "" || strings.TrimSpace(targetURL) == "" {
+	portalOrigin, isXtream := a.xtreamPortalContextForChannel(cfg, ch)
+	if !isXtream || strings.TrimSpace(targetURL) == "" {
 		return ref, hdrs
 	}
 	targetOrigin := source.CanonicalOrigin(targetURL)
-	if targetOrigin != "" && targetOrigin == portalOrigin {
+	if portalOrigin != "" && targetOrigin != "" && targetOrigin == portalOrigin {
 		return ref, hdrs
 	}
 	return "", source.StripCredentialHeaders(hdrs)
@@ -3945,11 +3959,18 @@ func (a *app) scopePlaybackHeadersForTarget(cfg *model.Config, ch model.Channel,
 
 // scopeCompanionAudioHeaders derives the Referer and headers a FusionSync
 // companion audio stream may send. Cross-origin companion audio must never
-// inherit credentials, Connection-nominated headers, or Referer from either an
-// Xtream portal or the primary video leg.
+// inherit credentials, Connection-nominated headers, or Referer from an
+// Xtream portal, a Stalker portal, or the primary video leg.
 func (a *app) scopeCompanionAudioHeaders(cfg *model.Config, ch model.Channel, videoURL, audioURL, ref string, hdrs map[string]string) (string, map[string]string) {
 	ref, hdrs = a.scopePlaybackHeadersForTarget(cfg, ch, audioURL, ref, hdrs)
 	audioOrigin := source.CanonicalOrigin(audioURL)
+	if stalkerCmd, stalkerPortal, _, _, _ := a.stalkerParamsForChannel(cfg, ch); stalkerCmd != "" {
+		portalOrigin := source.CanonicalOrigin(stalkerPortal)
+		if portalOrigin == "" || audioOrigin == "" || audioOrigin != portalOrigin {
+			hdrs = source.StripCredentialHeaders(player.FilterNominatedHeaders(hdrs))
+			ref = ""
+		}
+	}
 	videoOrigin := source.CanonicalOrigin(videoURL)
 	if audioOrigin == "" || videoOrigin == "" || audioOrigin != videoOrigin {
 		hdrs = source.StripCredentialHeaders(player.FilterNominatedHeaders(hdrs))
@@ -8580,7 +8601,11 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 	audioTrack, explicitAudio := a.dlnaCastAudioTarget(fusionAudioURL != "")
 	title := a.player.channel.Name()
 	cfg := a.findConfigByID(a.player.configID)
-	channelUA, ref, hdrs := a.resolveChannelHeaders(cfg, activeCh)
+	castHeaderTarget := activeCh.URL()
+	if strings.TrimSpace(activeCh[model.KeyStalkerCmd]) == "" && strings.TrimSpace(rawURL) != "" {
+		castHeaderTarget = rawURL
+	}
+	channelUA, ref, hdrs := a.resolveChannelHeadersForTarget(cfg, activeCh, castHeaderTarget)
 	// Snapshot both UAs on the UI thread: channelUA states what the stream
 	// itself requires and relayUA (plus the custom-override flag) is what the
 	// enhanced relay sends. The cast worker must never read Settings later.
@@ -9517,7 +9542,11 @@ func (a *app) resolveDLNANextPreload(idx int) (dlnaPreloadTarget, error) {
 	}
 
 	t.title = ch.Name()
-	channelUA, ref, hdrs := a.resolveChannelHeaders(cfg, ch)
+	preloadHeaderTarget := ch.URL()
+	if stalkerCmd == "" && strings.TrimSpace(t.rawURL) != "" {
+		preloadHeaderTarget = t.rawURL
+	}
+	channelUA, ref, hdrs := a.resolveChannelHeadersForTarget(cfg, ch, preloadHeaderTarget)
 	if stalkerCmd == "" {
 		ref, hdrs = a.scopePlaybackHeadersForTarget(cfg, ch, t.rawURL, ref, hdrs)
 	}

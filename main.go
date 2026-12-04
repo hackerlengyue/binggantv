@@ -8910,30 +8910,57 @@ func (a *app) buildExportM3U(ctx context.Context, cfg *model.Config, channels []
 			}
 		}
 		resolveRoute(route, owner)
-		// Apply the shared credential-header policy after Stalker resolution so portal
-		// link resolution still receives its headers while neither Authorization/Cookie
-		// nor custom API keys (e.g. X-API-Key) leak into plain-text M3U exports.
-		if rawHdrs := strings.TrimSpace(route[model.KeyHTTPHeader]); rawHdrs != "" {
-			parsed := source.ParseCustomHeaders(rawHdrs)
-			hadCred := false
-			for k := range parsed {
+		// Apply playback's exact origin-scoping policy (including dedicated Referer)
+		// plus the shared plain-text M3U credential-header filter after Stalker
+		// resolution so portal link resolution still receives its headers while
+		// neither cross-origin Xtream Referers nor Authorization/Cookie/API keys
+		// leak into exported playlists. For Fusion routes, playback prefers an
+		// explicit fusion-video over the primary URL and M3U serializes fusion-video
+		// and fusion-audio alongside http-referrer, so every active playback target
+		// must be allowed to receive the portal Referer; if any target is cross-origin
+		// (or non-HTTP), strip the portal Referer and scoped headers.
+		rawHdrs := strings.TrimSpace(route[model.KeyHTTPHeader])
+		var parsed map[string]string
+		if rawHdrs != "" {
+			parsed = source.ParseCustomHeaders(rawHdrs)
+		}
+		origHdrCount := len(parsed)
+		scopedRef := strings.TrimSpace(route[model.KeyHTTPReferrer])
+		scopedHdrs := parsed
+		targets := exportRoutePlaybackTargets(route)
+		if len(targets) == 0 {
+			if _, isXtream := a.xtreamPortalContextForChannel(owner, route); isXtream {
+				scopedRef = ""
+				scopedHdrs = source.StripCredentialHeaders(scopedHdrs)
+			}
+		} else {
+			for _, targetURL := range targets {
+				scopedRef, scopedHdrs = a.scopePlaybackHeadersForTarget(owner, route, targetURL, scopedRef, scopedHdrs)
+			}
+		}
+		if scopedRef == "" {
+			delete(route, model.KeyHTTPReferrer)
+		} else {
+			route[model.KeyHTTPReferrer] = scopedRef
+		}
+		if rawHdrs != "" {
+			for k := range scopedHdrs {
 				if source.IsCredentialHeader(k) {
-					delete(parsed, k)
-					hadCred = true
+					delete(scopedHdrs, k)
 				}
 			}
-			if hadCred {
-				if len(parsed) == 0 {
+			if len(scopedHdrs) != origHdrCount {
+				if len(scopedHdrs) == 0 {
 					delete(route, model.KeyHTTPHeader)
 				} else {
-					keys := make([]string, 0, len(parsed))
-					for k := range parsed {
+					keys := make([]string, 0, len(scopedHdrs))
+					for k := range scopedHdrs {
 						keys = append(keys, k)
 					}
 					slices.Sort(keys)
 					lines := make([]string, len(keys))
 					for i, k := range keys {
-						if v := strings.TrimSpace(parsed[k]); v == "" {
+						if v := strings.TrimSpace(scopedHdrs[k]); v == "" {
 							lines[i] = k + ":"
 						} else {
 							lines[i] = k + ": " + v
@@ -8967,6 +8994,29 @@ func (a *app) buildExportM3U(ctx context.Context, cfg *model.Config, channels []
 		return "", 0, skipped, fmt.Errorf("没有可导出的有效播放地址（已跳过 %d 个无法解析的频道）", skipped)
 	}
 	return content, exported, skipped, nil
+}
+
+// exportRoutePlaybackTargets returns every deduplicated non-empty stream target
+// serialized for route, preferring explicit fusion-video first (matching
+// player_window.go:3190) and also including primary URL and fusion-audio so
+// origin-scoped portal headers/Referer are retained only when every exported
+// target is allowed to receive them.
+func exportRoutePlaybackTargets(route model.Channel) []string {
+	if route == nil {
+		return nil
+	}
+	var targets []string
+	add := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || slices.Contains(targets, raw) {
+			return
+		}
+		targets = append(targets, raw)
+	}
+	add(route[model.KeyFusionVideo])
+	add(route.URL())
+	add(route[model.KeyFusionAudio])
+	return targets
 }
 
 // exportRequestSnapshot captures the request settings on the UI thread.
