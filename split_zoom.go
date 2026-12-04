@@ -133,6 +133,9 @@ func (a *app) pauseSplitBackgroundSlots(s *splitWindowState, idx int) {
 		slot.zoomPaused = true
 	}
 	a.applySplitAudioFocus()
+	if !a.splitShouldHoldMainPlayerMute(s) {
+		a.restoreMainPlayerAudioAfterSplit(s)
+	}
 	a.syncDesktopDisplayAwake()
 }
 

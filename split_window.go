@@ -2443,15 +2443,6 @@ func (a *app) splitSlotDarwinHasProxyPolicy(goos, backendKind, plannedEngine, pl
 	return false
 }
 
-// splitSlotNeedsNativeProxy is the synchronous (blocking) form of the proxy
-// decision. UI-thread callers use splitSlotNativeProxyPlan instead so an
-// ambiguous macOS route never stalls the split window.
-func (a *app) splitSlotNeedsNativeProxy(goos, backendKind, plannedEngine, rawURL string, opts player.StreamOptions) bool {
-	ownedRelay := a.ownsLocalRelayURL(rawURL)
-	hasDarwinProxyPolicy := a.splitSlotDarwinHasProxyPolicy(goos, backendKind, plannedEngine, rawURL, ownedRelay)
-	return a.splitSlotNeedsNativeProxyWithPolicy(goos, backendKind, plannedEngine, rawURL, opts, hasDarwinProxyPolicy)
-}
-
 // splitSlotNeedsNativeProxyWithPolicy applies the shared native-proxy policy
 // with an already-resolved macOS system proxy verdict.
 func (a *app) splitSlotNeedsNativeProxyWithPolicy(goos, backendKind, plannedEngine, rawURL string, opts player.StreamOptions, hasDarwinProxyPolicy bool) bool {
@@ -2481,19 +2472,6 @@ func (a *app) splitSlotNativeProxyPlan(goos, backendKind, plannedEngine, rawURL 
 		return false, true
 	}
 	return false, false
-}
-
-// splitPlatformNativeBackendKind is the engine kind the platform surface will
-// report once created. It only classifies routes before a surface exists; the
-// actual surface's BackendKind remains authoritative for the proxy decision.
-func splitPlatformNativeBackendKind(goos string) string {
-	switch goos {
-	case "darwin":
-		return backendKindAppleplayer
-	case "windows", "linux":
-		return backendKindLibmpv
-	}
-	return ""
 }
 
 // beginSplitDarwinProxyLookup defers one ambiguous macOS proxy route to a
@@ -2780,6 +2758,9 @@ func (a *app) startSplitNativeOpen(s *splitWindowState, idx int, rawURL string, 
 		surf.Pause()
 		slot.liveProgress = splitLiveProgress{}
 		slot.zoomPaused = true
+		if !a.splitShouldHoldMainPlayerMute(s) {
+			a.restoreMainPlayerAudioAfterSplit(s)
+		}
 	} else if a.applyDeferredSplitAudioHandoff(s) {
 		a.applySplitAudioFocus()
 	}
@@ -3348,6 +3329,9 @@ func (a *app) finishSplitStartup(startID, winGen uint64, sess *player.Session, s
 		vp.Pause()
 		slot.liveProgress = splitLiveProgress{}
 		slot.zoomPaused = true
+		if !a.splitShouldHoldMainPlayerMute(cur) {
+			a.restoreMainPlayerAudioAfterSplit(cur)
+		}
 	} else {
 		vp.Play()
 		if a.applyDeferredSplitAudioHandoff(cur) {
