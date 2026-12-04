@@ -245,16 +245,21 @@ func TestPlayerWindowLocalShareLegacyPercentFileURLResolvesConsistently(t *testi
 		t.Fatalf("classifyExternalTarget(%q) = (%q, local=%t), want (%q, true)", raw, target, isLocal, want)
 	}
 
-	newLocalApp := func() *app {
+	newLocalApp := func(ch model.Channel) *app {
 		a := &app{store: openMemoryStore(t), disableVideoOpen: true}
 		a.settings.language = "简体中文"
-		a.player.configID = "local"
-		a.configs = []*model.Config{{ID: "local", Type: model.ConfigTypeLocal}}
+		cfg := &model.Config{ID: "local", Type: model.ConfigTypeLocal, Channels: []model.Channel{ch}}
+		cfg.NormalizeDefaults()
+		if err := a.store.SaveConfig(cfg); err != nil {
+			t.Fatalf("SaveConfig: %v", err)
+		}
+		a.player.configID = cfg.ID
+		a.configs = []*model.Config{cfg}
+		a.player.channel = ch
 		return a
 	}
 
-	direct := newLocalApp()
-	direct.player.channel = model.Channel{model.KeyName: "Local", model.KeyURL: raw}
+	direct := newLocalApp(model.Channel{model.KeyName: "Local", model.KeyURL: raw})
 	if reason := direct.preparePlayerPlaybackAttempt(false, false, playerStartPoint{}, false); reason != "" {
 		t.Fatalf("preparePlayerPlaybackAttempt = %q, want terminal handled locally", reason)
 	}
@@ -262,13 +267,12 @@ func TestPlayerWindowLocalShareLegacyPercentFileURLResolvesConsistently(t *testi
 		t.Fatalf("built-in localPath = %q (isLocalFile=%t), want %q", direct.player.localPath, direct.player.isLocalFile, want)
 	}
 
-	fusion := newLocalApp()
-	fusion.player.channel = model.Channel{
+	fusion := newLocalApp(model.Channel{
 		model.KeyName:        "Fusion",
 		model.KeyURL:         "https://tv.example/main.m3u8",
 		model.KeyIsFusion:    "1",
 		model.KeyFusionVideo: raw,
-	}
+	})
 	if reason := fusion.preparePlayerPlaybackAttempt(false, false, playerStartPoint{}, false); reason != "" {
 		t.Fatalf("fusion preparePlayerPlaybackAttempt = %q, want terminal handled locally", reason)
 	}

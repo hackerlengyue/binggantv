@@ -55,7 +55,7 @@ func (a *app) pageModalOpen() bool {
 	a.clearOrphanedBatchModals(extra)
 	if a.channelModalOpen || a.editChModalOpen || a.detailChModalOpen || a.catModalOpen ||
 		a.favGroupModalOpen || a.batchMoveModalOpen || a.configsBatchDeleteOpen || a.guideModalOpen ||
-		a.deleteConfirmOpen || a.lanModalOpen || a.shareLinkOpen || extra.batchDeleteConfirmOpen ||
+		a.deleteConfirmOpen || a.lanModalOpen || a.shareLinkOpen || a.deepLinkPlayConfirmOpen || extra.batchDeleteConfirmOpen ||
 		a.vodSeriesModalOpen() {
 		return true
 	}
@@ -3520,13 +3520,31 @@ func abs32(v float32) float32 {
 	return v
 }
 
-func (a *app) openChannelForDLNACast(cfgID string, ch model.Channel, items []model.Channel, idx int) {
+func (a *app) openListedChannel(cfgID string, isFavList bool, ch model.Channel, items []model.Channel, idx int) {
+	if !isFavList || cfgID != "" {
+		a.openChannelInPlayerFromConfig(cfgID, ch, items, idx)
+		return
+	}
+	playlistCfgIDs := make([]string, len(items))
+	for i, item := range items {
+		playlistCfgIDs[i] = a.verifiedFavoriteLocalConfigID(item)
+	}
+	activeCfgID := ""
+	if idx >= 0 && idx < len(playlistCfgIDs) {
+		activeCfgID = playlistCfgIDs[idx]
+	} else {
+		activeCfgID = a.verifiedFavoriteLocalConfigID(ch)
+	}
+	a.openChannelInPlayerWithPlaylistConfigIDs(activeCfgID, ch, items, playlistCfgIDs, idx)
+}
+
+func (a *app) openChannelForDLNACast(cfgID string, isFavList bool, ch model.Channel, items []model.Channel, idx int) {
 	castCh := ch
 	if a.settings.defaultPlayer == "IINA" && ch != nil && strings.TrimSpace(ch[model.KeyForceBuiltinPlayer]) != "1" {
 		castCh = ch.Clone()
 		castCh[model.KeyForceBuiltinPlayer] = "1"
 	}
-	a.openChannelInPlayerFromConfig(cfgID, castCh, items, idx)
+	a.openListedChannel(cfgID, isFavList, castCh, items, idx)
 	a.refreshDLNACastStatus()
 	a.startDLNADiscoveryAsync()
 	if a.hasPlayerCompanionWindows() {
@@ -3539,6 +3557,10 @@ func (a *app) openChannelForDLNACast(cfgID string, ch model.Channel, items []mod
 func (a *app) buildChannelMenu(c *ui.Context, m *ui.Menu, cfgID string, ch model.Channel, items []model.Channel, idx int, isFavList bool) {
 	cfg := a.findConfigByID(cfgID)
 	isFav := a.isChannelFavorited(cfg, ch)
+	playCfgID := cfgID
+	if isFavList && playCfgID == "" {
+		playCfgID = a.verifiedFavoriteLocalConfigID(ch)
+	}
 	if m.Item(a.locText("查看详情")).Chosen() {
 		a.openChannelDetailModal(cfgID, ch)
 	}
@@ -3557,15 +3579,15 @@ func (a *app) buildChannelMenu(c *ui.Context, m *ui.Menu, cfgID string, ch model
 	}
 	m.Submenu(a.locText("使用外部播放器"), func(sub *ui.Menu) {
 		if sub.Item(a.locText("在分屏中打开")).Chosen() {
-			a.openChannelInSplit(ch, cfgID)
+			a.openChannelInSplit(ch, playCfgID)
 		}
 		if sub.Item(a.locText("投电视")).Chosen() {
-			a.openChannelForDLNACast(cfgID, ch, items, idx)
+			a.openChannelForDLNACast(cfgID, isFavList, ch, items, idx)
 		}
 		sub.Separator()
 		for _, item := range externalPlayerMenuItems(externalMenuPlatform) {
 			if sub.Item(a.locText(item.channelLabel)).Chosen() {
-				a.launchChannelInExternal(cfgID, ch, item.kind)
+				a.launchChannelInExternal(playCfgID, ch, item.kind)
 			}
 		}
 	})
@@ -3610,7 +3632,11 @@ func (a *app) buildChannelMenu(c *ui.Context, m *ui.Menu, cfgID string, ch model
 		a.copyToClipboard(c, ch.URL(), "已拷贝频道链接")
 	}
 	if m.Item(a.locText("生成分享链接...")).Chosen() {
-		a.openShareChannelDeepLink(ch)
+		shareCh := ch
+		if cfg != nil {
+			shareCh = source.SnapshotChannelWithSource(ch, cfg)
+		}
+		a.openShareChannelDeepLink(shareCh)
 	}
 	if isFavList {
 		favSearching := strings.TrimSpace(a.favSearchQuery) != ""
@@ -3773,7 +3799,7 @@ func (a *app) renderChannelCardGridView(c *ui.Context, cfgID string, proj *pages
 					} else {
 						*selectedID = eid
 						gs.Focus(c)
-						a.openChannelInPlayerFromConfig(cfgID, ch, items, i)
+						a.openListedChannel(cfgID, isFavList, ch, items, i)
 					}
 				}
 
@@ -3920,7 +3946,7 @@ func (a *app) renderChannelCardGridView(c *ui.Context, cfgID string, proj *pages
 			}
 			selectionDirty = true
 		} else {
-			a.openChannelInPlayerFromConfig(cfgID, items[selIdx], items, selIdx)
+			a.openListedChannel(cfgID, isFavList, items[selIdx], items, selIdx)
 		}
 	}
 	if a.batchSelectMode && selectionDirty {
@@ -4039,7 +4065,7 @@ func (a *app) renderChannelTwoColListView(c *ui.Context, cfgID string, proj *pag
 						} else {
 							*selectedID = eid
 							gs.Focus(c)
-							a.openChannelInPlayerFromConfig(cfgID, ch, items, i)
+							a.openListedChannel(cfgID, isFavList, ch, items, i)
 						}
 					}
 					menuBtn := a.renderChannelActionMenuButton(c, menuScope+eid, cfgID, ch, items, i, isFavList)
@@ -4092,7 +4118,7 @@ func (a *app) renderChannelTwoColListView(c *ui.Context, cfgID string, proj *pag
 			}
 			selectionDirty = true
 		} else {
-			a.openChannelInPlayerFromConfig(cfgID, items[selIdx], items, selIdx)
+			a.openListedChannel(cfgID, isFavList, items[selIdx], items, selIdx)
 		}
 	}
 	if a.batchSelectMode && selectionDirty {
@@ -4198,7 +4224,7 @@ func (a *app) renderChannelSimpleGridView(c *ui.Context, cfgID string, proj *pag
 						} else {
 							*selectedID = eid
 							gs.Focus(c)
-							a.openChannelInPlayerFromConfig(cfgID, ch, items, i)
+							a.openListedChannel(cfgID, isFavList, ch, items, i)
 						}
 					}
 					menuBtn := a.renderChannelActionMenuButton(c, menuScope+eid, cfgID, ch, items, i, isFavList)
@@ -4251,7 +4277,7 @@ func (a *app) renderChannelSimpleGridView(c *ui.Context, cfgID string, proj *pag
 			}
 			selectionDirty = true
 		} else {
-			a.openChannelInPlayerFromConfig(cfgID, items[selIdx], items, selIdx)
+			a.openListedChannel(cfgID, isFavList, items[selIdx], items, selIdx)
 		}
 	}
 	if a.batchSelectMode && selectionDirty {

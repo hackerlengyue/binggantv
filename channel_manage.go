@@ -6915,6 +6915,59 @@ func (a *app) handleDeepLink(rawURL string) {
 		if name == "" {
 			name = a.locText("深链播放")
 		}
+		// Never silently drop a link's required proxy and play via the recipient's default route.
+		var normalizedProxy string
+		if dl.HasProxy {
+			if strings.TrimSpace(dl.Proxy) == "" {
+				a.focusMainWindow()
+				a.setNotice(a.locText("深链播放已拒绝：代理地址格式无效"), true)
+				a.invalidateOtherWindows()
+				return
+			}
+			u, proxyErr := source.ParseProxyURL("", dl.Proxy)
+			if proxyErr != nil {
+				a.focusMainWindow()
+				a.setNotice(a.locText("深链播放已拒绝：代理地址格式无效"), true)
+				a.invalidateOtherWindows()
+				return
+			}
+			normalizedProxy = u.String()
+		}
+		sensitiveMap := make(map[string]string)
+		if strings.TrimSpace(dl.SensitiveHeaders) != "" {
+			for k, v := range source.ParseCustomHeaders(dl.SensitiveHeaders) {
+				if m3u.IsBlockedRequestHeader(k) {
+					continue
+				}
+				if strings.EqualFold(k, "Authorization") || strings.EqualFold(k, "Cookie") {
+					if clean := deepLinkRequestHeaderValue(v); clean != "" {
+						sensitiveMap[k] = clean
+					}
+				}
+			}
+		}
+		if normalizedProxy != "" || len(sensitiveMap) > 0 {
+			sensitiveNames := make([]string, 0, len(sensitiveMap))
+			for k := range sensitiveMap {
+				sensitiveNames = append(sensitiveNames, k)
+			}
+			slices.Sort(sensitiveNames)
+			a.deepLinkPlayPending = &pendingDeepLinkPlay{
+				title:            name,
+				url:              dl.URL,
+				userAgent:        ua,
+				userAgentLiteral: dl.UserAgentLiteral && ua != "",
+				referer:          referer,
+				safeHeaders:      headerBlock,
+				sensitiveHeaders: formatHeadersString(sensitiveMap),
+				sensitiveNames:   sensitiveNames,
+				proxy:            normalizedProxy,
+			}
+			a.deepLinkPlayConfirmOpen = true
+			a.focusMainWindow()
+			a.invalidateWindowScope(winScopeMain | winScopeSettings)
+			return
+		}
 		ch := model.Channel{
 			model.KeyName:          name,
 			model.KeyURL:           dl.URL,

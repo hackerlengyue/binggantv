@@ -3144,12 +3144,12 @@ func (a *app) refuseSplitLocalOrigin(s *splitWindowState, idx int) {
 // engine. allowLocal reports whether any authorized target needs local access.
 func (a *app) splitSlotLocalOriginGate(cfg *model.Config, ch model.Channel, cfgID, rawURL string, trustedLocal bool) (allowLocal, refused bool) {
 	check := func(u string) (local, ok bool) {
-		u = strings.TrimSpace(u)
+		u = normalizePlaybackRawURL(u)
 		if u == "" || isBuiltInNetworkStreamURL(u) {
 			return false, true
 		}
 		// Picker provenance authorizes the selected file only.
-		trustedTarget := trustedLocal && u == strings.TrimSpace(ch.URL())
+		trustedTarget := trustedLocal && u == channelRawURL(ch)
 		allowed := a.allowsLocalFileOrigin(cfgID, cfg, ch, u, false, "", localFileLaunchSplit, trustedTarget)
 		return allowed, allowed
 	}
@@ -3176,7 +3176,7 @@ func (a *app) splitSlotStreamOptions(cfg *model.Config, ch model.Channel, rawURL
 func (a *app) splitSlotStreamOptionsForRoute(cfg *model.Config, ch model.Channel, rawURL string, slot *splitSlot) (player.StreamOptions, error) {
 	playURL, fusionAudioURL, fusion := fusionCastStreamURLs(ch)
 	if !fusion || playURL == "" {
-		playURL = rawURL
+		playURL = normalizePlaybackRawURL(rawURL)
 	}
 	cfgID := ""
 	if cfg != nil {

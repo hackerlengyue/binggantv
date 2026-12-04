@@ -30,6 +30,8 @@ const (
 	KeyStalkerSeries     = "stalker-series"
 	KeySourceProxyID     = "source-proxy-id"
 	KeySourceDirectProxy = "source-direct-proxy"
+	KeySourceConfigID    = "source-config-id"
+	KeySourceEntryID     = "source-entry-id"
 	KeyMergeSourceID     = "merge-source-id"
 	KeyXtreamServer      = "xtream-server"
 	KeyXtreamUser        = "xtream-user"
@@ -165,9 +167,15 @@ type ConfigDeepLink struct {
 	UserAgentLiteral bool
 	Referer          string
 	Headers          string
+	// SensitiveHeaders holds validated Authorization and Cookie headers carried by
+	// a play deep link. They are deliberately kept out of Headers so callers that
+	// read Headers directly cannot apply them silently; opening playback must
+	// obtain explicit recipient confirmation first.
+	SensitiveHeaders string
 
 	// Optional add-config prefill flags carried by the link (APTV Ch. 4.10).
 	Proxy           string // HTTP/SOCKS5 proxy URL for this config
+	HasProxy        bool   // whether the link supplied a non-empty proxy parameter
 	AutoRefresh     bool   // refresh the source automatically when it is opened
 	RefreshInterval int    // refresh interval in minutes (0 = leave the default)
 	DisablePreview  bool   // never fetch preview images for this config
@@ -179,6 +187,42 @@ type ConfigDeepLink struct {
 	HasAutoRefresh    bool
 	HasDisablePreview bool
 	HasDisableDelay   bool
+}
+
+// SensitiveHeaderNames returns the deduplicated header names present in
+// SensitiveHeaders in their appearance order.
+func (dl *ConfigDeepLink) SensitiveHeaderNames() []string {
+	if dl == nil || strings.TrimSpace(dl.SensitiveHeaders) == "" {
+		return nil
+	}
+	var names []string
+	seen := make(map[string]struct{}, 2)
+	for line := range strings.SplitSeq(dl.SensitiveHeaders, "\n") {
+		name, _, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		name = strings.TrimSpace(name)
+		lower := strings.ToLower(name)
+		if name == "" {
+			continue
+		}
+		if _, dup := seen[lower]; dup {
+			continue
+		}
+		seen[lower] = struct{}{}
+		names = append(names, name)
+	}
+	return names
+}
+
+// PlayRequiresConfirmation reports whether opening a play deep link requires
+// explicit recipient confirmation before applying link-supplied credentials or proxy.
+func (dl *ConfigDeepLink) PlayRequiresConfirmation() bool {
+	if dl == nil || dl.Action != "play" {
+		return false
+	}
+	return strings.TrimSpace(dl.SensitiveHeaders) != "" || strings.TrimSpace(dl.Proxy) != ""
 }
 
 // ErrUnknownDeepLinkAction identifies a deep link with an unsupported action.
@@ -243,6 +287,8 @@ func ParseDeepLink(rawURL string) (*ConfigDeepLink, error) {
 	if len(title) > maxDeepLinkTitleBytes || len(ua) > maxDeepLinkUABytes || len(referer) > maxDeepLinkRefererBytes {
 		return nil, errors.New("无效深链地址：参数长度超过上限")
 	}
+	safeHeaders, sensitiveHeaders := sanitizeDeepLinkHeadersWithSensitive(strings.Join(q["headers"], "\n"))
+	rawProxy := strings.TrimSpace(firstQuery(q, "proxy", "httpProxy", "http_proxy", "socks5", "socks5Proxy", "socks5_proxy"))
 	dl := &ConfigDeepLink{
 		Action:          action,
 		Title:           title,
@@ -253,8 +299,9 @@ func ParseDeepLink(rawURL string) (*ConfigDeepLink, error) {
 		EPGURL:          strings.TrimSpace(firstQuery(q, "epg", "epgUrl", "epg_url")),
 		UserAgent:       sanitizeDeepLinkHeaderValue(ua),
 		Referer:         sanitizeDeepLinkHeaderValue(referer),
-		Headers:         sanitizeDeepLinkHeaders(strings.Join(q["headers"], "\n")),
-		Proxy:           strings.TrimSpace(firstQuery(q, "proxy", "httpProxy", "http_proxy", "socks5", "socks5Proxy", "socks5_proxy")),
+		Headers:         safeHeaders,
+		Proxy:           rawProxy,
+		HasProxy:        rawProxy != "",
 		AutoRefresh:     parseDeepLinkBool(firstQuery(q, "auto_refresh", "autoRefresh", "auto-refresh")),
 		RefreshInterval: parseDeepLinkMinutes(firstQuery(q, "refresh_interval", "refreshInterval", "refresh-interval")),
 		DisablePreview:  parseDeepLinkBool(firstQuery(q, "disable_preview", "disablePreview", "disable-preview", "no_preview", "noPreview")),
@@ -272,6 +319,7 @@ func ParseDeepLink(rawURL string) (*ConfigDeepLink, error) {
 	case action == "play" || typeParam == "play":
 		dl.Action = "play"
 		dl.UserAgentLiteral = parseDeepLinkBool(firstQuery(q, "ua_literal"))
+		dl.SensitiveHeaders = sensitiveHeaders
 		if dl.URL == "" {
 			return nil, errors.New("深链缺少播放地址 url")
 		}
@@ -300,10 +348,21 @@ func ParseDeepLink(rawURL string) (*ConfigDeepLink, error) {
 	if !validDeepLinkEndpoint(dl.EPGURL, "http", "https") {
 		dl.EPGURL = ""
 	}
-	if !validDeepLinkEndpoint(dl.Proxy, "http", "https", "socks5", "socks5h") {
+	if !validDeepLinkProxyEndpoint(dl.Proxy) {
 		dl.Proxy = ""
 	}
 	return dl, nil
+}
+
+func validDeepLinkProxyEndpoint(raw string) bool {
+	if !validDeepLinkEndpoint(raw, "http", "https", "socks5", "socks5h") {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return (u.Path == "" || u.Path == "/") && u.RawPath == "" && u.RawQuery == "" && !u.ForceQuery && u.Fragment == "" && u.Opaque == ""
 }
 
 func validDeepLinkEndpoint(raw string, allowedSchemes ...string) bool {
@@ -446,9 +505,31 @@ const (
 	maxDeepLinkHeaderBytes = 4096
 )
 
-// deepLinkForbiddenHeaders are dropped at the parser boundary. A deep link decides where a
-// request goes, so it must not be able to set Host, supply credentials (Authorization, Cookie,
-// proxy auth) or rewire the connection (hop-by-hop headers, Connection, Content-Length).
+// deepLinkHardForbiddenHeaders are unconditionally dropped at the parser boundary.
+// A deep link decides where a request goes, so it must never set Host, proxy auth,
+// or connection/framing headers.
+var deepLinkHardForbiddenHeaders = map[string]struct{}{
+	"host":                {},
+	"proxy-authorization": {},
+	"content-length":      {},
+	"transfer-encoding":   {},
+	"connection":          {},
+	"keep-alive":          {},
+	"proxy-connection":    {},
+	"te":                  {},
+	"trailer":             {},
+	"upgrade":             {},
+}
+
+// deepLinkConfirmationHeaders are credential headers that are never placed into
+// ConfigDeepLink.Headers; for play deep links they are quarantined into
+// ConfigDeepLink.SensitiveHeaders and require explicit recipient confirmation.
+var deepLinkConfirmationHeaders = map[string]struct{}{
+	"authorization": {},
+	"cookie":        {},
+}
+
+// deepLinkForbiddenHeaders are dropped from ConfigDeepLink.Headers at the parser boundary.
 var deepLinkForbiddenHeaders = map[string]struct{}{
 	"host":                {},
 	"authorization":       {},
@@ -462,6 +543,20 @@ var deepLinkForbiddenHeaders = map[string]struct{}{
 	"te":                  {},
 	"trailer":             {},
 	"upgrade":             {},
+}
+
+// IsDeepLinkHardForbiddenHeader reports whether a header is unconditionally
+// rejected by deep-link parsing even after recipient confirmation.
+func IsDeepLinkHardForbiddenHeader(name string) bool {
+	_, ok := deepLinkHardForbiddenHeaders[strings.ToLower(strings.TrimSpace(name))]
+	return ok
+}
+
+// IsDeepLinkConfirmationHeader reports whether a header (Authorization or Cookie)
+// is quarantined for explicit recipient confirmation on play deep links.
+func IsDeepLinkConfirmationHeader(name string) bool {
+	_, ok := deepLinkConfirmationHeaders[strings.ToLower(strings.TrimSpace(name))]
+	return ok
 }
 
 // Deep links reject every control byte in header values, including HTAB, which
@@ -478,9 +573,19 @@ func sanitizeDeepLinkHeaderValue(v string) string {
 // name or value, control bytes, or one of deepLinkForbiddenHeaders are dropped whole rather
 // than rewritten, so a rejected line never leaves a fragment behind.
 func sanitizeDeepLinkHeaders(raw string) string {
+	safe, _ := sanitizeDeepLinkHeadersWithSensitive(raw)
+	return safe
+}
+
+func sanitizeDeepLinkHeadersWithSensitive(raw string) (string, string) {
+	const maxSensitiveHeaders = 4
 	var headers strings.Builder
+	var sensitive strings.Builder
 	count := 0
-	for raw != "" && count < maxDeepLinkHeaders {
+	safeFull := false
+	sensCount := 0
+	sensFull := false
+	for raw != "" && (!safeFull || !sensFull) {
 		line, rest, separated := strings.Cut(raw, "\n")
 		raw = rest
 		if separated {
@@ -494,11 +599,38 @@ func sanitizeDeepLinkHeaders(raw string) string {
 		if !ok || !httpguts.ValidHeaderFieldName(name) {
 			continue
 		}
-		if _, forbidden := deepLinkForbiddenHeaders[strings.ToLower(name)]; forbidden {
+		lowerName := strings.ToLower(name)
+		if _, hardForbidden := deepLinkHardForbiddenHeaders[lowerName]; hardForbidden {
 			continue
 		}
 		value = sanitizeDeepLinkHeaderValue(value)
 		if value == "" {
+			continue
+		}
+		if _, confirmOnly := deepLinkConfirmationHeaders[lowerName]; confirmOnly {
+			if sensFull || sensCount >= maxSensitiveHeaders {
+				sensFull = true
+				continue
+			}
+			separatorBytes := 0
+			if sensCount > 0 {
+				separatorBytes = 1
+			}
+			if sensitive.Len()+separatorBytes+len(name)+len(": ")+len(value) > maxDeepLinkHeaderBytes {
+				sensFull = true
+				continue
+			}
+			if sensCount > 0 {
+				sensitive.WriteByte('\n')
+			}
+			sensitive.WriteString(name)
+			sensitive.WriteString(": ")
+			sensitive.WriteString(value)
+			sensCount++
+			continue
+		}
+		if safeFull || count >= maxDeepLinkHeaders {
+			safeFull = true
 			continue
 		}
 		separatorBytes := 0
@@ -506,7 +638,8 @@ func sanitizeDeepLinkHeaders(raw string) string {
 			separatorBytes = 1
 		}
 		if headers.Len()+separatorBytes+len(name)+len(": ")+len(value) > maxDeepLinkHeaderBytes {
-			break
+			safeFull = true
+			continue
 		}
 		if count > 0 {
 			headers.WriteByte('\n')
@@ -516,7 +649,7 @@ func sanitizeDeepLinkHeaders(raw string) string {
 		headers.WriteString(value)
 		count++
 	}
-	return headers.String()
+	return headers.String(), sensitive.String()
 }
 
 // stripDeepLinkControls removes raw C0 control bytes (0x00–0x1F) and DEL (0x7F) from a
@@ -567,6 +700,38 @@ var sharedStreamSchemes = []string{
 	"http", "https", "rtp", "rtsp", "rtsps", "rtmp", "rtmps", "udp", "mms", "mmsh", "mmst", "srt",
 }
 
+// ShareDeepLinkReport captures the generated deep link alongside an accurate
+// accounting of settings that were omitted, unsupported on open, or require
+// explicit recipient confirmation.
+type ShareDeepLinkReport struct {
+	URL                       string
+	OmittedHeaders            []string
+	UnsupportedHeaders        []string
+	ConfirmationHeaders       []string
+	OmittedURLCredentials     bool
+	OmittedAccountCredentials bool
+	OmittedProxyCredentials   bool
+	ProxyConfirmation         bool
+	ProxyIgnoredOnOpen        bool
+	DirectProxyOmitted        bool
+	InvalidProxyOmitted       bool
+}
+
+// HasNotices reports whether any setting was omitted, unsupported, or requires
+// recipient confirmation on open.
+func (r ShareDeepLinkReport) HasNotices() bool {
+	return len(r.OmittedHeaders) > 0 ||
+		len(r.UnsupportedHeaders) > 0 ||
+		len(r.ConfirmationHeaders) > 0 ||
+		r.OmittedURLCredentials ||
+		r.OmittedAccountCredentials ||
+		r.OmittedProxyCredentials ||
+		r.ProxyConfirmation ||
+		r.ProxyIgnoredOnOpen ||
+		r.DirectProxyOmitted ||
+		r.InvalidProxyOmitted
+}
+
 // FormatConfigDeepLink serializes a config into an aptv:// share link.
 // ConfigTypeLocal, ConfigTypeMerge, ConfigTypeLike and ConfigTypeAll have no
 // public form and are rejected.
@@ -582,15 +747,26 @@ func FormatConfigDeepLink(cfg *Config, includeSecrets bool) (string, error) {
 // URL (resolved by the caller from a named proxy). The proxy userinfo follows
 // the same includeSecrets rule as every other credential.
 func FormatConfigDeepLinkWithProxy(cfg *Config, proxyURL string, includeSecrets bool) (string, error) {
+	rep, err := InspectConfigDeepLinkWithProxy(cfg, proxyURL, includeSecrets)
+	if err != nil {
+		return "", err
+	}
+	return rep.URL, nil
+}
+
+// InspectConfigDeepLinkWithProxy serializes cfg and reports every setting that
+// was omitted or will be ignored when opened.
+func InspectConfigDeepLinkWithProxy(cfg *Config, proxyURL string, includeSecrets bool) (ShareDeepLinkReport, error) {
+	var rep ShareDeepLinkReport
 	if cfg == nil {
-		return "", ErrDeepLinkUnsupportedConfig
+		return rep, ErrDeepLinkUnsupportedConfig
 	}
 	title := strings.TrimSpace(cfg.Title)
 	if title == "" {
 		title = DefaultUntitledChannel
 	}
 	if hasDeepLinkControls(title) {
-		return "", ErrDeepLinkShareInvalid
+		return rep, ErrDeepLinkShareInvalid
 	}
 	q := url.Values{}
 	q.Set("title", title)
@@ -603,16 +779,18 @@ func FormatConfigDeepLinkWithProxy(cfg *Config, proxyURL string, includeSecrets 
 		if includeSecrets {
 			if v := strings.TrimSpace(cfg.Username); v != "" {
 				if hasDeepLinkControls(v) {
-					return "", ErrDeepLinkShareInvalid
+					return rep, ErrDeepLinkShareInvalid
 				}
 				q.Set("username", v)
 			}
 			if v := strings.TrimSpace(cfg.Password); v != "" {
 				if hasDeepLinkControls(v) {
-					return "", ErrDeepLinkShareInvalid
+					return rep, ErrDeepLinkShareInvalid
 				}
 				q.Set("password", v)
 			}
+		} else if strings.TrimSpace(cfg.Username) != "" || strings.TrimSpace(cfg.Password) != "" {
+			rep.OmittedAccountCredentials = true
 		}
 	case ConfigTypeStalker:
 		action = "stalker"
@@ -620,41 +798,87 @@ func FormatConfigDeepLinkWithProxy(cfg *Config, proxyURL string, includeSecrets 
 		if includeSecrets {
 			if mac := strings.TrimSpace(cfg.Password); mac != "" {
 				if hasDeepLinkControls(mac) {
-					return "", ErrDeepLinkShareInvalid
+					return rep, ErrDeepLinkShareInvalid
 				}
 				q.Set("mac", mac)
 			}
+		} else if strings.TrimSpace(cfg.Password) != "" {
+			rep.OmittedAccountCredentials = true
 		}
 	case ConfigTypeBlank:
 		action = "blank"
 	default:
-		return "", ErrDeepLinkUnsupportedConfig
+		return rep, ErrDeepLinkUnsupportedConfig
 	}
+	var hdrMeta shareHeaderExportMeta
 	if cfg.Type != ConfigTypeBlank {
-		if err := setShareConfigSourceFields(q, cfg, includeSecrets); err != nil {
-			return "", err
+		var err error
+		hdrMeta, err = setShareConfigSourceFields(q, cfg, includeSecrets, &rep)
+		if err != nil {
+			return rep, err
 		}
 	}
 	// The parser accepts a proxy prefill on every add shape, so a named-proxy
 	// selection travels with Xtream, Stalker and blank links too.
-	if proxy := shareProxyURL(proxyURL, includeSecrets); proxy != "" {
-		q.Set("proxy", proxy)
+	rawProxy := strings.TrimSpace(proxyURL)
+	if rawProxy != "" {
+		if proxy := shareProxyURL(rawProxy, includeSecrets); proxy != "" {
+			q.Set("proxy", proxy)
+			if !includeSecrets && ShareURLHasEmbeddedSecrets(rawProxy) {
+				rep.OmittedProxyCredentials = true
+			}
+		} else {
+			rep.InvalidProxyOmitted = true
+		}
+	} else if cfg.DirectProxy() {
+		rep.DirectProxyOmitted = true
 	}
-	return finalizeShareDeepLink("aptv://"+action+"?"+encodeShareQuery(q), cfg.Type)
+	out, dl, err := finalizeShareDeepLink("aptv://"+action+"?"+encodeShareQuery(q), cfg.Type)
+	if err != nil {
+		return rep, err
+	}
+	rep.URL = out
+	reconcileShareHeaderReport(&rep, hdrMeta, dl, false)
+	if rawProxy != "" && !rep.InvalidProxyOmitted {
+		if dl.Proxy == "" {
+			rep.InvalidProxyOmitted = true
+		} else {
+			rep.ProxyIgnoredOnOpen = true
+		}
+	}
+	return rep, nil
 }
 
-func setShareConfigSourceFields(q url.Values, cfg *Config, includeSecrets bool) error {
+func setShareConfigSourceFields(q url.Values, cfg *Config, includeSecrets bool, rep *ShareDeepLinkReport) (shareHeaderExportMeta, error) {
 	u, err := shareEndpointURL(cfg.RemoteURL, false, includeSecrets)
 	if err != nil {
-		return err
+		return shareHeaderExportMeta{}, err
+	}
+	if !includeSecrets && ShareURLHasEmbeddedSecrets(cfg.RemoteURL) {
+		rep.OmittedURLCredentials = true
 	}
 	q.Set("url", u)
 	if epg := firstShareEPG(cfg, includeSecrets); epg != "" {
 		q.Set("epg", epg)
 	}
-	ua, referer, headers, err := shareConfigHeaders(cfg.Headers, includeSecrets)
+	if !includeSecrets {
+		if ShareURLHasEmbeddedSecrets(cfg.EPGURL) {
+			rep.OmittedURLCredentials = true
+		} else {
+			for _, candidate := range cfg.URLTvgs {
+				if ShareURLHasEmbeddedSecrets(candidate) {
+					rep.OmittedURLCredentials = true
+					break
+				}
+			}
+		}
+	}
+	ua, referer, headers, meta, err := shareConfigHeaders(cfg.Headers, includeSecrets)
 	if err != nil {
-		return err
+		return shareHeaderExportMeta{}, err
+	}
+	if !includeSecrets && ShareURLHasEmbeddedSecrets(referer) {
+		rep.OmittedURLCredentials = true
 	}
 	setShareHeaderFields(q, ua, referer, headers, includeSecrets)
 	for key, enabled := range map[string]bool{
@@ -671,7 +895,7 @@ func setShareConfigSourceFields(q url.Values, cfg *Config, includeSecrets bool) 
 	if cfg.RefreshInterval > 0 {
 		q.Set("refresh_interval", strconv.Itoa(cfg.RefreshInterval))
 	}
-	return nil
+	return meta, nil
 }
 
 func encodeShareQuery(q url.Values) string {
@@ -682,8 +906,20 @@ func encodeShareQuery(q url.Values) string {
 // Local files, internal-only Stalker commands, fused A/V channels, and
 // channels without a supported network URL are rejected.
 func FormatChannelPlayDeepLink(ch Channel, includeSecrets bool) (string, error) {
+	rep, err := InspectChannelPlayDeepLink(ch, includeSecrets)
+	if err != nil {
+		return "", err
+	}
+	return rep.URL, nil
+}
+
+// InspectChannelPlayDeepLink serializes one channel into an aptv://play link and
+// verifies every emitted header and proxy against ParseDeepLink so callers can
+// accurately surface omitted, unsupported, or confirmation-gated settings.
+func InspectChannelPlayDeepLink(ch Channel, includeSecrets bool) (ShareDeepLinkReport, error) {
+	var rep ShareDeepLinkReport
 	if len(ch) == 0 {
-		return "", ErrDeepLinkUnsupportedChannel
+		return rep, ErrDeepLinkUnsupportedChannel
 	}
 	if strings.TrimSpace(ch[KeyStalkerCmd]) != "" ||
 		strings.TrimSpace(ch[KeyStalkerPortal]) != "" ||
@@ -692,15 +928,18 @@ func FormatChannelPlayDeepLink(ch Channel, includeSecrets bool) (string, error) 
 		strings.TrimSpace(ch[KeyStalkerMAC]) != "" ||
 		strings.TrimSpace(ch[KeyStalkerSeries]) != "" ||
 		shareTruthy(ch[KeyIsFusion]) {
-		return "", ErrDeepLinkUnsupportedChannel
+		return rep, ErrDeepLinkUnsupportedChannel
 	}
 	title := ch.Name()
 	if hasDeepLinkControls(title) {
-		return "", ErrDeepLinkShareInvalid
+		return rep, ErrDeepLinkShareInvalid
 	}
 	u, err := shareEndpointURL(ch.URL(), true, includeSecrets)
 	if err != nil {
-		return "", err
+		return rep, err
+	}
+	if !includeSecrets && ShareURLHasEmbeddedSecrets(ch.URL()) {
+		rep.OmittedURLCredentials = true
 	}
 	q := url.Values{}
 	q.Set("url", u)
@@ -708,24 +947,52 @@ func FormatChannelPlayDeepLink(ch Channel, includeSecrets bool) (string, error) 
 	ua := strings.TrimSpace(ch[KeyHTTPUserAgent])
 	referer := strings.TrimSpace(ch[KeyHTTPReferrer])
 	if hasDeepLinkControls(ua) || hasDeepLinkControls(referer) {
-		return "", ErrDeepLinkShareInvalid
+		return rep, ErrDeepLinkShareInvalid
 	}
-	headers, err := shareHeaderBlock(ch[KeyHTTPHeader], includeSecrets)
+	if !includeSecrets && ShareURLHasEmbeddedSecrets(referer) {
+		rep.OmittedURLCredentials = true
+	}
+	headers, hdrMeta, err := shareHeaderBlock(ch[KeyHTTPHeader], includeSecrets, true)
 	if err != nil {
-		return "", err
+		return rep, err
 	}
 	setShareHeaderFields(q, ua, referer, headers, includeSecrets)
 	if ch[KeyHTTPUserAgentLiteral] == "1" {
 		q.Set("ua_literal", "1")
 	}
-	proxy := strings.TrimSpace(ch[KeyHTTPProxy])
-	if proxy == "" {
-		proxy = strings.TrimSpace(ch[KeySOCKS5Proxy])
+	proxyType, rawProxy := "", strings.TrimSpace(ch[KeySOCKS5Proxy])
+	if rawProxy != "" {
+		proxyType = "SOCKS5"
+	} else if hp := strings.TrimSpace(ch[KeyHTTPProxy]); hp != "" {
+		proxyType = "HTTP"
+		rawProxy = hp
 	}
-	if v := shareProxyURL(proxy, includeSecrets); v != "" {
-		q.Set("proxy", v)
+	if rawProxy != "" {
+		if v := shareProxyURLWithType(proxyType, rawProxy, includeSecrets); v != "" {
+			q.Set("proxy", v)
+			if !includeSecrets && ShareProxyHasEmbeddedSecrets(proxyType, rawProxy) {
+				rep.OmittedProxyCredentials = true
+			}
+		} else {
+			rep.InvalidProxyOmitted = true
+		}
+	} else if strings.TrimSpace(ch[KeySourceDirectProxy]) == "1" {
+		rep.DirectProxyOmitted = true
 	}
-	return finalizeShareDeepLink("aptv://play?"+encodeShareQuery(q), "")
+	out, dl, err := finalizeShareDeepLink("aptv://play?"+encodeShareQuery(q), "")
+	if err != nil {
+		return rep, err
+	}
+	rep.URL = out
+	reconcileShareHeaderReport(&rep, hdrMeta, dl, true)
+	if rawProxy != "" && !rep.InvalidProxyOmitted {
+		if dl.Proxy == "" {
+			rep.InvalidProxyOmitted = true
+		} else {
+			rep.ProxyConfirmation = true
+		}
+	}
+	return rep, nil
 }
 
 // shareEndpointURL validates and normalizes a URL that will travel inside a
@@ -887,18 +1154,70 @@ func RedactXtreamStreamPath(path string) string {
 	return path
 }
 
-func shareProxyURL(raw string, includeSecrets bool) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" || hasDeepLinkControls(raw) {
-		return ""
+// normalizeShareProxyURL normalizes a channel or config proxy address for share
+// link export using the same scheme and validation rules as playback's
+// source.ParseProxyURL: when proxyType is HTTP/HTTPS/SOCKS5/SOCKS5H, bare
+// host:port (or [ipv6]:port) gets that scheme, conflicting protocol families
+// are rejected, and SOCKS5 requires a port.
+func normalizeShareProxyURL(proxyType, raw string) (string, bool) {
+	addr := strings.TrimSpace(raw)
+	if addr == "" || hasDeepLinkControls(addr) || strings.ContainsAny(addr, " \t\r\n") {
+		return "", false
 	}
-	u, err := url.Parse(raw)
-	if err != nil || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
-		return ""
+	pt := strings.ToUpper(strings.TrimSpace(proxyType))
+	full := addr
+	if !strings.Contains(full, "://") {
+		if pt == "" {
+			return "", false
+		}
+		defaultScheme := "http"
+		switch pt {
+		case "HTTPS", "SOCKS5", "SOCKS5H":
+			defaultScheme = strings.ToLower(pt)
+		}
+		full = defaultScheme + "://" + full
 	}
-	switch strings.ToLower(u.Scheme) {
+	u, err := url.Parse(full)
+	if err != nil || u.Host == "" || u.Hostname() == "" || strings.HasSuffix(u.Host, ":") {
+		return "", false
+	}
+	if (u.Path != "" && u.Path != "/") || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+		return "", false
+	}
+	schemeLower := strings.ToLower(u.Scheme)
+	switch schemeLower {
 	case "http", "https", "socks5", "socks5h":
 	default:
+		return "", false
+	}
+	switch pt {
+	case "SOCKS5", "SOCKS5H":
+		if schemeLower != "socks5" && schemeLower != "socks5h" {
+			return "", false
+		}
+	case "HTTP", "HTTPS":
+		if schemeLower != "http" && schemeLower != "https" {
+			return "", false
+		}
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n <= 0 || n > 65535 {
+			return "", false
+		}
+	} else if pt != "" && strings.HasPrefix(schemeLower, "socks5") {
+		return "", false
+	}
+	return u.String(), true
+}
+
+func shareProxyURLWithType(proxyType, raw string, includeSecrets bool) string {
+	norm, ok := normalizeShareProxyURL(proxyType, raw)
+	if !ok {
+		return ""
+	}
+	u, err := url.Parse(norm)
+	if err != nil {
 		return ""
 	}
 	if !includeSecrets {
@@ -907,11 +1226,86 @@ func shareProxyURL(raw string, includeSecrets bool) string {
 	return u.String()
 }
 
+func shareProxyURL(raw string, includeSecrets bool) string {
+	return shareProxyURLWithType("", raw, includeSecrets)
+}
+
+// ShareProxyHasEmbeddedSecrets reports whether a proxy field (bare host:port
+// or full URL) carries embedded credentials that a default share link omits.
+func ShareProxyHasEmbeddedSecrets(proxyType, raw string) bool {
+	norm, ok := normalizeShareProxyURL(proxyType, raw)
+	if !ok {
+		return false
+	}
+	return ShareURLHasEmbeddedSecrets(norm)
+}
+
+type shareHeaderExportMeta struct {
+	emitted     []string
+	omitted     []string
+	unsupported []string
+}
+
+func appendUniqueHeaderName(dst []string, name string) []string {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return dst
+	}
+	for _, existing := range dst {
+		if strings.EqualFold(existing, name) {
+			return dst
+		}
+	}
+	return append(dst, name)
+}
+
+func parseHeaderBlockNames(block string) map[string]struct{} {
+	out := make(map[string]struct{})
+	for line := range strings.SplitSeq(block, "\n") {
+		name, _, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		if key := strings.ToLower(strings.TrimSpace(name)); key != "" {
+			out[key] = struct{}{}
+		}
+	}
+	return out
+}
+
+func reconcileShareHeaderReport(rep *ShareDeepLinkReport, meta shareHeaderExportMeta, dl *ConfigDeepLink, forPlay bool) {
+	for _, name := range meta.omitted {
+		rep.OmittedHeaders = appendUniqueHeaderName(rep.OmittedHeaders, name)
+	}
+	for _, name := range meta.unsupported {
+		rep.UnsupportedHeaders = appendUniqueHeaderName(rep.UnsupportedHeaders, name)
+	}
+	parsedSafe := parseHeaderBlockNames(dl.Headers)
+	parsedSensitive := parseHeaderBlockNames(dl.SensitiveHeaders)
+	for _, name := range meta.emitted {
+		lower := strings.ToLower(strings.TrimSpace(name))
+		if _, ok := parsedSafe[lower]; ok {
+			continue
+		}
+		if forPlay {
+			if _, ok := parsedSensitive[lower]; ok {
+				rep.ConfirmationHeaders = appendUniqueHeaderName(rep.ConfirmationHeaders, name)
+				continue
+			}
+		}
+		if IsDeepLinkHardForbiddenHeader(name) || (!forPlay && IsDeepLinkConfirmationHeader(name)) {
+			rep.UnsupportedHeaders = appendUniqueHeaderName(rep.UnsupportedHeaders, name)
+		} else {
+			rep.OmittedHeaders = appendUniqueHeaderName(rep.OmittedHeaders, name)
+		}
+	}
+}
+
 // shareConfigHeaders extracts User-Agent and Referer (which travel as their
 // own parameters) from a config header map and filters the rest.
-func shareConfigHeaders(headers map[string]string, includeSecrets bool) (ua, referer, block string, err error) {
+func shareConfigHeaders(headers map[string]string, includeSecrets bool) (ua, referer, block string, meta shareHeaderExportMeta, err error) {
 	if len(headers) == 0 {
-		return "", "", "", nil
+		return "", "", "", meta, nil
 	}
 	keys := make([]string, 0, len(headers))
 	for k := range headers {
@@ -931,49 +1325,188 @@ func shareConfigHeaders(headers map[string]string, includeSecrets bool) (ua, ref
 		}
 	}
 	if hasDeepLinkControls(ua) || hasDeepLinkControls(referer) {
-		return "", "", "", ErrDeepLinkShareInvalid
+		return "", "", "", meta, ErrDeepLinkShareInvalid
 	}
-	block, err = formatShareHeaderMap(rest, includeSecrets)
+	block, meta, err = formatShareHeaderMap(rest, includeSecrets, false)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", meta, err
 	}
-	return ua, referer, block, nil
+	return ua, referer, block, meta, nil
 }
 
-// shareHeaderBlock parses the channel's raw "Key: Value" header block and
-// applies the same credential filtering as config headers.
-func shareHeaderBlock(raw string, includeSecrets bool) (string, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return "", nil
+var shareSemicolonValueHeaders = map[string]struct{}{
+	"cookie":                    {},
+	"content-type":              {},
+	"content-disposition":       {},
+	"accept":                    {},
+	"accept-language":           {},
+	"accept-encoding":           {},
+	"cache-control":             {},
+	"link":                      {},
+	"forwarded":                 {},
+	"prefer":                    {},
+	"strict-transport-security": {},
+}
+
+func splitShareHeaderKV(seg string) (string, string, byte, bool) {
+	eqIdx := strings.IndexByte(seg, '=')
+	colIdx := strings.IndexByte(seg, ':')
+	var delim byte
+	idx := -1
+	switch {
+	case eqIdx >= 0 && (colIdx < 0 || eqIdx < colIdx):
+		idx = eqIdx
+		delim = '='
+	case colIdx >= 0:
+		idx = colIdx
+		delim = ':'
+	default:
+		return "", "", 0, false
 	}
-	if hasDeepLinkControls(raw) {
-		// Newlines are the separator here; every other control byte is invalid.
-		raw = strings.ReplaceAll(raw, "\r\n", "\n")
-		if hasDeepLinkControlsExceptNewline(raw) {
-			return "", ErrDeepLinkShareInvalid
+	k := strings.Trim(seg[:idx], " \t")
+	v := strings.Trim(seg[idx+1:], " \t")
+	if k == "" || strings.ContainsAny(k, " \t") {
+		return "", "", 0, false
+	}
+	return k, v, delim, true
+}
+
+func visitShareHeaderLine(line string, visit func(name, value string)) {
+	line = strings.Trim(line, " \t")
+	if line == "" {
+		return
+	}
+	if name, value, delim, ok := splitShareHeaderKV(line); ok && delim == ':' {
+		visit(name, value)
+		return
+	}
+	var name, value string
+	var continuation strings.Builder
+	emit := func() {
+		if continuation.Len() != 0 {
+			value = continuation.String()
+			continuation.Reset()
 		}
+		visit(name, value)
 	}
-	parsed := make(map[string]string)
-	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
-		line = strings.Trim(line, " \t")
-		if line == "" {
+	for line != "" {
+		segment, rest, _ := strings.Cut(line, ";")
+		line = strings.Trim(rest, " \t")
+		segment = strings.Trim(segment, " \t")
+		if segment == "" {
 			continue
 		}
-		name, value, ok := strings.Cut(line, ":")
-		name = strings.TrimSpace(name)
-		value = strings.TrimSpace(value)
-		if !ok || !httpguts.ValidHeaderFieldName(name) || !httpguts.ValidHeaderFieldValue(value) {
-			return "", ErrDeepLinkShareInvalid
+		key, val, _, ok := splitShareHeaderKV(segment)
+		if !ok && name != "" {
+			if continuation.Len() == 0 {
+				continuation.WriteString(value)
+			}
+			continuation.WriteString("; ")
+			continuation.WriteString(segment)
+			continue
 		}
-		parsed[name] = value
+		if name != "" {
+			emit()
+		}
+		if !ok {
+			visit("", segment)
+			continue
+		}
+		name, value = key, val
+		if _, wholeLine := shareSemicolonValueHeaders[strings.ToLower(key)]; wholeLine {
+			if line != "" {
+				if value != "" {
+					value += "; "
+				}
+				value += line
+			}
+			break
+		}
 	}
-	return formatShareHeaderMap(parsed, includeSecrets)
+	if name != "" {
+		emit()
+	}
 }
 
-func formatShareHeaderMap(headers map[string]string, includeSecrets bool) (string, error) {
+func hasDeepLinkControlsExceptNewlineAndTab(s string) bool {
+	for _, r := range s {
+		if r == '\n' || r == '\t' {
+			continue
+		}
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func parseShareHeaderBlockMap(raw string) (map[string]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
+	if hasDeepLinkControlsExceptNewlineAndTab(normalized) {
+		return nil, ErrDeepLinkShareInvalid
+	}
+	parsed := make(map[string]string)
+	keyByLower := make(map[string]string)
+	var parseErr error
+	for _, line := range strings.Split(normalized, "\n") {
+		visitShareHeaderLine(line, func(name, value string) {
+			if parseErr != nil {
+				return
+			}
+			if !httpguts.ValidHeaderFieldName(name) || !httpguts.ValidHeaderFieldValue(value) || hasDeepLinkControls(value) {
+				parseErr = ErrDeepLinkShareInvalid
+				return
+			}
+			lower := strings.ToLower(name)
+			if prev, exists := keyByLower[lower]; exists && prev != name {
+				delete(parsed, prev)
+			}
+			keyByLower[lower] = name
+			parsed[name] = value
+		})
+		if parseErr != nil {
+			return nil, parseErr
+		}
+	}
+	return parsed, nil
+}
+
+// ShareHeaderBlockHasSensitiveHeaders reports whether a channel's raw header
+// block (accepting both ":" and "=" assignments) contains any shareable
+// sensitive header that the opt-in secrets toggle can include.
+func ShareHeaderBlockHasSensitiveHeaders(raw string) bool {
+	parsed, err := parseShareHeaderBlockMap(raw)
+	if err != nil {
+		return false
+	}
+	for name := range parsed {
+		if !IsDeepLinkHardForbiddenHeader(name) && IsSensitiveShareHeader(name) {
+			return true
+		}
+	}
+	return false
+}
+
+// shareHeaderBlock parses the channel's raw header block (accepting both
+// "Key: Value" and "Key=Value" assignments consistent with playback) and
+// applies the same credential filtering as config headers.
+func shareHeaderBlock(raw string, includeSecrets, forPlay bool) (string, shareHeaderExportMeta, error) {
+	var meta shareHeaderExportMeta
+	parsed, err := parseShareHeaderBlockMap(raw)
+	if err != nil || len(parsed) == 0 {
+		return "", meta, err
+	}
+	return formatShareHeaderMap(parsed, includeSecrets, forPlay)
+}
+
+func formatShareHeaderMap(headers map[string]string, includeSecrets, forPlay bool) (string, shareHeaderExportMeta, error) {
+	var meta shareHeaderExportMeta
 	if len(headers) == 0 {
-		return "", nil
+		return "", meta, nil
 	}
 	keys := make([]string, 0, len(headers))
 	for k := range headers {
@@ -982,23 +1515,40 @@ func formatShareHeaderMap(headers map[string]string, includeSecrets bool) (strin
 	sort.Strings(keys)
 	var b strings.Builder
 	count := 0
+	capped := false
 	for _, k := range keys {
 		v := headers[k]
 		if !httpguts.ValidHeaderFieldName(k) || !httpguts.ValidHeaderFieldValue(v) || hasDeepLinkControls(v) {
-			return "", ErrDeepLinkShareInvalid
+			return "", meta, ErrDeepLinkShareInvalid
+		}
+		if IsDeepLinkHardForbiddenHeader(k) {
+			meta.unsupported = appendUniqueHeaderName(meta.unsupported, k)
+			if forPlay {
+				// Never emit hard-forbidden headers (e.g. Proxy-Authorization, Host)
+				// into play links where the receiver cannot apply them.
+				continue
+			}
+			if !includeSecrets {
+				continue
+			}
 		}
 		if !includeSecrets && IsSensitiveShareHeader(k) {
+			meta.omitted = appendUniqueHeaderName(meta.omitted, k)
 			continue
 		}
-		if count >= maxDeepLinkHeaders {
-			break
+		if capped || count >= maxDeepLinkHeaders {
+			capped = true
+			meta.omitted = appendUniqueHeaderName(meta.omitted, k)
+			continue
 		}
 		separator := 0
 		if count > 0 {
 			separator = 1
 		}
 		if b.Len()+separator+len(k)+2+len(v) > maxDeepLinkHeaderBytes {
-			break
+			capped = true
+			meta.omitted = appendUniqueHeaderName(meta.omitted, k)
+			continue
 		}
 		if count > 0 {
 			b.WriteByte('\n')
@@ -1006,9 +1556,10 @@ func formatShareHeaderMap(headers map[string]string, includeSecrets bool) (strin
 		b.WriteString(k)
 		b.WriteString(": ")
 		b.WriteString(v)
+		meta.emitted = appendUniqueHeaderName(meta.emitted, k)
 		count++
 	}
-	return b.String(), nil
+	return b.String(), meta, nil
 }
 
 // IsSensitiveShareHeader reports whether a header name carries authentication
@@ -1077,36 +1628,24 @@ func hasDeepLinkControls(s string) bool {
 	return false
 }
 
-func hasDeepLinkControlsExceptNewline(s string) bool {
-	for _, r := range s {
-		if r == '\n' {
-			continue
-		}
-		if r < 0x20 || r == 0x7f {
-			return true
-		}
-	}
-	return false
-}
-
 // finalizeShareDeepLink rejects control bytes and self-validates the link
 // through the same parser every other app uses. A config link must resolve to
 // the intended config type; play links must resolve to the play action.
-func finalizeShareDeepLink(out string, want ConfigType) (string, error) {
+func finalizeShareDeepLink(out string, want ConfigType) (string, *ConfigDeepLink, error) {
 	if hasDeepLinkControls(out) {
-		return "", ErrDeepLinkShareInvalid
+		return "", nil, ErrDeepLinkShareInvalid
 	}
 	dl, err := ParseDeepLink(out)
 	if err != nil {
-		return "", ErrDeepLinkShareInvalid
+		return "", nil, ErrDeepLinkShareInvalid
 	}
 	if want != "" && dl.Type != want {
-		return "", ErrDeepLinkShareInvalid
+		return "", nil, ErrDeepLinkShareInvalid
 	}
 	if want == "" && dl.Action != "play" {
-		return "", ErrDeepLinkShareInvalid
+		return "", nil, ErrDeepLinkShareInvalid
 	}
-	return out, nil
+	return out, dl, nil
 }
 
 // LimitVODMetadata bounds descriptive provider text shared by ingestion and

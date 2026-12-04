@@ -1522,14 +1522,17 @@ type app struct {
 	updateCheckEndpoint         string // test-only loopback override; empty uses updater.DefaultEndpoint
 	startupUpdateCheckScheduled bool
 	startupUpdateTimer          *time.Timer
-	// aptv:// share-link modal.
-	shareLinkOpen          bool
-	shareLinkCfg           *model.Config
-	shareLinkChannel       model.Channel
-	shareLinkURL           string
-	shareLinkErr           string
-	shareLinkSecretCapable bool
-	shareIncludeSecrets    bool
+	// aptv:// share-link modal and incoming play confirmation.
+	shareLinkOpen           bool
+	shareLinkCfg            *model.Config
+	shareLinkChannel        model.Channel
+	shareLinkURL            string
+	shareLinkErr            string
+	shareLinkReport         model.ShareDeepLinkReport
+	shareLinkSecretCapable  bool
+	shareIncludeSecrets     bool
+	deepLinkPlayConfirmOpen bool
+	deepLinkPlayPending     *pendingDeepLinkPlay
 	proxyTestGen           map[string]uint64
 	proxyTesting           map[string]bool
 	subTestGen             uint64
@@ -1938,6 +1941,7 @@ type app struct {
 	dlnaCastSeek          dlnaCastSeekState
 	testBeforeDLNACast    func(reqID uint64)
 	testBeforeDLNAStop    func(reqID uint64)
+	testDLNARelayFunc     func(opts player.StreamOptions, requireRelay bool) dlna.RelayFunc
 	dlnaRecvAddr          string
 	dlnaRecvErr           string
 	dlnaLastReceivedURL     string
@@ -6292,12 +6296,64 @@ func (a *app) toggleFavorite(ch model.Channel) error {
 	return a.toggleFavoriteFromConfig(ownerCfg, ch)
 }
 
+// stampFavoriteLocalSource records the owning local/blank config ID and source
+// entry identity on a favorite snapshot so Favorites can verify local-file
+// ownership against the live config on playback. Non-local configs have any
+// local-origin tags stripped so they can never authorize local file playback.
+func stampFavoriteLocalSource(cp model.Channel, cfg *model.Config, orig model.Channel) {
+	if cfg == nil {
+		return
+	}
+	clearKeys := func(c model.Channel) {
+		delete(c, model.KeySourceConfigID)
+		delete(c, model.KeySourceEntryID)
+	}
+	if (cfg.Type != model.ConfigTypeLocal && cfg.Type != model.ConfigTypeBlank) ||
+		strings.TrimSpace(cfg.ID) == "" ||
+		source.IsDetachedSourceSnapshot(cfg, orig) {
+		clearKeys(cp)
+		if subs := cp.SubChannels(); len(subs) > 0 {
+			for i := range subs {
+				clearKeys(subs[i])
+			}
+			cp.SetSubChannels(subs)
+		}
+		return
+	}
+	srcCfgID := strings.TrimSpace(cfg.ID)
+	srcEntryID := ""
+	if orig != nil {
+		if strings.TrimSpace(orig[model.KeySourceConfigID]) == srcCfgID {
+			srcEntryID = strings.TrimSpace(orig[model.KeySourceEntryID])
+		}
+		if srcEntryID == "" {
+			srcEntryID = orig.EntryID()
+		}
+	}
+	applyKeys := func(c model.Channel) {
+		c[model.KeySourceConfigID] = srcCfgID
+		if srcEntryID != "" {
+			c[model.KeySourceEntryID] = srcEntryID
+		} else {
+			delete(c, model.KeySourceEntryID)
+		}
+	}
+	applyKeys(cp)
+	if subs := cp.SubChannels(); len(subs) > 0 {
+		for i := range subs {
+			applyKeys(subs[i])
+		}
+		cp.SetSubChannels(subs)
+	}
+}
+
 func (a *app) toggleFavoriteFromConfig(cfg *model.Config, ch model.Channel) error {
 	tr := i18n.Translator(a.settings.language)
 	ch = a.sanitizeDLNARecentlyPlayedChannel(ch)
 	// Snapshot source-config proxy/direct policy, auth headers, and Stalker/Xtream context
 	// onto BOTH primary channel and all alternate routes (Round 17 P1-1 & P2-12).
 	cp := source.SnapshotChannelWithSource(ch, cfg)
+	stampFavoriteLocalSource(cp, cfg, ch)
 	key := cp.RecomputeKey()
 	cp[model.KeyEntryID] = key
 	if a.store != nil && a.hasDispatcher() {

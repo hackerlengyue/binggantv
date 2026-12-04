@@ -25,7 +25,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode"
 	"weak"
 
 	"github.com/egoist/mygo"
@@ -945,14 +944,14 @@ func builtInLocalPlaybackTargetAllowed(raw, goos string) bool {
 // is classified as local. The guard is OS-explicit so POSIX paths such as
 // `/\archive/clip.mp4` are not mistaken for Windows UNC spellings.
 func classifyExternalTarget(rawURL string) (target string, isLocal bool) {
-	trimmed := strings.TrimSpace(rawURL)
-	if trimmed == "" || !player.LocalPlaybackTargetAllowed(trimmed, runtime.GOOS) {
+	norm := normalizePlaybackRawURL(rawURL)
+	if norm == "" || !player.LocalPlaybackTargetAllowed(norm, runtime.GOOS) {
 		return "", false
 	}
-	if isExternalRemoteStreamURL(trimmed) {
-		return trimmed, false
+	if isExternalRemoteStreamURL(norm) {
+		return norm, false
 	}
-	if localPath, ok := fileURLToLocalPath(strings.TrimLeftFunc(rawURL, unicode.IsSpace)); ok {
+	if localPath, ok := fileURLToLocalPath(norm); ok {
 		// A file:// URL naming a routable share host is not a local file: it
 		// makes the player open a network share, which on Windows leaks the
 		// signed-in user's NTLM hash to whoever answers for the name.
@@ -961,10 +960,10 @@ func classifyExternalTarget(rawURL string) (target string, isLocal bool) {
 		}
 		return localPath, true
 	}
-	if strings.HasPrefix(strings.ToLower(trimmed), "file://") {
+	if strings.HasPrefix(strings.ToLower(norm), "file://") {
 		return "", false
 	}
-	return trimmed, true
+	return norm, true
 }
 
 func hasRemoteOrSnapshotProvenance(ch model.Channel) bool {
@@ -983,6 +982,8 @@ func hasRemoteOrSnapshotProvenance(ch model.Channel) bool {
 		model.KeyMergeSourceID,
 		model.KeySourceProxyID,
 		model.KeySourceDirectProxy,
+		model.KeySourceConfigID,
+		model.KeySourceEntryID,
 	} {
 		if strings.TrimSpace(ch[k]) != "" {
 			return true
@@ -999,25 +1000,44 @@ func (a *app) isFavoriteChannel(ch model.Channel) bool {
 	if key != "" && a.favoriteKeys[key] {
 		return true
 	}
-	rawURL := strings.TrimSpace(ch.URL())
+	rawURL := channelRawURL(ch)
+	matchesChan := func(cand model.Channel) bool {
+		if cand == nil {
+			return false
+		}
+		if key != "" && cand.Key() == key {
+			return true
+		}
+		if rawURL != "" && channelRawURL(cand) == rawURL {
+			return true
+		}
+		return false
+	}
 	for _, fav := range a.favorites {
 		if key != "" && fav.Key == key {
 			return true
 		}
-		if rawURL != "" && fav.Channel != nil && strings.TrimSpace(fav.Channel.URL()) == rawURL {
+		if matchesChan(fav.Channel) {
 			return true
+		}
+		if fav.Channel != nil {
+			for _, sub := range fav.Channel.SubChannels() {
+				if matchesChan(sub) {
+					return true
+				}
+			}
 		}
 	}
 	return false
 }
 
 func (a *app) isQuickPlayLocalVideoPath(localPath string) bool {
-	norm := normalizeLocalVideoPath(localPath)
-	if norm == "" {
+	target, ok := exactLocalPlaybackPath(localPath)
+	if !ok || target == "" {
 		return false
 	}
 	for _, rec := range a.localVideoHistory {
-		if normalizeLocalVideoPath(rec.Path) == norm {
+		if localPlaybackTargetMatches(rec.Path, target) {
 			return true
 		}
 	}
@@ -1083,29 +1103,354 @@ func isLocalVideoGroupTitle(group string) bool {
 	return false
 }
 
+// normalizePlaybackRawURL applies the exact whitespace rule that built-in
+// playback, external launchers, and ownership checks all share: network URLs
+// are trimmed, file:// URLs preserve filename spaces, and raw local filesystem
+// paths (absolute or relative, including whitespace-only POSIX filenames) are
+// preserved verbatim.
+func normalizePlaybackRawURL(rawURL string) string {
+	if rawURL == "" {
+		return ""
+	}
+	trimmed := strings.TrimSpace(rawURL)
+	if isBuiltInNetworkStreamURL(trimmed) {
+		return trimmed
+	}
+	leftTrimmed := strings.TrimLeft(rawURL, " \t\r\n")
+	if len(leftTrimmed) >= len("file://") && strings.EqualFold(leftTrimmed[:len("file://")], "file://") {
+		return strings.TrimRight(leftTrimmed, "\r\n")
+	}
+	return rawURL
+}
+
+// channelRawURL reads ch[KeyURL] using normalizePlaybackRawURL so bare local
+// paths and file:// URLs preserve significant filename spaces while network
+// URLs stay trimmed identically to ch.URL().
+func channelRawURL(ch model.Channel) string {
+	if ch == nil {
+		return ""
+	}
+	return normalizePlaybackRawURL(ch[model.KeyURL])
+}
+
+// exactLocalPlaybackPath resolves a local playback target to the exact path
+// spelling that playback hands to the OS, without trimming significant
+// filename whitespace or lexically collapsing ".." across symlinks.
+func exactLocalPlaybackPath(raw string) (string, bool) {
+	u := normalizePlaybackRawURL(raw)
+	if u == "" {
+		return "", false
+	}
+	if p, ok := fileURLToLocalPath(u); ok {
+		return stripWindowsExtendedPrefix(normalizeWindowsLongLocalPath(p, runtime.GOOS)), true
+	}
+	if strings.HasPrefix(strings.ToLower(u), "file:") || isBuiltInNetworkStreamURL(u) {
+		return "", false
+	}
+	return stripWindowsExtendedPrefix(normalizeWindowsLongLocalPath(u, runtime.GOOS)), true
+}
+
+func localPlaybackTargetMatches(candidate, target string) bool {
+	c := normalizePlaybackRawURL(candidate)
+	t := normalizePlaybackRawURL(target)
+	if c == "" || t == "" {
+		return false
+	}
+	cPath, cLocal := exactLocalPlaybackPath(c)
+	tPath, tLocal := exactLocalPlaybackPath(t)
+	if cLocal && tLocal {
+		return cPath != "" && cPath == tPath
+	}
+	if cLocal != tLocal {
+		return false
+	}
+	return c == t
+}
+
+func localConfigChannelOwnsTarget(entry model.Channel, rawURL string) bool {
+	if entry == nil {
+		return false
+	}
+	if localPlaybackTargetMatches(channelRawURL(entry), rawURL) {
+		return true
+	}
+	if fv, fa, ok := fusionCastStreamURLs(entry); ok {
+		if localPlaybackTargetMatches(fv, rawURL) ||
+			localPlaybackTargetMatches(fa, rawURL) {
+			return true
+		}
+	}
+	for _, sub := range entry.SubChannels() {
+		if localPlaybackTargetMatches(channelRawURL(sub), rawURL) {
+			return true
+		}
+		if fv, fa, ok := fusionCastStreamURLs(sub); ok {
+			if localPlaybackTargetMatches(fv, rawURL) ||
+				localPlaybackTargetMatches(fa, rawURL) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func favoriteCheckTarget(ch model.Channel, rawURL string) string {
+	if t := normalizePlaybackRawURL(rawURL); t != "" {
+		return t
+	}
+	if ch == nil {
+		return ""
+	}
+	if u := channelRawURL(ch); u != "" && !isBuiltInNetworkStreamURL(u) {
+		return u
+	}
+	if fv, fa, ok := fusionCastStreamURLs(ch); ok {
+		if fv != "" && !isBuiltInNetworkStreamURL(fv) {
+			return fv
+		}
+		if fa != "" && !isBuiltInNetworkStreamURL(fa) {
+			return fa
+		}
+	}
+	for _, sub := range ch.SubChannels() {
+		if u := channelRawURL(sub); u != "" && !isBuiltInNetworkStreamURL(u) {
+			return u
+		}
+		if fv, fa, ok := fusionCastStreamURLs(sub); ok {
+			if fv != "" && !isBuiltInNetworkStreamURL(fv) {
+				return fv
+			}
+			if fa != "" && !isBuiltInNetworkStreamURL(fa) {
+				return fa
+			}
+		}
+	}
+	if u := channelRawURL(ch); u != "" {
+		return u
+	}
+	if fv := normalizePlaybackRawURL(ch[model.KeyFusionVideo]); fv != "" {
+		return fv
+	}
+	return normalizePlaybackRawURL(ch[model.KeyFusionAudio])
+}
+
+func channelHasLocalTarget(ch model.Channel, rawURL string) bool {
+	if t := normalizePlaybackRawURL(rawURL); t != "" {
+		_, ok := exactLocalPlaybackPath(t)
+		return ok
+	}
+	if ch == nil {
+		return false
+	}
+	if _, ok := exactLocalPlaybackPath(channelRawURL(ch)); ok {
+		return true
+	}
+	if fv, fa, ok := fusionCastStreamURLs(ch); ok {
+		if _, ok := exactLocalPlaybackPath(fv); ok {
+			return true
+		}
+		if _, ok := exactLocalPlaybackPath(fa); ok {
+			return true
+		}
+	}
+	for _, sub := range ch.SubChannels() {
+		if _, ok := exactLocalPlaybackPath(channelRawURL(sub)); ok {
+			return true
+		}
+		if fv, fa, ok := fusionCastStreamURLs(sub); ok {
+			if _, ok := exactLocalPlaybackPath(fv); ok {
+				return true
+			}
+			if _, ok := exactLocalPlaybackPath(fa); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// liveLocalConfigSnapshot returns the current local/blank configuration from
+// the live SQLite store when a store is attached, preventing stale in-memory
+// a.configs caches from authorizing local playback or DLNA casts during an
+// asynchronous delete/edit before the UI callback updates a.configs.
+func (a *app) liveLocalConfigSnapshot(ownerCfg *model.Config) (*model.Config, bool) {
+	if ownerCfg == nil {
+		return nil, false
+	}
+	if ownerCfg.Type != model.ConfigTypeLocal && ownerCfg.Type != model.ConfigTypeBlank {
+		return nil, false
+	}
+	if a.store == nil {
+		return ownerCfg, true
+	}
+	if a.storeRestorePending.Load() {
+		return nil, false
+	}
+	fresh, err := a.store.GetConfig(ownerCfg.ID)
+	if err != nil || fresh == nil {
+		return nil, false
+	}
+	fresh.NormalizeDefaults()
+	if fresh.Type != model.ConfigTypeLocal && fresh.Type != model.ConfigTypeBlank {
+		return nil, false
+	}
+	return fresh, true
+}
+
+func verifyLocalConfigChannelsOwnFavorite(ownerCfg *model.Config, ch model.Channel, rawURL string) bool {
+	if ownerCfg == nil || ch == nil {
+		return false
+	}
+	if ownerCfg.Type != model.ConfigTypeLocal && ownerCfg.Type != model.ConfigTypeBlank {
+		return false
+	}
+	if strings.TrimSpace(ch[model.KeyMergeSourceID]) != "" {
+		return false
+	}
+	if source.IsDetachedSourceSnapshot(ownerCfg, ch) {
+		return false
+	}
+	checkTarget := favoriteCheckTarget(ch, rawURL)
+	if checkTarget == "" {
+		return false
+	}
+	srcEntryID := strings.TrimSpace(ch[model.KeySourceEntryID])
+	chKey := ch.Key()
+	for _, entry := range ownerCfg.Channels {
+		matched := false
+		if srcEntryID != "" && entry.EntryID() == srcEntryID {
+			matched = true
+		}
+		if !matched && chKey != "" {
+			if entry.Key() == chKey || source.SnapshotChannelWithSource(entry, ownerCfg).RecomputeKey() == chKey {
+				matched = true
+			} else {
+				for _, sub := range entry.SubChannels() {
+					if sub.Key() == chKey || source.SnapshotChannelWithSource(sub, ownerCfg).RecomputeKey() == chKey {
+						matched = true
+						break
+					}
+				}
+			}
+		}
+		if !matched {
+			continue
+		}
+		if localConfigChannelOwnsTarget(entry, checkTarget) {
+			return true
+		}
+	}
+	return false
+}
+
+// verifyLocalConfigOwnsFavorite verifies against the live store that ownerCfg
+// is an active local or blank configuration that still contains an entry
+// matching ch's identity and referencing the exact local target rawURL.
+func (a *app) verifyLocalConfigOwnsFavorite(ownerCfg *model.Config, ch model.Channel, rawURL string) bool {
+	liveCfg, ok := a.liveLocalConfigSnapshot(ownerCfg)
+	if !ok {
+		return false
+	}
+	return verifyLocalConfigChannelsOwnFavorite(liveCfg, ch, rawURL)
+}
+
+// findLegacyFavoriteLocalConfigID upgrades pre-tag favorites (rows saved
+// without KeySourceConfigID) by scanning live local/blank configurations in
+// the store to verify active ownership of ch's exact local target. Detached,
+// forged, or remote-only favorites always return "".
+func (a *app) findLegacyFavoriteLocalConfigID(ch model.Channel, rawURL string) string {
+	if ch == nil || strings.TrimSpace(ch[model.KeySourceConfigID]) != "" || strings.TrimSpace(ch[model.KeyMergeSourceID]) != "" {
+		return ""
+	}
+	if !channelHasLocalTarget(ch, rawURL) {
+		return ""
+	}
+	for _, cfg := range a.configs {
+		if cfg == nil || (cfg.Type != model.ConfigTypeLocal && cfg.Type != model.ConfigTypeBlank) {
+			continue
+		}
+		if a.verifyLocalConfigOwnsFavorite(cfg, ch, rawURL) {
+			return cfg.ID
+		}
+	}
+	return ""
+}
+
+// verifiedFavoriteLocalConfigID resolves a favorite's owning local/blank config
+// ID only when it references a local target and that config still exists in
+// the live store and still references the favorite's playback target.
+func (a *app) verifiedFavoriteLocalConfigID(ch model.Channel) string {
+	if ch == nil || !channelHasLocalTarget(ch, "") {
+		return ""
+	}
+	if srcCfgID := strings.TrimSpace(ch[model.KeySourceConfigID]); srcCfgID != "" {
+		ownerCfg := a.findConfigByID(srcCfgID)
+		if !a.verifyLocalConfigOwnsFavorite(ownerCfg, ch, "") {
+			return ""
+		}
+		return ownerCfg.ID
+	}
+	return a.findLegacyFavoriteLocalConfigID(ch, "")
+}
+
 func (a *app) allowsLocalFileOrigin(cfgID string, cfg *model.Config, ch model.Channel, rawURL string, isLookback bool, stalkerCmd string, launchCtx localFileLaunchContext, trustedLocal bool) bool {
 	if isLookback || stalkerCmd != "" {
 		return false
 	}
+	normRaw := normalizePlaybackRawURL(rawURL)
+	if normRaw == "" || isBuiltInNetworkStreamURL(normRaw) {
+		return false
+	}
+	if srcCfgID := strings.TrimSpace(ch[model.KeySourceConfigID]); srcCfgID != "" {
+		ownerCfg := a.findConfigByID(srcCfgID)
+		if cfg != nil && (ownerCfg == nil || cfg.ID != ownerCfg.ID) {
+			return false
+		}
+		if cfg == nil && strings.TrimSpace(cfgID) != "" && strings.TrimSpace(cfgID) != srcCfgID {
+			return false
+		}
+		return a.verifyLocalConfigOwnsFavorite(ownerCfg, ch, normRaw)
+	}
 	if cfg != nil {
-		return (cfg.Type == model.ConfigTypeLocal || cfg.Type == model.ConfigTypeBlank) &&
-			!source.IsDetachedSourceSnapshot(cfg, ch)
+		if (cfg.Type != model.ConfigTypeLocal && cfg.Type != model.ConfigTypeBlank) ||
+			source.IsDetachedSourceSnapshot(cfg, ch) {
+			return false
+		}
+		if a.isFavoriteChannel(ch) {
+			return a.verifyLocalConfigOwnsFavorite(cfg, ch, normRaw)
+		}
+		if a.store != nil {
+			liveCfg, ok := a.liveLocalConfigSnapshot(cfg)
+			if !ok {
+				return false
+			}
+			return verifyLocalConfigChannelsOwnFavorite(liveCfg, ch, normRaw)
+		}
+		if len(cfg.Channels) > 0 {
+			return verifyLocalConfigChannelsOwnFavorite(cfg, ch, normRaw)
+		}
+		return true
 	}
 	// Missing/deleted config ID (e.g. stale Recently Played entry): fail closed.
 	if strings.TrimSpace(cfgID) != "" {
 		return false
 	}
+	localPath, isFileURL := fileURLToLocalPath(normRaw)
+	// Explicit local-file provenance from Quick Play Local tab, picker, or OS OnOpenFile
+	// authorizes opening this local file even if the user also favorited it.
+	if isFileURL && trustedLocal && !hasRemoteOrSnapshotProvenance(ch) {
+		return true
+	}
+	// Legacy favorites saved before source-config tagging may still play when
+	// a live local/blank configuration currently owns the exact local target.
+	if a.isFavoriteChannel(ch) {
+		return a.findLegacyFavoriteLocalConfigID(ch, normRaw) != ""
+	}
 	// Bare local paths without a known local/blank config are never allowed.
-	localPath, isFileURL := fileURLToLocalPath(rawURL)
 	if !isFileURL {
 		return false
 	}
-	// Explicit local-file provenance from Quick Play Local tab, picker, or OS OnOpenFile
-	// authorizes opening this local file even if the user also favorited it.
-	if trustedLocal && !hasRemoteOrSnapshotProvenance(ch) {
-		return true
-	}
-	if hasRemoteOrSnapshotProvenance(ch) || a.isFavoriteChannel(ch) || a.hasNonLocalRecentEntry(ch) {
+	if hasRemoteOrSnapshotProvenance(ch) || a.hasNonLocalRecentEntry(ch) {
 		return false
 	}
 	// Explicit local video opened from Quick Play's local file picker/history.
@@ -1114,7 +1459,7 @@ func (a *app) allowsLocalFileOrigin(cfgID string, cfg *model.Config, ch model.Ch
 	}
 	// OS file opens and drops create standalone channels for the selected file.
 	if isLocalVideoGroupTitle(ch[model.KeyGroupTitle]) &&
-		strings.TrimSpace(rawURL) == strings.TrimSpace(ch.URL()) &&
+		normRaw == channelRawURL(ch) &&
 		len(ch.SubChannels()) == 0 && !a.isChannelInNonLocalConfig(ch) {
 		return true
 	}
@@ -1218,7 +1563,7 @@ func (a *app) buildCurrentExternalPlayerMenu(m *ui.Menu) {
 }
 
 func (a *app) launchChannelInExternal(cfgID string, ch model.Channel, kind player.ExternalPlayerKind) {
-	a.launchChannelInExternalWithTarget(cfgID, ch, ch.URL(), false, kind)
+	a.launchChannelInExternalWithTarget(cfgID, ch, channelRawURL(ch), false, kind)
 }
 
 func isSplitFusionChannel(ch model.Channel) bool {
@@ -1267,7 +1612,7 @@ func (a *app) launchChannelInExternalWithTarget(cfgID string, policyCh model.Cha
 	if !isLookback {
 		stalkerCmd, _, _, _, _ = a.stalkerParamsForChannel(cfg, policyCh)
 	}
-	rawTarget := targetURL
+	rawTarget := normalizePlaybackRawURL(targetURL)
 	target, isLocal := classifyExternalTarget(rawTarget)
 	if target == "" {
 		a.setNotice(i18n.T(a.settings.language, "当前频道缺少直连播放地址，请使用内置播放器播放"), true)
@@ -1275,7 +1620,7 @@ func (a *app) launchChannelInExternalWithTarget(cfgID string, policyCh model.Cha
 	}
 	if isLocal {
 		trustedLocal := a.player.trustedLocalFile && a.player.activeRoute == 0 && a.player.channel != nil && !isLookback &&
-			strings.TrimSpace(a.activePlayerURL()) == strings.TrimSpace(rawTarget)
+			normalizePlaybackRawURL(a.activePlayerURL()) == rawTarget
 		if !a.allowsLocalFileOrigin(cfgID, cfg, policyCh, rawTarget, isLookback, stalkerCmd, localFileLaunchExplicitExternal, trustedLocal) {
 			a.setNotice(i18n.T(a.settings.language, "远程直播源不允许访问本地文件路径"), true)
 			return
@@ -1374,8 +1719,8 @@ func fusionCastStreamURLs(ch model.Channel) (videoURL, audioURL string, ok bool)
 	if ch == nil {
 		return "", "", false
 	}
-	videoURL = strings.TrimSpace(ch[model.KeyFusionVideo])
-	audioURL = strings.TrimSpace(ch[model.KeyFusionAudio])
+	videoURL = normalizePlaybackRawURL(ch[model.KeyFusionVideo])
+	audioURL = normalizePlaybackRawURL(ch[model.KeyFusionAudio])
 	if strings.TrimSpace(ch[model.KeyIsFusion]) != "1" && (videoURL == "" || audioURL == "") {
 		return "", "", false
 	}
@@ -1507,9 +1852,9 @@ func (a *app) openPlayerChannelWithProvenance(cfgID string, ch model.Channel, pl
 		a.setInfoNotice(a.trPlayer("融合频道包含独立音视频流，已切换到内置播放器"))
 	} else if a.settings.defaultPlayer == "IINA" && strings.TrimSpace(ch[model.KeyForceBuiltinPlayer]) != "1" &&
 		!dlnaChannelHasCastProvenance(ch) &&
-		a.hasDispatcher() && strings.TrimSpace(ch.URL()) != "" && stalkerCmdForExternal == "" {
+		a.hasDispatcher() && channelRawURL(ch) != "" && stalkerCmdForExternal == "" {
 		cfg := cfgForExternal
-		rawTarget := ch.URL()
+		rawTarget := channelRawURL(ch)
 		target, isLocal := classifyExternalTarget(rawTarget)
 		if target == "" {
 			a.setNotice(i18n.T(a.settings.language, "当前频道缺少直连播放地址，请使用内置播放器播放"), true)
@@ -3026,11 +3371,7 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 	if a.player.lookback != nil && strings.TrimSpace(a.player.lookback.CatchupURL) != "" {
 		rawURL = a.player.lookback.CatchupURL
 	}
-	if strings.TrimSpace(rawURL) == "" {
-		rawURL = ""
-	} else if !isWindowsDrivePath(rawURL) && !strings.HasPrefix(rawURL, "/") && !strings.HasPrefix(rawURL, `\\`) {
-		rawURL = strings.TrimSpace(rawURL)
-	}
+	rawURL = normalizePlaybackRawURL(rawURL)
 
 	cfg := a.findConfigByID(a.player.configID)
 	activeCh := a.activeRouteChannel()
@@ -3160,10 +3501,11 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 		// Both members are playlist metadata. For a configless channel, an
 		// authorized local route is also required before consulting local provenance.
 		resolveFusionTarget := func(target string) (resolved string, local, ok bool) {
+			target = normalizePlaybackRawURL(target)
 			if isBuiltInNetworkStreamURL(target) {
 				return target, false, true
 			}
-			trustedTarget := trustedRoute && target == strings.TrimSpace(rawURL)
+			trustedTarget := trustedRoute && target == rawURL
 			if (cfg == nil && !routeIsLocal) || !a.allowsLocalFileOrigin(a.player.configID, cfg, activeCh, target, false, stalkerCmd, localFileLaunchBuiltIn, trustedTarget) {
 				return "", false, false
 			}
@@ -3181,7 +3523,7 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 			target = normalizeWindowsLongLocalPath(target, runtime.GOOS)
 			return target, true, true
 		}
-		if fv := strings.TrimSpace(activeCh[model.KeyFusionVideo]); fv != "" {
+		if fv := normalizePlaybackRawURL(activeCh[model.KeyFusionVideo]); fv != "" {
 			var ok bool
 			playTarget, isFile, ok = resolveFusionTarget(fv)
 			if !ok {
@@ -3189,7 +3531,7 @@ func (a *app) preparePlayerPlaybackAttempt(restarting, alreadyDetached bool, ini
 				return ""
 			}
 		}
-		if fa := strings.TrimSpace(activeCh[model.KeyFusionAudio]); fa != "" {
+		if fa := normalizePlaybackRawURL(activeCh[model.KeyFusionAudio]); fa != "" {
 			var ok bool
 			fusionAudioURL, fusionAudioLocal, ok = resolveFusionTarget(fa)
 			if !ok {
@@ -8571,14 +8913,155 @@ func dlnaRelayFunc(lanSrv *player.RelayServer, opts player.StreamOptions, requir
 	}
 }
 
+// localPathToCastFileURL encodes a verified local filesystem path as a file://
+// URL for dlna.ResolveCastURL without lexically collapsing ".." segments or
+// trimming significant trailing filename spaces. Relative paths are resolved
+// against the current working directory directly; failure to resolve fails closed.
+func localPathToCastFileURL(localPath string) (string, error) {
+	return localPathToCastFileURLWithEnv(localPath, runtime.GOOS, os.Getwd, os.Getenv)
+}
+
+func localPathToCastFileURLWithWD(localPath, goos string, getwd func() (string, error)) (string, error) {
+	return localPathToCastFileURLWithEnv(localPath, goos, getwd, nil)
+}
+
+func isWindowsDriveAbs(p string) bool {
+	return isWindowsDrivePath(p) && len(p) >= 3 && (p[2] == '\\' || p[2] == '/')
+}
+
+func isWindowsUNCPrefix(p string) bool {
+	return len(p) >= 2 && (p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/')
+}
+
+func windowsUNCVolume(p string) (string, bool) {
+	if !isWindowsUNCPrefix(p) {
+		return "", false
+	}
+	slashed := strings.ReplaceAll(p, `\`, "/")
+	if strings.HasPrefix(slashed, "///") {
+		return "", false
+	}
+	host, afterHost, hasSlash := strings.Cut(slashed[2:], "/")
+	if !hasSlash || host == "" {
+		return "", false
+	}
+	share, _, _ := strings.Cut(afterHost, "/")
+	if share == "" {
+		return "", false
+	}
+	return `\\` + host + `\` + share, true
+}
+
+func encodeWindowsAbsPathToFileURL(p string) (string, error) {
+	if isWindowsUNCPrefix(p) {
+		slashed := strings.ReplaceAll(p, `\`, "/")
+		if strings.HasPrefix(slashed, "///") {
+			return "", errors.New("无效的本地网络共享路径")
+		}
+		host, pathPart, hasSlash := strings.Cut(slashed[2:], "/")
+		if !hasSlash || host == "" || pathPart == "" {
+			return "", errors.New("无效的本地网络共享路径")
+		}
+		return (&url.URL{Scheme: "file", Host: host, Path: "/" + pathPart}).String(), nil
+	}
+	if isWindowsDriveAbs(p) {
+		slashed := strings.ReplaceAll(p, `\`, "/")
+		return (&url.URL{Scheme: "file", Path: "/" + slashed}).String(), nil
+	}
+	return "", errors.New("无法解析为有效的本地绝对路径")
+}
+
+func localPathToCastFileURLWithEnv(localPath, goos string, getwd func() (string, error), getenv func(string) string) (string, error) {
+	p := localPath
+	if goos == "windows" {
+		p = stripWindowsExtendedPrefix(p)
+	}
+	if p == "" {
+		return "", errors.New("本地文件路径为空")
+	}
+	if goos == "windows" {
+		if isWindowsUNCPrefix(p) || isWindowsDriveAbs(p) {
+			return encodeWindowsAbsPathToFileURL(p)
+		}
+		var wd string
+		if getwd != nil {
+			if rawWD, err := getwd(); err == nil && rawWD != "" {
+				wd = stripWindowsExtendedPrefix(rawWD)
+			}
+		}
+		// 1. Rooted path (\clip.mp4 or /clip.mp4): anchor on cwd's drive or UNC share.
+		if strings.HasPrefix(p, `\`) || strings.HasPrefix(p, "/") {
+			if isWindowsDrivePath(wd) {
+				return encodeWindowsAbsPathToFileURL(wd[:2] + p)
+			}
+			if uncVol, ok := windowsUNCVolume(wd); ok {
+				return encodeWindowsAbsPathToFileURL(uncVol + p)
+			}
+			return "", errors.New("无法确定根路径所属驱动器或共享目录")
+		}
+		// 2. Drive-relative path (C:clip.mp4): resolve against same-drive cwd or =X: env var.
+		if isWindowsDrivePath(p) {
+			drive := p[:2]
+			rel := p[2:]
+			driveDir := ""
+			if isWindowsDriveAbs(wd) && strings.EqualFold(wd[:2], drive) {
+				driveDir = wd
+			} else if getenv != nil {
+				if envDir := stripWindowsExtendedPrefix(getenv("=" + strings.ToUpper(drive))); isWindowsDriveAbs(envDir) && strings.EqualFold(envDir[:2], drive) {
+					driveDir = envDir
+				}
+			}
+			if driveDir == "" {
+				return "", errors.New("无法解析驱动器相对路径的工作目录")
+			}
+			if rel == "" {
+				return encodeWindowsAbsPathToFileURL(driveDir)
+			}
+			sep := `\`
+			if strings.HasSuffix(driveDir, `\`) || strings.HasSuffix(driveDir, "/") {
+				sep = ""
+			}
+			return encodeWindowsAbsPathToFileURL(driveDir + sep + rel)
+		}
+		// 3. Plain relative path (media\clip.mp4): anchor on absolute drive or UNC cwd.
+		if wd == "" {
+			return "", errors.New("无法解析本地文件工作目录")
+		}
+		if _, isUNC := windowsUNCVolume(wd); !isWindowsDriveAbs(wd) && !isUNC {
+			return "", errors.New("无法解析本地文件工作目录")
+		}
+		sep := `\`
+		if strings.HasSuffix(wd, `\`) || strings.HasSuffix(wd, "/") {
+			sep = ""
+		}
+		return encodeWindowsAbsPathToFileURL(wd + sep + p)
+	}
+	if !strings.HasPrefix(p, "/") {
+		if getwd == nil {
+			return "", errors.New("无法解析本地文件工作目录")
+		}
+		wd, err := getwd()
+		if err != nil || wd == "" || !strings.HasPrefix(wd, "/") {
+			return "", fmt.Errorf("无法解析本地文件工作目录: %w", err)
+		}
+		if strings.HasSuffix(wd, "/") {
+			p = wd + p
+		} else {
+			p = wd + "/" + p
+		}
+	}
+	return (&url.URL{Scheme: "file", Path: p}).String(), nil
+}
+
 func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 	ctrl := a.dlnaCtrl
 	if ctrl == nil || !a.hasDispatcher() {
 		return
 	}
-	rawURL := a.activePlayerURL()
-	if a.player.lookback != nil && a.player.lookback.CatchupURL != "" {
-		rawURL = a.player.lookback.CatchupURL
+	activeRawURL := normalizePlaybackRawURL(a.activePlayerURL())
+	rawURL := activeRawURL
+	if a.player.lookback != nil && strings.TrimSpace(a.player.lookback.CatchupURL) != "" {
+		rawURL = normalizePlaybackRawURL(a.player.lookback.CatchupURL)
 	}
 	activeCh := a.activeRouteChannel()
 	fusionAudioURL := ""
@@ -8594,6 +9077,64 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 	audioTrack, explicitAudio := a.dlnaCastAudioTarget(fusionAudioURL != "")
 	title := a.player.channel.Name()
 	cfg := a.findConfigByID(a.player.configID)
+	stalkerCmd := ""
+	if a.player.lookback == nil {
+		stalkerCmd, _, _, _, _ = a.stalkerParamsForChannel(cfg, activeCh)
+	}
+	// Re-verify local file ownership against live store state before starting a
+	// new DLNA relay so deleting or editing an owning local config immediately
+	// revokes casting authorization for an already-open favorite or channel.
+	trustedRoute := a.player.trustedLocalFile && a.player.activeRoute == 0
+	isLocal := false
+	refuseLocalCast := func() {
+		a.player.isLocalFile = false
+		a.player.localPath = ""
+		a.player.dlnaStatus.Error = a.trPlayer(remoteLocalPlaybackError)
+		a.setNotice(a.player.dlnaStatus.Error, true)
+	}
+	if rawURL != "" && stalkerCmd == "" && !isBuiltInNetworkStreamURL(rawURL) {
+		trustedTarget := trustedRoute && rawURL == activeRawURL
+		if !a.allowsLocalFileOrigin(a.player.configID, cfg, activeCh, rawURL, a.player.lookback != nil, stalkerCmd, localFileLaunchBuiltIn, trustedTarget) ||
+			!builtInLocalPlaybackTargetAllowed(rawURL, runtime.GOOS) {
+			refuseLocalCast()
+			return
+		}
+		localPath := rawURL
+		if path, ok := fileURLToLocalPath(rawURL); ok {
+			localPath = path
+		}
+		if !builtInLocalPlaybackTargetAllowed(localPath, runtime.GOOS) {
+			refuseLocalCast()
+			return
+		}
+		localPath = normalizeWindowsLongLocalPath(localPath, runtime.GOOS)
+		// Preserve the file:// URL scheme for dlna.ResolveCastURL while
+		// encoding exact filename characters (trailing spaces, literal '%').
+		castFileURL, castURLErr := localPathToCastFileURL(localPath)
+		if castURLErr != nil {
+			refuseLocalCast()
+			return
+		}
+		rawURL = castFileURL
+		isLocal = true
+	}
+	if fusionAudioURL != "" && !isBuiltInNetworkStreamURL(fusionAudioURL) {
+		trustedAudio := trustedRoute && fusionAudioURL == activeRawURL
+		if !a.allowsLocalFileOrigin(a.player.configID, cfg, activeCh, fusionAudioURL, a.player.lookback != nil, stalkerCmd, localFileLaunchBuiltIn, trustedAudio) ||
+			!builtInLocalPlaybackTargetAllowed(fusionAudioURL, runtime.GOOS) {
+			refuseLocalCast()
+			return
+		}
+		if path, ok := fileURLToLocalPath(fusionAudioURL); ok {
+			fusionAudioURL = path
+		}
+		if !builtInLocalPlaybackTargetAllowed(fusionAudioURL, runtime.GOOS) {
+			refuseLocalCast()
+			return
+		}
+		fusionAudioURL = normalizeWindowsLongLocalPath(fusionAudioURL, runtime.GOOS)
+		isLocal = true
+	}
 	castHeaderTarget := activeCh.URL()
 	if strings.TrimSpace(activeCh[model.KeyStalkerCmd]) == "" && strings.TrimSpace(rawURL) != "" {
 		castHeaderTarget = rawURL
@@ -8617,7 +9158,6 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 	}
 	client = a.browserHandoffCookieTransportForClient(client, activeCh)
 	enhanced := a.player.dlnaEnhanced
-	isLocal := a.player.isLocalFile
 	isFinite := isLocal || a.player.lookback.IsFinite(time.Now()) ||
 		(a.player.lookback == nil && a.isCurrentMediaFinite(0))
 	castDur := time.Duration(0)
@@ -8698,6 +9238,7 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 	}
 
 	beforeCast := a.testBeforeDLNACast
+	testRelayFactory := a.testDLNARelayFunc
 	stalkerErrPrefix := a.trPlayer("Stalker 解析投屏地址失败：")
 	lang := i18n.ResolveLanguage(a.settings.language)
 	go func() {
@@ -8787,6 +9328,9 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 		castRelayOptions.Headers = effHdrs
 		castRelayOptions.Referer = effRef
 		relayFn := dlnaRelayFunc(lanSrv, castRelayOptions, requireRelay, lang)
+		if testRelayFactory != nil {
+			relayFn = testRelayFactory(castRelayOptions, requireRelay)
+		}
 		if abortCast() {
 			return
 		}
@@ -9489,7 +10033,7 @@ func (a *app) resolveDLNANextPreload(idx int) (dlnaPreloadTarget, error) {
 	}
 	hasStalkerLink := stalkerCmd != "" && stalkerPortal != "" && stalkerMAC != ""
 
-	t.rawURL = strings.TrimSpace(ch.URL())
+	t.rawURL = channelRawURL(ch)
 	// A fusion entry preloads its fused video stream and relays the independent
 	// audio track, exactly as casting that channel live would.
 	fusionVideoURL, fusionAudioURL, isFusion := fusionCastStreamURLs(ch)
@@ -9504,22 +10048,28 @@ func (a *app) resolveDLNANextPreload(idx int) (dlnaPreloadTarget, error) {
 	trustedEntry := idx < len(trusted) && trusted[idx]
 	allowLocal := false
 	if t.rawURL != "" && stalkerCmd == "" && !isBuiltInNetworkStreamURL(t.rawURL) {
-		trustedTarget := trustedEntry && t.rawURL == strings.TrimSpace(ch.URL())
+		trustedTarget := trustedEntry && t.rawURL == channelRawURL(ch)
 		if !a.allowsLocalFileOrigin(cfgID, cfg, ch, t.rawURL, false, stalkerCmd, localFileLaunchBuiltIn, trustedTarget) ||
 			!builtInLocalPlaybackTargetAllowed(t.rawURL, runtime.GOOS) {
 			return t, errors.New(a.trPlayer(remoteLocalPlaybackError))
 		}
+		localPath := t.rawURL
 		if path, ok := fileURLToLocalPath(t.rawURL); ok {
-			t.rawURL = path
+			localPath = path
 		}
-		if !builtInLocalPlaybackTargetAllowed(t.rawURL, runtime.GOOS) {
+		if !builtInLocalPlaybackTargetAllowed(localPath, runtime.GOOS) {
 			return t, errors.New(a.trPlayer(remoteLocalPlaybackError))
 		}
-		t.rawURL = normalizeWindowsLongLocalPath(t.rawURL, runtime.GOOS)
+		localPath = normalizeWindowsLongLocalPath(localPath, runtime.GOOS)
+		castFileURL, castURLErr := localPathToCastFileURL(localPath)
+		if castURLErr != nil {
+			return t, errors.New(a.trPlayer(remoteLocalPlaybackError))
+		}
+		t.rawURL = castFileURL
 		allowLocal = true
 	}
 	if fusionAudioURL != "" && !isBuiltInNetworkStreamURL(fusionAudioURL) {
-		trustedAudio := trustedEntry && fusionAudioURL == strings.TrimSpace(ch.URL())
+		trustedAudio := trustedEntry && fusionAudioURL == channelRawURL(ch)
 		if !a.allowsLocalFileOrigin(cfgID, cfg, ch, fusionAudioURL, false, stalkerCmd, localFileLaunchBuiltIn, trustedAudio) ||
 			!builtInLocalPlaybackTargetAllowed(fusionAudioURL, runtime.GOOS) {
 			return t, errors.New(a.trPlayer(remoteLocalPlaybackError))
@@ -10487,7 +11037,7 @@ func (a *app) activePlayerURL() string {
 	if idx < 0 || idx >= len(routes) {
 		idx = 0
 	}
-	return routes[idx].URL()
+	return channelRawURL(routes[idx])
 }
 
 func fixedPlayerAspectRatio(index int) float32 {

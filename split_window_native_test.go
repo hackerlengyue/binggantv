@@ -54,7 +54,11 @@ func TestSplitFusionLocalAudioUsesConfigOrigin(t *testing.T) {
 		{"blank", model.ConfigTypeBlank},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := &model.Config{ID: tc.name, Type: tc.kind}
+			cfg := &model.Config{ID: tc.name, Type: tc.kind, Channels: []model.Channel{ch}}
+			cfg.NormalizeDefaults()
+			if err := a.store.SaveConfig(cfg); err != nil {
+				t.Fatalf("SaveConfig(%s): %v", tc.name, err)
+			}
 			opts, err := a.splitSlotStreamOptions(cfg, ch, ch.URL())
 			if tc.kind == model.ConfigTypeRemote {
 				if !errors.Is(err, errSplitLocalOrigin) {
