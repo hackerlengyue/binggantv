@@ -312,16 +312,21 @@ func (x *XtreamClient) FetchLive(ctx context.Context) (*model.PlaylistResult, er
 	epgURL := fmt.Sprintf("%s/xmltv.php?username=%s&password=%s",
 		base, url.QueryEscape(x.Username), url.QueryEscape(x.Password))
 
+	meta := map[string]string{
+		"status":          status,
+		"max_connections": xtreamText(userInfo.Get("max_connections")),
+	}
+	if panelTZ := xtreamPanelTimezone(catchupZone); panelTZ != "" {
+		meta[XtreamTimezoneMetaKey] = panelTZ
+	}
+
 	return &model.PlaylistResult{
 		Channels:   channels,
 		Categories: finalCats,
 		URLTvgs:    []string{epgURL},
 		ExpDate:    expDate,
 		ExtraInfo:  xtreamText(userInfo.Get("message")),
-		MetaData: map[string]string{
-			"status":          status,
-			"max_connections": xtreamText(userInfo.Get("max_connections")),
-		},
+		MetaData:   meta,
 	}, nil
 }
 
@@ -1038,6 +1043,21 @@ func isRestrictedPortalMediaHost(host string) bool {
 // stream extension. Supported values are "ts" and "m3u8"; anything else keeps
 // APTV's default of .ts whenever the panel allows it.
 const XtreamOutputFormatMetaKey = "outputFormat"
+
+// XtreamTimezoneMetaKey is the config metadata key carrying the Xtream panel's
+// resolved timezone (IANA zone name, fixed offset like "+08:00", or "UTC").
+const XtreamTimezoneMetaKey = "timezone"
+
+func xtreamPanelTimezone(catchupZone string) string {
+	catchupZone = strings.TrimSpace(catchupZone)
+	if strings.EqualFold(catchupZone, ":utc") {
+		return "UTC"
+	}
+	if tz, ok := strings.CutPrefix(catchupZone, "|"); ok {
+		return strings.TrimSpace(tz)
+	}
+	return ""
+}
 
 // xtreamOutputFormatFromConfig reads the optional outputFormat override.
 func xtreamOutputFormatFromConfig(cfg *model.Config) string {

@@ -1869,10 +1869,22 @@ func (a *app) findLegacyXtreamOwner(mergeCfg *model.Config, ch model.Channel) *m
 	chKey := ch.Key()
 	det := source.DetectURL(chURL)
 	hasURLCredentials := det.Kind == source.URLKindXtreamChannel
+	savedServer := strings.TrimSpace(ch[model.KeyXtreamServer])
+	savedUser := strings.TrimSpace(ch[model.KeyXtreamUser])
+	savedPass := strings.TrimSpace(ch[model.KeyXtreamPass])
+	hasSavedServer := savedServer != ""
+	hasCreds := hasURLCredentials || savedUser != "" || savedPass != ""
+	credUser, credPass := det.Username, det.Password
+	if savedUser != "" || savedPass != "" {
+		credUser, credPass = savedUser, savedPass
+	}
 	mediaBase := chURL
-	if hasURLCredentials {
+	if hasSavedServer {
+		mediaBase = savedServer
+	} else if hasURLCredentials {
 		mediaBase = det.ServerURL
 	}
+	allowHostOverride := hasURLCredentials && !hasSavedServer
 	mediaOrigin, mediaPrefix := canonicalURLPrefix(mediaBase)
 	mediaURL, _ := url.Parse(mediaBase)
 
@@ -1889,8 +1901,12 @@ func (a *app) findLegacyXtreamOwner(mergeCfg *model.Config, ch model.Channel) *m
 			continue
 		}
 		server := strings.TrimSpace(src.RemoteURL)
-		if server == "" || (hasURLCredentials &&
-			(strings.TrimSpace(src.Username) != det.Username || strings.TrimSpace(src.Password) != det.Password)) {
+		if server == "" || (hasCreds &&
+			(strings.TrimSpace(src.Username) != credUser || strings.TrimSpace(src.Password) != credPass)) {
+			continue
+		}
+		srvOrigin, srvPrefix := canonicalURLPrefix(server)
+		if hasSavedServer && (mediaOrigin == "" || srvOrigin != mediaOrigin || srvPrefix != mediaPrefix) {
 			continue
 		}
 		if len(src.Channels) == 0 && src.ChannelCount > 0 {
@@ -1900,25 +1916,26 @@ func (a *app) findLegacyXtreamOwner(mergeCfg *model.Config, ch model.Channel) *m
 			if chURL != "" && strings.TrimSpace(candidate.URL()) == chURL {
 				return src
 			}
-			if !hasURLCredentials && byKeyMatch == nil && chStreamID != "" && chKey != "" &&
+			if !hasCreds && byKeyMatch == nil && chStreamID != "" && chKey != "" &&
 				strings.TrimSpace(candidate[model.KeyStreamID]) == chStreamID && candidate.Key() == chKey {
 				byKeyMatch = src
 			}
 		}
-		srvOrigin, srvPrefix := canonicalURLPrefix(server)
 		if mediaOrigin == "" || srvOrigin == "" {
 			continue
 		}
 		if srvOrigin == mediaOrigin {
-			if srvPrefix == mediaPrefix || (!hasURLCredentials && strings.HasPrefix(mediaPrefix, srvPrefix+"/")) {
+			if srvPrefix == mediaPrefix || (!hasURLCredentials && !hasSavedServer && strings.HasPrefix(mediaPrefix, srvPrefix+"/")) {
 				prefixMatches++
 				byPrefixMatch = src
 			}
 			continue
 		}
 		// A host or port override in server_info preserves the configured subpath
-		// unless the server explicitly advertises another path.
-		if !hasURLCredentials || srvPrefix != mediaPrefix {
+		// unless the server explicitly advertises another path. Only apply this
+		// fallback when the server was inferred from the playback URL itself, never
+		// when a saved KeyXtreamServer already named the panel origin explicitly.
+		if !allowHostOverride || srvPrefix != mediaPrefix {
 			continue
 		}
 		credMatches++
@@ -1929,15 +1946,15 @@ func (a *app) findLegacyXtreamOwner(mergeCfg *model.Config, ch model.Channel) *m
 			byHostMatch = src
 		}
 	}
-	if hasURLCredentials {
+	if hasCreds {
 		switch {
 		case prefixMatches == 1:
 			return byPrefixMatch
 		case prefixMatches > 1:
 			return nil
-		case hostMatches == 1:
+		case allowHostOverride && hostMatches == 1:
 			return byHostMatch
-		case credMatches == 1:
+		case allowHostOverride && credMatches == 1:
 			return byCredMatch
 		}
 		return nil
@@ -7492,6 +7509,26 @@ func (a *app) buildPlayerEPGSources(ch model.Channel, forceRefresh bool) []epg.S
 		}
 	}
 	members, memberConfigs := a.mergeEPGMembers(cfg, ch)
+	if cfg != nil && cfg.Type == model.ConfigTypeMerge && stalkerCmd == "" &&
+		epg.ParseXtreamTimezone(ch[model.KeyXtreamTimezone]) == nil &&
+		(strings.TrimSpace(ch[model.KeyXtreamServer]) != "" || strings.TrimSpace(ch[model.KeyStreamID]) != "" || det.Kind == source.URLKindXtreamChannel) {
+		tzOwner := legacyOwner
+		if tzOwner == nil {
+			if id := strings.TrimSpace(ch[model.KeyMergeSourceID]); id != "" {
+				tzOwner = memberConfigs[id]
+			}
+		}
+		if tzOwner == nil {
+			tzOwner = a.findLegacyXtreamOwner(cfg, ch)
+		}
+		if tzOwner != nil && tzOwner.Type == model.ConfigTypeXtream {
+			if tz := strings.TrimSpace(tzOwner.MetaData[source.XtreamTimezoneMetaKey]); tz != "" && epg.ParseXtreamTimezone(tz) != nil {
+				ch[model.KeyXtreamTimezone] = tz
+			} else if tz := epg.ExtractXtreamCatchupTimezone(tzOwner.CatchupSource); tz != "" && epg.ParseXtreamTimezone(tz) != nil {
+				ch[model.KeyXtreamTimezone] = tz
+			}
+		}
+	}
 	sources := epg.BuildSourcePriorityWithMergeMembers(
 		effCfg,
 		ch,

@@ -201,6 +201,7 @@ type stalkerRawPage struct {
 	bytes        int64
 	totalItems   int64
 	maxPageItems int64
+	blank        bool
 }
 
 // decodeStalkerRawPage incrementally decodes a Stalker JSON envelope
@@ -240,6 +241,7 @@ func decodeStalkerRawPage(r io.Reader, maxEntries int, maxBytes int64) (page sta
 	for {
 		first, err := br.Peek(1)
 		if errors.Is(err, io.EOF) {
+			page.blank = true
 			return page, nil
 		}
 		if err != nil {
@@ -470,6 +472,10 @@ func (b *stalkerMediaBudget) exhausted() bool {
 // fetch both the season list and each nested season); a nil budget starts a
 // fresh per-call allowance.
 func (s *StalkerClient) fetchPaginatedMediaRaw(ctx context.Context, queryPrefix string, maxPages int, budget *stalkerMediaBudget) ([]stdjson.RawMessage, error) {
+	return s.fetchPaginatedMediaRawMode(ctx, queryPrefix, maxPages, budget, false)
+}
+
+func (s *StalkerClient) fetchPaginatedMediaRawMode(ctx context.Context, queryPrefix string, maxPages int, budget *stalkerMediaBudget, rejectBlank bool) ([]stdjson.RawMessage, error) {
 	catalogCtx := context.WithValue(ctx, stalkerCatalogContextKey{}, true)
 	if budget == nil {
 		budget = newStalkerMediaBudget()
@@ -504,6 +510,9 @@ func (s *StalkerClient) fetchPaginatedMediaRaw(ctx context.Context, queryPrefix 
 			page, decodeErr = decodeStalkerRawPage(resp.Body, budget.entriesLeft, budget.bytesLeft)
 			budget.entriesLeft -= page.entries
 			budget.bytesLeft -= page.bytes
+			if decodeErr == nil && rejectBlank && page.blank && pageNum == 1 {
+				decodeErr = &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 剧集接口返回空响应"}
+			}
 			return decodeErr
 		})
 		if err != nil {
@@ -780,7 +789,7 @@ func (s *StalkerClient) fetchSeriesInfo(ctx context.Context, item SeriesItem, bu
 	}
 
 	seasonQuery := fmt.Sprintf("?type=series&action=get_ordered_list&movie_id=%s", url.QueryEscape(seriesID))
-	rawTop, err := s.fetchPaginatedMediaRaw(ctx, seasonQuery, min(s.mediaPageLimit(), 10), budget)
+	rawTop, err := s.fetchPaginatedMediaRawMode(ctx, seasonQuery, min(s.mediaPageLimit(), 10), budget, true)
 	if err != nil {
 		if isDownloadTimeout(err) || errors.Is(err, context.Canceled) {
 			return nil, downloadError("stalker", "", err)
@@ -887,6 +896,7 @@ func (s *StalkerClient) fetchSeriesInfo(ctx context.Context, item SeriesItem, bu
 	}
 
 	nestedFetches := 0
+	var firstSeasonErr error
 	for idx, raw := range rawTop {
 		node := ojson.ParseBytes(raw)
 		nodeID := xtreamText(node.Get("id"))
@@ -929,10 +939,16 @@ func (s *StalkerClient) fetchSeriesInfo(ctx context.Context, item SeriesItem, bu
 			season := ensureSeason(seasonNum, nodeName, nodeCover)
 			epQuery := fmt.Sprintf("?type=series&action=get_ordered_list&movie_id=%s&season_id=%s",
 				url.QueryEscape(seriesID), url.QueryEscape(nodeID))
-			rawEps, epErr := s.fetchPaginatedMediaRaw(ctx, epQuery, min(s.mediaPageLimit(), 10), budget)
+			rawEps, epErr := s.fetchPaginatedMediaRawMode(ctx, epQuery, min(s.mediaPageLimit(), 10), budget, true)
 			if epErr != nil {
-				if isDownloadTimeout(epErr) || errors.Is(epErr, context.Canceled) {
+				if ctx.Err() != nil || isDownloadTimeout(epErr) || errors.Is(epErr, context.Canceled) {
+					if ctx.Err() != nil {
+						return nil, downloadError("stalker", "Stalker 请求已取消", ctx.Err())
+					}
 					return nil, downloadError("stalker", "", epErr)
+				}
+				if firstSeasonErr == nil {
+					firstSeasonErr = epErr
 				}
 				continue
 			}
@@ -997,12 +1013,22 @@ func (s *StalkerClient) fetchSeriesInfo(ctx context.Context, item SeriesItem, bu
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, downloadError("stalker", "Stalker 请求已取消", err)
+	}
 	seasonNums := make([]int, 0, len(seasonsMap))
 	for num, sObj := range seasonsMap {
 		if len(sObj.Episodes) == 0 {
 			continue
 		}
 		seasonNums = append(seasonNums, num)
+	}
+	if len(seasonNums) == 0 && firstSeasonErr != nil {
+		var sourceErr *model.SourceError
+		if errors.As(firstSeasonErr, &sourceErr) {
+			return nil, sourceErr
+		}
+		return nil, &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "获取 Stalker 剧集详情失败", Err: scrubURLError(firstSeasonErr)}
 	}
 	slices.Sort(seasonNums)
 

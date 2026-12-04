@@ -483,11 +483,12 @@ func (fav preparedFavorite) reservedSnapshot() reservedFavoriteSnapshot {
 }
 
 type preparedRecentlyPlay struct {
-	key      string
-	configID string
-	chJSON   string
-	seq      int64
-	playedAt int64
+	key           string
+	configID      string
+	chJSON        string
+	seq           int64
+	playedAt      int64
+	requiresLocal bool
 }
 
 type preparedBackup struct {
@@ -944,6 +945,9 @@ func (s *Store) ImportBackupSelected(raw []byte, mode BackupRestoreMode, sel Bac
 	}
 
 	if sel.RecentlyPlayed {
+		if err := validateRecentlyPlayedLocalConfigsTx(tx, prep.recentlyPlayed); err != nil {
+			return BackupRestoreSummary{}, err
+		}
 		for _, rec := range prep.recentlyPlayed {
 			if _, err := tx.Exec(
 				`INSERT INTO recently_play (key, config_id, channel_json, seq, played_at)
@@ -4532,8 +4536,19 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 	for i, rec := range payload.RecentlyPlayed {
 		configID := strings.TrimSpace(rec.ConfigID)
 		allowLocal := configID == "" || configAllowsLocal[configID]
+		if !allowLocal && len(payload.Configs) == 0 {
+			// A selective export with Configs deselected omits payload.Configs while
+			// preserving each recently-played row's owning config ID. Still enforce
+			// channelAllowsLocal and local-media URL rules here, and verify against
+			// destination configs inside ImportBackupSelected.
+			allowLocal = true
+		}
 		if err := validateBackupChannel(rec.Channel, allowLocal, budget, 0); err != nil {
 			return nil, fmt.Errorf("备份播放历史 recentlyPlayed[%d] 无效：%w", i, err)
+		}
+		requiresLocal := false
+		if allowLocal && configID != "" {
+			requiresLocal = validateBackupChannel(rec.Channel, false, &backupChannelBudget{}, 0) != nil
 		}
 		if len(rec.Channel) > 0 {
 			historySnapshots = append(historySnapshots, rec.Channel.Clone())
@@ -4548,11 +4563,12 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 			playedAt = time.Now().Unix()
 		}
 		pr := preparedRecentlyPlay{
-			key:      canonicalKey,
-			configID: configID,
-			chJSON:   string(data),
-			seq:      rec.Seq,
-			playedAt: playedAt,
+			key:           canonicalKey,
+			configID:      configID,
+			chJSON:        string(data),
+			seq:           rec.Seq,
+			playedAt:      playedAt,
+			requiresLocal: requiresLocal,
 		}
 		if idx, exists := recentIndexByKey[canonicalKey]; exists {
 			prior := recentlyPlayed[idx]
@@ -4970,6 +4986,29 @@ func channelSnapshotBytes(ch model.Channel) int {
 
 func backupChannelFieldBytes(key, value string) int { return len(key) + len(value) + 8 }
 
+var backupCatchupValidationStart = time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+
+// expandBackupCatchupTemplateForValidation expands recognized catch-up placeholders
+// using the same URL-escaping expander playback uses, so spaces inside formatter
+// placeholders (e.g. "{utc:%Y-%m-%d %H:%M:%S}") validate cleanly while spaces
+// outside placeholders or inside unrecognized tokens are still rejected.
+func expandBackupCatchupTemplateForValidation(template string) string {
+	return m3u.ExpandCatchupURL(template, backupCatchupValidationStart, backupCatchupValidationStart.Add(time.Hour))
+}
+
+var backupCatchupValidationBase, _ = url.Parse("https://example.invalid/live/channel.m3u8")
+
+func backupCatchupAuthorityHasStaticHostPort(rawAfterSlashes string) bool {
+	authority := rawAfterSlashes
+	if idx := strings.IndexAny(authority, "/?#"); idx >= 0 {
+		authority = authority[:idx]
+	}
+	if authority == "" {
+		return false
+	}
+	return !strings.ContainsAny(authority, "{}$ \t\r\n")
+}
+
 // validateBackupChannelCatchupSource accepts stream URLs and relative templates.
 // Configs whose own source is local may also reference validated local media.
 func validateBackupChannelCatchupSource(raw string, allowLocal bool) error {
@@ -4985,7 +5024,10 @@ func validateBackupChannelCatchupSource(raw string, allowLocal bool) error {
 		return fmt.Errorf("频道 %s 的地址无效", key)
 	}
 	if strings.HasPrefix(template, "//") {
-		if !m3u.IsValidHTTPURL("https:" + template) {
+		if !backupCatchupAuthorityHasStaticHostPort(template[2:]) {
+			return fmt.Errorf("频道 %s 的地址无效", key)
+		}
+		if !m3u.IsValidHTTPURL(expandBackupCatchupTemplateForValidation("https:" + template)) {
 			return fmt.Errorf("频道 %s 的地址无效", key)
 		}
 		return nil
@@ -4999,18 +5041,92 @@ func validateBackupChannelCatchupSource(raw string, allowLocal bool) error {
 		if !strings.HasPrefix(template[i:], "://") || hasForbiddenURLScheme(template) {
 			return fmt.Errorf("频道 %s 使用了不支持的 URL 协议", key)
 		}
-		if !m3u.IsSupportedStreamURL(template) {
+		if !backupCatchupAuthorityHasStaticHostPort(template[i+3:]) {
+			return fmt.Errorf("频道 %s 的地址无效", key)
+		}
+		if !m3u.IsSupportedStreamURL(expandBackupCatchupTemplateForValidation(template)) {
 			return fmt.Errorf("频道 %s 的地址无效", key)
 		}
 		return nil
 	}
-	// Everything else is appended to the channel's own stream URL, so it can never resolve to a
-	// local file on its own. Reject only what some consumer could still interpret as one.
+	// Everything else is appended to or resolved against the channel's own stream URL.
+	// Validate both raw path-safety invariants and the expanded URL under playback's
+	// append/resolve rules so literal spaces outside placeholders or malformed relative
+	// references are rejected while spaces inside recognized placeholders still pass.
 	if hasPathTraversal(template) {
 		return fmt.Errorf("频道 %s 的地址无效", key)
 	}
 	if isBackupUnixAbsolutePath(template) && !allowLocal {
 		return fmt.Errorf("频道 %s 不能指向本地路径", key)
+	}
+	expanded := strings.TrimSpace(expandBackupCatchupTemplateForValidation(template))
+	if expanded == "" || strings.ContainsRune(expanded, '\\') || strings.ContainsAny(expanded, " \t\r\n") || hasPathTraversal(expanded) {
+		return fmt.Errorf("频道 %s 的地址无效", key)
+	}
+	if isBackupUnixAbsolutePath(expanded) && !allowLocal {
+		return fmt.Errorf("频道 %s 不能指向本地路径", key)
+	}
+	var resolved string
+	if strings.HasPrefix(expanded, "?") || strings.HasPrefix(expanded, "&") {
+		if strings.HasPrefix(expanded, "&") {
+			resolved = backupCatchupValidationBase.String() + "?" + strings.TrimPrefix(expanded, "&")
+		} else {
+			resolved = backupCatchupValidationBase.String() + expanded
+		}
+	} else {
+		ref, err := url.Parse(expanded)
+		if err != nil || ref.IsAbs() {
+			return fmt.Errorf("频道 %s 的地址无效", key)
+		}
+		resolved = backupCatchupValidationBase.ResolveReference(ref).String()
+	}
+	if !m3u.IsValidHTTPURL(resolved) {
+		return fmt.Errorf("频道 %s 的地址无效", key)
+	}
+	if parsed, err := url.Parse(resolved); err != nil || !hasValidPercentEscapes(parsed.RawQuery) {
+		return fmt.Errorf("频道 %s 的地址无效", key)
+	}
+	return nil
+}
+
+func hasValidPercentEscapes(s string) bool {
+	isHex := func(b byte) bool {
+		return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' {
+			if i+2 >= len(s) || !isHex(s[i+1]) || !isHex(s[i+2]) {
+				return false
+			}
+			i += 2
+		}
+	}
+	return true
+}
+
+func validateRecentlyPlayedLocalConfigsTx(tx *sql.Tx, rows []preparedRecentlyPlay) error {
+	checked := make(map[string]bool)
+	for i, rec := range rows {
+		if !rec.requiresLocal || rec.configID == "" {
+			continue
+		}
+		allowed, seen := checked[rec.configID]
+		if !seen {
+			var kind model.ConfigType
+			var remoteURL string
+			err := tx.QueryRow(`SELECT config_type, remote_url FROM configs WHERE id = ?`, rec.configID).Scan(&kind, &remoteURL)
+			if errors.Is(err, sql.ErrNoRows) {
+				return fmt.Errorf("备份播放历史 recentlyPlayed[%d] 引用的本地配置 %q 不存在，请先导入对应配置", i, rec.configID)
+			} else if err != nil {
+				return fmt.Errorf("validate recently played config %q: %w", rec.configID, err)
+			} else {
+				allowed = backupConfigAllowsLocal(kind, remoteURL)
+			}
+			checked[rec.configID] = allowed
+		}
+		if !allowed {
+			return fmt.Errorf("备份播放历史 recentlyPlayed[%d] 关联的非本地配置不允许本地媒体地址", i)
+		}
 	}
 	return nil
 }
@@ -5531,6 +5647,11 @@ func listRecentlyPlayedQuery(q sqlQueryer, budget *backupChannelBudget) ([]model
 		ctx := exportChannelContext{allowLocal: rec.ConfigID == "" || backupConfigAllowsLocal(kind, remoteURL), merged: kind == model.ConfigTypeMerge}
 		if err := budget.prepareExportChannel(rec.Channel, ctx, 0); err != nil {
 			return nil, err
+		}
+		if !ctx.allowLocal {
+			if err := validateBackupChannel(rec.Channel, false, &backupChannelBudget{}, 0); err != nil {
+				return nil, fmt.Errorf("备份播放历史 recentlyPlayed 无效：%w", err)
+			}
 		}
 		rec.Key = rec.Channel.RecomputeKey()
 		rec.PlayedAt = time.Unix(playedUnix, 0)

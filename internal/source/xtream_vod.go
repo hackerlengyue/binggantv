@@ -711,10 +711,11 @@ func (x *XtreamClient) decodeSeriesInfo(raw []byte, base, streamBase, portalHost
 		return newXtreamError(model.ErrKindInvalidContent, "series_info", XtreamReasonIncompatibleData, "Xtream 剧集详情体积超过上限", errPlaylistTooLarge)
 	}
 	seasonMetaByNum := make(map[int]seasonMeta)
+	var seasonOrder []int
 	if seasonsNode := doc.Get("seasons"); seasonsNode.IsArray() || seasonsNode.IsObject() {
 		seasonsNode.ForEach(func(_, s ojson.Result) bool {
-			num := int(xtreamInteger(s.Get("season_number")))
-			if num <= 0 {
+			num, ok := parseXtreamSeasonNumber(s.Get("season_number"))
+			if !ok {
 				return true
 			}
 			meta := seasonMeta{
@@ -723,6 +724,9 @@ func (x *XtreamClient) decodeSeriesInfo(raw []byte, base, streamBase, portalHost
 			}
 			if !chargeEntry(128 + int64(len(meta.name)+len(meta.cover))) {
 				return false
+			}
+			if _, seen := seasonMetaByNum[num]; !seen {
+				seasonOrder = append(seasonOrder, num)
 			}
 			seasonMetaByNum[num] = meta
 			return true
@@ -736,7 +740,7 @@ func (x *XtreamClient) decodeSeriesInfo(raw []byte, base, streamBase, portalHost
 	mediaScope := xtreamPanelMediaScope(base, x.Username)
 	seasonsMap := make(map[int][]SeriesEpisode)
 
-	appendEpisode := func(defaultSeason int, epNode ojson.Result) bool {
+	appendEpisode := func(defaultSeason int, hasDefaultSeason bool, epNode ojson.Result) bool {
 		if !epNode.IsObject() {
 			return true
 		}
@@ -747,12 +751,13 @@ func (x *XtreamClient) decodeSeriesInfo(raw []byte, base, streamBase, portalHost
 		if playURL == "" {
 			return true
 		}
-		seasonNum := int(xtreamInteger(epNode.Get("season")))
-		if seasonNum <= 0 {
-			seasonNum = defaultSeason
-		}
-		if seasonNum <= 0 {
-			seasonNum = 1
+		seasonNum, hasSeason := parseXtreamSeasonNumber(epNode.Get("season"))
+		if !hasSeason {
+			if hasDefaultSeason && defaultSeason >= 0 {
+				seasonNum = defaultSeason
+			} else {
+				seasonNum = 1
+			}
 		}
 		epNum := int(xtreamInteger(epNode.Get("episode_num")))
 		if epNum <= 0 {
@@ -823,13 +828,13 @@ func (x *XtreamClient) decodeSeriesInfo(raw []byte, base, streamBase, portalHost
 		return true
 	}
 
-	appendSeasonEpisodes := func(season int, node ojson.Result) bool {
+	appendSeasonEpisodes := func(season int, hasSeason bool, node ojson.Result) bool {
 		if node.IsObject() && (node.Get("id").Exists() || node.Get("direct_source").Exists()) {
-			return appendEpisode(season, node)
+			return appendEpisode(season, hasSeason, node)
 		}
 		if node.IsArray() || node.IsObject() {
 			node.ForEach(func(_, ep ojson.Result) bool {
-				return appendEpisode(season, ep)
+				return appendEpisode(season, hasSeason, ep)
 			})
 		}
 		return entriesLeft >= 0 && bytesLeft >= 0
@@ -839,17 +844,85 @@ func (x *XtreamClient) decodeSeriesInfo(raw []byte, base, streamBase, portalHost
 	switch {
 	case episodesNode.IsObject():
 		episodesNode.ForEach(func(k, v ojson.Result) bool {
-			season, _ := strconv.Atoi(strings.TrimSpace(k.String()))
-			return appendSeasonEpisodes(season, v)
+			season, err := strconv.Atoi(strings.TrimSpace(k.String()))
+			return appendSeasonEpisodes(season, err == nil && season >= 0, v)
 		})
 	case episodesNode.IsArray():
-		idx := 0
-		episodesNode.ForEach(func(_, v ojson.Result) bool {
-			idx++
-			if v.IsObject() && (v.Get("id").Exists() || v.Get("direct_source").Exists()) {
-				return appendEpisode(1, v) // Flat episode arrays default to the first season.
+		isPlayableEpisodeObj := func(ep ojson.Result) bool {
+			if !ep.IsObject() {
+				return false
 			}
-			return appendSeasonEpisodes(idx, v)
+			epID := xtreamText(ep.Get("id"))
+			ext := sanitizeXtreamContainerExt(xtreamText(ep.Get("container_extension")))
+			direct := xtreamText(ep.Get("direct_source"))
+			return resolveXtreamVODPlayURL(portalHost, direct, seriesPrefix, epID, ext) != ""
+		}
+		isSeasonGroup := func(v ojson.Result) bool {
+			if v.IsArray() {
+				return true
+			}
+			if !v.IsObject() || v.Get("id").Exists() || v.Get("direct_source").Exists() {
+				return false
+			}
+			hasPlayableChild := false
+			v.ForEach(func(_, child ojson.Result) bool {
+				if isPlayableEpisodeObj(child) {
+					hasPlayableChild = true
+					return false
+				}
+				return true
+			})
+			return hasPlayableChild
+		}
+		// Count non-flat season groups and check whether playable episodes' explicit
+		// season fields agree with advertised seasonOrder. Only apply seasonOrder when
+		// it matches the group count 1-to-1 and does not contradict explicit episode
+		// season numbers (e.g. metadata [2, 1] when group 0 is tagged 1).
+		groupCount := 0
+		orderConsistent := true
+		episodesNode.ForEach(func(_, v ojson.Result) bool {
+			if !isSeasonGroup(v) {
+				return true
+			}
+			if groupCount < len(seasonOrder) {
+				expected := seasonOrder[groupCount]
+				v.ForEach(func(_, ep ojson.Result) bool {
+					if !ep.IsObject() {
+						return true
+					}
+					epID := xtreamText(ep.Get("id"))
+					ext := sanitizeXtreamContainerExt(xtreamText(ep.Get("container_extension")))
+					direct := xtreamText(ep.Get("direct_source"))
+					if resolveXtreamVODPlayURL(portalHost, direct, seriesPrefix, epID, ext) == "" {
+						return true
+					}
+					if sNum, ok := parseXtreamSeasonNumber(ep.Get("season")); ok && sNum != expected {
+						if _, inMeta := seasonMetaByNum[sNum]; inMeta {
+							orderConsistent = false
+							return false
+						}
+					}
+					return true
+				})
+			}
+			groupCount++
+			return true
+		})
+		useSeasonOrder := groupCount > 0 && len(seasonOrder) == groupCount && orderConsistent
+		groupIdx := 0
+		episodesNode.ForEach(func(_, v ojson.Result) bool {
+			if v.IsObject() && (v.Get("id").Exists() || v.Get("direct_source").Exists()) {
+				return appendEpisode(1, true, v) // Flat episode arrays default to the first season.
+			}
+			if !isSeasonGroup(v) {
+				return true
+			}
+			seasonNum := groupIdx + 1
+			if useSeasonOrder {
+				seasonNum = seasonOrder[groupIdx]
+			}
+			groupIdx++
+			return appendSeasonEpisodes(seasonNum, true, v)
 		})
 	}
 
@@ -888,6 +961,24 @@ func (x *XtreamClient) decodeSeriesInfo(raw []byte, base, streamBase, portalHost
 		Series:  series,
 		Seasons: seasons,
 	}, nil
+}
+
+// parseXtreamSeasonNumber parses an explicit non-negative Xtream season number
+// (including season 0 for "Specials"). Missing, non-numeric, or negative values
+// report ok=false so callers can fall back cleanly.
+func parseXtreamSeasonNumber(value ojson.Result) (int, bool) {
+	raw := strings.TrimSpace(value.Raw)
+	if value.Type != ojson.Number {
+		raw = xtreamText(value)
+	}
+	if raw == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 // xtreamPanelMediaScope builds a playback identity scope for one Xtream panel

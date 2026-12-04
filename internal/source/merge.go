@@ -360,6 +360,11 @@ func materializeSourceContextWithHeaders(cp model.Channel, src *model.Config, pr
 		if strings.TrimSpace(cp[model.KeyXtreamPass]) == "" && strings.TrimSpace(src.Password) != "" {
 			cp[model.KeyXtreamPass] = strings.TrimSpace(src.Password)
 		}
+		if strings.TrimSpace(cp[model.KeyXtreamTimezone]) == "" && src.MetaData != nil {
+			if tz := strings.TrimSpace(src.MetaData[XtreamTimezoneMetaKey]); tz != "" {
+				cp[model.KeyXtreamTimezone] = tz
+			}
+		}
 	}
 	return cp
 }

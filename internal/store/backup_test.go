@@ -14,6 +14,7 @@ import (
 	"github.com/MoeForge/moego/json"
 
 	"binggantv/internal/model"
+	"binggantv/internal/parser/m3u"
 	"binggantv/internal/source"
 )
 
@@ -2209,5 +2210,118 @@ func TestValidateBackupShortcutsSettingCrossPlatformCmdCtrlAliasing(t *testing.T
 	// Accept cmd+k in ScopeMain and ctrl+k in ScopePlayer (distinct scopes).
 	if err := ValidateBackupShortcutsSetting(`{"main.refresh":"cmd+k","player.reconnect":"ctrl+k"}`); err != nil {
 		t.Fatalf("expected cross-scope cmd+k / ctrl+k to succeed, got: %v", err)
+	}
+}
+
+func TestBackupRoundTripCatchupTemplateWithSpaceInPlaceholder(t *testing.T) {
+	const (
+		channelTpl = "https://tv.example.com/archive?start={utc:%Y-%m-%d %H:%M:%S}"
+		legacyTpl  = "https://tv.example.com/archive?start=${(b)yyyy-MM-dd HH:mm:ss}&end=${(e)yyyy-MM-dd HH:mm:ss}"
+		protoRel   = "//tv.example.com/archive?start={utc:%Y-%m-%d %H:%M:%S}"
+	)
+	src, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	cfg := &model.Config{
+		ID:            "cfg-catchup-space",
+		Title:         "Catchup Templates",
+		Type:          model.ConfigTypeRemote,
+		RemoteURL:     "https://tv.example.com/list.m3u",
+		Catchup:       "default",
+		CatchupSource: channelTpl,
+		Channels: []model.Channel{
+			{
+				model.KeyName:          "CCTV-1",
+				model.KeyURL:           "https://tv.example.com/live/1.m3u8",
+				model.KeyCatchup:       "default",
+				model.KeyCatchupSource: channelTpl,
+			},
+			{
+				model.KeyName:          "CCTV-2",
+				model.KeyURL:           "https://tv.example.com/live/2.m3u8",
+				model.KeyCatchup:       "default",
+				model.KeyCatchupSource: legacyTpl,
+			},
+			{
+				model.KeyName:          "CCTV-3",
+				model.KeyURL:           "https://tv.example.com/live/3.m3u8",
+				model.KeyCatchup:       "default",
+				model.KeyCatchupSource: protoRel,
+			},
+		},
+	}
+	if err := src.SaveConfig(cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	raw, err := src.ExportBackup()
+	if err != nil {
+		t.Fatalf("ExportBackup failed on valid catch-up template with placeholder space: %v", err)
+	}
+
+	dst, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	if _, err := dst.ImportBackup(raw, BackupRestoreReplace); err != nil {
+		t.Fatalf("ImportBackup: %v", err)
+	}
+	restored, err := dst.GetConfig(cfg.ID)
+	if err != nil {
+		t.Fatalf("GetConfig: %v", err)
+	}
+	if restored.CatchupSource != channelTpl {
+		t.Fatalf("config CatchupSource = %q, want %q", restored.CatchupSource, channelTpl)
+	}
+	wantTpls := []string{channelTpl, legacyTpl, protoRel}
+	if len(restored.Channels) != len(wantTpls) {
+		t.Fatalf("restored channels = %d, want %d", len(restored.Channels), len(wantTpls))
+	}
+	for i, want := range wantTpls {
+		if got := restored.Channels[i][model.KeyCatchupSource]; got != want {
+			t.Errorf("channel[%d] catchup-source = %q, want %q", i, got, want)
+		}
+	}
+	start := time.Date(2026, 12, 4, 20, 0, 0, 0, time.UTC)
+	end := start.Add(time.Hour)
+	if got := m3u.ExpandCatchupURL(restored.Channels[0][model.KeyCatchupSource], start, end); got != "https://tv.example.com/archive?start=2026-12-04%2020:00:00" {
+		t.Fatalf("expanded archive URL = %q, want %q", got, "https://tv.example.com/archive?start=2026-12-04%2020:00:00")
+	}
+
+	invalidTemplates := []struct {
+		name string
+		raw  string
+	}{
+		{"space_outside_placeholder", "https://tv.example.com/archive?start={utc:%Y-%m-%d %H:%M:%S} extra"},
+		{"space_in_unrecognized_placeholder", "https://tv.example.com/archive?start={unknown:foo bar}"},
+		{"unclosed_placeholder_with_space", "https://tv.example.com/archive?start={utc:%Y-%m-%d %H:%M:%S"},
+		{"protocol_relative_space_outside", "//tv.example.com/archive?start={utc:%Y-%m-%d %H:%M:%S} extra"},
+		{"placeholder_in_port", "https://tv.example.com:{duration}/archive"},
+		{"protocol_relative_placeholder_in_host", "//{utc}.example.com/archive"},
+		{"relative_space_outside_placeholder", "?start=hello world"},
+		{"relative_malformed_query_escape", "?start=%ZZ"},
+		{"relative_path_space_outside_placeholder", "archive /play.m3u8?start={utc:%Y-%m-%d %H:%M:%S}"},
+		{"forbidden_file_scheme", "file:///tmp/archive?start={utc:%Y-%m-%d %H:%M:%S}"},
+		{"unsupported_ftp_scheme", "ftp://tv.example.com/archive?start={utc:%Y-%m-%d %H:%M:%S}"},
+	}
+	for _, tc := range invalidTemplates {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			if err := validateBackupChannelCatchupSource(tc.raw, false); err == nil {
+				t.Errorf("validateBackupChannelCatchupSource(%q) accepted invalid template", tc.raw)
+			}
+		})
+	}
+	for _, validRel := range []string{
+		"?start={utc:%Y-%m-%d %H:%M:%S}",
+		"&start={utc:%Y-%m-%d %H:%M:%S}&duration={duration}",
+		"?token=a;b&start={utc}",
+		"/archive-{utc:%Y-%m-%d %H:%M:%S}.m3u8",
+	} {
+		if err := validateBackupChannelCatchupSource(validRel, false); err != nil {
+			t.Errorf("validateBackupChannelCatchupSource(%q) rejected valid relative template: %v", validRel, err)
+		}
 	}
 }

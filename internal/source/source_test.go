@@ -1220,6 +1220,53 @@ func TestXtreamCatchupZoneKeepsIANAZoneName(t *testing.T) {
 	}
 }
 
+func TestXtreamFetchLivePersistsPanelTimezoneMetadata(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Query().Get("action") {
+		case "":
+			_, _ = w.Write([]byte(`{
+				"user_info":{"auth":1,"status":"Active","allowed_output_formats":["ts"]},
+				"server_info":{"timezone":"Asia/Shanghai","timestamp_now":"1796385600","time_now":"2026-12-04 20:00:00"}
+			}`))
+		case "get_live_categories":
+			_, _ = w.Write([]byte(`[{"category_id":"1","category_name":"News"}]`))
+		case "get_live_streams":
+			_, _ = w.Write([]byte(`[{"stream_id":42,"name":"CCTV-1","category_id":"1"}]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	client := &XtreamClient{
+		ServerURL: srv.URL,
+		Username:  "u",
+		Password:  "p",
+		Client:    srv.Client(),
+	}
+	res, err := client.FetchLive(t.Context())
+	if err != nil {
+		t.Fatalf("FetchLive: %v", err)
+	}
+	if got := res.MetaData[XtreamTimezoneMetaKey]; got != "Asia/Shanghai" {
+		t.Fatalf("MetaData[%q] = %q, want Asia/Shanghai", XtreamTimezoneMetaKey, got)
+	}
+
+	cfg := &model.Config{
+		ID:        "cfg-xtream-tz",
+		Type:      model.ConfigTypeXtream,
+		RemoteURL: srv.URL,
+		Username:  "u",
+		Password:  "p",
+		MetaData:  res.MetaData,
+	}
+	snap := SnapshotChannelWithSource(res.Channels[0], cfg)
+	if got := snap[model.KeyXtreamTimezone]; got != "Asia/Shanghai" {
+		t.Fatalf("snap[%q] = %q, want Asia/Shanghai", model.KeyXtreamTimezone, got)
+	}
+}
+
 type scrubWrapperError struct {
 	inner    error
 	sentinel error

@@ -634,3 +634,148 @@ func TestBackupImportDiscardsLegacySearchHistory(t *testing.T) {
 		})
 	}
 }
+
+func TestSelectiveBackupRecentlyPlayedLocalMediaRoundTripAndGuard(t *testing.T) {
+	src, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+
+	localCh := model.Channel{
+		model.KeyName: "Local Episode",
+		model.KeyURL:  "file:///tmp/local-clip.mp4",
+	}
+	localCfg := &model.Config{
+		ID:       "cfg-local",
+		Title:    "Local Playlist",
+		Type:     model.ConfigTypeLocal,
+		Channels: []model.Channel{localCh.Clone()},
+	}
+	if err := src.SaveConfig(localCfg); err != nil {
+		t.Fatalf("SaveConfig(local): %v", err)
+	}
+	if err := src.RecordRecentlyPlayed(localCfg.ID, localCh, 20); err != nil {
+		t.Fatalf("RecordRecentlyPlayed: %v", err)
+	}
+
+	// Export ONLY RecentlyPlayed (Configs deselected).
+	histOnly, err := src.ExportBackupSelected(BackupSelection{RecentlyPlayed: true})
+	if err != nil {
+		t.Fatalf("ExportBackupSelected(RecentlyPlayed): %v", err)
+	}
+	sum, err := InspectBackupSummary(histOnly)
+	if err != nil {
+		t.Fatalf("InspectBackupSummary(histOnly): %v", err)
+	}
+	if sum != (BackupRestoreSummary{RecentlyPlayed: 1}) {
+		t.Fatalf("summary = %+v, want only RecentlyPlayed=1", sum)
+	}
+	payload := decodeBackupPayload(t, histOnly)
+	if len(payload.Configs) != 0 || len(payload.RecentlyPlayed) != 1 || payload.RecentlyPlayed[0].ConfigID != localCfg.ID {
+		t.Fatalf("unexpected history-only payload: configs=%d recent=%+v", len(payload.Configs), payload.RecentlyPlayed)
+	}
+
+	// Restore into a store that already owns the local config.
+	dstWithLocal, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dstWithLocal.Close()
+	if err := dstWithLocal.SaveConfig(localCfg); err != nil {
+		t.Fatalf("dst SaveConfig(local): %v", err)
+	}
+	if _, err := dstWithLocal.ImportBackupSelected(histOnly, BackupRestoreReplace, BackupSelection{RecentlyPlayed: true}); err != nil {
+		t.Fatalf("ImportBackupSelected into store with local config: %v", err)
+	}
+	recents, err := dstWithLocal.ListRecentlyPlayed(10)
+	if err != nil || len(recents) != 1 || recents[0].ConfigID != localCfg.ID || recents[0].Channel.URL() != localCh.URL() {
+		t.Fatalf("restored recents = %+v, err=%v", recents, err)
+	}
+
+	// Restore into a fresh empty store without the owning local config must fail cleanly
+	// so neither untrusted backups can smuggle file:// paths under arbitrary IDs nor
+	// legitimate restores leave unplayable orphan rows.
+	dstFresh, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dstFresh.Close()
+	if _, err := dstFresh.ImportBackupSelected(histOnly, BackupRestoreReplace, BackupSelection{RecentlyPlayed: true}); err == nil {
+		t.Fatal("expected history-only restore with local file:// row into fresh store without owning local config to fail")
+	}
+	if got, _ := dstFresh.ListRecentlyPlayed(10); len(got) != 0 {
+		t.Fatalf("rejected fresh import mutated recently_play: %+v", got)
+	}
+
+	// Security guard 1: crafted history-only backup targeting an existing remote config in the destination store must be rejected.
+	dstRemote, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dstRemote.Close()
+	remoteCfg := &model.Config{
+		ID:        "cfg-remote",
+		Title:     "Remote Playlist",
+		Type:      model.ConfigTypeRemote,
+		RemoteURL: "https://remote.example.test/list.m3u",
+	}
+	if err := dstRemote.SaveConfig(remoteCfg); err != nil {
+		t.Fatalf("dst SaveConfig(remote): %v", err)
+	}
+	craftedRemoteRef, err := json.Marshal(BackupPayload{
+		Version:    currentBackupVersion,
+		ExportedAt: time.Now().UTC(),
+		RecentlyPlayed: []model.RecentlyPlay{{
+			ConfigID: remoteCfg.ID,
+			Channel:  model.Channel{model.KeyName: "Smuggled", model.KeyURL: "file:///tmp/secret.mp4"},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dstRemote.ImportBackupSelected(craftedRemoteRef, BackupRestoreReplace, BackupSelection{RecentlyPlayed: true}); err == nil {
+		t.Fatal("expected crafted history-only backup referencing a destination remote config with file:// URL to be rejected")
+	}
+	if got, _ := dstRemote.ListRecentlyPlayed(10); len(got) != 0 {
+		t.Fatalf("rejected import mutated recently_play: %+v", got)
+	}
+
+	// Security guard 2: crafted backup with configs present cannot attach file:// to an unknown or remote config ID.
+	craftedWithConfigs, err := json.Marshal(BackupPayload{
+		Version:    currentBackupVersion,
+		ExportedAt: time.Now().UTC(),
+		Configs:    []*model.Config{localCfg},
+		RecentlyPlayed: []model.RecentlyPlay{{
+			ConfigID: "cfg-unknown",
+			Channel:  model.Channel{model.KeyName: "Smuggled", model.KeyURL: "file:///tmp/secret.mp4"},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseAndValidateBackup(craftedWithConfigs); err == nil {
+		t.Fatal("expected crafted backup with configs present and unknown configId file:// entry to be rejected")
+	}
+
+	// Security guard 3: crafted history-only backup with remote provider provenance on a file:// channel must be rejected.
+	craftedProviderProvenance, err := json.Marshal(BackupPayload{
+		Version:    currentBackupVersion,
+		ExportedAt: time.Now().UTC(),
+		RecentlyPlayed: []model.RecentlyPlay{{
+			ConfigID: "cfg-local",
+			Channel: model.Channel{
+				model.KeyName:         "Smuggled Xtream",
+				model.KeyURL:          "file:///tmp/secret.mp4",
+				model.KeyXtreamServer: "https://panel.example.test",
+				model.KeyStreamID:     "99",
+			},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseAndValidateBackup(craftedProviderProvenance); err == nil {
+		t.Fatal("expected crafted history-only backup with remote provider provenance and file:// URL to be rejected")
+	}
+}

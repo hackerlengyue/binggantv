@@ -565,3 +565,213 @@ func TestStalkerEmbeddedSeriesEpisodeBudget(t *testing.T) {
 		})
 	}
 }
+
+func TestStalkerFetchSeriesInfoSurfacesAllSeasonFailuresAndKeepsPartialSuccess(t *testing.T) {
+	t.Run("sole_season_503_then_retry", func(t *testing.T) {
+		var seasonCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			w.Header().Set("Content-Type", "application/json")
+			switch q.Get("action") {
+			case "handshake":
+				_, _ = w.Write([]byte(`{"js":{"token":"tok-retry"}}`))
+			case "get_profile":
+				_, _ = w.Write([]byte(`{"js":{"id":"1"}}`))
+			case "get_ordered_list":
+				if q.Get("season_id") == "" {
+					_, _ = w.Write([]byte(`{"js":{"total_items":1,"data":[{"id":"s1","name":"Season 1","season_number":1,"is_season":true}]}}`))
+					return
+				}
+				if seasonCalls.Add(1) == 1 {
+					http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+					return
+				}
+				_, _ = w.Write([]byte(`{"js":{"total_items":2,"data":[
+					{"id":"e1","name":"Pilot","episode_number":1,"cmd":"ffrt http://media.example/s1e1.ts"},
+					{"id":"e2","name":"Episode 2","episode_number":2,"cmd":"ffrt http://media.example/s1e2.ts"}
+				]}}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		client := &StalkerClient{
+			PortalURL: srv.URL + "/portal.php",
+			MAC:       "00:1A:79:11:22:33",
+			Client:    srv.Client(),
+		}
+		item := SeriesItem{SeriesID: "show-503", Name: "Retry Show"}
+
+		info, err := client.FetchSeriesInfo(t.Context(), item)
+		if err == nil {
+			t.Fatalf("first FetchSeriesInfo unexpectedly succeeded with %+v; want error when all seasons fail", info)
+		}
+
+		info, err = client.FetchSeriesInfo(t.Context(), item)
+		if err != nil {
+			t.Fatalf("retry FetchSeriesInfo failed: %v", err)
+		}
+		if len(info.Seasons) != 1 || len(info.Seasons[0].Episodes) != 2 {
+			t.Fatalf("retry returned unexpected seasons: %+v", info.Seasons)
+		}
+		if info.Seasons[0].Episodes[0].Title != "Pilot" || info.Seasons[0].Episodes[1].Title != "Episode 2" {
+			t.Fatalf("retry episodes = %+v", info.Seasons[0].Episodes)
+		}
+	})
+
+	t.Run("partial_season_success", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			w.Header().Set("Content-Type", "application/json")
+			switch q.Get("action") {
+			case "handshake":
+				_, _ = w.Write([]byte(`{"js":{"token":"tok-partial"}}`))
+			case "get_profile":
+				_, _ = w.Write([]byte(`{"js":{"id":"1"}}`))
+			case "get_ordered_list":
+				switch q.Get("season_id") {
+				case "":
+					_, _ = w.Write([]byte(`{"js":{"total_items":2,"data":[
+						{"id":"s1","name":"Season 1","season_number":1,"is_season":true},
+						{"id":"s2","name":"Season 2","season_number":2,"is_season":true}
+					]}}`))
+				case "s1":
+					http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+				case "s2":
+					_, _ = w.Write([]byte(`{"js":{"total_items":1,"data":[
+						{"id":"e21","name":"S2 Premiere","episode_number":1,"cmd":"ffrt http://media.example/s2e1.ts"}
+					]}}`))
+				default:
+					http.NotFound(w, r)
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		client := &StalkerClient{
+			PortalURL: srv.URL + "/portal.php",
+			MAC:       "00:1A:79:11:22:33",
+			Client:    srv.Client(),
+		}
+		info, err := client.FetchSeriesInfo(t.Context(), SeriesItem{SeriesID: "show-partial", Name: "Partial Show"})
+		if err != nil {
+			t.Fatalf("FetchSeriesInfo with partial season success failed: %v", err)
+		}
+		if len(info.Seasons) != 1 || info.Seasons[0].SeasonNumber != 2 || len(info.Seasons[0].Episodes) != 1 || info.Seasons[0].Episodes[0].Title != "S2 Premiere" {
+			t.Fatalf("unexpected partial result: %+v", info.Seasons)
+		}
+	})
+
+	t.Run("BlankSeasonBodyReturnsInvalidContentErrorWhileEmptyArraySucceeds", func(t *testing.T) {
+		var serveEmptyJSON atomic.Bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			switch q.Get("action") {
+			case "handshake":
+				_, _ = w.Write([]byte(`{"js":{"token":"tok-blank"}}`))
+			case "get_profile":
+				_, _ = w.Write([]byte(`{"js":{"id":"1"}}`))
+			case "get_ordered_list":
+				switch q.Get("season_id") {
+				case "":
+					_, _ = w.Write([]byte(`{"js":{"total_items":1,"data":[{"id":"s1","name":"Season 1","season_number":1,"is_season":true}]}}`))
+				case "s1":
+					if serveEmptyJSON.Load() {
+						_, _ = w.Write([]byte(`{"js":{"total_items":0,"data":[]}}`))
+						return
+					}
+					w.WriteHeader(http.StatusOK) // Blank 200 body.
+				default:
+					http.NotFound(w, r)
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		client := &StalkerClient{
+			PortalURL: srv.URL + "/portal.php",
+			MAC:       "00:1A:79:11:22:33",
+			Client:    srv.Client(),
+		}
+		_, err := client.FetchSeriesInfo(t.Context(), SeriesItem{SeriesID: "show-blank", Name: "Blank Show"})
+		var srcErr *model.SourceError
+		if !errors.As(err, &srcErr) || srcErr.Kind != model.ErrKindInvalidContent {
+			t.Fatalf("blank season body error = %v, want SourceError(ErrKindInvalidContent)", err)
+		}
+
+		serveEmptyJSON.Store(true)
+		info, err := client.FetchSeriesInfo(t.Context(), SeriesItem{SeriesID: "show-blank", Name: "Blank Show"})
+		if err != nil {
+			t.Fatalf("valid empty episode array failed: %v", err)
+		}
+		if len(info.Seasons) != 0 {
+			t.Fatalf("expected 0 non-empty seasons, got %+v", info.Seasons)
+		}
+	})
+
+	t.Run("BlankInitialSeasonListReturnsInvalidContentError", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Query().Get("action") {
+			case "handshake":
+				_, _ = w.Write([]byte(`{"js":{"token":"tok-blank-top"}}`))
+			case "get_profile":
+				_, _ = w.Write([]byte(`{"js":{"id":"1"}}`))
+			case "get_ordered_list":
+				w.WriteHeader(http.StatusOK) // Blank 200 body for season list.
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		client := &StalkerClient{
+			PortalURL: srv.URL + "/portal.php",
+			MAC:       "00:1A:79:11:22:33",
+			Client:    srv.Client(),
+		}
+		_, err := client.FetchSeriesInfo(t.Context(), SeriesItem{SeriesID: "show-blank-top", Name: "Blank Top"})
+		var srcErr *model.SourceError
+		if !errors.As(err, &srcErr) || srcErr.Kind != model.ErrKindInvalidContent {
+			t.Fatalf("blank initial season list error = %v, want SourceError(ErrKindInvalidContent)", err)
+		}
+	})
+
+	t.Run("BlankSecondPageKeepsValidFirstPage", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			q := r.URL.Query()
+			switch q.Get("action") {
+			case "handshake":
+				_, _ = w.Write([]byte(`{"js":{"token":"tok-p2"}}`))
+			case "get_profile":
+				_, _ = w.Write([]byte(`{"js":{"id":"1"}}`))
+			case "get_ordered_list":
+				if q.Get("p") == "1" {
+					_, _ = w.Write([]byte(`{"js":{"data":[{"id":"e1","name":"Ep 1","cmd":"ffrt http://media.example/e1.ts"}]}}`))
+					return
+				}
+				w.WriteHeader(http.StatusOK) // Blank page 2 terminates pagination without discarding page 1.
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		client := &StalkerClient{
+			PortalURL: srv.URL + "/portal.php",
+			MAC:       "00:1A:79:11:22:33",
+			Client:    srv.Client(),
+		}
+		info, err := client.FetchSeriesInfo(t.Context(), SeriesItem{SeriesID: "show-p2", Name: "Page 2 Blank"})
+		if err != nil {
+			t.Fatalf("FetchSeriesInfo with blank page 2 failed: %v", err)
+		}
+		if len(info.Seasons) != 1 || len(info.Seasons[0].Episodes) != 1 || info.Seasons[0].Episodes[0].Title != "Ep 1" {
+			t.Fatalf("unexpected result: %+v", info.Seasons)
+		}
+	})
+}

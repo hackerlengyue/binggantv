@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"binggantv/internal/model"
+	"binggantv/internal/parser/m3u"
+	"binggantv/internal/source"
 
 	"github.com/MoeForge/moego/base64"
 )
@@ -1205,4 +1207,169 @@ func TestParseTVGShiftRangeAndSyntax(t *testing.T) {
 			t.Errorf("ParseTVGShift(%q) = %v, %v, want %v, %v", tc.input, got, valid, tc.want, tc.valid)
 		}
 	}
+}
+
+func TestXtreamEPGUsesPanelTimezoneForNaiveWallClock(t *testing.T) {
+	origLocal := time.Local
+	time.Local = time.UTC
+	defer func() { time.Local = origLocal }()
+
+	const body = `{"epg_listings":[{"title":"Evening News","start":"2026-12-04 20:00:00","end":"2026-12-04 21:00:00"}]}`
+	wantStartUTC := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	wantStopUTC := time.Date(2026, 12, 4, 13, 0, 0, 0, time.UTC)
+	now := time.Date(2026, 12, 4, 12, 30, 0, 0, time.UTC)
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/player_api.php" && r.URL.Query().Get("action") == "get_simple_data_table" {
+			_, _ = io.WriteString(w, body)
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer server.Close()
+
+	catchupTpl := server.URL + "/streaming/timeshift.php?username=u&password=p&stream=42&start=${(b)yyyy-MM-dd:HH-mm|Asia/Shanghai}&duration=${duration_min}"
+
+	assertInterval := func(t *testing.T, progs []Programme) {
+		t.Helper()
+		if len(progs) != 1 {
+			t.Fatalf("got %d programmes, want 1", len(progs))
+		}
+		p := progs[0]
+		if !p.Start.UTC().Equal(wantStartUTC) || !p.Stop.UTC().Equal(wantStopUTC) {
+			t.Fatalf("interval = %s..%s UTC, want %s..%s UTC",
+				p.Start.UTC().Format(time.RFC3339), p.Stop.UTC().Format(time.RFC3339),
+				wantStartUTC.Format(time.RFC3339), wantStopUTC.Format(time.RFC3339))
+		}
+		// Template-less Xtream catch-up formats p.Start directly in its location.
+		if got := p.Start.Format("2006-01-02:15-04"); got != "2026-12-04:20-00" {
+			t.Fatalf("panel-local start format = %q, want %q", got, "2026-12-04:20-00")
+		}
+		// Template-based Xtream catch-up expands to the same panel-local 20:00 timestamp.
+		expanded := m3u.ExpandCatchupURL(catchupTpl, p.Start, p.Stop)
+		if !strings.Contains(expanded, "start=2026-12-04:20-00&duration=60") {
+			t.Fatalf("expanded catch-up URL = %q, want start=2026-12-04:20-00&duration=60", expanded)
+		}
+	}
+
+	t.Run("ParseXtreamEPGInLocation", func(t *testing.T) {
+		loc := ParseXtreamTimezone("Asia/Shanghai")
+		if loc == nil {
+			t.Fatal("ParseXtreamTimezone(Asia/Shanghai) = nil")
+		}
+		progs, err := ParseXtreamEPGInLocation([]byte(body), loc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertInterval(t, progs)
+	})
+
+	t.Run("ConfigMetaDataTimezone", func(t *testing.T) {
+		cfg := &model.Config{
+			ID:        "cfg-xtream",
+			Type:      model.ConfigTypeXtream,
+			RemoteURL: server.URL,
+			Username:  "u",
+			Password:  "p",
+			MetaData:  map[string]string{source.XtreamTimezoneMetaKey: "Asia/Shanghai"},
+		}
+		ch := model.Channel{
+			model.KeyName:     "News",
+			model.KeyURL:      server.URL + "/live/u/p/42.ts",
+			model.KeyStreamID: "42",
+		}
+		specs := BuildSourcePriorityForChannel(cfg, ch, "")
+		res := NewManager("", time.Hour).Lookup(t.Context(), server.Client(), ch, specs, now)
+		if res.Current == nil || res.Current.Title != "Evening News" {
+			t.Fatalf("Lookup current = %+v, attempts=%+v", res.Current, res.Attempts)
+		}
+		assertInterval(t, res.Programs)
+	})
+
+	t.Run("LegacyCatchupTemplateTimezone", func(t *testing.T) {
+		cfg := &model.Config{
+			ID:        "cfg-xtream-legacy",
+			Type:      model.ConfigTypeXtream,
+			RemoteURL: server.URL,
+			Username:  "u",
+			Password:  "p",
+		}
+		ch := model.Channel{
+			model.KeyName:          "News",
+			model.KeyURL:           server.URL + "/live/u/p/42.ts",
+			model.KeyStreamID:      "42",
+			model.KeyCatchup:       "xtream",
+			model.KeyCatchupSource: catchupTpl,
+		}
+		specs := BuildSourcePriorityForChannel(cfg, ch, "")
+		res := NewManager("", time.Hour).Lookup(t.Context(), server.Client(), ch, specs, now)
+		if res.Current == nil || res.Current.Title != "Evening News" {
+			t.Fatalf("Lookup current = %+v, attempts=%+v", res.Current, res.Attempts)
+		}
+		assertInterval(t, res.Programs)
+	})
+
+	t.Run("DetachedChannelFixedOffsetTimezone", func(t *testing.T) {
+		ch := model.Channel{
+			model.KeyName:           "News",
+			model.KeyURL:            server.URL + "/live/u/p/42.ts",
+			model.KeyStreamID:       "42",
+			model.KeyXtreamServer:   server.URL,
+			model.KeyXtreamUser:     "u",
+			model.KeyXtreamPass:     "p",
+			model.KeyXtreamTimezone: "+08:00",
+		}
+		specs := BuildSourcePriorityForChannel(nil, ch, "")
+		res := NewManager("", time.Hour).Lookup(t.Context(), server.Client(), ch, specs, now)
+		if res.Current == nil || res.Current.Title != "Evening News" {
+			t.Fatalf("Lookup current = %+v, attempts=%+v", res.Current, res.Attempts)
+		}
+		assertInterval(t, res.Programs)
+	})
+
+	t.Run("LegacyAccountFetchesAndCachesPanelTimezone", func(t *testing.T) {
+		var infoCalls atomic.Int32
+		legacySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Query().Get("action") {
+			case "get_simple_data_table":
+				_, _ = io.WriteString(w, body)
+			case "":
+				infoCalls.Add(1)
+				_, _ = io.WriteString(w, `{"user_info":{"auth":1,"status":"Active"},"server_info":{"timezone":"Asia/Shanghai"}}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer legacySrv.Close()
+
+		cfg := &model.Config{
+			ID:        "xc-legacy",
+			Type:      model.ConfigTypeXtream,
+			RemoteURL: legacySrv.URL,
+			Username:  "u",
+			Password:  "p",
+		}
+		ch := model.Channel{
+			model.KeyName:     "News",
+			model.KeyURL:      legacySrv.URL + "/live/u/p/42.ts",
+			model.KeyStreamID: "42",
+		}
+		mgr := NewManager("", time.Hour)
+		specs := BuildSourcePriorityForChannel(cfg, ch, "")
+		res1 := mgr.Lookup(t.Context(), legacySrv.Client(), ch, specs, now)
+		if res1.Current == nil || res1.Current.Title != "Evening News" {
+			t.Fatalf("first legacy Lookup current = %+v, attempts=%+v", res1.Current, res1.Attempts)
+		}
+		assertInterval(t, res1.Programs)
+
+		// Second lookup reuses the cached account timezone instead of re-querying player_api.php.
+		res2 := mgr.Lookup(t.Context(), legacySrv.Client(), ch, specs, now)
+		if res2.Current == nil || res2.Current.Title != "Evening News" {
+			t.Fatalf("second legacy Lookup current = %+v, attempts=%+v", res2.Current, res2.Attempts)
+		}
+		assertInterval(t, res2.Programs)
+		if got := infoCalls.Load(); got != 1 {
+			t.Fatalf("panel info requests = %d, want 1 (cached by account)", got)
+		}
+	})
 }

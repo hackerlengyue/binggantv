@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	_ "time/tzdata" // Xtream panel metadata may name IANA zones; keep them resolvable on every platform
 	"unicode"
 	"unicode/utf8"
 
@@ -18,9 +19,105 @@ import (
 	"github.com/MoeForge/moego/ojson"
 )
 
-// ParseXtreamEPG parses the Xtream get_simple_data_table response.
+// ParseXtreamEPG parses the Xtream get_simple_data_table response using time.Local
+// for naive wall-clock timestamps.
 func ParseXtreamEPG(body []byte) ([]Programme, error) {
-	return parseXtreamEPG(body, time.Local)
+	return ParseXtreamEPGInLocation(body, time.Local)
+}
+
+// ParseXtreamEPGInLocation parses the Xtream get_simple_data_table response,
+// interpreting naive wall-clock timestamps in zone (defaulting to time.Local
+// when zone is nil).
+func ParseXtreamEPGInLocation(body []byte, zone *time.Location) ([]Programme, error) {
+	return parseXtreamEPG(body, zone)
+}
+
+// ParseXtreamTimezone resolves an Xtream panel timezone descriptor (an IANA zone
+// name such as "Asia/Shanghai", a fixed UTC offset such as "+08:00" or "UTC+8",
+// or "UTC"/"GMT") to a *time.Location. Returns nil when raw is empty or invalid.
+func ParseXtreamTimezone(raw string) *time.Location {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	if strings.HasPrefix(s, "|") {
+		s = strings.TrimSpace(s[1:])
+	} else if strings.EqualFold(s, ":utc") || strings.EqualFold(s, ":gmt") || strings.EqualFold(s, ":z") {
+		return time.UTC
+	}
+	if s == "" || len(s) > 64 || strings.EqualFold(s, "local") {
+		return nil
+	}
+	switch strings.ToLower(s) {
+	case "utc", "gmt", "z":
+		return time.UTC
+	}
+	if offset, ok := parseXtreamTimezoneOffset(s); ok {
+		if offset == 0 {
+			return time.UTC
+		}
+		return xmltvFixedZone(offset)
+	}
+	hasLetter := false
+	for _, r := range s {
+		switch {
+		case r >= 'A' && r <= 'Z', r >= 'a' && r <= 'z':
+			hasLetter = true
+		case r >= '0' && r <= '9', r == '/', r == '_', r == '-', r == '+':
+		default:
+			return nil
+		}
+	}
+	if !hasLetter {
+		return nil
+	}
+	loc, err := time.LoadLocation(s)
+	if err != nil {
+		return nil
+	}
+	return loc
+}
+
+func parseXtreamTimezoneOffset(name string) (int, bool) {
+	prefixed := len(name) >= 3 && (strings.EqualFold(name[:3], "UTC") || strings.EqualFold(name[:3], "GMT"))
+	if prefixed {
+		name = name[3:]
+		if name == "" {
+			return 0, true
+		}
+	}
+	if len(name) < 2 || (name[0] != '+' && name[0] != '-') {
+		return 0, false
+	}
+	sign := name[0]
+	hours, minutes, hasColon := strings.Cut(name[1:], ":")
+	if !prefixed && !hasColon {
+		if len(hours) != 4 {
+			return 0, false
+		}
+		hours, minutes = hours[:2], hours[2:]
+	}
+	if len(hours) == 0 || len(hours) > 2 || (!prefixed && len(hours) != 2) ||
+		(hasColon && len(minutes) != 2) || !isASCIIDigits(hours) || (minutes != "" && !isASCIIDigits(minutes)) {
+		return 0, false
+	}
+	h, errH := strconv.Atoi(hours)
+	m := 0
+	if minutes != "" {
+		var errM error
+		m, errM = strconv.Atoi(minutes)
+		if errM != nil {
+			return 0, false
+		}
+	}
+	if errH != nil || m >= 60 || h > 14 || (h == 14 && m != 0) {
+		return 0, false
+	}
+	offset := h*3600 + m*60
+	if sign == '-' {
+		offset = -offset
+	}
+	return offset, true
 }
 
 // xtreamRow is one listing held until every row has been read. sortStart and
@@ -425,13 +522,24 @@ func normalizeXtreamServerURL(serverURL string) string {
 	return "http://" + wrapBareIPv6Endpoint(serverURL)
 }
 
-// FetchXtreamEPG requests the programme schedule for a stream ID. Headers must
-// be scoped to serverURL by the caller.
+// FetchXtreamEPG requests the programme schedule for a stream ID using time.Local
+// for naive wall-clock timestamps. Headers must be scoped to serverURL by the caller.
 func FetchXtreamEPG(ctx context.Context, client *http.Client, serverURL, username, password, streamID string, headers map[string]string) ([]Programme, error) {
-	streamID = strings.TrimSpace(streamID)
-	if streamID == "" {
-		return nil, errors.New("missing Xtream stream ID")
+	return FetchXtreamEPGInLocation(ctx, client, serverURL, username, password, streamID, headers, time.Local)
+}
+
+// FetchXtreamEPGInLocation requests the programme schedule for a stream ID and
+// interprets naive wall-clock timestamps in zone (defaulting to time.Local when
+// zone is nil). Headers must be scoped to serverURL by the caller.
+func FetchXtreamEPGInLocation(ctx context.Context, client *http.Client, serverURL, username, password, streamID string, headers map[string]string, zone *time.Location) ([]Programme, error) {
+	body, err := fetchXtreamEPGJSON(ctx, client, serverURL, username, password, streamID, headers)
+	if err != nil {
+		return nil, err
 	}
+	return parseXtreamEPGForStream(body, streamID, zone)
+}
+
+func xtreamPlayerAPIEndpoint(serverURL, username, password string) (*url.URL, error) {
 	endpoint, err := parseEndpoint(normalizeXtreamServerURL(serverURL))
 	if err != nil {
 		return nil, err
@@ -465,20 +573,97 @@ func FetchXtreamEPG(ctx context.Context, client *http.Client, serverURL, usernam
 	if password != "" || !query.Has("password") {
 		query.Set("password", password)
 	}
-	query.Set("action", "get_simple_data_table")
-	query.Set("stream_id", streamID)
 	endpoint.RawQuery = query.Encode()
+	return endpoint, nil
+}
 
-	body, err := fetchJSON(ctx, client, endpoint, headers)
+func fetchXtreamEPGJSON(ctx context.Context, client *http.Client, serverURL, username, password, streamID string, headers map[string]string) ([]byte, error) {
+	streamID = strings.TrimSpace(streamID)
+	if streamID == "" {
+		return nil, errors.New("missing Xtream stream ID")
+	}
+	endpoint, err := xtreamPlayerAPIEndpoint(serverURL, username, password)
 	if err != nil {
 		return nil, err
 	}
-	programs, err := ParseXtreamEPG(body)
-	streamID = cloneProgrammeText(streamID, maxXMLTVChannelIDBytes)
+	query := endpoint.Query()
+	query.Set("action", "get_simple_data_table")
+	query.Set("stream_id", streamID)
+	endpoint.RawQuery = query.Encode()
+	return fetchJSON(ctx, client, endpoint, headers)
+}
+
+func parseXtreamEPGForStream(body []byte, streamID string, zone *time.Location) ([]Programme, error) {
+	programs, err := ParseXtreamEPGInLocation(body, zone)
+	streamID = cloneProgrammeText(strings.TrimSpace(streamID), maxXMLTVChannelIDBytes)
 	for i := range programs {
 		if programs[i].ChannelID == "" {
 			programs[i].ChannelID = streamID
 		}
 	}
 	return programs, err
+}
+
+// FetchXtreamServerTimezone queries the Xtream account info endpoint
+// (player_api.php without an action) and extracts a validated server_info.timezone.
+func FetchXtreamServerTimezone(ctx context.Context, client *http.Client, serverURL, username, password string, headers map[string]string) (string, *time.Location, error) {
+	endpoint, err := xtreamPlayerAPIEndpoint(serverURL, username, password)
+	if err != nil {
+		return "", nil, err
+	}
+	query := endpoint.Query()
+	query.Del("action")
+	query.Del("stream_id")
+	endpoint.RawQuery = query.Encode()
+	body, err := fetchJSON(ctx, client, endpoint, headers)
+	if err != nil {
+		return "", nil, err
+	}
+	doc := ojson.ParseBytes(body)
+	if !doc.IsObject() {
+		return "", nil, nil
+	}
+	rawTZ := strings.TrimSpace(jsonString(doc.Get("server_info.timezone")))
+	if rawTZ == "" {
+		return "", nil, nil
+	}
+	loc := ParseXtreamTimezone(rawTZ)
+	if loc == nil {
+		return "", nil, nil
+	}
+	return rawTZ, loc, nil
+}
+
+// xtreamBodyNeedsTimezone reports whether any listing in an Xtream EPG payload
+// contains naive wall-clock timestamps (missing both epoch seconds and an explicit
+// timezone offset) whose instant depends on the panel timezone.
+func xtreamBodyNeedsTimezone(body []byte) bool {
+	_, items, err := programmeJSON(body, "Xtream", "epg_listings")
+	if err != nil {
+		return false
+	}
+	needed := false
+	items.ForEach(func(index, row ojson.Result) bool {
+		if index.Int() >= maxParsedProgrammes {
+			return false
+		}
+		if !row.IsObject() {
+			return true
+		}
+		startRaw := jsonProgrammeTime(row.Get("start"))
+		stopRaw := jsonProgrammeTime(row.Get("end"))
+		startUnix := jsonProgrammeTime(row.Get("start_timestamp"))
+		stopUnix := jsonProgrammeTime(row.Get("stop_timestamp"))
+		start, _, authStart := xtreamTimeInLocation(startUnix, startRaw, time.UTC, time.Time{}, false)
+		stop, _, authStop := xtreamTimeInLocation(stopUnix, stopRaw, xtreamStopZone(start, time.UTC), time.Time{}, true)
+		if start.IsZero() || stop.IsZero() {
+			return true
+		}
+		if !authStart || !authStop {
+			needed = true
+			return false
+		}
+		return true
+	})
+	return needed
 }

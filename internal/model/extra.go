@@ -34,6 +34,7 @@ const (
 	KeyXtreamServer      = "xtream-server"
 	KeyXtreamUser        = "xtream-user"
 	KeyXtreamPass        = "xtream-pass"
+	KeyXtreamTimezone    = "xtream-timezone"
 	KeySkipGlobalHeaders = "skip-global-headers"
 	KeyVODRating         = "vod-rating"
 	KeyVODYear           = "vod-year"

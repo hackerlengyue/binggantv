@@ -90,7 +90,7 @@ type SourceSpec struct {
 	MergeMemberID                string
 	Client                       *http.Client
 	ClientErr                    error // transport setup failed, so skip cache and network access
-	Username, Password, StreamID string
+	Username, Password, StreamID, Timezone string
 	ForceRefresh                 bool        // bypass cached XMLTV for this lookup
 	CacheValid                   func() bool // whether the transport still permits committing this guide
 	NativeHops                   func() map[string]string
@@ -170,7 +170,8 @@ func BuildSourcePriorityWithMergeMembers(cfg *model.Config, ch model.Channel, me
 		if cfg.Type == model.ConfigTypeXtream {
 			add(SourceSpec{
 				URL: cfg.RemoteURL, Kind: formatXtream, Headers: cfg.Headers,
-				Username: cfg.Username, Password: cfg.Password, FromConfig: true,
+				Username: cfg.Username, Password: cfg.Password,
+				Timezone: xtreamSourceTimezone(cfg, ch), FromConfig: true,
 			})
 		} else if ch != nil {
 			if xServer := strings.TrimSpace(ch[model.KeyXtreamServer]); xServer != "" {
@@ -178,6 +179,7 @@ func BuildSourcePriorityWithMergeMembers(cfg *model.Config, ch model.Channel, me
 					URL: xServer, Kind: formatXtream, Headers: xtreamChannelHeaders(ch, xServer),
 					Username: strings.TrimSpace(ch[model.KeyXtreamUser]),
 					Password: strings.TrimSpace(ch[model.KeyXtreamPass]),
+					Timezone: xtreamChannelTimezone(ch),
 				})
 			}
 		}
@@ -221,6 +223,7 @@ func BuildSourcePriorityWithMergeMembers(cfg *model.Config, ch model.Channel, me
 				URL: xServer, Kind: formatXtream, Headers: xtreamChannelHeaders(ch, xServer),
 				Username: strings.TrimSpace(ch[model.KeyXtreamUser]),
 				Password: strings.TrimSpace(ch[model.KeyXtreamPass]),
+				Timezone: xtreamChannelTimezone(ch),
 			})
 		}
 	}
@@ -266,6 +269,64 @@ func scopeXtreamPlaybackHeaders(headers map[string]string, streamURL, endpoint s
 		return headers
 	}
 	return stripCredentialHeaders(headers)
+}
+
+func xtreamSourceTimezone(cfg *model.Config, ch model.Channel) string {
+	if cfg != nil && cfg.Type == model.ConfigTypeXtream {
+		if cfg.MetaData != nil {
+			if tz := strings.TrimSpace(cfg.MetaData[source.XtreamTimezoneMetaKey]); tz != "" && ParseXtreamTimezone(tz) != nil {
+				return tz
+			}
+		}
+	}
+	if tz := xtreamChannelTimezone(ch); tz != "" {
+		return tz
+	}
+	if cfg != nil && cfg.Type == model.ConfigTypeXtream {
+		if tz := xtreamCatchupSourceTimezone(cfg.CatchupSource); tz != "" && ParseXtreamTimezone(tz) != nil {
+			return tz
+		}
+	}
+	return ""
+}
+
+func xtreamChannelTimezone(ch model.Channel) string {
+	if ch == nil {
+		return ""
+	}
+	if tz := strings.TrimSpace(ch[model.KeyXtreamTimezone]); tz != "" && ParseXtreamTimezone(tz) != nil {
+		return tz
+	}
+	if tz := xtreamCatchupSourceTimezone(ch[model.KeyCatchupSource]); tz != "" && ParseXtreamTimezone(tz) != nil {
+		return tz
+	}
+	return ""
+}
+
+// ExtractXtreamCatchupTimezone extracts a panel timezone descriptor encoded in
+// a generated Xtream catch-up template (or returns empty when none is present).
+func ExtractXtreamCatchupTimezone(raw string) string {
+	return xtreamCatchupSourceTimezone(raw)
+}
+
+func xtreamCatchupSourceTimezone(raw string) string {
+	const marker = "&start=${(b)yyyy-MM-dd:HH-mm"
+	_, after, ok := strings.Cut(raw, marker)
+	if !ok {
+		return ""
+	}
+	zone, _, ok := strings.Cut(after, "}")
+	if !ok {
+		return ""
+	}
+	zone = strings.TrimSpace(zone)
+	if strings.EqualFold(zone, ":utc") {
+		return "UTC"
+	}
+	if tz, ok := strings.CutPrefix(zone, "|"); ok {
+		return strings.TrimSpace(tz)
+	}
+	return ""
 }
 
 func diagnosticSourceURL(spec SourceSpec) string {
@@ -714,7 +775,19 @@ func (m *Manager) lookupSource(ctx context.Context, client *http.Client, ch mode
 			// Config headers are already scoped to the configured Xtream server.
 			headers = scopeXtreamPlaybackHeaders(headers, ch.URL(), spec.URL)
 		}
-		programs, err := FetchXtreamEPG(ctx, client, spec.URL, spec.Username, spec.Password, id, headers)
+		tz := strings.TrimSpace(spec.Timezone)
+		zone := ParseXtreamTimezone(tz)
+		if zone == nil {
+			zone = ParseXtreamTimezone(xtreamChannelTimezone(ch))
+		}
+		body, err := fetchXtreamEPGJSON(ctx, client, spec.URL, spec.Username, spec.Password, id, headers)
+		if err != nil {
+			return nil, err
+		}
+		if zone == nil && xtreamBodyNeedsTimezone(body) {
+			zone = m.resolveXtreamAccountTimezone(ctx, client, spec, headers)
+		}
+		programs, err := parseXtreamEPGForStream(body, id, zone)
 		if err == nil && len(programs) == 0 {
 			err = errors.New("no Xtream programmes for stream ID")
 		}

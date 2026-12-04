@@ -585,3 +585,146 @@ func TestXtreamIntegerRejectsOverflow(t *testing.T) {
 		}
 	}
 }
+
+func TestXtreamSeriesInfoPreservesSeasonZeroAndFallsBackInvalidToOne(t *testing.T) {
+	raw := []byte(`{
+		"info": {"name": "Galaxy Quest", "cover": "https://example.test/series.jpg"},
+		"seasons": [
+			{"season_number": 0, "name": "Specials", "cover": "https://example.test/s0.jpg"},
+			{"season_number": 1, "name": "Season 1", "cover": "https://example.test/s1.jpg"},
+			{"season_number": -1, "name": "Invalid", "cover": "https://example.test/bad.jpg"}
+		],
+		"episodes": {
+			"0": [
+				{"id": "10", "episode_num": 1, "season": 0, "title": "Holiday Special", "container_extension": "mp4"},
+				{"id": "11", "episode_num": 2, "title": "Behind The Scenes", "container_extension": "mp4"}
+			],
+			"1": [
+				{"id": "20", "episode_num": 1, "season": 1, "title": "Pilot", "container_extension": "mp4"}
+			],
+			"invalid": [
+				{"id": "21", "episode_num": 2, "title": "Missing Season Fallback", "container_extension": "mp4"}
+			],
+			"-2": [
+				{"id": "22", "episode_num": 3, "season": -1, "title": "Negative Season Fallback", "container_extension": "mp4"}
+			]
+		}
+	}`)
+
+	x := &XtreamClient{Username: "u", Password: "p"}
+	const base = "https://example.test"
+	info, err := x.decodeSeriesInfo(raw, base, base, "example.test", "series-42", maxCatalogEntries, maxCatalogParsedBytes)
+	if err != nil {
+		t.Fatalf("decodeSeriesInfo: %v", err)
+	}
+	if len(info.Seasons) != 2 {
+		t.Fatalf("got %d seasons, want 2: %+v", len(info.Seasons), info.Seasons)
+	}
+
+	s0 := info.Seasons[0]
+	if s0.SeasonNumber != 0 || s0.Name != "Specials" || s0.Cover != "https://example.test/s0.jpg" {
+		t.Fatalf("season 0 metadata = %+v, want SeasonNumber=0 Name=Specials Cover=s0.jpg", s0)
+	}
+	if len(s0.Episodes) != 2 {
+		t.Fatalf("season 0 episodes = %d, want 2: %+v", len(s0.Episodes), s0.Episodes)
+	}
+	for i, ep := range s0.Episodes {
+		if ep.Season != 0 {
+			t.Errorf("season 0 episode[%d] Season = %d, want 0", i, ep.Season)
+		}
+		if ep.Cover != "https://example.test/s0.jpg" {
+			t.Errorf("season 0 episode[%d] Cover = %q, want season 0 cover", i, ep.Cover)
+		}
+	}
+	if s0.Episodes[0].Title != "Holiday Special" || s0.Episodes[1].Title != "Behind The Scenes" {
+		t.Fatalf("season 0 episode titles = %q, %q", s0.Episodes[0].Title, s0.Episodes[1].Title)
+	}
+
+	s1 := info.Seasons[1]
+	if s1.SeasonNumber != 1 || s1.Name != "Season 1" || s1.Cover != "https://example.test/s1.jpg" {
+		t.Fatalf("season 1 metadata = %+v, want SeasonNumber=1 Name=Season 1 Cover=s1.jpg", s1)
+	}
+	if len(s1.Episodes) != 3 {
+		t.Fatalf("season 1 episodes = %d, want 3 (season 1 + 2 invalid fallbacks): %+v", len(s1.Episodes), s1.Episodes)
+	}
+	for i, ep := range s1.Episodes {
+		if ep.Season != 1 {
+			t.Errorf("season 1 episode[%d] Season = %d, want 1", i, ep.Season)
+		}
+	}
+
+	t.Run("ArrayOfArraysHonorsAdvertisedSeasonZero", func(t *testing.T) {
+		arrRaw := `{
+			"info": {"name": "Array Show"},
+			"seasons": [
+				{"season_number": 0, "name": "Specials"},
+				{"season_number": 1, "name": "Season 1"}
+			],
+			"episodes": [
+				[{"id": "sp1", "episode_num": 1, "title": "OVA 1", "container_extension": "mp4"}],
+				[{"id": "ep1", "episode_num": 1, "title": "Episode 1", "container_extension": "mp4"},
+				 {"id": "ep2", "season": 2, "episode_num": 1, "title": "Explicit S2", "container_extension": "mp4"}]
+			]
+		}`
+		arrInfo, err := x.decodeSeriesInfo([]byte(arrRaw), base, base, "example.test", "s-arr", maxCatalogEntries, maxCatalogParsedBytes)
+		if err != nil {
+			t.Fatalf("decodeSeriesInfo(array) failed: %v", err)
+		}
+		if len(arrInfo.Seasons) != 3 {
+			t.Fatalf("got %d seasons, want 3 (0, 1, 2): %+v", len(arrInfo.Seasons), arrInfo.Seasons)
+		}
+		if arrInfo.Seasons[0].SeasonNumber != 0 || arrInfo.Seasons[0].Name != "Specials" || arrInfo.Seasons[0].Episodes[0].Title != "OVA 1" {
+			t.Fatalf("season 0 = %+v", arrInfo.Seasons[0])
+		}
+		if arrInfo.Seasons[1].SeasonNumber != 1 || arrInfo.Seasons[1].Name != "Season 1" || arrInfo.Seasons[1].Episodes[0].Title != "Episode 1" {
+			t.Fatalf("season 1 = %+v", arrInfo.Seasons[1])
+		}
+		if arrInfo.Seasons[2].SeasonNumber != 2 || arrInfo.Seasons[2].Episodes[0].Title != "Explicit S2" {
+			t.Fatalf("season 2 = %+v", arrInfo.Seasons[2])
+		}
+	})
+
+	t.Run("ArrayOfArraysWithPartialMetadataKeepsOneBasedFallback", func(t *testing.T) {
+		arrRaw := `{
+			"info": {"name": "Partial Meta Show"},
+			"seasons": [
+				{"season_number": 2, "name": "Season 2"}
+			],
+			"episodes": [
+				[{"id": "e1", "episode_num": 1, "title": "First Group", "container_extension": "mp4"}],
+				[{"id": "e2", "episode_num": 1, "title": "Second Group", "container_extension": "mp4"}]
+			]
+		}`
+		arrInfo, err := x.decodeSeriesInfo([]byte(arrRaw), base, base, "example.test", "s-partial", maxCatalogEntries, maxCatalogParsedBytes)
+		if err != nil {
+			t.Fatalf("decodeSeriesInfo(partial array) failed: %v", err)
+		}
+		if len(arrInfo.Seasons) != 2 || arrInfo.Seasons[0].SeasonNumber != 1 || arrInfo.Seasons[1].SeasonNumber != 2 {
+			t.Fatalf("partial metadata seasons = %+v, want [1, 2]", arrInfo.Seasons)
+		}
+	})
+
+	t.Run("ArrayOfArraysWithContradictingMetadataOrderKeepsOneBasedFallback", func(t *testing.T) {
+		arrRaw := `{
+			"info": {"name": "Reversed Meta Show"},
+			"seasons": [
+				{"season_number": 2, "name": "Season 2"},
+				{"season_number": 1, "name": "Season 1"}
+			],
+			"episodes": [
+				[{"id": "e1", "season": 1, "episode_num": 1, "title": "S1E1", "container_extension": "mp4"}],
+				[{"id": "e2", "episode_num": 1, "title": "S2E1 Untagged", "container_extension": "mp4"}]
+			]
+		}`
+		arrInfo, err := x.decodeSeriesInfo([]byte(arrRaw), base, base, "example.test", "s-rev", maxCatalogEntries, maxCatalogParsedBytes)
+		if err != nil {
+			t.Fatalf("decodeSeriesInfo(reversed meta) failed: %v", err)
+		}
+		if len(arrInfo.Seasons) != 2 || arrInfo.Seasons[0].SeasonNumber != 1 || arrInfo.Seasons[1].SeasonNumber != 2 {
+			t.Fatalf("reversed metadata seasons = %+v, want [1, 2]", arrInfo.Seasons)
+		}
+		if arrInfo.Seasons[0].Episodes[0].Title != "S1E1" || arrInfo.Seasons[1].Episodes[0].Title != "S2E1 Untagged" {
+			t.Fatalf("episodes misassigned: s1=%+v s2=%+v", arrInfo.Seasons[0].Episodes, arrInfo.Seasons[1].Episodes)
+		}
+	})
+}

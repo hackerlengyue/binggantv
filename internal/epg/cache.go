@@ -76,6 +76,12 @@ const (
 	diypTodayTTL        = 15 * time.Minute
 	diypPastTTL         = 24 * time.Hour
 
+	// Bound the in-memory Xtream account timezone cache for legacy channels
+	// whose stored snapshot predates KeyXtreamTimezone and has no catch-up suffix.
+	maxXtreamZoneCacheEntries = 256
+	xtreamZoneHitTTL          = 6 * time.Hour
+	xtreamZoneMissTTL         = 10 * time.Minute
+
 	// Disk warmups and network loads share this limit through parsing and
 	// index construction, including simultaneous misses on different keys.
 	maxConcurrentWarmParses = 2
@@ -123,6 +129,8 @@ type Manager struct {
 	diyp         map[diypScheduleKey]*diypEntry
 	diypBytes    int64
 	maxDIYPBytes int64 // Immutable after construction.
+	// xtreamZones caches panel timezones by Xtream account under mu.
+	xtreamZones map[string]xtreamZoneEntry
 	// cacheGen is advanced by ClearCache while mu is held. A DIYP fetch records
 	// it before its request starts and only publishes its parsed schedule if the
 	// generation is still current, so a fetch that was in flight across a clear
@@ -1844,12 +1852,88 @@ func guideCacheKey(spec SourceSpec) string {
 		input = appendHashField(input, spec.Username)
 		input = appendHashField(input, spec.Password)
 		input = appendHashField(input, spec.StreamID)
+		input = appendHashField(input, strings.TrimSpace(spec.Timezone))
 	} else {
 		input = appendHashField(input, "")
 	}
 	input = appendCacheHeaders(input, spec.Headers)
 	digest := sha256.Sum256(input)
 	return cachePrefix + hex.EncodeToString(digest[:]) + cacheSuffix
+}
+
+type xtreamZoneEntry struct {
+	loc       *time.Location
+	expiresAt time.Time
+}
+
+func xtreamAccountTimezoneKey(spec SourceSpec, headers map[string]string) string {
+	var scratch [256]byte
+	input := scratch[:0]
+	input = appendHashField(input, normalizeXtreamServerURL(spec.URL))
+	input = appendHashField(input, "transport:"+strings.TrimSpace(spec.TransportKey))
+	input = appendHashField(input, spec.Username)
+	input = appendHashField(input, spec.Password)
+	input = appendCacheHeaders(input, headers)
+	digest := sha256.Sum256(input)
+	return hex.EncodeToString(digest[:])
+}
+
+func (m *Manager) resolveXtreamAccountTimezone(ctx context.Context, client *http.Client, spec SourceSpec, headers map[string]string) *time.Location {
+	if m == nil {
+		_, loc, _ := FetchXtreamServerTimezone(ctx, client, spec.URL, spec.Username, spec.Password, headers)
+		return loc
+	}
+	key := xtreamAccountTimezoneKey(spec, headers)
+	now := time.Now()
+	m.mu.Lock()
+	gen := m.cacheGen
+	if entry, ok := m.xtreamZones[key]; ok {
+		if now.Before(entry.expiresAt) {
+			m.mu.Unlock()
+			return entry.loc
+		}
+		delete(m.xtreamZones, key)
+	}
+	m.mu.Unlock()
+
+	_, loc, err := FetchXtreamServerTimezone(ctx, client, spec.URL, spec.Username, spec.Password, headers)
+	if err != nil && isContextCancelError(ctx, err) {
+		return nil
+	}
+	ttl := xtreamZoneHitTTL
+	if loc == nil {
+		ttl = xtreamZoneMissTTL
+	}
+	fetchedAt := time.Now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.cacheGen != gen {
+		return loc
+	}
+	if m.xtreamZones == nil {
+		m.xtreamZones = make(map[string]xtreamZoneEntry)
+	}
+	if len(m.xtreamZones) >= maxXtreamZoneCacheEntries {
+		for k, v := range m.xtreamZones {
+			if !fetchedAt.Before(v.expiresAt) {
+				delete(m.xtreamZones, k)
+			}
+		}
+		if len(m.xtreamZones) >= maxXtreamZoneCacheEntries {
+			var oldestKey string
+			var oldestExp time.Time
+			for k, v := range m.xtreamZones {
+				if oldestKey == "" || v.expiresAt.Before(oldestExp) {
+					oldestKey, oldestExp = k, v.expiresAt
+				}
+			}
+			if oldestKey != "" {
+				delete(m.xtreamZones, oldestKey)
+			}
+		}
+	}
+	m.xtreamZones[key] = xtreamZoneEntry{loc: loc, expiresAt: fetchedAt.Add(ttl)}
+	return loc
 }
 
 func (m *Manager) readDisk(ctx context.Context, spec SourceSpec, key string) (*Guide, map[string]string, bool) {
@@ -3474,6 +3558,7 @@ func (m *Manager) ClearCache() error {
 	// fetch already in flight cannot repopulate the cache after this clear.
 	clear(m.diyp)
 	m.diypBytes = 0
+	clear(m.xtreamZones)
 	m.cacheGen++
 	m.gen.Add(1)
 	m.mu.Unlock()
