@@ -179,3 +179,75 @@ func TestQuickPlayM3U8SubscriptionDetectionAndHLSPlayback(t *testing.T) {
 		}
 	})
 }
+
+func TestQuickPlayScriptAndExtensionlessOriginRejectingRangeWith400And403(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		path         string
+		rejectStatus int
+	}{
+		{name: "stream_php_403", path: "/stream.php?ch=1", rejectStatus: http.StatusForbidden},
+		{name: "stream_php_400", path: "/stream.php?ch=2", rejectStatus: http.StatusBadRequest},
+		{name: "extensionless_live_403", path: "/live", rejectStatus: http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var rangeHeaders []string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				rangeHeaders = append(rangeHeaders, r.Header.Get("Range"))
+				if r.Header.Get("Range") != "" {
+					http.Error(w, "range rejected", tc.rejectStatus)
+					return
+				}
+				w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+				_, _ = io.WriteString(w, "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n")
+			}))
+			defer srv.Close()
+
+			a := newApp()
+			a.disableVideoOpen = true
+			a.settings.useSystemHTTPProxy = false
+			raw := srv.URL + tc.path
+			a.quickPlayURL = raw
+			a.submitQuickPlayNetwork()
+			if a.quickPlayError != "" {
+				t.Fatalf("unexpected quickPlayError = %q", a.quickPlayError)
+			}
+			if a.player.channel == nil || a.player.channel.URL() != raw {
+				t.Fatalf("expected Quick Play to open %q after unranged retry, got ch=%+v", raw, a.player.channel)
+			}
+			if len(rangeHeaders) != 2 || rangeHeaders[0] == "" || rangeHeaders[1] != "" {
+				t.Fatalf("observed Range headers = %q, want [synthetic, \"\"]", rangeHeaders)
+			}
+		})
+	}
+
+	t.Run("explicit_custom_range_header_is_preserved_on_403", func(t *testing.T) {
+		var rangeHeaders []string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			rangeHeaders = append(rangeHeaders, r.Header.Get("Range"))
+			if r.Header.Get("Range") != "" {
+				http.Error(w, "range forbidden", http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = io.WriteString(w, "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n")
+		}))
+		defer srv.Close()
+
+		a := newApp()
+		a.disableVideoOpen = true
+		a.settings.useSystemHTTPProxy = false
+		a.quickPlayURL = srv.URL + "/stream.php"
+		a.quickPlayHeaders = "Range: bytes=0-1023"
+		a.submitQuickPlayNetwork()
+		if a.quickPlayError == "" {
+			t.Fatal("expected explicit Range 403 to fail without stripping Range")
+		}
+		if a.player.channel != nil {
+			t.Fatalf("explicit Range 403 unexpectedly started playback: %+v", a.player.channel)
+		}
+		if len(rangeHeaders) != 1 || rangeHeaders[0] != "bytes=0-1023" {
+			t.Fatalf("explicit Range requests = %q, want [bytes=0-1023]", rangeHeaders)
+		}
+	})
+}

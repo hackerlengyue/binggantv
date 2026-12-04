@@ -416,10 +416,10 @@ func (s *PlaylistSniffer) fetchOutcome(ctx context.Context, rawURL string, heade
 		if !retry || !addedRange || attempt > 0 {
 			return out
 		}
-		// Some servers reject the prefix Range (416) or return a slice that
-		// cannot be classified. Ask once for the complete representation. A
-		// failed retry must not overwrite resp with nil: the deferred cleanup
-		// and the loop above would dereference it.
+		// Some servers reject the synthetic prefix Range (400/403/416) or return a
+		// slice that cannot be classified. Ask once for the complete representation
+		// without the app-added Range header. A failed retry must not overwrite
+		// resp with nil: the deferred cleanup and the loop above would dereference it.
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
@@ -507,7 +507,9 @@ func readSniffPrefix(r io.Reader, limit int) (buf []byte, hitEOF bool, err error
 func sniffResponseOutcome(resp *http.Response) (out SniffOutcome, retry bool) {
 	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
 	status := resp.StatusCode
-	if status == http.StatusRequestedRangeNotSatisfiable {
+	if status == http.StatusRequestedRangeNotSatisfiable ||
+		status == http.StatusBadRequest ||
+		status == http.StatusForbidden {
 		return SniffOutcome{
 			Kind:        SniffOutcomeRejected,
 			Cacheable:   sniffStatusCacheable(status),

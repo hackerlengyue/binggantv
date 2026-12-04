@@ -135,7 +135,9 @@ func mediaOptions(req player.BackendOpenRequest) []option {
 		{Name: "vd-lavc-threads", Value: decoderThreads},
 		{Name: "deinterlace", Value: deinterlaceValue(req)},
 		{Name: "vf", Value: videoFilterChain(req)},
-		{Name: "video-rotate", Value: "no"},
+		// "0" preserves container display-matrix rotation (unlike "no", which
+		// discards orientation metadata and leaves portrait videos sideways).
+		{Name: "video-rotate", Value: "0"},
 		{Name: "video-zoom", Value: videoZoomValue(transform)},
 		{Name: "video-aspect-override", Value: asp.Override},
 		{Name: "panscan", Value: secondsValue(asp.Panscan)},
@@ -412,9 +414,120 @@ func deinterlaceValue(req player.BackendOpenRequest) string {
 	return "yes"
 }
 
+// normalizeRotationDeg maps any signed or accumulated rotation angle to one of
+// 0, 90, 180, or 270 degrees clockwise.
+func normalizeRotationDeg(deg int) int {
+	normalized := ((deg % 360) + 360) % 360
+	return ((normalized + 45) / 90) % 4 * 90
+}
+
+// composeVideoTransform combines the container's display rotation (applied
+// first so portrait streams start upright) with the user's manual flips and
+// rotation into a single pre-rotation flip pair plus total clockwise angle.
+// In D4: R_m * Flip * R_c = R_(c+m) * Flip', where Flip' swaps H and V when c
+// is a quarter turn (90 or 270 degrees).
+func composeVideoTransform(containerRotate int, t player.VideoTransform) (flipH, flipV bool, totalRotate int) {
+	c := normalizeRotationDeg(containerRotate)
+	t = player.NormalizeVideoTransform(t)
+	flipH, flipV = t.FlipH, t.FlipV
+	if quarterTurn(c) {
+		flipH, flipV = flipV, flipH
+	}
+	return flipH, flipV, (c + t.RotateDeg) % 360
+}
+
+// rotationSample holds the rotation metadata read from mpv during a stats poll.
+type rotationSample struct {
+	decRotate          int
+	hasDecRotate       bool
+	paramsRotate       int
+	hasParamsRotate    bool
+	unappliedOutRotate int
+}
+
+// rotationState tracks container display-matrix rotation ownership and a
+// monotonic filter generation so pollStats cannot clobber a concurrent user
+// transform or filter control with stale pre-takeover metadata.
+type rotationState struct {
+	sourceRotate           int  // normalized container display rotation (0/90/180/270)
+	filterOwnsSourceRotate bool // true when vf applies sourceRotate with video-rotate=no
+	vfGen                  uint64
+}
+
+func (s *rotationState) reset() {
+	s.sourceRotate = 0
+	s.filterOwnsSourceRotate = false
+	s.vfGen++
+}
+
+func (s *rotationState) effectiveFilterChain(req player.BackendOpenRequest) string {
+	if s.filterOwnsSourceRotate {
+		return videoFilterChainForRotation(req, s.sourceRotate)
+	}
+	return videoFilterChain(req)
+}
+
+// applyManualTransform updates rotation ownership for a user SetVideoTransform
+// call and reports whether video-rotate="no" must be written before vf.
+func (s *rotationState) applyManualTransform(req player.BackendOpenRequest) (needVideoRotateNo bool, vf string) {
+	s.vfGen++
+	if s.sourceRotate != 0 && !s.filterOwnsSourceRotate {
+		s.filterOwnsSourceRotate = true
+		needVideoRotateNo = true
+	}
+	return needVideoRotateNo, s.effectiveFilterChain(req)
+}
+
+// applyFilterControl bumps vfGen for a non-transform vf update (quality
+// enhance, video color) and returns the rebuilt filter chain.
+func (s *rotationState) applyFilterControl(req player.BackendOpenRequest) string {
+	s.vfGen++
+	return s.effectiveFilterChain(req)
+}
+
+// reconcilePoll merges an unlocked rotationSample into s. startVFGen is the
+// value of s.vfGen captured before the unlocked property reads.
+func (s *rotationState) reconcilePoll(req player.BackendOpenRequest, startVFGen uint64, sample rotationSample) (applyRotateNo, applyVF, staleSample bool, nextVF string) {
+	vfChangedDuringPoll := s.vfGen != startVFGen
+	prevSourceRotate := s.sourceRotate
+	switch {
+	case sample.hasDecRotate:
+		// Decoder-level display matrix rotation is unaffected by video-rotate=no.
+		s.sourceRotate = normalizeRotationDeg(sample.decRotate)
+	case !s.filterOwnsSourceRotate && !vfChangedDuringPoll && sample.hasParamsRotate:
+		// video-params/rotate reflects container rotation only while
+		// video-rotate stayed "0" across the entire sample.
+		s.sourceRotate = normalizeRotationDeg(sample.paramsRotate)
+	case !s.filterOwnsSourceRotate && !vfChangedDuringPoll && sample.unappliedOutRotate != 0:
+		s.sourceRotate = normalizeRotationDeg(sample.unappliedOutRotate)
+	}
+	sourceChanged := s.sourceRotate != prevSourceRotate
+	t := player.NormalizeVideoTransform(req.VideoTransform)
+	hasManualGeom := t.RotateDeg != 0 || t.FlipH || t.FlipV
+	hasUnappliedOut := !vfChangedDuringPoll && normalizeRotationDeg(sample.unappliedOutRotate) != 0
+	if !s.filterOwnsSourceRotate && (hasUnappliedOut || (s.sourceRotate != 0 && hasManualGeom)) {
+		s.filterOwnsSourceRotate = true
+		applyRotateNo = true
+		applyVF = true
+		s.vfGen++
+		nextVF = s.effectiveFilterChain(req)
+	} else if s.filterOwnsSourceRotate && sourceChanged {
+		applyVF = true
+		s.vfGen++
+		nextVF = s.effectiveFilterChain(req)
+	}
+	return applyRotateNo, applyVF, vfChangedDuringPoll, nextVF
+}
+
 // videoFilterChain applies geometry and color to the pixels before the
 // software render API scales them and composites subtitles.
 func videoFilterChain(req player.BackendOpenRequest) string {
+	return videoFilterChainForRotation(req, 0)
+}
+
+// videoFilterChainForRotation builds the vf chain when containerRotate is
+// composed directly into the software filter chain alongside manual controls.
+func videoFilterChainForRotation(req player.BackendOpenRequest, containerRotate int) string {
 	var filters []string
 	if wantsDoubleRateDeinterlace(req) {
 		filters = append(filters, "yadif=mode=send_field:deint=interlaced")
@@ -422,14 +535,14 @@ func videoFilterChain(req player.BackendOpenRequest) string {
 	if req.QualityEnhance && !req.LowMemoryProfile {
 		filters = append(filters, qualityEnhanceFilter)
 	}
-	transform := player.NormalizeVideoTransform(req.VideoTransform)
-	if transform.FlipH {
+	flipH, flipV, totalRotate := composeVideoTransform(containerRotate, req.VideoTransform)
+	if flipH {
 		filters = append(filters, "hflip")
 	}
-	if transform.FlipV {
+	if flipV {
 		filters = append(filters, "vflip")
 	}
-	switch transform.RotateDeg {
+	switch totalRotate {
 	case 90:
 		filters = append(filters, "transpose=dir=clock")
 	case 180:
@@ -742,6 +855,41 @@ func frameDisplaySize(displayW, displayH, videoW, videoH, fallbackW, fallbackH, 
 		w, h = h, w
 	}
 	return w, h
+}
+
+// resolveFrameDisplaySize pairs mpv's post-filter (video-out-params) or
+// pre-filter (video-params/width/height) dimensions with the matching residual
+// rotation angle so already-rotated output dimensions are never double-swapped,
+// while unapplied container rotation still swaps axes to upright dimensions.
+// When video-out-params is temporarily unavailable (such as during vf
+// reconfiguration), manualTransform is composed with the pre-filter container
+// rotation so the fallback keeps the effective post-filter orientation.
+func resolveFrameDisplaySize(
+	outDW, outDH, outW, outH, outRotate int,
+	paramsDW, paramsDH, paramsW, paramsH, paramsRotate int,
+	fallbackW, fallbackH, containerRotate int,
+	manualTransform player.VideoTransform,
+) (int, int) {
+	if (outDW > 0 && outDH > 0) || (outW > 0 && outH > 0) {
+		return frameDisplaySize(outDW, outDH, outW, outH, fallbackW, fallbackH, outRotate)
+	}
+	baseRotate := paramsRotate
+	if baseRotate == 0 {
+		baseRotate = containerRotate
+	}
+	_, _, effectiveRotate := composeVideoTransform(baseRotate, manualTransform)
+	return frameDisplaySize(paramsDW, paramsDH, paramsW, paramsH, fallbackW, fallbackH, effectiveRotate)
+}
+
+// preserveStaleDisplaySize keeps the previously published dimensions (including
+// initial 0x0) when a stats poll's rotation sample raced with a concurrent
+// filter/transform mutation, so stale orientations are never flashed or rendered
+// before the follow-up poll samples fresh dimensions.
+func preserveStaleDisplaySize(prevW, prevH, sampledW, sampledH int, stale bool) (int, int) {
+	if stale {
+		return prevW, prevH
+	}
+	return sampledW, sampledH
 }
 
 // quarterTurn reports whether rotate is an odd multiple of 90 degrees once

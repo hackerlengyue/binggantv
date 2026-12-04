@@ -271,3 +271,17 @@ func TestSleepHolderOwnedWaitOwnsReapBarrier(t *testing.T) {
 		t.Fatalf("reap barrier ran %d times, want once", barrier.Load())
 	}
 }
+
+func TestExternalPlayerSupportsCustomHeaders(t *testing.T) {
+	for _, kind := range []ExternalPlayerKind{
+		ExternalIINA,
+		ExternalVLC,
+		ExternalInfuse,
+		ExternalPotPlayer,
+		ExternalMPV,
+	} {
+		if ExternalPlayerSupportsCustomHeaders(kind) {
+			t.Errorf("ExternalPlayerSupportsCustomHeaders(%q) = true, want false", kind)
+		}
+	}
+}

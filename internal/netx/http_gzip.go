@@ -789,8 +789,9 @@ func isGzipPrefixEOF(err error) bool {
 }
 
 // DoHTTPProbe decodes gzip bodies from which a probe can read a media prefix.
-// It retries an automatically added range once when the server rejects it or
-// a gzip range ends before a usable sample. The caller owns any returned body.
+// It retries an automatically added range once when the server rejects it
+// (400/403/416) or a gzip range ends before a usable sample. The caller owns
+// any returned body.
 func DoHTTPProbe(client *http.Client, req *http.Request, addedRange bool) (*http.Response, error) {
 	resp, err := client.Do(req)
 	if err != nil {
@@ -814,6 +815,8 @@ func DoHTTPProbe(client *http.Client, req *http.Request, addedRange bool) (*http
 			(errors.Is(peekErr, io.ErrUnexpectedEOF) || errors.Is(peekErr, gzip.ErrChecksum)))
 	}
 	if addedRange && (resp.StatusCode == http.StatusRequestedRangeNotSatisfiable ||
+		resp.StatusCode == http.StatusBadRequest ||
+		resp.StatusCode == http.StatusForbidden ||
 		(resp.StatusCode == http.StatusPartialContent && (decodeErr != nil || truncated))) {
 		_ = resp.Body.Close()
 		req = req.Clone(req.Context())

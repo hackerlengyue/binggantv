@@ -69,6 +69,8 @@ type Backend struct {
 	listeners               map[uint64]func(player.BackendSnapshot)
 	nextSubID               uint64
 	lastReq                 player.BackendOpenRequest
+	rotation                rotationState // guarded by mu; property writes serialized by openMu
+	videoTransformChanged   bool          // a control changed video transform since the last stats poll
 	lastError               string
 	pendingSiblingError     string
 	awaitingPlaylistSibling bool
@@ -389,6 +391,8 @@ func (b *Backend) Open(req player.BackendOpenRequest) error {
 	b.trackSelectionChanged = false
 	b.mu.Lock()
 	b.lastReq = req
+	b.rotation.reset()
+	b.videoTransformChanged = false
 	b.lastError = ""
 	b.pendingSiblingError = ""
 	b.awaitingPlaylistSibling = false
@@ -642,6 +646,8 @@ func (b *Backend) Stop() {
 	b.playlistEventsLost = false
 	b.mu.Lock()
 	b.stopped = true
+	b.rotation.reset()
+	b.videoTransformChanged = false
 	b.loadSubmitted = false
 	b.sawBusy = false
 	b.everStarted = false
@@ -799,12 +805,25 @@ func (b *Backend) SetQualityEnhance(enabled bool) {
 	}
 	req.QualityEnhance = enabled
 	b.lastReq = req
+	vf := b.rotation.applyFilterControl(req)
 	b.mu.Unlock()
 
-	// Rebuild the whole chain: the double-rate deinterlace filter, when
-	// active, must survive a runtime quality toggle.
-	b.setProp("vf", videoFilterChain(req))
+	// Rebuild the whole chain: the double-rate deinterlace filter and any
+	// composed container rotation must survive a runtime quality toggle.
+	b.applyVideoFilterPropsLocked(false, false, "", vf)
 	b.wakePoll()
+}
+
+// applyVideoFilterPropsLocked writes rotation/zoom/vf properties to libmpv in a
+// fixed order. Callers must hold b.openMu (and must not hold b.mu).
+func (b *Backend) applyVideoFilterPropsLocked(setRotateNo, setZoom bool, zoomValue, vf string) {
+	if setRotateNo {
+		b.setProp("video-rotate", "no")
+	}
+	if setZoom {
+		b.setProp("video-zoom", zoomValue)
+	}
+	b.setProp("vf", vf)
 }
 
 func (b *Backend) SetFrameInterp(enabled bool) {
@@ -838,10 +857,11 @@ func (b *Backend) SetVideoTransform(t player.VideoTransform) {
 	req := b.lastReq
 	req.VideoTransform = t
 	b.lastReq = req
+	b.videoTransformChanged = true
+	needVideoRotateNo, vf := b.rotation.applyManualTransform(req)
 	b.mu.Unlock()
 
-	b.setProp("video-zoom", videoZoomValue(t))
-	b.setProp("vf", videoFilterChain(req))
+	b.applyVideoFilterPropsLocked(needVideoRotateNo, true, videoZoomValue(t), vf)
 	b.wakeRender()
 	b.wakePoll()
 }
@@ -855,9 +875,10 @@ func (b *Backend) SetVideoColor(c player.VideoColor) {
 	req := b.lastReq
 	req.VideoColor = c
 	b.lastReq = req
+	vf := b.rotation.applyFilterControl(req)
 	b.mu.Unlock()
 
-	b.setProp("vf", videoFilterChain(req))
+	b.applyVideoFilterPropsLocked(false, false, "", vf)
 	b.wakeRender()
 	b.wakePoll()
 }
@@ -1404,20 +1425,29 @@ func (b *Backend) getFloat(names ...string) float64 {
 	return 0
 }
 
-func (b *Backend) getInt(names ...string) int {
+func (b *Backend) getOptionalInt(name string) (int, bool) {
 	const intLimit = 1 << (strconv.IntSize - 1)
+	raw, ok := b.getProp(name)
+	if !ok {
+		return 0, false
+	}
+	trimmed := strings.TrimSpace(raw)
+	if v, err := strconv.Atoi(trimmed); err == nil {
+		return v, true
+	}
+	if v, err := strconv.ParseFloat(trimmed, 64); err == nil && finiteFloat(v) {
+		v = math.Trunc(v)
+		if v >= -intLimit && v < intLimit {
+			return int(v), true
+		}
+	}
+	return 0, false
+}
+
+func (b *Backend) getInt(names ...string) int {
 	for _, name := range names {
-		if raw, ok := b.getProp(name); ok {
-			trimmed := strings.TrimSpace(raw)
-			if v, err := strconv.Atoi(trimmed); err == nil {
-				return v
-			}
-			if v, err := strconv.ParseFloat(trimmed, 64); err == nil && finiteFloat(v) {
-				v = math.Trunc(v)
-				if v >= -intLimit && v < intLimit {
-					return int(v)
-				}
-			}
+		if v, ok := b.getOptionalInt(name); ok {
+			return v
 		}
 	}
 	return 0
@@ -1489,12 +1519,17 @@ func (b *Backend) pollStats() {
 			b.metadata.dirty |= b.metadata.unobserved & trackMetadata
 			b.trackSelectionChanged = false
 		}
+		if b.videoTransformChanged {
+			b.metadata.dirty |= staticMetadata
+			b.videoTransformChanged = false
+		}
 		loadSeq := b.loadSeq
 		everStarted := b.everStarted
 		sawBusy := b.sawBusy
 		lastErr := b.lastError
 		awaitingBeforePoll := b.awaitingPlaylistSibling
 		req := b.lastReq
+		rotState := b.rotation
 		mayReadEOF := b.playlistTrackingIncomplete() || !hasPlaylistSiblingEntries(b.activePlaylistEntries)
 		b.mu.Unlock()
 		b.openMu.Unlock()
@@ -1517,6 +1552,8 @@ func (b *Backend) pollStats() {
 		var cacheSpeed float64
 		var playingID int64
 		var siblingLoaded bool
+		var sampledRotation bool
+		var rotSample rotationSample
 		if sawBusy && !flags.IdleActive && lastErr == "" {
 			if awaitingBeforePoll {
 				playingID = b.playingPlaylistEntryID()
@@ -1527,7 +1564,12 @@ func (b *Backend) pollStats() {
 				// rather than the outgoing entry's cached values.
 				b.metadata.dirty |= staticMetadata
 			}
-			snap = b.metadata.read(loadSeq, time.Now(), func() player.BackendSnapshot { return b.readStaticMetadata(req.HardwareDecode) }, func() (string, bool) { return b.getProp("track-list") })
+			snap = b.metadata.read(loadSeq, time.Now(), func() player.BackendSnapshot {
+				s, sample := b.readStaticMetadataWithRotation(req, rotState.sourceRotate, rotState.filterOwnsSourceRotate)
+				sampledRotation = true
+				rotSample = sample
+				return s
+			}, func() (string, bool) { return b.getProp("track-list") })
 			snap.PositionSec = max(0.0, b.getFloat("time-pos", "playback-time"))
 			snap.DurationSec = max(0.0, b.getFloat("duration"))
 			snap.BufferingProgress = min(100.0, max(0.0, b.getFloat("cache-buffering-state")))
@@ -1684,6 +1726,20 @@ func (b *Backend) pollStats() {
 		}
 		snap.State = state
 		snap.Error = b.lastError
+		var applyRotateNo bool
+		var applyVF bool
+		var staleRotationSample bool
+		var nextVF string
+		if sampledRotation {
+			applyRotateNo, applyVF, staleRotationSample, nextVF = b.rotation.reconcilePoll(b.lastReq, rotState.vfGen, rotSample)
+			snap.Width, snap.Height = preserveStaleDisplaySize(b.snapshot.Width, b.snapshot.Height, snap.Width, snap.Height, staleRotationSample)
+			if applyVF || staleRotationSample {
+				b.metadata.dirty |= staticMetadata
+			}
+			if applyVF {
+				b.forceRender = true
+			}
+		}
 		renderReady := flags.SawBusy && snap.Width > 0 && snap.Height > 0 &&
 			(!sawBusyBeforePoll || b.snapshot.Width != snap.Width || b.snapshot.Height != snap.Height)
 		if renderReady {
@@ -1691,10 +1747,16 @@ func (b *Backend) pollStats() {
 		}
 		b.snapshot = snap
 		b.mu.Unlock()
+		if applyVF {
+			b.applyVideoFilterPropsLocked(applyRotateNo, false, "", nextVF)
+		}
 		b.openMu.Unlock()
 		// The initial frame callback may have arrived before its size was known.
-		if renderReady {
+		if renderReady || applyVF {
 			signalMPV(b.renderWake)
+		}
+		if applyVF || staleRotationSample {
+			b.wakePoll()
 		}
 
 		b.emitSnapshot()
@@ -1703,14 +1765,42 @@ func (b *Backend) pollStats() {
 }
 
 func (b *Backend) readStaticMetadata(hardwareDecode bool) player.BackendSnapshot {
-	// Filtered display dimensions include pixel aspect ratio and any pixel rotation.
-	videoW, videoH := frameDisplaySize(
-		b.getInt("video-out-params/dw", "video-params/dw"), b.getInt("video-out-params/dh", "video-params/dh"),
-		b.getInt("video-out-params/w", "video-params/w"), b.getInt("video-out-params/h", "video-params/h"),
-		b.getInt("width"), b.getInt("height"),
-		0,
+	snap, _ := b.readStaticMetadataWithRotation(player.BackendOpenRequest{HardwareDecode: hardwareDecode}, 0, false)
+	return snap
+}
+
+func (b *Backend) readStaticMetadataWithRotation(req player.BackendOpenRequest, knownSourceRotate int, filterOwnsRotate bool) (snap player.BackendSnapshot, sample rotationSample) {
+	outDW, outDH := b.getInt("video-out-params/dw"), b.getInt("video-out-params/dh")
+	outW, outH := b.getInt("video-out-params/w"), b.getInt("video-out-params/h")
+	rawOutRotate := b.getInt("video-out-params/rotate")
+	paramsDW, paramsDH := b.getInt("video-params/dw"), b.getInt("video-params/dh")
+	paramsW, paramsH := b.getInt("video-params/w"), b.getInt("video-params/h")
+	rawParamsRotate, hasParamsRotate := b.getOptionalInt("video-params/rotate")
+	rawDecRotate, hasDecRotate := b.getOptionalInt("video-dec-params/rotate")
+
+	sample = rotationSample{
+		decRotate:          normalizeRotationDeg(rawDecRotate),
+		hasDecRotate:       hasDecRotate,
+		paramsRotate:       normalizeRotationDeg(rawParamsRotate),
+		hasParamsRotate:    hasParamsRotate,
+		unappliedOutRotate: normalizeRotationDeg(rawOutRotate),
+	}
+
+	fallbackContainerRotate := rawDecRotate
+	if !hasDecRotate && filterOwnsRotate {
+		fallbackContainerRotate = knownSourceRotate
+	}
+
+	// Pair post-filter or pre-filter dimensions with the matching residual
+	// rotation so container-rotated streams always size their bitmap upright
+	// without double-swapping when mpv already rotated in its filter graph.
+	videoW, videoH := resolveFrameDisplaySize(
+		outDW, outDH, outW, outH, rawOutRotate,
+		paramsDW, paramsDH, paramsW, paramsH, rawParamsRotate,
+		b.getInt("width"), b.getInt("height"), fallbackContainerRotate,
+		req.VideoTransform,
 	)
-	snap := player.BackendSnapshot{
+	snap = player.BackendSnapshot{
 		ActiveEngine:    player.EngineMPV,
 		Width:           videoW,
 		Height:          videoH,
@@ -1719,7 +1809,7 @@ func (b *Backend) readStaticMetadata(hardwareDecode bool) player.BackendSnapshot
 		AudioChannels:   max(0, b.getInt("audio-params/channel-count")),
 		AudioSampleRate: max(0, b.getInt("audio-params/samplerate")),
 		AudioLayout:     b.getStringProp("audio-params/hr-channels", "audio-channels"),
-		HardwareDecode:  hardwareDecode,
+		HardwareDecode:  req.HardwareDecode,
 		// metadata.read reuses this snapshot as the poll's base; keep the
 		// engine capability on it so the UI's 200% volume slider stays enabled.
 		VolumeBoostSupported: true,
@@ -1736,7 +1826,7 @@ func (b *Backend) readStaticMetadata(hardwareDecode bool) player.BackendSnapshot
 		))
 	}
 
-	return snap
+	return snap, sample
 }
 
 // CaptureScreenshot implements player.ScreenshotCapable using libmpv's

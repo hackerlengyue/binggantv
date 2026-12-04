@@ -68,8 +68,8 @@ func TestMediaOptionsVideoTransformAndColor(t *testing.T) {
 		ABLoopB:    34.5,
 	}
 	opts := mediaOptions(req)
-	if got := mustOption(t, opts, "video-rotate"); got != "no" {
-		t.Fatalf("video-rotate = %q, want no (rotation is in vf)", got)
+	if got := mustOption(t, opts, "video-rotate"); got != "0" {
+		t.Fatalf("video-rotate = %q, want 0 (preserve container rotation metadata)", got)
 	}
 	if got := mustOption(t, opts, "video-zoom"); got != "1.0000" {
 		t.Fatalf("video-zoom = %q, want log2(2) = 1.0000", got)
@@ -91,7 +91,7 @@ func TestMediaOptionsVideoTransformAndColor(t *testing.T) {
 func TestMediaOptionsResetNeutralControls(t *testing.T) {
 	opts := mediaOptions(player.BackendOpenRequest{URL: "http://example.test/live.ts"})
 	for name, want := range map[string]string{
-		"video-rotate": "no",
+		"video-rotate": "0",
 		"video-zoom":   "0.0000",
 		"loop-file":    "no",
 		"ab-loop-a":    "no",

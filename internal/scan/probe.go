@@ -206,7 +206,8 @@ func httpProbeWithClient(ctx context.Context, client *http.Client, rawURL, userA
 		return meta, &ProbeError{Reason: ProbeReasonRequestFailed, Detail: err.Error(), Err: err}
 	}
 	source.ApplyHeaders(req, headers, userAgent)
-	addedRange := req.Header.Get("Range") == ""
+	_, hasExplicitRange := req.Header["Range"]
+	addedRange := !hasExplicitRange
 	if addedRange {
 		req.Header.Set("Range", "bytes=0-65535")
 	}

@@ -31,6 +31,19 @@ const (
 	ExternalMPV       ExternalPlayerKind = "mpv"
 )
 
+// ExternalPlayerSupportsCustomHeaders reports whether LaunchExternalPlayer can
+// forward custom HTTP headers (such as an explicit User-Agent override) to kind.
+// All current launchers invoke URL schemes or bare target arguments without
+// header forwarding.
+func ExternalPlayerSupportsCustomHeaders(kind ExternalPlayerKind) bool {
+	switch kind {
+	case ExternalIINA, ExternalVLC, ExternalInfuse, ExternalPotPlayer, ExternalMPV:
+		return false
+	default:
+		return false
+	}
+}
+
 var (
 	externalGOOS                 = runtime.GOOS
 	externalStat                 = os.Stat

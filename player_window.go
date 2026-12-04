@@ -1146,41 +1146,29 @@ func (a *app) canLaunchExternalWithProxy(cfg *model.Config, ch model.Channel) er
 }
 
 // externalLaunchHeaderError reports whether launching ch in an external player would lose a
-// header the stream actually requires (APTV Ch. 7.9). A default — or globally
-// configured — User-Agent is not a requirement (external players send their own
-// UA), whereas explicit custom HTTP headers (global, config, or channel) and
-// explicit channel/config Referer or non-default User-Agent cannot be passed via
-// URL scheme. Detached snapshots never inherit live config headers, mirroring
-// resolveChannelHeaders.
+// header the stream actually requires (APTV Ch. 7.9). Built-in playback sends the effective
+// 4-layer headers (including any explicitly configured non-default global User-Agent override,
+// global/config/channel custom headers, Referer, and explicit User-Agent clears). When the
+// external launcher cannot forward custom headers, refuse external handoff so automatic
+// default-player routing stays in the built-in player and manual launches surface a clear hint.
 func (a *app) externalLaunchHeaderError(cfg *model.Config, ch model.Channel) error {
+	return a.externalLaunchHeaderErrorForPlayer(cfg, ch, player.ExternalIINA)
+}
+
+func (a *app) externalLaunchHeaderErrorForPlayer(cfg *model.Config, ch model.Channel, kind player.ExternalPlayerKind) error {
 	if ch == nil {
 		return errors.New(a.trPlayer("缺少频道信息"))
 	}
-	chUA := strings.TrimSpace(ch[model.KeyHTTPUserAgent])
-	requiresCustom := len(source.ParseCustomHeaders(ch[model.KeyHTTPHeader])) > 0 ||
-		len(source.ParseCustomHeaders(a.settings.customHTTPHeaders)) > 0 ||
-		(chUA != "" && chUA != defaultPlatformUserAgent()) ||
-		strings.TrimSpace(ch[model.KeyHTTPReferrer]) != ""
-	if !requiresCustom && cfg != nil && !source.IsDetachedSourceSnapshot(cfg, ch) {
-		for k, v := range cfg.Headers {
-			v = strings.TrimSpace(v)
-			if v == "" {
-				continue
-			}
-			switch {
-			case strings.EqualFold(k, "User-Agent"):
-				if v != defaultPlatformUserAgent() {
-					requiresCustom = true
-				}
-			case strings.EqualFold(k, "Referer"):
-				requiresCustom = true
-			case strings.TrimSpace(k) != "":
-				requiresCustom = true
-			}
-		}
+	if player.ExternalPlayerSupportsCustomHeaders(kind) {
+		return nil
 	}
+	ua, referer, headers, uaCleared := a.resolveChannelHeadersWithClear(cfg, ch)
+	requiresCustom := len(headers) > 0 ||
+		referer != "" ||
+		uaCleared ||
+		(ua != "" && ua != defaultPlatformUserAgent())
 	if requiresCustom {
-		return errors.New(a.trPlayer("当前频道需要特定的 header 才可以播放"))
+		return errors.New(a.trPlayer("该频道已配置自定义请求头，外部播放器无法携带，请使用内置播放器"))
 	}
 	return nil
 }
