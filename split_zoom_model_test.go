@@ -173,7 +173,15 @@ func (s *m4State) reconcileSplitAudioOwner() {
 		if next < 0 {
 			next = 0
 		}
-		s.activeSlot = int8(next)
+		if int8(next) != s.activeSlot {
+			s.activeSlot = int8(next)
+			if s.zoomedSlot >= 0 && int(s.zoomedSlot) != next && s.slots[next].state != m4SlotEmpty {
+				s.zoomedSlot = int8(next)
+				if s.slots[next].zoomPaused {
+					s.resumeSplitZoomPausedSlot(next)
+				}
+			}
+		}
 	}
 	if !s.shouldHoldMainPlayerMute() {
 		s.restoreMainPlayerAudioAfterSplit()
@@ -428,6 +436,74 @@ func (s *m4State) notifyMainPlayerUnmuted() {
 	}
 }
 
+// toggleSplitSlotAudio mirrors split_window.go:3853-3879.
+func (s *m4State) toggleSplitSlotAudio(idx int) {
+	if s.slots[idx].state == m4SlotEmpty {
+		return
+	}
+	s.clearDeferredAudioHandoff()
+	if int(s.activeSlot) == idx && !s.globalMuted {
+		s.globalMuted = true
+		s.applySplitAudioFocus()
+		return
+	}
+	if s.zoomedSlot >= 0 && int(s.zoomedSlot) != idx {
+		s.enterSplitZoom(idx)
+		return
+	}
+	s.globalMuted = false
+	s.activeSlot = int8(idx)
+	if s.anySlotPlayingOrLoading() {
+		s.muteMainPlayerForSplit()
+	}
+	s.applySplitAudioFocus()
+}
+
+// swapSplitSlotWithMain mirrors split_window.go:4371-4402.
+func (s *m4State) swapSplitSlotWithMain(idx int) {
+	if idx <= 0 || idx >= 2 {
+		return
+	}
+	if s.slots[0].state == m4SlotEmpty && s.slots[idx].state == m4SlotEmpty {
+		return
+	}
+	s.slots[0], s.slots[idx] = s.slots[idx], s.slots[0]
+	remap := func(v int8) int8 {
+		switch int(v) {
+		case idx:
+			return 0
+		case 0:
+			return int8(idx)
+		default:
+			return v
+		}
+	}
+	s.activeSlot = remap(s.activeSlot)
+	s.zoomedSlot = remap(s.zoomedSlot)
+	if s.deferredAudioHandoff {
+		s.deferredAudioHandoffIdx = remap(s.deferredAudioHandoffIdx)
+	}
+	s.applySplitAudioFocus()
+
+	s.activeSlot = 0
+	s.clearDeferredAudioHandoff()
+	if s.zoomedSlot >= 0 && s.zoomedSlot != 0 && s.slots[0].state != m4SlotEmpty {
+		s.zoomedSlot = 0
+		if s.pauseOthersOnZoom {
+			s.resumeSplitZoomPausedSlot(0)
+			s.pauseSplitBackgroundSlots(0)
+		} else {
+			s.resumeSplitZoomPausedSlots()
+		}
+		if !s.globalMuted && s.anySlotPlayingOrLoading() {
+			s.muteMainPlayerForSplit()
+		}
+		s.applySplitAudioFocus()
+		return
+	}
+	s.applySplitAudioFocus()
+}
+
 // closeSplitSlot mirrors split_window.go:4397-4422.
 func (s *m4State) closeSplitSlot(idx int) {
 	if s.slots[idx].state == m4SlotEmpty {
@@ -474,6 +550,18 @@ func m4Step(s m4State, emit func(action string, next m4State)) {
 			ns.focusSplitSlot(i)
 			emit(fmt.Sprintf("FocusSlot(%d)", i), ns)
 		}
+	}
+	for i := range 2 {
+		if s.slots[i].state != m4SlotEmpty {
+			ns := s
+			ns.toggleSplitSlotAudio(i)
+			emit(fmt.Sprintf("ToggleSlotAudio(%d)", i), ns)
+		}
+	}
+	if s.slots[0].state != m4SlotEmpty || s.slots[1].state != m4SlotEmpty {
+		ns := s
+		ns.swapSplitSlotWithMain(1)
+		emit("SwapSlotWithMain(1)", ns)
 	}
 	{
 		ns := s
@@ -675,21 +763,20 @@ func TestModel4_SplitZoomMuteEOFAudioFocus(t *testing.T) {
 	t.Logf("PROVED I3(Main-Player-Unmute-Recovery) across all %d reachable states", len(nodes))
 	verifyRealSplitZoomI3Fixed(t)
 	if firstI4Msg != "" {
-		t.Logf("COUNTEREXAMPLE FOUND [I4 - shortest]: %s\n  Shortest trace:\n  %s", firstI4Msg, firstI4Trace)
+		t.Fatalf("Model 4 hard invariant failed [I4]: %s\n  Shortest trace:\n  %s", firstI4Msg, firstI4Trace)
 	}
 	if firstI4ToggleMsg != "" {
-		t.Logf("COUNTEREXAMPLE FOUND [I4 - toggleSplitPauseOthersOnZoom after VOD EOF]: %s\n  Shortest trace:\n  %s", firstI4ToggleMsg, firstI4ToggleTrace)
-		verifyRealSplitZoomI4Counterexample(t)
+		t.Fatalf("Model 4 hard invariant failed [I4 toggle]: %s\n  Shortest trace:\n  %s", firstI4ToggleMsg, firstI4ToggleTrace)
 	}
-	if firstI4Msg == "" {
-		t.Logf("PROVED I4(Zoom/Audio-Picture-Alignment)")
-	}
+	t.Logf("PROVED I4(Zoom/Audio-Picture-Alignment) across all %d reachable states", len(nodes))
+	verifyRealSplitZoomI4Fixed(t)
 }
 
-// verifyRealSplitZoomI4Counterexample executes the EXACT counterexample discovered
-// by Model 4 against the REAL production app + splitWindowState + split_zoom.go
-// to confirm 100% reproduction with zero false positives.
-func verifyRealSplitZoomI4Counterexample(t *testing.T) {
+// verifyRealSplitZoomI4Fixed verifies that the formal counterexample in
+// split_zoom.go:202-221 / split_window.go:reconcileSplitAudioOwner is fixed on
+// the real production app + splitWindowState (zoomedSlot stays aligned with the
+// newly audible slot 1 instead of staying on ended slot 0).
+func verifyRealSplitZoomI4Fixed(t *testing.T) {
 	t.Helper()
 	a := splitNativeTestApp(t)
 	var fakes []*fakeNativePlayerSurface
@@ -711,12 +798,52 @@ func verifyRealSplitZoomI4Counterexample(t *testing.T) {
 	fakes[1].emit(player.BackendSnapshot{State: "paused", PositionSec: 12})
 	// Step 2: VOD EOF on zoomed slot 0
 	fakes[0].emit(player.BackendSnapshot{State: "ended", PositionSec: 120, DurationSec: 120})
-	// Step 3: TogglePauseOthersOnZoom (turn OFF background pause while still zoomed on slot 0)
+	// Step 3: TogglePauseOthersOnZoom (turn OFF background pause while zoomed on ended slot 0)
 	a.toggleSplitPauseOthersOnZoom(s)
 
-	if s.zoomedSlot == 0 && s.activeSlot == 1 && splitSlotAudible(s, 1) && !splitNativeFakeMuted(fakes[1]) {
-		t.Logf("VERIFIED ON REAL PRODUCTION CODE (split_zoom.go:202-221): zoomedSlot=%d (ended VOD on screen) while activeSlot=%d (hidden background slot) is AUDIBLE (muted=%t)!",
-			s.zoomedSlot, s.activeSlot, splitNativeFakeMuted(fakes[1]))
+	if s.activeSlot != 1 || s.zoomedSlot != 1 || !splitSlotAudible(s, 1) || splitNativeFakeMuted(fakes[1]) {
+		t.Fatalf("expected zoomed picture aligned with audible slot 1, got zoomedSlot=%d activeSlot=%d audible=%t muted=%t",
+			s.zoomedSlot, s.activeSlot, splitSlotAudible(s, 1), splitNativeFakeMuted(fakes[1]))
+	}
+
+	// Also verify toggleSplitSlotAudio and swapSplitSlotWithMain while zoomed.
+	a2 := splitNativeTestApp(t)
+	var fakes2 []*fakeNativePlayerSurface
+	installSplitNativeConstructor(t, func() (nativePlayerSurface, error) {
+		f := newFakeNativePlayerSurface("test-native")
+		fakes2 = append(fakes2, f)
+		return f, nil
+	})
+	cfg2 := a2.activeConfig()
+	a2.assignSplitSlotChannel(0, cfg2.ID, splitNativeTestChannel("直播一号", 1))
+	a2.assignSplitSlotChannel(1, cfg2.ID, splitNativeTestChannel("直播二号", 2))
+	fakes2[0].emit(player.BackendSnapshot{State: "playing", PositionSec: 10})
+	fakes2[1].emit(player.BackendSnapshot{State: "playing", PositionSec: 12})
+	s2 := a2.splitState()
+	a2.enterSplitZoom(s2, 0)
+	a2.toggleSplitSlotAudio(1)
+	if s2.activeSlot != 1 || s2.zoomedSlot != 1 || !splitSlotAudible(s2, 1) || splitNativeFakeMuted(fakes2[1]) {
+		t.Fatalf("toggleSplitSlotAudio(1) while zoomed on 0: got zoomedSlot=%d activeSlot=%d audible=%t muted=%t",
+			s2.zoomedSlot, s2.activeSlot, splitSlotAudible(s2, 1), splitNativeFakeMuted(fakes2[1]))
+	}
+
+	// Swapping slot 1 with main (slot 0) while zoomed keeps zoomedSlot == 0 == activeSlot.
+	s2.pauseOthersOnZoom = true
+	a2.enterSplitZoom(s2, 0)
+	fakes2[1].emit(player.BackendSnapshot{State: "paused", PositionSec: 12})
+	a2.swapSplitSlotWithMain(1)
+	if s2.activeSlot != 0 || s2.zoomedSlot != 0 || s2.slots[0].zoomPaused || !splitSlotAudible(s2, 0) {
+		t.Fatalf("swapSplitSlotWithMain(1) while zoomed: got zoomedSlot=%d activeSlot=%d zoomPaused=%t audible=%t",
+			s2.zoomedSlot, s2.activeSlot, s2.slots[0].zoomPaused, splitSlotAudible(s2, 0))
+	}
+
+	// Swapping while globally muted preserves globalMuted AND aligns zoomedSlot == 0.
+	s2.globalMuted = true
+	a2.applySplitAudioFocus()
+	a2.swapSplitSlotWithMain(1)
+	if !s2.globalMuted || s2.activeSlot != 0 || s2.zoomedSlot != 0 {
+		t.Fatalf("swapSplitSlotWithMain(1) while zoomed & muted: got globalMuted=%t zoomedSlot=%d activeSlot=%d",
+			s2.globalMuted, s2.zoomedSlot, s2.activeSlot)
 	}
 }
 

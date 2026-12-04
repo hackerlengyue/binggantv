@@ -3864,6 +3864,12 @@ func (a *app) toggleSplitSlotAudio(idx int) {
 		a.applySplitAudioFocus()
 		return
 	}
+	if s.zoomedSlot >= 0 && s.zoomedSlot != idx {
+		// Unmuting another tile while zoomed switches the zoomed picture so
+		// the audible tile is always the one on screen.
+		a.enterSplitZoom(s, idx)
+		return
+	}
 	s.globalMuted = false
 	s.activeSlot = idx
 	if splitAnySlotPlayingOrLoading(s) {
@@ -4373,6 +4379,25 @@ func (a *app) swapSplitSlotWithMain(idx int) {
 	s.activeSlot = 0
 	a.clearDeferredSplitAudioHandoff(s)
 	a.noteSplitAudioChoice(s)
+	if s.zoomedSlot >= 0 && s.zoomedSlot != 0 && s.slots[0].channel != nil {
+		// Moving focus to the primary slot while zoomed keeps the zoomed picture
+		// aligned with the audible slot without disturbing global mute.
+		s.zoomedSlot = 0
+		if s.pauseOthersOnZoom {
+			if a.resumeSplitZoomPausedSlot(s, 0) {
+				a.syncDesktopDisplayAwake()
+			}
+			a.pauseSplitBackgroundSlots(s, 0)
+		} else {
+			a.resumeSplitZoomPausedSlots(s)
+		}
+		if !s.globalMuted && splitAnySlotPlayingOrLoading(s) {
+			a.muteMainPlayerForSplit()
+		}
+		a.applySplitAudioFocus()
+		a.resumeSplitSlotsAfterSuspend()
+		return
+	}
 	a.applySplitAudioFocus()
 }
 
@@ -4426,6 +4451,16 @@ func (a *app) reconcileSplitAudioOwner(s *splitWindowState) {
 		next = max(0, next)
 		if next != s.activeSlot {
 			s.activeSlot = next
+			if s.zoomedSlot >= 0 && s.zoomedSlot != next && s.slots[next].channel != nil {
+				// Keep the zoomed picture aligned with the newly audible tile so
+				// a hidden background slot never plays sound behind an ended tile.
+				s.zoomedSlot = next
+				if s.slots[next].zoomPaused {
+					if a.resumeSplitZoomPausedSlot(s, next) {
+						a.syncDesktopDisplayAwake()
+					}
+				}
+			}
 			// A new audio owner is itself an explicit choice: a startup claim
 			// recorded before this handoff must not take the focus back later.
 			a.noteSplitAudioChoice(s)
