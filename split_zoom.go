@@ -59,6 +59,9 @@ func (a *app) enterSplitZoom(s *splitWindowState, idx int) bool {
 	if s.pauseOthersOnZoom {
 		a.pauseSplitBackgroundSlots(s, idx)
 	}
+	if !s.globalMuted && splitAnySlotPlayingOrLoading(s) {
+		a.muteMainPlayerForSplit()
+	}
 	a.applySplitAudioFocus()
 	a.resumeSplitSlotsAfterSuspend()
 	return true
@@ -98,6 +101,9 @@ func (a *app) exitSplitZoom(s *splitWindowState) bool {
 	a.resumeSplitZoomPausedSlots(s)
 	a.resumeSplitSlotsAfterSuspend()
 	a.applyDeferredSplitAudioHandoff(s)
+	if !s.globalMuted && splitAnySlotPlayingOrLoading(s) {
+		a.muteMainPlayerForSplit()
+	}
 	a.applySplitAudioFocus()
 	return true
 }
@@ -149,16 +155,24 @@ func (a *app) resumeSplitZoomPausedSlot(s *splitWindowState, i int) bool {
 			return true
 		}
 		if !slot.vp.Playing() && !slot.vp.Ended() {
+			if !s.globalMuted {
+				a.muteMainPlayerForSplit()
+			}
 			slot.vp.Play()
 		}
 	}
 	if slot.nativeSurf != nil {
-		if !splitSlotFinite(slot) && strings.EqualFold(strings.TrimSpace(slot.nativeSnap.State), "ended") {
-			a.startSlotPlayback(i)
+		if strings.EqualFold(strings.TrimSpace(slot.nativeSnap.State), "ended") {
+			if !splitSlotFinite(slot) {
+				a.startSlotPlayback(i)
+			}
 			return true
 		}
 		if strings.EqualFold(strings.TrimSpace(slot.nativeSnap.State), "paused") {
 			slot.nativeSnap.State = "playing"
+		}
+		if !s.globalMuted {
+			a.muteMainPlayerForSplit()
 		}
 		slot.nativeSurf.Play()
 	}
@@ -200,6 +214,9 @@ func (a *app) toggleSplitPauseOthersOnZoom(s *splitWindowState) {
 	a.resumeSplitZoomPausedSlots(s)
 	a.resumeSplitSlotsAfterSuspend()
 	a.applyDeferredSplitAudioHandoff(s)
+	if !s.globalMuted && splitAnySlotPlayingOrLoading(s) {
+		a.muteMainPlayerForSplit()
+	}
 	a.applySplitAudioFocus()
 }
 

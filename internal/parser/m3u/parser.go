@@ -24,29 +24,30 @@ import (
 // lines. Attribute parsing itself is a hand-written scanner (see
 // parseQuotedAttrsInto) so the hot path never pays regexp bookkeeping costs.
 var knownChannelAttrKeys = map[string]struct{}{
-	model.KeyTvgID:            {},
-	model.KeyTvgName:          {},
-	model.KeyTvgLogo:          {},
-	model.KeyTvgCountry:       {},
-	model.KeyTvgLanguage:      {},
-	model.KeyTvgChno:          {},
-	model.KeyTvgShift:         {},
-	model.KeyGroupTitle:       {},
-	model.KeyCatchup:          {},
-	model.KeyCatchupSource:    {},
-	model.KeyHTTPUserAgent:    {},
-	model.KeyHTTPReferrer:     {},
-	model.KeyHTTPHeader:       {},
-	model.KeyHTTPProxy:        {},
-	model.KeySOCKS5Proxy:      {},
-	model.KeyIsFusion:         {},
-	model.KeyFusionVideo:      {},
-	model.KeyFusionAudio:      {},
-	model.KeyVideoDelay:       {},
-	model.KeyAudioDelay:       {},
-	model.KeyMediaMode:        {},
-	model.KeyMediaDurationSec: {},
-	model.KeyMediaID:          {},
+	model.KeyTvgID:                {},
+	model.KeyTvgName:              {},
+	model.KeyTvgLogo:              {},
+	model.KeyTvgCountry:           {},
+	model.KeyTvgLanguage:          {},
+	model.KeyTvgChno:              {},
+	model.KeyTvgShift:             {},
+	model.KeyGroupTitle:           {},
+	model.KeyCatchup:              {},
+	model.KeyCatchupSource:        {},
+	model.KeyHTTPUserAgent:        {},
+	model.KeyHTTPUserAgentLiteral: {},
+	model.KeyHTTPReferrer:         {},
+	model.KeyHTTPHeader:           {},
+	model.KeyHTTPProxy:            {},
+	model.KeySOCKS5Proxy:          {},
+	model.KeyIsFusion:             {},
+	model.KeyFusionVideo:          {},
+	model.KeyFusionAudio:          {},
+	model.KeyVideoDelay:           {},
+	model.KeyAudioDelay:           {},
+	model.KeyMediaMode:            {},
+	model.KeyMediaDurationSec:     {},
+	model.KeyMediaID:              {},
 }
 
 const (
@@ -394,6 +395,7 @@ var exportAttrOrder = []string{
 	model.KeyCatchup,
 	model.KeyCatchupSource,
 	model.KeyHTTPUserAgent,
+	model.KeyHTTPUserAgentLiteral,
 	model.KeyHTTPReferrer,
 	model.KeyHTTPHeader,
 	model.KeyHTTPProxy,
@@ -775,6 +777,13 @@ func buildM3UChannelMeta(
 		} else {
 			ch[model.KeyName] = model.DefaultUntitledChannel
 		}
+	}
+
+	// Retain the literal User-Agent marker only for an explicit #EXTINF
+	// http-user-agent attribute with value "1", never for a rejected attribute
+	// that fell back to a playlist/header default.
+	if ch[model.KeyHTTPUserAgentLiteral] != "1" || strings.TrimSpace(attrs[model.KeyHTTPUserAgent]) == "" {
+		delete(ch, model.KeyHTTPUserAgentLiteral)
 	}
 
 	// Apply player options and header-level fallbacks after explicit channel attributes.
@@ -3233,6 +3242,7 @@ func (r streamRoute) apply(ch model.Channel) {
 	ch[model.KeyURL] = r.url
 	if r.options.userAgent != "" {
 		ch[model.KeyHTTPUserAgent] = r.options.userAgent
+		delete(ch, model.KeyHTTPUserAgentLiteral)
 	}
 	if r.options.referrer != "" {
 		ch[model.KeyHTTPReferrer] = r.options.referrer
@@ -3421,6 +3431,9 @@ func ExportM3UWithStats(res *model.PlaylistResult) (content string, exported int
 			b.WriteString("-1")
 		}
 		for _, k := range exportAttrOrder {
+			if k == model.KeyHTTPUserAgentLiteral && (ch[k] != "1" || strings.TrimSpace(ch[model.KeyHTTPUserAgent]) == "") {
+				continue
+			}
 			if val := ch[k]; val != "" && !exportAttributeEmbedsCredentials(k, val) {
 				b.WriteByte(' ')
 				b.WriteString(k)

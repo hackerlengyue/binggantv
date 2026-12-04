@@ -6,9 +6,11 @@ import (
 	"container/heap"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash/crc32"
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
@@ -517,6 +519,275 @@ func decodeBoundedThumb(raw []byte) (image.Image, error) {
 	return img, nil
 }
 
+const (
+	thumbMetaKeyword         = "kankan-stream-meta"
+	thumbMetaJPEGPrefix      = thumbMetaKeyword + ":"
+	thumbMetaPNGPrefix       = thumbMetaKeyword + "\x00"
+	maxThumbMetaPayloadBytes = 128
+	maxThumbMetaScanItems    = 64
+	maxThumbMetaDimension    = 16384
+)
+
+var pngFileSignature = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
+
+func sanitizePersistedStreamMeta(meta StreamMeta) StreamMeta {
+	var out StreamMeta
+	if meta.Width > 0 && meta.Height > 0 &&
+		meta.Width <= maxThumbMetaDimension && meta.Height <= maxThumbMetaDimension {
+		out.Width = meta.Width
+		out.Height = meta.Height
+	}
+	out.FPS = sanitizeFrameRate(meta.FPS)
+	return out
+}
+
+func formatThumbStreamMeta(meta StreamMeta) (string, bool) {
+	clean := sanitizePersistedStreamMeta(meta)
+	if clean.Width == 0 && clean.FPS == 0 {
+		return "", false
+	}
+	var b strings.Builder
+	b.WriteString("v1")
+	if clean.Width > 0 && clean.Height > 0 {
+		fmt.Fprintf(&b, " w=%d h=%d", clean.Width, clean.Height)
+	}
+	if clean.FPS > 0 {
+		fps := math.Round(clean.FPS*1000) / 1000
+		if fps > 0 {
+			b.WriteString(" fps=")
+			b.WriteString(strconv.FormatFloat(fps, 'f', -1, 64))
+		}
+	}
+	payload := b.String()
+	if len(payload) > maxThumbMetaPayloadBytes {
+		return "", false
+	}
+	return payload, true
+}
+
+func parseThumbStreamMeta(payload string) (StreamMeta, bool) {
+	if len(payload) == 0 || len(payload) > maxThumbMetaPayloadBytes {
+		return StreamMeta{}, false
+	}
+	fields := strings.Fields(payload)
+	if len(fields) < 2 || fields[0] != "v1" {
+		return StreamMeta{}, false
+	}
+	var meta StreamMeta
+	var seenW, seenH, seenFPS bool
+	for _, field := range fields[1:] {
+		k, v, ok := strings.Cut(field, "=")
+		if !ok || v == "" {
+			return StreamMeta{}, false
+		}
+		switch k {
+		case "w":
+			if seenW {
+				return StreamMeta{}, false
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n <= 0 || n > maxThumbMetaDimension {
+				return StreamMeta{}, false
+			}
+			meta.Width = n
+			seenW = true
+		case "h":
+			if seenH {
+				return StreamMeta{}, false
+			}
+			n, err := strconv.Atoi(v)
+			if err != nil || n <= 0 || n > maxThumbMetaDimension {
+				return StreamMeta{}, false
+			}
+			meta.Height = n
+			seenH = true
+		case "fps":
+			if seenFPS {
+				return StreamMeta{}, false
+			}
+			f, err := strconv.ParseFloat(v, 64)
+			if err != nil {
+				return StreamMeta{}, false
+			}
+			fps := sanitizeFrameRate(f)
+			if fps <= 0 {
+				return StreamMeta{}, false
+			}
+			meta.FPS = fps
+			seenFPS = true
+		default:
+			// Ignore unknown future v1 keys while keeping known fields validated.
+		}
+	}
+	if seenW != seenH {
+		return StreamMeta{}, false
+	}
+	if meta.Width == 0 && meta.FPS == 0 {
+		return StreamMeta{}, false
+	}
+	return meta, true
+}
+
+// extractThumbStreamMeta reads bounded, validated source stream metadata
+// embedded in a JPEG COM segment or PNG tEXt chunk.
+func extractThumbStreamMeta(raw []byte) (StreamMeta, bool) {
+	if len(raw) >= 4 && raw[0] == 0xFF && raw[1] == 0xD8 {
+		i := 2
+		for steps := 0; steps < maxThumbMetaScanItems && i < len(raw); steps++ {
+			if raw[i] != 0xFF {
+				break
+			}
+			for i < len(raw) && raw[i] == 0xFF {
+				i++
+			}
+			if i >= len(raw) {
+				break
+			}
+			marker := raw[i]
+			i++
+			if marker == 0xDA || marker == 0xD9 || marker == 0x00 {
+				break
+			}
+			if (marker >= 0xD0 && marker <= 0xD8) || marker == 0x01 {
+				continue
+			}
+			if i+2 > len(raw) {
+				break
+			}
+			segLen := int(binary.BigEndian.Uint16(raw[i : i+2]))
+			if segLen < 2 || i+segLen > len(raw) {
+				break
+			}
+			if marker == 0xFE {
+				body := raw[i+2 : i+segLen]
+				if len(body) <= len(thumbMetaJPEGPrefix)+maxThumbMetaPayloadBytes && bytes.HasPrefix(body, []byte(thumbMetaJPEGPrefix)) {
+					if meta, ok := parseThumbStreamMeta(string(body[len(thumbMetaJPEGPrefix):])); ok {
+						return meta, true
+					}
+				}
+			}
+			i += segLen
+		}
+		return StreamMeta{}, false
+	}
+	if len(raw) >= len(pngFileSignature)+12 && bytes.Equal(raw[:len(pngFileSignature)], pngFileSignature) {
+		i := len(pngFileSignature)
+		for steps := 0; steps < maxThumbMetaScanItems && i+12 <= len(raw); steps++ {
+			chunkLen := uint64(binary.BigEndian.Uint32(raw[i : i+4]))
+			if chunkLen > uint64(len(raw)-i-12) {
+				break
+			}
+			chunkType := string(raw[i+4 : i+8])
+			dataStart := i + 8
+			dataEnd := dataStart + int(chunkLen)
+			if chunkType == "IDAT" || chunkType == "IEND" {
+				break
+			}
+			if chunkType == "tEXt" && chunkLen <= uint64(len(thumbMetaPNGPrefix)+maxThumbMetaPayloadBytes) {
+				wantCRC := binary.BigEndian.Uint32(raw[dataEnd : dataEnd+4])
+				if crc32.ChecksumIEEE(raw[i+4:dataEnd]) == wantCRC {
+					body := raw[dataStart:dataEnd]
+					if bytes.HasPrefix(body, []byte(thumbMetaPNGPrefix)) {
+						if meta, ok := parseThumbStreamMeta(string(body[len(thumbMetaPNGPrefix):])); ok {
+							return meta, true
+						}
+					}
+				}
+			}
+			i = dataEnd + 4
+		}
+	}
+	return StreamMeta{}, false
+}
+
+// embedThumbStreamMetaBytes inserts a JPEG COM segment or PNG tEXt chunk
+// carrying source video metadata while preserving standard image decoding.
+func embedThumbStreamMetaBytes(raw []byte, meta StreamMeta) ([]byte, bool) {
+	payload, ok := formatThumbStreamMeta(meta)
+	if !ok {
+		return nil, false
+	}
+	clean := sanitizePersistedStreamMeta(meta)
+	if existing, ok := extractThumbStreamMeta(raw); ok && existing == clean {
+		return nil, false
+	}
+	if len(raw) >= 4 && raw[0] == 0xFF && raw[1] == 0xD8 {
+		comment := thumbMetaJPEGPrefix + payload
+		segLen := 2 + len(comment)
+		if segLen > 0xFFFF || int64(len(raw)+2+segLen) > maxThumbFileBytes {
+			return nil, false
+		}
+		pos := 2
+		// Keep a leading JFIF APP0 segment immediately after SOI.
+		if pos+4 <= len(raw) && raw[pos] == 0xFF && raw[pos+1] == 0xE0 {
+			app0Len := int(binary.BigEndian.Uint16(raw[pos+2 : pos+4]))
+			if app0Len >= 2 && pos+2+app0Len <= len(raw) {
+				pos += 2 + app0Len
+			}
+		}
+		out := make([]byte, 0, len(raw)+2+segLen)
+		out = append(out, raw[:pos]...)
+		out = append(out, 0xFF, 0xFE, byte(segLen>>8), byte(segLen))
+		out = append(out, comment...)
+		out = append(out, raw[pos:]...)
+		return out, true
+	}
+	if len(raw) >= len(pngFileSignature)+12 && bytes.Equal(raw[:len(pngFileSignature)], pngFileSignature) {
+		ihdrLen := uint64(binary.BigEndian.Uint32(raw[8:12]))
+		if string(raw[12:16]) != "IHDR" || ihdrLen > uint64(len(raw)-20) {
+			return nil, false
+		}
+		pos := 20 + int(ihdrLen)
+		chunkData := thumbMetaPNGPrefix + payload
+		if int64(len(raw)+12+len(chunkData)) > maxThumbFileBytes {
+			return nil, false
+		}
+		chunk := make([]byte, 12+len(chunkData))
+		binary.BigEndian.PutUint32(chunk[0:4], uint32(len(chunkData)))
+		copy(chunk[4:8], "tEXt")
+		copy(chunk[8:8+len(chunkData)], chunkData)
+		crc := crc32.ChecksumIEEE(chunk[4 : 8+len(chunkData)])
+		binary.BigEndian.PutUint32(chunk[8+len(chunkData):], crc)
+		out := make([]byte, 0, len(raw)+len(chunk))
+		out = append(out, raw[:pos]...)
+		out = append(out, chunk...)
+		out = append(out, raw[pos:]...)
+		return out, true
+	}
+	return nil, false
+}
+
+func embedThumbStreamMetaFile(path string, meta StreamMeta) {
+	if path == "" {
+		return
+	}
+	if _, ok := formatThumbStreamMeta(meta); !ok {
+		return
+	}
+	raw, _, err := readBoundedThumbFile(path, maxThumbFileBytes)
+	if err != nil {
+		return
+	}
+	updated, ok := embedThumbStreamMetaBytes(raw, meta)
+	if !ok {
+		return
+	}
+	f, err := os.CreateTemp(filepath.Dir(path), ".tmp-meta-*.jpg")
+	if err != nil {
+		return
+	}
+	stage := f.Name()
+	_, wErr := f.Write(updated)
+	cErr := f.Close()
+	if wErr != nil || cErr != nil {
+		_ = fileops.Remove(stage)
+		return
+	}
+	if err := fileops.Replace(stage, path); err != nil {
+		_ = fileops.Remove(stage)
+	}
+}
+
 type thumbDecodeBuffer struct {
 	input  bytes.Reader
 	reader *bufio.Reader
@@ -855,6 +1126,7 @@ func writePreviewHeaderBlock(b *strings.Builder, headers map[string]string) {
 type cachedThumb struct {
 	key          string
 	img          image.Image
+	fromDisk     bool
 	older, newer *cachedThumb
 }
 
@@ -945,7 +1217,11 @@ type Manager struct {
 	// streamMeta caches the raw capture metadata (dimensions and frame rate)
 	// behind the resolution label, so channel cards can show the APTV FPS badge
 	// (25fps/50fps/60fps) without another FFmpeg process (APTV Ch. 7.5/12.3).
-	streamMeta           map[string]StreamMeta
+	streamMeta map[string]StreamMeta
+	// metaProbed records keys whose live capture already ran in this session so
+	// streams that legitimately expose no video dimensions are not re-probed in
+	// a loop after a disk-cached thumbnail is warmed or re-warmed.
+	metaProbed           map[string]struct{}
 	inFlight             map[string]*thumbJob
 	failedAt             map[string]time.Time
 	latencies            map[string]LatencyEntry
@@ -1217,6 +1493,7 @@ func newManagerWithHooks(
 		stale:                     make(map[string]struct{}),
 		resolutions:               make(map[string]string),
 		streamMeta:                make(map[string]StreamMeta),
+		metaProbed:                make(map[string]struct{}),
 		inFlight:                  make(map[string]*thumbJob),
 		failedAt:                  make(map[string]time.Time),
 		latencies:                 make(map[string]LatencyEntry),
@@ -1911,6 +2188,50 @@ func (m *Manager) SetResolution(key string, width, height int) {
 	m.mu.Unlock()
 }
 
+// NeedsMetadataProbe reports whether key currently holds a disk-warmed
+// thumbnail that has no cached source video dimensions and has not yet been
+// probed in this session.
+func (m *Manager) NeedsMetadataProbe(key string) bool {
+	if key == "" {
+		return false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.needsMetadataProbeLocked(key)
+}
+
+func (m *Manager) needsMetadataProbeLocked(key string) bool {
+	ct, ok := m.thumbs[key]
+	if !ok || !ct.fromDisk {
+		return false
+	}
+	if meta, ok := m.streamMeta[key]; ok && meta.Height > 0 {
+		return false
+	}
+	if label, ok := m.resolutions[key]; ok && strings.TrimSpace(label) != "" {
+		return false
+	}
+	if _, probed := m.metaProbed[key]; probed {
+		return false
+	}
+	return true
+}
+
+func (m *Manager) markMetaProbedLocked(key string) {
+	if key == "" {
+		return
+	}
+	if m.metaProbed == nil {
+		m.metaProbed = make(map[string]struct{})
+	} else if _, exists := m.metaProbed[key]; !exists && len(m.metaProbed) >= maxResolutionEntries {
+		for k := range m.metaProbed {
+			delete(m.metaProbed, k)
+			break
+		}
+	}
+	m.metaProbed[key] = struct{}{}
+}
+
 func (m *Manager) ensureRunCtxLocked() context.Context {
 	if m.runCtx == nil {
 		m.runCtx, m.runCancel = context.WithCancel(context.Background())
@@ -2102,6 +2423,7 @@ func (m *Manager) GetThumbnail(key string) (image.Image, bool) {
 	if err != nil {
 		return nil, false
 	}
+	meta, _ := extractThumbStreamMeta(raw)
 	// Revalidate before promoting: the lock makes this authoritative for
 	// cooperating writers, and for a read-only fallback it is a best-effort
 	// check that the file did not turn into a transaction or a replacement.
@@ -2111,7 +2433,7 @@ func (m *Manager) GetThumbnail(key string) (image.Image, bool) {
 	if m.thumbRejectedBlocksServe(p, fi) {
 		return nil, false
 	}
-	return m.finishDiskThumbLoadLocked(key, img, p, fi.ModTime(), snap)
+	return m.finishDiskThumbLoadMetaLocked(key, img, meta, p, fi.ModTime(), snap)
 }
 
 // thumbDiskTxnBlocksServe reports whether a pending or rejected transaction
@@ -2381,6 +2703,7 @@ func (m *Manager) invalidateThumbnails(keys, diskNames []string) {
 			}
 		}
 		delete(m.failedAt, key)
+		delete(m.metaProbed, key)
 		if job := m.inFlight[key]; job != nil {
 			delete(m.inFlight, key)
 			if cancel := m.activeRun[job]; cancel != nil {
@@ -3709,6 +4032,10 @@ func (m *Manager) finishDiskThumbLoad(key string, img image.Image, path string, 
 // change after the read can only come from a local invalidation, which the
 // snapshot check below rejects.
 func (m *Manager) finishDiskThumbLoadLocked(key string, img image.Image, path string, captured time.Time, snap thumbDiskSnapshot) (image.Image, bool) {
+	return m.finishDiskThumbLoadMetaLocked(key, img, StreamMeta{}, path, captured, snap)
+}
+
+func (m *Manager) finishDiskThumbLoadMetaLocked(key string, img image.Image, meta StreamMeta, path string, captured time.Time, snap thumbDiskSnapshot) (image.Image, bool) {
 	if m.cacheDir != "" && !m.recoveryOK.Load() {
 		return nil, false
 	}
@@ -3717,9 +4044,26 @@ func (m *Manager) finishDiskThumbLoadLocked(key string, img image.Image, path st
 	if m.diskSnapshotLocked(thumbDiskName(key)) != snap {
 		return nil, false
 	}
+	applyDiskMeta := func(diskMeta StreamMeta) {
+		cur := m.streamMeta[key]
+		if cur.Width > 0 || cur.Height > 0 {
+			return
+		}
+		if cur.FPS > 0 {
+			diskMeta.FPS = 0
+		}
+		if diskMeta.Width > 0 || diskMeta.Height > 0 || diskMeta.FPS > 0 {
+			m.storeStreamMetaLocked(key, diskMeta)
+		}
+	}
 	if ct := m.thumbs[key]; ct != nil {
 		// Another reader promoted this version while we were decoding.
+		// Never overwrite metadata from a fresher live capture (!ct.fromDisk),
+		// and do not clobber dimensions already recorded for a disk-backed thumb.
 		m.touchThumbLocked(ct)
+		if ct.fromDisk {
+			applyDiskMeta(meta)
+		}
 		return ct.img, true
 	}
 	if img == nil {
@@ -3733,6 +4077,10 @@ func (m *Manager) finishDiskThumbLoadLocked(key string, img image.Image, path st
 		m.addDiskKeyLocked(filepath.Base(path))
 	}
 	m.storeMemThumbLocked(key, img, captured, true)
+	applyDiskMeta(meta)
+	if m.needsMetadataProbeLocked(key) {
+		m.probeRev.Add(1)
+	}
 	return img, true
 }
 
@@ -3829,6 +4177,7 @@ func (m *Manager) commitDiskThumbMetaIfGen(key string, img image.Image, tempPath
 	var persisted bool
 	var publishSyncErr error
 	if canDisk && !superseded() {
+		embedThumbStreamMetaFile(tempPath, meta)
 		if incomingBytes, err := m.syncStagedThumb(tempPath); err == nil {
 			m.mu.Lock()
 			maxFiles, maxBytes := m.maxDiskFiles, m.maxDiskBytes
@@ -3904,6 +4253,7 @@ func (m *Manager) commitDiskThumbMetaIfGen(key string, img image.Image, tempPath
 	m.bumpThumbVerLocked(thumbDiskName(key))
 	m.storeMemThumbLocked(key, img, time.Now(), false)
 	m.storeStreamMetaLocked(key, meta)
+	m.markMetaProbedLocked(key)
 	m.mu.Unlock()
 
 	var finalPath string
@@ -3955,6 +4305,7 @@ func (m *Manager) commitAtomicThumb(key string, img image.Image, stage, dest str
 	m.bumpThumbVerLocked(name)
 	m.storeMemThumbLocked(key, img, time.Now(), false)
 	m.storeStreamMetaLocked(key, meta)
+	m.markMetaProbedLocked(key)
 	m.mu.Unlock()
 
 	if err := m.publishDiskFile("publish", stage, dest); err != nil {
@@ -4719,6 +5070,7 @@ func (m *Manager) storeMemThumbLocked(key string, img image.Image, captured time
 		m.thumbs[key] = ct
 	}
 	ct.img = img
+	ct.fromDisk = fromDisk
 	m.touchThumbLocked(ct)
 	m.memThumbBytes += estimatedBytes
 	if m.memThumbBytes < 0 {
@@ -5459,9 +5811,11 @@ func (m *Manager) loadDiskThumbForWarmup(key string, gen uint64) (image.Image, b
 		return nil, false, snap
 	}
 	var img image.Image
+	var meta StreamMeta
 	var captured time.Time
 	if err == nil && len(raw) > 0 {
 		if img, err = decodeBoundedThumb(raw); err == nil {
+			meta, _ = extractThumbStreamMeta(raw)
 			captured = fi.ModTime()
 		} else {
 			img = nil
@@ -5476,7 +5830,7 @@ func (m *Manager) loadDiskThumbForWarmup(key string, gen uint64) (image.Image, b
 		// to a capture whose commit can resolve the tombstone and replace it.
 		return nil, true, snap
 	}
-	img, ok := m.finishDiskThumbLoadLocked(key, img, p, captured, snap)
+	img, ok := m.finishDiskThumbLoadMetaLocked(key, img, meta, p, captured, snap)
 	return img, ok, snap
 }
 
@@ -6920,6 +7274,7 @@ func (m *Manager) ClearCache() error {
 	clear(m.stale)
 	clear(m.resolutions)
 	clear(m.streamMeta)
+	clear(m.metaProbed)
 	clear(m.failedAt)
 	clear(m.latencies)
 	clear(m.diskKeys)
@@ -7108,6 +7463,7 @@ func (m *Manager) ClearCache() error {
 	clear(m.stale)
 	clear(m.resolutions)
 	clear(m.streamMeta)
+	clear(m.metaProbed)
 	clear(m.failedAt)
 	clear(m.latencies)
 	clear(m.diskKeys)

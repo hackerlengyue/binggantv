@@ -1195,17 +1195,26 @@ func (a *app) homeChannelsProjection(cfg *model.Config) *pagesChannelProjection 
 				wantLatency := missing&homeFilterReachable != 0 && !latencyBusy && preview.SupportsLatencyProbe(ch.URL())
 				wantResolution := missing&homeFilterHD != 0 && !thumbBusy &&
 					preview.SupportsThumbnailInput(ch.URL())
+				forceResolution := false
 				if wantResolution {
-					// An existing frame can have no dimensions in the capture metadata.
-					// The automatic thumbnail path would only return that same frame.
-					_, cached := a.previewMgr.GetMemoryThumbnail(probeKey)
-					wantResolution = !cached
+					if _, cached := a.previewMgr.GetMemoryThumbnail(probeKey); cached {
+						// Disk-warmed thumbnails saved before source dimensions
+						// were persisted need one metadata probe to recover HD
+						// status while keeping the existing frame on screen.
+						// Live captures without dimensions are not re-probed.
+						if a.previewMgr.NeedsMetadataProbe(probeKey) {
+							forceResolution = true
+						} else {
+							wantResolution = false
+						}
+					}
 				}
 				if wantLatency || wantResolution {
 					if _, err := a.resolveProxyURLForChannel(cfg, ch); err == nil {
 						// Automatic admissions may be rejected while the queue is full.
 						trackDeadline(now.Add(time.Second))
 						var request uint8
+						var forcePreview bool
 						if wantLatency && latencyBudget > 0 {
 							request |= homeFilterReachable
 							latencyBudget--
@@ -1213,9 +1222,10 @@ func (a *app) homeChannelsProjection(cfg *model.Config) *pagesChannelProjection 
 						if wantResolution && resolutionBudget > 0 {
 							request |= homeFilterHD
 							resolutionBudget--
+							forcePreview = forceResolution
 						}
 						if request != 0 {
-							a.requestChannelProbeKeyed(cfg, ch, probeKey, false, false, false, false, request)
+							a.requestChannelProbeKeyed(cfg, ch, probeKey, false, forcePreview, false, false, request)
 						}
 					}
 				}

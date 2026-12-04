@@ -925,6 +925,10 @@ func (a *app) closeSplitRuntime() {
 
 // restoreMainPlayerAudioAfterSplit unmutes the single player when the split
 // window muted it, so emptying or closing the split never leaves silence.
+// This is Split releasing its own automatic mute rather than a user unmute on
+// the main player, so it must not call notifyMainPlayerUnmuted (which would
+// force s.globalMuted = true whenever a replay or zoom-paused tile is still
+// attached).
 func (a *app) restoreMainPlayerAudioAfterSplit(s *splitWindowState) {
 	if s == nil || !s.mutedMainPlayerBySplit {
 		return
@@ -932,7 +936,8 @@ func (a *app) restoreMainPlayerAudioAfterSplit(s *splitWindowState) {
 	s.mutedMainPlayerBySplit = false
 	if a.player.muted {
 		a.player.muted = false
-		a.applyPlayerAudio(false, true)
+		a.notifyTrayStateChanged()
+		a.applyPlayerEngineAudio(false, true)
 	}
 }
 
@@ -2876,7 +2881,8 @@ func (a *app) applySplitNativeSnapshot(startID, winGen uint64, surf nativePlayer
 	} else if wasEnded && !splitSlotEnded(slot) && cur.deferredAudioHandoff && cur.deferredAudioHandoffIdx == owner {
 		a.clearDeferredSplitAudioHandoff(cur)
 	}
-	if wasPlaying != splitSlotActivelyPlaying(slot) {
+	nowPlaying := splitSlotActivelyPlaying(slot)
+	if wasPlaying != nowPlaying {
 		a.syncDesktopDisplayAwake()
 	}
 	if slot.powerPaused || a.isDesktopPowerSuspended() {
@@ -2886,6 +2892,11 @@ func (a *app) applySplitNativeSnapshot(startID, winGen uint64, surf nativePlayer
 		// the relay path and leave an error card where the wake handler expects
 		// a tile to reconnect. The snapshot is recorded for diagnostics only.
 		return
+	}
+	if wasPlaying && !nowPlaying && !a.splitShouldHoldMainPlayerMute(cur) {
+		a.restoreMainPlayerAudioAfterSplit(cur)
+	} else if !wasPlaying && nowPlaying && splitSlotAudible(cur, owner) {
+		a.muteMainPlayerForSplit()
 	}
 	if snap.State == "failed" {
 		a.handleSplitNativeSnapshotFailure(cur, owner, surf, snap)
@@ -3498,7 +3509,7 @@ func (a *app) finishSplitSlotRouteFailure(s *splitWindowState, idx int, failure 
 			// A background failure while a deferred EOF handoff is waiting on global
 			// mute or zoom background pause must not steal activeSlot away from the
 			// finished zoomed tile onto the failed tile.
-			if !splitAnySlotAttached(s) && !splitAnySlotLoading(s) {
+			if !a.splitShouldHoldMainPlayerMute(s) {
 				a.restoreMainPlayerAudioAfterSplit(s)
 			}
 		} else {
@@ -3680,9 +3691,17 @@ func (a *app) handleSplitRelayTerminal(idx int, slot *splitSlot, pollDue bool) b
 		// ended is already true.
 		if ended && splitSlotFinite(slot) {
 			a.reconcileSplitAudioOwnerAfterEnd(idx)
+			if s, ok := a.lookupSplitState(); ok && !a.splitShouldHoldMainPlayerMute(s) {
+				a.restoreMainPlayerAudioAfterSplit(s)
+			}
 		} else if !ended {
-			if s, ok := a.lookupSplitState(); ok && s.deferredAudioHandoff && s.deferredAudioHandoffIdx == idx {
-				a.clearDeferredSplitAudioHandoff(s)
+			if s, ok := a.lookupSplitState(); ok {
+				if s.deferredAudioHandoff && s.deferredAudioHandoffIdx == idx {
+					a.clearDeferredSplitAudioHandoff(s)
+				}
+				if splitSlotAudible(s, idx) {
+					a.muteMainPlayerForSplit()
+				}
 			}
 		}
 		a.syncDesktopDisplayAwake()
@@ -3831,14 +3850,17 @@ func (a *app) focusSplitSlot(idx int) {
 	if s.globalMuted {
 		s.globalMuted = false
 		unmuted = true
-		if splitAnySlotAttached(s) || splitAnySlotLoading(s) {
-			a.muteMainPlayerForSplit()
-		}
 	}
 	if s.activeSlot == idx && !unmuted {
+		if splitAnySlotPlayingOrLoading(s) {
+			a.muteMainPlayerForSplit()
+		}
 		return
 	}
 	s.activeSlot = idx
+	if splitAnySlotPlayingOrLoading(s) {
+		a.muteMainPlayerForSplit()
+	}
 	a.applySplitAudioFocus()
 }
 
@@ -3860,7 +3882,7 @@ func (a *app) toggleSplitSlotAudio(idx int) {
 	}
 	s.globalMuted = false
 	s.activeSlot = idx
-	if splitAnySlotAttached(s) || splitAnySlotLoading(s) {
+	if splitAnySlotPlayingOrLoading(s) {
 		a.muteMainPlayerForSplit()
 	}
 	a.applySplitAudioFocus()
@@ -3897,7 +3919,7 @@ func (a *app) handleSplitAudioReadoutClick() {
 			}
 		}
 		a.noteSplitAudioChoice(s)
-		if splitAnySlotAttached(s) || splitAnySlotLoading(s) {
+		if splitAnySlotPlayingOrLoading(s) {
 			a.muteMainPlayerForSplit()
 		}
 		a.applySplitAudioFocus()
@@ -4049,7 +4071,7 @@ func (a *app) toggleSplitGlobalMute() {
 		// A finite tile that ended while muted left its handoff here; sound
 		// returning must move focus to a live sibling.
 		a.applyDeferredSplitAudioHandoff(s)
-		if splitAnySlotAttached(s) || splitAnySlotLoading(s) {
+		if splitAnySlotPlayingOrLoading(s) {
 			a.muteMainPlayerForSplit()
 		}
 	}
@@ -4088,6 +4110,9 @@ func (a *app) applyDeferredSplitAudioHandoff(s *splitWindowState) bool {
 	a.reconcileSplitAudioOwner(s)
 	if s.activeSlot != prev {
 		a.clearDeferredSplitAudioHandoff(s)
+		if !s.globalMuted && splitAnySlotPlayingOrLoading(s) {
+			a.muteMainPlayerForSplit()
+		}
 		return true
 	}
 	// If another visible tile is currently reconnecting (e.g., a live relay or
@@ -4118,6 +4143,42 @@ func splitAnySlotAttached(s *splitWindowState) bool {
 		}
 	}
 	return false
+}
+
+// splitAnySlotPlayingOrLoading reports whether any tile is currently playing or
+// starting playback. Finished finite tiles keep their player surface attached
+// for Replay, so audio ownership over the main player checks this rather than
+// splitAnySlotAttached.
+func splitAnySlotPlayingOrLoading(s *splitWindowState) bool {
+	if s == nil {
+		return false
+	}
+	for i := range s.slots {
+		slot := &s.slots[i]
+		if slot.channel != nil && (slot.loading || splitSlotActivelyPlaying(slot)) {
+			return true
+		}
+	}
+	return false
+}
+
+func splitAnySlotPowerPaused(s *splitWindowState) bool {
+	if s == nil {
+		return false
+	}
+	for i := range s.slots {
+		if s.slots[i].channel != nil && s.slots[i].powerPaused {
+			return true
+		}
+	}
+	return false
+}
+
+// splitShouldHoldMainPlayerMute reports whether Split should keep its automatic
+// mute on the main player: any tile is playing or loading, or the window is
+// holding tiles paused across system sleep.
+func (a *app) splitShouldHoldMainPlayerMute(s *splitWindowState) bool {
+	return splitAnySlotPlayingOrLoading(s) || a.isDesktopPowerSuspended() || splitAnySlotPowerPaused(s)
 }
 
 // splitSlotActivelyPlaying reports whether one tile is presenting live video
@@ -4273,6 +4334,9 @@ func (a *app) resumeSplitSlotsAfterSuspend() {
 		resumed = true
 	}
 	if resumed {
+		if !s.globalMuted && splitAnySlotPlayingOrLoading(s) {
+			a.muteMainPlayerForSplit()
+		}
 		a.applySplitAudioFocus()
 		a.syncDesktopDisplayAwake()
 	}
@@ -4348,7 +4412,7 @@ func (a *app) closeSplitSlot(idx int) {
 		// Closing an unrelated tile while the window is silent or zoomed with
 		// background pause must neither move the finished tile's focus nor drop
 		// its handoff: unmuting or exiting zoom still owes the user the live sibling.
-		if !splitAnySlotAttached(s) && !splitAnySlotLoading(s) {
+		if !a.splitShouldHoldMainPlayerMute(s) {
 			a.restoreMainPlayerAudioAfterSplit(s)
 		}
 	} else {
@@ -4383,7 +4447,7 @@ func (a *app) reconcileSplitAudioOwner(s *splitWindowState) {
 			a.noteSplitAudioChoice(s)
 		}
 	}
-	if !splitAnySlotAttached(s) && !splitAnySlotLoading(s) {
+	if !a.splitShouldHoldMainPlayerMute(s) {
 		a.restoreMainPlayerAudioAfterSplit(s)
 	}
 }
@@ -4412,6 +4476,9 @@ func (a *app) reconcileSplitAudioOwnerAfterEnd(idx int) {
 		// pause / unmuting hands audio focus to a live sibling.
 		s.deferredAudioHandoff = true
 		s.deferredAudioHandoffIdx = idx
+		if !a.splitShouldHoldMainPlayerMute(s) {
+			a.restoreMainPlayerAudioAfterSplit(s)
+		}
 		return
 	}
 	prev := s.activeSlot
@@ -4530,7 +4597,7 @@ func (a *app) applySplitLayoutModeLocked(s *splitWindowState, mode string) bool 
 	if s.activeSlot >= newCount {
 		a.reconcileSplitAudioOwner(s)
 		a.applySplitAudioFocus()
-	} else if !splitAnySlotAttached(s) && !splitAnySlotLoading(s) {
+	} else if !a.splitShouldHoldMainPlayerMute(s) {
 		a.restoreMainPlayerAudioAfterSplit(s)
 	}
 	a.syncDesktopDisplayAwake()
