@@ -7227,14 +7227,19 @@ func (a *app) startLiveSubtitleSessionWithProxy(streamURL, ua string, hdrs map[s
 		disableSysProxy = true
 	}
 
-	finite := a.liveASRInputFinite()
+	finite := a.liveASRInputFiniteForStream(streamURL)
 	audioStart, captionOffset := a.liveASRPlaybackOffsets(startOffset, finite)
+	playbackRate := 1.0
+	if finite {
+		playbackRate = a.currentPlayerPlaybackRate()
+	}
 
 	sess := subtitle.NewLiveASRSession(subtitle.LiveASRConfig{
 		ModelID:            modelID,
 		StreamURL:          streamURL,
 		IsFinite:           finite,
 		StartOffset:        audioStart,
+		PlaybackRate:       playbackRate,
 		UserAgent:          ua,
 		Headers:            hdrs,
 		ProxyURL:           proxyURL,
@@ -7272,7 +7277,7 @@ func (a *app) startLiveSubtitleSessionWithProxy(streamURL, ua string, hdrs map[s
 		})
 	})
 	a.player.subSession = sess
-	a.player.subSessionFinite = finite
+	a.player.subSessionFinite = sess.IsFinite()
 	// Keep the inert session handle for lifecycle compatibility (pinned by
 	// round56_player_parity_test), but do not spawn capture or set subASRCancel
 	// when no model is selected; active-capture checks gate on subASRCancel != nil.
@@ -13887,21 +13892,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 								m.Submenu(tr("播放速度")+localeColon(a.settings.language)+rateLabel, func(sm *ui.Menu) {
 									for i, lbl := range rateLabels {
 										if sm.Item(lbl).ID("speed-" + strconv.Itoa(i)).Checked(a.player.rateIdx == i).Chosen() {
-											a.notePlayerInteraction()
-											a.player.rateIdx = i
-											ex.gestureOSD.ShowSpeed(c.Now(), rateValues[i], tr)
-											if surf := a.activeNativeSurface(); surf != nil {
-												surf.SetRate(rateValues[i])
-											} else if attached && vp != nil {
-												vp.SetRate(rateValues[i])
-												if a.player.fusionAudioVideo != nil {
-													a.player.fusionAudioVideo.SetRate(rateValues[i])
-												}
-												if a.player.fusionEngine != nil {
-													a.player.fusionEngine.SetBaseRate(rateValues[i])
-												}
-											}
-											a.syncDesktopNowPlaying()
+											a.applyPlayerPlaybackRate(i, c.Now(), pos, attached, vp, tr)
 										}
 									}
 								}).ID("playback-speed")
@@ -14524,6 +14515,71 @@ func (a *app) liveASRInputFinite() bool {
 	return a.isCurrentMediaFinite(0)
 }
 
+// liveASRInputFiniteForStream returns the exact effective ASR timing mode for
+// streamURL so offset and playback-rate calculation match LiveASRSession.IsFinite
+// even for local media files before duration metadata loads.
+func (a *app) liveASRInputFiniteForStream(streamURL string) bool {
+	return subtitle.IsFiniteASRInput(streamURL, a.liveASRInputFinite())
+}
+
+// liveASROverlayFinite reports whether the subtitle overlay should select AI
+// captions by finite media position rather than wall-clock age. It follows the
+// active ASR session's actual timing mode so rolling catch-up (which runs ASR
+// in live/wall-clock mode even though lookback != nil) renders wall-clock
+// captions instead of rejecting zero MediaEnd lines.
+func (a *app) liveASROverlayFinite() bool {
+	if a.player.subSession != nil {
+		return a.player.subSession.IsFinite()
+	}
+	return a.liveASRInputFinite()
+}
+
+func (a *app) currentPlayerPlaybackRate() float64 {
+	if a.player.rateIdx >= 0 && a.player.rateIdx < len(rateValues) {
+		return rateValues[a.player.rateIdx]
+	}
+	return rateValues[playerDefaultRateIdx]
+}
+
+func (a *app) applyPlayerPlaybackRate(rateIdx int, now time.Time, pos time.Duration, attached bool, vp *ui.VideoPlayer, tr func(string) string) {
+	if rateIdx < 0 || rateIdx >= len(rateValues) {
+		return
+	}
+	prevRateIdx := a.player.rateIdx
+	a.notePlayerInteraction()
+	a.player.rateIdx = rateIdx
+	rate := rateValues[rateIdx]
+	a.playerExtra().gestureOSD.ShowSpeed(now, rate, tr)
+	if surf := a.activeNativeSurface(); surf != nil {
+		surf.SetRate(rate)
+	} else if attached && vp != nil {
+		vp.SetRate(rate)
+		if a.player.fusionAudioVideo != nil {
+			a.player.fusionAudioVideo.SetRate(rate)
+		}
+		if a.player.fusionEngine != nil {
+			a.player.fusionEngine.SetBaseRate(rate)
+		}
+	}
+	if prevRateIdx != rateIdx {
+		a.restartFiniteLiveSubtitleForRateChange(pos)
+	}
+	a.syncDesktopNowPlaying()
+}
+
+func (a *app) restartFiniteLiveSubtitleForRateChange(pos time.Duration) {
+	if !a.player.playing || !a.captionCaptureFollowsTransport() || a.hasImportedSubtitleCues() {
+		return
+	}
+	if a.player.subSession == nil || !a.player.subSession.IsFinite() {
+		return
+	}
+	if a.player.subSession.PlaybackRate() == a.currentPlayerPlaybackRate() {
+		return
+	}
+	a.startCurrentLiveSubtitleSession(pos)
+}
+
 func (a *app) startCurrentLiveSubtitleSession(pos time.Duration) {
 	if a.hasImportedSubtitleCues() {
 		return
@@ -14848,7 +14904,7 @@ func (a *app) renderPlayerSubtitleOverlay(c *ui.Context, pos time.Duration, pain
 	var origText, transText string
 	offsetMs := int64(a.player.subOffsetMs)
 	if len(a.player.subLiveLines) > 0 {
-		finite := a.isCurrentMediaFinite(0)
+		finite := a.liveASROverlayFinite()
 		const captionHold = 12 * time.Second
 		livePos := nativeSubtitleOffsetTime(pos, -offsetMs)
 		for i := len(a.player.subLiveLines) - 1; i >= 0; i-- {

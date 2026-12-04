@@ -4113,7 +4113,7 @@ func (s *LiveASRSession) Run(ctx context.Context) error {
 	defer func() { _ = winproc.RetrySharingViolation(func() error { return os.RemoveAll(dir) }) }()
 
 	trimmedURL := strings.TrimSpace(s.config.StreamURL)
-	isLocal := isLocalASRInput(s.config.StreamURL)
+	isLocal := IsLocalASRInput(s.config.StreamURL)
 	isHTTP := isHTTPMediaInput(trimmedURL)
 	if p := strings.TrimSpace(s.config.ProxyURL); p != "" && !isHTTP && !isLocal {
 		if _, pErr := source.ParseProxyURL("", p); pErr != nil {
@@ -4516,11 +4516,51 @@ func (s *LiveASRSession) appendAudioCaptureInput(args []string, input string) []
 }
 
 func (s *LiveASRSession) isFinite() bool {
-	return s.config.IsFinite || isLocalASRInput(s.config.StreamURL)
+	return IsFiniteASRInput(s.config.StreamURL, s.config.IsFinite)
 }
 
-func isLocalASRInput(streamURL string) bool {
+// IsFinite reports whether this session captures and timestamps captions on a
+// finite media timeline (media-position filtering) rather than wall-clock time.
+func (s *LiveASRSession) IsFinite() bool {
+	return s != nil && s.isFinite()
+}
+
+// PlaybackRate returns the sanitized playback speed used to pace finite audio
+// capture. Non-finite sessions always pace at live wall-clock speed.
+func (s *LiveASRSession) PlaybackRate() float64 {
+	if s == nil {
+		return 1
+	}
+	return sanitizeASRPlaybackRate(s.config.PlaybackRate)
+}
+
+// StartOffset returns the configured media seek offset for capture.
+func (s *LiveASRSession) StartOffset() time.Duration {
+	if s == nil {
+		return 0
+	}
+	return s.config.StartOffset
+}
+
+// AudioCaptureArgs returns the FFmpeg command arguments for this session's
+// audio capture pipeline.
+func (s *LiveASRSession) AudioCaptureArgs() ([]string, error) {
+	if s == nil {
+		return nil, errors.New("nil ASR session")
+	}
+	return s.audioCaptureArgs()
+}
+
+// IsLocalASRInput reports whether streamURL is a local media path or file://
+// URL that LiveASRSession always captures on a finite media timeline.
+func IsLocalASRInput(streamURL string) bool {
 	return isLocalMediaInput(streamURL)
+}
+
+// IsFiniteASRInput reports the effective finite timing mode for a
+// LiveASRSession configured with streamURL and isFinite.
+func IsFiniteASRInput(streamURL string, isFinite bool) bool {
+	return isFinite || IsLocalASRInput(streamURL)
 }
 
 type limitedDecompressReader struct {

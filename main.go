@@ -10718,7 +10718,162 @@ func desktopPlayLinkTarget(target string) bool {
 	return err == nil && dl.Action == "play" && m3u.IsSupportedStreamURL(dl.URL)
 }
 
-func desktopLaunchTargets(args []string, workingDir string) (targets []string) {
+// desktopLaunchGOOS and desktopLaunchDriveDirLookup default to the running OS
+// and Windows per-drive directory lookup; tests may override them to exercise
+// Windows launch routing deterministically on any host OS.
+var (
+	desktopLaunchGOOS           = runtime.GOOS
+	desktopLaunchDriveDirLookup = defaultWindowsDriveDir
+)
+
+// isWindowsDriveRelativePath reports whether p is a Windows drive-relative path
+// such as "C:clip.mp4" or "d:sub\video.mkv" (single ASCII drive letter + ':'
+// not immediately followed by '\' or '/'). Multi-letter URL schemes (http://,
+// file://, binggantv://, rtsp://, etc.) and drive-absolute paths (C:\...,
+// C:/...) return false.
+func isWindowsDriveRelativePath(p string) bool {
+	return isWindowsDrivePath(p) && (len(p) == 2 || (p[2] != '\\' && p[2] != '/'))
+}
+
+func windowsVolumeName(p string) string {
+	if isWindowsDrivePath(p) {
+		return p[:2]
+	}
+	if len(p) >= 2 && (p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/') {
+		rest := p[2:]
+		sep1 := strings.IndexAny(rest, `\/`)
+		if sep1 <= 0 {
+			return ""
+		}
+		afterHost := rest[sep1+1:]
+		sep2 := strings.IndexAny(afterHost, `\/`)
+		if sep2 == 0 {
+			return ""
+		}
+		var share string
+		if sep2 < 0 {
+			share = afterHost
+		} else {
+			share = afterHost[:sep2]
+		}
+		if share == "" {
+			return ""
+		}
+		return `\\` + rest[:sep1] + `\` + share
+	}
+	return ""
+}
+
+func isWindowsAbsPath(p string) bool {
+	if isWindowsDrivePath(p) {
+		return len(p) >= 3 && (p[2] == '\\' || p[2] == '/')
+	}
+	return len(p) >= 2 && (p[0] == '\\' || p[0] == '/') && (p[1] == '\\' || p[1] == '/')
+}
+
+func cleanWindowsPath(p string) string {
+	vol := windowsVolumeName(p)
+	rest := strings.ReplaceAll(p[len(vol):], `\`, "/")
+	rooted := strings.HasPrefix(rest, "/")
+	parts := strings.Split(rest, "/")
+	out := make([]string, 0, len(parts))
+	for _, seg := range parts {
+		switch seg {
+		case "", ".":
+			continue
+		case "..":
+			if len(out) > 0 && out[len(out)-1] != ".." {
+				out = out[:len(out)-1]
+			} else if !rooted {
+				out = append(out, "..")
+			}
+		default:
+			out = append(out, seg)
+		}
+	}
+	if rooted {
+		return vol + `\` + strings.Join(out, `\`)
+	}
+	if len(out) == 0 {
+		if isWindowsDrivePath(vol) {
+			return vol + "."
+		}
+		return vol
+	}
+	return vol + strings.Join(out, `\`)
+}
+
+// defaultWindowsDriveDir looks up the current working directory for a Windows
+// drive such as "D:". On Windows it checks the per-drive "=D:" environment
+// variable and falls back to filepath.Abs("D:."), which queries Win32
+// GetFullPathNameW.
+func defaultWindowsDriveDir(drive string) string {
+	if runtime.GOOS != "windows" || !isWindowsDrivePath(drive) {
+		return ""
+	}
+	d := strings.ToUpper(drive[:2])
+	if dir := strings.TrimSpace(os.Getenv("=" + d)); dir != "" {
+		return dir
+	}
+	if abs, err := filepath.Abs(d + "."); err == nil && isWindowsAbsPath(abs) {
+		return abs
+	}
+	return ""
+}
+
+// resolveWindowsDriveRelativePath resolves a Windows drive-relative path
+// ("C:clip.mp4", "d:sub\clip.mp4") against workingDir (when on the same drive)
+// or lookupDriveDir (when on another drive, falling back to the drive root).
+func resolveWindowsDriveRelativePath(p, workingDir string, lookupDriveDir func(string) string) (string, bool) {
+	if !isWindowsDriveRelativePath(p) {
+		return "", false
+	}
+	drive := strings.ToUpper(p[:2])
+	rel := p[2:]
+	base := ""
+	if strings.EqualFold(windowsVolumeName(workingDir), drive) && isWindowsAbsPath(workingDir) {
+		base = workingDir
+	} else if lookupDriveDir != nil {
+		if dir := strings.TrimSpace(lookupDriveDir(drive)); dir != "" && strings.EqualFold(windowsVolumeName(dir), drive) && isWindowsAbsPath(dir) {
+			base = dir
+		}
+	}
+	if base == "" {
+		base = drive + `\`
+	}
+	if rel == "" {
+		return cleanWindowsPath(base), true
+	}
+	return cleanWindowsPath(base + `\` + rel), true
+}
+
+// resolveWindowsDriveRelativeLaunchArgs rewrites Windows drive-relative CLI
+// arguments in place using the launching process's workingDir and per-drive
+// current directories. Calling this before mygo.App.RequestSingleInstanceLock
+// ensures a second instance forwards already-resolved paths to the running
+// instance, which cannot observe the sender's per-drive "=D:" directories.
+func resolveWindowsDriveRelativeLaunchArgs(goos string, args []string, workingDir string, lookupDriveDir func(string) string) {
+	if goos != "windows" || len(args) == 0 {
+		return
+	}
+	for i, arg := range args {
+		if arg == "" || isKnownDesktopActionFlag(arg) || isSkippedDesktopLaunchFlag(arg) {
+			continue
+		}
+		if desktopURLLinkScheme(arg) != "" || strings.Contains(arg, "://") {
+			continue
+		}
+		if resolved, ok := resolveWindowsDriveRelativePath(arg, workingDir, lookupDriveDir); ok {
+			args[i] = resolved
+		}
+	}
+}
+
+func desktopLaunchTargets(args []string, workingDir string) []string {
+	return desktopLaunchTargetsForOS(desktopLaunchGOOS, args, workingDir, desktopLaunchDriveDirLookup)
+}
+
+func desktopLaunchTargetsForOS(goos string, args []string, workingDir string, lookupDriveDir func(string) string) (targets []string) {
 	for _, arg := range args {
 		if isKnownDesktopActionFlag(arg) {
 			targets = append(targets, arg)
@@ -10732,20 +10887,33 @@ func desktopLaunchTargets(args []string, workingDir string) (targets []string) {
 			continue
 		}
 		path := arg
-		if localPath, ok := fileURLToLocalPath(arg); ok {
+		if localPath, ok := fileURLToLocalPathForOS(arg, goos); ok {
 			path = localPath
 		} else if strings.Contains(arg, "://") {
 			continue
 		}
-		if !filepath.IsAbs(path) {
-			if runtime.GOOS == "windows" && len(path) > 0 && os.IsPathSeparator(path[0]) {
+		if goos == "windows" {
+			switch {
+			case isWindowsDriveRelativePath(path):
+				path, _ = resolveWindowsDriveRelativePath(path, workingDir, lookupDriveDir)
+			case isWindowsAbsPath(path):
+				path = cleanWindowsPath(path)
+			case len(path) > 0 && (path[0] == '\\' || path[0] == '/'):
 				// A single leading separator is rooted on the sender's volume.
-				path = filepath.VolumeName(workingDir) + path
-			} else {
+				path = cleanWindowsPath(windowsVolumeName(workingDir) + path)
+			default:
+				if workingDir != "" {
+					path = cleanWindowsPath(workingDir + `\` + path)
+				} else {
+					path = cleanWindowsPath(path)
+				}
+			}
+		} else {
+			if !filepath.IsAbs(path) {
 				path = filepath.Join(workingDir, path)
 			}
+			path = filepath.Clean(path)
 		}
-		path = filepath.Clean(path)
 		switch classifyDroppedFile(path) {
 		case droppedFileVideo, droppedFilePlaylist:
 			targets = append(targets, path)
@@ -10787,7 +10955,11 @@ func (a *app) handleDesktopLaunchArgs(args []string, workingDir string, openMain
 }
 
 func (a *app) handleDesktopLaunchArgsForIntent(args []string, workingDir string, openMainWindow func() *mygo.Window, intentGen uint64, reserveEchoes ...func([]string)) []string {
-	targets := desktopLaunchTargets(args, workingDir)
+	return a.handleDesktopLaunchArgsForIntentWithOS(desktopLaunchGOOS, args, workingDir, desktopLaunchDriveDirLookup, openMainWindow, intentGen, reserveEchoes...)
+}
+
+func (a *app) handleDesktopLaunchArgsForIntentWithOS(goos string, args []string, workingDir string, lookupDriveDir func(string) string, openMainWindow func() *mygo.Window, intentGen uint64, reserveEchoes ...func([]string)) []string {
+	targets := desktopLaunchTargetsForOS(goos, args, workingDir, lookupDriveDir)
 	for _, reserve := range reserveEchoes {
 		reserve(targets)
 	}
@@ -10986,11 +11158,10 @@ func (a *app) routeDesktopLaunchFilesForIntent(paths []string, openMainWindow fu
 // On Windows, drive/path casing can differ between os.Args and MyGo's OnOpenFile replay,
 // so file echoes compare case-insensitively after cleaning.
 func launchEchoFileTargetForOS(path, goos string) string {
-	clean := filepath.Clean(path)
 	if goos == "windows" {
-		return strings.ToLower(clean)
+		return strings.ToLower(cleanWindowsPath(path))
 	}
-	return clean
+	return filepath.Clean(path)
 }
 
 // launchEchoKey names one recognized launch argument. MyGo replays packaged launches through
@@ -11005,13 +11176,17 @@ type launchEchoKey struct {
 // echo. A deep link is a "url" echo, anything else a "file" echo, which keeps a file whose name
 // happens to look like a link from consuming the link's echo.
 func launchEchoKeyFor(target string) launchEchoKey {
+	return launchEchoKeyForOS(target, desktopLaunchGOOS)
+}
+
+func launchEchoKeyForOS(target, goos string) launchEchoKey {
 	if target == "" || isKnownDesktopActionFlag(target) || isSkippedDesktopLaunchFlag(target) {
 		return launchEchoKey{}
 	}
 	if desktopURLLinkScheme(target) != "" {
 		return launchEchoKey{kind: "url", target: target}
 	}
-	return launchEchoKey{kind: "file", target: launchEchoFileTargetForOS(target, runtime.GOOS)}
+	return launchEchoKey{kind: "file", target: launchEchoFileTargetForOS(target, goos)}
 }
 
 type launchEchoes map[launchEchoKey]int
@@ -11042,6 +11217,10 @@ func (echoes launchEchoes) consume(key launchEchoKey) bool {
 }
 
 func addLaunchEchoes(dst *launchEchoes, opened []string, afterReplay func(func())) {
+	addLaunchEchoesForOS(dst, opened, desktopLaunchGOOS, afterReplay)
+}
+
+func addLaunchEchoesForOS(dst *launchEchoes, opened []string, goos string, afterReplay func(func())) {
 	if len(opened) == 0 {
 		return
 	}
@@ -11050,7 +11229,7 @@ func addLaunchEchoes(dst *launchEchoes, opened []string, afterReplay func(func()
 	}
 	added := 0
 	for _, target := range opened {
-		if key := launchEchoKeyFor(target); key.kind != "" {
+		if key := launchEchoKeyForOS(target, goos); key.kind != "" {
 			(*dst)[key]++
 			added++
 		}
@@ -11134,8 +11313,12 @@ func (c *desktopLaunchCoordinator) markReadyAndDrain() {
 func (c *desktopLaunchCoordinator) onSecondInstance(args []string, workingDir string) {
 	// Always claim file arguments and reserve replay echoes synchronously:
 	// MyGo replays deliverArgs(args, workingDir) immediately after this callback.
+	// Use nil for lookupDriveDir because the running instance does not have the
+	// sender process's per-drive "=D:" working directories (resolved by the
+	// sender before RequestSingleInstanceLock).
+	goos := desktopLaunchGOOS
 	taken := takeDesktopLaunchArgs(args)
-	targets := desktopLaunchTargets(taken, workingDir)
+	targets := desktopLaunchTargetsForOS(goos, taken, workingDir, nil)
 	var intentGen uint64
 	if len(targets) > 0 {
 		if desktopLaunchTargetsHaveMedia(targets) {
@@ -11143,10 +11326,10 @@ func (c *desktopLaunchCoordinator) onSecondInstance(args []string, workingDir st
 		} else {
 			c.app.launchIntentHandled.Store(true)
 		}
-		addLaunchEchoes(&c.secondInstanceEchoes, targets, c.post)
+		addLaunchEchoesForOS(&c.secondInstanceEchoes, targets, goos, c.post)
 	}
 	c.runOrQueue(func() {
-		c.app.handleDesktopLaunchArgsForIntent(taken, workingDir, c.openMainWindow, intentGen)
+		c.app.handleDesktopLaunchArgsForIntentWithOS(goos, taken, workingDir, nil, c.openMainWindow, intentGen)
 	})
 }
 
@@ -11174,7 +11357,7 @@ func (c *desktopLaunchCoordinator) onOpenURL(rawURL string) {
 }
 
 func (c *desktopLaunchCoordinator) onOpenFile(path string) {
-	if c.consumeEcho(launchEchoKey{kind: "file", target: launchEchoFileTargetForOS(path, runtime.GOOS)}) {
+	if c.consumeEcho(launchEchoKey{kind: "file", target: launchEchoFileTargetForOS(path, desktopLaunchGOOS)}) {
 		return
 	}
 	var intentGen uint64
@@ -11236,11 +11419,11 @@ func (c *desktopLaunchCoordinator) handleStartupArgs(goos string, rawArgs []stri
 	if !slices.Equal(rawArgs, startupArgs) && afterReplay != nil {
 		afterReplay(func() { copy(rawArgs, startupArgs) })
 	}
-	if len(desktopLaunchTargets(startupArgs, workingDir)) == 0 {
+	if len(desktopLaunchTargetsForOS(goos, startupArgs, workingDir, desktopLaunchDriveDirLookup)) == 0 {
 		return
 	}
-	c.app.handleDesktopLaunchArgsForIntent(startupArgs, workingDir, c.openMainWindow, c.startupIntentGen, func(targets []string) {
-		addLaunchEchoes(&c.startupEchoes, targets, afterReplay)
+	c.app.handleDesktopLaunchArgsForIntentWithOS(goos, startupArgs, workingDir, desktopLaunchDriveDirLookup, c.openMainWindow, c.startupIntentGen, func(targets []string) {
+		addLaunchEchoesForOS(&c.startupEchoes, targets, goos, afterReplay)
 	})
 }
 
@@ -11293,6 +11476,10 @@ func main() {
 }
 
 func runMain() error {
+	if runtime.GOOS == "windows" {
+		cwd, _ := os.Getwd()
+		resolveWindowsDriveRelativeLaunchArgs(runtime.GOOS, os.Args[1:], cwd, desktopLaunchDriveDirLookup)
+	}
 	if !mygo.App.RequestSingleInstanceLock() {
 		return nil
 	}
