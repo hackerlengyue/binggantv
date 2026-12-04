@@ -861,6 +861,43 @@ func (a *app) isShortcutBindingFreeInScope(scope ShortcutScope, b ShortcutBindin
 	return !taken
 }
 
+// playerClaimedMenuAccelerators returns the set of canonical OS menu
+// accelerators (for goos) currently claimed by active ScopePlayer shortcuts,
+// fixed menu-eligible player shortcuts (Alt+=, Alt+-, Alt+0), and the player's
+// F11 fullscreen alias when available. Matching uses goos-specific canonical
+// keys so Cmd+B and Ctrl+B remain distinct on macOS while aliasing on
+// Windows/Linux.
+func (a *app) playerClaimedMenuAccelerators(goos string) map[string]struct{} {
+	if a == nil {
+		return nil
+	}
+	reg := a.shortcutReg()
+	claimed := make(map[string]struct{})
+	add := func(b ShortcutBinding) {
+		if !b.IsMenuAcceleratorEligible() {
+			return
+		}
+		if key := canonicalMenuAccelerator(b.MenuAccelerator(), goos); key != "" {
+			claimed[key] = struct{}{}
+		}
+	}
+	for _, act := range defaultShortcutCatalog {
+		if act.Scope != ScopePlayer {
+			continue
+		}
+		add(reg.BindingFor(act.ID))
+	}
+	// Fixed menu-eligible playerView zoom/reset chords.
+	add(ShortcutBinding{Mods: ui.Alt, Key: ui.KeyEqual})
+	add(ShortcutBinding{Mods: ui.Alt, Key: ui.KeyMinus})
+	add(ShortcutBinding{Mods: ui.Alt, Key: ui.Key0})
+	// F11 is also a Player fullscreen alias outside the registry.
+	if a.playerFullscreenF11Available() {
+		claimed["f11"] = struct{}{}
+	}
+	return claimed
+}
+
 // notifyShortcutsMenuBarChanged rebuilds the OS menu bar so its accelerators
 // match the live shortcut registry and suppress themselves while recording.
 func (a *app) notifyShortcutsMenuBarChanged() {
