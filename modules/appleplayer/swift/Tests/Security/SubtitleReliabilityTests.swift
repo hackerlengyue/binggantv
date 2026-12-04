@@ -730,4 +730,85 @@ extension SubtitleReliabilityTests {
         #expect(styledB.fontDescriptor.symbolicTraits.contains(.bold))
         #expect(!styledC.fontDescriptor.symbolicTraits.contains(.bold))
     }
+
+    @Test func bitmapSubtitleDecodePreservesRectAndCanvasSize() throws {
+        var parameters = AVCodecParameters()
+        parameters.codec_type = AVMEDIA_TYPE_SUBTITLE
+        parameters.codec_id = AV_CODEC_ID_DVD_SUBTITLE
+        parameters.width = 1920
+        parameters.height = 1080
+        let track = try #require(FFmpegAssetTrack(codecpar: parameters))
+        let decoder = SubtitleDecode(assetTrack: track, options: KSOptions())
+        defer { decoder.shutdown() }
+
+        var pixels = Array<UInt8>(repeating: 1, count: 16 * 8)
+        var palette = Array<UInt32>(repeating: 0, count: 256)
+        palette[1] = 0xFFFF_FFFF
+
+        let singlePart = try pixels.withUnsafeMutableBufferPointer { pixelBuf in
+            try palette.withUnsafeMutableBytes { paletteBuf -> SubtitlePart in
+                var rect = AVSubtitleRect()
+                rect.type = SUBTITLE_BITMAP
+                rect.x = 96
+                rect.y = 54
+                rect.w = 16
+                rect.h = 8
+                rect.nb_colors = 2
+                rect.data.0 = pixelBuf.baseAddress
+                rect.data.1 = paletteBuf.baseAddress?.assumingMemoryBound(to: UInt8.self)
+                rect.linesize.0 = 16
+                var subtitle = AVSubtitle()
+                subtitle.num_rects = 1
+                return try withUnsafeMutablePointer(to: &rect) { rectPtr in
+                    var rects: [UnsafeMutablePointer<AVSubtitleRect>?] = [rectPtr]
+                    return try rects.withUnsafeMutableBufferPointer { rectsBuf in
+                        subtitle.rects = rectsBuf.baseAddress
+                        let parts = decoder.text(subtitle: subtitle)
+                        return try #require(parts.first)
+                    }
+                }
+            }
+        }
+        #expect(singlePart.image != nil)
+        #expect(singlePart.origin == CGPoint(x: 96, y: 54))
+        #expect(singlePart.imageRect == CGRect(x: 96, y: 54, width: 16, height: 8))
+        #expect(singlePart.canvasSize == CGSize(width: 1920, height: 1080))
+
+        // Multi-rect bitmap cues composite into a canvas-aligned rect from (0, 0) to max extents.
+        let multiPart = try pixels.withUnsafeMutableBufferPointer { pixelBuf in
+            try palette.withUnsafeMutableBytes { paletteBuf -> SubtitlePart in
+                var topRect = AVSubtitleRect()
+                topRect.type = SUBTITLE_BITMAP
+                topRect.x = 100
+                topRect.y = 40
+                topRect.w = 16
+                topRect.h = 8
+                topRect.nb_colors = 2
+                topRect.data.0 = pixelBuf.baseAddress
+                topRect.data.1 = paletteBuf.baseAddress?.assumingMemoryBound(to: UInt8.self)
+                topRect.linesize.0 = 16
+
+                var bottomRect = topRect
+                bottomRect.x = 300
+                bottomRect.y = 900
+
+                var subtitle = AVSubtitle()
+                subtitle.num_rects = 2
+                return try withUnsafeMutablePointer(to: &topRect) { topPtr in
+                    try withUnsafeMutablePointer(to: &bottomRect) { bottomPtr in
+                        var rects: [UnsafeMutablePointer<AVSubtitleRect>?] = [topPtr, bottomPtr]
+                        return try rects.withUnsafeMutableBufferPointer { rectsBuf in
+                            subtitle.rects = rectsBuf.baseAddress
+                            let parts = decoder.text(subtitle: subtitle)
+                            return try #require(parts.first)
+                        }
+                    }
+                }
+            }
+        }
+        #expect(multiPart.image != nil)
+        #expect(multiPart.origin == .zero)
+        #expect(multiPart.imageRect == CGRect(x: 0, y: 0, width: 316, height: 908))
+        #expect(multiPart.canvasSize == CGSize(width: 1920, height: 1080))
+    }
 }

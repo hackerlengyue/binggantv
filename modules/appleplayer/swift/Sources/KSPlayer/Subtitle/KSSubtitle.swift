@@ -15,6 +15,10 @@ public class SubtitlePart: CustomStringConvertible, Identifiable {
     public var start: TimeInterval
     public var end: TimeInterval
     public var origin: CGPoint = .zero
+    /// Bounding rectangle of `image` in top-left subtitle canvas coordinates.
+    public var imageRect: CGRect?
+    /// Authored subtitle canvas dimensions (e.g. `AVCodecContext` width x height), when known.
+    public var canvasSize: CGSize?
     public let text: NSAttributedString?
     public var image: UIImage?
     public var textPosition: TextPosition?

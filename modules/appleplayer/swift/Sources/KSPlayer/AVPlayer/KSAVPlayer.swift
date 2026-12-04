@@ -84,7 +84,7 @@ public final class KSAVPlayerView: UIView {
         layer?.addSublayer(playerLayer)
         #endif
         playerLayer.player = player
-        player.automaticallyWaitsToMinimizeStalling = false
+        player.automaticallyWaitsToMinimizeStalling = true
     }
 
     #if !canImport(UIKit)
@@ -172,11 +172,81 @@ public class KSAVPlayer {
     private var bufferFullObservation: NSKeyValueObservation?
     private var itemObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
+    private var reasonForWaitingObservation: NSKeyValueObservation?
     private var loopCountObservation: NSKeyValueObservation?
     private var loopStatusObservation: NSKeyValueObservation?
+    private var handoffSeekableObservation: NSKeyValueObservation?
+    private var handoffSeekableFallbackTask: Task<Void, Never>?
+    private struct PendingLooperHandoff {
+        let token: UInt64
+        weak var item: AVPlayerItem?
+        var targetTime: TimeInterval
+        var resumePlayback: Bool
+        var seekInFlight: Bool = false
+        /// Monotonic deadline anchored when the non-seekable fallback timer
+        /// first arms so repeated deferred seeks never postpone fallback.
+        var fallbackDeadline: ContinuousClock.Instant?
+    }
+
+    private var looperHandoffToken: UInt64 = 0
+    private var pendingLooperHandoff: PendingLooperHandoff?
+    /// Stored under a lock so nonisolated `deinit` can deterministically settle
+    /// any pending handoff user seek completion with `false`.
+    private nonisolated let pendingHandoffSeekCompletion = OSAllocatedUnfairLock<((Bool) -> Void)?>(initialState: nil)
+    private var isSwitchingFromLooper = false
+    /// Test hook to keep `AVPlayerLooper` attached through initial readiness so
+    /// tests can exercise a mid-clip looper -> single-item subtitle handoff.
+    var suppressAutoLooperDisableForTesting = false
+    var isLooperHandoffPendingForTesting: Bool { pendingLooperHandoff != nil }
+    var hasPendingHandoffSeekCompletionForTesting: Bool { pendingHandoffSeekCompletion.withLock { $0 != nil } }
+    var makeReplacementItemForTesting: (() -> AVPlayerItem)?
+    /// Bounded wait for a ready handoff item to publish `seekableTimeRanges`
+    /// before releasing the handoff on non-seekable media.
+    var handoffSeekableTimeoutForTesting: Duration = .milliseconds(500)
+    /// Test hook to intercept main-actor execution of `timeControlStatus` /
+    /// `reasonForWaitingToPlay` KVO handlers.
+    private nonisolated let timeControlDispatchHook = OSAllocatedUnfairLock<((@escaping @MainActor () -> Void) -> Void)?>(initialState: nil)
     private var mediaPlayerTracks = [AVMediaPlayerTrack]()
     private var alternateAudioTracks = [AVMediaSelectionTrack]()
     private var alternateSubtitleTracks = [AVMediaSelectionTrack]()
+    private weak var configuredItem: AVPlayerItem?
+    private struct SubtitleOptionIdentity {
+        let trackID: Int32
+        let index: Int
+        let name: String
+        let languageCode: String?
+        let option: AVMediaSelectionOption
+    }
+
+    private enum SubtitleSelectionIntent {
+        case automatic
+        case off
+        case option(SubtitleOptionIdentity)
+        case trackID(Int32)
+        case itemTrack(Int32)
+    }
+
+    /// Persists the user's subtitle choice (specific track or explicit Off)
+    /// across the lifetime of the loaded URL, including before subtitle track
+    /// configuration finishes.
+    private var subtitleSelectionIntent: SubtitleSelectionIntent = .automatic
+    /// Last published legible subtitle identities keyed by allocated track ID
+    /// for the current source, so selections issued during item configuration
+    /// resolve to the intended track immediately when configuration completes.
+    private var lastSubtitleOptionIdentities: [Int32: SubtitleOptionIdentity] = [:]
+    private var manualLoopCount = 0
+    /// Records an AVFoundation pause caused by buffer underrun while
+    /// `automaticallyWaitsToMinimizeStalling` is false so refilling the buffer
+    /// resumes playback instead of dropping into a user-paused state.
+    private var pausedByBufferUnderrun = false
+    /// Tracks an active buffering-related `.waitingToPlayAtSpecifiedRate`
+    /// stall so `loadState` stays `.loading` until AVFoundation reports
+    /// `.playing` or `.paused`.
+    private var waitingForBuffer = false
+    /// Latches a buffer-empty or stall signal synchronously on the AVFoundation
+    /// callback thread so a quick empty->refill glitch before the main-thread hop
+    /// is never mistaken for an explicit user pause.
+    private nonisolated let observedUnderrun = OSAllocatedUnfairLock(initialState: false)
     private struct SeekState {
         var epoch: UInt64 = 0
         // Non-nil while seeking. Play and pause update the state to restore.
@@ -246,7 +316,7 @@ public class KSAVPlayer {
     public let chapters: [Chapter] = []
     public var playbackRate: Float = 1 {
         didSet {
-            if playbackState == .playing {
+            if playbackState == .playing, !isSwitchingFromLooper, pendingLooperHandoff == nil {
                 player.rate = playbackRate
             }
         }
@@ -263,7 +333,7 @@ public class KSAVPlayer {
     public private(set) var loadState = MediaLoadState.idle {
         didSet {
             if loadState != oldValue {
-                playOrPause()
+                delegate?.changeLoadState(player: self)
                 if loadState == .loading || loadState == .idle {
                     bufferingProgress = 0
                 }
@@ -274,7 +344,7 @@ public class KSAVPlayer {
     public private(set) var playbackState = MediaPlaybackState.idle {
         didSet {
             if playbackState != oldValue {
-                playOrPause()
+                applyPlaybackStateToPlayer()
                 if playbackState == .finished {
                     delegate?.finish(player: self, error: nil)
                 }
@@ -339,30 +409,33 @@ public class KSAVPlayer {
         // The system PiP window (and Control Center) drive AVQueuePlayer
         // directly. Mirror that back into playbackState so KSPlayerLayer's
         // state, and the snapshot Go reads, follow a pause/play from PiP.
-        timeControlObservation = player.observe(\.timeControlStatus) { [weak self] _, _ in
-            // KVO can fire on any thread; playbackState drives MainActor
-            // delegates, so settle the change on the main thread.
-            runOnMainThread { [weak self] in
-                guard let self, self.isReadyToPlay, self.seekState.withLock({ $0.resumeState == nil }) else { return }
-                // Read the current status after the hop; a queued observation
-                // may predate a pause or replacement of the item.
-                switch self.player.timeControlStatus {
-                case .playing:
-                    if self.playbackState != .playing {
-                        self.playbackState = .playing
-                    }
-                case .paused:
-                    if self.playbackState == .playing {
-                        self.playbackState = .paused
-                    }
-                case .waitingToPlayAtSpecifiedRate:
-                    // A stall, not a user pause: keep the buffering state.
-                    break
-                @unknown default:
-                    break
+        let dispatchTimeControlChange: @Sendable (KSAVPlayer) -> Void = { player in
+            runOnMainThread { [weak player] in
+                guard let player else { return }
+                let work: @MainActor () -> Void = { [weak player] in
+                    // Read the current status after the hop; a queued observation
+                    // may predate a pause or replacement of the item.
+                    player?.handleTimeControlStatusChange()
+                }
+                if let hook = player.timeControlDispatchHook.withLock({ $0 }) {
+                    hook(work)
+                } else {
+                    work()
                 }
             }
         }
+        timeControlObservation = player.observe(\.timeControlStatus) { [weak self] _, _ in
+            guard let self else { return }
+            dispatchTimeControlChange(self)
+        }
+        reasonForWaitingObservation = player.observe(\.reasonForWaitingToPlay) { [weak self] _, _ in
+            guard let self else { return }
+            dispatchTimeControlChange(self)
+        }
+    }
+
+    func setTimeControlDispatchForTesting(_ hook: ((@escaping @MainActor () -> Void) -> Void)?) {
+        timeControlDispatchHook.withLock { $0 = hook }
     }
 
     deinit {
@@ -371,6 +444,7 @@ public class KSAVPlayer {
         volumeBoostLoad?.cancel()
         itemObservation?.invalidate()
         timeControlObservation?.invalidate()
+        reasonForWaitingObservation?.invalidate()
         statusObservation?.invalidate()
         loadedTimeRangesObservation?.invalidate()
         bufferEmptyObservation?.invalidate()
@@ -378,6 +452,8 @@ public class KSAVPlayer {
         bufferFullObservation?.invalidate()
         loopCountObservation?.invalidate()
         loopStatusObservation?.invalidate()
+        handoffSeekableObservation?.invalidate()
+        handoffSeekableFallbackTask?.cancel()
         playerLooper?.disableLooping()
         cancellable?.cancel()
         if let screenshotOutput {
@@ -386,15 +462,20 @@ public class KSAVPlayer {
             }
         }
         NotificationCenter.default.removeObserver(self)
+        let pendingHandoffCompletion = pendingHandoffSeekCompletion.withLock { slot -> ((Bool) -> Void)? in
+            defer { slot = nil }
+            return slot
+        }
         let pendingSeekCompletion = seekState.withLock { state -> ((Bool) -> Void)? in
             state.epoch &+= 1
             state.resumeState = nil
             defer { state.pendingCompletion = nil }
             return state.pendingCompletion
         }
-        if let pendingSeekCompletion {
+        if pendingHandoffCompletion != nil || pendingSeekCompletion != nil {
             runOnMainThread {
-                pendingSeekCompletion(false)
+                pendingHandoffCompletion?(false)
+                pendingSeekCompletion?(false)
             }
         }
     }
@@ -416,14 +497,172 @@ extension KSAVPlayer {
             // A seek may have started or completed while EOF waited for main.
             guard !receipt.wasSeeking, self.seekState.withLock({ $0.epoch == receipt.epoch }) else { return }
             if self.options.isLoopPlay {
-                // Live enable: no AVPlayerLooper was created when the item was
-                // installed, so seek back to the start and keep playing.
+                // Live enable or subtitle-bearing item: no AVPlayerLooper is
+                // active, so seek back to the start on the same configured
+                // AVPlayerItem and keep playing. Report a completed loop only
+                // after the rewind seek actually finishes successfully.
                 guard self.playerLooper == nil else { return }
-                self.seek(time: 0) { _ in }
+                let loopingItem = self.player.currentItem
+                self.seek(time: 0, accurate: true) { [weak self, weak loopingItem] finished in
+                    guard let self, finished, self.options.isLoopPlay,
+                          self.playerLooper == nil,
+                          let loopingItem, self.player.currentItem === loopingItem
+                    else { return }
+                    self.manualLoopCount += 1
+                    self.delegate?.playBack(player: self, loopCount: self.manualLoopCount)
+                }
                 self.play()
                 return
             }
+            pausedByBufferUnderrun = false
+            waitingForBuffer = false
+            observedUnderrun.withLock { $0 = false }
             self.playbackState = .finished
+        }
+    }
+
+    @objc private nonisolated func playerItemPlaybackStalled(notification: Notification) {
+        let item = notification.object as AnyObject?
+        observedUnderrun.withLock { $0 = true }
+        runOnMainThread { [weak self] in
+            guard let self else { return }
+            if let item, item !== self.player.currentItem {
+                return
+            }
+            self.handlePlaybackStalled()
+        }
+    }
+
+    func handlePlaybackStalled(
+        isPlaybackBufferEmpty: Bool? = nil,
+        isPlaybackLikelyToKeepUp: Bool? = nil,
+        isPlaybackBufferFull: Bool? = nil
+    ) {
+        guard isReadyToPlay, playbackState == .playing, seekState.withLock({ $0.resumeState == nil }) else { return }
+        guard !player.automaticallyWaitsToMinimizeStalling else { return }
+        pausedByBufferUnderrun = true
+        let item = player.currentItem
+        let empty = isPlaybackBufferEmpty ?? item?.isPlaybackBufferEmpty ?? true
+        let likely = isPlaybackLikelyToKeepUp ?? item?.isPlaybackLikelyToKeepUp ?? false
+        let full = isPlaybackBufferFull ?? item?.isPlaybackBufferFull ?? false
+        if !empty, likely || full {
+            if loadState != .playable {
+                loadState = .playable
+            }
+            resumeFromBufferUnderrunIfNeeded()
+        } else if loadState != .loading {
+            loadState = .loading
+        }
+    }
+
+    private static func isBufferingWaitReason(_ reason: AVPlayer.WaitingReason?) -> Bool {
+        guard let reason else { return true }
+        return reason == .toMinimizeStalls
+            || reason == .evaluatingBufferingRate
+            || reason == .noItemToPlay
+    }
+
+    private var isWaitingForAVPlayerToResume: Bool {
+        guard playbackState == .playing, player.automaticallyWaitsToMinimizeStalling else { return false }
+        if waitingForBuffer {
+            return true
+        }
+        return player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+            && Self.isBufferingWaitReason(player.reasonForWaitingToPlay)
+    }
+
+    func handleTimeControlStatusChange() {
+        guard isReadyToPlay, !isSwitchingFromLooper, pendingLooperHandoff == nil,
+              seekState.withLock({ $0.resumeState == nil })
+        else { return }
+        let item = player.currentItem
+        applyTimeControlStatus(
+            player.timeControlStatus,
+            rate: player.rate,
+            reasonForWaitingToPlay: player.reasonForWaitingToPlay,
+            automaticallyWaitsToMinimizeStalling: player.automaticallyWaitsToMinimizeStalling,
+            isPlaybackBufferEmpty: item?.isPlaybackBufferEmpty ?? false,
+            isPlaybackLikelyToKeepUp: item?.isPlaybackLikelyToKeepUp ?? false,
+            isPlaybackBufferFull: item?.isPlaybackBufferFull ?? false
+        )
+    }
+
+    func applyTimeControlStatus(
+        _ status: AVPlayer.TimeControlStatus,
+        rate: Float,
+        reasonForWaitingToPlay: AVPlayer.WaitingReason? = nil,
+        automaticallyWaitsToMinimizeStalling: Bool,
+        isPlaybackBufferEmpty: Bool,
+        isPlaybackLikelyToKeepUp: Bool,
+        isPlaybackBufferFull: Bool
+    ) {
+        guard isReadyToPlay, seekState.withLock({ $0.resumeState == nil }) else { return }
+        switch status {
+        case .playing:
+            // `pause()` sets `rate == 0` before AVFoundation flips
+            // `timeControlStatus`; ignore that transient mismatch so an
+            // explicit pause is never undone by a lagging `.playing` status.
+            guard rate > 0 else { return }
+            waitingForBuffer = false
+            pausedByBufferUnderrun = false
+            observedUnderrun.withLock { $0 = false }
+            if loadState != .playable {
+                loadState = .playable
+            }
+            if playbackState != .playing {
+                playbackState = .playing
+            }
+        case .paused:
+            waitingForBuffer = false
+            guard playbackState == .playing else { return }
+            // `play()` sets `rate > 0` before AVFoundation flips
+            // `timeControlStatus`; ignore that transient mismatch.
+            guard rate == 0 else { return }
+            let sawEmpty = observedUnderrun.withLock { $0 }
+            if !automaticallyWaitsToMinimizeStalling,
+               isPlaybackBufferEmpty || loadState != .playable || pausedByBufferUnderrun || sawEmpty
+            {
+                // With `automaticallyWaitsToMinimizeStalling == false`,
+                // AVFoundation moves `timeControlStatus` to `.paused` when the
+                // buffer empties. Keep `.playing` intent and report buffering
+                // so refilling the buffer resumes playback automatically.
+                pausedByBufferUnderrun = true
+                observedUnderrun.withLock { $0 = false }
+                if isPlaybackBufferEmpty || (!isPlaybackLikelyToKeepUp && !isPlaybackBufferFull) {
+                    if loadState != .loading {
+                        loadState = .loading
+                    }
+                } else {
+                    if loadState != .playable {
+                        loadState = .playable
+                    }
+                    resumeFromBufferUnderrunIfNeeded()
+                }
+                return
+            }
+            playbackState = .paused
+            if !isPlaybackBufferEmpty, isPlaybackLikelyToKeepUp || isPlaybackBufferFull, loadState != .playable {
+                loadState = .playable
+            }
+        case .waitingToPlayAtSpecifiedRate:
+            // A stall, not a user pause: keep playing intent and report buffering.
+            if playbackState == .paused, rate > 0 {
+                playbackState = .playing
+            }
+            if playbackState == .playing,
+               Self.isBufferingWaitReason(reasonForWaitingToPlay) || isPlaybackBufferEmpty
+            {
+                if automaticallyWaitsToMinimizeStalling {
+                    waitingForBuffer = true
+                }
+                if loadState != .loading {
+                    loadState = .loading
+                }
+            } else if playbackState == .playing, automaticallyWaitsToMinimizeStalling {
+                waitingForBuffer = false
+            }
+        @unknown default:
+            break
         }
     }
 
@@ -461,6 +700,7 @@ extension KSAVPlayer {
                 self.updateReadyItem(item, legibleGroup: legibleGroup)
             }
         } else if item.status == .failed {
+            clearPendingLooperHandoff(settleUserSeekWith: false)
             error = item.error ?? Self.fallbackPlaybackError
         }
     }
@@ -468,11 +708,33 @@ extension KSAVPlayer {
     private func updateReadyItem(_ item: AVPlayerItem, legibleGroup: AVMediaSelectionGroup?) {
         options.findTime = CACurrentMediaTime()
         let itemTracks = item.tracks
-        mediaPlayerTracks = itemTracks.map {
-            AVMediaPlayerTrack(track: $0)
+        let hasLegibleSubtitles = !(legibleGroup?.options.filter(\.isPlayable).isEmpty ?? true)
+        let hasSubtitleItemTracks = itemTracks.contains { $0.assetTrack?.mediaType == .subtitle }
+        if playerLooper != nil, !suppressAutoLooperDisableForTesting,
+           hasLegibleSubtitles || hasSubtitleItemTracks
+        {
+            // Apple warns that mutating AVPlayerLooper replica items (such as
+            // media selection or track enabled state) can disrupt looping, and
+            // `AVPlayerLooper.disableLooping()` removes its looper-owned items
+            // from the queue. Replace the looper with a single standalone
+            // AVPlayerItem before configuring subtitles so the single item
+            // survives every EOF loop cleanly.
+            switchFromLooperToSingleItem()
+            return
+        }
+        mediaPlayerTracks = itemTracks.map { itemTrack in
+            AVMediaPlayerTrack(track: itemTrack) { [weak self, weak item] track, enabled in
+                guard let self, let item, self.player.currentItem === item, track.mediaType == .subtitle else { return }
+                if enabled {
+                    self.subtitleSelectionIntent = .itemTrack(track.trackID)
+                } else if !item.tracks.contains(where: { $0.assetTrack?.mediaType == .subtitle && $0.isEnabled }) {
+                    self.subtitleSelectionIntent = .off
+                }
+            }
         }
         configureAudioTracks(item: item)
         configureSubtitleTracks(item: item, group: legibleGroup)
+        configuredItem = item
         let playableVideo = mediaPlayerTracks.first {
             $0.mediaType == .video && $0.isPlayable
         }
@@ -497,6 +759,7 @@ extension KSAVPlayer {
         updateBufferState(item: item)
         updatePlayableDuration(item: item)
         isReadyToPlay = true
+        completeLooperHandoffIfNeeded(for: item)
     }
 
     /// An indefinite / invalid `CMTime` (live HLS, an opening stream) yields a
@@ -541,28 +804,424 @@ extension KSAVPlayer {
 
     private func configureSubtitleTracks(item: AVPlayerItem, group: AVMediaSelectionGroup?) {
         alternateSubtitleTracks.removeAll()
-        guard let group else { return }
+        guard let group else {
+            applySubtitleItemTrackIntent(to: item)
+            return
+        }
         let playableOptions = group.options.filter(\.isPlayable)
-        guard !playableOptions.isEmpty else { return }
-
-        if !options.autoSelectEmbedSubtitle, group.allowsEmptySelection {
-            // Override AVPlayer's automatic selection for this group only.
-            item.select(nil, in: group)
+        guard !playableOptions.isEmpty else {
+            applySubtitleItemTrackIntent(to: item)
+            return
         }
 
         // Allocate high positive subtitle IDs and skip existing item and audio
         // IDs. The bridge uses negative IDs for Off.
         let usedTrackIDs = Set(mediaPlayerTracks.map(\.trackID) + alternateAudioTracks.map(\.trackID))
         var trackID = Int32.max - 0x10000
-        for option in playableOptions {
+        var builtTracks = [AVMediaSelectionTrack]()
+        builtTracks.reserveCapacity(playableOptions.count)
+        for (index, option) in playableOptions.enumerated() {
             while trackID > 0, usedTrackIDs.contains(trackID) {
                 trackID -= 1
             }
             guard trackID > 0 else { break }
-            alternateSubtitleTracks.append(AVMediaSelectionTrack(
+            let track = AVMediaSelectionTrack(
                 item: item, group: group, option: option, mediaType: .subtitle, trackID: trackID
-            ))
+            ) { [weak self] track, enabled in
+                self?.handleSubtitleSelectionChanged(track: track, index: index, enabled: enabled)
+            }
+            builtTracks.append(track)
+            lastSubtitleOptionIdentities[trackID] = SubtitleOptionIdentity(
+                trackID: trackID,
+                index: index,
+                name: track.name,
+                languageCode: track.languageCode,
+                option: option
+            )
             trackID -= 1
+        }
+        alternateSubtitleTracks = builtTracks
+
+        switch subtitleSelectionIntent {
+        case .automatic:
+            if !options.autoSelectEmbedSubtitle, group.allowsEmptySelection {
+                // Override AVPlayer's automatic selection for this group only.
+                item.select(nil, in: group)
+            }
+        case .off:
+            if group.allowsEmptySelection {
+                item.select(nil, in: group)
+            }
+        case let .option(identity):
+            if let matched = matchingSubtitleTrack(for: identity, in: builtTracks) {
+                item.select(matched.option, in: group)
+            } else if !options.autoSelectEmbedSubtitle, group.allowsEmptySelection {
+                item.select(nil, in: group)
+            }
+        case let .trackID(requestedID):
+            if let matchedIndex = builtTracks.firstIndex(where: { $0.trackID == requestedID }) {
+                let matched = builtTracks[matchedIndex]
+                item.select(matched.option, in: group)
+                subtitleSelectionIntent = .option(SubtitleOptionIdentity(
+                    trackID: matched.trackID,
+                    index: matchedIndex,
+                    name: matched.name,
+                    languageCode: matched.languageCode,
+                    option: matched.option
+                ))
+            } else if !options.autoSelectEmbedSubtitle, group.allowsEmptySelection {
+                item.select(nil, in: group)
+            }
+        case .itemTrack:
+            if !options.autoSelectEmbedSubtitle, group.allowsEmptySelection {
+                item.select(nil, in: group)
+            }
+        }
+    }
+
+    private func handleSubtitleSelectionChanged(track: AVMediaSelectionTrack, index: Int, enabled: Bool) {
+        guard track.mediaType == .subtitle, track.item === player.currentItem else { return }
+        if enabled {
+            subtitleSelectionIntent = .option(SubtitleOptionIdentity(
+                trackID: track.trackID,
+                index: index,
+                name: track.name,
+                languageCode: track.languageCode,
+                option: track.option
+            ))
+        } else {
+            subtitleSelectionIntent = .off
+        }
+    }
+
+    private func matchingSubtitleTrack(
+        for identity: SubtitleOptionIdentity,
+        in tracks: [AVMediaSelectionTrack]
+    ) -> AVMediaSelectionTrack? {
+        if let exact = tracks.first(where: { $0.option == identity.option }) {
+            return exact
+        }
+        if let byMetadata = tracks.first(where: {
+            $0.trackID == identity.trackID &&
+                $0.languageCode == identity.languageCode &&
+                $0.name == identity.name
+        }) {
+            return byMetadata
+        }
+        let sameNameAndLang = tracks.enumerated().filter {
+            $0.element.languageCode == identity.languageCode && $0.element.name == identity.name
+        }
+        if let sameIndex = sameNameAndLang.first(where: { $0.offset == identity.index }) {
+            return sameIndex.element
+        }
+        if let firstNameAndLang = sameNameAndLang.first {
+            return firstNameAndLang.element
+        }
+        return tracks.first(where: { $0.trackID == identity.trackID })
+    }
+
+    private func makePlayerItem() -> AVPlayerItem {
+        let playerItem = AVPlayerItem(asset: urlAsset)
+        if let peakBitRate = options.preferredPeakBitRate {
+            playerItem.preferredPeakBitRate = peakBitRate
+        }
+        playerItem.preferredForwardBufferDuration = options.preferredForwardBufferDuration
+        return playerItem
+    }
+
+    private func disableLooperKeepingCurrentItem() {
+        guard playerLooper != nil else { return }
+        loopCountObservation?.invalidate()
+        loopCountObservation = nil
+        loopStatusObservation?.invalidate()
+        loopStatusObservation = nil
+        playerLooper?.disableLooping()
+        playerLooper = nil
+        player.actionAtItemEnd = .pause
+    }
+
+    @discardableResult
+    private func clearPendingLooperHandoffReturningCompletion() -> ((Bool) -> Void)? {
+        looperHandoffToken &+= 1
+        handoffSeekableObservation?.invalidate()
+        handoffSeekableObservation = nil
+        handoffSeekableFallbackTask?.cancel()
+        handoffSeekableFallbackTask = nil
+        pendingLooperHandoff = nil
+        return pendingHandoffSeekCompletion.withLock { slot in
+            defer { slot = nil }
+            return slot
+        }
+    }
+
+    private func clearPendingLooperHandoff(settleUserSeekWith result: Bool? = false) {
+        let completion = clearPendingLooperHandoffReturningCompletion()
+        if let result {
+            completion?(result)
+        }
+    }
+
+    /// Clamps `target` directly in `CMTime` into the nearest actual finite range
+    /// in `rangeValues` so the returned `CMTime` is guaranteed to satisfy
+    /// `CMTimeRangeContainsTime(selectedRange, result)` (never landing in a gap
+    /// between disjoint ranges, and never rounding past an excluded upper bound
+    /// even on sub-tick ranges). Returns `nil` when no valid finite seekable
+    /// range exists.
+    static func clampedSeekableCMTime(_ target: TimeInterval, in rangeValues: [NSValue]) -> CMTime? {
+        clampedSeekableCMTime(target, in: rangeValues.map(\.timeRangeValue))
+    }
+
+    static func clampedSeekableCMTime(_ target: TimeInterval, in timeRanges: [CMTimeRange]) -> CMTime? {
+        guard target.isFinite else { return nil }
+        var validRanges: [CMTimeRange] = []
+        validRanges.reserveCapacity(timeRanges.count)
+        for range in timeRanges {
+            guard range.isValid, !range.isIndefinite, !range.isEmpty else { continue }
+            let start = range.start
+            let end = range.end
+            guard start.isNumeric, end.isNumeric,
+                  start.seconds.isFinite, end.seconds.isFinite,
+                  CMTimeCompare(end, start) > 0
+            else { continue }
+            validRanges.append(range)
+        }
+        guard !validRanges.isEmpty else { return nil }
+        validRanges.sort { CMTimeCompare($0.start, $1.start) < 0 }
+
+        func inclusiveUpperBound(for range: CMTimeRange) -> CMTime {
+            let scale = max(max(range.start.timescale, range.duration.timescale), 600)
+            let start = CMTimeConvertScale(range.start, timescale: scale, method: .roundTowardZero)
+            let end = CMTimeConvertScale(range.end, timescale: scale, method: .roundTowardZero)
+            if end.value > start.value {
+                let candidate = CMTime(value: end.value - 1, timescale: scale)
+                if CMTimeRangeContainsTime(range, time: candidate) {
+                    return candidate
+                }
+            }
+            return range.start
+        }
+
+        func clampTarget(_ seconds: TimeInterval, into range: CMTimeRange) -> CMTime {
+            let scale = max(max(range.start.timescale, range.duration.timescale), 600)
+            let raw = CMTime(seconds: seconds, preferredTimescale: scale)
+            let upper = inclusiveUpperBound(for: range)
+            guard raw.isValid, raw.isNumeric else { return range.start }
+            let clamped = CMTimeMinimum(CMTimeMaximum(raw, range.start), upper)
+            return CMTimeRangeContainsTime(range, time: clamped) ? clamped : range.start
+        }
+
+        for range in validRanges {
+            if target >= range.start.seconds, target <= range.end.seconds {
+                return clampTarget(target, into: range)
+            }
+        }
+
+        var bestTime = validRanges[0].start
+        var bestDistance = abs(target - bestTime.seconds)
+        for range in validRanges {
+            let upper = inclusiveUpperBound(for: range)
+            for candidate in [range.start, upper] {
+                let distance = abs(target - candidate.seconds)
+                if distance < bestDistance {
+                    bestDistance = distance
+                    bestTime = candidate
+                }
+            }
+        }
+        return bestTime
+    }
+
+    /// Replaces an active AVPlayerLooper with a single standalone AVPlayerItem
+    /// on the same asset so subtitle configuration never mutates looper
+    /// replicas and EOF looping stays on the configured item. Defers seeking
+    /// and playback resumption until the replacement item is ready and seekable
+    /// so the current playhead is never lost to a premature seek or restart.
+    private func switchFromLooperToSingleItem() {
+        guard playerLooper != nil else { return }
+        let currentTime = player.currentTime()
+        let resumeSeconds: TimeInterval
+        if currentTime.isNumeric, currentTime.seconds.isFinite, currentTime.seconds > 0 {
+            resumeSeconds = currentTime.seconds
+        } else if shouldSeekTo > 0 {
+            resumeSeconds = shouldSeekTo
+        } else {
+            resumeSeconds = 0
+        }
+        let shouldResumePlayback = playbackState == .playing
+        isSwitchingFromLooper = true
+        defer { isSwitchingFromLooper = false }
+        // Hold native playback paused until the replacement item reaches
+        // `.readyToPlay` (and finishes seeking to `resumeSeconds`) so it never
+        // starts playing from zero before the handoff seek lands.
+        player.pause()
+        disableLooperKeepingCurrentItem()
+        player.removeAllItems()
+        let standaloneItem = makeReplacementItemForTesting?() ?? makePlayerItem()
+        let priorUserCompletion = clearPendingLooperHandoffReturningCompletion()
+        looperHandoffToken &+= 1
+        pendingLooperHandoff = PendingLooperHandoff(
+            token: looperHandoffToken,
+            item: standaloneItem,
+            targetTime: resumeSeconds,
+            resumePlayback: shouldResumePlayback
+        )
+        player.actionAtItemEnd = .pause
+        player.replaceCurrentItem(with: standaloneItem)
+        priorUserCompletion?(false)
+    }
+
+    private func completeLooperHandoffIfNeeded(for item: AVPlayerItem) {
+        guard let handoff = pendingLooperHandoff,
+              handoff.item === item,
+              player.currentItem === item,
+              !handoff.seekInFlight
+        else { return }
+        if handoff.targetTime <= 0 {
+            let completion = clearPendingLooperHandoffReturningCompletion()
+            if handoff.resumePlayback {
+                startAVPlayerIfNeeded()
+            } else {
+                player.pause()
+            }
+            completion?(true)
+            return
+        }
+        let token = handoff.token
+        handoffSeekableObservation?.invalidate()
+        handoffSeekableFallbackTask?.cancel()
+        handoffSeekableFallbackTask = nil
+        // Use `[.initial, .new]` and compute the clamped CMTime from a single
+        // snapshot so a moving seekable window never cancels the observer
+        // before losing its valid range.
+        handoffSeekableObservation = item.observe(\.seekableTimeRanges, options: [.initial, .new]) { [weak self, weak item] _, _ in
+            runOnMainThread { [weak self, weak item] in
+                guard let self, let item,
+                      self.player.currentItem === item,
+                      let current = self.pendingLooperHandoff,
+                      current.token == token,
+                      current.item === item,
+                      !current.seekInFlight,
+                      let target = Self.clampedSeekableCMTime(current.targetTime, in: item.seekableTimeRanges)
+                else { return }
+                self.performLooperHandoffSeek(for: item, token: token, target: target)
+            }
+        }
+        // If `.initial` did not already publish a valid seekable range, arm a
+        // bounded fallback anchored to the original handoff deadline so
+        // repeated deferred seeks cannot postpone fallback indefinitely.
+        if let stillPending = pendingLooperHandoff,
+           stillPending.token == token,
+           stillPending.item === item,
+           !stillPending.seekInFlight
+        {
+            let now = ContinuousClock.now
+            let deadline = stillPending.fallbackDeadline ?? (now + handoffSeekableTimeoutForTesting)
+            if stillPending.fallbackDeadline == nil {
+                var updated = stillPending
+                updated.fallbackDeadline = deadline
+                pendingLooperHandoff = updated
+            }
+            let remaining = now.duration(to: deadline)
+            if remaining <= .zero {
+                let completion = clearPendingLooperHandoffReturningCompletion()
+                if stillPending.resumePlayback {
+                    startAVPlayerIfNeeded()
+                } else {
+                    player.pause()
+                }
+                completion?(false)
+                return
+            }
+            handoffSeekableFallbackTask = Task { [weak self, weak item] in
+                try? await Task.sleep(for: remaining)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self, let item,
+                          self.player.currentItem === item,
+                          let current = self.pendingLooperHandoff,
+                          current.token == token,
+                          current.item === item,
+                          !current.seekInFlight
+                    else { return }
+                    let completion = self.clearPendingLooperHandoffReturningCompletion()
+                    if current.resumePlayback {
+                        self.startAVPlayerIfNeeded()
+                    } else {
+                        self.player.pause()
+                    }
+                    completion?(false)
+                }
+            }
+        }
+    }
+
+    private func performLooperHandoffSeek(for item: AVPlayerItem, token: UInt64, target: CMTime) {
+        guard var handoff = pendingLooperHandoff,
+              handoff.token == token,
+              handoff.item === item,
+              player.currentItem === item,
+              !handoff.seekInFlight,
+              target.isValid, target.isNumeric
+        else { return }
+        handoffSeekableObservation?.invalidate()
+        handoffSeekableObservation = nil
+        handoffSeekableFallbackTask?.cancel()
+        handoffSeekableFallbackTask = nil
+        handoff.targetTime = target.seconds
+        handoff.seekInFlight = true
+        pendingLooperHandoff = handoff
+        // Perform the handoff seek directly on AVQueuePlayer so external seek
+        // delegates are not fired synchronously, and re-read the current
+        // handoff token/resume intent when AVFoundation settles.
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak item] finished in
+            runOnMainThread { [weak self, weak item] in
+                guard let self, let item,
+                      let current = self.pendingLooperHandoff,
+                      current.token == token,
+                      current.item === item,
+                      self.player.currentItem === item
+                else { return }
+                let completion = self.clearPendingLooperHandoffReturningCompletion()
+                if finished {
+                    if current.resumePlayback {
+                        self.startAVPlayerIfNeeded()
+                    } else {
+                        self.player.pause()
+                    }
+                } else {
+                    // Never resume playback blindly from an un-sought position
+                    // (e.g. 0) when AVFoundation reports a failed/cancelled seek.
+                    self.player.pause()
+                    if self.playbackState == .playing {
+                        self.playbackState = .paused
+                    }
+                }
+                completion?(finished)
+            }
+        }
+    }
+
+    private func hasSelectableSubtitles(for item: AVPlayerItem) -> Bool {
+        if alternateSubtitleTracks.first?.item === item {
+            return true
+        }
+        return item.tracks.contains { $0.assetTrack?.mediaType == .subtitle }
+    }
+
+    private func applySubtitleItemTrackIntent(to item: AVPlayerItem) {
+        let subtitleItemTracks = item.tracks.filter { $0.assetTrack?.mediaType == .subtitle }
+        guard !subtitleItemTracks.isEmpty else { return }
+        switch subtitleSelectionIntent {
+        case .automatic, .option:
+            break
+        case .off:
+            for itemTrack in subtitleItemTracks {
+                itemTrack.isEnabled = false
+            }
+        case let .itemTrack(trackID), let .trackID(trackID):
+            for itemTrack in subtitleItemTracks {
+                itemTrack.isEnabled = (itemTrack.assetTrack?.trackID == trackID)
+            }
         }
     }
 
@@ -593,28 +1252,90 @@ extension KSAVPlayer {
             return
         }
         if bufferingProgress >= 100 {
-            loadState = .playable
+            if isWaitingForAVPlayerToResume {
+                return
+            }
+            if loadState != .playable {
+                loadState = .playable
+            }
+            resumeFromBufferUnderrunIfNeeded()
         }
     }
 
     private func updateBufferState(item: AVPlayerItem) {
-        if item.isPlaybackBufferEmpty {
+        applyBufferState(
+            isPlaybackBufferEmpty: item.isPlaybackBufferEmpty,
+            isPlaybackLikelyToKeepUp: item.isPlaybackLikelyToKeepUp,
+            isPlaybackBufferFull: item.isPlaybackBufferFull
+        )
+    }
+
+    func applyBufferState(
+        isPlaybackBufferEmpty: Bool,
+        isPlaybackLikelyToKeepUp: Bool,
+        isPlaybackBufferFull: Bool
+    ) {
+        if isPlaybackBufferEmpty {
+            if playbackState == .playing, !player.automaticallyWaitsToMinimizeStalling {
+                pausedByBufferUnderrun = true
+            }
             loadState = .loading
-        } else if item.isPlaybackLikelyToKeepUp || item.isPlaybackBufferFull {
-            loadState = .playable
+        } else if isPlaybackLikelyToKeepUp || isPlaybackBufferFull {
+            if isWaitingForAVPlayerToResume {
+                return
+            }
+            if loadState != .playable {
+                loadState = .playable
+            }
+            resumeFromBufferUnderrunIfNeeded()
         }
     }
 
-    private func playOrPause() {
+    private func applyPlaybackStateToPlayer() {
         if playbackState == .playing {
-            if loadState == .playable {
-                player.play()
-                player.rate = playbackRate
+            if pendingLooperHandoff != nil {
+                pendingLooperHandoff?.resumePlayback = true
+            } else {
+                startAVPlayerIfNeeded()
             }
         } else {
+            if playbackState == .paused {
+                pendingLooperHandoff?.resumePlayback = false
+            }
+            pausedByBufferUnderrun = false
+            waitingForBuffer = false
             player.pause()
         }
         delegate?.changeLoadState(player: self)
+    }
+
+    private func startAVPlayerIfNeeded() {
+        if player.automaticallyWaitsToMinimizeStalling {
+            pausedByBufferUnderrun = false
+            player.play()
+            player.rate = playbackRate
+        } else if loadState == .playable {
+            pausedByBufferUnderrun = false
+            player.play()
+            player.rate = playbackRate
+        } else {
+            pausedByBufferUnderrun = true
+        }
+    }
+
+    private func resumeFromBufferUnderrunIfNeeded() {
+        // With `automaticallyWaitsToMinimizeStalling == true`, AVFoundation
+        // resumes stalls on its own; never call `player.play()` from a buffer
+        // refill callback because it could overwrite a system/PiP pause whose
+        // `timeControlStatus` KVO has not yet reached the main actor.
+        guard !player.automaticallyWaitsToMinimizeStalling,
+              pausedByBufferUnderrun,
+              playbackState == .playing
+        else { return }
+        pausedByBufferUnderrun = false
+        guard player.timeControlStatus == .paused else { return }
+        player.play()
+        player.rate = playbackRate
     }
 
     private func replaceCurrentItem(playerItem: AVPlayerItem?) {
@@ -666,6 +1387,7 @@ extension KSAVPlayer {
     private func removeItemObservers() {
         NotificationCenter.default.removeObserver(self, name: .AVPlayerItemDidPlayToEndTime, object: nil)
         NotificationCenter.default.removeObserver(self, name: .AVPlayerItemFailedToPlayToEndTime, object: nil)
+        NotificationCenter.default.removeObserver(self, name: .AVPlayerItemPlaybackStalled, object: nil)
         statusObservation?.invalidate()
         statusObservation = nil
         loadedTimeRangesObservation?.invalidate()
@@ -676,6 +1398,10 @@ extension KSAVPlayer {
         likelyToKeepUpObservation = nil
         bufferFullObservation?.invalidate()
         bufferFullObservation = nil
+        handoffSeekableObservation?.invalidate()
+        handoffSeekableObservation = nil
+        handoffSeekableFallbackTask?.cancel()
+        handoffSeekableFallbackTask = nil
     }
 
     private func observer(playerItem: AVPlayerItem?) {
@@ -683,6 +1409,13 @@ extension KSAVPlayer {
             detachScreenshotOutput()
         }
         removeItemObservers()
+        if !isSwitchingFromLooper, pendingLooperHandoff?.item !== playerItem {
+            clearPendingLooperHandoff(settleUserSeekWith: false)
+        }
+        pausedByBufferUnderrun = false
+        waitingForBuffer = false
+        observedUnderrun.withLock { $0 = false }
+        configuredItem = nil
         mediaPlayerTracks.removeAll()
         alternateAudioTracks.removeAll()
         alternateSubtitleTracks.removeAll()
@@ -690,6 +1423,7 @@ extension KSAVPlayer {
         guard let playerItem else { return }
         NotificationCenter.default.addObserver(self, selector: #selector(moviePlayDidEnd), name: .AVPlayerItemDidPlayToEndTime, object: playerItem)
         NotificationCenter.default.addObserver(self, selector: #selector(playerItemFailedToPlayToEndTime), name: .AVPlayerItemFailedToPlayToEndTime, object: playerItem)
+        NotificationCenter.default.addObserver(self, selector: #selector(playerItemPlaybackStalled), name: .AVPlayerItemPlaybackStalled, object: playerItem)
         statusObservation = playerItem.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
             runOnMainThread { [weak self] in
                 guard let self, self.player.currentItem === item else { return }
@@ -710,7 +1444,12 @@ extension KSAVPlayer {
                 self.updateBufferState(item: item)
             }
         }
-        bufferEmptyObservation = playerItem.observe(\.isPlaybackBufferEmpty, changeHandler: changeHandler)
+        bufferEmptyObservation = playerItem.observe(\.isPlaybackBufferEmpty, options: [.initial, .new]) { [weak self] item, change in
+            if change.newValue == true {
+                self?.observedUnderrun.withLock { $0 = true }
+            }
+            changeHandler(item, change)
+        }
         likelyToKeepUpObservation = playerItem.observe(\.isPlaybackLikelyToKeepUp, options: [.initial, .new], changeHandler: changeHandler)
         bufferFullObservation = playerItem.observe(\.isPlaybackBufferFull, options: [.initial, .new], changeHandler: changeHandler)
     }
@@ -724,6 +1463,8 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
         get {
             if shouldSeekTo > 0 {
                 return TimeInterval(shouldSeekTo)
+            } else if let handoff = pendingLooperHandoff, handoff.targetTime > 0 {
+                return handoff.targetTime
             } else {
                 // 防止卡主
                 return isReadyToPlay ? player.currentTime().seconds : 0
@@ -794,8 +1535,49 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
     }
 
     public func seek(time: TimeInterval, completion: @escaping ((Bool) -> Void)) {
+        seek(time: time, accurate: options.isAccurateSeek, completion: completion)
+    }
+
+    private func seek(time: TimeInterval, accurate: Bool, completion: @escaping ((Bool) -> Void)) {
+        if time.isFinite,
+           !sourceCommandGate.isMutatingOnCurrentThread,
+           !deliveringReplacedSeekCancellation,
+           playbackState != .stopped,
+           let handoff = pendingLooperHandoff,
+           !handoff.seekInFlight,
+           let handoffItem = handoff.item,
+           player.currentItem === handoffItem,
+           handoffItem.status != .readyToPlay || Self.clampedSeekableCMTime(max(time, 0), in: handoffItem.seekableTimeRanges) == nil
+        {
+            // Keep an explicit user seek readiness-gated while the looper
+            // handoff's replacement item is still preparing or awaiting a
+            // seekable range, instead of issuing an ungated native seek.
+            let target = max(time, 0)
+            looperHandoffToken &+= 1
+            let token = looperHandoffToken
+            pendingLooperHandoff = PendingLooperHandoff(
+                token: token,
+                item: handoffItem,
+                targetTime: target,
+                resumePlayback: handoff.resumePlayback,
+                seekInFlight: false,
+                fallbackDeadline: handoff.fallbackDeadline
+            )
+            let previousUserCompletion = pendingHandoffSeekCompletion.withLock { slot -> ((Bool) -> Void)? in
+                defer { slot = completion }
+                return slot
+            }
+            previousUserCompletion?(false)
+            guard pendingLooperHandoff?.token == token,
+                  player.currentItem === handoffItem
+            else { return }
+            if handoffItem.status == .readyToPlay {
+                completeLooperHandoffIfNeeded(for: handoffItem)
+            }
+            return
+        }
         seek(time: time, performSeek: { time, completion in
-            let tolerance: CMTime = options.isAccurateSeek ? .zero : .positiveInfinity
+            let tolerance: CMTime = accurate ? .zero : .positiveInfinity
             // A NaN or absurd time makes an invalid CMTime here and AVPlayer
             // then never calls the completion handler.
             let target = CMTime(seconds: time, preferredTimescale: 600)
@@ -823,6 +1605,11 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
             return
         }
         let time = max(time, 0)
+        // Take any superseded handoff seek completion without invoking it yet;
+        // reserve this seek's epoch FIRST so if that completion synchronously
+        // submits a newer seek, replaces the source, or shuts down, this older
+        // seek aborts cleanly instead of overwriting the newer command.
+        let supersededHandoffCompletion = clearPendingLooperHandoffReturningCompletion()
         shouldSeekTo = time
         // Restoring `.finished` would re-fire finish(); a sought-back
         // ended item is paused until play() is called. Never save `.seeking`
@@ -837,6 +1624,7 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
         }
         // Settle any superseded seek immediately outside the lock so callers
         // never wait on a held or dropped backend callback.
+        supersededHandoffCompletion?(false)
         superseded?(false)
         guard seekState.withLock({ $0.epoch == epoch }) else {
             return
@@ -872,7 +1660,9 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
                     return
                 }
                 self.shouldSeekTo = 0
-                self.playbackState = resumeState
+                // Do not blindly resume `.playing` if AVFoundation reports a
+                // failed/cancelled seek (`finished == false`).
+                self.playbackState = finished ? resumeState : (resumeState == .playing ? .paused : resumeState)
                 pendingCompletion(finished)
             }
         }
@@ -894,6 +1684,7 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
     @MainActor
     private func prepareOnMainThread() {
         var cancelledSeek: ((Bool) -> Void)?
+        var cancelledHandoffSeek: ((Bool) -> Void)?
         sourceCommandGate.performMutation {
             self.options.prepareTime = CACurrentMediaTime()
             // A retry after a mid-stream error must forget the failed item's
@@ -904,23 +1695,26 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
             // from the failed item made the replacement start on its own even
             // when the retry only issued a paused seek.
             cancelledSeek = self.takeInvalidatedSeekCompletion()
+            cancelledHandoffSeek = self.clearPendingLooperHandoffReturningCompletion()
             self.shouldSeekTo = 0
+            self.pausedByBufferUnderrun = false
+            self.waitingForBuffer = false
+            self.observedUnderrun.withLock { $0 = false }
+            self.manualLoopCount = 0
             self.playbackState = .idle
             self.isReadyToPlay = false
             self.loadState = .idle
             self.bufferingProgress = 0
-            let playerItem = AVPlayerItem(asset: self.urlAsset)
-            if let peakBitRate = self.options.preferredPeakBitRate {
-                playerItem.preferredPeakBitRate = peakBitRate
-            }
-            playerItem.preferredForwardBufferDuration = self.options.preferredForwardBufferDuration
-            // AVPlayer uses a shared A/V timebase. Wait for the item to have
-            // sufficient media data before advancing it in forced sync mode.
-            self.player.automaticallyWaitsToMinimizeStalling = self.options.forceAVSync
+            let playerItem = self.makePlayerItem()
+            // Let AVPlayer wait in `.waitingToPlayAtSpecifiedRate` on buffer
+            // underruns rather than dropping `timeControlStatus` to `.paused`
+            // (which is reserved for explicit user / PiP pauses).
+            self.player.automaticallyWaitsToMinimizeStalling = true
             self.options.openTime = CACurrentMediaTime()
             self.replaceCurrentItem(playerItem: playerItem)
             self.player.volume = self.playbackVolume
         }
+        cancelledHandoffSeek?(false)
         cancelledSeek?(false)
     }
 
@@ -930,13 +1724,7 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
     public func setLoopPlay(_ enabled: Bool) {
         options.isLoopPlay = enabled
         guard !enabled else { return }
-        loopCountObservation?.invalidate()
-        loopCountObservation = nil
-        loopStatusObservation?.invalidate()
-        loopStatusObservation = nil
-        playerLooper?.disableLooping()
-        playerLooper = nil
-        player.actionAtItemEnd = .pause
+        disableLooperKeepingCurrentItem()
     }
 
     private func loadVolumeBoostTracks(for item: AVPlayerItem?) {
@@ -972,11 +1760,34 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
 
     public func play() {
         KSLog("play \(self)")
-        setPlaybackStateOrResume(.playing)
+        let isSeeking = seekState.withLock { state in
+            guard state.resumeState != nil else { return false }
+            state.resumeState = .playing
+            return true
+        }
+        guard !isSeeking else { return }
+        if pendingLooperHandoff != nil {
+            pendingLooperHandoff?.resumePlayback = true
+            if playbackState != .playing {
+                playbackState = .playing
+            }
+            return
+        }
+        if playbackState != .playing {
+            playbackState = .playing
+        } else {
+            startAVPlayerIfNeeded()
+        }
     }
 
     public func pause() {
         KSLog("pause \(self)")
+        pausedByBufferUnderrun = false
+        waitingForBuffer = false
+        observedUnderrun.withLock { $0 = false }
+        if pendingLooperHandoff != nil {
+            pendingLooperHandoff?.resumePlayback = false
+        }
         setPlaybackStateOrResume(.paused)
     }
 
@@ -1021,8 +1832,16 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
 
     private func shutdownOnMainThread() -> ((Bool) -> Void)? {
         let cancelledSeek = takeInvalidatedSeekCompletion()
+        let cancelledHandoffSeek = clearPendingLooperHandoffReturningCompletion()
         shouldSeekTo = 0
+        pausedByBufferUnderrun = false
+        waitingForBuffer = false
+        observedUnderrun.withLock { $0 = false }
+        subtitleSelectionIntent = .automatic
+        lastSubtitleOptionIdentities.removeAll()
+        manualLoopCount = 0
         isReadyToPlay = false
+        configuredItem = nil
         playbackState = .stopped
         loadState = .idle
         mediaPlayerTracks.removeAll()
@@ -1033,7 +1852,11 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
         // remove these runs later on the main queue.
         removeItemObservers()
         replaceCurrentItem(playerItem: nil)
-        return cancelledSeek
+        guard cancelledSeek != nil || cancelledHandoffSeek != nil else { return nil }
+        return { finished in
+            cancelledHandoffSeek?(finished)
+            cancelledSeek?(finished)
+        }
     }
 
     public func replace(url: URL, options: KSOptions) {
@@ -1121,8 +1944,14 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
         if mediaType == .audio, !alternateAudioTracks.isEmpty {
             return alternateAudioTracks
         }
-        if mediaType == .subtitle, let item = player.currentItem, alternateSubtitleTracks.first?.item === item {
-            return alternateSubtitleTracks
+        if mediaType == .subtitle {
+            guard let item = player.currentItem else { return [] }
+            if alternateSubtitleTracks.first?.item === item {
+                return alternateSubtitleTracks
+            }
+            // Wait until configureSubtitleTracks finishes for this item before
+            // exposing raw AVPlayerItemTracks, which use different IDs and flags.
+            guard configuredItem === item else { return [] }
         }
         if !mediaPlayerTracks.isEmpty {
             return mediaPlayerTracks.filter { $0.mediaType == mediaType }
@@ -1140,6 +1969,68 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
             for itemTrack in item.tracks where itemTrack.assetTrack?.mediaType == track.mediaType {
                 itemTrack.isEnabled = (itemTrack === track.itemTrack)
             }
+            if track.mediaType == .subtitle {
+                subtitleSelectionIntent = .itemTrack(track.trackID)
+            }
+        }
+    }
+
+    /// Source-scoped subtitle disable that always records the user's Off intent
+    /// immediately — even before `prepareToPlay()` or `configureSubtitleTracks`
+    /// finishes — and applies it right away when the current item is configured.
+    public func selectSubtitleOff() {
+        subtitleSelectionIntent = .off
+        guard let item = player.currentItem, configuredItem === item else { return }
+        if playerLooper != nil {
+            guard hasSelectableSubtitles(for: item) else { return }
+            switchFromLooperToSingleItem()
+            return
+        }
+        if let first = alternateSubtitleTracks.first, first.item === item {
+            if first.group.allowsEmptySelection {
+                item.select(nil, in: first.group)
+            }
+            return
+        }
+        for itemTrack in item.tracks where itemTrack.assetTrack?.mediaType == .subtitle {
+            itemTrack.isEnabled = false
+        }
+    }
+
+    /// Source-scoped subtitle selection that always records the user's intent
+    /// immediately — even before `prepareToPlay()` or while
+    /// `tracks(mediaType: .subtitle)` is temporarily empty during
+    /// `configureSubtitleTracks` — and applies it immediately if configured or
+    /// as soon as configuration completes.
+    public func selectSubtitle(trackID: Int32) {
+        if trackID < 0 {
+            selectSubtitleOff()
+            return
+        }
+        if let item = player.currentItem, configuredItem === item {
+            if playerLooper != nil {
+                if let cachedIdentity = lastSubtitleOptionIdentities[trackID] {
+                    subtitleSelectionIntent = .option(cachedIdentity)
+                } else {
+                    subtitleSelectionIntent = .trackID(trackID)
+                }
+                guard hasSelectableSubtitles(for: item) else { return }
+                switchFromLooperToSingleItem()
+                return
+            }
+            if let match = alternateSubtitleTracks.first(where: { $0.trackID == trackID && $0.item === item }) {
+                match.isEnabled = true
+                return
+            }
+            if let match = mediaPlayerTracks.first(where: { $0.mediaType == .subtitle && $0.trackID == trackID && $0.isPlayable }) {
+                select(track: match)
+                return
+            }
+        }
+        if let cachedIdentity = lastSubtitleOptionIdentities[trackID] {
+            subtitleSelectionIntent = .option(cachedIdentity)
+        } else {
+            subtitleSelectionIntent = .trackID(trackID)
         }
     }
 }
@@ -1151,8 +2042,9 @@ func fallbackAudioTrackIndex(_ tracks: [(playable: Bool, selected: Bool, isDefau
 
 private final class AVMediaSelectionTrack: MediaPlayerTrack {
     private(set) weak var item: AVPlayerItem?
-    private let option: AVMediaSelectionOption
-    private let group: AVMediaSelectionGroup
+    let option: AVMediaSelectionOption
+    let group: AVMediaSelectionGroup
+    private let onSelectionChanged: ((AVMediaSelectionTrack, Bool) -> Void)?
     let trackID: Int32
     let name: String
     let languageCode: String?
@@ -1186,8 +2078,10 @@ private final class AVMediaSelectionTrack: MediaPlayerTrack {
         set {
             if newValue {
                 item?.select(option, in: group)
+                onSelectionChanged?(self, true)
             } else if isEnabled, group.allowsEmptySelection {
                 item?.select(nil, in: group)
+                onSelectionChanged?(self, false)
             }
         }
     }
@@ -1206,12 +2100,20 @@ private final class AVMediaSelectionTrack: MediaPlayerTrack {
         return tracks
     }
 
-    init(item: AVPlayerItem, group: AVMediaSelectionGroup, option: AVMediaSelectionOption, mediaType: AVFoundation.AVMediaType, trackID: Int32) {
+    init(
+        item: AVPlayerItem,
+        group: AVMediaSelectionGroup,
+        option: AVMediaSelectionOption,
+        mediaType: AVFoundation.AVMediaType,
+        trackID: Int32,
+        onSelectionChanged: ((AVMediaSelectionTrack, Bool) -> Void)? = nil
+    ) {
         self.item = item
         self.group = group
         self.option = option
         self.mediaType = mediaType
         self.trackID = trackID
+        self.onSelectionChanged = onSelectionChanged
         name = option.displayName
         languageCode = option.extendedLanguageTag ?? option.locale?.language.languageCode?.identifier
     }
@@ -1240,6 +2142,7 @@ class AVMediaPlayerTrack: MediaPlayerTrack {
     let formatDescription: CMFormatDescription?
     let description: String
     private let track: AVPlayerItemTrack
+    private let onEnabledChange: ((AVMediaPlayerTrack, Bool) -> Void)?
     var itemTrack: AVPlayerItemTrack { track }
     var isEnabledInAsset: Bool { track.assetTrack?.isEnabled ?? false }
     private let preferredTransform: CGAffineTransform
@@ -1279,11 +2182,13 @@ class AVMediaPlayerTrack: MediaPlayerTrack {
         }
         set {
             track.isEnabled = newValue
+            onEnabledChange?(self, newValue)
         }
     }
 
-    init(track: AVPlayerItemTrack) {
+    init(track: AVPlayerItemTrack, onEnabledChange: ((AVMediaPlayerTrack, Bool) -> Void)? = nil) {
         self.track = track
+        self.onEnabledChange = onEnabledChange
         trackID = track.assetTrack?.trackID ?? 0
         mediaType = track.assetTrack?.mediaType ?? .video
         languageCode = track.assetTrack?.languageCode

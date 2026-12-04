@@ -197,18 +197,37 @@ class SubtitleDecode: DecodeProtocol {
                 }
             }
         }
+        let canvasSize: CGSize?
+        if let context = codecContext?.pointee, context.width > 0, context.height > 0 {
+            canvasSize = CGSize(width: Int(context.width), height: Int(context.height))
+        } else {
+            canvasSize = nil
+        }
         if images.count > 0 {
             let part = SubtitlePart(0, 0, attributedString: nil)
-            if images.count > 1 {
+            let combined = CGImage.combine(images: images)
+            let bitmapRect: CGRect?
+            if images.count == 1 {
+                let rect = images[0].0
+                origin = rect.origin
+                bitmapRect = rect
+            } else {
                 origin = .zero
+                if let combined {
+                    bitmapRect = CGRect(x: 0, y: 0, width: combined.width, height: combined.height)
+                } else {
+                    bitmapRect = nil
+                }
             }
             var image: UIImage?
             // 因为字幕需要有透明度,所以不能用jpg；tif在iOS支持没有那么好，会有绿色背景； 用heic格式，展示的时候会卡主线程；所以最终用png。
-            if let data = CGImage.combine(images: images)?.data(type: .png, quality: 0.2) {
+            if let data = combined?.data(type: .png, quality: 0.2) {
                 image = UIImage(data: data)
             }
             part.image = image
             part.origin = origin
+            part.imageRect = image != nil ? bitmapRect : nil
+            part.canvasSize = image != nil ? canvasSize : nil
             parts.append(part)
         }
         if let attributedString {

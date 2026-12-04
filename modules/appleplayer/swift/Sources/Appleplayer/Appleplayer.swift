@@ -128,6 +128,9 @@ final class EmbeddedSubtitleView: NSView {
     private let label = NSTextField(wrappingLabelWithString: "")
     private let bitmap = NSImageView()
     private var parts: [SubtitlePart] = []
+    private var activeBitmapPart: SubtitlePart?
+    private var videoSize: CGSize = .zero
+    private var videoContentMode: UIViewContentMode = .scaleAspectFit
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -141,19 +144,15 @@ final class EmbeddedSubtitleView: NSView {
         label.shadow = shadow
         bitmap.imageScaling = .scaleProportionallyDown
         bitmap.imageAlignment = .alignBottom
-        for child in [bitmap, label] {
-            child.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(child)
-        }
+        bitmap.translatesAutoresizingMaskIntoConstraints = true
+        addSubview(bitmap)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(label)
         let area = safeAreaLayoutGuide
         NSLayoutConstraint.activate([
             label.centerXAnchor.constraint(equalTo: area.centerXAnchor),
             label.widthAnchor.constraint(lessThanOrEqualTo: area.widthAnchor, multiplier: 0.94),
             label.bottomAnchor.constraint(equalTo: area.bottomAnchor, constant: -12),
-            bitmap.leadingAnchor.constraint(equalTo: area.leadingAnchor),
-            bitmap.trailingAnchor.constraint(equalTo: area.trailingAnchor),
-            bitmap.topAnchor.constraint(equalTo: area.topAnchor),
-            bitmap.bottomAnchor.constraint(equalTo: label.bottomAnchor),
         ])
     }
 
@@ -161,6 +160,181 @@ final class EmbeddedSubtitleView: NSView {
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func layout() {
+        super.layout()
+        layoutBitmap()
+    }
+
+    func updateVideoPresentation(videoSize: CGSize, contentMode: UIViewContentMode) {
+        let normalizedSize: CGSize
+        if videoSize.width.isFinite, videoSize.height.isFinite, videoSize.width > 0, videoSize.height > 0 {
+            normalizedSize = videoSize
+        } else {
+            normalizedSize = .zero
+        }
+        guard self.videoSize != normalizedSize || self.videoContentMode != contentMode else { return }
+        self.videoSize = normalizedSize
+        self.videoContentMode = contentMode
+        layoutBitmap()
+    }
+
+    static func displayedVideoRect(in bounds: CGRect, videoSize: CGSize, contentMode: UIViewContentMode) -> CGRect {
+        guard bounds.width.isFinite, bounds.height.isFinite, bounds.width > 0, bounds.height > 0 else {
+            return .zero
+        }
+        guard contentMode != .scaleToFill,
+              videoSize.width.isFinite, videoSize.height.isFinite,
+              videoSize.width > 0, videoSize.height > 0
+        else {
+            return bounds
+        }
+        let containerAspect = bounds.width / bounds.height
+        let videoAspect = videoSize.width / videoSize.height
+        guard containerAspect.isFinite, videoAspect.isFinite, videoAspect > 0 else {
+            return bounds
+        }
+        switch contentMode {
+        case .scaleAspectFill:
+            if videoAspect > containerAspect {
+                let width = bounds.height * videoAspect
+                return CGRect(
+                    x: bounds.minX + (bounds.width - width) * 0.5,
+                    y: bounds.minY,
+                    width: width,
+                    height: bounds.height
+                )
+            } else {
+                let height = bounds.width / videoAspect
+                return CGRect(
+                    x: bounds.minX,
+                    y: bounds.minY + (bounds.height - height) * 0.5,
+                    width: bounds.width,
+                    height: height
+                )
+            }
+        default:
+            if videoAspect > containerAspect {
+                let height = bounds.width / videoAspect
+                return CGRect(
+                    x: bounds.minX,
+                    y: bounds.minY + (bounds.height - height) * 0.5,
+                    width: bounds.width,
+                    height: height
+                )
+            } else {
+                let width = bounds.height * videoAspect
+                return CGRect(
+                    x: bounds.minX + (bounds.width - width) * 0.5,
+                    y: bounds.minY,
+                    width: width,
+                    height: bounds.height
+                )
+            }
+        }
+    }
+
+    static func bitmapPlacement(
+        imageRect: CGRect?,
+        canvasSize: CGSize?,
+        in bounds: CGRect,
+        videoSize: CGSize,
+        contentMode: UIViewContentMode,
+        bottomInset: CGFloat = 12
+    ) -> (frame: CGRect, placed: Bool) {
+        let videoRect = displayedVideoRect(in: bounds, videoSize: videoSize, contentMode: contentMode)
+        guard videoRect.width > 0, videoRect.height > 0 else {
+            return (.zero, false)
+        }
+        // Fallback bitmap cues (missing or degenerate placement/canvas metadata)
+        // anchor to the visible portion of the displayed video so Aspect Fill
+        // cropping never pushes them below the viewport bounds. Authored canvas
+        // coordinates below continue to map against the full uncropped videoRect.
+        let clippedVideoRect = videoRect.intersection(bounds)
+        let fallbackRegion: CGRect
+        if !clippedVideoRect.isNull, !clippedVideoRect.isEmpty,
+           clippedVideoRect.width > 0, clippedVideoRect.height > 0
+        {
+            fallbackRegion = clippedVideoRect
+        } else {
+            fallbackRegion = bounds
+        }
+        let inset = min(bottomInset, max(0, fallbackRegion.height * 0.25))
+        let fallbackFrame = CGRect(
+            x: fallbackRegion.minX,
+            y: fallbackRegion.minY + inset,
+            width: fallbackRegion.width,
+            height: max(0, fallbackRegion.height - inset)
+        )
+        guard let rect = imageRect,
+              rect.origin.x.isFinite, rect.origin.y.isFinite,
+              rect.width.isFinite, rect.height.isFinite,
+              rect.width > 0, rect.height > 0,
+              rect.origin.x >= 0, rect.origin.y >= 0
+        else {
+            return (fallbackFrame, false)
+        }
+        let resolvedCanvas: CGSize?
+        if let canvasSize,
+           canvasSize.width.isFinite, canvasSize.height.isFinite,
+           canvasSize.width > 0, canvasSize.height > 0
+        {
+            resolvedCanvas = canvasSize
+        } else if videoSize.width.isFinite, videoSize.height.isFinite,
+                  videoSize.width > 0, videoSize.height > 0
+        {
+            resolvedCanvas = videoSize
+        } else {
+            resolvedCanvas = nil
+        }
+        guard let baseCanvas = resolvedCanvas else {
+            return (fallbackFrame, false)
+        }
+        if rect.maxX > baseCanvas.width * 2 || rect.maxY > baseCanvas.height * 2 {
+            return (fallbackFrame, false)
+        }
+        let effectiveCanvas = CGSize(
+            width: max(baseCanvas.width, rect.maxX),
+            height: max(baseCanvas.height, rect.maxY)
+        )
+        let scaleX = videoRect.width / effectiveCanvas.width
+        let scaleY = videoRect.height / effectiveCanvas.height
+        let width = rect.width * scaleX
+        let height = rect.height * scaleY
+        // Subtitle canvas coordinates have a top-left origin; AppKit views are bottom-left Y-up.
+        let x = videoRect.minX + rect.origin.x * scaleX
+        let y = videoRect.maxY - (rect.origin.y + rect.height) * scaleY
+        let mapped = CGRect(x: x, y: y, width: width, height: height)
+        guard mapped.origin.x.isFinite, mapped.origin.y.isFinite,
+              mapped.width.isFinite, mapped.height.isFinite,
+              mapped.width > 0, mapped.height > 0
+        else {
+            return (fallbackFrame, false)
+        }
+        return (mapped, true)
+    }
+
+    private func layoutBitmap() {
+        guard let part = activeBitmapPart, part.image != nil else {
+            bitmap.frame = .zero
+            return
+        }
+        let placement = Self.bitmapPlacement(
+            imageRect: part.imageRect,
+            canvasSize: part.canvasSize,
+            in: bounds,
+            videoSize: videoSize,
+            contentMode: videoContentMode
+        )
+        if placement.placed {
+            bitmap.imageScaling = .scaleAxesIndependently
+            bitmap.imageAlignment = .alignCenter
+        } else {
+            bitmap.imageScaling = .scaleProportionallyDown
+            bitmap.imageAlignment = .alignBottom
+        }
+        bitmap.frame = placement.frame
+    }
 
     func update(track: any SubtitleInfo, time: TimeInterval) {
         let cueTime = time - track.delay
@@ -185,13 +359,17 @@ final class EmbeddedSubtitleView: NSView {
             }
         }
         label.attributedStringValue = text
-        bitmap.image = visible.last(where: { $0.image != nil })?.image
+        activeBitmapPart = visible.last(where: { $0.image != nil })
+        bitmap.image = activeBitmapPart?.image
+        layoutBitmap()
         isHidden = visible.isEmpty
     }
 
     func clear() {
         parts.removeAll()
+        activeBitmapPart = nil
         bitmap.image = nil
+        bitmap.frame = .zero
         label.stringValue = ""
         isHidden = true
     }
@@ -256,7 +434,17 @@ final class ApplePlayerView: NSView, Player {
     private(set) var abLoopA: Double = -1
     private(set) var abLoopB: Double = -1
     private(set) var abLoopTimer: Timer?
-    private var abLoopLastSeekAt: TimeInterval = 0
+    /// Active backend seeks (manual seeks and A-B rewinds) for the current
+    /// player instance. Only decremented when each backend seek settles, or
+    /// reset when the layer/engine is torn down or replaced.
+    private var abLoopPendingSeekCount = 0
+    /// Monotonically incremented whenever the layer or underlying player
+    /// instance is replaced so stale completions cannot decrement the new
+    /// barrier.
+    private var seekBarrierGeneration: UInt64 = 0
+    /// Timestamp when the most recent A-B rewind settled, used to enforce the
+    /// 300 ms retry cooldown after settlement rather than submission.
+    private var abLoopLastRewindSettledAt: TimeInterval?
     /// Bookkeeping for the AVPlayer HLS boost limitation in the snapshot.
     private var volumeBoostSupported = false
 
@@ -287,9 +475,12 @@ final class ApplePlayerView: NSView, Player {
     private struct CachedTrackMetadata {
         let playerID: ObjectIdentifier
         let generation: UInt64
+        let avItemID: ObjectIdentifier?
         let videoTrackID: Int32?
         let avAudioTrackID: Int32?
         let avAudioFormat: CMFormatDescription?
+        let avSubtitleTrackID: Int32?
+        let avSubtitleTrackCount: Int
         let videoCodec: String
         let videoBitRate: Int64
         let videoDynamicRange: DynamicRange?
@@ -458,7 +649,18 @@ final class ApplePlayerView: NSView, Player {
     }
 
     func seek(posSec: Double) {
-        guard !closed, posSec.isFinite, let layer = playerLayer else { return }
+        performSeek(posSec: posSec, trackInFlightSeek: true, onComplete: nil)
+    }
+
+    private func performSeek(
+        posSec: Double,
+        trackInFlightSeek: Bool,
+        onComplete: ((Bool) -> Void)?
+    ) {
+        guard !closed, posSec.isFinite, let layer = playerLayer else {
+            onComplete?(false)
+            return
+        }
         embeddedSubtitles.clear()
         let target = max(0, posSec)
         // A seek issued while the engine sits in "ready" (a resume or restart
@@ -467,9 +669,21 @@ final class ApplePlayerView: NSView, Player {
         let shouldAutoPlay = desiredPlaying || stateString == "playing" || stateString == "buffering"
         let seek = UUID()
         pollingSeek = seek
+        let barrierGeneration = seekBarrierGeneration
+        if trackInFlightSeek {
+            abLoopPendingSeekCount += 1
+        }
+        var settledInFlight = false
         startPolling()
-        layer.seek(time: target, autoPlay: shouldAutoPlay) { [weak self, weak layer] _ in
+        layer.seek(time: target, autoPlay: shouldAutoPlay) { [weak self, weak layer] finished in
             DispatchQueue.main.async {
+                if trackInFlightSeek, !settledInFlight {
+                    settledInFlight = true
+                    if let self, self.seekBarrierGeneration == barrierGeneration {
+                        self.abLoopPendingSeekCount = max(0, self.abLoopPendingSeekCount - 1)
+                    }
+                }
+                defer { onComplete?(finished) }
                 guard let self, let layer, self.playerLayer === layer, self.pollingSeek == seek else { return }
                 self.pollingSeek = nil
                 self.updateEmbeddedSubtitles(at: layer.player.currentPlaybackTime)
@@ -499,6 +713,7 @@ final class ApplePlayerView: NSView, Player {
 
     func setAspectMode(mode: Int) {
         aspectMode = mode
+        updatePanelPiPVideoSize()
         layoutVideoHost()
     }
 
@@ -527,7 +742,21 @@ final class ApplePlayerView: NSView, Player {
             selectedEmbeddedTrack = nil
             embeddedSubtitles.clear()
         }
-        guard !closed, let player = playerLayer?.player, player.isReadyToPlay else { return }
+        guard !closed, let player = playerLayer?.player else { return }
+        if let avPlayer = player as? KSAVPlayer {
+            // Source-scoped selection records the intent immediately even if
+            // `tracks(mediaType: .subtitle)` is temporarily empty while
+            // `configureSubtitleTracks` is running.
+            if trackID < 0 {
+                avPlayer.selectSubtitleOff()
+            } else {
+                avPlayer.selectSubtitle(trackID: Int32(clamping: trackID))
+            }
+            invalidateTrackCache()
+            emitSnapshot()
+            return
+        }
+        guard player.isReadyToPlay else { return }
         let tracks = player.tracks(mediaType: .subtitle)
         if trackID < 0 {
             for t in tracks {
@@ -570,7 +799,38 @@ final class ApplePlayerView: NSView, Player {
             embeddedSubtitles.clear()
             return
         }
+        updateEmbeddedSubtitleVideoPresentation()
         embeddedSubtitles.update(track: track, time: time)
+    }
+
+    private func updateEmbeddedSubtitleVideoPresentation() {
+        guard let player = playerLayer?.player else {
+            embeddedSubtitles.updateVideoPresentation(videoSize: .zero, contentMode: .scaleAspectFit)
+            return
+        }
+        var size: CGSize = .zero
+        if player.isReadyToPlay {
+            if let me = player as? KSMEPlayer, let pb = me.videoOutput?.pixelBuffer, pb.width > 0, pb.height > 0 {
+                var liveWidth = Double(pb.width)
+                let sar = pb.aspectRatio
+                if sar.width > 0, sar.height > 0, sar.width != sar.height {
+                    liveWidth = liveWidth * Double(sar.width) / Double(sar.height)
+                }
+                if liveWidth.isFinite, liveWidth > 0 {
+                    size = CGSize(width: liveWidth, height: Double(pb.height))
+                }
+            }
+            if size == .zero {
+                let natural = player.naturalSize
+                if natural.width.isFinite, natural.height.isFinite, natural.width > 0, natural.height > 0 {
+                    size = natural
+                }
+            }
+        }
+        if videoRotateDeg == 90 || videoRotateDeg == 270, size.width > 0, size.height > 0 {
+            size = CGSize(width: size.height, height: size.width)
+        }
+        embeddedSubtitles.updateVideoPresentation(videoSize: size, contentMode: player.contentMode)
     }
 
     func setQualityEnhance(enabled: Bool) {
@@ -587,6 +847,7 @@ final class ApplePlayerView: NSView, Player {
         videoFlipH = flipH
         videoFlipV = flipV
         videoZoom = clampedZoom(zoom)
+        updatePanelPiPVideoSize()
         layoutVideoHost()
     }
 
@@ -608,6 +869,7 @@ final class ApplePlayerView: NSView, Player {
     }
 
     func setABLoop(aSec: Double, bSec: Double) {
+        abLoopLastRewindSettledAt = nil
         if aSec.isFinite, bSec.isFinite, aSec >= 0, bSec > aSec {
             abLoopA = aSec
             abLoopB = bSec
@@ -655,29 +917,173 @@ final class ApplePlayerView: NSView, Player {
         return size
     }
 
+    struct VideoViewportLayout: Equatable {
+        /// Upright display box inside the container (inline view or PiP content view).
+        let targetFrame: CGRect
+        /// Unrotated `videoHostView` frame (swapped around `targetFrame`'s center
+        /// for 90°/270° rotation so a single layer transform lands on `targetFrame`).
+        let hostFrame: CGRect
+        /// Renderer `UIViewContentMode` applied inside `hostFrame`.
+        let contentMode: UIViewContentMode
+    }
+
+    static func forcedDisplayAspect(for aspectMode: Int) -> CGFloat? {
+        switch aspectMode {
+        case 1:
+            return 16.0 / 9.0
+        case 3:
+            return 4.0 / 3.0
+        default:
+            return nil
+        }
+    }
+
+    /// Preferred screen-space aspect size for the PiP window. Forced ratios
+    /// (16:9, 4:3) describe the upright output box and are never swapped by
+    /// quarter-turn rotation; natural ratios follow the rotated video size.
+    static func preferredPiPDisplaySize(naturalSize: CGSize, aspectMode: Int, rotateDeg: Int) -> CGSize {
+        switch aspectMode {
+        case 1:
+            return CGSize(width: 16, height: 9)
+        case 3:
+            return CGSize(width: 4, height: 3)
+        default:
+            let normalizedDeg = normalizedRotation(rotateDeg)
+            if normalizedDeg == 90 || normalizedDeg == 270 {
+                return CGSize(width: naturalSize.height, height: naturalSize.width)
+            }
+            return naturalSize
+        }
+    }
+
+    /// Unified viewport layout shared identically by inline and PiP windows.
+    /// Applies rotation once to `hostFrame` and preserves Auto (fit) vs Cover
+    /// (fill) vs forced aspect (`16:9` / `4:3`) across both hosts.
+    static func videoViewportLayout(
+        containerBounds: CGRect,
+        naturalSize: CGSize,
+        aspectMode: Int,
+        rotateDeg: Int
+    ) -> VideoViewportLayout {
+        let targetFrame: CGRect
+        if containerBounds.width > 0, containerBounds.height > 0,
+           let ratio = forcedDisplayAspect(for: aspectMode)
+        {
+            var w = containerBounds.width
+            var h = w / ratio
+            if h > containerBounds.height {
+                h = containerBounds.height
+                w = h * ratio
+            }
+            targetFrame = CGRect(
+                x: containerBounds.minX + (containerBounds.width - w) * 0.5,
+                y: containerBounds.minY + (containerBounds.height - h) * 0.5,
+                width: w,
+                height: h
+            )
+        } else {
+            targetFrame = containerBounds
+        }
+
+        // A 90°/270° layer rotates its own frame, so swap the host's width and
+        // height around `targetFrame`'s center: the unrotated host matches the
+        // pre-rotation video coordinates and the single layer rotation lands
+        // cleanly on `targetFrame`.
+        let normalizedDeg = normalizedRotation(rotateDeg)
+        let hostFrame: CGRect
+        if normalizedDeg == 90 || normalizedDeg == 270, targetFrame.width > 0, targetFrame.height > 0 {
+            let cx = targetFrame.midX
+            let cy = targetFrame.midY
+            let w = targetFrame.height
+            let h = targetFrame.width
+            hostFrame = CGRect(x: cx - w * 0.5, y: cy - h * 0.5, width: w, height: h)
+        } else {
+            hostFrame = targetFrame
+        }
+
+        let contentMode: UIViewContentMode
+        switch aspectMode {
+        case 2: // cover / fill
+            contentMode = .scaleAspectFill
+        case 1, 3: // 16:9 or 4:3 forced frame box
+            contentMode = .scaleToFill
+        default: // 0 = auto / contain; absorb tiny <=2.5% H.264 macroblock padding (e.g. 960x544 / 1920x1088)
+            if hostFrame.width > 0, hostFrame.height > 0,
+               naturalSize.width.isFinite, naturalSize.height.isFinite,
+               naturalSize.width > 0, naturalSize.height > 0
+            {
+                let viewRatio = hostFrame.width / hostFrame.height
+                let videoRatio = naturalSize.width / naturalSize.height
+                let diff = abs(viewRatio - videoRatio) / max(viewRatio, videoRatio)
+                contentMode = (diff <= 0.025) ? .scaleAspectFill : .scaleAspectFit
+            } else {
+                contentMode = .scaleAspectFit
+            }
+        }
+
+        return VideoViewportLayout(targetFrame: targetFrame, hostFrame: hostFrame, contentMode: contentMode)
+    }
+
+    private func updatePanelPiPVideoSize() {
+        guard let panel = pipPanel, let player = playerLayer?.player as? KSMEPlayer,
+              let naturalSize = panelPiPVideoSize(for: player) else { return }
+        panel.updateVideoSize(Self.preferredPiPDisplaySize(
+            naturalSize: naturalSize,
+            aspectMode: aspectMode,
+            rotateDeg: videoRotateDeg
+        ))
+    }
+
     private func startPanelPiP(player: KSMEPlayer) throws {
         guard let size = panelPiPVideoSize(for: player), let view = player.videoOutput, let screen = window?.screen else {
             throw ApplePlayerBridgeError.pipUnavailable
         }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        player.contentMode = .scaleAspectFill
-        let panel = PictureInPicturePanel(videoView: view, subtitleView: embeddedSubtitles, videoSize: size, screen: screen) { [weak self] in
-            guard let self, let layer = self.playerLayer else { return }
-            // Route through play()/pause() so `desiredPlaying` follows what the
-            // user asked for from the PiP window too, not just the main HUD.
-            if layer.player.isPlaying {
-                self.pause()
-            } else {
-                self.play()
+        let effectiveSize = Self.preferredPiPDisplaySize(
+            naturalSize: size,
+            aspectMode: aspectMode,
+            rotateDeg: videoRotateDeg
+        )
+        let panel = PictureInPicturePanel(
+            hostView: videoHostView,
+            videoView: view,
+            subtitleView: embeddedSubtitles,
+            videoSize: effectiveSize,
+            screen: screen,
+            onLayout: { [weak self] in
+                self?.layoutVideoHost()
+            },
+            onTogglePlayback: { [weak self] in
+                guard let self, let layer = self.playerLayer else { return }
+                // Route through play()/pause() so `desiredPlaying` follows what the
+                // user asked for from the PiP window too, not just the main HUD.
+                if layer.player.isPlaying {
+                    self.pause()
+                } else {
+                    self.play()
+                }
+            },
+            onDismiss: { [weak self] restore in
+                self?.finishPanelPiP(restore: restore)
             }
-        } onDismiss: { [weak self] restore in
-            self?.finishPanelPiP(restore: restore)
-        }
+        )
         pipPanel = panel
+        layoutVideoHost()
+        applyVideoFilters()
         panel.updatePlayback(isPlaying: player.isPlaying)
         panel.orderFrontRegardless()
         CATransaction.commit()
+    }
+
+    private func reattachVideoHostInline() {
+        if videoHostView.superview !== self {
+            videoHostView.removeFromSuperview()
+            videoHostView.translatesAutoresizingMaskIntoConstraints = true
+            videoHostView.autoresizingMask = []
+            let above = embeddedSubtitles.superview === self ? embeddedSubtitles : nil
+            addSubview(videoHostView, positioned: .below, relativeTo: above)
+        }
     }
 
     private func finishPanelPiP(restore: Bool) {
@@ -686,12 +1092,15 @@ final class ApplePlayerView: NSView, Player {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         embeddedSubtitles.removeFromSuperview()
-        panel.videoView.removeFromSuperview()
+        reattachVideoHostInline()
         if !closed, playerLayer?.player.view === panel.videoView {
             attachCurrentPlayerView()
+            applyVideoFilters()
             // A paused renderer keeps its last frame. Fit that frame to the
             // inline viewport before AppKit shows the restored window.
             panel.videoView.layoutSubtreeIfNeeded()
+        } else {
+            panel.videoView.removeFromSuperview()
         }
         CATransaction.commit()
         if restore, let window {
@@ -1146,23 +1555,35 @@ final class ApplePlayerView: NSView, Player {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
+        reattachVideoHostInline()
         embeddedSubtitles.removeFromSuperview()
-        for sub in videoHostView.subviews {
-            sub.removeFromSuperview()
-        }
         observePipState()
         guard let player = playerLayer?.player else {
+            for sub in videoHostView.subviews {
+                sub.removeFromSuperview()
+            }
             attachedPlayerID = nil
             return
         }
         attachedPlayerID = ObjectIdentifier(player as AnyObject)
-        guard let view = player.view else { return }
+        guard let view = player.view else {
+            for sub in videoHostView.subviews {
+                sub.removeFromSuperview()
+            }
+            return
+        }
+        for sub in videoHostView.subviews where sub !== view {
+            sub.removeFromSuperview()
+        }
         // Autoresizing mask avoids running the AutoLayout constraint solver on
         // every pixel of live macOS window resize (60-120 Hz).
         view.translatesAutoresizingMaskIntoConstraints = true
         view.autoresizingMask = [.width, .height]
         view.frame = videoHostView.bounds
-        videoHostView.addSubview(view)
+        if view.superview !== videoHostView {
+            view.removeFromSuperview()
+            videoHostView.addSubview(view)
+        }
         if player is KSMEPlayer {
             embeddedSubtitles.translatesAutoresizingMaskIntoConstraints = true
             addSubview(embeddedSubtitles, positioned: .above, relativeTo: videoHostView)
@@ -1261,34 +1682,20 @@ final class ApplePlayerView: NSView, Player {
 
     private func applyAspectMode() {
         guard let player = playerLayer?.player else { return }
-        let desiredMode: UIViewContentMode
-        if pipPanel != nil {
-            desiredMode = .scaleAspectFill
-        } else {
-            switch aspectMode {
-            case 2: // cover / fill
-                desiredMode = .scaleAspectFill
-            case 1, 3: // 16:9 or 4:3 forced frame box
-                desiredMode = .scaleToFill
-            default: // 0 = auto / contain; absorb tiny <=2% H.264 macroblock padding (e.g. 960x544 / 1920x1088)
-                let b = videoHostView.bounds
-                // naturalSize is backed by AVStream fields that MEPlayerItem is
-                // still filling in on its open thread until readyToPlay: reading
-                // it early races that write and can yield garbage or infinity.
-                // Contain is the correct pre-ready mode anyway.
-                let ns = player.isReadyToPlay ? player.naturalSize : .zero
-                if b.width > 0, b.height > 0, ns.width.isFinite, ns.height.isFinite, ns.width > 0, ns.height > 0 {
-                    let viewRatio = b.width / b.height
-                    let videoRatio = ns.width / ns.height
-                    let diff = abs(viewRatio - videoRatio) / max(viewRatio, videoRatio)
-                    desiredMode = (diff <= 0.025) ? .scaleAspectFill : .scaleAspectFit
-                } else {
-                    desiredMode = .scaleAspectFit
-                }
-            }
-        }
-        if player.contentMode != desiredMode {
-            player.contentMode = desiredMode
+        let inPiP = pipPanel?.contentView != nil && videoHostView.superview === pipPanel?.contentView
+        let containerBounds = (inPiP ? pipPanel?.contentView?.bounds : bounds) ?? bounds
+        // naturalSize is backed by AVStream fields that MEPlayerItem is still
+        // filling in on its open thread until readyToPlay: reading it early
+        // races that write and can yield garbage or infinity.
+        let naturalSize = player.isReadyToPlay ? player.naturalSize : .zero
+        let layout = Self.videoViewportLayout(
+            containerBounds: containerBounds,
+            naturalSize: naturalSize,
+            aspectMode: aspectMode,
+            rotateDeg: videoRotateDeg
+        )
+        if player.contentMode != layout.contentMode {
+            player.contentMode = layout.contentMode
         }
     }
 
@@ -1296,60 +1703,32 @@ final class ApplePlayerView: NSView, Player {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         defer { CATransaction.commit() }
-        let b = bounds
-        let targetFrame: CGRect
-        if b.width > 0, b.height > 0 {
-            let targetAspect: CGFloat?
-            switch aspectMode {
-            case 1:
-                targetAspect = 16.0 / 9.0
-            case 3:
-                targetAspect = 4.0 / 3.0
-            default:
-                targetAspect = nil
-            }
-            if let ratio = targetAspect {
-                var w = b.width
-                var h = w / ratio
-                if h > b.height {
-                    h = b.height
-                    w = h * ratio
-                }
-                targetFrame = CGRect(
-                    x: (b.width - w) * 0.5,
-                    y: (b.height - h) * 0.5,
-                    width: w,
-                    height: h
-                )
-            } else {
-                targetFrame = b
-            }
-        } else {
-            targetFrame = b
+        let inPiP = pipPanel?.contentView != nil && videoHostView.superview === pipPanel?.contentView
+        let containerBounds = (inPiP ? pipPanel?.contentView?.bounds : bounds) ?? bounds
+        let naturalSize = (playerLayer?.player.isReadyToPlay == true) ? (playerLayer?.player.naturalSize ?? .zero) : .zero
+        let layout = Self.videoViewportLayout(
+            containerBounds: containerBounds,
+            naturalSize: naturalSize,
+            aspectMode: aspectMode,
+            rotateDeg: videoRotateDeg
+        )
+        let subtitleHost: NSView? = inPiP ? pipPanel?.contentView : self
+        if let subtitleHost, embeddedSubtitles.superview === subtitleHost,
+           embeddedSubtitles.frame != layout.targetFrame
+        {
+            embeddedSubtitles.frame = layout.targetFrame
         }
-        if embeddedSubtitles.superview === self, embeddedSubtitles.frame != targetFrame {
-            embeddedSubtitles.frame = targetFrame
-        }
-        // A 90°/270° layer rotates its own frame, so swap the host's width and
-        // height: the unrotated host is portrait and the rotated picture fills
-        // the same landscape box without clipping. The parent clips the
-        // overhang while the layer transform animates.
-        var hostFrame = targetFrame
-        if videoRotateDeg == 90 || videoRotateDeg == 270, targetFrame.width > 0, targetFrame.height > 0 {
-            let cx = targetFrame.midX
-            let cy = targetFrame.midY
-            let w = targetFrame.height
-            let h = targetFrame.width
-            hostFrame = CGRect(x: cx - w * 0.5, y: cy - h * 0.5, width: w, height: h)
-        }
-        if videoHostView.frame != hostFrame {
-            videoHostView.frame = hostFrame
+        if videoHostView.frame != layout.hostFrame {
+            videoHostView.frame = layout.hostFrame
         }
         if let view = playerLayer?.player.view, view.superview === videoHostView, view.frame != videoHostView.bounds {
             view.frame = videoHostView.bounds
         }
         applyVideoLayerTransform()
-        applyAspectMode()
+        if let player = playerLayer?.player, player.contentMode != layout.contentMode {
+            player.contentMode = layout.contentMode
+        }
+        updateEmbeddedSubtitleVideoPresentation()
     }
 
     /// applyVideoLayerTransform composes the zoom/flip scale and the quarter
@@ -1421,7 +1800,10 @@ final class ApplePlayerView: NSView, Player {
                 self.stepABLoop(
                     position: self.playerLayer?.player.currentPlaybackTime ?? .nan,
                     now: CACurrentMediaTime(),
-                    seekTo: self.seek
+                    settledAt: { CACurrentMediaTime() },
+                    seekTo: { [weak self] target, completion in
+                        self?.performSeek(posSec: target, trackInFlightSeek: false, onComplete: completion)
+                    }
                 )
             }
         }
@@ -1430,16 +1812,41 @@ final class ApplePlayerView: NSView, Player {
     }
 
     func stepABLoop(position: Double, now: TimeInterval, seekTo: (Double) -> Void) {
-        guard abLoopB > abLoopA, abLoopA >= 0, stateString == "playing", playerLayer != nil else {
+        stepABLoop(position: position, now: now, settledAt: { now }) { target, completion in
+            seekTo(target)
+            completion(true)
+        }
+    }
+
+    func stepABLoop(
+        position: Double,
+        now: TimeInterval,
+        settledAt: @escaping () -> TimeInterval = { CACurrentMediaTime() },
+        seekTo: (Double, @escaping (Bool) -> Void) -> Void
+    ) {
+        guard abLoopB > abLoopA, abLoopA >= 0, stateString == "playing", let layer = playerLayer else {
             updateABLoopTimer()
             return
         }
+        // Keep the A-B timer gated until every in-flight backend seek (manual
+        // seek or earlier A-B rewind) has actually settled.
+        guard abLoopPendingSeekCount == 0, layer.player.playbackState != .seeking else { return }
         guard position.isFinite, position >= abLoopB else { return }
-        // A seek takes a moment to land; re-seeking every 50 ms would flood the
-        // engine, so the position is only pulled back once per 300 ms.
-        guard now - abLoopLastSeekAt >= 0.3 else { return }
-        abLoopLastSeekAt = now
-        seekTo(abLoopA)
+        // Throttle retries to 300 ms AFTER the previous rewind settled so a
+        // slow failing seek never triggers an immediate retry on the next tick.
+        if let lastSettledAt = abLoopLastRewindSettledAt, now - lastSettledAt < 0.3 {
+            return
+        }
+        let barrierGeneration = seekBarrierGeneration
+        abLoopPendingSeekCount += 1
+        var settled = false
+        seekTo(abLoopA) { [weak self] _ in
+            guard !settled else { return }
+            settled = true
+            guard let self, self.seekBarrierGeneration == barrierGeneration else { return }
+            self.abLoopPendingSeekCount = max(0, self.abLoopPendingSeekCount - 1)
+            self.abLoopLastRewindSettledAt = settledAt()
+        }
     }
 
     private func startPolling() {
@@ -1485,7 +1892,9 @@ final class ApplePlayerView: NSView, Player {
         abLoopTimer = nil
         abLoopA = -1
         abLoopB = -1
-        abLoopLastSeekAt = 0
+        seekBarrierGeneration &+= 1
+        abLoopPendingSeekCount = 0
+        abLoopLastRewindSettledAt = nil
         volumeBoostSupported = false
         pipActiveCancellable?.cancel()
         pipActiveCancellable = nil
@@ -1495,6 +1904,7 @@ final class ApplePlayerView: NSView, Player {
         // that is being torn down.
         if let panel = pipPanel {
             pipPanel = nil
+            reattachVideoHostInline()
             panel.videoView.removeFromSuperview()
             panel.close()
         }
@@ -1686,13 +2096,20 @@ final class ApplePlayerView: NSView, Player {
         }
 
         if readyToPlay {
+            let avItemID = avPlayer?.player.currentItem.map(ObjectIdentifier.init)
             let avAudioTracks = avPlayer?.tracks(mediaType: .audio)
             let activeAVAudio = avAudioTracks?.first(where: \.isEnabled)
             let activeAVAudioFormat = activeAVAudio?.formatDescription
+            let avSubtitleTracks = avPlayer?.tracks(mediaType: .subtitle)
+            let activeAVSubtitle = avSubtitleTracks?.first(where: \.isEnabled)
+            let avSubtitleTrackCount = avSubtitleTracks?.count ?? 0
             let meta: CachedTrackMetadata
             if let existing = cachedTrackMetadata, existing.playerID == playerID,
-               existing.generation == trackCacheGeneration, existing.videoTrackID == activeVideo?.trackID,
-               existing.avAudioTrackID == activeAVAudio?.trackID, existing.avAudioFormat == activeAVAudioFormat
+               existing.generation == trackCacheGeneration, existing.avItemID == avItemID,
+               existing.videoTrackID == activeVideo?.trackID,
+               existing.avAudioTrackID == activeAVAudio?.trackID, existing.avAudioFormat == activeAVAudioFormat,
+               existing.avSubtitleTrackID == activeAVSubtitle?.trackID,
+               existing.avSubtitleTrackCount == avSubtitleTrackCount
             {
                 meta = existing
             } else {
@@ -1759,7 +2176,7 @@ final class ApplePlayerView: NSView, Player {
                     )
                 }
 
-                let rawSubtitleTracks = player.tracks(mediaType: .subtitle)
+                let rawSubtitleTracks = avSubtitleTracks ?? player.tracks(mediaType: .subtitle)
                 let builtSubtitleTracks: [TrackInfo] = rawSubtitleTracks.map { track in
                     let codec: String
                     if let ff = track as? FFmpegAssetTrack {
@@ -1783,9 +2200,12 @@ final class ApplePlayerView: NSView, Player {
                 meta = CachedTrackMetadata(
                     playerID: playerID,
                     generation: trackCacheGeneration,
+                    avItemID: avItemID,
                     videoTrackID: activeVideo?.trackID,
                     avAudioTrackID: activeAVAudio?.trackID,
                     avAudioFormat: activeAVAudioFormat,
+                    avSubtitleTrackID: activeAVSubtitle?.trackID,
+                    avSubtitleTrackCount: avSubtitleTrackCount,
                     videoCodec: resolvedVideoCodec,
                     videoBitRate: resolvedVideoBitRate,
                     videoDynamicRange: resolvedVideoDynamicRange,
@@ -2014,6 +2434,9 @@ extension ApplePlayerView: KSPlayerLayerDelegate {
         // If KSPlayerLayer fell back to secondPlayerType, re-apply settings & view wiring.
         let currentPlayerID = ObjectIdentifier(layer.player as AnyObject)
         if attachedPlayerID != currentPlayerID {
+            seekBarrierGeneration &+= 1
+            abLoopPendingSeekCount = 0
+            abLoopLastRewindSettledAt = nil
             selectedEmbeddedTrack = nil
             embeddedSubtitles.clear()
             invalidateTrackCache()

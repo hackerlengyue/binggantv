@@ -4,12 +4,24 @@ import AppKit
 /// sample-buffer PiP mirrors the inline layer at its original dimensions.
 @MainActor
 final class PictureInPicturePanel: NSPanel {
+    let hostView: NSView
     let videoView: NSView
     private let playbackButton: PiPButton
     private var onDismiss: ((Bool) -> Void)?
     private let onTogglePlayback: () -> Void
+    private var activeVideoAspect: CGFloat
 
-    init(videoView: NSView, subtitleView: EmbeddedSubtitleView, videoSize: CGSize, screen: NSScreen, onTogglePlayback: @escaping () -> Void, onDismiss: @escaping (Bool) -> Void) {
+    init(
+        hostView: NSView,
+        videoView: NSView,
+        subtitleView: EmbeddedSubtitleView,
+        videoSize: CGSize,
+        screen: NSScreen,
+        onLayout: @escaping () -> Void,
+        onTogglePlayback: @escaping () -> Void,
+        onDismiss: @escaping (Bool) -> Void
+    ) {
+        self.hostView = hostView
         self.videoView = videoView
         self.onTogglePlayback = onTogglePlayback
         self.onDismiss = onDismiss
@@ -17,6 +29,7 @@ final class PictureInPicturePanel: NSPanel {
 
         let visible = screen.visibleFrame
         let aspect = videoSize.width / videoSize.height
+        activeVideoAspect = aspect
         let width = min(360, visible.width * 0.45, visible.height * 0.45 * aspect)
         let height = width / aspect
         let frame = CGRect(x: visible.maxX - width - 16, y: visible.minY + 16, width: width, height: height)
@@ -38,26 +51,51 @@ final class PictureInPicturePanel: NSPanel {
         let restoreButton = makeButton(symbol: "pip.exit", label: "Restore to Player Window", action: #selector(restoreFromControls))
         playbackButton.target = self
         playbackButton.action = #selector(togglePlayback)
-        let content = PiPContentView(closeButton: closeButton, playbackButton: playbackButton, restoreButton: restoreButton)
+        let content = PiPContentView(
+            closeButton: closeButton,
+            playbackButton: playbackButton,
+            restoreButton: restoreButton,
+            onLayout: onLayout
+        )
         contentView = content
 
-        // Keep the render layers and their current frame attached to the same
-        // view as it moves between windows. Only the view's viewport changes.
-        videoView.removeFromSuperview()
-        videoView.translatesAutoresizingMaskIntoConstraints = true
-        videoView.frame = content.bounds
-        videoView.autoresizingMask = [.width, .height]
-        content.addSubview(videoView, positioned: .below, relativeTo: nil)
+        // Move the transformed/filtered video host container with the renderer
+        // still inside it so rotation, flips, zoom, and color filters survive
+        // PiP entry, resize, live edits, and inline restoration, while keeping
+        // the sibling subtitle overlay upright and unfiltered.
+        hostView.removeFromSuperview()
+        hostView.translatesAutoresizingMaskIntoConstraints = true
+        hostView.autoresizingMask = []
+        hostView.frame = content.bounds
+        content.addSubview(hostView, positioned: .below, relativeTo: nil)
         subtitleView.removeFromSuperview()
-        subtitleView.translatesAutoresizingMaskIntoConstraints = false
-        content.addSubview(subtitleView, positioned: .above, relativeTo: videoView)
-        NSLayoutConstraint.activate([
-            subtitleView.leadingAnchor.constraint(equalTo: content.leadingAnchor),
-            subtitleView.trailingAnchor.constraint(equalTo: content.trailingAnchor),
-            subtitleView.topAnchor.constraint(equalTo: content.topAnchor),
-            subtitleView.bottomAnchor.constraint(equalTo: content.bottomAnchor),
-        ])
+        subtitleView.translatesAutoresizingMaskIntoConstraints = true
+        subtitleView.autoresizingMask = []
+        subtitleView.frame = content.bounds
+        content.addSubview(subtitleView, positioned: .above, relativeTo: hostView)
         content.layoutSubtreeIfNeeded()
+    }
+
+    func updateVideoSize(_ videoSize: CGSize) {
+        guard videoSize.width.isFinite, videoSize.height.isFinite, videoSize.width > 0, videoSize.height > 0 else { return }
+        let aspect = videoSize.width / videoSize.height
+        guard abs(aspect - activeVideoAspect) > 0.001 else { return }
+        activeVideoAspect = aspect
+        let currentSize = contentView?.bounds.size ?? contentRect(forFrameRect: frame).size
+        contentAspectRatio = videoSize
+        let visible = (screen ?? NSScreen.main)?.visibleFrame.size ?? CGSize(width: 1280, height: 800)
+        let maxWidth = min(visible.width * 0.45, visible.height * 0.45 * aspect)
+        let baseMinWidth = max(160, 94 * aspect)
+        let area = max(currentSize.width * currentSize.height, baseMinWidth * (baseMinWidth / aspect))
+        let desiredWidth = min(maxWidth, max(min(maxWidth, baseMinWidth), sqrt(area * aspect)))
+        let desiredHeight = desiredWidth / aspect
+        let clampedMinWidth = min(desiredWidth, baseMinWidth)
+        contentMinSize = CGSize(width: clampedMinWidth, height: clampedMinWidth / aspect)
+        let center = CGPoint(x: frame.midX, y: frame.midY)
+        setContentSize(CGSize(width: desiredWidth, height: desiredHeight))
+        setFrameOrigin(CGPoint(x: center.x - frame.width * 0.5, y: center.y - frame.height * 0.5))
+        contentView?.needsLayout = true
+        contentView?.layoutSubtreeIfNeeded()
     }
 
     override var canBecomeKey: Bool { true }
@@ -126,14 +164,19 @@ private final class PiPContentView: NSView {
     private let closeButton: PiPButton
     private let playbackButton: PiPButton
     private let restoreButton: PiPButton
+    private let onLayout: () -> Void
     private var buttons: [PiPButton] { [closeButton, playbackButton, restoreButton] }
     private var hoverArea: NSTrackingArea?
 
-    init(closeButton: PiPButton, playbackButton: PiPButton, restoreButton: PiPButton) {
+    init(closeButton: PiPButton, playbackButton: PiPButton, restoreButton: PiPButton, onLayout: @escaping () -> Void) {
         self.closeButton = closeButton
         self.playbackButton = playbackButton
         self.restoreButton = restoreButton
+        self.onLayout = onLayout
         super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.cgColor
+        layer?.masksToBounds = true
         for button in buttons {
             button.isHidden = true
             addSubview(button)
@@ -145,6 +188,7 @@ private final class PiPContentView: NSView {
 
     override func layout() {
         super.layout()
+        onLayout()
         closeButton.setFrameOrigin(CGPoint(x: 8, y: bounds.maxY - closeButton.frame.height - 8))
         playbackButton.setFrameOrigin(CGPoint(x: bounds.midX - playbackButton.frame.width / 2, y: bounds.midY - playbackButton.frame.height / 2))
         restoreButton.setFrameOrigin(CGPoint(x: bounds.maxX - restoreButton.frame.width - 8, y: closeButton.frame.minY))
