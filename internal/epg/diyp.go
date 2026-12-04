@@ -111,6 +111,9 @@ func parseDIYP(body []byte, dateHint string, zone *time.Location) ([]Programme, 
 	if rowCount > 0 && !hasDate {
 		return nil, errors.New("DIYP EPG response has no usable date")
 	}
+	if rowCount > 0 && len(programs) == 0 {
+		return nil, errors.New("DIYP EPG response contains no valid programmes")
+	}
 	sortProgrammes(programs)
 	return programs, nil
 }

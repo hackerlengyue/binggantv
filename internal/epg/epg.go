@@ -78,6 +78,10 @@ type LookupResult struct {
 	// detected directly or through the XMLTV-to-DIYP fallback. Callers use this
 	// to offer the multi-day backfill drawer even when the URL looks like XMLTV.
 	UsedDIYP bool
+	// Failed reports that no source returned a confirmed schedule and the lookup
+	// failed (for example due to network, HTTP, parse, or cancellation errors)
+	// rather than every source returning a valid empty schedule.
+	Failed bool
 }
 
 // SourceSpec identifies a provider and the options needed to query it.
@@ -113,6 +117,20 @@ const (
 	formatDIYP   = "diyp"
 	formatXtream = "xtream"
 )
+
+var (
+	errNoMatchingXMLTVProgrammes = errors.New("no matching XMLTV programmes")
+	errNoDIYPProgrammes          = errors.New("no DIYP programmes for channel name")
+	errNoXtreamProgrammes        = errors.New("no Xtream programmes for stream ID")
+	errNoProgrammesOnDate        = errors.New("请求日期没有节目")
+)
+
+func isEmptyScheduleError(err error) bool {
+	return errors.Is(err, errNoMatchingXMLTVProgrammes) ||
+		errors.Is(err, errNoDIYPProgrammes) ||
+		errors.Is(err, errNoXtreamProgrammes) ||
+		errors.Is(err, errNoProgrammesOnDate)
+}
 
 // BuildSourcePriority returns the configured sources in lookup order.
 // Credential headers are scoped to the subscription origin, or to the explicit
@@ -379,7 +397,10 @@ func isSelectableEPGDate(now, date time.Time) (day time.Time, ok bool) {
 func (m *Manager) LookupForDate(ctx context.Context, client *http.Client, ch model.Channel, sources []SourceSpec, now, date time.Time) LookupResult {
 	day, ok := isSelectableEPGDate(now, date)
 	if !ok {
-		result := LookupResult{Attempts: make([]AttemptResult, len(sources))}
+		result := LookupResult{
+			Attempts: make([]AttemptResult, len(sources)),
+			Failed:   true,
+		}
 		for i, spec := range sources {
 			result.Attempts[i] = AttemptResult{
 				SourceURL: diagnosticSourceURL(spec),
@@ -450,6 +471,8 @@ func (m *Manager) lookup(ctx context.Context, client *http.Client, ch model.Chan
 		expiredMatchField string
 		expiredMatchValue string
 		canceled          bool
+		anySucceeded      bool
+		anySourceFailed   bool
 	)
 	for i, spec := range sources {
 		if ctx.Err() != nil {
@@ -475,7 +498,7 @@ func (m *Manager) lookup(ctx context.Context, client *http.Client, ch model.Chan
 			if day.explicit {
 				programs = programmesOnDayShifted(programs, day.date, offset)
 				if len(programs) == 0 {
-					err = errors.New("请求日期没有节目")
+					err = errNoProgrammesOnDate
 				}
 			} else {
 				// XMLTV matches borrow the immutable index. Only return owned slices.
@@ -496,8 +519,12 @@ func (m *Manager) lookup(ctx context.Context, client *http.Client, ch model.Chan
 				canceled = true
 				break
 			}
+			if !isEmptyScheduleError(err) {
+				anySourceFailed = true
+			}
 			continue
 		}
+		anySucceeded = true
 		attempt.Success = true
 		attempt.ProgramCount = len(programs)
 		var current, next *Programme
@@ -534,6 +561,9 @@ func (m *Manager) lookup(ctx context.Context, client *http.Client, ch model.Chan
 		result.SourceURL = expiredSourceURL
 		result.MatchField = expiredMatchField
 		result.MatchValue = expiredMatchValue
+	}
+	if canceled || (!anySucceeded && anySourceFailed) {
+		result.Failed = true
 	}
 	return result
 }
@@ -675,7 +705,7 @@ func (m *Manager) lookupSource(ctx context.Context, client *http.Client, ch mode
 		}
 		attempt.FromCache = cached
 		attempt.MatchField, attempt.MatchValue = field, value
-		return nil, errors.New("no matching XMLTV programmes")
+		return nil, errNoMatchingXMLTVProgrammes
 	case formatDIYP:
 		if strings.TrimSpace(spec.Kind) == "" && !spec.ForceRefresh {
 			// An extensionless endpoint may serve XMLTV. Answer from a warm
@@ -737,7 +767,7 @@ func (m *Manager) lookupSource(ctx context.Context, client *http.Client, ch mode
 				}
 				attempt.FromCache = cached
 				attempt.MatchField, attempt.MatchValue = field, value
-				return nil, errors.New("no matching XMLTV programmes")
+				return nil, errNoMatchingXMLTVProgrammes
 			}
 			if isContextCancelError(ctx, xmlErr) {
 				// The fallback request was cancelled after the DIYP failure. The
@@ -789,7 +819,7 @@ func (m *Manager) lookupSource(ctx context.Context, client *http.Client, ch mode
 		}
 		programs, err := parseXtreamEPGForStream(body, id, zone)
 		if err == nil && len(programs) == 0 {
-			err = errors.New("no Xtream programmes for stream ID")
+			err = errNoXtreamProgrammes
 		}
 		return programs, err
 	default:
@@ -1127,7 +1157,7 @@ func (m *Manager) lookupDIYPWithPreload(ctx context.Context, client *http.Client
 	if len(failures) > 0 {
 		return nil, errors.Join(failures...)
 	}
-	return nil, errors.New("no DIYP programmes for channel name")
+	return nil, errNoDIYPProgrammes
 }
 
 var errMissingDIYPChannelName = errors.New("missing DIYP channel name")

@@ -143,14 +143,16 @@ func parseXtreamEPG(body []byte, zone *time.Location) ([]Programme, error) {
 		return nil, err
 	}
 	var (
-		rows   []xtreamRow
-		capErr error
+		rows     []xtreamRow
+		rawCount int
+		capErr   error
 	)
 	items.ForEach(func(index, row ojson.Result) bool {
 		if index.Int() >= maxParsedProgrammes {
 			capErr = errTooManyProgrammes
 			return false
 		}
+		rawCount++
 		if !row.IsObject() {
 			return true
 		}
@@ -235,6 +237,9 @@ func parseXtreamEPG(body []byte, zone *time.Location) ([]Programme, error) {
 			Desc:        decodeXtreamText(row.desc, maxJSONProgrammeDescBytes),
 		})
 		previousStop[row.channelKey] = stop
+	}
+	if rawCount > 0 && len(programs) == 0 {
+		return nil, errors.New("Xtream EPG response contains no valid programmes")
 	}
 	sortProgrammes(programs)
 	return programs, nil

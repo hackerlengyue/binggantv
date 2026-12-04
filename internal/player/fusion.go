@@ -243,6 +243,23 @@ func FormatCalibrationOffset(offsetMs int) string {
 	}
 }
 
+// HandleVideoEOF clears any active rate correction or drift hold and pauses
+// the companion audio track when the video stream reaches terminal EOF, even
+// if the video adapter's cached Ended() flag has not refreshed yet.
+func (f *FusionSyncEngine) HandleVideoEOF() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	base := f.baseRate
+	if !(base > 0) || math.IsInf(base, 0) {
+		base = 1.0
+	}
+	f.clearHoldLocked()
+	if f.audio != nil && !fusionPlaybackEnded(f.audio) && f.audio.Playing() {
+		f.audio.Pause()
+	}
+	f.resetCorrectionLocked(base)
+}
+
 // Step evaluates one sync tick across video and audio clocks.
 // Returns current measured drift (ms) and whether a correction action was taken.
 func (f *FusionSyncEngine) Step() (driftMs float64, corrected bool) {
@@ -262,6 +279,17 @@ func (f *FusionSyncEngine) Step() (driftMs float64, corrected bool) {
 	}
 	now := f.nowFn()
 	audioEnded := fusionPlaybackEnded(f.audio)
+	videoEnded := fusionPlaybackEnded(f.video)
+	if videoEnded {
+		// Terminal video EOF: stop the companion audio instead of letting it
+		// play past the end of the video, and never unpause a held audio track.
+		f.clearHoldLocked()
+		if !audioEnded && f.audio.Playing() {
+			f.audio.Pause()
+		}
+		f.resetCorrectionLocked(base)
+		return 0, false
+	}
 	if !f.playbackScheduled {
 		if !f.video.Ready() || (!audioEnded && !f.audio.Ready()) {
 			return 0, false
@@ -284,8 +312,7 @@ func (f *FusionSyncEngine) Step() (driftMs float64, corrected bool) {
 		return 0, true
 	}
 
-	videoEnded := fusionPlaybackEnded(f.video)
-	if audioEnded || videoEnded || !f.syncPlaybackActiveLocked() {
+	if audioEnded || !f.syncPlaybackActiveLocked() {
 		// Release the hold when the companion ends or stops playing, so
 		// the held track can continue during active transport.
 		f.resetCorrectionLocked(base)
@@ -524,7 +551,7 @@ func (f *FusionSyncEngine) resumeHeldLocked() {
 		return
 	}
 	f.clearHoldLocked()
-	if !f.transportPlaying {
+	if !f.transportPlaying || (f.video != nil && fusionPlaybackEnded(f.video)) {
 		return
 	}
 	var player FusionPlayable

@@ -395,7 +395,7 @@ func (a *app) handleDesktopMediaCommandForLoad(cmd mygo.MediaCommand, position t
 		switch {
 		case a.player.loadErr != "":
 			a.reconnectDesktopPlayer(true)
-		case a.activePlayerEnded():
+		case a.desktopPlayerEnded():
 			a.performPlayerTransportAction(playerTransportReplay)
 		case !a.player.playing:
 			a.togglePlayerPlayPause()
@@ -569,11 +569,26 @@ func (a *app) desktopPlayerActivelyPlaying() bool {
 		a.player.loadErr == "" && !a.desktopPlayerEnded()
 }
 
+// MyGo's macOS AVFoundation engine pauses a track as ended once currentTime
+// reaches within 1 ms of duration (ui/video/avf_darwin.go). Match that margin
+// so off-frame EOF detection and post-seek resumption agree with the backend.
+const relayVideoEOFTolerance = time.Millisecond
+
+func videoDurationElapsedAt(pos, duration time.Duration) bool {
+	if duration <= 0 {
+		return false
+	}
+	if pos >= duration {
+		return true
+	}
+	return duration > relayVideoEOFTolerance && pos >= duration-relayVideoEOFTolerance
+}
+
 // VideoPlayer caches the system decoder's terminal state on frame builds. The
 // engine's position is live off-frame, so check known finite media at its end.
 func relayVideoDurationElapsed(vp *ui.VideoPlayer) bool {
 	duration := vp.Duration()
-	return duration > 0 && vp.Ready() && !vp.Buffering() && vp.Position() >= duration
+	return duration > 0 && vp.Ready() && !vp.Buffering() && videoDurationElapsedAt(vp.Position(), duration)
 }
 
 func (a *app) desktopPlayerEnded() bool {

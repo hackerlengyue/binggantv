@@ -394,8 +394,10 @@ type playerExtraState struct {
 	// FusionSync dual-ready startup gate: a split-audio fusion attach keeps both
 	// players paused until each reports ready (or the timeout expires) so audio
 	// never races ahead of the first decoded video frame.
-	fusionSyncHoldActive bool
-	fusionSyncHoldSince  time.Time
+	fusionSyncHoldActive        bool
+	fusionSyncHoldSince         time.Time
+	fusionAudioPausedAtVideoEOF bool
+	fusionAudioStoppedAtEOF     bool
 
 	// Floating FusionSync calibration overlay on the player canvas. The draft
 	// offset is what ← / → adjust; only Enter commits it to the channel row.
@@ -2160,6 +2162,8 @@ func (a *app) stopPlayerPlaybackHandles(closeVideo bool) {
 		}
 		a.player.fusionAudioMounted = false
 		a.player.fusionEngine = nil
+		ex.fusionAudioPausedAtVideoEOF = false
+		ex.fusionAudioStoppedAtEOF = false
 		if a.player.relaySess != nil {
 			// StopAsync detaches the old relay in under a millisecond and reaps its
 			// FFmpeg process/temp dir off the UI thread; the synchronous Stop would
@@ -2200,6 +2204,8 @@ func (a *app) closeActiveVideosAndRelays() {
 	}
 	a.player.fusionAudioMounted = false
 	a.player.fusionEngine = nil
+	a.playerExtra().fusionAudioPausedAtVideoEOF = false
+	a.playerExtra().fusionAudioStoppedAtEOF = false
 	if a.player.relaySess != nil {
 		// UI-thread teardown must never block on FFmpeg shutdown: StopAsync cancels
 		// the session synchronously and reaps its process/temp dir in the background.
@@ -4669,6 +4675,8 @@ func (a *app) attachNativePlayer(surf nativePlayerSurface, reqID uint64, probeTa
 	ex.nativePausedBeforeBuffering = false
 	ex.lastStallReconnectAt = time.Time{}
 	ex.fusionSyncHoldActive = false
+	ex.fusionAudioPausedAtVideoEOF = false
+	ex.fusionAudioStoppedAtEOF = false
 
 	a.player.nativeSurf = surf
 	a.player.nativeActive = true
@@ -5613,6 +5621,9 @@ func (a *app) pollPlayerRelayFailure(vp *ui.VideoPlayer, ended bool) bool {
 
 func (a *app) pollHiddenPlayerRelayTerminal() {
 	vp := a.player.video
+	// Settle any completed hidden-window seek (for example from a system Media
+	// Seek) before evaluating EOF so pendingSeek cannot mask a subsequent EOF.
+	_ = a.currentPlayerPosition()
 	ended := a.desktopPlayerEnded() || (a.player.relaySess.LiveEOFAfterEndList() && relayVideoDurationElapsed(vp))
 	if a.pollPlayerRelayFailure(vp, ended) {
 		return
@@ -5632,8 +5643,11 @@ func (a *app) pollHiddenPlayerRelayTerminal() {
 		return
 	}
 	if a.isCurrentMediaFinite(a.effectivePlayerDuration()) {
-		a.stepPlayerEndLoop(ex)
+		if switched, replayed := a.stepPlayerEndLoop(ex); switched || replayed {
+			return
+		}
 	}
+	a.pauseFusionAudioAtVideoEOF()
 }
 
 func (a *app) shouldScheduleRelayPlayerTick(vp *ui.VideoPlayer, liveDur time.Duration) bool {
@@ -7435,14 +7449,17 @@ func (a *app) applyPlayerEPGLookup(reqID uint64, date, now time.Time, res *epg.L
 	a.player.epgLoading = false
 	a.player.epgCancel = nil
 	ex := a.playerExtra()
+	failed := res != nil && res.Failed
 	if date.IsZero() {
 		liveDay := now.Local().Format(time.DateOnly)
 		if ex.epgSelectedDate.IsZero() &&
 			(a.player.epgSelectedDay == "" || a.player.epgSelectedDay == ex.epgLiveDay || (ex.epgLiveDay == "" && a.player.epgSelectedDay < liveDay)) {
 			a.player.epgSelectedDay = liveDay
 		}
-		ex.liveEPGResult = res
-		ex.epgLiveDay = liveDay
+		if !failed {
+			ex.liveEPGResult = res
+			ex.epgLiveDay = liveDay
+		}
 		if ex.epgSelectedDate.IsZero() {
 			a.player.epgResult = res
 			ex.epgFetchedDay = ""
@@ -7452,9 +7469,15 @@ func (a *app) applyPlayerEPGLookup(reqID uint64, date, now time.Time, res *epg.L
 		ex.epgFetchedDay = date.Format(time.DateOnly)
 	}
 	// Keep the calendar accessible even if the next DIYP day is empty.
-	ex.epgRouteUsedDIYP = ex.epgRouteUsedDIYP || res.UsedDIYP
+	if res != nil {
+		ex.epgRouteUsedDIYP = ex.epgRouteUsedDIYP || res.UsedDIYP
+	}
 	if date.IsZero() {
-		a.refreshProgrammeEndSleepTimer(now)
+		if failed {
+			a.checkPlayerSleepTimer(now)
+		} else {
+			a.refreshProgrammeEndSleepTimer(now)
+		}
 	}
 	a.syncDesktopNowPlaying()
 }
@@ -7741,13 +7764,13 @@ func (a *app) currentAndNextLiveEPGAt(now time.Time) (*epg.Programme, *epg.Progr
 }
 
 // liveEPGLookup returns today's live guide: the retained live lookup, or the
-// displayed lookup while it is the live one (no past DIYP day selected).
+// displayed lookup while it is the live one (no past DIYP day selected or shown).
 func (a *app) liveEPGLookup() *epg.LookupResult {
 	ex := a.playerExtra()
 	if ex.liveEPGResult != nil {
 		return ex.liveEPGResult
 	}
-	if ex.epgSelectedDate.IsZero() {
+	if ex.epgSelectedDate.IsZero() && ex.epgFetchedDay == "" {
 		return a.player.epgResult
 	}
 	return nil
@@ -8244,9 +8267,13 @@ func (a *app) stepFusionSyncStartup(vp, audioVP *ui.VideoPlayer) bool {
 		return false
 	}
 	ex.fusionSyncHoldActive = false
-	if a.player.playing {
+	if a.player.playing && !vp.Ended() {
+		ex.fusionAudioPausedAtVideoEOF = false
 		vp.Play()
-		audioVP.Play()
+		if !audioVP.Ended() && !fusionAudioDurationElapsed(audioVP) && !ex.fusionAudioStoppedAtEOF {
+			audioVP.Play()
+			ex.fusionAudioStoppedAtEOF = false
+		}
 	}
 	if timedOut && !(videoReady && audioReady) {
 		a.player.statusHint = "音画同步超时，已强制起播"
@@ -10353,14 +10380,7 @@ func (a *app) stepPlayerSessionControls(c *ui.Context, ex *playerExtraState, now
 		playerABLoopArmed(ex.abLoopA, ex.abLoopB) {
 		c.After(100 * time.Millisecond)
 		if a.player.pendingSeek == nil && a.player.video.Position().Seconds() >= ex.abLoopB {
-			ended := a.player.video.Ended()
 			a.seekPlayer(time.Duration(math.Round(ex.abLoopA*float64(time.Second))), dur, false)
-			if ended {
-				a.player.video.Play()
-				if a.player.fusionAudioVideo != nil {
-					a.player.fusionAudioVideo.Play()
-				}
-			}
 			return false
 		}
 		if a.player.pendingSeek != nil {
@@ -10372,14 +10392,39 @@ func (a *app) stepPlayerSessionControls(c *ui.Context, ex *playerExtraState, now
 		ex.singleLoopHandled = false
 		return false
 	}
-	if !a.player.playing || !finite || a.player.lookback != nil {
+	if a.player.lookback != nil {
 		return false
 	}
-	switched, replayed := a.stepPlayerEndLoop(ex)
-	if replayed {
-		c.After(150 * time.Millisecond)
+	if a.player.playing && finite {
+		switched, replayed := a.stepPlayerEndLoop(ex)
+		if replayed {
+			c.After(150 * time.Millisecond)
+		}
+		if switched || replayed {
+			return switched
+		}
 	}
-	return switched
+	a.pauseFusionAudioAtVideoEOF()
+	return false
+}
+
+func (a *app) pauseFusionAudioAtVideoEOF() {
+	ex := a.playerExtra()
+	audio := a.player.fusionAudioVideo
+	wasPlaying := audio != nil && !audio.Ended() && audio.Playing()
+	wasHeld := a.player.fusionEngine != nil && a.player.fusionEngine.Holding()
+	if a.player.fusionEngine != nil {
+		// Clear any active rate correction or drift hold without resuming the
+		// companion audio track while video is parked at terminal EOF.
+		a.player.fusionEngine.HandleVideoEOF()
+	}
+	if audio != nil && !audio.Ended() && audio.Playing() {
+		audio.Pause()
+		wasPlaying = true
+	}
+	if audio != nil && a.player.playing && (wasPlaying || wasHeld) {
+		ex.fusionAudioPausedAtVideoEOF = true
+	}
 }
 
 func (a *app) stepPlayerEndLoop(ex *playerExtraState) (switched, replayed bool) {
@@ -10761,8 +10806,10 @@ func (a *app) setPlayerPlaying(playing bool) {
 	}
 	// An explicit play/pause supersedes the FusionSync dual-ready startup gate:
 	// the user's intent wins over waiting for the audio side to report ready.
-	a.playerExtra().fusionSyncHoldActive = false
-	a.playerExtra().nativePausedBeforeBuffering = false
+	ex := a.playerExtra()
+	ex.fusionSyncHoldActive = false
+	ex.fusionAudioPausedAtVideoEOF = false
+	ex.nativePausedBeforeBuffering = false
 	if playing {
 		a.notePlayerInteraction()
 		if a.playerExtra().playbackRecoveryDeferred {
@@ -10775,16 +10822,25 @@ func (a *app) setPlayerPlaying(playing bool) {
 	if a.hasCurrentAttachedVideo() {
 		if playing {
 			pos := a.currentPlayerPosition()
-			ended := a.player.video.Ended()
+			ended := a.player.video.Ended() || a.desktopPlayerEnded()
 			if ended {
 				pos = 0
+				if !a.player.video.Ended() {
+					a.player.video.Seek(0)
+				}
 			}
 			if a.player.fusionEngine != nil {
 				a.player.fusionEngine.SetTransportPlaying(true)
 			}
 			a.player.video.Play()
 			if a.player.fusionAudioVideo != nil {
-				a.player.fusionAudioVideo.Play()
+				if ended {
+					a.player.fusionAudioVideo.Seek(a.fusionAudioPosition(0))
+				}
+				if ended || (!a.player.fusionAudioVideo.Ended() && !fusionAudioDurationElapsed(a.player.fusionAudioVideo) && !ex.fusionAudioStoppedAtEOF) {
+					a.player.fusionAudioVideo.Play()
+					ex.fusionAudioStoppedAtEOF = false
+				}
 			}
 			if captureFollowsPlayback &&
 				(!wasPlaying || ended || a.player.subSession == nil) {
@@ -10922,6 +10978,24 @@ func (a *app) clearRejectedPendingSeek(seek *playbackSeek) {
 	}
 }
 
+var resumeVideoPlayer = func(vp *ui.VideoPlayer) {
+	vp.Play()
+}
+
+func fusionAudioDurationElapsed(vp *ui.VideoPlayer) bool {
+	if vp == nil || vp.Err() != nil || vp.Buffering() {
+		return false
+	}
+	return videoDurationElapsedAt(vp.Position(), vp.Duration())
+}
+
+func videoTargetWithinDuration(vp *ui.VideoPlayer, target time.Duration) bool {
+	if vp == nil || vp.Ended() {
+		return false
+	}
+	return !videoDurationElapsedAt(target, vp.Duration())
+}
+
 func (a *app) applyPlayerSeek(seek *playbackSeek, dur time.Duration) {
 	if seek == nil {
 		return
@@ -10957,11 +11031,46 @@ func (a *app) applyPlayerSeek(seek *playbackSeek, dur time.Duration) {
 			a.clearRejectedPendingSeek(seek)
 			return
 		}
-		seek.from = a.player.video.Position()
+		ex := a.playerExtra()
+		video := a.player.video
+		audio := a.player.fusionAudioVideo
+		wasVideoEnded := video.Ended() ||
+			(a.isCurrentMediaFinite(dur) && relayVideoDurationElapsed(video)) ||
+			ex.fusionAudioPausedAtVideoEOF
+		wasAudioStopped := audio != nil && (audio.Ended() ||
+			fusionAudioDurationElapsed(audio) ||
+			ex.fusionAudioPausedAtVideoEOF ||
+			ex.fusionAudioStoppedAtEOF ||
+			!audio.Playing())
+		seek.from = video.Position()
 		a.player.videoStartPos = seek.target
-		a.player.video.Seek(seek.target)
-		if a.player.fusionAudioVideo != nil {
-			a.player.fusionAudioVideo.Seek(a.fusionAudioPosition(seek.target))
+		video.Seek(seek.target)
+		var audioTarget time.Duration
+		if audio != nil {
+			audioTarget = a.fusionAudioPosition(seek.target)
+			audio.Seek(audioTarget)
+		}
+		videoWithin := videoTargetWithinDuration(video, seek.target)
+		audioWithin := audio != nil && videoTargetWithinDuration(audio, audioTarget)
+		if audio != nil {
+			if audioWithin {
+				ex.fusionAudioStoppedAtEOF = false
+			} else if wasAudioStopped || audio.Ended() || fusionAudioDurationElapsed(audio) {
+				// Seeking to or past a shorter companion audio track's end leaves
+				// macOS AVFoundation paused at EOF while clearing MyGo's cached
+				// Ended() state. Remember that audio still needs Play() once a
+				// later seek brings the playhead back within the audio track.
+				ex.fusionAudioStoppedAtEOF = true
+			}
+		}
+		if a.player.playing && !ex.fusionSyncHoldActive && videoWithin {
+			ex.fusionAudioPausedAtVideoEOF = false
+			if wasVideoEnded {
+				resumeVideoPlayer(video)
+			}
+			if audioWithin && (wasVideoEnded || wasAudioStopped) {
+				resumeVideoPlayer(audio)
+			}
 		}
 	} else if surf := a.activeNativeSurface(); surf != nil {
 		if strings.EqualFold(strings.TrimSpace(a.player.nativeSnap.State), "failed") || a.player.loadErr != "" {
@@ -11100,6 +11209,11 @@ func (a *app) seekPlayer(pos, dur time.Duration, local bool) {
 		}
 	}
 	a.publishDesktopNowPlaying(true)
+	if s := a.desktopMediaPower(); s != nil && a.hiddenPlayerRelayPollCandidate(s) && a.desktopPlayerEnded() {
+		a.pollHiddenPlayerRelayTerminal()
+		a.publishDesktopNowPlaying(true)
+	}
+	a.syncDesktopDisplayAwake()
 }
 
 var (
@@ -11416,10 +11530,10 @@ func (a *app) replayPlayerFromBeginning() {
 	}
 	if dur > 0 {
 		a.seekPlayerTo(0, dur)
-	} else if a.hasCurrentAttachedVideo() && a.player.video.Ended() {
+	} else if a.hasCurrentAttachedVideo() && (a.player.video.Ended() || a.desktopPlayerEnded()) {
 		a.player.video.Seek(0)
 		if a.player.fusionAudioVideo != nil {
-			a.player.fusionAudioVideo.Seek(0)
+			a.player.fusionAudioVideo.Seek(a.fusionAudioPosition(0))
 		}
 	}
 	a.setPlayerPlaying(true)
@@ -16560,6 +16674,10 @@ func effectiveLiveProgrammeEnd(cur, next *epg.Programme) time.Time {
 func (a *app) refreshProgrammeEndSleepTimer(now time.Time) {
 	ex := a.playerExtra()
 	if !ex.sleepTimerAtProgramEnd {
+		return
+	}
+	if res := a.liveEPGLookup(); res != nil && res.Failed {
+		a.checkPlayerSleepTimer(now)
 		return
 	}
 	cur, next := a.currentAndNextLiveEPGAt(now)
