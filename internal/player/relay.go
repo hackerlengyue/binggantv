@@ -283,6 +283,7 @@ type Session struct {
 	cancel            context.CancelFunc
 	cmdDone           chan struct{}
 	cleanupProxy      func()
+	releaseSupervisor func()
 	upstreamSess      *Session
 	audioUpstreamSess *Session
 
@@ -452,6 +453,7 @@ func (s *Session) beginStop() (cleanup func(), stopDone <-chan struct{}) {
 	readers := s.segmentReaders
 	s.segmentReaders = nil
 	cleanupProxy := s.cleanupProxy
+	releaseSupervisor := s.releaseSupervisor
 	upstreamSess := s.upstreamSess
 	audioUpstreamSess := s.audioUpstreamSess
 	detach := s.detachStop
@@ -504,6 +506,9 @@ func (s *Session) beginStop() (cleanup func(), stopDone <-chan struct{}) {
 			cleanupProxy()
 		}
 		relayRemoveTempDir(tempDir)
+		if releaseSupervisor != nil {
+			releaseSupervisor()
+		}
 		if finish != nil {
 			finish()
 		}
@@ -1036,19 +1041,8 @@ func NeedsFFmpegTransmux(opts StreamOptions) bool {
 	if opts.AllowLocalFile && raw != "" && isLocalRelayInput(raw) {
 		return true
 	}
-	if !isLocalRelayInput(raw) {
-		lower := strings.ToLower(raw)
-		switch {
-		case strings.HasPrefix(lower, "rtsp://"),
-			strings.HasPrefix(lower, "rtsps://"),
-			strings.HasPrefix(lower, "rtmp://"),
-			strings.HasPrefix(lower, "rtmps://"),
-			strings.HasPrefix(lower, "rtp://"),
-			strings.HasPrefix(lower, "udp://"),
-			strings.HasPrefix(lower, "mms://"),
-			strings.HasPrefix(lower, "mmsh://"):
-			return true
-		}
+	if !isLocalRelayInput(raw) && StreamSchemeRequiresFFmpeg(raw) {
+		return true
 	}
 	switch ext := strings.ToLower(relayInputExtension(raw)); ext {
 	case ".ts", ".mkv", ".webm":
@@ -3405,6 +3399,9 @@ func (r *RelayServer) startHTTPProxySession(ctx context.Context, baseAddr string
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if !isHTTPRelayInput(opts.URL) {
+		return nil, fmt.Errorf("HTTP 代理中继仅支持 HTTP/HTTPS 直播源，无法承载 %s 地址", nativeProxyInputLabel(opts.URL))
+	}
 	client, err := buildStreamHTTPClientUnguarded(opts)
 	if err != nil {
 		return nil, err
@@ -3919,9 +3916,23 @@ func startFFmpegHLSAttempt(ctx context.Context, baseAddr, ff string, opts Stream
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	tempDir, err := os.MkdirTemp("", "kankan-hls-*")
+	tempBase := os.TempDir()
+	if tempBase != "" && !filepath.IsAbs(tempBase) {
+		if absBase, absErr := filepath.Abs(tempBase); absErr == nil {
+			tempBase = absBase
+		}
+	}
+	tempDir, err := os.MkdirTemp(tempBase, "kankan-hls-*")
 	if err != nil {
 		return nil, err
+	}
+	if !filepath.IsAbs(tempDir) {
+		absDir, absErr := filepath.Abs(tempDir)
+		if absErr != nil {
+			_ = os.RemoveAll(tempDir)
+			return nil, absErr
+		}
+		tempDir = absDir
 	}
 	id := newSessionID()
 	sess := &Session{
@@ -4002,6 +4013,7 @@ func startFFmpegHLSAttempt(ctx context.Context, baseAddr, ff string, opts Stream
 	if err != nil {
 		return nil, fmt.Errorf("启动 ffmpeg 本地 HLS 中继失败：%w", err)
 	}
+	sess.releaseSupervisor = winproc.DetachProcessGroupCleanup(cmd)
 
 	doneCh := make(chan struct{})
 	sess.cmdDone = doneCh
@@ -4227,6 +4239,7 @@ func probeVideoOutputStrategy(ctx context.Context, opts StreamOptions) (useFMP4 
 	if err != nil {
 		return false, "", true, false, false, false
 	}
+	input = canonicalizeFFmpegInputScheme(input)
 	opts.cacheHTTPInput = opts.cacheHTTPInput && isHTTPRelayInput(input)
 	if opts.cacheHTTPInput {
 		// Match the playback input when the origin cannot seek back from a tail moov.
@@ -5709,6 +5722,7 @@ func runStreamInfoProbe(ctx context.Context, fp string, opts StreamOptions, isHT
 	if err != nil {
 		return nil, err
 	}
+	probeURL = canonicalizeFFmpegInputScheme(probeURL)
 	if useProxyUpstream {
 		// Proxy HTTP media without transmuxing to keep credentials origin-scoped and
 		// handle HLS manifests that reject FFprobe's initial Range request.

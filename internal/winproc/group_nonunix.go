@@ -15,3 +15,6 @@ func RunInProcessGroup(cmd *exec.Cmd) error {
 }
 
 func ProcessIsAlive(pid int) bool { return true }
+
+// DetachProcessGroupCleanup is a no-op outside Unix.
+func DetachProcessGroupCleanup(*exec.Cmd) func() { return nil }

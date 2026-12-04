@@ -229,6 +229,9 @@ func buildFFmpegScreenshotArgs(opts StreamOptions, rawURL, inputURL string, isHT
 	if seekSec > 0 && !math.IsNaN(seekSec) && !math.IsInf(seekSec, 0) {
 		args = append(args, "-ss", strconv.FormatFloat(seekSec, 'f', 3, 64))
 	}
+	if !isLocal {
+		inputURL = canonicalizeFFmpegInputScheme(inputURL)
+	}
 	args = append(args,
 		"-protocol_whitelist", ffmpegProtocolWhitelistFor(inputURL, false),
 		"-i", inputURL,

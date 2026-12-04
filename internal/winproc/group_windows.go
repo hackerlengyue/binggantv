@@ -9,6 +9,10 @@ import (
 // RunInProcessGroup gives Windows media helpers the equivalent job lifetime.
 func RunInProcessGroup(cmd *exec.Cmd) error { return RunInKillOnCloseJob(cmd) }
 
+// DetachProcessGroupCleanup is a no-op on Windows, where Kill-on-Close Job
+// Objects manage subprocess lifetimes directly.
+func DetachProcessGroupCleanup(*exec.Cmd) func() { return nil }
+
 // ProcessIsAlive reports whether pid may still be running.
 func ProcessIsAlive(pid int) bool {
 	if pid <= 0 {

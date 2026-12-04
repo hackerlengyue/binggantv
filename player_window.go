@@ -857,16 +857,7 @@ func (a *app) resetFloatingSubtitlePosition() {
 // streamSchemeRequiresFFmpeg reports whether the URL scheme can only be played
 // through the FFmpeg relay pipeline on every desktop backend.
 func streamSchemeRequiresFFmpeg(raw string) bool {
-	lower := strings.ToLower(strings.TrimSpace(raw))
-	for _, prefix := range []string{
-		"rtsp://", "rtsps://", "rtmp://", "rtmps://", "rtp://", "udp://",
-		"mms://", "mmsh://", "mmst://", "srt://",
-	} {
-		if strings.HasPrefix(lower, prefix) {
-			return true
-		}
-	}
-	return false
+	return player.StreamSchemeRequiresFFmpeg(raw)
 }
 
 type localFileLaunchContext uint8

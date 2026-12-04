@@ -71,6 +71,58 @@ func isForbiddenFFmpegHeader(name string) bool {
 // crypto layers used by encrypted HTTPS HLS.
 const ffmpegRemoteProtocols = "http,https,tls,tcp,udp,rtp,rtsp,rtsps,rtmp,rtmps,srt,mms,mmsh,mmst,httpproxy,crypto"
 
+// ffmpegOnlyStreamSchemes lists every supported non-HTTP remote stream URL
+// scheme that must be carried by the FFmpeg relay pipeline rather than the
+// HTTP/HLS proxy. Keep aligned with ffmpegRemoteProtocols.
+var ffmpegOnlyStreamSchemes = []string{
+	"rtsp://",
+	"rtsps://",
+	"rtmp://",
+	"rtmps://",
+	"rtp://",
+	"udp://",
+	"mms://",
+	"mmsh://",
+	"mmst://",
+	"srt://",
+}
+
+// StreamSchemeRequiresFFmpeg reports whether raw uses a non-HTTP stream URL
+// scheme that requires the FFmpeg relay pipeline and cannot be carried by an
+// HTTP-only proxy.
+func StreamSchemeRequiresFFmpeg(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	for _, prefix := range ffmpegOnlyStreamSchemes {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// canonicalizeFFmpegInputScheme lowercases the URL scheme prefix for supported
+// remote network protocols while preserving the rest of the URL byte-for-byte.
+// FFmpeg looks up protocol names case-sensitively (for example "srt", "mmst",
+// "rtsp", "http"), so uppercase schemes like "SRT://..." or "MMST://..." must
+// be lowercased before reaching -i.
+func canonicalizeFFmpegInputScheme(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || isLocalRelayInput(trimmed) {
+		return raw
+	}
+	for _, prefix := range ffmpegOnlyStreamSchemes {
+		if len(trimmed) >= len(prefix) && strings.EqualFold(trimmed[:len(prefix)], prefix) {
+			return prefix + trimmed[len(prefix):]
+		}
+	}
+	for _, prefix := range []string{"http://", "https://"} {
+		if len(trimmed) >= len(prefix) && strings.EqualFold(trimmed[:len(prefix)], prefix) {
+			return prefix + trimmed[len(prefix):]
+		}
+	}
+	return raw
+}
+
 // ffmpegLocalProtocols is the -protocol_whitelist for an explicitly permitted
 // local file: FFmpeg may open that file, and nothing else.
 const ffmpegLocalProtocols = "file,pipe"
@@ -264,6 +316,7 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 	isMulticast := hasURLPrefix(origin, "udp://") || hasURLPrefix(origin, "rtp://")
 
 	effInput, _ := ResolveMediaInput(ffmpegInput)
+	effInput = canonicalizeFFmpegInputScheme(effInput)
 	opts.cacheHTTPInput = opts.cacheHTTPInput && isHTTP && isHTTPRelayInput(effInput)
 	fflags := "+genpts+discardcorrupt"
 	if isMulticast && opts.OptimizeMulticast {
@@ -342,6 +395,7 @@ func BuildFFmpegHLSArgs(opts StreamOptions, ffmpegInput, segPattern, playlistPat
 			args = appendLiveHTTPReconnect(args, audioPlaylist)
 		}
 		audioInput, _ = ResolveMediaInput(audioInput)
+		audioInput = canonicalizeFFmpegInputScheme(audioInput)
 		args = append(args, "-protocol_whitelist", ffmpegProtocolWhitelistFor(audioInput, false),
 			"-i", audioInput, "-map", "0:v:0", "-map", "1:a:"+strconv.Itoa(max(0, opts.AudioTrackIndex))+"?")
 		padFusionAudio = finite

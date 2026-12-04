@@ -3,12 +3,19 @@
 package player
 
 import (
+	"bufio"
+	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"binggantv/internal/winproc"
 )
@@ -212,4 +219,231 @@ func TestOwnedProcessGroupPublishesReapBarrierAfterWait(t *testing.T) {
 	if barriers != 1 {
 		t.Fatalf("reap barrier ran %d times, want once", barriers)
 	}
+}
+
+type ffmpegForceKillReport struct {
+	ChildPID int    `json:"child_pid"`
+	TempDir  string `json:"temp_dir"`
+}
+
+// TestFFmpegHLSForceKillHelper runs as a disposable parent process that starts
+// a long-lived FFmpeg-shaped child via startFFmpegHLSProcess with a private
+// kankan-hls-* working directory, then blocks until SIGKILL.
+func TestFFmpegHLSForceKillHelper(t *testing.T) {
+	if os.Getenv("KANKAN_PLAYER_FFMPEG_FORCEKILL_HELPER") != "1" {
+		return
+	}
+	tempDir := os.Getenv("KANKAN_PLAYER_FFMPEG_FORCEKILL_DIR")
+	if tempDir == "" {
+		t.Fatal("missing KANKAN_PLAYER_FFMPEG_FORCEKILL_DIR")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cmd := newFFmpegCommand(ctx, "/bin/sh", "-c", "sleep 60")
+	cmd.Dir = tempDir
+	if _, err := startFFmpegHLSProcess(cmd); err != nil {
+		t.Fatalf("startFFmpegHLSProcess: %v", err)
+	}
+	if release := winproc.DetachProcessGroupCleanup(cmd); release == nil {
+		t.Fatal("DetachProcessGroupCleanup returned nil for private kankan-hls-* dir")
+	}
+	raw, err := json.Marshal(ffmpegForceKillReport{
+		ChildPID: cmd.Process.Pid,
+		TempDir:  tempDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = os.Stdout.Write(append(raw, '\n'))
+	_ = os.Stdout.Sync()
+	time.Sleep(time.Hour)
+}
+
+func playerProcessRunning(t *testing.T, pid int) bool {
+	t.Helper()
+	if pid <= 0 || !winproc.ProcessIsAlive(pid) {
+		return false
+	}
+	if raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat"); err == nil {
+		if end := strings.LastIndexByte(string(raw), ')'); end >= 0 && end+2 < len(raw) {
+			state := raw[end+2]
+			return state != 'Z' && state != 'X'
+		}
+	}
+	out, err := exec.Command("ps", "-o", "stat=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		if killErr := syscall.Kill(pid, 0); killErr == nil || errors.Is(killErr, syscall.EPERM) {
+			t.Fatalf("ps failed for live pid %d: %v", pid, err)
+		}
+		return false
+	}
+	state := strings.TrimSpace(string(out))
+	return state != "" && !strings.HasPrefix(state, "Z")
+}
+
+// TestFFmpegHLSProcessForceKillCleansChildAndTempDir verifies the end-to-end
+// Unix FFmpeg relay contract: if the parent app is SIGKILLed during live
+// playback, the lifetime-pipe supervisor kills the FFmpeg process group and
+// drains all media files inside the private kankan-hls-* temp directory without
+// re-resolving pathnames.
+func TestFFmpegHLSProcessForceKillCleansChildAndTempDir(t *testing.T) {
+	tempDir, err := os.MkdirTemp(t.TempDir(), "kankan-hls-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tempDir, "index.m3u8"), []byte("#EXTM3U\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tempDir, "seg_00000.ts"), []byte("segment"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	helper := exec.Command(exe, "-test.run=^TestFFmpegHLSForceKillHelper$")
+	helper.Env = append(os.Environ(),
+		"KANKAN_PLAYER_FFMPEG_FORCEKILL_HELPER=1",
+		"KANKAN_PLAYER_FFMPEG_FORCEKILL_DIR="+tempDir,
+	)
+	stdout, err := helper.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := helper.Start(); err != nil {
+		t.Fatalf("start helper: %v", err)
+	}
+	t.Cleanup(func() {
+		if helper.Process != nil && helper.ProcessState == nil {
+			_ = syscall.Kill(helper.Process.Pid, syscall.SIGKILL)
+			_ = helper.Wait()
+		}
+	})
+
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil {
+		_ = helper.Wait()
+		t.Fatalf("read helper report: %v", err)
+	}
+	var report ffmpegForceKillReport
+	if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &report); err != nil {
+		t.Fatalf("decode helper report %q: %v", line, err)
+	}
+	if !playerProcessRunning(t, helper.Process.Pid) {
+		t.Fatalf("helper process %d exited before SIGKILL", helper.Process.Pid)
+	}
+	if report.ChildPID <= 0 || !playerProcessRunning(t, report.ChildPID) {
+		t.Fatalf("FFmpeg helper child not running before SIGKILL: %+v", report)
+	}
+
+	if err := syscall.Kill(helper.Process.Pid, syscall.SIGKILL); err != nil {
+		t.Fatalf("SIGKILL helper: %v", err)
+	}
+	_ = helper.Wait()
+
+	deadline := time.Now().Add(4 * time.Second)
+	for playerProcessRunning(t, report.ChildPID) && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if playerProcessRunning(t, report.ChildPID) {
+		_ = syscall.Kill(report.ChildPID, syscall.SIGKILL)
+		t.Fatalf("FFmpeg child pid %d survived parent SIGKILL", report.ChildPID)
+	}
+
+	for time.Now().Before(deadline) {
+		entries, readErr := os.ReadDir(tempDir)
+		if readErr == nil && len(entries) == 0 {
+			return
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	entries, readErr := os.ReadDir(tempDir)
+	t.Fatalf("private HLS temp dir %q not drained after parent SIGKILL: entries=%d err=%v", tempDir, len(entries), readErr)
+}
+
+func TestFFmpegHLSPrivateCleanupDirRejectsNonHLSDirs(t *testing.T) {
+	if got := ffmpegHLSPrivateCleanupDir(nil); got != "" {
+		t.Fatalf("ffmpegHLSPrivateCleanupDir(nil) = %q, want empty", got)
+	}
+	if got := ffmpegHLSPrivateCleanupDir(&exec.Cmd{Dir: "/tmp/some-user-dir"}); got != "" {
+		t.Fatalf("ffmpegHLSPrivateCleanupDir(user dir) = %q, want empty", got)
+	}
+	hlsDir := filepath.Join(t.TempDir(), "kankan-hls-test123")
+	if got := ffmpegHLSPrivateCleanupDir(&exec.Cmd{Dir: hlsDir}); got != filepath.Clean(hlsDir) {
+		t.Fatalf("ffmpegHLSPrivateCleanupDir(hls dir) = %q, want %q", got, filepath.Clean(hlsDir))
+	}
+}
+
+func TestStartFFmpegHLSWithRelativeTMPDIR(t *testing.T) {
+	base := t.TempDir()
+	relTmp := filepath.Join(base, "rel-tmp")
+	if err := os.MkdirAll(relTmp, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(base)
+	t.Setenv("TMPDIR", "./rel-tmp")
+
+	t.Run("startFFmpegHLSProcess resolves relative kankan-hls dir", func(t *testing.T) {
+		dir, err := os.MkdirTemp("", "kankan-hls-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer os.RemoveAll(dir)
+		if filepath.IsAbs(dir) {
+			t.Fatalf("expected os.MkdirTemp with relative TMPDIR to return a relative path, got %q", dir)
+		}
+		cmd := newFFmpegCommand(t.Context(), "/bin/sh", "-c", "exit 0")
+		cmd.Dir = dir
+		release, err := startFFmpegHLSProcess(cmd)
+		if err != nil {
+			t.Fatalf("startFFmpegHLSProcess with relative TMPDIR failed: %v", err)
+		}
+		releaseSup := winproc.DetachProcessGroupCleanup(cmd)
+		if releaseSup == nil {
+			t.Fatal("DetachProcessGroupCleanup returned nil for relative TMPDIR")
+		}
+		defer releaseSup()
+		if err := waitFFmpegHLSProcess(cmd, release); err != nil {
+			t.Fatalf("waitFFmpegHLSProcess: %v", err)
+		}
+	})
+
+	t.Run("startFFmpegHLSAttempt starts FFmpeg with relative TMPDIR", func(t *testing.T) {
+		tool, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		marker := filepath.Join(base, "ffmpeg-rel-tmpdir-argv.txt")
+		t.Setenv("KANKAN_PLAYER_TEST_TOOL_MARKER", marker)
+
+		sess, err := startFFmpegHLSAttempt(
+			t.Context(),
+			"127.0.0.1:0",
+			tool,
+			StreamOptions{
+				URL:                "srt://stream.example:9000/live",
+				FFmpegPath:         tool,
+				DisableSystemProxy: true,
+				Timeout:            2 * time.Second,
+			},
+			"srt://stream.example:9000/live",
+			false,
+			false,
+			false,
+			false,
+		)
+		if sess != nil {
+			sess.Stop()
+		}
+		if err == nil {
+			t.Fatal("expected fake FFmpeg tool to exit without writing segments")
+		}
+		if strings.Contains(err.Error(), "cleanup directory") || strings.Contains(err.Error(), "absolute path") {
+			t.Fatalf("startFFmpegHLSAttempt rejected relative TMPDIR at supervisor validation: %v", err)
+		}
+		if _, statErr := os.Stat(marker); statErr != nil {
+			t.Fatalf("startFFmpegHLSAttempt did not launch FFmpeg with relative TMPDIR (err=%v, statErr=%v)", err, statErr)
+		}
+	})
 }

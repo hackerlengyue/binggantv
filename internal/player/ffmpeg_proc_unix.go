@@ -6,6 +6,8 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -40,17 +42,40 @@ var ffmpegSignalProcessGroup = func(pgid int, sig syscall.Signal) error {
 	return syscall.Kill(-pgid, sig)
 }
 
+// ffmpegHLSPrivateCleanupDir returns cmd.Dir only when it names one of this
+// relay's private kankan-hls-* temp directories, so a supervisor can never be
+// asked to remove an arbitrary user directory. A relative path (for example
+// from a relative TMPDIR) is resolved to an absolute path so supervisor
+// validation accepts it.
+func ffmpegHLSPrivateCleanupDir(cmd *exec.Cmd) string {
+	if cmd == nil || cmd.Dir == "" {
+		return ""
+	}
+	clean := filepath.Clean(cmd.Dir)
+	if !strings.HasPrefix(filepath.Base(clean), "kankan-hls-") {
+		return ""
+	}
+	if !filepath.IsAbs(clean) {
+		if abs, err := filepath.Abs(clean); err == nil {
+			clean = abs
+		}
+	}
+	return clean
+}
+
 // startFFmpegHLSProcess starts a long-lived FFmpeg transmuxer inside a private
-// process group anchored by winproc's unreaped owner process. The returned
-// release function preserves the StartInKillOnCloseJob contract used by the
-// session lifecycle.
+// process group anchored by winproc's unreaped owner process and watched by a
+// lightweight lifetime-pipe supervisor so forced app exit (SIGKILL) terminates
+// the process group and cleans up the session's private temp output directory.
+// The returned release function preserves the StartInKillOnCloseJob contract
+// used by the session lifecycle.
 func startFFmpegHLSProcess(cmd *exec.Cmd) (func(), error) {
 	if cmd == nil {
 		return nil, errors.New("nil subprocess")
 	}
 	guard := &ffmpegGroupGuard{}
 	ffmpegGroupGuards.Store(cmd, guard)
-	pgid, waitFn, err := winproc.StartInProcessGroup(cmd, func(ownerPGID int) {
+	pgid, waitFn, err := winproc.StartInSupervisedProcessGroup(cmd, ffmpegHLSPrivateCleanupDir(cmd), func(ownerPGID int) {
 		guard.mu.Lock()
 		guard.pgid = ownerPGID
 		guard.mu.Unlock()
