@@ -1417,20 +1417,6 @@ func (s thumbFileStamp) matchInfo(path string, info os.FileInfo) (match, known b
 	return info.Size() == s.size && info.ModTime().Equal(s.modTime), true
 }
 
-func (s thumbFileStamp) matchesInfo(path string, info os.FileInfo) bool {
-	match, _ := s.matchInfo(path, info)
-	return match
-}
-
-func (s thumbFileStamp) matchesPath(path string) bool {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return false
-	}
-	match, _ := s.matchInfo(path, info)
-	return match
-}
-
 // provesReplacement reports whether path definitely holds a different file
 // than the one the stamp captured. An unreadable identity proves nothing.
 func (s thumbFileStamp) provesReplacement(path string, info os.FileInfo) bool {
@@ -6238,12 +6224,6 @@ func (m *Manager) grabFrame(ctx context.Context, ff string, req ThumbnailRequest
 	}
 	keepOut = true
 	return img, outPath, StreamMeta{Width: width, Height: height, FPS: fps}, nil
-}
-
-// parseFFmpegVideoResolution extracts the selected input video stream dimensions (WxH) from FFmpeg stderr.
-func parseFFmpegVideoResolution(stderr string) (int, int) {
-	width, height, _ := parseFFmpegVideoStreamMeta(stderr)
-	return width, height
 }
 
 // parseFFmpegVideoStreamMeta extracts the selected input video stream dimensions

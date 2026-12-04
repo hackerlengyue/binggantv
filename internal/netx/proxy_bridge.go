@@ -851,13 +851,6 @@ type proxyBridgeHalfCloser interface {
 	CloseWrite() error
 }
 
-// proxyBridgeRelayTunnel relays a tunnel with the package-default drain timeout. Bridges must
-// call proxyBridgeRelayTunnelWithDrain with the timeout they snapshotted in Start, so that a
-// running bridge never reads a package variable.
-func proxyBridgeRelayTunnel(client net.Conn, clientReader io.Reader, upstream net.Conn, upstreamReader io.Reader) {
-	proxyBridgeRelayTunnelWithDrain(client, clientReader, upstream, upstreamReader, proxyBridgeTunnelDrainTimeout)
-}
-
 // proxyBridgeRelayTunnelWithDrain copies an established CONNECT tunnel in both directions. A
 // copy that ends because its source reached EOF half-closes the far end, so the peer can still
 // finish and reply. Any other end, and a surviving direction that outlives drainTimeout,

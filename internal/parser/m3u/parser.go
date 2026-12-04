@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"math/bits"
 	"net/netip"
 	"net/url"
 	"path/filepath"
@@ -1086,6 +1087,9 @@ func importExtInfDuration(attrs map[string]string, header string) {
 }
 
 func positiveExtInfDuration(value string) (float64, bool) {
+	if value == "" {
+		return 0, false
+	}
 	seconds, err := strconv.ParseFloat(value, 64)
 	return seconds, err == nil && seconds > 0 && !math.IsInf(seconds, 0)
 }
@@ -2377,15 +2381,6 @@ func epgHasGuideExtensionFold(s []byte) bool {
 	return false
 }
 
-func epgHasGuideExtensionFoldString(s string) bool {
-	for _, ext := range epgGuideExtensions {
-		if len(s) >= len(ext) && strings.EqualFold(s[len(s)-len(ext):], ext) {
-			return true
-		}
-	}
-	return false
-}
-
 // epgNextIsReference reports whether the text after a list comma starts a new
 // guide reference. Relative references may carry a query or fragment
 // ("child.xml?token=abc"), so the extension check looks only at the path part.
@@ -3258,29 +3253,12 @@ func (r streamRoute) apply(ch model.Channel) {
 	}
 }
 
-func splitMultiRouteURLs(rawURL string) []string {
-	routes := parseStreamRoutes(rawURL, nil)
-	if len(routes) == 0 {
-		return nil
-	}
-	urls := make([]string, 0, len(routes))
-	for _, route := range routes {
-		urls = append(urls, route.url)
-	}
-	return urls
-}
-
-// parseStreamRoutes splits multi-route syntax at '#' boundaries followed by
-// a stream scheme or a network-path reference, preserving ordinary URL fragments.
-// The primary route must be valid. Malformed alternates are skipped.
-func parseStreamRoutes(rawURL string, base *url.URL) []streamRoute {
-	return parseStreamRoutesInto(rawURL, base, nil)
-}
-
-// parseStreamRoutesInto parses an explicit route line (an M3U URI line, a bare
-// unnamed TXT route, or a '#' alternate) and can append alternates to an
-// already validated primary. The whole line is the route, so every '|' starts
-// the option tail without the named-TXT channel-name heuristics.
+// parseStreamRoutesInto splits multi-route syntax at '#' boundaries followed by
+// a stream scheme or a network-path reference, preserving ordinary URL fragments,
+// for an explicit route line (an M3U URI line, a bare unnamed TXT route, or a '#'
+// alternate), and appends alternates to out. The primary route must be valid;
+// malformed alternates are skipped. The whole line is the route, so every '|'
+// starts the option tail without the named-TXT channel-name heuristics.
 func parseStreamRoutesInto(rawURL string, base *url.URL, out []streamRoute) []streamRoute {
 	return parseStreamRoutesWith(rawURL, base, out, true)
 }
@@ -3337,10 +3315,6 @@ func parseStreamRoutesWith(rawURL string, base *url.URL, out []streamRoute, expl
 	return out
 }
 
-func isSupportedStreamOrMultiRoute(rawURL string) bool {
-	return len(parseStreamRoutes(rawURL, nil)) > 0
-}
-
 // applyStreamRoutes attaches the primary and alternate URLs with their own headers.
 func applyStreamRoutes(ch model.Channel, routes []streamRoute) {
 	if len(routes) == 0 {
@@ -3361,6 +3335,16 @@ func applyStreamRoutes(ch model.Channel, routes []streamRoute) {
 	}
 	routes[0].apply(ch)
 }
+
+// exportAttrPrefixes precomputes ` key="` for every key in exportAttrOrder to
+// avoid three separate Builder writes per attribute during ExportM3UWithStats.
+var exportAttrPrefixes = func() []string {
+	out := make([]string, len(exportAttrOrder))
+	for i, k := range exportAttrOrder {
+		out[i] = " " + k + `="`
+	}
+	return out
+}()
 
 // ExportM3U serializes channels and header metadata back into standard M3U format.
 // Only non-empty attributes are emitted, in fixed order for deterministic diffs.
@@ -3413,31 +3397,103 @@ func ExportM3UWithStats(res *model.PlaylistResult) (content string, exported int
 	}
 	b.WriteByte('\n')
 
-	writeEntry := func(ch model.Channel, isAltRoute bool) bool {
-		u := ch.URL()
+	writeEntry := func(ch model.Channel, isAltRoute bool) (written bool, hasSubChannels bool) {
+		var (
+			rawURL     string
+			rawNameVal string
+			attrVals   [24]string
+			attrMask   uint32
+		)
+		for k, v := range ch {
+			if v == "" {
+				continue
+			}
+			switch k {
+			case model.KeyURL:
+				rawURL = v
+			case model.KeyName:
+				rawNameVal = v
+			case model.KeySubChannels:
+				hasSubChannels = true
+			case model.KeyTvgID:
+				attrVals[0], attrMask = v, attrMask|(1<<0)
+			case model.KeyTvgName:
+				attrVals[1], attrMask = v, attrMask|(1<<1)
+			case model.KeyTvgLogo:
+				attrVals[2], attrMask = v, attrMask|(1<<2)
+			case model.KeyTvgCountry:
+				attrVals[3], attrMask = v, attrMask|(1<<3)
+			case model.KeyTvgLanguage:
+				attrVals[4], attrMask = v, attrMask|(1<<4)
+			case model.KeyTvgChno:
+				attrVals[5], attrMask = v, attrMask|(1<<5)
+			case model.KeyTvgShift:
+				attrVals[6], attrMask = v, attrMask|(1<<6)
+			case model.KeyGroupTitle:
+				attrVals[7], attrMask = v, attrMask|(1<<7)
+			case model.KeyCatchup:
+				attrVals[8], attrMask = v, attrMask|(1<<8)
+			case model.KeyCatchupSource:
+				attrVals[9], attrMask = v, attrMask|(1<<9)
+			case model.KeyHTTPUserAgent:
+				attrVals[10], attrMask = v, attrMask|(1<<10)
+			case model.KeyHTTPUserAgentLiteral:
+				attrVals[11], attrMask = v, attrMask|(1<<11)
+			case model.KeyHTTPReferrer:
+				attrVals[12], attrMask = v, attrMask|(1<<12)
+			case model.KeyHTTPHeader:
+				attrVals[13], attrMask = v, attrMask|(1<<13)
+			case model.KeyHTTPProxy:
+				attrVals[14], attrMask = v, attrMask|(1<<14)
+			case model.KeySOCKS5Proxy:
+				attrVals[15], attrMask = v, attrMask|(1<<15)
+			case model.KeyIsFusion:
+				attrVals[16], attrMask = v, attrMask|(1<<16)
+			case model.KeyFusionVideo:
+				attrVals[17], attrMask = v, attrMask|(1<<17)
+			case model.KeyFusionAudio:
+				attrVals[18], attrMask = v, attrMask|(1<<18)
+			case model.KeyVideoDelay:
+				attrVals[19], attrMask = v, attrMask|(1<<19)
+			case model.KeyAudioDelay:
+				attrVals[20], attrMask = v, attrMask|(1<<20)
+			case model.KeyMediaMode:
+				attrVals[21], attrMask = v, attrMask|(1<<21)
+			case model.KeyMediaDurationSec:
+				attrVals[22], attrMask = v, attrMask|(1<<22)
+			case model.KeyMediaID:
+				attrVals[23], attrMask = v, attrMask|(1<<23)
+			}
+		}
+		u := strings.TrimSpace(rawURL)
 		splitFusion := u == ""
-		if splitFusion && !hasHeaderInjection(ch[model.KeyFusionVideo]) {
+		if splitFusion && !hasHeaderInjection(attrVals[17]) {
 			u = splitFusionExportURL(ch)
 		}
-		if u == "" || hasHeaderInjection(ch[model.KeyURL]) {
+		if u == "" || hasHeaderInjection(rawURL) {
 			skipped++
-			return false
+			return false, hasSubChannels
 		}
 		exported++
 		b.WriteString("#EXTINF:")
-		if seconds, ok := positiveExtInfDuration(ch[model.KeyMediaDurationSec]); ch.IsMediaVOD() && ok {
-			b.WriteString(strconv.FormatFloat(seconds, 'f', -1, 64))
+		if attrVals[21] == "vod" {
+			if seconds, ok := positiveExtInfDuration(attrVals[22]); ok {
+				b.WriteString(strconv.FormatFloat(seconds, 'f', -1, 64))
+			} else {
+				b.WriteString("-1")
+			}
 		} else {
 			b.WriteString("-1")
 		}
-		for _, k := range exportAttrOrder {
-			if k == model.KeyHTTPUserAgentLiteral && (ch[k] != "1" || strings.TrimSpace(ch[model.KeyHTTPUserAgent]) == "") {
-				continue
-			}
-			if val := ch[k]; val != "" && !exportAttributeEmbedsCredentials(k, val) {
-				b.WriteByte(' ')
-				b.WriteString(k)
-				b.WriteString(`="`)
+		if attrMask&(1<<11) != 0 && (attrVals[11] != "1" || strings.TrimSpace(attrVals[10]) == "") {
+			attrMask &^= 1 << 11
+		}
+		for m := attrMask; m != 0; m &= m - 1 {
+			i := bits.TrailingZeros32(m)
+			val := attrVals[i]
+			k := exportAttrOrder[i]
+			if !exportAttributeEmbedsCredentials(k, val) {
+				b.WriteString(exportAttrPrefixes[i])
 				b.WriteString(escapeAttr(val))
 				b.WriteByte('"')
 			}
@@ -3448,7 +3504,14 @@ func ExportM3UWithStats(res *model.PlaylistResult) (content string, exported int
 		if splitFusion {
 			b.WriteString(` x-kankan-split-fusion="1"`)
 		}
-		rawName := ch.Name()
+		rawName := strings.TrimSpace(rawNameVal)
+		if rawName == "" {
+			if tn := strings.TrimSpace(attrVals[1]); tn != "" {
+				rawName = tn
+			} else {
+				rawName = model.DefaultUntitledChannel
+			}
+		}
 		displayName := rawName
 		if strings.ContainsAny(rawName, "\r\n") {
 			b.WriteString(` x-kankan-name="`)
@@ -3461,11 +3524,14 @@ func ExportM3UWithStats(res *model.PlaylistResult) (content string, exported int
 		b.WriteByte('\n')
 		b.WriteString(u)
 		b.WriteByte('\n')
-		return true
+		return true, hasSubChannels
 	}
 
 	for _, ch := range res.Channels {
-		hasPrimary := writeEntry(ch, false)
+		hasPrimary, hasSubs := writeEntry(ch, false)
+		if !hasSubs {
+			continue
+		}
 		for _, sub := range ch.SubChannels() {
 			merged := sub.Clone()
 			for _, inheritKey := range []string{model.KeyName, model.KeyGroupTitle, model.KeyTvgID, model.KeyTvgName, model.KeyTvgLogo} {
@@ -3473,7 +3539,7 @@ func ExportM3UWithStats(res *model.PlaylistResult) (content string, exported int
 					merged[inheritKey] = ch[inheritKey]
 				}
 			}
-			written := writeEntry(merged, hasPrimary)
+			written, _ := writeEntry(merged, hasPrimary)
 			hasPrimary = hasPrimary || written
 		}
 	}
@@ -3493,6 +3559,9 @@ func exportAttributeEmbedsCredentials(key, value string) bool {
 	case model.KeyCatchupSource:
 		return exportCatchupSourceEmbedsCredentials(value)
 	case model.KeyHTTPReferrer, model.KeyTvgLogo:
+		if exportSimpleURLHasNoSecrets(value) {
+			return false
+		}
 		if _, err := url.Parse(strings.TrimSpace(value)); err != nil {
 			return true
 		}
@@ -3500,6 +3569,119 @@ func exportAttributeEmbedsCredentials(key, value string) bool {
 	default:
 		return false
 	}
+}
+
+// exportSimpleURLHasNoSecrets is a zero-allocation fast path proving that raw
+// parses cleanly as a URL and contains no userinfo, query parameters, percent
+// escapes, control bytes, or Xtream credential path segments. Any ambiguous or
+// non-simple input returns false so the caller runs full url.Parse +
+// model.ShareURLHasEmbeddedSecrets.
+func exportSimpleURLHasNoSecrets(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return true
+	}
+	var pathPart string
+	switch {
+	case len(s) > 7 && hasASCIIPrefixFold(s, "http://"):
+		rest := s[7:]
+		auth := rest
+		if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+			auth = rest[:slash]
+			pathPart = rest[slash:]
+		}
+		if !isSimpleURLAuthority(auth) {
+			return false
+		}
+	case len(s) > 8 && hasASCIIPrefixFold(s, "https://"):
+		rest := s[8:]
+		auth := rest
+		if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+			auth = rest[:slash]
+			pathPart = rest[slash:]
+		}
+		if !isSimpleURLAuthority(auth) {
+			return false
+		}
+	default:
+		// Scheme-less relative paths without ':' parse cleanly if free of
+		// control bytes and special URL delimiters; anything with ':' or "//"
+		// falls back to url.Parse.
+		if strings.HasPrefix(s, "//") || strings.IndexByte(s, ':') >= 0 {
+			return false
+		}
+		pathPart = s
+	}
+	for i := 0; i < len(pathPart); i++ {
+		c := pathPart[i]
+		if c < 0x20 || c == 0x7f || c == '@' || c == '?' || c == '#' || c == '%' {
+			return false
+		}
+	}
+	return pathHasNoXtreamCredentialMarker(pathPart)
+}
+
+func isSimpleURLAuthority(auth string) bool {
+	if auth == "" {
+		return false
+	}
+	colon := -1
+	for i := 0; i < len(auth); i++ {
+		c := auth[i]
+		if c <= ' ' || c >= 0x7f || c == '@' || c == '?' || c == '#' || c == '%' || c == '[' || c == ']' || c == '\\' {
+			return false
+		}
+		if c == ':' {
+			if colon >= 0 {
+				return false
+			}
+			colon = i
+		}
+	}
+	if colon >= 0 {
+		for i := colon + 1; i < len(auth); i++ {
+			if auth[i] < '0' || auth[i] > '9' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// pathHasNoXtreamCredentialMarker checks without allocating whether pathPart
+// contains any Xtream route marker ("live", "timeshift", "movie", "series")
+// followed by at least two non-trailing-empty segments (the only case in which
+// model.RedactXtreamStreamPath modifies a path).
+func pathHasNoXtreamCredentialMarker(pathPart string) bool {
+	p := strings.TrimRight(pathPart, "/")
+	if len(p) == 0 {
+		return true
+	}
+	// Segments at index >= 1 start after the first '/'.
+	firstSlash := strings.IndexByte(p, '/')
+	if firstSlash < 0 {
+		return true
+	}
+	rest := p[firstSlash+1:]
+	for len(rest) > 0 {
+		slash := strings.IndexByte(rest, '/')
+		if slash < 0 {
+			return true
+		}
+		seg := rest[:slash]
+		tail := rest[slash+1:]
+		if (len(seg) == 4 && strings.EqualFold(seg, "live")) ||
+			(len(seg) == 5 && strings.EqualFold(seg, "movie")) ||
+			(len(seg) == 6 && strings.EqualFold(seg, "series")) ||
+			(len(seg) == 9 && strings.EqualFold(seg, "timeshift")) {
+			// Two segments follow seg iff tail contains another '/'.
+			if strings.IndexByte(tail, '/') >= 0 {
+				return false
+			}
+		}
+		rest = tail
+	}
+	return true
 }
 
 // exportValueHasUserinfo reports whether a URL or bare host:port value embeds
@@ -3653,10 +3835,6 @@ func hasSupportedStreamSchemePrefix(s string) bool {
 		}
 	}
 	return false
-}
-
-func startsWithSupportedStreamScheme(s string) bool {
-	return hasSupportedStreamSchemePrefix(s)
 }
 
 func hasStreamSchemePrefix(s string) bool {

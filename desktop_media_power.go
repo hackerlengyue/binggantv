@@ -377,10 +377,6 @@ func commandSettling(switchedAt, receivedAt time.Time, window time.Duration) boo
 	return elapsed >= 0 && elapsed < window
 }
 
-func (a *app) handleDesktopMediaCommand(cmd mygo.MediaCommand, position time.Duration) {
-	a.handleDesktopMediaCommandForLoad(cmd, position, a.player.loadReqID)
-}
-
 func (a *app) handleDesktopMediaCommandForLoad(cmd mygo.MediaCommand, position time.Duration, expectedReqID uint64) {
 	if !a.player.sessionActive || a.player.channel == nil {
 		return

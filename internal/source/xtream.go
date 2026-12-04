@@ -507,16 +507,6 @@ func xtreamResponseLogoBase(resp *http.Response, fallback string) string {
 	return sanitized
 }
 
-// decodeLiveStreams decodes a live-stream catalog for the legacy call shape. It derives the
-// portal host from streamBase and treats a restricted base as a restricted portal.
-func (x *XtreamClient) decodeLiveStreams(r io.Reader, streamBase, outputExt string, catMap map[string]string, maxEntries int, maxBytes int64) ([]model.Channel, map[string]struct{}, error) {
-	portalHost := ""
-	if u, err := url.Parse(streamBase); err == nil {
-		portalHost = u.Hostname()
-	}
-	return x.decodeLiveStreamsWithZone(r, streamBase, streamBase, outputExt, catMap, maxEntries, maxBytes, "", portalHost)
-}
-
 // xtreamDirectSourcePivotsPortal rejects direct URLs on restricted hosts other
 // than the configured portal, while allowing LAN portals to serve their own media.
 func xtreamDirectSourcePivotsPortal(portalHost, direct string) bool {

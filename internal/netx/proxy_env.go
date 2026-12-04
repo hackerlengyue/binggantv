@@ -52,11 +52,6 @@ func isURIScheme(s string) bool {
 	return true
 }
 
-// redactProxyURL masks the password of a proxy URL so a validation error never echoes it.
-func redactProxyURL(raw string) string {
-	return RedactProxyURL(raw)
-}
-
 // proxyPort returns the port section of a proxy URL host. present reports whether a port was
 // written at all and valid whether it is a usable port number. url.URL.Port reports "" both
 // for an omitted port and for a malformed one, which would let a malformed port pass as the

@@ -4020,15 +4020,6 @@ func (a *app) persistUIState() error {
 	return a.writeSnapshottedUIState(dto, expectedVer, true, baseRaw, baseOK, baseKnown, writeGen, false)
 }
 
-// persistSettingsDTO writes one already-snapshotted settings DTO to kv_settings.
-// The caller must hold uiPersistWriteMu (and must NOT hold uiPersistMu) so
-// debounced and explicit writes commit serially without blocking UI-thread
-// state reads on SQLite or sidecar chmod I/O.
-func (a *app) persistSettingsDTO(dto persistedSettingsDTO) error {
-	_, _, _, err := a.persistSettingsDTOWithVersion(dto, 0, false)
-	return err
-}
-
 func (a *app) persistSettingsDTOWithVersion(dto persistedSettingsDTO, expectedVer uint64, hasExpectedVer bool) (uint64, string, bool, error) {
 	if a.store == nil {
 		return 0, "", false, nil
@@ -4232,9 +4223,6 @@ func (a *app) saveUIState() {
 // Settings keystroke before the snapshotted UI preferences reach SQLite.
 const uiStatePersistDebounce = 300 * time.Millisecond
 
-// sidebarPersistDebounce is kept as an alias for uiStatePersistDebounce.
-const sidebarPersistDebounce = uiStatePersistDebounce
-
 // stopSidebarPersistTimerLocked stops and clears the debounce timer. The caller
 // must hold uiPersistMu.
 func (a *app) stopSidebarPersistTimerLocked() {
@@ -4313,10 +4301,6 @@ func (a *app) flushUIStatePersistFor(gen uint64) {
 	if err := a.writeSnapshottedUIState(dto, expectedVer, hasExpectedVer, baseRaw, baseOK, baseKnown, writeGen, false); err != nil && !errors.Is(err, store.ErrSettingsConflict) {
 		log.Printf("kankan: 保存界面设置失败: %v", err)
 	}
-}
-
-func (a *app) flushSidebarWidthPersistFor(gen uint64) {
-	a.flushUIStatePersistFor(gen)
 }
 
 // cancelUIStatePersist drops any pending debounced snapshot and invalidates
@@ -4444,10 +4428,6 @@ func (a *app) flushUIStatePersist(closed bool) error {
 		}
 	}
 	return err
-}
-
-func (a *app) flushSidebarWidthPersist(closed bool) {
-	a.flushUIStatePersist(closed)
 }
 
 func (a *app) persistQuickPlayHistory() error {
@@ -4663,7 +4643,6 @@ type chromeHiddenDedup struct {
 }
 
 const (
-	chromeHiddenUnset  int32 = 0
 	chromeHiddenShown  int32 = 1
 	chromeHiddenActive int32 = 2
 )
@@ -4842,20 +4821,6 @@ func (a *app) openSplitWindow() {
 	if fn != nil {
 		fn()
 	}
-}
-
-func (a *app) hasBrowserWindow() bool {
-	a.dispatchMu.RLock()
-	has := a.openBrowserFn != nil
-	a.dispatchMu.RUnlock()
-	return has
-}
-
-func (a *app) hasSplitWindow() bool {
-	a.dispatchMu.RLock()
-	has := a.openSplitFn != nil
-	a.dispatchMu.RUnlock()
-	return has
 }
 
 func (a *app) hasConfigFormWindow() bool {
@@ -5366,20 +5331,6 @@ func (a *app) loadConfigChannelsAsync(configs []*model.Config, scope configChann
 		})
 	}()
 	return true
-}
-
-// ensureAllActiveConfigsLoaded hydrates every non-archived config, for features
-// that genuinely need the full corpus (aggregate search, backup export).
-func (a *app) ensureAllActiveConfigsLoaded() {
-	if a.store == nil {
-		return
-	}
-	for _, cfg := range a.configs {
-		if cfg == nil || cfg.Archive {
-			continue
-		}
-		a.ensureConfigChannelsLoaded(cfg.ID)
-	}
 }
 
 // ensureMergeMembersLoaded hydrates a merge config's members so merge builds and
@@ -6477,10 +6428,6 @@ type favoriteLookupCacheKey struct {
 	favoritesRev uint64
 	entryID      string
 	chKey        string
-}
-
-func (a *app) filterOptionsForActive() []filterTabOption {
-	return filterOptionsForConfig(a.activeConfig())
 }
 
 // filterOptionsForConfig builds the 全部频道 ▾ entries for cfg, honoring its
@@ -8024,10 +7971,6 @@ func (a *app) startAutoRefreshScheduler(ctx context.Context) {
 			}
 		}
 	}()
-}
-
-func (a *app) refreshConfigIDsAsync(ids []string, isAuto bool) {
-	a.refreshConfigIDsWithContextAsync(a.baseContext(), ids, isAuto)
 }
 
 func (a *app) refreshConfigIDsWithContextAsync(ctx context.Context, ids []string, isAuto bool) {
@@ -11195,10 +11138,6 @@ func (a *app) handleDesktopLaunchArgsForIntentWithOS(goos string, args []string,
 	return targets
 }
 
-func (a *app) routeDesktopLaunchFiles(paths []string, openMainWindow func() *mygo.Window) {
-	a.routeDesktopLaunchFilesForIntent(paths, openMainWindow, 0)
-}
-
 func (a *app) routeDesktopLaunchFilesForIntent(paths []string, openMainWindow func() *mygo.Window, intentGen uint64) {
 	var videos []model.Channel
 	var recentVideos []string
@@ -11230,14 +11169,10 @@ type launchEchoKey struct {
 	kind, target string
 }
 
-// launchEchoKeyFor classifies an argument that handleDesktopLaunchArgs handed to the app. Flags
+// launchEchoKeyForOS classifies an argument that handleDesktopLaunchArgs handed to the app. Flags
 // return the zero key: MyGo never replays them through OnOpenURL or OnOpenFile, so they need no
 // echo. A deep link is a "url" echo, anything else a "file" echo, which keeps a file whose name
 // happens to look like a link from consuming the link's echo.
-func launchEchoKeyFor(target string) launchEchoKey {
-	return launchEchoKeyForOS(target, desktopLaunchGOOS)
-}
-
 func launchEchoKeyForOS(target, goos string) launchEchoKey {
 	if target == "" || isKnownDesktopActionFlag(target) || isSkippedDesktopLaunchFlag(target) {
 		return launchEchoKey{}
@@ -11250,19 +11185,6 @@ func launchEchoKeyForOS(target, goos string) launchEchoKey {
 
 type launchEchoes map[launchEchoKey]int
 
-func newLaunchEchoes(opened []string, afterReplay func(func())) launchEchoes {
-	echoes := make(launchEchoes)
-	for _, target := range opened {
-		if key := launchEchoKeyFor(target); key.kind != "" {
-			echoes[key]++
-		}
-	}
-	if len(echoes) != 0 {
-		afterReplay(func() { clear(echoes) })
-	}
-	return echoes
-}
-
 func (echoes launchEchoes) consume(key launchEchoKey) bool {
 	switch echoes[key] {
 	case 0:
@@ -11273,10 +11195,6 @@ func (echoes launchEchoes) consume(key launchEchoKey) bool {
 		echoes[key]--
 	}
 	return true
-}
-
-func addLaunchEchoes(dst *launchEchoes, opened []string, afterReplay func(func())) {
-	addLaunchEchoesForOS(dst, opened, desktopLaunchGOOS, afterReplay)
 }
 
 func addLaunchEchoesForOS(dst *launchEchoes, opened []string, goos string, afterReplay func(func())) {

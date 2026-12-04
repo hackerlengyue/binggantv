@@ -788,15 +788,6 @@ func logoOriginTierFrom(evidence ...string) logoHostTier {
 	return logoHostPublic
 }
 
-// remoteLogoTargetAllowed reports whether logoURL may be fetched on behalf of ch/cfg. A public
-// playlist can only fetch public logos; loopback targets require a loopback origin and private-LAN
-// targets require a loopback, private or local-file origin. Link-local and metadata endpoints are
-// refused outright. This runs both before the request is queued and again inside the redirect
-// guard, so a public logo server cannot 302 the fetch into 127.0.0.1 or 169.254.169.254.
-func remoteLogoTargetAllowed(logoURL string, cfg *model.Config, ch model.Channel) bool {
-	return logoFetchTargetAllowed(logoURL, logoOriginTier(cfg, ch))
-}
-
 // remoteLogoRedirectGuard re-runs the target tier check on every hop of a logo fetch, so a public
 // logo host cannot redirect the request into loopback, a metadata service or the local LAN.
 func remoteLogoRedirectGuard(origin logoHostTier) func(*http.Request, []*http.Request) error {
@@ -1355,7 +1346,8 @@ func downscaleRemoteLogo(src image.Image, maxDim int) image.Image {
 		dstW = max(1, (srcW*maxDim+srcH/2)/srcH)
 	}
 	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
-	if rgba, ok := src.(*image.RGBA); ok {
+	switch s := src.(type) {
+	case *image.RGBA:
 		for dy := range dstH {
 			sy0 := b.Min.Y + dy*srcH/dstH
 			sy1 := max(sy0+1, b.Min.Y+(dy+1)*srcH/dstH)
@@ -1365,13 +1357,13 @@ func downscaleRemoteLogo(src image.Image, maxDim int) image.Image {
 				sx1 := max(sx0+1, b.Min.X+(dx+1)*srcW/dstW)
 				var sr, sg, sb, sa uint64
 				for sy := sy0; sy < sy1; sy++ {
-					rowOff := (sy - rgba.Rect.Min.Y) * rgba.Stride
+					rowOff := (sy - s.Rect.Min.Y) * s.Stride
 					for sx := sx0; sx < sx1; sx++ {
-						off := rowOff + (sx-rgba.Rect.Min.X)*4
-						sr += uint64(rgba.Pix[off+0])
-						sg += uint64(rgba.Pix[off+1])
-						sb += uint64(rgba.Pix[off+2])
-						sa += uint64(rgba.Pix[off+3])
+						off := rowOff + (sx-s.Rect.Min.X)*4
+						sr += uint64(s.Pix[off+0])
+						sg += uint64(s.Pix[off+1])
+						sb += uint64(s.Pix[off+2])
+						sa += uint64(s.Pix[off+3])
 					}
 				}
 				count := uint64((sx1 - sx0) * (sy1 - sy0))
@@ -1384,6 +1376,224 @@ func downscaleRemoteLogo(src image.Image, maxDim int) image.Image {
 			}
 		}
 		return dst
+	case *image.NRGBA:
+		pix := s.Pix
+		minX, minY, stride := s.Rect.Min.X, s.Rect.Min.Y, s.Stride
+		for dy := range dstH {
+			sy0 := b.Min.Y + dy*srcH/dstH
+			sy1 := max(sy0+1, b.Min.Y+(dy+1)*srcH/dstH)
+			dstRow := dy * dst.Stride
+			for dx := range dstW {
+				sx0 := b.Min.X + dx*srcW/dstW
+				sx1 := max(sx0+1, b.Min.X+(dx+1)*srcW/dstW)
+				var sr, sg, sb, sa uint64
+				xOff0 := (sx0 - minX) * 4
+				xOff1 := (sx1 - minX) * 4
+				for sy := sy0; sy < sy1; sy++ {
+					row := pix[(sy-minY)*stride:]
+					for off := xOff0; off < xOff1; off += 4 {
+						p := row[off : off+4 : off+4]
+						ca := uint32(p[3])
+						if ca == 0 {
+							continue
+						}
+						if ca == 0xff {
+							sr += uint64(p[0]) * 0x101
+							sg += uint64(p[1]) * 0x101
+							sb += uint64(p[2]) * 0x101
+							sa += 0xffff
+						} else {
+							caScale := ca * 0x101
+							sr += uint64((uint32(p[0]) * caScale) / 0xff)
+							sg += uint64((uint32(p[1]) * caScale) / 0xff)
+							sb += uint64((uint32(p[2]) * caScale) / 0xff)
+							sa += uint64(caScale)
+						}
+					}
+				}
+				count := uint64((sx1 - sx0) * (sy1 - sy0))
+				half := count / 2
+				off := dstRow + dx*4
+				dst.Pix[off+0] = uint8(((sr + half) / count) >> 8)
+				dst.Pix[off+1] = uint8(((sg + half) / count) >> 8)
+				dst.Pix[off+2] = uint8(((sb + half) / count) >> 8)
+				dst.Pix[off+3] = uint8(((sa + half) / count) >> 8)
+			}
+		}
+		return dst
+	case *image.YCbCr:
+		yPix, cbPix, crPix := s.Y, s.Cb, s.Cr
+		minX, minY := s.Rect.Min.X, s.Rect.Min.Y
+		yStride, cStride := s.YStride, s.CStride
+		ratio := s.SubsampleRatio
+		if ratio == image.YCbCrSubsampleRatio420 && minX >= 0 && minY >= 0 {
+			minX2, minY2 := minX>>1, minY>>1
+			for dy := range dstH {
+				sy0 := b.Min.Y + dy*srcH/dstH
+				sy1 := max(sy0+1, b.Min.Y+(dy+1)*srcH/dstH)
+				dstRow := dy * dst.Stride
+				for dx := range dstW {
+					sx0 := b.Min.X + dx*srcW/dstW
+					sx1 := max(sx0+1, b.Min.X+(dx+1)*srcW/dstW)
+					var sr, sg, sb uint64
+					for sy := sy0; sy < sy1; sy++ {
+						yRow := yPix[(sy-minY)*yStride:]
+						cRowOff := (sy>>1 - minY2) * cStride
+						cbRow := cbPix[cRowOff:]
+						crRow := crPix[cRowOff:]
+						sx := sx0
+						for sx < sx1 {
+							ci := sx>>1 - minX2
+							cb1 := int32(cbRow[ci]) - 128
+							cr1 := int32(crRow[ci]) - 128
+							rC := 91881 * cr1
+							gC := -22554*cb1 - 46802*cr1
+							bC := 116130 * cb1
+							// Process 1 or 2 horizontally adjacent pixels sharing this chroma sample.
+							endPair := min(sx1, (sx|1)+1)
+							for ; sx < endPair; sx++ {
+								yy1 := int32(yRow[sx-minX]) * 0x10101
+								r := yy1 + rC
+								if uint32(r)&0xff000000 == 0 {
+									r >>= 8
+								} else {
+									r = ^(r >> 31) & 0xffff
+								}
+								g := yy1 + gC
+								if uint32(g)&0xff000000 == 0 {
+									g >>= 8
+								} else {
+									g = ^(g >> 31) & 0xffff
+								}
+								bVal := yy1 + bC
+								if uint32(bVal)&0xff000000 == 0 {
+									bVal >>= 8
+								} else {
+									bVal = ^(bVal >> 31) & 0xffff
+								}
+								sr += uint64(uint32(r))
+								sg += uint64(uint32(g))
+								sb += uint64(uint32(bVal))
+							}
+						}
+					}
+					count := uint64((sx1 - sx0) * (sy1 - sy0))
+					half := count / 2
+					off := dstRow + dx*4
+					dst.Pix[off+0] = uint8(((sr + half) / count) >> 8)
+					dst.Pix[off+1] = uint8(((sg + half) / count) >> 8)
+					dst.Pix[off+2] = uint8(((sb + half) / count) >> 8)
+					dst.Pix[off+3] = 0xff
+				}
+			}
+			return dst
+		}
+		for dy := range dstH {
+			sy0 := b.Min.Y + dy*srcH/dstH
+			sy1 := max(sy0+1, b.Min.Y+(dy+1)*srcH/dstH)
+			dstRow := dy * dst.Stride
+			for dx := range dstW {
+				sx0 := b.Min.X + dx*srcW/dstW
+				sx1 := max(sx0+1, b.Min.X+(dx+1)*srcW/dstW)
+				var sr, sg, sb uint64
+				for sy := sy0; sy < sy1; sy++ {
+					yRow := (sy - minY) * yStride
+					var cRow int
+					switch ratio {
+					case image.YCbCrSubsampleRatio420, image.YCbCrSubsampleRatio440, image.YCbCrSubsampleRatio410:
+						cRow = (sy/2 - minY/2) * cStride
+					default:
+						cRow = (sy - minY) * cStride
+					}
+					for sx := sx0; sx < sx1; sx++ {
+						var ci int
+						switch ratio {
+						case image.YCbCrSubsampleRatio420, image.YCbCrSubsampleRatio422:
+							ci = cRow + (sx/2 - minX/2)
+						case image.YCbCrSubsampleRatio411, image.YCbCrSubsampleRatio410:
+							ci = cRow + (sx/4 - minX/4)
+						default:
+							ci = cRow + (sx - minX)
+						}
+						yy1 := int32(yPix[yRow+(sx-minX)]) * 0x10101
+						cb1 := int32(cbPix[ci]) - 128
+						cr1 := int32(crPix[ci]) - 128
+						r := yy1 + 91881*cr1
+						if uint32(r)&0xff000000 == 0 {
+							r >>= 8
+						} else {
+							r = ^(r >> 31) & 0xffff
+						}
+						g := yy1 - 22554*cb1 - 46802*cr1
+						if uint32(g)&0xff000000 == 0 {
+							g >>= 8
+						} else {
+							g = ^(g >> 31) & 0xffff
+						}
+						bVal := yy1 + 116130*cb1
+						if uint32(bVal)&0xff000000 == 0 {
+							bVal >>= 8
+						} else {
+							bVal = ^(bVal >> 31) & 0xffff
+						}
+						sr += uint64(uint32(r))
+						sg += uint64(uint32(g))
+						sb += uint64(uint32(bVal))
+					}
+				}
+				count := uint64((sx1 - sx0) * (sy1 - sy0))
+				half := count / 2
+				off := dstRow + dx*4
+				dst.Pix[off+0] = uint8(((sr + half) / count) >> 8)
+				dst.Pix[off+1] = uint8(((sg + half) / count) >> 8)
+				dst.Pix[off+2] = uint8(((sb + half) / count) >> 8)
+				dst.Pix[off+3] = 0xff
+			}
+		}
+		return dst
+	case *image.Paletted:
+		if len(s.Palette) > 0 {
+			var pal [256][4]uint32
+			for i, c := range s.Palette {
+				if i >= len(pal) {
+					break
+				}
+				if c != nil {
+					cr, cg, cb, ca := c.RGBA()
+					pal[i] = [4]uint32{cr, cg, cb, ca}
+				}
+			}
+			pix := s.Pix
+			minX, minY, stride := s.Rect.Min.X, s.Rect.Min.Y, s.Stride
+			for dy := range dstH {
+				sy0 := b.Min.Y + dy*srcH/dstH
+				sy1 := max(sy0+1, b.Min.Y+(dy+1)*srcH/dstH)
+				dstRow := dy * dst.Stride
+				for dx := range dstW {
+					sx0 := b.Min.X + dx*srcW/dstW
+					sx1 := max(sx0+1, b.Min.X+(dx+1)*srcW/dstW)
+					var sr, sg, sb, sa uint64
+					for sy := sy0; sy < sy1; sy++ {
+						rowOff := (sy - minY) * stride
+						for sx := sx0; sx < sx1; sx++ {
+							c := pal[pix[rowOff+(sx-minX)]]
+							sr += uint64(c[0])
+							sg += uint64(c[1])
+							sb += uint64(c[2])
+							sa += uint64(c[3])
+						}
+					}
+					count := uint64((sx1 - sx0) * (sy1 - sy0))
+					half := count / 2
+					off := dstRow + dx*4
+					dst.Pix[off+0] = uint8(((sr + half) / count) >> 8)
+					dst.Pix[off+1] = uint8(((sg + half) / count) >> 8)
+					dst.Pix[off+2] = uint8(((sb + half) / count) >> 8)
+					dst.Pix[off+3] = uint8(((sa + half) / count) >> 8)
+				}
+			}
+			return dst
+		}
 	}
 	for dy := range dstH {
 		sy0 := b.Min.Y + dy*srcH/dstH
@@ -1590,18 +1800,6 @@ func (l *remoteLogoLRU) evictForIncoming(bitmaps map[string]*ui.Bitmap, lastUsed
 	}
 }
 
-// evictRemoteLogos drops the least recently used logos from bitmaps until adding a logo of
-// incoming bytes fits both the entry count and the byte budget. Standalone map callers (such as
-// unit tests) use this helper; production inserts go through storeRemoteLogoLocked's O(1) LRU.
-func evictRemoteLogos(bitmaps map[string]*ui.Bitmap, lastUsed map[string]uint64, incoming, budget int64) {
-	if len(bitmaps) == 0 {
-		return
-	}
-	var lru remoteLogoLRU
-	lru.syncEpoch(0, bitmaps, lastUsed)
-	lru.evictForIncoming(bitmaps, lastUsed, incoming, budget)
-}
-
 // storeRemoteLogoLocked inserts bm under cacheKey while remoteLogoMu is held, dropping the
 // least recently used logos in O(1) per eviction until both the entry count and the approximate
 // RGBA footprint fit the cache budget.
@@ -1801,12 +1999,6 @@ func (job remoteLogoFetchJob) prepareClient(routes *remoteLogoProxyRoutes) (*htt
 		guardedCleanup()
 		cleanup()
 	}
-}
-
-// getRemoteLogoBitmap fetches remote tvg-logo images through the channel/config's dedicated HTTP client
-// (never leaking Direct or Named-Proxy configs through MyGo's global netimage client).
-func (a *app) getRemoteLogoBitmap(cfg *model.Config, ch model.Channel, logoURL string) *ui.Bitmap {
-	return a.getRemoteLogoBitmapWithContext(nil, cfg, ch, logoURL)
 }
 
 // remoteLogoCacheKey scopes one remote logo cache entry by its effective route, so changing the
@@ -2337,14 +2529,6 @@ func deleteLogoAdaptedBitmap(bm *ui.Bitmap) {
 	logoToneMu.Unlock()
 }
 
-func recordLogoBitmapTone(bm *ui.Bitmap, img image.Image) {
-	if bm == nil || img == nil {
-		return
-	}
-	lightAdapted, darkAdapted := adaptExposedTransparentLogoInks(img)
-	recordLogoBitmapTonePrecomputed(bm, lightAdapted, darkAdapted)
-}
-
 func recordLogoBitmapTonePrecomputed(bm *ui.Bitmap, lightAdapted, darkAdapted image.Image) {
 	if bm == nil || (lightAdapted == nil && darkAdapted == nil) {
 		return
@@ -2744,19 +2928,6 @@ func adaptExposedTransparentLogoInks(src image.Image) (lightImg, darkImg image.I
 	return adaptAnalyzedLogoInk(an, true), adaptAnalyzedLogoInk(an, false)
 }
 
-// adaptExposedTransparentLogoInk uses a transparent-background flood fill to locate ONLY
-// low-contrast achromatic strokes exposed to the transparent canvas (such as white or pale-grey
-// channel names next to a colorful emblem on Light mode, or dark channel names on Dark mode).
-// Colored brand marks block the flood fill so interior details (such as a white glyph inside a
-// solid blue badge) stay completely untouched, and opaque photos return nil immediately.
-func adaptExposedTransparentLogoInk(src image.Image, toDark bool) image.Image {
-	an := analyzeExposedTransparentLogo(src)
-	if an == nil {
-		return nil
-	}
-	return adaptAnalyzedLogoInk(an, toDark)
-}
-
 func clampLogoByte(v float64) uint8 {
 	if v <= 0 {
 		return 0
@@ -2921,14 +3092,6 @@ func (a *app) sameChannelLogoForm(scope channelLogoImportScope) bool {
 		return !a.channelModalOpen
 	}
 	return a.channelModalOpen && a.channelModalCfgID == scope.cfgID && a.channelModalTab == scope.tab
-}
-
-// importCustomLogoFromFile opens the image picker and imports the chosen file as the custom logo
-// of the channel being edited, setting chFormLogo to the stored PNG. The native dialog blocks
-// until it is dismissed, so it runs off the UI thread; the form scope and its localized texts are
-// captured first, and the result is dispatched back. Canceled or stale results write nothing.
-func (a *app) importCustomLogoFromFile() {
-	a.runChannelLogoImport(a.captureChannelLogoImport())
 }
 
 // runChannelLogoImport runs the blocking picker for scope and dispatches the chosen file back.
@@ -3283,12 +3446,6 @@ func (a *app) requestChannelLatency(ctx context.Context, cfg *model.Config, ch m
 	}
 	a.previewMgr.RequestLatency(ctx, client, key, streamURL, ua, headers, onDone)
 	return true
-}
-
-// requestChannelPreviewAndLatencyWithToast is requestChannelPreviewAndLatency with the toast
-// choice of the caller.
-func (a *app) requestChannelPreviewAndLatencyWithToast(cfg *model.Config, ch model.Channel, forcePreview, showToast bool) {
-	a.requestChannelPreviewAndLatencyKeyed(cfg, ch, a.channelProbeCacheKey(cfg, ch), forcePreview, showToast)
 }
 
 // startupConfigPlaylist resolves history against the current channels by entry ID.
@@ -3719,9 +3876,29 @@ func channelMoveTarget(cfg *model.Config, idx, delta int) int {
 	if delta < 0 {
 		step = -1
 	}
+	if len(cfg.BanCategoryList) == 0 {
+		if target := idx + step; target >= 0 && target < len(cfg.Channels) {
+			return target
+		}
+		return -1
+	}
+	var bannedSet map[string]struct{}
 	for i := idx + step; i >= 0 && i < len(cfg.Channels); i += step {
-		if !slices.Contains(cfg.BanCategoryList, cfg.Channels[i].Group()) {
+		grp := cfg.Channels[i].Group()
+		if bannedSet != nil {
+			if _, banned := bannedSet[grp]; !banned {
+				return i
+			}
+			continue
+		}
+		if !slices.Contains(cfg.BanCategoryList, grp) {
 			return i
+		}
+		if len(cfg.BanCategoryList) > 4 {
+			bannedSet = make(map[string]struct{}, len(cfg.BanCategoryList))
+			for _, b := range cfg.BanCategoryList {
+				bannedSet[b] = struct{}{}
+			}
 		}
 	}
 	return -1
@@ -3809,8 +3986,17 @@ func (a *app) pinChannelToTopInConfig(cfgID, entryID string) error {
 			return errChannelsUnchanged
 		}
 		firstVisible := 0
-		for firstVisible < len(cp.Channels) && slices.Contains(cp.BanCategoryList, cp.Channels[firstVisible].Group()) {
-			firstVisible++
+		if len(cp.BanCategoryList) > 0 {
+			bannedSet := make(map[string]struct{}, len(cp.BanCategoryList))
+			for _, b := range cp.BanCategoryList {
+				bannedSet[b] = struct{}{}
+			}
+			for firstVisible < len(cp.Channels) {
+				if _, banned := bannedSet[cp.Channels[firstVisible].Group()]; !banned {
+					break
+				}
+				firstVisible++
+			}
 		}
 		if firstVisible >= len(cp.Channels) {
 			firstVisible = 0
@@ -4692,14 +4878,6 @@ func (g *dragOrderGuard) acceptDrop(currentOrder []string) bool {
 		return true
 	}
 	return slices.Equal(pressOrder, currentOrder)
-}
-
-func channelSelectionIDs(items []model.Channel, isFavList bool) []string {
-	ids := make([]string, len(items))
-	for i := range items {
-		ids[i] = itemSelectionID(items[i], isFavList)
-	}
-	return ids
 }
 
 // batchSessionState tracks batch-mode enter/exit transitions on the window root so exiting
@@ -5717,35 +5895,6 @@ func categoryConfigHas(cfg *model.Config, cat string) bool {
 	return false
 }
 
-func (a *app) addCategoryToConfig(cfg *model.Config, name string) error {
-	name = strings.TrimSpace(name)
-	if cfg == nil {
-		return errors.New("目标配置不存在")
-	}
-	const readOnly = "仅本地配置和空白配置支持添加分类"
-	if !isConfigWritable(cfg) {
-		return errors.New(readOnly)
-	}
-	if err := validateNewCategoryName(name); err != nil {
-		return err
-	}
-	return a.commitConfigMutationCAS(cfg, func(cp *model.Config) error {
-		if !isConfigWritable(cp) {
-			return errors.New(readOnly)
-		}
-		// Re-validate on the reloaded row: a concurrent refresh may have added the same
-		// category between the caller's click and this write.
-		if categoryConfigHas(cp, name) {
-			return &ChannelCategoryMutationError{Kind: CategoryErrDuplicateName, Category: name}
-		}
-		cp.CategoryList = append(cp.CategoryList, name)
-		if len(cp.CategoryMap) > 0 {
-			cp.CategoryMap = model.BuildCategoryOrderMap(cp.CategoryList)
-		}
-		return nil
-	})
-}
-
 func (a *app) renameCategoryInConfig(cfg *model.Config, oldName, newName string) error {
 	newName = strings.TrimSpace(newName)
 	if cfg == nil || oldName == "" {
@@ -5818,55 +5967,6 @@ func (a *app) renameCategoryInConfig(cfg *model.Config, oldName, newName string)
 	}
 	if a.activeConfigID == cfg.ID && a.selectedFilter == oldName {
 		a.selectedFilter = newName
-	}
-	return nil
-}
-
-func (a *app) deleteCategoryInConfig(cfg *model.Config, cat string) error {
-	if cfg == nil || cat == "" {
-		return nil
-	}
-	if cat == model.FilterAllChannels || cat == model.DefaultUncategorizedGroup {
-		return &ChannelCategoryMutationError{Kind: CategoryErrProtected, Category: cat}
-	}
-	if !isConfigWritable(cfg) {
-		return errors.New("仅本地配置和空白配置支持删除分类")
-	}
-	if err := a.commitConfigMutationCAS(cfg, func(cp *model.Config) error {
-		if !categoryConfigHas(cp, cat) {
-			return &ChannelCategoryMutationError{Kind: CategoryErrNotFound, Category: cat}
-		}
-		for i := range cp.Channels {
-			if cp.Channels[i].Group() == cat {
-				cp.Channels[i][model.KeyGroupTitle] = model.DefaultUncategorizedGroup
-			}
-		}
-		cp.CategoryList = slices.DeleteFunc(cp.CategoryList, func(s string) bool { return s == cat })
-		cp.BanCategoryList = slices.DeleteFunc(cp.BanCategoryList, func(s string) bool { return s == cat })
-		// The channels just reassigned to 未分类 must be reachable from the category list, or
-		// NormalizeDefaults (which only extracts categories when the list is empty) leaves the
-		// toolbar filter, the category manager and 全部禁用 unaware of them. The merge only
-		// adds groups actually present on channels, so deleting an empty category does not
-		// invent an empty 未分类 entry.
-		cp.CategoryList = model.MergeCategoriesPreservingExisting(cp.CategoryList, cp.Channels)
-		if len(cp.CategoryMap) > 0 {
-			if _, ok := cp.CategoryMap[cat]; ok {
-				nextMap := make(map[string]int, len(cp.CategoryMap))
-				for k, v := range cp.CategoryMap {
-					if k != cat {
-						nextMap[k] = v
-					}
-				}
-				cp.CategoryMap = nextMap
-			}
-		}
-		cp.NormalizeDefaults()
-		return nil
-	}); err != nil {
-		return err
-	}
-	if a.activeConfigID == cfg.ID && a.selectedFilter == cat {
-		a.selectedFilter = ""
 	}
 	return nil
 }
@@ -6327,6 +6427,12 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 						for _, b := range cfg.BanCategoryList {
 							bannedSet[b] = true
 						}
+						catIndex := make(map[string]int, len(cats))
+						for idx, cName := range cats {
+							if _, exists := catIndex[cName]; !exists {
+								catIndex[cName] = idx
+							}
+						}
 						for i, cat := range filtered {
 							if i > 0 {
 								layout.Divider(c, layout.DividerProps{})
@@ -6374,7 +6480,10 @@ func (a *app) renderCategoryManageModal(c *ui.Context) {
 									ui.Text(c, cat).FontSize(13).FontWeight(500).TextColor(col).SingleLine()
 									ui.Text(c, fmt.Sprintf(a.locText("%d 个频道"), counts[cat])).FontSize(11).TextColor(tk.TextDescription).SingleLine()
 								})
-								catIdx := slices.Index(cats, cat)
+								catIdx, ok := catIndex[cat]
+								if !ok {
+									catIdx = -1
+								}
 								inDeleteConfirm := canEditCategory && extra.catDeleteConfirmName == cat
 								if !inDeleteConfirm && len(cats) > 1 {
 									if lobeActionIcon(c.Key("cat-pin-"+cat), lucide.Pin(), a.locText("置顶分类"), false, catIdx <= 0) {

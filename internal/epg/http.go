@@ -272,10 +272,6 @@ func (t *onceCloseTransport) Unwrap() http.RoundTripper { return t.baseTransport
 
 var errEPGRestrictedRedirect = errors.New("EPG 禁止重定向到受限地址")
 
-func wrapSameOriginClient(base *http.Client, initialURL *url.URL) *http.Client {
-	return wrapSameOriginRedirects(base, initialURL, false)
-}
-
 // wrapSameOriginRedirects clones base with the same-origin redirect policy. When
 // guardRestricted is set, a redirect that would take the request from a public origin
 // onto a restricted destination (loopback, RFC1918, cloud metadata) is refused before

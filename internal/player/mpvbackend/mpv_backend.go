@@ -1764,11 +1764,6 @@ func (b *Backend) pollStats() {
 	}
 }
 
-func (b *Backend) readStaticMetadata(hardwareDecode bool) player.BackendSnapshot {
-	snap, _ := b.readStaticMetadataWithRotation(player.BackendOpenRequest{HardwareDecode: hardwareDecode}, 0, false)
-	return snap
-}
-
 func (b *Backend) readStaticMetadataWithRotation(req player.BackendOpenRequest, knownSourceRotate int, filterOwnsRotate bool) (snap player.BackendSnapshot, sample rotationSample) {
 	outDW, outDH := b.getInt("video-out-params/dw"), b.getInt("video-out-params/dh")
 	outW, outH := b.getInt("video-out-params/w"), b.getInt("video-out-params/h")

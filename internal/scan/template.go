@@ -6,6 +6,7 @@ import (
 	"math/big"
 	"strconv"
 	"strings"
+	"unsafe"
 )
 
 type ExpansionErrorKind string
@@ -61,11 +62,36 @@ type Candidate struct {
 type templateRange struct {
 	prefix    string
 	start     *big.Int
+	startU64  uint64
+	useU64    bool
 	count     int
 	base      int
 	width     int
 	maxDigits int
 	uppercase bool
+}
+
+const (
+	hexLower = "0123456789abcdef"
+	hexUpper = "0123456789ABCDEF"
+)
+
+func appendHexUint(dst []byte, v uint64, upper bool) []byte {
+	if v == 0 {
+		return append(dst, '0')
+	}
+	digits := hexLower
+	if upper {
+		digits = hexUpper
+	}
+	var buf [16]byte
+	i := len(buf)
+	for v > 0 {
+		i--
+		buf[i] = digits[v&0xf]
+		v >>= 4
+	}
+	return append(dst, buf[i:]...)
 }
 
 // ExpandTemplate expands inclusive ranges, with the rightmost range varying fastest.
@@ -78,39 +104,103 @@ func ExpandTemplate(template string, maxCandidates int) ([]Candidate, error) {
 
 	candidates := make([]Candidate, count)
 	capacity := expandedURLCapacity(ranges, suffix)
+
+	// Pre-size shared backing byte buffers for all URLs and display names so
+	// expanding N candidates performs O(1) allocations instead of 2*N.
+	urlBuf := make([]byte, 0, count*capacity)
+	const namePrefix = "扫源 "
+	maxNameDigits := len(strconv.Itoa(count))
+	nameBuf := make([]byte, 0, count*(len(namePrefix)+maxNameDigits))
+	urlEnds := make([]uint32, count)
+
+	var posStack [8]int
+	var pos []int
+	if len(ranges) <= len(posStack) {
+		pos = posStack[:len(ranges)]
+	} else {
+		pos = make([]int, len(ranges))
+	}
+
 	var value, offset big.Int
 	var digits [64]byte
-	for i := range candidates {
-		var url strings.Builder
-		url.Grow(capacity)
-		stride := count
-		for _, spec := range ranges {
-			stride /= spec.count
-			offset.SetInt64(int64(i / stride % spec.count))
-			value.Add(spec.start, &offset)
-			var number []byte
-			if value.IsUint64() {
-				number = strconv.AppendUint(digits[:0], value.Uint64(), spec.base)
+	lastRange := len(ranges) - 1
+
+	for i := range count {
+		for r := range ranges {
+			spec := &ranges[r]
+			urlBuf = append(urlBuf, spec.prefix...)
+			if spec.useU64 {
+				v := spec.startU64 + uint64(pos[r])
+				if spec.width == 0 {
+					if spec.base == 10 {
+						urlBuf = strconv.AppendUint(urlBuf, v, 10)
+					} else {
+						urlBuf = appendHexUint(urlBuf, v, spec.uppercase)
+					}
+				} else {
+					var number []byte
+					if spec.base == 10 {
+						number = strconv.AppendUint(digits[:0], v, 10)
+					} else {
+						number = appendHexUint(digits[:0], v, spec.uppercase)
+					}
+					for range spec.width - len(number) {
+						urlBuf = append(urlBuf, '0')
+					}
+					urlBuf = append(urlBuf, number...)
+				}
 			} else {
-				number = value.Append(digits[:0], spec.base)
-			}
-			if spec.uppercase {
-				for j, digit := range number {
-					if digit >= 'a' && digit <= 'f' {
-						number[j] = digit - 'a' + 'A'
+				offset.SetInt64(int64(pos[r]))
+				value.Add(spec.start, &offset)
+				number := value.Append(digits[:0], spec.base)
+				if spec.uppercase {
+					for j, digit := range number {
+						if digit >= 'a' && digit <= 'f' {
+							number[j] = digit - 'a' + 'A'
+						}
 					}
 				}
+				for range spec.width - len(number) {
+					urlBuf = append(urlBuf, '0')
+				}
+				urlBuf = append(urlBuf, number...)
 			}
-			url.WriteString(spec.prefix)
-			for range spec.width - len(number) {
-				url.WriteByte('0')
-			}
-			url.Write(number)
 		}
-		url.WriteString(suffix)
-		name := append(digits[:0], "扫源 "...)
-		name = strconv.AppendInt(name, int64(i+1), 10)
-		candidates[i] = Candidate{Index: i, Name: string(name), URL: url.String()}
+		urlBuf = append(urlBuf, suffix...)
+		urlEnds[i] = uint32(len(urlBuf))
+
+		nameBuf = append(nameBuf, namePrefix...)
+		nameBuf = strconv.AppendInt(nameBuf, int64(i+1), 10)
+
+		// Advance odometer from rightmost range.
+		for r := lastRange; r >= 0; r-- {
+			pos[r]++
+			if pos[r] < ranges[r].count {
+				break
+			}
+			pos[r] = 0
+		}
+	}
+
+	allURLs := unsafe.String(unsafe.SliceData(urlBuf), len(urlBuf))
+	allNames := unsafe.String(unsafe.SliceData(nameBuf), len(nameBuf))
+	uStart, nStart := 0, 0
+	nDigitLen := len(namePrefix) + 1
+	nextPow10 := 10
+	for i := range candidates {
+		if i+1 == nextPow10 {
+			nDigitLen++
+			nextPow10 *= 10
+		}
+		uEnd := int(urlEnds[i])
+		nEnd := nStart + nDigitLen
+		candidates[i] = Candidate{
+			Index: i,
+			Name:  allNames[nStart:nEnd],
+			URL:   allURLs[uStart:uEnd],
+		}
+		uStart = uEnd
+		nStart = nEnd
 	}
 	return candidates, nil
 }
@@ -199,6 +289,10 @@ func parseRange(raw string, remaining int) (templateRange, *ExpansionError) {
 
 	spec.start, _ = new(big.Int).SetString(lower, spec.base)
 	end, _ := new(big.Int).SetString(upper, spec.base)
+	if spec.start.IsUint64() && end.IsUint64() {
+		spec.startU64 = spec.start.Uint64()
+		spec.useU64 = true
+	}
 	difference := end.Sub(end, spec.start)
 	if difference.Sign() < 0 {
 		return templateRange{}, &ExpansionError{Kind: ExpansionDescendingRange, Range: raw}

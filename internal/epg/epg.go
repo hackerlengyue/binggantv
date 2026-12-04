@@ -602,7 +602,7 @@ func (m *Manager) lookupSource(ctx context.Context, client *http.Client, ch mode
 			}
 			if entry, ok := m.warmGuide(ctx, spec); ok {
 				matched, field, value := entry.match(ch)
-				if len(matched) > 0 && xmltvHasLiveOrUpcoming(ApplyTVGShift(matched, ch[model.KeyTvgShift]), day.explicit, day.date, now) {
+				if len(matched) > 0 && xmltvHasLiveOrUpcomingShifted(matched, ch[model.KeyTvgShift], day.explicit, day.date, now) {
 					attempt.IsDIYP = false
 					attempt.FromCache = true
 					attempt.MatchField, attempt.MatchValue = field, value
@@ -615,11 +615,11 @@ func (m *Manager) lookupSource(ctx context.Context, client *http.Client, ch mode
 			programs, err := m.lookupDIYPWithPreload(ctx, client, ch, spec, now, day, attempt, version, &preloaded)
 			if err == nil {
 				if !day.explicit {
-					shifted := ApplyTVGShift(programs, ch[model.KeyTvgShift])
-					if current, next := FindNowNext(shifted, now); current == nil && next == nil {
+					offset, _ := ParseTVGShift(ch[model.KeyTvgShift])
+					if current, next := FindNowNextSorted(programs, now.Add(-offset)); current == nil && next == nil {
 						if entry, ok := m.warmGuide(ctx, spec); ok {
 							matched, field, value := entry.match(ch)
-							if len(matched) > 0 && xmltvHasLiveOrUpcoming(ApplyTVGShift(matched, ch[model.KeyTvgShift]), false, day.date, now) {
+							if len(matched) > 0 && xmltvHasLiveOrUpcomingShifted(matched, ch[model.KeyTvgShift], false, day.date, now) {
 								attempt.IsDIYP = false
 								attempt.FromCache = true
 								attempt.MatchField, attempt.MatchValue = field, value
@@ -668,7 +668,7 @@ func (m *Manager) lookupSource(ctx context.Context, client *http.Client, ch mode
 			}
 			if coldPreload.tried && coldPreload.err == nil && coldPreload.entry != nil {
 				matched, field, value := coldPreload.entry.match(ch)
-				if len(matched) > 0 && (len(programs) == 0 || xmltvMatchesLookup(ApplyTVGShift(matched, ch[model.KeyTvgShift]), day.explicit, day.date, now)) {
+				if len(matched) > 0 && (len(programs) == 0 || xmltvMatchesLookupShifted(matched, ch[model.KeyTvgShift], day.explicit, day.date, now)) {
 					attempt.IsDIYP = false
 					attempt.FromCache = coldPreload.cached
 					attempt.MatchField, attempt.MatchValue = field, value
@@ -692,7 +692,7 @@ func (m *Manager) lookupSource(ctx context.Context, client *http.Client, ch mode
 			return nil, err
 		}
 		programs, field, value := entry.match(ch)
-		if len(programs) > 0 && (len(diypFallback) == 0 || xmltvMatchesLookup(ApplyTVGShift(programs, ch[model.KeyTvgShift]), day.explicit, day.date, now)) {
+		if len(programs) > 0 && (len(diypFallback) == 0 || xmltvMatchesLookupShifted(programs, ch[model.KeyTvgShift], day.explicit, day.date, now)) {
 			attempt.FromCache = cached
 			attempt.MatchField, attempt.MatchValue = field, value
 			return programs, nil
@@ -715,13 +715,10 @@ func (m *Manager) lookupSource(ctx context.Context, client *http.Client, ch mode
 			// to DIYP so a cached DIYP schedule remains reachable.
 			if entry, ok := m.warmGuide(ctx, spec); ok {
 				matched, field, value := entry.match(ch)
-				if len(matched) > 0 {
-					shifted := ApplyTVGShift(matched, ch[model.KeyTvgShift])
-					if xmltvHasLiveOrUpcoming(shifted, day.explicit, day.date, now) {
-						attempt.FromCache = true
-						attempt.MatchField, attempt.MatchValue = field, value
-						return matched, nil
-					}
+				if len(matched) > 0 && xmltvHasLiveOrUpcomingShifted(matched, ch[model.KeyTvgShift], day.explicit, day.date, now) {
+					attempt.FromCache = true
+					attempt.MatchField, attempt.MatchValue = field, value
+					return matched, nil
 				}
 			}
 			if ctx.Err() != nil {
@@ -754,7 +751,7 @@ func (m *Manager) lookupSource(ctx context.Context, client *http.Client, ch mode
 			}
 			if xmlErr == nil {
 				matched, field, value := entry.match(ch)
-				if len(matched) > 0 && (len(programs) == 0 || xmltvMatchesLookup(ApplyTVGShift(matched, ch[model.KeyTvgShift]), day.explicit, day.date, now)) {
+				if len(matched) > 0 && (len(programs) == 0 || xmltvMatchesLookupShifted(matched, ch[model.KeyTvgShift], day.explicit, day.date, now)) {
 					attempt.FromCache = cached
 					attempt.MatchField, attempt.MatchValue = field, value
 					return matched, nil
@@ -927,13 +924,9 @@ type preloadedGuideResult struct {
 	err    error
 }
 
-// lookupDIYP queries the DIYP endpoint for the lookup's civil day (now for a
-// normal lookup, the requested day for a catch-up lookup), caching each parsed
-// schedule per (URL, channel, date).
-func (m *Manager) lookupDIYP(ctx context.Context, client *http.Client, ch model.Channel, spec SourceSpec, now time.Time, day lookupDay, attempt *AttemptResult, version diypLookupVersion) ([]Programme, error) {
-	return m.lookupDIYPWithPreload(ctx, client, ch, spec, now, day, attempt, version, nil)
-}
-
+// lookupDIYPWithPreload queries the DIYP endpoint for the lookup's civil day
+// (now for a normal lookup, the requested day for a catch-up lookup), caching
+// each parsed schedule per (URL, channel, date).
 func (m *Manager) lookupDIYPWithPreload(ctx context.Context, client *http.Client, ch model.Channel, spec SourceSpec, now time.Time, day lookupDay, attempt *AttemptResult, version diypLookupVersion, preloaded *preloadedGuideResult) ([]Programme, error) {
 	candidates := diypChannelNames(ch)
 	if len(candidates) == 0 {
@@ -1128,7 +1121,7 @@ func (m *Manager) lookupDIYPWithPreload(ctx context.Context, client *http.Client
 			}
 			if guideErr == nil {
 				matched, field, value := entry.match(ch)
-				if len(matched) > 0 && xmltvHasLiveOrUpcoming(ApplyTVGShift(matched, ch[model.KeyTvgShift]), day.explicit, day.date, now) {
+				if len(matched) > 0 && xmltvHasLiveOrUpcomingShifted(matched, ch[model.KeyTvgShift], day.explicit, day.date, now) {
 					attempt.IsDIYP = false
 					attempt.FromCache = cached
 					attempt.MatchField, attempt.MatchValue = field, value
@@ -1258,24 +1251,60 @@ func programmesOnDay(programs []Programme, day time.Time) []Programme {
 
 func programmesOnDayShifted(programs []Programme, day time.Time, offset time.Duration) []Programme {
 	start, end := day.Add(-offset), addCivilDays(day, 1).Add(-offset)
-	out := make([]Programme, 0, min(len(programs), 24))
-	for i, p := range programs {
-		if p.Start.IsZero() || !p.Start.Before(end) {
-			continue
+	n := len(programs)
+	if n == 0 {
+		return make([]Programme, 0)
+	}
+	upper := sort.Search(n, func(i int) bool {
+		return !programs[i].Start.Before(end)
+	})
+	if upper == 0 {
+		return make([]Programme, 0)
+	}
+	firstInWindow := sort.Search(upper, func(i int) bool {
+		return !programs[i].Start.Before(start)
+	})
+	var preStack [8]int
+	preMatches := preStack[:0]
+	if firstInWindow > 0 {
+		lastGroupStart := firstInWindow - 1
+		lastStart := programs[lastGroupStart].Start
+		for lastGroupStart > 0 && programs[lastGroupStart-1].Start.Equal(lastStart) {
+			lastGroupStart--
 		}
-		stop := EffectiveStopSorted(programs, i)
-		if stop.IsZero() {
-			// The final open-ended row has no next start to bound it. It belongs
-			// only to the day containing its own start, otherwise it would
-			// match every future date.
-			if p.Start.Before(start) {
+		if start.After(time.Time{}) {
+			for i := 0; i < lastGroupStart; i++ {
+				if programs[i].Stop.After(start) && !programs[i].Start.IsZero() {
+					preMatches = append(preMatches, i)
+				}
+			}
+		} else {
+			for i := 0; i < lastGroupStart; i++ {
+				p := &programs[i]
+				if !p.Start.IsZero() && !p.Stop.IsZero() && p.Stop.After(start) {
+					preMatches = append(preMatches, i)
+				}
+			}
+		}
+		for i := lastGroupStart; i < firstInWindow; i++ {
+			p := &programs[i]
+			if p.Start.IsZero() {
 				continue
 			}
-		} else if !stop.After(start) {
-			continue
+			stop := EffectiveStopSorted(programs, i)
+			if !stop.IsZero() && stop.After(start) {
+				preMatches = append(preMatches, i)
+			}
 		}
-		if p.Stop.IsZero() && !stop.IsZero() && !stop.Before(end) {
-			p.Stop = stop
+	}
+	out := make([]Programme, 0, len(preMatches)+(upper-firstInWindow))
+	for _, i := range preMatches {
+		p := programs[i]
+		if p.Stop.IsZero() {
+			stop := EffectiveStopSorted(programs, i)
+			if !stop.IsZero() && !stop.Before(end) {
+				p.Stop = stop
+			}
 		}
 		if offset != 0 {
 			p.Start = p.Start.Add(offset)
@@ -1284,6 +1313,34 @@ func programmesOnDayShifted(programs []Programme, day time.Time, offset time.Dur
 			}
 		}
 		out = append(out, p)
+	}
+	for i := firstInWindow; i < upper; i++ {
+		p := &programs[i]
+		if p.Start.IsZero() {
+			continue
+		}
+		var stop time.Time
+		if !p.Stop.IsZero() {
+			if !p.Stop.After(start) {
+				continue
+			}
+		} else {
+			stop = EffectiveStopSorted(programs, i)
+			if !stop.IsZero() && !stop.After(start) {
+				continue
+			}
+		}
+		cp := *p
+		if cp.Stop.IsZero() && !stop.IsZero() && !stop.Before(end) {
+			cp.Stop = stop
+		}
+		if offset != 0 {
+			cp.Start = cp.Start.Add(offset)
+			if !cp.Stop.IsZero() {
+				cp.Stop = cp.Stop.Add(offset)
+			}
+		}
+		out = append(out, cp)
 	}
 	return out
 }
@@ -1412,17 +1469,6 @@ func EffectiveStop(programs []Programme, idx int) time.Time {
 	if !p.Stop.IsZero() {
 		return p.Stop
 	}
-	// Guides store programmes in start order, so sort.Search finds the first
-	// later start in O(log N). Verify the order first so arbitrary slices keep
-	// the documented "earliest later start" result.
-	if startsAscending(programs) {
-		if i := sort.Search(len(programs), func(i int) bool {
-			return programs[i].Start.After(p.Start)
-		}); i < len(programs) {
-			return programs[i].Start
-		}
-		return time.Time{}
-	}
 	var stop time.Time
 	for i := range programs {
 		q := &programs[i]
@@ -1505,7 +1551,8 @@ func FindNowNextSorted(programs []Programme, now time.Time) (current *Programme,
 
 // EffectiveStopSorted is EffectiveStop for programmes sorted ascending by Start.
 // It skips the full ascending-order verification EffectiveStop performs for
-// arbitrary slices, so an open-ended programme resolves its end in O(log N).
+// arbitrary slices, so an open-ended programme resolves its end in O(1) for
+// distinct starts and O(log N) when duplicate starts exist.
 func EffectiveStopSorted(programs []Programme, idx int) time.Time {
 	if idx < 0 || idx >= len(programs) {
 		return time.Time{}
@@ -1514,10 +1561,18 @@ func EffectiveStopSorted(programs []Programme, idx int) time.Time {
 	if !p.Stop.IsZero() {
 		return p.Stop
 	}
-	if i := sort.Search(len(programs), func(i int) bool {
-		return programs[i].Start.After(p.Start)
-	}); i < len(programs) {
-		return programs[i].Start
+	next := idx + 1
+	if next >= len(programs) {
+		return time.Time{}
+	}
+	if programs[next].Start.After(p.Start) {
+		return programs[next].Start
+	}
+	rest := programs[next:]
+	if i := sort.Search(len(rest), func(i int) bool {
+		return rest[i].Start.After(p.Start)
+	}); i < len(rest) {
+		return rest[i].Start
 	}
 	return time.Time{}
 }

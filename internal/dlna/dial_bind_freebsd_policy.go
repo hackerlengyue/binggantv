@@ -30,15 +30,6 @@ import (
 // directly by tests on any Unix; dial_bind_freebsd.go supplies the routing
 // socket and SO_SETFIB syscalls used in production.
 
-// freeBSDEgressFIB selects the FIB whose route for dst egresses ifaceIndex.
-// routeEgress performs the per-FIB routing-socket lookup. A lookup error for
-// one FIB does not stop the scan; the first FIB that routes dst out the
-// interface wins. No such FIB (or no usable lookup at all) fails closed.
-func freeBSDEgressFIB(ifaceIndex int, dst netip.Addr, fibs int,
-	routeEgress func(fib int, dst netip.Addr) (int, error)) (int, error) {
-	return freeBSDEgressFIBVerified(ifaceIndex, dst, fibs, routeEgress, nil)
-}
-
 // freeBSDEgressFIBVerified additionally requires every eligible next hop in
 // the selected FIB to use ifaceIndex. FreeBSD equal-cost multipath routes keep
 // several next-hop entries for one prefix, while a destination-only RTM_GET
@@ -122,22 +113,6 @@ func freeBSDEgressAmbiguity(fib int, dst netip.Addr, ifaceIndex int, candidates 
 	}
 	return fmt.Errorf("freebsd egress: FIB %d has multiple eligible next hops for %s (%v), cannot prove egress through interface index %d",
 		fib, dst, candidates, ifaceIndex)
-}
-
-// freeBSDDialControl builds the dialer Control callback that enforces egress
-// through device. setFIB applies SO_SETFIB to the socket and bind applies the
-// source address; both are injected so the enforcement order and fail-closed
-// behaviour are testable without a FreeBSD host.
-//
-// net.Dialer binds dialer.LocalAddr itself after Control returns, so the
-// callback must not bind again when a pinned source mirrors that LocalAddr: a
-// second bind on an already-bound socket fails with EINVAL on the BSD kernel.
-// Only a dynamically selected source (no dialer.LocalAddr) is bound here.
-func freeBSDDialControl(device net.Interface, addrs []net.Addr, pinned netip.Addr,
-	fibs int, routeEgress func(fib int, dst netip.Addr) (int, error),
-	setFIB func(fd int, fib int) error, bind func(fd int, source netip.Addr, ifIndex int) error,
-) func(network, address string, raw syscall.RawConn) error {
-	return freeBSDDialControlVerified(device, addrs, pinned, fibs, routeEgress, nil, setFIB, bind)
 }
 
 // freeBSDDialControlVerified additionally proves that every eligible next hop

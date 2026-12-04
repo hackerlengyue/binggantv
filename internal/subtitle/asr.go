@@ -569,23 +569,6 @@ func removeTombstonedDir(dir string) error {
 	return nil
 }
 
-// errASRTombstoneMissing reports that a path queued for deletion no longer
-// carries its tombstone, so an unlocked sweep must leave it alone: the live
-// path may already have been reused by a fresh model install.
-var errASRTombstoneMissing = errors.New("ASR tombstone marker is missing")
-
-// removeTombstonedDirIfMarked is a defensive variant of removeTombstonedDir
-// retained for tests. Production cleanup never calls it on a live path outside
-// asrDirMu: the tombstone check and the recursive removal below are not atomic
-// across processes, so a second process could vacate and reinstall the path in
-// between. Live paths are moved to a private reap name under the lock instead.
-func removeTombstonedDirIfMarked(dir string) error {
-	if !isRegularFileLstat(filepath.Join(dir, asrDeletePendingMarker)) {
-		return errASRTombstoneMissing
-	}
-	return removeTombstonedDir(dir)
-}
-
 // newASRReapPath returns a unique unused sibling path for a vacated model
 // directory. PID plus the per-process sequence is unique among live processes;
 // the existence check also skips leftovers of a previous process that had the
@@ -1058,17 +1041,6 @@ func asrLatestPinRecordForPathLocked(clean string) *asrPinRecord {
 		return nil
 	}
 	return records[len(records)-1]
-}
-
-// clearASRPinsForPathLocked drops every acquisition and the count recorded for
-// clean. Callers must hold asrDirMu.
-func clearASRPinsForPathLocked(clean string) {
-	for id, rec := range asrPinRecords {
-		if rec != nil && rec.writtenPath == clean {
-			delete(asrPinRecords, id)
-		}
-	}
-	delete(asrPinnedDirs, clean)
 }
 
 // captureASRPinRecordLocked snapshots the object a session is about to open.
@@ -1595,25 +1567,6 @@ func (rec *asrPinRecord) pinIdentity(isLink bool) (asrPinIdentity, bool) {
 	return asrPinIdentity{}, false
 }
 
-// markDeferredCleanupLocked records that a pinned model path must be deleted
-// once its last pin is released. The model-root OS lock is acquired first, so
-// the on-disk occupant is verified against the identity captured at pin time
-// and the marker is written before any process-local deferred state claims the
-// model is gone. A replacement published while this call waited for the lock is
-// never marked: the pin belongs to the previous occupant. Directories carry an
-// in-directory tombstone; flat weights carry an identity-bearing sidecar so a
-// later unpin can tell the queued weight apart from a replacement. Callers must
-// hold asrDirMu and must not hold the model-root lock.
-func markDeferredCleanupLocked(cand string) error {
-	clean := canonicalPath(cand)
-	if clean == "" {
-		return nil
-	}
-	return withASRFlatLock(filepath.Dir(clean), func() error {
-		return markDeferredCleanupRootLocked(clean)
-	})
-}
-
 // pinnedDescendantsMatchLocked reports whether an active pin still describes
 // the directory or an intact descendant. A descendant must match both its own
 // captured occupant and its own captured ancestor identity. Stale pins alone
@@ -1835,16 +1788,6 @@ func hasDeletePendingMarkerAt(path string) bool {
 	return false
 }
 
-// asrDeletionPendingLocked reports whether the regular sidecar at sidecar is a
-// marker this code can act on for weightPath: the exact legacy marker, or a
-// versioned marker whose recorded identity still describes the live weight.
-// Mere file existence is not enough. A corrupt, unreadable, non-regular or
-// mismatched sidecar authorizes no deletion, so it must not hide an otherwise
-// intact model from the catalog or the backend.
-func asrDeletionPendingLocked(weightPath, sidecar string) bool {
-	return asrSidecarMarkerStateLocked(weightPath, sidecar) == asrDeletionMarkerValid
-}
-
 // removeDeferredPathLocked finishes a deletion that was deferred while a model
 // path was pinned. It never deletes an unmarked path: a second process can reap
 // a queued model and publish a replacement install at the exact same name, and
@@ -2008,29 +1951,6 @@ func removeDeferredFlatPathLocked(clean string) {
 	if keepDeferred {
 		asrDeferredCleanup[clean] = true
 	}
-}
-
-// deleteFlatASRWeightLocked deletes one explicitly requested flat model file
-// (a whisper weight or a pointer file) and its deletion sidecar under the
-// cross-process flat lock. Pin state and target existence are re-checked while
-// the lock is held, so a concurrent publication or pin cannot be interleaved
-// with the unlink. Callers must hold asrDirMu.
-func deleteFlatASRWeightLocked(clean string) error {
-	lockErr := withASRFlatLock(filepath.Dir(clean), func() error {
-		return deleteFlatASRWeightUnderLock(clean)
-	})
-	if lockErr != nil {
-		// Derive the deferred flag from the marker that is actually on disk.
-		// A publisher that finished while this delete waited has already
-		// installed a fresh weight and removed its marker; that install must
-		// not be hidden as uninstalled.
-		if isRegularFileLstat(clean + asrDeletePendingMarker) {
-			asrDeferredCleanup[clean] = true
-		} else {
-			delete(asrDeferredCleanup, clean)
-		}
-	}
-	return lockErr
 }
 
 // validateExistingASRDeletionMarker fails closed when the sidecar already at
@@ -3930,10 +3850,6 @@ func weightFileMatches(sizes map[string]int64, path string) bool {
 		return info.Size() == recorded
 	}
 	return true
-}
-
-func regularWeightFile(dir, path string) bool {
-	return weightFileMatches(readASRCompleteSizes(dir), path)
 }
 
 func writeASRCompleteMarker(modelDir string) error {

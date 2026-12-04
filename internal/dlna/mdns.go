@@ -176,12 +176,6 @@ func mdnsLocalAddrAllowed(iface ssdpInterface, local netip.Addr, scopedToIface b
 	return scopedToIface || iface.ip == [4]byte{}
 }
 
-// mdnsLookupA performs the bounded A-record query for host without peer-IP
-// filtering.
-func mdnsLookupA(ctx context.Context, host string, interfaces []ssdpInterface) ([]netip.Addr, error) {
-	return mdnsLookupPeer(ctx, host, PeerLink{}, interfaces)
-}
-
 // mdnsLookupPeer performs the bounded A-record query for host. When link
 // carries a valid peer IPv4 address, it continues reading bounded responses (and
 // remaining interfaces when unscoped) until a valid response verifies the

@@ -130,11 +130,6 @@ func validateUserProxyHostInternal(host string) (string, error) {
 	return unwrapped, nil
 }
 
-func validateUserProxyHost(host string) error {
-	_, err := normalizeAndValidateUserProxyHost(host)
-	return err
-}
-
 // validateUserProxyPort validates UserProxy.Port, which APTV keeps as a nullable String
 // (Ch. 3.4): an empty port is legal and means the protocol default (HTTP 80, HTTPS 443,
 // SOCKS5 1080), resolved by the connection layer. Any non-empty value must be a plain
@@ -1447,14 +1442,22 @@ func (s *Store) ReorderConfigs(orderedIDs []string) error {
 }
 
 // ReorderFavorites transactionally persists seq values matching orderedKeys.
+// Rows whose seq already matches their target position are skipped via
+// `AND seq != ?` (matching ReorderConfigs), and a single prepared statement is
+// reused across all keys.
 func (s *Store) ReorderFavorites(orderedKeys []string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
+	stmt, err := tx.Prepare(`UPDATE favorites SET seq = ? WHERE key = ? AND seq != ?`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
 	for i, k := range orderedKeys {
-		if _, err := tx.Exec(`UPDATE favorites SET seq = ? WHERE key = ?`, i, k); err != nil {
+		if _, err := stmt.Exec(i, k, i); err != nil {
 			return err
 		}
 	}

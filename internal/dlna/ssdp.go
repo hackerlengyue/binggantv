@@ -1876,15 +1876,6 @@ func autoIPFromIP(ip net.IP) (netip.Addr, bool) {
 	return addr.Unmap(), true
 }
 
-// discoveryAllowsAutoIP reports whether this scan selected an interface that
-// actually carries an Auto-IP address. That is the condition that confines the
-// link-local exemption to a DHCP-less network instead of opening it globally.
-func discoveryAllowsAutoIP(interfaces []ssdpInterface) bool {
-	return slices.ContainsFunc(interfaces, func(iface ssdpInterface) bool {
-		return iface.autoIPLocalAddr(netip.Addr{}).IsValid()
-	})
-}
-
 // discoveryPeerAllowed is the packet-source policy for one discovery scan. An
 // Auto-IP sender is accepted only when the scan selected an Auto-IP interface;
 // every other sender keeps the general DLNA host rule, which continues to
@@ -2291,23 +2282,6 @@ func (iface ssdpInterface) autoIPLocalMatch(peer, localAddr netip.Addr) (bool, i
 	return matched, bestBits
 }
 
-// fetchDiscoveredDescriptions fetches every renderer in one description.
-//
-// peer is the LAN host the discovery packet came from and is never nil for a
-// candidate produced by a scan: the description, every redirect it leads to,
-// and every control URL it publishes must all name that same host. A forged
-// LOCATION or controlURL therefore cannot steer this host at an unrelated
-// service.
-//
-// A LOCATION or service URL may name the renderer by hostname (a DHCP name or
-// an mDNS .local name). Such a name is only accepted after the bounded resolver
-// maps it exclusively to the announcing peer, and the description request is
-// then dialed to that verified peer address with the hostname kept in the HTTP
-// Host header and the TLS ServerName.
-func fetchDiscoveredDescriptions(ctx context.Context, client *http.Client, location string, peer net.IP, allowLoopback bool) ([]Device, error) {
-	return fetchDiscoveredDescriptionsForLink(ctx, client, location, legacyPeerLink(peer), allowLoopback)
-}
-
 func fetchDiscoveredDescriptionsForLink(ctx context.Context, client *http.Client, location string, link PeerLink, allowLoopback bool) ([]Device, error) {
 	var verifier *lanPeerVerifier
 	if link.IsValid() {
@@ -2526,21 +2500,6 @@ type lanPeerVerifier struct {
 	hostnames     map[string]bool
 }
 
-func newLANPeerVerifier(ctx context.Context, peer net.IP, allowLoopback, allowAutoIP bool) *lanPeerVerifier {
-	var link PeerLink
-	if addr, ok := netip.AddrFromSlice(peer.To4()); ok {
-		link = PeerLink{Addr: addr.Unmap(), AutoIP: allowAutoIP}
-	}
-	return &lanPeerVerifier{
-		ctx:           ctx,
-		peer:          peer,
-		link:          link,
-		allowLoopback: allowLoopback,
-		allowAutoIP:   allowAutoIP,
-		hostnames:     make(map[string]bool),
-	}
-}
-
 func newLANPeerVerifierForLink(ctx context.Context, link PeerLink, allowLoopback bool) *lanPeerVerifier {
 	return &lanPeerVerifier{
 		ctx:           ctx,
@@ -2569,31 +2528,11 @@ func (v *lanPeerVerifier) allowed(target *url.URL) bool {
 	return verdict
 }
 
-// verifyLANPeerURL is the uncached form of lanPeerVerifier.allowed.
-func verifyLANPeerURL(ctx context.Context, parsed *url.URL, peer net.IP, allowLoopback, allowAutoIP bool) bool {
-	return newLANPeerVerifier(ctx, peer, allowLoopback, allowAutoIP).allowed(parsed)
-}
-
 // lanPeerSystemGrace is the head start the system resolver gets for a .local
 // hostname before the pure-Go mDNS lookup launches concurrently, preventing a
 // slow system resolver from starving the mDNS fallback under the shared
 // lanPeerLookupTimeout budget.
 const lanPeerSystemGrace = 100 * time.Millisecond
-
-// hostnameResolvesOnlyToPeer proves through the bounded resolver, or the
-// bounded mDNS fallback for a .local name, that host names the announcing
-// peer. The announcing IPv4 address must be one of the answers, every other
-// answer must stay on the local network, and a loopback or cloud-metadata
-// answer rejects the whole name. Dual-stack renderers also publish IPv6
-// addresses; those do not disqualify the name because only the announcing IPv4
-// peer is ever dialed.
-func hostnameResolvesOnlyToPeer(ctx context.Context, host string, peer net.IP) bool {
-	peerAddr, ok := netip.AddrFromSlice(peer.To4())
-	if !ok {
-		return false
-	}
-	return hostnameResolvesOnlyToPeerLink(ctx, host, PeerLink{Addr: peerAddr.Unmap()})
-}
 
 func hostnameResolvesOnlyToPeerLink(ctx context.Context, host string, link PeerLink) bool {
 	if !link.Addr.IsValid() {

@@ -54,7 +54,6 @@ var (
 
 const (
 	mpvEventIDStartFile      = 6
-	mpvFormatString          = 1
 	mpvFormatFlag            = 3
 	mpvFormatInt64           = 4
 	mpvFormatNode            = 6

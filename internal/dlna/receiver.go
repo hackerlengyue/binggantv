@@ -2320,18 +2320,6 @@ func (run *receiverRun) positionInfoLocked() string {
 // request pin a megabyte in every subsequent GetMediaInfo response.
 const maxStoredMetadataBytes = 8192
 
-// isXMLWhitespace reports whether data consists solely of XML 1.0 whitespace
-// characters (SP 0x20, HTAB 0x09, LF 0x0A, CR 0x0D). Unlike strings.TrimSpace,
-// it rejects Unicode whitespace such as NEL (U+0085) and NBSP (U+00A0).
-func isXMLWhitespace(data []byte) bool {
-	for _, b := range data {
-		if b != 0x20 && b != 0x09 && b != 0x0A && b != 0x0D {
-			return false
-		}
-	}
-	return true
-}
-
 // trimXMLWhitespace trims leading and trailing XML 1.0 whitespace only.
 func trimXMLWhitespace(s string) string {
 	return strings.Trim(s, " \t\r\n")

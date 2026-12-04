@@ -529,22 +529,6 @@ var deepLinkConfirmationHeaders = map[string]struct{}{
 	"cookie":        {},
 }
 
-// deepLinkForbiddenHeaders are dropped from ConfigDeepLink.Headers at the parser boundary.
-var deepLinkForbiddenHeaders = map[string]struct{}{
-	"host":                {},
-	"authorization":       {},
-	"proxy-authorization": {},
-	"cookie":              {},
-	"content-length":      {},
-	"transfer-encoding":   {},
-	"connection":          {},
-	"keep-alive":          {},
-	"proxy-connection":    {},
-	"te":                  {},
-	"trailer":             {},
-	"upgrade":             {},
-}
-
 // IsDeepLinkHardForbiddenHeader reports whether a header is unconditionally
 // rejected by deep-link parsing even after recipient confirmation.
 func IsDeepLinkHardForbiddenHeader(name string) bool {
@@ -566,15 +550,6 @@ func sanitizeDeepLinkHeaderValue(v string) string {
 		return ""
 	}
 	return strings.Trim(v, " ")
-}
-
-// sanitizeDeepLinkHeaders filters a deep-link header block, keeping at most
-// maxDeepLinkHeaders well-formed lines and maxDeepLinkHeaderBytes bytes. Lines with an invalid
-// name or value, control bytes, or one of deepLinkForbiddenHeaders are dropped whole rather
-// than rewritten, so a rejected line never leaves a fragment behind.
-func sanitizeDeepLinkHeaders(raw string) string {
-	safe, _ := sanitizeDeepLinkHeadersWithSensitive(raw)
-	return safe
 }
 
 func sanitizeDeepLinkHeadersWithSensitive(raw string) (string, string) {

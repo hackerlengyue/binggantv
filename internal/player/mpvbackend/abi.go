@@ -88,7 +88,6 @@ const mpvRenderUpdateFrame = 1
 // mpv_event_id values (mpv/client.h).
 const (
 	mpvEventIDNone           = 0
-	mpvEventIDLogMessage     = 2
 	mpvEventIDEndFile        = 7
 	mpvEventIDFileLoaded     = 8
 	mpvEventIDPropertyChange = 22

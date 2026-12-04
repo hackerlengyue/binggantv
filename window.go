@@ -2904,16 +2904,6 @@ func (a *app) releasePlayerNativeSurface(surf nativePlayerSurface) {
 	})
 }
 
-// closePlayerNativeSurfaceOffUIThread detaches the player's in-process engine
-// on the UI thread and releases it through the backend-appropriate path: an
-// appleplayer engine closes synchronously (main-thread-only), while libmpv's
-// blocking Stop/Close runs on a tracked background goroutine. The surface
-// reference is cleared before any release starts, so reopening the player
-// immediately builds a fresh engine instead of racing the old one's teardown.
-func (a *app) closePlayerNativeSurfaceOffUIThread() {
-	a.releasePlayerNativeSurface(a.detachPlayerNativeSurface())
-}
-
 func (m *windowManager) handlePlayerWindowClosed(win *mygo.Window) {
 	m.mu.Lock()
 	closedPlayer := m.playerWin == win

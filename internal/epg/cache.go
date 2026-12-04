@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -522,34 +523,6 @@ func (m *Manager) lockCacheDirectory() (func(), error) {
 	return func() {
 		unlockFile()
 		rw.Unlock()
-	}, nil
-}
-
-// rlockCacheDirectory acquires the shared process-local and cross-process
-// advisory lock for m.cacheDir so readers observe an atomic (guide, sidecars)
-// pair across Managers and processes. It fails closed on lock acquisition error.
-func (m *Manager) rlockCacheDirectory() (func(), error) {
-	if m.cacheDir == "" {
-		return func() {}, nil
-	}
-	rw := cacheDirMutex(m.cacheDir)
-	rw.RLock()
-	var (
-		unlockFile func()
-		err        error
-	)
-	if m.testLockCacheDir != nil {
-		unlockFile, err = m.testLockCacheDir(m.cacheDir, true)
-	} else {
-		unlockFile, err = rlockCacheDir(m.cacheDir)
-	}
-	if err != nil {
-		rw.RUnlock()
-		return nil, err
-	}
-	return func() {
-		unlockFile()
-		rw.RUnlock()
 	}, nil
 }
 
@@ -1074,23 +1047,39 @@ func (m *Manager) HasFreshCacheForChannel(specs []SourceSpec, ch model.Channel, 
 // returns (freshInMemory, matched): freshInMemory is true when a fresh,
 // hop-allowed copy of key already lives in memory (so the caller knows not to
 // let an unparsed disk stat override a known channel/day mismatch).
-func xmltvMatchesLookup(programs []Programme, explicit bool, day, now time.Time) bool {
-	if explicit {
-		return hasProgrammeOnDay(programs, civilDayStart(day, day.Location()))
-	}
-	current, next := FindNowNext(programs, now)
-	return current != nil || next != nil || hasProgrammeOnDay(programs, civilDayStart(now, now.Location()))
+func xmltvMatchesLookupShifted(programs []Programme, tvgShift string, explicit bool, day, now time.Time) bool {
+	offset, _ := ParseTVGShift(tvgShift)
+	return xmltvMatchesLookupOffset(programs, offset, explicit, day, now)
 }
 
-// xmltvHasLiveOrUpcoming reports whether programs can satisfy a warm-cache
-// shortcut without probing DIYP: an explicit-date lookup requires a programme
-// on that day, whereas a live lookup requires a current or upcoming programme
-// so finished-only XMLTV rows do not suppress a live DIYP schedule.
-func xmltvHasLiveOrUpcoming(programs []Programme, explicit bool, day, now time.Time) bool {
+func xmltvMatchesLookupOffset(programs []Programme, offset time.Duration, explicit bool, day, now time.Time) bool {
 	if explicit {
-		return hasProgrammeOnDay(programs, civilDayStart(day, day.Location()))
+		d := civilDayStart(day, day.Location())
+		return hasProgrammeInInterval(programs, d.Add(-offset), addCivilDays(d, 1).Add(-offset))
 	}
-	current, next := FindNowNext(programs, now)
+	current, next := FindNowNextSorted(programs, now.Add(-offset))
+	if current != nil || next != nil {
+		return true
+	}
+	today := civilDayStart(now, now.Location())
+	return hasProgrammeInInterval(programs, today.Add(-offset), addCivilDays(today, 1).Add(-offset))
+}
+
+// xmltvHasLiveOrUpcomingShifted reports whether programs can satisfy a
+// warm-cache shortcut without probing DIYP: an explicit-date lookup requires a
+// programme on that day, whereas a live lookup requires a current or upcoming
+// programme so finished-only XMLTV rows do not suppress a live DIYP schedule.
+func xmltvHasLiveOrUpcomingShifted(programs []Programme, tvgShift string, explicit bool, day, now time.Time) bool {
+	offset, _ := ParseTVGShift(tvgShift)
+	return xmltvHasLiveOrUpcomingOffset(programs, offset, explicit, day, now)
+}
+
+func xmltvHasLiveOrUpcomingOffset(programs []Programme, offset time.Duration, explicit bool, day, now time.Time) bool {
+	if explicit {
+		d := civilDayStart(day, day.Location())
+		return hasProgrammeInInterval(programs, d.Add(-offset), addCivilDays(d, 1).Add(-offset))
+	}
+	current, next := FindNowNextSorted(programs, now.Add(-offset))
 	return current != nil || next != nil
 }
 
@@ -1102,7 +1091,10 @@ func (m *Manager) hasFreshMemoryGuide(spec SourceSpec, ch model.Channel, key str
 		return false, false
 	}
 	age := now.Sub(entry.guide.LoadedAt)
-	hops := maps.Clone(entry.nativeHops)
+	var hops map[string]string
+	if len(entry.nativeHops) > 0 {
+		hops = maps.Clone(entry.nativeHops)
+	}
 	stripped := entry.hopsStripped
 	m.mu.Unlock()
 	if age >= maxAge || age >= ttl {
@@ -1115,8 +1107,7 @@ func (m *Manager) hasFreshMemoryGuide(spec SourceSpec, ch model.Channel, key str
 		return true, true
 	}
 	programs, _, _ := entry.match(ch)
-	programs = ApplyTVGShift(programs, ch[model.KeyTvgShift])
-	return true, xmltvHasLiveOrUpcoming(programs, explicit, day, now)
+	return true, xmltvHasLiveOrUpcomingShifted(programs, ch[model.KeyTvgShift], explicit, day, now)
 }
 
 // The on-disk timestamp is wall time. A file dated after a clock rollback
@@ -1342,21 +1333,67 @@ func hasProgrammeOnDay(programs []Programme, day time.Time) bool {
 }
 
 func hasProgrammeInInterval(programs []Programme, start, end time.Time) bool {
-	for i, p := range programs {
-		if p.Start.IsZero() || !p.Start.Before(end) {
+	n := len(programs)
+	if n == 0 {
+		return false
+	}
+	// Programmes are sorted ascending by Start, so any programme starting at or
+	// after end cannot overlap [start, end).
+	upper := sort.Search(n, func(i int) bool {
+		return !programs[i].Start.Before(end)
+	})
+	if upper == 0 {
+		return false
+	}
+	firstInWindow := sort.Search(upper, func(i int) bool {
+		return !programs[i].Start.Before(start)
+	})
+	// Check programmes starting inside [start, end) first: the common hit path
+	// finishes in O(log N) on the very first element.
+	for i := firstInWindow; i < upper; i++ {
+		p := &programs[i]
+		if p.Start.IsZero() {
 			continue
 		}
-		stop := EffectiveStopSorted(programs, i)
-		if stop.IsZero() {
-			// A final open-ended row only overlaps the interval containing its
-			// own start; without this bound it would match every later day.
-			if p.Start.Before(start) {
-				continue
+		if p.Stop.IsZero() {
+			stop := EffectiveStopSorted(programs, i)
+			if stop.IsZero() || stop.After(start) {
+				return true
 			}
-		} else if !stop.After(start) {
 			continue
 		}
-		return true
+		if p.Stop.After(start) {
+			return true
+		}
+	}
+	// Otherwise check programmes that started before start for an overnight or
+	// multi-day carryover extending past start. Only the last distinct start
+	// group before start can have an open-ended EffectiveStopSorted > start.
+	if firstInWindow == 0 {
+		return false
+	}
+	lastStart := programs[firstInWindow-1].Start
+	inLastGroup := true
+	for i := firstInWindow - 1; i >= 0; i-- {
+		p := &programs[i]
+		if p.Start.IsZero() {
+			continue
+		}
+		if inLastGroup && !p.Start.Equal(lastStart) {
+			inLastGroup = false
+		}
+		if !p.Stop.IsZero() {
+			if p.Stop.After(start) {
+				return true
+			}
+			continue
+		}
+		if inLastGroup {
+			stop := EffectiveStopSorted(programs, i)
+			if !stop.IsZero() && stop.After(start) {
+				return true
+			}
+		}
 	}
 	return false
 }
@@ -2074,28 +2111,13 @@ func (m *Manager) readDiskWithLive(ctx context.Context, spec SourceSpec, key str
 	return guide, hops, inspection.stripped, false
 }
 
-// commitDiskLocked publishes a completed download. The caller serializes the
-// call (it must not hold m.mu, which is not needed for disk work). The cached
-// guide and its hop sidecar stay paired and non-destructive: if publishing the
-// guide fails after updating the hop sidecar, the previous hop sidecar is
-// restored so disk state never pairs an old guide with new hop metadata.
-func (m *Manager) commitDiskLocked(key, pending, sourceURL string, hops map[string]string) {
-	m.diskMu.Lock()
-	defer m.diskMu.Unlock()
-	m.publishCacheFilesLocked(key, pending, sourceURL, hops, false)
-}
-
-// prepareHopsForDisk converts live native proxy hops into the disk .hops
+// prepareHopsForDiskLive converts live native proxy hops into the disk .hops
 // contract and checks spec.ValidateHops BEFORE any disk lock or pendingDisk
 // state is held. Guides whose live hop URLs had userinfo, query strings or
 // fragments stripped stay memory-only unless spec.ValidateHopsCanonicalOnly
 // explicitly declares that ValidateHops ignores them. The reported stripped
 // flag records that the persisted routes lost URL components and is written
 // into the sidecar so a caller without the same opt-in can refuse them.
-func prepareHopsForDisk(spec SourceSpec, hops map[string]string) (clean map[string]string, stripped bool, ok bool) {
-	return prepareHopsForDiskLive(spec, hops, nil)
-}
-
 func prepareHopsForDiskLive(spec SourceSpec, hops map[string]string, liveCheck func() bool) (clean map[string]string, stripped bool, ok bool) {
 	cleanHops, wasStripped, safe := hopsForDisk(hops, spec.ValidateHopsCanonicalOnly)
 	if !safe {
@@ -2467,39 +2489,13 @@ func (m *Manager) removeDiskFile(path string) error {
 	return removeCacheFile(path)
 }
 
-// purgeLegacyHopsEntry removes a disk entry whose .hops or .hops.bak sidecar is
-// legacy, corrupt, unreadable, oversized, or violates the disk contract. The
-// guide file is deleted FIRST; policy sidecars are removed ONLY after guide
-// removal succeeds (or the guide is already absent) so a crash or blocked guide
-// delete can never expose an unvalidated guide. In-memory invalidation drops
-// only stale disk-backed entries while preserving active in-flight loads so an
-// ordinary download replacing the legacy entry still publishes cleanly.
-//
-// The whole mutation is serialized against every other Manager using the same
-// directory (and, through the lock file, other processes), so a replacement
-// published by another Manager cannot slip between guide removal and sidecar
-// removal. Every removal is additionally bound to the file identity observed at
-// inspection time: a file that was replaced in the meantime belongs to a newer
-// publication and is never deleted.
-func (m *Manager) purgeLegacyHopsEntry(key string) {
-	if m.cacheDir == "" {
-		return
-	}
-	m.diskMu.Lock()
-	defer m.diskMu.Unlock()
-	unlockDir, err := m.lockCacheDirectory()
-	if err != nil {
-		return
-	}
-	defer unlockDir()
-	m.purgeLegacyHopsEntryLocked(key)
-}
-
-// tryPurgeLegacyHopsEntry is purgeLegacyHopsEntry for foreground probes and
-// disk reads that must never wait. When the mutation lock or the directory lock
-// is busy — including another reader holding it shared while it parses — the
-// purge is deferred and the caller reports a miss immediately. The entry still
-// fails closed until a later attempt finds the locks free.
+// tryPurgeLegacyHopsEntry removes a disk entry whose .hops or .hops.bak sidecar
+// is legacy, corrupt, unreadable, oversized, or violates the disk contract for
+// foreground probes and disk reads that must never wait. When the mutation lock
+// or the directory lock is busy — including another reader holding it shared
+// while it parses — the purge is deferred and the caller reports a miss
+// immediately. The entry still fails closed until a later attempt finds the
+// locks free.
 func (m *Manager) tryPurgeLegacyHopsEntry(key string) {
 	if m.cacheDir == "" {
 		return
@@ -3086,21 +3082,6 @@ func (m *Manager) stageGuideCacheFile(path string) string {
 	return ""
 }
 
-// hopsSidecarBytes projects the size of the hop sidecar a commit for spec will
-// write. The metadata is finalized by the request itself, so this is a
-// reservation only: publishCacheFilesLocked measures the exact bytes before it
-// publishes. A route that gains hops mid-request can therefore only make the
-// commit more conservative, never over-budget. A secret-bearing route, or one
-// whose validator disagrees with the disk contract, writes no sidecar at all
-// and reserves nothing.
-func hopsSidecarBytes(spec SourceSpec) int64 {
-	if spec.NativeHops == nil {
-		return 0
-	}
-	n, _ := hopsSidecarBytesForSnapshot(spec, spec.NativeHops(), nil)
-	return n
-}
-
 func hopsSidecarBytesForSnapshot(spec SourceSpec, rawHops map[string]string, liveCheck func() bool) (int64, bool) {
 	if len(rawHops) == 0 {
 		return 0, true
@@ -3344,14 +3325,10 @@ func (m *Manager) DeleteCacheEntry(key string) error {
 	return m.removeCacheFilesLocked(key)
 }
 
-// invalidateEntry forgets one cache key in memory and removes its disk files
-// as one serialized mutation. The disk write/cleanup lock is acquired before
-// m.mu and held through file removal, so a lookup that starts after the
+// invalidateEntryContext forgets one cache key in memory and removes its disk
+// files as one serialized mutation. The disk write/cleanup lock is acquired
+// before m.mu and held through file removal, so a lookup that starts after the
 // generation bump cannot reload the file being deleted.
-func (m *Manager) invalidateEntry(key string) {
-	_ = m.invalidateEntryContext(context.Background(), key)
-}
-
 func (m *Manager) invalidateEntryContext(ctx context.Context, key string) error {
 	if err := m.lockDiskMuContext(ctx); err != nil {
 		return err

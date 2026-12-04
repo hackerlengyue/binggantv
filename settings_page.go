@@ -2386,29 +2386,6 @@ var settingsProbeStats struct {
 // next frame instead of after settingsProbeTTL (Agy #2 P0-7).
 var asrCatalogRev atomic.Uint64
 
-func resetSettingsProbeStats() {
-	settingsProbeStats.preview.Store(0)
-	settingsProbeStats.epg.Store(0)
-	settingsProbeStats.epgEntries.Store(0)
-	settingsProbeStats.ffmpeg.Store(0)
-	settingsProbeStats.lanIP.Store(0)
-}
-
-func settingsProbeSnapshot() (previewN, epgN, ffmpegN int64) {
-	return settingsProbeStats.preview.Load(), settingsProbeStats.epg.Load(), settingsProbeStats.ffmpeg.Load()
-}
-
-// settingsProbeEPGEntriesCount reports how many times the EPG cache directory has really
-// been listed for the per-source rows (as opposed to served from the probe cache).
-func settingsProbeEPGEntriesCount() int64 {
-	return settingsProbeStats.epgEntries.Load()
-}
-
-// settingsProbeLANIPCount reports how many times LocalLANIPv4 has really been queried.
-func settingsProbeLANIPCount() int64 {
-	return settingsProbeStats.lanIP.Load()
-}
-
 // settingsProbeCache memoizes Settings' expensive disk/PATH/network probes. It lives in
 // the window root element state (ui.Local), so it is scoped to one Settings window,
 // closes when that window closes, and never leaks between app instances or testers.
@@ -2869,21 +2846,6 @@ func (p *settingsProbeCache) punctuationModel(now time.Time, rev uint64) subtitl
 	spec := p.punctSpec
 	p.mu.Unlock()
 	return spec
-}
-
-// invalidateASRModels forces the next asrModels call to re-scan the catalog, but keeps
-// the previous snapshot in place: clearing asrSpecs here made the very next frame render
-// an empty model list with a ghost punctuation row and a "0 / 0" summary while the new
-// background scan was still running (BUG-040). Only asrLoaded/asrAt and the current
-// revision are dropped, which is what makes asrModels launch a fresh scan.
-func (p *settingsProbeCache) invalidateASRModels() {
-	p.mu.Lock()
-	p.asrGen++
-	p.asrInFlight = false
-	p.asrLoaded = false
-	p.asrAt = time.Time{}
-	p.asrPendingRev = 0
-	p.mu.Unlock()
 }
 
 // invalidateASRModelsNow drops both the scan schedule and the cached snapshot. It is the
@@ -4692,10 +4654,6 @@ func (a *app) importBackupFromPathWithSelection(path string, mode store.BackupRe
 	return nil
 }
 
-func (a *app) exportBackupDialogAsync() {
-	a.exportBackupDialogAsyncWithSelection(a.effectiveBackupSelection())
-}
-
 func (a *app) exportBackupDialogAsyncWithSelection(sel store.BackupSelection) {
 	lang := a.settings.language
 	tr := func(s string) string { return i18n.T(lang, s) }
@@ -4819,53 +4777,6 @@ func (a *app) pickBackupForRestoreAsync(mode store.BackupRestoreMode) {
 			return
 		}
 		complete(inPath, counts, "")
-	}()
-}
-
-func (a *app) importBackupDialogAsync(mode store.BackupRestoreMode) {
-	a.importBackupDialogAsyncWithSelection(mode, a.effectiveBackupSelection())
-}
-
-func (a *app) importBackupDialogAsyncWithSelection(mode store.BackupRestoreMode, sel store.BackupSelection) {
-	lang := a.settings.language
-	tr := func(s string) string { return i18n.T(lang, s) }
-	if a.backupBusy {
-		return
-	}
-	st := a.store
-	if st == nil {
-		a.setNotice(tr("恢复备份失败：数据存储未初始化"), true)
-		return
-	}
-	a.backupBusy = true
-	// Same parent rule as the export sheet: the Settings window, not Main
-	// (Codex sign-off P1).
-	win := a.settingsWindow()
-	title := tr("选择备份文件（合并导入）")
-	if mode == store.BackupRestoreReplace {
-		title = tr("选择备份文件（覆盖还原）")
-	}
-	filterName := tr("JSON 备份文件")
-	go func() {
-		paths, err := backupOpenDialog(mygo.OpenDialogOptions{
-			Parent: win,
-			Title:  title,
-			Filters: []mygo.FileFilter{
-				{Name: filterName, Extensions: []string{"json"}},
-			},
-		})
-		if err != nil {
-			a.dispatchTo(winScopeSettings, func() {
-				a.backupBusy = false
-				a.setNotice(tr("打开文件对话框失败"), true)
-			})
-			return
-		}
-		if len(paths) == 0 || strings.TrimSpace(paths[0]) == "" {
-			a.dispatchTo(winScopeSettings, func() { a.backupBusy = false })
-			return
-		}
-		a.importBackupFromPathAsync(st, paths[0], mode, lang, sel)
 	}()
 }
 
@@ -5353,10 +5264,6 @@ func (a *app) runTrackedWebDAVUpload(ctx context.Context, st *store.Store, clien
 	return true, store.UploadWebDAVBackup(ctx, client, cfg, data)
 }
 
-func (a *app) runTrackedBackupExport(st *store.Store, outPath string) (accepted bool, writeErr error) {
-	return a.runTrackedBackupExportWithSelection(st, outPath, store.AllBackupSections())
-}
-
 func (a *app) runTrackedBackupExportWithSelection(st *store.Store, outPath string, sel store.BackupSelection) (accepted bool, writeErr error) {
 	if !a.beginStoreWrite() {
 		return false, nil
@@ -5388,10 +5295,6 @@ func (a *app) restoreBackupWithSelection(st *store.Store, raw []byte, mode store
 		a.discardStalePendingPlaybackProgress(nextEpoch)
 	}
 	return summary, err
-}
-
-func (a *app) runTrackedBackupImport(st *store.Store, inPath string, mode store.BackupRestoreMode) (accepted bool, summary store.BackupRestoreSummary, readErr error, importErr error) {
-	return a.runTrackedBackupImportWithSelection(st, inPath, mode, store.AllBackupSections())
 }
 
 func (a *app) runTrackedBackupImportWithSelection(st *store.Store, inPath string, mode store.BackupRestoreMode, sel store.BackupSelection) (accepted bool, summary store.BackupRestoreSummary, readErr error, importErr error) {

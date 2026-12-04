@@ -172,10 +172,6 @@ func isRemoteTarget(s string) bool {
 	return isRemoteStreamURL(s) || isDeepLinkURL(s)
 }
 
-func isLocalTarget(s string) bool {
-	return !isRemoteTarget(s)
-}
-
 // uncHostOfLocalPath returns the server from a UNC path, including shareless
 // paths, extended paths (\\?\UNC), and device namespace paths (\\.\UNC).
 // Namespace paths that do not name UNC report no host; uncShareHost tells them

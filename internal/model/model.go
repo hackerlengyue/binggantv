@@ -827,7 +827,11 @@ func ReconcileRefreshedEntryIDs(prev, next []Channel) {
 
 // IsIPv6 reports whether the channel's URL host is a literal IPv6 address (including scoped zone IDs).
 func (ch Channel) IsIPv6() bool {
-	u, err := url.Parse(ch.URL())
+	raw := ch.URL()
+	if strings.IndexByte(raw, '[') < 0 {
+		return false
+	}
+	u, err := url.Parse(raw)
 	if err != nil {
 		return false
 	}

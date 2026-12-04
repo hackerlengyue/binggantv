@@ -644,17 +644,6 @@ func normalizeWindowsExePath(p string) string {
 	return strings.ToLower(prefix + strings.Join(cleaned, `\`))
 }
 
-func windowsExeBaseName(p string) string {
-	norm := normalizeWindowsExePath(p)
-	if norm == "" {
-		return ""
-	}
-	if idx := strings.LastIndexByte(norm, '\\'); idx >= 0 {
-		return norm[idx+1:]
-	}
-	return norm
-}
-
 func sameWindowsExePath(a, b string) bool {
 	na := normalizeWindowsExePath(a)
 	nb := normalizeWindowsExePath(b)

@@ -77,12 +77,6 @@ type appLinkProbes struct {
 	quickSeq     uint64
 }
 
-// addProbeView carries a link probe together with the probe sequence that produced it.
-type addProbeView struct {
-	probe modalLinkProbe
-	seq   uint64
-}
-
 // playlistSnifferCache is the bounded per-app Smart Add sniffer cache. Entries are keyed by
 // transport policy (direct, a named/custom proxy URL, or the captured system-proxy policy),
 // never by *http.Client pointer: a managed system-proxy client keeps the same pointer even
@@ -155,15 +149,10 @@ func (a *app) playlistSnifferForPolicyKey(key string, client *http.Client) *sour
 	})
 }
 
-// playlistSnifferForPolicyKeyLazy is playlistSnifferForPolicyKey with deferred
-// client construction: buildClient runs only when the policy is not cached yet.
-func (a *app) playlistSnifferForPolicyKeyLazy(key string, buildClient func() (*http.Client, func())) *source.PlaylistSniffer {
-	return a.playlistSnifferForPolicyKeyValidated(key, "", nil, buildClient)
-}
-
-// playlistSnifferForPolicyKeyValidated is playlistSnifferForPolicyKeyLazy with
-// optional drift validation (used by system-proxy snapshots so a drifted native
-// proxy never caches or replays another route's classification).
+// playlistSnifferForPolicyKeyValidated returns the cached sniffer for key with
+// deferred client construction and optional drift validation (used by
+// system-proxy snapshots so a drifted native proxy never caches or replays
+// another route's classification).
 func (a *app) playlistSnifferForPolicyKeyValidated(key, probeURL string, cacheValid func(string) bool, buildClient func() (*http.Client, func())) *source.PlaylistSniffer {
 	cache := a.playlistSnifferCache()
 	var driftedCleanup func()
@@ -274,15 +263,6 @@ func (a *app) playlistSnifferPolicyRoute(cfg *model.Config, probeURL string) (st
 	default:
 		return "direct", nil
 	}
-}
-
-// playlistSnifferPolicyKey names the transport policy a probe through cfg will use. Two
-// probes share a sniffer only when they share the effective route: the system-proxy
-// snapshot's transport key changes with the OS/env policy, so a moved proxy invalidates
-// the cached classification instead of replaying it.
-func (a *app) playlistSnifferPolicyKey(cfg *model.Config, probeURL string) string {
-	key, _ := a.playlistSnifferPolicyRoute(cfg, probeURL)
-	return key
 }
 
 // playlistSnifferForRequest returns the sniffer a probe through cfg uses. For the
@@ -655,26 +635,6 @@ func (a *app) quickLinkProbeSnapshot() modalLinkProbe {
 	return probe
 }
 
-// playlistSniffer returns the sniffer bound to the app-wide proxy policy. It must be called
-// on the UI thread: building it resolves the app's proxy-aware HTTP client (effectiveHTTPClient
-// updates the pooled managed client), and sniffing itself may then run on a worker.
-func (a *app) playlistSniffer() *source.PlaylistSniffer {
-	var client *http.Client
-	if c, err := a.effectiveHTTPClient(); err == nil {
-		client = c
-	}
-	probe := strings.TrimSpace(a.quickPlayURL)
-	return a.playlistSnifferForRequest(nil, probe, client)
-}
-
-// playlistSnifferForClient keeps the Round 59 per-*http.Client isolation contract for direct
-// callers (notably tests), but stores the instance in the same bounded per-app cache so no
-// client pointer can be retained without limit. Production call sites key by transport policy
-// through playlistSnifferForPolicyKey instead.
-func (a *app) playlistSnifferForClient(client *http.Client) *source.PlaylistSniffer {
-	return a.playlistSnifferForPolicyKey(fmt.Sprintf("client:%p", client), client)
-}
-
 // isExtensionlessHTTPURL reports whether raw is an HTTP(S) URL whose path carries no file
 // extension, so its kind cannot be told from the address alone and must be sniffed.
 func isExtensionlessHTTPURL(raw string) bool {
@@ -688,26 +648,6 @@ func isExtensionlessHTTPURL(raw string) bool {
 		return false
 	}
 	return path.Ext(u.Path) == ""
-}
-
-// isSubscriptionListURL reports whether raw's path extension names a list format that is
-// never a single live stream (.m3u / .txt). .m3u8 is deliberately excluded: an HLS media
-// playlist is a perfectly normal single channel.
-func isSubscriptionListURL(raw string) bool {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Host == "" {
-		return false
-	}
-	switch strings.ToLower(u.Scheme) {
-	case "http", "https":
-	default:
-		return false
-	}
-	switch strings.ToLower(path.Ext(u.Path)) {
-	case ".m3u", ".txt":
-		return true
-	}
-	return false
 }
 
 // smartAddDispatchScope covers every surface the config form can be rendered on: the
@@ -5581,10 +5521,6 @@ func (a *app) submitSingleChannel() {
 	if a.commitAddedChannelToConfig(cur, ch) {
 		a.closeAddChannelModal()
 	}
-}
-
-func (a *app) submitFavoriteChannel(favCh model.Channel) bool {
-	return a.submitFavoriteChannelWithCompletion(favCh, func() {})
 }
 
 func (a *app) submitFavoriteChannelWithCompletion(favCh model.Channel, onAdded func()) bool {

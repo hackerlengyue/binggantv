@@ -1175,10 +1175,6 @@ func probeMedia(ctx context.Context, ffprobe string, streamURL *url.URL, userAge
 	return probeMediaWithProxyOpts(ctx, ffprobe, streamURL, userAgent, headers, "", false, rtspOverTCP)
 }
 
-func probeMediaWithProxy(ctx context.Context, ffprobe string, streamURL *url.URL, userAgent string, headers map[string]string, proxyURL string, rtspOverTCP bool) (ProbeMetadata, error) {
-	return probeMediaWithProxyOpts(ctx, ffprobe, streamURL, userAgent, headers, proxyURL, false, rtspOverTCP)
-}
-
 // scanProbeOptions carries the scan policy that is not part of the standalone probe API.
 type scanProbeOptions struct {
 	proxyURL           string

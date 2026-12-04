@@ -3,75 +3,10 @@
 package dlna
 
 import (
-	"fmt"
 	"net"
 	"net/netip"
 	"syscall"
 )
-
-// bindDialerToInterfaceAddresses pins every connection opened by dialer to the
-// interface described by device and addrs by binding the socket's source to an
-// address assigned to that interface. Platforms without a per-socket interface
-// option (FreeBSD) use this: the kernel routes a connection opened with a
-// source address through the interface that owns that address, and no root
-// privilege is required. When the dialer already carries a source address (the
-// peer link's local address), it must belong to the interface and net's own
-// bind is left in place. Otherwise the source is selected for the socket's
-// family inside the Control callback and bound before connect. Binding fails
-// closed when the interface carries no address of the dialed family or the
-// requested source belongs to a different interface.
-func bindDialerToInterfaceAddresses(dialer *net.Dialer, device net.Interface, addrs []net.Addr) {
-	deviceName := device.Name
-	if deviceName == "" {
-		deviceName = fmt.Sprintf("index %d", device.Index)
-	}
-	previous := dialer.Control
-	// Resolve a wildcard LocalAddr to a concrete interface address before the
-	// Control callback is installed. net.Dialer binds LocalAddr itself after
-	// Control returns, so a second bind inside Control would fail with EINVAL.
-	// When LocalAddr has an empty IP (e.g. &net.TCPAddr{Port: p}), its address
-	// family is unknown until Dial knows the destination; capture the requested
-	// port and clear LocalAddr so Control performs the single family-matched
-	// bind.
-	resolveWildcardDialerSource(dialer, device, addrs)
-	localPort := extractEmptyIPLocalPort(dialer)
-	dialer.Control = func(network, address string, raw syscall.RawConn) error {
-		if previous != nil {
-			if err := previous(network, address, raw); err != nil {
-				return err
-			}
-		}
-		if pinned := dialerLocalIP(dialer); pinned.IsValid() {
-			if !interfaceCarriesAddr(addrs, pinned) {
-				return fmt.Errorf("peer dial source %s does not belong to egress interface %q", pinned, deviceName)
-			}
-			return nil
-		}
-		remote := parseDialControlAddr(address)
-		ipv6 := ipv6SocketNetwork(network)
-		if remote.IsValid() {
-			ipv6 = !remote.Is4()
-		}
-		source, ok := interfaceSourceAddr(addrs, remote, ipv6)
-		if !ok {
-			family := "IPv4"
-			if ipv6 {
-				family = "IPv6"
-			}
-			return fmt.Errorf("bind peer dialer to interface %q: no %s address on the interface", deviceName, family)
-		}
-		var bindErr error
-		if err := raw.Control(func(fd uintptr) {
-			bindErr = syscall.Bind(int(fd), sockaddrForSourcePort(source, device.Index, localPort))
-		}); err != nil {
-			return err
-		}
-		if bindErr != nil {
-			return fmt.Errorf("bind peer dialer to interface %q (%s): %w", deviceName, source, bindErr)
-		}
-		return nil
-	}
-}
 
 // dialerLocalIP returns the source address a dialer is already pinned to, or
 // the zero Addr when it has none (or only a port).
@@ -274,12 +209,6 @@ func extractEmptyIPLocalPort(dialer *net.Dialer) int {
 		}
 	}
 	return 0
-}
-
-// sockaddrForSource builds a bind address for source, scoping link-local IPv6
-// addresses to the interface index.
-func sockaddrForSource(source netip.Addr, ifIndex int) syscall.Sockaddr {
-	return sockaddrForSourcePort(source, ifIndex, 0)
 }
 
 // sockaddrForSourcePort builds a bind address for source and port, scoping

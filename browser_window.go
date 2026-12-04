@@ -463,12 +463,6 @@ func (a *app) closeBrowserRuntime() {
 	browserStates.Delete(a)
 }
 
-// cleanupBrowserState is the window-closed hook: it is closeBrowserRuntime under the name
-// window.go's OnClosed handler expects.
-func (a *app) cleanupBrowserState() {
-	a.closeBrowserRuntime()
-}
-
 // closeBrowserWindow closes the native window through the shared hook, falling back to the
 // attached host window when no window manager is present.
 func (a *app) closeBrowserWindow() {
@@ -574,18 +568,11 @@ func (st *browserWindowState) hasTabLocked(tab *browserTab) bool {
 	return false
 }
 
-// viewCurrent reports whether tab still shows the page view created as generation viewGen. Every
-// WebView callback and every asynchronous drain result asks before it changes tab state: Home
-// destroys the view (nil and a new generation), and a replacement view is another generation, so
-// an answer that was queued by the old page is dropped instead of restoring its URL or refilling
-// the collector.
-func (st *browserWindowState) viewCurrent(tab *browserTab, wv *mygo.WebView, viewGen uint64) bool {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	return st.viewCurrentLocked(tab, wv, viewGen)
-}
-
-// viewCurrentLocked is viewCurrent with st.mu held.
+// viewCurrentLocked reports whether tab still shows the page view created as generation viewGen,
+// with st.mu held. Every WebView callback and asynchronous drain result asks before changing tab
+// state: Home destroys the view (nil and a new generation), and a replacement view is another
+// generation, so an answer queued by the old page is dropped instead of restoring its URL or
+// refilling the collector.
 func (st *browserWindowState) viewCurrentLocked(tab *browserTab, wv *mygo.WebView, viewGen uint64) bool {
 	return !st.closed && st.hasTabLocked(tab) && tab.webView == wv && tab.viewGen == viewGen
 }
@@ -1170,29 +1157,6 @@ func (h browserFindHooks) boundedTimeout() time.Duration {
 	return browserFindFallbackTimeout
 }
 
-func (h browserFindHooks) stopBounded(wv *mygo.WebView) {
-	if h.stop == nil {
-		return
-	}
-	done := make(chan struct{}, 1)
-	go func() {
-		h.stop(wv)
-		done <- struct{}{}
-	}()
-	timer := time.NewTimer(h.boundedTimeout())
-	defer timer.Stop()
-	select {
-	case <-done:
-	case <-timer.C:
-	}
-}
-
-// browserStopFindBounded clears one page's find highlights without letting a stalled renderer
-// hold the find mutex: the cleanup is abandoned after the same bound as a search.
-func browserStopFindBounded(wv *mygo.WebView) {
-	captureBrowserFindHooks().stopBounded(wv)
-}
-
 // browserFocusView returns keyboard focus to the live page.
 var browserFocusView = func(wv *mygo.WebView) {
 	if wv != nil && !wv.IsDestroyed() {
@@ -1772,17 +1736,6 @@ func (a *app) applyBrowserDrainResult(st *browserWindowState, res browserDrainRe
 		tab.snifferAckID = res.drain.BatchID
 	}
 	return added, true
-}
-
-// ingestSniffedJSON classifies and adds streams to the tab's collector.
-func (a *app) ingestSniffedJSON(st *browserWindowState, tab *browserTab, rawJSON, pageURL, pageTitle, userAgent string) int {
-	if tab == nil {
-		return 0
-	}
-	streams := browser.ParseSniffedJSON(rawJSON, pageURL, pageTitle, userAgent)
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	return browserAddSniffedStreamsLocked(tab, streams)
 }
 
 func browserAddSniffedStreamsLocked(tab *browserTab, streams []browser.SniffedStream) int {
@@ -3741,10 +3694,6 @@ func (st *browserWindowState) pruneBrowserFindViewLocked(wv *mygo.WebView) {
 		st.findCancel = nil
 		st.findWaitView = nil
 	}
-}
-
-func (st *browserWindowState) flushBrowserFindStops() {
-	st.flushBrowserFindStopsWith(captureBrowserFindHooks())
 }
 
 func (st *browserWindowState) flushBrowserFindStopsWith(hooks browserFindHooks) {
@@ -5773,12 +5722,6 @@ func browserHandoffTargetHost(raw string) string {
 	return u.Hostname()
 }
 
-// browserHandoffOriginHost is the origin host the playback session opens
-// upstream: the fusion video leg when present, the stream URL otherwise.
-func browserHandoffOriginHost(ch model.Channel) string {
-	return browserHandoffTargetHost(browserHandoffOriginTarget(ch))
-}
-
 // browserCookieStoreTreatsUnsetSameSiteAsNone is true on macOS/darwin, where
 // Foundation's NSHTTPCookie.sameSitePolicy is nil for both omitted SameSite
 // and SameSite=None, causing MyGo to export both as "none" regardless of
@@ -5990,18 +5933,6 @@ func (a *app) clearBrowserHandoffCookies() {
 	ex.browserCookies, ex.browserCookieKey = nil, ""
 }
 
-// retainBrowserHandoffCookies keeps the ephemeral jar only for the channel it
-// was captured for; switching channels drops it.
-func (a *app) retainBrowserHandoffCookies(ch model.Channel) {
-	ex := a.playerExtra()
-	if ex.browserCookies == nil {
-		return
-	}
-	if ex.browserCookieKey != browserHandoffChannelKey(ch) {
-		ex.browserCookies, ex.browserCookieKey = nil, ""
-	}
-}
-
 // browserHandoffCookieJarFor returns the ephemeral jar when it belongs to ch.
 func (a *app) browserHandoffCookieJarFor(ch model.Channel) *browserPlaybackCookieJar {
 	ex := a.playerExtra()
@@ -6012,15 +5943,6 @@ func (a *app) browserHandoffCookieJarFor(ch model.Channel) *browserPlaybackCooki
 		return nil
 	}
 	return ex.browserCookies
-}
-
-// browserBuiltinHandoffFailed reports whether a browser→player handoff reached the built-in
-// player and failed before returning. openPlayerChannelBuiltin always bumps loadReqID while it
-// replaces the session, so an unchanged ID means the handoff never got there: an external launch
-// (IINA) is asynchronous and cannot be confirmed at this point. A reached attempt clears loadErr
-// before loading, so an error left behind belongs to this handoff.
-func (a *app) browserBuiltinHandoffFailed(loadReqID uint64) bool {
-	return a.player.loadReqID != loadReqID && strings.TrimSpace(a.player.loadErr) != ""
 }
 
 // browserPlaybackTicket identifies one Play action of the built-in browser.

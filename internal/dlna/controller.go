@@ -1936,12 +1936,6 @@ func (c *Controller) beginCast(ctx context.Context, status CastStatus, cancel co
 	return c.beginLocked(status, cancel), c.externalTeardownDone, nil
 }
 
-func (c *Controller) begin(status CastStatus, cancel context.CancelFunc) uint64 {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.beginLocked(status, cancel)
-}
-
 func (c *Controller) beginLocked(status CastStatus, cancel context.CancelFunc) uint64 {
 	c.stopping = nil
 	if c.cancelRequest != nil {

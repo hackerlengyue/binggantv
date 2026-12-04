@@ -109,9 +109,3 @@ func resolveEgressInterface(iface string, ifIndex int) (*net.Interface, error) {
 	}
 	return device, nil
 }
-
-// freeBSDBindSource binds the interface's source address, scoping link-local
-// IPv6 sources to the interface index.
-func freeBSDBindSource(fd int, source netip.Addr, ifIndex int) error {
-	return syscall.Bind(fd, sockaddrForSource(source, ifIndex))
-}

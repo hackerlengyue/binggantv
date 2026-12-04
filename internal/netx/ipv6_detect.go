@@ -130,11 +130,15 @@ func (d *IPv6Detector) HasIPv6(ctx context.Context, rawURL string) bool {
 	if d == nil {
 		return false
 	}
-	if IsIPv6LiteralURL(rawURL) {
-		return true
+	rawHost := ipv6HostFromURL(rawURL)
+	if rawHost == "" {
+		return false
+	}
+	if addr, err := netip.ParseAddr(rawHost); err == nil {
+		return addr.Is6() && !addr.Is4In6()
 	}
 
-	host := ipv6NormalizeHost(ipv6HostFromURL(rawURL))
+	host := ipv6NormalizeHost(rawHost)
 	if host == "" {
 		return false
 	}
@@ -150,7 +154,7 @@ func (d *IPv6Detector) HasIPv6(ctx context.Context, rawURL string) bool {
 	for {
 		d.mu.Lock()
 		d.defaultsLocked()
-		if has, known := d.cachedValueLocked(host); known {
+		if has, known, _ := d.cachedValueLocked(host); known {
 			d.mu.Unlock()
 			return has
 		}
@@ -239,49 +243,57 @@ func (d *IPv6Detector) CachedHasIPv6Until(rawURL string) (hasIPv6 bool, known bo
 	if d == nil {
 		return false, false, time.Time{}
 	}
-	if IsIPv6LiteralURL(rawURL) {
-		return true, true, time.Time{}
+	rawHost := ipv6HostFromURL(rawURL)
+	if rawHost == "" {
+		return false, false, time.Time{}
+	}
+	if addr, err := netip.ParseAddr(rawHost); err == nil {
+		return addr.Is6() && !addr.Is4In6(), true, time.Time{}
 	}
 
-	host := ipv6NormalizeHost(ipv6HostFromURL(rawURL))
+	host := ipv6NormalizeHost(rawHost)
 	if host == "" {
 		return false, false, time.Time{}
 	}
-	if _, err := netip.ParseAddr(host); err == nil {
-		return false, true, time.Time{}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		return addr.Is6() && !addr.Is4In6(), true, time.Time{}
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.defaultsLocked()
-	hasIPv6, known = d.cachedValueLocked(host)
-	return hasIPv6, known, d.cache[host].expires
+	return d.cachedValueLocked(host)
 }
 
 // cachedValueLocked returns a fresh cached answer, evicting an expired entry.
-func (d *IPv6Detector) cachedValueLocked(host string) (bool, bool) {
+func (d *IPv6Detector) cachedValueLocked(host string) (bool, bool, time.Time) {
 	now := d.now()
 	entry, ok := d.cache[host]
 	if !ok {
-		return false, false
+		return false, false, time.Time{}
 	}
 	if !now.Before(entry.expires) {
 		delete(d.cache, host)
-		return false, false
+		return false, false, time.Time{}
 	}
-	return entry.hasIPv6, true
+	return entry.hasIPv6, true, entry.expires
 }
 
-// storeResultLocked inserts an answer, first purging expired entries and then,
-// when still at capacity, evicting the entry closest to expiry.
+// storeResultLocked inserts an answer, purging expired entries and evicting the
+// entry closest to expiry only when adding a new key would reach capacity.
 func (d *IPv6Detector) storeResultLocked(host string, hasIPv6 bool, ttl time.Duration) {
 	now := d.now()
-	d.evictLocked(now)
+	if _, exists := d.cache[host]; !exists && len(d.cache) >= d.maxEntries {
+		d.evictLocked(now)
+	}
 	d.cache[host] = ipv6CacheEntry{hasIPv6: hasIPv6, expires: now.Add(ttl)}
 }
 
 // evictLocked drops expired entries and shrinks the cache below maxEntries so
 // the following insert cannot exceed the bound.
 func (d *IPv6Detector) evictLocked(now time.Time) {
+	if len(d.cache) < d.maxEntries {
+		return
+	}
 	for host, entry := range d.cache {
 		if !now.Before(entry.expires) {
 			delete(d.cache, host)
@@ -344,6 +356,12 @@ func ipv6HostFromURL(rawURL string) string {
 	s := strings.TrimSpace(rawURL)
 	if s == "" {
 		return ""
+	}
+
+	// Zero-alloc fast path for common http(s)://host[:port]/... URLs without
+	// brackets, userinfo, percent escapes, or control bytes.
+	if host, ok := fastHTTPURLHost(s); ok {
+		return host
 	}
 
 	if u, err := url.Parse(s); err == nil && u.Host != "" {
@@ -417,6 +435,68 @@ func ipv6LiteralHost(authority string) string {
 		return ""
 	}
 	return addr.String()
+}
+
+// fastHTTPURLHost extracts the hostname from a plain http:// or https:// URL
+// without calling url.Parse. Any non-trivial syntax (brackets, userinfo,
+// percent escapes, control bytes, non-numeric port) returns ("", false) so the
+// caller falls back to full url.Parse + IPv6 literal handling.
+func fastHTTPURLHost(s string) (string, bool) {
+	var rest string
+	switch {
+	case len(s) > 7 && strings.EqualFold(s[:7], "http://"):
+		rest = s[7:]
+	case len(s) > 8 && strings.EqualFold(s[:8], "https://"):
+		rest = s[8:]
+	default:
+		return "", false
+	}
+	authEnd := len(rest)
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		if c == '/' || c == '?' || c == '#' {
+			authEnd = i
+			break
+		}
+	}
+	// Verify tail has no control bytes or invalid percent escapes that would
+	// cause url.Parse to fail.
+	for i := authEnd; i < len(rest); i++ {
+		c := rest[i]
+		if c < 0x20 || c == 0x7f || c == '%' {
+			return "", false
+		}
+	}
+	auth := rest[:authEnd]
+	if auth == "" {
+		return "", false
+	}
+	colon := -1
+	for i := 0; i < len(auth); i++ {
+		c := auth[i]
+		if c <= ' ' || c >= 0x7f || c == '@' || c == '[' || c == ']' || c == '%' || c == '\\' {
+			return "", false
+		}
+		if c == ':' {
+			if colon >= 0 {
+				return "", false
+			}
+			colon = i
+		}
+	}
+	host := auth
+	if colon >= 0 {
+		host = auth[:colon]
+		for i := colon + 1; i < len(auth); i++ {
+			if auth[i] < '0' || auth[i] > '9' {
+				return "", false
+			}
+		}
+	}
+	if host == "" || len(host) > 253 {
+		return "", false
+	}
+	return host, true
 }
 
 // validIPv6Host rejects empty, over-long and URL-delimiter-bearing hostnames.

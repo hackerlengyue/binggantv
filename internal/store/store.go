@@ -408,13 +408,6 @@ func Open(dbPath string) (*Store, error) {
 	return openStore(dbPath, true)
 }
 
-// openUnchecked opens a database without running PRAGMA quick_check(1). It is unexported
-// and reserved for test fixtures that need to verify whether SQLite open+init alone would
-// touch a damaged data page.
-func openUnchecked(dbPath string) (*Store, error) {
-	return openStore(dbPath, false)
-}
-
 func openStore(dbPath string, verify bool) (*Store, error) {
 	if strings.TrimSpace(dbPath) == "" {
 		return nil, errors.New("empty db path")
@@ -2978,11 +2971,26 @@ func (s *Store) DeleteFavorites(keys []string) (int, error) {
 	}
 	defer tx.Rollback()
 
+	const deleteFavoritesChunkSize = 500
 	deleted := 0
-	for _, k := range uniq {
-		res, err := tx.Exec(`DELETE FROM favorites WHERE key = ?`, k)
+	args := make([]any, 0, min(len(uniq), deleteFavoritesChunkSize))
+	var queryBuf strings.Builder
+	for start := 0; start < len(uniq); start += deleteFavoritesChunkSize {
+		chunk := uniq[start:min(start+deleteFavoritesChunkSize, len(uniq))]
+		queryBuf.Reset()
+		queryBuf.WriteString(`DELETE FROM favorites WHERE key IN (`)
+		args = args[:0]
+		for i, k := range chunk {
+			if i > 0 {
+				queryBuf.WriteByte(',')
+			}
+			queryBuf.WriteByte('?')
+			args = append(args, k)
+		}
+		queryBuf.WriteByte(')')
+		res, err := tx.Exec(queryBuf.String(), args...)
 		if err != nil {
-			return 0, fmt.Errorf("delete favorite %s: %w", k, err)
+			return 0, fmt.Errorf("delete favorites: %w", err)
 		}
 		n, err := res.RowsAffected()
 		if err != nil {

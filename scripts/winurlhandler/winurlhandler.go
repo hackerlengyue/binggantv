@@ -37,12 +37,9 @@ import (
 // capture and restore logic compiles and is testable on every platform; the
 // Windows backend preserves the exact type and raw bytes.
 const (
-	typeSZ       uint32 = 1  // REG_SZ
-	typeExpandSZ uint32 = 2  // REG_EXPAND_SZ
-	typeBinary   uint32 = 3  // REG_BINARY
-	typeDWORD    uint32 = 4  // REG_DWORD
-	typeMultiSZ  uint32 = 7  // REG_MULTI_SZ
-	typeQWORD    uint32 = 11 // REG_QWORD
+	typeSZ       uint32 = 1 // REG_SZ
+	typeExpandSZ uint32 = 2 // REG_EXPAND_SZ
+	typeDWORD    uint32 = 4 // REG_DWORD
 )
 
 const (

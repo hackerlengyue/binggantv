@@ -1175,18 +1175,6 @@ func keyboardVolumeStep(current, ceiling float64, unityStop bool) (next float64,
 	}
 }
 
-// nextPlayerZoomPreset cycles a zoom factor through playerZoomPresets; a value
-// between presets snaps to the next larger one.
-func nextPlayerZoomPreset(zoom float64) float64 {
-	zoom = player.NormalizeVideoTransform(player.VideoTransform{Zoom: zoom}).Zoom
-	for _, preset := range playerZoomPresets {
-		if preset > zoom+1e-9 {
-			return preset
-		}
-	}
-	return playerZoomPresets[0]
-}
-
 // renderPlayerChannelZapOSD paints the numeric channel-entry pill: the typed
 // digits, the resolved channel preview (or "无对应频道") and a countdown bar.
 // A failed commit lingers for a moment after the buffer was cleared so the

@@ -679,27 +679,6 @@ func (a *app) cueTranslationEnabled() bool {
 	return a.player.subtitleMode == 3 || (a.player.subtitleMode == 1 && a.settings.enableSubTranslation)
 }
 
-// subtitleCueIndex returns the index of the cue p points into cues, or -1. A
-// binary search over Start narrows the candidates; an unsorted slice falls
-// back to a linear identity scan.
-func subtitleCueIndex(cues []subtitle.Cue, p *subtitle.Cue) int {
-	if p == nil || len(cues) == 0 {
-		return -1
-	}
-	lo := sort.Search(len(cues), func(i int) bool { return cues[i].Start >= p.Start })
-	for i := lo; i < len(cues) && cues[i].Start == p.Start; i++ {
-		if &cues[i] == p {
-			return i
-		}
-	}
-	for i := range cues {
-		if &cues[i] == p {
-			return i
-		}
-	}
-	return -1
-}
-
 // Embedded-track extraction emits one cue at a time. Publishing each cue as
 // its own UI dispatch repainted the player once per cue (thousands of times
 // for a feature-length track); the batcher coalesces them.

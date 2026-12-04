@@ -120,13 +120,6 @@ func (o strictXMLOptions) check(value string) error {
 	return nil
 }
 
-// parseStrictXML parses and validates one complete XML document. A UTF-8 BOM
-// is not part of the XML grammar: callers that accept one must strip exactly
-// one before parsing, so a doubled or misplaced BOM is rejected here.
-func parseStrictXML(src []byte) (*strictXMLDocument, error) {
-	return parseStrictXMLWithOptions(src, strictXMLOptions{})
-}
-
 func parseStrictXMLWithOptions(src []byte, opts strictXMLOptions) (*strictXMLDocument, error) {
 	if !utf8.Valid(src) {
 		return nil, errors.New("document is not valid UTF-8")

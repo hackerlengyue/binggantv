@@ -456,24 +456,6 @@ func HasExtendedM3UHeader(prefix []byte, atEOF bool) bool {
 	return atEOF
 }
 
-// hasPendingExtendedM3UHeader reports whether prefix begins with the complete
-// #EXTM3U signature followed only by horizontal whitespace: a header line that
-// is still waiting for its terminator. The next byte (or EOF) decides whether
-// HasExtendedM3UHeader accepts the line or the body carries junk after the
-// signature.
-func hasPendingExtendedM3UHeader(prefix []byte) bool {
-	rest, ok := bytes.CutPrefix(prefix, []byte(hlsSignature))
-	if !ok {
-		return false
-	}
-	for _, c := range rest {
-		if c != ' ' && c != '\t' {
-			return false
-		}
-	}
-	return true
-}
-
 // maxGzipHLSPlaylistBytes bounds the decompressed prefix inspected for an HLS
 // signature. It matches the same-origin proxy's playlist budget, so a manifest
 // preceded by a long whitespace prelude is classified exactly like the

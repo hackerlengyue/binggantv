@@ -1615,13 +1615,6 @@ func evictLocalVideoSizeCache(paths ...string) {
 	}
 }
 
-// resetLocalVideoSizeCache clears every memoized label (used by tests).
-func resetLocalVideoSizeCache() {
-	localVideoSizeMu.Lock()
-	defer localVideoSizeMu.Unlock()
-	localVideoSizeCache = map[string]localVideoSizeEntry{}
-}
-
 // pruneLocalVideoSizeCache drops entries for paths that left the local video
 // history. An in-flight probe loses ownership when its entry is removed.
 func (a *app) pruneLocalVideoSizeCache() {

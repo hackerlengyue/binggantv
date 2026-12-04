@@ -675,14 +675,6 @@ func (t *pinPoolTransport) roundTripPinned(link PeerLink, req *http.Request) (*h
 	return resp, nil
 }
 
-// entryFor returns the pooled entry for link, creating it when needed and
-// evicting the least recently used entry beyond the cap.
-func (t *pinPoolTransport) entryFor(link PeerLink) *pinnedTransportEntry {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.entryLocked(link)
-}
-
 func (t *pinPoolTransport) acquireEntry(link PeerLink) *pinnedTransportEntry {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -1477,10 +1469,6 @@ func (e soapElement) childText(local string) string {
 func (c *Client) transportService(ctx context.Context, endpoint, serviceType, action, argumentXML string) error {
 	_, err := c.call(ctx, endpoint, avTransportServiceOrDefault(serviceType), action, instanceZero+argumentXML)
 	return err
-}
-
-func (c *Client) render(ctx context.Context, endpoint, action, argumentXML string) error {
-	return c.renderService(ctx, endpoint, renderingControlType, action, argumentXML)
 }
 
 func (c *Client) renderService(ctx context.Context, endpoint, serviceType, action, argumentXML string) error {

@@ -25,6 +25,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 	"weak"
 
 	"github.com/egoist/mygo"
@@ -712,12 +713,6 @@ func nativePlayerEngineDisplayName(engine string) string {
 	}
 }
 
-// subtitleFontSizes returns the caption font sizes for the current playback
-// surface, honoring the dedicated fullscreen sizes when the player is fullscreen.
-func (a *app) subtitleFontSizes() (main, orig float32) {
-	return a.subtitleFontSizesForFullscreen(a.player.fullScreen)
-}
-
 func (a *app) subtitleFontSizesForFullscreen(isFullscreen bool) (main, orig float32) {
 	mainRaw, origRaw := a.settings.subMainFontSize, a.settings.subOrigFontSize
 	if isFullscreen {
@@ -983,6 +978,65 @@ func hasRemoteOrSnapshotProvenance(ch model.Channel) bool {
 	return false
 }
 
+func (a *app) favoriteLookupIndex() *pagesFavLookupIndex {
+	n := len(a.favorites)
+	if n == 0 {
+		return nil
+	}
+	first, last := &a.favorites[0], &a.favorites[n-1]
+	snap := pagesFavLookupKey{
+		rev:      a.favoritesRev,
+		count:    n,
+		data:     unsafe.SliceData(a.favorites),
+		firstKey: first.Key,
+		lastKey:  last.Key,
+		firstURL: channelRawURL(first.Channel),
+		lastURL:  channelRawURL(last.Channel),
+	}
+	if first.Channel != nil {
+		snap.firstSub = first.Channel[model.KeySubChannels]
+	}
+	if last.Channel != nil {
+		snap.lastSub = last.Channel[model.KeySubChannels]
+	}
+	idx := &a.pagesExtra().favLookup
+	if idx.valid && idx.key == snap {
+		return idx
+	}
+	keys := make(map[string]struct{}, n*2)
+	urls := make(map[string]struct{}, n*2)
+	recordChan := func(cand model.Channel) {
+		if cand == nil {
+			return
+		}
+		if k := cand.Key(); k != "" {
+			keys[k] = struct{}{}
+		}
+		if u := channelRawURL(cand); u != "" {
+			urls[u] = struct{}{}
+		}
+	}
+	for i := range a.favorites {
+		fav := &a.favorites[i]
+		if fav.Key != "" {
+			keys[fav.Key] = struct{}{}
+		}
+		if fav.Channel != nil {
+			recordChan(fav.Channel)
+			if strings.TrimSpace(fav.Channel[model.KeySubChannels]) != "" {
+				for _, sub := range fav.Channel.SubChannels() {
+					recordChan(sub)
+				}
+			}
+		}
+	}
+	idx.key = snap
+	idx.keys = keys
+	idx.urls = urls
+	idx.valid = true
+	return idx
+}
+
 func (a *app) isFavoriteChannel(ch model.Channel) bool {
 	if ch == nil {
 		return false
@@ -991,32 +1045,18 @@ func (a *app) isFavoriteChannel(ch model.Channel) bool {
 	if key != "" && a.favoriteKeys[key] {
 		return true
 	}
-	rawURL := channelRawURL(ch)
-	matchesChan := func(cand model.Channel) bool {
-		if cand == nil {
-			return false
-		}
-		if key != "" && cand.Key() == key {
-			return true
-		}
-		if rawURL != "" && channelRawURL(cand) == rawURL {
-			return true
-		}
+	idx := a.favoriteLookupIndex()
+	if idx == nil {
 		return false
 	}
-	for _, fav := range a.favorites {
-		if key != "" && fav.Key == key {
+	if key != "" {
+		if _, ok := idx.keys[key]; ok {
 			return true
 		}
-		if matchesChan(fav.Channel) {
+	}
+	if rawURL := channelRawURL(ch); rawURL != "" {
+		if _, ok := idx.urls[rawURL]; ok {
 			return true
-		}
-		if fav.Channel != nil {
-			for _, sub := range fav.Channel.SubChannels() {
-				if matchesChan(sub) {
-					return true
-				}
-			}
 		}
 	}
 	return false
@@ -1449,9 +1489,10 @@ func (a *app) allowsLocalFileOrigin(cfgID string, cfg *model.Config, ch model.Ch
 		return true
 	}
 	// OS file opens and drops create standalone channels for the selected file.
+	rawSubs := strings.TrimSpace(ch[model.KeySubChannels])
 	if isLocalVideoGroupTitle(ch[model.KeyGroupTitle]) &&
 		normRaw == channelRawURL(ch) &&
-		len(ch.SubChannels()) == 0 && !a.isChannelInNonLocalConfig(ch) {
+		(rawSubs == "" || rawSubs == "[]" || len(ch.SubChannels()) == 0) && !a.isChannelInNonLocalConfig(ch) {
 		return true
 	}
 	switch launchCtx {
@@ -2718,42 +2759,6 @@ func (a *app) activePlayerPosition() time.Duration {
 		return a.player.video.Position()
 	}
 	return 0
-}
-
-// activePlayerPlay starts the attached picture path.
-func (a *app) activePlayerPlay() {
-	if surf := a.activeNativeSurface(); surf != nil {
-		surf.Play()
-		return
-	}
-	if a.hasCurrentAttachedVideo() {
-		a.player.video.Play()
-	}
-}
-
-// activePlayerPause pauses the attached picture path.
-func (a *app) activePlayerPause() {
-	if surf := a.activeNativeSurface(); surf != nil {
-		surf.Pause()
-		return
-	}
-	if a.hasCurrentAttachedVideo() {
-		a.player.video.Pause()
-	}
-}
-
-// activePlayerSeek seeks the attached picture path.
-func (a *app) activePlayerSeek(pos time.Duration) {
-	if pos < 0 {
-		pos = 0
-	}
-	if surf := a.activeNativeSurface(); surf != nil {
-		surf.Seek(pos.Seconds())
-		return
-	}
-	if a.hasCurrentAttachedVideo() {
-		a.player.video.Seek(pos)
-	}
 }
 
 // detachNativePlayback stops the current stream and leaves the surface reusable.
@@ -4264,14 +4269,6 @@ func (a *app) xtreamPortalContextForChannel(cfg *model.Config, ch model.Channel)
 		}
 	}
 	return "", false
-}
-
-// xtreamPortalOriginForChannel returns the canonical origin of the Xtream
-// portal associated with cfg/ch, or "" when the channel is not from an Xtream
-// source.
-func (a *app) xtreamPortalOriginForChannel(cfg *model.Config, ch model.Channel) string {
-	origin, _ := a.xtreamPortalContextForChannel(cfg, ch)
-	return origin
 }
 
 // scopePlaybackHeadersForTarget prevents portal-scoped credentials (such as
@@ -6048,30 +6045,12 @@ func (a *app) playerEngineDecision() playbackEngineDecision {
 	)
 }
 
-// playerEnginePlan exposes the three legacy engine switches. Callers that also
-// need DisableProbeEscalation use playerEngineDecision.
-func (a *app) playerEnginePlan() (forceTransmux, transcodeVideo, secondOpen bool) {
-	return playbackEnginePlan(
-		a.settings.defaultPlayer,
-		a.player.triedEnhancedFallback,
-		a.player.triedSystemFallback,
-		a.player.triedCompatTranscode,
-		a.settings.secondOpen,
-	)
-}
-
-// playbackEnginePlan selects the legacy relay engine for both player windows.
+// planPlaybackEngine selects the legacy relay engine for both player windows.
 // "自动 1" tries the system path first on the relay and "自动 2" tries enhanced
-// transmux first. The native path resolves its own engine from DefaultPlayer.
-func playbackEnginePlan(defaultPlayer string, triedEnhancedFallback, triedSystemFallback, triedCompatTranscode, secondOpenSetting bool) (forceTransmux, transcodeVideo, secondOpen bool) {
-	decision := planPlaybackEngine(defaultPlayer, triedEnhancedFallback, triedSystemFallback, triedCompatTranscode, secondOpenSetting)
-	return decision.ForceTransmux, decision.TranscodeVideo, decision.SecondOpen
-}
-
-// planPlaybackEngine is the full rule behind playbackEnginePlan. A "自动 2"
-// System-fallback retry pins ForceTransmux off and DisableProbeEscalation on so
-// the retry really opens the System HTTP-proxy path instead of planning (or
-// probe-escalating into) the very FFmpeg command that just failed.
+// transmux first; a "自动 2" System-fallback retry pins ForceTransmux off and
+// DisableProbeEscalation on so the retry really opens the System HTTP-proxy
+// path instead of planning (or probe-escalating into) the very FFmpeg command
+// that just failed. The native path resolves its own engine from DefaultPlayer.
 func planPlaybackEngine(defaultPlayer string, triedEnhancedFallback, triedSystemFallback, triedCompatTranscode, secondOpenSetting bool) playbackEngineDecision {
 	autoSystemFallback := defaultPlayer == "自动 2" && triedSystemFallback &&
 		!triedEnhancedFallback && !triedCompatTranscode
@@ -7318,17 +7297,6 @@ func (a *app) restorePendingNativeSubtitleAfterExtractionFailure() {
 	a.selectNativeSubtitleTrackOnce(surf, a.player.subTrackIdx, a.player.loadReqID, a.player.subGen)
 }
 
-// nativeSubtitleTrackSelected reports whether the engine's latest snapshot
-// marks the embedded track wantID as the one it currently renders.
-func (a *app) nativeSubtitleTrackSelected(wantID int) bool {
-	for _, track := range a.player.nativeSnap.SubtitleTracks {
-		if track.Selected {
-			return track.ID == wantID
-		}
-	}
-	return false
-}
-
 // anyNativeSubtitleTrackSelected reports whether the engine renders any
 // embedded subtitle track right now.
 func (a *app) anyNativeSubtitleTrackSelected() bool {
@@ -7529,10 +7497,6 @@ func (a *app) handleLiveTranslationError(reqID, subGen uint64, err error) {
 	})
 }
 
-func (a *app) startLiveSubtitleSession(streamURL, ua string, hdrs map[string]string, audioTrackIdx int, reqID uint64) {
-	a.startLiveSubtitleSessionWithProxy(streamURL, ua, hdrs, "", audioTrackIdx, reqID, 0)
-}
-
 func (a *app) startLiveSubtitleSessionWithProxy(streamURL, ua string, hdrs map[string]string, proxyURL string, audioTrackIdx int, reqID uint64, startOffset time.Duration) {
 	a.stopPlayerSubtitles()
 	if streamURL == "" || !a.hasDispatcher() {
@@ -7696,7 +7660,10 @@ func (a *app) mergeEPGMembers(cfg *model.Config, ch model.Channel) ([]*model.Con
 		effective := a.withEffectiveEPGHeaders(member)
 		if ownerID == "" {
 			for _, candidate := range member.Channels {
-				if matchesRoute(candidate) || slices.ContainsFunc(candidate.SubChannels(), matchesRoute) {
+				rawSubs := candidate[model.KeySubChannels]
+				if matchesRoute(candidate) || (routeURL != "" && rawSubs != "" &&
+					(strings.IndexByte(rawSubs, '\\') >= 0 || strings.Contains(rawSubs, routeURL)) &&
+					slices.ContainsFunc(candidate.SubChannels(), matchesRoute)) {
 					ownerID = id
 					ch[model.KeyMergeSourceID] = id
 					break
@@ -8405,19 +8372,6 @@ func (a *app) catchupNearEndAction(vp *ui.VideoPlayer, pos time.Duration) player
 		return player.LookBackNearEndNone
 	}
 	return lb.NearEndAction(time.Now(), true)
-}
-
-// catchupShouldHandOverToLive reports whether live-following catchup playback
-// should hand over to the live stream. Early handover requires a reliable
-// playback-end signal: with an unknown media duration the viewer's position says
-// nothing about how far behind the live edge they are, so the wall-clock
-// programme end must not yank a viewer who just started the recording over to
-// live. Such streams hand over on their actual EOF, which the render loop
-// handles separately. A paused viewer parked far behind the live edge never
-// hands over. A queued programme that has already started wins over live
-// (LookBackNearEndAdvance) and is handled by catchupNearEndAction callers.
-func (a *app) catchupShouldHandOverToLive(vp *ui.VideoPlayer, pos time.Duration) bool {
-	return a.catchupNearEndAction(vp, pos) == player.LookBackNearEndLive
 }
 
 func (a *app) addEPGProgrammeToCalendarAsync(channelName string, prog epg.Programme, effStop time.Time) {
@@ -16895,10 +16849,6 @@ func summarizeEPGFailure(res *epg.LookupResult) string {
 		return ""
 	}
 	return firstErr
-}
-
-func epgAttemptStateLabel(loading bool, att epg.AttemptResult, matchedEarlier bool) string {
-	return epgAttemptStateLabelForLang("简体中文", loading, att, matchedEarlier)
 }
 
 func epgAttemptStateLabelForLang(lang string, loading bool, att epg.AttemptResult, matchedEarlier bool) string {

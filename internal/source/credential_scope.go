@@ -1819,12 +1819,6 @@ func sameOriginClientWithJarSuppressingHopFields(base *http.Client, jar *originS
 	return &cp
 }
 
-func rewriteLocalProxyPlaylist(text string, baseURL *url.URL, register func(absURL string) string) string {
-	return RewriteProxyHLSPlaylist(text, baseURL, func(absURL, ext string) string {
-		return fmt.Sprintf("/p/%s%s", register(absURL), ext)
-	})
-}
-
 func rewriteSameOriginProxyPlaylist(text string, baseURL *url.URL, inherited HLSVariables, allowed *HLSProxyTargets, initialRestricted bool, owner ...string) (string, error) {
 	ownerToken := ""
 	if len(owner) != 0 {

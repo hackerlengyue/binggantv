@@ -94,13 +94,6 @@ func lobeApplyLangDirection(c *ui.Context, lang string) ui.Direction {
 	return applyLanguageDirection(c, lang)
 }
 
-// lobeIsRTLLang reports whether a language setting reads right to left. It goes
-// through the same resolution the layout direction uses, so an icon mirrored by
-// this predicate and a row laid out by applyLanguageDirection never disagree.
-func lobeIsRTLLang(lang string) bool {
-	return i18n.IsRTL(i18n.ResolveLanguage(lang))
-}
-
 // lobeDirectionalIcon returns either icon depending on the reading direction of
 // the element being built: forward is right in an LTR window and left in an RTL
 // one, so an affordance that points along the line never points backwards.
@@ -174,56 +167,6 @@ func lobeButton(c *ui.Context, label string, props action.ButtonProps, disabled 
 		btn.Cursor(ui.CursorDefault)
 	}
 	return btn
-}
-
-// lobeActionToggle renders a compact Lobe ActionIcon toggle bound to *on, returning true on click.
-func lobeActionToggle(c *ui.Context, on *bool, svg *ui.SVG, title string) bool {
-	btn := action.ActionIcon(c, svg, action.ActionIconProps{
-		Variant:   action.ActionIconBorderless,
-		BlockSize: 28,
-		GlyphSize: 15,
-		Active:    *on,
-		Title:     title,
-	})
-	if btn.Clicked() {
-		*on = !*on
-		return true
-	}
-	return false
-}
-
-// lobeMenuButton renders a Lobe-styled compact button that opens a native MyGo Menu on click.
-func lobeMenuButton(c *ui.Context, label, a11yLabel, tooltip string, active bool, build func(*ui.Menu)) ui.Element {
-	tk := lobeTokens(c)
-	variant := action.Filled
-	if active {
-		variant = action.Primary
-	}
-	b := action.StyleButton(c, ui.ButtonBase(c), "", action.ButtonProps{
-		Variant: variant,
-		Size:    theme.Small,
-	}).PaddingX(7).Gap(4).MaxWidth(124)
-	if a11yLabel != "" {
-		b.Label(a11yLabel)
-	}
-	if tooltip != "" {
-		b.Tooltip(tooltip)
-	}
-	b.Children(func() {
-		ui.Text(c, label).SingleLine().MinWidth(0).Shrink(1)
-		chevronColor := tk.TextSecondary
-		if active {
-			chevronColor = tk.PrimaryForeground
-		}
-		ui.Icon(c, lucide.ChevronDown()).FontSize(12).TextColor(chevronColor).Shrink(0)
-	})
-	b.Menu(build)
-	return b
-}
-
-// lobeToolbarSearch renders a Lobe SearchBar inside a shrinkable width-bounded wrapper for toolbars.
-func lobeToolbarSearch(c *ui.Context, query *string, placeholder, label string, w, minW float32) {
-	lobeToolbarSearchWithShortcut(c, query, placeholder, label, "", w, minW)
 }
 
 // lobeToolbarSearchWithShortcut renders a Lobe SearchBar that focuses itself from anywhere in the
@@ -423,22 +366,6 @@ func lobeModalHeader(c *ui.Context, title string, busy bool, closeKey, closeLabe
 		}
 	})
 	layout.Divider(c, layout.DividerProps{})
-}
-
-// lobeSectionCard renders a Lobe outlined Block card for Settings groups and structured panels.
-func lobeSectionCard(c *ui.Context, title string, body func()) {
-	tk := lobeTokens(c)
-	layout.Block(c, layout.BlockProps{
-		Variant: layout.BlockOutlined,
-	}).FillWidth().Radius(tk.BorderRadiusLG).Padding(16, 18).Gap(14).Children(func() {
-		if title != "" {
-			ui.Column(c).FillWidth().Gap(10).Children(func() {
-				ui.Text(c, title).FontSize(13.5).FontWeight(600).TextColor(tk.TextHeading)
-				layout.Divider(c, layout.DividerProps{})
-			})
-		}
-		ui.Column(c).FillWidth().Gap(14).Children(body)
-	})
 }
 
 // lobeTag renders a crisp small Lobe Tag pill.

@@ -287,17 +287,13 @@ func sniffURLSkipsSyntheticRange(rawURL string) bool {
 	return strings.EqualFold(path.Ext(u.Path), ".m3u8")
 }
 
-// applySniffRequestHeaders builds the exact headers the sniffer's outgoing
-// request carries: the bounded prefix Range (unless skipped for .m3u8 URLs),
-// then ApplyHeaders' defaults and the configured headers. fetchOutcome and
-// the cache-key digest both go through this one function so the key always
+// applySniffRequestHeadersWithRange builds the exact headers the sniffer's
+// outgoing request carries: the bounded prefix Range (unless skipped for .m3u8
+// URLs), then ApplyHeaders' defaults and the configured headers. fetchOutcome
+// and the cache-key digest both go through this one function so the key always
 // reflects what is actually put on the wire.
 // ApplyHeaders resolves case-insensitive duplicate keys in sorted raw-key order,
 // so repeated calls on the same map deterministically agree on one winner.
-func applySniffRequestHeaders(req *http.Request, headers map[string]string, fallbackUA string) {
-	applySniffRequestHeadersWithRange(req, headers, fallbackUA, true)
-}
-
 func applySniffRequestHeadersWithRange(req *http.Request, headers map[string]string, fallbackUA string, includeSyntheticRange bool) {
 	// Ask for just the prefix when the server honors Range; configured headers
 	// applied below intentionally win over this default.
@@ -313,17 +309,13 @@ func applySniffRequestHeadersWithRange(req *http.Request, headers map[string]str
 	}
 }
 
-// sniffHeaderScopeDigest hashes the headers the sniffer will actually send,
-// resolved through applySniffRequestHeaders instead of re-deriving them. In
-// particular an absent User-Agent falls back to fallbackUA, while an explicit
-// empty User-Agent suppresses the header on the wire (net/http omits a present
-// but empty User-Agent); the two must not share a cache entry. Hashing keeps
-// custom provider tokens out of the in-memory cache key while still scoping each
-// outcome to them.
-func sniffHeaderScopeDigest(headers map[string]string, fallbackUA string) string {
-	return sniffHeaderScopeDigestForURL("", headers, fallbackUA)
-}
-
+// sniffHeaderScopeDigestForURL hashes the headers the sniffer will actually
+// send, resolved through applySniffRequestHeadersWithRange instead of
+// re-deriving them. In particular an absent User-Agent falls back to
+// fallbackUA, while an explicit empty User-Agent suppresses the header on the
+// wire (net/http omits a present but empty User-Agent); the two must not share
+// a cache entry. Hashing keeps custom provider tokens out of the in-memory
+// cache key while still scoping each outcome to them.
 func sniffHeaderScopeDigestForURL(rawURL string, headers map[string]string, fallbackUA string) string {
 	req := &http.Request{Header: make(http.Header)}
 	applySniffRequestHeadersWithRange(req, headers, fallbackUA, !sniffURLSkipsSyntheticRange(rawURL))

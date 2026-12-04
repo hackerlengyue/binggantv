@@ -273,6 +273,9 @@ type pagesExtraState struct {
 	favLowerItems   []pagesLoweredChannel
 	favLowerOK      bool
 
+	// Cached O(1) lookup sets for isFavoriteChannel across primary and alternate routes.
+	favLookup pagesFavLookupIndex
+
 	// O(1) remote logo LRU and byte accounting; guarded by a.remoteLogoMu.
 	remoteLogoLRU  remoteLogoLRU
 	remoteLogoPass remoteLogoPassCache
@@ -346,6 +349,25 @@ type pagesFavLowerKey struct {
 	count int
 	first string
 	last  string
+}
+
+type pagesFavLookupKey struct {
+	rev      uint64
+	count    int
+	data     *model.Favorite
+	firstKey string
+	lastKey  string
+	firstURL string
+	lastURL  string
+	firstSub string
+	lastSub  string
+}
+
+type pagesFavLookupIndex struct {
+	valid bool
+	key   pagesFavLookupKey
+	keys  map[string]struct{}
+	urls  map[string]struct{}
 }
 
 // pagesGridSelectionCache keeps a grid's multi-selection while both the
@@ -1840,7 +1862,6 @@ func (a *app) bindChannelBatchShortcuts(c *ui.Context, items []model.Channel, is
 
 // App icons backed by Lobe MyGo's Lucide icon set (plus a filled heart).
 var (
-	iconSidebar      = lucide.PanelLeft()
 	iconGlobe        = lucide.Globe()
 	iconHeart        = svgFillIcon(`<path d="M8 13.8s-5.4-3.3-6.4-6.4C1 5.2 2.4 3 4.8 3c1.3 0 2.4.7 3.2 1.7C8.8 3.7 9.9 3 11.2 3c2.4 0 3.8 2.2 3.2 4.4-1 3.1-6.4 6.4-6.4 6.4z"/>`)
 	iconHeartOutline = lucide.Heart()
@@ -1848,29 +1869,10 @@ var (
 	iconSettings     = lucide.Settings()
 	iconSearch       = lucide.Search()
 	iconQuickPlay    = lucide.Tv()
-	iconHelpCircle   = lucide.CircleHelp()
-	iconChevronDown  = lucide.ChevronDown()
 	iconRefresh      = lucide.RefreshCw()
-	iconShare        = lucide.Share()
-	iconDocSearch    = lucide.ScanSearch()
-	iconLinkPlus     = lucide.Plus()
-	iconClock        = lucide.Clock()
-	iconFilm         = lucide.Film()
 	iconFolder       = lucide.Folder()
-	iconMedia        = lucide.Tv()
-	iconPlaySolid    = lucide.Play()
-	iconPauseSolid   = lucide.Pause()
-	iconPrev         = lucide.SkipBack()
-	iconNext         = lucide.SkipForward()
-	iconVolume       = lucide.Volume2()
-	iconMute         = lucide.VolumeX()
-	iconPin          = lucide.Pin()
 	iconInfo         = lucide.Info()
 	iconEPG          = lucide.Calendar()
-	iconRoutes       = lucide.Layers()
-	iconCast         = lucide.Cast()
-	iconPiP          = lucide.PictureInPicture()
-	iconMore         = lucide.Ellipsis()
 	iconDisk         = lucide.HardDrive()
 	iconSliders      = lucide.Sliders()
 	iconSubtitle     = lucide.Subtitles()
@@ -1915,12 +1917,6 @@ func findEntryIndex(items []model.Channel, entryID string, isFavList bool) int {
 		}
 	}
 	return -1
-}
-
-// renderChannelThumbnail renders FFmpeg preview, remote tvg-logo, built-in logo, or icon fallback.
-// It reports whether the thumbnail fell back to rendering the channel's logo.
-func (a *app) renderChannelThumbnail(c *ui.Context, cfg *model.Config, ch model.Channel) bool {
-	return a.renderChannelThumbnailKeyed(c, cfg, ch, a.channelProbeCacheKey(cfg, ch))
 }
 
 // isActivePlaybackBlockingBackgroundPreview reports whether an active player
@@ -1986,12 +1982,8 @@ func (a *app) renderChannelThumbnailKeyed(c *ui.Context, cfg *model.Config, ch m
 	return false
 }
 
-func (a *app) channelResolutionBadge(cfg *model.Config, ch model.Channel) string {
-	return a.channelResolutionBadgeKeyed(cfg, ch, a.channelProbeCacheKey(cfg, ch))
-}
-
-// channelResolutionBadgeKeyed is channelResolutionBadge with the card's probe cache key already
-// resolved.
+// channelResolutionBadgeKeyed returns the channel's resolution badge label with
+// the card's probe cache key already resolved.
 func (a *app) channelResolutionBadgeKeyed(cfg *model.Config, ch model.Channel, probeKey string) string {
 	if !a.settings.showResolution || ch == nil {
 		return ""
@@ -2045,20 +2037,87 @@ func (a *app) channelShowsIPv6Badge(ch model.Channel) bool {
 	return has
 }
 
+// fastHTTPChannelURL extracts the hostname from a canonical lowercase http:// or https://
+// URL whose url.Parse(s).String() equals s verbatim, avoiding url.Parse + u.String()
+// allocations on the hot render path. Any other URL falls back to url.Parse.
+func fastHTTPChannelURL(s string) (host string, ok bool) {
+	var rest string
+	switch {
+	case strings.HasPrefix(s, "http://"):
+		rest = s[7:]
+	case strings.HasPrefix(s, "https://"):
+		rest = s[8:]
+	default:
+		return "", false
+	}
+	authEnd := len(rest)
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		if c == '/' || c == '?' || c == '#' {
+			authEnd = i
+			break
+		}
+	}
+	// Ensure tail contains only printable ASCII characters that url.URL.String()
+	// emits verbatim without percent-encoding or rejection.
+	for i := authEnd; i < len(rest); i++ {
+		c := rest[i]
+		if c <= ' ' || c >= 0x7f || c == '%' || c == '"' || c == '<' || c == '>' || c == '\\' || c == '^' || c == '`' || c == '{' || c == '|' || c == '}' {
+			return "", false
+		}
+	}
+	auth := rest[:authEnd]
+	if auth == "" {
+		return "", false
+	}
+	colon := -1
+	for i := 0; i < len(auth); i++ {
+		c := auth[i]
+		if c <= ' ' || c >= 0x7f || c == '@' || c == '[' || c == ']' || c == '%' || c == '\\' || c == '"' || c == '<' || c == '>' || c == '^' || c == '`' || c == '{' || c == '|' || c == '}' {
+			return "", false
+		}
+		if c == ':' {
+			if colon >= 0 {
+				return "", false
+			}
+			colon = i
+		}
+	}
+	host = auth
+	if colon >= 0 {
+		host = auth[:colon]
+		for i := colon + 1; i < len(auth); i++ {
+			if auth[i] < '0' || auth[i] > '9' {
+				return "", false
+			}
+		}
+	}
+	if host == "" {
+		return "", false
+	}
+	return host, true
+}
+
 func (a *app) channelIPv6(ch model.Channel, probe bool) (has, known bool, deadline time.Time) {
 	if ch.IsIPv6() {
 		return true, true, time.Time{}
 	}
-	u, err := url.Parse(strings.TrimSpace(ch.URL()))
-	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
-		return false, true, time.Time{}
+	trimmed := strings.TrimSpace(ch.URL())
+	rawHost, fastOK := fastHTTPChannelURL(trimmed)
+	rawURL := trimmed
+	if !fastOK {
+		u, err := url.Parse(trimmed)
+		if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			return false, true, time.Time{}
+		}
+		rawHost = u.Hostname()
+		rawURL = u.String()
 	}
-	rawURL := u.String()
 	det := a.ipv6Detector()
 	if has, known, deadline = det.CachedHasIPv6Until(rawURL); known || !probe || !a.hasDispatcher() {
 		return
 	}
-	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	host := strings.ToLower(strings.TrimSuffix(rawHost, "."))
 	extra := a.pagesExtra()
 	if extra.beginIPv6Probe(host) {
 		go func() {
@@ -2068,10 +2127,6 @@ func (a *app) channelIPv6(ch model.Channel, probe bool) (has, known bool, deadli
 		}()
 	}
 	return
-}
-
-func (a *app) renderResolutionBadge(c *ui.Context, cfg *model.Config, ch model.Channel, solid bool) {
-	a.renderResolutionBadgeKeyed(c, cfg, ch, a.channelProbeCacheKey(cfg, ch), solid)
 }
 
 func (a *app) renderResolutionBadgeKeyed(c *ui.Context, cfg *model.Config, ch model.Channel, probeKey string, solid bool) {
@@ -2086,12 +2141,8 @@ func (a *app) renderResolutionBadgeKeyed(c *ui.Context, cfg *model.Config, ch mo
 	lobeTag(c, label, display.TagInfo, variant).Shrink(0)
 }
 
-func (a *app) channelLatencyTagProps(cfg *model.Config, ch model.Channel) (string, display.TagColor, bool) {
-	return a.channelLatencyTagPropsKeyed(cfg, ch, a.channelProbeCacheKey(cfg, ch))
-}
-
-// channelLatencyTagPropsKeyed is channelLatencyTagProps with the card's probe cache key already
-// resolved.
+// channelLatencyTagPropsKeyed returns the channel's latency tag properties with
+// the card's probe cache key already resolved.
 func (a *app) channelLatencyTagPropsKeyed(cfg *model.Config, ch model.Channel, probeKey string) (string, display.TagColor, bool) {
 	if !a.settings.showDelay || (cfg != nil && cfg.HideDelay) || a.previewMgr == nil {
 		return "", "", false
@@ -2124,10 +2175,6 @@ func formatChannelLatency(delayMs int) string {
 	return strconv.Itoa(delayMs) + " ms"
 }
 
-func (a *app) renderLatencyBadge(c *ui.Context, cfg *model.Config, ch model.Channel, absolute bool) {
-	a.renderLatencyBadgeKeyed(c, cfg, ch, a.channelProbeCacheKey(cfg, ch), absolute)
-}
-
 func (a *app) renderLatencyBadgeKeyed(c *ui.Context, cfg *model.Config, ch model.Channel, probeKey string, absolute bool) {
 	label, color, ok := a.channelLatencyTagPropsKeyed(cfg, ch, probeKey)
 	if !ok {
@@ -2145,10 +2192,6 @@ func (a *app) renderLatencyBadgeKeyed(c *ui.Context, cfg *model.Config, ch model
 	if absolute {
 		tag.Absolute().Top(6).Right(6)
 	}
-}
-
-func (a *app) renderCardTopRightBadges(c *ui.Context, cfg *model.Config, ch model.Channel) {
-	a.renderCardTopRightBadgesKeyed(c, cfg, ch, a.channelProbeCacheKey(cfg, ch))
 }
 
 func (a *app) renderCardTopRightBadgesKeyed(c *ui.Context, cfg *model.Config, ch model.Channel, probeKey string) {

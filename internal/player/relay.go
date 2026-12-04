@@ -1528,11 +1528,6 @@ func (s *Session) registerAllowedURL(absURL string) string {
 	return s.allowed.Register(absURL, source.HLSVariables{})
 }
 
-func (s *Session) lookupAllowedURL(tok string) (string, bool) {
-	u, _, ok := s.allowed.Lookup(tok)
-	return u, ok
-}
-
 // errRelayRestrictedTarget rejects a redirect or a playlist URI that would take a
 // public stream to an internal destination.
 var errRelayRestrictedTarget = errors.New("relay 拒绝访问受限地址")
@@ -2450,21 +2445,12 @@ func nominatedHas(nominated map[string]struct{}, name string) bool {
 	return false
 }
 
-// wrapSameOriginClient clones base with a CheckRedirect policy that strips Authorization,
-// Proxy-Authorization, Cookie, and Referer headers whenever a redirect crosses scheme, host, or port.
-func wrapSameOriginClient(base *http.Client) *http.Client {
-	return wrapSameOriginClientWithJar(base, nil, "")
-}
-
-func wrapSameOriginClientWithJar(base *http.Client, jar *originScopedCookieJar, requestURL string) *http.Client {
-	return wrapSameOriginClientWithJarNominated(base, jar, requestURL, nil)
-}
-
-// wrapSameOriginClientWithJarNominated is wrapSameOriginClientWithJar with the
-// origin's Connection nomination. Callers that captured the nomination before
-// a credential strip removed the Connection header (the HLS preselection
-// request builder) must pass it here: Go re-adds Referer itself on every hop,
-// and a deleted User-Agent key makes the transport fall back to its own agent.
+// wrapSameOriginClientWithJarNominated clones base with a same-origin redirect
+// policy and the origin's Connection nomination. Callers that captured the
+// nomination before a credential strip removed the Connection header (the HLS
+// preselection request builder) must pass it here: Go re-adds Referer itself on
+// every hop, and a deleted User-Agent key makes the transport fall back to its
+// own agent.
 func wrapSameOriginClientWithJarNominated(base *http.Client, jar *originScopedCookieJar, requestURL string, nominated map[string]struct{}) *http.Client {
 	// An unknown request URL says nothing about whether the stream is public, and
 	// only a stream known to be public has its redirects restricted.
@@ -5395,14 +5381,6 @@ func annotateLocalHLSPlaylist(text string, finite bool) string {
 	return b.String()
 }
 
-func (s *Session) rewritePlaylist(text string, baseURL *url.URL, inherited source.HLSVariables) string {
-	out, err := s.rewritePlaylistBounded(text, baseURL, inherited)
-	if err != nil {
-		return ""
-	}
-	return out
-}
-
 // rewritePlaylistBounded rewrites one upstream manifest as a single atomic batch: every
 // target the rewritten playlist hands to the player is published together (or not at
 // all). A VOD playlist that cannot fit the proxy registry therefore fails the whole
@@ -5482,12 +5460,6 @@ func writeHLSRewriteError(w http.ResponseWriter, err error) {
 	default:
 		http.Error(w, "upstream HLS playlist exceeds size limit", http.StatusBadGateway)
 	}
-}
-
-func rewriteHLSPlaylist(text string, baseURL *url.URL, sessionID string, register func(absURL string) string) string {
-	return source.RewriteProxyHLSPlaylist(text, baseURL, func(absURL, ext string) string {
-		return "/proxy/" + sessionID + "/seg" + ext + "?t=" + register(absURL)
-	})
 }
 
 func isLikelyHLSURL(raw string) bool {
