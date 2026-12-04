@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 type supervisorHelperReport struct {
@@ -932,4 +934,157 @@ func TestSupervisorOwnerStartFailureDisarmVsCrash(t *testing.T) {
 			t.Fatalf("parent crash EOF without disarm should drain privateDir: entries=%d err=%v", len(entries), err)
 		}
 	})
+}
+
+func TestDrainDirFDPreservesTopLevelRegularHLSMarkerOnly(t *testing.T) {
+	t.Run("preserves small regular top-level .kankan-hls.id while draining media and nested markers", func(t *testing.T) {
+		privateDir, err := os.MkdirTemp(t.TempDir(), "kankan-hls-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		markerContent := "kankan-hls-id-v1:0123456789abcdef0123456789abcdef\n"
+		if err := os.WriteFile(filepath.Join(privateDir, hlsSessionIDMarkerName), []byte(markerContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(privateDir, "index.m3u8"), []byte("#EXTM3U\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(privateDir, "seg_00000.ts"), []byte("segment"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(privateDir, "nested"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(privateDir, "nested", hlsSessionIDMarkerName), []byte(markerContent), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, dirFile, err := validateSupervisedCleanupDirFile(privateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dirFile.Close()
+
+		drainDirFD(int(dirFile.Fd()))
+
+		entries, err := os.ReadDir(privateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(entries) != 1 || entries[0].Name() != hlsSessionIDMarkerName {
+			t.Fatalf("expected only %s to remain, got %v", hlsSessionIDMarkerName, entries)
+		}
+		got, err := os.ReadFile(filepath.Join(privateDir, hlsSessionIDMarkerName))
+		if err != nil || string(got) != markerContent {
+			t.Fatalf("marker content = %q err=%v, want %q", got, err, markerContent)
+		}
+	})
+
+	t.Run("unlinks symlink or oversized .kankan-hls.id at top level", func(t *testing.T) {
+		outsideDir := t.TempDir()
+		outsideFile := filepath.Join(outsideDir, "keep.txt")
+		if err := os.WriteFile(outsideFile, []byte("keep"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Case 1: symlink named .kankan-hls.id -> unlinked without touching target.
+		dir1, err := os.MkdirTemp(t.TempDir(), "kankan-hls-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideFile, filepath.Join(dir1, hlsSessionIDMarkerName)); err != nil {
+			t.Fatal(err)
+		}
+		_, f1, err := validateSupervisedCleanupDirFile(dir1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f1.Close()
+		drainDirFD(int(f1.Fd()))
+		if entries, err := os.ReadDir(dir1); err != nil || len(entries) != 0 {
+			t.Fatalf("symlink marker should be drained: entries=%v err=%v", entries, err)
+		}
+		if got, err := os.ReadFile(outsideFile); err != nil || string(got) != "keep" {
+			t.Fatalf("symlink target was touched: data=%q err=%v", got, err)
+		}
+
+		// Case 2: oversized regular .kankan-hls.id (>256 bytes) -> drained.
+		dir2, err := os.MkdirTemp(t.TempDir(), "kankan-hls-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir2, hlsSessionIDMarkerName), make([]byte, 1024), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		_, f2, err := validateSupervisedCleanupDirFile(dir2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f2.Close()
+		drainDirFD(int(f2.Fd()))
+		if entries, err := os.ReadDir(dir2); err != nil || len(entries) != 0 {
+			t.Fatalf("oversized marker should be drained: entries=%v err=%v", entries, err)
+		}
+	})
+}
+
+func TestDrainDirFDSkipsWithoutHangingWhenFlocked(t *testing.T) {
+	privateDir, err := os.MkdirTemp(t.TempDir(), "kankan-hls-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	segPath := filepath.Join(privateDir, "seg_00000.ts")
+	if err := os.WriteFile(segPath, []byte("segment"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	_, dirFile, err := validateSupervisedCleanupDirFile(privateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dirFile.Close()
+
+	// Hold an exclusive OS flock on a separate FD to privateDir.
+	lockFile, err := os.Open(privateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := unix.Flock(int(lockFile.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		_ = lockFile.Close()
+		t.Fatalf("flock privateDir: %v", err)
+	}
+	unlocked := false
+	unlock := func() {
+		if !unlocked {
+			unlocked = true
+			_ = unix.Flock(int(lockFile.Fd()), unix.LOCK_UN)
+			_ = lockFile.Close()
+		}
+	}
+	t.Cleanup(unlock)
+
+	prevTimeout := drainDirFDLockTimeout
+	prevPoll := drainDirFDLockPoll
+	drainDirFDLockTimeout = 80 * time.Millisecond
+	drainDirFDLockPoll = 5 * time.Millisecond
+	t.Cleanup(func() {
+		drainDirFDLockTimeout = prevTimeout
+		drainDirFDLockPoll = prevPoll
+	})
+
+	start := time.Now()
+	drainDirFD(int(dirFile.Fd()))
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("drainDirFD hung for %v while dir was flocked", elapsed)
+	}
+	// Must fail closed and leave seg_00000.ts untouched when flock cannot be acquired.
+	if got, err := os.ReadFile(segPath); err != nil || string(got) != "segment" {
+		t.Fatalf("drainDirFD modified locked directory without holding flock: data=%q err=%v", got, err)
+	}
+
+	// Releasing the flock allows drainDirFD to acquire it and drain cleanly.
+	unlock()
+	drainDirFD(int(dirFile.Fd()))
+	if entries, err := os.ReadDir(privateDir); err != nil || len(entries) != 0 {
+		t.Fatalf("drainDirFD did not drain after flock release: entries=%v err=%v", entries, err)
+	}
 }

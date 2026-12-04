@@ -274,11 +274,74 @@ func finishSupervisorAfterOwnerStartError(dirFD int, readyOut io.Closer, cmdCh <
 	return 1
 }
 
+// hlsSessionIDMarkerName is the small per-session nonce marker placed inside
+// kankan-hls-* working directories by internal/player. Preserving a regular
+// top-level .kankan-hls.id during parent-crash draining allows startup
+// reclamation to verify the session nonce before removing the drained directory
+// without ever relying on unverified empty-directory deletion.
+const hlsSessionIDMarkerName = ".kankan-hls.id"
+
+var (
+	// Overridable in tests for fast deterministic timeout verification.
+	drainDirFDLockTimeout = 2 * time.Second
+	drainDirFDLockPoll    = 10 * time.Millisecond
+)
+
 // drainDirFD removes all entries inside the open directory descriptor dirFD
 // using strictly FD-anchored openat/unlinkat syscalls without ever re-opening
-// or resolving any ancestor path. Symlinks are unlinked directly without
-// traversal, and the directory entry itself is left untouched.
+// or resolving any ancestor path. It acquires a bounded non-blocking exclusive
+// OS flock on dirFD while draining so startup reclamation cannot race against
+// crash draining; if the flock cannot be acquired within the bounded wait (or
+// fails with an unexpected error), it fails closed and skips draining rather
+// than mutating dirFD unlocked or hanging indefinitely. Symlinks are unlinked
+// directly without traversal, a regular top-level .kankan-hls.id marker is
+// preserved for verified startup reclamation, and the directory entry itself is
+// left untouched.
 func drainDirFD(dirFD int) {
+	if dirFD < 0 {
+		return
+	}
+	timeout := drainDirFDLockTimeout
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	poll := drainDirFDLockPoll
+	if poll <= 0 {
+		poll = 10 * time.Millisecond
+	}
+	deadline := time.Now().Add(timeout)
+	locked := false
+	for {
+		err := unix.Flock(dirFD, unix.LOCK_EX|unix.LOCK_NB)
+		if err == nil {
+			locked = true
+			break
+		}
+		if errors.Is(err, unix.EINTR) {
+			continue
+		}
+		if !errors.Is(err, unix.EWOULDBLOCK) && !errors.Is(err, unix.EAGAIN) {
+			return
+		}
+		if !time.Now().Before(deadline) {
+			return
+		}
+		time.Sleep(poll)
+	}
+	if !locked {
+		return
+	}
+	defer func() {
+		for {
+			if err := unix.Flock(dirFD, unix.LOCK_UN); !errors.Is(err, unix.EINTR) {
+				break
+			}
+		}
+	}()
+	drainDirFDWithLevel(dirFD, true)
+}
+
+func drainDirFDWithLevel(dirFD int, topLevel bool) {
 	if dirFD < 0 {
 		return
 	}
@@ -301,6 +364,13 @@ func drainDirFD(dirFD int) {
 		if name == "." || name == ".." {
 			continue
 		}
+		if topLevel && name == hlsSessionIDMarkerName {
+			var st unix.Stat_t
+			if err := unix.Fstatat(dirFD, name, &st, unix.AT_SYMLINK_NOFOLLOW); err == nil &&
+				st.Mode&unix.S_IFMT == unix.S_IFREG && st.Size >= 0 && st.Size <= 256 {
+				continue
+			}
+		}
 		unlinkAtRecursive(dirFD, name)
 	}
 }
@@ -313,7 +383,7 @@ func unlinkAtRecursive(parentFD int, name string) {
 	// On Linux unlinking a directory returns EISDIR; on Darwin/BSD it returns EPERM.
 	subFD, openErr := unix.Openat(parentFD, name, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if openErr == nil {
-		drainDirFD(subFD)
+		drainDirFDWithLevel(subFD, false)
 		_ = unix.Close(subFD)
 		_ = unix.Unlinkat(parentFD, name, unix.AT_REMOVEDIR)
 		return

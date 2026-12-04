@@ -279,6 +279,7 @@ type Session struct {
 	// Session cancellation & FFmpeg transmux state.
 	sessCtx           context.Context
 	tempDir           string
+	tempDirHandle     *ffmpegHLSSessionDir
 	isFinite          bool
 	cancel            context.CancelFunc
 	cmdDone           chan struct{}
@@ -450,6 +451,8 @@ func (s *Session) beginStop() (cleanup func(), stopDone <-chan struct{}) {
 	cancel := s.cancel
 	done := s.cmdDone
 	tempDir := s.tempDir
+	tempDirHandle := s.tempDirHandle
+	s.tempDirHandle = nil
 	readers := s.segmentReaders
 	s.segmentReaders = nil
 	cleanupProxy := s.cleanupProxy
@@ -505,7 +508,11 @@ func (s *Session) beginStop() (cleanup func(), stopDone <-chan struct{}) {
 		if cleanupProxy != nil {
 			cleanupProxy()
 		}
-		relayRemoveTempDir(tempDir)
+		if tempDirHandle != nil {
+			tempDirHandle.CleanupAndClose()
+		} else {
+			relayRemoveTempDir(tempDir)
+		}
 		if releaseSupervisor != nil {
 			releaseSupervisor()
 		}
@@ -611,18 +618,23 @@ type RelayServer struct {
 	// shutdown. Every concurrent or later Close waits on it before returning,
 	// so no caller can observe a half-shut-down server; closeErr is the result
 	// they all share.
-	closeDone chan struct{}
-	closeErr  error
+	closeDone     chan struct{}
+	closeErr      error
+	reclaimDone   <-chan struct{}
+	detachReclaim func()
 }
 
 // NewRelayServer creates a new RelayServer. If bindLAN is true, listens on 0.0.0.0:0 for LAN TV access.
 func NewRelayServer(bindLAN bool) *RelayServer {
 	closeCtx, closeCancel := context.WithCancel(context.Background())
+	reclaimDone, detachReclaim := attachStartupReclaimFFmpegHLSDirs()
 	return &RelayServer{
-		bindLAN:     bindLAN,
-		sessions:    make(map[string]*Session),
-		closeCtx:    closeCtx,
-		closeCancel: closeCancel,
+		bindLAN:       bindLAN,
+		sessions:      make(map[string]*Session),
+		closeCtx:      closeCtx,
+		closeCancel:   closeCancel,
+		reclaimDone:   reclaimDone,
+		detachReclaim: detachReclaim,
 	}
 }
 
@@ -987,6 +999,9 @@ func (r *RelayServer) Close() error {
 	// socket here too in case shutdown won the race with the serving goroutine.
 	if ln != nil {
 		_ = ln.Close()
+	}
+	if r.detachReclaim != nil {
+		r.detachReclaim()
 	}
 	r.mu.Lock()
 	r.closeErr = closeErr
@@ -3916,24 +3931,11 @@ func startFFmpegHLSAttempt(ctx context.Context, baseAddr, ff string, opts Stream
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	tempBase := os.TempDir()
-	if tempBase != "" && !filepath.IsAbs(tempBase) {
-		if absBase, absErr := filepath.Abs(tempBase); absErr == nil {
-			tempBase = absBase
-		}
-	}
-	tempDir, err := os.MkdirTemp(tempBase, "kankan-hls-*")
+	tempDirHandle, err := createLockedFFmpegHLSSessionDir(os.TempDir())
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("初始化本地 HLS 临时目录失败：%w", err)
 	}
-	if !filepath.IsAbs(tempDir) {
-		absDir, absErr := filepath.Abs(tempDir)
-		if absErr != nil {
-			_ = os.RemoveAll(tempDir)
-			return nil, absErr
-		}
-		tempDir = absDir
-	}
+	tempDir := tempDirHandle.Dir()
 	id := newSessionID()
 	sess := &Session{
 		ID:              id,
@@ -3943,6 +3945,7 @@ func startFFmpegHLSAttempt(ctx context.Context, baseAddr, ff string, opts Stream
 		AudioOnly:       audioOnly,
 		TranscodesVideo: !audioOnly && (opts.TranscodeVideo || opts.usesVideoFilters()),
 		tempDir:         tempDir,
+		tempDirHandle:   tempDirHandle,
 		isFinite:        opts.finiteHLS(),
 		hasKnownLength:  knownLength,
 	}
@@ -5256,7 +5259,7 @@ func readRelayFile(path string) ([]byte, error) {
 func (r *RelayServer) handleLocalHLS(w http.ResponseWriter, req *http.Request) {
 	rest := strings.TrimPrefix(req.URL.Path, "/hls/")
 	id, file, ok := strings.Cut(rest, "/")
-	if !ok || id == "" || !filepath.IsLocal(file) || strings.ContainsAny(file, `/\:`) || strings.Contains(file, "..") {
+	if !ok || id == "" || strings.HasPrefix(file, ".") || !filepath.IsLocal(file) || strings.ContainsAny(file, `/\:`) || strings.Contains(file, "..") {
 		http.NotFound(w, req)
 		return
 	}

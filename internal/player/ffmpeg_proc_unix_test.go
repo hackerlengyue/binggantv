@@ -362,6 +362,104 @@ func TestFFmpegHLSProcessForceKillCleansChildAndTempDir(t *testing.T) {
 	t.Fatalf("private HLS temp dir %q not drained after parent SIGKILL: entries=%d err=%v", tempDir, len(entries), readErr)
 }
 
+// TestFFmpegHLSProcessForceKillPreservesMarkerAndReclaimsDir verifies the
+// end-to-end Unix crash-recovery contract: after parent SIGKILL, the winproc
+// supervisor drains media files while preserving the regular top-level
+// .kankan-hls.id marker, and subsequent startup reclamation verifies the marker
+// and cleanly removes both the session directory and its sibling lock file.
+func TestFFmpegHLSProcessForceKillPreservesMarkerAndReclaimsDir(t *testing.T) {
+	tempBase := t.TempDir()
+	sessionDir, err := createLockedFFmpegHLSSessionDir(tempBase)
+	if err != nil {
+		t.Fatalf("createLockedFFmpegHLSSessionDir: %v", err)
+	}
+	dirPath := sessionDir.Dir()
+	lockPath := sessionDir.LockPath()
+	// Simulate sudden process crash releasing the OS lock before next startup.
+	sessionDir.CloseLockOnly()
+
+	if err := os.WriteFile(filepath.Join(dirPath, "index.m3u8"), []byte("#EXTM3U\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dirPath, "seg_00000.ts"), []byte("segment"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	helper := exec.Command(exe, "-test.run=^TestFFmpegHLSForceKillHelper$")
+	helper.Env = append(os.Environ(),
+		"KANKAN_PLAYER_FFMPEG_FORCEKILL_HELPER=1",
+		"KANKAN_PLAYER_FFMPEG_FORCEKILL_DIR="+dirPath,
+	)
+	stdout, err := helper.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := helper.Start(); err != nil {
+		t.Fatalf("start helper: %v", err)
+	}
+	t.Cleanup(func() {
+		if helper.Process != nil && helper.ProcessState == nil {
+			_ = syscall.Kill(helper.Process.Pid, syscall.SIGKILL)
+			_ = helper.Wait()
+		}
+	})
+
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil {
+		_ = helper.Wait()
+		t.Fatalf("read helper report: %v", err)
+	}
+	var report ffmpegForceKillReport
+	if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &report); err != nil {
+		t.Fatalf("decode helper report %q: %v", line, err)
+	}
+	if report.ChildPID <= 0 || !playerProcessRunning(t, report.ChildPID) {
+		t.Fatalf("FFmpeg helper child not running before SIGKILL: %+v", report)
+	}
+
+	if err := syscall.Kill(helper.Process.Pid, syscall.SIGKILL); err != nil {
+		t.Fatalf("SIGKILL helper: %v", err)
+	}
+	_ = helper.Wait()
+
+	deadline := time.Now().Add(4 * time.Second)
+	for playerProcessRunning(t, report.ChildPID) && time.Now().Before(deadline) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if playerProcessRunning(t, report.ChildPID) {
+		_ = syscall.Kill(report.ChildPID, syscall.SIGKILL)
+		t.Fatalf("FFmpeg child pid %d survived parent SIGKILL", report.ChildPID)
+	}
+
+	drained := false
+	for time.Now().Before(deadline) {
+		entries, readErr := os.ReadDir(dirPath)
+		if readErr == nil && len(entries) == 1 && entries[0].Name() == ffmpegHLSIDFileName {
+			drained = true
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !drained {
+		entries, readErr := os.ReadDir(dirPath)
+		t.Fatalf("expected only %s to remain after supervisor drain; entries=%v err=%v", ffmpegHLSIDFileName, entries, readErr)
+	}
+
+	if reclaimed := ReclaimStaleFFmpegHLSDirs(tempBase); reclaimed != 1 {
+		t.Fatalf("ReclaimStaleFFmpegHLSDirs = %d, want 1 for supervisor-drained locked session", reclaimed)
+	}
+	if _, err := os.Stat(dirPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("session dir %s still exists after startup reclaim: %v", dirPath, err)
+	}
+	if _, err := os.Stat(lockPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("lock file %s still exists after startup reclaim: %v", lockPath, err)
+	}
+}
+
 func TestFFmpegHLSPrivateCleanupDirRejectsNonHLSDirs(t *testing.T) {
 	if got := ffmpegHLSPrivateCleanupDir(nil); got != "" {
 		t.Fatalf("ffmpegHLSPrivateCleanupDir(nil) = %q, want empty", got)
