@@ -104,11 +104,14 @@ func TestPropCanonicalMenuAccelerator(t *testing.T) {
 			cmdAccel := cmdBind.MenuAccelerator()
 			ctrlAccel := ctrlBind.MenuAccelerator()
 
-			// Darwin: Cmd+X != Ctrl+X
-			darCmd := canonicalMenuAccelerator(cmdAccel, "darwin")
-			darCtrl := canonicalMenuAccelerator(ctrlAccel, "darwin")
-			if darCmd == "" || darCtrl == "" || darCmd == darCtrl {
-				t.Fatalf("darwin collision for %v: Cmd(%q)=%q Ctrl(%q)=%q", k, cmdAccel, darCmd, ctrlAccel, darCtrl)
+			// Darwin: Cmd+X != Ctrl+X (only distinct when host ui.Cmd != ui.Ctrl;
+			// string-level darwin Cmd vs Ctrl distinction is verified unconditionally below).
+			if ui.Cmd != ui.Ctrl {
+				darCmd := canonicalMenuAccelerator(cmdAccel, "darwin")
+				darCtrl := canonicalMenuAccelerator(ctrlAccel, "darwin")
+				if darCmd == "" || darCtrl == "" || darCmd == darCtrl {
+					t.Fatalf("darwin collision for %v: Cmd(%q)=%q Ctrl(%q)=%q", k, cmdAccel, darCmd, ctrlAccel, darCtrl)
+				}
 			}
 
 			// Windows & Linux: Cmd+X (CmdOrCtrl) == Ctrl+X

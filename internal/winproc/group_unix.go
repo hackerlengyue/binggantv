@@ -75,12 +75,16 @@ type ownerStartResult struct {
 
 // runSupervisedOwnerHelper runs as a direct child of the supervisor helper in
 // its own process group (Setpgid: true, same session as the parent app). It
-// ignores SIGHUP/SIGINT/SIGTERM and blocks reading stdin until EOF or SIGKILL.
-// Because the supervisor is its direct parent and Go never auto-reaps children,
-// its PID/PGID remains kernel-pinned until the supervisor calls owner.Wait(),
-// even if the owner is externally SIGKILLed or SIGSTOPped.
+// ignores SIGHUP/SIGINT/SIGTERM, signals readiness on stdout so the supervisor
+// never emits "ready <ownerPID>" while SIGTERM still has default disposition,
+// and blocks reading stdin until EOF or SIGKILL. Because the supervisor is its
+// direct parent and Go never auto-reaps children, its PID/PGID remains
+// kernel-pinned until the supervisor calls owner.Wait(), even if the owner is
+// externally SIGKILLed or SIGSTOPped.
 func runSupervisedOwnerHelper() int {
 	signal.Ignore(syscall.SIGHUP, syscall.SIGINT, syscall.SIGTERM, syscall.SIGPIPE)
+	_, _ = io.WriteString(os.Stdout, "ok\n")
+	_ = os.Stdout.Close()
 	_, _ = io.Copy(io.Discard, os.Stdin)
 	return 0
 }
@@ -143,18 +147,41 @@ func runSupervisedProcessGroupSupervisor() int {
 			ownerCh <- ownerStartResult{err: err}
 			return
 		}
+		readyR, readyW, err := os.Pipe()
+		if err != nil {
+			_ = inR.Close()
+			_ = inW.Close()
+			ownerCh <- ownerStartResult{err: err}
+			return
+		}
 		ownerCmd := exec.Command(exe)
 		ownerCmd.Stdin = inR
+		ownerCmd.Stdout = readyW
 		ownerCmd.Dir = "/"
 		ownerCmd.Env = []string{supervisorHelperEnv + "=owner", "LC_ALL=C"}
 		ownerCmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		if err := ownerCmd.Start(); err != nil {
 			_ = inR.Close()
 			_ = inW.Close()
+			_ = readyR.Close()
+			_ = readyW.Close()
 			ownerCh <- ownerStartResult{err: err}
 			return
 		}
 		_ = inR.Close()
+		_ = readyW.Close()
+		line, readErr := bufio.NewReader(readyR).ReadString('\n')
+		_ = readyR.Close()
+		if readErr != nil || strings.TrimSpace(line) != "ok" {
+			_ = inW.Close()
+			_ = syscall.Kill(ownerCmd.Process.Pid, syscall.SIGKILL)
+			_ = ownerCmd.Wait()
+			if readErr == nil {
+				readErr = fmt.Errorf("unexpected owner readiness line %q", strings.TrimSpace(line))
+			}
+			ownerCh <- ownerStartResult{err: readErr}
+			return
+		}
 		ownerCh <- ownerStartResult{cmd: ownerCmd, inW: inW}
 	}()
 

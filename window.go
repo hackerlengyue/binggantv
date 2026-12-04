@@ -1690,7 +1690,7 @@ func stripConflictingRoleAccelerators(items []*mygo.MenuItem, goos string, extra
 	var strip func([]*mygo.MenuItem)
 	strip = func(list []*mygo.MenuItem) {
 		for _, item := range list {
-			if item == nil || item.Hidden {
+			if item == nil {
 				continue
 			}
 			if item.Role != "" && item.Accelerator != "" {
