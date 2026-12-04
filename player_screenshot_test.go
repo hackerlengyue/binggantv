@@ -212,7 +212,7 @@ func TestScreenshotRevealCommandPerOS(t *testing.T) {
 		t.Fatalf("darwin dir reveal = (%q, %v, %v)", name, args, err)
 	}
 	name, args, err = screenshotRevealCommand("linux", "/tmp/shots/frame.png", false)
-	if err != nil || name != "xdg-open" || len(args) != 1 || args[0] != "/tmp/shots" {
+	if err != nil || name != "xdg-open" || len(args) != 1 || args[0] != filepath.Dir("/tmp/shots/frame.png") {
 		t.Fatalf("linux file reveal = (%q, %v, %v)", name, args, err)
 	}
 	name, args, err = screenshotRevealCommand("windows", `C:\Users\me\Pictures\CookieTV\shot.png`, false)

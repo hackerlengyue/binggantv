@@ -6,6 +6,9 @@
 //
 
 import AVFoundation
+#if os(macOS)
+import Darwin
+#endif
 import FFmpegKit
 import Libavcodec
 import Libavfilter
@@ -2611,7 +2614,7 @@ private final class HLSHTTPPlaylistFetcher: NSObject, URLSessionDataDelegate, @u
                 var imported: CFArray?
                 guard SecItemImport(keyData as CFData, nil, nil, nil, [], nil, nil, &imported) == errSecSuccess,
                       let keys = imported as? [SecKey], let privateKey = keys.first,
-                      let identity = SecIdentityCreate(nil, certificate, privateKey) else { return nil }
+                      let identity = Self.makeIdentity(certificate: certificate, privateKey: privateKey) else { return nil }
                 clientCredential = URLCredential(identity: identity, certificates: certificates, persistence: .forSession)
                 #else
                 return nil
@@ -2624,6 +2627,19 @@ private final class HLSHTTPPlaylistFetcher: NSObject, URLSessionDataDelegate, @u
             clientCredential = nil
         }
     }
+
+    #if os(macOS)
+    private static func makeIdentity(certificate: SecCertificate, privateKey: SecKey) -> SecIdentity? {
+        // SecIdentityCreate is exported by Security.framework since macOS 10.12
+        // but is not declared in the macOS 15.5 SDK headers (Xcode 16.4).
+        typealias SecIdentityCreateFn = @convention(c) (CFAllocator?, SecCertificate, SecKey) -> Unmanaged<SecIdentity>?
+        guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "SecIdentityCreate") else {
+            return nil
+        }
+        let create = unsafeBitCast(sym, to: SecIdentityCreateFn.self)
+        return create(nil, certificate, privateKey)?.takeRetainedValue()
+    }
+    #endif
 
     private static func certificates(at path: String) -> [SecCertificate] {
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return [] }
