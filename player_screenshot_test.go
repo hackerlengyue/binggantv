@@ -792,3 +792,583 @@ func TestPlayerScreenshotFallbackPreservesBrowserHandoffCookies(t *testing.T) {
 		t.Fatalf("fallback lost the native proxy's cookie scope: status=%d, options=%+v", resp.StatusCode, opts)
 	}
 }
+
+func TestResolveDefaultScreenshotDirFallsBackWhenExistingPicturesUnwritable(t *testing.T) {
+	origGOOS := screenshotGOOS
+	origHome := screenshotUserHomeDir
+	origCfg := screenshotUserConfigDir
+	origMkdirTemp := screenshotMkdirTempFn
+	t.Cleanup(func() {
+		screenshotGOOS = origGOOS
+		screenshotUserHomeDir = origHome
+		screenshotUserConfigDir = origCfg
+		screenshotMkdirTempFn = origMkdirTemp
+	})
+
+	t.Run("hooked_staging_permission_error_and_partial_cleanup", func(t *testing.T) {
+		homeDir := t.TempDir()
+		cfgDir := t.TempDir()
+		primaryDir := filepath.Join(homeDir, "Pictures", screenshotDefaultFolderName)
+		if err := os.MkdirAll(primaryDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		fallbackDir := filepath.Join(cfgDir, "kankan", "screenshots")
+
+		screenshotGOOS = "darwin"
+		screenshotUserHomeDir = func() (string, error) { return homeDir, nil }
+		screenshotUserConfigDir = func() (string, error) { return cfgDir, nil }
+
+		partialStage := filepath.Join(t.TempDir(), "partial-stage")
+		if err := os.MkdirAll(partialStage, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		var triedDirs []string
+		screenshotMkdirTempFn = func(dir, pattern string) (string, error) {
+			triedDirs = append(triedDirs, dir)
+			if dir == primaryDir {
+				return partialStage, fmt.Errorf("staging blocked: %w", os.ErrPermission)
+			}
+			return os.MkdirTemp(dir, pattern)
+		}
+
+		got, err := resolveDefaultScreenshotDir()
+		if err != nil {
+			t.Fatalf("resolveDefaultScreenshotDir() error = %v, want fallback %q", err, fallbackDir)
+		}
+		if got != fallbackDir {
+			t.Fatalf("resolveDefaultScreenshotDir() = %q, want %q", got, fallbackDir)
+		}
+		if !slices.Equal(triedDirs, []string{primaryDir, fallbackDir}) {
+			t.Fatalf("staging probe order = %v, want [%s %s]", triedDirs, primaryDir, fallbackDir)
+		}
+		if _, statErr := os.Stat(partialStage); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("partial staging dir was not cleaned up: statErr=%v", statErr)
+		}
+		if entries, err := os.ReadDir(fallbackDir); err != nil || len(entries) != 0 {
+			t.Fatalf("fallback dir leaked probe staging dir: entries=%v err=%v", entries, err)
+		}
+
+		// When every candidate rejects staging creation, return ErrScreenshotDirectory + os.ErrPermission.
+		screenshotMkdirTempFn = func(dir, pattern string) (string, error) {
+			return "", os.ErrPermission
+		}
+		if dir, err := resolveDefaultScreenshotDir(); dir != "" || !errors.Is(err, player.ErrScreenshotDirectory) || !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("all-unwritable result = (%q, %v), want ErrScreenshotDirectory+ErrPermission", dir, err)
+		}
+	})
+
+	t.Run("real_readonly_existing_directory_non_root", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("POSIX non-root chmod 0555 enforcement check")
+		}
+		homeDir := t.TempDir()
+		cfgDir := t.TempDir()
+		primaryDir := filepath.Join(homeDir, "Pictures", screenshotDefaultFolderName)
+		if err := os.MkdirAll(primaryDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(primaryDir, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(primaryDir, 0o755) })
+
+		t.Setenv("USERPROFILE", homeDir)
+		t.Setenv("HOME", homeDir)
+		screenshotGOOS = runtime.GOOS
+		screenshotUserHomeDir = func() (string, error) { return homeDir, nil }
+		screenshotUserConfigDir = func() (string, error) { return cfgDir, nil }
+		screenshotMkdirTempFn = os.MkdirTemp
+
+		// Confirm os.MkdirAll alone succeeds on the existing read-only directory.
+		if err := os.MkdirAll(primaryDir, 0o755); err != nil {
+			t.Fatalf("fixture assumption failed: os.MkdirAll(readonly) = %v", err)
+		}
+		wantFallback := filepath.Join(cfgDir, "kankan", "screenshots")
+		got, err := resolveDefaultScreenshotDir()
+		if err != nil {
+			t.Fatalf("resolveDefaultScreenshotDir() on read-only Pictures dir failed: %v", err)
+		}
+		if got != wantFallback {
+			t.Fatalf("resolveDefaultScreenshotDir() = %q, want %q", got, wantFallback)
+		}
+	})
+}
+
+func TestCapturePlayerScreenshotAsyncFallsBackToConfigDirWhenPicturesUnwritable(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		useNative bool
+	}{
+		{name: "native", useNative: true},
+		{name: "ffmpeg_fallback", useNative: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			origGOOS := screenshotGOOS
+			origHome := screenshotUserHomeDir
+			origCfg := screenshotUserConfigDir
+			origMkdirTemp := screenshotMkdirTempFn
+			origPublish := publishScreenshotPNGInRootFn
+			origResolveDir := resolveScreenshotDirFn
+			origFFmpeg := captureScreenshotFFmpegFn
+			origReveal := revealScreenshotPathFn
+			origNow := screenshotNowFn
+			t.Cleanup(func() {
+				screenshotGOOS = origGOOS
+				screenshotUserHomeDir = origHome
+				screenshotUserConfigDir = origCfg
+				screenshotMkdirTempFn = origMkdirTemp
+				publishScreenshotPNGInRootFn = origPublish
+				resolveScreenshotDirFn = origResolveDir
+				captureScreenshotFFmpegFn = origFFmpeg
+				revealScreenshotPathFn = origReveal
+				screenshotNowFn = origNow
+			})
+
+			homeDir := t.TempDir()
+			cfgDir := t.TempDir()
+			primaryDir := filepath.Join(homeDir, "Pictures", screenshotDefaultFolderName)
+			if err := os.MkdirAll(primaryDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			fallbackDir := filepath.Join(cfgDir, "kankan", "screenshots")
+			if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+				if err := os.Chmod(primaryDir, 0o555); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = os.Chmod(primaryDir, 0o755) })
+			} else {
+				publishScreenshotPNGInRootFn = func(ctx context.Context, srcRoot *os.Root, srcName string, dstRoot *os.Root, dstName string, sameRootRelSrc string) error {
+					if dstRoot.Name() == primaryDir {
+						return os.ErrPermission
+					}
+					return player.PublishScreenshotPNGInRoot(ctx, srcRoot, srcName, dstRoot, dstName, sameRootRelSrc)
+				}
+			}
+
+			screenshotGOOS = "darwin"
+			screenshotUserHomeDir = func() (string, error) { return homeDir, nil }
+			screenshotUserConfigDir = func() (string, error) { return cfgDir, nil }
+			resolveScreenshotDirFn = nil // Exercise the real production staging path.
+			screenshotMkdirTempFn = os.MkdirTemp
+			screenshotNowFn = func() time.Time { return time.Date(2026, 12, 4, 13, 45, 0, 0, time.UTC) }
+
+			validPNG := makeScreenshotTestPNG(t)
+			a := newTestAppWithStore(t)
+			queue := make(chan func(), 8)
+			a.dispatchFn = func(fn func()) { queue <- fn }
+
+			a.player.channel = model.Channel{model.KeyName: "CCTV-1", model.KeyURL: "https://example.com/live.m3u8"}
+			a.player.sessionActive = true
+			a.player.playing = true
+			a.player.loadReqID = 1
+
+			if tc.useNative {
+				a.player.nativeActive = true
+				a.player.nativeSurf = &screenshotCapableFakeSurface{
+					fakeNativePlayerSurface: newFakeNativePlayerSurface(backendKindAppleplayer),
+					captureFn: func(_ context.Context, outputPath string) error {
+						return os.WriteFile(outputPath, validPNG, 0o600)
+					},
+				}
+				captureScreenshotFFmpegFn = func(context.Context, player.ScreenshotFallbackOptions, string) error {
+					t.Error("FFmpeg fallback should not run when native capture succeeds")
+					return errors.New("unexpected fallback")
+				}
+			} else {
+				a.player.nativeActive = true
+				a.player.nativeSurf = &screenshotCapableFakeSurface{
+					fakeNativePlayerSurface: newFakeNativePlayerSurface(backendKindAppleplayer),
+					captureFn: func(context.Context, string) error {
+						return errors.New("native buffer unavailable")
+					},
+				}
+				captureScreenshotFFmpegFn = func(_ context.Context, _ player.ScreenshotFallbackOptions, outputPath string) error {
+					return os.WriteFile(outputPath, validPNG, 0o600)
+				}
+			}
+
+			revealed := make(chan string, 1)
+			revealScreenshotPathFn = func(path string) error {
+				revealed <- path
+				return nil
+			}
+
+			a.capturePlayerScreenshotAsync()
+			timer := time.NewTimer(3 * time.Second)
+			defer timer.Stop()
+			for a.playerExtra().screenshotBusy {
+				select {
+				case fn := <-queue:
+					fn()
+				case <-timer.C:
+					t.Fatal("timed out waiting for screenshot completion")
+				}
+			}
+
+			if len(a.pendingToasts) == 0 {
+				t.Fatal("expected success toast after fallback save")
+			}
+			toast := a.pendingToasts[len(a.pendingToasts)-1]
+			if toast.Type != "success" || toast.Title != "截图已保存" || toast.OnAction == nil {
+				t.Fatalf("unexpected toast: %#v", toast)
+			}
+
+			toast.OnAction()
+			var savedPath string
+			select {
+			case savedPath = <-revealed:
+			case <-time.After(2 * time.Second):
+				t.Fatal("reveal action did not report saved path")
+			}
+
+			if filepath.Dir(savedPath) != fallbackDir {
+				t.Fatalf("saved screenshot in %q, want fallback dir %q", filepath.Dir(savedPath), fallbackDir)
+			}
+			if err := player.ValidateScreenshotPNGFile(savedPath); err != nil {
+				t.Fatalf("saved fallback PNG failed validation: %v", err)
+			}
+			if entries, err := os.ReadDir(fallbackDir); err != nil || len(entries) != 1 || entries[0].Name() != filepath.Base(savedPath) {
+				t.Fatalf("unexpected fallback dir contents (leaked stage?): entries=%v err=%v", entries, err)
+			}
+			if entries, err := os.ReadDir(primaryDir); err != nil || len(entries) != 0 {
+				t.Fatalf("unwritable primary dir was modified: entries=%v err=%v", entries, err)
+			}
+		})
+	}
+}
+
+func TestCapturePlayerScreenshotAsyncFallsBackToConfigDirWhenPublishFailsAfterStage(t *testing.T) {
+	runAsyncCapture := func(
+		t *testing.T,
+		useNative bool,
+		homeDir, cfgDir string,
+		onWrite func(outputPath string) error,
+	) (savedPath string, captureCalls int32) {
+		t.Helper()
+		origGOOS := screenshotGOOS
+		origHome := screenshotUserHomeDir
+		origCfg := screenshotUserConfigDir
+		origMkdirTemp := screenshotMkdirTempFn
+		origResolveDir := resolveScreenshotDirFn
+		origFFmpeg := captureScreenshotFFmpegFn
+		origReveal := revealScreenshotPathFn
+		origNow := screenshotNowFn
+		t.Cleanup(func() {
+			screenshotGOOS = origGOOS
+			screenshotUserHomeDir = origHome
+			screenshotUserConfigDir = origCfg
+			screenshotMkdirTempFn = origMkdirTemp
+			resolveScreenshotDirFn = origResolveDir
+			captureScreenshotFFmpegFn = origFFmpeg
+			revealScreenshotPathFn = origReveal
+			screenshotNowFn = origNow
+		})
+
+		t.Setenv("USERPROFILE", homeDir)
+		t.Setenv("HOME", homeDir)
+		screenshotGOOS = runtime.GOOS
+		screenshotUserHomeDir = func() (string, error) { return homeDir, nil }
+		screenshotUserConfigDir = func() (string, error) { return cfgDir, nil }
+		screenshotMkdirTempFn = os.MkdirTemp
+		resolveScreenshotDirFn = nil
+		screenshotNowFn = func() time.Time { return time.Date(2026, 12, 4, 14, 15, 0, 0, time.UTC) }
+
+		validPNG := makeScreenshotTestPNG(t)
+		a := newTestAppWithStore(t)
+		queue := make(chan func(), 8)
+		a.dispatchFn = func(fn func()) { queue <- fn }
+
+		a.player.channel = model.Channel{model.KeyName: "CCTV-5", model.KeyURL: "https://example.com/live.m3u8"}
+		a.player.sessionActive = true
+		a.player.playing = true
+		a.player.loadReqID = 1
+
+		var calls atomic.Int32
+		writeAndHook := func(outputPath string) error {
+			calls.Add(1)
+			if err := os.WriteFile(outputPath, validPNG, 0o600); err != nil {
+				return err
+			}
+			if onWrite != nil {
+				return onWrite(outputPath)
+			}
+			return nil
+		}
+
+		if useNative {
+			a.player.nativeActive = true
+			a.player.nativeSurf = &screenshotCapableFakeSurface{
+				fakeNativePlayerSurface: newFakeNativePlayerSurface(backendKindAppleplayer),
+				captureFn: func(_ context.Context, outputPath string) error {
+					return writeAndHook(outputPath)
+				},
+			}
+			captureScreenshotFFmpegFn = func(context.Context, player.ScreenshotFallbackOptions, string) error {
+				t.Error("FFmpeg fallback must not run after native capture already staged a valid PNG")
+				return errors.New("unexpected fallback")
+			}
+		} else {
+			a.player.nativeActive = true
+			a.player.nativeSurf = &screenshotCapableFakeSurface{
+				fakeNativePlayerSurface: newFakeNativePlayerSurface(backendKindAppleplayer),
+				captureFn: func(context.Context, string) error {
+					return errors.New("native pixel buffer unavailable")
+				},
+			}
+			captureScreenshotFFmpegFn = func(_ context.Context, _ player.ScreenshotFallbackOptions, outputPath string) error {
+				return writeAndHook(outputPath)
+			}
+		}
+
+		revealed := make(chan string, 1)
+		revealScreenshotPathFn = func(path string) error {
+			revealed <- path
+			return nil
+		}
+
+		a.capturePlayerScreenshotAsync()
+		timer := time.NewTimer(3 * time.Second)
+		defer timer.Stop()
+		for a.playerExtra().screenshotBusy {
+			select {
+			case fn := <-queue:
+				fn()
+			case <-timer.C:
+				t.Fatal("timed out waiting for screenshot completion")
+			}
+		}
+
+		if len(a.pendingToasts) == 0 {
+			t.Fatal("expected success toast after fallback publication")
+		}
+		toast := a.pendingToasts[len(a.pendingToasts)-1]
+		if toast.Type != "success" || toast.Title != "截图已保存" || toast.OnAction == nil {
+			t.Fatalf("unexpected toast: %#v", toast)
+		}
+		toast.OnAction()
+		select {
+		case savedPath = <-revealed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("reveal action did not report saved path")
+		}
+		return savedPath, calls.Load()
+	}
+
+	for _, tc := range []struct {
+		name      string
+		useNative bool
+	}{
+		{name: "native", useNative: true},
+		{name: "ffmpeg_fallback", useNative: false},
+	} {
+		t.Run("hooked_publish_permission_error/"+tc.name, func(t *testing.T) {
+			origPublish := publishScreenshotPNGInRootFn
+			t.Cleanup(func() { publishScreenshotPNGInRootFn = origPublish })
+
+			homeDir := t.TempDir()
+			cfgDir := t.TempDir()
+			primaryDir := filepath.Join(homeDir, "Pictures", screenshotDefaultFolderName)
+			fallbackDir := filepath.Join(cfgDir, "kankan", "screenshots")
+
+			var primaryAttempts, fallbackAttempts atomic.Int32
+			publishScreenshotPNGInRootFn = func(ctx context.Context, srcRoot *os.Root, srcName string, dstRoot *os.Root, dstName string, sameRootRelSrc string) error {
+				if dstRoot.Name() == primaryDir {
+					primaryAttempts.Add(1)
+					return fmt.Errorf("primary publish denied: %w", os.ErrPermission)
+				}
+				fallbackAttempts.Add(1)
+				return player.PublishScreenshotPNGInRoot(ctx, srcRoot, srcName, dstRoot, dstName, sameRootRelSrc)
+			}
+
+			savedPath, calls := runAsyncCapture(t, tc.useNative, homeDir, cfgDir, nil)
+			if calls != 1 {
+				t.Fatalf("expected exactly 1 capture call, got %d", calls)
+			}
+			if primaryAttempts.Load() != 1 || fallbackAttempts.Load() != 1 {
+				t.Fatalf("publish attempts = primary:%d fallback:%d, want 1 and 1", primaryAttempts.Load(), fallbackAttempts.Load())
+			}
+			if filepath.Dir(savedPath) != fallbackDir {
+				t.Fatalf("saved screenshot in %q, want fallback dir %q", filepath.Dir(savedPath), fallbackDir)
+			}
+			if err := player.ValidateScreenshotPNGFile(savedPath); err != nil {
+				t.Fatalf("saved fallback PNG failed validation: %v", err)
+			}
+			if entries, err := os.ReadDir(fallbackDir); err != nil || len(entries) != 1 || entries[0].Name() != filepath.Base(savedPath) {
+				t.Fatalf("unexpected fallback dir contents: entries=%v err=%v", entries, err)
+			}
+			if entries, err := os.ReadDir(primaryDir); err != nil || len(entries) != 0 {
+				t.Fatalf("primary dir leaked stage or files after fallback publish: entries=%v err=%v", entries, err)
+			}
+		})
+
+		t.Run("real_parent_becomes_readonly_during_capture/"+tc.name, func(t *testing.T) {
+			if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+				t.Skip("POSIX non-root chmod 0555 enforcement check")
+			}
+			homeDir := t.TempDir()
+			cfgDir := t.TempDir()
+			primaryDir := filepath.Join(homeDir, "Pictures", screenshotDefaultFolderName)
+			if err := os.MkdirAll(primaryDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			fallbackDir := filepath.Join(cfgDir, "kankan", "screenshots")
+			t.Cleanup(func() { _ = os.Chmod(primaryDir, 0o755) })
+
+			savedPath, calls := runAsyncCapture(t, tc.useNative, homeDir, cfgDir, func(outputPath string) error {
+				// Stage lives in a private temp dir, never inside primaryDir; turn
+				// primaryDir read-only during capture before publication runs.
+				return os.Chmod(primaryDir, 0o555)
+			})
+			if calls != 1 {
+				t.Fatalf("expected exactly 1 capture call, got %d", calls)
+			}
+			if filepath.Dir(savedPath) != fallbackDir {
+				t.Fatalf("saved screenshot in %q, want fallback dir %q", filepath.Dir(savedPath), fallbackDir)
+			}
+			if err := player.ValidateScreenshotPNGFile(savedPath); err != nil {
+				t.Fatalf("saved fallback PNG failed validation: %v", err)
+			}
+			if entries, err := os.ReadDir(fallbackDir); err != nil || len(entries) != 1 || entries[0].Name() != filepath.Base(savedPath) {
+				t.Fatalf("unexpected fallback dir contents: entries=%v err=%v", entries, err)
+			}
+			// Read-only primaryDir must contain ZERO leftover staging directories or PNGs.
+			if entries, err := os.ReadDir(primaryDir); err != nil || len(entries) != 0 {
+				t.Fatalf("read-only primaryDir left behind staging dirs or files: entries=%v err=%v", entries, err)
+			}
+		})
+
+		t.Run("destination_replaced_by_writable_symlink_during_capture/"+tc.name, func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("requires POSIX symlink support")
+			}
+			homeDir := t.TempDir()
+			cfgDir := t.TempDir()
+			picturesDir := filepath.Join(homeDir, "Pictures")
+			primaryDir := filepath.Join(picturesDir, screenshotDefaultFolderName)
+			movedDir := filepath.Join(homeDir, screenshotDefaultFolderName+".moved")
+			writableDecoyDir := t.TempDir()
+			if err := os.MkdirAll(primaryDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			fallbackDir := filepath.Join(cfgDir, "kankan", "screenshots")
+
+			savedPath, calls := runAsyncCapture(t, tc.useNative, homeDir, cfgDir, func(outputPath string) error {
+				// Keep Pictures writable; replace Pictures/CookieTV with a symlink to
+				// another writable directory during capture. Publication must reject
+				// the symlinked destination and fall back to cfgDir without writing
+				// into writableDecoyDir.
+				if err := os.Rename(primaryDir, movedDir); err != nil {
+					return err
+				}
+				return os.Symlink(writableDecoyDir, primaryDir)
+			})
+			if calls != 1 {
+				t.Fatalf("expected exactly 1 capture call, got %d", calls)
+			}
+			if filepath.Dir(savedPath) != fallbackDir {
+				t.Fatalf("saved screenshot in %q, want fallback dir %q", filepath.Dir(savedPath), fallbackDir)
+			}
+			if err := player.ValidateScreenshotPNGFile(savedPath); err != nil {
+				t.Fatalf("saved fallback PNG failed validation: %v", err)
+			}
+			if entries, err := os.ReadDir(writableDecoyDir); err != nil || len(entries) != 0 {
+				t.Fatalf("writable symlink target was modified: entries=%v err=%v", entries, err)
+			}
+			if entries, err := os.ReadDir(movedDir); err != nil || len(entries) != 0 {
+				t.Fatalf("moved primary dir had unexpected entries: entries=%v err=%v", entries, err)
+			}
+		})
+
+		t.Run("destination_renamed_during_capture_with_writable_parent/"+tc.name, func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("Windows does not allow renaming a directory held open by os.Root")
+			}
+			homeDir := t.TempDir()
+			cfgDir := t.TempDir()
+			picturesDir := filepath.Join(homeDir, "Pictures")
+			primaryDir := filepath.Join(picturesDir, screenshotDefaultFolderName)
+			movedDir := filepath.Join(homeDir, screenshotDefaultFolderName+".moved")
+			if err := os.MkdirAll(primaryDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			fallbackDir := filepath.Join(cfgDir, "kankan", "screenshots")
+
+			savedPath, calls := runAsyncCapture(t, tc.useNative, homeDir, cfgDir, func(outputPath string) error {
+				// Keep Pictures writable; rename Pictures/CookieTV away during capture.
+				// Because primaryDir was pinned before capture, publication must NOT
+				// silently recreate Pictures/CookieTV via MkdirAll and must fall back
+				// cleanly to cfgDir.
+				return os.Rename(primaryDir, movedDir)
+			})
+			if calls != 1 {
+				t.Fatalf("expected exactly 1 capture call, got %d", calls)
+			}
+			if filepath.Dir(savedPath) != fallbackDir {
+				t.Fatalf("saved screenshot in %q, want fallback dir %q", filepath.Dir(savedPath), fallbackDir)
+			}
+			if err := player.ValidateScreenshotPNGFile(savedPath); err != nil {
+				t.Fatalf("saved fallback PNG failed validation: %v", err)
+			}
+			if entries, err := os.ReadDir(movedDir); err != nil || len(entries) != 0 {
+				t.Fatalf("moved primary dir had unexpected entries: entries=%v err=%v", entries, err)
+			}
+			if entries, err := os.ReadDir(picturesDir); err != nil || len(entries) != 0 {
+				t.Fatalf("writable pictures dir had recreated CookieTV directory: entries=%v err=%v", entries, err)
+			}
+		})
+
+		t.Run("parent_retargeted_during_publish_rejects_stale_reveal_path/"+tc.name, func(t *testing.T) {
+			if runtime.GOOS == "windows" {
+				t.Skip("requires POSIX symlink support")
+			}
+			origPublish := publishScreenshotPNGInRootFn
+			t.Cleanup(func() { publishScreenshotPNGInRootFn = origPublish })
+
+			homeDir := t.TempDir()
+			cfgDir := t.TempDir()
+			primaryDir := filepath.Join(homeDir, "Pictures", screenshotDefaultFolderName)
+			movedDir := filepath.Join(homeDir, "Pictures", screenshotDefaultFolderName+".moved")
+			decoyDir := t.TempDir()
+			fallbackDir := filepath.Join(cfgDir, "kankan", "screenshots")
+			if err := os.MkdirAll(primaryDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			publishScreenshotPNGInRootFn = func(ctx context.Context, srcRoot *os.Root, srcName string, dstRoot *os.Root, dstName string, sameRootRelSrc string) error {
+				if err := player.PublishScreenshotPNGInRoot(ctx, srcRoot, srcName, dstRoot, dstName, sameRootRelSrc); err != nil {
+					return err
+				}
+				if dstRoot.Name() == primaryDir {
+					// Simulate primaryDir moving and its path being retargeted to decoyDir
+					// during the copy/link step. Post-publish verification must reject the
+					// stale reveal path, remove the orphaned file from movedDir via dstRoot,
+					// and fall back cleanly to cfgDir.
+					if err := os.Rename(primaryDir, movedDir); err != nil {
+						return err
+					}
+					if err := os.Symlink(decoyDir, primaryDir); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
+
+			savedPath, calls := runAsyncCapture(t, tc.useNative, homeDir, cfgDir, nil)
+			if calls != 1 {
+				t.Fatalf("expected exactly 1 capture call, got %d", calls)
+			}
+			if filepath.Dir(savedPath) != fallbackDir {
+				t.Fatalf("saved screenshot in %q, want fallback dir %q", filepath.Dir(savedPath), fallbackDir)
+			}
+			if err := player.ValidateScreenshotPNGFile(savedPath); err != nil {
+				t.Fatalf("saved fallback PNG failed validation: %v", err)
+			}
+			if entries, err := os.ReadDir(decoyDir); err != nil || len(entries) != 0 {
+				t.Fatalf("retargeted symlink decoy dir was modified: entries=%v err=%v", entries, err)
+			}
+			if entries, err := os.ReadDir(movedDir); err != nil || len(entries) != 0 {
+				t.Fatalf("orphaned published PNG or stage left in movedDir: entries=%v err=%v", entries, err)
+			}
+		})
+	}
+}

@@ -162,12 +162,19 @@ func runScreenshotFFmpeg(ctx context.Context, ff string, opts ScreenshotFallback
 	}
 
 	dir := filepath.Dir(outputPath)
+	dirRoot, err := os.OpenRoot(dir)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrScreenshotDirectory, err)
+	}
+	defer dirRoot.Close()
+
 	tmpFile, err := os.CreateTemp(dir, ".kankan-shot-*.png")
 	if err != nil {
 		return fmt.Errorf("创建截图临时文件失败：%w", err)
 	}
 	tmpPath := tmpFile.Name()
-	defer os.Remove(tmpPath)
+	tmpName := filepath.Base(tmpPath)
+	defer dirRoot.Remove(tmpName)
 	if err := tmpFile.Close(); err != nil {
 		return err
 	}
@@ -201,10 +208,10 @@ func runScreenshotFFmpeg(ctx context.Context, ff string, opts ScreenshotFallback
 		return &screenshotProcessError{diagnostic: diagnostic, cause: runErr}
 	}
 
-	if err := ValidateScreenshotPNGFile(tmpPath); err != nil {
+	if err := ValidateScreenshotPNGInRoot(dirRoot, tmpName); err != nil {
 		return err
 	}
-	return PublishScreenshotPNG(ctx, tmpPath, outputPath)
+	return PublishScreenshotPNGInRoot(ctx, dirRoot, tmpName, dirRoot, filepath.Base(outputPath), tmpName)
 }
 
 func buildFFmpegScreenshotArgs(opts StreamOptions, rawURL, inputURL string, isHTTP, isLocal, useProxyUpstream bool, seekSec float64, outPath string) []string {
@@ -248,7 +255,31 @@ func ValidateScreenshotPNGFile(path string) error {
 		return err
 	}
 	defer f.Close()
+	return validateScreenshotPNG(f)
+}
 
+// ValidateScreenshotPNGInRoot validates a regular PNG file relative to a pinned
+// directory root without re-resolving parent paths.
+func ValidateScreenshotPNGInRoot(root *os.Root, name string) error {
+	if root == nil {
+		return ErrScreenshotDirectory
+	}
+	info, err := root.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() > screenshotMaxPNGBytes {
+		return ErrScreenshotInvalidPNG
+	}
+	f, err := root.Open(name)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return validateScreenshotPNG(f)
+}
+
+func validateScreenshotPNG(f *os.File) error {
 	reader := bufio.NewReader(io.LimitReader(f, screenshotMaxPNGBytes+1))
 	config, err := png.DecodeConfig(reader)
 	if err != nil || config.Width > screenshotMaxPNGDimension || config.Height > screenshotMaxPNGDimension ||
@@ -272,6 +303,74 @@ func ValidateScreenshotPNGFile(path string) error {
 // an existing destination. The caller owns cleanup of the staging file.
 func PublishScreenshotPNG(ctx context.Context, stagedPath, destination string) error {
 	return publishScreenshotPNG(ctx, stagedPath, destination, os.Link)
+}
+
+// PublishScreenshotPNGInRoot publishes a validated staging file from
+// srcRoot/srcName into dstRoot/dstName without overwriting an existing file or
+// re-resolving parent directory paths. When sameRootRelSrc is non-empty (i.e.
+// the source file lives inside dstRoot), a root-scoped hard link is attempted
+// first before falling back to an exclusive copy. The caller owns cleanup of
+// the staging file.
+func PublishScreenshotPNGInRoot(
+	ctx context.Context,
+	srcRoot *os.Root,
+	srcName string,
+	dstRoot *os.Root,
+	dstName string,
+	sameRootRelSrc string,
+) error {
+	if srcRoot == nil || dstRoot == nil {
+		return ErrScreenshotDirectory
+	}
+	var linkFn func(string, string) error
+	if sameRootRelSrc != "" {
+		linkFn = dstRoot.Link
+	}
+	return publishScreenshotPNGInRoot(ctx, srcRoot, srcName, dstRoot, dstName, sameRootRelSrc, linkFn)
+}
+
+func publishScreenshotPNGInRoot(
+	ctx context.Context,
+	srcRoot *os.Root,
+	srcName string,
+	dstRoot *os.Root,
+	dstName string,
+	sameRootRelSrc string,
+	link func(string, string) error,
+) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if link != nil && sameRootRelSrc != "" {
+		if err := link(sameRootRelSrc, dstName); err == nil || errors.Is(err, os.ErrExist) {
+			return err
+		}
+	}
+
+	// Filesystems without hard links (or cross-directory fallback publication)
+	// still support exclusive file creation. O_EXCL detects collisions even
+	// when a failed link couldn't report one.
+	src, err := srcRoot.Open(srcName)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	dst, err := dstRoot.OpenFile(dstName, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(dst, src)
+	if err == nil {
+		err = dst.Sync()
+	}
+	err = errors.Join(err, dst.Close(), ctx.Err())
+	if err != nil {
+		_ = dstRoot.Remove(dstName)
+	}
+	return err
 }
 
 func publishScreenshotPNG(ctx context.Context, stagedPath, destination string, link func(string, string) error) error {

@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"binggantv/internal/epg"
@@ -1565,6 +1566,726 @@ func TestVODSeriesRefreshFailuresNotifyAndPreserveCachedContent(t *testing.T) {
 			}
 			checkNotice()
 			a.settings.useCustomProxy = false
+		})
+	}
+}
+
+func TestMemoryWarningPreservesActiveVODAndSeriesCatalogsAndTrimsInactive(t *testing.T) {
+	for _, cfgType := range []model.ConfigType{model.ConfigTypeXtream, model.ConfigTypeStalker} {
+		t.Run(string(cfgType), func(t *testing.T) {
+			a := newApp()
+			defer a.shutdown()
+			a.settings.language = "简体中文"
+
+			wm := &windowManager{app: a, mainWin: &mygo.Window{}}
+			wm.bindAppHooks()
+			wm.setDispatchRunner(func(fn func()) { fn() })
+			t.Cleanup(func() {
+				unregisterWindowManager(a)
+				wm.closeDispatch()
+			})
+
+			activeCfg := &model.Config{
+				ID:        "cfg-active-" + string(cfgType),
+				Title:     "Active " + string(cfgType),
+				Type:      cfgType,
+				RemoteURL: "http://portal.example",
+				Username:  "u",
+				Password:  "00:1A:79:00:00:01",
+				Selected:  true,
+				Channels:  []model.Channel{{model.KeyName: "Live One", model.KeyURL: "http://portal.example/live/1.ts"}},
+			}
+			otherType := model.ConfigTypeStalker
+			if cfgType == model.ConfigTypeStalker {
+				otherType = model.ConfigTypeXtream
+			}
+			otherCfg := &model.Config{
+				ID:        "cfg-other-" + string(otherType),
+				Title:     "Other " + string(otherType),
+				Type:      otherType,
+				RemoteURL: "http://other.example",
+				Username:  "u2",
+				Password:  "00:1A:79:00:00:02",
+			}
+			activeCfg.NormalizeDefaults()
+			otherCfg.NormalizeDefaults()
+			a.setConfigs([]*model.Config{activeCfg, otherCfg})
+			a.activeConfigID = activeCfg.ID
+			a.markConfigChannelsLoaded(activeCfg.ID)
+			a.markConfigChannelsLoaded(otherCfg.ID)
+
+			seedAll := func() (otherVODCtx, otherSeriesCtx context.Context) {
+				st := a.vodSeries()
+				vod := a.vodCacheEntryFor(activeCfg)
+				vod.loaded = true
+				vod.items = []model.Channel{
+					{model.KeyEntryID: "v1", model.KeyName: "Blade Runner", model.KeyGroupTitle: "Sci-Fi", model.KeyMediaMode: "vod", model.KeyURL: "http://portal.example/vod/1.mp4"},
+					{model.KeyEntryID: "v2", model.KeyName: "Paddington", model.KeyGroupTitle: "Family", model.KeyMediaMode: "vod", model.KeyURL: "http://portal.example/vod/2.mp4"},
+				}
+				vod.cats = []string{"Sci-Fi", "Family"}
+
+				series := a.seriesCacheEntryFor(activeCfg)
+				series.loaded = true
+				series.items = []source.SeriesItem{
+					{SeriesID: "s1", Name: "Severance", CategoryName: "Sci-Fi"},
+					{SeriesID: "s2", Name: "Shogun", CategoryName: "Drama"},
+				}
+				series.cats = []string{"Sci-Fi", "Drama"}
+
+				info1 := a.seriesInfoCacheEntryFor(activeCfg, "s1")
+				info1.loaded = true
+				info1.info = &source.SeriesInfoResult{
+					Series: series.items[0],
+					Seasons: []source.SeriesSeason{{
+						SeasonNumber: 1,
+						Name:         "Season 1",
+						Episodes: []source.SeriesEpisode{{
+							ID: "e1", Season: 1, EpisodeNum: 1, Title: "Good News About Hell",
+							Channel: model.Channel{model.KeyName: "Good News About Hell", model.KeyURL: "http://portal.example/ep/1.mp4"},
+						}},
+					}},
+				}
+				info2 := a.seriesInfoCacheEntryFor(activeCfg, "s2")
+				info2.loaded = true
+				info2.info = &source.SeriesInfoResult{Series: series.items[1]}
+
+				otherVOD := a.vodCacheEntryFor(otherCfg)
+				otherVOD.loaded = true
+				otherVOD.items = []model.Channel{{model.KeyEntryID: "ov1", model.KeyName: "Other Movie"}}
+				otherSeries := a.seriesCacheEntryFor(otherCfg)
+				otherSeries.loaded = true
+				otherSeries.items = []source.SeriesItem{{SeriesID: "os1", Name: "Other Show"}}
+				otherInfo := a.seriesInfoCacheEntryFor(otherCfg, "os1")
+				otherInfo.loaded = true
+
+				var cancelOtherVOD, cancelOtherSeries context.CancelFunc
+				otherVODCtx, cancelOtherVOD = context.WithCancel(t.Context())
+				otherSeriesCtx, cancelOtherSeries = context.WithCancel(t.Context())
+				st.registerCancel("vod:"+otherCfg.ID, cancelOtherVOD)
+				st.registerCancel("series:"+otherCfg.ID, cancelOtherSeries)
+				return otherVODCtx, otherSeriesCtx
+			}
+
+			tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+
+			// 1. Active VOD tab: memory warning preserves active VOD catalog & filter while trimming Series/other caches.
+			otherVODCtx, otherSeriesCtx := seedAll()
+			st := a.vodSeries()
+			a.activeTab = "home"
+			st.activeTab = homeModeVOD
+			st.lastTab = homeModeVOD
+			a.selectedFilter = "Sci-Fi"
+			a.searchQuery = "Blade"
+
+			wm.handleNativeMemoryWarning()
+			tt.Frame()
+
+			if !tt.HasText("Blade Runner") || tt.HasText("当前配置暂无点播内容") {
+				t.Fatalf("active VOD catalog falsely cleared after memory warning: texts=%q", tt.Texts())
+			}
+			if len(st.vodByCfg) != 1 || st.vodByCfg[activeCfg.ID] == nil || st.vodByCfg[otherCfg.ID] != nil {
+				t.Fatalf("expected only active VOD cache kept, got keys=%v", st.vodByCfg)
+			}
+			if len(st.seriesByCfg) != 0 || len(st.seriesInfoByKey) != 0 {
+				t.Fatalf("inactive series/detail caches survived VOD memory warning: series=%d info=%d", len(st.seriesByCfg), len(st.seriesInfoByKey))
+			}
+			if otherVODCtx.Err() == nil || otherSeriesCtx.Err() == nil {
+				t.Fatal("inactive config in-flight requests were not canceled on memory warning")
+			}
+
+			// 2. Active Series tab + open series modal: preserves Series catalog & open modal detail, trims VOD & other details.
+			a.selectedFilter = ""
+			a.searchQuery = ""
+			seedAll()
+			st.activeTab = homeModeSeries
+			st.lastTab = homeModeSeries
+			st.modalOpen = true
+			st.modalCfgID = activeCfg.ID
+			st.modalSeries = source.SeriesItem{SeriesID: "s1", Name: "Severance"}
+
+			wm.handleNativeMemoryWarning()
+			tt.Frame()
+
+			if !tt.HasText("Severance") || tt.HasText("当前配置暂无剧集内容") {
+				t.Fatalf("active Series catalog falsely cleared after memory warning: texts=%q", tt.Texts())
+			}
+			if !tt.HasText("Good News About Hell") || tt.HasText("暂无可播放剧集") {
+				t.Fatalf("open Series detail modal falsely cleared after memory warning: texts=%q", tt.Texts())
+			}
+			if len(st.vodByCfg) != 0 {
+				t.Fatalf("inactive VOD cache survived Series memory warning: %d", len(st.vodByCfg))
+			}
+			if len(st.seriesByCfg) != 1 || st.seriesByCfg[activeCfg.ID] == nil {
+				t.Fatalf("expected only active Series cache kept, got %v", st.seriesByCfg)
+			}
+			if len(st.seriesInfoByKey) != 1 || st.seriesInfoByKey[seriesInfoCacheKey(activeCfg.ID, "s1")] == nil {
+				t.Fatalf("expected only open modal series info kept, got %v", st.seriesInfoByKey)
+			}
+			a.resetSeriesModal()
+
+			// 3. Inactive Live tab trims ALL VOD/Series/Info caches.
+			seedAll()
+			st.activeTab = homeModeLive
+			st.lastTab = homeModeLive
+			wm.handleNativeMemoryWarning()
+			if len(st.vodByCfg)+len(st.seriesByCfg)+len(st.seriesInfoByKey) != 0 {
+				t.Fatalf("Live tab memory warning left VOD/Series caches populated: vod=%d series=%d info=%d",
+					len(st.vodByCfg), len(st.seriesByCfg), len(st.seriesInfoByKey))
+			}
+
+			// 4. Non-home sidebar tab (e.g. settings) trims ALL VOD/Series caches.
+			seedAll()
+			a.activeTab = "settings"
+			st.activeTab = homeModeVOD
+			st.lastTab = homeModeVOD
+			wm.handleNativeMemoryWarning()
+			if len(st.vodByCfg)+len(st.seriesByCfg)+len(st.seriesInfoByKey) != 0 {
+				t.Fatalf("background sidebar tab memory warning left caches populated: vod=%d series=%d info=%d",
+					len(st.vodByCfg), len(st.seriesByCfg), len(st.seriesInfoByKey))
+			}
+
+			// 5. Closed main window trims ALL VOD/Series caches even when activeTab is VOD.
+			seedAll()
+			a.activeTab = "home"
+			st.activeTab = homeModeSeries
+			st.lastTab = homeModeSeries
+			wm.mu.Lock()
+			wm.mainWin = nil
+			wm.mu.Unlock()
+			wm.handleNativeMemoryWarning()
+			if len(st.vodByCfg)+len(st.seriesByCfg)+len(st.seriesInfoByKey) != 0 {
+				t.Fatalf("closed main window memory warning left caches populated: vod=%d series=%d info=%d",
+					len(st.vodByCfg), len(st.seriesByCfg), len(st.seriesInfoByKey))
+			}
+		})
+	}
+}
+
+func TestEvictedActiveVODSeriesReloadsCleanlyOnReturnWithoutFalseEmpty(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		cfgType   model.ConfigType
+		mode      int
+		loadingTx string
+		emptyTx   string
+		wantItem  string
+	}{
+		{name: "xtream_vod", cfgType: model.ConfigTypeXtream, mode: homeModeVOD, loadingTx: "正在加载点播列表...", emptyTx: "当前配置暂无点播内容", wantItem: "Arrival"},
+		{name: "xtream_series", cfgType: model.ConfigTypeXtream, mode: homeModeSeries, loadingTx: "正在加载剧集列表...", emptyTx: "当前配置暂无剧集内容", wantItem: "Andor"},
+		{name: "stalker_vod", cfgType: model.ConfigTypeStalker, mode: homeModeVOD, loadingTx: "正在加载点播列表...", emptyTx: "当前配置暂无点播内容", wantItem: "Stalker Film"},
+		{name: "stalker_series", cfgType: model.ConfigTypeStalker, mode: homeModeSeries, loadingTx: "正在加载剧集列表...", emptyTx: "当前配置暂无剧集内容", wantItem: "Stalker Show"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var catalogHits atomic.Int32
+			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+
+			waitRelease := func(r *http.Request) bool {
+				select {
+				case <-release:
+					return true
+				case <-r.Context().Done():
+					return false
+				}
+			}
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				w.Header().Set("Content-Type", "application/json")
+				if tc.cfgType == model.ConfigTypeXtream {
+					switch q.Get("action") {
+					case "":
+						fmt.Fprintf(w, `{"user_info":{"auth":1,"status":"Active"},"server_info":{"url":%q,"server_protocol":"http"}}`, r.Host)
+					case "get_vod_categories", "get_series_categories":
+						_, _ = w.Write([]byte(`[{"category_id":"1","category_name":"Sci-Fi"}]`))
+					case "get_vod_streams":
+						catalogHits.Add(1)
+						if !waitRelease(r) {
+							return
+						}
+						_, _ = w.Write([]byte(`[{"stream_id":10,"name":"Arrival","category_id":"1","container_extension":"mp4"}]`))
+					case "get_series":
+						catalogHits.Add(1)
+						if !waitRelease(r) {
+							return
+						}
+						_, _ = w.Write([]byte(`[{"series_id":"99","name":"Andor","category_id":"1"}]`))
+					default:
+						http.NotFound(w, r)
+					}
+					return
+				}
+				switch q.Get("action") {
+				case "handshake":
+					_, _ = w.Write([]byte(`{"js":{"token":"tok"}}`))
+				case "get_profile":
+					_, _ = w.Write([]byte(`{"js":{"id":"1"}}`))
+				case "get_categories":
+					_, _ = w.Write([]byte(`{"js":[{"id":"1","title":"Sci-Fi"}]}`))
+				case "get_ordered_list":
+					catalogHits.Add(1)
+					if !waitRelease(r) {
+						return
+					}
+					if q.Get("type") == "vod" {
+						_, _ = w.Write([]byte(`{"js":{"total_items":1,"data":[{"id":"10","name":"Stalker Film","category_id":"1","cmd":"/media/10.mp4"}]}}`))
+					} else {
+						_, _ = w.Write([]byte(`{"js":{"total_items":1,"data":[{"id":"20","name":"Stalker Show","category_id":"1","cmd":"/media/20.mp4"}]}}`))
+					}
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			// Register srv.Close before unblock so LIFO cleanup always releases
+			// blocked handlers before waiting for srv.Close, even on early failure.
+			t.Cleanup(srv.Close)
+			t.Cleanup(unblock)
+
+			a := newApp()
+			defer a.shutdown()
+			a.settings.language = "简体中文"
+			disp := newTestUIDispatcher(a)
+
+			cfg := &model.Config{
+				ID:        "cfg-reload-" + tc.name,
+				Title:     tc.name,
+				Type:      tc.cfgType,
+				RemoteURL: srv.URL,
+				Username:  "u",
+				Password:  "00:1A:79:00:00:01",
+				Selected:  true,
+				Channels:  []model.Channel{{model.KeyName: "Live 1", model.KeyURL: srv.URL + "/live/1.ts"}},
+			}
+			cfg.NormalizeDefaults()
+			a.setConfigs([]*model.Config{cfg})
+			a.activeConfigID = cfg.ID
+			a.markConfigChannelsLoaded(cfg.ID)
+
+			// Simulate being on VOD/Series tab, leaving Home for Settings, and getting a memory warning.
+			st := a.vodSeries()
+			st.activeTab = tc.mode
+			st.lastTab = tc.mode
+			if tc.mode == homeModeVOD {
+				e := a.vodCacheEntryFor(cfg)
+				e.loaded = true
+				e.items = []model.Channel{{model.KeyName: tc.wantItem}}
+			} else {
+				e := a.seriesCacheEntryFor(cfg)
+				e.loaded = true
+				e.items = []source.SeriesItem{{SeriesID: "99", Name: tc.wantItem}}
+			}
+			a.activeTab = "settings"
+			a.trimDesktopMemoryCaches()
+			if len(st.vodByCfg)+len(st.seriesByCfg) != 0 {
+				t.Fatalf("expected cache evicted while on settings tab")
+			}
+
+			// Returning to Home must schedule one reload and show loading spinner (never false empty).
+			a.activeTab = "home"
+			tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+			tt.Frame()
+			tt.Frame() // Repeated frame while in-flight must not start duplicate fetch.
+			if !tt.HasText(tc.loadingTx) || tt.HasText(tc.emptyTx) {
+				t.Fatalf("expected loading state %q (not %q), texts=%q", tc.loadingTx, tc.emptyTx, tt.Texts())
+			}
+
+			unblock()
+			disp.waitAndDrain(t, func() bool {
+				if tc.mode == homeModeVOD {
+					return a.vodCacheEntryFor(cfg).loaded
+				}
+				return a.seriesCacheEntryFor(cfg).loaded
+			})
+			tt.Frame()
+			if !tt.HasText(tc.wantItem) || tt.HasText(tc.emptyTx) {
+				t.Fatalf("expected reloaded item %q, texts=%q", tc.wantItem, tt.Texts())
+			}
+			if got := catalogHits.Load(); got != 1 {
+				t.Fatalf("expected exactly 1 reload fetch, got %d", got)
+			}
+		})
+	}
+}
+
+func TestTrimVODSeriesCachesClearsEvictedGridCallbacks(t *testing.T) {
+	a := newApp()
+	defer a.shutdown()
+	a.settings.language = "简体中文"
+
+	wm := &windowManager{app: a, mainWin: &mygo.Window{}}
+	wm.bindAppHooks()
+	wm.setDispatchRunner(func(fn func()) { fn() })
+	t.Cleanup(func() {
+		unregisterWindowManager(a)
+		wm.closeDispatch()
+	})
+
+	cfg := &model.Config{
+		ID:        "cfg-grid-gc",
+		Title:     "Grid GC",
+		Type:      model.ConfigTypeXtream,
+		RemoteURL: "http://portal.example",
+		Username:  "u",
+		Password:  "p",
+		Selected:  true,
+		Channels:  []model.Channel{{model.KeyName: "Live 1", model.KeyURL: "http://portal.example/live/1.ts"}},
+	}
+	cfg.NormalizeDefaults()
+	a.setConfigs([]*model.Config{cfg})
+	a.activeConfigID = cfg.ID
+	a.markConfigChannelsLoaded(cfg.ID)
+
+	st := a.vodSeries()
+	seedCatalogs := func() {
+		vod := a.vodCacheEntryFor(cfg)
+		vod.loaded = true
+		vod.items = []model.Channel{
+			{model.KeyEntryID: "v1", model.KeyName: "Dune", model.KeyGroupTitle: "Sci-Fi", model.KeyMediaMode: "vod", model.KeyURL: "http://portal.example/vod/1.mp4"},
+			{model.KeyEntryID: "v2", model.KeyName: "Arrival", model.KeyGroupTitle: "Sci-Fi", model.KeyMediaMode: "vod", model.KeyURL: "http://portal.example/vod/2.mp4"},
+		}
+		vod.cats = []string{"Sci-Fi"}
+
+		series := a.seriesCacheEntryFor(cfg)
+		series.loaded = true
+		series.items = []source.SeriesItem{
+			{SeriesID: "s1", Name: "Andor", CategoryName: "Sci-Fi"},
+			{SeriesID: "s2", Name: "Silo", CategoryName: "Sci-Fi"},
+		}
+		series.cats = []string{"Sci-Fi"}
+	}
+
+	seedCatalogs()
+	a.activeTab = "home"
+	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+
+	// Render unfiltered VOD grid, then unfiltered Series grid so both persistent
+	// GridState callbacks capture their full catalog slices.
+	st.activeTab = homeModeVOD
+	st.lastTab = homeModeVOD
+	tt.Frame()
+	if st.vodGridState == nil || st.vodGridState.Key == nil || st.vodGridState.Label == nil || st.vodGridCfgID != cfg.ID {
+		t.Fatalf("expected VOD grid callbacks populated after render")
+	}
+
+	st.activeTab = homeModeSeries
+	st.lastTab = homeModeSeries
+	tt.Frame()
+	if st.seriesGridState == nil || st.seriesGridState.Key == nil || st.seriesGridState.Label == nil || st.seriesGridCfgID != cfg.ID {
+		t.Fatalf("expected Series grid callbacks populated after render")
+	}
+
+	// Memory warning while on Series tab evicts VOD and must drop vodGridState
+	// completely (releasing both public callbacks and MyGo's unexported
+	// rows.frame.row closure), while keeping the active Series grid intact.
+	wm.handleNativeMemoryWarning()
+	if len(st.vodByCfg) != 0 {
+		t.Fatalf("expected VOD cache evicted, got %d", len(st.vodByCfg))
+	}
+	if st.vodGridState != nil || st.vodGridCfgID != "" {
+		t.Fatalf("evicted VOD grid state was not dropped: stateNil=%v cfg=%q", st.vodGridState == nil, st.vodGridCfgID)
+	}
+	if st.seriesGridState == nil || st.seriesGridState.Key == nil || st.seriesGridState.Label == nil || st.seriesGridCfgID != cfg.ID {
+		t.Fatalf("active Series grid callbacks were unexpectedly cleared")
+	}
+
+	// Switching to Live tab and receiving a memory warning drops Series grid
+	// state too.
+	st.activeTab = homeModeLive
+	st.lastTab = homeModeLive
+	wm.handleNativeMemoryWarning()
+	if st.seriesGridState != nil || st.seriesGridCfgID != "" {
+		t.Fatalf("evicted Series grid state was not dropped: stateNil=%v cfg=%q", st.seriesGridState == nil, st.seriesGridCfgID)
+	}
+
+	// Returning to VOD with freshly loaded items cleanly repopulates grid state.
+	seedCatalogs()
+	st.activeTab = homeModeVOD
+	st.lastTab = homeModeVOD
+	tt.Frame()
+	if !tt.HasText("Dune") || st.vodGridState == nil || st.vodGridState.Key == nil || st.vodGridState.Label == nil || st.vodGridCfgID != cfg.ID {
+		t.Fatalf("returning to VOD did not repopulate grid callbacks cleanly: texts=%q", tt.Texts())
+	}
+	if got := st.vodGridState.Label(0); got != "Dune" {
+		t.Fatalf("repopulated vodGridState.Label(0) = %q, want Dune", got)
+	}
+}
+
+func TestCloseToTrayMemoryWarningEvictsAllVODSeriesAndReloadsOnRestore(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		mode      int
+		openModal bool
+		loadingTx string
+		emptyTx   string
+		wantItem  string
+	}{
+		{name: "vod", mode: homeModeVOD, loadingTx: "正在加载点播列表...", emptyTx: "当前配置暂无点播内容", wantItem: "Arrival"},
+		{name: "series_with_open_modal", mode: homeModeSeries, openModal: true, loadingTx: "正在加载剧集列表...", emptyTx: "当前配置暂无剧集内容", wantItem: "Andor"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var catalogHits, infoHits atomic.Int32
+			release := make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+
+			waitRelease := func(r *http.Request) bool {
+				select {
+				case <-release:
+					return true
+				case <-r.Context().Done():
+					return false
+				}
+			}
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				q := r.URL.Query()
+				w.Header().Set("Content-Type", "application/json")
+				switch q.Get("action") {
+				case "":
+					fmt.Fprintf(w, `{"user_info":{"auth":1,"status":"Active"},"server_info":{"url":%q,"server_protocol":"http"}}`, r.Host)
+				case "get_vod_categories", "get_series_categories":
+					_, _ = w.Write([]byte(`[{"category_id":"1","category_name":"Sci-Fi"}]`))
+				case "get_vod_streams":
+					catalogHits.Add(1)
+					if !waitRelease(r) {
+						return
+					}
+					_, _ = w.Write([]byte(`[{"stream_id":10,"name":"Arrival","category_id":"1","container_extension":"mp4"}]`))
+				case "get_series":
+					catalogHits.Add(1)
+					if !waitRelease(r) {
+						return
+					}
+					_, _ = w.Write([]byte(`[{"series_id":"99","name":"Andor","category_id":"1"}]`))
+				case "get_series_info":
+					infoHits.Add(1)
+					if !waitRelease(r) {
+						return
+					}
+					_, _ = w.Write([]byte(`{"info":{"name":"Andor"},"episodes":{"1":[{"id":"e1","episode_num":1,"title":"Kassa","container_extension":"mp4"}]}}`))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			// Register srv.Close before unblock so LIFO cleanup releases handlers first.
+			t.Cleanup(srv.Close)
+			t.Cleanup(unblock)
+
+			a := newApp()
+			t.Cleanup(a.shutdown)
+			a.settings.language = "简体中文"
+			a.settings.showTrayIcon = true
+			a.settings.minimizeToTray = true
+
+			var restoredCount atomic.Int32
+			wm := &windowManager{
+				app:     a,
+				mainWin: &mygo.Window{},
+				trayFactory: func(opts mygo.TrayOptions) (trayAdapter, error) {
+					return &mockTrayAdapter{opts: opts}, nil
+				},
+				trayOSFn: func() string { return "windows" },
+				trayRestoreMainFn: func() {
+					restoredCount.Add(1)
+				},
+			}
+			wm.bindAppHooks()
+			wm.setDispatchRunner(func(fn func()) { fn() })
+			t.Cleanup(func() {
+				unregisterWindowManager(a)
+				wm.closeDispatch()
+			})
+			wm.syncTray()
+			if !wm.isTrayLive() {
+				t.Fatal("expected live tray for close-to-tray test")
+			}
+
+			// Wire a test dispatcher queue on top of wm hooks so background HTTP
+			// completions can be drained deterministically on the test goroutine.
+			disp := newTestUIDispatcher(a)
+			// Restore mainWinFn from wm so windowManager visibility checks stay live.
+			a.dispatchMu.Lock()
+			a.mainWinFn = func() *mygo.Window {
+				wm.mu.Lock()
+				defer wm.mu.Unlock()
+				return wm.mainWin
+			}
+			a.dispatchMu.Unlock()
+
+			cfg := &model.Config{
+				ID:        "cfg-tray-" + tc.name,
+				Title:     "Tray " + tc.name,
+				Type:      model.ConfigTypeXtream,
+				RemoteURL: srv.URL,
+				Username:  "u",
+				Password:  "p",
+				Selected:  true,
+				Channels:  []model.Channel{{model.KeyName: "Live 1", model.KeyURL: srv.URL + "/live/1.ts"}},
+			}
+			cfg.NormalizeDefaults()
+			a.setConfigs([]*model.Config{cfg})
+			a.activeConfigID = cfg.ID
+			a.markConfigChannelsLoaded(cfg.ID)
+
+			st := a.vodSeries()
+			a.activeTab = "home"
+			st.activeTab = tc.mode
+			st.lastTab = tc.mode
+			if tc.mode == homeModeVOD {
+				e := a.vodCacheEntryFor(cfg)
+				e.loaded = true
+				e.items = []model.Channel{{model.KeyEntryID: "v1", model.KeyName: tc.wantItem, model.KeyURL: srv.URL + "/vod/10.mp4"}}
+			} else {
+				e := a.seriesCacheEntryFor(cfg)
+				e.loaded = true
+				e.items = []source.SeriesItem{{SeriesID: "99", Name: tc.wantItem}}
+			}
+			if tc.openModal {
+				st.modalOpen = true
+				st.modalCfgID = cfg.ID
+				st.modalSeries = source.SeriesItem{SeriesID: "99", Name: tc.wantItem}
+				info := a.seriesInfoCacheEntryFor(cfg, "99")
+				info.loaded = true
+				info.info = &source.SeriesInfoResult{
+					Series: st.modalSeries,
+					Seasons: []source.SeriesSeason{{
+						SeasonNumber: 1,
+						Name:         "Season 1",
+						Episodes: []source.SeriesEpisode{{
+							ID: "e1", Season: 1, EpisodeNum: 1, Title: "Kassa",
+							Channel: model.Channel{model.KeyName: "Kassa", model.KeyURL: srv.URL + "/ep/1.mp4"},
+						}},
+					}},
+				}
+			}
+
+			// Render once while visible so persistent grid and modal episode list
+			// callbacks and slice-holder boxes are populated.
+			tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+			tt.Frame()
+			savedVODBox := st.vodGridBox
+			savedSeriesBox := st.seriesGridBox
+			savedEpBox := st.modalEpisodeBox
+			var savedVODLabel, savedSeriesLabel func(int) string
+			var savedEpKey func(int) any
+			if st.vodGridState != nil {
+				savedVODLabel = st.vodGridState.Label
+			}
+			if st.seriesGridState != nil {
+				savedSeriesLabel = st.seriesGridState.Label
+			}
+			if tc.openModal {
+				if st.modalEpisodeList == nil || st.modalEpisodeList.Key == nil || st.modalEpisodeBox == nil || len(st.modalEpisodeBox.episodes) == 0 || st.modalEpisodeInfoKey != seriesInfoCacheKey(cfg.ID, "99") {
+					t.Fatalf("expected modal episode list and box populated before hide, listNil=%v boxNil=%v infoKey=%q",
+						st.modalEpisodeList == nil, st.modalEpisodeBox == nil, st.modalEpisodeInfoKey)
+				}
+				savedEpKey = st.modalEpisodeList.Key
+			}
+
+			// Register an in-flight request for the active mode/detail to verify
+			// close-to-tray + memory warning cancels active requests too.
+			inFlightCtx, cancelInFlight := context.WithCancel(t.Context())
+			if tc.mode == homeModeVOD {
+				st.registerCancel("vod:"+cfg.ID, cancelInFlight)
+			} else {
+				st.registerCancel("series:"+cfg.ID, cancelInFlight)
+			}
+
+			// Close-to-tray hides the main window while keeping wm.mainWin non-nil.
+			surf := &mockTrayMainSurface{}
+			closeEv := &mygo.CloseEvent{}
+			if !wm.handleMainWindowCloseEvent(surf, closeEv) {
+				t.Fatal("expected handleMainWindowCloseEvent to intercept close-to-tray")
+			}
+			if surf.hideCount != 1 || !wm.trayMainHidden.Load() || wm.mainWin == nil {
+				t.Fatalf("unexpected hidden-to-tray state: hideCount=%d flag=%v mainWinNil=%v",
+					surf.hideCount, wm.trayMainHidden.Load(), wm.mainWin == nil)
+			}
+
+			// Memory warning while hidden to tray must evict ALL VOD/Series/Detail
+			// caches, drop grid/modal state pointers, AND clear the mutable
+			// slice-holder boxes so even closures retained inside an unrepainted
+			// hidden MyGo window release their backing slices immediately.
+			wm.handleNativeMemoryWarning()
+			if len(st.vodByCfg)+len(st.seriesByCfg)+len(st.seriesInfoByKey) != 0 {
+				t.Fatalf("close-to-tray memory warning left caches pinned: vod=%d series=%d info=%d",
+					len(st.vodByCfg), len(st.seriesByCfg), len(st.seriesInfoByKey))
+			}
+			if st.vodGridState != nil || st.seriesGridState != nil || st.vodGridBox != nil || st.seriesGridBox != nil {
+				t.Fatalf("close-to-tray memory warning left grid states/boxes reachable: vodNil=%v seriesNil=%v vodBoxNil=%v seriesBoxNil=%v",
+					st.vodGridState == nil, st.seriesGridState == nil, st.vodGridBox == nil, st.seriesGridBox == nil)
+			}
+			if st.modalEpisodeList != nil || st.modalEpisodeBox != nil || st.modalEpisodeInfoKey != "" {
+				t.Fatalf("close-to-tray memory warning left modal episode ListState/box reachable: listNil=%v boxNil=%v infoKey=%q",
+					st.modalEpisodeList == nil, st.modalEpisodeBox == nil, st.modalEpisodeInfoKey)
+			}
+			if savedVODBox != nil && savedVODBox.items != nil {
+				t.Fatalf("retained VOD box still holds %d items after eviction", len(savedVODBox.items))
+			}
+			if savedSeriesBox != nil && savedSeriesBox.items != nil {
+				t.Fatalf("retained Series box still holds %d items after eviction", len(savedSeriesBox.items))
+			}
+			if savedEpBox != nil && (savedEpBox.episodes != nil || savedEpBox.plot != "") {
+				t.Fatalf("retained modal episodes box still holds %d episodes after eviction", len(savedEpBox.episodes))
+			}
+			if savedVODLabel != nil && savedVODLabel(0) != "" {
+				t.Fatalf("retained VOD Label closure still returned %q after eviction", savedVODLabel(0))
+			}
+			if savedSeriesLabel != nil && savedSeriesLabel(0) != "" {
+				t.Fatalf("retained Series Label closure still returned %q after eviction", savedSeriesLabel(0))
+			}
+			if savedEpKey != nil && savedEpKey(0) != 0 {
+				t.Fatalf("retained modal ItemKey closure still returned %v after eviction", savedEpKey(0))
+			}
+			if inFlightCtx.Err() == nil {
+				t.Fatal("close-to-tray memory warning did not cancel active in-flight request")
+			}
+
+			// Restore from tray: rendering must trigger a clean reload with loading
+			// indicators (never false empty states) for both catalog and open modal.
+			wm.restoreMainWindowFromTray()
+			if wm.trayMainHidden.Load() || restoredCount.Load() != 1 {
+				t.Fatalf("unexpected tray restore state: hidden=%v restored=%d", wm.trayMainHidden.Load(), restoredCount.Load())
+			}
+			tt.Frame()
+			tt.Frame()
+			if !tt.HasText(tc.loadingTx) || tt.HasText(tc.emptyTx) {
+				t.Fatalf("expected catalog loading state %q (not %q) after tray restore, texts=%q", tc.loadingTx, tc.emptyTx, tt.Texts())
+			}
+			if tc.openModal {
+				if !tt.HasText("正在加载分集列表...") || tt.HasText("暂无可播放剧集") {
+					t.Fatalf("expected open series modal loading state (not false empty) after tray restore, texts=%q", tt.Texts())
+				}
+			}
+
+			unblock()
+			disp.waitAndDrain(t, func() bool {
+				if tc.mode == homeModeVOD {
+					return a.vodCacheEntryFor(cfg).loaded
+				}
+				if !a.seriesCacheEntryFor(cfg).loaded {
+					return false
+				}
+				if tc.openModal {
+					return a.seriesInfoCacheEntryFor(cfg, "99").loaded
+				}
+				return true
+			})
+			tt.Frame()
+			if !tt.HasText(tc.wantItem) || tt.HasText(tc.emptyTx) {
+				t.Fatalf("expected reloaded item %q after tray restore, texts=%q", tc.wantItem, tt.Texts())
+			}
+			if tc.openModal && (!tt.HasText("Kassa") || tt.HasText("暂无可播放剧集")) {
+				t.Fatalf("expected reloaded episode Kassa in open modal after tray restore, texts=%q", tt.Texts())
+			}
+			if tc.openModal && (st.modalEpisodeList == nil || st.modalEpisodeList.Key == nil) {
+				t.Fatal("expected modal episode list ItemKey repopulated after tray restore reload")
+			}
+			if got := catalogHits.Load(); got != 1 {
+				t.Fatalf("expected 1 catalog reload fetch, got %d", got)
+			}
+			if tc.openModal && infoHits.Load() != 1 {
+				t.Fatalf("expected 1 series info reload fetch, got %d", infoHits.Load())
+			}
 		})
 	}
 }

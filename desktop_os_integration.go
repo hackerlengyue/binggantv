@@ -862,8 +862,9 @@ func (m *windowManager) handleNativeMemoryWarning() {
 	})
 }
 
-// trimDesktopMemoryCaches releases decoded preview thumbnails and in-memory
-// logo bitmaps without touching disk caches or interrupting active playback.
+// trimDesktopMemoryCaches releases decoded preview thumbnails, in-memory logo
+// bitmaps, and inactive VOD/Series catalog caches without touching disk caches,
+// interrupting active playback, or clearing the currently visible catalog.
 // Must run on the UI thread.
 func (a *app) trimDesktopMemoryCaches() {
 	if a == nil {

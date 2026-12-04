@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
@@ -92,6 +93,29 @@ type seriesInfoCacheEntry struct {
 	gen         uint64
 }
 
+type seriesEpisodesScope struct {
+	cfgID    string
+	seriesID string
+	season   int
+}
+
+// Mutable slice-holder boxes owned by vodSeriesAppState so MyGo's retained
+// GridView/List row closures (which can stay reachable on a hidden window that
+// skips repaint) capture only a small box pointer whose backing slice is
+// cleared immediately on cache eviction.
+type vodGridItemsBox struct {
+	items []model.Channel
+}
+
+type seriesGridItemsBox struct {
+	items []source.SeriesItem
+}
+
+type modalEpisodesBox struct {
+	episodes []source.SeriesEpisode
+	plot     string
+}
+
 type vodSeriesAppState struct {
 	activeTab int // 0 = Live, 1 = VOD, 2 = Series
 	lastTab   int
@@ -100,16 +124,24 @@ type vodSeriesAppState struct {
 	seriesByCfg     map[string]*seriesCatalogCacheEntry
 	seriesInfoByKey map[string]*seriesInfoCacheEntry
 
-	vodGridState    ui.GridState
+	vodGridState    *ui.GridState
+	vodGridBox      *vodGridItemsBox
+	vodGridCfgID    string
 	vodSelectedID   string
-	seriesGridState ui.GridState
+	seriesGridState *ui.GridState
+	seriesGridBox   *seriesGridItemsBox
+	seriesGridCfgID string
 	seriesSelected  string
 
 	// Season & Episode picker modal state.
-	modalOpen      bool
-	modalCfgID     string
-	modalSeries    source.SeriesItem
-	modalSeasonIdx int
+	modalOpen             bool
+	modalCfgID            string
+	modalSeries           source.SeriesItem
+	modalSeasonIdx        int
+	modalEpisodeList      *ui.ListState
+	modalEpisodeBox       *modalEpisodesBox
+	modalEpisodeListScope seriesEpisodesScope
+	modalEpisodeInfoKey   string
 
 	// cancelMu guards active request cancellations so shutdown or config switch
 	// can abort in-flight background fetches cleanly from any thread.
@@ -175,17 +207,218 @@ func (st *vodSeriesAppState) cancelAllRequests() {
 	}
 }
 
+func (st *vodSeriesAppState) cancelRequestsExcept(keepSlots map[string]struct{}) {
+	st.cancelMu.Lock()
+	var toCancel []context.CancelFunc
+	for slot, req := range st.cancels {
+		if _, keep := keepSlots[slot]; keep {
+			continue
+		}
+		toCancel = append(toCancel, req.cancel)
+		delete(st.cancels, slot)
+	}
+	if len(st.cancels) == 0 {
+		st.cancels = nil
+	}
+	st.cancelMu.Unlock()
+	for _, cancel := range toCancel {
+		cancel()
+	}
+}
+
+func clearGridCallbacks(grid *ui.GridState) {
+	if grid == nil {
+		return
+	}
+	grid.Key = nil
+	grid.Label = nil
+	grid.Selected = nil
+	grid.Selection = nil
+	grid.Reorder = nil
+}
+
+func (st *vodSeriesAppState) clearVODGridCallbacks() {
+	if st.vodGridBox != nil {
+		st.vodGridBox.items = nil
+		st.vodGridBox = nil
+	}
+	clearGridCallbacks(st.vodGridState)
+	st.vodGridState = nil
+	st.vodGridCfgID = ""
+}
+
+func (st *vodSeriesAppState) clearSeriesGridCallbacks() {
+	if st.seriesGridBox != nil {
+		st.seriesGridBox.items = nil
+		st.seriesGridBox = nil
+	}
+	clearGridCallbacks(st.seriesGridState)
+	st.seriesGridState = nil
+	st.seriesGridCfgID = ""
+}
+
+func (st *vodSeriesAppState) clearModalEpisodeListCallbacks() {
+	if st.modalEpisodeBox != nil {
+		st.modalEpisodeBox.episodes = nil
+		st.modalEpisodeBox.plot = ""
+		st.modalEpisodeBox = nil
+	}
+	if st.modalEpisodeList != nil {
+		st.modalEpisodeList.Key = nil
+		st.modalEpisodeList.Label = nil
+		st.modalEpisodeList.Selected = nil
+		st.modalEpisodeList.Selection = nil
+		st.modalEpisodeList = nil
+	}
+	st.modalEpisodeListScope = seriesEpisodesScope{}
+	st.modalEpisodeInfoKey = ""
+}
+
 func (st *vodSeriesAppState) clearCaches() {
 	st.cancelAllRequests()
 	clear(st.vodByCfg)
 	clear(st.seriesByCfg)
 	clear(st.seriesInfoByKey)
+	st.clearVODGridCallbacks()
+	st.clearSeriesGridCallbacks()
+	st.clearModalEpisodeListCallbacks()
 }
 
-func (a *app) trimVODSeriesCaches() {
-	if v, ok := vodSeriesStateByApp.Load(a); ok {
-		v.(*vodSeriesAppState).clearCaches()
+func (st *vodSeriesAppState) trimCaches(keepVODCfgID, keepSeriesCfgID, keepInfoKey string) {
+	if keepVODCfgID == "" && keepSeriesCfgID == "" && keepInfoKey == "" {
+		st.clearCaches()
+		return
 	}
+	keepSlots := make(map[string]struct{}, 3)
+	if keepVODCfgID != "" {
+		if entry := st.vodByCfg[keepVODCfgID]; entry != nil && (entry.loaded || entry.loading || entry.err != nil) {
+			keepSlots["vod:"+keepVODCfgID] = struct{}{}
+		} else {
+			keepVODCfgID = ""
+		}
+	}
+	if keepSeriesCfgID != "" {
+		if entry := st.seriesByCfg[keepSeriesCfgID]; entry != nil && (entry.loaded || entry.loading || entry.err != nil) {
+			keepSlots["series:"+keepSeriesCfgID] = struct{}{}
+		} else {
+			keepSeriesCfgID = ""
+		}
+	}
+	if keepInfoKey != "" {
+		if entry := st.seriesInfoByKey[keepInfoKey]; entry != nil && (entry.loaded || entry.loading || entry.err != nil) {
+			keepSlots["info:"+keepInfoKey] = struct{}{}
+		} else {
+			keepInfoKey = ""
+		}
+	}
+	if keepVODCfgID == "" && keepSeriesCfgID == "" && keepInfoKey == "" {
+		st.clearCaches()
+		return
+	}
+	st.cancelRequestsExcept(keepSlots)
+	for id := range st.vodByCfg {
+		if id != keepVODCfgID {
+			delete(st.vodByCfg, id)
+		}
+	}
+	for id := range st.seriesByCfg {
+		if id != keepSeriesCfgID {
+			delete(st.seriesByCfg, id)
+		}
+	}
+	for key := range st.seriesInfoByKey {
+		if key != keepInfoKey {
+			delete(st.seriesInfoByKey, key)
+		}
+	}
+	if keepVODCfgID == "" || st.vodGridCfgID != keepVODCfgID {
+		st.clearVODGridCallbacks()
+	}
+	if keepSeriesCfgID == "" || st.seriesGridCfgID != keepSeriesCfgID {
+		st.clearSeriesGridCallbacks()
+	}
+	if keepInfoKey == "" || st.modalEpisodeInfoKey != keepInfoKey {
+		st.clearModalEpisodeListCallbacks()
+	}
+}
+
+func (a *app) mainWindowAvailableForVODSeries() bool {
+	if a == nil {
+		return false
+	}
+	if v, ok := windowManagers.Load(a); ok {
+		if m, _ := v.(*windowManager); m != nil {
+			if m.trayMainHidden.Load() {
+				return false
+			}
+			if m.trayMainStateFn != nil {
+				visible, _ := m.trayMainStateFn()
+				return visible
+			}
+			m.mu.Lock()
+			win := m.mainWin
+			m.mu.Unlock()
+			if win == nil || win.IsDestroyed() {
+				return false
+			}
+			if mygo.App.IsReady() && !win.IsVisible() {
+				return false
+			}
+			return true
+		}
+	}
+	a.dispatchMu.RLock()
+	mainWinFn := a.mainWinFn
+	a.dispatchMu.RUnlock()
+	if mainWinFn == nil {
+		return true
+	}
+	win := mainWinFn()
+	if win == nil || win.IsDestroyed() {
+		return false
+	}
+	if mygo.App.IsReady() && !win.IsVisible() {
+		return false
+	}
+	return true
+}
+
+// trimVODSeriesCaches evicts inactive VOD/Series catalogs and closed detail
+// entries under memory pressure while keeping the single currently visible
+// catalog (and open series modal detail, if any) intact so active views do not
+// disappear into a false empty state. When the main window is closed or another
+// tab is active, all VOD/Series caches are released and the active mode reloads
+// cleanly if revisited.
+func (a *app) trimVODSeriesCaches() {
+	if a == nil {
+		return
+	}
+	v, ok := vodSeriesStateByApp.Load(a)
+	if !ok {
+		return
+	}
+	st := v.(*vodSeriesAppState)
+
+	var keepVODCfgID, keepSeriesCfgID, keepInfoKey string
+	if a.mainWindowAvailableForVODSeries() {
+		if a.activeTab == "home" {
+			cfg := a.findConfigByID(a.activeConfigID)
+			if cfg != nil && !cfg.Archive && a.configSupportsVODSeries(cfg) {
+				switch st.activeTab {
+				case homeModeVOD:
+					keepVODCfgID = cfg.ID
+				case homeModeSeries:
+					keepSeriesCfgID = cfg.ID
+				}
+			}
+		}
+		if st.modalOpen && st.modalCfgID != "" && st.modalSeries.SeriesID != "" {
+			if modalCfg := a.findConfigByID(st.modalCfgID); modalCfg != nil && !modalCfg.Archive && a.configSupportsVODSeries(modalCfg) {
+				keepInfoKey = seriesInfoCacheKey(st.modalCfgID, st.modalSeries.SeriesID)
+			}
+		}
+	}
+	st.trimCaches(keepVODCfgID, keepSeriesCfgID, keepInfoKey)
 }
 
 func (a *app) dropVODSeriesConfig(id string) {
@@ -203,6 +436,15 @@ func (a *app) dropVODSeriesConfig(id string) {
 			st.registerCancel("info:"+key, nil)
 			delete(st.seriesInfoByKey, key)
 		}
+	}
+	if st.vodGridCfgID == "" || st.vodGridCfgID == id {
+		st.clearVODGridCallbacks()
+	}
+	if st.seriesGridCfgID == "" || st.seriesGridCfgID == id {
+		st.clearSeriesGridCallbacks()
+	}
+	if st.modalEpisodeInfoKey == "" || strings.HasPrefix(st.modalEpisodeInfoKey, id+"\x00") {
+		st.clearModalEpisodeListCallbacks()
 	}
 	if st.modalCfgID == id {
 		a.resetSeriesModal()
@@ -256,6 +498,9 @@ func (a *app) resetSeriesModal() {
 	st.modalCfgID = ""
 	st.modalSeries = source.SeriesItem{}
 	st.modalSeasonIdx = 0
+	st.clearModalEpisodeListCallbacks()
+	st.modalEpisodeList = nil
+	st.modalEpisodeListScope = seriesEpisodesScope{}
 }
 
 func (a *app) resetVODSeriesOnConfigSwitch() {
@@ -283,6 +528,8 @@ func (a *app) resetVODSeriesOnConfigSwitch() {
 	st.lastTab = homeModeLive
 	st.vodSelectedID = ""
 	st.seriesSelected = ""
+	st.clearVODGridCallbacks()
+	st.clearSeriesGridCallbacks()
 	a.resetSeriesModal()
 }
 
@@ -329,6 +576,10 @@ func (a *app) vodCacheEntryFor(cfg *model.Config) *vodCatalogCacheEntry {
 		entry.err = nil
 		entry.items = nil
 		entry.cats = nil
+		entry.catalog = mediaCatalogView[model.Channel]{}
+		if st.vodGridCfgID == "" || st.vodGridCfgID == cfg.ID {
+			st.clearVODGridCallbacks()
+		}
 	}
 	return entry
 }
@@ -354,6 +605,10 @@ func (a *app) seriesCacheEntryFor(cfg *model.Config) *seriesCatalogCacheEntry {
 		entry.err = nil
 		entry.items = nil
 		entry.cats = nil
+		entry.catalog = mediaCatalogView[source.SeriesItem]{}
+		if st.seriesGridCfgID == "" || st.seriesGridCfgID == cfg.ID {
+			st.clearSeriesGridCallbacks()
+		}
 	}
 	return entry
 }
@@ -381,6 +636,9 @@ func (a *app) seriesInfoCacheEntryFor(cfg *model.Config, seriesID string) *serie
 			}
 			st.registerCancel("info:"+oldestKey, nil)
 			delete(st.seriesInfoByKey, oldestKey)
+			if st.modalEpisodeInfoKey == oldestKey {
+				st.clearModalEpisodeListCallbacks()
+			}
 		}
 		st.seriesInfoInsertOrder++
 		entry = &seriesInfoCacheEntry{configRev: rev, insertOrder: st.seriesInfoInsertOrder}
@@ -395,6 +653,9 @@ func (a *app) seriesInfoCacheEntryFor(cfg *model.Config, seriesID string) *serie
 		entry.loading = false
 		entry.err = nil
 		entry.info = nil
+		if st.modalEpisodeInfoKey == "" || st.modalEpisodeInfoKey == key {
+			st.clearModalEpisodeListCallbacks()
+		}
 	}
 	return entry
 }
@@ -415,8 +676,12 @@ func (a *app) setHomeMediaMode(cfg *model.Config, mode int) {
 		a.selectedFilter = ""
 		st.vodSelectedID = ""
 		st.seriesSelected = ""
-		st.vodGridState.ScrollTo(0, ui.Start)
-		st.seriesGridState.ScrollTo(0, ui.Start)
+		if st.vodGridState != nil {
+			st.vodGridState.ScrollTo(0, ui.Start)
+		}
+		if st.seriesGridState != nil {
+			st.seriesGridState.ScrollTo(0, ui.Start)
+		}
 		if mode != homeModeLive && a.batchSelectMode {
 			a.batchSelectMode = false
 			a.clearBatchSelection()
@@ -868,9 +1133,22 @@ func (a *app) renderVODSeriesModeBar(c *ui.Context, cfg *model.Config) {
 	tr := i18n.Translator(a.settings.language)
 	st := a.vodSeries()
 
-	// Sync lazy loading when the bound segmented control value changes across passes.
+	// Sync lazy loading when the bound segmented control value changes across
+	// passes, or when the active catalog entry was evicted while staying on
+	// VOD/Series (e.g. background memory trim, restore, or in-place config edit).
 	if st.activeTab != st.lastTab {
 		a.setHomeMediaMode(cfg, st.activeTab)
+	} else {
+		switch st.activeTab {
+		case homeModeVOD:
+			if entry := a.vodCacheEntryFor(cfg); !entry.loaded && !entry.loading && entry.err == nil {
+				a.ensureVODLoaded(cfg, false)
+			}
+		case homeModeSeries:
+			if entry := a.seriesCacheEntryFor(cfg); !entry.loaded && !entry.loading && entry.err == nil {
+				a.ensureSeriesLoaded(cfg, false)
+			}
+		}
 	}
 
 	ui.Row(c.Key("home-vod-mode-bar")).FillWidth().Height(42).Shrink(0).Padding(0, 16).
@@ -1002,8 +1280,12 @@ func (a *app) renderVODCatalogPage(c *ui.Context, cfg *model.Config) {
 	tr := i18n.Translator(a.settings.language)
 	st := a.vodSeries()
 	entry := a.vodCacheEntryFor(cfg)
+	if !entry.loaded && !entry.loading && entry.err == nil {
+		a.ensureVODLoaded(cfg, false)
+	}
 
 	if entry.loading && !entry.loaded {
+		st.clearVODGridCallbacks()
 		a.renderEmptyCentered(c, func() {
 			feedback.Spin(c, feedback.SpinProps{Size: theme.Small}, nil)
 			ui.Text(c, tr("正在加载点播列表...")).FontSize(13).TextColor(tk.TextDescription)
@@ -1011,6 +1293,7 @@ func (a *app) renderVODCatalogPage(c *ui.Context, cfg *model.Config) {
 		return
 	}
 	if entry.err != nil && !entry.loaded {
+		st.clearVODGridCallbacks()
 		a.renderEmptyCentered(c, func() {
 			ui.Text(c, tr("加载点播列表失败：")+vodSeriesErrorText(a.settings.language, entry.err)).FontSize(13.5).TextColor(tk.Error)
 			if action.Button(c.Key("vod-retry-btn"), tr("重试"), action.ButtonProps{
@@ -1022,12 +1305,17 @@ func (a *app) renderVODCatalogPage(c *ui.Context, cfg *model.Config) {
 		})
 		return
 	}
+	if !entry.loaded {
+		st.clearVODGridCallbacks()
+		return
+	}
 
 	view := entry.catalogView()
 	a.renderVODSeriesCategoryPills(c, "vod", view.stats)
 	projection := view.project(entry.items, a.selectedFilter, a.searchQuery)
 	items := projection.items
 	if len(items) == 0 {
+		st.clearVODGridCallbacks()
 		msg := tr("暂无匹配点播")
 		if len(entry.items) == 0 {
 			msg = tr("当前配置暂无点播内容")
@@ -1040,24 +1328,47 @@ func (a *app) renderVODCatalogPage(c *ui.Context, cfg *model.Config) {
 		return
 	}
 
+	if st.vodGridState == nil {
+		st.vodGridState = &ui.GridState{}
+	}
+	if st.vodGridBox == nil {
+		st.vodGridBox = &vodGridItemsBox{}
+	}
+	vodBox := st.vodGridBox
+	vodBox.items = items
+	gridState := st.vodGridState
 	selIdx := projection.selectedIndex(st.vodSelectedID)
-	st.vodGridState.Key = func(i int) any { return items[i].EntryID() }
-	st.vodGridState.Label = func(i int) string { return items[i].Name() }
-	st.vodGridState.Selected = &selIdx
-	st.vodGridState.Reorder = nil
+	st.vodGridCfgID = cfg.ID
+	gridState.Key = func(i int) any {
+		if i < 0 || i >= len(vodBox.items) {
+			return i
+		}
+		return vodBox.items[i].EntryID()
+	}
+	gridState.Label = func(i int) string {
+		if i < 0 || i >= len(vodBox.items) {
+			return ""
+		}
+		return vodBox.items[i].Name()
+	}
+	gridState.Selected = &selIdx
+	gridState.Reorder = nil
 
 	showGroup := a.settings.showGroup && !cfg.HideGroup()
 	var gv ui.Element
 	a.withTransparentSelectionTheme(c, true, func(wrapItem func(func())) {
-		gv = ui.GridView(c.Key("vod-gridview"), &st.vodGridState, len(items), 172, 256, func(i int) {
+		gv = ui.GridView(c.Key("vod-gridview"), gridState, len(items), 172, 256, func(i int) {
 			wrapItem(func() {
-				ch := items[i]
+				if i < 0 || i >= len(vodBox.items) {
+					return
+				}
+				ch := vodBox.items[i]
 				eid := ch.EntryID()
 				isFav := a.isChannelFavorited(cfg, ch)
 				activate := func() {
 					st.vodSelectedID = eid
-					st.vodGridState.Focus(c)
-					a.openChannelInPlayerFromConfig(cfg.ID, ch, items, i)
+					gridState.Focus(c)
+					a.openChannelInPlayerFromConfig(cfg.ID, ch, vodBox.items, i)
 				}
 
 				card := ui.Column(c).Fill().Gap(6)
@@ -1149,8 +1460,12 @@ func (a *app) renderSeriesCatalogPage(c *ui.Context, cfg *model.Config) {
 	tr := i18n.Translator(a.settings.language)
 	st := a.vodSeries()
 	entry := a.seriesCacheEntryFor(cfg)
+	if !entry.loaded && !entry.loading && entry.err == nil {
+		a.ensureSeriesLoaded(cfg, false)
+	}
 
 	if entry.loading && !entry.loaded {
+		st.clearSeriesGridCallbacks()
 		a.renderEmptyCentered(c, func() {
 			feedback.Spin(c, feedback.SpinProps{Size: theme.Small}, nil)
 			ui.Text(c, tr("正在加载剧集列表...")).FontSize(13).TextColor(tk.TextDescription)
@@ -1158,6 +1473,7 @@ func (a *app) renderSeriesCatalogPage(c *ui.Context, cfg *model.Config) {
 		return
 	}
 	if entry.err != nil && !entry.loaded {
+		st.clearSeriesGridCallbacks()
 		a.renderEmptyCentered(c, func() {
 			ui.Text(c, tr("加载剧集列表失败：")+vodSeriesErrorText(a.settings.language, entry.err)).FontSize(13.5).TextColor(tk.Error)
 			if action.Button(c.Key("series-retry-btn"), tr("重试"), action.ButtonProps{
@@ -1169,12 +1485,17 @@ func (a *app) renderSeriesCatalogPage(c *ui.Context, cfg *model.Config) {
 		})
 		return
 	}
+	if !entry.loaded {
+		st.clearSeriesGridCallbacks()
+		return
+	}
 
 	view := entry.catalogView()
 	a.renderVODSeriesCategoryPills(c, "series", view.stats)
 	projection := view.project(entry.items, a.selectedFilter, a.searchQuery)
 	items := projection.items
 	if len(items) == 0 {
+		st.clearSeriesGridCallbacks()
 		msg := tr("暂无匹配剧集")
 		if len(entry.items) == 0 {
 			msg = tr("当前配置暂无剧集内容")
@@ -1187,21 +1508,44 @@ func (a *app) renderSeriesCatalogPage(c *ui.Context, cfg *model.Config) {
 		return
 	}
 
+	if st.seriesGridState == nil {
+		st.seriesGridState = &ui.GridState{}
+	}
+	if st.seriesGridBox == nil {
+		st.seriesGridBox = &seriesGridItemsBox{}
+	}
+	seriesBox := st.seriesGridBox
+	seriesBox.items = items
+	gridState := st.seriesGridState
 	selIdx := projection.selectedIndex(st.seriesSelected)
-	st.seriesGridState.Key = func(i int) any { return items[i].SeriesID }
-	st.seriesGridState.Label = func(i int) string { return items[i].Name }
-	st.seriesGridState.Selected = &selIdx
-	st.seriesGridState.Reorder = nil
+	st.seriesGridCfgID = cfg.ID
+	gridState.Key = func(i int) any {
+		if i < 0 || i >= len(seriesBox.items) {
+			return i
+		}
+		return seriesBox.items[i].SeriesID
+	}
+	gridState.Label = func(i int) string {
+		if i < 0 || i >= len(seriesBox.items) {
+			return ""
+		}
+		return seriesBox.items[i].Name
+	}
+	gridState.Selected = &selIdx
+	gridState.Reorder = nil
 
 	showGroup := a.settings.showGroup && !cfg.HideGroup()
 	var gv ui.Element
 	a.withTransparentSelectionTheme(c, true, func(wrapItem func(func())) {
-		gv = ui.GridView(c.Key("series-gridview"), &st.seriesGridState, len(items), 172, 256, func(i int) {
+		gv = ui.GridView(c.Key("series-gridview"), gridState, len(items), 172, 256, func(i int) {
 			wrapItem(func() {
-				it := items[i]
+				if i < 0 || i >= len(seriesBox.items) {
+					return
+				}
+				it := seriesBox.items[i]
 				openSeries := func() {
 					st.seriesSelected = it.SeriesID
-					st.seriesGridState.Focus(c)
+					gridState.Focus(c)
 					a.openSeriesModal(cfg, it)
 				}
 
@@ -1301,6 +1645,9 @@ func (a *app) renderSeriesPickerModal(c *ui.Context) {
 	tk := lobeTokens(c)
 	tr := i18n.Translator(a.settings.language)
 	entry := a.seriesInfoCacheEntryFor(cfg, st.modalSeries.SeriesID)
+	if !entry.loaded && !entry.loading && entry.err == nil {
+		a.ensureSeriesInfoLoaded(cfg, st.modalSeries, false)
+	}
 	series := st.modalSeries
 	if entry.info != nil {
 		series = entry.info.Series
@@ -1360,6 +1707,7 @@ func (a *app) renderSeriesPickerModal(c *ui.Context) {
 			layout.Divider(c, layout.DividerProps{})
 
 			if entry.loading && !entry.loaded {
+				st.clearModalEpisodeListCallbacks()
 				ui.Row(c).FillWidth().Padding(28, 0).Center().Gap(8).Children(func() {
 					feedback.Spin(c, feedback.SpinProps{Size: theme.Small}, nil)
 					ui.Text(c, tr("正在加载分集列表...")).FontSize(13).TextColor(tk.TextDescription)
@@ -1367,6 +1715,7 @@ func (a *app) renderSeriesPickerModal(c *ui.Context) {
 				return
 			}
 			if entry.err != nil && !entry.loaded {
+				st.clearModalEpisodeListCallbacks()
 				ui.Column(c).FillWidth().Padding(24, 0).Center().Gap(10).Children(func() {
 					ui.Text(c, tr("加载分集列表失败：")+vodSeriesErrorText(a.settings.language, entry.err)).FontSize(13).TextColor(tk.Error)
 					if action.Button(c.Key("series-info-retry"), tr("重试"), action.ButtonProps{
@@ -1378,12 +1727,17 @@ func (a *app) renderSeriesPickerModal(c *ui.Context) {
 				})
 				return
 			}
+			if !entry.loaded {
+				st.clearModalEpisodeListCallbacks()
+				return
+			}
 
 			var seasons []source.SeriesSeason
 			if entry.info != nil {
 				seasons = entry.info.Seasons
 			}
 			if len(seasons) == 0 {
+				st.clearModalEpisodeListCallbacks()
 				ui.Row(c).FillWidth().Padding(24, 0).Center().Children(func() {
 					ui.Text(c, tr("暂无可播放剧集")).FontSize(13.5).TextColor(tk.TextDescription)
 				})
@@ -1418,19 +1772,43 @@ func (a *app) renderSeriesPickerModal(c *ui.Context) {
 
 			activeSeason := seasons[st.modalSeasonIdx]
 
-			// Scope the scroll position to the series and season.
-			scope := struct {
-				cfgID, seriesID string
-				season          int
-			}{cfg.ID, st.modalSeries.SeriesID, activeSeason.SeasonNumber}
-			episodes := activeSeason.Episodes
+			// Scope the scroll position to the series and season while keeping the
+			// ListState owned by vodSeriesAppState so memory-pressure eviction can
+			// clear its ItemKey closure immediately without waiting for a hidden
+			// window repaint.
+			scope := seriesEpisodesScope{
+				cfgID:    cfg.ID,
+				seriesID: st.modalSeries.SeriesID,
+				season:   activeSeason.SeasonNumber,
+			}
+			if st.modalEpisodeList == nil || st.modalEpisodeListScope != scope {
+				if st.modalEpisodeBox != nil {
+					st.modalEpisodeBox.episodes = nil
+					st.modalEpisodeBox.plot = ""
+				}
+				st.modalEpisodeList = &ui.ListState{}
+				st.modalEpisodeBox = &modalEpisodesBox{}
+				st.modalEpisodeListScope = scope
+			}
+			if st.modalEpisodeBox == nil {
+				st.modalEpisodeBox = &modalEpisodesBox{}
+			}
+			listState := st.modalEpisodeList
+			epBox := st.modalEpisodeBox
+			epBox.episodes = activeSeason.Episodes
+			epBox.plot = series.Plot
+			st.modalEpisodeInfoKey = seriesInfoCacheKey(cfg.ID, st.modalSeries.SeriesID)
+			epCount := len(epBox.episodes)
+			clickedEpIdx := -1
 			listHost := ui.Column(c.Key(scope)).FillWidth()
-			listState := ui.Local(listHost, "episode-list", func() ui.ListState { return ui.ListState{} })
 			listHost.Children(func() {
-				height := min(float32(len(episodes))*60, max(120, min(300, winH-300)))
-				ui.List(c.Key("series-episodes-scroll"), listState, len(episodes)).FillWidth().Height(height).Gap(4).
+				height := min(float32(epCount)*60, max(120, min(300, winH-300)))
+				ui.List(c.Key("series-episodes-scroll"), listState, epCount).FillWidth().Height(height).Gap(4).
 					ItemKey(func(i int) any {
-						ep := episodes[i]
+						if i < 0 || i >= len(epBox.episodes) {
+							return i
+						}
+						ep := epBox.episodes[i]
 						if ep.ID != "" {
 							return struct {
 								id    string
@@ -1440,7 +1818,10 @@ func (a *app) renderSeriesPickerModal(c *ui.Context) {
 						return fmt.Sprintf("s%d-e%d-%d", ep.Season, ep.EpisodeNum, i)
 					}).Rows(func(listRow ui.ListRow) {
 					epIdx := listRow.Index
-					ep := episodes[epIdx]
+					if epIdx < 0 || epIdx >= len(epBox.episodes) {
+						return
+					}
+					ep := epBox.episodes[epIdx]
 					row := ui.ButtonBase(c.Key("play")).
 						Row().FillWidth().Padding(9, 12).Radius(tk.BorderRadius).
 						AlignItems(ui.Center).Justify(ui.Start).Gap(10).
@@ -1463,7 +1844,7 @@ func (a *app) renderSeriesPickerModal(c *ui.Context) {
 								epTitle = fmt.Sprintf(tr("第 %d 集"), ep.EpisodeNum)
 							}
 							ui.Text(c, epTitle).FontSize(13).FontWeight(500).TextColor(tk.TextHeading).SingleLine()
-							if ep.Plot != "" && ep.Plot != series.Plot {
+							if ep.Plot != "" && ep.Plot != epBox.plot {
 								ui.Text(c, ep.Plot).FontSize(11.5).TextColor(tk.TextDescription).SingleLine()
 							}
 						})
@@ -1473,10 +1854,13 @@ func (a *app) renderSeriesPickerModal(c *ui.Context) {
 						ui.Icon(c, lucide.Play()).FontSize(13).TextColor(tk.TextSecondary).Shrink(0)
 					})
 					if row.Clicked() {
-						a.playSeriesEpisode(cfg.ID, activeSeason, epIdx)
+						clickedEpIdx = epIdx
 					}
 				})
 			})
+			if clickedEpIdx >= 0 {
+				a.playSeriesEpisode(cfg.ID, activeSeason, clickedEpIdx)
+			}
 		})
 	})
 	if dismissedByFreshInput(c, m, &st.modalOpen) {

@@ -67,6 +67,68 @@ func TestPublishScreenshotPNGFallsBackToExclusiveCopy(t *testing.T) {
 	}
 }
 
+func TestPublishScreenshotPNGInRootSameRootFallbackAndCrossRoot(t *testing.T) {
+	primaryDir := t.TempDir()
+	stageDir := filepath.Join(primaryDir, ".kankan-shot-unit")
+	if err := os.Mkdir(stageDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	frame := makeValidTestPNG(t)
+	if err := os.WriteFile(filepath.Join(stageDir, "native.png"), frame, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dirRoot, err := os.OpenRoot(primaryDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dirRoot.Close()
+	stageRoot, err := dirRoot.OpenRoot(".kankan-shot-unit")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stageRoot.Close()
+
+	if err := ValidateScreenshotPNGInRoot(stageRoot, "native.png"); err != nil {
+		t.Fatalf("ValidateScreenshotPNGInRoot valid PNG: %v", err)
+	}
+
+	// Same-root hard link succeeds and collision returns os.ErrExist.
+	relSrc := filepath.Join(".kankan-shot-unit", "native.png")
+	if err := PublishScreenshotPNGInRoot(t.Context(), stageRoot, "native.png", dirRoot, "linked.png", relSrc); err != nil {
+		t.Fatalf("same-root publish failed: %v", err)
+	}
+	if err := PublishScreenshotPNGInRoot(t.Context(), stageRoot, "native.png", dirRoot, "linked.png", relSrc); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("collision error = %v, want os.ErrExist", err)
+	}
+
+	// Fallback exclusive copy when hard link is unsupported.
+	linkUnsupported := func(string, string) error { return errors.ErrUnsupported }
+	if err := publishScreenshotPNGInRoot(t.Context(), stageRoot, "native.png", dirRoot, "copied.png", relSrc, linkUnsupported); err != nil {
+		t.Fatalf("same-root copy fallback failed: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(primaryDir, "copied.png")); err != nil || !bytes.Equal(data, frame) {
+		t.Fatalf("copied PNG mismatch: err=%v", err)
+	}
+
+	// Cross-root publication (fallback directory) copies cleanly and detects collisions.
+	fallbackDir := t.TempDir()
+	fallbackRoot, err := os.OpenRoot(fallbackDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fallbackRoot.Close()
+	if err := PublishScreenshotPNGInRoot(t.Context(), stageRoot, "native.png", fallbackRoot, "fallback.png", ""); err != nil {
+		t.Fatalf("cross-root publish failed: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(fallbackDir, "fallback.png")); err != nil || !bytes.Equal(data, frame) {
+		t.Fatalf("cross-root PNG mismatch: err=%v", err)
+	}
+	if err := PublishScreenshotPNGInRoot(t.Context(), stageRoot, "native.png", fallbackRoot, "fallback.png", ""); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("cross-root collision error = %v, want os.ErrExist", err)
+	}
+}
+
 func TestCaptureScreenshotWithFFmpegLocalFileProvenanceBlocked(t *testing.T) {
 	localFile := filepath.Join(t.TempDir(), "sample.mp4")
 	if err := os.WriteFile(localFile, []byte("not-a-real-mp4"), 0o644); err != nil {

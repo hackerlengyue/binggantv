@@ -37,8 +37,10 @@ var (
 	screenshotGOOS            = runtime.GOOS
 	screenshotUserHomeDir     = os.UserHomeDir
 	screenshotUserConfigDir   = os.UserConfigDir
-	screenshotNowFn           = time.Now
-	resolveScreenshotDirFn    = resolveDefaultScreenshotDir
+	screenshotMkdirTempFn        = os.MkdirTemp
+	publishScreenshotPNGInRootFn = player.PublishScreenshotPNGInRoot
+	screenshotNowFn              = time.Now
+	resolveScreenshotDirFn    func() (string, error)
 	captureScreenshotFFmpegFn = player.CaptureScreenshotWithFFmpeg
 	revealScreenshotPathFn    = revealScreenshotInFileManager
 	screenshotFindFFmpegFn    = player.FindFFmpeg
@@ -51,15 +53,26 @@ var (
 	screenshotUserInfoRe       = regexp.MustCompile(`[^\s/]+:[^\s/@]+@[^\s/]+`)
 )
 
-// resolveDefaultScreenshotDir returns the platform screenshot folder:
-//   - macOS / Linux: ~/Pictures/CookieTV
-//   - Windows:       %USERPROFILE%\Pictures\CookieTV
-//
-// If the user's home/Pictures location is unavailable or unwritable, it falls
-// back to <UserConfigDir>/kankan/screenshots.
-func resolveDefaultScreenshotDir() (string, error) {
+func defaultScreenshotDirCandidates() []string {
+	candidates := make([]string, 0, 2)
+	addCandidate := func(dir string) {
+		dir = strings.TrimSpace(dir)
+		if dir == "" {
+			return
+		}
+		dir = filepath.Clean(dir)
+		if dir == "." {
+			return
+		}
+		for _, existing := range candidates {
+			if existing == dir {
+				return
+			}
+		}
+		candidates = append(candidates, dir)
+	}
+
 	home := ""
-	var dirErr error
 	if screenshotGOOS == "windows" {
 		home = strings.TrimSpace(os.Getenv("USERPROFILE"))
 	}
@@ -69,23 +82,199 @@ func resolveDefaultScreenshotDir() (string, error) {
 		}
 	}
 	if home != "" {
-		dir := filepath.Join(home, "Pictures", screenshotDefaultFolderName)
-		dirErr = os.MkdirAll(dir, 0o755)
-		if dirErr == nil {
-			return dir, nil
-		}
+		addCandidate(filepath.Join(home, "Pictures", screenshotDefaultFolderName))
 	}
 	if screenshotUserConfigDir != nil {
 		if cfgDir, err := screenshotUserConfigDir(); err == nil && strings.TrimSpace(cfgDir) != "" {
-			fallback := filepath.Join(strings.TrimSpace(cfgDir), "kankan", "screenshots")
-			if err := os.MkdirAll(fallback, 0o755); err == nil {
-				return fallback, nil
-			} else {
-				dirErr = errors.Join(dirErr, err)
-			}
+			addCandidate(filepath.Join(strings.TrimSpace(cfgDir), "kankan", "screenshots"))
 		}
 	}
+	return candidates
+}
+
+func createScreenshotStageInDir(dir string) (string, error) {
+	mkTemp := screenshotMkdirTempFn
+	if mkTemp == nil {
+		mkTemp = os.MkdirTemp
+	}
+	stage, err := mkTemp(dir, ".kankan-shot-")
+	if err != nil {
+		if stage != "" {
+			_ = os.RemoveAll(stage)
+		}
+		return "", err
+	}
+	return stage, nil
+}
+
+type screenshotStage struct {
+	stagePath string
+	stageRoot *os.Root
+}
+
+func (s *screenshotStage) cleanup() {
+	if s == nil {
+		return
+	}
+	if s.stageRoot != nil {
+		_ = s.stageRoot.Close()
+		s.stageRoot = nil
+	}
+	if s.stagePath != "" {
+		_ = os.RemoveAll(s.stagePath)
+		s.stagePath = ""
+	}
+}
+
+// preparePrivateScreenshotStage creates an isolated 0700 staging directory in
+// the OS temp directory and pins an *os.Root handle to it. Keeping staging out
+// of destination directories ensures a parent rename, symlink retarget, or
+// read-only chmod on ~/Pictures/CookieTV cannot interfere with capture or
+// strand an unremovable staging directory inside the Pictures folder.
+func preparePrivateScreenshotStage() (*screenshotStage, error) {
+	stagePath, err := createScreenshotStageInDir("")
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", player.ErrScreenshotDirectory, err)
+	}
+	stageRoot, err := os.OpenRoot(stagePath)
+	if err != nil {
+		_ = os.RemoveAll(stagePath)
+		return nil, fmt.Errorf("%w: %w", player.ErrScreenshotDirectory, err)
+	}
+	return &screenshotStage{
+		stagePath: stagePath,
+		stageRoot: stageRoot,
+	}, nil
+}
+
+func lstatNonSymlinkDir(dir string) (os.FileInfo, error) {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%w: screenshot directory is a symlink", player.ErrScreenshotDirectory)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("%w: screenshot path is not a directory", player.ErrScreenshotDirectory)
+	}
+	return info, nil
+}
+
+func sameScreenshotDirAsRoot(dir string, root *os.Root) error {
+	if root == nil || strings.TrimSpace(dir) == "" {
+		return player.ErrScreenshotDirectory
+	}
+	rootInfo, err := root.Stat(".")
+	if err != nil {
+		return fmt.Errorf("%w: %w", player.ErrScreenshotDirectory, err)
+	}
+	pathInfo, err := lstatNonSymlinkDir(dir)
+	if err != nil {
+		return fmt.Errorf("%w: %w", player.ErrScreenshotDirectory, err)
+	}
+	if !os.SameFile(rootInfo, pathInfo) {
+		return fmt.Errorf("%w: destination directory changed during capture", player.ErrScreenshotDirectory)
+	}
+	return nil
+}
+
+// openNonSymlinkScreenshotDir ensures dir exists as a real (non-symlink)
+// directory, opens a pinned *os.Root handle on it, and confirms path identity.
+func openNonSymlinkScreenshotDir(dir string) (*os.Root, error) {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return nil, player.ErrScreenshotDirectory
+	}
+	if _, err := lstatNonSymlinkDir(dir); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+		if mkErr := os.MkdirAll(dir, 0o755); mkErr != nil {
+			return nil, mkErr
+		}
+		if _, err := lstatNonSymlinkDir(dir); err != nil {
+			return nil, err
+		}
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	if sameErr := sameScreenshotDirAsRoot(dir, root); sameErr != nil {
+		_ = root.Close()
+		return nil, sameErr
+	}
+	return root, nil
+}
+
+func verifyPublishedScreenshotPath(dstRoot *os.Root, dstDir, filename string) error {
+	if dstRoot == nil || strings.TrimSpace(dstDir) == "" || strings.TrimSpace(filename) == "" {
+		return player.ErrScreenshotDirectory
+	}
+	if err := sameScreenshotDirAsRoot(dstDir, dstRoot); err != nil {
+		return err
+	}
+	rootFileInfo, err := dstRoot.Lstat(filename)
+	if err != nil {
+		return fmt.Errorf("%w: %w", player.ErrScreenshotDirectory, err)
+	}
+	if !rootFileInfo.Mode().IsRegular() {
+		return fmt.Errorf("%w: published screenshot is not a regular file", player.ErrScreenshotDirectory)
+	}
+	destPath := filepath.Join(dstDir, filename)
+	pathFileInfo, err := os.Lstat(destPath)
+	if err != nil {
+		return fmt.Errorf("%w: %w", player.ErrScreenshotDirectory, err)
+	}
+	if !pathFileInfo.Mode().IsRegular() || !os.SameFile(rootFileInfo, pathFileInfo) {
+		return fmt.Errorf("%w: destination directory changed during publication", player.ErrScreenshotDirectory)
+	}
+	return nil
+}
+
+// probeWritableScreenshotDir ensures the first writable non-symlink candidate
+// directory exists and verifies writability by creating and immediately
+// removing an isolated probe directory via a pinned *os.Root handle.
+func probeWritableScreenshotDir(candidates []string) (string, error) {
+	var dirErr error
+	for _, candidate := range candidates {
+		candidate = strings.TrimSpace(candidate)
+		if candidate == "" {
+			continue
+		}
+		dirRoot, openErr := openNonSymlinkScreenshotDir(candidate)
+		if openErr != nil {
+			dirErr = errors.Join(dirErr, openErr)
+			continue
+		}
+		stagePath, stageErr := createScreenshotStageInDir(candidate)
+		if stageErr != nil {
+			_ = dirRoot.Close()
+			dirErr = errors.Join(dirErr, stageErr)
+			continue
+		}
+		if rel, relErr := filepath.Rel(candidate, stagePath); relErr == nil &&
+			rel != "." && rel != ".." && !strings.ContainsRune(rel, filepath.Separator) {
+			_ = dirRoot.RemoveAll(rel)
+		} else {
+			_ = os.RemoveAll(stagePath)
+		}
+		_ = dirRoot.Close()
+		return candidate, nil
+	}
 	return "", errors.Join(player.ErrScreenshotDirectory, dirErr)
+}
+
+// resolveDefaultScreenshotDir returns the platform screenshot folder:
+//   - macOS / Linux: ~/Pictures/CookieTV
+//   - Windows:       %USERPROFILE%\Pictures\CookieTV
+//
+// If the user's home/Pictures location is unavailable or unwritable (including
+// an existing read-only directory), it falls back to
+// <UserConfigDir>/kankan/screenshots.
+func resolveDefaultScreenshotDir() (string, error) {
+	return probeWritableScreenshotDir(defaultScreenshotDirCandidates())
 }
 
 // sanitizeScreenshotChannelName converts an untrusted channel display name into
@@ -186,21 +375,127 @@ func isReservedWindowsScreenshotName(name string) bool {
 	}
 }
 
-// publishPlayerScreenshot takes the first available filename in the capture's
-// timestamp series. Publication checks for collisions without overwriting files.
-func publishPlayerScreenshot(ctx context.Context, stagedPath, dir, channelName string, now time.Time) (string, error) {
+func publishPlayerScreenshotToRoot(
+	ctx context.Context,
+	srcRoot *os.Root,
+	srcName string,
+	dstRoot *os.Root,
+	dstDir string,
+	sameRootRelSrc string,
+	channelName string,
+	now time.Time,
+) (string, error) {
+	publishFn := publishScreenshotPNGInRootFn
+	if publishFn == nil {
+		publishFn = player.PublishScreenshotPNGInRoot
+	}
 	stem := fmt.Sprintf("%s_%s", sanitizeScreenshotChannelName(channelName), now.Format(screenshotTimestampLayout))
 	for i := 0; i <= screenshotMaxCollision; i++ {
-		path := filepath.Join(dir, screenshotFilename(stem, i))
-		err := player.PublishScreenshotPNG(ctx, stagedPath, path)
+		filename := screenshotFilename(stem, i)
+		err := publishFn(ctx, srcRoot, srcName, dstRoot, filename, sameRootRelSrc)
 		if err == nil {
-			return path, nil
+			if verifyErr := verifyPublishedScreenshotPath(dstRoot, dstDir, filename); verifyErr != nil {
+				_ = dstRoot.Remove(filename)
+				return "", verifyErr
+			}
+			return filepath.Join(dstDir, filename), nil
 		}
 		if !errors.Is(err, os.ErrExist) {
 			return "", err
 		}
 	}
 	return "", os.ErrExist
+}
+
+// publishPlayerScreenshotToPinnedAndFallback publishes a validated staged PNG
+// from srcRoot/srcName into primaryDir using its pre-capture pinned *os.Root
+// (without recreating a renamed directory or following a symlink), falling back
+// to remaining non-symlink candidate directories if primaryDir became
+// unwritable, moved, or was replaced during capture or publication.
+func publishPlayerScreenshotToPinnedAndFallback(
+	ctx context.Context,
+	srcRoot *os.Root,
+	srcName string,
+	primaryDir string,
+	primaryRoot *os.Root,
+	primaryPinErr error,
+	remaining []string,
+	channelName string,
+	now time.Time,
+) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if srcRoot == nil {
+		return "", player.ErrScreenshotDirectory
+	}
+
+	var pubErr error
+	if primaryRoot != nil {
+		if sameErr := sameScreenshotDirAsRoot(primaryDir, primaryRoot); sameErr == nil {
+			savedPath, err := publishPlayerScreenshotToRoot(
+				ctx, srcRoot, srcName, primaryRoot, primaryDir, "", channelName, now,
+			)
+			if err == nil {
+				return savedPath, nil
+			}
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			pubErr = errors.Join(pubErr, err)
+		} else {
+			pubErr = errors.Join(pubErr, sameErr)
+		}
+	} else if primaryPinErr != nil {
+		pubErr = errors.Join(pubErr, primaryPinErr)
+	}
+
+	for _, candidate := range remaining {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		candidate = strings.TrimSpace(candidate)
+		if candidate == "" {
+			continue
+		}
+		dstRoot, openErr := openNonSymlinkScreenshotDir(candidate)
+		if openErr != nil {
+			pubErr = errors.Join(pubErr, openErr)
+			continue
+		}
+		savedPath, err := publishPlayerScreenshotToRoot(
+			ctx, srcRoot, srcName, dstRoot, candidate, "", channelName, now,
+		)
+		_ = dstRoot.Close()
+		if err == nil {
+			return savedPath, nil
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		pubErr = errors.Join(pubErr, err)
+	}
+
+	if pubErr != nil {
+		return "", pubErr
+	}
+	return "", player.ErrScreenshotDirectory
+}
+
+// publishPlayerScreenshot takes the first available filename in the capture's
+// timestamp series. Publication checks for collisions without overwriting files.
+func publishPlayerScreenshot(ctx context.Context, stagedPath, dir, channelName string, now time.Time) (string, error) {
+	srcRoot, err := os.OpenRoot(filepath.Dir(stagedPath))
+	if err != nil {
+		return "", err
+	}
+	defer srcRoot.Close()
+	dstRoot, err := os.OpenRoot(dir)
+	if err != nil {
+		return "", err
+	}
+	defer dstRoot.Close()
+	return publishPlayerScreenshotToRoot(ctx, srcRoot, filepath.Base(stagedPath), dstRoot, dir, "", channelName, now)
 }
 
 func screenshotFilename(stem string, collision int) string {
@@ -484,43 +779,73 @@ func screenshotDisplayFilename(path string, lang i18n.Lang) string {
 }
 
 func capturePlayerScreenshot(ctx context.Context, dir, channelName string, now time.Time, native player.ScreenshotCapable, fallback func(context.Context, string) error) (string, error) {
-	if err := ctx.Err(); err != nil {
-		return "", err
-	}
 	if strings.TrimSpace(dir) == "" {
 		return "", player.ErrScreenshotDirectory
 	}
-	stage, err := os.MkdirTemp(dir, ".kankan-shot-")
-	if err != nil {
-		return "", fmt.Errorf("%w: %w", player.ErrScreenshotDirectory, err)
-	}
-	defer os.RemoveAll(stage)
+	return capturePlayerScreenshotToCandidates(ctx, []string{dir}, channelName, now, native, fallback)
+}
 
-	if native != nil {
-		out := filepath.Join(stage, "native.png")
-		err = native.CaptureScreenshot(ctx, out)
-		if err == nil {
-			err = player.ValidateScreenshotPNGFile(out)
+func capturePlayerScreenshotToCandidates(ctx context.Context, candidates []string, channelName string, now time.Time, native player.ScreenshotCapable, fallback func(context.Context, string) error) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	var (
+		primaryDir string
+		remaining  []string
+	)
+	for i, c := range candidates {
+		c = strings.TrimSpace(c)
+		if c == "" {
+			continue
 		}
-		if err == nil {
-			return publishPlayerScreenshot(ctx, out, dir, channelName, now)
+		primaryDir = c
+		remaining = candidates[i+1:]
+		break
+	}
+	if primaryDir == "" {
+		return "", player.ErrScreenshotDirectory
+	}
+
+	// Pin the primary destination directory before capture so a rename or
+	// symlink replacement during capture is detected and falls back cleanly
+	// instead of recreating a moved directory or writing through a symlink.
+	primaryRoot, primaryPinErr := openNonSymlinkScreenshotDir(primaryDir)
+	if primaryRoot != nil {
+		defer primaryRoot.Close()
+	}
+
+	stage, err := preparePrivateScreenshotStage()
+	if err != nil {
+		return "", err
+	}
+	defer stage.cleanup()
+
+	var captureErr error
+	if native != nil {
+		out := filepath.Join(stage.stagePath, "native.png")
+		captureErr = native.CaptureScreenshot(ctx, out)
+		if captureErr == nil {
+			captureErr = player.ValidateScreenshotPNGInRoot(stage.stageRoot, "native.png")
+		}
+		if captureErr == nil {
+			return publishPlayerScreenshotToPinnedAndFallback(ctx, stage.stageRoot, "native.png", primaryDir, primaryRoot, primaryPinErr, remaining, channelName, now)
 		}
 		if ctx.Err() != nil {
 			return "", ctx.Err()
 		}
 	}
 
-	out := filepath.Join(stage, "fallback.png")
+	out := filepath.Join(stage.stagePath, "fallback.png")
 	if fallbackErr := fallback(ctx, out); fallbackErr != nil {
-		if errors.Is(fallbackErr, player.ErrScreenshotNoFrame) && err != nil && !errors.Is(err, errors.ErrUnsupported) {
-			return "", err
+		if errors.Is(fallbackErr, player.ErrScreenshotNoFrame) && captureErr != nil && !errors.Is(captureErr, errors.ErrUnsupported) {
+			return "", captureErr
 		}
 		return "", fallbackErr
 	}
-	if err := player.ValidateScreenshotPNGFile(out); err != nil {
+	if err := player.ValidateScreenshotPNGInRoot(stage.stageRoot, "fallback.png"); err != nil {
 		return "", err
 	}
-	return publishPlayerScreenshot(ctx, out, dir, channelName, now)
+	return publishPlayerScreenshotToPinnedAndFallback(ctx, stage.stageRoot, "fallback.png", primaryDir, primaryRoot, primaryPinErr, remaining, channelName, now)
 }
 
 func (a *app) revealScreenshotAsync(path string) {
@@ -583,9 +908,6 @@ func (a *app) capturePlayerScreenshotAsync() {
 	fallbackOpts := a.buildScreenshotFallbackOptions()
 
 	resolveDir := resolveScreenshotDirFn
-	if resolveDir == nil {
-		resolveDir = resolveDefaultScreenshotDir
-	}
 	ffmpegFn := captureScreenshotFFmpegFn
 	if ffmpegFn == nil {
 		ffmpegFn = player.CaptureScreenshotWithFFmpeg
@@ -600,12 +922,23 @@ func (a *app) capturePlayerScreenshotAsync() {
 		defer done()
 		defer cancel()
 
-		var savedPath string
-		dir, finalErr := resolveDir()
-		if finalErr == nil {
-			savedPath, finalErr = capturePlayerScreenshot(ctx, dir, chName, nowFn(), capSurf, func(ctx context.Context, path string) error {
+		var (
+			savedPath string
+			finalErr  error
+		)
+		if finalErr = ctx.Err(); finalErr == nil {
+			captureFallback := func(ctx context.Context, path string) error {
 				return ffmpegFn(ctx, fallbackOpts, path)
-			})
+			}
+			if resolveDir != nil {
+				var dir string
+				dir, finalErr = resolveDir()
+				if finalErr == nil {
+					savedPath, finalErr = capturePlayerScreenshot(ctx, dir, chName, nowFn(), capSurf, captureFallback)
+				}
+			} else {
+				savedPath, finalErr = capturePlayerScreenshotToCandidates(ctx, defaultScreenshotDirCandidates(), chName, nowFn(), capSurf, captureFallback)
+			}
 		}
 
 		a.dispatchTo(winScopePlayer, func() {
