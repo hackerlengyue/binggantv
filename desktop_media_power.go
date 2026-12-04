@@ -884,10 +884,12 @@ func (s *desktopMediaPowerState) suspend(a *app) {
 	s.releaseWakeLock()
 	live := a.isDesktopLivePlayback(a.effectivePlayerDuration())
 	// A live EOF can arrive just before suspend, before the frame watchdog
-	// sees it. The play intent still belongs to this channel.
+	// sees it. The play intent still belongs to this channel; pause explicitly
+	// so EOF never invokes replay instead of parking the load for wake.
 	if a.player.sessionActive && a.player.channel != nil && a.player.playing &&
 		a.player.loadErr == "" && (live || !a.activePlayerEnded()) {
-		a.togglePlayerPlayPause()
+		a.setPlayerPlaying(false)
+		a.setReceivedTransportState("PAUSED_PLAYBACK")
 		reconnectOnWake = live
 	}
 	if reconnectOnWake {

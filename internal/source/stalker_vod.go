@@ -472,10 +472,6 @@ func (b *stalkerMediaBudget) exhausted() bool {
 // fetch both the season list and each nested season); a nil budget starts a
 // fresh per-call allowance.
 func (s *StalkerClient) fetchPaginatedMediaRaw(ctx context.Context, queryPrefix string, maxPages int, budget *stalkerMediaBudget) ([]stdjson.RawMessage, error) {
-	return s.fetchPaginatedMediaRawMode(ctx, queryPrefix, maxPages, budget, false)
-}
-
-func (s *StalkerClient) fetchPaginatedMediaRawMode(ctx context.Context, queryPrefix string, maxPages int, budget *stalkerMediaBudget, rejectBlank bool) ([]stdjson.RawMessage, error) {
 	catalogCtx := context.WithValue(ctx, stalkerCatalogContextKey{}, true)
 	if budget == nil {
 		budget = newStalkerMediaBudget()
@@ -510,8 +506,8 @@ func (s *StalkerClient) fetchPaginatedMediaRawMode(ctx context.Context, queryPre
 			page, decodeErr = decodeStalkerRawPage(resp.Body, budget.entriesLeft, budget.bytesLeft)
 			budget.entriesLeft -= page.entries
 			budget.bytesLeft -= page.bytes
-			if decodeErr == nil && rejectBlank && page.blank && pageNum == 1 {
-				decodeErr = &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 剧集接口返回空响应"}
+			if decodeErr == nil && page.blank && (pageNum == 1 || (total > 0 && int64(len(all)) < total)) {
+				decodeErr = &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 媒体列表接口返回空响应"}
 			}
 			return decodeErr
 		})
@@ -789,7 +785,7 @@ func (s *StalkerClient) fetchSeriesInfo(ctx context.Context, item SeriesItem, bu
 	}
 
 	seasonQuery := fmt.Sprintf("?type=series&action=get_ordered_list&movie_id=%s", url.QueryEscape(seriesID))
-	rawTop, err := s.fetchPaginatedMediaRawMode(ctx, seasonQuery, min(s.mediaPageLimit(), 10), budget, true)
+	rawTop, err := s.fetchPaginatedMediaRaw(ctx, seasonQuery, min(s.mediaPageLimit(), 10), budget)
 	if err != nil {
 		if isDownloadTimeout(err) || errors.Is(err, context.Canceled) {
 			return nil, downloadError("stalker", "", err)
@@ -939,7 +935,7 @@ func (s *StalkerClient) fetchSeriesInfo(ctx context.Context, item SeriesItem, bu
 			season := ensureSeason(seasonNum, nodeName, nodeCover)
 			epQuery := fmt.Sprintf("?type=series&action=get_ordered_list&movie_id=%s&season_id=%s",
 				url.QueryEscape(seriesID), url.QueryEscape(nodeID))
-			rawEps, epErr := s.fetchPaginatedMediaRawMode(ctx, epQuery, min(s.mediaPageLimit(), 10), budget, true)
+			rawEps, epErr := s.fetchPaginatedMediaRaw(ctx, epQuery, min(s.mediaPageLimit(), 10), budget)
 			if epErr != nil {
 				if ctx.Err() != nil || isDownloadTimeout(epErr) || errors.Is(epErr, context.Canceled) {
 					if ctx.Err() != nil {

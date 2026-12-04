@@ -775,3 +775,163 @@ func TestStalkerFetchSeriesInfoSurfacesAllSeasonFailuresAndKeepsPartialSuccess(t
 		}
 	})
 }
+
+func TestStalkerCatalogRejectsBlankPagesAndAcceptsValidEmptyJSON(t *testing.T) {
+	type catalogKind struct {
+		name      string
+		mediaType string
+		fetch     func(ctx context.Context, client *http.Client, cfg *model.Config) (int, error)
+		page1Item string
+	}
+	kinds := []catalogKind{
+		{
+			name:      "vod",
+			mediaType: "vod",
+			fetch: func(ctx context.Context, client *http.Client, cfg *model.Config) (int, error) {
+				res, err := FetchStalkerVOD(ctx, client, cfg)
+				if err != nil {
+					return 0, err
+				}
+				return len(res.Items), nil
+			},
+			page1Item: `{"id":"10","name":"Interstellar","cmd":"/media/file_10.mpg","category_id":"1"}`,
+		},
+		{
+			name:      "series",
+			mediaType: "series",
+			fetch: func(ctx context.Context, client *http.Client, cfg *model.Config) (int, error) {
+				res, err := FetchStalkerSeries(ctx, client, cfg)
+				if err != nil {
+					return 0, err
+				}
+				return len(res.Items), nil
+			},
+			page1Item: `{"id":"77","name":"Breaking Bad","category_id":"1"}`,
+		},
+	}
+
+	for _, kind := range kinds {
+		t.Run(kind.name, func(t *testing.T) {
+			t.Run("blank_and_whitespace_first_page", func(t *testing.T) {
+				for _, tc := range []struct {
+					name string
+					body string
+				}{
+					{name: "empty", body: ""},
+					{name: "whitespace", body: "  \r\n\t "},
+					{name: "bom_whitespace", body: "\xef\xbb\xbf \n"},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+							switch r.URL.Query().Get("action") {
+							case "handshake":
+								_, _ = w.Write([]byte(`{"js":{"token":"tok-blank"}}`))
+							case "get_profile":
+								_, _ = w.Write([]byte(`{"js":{"id":"1"}}`))
+							case "get_categories":
+								_, _ = w.Write([]byte(`{"js":[{"id":"1","title":"Cat"}]}`))
+							case "get_ordered_list":
+								w.WriteHeader(http.StatusOK)
+								_, _ = w.Write([]byte(tc.body))
+							default:
+								http.NotFound(w, r)
+							}
+						}))
+						defer srv.Close()
+
+						cfg := &model.Config{
+							ID:        "stalker-blank-" + kind.name,
+							Type:      model.ConfigTypeStalker,
+							RemoteURL: srv.URL + "/c",
+							Password:  "00:1A:79:11:22:33",
+						}
+						_, err := kind.fetch(t.Context(), srv.Client(), cfg)
+						var srcErr *model.SourceError
+						if !errors.As(err, &srcErr) || srcErr.Kind != model.ErrKindInvalidContent {
+							t.Fatalf("blank first page error = %v, want SourceError(ErrKindInvalidContent)", err)
+						}
+					})
+				}
+			})
+
+			t.Run("blank_second_page_when_total_items_unmet", func(t *testing.T) {
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					q := r.URL.Query()
+					switch q.Get("action") {
+					case "handshake":
+						_, _ = w.Write([]byte(`{"js":{"token":"tok-trunc"}}`))
+					case "get_profile":
+						_, _ = w.Write([]byte(`{"js":{"id":"1"}}`))
+					case "get_categories":
+						_, _ = w.Write([]byte(`{"js":[{"id":"1","title":"Cat"}]}`))
+					case "get_ordered_list":
+						if q.Get("p") == "1" {
+							fmt.Fprintf(w, `{"js":{"total_items":2,"max_page_items":1,"data":[%s]}}`, kind.page1Item)
+							return
+						}
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write([]byte("  \n\t "))
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer srv.Close()
+
+				cfg := &model.Config{
+					ID:        "stalker-trunc-" + kind.name,
+					Type:      model.ConfigTypeStalker,
+					RemoteURL: srv.URL + "/c",
+					Password:  "00:1A:79:11:22:33",
+				}
+				_, err := kind.fetch(t.Context(), srv.Client(), cfg)
+				var srcErr *model.SourceError
+				if !errors.As(err, &srcErr) || srcErr.Kind != model.ErrKindInvalidContent {
+					t.Fatalf("blank second page with unmet total_items error = %v, want SourceError(ErrKindInvalidContent)", err)
+				}
+			})
+
+			t.Run("valid_empty_json_accepted", func(t *testing.T) {
+				for _, tc := range []struct {
+					name string
+					body string
+				}{
+					{name: "with_zero_total", body: `{"js":{"data":[],"total_items":0}}`},
+					{name: "without_total", body: `{"js":{"data":[]}}`},
+				} {
+					t.Run(tc.name, func(t *testing.T) {
+						srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+							switch r.URL.Query().Get("action") {
+							case "handshake":
+								_, _ = w.Write([]byte(`{"js":{"token":"tok-empty"}}`))
+							case "get_profile":
+								_, _ = w.Write([]byte(`{"js":{"id":"1"}}`))
+							case "get_categories":
+								_, _ = w.Write([]byte(`{"js":[]}`))
+							case "get_ordered_list":
+								w.Header().Set("Content-Type", "application/json")
+								_, _ = w.Write([]byte(tc.body))
+							default:
+								http.NotFound(w, r)
+							}
+						}))
+						defer srv.Close()
+
+						cfg := &model.Config{
+							ID:        "stalker-empty-" + kind.name,
+							Type:      model.ConfigTypeStalker,
+							RemoteURL: srv.URL + "/c",
+							Password:  "00:1A:79:11:22:33",
+						}
+						n, err := kind.fetch(t.Context(), srv.Client(), cfg)
+						if err != nil {
+							t.Fatalf("valid empty JSON failed: %v", err)
+						}
+						if n != 0 {
+							t.Fatalf("got %d items, want 0", n)
+						}
+					})
+				}
+			})
+		})
+	}
+}
