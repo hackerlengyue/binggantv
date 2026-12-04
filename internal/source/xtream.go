@@ -277,11 +277,12 @@ func (x *XtreamClient) FetchLive(ctx context.Context) (*model.PlaylistResult, er
 	if baseURL, parseErr := url.Parse(base); parseErr == nil {
 		portalHost = baseURL.Hostname()
 	}
-	// Relative stream_icon artwork belongs to the endpoint that served the catalog:
-	// server_info.url may name a different media host and always drops the panel's
-	// subpath, while "logos/one.png" from /panel/player_api.php means
-	// /panel/logos/one.png on the portal itself. base already excludes credentials.
-	logoBase := base + "/player_api.php"
+	// Relative stream_icon artwork belongs to the final endpoint that served the
+	// catalog after following allowed redirects: server_info.url may name a
+	// different media host and always drops the panel's subpath, while a
+	// redirected API endpoint such as /v2/catalog/player_api.php serves
+	// "logos/one.png" under /v2/catalog/. Credentials/query/fragment are stripped.
+	logoBase := xtreamResponseLogoBase(streamsResp, base+"/player_api.php")
 	channels, usedCats, err := x.decodeLiveStreamsWithZone(streamsResp.Body, streamBase, logoBase, outputExt, catMap, maxCatalogEntries, maxCatalogParsedBytes, catchupZone, portalHost)
 	if err != nil {
 		return nil, err
@@ -450,12 +451,18 @@ func (x *XtreamClient) openAPI(ctx context.Context, base, action, stage string) 
 }
 
 func (x *XtreamClient) getAPI(ctx context.Context, base, action, stage string) ([]byte, error) {
+	raw, _, err := x.getAPIWithLogoBase(ctx, base, action, stage)
+	return raw, err
+}
+
+func (x *XtreamClient) getAPIWithLogoBase(ctx context.Context, base, action, stage string) ([]byte, string, error) {
 	resp, err := x.openAPI(ctx, base, action, stage)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	logoBase := xtreamResponseLogoBase(resp, base+"/player_api.php")
 	raw, err := readLimitedStrict(resp.Body, maxPlaylistBytes)
 	if err != nil {
 		reason := XtreamReasonConnectionLost
@@ -464,13 +471,40 @@ func (x *XtreamClient) getAPI(ctx context.Context, base, action, stage string) (
 		} else if isDownloadTimeout(err) {
 			reason = XtreamReasonTimeout
 		}
-		return nil, newXtreamError(model.ErrKindNetwork, stage, reason, "", scrubURLError(err))
+		return nil, "", newXtreamError(model.ErrKindNetwork, stage, reason, "", scrubURLError(err))
 	}
 	raw = stripUTF8BOM(raw)
 	if len(raw) == 0 && stage != "categories" {
-		return nil, newXtreamDetailError(model.ErrKindInvalidContent, stage, XtreamReasonEmptyResponse, "Xtream 接口返回空响应")
+		return nil, "", newXtreamDetailError(model.ErrKindInvalidContent, stage, XtreamReasonEmptyResponse, "Xtream 接口返回空响应")
 	}
-	return raw, nil
+	return raw, logoBase, nil
+}
+
+// xtreamResponseLogoBase returns the sanitized final request URL from an Xtream
+// API response for resolving relative artwork paths. Query strings (carrying
+// username/password/action parameters), fragments, and userinfo are stripped so
+// credentials can never leak into stored artwork metadata. Falls back to the
+// sanitized configured endpoint when the response lacks a valid HTTP(S) URL.
+func xtreamResponseLogoBase(resp *http.Response, fallback string) string {
+	if resp == nil || resp.Request == nil || resp.Request.URL == nil {
+		return fallback
+	}
+	u := *resp.Request.URL
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if u.Opaque != "" || (scheme != "http" && scheme != "https") || strings.TrimSpace(u.Host) == "" {
+		return fallback
+	}
+	u.Scheme = scheme
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	sanitized := u.String()
+	if _, ok := portalLogoBaseURL(sanitized); !ok {
+		return fallback
+	}
+	return sanitized
 }
 
 // decodeLiveStreams decodes a live-stream catalog for the legacy call shape. It derives the
@@ -529,40 +563,25 @@ func resolvePortalLogoURL(baseRaw, rawLogo string) string {
 	return resolved
 }
 
-// portalLogoBaseURL parses a configured portal address as the HTTP(S) base used
-// to resolve relative artwork. Scheme-less portal addresses (for example
-// "portal.example/c/") are treated as HTTP, a bare IPv6 address is bracketed,
-// and credentials embedded in the portal URL are stripped so a relative logo can
-// never inherit user:pass@ userinfo into persisted channel metadata.
+// portalLogoBaseURL parses a configured portal address or final HTTP response
+// URL as the HTTP(S) base used to resolve relative artwork. Scheme-less portal
+// addresses (for example "portal.example/c/") are treated as HTTP, a bare IPv6
+// address is bracketed, credentials/query/fragment are stripped so relative
+// artwork can never inherit userinfo or API query parameters, and the exact
+// escaped path (including consecutive slashes like "/v2/catalog//") is preserved
+// for RFC 3986 ResolveReference resolution.
 func portalLogoBaseURL(baseRaw string) (*url.URL, bool) {
-	raw := strings.TrimSpace(baseRaw)
-	if raw == "" {
-		return nil, false
-	}
-	// Reuse the portal address validator so host, port, scheme, and IPv6
-	// handling stay consistent with the rest of the Stalker/Xtream clients, and
-	// parse its normalized output instead of the raw text: reparsing the raw
-	// address would reject a bare IPv6 portal that normalizeHTTPServerURL
-	// accepts. The validator trims the path's trailing slash, so restore it when
-	// the caller wrote one: relative artwork must resolve under the configured
-	// portal path rather than its parent.
-	origin, path, err := normalizeHTTPServerURL(raw)
+	u, err := parseHTTPServerURL(baseRaw)
 	if err != nil {
 		return nil, false
 	}
-	pathPart := raw
-	if i := strings.IndexAny(pathPart, "?#"); i >= 0 {
-		pathPart = pathPart[:i]
-	}
-	if strings.HasSuffix(pathPart, "/") {
-		path += "/"
-	}
-	base, err := url.Parse(origin + path)
-	if err != nil || base.Host == "" || (base.Scheme != "http" && base.Scheme != "https") {
-		return nil, false
-	}
+	base := *u
 	base.User = nil
-	return base, true
+	base.RawQuery = ""
+	base.ForceQuery = false
+	base.Fragment = ""
+	base.RawFragment = ""
+	return &base, true
 }
 
 // decodeLiveStreamsWithZone incrementally decodes a get_live_streams JSON array while enforcing
@@ -843,10 +862,10 @@ func normalizeServerURL(raw string) (string, error) {
 	return origin + trimXtreamScriptPath(path), err
 }
 
-func normalizeHTTPServerURL(raw string) (origin, path string, err error) {
+func parseHTTPServerURL(raw string) (*url.URL, error) {
 	s := strings.TrimSpace(raw)
 	if s == "" {
-		return "", "", fmt.Errorf("empty server url")
+		return nil, fmt.Errorf("empty server url")
 	}
 	if sep := strings.Index(s, "://"); sep >= 0 && strings.IndexAny(s, "/?#") == sep+1 {
 		s = s[:sep+3] + wrapBareIPv6(s[sep+3:])
@@ -857,7 +876,15 @@ func normalizeHTTPServerURL(raw string) (origin, path string, err error) {
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
 		strings.HasSuffix(u.Host, ":") || (u.Port() != "" && validPortString(u.Port()) == "") ||
 		(strings.Contains(u.Hostname(), ":") && !strings.HasPrefix(u.Host, "[")) {
-		return "", "", fmt.Errorf("invalid server url: %q", redactURLForError(s))
+		return nil, fmt.Errorf("invalid server url: %q", redactURLForError(s))
+	}
+	return u, nil
+}
+
+func normalizeHTTPServerURL(raw string) (origin, path string, err error) {
+	u, err := parseHTTPServerURL(raw)
+	if err != nil {
+		return "", "", err
 	}
 	// Format scheme + host via url.URL.String so RFC 6874 scoped IPv6 zone IDs preserve '%25'.
 	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String(), strings.TrimRight(u.EscapedPath(), "/"), nil

@@ -2,10 +2,14 @@ package source
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
+	"net/http"
 	"net/url"
 	"slices"
 	"strings"
+
+	"golang.org/x/net/http/httpguts"
 
 	"binggantv/internal/model"
 	"binggantv/internal/parser/m3u"
@@ -414,14 +418,171 @@ func routeIdentity(ch model.Channel) string {
 }
 
 type mergeRouteKey struct {
-	playback string
-	tvgID    string
-	tvgName  string
-	tvgShift string
+	playback       string
+	tvgID          string
+	tvgName        string
+	tvgShift       string
+	streamID       string
+	xtreamTimezone string
+	guideSource    string
 }
 
-func mergeRouteIdentity(ch model.Channel) mergeRouteKey {
-	return mergeRouteKey{routeIdentity(ch), ch.TvgID(), ch.TvgName(), strings.TrimSpace(ch[model.KeyTvgShift])}
+func mergeRouteIdentity(ch model.Channel, guideSource string) mergeRouteKey {
+	return mergeRouteKey{
+		playback:       routeIdentity(ch),
+		tvgID:          ch.TvgID(),
+		tvgName:        ch.TvgName(),
+		tvgShift:       strings.TrimSpace(ch[model.KeyTvgShift]),
+		streamID:       strings.TrimSpace(ch[model.KeyStreamID]),
+		xtreamTimezone: strings.TrimSpace(ch[model.KeyXtreamTimezone]),
+		guideSource:    guideSource,
+	}
+}
+
+// mergeMemberGuideIdentity captures a merge member's effective EPG fetch identity
+// (resolved explicit EPGURL and ordered unique resolved URLTvgs, each paired with
+// its origin-scoped canonical request headers, plus member proxy/UA policy) so
+// routes sharing a playback URL and TVG fields still survive merge deduplication
+// when their owning subscriptions supply different guides or fetch the same guide
+// URL with different credentials, headers, or proxy transport.
+func mergeMemberGuideIdentity(src *model.Config) string {
+	if src == nil {
+		return ""
+	}
+	explicit := ResolveConfigEPGURL(src)
+	var tvgs []string
+	var seen map[string]struct{}
+	for _, raw := range src.URLTvgs {
+		resolved := resolveConfigGuideURL(src, raw)
+		if resolved == "" || resolved == explicit {
+			continue
+		}
+		if seen == nil {
+			seen = make(map[string]struct{}, len(src.URLTvgs))
+		}
+		if _, ok := seen[resolved]; ok {
+			continue
+		}
+		seen[resolved] = struct{}{}
+		tvgs = append(tvgs, resolved)
+	}
+	if explicit == "" && len(tvgs) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	// Member-level proxy transport policy used when querying this member's guides.
+	switch {
+	case src.DirectProxy():
+		writeIdentityField(&b, "direct")
+	case strings.TrimSpace(src.ProxyID) != "":
+		writeIdentityField(&b, "proxy:"+strings.TrimSpace(src.ProxyID))
+	default:
+		writeIdentityField(&b, "")
+	}
+	// Stalker configs skip the global fallback User-Agent in withEffectiveEPGHeaders
+	// unless the config sets an explicit User-Agent header.
+	if src.Type == model.ConfigTypeStalker && !hasValidConfigHeader(src.Headers, "User-Agent") {
+		writeIdentityField(&b, "stalker-no-global-ua")
+	} else {
+		writeIdentityField(&b, "")
+	}
+	// Always encode the explicit EPGURL slot first so an explicit EPGURL (which
+	// runs before Xtream EPG and keeps credentials when RemoteURL is empty) never
+	// collides with an identical URL in URLTvgs.
+	writeIdentityField(&b, explicit)
+	if explicit != "" {
+		writeIdentityField(&b, canonicalMemberGuideHeaders(src, explicit, true))
+	} else {
+		writeIdentityField(&b, "")
+	}
+	for _, tvg := range tvgs {
+		writeIdentityField(&b, tvg)
+		writeIdentityField(&b, canonicalMemberGuideHeaders(src, tvg, false))
+	}
+	return b.String()
+}
+
+func writeIdentityField(b *strings.Builder, s string) {
+	var lenBuf [8]byte
+	binary.BigEndian.PutUint64(lenBuf[:], uint64(len(s)))
+	b.Write(lenBuf[:])
+	b.WriteString(s)
+}
+
+func hasValidConfigHeader(headers map[string]string, target string) bool {
+	for rawKey, rawVal := range headers {
+		k := strings.TrimSpace(rawKey)
+		v := strings.TrimSpace(rawVal)
+		if k != "" && strings.EqualFold(k, target) && httpguts.ValidHeaderFieldName(k) && httpguts.ValidHeaderFieldValue(v) {
+			return true
+		}
+	}
+	return false
+}
+
+// canonicalMemberGuideHeaders mirrors epg.BuildSourcePriorityWithMergeMembers's
+// origin scoping for member guide requests and returns a canonical fingerprint of
+// the headers that will actually be applied when fetching endpoint.
+func canonicalMemberGuideHeaders(src *model.Config, endpoint string, explicit bool) string {
+	if src == nil || len(src.Headers) == 0 {
+		return ""
+	}
+	headers := src.Headers
+	origin := CanonicalOrigin(src.RemoteURL)
+	if origin == "" && strings.TrimSpace(src.EPGURL) != "" {
+		origin = CanonicalOrigin(src.EPGURL)
+	}
+	if !(explicit && strings.TrimSpace(src.RemoteURL) == "") && (origin == "" || CanonicalOrigin(endpoint) != origin) {
+		headers = StripCredentialHeaders(headers)
+	}
+	return canonicalEPGHeadersFingerprint(headers)
+}
+
+func canonicalEPGHeadersFingerprint(headers map[string]string) string {
+	if len(headers) == 0 {
+		return ""
+	}
+	rawKeys := make([]string, 0, len(headers))
+	for k := range headers {
+		rawKeys = append(rawKeys, k)
+	}
+	slices.Sort(rawKeys)
+
+	var hostVal string
+	normalized := make(map[string]string, len(headers))
+	for _, rawKey := range rawKeys {
+		k := strings.TrimSpace(rawKey)
+		v := strings.TrimSpace(headers[rawKey])
+		if k == "" || !httpguts.ValidHeaderFieldName(k) || !httpguts.ValidHeaderFieldValue(v) {
+			continue
+		}
+		name := http.CanonicalHeaderKey(k)
+		if name == "Host" {
+			if v != "" && httpguts.ValidHostHeader(v) {
+				hostVal = v
+			}
+			continue
+		}
+		if m3u.IsBlockedRequestHeader(name) {
+			continue
+		}
+		normalized[name] = v
+	}
+	if hostVal == "" && len(normalized) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	writeIdentityField(&b, hostVal)
+	canonKeys := make([]string, 0, len(normalized))
+	for k := range normalized {
+		canonKeys = append(canonKeys, k)
+	}
+	slices.Sort(canonKeys)
+	for _, k := range canonKeys {
+		writeIdentityField(&b, k)
+		writeIdentityField(&b, normalized[k])
+	}
+	return b.String()
 }
 
 // RouteFingerprint identifies routes that share a channel key but differ in playback settings.
@@ -465,9 +626,11 @@ func BuildMergeResult(sources []*model.Config) (*model.PlaylistResult, error) {
 	}
 
 	type mergedEntry struct {
-		primary    model.Channel
-		subs       []model.Channel
-		seenRoutes map[mergeRouteKey]struct{}
+		primary       model.Channel
+		primaryGuide  string
+		firstSubGuide string
+		subs          []model.Channel
+		seenRoutes    map[mergeRouteKey]struct{}
 	}
 
 	// Use one member as the estimate because channel names may overlap across members.
@@ -493,7 +656,7 @@ func BuildMergeResult(sources []*model.Config) (*model.PlaylistResult, error) {
 		}
 	}
 
-	appendRoute := func(e *mergedEntry, route model.Channel) {
+	appendRoute := func(e *mergedEntry, route model.Channel, guideSource string) {
 		if len(e.subs) >= m3u.MaxSubChannelsPerChannel {
 			return
 		}
@@ -502,16 +665,17 @@ func BuildMergeResult(sources []*model.Config) (*model.PlaylistResult, error) {
 			// A different URL already distinguishes the routes unless it
 			// can contain the separator used by the legacy identity.
 			if url == primaryURL || strings.ContainsRune(url, 0) || strings.ContainsRune(primaryURL, 0) {
-				if mergeRouteIdentity(route) == mergeRouteIdentity(e.primary) {
+				if mergeRouteIdentity(route, guideSource) == mergeRouteIdentity(e.primary, e.primaryGuide) {
 					return
 				}
 			}
+			e.firstSubGuide = guideSource
 		} else {
-			rk := mergeRouteIdentity(route)
+			rk := mergeRouteIdentity(route, guideSource)
 			if e.seenRoutes == nil {
 				e.seenRoutes = map[mergeRouteKey]struct{}{
-					mergeRouteIdentity(e.primary): {},
-					mergeRouteIdentity(e.subs[0]): {},
+					mergeRouteIdentity(e.primary, e.primaryGuide):  {},
+					mergeRouteIdentity(e.subs[0], e.firstSubGuide): {},
 				}
 			}
 			if _, dup := e.seenRoutes[rk]; dup {
@@ -539,8 +703,9 @@ func BuildMergeResult(sources []*model.Config) (*model.PlaylistResult, error) {
 			addGuide(resolveConfigGuideURL(src, tvg))
 		}
 
-		// Normalize this member's headers once instead of once per channel.
+		// Normalize this member's headers and guide identity once instead of once per channel.
 		prep := newMergeSourceHeaders(src)
+		memberGuide := mergeMemberGuideIdentity(src)
 		snapshot := func(raw model.Channel) model.Channel {
 			ch := materializeSourceContextWithHeaders(raw, src, prep)
 			// Local artwork belongs to the member playlist, including on alternate routes.
@@ -571,10 +736,10 @@ func BuildMergeResult(sources []*model.Config) (*model.PlaylistResult, error) {
 			normName := normalizeMergeName(ch.Name())
 			if idx, exists := indexByName[normName]; exists {
 				entry := &entries[idx]
-				appendRoute(entry, ch)
+				appendRoute(entry, ch, memberGuide)
 				for _, sub := range existingSubs {
 					if isPlayableMergeRoute(sub) {
-						appendRoute(entry, snapshot(sub))
+						appendRoute(entry, snapshot(sub), memberGuide)
 					}
 				}
 				continue
@@ -590,10 +755,10 @@ func BuildMergeResult(sources []*model.Config) (*model.PlaylistResult, error) {
 			delete(primary, model.KeyChannelKey)
 			primary.EnsureKey()
 
-			entry := mergedEntry{primary: primary}
+			entry := mergedEntry{primary: primary, primaryGuide: memberGuide}
 			for _, sub := range existingSubs {
 				if isPlayableMergeRoute(sub) {
-					appendRoute(&entry, snapshot(sub))
+					appendRoute(&entry, snapshot(sub), memberGuide)
 				}
 			}
 			indexByName[normName] = len(entries)

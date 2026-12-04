@@ -296,7 +296,7 @@ func (x *XtreamClient) FetchVOD(ctx context.Context) (*MediaCatalogResult, error
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	logoBase := base + "/player_api.php"
+	logoBase := xtreamResponseLogoBase(resp, base+"/player_api.php")
 	items, usedCats, err := x.decodeVODStreams(resp.Body, base, streamBase, logoBase, catMap, maxCatalogEntries, maxCatalogParsedBytes, portalHost)
 	if err != nil {
 		return nil, err
@@ -502,7 +502,7 @@ func (x *XtreamClient) FetchSeries(ctx context.Context) (*SeriesCatalogResult, e
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	logoBase := base + "/player_api.php"
+	logoBase := xtreamResponseLogoBase(resp, base+"/player_api.php")
 	items, usedCats, err := x.decodeSeriesCatalog(resp.Body, logoBase, catMap, maxCatalogEntries, maxCatalogParsedBytes)
 	if err != nil {
 		return nil, err
@@ -668,14 +668,18 @@ func (x *XtreamClient) FetchSeriesInfo(ctx context.Context, seriesID string) (*S
 		return nil, err
 	}
 
-	raw, err := x.getAPI(ctx, base, "get_series_info&series_id="+url.QueryEscape(seriesID), "series_info")
+	raw, logoBase, err := x.getAPIWithLogoBase(ctx, base, "get_series_info&series_id="+url.QueryEscape(seriesID), "series_info")
 	if err != nil {
 		return nil, err
 	}
-	return x.decodeSeriesInfo(raw, base, streamBase, portalHost, seriesID, maxCatalogEntries, maxCatalogParsedBytes)
+	return x.decodeSeriesInfoWithLogoBase(raw, base, streamBase, logoBase, portalHost, seriesID, maxCatalogEntries, maxCatalogParsedBytes)
 }
 
 func (x *XtreamClient) decodeSeriesInfo(raw []byte, base, streamBase, portalHost, seriesID string, entriesLeft int, bytesLeft int64) (*SeriesInfoResult, error) {
+	return x.decodeSeriesInfoWithLogoBase(raw, base, streamBase, base+"/player_api.php", portalHost, seriesID, entriesLeft, bytesLeft)
+}
+
+func (x *XtreamClient) decodeSeriesInfoWithLogoBase(raw []byte, base, streamBase, logoBase, portalHost, seriesID string, entriesLeft int, bytesLeft int64) (*SeriesInfoResult, error) {
 	if !stdjson.Valid(raw) {
 		return nil, newXtreamDetailError(model.ErrKindInvalidContent, "series_info", XtreamReasonInvalidJSON, "Xtream 剧集详情接口返回无效 JSON")
 	}
@@ -685,7 +689,9 @@ func (x *XtreamClient) decodeSeriesInfo(raw []byte, base, streamBase, portalHost
 		return nil, newXtreamDetailError(model.ErrKindInvalidContent, "series_info", XtreamReasonIncompatibleData, "Xtream 剧集详情接口返回非 JSON 对象")
 	}
 
-	logoBase := base + "/player_api.php"
+	if strings.TrimSpace(logoBase) == "" {
+		logoBase = base + "/player_api.php"
+	}
 	info := doc.Get("info")
 	series := SeriesItem{
 		SeriesID:    seriesID,
