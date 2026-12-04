@@ -1591,3 +1591,95 @@ func TestAddSingleChannelAllowsCompleteStalkerIdentityWithoutURL(t *testing.T) {
 		})
 	}
 }
+
+func TestIsValidHostHeaderValueAndApplyHeaders(t *testing.T) {
+	validHosts := []string{
+		"virtual.example.test",
+		"virtual.example.test:8080",
+		"virtual.example.test:080",
+		"virtual.example.test:00443",
+		"virtual.example.test.",
+		"localhost",
+		"127.0.0.1",
+		"127.0.0.1:8080",
+		"[::1]",
+		"[::1]:8080",
+		"[::1]:08080",
+		"[2001:db8::1]:443",
+		"sub_1.live-tv.example.com:8443",
+	}
+	for _, host := range validHosts {
+		if !IsValidHostHeaderValue(host) {
+			t.Errorf("IsValidHostHeaderValue(%q) = false, want true", host)
+		}
+		req, err := http.NewRequest(http.MethodGet, "https://origin.example.test/list.m3u", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ApplyHeaders(req, map[string]string{"Host": host}, "")
+		if req.Host != host {
+			t.Errorf("ApplyHeaders(Host=%q): req.Host = %q, want %q", host, req.Host, host)
+		}
+	}
+
+	invalidHosts := []string{
+		"",
+		"evil.com\r\nX-Bad: 1",
+		"evil.com\nX-Bad: 1",
+		"evil.com\x00",
+		" virtual.example.test",
+		"virtual.example.test ",
+		"bad host.example",
+		"bad\thost.example",
+		"user@host",
+		"user@host/path",
+		"host/path",
+		`host\path`,
+		"http://host.example",
+		"host.example?q=1",
+		"host.example#frag",
+		"host.example:",
+		":8080",
+		"host.example:0",
+		"host.example:000",
+		"host.example:65536",
+		"host.example:065536",
+		"host.example:000000000000000080",
+		"host.example:abc",
+		"host.example:+80",
+		"::1",
+		"[::1",
+		"::1]",
+		"[]",
+		"[127.0.0.1]",
+		"[fe80::1%eth0]",
+		"[fe80::1%25eth0]",
+		"example..com",
+		".example.com",
+		"-bad.example.com",
+		"bad-.example.com",
+		"127.1",
+		"0177.0.0.1",
+		"2130706433",
+		"例子.测试",
+		"a;b=c",
+	}
+	for _, host := range invalidHosts {
+		if IsValidHostHeaderValue(host) {
+			t.Errorf("IsValidHostHeaderValue(%q) = true, want false", host)
+		}
+		if strings.Trim(host, " \t") != host && IsValidHostHeaderValue(strings.Trim(host, " \t")) {
+			// ApplyHeaders trims HTTP OWS (SP/HTAB) around header field values before validating Host.
+			continue
+		}
+		req, err := http.NewRequest(http.MethodGet, "https://origin.example.test/list.m3u", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origHost := req.Host
+		ApplyHeaders(req, map[string]string{"Host": host}, "")
+		if req.Host != origHost {
+			t.Errorf("ApplyHeaders(invalid Host=%q): req.Host changed to %q", host, req.Host)
+		}
+	}
+}

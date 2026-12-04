@@ -1,9 +1,14 @@
 package store
 
 import (
+	"bytes"
+	"context"
 	jsonv2 "encoding/json/v2"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -2324,4 +2329,926 @@ func TestBackupRoundTripCatchupTemplateWithSpaceInPlaceholder(t *testing.T) {
 			t.Errorf("validateBackupChannelCatchupSource(%q) rejected valid relative template: %v", validRel, err)
 		}
 	}
+}
+
+func TestBackupCustomHostHeaderRoundTripAndRefresh(t *testing.T) {
+	const customHost = "virtual.example.test:8443"
+	var seenHost string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenHost = r.Host
+		if r.Host != customHost {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		_, _ = w.Write([]byte("#EXTM3U\n#EXTINF:-1,VHostCh\nhttps://live.example/v.m3u8\n"))
+	}))
+	defer srv.Close()
+
+	src, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+
+	cfg := &model.Config{
+		ID:        "cfg-vhost",
+		Title:     "VHost Sub",
+		Type:      model.ConfigTypeRemote,
+		RemoteURL: srv.URL + "/list.m3u",
+		Headers: map[string]string{
+			"Host":  customHost,
+			"X-Env": "prod",
+		},
+		Channels: []model.Channel{
+			{model.KeyName: "VHostCh", model.KeyURL: "https://live.example/v.m3u8"},
+		},
+	}
+	if err := src.SaveConfig(cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+
+	raw, err := src.ExportBackup()
+	if err != nil {
+		t.Fatalf("ExportBackup with custom Host failed: %v", err)
+	}
+
+	dst, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	if _, err := dst.ImportBackup(raw, BackupRestoreReplace); err != nil {
+		t.Fatalf("ImportBackup with custom Host failed: %v", err)
+	}
+
+	restored, err := dst.GetConfig(cfg.ID)
+	if err != nil {
+		t.Fatalf("GetConfig: %v", err)
+	}
+	if restored.Headers["Host"] != customHost || restored.Headers["X-Env"] != "prod" {
+		t.Fatalf("restored headers = %+v, want Host=%q X-Env=prod", restored.Headers, customHost)
+	}
+
+	res, err := source.FetchRemote(context.Background(), srv.Client(), restored.RemoteURL, restored.Headers)
+	if err != nil {
+		t.Fatalf("FetchRemote with restored Host failed: %v", err)
+	}
+	if seenHost != customHost || len(res.Channels) != 1 || res.Channels[0].Name() != "VHostCh" {
+		t.Fatalf("refresh sent Host=%q channels=%+v, want Host=%q and VHostCh", seenHost, res.Channels, customHost)
+	}
+
+	for _, validHost := range []string{
+		"virtual.example.test",
+		"virtual.example.test:080",
+		"virtual.example.test:00443",
+		"127.0.0.1:8080",
+		"[::1]",
+		"[::1]:08080",
+		"[2001:db8::1]:443",
+	} {
+		if err := validateBackupConfigHeaders(map[string]string{"Host": validHost}); err != nil {
+			t.Errorf("validateBackupConfigHeaders(Host=%q) failed: %v", validHost, err)
+		}
+	}
+
+	// Verify leading-zero Host ports round-trip through Save -> Export -> Import -> FetchRemote verbatim.
+	const leadingZeroHost = "virtual.example.test:080"
+	var seenLeadingZeroHost string
+	lzSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenLeadingZeroHost = r.Host
+		_, _ = w.Write([]byte("#EXTM3U\n#EXTINF:-1,LZCh\nhttps://live.example/lz.m3u8\n"))
+	}))
+	defer lzSrv.Close()
+	lzCfg := &model.Config{
+		ID:        "cfg-vhost-lz",
+		Title:     "VHost Leading Zero Port",
+		Type:      model.ConfigTypeRemote,
+		RemoteURL: lzSrv.URL + "/list.m3u",
+		Headers:   map[string]string{"Host": leadingZeroHost},
+		Channels:  []model.Channel{{model.KeyName: "LZCh", model.KeyURL: "https://live.example/lz.m3u8"}},
+	}
+	if err := src.SaveConfig(lzCfg); err != nil {
+		t.Fatalf("SaveConfig(leading-zero Host): %v", err)
+	}
+	lzRaw, err := src.ExportBackup()
+	if err != nil {
+		t.Fatalf("ExportBackup(leading-zero Host): %v", err)
+	}
+	if _, err := dst.ImportBackup(lzRaw, BackupRestoreReplace); err != nil {
+		t.Fatalf("ImportBackup(leading-zero Host): %v", err)
+	}
+	lzRestored, err := dst.GetConfig(lzCfg.ID)
+	if err != nil || lzRestored.Headers["Host"] != leadingZeroHost {
+		t.Fatalf("restored leading-zero Host = %+v, err=%v", lzRestored, err)
+	}
+	if _, err := source.FetchRemote(context.Background(), lzSrv.Client(), lzRestored.RemoteURL, lzRestored.Headers); err != nil {
+		t.Fatalf("FetchRemote(leading-zero Host): %v", err)
+	}
+	if seenLeadingZeroHost != leadingZeroHost {
+		t.Fatalf("FetchRemote sent Host=%q, want %q", seenLeadingZeroHost, leadingZeroHost)
+	}
+
+	invalidHosts := []string{
+		"",
+		"evil.com\r\nX-Bad: 1",
+		"user@host/path",
+		"host/path",
+		" virtual.example.test",
+		"bad host.example",
+		"host:99999",
+		"host:",
+		"::1",
+		"[fe80::1%eth0]",
+		"127.1",
+	}
+	for _, badHost := range invalidHosts {
+		if err := validateBackupConfigHeaders(map[string]string{"Host": badHost}); err == nil {
+			t.Errorf("validateBackupConfigHeaders accepted invalid Host %q", badHost)
+		}
+		payload := BackupPayload{
+			Version:    currentBackupVersion,
+			ExportedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+			Settings:   map[string]string{},
+			Configs: []*model.Config{{
+				ID:        "bad-host",
+				Title:     "Bad Host",
+				Type:      model.ConfigTypeRemote,
+				RemoteURL: "https://origin.example.test/list.m3u",
+				Headers:   map[string]string{"Host": badHost},
+			}},
+			Favorites:   []model.Favorite{},
+			UserProxies: []model.UserProxy{},
+		}
+		badRaw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := dst.ImportBackup(badRaw, BackupRestoreMerge); err == nil {
+			t.Errorf("ImportBackup accepted invalid Host %q", badHost)
+		}
+	}
+}
+
+func TestBackupMergeRecentlyPlayedPreservesNewerLocalAndBreaksTies(t *testing.T) {
+	chA := func(group string) model.Channel {
+		ch := model.Channel{
+			model.KeyName:       "Channel A",
+			model.KeyURL:        "https://live.example.test/a.m3u8",
+			model.KeyGroupTitle: group,
+		}
+		ch.RecomputeKey()
+		return ch
+	}
+	chB := model.Channel{
+		model.KeyName:       "Channel B",
+		model.KeyURL:        "https://live.example.test/b.m3u8",
+		model.KeyGroupTitle: "Sports",
+	}
+	chB.RecomputeKey()
+	keyA := chA("any").Key()
+	keyB := chB.Key()
+
+	insertHistoryRow := func(t *testing.T, st *Store, cfgID string, ch model.Channel, seq, playedAt int64) {
+		t.Helper()
+		key := ch.RecomputeKey()
+		data, err := json.Marshal(ch)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.db.Exec(
+			`INSERT OR REPLACE INTO recently_play (key, config_id, channel_json, seq, played_at) VALUES (?, ?, ?, ?, ?)`,
+			key, cfgID, string(data), seq, playedAt,
+		); err != nil {
+			t.Fatalf("insert recently_play: %v", err)
+		}
+	}
+	exportHistoryBackup := func(t *testing.T, cfgID string, ch model.Channel, seq, playedAt int64) []byte {
+		t.Helper()
+		st, err := Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		if cfgID != "" {
+			if err := st.SaveConfig(&model.Config{
+				ID:        cfgID,
+				Title:     cfgID,
+				Type:      model.ConfigTypeRemote,
+				RemoteURL: "https://source.example.test/" + cfgID + ".m3u",
+			}); err != nil {
+				t.Fatalf("SaveConfig(%s): %v", cfgID, err)
+			}
+		}
+		insertHistoryRow(t, st, cfgID, ch, seq, playedAt)
+		raw, err := st.ExportBackup()
+		if err != nil {
+			t.Fatalf("ExportBackup: %v", err)
+		}
+		return raw
+	}
+
+	const (
+		t1 int64 = 1700001000
+		t2 int64 = 1700002000
+		t3 int64 = 1700003000
+		t4 int64 = 1700004000
+	)
+
+	// Local history: played A at t1, B at t2, A again at t3 (so A is newest at top above B).
+	local, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer local.Close()
+	insertHistoryRow(t, local, "cfg-a-t1", chA("OldT1"), 100, t1)
+	insertHistoryRow(t, local, "cfg-b-t2", chB.Clone(), 200, t2)
+	insertHistoryRow(t, local, "cfg-a-t3", chA("LocalT3"), 300, t3)
+
+	// 1. Merge an older backup containing A at t1: local A at t3 must survive intact at top above B.
+	olderBackup := exportHistoryBackup(t, "cfg-a-old", chA("BackupOldT1"), 100, t1)
+	if _, err := local.ImportBackup(olderBackup, BackupRestoreMerge); err != nil {
+		t.Fatalf("ImportBackup(merge older): %v", err)
+	}
+	got, err := local.ListRecentlyPlayed(10)
+	if err != nil {
+		t.Fatalf("ListRecentlyPlayed after older merge: %v", err)
+	}
+	if len(got) != 2 || got[0].Key != keyA || got[1].Key != keyB {
+		t.Fatalf("ordering after older merge = %+v, want [A, B]", got)
+	}
+	if got[0].PlayedAt.Unix() != t3 || got[0].Seq != 300 || got[0].ConfigID != "cfg-a-t3" || got[0].Channel[model.KeyGroupTitle] != "LocalT3" {
+		t.Fatalf("older merge overwrote newer local A: got=%+v", got[0])
+	}
+
+	// 2. Merge a newer incoming copy of A at t4 > t3 (even with a smaller seq): incoming must win.
+	newerBackup := exportHistoryBackup(t, "cfg-a-t4", chA("IncomingT4"), 50, t4)
+	if _, err := local.ImportBackup(newerBackup, BackupRestoreMerge); err != nil {
+		t.Fatalf("ImportBackup(merge newer): %v", err)
+	}
+	got, err = local.ListRecentlyPlayed(10)
+	if err != nil {
+		t.Fatalf("ListRecentlyPlayed after newer merge: %v", err)
+	}
+	if len(got) != 2 || got[0].Key != keyA || got[1].Key != keyB {
+		t.Fatalf("ordering after newer merge = %+v, want [A, B]", got)
+	}
+	if got[0].PlayedAt.Unix() != t4 || got[0].Seq != 50 || got[0].ConfigID != "cfg-a-t4" || got[0].Channel[model.KeyGroupTitle] != "IncomingT4" {
+		t.Fatalf("newer merge did not update A: got=%+v", got[0])
+	}
+
+	// 3. Equal played_at tie-breaking: lower seq loses; higher and equal seq win (matching incoming dedup).
+	tieLowerSeq := exportHistoryBackup(t, "cfg-tie-low", chA("TieLowSeq"), 40, t4)
+	if _, err := local.ImportBackup(tieLowerSeq, BackupRestoreMerge); err != nil {
+		t.Fatalf("ImportBackup(merge tie lower seq): %v", err)
+	}
+	got, _ = local.ListRecentlyPlayed(10)
+	if got[0].Seq != 50 || got[0].ConfigID != "cfg-a-t4" || got[0].Channel[model.KeyGroupTitle] != "IncomingT4" {
+		t.Fatalf("equal played_at with lower seq overwrote local A: got=%+v", got[0])
+	}
+
+	tieHigherSeq := exportHistoryBackup(t, "cfg-tie-high", chA("TieHighSeq"), 60, t4)
+	if _, err := local.ImportBackup(tieHigherSeq, BackupRestoreMerge); err != nil {
+		t.Fatalf("ImportBackup(merge tie higher seq): %v", err)
+	}
+	got, _ = local.ListRecentlyPlayed(10)
+	if got[0].Seq != 60 || got[0].ConfigID != "cfg-tie-high" || got[0].Channel[model.KeyGroupTitle] != "TieHighSeq" {
+		t.Fatalf("equal played_at with higher seq did not win: got=%+v", got[0])
+	}
+
+	tieEqualSeq := exportHistoryBackup(t, "cfg-tie-eq", chA("TieEqSeq"), 60, t4)
+	if _, err := local.ImportBackup(tieEqualSeq, BackupRestoreMerge); err != nil {
+		t.Fatalf("ImportBackup(merge tie equal seq): %v", err)
+	}
+	got, _ = local.ListRecentlyPlayed(10)
+	if got[0].Seq != 60 || got[0].ConfigID != "cfg-tie-eq" || got[0].Channel[model.KeyGroupTitle] != "TieEqSeq" {
+		t.Fatalf("equal played_at with equal seq did not match incoming dedup rule: got=%+v", got[0])
+	}
+
+	// 4. Replace mode still overwrites the whole history table unconditionally.
+	if _, err := local.ImportBackup(olderBackup, BackupRestoreReplace); err != nil {
+		t.Fatalf("ImportBackup(replace older): %v", err)
+	}
+	got, err = local.ListRecentlyPlayed(10)
+	if err != nil {
+		t.Fatalf("ListRecentlyPlayed after replace: %v", err)
+	}
+	if len(got) != 1 || got[0].Key != keyA || got[0].PlayedAt.Unix() != t1 || got[0].ConfigID != "cfg-a-old" {
+		t.Fatalf("replace mode did not overwrite history: got=%+v", got)
+	}
+}
+
+func TestBackupRoundTripLargeImportedM3UExceeding200K(t *testing.T) {
+	const entryCount = 200_001
+	var buf bytes.Buffer
+	buf.Grow(entryCount * 26)
+	buf.WriteString("#EXTM3U\n")
+	for i := 0; i < entryCount; i++ {
+		buf.WriteString("#EXTINF:-1,c")
+		buf.WriteString(strconv.Itoa(i))
+		buf.WriteString("\nhttp://a/")
+		buf.WriteString(strconv.Itoa(i))
+		buf.WriteByte('\n')
+	}
+
+	cfg, err := source.ImportLocalBytes("LargeM3U", buf.Bytes())
+	if err != nil {
+		t.Fatalf("ImportLocalBytes(%d entries): %v", entryCount, err)
+	}
+	if len(cfg.Channels) != entryCount {
+		t.Fatalf("imported %d channels, want %d", len(cfg.Channels), entryCount)
+	}
+
+	src, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer src.Close()
+	if err := src.SaveConfig(cfg); err != nil {
+		t.Fatalf("SaveConfig: %v", err)
+	}
+	if _, err := src.ToggleFavorite(cfg.Channels[0].Clone()); err != nil {
+		t.Fatalf("ToggleFavorite: %v", err)
+	}
+	if err := src.RecordRecentlyPlayed(cfg.ID, cfg.Channels[entryCount-1].Clone(), 10); err != nil {
+		t.Fatalf("RecordRecentlyPlayed: %v", err)
+	}
+
+	raw, err := src.ExportBackup()
+	if err != nil {
+		t.Fatalf("ExportBackup(%d entries): %v", entryCount, err)
+	}
+	if len(raw) >= MaxBackupBytes {
+		t.Fatalf("exported backup %d bytes >= MaxBackupBytes (%d)", len(raw), MaxBackupBytes)
+	}
+
+	dst, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dst.Close()
+	if _, err := dst.ImportBackup(raw, BackupRestoreReplace); err != nil {
+		t.Fatalf("ImportBackup(%d entries): %v", entryCount, err)
+	}
+
+	restored, err := dst.GetConfig(cfg.ID)
+	if err != nil {
+		t.Fatalf("GetConfig: %v", err)
+	}
+	if len(restored.Channels) != entryCount {
+		t.Fatalf("restored %d channels, want %d", len(restored.Channels), entryCount)
+	}
+	if restored.Channels[0].URL() != "http://a/0" || restored.Channels[entryCount-1].URL() != "http://a/200000" {
+		t.Fatalf("unexpected boundary channels: first=%q last=%q", restored.Channels[0].URL(), restored.Channels[entryCount-1].URL())
+	}
+	favs, err := dst.ListFavorites()
+	if err != nil || len(favs) != 1 || favs[0].Channel.URL() != "http://a/0" {
+		t.Fatalf("restored favorites = %+v, err=%v", favs, err)
+	}
+	recents, err := dst.ListRecentlyPlayed(10)
+	if err != nil || len(recents) != 1 || recents[0].Channel.URL() != "http://a/200000" {
+		t.Fatalf("restored recently played = %+v, err=%v", recents, err)
+	}
+}
+
+func TestBackupMergeRecentlyPlayedUndatedDoesNotOverwriteOrAdvance(t *testing.T) {
+	const t1 int64 = 1700001000
+	chA := func(group string) model.Channel {
+		ch := model.Channel{
+			model.KeyName:       "Channel A",
+			model.KeyURL:        "https://live.example.test/a.m3u8",
+			model.KeyGroupTitle: group,
+		}
+		ch.RecomputeKey()
+		return ch
+	}
+	chC := model.Channel{
+		model.KeyName:       "Channel C",
+		model.KeyURL:        "https://live.example.test/c.m3u8",
+		model.KeyGroupTitle: "UndatedC",
+	}
+	chC.RecomputeKey()
+	keyA := chA("any").Key()
+	keyC := chC.Key()
+
+	local, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer local.Close()
+
+	localSnap := chA("LocalT1")
+	localData, err := json.Marshal(localSnap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := local.db.Exec(
+		`INSERT INTO recently_play (key, config_id, channel_json, seq, played_at) VALUES (?, ?, ?, ?, ?)`,
+		keyA, "cfg-local", string(localData), 10, t1,
+	); err != nil {
+		t.Fatalf("seed local recently_play: %v", err)
+	}
+
+	// Build raw backups containing:
+	// - Channel A with missing playedAt, zero playedAt, or epoch-0 playedAt (and huge seq)
+	// - Channel C (absent locally) with missing playedAt
+	chABackupJSON, _ := json.Marshal(chA("BackupUndated"))
+	chCBackupJSON, _ := json.Marshal(chC)
+	variants := []struct {
+		name      string
+		playedAtF string
+	}{
+		{"missing_playedAt", ""},
+		{"zero_playedAt", `,"playedAt":"0001-01-01T00:00:00Z"`},
+		{"epoch0_playedAt", `,"playedAt":"1970-01-01T00:00:00Z"`},
+	}
+
+	for _, tc := range variants {
+		raw := []byte(fmt.Sprintf(`{
+			"version": 2,
+			"exportedAt": "2026-01-01T00:00:00Z",
+			"settings": {},
+			"configs": [],
+			"favorites": [],
+			"userProxies": [],
+			"recentlyPlayed": [
+				{"key": %q, "configId": "", "channel": %s, "seq": 99999%s},
+				{"key": %q, "configId": "", "channel": %s, "seq": 5%s}
+			]
+		}`, keyA, chABackupJSON, tc.playedAtF, keyC, chCBackupJSON, tc.playedAtF))
+
+		// Pull twice to confirm repeated pulls never fabricate or advance played_at.
+		for pull := 1; pull <= 2; pull++ {
+			if _, err := local.ImportBackup(raw, BackupRestoreMerge); err != nil {
+				t.Fatalf("%s pull %d: ImportBackup(merge): %v", tc.name, pull, err)
+			}
+			var gotAPlayedAt, gotASeq int64
+			var gotACfgID, gotAJSON string
+			if err := local.db.QueryRow(
+				`SELECT config_id, channel_json, seq, played_at FROM recently_play WHERE key = ?`, keyA,
+			).Scan(&gotACfgID, &gotAJSON, &gotASeq, &gotAPlayedAt); err != nil {
+				t.Fatalf("%s pull %d: query A: %v", tc.name, pull, err)
+			}
+			var gotACh model.Channel
+			if err := json.Unmarshal([]byte(gotAJSON), &gotACh); err != nil {
+				t.Fatal(err)
+			}
+			if gotAPlayedAt != t1 || gotASeq != 10 || gotACfgID != "cfg-local" || gotACh[model.KeyGroupTitle] != "LocalT1" {
+				t.Fatalf("%s pull %d: undated merge overwrote dated local A: cfg=%q seq=%d played_at=%d group=%q",
+					tc.name, pull, gotACfgID, gotASeq, gotAPlayedAt, gotACh[model.KeyGroupTitle])
+			}
+
+			var gotCPlayedAt int64
+			if err := local.db.QueryRow(`SELECT played_at FROM recently_play WHERE key = ?`, keyC).Scan(&gotCPlayedAt); err != nil {
+				t.Fatalf("%s pull %d: query C: %v", tc.name, pull, err)
+			}
+			if gotCPlayedAt != 0 {
+				t.Fatalf("%s pull %d: undated row C got fabricated played_at=%d, want 0", tc.name, pull, gotCPlayedAt)
+			}
+		}
+	}
+
+	// Incoming deduplication within a single backup: a dated row must beat an undated row even when undated appears later.
+	chADatedJSON, _ := json.Marshal(chA("BackupDated"))
+	dedupRaw := []byte(fmt.Sprintf(`{
+		"version": 2,
+		"exportedAt": "2026-01-01T00:00:00Z",
+		"settings": {},
+		"configs": [],
+		"favorites": [],
+		"userProxies": [],
+		"recentlyPlayed": [
+			{"key": %q, "configId": "", "channel": %s, "seq": 1, "playedAt": "2024-01-01T00:00:00Z"},
+			{"key": %q, "configId": "", "channel": %s, "seq": 9999}
+		]
+	}`, keyA, chADatedJSON, keyA, chABackupJSON))
+	dedupDst, err := Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dedupDst.Close()
+	if _, err := dedupDst.ImportBackup(dedupRaw, BackupRestoreReplace); err != nil {
+		t.Fatalf("ImportBackup(dedup): %v", err)
+	}
+	gotDedup, err := dedupDst.ListRecentlyPlayed(10)
+	if err != nil || len(gotDedup) != 1 || gotDedup[0].Channel[model.KeyGroupTitle] != "BackupDated" {
+		t.Fatalf("dedup preferred undated over dated: got=%+v err=%v", gotDedup, err)
+	}
+
+	// Replace mode still replaces unconditionally and persists played_at=0 for undated rows.
+	undatedOnly := []byte(fmt.Sprintf(`{
+		"version": 2,
+		"exportedAt": "2026-01-01T00:00:00Z",
+		"settings": {},
+		"configs": [],
+		"favorites": [],
+		"userProxies": [],
+		"recentlyPlayed": [
+			{"key": %q, "configId": "", "channel": %s, "seq": 7}
+		]
+	}`, keyA, chABackupJSON))
+	if _, err := local.ImportBackup(undatedOnly, BackupRestoreReplace); err != nil {
+		t.Fatalf("ImportBackup(replace undated): %v", err)
+	}
+	var repPlayedAt int64
+	if err := local.db.QueryRow(`SELECT played_at FROM recently_play WHERE key = ?`, keyA).Scan(&repPlayedAt); err != nil {
+		t.Fatalf("query replaced undated row: %v", err)
+	}
+	if repPlayedAt != 0 {
+		t.Fatalf("replace undated row got played_at=%d, want 0", repPlayedAt)
+	}
+}
+
+func TestBackupRestoreExportNormalizedByteBudgetParity(t *testing.T) {
+	// Construct unnormalized channels (no key, no entry-id) whose pre-normalization byte estimate
+	// is strictly under maxBackupChannelPayloadBytes (64 MiB), while NormalizeDefaults adds key +
+	// entry-id (~59 bytes/channel) and pushes the normalized payload over 64 MiB.
+	const numChannels = 1024
+	makeUnnormalizedBackup := func(padLen int) ([]byte, int, int) {
+		pad := strings.Repeat("a", padLen)
+		channels := make([]model.Channel, numChannels)
+		preBytes := 0
+		for i := 0; i < numChannels; i++ {
+			ch := model.Channel{
+				model.KeyURL:        fmt.Sprintf("https://media.example.test/ch%04d.m3u8", i),
+				model.KeyGroupTitle: pad,
+			}
+			channels[i] = ch
+			preBytes += channelSnapshotBytes(ch)
+		}
+		normCfg := &model.Config{
+			ID:        "cfg-norm-budget",
+			Title:     "NormBudget",
+			Type:      model.ConfigTypeRemote,
+			RemoteURL: "https://source.example.test/list.m3u",
+			Channels:  make([]model.Channel, numChannels),
+		}
+		for i, ch := range channels {
+			normCfg.Channels[i] = ch.Clone()
+		}
+		normCfg.NormalizeDefaults()
+		postBytes := 0
+		for _, ch := range normCfg.Channels {
+			postBytes += channelSnapshotBytes(ch)
+		}
+
+		payload := BackupPayload{
+			Version:                   currentBackupVersion,
+			CheckpointIdentityVersion: checkpointIdentityVersion,
+			ExportedAt:                time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+			Settings:                  map[string]string{},
+			Configs: []*model.Config{{
+				ID:        "cfg-norm-budget",
+				Title:     "NormBudget",
+				Type:      model.ConfigTypeRemote,
+				RemoteURL: "https://source.example.test/list.m3u",
+				Channels:  channels,
+			}},
+			Favorites:   []model.Favorite{},
+			UserProxies: []model.UserProxy{},
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal payload: %v", err)
+		}
+		return raw, preBytes, postBytes
+	}
+
+	// 1. Pre-norm < 64 MiB, post-norm > 64 MiB -> restore MUST reject so it never creates an un-exportable store.
+	overRaw, preOver, postOver := makeUnnormalizedBackup(65460)
+	if preOver >= maxBackupChannelPayloadBytes || postOver <= maxBackupChannelPayloadBytes {
+		t.Fatalf("test fixture did not straddle 64 MiB boundary: pre=%d post=%d cap=%d", preOver, postOver, maxBackupChannelPayloadBytes)
+	}
+	st, err := Open(filepath.Join(t.TempDir(), "budget.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.ImportBackup(overRaw, BackupRestoreReplace); err == nil || !strings.Contains(err.Error(), "备份频道数据超过上限") {
+		t.Fatalf("ImportBackup accepted payload whose normalized bytes (%d) exceed 64 MiB: err=%v", postOver, err)
+	}
+
+	// 2. Post-norm <= 64 MiB -> restore succeeds AND immediate ExportBackup succeeds on the restored store.
+	fitRaw, preFit, postFit := makeUnnormalizedBackup(65400)
+	if preFit >= maxBackupChannelPayloadBytes || postFit > maxBackupChannelPayloadBytes {
+		t.Fatalf("fit fixture unexpectedly exceeded 64 MiB: pre=%d post=%d cap=%d", preFit, postFit, maxBackupChannelPayloadBytes)
+	}
+	if _, err := st.ImportBackup(fitRaw, BackupRestoreReplace); err != nil {
+		t.Fatalf("ImportBackup rejected payload within normalized 64 MiB cap (post=%d): %v", postFit, err)
+	}
+	exported, err := st.ExportBackup()
+	if err != nil || len(exported) == 0 {
+		t.Fatalf("ExportBackup failed on freshly restored store (post=%d): len=%d err=%v", postFit, len(exported), err)
+	}
+
+	// 3. Shared record budget leaves headroom above two 250,000-channel configs for snapshots/favorites/history/routes.
+	if maxBackupTotalChannels <= 500_000 {
+		t.Fatalf("maxBackupTotalChannels=%d leaves no headroom above two 250k configs", maxBackupTotalChannels)
+	}
+}
+
+func TestBackupLegacyMergeBoundsMemoryAndRemapsProgress(t *testing.T) {
+	// Channel whose request headers differ between LegacyRequestHeaderIdentity and RequestHeaderIdentity
+	// (an "X-Token=" explicit empty clear was dropped by the legacy parser but preserved by the current one).
+	headeredCh := model.Channel{
+		model.KeyName:       "Headered VOD",
+		model.KeyURL:        "https://vod.example.test/movie.m3u8",
+		model.KeyHTTPHeader: "X-Token=",
+	}
+	legacyID, currentID, ok := channelNetworkProgressIDs(headeredCh)
+	if !ok || legacyID == currentID {
+		t.Fatalf("expected distinct legacy/current progress IDs, got legacy=%q current=%q ok=%v", legacyID, currentID, ok)
+	}
+	// Config-level header inheritance case: channel carries "X-Clear=" and inherits config-level
+	// "X-Env: prod" via source.SnapshotChannelWithSource.
+	cfgInheritedCh := model.Channel{
+		model.KeyName:       "Inherited VOD",
+		model.KeyURL:        "https://vod.example.test/series.m3u8",
+		model.KeyHTTPHeader: "X-Clear=",
+	}
+	cfgWithHdr := &model.Config{
+		ID:        "cfg-legacy-hdr",
+		Title:     "Legacy Headered Config",
+		Type:      model.ConfigTypeRemote,
+		RemoteURL: "https://source.example.test/list.m3u",
+		Channels: []model.Channel{
+			cfgInheritedCh,
+			{model.KeyName: "Unrelated 1", model.KeyURL: "https://vod.example.test/other1.m3u8", model.KeyHTTPHeader: "X-Other="},
+			{model.KeyName: "Unrelated 2", model.KeyURL: "https://vod.example.test/other2.m3u8", model.KeyHTTPHeader: "X-Other2="},
+		},
+	}
+	inheritedSnap := source.SnapshotChannelWithSource(cfgInheritedCh, cfgWithHdr)
+	inheritedLegacyID, inheritedCurrentID, ok := channelNetworkProgressIDs(inheritedSnap)
+	if !ok || inheritedLegacyID == inheritedCurrentID {
+		t.Fatalf("expected distinct inherited legacy/current progress IDs, got legacy=%q current=%q ok=%v", inheritedLegacyID, inheritedCurrentID, ok)
+	}
+
+	t.Run("no_playback_progress_releases_channels_and_skips_remap", func(t *testing.T) {
+		payload := BackupPayload{
+			Version:    1,
+			ExportedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+			Settings:   map[string]string{},
+			Configs: []*model.Config{
+				cfgWithHdr,
+				{
+					ID:        "cfg-legacy-2",
+					Title:     "Legacy Config 2",
+					Type:      model.ConfigTypeRemote,
+					RemoteURL: "https://source.example.test/list2.m3u",
+					Channels:  []model.Channel{headeredCh.Clone()},
+				},
+			},
+			Favorites:      []model.Favorite{},
+			UserProxies:    []model.UserProxy{},
+			RecentlyPlayed: []model.RecentlyPlay{{ConfigID: "cfg-legacy-2", Channel: headeredCh.Clone(), Seq: 1, PlayedAt: time.Unix(1700001000, 0).UTC()}},
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prep, err := parseAndValidateBackup(raw)
+		if err != nil {
+			t.Fatalf("parseAndValidateBackup: %v", err)
+		}
+		for _, p := range prep.configs {
+			if p.Config.Channels != nil {
+				t.Fatalf("legacy backup without progress retained Channels on config %q (len=%d)", p.Config.ID, len(p.Config.Channels))
+			}
+		}
+		if prep.historySnapshots != nil {
+			t.Fatalf("legacy backup without progress retained %d historySnapshots", len(prep.historySnapshots))
+		}
+		if len(prep.incomingProgress.moves) != 0 || len(prep.incomingProgress.ambiguous) != 0 {
+			t.Fatalf("legacy backup without progress populated incomingProgress: %+v", prep.incomingProgress)
+		}
+
+		dst, err := Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dst.Close()
+		if _, err := dst.ImportBackup(raw, BackupRestoreMerge); err != nil {
+			t.Fatalf("ImportBackup(merge legacy no progress): %v", err)
+		}
+		gotCfg, err := dst.GetConfig("cfg-legacy-hdr")
+		if err != nil || len(gotCfg.Channels) != 3 {
+			t.Fatalf("restored legacy config mismatch: cfg=%+v err=%v", gotCfg, err)
+		}
+	})
+
+	t.Run("with_legacy_progress_releases_channels_and_remaps_only_present_ids", func(t *testing.T) {
+		payload := BackupPayload{
+			Version:    1,
+			ExportedAt: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+			Settings:   map[string]string{},
+			Configs: []*model.Config{
+				cfgWithHdr,
+				{
+					ID:        "cfg-legacy-2",
+					Title:     "Legacy Config 2",
+					Type:      model.ConfigTypeRemote,
+					RemoteURL: "https://source.example.test/list2.m3u",
+					Channels:  []model.Channel{headeredCh.Clone()},
+				},
+			},
+			Favorites:   []model.Favorite{},
+			UserProxies: []model.UserProxy{},
+			PlaybackProgress: []model.PlaybackProgress{
+				{
+					ID:          inheritedLegacyID,
+					Kind:        "network",
+					PositionSec: 120,
+					DurationSec: 3600,
+					UpdatedAt:   time.Unix(1700005000, 0).UTC(),
+				},
+			},
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prep, err := parseAndValidateBackup(raw)
+		if err != nil {
+			t.Fatalf("parseAndValidateBackup: %v", err)
+		}
+		for _, p := range prep.configs {
+			if p.Config.Channels != nil {
+				t.Fatalf("legacy backup with progress retained Channels on config %q (len=%d)", p.Config.ID, len(p.Config.Channels))
+			}
+		}
+		// Only the checkpoint ID actually present in playbackProgress should be indexed (not headeredCh or Unrelated 1/2).
+		if len(prep.incomingProgress.moves) != 1 || prep.incomingProgress.moves[inheritedLegacyID] != inheritedCurrentID {
+			t.Fatalf("incomingProgress.moves = %+v, want only {%q: %q}", prep.incomingProgress.moves, inheritedLegacyID, inheritedCurrentID)
+		}
+
+		for _, mode := range []BackupRestoreMode{BackupRestoreMerge, BackupRestoreReplace} {
+			dst, err := Open(":memory:")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := dst.ImportBackup(raw, mode); err != nil {
+				dst.Close()
+				t.Fatalf("ImportBackup(%s legacy with progress): %v", mode, err)
+			}
+			got, ok, err := dst.GetPlaybackProgress(inheritedCurrentID)
+			if err != nil || !ok || got.PositionSec != 120 {
+				dst.Close()
+				t.Fatalf("mode=%s: remapped progress at %q = %+v (ok=%v err=%v)", mode, inheritedCurrentID, got, ok, err)
+			}
+			if _, stillLegacy, err := dst.GetPlaybackProgress(inheritedLegacyID); err != nil || stillLegacy {
+				dst.Close()
+				t.Fatalf("mode=%s: legacy ID %q unexpectedly remained (ok=%v err=%v)", mode, inheritedLegacyID, stillLegacy, err)
+			}
+			dst.Close()
+		}
+	})
+}
+
+func TestBackupRestoreExportNormalizedFieldCountParity(t *testing.T) {
+	makeChannelWithFields := func(total int) model.Channel {
+		ch := model.Channel{
+			model.KeyName: "FieldCap",
+			model.KeyURL:  "https://live.example.test/fieldcap.m3u8",
+		}
+		for i := len(ch); i < total; i++ {
+			ch[fmt.Sprintf("x-extra-%03d", i)] = "v"
+		}
+		if len(ch) != total {
+			t.Fatalf("channel field count = %d, want %d", len(ch), total)
+		}
+		return ch
+	}
+	basePayload := func() BackupPayload {
+		return BackupPayload{
+			Version:                   currentBackupVersion,
+			CheckpointIdentityVersion: checkpointIdentityVersion,
+			ExportedAt:                time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC),
+			Settings:                  map[string]string{},
+			Configs:                   []*model.Config{},
+			Favorites:                 []model.Favorite{},
+			UserProxies:               []model.UserProxy{},
+			RecentlyPlayed:            []model.RecentlyPlay{},
+		}
+	}
+
+	// 1. Config channel: 128 fields without key/entry-id normalizes to 130 -> must be rejected on restore.
+	//    126 fields without key/entry-id normalizes to 128 -> must restore AND re-export cleanly.
+	t.Run("config_channel", func(t *testing.T) {
+		over := basePayload()
+		over.Configs = []*model.Config{{
+			ID:        "cfg-fields-over",
+			Title:     "FieldsOver",
+			Type:      model.ConfigTypeRemote,
+			RemoteURL: "https://source.example.test/list.m3u",
+			Channels:  []model.Channel{makeChannelWithFields(maxBackupRouteKeys)},
+		}}
+		overRaw, err := json.Marshal(over)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		if _, err := st.ImportBackup(overRaw, BackupRestoreReplace); err == nil || !strings.Contains(err.Error(), "备份频道字段数量超过上限") {
+			t.Fatalf("ImportBackup accepted 128-field unnormalized config channel: err=%v", err)
+		}
+
+		fit := basePayload()
+		fit.Configs = []*model.Config{{
+			ID:        "cfg-fields-fit",
+			Title:     "FieldsFit",
+			Type:      model.ConfigTypeRemote,
+			RemoteURL: "https://source.example.test/list.m3u",
+			Channels:  []model.Channel{makeChannelWithFields(maxBackupRouteKeys - 2)},
+		}}
+		fitRaw, err := json.Marshal(fit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.ImportBackup(fitRaw, BackupRestoreReplace); err != nil {
+			t.Fatalf("ImportBackup rejected 126-field config channel: %v", err)
+		}
+		if exported, err := st.ExportBackup(); err != nil || len(exported) == 0 {
+			t.Fatalf("ExportBackup failed after restoring 126-field config channel: len=%d err=%v", len(exported), err)
+		}
+	})
+
+	// 2. Favorite: 128 fields without key/entry-id normalizes to 130 -> must be rejected on restore.
+	//    126 fields without key/entry-id normalizes to 128 -> must restore AND re-export cleanly.
+	t.Run("favorite", func(t *testing.T) {
+		over := basePayload()
+		over.Favorites = []model.Favorite{{
+			Key:     "fav-over",
+			Channel: makeChannelWithFields(maxBackupRouteKeys),
+		}}
+		overRaw, err := json.Marshal(over)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		if _, err := st.ImportBackup(overRaw, BackupRestoreReplace); err == nil || !strings.Contains(err.Error(), "备份频道字段数量超过上限") {
+			t.Fatalf("ImportBackup accepted 128-field unnormalized favorite: err=%v", err)
+		}
+
+		fit := basePayload()
+		fit.Favorites = []model.Favorite{{
+			Key:     "fav-fit",
+			Channel: makeChannelWithFields(maxBackupRouteKeys - 2),
+		}}
+		fitRaw, err := json.Marshal(fit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.ImportBackup(fitRaw, BackupRestoreReplace); err != nil {
+			t.Fatalf("ImportBackup rejected 126-field favorite: %v", err)
+		}
+		if exported, err := st.ExportBackup(); err != nil || len(exported) == 0 {
+			t.Fatalf("ExportBackup failed after restoring 126-field favorite: len=%d err=%v", len(exported), err)
+		}
+	})
+
+	// 3. RecentlyPlayed: 128 fields without key normalizes to 129 -> must be rejected on restore.
+	//    127 fields without key normalizes to 128 -> must restore AND re-export cleanly.
+	t.Run("recently_played", func(t *testing.T) {
+		over := basePayload()
+		over.RecentlyPlayed = []model.RecentlyPlay{{
+			Key:      "rec-over",
+			Channel:  makeChannelWithFields(maxBackupRouteKeys),
+			PlayedAt: time.Unix(1700001000, 0).UTC(),
+		}}
+		overRaw, err := json.Marshal(over)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st, err := Open(":memory:")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		if _, err := st.ImportBackup(overRaw, BackupRestoreReplace); err == nil || !strings.Contains(err.Error(), "备份频道字段数量超过上限") {
+			t.Fatalf("ImportBackup accepted 128-field unnormalized recentlyPlayed: err=%v", err)
+		}
+
+		fit := basePayload()
+		fit.RecentlyPlayed = []model.RecentlyPlay{{
+			Key:      "rec-fit",
+			Channel:  makeChannelWithFields(maxBackupRouteKeys - 1),
+			PlayedAt: time.Unix(1700001000, 0).UTC(),
+		}}
+		fitRaw, err := json.Marshal(fit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := st.ImportBackup(fitRaw, BackupRestoreReplace); err != nil {
+			t.Fatalf("ImportBackup rejected 127-field recentlyPlayed: %v", err)
+		}
+		if exported, err := st.ExportBackup(); err != nil || len(exported) == 0 {
+			t.Fatalf("ExportBackup failed after restoring 127-field recentlyPlayed: len=%d err=%v", len(exported), err)
+		}
+	})
 }

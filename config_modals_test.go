@@ -1796,5 +1796,30 @@ func TestChannelEditPreservesImportedShiftAndUpdatesPlayingEPG(t *testing.T) {
 		!res.Programs[0].Start.Equal(start.Add(25*time.Hour)) {
 		t.Fatalf("live reload did not use the new EPG binding and shift: %+v", res)
 	}
+}
 
+func TestValidCustomHeaderLinesHostPort(t *testing.T) {
+	for _, tc := range []struct {
+		raw         string
+		allowEquals bool
+		want        bool
+	}{
+		{"Host: virtual.example.test:080", true, true},
+		{"Host: virtual.example.test:00443", true, true},
+		{"Host: [::1]:08080", true, true},
+		{"Host=virtual.example.test:080", true, true},
+		{"Host=[::1]:08080", true, true},
+		{"Host: virtual.example.test:080", false, true},
+		{"Host:", false, true},
+		{"Host:", true, false},
+		{"Host: virtual.example.test:", true, false},
+		{"Host: virtual.example.test:0", true, false},
+		{"Host: virtual.example.test:65536", true, false},
+		{"Host: user@virtual.example.test", true, false},
+		{"Host: virtual.example.test/path", true, false},
+	} {
+		if got := validCustomHeaderLines(tc.raw, tc.allowEquals); got != tc.want {
+			t.Errorf("validCustomHeaderLines(%q, allowEquals=%v) = %v, want %v", tc.raw, tc.allowEquals, got, tc.want)
+		}
+	}
 }

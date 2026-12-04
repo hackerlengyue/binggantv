@@ -1289,6 +1289,41 @@ func (scan *progressOwnerScan) noteSnapshot(ch model.Channel) {
 	}
 }
 
+// noteRouteForIDs records ownership evidence for ch only when its legacy progress ID belongs to
+// wanted, keeping memory bounded to the checkpoint IDs actually being resolved.
+func (scan *progressOwnerScan) noteRouteForIDs(ch model.Channel, wanted map[string]struct{}) bool {
+	legacyID, currentID, ok := channelNetworkProgressIDs(ch)
+	if !ok {
+		return false
+	}
+	if _, relevant := wanted[legacyID]; !relevant {
+		return false
+	}
+	if legacyID == currentID {
+		scan.liveUnchanged[legacyID] = struct{}{}
+		return true
+	}
+	if prior, exists := scan.owners[legacyID]; exists && prior != currentID {
+		scan.ambiguous[legacyID] = struct{}{}
+		return true
+	}
+	scan.owners[legacyID] = currentID
+	return true
+}
+
+func (scan *progressOwnerScan) noteSnapshotForIDs(ch model.Channel, wanted map[string]struct{}) bool {
+	if len(ch) == 0 || len(wanted) == 0 {
+		return false
+	}
+	matched := scan.noteRouteForIDs(ch, wanted)
+	for _, sub := range ch.SubChannels() {
+		if scan.noteRouteForIDs(sub, wanted) {
+			matched = true
+		}
+	}
+	return matched
+}
+
 // scanProgressSnapshotsInTx feeds every stored channel snapshot to note. Ownership discovery
 // mirrors app.currentPlaybackProgressID: every snapshot is first passed through
 // source.SnapshotChannelWithSource, because the runtime fingerprints the channel after

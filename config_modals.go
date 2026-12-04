@@ -1411,9 +1411,30 @@ func validCustomHeaderLines(raw string, allowEquals bool) bool {
 			delimiters += "="
 		}
 		i := strings.IndexAny(line, delimiters)
-		if i < 0 || !httpguts.ValidHeaderFieldName(strings.TrimSpace(line[:i])) ||
-			!httpguts.ValidHeaderFieldValue(strings.TrimSpace(line[i+1:])) {
+		if i < 0 {
 			return false
+		}
+		name := strings.Trim(line[:i], " \t")
+		val := strings.Trim(line[i+1:], " \t")
+		if !httpguts.ValidHeaderFieldName(name) || !httpguts.ValidHeaderFieldValue(val) {
+			return false
+		}
+		if line[i] == ':' {
+			if strings.EqualFold(name, "Host") {
+				if allowEquals {
+					if !source.IsValidHostHeaderValue(val) {
+						return false
+					}
+				} else if val != "" && !source.IsValidHostHeaderValue(val) {
+					return false
+				}
+			}
+			continue
+		}
+		for k, v := range source.ParseCustomHeaders(line) {
+			if strings.EqualFold(k, "Host") && !source.IsValidHostHeaderValue(v) {
+				return false
+			}
 		}
 	}
 	return true

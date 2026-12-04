@@ -1990,6 +1990,101 @@ func ParseCustomHeaders(raw string) map[string]string {
 	return m3u.ParseCustomHeaders(raw)
 }
 
+// IsValidHostHeaderValue reports whether raw is a syntactically valid HTTP Host
+// header value (RFC 9110 §7.2: uri-host [ ":" port ]), rejecting control chars,
+// whitespace, userinfo, paths, queries, fragments, non-ASCII, zone IDs, and
+// malformed ports or IP literals.
+func IsValidHostHeaderValue(raw string) bool {
+	if raw == "" || !httpguts.ValidHostHeader(raw) {
+		return false
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] <= 0x20 || raw[i] >= 0x7f {
+			return false
+		}
+	}
+	if strings.HasPrefix(raw, "[") {
+		closeIdx := strings.IndexByte(raw, ']')
+		if closeIdx <= 1 {
+			return false
+		}
+		ipStr := raw[1:closeIdx]
+		if strings.ContainsAny(ipStr, "%[]") {
+			return false
+		}
+		addr, err := netip.ParseAddr(ipStr)
+		if err != nil || !addr.Is6() || addr.Zone() != "" {
+			return false
+		}
+		rest := raw[closeIdx+1:]
+		if rest == "" {
+			return true
+		}
+		return strings.HasPrefix(rest, ":") && isValidHostHeaderPort(rest[1:])
+	}
+	if strings.ContainsAny(raw, "[]") || strings.Count(raw, ":") > 1 {
+		return false
+	}
+	hostPart := raw
+	if h, p, hasColon := strings.Cut(raw, ":"); hasColon {
+		if h == "" || !isValidHostHeaderPort(p) {
+			return false
+		}
+		hostPart = h
+	}
+	if addr, err := netip.ParseAddr(hostPart); err == nil && addr.Is4() {
+		return true
+	}
+	return isValidHostHeaderDNSName(hostPart)
+}
+
+func isValidHostHeaderPort(port string) bool {
+	// RFC 9110 / RFC 3986 allow leading zeros in numeric ports (port = *DIGIT, e.g. :080, :00443);
+	// require non-empty ASCII digits within a bounded length whose numeric value is in 1..65535.
+	if port == "" || len(port) > 16 {
+		return false
+	}
+	n := 0
+	for i := 0; i < len(port); i++ {
+		c := port[i]
+		if c < '0' || c > '9' {
+			return false
+		}
+		if n <= 65535 {
+			n = n*10 + int(c-'0')
+		}
+	}
+	return n >= 1 && n <= 65535
+}
+
+func isValidHostHeaderDNSName(host string) bool {
+	trimmed := strings.TrimSuffix(host, ".")
+	if trimmed == "" || len(trimmed) > 253 {
+		return false
+	}
+	var lastLabel string
+	for _, label := range strings.Split(trimmed, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+				return false
+			}
+		}
+		lastLabel = label
+	}
+	// Reject all-numeric final labels (e.g. "2130706433", "127.1", "0177.0.0.1")
+	// that failed strict dotted-decimal IPv4 parsing above.
+	for i := 0; i < len(lastLabel); i++ {
+		if lastLabel[i] < '0' || lastLabel[i] > '9' {
+			return true
+		}
+	}
+	return false
+}
+
 // ApplyHeaders merges defaults and validated config-level headers onto a request.
 // Explicit local Host overrides use req.Host. Playlist headers cannot supply Host.
 //
@@ -2018,7 +2113,7 @@ func ApplyHeaders(req *http.Request, headers map[string]string, fallbackUA strin
 		name := http.CanonicalHeaderKey(rawKey)
 		value = strings.Trim(value, " \t")
 		if name == "Host" {
-			if value != "" && httpguts.ValidHostHeader(value) {
+			if IsValidHostHeaderValue(value) {
 				req.Host = value
 			}
 			continue

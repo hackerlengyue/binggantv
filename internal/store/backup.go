@@ -52,9 +52,12 @@ const (
 	maxBackupConfigs = 4096
 
 	// maxBackupTotalChannels bounds the channels a restore may materialize across every
-	// config, last-play snapshot, favorite, history row and alternate route. A backup can stay
-	// under MaxBackupBytes while decoding into enough records to exhaust the SQLite WASM heap.
-	maxBackupTotalChannels = 200_000
+	// config, last-play snapshot, favorite, history row and alternate route. The M3U
+	// importer accepts up to 250,000 channels+routes in a single playlist, so this cap
+	// leaves headroom for two full 250,000-channel playlists plus last-play snapshots,
+	// favorites, history rows, and alternate routes within maxBackupChannelPayloadBytes
+	// while still stopping tiny-channel OOM bombs.
+	maxBackupTotalChannels = 550_000
 	maxBackupChannels      = maxBackupTotalChannels
 
 	// maxBackupChannelPayloadBytes bounds the estimated size of decoded channel data.
@@ -502,45 +505,17 @@ type preparedBackup struct {
 	playbackProgress          []model.PlaybackProgress
 	bookmarks                 []model.BrowserBookmark
 	checkpointIdentityVersion int
-	// historySnapshots holds every incoming recently-played channel BEFORE key deduplication.
-	// A dropped row can be the only evidence linking a pre-v2 checkpoint to its channel.
+	// incomingProgress holds the compact legacy->current remap table computed incrementally
+	// during parseAndValidateBackup ONLY for pre-v2 backups carrying network playback progress.
+	incomingProgress incomingProgressResolution
+	// historySnapshots holds only incoming recently-played channels relevant to pre-v2 network
+	// playback progress BEFORE key deduplication. A dropped row can be the only evidence linking
+	// a pre-v2 checkpoint to its channel on Replace. Nil when the backup has no legacy progress.
 	historySnapshots []model.Channel
 	// blockedLegacyProgressOwners preserves the retained legacy-row ownership carried by the
 	// backup; ImportBackup merges it into the destination bookkeeping after the progress rows
 	// are written.
 	blockedLegacyProgressOwners map[string]string
-}
-
-// incomingProgressSnapshots returns the channel snapshots this backup contributes to playback
-// progress ownership discovery. Config channels are materialized with their source context,
-// matching how the runtime fingerprints them.
-func (p *preparedBackup) incomingProgressSnapshots() []model.Channel {
-	var snapshots []model.Channel
-	appendSnapshot := func(ch model.Channel) {
-		if len(ch) > 0 {
-			snapshots = append(snapshots, ch)
-		}
-	}
-	for _, prepared := range p.configs {
-		cfg := prepared.Config
-		if cfg == nil {
-			continue
-		}
-		for _, ch := range cfg.Channels {
-			appendSnapshot(source.SnapshotChannelWithSource(ch, cfg))
-		}
-		if len(cfg.LastPlay) > 0 {
-			appendSnapshot(source.SnapshotChannelWithSource(cfg.LastPlay, cfg))
-		}
-	}
-	for _, fav := range p.favorites {
-		appendSnapshot(mustDecodeChannel(fav.chJSON))
-	}
-	for _, rec := range p.recentlyPlayed {
-		appendSnapshot(mustDecodeChannel(rec.chJSON))
-	}
-	snapshots = append(snapshots, p.historySnapshots...)
-	return snapshots
 }
 
 // backupChannelBudget tracks the same decoded channel footprint on export and restore.
@@ -554,7 +529,11 @@ func (b *backupChannelBudget) charge(bytesPerRecord int) error {
 	if b.count > maxBackupTotalChannels {
 		return fmt.Errorf("备份频道数量超过上限（最大 %d）", maxBackupTotalChannels)
 	}
-	b.bytes += bytesPerRecord
+	return b.chargeBytes(bytesPerRecord)
+}
+
+func (b *backupChannelBudget) chargeBytes(delta int) error {
+	b.bytes += delta
 	if b.bytes > maxBackupChannelPayloadBytes {
 		return fmt.Errorf("备份频道数据超过上限（最大 %d MiB）", maxBackupChannelPayloadBytes>>20)
 	}
@@ -948,15 +927,21 @@ func (s *Store) ImportBackupSelected(raw []byte, mode BackupRestoreMode, sel Bac
 		if err := validateRecentlyPlayedLocalConfigsTx(tx, prep.recentlyPlayed); err != nil {
 			return BackupRestoreSummary{}, err
 		}
+		stmt := `INSERT INTO recently_play (key, config_id, channel_json, seq, played_at)
+			 VALUES (?, ?, ?, ?, ?)
+			 ON CONFLICT(key) DO UPDATE SET
+				config_id=excluded.config_id,
+				channel_json=excluded.channel_json,
+				seq=excluded.seq,
+				played_at=excluded.played_at`
+		if mode == BackupRestoreMerge {
+			stmt += `
+			 WHERE excluded.played_at > recently_play.played_at
+			    OR (excluded.played_at = recently_play.played_at AND excluded.seq >= recently_play.seq)`
+		}
 		for _, rec := range prep.recentlyPlayed {
 			if _, err := tx.Exec(
-				`INSERT INTO recently_play (key, config_id, channel_json, seq, played_at)
-				 VALUES (?, ?, ?, ?, ?)
-				 ON CONFLICT(key) DO UPDATE SET
-					config_id=excluded.config_id,
-					channel_json=excluded.channel_json,
-					seq=excluded.seq,
-					played_at=excluded.played_at`,
+				stmt,
 				rec.key, rec.configID, rec.chJSON, rec.seq, rec.playedAt,
 			); err != nil {
 				return BackupRestoreSummary{}, fmt.Errorf("import recently played: %w", err)
@@ -986,7 +971,7 @@ func (s *Store) ImportBackupSelected(raw []byte, mode BackupRestoreMode, sel Bac
 		// writing any row: the destination may already store a different canonical checkpoint at
 		// the legacy address, and comparing timestamps there would overwrite or delete it.
 		var migrateProgressIDs map[string]struct{}
-		mergeProgressResolution := mode == BackupRestoreMerge && prep.checkpointIdentityVersion < checkpointIdentityVersion
+		mergeProgressResolution := mode == BackupRestoreMerge && prep.checkpointIdentityVersion < checkpointIdentityVersion && len(prep.playbackProgress) > 0
 		var incomingProgress incomingProgressResolution
 		var blockedLegacyOwners map[string]string
 		var destinationProgressRows map[string]progressRowValue
@@ -999,7 +984,7 @@ func (s *Store) ImportBackupSelected(raw []byte, mode BackupRestoreMode, sel Bac
 				return BackupRestoreSummary{}, err
 			}
 		}
-		if prep.checkpointIdentityVersion < checkpointIdentityVersion {
+		if prep.checkpointIdentityVersion < checkpointIdentityVersion && len(prep.playbackProgress) > 0 {
 			migrateProgressIDs = make(map[string]struct{}, len(prep.playbackProgress))
 			for _, prog := range prep.playbackProgress {
 				migrateProgressIDs[prog.ID] = struct{}{}
@@ -1012,7 +997,7 @@ func (s *Store) ImportBackupSelected(raw []byte, mode BackupRestoreMode, sel Bac
 				delete(migrateProgressIDs, id)
 			}
 			if mergeProgressResolution {
-				incomingProgress = resolveIncomingProgressMoves(prep)
+				incomingProgress = prep.incomingProgress
 				involved := make(map[string]struct{}, len(prep.playbackProgress)*2)
 				for _, prog := range prep.playbackProgress {
 					involved[prog.ID] = struct{}{}
@@ -1334,16 +1319,11 @@ type incomingProgressResolution struct {
 	ambiguous map[string]struct{}
 }
 
-// resolveIncomingProgressMoves maps each legacy checkpoint ID a pre-v2 backup introduces to the
-// current ID the backup's own snapshots name, and marks legacy IDs with ambiguous ownership so
-// the merge planner preserves existing destination checkpoints at those addresses.
-func resolveIncomingProgressMoves(prep *preparedBackup) incomingProgressResolution {
-	nomination := newProgressOwnerScan()
-	for _, ch := range prep.historySnapshots {
-		nomination.noteSnapshot(ch)
-	}
-	for _, ch := range prep.incomingProgressSnapshots() {
-		nomination.noteSnapshot(ch)
+// buildIncomingProgressResolution turns an incremental legacy progress ownership scan into
+// unambiguous legacy->current moves and ambiguous legacy IDs for pre-v2 merge planning.
+func buildIncomingProgressResolution(nomination *progressOwnerScan) incomingProgressResolution {
+	if nomination == nil {
+		return incomingProgressResolution{}
 	}
 	res := incomingProgressResolution{
 		moves:     make(map[string]string, len(nomination.owners)),
@@ -2646,9 +2626,18 @@ func (p *preparedBackup) scrubDanglingProxyReferences(keep func(string) bool) {
 		// channelsJSON and lastPlayJSON are the marshaled columns execRestoreConfig writes, so
 		// they — not cfg.Channels/cfg.LastPlay — are what a scrub has to fix. Re-marshaling only a
 		// value that actually lost a reference keeps an untouched playlist byte-identical.
-		if next, changed := scrubChannelListProxyIDs(cfg.Channels, keep); changed {
-			cfg.Channels = next
-			prepped.channelsJSON = mustMarshalJSON(next, "[]")
+		if len(cfg.Channels) > 0 {
+			if next, changed := scrubChannelListProxyIDs(cfg.Channels, keep); changed {
+				cfg.Channels = next
+				prepped.channelsJSON = mustMarshalJSON(next, "[]")
+			}
+		} else if strings.Contains(prepped.channelsJSON, model.KeySourceProxyID) || strings.Contains(prepped.channelsJSON, model.KeySubChannels) {
+			var channels []model.Channel
+			if err := json.Unmarshal([]byte(prepped.channelsJSON), &channels); err == nil {
+				if next, changed := scrubChannelListProxyIDs(channels, keep); changed {
+					prepped.channelsJSON = mustMarshalJSON(next, "[]")
+				}
+			}
 		}
 		if next, changed := scrubChannelProxyID(cfg.LastPlay, keep); changed {
 			cfg.LastPlay = next
@@ -4322,9 +4311,11 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		}
 	}
 
-	// Decode each section straight from its validated top-level slice instead of unmarshaling
-	// the whole — often multi-megabyte — backup a second time. UnmarshalNoCopy lets the decoded
-	// strings view those slices while ImportBackup consumes the prepared payload.
+	// Decode each non-config section straight from its validated top-level slice instead of
+	// unmarshaling the whole — often multi-megabyte — backup a second time. UnmarshalNoCopy lets
+	// the decoded strings view those slices while ImportBackup consumes the prepared payload.
+	// Configs are decoded incrementally below so large multi-config backups only materialize one
+	// config's channel maps at a time.
 	payload := &BackupPayload{}
 	for _, section := range []struct {
 		name string
@@ -4332,7 +4323,6 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 	}{
 		{"version", &payload.Version},
 		{"exportedAt", &payload.ExportedAt},
-		{"configs", &payload.Configs},
 		{"favorites", &payload.Favorites},
 		{"userProxies", &payload.UserProxies},
 		{"fusionCalibrations", &payload.FusionCalibrations},
@@ -4419,11 +4409,47 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		return nil, err
 	}
 
-	// Validate and prepare configs (normalizing channel keys and EntryIDs).
-	configAllowsLocal := make(map[string]bool, len(payload.Configs))
-	configs := make([]*PreparedConfigSave, 0, len(payload.Configs))
+	// For pre-v2 backups that actually carry network playback progress, build a compact
+	// legacy->current ownership index incrementally while streaming each config, instead of
+	// retaining decoded channel slices across configs or cloning a second snapshot catalog.
+	var legacyProgressIDs map[string]struct{}
+	var incomingProgressScan *progressOwnerScan
+	if payload.CheckpointIdentityVersion < checkpointIdentityVersion && len(payload.PlaybackProgress) > 0 {
+		for _, prog := range payload.PlaybackProgress {
+			kind := strings.TrimSpace(prog.Kind)
+			if (kind == "" || kind == "network") && strings.TrimSpace(prog.ID) != "" {
+				if legacyProgressIDs == nil {
+					legacyProgressIDs = make(map[string]struct{})
+				}
+				legacyProgressIDs[prog.ID] = struct{}{}
+			}
+		}
+		if len(legacyProgressIDs) > 0 {
+			incomingProgressScan = newProgressOwnerScan()
+		}
+	}
+
+	// Stream-decode, validate, and prepare configs one element at a time (normalizing channel
+	// keys and EntryIDs) so multi-config backups never hold all decoded channel maps at once.
+	rawConfigs := bytes.TrimSpace(topLevel["configs"])
+	cfgDec := jsontext.NewDecoder(bytes.NewBuffer(rawConfigs))
+	tok, err := cfgDec.ReadToken()
+	if err != nil || tok.Kind() != jsontext.KindBeginArray {
+		return nil, fmt.Errorf("备份 JSON 解析失败：字段 %q 无效", "configs")
+	}
+	configAllowsLocal := make(map[string]bool)
+	configs := make([]*PreparedConfigSave, 0)
 	budget := &backupChannelBudget{}
-	for i, cfg := range payload.Configs {
+	for i := 0; cfgDec.PeekKind() != jsontext.KindEndArray; i++ {
+		start := cfgDec.InputOffset()
+		if err := cfgDec.SkipValue(); err != nil {
+			return nil, fmt.Errorf("备份 JSON 解析失败：字段 %q 无效", "configs")
+		}
+		elemRaw := bytes.TrimLeft(rawConfigs[start:cfgDec.InputOffset()], " \t\r\n,")
+		var cfg *model.Config
+		if err := json.UnmarshalNoCopy(elemRaw, &cfg); err != nil {
+			return nil, fmt.Errorf("备份 JSON 解析失败：字段 %q 无效", "configs")
+		}
 		if cfg == nil {
 			return nil, fmt.Errorf("备份配置 configs[%d] 不能为空", i)
 		}
@@ -4474,17 +4500,47 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 				return nil, fmt.Errorf("备份配置 configs[%d] 的 EPG 地址无效", i)
 			}
 		}
+		var preNormTotal int
 		for j := range cfg.Channels {
 			if err := validateBackupChannel(cfg.Channels[j], allowLocal, budget, 0); err != nil {
 				return nil, fmt.Errorf("备份配置 configs[%d].channels[%d] 无效：%w", i, j, err)
 			}
+			preNormTotal += channelSnapshotBytes(cfg.Channels[j])
 		}
 		if len(cfg.LastPlay) != 0 {
 			if err := validateBackupChannel(cfg.LastPlay, allowLocal, budget, 0); err != nil {
 				return nil, fmt.Errorf("备份配置 configs[%d].lastPlay 无效：%w", i, err)
 			}
 		}
-		p, err := PrepareConfigSave(cfg)
+		if cfg.ID == "" {
+			cfg.ID = NewID("cfg")
+		}
+		// Normalize channel keys and EntryIDs BEFORE charging the final byte budget so
+		// restore and export enforce the exact same byte cap on the persisted records.
+		cfg.NormalizeDefaults()
+		var postNormTotal int
+		for j := range cfg.Channels {
+			ch := cfg.Channels[j]
+			if len(ch) > maxBackupRouteKeys {
+				return nil, fmt.Errorf("备份配置 configs[%d].channels[%d] 无效：备份频道字段数量超过上限", i, j)
+			}
+			if len(ch[model.KeyChannelKey]) > maxBackupStringLen || len(ch[model.KeyEntryID]) > maxBackupStringLen {
+				return nil, fmt.Errorf("备份配置 configs[%d].channels[%d] 无效：备份字符串过长（最大 %d 字节）", i, j, maxBackupStringLen)
+			}
+			postNormTotal += channelSnapshotBytes(ch)
+		}
+		if err := budget.chargeBytes(postNormTotal - preNormTotal); err != nil {
+			return nil, fmt.Errorf("备份配置 configs[%d] 无效：%w", i, err)
+		}
+		if incomingProgressScan != nil {
+			for _, ch := range cfg.Channels {
+				incomingProgressScan.noteSnapshotForIDs(source.SnapshotChannelWithSource(ch, cfg), legacyProgressIDs)
+			}
+			if len(cfg.LastPlay) > 0 {
+				incomingProgressScan.noteSnapshotForIDs(source.SnapshotChannelWithSource(cfg.LastPlay, cfg), legacyProgressIDs)
+			}
+		}
+		p, err := PrepareConfigSaveNormalized(cfg)
 		if err != nil {
 			return nil, fmt.Errorf("预处理备份配置 configs[%d] 失败：%w", i, err)
 		}
@@ -4494,10 +4550,16 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		if !origUpdatedAt.IsZero() {
 			p.Config.UpdatedAt = origUpdatedAt
 		}
+		// Release decoded channel maps once channelsJSON is serialized so peak restore
+		// memory stays bounded to one config at a time for both current and legacy backups.
+		p.Config.Channels = nil
 		configs = append(configs, p)
 	}
+	if !finishBackupJSON(cfgDec) {
+		return nil, fmt.Errorf("备份 JSON 解析失败：字段 %q 无效", "configs")
+	}
 
-	favorites, err := prepareBackupFavorites(payload.Favorites, budget)
+	favorites, err := prepareBackupFavorites(payload.Favorites, budget, incomingProgressScan, legacyProgressIDs)
 	if err != nil {
 		return nil, err
 	}
@@ -4528,16 +4590,16 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 	}
 
 	// Validate and canonicalize recently played entries (recomputing canonical header-distinct keys).
-	// Every accepted entry is also kept verbatim, before key deduplication can drop one: a
-	// dropped snapshot may be the only record naming the channel that owns a legacy checkpoint.
+	// When a pre-v2 backup carries network playback progress, keep only relevant pre-dedup
+	// snapshots so a dropped row can still identify a legacy checkpoint on Replace.
 	recentIndexByKey := make(map[string]int, len(payload.RecentlyPlayed))
 	recentlyPlayed := make([]preparedRecentlyPlay, 0, len(payload.RecentlyPlayed))
-	historySnapshots := make([]model.Channel, 0, len(payload.RecentlyPlayed))
+	var historySnapshots []model.Channel
 	for i, rec := range payload.RecentlyPlayed {
 		configID := strings.TrimSpace(rec.ConfigID)
 		allowLocal := configID == "" || configAllowsLocal[configID]
-		if !allowLocal && len(payload.Configs) == 0 {
-			// A selective export with Configs deselected omits payload.Configs while
+		if !allowLocal && len(configs) == 0 {
+			// A selective export with Configs deselected omits configs while
 			// preserving each recently-played row's owning config ID. Still enforce
 			// channelAllowsLocal and local-media URL rules here, and verify against
 			// destination configs inside ImportBackupSelected.
@@ -4550,17 +4612,31 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		if allowLocal && configID != "" {
 			requiresLocal = validateBackupChannel(rec.Channel, false, &backupChannelBudget{}, 0) != nil
 		}
-		if len(rec.Channel) > 0 {
+		preBytes := channelSnapshotBytes(rec.Channel)
+		canonicalKey := rec.Channel.RecomputeKey()
+		if len(rec.Channel) > maxBackupRouteKeys {
+			return nil, fmt.Errorf("备份播放历史 recentlyPlayed[%d] 无效：备份频道字段数量超过上限", i)
+		}
+		if len(canonicalKey) > maxBackupStringLen {
+			return nil, fmt.Errorf("备份播放历史 recentlyPlayed[%d] 无效：备份字符串过长（最大 %d 字节）", i, maxBackupStringLen)
+		}
+		if err := budget.chargeBytes(channelSnapshotBytes(rec.Channel) - preBytes); err != nil {
+			return nil, fmt.Errorf("备份播放历史 recentlyPlayed[%d] 无效：%w", i, err)
+		}
+		if incomingProgressScan != nil && incomingProgressScan.noteSnapshotForIDs(rec.Channel, legacyProgressIDs) {
 			historySnapshots = append(historySnapshots, rec.Channel.Clone())
 		}
-		canonicalKey := rec.Channel.RecomputeKey()
 		data, err := json.Marshal(rec.Channel)
 		if err != nil {
 			return nil, fmt.Errorf("序列化备份播放历史 recentlyPlayed[%d] 失败：%w", i, err)
 		}
-		playedAt := rec.PlayedAt.Unix()
-		if rec.PlayedAt.IsZero() {
-			playedAt = time.Now().Unix()
+		// Keep missing/zero/non-positive playedAt at 0 instead of substituting time.Now():
+		// an undated row must never beat a dated local play on Merge or advance on repeated pulls.
+		var playedAt int64
+		if !rec.PlayedAt.IsZero() {
+			if unix := rec.PlayedAt.Unix(); unix > 0 {
+				playedAt = unix
+			}
 		}
 		pr := preparedRecentlyPlay{
 			key:           canonicalKey,
@@ -4697,13 +4773,19 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		playbackProgress:            playbackProgress,
 		bookmarks:                   bookmarks,
 		checkpointIdentityVersion:   payload.CheckpointIdentityVersion,
+		incomingProgress:            buildIncomingProgressResolution(incomingProgressScan),
 		historySnapshots:            historySnapshots,
 		blockedLegacyProgressOwners: blockedOwners,
 	}, nil
 }
 
 // prepareBackupFavorites can update the channel maps owned by the decoded payload.
-func prepareBackupFavorites(input []model.Favorite, budget *backupChannelBudget) ([]preparedFavorite, error) {
+func prepareBackupFavorites(
+	input []model.Favorite,
+	budget *backupChannelBudget,
+	legacyScan *progressOwnerScan,
+	legacyProgressIDs map[string]struct{},
+) ([]preparedFavorite, error) {
 	type candidate struct {
 		preparedFavorite
 		fingerprint [sha256.Size]byte
@@ -4716,8 +4798,21 @@ func prepareBackupFavorites(input []model.Favorite, budget *backupChannelBudget)
 			return nil, fmt.Errorf("备份收藏 favorites[%d] 无效：%w", i, err)
 		}
 		ch := fav.Channel
+		preBytes := channelSnapshotBytes(ch)
 		canonicalKey := ch.RecomputeKey()
 		ch[model.KeyEntryID] = canonicalKey
+		if len(ch) > maxBackupRouteKeys {
+			return nil, fmt.Errorf("备份收藏 favorites[%d] 无效：备份频道字段数量超过上限", i)
+		}
+		if len(canonicalKey) > maxBackupStringLen {
+			return nil, fmt.Errorf("备份收藏 favorites[%d] 无效：备份字符串过长（最大 %d 字节）", i, maxBackupStringLen)
+		}
+		if err := budget.chargeBytes(channelSnapshotBytes(ch) - preBytes); err != nil {
+			return nil, fmt.Errorf("备份收藏 favorites[%d] 无效：%w", i, err)
+		}
+		if legacyScan != nil {
+			legacyScan.noteSnapshotForIDs(ch, legacyProgressIDs)
+		}
 		// Stable map ordering gives identical snapshots the same fingerprint.
 		data, err := stdjson.Marshal(ch)
 		if err != nil {
@@ -4853,7 +4948,11 @@ func validateBackupConfigHeaders(headers map[string]string) error {
 			return errors.New("请求头名称或值格式无效")
 		}
 		switch strings.ToLower(name) {
-		case "host", "content-length", "transfer-encoding", "connection", "keep-alive", "proxy-connection", "te", "trailer", "upgrade":
+		case "host":
+			if !source.IsValidHostHeaderValue(value) {
+				return errors.New("Host 请求头格式无效")
+			}
+		case "content-length", "transfer-encoding", "connection", "keep-alive", "proxy-connection", "te", "trailer", "upgrade":
 			return errors.New("包含禁止自定义的请求头")
 		}
 	}
@@ -4872,8 +4971,11 @@ func channelAllowsLocal(ch model.Channel, allowLocal bool) bool {
 }
 
 func validateBackupChannel(ch model.Channel, allowLocal bool, budget *backupChannelBudget, depth int) error {
-	if err := budget.charge(channelSnapshotBytes(ch)); err != nil {
-		return err
+	if budget.count >= maxBackupTotalChannels {
+		return fmt.Errorf("备份频道数量超过上限（最大 %d）", maxBackupTotalChannels)
+	}
+	if len(ch) > maxBackupRouteKeys {
+		return errors.New("备份频道字段数量超过上限")
 	}
 	if !hasValidChannelIdentity(ch) {
 		return errors.New("缺少有效的频道流地址或标识")
@@ -4908,9 +5010,12 @@ func validateBackupChannel(ch model.Channel, allowLocal bool, budget *backupChan
 			return err
 		}
 	}
-	return walkBackupRoutes(ch, depth, false, func(route model.Channel, depth int) error {
+	if err := walkBackupRoutes(ch, depth, false, func(route model.Channel, depth int) error {
 		return validateBackupChannel(route, allowLocal, budget, depth)
-	})
+	}); err != nil {
+		return err
+	}
+	return budget.charge(channelSnapshotBytes(ch))
 }
 
 func walkBackupRoutes(ch model.Channel, depth int, exporting bool, visit func(model.Channel, int) error) error {
@@ -5349,7 +5454,34 @@ func writeEmptyBackupArray(enc *jsontext.Encoder) error {
 }
 
 func writeBackupConfigs(q sqlQueryer, enc *jsontext.Encoder, budget *backupChannelBudget) error {
-	const query = `
+	// Fetch config IDs in export order first so SQLite never buffers multi-megabyte
+	// channels_json blobs inside an in-memory ORDER BY sorter (PRAGMA temp_store=MEMORY).
+	idRows, err := q.Query(`SELECT id FROM configs ORDER BY seq ASC, created_at ASC, id ASC`)
+	if err != nil {
+		return err
+	}
+	var ids []string
+	for idRows.Next() {
+		if len(ids) >= maxBackupConfigs {
+			_ = idRows.Close()
+			return fmt.Errorf("备份配置数量超过上限（最大 %d）", maxBackupConfigs)
+		}
+		var id string
+		if err := idRows.Scan(&id); err != nil {
+			_ = idRows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	if err := idRows.Err(); err != nil {
+		_ = idRows.Close()
+		return err
+	}
+	if err := idRows.Close(); err != nil {
+		return err
+	}
+
+	const rowQuery = `
 SELECT
 	id, title, config_type, remote_url, username, password, epg_url,
 	url_tvgs_json, catchup, catchup_source, headers_json, meta_data_json, extra_info,
@@ -5358,31 +5490,37 @@ SELECT
 	no_preview, hide_delay, archive, invalid, exp_date, merge_source_ids_json,
 	proxy_id, COALESCE(lp.last_play_json,''), category_map_json, selected, rev, created_at, updated_at
 FROM configs LEFT JOIN config_last_play lp ON lp.config_id=configs.id
-ORDER BY seq ASC, created_at ASC, id ASC;
+WHERE configs.id = ?;
 `
-	rows, err := q.Query(query)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
 	if err := enc.WriteToken(jsontext.BeginArray); err != nil {
 		return err
 	}
-	for count := 0; rows.Next(); count++ {
-		if count >= maxBackupConfigs {
-			return fmt.Errorf("备份配置数量超过上限（最大 %d）", maxBackupConfigs)
-		}
-		var raw []byte
-		cfg, err := scanConfigRow(rows, &raw)
+	for _, id := range ids {
+		rows, err := q.Query(rowQuery, id)
 		if err != nil {
 			return err
+		}
+		var cfg *model.Config
+		var raw []byte
+		var scanErr error
+		if rows.Next() {
+			cfg, scanErr = scanConfigRow(rows, &raw)
+		}
+		if err := rows.Err(); err != nil && scanErr == nil {
+			scanErr = err
+		}
+		if err := rows.Close(); err != nil && scanErr == nil {
+			scanErr = err
+		}
+		if scanErr != nil {
+			return scanErr
+		}
+		if cfg == nil {
+			continue
 		}
 		if err := writeBackupConfig(enc, cfg, raw, budget); err != nil {
 			return fmt.Errorf("export config %s: %w", cfg.ID, err)
 		}
-	}
-	if err := rows.Err(); err != nil {
-		return err
 	}
 	return enc.WriteToken(jsontext.EndArray)
 }
@@ -5644,6 +5782,7 @@ func listRecentlyPlayedQuery(q sqlQueryer, budget *backupChannelBudget) ([]model
 		if err := json.Unmarshal([]byte(chJSON), &rec.Channel); err != nil || !hasValidChannelIdentity(rec.Channel) {
 			return nil, errors.New("invalid stored recently played channel")
 		}
+		rec.Key = rec.Channel.RecomputeKey()
 		ctx := exportChannelContext{allowLocal: rec.ConfigID == "" || backupConfigAllowsLocal(kind, remoteURL), merged: kind == model.ConfigTypeMerge}
 		if err := budget.prepareExportChannel(rec.Channel, ctx, 0); err != nil {
 			return nil, err
@@ -5653,7 +5792,6 @@ func listRecentlyPlayedQuery(q sqlQueryer, budget *backupChannelBudget) ([]model
 				return nil, fmt.Errorf("备份播放历史 recentlyPlayed 无效：%w", err)
 			}
 		}
-		rec.Key = rec.Channel.RecomputeKey()
 		rec.PlayedAt = time.Unix(playedUnix, 0)
 		out = append(out, rec)
 	}
