@@ -40,30 +40,86 @@ public class SubtitlePart: CustomStringConvertible, Identifiable {
     }
 }
 
-public struct TextPosition {
+public struct TextPosition: Equatable {
+    public static let defaultASSPlayRes = CGSize(width: 384, height: 288)
+
     public var verticalAlign: VerticalAlignment = .bottom
     public var horizontalAlign: HorizontalAlignment = .center
     public var leftMargin: CGFloat = 0
     public var rightMargin: CGFloat = 0
     public var verticalMargin: CGFloat = 10
+    /// Authored ASS script resolution (`PlayResX` x `PlayResY`) when known.
+    /// A zero component indicates that axis was not specified in `[Script Info]`.
+    public var playRes: CGSize?
+    /// Explicit ASS `\pos(x, y)` anchor in top-left script coordinates, when present.
+    public var pos: CGPoint?
+    /// ASS `[Events]` `Layer` z-order (higher layers render above lower layers).
+    public var layer: Int = 0
+
+    public init(
+        verticalAlign: VerticalAlignment = .bottom,
+        horizontalAlign: HorizontalAlignment = .center,
+        leftMargin: CGFloat = 0,
+        rightMargin: CGFloat = 0,
+        verticalMargin: CGFloat = 10,
+        playRes: CGSize? = nil,
+        pos: CGPoint? = nil,
+        layer: Int = 0
+    ) {
+        self.verticalAlign = verticalAlign
+        self.horizontalAlign = horizontalAlign
+        self.leftMargin = leftMargin
+        self.rightMargin = rightMargin
+        self.verticalMargin = verticalMargin
+        self.playRes = playRes
+        self.pos = pos
+        self.layer = layer
+    }
+
+    /// Resolves omitted `PlayResX`/`PlayResY` axes following the ASS/libass rules:
+    /// a single positive axis derives the other at 4:3, and omitting both defaults to `384x288`.
+    public static func resolvedASSPlayRes(_ playRes: CGSize?) -> CGSize {
+        let width: CGFloat
+        if let rawWidth = playRes?.width, rawWidth.isFinite, rawWidth > 0 {
+            width = rawWidth
+        } else {
+            width = 0
+        }
+        let height: CGFloat
+        if let rawHeight = playRes?.height, rawHeight.isFinite, rawHeight > 0 {
+            height = rawHeight
+        } else {
+            height = 0
+        }
+        if width > 0, height > 0 {
+            return CGSize(width: width, height: height)
+        } else if height > 0 {
+            return CGSize(width: height * 4.0 / 3.0, height: height)
+        } else if width > 0 {
+            return CGSize(width: width, height: width * 3.0 / 4.0)
+        }
+        return defaultASSPlayRes
+    }
+
     public var edgeInsets: EdgeInsets {
         var edgeInsets = EdgeInsets()
         if verticalAlign == .bottom {
-            edgeInsets.bottom = verticalMargin
+            edgeInsets.bottom = verticalMargin.isFinite ? max(0, verticalMargin) : 0
         } else if verticalAlign == .top {
-            edgeInsets.top = verticalMargin
+            edgeInsets.top = verticalMargin.isFinite ? max(0, verticalMargin) : 0
         }
         if horizontalAlign == .leading {
-            edgeInsets.leading = leftMargin
+            edgeInsets.leading = leftMargin.isFinite ? max(0, leftMargin) : 0
         }
         if horizontalAlign == .trailing {
-            edgeInsets.trailing = rightMargin
+            edgeInsets.trailing = rightMargin.isFinite ? max(0, rightMargin) : 0
         }
         return edgeInsets
     }
 
+    /// Parses ASS v4+ numpad alignment (`1`..`9`), e.g. `[V4+ Styles]` `Alignment` or `\an1`..`\an9`.
     public mutating func ass(alignment: String?) {
-        switch alignment {
+        switch alignment?.trimmingCharacters(in: .whitespaces) {
         case "1":
             verticalAlign = .bottom
             horizontalAlign = .leading
@@ -90,6 +146,41 @@ public struct TextPosition {
             horizontalAlign = .center
         case "9":
             verticalAlign = .top
+            horizontalAlign = .trailing
+        default:
+            break
+        }
+    }
+
+    /// Parses legacy SSA v4 alignment (`1`..`3`, `5`..`7`, `9`..`11`), e.g. `[V4 Styles]` `Alignment` or `\a1`..`\a11`.
+    public mutating func ssa(alignment: String?) {
+        switch alignment?.trimmingCharacters(in: .whitespaces) {
+        case "1":
+            verticalAlign = .bottom
+            horizontalAlign = .leading
+        case "2":
+            verticalAlign = .bottom
+            horizontalAlign = .center
+        case "3":
+            verticalAlign = .bottom
+            horizontalAlign = .trailing
+        case "5":
+            verticalAlign = .top
+            horizontalAlign = .leading
+        case "6":
+            verticalAlign = .top
+            horizontalAlign = .center
+        case "7":
+            verticalAlign = .top
+            horizontalAlign = .trailing
+        case "9":
+            verticalAlign = .center
+            horizontalAlign = .leading
+        case "10":
+            verticalAlign = .center
+            horizontalAlign = .center
+        case "11":
+            verticalAlign = .center
             horizontalAlign = .trailing
         default:
             break

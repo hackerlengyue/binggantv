@@ -3,6 +3,7 @@ import CoreMedia
 import Foundation
 import Libavformat
 import Libavutil
+import SwiftUI
 import Testing
 @testable import KSPlayer
 
@@ -1445,6 +1446,431 @@ extension SubtitleReliabilityTests {
             variant2Cues.contains { $0.2?.contains("HELLO CC") == true && abs($0.0 - 5.1) < 0.05 },
             "Variant 2 must continue decoding CEA-608 into the selected shared track: \(variant2Cues)"
         )
+    }
+
+    @Test func assStyleDialogueMarginsInlineAlignmentsAndPlayRes() throws {
+        let source = """
+        \u{FEFF}[Script Info]
+        ; Leading comment line
+        ScriptType: v4.00+
+        PlayResX: 1920
+        PlayResY: 1080
+
+        [Aegisub Project Garbage]
+        Last Style Storage: Default
+
+        [V4+ Styles]
+        Format: Name, Fontname, Fontsize, PrimaryColour, Alignment, MarginL, MarginR, MarginV
+        Style: Default,Helvetica,48,&H00FFFFFF,2,20,25,30
+        Style: TopSign,Helvetica,40,&H0000FFFF,8,40,45,50
+
+        [Events]
+        Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+        Dialogue: 0,0:00:01.00,0:00:02.00,TopSign,,0,0,0,,Inherited top
+        Dialogue: 0,0:00:02.00,0:00:03.00,*TopSign,,80,0,90,,Star style override
+        Dialogue: 0,0:00:03.00,0:00:04.00,Unknown,,45,55,65,,Orphan margins
+        Dialogue: 0,0:00:04.00,0:00:05.00,Default,,0,0,0,,{\\an1}AN1
+        Dialogue: 0,0:00:05.00,0:00:06.00,Default,,0,0,0,,{\\an2}AN2
+        Dialogue: 0,0:00:06.00,0:00:07.00,Default,,0,0,0,,{\\an3}AN3
+        Dialogue: 0,0:00:07.00,0:00:08.00,Default,,0,0,0,,{\\an4}AN4
+        Dialogue: 0,0:00:08.00,0:00:09.00,Default,,0,0,0,,{\\an5}AN5
+        Dialogue: 0,0:00:09.00,0:00:10.00,Default,,0,0,0,,{\\an6}AN6
+        Dialogue: 0,0:00:10.00,0:00:11.00,Default,,0,0,0,,{\\an7}AN7
+        Dialogue: 0,0:00:11.00,0:00:12.00,Default,,0,0,0,,{\\an8 }AN8
+        Dialogue: 0,0:00:12.00,0:00:13.00,Default,,0,0,0,,Trailing{\\an9}
+        Dialogue: 0,0:00:13.00,0:00:14.00,TopSign,,0,0,0,,{\\an1}Reset{\\an0} back
+        Dialogue: 0,0:00:14.00,0:00:15.00,Default,,0,0,0,,{\\a6\\alpha&H80&}Legacy top
+        Dialogue: 0,0:00:15.00,0:00:16.00,Default,,0,0,0,,{\\a11}Legacy mid right
+        Dialogue: 0,0:00:16.00,0:00:17.00,Default,,0,0,0,,{\\an7}{\\pos(320,180)}Positioned
+        Dialogue: 0,0:00:17.00,0:00:18.00,Default,,0,0,0,,{\\pos(NaN,10)}Plain after
+        """
+        let subtitle = KSSubtitle()
+        try subtitle.parse(data: Data(source.utf8))
+        #expect(subtitle.parts.count == 17)
+
+        let expectedPlayRes = CGSize(width: 1920, height: 1080)
+        for part in subtitle.parts {
+            #expect(part.textPosition?.playRes == expectedPlayRes)
+        }
+
+        // 0: Inherited from TopSign
+        let p0 = try #require(subtitle.parts[0].textPosition)
+        #expect(p0.verticalAlign == .top && p0.horizontalAlign == .center)
+        #expect(p0.leftMargin == 40 && p0.rightMargin == 45 && p0.verticalMargin == 50)
+
+        // 1: *TopSign resolves to TopSign; non-zero Dialogue MarginL/MarginV override while 0 MarginR inherits
+        let p1 = try #require(subtitle.parts[1].textPosition)
+        #expect(p1.verticalAlign == .top && p1.horizontalAlign == .center)
+        #expect(p1.leftMargin == 80 && p1.rightMargin == 45 && p1.verticalMargin == 90)
+
+        // 2: Unknown style still preserves Dialogue margins
+        let p2 = try #require(subtitle.parts[2].textPosition)
+        #expect(p2.verticalAlign == .bottom && p2.horizontalAlign == .center)
+        #expect(p2.leftMargin == 45 && p2.rightMargin == 55 && p2.verticalMargin == 65)
+
+        // 3..11: All nine `\an1`..`\an9` alignments (including trailing space and trailing block)
+        let expectedGrid: [(VerticalAlignment, HorizontalAlignment)] = [
+            (.bottom, .leading), (.bottom, .center), (.bottom, .trailing),
+            (.center, .leading), (.center, .center), (.center, .trailing),
+            (.top, .leading), (.top, .center), (.top, .trailing),
+        ]
+        for (offset, expected) in expectedGrid.enumerated() {
+            let pos = try #require(subtitle.parts[3 + offset].textPosition)
+            #expect(pos.verticalAlign == expected.0 && pos.horizontalAlign == expected.1)
+        }
+        #expect(subtitle.parts[11].text?.string == "Trailing")
+
+        // 12: `\an0` resets back to TopSign's style alignment (`.top, .center`)
+        let p12 = try #require(subtitle.parts[12].textPosition)
+        #expect(p12.verticalAlign == .top && p12.horizontalAlign == .center)
+
+        // 13..14: Legacy `\a6` (top-center) ignoring `\alpha`, and `\a11` (center-trailing)
+        let p13 = try #require(subtitle.parts[13].textPosition)
+        #expect(p13.verticalAlign == .top && p13.horizontalAlign == .center)
+        let p14 = try #require(subtitle.parts[14].textPosition)
+        #expect(p14.verticalAlign == .center && p14.horizontalAlign == .trailing)
+
+        // 15: `\an7\pos(320,180)`
+        let p15 = try #require(subtitle.parts[15].textPosition)
+        #expect(p15.verticalAlign == .top && p15.horizontalAlign == .leading)
+        #expect(p15.pos == CGPoint(x: 320, y: 180))
+
+        // 16: No cross-cue leakage from prior `\an7`/`\pos`, and non-finite `\pos` rejected
+        let p16 = try #require(subtitle.parts[16].textPosition)
+        #expect(p16.verticalAlign == .bottom && p16.horizontalAlign == .center)
+        #expect(p16.leftMargin == 20 && p16.rightMargin == 25 && p16.verticalMargin == 30)
+        #expect(p16.pos == nil)
+    }
+
+    @Test func ssaV4StylesMapLegacyAlignmentValues() throws {
+        let source = """
+        [Script Info]
+        ScriptType: v4.00
+        PlayResX: 640
+        PlayResY: 480
+        [V4 Styles]
+        Format: Name, Alignment, MarginL, MarginR, MarginV
+        Style: TopLeft,5,12,14,16
+        Style: TopCenter,6,12,14,16
+        Style: TopRight,7,12,14,16
+        Style: MidLeft,9,12,14,16
+        Style: MidCenter,10,12,14,16
+        Style: MidRight,11,12,14,16
+        [Events]
+        Format: Marked, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+        Dialogue: Marked=0,0:00:01.00,0:00:02.00,TopLeft,,0,0,0,,A
+        Dialogue: Marked=0,0:00:02.00,0:00:03.00,TopCenter,,0,0,0,,B
+        Dialogue: Marked=0,0:00:03.00,0:00:04.00,TopRight,,0,0,0,,C
+        Dialogue: Marked=0,0:00:04.00,0:00:05.00,MidLeft,,0,0,0,,D
+        Dialogue: Marked=0,0:00:05.00,0:00:06.00,MidCenter,,0,0,0,,E
+        Dialogue: Marked=0,0:00:06.00,0:00:07.00,MidRight,,0,0,0,,F
+        """
+        let subtitle = KSSubtitle()
+        try subtitle.parse(data: Data(source.utf8))
+        let expected: [(VerticalAlignment, HorizontalAlignment)] = [
+            (.top, .leading), (.top, .center), (.top, .trailing),
+            (.center, .leading), (.center, .center), (.center, .trailing),
+        ]
+        #expect(subtitle.parts.count == expected.count)
+        for (part, align) in zip(subtitle.parts, expected) {
+            let pos = try #require(part.textPosition)
+            #expect(pos.verticalAlign == align.0 && pos.horizontalAlign == align.1)
+            #expect(pos.playRes == CGSize(width: 640, height: 480))
+        }
+    }
+
+    @Test func subtitleDecodePropagatesASSTextPositionFromFFmpegHeaderAndPackets() throws {
+        // Include a trailing NUL inside `extradata_size` to verify `decodeHeader`
+        // trims NUL bytes and keeps `eventKeys` ("Text") intact.
+        let headerString = """
+        [Script Info]
+        ScriptType: v4.00+
+        PlayResX: 1920
+        PlayResY: 1080
+
+        [V4+ Styles]
+        Format: Name, Fontname, Fontsize, PrimaryColour, Alignment, MarginL, MarginR, MarginV
+        Style: Default,Helvetica,48,&H00FFFFFF,2,30,30,40
+        Style: TopTitle,Helvetica,54,&H0000FFFF,8,60,60,70
+
+        [Events]
+        Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+        """
+        var headerBytes = Array(headerString.utf8)
+        headerBytes.append(0)
+
+        let extradata = try #require(av_mallocz(headerBytes.count + Int(AV_INPUT_BUFFER_PADDING_SIZE)))
+            .assumingMemoryBound(to: UInt8.self)
+        headerBytes.withUnsafeBufferPointer { buf in
+            if let base = buf.baseAddress {
+                extradata.update(from: base, count: buf.count)
+            }
+        }
+        var parameters = AVCodecParameters()
+        parameters.codec_type = AVMEDIA_TYPE_SUBTITLE
+        parameters.codec_id = AV_CODEC_ID_ASS
+        parameters.extradata = extradata
+        parameters.extradata_size = Int32(headerBytes.count)
+        defer { av_free(extradata) }
+
+        let track = try #require(FFmpegAssetTrack(codecpar: parameters))
+        track.timebase = Timebase(num: 1, den: 1000)
+        let decoder = SubtitleDecode(assetTrack: track, options: KSOptions())
+        defer { decoder.shutdown() }
+
+        func decodeASS(_ line: String, at seconds: TimeInterval) throws -> SubtitlePart {
+            let packet = Packet()
+            let core = try #require(packet.corePacket)
+            let bytes = Array(line.utf8)
+            try #require(av_new_packet(core, Int32(bytes.count)) == 0)
+            let dst = try #require(core.pointee.data)
+            bytes.withUnsafeBufferPointer { buf in
+                if let base = buf.baseAddress {
+                    dst.update(from: base, count: buf.count)
+                }
+            }
+            core.pointee.pts = Int64((seconds * 1000).rounded())
+            core.pointee.dts = core.pointee.pts
+            core.pointee.duration = 1000
+            packet.assetTrack = track
+            var decoded: SubtitleFrame?
+            decoder.decodeFrame(from: packet) { result in
+                decoded = try? result.get() as? SubtitleFrame
+            }
+            return try #require(decoded).part
+        }
+
+        let topPart = try decodeASS("0,0,TopTitle,,0,0,0,,Opening Title", at: 1.0)
+        #expect(topPart.text?.string == "Opening Title")
+        #expect(topPart.textPosition?.verticalAlign == .top)
+        #expect(topPart.textPosition?.horizontalAlign == .center)
+        #expect(topPart.textPosition?.leftMargin == 60)
+        #expect(topPart.textPosition?.rightMargin == 60)
+        #expect(topPart.textPosition?.verticalMargin == 70)
+        #expect(topPart.textPosition?.playRes == CGSize(width: 1920, height: 1080))
+
+        let overridePart = try decodeASS("1,0,Default,,15,90,55,,{\\an3}Right Footnote", at: 2.0)
+        #expect(overridePart.text?.string == "Right Footnote")
+        #expect(overridePart.textPosition?.verticalAlign == .bottom)
+        #expect(overridePart.textPosition?.horizontalAlign == .trailing)
+        #expect(overridePart.textPosition?.leftMargin == 15)
+        #expect(overridePart.textPosition?.rightMargin == 90)
+        #expect(overridePart.textPosition?.verticalMargin == 55)
+        #expect(overridePart.textPosition?.playRes == CGSize(width: 1920, height: 1080))
+
+        // Verify no alignment or margin state leaks into the subsequent Default cue.
+        let defaultPart = try decodeASS("2,0,Default,,0,0,0,,Back to Default", at: 3.0)
+        #expect(defaultPart.text?.string == "Back to Default")
+        #expect(defaultPart.textPosition?.verticalAlign == .bottom)
+        #expect(defaultPart.textPosition?.horizontalAlign == .center)
+        #expect(defaultPart.textPosition?.leftMargin == 30)
+        #expect(defaultPart.textPosition?.rightMargin == 30)
+        #expect(defaultPart.textPosition?.verticalMargin == 40)
+        #expect(defaultPart.textPosition?.playRes == CGSize(width: 1920, height: 1080))
+
+        // Verify FFmpeg ASS packet Layer field is preserved.
+        let layeredPart = try decodeASS("3,7,TopTitle,,0,0,0,,{\\pos(960,540)}Foreground", at: 4.0)
+        #expect(layeredPart.text?.string == "Foreground")
+        #expect(layeredPart.textPosition?.layer == 7)
+        #expect(layeredPart.textPosition?.pos == CGPoint(x: 960, y: 540))
+    }
+
+    @Test func assOmittedPlayResResolvesDefault384x288And4To3() throws {
+        // 1. Only PlayResY: 288 -> 384x288.
+        let onlyY = KSSubtitle()
+        try onlyY.parse(data: Data("""
+        [Script Info]
+        ScriptType: v4.00+
+        PlayResY: 288
+        [Events]
+        Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+        Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,{\\pos(192,144)}Center
+        """.utf8))
+        #expect(onlyY.parts.first?.textPosition?.playRes == CGSize(width: 384, height: 288))
+
+        // 2. Only PlayResX: 640 -> 640x480.
+        let onlyX = KSSubtitle()
+        try onlyX.parse(data: Data("""
+        [Script Info]
+        ScriptType: v4.00+
+        PlayResX: 640
+        [Events]
+        Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+        Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,OnlyX
+        """.utf8))
+        #expect(onlyX.parts.first?.textPosition?.playRes == CGSize(width: 640, height: 480))
+
+        // 3. Neither PlayResX nor PlayResY -> default 384x288.
+        let neither = KSSubtitle()
+        try neither.parse(data: Data("""
+        [Script Info]
+        ScriptType: v4.00+
+        [Events]
+        Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+        Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,NoPlayRes
+        """.utf8))
+        #expect(neither.parts.first?.textPosition?.playRes == CGSize(width: 384, height: 288))
+    }
+
+    @Test func assCaseInsensitiveFormatKeysParseStylesEventsAndFFmpegHeader() throws {
+        // Lowercase `[V4+ Styles]` and `[Events]` format keys.
+        let lowerASS = KSSubtitle()
+        try lowerASS.parse(data: Data("""
+        [Script Info]
+        ScriptType: v4.00+
+        playresx: 1280
+        playresy: 720
+        [V4+ Styles]
+        format: name, fontname, fontsize, primarycolour, bold, alignment, marginl, marginr, marginv
+        Style: TopSign,Courier,32,&H0000FFFF,1,9,24,36,48
+        [Events]
+        format: layer, start, end, style, name, marginl, marginr, marginv, effect, text
+        Dialogue: 4,0:00:01.00,0:00:02.50,TopSign,,0,0,0,,Lowercase keys
+        Dialogue: 2,0:00:01.00,0:00:02.50,TopSign,,12,0,0,,Same start second
+        """.utf8))
+        #expect(lowerASS.parts.count == 2)
+        // Equal-start cues preserve script arrival order (stable sort).
+        #expect(lowerASS.parts.map { $0.text?.string } == ["Lowercase keys", "Same start second"])
+
+        let first = try #require(lowerASS.parts.first)
+        #expect(first.start == 1.0 && first.end == 2.5)
+        let firstPos = try #require(first.textPosition)
+        #expect(firstPos.layer == 4)
+        #expect(firstPos.verticalAlign == .top && firstPos.horizontalAlign == .trailing)
+        #expect(firstPos.leftMargin == 24 && firstPos.rightMargin == 36 && firstPos.verticalMargin == 48)
+        #expect(firstPos.playRes == CGSize(width: 1280, height: 720))
+        let font = try #require(first.text?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
+        #expect(font.fontName.contains("Courier"))
+        #expect(font.pointSize == 32)
+        #expect(font.fontDescriptor.symbolicTraits.contains(.bold))
+
+        let secondPos = try #require(lowerASS.parts[1].textPosition)
+        #expect(secondPos.layer == 2)
+        #expect(secondPos.leftMargin == 12 && secondPos.rightMargin == 36 && secondPos.verticalMargin == 48)
+
+        // Legacy `[V4 Styles]` with uppercase format keys.
+        let upperSSA = KSSubtitle()
+        try upperSSA.parse(data: Data("""
+        [Script Info]
+        ScriptType: v4.00
+        [V4 Styles]
+        FORMAT: NAME, ALIGNMENT, MARGINL, MARGINR, MARGINV
+        Style: Default,6,15,20,25
+        [Events]
+        FORMAT: MARKED, START, END, STYLE, TEXT
+        Dialogue: Marked=0,0:00:02.00,0:00:03.00,Default,Legacy Upper
+        """.utf8))
+        let legacyPart = try #require(upperSSA.parts.first)
+        #expect(legacyPart.text?.string == "Legacy Upper")
+        #expect(legacyPart.textPosition?.verticalAlign == .top)
+        #expect(legacyPart.textPosition?.horizontalAlign == .center)
+        #expect(legacyPart.textPosition?.leftMargin == 15)
+        #expect(legacyPart.textPosition?.rightMargin == 20)
+        #expect(legacyPart.textPosition?.verticalMargin == 25)
+
+        // Direct `[String: String].parseASSStyle` works with both lowercase and PascalCase keys.
+        let directLower = [
+            "fontname": "Helvetica",
+            "fontsize": "22",
+            "bold": "-1",
+            "alignment": "7",
+            "marginl": "18",
+            "marginr": "22",
+            "marginv": "26",
+        ].parseASSStyle()
+        #expect((directLower.attrs[.font] as? NSFont)?.pointSize == 22)
+        #expect((directLower.attrs[.font] as? NSFont)?.fontDescriptor.symbolicTraits.contains(.bold) == true)
+        #expect(directLower.textPosition.verticalAlign == .top)
+        #expect(directLower.textPosition.horizontalAlign == .leading)
+        #expect(directLower.textPosition.leftMargin == 18)
+        #expect(directLower.textPosition.rightMargin == 22)
+        #expect(directLower.textPosition.verticalMargin == 26)
+
+        // FFmpeg `SubtitleDecode` header with lowercase `[Events] format:`.
+        let headerString = """
+        [Script Info]
+        ScriptType: v4.00+
+        PlayResX: 1920
+        PlayResY: 1080
+        [V4+ Styles]
+        format: name, alignment, marginl, marginr, marginv
+        Style: Default,8,40,50,60
+        [Events]
+        format: layer, start, end, style, name, marginl, marginr, marginv, effect, text
+        """
+        let headerBytes = Array(headerString.utf8)
+        let extradata = try #require(av_mallocz(headerBytes.count + Int(AV_INPUT_BUFFER_PADDING_SIZE)))
+            .assumingMemoryBound(to: UInt8.self)
+        headerBytes.withUnsafeBufferPointer { buf in
+            if let base = buf.baseAddress {
+                extradata.update(from: base, count: buf.count)
+            }
+        }
+        var parameters = AVCodecParameters()
+        parameters.codec_type = AVMEDIA_TYPE_SUBTITLE
+        parameters.codec_id = AV_CODEC_ID_ASS
+        parameters.extradata = extradata
+        parameters.extradata_size = Int32(headerBytes.count)
+        defer { av_free(extradata) }
+
+        let track = try #require(FFmpegAssetTrack(codecpar: parameters))
+        track.timebase = Timebase(num: 1, den: 1000)
+        let decoder = SubtitleDecode(assetTrack: track, options: KSOptions())
+        defer { decoder.shutdown() }
+
+        let packet = Packet()
+        let core = try #require(packet.corePacket)
+        let lineBytes = Array("0,3,Default,,0,0,0,,Decoded Lowercase".utf8)
+        try #require(av_new_packet(core, Int32(lineBytes.count)) == 0)
+        let dst = try #require(core.pointee.data)
+        lineBytes.withUnsafeBufferPointer { buf in
+            if let base = buf.baseAddress {
+                dst.update(from: base, count: buf.count)
+            }
+        }
+        core.pointee.pts = 1000
+        core.pointee.dts = 1000
+        core.pointee.duration = 1000
+        packet.assetTrack = track
+        var decoded: SubtitleFrame?
+        decoder.decodeFrame(from: packet) { result in
+            decoded = try? result.get() as? SubtitleFrame
+        }
+        let decodedPart = try #require(decoded).part
+        #expect(decodedPart.text?.string == "Decoded Lowercase")
+        #expect(decodedPart.textPosition?.layer == 3)
+        #expect(decodedPart.textPosition?.verticalAlign == .top)
+        #expect(decodedPart.textPosition?.leftMargin == 40)
+    }
+
+    @Test func assMissingStyleFallsBackToScriptDefaultStyle() throws {
+        for defaultStyleName in ["Default", "*Default", "default"] {
+            let subtitle = KSSubtitle()
+            try subtitle.parse(data: Data("""
+            [Script Info]
+            ScriptType: v4.00+
+            PlayResX: 1920
+            PlayResY: 1080
+            [V4+ Styles]
+            Format: Name, Fontname, Fontsize, PrimaryColour, Bold, Alignment, MarginL, MarginR, MarginV
+            Style: \(defaultStyleName),Courier,36,&H0000FFFF,1,9,32,44,56
+            [Events]
+            Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+            Dialogue: 0,0:00:01.00,0:00:02.00,MissingStyle,,0,0,0,,Fallback missing
+            Dialogue: 0,0:00:02.00,0:00:03.00,,,0,0,0,,Fallback empty
+            """.utf8))
+            #expect(subtitle.parts.count == 2)
+            for part in subtitle.parts {
+                let pos = try #require(part.textPosition)
+                #expect(pos.verticalAlign == .top && pos.horizontalAlign == .trailing)
+                #expect(pos.leftMargin == 32 && pos.rightMargin == 44 && pos.verticalMargin == 56)
+                let font = try #require(part.text?.attribute(.font, at: 0, effectiveRange: nil) as? NSFont)
+                #expect(font.fontName.contains("Courier"))
+                #expect(font.pointSize == 36)
+                #expect(font.fontDescriptor.symbolicTraits.contains(.bold))
+                #expect(part.text?.attribute(.foregroundColor, at: 0, effectiveRange: nil) != nil)
+            }
+        }
     }
 }
 

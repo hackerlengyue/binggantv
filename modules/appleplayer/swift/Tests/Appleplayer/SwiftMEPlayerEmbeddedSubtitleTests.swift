@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import CoreImage
 import os
+import SwiftUI
 import Testing
 @testable import Appleplayer
 @testable import KSPlayer
@@ -886,6 +887,658 @@ struct SwiftMEPlayerEmbeddedSubtitleTests {
         sharedCC.subtitle?.outputRenderQueue.push(SubtitleFrame(part: variantCue, timebase: sharedCC.timebase))
         view.player(layer: layer, currentTime: 4.2, totalTime: 10)
         #expect(!overlay.isHidden && label.stringValue == "VARIANT 2 CC")
+    }
+
+    @Test func embeddedTextSubtitleRespectsAlignmentMarginsPlayResAndResize() throws {
+        let overlay = EmbeddedSubtitleView(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
+        overlay.updateVideoPresentation(videoSize: CGSize(width: 1920, height: 1080), contentMode: .scaleAspectFit)
+
+        // 16:9 video in 800x600 container => letterboxed displayedVideoRect is (0, 75, 800, 450).
+        let playRes = CGSize(width: 1920, height: 1080)
+        func showCue(
+            _ text: String,
+            vertical: VerticalAlignment,
+            horizontal: HorizontalAlignment,
+            marginL: CGFloat = 192,
+            marginR: CGFloat = 96,
+            marginV: CGFloat = 108,
+            pos: CGPoint? = nil,
+            playRes: CGSize? = playRes
+        ) throws -> NSTextField {
+            let cue = SubtitlePart(1.0, 2.0, attributedString: NSAttributedString(string: text))
+            cue.textPosition = TextPosition(
+                verticalAlign: vertical,
+                horizontalAlign: horizontal,
+                leftMargin: marginL,
+                rightMargin: marginR,
+                verticalMargin: marginV,
+                playRes: playRes,
+                pos: pos
+            )
+            overlay.clear()
+            overlay.update(track: StaticSubtitleTrack(parts: [cue]), time: 1.5)
+            overlay.layoutSubtreeIfNeeded()
+            let visibleLabels = overlay.subviews.compactMap { $0 as? NSTextField }.filter { !$0.isHidden }
+            #expect(visibleLabels.count == 1)
+            return try #require(visibleLabels.first)
+        }
+
+        // Top-left (\an7): x = 0 + 192*(800/1920) = 80; maxY = 525 - 108*(450/1080) = 480.
+        let topLeft = try showCue("Top Left", vertical: .top, horizontal: .leading)
+        #expect(topLeft.alignment == .left)
+        #expect(abs(topLeft.frame.minX - 80) < 0.5)
+        #expect(abs(topLeft.frame.maxY - 480) < 0.5)
+
+        // Top-center (\an8): centered inside [80, 760] => midX = 420; maxY = 480.
+        let topCenter = try showCue("Top Center", vertical: .top, horizontal: .center)
+        let topCenterFrame = topCenter.frame
+        #expect(topCenter.alignment == .center)
+        #expect(abs(topCenterFrame.midX - 420) < 1.0)
+        #expect(abs(topCenterFrame.maxY - 480) < 0.5)
+
+        // Top-right (\an9): maxX = 800 - 96*(800/1920) = 760; maxY = 480.
+        let topRight = try showCue("Top Right", vertical: .top, horizontal: .trailing)
+        #expect(topRight.alignment == .right)
+        #expect(abs(topRight.frame.maxX - 760) < 0.5)
+        #expect(abs(topRight.frame.maxY - 480) < 0.5)
+
+        // Middle-center (\an5): midY = 75 + 450/2 = 300; centered horizontally with symmetric margins.
+        let midCenter = try showCue("Mid Center", vertical: .center, horizontal: .center, marginL: 96, marginR: 96)
+        let midCenterFrame = midCenter.frame
+        #expect(midCenter.alignment == .center)
+        #expect(abs(midCenterFrame.midX - 400) < 1.0)
+        #expect(abs(midCenterFrame.midY - 300) < 1.0)
+
+        // Bottom-right (\an3): maxX = 760; minY = 75 + 45 = 120 (inside video rect, not letterbox).
+        let bottomRight = try showCue("Bottom Right", vertical: .bottom, horizontal: .trailing)
+        let bottomRightFrame = bottomRight.frame
+        #expect(bottomRight.alignment == .right)
+        #expect(abs(bottomRightFrame.maxX - 760) < 0.5)
+        #expect(abs(bottomRightFrame.minY - 120) < 0.5)
+
+        // Vertical ordering across top > center > bottom inside displayed video rect.
+        #expect(topCenterFrame.minY > midCenterFrame.maxY)
+        #expect(midCenterFrame.minY > bottomRightFrame.maxY)
+
+        // Resize to pillarboxed 1200x450 => displayedVideoRect is (200, 0, 800, 450).
+        let resized = try showCue("Pillarbox Left", vertical: .top, horizontal: .leading)
+        overlay.setFrameSize(NSSize(width: 1200, height: 450))
+        overlay.layoutSubtreeIfNeeded()
+        #expect(abs(resized.frame.minX - 280) < 0.5)
+        #expect(abs(resized.frame.maxY - 405) < 0.5)
+
+        // Resize to smaller letterboxed 400x400 => displayedVideoRect is (0, 87.5, 400, 225).
+        // PlayRes margins scale down proportionally (left=40, topMargin=22.5 => maxY=290).
+        overlay.setFrameSize(NSSize(width: 400, height: 400))
+        overlay.layoutSubtreeIfNeeded()
+        #expect(abs(resized.frame.minX - 40) < 0.5)
+        #expect(abs(resized.frame.maxY - 290) < 0.5)
+
+        // Portrait video in Aspect Fill inside a landscape container:
+        // - ASS margin cues map against the full displayed video rect (cropped by clipsToBounds),
+        // - plain non-ASS cues (textPosition == nil) stay inside the visible viewport bounds.
+        overlay.setFrameSize(NSSize(width: 800, height: 450))
+        overlay.updateVideoPresentation(videoSize: CGSize(width: 1080, height: 1920), contentMode: .scaleAspectFill)
+        let uncroppedPortrait = EmbeddedSubtitleView.displayedVideoRect(
+            in: overlay.bounds,
+            videoSize: CGSize(width: 1080, height: 1920),
+            contentMode: .scaleAspectFill
+        )
+        let aspectFillTop = try showCue("Fill Top", vertical: .top, horizontal: .center, marginL: 0, marginR: 0, marginV: 54)
+        let expectedFillTopMaxY = uncroppedPortrait.maxY - 54.0 * (uncroppedPortrait.height / 1080.0)
+        #expect(abs(aspectFillTop.frame.maxY - expectedFillTopMaxY) < 0.5)
+        #expect(overlay.layer?.masksToBounds == true)
+        if #available(macOS 14.0, *) {
+            #expect((overlay.value(forKey: "clipsToBounds") as? Bool) == true)
+        }
+
+        let plainCue = SubtitlePart(1.0, 2.0, attributedString: NSAttributedString(string: "Plain SRT"))
+        overlay.clear()
+        overlay.update(track: StaticSubtitleTrack(parts: [plainCue]), time: 1.5)
+        overlay.layoutSubtreeIfNeeded()
+        let plainLabel = try #require(overlay.subviews.compactMap { $0 as? NSTextField }.first { !$0.isHidden })
+        #expect(overlay.bounds.contains(plainLabel.frame))
+
+        // Extreme horizontal margins keep readable width within the video rect, while
+        // scaled ASS vertical margin is preserved verbatim (finite, clipped by clipsToBounds).
+        overlay.updateVideoPresentation(videoSize: CGSize(width: 1920, height: 1080), contentMode: .scaleAspectFit)
+        let extreme = try showCue(
+            "Clamped",
+            vertical: .bottom,
+            horizontal: .leading,
+            marginL: 4096,
+            marginR: 4096,
+            marginV: 4096,
+            playRes: nil
+        )
+        #expect(extreme.frame.origin.x.isFinite && extreme.frame.origin.y.isFinite)
+        #expect(extreme.frame.minX >= overlay.bounds.minX && extreme.frame.maxX <= overlay.bounds.maxX)
+        #expect(abs(extreme.frame.minY - (4096.0 * 450.0 / 288.0)) < 0.5)
+        #expect(extreme.frame.width > 0 && extreme.frame.height > 0)
+
+        // Explicit `\an7\pos(38, 243)` on 384x288 (FFmpeg CEA-608 layout) lands near bottom-left, not top-left.
+        overlay.updateVideoPresentation(videoSize: CGSize(width: 640, height: 360), contentMode: .scaleAspectFit)
+        overlay.setFrameSize(NSSize(width: 640, height: 360))
+        let posCue = try showCue(
+            "HELLO CC",
+            vertical: .top,
+            horizontal: .leading,
+            marginL: 10,
+            marginR: 10,
+            marginV: 10,
+            pos: CGPoint(x: 38, y: 243),
+            playRes: CGSize(width: 384, height: 288)
+        )
+        #expect(overlay.bounds.contains(posCue.frame))
+        #expect(posCue.frame.maxY < overlay.bounds.midY, "CEA-608 \\an7\\pos(38,243) must sit near the bottom, not top")
+        #expect(abs(posCue.frame.minX - (38.0 * 640.0 / 384.0)) < 1.0)
+    }
+
+    @Test func embeddedTextSubtitlesSupportSimultaneousRegionsStackingAndClear() throws {
+        let overlay = EmbeddedSubtitleView(frame: NSRect(x: 0, y: 0, width: 800, height: 450))
+        overlay.updateVideoPresentation(videoSize: CGSize(width: 1920, height: 1080), contentMode: .scaleAspectFit)
+        let playRes = CGSize(width: 1920, height: 1080)
+
+        let topTitle = SubtitlePart(1.0, 2.5, attributedString: NSAttributedString(string: "Chapter One"))
+        topTitle.textPosition = TextPosition(verticalAlign: .top, horizontalAlign: .center, leftMargin: 40, rightMargin: 40, verticalMargin: 54, playRes: playRes)
+
+        let topRightSign = SubtitlePart(1.0, 2.5, attributedString: NSAttributedString(string: "TOKYO"))
+        topRightSign.textPosition = TextPosition(verticalAlign: .top, horizontalAlign: .trailing, leftMargin: 40, rightMargin: 96, verticalMargin: 54, playRes: playRes)
+
+        let bottomPos = TextPosition(verticalAlign: .bottom, horizontalAlign: .center, leftMargin: 40, rightMargin: 40, verticalMargin: 54, playRes: playRes)
+        let dialog1 = SubtitlePart(1.0, 2.5, attributedString: NSAttributedString(string: "First line"))
+        dialog1.textPosition = bottomPos
+        let dialog2 = SubtitlePart(1.0, 2.5, attributedString: NSAttributedString(string: "Second line"))
+        dialog2.textPosition = bottomPos
+
+        let track = StaticSubtitleTrack(parts: [topTitle, topRightSign, dialog1, dialog2])
+        overlay.update(track: track, time: 1.5)
+        overlay.layoutSubtreeIfNeeded()
+
+        let visibleLabels = overlay.subviews.compactMap { $0 as? NSTextField }.filter { !$0.isHidden }
+        #expect(visibleLabels.count == 3, "Matching-position dialogue cues should stack into one label while distinct positions stay separate")
+
+        let titleLabel = try #require(visibleLabels.first { $0.stringValue == "Chapter One" })
+        let signLabel = try #require(visibleLabels.first { $0.stringValue == "TOKYO" })
+        let dialogLabel = try #require(visibleLabels.first { $0.stringValue == "First line\nSecond line" })
+
+        #expect(titleLabel.alignment == .center)
+        #expect(signLabel.alignment == .right)
+        #expect(dialogLabel.alignment == .center)
+
+        #expect(overlay.bounds.contains(titleLabel.frame))
+        #expect(overlay.bounds.contains(signLabel.frame))
+        #expect(overlay.bounds.contains(dialogLabel.frame))
+        #expect(titleLabel.frame.minY > dialogLabel.frame.maxY)
+        #expect(signLabel.frame.minX > titleLabel.frame.maxX)
+        #expect(!titleLabel.frame.intersects(dialogLabel.frame))
+        #expect(!titleLabel.frame.intersects(signLabel.frame))
+        #expect(!signLabel.frame.intersects(dialogLabel.frame))
+
+        // Distinct bottom margins that would otherwise collide are separated vertically.
+        let lowA = SubtitlePart(4.0, 5.0, attributedString: NSAttributedString(string: "Bottom A"))
+        lowA.textPosition = TextPosition(verticalAlign: .bottom, horizontalAlign: .center, verticalMargin: 10)
+        let lowB = SubtitlePart(4.0, 5.0, attributedString: NSAttributedString(string: "Bottom B"))
+        lowB.textPosition = TextPosition(verticalAlign: .bottom, horizontalAlign: .center, verticalMargin: 14)
+        overlay.clear()
+        overlay.update(track: StaticSubtitleTrack(parts: [lowA, lowB]), time: 4.5)
+        overlay.layoutSubtreeIfNeeded()
+        let stackedLabels = overlay.subviews.compactMap { $0 as? NSTextField }.filter { !$0.isHidden }
+        #expect(stackedLabels.count == 2)
+        #expect(!stackedLabels[0].frame.intersects(stackedLabels[1].frame))
+        #expect(overlay.bounds.contains(stackedLabels[0].frame))
+        #expect(overlay.bounds.contains(stackedLabels[1].frame))
+
+        // Expiration and clear hide overlay and reset all pooled labels.
+        overlay.update(track: StaticSubtitleTrack(parts: [lowA, lowB]), time: 6.0)
+        #expect(overlay.isHidden)
+        for field in overlay.subviews.compactMap({ $0 as? NSTextField }) {
+            #expect(field.isHidden && field.stringValue.isEmpty && field.frame == .zero)
+        }
+    }
+
+    @Test func positionedEmbeddedSubtitlesFollowPiPAndClearOnDeselectAndClose() async throws {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 640, height: 360),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let inlineBounds = try #require(window.contentView).bounds
+        let view = ApplePlayerView(frame: inlineBounds)
+        window.contentView = view
+        defer {
+            try? view.close()
+            window.close()
+        }
+        try view.open(req: request(engine: "ksplayer"))
+        let layer = try #require(view.playerLayer)
+        let player = try #require(layer.player as? KSMEPlayer)
+        let renderer = try #require(player.videoOutput)
+        layer.prepareToPlay()
+        try await waitFor("PiP to become available") { view.snapshot().piPSupported }
+
+        let overlay = try #require(view.subviews.compactMap { $0 as? EmbeddedSubtitleView }.first)
+        let track = try #require(player.tracks(mediaType: .subtitle).first as? FFmpegAssetTrack)
+        let decoder = try #require(track.subtitle)
+        view.selectSubtitleTrack(trackID: Int(track.trackID))
+        try await waitFor("subtitle selection seek") { player.playbackState != .seeking }
+
+        let playRes = CGSize(width: 1920, height: 1080)
+        func pushPositionedPair() {
+            let top = SubtitlePart(1.2, 1.9, attributedString: NSAttributedString(string: "Top Sign"))
+            top.textPosition = TextPosition(verticalAlign: .top, horizontalAlign: .center, verticalMargin: 60, playRes: playRes)
+            let bottom = SubtitlePart(1.2, 1.9, attributedString: NSAttributedString(string: "Bottom Dialogue"))
+            bottom.textPosition = TextPosition(verticalAlign: .bottom, horizontalAlign: .center, verticalMargin: 60, playRes: playRes)
+            decoder.outputRenderQueue.push(SubtitleFrame(part: top, timebase: track.timebase))
+            decoder.outputRenderQueue.push(SubtitleFrame(part: bottom, timebase: track.timebase))
+            view.player(layer: layer, currentTime: 1.4, totalTime: 2.0)
+            view.layoutSubtreeIfNeeded()
+        }
+
+        pushPositionedPair()
+        #expect(!overlay.isHidden)
+        let inlineLabels = overlay.subviews.compactMap { $0 as? NSTextField }.filter { !$0.isHidden }
+        #expect(inlineLabels.count == 2)
+        let inlineTop = try #require(inlineLabels.first { $0.stringValue == "Top Sign" })
+        let inlineBottom = try #require(inlineLabels.first { $0.stringValue == "Bottom Dialogue" })
+        #expect(inlineTop.frame.minY > inlineBottom.frame.maxY)
+        #expect(overlay.bounds.contains(inlineTop.frame) && overlay.bounds.contains(inlineBottom.frame))
+
+        // Enter PiP and resize: both positioned cues stay upright, separated, and inside PiP bounds.
+        try view.togglePictureInPicture()
+        let panel = try #require(renderer.window as? PictureInPicturePanel)
+        let content = try #require(panel.contentView)
+        panel.setContentSize(NSSize(width: 320, height: 180))
+        content.layoutSubtreeIfNeeded()
+        #expect(overlay.superview === content)
+        #expect(CATransform3DIsIdentity(overlay.layer?.transform ?? CATransform3DIdentity))
+        #expect(inlineTop.frame.minY > inlineBottom.frame.maxY)
+        #expect(overlay.bounds.contains(inlineTop.frame) && overlay.bounds.contains(inlineBottom.frame))
+
+        // Close PiP -> restores inline layout cleanly.
+        panel.close()
+        view.layoutSubtreeIfNeeded()
+        #expect(overlay.superview === view)
+        #expect(inlineTop.frame.minY > inlineBottom.frame.maxY)
+
+        // Deselect subtitle track clears all positioned labels.
+        view.selectSubtitleTrack(trackID: -1)
+        #expect(overlay.isHidden)
+        for field in overlay.subviews.compactMap({ $0 as? NSTextField }) {
+            #expect(field.isHidden && field.stringValue.isEmpty)
+        }
+
+        // Re-select, show cues, then close player -> detaches and clears all labels.
+        view.selectSubtitleTrack(trackID: Int(track.trackID))
+        try await waitFor("re-select seek") { player.playbackState != .seeking }
+        pushPositionedPair()
+        #expect(!overlay.isHidden)
+        try view.close()
+        #expect(overlay.superview == nil && overlay.isHidden)
+        for field in overlay.subviews.compactMap({ $0 as? NSTextField }) {
+            #expect(field.isHidden && field.stringValue.isEmpty)
+        }
+    }
+
+    @Test func embeddedASSSubtitlesMapThroughFullDisplayedVideoRectAndClipAtBounds() throws {
+        // 1. Aspect-Fill horizontal cropping: 16:9 video in 4:3 container (640x480)
+        //    has full displayedVideoRect = (-106.6667, 0, 853.3333, 480).
+        let cropBounds = CGRect(x: 0, y: 0, width: 640, height: 480)
+        let videoSize = CGSize(width: 1920, height: 1080)
+        let playRes = CGSize(width: 1920, height: 1080)
+        let fullVideoRect = EmbeddedSubtitleView.displayedVideoRect(
+            in: cropBounds,
+            videoSize: videoSize,
+            contentMode: .scaleAspectFill
+        )
+        let expectedX480 = fullVideoRect.minX + 480.0 * (fullVideoRect.width / 1920.0)
+        let expectedY540 = fullVideoRect.maxY - 540.0 * (fullVideoRect.height / 1080.0)
+
+        let posPlacement = EmbeddedSubtitleView.textPlacement(
+            textPosition: TextPosition(
+                verticalAlign: .top,
+                horizontalAlign: .leading,
+                playRes: playRes,
+                pos: CGPoint(x: 480, y: 540)
+            ),
+            measuredSize: { _ in CGSize(width: 100, height: 30) },
+            in: cropBounds,
+            videoSize: videoSize,
+            contentMode: .scaleAspectFill
+        )
+        #expect(abs(posPlacement.frame.minX - expectedX480) < 0.01)
+        #expect(abs(posPlacement.frame.maxY - expectedY540) < 0.01)
+
+        let marginPlacement = EmbeddedSubtitleView.textPlacement(
+            textPosition: TextPosition(
+                verticalAlign: .top,
+                horizontalAlign: .leading,
+                leftMargin: 480,
+                rightMargin: 0,
+                verticalMargin: 540,
+                playRes: playRes
+            ),
+            measuredSize: { _ in CGSize(width: 100, height: 30) },
+            in: cropBounds,
+            videoSize: videoSize,
+            contentMode: .scaleAspectFill
+        )
+        #expect(abs(marginPlacement.frame.minX - expectedX480) < 0.01)
+        #expect(abs(marginPlacement.frame.maxY - expectedY540) < 0.01)
+
+        // 2. Non-zero safeAreaInsets must not distort ASS placement, while plain
+        //    non-ASS cues still stay clear of safeAreaInsets.
+        let hdBounds = CGRect(x: 0, y: 0, width: 1280, height: 720)
+        let insets = NSEdgeInsets(top: 40, left: 20, bottom: 30, right: 20)
+        let assMarginPos = TextPosition(
+            verticalAlign: .top,
+            horizontalAlign: .center,
+            leftMargin: 96,
+            rightMargin: 96,
+            verticalMargin: 108,
+            playRes: playRes
+        )
+        let assPosZero = EmbeddedSubtitleView.textPlacement(
+            textPosition: assMarginPos,
+            measuredSize: { _ in CGSize(width: 200, height: 32) },
+            in: hdBounds,
+            safeAreaInsets: NSEdgeInsets(),
+            videoSize: videoSize,
+            contentMode: .scaleAspectFit
+        )
+        let assPosInset = EmbeddedSubtitleView.textPlacement(
+            textPosition: assMarginPos,
+            measuredSize: { _ in CGSize(width: 200, height: 32) },
+            in: hdBounds,
+            safeAreaInsets: insets,
+            videoSize: videoSize,
+            contentMode: .scaleAspectFit
+        )
+        #expect(assPosZero.frame == assPosInset.frame)
+        #expect(abs(assPosInset.frame.maxY - (720.0 - 72.0)) < 0.01)
+
+        let plainInset = EmbeddedSubtitleView.textPlacement(
+            textPosition: nil,
+            measuredSize: { _ in CGSize(width: 200, height: 32) },
+            in: hdBounds,
+            safeAreaInsets: insets,
+            videoSize: videoSize,
+            contentMode: .scaleAspectFit
+        )
+        #expect(plainInset.frame.minY >= insets.bottom + 12.0 - 0.01)
+    }
+
+    @Test func explicitPosPreservesAuthoredAnchorWithoutRewrappingOrClamping() throws {
+        let bounds = CGRect(x: 0, y: 0, width: 800, height: 450)
+        let videoSize = CGSize(width: 1920, height: 1080)
+        let playRes = CGSize(width: 1920, height: 1080)
+
+        // Near right edge (anchorX = 780, 20pt from right edge): must measure at
+        // unconstrained intrinsic width, not shrink to 20pt or clamp back inside bounds.
+        var measuredAvailableWidth: CGFloat = 0
+        let nearRight = EmbeddedSubtitleView.textPlacement(
+            textPosition: TextPosition(
+                verticalAlign: .top,
+                horizontalAlign: .leading,
+                playRes: playRes,
+                pos: CGPoint(x: 1872, y: 108)
+            ),
+            measuredSize: { availableWidth in
+                measuredAvailableWidth = availableWidth
+                return CGSize(width: 220, height: 30)
+            },
+            in: bounds,
+            videoSize: videoSize,
+            contentMode: .scaleAspectFit
+        )
+        #expect(measuredAvailableWidth == .greatestFiniteMagnitude)
+        #expect(abs(nearRight.frame.minX - 780) < 0.01)
+        #expect(abs(nearRight.frame.width - 220) < 0.01)
+        #expect(nearRight.frame.maxX > bounds.maxX)
+
+        // Completely off-edge anchors stay at their authored off-edge coordinates
+        // (left, right, top, bottom) and never snap onto viewport edges.
+        let offRight = EmbeddedSubtitleView.textPlacement(
+            textPosition: TextPosition(verticalAlign: .top, horizontalAlign: .leading, playRes: playRes, pos: CGPoint(x: 2160, y: 108)),
+            measuredSize: { _ in CGSize(width: 120, height: 30) },
+            in: bounds,
+            videoSize: videoSize,
+            contentMode: .scaleAspectFit
+        )
+        #expect(abs(offRight.frame.minX - 900) < 0.01)
+
+        let offLeft = EmbeddedSubtitleView.textPlacement(
+            textPosition: TextPosition(verticalAlign: .top, horizontalAlign: .trailing, playRes: playRes, pos: CGPoint(x: -120, y: 108)),
+            measuredSize: { _ in CGSize(width: 120, height: 30) },
+            in: bounds,
+            videoSize: videoSize,
+            contentMode: .scaleAspectFit
+        )
+        #expect(abs(offLeft.frame.maxX - (-50)) < 0.01)
+
+        let offTop = EmbeddedSubtitleView.textPlacement(
+            textPosition: TextPosition(verticalAlign: .top, horizontalAlign: .center, playRes: playRes, pos: CGPoint(x: 960, y: -108)),
+            measuredSize: { _ in CGSize(width: 120, height: 30) },
+            in: bounds,
+            videoSize: videoSize,
+            contentMode: .scaleAspectFit
+        )
+        #expect(abs(offTop.frame.maxY - 495) < 0.01)
+
+        let offBottom = EmbeddedSubtitleView.textPlacement(
+            textPosition: TextPosition(verticalAlign: .bottom, horizontalAlign: .center, playRes: playRes, pos: CGPoint(x: 960, y: 1200)),
+            measuredSize: { _ in CGSize(width: 120, height: 30) },
+            in: bounds,
+            videoSize: videoSize,
+            contentMode: .scaleAspectFit
+        )
+        #expect(abs(offBottom.frame.minY - (-50)) < 0.01)
+
+        // End-to-end label measurement check on EmbeddedSubtitleView: a near-edge
+        // left-aligned cue must not wrap more lines than the same text centered.
+        let overlay = EmbeddedSubtitleView(frame: bounds)
+        overlay.updateVideoPresentation(videoSize: videoSize, contentMode: .scaleAspectFit)
+        let sample = "Long sign text near right edge"
+
+        let centeredCue = SubtitlePart(1.0, 2.0, attributedString: NSAttributedString(string: sample))
+        centeredCue.textPosition = TextPosition(verticalAlign: .top, horizontalAlign: .leading, playRes: playRes, pos: CGPoint(x: 240, y: 108))
+        overlay.update(track: StaticSubtitleTrack(parts: [centeredCue]), time: 1.5)
+        overlay.layoutSubtreeIfNeeded()
+        let centeredFrame = try #require(overlay.subviews.compactMap { $0 as? NSTextField }.first { !$0.isHidden }).frame
+
+        let edgeCue = SubtitlePart(1.0, 2.0, attributedString: NSAttributedString(string: sample))
+        edgeCue.textPosition = TextPosition(verticalAlign: .top, horizontalAlign: .leading, playRes: playRes, pos: CGPoint(x: 1872, y: 108))
+        overlay.clear()
+        overlay.update(track: StaticSubtitleTrack(parts: [edgeCue]), time: 1.5)
+        overlay.layoutSubtreeIfNeeded()
+        let edgeFrame = try #require(overlay.subviews.compactMap { $0 as? NSTextField }.first { !$0.isHidden }).frame
+
+        #expect(abs(edgeFrame.width - centeredFrame.width) < 1.0)
+        #expect(abs(edgeFrame.height - centeredFrame.height) < 1.0)
+        #expect(abs(edgeFrame.minX - 780) < 0.5)
+        #expect(edgeFrame.maxX > bounds.maxX)
+
+        // An explicit `\pos` cue whose line is wider than `videoRect.width` (with an
+        // authored `\n`) must keep its intrinsic line width and 2-line height rather
+        // than wrapping at `videoRect.width`.
+        let narrowBounds = CGRect(x: 0, y: 0, width: 240, height: 135)
+        let narrowOverlay = EmbeddedSubtitleView(frame: narrowBounds)
+        narrowOverlay.updateVideoPresentation(videoSize: videoSize, contentMode: .scaleAspectFit)
+
+        let wideLine = "This explicit positioned banner line is intentionally much wider than 240pt"
+        let singleWideCue = SubtitlePart(1.0, 2.0, attributedString: NSAttributedString(string: wideLine))
+        singleWideCue.textPosition = TextPosition(verticalAlign: .top, horizontalAlign: .leading, playRes: playRes, pos: CGPoint(x: 0, y: 0))
+        narrowOverlay.update(track: StaticSubtitleTrack(parts: [singleWideCue]), time: 1.5)
+        narrowOverlay.layoutSubtreeIfNeeded()
+        let singleWideFrame = try #require(narrowOverlay.subviews.compactMap { $0 as? NSTextField }.first { !$0.isHidden }).frame
+        #expect(singleWideFrame.width > narrowBounds.width * 2, "Explicit \\pos cue wider than videoRect.width must not wrap at videoRect.width")
+        #expect(abs(singleWideFrame.height - centeredFrame.height) < 1.0, "Wide single-line \\pos cue must stay 1 line tall")
+
+        let twoLineWideCue = SubtitlePart(1.0, 2.0, attributedString: NSAttributedString(string: "\(wideLine)\nSecond line"))
+        twoLineWideCue.textPosition = TextPosition(verticalAlign: .top, horizontalAlign: .leading, playRes: playRes, pos: CGPoint(x: 0, y: 0))
+        narrowOverlay.clear()
+        narrowOverlay.update(track: StaticSubtitleTrack(parts: [twoLineWideCue]), time: 1.5)
+        narrowOverlay.layoutSubtreeIfNeeded()
+        let twoLineWideFrame = try #require(narrowOverlay.subviews.compactMap { $0 as? NSTextField }.first { !$0.isHidden }).frame
+        #expect(abs(twoLineWideFrame.width - singleWideFrame.width) < 1.0, "Two-line \\pos cue must keep the intrinsic width of its widest line")
+        #expect(twoLineWideFrame.height > singleWideFrame.height * 1.5, "Authored \\n line break must remain 2 lines tall")
+        #expect(twoLineWideFrame.height < singleWideFrame.height * 2.5, "Wide line before \\n must not wrap into extra lines")
+    }
+
+    @Test func assVerticalMarginIsPreservedVerbatimWhenExceedingRemainingHeight() throws {
+        // 80pt scaled top margin + 40pt cue height in a 100pt video rect must keep
+        // the exact 80pt top margin (frame.maxY == 20, frame.origin.y == -20) instead
+        // of shrinking to a 60pt margin; clipsToBounds handles viewport overflow.
+        let bounds = CGRect(x: 0, y: 0, width: 200, height: 100)
+        let videoSize = CGSize(width: 200, height: 100)
+        let playRes = CGSize(width: 200, height: 100)
+
+        let topOverflow = EmbeddedSubtitleView.textPlacement(
+            textPosition: TextPosition(
+                verticalAlign: .top,
+                horizontalAlign: .center,
+                leftMargin: 0,
+                rightMargin: 0,
+                verticalMargin: 80,
+                playRes: playRes
+            ),
+            measuredSize: { _ in CGSize(width: 100, height: 40) },
+            in: bounds,
+            videoSize: videoSize,
+            contentMode: .scaleAspectFit
+        )
+        #expect(abs(topOverflow.frame.maxY - 20) < 0.01)
+        #expect(abs(topOverflow.frame.origin.y - (-20)) < 0.01)
+        #expect(abs(topOverflow.frame.height - 40) < 0.01)
+
+        // Symmetric bottom-aligned cue with 80pt scaled bottom margin + 40pt height.
+        let bottomOverflow = EmbeddedSubtitleView.textPlacement(
+            textPosition: TextPosition(
+                verticalAlign: .bottom,
+                horizontalAlign: .center,
+                leftMargin: 0,
+                rightMargin: 0,
+                verticalMargin: 80,
+                playRes: playRes
+            ),
+            measuredSize: { _ in CGSize(width: 100, height: 40) },
+            in: bounds,
+            videoSize: videoSize,
+            contentMode: .scaleAspectFit
+        )
+        #expect(abs(bottomOverflow.frame.minY - 80) < 0.01)
+        #expect(abs(bottomOverflow.frame.maxY - 120) < 0.01)
+        #expect(abs(bottomOverflow.frame.height - 40) < 0.01)
+    }
+
+    @Test func omittedASSPlayResResolvesDefault384x288And4To3Scaling() throws {
+        let bounds = CGRect(x: 0, y: 0, width: 1280, height: 720)
+        let videoSize = CGSize(width: 1280, height: 720)
+
+        #expect(EmbeddedSubtitleView.resolvedASSPlayRes(nil) == CGSize(width: 384, height: 288))
+        #expect(EmbeddedSubtitleView.resolvedASSPlayRes(CGSize(width: 0, height: 0)) == CGSize(width: 384, height: 288))
+        #expect(EmbeddedSubtitleView.resolvedASSPlayRes(CGSize(width: 0, height: 288)) == CGSize(width: 384, height: 288))
+        #expect(EmbeddedSubtitleView.resolvedASSPlayRes(CGSize(width: 384, height: 0)) == CGSize(width: 384, height: 288))
+        #expect(EmbeddedSubtitleView.resolvedASSPlayRes(CGSize(width: 640, height: 0)) == CGSize(width: 640, height: 480))
+        #expect(EmbeddedSubtitleView.resolvedASSPlayRes(CGSize(width: 0, height: 720)) == CGSize(width: 960, height: 720))
+
+        // Only PlayResY: 288 => resolved 384x288 => \pos(192, 144) lands at exact center (640, 360), not x=480.
+        for playRes in [CGSize(width: 0, height: 288), CGSize(width: 384, height: 0), nil] as [CGSize?] {
+            let placement = EmbeddedSubtitleView.textPlacement(
+                textPosition: TextPosition(
+                    verticalAlign: .center,
+                    horizontalAlign: .center,
+                    playRes: playRes,
+                    pos: CGPoint(x: 192, y: 144)
+                ),
+                measuredSize: { _ in CGSize(width: 100, height: 40) },
+                in: bounds,
+                videoSize: videoSize,
+                contentMode: .scaleAspectFit
+            )
+            #expect(abs(placement.frame.midX - 640) < 0.01)
+            #expect(abs(placement.frame.midY - 360) < 0.01)
+        }
+
+        // Omitted PlayRes also scales ASS margins against 384x288 (not 1:1).
+        let marginPlacement = EmbeddedSubtitleView.textPlacement(
+            textPosition: TextPosition(
+                verticalAlign: .top,
+                horizontalAlign: .leading,
+                leftMargin: 38.4,
+                rightMargin: 0,
+                verticalMargin: 28.8,
+                playRes: nil
+            ),
+            measuredSize: { _ in CGSize(width: 100, height: 30) },
+            in: bounds,
+            videoSize: videoSize,
+            contentMode: .scaleAspectFit
+        )
+        #expect(abs(marginPlacement.frame.minX - 128) < 0.01)
+        #expect(abs(marginPlacement.frame.maxY - (720 - 72)) < 0.01)
+    }
+
+    @Test func simultaneousExplicitPosCuesStaySeparateInLayerOrderWithoutOverlapShift() throws {
+        let overlay = EmbeddedSubtitleView(frame: NSRect(x: 0, y: 0, width: 800, height: 450))
+        overlay.updateVideoPresentation(videoSize: CGSize(width: 1920, height: 1080), contentMode: .scaleAspectFit)
+        let playRes = CGSize(width: 1920, height: 1080)
+        let anchor = CGPoint(x: 960, y: 540)
+
+        let topLayer = SubtitlePart(1.0, 2.5, attributedString: NSAttributedString(string: "Top Layer"))
+        topLayer.textPosition = TextPosition(verticalAlign: .center, horizontalAlign: .center, playRes: playRes, pos: anchor, layer: 5)
+
+        let baseLayerA = SubtitlePart(1.0, 2.5, attributedString: NSAttributedString(string: "Base Glow"))
+        baseLayerA.textPosition = TextPosition(verticalAlign: .center, horizontalAlign: .center, playRes: playRes, pos: anchor, layer: 1)
+
+        let baseLayerB = SubtitlePart(1.0, 2.5, attributedString: NSAttributedString(string: "Mid Fill"))
+        baseLayerB.textPosition = TextPosition(verticalAlign: .center, horizontalAlign: .center, playRes: playRes, pos: anchor, layer: 1)
+
+        // Margin-positioned cue at center must not be pushed away by explicit `\pos` cues.
+        let centerMargin = SubtitlePart(1.0, 2.5, attributedString: NSAttributedString(string: "Center Margin"))
+        centerMargin.textPosition = TextPosition(verticalAlign: .center, horizontalAlign: .center, playRes: playRes, layer: 0)
+
+        overlay.update(track: StaticSubtitleTrack(parts: [topLayer, baseLayerA, baseLayerB, centerMargin]), time: 1.5)
+        overlay.layoutSubtreeIfNeeded()
+
+        let visibleLabels = overlay.subviews.compactMap { $0 as? NSTextField }.filter { !$0.isHidden }
+        #expect(visibleLabels.count == 4, "Identical \\pos cues must never merge with newlines")
+
+        let marginLabel = try #require(visibleLabels.first { $0.stringValue == "Center Margin" })
+        let glowLabel = try #require(visibleLabels.first { $0.stringValue == "Base Glow" })
+        let fillLabel = try #require(visibleLabels.first { $0.stringValue == "Mid Fill" })
+        let topLabel = try #require(visibleLabels.first { $0.stringValue == "Top Layer" })
+
+        // All four stay centered at (400, 225) without overlap shifting.
+        for label in [marginLabel, glowLabel, fillLabel, topLabel] {
+            #expect(abs(label.frame.midX - 400) < 1.0)
+            #expect(abs(label.frame.midY - 225) < 1.0)
+        }
+
+        // Subview z-order strictly follows ascending ASS Layer (and arrival order within a layer).
+        let idxMargin = try #require(overlay.subviews.firstIndex { $0 === marginLabel })
+        let idxGlow = try #require(overlay.subviews.firstIndex { $0 === glowLabel })
+        let idxFill = try #require(overlay.subviews.firstIndex { $0 === fillLabel })
+        let idxTop = try #require(overlay.subviews.firstIndex { $0 === topLabel })
+        #expect(idxMargin < idxGlow)
+        #expect(idxGlow < idxFill)
+        #expect(idxFill < idxTop)
+
+        // Pooled label reuse across frames also preserves ascending Layer z-order.
+        let highFirst = SubtitlePart(3.0, 4.0, attributedString: NSAttributedString(string: "Layer Ten"))
+        highFirst.textPosition = TextPosition(verticalAlign: .center, horizontalAlign: .center, playRes: playRes, pos: anchor, layer: 10)
+        let lowSecond = SubtitlePart(3.0, 4.0, attributedString: NSAttributedString(string: "Layer Two"))
+        lowSecond.textPosition = TextPosition(verticalAlign: .center, horizontalAlign: .center, playRes: playRes, pos: anchor, layer: 2)
+
+        overlay.update(track: StaticSubtitleTrack(parts: [highFirst, lowSecond]), time: 3.5)
+        overlay.layoutSubtreeIfNeeded()
+
+        let reusedVisible = overlay.subviews.compactMap { $0 as? NSTextField }.filter { !$0.isHidden }
+        #expect(reusedVisible.count == 2)
+        let lowLabel = try #require(reusedVisible.first { $0.stringValue == "Layer Two" })
+        let highLabel = try #require(reusedVisible.first { $0.stringValue == "Layer Ten" })
+        let idxLow = try #require(overlay.subviews.firstIndex { $0 === lowLabel })
+        let idxHigh = try #require(overlay.subviews.firstIndex { $0 === highLabel })
+        #expect(idxLow < idxHigh)
     }
 
     private func request(url: String? = nil, engine: String, rate: Double = 0.5) -> OpenRequest {

@@ -35,76 +35,170 @@ public extension KSParseProtocol {
             }
             guard scanner.currentIndex > start else { break }
         }
-        groups = groups.mergeSortBottomUp { $0 < $1 }
+        groups = groups.enumerated().sorted { lhs, rhs in
+            if lhs.element.start != rhs.element.start {
+                return lhs.element.start < rhs.element.start
+            }
+            return lhs.offset < rhs.offset
+        }.map(\.element)
         return groups
     }
 }
 
 public class AssParse: KSParseProtocol {
+    private enum Section {
+        case scriptInfo
+        case v4PlusStyles
+        case v4Styles
+        case events
+        case other
+    }
+
     private var styleMap = [String: ASSStyle]()
-    private static let defaultEventKeys = ["Layer", "Start", "End", "Style", "Name", "MarginL", "MarginR", "MarginV", "Effect", "Text"]
+    private static let defaultEventKeys = ["layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text"]
     private var eventKeys = defaultEventKeys
+    private var playResSize: CGSize?
 
     public func canParse(scanner: Scanner) -> Bool {
         styleMap.removeAll()
         eventKeys = Self.defaultEventKeys
+        playResSize = nil
+
+        let wasCaseSensitive = scanner.caseSensitive
+        scanner.caseSensitive = false
+        defer { scanner.caseSensitive = wasCaseSensitive }
+
+        _ = scanner.scanString("\u{FEFF}")
         guard scanner.scanString("[Script Info]") != nil else {
             return false
         }
 
+        var section: Section = .scriptInfo
         var styleKeys: [String] = []
-        while !scanner.isAtEnd {
-            let start = scanner.currentIndex
-            let line = scanner.scanSubtitleLine().trimmingCharacters(in: .whitespaces)
-            guard scanner.currentIndex > start else { return false }
-            if line.lowercased() == "[events]" {
-                break
-            }
-            if line.lowercased().hasPrefix("format:") {
-                styleKeys = line.dropFirst("Format:".count).components(separatedBy: ",")
-                    .map { $0.trimmingCharacters(in: .whitespaces) }
-                break
-            }
-        }
-        guard !styleKeys.isEmpty || !scanner.isAtEnd else { return false }
+        var playResX: CGFloat = 0
+        var playResY: CGFloat = 0
+        var sawStyleFormat = false
+        var sawEventFormat = false
+        var sawEventLine = false
 
         while !scanner.isAtEnd {
             let start = scanner.currentIndex
             let line = scanner.scanSubtitleLine().trimmingCharacters(in: .whitespaces)
-            guard scanner.currentIndex > start else { return false }
-            let lowercasedLine = line.lowercased()
-            if lowercasedLine.hasPrefix("style:") {
-                let values = line.dropFirst("Style:".count).components(separatedBy: ",")
-                guard let name = values.first?.trimmingCharacters(in: .whitespaces), !name.isEmpty else {
-                    continue
-                }
-                var fields: [String: String] = [:]
-                for (key, value) in zip(styleKeys.dropFirst(), values.dropFirst()) {
-                    fields[key] = value.trimmingCharacters(in: .whitespaces)
-                }
-                styleMap[name] = fields.parseASSStyle()
-            } else if lowercasedLine == "[events]" || line.isEmpty {
+            guard scanner.currentIndex > start else { break }
+            if line.isEmpty || line.hasPrefix(";") {
                 continue
-            } else if lowercasedLine.hasPrefix("format:") {
-                let keys = line.dropFirst("Format:".count).components(separatedBy: ",")
-                    .map { $0.trimmingCharacters(in: .whitespaces) }
-                guard let firstKey = keys.first, !firstKey.isEmpty else { return false }
-                eventKeys = keys
-                break
-            } else if lowercasedLine.hasPrefix("dialogue:") {
-                scanner.currentIndex = start
-                break
+            }
+            let lowercasedLine = line.lowercased()
+            if line.hasPrefix("["), line.hasSuffix("]") {
+                switch lowercasedLine {
+                case "[script info]":
+                    section = .scriptInfo
+                case "[v4+ styles]":
+                    section = .v4PlusStyles
+                case "[v4 styles]":
+                    section = .v4Styles
+                case "[events]":
+                    section = .events
+                default:
+                    section = .other
+                }
+                continue
+            }
+
+            switch section {
+            case .scriptInfo:
+                if lowercasedLine.hasPrefix("playresx:"),
+                   let value = assPlayRes(String(line.dropFirst("PlayResX:".count)))
+                {
+                    playResX = value
+                } else if lowercasedLine.hasPrefix("playresy:"),
+                          let value = assPlayRes(String(line.dropFirst("PlayResY:".count)))
+                {
+                    playResY = value
+                }
+            case .v4PlusStyles, .v4Styles:
+                if lowercasedLine.hasPrefix("format:") {
+                    styleKeys = line.dropFirst("Format:".count).components(separatedBy: ",")
+                        .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+                    if let first = styleKeys.first, !first.isEmpty {
+                        sawStyleFormat = true
+                    }
+                } else if lowercasedLine.hasPrefix("style:") {
+                    let values = line.dropFirst("Style:".count).components(separatedBy: ",")
+                    var fields: [String: String] = [:]
+                    for (key, value) in zip(styleKeys, values) where !key.isEmpty {
+                        fields[key] = value.trimmingCharacters(in: .whitespaces)
+                    }
+                    guard let name = fields["name"] ?? values.first?.trimmingCharacters(in: .whitespaces), !name.isEmpty else {
+                        continue
+                    }
+                    styleMap[name] = fields.parseASSStyle(legacySSA: section == .v4Styles)
+                }
+            case .events:
+                if lowercasedLine.hasPrefix("format:") {
+                    let keys = line.dropFirst("Format:".count).components(separatedBy: ",")
+                        .map { $0.trimmingCharacters(in: .whitespaces).lowercased() }
+                    guard let firstKey = keys.first, !firstKey.isEmpty else { return false }
+                    eventKeys = keys
+                    sawEventFormat = true
+                    playResSize = TextPosition.resolvedASSPlayRes(CGSize(width: playResX, height: playResY))
+                    return true
+                } else if lowercasedLine.hasPrefix("dialogue:") ||
+                    lowercasedLine.hasPrefix("comment:") ||
+                    lowercasedLine.hasPrefix("picture:") ||
+                    lowercasedLine.hasPrefix("sound:") ||
+                    lowercasedLine.hasPrefix("movie:") ||
+                    lowercasedLine.hasPrefix("command:")
+                {
+                    scanner.currentIndex = start
+                    sawEventLine = true
+                    playResSize = TextPosition.resolvedASSPlayRes(CGSize(width: playResX, height: playResY))
+                    return true
+                }
+            case .other:
+                continue
             }
         }
-        return true
+        playResSize = TextPosition.resolvedASSPlayRes(CGSize(width: playResX, height: playResY))
+        return sawStyleFormat || sawEventFormat || sawEventLine
     }
 
-    // FFmpeg ASS rectangles omit the Dialogue prefix and packet timestamps.
+    private func lookupStyle(named name: String) -> ASSStyle? {
+        if let exact = styleMap[name] {
+            return exact
+        }
+        let stripped = name.hasPrefix("*") ? String(name.dropFirst()) : name
+        if let exactStripped = styleMap[stripped] {
+            return exactStripped
+        }
+        if let exactStarred = styleMap["*\(stripped)"] {
+            return exactStarred
+        }
+        return styleMap.first { entry in
+            let keyStripped = entry.key.hasPrefix("*") ? String(entry.key.dropFirst()) : entry.key
+            return keyStripped.caseInsensitiveCompare(stripped) == .orderedSame
+        }?.value
+    }
+
+    private func resolveStyle(named rawName: String?) -> ASSStyle? {
+        if let name = rawName?.trimmingCharacters(in: .whitespaces), !name.isEmpty,
+           let matched = lookupStyle(named: name)
+        {
+            return matched
+        }
+        return lookupStyle(named: "Default")
+    }
+
+    // FFmpeg ASS rectangles omit the Dialogue prefix and packet timestamps,
+    // replacing Start/End with a leading ReadOrder field.
     public func parsePart(scanner: Scanner) -> SubtitlePart? {
         var line = scanner.scanSubtitleLine().drop(while: { $0.isWhitespace })
+        guard !line.isEmpty else { return nil }
         let isDialogue = line.prefix("Dialogue:".count).lowercased() == "dialogue:"
         if isDialogue {
             line = line.dropFirst("Dialogue:".count)
+        } else if line.hasPrefix(";") || line.hasPrefix("[") {
+            return nil
         } else if let colon = line.firstIndex(of: ":"),
                   !line[..<colon].isEmpty,
                   line[..<colon].allSatisfy({ $0.isLetter })
@@ -114,7 +208,13 @@ public class AssParse: KSParseProtocol {
             // at t=0; only Dialogue (and prefix-free libass rectangles) render.
             return nil
         }
-        let keys = isDialogue ? eventKeys : eventKeys.enumerated().compactMap { $0.offset == 1 ? nil : $0.element }
+        let keys: [String]
+        if isDialogue {
+            keys = eventKeys
+        } else {
+            let filtered = eventKeys.filter { $0 != "start" && $0 != "end" }
+            keys = ["readorder"] + filtered
+        }
         guard !keys.isEmpty else { return nil }
         let values = line.split(separator: ",", maxSplits: keys.count - 1, omittingEmptySubsequences: false)
         var dic = [String: String]()
@@ -123,7 +223,7 @@ public class AssParse: KSParseProtocol {
         }
         let start: TimeInterval
         let end: TimeInterval
-        if let startString = dic["Start"], let endString = dic["End"] {
+        if let startString = dic["start"], let endString = dic["end"] {
             start = startString.parseDuration()
             end = endString.parseDuration()
         } else {
@@ -136,22 +236,28 @@ public class AssParse: KSParseProtocol {
         }
         var attributes: [NSAttributedString.Key: Any]?
         var textPosition: TextPosition
-        if let style = dic["Style"], let assStyle = styleMap[style] {
+        if let assStyle = resolveStyle(named: dic["style"]) {
             attributes = assStyle.attrs
             textPosition = assStyle.textPosition
-            if let marginL = assMargin(dic["MarginL"], inheritsOnZero: true) {
-                textPosition.leftMargin = marginL
-            }
-            if let marginR = assMargin(dic["MarginR"], inheritsOnZero: true) {
-                textPosition.rightMargin = marginR
-            }
-            if let marginV = assMargin(dic["MarginV"], inheritsOnZero: true) {
-                textPosition.verticalMargin = marginV
-            }
         } else {
             textPosition = TextPosition()
         }
-        guard var text = dic["Text"] else {
+        textPosition.playRes = TextPosition.resolvedASSPlayRes(playResSize)
+        if let layerRaw = dic["layer"]?.trimmingCharacters(in: .whitespaces),
+           let layer = Int(layerRaw)
+        {
+            textPosition.layer = layer
+        }
+        if let marginL = assMargin(dic["marginl"], inheritsOnZero: true) {
+            textPosition.leftMargin = marginL
+        }
+        if let marginR = assMargin(dic["marginr"], inheritsOnZero: true) {
+            textPosition.rightMargin = marginR
+        }
+        if let marginV = assMargin(dic["marginv"], inheritsOnZero: true) {
+            textPosition.verticalMargin = marginV
+        }
+        guard var text = dic["text"] else {
             return nil
         }
         text = text.replacingOccurrences(of: "\\N", with: "\n")
@@ -172,13 +278,23 @@ private func assFontSize(_ size: Double) -> CGFloat? {
     return CGFloat(min(256, max(6, size)))
 }
 
+private func assPlayRes(_ value: String?) -> CGFloat? {
+    guard let raw = value?.trimmingCharacters(in: .whitespaces),
+          let size = Double(raw),
+          size.isFinite, size > 0
+    else {
+        return nil
+    }
+    return CGFloat(min(16384, max(1, size)))
+}
+
 private func assClamped(_ value: Double?, to range: ClosedRange<Double>) -> CGFloat? {
     guard let value, value.isFinite else { return nil }
     return CGFloat(min(range.upperBound, max(range.lowerBound, value)))
 }
 
 private func assMargin(_ value: String?, inheritsOnZero: Bool = false) -> CGFloat? {
-    let margin = value.flatMap(Double.init)
+    let margin = value.map { $0.trimmingCharacters(in: .whitespaces) }.flatMap(Double.init)
     if inheritsOnZero, margin == 0 { return nil }
     return assClamped(margin, to: 0 ... 4096)
 }
@@ -218,6 +334,7 @@ extension String {
         let lineCodes = splitStyle()
         let attributedStr = NSMutableAttributedString()
         var attributed = attributed ?? [:]
+        let baseAlignment = (textPosition.verticalAlign, textPosition.horizontalAlign)
         // Track active bold independently of the resolved font so `\fn` changes
         // preserve inherited bold from the base style or an earlier `\b1`.
         var activeBold: Bool? = ((attributed[.font] as? UIFont)?.fontDescriptor.symbolicTraits.contains(.traitBold) == true) ? true : nil
@@ -227,6 +344,7 @@ extension String {
                     attributes: &attributed,
                     style: lineCode.1,
                     textPosition: &textPosition,
+                    baseAlignment: baseAlignment,
                     activeBold: &activeBold
                 )
             )
@@ -262,18 +380,30 @@ extension String {
             }
             guard scanner.currentIndex > start else { break }
         }
+        if let style {
+            // Trailing override blocks (e.g. `Hello{\an8}`) carry line-level tags
+            // such as alignment or `\pos` even with no text following them.
+            result.append(("", style))
+        }
         return result
     }
 
     func parseStyle(attributes: inout [NSAttributedString.Key: Any], style: String?, textPosition: inout TextPosition) -> NSAttributedString {
         var activeBold: Bool? = ((attributes[.font] as? UIFont)?.fontDescriptor.symbolicTraits.contains(.traitBold) == true) ? true : nil
-        return parseStyle(attributes: &attributes, style: style, textPosition: &textPosition, activeBold: &activeBold)
+        return parseStyle(
+            attributes: &attributes,
+            style: style,
+            textPosition: &textPosition,
+            baseAlignment: (textPosition.verticalAlign, textPosition.horizontalAlign),
+            activeBold: &activeBold
+        )
     }
 
     private func parseStyle(
         attributes: inout [NSAttributedString.Key: Any],
         style: String?,
         textPosition: inout TextPosition,
+        baseAlignment: (VerticalAlignment, HorizontalAlignment),
         activeBold: inout Bool?
     ) -> NSAttributedString {
         guard let style else {
@@ -284,6 +414,14 @@ extension String {
         var bold: Bool?
         let subStyleArr = style.components(separatedBy: "\\")
         var shadow = attributes[.shadow] as? NSShadow
+        var shadowCopied = false
+        func mutableShadow() -> NSShadow {
+            if !shadowCopied {
+                shadow = (shadow?.copy() as? NSShadow) ?? NSShadow()
+                shadowCopied = true
+            }
+            return shadow!
+        }
         for item in subStyleArr {
             let scanner = Scanner(string: item)
             scanner.charactersToBeSkipped = nil
@@ -293,12 +431,29 @@ extension String {
             }
             // Match the whole tag name, not just its first letter: `\bord`
             // and `\blur` are not `\b` (they used to clear the bold state),
-            // `\clip` is not `\c` (it cleared the colour), and `\iclip` is
-            // not `\i`.
+            // `\clip` is not `\c` (it cleared the colour), `\iclip` is
+            // not `\i`, and `\alpha` is not `\a`.
             switch head {
             case "a":
                 if scanner.scanString("n") != nil {
-                    textPosition.ass(alignment: scanner.scanUpToCharacters(from: .newlines))
+                    let token = scanner.scanUpToCharacters(from: .newlines)?
+                        .trimmingCharacters(in: .whitespaces) ?? ""
+                    if token == "0" {
+                        textPosition.verticalAlign = baseAlignment.0
+                        textPosition.horizontalAlign = baseAlignment.1
+                    } else {
+                        textPosition.ass(alignment: token)
+                    }
+                } else {
+                    let trimmed = rest().trimmingCharacters(in: .whitespaces)
+                    if !trimmed.isEmpty, trimmed.allSatisfy(\.isNumber) {
+                        if trimmed == "0" {
+                            textPosition.verticalAlign = baseAlignment.0
+                            textPosition.horizontalAlign = baseAlignment.1
+                        } else {
+                            textPosition.ssa(alignment: trimmed)
+                        }
+                    }
                 }
             case "b":
                 let tail = rest()
@@ -335,14 +490,26 @@ extension String {
                 if tail.isEmpty || tail.first == "+" || tail.first == "-" || tail.first?.isNumber == true {
                     attributes[.obliqueness] = assClamped(scanner.scanDouble(), to: -4 ... 4)
                 }
+            case "p":
+                if scanner.scanString("os(") != nil {
+                    let coords = scanner.scanUpToString(")")?.components(separatedBy: ",")
+                    if let coords, coords.count == 2,
+                       let rawX = Double(coords[0].trimmingCharacters(in: .whitespaces)),
+                       let rawY = Double(coords[1].trimmingCharacters(in: .whitespaces)),
+                       let x = assClamped(rawX, to: -16384 ... 16384),
+                       let y = assClamped(rawY, to: -16384 ... 16384)
+                    {
+                        textPosition.pos = CGPoint(x: x, y: y)
+                    }
+                }
             case "s":
                 if scanner.scanString("had") != nil {
                     if let size = assClamped(scanner.scanDouble(), to: 0 ... 100) {
-                        shadow = shadow ?? NSShadow()
-                        shadow?.shadowOffset = CGSize(width: size, height: size)
-                        shadow?.shadowBlurRadius = size
+                        let copy = mutableShadow()
+                        copy.shadowOffset = CGSize(width: size, height: size)
+                        copy.shadowBlurRadius = size
+                        attributes[.shadow] = copy
                     }
-                    attributes[.shadow] = shadow
                 } else {
                     let tail = rest()
                     if tail.isEmpty || tail.first == "+" || tail.first == "-" || tail.first?.isNumber == true {
@@ -367,9 +534,9 @@ extension String {
                     } else if head == "3" {
                         attributes[.strokeColor] = color
                     } else if head == "4" {
-                        shadow = shadow ?? NSShadow()
-                        shadow?.shadowColor = color
-                        attributes[.shadow] = shadow
+                        let copy = mutableShadow()
+                        copy.shadowColor = color
+                        attributes[.shadow] = copy
                     }
                 }
             default:
@@ -417,10 +584,18 @@ extension String {
 
 public extension [String: String] {
     func parseASSStyle() -> ASSStyle {
+        parseASSStyle(legacySSA: false)
+    }
+
+    func parseASSStyle(legacySSA: Bool) -> ASSStyle {
+        let fields = Dictionary(
+            map { ($0.key.trimmingCharacters(in: .whitespaces).lowercased(), $0.value) },
+            uniquingKeysWith: { _, latest in latest }
+        )
         var attributes: [NSAttributedString.Key: Any] = [:]
-        if let fontName = self["Fontname"], let fontSize = self["Fontsize"].flatMap(Double.init).flatMap(assFontSize) {
+        if let fontName = fields["fontname"], let fontSize = fields["fontsize"].flatMap(Double.init).flatMap(assFontSize) {
             var font = UIFont(name: fontName, size: fontSize) ?? UIFont.systemFont(ofSize: fontSize)
-            if let degrees = self["Angle"].flatMap(Double.init), degrees.isFinite, degrees != 0 {
+            if let degrees = fields["angle"].flatMap(Double.init), degrees.isFinite, degrees != 0 {
                 let radians = CGFloat(degrees.truncatingRemainder(dividingBy: 360) * (.pi / 180))
                 #if !canImport(UIKit)
                 let matrix = AffineTransform(rotationByRadians: radians)
@@ -433,48 +608,48 @@ public extension [String: String] {
             attributes[.font] = font
         }
         // 创建字体样式
-        if let assColor = self["PrimaryColour"] {
+        if let assColor = fields["primarycolour"] {
             attributes[.foregroundColor] = UIColor(assColor: assColor)
         }
-        if assFlag(self["Bold"]) {
+        if assFlag(fields["bold"]) {
             // Bold is a font weight. Writing `.expansion` stretched the glyphs
             // horizontally and never made them heavier.
             if let font = attributes[.font] as? UIFont {
                 attributes[.font] = assBoldFont(font, bold: true)
-            } else if let fontSize = self["Fontsize"].flatMap(Double.init).flatMap(assFontSize) {
+            } else if let fontSize = fields["fontsize"].flatMap(Double.init).flatMap(assFontSize) {
                 attributes[.font] = UIFont.boldSystemFont(ofSize: fontSize)
             }
         }
-        if self["Italic"] == "1" {
+        if assFlag(fields["italic"]) {
             attributes[.obliqueness] = 1
         }
-        if self["Underline"] == "1" {
+        if assFlag(fields["underline"]) {
             attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue
         }
-        if self["StrikeOut"] == "1" {
+        if assFlag(fields["strikeout"]) {
             attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue
         }
 
-//        if let scaleX = self["ScaleX"].flatMap(Double.init), scaleX != 100 {
+//        if let scaleX = fields["scalex"].flatMap(Double.init), scaleX != 100 {
 //            attributes[.expansion] = scaleX / 100.0
 //        }
-//        if let scaleY = self["ScaleY"].flatMap(Double.init), scaleY != 100 {
+//        if let scaleY = fields["scaley"].flatMap(Double.init), scaleY != 100 {
 //            attributes[.baselineOffset] = scaleY - 100.0
 //        }
 
-//        if let spacing = self["Spacing"].flatMap(Double.init) {
+//        if let spacing = fields["spacing"].flatMap(Double.init) {
 //            attributes[.kern] = CGFloat(spacing)
 //        }
 
-        if self["BorderStyle"] == "1" {
-            if let strokeWidth = assClamped(self["Outline"].flatMap(Double.init), to: 0 ... 100), strokeWidth > 0 {
+        if fields["borderstyle"]?.trimmingCharacters(in: .whitespaces) == "1" {
+            if let strokeWidth = assClamped(fields["outline"].flatMap(Double.init), to: 0 ... 100), strokeWidth > 0 {
                 attributes[.strokeWidth] = -strokeWidth
-                if let assColor = self["OutlineColour"] {
+                if let assColor = fields["outlinecolour"] {
                     attributes[.strokeColor] = UIColor(assColor: assColor)
                 }
             }
-            if let assColor = self["BackColour"],
-               let shadowOffset = assClamped(self["Shadow"].flatMap(Double.init), to: 0 ... 100),
+            if let assColor = fields["backcolour"],
+               let shadowOffset = assClamped(fields["shadow"].flatMap(Double.init), to: 0 ... 100),
                shadowOffset > 0
             {
                 let shadow = NSShadow()
@@ -485,14 +660,18 @@ public extension [String: String] {
             }
         }
         var textPosition = TextPosition()
-        textPosition.ass(alignment: self["Alignment"])
-        if let marginL = assMargin(self["MarginL"]) {
+        if legacySSA {
+            textPosition.ssa(alignment: fields["alignment"])
+        } else {
+            textPosition.ass(alignment: fields["alignment"])
+        }
+        if let marginL = assMargin(fields["marginl"]) {
             textPosition.leftMargin = marginL
         }
-        if let marginR = assMargin(self["MarginR"]) {
+        if let marginR = assMargin(fields["marginr"]) {
             textPosition.rightMargin = marginR
         }
-        if let marginV = assMargin(self["MarginV"]) {
+        if let marginV = assMargin(fields["marginv"]) {
             textPosition.verticalMargin = marginV
         }
         return ASSStyle(attrs: attributes, textPosition: textPosition)

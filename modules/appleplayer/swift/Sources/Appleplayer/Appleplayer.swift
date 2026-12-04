@@ -8,6 +8,7 @@ import Darwin
 import Foundation
 import ImageIO
 import KSPlayer
+import SwiftUI
 import UniformTypeIdentifiers
 
 /// safeRoundedInt converts a fractional pixel size or sample rate to `Int`
@@ -126,7 +127,33 @@ private final class PassThroughRoutePickerView: AVRoutePickerView {
 /// empty bitmap clear frame).
 @MainActor
 final class EmbeddedSubtitleView: NSView {
-    private let label = NSTextField(wrappingLabelWithString: "")
+    private static let maxPooledLabels = 16
+    private static let defaultTextFont = NSFont.systemFont(ofSize: 24, weight: .semibold)
+    private static let defaultBottomInset: CGFloat = 12
+    private static let defaultHorizontalInsetRatio: CGFloat = 0.03
+    private static let labelVerticalGap: CGFloat = 4
+
+    private struct TextPlacementKey: Equatable {
+        let hasCustomPosition: Bool
+        let layer: Int
+        let verticalAlign: VerticalAlignment
+        let horizontalAlign: HorizontalAlignment
+        let leftMargin: CGFloat
+        let rightMargin: CGFloat
+        let verticalMargin: CGFloat
+        let playRes: CGSize?
+        let pos: CGPoint?
+    }
+
+    private struct TextGroup {
+        let key: TextPlacementKey
+        let textPosition: TextPosition?
+        let canvasSize: CGSize?
+        let attributedText: NSAttributedString
+    }
+
+    private var textLabels: [NSTextField] = []
+    private var activeTextGroups: [TextGroup] = []
     private let bitmap = NSImageView()
     private var parts: [SubtitlePart] = []
     private var activeBitmapPart: SubtitlePart?
@@ -136,35 +163,75 @@ final class EmbeddedSubtitleView: NSView {
     override init(frame: NSRect) {
         super.init(frame: frame)
         isHidden = true
-        label.alignment = .center
-        label.font = .systemFont(ofSize: 24, weight: .semibold)
-        label.textColor = .white
-        let shadow = NSShadow()
-        shadow.shadowColor = .black
-        shadow.shadowBlurRadius = 3
-        label.shadow = shadow
+        wantsLayer = true
+        layer?.masksToBounds = true
+        if #available(macOS 14.0, *) {
+            clipsToBounds = true
+        }
         bitmap.imageScaling = .scaleProportionallyDown
         bitmap.imageAlignment = .alignBottom
         bitmap.translatesAutoresizingMaskIntoConstraints = true
         addSubview(bitmap)
-        label.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(label)
-        let area = safeAreaLayoutGuide
-        NSLayoutConstraint.activate([
-            label.centerXAnchor.constraint(equalTo: area.centerXAnchor),
-            label.widthAnchor.constraint(lessThanOrEqualTo: area.widthAnchor, multiplier: 0.94),
-            label.bottomAnchor.constraint(equalTo: area.bottomAnchor, constant: -12),
-        ])
+        let primaryLabel = Self.makeTextLabel()
+        textLabels = [primaryLabel]
+        addSubview(primaryLabel)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    private static func makeTextLabel() -> NSTextField {
+        let label = NSTextField(wrappingLabelWithString: "")
+        label.alignment = .center
+        label.font = defaultTextFont
+        label.textColor = .white
+        label.lineBreakMode = .byWordWrapping
+        label.maximumNumberOfLines = 0
+        label.usesSingleLineMode = false
+        label.cell?.wraps = true
+        label.cell?.isScrollable = false
+        label.translatesAutoresizingMaskIntoConstraints = true
+        label.isHidden = true
+        let shadow = NSShadow()
+        shadow.shadowColor = .black
+        shadow.shadowBlurRadius = 3
+        label.shadow = shadow
+        return label
+    }
+
+    private func ensureTextLabel(at index: Int) -> NSTextField {
+        while textLabels.count <= index {
+            let label = Self.makeTextLabel()
+            textLabels.append(label)
+            addSubview(label)
+        }
+        return textLabels[index]
+    }
+
+    private func trimExcessLabels(keeping activeCount: Int) {
+        let floor = max(1, activeCount)
+        if textLabels.count > max(Self.maxPooledLabels, floor) {
+            for label in textLabels[floor...] {
+                label.removeFromSuperview()
+            }
+            textLabels.removeSubrange(floor...)
+        }
+        if activeCount < textLabels.count {
+            for idx in activeCount ..< textLabels.count {
+                let label = textLabels[idx]
+                label.stringValue = ""
+                label.frame = .zero
+                label.isHidden = true
+            }
+        }
+    }
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func layout() {
         super.layout()
         layoutBitmap()
+        layoutTextLabels()
     }
 
     func updateVideoPresentation(videoSize: CGSize, contentMode: UIViewContentMode) {
@@ -178,6 +245,7 @@ final class EmbeddedSubtitleView: NSView {
         self.videoSize = normalizedSize
         self.videoContentMode = contentMode
         layoutBitmap()
+        layoutTextLabels()
     }
 
     static func displayedVideoRect(in bounds: CGRect, videoSize: CGSize, contentMode: UIViewContentMode) -> CGRect {
@@ -233,6 +301,227 @@ final class EmbeddedSubtitleView: NSView {
                 )
             }
         }
+    }
+
+    static func visibleVideoRegion(
+        in bounds: CGRect,
+        safeAreaInsets: NSEdgeInsets = NSEdgeInsets(),
+        videoSize: CGSize,
+        contentMode: UIViewContentMode
+    ) -> CGRect {
+        guard bounds.width.isFinite, bounds.height.isFinite, bounds.width > 0, bounds.height > 0 else {
+            return .zero
+        }
+        let videoRect = displayedVideoRect(in: bounds, videoSize: videoSize, contentMode: contentMode)
+        let clippedVideoRect = videoRect.intersection(bounds)
+        let visible: CGRect
+        if !clippedVideoRect.isNull, !clippedVideoRect.isEmpty,
+           clippedVideoRect.width > 0, clippedVideoRect.height > 0
+        {
+            visible = clippedVideoRect
+        } else {
+            visible = bounds
+        }
+        let insetLeft = safeAreaInsets.left.isFinite ? max(0, safeAreaInsets.left) : 0
+        let insetRight = safeAreaInsets.right.isFinite ? max(0, safeAreaInsets.right) : 0
+        let insetTop = safeAreaInsets.top.isFinite ? max(0, safeAreaInsets.top) : 0
+        let insetBottom = safeAreaInsets.bottom.isFinite ? max(0, safeAreaInsets.bottom) : 0
+        let safeBounds = CGRect(
+            x: bounds.minX + insetLeft,
+            y: bounds.minY + insetBottom,
+            width: max(0, bounds.width - insetLeft - insetRight),
+            height: max(0, bounds.height - insetTop - insetBottom)
+        )
+        let safeRegion = visible.intersection(safeBounds)
+        if !safeRegion.isNull, !safeRegion.isEmpty, safeRegion.width > 0, safeRegion.height > 0 {
+            return safeRegion
+        }
+        return visible
+    }
+
+    static func assCoordinateRect(
+        in bounds: CGRect,
+        videoSize: CGSize,
+        contentMode: UIViewContentMode
+    ) -> CGRect {
+        guard bounds.width.isFinite, bounds.height.isFinite, bounds.width > 0, bounds.height > 0 else {
+            return .zero
+        }
+        let videoRect = displayedVideoRect(in: bounds, videoSize: videoSize, contentMode: contentMode)
+        if !videoRect.isNull, !videoRect.isEmpty, videoRect.width > 0, videoRect.height > 0 {
+            return videoRect
+        }
+        return bounds
+    }
+
+    static func resolvedASSPlayRes(_ playRes: CGSize?) -> CGSize {
+        TextPosition.resolvedASSPlayRes(playRes)
+    }
+
+    static func textAlignment(for horizontalAlign: HorizontalAlignment) -> NSTextAlignment {
+        if horizontalAlign == .leading {
+            return .left
+        } else if horizontalAlign == .trailing {
+            return .right
+        } else {
+            return .center
+        }
+    }
+
+    private static func nonNegativeFinite(_ value: CGFloat) -> CGFloat {
+        value.isFinite ? max(0, value) : 0
+    }
+
+    private static func normalizedPlayRes(_ size: CGSize?) -> CGSize? {
+        guard let size else { return nil }
+        let w = (size.width.isFinite && size.width > 0) ? size.width : 0
+        let h = (size.height.isFinite && size.height > 0) ? size.height : 0
+        return (w > 0 || h > 0) ? CGSize(width: w, height: h) : nil
+    }
+
+    private static func normalizedPoint(_ point: CGPoint?) -> CGPoint? {
+        guard let point, point.x.isFinite, point.y.isFinite else { return nil }
+        return point
+    }
+
+    private static func marginScale(for playRes: CGSize?, in videoRect: CGRect) -> (x: CGFloat, y: CGFloat) {
+        let resolved = resolvedASSPlayRes(playRes)
+        return (videoRect.width / resolved.width, videoRect.height / resolved.height)
+    }
+
+    static func textPlacement(
+        textPosition: TextPosition?,
+        canvasSize: CGSize? = nil,
+        measuredSize: (CGFloat) -> CGSize,
+        in bounds: CGRect,
+        safeAreaInsets: NSEdgeInsets = NSEdgeInsets(),
+        videoSize: CGSize,
+        contentMode: UIViewContentMode
+    ) -> (frame: CGRect, alignment: NSTextAlignment) {
+        let verticalAlign = textPosition?.verticalAlign ?? .bottom
+        let horizontalAlign = textPosition?.horizontalAlign ?? .center
+        let alignment = textAlignment(for: horizontalAlign)
+
+        if let pos = textPosition {
+            // ASS `\pos` and margins map through the full displayed video rect
+            // so safeAreaInsets and aspect-fill cropping never distort the ASS
+            // coordinate grid; viewport overflow is clipped by `clipsToBounds`.
+            let videoRect = assCoordinateRect(in: bounds, videoSize: videoSize, contentMode: contentMode)
+            guard videoRect.width > 0, videoRect.height > 0 else {
+                return (.zero, alignment)
+            }
+            let scale = marginScale(for: normalizedPlayRes(pos.playRes) ?? canvasSize, in: videoRect)
+
+            if let anchor = normalizedPoint(pos.pos) {
+                let anchorX = videoRect.minX + anchor.x * scale.x
+                // ASS `\pos` has a top-left origin; AppKit views are bottom-left Y-up.
+                let anchorY = videoRect.maxY - anchor.y * scale.y
+                // Measure at unconstrained intrinsic width so explicit `\pos` cues
+                // preserve authored line breaks without wrapping at `videoRect.width`
+                // or snapping back into the viewport; `clipsToBounds` clips overflow.
+                let rawSize = measuredSize(.greatestFiniteMagnitude)
+                let width = rawSize.width.isFinite ? max(0, ceil(rawSize.width)) : 0
+                let height = rawSize.height.isFinite ? max(0, ceil(rawSize.height)) : 0
+
+                let rawX: CGFloat
+                if horizontalAlign == .leading {
+                    rawX = anchorX
+                } else if horizontalAlign == .trailing {
+                    rawX = anchorX - width
+                } else {
+                    rawX = anchorX - width * 0.5
+                }
+                let rawY: CGFloat
+                if verticalAlign == .top {
+                    rawY = anchorY - height
+                } else if verticalAlign == .bottom {
+                    rawY = anchorY
+                } else {
+                    rawY = anchorY - height * 0.5
+                }
+                return (CGRect(x: rawX, y: rawY, width: width, height: height), alignment)
+            }
+
+            let minReadableWidth = min(videoRect.width, 32)
+            var leftInset = nonNegativeFinite(pos.leftMargin) * scale.x
+            var rightInset = nonNegativeFinite(pos.rightMargin) * scale.x
+            let verticalInset = nonNegativeFinite(pos.verticalMargin) * scale.y
+
+            let maxHorizontalInsets = max(0, videoRect.width - minReadableWidth)
+            let totalHorizontal = leftInset + rightInset
+            if totalHorizontal > maxHorizontalInsets, totalHorizontal > 0 {
+                let ratio = maxHorizontalInsets / totalHorizontal
+                leftInset *= ratio
+                rightInset *= ratio
+            }
+
+            let contentMinX = videoRect.minX + leftInset
+            let contentMaxX = videoRect.maxX - rightInset
+            let availableWidth = max(0, contentMaxX - contentMinX)
+            let rawSize = measuredSize(availableWidth)
+            let width = min(availableWidth, rawSize.width.isFinite ? max(0, ceil(rawSize.width)) : 0)
+            let height = rawSize.height.isFinite ? max(0, ceil(rawSize.height)) : 0
+
+            let rawX: CGFloat
+            if horizontalAlign == .leading {
+                rawX = contentMinX
+            } else if horizontalAlign == .trailing {
+                rawX = contentMaxX - width
+            } else {
+                rawX = contentMinX + (availableWidth - width) * 0.5
+            }
+            // Preserve the scaled ASS vertical margin verbatim and let
+            // `clipsToBounds` clip any vertical overflow past the viewport.
+            let rawY: CGFloat
+            if verticalAlign == .top {
+                rawY = videoRect.maxY - verticalInset - height
+            } else if verticalAlign == .bottom {
+                rawY = videoRect.minY + verticalInset
+            } else {
+                rawY = videoRect.minY + (videoRect.height - height) * 0.5
+            }
+            let x = min(max(videoRect.minX, videoRect.maxX - width), max(videoRect.minX, rawX))
+            return (CGRect(x: x, y: rawY, width: width, height: height), alignment)
+        }
+
+        // Plain non-ASS subtitles (e.g. SRT / MOV_TEXT / plain CEA-608) stay
+        // inside the visible, safe-area-inset video region.
+        let region = visibleVideoRegion(
+            in: bounds,
+            safeAreaInsets: safeAreaInsets,
+            videoSize: videoSize,
+            contentMode: contentMode
+        )
+        guard region.width > 0, region.height > 0 else {
+            return (.zero, alignment)
+        }
+
+        let minReadableWidth = min(region.width, 32)
+        var leftInset = region.width * defaultHorizontalInsetRatio
+        var rightInset = region.width * defaultHorizontalInsetRatio
+        let verticalInset = min(defaultBottomInset, region.height * 0.25)
+
+        let maxHorizontalInsets = max(0, region.width - minReadableWidth)
+        let totalHorizontal = leftInset + rightInset
+        if totalHorizontal > maxHorizontalInsets, totalHorizontal > 0 {
+            let ratio = maxHorizontalInsets / totalHorizontal
+            leftInset *= ratio
+            rightInset *= ratio
+        }
+
+        let contentMinX = region.minX + leftInset
+        let contentMaxX = region.maxX - rightInset
+        let availableWidth = max(0, contentMaxX - contentMinX)
+        let rawSize = measuredSize(availableWidth)
+        let width = min(availableWidth, rawSize.width.isFinite ? max(0, ceil(rawSize.width)) : 0)
+        let height = min(region.height, rawSize.height.isFinite ? max(0, ceil(rawSize.height)) : 0)
+
+        let rawX = contentMinX + (availableWidth - width) * 0.5
+        let clampedVertical = min(verticalInset, max(0, region.height - height))
+        let rawY = region.minY + clampedVertical
+        let x = min(max(region.minX, region.maxX - width), max(region.minX, rawX))
+        let y = min(max(region.minY, region.maxY - height), max(region.minY, rawY))
+        return (CGRect(x: x, y: y, width: width, height: height), alignment)
     }
 
     static func bitmapPlacement(
@@ -337,6 +626,227 @@ final class EmbeddedSubtitleView: NSView {
         bitmap.frame = placement.frame
     }
 
+    private static func placementKey(for part: SubtitlePart) -> TextPlacementKey {
+        if let pos = part.textPosition {
+            return TextPlacementKey(
+                hasCustomPosition: true,
+                layer: pos.layer,
+                verticalAlign: pos.verticalAlign,
+                horizontalAlign: pos.horizontalAlign,
+                leftMargin: nonNegativeFinite(pos.leftMargin),
+                rightMargin: nonNegativeFinite(pos.rightMargin),
+                verticalMargin: nonNegativeFinite(pos.verticalMargin),
+                playRes: resolvedASSPlayRes(normalizedPlayRes(pos.playRes) ?? part.canvasSize),
+                pos: normalizedPoint(pos.pos)
+            )
+        }
+        return TextPlacementKey(
+            hasCustomPosition: false,
+            layer: 0,
+            verticalAlign: .bottom,
+            horizontalAlign: .center,
+            leftMargin: 0,
+            rightMargin: 0,
+            verticalMargin: defaultBottomInset,
+            playRes: nil,
+            pos: nil
+        )
+    }
+
+    private static func buildTextGroups(from visible: [SubtitlePart]) -> [TextGroup] {
+        struct PendingGroup {
+            let key: TextPlacementKey
+            let textPosition: TextPosition?
+            let canvasSize: CGSize?
+            let order: Int
+            var lines: [NSAttributedString]
+        }
+        var grouped: [PendingGroup] = []
+        for part in visible {
+            guard let line = part.text, line.length > 0 else { continue }
+            let key = placementKey(for: part)
+            // Never merge explicit `\pos` cues; simultaneous anchored cues
+            // (e.g. glow/shadow/sign overlays at the same spot) must stay
+            // distinct labels rendered in ASS `Layer` order.
+            if key.pos == nil, let existingIndex = grouped.firstIndex(where: { $0.key == key }) {
+                grouped[existingIndex].lines.append(line)
+            } else {
+                grouped.append(PendingGroup(
+                    key: key,
+                    textPosition: part.textPosition,
+                    canvasSize: part.canvasSize,
+                    order: grouped.count,
+                    lines: [line]
+                ))
+            }
+        }
+        let ordered = grouped.sorted { lhs, rhs in
+            if lhs.key.layer != rhs.key.layer {
+                return lhs.key.layer < rhs.key.layer
+            }
+            return lhs.order < rhs.order
+        }
+        return ordered.map { entry in
+            let combined = NSMutableAttributedString()
+            for line in entry.lines {
+                if combined.length > 0 {
+                    combined.append(NSAttributedString(string: "\n"))
+                }
+                combined.append(line)
+            }
+            let nsAlignment = textAlignment(for: entry.key.horizontalAlign)
+            let fullRange = NSRange(location: 0, length: combined.length)
+            if fullRange.length > 0 {
+                combined.enumerateAttribute(.paragraphStyle, in: fullRange, options: []) { value, range, _ in
+                    let style = ((value as? NSParagraphStyle)?.mutableCopy() as? NSMutableParagraphStyle)
+                        ?? NSMutableParagraphStyle()
+                    style.alignment = nsAlignment
+                    style.lineBreakMode = .byWordWrapping
+                    combined.addAttribute(.paragraphStyle, value: style, range: range)
+                }
+            }
+            return TextGroup(
+                key: entry.key,
+                textPosition: entry.textPosition,
+                canvasSize: entry.canvasSize,
+                attributedText: combined
+            )
+        }
+    }
+
+    private func ensureLabelZOrder(activeCount: Int) {
+        guard activeCount > 0 else { return }
+        var previous: NSView = bitmap
+        for index in 0 ..< activeCount {
+            let label = textLabels[index]
+            let prevIndex = subviews.firstIndex(where: { $0 === previous })
+            let labelIndex = subviews.firstIndex(where: { $0 === label })
+            if labelIndex == nil || prevIndex == nil || labelIndex! <= prevIndex! {
+                addSubview(label, positioned: .above, relativeTo: previous)
+            }
+            previous = label
+        }
+    }
+
+    private static func resolveOverlap(
+        _ frame: CGRect,
+        against placed: [CGRect],
+        verticalAlign: VerticalAlignment,
+        in region: CGRect
+    ) -> CGRect {
+        guard !placed.isEmpty, frame.width > 0, frame.height > 0 else { return frame }
+        let minY = region.minY
+        let maxY = max(region.minY, region.maxY - frame.height)
+
+        func shiftedUp(from initial: CGRect) -> CGRect {
+            var candidate = initial
+            for _ in 0 ..< placed.count {
+                guard let hit = placed.first(where: { candidate.intersects($0) }) else { break }
+                let nextY = min(maxY, hit.maxY + labelVerticalGap)
+                if nextY <= candidate.origin.y + 0.01 { break }
+                candidate.origin.y = nextY
+            }
+            return candidate
+        }
+
+        func shiftedDown(from initial: CGRect) -> CGRect {
+            var candidate = initial
+            for _ in 0 ..< placed.count {
+                guard let hit = placed.first(where: { candidate.intersects($0) }) else { break }
+                let nextY = max(minY, hit.minY - candidate.height - labelVerticalGap)
+                if nextY >= candidate.origin.y - 0.01 { break }
+                candidate.origin.y = nextY
+            }
+            return candidate
+        }
+
+        guard placed.contains(where: { frame.intersects($0) }) else { return frame }
+        if verticalAlign == .bottom {
+            return shiftedUp(from: frame)
+        } else if verticalAlign == .top {
+            return shiftedDown(from: frame)
+        } else {
+            let up = shiftedUp(from: frame)
+            if !placed.contains(where: { up.intersects($0) }) {
+                return up
+            }
+            let down = shiftedDown(from: frame)
+            if !placed.contains(where: { down.intersects($0) }) {
+                return down
+            }
+            return up
+        }
+    }
+
+    private func layoutTextLabels() {
+        trimExcessLabels(keeping: activeTextGroups.count)
+        guard !activeTextGroups.isEmpty else { return }
+
+        let insets = safeAreaInsets
+        let visibleRegion = Self.visibleVideoRegion(
+            in: bounds,
+            safeAreaInsets: insets,
+            videoSize: videoSize,
+            contentMode: videoContentMode
+        )
+        let assRect = Self.assCoordinateRect(
+            in: bounds,
+            videoSize: videoSize,
+            contentMode: videoContentMode
+        )
+        let measureHeight = max(max(assRect.height, visibleRegion.height) * 4, 10_000)
+        var placedFramesByLayer: [Int: [CGRect]] = [:]
+
+        for index in 0 ..< activeTextGroups.count {
+            _ = ensureTextLabel(at: index)
+        }
+        ensureLabelZOrder(activeCount: activeTextGroups.count)
+
+        for (index, group) in activeTextGroups.enumerated() {
+            let label = textLabels[index]
+            label.font = Self.defaultTextFont
+            label.textColor = .white
+            label.alignment = Self.textAlignment(for: group.key.horizontalAlign)
+            label.attributedStringValue = group.attributedText
+            label.isHidden = false
+
+            let placement = Self.textPlacement(
+                textPosition: group.textPosition,
+                canvasSize: group.canvasSize,
+                measuredSize: { availableWidth in
+                    let isUnbounded = !availableWidth.isFinite || availableWidth >= 1e9
+                    if isUnbounded {
+                        label.preferredMaxLayoutWidth = 0
+                        return label.sizeThatFits(NSSize(width: 1_000_000, height: measureHeight))
+                    }
+                    label.preferredMaxLayoutWidth = availableWidth
+                    return label.sizeThatFits(NSSize(width: availableWidth, height: measureHeight))
+                },
+                in: bounds,
+                safeAreaInsets: insets,
+                videoSize: videoSize,
+                contentMode: videoContentMode
+            )
+            var frame = placement.frame
+            if group.key.pos == nil {
+                let overlapRegion = group.textPosition != nil ? assRect : visibleRegion
+                if overlapRegion.width > 0, overlapRegion.height > 0 {
+                    let placedInLayer = placedFramesByLayer[group.key.layer] ?? []
+                    frame = Self.resolveOverlap(
+                        frame,
+                        against: placedInLayer,
+                        verticalAlign: group.key.verticalAlign,
+                        in: overlapRegion
+                    )
+                }
+                if frame.width > 0, frame.height > 0 {
+                    placedFramesByLayer[group.key.layer, default: []].append(frame)
+                }
+            }
+            label.frame = frame
+        }
+    }
+
     func update(track: any SubtitleInfo, time: TimeInterval) {
         let cueTime = time - track.delay
         var visible = parts.filter { $0 == cueTime }
@@ -345,33 +855,30 @@ final class EmbeddedSubtitleView: NSView {
             // open-ended bitmap cue. Finite text cues may legitimately overlap.
             visible.removeAll { $0.end == .infinity && $0.start < next.start }
             if next.text?.length ?? 0 > 0 || next.image != nil {
-                visible.append(next)
+                if !visible.contains(where: { $0 === next }) {
+                    visible.append(next)
+                }
             } else {
                 visible.removeAll()
             }
         }
         guard !visible.elementsEqual(parts, by: { $0 === $1 }) else { return }
         parts = visible
-        let text = NSMutableAttributedString()
-        for part in visible {
-            if let line = part.text, line.length > 0 {
-                if text.length > 0 { text.append(NSAttributedString(string: "\n")) }
-                text.append(line)
-            }
-        }
-        label.attributedStringValue = text
+        activeTextGroups = Self.buildTextGroups(from: visible)
         activeBitmapPart = visible.last(where: { $0.image != nil })
         bitmap.image = activeBitmapPart?.image
         layoutBitmap()
-        isHidden = visible.isEmpty
+        layoutTextLabels()
+        isHidden = activeTextGroups.isEmpty && activeBitmapPart?.image == nil
     }
 
     func clear() {
         parts.removeAll()
+        activeTextGroups.removeAll()
         activeBitmapPart = nil
         bitmap.image = nil
         bitmap.frame = .zero
-        label.stringValue = ""
+        trimExcessLabels(keeping: 0)
         isHidden = true
     }
 }

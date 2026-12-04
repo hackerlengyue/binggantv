@@ -46,7 +46,10 @@ class SubtitleDecode: DecodeProtocol {
 
     static func decodeHeader(_ pointer: UnsafePointer<UInt8>?, size: Int) -> String? {
         guard let pointer, size > 0, size <= maxSubtitleHeaderSize else { return nil }
-        return String(decoding: UnsafeBufferPointer(start: pointer, count: size), as: UTF8.self)
+        let buffer = UnsafeBufferPointer(start: pointer, count: size)
+        let length = buffer.firstIndex(of: 0) ?? size
+        guard length > 0 else { return nil }
+        return String(decoding: buffer.prefix(length), as: UTF8.self)
     }
 
     func decode() {}

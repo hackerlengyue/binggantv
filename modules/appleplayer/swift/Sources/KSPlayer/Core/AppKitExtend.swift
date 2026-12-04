@@ -107,7 +107,7 @@ public extension NSView {
         }
     }
 
-    var clipsToBounds: Bool {
+    internal var clipsToBounds: Bool {
         get {
             if let layer {
                 return layer.masksToBounds
