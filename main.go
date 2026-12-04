@@ -8335,7 +8335,8 @@ func (a *app) importDroppedFileAsync(pathCopy string, winGen uint64) {
 			prepared, err = store.PrepareConfigSaveNormalized(cfg)
 		}
 		a.dispatch(func() {
-			if a.currentMainWinGen() != a.localPlaylistImports[pathKey].winGen || a.storeEpoch.Load() != epoch {
+			pendingWinGen := a.localPlaylistImports[pathKey].winGen
+			if a.isShuttingDown() || (pendingWinGen != 0 && a.currentMainWinGen() != pendingWinGen) || a.storeEpoch.Load() != epoch {
 				finish()
 				return
 			}
@@ -10496,10 +10497,12 @@ func (a *app) openDesktopFile(path string, openMainWindow func() *mygo.Window) b
 	switch classifyDroppedFile(path) {
 	case droppedFilePlaylist:
 		a.launchIntentHandled.Store(true)
+		var winGen uint64
 		if openMainWindow != nil {
 			openMainWindow()
+			winGen = a.currentMainWinGen()
 		}
-		importDroppedPlaylist(a, path, a.currentMainWinGen())
+		importDroppedPlaylist(a, path, winGen)
 	case droppedFileVideo:
 		ch, cleanPath, ok := a.desktopVideoChannel(path)
 		if !ok {
@@ -10686,11 +10689,16 @@ func desktopLaunchTargets(args []string, workingDir string) (targets []string) {
 	return
 }
 
+// desktopLaunchFileStat is the os.Stat hook used by handleDesktopLaunchArgsForIntent
+// so tests can deterministically block or inspect background launch file probes.
+var desktopLaunchFileStat = os.Stat
+
 // desktopLaunchTargetsHaveMedia reports whether any target is an explicit media
-// choice: a local file path or a play deep link. Other deep links (add, remote,
-// blank, …) and malformed links are launch actions too, but they choose no
-// media, so they must not bump the playback intent or cancel a pending file
-// probe — the same rule onOpenURL applies to replayed links.
+// playback choice: a local video file or an accepted play deep link. Playlist
+// files go through the import path, and other deep links (add, remote, blank,
+// …) and malformed links choose no playback media either, so they must not bump
+// the playback intent or cancel a pending video file probe — the same rule
+// onOpenURL and onOpenFile apply.
 func desktopLaunchTargetsHaveMedia(targets []string) bool {
 	for _, target := range targets {
 		if isKnownDesktopActionFlag(target) {
@@ -10702,7 +10710,9 @@ func desktopLaunchTargetsHaveMedia(targets []string) bool {
 			}
 			continue
 		}
-		return true
+		if classifyDroppedFile(target) == droppedFileVideo {
+			return true
+		}
 	}
 	return false
 }
@@ -10733,11 +10743,13 @@ func (a *app) handleDesktopLaunchArgsForIntent(args []string, workingDir string,
 	} else {
 		a.launchIntentHandled.Store(true)
 	}
-	// Flags and deep links have no filesystem dependency. A superseded batch
-	// still routes everything that chooses no media - flags and non-play links -
-	// because a newer playback request replaces only the media choice, not the
-	// independent actions delivered with it.
-	var paths []string
+	// Flags, non-play deep links, and playlist imports choose no playback media.
+	// A superseded batch still routes all of them because a newer playback
+	// request replaces only the media choice, not independent actions or imports
+	// delivered alongside it.
+	var playlistPaths []string
+	var videoPaths []string
+	playLinkStarted := false
 	for _, target := range targets {
 		switch target {
 		case "--quick-play":
@@ -10750,59 +10762,139 @@ func (a *app) handleDesktopLaunchArgsForIntent(args []string, workingDir string,
 			a.openSettingsWindow()
 		default:
 			if desktopURLLinkScheme(target) != "" {
-				if staleMedia && desktopPlayLinkTarget(target) {
-					continue
+				if desktopPlayLinkTarget(target) {
+					if staleMedia {
+						continue
+					}
+					playLinkStarted = true
 				}
 				a.handleDeepLink(target)
+			} else if classifyDroppedFile(target) == droppedFilePlaylist {
+				playlistPaths = append(playlistPaths, target)
 			} else if !staleMedia {
-				paths = append(paths, target)
+				videoPaths = append(videoPaths, target)
 			}
 		}
 	}
-	if len(paths) == 0 {
+	if len(playlistPaths) == 0 && len(videoPaths) == 0 {
 		return targets
 	}
-	if hasMedia {
-		// A play deep link in this batch bumped the intent while the loop above
-		// called handleDeepLink. This runs synchronously on the UI thread, so only
-		// this batch's own link can have moved it: adopt the current generation so
-		// the batch's file probe is not dropped as superseded by its own URL.
-		intentGen = a.playbackIntentGen.Load()
+	statFn := desktopLaunchFileStat
+	if statFn == nil {
+		statFn = os.Stat
+	}
+	fallbackToMain := openMainWindow != nil && len(playlistPaths)+len(videoPaths) == len(targets)
+	pendingFileProbes := 0
+	if len(playlistPaths) > 0 {
+		pendingFileProbes++
+	}
+	if len(videoPaths) > 0 {
+		pendingFileProbes++
+	}
+	anyAccepted := false
+	finishFileProbe := func(acceptedCount int) {
+		if acceptedCount > 0 {
+			anyAccepted = true
+		}
+		pendingFileProbes--
+		if pendingFileProbes == 0 && !anyAccepted && fallbackToMain {
+			openMainWindow()
+		}
 	}
 
-	ctx, cancel := context.WithCancel(a.baseContext())
-	a.setLaunchFileCancel(intentGen, cancel)
-	work := func() {
-		var accepted []string
-		for _, path := range paths {
+	// Keep mixed-batch playlist and video probes independent so a slow or
+	// unresponsive playlist share never blocks a ready video from opening. If
+	// this batch already opened playback or a newer playback intent superseded
+	// this mixed batch, still import accepted playlists without raising Main
+	// over the player and suppress the all-rejected Main fallback.
+	videoOpened := false
+
+	// Probe playlist files independently of playbackIntentGen and launchFileCancel
+	// so importing a playlist never cancels an in-flight video probe and survives
+	// if a video request in the same batch is superseded.
+	if len(playlistPaths) > 0 {
+		playlistCtx := a.baseContext()
+		playlistWork := func() {
+			var accepted []string
+			for _, path := range playlistPaths {
+				if playlistCtx.Err() != nil {
+					return
+				}
+				if info, err := statFn(path); err == nil && info.Mode().IsRegular() {
+					accepted = append(accepted, path)
+				}
+			}
+			if playlistCtx.Err() != nil {
+				return
+			}
+			a.dispatch(func() {
+				if playlistCtx.Err() != nil || a.isShuttingDown() {
+					return
+				}
+				superseded := hasMedia && a.playbackIntentGen.Load() != intentGen
+				if !superseded {
+					finishFileProbe(len(accepted))
+				}
+				playlistMainWindow := openMainWindow
+				if videoOpened || playLinkStarted || superseded {
+					playlistMainWindow = nil
+				}
+				for _, path := range accepted {
+					a.openDesktopFile(path, playlistMainWindow)
+				}
+			})
+		}
+		if a.hasDispatcher() {
+			runFileMetadata(playlistCtx, playlistWork)
+		} else {
+			playlistWork() // Headless callers have no UI event loop.
+		}
+	}
+
+	if len(videoPaths) > 0 {
+		if hasMedia {
+			// A play deep link in this batch bumped the intent while the loop above
+			// called handleDeepLink. This runs synchronously on the UI thread, so only
+			// this batch's own link can have moved it: adopt the current generation so
+			// the batch's video probe is not dropped as superseded by its own URL.
+			intentGen = a.playbackIntentGen.Load()
+		}
+		ctx, cancel := context.WithCancel(a.baseContext())
+		a.setLaunchFileCancel(intentGen, cancel)
+		videoWork := func() {
+			var accepted []string
+			for _, path := range videoPaths {
+				if ctx.Err() != nil {
+					return
+				}
+				if info, err := statFn(path); err == nil && info.Mode().IsRegular() {
+					accepted = append(accepted, path)
+				}
+			}
 			if ctx.Err() != nil {
 				return
 			}
-			if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
-				accepted = append(accepted, path)
-			}
+			a.dispatch(func() {
+				// A newer launch or user playback action cancels this generation,
+				// even if the worker had already queued its result.
+				if ctx.Err() != nil || a.isShuttingDown() || a.playbackIntentGen.Load() != intentGen {
+					a.clearLaunchFileCancel(intentGen, cancel)
+					return
+				}
+				a.clearLaunchFileCancel(intentGen, cancel)
+				finishFileProbe(len(accepted))
+				if len(accepted) == 0 {
+					return
+				}
+				videoOpened = true
+				a.routeDesktopLaunchFilesForIntent(accepted, openMainWindow, intentGen)
+			})
 		}
-		if ctx.Err() != nil {
-			return
+		if a.hasDispatcher() {
+			runFileMetadata(ctx, videoWork)
+		} else {
+			videoWork() // Headless callers have no UI event loop.
 		}
-		a.dispatch(func() {
-			// A newer launch or user playback action cancels this generation,
-			// even if the worker had already queued its result.
-			if ctx.Err() != nil || a.isShuttingDown() || a.playbackIntentGen.Load() != intentGen {
-				return
-			}
-			a.clearLaunchFileCancel(intentGen, cancel)
-			if len(accepted) == 0 && len(paths) == len(targets) && openMainWindow != nil {
-				openMainWindow()
-				return
-			}
-			a.routeDesktopLaunchFilesForIntent(accepted, openMainWindow, intentGen)
-		})
-	}
-	if a.hasDispatcher() {
-		runFileMetadata(ctx, work)
-	} else {
-		work() // Headless callers have no UI event loop.
 	}
 	return targets
 }

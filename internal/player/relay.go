@@ -4441,6 +4441,11 @@ var relayCopyBufPool = sync.Pool{
 	New: func() any { return new([32 << 10]byte) },
 }
 
+// testBeforeGzipRetryClassify is an optional test hook invoked after
+// readProxyManifestPrefix reads a gzip-retry probe prefix and before those
+// bytes are classified and copied out of the pooled buffer.
+var testBeforeGzipRetryClassify func()
+
 var errRelayReadIdle = errors.New("upstream media read timed out")
 
 // relayIdleTransport arms the body timeout only when a read blocks. Wrapping
@@ -4579,9 +4584,10 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 	var upstreamURL string
 	var inherited source.HLSVariables
 	var allowed bool
+	var dashScopePersistent bool
 	dashScoped := dashPath != ""
 	if dashScoped {
-		upstreamURL, allowed = sess.resolveDASHRequest(tok, dashPath, req.URL.RawQuery, req.URL.ForceQuery)
+		upstreamURL, dashScopePersistent, allowed = sess.resolveDASHRequest(tok, dashPath, req.URL.RawQuery, req.URL.ForceQuery)
 		leaf = path.Base(req.URL.Path)
 	} else {
 		upstreamURL, inherited, allowed = sess.allowed.Lookup(tok)
@@ -4695,7 +4701,10 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 	// when a player probes with a two-byte range. The generic stream.m3u8
 	// entry can still be ordinary seekable media.
 	playlistHint := leaf == "seg.m3u8" || (sess.entryIsPlaylist && upstreamURL == sess.OriginalURL)
-	dashXLink := dashScoped && sess.isDASHXLinkTarget(upstreamURL)
+	var dashXLink, dashXLinkPersistent bool
+	if dashScoped {
+		dashXLink, dashXLinkPersistent = sess.lookupDASHXLink(upstreamURL, dashScopePersistent)
+	}
 	dashHint := sess.entryIsDASH && upstreamURL == sess.OriginalURL
 	knownDASH := dashXLink || dashHint || strings.EqualFold(relayInputExtension(upstreamURL), ".mpd")
 	withoutRange := knownPlaylist || playlistHint || knownDASH
@@ -4745,6 +4754,7 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 	isPlaylist := explicitHLS ||
 		(!typedMedia && (isLikelyHLSURL(finalURL) || (!redirected && playlistHint && (headOnly || partialHLSResponse(resp)))))
 	playlistRetried := false
+	gzipRetryAdopted := false
 	var sniffed []byte
 	var sniffEOF bool
 	var sniffedTS bool
@@ -4779,27 +4789,33 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 				adopted := false
 				if (fullResp.StatusCode == http.StatusOK || fullResp.StatusCode == http.StatusPartialContent) &&
 					!netx.HasContentEncoding(fullResp) {
-					probeBufp := relayCopyBufPool.Get().(*[32 << 10]byte)
-					probeData, pErr := readProxyManifestPrefix(fullResp.Body, probeBufp[:512:512], true)
-					relayCopyBufPool.Put(probeBufp)
-					confirmed := pErr == nil || pErr == io.EOF
-					fullIsDASH := confirmed && looksLikeDASH(probeData, dashScoped)
-					fullIsHLS := !fullIsDASH && confirmed &&
-						netx.HasExtendedM3UHeader(bytes.TrimPrefix(probeData, []byte("\xef\xbb\xbf")), pErr == io.EOF)
-					if fullIsDASH || fullIsHLS {
-						_ = resp.Body.Close()
-						resp = fullResp
-						ct = resp.Header.Get("Content-Type")
-						sniffed = append([]byte(nil), probeData...)
-						sniffEOF = pErr == io.EOF
-						if fullIsDASH {
-							isDASH = true
-						} else {
-							isPlaylist = true
-							playlistRetried = true
+					func() {
+						probeBufp := relayCopyBufPool.Get().(*[32 << 10]byte)
+						defer relayCopyBufPool.Put(probeBufp)
+						probeData, pErr := readProxyManifestPrefix(fullResp.Body, probeBufp[:512:512], true)
+						if hook := testBeforeGzipRetryClassify; hook != nil {
+							hook()
 						}
-						adopted = true
-					}
+						confirmed := pErr == nil || pErr == io.EOF
+						fullIsDASH := confirmed && looksLikeDASH(probeData, dashScoped)
+						fullIsHLS := !fullIsDASH && confirmed &&
+							netx.HasExtendedM3UHeader(bytes.TrimPrefix(probeData, []byte("\xef\xbb\xbf")), pErr == io.EOF)
+						if fullIsDASH || fullIsHLS {
+							_ = resp.Body.Close()
+							resp = fullResp
+							ct = resp.Header.Get("Content-Type")
+							sniffed = append([]byte(nil), probeData...)
+							sniffEOF = pErr == io.EOF
+							if fullIsDASH {
+								isDASH = true
+							} else {
+								isPlaylist = true
+								playlistRetried = true
+							}
+							adopted = true
+							gzipRetryAdopted = true
+						}
+					}()
 				}
 				if !adopted {
 					_ = fullResp.Body.Close()
@@ -4831,7 +4847,7 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 	// whose bytes are ordinary media still streams through with its status and
 	// Content-Range intact.
 	canSniff := resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent
-	if !headOnly && !playlistRetried && canSniff && !netx.HasContentEncoding(resp) {
+	if !headOnly && !playlistRetried && !gzipRetryAdopted && canSniff && !netx.HasContentEncoding(resp) {
 		// Sniff the initial prefix so extensionless HLS playlists served with generic content types
 		// (even when the player/ffprobe sent Range: bytes=0-) are detected and have URIs rewritten.
 		bufp = relayCopyBufPool.Get().(*[32 << 10]byte)
@@ -4955,7 +4971,7 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		if resp.StatusCode == http.StatusOK {
-			sess.serveDASHManifest(w, resp, sniffed, headOnly, dashScoped)
+			sess.serveDASHManifest(w, resp, sniffed, headOnly, dashScoped, dashXLinkPersistent)
 			return
 		}
 	}

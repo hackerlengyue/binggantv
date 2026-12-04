@@ -3,8 +3,10 @@ package player
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -420,7 +423,7 @@ func TestDASHScopeExpiryAndRefresh(t *testing.T) {
 		}
 		return tokens
 	}
-	const manifest = `<MPD><BaseURL>keep/</BaseURL><BaseURL>retire/</BaseURL></MPD>`
+	const manifest = `<MPD type="dynamic"><BaseURL>keep/</BaseURL><BaseURL>retire/</BaseURL></MPD>`
 	tokens := publish(manifest)
 	if len(tokens) != 2 {
 		t.Fatalf("expected two scope tokens, got %v", tokens)
@@ -435,10 +438,10 @@ func TestDASHScopeExpiryAndRefresh(t *testing.T) {
 	now = start.Add(dashScopeTTL / 2)
 	assertScope(tokens[0], "https://media.example.test/live/keep/")
 	assertScope(tokens[1], "https://media.example.test/live/retire/")
-	if _, err := s.rewriteDASHManifest([]byte(`<MPD><BaseURL>retire/</BaseURL><Period><BaseURL>file:///local/</BaseURL></Period></MPD>`), origin, false); err == nil {
+	if _, err := s.rewriteDASHManifest([]byte(`<MPD type="dynamic"><BaseURL>retire/</BaseURL><Period><BaseURL>file:///local/</BaseURL></Period></MPD>`), origin, false); err == nil {
 		t.Fatal("invalid MPD unexpectedly published")
 	}
-	refreshed := publish(`<MPD><BaseURL>keep/</BaseURL></MPD>`)
+	refreshed := publish(`<MPD type="dynamic"><BaseURL>keep/</BaseURL></MPD>`)
 	if len(refreshed) != 1 || refreshed[0] != tokens[0] {
 		t.Fatalf("refresh should republish the same scope token, got %v", refreshed)
 	}
@@ -2120,5 +2123,280 @@ func TestDASHHEADRejectsEncodedManifest(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusBadGateway {
 		t.Fatalf("encoded DASH HEAD = HTTP %d; want 502", resp.StatusCode)
+	}
+}
+
+func TestDASHStaticScopeSurvivesPastTTL(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		mpdAttr    string
+		wantStatus int
+	}{
+		{name: "explicit static", mpdAttr: ` type="static"`, wantStatus: http.StatusOK},
+		{name: "default static", mpdAttr: ``, wantStatus: http.StatusOK},
+		{name: "dynamic expires", mpdAttr: ` type="dynamic"`, wantStatus: http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			manifest := `<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:xlink="http://www.w3.org/1999/xlink"` + tc.mpdAttr + `>` +
+				`<BaseURL>vod/</BaseURL>` +
+				`<Period xlink:href="period.xml">` +
+				`<AdaptationSet><Representation id="1"><SegmentTemplate media="seg-$Number$.m4s"/></Representation></AdaptationSet>` +
+				`</Period></MPD>`
+			const periodXML = `<Period><BaseURL>xlink-seg/</BaseURL><AdaptationSet><Representation id="2"><SegmentTemplate media="part-$Number$.m4s"/></Representation></AdaptationSet></Period>`
+			var mpdFetches atomic.Int32
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/manifest.mpd":
+					mpdFetches.Add(1)
+					w.Header().Set("Content-Type", dashMediaType)
+					_, _ = io.WriteString(w, manifest)
+				case "/vod/seg-1.m4s":
+					w.Header().Set("Content-Type", "video/mp4")
+					_, _ = io.WriteString(w, "segment-payload-1")
+				case "/vod/period.xml":
+					w.Header().Set("Content-Type", dashMediaType)
+					_, _ = io.WriteString(w, periodXML)
+				case "/vod/xlink-seg/part-1.m4s":
+					w.Header().Set("Content-Type", "video/mp4")
+					_, _ = io.WriteString(w, "xlink-segment-payload")
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer origin.Close()
+
+			relay := NewRelayServer(false)
+			defer relay.Close()
+			sess, err := relay.StartNativeProxySession(t.Context(), StreamOptions{
+				URL: origin.URL + "/manifest.mpd", DisableSystemProxy: true, HTTPClient: origin.Client(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Unix(1700000000, 0)
+			sess.mu.Lock()
+			sess.dashScopes.now = func() time.Time { return now }
+			sess.mu.Unlock()
+
+			resp, body := nativeProxyGet(t, origin.Client(), sess.LocalURL)
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("manifest HTTP %d: %q", resp.StatusCode, body)
+			}
+			var parsed struct {
+				BaseURL string `xml:"BaseURL"`
+				Period  struct {
+					Href string `xml:"http://www.w3.org/1999/xlink href,attr"`
+				} `xml:"Period"`
+			}
+			if err := xml.Unmarshal(body, &parsed); err != nil {
+				t.Fatalf("unmarshal rewritten MPD: %v (%q)", err, body)
+			}
+			segURL := parsed.BaseURL + "seg-1.m4s"
+
+			// Also resolve the XLink fragment before advancing the clock.
+			xResp, xBody := nativeProxyGet(t, origin.Client(), parsed.Period.Href)
+			if xResp.StatusCode != http.StatusOK {
+				t.Fatalf("xlink HTTP %d: %q", xResp.StatusCode, xBody)
+			}
+			var parsedPeriod struct {
+				BaseURL string `xml:"BaseURL"`
+			}
+			if err := xml.Unmarshal(xBody, &parsedPeriod); err != nil {
+				t.Fatalf("unmarshal rewritten Period: %v (%q)", err, xBody)
+			}
+			xlinkSegURL := resolveDASHFixtureURL(t, resolveDASHFixtureURL(t, &url.URL{}, parsed.Period.Href), parsedPeriod.BaseURL+"part-1.m4s").String()
+
+			// Advance past the 6-hour dynamic TTL without reloading the manifest.
+			sess.mu.Lock()
+			now = now.Add(dashScopeTTL + time.Hour)
+			sess.mu.Unlock()
+
+			segResp, segBody := nativeProxyGet(t, origin.Client(), segURL)
+			if segResp.StatusCode != tc.wantStatus {
+				t.Fatalf("segment after 7h = HTTP %d (%q), want HTTP %d", segResp.StatusCode, segBody, tc.wantStatus)
+			}
+			if tc.wantStatus == http.StatusOK && string(segBody) != "segment-payload-1" {
+				t.Fatalf("segment body = %q, want segment-payload-1", segBody)
+			}
+			if got := mpdFetches.Load(); got != 1 {
+				t.Fatalf("manifest fetches = %d, want 1 (no reload)", got)
+			}
+
+			xSegResp, xSegBody := nativeProxyGet(t, origin.Client(), xlinkSegURL)
+			if xSegResp.StatusCode != tc.wantStatus {
+				t.Fatalf("xlink segment after 7h = HTTP %d (%q), want HTTP %d", xSegResp.StatusCode, xSegBody, tc.wantStatus)
+			}
+			if tc.wantStatus == http.StatusOK && string(xSegBody) != "xlink-segment-payload" {
+				t.Fatalf("xlink segment body = %q, want xlink-segment-payload", xSegBody)
+			}
+		})
+	}
+}
+
+func TestDASHStaticScopeRespectsCapacityAndDynamicExpiry(t *testing.T) {
+	start := time.Unix(1700000000, 0)
+	now := start
+	leases := dashScopeLeases{now: func() time.Time { return now }}
+
+	// Publish a static lease before a dynamic lease: the static lease must not
+	// block pruning of expired dynamic leases.
+	leases.publish(map[string][sha256.Size]byte{"static-1": {}}, true)
+	leases.publish(map[string][sha256.Size]byte{"dyn-1": {}}, false)
+
+	now = start.Add(dashScopeTTL + time.Second)
+	leases.prune(now)
+	if leases.byToken["static-1"] == nil {
+		t.Fatal("static lease expired unexpectedly")
+	}
+	if leases.byToken["dyn-1"] != nil {
+		t.Fatal("expired dynamic lease was not pruned behind static lease")
+	}
+
+	// Capacity cap still strictly bounds static leases and evicts oldest first.
+	for i := 0; i < maxDASHScopeLeases+5; i++ {
+		leases.publish(map[string][sha256.Size]byte{fmt.Sprintf("cap-%d", i): {}}, true)
+	}
+	if got := len(leases.byToken); got != maxDASHScopeLeases {
+		t.Fatalf("lease count = %d, want capped at %d", got, maxDASHScopeLeases)
+	}
+	if leases.byToken["static-1"] != nil {
+		t.Fatal("oldest static lease was not evicted past capacity")
+	}
+}
+
+func TestDASHStaticAndDynamicScopesStayIsolatedAcrossOrdersAndXLinks(t *testing.T) {
+	const (
+		staticMPD = `<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:xlink="http://www.w3.org/1999/xlink" type="static">` +
+			`<BaseURL>shared/</BaseURL>` +
+			`<Period xlink:href="period.xml"><AdaptationSet><Representation id="1"><SegmentTemplate media="seg-$Number$.m4s"/></Representation></AdaptationSet></Period>` +
+			`</MPD>`
+		dynamicMPD = `<?xml version="1.0"?><MPD xmlns="urn:mpeg:dash:schema:mpd:2011" xmlns:xlink="http://www.w3.org/1999/xlink" type="dynamic">` +
+			`<BaseURL>shared/</BaseURL>` +
+			`<Period xlink:href="period.xml"><AdaptationSet><Representation id="1"><SegmentTemplate media="seg-$Number$.m4s"/></Representation></AdaptationSet></Period>` +
+			`</MPD>`
+		periodXML = `<Period><BaseURL>nested/</BaseURL><AdaptationSet><Representation id="2"><SegmentTemplate media="part-$Number$.m4s"/></Representation></AdaptationSet></Period>`
+	)
+
+	for _, order := range []string{"static_then_dynamic", "dynamic_then_static"} {
+		t.Run(order, func(t *testing.T) {
+			var serveDynamic atomic.Bool
+			if order == "dynamic_then_static" {
+				serveDynamic.Store(true)
+			}
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/manifest.mpd":
+					w.Header().Set("Content-Type", dashMediaType)
+					if serveDynamic.Load() {
+						_, _ = io.WriteString(w, dynamicMPD)
+					} else {
+						_, _ = io.WriteString(w, staticMPD)
+					}
+				case "/shared/seg-1.m4s":
+					w.Header().Set("Content-Type", "video/mp4")
+					_, _ = io.WriteString(w, "seg-ok")
+				case "/shared/period.xml":
+					w.Header().Set("Content-Type", dashMediaType)
+					_, _ = io.WriteString(w, periodXML)
+				case "/shared/nested/part-1.m4s":
+					w.Header().Set("Content-Type", "video/mp4")
+					_, _ = io.WriteString(w, "xlink-ok")
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer origin.Close()
+
+			relay := NewRelayServer(false)
+			defer relay.Close()
+			sess, err := relay.StartNativeProxySession(t.Context(), StreamOptions{
+				URL: origin.URL + "/manifest.mpd", DisableSystemProxy: true, HTTPClient: origin.Client(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Unix(1700000000, 0)
+			sess.mu.Lock()
+			sess.dashScopes.now = func() time.Time { return now }
+			sess.mu.Unlock()
+
+			parseMPD := func(body []byte) (segURL, xlinkURL string) {
+				var parsed struct {
+					BaseURL string `xml:"BaseURL"`
+					Period  struct {
+						Href string `xml:"http://www.w3.org/1999/xlink href,attr"`
+					} `xml:"Period"`
+				}
+				if err := xml.Unmarshal(body, &parsed); err != nil {
+					t.Fatalf("unmarshal MPD: %v (%q)", err, body)
+				}
+				return parsed.BaseURL + "seg-1.m4s", parsed.Period.Href
+			}
+
+			// First publication.
+			resp1, body1 := nativeProxyGet(t, origin.Client(), sess.LocalURL)
+			if resp1.StatusCode != http.StatusOK {
+				t.Fatalf("first MPD HTTP %d", resp1.StatusCode)
+			}
+			firstSeg, firstXLink := parseMPD(body1)
+
+			// Flip mode and publish second MPD sharing the exact same upstream directory & XLink URL
+			// BEFORE resolving the first MPD's XLink fragment!
+			serveDynamic.Store(!serveDynamic.Load())
+			resp2, body2 := nativeProxyGet(t, origin.Client(), sess.LocalURL)
+			if resp2.StatusCode != http.StatusOK {
+				t.Fatalf("second MPD HTTP %d", resp2.StatusCode)
+			}
+			secondSeg, secondXLink := parseMPD(body2)
+
+			var staticSeg, dynamicSeg, staticXLink, dynamicXLink string
+			if order == "static_then_dynamic" {
+				staticSeg, staticXLink = firstSeg, firstXLink
+				dynamicSeg, dynamicXLink = secondSeg, secondXLink
+			} else {
+				dynamicSeg, dynamicXLink = firstSeg, firstXLink
+				staticSeg, staticXLink = secondSeg, secondXLink
+			}
+			if staticSeg == dynamicSeg {
+				t.Fatalf("static and dynamic scopes collided on the same token: %q", staticSeg)
+			}
+
+			// Resolve both XLink fragments after both MPDs have published.
+			resolveXLinkSeg := func(xlinkURL string) string {
+				r, b := nativeProxyGet(t, origin.Client(), xlinkURL)
+				if r.StatusCode != http.StatusOK {
+					t.Fatalf("xlink %q HTTP %d: %q", xlinkURL, r.StatusCode, b)
+				}
+				var p struct {
+					BaseURL string `xml:"BaseURL"`
+				}
+				if err := xml.Unmarshal(b, &p); err != nil {
+					t.Fatalf("unmarshal period: %v (%q)", err, b)
+				}
+				return resolveDASHFixtureURL(t, resolveDASHFixtureURL(t, &url.URL{}, xlinkURL), p.BaseURL+"part-1.m4s").String()
+			}
+			staticXLinkSeg := resolveXLinkSeg(staticXLink)
+			dynamicXLinkSeg := resolveXLinkSeg(dynamicXLink)
+
+			// Advance past 6h dynamic TTL.
+			sess.mu.Lock()
+			now = now.Add(dashScopeTTL + time.Hour)
+			sess.mu.Unlock()
+
+			// Static segment & static XLink segment MUST survive.
+			if r, b := nativeProxyGet(t, origin.Client(), staticSeg); r.StatusCode != http.StatusOK || string(b) != "seg-ok" {
+				t.Fatalf("static segment after TTL = HTTP %d (%q), want 200 seg-ok", r.StatusCode, b)
+			}
+			if r, b := nativeProxyGet(t, origin.Client(), staticXLinkSeg); r.StatusCode != http.StatusOK || string(b) != "xlink-ok" {
+				t.Fatalf("static xlink segment after TTL = HTTP %d (%q), want 200 xlink-ok", r.StatusCode, b)
+			}
+			// Dynamic segment & dynamic XLink segment MUST expire with 403.
+			if r, _ := nativeProxyGet(t, origin.Client(), dynamicSeg); r.StatusCode != http.StatusForbidden {
+				t.Fatalf("dynamic segment after TTL = HTTP %d, want 403", r.StatusCode)
+			}
+			if r, _ := nativeProxyGet(t, origin.Client(), dynamicXLinkSeg); r.StatusCode != http.StatusForbidden {
+				t.Fatalf("dynamic xlink segment after TTL = HTTP %d, want 403", r.StatusCode)
+			}
+		})
 	}
 }

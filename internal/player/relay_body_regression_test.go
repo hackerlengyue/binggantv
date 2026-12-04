@@ -867,3 +867,102 @@ func TestRelayForwardsDecisiveGzipBinaryPartial(t *testing.T) {
 		t.Fatalf("gzip binary response = HTTP %d, headers %v, body %x", resp.StatusCode, resp.Header, body)
 	}
 }
+
+func TestRelayGzipRetryKeepsProbeBufferUntilClassifiedAndCopied(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		manifest        string
+		wantContentType string
+		wantContains    []string
+	}{
+		{
+			name:            "hls",
+			manifest:        "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n#EXTINF:4.0,\nseg0.ts\n#EXT-X-ENDLIST\n",
+			wantContentType: "application/vnd.apple.mpegurl",
+			wantContains:    []string{"#EXTM3U", "/proxy/", "#EXT-X-ENDLIST"},
+		},
+		{
+			name:            "dash",
+			manifest:        `<MPD type="static"><BaseURL>media/</BaseURL><Period><AdaptationSet><Representation id="1"><SegmentTemplate media="seg-$Number$.m4s"/></Representation></AdaptationSet></Period></MPD>`,
+			wantContentType: dashMediaType,
+			wantContains:    []string{"<MPD", "/proxy/", "/dash/", "seg-$Number$.m4s"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			wire := testmedia.GzipPayload(t, []byte(tc.manifest), 0, "")
+			truncated := wire[:4]
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Range") != "" {
+					w.Header().Set("Content-Type", "application/octet-stream")
+					w.Header().Set("Content-Encoding", "gzip")
+					w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", len(truncated)-1, len(wire)))
+					w.WriteHeader(http.StatusPartialContent)
+					_, _ = w.Write(truncated)
+					return
+				}
+				w.Header().Set("Content-Type", "application/octet-stream")
+				w.Header().Set("Content-Encoding", "gzip")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(wire)
+			}))
+			defer origin.Close()
+
+			var hookCalls atomic.Int32
+			prevHook := testBeforeGzipRetryClassify
+			testBeforeGzipRetryClassify = func() {
+				hookCalls.Add(1)
+				// Deterministically pop from the pool and clobber its bytes.
+				// If handleProxy returned probeBufp before classifying/copying,
+				// this pops and overwrites that exact buffer on the same P.
+				reused := relayCopyBufPool.Get().(*[32 << 10]byte)
+				for i := range 512 {
+					reused[i] = 'X'
+				}
+				relayCopyBufPool.Put(reused)
+			}
+			t.Cleanup(func() { testBeforeGzipRetryClassify = prevHook })
+
+			relay := NewRelayServer(false)
+			defer relay.Close()
+			sess, err := relay.StartHTTPProxySession(t.Context(), StreamOptions{
+				URL: origin.URL + "/stream", DisableSystemProxy: true, HTTPClient: origin.Client(),
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, sess.LocalURL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Range", "bytes=0-3")
+			resp, err := origin.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if hookCalls.Load() != 1 {
+				t.Fatalf("gzip retry probe hook calls = %d, want 1", hookCalls.Load())
+			}
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("got HTTP %d body %q, want HTTP 200", resp.StatusCode, string(body))
+			}
+			if gotCT := resp.Header.Get("Content-Type"); gotCT != tc.wantContentType {
+				t.Fatalf("Content-Type = %q, want %q", gotCT, tc.wantContentType)
+			}
+			text := string(body)
+			if strings.Contains(text, "XXXXXXXX") {
+				t.Fatalf("rewritten manifest was corrupted by pooled buffer reuse: %q", text)
+			}
+			for _, want := range tc.wantContains {
+				if !strings.Contains(text, want) {
+					t.Fatalf("rewritten manifest missing %q: %q", want, text)
+				}
+			}
+		})
+	}
+}

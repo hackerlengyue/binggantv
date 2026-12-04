@@ -25,11 +25,12 @@ const (
 	dashMediaType           = "application/dash+xml"
 	maxDASHManifestBytes    = 8 << 20
 	maxDASHXMLPreambleBytes = 256 << 10
-	dashScopeMarker         = "dash:"
-	dashNetPathScopeMarker  = "dash-netpath:"
-	dashRootPathScopeMarker = "dash-rootpath:"
-	dashRelativeScopeMarker = "dash-relative:"
-	dashXLinkMarker         = "dash-xlink:"
+	dashScopeMarker          = "dash:"
+	dashNetPathScopeMarker   = "dash-netpath:"
+	dashRootPathScopeMarker  = "dash-rootpath:"
+	dashRelativeScopeMarker  = "dash-relative:"
+	dashXLinkMarker          = "dash-xlink:"
+	dashStaticLifetimePrefix = "static:"
 	dashNetPathSegment      = ".kankan-dash-netpath"
 	dashRootPathSegment     = ".kankan-dash-rootpath"
 	dashRelativeSegment     = ".kankan-dash-relative"
@@ -47,7 +48,8 @@ const (
 	maxDASHBaseResolutions  = 1 << 20
 	maxDASHURLBytes         = 256 << 10
 	maxDASHResolutionBytes  = 8 << 20
-	// Static MPDs may go unrefreshed throughout a feature-length program.
+	// Dynamic MPD scopes expire if not refreshed by a manifest reload. Static
+	// MPD scopes remain valid for the session lifetime under maxDASHScopeLeases.
 	dashScopeTTL = 6 * time.Hour
 	// The lease table also stays bounded when the shared target LRU evicts
 	// entries before their leases expire.
@@ -451,17 +453,31 @@ func dashScopedTarget(scope, localPath, rawQuery string, forceQuery bool) (strin
 	return base.String(), true
 }
 
+func dashLifetimeMarker(baseMarker string, persistent bool) string {
+	if persistent {
+		return baseMarker + dashStaticLifetimePrefix
+	}
+	return baseMarker
+}
+
+func dashXLinkKey(upstreamURL string, persistent bool) [sha256.Size]byte {
+	return sha256.Sum256([]byte(dashLifetimeMarker(dashXLinkMarker, persistent) + upstreamURL))
+}
+
 type dashScopeLease struct {
 	token     string
-	expiresAt time.Time
+	expiresAt time.Time // zero for static-presentation scopes (no TTL expiry)
 	xlinkKey  [sha256.Size]byte
+	seq       uint64
 }
 
 type dashScopeLeases struct {
-	byToken map[string]*list.Element
-	byXLink map[[sha256.Size]byte]*list.Element
-	order   list.List // Earliest expiry first.
-	now     func() time.Time
+	byToken  map[string]*list.Element
+	byXLink  map[[sha256.Size]byte]*list.Element
+	expiring list.List // Dynamic leases, earliest expiry first.
+	static   list.List // Static leases, least-recently published/used first.
+	nextSeq  uint64
+	now      func() time.Time
 }
 
 func (leases *dashScopeLeases) timeNow() time.Time {
@@ -474,31 +490,78 @@ func (leases *dashScopeLeases) timeNow() time.Time {
 func (leases *dashScopeLeases) remove(entry *list.Element) {
 	lease := entry.Value.(dashScopeLease)
 	delete(leases.byToken, lease.token)
-	if lease.xlinkKey != ([sha256.Size]byte{}) {
+	if lease.xlinkKey != ([sha256.Size]byte{}) && leases.byXLink[lease.xlinkKey] == entry {
 		delete(leases.byXLink, lease.xlinkKey)
 	}
-	leases.order.Remove(entry)
+	if lease.expiresAt.IsZero() {
+		leases.static.Remove(entry)
+	} else {
+		leases.expiring.Remove(entry)
+	}
+}
+
+func (leases *dashScopeLeases) touchStatic(entry *list.Element) {
+	lease := entry.Value.(dashScopeLease)
+	if !lease.expiresAt.IsZero() {
+		return
+	}
+	leases.nextSeq++
+	lease.seq = leases.nextSeq
+	entry.Value = lease
+	leases.static.MoveToBack(entry)
 }
 
 func (leases *dashScopeLeases) prune(now time.Time) {
-	for entry := leases.order.Front(); entry != nil; entry = leases.order.Front() {
-		if len(leases.byToken) <= maxDASHScopeLeases && now.Before(entry.Value.(dashScopeLease).expiresAt) {
+	for entry := leases.expiring.Front(); entry != nil; entry = leases.expiring.Front() {
+		if now.Before(entry.Value.(dashScopeLease).expiresAt) {
 			break
 		}
 		leases.remove(entry)
 	}
+	for len(leases.byToken) > maxDASHScopeLeases {
+		expFront := leases.expiring.Front()
+		statFront := leases.static.Front()
+		switch {
+		case expFront == nil && statFront == nil:
+			return
+		case expFront == nil:
+			leases.remove(statFront)
+		case statFront == nil:
+			leases.remove(expFront)
+		case expFront.Value.(dashScopeLease).seq < statFront.Value.(dashScopeLease).seq:
+			leases.remove(expFront)
+		default:
+			leases.remove(statFront)
+		}
+	}
 }
 
-func (leases *dashScopeLeases) publish(tokens map[string][sha256.Size]byte) {
+func (leases *dashScopeLeases) publish(tokens map[string][sha256.Size]byte, persistent bool) {
 	now := leases.timeNow()
 	if leases.byToken == nil {
 		leases.byToken = make(map[string]*list.Element, len(tokens))
+	}
+	var expiresAt time.Time
+	if !persistent {
+		expiresAt = now.Add(dashScopeTTL)
 	}
 	for token, xlinkKey := range tokens {
 		if prior := leases.byToken[token]; prior != nil {
 			leases.remove(prior)
 		}
-		entry := leases.order.PushBack(dashScopeLease{token: token, expiresAt: now.Add(dashScopeTTL), xlinkKey: xlinkKey})
+		leases.nextSeq++
+		lease := dashScopeLease{
+			token:     token,
+			expiresAt: expiresAt,
+			xlinkKey:  xlinkKey,
+			seq:       leases.nextSeq,
+		}
+		var entry *list.Element
+		if persistent {
+			entry = leases.static.PushBack(lease)
+		} else {
+			entry = leases.expiring.PushBack(lease)
+		}
 		leases.byToken[token] = entry
 		if xlinkKey != ([sha256.Size]byte{}) {
 			if leases.byXLink == nil {
@@ -513,47 +576,74 @@ func (leases *dashScopeLeases) publish(tokens map[string][sha256.Size]byte) {
 func (leases *dashScopeLeases) clear() {
 	leases.byToken = nil
 	leases.byXLink = nil
-	leases.order.Init()
+	leases.expiring.Init()
+	leases.static.Init()
+	leases.nextSeq = 0
 }
 
-func (s *Session) lookupDASHLease(token, marker string) (string, bool) {
+func (s *Session) lookupDASHLease(token, marker string) (string, bool, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	leases := &s.dashScopes
 	leases.prune(leases.timeNow())
 	entry := leases.byToken[token]
 	if entry == nil {
-		return "", false
+		return "", false, false
 	}
 	target, _, ok := s.allowed.Lookup(token)
 	if !ok {
 		leases.remove(entry)
-		return "", false
+		return "", false, false
 	}
-	return strings.CutPrefix(target, marker)
+	persistent := entry.Value.(dashScopeLease).expiresAt.IsZero()
+	if persistent {
+		rest, matched := strings.CutPrefix(target, marker+dashStaticLifetimePrefix)
+		if !matched {
+			return "", false, false
+		}
+		leases.touchStatic(entry)
+		return rest, true, true
+	}
+	rest, matched := strings.CutPrefix(target, marker)
+	if !matched || strings.HasPrefix(rest, dashStaticLifetimePrefix) {
+		return "", false, false
+	}
+	return rest, false, true
 }
 
 func (s *Session) lookupDASHScope(token string) (string, bool) {
-	return s.lookupDASHLease(token, dashScopeMarker)
+	scope, _, ok := s.lookupDASHLease(token, dashScopeMarker)
+	return scope, ok
 }
 
-// An XLink hint belongs to the exact upstream URL so that relative media
-// requests inside a resolved fragment keep their normal range semantics.
-func (s *Session) isDASHXLinkTarget(upstreamURL string) bool {
+// An XLink hint belongs to the exact (upstreamURL, lifetime) registration so
+// relative media requests keep normal range semantics and concurrent static vs
+// dynamic manifests cannot cross-contaminate fragment lifetimes.
+func (s *Session) lookupDASHXLink(upstreamURL string, scopePersistent bool) (bool, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	leases := &s.dashScopes
 	leases.prune(leases.timeNow())
-	entry := leases.byXLink[sha256.Sum256([]byte(upstreamURL))]
+	entry := leases.byXLink[dashXLinkKey(upstreamURL, scopePersistent)]
 	if entry == nil {
-		return false
+		return false, false
 	}
-	target, _, ok := s.allowed.Lookup(entry.Value.(dashScopeLease).token)
+	lease := entry.Value.(dashScopeLease)
+	target, _, ok := s.allowed.Lookup(lease.token)
 	if !ok {
 		leases.remove(entry)
-		return false
+		return false, false
 	}
-	return strings.TrimPrefix(target, dashXLinkMarker) == upstreamURL
+	persistent := lease.expiresAt.IsZero()
+	if persistent != scopePersistent {
+		return false, false
+	}
+	expected := dashLifetimeMarker(dashXLinkMarker, persistent) + upstreamURL
+	if target != expected {
+		return false, false
+	}
+	leases.touchStatic(entry)
+	return true, persistent
 }
 
 // dashHopSegment names a generated proxy hop in a local DASH path. The
@@ -568,10 +658,10 @@ func (s *Session) dashHopSegment(base string) string {
 // generated hops using the base selected by the player. Each hop must start
 // inside the current directory scope before it can change the upstream path
 // or origin.
-func (s *Session) resolveDASHRequest(tok, localPath, rawQuery string, forceQuery bool) (string, bool) {
-	scope, ok := s.lookupDASHScope(tok)
+func (s *Session) resolveDASHRequest(tok, localPath, rawQuery string, forceQuery bool) (string, bool, bool) {
+	scope, scopePersistent, ok := s.lookupDASHLease(tok, dashScopeMarker)
 	if !ok {
-		return "", false
+		return "", false, false
 	}
 	curScope, curPath := scope, localPath
 	type hopType struct{ marker, scope string }
@@ -589,7 +679,8 @@ func (s *Session) resolveDASHRequest(tok, localPath, rawQuery string, forceQuery
 			}
 		}
 		if index < 0 {
-			return dashScopedTarget(curScope, curPath, rawQuery, forceQuery)
+			target, ok := dashScopedTarget(curScope, curPath, rawQuery, forceQuery)
+			return target, scopePersistent, ok
 		}
 		curBase, err := url.Parse(curScope)
 		prefix, rest := curPath[:index], curPath[index+len(hop.marker):]
@@ -597,15 +688,15 @@ func (s *Session) resolveDASHRequest(tok, localPath, rawQuery string, forceQuery
 		decodedPrefix, pathErr := url.PathUnescape(prefixPath)
 		if err != nil || pathErr != nil || !validDASHPath(decodedPrefix) ||
 			!strings.HasPrefix(decodedPrefix, curBase.Path) || !strings.HasPrefix(prefixPath, curBase.EscapedPath()) {
-			return "", false
+			return "", false, false
 		}
 		refTok, nextPath, hasSlash := strings.Cut(rest, "/")
 		if !hasSlash || refTok == "" {
-			return "", false
+			return "", false, false
 		}
-		hopScope, ok := s.lookupDASHLease(refTok, hop.scope)
-		if !ok {
-			return "", false
+		hopScope, hopPersistent, ok := s.lookupDASHLease(refTok, hop.scope)
+		if !ok || hopPersistent != scopePersistent {
+			return "", false, false
 		}
 		if hop.scope == dashNetPathScopeMarker {
 			curScope = curBase.Scheme + ":" + hopScope
@@ -630,7 +721,7 @@ func (s *Session) resolveDASHRequest(tok, localPath, rawQuery string, forceQuery
 		}
 		decoded, pathErr := url.PathUnescape(rootPath)
 		if pathErr != nil || !validDASHPath(decoded) || !strings.HasPrefix(rootPath, "/") {
-			return "", false
+			return "", false, false
 		}
 		curScope = (&url.URL{
 			Scheme: curBase.Scheme, User: curBase.User, Host: curBase.Host,
@@ -638,10 +729,10 @@ func (s *Session) resolveDASHRequest(tok, localPath, rawQuery string, forceQuery
 		}).String()
 		curPath = "/" + nextPath
 	}
-	return "", false
+	return "", false, false
 }
 
-func (s *Session) serveDASHManifest(w http.ResponseWriter, resp *http.Response, prefix []byte, headOnly, fragment bool) {
+func (s *Session) serveDASHManifest(w http.ResponseWriter, resp *http.Response, prefix []byte, headOnly, fragment, parentPersistent bool) {
 	// A coding this relay cannot decode was never inspected, and a HEAD probe
 	// must not promise a manifest body the GET path would reject.
 	if netx.HasContentEncoding(resp) {
@@ -665,7 +756,7 @@ func (s *Session) serveDASHManifest(w http.ResponseWriter, resp *http.Response, 
 		return
 	}
 	s.recordBytes(int64(len(raw)))
-	rewritten, err := s.rewriteDASHManifest(raw, resp.Request.URL, fragment)
+	rewritten, err := s.rewriteDASHManifestWithLifetime(raw, resp.Request.URL, fragment, parentPersistent)
 	switch {
 	case errors.Is(err, context.Canceled):
 		http.Error(w, "session closed", http.StatusGone)
@@ -939,14 +1030,34 @@ func dashURLSize(u *url.URL) int {
 }
 
 func (s *Session) rewriteDASHManifest(raw []byte, origin *url.URL, fragment bool) ([]byte, error) {
+	return s.rewriteDASHManifestWithLifetime(raw, origin, fragment, false)
+}
+
+func (s *Session) rewriteDASHManifestWithLifetime(raw []byte, origin *url.URL, fragment, parentPersistent bool) ([]byte, error) {
 	local, err := url.Parse(s.LocalURL)
 	if err != nil {
 		return nil, err
 	}
+	document, err := parseDASHXML(raw, fragment)
+	if err != nil {
+		return nil, err
+	}
+	persistent := false
+	switch dashDocumentMPDType(document) {
+	case dashMPDStatic:
+		persistent = true
+	case dashMPDDynamic:
+		persistent = false
+	default:
+		// Only genuine XLink fragments (Period, AdaptationSet, EventStream,
+		// SegmentList) inherit their parent's lifetime; an MPD with an
+		// unrecognized type attribute does not.
+		persistent = fragment && dashDocumentIsFragment(document) && parentPersistent
+	}
 	batch := s.allowed.NewBatch()
 	defer batch.Abort()
 	// Each registered token gets a lease. XLink tokens additionally index
-	// the exact upstream URL for manifest-only fetch behavior.
+	// the exact (upstreamURL, lifetime) pair for manifest-only fetch behavior.
 	tokens := make(map[string][sha256.Size]byte)
 	prefix := local.Scheme + "://" + local.Host + "/proxy/" + s.ID + "/dash/"
 	budget := dashResolutionBudget{resolutions: maxDASHBaseResolutions, bytes: maxDASHResolutionBytes}
@@ -977,7 +1088,7 @@ func (s *Session) rewriteDASHManifest(raw []byte, origin *url.URL, fragment bool
 			return "", source.ErrHLSDisallowedURI
 		}
 		scope := scopeForTarget(target)
-		token, err := batch.Register(dashScopeMarker+scope.String(), source.HLSVariables{})
+		token, err := batch.Register(dashLifetimeMarker(dashScopeMarker, persistent)+scope.String(), source.HLSVariables{})
 		if err != nil {
 			return "", err
 		}
@@ -996,7 +1107,7 @@ func (s *Session) rewriteDASHManifest(raw []byte, origin *url.URL, fragment bool
 		if !strings.HasPrefix(netScope, "//") {
 			return "", source.ErrHLSDisallowedURI
 		}
-		token, err := batch.Register(dashNetPathScopeMarker+netScope, source.HLSVariables{})
+		token, err := batch.Register(dashLifetimeMarker(dashNetPathScopeMarker, persistent)+netScope, source.HLSVariables{})
 		if err != nil {
 			return "", err
 		}
@@ -1018,7 +1129,7 @@ func (s *Session) rewriteDASHManifest(raw []byte, origin *url.URL, fragment bool
 		if !validDASHPath(scope.Path) || !strings.HasPrefix(rootScope, "/") {
 			return "", source.ErrHLSDisallowedURI
 		}
-		token, err := batch.Register(dashRootPathScopeMarker+rootScope, source.HLSVariables{})
+		token, err := batch.Register(dashLifetimeMarker(dashRootPathScopeMarker, persistent)+rootScope, source.HLSVariables{})
 		if err != nil {
 			return "", err
 		}
@@ -1046,7 +1157,7 @@ func (s *Session) rewriteDASHManifest(raw []byte, origin *url.URL, fragment bool
 			directories.WriteString(dir)
 			directories.WriteByte('\n')
 		}
-		token, err := batch.Register(dashRelativeScopeMarker+directories.String(), source.HLSVariables{})
+		token, err := batch.Register(dashLifetimeMarker(dashRelativeScopeMarker, persistent)+directories.String(), source.HLSVariables{})
 		if err != nil {
 			return "", err
 		}
@@ -1100,11 +1211,11 @@ func (s *Session) rewriteDASHManifest(raw []byte, origin *url.URL, fragment bool
 				request := *target
 				request.Fragment, request.RawFragment = "", ""
 				upstreamURL := request.String()
-				token, err := batch.Register(dashXLinkMarker+upstreamURL, source.HLSVariables{})
+				token, err := batch.Register(dashLifetimeMarker(dashXLinkMarker, persistent)+upstreamURL, source.HLSVariables{})
 				if err != nil {
 					return "", nil, err
 				}
-				tokens[token] = sha256.Sum256([]byte(upstreamURL))
+				tokens[token] = dashXLinkKey(upstreamURL, persistent)
 			}
 			targets = append(targets, target)
 		}
@@ -1149,10 +1260,6 @@ func (s *Session) rewriteDASHManifest(raw []byte, origin *url.URL, fragment bool
 		return rewritten, targets, err
 	}
 
-	document, err := parseDASHXML(raw, fragment)
-	if err != nil {
-		return nil, err
-	}
 	var out dashManifestBuffer
 	enc := xml.NewEncoder(&out)
 
@@ -1432,8 +1539,45 @@ func (s *Session) rewriteDASHManifest(raw []byte, origin *url.URL, fragment bool
 	if err := batch.Commit(); err != nil {
 		return nil, err
 	}
-	s.dashScopes.publish(tokens)
+	s.dashScopes.publish(tokens, persistent)
 	return out.Bytes(), nil
+}
+
+func dashDocumentIsFragment(document []xml.Token) bool {
+	for _, tok := range document {
+		elem, ok := tok.(*dashElement)
+		if !ok {
+			continue
+		}
+		return elem.start.Name.Local != "MPD" && dashRoot(elem.start.Name.Local, true)
+	}
+	return false
+}
+
+func dashDocumentMPDType(document []xml.Token) dashMPDType {
+	for _, tok := range document {
+		elem, ok := tok.(*dashElement)
+		if !ok {
+			continue
+		}
+		if elem.start.Name.Local != "MPD" {
+			return dashMPDUnknown
+		}
+		for _, attr := range elem.start.Attr {
+			if attr.Name == (xml.Name{Local: "type"}) {
+				switch attr.Value {
+				case "static":
+					return dashMPDStatic
+				case "dynamic":
+					return dashMPDDynamic
+				default:
+					return dashMPDUnknown
+				}
+			}
+		}
+		return dashMPDStatic // MPD@type defaults to static.
+	}
+	return dashMPDUnknown
 }
 
 func dashURLAttribute(element, attr string) bool {
