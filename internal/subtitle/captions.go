@@ -1262,35 +1262,219 @@ func CueAtSorted(cues []Cue, pos time.Duration) *Cue {
 	return cueAtSorted(cues, pos)
 }
 
-// SortedCueIndex accelerates repeated playback lookups on a start-sorted track.
-// It retains the original cues so later text translations remain visible.
-// Rebuild it whenever the slice or its start/end timings change.
+// CuesAt returns all cues active at pos (Start <= pos < End) in ascending
+// start-time order, preserving input order for equal starts. Returned pointers
+// refer into the input slice.
+func CuesAt(cues []Cue, pos time.Duration) []*Cue {
+	if len(cues) == 0 {
+		return nil
+	}
+	if !cuesSortedByStart(cues) {
+		var active []*Cue
+		for i := range cues {
+			cue := &cues[i]
+			if cue.Start <= pos && pos < cue.End {
+				active = append(active, cue)
+			}
+		}
+		if len(active) > 1 {
+			slices.SortStableFunc(active, func(a, b *Cue) int { return cmp.Compare(a.Start, b.Start) })
+		}
+		return active
+	}
+	return CuesAtSorted(cues, pos)
+}
+
+// CuesAtSorted returns all cues active at pos (Start <= pos < End) for a slice
+// already ordered by Start, in ascending start-time (and input) order.
+func CuesAtSorted(cues []Cue, pos time.Duration) []*Cue {
+	if len(cues) == 0 {
+		return nil
+	}
+	hi := sort.Search(len(cues), func(i int) bool { return cues[i].Start > pos })
+	var active []*Cue
+	for i := hi - 1; i >= 0; i-- {
+		if pos < cues[i].End {
+			active = append(active, &cues[i])
+		}
+	}
+	slices.Reverse(active)
+	return active
+}
+
+// SortedCueIndex accelerates repeated playback lookups on a start-sorted track
+// using a flat max-end segment tree. Single-cue At runs in O(log N), and
+// ActiveIndices prunes expired subtrees in O(log N + K log(N/K) + K) (with the
+// K log(N/K) output term defined as 0 at K = 0), even when an early long-running
+// cue spans the entire track. It retains the original cues so later text
+// translations remain visible. Rebuild it whenever the slice or its start/end
+// timings change.
 type SortedCueIndex struct {
-	cues   []Cue
-	maxEnd []time.Duration
+	cues    []Cue
+	size    int             // smallest power of two >= len(cues)
+	maxTree []time.Duration // 1-indexed binary segment tree of End maxima over [0, size)
+}
+
+type cueSegFrame struct {
+	node int
+	l    int
+	r    int
 }
 
 func NewSortedCueIndex(cues []Cue) *SortedCueIndex {
-	idx := &SortedCueIndex{cues: cues, maxEnd: make([]time.Duration, len(cues))}
-	for i, c := range cues {
-		idx.maxEnd[i] = c.End
-		if i > 0 {
-			idx.maxEnd[i] = max(idx.maxEnd[i-1], c.End)
-		}
+	n := len(cues)
+	if n == 0 {
+		return &SortedCueIndex{cues: cues}
 	}
-	return idx
+	size := 1
+	for size < n {
+		size <<= 1
+	}
+	tree := make([]time.Duration, 2*size)
+	for i, c := range cues {
+		tree[size+i] = c.End
+	}
+	for i := n; i < size; i++ {
+		tree[size+i] = math.MinInt64
+	}
+	for i := size - 1; i >= 1; i-- {
+		tree[i] = max(tree[i<<1], tree[i<<1|1])
+	}
+	return &SortedCueIndex{cues: cues, size: size, maxTree: tree}
 }
 
-// At returns the same cue as CueAtSorted. A gap costs one binary search.
+func (idx *SortedCueIndex) findEdgeActive(lo, hi int, pos time.Duration, rightmost bool) int {
+	if lo >= hi || idx.size == 0 || idx.maxTree[1] <= pos {
+		return -1
+	}
+	var stack [64]cueSegFrame
+	sp := 1
+	stack[0] = cueSegFrame{node: 1, l: 0, r: idx.size}
+	for sp > 0 {
+		sp--
+		f := stack[sp]
+		if f.r <= lo || f.l >= hi || idx.maxTree[f.node] <= pos {
+			continue
+		}
+		if f.r-f.l == 1 {
+			return f.l
+		}
+		mid := (f.l + f.r) >> 1
+		left := f.node << 1
+		right := left | 1
+		if rightmost {
+			if lo < mid && idx.maxTree[left] > pos {
+				stack[sp] = cueSegFrame{node: left, l: f.l, r: mid}
+				sp++
+			}
+			if mid < hi && idx.maxTree[right] > pos {
+				stack[sp] = cueSegFrame{node: right, l: mid, r: f.r}
+				sp++
+			}
+		} else {
+			if mid < hi && idx.maxTree[right] > pos {
+				stack[sp] = cueSegFrame{node: right, l: mid, r: f.r}
+				sp++
+			}
+			if lo < mid && idx.maxTree[left] > pos {
+				stack[sp] = cueSegFrame{node: left, l: f.l, r: mid}
+				sp++
+			}
+		}
+	}
+	return -1
+}
+
+// At returns the same cue as CueAtSorted in O(log N) time.
 func (idx *SortedCueIndex) At(pos time.Duration) *Cue {
-	if idx == nil {
+	if idx == nil || len(idx.cues) == 0 {
 		return nil
 	}
 	hi := sort.Search(len(idx.cues), func(i int) bool { return idx.cues[i].Start > pos })
-	if hi == 0 || idx.maxEnd[hi-1] <= pos {
+	last := idx.findEdgeActive(0, hi, pos, true)
+	if last < 0 {
 		return nil
 	}
-	return latestActiveCue(idx.cues[:hi], pos)
+	start := idx.cues[last].Start
+	startLo := sort.Search(last, func(i int) bool { return idx.cues[i].Start >= start })
+	first := idx.findEdgeActive(startLo, last+1, pos, false)
+	if first < 0 {
+		return &idx.cues[last]
+	}
+	return &idx.cues[first]
+}
+
+// AllAt returns pointers to all cues active at pos (Start <= pos < End) in
+// ascending start-time (and input) order in O(log N + K log(N/K) + K) time
+// (with the K log(N/K) output term defined as 0 at K = 0).
+func (idx *SortedCueIndex) AllAt(pos time.Duration) []*Cue {
+	if idx == nil || len(idx.cues) == 0 {
+		return nil
+	}
+	indices, _, _ := idx.ActiveIndices(pos, nil)
+	if len(indices) == 0 {
+		return nil
+	}
+	out := make([]*Cue, len(indices))
+	for i, cueIdx := range indices {
+		out[i] = &idx.cues[cueIdx]
+	}
+	return out
+}
+
+// ActiveIndices appends the indices of all cues active at pos (Start <= pos <
+// End) to dst in ascending index order (start-time and input order), and
+// returns the earliest transition instant after pos at which the active set can
+// change (either the earliest End among active cues or the next cue's Start).
+// Visits O(log N + K log(N/K) + K) nodes (with the K log(N/K) output term
+// defined as 0 at K = 0), even when long-running cues span many expired cues.
+func (idx *SortedCueIndex) ActiveIndices(pos time.Duration, dst []int) (indices []int, nextChange time.Duration, hasNext bool) {
+	indices, nextChange, hasNext, _ = idx.activeIndicesCounted(pos, dst)
+	return indices, nextChange, hasNext
+}
+
+func (idx *SortedCueIndex) activeIndicesCounted(pos time.Duration, dst []int) (indices []int, nextChange time.Duration, hasNext bool, visited int) {
+	if idx == nil || len(idx.cues) == 0 {
+		return dst, 0, false, 0
+	}
+	hi := sort.Search(len(idx.cues), func(i int) bool { return idx.cues[i].Start > pos })
+	if hi < len(idx.cues) {
+		nextChange, hasNext = idx.cues[hi].Start, true
+	}
+	if hi == 0 || idx.size == 0 || idx.maxTree[1] <= pos {
+		return dst, nextChange, hasNext, 1
+	}
+	var stack [64]cueSegFrame
+	sp := 1
+	stack[0] = cueSegFrame{node: 1, l: 0, r: idx.size}
+	for sp > 0 {
+		sp--
+		f := stack[sp]
+		visited++
+		if f.l >= hi || idx.maxTree[f.node] <= pos {
+			continue
+		}
+		if f.r-f.l == 1 {
+			cueIdx := f.l
+			dst = append(dst, cueIdx)
+			if end := idx.cues[cueIdx].End; !hasNext || end < nextChange {
+				nextChange, hasNext = end, true
+			}
+			continue
+		}
+		mid := (f.l + f.r) >> 1
+		left := f.node << 1
+		right := left | 1
+		if mid < hi && idx.maxTree[right] > pos {
+			stack[sp] = cueSegFrame{node: right, l: mid, r: f.r}
+			sp++
+		}
+		if idx.maxTree[left] > pos {
+			stack[sp] = cueSegFrame{node: left, l: f.l, r: mid}
+			sp++
+		}
+	}
+	return dst, nextChange, hasNext, visited
 }
 
 func cuesSortedByStart(cues []Cue) bool {

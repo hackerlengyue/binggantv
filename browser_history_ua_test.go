@@ -76,16 +76,17 @@ func TestBrowserHandoffCookieTransportClonesRelaySettings(t *testing.T) {
 	}
 	defer disabled.CloseIdleConnections()
 
+	// Explicitly configured Cookie headers are overridden where the jar matches
+	// and preserved where the jar has no matching cookie for that URL.
 	for _, tt := range []struct{ url, wantCookie string }{
 		{origin + "/video/segment.ts", "session=scoped"},
-		{origin + "/audio/segment.ts", ""},
-		{"https://other.example.com/video/segment.ts", ""},
+		{origin + "/audio/segment.ts", "session=explicit"},
 	} {
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, tt.url, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
-		req.Header.Set("Cookie", "session=inherited")
+		req.Header.Set("Cookie", "session=explicit")
 		resp, err := cloned.Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -93,6 +94,40 @@ func TestBrowserHandoffCookieTransportClonesRelaySettings(t *testing.T) {
 		_ = resp.Body.Close()
 		if upstream.lastCookie != tt.wantCookie {
 			t.Errorf("Cookie for %s = %q, want %q", tt.url, upstream.lastCookie, tt.wantCookie)
+		}
+	}
+
+	// Redirecting from /video/ (where the handoff injected session=scoped) to
+	// /audio/ or another origin must never carry the handoff-injected cookie.
+	for _, redirectTo := range []string{
+		origin + "/audio/segment.ts",
+		"https://other.example.com/video/segment.ts",
+	} {
+		var sawCookies []string
+		hopRT := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			sawCookies = append(sawCookies, req.Header.Get("Cookie"))
+			if len(sawCookies) == 1 {
+				return &http.Response{
+					StatusCode: http.StatusFound,
+					Header:     http.Header{"Location": []string{redirectTo}},
+					Body:       http.NoBody,
+					Request:    req,
+				}, nil
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: req}, nil
+		})
+		hopClient := &http.Client{Transport: wrapper.CloneWithBase(hopRT)}
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, origin+"/video/master.m3u8", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp, err := hopClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if len(sawCookies) != 2 || sawCookies[0] != "session=scoped" || sawCookies[1] != "" {
+			t.Errorf("redirect to %s saw cookies %q, want [session=scoped, \"\"]", redirectTo, sawCookies)
 		}
 	}
 }

@@ -603,6 +603,12 @@ function makeContext(options) {
     addEventListener: function (type, fn) { (listeners[type] || (listeners[type] = [])).push(fn); }
   };
   context.window = context;
+  if (options.ancestorOrigins !== undefined) {
+    Object.defineProperty(context.location, "ancestorOrigins", {
+      get: function () { return options.ancestorOrigins; },
+      configurable: false
+    });
+  }
   if (options.fetch) { context.fetch = options.fetch; }
   context.top = options.top || context;
   if (options.postMessage) { context.postMessage = options.postMessage; }
@@ -1038,6 +1044,60 @@ if (scenario === "locked-globals") {
   const third = JSON.parse(drainPage(page.context, secret, false, ack2, ""));
   assert.ok(!third.some(item => item && item.url === firstCapture.url), "duplicate retraction emitted");
   process.stdout.write(JSON.stringify({ first: firstRaw, second: secondRaw }));
+} else if (scenario === "ancestor-origins") {
+  const top = makeContext({ href: "https://top.example.com/watch", baseURI: "https://top.example.com/" });
+  const topWin = top.run("window");
+  function runNested(midOrigin, leafOrigin, ancestorOrigins, streamURL, docReferrer, forgedAfterPreload) {
+    const received = [];
+    // Simulate a cross-origin intermediate frame whose location.href throws
+    // SecurityError when inspected from the top window.
+    const mid = { parent: topWin };
+    Object.defineProperty(mid, "location", {
+      get: function () { throw new Error("SecurityError: cross-origin frame"); }
+    });
+    const leaf = makeContext({
+      href: leafOrigin + "/player",
+      baseURI: leafOrigin + "/player",
+      top: top.context,
+      ancestorOrigins: ancestorOrigins,
+      postMessage: function (msg) { received.push(msg); }
+    });
+    leaf.context.parent = mid;
+    if (forgedAfterPreload !== undefined) {
+      leaf.context.location.ancestorOrigins = forgedAfterPreload;
+    }
+    if (docReferrer !== undefined) {
+      leaf.context.document.referrer = docReferrer;
+    }
+    leaf.context.document.querySelectorAll = function () {
+      return [{ nodeType: 1, tagName: "VIDEO", currentSrc: streamURL, readyState: 1 }];
+    };
+    scanNow(leaf.context, secret);
+    assert.ok(received.length > 0, "nested iframe did not post capture");
+    const post = JSON.parse(JSON.stringify(received[received.length - 1]));
+    top.context.emit("message", new top.MessageEvent({
+      data: post, source: leaf.context, isTrusted: true, origin: leafOrigin
+    }));
+  }
+  // 1. Sibling subdomain chain: top.example.com -> mid.example.com -> leaf.example.com
+  runNested("https://mid.example.com", "https://leaf.example.com",
+    ["https://mid.example.com", "https://top.example.com"], "https://cdn.example.com/sibling.m3u8");
+  // 2. Cross-site intermediate chain (A -> B -> A): top.example.com -> evil.other.test -> top.example.com
+  runNested("https://evil.other.test", "https://top.example.com",
+    ["https://evil.other.test", "https://top.example.com"], "https://cdn.example.com/aba.m3u8");
+  // 3. Opaque intermediate ("null"): top.example.com -> null -> top.example.com
+  runNested("null", "https://top.example.com",
+    ["null", "https://top.example.com"], "https://cdn.example.com/opaque.m3u8");
+  // 4. Missing ancestorOrigins on a cross-origin intermediate MUST fail closed
+  //    to opaque even when document.referrer looks same-site!
+  runNested("https://evil.other.test", "https://top.example.com",
+    undefined, "https://cdn.example.com/no-ancestors.m3u8", "https://mid.example.com/page");
+  // 5. Page-forged location.ancestorOrigins added after preload when no native
+  //    getter existed MUST be ignored and fail closed to opaque!
+  runNested("https://evil.other.test", "https://top.example.com",
+    undefined, "https://cdn.example.com/forged-ancestors.m3u8", undefined,
+    ["https://mid.example.com", "https://top.example.com"]);
+  process.stdout.write(drainPage(top.context, secret, false, "", ""));
 } else {
   process.stdout.write("unknown scenario " + scenario);
 }
@@ -1240,5 +1300,58 @@ func TestSecFix18MetadataHostParity(t *testing.T) {
 		if !SniffTargetAllowed(page, target) {
 			t.Errorf("public page capture of %q was blocked", target)
 		}
+	}
+}
+
+func TestPreloadAncestorOriginsSiblingSubdomainAndOpaque(t *testing.T) {
+	raw := runSecHardeningHarness(t, "ancestor-origins")
+	streams := ParseSniffedJSON(raw, "https://top.example.com/watch", "", "")
+	byURL := make(map[string]SniffedStream, len(streams))
+	for _, s := range streams {
+		byURL[s.URL] = s
+	}
+	// 1. Sibling subdomain chain (top.example.com -> mid.example.com -> leaf.example.com):
+	//    mid.location throws SecurityError, so preload uses location.ancestorOrigins
+	//    and keeps the context same-site (opaque=false)!
+	sibling, ok := byURL["https://cdn.example.com/sibling.m3u8"]
+	if !ok {
+		t.Fatalf("missing sibling capture in %s", raw)
+	}
+	if _, _, opaque := sibling.CookieContext(); opaque {
+		t.Fatalf("sibling subdomain chain was wrongly marked opaque (drain=%s)", raw)
+	}
+	// 2. Cross-site intermediate (A -> B -> A) MUST be opaque.
+	aba, ok := byURL["https://cdn.example.com/aba.m3u8"]
+	if !ok {
+		t.Fatalf("missing A->B->A capture in %s", raw)
+	}
+	if _, _, opaque := aba.CookieContext(); !opaque {
+		t.Fatalf("A -> B -> A chain was not marked opaque (drain=%s)", raw)
+	}
+	// 3. Opaque ("null") intermediate MUST be opaque.
+	op, ok := byURL["https://cdn.example.com/opaque.m3u8"]
+	if !ok {
+		t.Fatalf("missing opaque-ancestor capture in %s", raw)
+	}
+	if _, _, opaque := op.CookieContext(); !opaque {
+		t.Fatalf("opaque intermediate ancestor was not marked opaque (drain=%s)", raw)
+	}
+	// 4. Missing ancestorOrigins on a cross-origin intermediate MUST fail closed
+	//    to opaque even when document.referrer looks same-site.
+	noAnc, ok := byURL["https://cdn.example.com/no-ancestors.m3u8"]
+	if !ok {
+		t.Fatalf("missing no-ancestors capture in %s", raw)
+	}
+	if _, _, opaque := noAnc.CookieContext(); !opaque {
+		t.Fatalf("missing ancestorOrigins with same-site document.referrer was wrongly treated as same-site (drain=%s)", raw)
+	}
+	// 5. Page-forged location.ancestorOrigins defined after preload when no native
+	//    getter was present MUST be ignored and marked opaque.
+	forged, ok := byURL["https://cdn.example.com/forged-ancestors.m3u8"]
+	if !ok {
+		t.Fatalf("missing forged-ancestors capture in %s", raw)
+	}
+	if _, _, opaque := forged.CookieContext(); !opaque {
+		t.Fatalf("page-forged ancestorOrigins was wrongly treated as same-site (drain=%s)", raw)
 	}
 }

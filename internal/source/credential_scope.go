@@ -1718,13 +1718,35 @@ func sameOriginClientWithJar(base *http.Client, jar *originScopedProxyJar, initi
 	return sameOriginClientWithJarSuppressingHopFields(base, jar, initial, initial, false, false)
 }
 
+func transportOwnsCookieJar(rt http.RoundTripper) bool {
+	type cookieManager interface {
+		ManagesCookies() bool
+	}
+	type unwrapper interface {
+		Unwrap() http.RoundTripper
+	}
+	for seen := 0; rt != nil && seen < 16; seen++ {
+		if cm, ok := rt.(cookieManager); ok && cm.ManagesCookies() {
+			return true
+		}
+		u, ok := rt.(unwrapper)
+		if !ok {
+			break
+		}
+		rt = u.Unwrap()
+	}
+	return false
+}
+
 // sameOriginClientWithJarSuppressingHopFields enforces the same-origin
 // redirect policy and keeps suppressed hop fields off every hop.
 func sameOriginClientWithJarSuppressingHopFields(base *http.Client, jar *originScopedProxyJar, initial, requestURL *url.URL, suppressUserAgent, suppressReferer bool) *http.Client {
 	cp := *base
 	origCheck := base.CheckRedirect
 	var leftOrigin atomic.Bool
-	if jar != nil {
+	if transportOwnsCookieJar(cp.Transport) {
+		cp.Jar = nil
+	} else if jar != nil {
 		cp.Jar = &hopScopedProxyJar{base: jar, startOrigin: CanonicalOrigin(requestURL.String()), leftOrigin: &leftOrigin}
 	}
 	initialRestricted := IsRestrictedMediaHost(initial.Hostname())

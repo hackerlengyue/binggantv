@@ -5050,7 +5050,7 @@ func browserStreamName(stream browser.SniffedStream, tr func(string) string) str
 	return tr("嗅探浏览器")
 }
 
-// browserListSessionCookies returns the cookies a request to filter.URL would send from the app's
+// browserListSessionCookies returns the cookies matching filter from the app's
 // webview session, which the built-in browser's pages share. The real store only exists once the
 // app is running, so headless callers get none; tests replace the hook to supply cookies.
 var browserListSessionCookies = func(filter mygo.CookieFilter) ([]mygo.Cookie, error) {
@@ -5072,10 +5072,132 @@ type browserPlaybackCookie struct {
 	Expires  time.Time
 	Secure   bool
 	HttpOnly bool
+	SameSite http.SameSite
 	// hostOnly is RFC 6265's host-only-flag, stored apart from Domain: a
 	// host-only cookie and a domain cookie with the same (name, domain, path)
 	// identity are the same cookie, and the later one replaces the earlier.
 	hostOnly bool
+}
+
+// browserCookieSite is the schemeful site (scheme + registrable domain / host)
+// used by RFC 6265bis SameSite evaluation.
+type browserCookieSite struct {
+	scheme string
+	site   string
+}
+
+func browserCookieSiteOfURL(u *url.URL) (browserCookieSite, bool) {
+	if u == nil {
+		return browserCookieSite{}, false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return browserCookieSite{}, false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return browserCookieSite{}, false
+	}
+	site := browserHandoffCookieQueryDomain(host)
+	if site == "" {
+		return browserCookieSite{}, false
+	}
+	return browserCookieSite{scheme: scheme, site: site}, true
+}
+
+func browserCookieSiteOf(raw string) (browserCookieSite, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return browserCookieSite{}, false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return browserCookieSite{}, false
+	}
+	return browserCookieSiteOfURL(u)
+}
+
+// browserCookieContext records the browsing context that initiated a browser→player
+// handoff so SameSite=Strict/Lax cookies are withheld on cross-site subresource
+// requests just as the browser withholds them.
+type browserCookieContext struct {
+	// opaque marks an unverified or sandboxed subframe: every request from it is
+	// treated as cross-site, so only SameSite=None; Secure cookies may attach.
+	opaque bool
+	// sites lists the browsing-context sites (top document and requesting frame
+	// when distinct) that must all match a subresource request's schemeful site
+	// for SameSite=Strict/Lax cookies to be sent.
+	sites []browserCookieSite
+}
+
+func (ctx browserCookieContext) isSameSite(u *url.URL) bool {
+	if ctx.opaque {
+		return false
+	}
+	if len(ctx.sites) == 0 {
+		return true
+	}
+	reqSite, ok := browserCookieSiteOfURL(u)
+	if !ok {
+		return false
+	}
+	for _, s := range ctx.sites {
+		if s != reqSite {
+			return false
+		}
+	}
+	return true
+}
+
+func browserCookieContextFromURLs(rawURLs ...string) browserCookieContext {
+	var sites []browserCookieSite
+	for _, raw := range rawURLs {
+		s, ok := browserCookieSiteOf(raw)
+		if !ok {
+			continue
+		}
+		if !slices.Contains(sites, s) {
+			sites = append(sites, s)
+		}
+	}
+	return browserCookieContext{sites: sites}
+}
+
+func browserHandoffCookieContext(stream browser.SniffedStream, tabURL string, ch model.Channel) browserCookieContext {
+	pageOrigin, frameOrigin, opaqueFrame := stream.CookieContext()
+	if opaqueFrame {
+		return browserCookieContext{opaque: true}
+	}
+	ctx := browserCookieContextFromURLs(pageOrigin, frameOrigin)
+	if len(ctx.sites) > 0 {
+		return ctx
+	}
+	if ctx = browserCookieContextFromURLs(tabURL); len(ctx.sites) > 0 {
+		return ctx
+	}
+	if ctx = browserCookieContextFromURLs(ch[model.KeyHTTPReferrer]); len(ctx.sites) > 0 {
+		return ctx
+	}
+	return browserCookieContextFromURLs(browserHandoffOriginTarget(ch))
+}
+
+func browserCookieHasPrefix(name, prefix string) bool {
+	return len(name) >= len(prefix) && strings.EqualFold(name[:len(prefix)], prefix)
+}
+
+func browserCookieSameSiteOf(raw mygo.CookieSameSite) http.SameSite {
+	switch strings.ToLower(strings.TrimSpace(string(raw))) {
+	case "":
+		return http.SameSiteDefaultMode
+	case "lax":
+		return http.SameSiteLaxMode
+	case "strict":
+		return http.SameSiteStrictMode
+	case "none":
+		return http.SameSiteNoneMode
+	default:
+		return http.SameSiteLaxMode
+	}
 }
 
 func (c browserPlaybackCookie) domainHost() string { return strings.TrimPrefix(c.Domain, ".") }
@@ -5091,6 +5213,33 @@ func (c browserPlaybackCookie) expired(now time.Time) bool {
 	return !c.Expires.IsZero() && !c.Expires.After(now)
 }
 
+// matchesHost reports whether c's domain scope covers host under RFC 6265 §5.1.3:
+// host-only cookies match only their exact host, domain cookies match their
+// domain and subdomains (excluding IP literals and public suffixes).
+func (c browserPlaybackCookie) matchesHost(host string) bool {
+	host = strings.ToLower(strings.TrimSpace(host))
+	domain := c.domainHost()
+	if host == "" || domain == "" {
+		return false
+	}
+	if c.hostOnly {
+		return host == domain
+	}
+	if net.ParseIP(host) != nil || net.ParseIP(domain) != nil {
+		return host == domain
+	}
+	if host == domain {
+		return true
+	}
+	if !strings.HasSuffix(host, "."+domain) {
+		return false
+	}
+	if suffix, _ := publicsuffix.PublicSuffix(domain); suffix == domain {
+		return false
+	}
+	return true
+}
+
 // matches reports whether a request to u would carry the cookie: host-only vs
 // domain cookies, the Secure flag and the cookie path all apply, so a cookie
 // scoped to /video/ never reaches a /audio/ request or another host.
@@ -5098,16 +5247,7 @@ func (c browserPlaybackCookie) matches(u *url.URL) bool {
 	if u == nil {
 		return false
 	}
-	host := strings.ToLower(u.Hostname())
-	domain := c.domainHost()
-	if host == "" || domain == "" {
-		return false
-	}
-	if c.hostOnly {
-		if host != domain {
-			return false
-		}
-	} else if host != domain && !strings.HasSuffix(host, "."+domain) {
+	if !c.matchesHost(u.Hostname()) {
 		return false
 	}
 	if c.Secure && !strings.EqualFold(u.Scheme, "https") {
@@ -5117,6 +5257,17 @@ func (c browserPlaybackCookie) matches(u *url.URL) bool {
 	// sent, so the escaped path is compared: a percent-encoded separator inside
 	// a segment (a%2Fb) is data, not a directory boundary.
 	return browserCookiePathMatches(c.normalizedPath(), u.EscapedPath())
+}
+
+// matchesSameSite enforces RFC 6265bis SameSite rules for subresource/fetch
+// requests initiated from siteCtx: SameSite=None requires Secure+HTTPS and is
+// sent cross-site, while SameSite=Strict, SameSite=Lax, and unspecified
+// (Lax-by-default) cookies are withheld on cross-site requests.
+func (c browserPlaybackCookie) matchesSameSite(u *url.URL, siteCtx browserCookieContext) bool {
+	if c.SameSite == http.SameSiteNoneMode {
+		return c.Secure && u != nil && strings.EqualFold(u.Scheme, "https")
+	}
+	return siteCtx.isSameSite(u)
 }
 
 // browserCookiePathMatches implements RFC 6265's path-match rule.
@@ -5158,10 +5309,15 @@ func browserCookieDefaultPath(requestPath string) string {
 type browserPlaybackCookieJar struct {
 	mu      sync.Mutex
 	cookies []browserPlaybackCookie
+	siteCtx browserCookieContext
 }
 
 func newBrowserPlaybackCookieJar(session []mygo.Cookie) *browserPlaybackCookieJar {
-	jar := &browserPlaybackCookieJar{}
+	return newBrowserPlaybackCookieJarWithContext(session, browserCookieContext{})
+}
+
+func newBrowserPlaybackCookieJarWithContext(session []mygo.Cookie, siteCtx browserCookieContext) *browserPlaybackCookieJar {
+	jar := &browserPlaybackCookieJar{siteCtx: siteCtx}
 	now := time.Now()
 	cookies := make([]browserPlaybackCookie, 0, len(session))
 	for _, c := range session {
@@ -5188,7 +5344,8 @@ func (j *browserPlaybackCookieJar) isEmpty() bool {
 }
 
 // Cookies returns the cookies a request to u carries, longest path first, as
-// RFC 6265 requires.
+// RFC 6265 requires, enforcing SameSite subresource protections against the
+// handoff's browsing context site.
 func (j *browserPlaybackCookieJar) Cookies(u *url.URL) []*http.Cookie {
 	if j == nil || u == nil {
 		return nil
@@ -5201,7 +5358,7 @@ func (j *browserPlaybackCookieJar) Cookies(u *url.URL) []*http.Cookie {
 	}
 	out := make([]*http.Cookie, 0, len(j.cookies))
 	for _, c := range j.cookies {
-		if c.expired(now) || !c.matches(u) || !browserCookieHeaderPairSafe(c.Name, c.Value) {
+		if c.expired(now) || !c.matches(u) || !c.matchesSameSite(u, j.siteCtx) || !browserCookieHeaderPairSafe(c.Name, c.Value) {
 			continue
 		}
 		out = append(out, &http.Cookie{
@@ -5211,6 +5368,7 @@ func (j *browserPlaybackCookieJar) Cookies(u *url.URL) []*http.Cookie {
 			Domain:   c.domainHost(),
 			Secure:   c.Secure,
 			HttpOnly: c.HttpOnly,
+			SameSite: c.SameSite,
 		})
 	}
 	slices.SortStableFunc(out, func(a, b *http.Cookie) int { return len(b.Path) - len(a.Path) })
@@ -5221,7 +5379,9 @@ func (j *browserPlaybackCookieJar) Cookies(u *url.URL) []*http.Cookie {
 // response URL like the browser would scope them. Cookies are keyed by
 // (name, canonical domain, path), so a host-only cookie and a Domain cookie
 // that name the same host replace each other and either one deletes the other
-// (RFC 6265 §5.3 step 11).
+// (RFC 6265 §5.3 step 11). RFC 6265bis __Secure- / __Host- cookie prefix rules,
+// Secure-origin enforcement, and SameSite=None; Secure requirements are
+// enforced before storing or deleting.
 func (j *browserPlaybackCookieJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 	if j == nil || u == nil {
 		return
@@ -5230,6 +5390,7 @@ func (j *browserPlaybackCookieJar) SetCookies(u *url.URL, cookies []*http.Cookie
 	if host == "" {
 		return
 	}
+	isSecureOrigin := strings.EqualFold(u.Scheme, "https")
 	now := time.Now()
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -5240,7 +5401,36 @@ func (j *browserPlaybackCookieJar) SetCookies(u *url.URL, cookies []*http.Cookie
 		if c == nil || c.Name == "" || !browserCookieHeaderPairSafe(c.Name, c.Value) {
 			continue
 		}
-		domain := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(c.Domain), "."))
+		// RFC 6265bis: non-secure origins cannot set Secure cookies.
+		if c.Secure && !isSecureOrigin {
+			continue
+		}
+		// RFC 6265bis: SameSite=None requires Secure.
+		if c.SameSite == http.SameSiteNoneMode && !c.Secure {
+			continue
+		}
+		// RFC 6265bis §5.7 step 17: a cross-site subresource response may only
+		// store or delete SameSite=None (with Secure on HTTPS) cookies; Lax,
+		// Strict, and unspecified (Lax-by-default) cookies are ignored so a
+		// cross-site response cannot overwrite or expire an existing cookie.
+		if c.SameSite != http.SameSiteNoneMode && !j.siteCtx.isSameSite(u) {
+			continue
+		}
+		rawDomain := strings.TrimSpace(c.Domain)
+		// RFC 6265bis cookie prefixes:
+		// - __Secure- requires Secure and an HTTPS origin.
+		// - __Host- requires Secure, an HTTPS origin, NO Domain attribute, and explicit Path=/.
+		if browserCookieHasPrefix(c.Name, "__Secure-") {
+			if !isSecureOrigin || !c.Secure {
+				continue
+			}
+		}
+		if browserCookieHasPrefix(c.Name, "__Host-") {
+			if !isSecureOrigin || !c.Secure || rawDomain != "" || c.Path != "/" {
+				continue
+			}
+		}
+		domain := strings.ToLower(strings.TrimPrefix(rawDomain, "."))
 		hostOnly := true
 		if domain != "" {
 			// RFC 6265 §5.1.3: domain-matching suffix rules apply only to host
@@ -5284,7 +5474,12 @@ func (j *browserPlaybackCookieJar) SetCookies(u *url.URL, cookies []*http.Cookie
 		}
 		stored := browserPlaybackCookie{
 			Name: c.Name, Value: c.Value, Domain: domain, Path: path,
-			Secure: c.Secure, HttpOnly: c.HttpOnly, hostOnly: hostOnly,
+			Secure: c.Secure, HttpOnly: c.HttpOnly, SameSite: c.SameSite, hostOnly: hostOnly,
+		}
+		// RFC 6265bis: a non-HTTPS response must not overwrite or delete an
+		// existing Secure cookie sharing the same (name, domain, path).
+		if !isSecureOrigin && j.hasSecureCookieLocked(stored) {
+			continue
 		}
 		if c.MaxAge < 0 || (c.MaxAge == 0 && !c.Expires.IsZero() && !c.Expires.After(now)) {
 			j.deleteLocked(stored)
@@ -5315,6 +5510,29 @@ func (j *browserPlaybackCookieJar) pruneExpiredLocked(now time.Time) {
 	})
 }
 
+// hasSecureCookieLocked reports whether an insecure (non-HTTPS) cookie would
+// overwrite or shadow any existing Secure cookie of the same name whose domain
+// matches in either direction and whose path is path-matched by target's path,
+// per RFC 6265bis §5.7 step 21. Broader paths (e.g. "/" when a Secure cookie
+// exists at "/app") remain permitted because the more-specific Secure cookie
+// still precedes them on "/app".
+func (j *browserPlaybackCookieJar) hasSecureCookieLocked(target browserPlaybackCookie) bool {
+	targetHost := target.domainHost()
+	targetPath := target.normalizedPath()
+	for _, c := range j.cookies {
+		if !c.Secure || c.Name != target.Name {
+			continue
+		}
+		if !c.matchesHost(targetHost) && !target.matchesHost(c.domainHost()) {
+			continue
+		}
+		if browserCookiePathMatches(c.normalizedPath(), targetPath) {
+			return true
+		}
+	}
+	return false
+}
+
 // deleteLocked removes the cookie with the target's (name, canonical domain,
 // path) identity, whichever kind of cookie stored it.
 func (j *browserPlaybackCookieJar) deleteLocked(target browserPlaybackCookie) {
@@ -5325,22 +5543,12 @@ func (j *browserPlaybackCookieJar) deleteLocked(target browserPlaybackCookie) {
 	})
 }
 
-// names returns the cookie names the jar owns, lowercased. A request header
-// pair with one of these names came from the handoff (or a previous redirect
-// hop), so it must be re-scoped for the request's own URL instead of being
-// replayed.
-func (j *browserPlaybackCookieJar) names() map[string]struct{} {
-	if j == nil {
-		return nil
-	}
-	j.mu.Lock()
-	defer j.mu.Unlock()
-	names := make(map[string]struct{}, len(j.cookies))
-	for _, c := range j.cookies {
-		names[strings.ToLower(c.Name)] = struct{}{}
-	}
-	return names
-}
+// browserHandoffInjectedCookiesKey marks the exact "name=value" pairs that
+// browserHandoffCookieTransport injected onto a hop's cloned request. Tracking
+// injected pairs per hop lets redirect hops drop previously injected handoff
+// cookies without stripping explicitly configured Cookie headers on requests
+// that the handoff jar does not match.
+type browserHandoffInjectedCookiesKey struct{}
 
 // browserHandoffCookieTransport attaches a browser handoff's cookies to every
 // request the playback makes. The player's relay may replace the HTTP client's
@@ -5358,22 +5566,32 @@ func (t *browserHandoffCookieTransport) RoundTrip(req *http.Request) (*http.Resp
 	if req == nil {
 		return nil, errors.New("浏览器Cookie中继收到空请求")
 	}
-	clone := req.Clone(req.Context())
-	applyBrowserHandoffCookieHeader(clone, t.jar)
+	clone := applyBrowserHandoffCookieHeader(req.Clone(req.Context()), t.jar)
 	base := t.base
 	if base == nil {
 		base = http.DefaultTransport
 	}
 	resp, err := base.RoundTrip(clone)
-	if err == nil && resp != nil && t.jar != nil && clone.URL != nil {
-		// The playback's own answers stay in the ephemeral jar, not in the
-		// browser session and never in a channel.
-		t.jar.SetCookies(clone.URL, resp.Cookies())
+	if err == nil && resp != nil {
+		if resp.Request == nil {
+			resp.Request = clone
+		}
+		if t.jar != nil && clone.URL != nil {
+			// The playback's own answers stay in the ephemeral jar, not in the
+			// browser session and never in a channel.
+			t.jar.SetCookies(clone.URL, resp.Cookies())
+		}
 	}
 	return resp, err
 }
 
 func (t *browserHandoffCookieTransport) Unwrap() http.RoundTripper { return t.base }
+
+// ManagesCookies tells relay/source wrappers not to install a second competing
+// http.Client.Jar alongside the browser handoff's ephemeral cookie jar.
+func (t *browserHandoffCookieTransport) ManagesCookies() bool {
+	return t != nil && t.jar != nil
+}
 
 func (t *browserHandoffCookieTransport) CloneWithBase(base http.RoundTripper) http.RoundTripper {
 	return &browserHandoffCookieTransport{base: base, jar: t.jar, ownsBase: true}
@@ -5389,39 +5607,94 @@ func (t *browserHandoffCookieTransport) CloseIdleConnections() {
 	}
 }
 
-// applyBrowserHandoffCookieHeader rewrites req's Cookie header from jar: the
-// cookies the request's URL matches are added, and any handoff-owned pair it
-// inherited from a redirect hop is dropped first, so a cookie cannot follow a
-// hop to a path or host it was never scoped to. Pairs from the channel's own
-// configured headers survive unless the handoff owns that name.
-func applyBrowserHandoffCookieHeader(req *http.Request, jar *browserPlaybackCookieJar) {
-	if req == nil || jar == nil {
-		return
-	}
-	managed := jar.names()
-	var pairs []string
-	if managed != nil {
-		for _, line := range req.Header.Values("Cookie") {
-			for _, pair := range strings.Split(line, ";") {
-				pair = strings.TrimSpace(pair)
-				if pair == "" {
-					continue
-				}
-				name, _, _ := strings.Cut(pair, "=")
-				if _, owned := managed[strings.ToLower(strings.TrimSpace(name))]; owned {
-					continue
-				}
-				pairs = append(pairs, pair)
-			}
+func collectPriorHandoffInjectedCookies(req *http.Request) map[string]struct{} {
+	var prior map[string]struct{}
+	addFromCtx := func(ctx context.Context) {
+		if ctx == nil {
+			return
+		}
+		injected, _ := ctx.Value(browserHandoffInjectedCookiesKey{}).(map[string]struct{})
+		if len(injected) == 0 {
+			return
+		}
+		if prior == nil {
+			prior = make(map[string]struct{}, len(injected))
+		}
+		for pair := range injected {
+			prior[pair] = struct{}{}
 		}
 	}
-	for _, c := range jar.Cookies(req.URL) {
-		pairs = append(pairs, c.Name+"="+c.Value)
+	addFromCtx(req.Context())
+	for resp, hops := req.Response, 0; resp != nil && resp.Request != nil && hops < 32; resp, hops = resp.Request.Response, hops+1 {
+		addFromCtx(resp.Request.Context())
+	}
+	return prior
+}
+
+// applyBrowserHandoffCookieHeader rewrites req's Cookie header from jar:
+//   - any exact pair previously injected by browserHandoffCookieTransport on an
+//     earlier hop (recorded in request context or prior redirect responses) is
+//     stripped so a scoped handoff cookie never follows a redirect out of scope;
+//   - any explicitly configured Cookie pair whose name is NOT matched by jar for
+//     req.URL is preserved intact (so a /segments/-scoped handoff cookie named
+//     sid never strips an explicitly configured sid=manifest-value on /manifest/);
+//   - cookies from jar that match req.URL are added (overriding any explicit
+//     pair of the same name for that matched URL) and recorded on the returned
+//     request's context.
+func applyBrowserHandoffCookieHeader(req *http.Request, jar *browserPlaybackCookieJar) *http.Request {
+	if req == nil || jar == nil {
+		return req
+	}
+	priorInjected := collectPriorHandoffInjectedCookies(req)
+	matched := jar.Cookies(req.URL)
+	var matchedNames map[string]struct{}
+	if len(matched) > 0 {
+		matchedNames = make(map[string]struct{}, len(matched))
+		for _, c := range matched {
+			matchedNames[c.Name] = struct{}{}
+		}
+	}
+	var pairs []string
+	var explicitPairs map[string]struct{}
+	for _, line := range req.Header.Values("Cookie") {
+		for _, pair := range strings.Split(line, ";") {
+			pair = strings.TrimSpace(pair)
+			if pair == "" {
+				continue
+			}
+			if _, wasInjected := priorInjected[pair]; wasInjected {
+				continue
+			}
+			if explicitPairs == nil {
+				explicitPairs = make(map[string]struct{})
+			}
+			explicitPairs[pair] = struct{}{}
+			name, _, _ := strings.Cut(pair, "=")
+			if _, overridden := matchedNames[strings.TrimSpace(name)]; overridden {
+				continue
+			}
+			pairs = append(pairs, pair)
+		}
+	}
+	var injected map[string]struct{}
+	for _, c := range matched {
+		pair := c.Name + "=" + c.Value
+		pairs = append(pairs, pair)
+		if _, alreadyExplicit := explicitPairs[pair]; !alreadyExplicit {
+			if injected == nil {
+				injected = make(map[string]struct{}, len(matched))
+			}
+			injected[pair] = struct{}{}
+		}
 	}
 	req.Header.Del("Cookie")
 	if len(pairs) > 0 {
 		req.Header.Set("Cookie", strings.Join(pairs, "; "))
 	}
+	if len(injected) > 0 || len(priorInjected) > 0 {
+		return req.WithContext(context.WithValue(req.Context(), browserHandoffInjectedCookiesKey{}, injected))
+	}
+	return req
 }
 
 // browserHandoffCookieTransportForClient returns client with the handoff's
@@ -5456,6 +5729,10 @@ func browserHandoffCookieTransportWithJar(client *http.Client, jar *browserPlayb
 		client = guarded
 	}
 	cp := *client
+	// The handoff transport is the sole cookie manager for this client; leaving
+	// a competing http.Client.Jar attached would both bypass SameSite/prefix
+	// enforcement and trigger net/http's redirect stripping of explicit cookies.
+	cp.Jar = nil
 	cp.Transport = &browserHandoffCookieTransport{base: cp.Transport, jar: jar, ownsBase: ownsBase}
 	return &cp
 }
@@ -5502,10 +5779,19 @@ func browserHandoffOriginHost(ch model.Channel) string {
 	return browserHandoffTargetHost(browserHandoffOriginTarget(ch))
 }
 
+// browserCookieStoreTreatsUnsetSameSiteAsNone is true on macOS/darwin, where
+// Foundation's NSHTTPCookie.sameSitePolicy is nil for both omitted SameSite
+// and SameSite=None, causing MyGo to export both as "none" regardless of
+// Secure. Failing closed to SameSiteDefaultMode (Lax-by-default) on snapshot
+// import prevents omitted-SameSite Secure cookies from being promoted to
+// cross-site SameSite=None while keeping same-site HTTP/HTTPS playback valid.
+var browserCookieStoreTreatsUnsetSameSiteAsNone = runtime.GOOS == "darwin"
+
 // browserPlaybackCookieOf converts a session cookie to the handoff form,
-// rejecting anything that could not be sent safely as a request cookie.
-// MyGo marks a domain cookie with a leading dot, so the flag is kept apart from
-// the canonical domain the cookie is keyed by.
+// rejecting anything that could not be sent safely as a request cookie or that
+// violates RFC 6265bis __Secure- / __Host- prefix or SameSite=None; Secure
+// invariants. MyGo marks a domain cookie with a leading dot, so the flag is
+// kept apart from the canonical domain the cookie is keyed by.
 func browserPlaybackCookieOf(c mygo.Cookie) (browserPlaybackCookie, bool) {
 	if !browserCookieHeaderPairSafe(c.Name, c.Value) {
 		return browserPlaybackCookie{}, false
@@ -5519,11 +5805,28 @@ func browserPlaybackCookieOf(c mygo.Cookie) (browserPlaybackCookie, bool) {
 	if domain == "" {
 		return browserPlaybackCookie{}, false
 	}
-	path := strings.TrimSpace(c.Path)
+	rawPath := strings.TrimSpace(c.Path)
+	path := rawPath
 	if path == "" {
 		path = "/"
 	} else if path[0] != '/' {
 		return browserPlaybackCookie{}, false
+	}
+	sameSite := browserCookieSameSiteOf(c.SameSite)
+	if sameSite == http.SameSiteNoneMode {
+		if browserCookieStoreTreatsUnsetSameSiteAsNone {
+			sameSite = http.SameSiteDefaultMode
+		} else if !c.Secure {
+			return browserPlaybackCookie{}, false
+		}
+	}
+	if browserCookieHasPrefix(c.Name, "__Secure-") && !c.Secure {
+		return browserPlaybackCookie{}, false
+	}
+	if browserCookieHasPrefix(c.Name, "__Host-") {
+		if !c.Secure || !hostOnly || rawPath != "/" {
+			return browserPlaybackCookie{}, false
+		}
 	}
 	return browserPlaybackCookie{
 		Name:     c.Name,
@@ -5533,6 +5836,7 @@ func browserPlaybackCookieOf(c mygo.Cookie) (browserPlaybackCookie, bool) {
 		Expires:  c.Expires,
 		Secure:   c.Secure,
 		HttpOnly: c.HTTPOnly,
+		SameSite: sameSite,
 		hostOnly: hostOnly,
 	}, true
 }
@@ -5575,26 +5879,85 @@ func browserHandoffCookieURLs(ch model.Channel) []string {
 	return out
 }
 
+// browserHandoffCookieQueryDomain returns the registrable domain (eTLD+1) to
+// query the browser cookie store with so both host-only cookies on host and
+// parent-domain cookies covering host (including cookies scoped to sibling or
+// segment paths such as /segments/) are returned for per-host filtering.
+func browserHandoffCookieQueryDomain(host string) string {
+	host = strings.ToLower(strings.TrimSpace(host))
+	if host == "" || net.ParseIP(host) != nil {
+		return host
+	}
+	if etld, err := publicsuffix.EffectiveTLDPlusOne(host); err == nil && etld != "" {
+		return etld
+	}
+	return host
+}
+
 // browserPlaybackHandoffCookies reads the session's destination-scoped cookies
-// for a handoff. The lookup is synchronous on MyGo's cookie store; callers run
-// it off the UI thread.
+// for a handoff, including cookies scoped to child or sibling paths on the same
+// playback host (for example an HLS manifest at /manifest/live.m3u8 whose
+// segments under /segments/ require a Path=/segments/ cookie). Each cookie keeps
+// its RFC 6265 domain, path, and Secure attributes in browserPlaybackCookieJar,
+// and cookies whose domain scope does not cover any handoff URL host are never
+// imported. The lookup is synchronous on MyGo's cookie store; callers run it off
+// the UI thread.
 func browserPlaybackHandoffCookies(ch model.Channel) []mygo.Cookie {
 	urls := browserHandoffCookieURLs(ch)
 	if len(urls) == 0 {
 		return nil
 	}
+	hosts := make([]string, 0, len(urls))
+	seenHosts := make(map[string]struct{}, len(urls))
+	queryDomains := make([]string, 0, len(urls))
+	seenDomains := make(map[string]struct{}, len(urls))
+	for _, raw := range urls {
+		u, err := url.Parse(raw)
+		if err != nil {
+			continue
+		}
+		host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+		if host == "" {
+			continue
+		}
+		if _, ok := seenHosts[host]; !ok {
+			seenHosts[host] = struct{}{}
+			hosts = append(hosts, host)
+		}
+		qd := browserHandoffCookieQueryDomain(host)
+		if qd == "" {
+			continue
+		}
+		if _, ok := seenDomains[qd]; !ok {
+			seenDomains[qd] = struct{}{}
+			queryDomains = append(queryDomains, qd)
+		}
+	}
+	if len(hosts) == 0 {
+		return nil
+	}
+	matchesAnyHost := func(cookie browserPlaybackCookie) bool {
+		for _, h := range hosts {
+			if cookie.matchesHost(h) {
+				return true
+			}
+		}
+		return false
+	}
+	now := time.Now()
 	var out []mygo.Cookie
 	seen := make(map[string]struct{})
-	for _, raw := range urls {
-		cookies, err := browserListSessionCookies(mygo.CookieFilter{URL: raw})
+	for _, qd := range queryDomains {
+		cookies, err := browserListSessionCookies(mygo.CookieFilter{Domain: qd})
 		if err != nil {
 			continue
 		}
 		for _, c := range cookies {
-			if _, ok := browserPlaybackCookieOf(c); !ok {
+			cookie, ok := browserPlaybackCookieOf(c)
+			if !ok || cookie.expired(now) || !matchesAnyHost(cookie) {
 				continue
 			}
-			key := strings.ToLower(strings.TrimSpace(c.Domain)) + "\x00" + c.Path + "\x00" + c.Name + "\x00" + c.Value
+			key := strings.ToLower(strings.TrimSpace(c.Domain)) + "\x00" + cookie.normalizedPath() + "\x00" + c.Name + "\x00" + c.Value
 			if _, ok := seen[key]; ok {
 				continue
 			}
@@ -5676,6 +6039,7 @@ type browserPlaybackTicket struct {
 	navGen    uint64
 	stopGen   uint64
 	hadView   bool
+	cookieCtx browserCookieContext
 	// muteToken ties this handoff to the tab's automatic mute while its
 	// playback outcome is still unknown. Overlapping handoffs share the mute,
 	// and a failed one is rolled back only once the last pending token failed
@@ -5748,6 +6112,7 @@ func (a *app) browserPlayStream(stream browser.SniffedStream) {
 		st, _ = v.(*browserWindowState)
 	}
 	ticket := browserPlaybackTicket{intentGen: a.playbackIntentGen.Load()}
+	var tabURL string
 	if st != nil {
 		st.mu.Lock()
 		st.browserPlaySeq++
@@ -5757,10 +6122,16 @@ func (a *app) browserPlayStream(stream browser.SniffedStream) {
 			ticket.view = tab.webView
 			ticket.viewGen, ticket.navGen, ticket.stopGen = tab.viewGen, tab.navGen, tab.stopGen
 			ticket.hadView = tab.webView != nil
+			if tab.committedURL != "" {
+				tabURL = tab.committedURL
+			} else {
+				tabURL = tab.url
+			}
 		}
 		st.mu.Unlock()
 	}
 	ch := a.browserChannelFromStream(stream)
+	ticket.cookieCtx = browserHandoffCookieContext(stream, tabURL, ch)
 	// A page's Referer/UA already force the built-in player, because an external
 	// player cannot carry custom headers. Cookie attachment follows the routing
 	// that will actually run, so a headerless stream the built-in player takes
@@ -5854,10 +6225,13 @@ func (a *app) finishBrowserPlaybackHandoff(st *browserWindowState, ticket browse
 		}
 	}
 	a.clearBrowserHandoffCookies()
-	if !external {
-		if jar := newBrowserPlaybackCookieJar(cookies); !jar.isEmpty() {
-			a.setBrowserHandoffCookies(ch, jar)
-		}
+	if !external && len(browserHandoffCookieURLs(ch)) > 0 {
+		// Always register the ephemeral handoff jar for HTTP(S) handoffs—even
+		// when the initial snapshot is empty or fully filtered—so playback
+		// response Set-Cookie headers stay governed by the handoff's SameSite,
+		// prefix, and Secure-overwrite policy instead of falling back to the
+		// relay's ordinary jar.
+		a.setBrowserHandoffCookies(ch, newBrowserPlaybackCookieJarWithContext(cookies, ticket.cookieCtx))
 	}
 	loadReqID := a.player.loadReqID
 	var attempt *browserHandoffLaunchAttempt
@@ -5878,7 +6252,7 @@ func (a *app) finishBrowserPlaybackHandoff(st *browserWindowState, ticket browse
 				if offloads {
 					// The cookie store is read where the launcher runs, off the
 					// UI thread; the fallback callback consumes this snapshot.
-					attempt.prepareFallback(newBrowserPlaybackCookieJar(browserPlaybackHandoffCookies(ch)), err)
+					attempt.prepareFallback(newBrowserPlaybackCookieJarWithContext(browserPlaybackHandoffCookies(ch), ticket.cookieCtx), err)
 				} else {
 					a.attachBrowserHandoffCookiesAfterLaunchFailure(st, ticket, ch, loadReqID)
 				}
@@ -6091,7 +6465,7 @@ func (a *app) finishBrowserHandoffRouterFallback(st *browserWindowState, ticket 
 	if launchErr == nil {
 		launchErr = preparedErr
 	}
-	if !jar.isEmpty() {
+	if jar != nil && len(browserHandoffCookieURLs(ch)) > 0 {
 		a.setBrowserHandoffCookies(ch, jar)
 	}
 	if launchErr != nil {
@@ -6248,14 +6622,14 @@ func (a *app) attachBrowserHandoffCookiesAfterLaunchFailure(st *browserWindowSta
 		a.resolveBrowserHandoffMute(st, ticket, true)
 		return
 	}
-	jar := newBrowserPlaybackCookieJar(browserPlaybackHandoffCookies(ch))
+	jar := newBrowserPlaybackCookieJarWithContext(browserPlaybackHandoffCookies(ch), ticket.cookieCtx)
 	// The same load sequence the router's fallback checks: once it moved,
 	// another playback opened and the fallback that follows would be dropped.
 	if a.playbackIntentGen.Load() != owned || a.player.loadReqID != spawnLoadReqID || dropped() {
 		a.resolveBrowserHandoffMute(st, ticket, true)
 		return
 	}
-	if !jar.isEmpty() {
+	if jar != nil && len(browserHandoffCookieURLs(ch)) > 0 {
 		a.setBrowserHandoffCookies(ch, jar)
 	}
 }

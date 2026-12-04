@@ -6810,7 +6810,6 @@ func (a *app) testSubtitleTranslationAsync() {
 	if a.subTestBusy {
 		return
 	}
-	a.syncSubtitleTranslator()
 	a.subTestGen++
 	gen := a.subTestGen
 	a.subTestBusy = true
@@ -6820,9 +6819,13 @@ func (a *app) testSubtitleTranslationAsync() {
 		a.subTestBusy = false
 		return
 	}
-	trc := a.subTranslator
+	// Build a standalone translator from the current settings so testing the
+	// connection never resets the active playback translator's cache, bumps its
+	// generation, or wipes visible live/sidecar caption translations.
+	trc := a.newIsolatedSubtitleTranslator()
 	lang := a.settings.language
 	go func() {
+		defer trc.Close()
 		ctx, cancel := context.WithTimeout(a.baseContext(), 12*time.Second)
 		defer cancel()
 		lat, sample, err := trc.TestConnection(ctx)

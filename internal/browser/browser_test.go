@@ -457,3 +457,86 @@ func TestBrowserKeysStripDefaultPorts(t *testing.T) {
 		}
 	}
 }
+
+func TestSniffedStreamCookieContext(t *testing.T) {
+	// Top-frame capture with Referrer-Policy: no-referrer still preserves its
+	// verified page origin for SameSite cookie evaluation even though Referer is omitted.
+	topRaw := `[{"url":"https://cdn.site-b.example/live.m3u8","top":true,"refPolicy":"no-referrer"}]`
+	topStreams := ParseSniffedJSON(topRaw, "https://watch.site-a.example/player", "", "")
+	if len(topStreams) != 1 {
+		t.Fatalf("parsed %d top streams, want 1", len(topStreams))
+	}
+	page, frame, opaque := topStreams[0].CookieContext()
+	if opaque || page != "https://watch.site-a.example" || frame != "https://watch.site-a.example" {
+		t.Fatalf("top CookieContext = (%q, %q, %v), want (https://watch.site-a.example, https://watch.site-a.example, false)",
+			page, frame, opaque)
+	}
+
+	// Verified cross-site iframe carries both top page origin and frame origin.
+	iframeRaw := `[{"url":"https://cdn.site-b.example/live.m3u8","frame":"f1","frameOrigin":"https://embed.site-b.example"}]`
+	iframeStreams := ParseSniffedJSON(iframeRaw, "https://watch.site-a.example/player", "", "")
+	if len(iframeStreams) != 1 {
+		t.Fatalf("parsed %d iframe streams, want 1", len(iframeStreams))
+	}
+	page, frame, opaque = iframeStreams[0].CookieContext()
+	if opaque || page != "https://watch.site-a.example" || frame != "https://embed.site-b.example" {
+		t.Fatalf("iframe CookieContext = (%q, %q, %v), want (https://watch.site-a.example, https://embed.site-b.example, false)",
+			page, frame, opaque)
+	}
+
+	// Unverified/opaque subframe reports opaque=true so SameSite=Strict/Lax
+	// cookies are withheld regardless of the top page.
+	unverifiedRaw := `[{"url":"https://cdn.site-a.example/live.m3u8","frame":"f1"}]`
+	unverifiedStreams := ParseSniffedJSON(unverifiedRaw, "https://watch.site-a.example/player", "", "")
+	if len(unverifiedStreams) != 1 {
+		t.Fatalf("parsed %d unverified streams, want 1", len(unverifiedStreams))
+	}
+	if _, _, opaque = unverifiedStreams[0].CookieContext(); !opaque {
+		t.Fatal("unverified subframe CookieContext did not report opaque=true")
+	}
+
+	// RFC 6265bis §5.2.1: A -> B -> A nested iframe (same-site leaf inside a
+	// cross-site intermediate iframe) MUST report opaque=true!
+	abaRaw := `[{"url":"https://cdn.site-a.example/live.m3u8","frame":"f2","frameOrigin":"https://watch.site-a.example","frameAncestors":["https://embed.site-b.example"]}]`
+	abaStreams := ParseSniffedJSON(abaRaw, "https://watch.site-a.example/player", "", "")
+	if len(abaStreams) != 1 {
+		t.Fatalf("parsed %d A->B->A streams, want 1", len(abaStreams))
+	}
+	if _, _, opaque = abaStreams[0].CookieContext(); !opaque {
+		t.Fatal("A -> B -> A nested iframe CookieContext did not report opaque=true")
+	}
+
+	// An unverified/cross-origin intermediate ancestor reported as "" by the top
+	// window's parent walk MUST also report opaque=true.
+	opaqueAncRaw := `[{"url":"https://cdn.site-a.example/live.m3u8","frame":"f2","frameOrigin":"https://watch.site-a.example","frameAncestors":[""]}]`
+	opaqueAncStreams := ParseSniffedJSON(opaqueAncRaw, "https://watch.site-a.example/player", "", "")
+	if len(opaqueAncStreams) != 1 {
+		t.Fatalf("parsed %d opaque-ancestor streams, want 1", len(opaqueAncStreams))
+	}
+	if _, _, opaque = opaqueAncStreams[0].CookieContext(); !opaque {
+		t.Fatal("opaque intermediate ancestor CookieContext did not report opaque=true")
+	}
+
+	// Scheme-mismatched intermediate ancestor (https://A -> http://A -> https://A)
+	// is schemefully cross-site and MUST report opaque=true.
+	schemeAncRaw := `[{"url":"https://cdn.site-a.example/live.m3u8","frame":"f2","frameOrigin":"https://watch.site-a.example","frameAncestors":["http://watch.site-a.example"]}]`
+	schemeAncStreams := ParseSniffedJSON(schemeAncRaw, "https://watch.site-a.example/player", "", "")
+	if len(schemeAncStreams) != 1 {
+		t.Fatalf("parsed %d scheme-ancestor streams, want 1", len(schemeAncStreams))
+	}
+	if _, _, opaque = schemeAncStreams[0].CookieContext(); !opaque {
+		t.Fatal("scheme-mismatched intermediate ancestor CookieContext did not report opaque=true")
+	}
+
+	// Schemefully same-site intermediate ancestor (https://A -> https://sub.A -> https://A)
+	// remains same-site (opaque=false).
+	sameSiteAncRaw := `[{"url":"https://cdn.site-a.example/live.m3u8","frame":"f2","frameOrigin":"https://watch.site-a.example","frameAncestors":["https://embed.site-a.example"]}]`
+	sameSiteAncStreams := ParseSniffedJSON(sameSiteAncRaw, "https://watch.site-a.example/player", "", "")
+	if len(sameSiteAncStreams) != 1 {
+		t.Fatalf("parsed %d same-site-ancestor streams, want 1", len(sameSiteAncStreams))
+	}
+	page, frame, opaque = sameSiteAncStreams[0].CookieContext()
+	if opaque || page != "https://watch.site-a.example" || frame != "https://watch.site-a.example" {
+		t.Fatalf("same-site ancestor CookieContext = (%q, %q, %v), want same-site non-opaque", page, frame, opaque)
+	}
+}

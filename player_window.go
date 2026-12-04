@@ -20,7 +20,6 @@ import (
 	"regexp"
 	"runtime"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -288,6 +287,10 @@ type playerExtraState struct {
 	nativeStallDetector         nativeLiveStallDetector
 	nativeSubBridge             nativeSubtitleBridge
 	subCuesGen                  uint64 // Cue timing and slice changes. Translations leave the index intact.
+	subCueIDs                   []uint64
+	subCueIDsFirst              *subtitle.Cue
+	nextSubCueID                uint64
+	subCueInFlight              atomic.Int32
 	nativePausedBeforeBuffering bool
 	nativeFittedReqID           uint64
 	nativeFirstFrameShownReqID  uint64
@@ -14630,6 +14633,8 @@ func (a *app) launchCurrentInExternal(kind player.ExternalPlayerKind) {
 	a.launchChannelInExternal(cfgID, ch, kind)
 }
 
+var translateSubtitleCueFn = translateSubtitleCue
+
 // translateSubtitleCue translates a sidecar or embedded subtitle cue using
 // "auto" source language so an unrelated global ASR model language never
 // poisons cue translation. Uses TranslateWithSource when available on the
@@ -14864,90 +14869,159 @@ func (a *app) renderPlayerSubtitleOverlay(c *ui.Context, pos time.Duration, pain
 		}
 	}
 	if origText == "" && transText == "" && len(a.player.subCues) > 0 {
-		cueIdx := -1
-		var cue subtitle.Cue
-		found := false
-		var sidecarCue *subtitle.Cue
-		if a.hasNativePlayer() {
-			// Native path: O(log N) index lookup plus a repaint exactly when the
-			// caption changes. ActiveCue also returns the cue index so a bilingual
-			// translation can be written back to exactly this cue.
-			var nextChange time.Duration
-			var hasNext bool
-			cueIdx, cue, nextChange, hasNext, found = ex.nativeSubBridge.ActiveCue(a.player.subCues, ex.subCuesGen, pos, offsetMs)
-			if wait := nativeSubtitleRepaintDelay(a.player.playing, hasNext, pos, nextChange, a.player.rateIdx); wait > 0 {
-				c.After(wait)
-			}
-		} else if active := ex.nativeSubBridge.SortedCueAt(a.player.subCues, ex.subCuesGen, nativeSubtitleOffsetTime(pos, -offsetMs)); active != nil {
-			sidecarCue = active
-			cue = *active
-			found = true
+		// Sorted multi-cue lookup: O(log N + k) per frame returns every active
+		// cue in start-time (and input) order so overlapping dialogue stays
+		// visible while scheduling repaints at each cue's start/end boundary
+		// for both native and relay playback paths.
+		activeIndices, nextChange, hasNext := ex.nativeSubBridge.ActiveCues(a.player.subCues, ex.subCuesGen, pos, offsetMs)
+		cuePlaying := a.player.playing && !a.playerSleepProtected() && a.player.loadErr == "" && !a.activePlayerEnded()
+		if cuePlaying && !a.hasNativePlayer() && a.player.video != nil && a.player.video.Ended() {
+			cuePlaying = false
 		}
-		if found {
-			// Sorted cue lookup: O(log N) per frame instead of a linear scan over a
-			// feature-length track (a 3-hour ASS file holds tens of thousands of cues).
-			origText = cue.Text
-			transText = cue.Translated
-			if transText != "" {
-				ex.subTransError = ""
-			}
-			canRetry := cue != a.player.lastCueAttempt || time.Since(a.player.lastCueTriedAt) >= 30*time.Second
-			if a.cueTranslationEnabled() && cue.Translated == "" && canRetry && a.subTranslator != nil && a.hasDispatcher() {
-				a.player.lastCueAttempt = cue
-				a.player.lastCueTriedAt = time.Now()
-				textCopy := cue.Text
-				// APTV Ch. 8.6: carry the channel/category/programme context and the
-				// preceding dialogue so the provider can disambiguate the line.
-				mediaCtx := a.subtitleMediaContext()
-				if sidecarCue != nil {
-					cueIdx = subtitleCueIndex(a.player.subCues, sidecarCue)
+		if wait := nativeSubtitleRepaintDelay(cuePlaying, hasNext, pos, nextChange, a.player.rateIdx); wait > 0 {
+			c.After(wait)
+		}
+		cueIDs := ex.ensureSubCueIDs(a.player.subCues)
+		reqID := a.player.loadReqID
+		subGen := a.player.subGen
+		transGen := a.player.subTransGen
+		busyRetry := ex.nativeSubBridge.busyRetryPending &&
+			ex.nativeSubBridge.transAttemptLoad == reqID &&
+			ex.nativeSubBridge.transAttemptSub == subGen &&
+			ex.nativeSubBridge.transAttemptGen == transGen
+		ex.nativeSubBridge.syncTranslationState(reqID, subGen, transGen, a.player.lastCueAttempt, a.player.lastCueTriedAt)
+		ex.nativeSubBridge.busyRetryPending = false
+		if len(activeIndices) == 0 {
+			ex.nativeSubBridge.setLastActiveCueIDs(nil)
+			ex.subTransError = ""
+		} else {
+			activeIDs := make([]uint64, len(activeIndices))
+			for i, idx := range activeIndices {
+				id := cueIDs[idx]
+				activeIDs[i] = id
+				if a.player.subCues[idx].Translated != "" {
+					ex.nativeSubBridge.clearCueTranslationError(id)
 				}
-				ctxLines := a.sidecarTranslationContextLines(cueIdx)
-				reqID := a.player.loadReqID
-				subGen := a.player.subGen
-				transGen := a.player.subTransGen
+			}
+			ex.nativeSubBridge.setLastActiveCueIDs(activeIDs)
+			ex.subTransError = ex.nativeSubBridge.activeCueTranslationError(activeIDs)
+			origText, transText = joinActiveSubtitleCues(a.player.subCues, activeIndices, a.settings.subTranslationMode == "仅译文")
+			if a.cueTranslationEnabled() && a.subTranslator != nil && a.hasDispatcher() {
+				now := time.Now()
+				ex.nativeSubBridge.pruneCueTranslationAttempts(now)
 				tr := a.subTranslator
-				go func() {
-					ctx, cancel := context.WithTimeout(a.baseContext(), 8*time.Second)
-					defer cancel()
-					res, err := translateSubtitleCue(ctx, tr, textCopy, ctxLines, mediaCtx)
-					if err != nil {
-						// APTV Ch. 14.3: a failed sidecar translation must surface next
-						// to the untranslated original instead of being discarded.
+				localAvail := maxCueTranslationInFlight - int(ex.subCueInFlight.Load())
+				trAvail := tr.AvailableCapacity()
+				budget := min(localAvail, trAvail)
+				var mediaCtx subtitle.MediaContext
+				mediaCtxReady := false
+				deferredForCapacity := false
+				hasUntranslated := false
+				for i, idx := range activeIndices {
+					cueIdx := idx
+					cueID := activeIDs[i]
+					cue := a.player.subCues[cueIdx]
+					if cue.Translated != "" || cue.Text == "" {
+						continue
+					}
+					hasUntranslated = true
+					if !ex.nativeSubBridge.canAttemptCueTranslation(cueID, cue, now, a.player.lastCueAttempt, a.player.lastCueTriedAt) {
+						continue
+					}
+					if budget <= 0 {
+						deferredForCapacity = true
+						break
+					}
+					budget--
+					ex.nativeSubBridge.markCueTranslationInFlight(reqID, subGen, transGen, cueID)
+					ex.subCueInFlight.Add(1)
+					a.player.lastCueAttempt = cue
+					a.player.lastCueTriedAt = now
+					if !mediaCtxReady {
+						// APTV Ch. 8.6: carry the channel/category/programme context and the
+						// preceding dialogue so the provider can disambiguate the line.
+						mediaCtx = a.subtitleMediaContext()
+						mediaCtxReady = true
+					}
+					textCopy := cue.Text
+					cueStart := cue.Start
+					ctxLines := a.sidecarTranslationContextLines(cueIdx)
+					go func() {
+						released := false
+						releaseInFlight := func() {
+							if !released {
+								released = true
+								ex.subCueInFlight.Add(-1)
+							}
+						}
+						defer releaseInFlight()
+						ctx, cancel := context.WithTimeout(a.baseContext(), 8*time.Second)
+						defer cancel()
+						res, err := translateSubtitleCueFn(ctx, tr, textCopy, ctxLines, mediaCtx)
+						cancel()
+						// Release the in-flight slot strictly before queuing the UI
+						// callback so the render triggered by dispatchTo never sees
+						// this worker's slot still occupied and skips its busy timer.
+						releaseInFlight()
+						if err != nil {
+							busy := errors.Is(err, subtitle.ErrTranslationBusy)
+							// APTV Ch. 14.3: a failed sidecar translation must surface next
+							// to the untranslated original instead of being discarded.
+							// ErrTranslationBusy leaves the cue eligible without cooldown.
+							a.dispatchTo(winScopePlayer, func() {
+								if a.player.loadReqID != reqID || a.player.subGen != subGen || a.player.subTransGen != transGen {
+									return
+								}
+								ex := a.playerExtra()
+								ex.nativeSubBridge.clearCueTranslationInFlight(cueID)
+								if busy {
+									ex.nativeSubBridge.clearCueTranslationCooldown(cueID)
+									if ex.nativeSubBridge.lastAttemptCueID == cueID &&
+										len(ex.nativeSubBridge.transInFlight) == 0 &&
+										len(ex.nativeSubBridge.transAttempts) == 0 &&
+										len(ex.nativeSubBridge.transErrors) == 0 {
+										a.player.lastCueAttempt = subtitle.Cue{}
+										a.player.lastCueTriedAt = time.Time{}
+										ex.nativeSubBridge.lastAttemptCueID = 0
+									}
+									ex.nativeSubBridge.busyRetryPending = true
+									return
+								}
+								ex.nativeSubBridge.recordCueTranslationCooldown(reqID, subGen, transGen, cueID, time.Now())
+								if a.settings.validateTranslation {
+									ids := ex.ensureSubCueIDs(a.player.subCues)
+									if findCueIndexByID(a.player.subCues, ids, cueIdx, cueID, cueStart) >= 0 {
+										msg := i18n.T(a.settings.language, "字幕翻译失败：") + err.Error()
+										ex.nativeSubBridge.recordCueTranslationError(reqID, subGen, transGen, cueID, msg)
+										ex.subTransError = ex.nativeSubBridge.activeCueTranslationError(ex.nativeSubBridge.lastActiveIDs)
+									}
+								}
+							})
+							return
+						}
 						a.dispatchTo(winScopePlayer, func() {
 							if a.player.loadReqID != reqID || a.player.subGen != subGen || a.player.subTransGen != transGen {
 								return
 							}
-							if a.settings.validateTranslation {
-								a.playerExtra().subTransError = i18n.T(a.settings.language, "字幕翻译失败：") + err.Error()
+							ex := a.playerExtra()
+							ex.nativeSubBridge.clearCueTranslationInFlight(cueID)
+							if res == "" {
+								ex.nativeSubBridge.recordCueTranslationCooldown(reqID, subGen, transGen, cueID, time.Now())
+								return
 							}
+							ex.nativeSubBridge.clearCueTranslationCooldown(cueID)
+							ex.nativeSubBridge.clearCueTranslationError(cueID)
+							ids := ex.ensureSubCueIDs(a.player.subCues)
+							if targetIdx := findCueIndexByID(a.player.subCues, ids, cueIdx, cueID, cueStart); targetIdx >= 0 {
+								a.player.subCues[targetIdx].Translated = res
+							}
+							ex.subTransError = ex.nativeSubBridge.activeCueTranslationError(ex.nativeSubBridge.lastActiveIDs)
 						})
-						return
-					}
-					if res == "" {
-						return
-					}
-					a.dispatchTo(winScopePlayer, func() {
-						if a.player.loadReqID != reqID || a.player.subGen != subGen || a.player.subTransGen != transGen {
-							return
-						}
-						a.playerExtra().subTransError = ""
-						if cueIdx >= 0 && cueIdx < len(a.player.subCues) && a.player.subCues[cueIdx] == cue {
-							a.player.subCues[cueIdx].Translated = res
-							return
-						}
-						// An embedded batch can insert cues ahead of this one while
-						// translation runs. Match its timing as well as its text.
-						cues := a.player.subCues
-						i := sort.Search(len(cues), func(i int) bool { return cues[i].Start >= cue.Start })
-						for ; i < len(cues) && cues[i].Start == cue.Start; i++ {
-							if cues[i] == cue {
-								cues[i].Translated = res
-								break
-							}
-						}
-					})
-				}()
+					}()
+				}
+				if (deferredForCapacity || (busyRetry && hasUntranslated)) && ex.subCueInFlight.Load() == 0 && !a.playerSleepProtected() {
+					c.After(250 * time.Millisecond)
+				}
 			}
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	stdjson "encoding/json"
+	"net"
 	"net/netip"
 	"net/url"
 	"slices"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"golang.org/x/net/idna"
+	"golang.org/x/net/publicsuffix"
 )
 
 // MaxTabs is the number of simultaneously open sniffer browser tabs (APTV Ch. 9.4.3).
@@ -98,7 +100,11 @@ type SniffedStream struct {
 	// A directly constructed SniffedStream leaves both this flag and frameOrigin unset, which
 	// keeps its caller-supplied Referer as its page context.
 	unverifiedFrame bool
-	chapter         bool
+	// opaqueAncestor is set when any intermediate frame ancestor between the
+	// requesting subframe and the top document is opaque, unverifiable, or
+	// schemefully cross-site to the top document (RFC 6265bis §5.2.1).
+	opaqueAncestor bool
+	chapter        bool
 }
 
 // PlaybackContext returns the saved Referer and revalidates the companion URL
@@ -136,6 +142,47 @@ func (s SniffedStream) PlaybackContext() (referer, audio string) {
 		referer = mediaRefererForTargets(s.Referer, s.refPolicy, s.URL, audio)
 	}
 	return referer, audio
+}
+
+func cookieSchemefulSite(rawOrigin string) (scheme, site string, ok bool) {
+	u, err := url.Parse(strings.TrimSpace(rawOrigin))
+	if err != nil {
+		return "", "", false
+	}
+	scheme = strings.ToLower(strings.TrimSpace(u.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return "", "", false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	if host == "" {
+		return "", "", false
+	}
+	if net.ParseIP(host) != nil {
+		return scheme, host, true
+	}
+	if etld, err := publicsuffix.EffectiveTLDPlusOne(host); err == nil && etld != "" {
+		return scheme, etld, true
+	}
+	return scheme, host, true
+}
+
+// CookieContext returns the verified top-level document origin and requesting
+// frame origin for SameSite cookie evaluation, plus whether the requesting
+// frame or any intermediate ancestor is opaque, unverified, or cross-site to
+// the top-level document per RFC 6265bis §5.2.1.
+func (s SniffedStream) CookieContext() (pageOrigin, frameOrigin string, opaqueFrame bool) {
+	if s.unverifiedFrame || s.opaqueAncestor {
+		return s.pageOrigin, "", true
+	}
+	page := s.pageOrigin
+	if page == "" {
+		page = s.Referer
+	}
+	frame := s.frameOrigin
+	if frame == "" {
+		frame = page
+	}
+	return page, frame, false
 }
 
 // verifiedFrameScope reports whether the stream carries a frame scope the browser itself
@@ -795,6 +842,7 @@ func mergeSniffedStream(existing *SniffedStream, incoming SniffedStream) bool {
 		existing.Referer, existing.omitReferer, existing.pageOrigin = incoming.Referer, incoming.omitReferer, incoming.pageOrigin
 		existing.refPolicy = incoming.refPolicy
 		existing.frameOrigin, existing.unverifiedFrame = incoming.frameOrigin, incoming.unverifiedFrame
+		existing.opaqueAncestor = incoming.opaqueAncestor
 	}
 	// A capture of the same frame route can arrive before the browser has reported that frame's
 	// origin, so a later verified observation upgrades the stored provenance. It is adopted
@@ -807,6 +855,7 @@ func mergeSniffedStream(existing *SniffedStream, incoming SniffedStream) bool {
 		existing.Referer, existing.omitReferer, existing.pageOrigin = incoming.Referer, incoming.omitReferer, incoming.pageOrigin
 		existing.refPolicy = incoming.refPolicy
 		existing.frameOrigin, existing.unverifiedFrame = incoming.frameOrigin, false
+		existing.opaqueAncestor = incoming.opaqueAncestor
 		// The upgrade moves the verified scope and the companion track it validated
 		// together, but only a confirming observation may attach audio to an already
 		// confirmed capture. An unconfirmed upgrade observation's audio belongs to no
@@ -1380,6 +1429,10 @@ type sniffedItem struct {
 	// retroactively authorize this capture. A pointer distinguishes an explicitly bound empty
 	// origin (opaque/sandboxed frame) from a legacy payload that only carries the frame map below.
 	FrameOrigin *string `json:"frameOrigin,omitempty"`
+	// FrameAncestors records verified intermediate ancestor origins between this
+	// subframe and the top document; an empty entry marks an opaque/unverifiable
+	// intermediate frame so RFC 6265bis §5.2.1 treats the context as cross-site.
+	FrameAncestors []string `json:"frameAncestors,omitempty"`
 	// FrameReg is the top window's monotonic registration token for the capture's frame. New
 	// payloads always carry it for iframe captures; legacy fixtures carry neither it nor
 	// FrameOrigin and are resolved through VerifiedFrameOrigins instead.
@@ -2166,6 +2219,26 @@ func (drain SnifferDrain) streams(pageURL, pageTitle, userAgent string, perFrame
 				confirmed = true
 			}
 		}
+		opaqueAncestor := false
+		if !top && len(item.FrameAncestors) > 0 {
+			pageScheme, pageSite, pageOK := cookieSchemefulSite(pageOrigin)
+			if !pageOK || len(item.FrameAncestors) > 32 {
+				opaqueAncestor = true
+			} else {
+				for _, rawAnc := range item.FrameAncestors {
+					ancOrigin, _ := webOrigin(rawAnc)
+					if ancOrigin == "" {
+						opaqueAncestor = true
+						break
+					}
+					ancScheme, ancSite, ancOK := cookieSchemefulSite(ancOrigin)
+					if !ancOK || ancScheme != pageScheme || ancSite != pageSite {
+						opaqueAncestor = true
+						break
+					}
+				}
+			}
+		}
 		stream := SniffedStream{
 			MediaMode:       mode,
 			DurationSec:     duration,
@@ -2195,6 +2268,7 @@ func (drain SnifferDrain) streams(pageURL, pageTitle, userAgent string, perFrame
 			pageOrigin:      pageOrigin,
 			frameOrigin:     frameOrigin,
 			unverifiedFrame: !top && frameOrigin == "",
+			opaqueAncestor:  opaqueAncestor,
 			chapter:         item.Source == "site.chapter" && siteID == "cctv",
 		}
 		if suppressed {
@@ -2385,6 +2459,13 @@ const snifferPreloadScript = `(function () {
     var messageOrigin = nativeGetter(messageProto, "origin");
     var messageData = nativeGetter(messageProto, "data");
     var messageSource = nativeGetter(messageProto, "source");
+    var windowProto = window.Window && window.Window.prototype;
+    var windowParent = nativeGetter(windowProto, "parent");
+    var windowLocation = nativeGetter(windowProto, "location");
+    var locationProto = window.Location && window.Location.prototype;
+    var locationHref = nativeGetter(locationProto, "href");
+    var locationAncestorOrigins = nativeGetter(locationProto, "ancestorOrigins") ||
+      nativeGetter(pageWindow.location, "ancestorOrigins");
     var stopMessage = window.Event && bindCall(window.Event.prototype.stopImmediatePropagation);
     var wallNow = Date.now.bind(Date);
     var performance = window.performance;
@@ -2450,6 +2531,81 @@ const snifferPreloadScript = `(function () {
       if (!messageOrigin) { return ""; }
       var origin = messageOrigin(event);
       return typeof origin === "string" && origin.length <= 512 ? webOriginOf(origin) : "";
+    }
+
+    // verifiedFrameAncestors walks source.parent up to pageWindow to verify the
+    // exact ancestor chain length (RFC 6265bis §5.2.1). Same-origin intermediate
+    // frames are read directly via cur.location.href; cross-origin intermediate
+    // frames (including sibling subdomains such as a.example.com -> b.example.com
+    // -> c.example.com, where cur.location.href throws SecurityError) consult the
+    // subframe's location.ancestorOrigins (validated against the browser-verified
+    // depth and top origin). If ancestorOrigins is unavailable, empty, or invalid,
+    // fail closed by pushing "" so Go marks the frame chain opaque.
+    function readWindowParent(win) {
+      if (!win) { return null; }
+      return windowParent ? windowParent(win) : win.parent;
+    }
+    function readWindowOrigin(win) {
+      if (!win) { return ""; }
+      var loc = windowLocation ? windowLocation(win) : win.location;
+      if (!loc) { return ""; }
+      var href = locationHref ? locationHref(loc) : loc.href;
+      return webOriginOf(href);
+    }
+    function frameAncestorOrigins() {
+      if (!locationAncestorOrigins) { return undefined; }
+      try {
+        var loc = windowLocation ? windowLocation(pageWindow) : pageWindow.location;
+        var list = loc && locationAncestorOrigins(loc);
+        if (list && typeof list.length === "number" && list.length > 0 && list.length <= 32) {
+          var out = privateList();
+          for (var i = 0; i < list.length; i++) {
+            var raw = list[i];
+            arrayPush(out, typeof raw === "string" && raw.length <= 512 ? raw : "");
+          }
+          return out;
+        }
+      } catch (e) {}
+      return undefined;
+    }
+    function verifiedFrameAncestors(source, item) {
+      var out = privateList();
+      try {
+        var topOrigin = readWindowOrigin(pageWindow);
+        var nodes = privateList();
+        var cur = readWindowParent(source);
+        var depth = 0;
+        while (cur && cur !== pageWindow && depth < 32) {
+          depth++;
+          arrayPush(nodes, cur);
+          var next = readWindowParent(cur);
+          if (!next || next === cur) { arrayPush(out, ""); return out; }
+          cur = next;
+        }
+        if (cur !== pageWindow) { arrayPush(out, ""); return out; }
+        if (nodes.length === 0) { return out; }
+        var reported = null;
+        var rawList = item && hasOwn(item, "ancestorOrigins") ? item.ancestorOrigins : null;
+        if (rawList && typeof rawList.length === "number" && rawList.length === nodes.length + 1) {
+          var lastOrigin = typeof rawList[rawList.length - 1] === "string" ? webOriginOf(rawList[rawList.length - 1]) : "";
+          if (topOrigin && lastOrigin === topOrigin) {
+            reported = rawList;
+          }
+        }
+        for (var i = 0; i < nodes.length; i++) {
+          var ancOrigin = "";
+          try { ancOrigin = readWindowOrigin(nodes[i]); } catch (e) { ancOrigin = ""; }
+          if (!ancOrigin && reported) {
+            var cand = reported[i];
+            ancOrigin = typeof cand === "string" && cand.length <= 512 ? webOriginOf(cand) : "";
+          }
+          arrayPush(out, ancOrigin);
+          if (!ancOrigin) { return out; }
+        }
+      } catch (e) {
+        arrayPush(out, "");
+      }
+      return out;
     }
 
     var lastHref = frameHref();
@@ -3776,11 +3932,13 @@ const snifferPreloadScript = `(function () {
           refPolicy: referrerPolicy(item.refPolicy),
           audioURL: typeof item.audioURL === "string" && item.audioURL.length <= MAX_URL_LEN ? item.audioURL : undefined,
           quality: typeof item.quality === "string" ? stringSlice(item.quality, 0, 32) : undefined,
-          // The top-window listener writes these two fields from the MessageEvent the browser
+          // The top-window listener writes these fields from the MessageEvent the browser
           // verified; no iframe-supplied property is ever copied into them. A capture from an
           // earlier registration keeps its own bound origin for its whole lifetime in the queue.
           frameOrigin: typeof item.frame === "string" && item.frame && typeof item.frameOrigin === "string" ?
             stringSlice(item.frameOrigin, 0, 512) : undefined,
+          frameAncestors: typeof item.frame === "string" && item.frame && item.frameAncestors &&
+            item.frameAncestors.length ? item.frameAncestors : undefined,
           frameReg: typeof item.frame === "string" && item.frame &&
             isSafeInteger(item.frameReg) && item.frameReg > 0 ? item.frameReg : undefined,
           at: item.at
@@ -3880,6 +4038,7 @@ const snifferPreloadScript = `(function () {
         refPolicy: docPolicy === "no-referrer" ? docPolicy : referrerPolicy(policy) || docPolicy,
         url: resolved, mime: mime, source: source, href: frameHref(),
         epoch: epoch, top: topFrame, frame: topFrame ? "" : batchPrefix,
+        ancestorOrigins: topFrame ? undefined : frameAncestorOrigins(),
         at: startedAt === undefined ? captureTime() : startedAt
       };
       remember(item);
@@ -3943,7 +4102,7 @@ const snifferPreloadScript = `(function () {
             audioURL: hasOwn(item, "audioURL") ? item.audioURL : undefined,
             quality: hasOwn(item, "quality") ? item.quality : undefined,
             href: href, epoch: item.epoch, frame: frameID, at: item.at, top: false,
-            frameOrigin: origin, frameReg: reg
+            frameOrigin: origin, frameAncestors: verifiedFrameAncestors(source, item), frameReg: reg
           });
         } catch (e) {}
       }, true); }

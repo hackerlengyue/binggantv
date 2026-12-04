@@ -2350,6 +2350,13 @@ func (a *app) translatorSourceLang() string {
 	return "auto"
 }
 
+// newIsolatedSubtitleTranslator builds a standalone Translator from the current
+// settings without mutating the shared active translator, its cache/generation,
+// or any retained playback subtitle translations. Callers must Close it when done.
+func (a *app) newIsolatedSubtitleTranslator() *subtitle.Translator {
+	return subtitle.NewTranslator(a.buildTranslatorConfig())
+}
+
 func (a *app) syncSubtitleTranslator() {
 	if a.subTranslator != nil {
 		a.subTranslator.UpdateConfig(a.buildTranslatorConfig())

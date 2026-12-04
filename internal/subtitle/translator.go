@@ -845,6 +845,21 @@ func (t *Translator) Close() {
 	}
 }
 
+// AvailableCapacity reports how many additional pending translation calls the
+// translator can accept before returning ErrTranslationBusy.
+func (t *Translator) AvailableCapacity() int {
+	if t == nil {
+		return 0
+	}
+	t.mu.Lock()
+	avail := maxPendingTranslations - t.activeCalls
+	t.mu.Unlock()
+	if avail < 0 {
+		return 0
+	}
+	return avail
+}
+
 func normalizeConfig(config TranslatorConfig) TranslatorConfig {
 	if config.Provider == "" {
 		config.Provider = ProviderSystem

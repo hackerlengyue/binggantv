@@ -2509,6 +2509,32 @@ func disableCompressionRoundTripper(rt http.RoundTripper) (http.RoundTripper, bo
 	}
 }
 
+// transportOwnsCookieJar reports whether any wrapper in rt's transport chain
+// already manages request/response cookies (such as a browser handoff cookie
+// transport). When true, the relay leaves cp.Jar nil so net/http neither runs
+// a competing raw cookie jar alongside it nor strips explicitly configured
+// Cookie headers across redirects when Set-Cookie sets a differently-scoped
+// cookie of the same name.
+func transportOwnsCookieJar(rt http.RoundTripper) bool {
+	type cookieManager interface {
+		ManagesCookies() bool
+	}
+	type unwrapper interface {
+		Unwrap() http.RoundTripper
+	}
+	for seen := 0; rt != nil && seen < 16; seen++ {
+		if cm, ok := rt.(cookieManager); ok && cm.ManagesCookies() {
+			return true
+		}
+		u, ok := rt.(unwrapper)
+		if !ok {
+			break
+		}
+		rt = u.Unwrap()
+	}
+	return false
+}
+
 // wrapRelayScopedClientNominated is wrapRelayScopedClient with the origin's
 // Connection nomination. The nomination is applied on every redirect hop:
 // Go's client copies the previous request headers and re-adds Referer itself,
@@ -2540,7 +2566,7 @@ func wrapRelayScopedClientNominated(base *http.Client, jar *originScopedCookieJa
 	// storing and resending cookies for this redirect chain.
 	nominatedCookie := nominatedHas(nominated, "cookie")
 	var hopJar *hopScopedCookieJar
-	if nominatedCookie {
+	if nominatedCookie || transportOwnsCookieJar(cp.Transport) {
 		cp.Jar = nil
 	} else if jar != nil {
 		hopJar = &hopScopedCookieJar{base: jar, startOrigin: canonicalOrigin(requestURL)}
