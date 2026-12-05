@@ -1196,7 +1196,21 @@ func TestDLNASupersededAsyncCastDoesNotOpenAndClosesGuard(t *testing.T) {
 
 		const castAURL = "http://192.168.1.61/old-cast-a.mp4"
 		const castBURL = "http://192.168.1.62/new-cast-b.mp4"
-		var proxyA *dlnaGuardProxy
+		releaseCreate := make(chan struct{})
+		var releaseOnce sync.Once
+		unlockCreate := func() { releaseOnce.Do(func() { close(releaseCreate) }) }
+		prevCreateHook := dlnaCastGuardCreateHook
+		dlnaCastGuardCreateHook = func(target *app, rawURL string) {
+			if target == a && rawURL == castAURL {
+				<-releaseCreate
+			}
+		}
+		t.Cleanup(func() {
+			unlockCreate()
+			dlnaCastGuardCreateHook = prevCreateHook
+		})
+
+		var proxyA atomic.Pointer[dlnaGuardProxy]
 		var replaced sync.Once
 		prevHook := dlnaCastGuardBeforeApplyHook
 		dlnaCastGuardBeforeApplyHook = func(target *app, rawURL string, proxy *dlnaGuardProxy) {
@@ -1204,7 +1218,7 @@ func TestDLNASupersededAsyncCastDoesNotOpenAndClosesGuard(t *testing.T) {
 				return
 			}
 			replaced.Do(func() {
-				proxyA = proxy
+				proxyA.Store(proxy)
 				if err := client.SetAVTransportURI(t.Context(), avControlURL, castBURL, "Cast B"); err != nil {
 					t.Errorf("SetAVTransportURI(B): %v", err)
 				}
@@ -1235,6 +1249,8 @@ func TestDLNASupersededAsyncCastDoesNotOpenAndClosesGuard(t *testing.T) {
 		if err := client.Play(t.Context(), avControlURL); err != nil {
 			t.Fatalf("Play(A): %v", err)
 		}
+		drain()
+		unlockCreate()
 
 		waitUntilCondition(t, 3*time.Second, func() bool {
 			drain()
@@ -1255,10 +1271,11 @@ func TestDLNASupersededAsyncCastDoesNotOpenAndClosesGuard(t *testing.T) {
 		if gotOpens[0].originURL != castBURL || gotOpens[0].muted || math.Abs(gotOpens[0].volume-0.80) > 1e-6 {
 			t.Fatalf("opened cast = %+v, want Cast B (%q, vol=0.80, muted=false)", gotOpens[0], castBURL)
 		}
-		if proxyA == nil {
+		gotProxyA := proxyA.Load()
+		if gotProxyA == nil {
 			t.Fatal("expected proxyA to be captured")
 		}
-		if proxyA.live() {
+		if gotProxyA.live() {
 			t.Fatal("superseded Cast A guard proxy stayed live after Cast B replaced it")
 		}
 		var ownsActiveGuard bool
@@ -1349,18 +1366,32 @@ func TestDLNASupersededAsyncCastDoesNotOpenAndClosesGuard(t *testing.T) {
 		})
 
 		const castAURL = "http://192.168.1.70/post-lock-stop.mp4"
-		var capturedProxy *dlnaGuardProxy
-		var hookCalled bool
+		releaseCreate := make(chan struct{})
+		var releaseOnce sync.Once
+		unlockCreate := func() { releaseOnce.Do(func() { close(releaseCreate) }) }
+		prevCreateHook := dlnaCastGuardCreateHook
+		dlnaCastGuardCreateHook = func(target *app, rawURL string) {
+			if target == a && rawURL == castAURL {
+				<-releaseCreate
+			}
+		}
+		t.Cleanup(func() {
+			unlockCreate()
+			dlnaCastGuardCreateHook = prevCreateHook
+		})
+
+		var capturedProxy atomic.Pointer[dlnaGuardProxy]
+		var hookCalled atomic.Bool
 		prevHook := dlnaCastGuardAfterValidateHook
 		dlnaCastGuardAfterValidateHook = func(target *app, rawURL string, proxy *dlnaGuardProxy) {
 			if target != a || rawURL != castAURL {
 				return
 			}
-			hookCalled = true
-			capturedProxy = proxy
+			capturedProxy.Store(proxy)
 			if stopErr := client.Stop(t.Context(), avControlURL); stopErr != nil {
 				t.Errorf("Stop during post-lock window: %v", stopErr)
 			}
+			hookCalled.Store(true)
 		}
 		t.Cleanup(func() {
 			dlnaCastGuardAfterValidateHook = prevHook
@@ -1378,10 +1409,12 @@ func TestDLNASupersededAsyncCastDoesNotOpenAndClosesGuard(t *testing.T) {
 		if err := client.Play(t.Context(), avControlURL); err != nil {
 			t.Fatalf("Play: %v", err)
 		}
+		drain()
+		unlockCreate()
 
 		waitUntilCondition(t, 3*time.Second, func() bool {
 			drain()
-			return hookCalled
+			return hookCalled.Load()
 		}, "after-validate hook to run")
 		drain()
 
@@ -1401,10 +1434,11 @@ func TestDLNASupersededAsyncCastDoesNotOpenAndClosesGuard(t *testing.T) {
 		if sessionActive || lastURL != "" {
 			t.Fatalf("superseded cast mutated state: sessionActive=%v lastURL=%q, want false/empty", sessionActive, lastURL)
 		}
-		if capturedProxy == nil {
+		gotCapturedProxy := capturedProxy.Load()
+		if gotCapturedProxy == nil {
 			t.Fatal("expected guard proxy to be created before Stop")
 		}
-		if capturedProxy.live() {
+		if gotCapturedProxy.live() {
 			t.Fatal("superseded cast guard proxy stayed live after post-lock Stop")
 		}
 		if v, ok := dlnaGuardProxies.Load(a); ok {
@@ -1464,7 +1498,21 @@ func TestDLNASupersededAsyncCastDoesNotOpenAndClosesGuard(t *testing.T) {
 
 		const castAURL = "http://192.168.1.71/post-lock-old.mp4"
 		const castBURL = "http://192.168.1.72/post-lock-new.mp4"
-		var proxyA *dlnaGuardProxy
+		releaseCreate := make(chan struct{})
+		var releaseOnce sync.Once
+		unlockCreate := func() { releaseOnce.Do(func() { close(releaseCreate) }) }
+		prevCreateHook := dlnaCastGuardCreateHook
+		dlnaCastGuardCreateHook = func(target *app, rawURL string) {
+			if target == a && rawURL == castAURL {
+				<-releaseCreate
+			}
+		}
+		t.Cleanup(func() {
+			unlockCreate()
+			dlnaCastGuardCreateHook = prevCreateHook
+		})
+
+		var proxyA atomic.Pointer[dlnaGuardProxy]
 		var replaced sync.Once
 		prevHook := dlnaCastGuardAfterValidateHook
 		dlnaCastGuardAfterValidateHook = func(target *app, rawURL string, proxy *dlnaGuardProxy) {
@@ -1472,7 +1520,7 @@ func TestDLNASupersededAsyncCastDoesNotOpenAndClosesGuard(t *testing.T) {
 				return
 			}
 			replaced.Do(func() {
-				proxyA = proxy
+				proxyA.Store(proxy)
 				if err := client.SetAVTransportURI(t.Context(), avControlURL, castBURL, "Cast B"); err != nil {
 					t.Errorf("SetAVTransportURI(B): %v", err)
 				}
@@ -1503,6 +1551,8 @@ func TestDLNASupersededAsyncCastDoesNotOpenAndClosesGuard(t *testing.T) {
 		if err := client.Play(t.Context(), avControlURL); err != nil {
 			t.Fatalf("Play(A): %v", err)
 		}
+		drain()
+		unlockCreate()
 
 		waitUntilCondition(t, 3*time.Second, func() bool {
 			drain()
@@ -1523,10 +1573,11 @@ func TestDLNASupersededAsyncCastDoesNotOpenAndClosesGuard(t *testing.T) {
 		if gotOpens[0].originURL != castBURL || gotOpens[0].muted || math.Abs(gotOpens[0].volume-0.75) > 1e-6 {
 			t.Fatalf("opened cast = %+v, want Cast B (%q, vol=0.75, muted=false)", gotOpens[0], castBURL)
 		}
-		if proxyA == nil {
+		gotProxyA := proxyA.Load()
+		if gotProxyA == nil {
 			t.Fatal("expected proxyA to be captured")
 		}
-		if proxyA.live() {
+		if gotProxyA.live() {
 			t.Fatal("superseded Cast A guard proxy stayed live after post-lock Cast B replacement")
 		}
 		if v, ok := dlnaGuardLastProxy.Load(a); !ok {
@@ -1895,15 +1946,28 @@ func TestDLNASupersededByNewerLocalPlayback(t *testing.T) {
 			castAURL = "http://192.168.1.82/before-apply-stale.mp4"
 			localURL = "http://example.test/local-wins.m3u8"
 		)
-		var capturedProxy *dlnaGuardProxy
-		var hookCalled bool
+		releaseCreate := make(chan struct{})
+		var releaseOnce sync.Once
+		unlockCreate := func() { releaseOnce.Do(func() { close(releaseCreate) }) }
+		prevCreateHook := dlnaCastGuardCreateHook
+		dlnaCastGuardCreateHook = func(target *app, rawURL string) {
+			if target == a && rawURL == castAURL {
+				<-releaseCreate
+			}
+		}
+		t.Cleanup(func() {
+			unlockCreate()
+			dlnaCastGuardCreateHook = prevCreateHook
+		})
+
+		var capturedProxy atomic.Pointer[dlnaGuardProxy]
+		var hookCalled atomic.Bool
 		prevHook := dlnaCastGuardAfterValidateHook
 		dlnaCastGuardAfterValidateHook = func(target *app, rawURL string, proxy *dlnaGuardProxy) {
 			if target != a || rawURL != castAURL {
 				return
 			}
-			hookCalled = true
-			capturedProxy = proxy
+			capturedProxy.Store(proxy)
 			localCh := model.Channel{
 				model.KeyName:               "Local Wins",
 				model.KeyURL:                localURL,
@@ -1911,6 +1975,7 @@ func TestDLNASupersededByNewerLocalPlayback(t *testing.T) {
 			}
 			localCh.EnsureKey()
 			a.openPlayerChannel("", localCh, []model.Channel{localCh}, nil, 0, true, nil)
+			hookCalled.Store(true)
 		}
 		t.Cleanup(func() {
 			dlnaCastGuardAfterValidateHook = prevHook
@@ -1922,14 +1987,17 @@ func TestDLNASupersededByNewerLocalPlayback(t *testing.T) {
 		if err := client.Play(t.Context(), avControlURL); err != nil {
 			t.Fatalf("Play(A): %v", err)
 		}
+		drain()
+		unlockCreate()
 		waitUntilCondition(t, 3*time.Second, func() bool {
 			drain()
-			return hookCalled
+			return hookCalled.Load()
 		}, "after-validate hook to run")
 		drain()
 
-		if capturedProxy == nil || capturedProxy.live() {
-			t.Fatalf("expected superseded guard proxy to be closed, proxy=%v", capturedProxy)
+		gotCapturedProxy := capturedProxy.Load()
+		if gotCapturedProxy == nil || gotCapturedProxy.live() {
+			t.Fatalf("expected superseded guard proxy to be closed, proxy=%v", gotCapturedProxy)
 		}
 		var gotURL string
 		var isDLNA bool
