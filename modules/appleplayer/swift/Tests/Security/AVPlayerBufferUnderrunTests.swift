@@ -7,9 +7,10 @@ import Testing
 @Suite(.mediaFixture)
 struct AVPlayerBufferUnderrunTests {
     @Test func bufferUnderrunWithForceAVSyncOffPreservesPlayingIntentAndResumes() async throws {
-        let url = fixture("loop-subtitles.mp4")
+        let url = fixture("long-gop-av.mp4")
         let options = KSOptions()
         options.forceAVSync = false
+        options.isLoopPlay = true
         let layer = KSPlayerLayer(url: url, isAutoPlay: false, options: options)
         let engine = KSAVPlayer(url: url, options: options)
         layer.player = engine
@@ -137,9 +138,10 @@ struct AVPlayerBufferUnderrunTests {
     }
 
     @Test func explicitPauseAndPiPPauseStillPauseAndStayPaused() async throws {
-        let url = fixture("loop-subtitles.mp4")
+        let url = fixture("long-gop-av.mp4")
         let options = KSOptions()
         options.forceAVSync = false
+        options.isLoopPlay = true
         let layer = KSPlayerLayer(url: url, isAutoPlay: false, options: options)
         let engine = KSAVPlayer(url: url, options: options)
         layer.player = engine
@@ -237,8 +239,9 @@ struct AVPlayerBufferUnderrunTests {
     }
 
     @Test func automaticWaitingReasonsKeepLoadingUntilAVPlayerPlaysOrPauses() async throws {
-        let url = fixture("loop-subtitles.mp4")
+        let url = fixture("long-gop-av.mp4")
         let options = KSOptions()
+        options.isLoopPlay = true
         let layer = KSPlayerLayer(url: url, isAutoPlay: false, options: options)
         let engine = KSAVPlayer(url: url, options: options)
         layer.player = engine

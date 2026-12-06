@@ -104,8 +104,7 @@ func TestReclaimStaleFFmpegHLSDirs_UnlockedOrphanReclaimedImmediately(t *testing
 	})
 
 	if reclaimed := ReclaimStaleFFmpegHLSDirs(tempBase); reclaimed != 1 {
-		res := reclaimStaleFFmpegHLSDirsOnce(context.Background(), tempBase, ffmpegHLSReclaimOptions{})
-		t.Fatalf("ReclaimStaleFFmpegHLSDirs = %d, want 1 (diag=%+v)", reclaimed, res)
+		t.Fatalf("ReclaimStaleFFmpegHLSDirs = %d, want 1", reclaimed)
 	}
 	if _, err := os.Stat(orphanDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("orphaned kankan-hls dir still exists after reclaim: %v", err)

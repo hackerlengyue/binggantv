@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -1181,29 +1180,11 @@ func ReclaimStaleFFmpegHLSDirs(tempBase string) int {
 	return res.reclaimed
 }
 
-var lastReclaimDiag atomic.Pointer[string]
-
-func noteReclaimDiag(step string, err error) {
-	msg := step
-	if err != nil {
-		msg = fmt.Sprintf("%s: %v", step, err)
-	}
-	lastReclaimDiag.Store(&msg)
-}
-
-func readReclaimDiag() string {
-	if p := lastReclaimDiag.Load(); p != nil {
-		return *p
-	}
-	return ""
-}
-
 type reclaimSliceResult struct {
 	reclaimed  int
 	incomplete bool
 	hadIOErr   bool
 	cancelled  bool
-	lastErr    string
 }
 
 func sleepWithContext(ctx context.Context, d time.Duration) bool {
@@ -1472,7 +1453,6 @@ func runReclaimSlice(ctx context.Context, cur *dirScanCursor, opts ffmpegHLSRecl
 			}
 			if hadTransientErr {
 				res.hadIOErr = true
-				res.lastErr = readReclaimDiag()
 			}
 			if reclaimed {
 				res.reclaimed++
@@ -1543,13 +1523,11 @@ func reclaimLockedNamespaceEntry(ctx context.Context, nsRoot *os.Root, nsPath, l
 		if errors.Is(err, os.ErrNotExist) || isSymlinkOpenErr(err) {
 			return false, false, false
 		}
-		noteReclaimDiag("openExistingLock", err)
 		return false, true, false
 	}
 	openedInfo, statErr := f.Stat()
 	if statErr != nil {
 		_ = f.Close()
-		noteReclaimDiag("lockStat", statErr)
 		return false, true, false
 	}
 	if !openedInfo.Mode().IsRegular() || !os.SameFile(lockInfo, openedInfo) || !verifyRegularFileHandleOwnedByCurrentUser(f) {
@@ -1564,7 +1542,6 @@ func reclaimLockedNamespaceEntry(ctx context.Context, nsRoot *os.Root, nsPath, l
 		if isLockContentionErr(lockErr) {
 			return false, false, false
 		}
-		noteReclaimDiag("tryLock", lockErr)
 		return false, true, false
 	}
 	curInfo, curErr := nsRoot.Lstat(lockName)
@@ -1574,7 +1551,6 @@ func reclaimLockedNamespaceEntry(ctx context.Context, nsRoot *os.Root, nsPath, l
 		if errors.Is(curErr, os.ErrNotExist) {
 			return false, false, false
 		}
-		noteReclaimDiag("lstatAfterLock", curErr)
 		return false, true, false
 	}
 	if !curInfo.Mode().IsRegular() || !os.SameFile(openedInfo, curInfo) {
@@ -1640,7 +1616,6 @@ func removeLockedNamespaceSessionDir(ctx context.Context, nsRoot *os.Root, dirNa
 		var readErr error
 		st, readErr = readLockState(lockFile)
 		if readErr != nil {
-			noteReclaimDiag("readLockState", readErr)
 			return false, false, true, false
 		}
 	}
@@ -1745,7 +1720,6 @@ func removeLockedNamespaceSessionDir(ctx context.Context, nsRoot *os.Root, dirNa
 		if isValidationRejectionErr(err) {
 			return false, removedDir, false, false
 		}
-		noteReclaimDiag("openPinnedSessionDir", err)
 		return false, removedDir, true, false
 	}
 	srcOwned := true
@@ -1757,7 +1731,6 @@ func removeLockedNamespaceSessionDir(ctx context.Context, nsRoot *os.Root, dirNa
 
 	nonceMatch, nonceTransient := srcDir.VerifyMarkerNonce(st.nonce)
 	if nonceTransient {
-		noteReclaimDiag("verifyMarkerNonce", nil)
 		return false, removedDir, true, false
 	}
 	if !nonceMatch {
@@ -1785,13 +1758,11 @@ func removeLockedNamespaceSessionDir(ctx context.Context, nsRoot *os.Root, dirNa
 			if errors.Is(sErr, os.ErrNotExist) && errors.Is(cErr, os.ErrNotExist) {
 				return true, removedDir, false, false
 			}
-			noteReclaimDiag("renameSelfNotExist", renameErr)
 			return false, removedDir, true, false
 		}
 		if errors.Is(renameErr, os.ErrExist) || isValidationRejectionErr(renameErr) {
 			return false, removedDir, false, false
 		}
-		noteReclaimDiag("renameSelf", renameErr)
 		return false, removedDir, true, false
 	}
 
@@ -2230,7 +2201,6 @@ func verifyAllPinnedFlatHLSFiles(ctx context.Context, dir *pinnedSessionDir) (ok
 		names, eof, listErr := dir.ListNames(hlsReclaimDrainBatchSize, restart)
 		restart = false
 		if listErr != nil {
-			noteReclaimDiag("verifyListNames", listErr)
 			return false, true, false
 		}
 		for _, child := range names {
