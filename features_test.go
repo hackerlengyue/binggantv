@@ -1015,14 +1015,13 @@ func TestRecentlyPlayedAsyncResolutionUsesSingleIndexAndGuardsIntent(t *testing.
 func TestManualPreviewKeysScopedBoundedAndClearedOnPressure(t *testing.T) {
 	cacheDir := t.TempDir()
 	a := newApp()
-	a.previewMgr = preview.NewManager(cacheDir, "", 1, time.Second)
-	t.Cleanup(a.previewMgr.CancelAll)
 	cfg := a.activeConfig()
 	if cfg == nil || len(cfg.Channels) < 2 {
 		t.Fatal("expected demo config with >= 2 channels")
 	}
 
-	// Seed a cached disk+memory thumbnail ONLY for channel 0; channel 1 is uncached.
+	// Seed a cached disk thumbnail ONLY for channel 0 BEFORE creating
+	// preview.Manager so startup disk-index recovery observes it deterministically.
 	k0 := a.channelProbeCacheKey(cfg, cfg.Channels[0])
 	k1 := a.channelProbeCacheKey(cfg, cfg.Channels[1])
 	sum := sha256.Sum256([]byte(k0))
@@ -1038,6 +1037,9 @@ func TestManualPreviewKeysScopedBoundedAndClearedOnPressure(t *testing.T) {
 		t.Fatalf("encode jpeg: %v", err)
 	}
 	_ = f.Close()
+
+	a.previewMgr = preview.NewManager(cacheDir, "", 1, time.Second)
+	t.Cleanup(a.previewMgr.CancelAll)
 	if _, ok := a.previewMgr.GetThumbnail(k0); !ok {
 		t.Fatal("expected seeded thumbnail to load into memory cache")
 	}
