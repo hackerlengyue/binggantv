@@ -5887,63 +5887,71 @@ func (m *Manager) scheduleLocked() {
 
 // runThumbJob executes one scheduled thumbnail capture. It holds a concurrency
 // slot for its whole lifetime and only then schedules the next queued job, so
-// no more than m.concurrency FFmpeg processes can ever run at once.
+// no more than m.concurrency FFmpeg processes can ever run at once. It releases
+// inFlight and its concurrency slot BEFORE invoking job.onDone so a caller that
+// immediately schedules a refresh/retry upon completion is never silently
+// dropped as a duplicate in-flight job.
 func (m *Manager) runThumbJob(job *thumbJob) {
-	defer func() {
-		m.mu.Lock()
-		if m.activeCount > 0 {
-			m.activeCount--
-		}
-		if m.inFlight[job.key] == job {
-			delete(m.inFlight, job.key)
-		}
-		m.scheduleLocked()
-		m.mu.Unlock()
-	}()
+	var res ThumbnailResult
+	var deliver bool
+	func() {
+		defer func() {
+			m.mu.Lock()
+			if m.activeCount > 0 {
+				m.activeCount--
+			}
+			if m.inFlight[job.key] == job {
+				delete(m.inFlight, job.key)
+			}
+			m.scheduleLocked()
+			m.mu.Unlock()
+		}()
 
-	// Re-check launcher state under m.mu: a Configure/cancel that landed
-	// between scheduling and this goroutine starting must never let the job
-	// spawn FFmpeg.
-	m.mu.Lock()
-	if m.concurrency <= 0 || m.jobSupersededLocked(job) {
-		m.mu.Unlock()
-		return
-	}
-	ctx, cancel := context.WithTimeout(job.parentCtx, job.timeout)
-	stopMgrCancel := context.AfterFunc(job.mgrCtx, cancel)
-	m.activeRun[job] = cancel
-	m.mu.Unlock()
-	defer func() {
-		stopMgrCancel()
-		cancel()
+		// Re-check launcher state under m.mu: a Configure/cancel that landed
+		// between scheduling and this goroutine starting must never let the job
+		// spawn FFmpeg.
 		m.mu.Lock()
-		delete(m.activeRun, job)
-		m.mu.Unlock()
-	}()
-
-	img, tempPath, meta, err := m.grabFrameSyncWithRes(ctx, job.ffmpegPath, job.req)
-	if err != nil {
-		if tempPath != "" {
-			_ = os.Remove(tempPath)
-		}
-		m.mu.Lock()
-		if m.jobSupersededLocked(job) {
+		if m.concurrency <= 0 || m.jobSupersededLocked(job) {
 			m.mu.Unlock()
 			return
 		}
-		m.recordFailedLocked(job.key, time.Now())
+		ctx, cancel := context.WithTimeout(job.parentCtx, job.timeout)
+		stopMgrCancel := context.AfterFunc(job.mgrCtx, cancel)
+		m.activeRun[job] = cancel
 		m.mu.Unlock()
-		if job.onDone != nil {
-			job.onDone(ThumbnailResult{Key: job.key, Err: err})
+		defer func() {
+			stopMgrCancel()
+			cancel()
+			m.mu.Lock()
+			delete(m.activeRun, job)
+			m.mu.Unlock()
+		}()
+
+		img, tempPath, meta, err := m.grabFrameSyncWithRes(ctx, job.ffmpegPath, job.req)
+		if err != nil {
+			if tempPath != "" {
+				_ = os.Remove(tempPath)
+			}
+			m.mu.Lock()
+			if m.jobSupersededLocked(job) {
+				m.mu.Unlock()
+				return
+			}
+			m.recordFailedLocked(job.key, time.Now())
+			m.mu.Unlock()
+			res = ThumbnailResult{Key: job.key, Err: err}
+			deliver = true
+			return
 		}
-		return
-	}
-	finalPath, ok := m.commitDiskThumbMetaIfGen(job.key, img, tempPath, meta, job.gen, job)
-	if !ok {
-		return
-	}
-	if job.onDone != nil {
-		job.onDone(ThumbnailResult{Key: job.key, Image: img, Path: finalPath})
+		finalPath, ok := m.commitDiskThumbMetaIfGen(job.key, img, tempPath, meta, job.gen, job)
+		if !ok {
+			return
+		}
+		res = ThumbnailResult{Key: job.key, Image: img, Path: finalPath}
+		deliver = true
+	}()
+	if deliver && job.onDone != nil {
+		job.onDone(res)
 	}
 }
 

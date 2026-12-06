@@ -3023,6 +3023,20 @@ func TestDLNAOpenPlayerChannelFailureRollsBackGuardProxyAndRestoresPrevious(t *t
 		wantPrevLast, _ := prevLast.(dlnaGuardProxyIdentity)
 
 		// Capture Cast B's pendingProxy and force openPlayerChannel to return false for Cast B.
+		releaseCreate := make(chan struct{})
+		var releaseOnce sync.Once
+		unlockCreate := func() { releaseOnce.Do(func() { close(releaseCreate) }) }
+		prevCreateHook := dlnaCastGuardCreateHook
+		dlnaCastGuardCreateHook = func(target *app, rawURL string) {
+			if target == a && rawURL == castBURL {
+				<-releaseCreate
+			}
+		}
+		t.Cleanup(func() {
+			unlockCreate()
+			dlnaCastGuardCreateHook = prevCreateHook
+		})
+
 		var proxyBMu sync.Mutex
 		var proxyB *dlnaGuardProxy
 		prevCreateFunc := dlnaCastGuardCreateFunc
@@ -3058,6 +3072,8 @@ func TestDLNAOpenPlayerChannelFailureRollsBackGuardProxyAndRestoresPrevious(t *t
 		if err := client.Play(t.Context(), avControlURL); err != nil {
 			t.Fatalf("Play(B): %v", err)
 		}
+		drain()
+		unlockCreate()
 		waitUntilCondition(t, 3*time.Second, func() bool {
 			drain()
 			return rejectedB.Load()
@@ -3130,6 +3146,20 @@ func TestDLNAOpenPlayerChannelFailureRollsBackGuardProxyAndRestoresPrevious(t *t
 		})
 
 		const castURL = "http://192.168.1.98/cast-fail-empty.mp4"
+		releaseCreate := make(chan struct{})
+		var releaseOnce sync.Once
+		unlockCreate := func() { releaseOnce.Do(func() { close(releaseCreate) }) }
+		prevCreateHook := dlnaCastGuardCreateHook
+		dlnaCastGuardCreateHook = func(target *app, rawURL string) {
+			if target == a && rawURL == castURL {
+				<-releaseCreate
+			}
+		}
+		t.Cleanup(func() {
+			unlockCreate()
+			dlnaCastGuardCreateHook = prevCreateHook
+		})
+
 		var proxyMu sync.Mutex
 		var createdProxy *dlnaGuardProxy
 		prevCreateFunc := dlnaCastGuardCreateFunc
@@ -3165,6 +3195,8 @@ func TestDLNAOpenPlayerChannelFailureRollsBackGuardProxyAndRestoresPrevious(t *t
 		if err := client.Play(t.Context(), avControlURL); err != nil {
 			t.Fatalf("Play: %v", err)
 		}
+		drain()
+		unlockCreate()
 		waitUntilCondition(t, 3*time.Second, func() bool {
 			drain()
 			return rejected.Load()
