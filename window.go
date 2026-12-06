@@ -1708,6 +1708,24 @@ func stripConflictingRoleAccelerators(items []*mygo.MenuItem, goos string, extra
 
 func buildMenuForOS(items []*mygo.MenuItem, goos string, extraClaimed ...map[string]struct{}) *mygo.Menu {
 	menu := mygo.NewMenu(items)
+	if goos == "darwin" && runtime.GOOS == "windows" {
+		// mygo.NewMenu populates RoleRedo from runtime.GOOS ("Ctrl+Y" on
+		// Windows). Normalize to macOS's "Shift+CmdOrCtrl+Z" when building a
+		// darwin menu on a Windows host (e.g. cross-OS unit tests).
+		var fixDarwinRedo func([]*mygo.MenuItem)
+		fixDarwinRedo = func(list []*mygo.MenuItem) {
+			for _, item := range list {
+				if item == nil {
+					continue
+				}
+				if item.Role == mygo.RoleRedo && item.Accelerator == "Ctrl+Y" {
+					item.SetAccelerator("Shift+CmdOrCtrl+Z")
+				}
+				fixDarwinRedo(item.Submenu)
+			}
+		}
+		fixDarwinRedo(menu.Items())
+	}
 	stripConflictingRoleAccelerators(menu.Items(), goos, extraClaimed...)
 	return menu
 }

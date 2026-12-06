@@ -104,7 +104,8 @@ func TestReclaimStaleFFmpegHLSDirs_UnlockedOrphanReclaimedImmediately(t *testing
 	})
 
 	if reclaimed := ReclaimStaleFFmpegHLSDirs(tempBase); reclaimed != 1 {
-		t.Fatalf("ReclaimStaleFFmpegHLSDirs = %d, want 1", reclaimed)
+		res := reclaimStaleFFmpegHLSDirsOnce(context.Background(), tempBase, ffmpegHLSReclaimOptions{})
+		t.Fatalf("ReclaimStaleFFmpegHLSDirs = %d, want 1 (diag=%+v)", reclaimed, res)
 	}
 	if _, err := os.Stat(orphanDir); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("orphaned kankan-hls dir still exists after reclaim: %v", err)
@@ -1129,7 +1130,14 @@ func TestStartupReclaim_DetachedLastRelayDoesNotWaitForSubsequentNewRelayScan(t 
 	t.Cleanup(func() { testBeforeDrainEntryFn = prevHook })
 
 	relay1 := NewRelayServer(false)
-	<-run1Entered
+	select {
+	case <-run1Entered:
+	case <-time.After(5 * time.Second):
+		close(run1Release)
+		close(run2Release)
+		_ = relay1.Close()
+		t.Fatal("startup reclaim run #1 did not enter drain in time")
+	}
 
 	// Close relay1 so run #1 enters stopping=true while blocked on run1Release.
 	close1Err := make(chan error, 1)

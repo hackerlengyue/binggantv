@@ -316,6 +316,9 @@ public class KSAVPlayer {
     public let chapters: [Chapter] = []
     public var playbackRate: Float = 1 {
         didSet {
+            if #available(macOS 13.0, iOS 16.0, tvOS 16.0, *) {
+                player.defaultRate = playbackRate
+            }
             if playbackState == .playing, !isSwitchingFromLooper, pendingLooperHandoff == nil {
                 player.rate = playbackRate
             }
@@ -1310,6 +1313,9 @@ extension KSAVPlayer {
     }
 
     private func startAVPlayerIfNeeded() {
+        if #available(macOS 13.0, iOS 16.0, tvOS 16.0, *) {
+            player.defaultRate = playbackRate
+        }
         if player.automaticallyWaitsToMinimizeStalling {
             pausedByBufferUnderrun = false
             player.play()
@@ -1334,6 +1340,9 @@ extension KSAVPlayer {
         else { return }
         pausedByBufferUnderrun = false
         guard player.timeControlStatus == .paused else { return }
+        if #available(macOS 13.0, iOS 16.0, tvOS 16.0, *) {
+            player.defaultRate = playbackRate
+        }
         player.play()
         player.rate = playbackRate
     }

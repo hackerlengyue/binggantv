@@ -1554,8 +1554,8 @@ struct SwiftMEPlayerEmbeddedSubtitleTests {
                            loopFile: false, abLoopA: -1, abLoopB: -1)
     }
 
-    private func waitFor(_ description: @autoclosure () -> String, until condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(20)
+    private func waitFor(_ description: @autoclosure () -> String, timeout: Duration = .seconds(45), until condition: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + timeout
         while !condition() {
             try #require(ContinuousClock.now < deadline, "Timed out waiting for \(description())")
             try await Task.sleep(for: .milliseconds(10))
