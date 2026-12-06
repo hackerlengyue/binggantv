@@ -1956,8 +1956,8 @@ func TestSessionCleanupHoldsLockDuringRenameAndDrain(t *testing.T) {
 
 	var lockStillHeldAtRename atomic.Bool
 	prevRenameHook := testBeforeRenameFn
-	testBeforeRenameFn = func(_ *os.Root, _, _ string) {
-		probe, err := os.OpenFile(lockPath, os.O_RDWR, 0)
+	testBeforeRenameFn = func(nsRoot *os.Root, _, _ string) {
+		probe, err := openExistingFFmpegHLSLockFile(nsRoot, filepath.Base(lockPath))
 		if err != nil {
 			return
 		}
@@ -2040,8 +2040,12 @@ func TestStartFFmpegHLSAttempt_HoldsLockWhileActiveAndCleansUpOnStop(t *testing.
 	}
 
 	if ffmpegHLSLocksSupported {
-		probeFile, err := os.OpenFile(lockPath, os.O_RDWR, 0)
-		if err == nil {
+		if nsRoot, err := os.OpenRoot(filepath.Dir(lockPath)); err == nil {
+			probeFile, err := openExistingFFmpegHLSLockFile(nsRoot, filepath.Base(lockPath))
+			_ = nsRoot.Close()
+			if err != nil {
+				t.Fatalf("openExistingFFmpegHLSLockFile on live session lock: %v", err)
+			}
 			lockErr := tryLockFFmpegHLSFile(probeFile)
 			if lockErr == nil {
 				_ = unlockFFmpegHLSFile(probeFile)

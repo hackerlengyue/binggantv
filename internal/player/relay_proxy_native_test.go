@@ -424,7 +424,8 @@ func TestMain(m *testing.M) {
 	if os.Getenv("KANKAN_PLAYER_TEST_FAKE_HLS_FFMPEG") == "1" {
 		_ = os.WriteFile("seg_00000.ts", bytes.Repeat([]byte{0x47, 0x1f, 0xff, 0x10}, 47), 0o600)
 		_ = os.WriteFile("index.m3u8", []byte("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXTINF:2.0,\nseg_00000.ts\n"), 0o600)
-		select {}
+		time.Sleep(time.Hour)
+		os.Exit(0)
 	}
 	if diagnostic := os.Getenv("KANKAN_PLAYER_TEST_TOOL_STDERR"); diagnostic != "" {
 		_, _ = io.WriteString(os.Stderr, diagnostic)

@@ -99,7 +99,8 @@ func currentWindowsTokenOwnerSID() *windows.SID {
 	if needed < uint32(unsafe.Sizeof(winTokenOwner{})) {
 		return nil
 	}
-	buf := make([]byte, needed)
+	rawBuf := make([]uint64, (int(needed)+7)/8)
+	buf := unsafe.Slice((*byte)(unsafe.Pointer(&rawBuf[0])), len(rawBuf)*8)
 	if err := windows.GetTokenInformation(tok, windows.TokenOwner, &buf[0], uint32(len(buf)), &needed); err != nil {
 		return nil
 	}
@@ -108,7 +109,7 @@ func currentWindowsTokenOwnerSID() *windows.SID {
 		return nil
 	}
 	copied, err := to.Owner.Copy()
-	runtime.KeepAlive(buf)
+	runtime.KeepAlive(rawBuf)
 	if err != nil {
 		return nil
 	}
@@ -846,7 +847,10 @@ func (d *pinnedSessionDir) ListNames(batchSize int, restart bool) ([]string, boo
 	}
 
 	var out []string
-	buf := make([]byte, 16*1024)
+	// FILE_FULL_DIR_INFO requires 8-byte alignment for GetFileInformationByHandleEx
+	// (an unaligned stack []byte triggers STATUS_DATATYPE_MISALIGNMENT / ERROR_NOACCESS).
+	var rawBuf [2048]uint64
+	buf := unsafe.Slice((*byte)(unsafe.Pointer(&rawBuf[0])), len(rawBuf)*8)
 	for len(out) < batchSize {
 		if len(d.pending) > 0 {
 			take := min(batchSize-len(out), len(d.pending))
@@ -868,6 +872,7 @@ func (d *pinnedSessionDir) ListNames(batchSize int, restart bool) ([]string, boo
 			uint32(len(buf)),
 		)
 		runtime.KeepAlive(d.file)
+		runtime.KeepAlive(&rawBuf)
 		if err != nil {
 			if errors.Is(err, windows.ERROR_NO_MORE_FILES) ||
 				(d.restarted && errors.Is(err, windows.ERROR_FILE_NOT_FOUND)) {
