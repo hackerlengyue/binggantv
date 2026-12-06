@@ -5886,27 +5886,27 @@ func (m *Manager) scheduleLocked() {
 }
 
 // runThumbJob executes one scheduled thumbnail capture. It holds a concurrency
-// slot for its whole lifetime and only then schedules the next queued job, so
-// no more than m.concurrency FFmpeg processes can ever run at once. It releases
-// inFlight and its concurrency slot BEFORE invoking job.onDone so a caller that
-// immediately schedules a refresh/retry upon completion is never silently
-// dropped as a duplicate in-flight job.
+// slot for its whole lifetime (including its completion callback) and only then
+// schedules the next queued job, so no more than m.concurrency workers run at
+// once. It deletes m.inFlight[job.key] BEFORE invoking job.onDone so a caller
+// that immediately schedules a refresh/retry upon completion is queued instead
+// of being silently dropped as a duplicate in-flight job.
 func (m *Manager) runThumbJob(job *thumbJob) {
+	defer func() {
+		m.mu.Lock()
+		if m.activeCount > 0 {
+			m.activeCount--
+		}
+		if m.inFlight[job.key] == job {
+			delete(m.inFlight, job.key)
+		}
+		m.scheduleLocked()
+		m.mu.Unlock()
+	}()
+
 	var res ThumbnailResult
 	var deliver bool
 	func() {
-		defer func() {
-			m.mu.Lock()
-			if m.activeCount > 0 {
-				m.activeCount--
-			}
-			if m.inFlight[job.key] == job {
-				delete(m.inFlight, job.key)
-			}
-			m.scheduleLocked()
-			m.mu.Unlock()
-		}()
-
 		// Re-check launcher state under m.mu: a Configure/cancel that landed
 		// between scheduling and this goroutine starting must never let the job
 		// spawn FFmpeg.
@@ -5924,6 +5924,9 @@ func (m *Manager) runThumbJob(job *thumbJob) {
 			cancel()
 			m.mu.Lock()
 			delete(m.activeRun, job)
+			if m.inFlight[job.key] == job {
+				delete(m.inFlight, job.key)
+			}
 			m.mu.Unlock()
 		}()
 
