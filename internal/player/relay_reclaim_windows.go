@@ -71,6 +71,10 @@ func isSymlinkOpenErr(err error) bool {
 	return errors.Is(err, syscall.ELOOP) || errors.Is(err, windows.ERROR_CANT_ACCESS_FILE)
 }
 
+type winTokenOwner struct {
+	Owner *windows.SID
+}
+
 func currentWindowsUserSID() (*windows.SID, error) {
 	tok := windows.GetCurrentProcessToken()
 	tokUser, err := tok.GetTokenUser()
@@ -81,6 +85,47 @@ func currentWindowsUserSID() (*windows.SID, error) {
 		return nil, errors.New("current process user SID unavailable")
 	}
 	return tokUser.User.Sid.Copy()
+}
+
+// currentWindowsTokenOwnerSID returns the current process token's default owner
+// SID (TokenOwner). For standard users this equals TokenUser; for elevated
+// Administrators Windows sets TokenOwner to BUILTIN\Administrators, which is
+// the owner stamped onto files/directories created by os.Mkdir, os.Create, and
+// child processes like ffmpeg.exe.
+func currentWindowsTokenOwnerSID() *windows.SID {
+	tok := windows.GetCurrentProcessToken()
+	var needed uint32
+	_ = windows.GetTokenInformation(tok, windows.TokenOwner, nil, 0, &needed)
+	if needed < uint32(unsafe.Sizeof(winTokenOwner{})) {
+		return nil
+	}
+	buf := make([]byte, needed)
+	if err := windows.GetTokenInformation(tok, windows.TokenOwner, &buf[0], uint32(len(buf)), &needed); err != nil {
+		return nil
+	}
+	to := (*winTokenOwner)(unsafe.Pointer(&buf[0]))
+	if to == nil || to.Owner == nil || !to.Owner.IsValid() {
+		return nil
+	}
+	copied, err := to.Owner.Copy()
+	runtime.KeepAlive(buf)
+	if err != nil {
+		return nil
+	}
+	return copied
+}
+
+func isWindowsOwnerSIDAccepted(owner, userSID *windows.SID) bool {
+	if owner == nil || !owner.IsValid() || userSID == nil || !userSID.IsValid() {
+		return false
+	}
+	if owner.Equals(userSID) {
+		return true
+	}
+	if tokenOwnerSID := currentWindowsTokenOwnerSID(); tokenOwnerSID != nil && owner.Equals(tokenOwnerSID) {
+		return true
+	}
+	return false
 }
 
 func ownerOnlyWindowsSD(userSID *windows.SID, isDir bool) (*windows.SECURITY_DESCRIPTOR, error) {
@@ -456,7 +501,7 @@ func createPrivateMarkerFile(dirRoot *os.Root, name, content string) error {
 	h, err := ntCreateAtRoot(
 		dirRoot,
 		name,
-		windows.FILE_GENERIC_WRITE|windows.READ_CONTROL|windows.SYNCHRONIZE,
+		windows.FILE_GENERIC_WRITE|windows.FILE_READ_ATTRIBUTES|windows.READ_CONTROL|windows.SYNCHRONIZE,
 		windows.FILE_CREATE,
 		windows.FILE_NON_DIRECTORY_FILE|windows.FILE_OPEN_REPARSE_POINT|windows.FILE_SYNCHRONOUS_IO_NONALERT|windows.FILE_OPEN_FOR_BACKUP_INTENT,
 		sd,
@@ -493,7 +538,7 @@ func isWindowsHandleOwnedByCurrentUser(h windows.Handle, userSID *windows.SID) b
 	if err != nil || owner == nil || !owner.IsValid() {
 		return false
 	}
-	return owner.Equals(userSID)
+	return isWindowsOwnerSIDAccepted(owner, userSID)
 }
 
 func verifyPrivateNamespaceDir(dirFile *os.File, info os.FileInfo) error {
@@ -534,7 +579,7 @@ func verifyPrivateNamespaceDir(dirFile *os.File, info os.FileInfo) error {
 	defer runtime.KeepAlive(sd)
 
 	owner, _, err := sd.Owner()
-	if err != nil || owner == nil || !owner.IsValid() || !owner.Equals(userSID) {
+	if err != nil || !isWindowsOwnerSIDAccepted(owner, userSID) {
 		return errors.New("HLS namespace directory is not strictly owned by current user")
 	}
 	return validateWindowsDACL(sd, windowsDACLCheckOptions{
