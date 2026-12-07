@@ -67,7 +67,7 @@ func GuideCard(p GuideCardProps) ui.Element {
 			})
 			if !p.NoClose {
 				close := action.ActionIcon(lucide.X(), action.ActionIconProps{Size: theme.Small})
-				close.Label(l10n.Text("close"))
+				close.Label(l10n.Bind("close"))
 				close.Style(s.Position(s.Absolute), s.Top(8), s.Right(8))
 				close.OnClick(func() {
 					closed.Set(true)

@@ -300,3 +300,46 @@ func TestSortableListDropsWithoutMovingRowsTwice(t *testing.T) {
 		}
 	}
 }
+
+func TestSortableListZeroMoveDropRemovalAndRightClick(t *testing.T) {
+	a := newSortApp("a", "b", "c")
+	tt := sortTester(t, a)
+	hs := handles(tt)
+	// Click grip without moving must not leave duplicate overlay row.
+	tt.ClickAt(ui.Point{X: hs[0].Bounds.X + hs[0].Bounds.W/2, Y: hs[0].Bounds.Y + hs[0].Bounds.H/2})
+	tt.Advance(time.Second)
+	if got := len(allNamed(tt, "Item a")); got != 1 {
+		t.Fatalf("after click without moving: %d Item a rows, want 1", got)
+	}
+	// Right-button drag must not reorder.
+	pitch := hs[1].Bounds.Y - hs[0].Bounds.Y
+	pt := ui.Point{X: hs[0].Bounds.X + hs[0].Bounds.W/2, Y: hs[0].Bounds.Y + hs[0].Bounds.H/2}
+	tt.PressButton(pt, 1, 1)
+	tt.MoveTo(ui.Point{X: pt.X, Y: pt.Y + pitch*1.5})
+	tt.ReleaseButton(ui.Point{X: pt.X, Y: pt.Y + pitch*1.5}, 1)
+	tt.Advance(time.Second)
+	if want := []string{"a", "b", "c"}; !slices.Equal(a.items.Peek(), want) {
+		t.Fatalf("right-button drag reordered items to %v", a.items.Peek())
+	}
+	// Removing lifted item cancels keyboard reorder cleanly.
+	tt.Key(0, ui.KeySpace)
+	tt.Frame()
+	a.items.Set([]string{"b", "c"})
+	tt.Advance(time.Second)
+	if got := len(allNamed(tt, "Item a")); got != 0 {
+		t.Fatalf("removed lifted item still visible: %d", got)
+	}
+	hs = handles(tt)
+	tt.ClickAt(ui.Point{X: hs[0].Bounds.X + hs[0].Bounds.W/2, Y: hs[0].Bounds.Y + hs[0].Bounds.H/2})
+	tt.Key(0, ui.KeySpace)
+	tt.Key(0, ui.KeyDown)
+	tt.Advance(time.Second)
+	tt.Key(0, ui.KeySpace)
+	tt.Advance(time.Second)
+	if want := []string{"c", "b"}; !slices.Equal(a.items.Peek(), want) {
+		t.Fatalf("reorder after lifted-item removal: items %v, want %v", a.items.Peek(), want)
+	}
+	if got := len(allNamed(tt, "Item b")); got != 1 {
+		t.Fatalf("after settled keyboard drop: %d Item b rows, want 1", got)
+	}
+}

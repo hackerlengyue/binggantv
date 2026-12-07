@@ -84,7 +84,7 @@ func DraggablePanel(size *ui.Signal[float32], expanded *ui.Signal[bool], p Dragg
 		seam.Style(s.Position(s.Absolute))
 		seam.Style(panelEdge(p.Placement, -4, 8)...)
 		seam.Role(ui.RoleSeparator)
-		seam.Label(l10n.Text("panelResize"))
+		seam.Label(l10n.Bind("panelResize"))
 		if horizontal {
 			seam.Style(s.Cursor(s.CursorResizeColumn))
 		} else {
@@ -155,6 +155,9 @@ func panelDrag(ev ui.PointerEvent, p DraggablePanelProps, size *ui.Signal[float3
 	dragging *ui.Signal[bool], pressAt *ui.Signal[ui.Point], startSize, rawSize *ui.Signal[float32], current *ui.Animated) {
 	switch ev.Kind {
 	case ui.PointerPress:
+		if ev.Button != 0 {
+			return
+		}
 		dragging.Set(true)
 		pressAt.Set(ev.Window)
 		startSize.Set(size.Peek())
@@ -239,12 +242,12 @@ func panelToggle(p DraggablePanelProps, expanded *ui.Signal[bool], rootHover, to
 			}
 		}),
 	)
-	collapseLabel, expandLabel := l10n.Text("panelCollapse"), l10n.Text("panelExpand")
+	c := ui.Current()
 	b.Label(func() string {
 		if expanded.Get() {
-			return collapseLabel
+			return l10n.TextOf(c, "panelCollapse")
 		}
-		return expandLabel
+		return l10n.TextOf(c, "panelExpand")
 	})
 	b.OnHover(toggleHover.Set)
 	b.OnClick(func() { expanded.Set(!expanded.Peek()) })

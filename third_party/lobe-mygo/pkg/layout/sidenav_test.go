@@ -521,3 +521,29 @@ func TestDraggableSideNavRailRowsShrinkWithoutAJump(t *testing.T) {
 		t.Errorf("collapsed row %+v, want a square centered in the 63 DIP rail", row.Bounds)
 	}
 }
+
+func TestDraggableSideNavShortPullSnapsBackAndIgnoresRightButton(t *testing.T) {
+	sn := newSideNav(280, false)
+	tt := stableTester(t, sn)
+	tt.Advance(time.Second)
+	// Pull collapsed rail from 64 to 100 (below 136 expansion threshold) and release.
+	tt.Press(ui.Point{X: 64, Y: 100}, 0)
+	tt.MoveTo(ui.Point{X: 100, Y: 100})
+	tt.Release(ui.Point{X: 100, Y: 100})
+	tt.Advance(time.Second)
+	tt.Frame()
+	if sn.expanded.Peek() {
+		t.Fatal("short pull unexpectedly expanded nav")
+	}
+	if w := navWidth(t, tt); abs(w-64) > 1 {
+		t.Fatalf("nav width after short pull = %v, want snapped back to 64", w)
+	}
+	// Secondary button drag must not resize.
+	tt.PressButton(ui.Point{X: 64, Y: 100}, 1, 1)
+	tt.MoveTo(ui.Point{X: 220, Y: 100})
+	tt.ReleaseButton(ui.Point{X: 220, Y: 100}, 1)
+	tt.Advance(time.Second)
+	if sn.expanded.Peek() || abs(navWidth(t, tt)-64) > 1 {
+		t.Fatalf("right-button drag changed nav: expanded=%v width=%v", sn.expanded.Peek(), navWidth(t, tt))
+	}
+}

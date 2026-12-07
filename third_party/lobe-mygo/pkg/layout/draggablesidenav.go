@@ -91,7 +91,18 @@ func DraggableSideNav(width *ui.Signal[float32], expanded *ui.Signal[bool], p Dr
 	}
 	collapseAt := func(w float32) float32 { return 1 - (w-minW)/max(fullWidth()-minW, 1) }
 
+	clampW := func(v float32) float32 {
+		v = max(v, minW)
+		if p.MaxWidth > 0 {
+			v = min(v, p.MaxWidth)
+		}
+		return v
+	}
+
 	current := ui.AnimateTo(func() float32 {
+		if dragging.Get() {
+			return clampW(rawWidth.Get())
+		}
 		if expanded.Get() {
 			return fullWidth()
 		}
@@ -113,13 +124,6 @@ func DraggableSideNav(width *ui.Signal[float32], expanded *ui.Signal[bool], p Dr
 			return fullWidth() - border
 		}
 		return minW - border
-	}
-	clampW := func(v float32) float32 {
-		v = max(v, minW)
-		if p.MaxWidth > 0 {
-			v = min(v, p.MaxWidth)
-		}
-		return v
 	}
 
 	nav := SideNavState{
@@ -202,11 +206,14 @@ func sideNavSeam(p DraggableSideNavProps, seamHover *ui.Signal[bool], dragging *
 		seam.Style(s.Right(-4))
 	}
 	seam.Role(ui.RoleSeparator)
-	seam.Label(l10n.Text("sideNavResize"))
+	seam.Label(l10n.Bind("sideNavResize"))
 	seam.OnHover(seamHover.Set)
 	seam.OnPointer(func(ev ui.PointerEvent) {
 		switch ev.Kind {
 		case ui.PointerPress:
+			if ev.Button != 0 {
+				return
+			}
 			dragging.Set(true)
 			pressAt.Set(ev.Window)
 			startWidth.Set(current.Peek())
@@ -331,12 +338,12 @@ func sideNavHandle(p DraggableSideNavProps, expanded *ui.Signal[bool], rootHover
 	} else {
 		b.Style(s.Right(-15))
 	}
-	collapseLabel, expandLabel := l10n.Text("sideNavCollapse"), l10n.Text("sideNavExpand")
+	c := ui.Current()
 	b.Label(func() string {
 		if expanded.Get() {
-			return collapseLabel
+			return l10n.TextOf(c, "sideNavCollapse")
 		}
-		return expandLabel
+		return l10n.TextOf(c, "sideNavExpand")
 	})
 	b.OnHover(handleHover.Set)
 	b.OnClick(func() { expanded.Set(!expanded.Peek()) })

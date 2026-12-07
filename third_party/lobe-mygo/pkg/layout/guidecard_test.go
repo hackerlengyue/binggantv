@@ -141,3 +141,19 @@ func TestGuideCardLeavesNothingOnceClosed(t *testing.T) {
 		t.Error("the closed card is still in the accessibility tree")
 	}
 }
+
+func TestGuideCardStaysDismissedAcrossLocaleChange(t *testing.T) {
+	a := &guideApp{p: GuideCardProps{Title: "Welcome"}}
+	tt := guideTester(t, a)
+	btn, ok := tt.AccessByRole(ui.RoleButton, "Close")
+	if !ok {
+		t.Fatal("no Close button")
+	}
+	tt.ClickAt(ui.Point{X: btn.Bounds.X + btn.Bounds.W/2, Y: btn.Bounds.Y + btn.Bounds.H/2})
+	tt.Frame()
+	tt.SetLocale("zh-Hans")
+	tt.Frame()
+	if tt.HasText("Welcome") {
+		t.Fatal("dismissed GuideCard reappeared after locale change")
+	}
+}

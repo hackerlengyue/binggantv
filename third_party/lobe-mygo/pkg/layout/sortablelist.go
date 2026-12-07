@@ -146,9 +146,18 @@ func SortableList[T any](items *ui.Signal[[]T], key func(T) string, p SortableLi
 	cancel := func() {
 		active.Set(-1)
 		over.Set(-1)
+		keyboard.Set(false)
 		dy.Set(0)
 		dropping.Set("")
+		pressKey = ""
 	}
+	ui.Watch(func() bool {
+		return active.Get() >= 0 && indexOf(pressKey) < 0
+	}, func(missing, _ bool) {
+		if missing {
+			cancel()
+		}
+	})
 	drop := func() {
 		from, to := active.Peek(), over.Peek()
 		all := items.Peek()
@@ -156,10 +165,16 @@ func SortableList[T any](items *ui.Signal[[]T], key func(T) string, p SortableLi
 			cancel()
 			return
 		}
+		target := overlayTop.Peek()
 		if len(bounds) > max(from, to) {
-			dropTop.Set(slotTop())
+			target = slotTop()
+			dropTop.Set(target)
 		}
-		dropping.Set(key(all[from]))
+		if abs(overlayTop.Peek()-target) > 0.5 {
+			dropping.Set(key(all[from]))
+		} else {
+			dropping.Set("")
+		}
 		// Rows snap to their new places rather than gliding there too: the list is reordered as
 		// the copy glides to the slot.
 		for _, it := range all {
@@ -170,6 +185,7 @@ func SortableList[T any](items *ui.Signal[[]T], key func(T) string, p SortableLi
 		active.Set(-1)
 		keyboard.Set(false)
 		dy.Set(0)
+		pressKey = ""
 		if from == to || to < 0 || to >= len(all) {
 			return
 		}
@@ -206,6 +222,7 @@ func SortableList[T any](items *ui.Signal[[]T], key func(T) string, p SortableLi
 				return 0
 			}, sortShift)
 			rows[k] = sortRowRef{el: r, shift: shift}
+			ui.OnCleanup(func() { delete(rows, k) })
 			r.Style(s.Dynamic(func() s.Attr { return s.Translate(0, shift.Get()) }))
 			r.Style(s.Dynamic(func() s.Attr {
 				i := indexOf(k)
@@ -217,14 +234,22 @@ func SortableList[T any](items *ui.Signal[[]T], key func(T) string, p SortableLi
 			r.Children(func() {
 				row(it, func() {
 					handle := sortHandle()
+					pointerDragging := false
 					handle.OnPointer(func(ev ui.PointerEvent) {
 						switch ev.Kind {
 						case ui.PointerPress:
+							if ev.Button != 0 {
+								return
+							}
 							if i := indexOf(k); i >= 0 {
+								pointerDragging = true
 								pressY = ev.Window.Y
 								pick(i, false)
 							}
 						case ui.PointerMove:
+							if !pointerDragging {
+								return
+							}
 							a := active.Peek()
 							if a < 0 || keyboard.Peek() || a >= len(bounds) {
 								return
@@ -234,10 +259,18 @@ func SortableList[T any](items *ui.Signal[[]T], key func(T) string, p SortableLi
 							over.Set(nearest(d))
 							overlayTop.Jump(max(0, bounds[a].Y+d))
 						case ui.PointerRelease:
+							if !pointerDragging {
+								return
+							}
+							pointerDragging = false
 							if active.Peek() >= 0 && !keyboard.Peek() {
 								drop()
 							}
 						case ui.PointerCancel:
+							if !pointerDragging {
+								return
+							}
+							pointerDragging = false
 							if active.Peek() >= 0 && !keyboard.Peek() {
 								cancel()
 							}
@@ -346,7 +379,7 @@ func sortRow(v SortableVariant) ui.Element {
 // sortHandle is the grip a row drags by.
 func sortHandle() ui.Element {
 	h := action.ActionIcon(lucide.GripVertical(), action.ActionIconProps{Size: theme.Small})
-	h.Label(l10n.Text("sortReorder"))
+	h.Label(l10n.Bind("sortReorder"))
 	h.Style(s.Cursor(s.CursorGrab))
 	return h
 }
