@@ -138,9 +138,9 @@ func TestDesktopMediaPowerCommands(t *testing.T) {
 	openDesktopMediaPowerTestChannel(a, false)
 
 	var pending func()
-	a.dispatchScopedFn = func(scope windowScope, fn func()) {
-		if scope != winScopePlayer || pending != nil {
-			t.Fatalf("unexpected player dispatch, scope=%v", scope)
+	a.dispatchUIFn = func(changes uiChange, fn func()) {
+		if changes&changePlayerTransport == 0 || pending != nil {
+			t.Fatalf("unexpected player dispatch, changes=%b", changes)
 		}
 		pending = fn
 	}
@@ -356,9 +356,9 @@ func TestDesktopMediaPowerSplitResumeRejectsStaleCallback(t *testing.T) {
 	slot.powerPaused = true
 	state := a.desktopMediaPower()
 	var queued func()
-	a.dispatchScopedFn = func(scope windowScope, fn func()) {
-		if scope != winScopeSplit || queued != nil {
-			t.Fatalf("unexpected split resume dispatch, scope=%v", scope)
+	a.dispatchUIFn = func(changes uiChange, fn func()) {
+		if changes != changeSplitTiles || queued != nil {
+			t.Fatalf("unexpected split resume dispatch, changes=%b", changes)
 		}
 		queued = fn
 	}
@@ -549,7 +549,7 @@ func TestDesktopMediaPowerNilAfterFuncHooksWake(t *testing.T) {
 
 	// Drive the UI transitions synchronously and keep real timer callbacks off
 	// the test goroutine's app state, even if a timer expires before cancellation.
-	a.dispatchScopedFn = func(windowScope, func()) {}
+	a.dispatchUIFn = func(uiChange, func()) {}
 	state := a.desktopMediaPower()
 	state.suspend(a)
 	state.wake(a)

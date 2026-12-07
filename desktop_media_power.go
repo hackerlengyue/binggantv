@@ -42,6 +42,15 @@ const desktopMediaSwitchGuardWindow = 250 * time.Millisecond
 // load has settled, such a Stop must not close channel B.
 const desktopMediaStopSettleWindow = time.Second
 
+// desktopMediaPlayerChanges covers every player projection a media command can
+// touch: a command may pause, seek, stop or switch the channel, changing the
+// chrome title, transport state, live guide and audio/subtitle tracks.
+const desktopMediaPlayerChanges = changePlayerChrome | changePlayerTransport | changePlayerGuide | changePlayerCaptions
+
+// desktopMediaPlaybackChanges is what parking or waking playback changes: the
+// player's transport state and the split tiles paused for sleep.
+const desktopMediaPlaybackChanges = changePlayerTransport | changeSplitTiles
+
 type desktopPower interface {
 	KeepAwake(string, bool) func()
 	OnSuspend(func()) func()
@@ -248,27 +257,30 @@ func (a *app) initDesktopMediaAndPowerWithHooks(hooks desktopMediaPowerHooks, wh
 							return
 						}
 					}
-					state.dispatch(a, winScopePlayer, func() {
+					state.dispatch(a, desktopMediaPlayerChanges, func() {
 						a.handleDesktopMediaCommandForLoad(cmd, position, targetReqID)
 					})
 				}),
 				hooks.power.OnSuspend(func() {
-					state.dispatch(a, winScopePlayer|winScopeSplit, func() { state.suspend(a) })
+					state.dispatch(a, desktopMediaPlaybackChanges, func() { state.suspend(a) })
 				}),
 				hooks.power.OnResume(func() {
-					state.dispatch(a, winScopePlayer|winScopeSplit, func() { state.wake(a) })
+					state.dispatch(a, desktopMediaPlaybackChanges, func() { state.wake(a) })
 				}),
 				hooks.network.OnChanged(func(status mygo.NetworkStatus) {
-					state.dispatch(a, winScopeAll, func() { state.networkChanged(a, status) })
+					// A network transition can touch any window: the status
+					// indicators, notices, and playback recovery in the player
+					// and split windows.
+					state.dispatch(a, changeAll, func() { state.networkChanged(a, status) })
 				}),
 			}
 			if locker, ok := hooks.power.(desktopPowerScreenLock); ok {
 				state.unsubscribe = append(state.unsubscribe,
 					locker.OnLockScreen(func() {
-						state.dispatch(a, winScopePlayer|winScopeSplit, func() { state.lockScreen(a) })
+						state.dispatch(a, desktopMediaPlaybackChanges, func() { state.lockScreen(a) })
 					}),
 					locker.OnUnlockScreen(func() {
-						state.dispatch(a, winScopePlayer|winScopeSplit, func() { state.unlockScreen(a) })
+						state.dispatch(a, desktopMediaPlaybackChanges, func() { state.unlockScreen(a) })
 					}),
 				)
 			}
@@ -289,8 +301,10 @@ func (a *app) initDesktopMediaAndPowerWithHooks(hooks desktopMediaPowerHooks, wh
 	}
 }
 
-func (s *desktopMediaPowerState) dispatch(a *app, scope windowScope, fn func()) {
-	a.dispatchTo(scope, func() {
+// dispatch runs fn on the UI thread for this state, publishing the uiChange
+// domains fn may mutate once the batch drains.
+func (s *desktopMediaPowerState) dispatch(a *app, changes uiChange, fn func()) {
+	a.dispatchUI(changes, func() {
 		if a.desktopMediaPower() == s && !a.isShuttingDown() {
 			fn()
 		}
@@ -637,9 +651,9 @@ func (s *desktopMediaPowerState) syncHiddenRelayPoll(a *app) {
 	poll := &desktopHiddenRelayPoll{}
 	s.hiddenRelayPoll = poll
 	poll.cancel = s.scheduleAfterFunc(time.Second, func() {
-		a.dispatchQuiet(func() windowScope {
+		a.dispatchUIQuiet(func() uiChange {
 			if a.desktopMediaPower() != s || s.hiddenRelayPoll != poll || a.isShuttingDown() {
-				return winScopeNone
+				return 0
 			}
 			s.hiddenRelayPoll = nil
 			if a.hiddenPlayerRelayPollCandidate(s) {
@@ -649,7 +663,7 @@ func (s *desktopMediaPowerState) syncHiddenRelayPoll(a *app) {
 				a.pollHiddenSplitRelayTerminals(split)
 			}
 			a.syncDesktopPlaybackState()
-			return winScopeNone
+			return desktopMediaPlayerChanges | changeSplitTiles
 		})
 	})
 }
@@ -921,7 +935,7 @@ func (s *desktopMediaPowerState) wake(a *app) {
 		resume := &desktopSplitResume{}
 		s.splitResume = resume
 		resume.cancel = s.scheduleAfterFunc(800*time.Millisecond, func() {
-			s.dispatch(a, winScopeSplit, func() {
+			s.dispatch(a, changeSplitTiles, func() {
 				if s.splitResume != resume {
 					return
 				}
@@ -932,7 +946,7 @@ func (s *desktopMediaPowerState) wake(a *app) {
 	}
 	if resume := s.resume; resume != nil {
 		resume.cancel = s.scheduleAfterFunc(800*time.Millisecond, func() {
-			s.dispatch(a, winScopePlayer, func() {
+			s.dispatch(a, desktopMediaPlayerChanges, func() {
 				if s.resume != resume || a.checkPlayerSleepTimer(s.now()) {
 					return
 				}

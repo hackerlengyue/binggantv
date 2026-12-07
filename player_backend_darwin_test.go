@@ -49,15 +49,34 @@ type fakeAppleEngine struct {
 	listeners   map[uint64]func(appleplayer.PlayerSnapshot)
 	nextSubID   uint64
 
-	videoTransform appleplayer.OpenRequest
-	videoColorArgs [3]int
-	loopFileCalls  []bool
-	abLoopCalls    [][2]float64
+	videoTransform  appleplayer.OpenRequest
+	videoColorArgs  [3]int
+	loopFileCalls   []bool
+	abLoopCalls     [][2]float64
+	aspectModes     []int
+	nativeViewCalls int
 }
 
 var _ appleplayer.Player = (*fakeAppleEngine)(nil)
 
-func (f *fakeAppleEngine) NativeView() uintptr { return 0 }
+func (f *fakeAppleEngine) NativeView() uintptr {
+	f.mu.Lock()
+	f.nativeViewCalls++
+	f.mu.Unlock()
+	return 0
+}
+
+func (f *fakeAppleEngine) nativeViewCallCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.nativeViewCalls
+}
+
+func (f *fakeAppleEngine) aspectModeCalls() []int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]int(nil), f.aspectModes...)
+}
 
 func (f *fakeAppleEngine) Open(req appleplayer.OpenRequest) error {
 	f.mu.Lock()
@@ -78,12 +97,18 @@ func (f *fakeAppleEngine) Pause()               {}
 func (f *fakeAppleEngine) SetChromeHidden(bool) {}
 func (f *fakeAppleEngine) Stop()                {}
 
-func (f *fakeAppleEngine) Seek(float64)            {}
-func (f *fakeAppleEngine) SetVolume(float64)       {}
-func (f *fakeAppleEngine) SetMuted(bool)           {}
-func (f *fakeAppleEngine) SetRate(float64)         {}
-func (f *fakeAppleEngine) SetAspectMode(int)       {}
-func (f *fakeAppleEngine) SetAudioDelayMs(int)     {}
+func (f *fakeAppleEngine) Seek(float64)        {}
+func (f *fakeAppleEngine) SetVolume(float64)   {}
+func (f *fakeAppleEngine) SetMuted(bool)       {}
+func (f *fakeAppleEngine) SetRate(float64)     {}
+func (f *fakeAppleEngine) SetAudioDelayMs(int) {}
+
+func (f *fakeAppleEngine) SetAspectMode(mode int) {
+	f.mu.Lock()
+	f.aspectModes = append(f.aspectModes, mode)
+	f.mu.Unlock()
+}
+
 func (f *fakeAppleEngine) SelectAudioTrack(int)    {}
 func (f *fakeAppleEngine) SelectSubtitleTrack(int) {}
 func (f *fakeAppleEngine) SetQualityEnhance(bool)  {}
@@ -307,6 +332,53 @@ func TestPlayerBackendDarwinNilSurface(t *testing.T) {
 	}
 	if err := s.Close(); err != nil {
 		t.Fatalf("Close() = %v, want nil", err)
+	}
+	// Render must not touch the window services of a nil surface.
+	s.Render("apple-native-video", func() int { return 1 })
+	s.Render("apple-native-video", nil)
+}
+
+// TestPlayerBackendDarwinRenderFollowsAspectWithoutRecreatingView proves the
+// retained native view is made once and an aspect setting change is forwarded
+// through the Watch, not by rebuilding the NSView element.
+func TestPlayerBackendDarwinRenderFollowsAspectWithoutRecreatingView(t *testing.T) {
+	eng := &fakeAppleEngine{}
+	s := &appleNativeSurface{engine: eng}
+	aspect := ui.NewSignal(0)
+	tt := newUITester(t, func() {
+		s.Render("apple-native-video", func() int { return aspect.Get() })
+	}, 640, 360)
+	tt.Frame()
+
+	if got := eng.nativeViewCallCount(); got != 1 {
+		t.Fatalf("NativeView calls after mount = %d, want 1", got)
+	}
+	if got := eng.aspectModeCalls(); len(got) != 0 {
+		t.Fatalf("initial aspect forwarded %v, want none for the unchanged setting", got)
+	}
+
+	aspect.Set(1)
+	tt.Frame()
+	if got := eng.aspectModeCalls(); !reflect.DeepEqual(got, []int{1}) {
+		t.Fatalf("aspect calls after change = %v, want [1]", got)
+	}
+	if got := eng.nativeViewCallCount(); got != 1 {
+		t.Fatalf("aspect change recreated the native view: NativeView calls = %d", got)
+	}
+
+	tt.Frame()
+	if got := eng.aspectModeCalls(); !reflect.DeepEqual(got, []int{1}) {
+		t.Fatalf("unchanged aspect forwarded again: calls = %v", got)
+	}
+
+	// A closed surface stops forwarding the binding.
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close() = %v, want nil", err)
+	}
+	aspect.Set(3)
+	tt.Frame()
+	if got := eng.aspectModeCalls(); !reflect.DeepEqual(got, []int{1}) {
+		t.Fatalf("closed surface forwarded aspect: calls = %v", got)
 	}
 }
 

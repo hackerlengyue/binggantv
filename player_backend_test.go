@@ -16,10 +16,20 @@ import (
 	"binggantv/modules/appleplayer"
 )
 
-// fakeRenderCall records one Render invocation of the fake surface.
+// fakeRenderCall records one Render invocation of the fake surface, keeping the
+// aspect binding without reading it: Render runs in a view body, where reading
+// a signal would be an untracked read.
 type fakeRenderCall struct {
-	key       string
-	aspectIdx int
+	key    string
+	aspect func() int
+}
+
+// aspectIdx samples the recorded binding as a paint would.
+func (c fakeRenderCall) aspectIdx() int {
+	if c.aspect == nil {
+		return 0
+	}
+	return c.aspect()
 }
 
 // fakeNativePlayerSurface is an in-memory nativePlayerSurface for unit tests:
@@ -81,9 +91,9 @@ func newFakeNativePlayerSurface(kind string) *fakeNativePlayerSurface {
 
 func (f *fakeNativePlayerSurface) BackendKind() string { return f.kind }
 
-func (f *fakeNativePlayerSurface) Render(_ *ui.Context, key string, aspectIdx int) {
+func (f *fakeNativePlayerSurface) Render(key string, aspect func() int) {
 	f.mu.Lock()
-	f.renders = append(f.renders, fakeRenderCall{key: key, aspectIdx: aspectIdx})
+	f.renders = append(f.renders, fakeRenderCall{key: key, aspect: aspect})
 	f.mu.Unlock()
 }
 
@@ -589,9 +599,12 @@ func TestPlayerBackendFakeSurfaceContract(t *testing.T) {
 		t.Fatalf("listener called %d times after Close, want 1", calls)
 	}
 
-	// Render records the key and aspect it is asked for.
-	s.Render(nil, "pw-native-video", 2)
-	if len(fake.renders) != 1 || fake.renders[0].key != "pw-native-video" || fake.renders[0].aspectIdx != 2 {
+	// Render records the key and aspect it is asked for; a nil aspect binding
+	// falls back to the default framing.
+	s.Render("pw-native-video", func() int { return 2 })
+	s.Render("pw-native-video", nil)
+	if len(fake.renders) != 2 || fake.renders[0].key != "pw-native-video" || fake.renders[0].aspectIdx() != 2 ||
+		fake.renders[1].aspectIdx() != 0 {
 		t.Fatalf("Render not recorded: %#v", fake.renders)
 	}
 

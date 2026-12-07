@@ -10,6 +10,7 @@ import (
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/native"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"binggantv/internal/player"
@@ -61,14 +62,27 @@ func (s *appleNativeSurface) BackendKind() string { return backendKindAppleplaye
 
 // Render implements nativePlayerSurface: the native view fills its parent box
 // and handles aspect ratio and letterboxing inside itself.
-func (s *appleNativeSurface) Render(c *ui.Context, key string, aspectIdx int) {
-	if c == nil || s == nil || s.engine == nil || s.closed.Load() {
+//
+// The element is made once per mount and keeps the engine's NSView alive; the
+// aspect binding is followed with a retained Watch, so a setting change
+// forwards SetAspectMode without recreating the native view. A nil aspect
+// binding keeps the aspect the last Open or SetAspectMode set.
+func (surf *appleNativeSurface) Render(key string, aspect func() int) {
+	if surf == nil || surf.engine == nil || surf.closed.Load() {
 		return
 	}
-	if s.lastAspectIdx.Load() != int64(aspectIdx) {
-		s.SetAspectMode(aspectIdx)
+	ui.NativeView(surf.engine).Key(key).Style(s.Width(s.Fill), s.Height(s.Fill))
+	if aspect == nil {
+		return
 	}
-	ui.NativeView(c.Key(key), s.engine).Fill()
+	ui.Watch(aspect, func(aspectIdx, _ int) {
+		if surf == nil || surf.engine == nil || surf.closed.Load() {
+			return
+		}
+		if surf.lastAspectIdx.Load() != int64(aspectIdx) {
+			surf.SetAspectMode(aspectIdx)
+		}
+	})
 }
 
 // CanPiP implements nativePlayerSurface.

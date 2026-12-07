@@ -8,8 +8,10 @@ import (
 	"io"
 	"math"
 	"sync"
+	"sync/atomic"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"binggantv/internal/player"
@@ -26,7 +28,60 @@ type mpvNativeSurface struct {
 	aspectSet     bool
 	displayW      int
 	displayH      int
-	frameServices ui.Services
+	// drawAspect is the framing the retained Draw paints with, kept from the
+	// last aspect the binding reported (0=contain, 1=16:9, 2=cover, 3=4:3).
+	// Draw paints outside the reactive graph, so it samples this rather than
+	// following the binding itself.
+	drawAspect atomic.Int64
+	// frameMu guards frameMount, the retained mount that owns the backend's
+	// frame listener. The listener is a stable method of the surface: a new
+	// mount swaps this pointer, and an old mount's cleanup leaves a newer one
+	// installed.
+	frameMu    sync.Mutex
+	frameMount *mpvFrameMount
+}
+
+// mpvFrameMount is one Render mount's frame-listener state. libmpv notifies
+// from its render goroutine at the frame rate, so the liveness token, the
+// visibility gate and the coalescing flag are atomics; the posted work
+// rechecks them on the UI thread before repainting.
+type mpvFrameMount struct {
+	alive    atomic.Bool
+	pending  atomic.Bool
+	occluded atomic.Bool
+	post     func(func())
+	hidden   func() bool
+	repaint  func()
+}
+
+// signalFrame coalesces any number of backend frame notifications into one
+// posted repaint, and drops them while the mount is gone or hidden.
+func (m *mpvFrameMount) signalFrame() {
+	if m == nil || !m.alive.Load() || m.occluded.Load() || m.pending.Swap(true) {
+		return
+	}
+	m.post(func() {
+		// The post may run after the mount was disposed, or after the window
+		// was hidden with a frame already queued: neither may paint.
+		m.pending.Store(false)
+		if !m.alive.Load() || m.occluded.Load() || m.hidden() {
+			return
+		}
+		m.repaint()
+	})
+}
+
+// notifyFrame is the stable callback libmpv calls when a new frame is ready.
+// It reads the current mount instead of capturing one, so a remount never
+// needs the driver callback replaced.
+func (s *mpvNativeSurface) notifyFrame() {
+	if s == nil {
+		return
+	}
+	s.frameMu.Lock()
+	mount := s.frameMount
+	s.frameMu.Unlock()
+	mount.signalFrame()
 }
 
 type mpvSurfaceBackend interface {
@@ -88,45 +143,109 @@ func (s *mpvNativeSurface) syncDisplaySize(w, h float32) {
 	}
 }
 
-// Render implements nativePlayerSurface: the latest libmpv frame fills the box
-// with the framing of aspectIdx (0=contain, 1=16:9, 2=cover, 3=4:3), and the
-// box stays black until the first frame arrives.
-func (s *mpvNativeSurface) Render(c *ui.Context, key string, aspectIdx int) {
-	if c == nil || s == nil || s.backend == nil {
+// Render implements nativePlayerSurface: one retained box paints the latest
+// libmpv frame with the framing of the aspect binding (0=contain, 1=16:9,
+// 2=cover, 3=4:3), and stays black until the first frame arrives.
+//
+// The box, its Draw callback and the backend frame listener are mounted once.
+// Frames only request a coalesced repaint of that same box, and the listener
+// is unregistered with the mount, so a tick never rebuilds the element or
+// swaps the driver callback.
+func (surf *mpvNativeSurface) Render(key string, aspect func() int) {
+	if surf == nil || surf.backend == nil {
 		return
 	}
-	if services := c.Services(); s.frameServices != services {
-		s.frameServices = services
-		s.backend.SetFrameListener(services.Invalidate)
+	c := ui.Current()
+	hidden := c.WindowHidden()
+	mount := &mpvFrameMount{
+		post:   c.Post,
+		hidden: hidden.Peek,
+	}
+	mount.alive.Store(true)
+	mount.occluded.Store(hidden.Peek())
+	el := ui.Box().Key(key).
+		Style(s.Width(s.Fill), s.Height(s.Fill), s.Background(s.Hex("#000000"))).
+		Draw(func(p *ui.Painter, tile ui.Rect) { surf.paintFrame(p, tile) })
+	mount.repaint = el.Repaint
+	// The window hides and shows without unmounting: pause frame-driven
+	// repaints while hidden, and paint the latest frame when it shows again.
+	ui.Effect(func() {
+		occluded := hidden.Get()
+		mount.occluded.Store(occluded)
+		if !occluded {
+			el.Repaint()
+		}
+	})
+	if aspect != nil {
+		ui.Watch(aspect, func(aspectIdx, _ int) {
+			surf.drawAspect.Store(int64(aspectIdx))
+			if surf.applyAspect(aspectIdx) {
+				el.Repaint()
+			}
+		})
+	}
+	// The layout size, not the window, is the libmpv Fill-mode render target.
+	size := el.Size()
+	ui.Watch(func() ui.Size { return size.Get() }, func(sz, _ ui.Size) {
+		surf.syncDisplaySize(sz.Width, sz.Height)
+	})
+	surf.frameMu.Lock()
+	if prev := surf.frameMount; prev != nil {
+		prev.alive.Store(false)
+	}
+	surf.frameMount = mount
+	surf.frameMu.Unlock()
+	surf.backend.SetFrameListener(surf.notifyFrame)
+	ui.OnCleanup(func() {
+		mount.alive.Store(false)
+		mount.pending.Store(false)
+		surf.frameMu.Lock()
+		cleared := surf.frameMount == mount
+		if cleared {
+			surf.frameMount = nil
+		}
+		surf.frameMu.Unlock()
+		if cleared {
+			surf.backend.SetFrameListener(nil)
+		}
+	})
+}
+
+// applyAspect forwards a new aspect setting to the backend once, reporting
+// whether it changed.
+func (s *mpvNativeSurface) applyAspect(aspectIdx int) bool {
+	if s == nil || s.backend == nil {
+		return false
 	}
 	s.aspectMu.Lock()
-	if !s.aspectSet || s.lastAspectIdx != aspectIdx {
-		s.backend.SetAspectMode(aspectIdx)
-		s.aspectSet = true
-		s.lastAspectIdx = aspectIdx
+	defer s.aspectMu.Unlock()
+	if s.aspectSet && s.lastAspectIdx == aspectIdx {
+		return false
 	}
-	s.aspectMu.Unlock()
-	bmp := s.backend.Bitmap()
-	if bmp == nil {
-		ui.Box(c.Key(key)).Fill().Background(ui.Hex("#000000")).
-			Draw(func(_ *ui.Painter, tile ui.Rect) {
-				s.syncDisplaySize(tile.W, tile.H)
-			})
+	s.backend.SetAspectMode(aspectIdx)
+	s.aspectSet = true
+	s.lastAspectIdx = aspectIdx
+	return true
+}
+
+// paintFrame paints the current libmpv frame in tile with the latest aspect
+// framing. Draw runs on the UI thread, where Bitmap materializes the newest
+// completed frame.
+func (s *mpvNativeSurface) paintFrame(p *ui.Painter, tile ui.Rect) {
+	if s == nil || s.backend == nil || p == nil || tile.W <= 0 || tile.H <= 0 {
 		return
 	}
+	bmp := s.backend.Bitmap()
+	if bmp == nil {
+		return
+	}
+	aspectIdx := int(s.drawAspect.Load())
 	if aspectIdx == 1 || aspectIdx == 3 {
-		ui.Box(c.Key(key)).Fill().Background(ui.Hex("#000000")).
-			Draw(func(p *ui.Painter, tile ui.Rect) {
-				if tile.W <= 0 || tile.H <= 0 {
-					return
-				}
-				s.syncDisplaySize(tile.W, tile.H)
-				w, h := nativeAspectBox(tile.W, tile.H, aspectIdx)
-				if w <= 0 || h <= 0 {
-					return
-				}
-				p.Image(bmp, ui.Rect{X: tile.X + (tile.W-w)/2, Y: tile.Y + (tile.H-h)/2, W: w, H: h}, ui.FillBox)
-			})
+		w, h := nativeAspectBox(tile.W, tile.H, aspectIdx)
+		if w <= 0 || h <= 0 {
+			return
+		}
+		p.Image(bmp, ui.Rect{X: tile.X + (tile.W-w)/2, Y: tile.Y + (tile.H-h)/2, W: w, H: h}, ui.FillBox)
 		return
 	}
 	// Auto: absorb codec macroblock padding. A 1080-line H.264 picture decodes
@@ -139,19 +258,12 @@ func (s *mpvNativeSurface) Render(c *ui.Context, key string, aspectIdx int) {
 	// in split-screen a 16:9 window holds ~4:3 tiles, and comparing against the
 	// window size made every tile look like a padded frame, so Cover cropped
 	// 20-25% of the picture away.
-	ui.Box(c.Key(key)).Fill().Background(ui.Hex("#000000")).
-		Draw(func(p *ui.Painter, tile ui.Rect) {
-			if tile.W <= 0 || tile.H <= 0 {
-				return
-			}
-			s.syncDisplaySize(tile.W, tile.H)
-			frameW, frameH := bmp.Size()
-			fit := nativeAspectFit(aspectIdx)
-			if nativeAspectMatchesTile(tile.W, tile.H, frameW, frameH) {
-				fit = ui.Cover
-			}
-			p.Image(bmp, tile, fit)
-		})
+	frameW, frameH := bmp.Size()
+	fit := nativeAspectFit(aspectIdx)
+	if nativeAspectMatchesTile(tile.W, tile.H, frameW, frameH) {
+		fit = ui.Cover
+	}
+	p.Image(bmp, tile, fit)
 }
 
 // CanPiP implements nativePlayerSurface: libmpv paints into a Go bitmap, which
@@ -182,6 +294,7 @@ func (s *mpvNativeSurface) Open(req player.BackendOpenRequest) error {
 	}
 	s.aspectSet = true
 	s.lastAspectIdx = req.AspectMode
+	s.drawAspect.Store(int64(req.AspectMode))
 	if req.DisplayWidth > 0 && req.DisplayHeight > 0 {
 		s.displayW, s.displayH = req.DisplayWidth, req.DisplayHeight
 	}
@@ -243,6 +356,7 @@ func (s *mpvNativeSurface) SetAspectMode(mode int) {
 	}
 	s.aspectMu.Lock()
 	defer s.aspectMu.Unlock()
+	s.drawAspect.Store(int64(mode))
 	s.backend.SetAspectMode(mode)
 	s.aspectSet = true
 	s.lastAspectIdx = mode
@@ -354,7 +468,7 @@ func (s *mpvNativeSurface) Close() error {
 	if s == nil || s.backend == nil {
 		return nil
 	}
-	// Backend.Close detaches the frame listener under its lock. frameServices
-	// is a weak UI handle owned by Render; split teardown can run off-thread.
+	// Backend.Close detaches the frame listener under its lock. The retained
+	// mount is cleared by its ui.OnCleanup; split teardown can run off-thread.
 	return s.backend.Close()
 }
