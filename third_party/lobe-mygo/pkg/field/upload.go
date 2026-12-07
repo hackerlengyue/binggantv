@@ -84,6 +84,7 @@ type UploadProps struct {
 type uploadPicking struct {
 	mu      sync.Mutex
 	picking bool
+	alive   bool
 }
 
 // Upload opens a file picker when clicked, or as a dragger also takes files dropped on it, and
@@ -92,7 +93,12 @@ type uploadPicking struct {
 func Upload(p UploadProps, content func()) ui.Element {
 	disabled := boolOr(p.Disabled, p.DisabledWhen)
 	over := ui.NewSignal(false)
-	picking := &uploadPicking{}
+	picking := &uploadPicking{alive: true}
+	ui.OnCleanup(func() {
+		picking.mu.Lock()
+		picking.alive = false
+		picking.mu.Unlock()
+	})
 
 	b := ui.ButtonBase()
 	if p.Disabled || p.DisabledWhen != nil {
@@ -155,9 +161,17 @@ func openPicker(picking *uploadPicking, p UploadProps) {
 		files, _ := pick(opts)
 		picking.mu.Lock()
 		picking.picking = false
+		alive := picking.alive
 		picking.mu.Unlock()
-		if len(files) > 0 {
-			c.Post(func() { deliver(files, p) })
+		if alive && len(files) > 0 {
+			c.Post(func() {
+				picking.mu.Lock()
+				ok := picking.alive
+				picking.mu.Unlock()
+				if ok {
+					deliver(files, p)
+				}
+			})
 		}
 	}()
 }
@@ -194,6 +208,7 @@ func styleDragger(b ui.Element, p UploadProps, disabled func() bool, over *ui.Si
 		return
 	}
 	b.Children(func() {
+		c := ui.Current()
 		ui.Icon(lucide.Upload()).Style(
 			s.FontSize(24),
 			theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) }),
@@ -202,7 +217,7 @@ func styleDragger(b ui.Element, p UploadProps, disabled func() bool, over *ui.Si
 			if p.Title != "" {
 				return p.Title
 			}
-			return l10n.Text("uploadTitle")
+			return l10n.TextOf(c, "uploadTitle")
 		}).Style(
 			s.FontWeight(s.Medium),
 			s.TextAlign(s.Center),

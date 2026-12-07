@@ -39,8 +39,12 @@ func InputOTP(value *ui.Signal[string], p InputOTPProps) *ui.TextInputElement {
 	}
 	cells := func() []rune { return []rune(clean(value.Get())) }
 
+	lastCompleted := ""
+	if init := clean(value.Peek()); len([]rune(init)) == n {
+		lastCompleted = init
+	}
 	first := true
-	ui.Watch(value.Get, func(v, prev string) {
+	ui.Watch(value.Get, func(v, _ string) {
 		if c := clean(v); c != v {
 			value.Set(c)
 			return
@@ -49,8 +53,15 @@ func InputOTP(value *ui.Signal[string], p InputOTPProps) *ui.TextInputElement {
 			first = false
 			return
 		}
-		if len([]rune(v)) == n && v != prev && p.OnComplete != nil {
-			p.OnComplete(v)
+		if len([]rune(v)) < n {
+			lastCompleted = ""
+			return
+		}
+		if v != lastCompleted {
+			lastCompleted = v
+			if p.OnComplete != nil {
+				p.OnComplete(v)
+			}
 		}
 	})
 

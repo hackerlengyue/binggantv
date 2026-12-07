@@ -119,6 +119,7 @@ func HotkeyInput(value *ui.Signal[string], p HotkeyInputProps) ui.Element {
 				return true
 			})
 			control.Children(func() {
+				c := ui.Current()
 				ui.Show(func() bool { return value.Get() == "" }, func() {
 					ui.Text(func() string {
 						if p.PlaceholderText != nil {
@@ -127,7 +128,7 @@ func HotkeyInput(value *ui.Signal[string], p HotkeyInputProps) ui.Element {
 						if p.Placeholder != "" {
 							return p.Placeholder
 						}
-						return l10n.Text("hotkeyPlaceholder")
+						return l10n.TextOf(c, "hotkeyPlaceholder")
 					}).Style(
 						s.SingleLine(true),
 						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
@@ -146,7 +147,7 @@ func HotkeyInput(value *ui.Signal[string], p HotkeyInputProps) ui.Element {
 						action.ActionIcon(lucide.Undo2(), action.ActionIconProps{
 							Size:      theme.Small,
 							Variant:   action.ActionIconFilled,
-							TitleText: func() string { return l10n.Text("hotkeyReset") },
+							TitleText: l10n.Bind("hotkeyReset"),
 						}).OnClick(func() {
 							value.Set(p.ResetValue)
 							rec.Set(hotkeyRecord{})
@@ -156,7 +157,7 @@ func HotkeyInput(value *ui.Signal[string], p HotkeyInputProps) ui.Element {
 						action.ActionIcon(lucide.X(), action.ActionIconProps{
 							Size:      theme.Small,
 							Variant:   action.ActionIconFilled,
-							TitleText: func() string { return l10n.Text("hotkeyClear") },
+							TitleText: l10n.Bind("hotkeyClear"),
 						}).OnClick(func() {
 							value.Set("")
 							rec.Set(hotkeyRecord{})
@@ -166,7 +167,7 @@ func HotkeyInput(value *ui.Signal[string], p HotkeyInputProps) ui.Element {
 			})
 		})
 		ui.Show(func() bool { return rec.Get().conflict }, func() {
-			ui.Text(func() string { return l10n.Text("hotkeyConflict") }).Style(
+			ui.Text(l10n.Bind("hotkeyConflict")).Style(
 				s.FontSize(12),
 				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Error) }),
 			)
@@ -175,7 +176,7 @@ func HotkeyInput(value *ui.Signal[string], p HotkeyInputProps) ui.Element {
 			r := rec.Get()
 			return r.invalid && !r.conflict
 		}, func() {
-			ui.Text(func() string { return l10n.Text("hotkeyInvalid") }).Style(
+			ui.Text(l10n.Bind("hotkeyInvalid")).Style(
 				s.FontSize(12),
 				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Error) }),
 			)

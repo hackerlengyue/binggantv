@@ -71,12 +71,12 @@ func EditableText(value *ui.Signal[string], editing *ui.Signal[bool], p Editable
 					ui.Row().Style(s.Gap(2), s.Margin(0, -4, 0, 0)).Children(func() {
 						action.ActionIcon(lucide.RotateCcw(), action.ActionIconProps{
 							Size:      theme.Small,
-							TitleText: func() string { return l10n.Text("reset") },
+							TitleText: l10n.Bind("reset"),
 						}).OnClick(func() { draft.Set(value.Peek()) })
 						action.ActionIcon(lucide.Save(), action.ActionIconProps{
 							Size:      theme.Small,
 							Variant:   action.ActionIconFilled,
-							TitleText: func() string { return l10n.Text("submit") },
+							TitleText: l10n.Bind("submit"),
 						}).OnClick(save)
 					})
 				})
@@ -88,7 +88,7 @@ func EditableText(value *ui.Signal[string], editing *ui.Signal[bool], p Editable
 			}
 			action.ActionIcon(lucide.PenLine(), action.ActionIconProps{
 				Size:      theme.Small,
-				TitleText: func() string { return l10n.Text("edit") },
+				TitleText: l10n.Bind("edit"),
 			}).OnClick(func() {
 				draft.Set(value.Peek())
 				editing.Set(true)

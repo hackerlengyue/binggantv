@@ -148,6 +148,7 @@ func Select(selected *ui.Signal[string], p SelectProps) ui.Element {
 	})
 
 	sel.Popup(func(panel ui.Element) {
+		c := ui.Current()
 		panel.Style(
 			s.Padding(4),
 			s.MaxHeight(256),
@@ -158,8 +159,40 @@ func Select(selected *ui.Signal[string], p SelectProps) ui.Element {
 		theme.Elevate(panel, theme.BoxShadowSecondary)
 		panel.Children(func() {
 			if p.OptionsSource != nil {
-				ui.For(p.OptionsSource, func(o SelectOption) string { return o.Value }, func(o SelectOption) {
-					selectOption(sel, selected, o)
+				var focusedVal string
+				var hasFocused bool
+				ui.Dynamic(func() {
+					opts := p.OptionsSource()
+					restore := focusedVal
+					hadFocus := hasFocused
+					var restoreEl ui.Element
+					for _, o := range opts {
+						val := o.Value
+						item := selectOption(sel, selected, o)
+						item.OnFocus(func(in bool) {
+							if in {
+								focusedVal = val
+								hasFocused = true
+							}
+						})
+						if hadFocus && val == restore && !o.Disabled {
+							restoreEl = item
+						}
+					}
+					if hadFocus {
+						c.Post(func() {
+							if !sel.Open() {
+								return
+							}
+							if restoreEl.Valid() {
+								restoreEl.Focus()
+							} else {
+								hasFocused = false
+								focusedVal = ""
+								panel.Focus()
+							}
+						})
+					}
 				})
 				return
 			}
@@ -171,7 +204,7 @@ func Select(selected *ui.Signal[string], p SelectProps) ui.Element {
 	return tr
 }
 
-func selectOption(sel *ui.SelectParts[string], selected *ui.Signal[string], o SelectOption) {
+func selectOption(sel *ui.SelectParts[string], selected *ui.Signal[string], o SelectOption) ui.Element {
 	item := sel.Item(o.Value)
 	item.Disabled(o.Disabled)
 	item.Style(
@@ -212,4 +245,5 @@ func selectOption(sel *ui.SelectParts[string], selected *ui.Signal[string], o Se
 			theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Primary) }),
 		)
 	})
+	return item
 }

@@ -42,8 +42,9 @@ type calendarMoveKey struct {
 // years and views to choose a month and a year. The arrows, Page Up and Page Down move between
 // days while a day has the focus, and Enter chooses one.
 func Calendar(value *ui.Signal[time.Time], p CalendarProps) ui.Element {
-	today := dateOf(ui.Current().Now())
-	at := today
+	c := ui.Current()
+	todayNow := func() time.Time { return dateOf(c.Now()) }
+	at := todayNow()
 	if v := value.Peek(); !v.IsZero() {
 		at = dateOf(v)
 	}
@@ -52,10 +53,11 @@ func Calendar(value *ui.Signal[time.Time], p CalendarProps) ui.Element {
 	mode := ui.NewSignal(modeDate)
 	epoch := ui.NewSignal(0)
 	cells := map[string]ui.Element{}
+	ui.OnCleanup(func() { clear(cells) })
 
 	// The calendar follows the value the app sets, as it follows the day chosen.
 	ui.Watch(value.Get, func(v, _ time.Time) {
-		next := today
+		next := todayNow()
 		if !v.IsZero() {
 			next = dateOf(v)
 		}
@@ -105,18 +107,19 @@ func Calendar(value *ui.Signal[time.Time], p CalendarProps) ui.Element {
 		theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }),
 	)
 	root.Children(func() {
-		calendarHeader(view, mode, shift)
+		calendarHeader(c, view, mode, shift)
 		body := ui.Column()
 		body.Style(s.Padding(4, 12, 12, 12))
 		body.Children(func() {
 			ui.Dynamic(func() {
 				modeNow := mode.Get()
 				v := view.Get()
+				clear(cells)
 				switch modeNow {
 				case modeMonth:
 					pickGrid(3, 12, func(i int) (func() string, bool, bool) {
 						m := time.Month(i + 1)
-						return func() string { return monthName(m) }, true, v.Month() == m
+						return func() string { return monthName(c, m) }, true, v.Month() == m
 					}, func(i int) {
 						view.Set(time.Date(view.Peek().Year(), time.Month(i+1), 1, 0, 0, 0, 0, time.Local))
 						mode.Set(modeDate)
@@ -131,7 +134,7 @@ func Calendar(value *ui.Signal[time.Time], p CalendarProps) ui.Element {
 						mode.Set(modeDate)
 					})
 				default:
-					dayGrid(value, p, today, v, cells, disabled, choose, move)
+					dayGrid(c, value, p, todayNow, v, cells, disabled, choose, move)
 				}
 			})
 		})
@@ -146,7 +149,7 @@ func Calendar(value *ui.Signal[time.Time], p CalendarProps) ui.Element {
 					theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.FillSecondary) }),
 				)
 				b := ui.ButtonBase()
-				b.Label(func() string { return l10n.Text("calendarToday") })
+				b.Label(l10n.Bind("calendarToday"))
 				b.Style(
 					s.Padding(2, 8),
 					s.Radius(6),
@@ -157,19 +160,24 @@ func Calendar(value *ui.Signal[time.Time], p CalendarProps) ui.Element {
 						return s.Hover(s.Background(tk.FillTertiary))
 					}),
 				)
-				if disabled(today) {
+				if disabled(todayNow()) {
 					b.Disabled(true).DimDisabled(false)
 					b.Style(s.Opacity(0.3), s.Cursor(s.CursorNotAllowed))
 				}
-				b.OnClick(func() { choose(today) })
-				b.Children(func() { ui.Text(func() string { return l10n.Text("calendarToday") }) })
+				b.OnClick(func() {
+					td := todayNow()
+					if !disabled(td) {
+						choose(td)
+					}
+				})
+				b.Children(func() { ui.Text(l10n.Bind("calendarToday")) })
 			})
 		})
 	})
 	return root
 }
 
-func calendarHeader(view *ui.Signal[time.Time], mode *ui.Signal[calendarMode], shift func(years, months int)) {
+func calendarHeader(c *ui.Context, view *ui.Signal[time.Time], mode *ui.Signal[calendarMode], shift func(years, months int)) {
 	ui.Dynamic(func() {
 		m := mode.Get()
 		row := ui.Row()
@@ -195,13 +203,13 @@ func calendarHeader(view *ui.Signal[time.Time], mode *ui.Signal[calendarMode], s
 				switch m {
 				case modeDate:
 					month := func() {
-						viewButton(func() string { return monthName(view.Get().Month()) }, func() { mode.Set(modeMonth) })
+						viewButton(func() string { return monthName(c, view.Get().Month()) }, func() { mode.Set(modeMonth) })
 					}
 					year := func() {
-						viewButton(func() string { return yearName(view.Get().Year()) }, func() { mode.Set(modeYear) })
+						viewButton(func() string { return yearName(c, view.Get().Year()) }, func() { mode.Set(modeYear) })
 					}
 					ui.Dynamic(func() {
-						if l10n.Text("calendarMonthFirst") == "true" {
+						if l10n.TextOf(c, "calendarMonthFirst") == "true" {
 							month()
 							year()
 							return
@@ -210,7 +218,7 @@ func calendarHeader(view *ui.Signal[time.Time], mode *ui.Signal[calendarMode], s
 						month()
 					})
 				case modeMonth:
-					viewButton(func() string { return yearName(view.Get().Year()) }, func() { mode.Set(modeYear) })
+					viewButton(func() string { return yearName(c, view.Get().Year()) }, func() { mode.Set(modeYear) })
 				case modeYear:
 					ui.Text(func() string {
 						start := view.Get().Year() / 10 * 10
@@ -231,7 +239,7 @@ func calendarHeader(view *ui.Signal[time.Time], mode *ui.Signal[calendarMode], s
 	})
 }
 
-func dayGrid(value *ui.Signal[time.Time], p CalendarProps, today time.Time, v time.Time, cells map[string]ui.Element, disabled func(time.Time) bool, choose func(time.Time), move func(days, months int)) {
+func dayGrid(c *ui.Context, value *ui.Signal[time.Time], p CalendarProps, todayNow func() time.Time, v time.Time, cells map[string]ui.Element, disabled func(time.Time) bool, choose func(time.Time), move func(days, months int)) {
 	cell := float32(calendarBody) / 7
 	start := v.AddDate(0, 0, -int((v.Weekday()-p.WeekStart+7)%7))
 	grid := ui.Column()
@@ -246,7 +254,7 @@ func dayGrid(value *ui.Signal[time.Time], p CalendarProps, today time.Time, v ti
 			for i := range 7 {
 				corner := (int(p.WeekStart) + i) % 7
 				ui.Text(func() string {
-					return l10n.Format("calendarWeekday", map[string]any{"day": strconv.Itoa(corner)})
+					return l10n.FormatOf(c, "calendarWeekday", map[string]any{"day": strconv.Itoa(corner)})
 				}).Style(
 					s.Width(cell),
 					s.Height(28),
@@ -261,7 +269,7 @@ func dayGrid(value *ui.Signal[time.Time], p CalendarProps, today time.Time, v ti
 			ui.Row().Children(func() {
 				for i := range 7 {
 					d := start.AddDate(0, 0, w*7+i)
-					b := dayCell(d, cell, d.Month() == v.Month(), value, today, disabled(d), choose)
+					b := dayCell(d, cell, d.Month() == v.Month(), value, todayNow, disabled(d), choose)
 					cells[d.Format("2006-01-02")] = b
 				}
 			})
@@ -269,7 +277,7 @@ func dayGrid(value *ui.Signal[time.Time], p CalendarProps, today time.Time, v ti
 	})
 }
 
-func dayCell(d time.Time, width float32, inView bool, value *ui.Signal[time.Time], today time.Time, off bool, choose func(time.Time)) ui.Element {
+func dayCell(d time.Time, width float32, inView bool, value *ui.Signal[time.Time], todayNow func() time.Time, off bool, choose func(time.Time)) ui.Element {
 	b := ui.ButtonBase()
 	b.Label(d.Format("2006-01-02"))
 	b.Group()
@@ -285,7 +293,7 @@ func dayCell(d time.Time, width float32, inView bool, value *ui.Signal[time.Time
 		b.Disabled(true).DimDisabled(false)
 		b.Style(s.Cursor(s.CursorNotAllowed))
 	}
-	b.Checked(func() bool { return !value.Peek().IsZero() && sameDay(d, value.Peek()) })
+	b.Checked(func() bool { return !value.Get().IsZero() && sameDay(d, value.Get()) })
 	b.OnClick(func() { choose(d) })
 	b.Children(func() {
 		ui.Row().Style(
@@ -307,7 +315,7 @@ func dayCell(d time.Time, width float32, inView bool, value *ui.Signal[time.Time
 					fg = tk.Text
 				}
 				weight := s.Regular
-				if inView && sameDay(d, today) || chosen && inView {
+				if inView && sameDay(d, todayNow()) || chosen && inView {
 					weight = s.Semibold
 				}
 				attrs := []s.Attr{s.Background(bg), s.TextColor(fg), s.FontWeight(weight)}
@@ -382,7 +390,7 @@ func pickGrid(cols, n int, cellOf func(i int) (func() string, bool, bool), pick 
 
 func headerButton(glyph *ui.SVG, labelKey string, do func()) {
 	b := ui.ButtonBase()
-	b.Label(func() string { return l10n.Text(labelKey) })
+	b.Label(l10n.Bind(labelKey))
 	b.Style(
 		s.Width(28),
 		s.Height(28),
@@ -417,12 +425,12 @@ func viewButton(label func() string, do func()) {
 	b.Children(func() { ui.Text(label) })
 }
 
-func monthName(m time.Month) string {
-	return l10n.Format("calendarMonth", map[string]any{"month": strconv.Itoa(int(m))})
+func monthName(c *ui.Context, m time.Month) string {
+	return l10n.FormatOf(c, "calendarMonth", map[string]any{"month": strconv.Itoa(int(m))})
 }
 
-func yearName(y int) string {
-	return l10n.Format("calendarYear", map[string]any{"year": strconv.Itoa(y)})
+func yearName(c *ui.Context, y int) string {
+	return l10n.FormatOf(c, "calendarYear", map[string]any{"year": strconv.Itoa(y)})
 }
 
 func dateOf(t time.Time) time.Time {

@@ -53,6 +53,7 @@ func DatePicker(value *ui.Signal[time.Time], p DatePickerProps) ui.Element {
 		box.Disabled(disabled)
 	}
 
+	c := ui.Current()
 	placeholderText := func() string {
 		if p.PlaceholderText != nil {
 			return p.PlaceholderText()
@@ -60,7 +61,7 @@ func DatePicker(value *ui.Signal[time.Time], p DatePickerProps) ui.Element {
 		if placeholder != "" {
 			return placeholder
 		}
-		return l10n.Text("datePickerPlaceholder")
+		return l10n.TextOf(c, "datePickerPlaceholder")
 	}
 	clearable := func() bool { return p.AllowClear && !value.Get().IsZero() && !disabled() }
 
@@ -102,7 +103,7 @@ func DatePicker(value *ui.Signal[time.Time], p DatePickerProps) ui.Element {
 		})
 		if p.AllowClear {
 			x := ui.ButtonBase()
-			x.Label(func() string { return l10n.Text("clear") })
+			x.Label(l10n.Bind("clear"))
 			x.Style(
 				s.Position(s.Absolute),
 				s.Right(10),

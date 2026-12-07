@@ -59,14 +59,23 @@ func InputNumber(value *ui.Signal[float64], p InputNumberProps) ui.Element {
 		return v
 	}
 	draft := ui.NewSignal(format(value.Peek()))
-	focused := false
+	dirty := false
+	skipBlurCommit := false
 
-	commit := func() {
-		prev := value.Peek()
-		next := prev
-		if f, err := strconv.ParseFloat(strings.TrimSpace(draft.Peek()), 64); err == nil {
-			next = clamp(f)
+	parseDraft := func(fallback float64) float64 {
+		if f, err := strconv.ParseFloat(strings.TrimSpace(draft.Peek()), 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			return clamp(f)
 		}
+		return fallback
+	}
+	commit := func() {
+		if !dirty {
+			draft.Set(format(value.Peek()))
+			return
+		}
+		dirty = false
+		prev := value.Peek()
+		next := parseDraft(prev)
 		value.Set(next)
 		draft.Set(format(next))
 		if next != prev && p.OnChange != nil {
@@ -74,10 +83,12 @@ func InputNumber(value *ui.Signal[float64], p InputNumberProps) ui.Element {
 		}
 	}
 	stepBy := func(delta float64) {
+		skipBlurCommit = false
 		prev := value.Peek()
 		base := prev
-		if f, err := strconv.ParseFloat(strings.TrimSpace(draft.Peek()), 64); err == nil {
-			base = clamp(f)
+		if dirty {
+			base = parseDraft(prev)
+			dirty = false
 		}
 		next := clamp(base + delta)
 		value.Set(next)
@@ -93,14 +104,18 @@ func InputNumber(value *ui.Signal[float64], p InputNumberProps) ui.Element {
 		in = ui.TextInputBase(draft)
 		in.Placeholder(placeholderText(p.Placeholder, p.PlaceholderText))
 		in.FocusRing(false)
+		in.OnChange(func() { dirty = true })
 		in.OnSubmit(commit)
 		in.OnShortcut(0, ui.KeyUp, func() { stepBy(step) })
 		in.OnShortcut(0, ui.KeyDown, func() { stepBy(-step) })
 		in.OnFocus(func(has bool) {
 			if !has {
+				if skipBlurCommit {
+					skipBlurCommit = false
+					return
+				}
 				commit()
 			}
-			focused = has
 		})
 		in.Style(s.Grow(1), s.MinWidth(0), s.FontFeatures("tnum"), placeholderColor())
 		root.Style(fieldSurface(p.Size, p.Variant, func() bool { return false }, in.Focused))
@@ -108,20 +123,20 @@ func InputNumber(value *ui.Signal[float64], p InputNumberProps) ui.Element {
 			return
 		}
 		ui.Column().Style(s.NoShrink(true), s.Margin(0, -6, 0, 0)).Children(func() {
-			numberControl(p.Size, lucide.ChevronUp(), "numberIncrease", func() { stepBy(step) })
-			numberControl(p.Size, lucide.ChevronDown(), "numberDecrease", func() { stepBy(-step) })
+			numberControl(p.Size, lucide.ChevronUp(), "numberIncrease", func() { skipBlurCommit = true }, func() { stepBy(step) })
+			numberControl(p.Size, lucide.ChevronDown(), "numberDecrease", func() { skipBlurCommit = true }, func() { stepBy(-step) })
 		})
 	})
-	// The app's own updates show while the field is not being edited.
+	// Follow programmatic updates whenever the user does not have an uncommitted draft edit.
 	ui.Watch(value.Get, func(v, _ float64) {
-		if !focused {
+		if !dirty {
 			draft.Set(format(v))
 		}
 	})
 	return in.Element
 }
 
-func numberControl(size theme.Size, glyph *ui.SVG, labelKey string, step func()) {
+func numberControl(size theme.Size, glyph *ui.SVG, labelKey string, onPressDown, step func()) {
 	w, h, icon, radius := float32(20), float32(13), float32(12), float32(4)
 	switch size {
 	case theme.Small:
@@ -130,7 +145,12 @@ func numberControl(size theme.Size, glyph *ui.SVG, labelKey string, step func())
 		w, h, icon = 22, 15, 13
 	}
 	b := ui.ButtonBase()
-	b.Label(func() string { return l10n.Text(labelKey) })
+	b.Label(l10n.Bind(labelKey))
+	b.ObserveInput(func(ev ui.InputEvent) {
+		if ev.Kind == ui.InputPointerDown && ev.Button == 0 && onPressDown != nil {
+			onPressDown()
+		}
+	})
 	b.Style(
 		s.Width(w),
 		s.Height(h),
@@ -166,12 +186,13 @@ func InputPassword(value *ui.Signal[string], p InputProps) *ui.TextInputElement 
 		in.FocusRing(false)
 		in.Style(s.Grow(1), s.MinWidth(0), placeholderColor())
 		root.Style(fieldSurface(p.Size, p.Variant, invalid, in.Focused))
+		c := ui.Current()
 		b := ui.ButtonBase()
 		b.Label(func() string {
 			if visible.Get() {
-				return l10n.Text("hidePassword")
+				return l10n.TextOf(c, "hidePassword")
 			}
-			return l10n.Text("showPassword")
+			return l10n.TextOf(c, "showPassword")
 		})
 		b.Style(
 			s.Align(s.Center),

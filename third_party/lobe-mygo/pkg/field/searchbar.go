@@ -49,6 +49,7 @@ func SearchBar(query *ui.Signal[string], p SearchBarProps) *ui.TextInputElement 
 			s.NoShrink(true),
 			theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextPlaceholder) }),
 		)
+		c := ui.Current()
 		in = ui.TextInputBase(query)
 		in.Placeholder(func() string {
 			if p.PlaceholderText != nil {
@@ -57,19 +58,21 @@ func SearchBar(query *ui.Signal[string], p SearchBarProps) *ui.TextInputElement 
 			if p.Placeholder != "" {
 				return p.Placeholder
 			}
-			return l10n.Text("searchPlaceholder")
+			return l10n.TextOf(c, "searchPlaceholder")
 		})
 		in.FocusRing(false)
-		in.OnSubmit(func() {
-			if p.OnSearch != nil {
+		// Listen via chained OnKey rather than OnSubmit so caller-chained OnSubmit still runs.
+		in.OnKey(func(ev ui.KeyEvent) bool {
+			if ev.Mods == 0 && !ev.Repeat && ev.Key == ui.KeyEnter && p.OnSearch != nil {
 				p.OnSearch(query.Peek())
 			}
+			return false
 		})
 		in.Style(s.Grow(1), s.MinWidth(0), placeholderColor())
 		root.Style(fieldSurface(p.Size, p.Variant, func() bool { return false }, in.Focused))
 		ui.Show(func() bool { return query.Get() != "" }, func() {
 			clear := ui.ButtonBase()
-			clear.Label(func() string { return l10n.Text("clear") })
+			clear.Label(l10n.Bind("clear"))
 			clear.Style(
 				s.Width(16),
 				s.Height(16),
