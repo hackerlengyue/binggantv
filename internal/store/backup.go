@@ -3234,7 +3234,7 @@ var backupUIStateFields = backupSettingFields(map[backupSettingField][]string{
 	`),
 	backupBool: strings.Fields(`
 		showChannelTab showFavoriteTab showConfigTab showSearchTab videoEnhanceEnabled videoEnhanceKeep
-		secondOpen clearVideoOnSwitch autoPlayNext showChannelInfo recordPlaybackProgress showGroup
+		secondOpen autoFitPlayerWindow clearVideoOnSwitch autoPlayNext showChannelInfo recordPlaybackProgress showGroup
 		showIPv6Icon showDelay showResolution showPreview useBuiltinLogo showRecently switchReversal
 		enableEPG hardwareDecode autoDeinterlace deinterlaceDoubleRate useSystemHTTPProxy
 		useCustomProxy hlsVariantPreselect rtspRedirect rtspOverTCP optimizeMulticast

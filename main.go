@@ -252,6 +252,7 @@ type persistedSettingsDTO struct {
 	DefaultPlayer             string   `json:"defaultPlayer"`
 	PreferredDPI              string   `json:"preferredDPI"`
 	DefaultAspect             string   `json:"defaultAspect"`
+	AutoFitPlayerWindow       bool     `json:"autoFitPlayerWindow"`
 	SubtitleSelection         string   `json:"subtitleSelection"`
 	VideoEnhanceEnabled       bool     `json:"videoEnhanceEnabled"`
 	VideoEnhanceKeep          bool     `json:"videoEnhanceKeep"`
@@ -563,6 +564,7 @@ func (s uiSettings) toDTO(sideW float32, collapsed bool) persistedSettingsDTO {
 		DefaultPlayer:             s.defaultPlayer,
 		PreferredDPI:              s.preferredDPI,
 		DefaultAspect:             s.defaultAspect,
+		AutoFitPlayerWindow:       s.autoFitPlayerWindow,
 		SubtitleSelection:         s.subtitleSelection,
 		VideoEnhanceEnabled:       s.videoEnhanceEnabled,
 		VideoEnhanceKeep:          s.videoEnhanceKeep,
@@ -754,6 +756,7 @@ func (d persistedSettingsDTO) toSettings() uiSettings {
 		defaultPlayer:             sanitizeEnum(d.DefaultPlayer, def.defaultPlayer, "自动 1", "自动 2", "增强播放器", "系统播放器", "IINA"),
 		preferredDPI:              canonicalizePreferredDPI(d.PreferredDPI, def.preferredDPI),
 		defaultAspect:             sanitizeEnum(d.DefaultAspect, def.defaultAspect, "自动", "16:9", "铺满", "4:3"),
+		autoFitPlayerWindow:       d.AutoFitPlayerWindow,
 		subtitleSelection:         sanitizeEnum(d.SubtitleSelection, def.subtitleSelection, "自动", "关闭"),
 		videoEnhanceEnabled:       d.VideoEnhanceEnabled,
 		videoEnhanceKeep:          d.VideoEnhanceKeep,
@@ -920,6 +923,7 @@ func defaultUISettings() uiSettings {
 		defaultPlayer:          "自动 1",
 		preferredDPI:           "默认",
 		defaultAspect:          "自动",
+		autoFitPlayerWindow:    false,
 		subtitleSelection:      "自动",
 		videoEnhanceEnabled:    true,
 		videoEnhanceKeep:       false,
