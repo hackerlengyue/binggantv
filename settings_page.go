@@ -7837,21 +7837,27 @@ func (a *app) renderAboutInfoModals(c *ui.Context) {
 		open := a.updateLogModalOpen
 		version := settingsAppVersion()
 		m := lobeModalKeyed(c, "modal-update-log", &open, func() {
+			tk := lobeTokens(c)
 			ui.Column(c).Width(sheetW(560)).Gap(12).Children(func() {
 				lobeModalHeader(c, tr("更新日志"), false, "updatelog-close", tr("完成"), func() {
 					a.updateLogModalOpen = false
 				})
 				layout.ScrollArea(c.Key("updatelog-scroll"), layout.ScrollAreaProps{}, func() {
 					ui.Column(c).FillWidth().Gap(8).Padding(0, 2, 4, 2).Children(func() {
-						ui.Text(c, tr("饼干TV")+" "+version).FontSize(14).FontWeight(600).TextColor(lobeTokens(c).TextHeading)
-						for _, line := range []string{
-							"• 全新原生桌面界面，支持 13 种语言",
-							"• AI 实时字幕：语音识别、翻译与标点恢复",
-							"• 增强投屏、回看与多画面分屏",
-							"• DLNA 投屏接收与内置嗅探浏览器",
-							"• 启动自动播放与全屏字幕样式",
-						} {
-							ui.Text(c, tr(line)).FontSize(12.5).TextColor(lobeTokens(c).Text)
+						for i, release := range aboutReleases {
+							if i > 0 {
+								layout.Divider(c, layout.DividerProps{})
+							}
+							ui.Row(c.Key("updatelog-release-" + release.Version)).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
+								ui.Text(c, "v"+release.Version).FontSize(14).FontWeight(600).TextColor(tk.TextHeading)
+								ui.Text(c, release.Date).FontSize(11.5).TextColor(tk.TextDescription)
+								if release.Version == version {
+									lobeTag(c, tr("当前版本"), display.TagInfo, display.TagFilled)
+								}
+							})
+							for _, line := range aboutReleaseNotesForLanguage(release, a.settings.language) {
+								ui.Text(c, "• "+line).FontSize(12.5).TextColor(tk.Text)
+							}
 						}
 					})
 				}).FillWidth().MaxHeight(scrollMaxH)

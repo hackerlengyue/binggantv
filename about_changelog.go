@@ -1,0 +1,186 @@
+package main
+
+import "binggantv/internal/i18n"
+
+// aboutRelease is one shipped desktop release shown in the About window's
+// update-log sheet. Notes are stored per UI language family so the sheet never
+// has to run the runtime translator over free-form release prose.
+type aboutRelease struct {
+	Version     string
+	Date        string
+	NotesZH     []string
+	NotesZHHant []string
+	NotesEN     []string
+}
+
+// aboutReleases is the shipped release history, newest first. The first entry
+// must match desktopAppVersion; about_changelog_test.go guards that invariant
+// so a version bump cannot ship without user-facing notes.
+var aboutReleases = []aboutRelease{
+	{
+		Version: "0.1.7",
+		Date:    "2026-12-07",
+		NotesZH: []string{
+			"Windows 右侧顶栏窗口拖拽修复",
+			"Windows 繁体中文清晰字体优化",
+			"频道与点播/剧集卡片纵横比锁定、多画面分屏布局对齐",
+			"直播 LIVE 徽章三态识别与 libmpv 起播缓冲优化",
+		},
+		NotesZHHant: []string{
+			"Windows 右側頂欄視窗拖曳修復",
+			"Windows 繁體中文清晰字體優化",
+			"頻道與點播/劇集卡片縱橫比鎖定、多畫面分屏佈局對齊",
+			"直播 LIVE 徽章三態識別與 libmpv 起播緩衝優化",
+		},
+		NotesEN: []string{
+			"Fixed window dragging from the right side of the Windows title bar",
+			"Sharper Traditional Chinese font rendering on Windows",
+			"Locked channel and VOD/series card aspect ratios; aligned multi-view split layouts",
+			"Three-state LIVE badge detection and faster libmpv startup buffering",
+		},
+	},
+	{
+		Version: "0.1.6",
+		Date:    "2026-12-06",
+		NotesZH: []string{
+			"全仓热路径提速与死代码精简",
+			"分屏缩放音频归属与迷你窗恢复修复",
+			"ASS 内嵌字幕定位、HLS 断点字幕与休眠唤醒直播重连增强",
+			"临时目录安全回收与 DLNA 防护加固",
+		},
+		NotesZHHant: []string{
+			"全倉熱路徑提速與死程式碼精簡",
+			"分屏縮放音訊歸屬與迷你窗恢復修復",
+			"ASS 內嵌字幕定位、HLS 斷點字幕與休眠喚醒直播重連增強",
+			"臨時目錄安全回收與 DLNA 防護加固",
+		},
+		NotesEN: []string{
+			"Faster hot paths across the codebase and leaner dead-code removal",
+			"Fixed split-screen zoom audio ownership and mini-window bounds restoration",
+			"Better ASS embedded subtitle positioning, HLS subtitle resume, and live reconnects after sleep",
+			"Safer temporary-directory reclamation and hardened DLNA protections",
+		},
+	},
+	{
+		Version: "0.1.5",
+		Date:    "2026-12-04",
+		NotesZH: []string{
+			"字幕时间偏移、无缝循环与回看控制增强",
+			"时移 EPG 对齐与快捷键提示完善",
+			"WebDAV 目录探测与分享链接兼容性改进",
+		},
+		NotesZHHant: []string{
+			"字幕時間偏移、無縫循環與回看控制增強",
+			"時移 EPG 對齊與快捷鍵提示完善",
+			"WebDAV 目錄探測與分享連結相容性改進",
+		},
+		NotesEN: []string{
+			"Enhanced subtitle timing offsets, seamless looping and catch-up controls",
+			"Improved timeshift EPG alignment and shortcut hints",
+			"Better WebDAV directory probing and share-link compatibility",
+		},
+	},
+	{
+		Version: "0.1.4",
+		Date:    "2026-12-03",
+		NotesZH: []string{
+			"Windows 播放与安装包校验修复",
+			"Linux 打包依赖完善",
+			"播放器与设置页多项交互细节修正",
+		},
+		NotesZHHant: []string{
+			"Windows 播放與安裝包校驗修復",
+			"Linux 打包依賴完善",
+			"播放器與設定頁多項互動細節修正",
+		},
+		NotesEN: []string{
+			"Fixed playback and installer verification on Windows",
+			"Completed Linux packaging dependencies",
+			"Polished many player and Settings interactions",
+		},
+	},
+	{
+		Version: "0.1.3",
+		Date:    "2026-12-02",
+		NotesZH: []string{
+			"内置嗅探浏览器新增多站点规则与 SPA 复探",
+			"点播进度条拖动与内嵌翻译字幕提取",
+			"全平台直连 HTTPS 证书校验与 13 语种完善",
+		},
+		NotesZHHant: []string{
+			"內建嗅探瀏覽器新增多站點規則與 SPA 復探",
+			"點播進度條拖曳與內嵌翻譯字幕提取",
+			"全平台直連 HTTPS 憑證校驗與 13 語種完善",
+		},
+		NotesEN: []string{
+			"Multi-site rules and SPA re-detection in the built-in sniffer browser",
+			"Drag-to-seek on the VOD progress bar and embedded translated subtitle extraction",
+			"Direct HTTPS certificate validation on all platforms and polished 13-language UI",
+		},
+	},
+	{
+		Version: "0.1.2",
+		Date:    "2026-12-01",
+		NotesZH: []string{
+			"视频渲染与旋转方向适配修复",
+			"Windows libmpv 稳定性改进",
+			"订阅与备份导出可靠性提升",
+		},
+		NotesZHHant: []string{
+			"影片渲染與旋轉方向適配修復",
+			"Windows libmpv 穩定性改進",
+			"訂閱與備份匯出可靠性提升",
+		},
+		NotesEN: []string{
+			"Fixed video rendering and rotation orientation",
+			"Improved libmpv stability on Windows",
+			"More reliable subscription and backup exports",
+		},
+	},
+	{
+		Version: "0.1.1",
+		Date:    "2026-12-01",
+		NotesZH: []string{
+			"Windows 与 Linux 内嵌字幕支持",
+			"早期拖动跳转与多画面分屏修复",
+			"GBK 编码 XMLTV 节目单解析优化",
+		},
+		NotesZHHant: []string{
+			"Windows 與 Linux 內嵌字幕支援",
+			"早期拖曳跳轉與多畫面分屏修復",
+			"GBK 編碼 XMLTV 節目表解析優化",
+		},
+		NotesEN: []string{
+			"Embedded subtitle support on Windows and Linux",
+			"Early drag-to-seek and multi-view split fixes",
+			"Better GBK-encoded XMLTV guide parsing",
+		},
+	},
+	{
+		Version: "0.1.0",
+		Date:    "2026-11-30",
+		NotesZH: []string{
+			"首个跨平台桌面版本，内置 13 种界面语言、AI 实时字幕识别翻译、多源订阅管理、回看、多画面分屏、DLNA 投屏及内置嗅探浏览器",
+		},
+		NotesZHHant: []string{
+			"首個跨平台桌面版本，內建 13 種介面語言、AI 即時字幕辨識翻譯、多源訂閱管理、回看、多畫面分屏、DLNA 投屏及內建嗅探瀏覽器",
+		},
+		NotesEN: []string{
+			"First cross-platform desktop release with 13 UI languages, AI live subtitle recognition and translation, multi-source subscription management, catch-up, multi-view split screen, DLNA casting and a built-in sniffer browser",
+		},
+	},
+}
+
+// aboutReleaseNotesForLanguage picks the release notes matching the UI language
+// setting: Simplified Chinese, Traditional Chinese (including Hong Kong), and
+// English for every other locale.
+func aboutReleaseNotesForLanguage(r aboutRelease, langSetting string) []string {
+	switch i18n.ResolveLanguage(langSetting) {
+	case i18n.LangZhHans:
+		return r.NotesZH
+	case i18n.LangZhHant, i18n.LangZhHK:
+		return r.NotesZHHant
+	default:
+		return r.NotesEN
+	}
+}
