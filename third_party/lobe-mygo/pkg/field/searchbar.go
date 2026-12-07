@@ -38,11 +38,13 @@ func SearchBar(query *ui.Signal[string], p SearchBarProps) *ui.TextInputElement 
 	root := fieldRow(p.Size)
 	root.Style(s.Gap(4))
 	root.Children(func() {
-		icon := ui.Icon(lucide.Search())
+		var icon ui.Element
 		if p.Loading {
 			spin := ui.Loop(time.Second, ui.Linear)
 			icon = ui.Icon(lucide.LoaderCircle())
 			icon.Style(s.Rotate(func() float32 { return spin.Get() * 360 }))
+		} else {
+			icon = ui.Icon(lucide.Search())
 		}
 		icon.Style(
 			s.Margin(0, 4, 0, 0),

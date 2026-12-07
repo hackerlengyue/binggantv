@@ -16,6 +16,8 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
+
+	"binggantv/internal/i18n"
 )
 
 // lobeTestWindowSignals builds the appearance group a facade test mounts with.
@@ -542,5 +544,67 @@ func TestLobeSettingsRowsAccessibilityAndOverflow(t *testing.T) {
 	}
 	if r.W > 161 {
 		t.Fatalf("link row trailing value width %v exceeds its 160 cap and crushes the title", r.W)
+	}
+}
+
+// TestApplyAPTVThemeFollowsResolvedLangRTL ensures live OS locale flips under
+// FollowSystem update the root reading direction without changing the raw
+// language setting string.
+func TestApplyAPTVThemeFollowsResolvedLangRTL(t *testing.T) {
+	w := lobeTestWindowSignals("浅色", i18n.FollowSystem)
+	w.appearance.resolvedLang = ui.NewSignal(i18n.LangEn)
+	tt := newUITester(t, func() {
+		applyAPTVTheme(w, false)
+		ui.Row().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
+			ui.Text("FirstItem")
+			ui.Text("SecondItem")
+		})
+	}, 300, 80)
+	tt.Frame()
+	r1, ok1 := tt.Find("FirstItem")
+	r2, ok2 := tt.Find("SecondItem")
+	if !ok1 || !ok2 {
+		t.Fatalf("items missing, texts=%q", tt.Texts())
+	}
+	if r1.X >= r2.X {
+		t.Fatalf("initial LTR order broken: FirstItem.X=%v >= SecondItem.X=%v", r1.X, r2.X)
+	}
+	w.appearance.resolvedLang.Set(i18n.LangAr)
+	tt.Frame()
+	r1, _ = tt.Find("FirstItem")
+	r2, _ = tt.Find("SecondItem")
+	if r1.X <= r2.X {
+		t.Fatalf("after resolvedLang=ar RTL order broken: FirstItem.X=%v <= SecondItem.X=%v", r1.X, r2.X)
+	}
+}
+
+// TestLobeModalKeyedAllowsWidePanels ensures modals wider than 560px are not
+// clipped by lobeModalKeyed's panel MaxWidth.
+func TestLobeModalKeyedAllowsWidePanels(t *testing.T) {
+	w := lobeTestWindowSignals("浅色", "简体中文")
+	open := ui.NewSignal(true)
+	var inner ui.Element
+	tt := newUITester(t, func() {
+		applyAPTVTheme(w, false)
+		lobeModalKeyed("modal-wide-probe", open, nil, func() {
+			inner = ui.Column().Style(s.Width(640)).Children(func() {
+				ui.Row().Style(s.Width(s.Fill), s.Justify(s.SpaceBetween)).Children(func() {
+					ui.Text("宽左")
+					ui.Text("宽右")
+				})
+			})
+		})
+	}, 900, 400)
+	tt.Frame()
+	if inner.Bounds().W < 640 {
+		t.Fatalf("modal inner column width = %v, want >= 640 (not clipped at 560)", inner.Bounds().W)
+	}
+	left, okL := tt.Find("宽左")
+	right, okR := tt.Find("宽右")
+	if !okL || !okR {
+		t.Fatalf("modal edge texts missing, texts=%q", tt.Texts())
+	}
+	if span := (right.X + right.W) - left.X; span < 600 {
+		t.Fatalf("modal content span = %v, want >= 600", span)
 	}
 }

@@ -218,3 +218,38 @@ func TestStyleFollowsWindowAppearanceAndTokensForHandlesInactiveDraw(t *testing.
 		t.Fatal("Apply retained *ui.Context after Tester was dropped")
 	}
 }
+
+func TestStyleFollowsImmediateThemeFlipWithoutLatching(t *testing.T) {
+	light, dark := *Light(), *Dark()
+	light.BgContainer = style.RGB(240, 240, 240)
+	dark.BgContainer = style.RGB(18, 22, 28)
+	cfg := NewConfig(light, dark)
+
+	var ctx *ui.Context
+	tt := ui.NewTester(func() {
+		ctx = ui.Current()
+		ctx.SetTheme(cfg.Theme(false))
+		ui.Box().Style(
+			style.Width(40),
+			style.Height(40),
+			Style(func(tk *Tokens) style.Attr {
+				return style.Background(tk.BgContainer)
+			}),
+		)
+		// Flip theme synchronously before any Post runs.
+		ctx.SetTheme(cfg.Theme(true))
+	}, 80, 80)
+
+	pxAt := func() style.Color {
+		c := tt.Image().RGBAAt(20, 20)
+		return style.RGBA(c.R, c.G, c.B, float32(c.A)/255)
+	}
+	if got := pxAt(); got != dark.BgContainer {
+		t.Fatalf("after immediate SetTheme(dark), pixel = %+v, want %+v", got, dark.BgContainer)
+	}
+	ctx.SetTheme(cfg.Theme(false))
+	tt.Frame()
+	if got := pxAt(); got != light.BgContainer {
+		t.Fatalf("after subsequent SetTheme(light), pixel = %+v, want %+v", got, light.BgContainer)
+	}
+}

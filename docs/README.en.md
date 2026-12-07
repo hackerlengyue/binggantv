@@ -8,7 +8,7 @@
     <img src="https://img.shields.io/badge/version-0.1.7-f2b9c7?style=flat-square" alt="Version 0.1.7" />
     <a href="../LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square" alt="GPL-3.0 license" /></a>
     <img src="https://img.shields.io/badge/Go-1.27.4-00ADD8?style=flat-square" alt="Go 1.27.4" />
-    <img src="https://img.shields.io/badge/MyGo-0.10.0-252525?style=flat-square" alt="MyGo 0.10.0" />
+    <img src="https://img.shields.io/badge/MyGo-1.0.0--beta.2-252525?style=flat-square" alt="MyGo 1.0.0-beta.2" />
   </p>
   <p><a href="../README.md">简体中文</a> · <strong>English</strong></p>
   <p><a href="#preview">Preview</a> · <a href="#features">Features</a> · <a href="#getting-started">Getting started</a> · <a href="#build-and-packaging">Build & Packaging</a> · <a href="#acknowledgements">Acknowledgements</a></p>
@@ -56,7 +56,7 @@
 
 Download prebuilt installers from [GitHub Releases](https://github.com/hackerlengyue/binggantv/releases) or grab the latest CI builds and `.sha256` checksums from [GitHub Actions](https://github.com/hackerlengyue/binggantv/actions/workflows/ci.yml).
 
-Linux requires `libgtk-3-0 | libgtk-3-0t64` and `libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37`. Recommended packages are `libmpv2 | libmpv1` for playback and `libayatana-appindicator3-1 | libappindicator3-1` for system tray support. `ffmpeg` is optional.
+Linux requires Ubuntu 24.04+ / Debian 13+ / Fedora 40+ (GTK 4.14+ and WebKitGTK 6.0), matching Debian dependencies `libgtk-4-1 (>= 4.14)` and `libwebkitgtk-6.0-4`. Recommended packages are `libmpv2 | libmpv1` for playback. System tray uses session D-Bus StatusNotifierItem with no extra library; installing `xdg-desktop-portal` enables portal file dialogs and system dark mode. `ffmpeg` is optional.
 
 ### Run from source
 
@@ -65,7 +65,7 @@ Requirements:
 | Tool | Version and purpose |
 | --- | --- |
 | Go | `1.27.4+` (minimum declared in [go.mod](../go.mod)); builds with `CGO_ENABLED=0`. |
-| MyGo CLI | `0.10.0`, declared via Go `tool` in [go.mod](../go.mod) and invoked with `go tool mygo`. |
+| MyGo CLI | `v1.0.0-beta.2`, declared via Go `tool` in [go.mod](../go.mod) and invoked with `go tool mygo`. |
 | Xcode / Swift (macOS only) | macOS 13+ SDK and Swift 6.0+ to compile `modules/appleplayer`. |
 
 Run from the repository root:

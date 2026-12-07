@@ -148,8 +148,9 @@ func shouldUseWindowsTraditionalChineseFont(goos, langSetting, contextLocale str
 
 // lobeThemeChoice is the appearance and language a window's tokens follow.
 type lobeThemeChoice struct {
-	appearance string
-	language   string
+	appearance   string
+	language     string
+	resolvedLang i18n.Lang
 }
 
 // applyAPTVTheme installs Kankan's Lobe tokens on the current window and keeps
@@ -160,18 +161,28 @@ type lobeThemeChoice struct {
 func applyAPTVTheme(w *windowSignals, forceDark bool) {
 	c := ui.Current()
 	var appearance, language *ui.Signal[string]
+	var resolved *ui.Signal[i18n.Lang]
 	if w != nil {
 		appearance = w.appearance.appearance
 		language = w.appearance.language
+		resolved = w.appearance.resolvedLang
 	}
 	ui.Watch(func() lobeThemeChoice {
-		return lobeThemeChoice{
+		ch := lobeThemeChoice{
 			appearance: lobeSignalStr(appearance),
 			language:   lobeSignalStr(language),
 		}
+		if resolved != nil {
+			ch.resolvedLang = resolved.Get()
+		}
+		return ch
 	}, func(cur, _ lobeThemeChoice) {
 		cfg := kankanLobeTheme
-		if shouldUseWindowsTraditionalChineseFont(runtime.GOOS, cur.language, c.Locale()) {
+		localeHint := c.Locale()
+		if cur.resolvedLang != "" {
+			localeHint = string(cur.resolvedLang)
+		}
+		if shouldUseWindowsTraditionalChineseFont(runtime.GOOS, cur.language, localeHint) {
 			cfg = kankanLobeThemeWinZhHant
 		}
 		if forceDark {
@@ -190,6 +201,12 @@ func applyAPTVTheme(w *windowSignals, forceDark bool) {
 		}
 	})
 	ui.Watch(func() ui.Direction {
+		if resolved != nil {
+			if i18n.IsRTL(resolved.Get()) {
+				return ui.RightToLeft
+			}
+			return ui.LeftToRight
+		}
 		return lobeLangDirection(lobeSignalStr(language))
 	}, func(dir ui.Direction, _ ui.Direction) {
 		c.Root().Direction(dir)
@@ -337,6 +354,13 @@ func lobeButton[L ui.StringValue](label L, props action.ButtonProps, disabled fu
 // mounted once, so the caret survives the hint changing with bindings, focus,
 // popovers or the window's width.
 func lobeToolbarSearchWithShortcut(query *ui.Signal[string], placeholder, label, shortKey func() string, w, minW float32) *ui.TextInputElement {
+	return lobeToolbarSearch(query, placeholder, label, nil, shortKey, true, w, minW)
+}
+
+// lobeToolbarSearch renders a Lobe-shaped SearchBar with an optional shortcut
+// hint tag. When registerShortcut is false, the caller owns the keyboard
+// shortcut registration (e.g. via bindMainShortcut) while the tag stays reactive.
+func lobeToolbarSearch(query *ui.Signal[string], placeholder, label, clearLabel, shortKey func() string, registerShortcut bool, w, minW float32) *ui.TextInputElement {
 	if query == nil {
 		query = ui.NewSignal("")
 	}
@@ -377,10 +401,13 @@ func lobeToolbarSearchWithShortcut(query *ui.Signal[string], placeholder, label,
 				theme.Style(func(tk *theme.Tokens) s.Attr { return s.PlaceholderColor(tk.TextPlaceholder) }),
 			)
 			c := ui.Current()
-			clearLabel := func() string { return i18n.T(c.Locale(), "清除") }
+			resolvedClearLabel := clearLabel
+			if resolvedClearLabel == nil {
+				resolvedClearLabel = func() string { return i18n.T(c.Locale(), "清除") }
+			}
 			ui.Show(func() bool { return query.Get() != "" }, func() {
 				clear := ui.ButtonBase()
-				clear.Label(clearLabel)
+				clear.Label(resolvedClearLabel)
 				clear.Style(
 					s.Width(16),
 					s.Height(16),
@@ -415,7 +442,7 @@ func lobeToolbarSearchWithShortcut(query *ui.Signal[string], placeholder, label,
 				})
 			})
 		})
-		if shortKey != nil {
+		if registerShortcut && shortKey != nil {
 			ui.DynamicOn(func() string { return shortKey() }, func(keys string) {
 				if keys == "" {
 					return
@@ -609,7 +636,7 @@ func lobeModalKeyed(key string, open *ui.Signal[bool], onDismiss func(), fn func
 				s.Radius(tk.BorderRadiusLG),
 				s.Padding(18, 20),
 				s.MinWidth(280),
-				s.MaxWidth(560),
+				s.MaxWidth(s.Percent(92)),
 				s.Gap(12),
 			)
 		}))

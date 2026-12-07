@@ -205,27 +205,14 @@ func Of() *Tokens {
 // package-level multi-window styles, use style.Palette or style.LightDark.
 func Style(fn func(*Tokens) s.Attr) s.Attr {
 	if bound := tryCurrentContext(); bound != nil {
-		mountTheme := bound.Theme()
-		var firstWinTheme *ui.Theme
-		isScoped := false
-		bound.Post(func() {
-			firstWinTheme = bound.Theme()
-			if firstWinTheme != mountTheme {
-				isScoped = true
-			}
-		})
+		// NewMemo evaluates bound.Theme() on first read while c.parent is still
+		// inside any enclosing ui.Themed scope, and only recomputes when the
+		// window's theme signal changes. That preserves scoped ui.Themed tokens
+		// across unrelated signal updates without queueing a bound.Post per
+		// element or latching stale themes when SetTheme runs before Post.
+		th := ui.NewMemo(bound.Theme)
 		return s.Dynamic(func() s.Attr {
-			cur := bound.Theme()
-			if isScoped {
-				return fn(TokensFor(mountTheme))
-			}
-			if firstWinTheme != nil && cur == firstWinTheme {
-				return fn(TokensFor(mountTheme))
-			}
-			if firstWinTheme == nil && cur != mountTheme {
-				return fn(TokensFor(mountTheme))
-			}
-			return fn(TokensFor(cur))
+			return fn(TokensFor(th.Get()))
 		})
 	}
 	var last *ui.Context

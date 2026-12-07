@@ -982,9 +982,9 @@ func (m *windowManager) trackWindowVisibility(w *mygo.Window, kind windowKind, g
 	if w == nil || gate == nil {
 		return
 	}
-	w.OnRestore(func() { gate.Set(!w.IsMinimized()) })
+	w.OnRestore(func() { gate.Set(w.IsMinimized()) })
 	w.OnShow(func() {
-		gate.Set(!w.IsMinimized())
+		gate.Set(w.IsMinimized())
 		// A native call during registration can show the window before
 		// its other listeners are attached.
 		m.syncWindowProgressTo(w)
@@ -992,7 +992,7 @@ func (m *windowManager) trackWindowVisibility(w *mygo.Window, kind windowKind, g
 	w.OnHide(func() { gate.Set(true) })
 	w.OnMinimize(func() { gate.Set(true) })
 	w.OnFocus(func() {
-		gate.Set(!w.IsMinimized())
+		gate.Set(w.IsMinimized())
 		m.handleWindowFocus(w, time.Now())
 	})
 	w.OnClosed(func() {
@@ -1816,7 +1816,7 @@ func (m *windowManager) openQuickPlayWindow() *mygo.Window {
 	m.quickWinGen++
 	m.mu.Unlock()
 
-	gate := m.app.registerWindowNativeHidden(windowQuick, true)
+	gate := m.app.registerWindowNativeHidden(windowQuick, false)
 	win := mygo.NewWindow(mygo.WindowOptions{
 		Title:                title,
 		Width:                640,
@@ -1830,7 +1830,6 @@ func (m *windowManager) openQuickPlayWindow() *mygo.Window {
 		BackgroundColor:      "light-dark(#f8f8f8, #000000)",
 		Content:              ui.View(m.app.quickPlayWindowView),
 	})
-	gate.Set(!win.IsVisible() || win.IsMinimized())
 
 	m.mu.Lock()
 	m.quickWin = win
@@ -1891,9 +1890,8 @@ func (m *windowManager) openScanWindow() *mygo.Window {
 	}
 	m.mu.Unlock()
 
-	gate := m.app.registerWindowNativeHidden(windowScan, true)
+	gate := m.app.registerWindowNativeHidden(windowScan, false)
 	win := mygo.NewWindow(scanWindowOptions(title, ui.View(m.app.scanWindowView)))
-	gate.Set(!win.IsVisible() || win.IsMinimized())
 
 	m.mu.Lock()
 	m.scanWin = win
@@ -1939,7 +1937,7 @@ func (m *windowManager) openBrowserWindow() *mygo.Window {
 	}
 	m.mu.Unlock()
 
-	gate := m.app.registerWindowNativeHidden(windowBrowser, true)
+	gate := m.app.registerWindowNativeHidden(windowBrowser, false)
 	win := mygo.NewWindow(mygo.WindowOptions{
 		Title:                title,
 		Width:                1120,
@@ -1953,13 +1951,12 @@ func (m *windowManager) openBrowserWindow() *mygo.Window {
 		BackgroundColor:      "light-dark(#f8f8f8, #000000)",
 		Content:              ui.View(m.app.browserWindowView),
 	})
-	gate.Set(!win.IsVisible() || win.IsMinimized())
-	m.app.attachBrowserWindow(win)
 
 	m.mu.Lock()
 	m.browserWin = win
 	m.mu.Unlock()
 	m.trackWindowVisibility(win, windowBrowser, gate)
+	m.app.attachBrowserWindow(win)
 	if runtime.GOOS == "darwin" {
 		win.OnFocus(func() { m.syncMenuForBrowserFocus() })
 		win.OnBlur(func() { m.syncMenuForBrowserFocus() })
@@ -2011,7 +2008,7 @@ func (m *windowManager) openSplitWindow() *mygo.Window {
 	m.mu.Unlock()
 
 	m.app.seedSplitSlotFromCurrentPlayer()
-	gate := m.app.registerWindowNativeHidden(windowSplit, true)
+	gate := m.app.registerWindowNativeHidden(windowSplit, false)
 	win := mygo.NewWindow(mygo.WindowOptions{
 		Title:                title,
 		Width:                1160,
@@ -2025,7 +2022,6 @@ func (m *windowManager) openSplitWindow() *mygo.Window {
 		BackgroundColor:      "#0B0C0E",
 		Content:              ui.View(m.app.splitWindowView),
 	})
-	gate.Set(!win.IsVisible() || win.IsMinimized())
 	// Store the window and register every listener before the first native
 	// call: MyGo's settleShow shows a NewWindow window on the first method
 	// that reaches the platform, and the resulting OnShow/first frame would
@@ -2094,7 +2090,7 @@ func (m *windowManager) openConfigFormWindow(title string) *mygo.Window {
 	}
 	m.mu.Unlock()
 
-	gate := m.app.registerWindowNativeHidden(windowConfigForm, true)
+	gate := m.app.registerWindowNativeHidden(windowConfigForm, false)
 	win := mygo.NewWindow(mygo.WindowOptions{
 		Title:                title,
 		TitleBarStyle:        mygo.TitleBarHiddenInset,
@@ -2108,7 +2104,6 @@ func (m *windowManager) openConfigFormWindow(title string) *mygo.Window {
 		BackgroundColor:      "light-dark(#f8f8f8, #000000)",
 		Content:              ui.View(m.app.configFormWindowView),
 	})
-	gate.Set(!win.IsVisible() || win.IsMinimized())
 
 	m.mu.Lock()
 	m.configFormWin = win
@@ -2143,6 +2138,7 @@ func (m *windowManager) clearConfigFormWindowTransientState() {
 	a.addModalGen++
 	a.editCfgModalOpen = false
 	a.resetConfigFormTransientState()
+	a.publishUI(changeModal)
 }
 
 func (m *windowManager) closeConfigFormWindow() {
@@ -2165,7 +2161,7 @@ func (m *windowManager) openSettingsWindow() *mygo.Window {
 	}
 	m.mu.Unlock()
 
-	gate := m.app.registerWindowNativeHidden(windowSettings, true)
+	gate := m.app.registerWindowNativeHidden(windowSettings, false)
 	win := mygo.NewWindow(mygo.WindowOptions{
 		Title:                title,
 		Width:                820,
@@ -2180,7 +2176,6 @@ func (m *windowManager) openSettingsWindow() *mygo.Window {
 		BackgroundColor:      "light-dark(#f8f8f8, #000000)",
 		Content:              ui.View(m.app.settingsWindowView),
 	})
-	gate.Set(!win.IsVisible() || win.IsMinimized())
 
 	m.mu.Lock()
 	m.settingsWin = win
@@ -2188,8 +2183,14 @@ func (m *windowManager) openSettingsWindow() *mygo.Window {
 	m.trackWindowVisibility(win, windowSettings, gate)
 
 	win.OnBlur(func() {
-		m.app.clearShortcutSettingsUIState()
-		m.app.publishUI(changeShortcuts)
+		// Cancel an in-progress key capture on focus loss, but preserve any
+		// unacknowledged conflict/error banner so briefly switching windows
+		// does not wipe it.
+		if m.app.shortcutRecordingID != "" {
+			m.app.shortcutRecordingID = ""
+			m.app.notifyShortcutsMenuBarChanged()
+			m.app.publishUI(changeShortcuts)
+		}
 	})
 	win.OnClosed(func() {
 		m.mu.Lock()
@@ -2255,7 +2256,7 @@ func (m *windowManager) openPlayerInfoWindow() *mygo.Window {
 	m.mu.Unlock()
 
 	var win *mygo.Window
-	gate := m.app.registerWindowNativeHidden(windowPlayerInfo, true)
+	gate := m.app.registerWindowNativeHidden(windowPlayerInfo, false)
 	win = mygo.NewWindow(mygo.WindowOptions{
 		Title:                title,
 		Width:                380,
@@ -2275,7 +2276,6 @@ func (m *windowManager) openPlayerInfoWindow() *mygo.Window {
 			})
 		}),
 	})
-	gate.Set(!win.IsVisible() || win.IsMinimized())
 	// Field + listeners first: a native call here would settleShow the window
 	// and fire OnShow/first frame while m.playerInfoWin is still nil.
 	m.mu.Lock()
@@ -2306,7 +2306,7 @@ func (m *windowManager) openPlayerEPGWindow() *mygo.Window {
 	m.mu.Unlock()
 
 	var win *mygo.Window
-	gate := m.app.registerWindowNativeHidden(windowPlayerEPG, true)
+	gate := m.app.registerWindowNativeHidden(windowPlayerEPG, false)
 	win = mygo.NewWindow(mygo.WindowOptions{
 		Title:                title,
 		Width:                380,
@@ -2326,7 +2326,6 @@ func (m *windowManager) openPlayerEPGWindow() *mygo.Window {
 			})
 		}),
 	})
-	gate.Set(!win.IsVisible() || win.IsMinimized())
 	// Field + listeners first: a native call here would settleShow the window
 	// and fire OnShow/first frame while m.playerEPGWin is still nil.
 	m.mu.Lock()
@@ -2357,7 +2356,7 @@ func (m *windowManager) openPlayerCastWindow() *mygo.Window {
 	m.mu.Unlock()
 
 	var win *mygo.Window
-	gate := m.app.registerWindowNativeHidden(windowPlayerCast, true)
+	gate := m.app.registerWindowNativeHidden(windowPlayerCast, false)
 	win = mygo.NewWindow(mygo.WindowOptions{
 		Title:                title,
 		Width:                420,
@@ -2377,7 +2376,6 @@ func (m *windowManager) openPlayerCastWindow() *mygo.Window {
 			})
 		}),
 	})
-	gate.Set(!win.IsVisible() || win.IsMinimized())
 	// Field + listeners first: a native call here would settleShow the window
 	// and fire OnShow/first frame while m.playerCastWin is still nil.
 	m.mu.Lock()
@@ -2395,6 +2393,7 @@ func (m *windowManager) openPlayerCastWindow() *mygo.Window {
 		if closedCast {
 			m.app.cancelDLNADiscovery()
 			m.app.player.dlnaModalOpen = false
+			m.app.publishUI(changePlayerChrome)
 		}
 	})
 	applyWindowButtonsTheme(win, mygo.ThemeDark)
@@ -2467,7 +2466,7 @@ func (m *windowManager) openPlayerWindow() *mygo.Window {
 			}
 		},
 	}
-	gate := m.app.registerWindowNativeHidden(windowPlayer, true)
+	gate := m.app.registerWindowNativeHidden(windowPlayer, false)
 	win := mygo.NewWindow(playerWindowOptions(
 		i18n.T(m.app.settings.language, "饼干TV 播放器"),
 		m.app.player.pinned,
@@ -2475,7 +2474,6 @@ func (m *windowManager) openPlayerWindow() *mygo.Window {
 			m.app.playerView(viewWindow)
 		}),
 	))
-	gate.Set(!win.IsVisible() || win.IsMinimized())
 	// On macOS and Linux, fullscreen exit is asynchronous. MyGo keeps the
 	// previous windowed bounds if it captures StateKey while still fullscreen.
 	// Defer a cancellable close or quit so the leave callback can restore the
@@ -2932,7 +2930,6 @@ func (m *windowManager) handlePlayerLeaveFullScreen(win *mygo.Window) {
 	}
 	if applyMini {
 		m.applyPlayerMiniMode(win)
-		return
 	}
 	m.app.publishUI(changePlayerChrome | changePlayerTransport)
 }
@@ -3623,6 +3620,7 @@ func (m *windowManager) finishPlayerMiniMode(w playerMiniWindow, wasMaximized bo
 	m.app.player.miniMode = true
 	m.app.player.pinned = true
 	m.app.player.drawerOpen = false
+	m.app.publishUI(changePlayerChrome | changePlayerTransport)
 }
 
 // exitPlayerMiniMode restores the bounds and pin state saved when Mini mode
@@ -3663,6 +3661,7 @@ func (m *windowManager) exitPlayerMiniMode(win *mygo.Window) {
 			w.Maximize()
 		}
 	}
+	m.app.publishUI(changePlayerChrome | changePlayerTransport)
 }
 
 func (m *windowManager) openMainWindow() *mygo.Window {
@@ -3693,7 +3692,7 @@ func (m *windowManager) openMainWindow() *mygo.Window {
 		m.app.sidebarSized = true
 	}
 
-	gate := m.app.registerWindowNativeHidden(windowMain, true)
+	gate := m.app.registerWindowNativeHidden(windowMain, false)
 	win := mygo.NewWindow(mygo.WindowOptions{
 		Title:                i18n.T(m.app.settings.language, "饼干TV"),
 		Width:                w,
@@ -3708,7 +3707,6 @@ func (m *windowManager) openMainWindow() *mygo.Window {
 		BackgroundColor:      "light-dark(#f8f8f8, #000000)",
 		Content:              ui.View(m.app.view),
 	})
-	gate.Set(!win.IsVisible() || win.IsMinimized())
 
 	win.OnFileDrop(func(e *mygo.FileDropEvent) {
 		m.handleMainWindowFileDrop(e, winGen)

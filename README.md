@@ -8,7 +8,7 @@
     <img src="https://img.shields.io/badge/version-0.1.7-f2b9c7?style=flat-square" alt="版本 0.1.7" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square" alt="许可 GPL-3.0" /></a>
     <img src="https://img.shields.io/badge/Go-1.27.4-00ADD8?style=flat-square" alt="Go 1.27.4" />
-    <img src="https://img.shields.io/badge/MyGo-0.10.0-252525?style=flat-square" alt="MyGo 0.10.0" />
+    <img src="https://img.shields.io/badge/MyGo-1.0.0--beta.2-252525?style=flat-square" alt="MyGo 1.0.0-beta.2" />
   </p>
   <p><strong>简体中文</strong> · <a href="docs/README.en.md">English</a></p>
   <p><a href="#预览">预览</a> · <a href="#功能">功能</a> · <a href="#快速开始">快速开始</a> · <a href="#构建与打包">构建与打包</a> · <a href="#致谢">致谢</a></p>
@@ -66,7 +66,7 @@ Linux 版要求 Ubuntu 24.04+ / Debian 13+ / Fedora 40+（GTK 4.14+ 与 WebKitGT
 | 工具 | 版本与用途 |
 | --- | --- |
 | Go | `1.27.4+`（见 [go.mod](go.mod)），全程 `CGO_ENABLED=0` 编译。 |
-| MyGo CLI | `0.10.0`，已写在 [go.mod](go.mod) 的 `tool` 声明里，直接用 `go tool mygo` 调用。 |
+| MyGo CLI | `v1.0.0-beta.2`，已写在 [go.mod](go.mod) 的 `tool` 声明里，直接用 `go tool mygo` 调用。 |
 | Xcode / Swift（仅 macOS） | macOS 13+ SDK 与 Swift 6.0+，用来编译 `modules/appleplayer` 原生模块。 |
 
 在仓库根目录执行：
