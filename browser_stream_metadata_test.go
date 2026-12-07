@@ -150,7 +150,7 @@ func TestBrowserToolbarNewTabFocusAndCloseShortcut(t *testing.T) {
 	var windowCloses int
 	a.setWindowHooks(windowHooks{closeBrowser: func() { windowCloses++ }})
 	st := a.browserState()
-	tt := ui.NewTester(a.browserWindowView, 1080, 720)
+	tt := newUITester(t, a.browserWindowView, 1080, 720)
 	if err := tt.Click("新建标签页 (1/8)"); err != nil {
 		t.Fatal(err)
 	}

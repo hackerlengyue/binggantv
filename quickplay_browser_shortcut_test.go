@@ -42,7 +42,7 @@ func TestQuickPlayMenuAndRemappedChordInBrowser(t *testing.T) {
 			})
 
 			m := &windowManager{app: a, mainWin: mainWin, browserWin: host}
-			view := ui.NewTester(a.browserWindowView, 1080, 720)
+			view := newUITester(t, a.browserWindowView, 1080, 720)
 			view.Frame()
 
 			browserMenuItems := func() []*mygo.MenuItem {

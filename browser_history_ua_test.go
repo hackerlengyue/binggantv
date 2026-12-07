@@ -343,7 +343,7 @@ func TestBrowserHistoryDrawerAndUASwitcherUI(t *testing.T) {
 
 	a := newAppWithStore(db)
 	st := a.browserState()
-	tt := ui.NewTester(a.browserWindowView, 1120, 720)
+	tt := newUITester(t, a.browserWindowView, 1120, 720)
 
 	// Open Bookmarks first, then Cmd+Y must open History and close Bookmarks (mutual exclusion).
 	st.setShowBookmarks(true)
@@ -805,7 +805,7 @@ func TestBrowserEscapeFindBeforeCustomUAAndHistory(t *testing.T) {
 	st := a.browserState()
 	st.activeTab().url = "https://find.example/"
 	st.setShowHistory(true)
-	tt := ui.NewTester(a.browserWindowView, 1120, 720)
+	tt := newUITester(t, a.browserWindowView, 1120, 720)
 	tt.Frame()
 	a.browserOpenFind(st)
 	tt.Frame()
@@ -953,7 +953,10 @@ func TestBrowserShortcutTooltipsAndArabicHistoryBidi(t *testing.T) {
 		entry:     model.BrowserHistoryEntry{ID: "history", Title: "Test"},
 		timeLabel: "01-02", displayURL: "https://example.test/q?a=1&b=2",
 	}
-	tt := ui.NewTester(func(c *ui.Context) { a.renderBrowserHistoryRow(c, a.browserState(), item, lobeTokens(c), tr) }, 580, 120)
+	st := a.browserState()
+	tt := newUITester(t, func() {
+		a.renderBrowserHistoryRow(st, item, func() i18n.Lang { return i18n.LangAr })
+	}, 580, 120)
 	for _, value := range []string{item.timeLabel, item.displayURL} {
 		if _, ok := tt.Find("\u2066" + value + "\u2069"); !ok {
 			t.Errorf("history value %q missing LRI/PDI: %v", value, tt.Texts())
