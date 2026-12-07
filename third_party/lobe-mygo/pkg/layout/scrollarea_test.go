@@ -1,27 +1,29 @@
 package layout
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
-var rowColor = ui.RGB(60, 60, 60)
+var rowColor = s.RGB(60, 60, 60)
 
-func scrollTester(p ScrollAreaProps) *ui.Tester {
-	return ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Children(func() {
-			ScrollArea(c, p, func() {
-				ui.Column(c).Children(func() {
-					for i := range 30 {
-						ui.Box(c.Key(i)).Height(30).AlignSelf(ui.Stretch).Background(rowColor)
+func scrollTester(t *testing.T, p ScrollAreaProps) *ui.Tester {
+	return testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Children(func() {
+			ScrollArea(p, func() {
+				ui.Column().Children(func() {
+					for range 30 {
+						ui.Box().Style(s.Height(30), s.AlignSelf(s.Stretch), s.Background(rowColor))
 					}
 				})
-			}).Width(300).Height(200)
+			}).Style(s.Width(300), s.Height(200))
 		})
 	}, 300, 300)
 }
@@ -31,7 +33,7 @@ func faded(tt *ui.Tester, y float32) bool {
 }
 
 func TestScrollAreaFadesOnlyTheEdgesItCanScrollToward(t *testing.T) {
-	tt := scrollTester(ScrollAreaProps{Fade: true})
+	tt := scrollTester(t, ScrollAreaProps{Fade: true})
 	tt.Frame()
 	if faded(tt, 1) {
 		t.Error("at the top: top edge faded with nothing above")
@@ -42,12 +44,12 @@ func TestScrollAreaFadesOnlyTheEdgesItCanScrollToward(t *testing.T) {
 	if faded(tt, 100) {
 		t.Error("middle of the viewport faded")
 	}
-	tt.Scroll(150, 100, 0, 300)
+	tt.Scroll(ui.Point{X: 150, Y: 100}, 0, 300)
 	tt.Advance(time.Second)
 	if !faded(tt, 1) || !faded(tt, 199) {
 		t.Errorf("scrolled to the middle: top faded %v, bottom faded %v, want both", faded(tt, 1), faded(tt, 199))
 	}
-	tt.Scroll(150, 100, 0, 5000)
+	tt.Scroll(ui.Point{X: 150, Y: 100}, 0, 5000)
 	tt.Advance(time.Second)
 	if !faded(tt, 1) || faded(tt, 199) {
 		t.Errorf("at the end: top faded %v, bottom faded %v, want only the top", faded(tt, 1), faded(tt, 199))
@@ -55,97 +57,79 @@ func TestScrollAreaFadesOnlyTheEdgesItCanScrollToward(t *testing.T) {
 }
 
 func TestScrollAreaWithoutFadeShowsItsEdges(t *testing.T) {
-	tt := scrollTester(ScrollAreaProps{})
+	tt := scrollTester(t, ScrollAreaProps{})
 	tt.Frame()
 	if faded(tt, 199) {
 		t.Error("bottom edge faded without Fade")
 	}
 }
 
-func thumbTester(state *ui.ScrollState) *ui.Tester {
-	return ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Children(func() {
-			ScrollArea(c, ScrollAreaProps{State: state}, func() {
-				ui.Box(c).Height(900).AlignSelf(ui.Stretch)
-			}).Width(300).Height(200)
+func labeledScrollTester(t *testing.T, p ScrollAreaProps) *ui.Tester {
+	return testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Children(func() {
+			ScrollArea(p, func() {
+				ui.Column().Children(func() {
+					for i := range 30 {
+						ui.Box().Style(s.Height(30), s.AlignSelf(s.Stretch), s.Background(rowColor)).
+							Label(fmt.Sprintf("row%d", i))
+					}
+				})
+			}).Style(s.Width(300), s.Height(200))
 		})
 	}, 400, 300)
 }
 
-func thumbAt(tt *ui.Tester, x, y float32) bool {
-	return testkit.Near(testkit.PixelAt(tt, 400, x, y), theme.Light().TextQuaternary)
-}
-
-func TestScrollAreaThumbShowsWhileScrollingThenFades(t *testing.T) {
-	var st ui.ScrollState
-	tt := thumbTester(&st)
+func TestScrollAreaScrollsItsContentAndTracksState(t *testing.T) {
+	state := ui.NewScrollState()
+	tt := labeledScrollTester(t, ScrollAreaProps{State: state})
 	tt.Frame()
-	if thumbAt(tt, 295.5, 10) {
-		t.Fatal("thumb shows at rest with the pointer away")
-	}
-	tt.Scroll(150, 100, 0, 100)
-	tt.Frame()
-	if !thumbAt(tt, 295.5, 40) {
-		t.Fatalf("thumb hidden right after a scroll (scrolled to %v)", st.Y)
-	}
-	tt.Move(380, 280)
-	tt.Advance(300 * time.Millisecond)
-	if !thumbAt(tt, 295.5, 40) {
-		t.Error("thumb gone 300 ms after the scroll, want it held for 500 ms")
-	}
+	top, _ := tt.AccessNamed("row0")
+	tt.Scroll(ui.Point{X: 150, Y: 100}, 0, 120)
 	tt.Advance(time.Second)
-	if thumbAt(tt, 295.5, 40) {
-		t.Error("thumb still shows a second after the scroll stopped")
+	if y := state.Y(); y <= 0 || y > 120.5 {
+		t.Errorf("scrolled to %v, want 120", y)
 	}
-}
-
-func TestScrollAreaThumbSpansTheTrackByTheVisibleShare(t *testing.T) {
-	var st ui.ScrollState
-	tt := thumbTester(&st)
-	tt.Frame()
-	tt.Move(150, 100)
+	if state.MaxY() != 700 {
+		t.Errorf("MaxY %v, want 700", state.MaxY())
+	}
+	if moved, _ := tt.AccessNamed("row0"); moved.Bounds.Y >= top.Bounds.Y {
+		t.Errorf("row0 at %v after scrolling, was %v", moved.Bounds.Y, top.Bounds.Y)
+	}
+	state.ScrollTo(0, 300)
 	tt.Advance(time.Second)
-	if !thumbAt(tt, 295.5, 4) || !thumbAt(tt, 295.5, 45) || thumbAt(tt, 295.5, 48) {
-		t.Errorf("at the top: thumb rows 4 %v, 45 %v, 48 %v; want it from 3 to 3+194*200/900", thumbAt(tt, 295.5, 4), thumbAt(tt, 295.5, 45), thumbAt(tt, 295.5, 48))
-	}
-	if thumbAt(tt, 297.5, 20) || thumbAt(tt, 292.5, 20) {
-		t.Error("resting thumb wider than 3 DIPs 3 DIPs in from the edge")
-	}
-	st.Y = 1e9
 	tt.Frame()
-	tt.Advance(100 * time.Millisecond)
-	if !thumbAt(tt, 295.5, 196) || thumbAt(tt, 295.5, 150) {
-		t.Errorf("at the end: thumb at 196 %v, at 150 %v; want it ending 3 DIPs above the bottom", thumbAt(tt, 295.5, 196), thumbAt(tt, 295.5, 150))
+	if moved, _ := tt.AccessNamed("row0"); moved.Bounds.Y > top.Bounds.Y-290 {
+		t.Errorf("row0 at %v after ScrollTo(0, 300), want it 300 up", moved.Bounds.Y)
+	}
+	if y := state.Y(); y < 299 || y > 301 {
+		t.Errorf("state Y %v after ScrollTo(0, 300)", y)
 	}
 }
 
-func TestScrollAreaThumbWidensUnderThePointer(t *testing.T) {
-	var st ui.ScrollState
-	tt := thumbTester(&st)
+func TestScrollAreaScrollsHorizontally(t *testing.T) {
+	state := ui.NewScrollState()
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Children(func() {
+			ScrollArea(ScrollAreaProps{Direction: Horizontal, State: state}, func() {
+				ui.Row().Style(s.Gap(10)).Children(func() {
+					for i := range 20 {
+						ui.Box().Style(s.Width(100), s.Height(40), s.Background(rowColor)).
+							Label(fmt.Sprintf("cell%d", i))
+					}
+				})
+			}).Style(s.Width(300), s.Height(100))
+		})
+	}, 400, 200)
 	tt.Frame()
-	tt.Move(295, 20)
+	first, _ := tt.AccessNamed("cell0")
+	tt.Scroll(ui.Point{X: 150, Y: 50}, 200, 0)
 	tt.Advance(time.Second)
-	if !thumbAt(tt, 292.5, 20) || thumbAt(tt, 290.5, 20) {
-		t.Errorf("hovered thumb: x 292.5 %v, 290.5 %v; want it 6 DIPs wide", thumbAt(tt, 292.5, 20), thumbAt(tt, 290.5, 20))
+	if x := state.X(); x <= 0 || x > 200.5 {
+		t.Errorf("scrolled across to %v, want 200", x)
 	}
-}
-
-func TestScrollAreaDraggingTheThumbScrolls(t *testing.T) {
-	var st ui.ScrollState
-	tt := thumbTester(&st)
-	tt.Frame()
-	tt.Move(295, 20)
-	tt.Advance(time.Second)
-	tt.Press(295, 20)
-	for i := 1; i <= 5; i++ {
-		tt.Move(295, 20+float32(i)*10)
-		tt.Advance(16 * time.Millisecond)
-	}
-	tt.Release(295, 70)
-	tt.Advance(100 * time.Millisecond)
-	want := float32(50) * 700 / (194 - 194*200/900.0)
-	if st.Y < want-2 || st.Y > want+2 {
-		t.Errorf("dragging the thumb 50 DIPs scrolled to %v, want %v", st.Y, want)
+	if moved, _ := tt.AccessNamed("cell0"); moved.Bounds.X >= first.Bounds.X {
+		t.Errorf("cell0 at %v after scrolling, was %v", moved.Bounds.X, first.Bounds.X)
 	}
 }

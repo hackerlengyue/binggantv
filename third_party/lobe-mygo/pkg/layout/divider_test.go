@@ -3,24 +3,25 @@ package layout
 import (
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
-func columnTester(view func(c *ui.Context)) *ui.Tester {
-	return ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Width(300).Padding(0).Children(func() { view(c) })
+func columnTester(t *testing.T, view func()) *ui.Tester {
+	return testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Width(300)).Children(view)
 	}, 300, 200)
 }
 
 func TestDividerSpansItsColumn(t *testing.T) {
 	tk := theme.Light()
-	tt := columnTester(func(c *ui.Context) {
-		ui.Text(c, "above")
-		Divider(c, DividerProps{})
-		ui.Text(c, "below")
+	tt := columnTester(t, func() {
+		ui.Text("above")
+		Divider(DividerProps{})
+		ui.Text("below")
 	})
 	a, _ := tt.Find("above")
 	b, _ := tt.Find("below")
@@ -37,9 +38,9 @@ func TestDividerSpansItsColumn(t *testing.T) {
 
 func TestDividerDashedLeavesGaps(t *testing.T) {
 	tk := theme.Light()
-	tt := columnTester(func(c *ui.Context) {
-		ui.Text(c, "above")
-		Divider(c, DividerProps{Dashed: true})
+	tt := columnTester(t, func() {
+		ui.Text("above")
+		Divider(DividerProps{Dashed: true})
 	})
 	a, _ := tt.Find("above")
 	line, gaps := 0, 0
@@ -57,7 +58,7 @@ func TestDividerDashedLeavesGaps(t *testing.T) {
 
 func TestDividerLabelSitsCenteredBetweenLines(t *testing.T) {
 	tk := theme.Light()
-	tt := columnTester(func(c *ui.Context) { Divider(c, DividerProps{Label: "OR"}) })
+	tt := columnTester(t, func() { Divider(DividerProps{Label: "OR"}) })
 	r, ok := tt.Find("OR")
 	if !ok {
 		t.Fatal("no label")
@@ -79,12 +80,12 @@ func TestDividerLabelSitsCenteredBetweenLines(t *testing.T) {
 
 func TestDividerVerticalSitsBetweenInlineItems(t *testing.T) {
 	tk := theme.Light()
-	tt := ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Row(c).Gap(8).Children(func() {
-			ui.Text(c, "Edit")
-			Divider(c, DividerProps{Vertical: true})
-			ui.Text(c, "View")
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Row().Style(s.Gap(8)).Children(func() {
+			ui.Text("Edit")
+			Divider(DividerProps{Vertical: true})
+			ui.Text("View")
 		})
 	}, 300, 100)
 	e, _ := tt.Find("Edit")

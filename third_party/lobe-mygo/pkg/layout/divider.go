@@ -1,6 +1,7 @@
 package layout
 
 import (
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
@@ -17,29 +18,39 @@ type DividerProps struct {
 
 // Divider draws a thin line between content: across its column, or upright between the items of a
 // row with Vertical.
-func Divider(c *ui.Context, p DividerProps) ui.Element {
-	tk := theme.TokensOf(c)
+func Divider(p DividerProps) ui.Element {
 	if p.Vertical {
-		return line(c, tk, p.Dashed).Width(1).Height(tk.FontSize).AlignSelf(ui.Center)
+		return line(p.Dashed).Style(
+			s.Width(1),
+			s.AlignSelf(s.Center),
+			theme.Style(func(tk *theme.Tokens) s.Attr { return s.Height(tk.FontSize) }),
+		)
 	}
 	if p.Label == "" {
-		return line(c, tk, p.Dashed).Height(1).AlignSelf(ui.Stretch)
+		return line(p.Dashed).Style(s.Height(1), s.AlignSelf(s.Stretch))
 	}
-	row := ui.Row(c).Gap(12).AlignSelf(ui.Stretch).AlignItems(ui.Center)
+	row := ui.Row().Style(s.Gap(12), s.AlignSelf(s.Stretch), s.Align(s.Center))
 	row.Children(func() {
-		line(c, tk, p.Dashed).Height(1).Grow(1)
-		ui.Text(c, p.Label).FontSize(12).TextColor(tk.TextDescription).SingleLine()
-		line(c, tk, p.Dashed).Height(1).Grow(1)
+		line(p.Dashed).Style(s.Height(1), s.Grow(1))
+		ui.Text(p.Label).Style(
+			s.FontSize(12),
+			s.SingleLine(true),
+			theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
+		)
+		line(p.Dashed).Style(s.Height(1), s.Grow(1))
 	})
 	return row
 }
 
-func line(c *ui.Context, tk *theme.Tokens, dashed bool) ui.Element {
-	color := tk.BorderSecondary
+func line(dashed bool) ui.Element {
 	if !dashed {
-		return ui.Box(c).Shrink(0).Background(color)
+		return ui.Box().Style(
+			s.NoShrink(true),
+			theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BorderSecondary) }),
+		)
 	}
-	return ui.Box(c).Shrink(0).Draw(func(p *ui.Painter, r ui.Rect) {
+	return ui.Box().Style(s.NoShrink(true)).Draw(func(p *ui.Painter, r ui.Rect) {
+		color := theme.TokensFor(p.Theme()).BorderSecondary
 		const dash, gap = 4, 4
 		if r.W >= r.H {
 			for x := r.X; x < r.X+r.W; x += dash + gap {

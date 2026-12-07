@@ -3,6 +3,7 @@ package layout
 import (
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/l10n"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
@@ -12,12 +13,12 @@ import (
 
 // SideNavState tells a DraggableSideNav's content how the nav shows.
 type SideNavState struct {
-	// Expanded is whether to build the expanded content: true from the moment the nav starts
+	// Expanded reports whether to build the expanded content: true from the moment the nav starts
 	// expanding, and while it collapses until Collapse reaches 1.
-	Expanded bool
+	Expanded func() bool
 	// Collapse goes from 0, expanded, to 1, collapsed, along with the width, as a drag moves it
 	// too: give it to List's Collapse for the rows to slide into the rail.
-	Collapse float32
+	Collapse func() float32
 	// RailWidth is the content's width when collapsed.
 	RailWidth float32
 }
@@ -44,12 +45,7 @@ type DraggableSideNavProps struct {
 	// HighlightHandle lights the resize seam in the primary color on hover.
 	HighlightHandle bool
 	// Background fills the nav: the layout background when zero.
-	Background ui.Color
-}
-
-type sideNavDrag struct {
-	pressing bool
-	raw      float32
+	Background s.Color
 }
 
 const (
@@ -62,213 +58,309 @@ var (
 	sideNavFade   = ui.Animation{Duration: 250 * time.Millisecond, Ease: ui.CubicBezier(0.22, 1, 0.36, 1)}
 )
 
-// DraggableSideNav is an app's side navigation, *width DIPs wide (280 when zero) while *expanded is
+var sideNavSeamTransition = ui.Animate(&ui.Transition{Animation: sideNavFade, Colors: true})
+
+// DraggableSideNav is an app's side navigation, width DIPs wide (280 when zero) while expanded is
 // true and MinWidth wide while not. The tab on its inner edge toggles it; dragging that edge
-// resizes it, and leaving it under a third of the way from MinWidth to *width collapses it. body
+// resizes it, and leaving it under a third of the way from MinWidth to width collapses it. body
 // builds the content, told how the nav shows: on collapse the expanded content stays until the
 // width is down, kept at its width and clipped.
-func DraggableSideNav(c *ui.Context, width *float32, expanded *bool, p DraggableSideNavProps, body func(nav SideNavState)) ui.Element {
-	tk := theme.TokensOf(c)
-	if *width <= 0 {
-		*width = sideNavExpanded
-	}
+func DraggableSideNav(width *ui.Signal[float32], expanded *ui.Signal[bool], p DraggableSideNavProps, body func(nav SideNavState)) ui.Element {
 	minW := p.MinWidth
 	if minW <= 0 {
 		minW = sideNavCollapsed
 	}
-	bg := p.Background
-	if bg == (ui.Color{}) {
-		bg = tk.BgLayout
-	}
-
-	root := ui.Box(c).Shrink(0).AlignSelf(ui.Stretch).ZIndex(1)
-	drag := ui.Local(root, "drag", func() sideNavDrag { return sideNavDrag{} })
 	var border float32
 	if !p.NoBorder {
 		border = 1
 	}
-	collapse := sideNavCollapse(root, drag, *width, *expanded, minW, p)
-	shown := *expanded || (!drag.pressing && collapse < 1)
-	nav := SideNavState{Expanded: shown, RailWidth: minW - border, Collapse: collapse}
 
-	var dx, contentW float32
-	var held bool
-	var content ui.Element
+	dragging := ui.NewSignal(false)
+	pressAt := ui.NewSignal(ui.Point{})
+	startWidth := ui.NewSignal(float32(0))
+	rawWidth := ui.NewSignal(float32(0))
+	seamHover := ui.NewSignal(false)
+	rootHover := ui.NewSignal(false)
+	handleHover := ui.NewSignal(false)
+
+	fullWidth := func() float32 {
+		if w := width.Get(); w > 0 {
+			return w
+		}
+		return sideNavExpanded
+	}
+	collapseAt := func(w float32) float32 { return 1 - (w-minW)/max(fullWidth()-minW, 1) }
+
+	current := ui.AnimateTo(func() float32 {
+		if expanded.Get() {
+			return fullWidth()
+		}
+		return minW
+	}, sideNavResize)
+	collapse := ui.AnimateTo(func() float32 {
+		if dragging.Get() {
+			return min(max(collapseAt(rawWidth.Get()), 0), 1)
+		}
+		if expanded.Get() {
+			return 0
+		}
+		return 1
+	}, sideNavResize)
+
+	shown := func() bool { return expanded.Get() || (!dragging.Get() && collapse.Get() < 1) }
+	contentWidth := func() float32 {
+		if shown() {
+			return fullWidth() - border
+		}
+		return minW - border
+	}
+	clampW := func(v float32) float32 {
+		v = max(v, minW)
+		if p.MaxWidth > 0 {
+			v = min(v, p.MaxWidth)
+		}
+		return v
+	}
+
+	nav := SideNavState{
+		Expanded:  shown,
+		Collapse:  func() float32 { return collapse.Get() },
+		RailWidth: minW - border,
+	}
+
+	root := ui.Box().Style(s.NoShrink(true), s.AlignSelf(s.Stretch), s.ZIndex(1))
+	root.OnHover(rootHover.Set)
+	root.Style(s.Width(func() float32 { return current.Get() }))
+
 	root.Children(func() {
-		frame := ui.Row(c).Fill().Clip().Background(bg)
-		if !p.NoBorder {
-			if p.Right {
-				frame.BorderWidth(0, 0, 0, 1)
-			} else {
-				frame.BorderWidth(0, 1, 0, 0)
-			}
-			frame.BorderColor(tk.BorderSecondary)
+		frame := ui.Row().Style(
+			s.Width(s.Fill),
+			s.Height(s.Fill),
+			s.Overflow(s.Clip),
+			theme.Style(func(tk *theme.Tokens) s.Attr {
+				bg := p.Background
+				if !bg.IsSet() {
+					bg = tk.BgLayout
+				}
+				attrs := []s.Attr{s.Background(bg)}
+				if !p.NoBorder {
+					attrs = append(attrs, s.BorderWidth(0, 1, 0, 0), s.BorderColor(tk.BorderSecondary))
+				}
+				return s.Of(attrs...)
+			}),
+		)
+		if p.Right && !p.NoBorder {
+			frame.Style(s.BorderWidth(0, 0, 0, 1))
 		}
 		frame.Children(func() {
 			// The content keeps the width of the state it shows while the nav animates, clipped
 			// rather than squeezed, so its rows neither wrap nor ellipsize on the way.
-			content = ui.Column(c).AlignSelf(ui.Stretch)
-			switch {
-			case drag.pressing:
-				content.Grow(1)
-			case shown:
-				contentW = *width - border
-			default:
-				contentW = minW - border
-			}
-			if contentW > 0 {
-				content.Width(contentW)
+			content := ui.Column().Style(s.AlignSelf(s.Stretch))
+			content.Style(s.Dynamic(func() s.Attr {
+				if dragging.Get() {
+					return s.Grow(1)
+				}
+				return s.Width(contentWidth())
+			}))
+			if p.Right {
+				content.Style(s.Dynamic(func() s.Attr {
+					shift := min(0, current.Get()-border-contentWidth())
+					return s.Margin(0, 0, 0, shift)
+				}))
 			}
 			content.Children(func() {
 				if p.Header != nil {
-					ui.Column(c).Shrink(0).Children(func() { p.Header(nav) })
+					ui.Column().Style(s.NoShrink(true)).Children(func() { p.Header(nav) })
 				}
-				ui.Scroll(c).Grow(1).Basis(0).Children(func() { body(nav) })
+				ui.ScrollView().Style(s.Grow(1), s.Basis(0)).Children(func() { body(nav) })
 				if p.Footer != nil {
-					ui.Column(c).Shrink(0).Children(func() { p.Footer(nav) })
+					ui.Column().Style(s.NoShrink(true)).Children(func() { p.Footer(nav) })
 				}
 			})
 		})
+
 		if !p.NoResize {
-			dx, held = sideNavSeam(c, tk, root, p)
+			sideNavSeam(p, seamHover, dragging, pressAt, startWidth, rawWidth, width, expanded,
+				fullWidth, clampW, collapseAt, current, collapse)
 		}
 		if !p.NoHandle && !p.NoExpand {
-			sideNavHandle(c, tk, root, expanded, bg, p)
+			sideNavHandle(p, expanded, rootHover, handleHover)
+		}
+	})
+	return root
+}
+
+// sideNavSeam is the strip on the nav's inner edge that a drag resizes it by.
+func sideNavSeam(p DraggableSideNavProps, seamHover *ui.Signal[bool], dragging *ui.Signal[bool],
+	pressAt *ui.Signal[ui.Point], startWidth, rawWidth *ui.Signal[float32], width *ui.Signal[float32],
+	expanded *ui.Signal[bool], fullWidth func() float32, clampW func(float32) float32, collapseAt func(float32) float32,
+	current, collapse *ui.Animated) {
+	seam := ui.Box().Style(s.Position(s.Absolute), s.Top(0), s.Bottom(0), s.Width(8), s.Cursor(s.CursorResizeColumn))
+	if p.Right {
+		seam.Style(s.Left(-4))
+	} else {
+		seam.Style(s.Right(-4))
+	}
+	seam.Role(ui.RoleSeparator)
+	seam.Label(l10n.Text("sideNavResize"))
+	seam.OnHover(seamHover.Set)
+	seam.OnPointer(func(ev ui.PointerEvent) {
+		switch ev.Kind {
+		case ui.PointerPress:
+			dragging.Set(true)
+			pressAt.Set(ev.Window)
+			startWidth.Set(current.Peek())
+			rawWidth.Set(current.Peek())
+		case ui.PointerMove:
+			if !dragging.Peek() {
+				return
+			}
+			dx := ev.Window.X - pressAt.Peek().X
+			if p.Right {
+				dx = -dx
+			}
+			raw := startWidth.Peek() + dx
+			rawWidth.Set(raw)
+			w := clampW(raw)
+			current.Jump(w)
+			collapse.Jump(min(max(collapseAt(w), 0), 1))
+		case ui.PointerRelease:
+			if !dragging.Peek() {
+				return
+			}
+			dragging.Set(false)
+			sideNavDrop(p, rawWidth.Peek(), width, expanded, fullWidth, clampW)
+		case ui.PointerCancel:
+			if !dragging.Peek() {
+				return
+			}
+			dragging.Set(false)
+			current.Jump(startWidth.Peek())
+			collapse.Jump(collapseTarget(expanded))
 		}
 	})
 
-	if p.Right {
-		dx = -dx
-	}
-	resizeSideNav(dx, held, width, expanded, drag, minW, p)
-
-	target := minW
-	if *expanded {
-		target = *width
-	}
-	var current float32
-	if drag.pressing {
-		current = root.Jump("width", clampSideNav(drag.raw, minW, p.MaxWidth))
-	} else {
-		current = root.AnimateTo("width", target, sideNavResize)
-	}
-	if p.Right && contentW > 0 {
-		content.Margin(0, 0, 0, min(0, current-border-contentW))
-	}
-	return root.Width(current)
-}
-
-func sideNavCollapse(root ui.Element, drag *sideNavDrag, width float32, expanded bool, minW float32, p DraggableSideNavProps) float32 {
-	if drag.pressing {
-		w := clampSideNav(drag.raw, minW, p.MaxWidth)
-		return root.Jump("collapse", min(max(1-(w-minW)/max(width-minW, 1), 0), 1))
-	}
-	target := float32(1)
-	if expanded {
-		target = 0
-	}
-	return root.AnimateTo("collapse", target, sideNavResize)
-}
-
-func clampSideNav(v, minW, maxW float32) float32 {
-	v = max(v, minW)
-	if maxW > 0 {
-		v = min(v, maxW)
-	}
-	return v
-}
-
-func resizeSideNav(dx float32, held bool, width *float32, expanded *bool, d *sideNavDrag, minW float32, p DraggableSideNavProps) {
-	if held && !d.pressing {
-		d.pressing, d.raw = true, minW
-		if *expanded {
-			d.raw = *width
+	line := ui.Box().Style(s.Position(s.Absolute), s.Top(0), s.Bottom(0), sideNavSeamTransition).IgnoreInput(true)
+	line.Style(s.Dynamic(func() s.Attr {
+		thick := float32(2)
+		if p.HighlightHandle && seamHover.Get() && !dragging.Get() {
+			thick = 3
 		}
+		if p.Right {
+			return s.Of(s.Left(-thick/2), s.Width(thick))
+		}
+		return s.Of(s.Right(-thick/2), s.Width(thick))
+	}))
+	line.Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+		lineColor := s.Transparent
+		if p.HighlightHandle {
+			switch {
+			case dragging.Get():
+				lineColor = tk.PrimaryActive
+			case seamHover.Get():
+				lineColor = tk.Primary
+			}
+		}
+		return s.Background(lineColor)
+	}))
+}
+
+// collapseTarget is where the nav's collapse goes at rest.
+func collapseTarget(expanded *ui.Signal[bool]) float32 {
+	if expanded.Get() {
+		return 0
 	}
-	if held {
-		d.raw += dx
-		return
-	}
-	if !d.pressing {
-		return
-	}
-	d.pressing = false
-	w := clampSideNav(d.raw, minW, p.MaxWidth)
+	return 1
+}
+
+// sideNavDrop lets go of the seam: it keeps the width a drag gave it, and either stays expanded
+// or collapses when the drag left it under a third of the way out.
+func sideNavDrop(p DraggableSideNavProps, raw float32, width *ui.Signal[float32], expanded *ui.Signal[bool],
+	fullWidth func() float32, clampW func(float32) float32) {
+	w := clampW(raw)
 	if p.NoExpand {
-		*width = w
+		width.Set(w)
 		return
 	}
-	threshold := minW + (*width-minW)/3
-	switch {
-	case d.raw <= minW || d.raw < threshold:
-		*expanded = false
-	default:
-		*expanded, *width = true, w
+	minW := sideNavCollapsedWidth(p)
+	threshold := minW + (fullWidth()-minW)/3
+	if raw <= minW || raw < threshold {
+		expanded.Set(false)
+		return
 	}
+	expanded.Set(true)
+	width.Set(w)
 }
 
-func sideNavSeam(c *ui.Context, tk *theme.Tokens, root ui.Element, p DraggableSideNavProps) (float32, bool) {
-	seam := ui.ButtonBase(c).Absolute().Top(0).Bottom(0).Width(8).Role(ui.RoleSeparator).
-		Label(l10n.Text(c, "sideNavResize")).Cursor(ui.CursorResizeColumn)
+func sideNavCollapsedWidth(p DraggableSideNavProps) float32 {
+	if p.MinWidth <= 0 {
+		return sideNavCollapsed
+	}
+	return p.MinWidth
+}
+
+// sideNavHandle is the tab on the nav's inner edge, which collapses and expands it.
+func sideNavHandle(p DraggableSideNavProps, expanded *ui.Signal[bool], rootHover, handleHover *ui.Signal[bool]) {
+	b := ui.ButtonBase()
+	b.Style(
+		s.Position(s.Absolute),
+		s.Top(s.Percent(50)),
+		s.TranslatePercent(0, -50),
+		s.Width(16),
+		s.Height(54),
+		s.Cursor(s.CursorPointer),
+		s.ZIndex(50),
+		s.Radius(0, 8, 8, 0),
+		s.BorderWidth(1, 1, 1, 0),
+		theme.Style(func(tk *theme.Tokens) s.Attr {
+			bg := p.Background
+			if !bg.IsSet() {
+				bg = tk.BgLayout
+			}
+			return s.Of(
+				s.Background(bg),
+				s.BorderColor(tk.Border),
+				s.TextColor(tk.TextTertiary),
+				s.Hover(s.TextColor(tk.TextSecondary)),
+				s.Pressed(s.TextColor(tk.Text), s.Scale(0.95)),
+			)
+		}),
+	)
 	if p.Right {
-		seam.Left(-4)
+		b.Style(s.Left(-15), s.Radius(8, 0, 0, 8), s.BorderWidth(1, 0, 1, 1))
 	} else {
-		seam.Right(-4)
+		b.Style(s.Right(-15))
 	}
-	dx, _, held := seam.Dragged()
-	line, thick := ui.Color{}, float32(2)
-	if p.HighlightHandle {
-		switch {
-		case held:
-			line = tk.PrimaryActive
-		case seam.Hovered():
-			line, thick = tk.Primary, 3
+	collapseLabel, expandLabel := l10n.Text("sideNavCollapse"), l10n.Text("sideNavExpand")
+	b.Label(func() string {
+		if expanded.Get() {
+			return collapseLabel
 		}
-	}
-	color := root.AnimateColor("seam", line, sideNavFade)
-	seam.Children(func() {
-		ui.Box(c).Absolute().Top(0).Bottom(0).Left((8 - thick) / 2).Width(thick).IgnoreInput(true).Background(color)
+		return expandLabel
 	})
-	return dx, held
-}
+	b.OnHover(handleHover.Set)
+	b.OnClick(func() { expanded.Set(!expanded.Peek()) })
 
-func sideNavHandle(c *ui.Context, tk *theme.Tokens, root ui.Element, expanded *bool, bg ui.Color, p DraggableSideNavProps) {
-	label, icon := l10n.Text(c, "sideNavCollapse"), lucide.ChevronLeft()
+	visible := ui.AnimateTo(func() float32 {
+		if rootHover.Get() || handleHover.Get() || b.FocusVisible() || (!expanded.Get() && p.ShowHandleWhenCollapsed) {
+			return 1
+		}
+		return 0
+	}, sideNavFade)
+	b.Style(s.Opacity(visible.Get))
+
+	turn := ui.AnimateTo(func() float32 {
+		if expanded.Get() {
+			return 0
+		}
+		return 180
+	}, ui.Animation{Duration: 200 * time.Millisecond, Ease: motion.EaseOut})
+
+	icon := lucide.ChevronLeft()
 	if p.Right {
 		icon = lucide.ChevronRight()
 	}
-	if !*expanded {
-		label = l10n.Text(c, "sideNavExpand")
-	}
-	b := ui.ButtonBase(c).Label(label).Absolute().TopPercent(50).TranslatePercent(0, -50).Size(16, 54).
-		Background(bg).BorderColor(tk.Border).Cursor(ui.CursorPointer).ZIndex(50)
-	if p.Right {
-		b.Left(-15).Radius(8, 0, 0, 8).BorderWidth(1, 0, 1, 1)
-	} else {
-		b.Right(-15).Radius(0, 8, 8, 0).BorderWidth(1, 1, 1, 0)
-	}
-	visible := float32(0)
-	if root.Hovered() || b.Hovered() || b.FocusVisible() || (!*expanded && p.ShowHandleWhenCollapsed) {
-		visible = 1
-	}
-	b.Opacity(b.AnimateTo("shown", visible, sideNavFade))
-	glyph := tk.TextTertiary
-	switch {
-	case b.Pressed():
-		glyph = tk.Text
-		b.Scale(0.95, 0.95)
-	case b.Hovered():
-		glyph = tk.TextSecondary
-	}
-	turn := float32(0)
-	if !*expanded {
-		turn = 180
-	}
-	angle := b.AnimateTo("turn", turn, ui.Animation{Duration: 200 * time.Millisecond, Ease: motion.EaseOut})
 	b.Children(func() {
-		ui.Icon(c, icon).FontSize(16).TextColor(glyph).Rotate(angle)
+		ui.Icon(icon).Style(s.FontSize(16), s.Rotate(turn.Get))
 	})
-	if b.Clicked() {
-		*expanded = !*expanded
-	}
 }

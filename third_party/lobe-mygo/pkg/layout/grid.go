@@ -1,6 +1,9 @@
 package layout
 
-import "github.com/egoist/mygo/ui"
+import (
+	s "github.com/egoist/mygo/style"
+	"github.com/egoist/mygo/ui"
+)
 
 type GridProps struct {
 	// MaxItemWidth is the narrowest a column goes before the grid drops one: 240 DIPs when zero.
@@ -14,7 +17,7 @@ type GridProps struct {
 // Grid lays its children out in columns of equal width: as many as fit at MaxItemWidth or wider,
 // up to MaxColumns, and at least one. It fills the width it is given; build the items in its
 // Children.
-func Grid(c *ui.Context, p GridProps) ui.Element {
+func Grid(p GridProps) ui.Element {
 	itemWidth, maxColumns, gap := p.MaxItemWidth, p.MaxColumns, p.Gap
 	if itemWidth == 0 {
 		itemWidth = 240
@@ -25,12 +28,16 @@ func Grid(c *ui.Context, p GridProps) ui.Element {
 	if gap == 0 {
 		gap = 14
 	}
-	g := ui.Grid(c).AlignSelf(ui.Stretch).Gap(gap)
-	columns := ui.Local(g, "columns", func() int { return 1 })
-	n := max(1, min(maxColumns, int((g.Bounds().W+gap)/(itemWidth+gap))))
-	if n != *columns {
-		*columns = n
-		c.Invalidate()
-	}
-	return g.Columns(*columns)
+	g := ui.Box()
+	size := g.Size()
+	g.Style(
+		s.AlignSelf(s.Stretch),
+		s.Gap(gap),
+		s.Columns(func() s.TrackList {
+			width := size.Get().Width
+			n := max(1, min(maxColumns, int((width+gap)/(itemWidth+gap))))
+			return s.Repeat(n, s.Fr(1))
+		}),
+	)
+	return g
 }

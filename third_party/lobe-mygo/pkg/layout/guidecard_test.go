@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
@@ -16,18 +17,18 @@ type guideApp struct {
 	closed int
 }
 
-func guideTester(a *guideApp) *ui.Tester {
+func guideTester(t *testing.T, a *guideApp) *ui.Tester {
 	a.p.OnClose = func() { a.closed++ }
-	return ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Padding(20).AlignItems(ui.Start).Children(func() {
-			GuideCard(c, a.p).Label("guide").Width(280)
-			ui.Text(c, "After")
+	return testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20), s.Align(s.Start)).Children(func() {
+			GuideCard(a.p).Label("guide").Style(s.Width(280))
+			ui.Text("After")
 		})
 	}, 400, 400)
 }
 
-func coverBitmap(col ui.Color) *ui.Bitmap {
+func coverBitmap(col s.Color) *ui.Bitmap {
 	img := image.NewRGBA(image.Rect(0, 0, 8, 8))
 	for y := range 8 {
 		for x := range 8 {
@@ -38,10 +39,10 @@ func coverBitmap(col ui.Color) *ui.Bitmap {
 }
 
 func TestGuideCardShowsCoverTitleAndDesc(t *testing.T) {
-	cover := ui.RGB(40, 120, 220)
+	cover := s.RGB(40, 120, 220)
 	a := &guideApp{p: GuideCardProps{Title: "Welcome", Desc: "Start a chat", Cover: coverBitmap(cover), CoverHeight: 100}}
-	tt := guideTester(a)
-	info, _ := tt.Access("guide")
+	tt := guideTester(t, a)
+	info, _ := tt.AccessNamed("guide")
 	b := info.Bounds
 	if got := testkit.PixelAt(tt, 400, b.X+b.W/2, b.Y+50); !testkit.Near(got, cover) {
 		t.Errorf("cover %+v", got)
@@ -58,8 +59,8 @@ func TestGuideCardShowsCoverTitleAndDesc(t *testing.T) {
 func TestGuideCardFilledGradient(t *testing.T) {
 	tk := theme.Light()
 	a := &guideApp{p: GuideCardProps{Title: "Welcome", Desc: "Start a chat", NoClose: true}}
-	tt := guideTester(a)
-	info, _ := tt.Access("guide")
+	tt := guideTester(t, a)
+	info, _ := tt.AccessNamed("guide")
 	b := info.Bounds
 	top := testkit.PixelAt(tt, 400, b.X+b.W/2, b.Y+1)
 	bottom := testkit.PixelAt(tt, 400, b.X+b.W/2, b.Y+b.H-1)
@@ -73,13 +74,13 @@ func TestGuideCardFilledGradient(t *testing.T) {
 
 func TestGuideCardCloses(t *testing.T) {
 	a := &guideApp{p: GuideCardProps{Title: "Welcome"}}
-	tt := guideTester(a)
+	tt := guideTester(t, a)
 	after, _ := tt.Find("After")
 	btn, ok := tt.AccessByRole(ui.RoleButton, "Close")
 	if !ok {
 		t.Fatal("no Close button")
 	}
-	tt.ClickAt(btn.Bounds.X+btn.Bounds.W/2, btn.Bounds.Y+btn.Bounds.H/2)
+	tt.ClickAt(ui.Point{X: btn.Bounds.X + btn.Bounds.W/2, Y: btn.Bounds.Y + btn.Bounds.H/2})
 	tt.Advance(time.Second)
 	tt.Frame()
 	if a.closed != 1 {
@@ -93,7 +94,7 @@ func TestGuideCardCloses(t *testing.T) {
 	}
 
 	a = &guideApp{p: GuideCardProps{Title: "Welcome", NoClose: true}}
-	tt = guideTester(a)
+	tt = guideTester(t, a)
 	if _, ok := tt.AccessByRole(ui.RoleButton, "Close"); ok {
 		t.Error("a Close button with NoClose")
 	}
@@ -102,15 +103,15 @@ func TestGuideCardCloses(t *testing.T) {
 func TestGuideCardVariants(t *testing.T) {
 	tk := theme.Light()
 	a := &guideApp{p: GuideCardProps{Title: "Welcome", NoClose: true, Variant: BlockOutlined}}
-	tt := guideTester(a)
-	info, _ := tt.Access("guide")
+	tt := guideTester(t, a)
+	info, _ := tt.AccessNamed("guide")
 	b := info.Bounds
 	if got := testkit.PixelAt(tt, 400, b.X+b.W/2, b.Y+0.5); testkit.Near(got, tk.BgLayout) {
 		t.Error("outlined card has no border")
 	}
 	a = &guideApp{p: GuideCardProps{Title: "Welcome", NoClose: true, Variant: BlockBorderless}}
-	tt = guideTester(a)
-	info, _ = tt.Access("guide")
+	tt = guideTester(t, a)
+	info, _ = tt.AccessNamed("guide")
 	b = info.Bounds
 	if got := testkit.PixelAt(tt, 400, b.X+b.W/2, b.Y+b.H-1); !testkit.Near(got, tk.BgLayout) {
 		t.Errorf("borderless card %+v, want the page", got)
@@ -120,10 +121,10 @@ func TestGuideCardVariants(t *testing.T) {
 func TestGuideCardDarkGradientFlips(t *testing.T) {
 	tk := theme.Dark()
 	a := &guideApp{p: GuideCardProps{Title: "Welcome", Desc: "Start a chat", NoClose: true}}
-	tt := guideTester(a)
+	tt := guideTester(t, a)
 	tt.SetDark(true)
 	tt.Frame()
-	info, _ := tt.Access("guide")
+	info, _ := tt.AccessNamed("guide")
 	b := info.Bounds
 	if got := testkit.PixelAt(tt, 400, b.X+b.W/2, b.Y+1); !testkit.Near(got, testkit.Over(tk.BgLayout, tk.FillTertiary)) {
 		t.Errorf("dark top %+v, want FillTertiary", got)
@@ -132,11 +133,11 @@ func TestGuideCardDarkGradientFlips(t *testing.T) {
 
 func TestGuideCardLeavesNothingOnceClosed(t *testing.T) {
 	a := &guideApp{p: GuideCardProps{Title: "Welcome"}}
-	tt := guideTester(a)
+	tt := guideTester(t, a)
 	btn, _ := tt.AccessByRole(ui.RoleButton, "Close")
-	tt.ClickAt(btn.Bounds.X+btn.Bounds.W/2, btn.Bounds.Y+btn.Bounds.H/2)
+	tt.ClickAt(ui.Point{X: btn.Bounds.X + btn.Bounds.W/2, Y: btn.Bounds.Y + btn.Bounds.H/2})
 	tt.Frame()
-	if _, ok := tt.Access("guide"); ok {
+	if _, ok := tt.AccessNamed("guide"); ok {
 		t.Error("the closed card is still in the accessibility tree")
 	}
 }

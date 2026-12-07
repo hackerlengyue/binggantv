@@ -1,6 +1,7 @@
 package layout
 
 import (
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/internal/l10n"
@@ -27,55 +28,75 @@ type GuideCardProps struct {
 
 // GuideCard is a dismissible tip, as a feature's introduction: a cover, a title and a
 // description; the close button hides it for good.
-func GuideCard(c *ui.Context, p GuideCardProps) ui.Element {
-	tk := theme.TokensOf(c)
-	root := ui.Column(c).Radius(tk.BorderRadiusLG).Clip()
-	closed := ui.Local(root, "closed", func() bool { return false })
-	if *closed {
-		return root.Hidden(true)
-	}
-	switch p.Variant {
+func GuideCard(p GuideCardProps) ui.Element {
+	closed := ui.NewSignal(false)
+	wrap := ui.Box().Hidden(func() bool { return closed.Get() })
+	wrap.Children(func() {
+		root := ui.Column()
+		root.Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+			attrs := []s.Attr{
+				s.Radius(tk.BorderRadiusLG),
+				s.Overflow(s.Clip),
+			}
+			return s.Of(append(attrs, guideCardAttrs(tk, p.Variant)...)...)
+		}))
+		if p.Shadow {
+			root.Style(theme.ElevateAttr(theme.BoxShadowSecondary))
+		}
+		root.Children(func() {
+			if p.Cover != nil {
+				img := ui.Image(func() ui.ImageSource { return p.Cover }).Fit(ui.Cover)
+				if p.CoverWidth > 0 {
+					img.Style(s.Width(p.CoverWidth), s.AlignSelf(s.Center))
+				} else {
+					img.Style(s.Width(s.Fill))
+				}
+				if p.CoverHeight > 0 {
+					img.Style(s.Height(p.CoverHeight))
+				}
+			}
+			ui.Column().Style(s.Padding(16), s.Gap(8)).Children(func() {
+				if p.Title != "" {
+					ui.Text(p.Title).Style(s.FontSize(16), s.FontWeight(s.Bold))
+				}
+				if p.Desc != "" {
+					ui.Text(p.Desc).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+						return s.TextColor(tk.TextDescription)
+					}))
+				}
+			})
+			if !p.NoClose {
+				close := action.ActionIcon(lucide.X(), action.ActionIconProps{Size: theme.Small})
+				close.Label(l10n.Text("close"))
+				close.Style(s.Position(s.Absolute), s.Top(8), s.Right(8))
+				close.OnClick(func() {
+					closed.Set(true)
+					if p.OnClose != nil {
+						p.OnClose()
+					}
+				})
+			}
+		})
+	})
+	return wrap
+}
+
+// guideCardAttrs returns the surface of each of the card's variants.
+func guideCardAttrs(tk *theme.Tokens, v BlockVariant) []s.Attr {
+	switch v {
 	case BlockOutlined:
-		root.Border(1, tk.BorderSecondary).Background(tk.BgContainer)
+		return []s.Attr{
+			s.BorderWidth(1),
+			s.BorderColor(tk.BorderSecondary),
+			s.Background(tk.BgContainer),
+		}
 	case BlockBorderless:
+		return nil
 	default:
 		from, to := tk.FillQuaternary, tk.FillTertiary
 		if tk.Dark {
 			from, to = to, from
 		}
-		root.Gradient(from, to, 180)
+		return []s.Attr{ui.GradientFill(ui.LinearGradient{From: from, To: to, Angle: 180})}
 	}
-	if p.Shadow {
-		tk.Elevate(root, theme.BoxShadowSecondary)
-	}
-	return root.Children(func() {
-		if p.Cover != nil {
-			img := ui.Image(c, p.Cover).Fit(ui.Cover).AlignSelf(ui.Center)
-			if p.CoverWidth > 0 {
-				img.Width(p.CoverWidth)
-			} else {
-				img.AlignSelf(ui.Stretch)
-			}
-			if p.CoverHeight > 0 {
-				img.Height(p.CoverHeight)
-			}
-		}
-		ui.Column(c).Padding(16).Gap(8).Children(func() {
-			if p.Title != "" {
-				ui.Text(c, p.Title).FontSize(16).FontWeight(700)
-			}
-			if p.Desc != "" {
-				ui.Text(c, p.Desc).TextColor(tk.TextDescription)
-			}
-		})
-		if !p.NoClose {
-			if action.ActionIcon(c, lucide.X(), action.ActionIconProps{Size: theme.Small}).Label(l10n.Text(c, "close")).
-				Absolute().Top(8).Right(8).Clicked() {
-				*closed = true
-				if p.OnClose != nil {
-					p.OnClose()
-				}
-			}
-		}
-	})
 }

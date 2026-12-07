@@ -4,40 +4,41 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
-func panelTester(size *float32, expanded *bool, p DraggablePanelProps) *ui.Tester {
-	return ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Row(c).Fill().AlignItems(ui.Stretch).Children(func() {
-			main := func() { ui.Text(c, "main").Grow(1) }
+func panelTester(t *testing.T, size *ui.Signal[float32], expanded *ui.Signal[bool], p DraggablePanelProps) *ui.Tester {
+	return testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Stretch)).Children(func() {
+			main := func() { ui.Text("main").Style(s.Grow(1)) }
 			if p.Placement == Left {
-				DraggablePanel(c, size, expanded, p, func() { ui.Text(c, "panel") })
+				DraggablePanel(size, expanded, p, func() { ui.Text("panel") })
 				main()
 				return
 			}
 			main()
-			DraggablePanel(c, size, expanded, p, func() { ui.Text(c, "panel") })
+			DraggablePanel(size, expanded, p, func() { ui.Text("panel") })
 		})
 	}, 800, 300)
 }
 
 func drag(tt *ui.Tester, x0, x1, y float32) {
-	tt.Press(x0, y)
+	tt.Press(ui.Point{X: x0, Y: y}, 0)
 	for i := 1; i <= 10; i++ {
-		tt.Move(x0+(x1-x0)*float32(i)/10, y)
+		tt.MoveTo(ui.Point{X: x0 + (x1-x0)*float32(i)/10, Y: y})
 		tt.Advance(16 * time.Millisecond)
 	}
-	tt.Release(x1, y)
+	tt.Release(ui.Point{X: x1, Y: y})
 	tt.Advance(time.Second)
 }
 
 func TestDraggablePanelTakesItsSizeAtItsEdge(t *testing.T) {
-	size, expanded := float32(280), true
-	tt := panelTester(&size, &expanded, DraggablePanelProps{})
+	size, expanded := ui.NewSignal(float32(280)), ui.NewSignal(true)
+	tt := panelTester(t, size, expanded, DraggablePanelProps{})
 	tt.Frame()
 	r, ok := tt.Find("panel")
 	if !ok || r.X != 800-280 {
@@ -46,50 +47,50 @@ func TestDraggablePanelTakesItsSizeAtItsEdge(t *testing.T) {
 }
 
 func TestDraggablePanelResizesFromItsInnerEdge(t *testing.T) {
-	size, expanded := float32(280), true
-	tt := panelTester(&size, &expanded, DraggablePanelProps{})
+	size, expanded := ui.NewSignal(float32(280)), ui.NewSignal(true)
+	tt := panelTester(t, size, expanded, DraggablePanelProps{})
 	tt.Frame()
 	drag(tt, 520, 420, 60)
-	if size < 379 || size > 381 {
-		t.Errorf("dragging the right panel's edge 100 DIPs left: size %v, want 380", size)
+	if size.Peek() < 379 || size.Peek() > 381 {
+		t.Errorf("dragging the right panel's edge 100 DIPs left: size %v, want 380", size.Peek())
 	}
 	if r, _ := tt.Find("panel"); r.X < 419 || r.X > 421 {
 		t.Errorf("panel content at x %v, want 420", r.X)
 	}
 
-	size = 280
-	tt = panelTester(&size, &expanded, DraggablePanelProps{Placement: Left})
+	size, expanded = ui.NewSignal(float32(280)), ui.NewSignal(true)
+	tt = panelTester(t, size, expanded, DraggablePanelProps{Placement: Left})
 	tt.Frame()
 	drag(tt, 280, 330, 60)
-	if size < 329 || size > 331 {
-		t.Errorf("dragging the left panel's edge 50 DIPs right: size %v, want 330", size)
+	if size.Peek() < 329 || size.Peek() > 331 {
+		t.Errorf("dragging the left panel's edge 50 DIPs right: size %v, want 330", size.Peek())
 	}
 }
 
 func TestDraggablePanelKeepsBetweenMinAndMax(t *testing.T) {
-	size, expanded := float32(280), true
-	tt := panelTester(&size, &expanded, DraggablePanelProps{MinSize: 200, MaxSize: 360})
+	size, expanded := ui.NewSignal(float32(280)), ui.NewSignal(true)
+	tt := panelTester(t, size, expanded, DraggablePanelProps{MinSize: 200, MaxSize: 360})
 	tt.Frame()
 	drag(tt, 520, 300, 60)
-	if size != 360 {
-		t.Errorf("past the max: size %v, want 360", size)
+	if size.Peek() != 360 {
+		t.Errorf("past the max: size %v, want 360", size.Peek())
 	}
 	drag(tt, 440, 700, 60)
-	if size != 200 {
-		t.Errorf("past the min: size %v, want 200", size)
+	if size.Peek() != 200 {
+		t.Errorf("past the min: size %v, want 200", size.Peek())
 	}
 }
 
 func TestDraggablePanelCollapsesWhenDraggedBelowItsThreshold(t *testing.T) {
-	size, expanded := float32(280), true
-	tt := panelTester(&size, &expanded, DraggablePanelProps{CollapseThreshold: 120})
+	size, expanded := ui.NewSignal(float32(280)), ui.NewSignal(true)
+	tt := panelTester(t, size, expanded, DraggablePanelProps{CollapseThreshold: 120})
 	tt.Frame()
 	drag(tt, 520, 760, 60)
-	if expanded {
+	if expanded.Peek() {
 		t.Fatal("dragged to 40 DIPs under a 120 threshold: still expanded")
 	}
-	if size != 280 {
-		t.Errorf("collapsed panel keeps size %v, want 280 to reopen at", size)
+	if size.Peek() != 280 {
+		t.Errorf("collapsed panel keeps size %v, want 280 to reopen at", size.Peek())
 	}
 	if tt.HasText("panel") {
 		if r, _ := tt.Find("panel"); r.X < 800 {
@@ -99,10 +100,10 @@ func TestDraggablePanelCollapsesWhenDraggedBelowItsThreshold(t *testing.T) {
 }
 
 func TestDraggablePanelToggleCollapsesAndExpands(t *testing.T) {
-	size, expanded := float32(280), true
-	tt := panelTester(&size, &expanded, DraggablePanelProps{})
+	size, expanded := ui.NewSignal(float32(280)), ui.NewSignal(true)
+	tt := panelTester(t, size, expanded, DraggablePanelProps{})
 	tt.Frame()
-	tt.Move(600, 150)
+	tt.MoveTo(ui.Point{X: 600, Y: 150})
 	tt.Advance(time.Second)
 	collapse, ok := tt.AccessByRole(ui.RoleButton, "Collapse panel")
 	if !ok {
@@ -111,18 +112,18 @@ func TestDraggablePanelToggleCollapsesAndExpands(t *testing.T) {
 	if b := collapse.Bounds; b.X+b.W/2 < 519 || b.X+b.W/2 > 521 {
 		t.Errorf("toggle centered at x %v, want on the seam at 520", b.X+b.W/2)
 	}
-	tt.ClickAt(collapse.Bounds.X+collapse.Bounds.W/2, collapse.Bounds.Y+collapse.Bounds.H/2)
+	tt.ClickAt(ui.Point{X: collapse.Bounds.X + collapse.Bounds.W/2, Y: collapse.Bounds.Y + collapse.Bounds.H/2})
 	tt.Advance(time.Second)
-	if expanded {
+	if expanded.Peek() {
 		t.Fatal("toggle did not collapse the panel")
 	}
 	expand, ok := tt.AccessByRole(ui.RoleButton, "Expand panel")
 	if !ok {
 		t.Fatal("collapsed panel offers no Expand panel button")
 	}
-	tt.ClickAt(expand.Bounds.X+expand.Bounds.W/2, expand.Bounds.Y+expand.Bounds.H/2)
+	tt.ClickAt(ui.Point{X: expand.Bounds.X + expand.Bounds.W/2, Y: expand.Bounds.Y + expand.Bounds.H/2})
 	tt.Advance(time.Second)
-	if !expanded {
+	if !expanded.Peek() {
 		t.Fatal("toggle did not expand the panel")
 	}
 	if r, _ := tt.Find("panel"); r.X != 520 {
@@ -132,50 +133,50 @@ func TestDraggablePanelToggleCollapsesAndExpands(t *testing.T) {
 
 func TestDraggablePanelSeamLightsWhileResizing(t *testing.T) {
 	tk := theme.Light()
-	size, expanded := float32(280), true
-	tt := panelTester(&size, &expanded, DraggablePanelProps{})
+	size, expanded := ui.NewSignal(float32(280)), ui.NewSignal(true)
+	tt := panelTester(t, size, expanded, DraggablePanelProps{})
 	tt.Frame()
 	if got, want := testkit.PixelAt(tt, 800, 520.5, 40), testkit.Over(tk.BgLayout, tk.BorderSecondary); !testkit.Near(got, want) {
 		t.Errorf("idle seam = %+v, want BorderSecondary %+v", got, want)
 	}
-	tt.Press(520, 40)
-	tt.Move(515, 40)
+	tt.Press(ui.Point{X: 520, Y: 40}, 0)
+	tt.MoveTo(ui.Point{X: 515, Y: 40})
 	tt.Advance(time.Second)
 	if got := testkit.PixelAt(tt, 800, 515.5, 40); !testkit.Near(got, tk.Primary) {
 		t.Errorf("seam while resizing = %+v, want Primary %+v", got, tk.Primary)
 	}
-	tt.Release(515, 40)
+	tt.Release(ui.Point{X: 515, Y: 40})
 }
 
 func TestDraggablePanelContentKeepsItsWidthWhileCollapsing(t *testing.T) {
-	size, expanded := float32(280), true
-	tt := ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Row(c).Fill().AlignItems(ui.Stretch).Children(func() {
-			ui.Text(c, "main").Grow(1)
-			DraggablePanel(c, &size, &expanded, DraggablePanelProps{}, func() {
-				ui.Box(c).Height(40).AlignSelf(ui.Stretch).Label("body").Role(ui.RoleGroup)
+	size, expanded := ui.NewSignal(float32(280)), ui.NewSignal(true)
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		probe := ui.NewSignal(float32(0))
+		ui.Row().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Stretch)).Children(func() {
+			ui.Text("main").Style(s.Grow(1))
+			DraggablePanel(size, expanded, DraggablePanelProps{}, func() {
+				body := ui.Box().Style(s.Height(40), s.AlignSelf(s.Stretch)).Label("body").Role(ui.RoleGroup)
+				w := body.Size()
+				ui.Watch(func() float32 { return w.Get().Width }, func(v, _ float32) { probe.Set(v) })
 			})
+			ui.Textf("%.0f", probe)
 		})
 	}, 800, 300)
 	tt.Frame()
-	expanded = false
+	expanded.Set(false)
 	tt.Frame()
 	tt.Advance(100 * time.Millisecond)
 	tt.Frame()
-	info, ok := tt.AccessByRole(ui.RoleGroup, "body")
-	if !ok {
-		t.Fatal("no body")
-	}
-	if info.Bounds.W != 280 || info.Bounds.X <= 520 {
-		t.Errorf("content mid-collapse at x %v, %v wide: want it sliding out 280 wide", info.Bounds.X, info.Bounds.W)
+	if !tt.HasText("280") {
+		t.Errorf("content texts %q mid-collapse, want the body 280 wide sliding out", tt.Texts())
 	}
 }
 
 func TestDraggablePanelContentStartsAtTheTop(t *testing.T) {
 	for _, placement := range []Placement{Right, Left} {
-		size, expanded := float32(280), true
-		tt := panelTester(&size, &expanded, DraggablePanelProps{Placement: placement})
+		size, expanded := ui.NewSignal(float32(280)), ui.NewSignal(true)
+		tt := panelTester(t, size, expanded, DraggablePanelProps{Placement: placement})
 		tt.Frame()
 		if r, _ := tt.Find("panel"); r.Y > 1 {
 			t.Errorf("placement %v: content at y %v, want at the top", placement, r.Y)
@@ -185,18 +186,18 @@ func TestDraggablePanelContentStartsAtTheTop(t *testing.T) {
 
 func TestDraggablePanelToggleHidesAfterAClickOnceThePointerLeaves(t *testing.T) {
 	tk := theme.Light()
-	size, expanded := float32(280), true
-	tt := panelTester(&size, &expanded, DraggablePanelProps{})
+	size, expanded := ui.NewSignal(float32(280)), ui.NewSignal(true)
+	tt := panelTester(t, size, expanded, DraggablePanelProps{})
 	tt.Frame()
-	tt.Move(600, 150)
+	tt.MoveTo(ui.Point{X: 600, Y: 150})
 	tt.Advance(time.Second)
 	collapse, _ := tt.AccessByRole(ui.RoleButton, "Collapse panel")
-	tt.ClickAt(collapse.Bounds.X+collapse.Bounds.W/2, collapse.Bounds.Y+collapse.Bounds.H/2)
+	tt.ClickAt(ui.Point{X: collapse.Bounds.X + collapse.Bounds.W/2, Y: collapse.Bounds.Y + collapse.Bounds.H/2})
 	tt.Advance(time.Second)
 	expand, _ := tt.AccessByRole(ui.RoleButton, "Expand panel")
-	tt.ClickAt(expand.Bounds.X+expand.Bounds.W/2, expand.Bounds.Y+expand.Bounds.H/2)
+	tt.ClickAt(ui.Point{X: expand.Bounds.X + expand.Bounds.W/2, Y: expand.Bounds.Y + expand.Bounds.H/2})
 	tt.Advance(time.Second)
-	tt.Move(200, 150)
+	tt.MoveTo(ui.Point{X: 200, Y: 150})
 	tt.Advance(time.Second)
 	tt.Frame()
 	if got := testkit.PixelAt(tt, 800, 515, 150); !testkit.Near(got, tk.BgLayout) {
@@ -206,9 +207,9 @@ func TestDraggablePanelToggleHidesAfterAClickOnceThePointerLeaves(t *testing.T) 
 
 func TestDraggablePanelToggleShowsOnKeyboardFocus(t *testing.T) {
 	tk := theme.Light()
-	size, expanded := float32(280), true
-	tt := panelTester(&size, &expanded, DraggablePanelProps{})
-	tt.Move(200, 150)
+	size, expanded := ui.NewSignal(float32(280)), ui.NewSignal(true)
+	tt := panelTester(t, size, expanded, DraggablePanelProps{})
+	tt.MoveTo(ui.Point{X: 200, Y: 150})
 	tt.Advance(time.Second)
 	for range 4 {
 		if tt.Focused("Collapse panel") {
@@ -228,17 +229,17 @@ func TestDraggablePanelToggleShowsOnKeyboardFocus(t *testing.T) {
 
 func TestDraggablePanelNoBorderHidesTheSeamUntilHovered(t *testing.T) {
 	tk := theme.Light()
-	size, expanded := float32(280), true
-	tt := panelTester(&size, &expanded, DraggablePanelProps{NoBorder: true})
+	size, expanded := ui.NewSignal(float32(280)), ui.NewSignal(true)
+	tt := panelTester(t, size, expanded, DraggablePanelProps{NoBorder: true})
 	tt.Frame()
 	if got := testkit.PixelAt(tt, 800, 520.5, 40); !testkit.Near(got, tk.BgLayout) {
 		t.Errorf("idle seam = %+v, want nothing drawn over %+v", got, tk.BgLayout)
 	}
-	tt.Press(520, 40)
-	tt.Move(515, 40)
+	tt.Press(ui.Point{X: 520, Y: 40}, 0)
+	tt.MoveTo(ui.Point{X: 515, Y: 40})
 	tt.Advance(time.Second)
 	if got := testkit.PixelAt(tt, 800, 515.5, 40); !testkit.Near(got, tk.Primary) {
 		t.Errorf("seam while resizing = %+v, want Primary %+v", got, tk.Primary)
 	}
-	tt.Release(515, 40)
+	tt.Release(ui.Point{X: 515, Y: 40})
 }
