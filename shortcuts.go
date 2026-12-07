@@ -818,40 +818,96 @@ func (a *app) playerShortcutMenuLabel(tr func(string) string, key, defaultSuffix
 	return label
 }
 
-// bindMainShortcut registers a ScopeMain shortcut through the custom registry.
-// When bound to a bare or Shift-only key (no Cmd/Ctrl/Alt modifier), it yields
-// to focused text inputs so normal typing is never hijacked.
-func (a *app) bindMainShortcut(c *ui.Context, actionID string, fn func()) {
-	if c == nil || fn == nil {
-		return
+// shortcutBindKey is what a retained shortcut binding follows: the registry
+// epoch (so any shortcut change re-registers), the capture state (no shortcut
+// fires while the user records a chord), and the effective binding.
+type shortcutBindKey struct {
+	epoch     uint64
+	mods      ui.Modifiers
+	key       ui.Key
+	recording bool
+}
+
+// shortcutBindingKey reads the current binding key for actionID from the
+// window's published shortcut state. Read as a DynamicOn key, so a shortcut
+// edit or a capture transition updates the registration without a remount.
+func (a *app) shortcutBindingKey(w *windowSignals, actionID string) shortcutBindKey {
+	var k shortcutBindKey
+	if w != nil {
+		if w.appearance.shortcutEpoch != nil {
+			k.epoch = w.appearance.shortcutEpoch.Get()
+		}
+		if w.appearance.shortcutRecordingID != nil {
+			k.recording = w.appearance.shortcutRecordingID.Get() != ""
+		}
+	}
+	if k.recording {
+		return k
 	}
 	b := a.shortcutReg().BindingFor(actionID)
-	if b.IsEmpty() {
+	k.mods = normalizeShortcutModifiers(b.Mods)
+	k.key = b.Key
+	return k
+}
+
+// publishShortcutChange advances the retained shortcut epoch and publishes the
+// change so every open window re-registers its bindings and re-renders its
+// shortcut UI. Main-thread-only, like publishUI.
+func (a *app) publishShortcutChange() {
+	if a == nil {
 		return
 	}
-	bareOrShiftOnly := normalizeShortcutModifiers(b.Mods)&^ui.Shift == 0
-	if bareOrShiftOnly && c.FocusTakesText() {
+	a.shortcutEpoch++
+	a.publishUI(changeShortcuts)
+}
+
+// bindMainShortcut registers a ScopeMain shortcut through the custom registry.
+// The registration follows the effective binding and the capture state through
+// ui.DynamicOn, so a rebind or a recording session updates it in place. When
+// bound to a bare or Shift-only key (no Cmd/Ctrl/Alt modifier), it yields to
+// focused text inputs at delivery so normal typing is never hijacked.
+func (a *app) bindMainShortcut(w *windowSignals, actionID string, fn func()) {
+	if fn == nil {
 		return
 	}
-	c.OnShortcut(b.Mods, b.Key, func() {
-		if bareOrShiftOnly && c.FocusTakesText() {
+	ui.DynamicOn(func() shortcutBindKey {
+		return a.shortcutBindingKey(w, actionID)
+	}, func(k shortcutBindKey) {
+		if k.recording || k.key == ui.KeyUnknown {
 			return
 		}
-		fn()
+		bareOrShiftOnly := normalizeShortcutModifiers(k.mods)&^ui.Shift == 0
+		c := ui.Current()
+		ui.Shortcut(k.mods, k.key, func() {
+			if bareOrShiftOnly && c.FocusTakesText() {
+				return
+			}
+			fn()
+		})
 	})
 }
 
 // bindPlayerShortcut registers a ScopePlayer shortcut through the custom
-// registry, preserving the menuWasOpen guard.
-func (a *app) bindPlayerShortcut(c *ui.Context, menuWasOpen bool, actionID string, fn func()) {
-	if c == nil || fn == nil || menuWasOpen {
+// registry, re-registering in place as the binding or capture state changes.
+// blocked is read at delivery time, preserving the player's focus, modal and
+// menu guards.
+func (a *app) bindPlayerShortcut(w *windowSignals, blocked func() bool, actionID string, fn func()) {
+	if fn == nil {
 		return
 	}
-	b := a.shortcutReg().BindingFor(actionID)
-	if b.IsEmpty() {
-		return
-	}
-	c.OnShortcut(b.Mods, b.Key, fn)
+	ui.DynamicOn(func() shortcutBindKey {
+		return a.shortcutBindingKey(w, actionID)
+	}, func(k shortcutBindKey) {
+		if k.recording || k.key == ui.KeyUnknown {
+			return
+		}
+		ui.Shortcut(k.mods, k.key, func() {
+			if blocked != nil && blocked() {
+				return
+			}
+			fn()
+		})
+	})
 }
 
 // isShortcutBindingFreeInScope reports whether b is unassigned in scope (used
@@ -918,14 +974,16 @@ func (a *app) startShortcutRecording(actionID string) {
 	if a == nil {
 		return
 	}
+	if a.shortcutRecordingID == actionID && a.shortcutConflict == nil &&
+		a.shortcutConflictActionID == "" && a.shortcutError == "" {
+		return
+	}
 	a.shortcutConflict = nil
 	a.shortcutConflictActionID = ""
 	a.shortcutError = ""
-	if a.shortcutRecordingID == actionID {
-		return
-	}
 	a.shortcutRecordingID = actionID
 	a.notifyShortcutsMenuBarChanged()
+	a.publishShortcutChange()
 }
 
 // rejectUnsupportedShortcutCapture ends an active capture when the user presses
@@ -943,6 +1001,7 @@ func (a *app) rejectUnsupportedShortcutCapture() {
 	if wasRecording {
 		a.notifyShortcutsMenuBarChanged()
 	}
+	a.publishShortcutChange()
 }
 
 // clearShortcutSettingsUIState resets any active key-capture recorder, conflict
@@ -959,6 +1018,7 @@ func (a *app) clearShortcutSettingsUIState() {
 	if wasRecording {
 		a.notifyShortcutsMenuBarChanged()
 	}
+	a.publishShortcutChange()
 }
 
 // applyCapturedShortcut attempts to bind a captured key chord to actionID from
@@ -977,7 +1037,7 @@ func (a *app) applyCapturedShortcut(actionID string, binding ShortcutBinding) bo
 	if err == nil {
 		a.persistShortcuts()
 		a.notifyShortcutsMenuBarChanged()
-		a.invalidateWindowScope(winScopeMain | winScopePlayer | winScopeSettings)
+		a.publishShortcutChange()
 		return true
 	}
 	if wasRecording {
@@ -986,14 +1046,17 @@ func (a *app) applyCapturedShortcut(actionID string, binding ShortcutBinding) bo
 	var reservedErr *ShortcutReservedError
 	if errors.As(err, &reservedErr) {
 		a.shortcutError = reservedErr.ReasonKey
+		a.publishShortcutChange()
 		return false
 	}
 	var conflictErr *ShortcutConflictError
 	if errors.As(err, &conflictErr) {
 		a.shortcutConflict = conflictErr
 		a.shortcutConflictActionID = actionID
+		a.publishShortcutChange()
 		return false
 	}
+	a.publishShortcutChange()
 	return false
 }
 
@@ -1011,7 +1074,7 @@ func (a *app) confirmReplaceShortcutConflict() bool {
 	a.clearShortcutSettingsUIState()
 	a.persistShortcuts()
 	a.notifyShortcutsMenuBarChanged()
-	a.invalidateWindowScope(winScopeMain | winScopePlayer | winScopeSettings)
+	a.publishShortcutChange()
 	return true
 }
 
@@ -1024,7 +1087,7 @@ func (a *app) unbindShortcutAction(actionID string) {
 	if err := a.shortcutReg().SetBinding(actionID, ShortcutBinding{}); err == nil {
 		a.persistShortcuts()
 		a.notifyShortcutsMenuBarChanged()
-		a.invalidateWindowScope(winScopeMain | winScopePlayer | winScopeSettings)
+		a.publishShortcutChange()
 	}
 }
 
@@ -1037,7 +1100,7 @@ func (a *app) resetShortcutAction(actionID string) {
 	if a.shortcutReg().ResetAction(actionID) {
 		a.persistShortcuts()
 		a.notifyShortcutsMenuBarChanged()
-		a.invalidateWindowScope(winScopeMain | winScopePlayer | winScopeSettings)
+		a.publishShortcutChange()
 	}
 }
 
@@ -1051,5 +1114,5 @@ func (a *app) resetAllShortcuts() {
 	a.shortcutReg().ResetAll()
 	a.persistShortcuts()
 	a.notifyShortcutsMenuBarChanged()
-	a.invalidateWindowScope(winScopeMain | winScopePlayer | winScopeSettings)
+	a.publishShortcutChange()
 }

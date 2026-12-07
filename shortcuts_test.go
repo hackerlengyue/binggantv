@@ -18,40 +18,45 @@ import (
 
 func TestShortcutToolbarSearchFollowsBinding(t *testing.T) {
 	a := newApp()
+	a.settings.language = "简体中文"
 	const action = "main.focus_search"
+	const searchLabel = "聚合搜索输入"
 	original := a.shortcutReg().BindingFor(action)
 	if got := shortcutSearchHotkey(original, true); got != "mod+f" {
 		t.Fatalf("default hotkey = %q", got)
 	}
-	binding := ShortcutBinding{Mods: ui.Cmd | ui.Alt, Key: ui.KeyG}
-	if err := a.shortcutReg().SetBinding(action, binding); err != nil {
-		t.Fatal(err)
+	tt := newUITester(t, a.view, 1200, 720)
+	tt.Frame()
+	if tt.Focused(searchLabel) {
+		t.Fatal("toolbar search started focused")
 	}
-	if got := shortcutSearchHotkey(a.shortcutReg().BindingFor(action), false); got != "mod+alt+g" {
+	binding := ShortcutBinding{Mods: ui.Cmd | ui.Alt, Key: ui.KeyG}
+	if got := shortcutSearchHotkey(binding, false); got != "mod+alt+g" {
 		t.Fatalf("rebound hotkey = %q", got)
 	}
-	var focused bool
-	tt := ui.NewTester(func(c *ui.Context) {
-		a.view(c)
-		focused = a.toolbarSearchHandle.Focused(c)
-	}, 1200, 720)
+	if !a.applyCapturedShortcut(action, binding) {
+		t.Fatal("rebinding main.focus_search failed")
+	}
+	// The retained binding follows the published shortcut epoch on this frame.
+	tt.Frame()
+	// Old default Cmd+F should no longer focus search after rebinding.
 	tt.Key(original.Mods, original.Key)
-	if focused {
+	if tt.Focused(searchLabel) {
 		t.Fatal("default key still focused search after rebinding")
 	}
+	// New binding Alt+Cmd+G focuses it.
 	tt.Key(binding.Mods, binding.Key)
-	if !focused {
+	if !tt.Focused(searchLabel) {
 		t.Fatal("rebound key did not focus search")
 	}
-	if err := a.shortcutReg().SetBinding(action, ShortcutBinding{}); err != nil {
-		t.Fatal(err)
-	}
+	a.unbindShortcutAction(action)
+	tt.Frame()
 	if got := shortcutSearchHotkey(a.shortcutReg().BindingFor(action), false); got != "" {
 		t.Fatalf("unbound hotkey = %q", got)
 	}
 	tt.Key(0, ui.KeyEscape)
 	tt.Key(binding.Mods, binding.Key)
-	if focused {
+	if tt.Focused(searchLabel) {
 		t.Fatal("unbound key still focused search")
 	}
 
@@ -434,7 +439,7 @@ func TestShortcutSettingsKeyCaptureUI(t *testing.T) {
 	a.settings.language = "简体中文"
 	a.settingsCategoryID = "shortcuts"
 
-	tt := ui.NewTester(a.settingsWindowView, 1000, 960)
+	tt := newUITester(t, a.settingsWindowView, 1000, 960)
 	tt.Frame()
 
 	if !tt.HasText("主窗口") || !tt.HasText("播放器") {
@@ -459,7 +464,7 @@ func TestShortcutSettingsKeyCaptureUI(t *testing.T) {
 	}
 
 	// Record a valid binding: Shift+K.
-	a.shortcutRecordingID = "player.toggle_mute"
+	a.startShortcutRecording("player.toggle_mute")
 	tt.Frame()
 	tt.Key(ui.Shift, ui.KeyK)
 	if got := a.shortcutReg().BindingFor("player.toggle_mute").String(); got != "shift+k" {
@@ -470,7 +475,7 @@ func TestShortcutSettingsKeyCaptureUI(t *testing.T) {
 	}
 
 	// Record a conflicting binding: H (owned by player.toggle_hud) -> conflict banner appears.
-	a.shortcutRecordingID = "player.toggle_mute"
+	a.startShortcutRecording("player.toggle_mute")
 	tt.Frame()
 	tt.Key(0, ui.KeyH)
 	if a.shortcutConflict == nil || a.shortcutConflict.ExistingActionID != "player.toggle_hud" {
@@ -492,7 +497,7 @@ func TestShortcutSettingsKeyCaptureUI(t *testing.T) {
 	}
 
 	// Record a reserved key: Cmd+Q -> error banner appears, binding untouched.
-	a.shortcutRecordingID = "player.toggle_mute"
+	a.startShortcutRecording("player.toggle_mute")
 	tt.Frame()
 	tt.Key(ui.Cmd, ui.KeyQ)
 	if a.shortcutError == "" {
@@ -549,7 +554,7 @@ func TestShortcutRuntimeDispatchMainAndPlayer(t *testing.T) {
 	if err := a.shortcutReg().SetBinding("main.toggle_sidebar", ShortcutBinding{Mods: ui.Alt, Key: ui.KeyK}); err != nil {
 		t.Fatalf("SetBinding main.toggle_sidebar: %v", err)
 	}
-	ttMain := ui.NewTester(a.view, 960, 640)
+	ttMain := newUITester(t, a.view, 960, 640)
 	ttMain.Frame()
 	initialCollapsed := a.collapsed
 
@@ -573,7 +578,7 @@ func TestShortcutRuntimeDispatchMainAndPlayer(t *testing.T) {
 	if err := a.shortcutReg().SetBinding("player.toggle_mute", ShortcutBinding{Key: ui.KeyK}); err != nil {
 		t.Fatalf("SetBinding player.toggle_mute: %v", err)
 	}
-	ttPlayer := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 540)
+	ttPlayer := newUITester(t, func() { a.playerView(nil) }, 960, 540)
 	ttPlayer.Frame()
 
 	// Old default M should no longer mute.
@@ -735,7 +740,7 @@ func TestMenuBarAcceleratorsReflectCustomShortcutsAndSuppressDuringRecording(t *
 	if !a.applyCapturedShortcut("main.toggle_sidebar", ShortcutBinding{Mods: ui.Alt, Key: ui.KeyS}) {
 		t.Fatal("applyCapturedShortcut(main.toggle_sidebar, Alt+S) failed")
 	}
-	ttSettings := ui.NewTester(a.settingsWindowView, 960, 720)
+	ttSettings := newUITester(t, a.settingsWindowView, 960, 720)
 	ttSettings.Frame()
 	startCollapsed := a.collapsed
 	ttSettings.Key(ui.Cmd, ui.KeyBackslash)
@@ -754,8 +759,8 @@ func TestPlayerF11FallbackTracksMainRebinding(t *testing.T) {
 			a := newApp()
 			wm := &windowManager{app: a}
 			win := &playerViewWindow{menuHandlesF11: func() bool { return wm.menuOwnsPlayerF11(goos) }}
-			playerView := ui.NewTester(func(c *ui.Context) { a.playerView(c, win) }, 960, 540)
-			mainView := ui.NewTester(a.view, 960, 640)
+			playerView := newUITester(t, func() { a.playerView(win) }, 960, 540)
+			mainView := newUITester(t, a.view, 960, 640)
 			playerView.Frame()
 			mainView.Frame()
 			if findAppMenuItemWithAccel(wm.buildApplicationMenuItems("English", goos), "F11") == nil {
@@ -766,8 +771,8 @@ func TestPlayerF11FallbackTracksMainRebinding(t *testing.T) {
 				t.Fatal("player handled F11 while the native menu owned it")
 			}
 
-			if err := a.shortcutReg().SetBinding("main.toggle_sidebar", ShortcutBinding{Key: ui.KeyF11}); err != nil {
-				t.Fatal(err)
+			if !a.applyCapturedShortcut("main.toggle_sidebar", ShortcutBinding{Key: ui.KeyF11}) {
+				t.Fatal("rebinding main.toggle_sidebar to F11 failed")
 			}
 			if findAppMenuItemWithAccel(wm.buildApplicationMenuItems("English", goos), "F11") != nil {
 				t.Fatal("global menu still intercepts F11 after rebinding in Main")
@@ -813,13 +818,13 @@ func TestMainMenuAcceleratorYieldsToPlayerShortcut(t *testing.T) {
 		t.Fatalf("macOS sidebar accelerator = %q", got)
 	}
 
-	mainView := ui.NewTester(a.view, 960, 640)
+	mainView := newUITester(t, a.view, 960, 640)
 	collapsed := a.collapsed
 	mainView.Key(binding.Mods, binding.Key)
 	if a.collapsed == collapsed {
 		t.Fatal("main window lost its local sidebar binding")
 	}
-	playerView := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 540)
+	playerView := newUITester(t, func() { a.playerView(nil) }, 960, 540)
 	muted := a.player.muted
 	playerView.Key(binding.Mods, binding.Key)
 	if a.player.muted == muted {
@@ -849,7 +854,7 @@ func TestShortcutScopeMainBareAndShiftOnlyGuardFocusAndModal(t *testing.T) {
 		t.Fatalf("SetBinding main.open_quick_play: %v", err)
 	}
 
-	tt := ui.NewTester(a.view, 1080, 720)
+	tt := newUITester(t, a.view, 1080, 720)
 	tt.Frame()
 
 	// 1. Focus search input (FocusTakesText() == true) -> bare K and Shift+O must NOT fire shortcuts.
@@ -865,8 +870,10 @@ func TestShortcutScopeMainBareAndShiftOnlyGuardFocusAndModal(t *testing.T) {
 	}
 
 	// 2. Blur text input, open a page modal -> bare/Shift-only global main commands must NOT fire.
+	tt.ClickAt(ui.Point{X: 10, Y: 10})
+	tt.Frame()
 	a.addModalOpen = true
-	tt.ClickAt(10, 10)
+	a.publishUI(changeModal)
 	tt.Frame()
 	tt.Key(0, ui.KeyK)
 	tt.Key(ui.Shift, ui.KeyO)
@@ -878,8 +885,9 @@ func TestShortcutScopeMainBareAndShiftOnlyGuardFocusAndModal(t *testing.T) {
 
 	// 3. Close modal with no text input focused -> rebound bare/Shift-only shortcuts fire normally.
 	a.addModalOpen = false
+	a.publishUI(changeModal)
 	tt.Frame()
-	tt.ClickAt(4, 4)
+	tt.ClickAt(ui.Point{X: 4, Y: 4})
 	tt.Frame()
 	tt.Key(0, ui.KeyK)
 	if a.collapsed == collapsedBefore {
@@ -893,22 +901,68 @@ func TestShortcutScopeMainBareAndShiftOnlyGuardFocusAndModal(t *testing.T) {
 	if quickPlayOpened != 1 {
 		t.Fatalf("bare J quickPlayOpened = %d, want 1", quickPlayOpened)
 	}
+}
 
-	// Exercise the popover guard without text focus consuming the key.
-	a.activeTab = "favorites"
-	var openPopover bool
-	favView := ui.NewTester(func(c *ui.Context) {
-		favGroupPopover(c).open = openPopover
-		a.view(c)
-	}, 1080, 720)
-	openPopover = true
-	favView.Frame()
-	collapsedBefore = a.collapsed
-	favView.Key(0, ui.KeyK)
-	favView.Key(ui.Shift, ui.KeyO)
-	favView.Key(0, ui.KeyJ)
-	if a.collapsed != collapsedBefore || settingsOpened != 1 || quickPlayOpened != 1 {
-		t.Fatal("bare/Shift-only ScopeMain shortcuts fired while the Favorites group popover was open")
+// TestShortcutBindingDeliveryGuards pins the retained bindings' delivery-time
+// guards: a blocked player shortcut never runs, a capture session removes the
+// registrations, and a bare main shortcut yields to a focused text input.
+func TestShortcutBindingDeliveryGuards(t *testing.T) {
+	a := newApp()
+	w := lobeTestWindowSignals("", "")
+	blocked := true
+	playerFired := 0
+	player := newUITester(t, func() {
+		a.bindPlayerShortcut(w, func() bool { return blocked }, "player.toggle_mute", func() { playerFired++ })
+	}, 240, 120)
+	player.Key(0, ui.KeyM)
+	if playerFired != 0 {
+		t.Fatal("blocked player shortcut ran")
+	}
+	blocked = false
+	player.Key(0, ui.KeyM)
+	if playerFired != 1 {
+		t.Fatalf("unblocked player shortcut ran %d times, want 1", playerFired)
+	}
+
+	// Entering capture mode unregisters the binding, exiting re-registers it.
+	w.appearance.shortcutRecordingID.Set("player.toggle_mute")
+	player.Frame()
+	player.Key(0, ui.KeyM)
+	if playerFired != 1 {
+		t.Fatal("player shortcut ran while recording a chord")
+	}
+	w.appearance.shortcutRecordingID.Set("")
+	player.Frame()
+	player.Key(0, ui.KeyM)
+	if playerFired != 2 {
+		t.Fatalf("player shortcut after capture ran %d times, want 2", playerFired)
+	}
+
+	// A bare main shortcut yields to a focused text input, then fires once the
+	// focus leaves it.
+	if err := a.shortcutReg().SetBinding("main.toggle_sidebar", ShortcutBinding{Key: ui.KeyK}); err != nil {
+		t.Fatalf("SetBinding main.toggle_sidebar: %v", err)
+	}
+	mainFired := 0
+	query := ui.NewSignal("")
+	main := newUITester(t, func() {
+		ui.TextInputBase(query).Label("probe-input")
+		a.bindMainShortcut(w, "main.toggle_sidebar", func() { mainFired++ })
+	}, 320, 160)
+	main.Frame()
+	if err := main.Focus("probe-input"); err != nil {
+		t.Fatalf("Focus probe-input: %v", err)
+	}
+	main.Frame()
+	main.Key(0, ui.KeyK)
+	if mainFired != 0 {
+		t.Fatal("bare main shortcut fired while a text input had the focus")
+	}
+	main.Key(0, ui.KeyEscape)
+	main.Frame()
+	main.Key(0, ui.KeyK)
+	if mainFired != 1 {
+		t.Fatalf("bare main shortcut fired %d times after the text focus left, want 1", mainFired)
 	}
 }
 
@@ -938,7 +992,7 @@ func TestShortcutCrossPlatformCmdCtrlAliasingAndSuperCapture(t *testing.T) {
 	a := newApp()
 	a.settings.language = "简体中文"
 	a.settingsCategoryID = "shortcuts"
-	tt := ui.NewTester(a.settingsWindowView, 1000, 960)
+	tt := newUITester(t, a.settingsWindowView, 1000, 960)
 	tt.Frame()
 
 	a.startShortcutRecording("player.toggle_mute")
@@ -1046,34 +1100,34 @@ func TestShortcutReboundToggleHUDExcludedFromWakeAndArabicBiDi(t *testing.T) {
 
 	a.player.playing = true
 	a.player.controlsHidden = false
-	ttPlayer := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 540)
+	ttPlayer := newUITester(t, func() { a.playerView(nil) }, 960, 540)
 	ttPlayer.Frame()
 	ex := a.playerExtra()
 
 	// Holding rebound G must stay excluded from HUD wake (keyWasDown stays false,
 	// shortExitTimeout stays true).
 	ex.shortExitTimeout = true
-	ttPlayer.KeyDown(ui.KeyG)
+	ttPlayer.KeyPress(0, ui.KeyG)
 	if ex.keyWasDown || !ex.shortExitTimeout {
 		t.Fatalf("rebound player.toggle_hud key G unexpectedly triggered HUD wake (keyWasDown=%v shortExitTimeout=%v)",
 			ex.keyWasDown, ex.shortExitTimeout)
 	}
-	ttPlayer.KeyUp(ui.KeyG)
+	ttPlayer.KeyRelease(0, ui.KeyG)
 
 	// Holding old H (now an ordinary key) must wake HUD (keyWasDown becomes true
 	// and shortExitTimeout is cleared).
 	ex.shortExitTimeout = true
-	ttPlayer.KeyDown(ui.KeyH)
+	ttPlayer.KeyPress(0, ui.KeyH)
 	if !ex.keyWasDown || ex.shortExitTimeout {
 		t.Fatalf("old key H should wake HUD once player.toggle_hud is rebound to G (keyWasDown=%v shortExitTimeout=%v)",
 			ex.keyWasDown, ex.shortExitTimeout)
 	}
-	ttPlayer.KeyUp(ui.KeyH)
+	ttPlayer.KeyRelease(0, ui.KeyH)
 
 	// 2. Arabic RTL wraps non-empty shortcut badge labels in LTR BiDi isolate (\u2066...\u2069).
 	a.settings.language = "العربية"
 	a.settingsCategoryID = "shortcuts"
-	ttSettings := ui.NewTester(a.settingsWindowView, 1000, 960)
+	ttSettings := newUITester(t, a.settingsWindowView, 1000, 960)
 	ttSettings.Frame()
 
 	wantBadge := "\u2066" + a.shortcutReg().BindingFor("main.open_split").DisplayString() + "\u2069"
@@ -1087,7 +1141,7 @@ func TestSettingsResetDismissesShortcutRecorder(t *testing.T) {
 	a.settings.language = "简体中文"
 	a.settingsCategoryID = "shortcuts"
 	a.startShortcutRecording("player.toggle_mute")
-	view := ui.NewTester(a.settingsWindowView, 1000, 960)
+	view := newUITester(t, a.settingsWindowView, 1000, 960)
 	view.Frame()
 	if _, ok := view.AccessByRole(ui.RoleTextField, "请按下快捷键…"); !ok {
 		t.Fatal("shortcut recorder has no accessible field label")

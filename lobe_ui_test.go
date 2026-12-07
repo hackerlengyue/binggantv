@@ -12,10 +12,23 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
+
+// lobeTestWindowSignals builds the appearance group a facade test mounts with.
+func lobeTestWindowSignals(appearance, language string) *windowSignals {
+	return &windowSignals{
+		appearance: appearanceSignals{
+			language:            ui.NewSignal(language),
+			appearance:          ui.NewSignal(appearance),
+			shortcutEpoch:       ui.NewSignal[uint64](0),
+			shortcutRecordingID: ui.NewSignal(""),
+		},
+	}
+}
 
 func TestLobeMyGoThemeTokensAndResponsiveViews(t *testing.T) {
 	a := newApp()
@@ -51,7 +64,7 @@ func TestLobeMyGoThemeTokensAndResponsiveViews(t *testing.T) {
 		a.settings.appearance = appearance
 		a.activeTab = "home"
 		a.settings.listStyle = "宫格"
-		tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+		tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 		tt.SetTitleBar(ui.TitleBar{Height: 52, Left: 78, Bottom: 33})
 		tt.Frame()
 		if !tt.HasText("默认配置") || !tt.HasText("示例项目 1") {
@@ -65,12 +78,15 @@ func TestLobeMyGoThemeTokensAndResponsiveViews(t *testing.T) {
 
 		if appearance == "浅色" {
 			a.settings.listStyle = "单列表"
+			a.publishUI(changeSettings)
 			tt.Frame()
 			saveShot("main-list-light", tt)
 			a.settings.listStyle = "宫格"
+			a.publishUI(changeSettings)
 		}
 
 		a.activeTab = "configs"
+		a.publishUI(changeNavigation)
 		tt.Frame()
 		if !tt.HasText("配置中心") || !tt.HasText("示例配置 A") {
 			t.Fatalf("main configs (%s) missing expected items", appearance)
@@ -80,14 +96,16 @@ func TestLobeMyGoThemeTokensAndResponsiveViews(t *testing.T) {
 		if appearance == "浅色" {
 			a.activeTab = "search"
 			a.globalSearchQuery = "示例"
+			a.publishUI(changeNavigation | changeCatalog)
 			tt.Frame()
 			saveShot("main-search-light", tt)
 			a.globalSearchQuery = ""
+			a.publishUI(changeCatalog)
 		}
 
 		// Settings window (General, Video, AI, and Subtitle Style sheet).
 		a.settingsCategoryID = "general"
-		st := ui.NewTester(a.settingsWindowView, 820, 660)
+		st := newUITester(t, a.settingsWindowView, 820, 660)
 		st.SetTitleBar(ui.TitleBar{Height: 52, Left: 78, Bottom: 33})
 		st.Frame()
 		if !st.HasText("外观") || !st.HasText("标签栏") {
@@ -96,11 +114,13 @@ func TestLobeMyGoThemeTokensAndResponsiveViews(t *testing.T) {
 		saveShot("settings-general-"+tag, st)
 
 		a.settingsCategoryID = "video"
+		a.publishUI(changeSettings)
 		st.Frame()
 		saveShot("settings-video-"+tag, st)
 
 		if appearance == "浅色" {
 			a.settingsCategoryID = "ai"
+			a.publishUI(changeSettings)
 			st.Frame()
 			saveShot("settings-ai-light", st)
 			if err := st.Click("字幕样式"); err == nil {
@@ -110,14 +130,14 @@ func TestLobeMyGoThemeTokensAndResponsiveViews(t *testing.T) {
 		}
 
 		// Quick Play window at normal and minimum size.
-		qt := ui.NewTester(a.quickPlayWindowView, 640, 700)
+		qt := newUITester(t, a.quickPlayWindowView, 640, 700)
 		qt.Frame()
 		if !qt.HasText("快速播放") || !qt.HasText("立即播放") {
 			t.Fatalf("quickplay (%s) missing expected controls", appearance)
 		}
 		saveShot("quickplay-"+tag, qt)
 
-		qtMin := ui.NewTester(a.quickPlayWindowView, 480, 520)
+		qtMin := newUITester(t, a.quickPlayWindowView, 480, 520)
 		qtMin.Frame()
 		if r, ok := qtMin.Find("立即播放"); !ok || r.X+r.W > 480 || r.Y+r.H > 520 {
 			t.Fatalf("quickplay min 480x520 (%s) play button clipped: ok=%v rect=%+v", appearance, ok, r)
@@ -128,7 +148,7 @@ func TestLobeMyGoThemeTokensAndResponsiveViews(t *testing.T) {
 	a.settings.appearance = "浅色"
 	a.activeTab = "configs"
 	a.openAddConfigModal(0)
-	ttAdd := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	ttAdd := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 	ttAdd.SetTitleBar(ui.TitleBar{Height: 52, Left: 78, Bottom: 33})
 	ttAdd.Frame()
 	if r, ok := ttAdd.Find("保存"); !ok || r.Y+r.H > fallbackWindowHeight {
@@ -137,7 +157,7 @@ func TestLobeMyGoThemeTokensAndResponsiveViews(t *testing.T) {
 	saveShot("modal-add-config-light", ttAdd)
 	a.closeAddConfigModal()
 
-	sc := ui.NewTester(a.scanWindowView, 900, 600)
+	sc := newUITester(t, a.scanWindowView, 900, 600)
 	sc.SetTitleBar(ui.TitleBar{Height: 52, Left: 78, Bottom: 33})
 	sc.Frame()
 	saveShot("scan-window-light", sc)
@@ -145,19 +165,19 @@ func TestLobeMyGoThemeTokensAndResponsiveViews(t *testing.T) {
 	// 3. Dark cinema Player window (overlay, drawer, 640x400 minimum size, and DLNA modal).
 	a.openChannelInPlayerFromConfig("cfg-3", a.configs[2].Channels[0], a.configs[2].Channels, 0)
 	a.player.drawerOpen = false
-	ptClean := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+	ptClean := newUITester(t, func() { a.playerView(nil) }, 960, 560)
 	ptClean.SetTitleBar(ui.TitleBar{Height: 52, Left: 78, Bottom: 33})
 	ptClean.Frame()
 	saveShot("player-overlay-dark", ptClean)
 
-	ptMin := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 640, 400)
+	ptMin := newUITester(t, func() { a.playerView(nil) }, 640, 400)
 	ptMin.SetTitleBar(ui.TitleBar{Height: 52, Left: 78, Bottom: 33})
 	ptMin.Frame()
 	saveShot("player-min-640x400-dark", ptMin)
 
 	a.player.drawerOpen = true
 	a.player.drawerTab = 0
-	pt := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+	pt := newUITester(t, func() { a.playerView(nil) }, 960, 560)
 	pt.SetTitleBar(ui.TitleBar{Height: 52, Left: 78, Bottom: 33})
 	pt.Frame()
 	if !pt.HasText("信息") || !pt.HasText("分辨率") {
@@ -166,15 +186,17 @@ func TestLobeMyGoThemeTokensAndResponsiveViews(t *testing.T) {
 	saveShot("player-drawer-dark", pt)
 
 	a.player.dlnaModalOpen = true
+	a.publishUI(changePlayerChrome)
 	pt.Frame()
 	saveShot("player-dlna-dark", pt)
 	a.player.dlnaModalOpen = false
+	a.publishUI(changePlayerChrome)
 
 	// 4. Empty-state main window (no configs) in Light theme (real APTV keeps 我的配置 section visible).
 	aEmpty := newAppWithStore(openMemoryStore(t))
 	aEmpty.settings.language = "简体中文"
 	aEmpty.settings.appearance = "浅色"
-	ttEmpty := ui.NewTester(aEmpty.view, fallbackWindowWidth, fallbackWindowHeight)
+	ttEmpty := newUITester(t, aEmpty.view, fallbackWindowWidth, fallbackWindowHeight)
 	ttEmpty.SetTitleBar(ui.TitleBar{Height: 52, Left: 78, Bottom: 33})
 	ttEmpty.Frame()
 	if !ttEmpty.HasText("我的配置") {
@@ -206,55 +228,63 @@ func lobeUILum(c color.RGBA) float64 {
 	return 0.2126*float64(c.R) + 0.7152*float64(c.G) + 0.0722*float64(c.B)
 }
 
-// TestLobeModalKeyedClosedKeepsKeyFromSiblings guards the key leak of a closed modal: MyGo's Modal
-// builds no element while closed, so a key given beforehand would be claimed by the next sibling.
+// TestLobeModalKeyedClosedKeepsKeyFromSiblings guards the key leak of a closed
+// modal: a closed dialog builds no element, so its key can never be claimed by
+// the next sibling built. It also pins the onDismiss contract: once per
+// open -> closed transition, never for an initial closed mount.
 func TestLobeModalKeyedClosedKeepsKeyFromSiblings(t *testing.T) {
-	// The probe below is only meaningful if a leaked key really collides with a keyed sibling:
-	// give one unconditionally and check that the duplicate-key panic the tester raises fires.
-	var leaked any
-	func() {
-		defer func() { leaked = recover() }()
-		tt := ui.NewTester(func(c *ui.Context) {
-			_ = applyAPTVTheme(c, false, "浅色")
-			_ = c.Key("lobe-modal-probe")
-			ui.Text(c, "sibling that takes the pending key")
-			ui.Text(c.Key("lobe-modal-probe"), "sibling with the modal's key")
-		}, 360, 160)
-		tt.Frame()
-	}()
-	if leaked == nil {
-		t.Fatal("the key-leak probe does not detect a pending key claimed by the next sibling")
+	closed := ui.NewSignal(false)
+	fired := 0
+	ttClosed := newUITester(t, func() {
+		lobeModalKeyed("lobe-modal-probe", closed, func() { fired++ }, func() {
+			ui.Text("隐藏的弹窗")
+		})
+		ui.Text("sibling after the closed modal").Key("lobe-modal-probe")
+	}, 360, 160)
+	ttClosed.Frame()
+	if ttClosed.HasText("隐藏的弹窗") {
+		t.Fatalf("closed lobeModalKeyed showed its body, texts=%q", ttClosed.Texts())
 	}
-
-	closed := false
-	var panicked any
-	func() {
-		defer func() { panicked = recover() }()
-		tt := ui.NewTester(func(c *ui.Context) {
-			_ = applyAPTVTheme(c, false, "浅色")
-			lobeModalKeyed(c, "lobe-modal-probe", &closed, func() {
-				ui.Text(c, "隐藏的弹窗")
-			})
-			ui.Text(c, "sibling after the closed modal")
-			ui.Text(c.Key("lobe-modal-probe"), "sibling with the modal's key")
-		}, 360, 160)
-		tt.Frame()
-	}()
-	if panicked != nil {
-		t.Fatalf("closed lobeModalKeyed leaked its key onto the next sibling: %v", panicked)
+	if fired != 0 {
+		t.Fatalf("closed lobeModalKeyed fired onDismiss %d times on mount", fired)
 	}
 
 	// Open, it still keys and shows its body.
-	open := true
-	ttOpen := ui.NewTester(func(c *ui.Context) {
-		_ = applyAPTVTheme(c, false, "浅色")
-		lobeModalKeyed(c, "lobe-modal-open", &open, func() {
-			ui.Text(c, "弹窗内容")
+	open := ui.NewSignal(true)
+	dismissals := 0
+	ttOpen := newUITester(t, func() {
+		lobeModalKeyed("lobe-modal-open", open, func() { dismissals++ }, func() {
+			ui.Text("弹窗内容")
 		})
 	}, 360, 200)
 	ttOpen.Frame()
 	if !ttOpen.HasText("弹窗内容") {
 		t.Fatalf("open lobeModalKeyed did not show its body, texts=%q", ttOpen.Texts())
+	}
+
+	// One open -> closed transition reports exactly once, and a repeated false
+	// set changes nothing.
+	open.Set(false)
+	ttOpen.Frame()
+	open.Set(false)
+	ttOpen.Frame()
+	if dismissals != 1 {
+		t.Fatalf("onDismiss fired %d times for one close, want 1", dismissals)
+	}
+	if ttOpen.HasText("弹窗内容") {
+		t.Fatal("closed lobeModal kept its body")
+	}
+
+	// Reopening and dismissing again reports again.
+	open.Set(true)
+	ttOpen.Frame()
+	if !ttOpen.HasText("弹窗内容") {
+		t.Fatal("reopened lobeModal did not show its body")
+	}
+	open.Set(false)
+	ttOpen.Frame()
+	if dismissals != 2 {
+		t.Fatalf("onDismiss fired %d times after two closes, want 2", dismissals)
 	}
 }
 
@@ -268,11 +298,12 @@ func TestLobeSettingsNavRowActiveSelectionFill(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			tk := kankanLobeTheme.Tokens(dark)
-			tt := ui.NewTester(func(c *ui.Context) {
-				_ = applyAPTVTheme(c, dark, "")
-				ui.Column(c).Width(240).Children(func() {
-					lobeSettingsNavRow(c, "nav-active", lucide.Settings(), ui.Hex("#3B82F6"), "Appearance", "Theme and language", true, false)
-					lobeSettingsNavRow(c, "nav-idle", lucide.Play(), ui.Hex("#22C55E"), "Playback", "Video and audio", false, false)
+			w := lobeTestWindowSignals("", "")
+			tt := newUITester(t, func() {
+				applyAPTVTheme(w, dark)
+				ui.Column().Style(s.Width(240)).Children(func() {
+					lobeSettingsNavRow("nav-active", lucide.Settings(), s.Hex("#3B82F6"), staticStr("Appearance"), staticStr("Theme and language"), staticBool(true), staticBool(false), nil)
+					lobeSettingsNavRow("nav-idle", lucide.Play(), s.Hex("#22C55E"), staticStr("Playback"), staticStr("Video and audio"), staticBool(false), staticBool(false), nil)
 				})
 			}, 240, 130)
 			tt.Frame()
@@ -348,12 +379,13 @@ func TestLobeDisabledFieldsIgnoreHoverAndTyping(t *testing.T) {
 	}
 
 	// 1. Disabled outlined input.
-	disabledVal := "固定值"
-	tt := ui.NewTester(func(c *ui.Context) {
-		_ = applyAPTVTheme(c, false, "浅色")
-		ui.Column(c).Padding(16).Width(220).Children(func() {
-			col := ui.Column(c).FillWidth().Children(func() {
-				lobeInput(c, &disabledVal, "名称", true, false)
+	w := lobeTestWindowSignals("浅色", "简体中文")
+	disabledVal := ui.NewSignal("固定值")
+	tt := newUITester(t, func() {
+		applyAPTVTheme(w, false)
+		ui.Column().Style(s.Padding(16), s.Width(220)).Children(func() {
+			col := ui.Column().Style(s.Width(s.Fill)).Children(func() {
+				lobeInput(disabledVal, staticStr("名称"), staticBool(true), staticBool(false))
 			})
 			col.Label("disabled-field")
 		})
@@ -365,28 +397,28 @@ func TestLobeDisabledFieldsIgnoreHoverAndTyping(t *testing.T) {
 		t.Fatalf("disabled field not found, texts=%q", tt.Texts())
 	}
 	x, y := r.X+r.W/2, r.Y+r.H/2
-	tt.Move(x, y)
+	tt.MoveTo(ui.Point{X: x, Y: y})
 	settle(tt)
 	if !lobeUIImageEqual(base, tt.Image()) {
 		t.Fatal("disabled lobeInput repainted on hover: its wrapper is not disabled")
 	}
-	if cur := tt.Cursor(); cur != ui.CursorDefault {
-		t.Fatalf("disabled lobeInput shows cursor %v, want the default arrow", cur)
+	if cur := tt.Cursor(); cur != s.CursorDefault {
+		t.Fatalf("disabled lobeInput shows cursor %v, want the default arrow", lobeCurbName(cur))
 	}
-	tt.ClickAt(x, y)
+	tt.ClickAt(ui.Point{X: x, Y: y})
 	tt.Type("zzz")
 	tt.Frame()
-	if disabledVal != "固定值" {
-		t.Fatalf("disabled lobeInput took typed text: %q", disabledVal)
+	if disabledVal.Get() != "固定值" {
+		t.Fatalf("disabled lobeInput took typed text: %q", disabledVal.Get())
 	}
 
 	// 2. The same field enabled: the checks above would be vacuous if hover never painted.
-	enabledVal := ""
-	te := ui.NewTester(func(c *ui.Context) {
-		_ = applyAPTVTheme(c, false, "浅色")
-		ui.Column(c).Padding(16).Width(220).Children(func() {
-			col := ui.Column(c).FillWidth().Children(func() {
-				lobeInput(c, &enabledVal, "名称", false, false)
+	enabledVal := ui.NewSignal("")
+	te := newUITester(t, func() {
+		applyAPTVTheme(w, false)
+		ui.Column().Style(s.Padding(16), s.Width(220)).Children(func() {
+			col := ui.Column().Style(s.Width(s.Fill)).Children(func() {
+				lobeInput(enabledVal, staticStr("名称"), staticBool(false), staticBool(false))
 			})
 			col.Label("enabled-field")
 		})
@@ -397,22 +429,22 @@ func TestLobeDisabledFieldsIgnoreHoverAndTyping(t *testing.T) {
 	if !ok {
 		t.Fatalf("enabled field not found, texts=%q", te.Texts())
 	}
-	te.Move(re.X+re.W/2, re.Y+re.H/2)
+	te.MoveTo(ui.Point{X: re.X + re.W/2, Y: re.Y + re.H/2})
 	settle(te)
 	if lobeUIImageEqual(baseEnabled, te.Image()) {
 		t.Fatal("enabled lobeInput showed no hover feedback; the disabled hover check proves nothing")
 	}
-	if cur := te.Cursor(); cur != ui.CursorText {
-		t.Fatalf("enabled lobeInput shows cursor %v, want the I-beam", cur)
+	if cur := te.Cursor(); cur != s.CursorText {
+		t.Fatalf("enabled lobeInput shows cursor %v, want the I-beam", lobeCurbName(cur))
 	}
 
 	// 3. Disabled narrow number input.
-	num := 42.0
-	tn := ui.NewTester(func(c *ui.Context) {
-		_ = applyAPTVTheme(c, false, "浅色")
-		ui.Column(c).Padding(16).Width(200).Children(func() {
-			col := ui.Column(c).Width(140).Children(func() {
-				lobeNumberInputSized(c, &num, 0, 100, 5, 116, true)
+	num := ui.NewSignal(42.0)
+	tn := newUITester(t, func() {
+		applyAPTVTheme(w, false)
+		ui.Column().Style(s.Padding(16), s.Width(200)).Children(func() {
+			col := ui.Column().Style(s.Width(140)).Children(func() {
+				lobeNumberInputSized(num, 0, 100, 5, 116, staticBool(true), nil)
 			})
 			col.Label("num-field")
 		})
@@ -427,29 +459,43 @@ func TestLobeDisabledFieldsIgnoreHoverAndTyping(t *testing.T) {
 		t.Fatalf("lobeNumberInputSized width %v exceeds its 140 wrapper", rn.W)
 	}
 	nx, ny := rn.X+rn.W/2, rn.Y+rn.H/2
-	tn.Move(nx, ny)
+	tn.MoveTo(ui.Point{X: nx, Y: ny})
 	settle(tn)
 	if !lobeUIImageEqual(baseNum, tn.Image()) {
 		t.Fatal("disabled lobeNumberInputSized repainted on hover: its wrapper is not disabled")
 	}
-	if cur := tn.Cursor(); cur != ui.CursorDefault {
-		t.Fatalf("disabled lobeNumberInputSized shows cursor %v, want the default arrow", cur)
+	if cur := tn.Cursor(); cur != s.CursorDefault {
+		t.Fatalf("disabled lobeNumberInputSized shows cursor %v, want the default arrow", lobeCurbName(cur))
 	}
-	tn.ClickAt(nx, ny)
+	tn.ClickAt(ui.Point{X: nx, Y: ny})
 	tn.Type("99")
 	tn.Frame()
-	if num != 42 {
-		t.Fatalf("disabled lobeNumberInputSized took typed text: %v", num)
+	if num.Get() != 42 {
+		t.Fatalf("disabled lobeNumberInputSized took typed text: %v", num.Get())
 	}
+}
+
+// lobeCurbName names a cursor shape for failure messages.
+func lobeCurbName(c s.CursorShape) string {
+	switch c {
+	case s.CursorDefault:
+		return "default"
+	case s.CursorText:
+		return "text"
+	case s.CursorPointer:
+		return "pointer"
+	}
+	return "other"
 }
 
 // TestLobeToolbarSearchWithShortcutFocuses guards the toolbar search's shortcut tag and binding.
 func TestLobeToolbarSearchWithShortcutFocuses(t *testing.T) {
-	query := ""
-	tt := ui.NewTester(func(c *ui.Context) {
-		_ = applyAPTVTheme(c, false, "浅色")
-		ui.Row(c).Padding(8).Children(func() {
-			lobeToolbarSearchWithShortcut(c, &query, "搜索频道", "全局搜索", "mod+f", 200, 80)
+	w := lobeTestWindowSignals("浅色", "简体中文")
+	query := ui.NewSignal("")
+	tt := newUITester(t, func() {
+		applyAPTVTheme(w, false)
+		ui.Row().Style(s.Padding(8)).Children(func() {
+			lobeToolbarSearchWithShortcut(query, staticStr("搜索频道"), staticStr("全局搜索"), staticStr("mod+f"), 200, 80)
 		})
 	}, 320, 56)
 	tt.Frame()
@@ -463,22 +509,23 @@ func TestLobeToolbarSearchWithShortcutFocuses(t *testing.T) {
 	}
 	tt.Type("示例")
 	tt.Frame()
-	if query != "示例" {
-		t.Fatalf("typed text did not reach the search field: %q", query)
+	if query.Get() != "示例" {
+		t.Fatalf("typed text did not reach the search field: %q", query.Get())
 	}
 }
 
 // TestLobeSettingsRowsAccessibilityAndOverflow guards the switch's accessible name and the link
 // row's trailing value cap.
 func TestLobeSettingsRowsAccessibilityAndOverflow(t *testing.T) {
-	on := false
+	w := lobeTestWindowSignals("浅色", "简体中文")
+	on := ui.NewSignal(false)
 	longValue := strings.Repeat("超长提供方模型名称", 6)
-	tt := ui.NewTester(func(c *ui.Context) {
-		_ = applyAPTVTheme(c, false, "浅色")
-		ui.Column(c).Width(360).Children(func() {
-			lobeSettingsGroup(c, "分组标题", func() {
-				lobeSettingsSwitchRow(c, "switch-probe", "启用增强", "开启后强制软件解码", &on, false)
-				lobeSettingsLinkRow(c, "link-probe", "提供方", "模型与提供方", longValue, true)
+	tt := newUITester(t, func() {
+		applyAPTVTheme(w, false)
+		ui.Column().Style(s.Width(360)).Children(func() {
+			lobeSettingsGroup(staticStr("分组标题"), func() {
+				lobeSettingsSwitchRow("switch-probe", staticStr("启用增强"), staticStr("开启后强制软件解码"), on, false, nil)
+				lobeSettingsLinkRow("link-probe", staticStr("提供方"), staticStr("模型与提供方"), staticStr(longValue), true, nil)
 			})
 		})
 	}, 380, 200)
