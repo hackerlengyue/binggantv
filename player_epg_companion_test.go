@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"image/color"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -569,4 +570,142 @@ func TestPlayerEPGQuerySurvivesMountAndEmptyDay(t *testing.T) {
 	if closed || ex.epgSearchQuery != "" {
 		t.Fatalf("Escape should clear the search without closing: closed=%v, query=%q", closed, ex.epgSearchQuery)
 	}
+}
+
+// TestEPGProgrammeRowStatusSlotAndContentEdges pins the aligned two-column
+// programme row: a fixed time slot, one fixed trailing status slot shared by
+// all three states, and title/meta/actions on one leading edge.
+func TestEPGProgrammeRowStatusSlotAndContentEdges(t *testing.T) {
+	now := time.Date(2026, time.December, 7, 12, 0, 0, 0, time.Local)
+	origNow := playerEPGNow
+	playerEPGNow = func() time.Time { return now }
+	t.Cleanup(func() { playerEPGNow = origNow })
+
+	newAppFor := func(lang string, catchup bool) *app {
+		a := &app{}
+		a.settings.language = lang
+		ch := model.Channel{
+			model.KeyName: "CCTV-1",
+			model.KeyURL:  "https://example.test/live/ch.m3u8",
+		}
+		if catchup {
+			ch[model.KeyCatchup] = "flussonic"
+		}
+		a.player.channel = ch
+		a.player.epgResult = &epg.LookupResult{
+			Programs: []epg.Programme{
+				{Title: "已播节目", Desc: "过去描述", Start: now.Add(-2 * time.Hour), Stop: now.Add(-time.Hour)},
+				{Title: "直播节目", Desc: "直播描述", Start: now.Add(-30 * time.Minute), Stop: now.Add(30 * time.Minute)},
+				{Title: "待播节目", Desc: "待播描述", Start: now.Add(time.Hour), Stop: now.Add(2 * time.Hour)},
+			},
+			SourceURL: "https://epg.example.test/xmltv.xml",
+		}
+		return a
+	}
+	render := func(a *app, dark bool, appearance string) *ui.Tester {
+		view := ui.NewTester(func(c *ui.Context) {
+			applyAPTVTheme(c, dark, appearance)
+			lobeApplyLangDirection(c, a.settings.language)
+			ui.Column(c).Fill().Padding(14, 16, 22, 16).Children(func() {
+				a.renderPlayerEPGDrawerPadded(c, &a.playerExtra().epgCompanionSearchHandle, 0, 0, 0, 0)
+			})
+		}, 380, 640)
+		view.Frame()
+		view.Frame()
+		return view
+	}
+	find := func(t *testing.T, view *ui.Tester, label string) ui.Rect {
+		t.Helper()
+		box, ok := view.Find(label)
+		if !ok {
+			t.Fatalf("missing %q; texts=%q", label, view.Texts())
+		}
+		return box
+	}
+	sameX := func(t *testing.T, want float32, label string, box ui.Rect) {
+		t.Helper()
+		if math.Abs(float64(box.X-want)) > 0.5 {
+			t.Fatalf("%s left edge %.2f != %.2f (%+v)", label, box.X, want, box)
+		}
+	}
+	sameRight := func(t *testing.T, want float32, label string, box ui.Rect) {
+		t.Helper()
+		if math.Abs(float64(box.X+box.W-want)) > 0.5 {
+			t.Fatalf("%s right edge %.2f != %.2f (%+v)", label, box.X+box.W, want, box)
+		}
+	}
+
+	for _, tc := range []struct {
+		name, appearance string
+		dark             bool
+		dot              color.RGBA
+	}{
+		{"dark", "深色", true, color.RGBA{R: 0xFF, G: 0x2D, B: 0x55, A: 0xFF}},
+		{"light", "浅色", false, color.RGBA{R: 0xC5, G: 0x18, B: 0x42, A: 0xFF}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newAppFor("简体中文", true)
+			view := render(a, tc.dark, tc.appearance)
+
+			past := find(t, view, "已播放")
+			live := find(t, view, "直播中")
+			upcoming := find(t, view, "未播放")
+			right := past.X + past.W
+			sameRight(t, right, "直播中", live)
+			sameRight(t, right, "未播放", upcoming)
+
+			// The 44-DIP time slot and 10-DIP gap put the content column at a
+			// fixed offset, and the time starts on the title's first line.
+			timeBox := find(t, view, "10:00")
+			title := find(t, view, "已播节目")
+			sameX(t, timeBox.X+44+10, "title", title)
+			if math.Abs(float64(timeBox.Y-title.Y)) > 0.5 {
+				t.Fatalf("time top %.2f != title top %.2f", timeBox.Y, title.Y)
+			}
+			// Every row's title gets the same leading edge and width.
+			for _, label := range []string{"直播节目", "待播节目"} {
+				other := find(t, view, label)
+				sameX(t, title.X, label, other)
+				if math.Abs(float64(other.W-title.W)) > 0.5 {
+					t.Fatalf("%s title width %.2f != %.2f", label, other.W, title.W)
+				}
+			}
+			sameX(t, title.X, "meta", find(t, view, "→ 11:00 · 时长：1h"))
+
+			// The live dot is painted in the status ink before its label.
+			px := view.Image().RGBAAt(
+				int(math.Round(float64(live.X-7.5))),
+				int(math.Round(float64(live.Y+live.H/2))),
+			)
+			if px != tc.dot {
+				t.Fatalf("live dot pixel %v, want %v", px, tc.dot)
+			}
+		})
+	}
+
+	t.Run("calendar-only action flushes with title", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, appearance string
+			dark             bool
+		}{
+			{"dark", "深色", true},
+			{"light", "浅色", false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				view := render(newAppFor("简体中文", false), tc.dark, tc.appearance)
+				title := find(t, view, "直播节目")
+				sameX(t, title.X, "加日历", find(t, view, "加日历"))
+			})
+		}
+	})
+
+	t.Run("translated status labels share one edge", func(t *testing.T) {
+		view := render(newAppFor("English", true), true, "深色")
+		aired := find(t, view, "Aired")
+		live := find(t, view, "Live")
+		upcoming := find(t, view, "Upcoming")
+		right := upcoming.X + upcoming.W
+		sameRight(t, right, "Aired", aired)
+		sameRight(t, right, "Live", live)
+	})
 }

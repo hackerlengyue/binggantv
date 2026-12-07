@@ -17181,6 +17181,11 @@ func (a *app) renderPlayerEPGDrawerPadded(c *ui.Context, searchHandle *ui.Handle
 			return rowTimes[indexAt(row-diagOffset)].key
 		}
 		listPadRight := max(padRight, float32(10))
+		// Every row reserves one trailing status slot wide enough for the
+		// widest localized state, so titles wrap at the same width and all
+		// three labels end flush on the same trailing edge.
+		statusSlotW := playerEPGStatusSlotWidth(c, tr)
+		liveStatusInk := playerEPGLiveStatusInk(c)
 		ui.List(c.Key("epg-programmes"), state, count).Grow(1).FillWidth().Padding(0, listPadRight, padBottom, padLeft).ItemKey(key).Rows(func(row ui.ListRow) {
 			if topDiagOpen && row.Index == 0 {
 				ui.Column(c).FillWidth().Padding(0, 0, 10, 0).Children(func() {
@@ -17248,7 +17253,7 @@ func (a *app) renderPlayerEPGDrawerPadded(c *ui.Context, searchHandle *ui.Handle
 				rowBox.BorderWidth(1, 1, 0, 1).BorderColor(tk.BorderSecondary)
 			}
 			rowBox.Children(func() {
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(10).Children(func() {
+				ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(10).Children(func() {
 					timeInk := tk.TextSecondary
 					switch {
 					case isLive:
@@ -17256,80 +17261,118 @@ func (a *app) renderPlayerEPGDrawerPadded(c *ui.Context, searchHandle *ui.Handle
 					case isPast:
 						timeInk = tk.TextDescription
 					}
-					ui.Text(c, labels.start).FontSize(13.5).FontWeight(700).Font("monospace").TextColor(timeInk).Shrink(0).SingleLine()
-					ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-						ui.Text(c, prog.Title).FontSize(13).FontWeight(600).TextColor(tk.TextHeading)
+					ui.Box(c).Width(44).Shrink(0).Children(func() {
+						ui.Text(c, labels.start).FontSize(13.5).FontWeight(700).Font("monospace").TextColor(timeInk).SingleLine()
+					})
+					ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
+						ui.Row(c).FillWidth().AlignItems(ui.Start).Gap(8).Children(func() {
+							ui.Text(c, prog.Title).FontSize(13).FontWeight(600).TextColor(tk.TextHeading).Grow(1).MinWidth(0)
+							ui.Row(c).Width(statusSlotW).Shrink(0).AlignItems(ui.Center).Justify(ui.End).Gap(5).Children(func() {
+								status := tr("未播放")
+								weight := 400
+								ink := tk.TextSecondary
+								switch {
+								case isLive:
+									status = tr("直播中")
+									weight = 600
+									ink = liveStatusInk
+									ui.Box(c).Size(5, 5).Radius(2.5).Shrink(0).Background(liveStatusInk)
+								case isPast:
+									status = tr("已播放")
+								}
+								ui.Text(c, status).FontSize(11.5).FontWeight(weight).TextColor(ink).SingleLine()
+							})
+						})
 						if labels.meta != "" {
 							ui.Text(c, labels.meta).FontSize(11).TextColor(tk.TextDescription).SingleLine()
 						}
+						if prog.Desc != "" {
+							ui.Text(c, prog.Desc).FontSize(11).TextColor(tk.TextDescription)
+						}
+						hasCatchupActions := canCatchup && !prog.Start.IsZero() && !prog.Start.After(now)
+						hasCalAction := !isPast && !prog.Start.IsZero() && strings.TrimSpace(prog.Title) != ""
+						if hasCatchupActions || hasCalAction {
+							ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
+								if hasCatchupActions {
+									if action.Button(c.Key("epg-replay-"+rowKey), tr("回看"), action.ButtonProps{
+										Variant: action.Filled,
+										Size:    theme.Small,
+									}).Clicked() {
+										if a.startCatchupPlaybackWithEffectiveStop(prog, effStop) {
+											a.noteLaunchIntent()
+										}
+									}
+									if action.Button(c.Key("epg-copy-"+rowKey), tr("拷贝"), action.ButtonProps{
+										Variant: action.Text,
+										Size:    theme.Small,
+									}).Tooltip(tr("拷贝回看链接")).Clicked() {
+										if u, ok := lookBackProgram(prog, effStop).CatchupURL(activeCh, cfgCatchup, cfgSource, a.settings.lookBackReplacePLTV); ok {
+											a.copyToClipboard(c, u, "已拷贝回看链接")
+										}
+									}
+								}
+								if hasCalAction {
+									// A calendar-only row flushes its label with the
+									// title and meta lines; beside 回看/拷贝 it keeps
+									// its hover padding.
+									padRight, padLeft := float32(6), float32(0)
+									if c.Direction() == ui.RightToLeft {
+										padRight, padLeft = 0, 6
+									}
+									if hasCatchupActions {
+										padRight, padLeft = 6, 6
+									}
+									calBtn := ui.ButtonBase(c.Key("epg-cal-"+rowKey)).Padding(2, padRight, 2, padLeft).Radius(5).
+										Cursor(ui.CursorPointer).Label(tr("加日历")).Tooltip(tr("添加到系统日历提醒"))
+									if calBtn.Hovered() {
+										calBtn.Background(tk.FillTertiary)
+									}
+									calBtn.Children(func() {
+										ui.Text(c, tr("加日历")).FontSize(11).TextColor(tk.TextDescription)
+									})
+									calBtn.OnClick(func() {
+										chName := ""
+										if activeCh != nil {
+											chName = activeCh.Name()
+										} else if a.player.channel != nil {
+											chName = a.player.channel.Name()
+										}
+										a.addEPGProgrammeToCalendarAsync(chName, prog, effStop)
+									})
+								}
+							})
+						}
 					})
-					switch {
-					case isLive:
-						ui.Box(c).Padding(3, 8).Radius(6).Background(tk.FillTertiary).Shrink(0).Children(func() {
-							ui.Text(c, tr("直播中")).FontSize(11).FontWeight(600).TextColor(tk.TextSecondary).SingleLine()
-						})
-					case isPast:
-						ui.Text(c, tr("已播放")).FontSize(11.5).TextColor(tk.TextDescription).Shrink(0).SingleLine()
-					default:
-						ui.Text(c, tr("未播放")).FontSize(11.5).TextColor(tk.TextDescription).Shrink(0).SingleLine()
-					}
 				})
-				if prog.Desc != "" {
-					ui.Row(c).FillWidth().Children(func() {
-						ui.Box(c).Width(52).Shrink(0)
-						ui.Text(c, prog.Desc).FontSize(11).TextColor(tk.TextDescription).Grow(1).MinWidth(0)
-					})
-				}
-				hasCatchupActions := canCatchup && !prog.Start.IsZero() && !prog.Start.After(now)
-				hasCalAction := !isPast && !prog.Start.IsZero() && strings.TrimSpace(prog.Title) != ""
-				if hasCatchupActions || hasCalAction {
-					ui.Row(c).FillWidth().Children(func() {
-						ui.Box(c).Width(52).Shrink(0)
-						ui.Row(c).Grow(1).MinWidth(0).AlignItems(ui.Center).Gap(6).Wrap().Children(func() {
-							if hasCatchupActions {
-								if action.Button(c.Key("epg-replay-"+rowKey), tr("回看"), action.ButtonProps{
-									Variant: action.Filled,
-									Size:    theme.Small,
-								}).Clicked() {
-									if a.startCatchupPlaybackWithEffectiveStop(prog, effStop) {
-										a.noteLaunchIntent()
-									}
-								}
-								if action.Button(c.Key("epg-copy-"+rowKey), tr("拷贝"), action.ButtonProps{
-									Variant: action.Text,
-									Size:    theme.Small,
-								}).Tooltip(tr("拷贝回看链接")).Clicked() {
-									if u, ok := lookBackProgram(prog, effStop).CatchupURL(activeCh, cfgCatchup, cfgSource, a.settings.lookBackReplacePLTV); ok {
-										a.copyToClipboard(c, u, "已拷贝回看链接")
-									}
-								}
-							}
-							if hasCalAction {
-								calBtn := ui.ButtonBase(c.Key("epg-cal-"+rowKey)).Padding(2, 6).Radius(5).
-									Cursor(ui.CursorPointer).Label(tr("加日历")).Tooltip(tr("添加到系统日历提醒"))
-								if calBtn.Hovered() {
-									calBtn.Background(tk.FillTertiary)
-								}
-								calBtn.Children(func() {
-									ui.Text(c, tr("加日历")).FontSize(11).TextColor(tk.TextDescription)
-								})
-								calBtn.OnClick(func() {
-									chName := ""
-									if activeCh != nil {
-										chName = activeCh.Name()
-									} else if a.player.channel != nil {
-										chName = a.player.channel.Name()
-									}
-									a.addEPGProgrammeToCalendarAsync(chName, prog, effStop)
-								})
-							}
-						})
-					})
-				}
 			})
 		})
 
 	})
+}
+
+// playerEPGStatusSlotWidth returns the width every programme row reserves for
+// its trailing status label: wide enough for the widest of the three localized
+// states, so titles share one available width and every status ends flush on
+// the same trailing edge.
+func playerEPGStatusSlotWidth(c *ui.Context, tr func(string) string) float32 {
+	measure := func(label string, weight int) float32 {
+		w, _ := c.MeasureText(0, ui.Span{Text: label, Size: 11.5, Weight: weight})
+		return w
+	}
+	// The live state adds a 5-DIP dot and a 5-DIP gap before its label.
+	live := measure(tr("直播中"), 600) + 10
+	past := measure(tr("已播放"), 400)
+	upcoming := measure(tr("未播放"), 400)
+	return float32(math.Ceil(float64(max(live, past, upcoming))))
+}
+
+// playerEPGLiveStatusInk is the "直播中" color that stays legible on the row
+// background in both appearances: coral in dark, a deeper crimson in light.
+func playerEPGLiveStatusInk(c *ui.Context) ui.Color {
+	if c.Theme().Dark {
+		return aptvCoral
+	}
+	return ui.Hex("#C51842")
 }
 
 func (ex *playerExtraState) filteredEPGProgrammeIndices(day string, progs []epg.Programme, dayIndices []int, allRows bool, query string) []int {
