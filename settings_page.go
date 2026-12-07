@@ -6117,6 +6117,9 @@ func (a *app) renderAPTVSettingsVideo(c *ui.Context) {
 		lobeSettingsRow(c, tr("默认画面比例"), tr("打开频道时默认使用的画面缩放比例"), true, func() {
 			lobeSelectTranslated(c, "set-aspect", &a.settings.defaultAspect, []string{"自动", "16:9", "铺满", "4:3"}, tr, 164, false)
 		})
+		// The switch only records the preference; the settings window's end-of-frame
+		// diff persists it and the player applies it on the next channel switch.
+		lobeSettingsSwitchRow(c, "set-auto-fit-window", tr("按视频比例调整窗口"), tr("关闭时保持默认或上次窗口大小不变，开启后切换频道按视频比例调整高度"), &a.settings.autoFitPlayerWindow, true)
 		lobeSettingsRow(c, tr("播放器滚轮行为"), tr("在播放画面上滚动滚轮时的操作"), true, func() {
 			lobeSelectOptions(c.Key("set-wheel-mode"), &a.settings.mouseWheelMode, []field.SelectOption{
 				{Value: "volume", Label: tr("调节音量")},
