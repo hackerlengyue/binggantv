@@ -78,7 +78,7 @@ func TestFullScanModalEndToEnd(t *testing.T) {
 	a.scanConcurrency = 3
 	a.scanTimeout = 3
 
-	tt := ui.NewTester(a.view, 1080, 720)
+	tt := newUITester(t, a.view, 1080, 720)
 	if !tt.HasText("将展开 3 个候选地址") {
 		t.Fatalf("expected candidate count hint, texts=%q", tt.Texts())
 	}
@@ -169,7 +169,7 @@ func TestPlayerEPGCatchupFusionAndSubtitleOverlay(t *testing.T) {
 
 	a.player.drawerOpen = true
 	a.player.drawerTab = 1
-	pt := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+	pt := newUITester(t, func() { a.playerView(nil) }, 960, 560)
 	if !pt.HasText("新闻联播") || !pt.HasText("直播中") || !pt.HasText("回看") {
 		t.Fatalf("expected live EPG programme & catchup button, texts=%q", pt.Texts())
 	}
@@ -257,7 +257,7 @@ func TestChannelManagementCategoriesBatchOrderRecentlyAndDeepLink(t *testing.T) 
 
 	// 1. Category ban hides banned category channels everywhere on Channels page.
 	a.toggleBanCategory(a.findConfigByID("cfg-a"), "体育")
-	tt := ui.NewTester(a.view, 1080, 720)
+	tt := newUITester(t, a.view, 1080, 720)
 	if tt.HasText("体育1") {
 		t.Fatalf("expected banned category channel 体育1 hidden from Channels page, texts=%q", tt.Texts())
 	}
@@ -392,7 +392,7 @@ func TestSettingsProxyCRUDUAExpressionCacheClearAndI18n(t *testing.T) {
 
 	// 3. Settings Cache Clear buttons & Language switch (i18n).
 	a.settingsCategoryID = "cache"
-	stView := ui.NewTester(a.settingsWindowView, 860, 620)
+	stView := newUITester(t, a.settingsWindowView, 860, 620)
 	if err := stView.Click("清除预览图缓存"); err != nil {
 		t.Fatalf("click clear preview cache: %v", err)
 	}
@@ -404,7 +404,7 @@ func TestSettingsProxyCRUDUAExpressionCacheClearAndI18n(t *testing.T) {
 	}
 
 	a.settings.language = "English"
-	ttMain := ui.NewTester(a.view, 1080, 720)
+	ttMain := newUITester(t, a.view, 1080, 720)
 	if !ttMain.HasText("Channels") || !ttMain.HasText("Favorites") || !ttMain.HasText("Configs") || !ttMain.HasText("Settings") {
 		t.Fatalf("expected English sidebar labels after language switch, texts=%q", ttMain.Texts())
 	}
@@ -906,7 +906,7 @@ func TestReadOnlyListURLLabelsRedactCredentials(t *testing.T) {
 	// 1. Quick Play history row (and verify Fill keeps full URL).
 	a := newApp()
 	a.quickPlayHistory = []quickPlayRecord{{ID: "qp-1", Name: "Secret Stream", URL: secretURL}}
-	qp := ui.NewTester(a.quickPlayWindowView, 900, 600)
+	qp := newUITester(t, a.quickPlayWindowView, 900, 600)
 	qp.Frame()
 	assertRedacted("quickplay history", qp.Texts())
 	if err := qp.Click("填入"); err != nil {
@@ -926,7 +926,7 @@ func TestReadOnlyListURLLabelsRedactCredentials(t *testing.T) {
 	}}
 	aFav.channelModalOpen = true
 	aFav.channelModalTab = 3
-	favView := ui.NewTester(func(c *ui.Context) { aFav.renderAddChannelModal(c) }, 900, 640)
+	favView := newUITester(t, func() { aFav.renderAddChannelModal() }, 900, 640)
 	favView.Frame()
 	assertRedacted("add-from-favorites modal", favView.Texts())
 
@@ -941,7 +941,7 @@ func TestReadOnlyListURLLabelsRedactCredentials(t *testing.T) {
 		Reachable: true,
 		Meta:      scan.ProbeMetadata{Latency: 20 * time.Millisecond},
 	}}
-	scanView := ui.NewTester(aScan.scanWindowView, 960, 640)
+	scanView := newUITester(t, aScan.scanWindowView, 960, 640)
 	scanView.Frame()
 	assertRedacted("scan results", scanView.Texts())
 
@@ -954,7 +954,7 @@ func TestReadOnlyListURLLabelsRedactCredentials(t *testing.T) {
 	st.showSniffer = true
 	tab := st.activeTab()
 	tab.collector.Add(browser.SniffedStream{URL: secretURL, Format: "TS", MediaMode: "live"})
-	brView := ui.NewTester(aBr.browserWindowView, 1100, 720)
+	brView := newUITester(t, aBr.browserWindowView, 1100, 720)
 	brView.Frame()
 	assertRedacted("browser bookmark and sniffed stream", brView.Texts())
 }
@@ -1190,7 +1190,7 @@ func TestSearchCachesClearedOnEmptyQueryExitAndMemoryPressure(t *testing.T) {
 	a.activeTab = "search"
 	_ = a.searchProjection("cctv", false)
 	a.globalSearchQuery = ""
-	tt := ui.NewTester(a.renderSearchPage, 800, 500)
+	tt := newUITester(t, a.renderSearchPage, 800, 500)
 	tt.Frame()
 	if len(extra.searchCatalog) != 0 || extra.searchProj.valid {
 		t.Fatal("empty search query did not clear searchCatalog and searchProj")
@@ -1314,7 +1314,7 @@ func TestFilteredEmptyStateResetBatchMoveInlineErrorAndQuickPlaySubmit(t *testin
 	a := newApp()
 	a.searchQuery = "no-such-channel-xyz"
 	a.selectedFilter = "央视"
-	chView := ui.NewTester(a.renderChannelsPage, 900, 600)
+	chView := newUITester(t, a.renderChannelsPage, 900, 600)
 	chView.Frame()
 	if err := chView.Click("重置"); err != nil {
 		t.Fatalf("filtered empty channels state click 重置: %v", err)
@@ -1326,7 +1326,7 @@ func TestFilteredEmptyStateResetBatchMoveInlineErrorAndQuickPlaySubmit(t *testin
 
 	// 2. Favorites filtered empty state renders 重置 button and clears favSearchQuery.
 	a.favSearchQuery = "no-such-fav-xyz"
-	favView := ui.NewTester(a.renderFavoritesPage, 900, 600)
+	favView := newUITester(t, a.renderFavoritesPage, 900, 600)
 	favView.Frame()
 	if err := favView.Click("重置"); err != nil {
 		t.Fatalf("filtered empty favorites state click 重置: %v", err)
@@ -1343,7 +1343,7 @@ func TestFilteredEmptyStateResetBatchMoveInlineErrorAndQuickPlaySubmit(t *testin
 	a.setBatchSelected(itemSelectionID(cfg.Channels[0], false), true)
 	a.openBatchMoveDialog(cfg.ID, cfg.Channels)
 	a.batchMoveGroup = "bad,group"
-	bmView := ui.NewTester(a.renderChannelsPage, 900, 600)
+	bmView := newUITester(t, a.renderChannelsPage, 900, 600)
 	bmView.Frame()
 	if err := bmView.Click("移动"); err != nil {
 		t.Fatalf("click 移动 in modal-batch-move: %v", err)
@@ -1360,7 +1360,7 @@ func TestFilteredEmptyStateResetBatchMoveInlineErrorAndQuickPlaySubmit(t *testin
 	for _, fieldLabel := range []string{"频道名称", "User-Agent", "Referer", "HTTP 代理", "SOCKS5 代理"} {
 		aQP := newApp()
 		aQP.quickPlayURL = "not-a-valid-url" // triggers synchronous validation error on submitQuickPlayNetwork
-		qpView := ui.NewTester(aQP.quickPlayWindowView, 760, 620)
+		qpView := newUITester(t, aQP.quickPlayWindowView, 760, 620)
 		qpView.Frame()
 		if err := qpView.Click(fieldLabel); err != nil {
 			t.Fatalf("focus quick play field %q: %v", fieldLabel, err)
@@ -1375,7 +1375,7 @@ func TestFilteredEmptyStateResetBatchMoveInlineErrorAndQuickPlaySubmit(t *testin
 	// Multiline qp-headers must NOT submit on plain Enter.
 	aQPHeaders := newApp()
 	aQPHeaders.quickPlayURL = "not-a-valid-url"
-	qpHView := ui.NewTester(aQPHeaders.quickPlayWindowView, 760, 620)
+	qpHView := newUITester(t, aQPHeaders.quickPlayWindowView, 760, 620)
 	qpHView.Frame()
 	if err := qpHView.Click("HTTP 请求头"); err != nil {
 		t.Fatalf("focus qp-headers: %v", err)
@@ -1710,7 +1710,7 @@ func TestHomeSortFilterToolbarMenuAndEmptyStateClear(t *testing.T) {
 	a.activeConfigID = cfg.ID
 	a.activeTab = "home"
 
-	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 	tt.Frame()
 
 	// Open 排序与筛选 menu and enable 仅看可用 (no probes yet -> 0 matches).
@@ -1837,7 +1837,7 @@ func TestGlobalSearchScopeSwitcherAndHistoryPersistence(t *testing.T) {
 	a.activeTab = "search"
 	a.globalSearchQuery = ""
 
-	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 	tt.Frame()
 
 	// Empty search page displays recent search pills.
@@ -2118,7 +2118,7 @@ func TestHomeMoveGroupUsesSelectionAtDialogOpen(t *testing.T) {
 	a.pagesExtra().homeFilterMask = homeFilterReachable
 	a.settings.language = "简体中文"
 	a.previewMgr.SetLatency(a.channelProbeCacheKey(cfg, cfg.Channels[0]), preview.LatencyEntry{Reachable: true, DelayMs: 10})
-	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 	tt.Frame()
 	if err := tt.Click("移动分组..."); err != nil {
 		t.Fatal(err)
@@ -2150,9 +2150,9 @@ func TestHomeContextMenuReorderGuard(t *testing.T) {
 	a.activeConfigID, a.activeTab = cfg.ID, "home"
 	id := cfg.Channels[0].EntryID()
 	extra := a.pagesExtra()
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Button(c.Key("channel-menu"), "Open menu").Menu(func(m *ui.Menu) {
-			a.buildChannelMenu(c, m, cfg.ID, cfg.Channels[0], cfg.Channels, 0, false)
+	tt := newUITester(t, func() {
+		ui.Button("Open menu").Key("channel-menu").Menu(func(m *ui.Menu) {
+			a.buildChannelMenu(m, cfg.ID, cfg.Channels[0], cfg.Channels, 0, false)
 		})
 	}, 800, 600)
 	for _, tc := range []struct {
@@ -2242,7 +2242,7 @@ func TestChannelPinCategoryOrderRecentDeleteAndFavoritesGrouping(t *testing.T) {
 	}
 	// Exercise renderCategoryManageModal UI across frames.
 	a.openCategoryManageModal(live)
-	tt := ui.NewTester(a.view, 1080, 720)
+	tt := newUITester(t, a.view, 1080, 720)
 	tt.Frame()
 	if !tt.HasText("频道分类") || !tt.HasText("体育") {
 		t.Fatalf("expected category manage modal rendered, texts=%q", tt.Texts())
@@ -2509,7 +2509,7 @@ func TestFavoriteGroupModalGuardsCleanupAndRestoreProtection(t *testing.T) {
 	}
 
 	// Cmd+1 must be blocked while favGroupModalOpen is open.
-	tt := ui.NewTester(a.view, 1080, 720)
+	tt := newUITester(t, a.view, 1080, 720)
 	tt.Frame()
 	tt.Key(ui.Cmd, ui.Key1)
 	tt.Frame()
@@ -2645,7 +2645,7 @@ func TestFavoriteGroupPopoverSearchEnterAndDistinctKeys(t *testing.T) {
 	}
 
 	a.activeTab = "favorites"
-	tt := ui.NewTester(a.view, 1080, 720)
+	tt := newUITester(t, a.view, 1080, 720)
 	tt.Frame()
 	if err := tt.Click("收藏分组筛选"); err != nil {
 		t.Fatalf("Click 收藏分组筛选: %v", err)
@@ -2701,7 +2701,7 @@ func TestFavoriteGroupModalChipsScrollKeepsFooterVisible(t *testing.T) {
 
 	a.activeTab = "favorites"
 	a.openFavoriteGroupModal(a.favorites[0].Key)
-	tt := ui.NewTester(a.view, minWindowWidth, minWindowHeight)
+	tt := newUITester(t, a.view, minWindowWidth, minWindowHeight)
 	tt.Frame()
 
 	cancelRect, okCancel := tt.Find("取消")

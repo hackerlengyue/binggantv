@@ -816,7 +816,7 @@ func (m *windowManager) handleNativeThemeUpdated() {
 		return
 	}
 	m.applyThemeChrome()
-	m.invalidateScope(winScopeAll)
+	m.app.publishUI(changeAppearance)
 }
 
 func (m *windowManager) handleNativeLocaleChanged(locale string) {
@@ -847,7 +847,7 @@ func (m *windowManager) handleNativeMemoryWarning() {
 			return
 		}
 		m.app.trimDesktopMemoryCaches()
-		m.invalidateScope(winScopeMain | winScopePlayer)
+		m.app.publishUI(changeCatalog | changeCatalogCards | changeAppearance)
 	})
 }
 
@@ -1141,7 +1141,7 @@ func (a *app) recordRecentFiles(ctx context.Context, paths []string, scope windo
 				valid = append(valid, clean)
 			}
 		}
-		a.dispatchTo(scope, func() {
+		a.dispatchUI(0, func() {
 			if ctx.Err() == nil {
 				for _, p := range valid {
 					publishRecentDocument(p)
@@ -1278,7 +1278,7 @@ func (m *windowManager) withDroppedFiles(scope windowScope, paths []string, rout
 	runFileMetadata(ctx, func() {
 		files := filterDroppedFiles(ctx, paths, os.Stat)
 		if len(files) != 0 && ctx.Err() == nil {
-			m.app.dispatchTo(scope, func() { apply(files) })
+			m.app.dispatchUI(0, func() { apply(files) })
 		}
 	})
 }

@@ -5,8 +5,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/egoist/mygo/ui"
-
 	"binggantv/internal/epg"
 	"binggantv/internal/i18n"
 	"binggantv/internal/model"
@@ -106,7 +104,7 @@ func BenchmarkAppSettingsLanguageFrame(b *testing.B) {
 	a := newApp()
 	a.settings.language = i18n.FollowSystem
 	a.settingsCategoryID = "language"
-	tester := ui.NewTester(a.settingsWindowView, 820, 660)
+	tester := newUITester(b, a.settingsWindowView, 820, 660)
 	tester.Frame()
 	b.ReportAllocs()
 	for b.Loop() {
@@ -183,7 +181,7 @@ func BenchmarkAppRound2ConfigCenter(b *testing.B) {
 		cfg.Title = "Regional Channels " + strconv.Itoa(i)
 	}
 	a.cfgSearchQuery = "CHANNELS 99"
-	tester := ui.NewTester(a.renderConfigsPage, 820, 660)
+	tester := newUITester(b, a.renderConfigsPage, 820, 660)
 	tester.Frame()
 	b.ReportAllocs()
 	for b.Loop() {
@@ -223,7 +221,7 @@ func BenchmarkAppRound2EPGDrawer(b *testing.B) {
 		result.Programs[i] = epg.Programme{Start: begin, Stop: begin.Add(15 * time.Minute), Title: "Programme " + strconv.Itoa(i)}
 	}
 	a.player.epgResult = result
-	tester := ui.NewTester(a.renderPlayerEPGDrawer, 480, 660)
+	tester := newUITester(b, a.renderPlayerEPGDrawer, 480, 660)
 	tester.Frame()
 	b.ReportAllocs()
 	for b.Loop() {
@@ -283,8 +281,8 @@ func BenchmarkAppRound2SubtitleOverlay(b *testing.B) {
 		start := time.Duration(i) * time.Second
 		a.player.subCues[i] = subtitle.Cue{Start: start, End: start + time.Second/2, Text: "Caption"}
 	}
-	tester := ui.NewTester(func(c *ui.Context) {
-		a.renderPlayerSubtitleOverlay(c, 5000*time.Second, false)
+	tester := newUITester(b, func() {
+		a.renderPlayerSubtitleOverlay(5000*time.Second, false)
 	}, 820, 660)
 	tester.Frame()
 	b.ReportAllocs()
@@ -294,15 +292,15 @@ func BenchmarkAppRound2SubtitleOverlay(b *testing.B) {
 }
 
 func BenchmarkAppRound2BrowserTabBar(b *testing.B) {
-	a := &app{}
-	st := &browserWindowState{activeTabID: "0"}
+	a := newApp()
+	a.settings.language = "English"
+	b.Cleanup(a.closeBrowserRuntime)
+	st := a.browserState()
 	for i := range 8 {
 		st.tabs = append(st.tabs, &browserTab{id: strconv.Itoa(i), title: "Browser Tab " + strconv.Itoa(i)})
 	}
-	tr := i18n.Translator("English")
-	tester := ui.NewTester(func(c *ui.Context) {
-		a.renderBrowserTabBar(c, st, lobeTokens(c), tr)
-	}, 1024, 660)
+	st.activeTabID = "0"
+	tester := newUITester(b, a.browserWindowView, 1024, 660)
 	tester.Frame()
 	b.ReportAllocs()
 	for b.Loop() {
@@ -316,8 +314,8 @@ func BenchmarkAppRound2ConfigSwitches(b *testing.B) {
 	a.settings.language = i18n.FollowSystem
 	autoRefresh, noPreview, autoPreview, hideDelay, hideLogo, hideGroup := true, false, true, false, false, false
 	minutes := float64(60)
-	tester := ui.NewTester(func(c *ui.Context) {
-		a.renderConfigDisplaySwitches(c, "bench", true, &autoRefresh, &minutes, true,
+	tester := newUITester(b, func() {
+		a.renderConfigDisplaySwitches("bench", true, &autoRefresh, &minutes, true,
 			&noPreview, &autoPreview, true, &hideDelay, &hideLogo, &hideGroup, false)
 	}, 820, 660)
 	tester.Frame()
@@ -329,16 +327,15 @@ func BenchmarkAppRound2ConfigSwitches(b *testing.B) {
 
 func BenchmarkAppRound2SplitTiles(b *testing.B) {
 	b.Setenv("LC_ALL", "en_US.UTF-8")
-	a := &app{}
-	a.settings.language = i18n.FollowSystem
-	st := &splitWindowState{layoutMode: splitLayoutGrid}
+	a := newApp()
+	a.settings.language = "English"
+	st := a.splitState()
+	st.layoutMode = splitLayoutGrid
 	st.slots[1].channel = &model.Channel{model.KeyName: "Ready"}
 	st.slots[1].title = "Ready"
 	st.slots[2].channel = &model.Channel{model.KeyName: "Failed"}
 	st.slots[2].errMsg = "Connection lost"
-	tester := ui.NewTester(func(c *ui.Context) {
-		a.renderSplitSurface(c, st)
-	}, 960, 660)
+	tester := newUITester(b, a.splitWindowView, 960, 660)
 	tester.Frame()
 	b.ReportAllocs()
 	for b.Loop() {
@@ -426,7 +423,7 @@ func TestRound2EPGLabelsFollowLiveLocale(t *testing.T) {
 	a.player.epgResult = &epg.LookupResult{Programs: []epg.Programme{
 		{Title: "Midday", Start: start, Stop: start.Add(time.Hour)},
 	}}
-	tester := ui.NewTester(a.renderPlayerEPGDrawer, 480, 660)
+	tester := newUITester(t, a.renderPlayerEPGDrawer, 480, 660)
 	for _, tc := range []struct {
 		locale string
 		lang   i18n.Lang

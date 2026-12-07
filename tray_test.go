@@ -706,7 +706,7 @@ func TestTrayToggleReportsUnavailableAdapter(t *testing.T) {
 	defer unregisterWindowManager(a)
 	defer wm.destroyTray()
 
-	tt := ui.NewTester(a.settingsWindowView, 1100, 1300)
+	tt := newUITester(t, a.settingsWindowView, 1100, 1300)
 	settingsPageClick(t, tt, "显示系统托盘图标")
 	if !a.settings.showTrayIcon || a.isSettingsTrayLive() || len(a.scopedNotices) != 1 {
 		t.Fatalf("unexpected tray state after failure: %v", a.scopedNotices)
@@ -715,7 +715,7 @@ func TestTrayToggleReportsUnavailableAdapter(t *testing.T) {
 		t.Fatalf("incorrect tray feedback: %+v", n)
 	}
 	if rect, ok := tt.Find("关闭窗口时最小化到托盘"); ok {
-		tt.ClickAt(rect.X+rect.W/2, rect.Y+rect.H/2)
+		tt.ClickAt(ui.Point{X: rect.X + rect.W/2, Y: rect.Y + rect.H/2})
 	}
 	if a.settings.minimizeToTray {
 		t.Fatal("close-to-tray toggled with no live adapter")

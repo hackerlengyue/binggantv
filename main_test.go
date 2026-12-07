@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/ncruces/go-sqlite3"
 
@@ -128,7 +129,7 @@ func TestDesktopLayoutNavigationAndNativeSidebar(t *testing.T) {
 	a.setWindowHooks(windowHooks{
 		openSettings: func() { settingsOpened = true },
 	})
-	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 
 	if !tt.HasText("默认配置") || !tt.HasText("示例项目 1") {
 		t.Fatalf("expected home grid layout initially, texts: %q", tt.Texts())
@@ -171,7 +172,7 @@ func TestSidebarKeyboardNavigationWithoutSettingsTrap(t *testing.T) {
 	a.setWindowHooks(windowHooks{
 		openSettings: func() { settingsOpens++ },
 	})
-	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 
 	// Focus sidebar by clicking 频道, then step down through every item including configs.
 	if err := tt.Click("频道"); err != nil {
@@ -236,13 +237,16 @@ func TestSidebarTypographyUnifiedNavigation(t *testing.T) {
 		return float32(maxX - minX + 1), float32(maxY - minY + 1)
 	}
 	type refMetrics struct{ lineH, inkW, inkH float32 }
-	ref := func(text string, size float32, bg, fg ui.Color) refMetrics {
+	refApp := newApp()
+	refApp.settings.language = "简体中文"
+	refApp.settings.appearance = "浅色"
+	ref := func(text string, size float32, bg, fg s.Color) refMetrics {
 		t.Helper()
-		v := ui.NewTester(func(c *ui.Context) {
-			_ = applyAPTVTheme(c, false, "浅色", "简体中文")
-			c.Root().Background(bg)
-			ui.Text(c, text).FontSize(size).FontWeight(sidebarNavWeightIdle).TextColor(fg).SingleLine()
-		}, 240, 80)
+		v := newUITester(t, refApp.mountWindowUI(windowMain, func(w *windowSignals) {
+			applyAPTVTheme(w, false)
+			ui.Current().Root().Style(s.Background(bg))
+			ui.Text(text).Style(s.FontSize(size), s.FontWeight(s.Weight(sidebarNavWeightIdle)), s.TextColor(fg), s.SingleLine(true))
+		}), 240, 80)
 		v.Frame()
 		r, ok := v.Find(text)
 		if !ok {
@@ -267,7 +271,7 @@ func TestSidebarTypographyUnifiedNavigation(t *testing.T) {
 	a.settings.language = "简体中文"
 	a.settings.appearance = "浅色"
 	a.activeTab = "favorites" // 频道 idle: its ink must match the plain-text reference
-	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 	tt.Frame()
 	// Every main sidebar row, including a 我的配置 row, shares the 13px line.
 	for _, label := range []string{"频道", "收藏", "配置", "搜索", "示例配置 A"} {
@@ -309,7 +313,7 @@ func TestSidebarTypographyUnifiedNavigation(t *testing.T) {
 	// Settings rail rows name their ButtonBase too, so Find returns the row:
 	// crop past the 24px icon badge to the title ink.
 	a.settingsCategoryID = "general" // 频道 is an idle rail row here
-	st := ui.NewTester(a.settingsWindowView, 820, 660)
+	st := newUITester(t, a.settingsWindowView, 820, 660)
 	st.Frame()
 	rail, ok := st.Find("频道")
 	if !ok {
@@ -327,7 +331,7 @@ func TestSidebarTypographySettingsLauncherKeepsSelection(t *testing.T) {
 	a.settings.language = "简体中文"
 	opens := 0
 	a.setWindowHooks(windowHooks{openSettings: func() { opens++ }})
-	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 
 	if err := tt.Click("收藏"); err != nil {
 		t.Fatalf("click 收藏: %v", err)
@@ -350,7 +354,7 @@ func TestSidebarTypographySettingsLauncherKeepsSelection(t *testing.T) {
 
 func TestShortcutSearchFilterAndExtraFrames(t *testing.T) {
 	a := newApp()
-	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 
 	tt.Key(ui.Cmd, ui.KeyBackslash)
 	tt.Frame()
@@ -411,7 +415,7 @@ func TestShortcutCategoryPopoverSearch(t *testing.T) {
 	a.settings.language = "简体中文"
 	a.previewPaused = true
 	a.busyMessage = "刷新中"
-	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 
 	if err := tt.Click("频道分类筛选"); err != nil {
 		t.Fatalf("open category popover: %v", err)
@@ -447,10 +451,11 @@ func TestShortcutClearsConfigEditSelectionOnTabSwitch(t *testing.T) {
 	defer a.shutdown()
 	a.settings.language = "简体中文"
 	a.activeTab = "configs"
-	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 	selectConfig := func() {
 		a.configsEditMode = true
 		a.configsEditSelected["cfg-3"] = true
+		a.publishUI(changeCatalog)
 		tt.Frame()
 	}
 	selectConfig()
@@ -473,7 +478,7 @@ func TestRoundMainToolbarMenuWithoutChannels(t *testing.T) {
 	defer a.shutdown()
 	a.settings.language = "简体中文"
 	a.activeConfigID = ""
-	tt := ui.NewTester(a.view, minWindowWidth, minWindowHeight)
+	tt := newUITester(t, a.view, minWindowWidth, minWindowHeight)
 
 	if err := tt.Click("更多操作"); err != nil {
 		t.Fatalf("open toolbar menu without a config: %v", err)
@@ -484,6 +489,7 @@ func TestRoundMainToolbarMenuWithoutChannels(t *testing.T) {
 	tt.CloseMenu()
 	a.activeConfigID = "cfg-3"
 	a.activeConfig().Channels = nil
+	a.publishUI(changeNavigation | changeCatalog)
 	tt.Frame()
 	if err := tt.Click("更多操作"); err != nil {
 		t.Fatalf("open toolbar menu for empty config: %v", err)
@@ -564,8 +570,7 @@ func TestRefreshAllHomePreviews(t *testing.T) {
 	cfg.BanCategoryList = []string{"Hidden"}
 	a.selectedFilter = "Live"
 	a.searchQuery = "  NEWS  "
-	redraws := 0
-	a.invalidateAllFn = func() { redraws++ }
+	revBefore := maskRevisions(a.ensureRevisionSignal().Peek(), changeCatalogCards)
 
 	key := a.channelProbeCacheKey(cfg, cached)
 	img := seedPreviewRefreshTest(t, a, key)
@@ -575,6 +580,10 @@ func TestRefreshAllHomePreviews(t *testing.T) {
 	a.refreshAllPreviewsForActive()
 
 	armed := a.pagesExtra().manualPreviewKeys
+	redraws := 0
+	if maskRevisions(a.ensureRevisionSignal().Peek(), changeCatalogCards) != revBefore {
+		redraws = 1
+	}
 	if _, ok := armed[key]; !ok || len(armed) != 1 || a.previewPaused || redraws != 1 {
 		t.Fatalf("armed = %v, paused = %v, redraws = %d", armed, a.previewPaused, redraws)
 	}
@@ -830,7 +839,8 @@ func TestManualPreviewRefreshRetriesDroppedCapture(t *testing.T) {
 			// Count only the target's UI completion. The unsupported transport
 			// returns deterministically without running FFmpeg or using a network.
 			completions := make(chan func(), 1)
-			a.dispatchScopedFn = func(_ windowScope, fn func()) { completions <- fn }
+			a.dispatchUIFn = func(_ uiChange, fn func()) { completions <- fn }
+			a.dispatchUIQuietFn = func(fn func() uiChange) { completions <- func() { _ = fn() } }
 			request()
 			if evict {
 				if busy, _ := mgr.IsPendingOrCooling(key); !busy {
@@ -909,11 +919,13 @@ func TestManualPreviewRefreshIgnoresOlderCompletion(t *testing.T) {
 	a.refreshAllPreviewsForActive()
 
 	completions := make(chan func(), 1)
-	a.dispatchScopedFn = func(_ windowScope, fn func()) { completions <- fn }
+	a.dispatchUIFn = func(_ uiChange, fn func()) { completions <- fn }
+	a.dispatchUIQuietFn = func(fn func() uiChange) { completions <- func() { _ = fn() } }
 	a.requestChannelPreviewAndLatencyKeyed(cfg, ch, key, false, false)
 	waitPreviewRefreshTest(t, a)
 
-	a.dispatchScopedFn = nil
+	a.dispatchUIFn = nil
+	a.dispatchUIQuietFn = nil
 	a.refreshAllPreviewsForActive()
 	select {
 	case complete := <-completions:
@@ -951,11 +963,13 @@ func TestRefreshFavoritesPreviews(t *testing.T) {
 	}
 	a.enableAutoProbes = true
 	completions := make(chan func(), 1)
-	a.dispatchScopedFn = func(_ windowScope, fn func()) { completions <- fn }
-	ui.NewTester(a.renderFavoritesPage, fallbackWindowWidth, fallbackWindowHeight).Frame()
+	a.dispatchUIFn = func(_ uiChange, fn func()) { completions <- fn }
+	a.dispatchUIQuietFn = func(fn func() uiChange) { completions <- func() { _ = fn() } }
+	newUITester(t, a.renderFavoritesPage, fallbackWindowWidth, fallbackWindowHeight).Frame()
 	waitPreviewRefreshTest(t, a)
 	a.enableAutoProbes = false
-	a.dispatchScopedFn = nil
+	a.dispatchUIFn = nil
+	a.dispatchUIQuietFn = nil
 	select {
 	case complete := <-completions:
 		complete()
@@ -995,7 +1009,9 @@ func TestRefreshFavoritesPreviews(t *testing.T) {
 func TestFavoritesPreviewRefreshMenu(t *testing.T) {
 	a, _ := newPreviewRefreshTestApp(t)
 	a.activeTab = "favorites"
-	tester := ui.NewTester(a.renderFavoritesToolbar, fallbackWindowWidth, 100)
+	tester := newMainShellTester(t, a, fallbackWindowWidth, 100, func(w *windowSignals, shell *mainShell) {
+		a.renderFavoritesToolbar(w, shell, func(key string) string { return i18n.T(a.settings.language, key) })
+	})
 	if err := tester.Click("更多操作"); err != nil {
 		t.Fatal(err)
 	}
@@ -1032,7 +1048,7 @@ func TestPreviewRefreshBatchActions(t *testing.T) {
 			a.activeTab, a.batchSelectMode = tab, true
 			a.searchQuery, a.favSearchQuery = "News", "News"
 
-			var view func(*ui.Context)
+			var view func()
 			favorites := tab == "favorites"
 			if favorites {
 				for _, ch := range cfg.Channels {
@@ -1043,7 +1059,7 @@ func TestPreviewRefreshBatchActions(t *testing.T) {
 			} else {
 				view = a.renderChannelsPage
 			}
-			tester := ui.NewTester(view, fallbackWindowWidth, fallbackWindowHeight)
+			tester := newUITester(t, view, fallbackWindowWidth, fallbackWindowHeight)
 			_ = tester.Click("刷新预览图")
 			if !a.previewPaused || len(a.pendingToasts) != 0 {
 				t.Fatal("batch refresh was enabled without a listed selection")
@@ -1068,12 +1084,12 @@ func TestRoundMainToolbarRefreshTooltip(t *testing.T) {
 	a := newApp()
 	defer a.shutdown()
 	a.settings.language = "简体中文"
-	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 	refresh, ok := tt.Find("刷新")
 	if !ok {
 		t.Fatal("missing refresh button")
 	}
-	tt.Move(refresh.X+refresh.W/2, refresh.Y+refresh.H/2)
+	tt.MoveTo(ui.Point{X: refresh.X + refresh.W/2, Y: refresh.Y + refresh.H/2})
 	tt.Advance(time.Second)
 	refreshLabels := 0
 	for _, label := range tt.Texts() {
@@ -1089,7 +1105,7 @@ func TestRoundMainToolbarRefreshTooltip(t *testing.T) {
 func TestRoundMainToastCanBeClosed(t *testing.T) {
 	a := newApp()
 	defer a.shutdown()
-	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 	tt.SetLocale("en")
 	a.setInfoNotice("Main window notice")
 	tt.Frame()
@@ -1109,7 +1125,7 @@ func TestRoundMainToastCanBeClosed(t *testing.T) {
 func TestCrossPlatformTitleBarAndMinimumWidthBounds(t *testing.T) {
 	aMac := newApp()
 	aMac.settings.language = "简体中文"
-	ttMac := ui.NewTester(aMac.view, 1080, 680)
+	ttMac := newUITester(t, aMac.view, 1080, 680)
 	ttMac.SetTitleBar(ui.TitleBar{Height: 52, Left: 78, Bottom: 33})
 	ttMac.Frame()
 
@@ -1131,7 +1147,7 @@ func TestCrossPlatformTitleBarAndMinimumWidthBounds(t *testing.T) {
 	aMin.sidebarWidth = maxSidebarWidth
 	aMin.configs[2].Title = "这是一个非常非常长的直播源订阅配置名称用来验证最小窗口宽度不挤出按钮"
 	aMin.busyMessage = "正在刷新「这是一个非常非常长的直播源订阅配置名称用来验证最小窗口宽度不挤出按钮」..."
-	ttMin := ui.NewTester(aMin.view, minWindowWidth, minWindowHeight)
+	ttMin := newUITester(t, aMin.view, minWindowWidth, minWindowHeight)
 	ttMin.SetTitleBar(ui.TitleBar{Height: 48, Right: 138, Bottom: 48})
 	ttMin.Frame()
 
@@ -1167,7 +1183,7 @@ func TestCrossPlatformTitleBarAndMinimumWidthBounds(t *testing.T) {
 	// Minimum supported player window width (640 DIP) on Windows with drawer open (bar.Right = 138).
 	aMin.openChannelInPlayer(aMin.configs[2].Channels[0], aMin.configs[2].Channels, 0)
 	aMin.player.drawerOpen = true
-	ptWin := ui.NewTester(func(c *ui.Context) { aMin.playerView(c, nil) }, 640, 400)
+	ptWin := newUITester(t, func() { aMin.playerView(nil) }, 640, 400)
 	ptWin.SetTitleBar(ui.TitleBar{Height: 48, Right: 138, Bottom: 48})
 	ptWin.Frame()
 
@@ -1204,7 +1220,7 @@ func TestAPTVExactEmptyStatesQuickPlaySettingsAndPlayer(t *testing.T) {
 	st := openMemoryStore(t)
 	a := newAppWithStore(st)
 	a.settings.language = "简体中文"
-	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 
 	// 1. Home empty state.
 	if !tt.HasText("频道列表") || !tt.HasText("共 0 个频道") || !tt.HasText("请先添加并应用一个配置") || !tt.HasText("如何开始?") {
@@ -1249,7 +1265,7 @@ func TestAPTVExactEmptyStatesQuickPlaySettingsAndPlayer(t *testing.T) {
 	}
 
 	// 5. Independent Quick Play window.
-	qt := ui.NewTester(a.quickPlayWindowView, 560, 640)
+	qt := newUITester(t, a.quickPlayWindowView, 560, 640)
 	if !qt.HasText("快速播放") || !qt.HasText("播放地址 *") || !qt.HasText("HTTP 代理") || !qt.HasText("SOCKS5 代理") || !qt.HasText("暂无播放历史") {
 		t.Fatalf("quick play network tab mismatch, texts=%q", qt.Texts())
 	}
@@ -1261,7 +1277,7 @@ func TestAPTVExactEmptyStatesQuickPlaySettingsAndPlayer(t *testing.T) {
 	}
 
 	// 6. Independent Settings window.
-	stView := ui.NewTester(a.settingsWindowView, 780, 620)
+	stView := newUITester(t, a.settingsWindowView, 780, 620)
 	if !stView.HasText("外观") || !stView.HasText("界面样式") || !stView.HasText("标签栏") {
 		t.Fatalf("settings general view mismatch, texts=%q", stView.Texts())
 	}
@@ -1307,7 +1323,7 @@ func TestAPTVExactEmptyStatesQuickPlaySettingsAndPlayer(t *testing.T) {
 		t.Fatalf("save merged: %v", err)
 	}
 	a.openChannelInPlayer(merged.Channels[0], merged.Channels, 0)
-	pt := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+	pt := newUITester(t, func() { a.playerView(nil) }, 960, 560)
 	if !pt.HasText("CCTV-1") || !pt.HasText("1/2 线路") || !pt.HasText("播放设置") || !pt.HasText("字幕: 自动") {
 		t.Fatalf("player view mismatch, texts=%q", pt.Texts())
 	}
@@ -1516,7 +1532,7 @@ func TestFavoriteEditReaddNoDuplicateMyGoKeys(t *testing.T) {
 	a.activeTab = "favorites"
 	for _, style := range []string{"宫格", "列表", "简洁"} {
 		a.settings.listStyle = style
-		tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+		tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 		if !tt.HasText("CCTV-1 改名收藏") || !tt.HasText("CCTV-1") {
 			t.Fatalf("favorites %s view missing both items, texts=%q", style, tt.Texts())
 		}
@@ -1660,7 +1676,7 @@ func TestSettingsPersistenceStartupTabAndSafeReset(t *testing.T) {
 	}
 
 	// Settings reset requires confirmation: clicking 恢复所有设置 directly opens AlertDialog; Enter cancels safely.
-	stTester := ui.NewTester(a2.settingsWindowView, 820, 660)
+	stTester := newUITester(t, a2.settingsWindowView, 820, 660)
 	if err := stTester.Click("恢复所有设置"); err != nil {
 		t.Fatalf("click 恢复所有设置: %v", err)
 	}
@@ -1766,7 +1782,7 @@ func TestQuickPlayHistoryDedupeFillEnterAndFileURL(t *testing.T) {
 		openPlayer: func() { playerOpened++ },
 	})
 
-	qt := ui.NewTester(a.quickPlayWindowView, 560, 640)
+	qt := newUITester(t, a.quickPlayWindowView, 560, 640)
 	a.quickPlayURL = "http://live.example/1.ts"
 	a.quickPlayName = "测试频道"
 	a.quickPlayUA = "UA-One/1.0"
@@ -1905,7 +1921,7 @@ func TestGridSingleClickPlayKeyboardMenuAndStableSelection(t *testing.T) {
 	a.setWindowHooks(windowHooks{
 		openPlayer: func() { playerOpened++ },
 	})
-	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 
 	// Single click on first grid card plays immediately.
 	if err := tt.Click("播放 示例项目 1"); err != nil {
@@ -1961,7 +1977,7 @@ func TestDeleteAlertDialogDefaultsToCancel(t *testing.T) {
 	}
 
 	a.requestDeleteConfig(a.findConfigByID("del-1"))
-	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 
 	// Pressing Enter immediately when AlertDialog opens must cancel safely (NOT delete!).
 	tt.Key(0, ui.KeyEnter)
@@ -2016,7 +2032,7 @@ func TestPlayerPreferencesAndKeyboardOnlySwitchReversal(t *testing.T) {
 	a.player.qualityEnhance = true
 	a.player.frameInterp = true
 	a.settingsCategoryID = "video"
-	stTester := ui.NewTester(a.settingsWindowView, 780, 620)
+	stTester := newUITester(t, a.settingsWindowView, 780, 620)
 	if err := stTester.Click("启用画面增强"); err != nil {
 		t.Fatalf("toggle 启用画面增强: %v", err)
 	}
@@ -2029,7 +2045,7 @@ func TestPlayerPreferencesAndKeyboardOnlySwitchReversal(t *testing.T) {
 
 func TestRenderKeyViewsSmoke(t *testing.T) {
 	outDir := t.TempDir()
-	checkRender := func(name string, view func(*ui.Context), w, h int) {
+	checkRender := func(name string, view func(), w, h int) {
 		t.Helper()
 		img := ui.Render(view, w, h, 1)
 		if img == nil || img.Bounds().Dx() != w || img.Bounds().Dy() != h {
@@ -2073,7 +2089,7 @@ func TestRenderKeyViewsSmoke(t *testing.T) {
 
 	demoApp.openChannelInPlayer(demoApp.configs[2].Channels[0], demoApp.configs[2].Channels, 0)
 	demoApp.player.drawerOpen = true
-	checkRender("player.png", func(c *ui.Context) { demoApp.playerView(c, nil) }, 960, 560)
+	checkRender("player.png", func() { demoApp.playerView(nil) }, 960, 560)
 
 	// Guard against accidentally adding an em-dash or unescaped error in rendered text.
 	if strings.Contains(demoApp.player.statusHint, "\u2014") {
@@ -2240,7 +2256,7 @@ func TestRealGroupNamedAllChannelsAndSmartAddValidation(t *testing.T) {
 	if err := a.saveAndActivateConfig(cfg, true); err != nil {
 		t.Fatalf("save cfg: %v", err)
 	}
-	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 	if !tt.HasText("频道甲") || !tt.HasText("频道乙") {
 		t.Fatalf("all-channels tab should show both channels, texts=%q", tt.Texts())
 	}
@@ -2554,12 +2570,12 @@ func TestProxySettingsRouteSourceFetchAndHonestCopyAndContrast(t *testing.T) {
 
 	// 3. Verify Getting Started guide and EPG settings reflect live production capabilities.
 	a.guideModalOpen = true
-	ttMain := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	ttMain := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 	if !ttMain.HasText("播放直播") || !ttMain.HasText("EPG 节目单") {
 		t.Fatalf("guide modal should describe playback and EPG features, texts=%q", ttMain.Texts())
 	}
 	a.settingsCategoryID = "epg"
-	ttSet := ui.NewTester(a.settingsWindowView, 860, 620)
+	ttSet := newUITester(t, a.settingsWindowView, 860, 620)
 	if !ttSet.HasText("节目单配置") || !ttSet.HasText("自动加载 EPG") {
 		t.Fatalf("EPG settings mismatch, texts=%q", ttSet.Texts())
 	}
@@ -2765,7 +2781,7 @@ func TestCompactLayoutHonorsIPv6IndicatorPreference(t *testing.T) {
 
 	a.settings.listStyle = "简洁"
 	a.settings.showIPv6Icon = true
-	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 	if !tt.HasText("IPv6") {
 		t.Fatalf("compact layout must show IPv6 badge when showIPv6Icon=true, texts=%q", tt.Texts())
 	}
@@ -3014,7 +3030,7 @@ func TestRound6DropAndMergeOffUIThreadScopedIPv6AndMultilineHeaders(t *testing.T
 	}
 	a.settings.listStyle = "简洁"
 	a.settings.showIPv6Icon = true
-	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 	if !tt.HasText("IPv6") {
 		t.Fatalf("scoped IPv6 stream missed IPv6 badge in compact layout, texts=%q", tt.Texts())
 	}
@@ -3022,7 +3038,7 @@ func TestRound6DropAndMergeOffUIThreadScopedIPv6AndMultilineHeaders(t *testing.T
 	// 4. P2-1 UI: Settings custom header field is multiline TextArea preserving newline on paste/value.
 	a.settingsCategoryID = "advanced"
 	a.settings.customHTTPHeaders = "Cookie=session=one; clearance=two\nReferer=https://example.test/"
-	ttSet := ui.NewTester(a.settingsWindowView, 860, 620)
+	ttSet := newUITester(t, a.settingsWindowView, 860, 620)
 	_ = ttSet
 	parsed := source.ParseCustomHeaders(a.settings.customHTTPHeaders)
 	if parsed["Cookie"] != "session=one; clearance=two" || parsed["Referer"] != "https://example.test/" {
@@ -3131,7 +3147,7 @@ func TestRound7MergeCreationCASLogoPreservationMinSizeModalAndFastRefresh(t *tes
 		t.Fatalf("save remoteCfg: %v", err)
 	}
 	a.openEditConfigModal(a.findConfigByID("rem-min"))
-	ttMin := ui.NewTester(a.view, minWindowWidth, minWindowHeight)
+	ttMin := newUITester(t, a.view, minWindowWidth, minWindowHeight)
 	if err := ttMin.Click("保存修改"); err != nil {
 		t.Fatalf("edit remote modal Save button must be onscreen and clickable at %dx%d: %v", minWindowWidth, minWindowHeight, err)
 	}
@@ -3509,7 +3525,7 @@ func TestWave3DeleteConfirmationKeyboard(t *testing.T) {
 		a := newApp()
 		a.setConfigs([]*model.Config{{ID: "cfg", Title: "Delete target", Type: model.ConfigTypeBlank}})
 		a.requestDeleteConfig(a.findConfigByID("cfg"))
-		tt := ui.NewTester(a.view, 1080, 720)
+		tt := newUITester(t, a.view, 1080, 720)
 		tt.Frame()
 		if !tt.Focused("取消") {
 			t.Fatalf("modal should initially focus Cancel, got %v", tt.Texts())
@@ -3538,7 +3554,7 @@ func TestWave3BatchShortcutsAfterToolbarClick(t *testing.T) {
 			if tab == "configs" {
 				search, button = "搜索配置", "编辑"
 			}
-			tt := ui.NewTester(a.view, 1080, 720)
+			tt := newUITester(t, a.view, 1080, 720)
 			if err := tt.Click(search); err != nil {
 				t.Fatal(err)
 			}
@@ -3952,7 +3968,8 @@ func TestHDProbeConsumesManualPreviewRefresh(t *testing.T) {
 	key := a.channelProbeCacheKey(cfg, ch)
 	a.armManualPreviewKeys(a.beginManualPreviewRefresh(cfg), []string{key})
 	completions := make(chan func(), 2)
-	a.dispatchScopedFn = func(_ windowScope, fn func()) { completions <- fn }
+	a.dispatchUIFn = func(_ uiChange, fn func()) { completions <- fn }
+	a.dispatchUIQuietFn = func(fn func() uiChange) { completions <- func() { _ = fn() } }
 
 	a.requestChannelProbeKeyed(cfg, ch, key, false, false, false, false, homeFilterHD)
 	takeUICompletion(t, completions)()

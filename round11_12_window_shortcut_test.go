@@ -120,7 +120,7 @@ func TestDarwinNativeMenuYieldsToPlayerShortcutsWhenPlayerFocused(t *testing.T) 
 	a.player.muted = false
 	a.player.pinned = false
 	a.player.controlsHidden = false
-	playerView := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 540)
+	playerView := newUITester(t, func() { a.playerView(nil) }, 960, 540)
 	playerView.Frame()
 	playerView.Key(ui.Cmd, ui.KeyB)
 	if !a.player.muted {

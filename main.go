@@ -27,6 +27,7 @@ import (
 
 	"github.com/MoeForge/moego/json"
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/netimage"
 	"github.com/lobehub/lobe-mygo/pkg/action"
@@ -1568,9 +1569,6 @@ type app struct {
 	favGroupModalHasSnap   bool
 	cfgSearchQuery         string // configs page search
 	globalSearchQuery      string // 聚合搜索 page search
-	toolbarSearchHandle    ui.Handle
-	contentHeaderHandle    ui.Handle
-	globalSearchFocusNext  bool
 	configsEditMode        bool
 	configsEditSelected    map[string]bool
 	configsBatchDeleteOpen bool
@@ -1579,20 +1577,12 @@ type app struct {
 	searchStripLimit       map[string]int
 	showArchivedConfigs    bool
 
-	// Separate virtualized GridView / List states per view style + stable entry-ID selection.
-	homeGridState       ui.GridState
-	homeSimpleGridState ui.GridState
-	homeListGridState   ui.GridState
-	homeListState       ui.ListState
-	homeSelectedID      string
-	favGridState        ui.GridState
-	favSimpleGridState  ui.GridState
-	favListGridState    ui.GridState
-	favListState        ui.ListState
-	favSelectedID       string
-	searchListState     ui.ListState
-	searchSelectedKey   string
-	channelMenuOpenKey  string
+	// Stable entry-ID selection per page; the virtualized view state lives in
+	// the pages' own projection (pagesExtra).
+	homeSelectedID     string
+	favSelectedID      string
+	searchSelectedKey  string
+	channelMenuOpenKey string
 	// toolbarFilterCache memoizes renderHomeToolbar's filter options and group
 	// counts, keyed by config identity and generation (Perf #2).
 	toolbarFilterCache    toolbarFilterStats
@@ -1659,13 +1649,10 @@ type app struct {
 	// change made elsewhere) with the stale shutdown snapshot.
 	shutdownVolumeMerge      *float64
 	testBeforeUIPersistWrite func()
-	// sidebarHandle tracks sidebar focus for the active row's icon colors.
-	sidebarHandle ui.Handle
-
-	settings           uiSettings
-	settingsCategoryID string
-	settingsSubSheet   string // "" / "tabbar" / "asr" / "substyle" / "translator" / "proxy"
-	resetConfirmOpen   bool
+	settings                 uiSettings
+	settingsCategoryID       string
+	settingsSubSheet         string // "" / "tabbar" / "asr" / "substyle" / "translator" / "proxy"
+	resetConfirmOpen         bool
 
 	// Custom shortcut registry & Settings → 快捷键 UI state (shortcuts.go).
 	shortcuts                *shortcutRegistry
@@ -1675,7 +1662,6 @@ type app struct {
 	shortcutConflict         *ShortcutConflictError
 	shortcutConflictActionID string
 	shortcutError            string
-	shortcutCaptureHandle    ui.Handle
 
 	dispatchMu               sync.RWMutex
 	dispatchFn               func(func())
@@ -1704,12 +1690,8 @@ type app struct {
 	openConfigFormFn         func(title string)
 	closeConfigFormFn        func()
 	focusMainFn              func()
-	invalidateAllFn          func()
 	settingsWinFn            func() *mygo.Window
 	setPlayerTitleFn         func(string)
-	dispatchScopedFn         func(windowScope, func())
-	dispatchQuietFn          func(func() windowScope)
-	invalidateScopeFn        func(windowScope)
 
 	// Startup auto-play (APTV Ch. 13.1) is attempted at most once per process.
 	startupAutoPlayed      bool
@@ -1731,7 +1713,7 @@ type app struct {
 	faqModalOpen       bool
 	dangerConfirmKind  string // "" / "deinterlace" / "doubleRate" / "homePod"
 
-	// Async feedback flushed via standard ui.Context.AddToast.
+	// Async feedback drained into the active window's retained toast host.
 	busyMessage       string
 	refreshBusyGen    uint64             // UI-owned generation of the current refresh busy latch
 	refreshBusyCancel context.CancelFunc // cancels the refresh work that owns busyMessage
@@ -2208,7 +2190,7 @@ func (a *app) initEngines(diskBacked bool) {
 				a.releaseCastSleepLock()
 				a.setNotice(i18n.T(a.settings.language, "投屏设备已结束播放"), false)
 			}
-			a.invalidateOtherWindows()
+			a.publishUI(changePlayerChrome)
 		})
 	})
 	a.dlnaCtrl = ctrl
@@ -2427,7 +2409,7 @@ func (a *app) refreshNetworkStatusAsync() {
 	req := a.netStatusRequest
 	go func() {
 		st := netx.DetectNetworkStatus()
-		a.dispatchTo(winScopeSettings, func() {
+		a.dispatchUI(changeSettings, func() {
 			if req == a.netStatusRequest {
 				a.netStatus = st
 			}
@@ -2989,7 +2971,7 @@ func (a *app) handleMemoryPressure() {
 	a.clearSearchCaches(false)
 	a.trimVODSeriesCaches()
 	a.setNotice(i18n.T(a.settings.language, "⚠️ 低内存提醒：已暂停预览图抓取，长按频道可手动刷新预览"), true)
-	a.invalidateOtherWindows()
+	a.publishUI(changeCatalog | changeCatalogCards)
 }
 
 func newApp() *app {
@@ -3389,9 +3371,7 @@ func (a *app) switchPrimaryTab(index int) bool {
 		return false
 	}
 	a.resetPrimaryTabSelection()
-	if a.activeTab == "search" {
-		a.globalSearchFocusNext = true
-	}
+	a.publishUI(changeNavigation | changeCatalog)
 	return true
 }
 
@@ -4188,12 +4168,12 @@ func (a *app) writeSnapshottedUIState(dto persistedSettingsDTO, expectedVer uint
 		}
 		a.uiPersistMu.Unlock()
 		if shouldResnapshot && a.hasDispatcher() {
-			a.dispatchQuiet(func() windowScope {
+			a.dispatchUIQuiet(func() uiChange {
 				if a.isShuttingDown() || a.storeRestorePending.Load() {
-					return winScopeNone
+					return 0
 				}
 				a.scheduleUIStatePersist()
-				return winScopeNone
+				return 0
 			})
 		}
 		return err
@@ -4435,7 +4415,7 @@ func (a *app) flushUIStatePersist(closed bool) error {
 	if err != nil {
 		log.Printf("kankan: 保存界面设置失败: %v", err)
 		if !closed {
-			a.dispatchTo(winScopeAll, func() {
+			a.dispatchUI(0, func() {
 				a.setNotice(i18n.T(lang, "保存设置失败：")+err.Error(), true)
 			})
 		}
@@ -4492,14 +4472,12 @@ type windowHooks struct {
 	openConfigForm         func(title string)
 	closeConfigForm        func()
 	focusMain              func()
-	invalidateAll          func()
 	// Optional per-window hooks. They are nil-safe: callers fall back to the main
-	// window, the plain dispatcher, or a full invalidation when unbound.
+	// window, the plain dispatcher, or a no-op when unbound.
 	settingsWin     func() *mygo.Window
 	setPlayerTitle  func(string)
-	dispatchScoped  func(windowScope, func())
-	dispatchQuiet   func(func() windowScope)
-	invalidateScope func(windowScope)
+	dispatchUI      func(uiChange, func())
+	dispatchUIQuiet func(func() uiChange)
 }
 
 func (a *app) setWindowHooks(h windowHooks) {
@@ -4530,12 +4508,10 @@ func (a *app) setWindowHooks(h windowHooks) {
 	a.openConfigFormFn = h.openConfigForm
 	a.closeConfigFormFn = h.closeConfigForm
 	a.focusMainFn = h.focusMain
-	a.invalidateAllFn = h.invalidateAll
 	a.settingsWinFn = h.settingsWin
 	a.setPlayerTitleFn = h.setPlayerTitle
-	a.dispatchScopedFn = h.dispatchScoped
-	a.dispatchQuietFn = h.dispatchQuiet
-	a.invalidateScopeFn = h.invalidateScope
+	a.dispatchUIFn = h.dispatchUI
+	a.dispatchUIQuietFn = h.dispatchUIQuiet
 	a.dispatchMu.Unlock()
 }
 
@@ -4675,15 +4651,6 @@ func (d *chromeHiddenDedup) State() int32 {
 	return d.last.Load()
 }
 
-func (a *app) invalidateOtherWindows() {
-	a.dispatchMu.RLock()
-	fn := a.invalidateAllFn
-	a.dispatchMu.RUnlock()
-	if fn != nil {
-		fn()
-	}
-}
-
 // settingsWindow returns the live Settings window when the window manager has
 // bound the hook, falling back to the main window so title/dialog parents keep
 // working on builds that predate the dedicated hook.
@@ -4708,57 +4675,6 @@ func (a *app) setPlayerWindowTitle(title string) {
 	if fn != nil {
 		fn(title)
 	}
-}
-
-// dispatchTo runs fn on the UI thread and dirties only scope when the window
-// manager supports scoped dispatch, falling back to the conservative all-window
-// dispatcher.
-func (a *app) dispatchTo(scope windowScope, fn func()) {
-	if fn == nil {
-		return
-	}
-	a.dispatchMu.RLock()
-	d := a.dispatchScopedFn
-	a.dispatchMu.RUnlock()
-	if d != nil {
-		d(scope, fn)
-		return
-	}
-	a.dispatch(fn)
-}
-
-// dispatchQuiet runs fn on the UI thread and only invalidates the non-zero
-// windowScope it returns. When fn returns winScopeNone, no window is woken.
-func (a *app) dispatchQuiet(fn func() windowScope) {
-	if fn == nil {
-		return
-	}
-	a.dispatchMu.RLock()
-	q := a.dispatchQuietFn
-	d := a.dispatchFn
-	a.dispatchMu.RUnlock()
-	if q != nil {
-		q(fn)
-		return
-	}
-	if d != nil {
-		d(func() { _ = fn() })
-		return
-	}
-	_ = fn()
-}
-
-// invalidateWindowScope repaints only the named windows when the hook is bound,
-// falling back to invalidating every window.
-func (a *app) invalidateWindowScope(scope windowScope) {
-	a.dispatchMu.RLock()
-	fn := a.invalidateScopeFn
-	a.dispatchMu.RUnlock()
-	if fn != nil {
-		fn(scope)
-		return
-	}
-	a.invalidateOtherWindows()
 }
 
 func (a *app) openQuickPlayWindow() {
@@ -5441,7 +5357,7 @@ func (a *app) refreshFavoritesAsync() {
 			// the bump the pages kept painting the list read at the previous rev, so a
 			// refresh that brought in new favorites showed nothing (BUG-175).
 			a.favoritesRev++
-			a.invalidateOtherWindows()
+			a.publishUI(changeCatalog)
 			a.setNoticeFor(winScopeMain, i18n.T(a.settings.language, "收藏列表已刷新"), false)
 		})
 	}()
@@ -5553,7 +5469,7 @@ func (a *app) activeConfig() *model.Config {
 							a.autoPlayOnLaunchIfIdle()
 						}
 					}
-					a.invalidateOtherWindows()
+					a.publishUI(changeCatalog | changeCatalogCards)
 				}) {
 					a.activeChannelLoad = nil
 					a.startupAutoPlayWaiting = false
@@ -5616,7 +5532,7 @@ func (a *app) selectConfigWithPageSelection(id string, keepPageSelection bool) e
 	// previous one: the split picker, the Edit Config merge checkbox list and the
 	// player's own config-bound chrome must repaint instead of serving stale rows
 	// until the user touches them (BUG-072).
-	a.invalidateOtherWindows()
+	a.publishUI(changeCatalog | changeCatalogCards | changeNavigation | changePlayerChrome)
 	return nil
 }
 
@@ -5695,7 +5611,7 @@ func (a *app) commitPreparedNewConfigForEpochWithActivate(epoch uint64, prepared
 			a.activeChannelLoad = nil
 			a.resetActiveConfigViewState()
 			a.guideModalOpen = false
-			a.invalidateOtherWindows()
+			a.publishUI(changeCatalog | changeCatalogCards | changeNavigation | changeModal)
 		}
 	}
 	if a.store == nil {
@@ -6002,7 +5918,7 @@ func (a *app) deleteListedConfigsWithTargets(ids []string, targets []configDelet
 				clear(a.configsEditSelected)
 			}
 			a.setNotice(a.locText("已删除配置"), false)
-			a.invalidateOtherWindows()
+			a.publishUI(changeCatalog | changeCatalogCards | changeNavigation | changeModal)
 		}
 	})
 }
@@ -6048,9 +5964,10 @@ func (a *app) deleteConfig(id string) error {
 	a.closeModalsForDeletedConfig(id)
 	a.setNotice(i18n.T(a.settings.language, "已删除配置"), false)
 	// Open windows still paint the deleted row (sidebar, split picker, merge
-	// member list); repaint them instead of leaving a config that no longer
-	// exists clickable until the next interaction (BUG-072).
-	a.invalidateOtherWindows()
+	// member list); publish the catalog so they show its removal instead of
+	// leaving a config that no longer exists clickable until the next
+	// interaction (BUG-072).
+	a.publishUI(changeCatalog | changeCatalogCards | changeNavigation | changeModal)
 	return nil
 }
 
@@ -6199,7 +6116,7 @@ func (a *app) toggleArchiveConfig(cfg *model.Config) error {
 	a.setNotice(prefix+title+playerClosingQuote(prefix), false)
 	// Archiving can reconcile a different applied config, so an open split
 	// picker or merge member list is stale either way (BUG-072).
-	a.invalidateOtherWindows()
+	a.publishUI(changeCatalog | changeCatalogCards | changeNavigation | changeModal)
 	return nil
 }
 
@@ -6374,7 +6291,7 @@ func (a *app) toggleFavoriteFromConfig(cfg *model.Config, ch model.Channel) erro
 		sortFavorites(a.favorites)
 	}
 	a.rebuildFavoriteIndex()
-	a.invalidateOtherWindows()
+	a.publishUI(changeCatalog | changeCatalogCards)
 	return nil
 }
 
@@ -6402,7 +6319,7 @@ func (a *app) applyToggledFavorite(cp model.Channel, key string, added bool, fav
 		}
 	}
 	a.setNotice(prefix+cp.Name()+playerClosingQuote(prefix), false)
-	a.invalidateOtherWindows()
+	a.publishUI(changeCatalog | changeCatalogCards)
 }
 
 type filterTabOption struct {
@@ -6550,6 +6467,19 @@ func (a *app) appendScopedNotice(n scopedNotice) {
 	a.scopedNotices = append(a.scopedNotices, n)
 }
 
+// queueNotice appends one toast to the queue of scope on the UI FIFO and
+// publishes changeNotices once the batch drains. winScopeAll and winScopeNone
+// keep the legacy window-agnostic queue.
+func (a *app) queueNotice(scope windowScope, toast ui.Toast) {
+	a.dispatchUI(changeNotices, func() {
+		if scope == winScopeAll || scope == winScopeNone {
+			a.appendPendingToast(toast)
+			return
+		}
+		a.appendScopedNotice(scopedNotice{scope: scope, toast: toast})
+	})
+}
+
 // setBackgroundNotice coalesces an identical background error already waiting in
 // the global queue. Unlike user-action feedback - which keeps one notice per
 // event - a repeated auto-refresh failure while no window drains the queue is
@@ -6565,15 +6495,17 @@ func (a *app) setBackgroundNotice(msg string, isErr bool) {
 	if isErr {
 		typ = "error"
 	}
-	for _, queued := range a.pendingToasts {
-		if queued.ID == msg && queued.Type == typ {
-			return
+	a.dispatchUI(changeNotices, func() {
+		for _, queued := range a.pendingToasts {
+			if queued.ID == msg && queued.Type == typ {
+				return
+			}
 		}
-	}
-	a.appendPendingToast(ui.Toast{
-		ID:    msg,
-		Title: msg,
-		Type:  typ,
+		a.appendPendingToast(ui.Toast{
+			ID:    msg,
+			Title: msg,
+			Type:  typ,
+		})
 	})
 }
 
@@ -6591,14 +6523,16 @@ func (a *app) setBackgroundNoticeFor(scope windowScope, msg string, isErr bool) 
 	if isErr {
 		typ = "error"
 	}
-	for _, queued := range a.scopedNotices {
-		if queued.scope == scope && queued.toast.ID == msg && queued.toast.Type == typ {
-			return
+	a.dispatchUI(changeNotices, func() {
+		for _, queued := range a.scopedNotices {
+			if queued.scope == scope && queued.toast.ID == msg && queued.toast.Type == typ {
+				return
+			}
 		}
-	}
-	a.appendScopedNotice(scopedNotice{
-		scope: scope,
-		toast: ui.Toast{ID: msg, Title: msg, Type: typ},
+		a.appendScopedNotice(scopedNotice{
+			scope: scope,
+			toast: ui.Toast{ID: msg, Title: msg, Type: typ},
+		})
 	})
 }
 
@@ -6613,7 +6547,8 @@ func scrubNoticeCredentials(msg string) string {
 	return scrubModalErrorCredentials(msg)
 }
 
-func (a *app) copyToClipboard(c *ui.Context, text, success string) {
+func (a *app) copyToClipboard(text, success string) {
+	c := ui.Current()
 	c.WriteClipboardThen(text, func(err error) {
 		if err != nil {
 			a.setNotice(a.locText("无法写入剪贴板"), true)
@@ -6632,7 +6567,7 @@ func (a *app) setNotice(msg string, isErr bool) {
 	if isErr {
 		typ = "error"
 	}
-	a.appendPendingToast(ui.Toast{
+	a.queueNotice(winScopeAll, ui.Toast{
 		ID:    msg,
 		Title: msg,
 		Type:  typ,
@@ -6654,10 +6589,7 @@ func (a *app) setNoticeFor(scope windowScope, msg string, isErr bool) {
 	if isErr {
 		typ = "error"
 	}
-	a.appendScopedNotice(scopedNotice{
-		scope: scope,
-		toast: ui.Toast{ID: msg, Title: msg, Type: typ},
-	})
+	a.queueNotice(scope, ui.Toast{ID: msg, Title: msg, Type: typ})
 }
 
 // setInfoNoticeFor queues an informational toast for one window only.
@@ -6670,10 +6602,7 @@ func (a *app) setInfoNoticeFor(scope windowScope, msg string) {
 		a.setInfoNotice(msg)
 		return
 	}
-	a.appendScopedNotice(scopedNotice{
-		scope: scope,
-		toast: ui.Toast{ID: msg, Title: msg, Type: "info"},
-	})
+	a.queueNotice(scope, ui.Toast{ID: msg, Title: msg, Type: "info"})
 }
 
 func (a *app) setInfoNotice(msg string) {
@@ -6681,39 +6610,55 @@ func (a *app) setInfoNotice(msg string) {
 		return
 	}
 	msg = scrubNoticeCredentials(msg)
-	a.appendPendingToast(ui.Toast{
+	a.queueNotice(winScopeAll, ui.Toast{
 		ID:    msg,
 		Title: msg,
 		Type:  "info",
 	})
 }
 
-// flushPendingToasts drains the legacy window-agnostic queue.
-func (a *app) flushPendingToasts(c *ui.Context) {
-	if len(a.pendingToasts) == 0 {
-		return
-	}
-	for _, toast := range a.pendingToasts {
-		c.AddToast(toast)
-	}
-	a.pendingToasts = a.pendingToasts[:0]
+// mountToastFor projects the notice queues into the window's toast host: the
+// window-agnostic queue and the notices addressed to its own scope are shown
+// only while the window is visible and active, so a background window never
+// steals a toast meant for the focused surface. The host mounts once.
+func (a *app) mountToastFor(w *windowSignals) {
+	feedback.ToastHost(feedback.ToastHostProps{Placement: feedback.ToastBottomRight})
+	revSig := a.ensureRevisionSignal()
+	ui.Watch(func() watchWindowState {
+		if w == nil || !w.alive || (w.hidden != nil && w.hidden.Get()) {
+			return watchWindowState{}
+		}
+		if w.active != nil && !w.active.Get() {
+			return watchWindowState{}
+		}
+		return watchWindowState{
+			visible:   true,
+			revisions: maskRevisions(revSig.Get(), changeNotices),
+		}
+	}, func(cur, _ watchWindowState) {
+		if !cur.visible || w == nil || !w.alive {
+			return
+		}
+		a.flushNoticesFor(w.scope)
+	})
 }
 
-// renderToastFor displays the legacy queue plus scoped notices addressed to scope
-// (or to every window), leaving notices for other windows queued. scope may be
-// winScopeAll to drain everything, as a single-window build does.
-func (a *app) renderToastFor(c *ui.Context, scope windowScope) {
-	if c == nil {
-		return
+// flushNoticesFor drains the global queue and the scoped notices addressed to
+// scope into the calling window's toast host. It runs in a Watch apply.
+func (a *app) flushNoticesFor(scope windowScope) {
+	if len(a.pendingToasts) > 0 {
+		for _, toast := range a.pendingToasts {
+			a.showToast(toast)
+		}
+		a.pendingToasts = a.pendingToasts[:0]
 	}
-	a.flushPendingToasts(c)
 	if len(a.scopedNotices) == 0 {
 		return
 	}
 	kept := a.scopedNotices[:0]
 	for _, n := range a.scopedNotices {
-		if scope == winScopeAll || n.scope == winScopeAll || n.scope&scope != 0 {
-			c.AddToast(n.toast)
+		if n.scope == winScopeAll || n.scope&scope != 0 {
+			a.showToast(n.toast)
 			continue
 		}
 		kept = append(kept, n)
@@ -6721,54 +6666,31 @@ func (a *app) renderToastFor(c *ui.Context, scope windowScope) {
 	a.scopedNotices = kept
 }
 
-// winScopeAuxWindows covers windows the app hooks cannot name by pointer
-// (player, scan, browser, split); an active one of them may drain notices meant
-// for those surfaces, but never a Main/Settings/Quick notice.
-const winScopeAuxWindows = winScopePlayer | winScopeScan | winScopeBrowser | winScopeSplit
-
-// windowScopeFor names the window a Context belongs to, as far as the bound
-// window hooks can tell: only one window is active at a time, so an inactive
-// Context, or a headless build with no focused native window, reports
-// winScopeNone and must not consume scoped notices meant for another window.
-func (a *app) windowScopeFor(c *ui.Context) windowScope {
-	if c != nil && !c.WindowActive() {
-		return winScopeNone
-	}
-	fw := mygo.FocusedWindow()
-	if fw == nil {
-		return winScopeNone
-	}
-	a.dispatchMu.RLock()
-	sfn, qfn := a.settingsWinFn, a.quickWinFn
-	a.dispatchMu.RUnlock()
-	if sfn != nil {
-		if w := sfn(); w != nil && w == fw {
-			return winScopeSettings
-		}
-	}
-	if qfn != nil {
-		if w := qfn(); w != nil && w == fw {
-			return winScopeQuick
-		}
-	}
-	if w := a.mainWindow(); w != nil && w == fw {
-		return winScopeMain
-	}
-	// An active window without a hook pointer: one of the auxiliary windows.
-	return winScopeAuxWindows
+// showToast maps the app's toast model onto the Lobe toast host.
+func (a *app) showToast(toast ui.Toast) {
+	feedback.ShowToast(feedback.ToastProps{
+		ID:          toast.ID,
+		Title:       toast.Title,
+		Description: toast.Description,
+		Type:        lobeToastType(toast.Type),
+	})
 }
 
-func (a *app) flushToasts(c *ui.Context) {
-	if c != nil && !c.WindowActive() {
-		// A background repaint must not steal a toast meant for the focused surface.
-		return
+func lobeToastType(typ string) feedback.ToastType {
+	switch typ {
+	case "info":
+		return feedback.ToastInfo
+	case "success":
+		return feedback.ToastSuccess
+	case "warning":
+		return feedback.ToastWarning
+	case "error":
+		return feedback.ToastError
+	case "loading":
+		return feedback.ToastLoading
+	default:
+		return feedback.ToastDefault
 	}
-	scope := a.windowScopeFor(c)
-	if scope == winScopeNone {
-		a.flushPendingToasts(c)
-		return
-	}
-	a.renderToastFor(c, scope)
 }
 
 func cloneConfig(cfg *model.Config) *model.Config {
@@ -7323,6 +7245,7 @@ func (a *app) setRefreshBusyMessage(message string) {
 		state = mygo.ProgressNone
 	}
 	a.setWindowProgress(winScopeMain, 0, state)
+	a.publishUI(changeCatalogCards)
 }
 
 // beginRefreshBusy claims the refresh busy latch for one refresh operation and
@@ -7975,11 +7898,11 @@ func (a *app) startAutoRefreshScheduler(ctx context.Context) {
 				if !a.hasAutoRefreshConfigs.Load() {
 					continue
 				}
-				a.dispatchQuiet(func() windowScope {
+				a.dispatchUIQuiet(func() uiChange {
 					if a.triggerDueAutoRefreshesWithContext(ctx, now) > 0 {
-						return winScopeMain
+						return changeCatalog | changeCatalogCards
 					}
-					return winScopeNone
+					return 0
 				})
 			}
 		}
@@ -9277,13 +9200,97 @@ func clampSidebarWidth(w float32) float32 {
 	return w
 }
 
-func mainSidebarMinWidth(c *ui.Context, bar ui.TitleBar) float32 {
-	if c.Direction() == ui.RightToLeft && bar.Right > 0 {
-		// The sidebar shares the right edge with the Windows caption buttons.
-		return max(minSidebarWidth, bar.Right+56)
-	}
-	return minSidebarWidth
+// mainShell holds the element refs and mount-local controls of one main window
+// mount. The cross-lane model projections live in windowSignals; these are the
+// refs and ephemeral controls the shell owns alone.
+type mainShell struct {
+	searchEl  ui.Element
+	headerEl  ui.Element
+	sidebarEl ui.Element
+	// epoch advances on menu commands that change page-local state the model
+	// does not signal (sort, filter and search-scope selections), remounting the
+	// small subtrees that show them.
+	epoch *ui.Signal[uint64]
+	// busy mirrors the refresh busy latch for the busy indicator.
+	busy *ui.Signal[string]
 }
+
+func (s *mainShell) dirty() {
+	if s == nil || s.epoch == nil {
+		return
+	}
+	s.epoch.Set(s.epoch.Peek() + 1)
+}
+
+// mainShellKey remounts the shell when the language or appearance changes, as
+// MyGo itself remounts a view whose body reads the locale.
+type mainShellKey struct {
+	language   string
+	appearance string
+}
+
+// homeGroupPopoverState is the main window's channel-group popover. The plain
+// fields mirror the signals so command guards read the latest committed state
+// without following a signal.
+type homeGroupPopoverState struct {
+	open   bool
+	query  string
+	openS  *ui.Signal[bool]
+	queryS *ui.Signal[string]
+}
+
+func (p *homeGroupPopoverState) isOpen() bool { return p != nil && p.open }
+
+// favGroupPopoverState is the main window's favorites-group popover.
+type favGroupPopoverState struct {
+	open   bool
+	query  string
+	openS  *ui.Signal[bool]
+	queryS *ui.Signal[string]
+}
+
+func (p *favGroupPopoverState) isOpen() bool { return p != nil && p.open }
+
+type mainPopoverPair struct {
+	home *homeGroupPopoverState
+	fav  *favGroupPopoverState
+}
+
+var mainPopoverPairs sync.Map // map[ui.Element]*mainPopoverPair
+
+// mainPopovers returns the popover state of the calling window mount, creating
+// it on first use. The state belongs to the mount: it goes with the window.
+func mainPopovers() *mainPopoverPair {
+	c := ui.Current()
+	root := c.Root()
+	if v, ok := mainPopoverPairs.Load(root); ok {
+		return v.(*mainPopoverPair)
+	}
+	pair := &mainPopoverPair{
+		home: &homeGroupPopoverState{openS: ui.NewSignal(false), queryS: ui.NewSignal("")},
+		fav:  &favGroupPopoverState{openS: ui.NewSignal(false), queryS: ui.NewSignal("")},
+	}
+	mainPopoverPairs.Store(root, pair)
+	ui.OnCleanup(func() { mainPopoverPairs.Delete(root) })
+	ui.Watch(pair.home.openS.Get, func(v, _ bool) {
+		pair.home.open = v
+		if !v {
+			pair.home.queryS.Set("")
+		}
+	})
+	ui.Watch(pair.home.queryS.Get, func(v, _ string) { pair.home.query = v })
+	ui.Watch(pair.fav.openS.Get, func(v, _ bool) {
+		pair.fav.open = v
+		if !v {
+			pair.fav.queryS.Set("")
+		}
+	})
+	ui.Watch(pair.fav.queryS.Get, func(v, _ string) { pair.fav.query = v })
+	return pair
+}
+
+func homeGroupPopover() *homeGroupPopoverState { return mainPopovers().home }
+func favGroupPopover() *favGroupPopoverState   { return mainPopovers().fav }
 
 func (a *app) notifyCollapsedChange() {
 	if a.onCollapsedChange != nil {
@@ -9300,6 +9307,7 @@ func (a *app) setCollapsed(collapsed bool) {
 	if err := a.persistUIState(); err != nil {
 		a.setNotice(i18n.T(a.settings.language, "保存侧边栏状态失败：")+err.Error(), true)
 	}
+	a.publishUI(changeNavigation)
 }
 
 func (a *app) toggleSidebar() {
@@ -9308,7 +9316,6 @@ func (a *app) toggleSidebar() {
 
 func (a *app) toggleSidebarCollapsed() {
 	a.toggleSidebar()
-	a.invalidateOtherWindows()
 }
 
 func (a *app) resetWidth() float32 {
@@ -9318,329 +9325,22 @@ func (a *app) resetWidth() float32 {
 	return initialSidebarWidth(fallbackWindowWidth)
 }
 
-func (a *app) view(c *ui.Context) {
-	if (a.activeTab == "home" && !a.settings.showChannelTab) ||
-		(a.activeTab == "favorites" && !a.settings.showFavoriteTab) ||
-		(a.activeTab == "configs" && !a.settings.showConfigTab) ||
-		(a.activeTab == "search" && !a.settings.showSearchTab) {
-		a.activeTab = a.firstVisibleTab()
-		a.resetPrimaryTabSelection()
+func mainSidebarMinWidth(dir ui.Direction, bar ui.TitleBar) float32 {
+	if dir == ui.RightToLeft && bar.Right > 0 {
+		// The sidebar shares the right edge with the Windows caption buttons.
+		return max(minSidebarWidth, bar.Right+56)
 	}
-
-	_ = applyAPTVTheme(c, false, a.settings.appearance, a.settings.language)
-	tk := lobeTokens(c)
-	vibrant := c.Vibrancy() && a.settings.appearance == "跟随系统"
-	applyRootBg := func() {
-		if vibrant {
-			c.Root().Background(ui.Transparent)
-		} else {
-			c.Root().Background(tk.BgLayout)
-		}
-	}
-	applyRootBg()
-
-	pop := homeGroupPopover(c)
-	favPop := favGroupPopover(c)
-	// The category/favorites group popovers and page modals take priority over page commands.
-	guardShortcut := func(fn func()) func() {
-		return func() {
-			if a.pageModalOpen() || pop.open || favPop.open {
-				return
-			}
-			fn()
-		}
-	}
-	// Bare or Shift-only bindings for global main commands also yield when a
-	// modal, category popover or Favorites group popover is open.
-	guardBareMainShortcut := func(actionID string, fn func()) func() {
-		b := a.shortcutReg().BindingFor(actionID)
-		bareOrShiftOnly := normalizeShortcutModifiers(b.Mods)&^ui.Shift == 0
-		return func() {
-			if bareOrShiftOnly && (a.pageModalOpen() || pop.open || favPop.open) {
-				return
-			}
-			fn()
-		}
-	}
-
-	toggleSidebar := func() {
-		if c.ShortcutRepeated() {
-			return
-		}
-		a.toggleSidebarCollapsed()
-	}
-	a.bindMainShortcut(c, "main.toggle_sidebar", guardBareMainShortcut("main.toggle_sidebar", toggleSidebar))
-	// Preserve Cmd+Alt+S as a secondary sidebar toggle alias when not assigned elsewhere.
-	if b := a.shortcutReg().BindingFor("main.toggle_sidebar"); !b.IsEmpty() {
-		altSidebar := ShortcutBinding{Mods: ui.Cmd | ui.Alt, Key: ui.KeyS}
-		if b != altSidebar && a.isShortcutBindingFreeInScope(ScopeMain, altSidebar) {
-			c.OnShortcut(altSidebar.Mods, altSidebar.Key, toggleSidebar)
-		}
-	}
-	a.bindMainShortcut(c, "main.open_settings", guardBareMainShortcut("main.open_settings", a.openSettingsWindow))
-	a.bindMainShortcut(c, "main.open_quick_play", guardBareMainShortcut("main.open_quick_play", a.openQuickPlayWindow))
-	a.bindMainShortcut(c, "main.focus_search", guardShortcut(func() {
-		if c.Resolve(a.toolbarSearchHandle).Valid() {
-			a.toolbarSearchHandle.Focus(c)
-		}
-	}))
-	for i, actionID := range []string{"main.tab_1", "main.tab_2", "main.tab_3", "main.tab_4"} {
-		idx := i
-		a.bindMainShortcut(c, actionID, guardShortcut(func() { a.switchPrimaryTab(idx) }))
-	}
-	a.bindMainShortcut(c, "main.refresh", guardShortcut(a.refreshCurrentContext))
-	a.bindMainShortcut(c, "main.add_config", guardShortcut(func() { a.openAddConfigModal(0) }))
-	a.bindMainShortcut(c, "main.open_browser", guardShortcut(a.openBrowserWindow))
-	a.bindMainShortcut(c, "main.open_split", guardShortcut(a.openSplitWindow))
-
-	a.sidebarWidth = clampSidebarWidth(a.sidebarWidth)
-	bar := c.TitleBar()
-	barH := resolvedTitleBarHeight(bar)
-
-	if a.collapsed {
-		a.contentPane(c, bar, barH, true)
-	} else {
-		// Keep the resize divider seamless on vibrant windows.
-		origTheme := c.Theme()
-		restoreTheme := func() {
-			if origTheme != nil {
-				c.SetTheme(origTheme)
-				applyRootBg()
-			}
-		}
-		if origTheme != nil {
-			splitTheme := *origTheme
-			splitTheme.Border = tk.BorderSecondary
-			if vibrant {
-				splitTheme.Border = ui.Transparent
-			}
-			c.SetTheme(&splitTheme)
-		}
-		minWidth := mainSidebarMinWidth(c, bar)
-		sidebarWidth := max(a.sidebarWidth, minWidth)
-		split := ui.Split(c.Key("main-split"), &sidebarWidth, func() {
-			restoreTheme()
-			a.sidebarPane(c, vibrant, bar, barH)
-		}, func() {
-			restoreTheme()
-			a.contentPane(c, bar, barH, false)
-		}).SplitReset(max(a.resetWidth(), minWidth)).Fill()
-		restoreTheme()
-		if split.Changed() {
-			a.sidebarWidth = max(clampSidebarWidth(sidebarWidth), minWidth)
-			// Persist after the drag settles instead of writing SQLite per frame.
-			a.scheduleSidebarWidthPersist()
-			a.invalidateWindowScope(winScopeSettings)
-		}
-	}
-
-	a.flushToasts(c)
-	feedback.ToastHost(c, feedback.ToastHostProps{Placement: feedback.ToastBottomRight})
-	a.renderModals(c)
+	return minSidebarWidth
 }
 
-// sidebarConfigRowOwnsFocus reports whether the active config row itself owns
-// the sidebar's focused selection. Its count and checkmark keep normal colors
-// when focus sits on another row, such as 频道.
-func (a *app) sidebarConfigRowOwnsFocus(cfgID string, focused bool) bool {
-	return focused && cfgID == a.activeConfigID && a.sidebarSel == "cfg:"+cfgID
-}
-
-func (a *app) renderSidebarToggleButton(c *ui.Context) {
-	label := i18n.T(a.settings.language, "收起侧边栏")
-	if a.collapsed {
-		label = i18n.T(a.settings.language, "展开侧边栏")
-	}
-	if a.renderToolbarButton(c, "sidebar-toggle", label, label, a.shortcutTooltipHotkey("main.toggle_sidebar"), lucide.PanelLeft(), false) {
-		a.toggleSidebarCollapsed()
-	}
-}
-
-func (a *app) sidebarPane(c *ui.Context, vibrant bool, bar ui.TitleBar, barH float32) {
-	tk := lobeTokens(c)
-	col := ui.Column(c.Key("sidebar-pane")).Fill().MinWidth(0)
-	if !vibrant {
-		col.Background(tk.BgLayout)
-	}
-	col.Children(func() {
-		barLeft, barRight := titleBarEdgeInsets(c, bar, true)
-		leftPad := float32(12)
-		if barLeft > 0 {
-			leftPad = max(barLeft+6, 12)
-		}
-		rightPad := float32(8)
-		if barRight > 0 {
-			rightPad = max(barRight+6, 12)
-		}
-		ui.Row(c).Height(barH).Shrink(0).AlignItems(ui.Center).
-			Padding(0, rightPad, 0, leftPad).DragWindow().Children(func() {
-			if barLeft == 0 && barRight == 0 {
-				ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-					if bmp := aboutAppIconBitmap(); bmp != nil {
-						ui.Box(c.Key("sidebar-app-icon")).Size(18, 18).Radius(4).Clip().Children(func() {
-							ui.Image(c, bmp).Fill().Fit(ui.Cover)
-						})
-					} else {
-						ui.Icon(c, lucide.Tv()).FontSize(15).TextColor(tk.Text)
-					}
-					ui.Text(c, i18n.T(a.settings.language, "饼干TV")).FontSize(13.5).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
-				})
-			}
-			ui.Spacer(c)
-			a.renderSidebarToggleButton(c)
-		})
-
-		// Primary APTV navigation sequence: 频道, 收藏, 配置, 设置 (inline window launcher), 搜索, then 我的配置.
-		// Settings sits flush in slot 4 without a footer bar or harsh divider, while keeping Sidebar Up/Down
-		// keyboard traversal strictly on persistent views so arrowing never pops the Settings window.
-		a.syncSidebarSelection()
-		tLang := func(s string) string { return i18n.T(a.settings.language, s) }
-		sidebarTheme := *c.Theme()
-		sidebarTheme.Accent = tk.Fill
-		sidebarTheme.AccentText = tk.TextHeading
-		sidebarTheme.SurfacePressed = tk.FillSecondary
-		ui.Themed(c, &sidebarTheme).Grow(1).FillWidth().MinHeight(0).Background(ui.Transparent).Children(func() {
-			a.renderSidebarNavigation(c, tk, tLang)
-		})
-	})
-}
-
-func (a *app) renderSidebarNavigation(c *ui.Context, tk *theme.Tokens, tLang func(string) string) {
-	th := c.Theme()
-	focused := c.Focused(a.sidebarHandle)
-	sidebarItem := func(id string, icon *ui.SVG, label string) ui.Element {
-		// SidebarItem uses Accent for both the focus fill and unselected icons.
-		// Paint the leading icon separately to keep it legible on the neutral theme.
-		// The shared label metrics keep this sidebar on the Settings rail's type
-		// scale; the selected weight follows the selection, independently of focus.
-		item := ui.SidebarItem(c, id, nil, label).PaddingStart(th.Space(4) + 16).
-			FontSize(sidebarNavFontSize).FontWeight(sidebarNavWeight(a.sidebarSel == id))
-		color := tk.TextSecondary
-		if focused && a.sidebarSel == id {
-			color = tk.TextHeading
-		}
-		item.Children(func() {
-			ui.Box(c).Absolute().Start(th.Space(2)).Top(0).Bottom(0).Width(16).Center().Children(func() {
-				ui.Icon(c, icon).FontSize(16).TextColor(color)
-			})
-		})
-		return item
-	}
-	sb := ui.Sidebar(c.Key("main-sidebar"), &a.sidebarSel, func() {
-		if a.settings.showChannelTab {
-			sidebarItem("home", iconGlobe, tLang("频道"))
-		}
-		if a.settings.showFavoriteTab {
-			sidebarItem("favorites", iconHeartOutline, tLang("收藏"))
-		}
-		if a.settings.showConfigTab {
-			sidebarItem("configs", iconFolderGear, tLang("配置"))
-		}
-
-		// Inline Settings command styled identically to SidebarItem (no footer, no divider line).
-		settingsTooltip := tLang("打开设置")
-		if hint := a.shortcutReg().BindingFor("main.open_settings").DisplayString(); hint != "" {
-			settingsTooltip += " " + i18n.IsolateDisplayLTR(i18n.ResolveLanguage(a.settings.language), "("+hint+")")
-		}
-		setBtn := ui.ButtonBase(c.Key("sidebar-settings-btn")).Row().FillWidth().
-			AlignItems(ui.Center).Justify(ui.Start).
-			Gap(th.Space(2)).Padding(th.Space(1.5), th.Space(2)).Radius(th.Radius).Shrink(0).
-			Label(tLang("设置")).Tooltip(settingsTooltip)
-		switch {
-		case setBtn.Pressed():
-			setBtn.Background(th.SurfacePressed)
-		case setBtn.Hovered():
-			setBtn.Background(th.SurfaceHover)
-		}
-		setBtn.Children(func() {
-			ui.Icon(c, iconSettings).FontSize(16).TextColor(tk.TextSecondary)
-			// The launcher opens a window and has no selected state, so its label
-			// stays on the idle weight of the shared sidebar type scale.
-			ui.Text(c, tLang("设置")).FontSize(sidebarNavFontSize).FontWeight(sidebarNavWeightIdle).Grow(1).SingleLine()
-		})
-		if setBtn.Clicked() {
-			a.openSettingsWindow()
-		}
-
-		if a.settings.showSearchTab {
-			sidebarItem("search", iconSearch, tLang("搜索"))
-		}
-
-		// Retain the 我的配置 section heading even when empty, matching real APTV.
-		cfgCount := 0
-		ui.SidebarSection(c, tLang("我的配置"), nil, func() {
-			for _, cfg := range a.configs {
-				if cfg.Archive {
-					continue
-				}
-				cfgCount++
-				item := sidebarItem("cfg:"+cfg.ID, iconFolder, cfg.DisplayTitle())
-				chosenFocused := a.sidebarConfigRowOwnsFocus(cfg.ID, focused)
-				item.Children(func() {
-					countColor := tk.TextDescription
-					if chosenFocused {
-						countColor = tk.TextHeading
-					}
-					ui.Text(c, fmt.Sprintf("%d", cfg.ChannelCount)).FontSize(11).FontWeight(400).TextColor(countColor).SingleLine()
-					if cfg.ID == a.activeConfigID {
-						checkColor := tk.Primary
-						if chosenFocused {
-							checkColor = tk.TextHeading
-						}
-						ui.Icon(c, lucide.Check()).FontSize(13).TextColor(checkColor)
-					}
-				})
-			}
-			if cfgCount == 0 {
-				ui.Text(c, tLang("暂无配置")).FontSize(12).TextColor(tk.TextDescription).Padding(6, 8)
-			}
-		})
-	}).Grow(1).FillWidth().Background(ui.Transparent).Label(tLang("主导航"))
-	sb.Bind(&a.sidebarHandle)
-
-	if sb.Changed() {
-		prevTab := a.activeTab
-		if strings.HasPrefix(a.sidebarSel, "cfg:") {
-			cfgID := strings.TrimPrefix(a.sidebarSel, "cfg:")
-			if err := a.selectConfigWithPageSelection(cfgID, !a.settings.showChannelTab); err != nil {
-				a.sidebarSel = a.activeTab
-			} else if a.settings.showChannelTab {
-				a.activeTab = "home"
-			}
-		} else {
-			a.activeTab = a.sidebarSel
-		}
-		if a.activeTab != prevTab {
-			a.resetPrimaryTabSelection()
-			if a.activeTab == "search" && len(c.KeysDown()) == 0 {
-				// A pointer switch to 聚合搜索 puts the caret in the box; keyboard
-				// traversal keeps its focus on the sidebar so Down still walks items.
-				a.globalSearchFocusNext = true
-			}
-		}
-	}
-}
-
-func (a *app) syncSidebarSelection() {
-	if strings.HasPrefix(a.sidebarSel, "cfg:") {
-		cfgID := strings.TrimPrefix(a.sidebarSel, "cfg:")
-		cfg := a.findConfigByID(cfgID)
-		if a.activeTab != "home" || cfg == nil || cfg.Archive || cfgID != a.activeConfigID {
-			a.sidebarSel = a.activeTab
-		}
-		return
-	}
-	a.sidebarSel = a.activeTab
-}
-
-func mainContentBarPadding(c *ui.Context, bar ui.TitleBar, showToggle bool) (leftPad, rightPad float32) {
+func mainContentBarPadding(dir ui.Direction, bar ui.TitleBar, showToggle bool) (leftPad, rightPad float32) {
 	var barLeft, barRight float32
 	if showToggle {
 		barLeft, barRight = bar.Left, bar.Right
 	} else {
-		barLeft, barRight = titleBarEdgeInsets(c, bar, false)
+		barLeft, barRight = titleBarEdgeInsets(dir, bar, false)
 	}
-	isRTL := c.Direction() == ui.RightToLeft
+	isRTL := dir == ui.RightToLeft
 	leftPad, rightPad = 16, 12
 	if isRTL {
 		leftPad, rightPad = 12, 16
@@ -9669,263 +9369,887 @@ func mainContentBarPadding(c *ui.Context, bar ui.TitleBar, showToggle bool) (lef
 	return leftPad, rightPad
 }
 
-func (a *app) contentPane(c *ui.Context, bar ui.TitleBar, barH float32, showToggle bool) {
-	tk := lobeTokens(c)
-	var cfg *model.Config
-	if a.activeTab == "home" {
-		cfg = a.activeConfig()
-	}
-	pop := homeGroupPopover(c)
-	if a.activeTab != "home" || cfg == nil {
-		pop.open = false
-		pop.query = ""
-	}
-	favPop := favGroupPopover(c)
-	if a.activeTab != "favorites" || len(a.favorites) == 0 {
-		favPop.open = false
-		favPop.query = ""
-	}
-	leftPad, rightPad := mainContentBarPadding(c, bar, showToggle)
-	ui.Column(c.Key("content-pane")).Fill().MinWidth(0).Background(tk.BgLayout).Children(func() {
-		// The focus handle and the window drag live on separate nodes: MyGo's
-		// DragWindow answers only when the node under the pointer is a drag handle
-		// and nothing else, and TabStop itself sets flagFocusable. The wrapper
-		// holds the focus (TabStop(false): clicks and Focus reach it, Tab skips
-		// it) while the row inside stays a pure drag handle.
-		ui.Box(c.Key("content-header-wrap")).FillWidth().Height(barH).Shrink(0).
-			TabStop(false).FocusRing(false).Bind(&a.contentHeaderHandle).Children(func() {
-			ui.Row(c).Fill().AlignItems(ui.Center).
-				Padding(0, rightPad, 0, leftPad).Gap(8).Background(tk.BgContainer).DragWindow().Children(func() {
-				if showToggle {
-					a.renderSidebarToggleButton(c)
-				}
-
-				switch a.activeTab {
-				case "home":
-					title := i18n.T(a.settings.language, "频道列表")
-					sub := i18n.T(a.settings.language, "共 0 个频道")
-					if cfg != nil {
-						title = cfg.DisplayTitle()
-						sub = fmt.Sprintf(i18n.T(a.settings.language, "共%d个频道"), cfg.ChannelCount)
-					}
-					minTitleWidth := float32(64)
-					if a.isNarrowContentBar(c) {
-						minTitleWidth = 40
-					}
-					ui.Column(c).Grow(1).Shrink(1).MinWidth(minTitleWidth).Gap(1).Children(func() {
-						ui.Text(c, title).FontSize(14).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
-						if !a.isVODOrSeriesMode(cfg) {
-							ui.Text(c, sub).FontSize(11).TextColor(tk.TextDescription).SingleLine()
-						}
-					})
-					a.renderBusyIndicator(c)
-					a.renderHomeToolbar(c, cfg, pop)
-
-				case "favorites":
-					ui.Column(c).Grow(1).MinWidth(48).Gap(1).Children(func() {
-						ui.Text(c, i18n.T(a.settings.language, "收藏")).FontSize(14).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
-						ui.Text(c, fmt.Sprintf(i18n.T(a.settings.language, "共 %d 个频道"), len(a.favorites))).FontSize(11).TextColor(tk.TextDescription).SingleLine()
-					})
-					a.renderBusyIndicator(c)
-					a.renderFavoritesToolbar(c)
-
-				case "configs":
-					ui.Column(c).Grow(1).MinWidth(56).Gap(1).Children(func() {
-						ui.Text(c, i18n.T(a.settings.language, "配置中心")).FontSize(14).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
-						ui.Text(c, fmt.Sprintf(i18n.T(a.settings.language, "共 %d 项配置"), len(a.configs))).FontSize(11).TextColor(tk.TextDescription).SingleLine()
-					})
-					a.renderBusyIndicator(c)
-					a.renderConfigsToolbar(c)
-
-				case "search":
-					tr := i18n.Translator(a.settings.language)
-					extra := a.pagesExtra()
-					hasActiveCfg := a.activeConfigID != "" && a.findConfigByID(a.activeConfigID) != nil
-					scopeIsCurrent := hasActiveCfg && extra.searchScope == pagesSearchScopeCurrent
-					sub := tr("在您添加的所有配置中搜索频道")
-					if scopeIsCurrent {
-						sub = tr("在当前配置中搜索频道")
-					}
-					ui.Column(c).Grow(1).MinWidth(56).Gap(1).Children(func() {
-						ui.Text(c, tr("聚合搜索")).FontSize(14).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
-						ui.Text(c, sub).FontSize(11).TextColor(tk.TextDescription).SingleLine()
-					})
-					a.renderBusyIndicator(c)
-					if hasActiveCfg {
-						scopeLabel := tr("全部配置")
-						if scopeIsCurrent {
-							scopeLabel = tr("当前配置")
-						}
-						scopeBtn := action.StyleButton(c, ui.ButtonBase(c.Key("global-search-scope")), "", action.ButtonProps{
-							Variant: action.Filled,
-							Size:    theme.Small,
-						}).PaddingX(9).Gap(5).Shrink(0).Label(tr("搜索范围")).Tooltip(tr("切换搜索范围"))
-						if scopeIsCurrent {
-							scopeBtn.Border(1, tk.Border)
-						}
-						narrow := a.isNarrowContentBar(c)
-						scopeBtn.Children(func() {
-							if narrow {
-								ui.Icon(c, lucide.Filter()).FontSize(14).TextColor(tk.TextHeading).Shrink(0)
-							} else {
-								ui.Text(c, scopeLabel).FontWeight(500).TextColor(tk.TextHeading).SingleLine().Shrink(0)
-							}
-							ui.Icon(c, lucide.ChevronDown()).FontSize(12).TextColor(tk.TextSecondary).Shrink(0)
-						})
-						scopeBtn.Menu(func(m *ui.Menu) {
-							if m.Item(tr("全部配置")).Checked(!scopeIsCurrent).Chosen() {
-								extra.searchScope = pagesSearchScopeAll
-							}
-							if m.Item(tr("当前配置")).Checked(scopeIsCurrent).Chosen() {
-								extra.searchScope = pagesSearchScopeCurrent
-							}
-						})
-					}
-					searchInput := a.renderToolbarSearch(c.Key("global-search-field"), &a.globalSearchQuery, tr("搜索"), tr("聚合搜索输入"), 210)
-					if searchInput.Submitted() {
-						a.recordGlobalSearchHistory(a.globalSearchQuery)
-					}
-					if a.globalSearchFocusNext {
-						// Entering 聚合搜索 puts the caret in the box so typing starts at once (P1-5).
-						a.toolbarSearchHandle.Focus(c)
-						a.globalSearchFocusNext = false
-					}
-				}
-			})
-		})
-		layout.Divider(c, layout.DividerProps{})
-
-		ui.Column(c.Key("content-body-" + a.activeTab)).Grow(1).FillWidth().MinHeight(0).Children(func() {
-			a.renderTabBody(c)
-		})
-	})
-}
-
-func (a *app) isNarrowContentBar(c *ui.Context) bool {
-	winW, _ := c.Size()
+// isNarrowContentBar reports whether the content bar must trade its full-width
+// controls for icon-only ones. It reads the window size, sidebar and title bar
+// through their readers, so call it in a binding.
+func (a *app) isNarrowContentBar(w *windowSignals) bool {
+	winW := w.size.Get().Width
 	if winW <= 0 {
 		return false
 	}
-	bar := c.TitleBar()
-	leftPad, rightPad := mainContentBarPadding(c, bar, a.collapsed)
+	dir := lobeLangDirection(w.appearance.language.Get())
+	bar := w.titleBar.Get()
+	collapsed := w.catalog.collapsed != nil && w.catalog.collapsed.Get()
+	sidebarWidth := float32(0)
+	if w.catalog.sidebarWidth != nil {
+		sidebarWidth = w.catalog.sidebarWidth.Get()
+	}
+	leftPad, rightPad := mainContentBarPadding(dir, bar, collapsed)
 	available := winW - leftPad - rightPad
-	if a.collapsed {
+	if collapsed {
 		available -= 28 + 8 // Sidebar toggle and its gap in the content bar.
 	} else {
-		available -= max(clampSidebarWidth(a.sidebarWidth), mainSidebarMinWidth(c, bar)) + 1 // Split divider.
+		available -= max(clampSidebarWidth(sidebarWidth), mainSidebarMinWidth(dir, bar)) + 1 // Split divider.
 	}
 	// Leave room for the title, refresh status, and full-width search controls.
 	return available < 600
 }
 
-func (a *app) renderBusyIndicator(c *ui.Context) {
-	if a.busyMessage == "" {
-		return
-	}
-	tk := lobeTokens(c)
-	narrow := a.isNarrowContentBar(c)
-	tr := i18n.Translator(a.settings.language)
-	ui.Row(c.Key("busy-indicator")).AlignItems(ui.Center).Gap(5).MaxWidth(96).MinWidth(16).Shrink(1).Tooltip(a.busyMessage).Children(func() {
-		feedback.Spin(c, feedback.SpinProps{Size: theme.Small}, nil).AlignSelf(ui.Center)
-		if !narrow {
-			ui.Text(c, tr("刷新中")).FontSize(11).TextColor(tk.TextDescription).SingleLine().Shrink(1)
-		}
+// view is the main window's retained entry point.
+func (a *app) view() {
+	a.mountWindowUI(windowMain, a.mountMain)()
+}
+
+// mountMain builds the main window once: it seeds the window-local projections,
+// subscribes each model area separately so unrelated publications do no work,
+// and mounts the retained shell.
+func (a *app) mountMain(w *windowSignals) {
+	a.seedMainSignals(w)
+	a.watchWindowUI(w, changeNavigation, func() { a.projectMainNavigation(w) })
+	a.watchWindowUI(w, changeCatalog, func() { a.projectMainCatalog(w) })
+	a.watchWindowUI(w, changeCatalogCards, func() { a.projectMainCards(w) })
+	a.watchWindowUI(w, changeModal, func() { a.projectMainModal(w) })
+	a.watchWindowUI(w, changeSettings, func() {
+		a.repairMainTabSelection()
+		a.projectMainSettings(w)
+		a.projectMainNavigation(w)
 	})
+	applyAPTVTheme(w, false)
+	a.mountToastFor(w)
+
+	shell := &mainShell{
+		epoch: ui.NewSignal[uint64](0),
+		busy:  ui.NewSignal(a.busyMessage),
+	}
+	a.watchWindowUI(w, changeCatalogCards, func() {
+		shell.busy.Set(a.busyMessage)
+	})
+
+	ui.DynamicOn(func() mainShellKey {
+		return mainShellKey{
+			language:   w.appearance.language.Get(),
+			appearance: w.appearance.appearance.Get(),
+		}
+	}, func(k mainShellKey) {
+		a.mountMainShell(w, shell, k)
+	})
+	a.mountModals(w)
 }
 
-func (a *app) renderToolbarButton(c *ui.Context, key, label, tooltip, hotkey string, icon *ui.SVG, disabled bool) bool {
-	return a.renderToolbarToggleButton(c, key, label, tooltip, hotkey, icon, false, disabled)
-}
-
-func (a *app) renderToolbarSearch(c *ui.Context, query *string, placeholder, label string, width float32) ui.Element {
-	shortKey := ""
-	minWidth := float32(92)
-	if width >= 150 && !a.isNarrowContentBar(c) && !a.pageModalOpen() && !homeGroupPopover(c).open && !favGroupPopover(c).open {
-		shortKey = shortcutSearchHotkey(a.shortcutReg().BindingFor("main.focus_search"), c.FocusTakesText())
-		if shortKey != "" {
-			minWidth = 124
+// seedMainSignals allocates the main window's model projections and seeds them
+// from the canonical model so the first frame shows committed state.
+func (a *app) seedMainSignals(w *windowSignals) {
+	a.sidebarWidth = clampSidebarWidth(a.sidebarWidth)
+	cfg := &w.catalog
+	cfg.activeTab = ui.NewSignal(a.activeTab)
+	cfg.sidebarSel = ui.NewSignal(a.sidebarSel)
+	cfg.activeConfigID = ui.NewSignal(a.activeConfigID)
+	cfg.selectedFilter = ui.NewSignal(a.selectedFilter)
+	cfg.searchQuery = ui.NewSignal(a.searchQuery)
+	cfg.favSearchQuery = ui.NewSignal(a.favSearchQuery)
+	cfg.favGroupFilter = ui.NewSignal(a.favGroupFilter)
+	cfg.cfgSearchQuery = ui.NewSignal(a.cfgSearchQuery)
+	cfg.globalSearchQuery = ui.NewSignal(a.globalSearchQuery)
+	cfg.homeSelectedID = ui.NewSignal(a.homeSelectedID)
+	cfg.favSelectedID = ui.NewSignal(a.favSelectedID)
+	cfg.searchSelectedKey = ui.NewSignal(a.searchSelectedKey)
+	cfg.sidebarWidth = ui.NewSignal(a.sidebarWidth)
+	cfg.collapsed = ui.NewSignal(a.collapsed)
+	cfg.previewPaused = ui.NewSignal(a.previewPaused)
+	cfg.configsEditMode = ui.NewSignal(a.configsEditMode)
+	cfg.showArchivedConfigs = ui.NewSignal(a.showArchivedConfigs)
+	cfg.batchSelectMode = ui.NewSignal(a.batchSelectMode)
+	cfg.configsRev = ui.NewSignal(a.configsViewRev)
+	cfg.activeConfigRev = ui.NewSignal(a.configRevs[a.activeConfigID])
+	cfg.favoritesRev = ui.NewSignal(a.favoritesRev)
+	cfg.cardsRev = ui.NewSignal[uint64](0)
+	cfg.selectionEpoch = ui.NewSignal(a.selectionEpoch)
+	cfg.configs = ui.NewSignalFunc(slices.Clone(a.configs), nil)
+	cfg.favorites = ui.NewSignalFunc(slices.Clone(a.favorites), nil)
+	cfg.recentPlayed = ui.NewSignalFunc(slices.Clone(a.recentPlayed), nil)
+	cfg.batchSelected = ui.NewSet[string]()
+	for id, on := range a.batchSelected {
+		if on {
+			cfg.batchSelected.Add(id)
 		}
 	}
-	input := lobeToolbarSearchWithShortcut(c, query, placeholder, label, shortKey, width, minWidth)
-	input.Bind(&a.toolbarSearchHandle).OnShortcut(0, ui.KeyEscape, func() {
-		if c.ShortcutRepeated() {
+
+	modal := &w.modal
+	modal.addConfigOpen = ui.NewSignal(a.addModalOpen)
+	modal.editConfigOpen = ui.NewSignal(a.editCfgModalOpen)
+	modal.guideOpen = ui.NewSignal(a.guideModalOpen)
+	modal.shareOpen = ui.NewSignal(a.shareLinkOpen)
+	modal.deepLinkConfirmOpen = ui.NewSignal(a.deepLinkPlayConfirmOpen)
+	modal.addChannelOpen = ui.NewSignal(a.channelModalOpen)
+	modal.editChannelOpen = ui.NewSignal(a.editChModalOpen)
+	modal.channelDetailOpen = ui.NewSignal(a.detailChModalOpen)
+	modal.categoryOpen = ui.NewSignal(a.catModalOpen)
+	modal.batchMoveOpen = ui.NewSignal(a.batchMoveModalOpen)
+	modal.lanOpen = ui.NewSignal(a.lanModalOpen)
+	modal.configFormRev = ui.NewSignal[uint64](0)
+	modal.channelFormRev = ui.NewSignal[uint64](0)
+	modal.shareRev = ui.NewSignal[uint64](0)
+	modal.lanRev = ui.NewSignal[uint64](0)
+
+	settings := &w.settings
+	settings.values = ui.NewSignal(a.settings)
+	settings.categoryID = ui.NewSignal(a.settingsCategoryID)
+	settings.subSheet = ui.NewSignal(a.settingsSubSheet)
+	settings.dangerConfirmKind = ui.NewSignal(a.dangerConfirmKind)
+	settings.updateCheckErr = ui.NewSignal(a.updateCheckErr)
+	settings.resetConfirmOpen = ui.NewSignal(a.resetConfirmOpen)
+	settings.backupBusy = ui.NewSignal(a.backupBusy)
+	settings.webdavTestBusy = ui.NewSignal(a.webdavTestBusy)
+	settings.updateCheckBusy = ui.NewSignal(a.updateCheckBusy)
+	settings.updateLogModalOpen = ui.NewSignal(a.updateLogModalOpen)
+	settings.faqModalOpen = ui.NewSignal(a.faqModalOpen)
+	settings.updateCheckResult = ui.NewSignal(a.updateCheckResult)
+	settings.updateCheckLastAt = ui.NewSignal(a.updateCheckLastAt)
+	settings.userProxies = ui.NewSignalFunc(slices.Clone(a.userProxies), nil)
+	settings.opsRev = ui.NewSignal[uint64](0)
+}
+
+// projectMainNavigation publishes the navigation model into the window.
+func (a *app) projectMainNavigation(w *windowSignals) {
+	cfg := &w.catalog
+	a.sidebarWidth = clampSidebarWidth(a.sidebarWidth)
+	cfg.activeTab.Set(a.activeTab)
+	cfg.sidebarSel.Set(a.projectedSidebarSelection())
+	cfg.activeConfigID.Set(a.activeConfigID)
+	cfg.selectedFilter.Set(a.selectedFilter)
+	cfg.sidebarWidth.Set(a.sidebarWidth)
+	cfg.collapsed.Set(a.collapsed)
+}
+
+// projectMainCatalog publishes the catalog and search model into the window.
+func (a *app) projectMainCatalog(w *windowSignals) {
+	cfg := &w.catalog
+	cfg.configs.Set(slices.Clone(a.configs))
+	cfg.activeConfigRev.Set(a.configRevs[a.activeConfigID])
+	cfg.configsRev.Set(a.configsViewRev)
+	cfg.favorites.Set(slices.Clone(a.favorites))
+	cfg.favoritesRev.Set(a.favoritesRev)
+	cfg.recentPlayed.Set(slices.Clone(a.recentPlayed))
+	cfg.searchQuery.Set(a.searchQuery)
+	cfg.favSearchQuery.Set(a.favSearchQuery)
+	cfg.favGroupFilter.Set(a.favGroupFilter)
+	cfg.cfgSearchQuery.Set(a.cfgSearchQuery)
+	cfg.globalSearchQuery.Set(a.globalSearchQuery)
+	cfg.homeSelectedID.Set(a.homeSelectedID)
+	cfg.favSelectedID.Set(a.favSelectedID)
+	cfg.searchSelectedKey.Set(a.searchSelectedKey)
+	cfg.selectionEpoch.Set(a.selectionEpoch)
+	cfg.batchSelectMode.Set(a.batchSelectMode)
+	cfg.configsEditMode.Set(a.configsEditMode)
+	cfg.showArchivedConfigs.Set(a.showArchivedConfigs)
+	sync := make(map[string]bool, len(a.batchSelected))
+	for id, on := range a.batchSelected {
+		if on {
+			sync[id] = true
+			cfg.batchSelected.Add(id)
+		}
+	}
+	for _, id := range cfg.batchSelected.PeekKeys() {
+		if !sync[id] {
+			cfg.batchSelected.Delete(id)
+		}
+	}
+}
+
+// projectMainCards publishes card-level state that changes on preview and busy
+// updates.
+func (a *app) projectMainCards(w *windowSignals) {
+	cfg := &w.catalog
+	cfg.cardsRev.Set(cfg.cardsRev.Peek() + 1)
+	cfg.previewPaused.Set(a.previewPaused)
+}
+
+// projectMainModal publishes the modal flags the main window hosts.
+func (a *app) projectMainModal(w *windowSignals) {
+	m := &w.modal
+	m.addConfigOpen.Set(a.addModalOpen)
+	m.editConfigOpen.Set(a.editCfgModalOpen)
+	m.guideOpen.Set(a.guideModalOpen)
+	m.shareOpen.Set(a.shareLinkOpen)
+	m.deepLinkConfirmOpen.Set(a.deepLinkPlayConfirmOpen)
+	m.addChannelOpen.Set(a.channelModalOpen)
+	m.editChannelOpen.Set(a.editChModalOpen)
+	m.channelDetailOpen.Set(a.detailChModalOpen)
+	m.categoryOpen.Set(a.catModalOpen)
+	m.batchMoveOpen.Set(a.batchMoveModalOpen)
+	m.lanOpen.Set(a.lanModalOpen)
+	// The revision counters key the modals' own drafts; every modal publication
+	// moves them so a reopened form starts from the committed model.
+	m.configFormRev.Set(m.configFormRev.Peek() + 1)
+	m.channelFormRev.Set(m.channelFormRev.Peek() + 1)
+	m.shareRev.Set(m.shareRev.Peek() + 1)
+	m.lanRev.Set(m.lanRev.Peek() + 1)
+}
+
+// projectMainSettings publishes the settings snapshot and the state the main
+// window reads from it.
+func (a *app) projectMainSettings(w *windowSignals) {
+	s := &w.settings
+	s.values.Set(a.settings)
+	s.categoryID.Set(a.settingsCategoryID)
+	s.subSheet.Set(a.settingsSubSheet)
+	s.dangerConfirmKind.Set(a.dangerConfirmKind)
+	s.updateCheckErr.Set(a.updateCheckErr)
+	s.resetConfirmOpen.Set(a.resetConfirmOpen)
+	s.backupBusy.Set(a.backupBusy)
+	s.webdavTestBusy.Set(a.webdavTestBusy)
+	s.updateCheckBusy.Set(a.updateCheckBusy)
+	s.updateLogModalOpen.Set(a.updateLogModalOpen)
+	s.faqModalOpen.Set(a.faqModalOpen)
+	s.updateCheckResult.Set(a.updateCheckResult)
+	s.updateCheckLastAt.Set(a.updateCheckLastAt)
+	s.userProxies.Set(slices.Clone(a.userProxies))
+}
+
+// repairMainTabSelection restores the active tab when settings hid it. It runs
+// at startup and from the settings projection instead of during render.
+func (a *app) repairMainTabSelection() {
+	if (a.activeTab == "home" && !a.settings.showChannelTab) ||
+		(a.activeTab == "favorites" && !a.settings.showFavoriteTab) ||
+		(a.activeTab == "configs" && !a.settings.showConfigTab) ||
+		(a.activeTab == "search" && !a.settings.showSearchTab) {
+		a.activeTab = a.firstVisibleTab()
+		a.resetPrimaryTabSelection()
+	}
+}
+
+// projectedSidebarSelection reconciles the sidebar selection with the active
+// tab and the active config, returning the value the sidebar should show.
+func (a *app) projectedSidebarSelection() string {
+	if strings.HasPrefix(a.sidebarSel, "cfg:") {
+		cfgID := strings.TrimPrefix(a.sidebarSel, "cfg:")
+		cfg := a.findConfigByID(cfgID)
+		if a.activeTab != "home" || cfg == nil || cfg.Archive || cfgID != a.activeConfigID {
+			a.sidebarSel = a.activeTab
+		}
+		return a.sidebarSel
+	}
+	a.sidebarSel = a.activeTab
+	return a.sidebarSel
+}
+
+// mountMainShell builds the retained element tree of one main window.
+func (a *app) mountMainShell(w *windowSignals, shell *mainShell, k mainShellKey) {
+	tr := func(key string) string { return i18n.T(k.language, key) }
+	dir := lobeLangDirection(k.language)
+	pop := homeGroupPopover()
+	favPop := favGroupPopover()
+
+	guardShortcut := func(fn func()) func() {
+		return func() {
+			if a.pageModalOpen() || pop.isOpen() || favPop.isOpen() {
+				return
+			}
+			fn()
+		}
+	}
+	guardBareMainShortcut := func(actionID string, fn func()) func() {
+		b := a.shortcutReg().BindingFor(actionID)
+		bareOrShiftOnly := normalizeShortcutModifiers(b.Mods)&^ui.Shift == 0
+		return func() {
+			if bareOrShiftOnly && (a.pageModalOpen() || pop.isOpen() || favPop.isOpen()) {
+				return
+			}
+			fn()
+		}
+	}
+
+	toggleSidebar := func() {
+		if ui.Current().ShortcutRepeated() {
 			return
 		}
-		if *query != "" {
-			*query = ""
-		} else {
-			a.contentHeaderHandle.Focus(c)
+		a.toggleSidebarCollapsed()
+	}
+	a.bindMainShortcut(w, "main.toggle_sidebar", guardBareMainShortcut("main.toggle_sidebar", toggleSidebar))
+	// Preserve Cmd+Alt+S as a secondary sidebar toggle alias when not assigned elsewhere.
+	if b := a.shortcutReg().BindingFor("main.toggle_sidebar"); !b.IsEmpty() {
+		altSidebar := ShortcutBinding{Mods: ui.Cmd | ui.Alt, Key: ui.KeyS}
+		if b != altSidebar && a.isShortcutBindingFreeInScope(ScopeMain, altSidebar) {
+			ui.Shortcut(altSidebar.Mods, altSidebar.Key, toggleSidebar)
 		}
+	}
+	a.bindMainShortcut(w, "main.open_settings", guardBareMainShortcut("main.open_settings", a.openSettingsWindow))
+	a.bindMainShortcut(w, "main.open_quick_play", guardBareMainShortcut("main.open_quick_play", a.openQuickPlayWindow))
+	a.bindMainShortcut(w, "main.focus_search", guardShortcut(func() {
+		ui.Flush()
+		if shell.searchEl.Valid() {
+			shell.searchEl.Focus()
+		}
+	}))
+	for i, actionID := range []string{"main.tab_1", "main.tab_2", "main.tab_3", "main.tab_4"} {
+		idx := i
+		a.bindMainShortcut(w, actionID, guardShortcut(func() {
+			if a.switchPrimaryTab(idx) && a.activeTab == "search" && len(ui.Current().KeysDown()) == 0 {
+				// Entering 聚合搜索 by shortcut puts the caret in the box.
+				ui.Flush()
+				if shell.searchEl.Valid() {
+					shell.searchEl.Focus()
+				}
+			}
+		}))
+	}
+	a.bindMainShortcut(w, "main.refresh", guardShortcut(a.refreshCurrentContext))
+	a.bindMainShortcut(w, "main.add_config", guardShortcut(func() { a.openAddConfigModal(0) }))
+	a.bindMainShortcut(w, "main.open_browser", guardShortcut(a.openBrowserWindow))
+	a.bindMainShortcut(w, "main.open_split", guardShortcut(a.openSplitWindow))
+
+	vibrant := ui.Current().Vibrancy().Get() && k.appearance == "跟随系统"
+	root := ui.Box().Key("main-root")
+	root.Style(s.Width(s.Fill), s.Height(s.Fill), s.Dynamic(func() s.Attr {
+		if ui.Current().Vibrancy().Get() && w.appearance.appearance.Get() == "跟随系统" {
+			return s.Background(s.Transparent)
+		}
+		return s.Background(lobeTokens().BgLayout)
+	}))
+	root.Children(func() {
+		ui.Show(func() bool { return w.catalog.collapsed.Get() }, func() {
+			a.contentPane(w, shell, tr, dir, true)
+		}, func() {
+			a.splitMainPane(w, shell, tr, dir, vibrant)
+		})
 	})
-	return input
 }
 
-// renderToolbarToggleButton is the pressed-state variant used by batch selection.
-func (a *app) renderToolbarToggleButton(c *ui.Context, key, label, tooltip, hotkey string, icon *ui.SVG, active, disabled bool) bool {
-	btn := lobeStyledActionIcon(c.Key(key), icon, action.ActionIconProps{
+// splitMainPane lays out the sidebar and content panes with the drag divider.
+func (a *app) splitMainPane(w *windowSignals, shell *mainShell, tr func(string) string, dir ui.Direction, vibrant bool) {
+	bar := w.titleBar.Get()
+	minWidth := mainSidebarMinWidth(dir, bar)
+	split := ui.Split(w.catalog.sidebarWidth, func() {
+		a.sidebarPane(w, shell, tr, dir, bar, vibrant)
+	}, func() {
+		a.contentPane(w, shell, tr, dir, false)
+	})
+	split.Reset(max(a.resetWidth(), minWidth))
+	split.Limits(ui.SplitLimits{FirstMin: minWidth})
+	split.OnChange(func() {
+		width := max(clampSidebarWidth(w.catalog.sidebarWidth.Peek()), minWidth)
+		if width != w.catalog.sidebarWidth.Peek() {
+			w.catalog.sidebarWidth.Set(width)
+		}
+		a.sidebarWidth = width
+		// Persist after the drag settles instead of writing SQLite per frame.
+		a.scheduleSidebarWidthPersist()
+	})
+	split.Style(s.Width(s.Fill), s.Height(s.Fill))
+}
+
+// sidebarPane draws the navigation rail.
+func (a *app) sidebarPane(w *windowSignals, shell *mainShell, tr func(string) string, dir ui.Direction, bar ui.TitleBar, vibrant bool) {
+	col := ui.Column().Key("sidebar-pane")
+	col.Style(s.Width(s.Fill), s.Height(s.Fill), s.MinWidth(0))
+	if !vibrant {
+		col.Style(s.Background(lobeTokens().BgLayout))
+	}
+	col.Children(func() {
+		barH := resolvedTitleBarHeight(bar)
+		barLeft, barRight := titleBarEdgeInsets(dir, bar, true)
+		leftPad := float32(12)
+		if barLeft > 0 {
+			leftPad = max(barLeft+6, 12)
+		}
+		rightPad := float32(8)
+		if barRight > 0 {
+			rightPad = max(barRight+6, 12)
+		}
+		ui.Row().Style(s.Height(barH), s.NoShrink(true), s.Align(s.Center), s.Padding(0, rightPad, 0, leftPad)).DragWindow().Children(func() {
+			if barLeft == 0 && barRight == 0 {
+				ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+					if bmp := aboutAppIconBitmap(); bmp != nil {
+						ui.Box().Key("sidebar-app-icon").Style(s.Width(18), s.Height(18), s.Radius(4), s.Overflow(s.Clip)).Children(func() {
+							ui.Image(bmp).Fit(ui.Cover).Style(s.Width(s.Fill), s.Height(s.Fill))
+						})
+					} else {
+						ui.Icon(lucide.Tv()).Style(s.FontSize(15), s.TextColor(lobeTokens().Text))
+					}
+					ui.Text(tr("饼干TV")).Style(s.FontSize(13.5), s.FontWeight(600), s.TextColor(lobeTokens().TextHeading), s.SingleLine(true))
+				})
+			}
+			ui.Spacer()
+			a.renderSidebarToggleButton(w, shell, tr)
+		})
+		a.renderSidebarNavigation(w, shell, tr, dir)
+	})
+}
+
+func (a *app) renderSidebarToggleButton(w *windowSignals, shell *mainShell, tr func(string) string) {
+	label := tr("收起侧边栏")
+	if w.catalog.collapsed.Get() {
+		label = tr("展开侧边栏")
+	}
+	title := staticStr(label)
+	btn := lobeActionIcon(lucide.PanelLeft(), title, nil, nil, a.toggleSidebarCollapsed)
+	btn.Key("sidebar-toggle").Label(title)
+	overlay.Tooltip(btn, title, overlay.TooltipProps{Hotkey: a.shortcutTooltipHotkey("main.toggle_sidebar")})
+}
+
+// renderSidebarNavigation draws the primary tabs, the inline Settings launcher
+// and the config rows. The selections are bindings, so the rail keeps its focus
+// across catalog updates instead of remounting.
+func (a *app) renderSidebarNavigation(w *windowSignals, shell *mainShell, tr func(string) string, dir ui.Direction) {
+	tk := lobeTokens()
+	sidebarSel := w.catalog.sidebarSel
+	activeID := w.catalog.activeConfigID
+	focused := func() bool { return shell.sidebarEl.Focused() }
+	sidebarItem := func(id string, icon *ui.SVG, label string) ui.Element {
+		item := ui.SidebarItem(id, nil, label)
+		item.Style(
+			s.PaddingStart(float32(32)),
+			s.FontSize(sidebarNavFontSize),
+			s.FontWeight(func() s.Weight {
+				if sidebarSel.Get() == id {
+					return s.Weight(sidebarNavWeightSelected)
+				}
+				return s.Weight(sidebarNavWeightIdle)
+			}),
+		)
+		item.Children(func() {
+			ui.Box().Style(s.Position(s.Absolute), s.InsetStart(float32(8)), s.Top(0), s.Bottom(0), s.Width(16), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+				ui.Icon(icon).Style(s.FontSize(16), s.TextColor(func() s.Color {
+					if focused() && sidebarSel.Get() == id {
+						return tk.TextHeading
+					}
+					return tk.TextSecondary
+				}))
+			})
+		})
+		return item
+	}
+
+	sb := ui.Sidebar(sidebarSel, func() {
+		ui.Show(func() bool { return w.settings.values.Get().showChannelTab }, func() {
+			sidebarItem("home", iconGlobe, tr("频道"))
+		})
+		ui.Show(func() bool { return w.settings.values.Get().showFavoriteTab }, func() {
+			sidebarItem("favorites", iconHeartOutline, tr("收藏"))
+		})
+		ui.Show(func() bool { return w.settings.values.Get().showConfigTab }, func() {
+			sidebarItem("configs", iconFolderGear, tr("配置"))
+		})
+
+		// Inline Settings command styled identically to SidebarItem (no footer, no divider line).
+		settingsTooltip := tr("打开设置")
+		if hint := a.shortcutReg().BindingFor("main.open_settings").DisplayString(); hint != "" {
+			settingsTooltip += " " + i18n.IsolateDisplayLTR(i18n.ResolveLanguage(w.appearance.language.Get()), "("+hint+")")
+		}
+		setLabel := tr("设置")
+		setBtn := ui.ButtonBase().Key("sidebar-settings-btn")
+		setBtn.Style(
+			s.Direction(s.Horizontal), s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Start),
+			s.Gap(float32(8)), s.Padding(float32(6), float32(8)),
+			s.Radius(tk.BorderRadius), s.NoShrink(true),
+			s.Cursor(s.CursorPointer),
+			s.Hover(s.Background(tk.FillSecondary)),
+			s.Pressed(s.Background(tk.Fill)),
+		)
+		setBtn.Label(setLabel).Tooltip(settingsTooltip)
+		setBtn.Children(func() {
+			ui.Icon(iconSettings).Style(s.FontSize(16), s.TextColor(tk.TextSecondary))
+			// The launcher opens a window and has no selected state, so its label
+			// stays on the idle weight of the shared sidebar type scale.
+			ui.Text(setLabel).Style(s.FontSize(sidebarNavFontSize), s.FontWeight(s.Weight(sidebarNavWeightIdle)), s.Grow(1), s.SingleLine(true))
+		})
+		setBtn.OnClick(a.openSettingsWindow)
+
+		ui.Show(func() bool { return w.settings.values.Get().showSearchTab }, func() {
+			sidebarItem("search", iconSearch, tr("搜索"))
+		})
+
+		// Retain the 我的配置 section heading even when empty, matching real APTV.
+		ui.SidebarSection(tr("我的配置"), nil, func() {
+			ui.For(w.catalog.configs, func(cfg *model.Config) string { return cfg.ID }, func(cfg *model.Config) {
+				if cfg == nil || cfg.Archive {
+					return
+				}
+				id := "cfg:" + cfg.ID
+				item := sidebarItem(id, iconFolder, cfg.DisplayTitle())
+				chosenFocused := func() bool {
+					return shell.sidebarEl.Focused() && activeID.Get() == cfg.ID && sidebarSel.Get() == id
+				}
+				item.Children(func() {
+					ui.Text(func() string { return fmt.Sprintf("%d", cfg.ChannelCount) }).Style(
+						s.FontSize(11), s.FontWeight(400), s.SingleLine(true),
+						s.TextColor(func() s.Color {
+							if chosenFocused() {
+								return tk.TextHeading
+							}
+							return tk.TextDescription
+						}),
+					)
+					ui.Show(func() bool { return activeID.Get() == cfg.ID }, func() {
+						ui.Icon(lucide.Check()).Style(s.FontSize(13), s.TextColor(func() s.Color {
+							if chosenFocused() {
+								return tk.TextHeading
+							}
+							return tk.Primary
+						}))
+					})
+				})
+			})
+			ui.Show(func() bool { return len(w.catalog.configs.Get()) == 0 }, func() {
+				ui.Text(tr("暂无配置")).Style(s.FontSize(12), s.TextColor(tk.TextDescription), s.Padding(6, 8))
+			})
+		})
+	})
+	sb.Style(s.Grow(1), s.Width(s.Fill), s.Background(s.Transparent))
+	sb.Label(tr("主导航"))
+	sb.OnChange(func() { a.commitSidebarSelection(w, shell) })
+	shell.sidebarEl = sb
+}
+
+// commitSidebarSelection applies a sidebar choice to the model and publishes
+// the navigation state the rest of the app reads.
+func (a *app) commitSidebarSelection(w *windowSignals, shell *mainShell) {
+	sel := w.catalog.sidebarSel.Peek()
+	pointer := len(ui.Current().KeysDown()) == 0
+	prevTab := a.activeTab
+	a.sidebarSel = sel
+	if strings.HasPrefix(sel, "cfg:") {
+		cfgID := strings.TrimPrefix(sel, "cfg:")
+		if err := a.selectConfigWithPageSelection(cfgID, !a.settings.showChannelTab); err != nil {
+			a.sidebarSel = a.activeTab
+			w.catalog.sidebarSel.Set(a.sidebarSel)
+		} else if a.settings.showChannelTab {
+			a.activeTab = "home"
+		}
+	} else {
+		a.activeTab = sel
+	}
+	focusSearch := false
+	if a.activeTab != prevTab {
+		a.resetPrimaryTabSelection()
+		if a.activeTab == "search" && pointer {
+			// A pointer switch to 聚合搜索 puts the caret in the box; keyboard
+			// traversal keeps its focus on the sidebar so Down still walks items.
+			focusSearch = true
+		}
+	}
+	a.publishUI(changeNavigation | changeCatalog)
+	if focusSearch {
+		ui.Flush()
+		if shell.searchEl.Valid() {
+			shell.searchEl.Focus()
+		}
+	}
+}
+
+// contentPane draws the content header and mounts the tab body.
+func (a *app) contentPane(w *windowSignals, shell *mainShell, tr func(string) string, dir ui.Direction, showToggle bool) {
+	tk := lobeTokens()
+	col := ui.Column().Key("content-pane")
+	col.Style(s.Width(s.Fill), s.Height(s.Fill), s.MinWidth(0), s.Background(tk.BgLayout))
+	col.Children(func() {
+		// The focus wrapper and the window drag live on separate nodes: MyGo's
+		// DragWindow answers only when the node under the pointer is a drag handle
+		// and nothing else, and TabStop itself sets flagFocusable. The wrapper
+		// holds the focus (TabStop(false): clicks and Focus reach it, Tab skips
+		// it) while the row inside stays a pure drag handle.
+		headerWrap := ui.Box().Key("content-header-wrap")
+		headerWrap.Style(s.Width(s.Fill), s.NoShrink(true),
+			s.Height(func() float32 { return resolvedTitleBarHeight(w.titleBar.Get()) }))
+		headerWrap.TabStop(false).FocusRing(false)
+		headerWrap.Children(func() {
+			ui.Row().Style(
+				s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Gap(8), s.Background(tk.BgContainer),
+				s.Dynamic(func() s.Attr {
+					leftPad, rightPad := mainContentBarPadding(dir, w.titleBar.Get(), showToggle)
+					return s.Padding(0, rightPad, 0, leftPad)
+				}),
+			).DragWindow().Children(func() {
+				if showToggle {
+					a.renderSidebarToggleButton(w, shell, tr)
+				}
+				a.renderContentHeaderBody(w, shell, tr)
+			})
+		})
+		shell.headerEl = headerWrap
+		layout.Divider(layout.DividerProps{})
+		ui.Column().Key("content-body").Style(s.Grow(1), s.Width(s.Fill), s.MinHeight(0)).Children(func() {
+			a.mountTabBody(w)
+		})
+	})
+}
+
+// renderContentHeaderBody builds the per-tab title and toolbar.
+func (a *app) renderContentHeaderBody(w *windowSignals, shell *mainShell, tr func(string) string) {
+	ui.Dynamic(func() {
+		tab := w.catalog.activeTab.Get()
+		_ = w.catalog.configsEditMode.Get()
+		_ = w.catalog.batchSelectMode.Get()
+		switch tab {
+		case "home":
+			a.renderHomeHeader(w, shell, tr)
+		case "favorites":
+			a.renderFavoritesHeader(w, shell, tr)
+		case "configs":
+			a.renderConfigsHeader(w, shell, tr)
+		case "search":
+			a.renderSearchHeader(w, shell, tr)
+		}
+	})
+}
+
+// projectedActiveConfig returns the active config from the window's catalog
+// projection, reading the signals so bindings follow catalog updates.
+func projectedActiveConfig(w *windowSignals) *model.Config {
+	id := w.catalog.activeConfigID.Get()
+	if id == "" {
+		return nil
+	}
+	for _, cfg := range w.catalog.configs.Get() {
+		if cfg != nil && cfg.ID == id && !cfg.Archive {
+			return cfg
+		}
+	}
+	return nil
+}
+
+func (a *app) renderHomeHeader(w *windowSignals, shell *mainShell, tr func(string) string) {
+	tk := lobeTokens()
+	ui.Column().Style(s.Grow(1), s.Shrink(1), s.MinWidth(64), s.Gap(1)).Children(func() {
+		ui.Text(func() string {
+			if cfg := projectedActiveConfig(w); cfg != nil {
+				return cfg.DisplayTitle()
+			}
+			return tr("频道列表")
+		}).Style(s.FontSize(14), s.FontWeight(600), s.TextColor(tk.TextHeading), s.SingleLine(true))
+		ui.Show(func() bool { return !a.isVODOrSeriesMode(projectedActiveConfig(w)) }, func() {
+			ui.Text(func() string {
+				if cfg := projectedActiveConfig(w); cfg != nil {
+					return fmt.Sprintf(tr("共%d个频道"), cfg.ChannelCount)
+				}
+				return tr("共 0 个频道")
+			}).Style(s.FontSize(11), s.TextColor(tk.TextDescription), s.SingleLine(true))
+		})
+	})
+	a.renderBusyIndicator(w, shell, tr)
+	ui.DynamicOn(func() string { return w.catalog.activeConfigID.Get() }, func(string) {
+		a.renderHomeToolbar(w, shell, tr)
+	})
+}
+
+func (a *app) renderFavoritesHeader(w *windowSignals, shell *mainShell, tr func(string) string) {
+	tk := lobeTokens()
+	ui.Column().Style(s.Grow(1), s.MinWidth(48), s.Gap(1)).Children(func() {
+		ui.Text(tr("收藏")).Style(s.FontSize(14), s.FontWeight(600), s.TextColor(tk.TextHeading), s.SingleLine(true))
+		ui.Text(func() string { return fmt.Sprintf(tr("共 %d 个频道"), len(w.catalog.favorites.Get())) }).
+			Style(s.FontSize(11), s.TextColor(tk.TextDescription), s.SingleLine(true))
+	})
+	a.renderBusyIndicator(w, shell, tr)
+	a.renderFavoritesToolbar(w, shell, tr)
+}
+
+func (a *app) renderConfigsHeader(w *windowSignals, shell *mainShell, tr func(string) string) {
+	tk := lobeTokens()
+	ui.Column().Style(s.Grow(1), s.MinWidth(56), s.Gap(1)).Children(func() {
+		ui.Text(tr("配置中心")).Style(s.FontSize(14), s.FontWeight(600), s.TextColor(tk.TextHeading), s.SingleLine(true))
+		ui.Text(func() string { return fmt.Sprintf(tr("共 %d 项配置"), len(w.catalog.configs.Get())) }).
+			Style(s.FontSize(11), s.TextColor(tk.TextDescription), s.SingleLine(true))
+	})
+	a.renderBusyIndicator(w, shell, tr)
+	a.renderConfigsToolbar(w, shell, tr)
+}
+
+func (a *app) renderSearchHeader(w *windowSignals, shell *mainShell, tr func(string) string) {
+	tk := lobeTokens()
+	extra := a.pagesExtra()
+	scoped := func() bool {
+		_ = w.catalog.activeConfigID.Get()
+		return a.activeConfigID != "" && a.findConfigByID(a.activeConfigID) != nil && extra.searchScope == pagesSearchScopeCurrent
+	}
+	ui.Column().Style(s.Grow(1), s.MinWidth(56), s.Gap(1)).Children(func() {
+		ui.Text(tr("聚合搜索")).Style(s.FontSize(14), s.FontWeight(600), s.TextColor(tk.TextHeading), s.SingleLine(true))
+		ui.Text(func() string {
+			if scoped() {
+				return tr("在当前配置中搜索频道")
+			}
+			return tr("在您添加的所有配置中搜索频道")
+		}).Style(s.FontSize(11), s.TextColor(tk.TextDescription), s.SingleLine(true))
+	})
+	a.renderBusyIndicator(w, shell, tr)
+	ui.Dynamic(func() {
+		_ = shell.epoch.Get()
+		hasActiveCfg := a.activeConfigID != "" && a.findConfigByID(a.activeConfigID) != nil
+		if !hasActiveCfg {
+			return
+		}
+		scopeIsCurrent := extra.searchScope == pagesSearchScopeCurrent
+		scopeLabel := tr("全部配置")
+		if scopeIsCurrent {
+			scopeLabel = tr("当前配置")
+		}
+		scopeBtn := action.StyleButton(ui.ButtonBase(), "", action.ButtonProps{
+			Variant: action.Filled,
+			Size:    theme.Small,
+		})
+		scopeBtn.Key("global-search-scope").Style(s.PaddingX(9), s.Gap(5), s.NoShrink(true), s.Cursor(s.CursorPointer))
+		if scopeIsCurrent {
+			scopeBtn.Style(s.BorderWidth(1), s.BorderColor(tk.Border))
+		}
+		scopeBtn.Label(tr("搜索范围")).Tooltip(tr("切换搜索范围"))
+		scopeBtn.Children(func() {
+			ui.Show(func() bool { return a.isNarrowContentBar(w) }, func() {
+				ui.Icon(lucide.Filter()).Style(s.FontSize(14), s.TextColor(tk.TextHeading), s.NoShrink(true))
+			}, func() {
+				ui.Text(scopeLabel).Style(s.FontWeight(500), s.TextColor(tk.TextHeading), s.SingleLine(true), s.NoShrink(true))
+			})
+			ui.Icon(lucide.ChevronDown()).Style(s.FontSize(12), s.TextColor(tk.TextSecondary), s.NoShrink(true))
+		})
+		scopeBtn.Menu(func(m *ui.Menu) {
+			m.Item(tr("全部配置")).Checked(!scopeIsCurrent).OnClick(func() {
+				extra.searchScope = pagesSearchScopeAll
+				shell.dirty()
+				a.publishUI(changeCatalog)
+			})
+			m.Item(tr("当前配置")).Checked(scopeIsCurrent).OnClick(func() {
+				extra.searchScope = pagesSearchScopeCurrent
+				shell.dirty()
+				a.publishUI(changeCatalog)
+			})
+		})
+	})
+	input := a.renderToolbarSearch(w, shell, w.catalog.globalSearchQuery, "global-search-field", tr("搜索"), tr("聚合搜索输入"), 210, func(query string) {
+		a.globalSearchQuery = query
+		a.publishUI(changeCatalog)
+	})
+	input.OnSubmit(func() {
+		a.recordGlobalSearchHistory(a.globalSearchQuery)
+		a.publishUI(changeCatalog)
+	})
+}
+
+// renderBusyIndicator shows the refresh spinner while the busy latch is set.
+func (a *app) renderBusyIndicator(w *windowSignals, shell *mainShell, tr func(string) string) {
+	ui.Show(func() bool { return shell.busy.Get() != "" }, func() {
+		tk := lobeTokens()
+		ui.Row().Key("busy-indicator").Style(s.Align(s.Center), s.Gap(5), s.MaxWidth(96), s.MinWidth(16), s.Shrink(1)).
+			Tooltip(func() string { return shell.busy.Peek() }).Children(func() {
+			feedback.Spin(feedback.SpinProps{Size: theme.Small}, nil).Style(s.AlignSelf(s.Center))
+			ui.Show(func() bool { return !a.isNarrowContentBar(w) }, func() {
+				ui.Text(tr("刷新中")).Style(s.FontSize(11), s.TextColor(tk.TextDescription), s.SingleLine(true), s.Shrink(1))
+			})
+		})
+	})
+}
+
+// renderToolbarButton draws an icon command; the caller runs its action in the
+// button's handler.
+func (a *app) renderToolbarButton(svg *ui.SVG, key, label, tooltip, hotkey string, disabled func() bool, onClick func()) ui.Element {
+	title := staticStr(label)
+	btn := lobeStyledActionIcon(svg, action.ActionIconProps{
 		Variant:   action.ActionIconBorderless,
 		BlockSize: 28,
 		GlyphSize: 15,
-		Active:    active,
-	}, disabled).Label(label)
-	overlay.Tooltip(c, btn, tooltip, overlay.TooltipProps{Hotkey: hotkey})
-	return btn.Clicked()
+		Title:     label,
+	}, disabled)
+	btn.Key(key).Label(title).OnClick(onClick)
+	overlay.Tooltip(btn, staticStr(tooltip), overlay.TooltipProps{Hotkey: hotkey})
+	return btn
 }
 
-type homeGroupPopoverState struct {
-	open  bool
-	query string
+// renderToolbarToggleButton draws an icon command with a dynamic label and an
+// active state.
+func (a *app) renderToolbarToggleButton(svg *ui.SVG, key string, label, tooltip func() string, hotkey string, active func() bool, disabled func() bool, onClick func()) ui.Element {
+	btn := lobeStyledActionIcon(svg, action.ActionIconProps{
+		Variant:    action.ActionIconBorderless,
+		BlockSize:  28,
+		GlyphSize:  15,
+		TitleText:  label,
+		ActiveWhen: active,
+	}, disabled)
+	btn.Key(key).Label(label).OnClick(onClick)
+	overlay.Tooltip(btn, tooltip, overlay.TooltipProps{Hotkey: hotkey})
+	return btn
 }
 
-func homeGroupPopover(c *ui.Context) *homeGroupPopoverState {
-	return ui.Local(c.Root(), "home-group-popover-state", func() homeGroupPopoverState { return homeGroupPopoverState{} })
+// renderToolbarSearch draws the shared search field with its shortcut hint and
+// commits user edits through commit.
+func (a *app) renderToolbarSearch(w *windowSignals, shell *mainShell, query *ui.Signal[string], key, placeholder, label string, width float32, commit func(string)) *ui.TextInputElement {
+	shortKey := func() string {
+		if width < 150 || a.isNarrowContentBar(w) || a.pageModalOpen() || homeGroupPopover().isOpen() || favGroupPopover().isOpen() {
+			return ""
+		}
+		return shortcutSearchHotkey(a.shortcutReg().BindingFor("main.focus_search"), ui.Current().FocusTakesText())
+	}
+	minWidth := float32(92)
+	if shortKey() != "" {
+		minWidth = 124
+	}
+	input := lobeToolbarSearchWithShortcut(query, staticStr(placeholder), staticStr(label), shortKey, width, minWidth)
+	input.Key(key)
+	input.Style(s.Width(func() float32 {
+		if width >= 150 && a.isNarrowContentBar(w) {
+			return 100
+		}
+		return width
+	}))
+	input.OnChange(func() {
+		commit(query.Peek())
+		a.publishUI(changeCatalog)
+	})
+	input.OnShortcut(0, ui.KeyEscape, func() {
+		if ui.Current().ShortcutRepeated() {
+			return
+		}
+		if query.Peek() != "" {
+			query.Set("")
+			commit("")
+			a.publishUI(changeCatalog)
+		} else {
+			shell.headerEl.Focus()
+		}
+	})
+	shell.searchEl = input.Element
+	return input
 }
 
-func (a *app) renderHomeToolbar(c *ui.Context, cfg *model.Config, pop *homeGroupPopoverState) {
-	tr := i18n.Translator(a.settings.language)
-	narrow := a.isNarrowContentBar(c)
+func (a *app) renderHomeToolbar(w *windowSignals, shell *mainShell, tr func(string) string) {
+	cfg := a.activeConfig()
+	narrow := func() bool { return a.isNarrowContentBar(w) }
+	busyOrVOD := func() bool {
+		_ = w.catalog.cardsRev.Get()
+		return shell.busy.Get() != "" || a.vodSeriesBusy(cfg)
+	}
 
 	// Match real APTV's calm top-right rhythm: Quick Play, Category Picker, Refresh, More (···), Search.
 	// Browser (⌘B) and Split View (⇧⌘M) live cleanly inside the More menu so the toolbar stays uncluttered.
-	if a.renderToolbarButton(c, "toolbar-quick-play", tr("快速播放"), tr("快速播放"), a.shortcutTooltipHotkey("main.open_quick_play"), lucide.Tv(), false) {
-		a.openQuickPlayWindow()
-	}
+	a.renderToolbarButton(lucide.Tv(), "toolbar-quick-play", tr("快速播放"), tr("快速播放"),
+		a.shortcutTooltipHotkey("main.open_quick_play"), nil, a.openQuickPlayWindow)
 
 	if cfg != nil {
-		a.renderHomeGroupPopover(c, cfg, pop, narrow)
+		a.renderHomeGroupPopover(w, shell, cfg, tr)
 	}
 
-	ui.Toolbar(c.Key("home-toolbar"), func() {
+	ui.Toolbar(func() {
 		if isConfigRefreshable(cfg) {
-			refreshBusy := a.busyMessage != "" || a.vodSeriesBusy(cfg)
-			if a.renderToolbarButton(c, "toolbar-refresh", tr("刷新"), tr("刷新当前配置"), a.shortcutTooltipHotkey("main.refresh"), lucide.RefreshCw(), refreshBusy) {
-				if !a.refreshActiveVODSeriesIfNeeded(cfg) {
-					a.previewPaused = false
-					a.refreshConfigAsync(cfg)
-				}
-			}
+			a.renderToolbarButton(lucide.RefreshCw(), "toolbar-refresh", tr("刷新"), tr("刷新当前配置"),
+				a.shortcutTooltipHotkey("main.refresh"), busyOrVOD, func() {
+					if !a.refreshActiveVODSeriesIfNeeded(cfg) {
+						a.previewPaused = false
+						a.refreshConfigAsync(cfg)
+					}
+				})
 		}
 
 		if cfg != nil && !a.isVODOrSeriesMode(cfg) {
-			a.renderHomeSortFilterMenu(c)
+			a.renderHomeSortFilterMenu(w, shell, tr)
 		}
 
-		moreBtn := action.ActionIcon(c.Key("home-more-menu"), lucide.Ellipsis(), action.ActionIconProps{
+		moreBtn := lobeStyledActionIcon(lucide.Ellipsis(), action.ActionIconProps{
 			Variant:   action.ActionIconBorderless,
 			BlockSize: 28,
 			GlyphSize: 15,
 			Title:     tr("更多操作"),
-		})
+		}, nil)
+		moreBtn.Key("home-more-menu").Label(tr("更多操作"))
 		moreBtn.Menu(func(m *ui.Menu) {
-			if m.Item(tr("快速播放")).Chosen() {
-				a.openQuickPlayWindow()
-			}
-			if m.Item(tr("嗅探浏览器")).Chosen() {
-				a.openBrowserWindow()
-			}
-			if m.Item(tr("多屏分屏")).Chosen() {
-				a.openSplitWindow()
-			}
+			m.Item(tr("快速播放")).OnClick(a.openQuickPlayWindow)
+			m.Item(tr("嗅探浏览器")).OnClick(a.openBrowserWindow)
+			m.Item(tr("多屏分屏")).OnClick(a.openSplitWindow)
 			if cfg != nil {
 				// VOD/Series grids never apply the Live view style, batch selection
 				// or preview capture, so those live-only actions must not mutate live
@@ -9934,105 +10258,100 @@ func (a *app) renderHomeToolbar(c *ui.Context, cfg *model.Config, pop *homeGroup
 				if liveToolbar {
 					m.Separator()
 					styleIsList := a.settings.listStyle == "单列表" || a.settings.listStyle == "列表"
-					if m.Item(tr("宫格")).Checked(a.settings.listStyle == "宫格" || a.settings.listStyle == "").Chosen() {
+					m.Item(tr("宫格")).Checked(a.settings.listStyle == "宫格" || a.settings.listStyle == "").OnClick(func() {
 						a.settings.listStyle = "宫格"
 						a.saveUIState()
-					}
-					if m.Item(tr("单列表")).Checked(styleIsList).Chosen() {
+						a.publishUI(changeCatalog | changeCatalogCards)
+					})
+					m.Item(tr("单列表")).Checked(styleIsList).OnClick(func() {
 						a.settings.listStyle = "单列表"
 						a.saveUIState()
-					}
-					if m.Item(tr("简洁")).Checked(a.settings.listStyle == "简洁").Chosen() {
+						a.publishUI(changeCatalog | changeCatalogCards)
+					})
+					m.Item(tr("简洁")).Checked(a.settings.listStyle == "简洁").OnClick(func() {
 						a.settings.listStyle = "简洁"
 						a.saveUIState()
-					}
+						a.publishUI(changeCatalog | changeCatalogCards)
+					})
 					m.Separator()
-					a.renderPreviewRefreshMenuItems(m, a.refreshAllPreviewsForActive, a.refreshMissingPreviewsForActive)
+					a.renderPreviewRefreshMenuItems(w, shell, tr, m)
 				}
 				if isConfigWritable(cfg) {
 					m.Separator()
-					if m.Item(tr("添加单个频道")).Chosen() {
-						a.openAddChannelModalTab(cfg.ID, 0)
-					}
-					if m.Item(tr("添加多个频道")).Chosen() {
-						a.openAddChannelModalTab(cfg.ID, 1)
-					}
-					if m.Item(tr("添加融合频道")).Chosen() {
-						a.openAddChannelModalTab(cfg.ID, 2)
-					}
+					m.Item(tr("添加单个频道")).OnClick(func() { a.openAddChannelModalTab(cfg.ID, 0) })
+					m.Item(tr("添加多个频道")).OnClick(func() { a.openAddChannelModalTab(cfg.ID, 1) })
+					m.Item(tr("添加融合频道")).OnClick(func() { a.openAddChannelModalTab(cfg.ID, 2) })
 				}
 				if liveToolbar {
 					m.Separator()
 					batchLbl := tr("批量选择频道")
-					if a.batchSelectMode {
+					if w.catalog.batchSelectMode.Peek() {
 						batchLbl = tr("退出批量选择")
 					}
-					if m.Item(batchLbl).Disabled(len(cfg.Channels) == 0 && !a.batchSelectMode).Chosen() {
-						a.batchSelectMode = !a.batchSelectMode
-						a.clearBatchSelection()
-					}
+					m.Item(batchLbl).Disabled(len(cfg.Channels) == 0 && !w.catalog.batchSelectMode.Peek()).OnClick(func() {
+						a.setBatchSelectMode(w, !a.batchSelectMode)
+					})
 				}
 			}
 		})
-	}).Label(tr("频道操作")).Shrink(1)
+	}).Label(tr("频道操作")).Style(s.Shrink(1))
 
 	if cfg != nil {
 		searchWidth := float32(156)
-		if narrow {
+		if narrow() {
 			searchWidth = 100
 		}
-		a.renderToolbarSearch(c.Key("toolbar-search"), &a.searchQuery, tr("搜索频道"), tr("搜索频道"), searchWidth)
+		a.renderToolbarSearch(w, shell, w.catalog.searchQuery, "toolbar-search", tr("搜索频道"), tr("搜索频道"), searchWidth, func(query string) {
+			a.searchQuery = query
+			a.publishUI(changeCatalog)
+		})
 	}
 }
 
-func (a *app) renderHomeSortFilterMenu(c *ui.Context) {
+func (a *app) setBatchSelectMode(w *windowSignals, on bool) {
+	a.batchSelectMode = on
+	a.clearBatchSelection()
+	w.catalog.batchSelectMode.Set(on)
+	a.publishUI(changeCatalog)
+}
+
+func (a *app) renderHomeSortFilterMenu(w *windowSignals, shell *mainShell, tr func(string) string) {
 	extra := a.pagesExtra()
-	tr := i18n.Translator(a.settings.language)
-	btn := action.ActionIcon(c.Key("home-sort-filter-menu"), lucide.SlidersHorizontal(), action.ActionIconProps{
+	btn := lobeStyledActionIcon(lucide.SlidersHorizontal(), action.ActionIconProps{
 		Variant:   action.ActionIconBorderless,
 		BlockSize: 28,
 		GlyphSize: 15,
-		Active:    extra.hasHomeSortOrFilter(),
-		Title:     tr("排序与筛选"),
-	})
+		ActiveWhen: func() bool {
+			_ = shell.epoch.Get()
+			return extra.hasHomeSortOrFilter()
+		},
+		Title: tr("排序与筛选"),
+	}, nil)
+	btn.Key("home-sort-filter-menu").Label(tr("排序与筛选"))
 	btn.Menu(func(m *ui.Menu) {
-		if m.Item(tr("默认排序")).Checked(extra.homeSortMode == homeSortDefault).Chosen() {
-			extra.homeSortMode = homeSortDefault
+		commit := func() {
+			shell.dirty()
+			a.publishUI(changeCatalog | changeCatalogCards)
 		}
-		if m.Item(tr("按名称排序")).Checked(extra.homeSortMode == homeSortName).Chosen() {
-			extra.homeSortMode = homeSortName
-		}
-		if m.Item(tr("延迟优先")).Checked(extra.homeSortMode == homeSortLatency).Chosen() {
-			extra.homeSortMode = homeSortLatency
-		}
-		if m.Item(tr("按分组排序")).Checked(extra.homeSortMode == homeSortGroup).Chosen() {
-			extra.homeSortMode = homeSortGroup
-		}
+		m.Item(tr("默认排序")).Checked(extra.homeSortMode == homeSortDefault).OnClick(func() { extra.homeSortMode = homeSortDefault; commit() })
+		m.Item(tr("按名称排序")).Checked(extra.homeSortMode == homeSortName).OnClick(func() { extra.homeSortMode = homeSortName; commit() })
+		m.Item(tr("延迟优先")).Checked(extra.homeSortMode == homeSortLatency).OnClick(func() { extra.homeSortMode = homeSortLatency; commit() })
+		m.Item(tr("按分组排序")).Checked(extra.homeSortMode == homeSortGroup).OnClick(func() { extra.homeSortMode = homeSortGroup; commit() })
 		m.Separator()
-		if m.Item(tr("仅看可用")).Checked(extra.homeFilterMask&homeFilterReachable != 0).Chosen() {
-			extra.homeFilterMask ^= homeFilterReachable
-		}
-		if m.Item(tr("仅看 IPv6")).Checked(extra.homeFilterMask&homeFilterIPv6 != 0).Chosen() {
-			extra.homeFilterMask ^= homeFilterIPv6
-		}
-		if m.Item(tr("仅看支持回看")).Checked(extra.homeFilterMask&homeFilterCatchup != 0).Chosen() {
-			extra.homeFilterMask ^= homeFilterCatchup
-		}
-		if m.Item(tr("仅看高清/4K")).Checked(extra.homeFilterMask&homeFilterHD != 0).Chosen() {
-			extra.homeFilterMask ^= homeFilterHD
-		}
+		m.Item(tr("仅看可用")).Checked(extra.homeFilterMask&homeFilterReachable != 0).OnClick(func() { extra.homeFilterMask ^= homeFilterReachable; commit() })
+		m.Item(tr("仅看 IPv6")).Checked(extra.homeFilterMask&homeFilterIPv6 != 0).OnClick(func() { extra.homeFilterMask ^= homeFilterIPv6; commit() })
+		m.Item(tr("仅看支持回看")).Checked(extra.homeFilterMask&homeFilterCatchup != 0).OnClick(func() { extra.homeFilterMask ^= homeFilterCatchup; commit() })
+		m.Item(tr("仅看高清/4K")).Checked(extra.homeFilterMask&homeFilterHD != 0).OnClick(func() { extra.homeFilterMask ^= homeFilterHD; commit() })
 		if extra.hasHomeSortOrFilter() {
 			m.Separator()
-			if m.Item(tr("重置筛选与排序")).Chosen() {
-				extra.resetHomeSortAndFilters()
-			}
+			m.Item(tr("重置筛选与排序")).OnClick(func() { extra.resetHomeSortAndFilters(); commit() })
 		}
 	})
 }
 
-func (a *app) renderHomeGroupPopover(c *ui.Context, cfg *model.Config, pop *homeGroupPopoverState, narrow bool) {
-	tr := i18n.Translator(a.settings.language)
-	tk := lobeTokens(c)
+func (a *app) renderHomeGroupPopover(w *windowSignals, shell *mainShell, cfg *model.Config, tr func(string) string) {
+	tk := lobeTokens()
+	pop := homeGroupPopover()
 	// Filter options and channel counts are cached per config generation (or sourced from VOD/Series).
 	stats := a.effectiveHomeToolbarFilterStats(cfg)
 	opts := stats.opts
@@ -10047,144 +10366,155 @@ func (a *app) renderHomeGroupPopover(c *ui.Context, cfg *model.Config, pop *home
 	if label, ok := stats.groupLabels[a.selectedFilter]; ok {
 		curFilterLabel = label
 	}
-
-	triggerActive := a.selectedFilter != "" || pop.open
-	var triggerEl ui.Element
-	if narrow {
-		triggerEl = action.ActionIcon(c.Key("home-group-menu"), lucide.Filter(), action.ActionIconProps{
-			Variant:   action.ActionIconBorderless,
-			Active:    triggerActive,
-			BlockSize: 28,
-			GlyphSize: 15,
-			Title:     tr("频道分类筛选"),
-		}).Shrink(0)
-	} else {
-		triggerEl = action.StyleButton(c, ui.ButtonBase(c.Key("home-group-menu")), "", action.ButtonProps{
-			Variant: action.Filled,
-			Size:    theme.Small,
-		}).PaddingX(9).Gap(5).MaxWidth(136).Shrink(0).
-			Label(tr("频道分类筛选")).
-			Tooltip(tr("切换频道分组或编辑分类"))
-		if triggerActive {
-			triggerEl.Border(1, tk.Border)
-		}
-		triggerEl.Children(func() {
-			ui.Text(c, curFilterLabel).FontWeight(500).TextColor(tk.TextHeading).SingleLine().MinWidth(0).Shrink(1)
-			ui.Icon(c, lucide.ChevronDown()).FontSize(12).TextColor(tk.TextSecondary).Shrink(0)
+	btn := action.StyleButton(ui.ButtonBase(), "", action.ButtonProps{
+		Variant: action.Filled,
+		Size:    theme.Small,
+	})
+	btn.Key("home-group-menu").Style(s.PaddingX(9), s.Gap(5), s.MaxWidth(136), s.NoShrink(true), s.Cursor(s.CursorPointer))
+	btn.Label(tr("频道分类筛选")).Tooltip(tr("切换频道分组或编辑分类"))
+	btn.Children(func() {
+		ui.Icon(lucide.Filter()).Style(s.FontSize(13), s.TextColor(tk.TextHeading), s.NoShrink(true)).Hidden(func() bool {
+			return !a.isNarrowContentBar(w)
 		})
-	}
-	if triggerEl.Clicked() {
-		pop.open = !pop.open
-		if pop.open {
-			pop.query = ""
+		ui.Text(curFilterLabel).Style(s.FontWeight(500), s.TextColor(tk.TextHeading), s.SingleLine(true), s.MinWidth(0), s.Shrink(1)).
+			Hidden(func() bool { return a.isNarrowContentBar(w) })
+		ui.Icon(lucide.ChevronDown()).Style(s.FontSize(12), s.TextColor(tk.TextSecondary), s.NoShrink(true)).Hidden(func() bool {
+			return a.isNarrowContentBar(w)
+		})
+	})
+	btn.OnClick(func() {
+		pop.openS.Set(!pop.openS.Peek())
+		if pop.openS.Peek() {
+			pop.queryS.Set("")
 		}
-	}
+	})
 
-	ui.PopoverBase(c.Key("home-group-popover"), triggerEl, &pop.open, func(panel ui.Element) {
-		panel.Width(276).Margin(6, 0, 0, 0).Padding(10).Gap(8).
-			Radius(tk.BorderRadiusLG).Background(tk.BgElevated)
+	ui.PopoverBase(btn, pop.openS, func(panel ui.Element) {
+		panel.Style(s.Width(276), s.Margin(6, 0, 0, 0), s.Padding(10), s.Gap(8), s.Radius(tk.BorderRadiusLG), s.Background(tk.BgElevated))
 		tk.Elevate(panel, theme.BoxShadowSecondary)
-		var submitted bool
+		matches := func() []filterTabOption {
+			q := strings.ToLower(strings.TrimSpace(pop.query))
+			out := make([]filterTabOption, 0, len(opts))
+			for _, opt := range opts {
+				label := opt.label
+				if opt.value == "" {
+					label = allLabel
+				}
+				if q != "" && !strings.Contains(strings.ToLower(label), q) {
+					continue
+				}
+				out = append(out, opt)
+			}
+			return out
+		}
+		selectFilter := func(value string) {
+			a.selectedFilter = value
+			a.homeSelectedID = ""
+			pop.openS.Set(false)
+			pop.queryS.Set("")
+			a.publishUI(changeCatalog | changeCatalogCards)
+		}
 		panel.Children(func() {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
-				ui.Column(c).Grow(1).MinWidth(0).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 					label := tr("搜索分类")
-					search := field.SearchBar(c.Key("home-group-search"), &pop.query, field.SearchBarProps{
+					search := field.SearchBar(pop.queryS, field.SearchBarProps{
 						Placeholder: label,
 						Variant:     field.InputFilled,
 						Size:        theme.Small,
-					}).Label(label).AutoFocus()
-					submitted = search.Submitted()
+					})
+					search.Key("home-group-search").Label(label).AutoFocus()
+					search.OnSubmit(func() {
+						if list := matches(); len(list) == 1 {
+							selectFilter(list[0].value)
+						}
+					})
 				})
 				if !a.isVODOrSeriesMode(cfg) {
-					if action.Button(c.Key("home-group-edit"), tr("编辑分类"), action.ButtonProps{
+					edit := action.Button(tr("编辑分类"), action.ButtonProps{
 						Variant: action.Filled,
 						Size:    theme.Small,
-					}).Shrink(0).Clicked() {
-						pop.open = false
-						pop.query = ""
+					})
+					edit.Style(s.NoShrink(true)).OnClick(func() {
+						pop.openS.Set(false)
+						pop.queryS.Set("")
 						a.openCategoryManageModal(cfg)
-					}
+					})
 				}
 			})
-			layout.Divider(c, layout.DividerProps{})
-			layout.ScrollArea(c.Key("home-group-scroll"), layout.ScrollAreaProps{}, func() {
-				q := strings.ToLower(strings.TrimSpace(pop.query))
-				matched := 0
-				ui.Column(c).FillWidth().Gap(2).Children(func() {
-					allLower := strings.ToLower(allLabel)
-					for _, opt := range opts {
-						rowLabel, lowerLabel := opt.label, opt.lowerLabel
+			layout.Divider(layout.DividerProps{})
+			layout.ScrollArea(layout.ScrollAreaProps{}, func() {
+				list := matches()
+				ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
+					for _, opt := range list {
+						opt := opt
+						rowLabel := opt.label
 						if opt.value == "" {
-							rowLabel, lowerLabel = allLabel, allLower
+							rowLabel = allLabel
 						}
-						if q != "" && !strings.Contains(lowerLabel, q) {
-							continue
-						}
-						matched++
 						cnt := totalVisible
 						if opt.value != "" {
 							cnt = groupCounts[opt.value]
 						}
 						isActive := a.selectedFilter == opt.value
-						row := ui.ButtonBase(c.Key(opt.value)).
-							Row().FillWidth().Padding(7, 10).Radius(tk.BorderRadius).
-							AlignItems(ui.Center).Justify(ui.Start).Gap(8).
-							Cursor(ui.CursorPointer).Label(tr("分类：") + rowLabel)
-						switch {
-						case row.Pressed():
-							row.Background(tk.Fill)
-						case isActive:
-							row.Background(tk.FillSecondary)
-						case row.Hovered():
-							row.Background(tk.FillQuaternary)
+						row := ui.ButtonBase().Key(opt.value)
+						row.Style(
+							s.Direction(s.Horizontal), s.Width(s.Fill), s.Padding(7, 10), s.Radius(tk.BorderRadius),
+							s.Align(s.Center), s.Justify(s.Start), s.Gap(8), s.Cursor(s.CursorPointer),
+							s.Hover(s.Background(tk.FillQuaternary)),
+							s.Pressed(s.Background(tk.Fill)),
+						)
+						if isActive {
+							row.Style(s.Background(tk.FillSecondary))
 						}
+						row.Label(tr("分类：") + rowLabel)
 						row.Children(func() {
-							ui.Box(c).Size(14, 14).Center().Shrink(0).Children(func() {
+							ui.Box().Style(s.Width(14), s.Height(14), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
 								if isActive {
-									ui.Icon(c, lucide.Check()).FontSize(13).TextColor(tk.Primary)
+									ui.Icon(lucide.Check()).Style(s.FontSize(13), s.TextColor(tk.Primary))
 								}
 							})
-							weight := 400
+							weight := s.Weight(400)
 							if isActive {
 								weight = 500
 							}
-							ui.Text(c, rowLabel).FontSize(13).FontWeight(weight).TextColor(tk.Text).Grow(1).MinWidth(0).SingleLine()
-							ui.Text(c, cnt).FontSize(11).Font("monospace").TextColor(tk.TextDescription).Shrink(0).SingleLine()
+							ui.Text(rowLabel).Style(s.FontSize(13), s.FontWeight(weight), s.TextColor(tk.Text), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
+							ui.Text(cnt).Style(s.FontSize(11), s.Font("monospace"), s.TextColor(tk.TextDescription), s.NoShrink(true), s.SingleLine(true))
 						})
-						if row.Clicked() || submitted && matched == 1 {
-							a.selectedFilter = opt.value
-							a.homeSelectedID = ""
-							pop.open = false
-							pop.query = ""
-							return
-						}
+						row.OnClick(func() { selectFilter(opt.value) })
 					}
-					if matched == 0 {
-						ui.Column(c).FillWidth().Padding(20, 8).Center().Children(func() {
-							ui.Text(c, tr("无匹配分类")).FontSize(12).TextColor(tk.TextDescription)
+					if len(list) == 0 {
+						ui.Column().Style(s.Width(s.Fill), s.Padding(20, 8), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+							ui.Text(tr("无匹配分类")).Style(s.FontSize(12), s.TextColor(tk.TextDescription))
 						})
 					}
 				})
-			}).FillWidth().MaxHeight(320)
+			}).Style(s.Width(s.Fill), s.MaxHeight(320))
 		})
 	})
 }
 
-func (a *app) renderPreviewRefreshMenuItems(m *ui.Menu, refreshAll, refreshMissing func()) {
-	tr := i18n.Translator(a.settings.language)
-	if m.Item(tr("刷新全部预览图")).Chosen() {
-		refreshAll()
-	}
-	if m.Item(tr("刷新无预览频道")).Chosen() {
-		refreshMissing()
-	}
+func (a *app) renderPreviewRefreshMenuItems(w *windowSignals, shell *mainShell, tr func(string) string, m *ui.Menu) {
+	m.Item(tr("刷新全部预览图")).OnClick(func() {
+		a.refreshAllPreviewsForActive()
+		a.publishUI(changeCatalog | changeCatalogCards)
+	})
+	m.Item(tr("刷新无预览频道")).OnClick(func() {
+		a.refreshMissingPreviewsForActive()
+		a.publishUI(changeCatalog | changeCatalogCards)
+	})
 	if a.previewPaused {
-		if m.Item(tr("恢复获取预览图")).Chosen() {
+		m.Item(tr("恢复获取预览图")).OnClick(func() {
 			a.resumeFetchingPreviews()
-		}
-	} else if m.Item(tr("停止获取预览图")).Chosen() {
-		a.stopFetchingPreviews()
+			w.catalog.previewPaused.Set(false)
+			a.publishUI(changeCatalog | changeCatalogCards)
+		})
+	} else {
+		m.Item(tr("停止获取预览图")).OnClick(func() {
+			a.stopFetchingPreviews()
+			w.catalog.previewPaused.Set(true)
+			a.publishUI(changeCatalog | changeCatalogCards)
+		})
 	}
 }
 
@@ -10194,15 +10524,6 @@ type favGroupOption struct {
 	value string // "" = all, favGroupUngroupedFilter = ungrouped, else group name
 	label string
 	count int
-}
-
-type favGroupPopoverState struct {
-	open  bool
-	query string
-}
-
-func favGroupPopover(c *ui.Context) *favGroupPopoverState {
-	return ui.Local(c.Root(), "fav-group-popover-state", func() favGroupPopoverState { return favGroupPopoverState{} })
 }
 
 func favoriteGroupBucket(ch model.Channel) string {
@@ -10284,10 +10605,9 @@ func filterFavoriteGroupRows(opts []favGroupOption, query, allLabel, ungroupedLa
 	return matches
 }
 
-func (a *app) renderFavoritesGroupPopover(c *ui.Context, narrow bool) {
-	tr := i18n.Translator(a.settings.language)
-	tk := lobeTokens(c)
-	pop := favGroupPopover(c)
+func (a *app) renderFavoritesGroupPopover(w *windowSignals, shell *mainShell, tr func(string) string) {
+	tk := lobeTokens()
+	pop := favGroupPopover()
 	opts, activeValid := a.favoriteGroupOptions()
 	if !activeValid {
 		a.favGroupFilter = ""
@@ -10304,167 +10624,173 @@ func (a *app) renderFavoritesGroupPopover(c *ui.Context, narrow bool) {
 		curLabel = a.favGroupFilter
 	}
 
-	triggerActive := a.favGroupFilter != "" || pop.open
-	var triggerEl ui.Element
-	if narrow {
-		triggerEl = action.ActionIcon(c.Key("fav-group-menu"), lucide.Filter(), action.ActionIconProps{
-			Variant:   action.ActionIconBorderless,
-			Active:    triggerActive,
-			BlockSize: 28,
-			GlyphSize: 15,
-			Title:     tr("收藏分组筛选"),
-		}).Shrink(0)
-	} else {
-		triggerEl = action.StyleButton(c, ui.ButtonBase(c.Key("fav-group-menu")), "", action.ButtonProps{
-			Variant: action.Filled,
-			Size:    theme.Small,
-		}).PaddingX(9).Gap(5).MaxWidth(136).Shrink(0).
-			Label(tr("收藏分组筛选")).
-			Tooltip(tr("切换收藏分组"))
-		if triggerActive {
-			triggerEl.Border(1, tk.Border)
-		}
-		triggerEl.Children(func() {
-			ui.Text(c, curLabel).FontWeight(500).TextColor(tk.TextHeading).SingleLine().MinWidth(0).Shrink(1)
-			ui.Icon(c, lucide.ChevronDown()).FontSize(12).TextColor(tk.TextSecondary).Shrink(0)
+	btn := action.StyleButton(ui.ButtonBase(), "", action.ButtonProps{
+		Variant: action.Filled,
+		Size:    theme.Small,
+	})
+	btn.Key("fav-group-menu").Style(s.PaddingX(9), s.Gap(5), s.MaxWidth(136), s.NoShrink(true), s.Cursor(s.CursorPointer))
+	btn.Label(tr("收藏分组筛选")).Tooltip(tr("切换收藏分组"))
+	btn.Children(func() {
+		ui.Icon(lucide.Filter()).Style(s.FontSize(13), s.TextColor(tk.TextHeading), s.NoShrink(true)).Hidden(func() bool {
+			return !a.isNarrowContentBar(w)
 		})
-	}
-	if triggerEl.Clicked() {
-		pop.open = !pop.open
-		if pop.open {
-			pop.query = ""
+		ui.Text(curLabel).Style(s.FontWeight(500), s.TextColor(tk.TextHeading), s.SingleLine(true), s.MinWidth(0), s.Shrink(1)).
+			Hidden(func() bool { return a.isNarrowContentBar(w) })
+		ui.Icon(lucide.ChevronDown()).Style(s.FontSize(12), s.TextColor(tk.TextSecondary), s.NoShrink(true)).Hidden(func() bool {
+			return a.isNarrowContentBar(w)
+		})
+	})
+	btn.OnClick(func() {
+		pop.openS.Set(!pop.openS.Peek())
+		if pop.openS.Peek() {
+			pop.queryS.Set("")
 		}
-	}
+	})
 
-	ui.PopoverBase(c.Key("fav-group-popover"), triggerEl, &pop.open, func(panel ui.Element) {
-		panel.Width(256).Margin(6, 0, 0, 0).Padding(10).Gap(8).
-			Radius(tk.BorderRadiusLG).Background(tk.BgElevated)
+	ui.PopoverBase(btn, pop.openS, func(panel ui.Element) {
+		panel.Style(s.Width(256), s.Margin(6, 0, 0, 0), s.Padding(10), s.Gap(8), s.Radius(tk.BorderRadiusLG), s.Background(tk.BgElevated))
 		tk.Elevate(panel, theme.BoxShadowSecondary)
-		var submitted bool
+		selectGroup := func(value string) {
+			a.favGroupFilter = value
+			a.favSelectedID = ""
+			pop.openS.Set(false)
+			pop.queryS.Set("")
+			a.publishUI(changeCatalog | changeCatalogCards)
+		}
 		panel.Children(func() {
 			if len(opts) > 6 {
 				label := tr("搜索分组")
-				search := field.SearchBar(c.Key("fav-group-search"), &pop.query, field.SearchBarProps{
+				search := field.SearchBar(pop.queryS, field.SearchBarProps{
 					Placeholder: label,
 					Variant:     field.InputFilled,
 					Size:        theme.Small,
-				}).Label(label).AutoFocus()
-				submitted = search.Submitted()
-				layout.Divider(c, layout.DividerProps{})
+				})
+				search.Key("fav-group-search").Label(label).AutoFocus()
+				search.OnSubmit(func() {
+					matches := filterFavoriteGroupRows(opts, pop.query, allLabel, ungroupedLabel)
+					if len(matches) == 1 {
+						selectGroup(matches[0].opt.value)
+					}
+				})
+				layout.Divider(layout.DividerProps{})
 			}
-			layout.ScrollArea(c.Key("fav-group-scroll"), layout.ScrollAreaProps{}, func() {
+			layout.ScrollArea(layout.ScrollAreaProps{}, func() {
 				matches := filterFavoriteGroupRows(opts, pop.query, allLabel, ungroupedLabel)
-				ui.Column(c).FillWidth().Gap(2).Children(func() {
+				ui.Column().Style(s.Width(s.Fill), s.Gap(2)).Children(func() {
 					for _, item := range matches {
+						item := item
 						opt := item.opt
 						rowLabel := item.rowLabel
 						isActive := a.favGroupFilter == opt.value
-						row := ui.ButtonBase(c.Key(item.rowKey)).
-							Row().FillWidth().Padding(7, 10).Radius(tk.BorderRadius).
-							AlignItems(ui.Center).Justify(ui.Start).Gap(8).
-							Cursor(ui.CursorPointer).Label(tr("分组：") + rowLabel)
-						switch {
-						case row.Pressed():
-							row.Background(tk.Fill)
-						case isActive:
-							row.Background(tk.FillSecondary)
-						case row.Hovered():
-							row.Background(tk.FillQuaternary)
+						row := ui.ButtonBase().Key(item.rowKey)
+						row.Style(
+							s.Direction(s.Horizontal), s.Width(s.Fill), s.Padding(7, 10), s.Radius(tk.BorderRadius),
+							s.Align(s.Center), s.Justify(s.Start), s.Gap(8), s.Cursor(s.CursorPointer),
+							s.Hover(s.Background(tk.FillQuaternary)),
+							s.Pressed(s.Background(tk.Fill)),
+						)
+						if isActive {
+							row.Style(s.Background(tk.FillSecondary))
 						}
+						row.Label(tr("分组：") + rowLabel)
 						row.Children(func() {
-							ui.Box(c).Size(14, 14).Center().Shrink(0).Children(func() {
+							ui.Box().Style(s.Width(14), s.Height(14), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true)).Children(func() {
 								if isActive {
-									ui.Icon(c, lucide.Check()).FontSize(13).TextColor(tk.Primary)
+									ui.Icon(lucide.Check()).Style(s.FontSize(13), s.TextColor(tk.Primary))
 								}
 							})
-							weight := 400
+							weight := s.Weight(400)
 							if isActive {
 								weight = 500
 							}
-							ui.Text(c, rowLabel).FontSize(13).FontWeight(weight).TextColor(tk.Text).Grow(1).MinWidth(0).SingleLine()
-							ui.Text(c, strconv.Itoa(opt.count)).FontSize(11).Font("monospace").TextColor(tk.TextDescription).Shrink(0).SingleLine()
+							ui.Text(rowLabel).Style(s.FontSize(13), s.FontWeight(weight), s.TextColor(tk.Text), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
+							ui.Text(strconv.Itoa(opt.count)).Style(s.FontSize(11), s.Font("monospace"), s.TextColor(tk.TextDescription), s.NoShrink(true), s.SingleLine(true))
 						})
-						if row.Clicked() || (submitted && len(matches) == 1) {
-							a.favGroupFilter = opt.value
-							a.favSelectedID = ""
-							pop.open = false
-							pop.query = ""
-							return
-						}
+						row.OnClick(func() { selectGroup(opt.value) })
 					}
 					if len(matches) == 0 {
-						ui.Column(c).FillWidth().Padding(20, 8).Center().Children(func() {
-							ui.Text(c, tr("无匹配分组")).FontSize(12).TextColor(tk.TextDescription)
+						ui.Column().Style(s.Width(s.Fill), s.Padding(20, 8), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+							ui.Text(tr("无匹配分组")).Style(s.FontSize(12), s.TextColor(tk.TextDescription))
 						})
 					}
 				})
-			}).FillWidth().MaxHeight(300)
+			}).Style(s.Width(s.Fill), s.MaxHeight(300))
 		})
 	})
 }
 
-func (a *app) renderFavoritesToolbar(c *ui.Context) {
-	tr := i18n.Translator(a.settings.language)
-	narrow := a.isNarrowContentBar(c)
-	if len(a.favorites) > 0 {
-		a.renderFavoritesGroupPopover(c, narrow)
-	}
-	ui.Toolbar(c.Key("fav-toolbar"), func() {
-		if a.renderToolbarButton(c, "fav-sync", tr("同步收藏"), tr("刷新收藏列表"), "", lucide.RefreshCw(), false) {
-			a.refreshFavoritesAsync()
-		}
-		if a.renderToolbarButton(c, "fav-share", tr("导出收藏"), tr("导出收藏为 M3U"), "", lucide.Share(), false) {
-			a.exportFavoritesM3UAsync()
-		}
-		batchLabel := tr("批量选择频道")
-		if a.batchSelectMode {
-			batchLabel = tr("退出批量选择")
-		}
-		if a.renderToolbarToggleButton(c, "fav-batch-toggle", batchLabel, batchLabel, "", lucide.ListChecks(), a.batchSelectMode, len(a.favorites) == 0 && !a.batchSelectMode) {
-			a.batchSelectMode = !a.batchSelectMode
-			a.clearBatchSelection()
-			if a.batchSelectMode {
-				a.contentHeaderHandle.Focus(c)
+func (a *app) renderFavoritesToolbar(w *windowSignals, shell *mainShell, tr func(string) string) {
+	// The guard follows the window's favorites projection so the popover appears
+	// and disappears with the first and last favorite without a tab remount.
+	ui.Show(func() bool { return len(w.catalog.favorites.Get()) > 0 }, func() {
+		a.renderFavoritesGroupPopover(w, shell, tr)
+	})
+	ui.Toolbar(func() {
+		a.renderToolbarButton(lucide.RefreshCw(), "fav-sync", tr("同步收藏"), tr("刷新收藏列表"), "", nil, a.refreshFavoritesAsync)
+		a.renderToolbarButton(lucide.Share(), "fav-share", tr("导出收藏"), tr("导出收藏为 M3U"), "", nil, a.exportFavoritesM3UAsync)
+		batchLabel := func() string {
+			if w.catalog.batchSelectMode.Get() {
+				return tr("退出批量选择")
 			}
+			return tr("批量选择频道")
 		}
-		styleBtn := action.ActionIcon(c.Key("fav-style-menu"), lucide.LayoutGrid(), action.ActionIconProps{
+		a.renderToolbarToggleButton(lucide.ListChecks(), "fav-batch-toggle", batchLabel, batchLabel,
+			"", func() bool { return w.catalog.batchSelectMode.Get() },
+			func() bool { return len(w.catalog.favorites.Get()) == 0 && !w.catalog.batchSelectMode.Get() },
+			func() {
+				a.setBatchSelectMode(w, !a.batchSelectMode)
+				if a.batchSelectMode {
+					ui.Flush()
+					if shell.headerEl.Valid() {
+						shell.headerEl.Focus()
+					}
+				}
+			})
+		styleBtn := lobeStyledActionIcon(lucide.LayoutGrid(), action.ActionIconProps{
 			Variant:   action.ActionIconBorderless,
 			BlockSize: 28,
 			GlyphSize: 15,
 			Title:     tr("列表样式"),
-		})
+		}, nil)
+		styleBtn.Key("fav-style-menu").Label(tr("列表样式"))
 		styleBtn.Menu(func(m *ui.Menu) {
 			styleIsList := a.settings.listStyle == "单列表" || a.settings.listStyle == "列表"
-			if m.Item(tr("宫格")).Checked(a.settings.listStyle == "宫格" || a.settings.listStyle == "").Chosen() {
+			m.Item(tr("宫格")).Checked(a.settings.listStyle == "宫格" || a.settings.listStyle == "").OnClick(func() {
 				a.settings.listStyle = "宫格"
 				a.saveUIState()
-			}
-			if m.Item(tr("单列表")).Checked(styleIsList).Chosen() {
+				a.publishUI(changeCatalog | changeCatalogCards)
+			})
+			m.Item(tr("单列表")).Checked(styleIsList).OnClick(func() {
 				a.settings.listStyle = "单列表"
 				a.saveUIState()
-			}
-			if m.Item(tr("简洁")).Checked(a.settings.listStyle == "简洁").Chosen() {
+				a.publishUI(changeCatalog | changeCatalogCards)
+			})
+			m.Item(tr("简洁")).Checked(a.settings.listStyle == "简洁").OnClick(func() {
 				a.settings.listStyle = "简洁"
 				a.saveUIState()
-			}
+				a.publishUI(changeCatalog | changeCatalogCards)
+			})
 		})
-		moreBtn := action.ActionIcon(c.Key("fav-more-menu"), lucide.Ellipsis(), action.ActionIconProps{
+		moreBtn := lobeStyledActionIcon(lucide.Ellipsis(), action.ActionIconProps{
 			Variant:   action.ActionIconBorderless,
 			BlockSize: 28,
 			GlyphSize: 15,
 			Title:     tr("更多操作"),
-		})
+		}, nil)
+		moreBtn.Key("fav-more-menu").Label(tr("更多操作"))
 		moreBtn.Menu(func(m *ui.Menu) {
-			a.renderPreviewRefreshMenuItems(m, a.refreshAllPreviewsForFavorites, a.refreshMissingPreviewsForFavorites)
+			a.renderPreviewRefreshMenuItems(w, shell, tr, m)
 		})
-	}).Label(tr("收藏操作")).Shrink(1)
+	}).Label(tr("收藏操作")).Style(s.Shrink(1))
 
-	a.renderToolbarSearch(c.Key("fav-search-field"), &a.favSearchQuery, tr("搜索"), tr("搜索收藏"), 150)
+	a.renderToolbarSearch(w, shell, w.catalog.favSearchQuery, "fav-search-field", tr("搜索"), tr("搜索收藏"), 150, func(query string) {
+		a.favSearchQuery = query
+		a.publishUI(changeCatalog)
+	})
 }
 
-func (a *app) renderConfigsToolbar(c *ui.Context) {
-	tr := i18n.Translator(a.settings.language)
-	if a.configsEditMode {
+func (a *app) renderConfigsToolbar(w *windowSignals, shell *mainShell, tr func(string) string) {
+	if w.catalog.configsEditMode.Get() {
 		if a.configsEditSelected == nil {
 			a.configsEditSelected = make(map[string]bool)
 		}
@@ -10477,15 +10803,15 @@ func (a *app) renderConfigsToolbar(c *ui.Context) {
 		}
 		selectedCount := len(selectedVisible)
 		allSelected := len(visibleIDs) > 0 && selectedCount == len(visibleIDs)
-		ui.Toolbar(c.Key("cfg-edit-toolbar"), func() {
+		ui.Toolbar(func() {
 			selLbl := tr("全选")
 			if allSelected {
 				selLbl = tr("取消全选")
 			}
-			if lobeButton(c.Key("cfg-edit-sel-all"), selLbl, action.ButtonProps{
+			lobeButton(selLbl, action.ButtonProps{
 				Variant: action.Default,
 				Size:    theme.Small,
-			}, len(visibleIDs) == 0).Clicked() {
+			}, func() bool { return len(visibleIDs) == 0 }).Key("cfg-edit-sel-all").OnClick(func() {
 				if allSelected {
 					for _, id := range visibleIDs {
 						delete(a.configsEditSelected, id)
@@ -10495,90 +10821,88 @@ func (a *app) renderConfigsToolbar(c *ui.Context) {
 						a.configsEditSelected[id] = true
 					}
 				}
-			}
+				a.publishUI(changeCatalogCards)
+			})
 			delLbl := tr("删除所选")
 			if selectedCount > 0 {
 				delLbl = fmt.Sprintf(tr("删除所选 (%d)"), selectedCount)
 			}
-			if lobeButton(c.Key("cfg-edit-del-sel"), delLbl, action.ButtonProps{
+			lobeButton(delLbl, action.ButtonProps{
 				Variant: action.Default,
 				Size:    theme.Small,
-			}, selectedCount == 0).TextColor(lobeTokens(c).Error).Clicked() {
+			}, func() bool { return selectedCount == 0 }).Key("cfg-edit-del-sel").
+				Style(s.TextColor(lobeTokens().Error)).OnClick(func() {
 				a.configsBatchDeleteIDs = slices.Clone(selectedVisible)
 				a.configsBatchDeleteTargets = a.captureConfigDeleteTargets(selectedVisible)
 				a.configsBatchDeleteOpen = true
-			}
-			if action.Button(c.Key("cfg-edit-done"), tr("完成"), action.ButtonProps{
+				a.publishUI(changeModal)
+			})
+			action.Button(tr("完成"), action.ButtonProps{
 				Variant: action.Primary,
 				Size:    theme.Small,
-			}).Clicked() {
+			}).Key("cfg-edit-done").OnClick(func() {
 				a.configsEditMode = false
+				w.catalog.configsEditMode.Set(false)
 				clear(a.configsEditSelected)
-			}
-		}).Label(tr("编辑配置操作")).Shrink(1)
-		if !a.isNarrowContentBar(c) {
-			a.renderToolbarSearch(c.Key("cfg-search-field"), &a.cfgSearchQuery, tr("搜索配置"), tr("搜索配置"), 150)
-		}
+				a.publishUI(changeCatalog | changeCatalogCards)
+			})
+		}).Label(tr("编辑配置操作")).Style(s.Shrink(1))
+		ui.Show(func() bool { return !a.isNarrowContentBar(w) }, func() {
+			a.renderToolbarSearch(w, shell, w.catalog.cfgSearchQuery, "cfg-search-field", tr("搜索配置"), tr("搜索配置"), 150, func(query string) {
+				a.cfgSearchQuery = query
+				a.publishUI(changeCatalog)
+			})
+		})
 		return
 	}
 
-	ui.Toolbar(c.Key("cfg-toolbar"), func() {
-		if a.renderToolbarButton(c, "cfg-scan", tr("扫源工具"), tr("扫源工具"), "", lucide.ScanSearch(), false) {
-			a.openScanModal()
-		}
-		if a.renderToolbarButton(c, "cfg-refresh-all", tr("刷新全部配置"), tr("刷新全部可远程刷新的配置"), "", lucide.RefreshCw(), a.busyMessage != "") {
-			a.refreshAllConfigsAsync()
-		}
+	ui.Toolbar(func() {
+		a.renderToolbarButton(lucide.ScanSearch(), "cfg-scan", tr("扫源工具"), tr("扫源工具"), "", nil, a.openScanModal)
+		a.renderToolbarButton(lucide.RefreshCw(), "cfg-refresh-all", tr("刷新全部配置"), tr("刷新全部可远程刷新的配置"), "",
+			func() bool { return shell.busy.Get() != "" }, a.refreshAllConfigsAsync)
 
-		kc := c.Key("cfg-add-menu")
-		addBtn := action.StyleButton(kc, ui.ButtonBase(kc), "", action.ButtonProps{
+		addBtn := action.StyleButton(ui.ButtonBase(), "", action.ButtonProps{
 			Variant: action.Primary,
 			Size:    theme.Small,
-		}).Gap(2).PaddingX(6).Label(tr("添加配置"))
-		overlay.Tooltip(c, addBtn, tr("添加配置"), overlay.TooltipProps{Hotkey: a.shortcutTooltipHotkey("main.add_config")})
+		})
+		addBtn.Style(s.Gap(2), s.PaddingX(6), s.Cursor(s.CursorPointer)).Key("cfg-add-menu")
+		addBtn.Label(tr("添加配置"))
+		overlay.Tooltip(addBtn, staticStr(tr("添加配置")), overlay.TooltipProps{Hotkey: a.shortcutTooltipHotkey("main.add_config")})
 		addBtn.Children(func() {
-			ui.Icon(c, lucide.Plus()).FontSize(14)
-			ui.Icon(c, lucide.ChevronDown()).FontSize(11)
+			ui.Icon(lucide.Plus()).Style(s.FontSize(14))
+			ui.Icon(lucide.ChevronDown()).Style(s.FontSize(11))
 		})
 		addBtn.Menu(func(m *ui.Menu) {
-			if m.Item(tr("订阅配置")).Chosen() {
-				a.openAddConfigModal(0)
-			}
-			if m.Item(tr("本地配置")).Chosen() {
-				// Match real APTV: selecting 本地配置 opens the native file chooser directly.
-				a.importLocalFileDialogAsync(false)
-			}
-			if m.Item(tr("空白配置")).Chosen() {
-				a.openAddConfigModal(2)
-			}
-			if m.Item(tr("聚合配置")).Chosen() {
-				a.openAddConfigModal(3)
-			}
-			if m.Item("Xtream Codes").Chosen() {
-				a.openAddConfigModal(4)
-			}
-			if m.Item("Stalker Portal").Chosen() {
-				a.openAddConfigModal(5)
-			}
+			m.Item(tr("订阅配置")).OnClick(func() { a.openAddConfigModal(0) })
+			// Match real APTV: selecting 本地配置 opens the native file chooser directly.
+			m.Item(tr("本地配置")).OnClick(func() { a.importLocalFileDialogAsync(false) })
+			m.Item(tr("空白配置")).OnClick(func() { a.openAddConfigModal(2) })
+			m.Item(tr("聚合配置")).OnClick(func() { a.openAddConfigModal(3) })
+			m.Item("Xtream Codes").OnClick(func() { a.openAddConfigModal(4) })
+			m.Item("Stalker Portal").OnClick(func() { a.openAddConfigModal(5) })
 			m.Separator()
-			if m.Item(tr("粘贴文本导入...")).Chosen() {
-				a.openAddConfigModal(1)
-			}
-			if m.Item(tr("局域网传源...")).Chosen() {
-				a.openLANUploadModal()
-			}
+			m.Item(tr("粘贴文本导入...")).OnClick(func() { a.openAddConfigModal(1) })
+			m.Item(tr("局域网传源...")).OnClick(func() { a.openLANUploadModal() })
 		})
 
-		if lobeButton(c.Key("cfg-edit-toggle"), tr("编辑"), action.ButtonProps{
+		lobeButton(tr("编辑"), action.ButtonProps{
 			Variant: action.Filled,
 			Size:    theme.Small,
-		}, len(a.configs) == 0).Clicked() {
+		}, func() bool { return len(w.catalog.configs.Get()) == 0 }).Key("cfg-edit-toggle").OnClick(func() {
 			a.configsEditMode = true
+			w.catalog.configsEditMode.Set(true)
 			clear(a.configsEditSelected)
-			a.contentHeaderHandle.Focus(c)
-		}
-	}).Label(tr("配置操作")).Shrink(1)
-	a.renderToolbarSearch(c.Key("cfg-search-field"), &a.cfgSearchQuery, tr("搜索配置"), tr("搜索配置"), 150)
+			a.publishUI(changeCatalog | changeCatalogCards)
+			ui.Flush()
+			if shell.headerEl.Valid() {
+				shell.headerEl.Focus()
+			}
+		})
+	}).Label(tr("配置操作")).Style(s.Shrink(1))
+	a.renderToolbarSearch(w, shell, w.catalog.cfgSearchQuery, "cfg-search-field", tr("搜索配置"), tr("搜索配置"), 150, func(query string) {
+		a.cfgSearchQuery = query
+		a.publishUI(changeCatalog)
+	})
 }
 
 func (a *app) desktopVideoChannel(path string) (model.Channel, string, bool) {
@@ -11539,7 +11863,6 @@ func runMain() error {
 	if runtime.GOOS == "darwin" {
 		mygo.App.OnDidBecomeActive(func() {
 			a.handleAppForeground(time.Now())
-			wm.repaintDirtyWindows()
 		})
 	}
 	schedulerCtx, cancelScheduler := context.WithCancel(context.Background())
@@ -11592,7 +11915,7 @@ func runMain() error {
 		if a.logoResolver != nil {
 			go func() {
 				a.logoResolver.Index()
-				a.dispatch(func() { a.invalidateWindowScope(winScopeMain) })
+				a.dispatchUI(changeCatalogCards, nil)
 			}()
 		}
 		a.refreshNetworkStatusAsync()

@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"binggantv/internal/i18n"
 	"binggantv/internal/model"
 	"github.com/egoist/mygo/ui"
 )
@@ -27,7 +26,7 @@ func BenchmarkSearchPaint40Groups(b *testing.B) {
 	}
 	a.setConfigs(configs)
 	b.Cleanup(func() { pagesExtraByApp.Delete(a) })
-	t := ui.NewTester(a.renderSearchPage, 1080, 660)
+	t := newUITester(b, a.renderSearchPage, 1080, 660)
 	t.Frame()
 	b.ReportAllocs()
 	for b.Loop() {
@@ -36,14 +35,16 @@ func BenchmarkSearchPaint40Groups(b *testing.B) {
 }
 
 func BenchmarkBookmarkPaint100(b *testing.B) {
-	a := &app{}
-	st := &browserWindowState{}
+	a := newApp()
+	a.settings.language = "English"
+	b.Cleanup(a.closeBrowserRuntime)
+	st := a.browserState()
 	for i := range 100 {
 		id := strconv.Itoa(i)
 		st.bookmarks = append(st.bookmarks, model.BrowserBookmark{RecordID: id, Title: "Page " + id, URL: "https://example.org/" + id})
 	}
-	tr := i18n.Translator("English")
-	t := ui.NewTester(func(c *ui.Context) { a.renderBrowserBookmarksDrawer(c, st, lobeTokens(c), tr) }, 340, 660)
+	st.showBookmarks = true
+	t := newUITester(b, a.browserWindowView, 400, 660)
 	t.Frame()
 	b.ReportAllocs()
 	for b.Loop() {
@@ -114,7 +115,7 @@ func TestVirtualSearchPaintAndHorizontalScroll(t *testing.T) {
 	}
 	a.setConfigs(configs)
 	defer pagesExtraByApp.Delete(a)
-	tt := ui.NewTester(a.renderSearchPage, 850, 550)
+	tt := newUITester(t, a.renderSearchPage, 850, 550)
 	tt.Frame()
 	if _, ok := tt.Find("Group 39"); ok {
 		t.Fatal("offscreen group was built")
@@ -126,7 +127,7 @@ func TestVirtualSearchPaintAndHorizontalScroll(t *testing.T) {
 	if !ok {
 		t.Fatal("missing first card")
 	}
-	tt.Scroll(r.X+5, r.Y+5, 3700, 0)
+	tt.Scroll(ui.Point{X: r.X + 5, Y: r.Y + 5}, 3700, 0)
 	tt.Frame()
 	if _, ok := tt.Find("News Channel 18"); !ok {
 		t.Fatal("horizontal scroll did not reveal later cards")
@@ -220,7 +221,7 @@ func TestEPGVirtualRowsStartAtLiveProgramme(t *testing.T) {
 		programs[i] = epg.Programme{Start: at, Stop: at.Add(time.Minute), Title: fmt.Sprintf("Show %02d", i)}
 	}
 	a.player.epgResult = &epg.LookupResult{Programs: programs}
-	tt := ui.NewTester(a.renderPlayerEPGDrawer, 480, 500)
+	tt := newUITester(t, a.renderPlayerEPGDrawer, 480, 500)
 	tt.Frame()
 	if _, ok := tt.Find("Show 75"); !ok {
 		t.Fatal("live programme was not materialized")
@@ -256,29 +257,44 @@ func TestFilteredChannelReorderPreservesHiddenPositions(t *testing.T) {
 }
 
 func TestBrowserDrawersOnlyBuildVisibleRows(t *testing.T) {
-	a := &app{}
-	tab := &browserTab{url: "https://example.test", collector: browser.NewStreamCollector()}
-	st := &browserWindowState{}
-	for i := range 100 {
-		id := strconv.Itoa(i)
-		u := "https://example.test/" + id + ".m3u8"
-		st.bookmarks = append(st.bookmarks, model.BrowserBookmark{Title: "Page " + id, URL: u, RecordID: id})
-		if i < browser.MaxStreamsPerTab {
-			tab.collector.Add(browser.SniffedStream{URL: u, Format: "hls", Kind: browser.StreamPrimary})
-		}
-	}
-	tr := i18n.Translator("English")
 	checks := []struct {
 		name   string
-		render func(*ui.Context)
+		app    func(t *testing.T) *app
 		prefix string
 	}{
-		{"bookmarks", func(c *ui.Context) { a.renderBrowserBookmarksDrawer(c, st, lobeTokens(c), tr) }, "Page "},
-		{"sniffer", func(c *ui.Context) { a.renderBrowserSnifferDrawer(c, st, tab, lobeTokens(c), tr) }, "https://example.test/"},
+		{"bookmarks", func(t *testing.T) *app {
+			a := newApp()
+			a.settings.language = "English"
+			t.Cleanup(a.closeBrowserRuntime)
+			st := a.browserState()
+			for i := range 100 {
+				id := strconv.Itoa(i)
+				u := "https://example.test/" + id + ".m3u8"
+				st.bookmarks = append(st.bookmarks, model.BrowserBookmark{Title: "Page " + id, URL: u, RecordID: id})
+			}
+			st.showBookmarks = true
+			return a
+		}, "Page "},
+		{"sniffer", func(t *testing.T) *app {
+			a := newApp()
+			a.settings.language = "English"
+			t.Cleanup(a.closeBrowserRuntime)
+			st := a.browserState()
+			tab := st.activeTab()
+			for i := range 100 {
+				u := "https://example.test/" + strconv.Itoa(i) + ".m3u8"
+				if i < browser.MaxStreamsPerTab {
+					tab.collector.Add(browser.SniffedStream{URL: u, Format: "hls", Kind: browser.StreamPrimary})
+				}
+			}
+			st.showSniffer = true
+			return a
+		}, "https://example.test/"},
 	}
 	for _, tc := range checks {
 		t.Run(tc.name, func(t *testing.T) {
-			tt := ui.NewTester(tc.render, 366, 500)
+			a := tc.app(t)
+			tt := newUITester(t, a.browserWindowView, 400, 500)
 			tt.Frame()
 			labels := func() []string {
 				var rows []string
@@ -293,7 +309,7 @@ func TestBrowserDrawersOnlyBuildVisibleRows(t *testing.T) {
 			if len(initial) == 0 || len(initial) > 30 {
 				t.Fatalf("unexpected visible rows: %v", initial)
 			}
-			tt.Scroll(160, 350, 0, 4000)
+			tt.Scroll(ui.Point{X: 160, Y: 350}, 0, 4000)
 			tt.Frame()
 			if next := labels(); len(next) == 0 || slices.Equal(initial, next) {
 				t.Fatalf("scroll did not change visible rows: %v", next)

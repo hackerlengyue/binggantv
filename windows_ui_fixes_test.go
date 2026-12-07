@@ -66,7 +66,7 @@ func TestWindowsUIMenuAccelerators(t *testing.T) {
 	a.player.sessionActive = true
 	f11[0].Click(f11[0], m.playerWin)
 	win := &playerViewWindow{menuHandlesF11: func() bool { return m.menuOwnsPlayerF11("windows") }}
-	view := ui.NewTester(func(c *ui.Context) { a.playerView(c, win) }, 960, 540)
+	view := newUITester(t, func() { a.playerView(win) }, 960, 540)
 	view.Key(0, ui.KeyF11)
 	if toggles != 1 {
 		t.Fatalf("menu and player handled F11 %d times", toggles)
@@ -117,7 +117,7 @@ func TestWindowsUIBrowserKeyboardFocus(t *testing.T) {
 				}
 				calls++
 			}
-			view := ui.NewTester(a.browserWindowView, 1080, 720)
+			view := newUITester(t, a.browserWindowView, 1080, 720)
 			if tc.name == "menu Ctrl+L" {
 				m := &windowManager{app: a, browserWin: host}
 				items := m.buildBrowserWindowMenuItems("English", "windows")

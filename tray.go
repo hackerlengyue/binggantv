@@ -649,7 +649,7 @@ func (m *windowManager) togglePlayPauseFromTray() {
 	}
 	m.app.togglePlayerPlayPause()
 	m.refreshTrayMenu(false)
-	m.invalidateScope(winScopePlayer)
+	m.app.publishUI(changePlayerChrome | changePlayerTransport)
 }
 
 func (m *windowManager) switchChannelFromTray(delta int) {
@@ -658,7 +658,7 @@ func (m *windowManager) switchChannelFromTray(delta int) {
 	}
 	m.app.switchPlayerChannel(delta, false)
 	m.refreshTrayMenu(false)
-	m.invalidateScope(winScopePlayer)
+	m.app.publishUI(changePlayerChrome | changePlayerTransport | changePlayerGuide | changePlayerCaptions)
 }
 
 func (m *windowManager) toggleMuteFromTray() {
@@ -669,7 +669,7 @@ func (m *windowManager) toggleMuteFromTray() {
 	m.app.reportDLNAReceivedAudio(false, true)
 	m.app.applyPlayerAudio(false, true)
 	m.refreshTrayMenu(false)
-	m.invalidateScope(winScopePlayer)
+	m.app.publishUI(changePlayerChrome | changePlayerTransport)
 }
 
 func (m *windowManager) openSettingsFromTray() {

@@ -12,7 +12,6 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
-	"github.com/egoist/mygo/ui"
 
 	"binggantv/internal/model"
 	"binggantv/internal/netx"
@@ -128,7 +127,7 @@ func TestSettingsEnableEmbeddedSubtitlesOnRelay(t *testing.T) {
 	a.settings.subtitleSelection = "关闭"
 	a.player.sessionActive = true
 	a.player.metrics = &player.StreamMetrics{SubtitleTracks: []player.TrackItem{{Index: 3}}}
-	view := ui.NewTester(a.settingsWindowView, 1000, 960)
+	view := newUITester(t, a.settingsWindowView, 1000, 960)
 	view.Frame()
 	if err := view.Click("关闭"); err != nil {
 		t.Fatal(err)
@@ -145,7 +144,7 @@ func TestQuickPlayRoutingEditClearsCompletedPlaylist(t *testing.T) {
 	a := &app{quickPlayURL: "https://example.test/stream", quickPlayUA: "Previous agent"}
 	a.settings.language = "English"
 	a.setQuickLinkProbe(modalLinkProbe{kind: source.SniffOutcomePlaylist, url: a.quickPlayURL})
-	view := ui.NewTester(a.quickPlayWindowView, 850, 900)
+	view := newUITester(t, a.quickPlayWindowView, 850, 900)
 	view.Frame()
 	if err := view.Click("User-Agent"); err != nil {
 		t.Fatalf("%v; controls=%v", err, view.Texts())
@@ -216,8 +215,8 @@ func TestCaptionTranslationFollowsTimedCue(t *testing.T) {
 			if !reorder {
 				a.player.subCues = []subtitle.Cue{early, late}
 			}
-			view := ui.NewTester(func(c *ui.Context) {
-				a.renderPlayerSubtitleOverlay(c, pos, false)
+			view := newUITester(t, func() {
+				a.renderPlayerSubtitleOverlay(pos, false)
 			}, 840, 560)
 			apply := readUpdate()
 			if reorder {

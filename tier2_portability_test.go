@@ -50,7 +50,7 @@ func TestShareDeepLinkConfigModalDefaultsToNoSecrets(t *testing.T) {
 		t.Fatalf("default link leaked credentials: %+v", dl)
 	}
 
-	tt := ui.NewTester(a.view, 1080, 720)
+	tt := newUITester(t, a.view, 1080, 720)
 	if !tt.HasText("分享链接") || !tt.HasText("包含账号密码与敏感请求头") || !tt.HasText("复制链接") {
 		t.Fatalf("share sheet texts missing: %q", tt.Texts())
 	}
@@ -330,7 +330,7 @@ func TestSelectiveBackupRootScopeExportAndRestore(t *testing.T) {
 	if !dst.backupScopeOpen || !dst.backupScopeSel.Favorites || dst.backupScopeSel.Configs || dst.backupScopeSel.Settings {
 		t.Fatalf("openBackupRestoreScope did not pre-filter to non-empty sections: %+v", dst.backupScopeSel)
 	}
-	tt := ui.NewTester(dst.settingsWindowView, 1000, 900)
+	tt := newUITester(t, dst.settingsWindowView, 1000, 900)
 	if !tt.HasText("备份范围") || !tt.HasText("命名代理") || !tt.HasText("音画同步校准") || !tt.HasText("1 项") {
 		t.Fatalf("selective restore scope modal missing 8-section labels/counts: %q", tt.Texts())
 	}
@@ -418,7 +418,7 @@ func TestUpdaterAboutFetchesAndRendersRelease(t *testing.T) {
 	}
 
 	// Uppercase V-prefix must render as v0.2.0, not vV0.2.0 (P3 #15).
-	tt := ui.NewTester(a.settingsWindowView, 1000, 1100)
+	tt := newUITester(t, a.settingsWindowView, 1000, 1100)
 	if !tt.HasText("发现新版本 v0.2.0（当前 v"+desktopAppVersion+"）") ||
 		!tt.HasText("前往下载") || !tt.HasText("更新说明") || !tt.HasText("New in this release") ||
 		!tt.HasText("启动时自动检查更新") {
@@ -647,7 +647,7 @@ func TestShareLinkSecretsErrorLeavesSwitchAndCopyRecovers(t *testing.T) {
 		Type: model.ConfigTypeXtream, RemoteURL: "https://example.test",
 		Username: "user\nname",
 	})
-	tt := ui.NewTester(a.renderShareLinkModal, 720, 560)
+	tt := newUITester(t, a.renderShareLinkModal, 720, 560)
 	const secrets = "包含账号密码与敏感请求头"
 	if err := tt.Click(secrets); err != nil {
 		t.Fatal(err)
@@ -657,7 +657,7 @@ func TestShareLinkSecretsErrorLeavesSwitchAndCopyRecovers(t *testing.T) {
 	}
 	tt.SetClipboard("existing")
 	if copyRect, ok := tt.Find("复制链接"); ok {
-		tt.ClickAt(copyRect.X+copyRect.W/2, copyRect.Y+copyRect.H/2)
+		tt.ClickAt(ui.Point{X: copyRect.X + copyRect.W/2, Y: copyRect.Y + copyRect.H/2})
 	}
 	if tt.Clipboard() != "existing" || len(a.pendingToasts) != 0 {
 		t.Fatal("copy ran while link generation was failing")

@@ -142,8 +142,8 @@ func TestPlayerF11ShortcutTogglesFullscreen(t *testing.T) {
 	toggled := 0
 	a.togglePlayerFullScreenFn = func() { toggled++ }
 
-	view := ui.NewTester(func(c *ui.Context) {
-		a.playerView(c, nil)
+	view := newUITester(t, func() {
+		a.playerView(nil)
 	}, 960, 540)
 	view.Frame()
 	view.Key(0, ui.KeyF11)
