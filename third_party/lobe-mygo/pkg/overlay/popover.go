@@ -1,6 +1,7 @@
 package overlay
 
 import (
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
@@ -11,19 +12,31 @@ type PopoverProps struct {
 	Placement Placement
 }
 
-// Popover shows content in a panel by anchor while *open is true. Clicking anchor opens and closes
-// it; pressing outside it or Escape closes it. It returns the panel, empty while closed.
-func Popover(c *ui.Context, anchor ui.Element, open *bool, p PopoverProps, content func()) ui.Element {
-	if anchor.Clicked() {
-		*open = !*open
+// Popover shows content in a panel by anchor while open is true. Clicking anchor opens and closes
+// it; pressing outside it or Escape closes it. The panel takes the Lobe look, and content fills it,
+// styling it further as it likes.
+func Popover(anchor ui.Element, open *ui.Signal[bool], p PopoverProps, content func(panel ui.Element)) {
+	if anchor.ID() == 0 || open == nil {
+		return
 	}
-	tk := theme.TokensOf(c)
-	return ui.PopoverBase(c, anchor, open, func(panel ui.Element) {
-		attach(panel, anchor, p.Placement, 6)
-		panel.Padding(12).Radius(tk.BorderRadius).MinWidth(120).
-			Background(tk.BgElevated).TextColor(tk.Text).FontSize(tk.FontSize).
-			Transition(motion.Toward(motion.Popup(), p.Placement.side()))
-		tk.Elevate(panel, theme.BoxShadowSecondary)
-		panel.Children(content)
-	})
+	anchor.OnClick(func() { open.Set(!open.Peek()) })
+	ui.PopoverBase(anchor, open, func(panel ui.Element) {
+		panel.Style(
+			s.Padding(12),
+			s.MinWidth(120),
+			motion.Toward(motion.Popup(), p.Placement.side()).Attr(),
+			theme.Style(func(tk *theme.Tokens) s.Attr {
+				return s.Of(
+					s.Radius(tk.BorderRadius),
+					s.Background(tk.BgElevated),
+					s.TextColor(tk.Text),
+					s.FontSize(tk.FontSize),
+				)
+			}),
+		)
+		theme.Elevate(panel, theme.BoxShadowSecondary)
+		if content != nil {
+			content(panel)
+		}
+	}, p.Placement.place(6))
 }

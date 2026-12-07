@@ -4,20 +4,22 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
-func tooltipTester(text string, p TooltipProps) *ui.Tester {
-	return ui.NewTester(testkit.Centered(func(c *ui.Context) {
-		anchor := ui.Box(c).Size(80, 32).Background(ui.RGB(200, 200, 200))
-		Tooltip(c, anchor, text, p)
+func tooltipTester(t *testing.T, text string, p TooltipProps) *ui.Tester {
+	t.Helper()
+	return testkit.NewTester(t, testkit.Centered(func() {
+		anchor := ui.Box().Style(s.Width(80), s.Height(32), s.Background(s.RGB(200, 200, 200)))
+		Tooltip(anchor, text, p)
 	}), 400, 300)
 }
 
 func hoverAnchor(tt *ui.Tester) {
-	tt.Move(200, 150)
+	tt.MoveTo(ui.Point{X: 200, Y: 150})
 	tt.Advance(time.Second)
 }
 
@@ -32,7 +34,7 @@ func TestTooltipShowsOnTheSideAsked(t *testing.T) {
 		{Left, func(r ui.Rect) bool { return r.X+r.W < 200-40-6 && r.Y < 150 && r.Y+r.H > 150 }},
 		{Right, func(r ui.Rect) bool { return r.X > 200+40+6 && r.Y < 150 && r.Y+r.H > 150 }},
 	} {
-		tt := tooltipTester("Copy link", TooltipProps{Placement: c.placement})
+		tt := tooltipTester(t, "Copy link", TooltipProps{Placement: c.placement})
 		if _, shown := tt.Find("Copy link"); shown {
 			t.Fatalf("placement %v: tip shows before the pointer rests on the anchor", c.placement)
 		}
@@ -49,7 +51,7 @@ func TestTooltipShowsOnTheSideAsked(t *testing.T) {
 
 func TestTooltipUsesElevatedSurfaceAndHotkey(t *testing.T) {
 	tk := theme.Light()
-	tt := tooltipTester("Search", TooltipProps{Hotkey: "mod+k"})
+	tt := tooltipTester(t, "Search", TooltipProps{Hotkey: "mod+k"})
 	hoverAnchor(tt)
 	text, ok := tt.Find("Search")
 	if !ok {
@@ -74,12 +76,12 @@ func TestTooltipUsesElevatedSurfaceAndHotkey(t *testing.T) {
 }
 
 func TestTooltipFadesOutAfterThePointerLeaves(t *testing.T) {
-	tt := tooltipTester("Copy link", TooltipProps{})
+	tt := tooltipTester(t, "Copy link", TooltipProps{})
 	hoverAnchor(tt)
 	r, _ := tt.Find("Copy link")
 	x, y := r.X-4, r.Y+r.H/2
 	bg := testkit.PixelAt(tt, 400, 5, 5)
-	tt.Move(5, 5)
+	tt.MoveTo(ui.Point{X: 5, Y: 5})
 	tt.Advance(30 * time.Millisecond)
 	if got := testkit.PixelAt(tt, 400, x, y); testkit.Near(got, bg) {
 		t.Errorf("tip gone at once, want it fading out")
@@ -92,20 +94,20 @@ func TestTooltipFadesOutAfterThePointerLeaves(t *testing.T) {
 
 func TestTooltipMovingToAnotherAnchorKeepsTheTextOnItsLines(t *testing.T) {
 	const long = "Anyone with the link can view this page"
-	tt := ui.NewTester(testkit.Centered(func(c *ui.Context) {
-		ui.Row(c).Gap(12).Children(func() {
-			save := ui.Box(c).Size(60, 32).Background(ui.RGB(200, 200, 200))
-			Tooltip(c, save, "Save", TooltipProps{})
-			share := ui.Box(c).Size(60, 32).Background(ui.RGB(200, 200, 200))
-			Tooltip(c, share, long, TooltipProps{})
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		ui.Row().Style(s.Gap(12)).Children(func() {
+			save := ui.Box().Style(s.Width(60), s.Height(32), s.Background(s.RGB(200, 200, 200)))
+			Tooltip(save, "Save", TooltipProps{})
+			share := ui.Box().Style(s.Width(60), s.Height(32), s.Background(s.RGB(200, 200, 200)))
+			Tooltip(share, long, TooltipProps{})
 		})
 	}), 600, 300)
-	tt.Move(300-36, 150)
+	tt.MoveTo(ui.Point{X: 300 - 36, Y: 150})
 	tt.Advance(time.Second)
 	if !tt.HasText("Save") {
 		t.Fatal("no first tip")
 	}
-	tt.Move(300+36, 150)
+	tt.MoveTo(ui.Point{X: 300 + 36, Y: 150})
 	for i := 0; i < 6; i++ {
 		tt.Advance(16 * time.Millisecond)
 		r, ok := tt.Find(long)

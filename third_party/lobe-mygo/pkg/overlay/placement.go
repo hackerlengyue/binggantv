@@ -1,6 +1,7 @@
 package overlay
 
 import (
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 )
@@ -16,6 +17,7 @@ const (
 	Right
 )
 
+// side is where a preset made for a panel below its anchor comes from and goes to, from p.
 func (p Placement) side() motion.Side {
 	switch p {
 	case Bottom:
@@ -28,16 +30,20 @@ func (p Placement) side() motion.Side {
 	return motion.Top
 }
 
-func attach(e, anchor ui.Element, p Placement, gap float32) {
+// uiSide is p as ui.Placement takes it.
+func (p Placement) uiSide() ui.Side {
 	switch p {
 	case Bottom:
-		e.AttachTo(anchor, ui.AnchorBottom, ui.AnchorTop).Margin(gap, 0, 0, 0)
+		return ui.SideBottom
 	case Left:
-		e.AttachTo(anchor, ui.AnchorLeft, ui.AnchorRight).Margin(0, gap, 0, 0)
+		return ui.SideLeft
 	case Right:
-		e.AttachTo(anchor, ui.AnchorRight, ui.AnchorLeft).Margin(0, 0, 0, gap)
-	default:
-		e.AttachTo(anchor, ui.AnchorTop, ui.AnchorBottom).Margin(0, 0, gap, 0)
+		return ui.SideRight
 	}
-	e.AttachedOrigin()
+	return ui.SideTop
+}
+
+// place is p's side of the anchor, centered along it, gap DIPs away, as an attached panel takes it.
+func (p Placement) place(gap float32) ui.Placement {
+	return ui.Placement{Side: p.uiSide(), Align: s.Center, Offset: gap}
 }
