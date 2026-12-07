@@ -7,7 +7,7 @@ tool github.com/egoist/mygo/cmd/mygo
 require (
 	github.com/MoeForge/moego v0.1.0-alpha.5
 	github.com/ebitengine/purego v0.11.1
-	github.com/egoist/mygo v0.10.0
+	github.com/egoist/mygo v1.0.0-beta.2
 	github.com/klauspost/compress v1.18.6
 	github.com/lobehub/lobe-mygo v0.0.0-20261116124832-d88b4ad7f238
 	github.com/ncruces/go-sqlite3 v0.38.1
@@ -28,3 +28,5 @@ require (
 	go.digitalxero.dev/rpm v0.3.4 // indirect
 	golang.org/x/crypto v0.59.0 // indirect
 )
+
+replace github.com/lobehub/lobe-mygo => ./third_party/lobe-mygo

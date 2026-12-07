@@ -1396,36 +1396,36 @@ type playerUIState struct {
 	epgCancel      context.CancelFunc
 
 	// DLNA casting modal state.
-	dlnaDevices        []dlna.Device
-	dlnaScanning       bool
-	dlnaScanReqID      uint64
-	dlnaCastReqID      uint64
-	dlnaCastCancel     context.CancelFunc
-	dlnaCmdCtx         context.Context
-	dlnaCmdCancel      context.CancelFunc
-	dlnaScanErr        string
-	dlnaEnhanced       bool
-	dlnaStatus         dlna.CastStatus
-	dlnaVolume         float64
-	dlnaMuted          bool
-	dlnaSeekPos        float64
-	dlnaScanCancel     context.CancelFunc
-	dlnaVolInFlight    bool
-	dlnaVolHasPending  bool
-	dlnaVolPending     int
-	dlnaVolGen         uint64
+	dlnaDevices             []dlna.Device
+	dlnaScanning            bool
+	dlnaScanReqID           uint64
+	dlnaCastReqID           uint64
+	dlnaCastCancel          context.CancelFunc
+	dlnaCmdCtx              context.Context
+	dlnaCmdCancel           context.CancelFunc
+	dlnaScanErr             string
+	dlnaEnhanced            bool
+	dlnaStatus              dlna.CastStatus
+	dlnaVolume              float64
+	dlnaMuted               bool
+	dlnaSeekPos             float64
+	dlnaScanCancel          context.CancelFunc
+	dlnaVolInFlight         bool
+	dlnaVolHasPending       bool
+	dlnaVolPending          int
+	dlnaVolGen              uint64
 	dlnaSeekInFlight        bool
 	dlnaSeekHasPending      bool
 	dlnaSeekPending         time.Duration
 	dlnaSeekGen             uint64
 	dlnaSeekTrackRev        uint64
 	dlnaSeekPendingTrackRev uint64
-	dlnaMuteInFlight   bool
-	dlnaMuteHasPending bool
-	dlnaMutePending    bool
-	dlnaMuteGen        uint64
-	dlnaMuteConfirmed  bool
-	dlnaActiveCtrlID   uint64
+	dlnaMuteInFlight        bool
+	dlnaMuteHasPending      bool
+	dlnaMutePending         bool
+	dlnaMuteGen             uint64
+	dlnaMuteConfirmed       bool
+	dlnaActiveCtrlID        uint64
 
 	// Live & embedded subtitle state.
 	subGen           uint64
@@ -1445,6 +1445,10 @@ type playerUIState struct {
 }
 
 type app struct {
+	signals               appSignals
+	dispatchUIFn          func(uiChange, func())
+	dispatchUIQuietFn     func(func() uiChange)
+	shortcutEpoch         uint64
 	browserCreatingConfig bool
 	browserPendingAdds    []model.Channel
 	browserStoreQueue     browserStoreQueue
@@ -1539,13 +1543,13 @@ type app struct {
 	shareIncludeSecrets     bool
 	deepLinkPlayConfirmOpen bool
 	deepLinkPlayPending     *pendingDeepLinkPlay
-	proxyTestGen           map[string]uint64
-	proxyTesting           map[string]bool
-	subTestGen             uint64
-	asrDeleteConfirmOpen   bool
-	asrDeleteConfirmSpec   subtitle.ASRModelSpec
-	asrDeleteConfirmName   string
-	autoRefreshLastErrAt   map[string]time.Time
+	proxyTestGen            map[string]uint64
+	proxyTesting            map[string]bool
+	subTestGen              uint64
+	asrDeleteConfirmOpen    bool
+	asrDeleteConfirmSpec    subtitle.ASRModelSpec
+	asrDeleteConfirmName    string
+	autoRefreshLastErrAt    map[string]time.Time
 
 	// Main window navigation: "home" / "favorites" / "configs" / "search"
 	activeTab              string
@@ -1926,10 +1930,10 @@ type app struct {
 	// in that window.
 	testAfterRefreshAdmission func()
 
-	recentPlayed          []model.RecentlyPlay
-	userProxies           []model.UserProxy
-	netStatus             netx.NetworkStatus
-	netStatusRequest      uint64
+	recentPlayed             []model.RecentlyPlay
+	userProxies              []model.UserProxy
+	netStatus                netx.NetworkStatus
+	netStatusRequest         uint64
 	dlnaRecvRunning          bool
 	dlnaRecvGen              uint64
 	dlnaCastOpenMu           sync.Mutex // lock order: receiver cmdLock -> dlnaCastOpenMu -> dlnaPositionMu
@@ -1938,63 +1942,63 @@ type app struct {
 	dlnaDeferredRecvMediaGen uint64
 	dlnaDeferredRecvCmdSeq   uint64
 	dlnaPositionMu           sync.Mutex
-	dlnaRecvActiveGen     uint64 // guarded by dlnaPositionMu
-	dlnaActiveMediaGen    uint64 // guarded by dlnaPositionMu
-	dlnaActiveCommandSeq  uint64 // guarded by dlnaPositionMu
-	dlnaSeekSeq           uint64 // guarded by dlnaPositionMu
-	dlnaVolumeSeq         uint64 // guarded by dlnaPositionMu
-	dlnaMuteSeq           uint64 // guarded by dlnaPositionMu
-	dlnaPendingSeekCount  atomic.Int32
-	dlnaCastGen           atomic.Uint64
-	dlnaCastSeek          dlnaCastSeekState
-	testBeforeDLNACast    func(reqID uint64)
-	testBeforeDLNAStop    func(reqID uint64)
-	testDLNARelayFunc     func(opts player.StreamOptions, requireRelay bool) dlna.RelayFunc
-	dlnaRecvAddr          string
-	dlnaRecvErr           string
-	dlnaLastReceivedURL     string
-	dlnaPendingSeek         *time.Duration
-	dlnaPendingSeekRecvGen  uint64
-	dlnaPendingSeekMediaGen uint64
-	dlnaLastReceivedTitle   string
-	dlnaPosNano           atomic.Int64
-	dlnaPosKnown          atomic.Bool
-	dlnaDurNano           atomic.Int64
-	castSleepRelease      func()
-	castSleepCastReqID    uint64
-	asrDownloading        bool
-	asrDownloadMsg        string
-	thumbBitmaps          map[string]*ui.Bitmap
-	thumbBitmapGen        uint64
-	logoBitmaps           map[string]*ui.Bitmap
-	remoteLogoMu          sync.Mutex
-	remoteLogoBitmaps     map[string]*ui.Bitmap
-	remoteLogoLastUsed    map[string]uint64
-	remoteLogoAccessSeq   uint64
-	remoteLogoInFlight    map[string]bool
-	remoteLogoFailCount   map[string]int
-	remoteLogoRetryAfter  map[string]time.Time
-	remoteLogoEpoch       uint64
-	uaPreviewResult       string
-	subTestBusy           bool
-	subTestResult         string
-	subTestErr            string
-	proxyEditID           string
-	proxyEditCanonical    bool
-	proxyFormName         string
-	proxyFormType         string
-	proxyFormHost         string
-	proxyFormPort         string
-	proxyFormUser         string
-	proxyFormPass         string
-	proxyFormErr          string
-	proxyTestResults      map[string]string
-	proxyTestErrors       map[string]bool
-	settingsEPGTimer      *time.Timer
-	settingsEPGGen        uint64
-	previewCacheClearing  bool
-	disableVideoOpen      bool
-	enableAutoProbes      bool
+	dlnaRecvActiveGen        uint64 // guarded by dlnaPositionMu
+	dlnaActiveMediaGen       uint64 // guarded by dlnaPositionMu
+	dlnaActiveCommandSeq     uint64 // guarded by dlnaPositionMu
+	dlnaSeekSeq              uint64 // guarded by dlnaPositionMu
+	dlnaVolumeSeq            uint64 // guarded by dlnaPositionMu
+	dlnaMuteSeq              uint64 // guarded by dlnaPositionMu
+	dlnaPendingSeekCount     atomic.Int32
+	dlnaCastGen              atomic.Uint64
+	dlnaCastSeek             dlnaCastSeekState
+	testBeforeDLNACast       func(reqID uint64)
+	testBeforeDLNAStop       func(reqID uint64)
+	testDLNARelayFunc        func(opts player.StreamOptions, requireRelay bool) dlna.RelayFunc
+	dlnaRecvAddr             string
+	dlnaRecvErr              string
+	dlnaLastReceivedURL      string
+	dlnaPendingSeek          *time.Duration
+	dlnaPendingSeekRecvGen   uint64
+	dlnaPendingSeekMediaGen  uint64
+	dlnaLastReceivedTitle    string
+	dlnaPosNano              atomic.Int64
+	dlnaPosKnown             atomic.Bool
+	dlnaDurNano              atomic.Int64
+	castSleepRelease         func()
+	castSleepCastReqID       uint64
+	asrDownloading           bool
+	asrDownloadMsg           string
+	thumbBitmaps             map[string]*ui.Bitmap
+	thumbBitmapGen           uint64
+	logoBitmaps              map[string]*ui.Bitmap
+	remoteLogoMu             sync.Mutex
+	remoteLogoBitmaps        map[string]*ui.Bitmap
+	remoteLogoLastUsed       map[string]uint64
+	remoteLogoAccessSeq      uint64
+	remoteLogoInFlight       map[string]bool
+	remoteLogoFailCount      map[string]int
+	remoteLogoRetryAfter     map[string]time.Time
+	remoteLogoEpoch          uint64
+	uaPreviewResult          string
+	subTestBusy              bool
+	subTestResult            string
+	subTestErr               string
+	proxyEditID              string
+	proxyEditCanonical       bool
+	proxyFormName            string
+	proxyFormType            string
+	proxyFormHost            string
+	proxyFormPort            string
+	proxyFormUser            string
+	proxyFormPass            string
+	proxyFormErr             string
+	proxyTestResults         map[string]string
+	proxyTestErrors          map[string]bool
+	settingsEPGTimer         *time.Timer
+	settingsEPGGen           uint64
+	previewCacheClearing     bool
+	disableVideoOpen         bool
+	enableAutoProbes         bool
 
 	// Edit channel / favorite modal state (source-targeted by cfgID + entryID + rev).
 	editChModalOpen      bool
@@ -9692,102 +9696,102 @@ func (a *app) contentPane(c *ui.Context, bar ui.TitleBar, barH float32, showTogg
 			TabStop(false).FocusRing(false).Bind(&a.contentHeaderHandle).Children(func() {
 			ui.Row(c).Fill().AlignItems(ui.Center).
 				Padding(0, rightPad, 0, leftPad).Gap(8).Background(tk.BgContainer).DragWindow().Children(func() {
-			if showToggle {
-				a.renderSidebarToggleButton(c)
-			}
+				if showToggle {
+					a.renderSidebarToggleButton(c)
+				}
 
-			switch a.activeTab {
-			case "home":
-				title := i18n.T(a.settings.language, "频道列表")
-				sub := i18n.T(a.settings.language, "共 0 个频道")
-				if cfg != nil {
-					title = cfg.DisplayTitle()
-					sub = fmt.Sprintf(i18n.T(a.settings.language, "共%d个频道"), cfg.ChannelCount)
-				}
-				minTitleWidth := float32(64)
-				if a.isNarrowContentBar(c) {
-					minTitleWidth = 40
-				}
-				ui.Column(c).Grow(1).Shrink(1).MinWidth(minTitleWidth).Gap(1).Children(func() {
-					ui.Text(c, title).FontSize(14).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
-					if !a.isVODOrSeriesMode(cfg) {
+				switch a.activeTab {
+				case "home":
+					title := i18n.T(a.settings.language, "频道列表")
+					sub := i18n.T(a.settings.language, "共 0 个频道")
+					if cfg != nil {
+						title = cfg.DisplayTitle()
+						sub = fmt.Sprintf(i18n.T(a.settings.language, "共%d个频道"), cfg.ChannelCount)
+					}
+					minTitleWidth := float32(64)
+					if a.isNarrowContentBar(c) {
+						minTitleWidth = 40
+					}
+					ui.Column(c).Grow(1).Shrink(1).MinWidth(minTitleWidth).Gap(1).Children(func() {
+						ui.Text(c, title).FontSize(14).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
+						if !a.isVODOrSeriesMode(cfg) {
+							ui.Text(c, sub).FontSize(11).TextColor(tk.TextDescription).SingleLine()
+						}
+					})
+					a.renderBusyIndicator(c)
+					a.renderHomeToolbar(c, cfg, pop)
+
+				case "favorites":
+					ui.Column(c).Grow(1).MinWidth(48).Gap(1).Children(func() {
+						ui.Text(c, i18n.T(a.settings.language, "收藏")).FontSize(14).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
+						ui.Text(c, fmt.Sprintf(i18n.T(a.settings.language, "共 %d 个频道"), len(a.favorites))).FontSize(11).TextColor(tk.TextDescription).SingleLine()
+					})
+					a.renderBusyIndicator(c)
+					a.renderFavoritesToolbar(c)
+
+				case "configs":
+					ui.Column(c).Grow(1).MinWidth(56).Gap(1).Children(func() {
+						ui.Text(c, i18n.T(a.settings.language, "配置中心")).FontSize(14).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
+						ui.Text(c, fmt.Sprintf(i18n.T(a.settings.language, "共 %d 项配置"), len(a.configs))).FontSize(11).TextColor(tk.TextDescription).SingleLine()
+					})
+					a.renderBusyIndicator(c)
+					a.renderConfigsToolbar(c)
+
+				case "search":
+					tr := i18n.Translator(a.settings.language)
+					extra := a.pagesExtra()
+					hasActiveCfg := a.activeConfigID != "" && a.findConfigByID(a.activeConfigID) != nil
+					scopeIsCurrent := hasActiveCfg && extra.searchScope == pagesSearchScopeCurrent
+					sub := tr("在您添加的所有配置中搜索频道")
+					if scopeIsCurrent {
+						sub = tr("在当前配置中搜索频道")
+					}
+					ui.Column(c).Grow(1).MinWidth(56).Gap(1).Children(func() {
+						ui.Text(c, tr("聚合搜索")).FontSize(14).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
 						ui.Text(c, sub).FontSize(11).TextColor(tk.TextDescription).SingleLine()
-					}
-				})
-				a.renderBusyIndicator(c)
-				a.renderHomeToolbar(c, cfg, pop)
-
-			case "favorites":
-				ui.Column(c).Grow(1).MinWidth(48).Gap(1).Children(func() {
-					ui.Text(c, i18n.T(a.settings.language, "收藏")).FontSize(14).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
-					ui.Text(c, fmt.Sprintf(i18n.T(a.settings.language, "共 %d 个频道"), len(a.favorites))).FontSize(11).TextColor(tk.TextDescription).SingleLine()
-				})
-				a.renderBusyIndicator(c)
-				a.renderFavoritesToolbar(c)
-
-			case "configs":
-				ui.Column(c).Grow(1).MinWidth(56).Gap(1).Children(func() {
-					ui.Text(c, i18n.T(a.settings.language, "配置中心")).FontSize(14).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
-					ui.Text(c, fmt.Sprintf(i18n.T(a.settings.language, "共 %d 项配置"), len(a.configs))).FontSize(11).TextColor(tk.TextDescription).SingleLine()
-				})
-				a.renderBusyIndicator(c)
-				a.renderConfigsToolbar(c)
-
-			case "search":
-				tr := i18n.Translator(a.settings.language)
-				extra := a.pagesExtra()
-				hasActiveCfg := a.activeConfigID != "" && a.findConfigByID(a.activeConfigID) != nil
-				scopeIsCurrent := hasActiveCfg && extra.searchScope == pagesSearchScopeCurrent
-				sub := tr("在您添加的所有配置中搜索频道")
-				if scopeIsCurrent {
-					sub = tr("在当前配置中搜索频道")
-				}
-				ui.Column(c).Grow(1).MinWidth(56).Gap(1).Children(func() {
-					ui.Text(c, tr("聚合搜索")).FontSize(14).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
-					ui.Text(c, sub).FontSize(11).TextColor(tk.TextDescription).SingleLine()
-				})
-				a.renderBusyIndicator(c)
-				if hasActiveCfg {
-					scopeLabel := tr("全部配置")
-					if scopeIsCurrent {
-						scopeLabel = tr("当前配置")
-					}
-					scopeBtn := action.StyleButton(c, ui.ButtonBase(c.Key("global-search-scope")), "", action.ButtonProps{
-						Variant: action.Filled,
-						Size:    theme.Small,
-					}).PaddingX(9).Gap(5).Shrink(0).Label(tr("搜索范围")).Tooltip(tr("切换搜索范围"))
-					if scopeIsCurrent {
-						scopeBtn.Border(1, tk.Border)
-					}
-					narrow := a.isNarrowContentBar(c)
-					scopeBtn.Children(func() {
-						if narrow {
-							ui.Icon(c, lucide.Filter()).FontSize(14).TextColor(tk.TextHeading).Shrink(0)
-						} else {
-							ui.Text(c, scopeLabel).FontWeight(500).TextColor(tk.TextHeading).SingleLine().Shrink(0)
-						}
-						ui.Icon(c, lucide.ChevronDown()).FontSize(12).TextColor(tk.TextSecondary).Shrink(0)
 					})
-					scopeBtn.Menu(func(m *ui.Menu) {
-						if m.Item(tr("全部配置")).Checked(!scopeIsCurrent).Chosen() {
-							extra.searchScope = pagesSearchScopeAll
+					a.renderBusyIndicator(c)
+					if hasActiveCfg {
+						scopeLabel := tr("全部配置")
+						if scopeIsCurrent {
+							scopeLabel = tr("当前配置")
 						}
-						if m.Item(tr("当前配置")).Checked(scopeIsCurrent).Chosen() {
-							extra.searchScope = pagesSearchScopeCurrent
+						scopeBtn := action.StyleButton(c, ui.ButtonBase(c.Key("global-search-scope")), "", action.ButtonProps{
+							Variant: action.Filled,
+							Size:    theme.Small,
+						}).PaddingX(9).Gap(5).Shrink(0).Label(tr("搜索范围")).Tooltip(tr("切换搜索范围"))
+						if scopeIsCurrent {
+							scopeBtn.Border(1, tk.Border)
 						}
-					})
+						narrow := a.isNarrowContentBar(c)
+						scopeBtn.Children(func() {
+							if narrow {
+								ui.Icon(c, lucide.Filter()).FontSize(14).TextColor(tk.TextHeading).Shrink(0)
+							} else {
+								ui.Text(c, scopeLabel).FontWeight(500).TextColor(tk.TextHeading).SingleLine().Shrink(0)
+							}
+							ui.Icon(c, lucide.ChevronDown()).FontSize(12).TextColor(tk.TextSecondary).Shrink(0)
+						})
+						scopeBtn.Menu(func(m *ui.Menu) {
+							if m.Item(tr("全部配置")).Checked(!scopeIsCurrent).Chosen() {
+								extra.searchScope = pagesSearchScopeAll
+							}
+							if m.Item(tr("当前配置")).Checked(scopeIsCurrent).Chosen() {
+								extra.searchScope = pagesSearchScopeCurrent
+							}
+						})
+					}
+					searchInput := a.renderToolbarSearch(c.Key("global-search-field"), &a.globalSearchQuery, tr("搜索"), tr("聚合搜索输入"), 210)
+					if searchInput.Submitted() {
+						a.recordGlobalSearchHistory(a.globalSearchQuery)
+					}
+					if a.globalSearchFocusNext {
+						// Entering 聚合搜索 puts the caret in the box so typing starts at once (P1-5).
+						a.toolbarSearchHandle.Focus(c)
+						a.globalSearchFocusNext = false
+					}
 				}
-				searchInput := a.renderToolbarSearch(c.Key("global-search-field"), &a.globalSearchQuery, tr("搜索"), tr("聚合搜索输入"), 210)
-				if searchInput.Submitted() {
-					a.recordGlobalSearchHistory(a.globalSearchQuery)
-				}
-				if a.globalSearchFocusNext {
-					// Entering 聚合搜索 puts the caret in the box so typing starts at once (P1-5).
-					a.toolbarSearchHandle.Focus(c)
-					a.globalSearchFocusNext = false
-				}
-			}
-		})
+			})
 		})
 		layout.Divider(c, layout.DividerProps{})
 

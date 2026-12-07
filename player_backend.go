@@ -33,11 +33,11 @@ type nativePlayerSurface interface {
 	// backendKindLibmpv, or a test kind.
 	BackendKind() string
 
-	// Render builds the video element into the current parent of c. On macOS
+	// Render builds the video element into the current parent. On macOS
 	// the native NSView fills the box and letterboxes inside itself; on
 	// Linux/Windows the latest libmpv frame is painted with the framing of
-	// aspectIdx (0=contain, 1=16:9, 2=cover, 3=4:3).
-	Render(c *ui.Context, key string, aspectIdx int)
+	// aspect() (0=contain, 1=16:9, 2=cover, 3=4:3).
+	Render(key string, aspect func() int)
 
 	// CanPiP reports whether Picture-in-Picture can start right now.
 	CanPiP() bool
