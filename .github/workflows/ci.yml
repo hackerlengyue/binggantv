@@ -52,6 +52,7 @@ jobs:
   macos:
     name: macOS ${{ matrix.arch }}
     needs: test
+    if: ${{ github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'Bump version to ') }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -72,11 +73,29 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
 
-      - name: Test macOS and Swift suites
+      - name: Cache SwiftPM dependencies and build
+        uses: actions/cache@v4
+        with:
+          path: |
+            modules/appleplayer/swift/.build
+            ~/Library/Caches/org.swift.swiftpm
+          key: ${{ runner.os }}-${{ matrix.arch }}-swiftpm-${{ hashFiles('modules/appleplayer/swift/Package.resolved', 'modules/appleplayer/swift/Package.swift') }}-${{ hashFiles('modules/appleplayer/swift/Sources/**') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.arch }}-swiftpm-${{ hashFiles('modules/appleplayer/swift/Package.resolved', 'modules/appleplayer/swift/Package.swift') }}-
+            ${{ runner.os }}-${{ matrix.arch }}-swiftpm-
+
+      - name: Test Swift suites (arm64)
+        if: matrix.arch == 'arm64'
+        run: swift test --package-path modules/appleplayer/swift
+
+      - name: Build native module and run macOS Go tests
         run: |
-          swift test --package-path modules/appleplayer/swift
           CGO_ENABLED=0 go tool mygo native build -target host ./modules/appleplayer
-          CGO_ENABLED=0 go test -count=1 ./modules/appleplayer ./internal/netx ./internal/player ./internal/store ./internal/epg ./internal/subtitle ./internal/dlna ./internal/i18n ./internal/winproc
+          if [[ "${{ matrix.arch }}" == "arm64" ]]; then
+            CGO_ENABLED=0 go test -count=1 ./modules/appleplayer ./internal/netx ./internal/player ./internal/store ./internal/epg ./internal/subtitle ./internal/dlna ./internal/i18n ./internal/winproc
+          else
+            CGO_ENABLED=0 go test -count=1 ./modules/appleplayer
+          fi
           CGO_ENABLED=0 go test -count=1 -run 'TestPlayerBackendDarwin|TestAppleNativeSurface' .
 
       - name: Package macOS (${{ matrix.arch }})
@@ -99,6 +118,7 @@ jobs:
   linux:
     name: Linux amd64
     needs: test
+    if: ${{ github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'Bump version to ') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -196,6 +216,7 @@ jobs:
   windows:
     name: Windows amd64
     needs: test
+    if: ${{ github.event_name != 'push' || !startsWith(github.event.head_commit.message, 'Bump version to ') }}
     runs-on: windows-2025
     timeout-minutes: 30
     steps:

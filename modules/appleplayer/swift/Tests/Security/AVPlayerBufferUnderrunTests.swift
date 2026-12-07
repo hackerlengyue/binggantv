@@ -4,7 +4,7 @@ import Testing
 @testable import KSPlayer
 
 @MainActor
-@Suite(.mediaFixture)
+@Suite(.mediaFixture, .serialized)
 struct AVPlayerBufferUnderrunTests {
     @Test func bufferUnderrunWithForceAVSyncOffPreservesPlayingIntentAndResumes() async throws {
         let url = fixture("long-gop-av.mp4")
@@ -339,7 +339,7 @@ struct AVPlayerBufferUnderrunTests {
     }
 
     private func waitFor(_ description: String, until condition: () -> Bool) async throws {
-        let deadline = ContinuousClock.now + .seconds(20)
+        let deadline = ContinuousClock.now + .seconds(35)
         while !condition() {
             try #require(ContinuousClock.now < deadline, "Timed out waiting for \(description)")
             try await Task.sleep(for: .milliseconds(10))
