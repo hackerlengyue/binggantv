@@ -175,10 +175,12 @@ func FloatingSheet(open *ui.Signal[bool], p FloatingSheetProps, content func()) 
 	shown := ui.NewAnimated(initial, sheetMotion)
 	pressing := ui.NewSignal(false)
 	st := &sheetDragState{}
-	ui.Watch(open.Get, func(is, was bool) {
+	ui.Watch(open.Get, func(is, _ bool) {
 		if is {
 			shown.Set(sizes().resting)
 		} else {
+			st.pressing = false
+			pressing.Set(false)
 			shown.Set(0)
 		}
 	})
