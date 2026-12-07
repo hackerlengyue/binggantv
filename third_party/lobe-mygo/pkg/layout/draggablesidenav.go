@@ -232,7 +232,7 @@ func sideNavSeam(p DraggableSideNavProps, seamHover *ui.Signal[bool], dragging *
 			current.Jump(w)
 			collapse.Jump(min(max(collapseAt(w), 0), 1))
 		case ui.PointerRelease:
-			if !dragging.Peek() {
+			if ev.Button != 0 || !dragging.Peek() {
 				return
 			}
 			dragging.Set(false)

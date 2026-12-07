@@ -140,7 +140,7 @@ func SortableList[T any](items *ui.Signal[[]T], key func(T) string, p SortableLi
 		keyboard.Set(lifted)
 		dy.Set(0)
 		if i < len(bounds) {
-			overlayTop.Jump(max(0, bounds[i].Y))
+			overlayTop.Jump(bounds[i].Y)
 		}
 	}
 	cancel := func() {
@@ -170,7 +170,7 @@ func SortableList[T any](items *ui.Signal[[]T], key func(T) string, p SortableLi
 			target = slotTop()
 			dropTop.Set(target)
 		}
-		if abs(overlayTop.Peek()-target) > 0.5 {
+		if abs(overlayTop.Peek()-target) > 0.5 && !ui.Current().Preferences().ReduceMotion {
 			dropping.Set(key(all[from]))
 		} else {
 			dropping.Set("")
@@ -259,7 +259,7 @@ func SortableList[T any](items *ui.Signal[[]T], key func(T) string, p SortableLi
 							over.Set(nearest(d))
 							overlayTop.Jump(max(0, bounds[a].Y+d))
 						case ui.PointerRelease:
-							if !pointerDragging {
+							if ev.Button != 0 || !pointerDragging {
 								return
 							}
 							pointerDragging = false

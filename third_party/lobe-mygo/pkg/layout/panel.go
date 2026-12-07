@@ -191,7 +191,7 @@ func panelDrag(ev ui.PointerEvent, p DraggablePanelProps, size *ui.Signal[float3
 			current.Jump(0)
 		}
 	case ui.PointerRelease:
-		if !dragging.Peek() {
+		if ev.Button != 0 || !dragging.Peek() {
 			return
 		}
 		dragging.Set(false)
