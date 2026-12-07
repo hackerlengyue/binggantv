@@ -1250,6 +1250,8 @@ func TestVODSeriesRestoreDropsCachesAndRejectsQueuedFetches(t *testing.T) {
 
 func TestSeriesPickerAndShareLinkDismissOnEscape(t *testing.T) {
 	a := newApp()
+	t.Cleanup(a.shutdown)
+	_ = newTestUIDispatcher(a)
 	cfg := &model.Config{ID: "series", Type: model.ConfigTypeXtream}
 	a.setConfigs([]*model.Config{cfg})
 	st := a.vodSeries()

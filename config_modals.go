@@ -3509,7 +3509,7 @@ func (a *app) renderConfigAdvancedSection(w *windowSignals, f *modalFormSignals,
 				a9DividerLine()
 				ui.Column().Style(s.Width(s.Fill), s.Padding(14, 16, 16, 16), s.Gap(12)).Children(func() {
 					configFormFieldRow(w, func() {
-						ui.Field(t("User-Agent"), func() {
+						ui.Field("User-Agent", func() {
 							lobeInput(f.ua, tr("可选"), disabled, staticBool(false)).
 								Label("User-Agent").
 								OnChange(func() {
@@ -3521,7 +3521,7 @@ func (a *app) renderConfigAdvancedSection(w *windowSignals, f *modalFormSignals,
 								})
 						})
 					}, func() {
-						ui.Field(t("Referer"), func() {
+						ui.Field("Referer", func() {
 							lobeInput(f.referer, tr("可选"), disabled, staticBool(false)).
 								OnChange(func() {
 									a.cfgSetString(f, f.referer, &a.formReferer, &a.editCfgReferer)
@@ -7260,7 +7260,7 @@ func (a *app) mountEditChannelModal(w *windowSignals, f *modalFormSignals) {
 							}
 							label := langNow("频道链接 *")
 							if !f.chEditIsFav.Peek() && a.editChOrigStalkerCmd != "" && a.editChOrigURL == "" {
-								label = langNow("频道链接")
+								label = strings.TrimSuffix(label, " *")
 							}
 							ui.Field(label, func() {
 								a.channelFormInput(f, f.chURL, &a.chFormURL, &a.editChURL, staticStr(""), urlBad, submit)
