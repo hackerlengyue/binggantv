@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/l10n"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
@@ -59,6 +60,8 @@ type UploadProps struct {
 	MaxCount int
 	// Disabled neither opens the picker nor takes drops.
 	Disabled bool
+	// DisabledWhen supplies the disabled state in place of Disabled, following what it reads.
+	DisabledWhen func() bool
 	// NoClick keeps a click or Enter from opening the picker, for a dragger that only takes drops.
 	NoClick bool
 	// Dragger makes a dashed drop zone that also takes files dropped on it; with no content it
@@ -78,51 +81,55 @@ type UploadProps struct {
 	Picker func(PickOptions) ([]File, error)
 }
 
-type uploadInbox struct {
+type uploadPicking struct {
 	mu      sync.Mutex
-	picked  [][]File
 	picking bool
-}
-
-func (in *uploadInbox) take() [][]File {
-	in.mu.Lock()
-	defer in.mu.Unlock()
-	out := in.picked
-	in.picked = nil
-	return out
 }
 
 // Upload opens a file picker when clicked, or as a dragger also takes files dropped on it, and
 // hands the files it accepts to OnFiles. content is what it shows; a dragger shows its default
 // texts when content is nil.
-func Upload(c *ui.Context, p UploadProps, content func()) ui.Element {
-	tk := theme.TokensOf(c)
-	b := ui.ButtonBase(c).Disabled(p.Disabled)
-	in := *ui.Local(b, "upload", func() *uploadInbox { return &uploadInbox{} })
+func Upload(p UploadProps, content func()) ui.Element {
+	disabled := boolOr(p.Disabled, p.DisabledWhen)
+	over := ui.NewSignal(false)
+	picking := &uploadPicking{}
 
-	for _, files := range in.take() {
-		deliver(files, p)
+	b := ui.ButtonBase()
+	if p.Disabled || p.DisabledWhen != nil {
+		b.Disabled(disabled)
 	}
 	if p.Dragger {
-		if dropped := b.DroppedFiles(); len(dropped) > 0 && !p.Disabled {
-			files := make([]File, 0, len(dropped))
-			for _, path := range dropped {
+		b.OnFileDrop(func(paths []string) {
+			if disabled() {
+				return
+			}
+			files := make([]File, 0, len(paths))
+			for _, path := range paths {
 				files = append(files, fileAt(path))
 			}
 			deliver(files, p)
+		})
+		b.OnFileDragOver(func(inside bool) { over.Set(inside && !disabled()) })
+	}
+	b.OnClick(func() {
+		if disabled() || p.NoClick {
+			return
 		}
-	}
-	if b.Clicked() && !p.Disabled && !p.NoClick {
-		openPicker(c, in, p)
-	}
+		openPicker(picking, p)
+	})
 
 	if p.Dragger {
-		styleDragger(c, tk, b, p, content)
+		styleDragger(b, p, disabled, over, content)
 	} else {
-		b.Cursor(ui.CursorPointer)
-		if p.Disabled {
-			b.Opacity(0.5).Cursor(ui.CursorNotAllowed)
-		}
+		b.Style(
+			s.Cursor(s.CursorPointer),
+			s.Dynamic(func() s.Attr {
+				if disabled() {
+					return s.Cursor(s.CursorNotAllowed)
+				}
+				return s.Attr{}
+			}),
+		)
 		if content != nil {
 			b.Children(content)
 		}
@@ -130,63 +137,91 @@ func Upload(c *ui.Context, p UploadProps, content func()) ui.Element {
 	return b
 }
 
-func openPicker(c *ui.Context, in *uploadInbox, p UploadProps) {
-	in.mu.Lock()
-	if in.picking {
-		in.mu.Unlock()
+func openPicker(picking *uploadPicking, p UploadProps) {
+	picking.mu.Lock()
+	if picking.picking {
+		picking.mu.Unlock()
 		return
 	}
-	in.picking = true
-	in.mu.Unlock()
+	picking.picking = true
+	picking.mu.Unlock()
 	pick := p.Picker
 	if pick == nil {
 		pick = PickFiles
 	}
 	opts := PickOptions{Accept: p.Accept, Multiple: p.Multiple, Directory: p.Directory}
-	wake := c.Services().Invalidate
+	c := ui.Current()
 	go func() {
 		files, _ := pick(opts)
-		in.mu.Lock()
-		in.picking = false
+		picking.mu.Lock()
+		picking.picking = false
+		picking.mu.Unlock()
 		if len(files) > 0 {
-			in.picked = append(in.picked, files)
+			c.Post(func() { deliver(files, p) })
 		}
-		in.mu.Unlock()
-		wake()
 	}()
 }
 
-func styleDragger(c *ui.Context, tk *theme.Tokens, b ui.Element, p UploadProps, content func()) {
-	over := b.FileDragOver() && !p.Disabled
-	hot := over || (b.Hovered() && !p.Disabled)
-	border, bg := tk.Border, tk.FillQuaternary
-	if hot {
-		border, bg = tk.TextTertiary, tk.FillTertiary
-	}
-	b.Column().AlignItems(ui.Center).Justify(ui.Center).Gap(6).Padding(28, 20).
-		Radius(tk.BorderRadiusLG).Border(1, border).BorderStyle(ui.BorderDashed).Background(bg).
-		Cursor(ui.CursorPointer).Transition(uploadTransition)
-	if p.Disabled {
-		b.Opacity(0.5).Cursor(ui.CursorNotAllowed)
-	}
+func styleDragger(b ui.Element, p UploadProps, disabled func() bool, over *ui.Signal[bool], content func()) {
+	b.Style(
+		s.Direction(s.Vertical),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+		s.Gap(6),
+		s.Padding(28, 20),
+		s.BorderWidth(1),
+		s.BorderStyle(s.Dashed),
+		s.Cursor(s.CursorPointer),
+		uploadTransition,
+		theme.Style(func(tk *theme.Tokens) s.Attr {
+			return s.Of(
+				s.Radius(tk.BorderRadiusLG),
+				s.BorderColor(tk.Border),
+				s.Background(tk.FillQuaternary),
+				s.Hover(s.BorderColor(tk.TextTertiary), s.Background(tk.FillTertiary)),
+				s.Disabled(s.Cursor(s.CursorNotAllowed)),
+			)
+		}),
+		theme.Style(func(tk *theme.Tokens) s.Attr {
+			if over.Get() && !disabled() {
+				return s.Of(s.BorderColor(tk.TextTertiary), s.Background(tk.FillTertiary))
+			}
+			return s.Attr{}
+		}),
+	)
 	if content != nil {
 		b.Children(content)
 		return
 	}
-	title := p.Title
-	if title == "" {
-		title = l10n.Text(c, "uploadTitle")
-	}
 	b.Children(func() {
-		ui.Icon(c, lucide.Upload()).FontSize(24).TextColor(tk.TextTertiary)
-		ui.Text(c, title).FontWeight(500).TextColor(tk.Text).TextAlign(ui.Center)
+		ui.Icon(lucide.Upload()).Style(
+			s.FontSize(24),
+			theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) }),
+		)
+		ui.Text(func() string {
+			if p.Title != "" {
+				return p.Title
+			}
+			return l10n.Text("uploadTitle")
+		}).Style(
+			s.FontWeight(s.Medium),
+			s.TextAlign(s.Center),
+			theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }),
+		)
 		if p.Description != "" {
-			ui.Text(c, p.Description).FontSize(12).TextColor(tk.TextTertiary).TextAlign(ui.Center)
+			ui.Text(p.Description).Style(
+				s.FontSize(12),
+				s.TextAlign(s.Center),
+				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) }),
+			)
 		}
 	})
 }
 
-var uploadTransition = ui.ElementTransition{Duration: 150 * time.Millisecond, Colors: true}
+var uploadTransition = ui.Animate(&ui.Transition{
+	Animation: ui.Animation{Duration: 150 * time.Millisecond},
+	Colors:    true,
+})
 
 func deliver(files []File, p UploadProps) {
 	files = expandFolders(files)

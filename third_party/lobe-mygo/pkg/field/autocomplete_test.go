@@ -4,17 +4,19 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
 func TestAutoCompleteFiltersAndFills(t *testing.T) {
-	v := ""
-	tt := ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Padding(20).Width(300).Children(func() {
-			AutoComplete(c, &v, AutoCompleteProps{
+	v := ui.NewSignal("")
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20), s.Width(300)).Children(func() {
+			AutoComplete(v, AutoCompleteProps{
 				Options:   []AutoCompleteOption{{Value: "gpt-5"}, {Value: "claude-opus"}, {Value: "claude-sonnet", Label: "Claude Sonnet"}},
 				EmptyText: "No models",
 			}).Label("model")
@@ -30,8 +32,8 @@ func TestAutoCompleteFiltersAndFills(t *testing.T) {
 	tt.Click("Claude Sonnet")
 	tt.Advance(time.Second)
 	tt.Frame()
-	if v != "claude-sonnet" {
-		t.Errorf("value %q after choosing Claude Sonnet", v)
+	if v.Get() != "claude-sonnet" {
+		t.Errorf("value %q after choosing Claude Sonnet", v.Get())
 	}
 	tt.Key(ui.Cmd, ui.KeyA)
 	tt.Type("zzz")
@@ -43,11 +45,11 @@ func TestAutoCompleteFiltersAndFills(t *testing.T) {
 }
 
 func TestAutoCompletePopupLinesUpWithTheField(t *testing.T) {
-	v := ""
-	tt := ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Padding(20).Width(300).Children(func() {
-			AutoComplete(c, &v, AutoCompleteProps{Options: []AutoCompleteOption{{Value: "gpt-5"}}, Prefix: lucide.Bot()}).Label("model")
+	v := ui.NewSignal("")
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20), s.Width(300)).Children(func() {
+			AutoComplete(v, AutoCompleteProps{Options: []AutoCompleteOption{{Value: "gpt-5"}}, Prefix: lucide.Bot()}).Label("model")
 		})
 	}, 400, 300)
 	tt.Click("model")

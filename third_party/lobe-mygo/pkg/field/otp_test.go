@@ -3,24 +3,26 @@ package field
 import (
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
 func TestInputOTPFillsCells(t *testing.T) {
-	v := ""
+	v := ui.NewSignal("")
 	var done []string
-	tt := ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Padding(20).Children(func() {
-			InputOTP(c, &v, InputOTPProps{Length: 4, OnComplete: func(s string) { done = append(done, s) }}).Label("code")
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20)).Children(func() {
+			InputOTP(v, InputOTPProps{Length: 4, OnComplete: func(s string) { done = append(done, s) }}).Label("code")
 		})
 	}, 400, 200)
 	tt.Click("code")
 	tt.Type("1a2")
 	tt.Frame()
-	if v != "12" {
-		t.Fatalf("value %q after typing 1a2, want digits only", v)
+	if v.Get() != "12" {
+		t.Fatalf("value %q after typing 1a2, want digits only", v.Get())
 	}
 	one, ok1 := tt.Find("1")
 	two, ok2 := tt.Find("2")
@@ -29,7 +31,7 @@ func TestInputOTPFillsCells(t *testing.T) {
 	}
 	tt.Type("345")
 	tt.Frame()
-	if v != "1234" || len(done) != 1 || done[0] != "1234" {
-		t.Errorf("value %q done %q, want 1234 once", v, done)
+	if v.Get() != "1234" || len(done) != 1 || done[0] != "1234" {
+		t.Errorf("value %q done %q, want 1234 once", v.Get(), done)
 	}
 }

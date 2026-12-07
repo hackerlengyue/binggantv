@@ -3,6 +3,7 @@ package field
 import (
 	"unicode"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
@@ -22,45 +23,78 @@ type InputOTPProps struct {
 
 // InputOTP edits a one-time code in a row of cells, one character each, which typing fills from the
 // first and Backspace empties from the last. It returns the text input behind the cells.
-func InputOTP(c *ui.Context, value *string, p InputOTPProps) ui.Element {
-	tk := theme.TokensOf(c)
+func InputOTP(value *ui.Signal[string], p InputOTPProps) *ui.TextInputElement {
 	n := p.Length
 	if n <= 0 {
 		n = 6
 	}
-	clean := make([]rune, 0, n)
-	for _, r := range *value {
-		if len(clean) < n && (unicode.IsDigit(r) || p.Alphanumeric && (unicode.IsLetter(r))) {
-			clean = append(clean, r)
+	clean := func(s string) string {
+		out := make([]rune, 0, n)
+		for _, r := range s {
+			if len(out) < n && (unicode.IsDigit(r) || p.Alphanumeric && unicode.IsLetter(r)) {
+				out = append(out, r)
+			}
 		}
+		return string(out)
 	}
-	if string(clean) != *value {
-		*value = string(clean)
-	}
+	cells := func() []rune { return []rune(clean(value.Get())) }
 
-	root := ui.Row(c).Gap(8).AlignItems(ui.Center).AlignSelf(ui.Start).Shrink(0)
-	last := ui.Local(root, "last", func() string { return *value })
-	if *value != *last {
-		*last = *value
-		if len(clean) == n && p.OnComplete != nil {
-			p.OnComplete(*value)
+	first := true
+	ui.Watch(value.Get, func(v, prev string) {
+		if c := clean(v); c != v {
+			value.Set(c)
+			return
 		}
-	}
-	var input ui.Element
+		if first {
+			first = false
+			return
+		}
+		if len([]rune(v)) == n && v != prev && p.OnComplete != nil {
+			p.OnComplete(v)
+		}
+	})
+
+	var in *ui.TextInputElement
+	root := ui.Row()
+	root.Style(s.Gap(8), s.Align(s.Center), s.AlignSelf(s.Start), s.NoShrink(true))
 	root.Children(func() {
-		input = ui.TextInputBase(c, value).MaxLength(n).Absolute().Left(0).Top(0).Right(0).Bottom(0).
-			Opacity(0).FocusRing(false)
-		focused := input.Focused()
+		in = ui.TextInputBase(value)
+		in.MaxLength(n)
+		in.FocusRing(false)
+		in.Style(
+			s.Position(s.Absolute),
+			s.Left(0),
+			s.Top(0),
+			s.Right(0),
+			s.Bottom(0),
+			s.Opacity(0),
+		)
 		for i := range n {
-			cell := fieldRow(c.Key(i), tk, p.Size).Width(32).PaddingX(0).Justify(ui.Center).IgnoreInput(true)
-			active := focused && (i == len(clean) || i == n-1 && len(clean) == n)
-			styleField(cell, tk, p.Variant, false, active)
+			cell := styleFieldRow(ui.Row(), p.Size, p.Variant, func() bool { return false }, activeCell(i, n, in, cells))
+			cell.IgnoreInput(true)
+			cell.Style(s.Width(32), s.PaddingX(0), s.Justify(s.Center))
 			cell.Children(func() {
-				if i < len(clean) {
-					ui.Text(c, string(clean[i])).FontFeatures("tnum")
-				}
+				ui.Text(func() string {
+					runes := cells()
+					if i < len(runes) {
+						return string(runes[i])
+					}
+					return ""
+				}).Style(s.FontFeatures("tnum"))
 			})
 		}
 	})
-	return input
+	return in
+}
+
+// activeCell reports whether cell i shows the caret while the input has the focus: the cell of
+// the next character, or the last one with the code full.
+func activeCell(i, n int, in *ui.TextInputElement, cells func() []rune) func() bool {
+	return func() bool {
+		if !in.Focused() {
+			return false
+		}
+		count := len(cells())
+		return i == count || (i == n-1 && count == n)
+	}
 }

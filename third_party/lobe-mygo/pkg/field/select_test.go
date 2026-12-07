@@ -1,25 +1,33 @@
 package field
 
 import (
+	"slices"
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
-func selectTester(v *string, p SelectProps) *ui.Tester {
-	p.Options = []SelectOption{{Value: "gpt", Label: "GPT-5"}, {Value: "claude", Label: "Claude"}, {Value: "gemini", Label: "Gemini", Disabled: true}}
-	return ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Padding(20).Children(func() { Select(c, v, p).Width(240) })
+func selectTester(t *testing.T, v *ui.Signal[string], p SelectProps) *ui.Tester {
+	p.Options = []SelectOption{
+		{Value: "gpt", Label: "GPT-5"},
+		{Value: "claude", Label: "Claude"},
+		{Value: "gemini", Label: "Gemini", Disabled: true},
+	}
+	return testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20)).Children(func() {
+			Select(v, p).Style(s.Width(240))
+		})
 	}, 400, 300)
 }
 
 func TestSelectShowsPlaceholderThenChoice(t *testing.T) {
-	v := ""
-	tt := selectTester(&v, SelectProps{Placeholder: "Pick a model"})
+	v := ui.NewSignal("")
+	tt := selectTester(t, v, SelectProps{Placeholder: "Pick a model"})
 	if !tt.HasText("Pick a model") {
 		t.Fatalf("texts %q, want the placeholder", tt.Texts())
 	}
@@ -33,8 +41,8 @@ func TestSelectShowsPlaceholderThenChoice(t *testing.T) {
 	tt.Click("Claude")
 	tt.Advance(time.Second)
 	tt.Frame()
-	if v != "claude" {
-		t.Fatalf("value %q after choosing Claude", v)
+	if v.Get() != "claude" {
+		t.Fatalf("value %q after choosing Claude", v.Get())
 	}
 	if tt.HasText("GPT-5") || !tt.HasText("Claude") {
 		t.Errorf("after choosing: %q, want the popup closed and Claude in the trigger", tt.Texts())
@@ -43,8 +51,8 @@ func TestSelectShowsPlaceholderThenChoice(t *testing.T) {
 
 func TestSelectPopupMatchesTriggerAndMarksChoice(t *testing.T) {
 	tk := theme.Light()
-	v := "gpt"
-	tt := selectTester(&v, SelectProps{})
+	v := ui.NewSignal("gpt")
+	tt := selectTester(t, v, SelectProps{})
 	tt.Click("GPT-5")
 	tt.Advance(time.Second)
 	tt.Frame()
@@ -69,7 +77,108 @@ func TestSelectPopupMatchesTriggerAndMarksChoice(t *testing.T) {
 	}
 	tt.Click("Gemini")
 	tt.Advance(time.Second)
-	if v != "gpt" {
-		t.Errorf("disabled option chosen: %q", v)
+	if v.Get() != "gpt" {
+		t.Errorf("disabled option chosen: %q", v.Get())
+	}
+}
+
+func TestSelectOnChangeOnlyOnUserChoice(t *testing.T) {
+	v := ui.NewSignal("gpt")
+	var got []string
+	tt := selectTester(t, v, SelectProps{OnChange: func(value string) { got = append(got, value) }})
+	v.Set("claude")
+	tt.Advance(time.Second)
+	if len(got) != 0 {
+		t.Fatalf("programmatic update ran OnChange: %v", got)
+	}
+	if !tt.HasText("Claude") {
+		t.Errorf("programmatic update did not show: %q", tt.Texts())
+	}
+	tt.Click("Claude")
+	tt.Advance(time.Second)
+	tt.Click("GPT-5")
+	tt.Advance(time.Second)
+	tt.Frame()
+	if !slices.Equal(got, []string{"gpt"}) {
+		t.Errorf("OnChange %v after choosing GPT-5, want [gpt]", got)
+	}
+}
+
+func TestSelectOptionsSourceAndDuplicateLabels(t *testing.T) {
+	v := ui.NewSignal("a")
+	opts := ui.NewSignalFunc([]SelectOption{
+		{Value: "a", Label: "Same"},
+		{Value: "b", Label: "Same"},
+	}, slices.Equal)
+	var got []string
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20)).Children(func() {
+			Select(v, SelectProps{
+				OptionsSource: opts.Get,
+				OnChange:      func(value string) { got = append(got, value) },
+			}).Style(s.Width(240))
+		})
+	}, 400, 300)
+
+	// The second of two options with the same label is still its own value.
+	tt.Click("Same")
+	tt.Advance(time.Second)
+	tt.Key(0, ui.KeyDown)
+	tt.Key(0, ui.KeyEnter)
+	tt.Advance(time.Second)
+	tt.Frame()
+	if v.Get() != "b" {
+		t.Fatalf("keyboard chose %q, want b for the second Same", v.Get())
+	}
+	if !slices.Equal(got, []string{"b"}) {
+		t.Errorf("OnChange %v, want [b]", got)
+	}
+
+	// The source's options follow their signal.
+	opts.Set([]SelectOption{{Value: "b", Label: "Same"}, {Value: "c", Label: "Gamma"}})
+	tt.Advance(time.Second)
+	tt.Click("Same")
+	tt.Advance(time.Second)
+	if !tt.HasText("Gamma") {
+		t.Fatalf("popup %q, want the new option", tt.Texts())
+	}
+	tt.Click("Gamma")
+	tt.Advance(time.Second)
+	tt.Frame()
+	if v.Get() != "c" {
+		t.Errorf("value %q after choosing Gamma", v.Get())
+	}
+}
+
+func TestSelectPlaceholderTextAndDisabledWhen(t *testing.T) {
+	v := ui.NewSignal("")
+	placeholder := ui.NewSignal("first")
+	disabled := ui.NewSignal(false)
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20)).Children(func() {
+			Select(v, SelectProps{
+				Options:         []SelectOption{{Value: "a", Label: "Alpha"}},
+				Placeholder:     "static",
+				PlaceholderText: placeholder.Get,
+				DisabledWhen:    disabled.Get,
+			})
+		})
+	}, 400, 300)
+	if !tt.HasText("first") {
+		t.Fatalf("texts %q, want the first placeholder", tt.Texts())
+	}
+	placeholder.Set("second")
+	tt.Advance(time.Second)
+	if !tt.HasText("second") || tt.HasText("first") {
+		t.Errorf("texts %q, want the second placeholder", tt.Texts())
+	}
+	disabled.Set(true)
+	tt.Advance(time.Second)
+	tt.Click("second")
+	tt.Advance(time.Second)
+	if tt.HasText("Alpha") {
+		t.Error("a disabled select opened")
 	}
 }

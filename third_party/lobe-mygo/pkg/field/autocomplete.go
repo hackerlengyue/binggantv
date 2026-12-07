@@ -3,6 +3,7 @@ package field
 import (
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
@@ -24,6 +25,8 @@ type AutoCompleteProps struct {
 	EmptyText string
 	// Placeholder shows while the field is empty.
 	Placeholder string
+	// PlaceholderText supplies the placeholder in place of Placeholder, following what it reads.
+	PlaceholderText func() string
 	// Prefix shows an icon before the text.
 	Prefix *ui.SVG
 	// Variant picks the surface, as Input's.
@@ -33,61 +36,101 @@ type AutoCompleteProps struct {
 }
 
 // AutoComplete is an Input that suggests p.Options below it as the user types, matching what was
-// typed, and writes the one chosen into *value. It returns the text input.
-func AutoComplete(c *ui.Context, value *string, p AutoCompleteProps) ui.Element {
-	tk := theme.TokensOf(c)
-	root := fieldRow(c, tk, p.Size).Gap(8)
-	var input ui.Element
+// typed, and writes the one chosen into value. It returns the text input.
+func AutoComplete(value *ui.Signal[string], p AutoCompleteProps) *ui.TextInputElement {
+	var cb *ui.ComboboxParts
+	var in *ui.TextInputElement
+	// The input starts at the field's edge, so the popup it anchors lines up with the field; a
+	// prefix icon draws over its padding instead.
+	padLeft := float32(12)
+	if p.Prefix != nil {
+		padLeft = 12 + 14 + 8
+	}
+	root := fieldRow(p.Size)
+	root.Style(s.PaddingX(0))
 	root.Children(func() {
-		affix(c, tk, p.Prefix)
-		cb := ui.ComboboxBase(c, value)
-		input = cb.Input.Grow(1).MinWidth(0).FocusRing(false).
-			Placeholder(p.Placeholder).PlaceholderColor(tk.TextPlaceholder)
-		q := strings.ToLower(strings.TrimSpace(*value))
-		var shown []AutoCompleteOption
-		for _, o := range p.Options {
-			if q == "" || !cb.Filtering() || strings.Contains(strings.ToLower(o.Value), q) || strings.Contains(strings.ToLower(o.Label), q) {
-				shown = append(shown, o)
-			}
-		}
-		if len(shown) > 0 || p.EmptyText != "" {
-			field, at := root.Bounds(), input.Bounds()
-			cb.Popup(func(panel ui.Element) {
-				panel.Margin(8, 0, 0, field.X-at.X).Padding(4).Radius(tk.BorderRadius).MinWidth(field.W).MaxHeight(256).
-					Background(tk.BgElevated).Transition(motion.Popup()).AttachedOrigin()
-				tk.Elevate(panel, theme.BoxShadowSecondary)
-				panel.Children(func() {
-					if len(shown) == 0 {
-						ui.Text(c, p.EmptyText).FontSize(14).TextColor(tk.TextTertiary).Padding(6, 12)
-					}
-					for _, o := range shown {
-						completeOption(c.Key(o.Value), tk, cb, o)
-					}
-				})
+		cb = ui.ComboboxBase(value)
+		in = cb.Input
+		in.Placeholder(placeholderText(p.Placeholder, p.PlaceholderText))
+		in.FocusRing(false)
+		in.Style(s.Grow(1), s.MinWidth(0), s.PaddingLeft(padLeft), placeholderColor())
+		if p.Prefix != nil {
+			ui.Box().Style(
+				s.Position(s.Absolute),
+				s.Left(12),
+				s.Top(0),
+				s.Height(s.Fill),
+				s.Width(14),
+				s.Direction(s.Vertical),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+			).IgnoreInput(true).Children(func() {
+				ui.Icon(p.Prefix).Style(
+					s.FontSize(14),
+					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) }),
+				)
 			})
 		}
-		if v, ok := cb.Chosen(); ok {
-			*value = v
-		}
+		root.Style(fieldSurface(p.Size, p.Variant, func() bool { return false }, in.Focused))
 	})
-	styleField(root, tk, p.Variant, false, input.Focused())
-	return input
+
+	cb.Popup(func(panel ui.Element) {
+		panel.Style(
+			s.Padding(4),
+			s.MaxHeight(256),
+			theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgElevated) }),
+			motion.Popup().Attr(),
+		)
+		theme.Elevate(panel, theme.BoxShadowSecondary)
+		if p.EmptyText != "" {
+			cb.Empty(func() {
+				ui.Text(p.EmptyText).Style(
+					s.Padding(6, 12),
+					s.FontSize(14),
+					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) }),
+				)
+			})
+		}
+		panel.Children(func() {
+			ui.Dynamic(func() {
+				q := strings.ToLower(strings.TrimSpace(cb.Filter()))
+				filtered := q != "" && cb.Filtering()
+				for _, o := range p.Options {
+					if filtered && !strings.Contains(strings.ToLower(o.Value), q) && !strings.Contains(strings.ToLower(o.Label), q) {
+						continue
+					}
+					completeOption(cb, o)
+				}
+			})
+		})
+	})
+	return in
 }
 
-func completeOption(c *ui.Context, tk *theme.Tokens, cb ui.ComboboxParts, o AutoCompleteOption) {
-	item := cb.Item(o.Value).Disabled(o.Disabled).Padding(6, 12).MinHeight(32).AlignItems(ui.Center).
-		Radius(tk.BorderRadiusSM).AlignSelf(ui.Stretch).FontSize(14).TextColor(tk.Text).Transition(optionTransition)
-	switch {
-	case o.Disabled:
-		item.TextColor(tk.TextDisabled).Cursor(ui.CursorNotAllowed)
-	case item.Highlighted():
-		item.Background(tk.FillTertiary).Cursor(ui.CursorPointer)
-	default:
-		item.Cursor(ui.CursorPointer)
-	}
+func completeOption(cb *ui.ComboboxParts, o AutoCompleteOption) {
+	item := cb.Item(o.Value)
+	item.Disabled(o.Disabled)
+	item.Style(
+		s.Padding(6, 12),
+		s.MinHeight(32),
+		s.Align(s.Center),
+		s.AlignSelf(s.Stretch),
+		s.FontSize(14),
+		s.Cursor(s.CursorPointer),
+		optionTransition,
+		theme.Style(func(tk *theme.Tokens) s.Attr {
+			return s.Of(
+				s.Radius(tk.BorderRadiusSM),
+				s.TextColor(tk.Text),
+				s.Checked(s.Background(tk.FillTertiary)),
+				s.Hover(s.Background(tk.FillTertiary)),
+				s.Disabled(s.TextColor(tk.TextDisabled), s.Cursor(s.CursorNotAllowed)),
+			)
+		}),
+	)
 	label := o.Label
 	if label == "" {
 		label = o.Value
 	}
-	item.Children(func() { ui.Text(c, label).Grow(1).SingleLine() })
+	item.Children(func() { ui.Text(label).Style(s.Grow(1), s.SingleLine(true)) })
 }

@@ -1,11 +1,12 @@
 package field
 
 import (
-	"github.com/lobehub/lobe-mygo/pkg/theme"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
+	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
 type InputVariant int
@@ -24,12 +25,16 @@ type InputProps struct {
 	Size theme.Size
 	// Placeholder shows while the input is empty.
 	Placeholder string
+	// PlaceholderText supplies the placeholder in place of Placeholder, following what it reads.
+	PlaceholderText func() string
 	// Prefix shows an icon before the text.
 	Prefix *ui.SVG
 	// Suffix shows an icon after the text.
 	Suffix *ui.SVG
 	// Invalid draws the error border, and the error ring while focused.
 	Invalid bool
+	// InvalidWhen supplies the invalid state in place of Invalid, following what it reads.
+	InvalidWhen func() bool
 }
 
 type TextAreaProps struct {
@@ -37,32 +42,46 @@ type TextAreaProps struct {
 	Variant InputVariant
 	// Placeholder shows while the text area is empty.
 	Placeholder string
+	// PlaceholderText supplies the placeholder in place of Placeholder, following what it reads.
+	PlaceholderText func() string
 	// MinRows is the height in lines when empty; 0 is 2.
 	MinRows int
 	// MaxRows is how many lines it grows to before it scrolls; 0 is 8.
 	MaxRows int
 	// Invalid draws the error border, and the error ring while focused.
 	Invalid bool
+	// InvalidWhen supplies the invalid state in place of Invalid, following what it reads.
+	InvalidWhen func() bool
 }
 
-var fieldTransition = ui.ElementTransition{Duration: 150 * time.Millisecond, Ease: motion.EaseOut, Colors: true, Shadows: true}
+var fieldTransition = ui.Animate(&ui.Transition{
+	Animation: ui.Animation{Duration: 150 * time.Millisecond, Ease: motion.EaseOut},
+	Colors:    true,
+	Shadow:    true,
+})
 
-func Input(c *ui.Context, value *string, p InputProps) ui.Element {
-	tk := theme.TokensOf(c)
-	root := fieldRow(c, tk, p.Size).Gap(8)
-	var input ui.Element
+// Input edits value in a field of p's surface. It returns the text input, so the app chains its
+// own submission, change and paste handlers and reads its text selection.
+func Input(value *ui.Signal[string], p InputProps) *ui.TextInputElement {
+	invalid := boolOr(p.Invalid, p.InvalidWhen)
+	var in *ui.TextInputElement
+	root := fieldRow(p.Size)
 	root.Children(func() {
-		affix(c, tk, p.Prefix)
-		input = ui.TextInputBase(c, value).Grow(1).FocusRing(false).
-			Placeholder(p.Placeholder).PlaceholderColor(tk.TextPlaceholder)
-		affix(c, tk, p.Suffix)
+		affix(p.Prefix)
+		in = ui.TextInputBase(value)
+		in.Placeholder(placeholderText(p.Placeholder, p.PlaceholderText))
+		in.Invalid(invalid)
+		in.FocusRing(false)
+		in.Style(s.Grow(1), s.MinWidth(0), placeholderColor())
+		root.Style(fieldSurface(p.Size, p.Variant, invalid, in.Focused))
+		affix(p.Suffix)
 	})
-	styleField(root, tk, p.Variant, p.Invalid, input.Focused())
-	return input
+	return in
 }
 
-func TextArea(c *ui.Context, value *string, p TextAreaProps) ui.Element {
-	tk := theme.TokensOf(c)
+// TextArea edits value in a field of p's surface that grows from p.MinRows to p.MaxRows lines.
+// It returns the text area, as Input returns the input.
+func TextArea(value *ui.Signal[string], p TextAreaProps) *ui.TextAreaElement {
 	minRows, maxRows := p.MinRows, p.MaxRows
 	if minRows <= 0 {
 		minRows = 2
@@ -70,73 +89,173 @@ func TextArea(c *ui.Context, value *string, p TextAreaProps) ui.Element {
 	if maxRows <= 0 {
 		maxRows = 8
 	}
-	root := ui.Column(c).PaddingX(12).PaddingY(8).Radius(tk.BorderRadius).
-		FontSize(14).TextColor(tk.Text).Cursor(ui.CursorText).Transition(fieldTransition)
-	var area ui.Element
+	invalid := boolOr(p.Invalid, p.InvalidWhen)
+	var area *ui.TextAreaElement
+	root := ui.Column()
+	root.Style(
+		s.Width(s.Fill),
+		s.Padding(8, 12),
+		s.FontSize(14),
+		s.Cursor(s.CursorText),
+		fieldTransition,
+	)
 	root.Children(func() {
-		area = ui.TextAreaBase(c, value).Lines(minRows, maxRows).FocusRing(false).
-			Placeholder(p.Placeholder).PlaceholderColor(tk.TextPlaceholder)
+		area = ui.TextAreaBase(value)
+		area.Lines(minRows, maxRows)
+		area.Placeholder(placeholderText(p.Placeholder, p.PlaceholderText))
+		area.Invalid(invalid)
+		area.FocusRing(false)
+		area.Style(s.Width(s.Fill), s.Grow(1), s.MinWidth(0), placeholderColor())
+		root.Style(fieldSurface(theme.Middle, p.Variant, invalid, func() bool { return area != nil && area.Focused() }))
 	})
-	styleField(root, tk, p.Variant, p.Invalid, area.Focused())
 	return area
 }
 
-func affix(c *ui.Context, tk *theme.Tokens, svg *ui.SVG) {
+// affix shows an icon before or after a field's text.
+func affix(svg *ui.SVG) {
 	if svg != nil {
-		ui.Icon(c, svg).TextColor(tk.TextTertiary)
+		ui.Icon(svg).Style(theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) }))
 	}
 }
 
-func styleField(root ui.Element, tk *theme.Tokens, v InputVariant, invalid, focused bool) {
-	hovered := root.Hovered() && !focused && !root.IsDisabled()
-	switch v {
-	case InputFilled:
-		bg := tk.FillTertiary
-		if hovered {
-			bg = tk.FillSecondary
-		}
-		root.Background(bg)
-	case InputBorderless:
-		root.Background(ui.Transparent)
-	default:
-		root.Background(tk.BgContainer)
-	}
+// placeholderColor styles the placeholder with the theme's placeholder color, as the appearance
+// changes.
+func placeholderColor() s.Attr {
+	return theme.Style(func(tk *theme.Tokens) s.Attr {
+		return s.PlaceholderColor(tk.TextPlaceholder)
+	})
+}
 
-	border := ui.Transparent
-	if v == InputOutlined {
-		border = tk.BorderSecondary
-		if hovered {
-			border = tk.Border
-		}
-		if focused && !invalid {
-			border = tk.Primary
-		}
+// boolOr returns a function OR-ing a static flag with its dynamic counterpart.
+func boolOr(static bool, dynamic func() bool) func() bool {
+	if dynamic == nil {
+		return func() bool { return static }
 	}
-	if invalid && !hovered {
-		border = tk.Error
-	}
-	root.Border(1, border)
+	return func() bool { return static || dynamic() }
+}
 
-	switch {
-	case focused && invalid:
-		root.Shadow(0, 0, 0, 2, tk.ErrorBg)
-	case focused && v == InputOutlined:
-		root.Shadow(0, 0, 0, 2, tk.PrimaryBg)
+// placeholderText returns the placeholder to give a text input: PlaceholderText when it is set,
+// Placeholder otherwise.
+func placeholderText(static string, dynamic func() string) func() string {
+	return func() string {
+		if dynamic != nil {
+			return dynamic()
+		}
+		return static
 	}
 }
 
-func fieldRow(c *ui.Context, tk *theme.Tokens, size theme.Size) ui.Element {
-	return styleFieldRow(ui.Row(c), tk, size)
-}
-
-func styleFieldRow(e ui.Element, tk *theme.Tokens, size theme.Size) ui.Element {
-	minHeight, fontSize, radius, padding := float32(32), float32(14), tk.BorderRadius, float32(12)
+// fieldRow returns a row with the metrics of a field of size. The caller gives it its surface once
+// the field inside it exists, with fieldSurface.
+func fieldRow(size theme.Size) ui.Element {
+	row := ui.Row()
+	minHeight, fontSize, paddingX := float32(32), float32(14), float32(12)
 	switch size {
 	case theme.Small:
-		minHeight, fontSize, radius, padding = 24, 12, tk.BorderRadiusSM, 8
+		minHeight, fontSize, paddingX = 24, 12, 8
 	case theme.Large:
-		minHeight, fontSize, radius = 40, 16, tk.BorderRadiusLG
+		minHeight, fontSize, paddingX = 40, 16, 12
 	}
-	return e.MinHeight(minHeight).PaddingX(padding).Radius(radius).AlignItems(ui.Center).
-		FontSize(fontSize).TextColor(tk.Text).Cursor(ui.CursorText).Transition(fieldTransition)
+	return row.Style(
+		s.Width(s.Fill),
+		s.MinHeight(minHeight),
+		s.PaddingX(paddingX),
+		s.Gap(8),
+		s.Align(s.Center),
+		s.FontSize(fontSize),
+		s.Cursor(s.CursorText),
+		fieldTransition,
+	)
+}
+
+// styleFieldRow styles row as the field of size, surface included.
+func styleFieldRow(row ui.Element, size theme.Size, variant InputVariant, invalid, focused func() bool) ui.Element {
+	minHeight, fontSize, paddingX := float32(32), float32(14), float32(12)
+	switch size {
+	case theme.Small:
+		minHeight, fontSize, paddingX = 24, 12, 8
+	case theme.Large:
+		minHeight, fontSize, paddingX = 40, 16, 12
+	}
+	return row.Style(
+		s.Width(s.Fill),
+		s.MinHeight(minHeight),
+		s.PaddingX(paddingX),
+		s.Gap(8),
+		s.Align(s.Center),
+		s.FontSize(fontSize),
+		s.Cursor(s.CursorText),
+		fieldTransition,
+		fieldSurface(size, variant, invalid, focused),
+	)
+}
+
+// fieldSurface styles the surface of a field: its fill, border, hover, focus ring and disabled
+// state, as the variant, size, invalid and focused state call for. invalid and focused are read
+// in the binding, so the surface follows them.
+func fieldSurface(size theme.Size, variant InputVariant, invalid, focused func() bool) s.Attr {
+	return theme.Style(func(tk *theme.Tokens) s.Attr {
+		radius := tk.BorderRadius
+		switch size {
+		case theme.Small:
+			radius = tk.BorderRadiusSM
+		case theme.Large:
+			radius = tk.BorderRadiusLG
+		}
+		bad, foc := invalid(), focused()
+		bg := tk.BgContainer
+		border := s.Transparent
+		switch variant {
+		case InputFilled:
+			bg = tk.FillTertiary
+		case InputBorderless:
+			bg = s.Transparent
+		default:
+			border = tk.BorderSecondary
+		}
+		if bad {
+			border = tk.Error
+		}
+		if foc {
+			switch {
+			case bad:
+				border = tk.Error
+			case variant == InputOutlined:
+				border = tk.Primary
+			}
+		}
+		attrs := []s.Attr{
+			s.Background(bg),
+			s.BorderWidth(1),
+			s.BorderColor(border),
+			s.Radius(radius),
+			s.TextColor(tk.Text),
+		}
+		if foc {
+			switch {
+			case bad:
+				attrs = append(attrs, s.Shadow(s.BoxShadow{Spread: 2, Color: tk.ErrorBg}))
+			case variant == InputOutlined:
+				attrs = append(attrs, s.Shadow(s.BoxShadow{Spread: 2, Color: tk.PrimaryBg}))
+			}
+			return s.Of(attrs...)
+		}
+		hoverBg, hoverBorder := bg, border
+		switch variant {
+		case InputFilled:
+			hoverBg = tk.FillSecondary
+		case InputOutlined:
+			hoverBorder = tk.Border
+		default:
+			hoverBorder = s.Transparent
+		}
+		if bad {
+			hoverBorder = s.Transparent
+			if variant == InputOutlined {
+				hoverBorder = tk.Border
+			}
+		}
+		attrs = append(attrs, s.Hover(s.Background(hoverBg), s.BorderColor(hoverBorder)))
+		return s.Of(attrs...)
+	})
 }

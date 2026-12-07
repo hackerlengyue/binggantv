@@ -5,6 +5,7 @@ import (
 	"strconv"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/l10n"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
@@ -22,22 +23,21 @@ type InputNumberProps struct {
 	NoControls bool
 	// Placeholder shows while the field is empty.
 	Placeholder string
+	// PlaceholderText supplies the placeholder in place of Placeholder, following what it reads.
+	PlaceholderText func() string
 	// Variant picks the surface, as Input's.
 	Variant InputVariant
 	// Size sets the height (24, 32 or 40), padding and font size, as Input's.
 	Size theme.Size
+	// OnChange runs with the committed value after the user edits it: a typed text submitted or
+	// left, an arrow pressed. It does not run for the app's own updates of the value.
+	OnChange func(float64)
 }
 
-type numberDraft struct {
-	text    string
-	focused bool
-}
-
-// InputNumber edits *value as a number: typed text takes effect on Enter or when the field loses
+// InputNumber edits value as a number: typed text takes effect on Enter or when the field loses
 // the focus, clamped to the bounds, and the arrows at the end, Up and Down step it. It returns the
 // text input.
-func InputNumber(c *ui.Context, value *float64, p InputNumberProps) ui.Element {
-	tk := theme.TokensOf(c)
+func InputNumber(value *ui.Signal[float64], p InputNumberProps) ui.Element {
 	step := p.Step
 	if step <= 0 {
 		step = 1
@@ -58,55 +58,70 @@ func InputNumber(c *ui.Context, value *float64, p InputNumberProps) ui.Element {
 		}
 		return v
 	}
-	set := func(v float64) { *value = clamp(v) }
+	draft := ui.NewSignal(format(value.Peek()))
+	focused := false
 
-	root := fieldRow(c, tk, p.Size).Gap(8)
-	draft := ui.Local(root, "draft", func() numberDraft { return numberDraft{text: format(*value)} })
 	commit := func() {
-		if f, err := strconv.ParseFloat(strings.TrimSpace(draft.text), 64); err == nil {
-			set(f)
+		prev := value.Peek()
+		next := prev
+		if f, err := strconv.ParseFloat(strings.TrimSpace(draft.Peek()), 64); err == nil {
+			next = clamp(f)
 		}
-		draft.text = format(*value)
+		value.Set(next)
+		draft.Set(format(next))
+		if next != prev && p.OnChange != nil {
+			p.OnChange(next)
+		}
+	}
+	stepBy := func(delta float64) {
+		prev := value.Peek()
+		base := prev
+		if f, err := strconv.ParseFloat(strings.TrimSpace(draft.Peek()), 64); err == nil {
+			base = clamp(f)
+		}
+		next := clamp(base + delta)
+		value.Set(next)
+		draft.Set(format(next))
+		if next != prev && p.OnChange != nil {
+			p.OnChange(next)
+		}
 	}
 
-	var input ui.Element
+	var in *ui.TextInputElement
+	root := fieldRow(p.Size)
 	root.Children(func() {
-		input = ui.TextInputBase(c, &draft.text).Grow(1).MinWidth(0).FocusRing(false).
-			Placeholder(p.Placeholder).PlaceholderColor(tk.TextPlaceholder).FontFeatures("tnum")
-		focused := input.Focused()
-		switch {
-		case input.Submitted(), draft.focused && !focused:
-			commit()
-		case input.Shortcut(0, ui.KeyUp):
-			commit()
-			set(*value + step)
-			draft.text = format(*value)
-		case input.Shortcut(0, ui.KeyDown):
-			commit()
-			set(*value - step)
-			draft.text = format(*value)
-		case !focused:
-			draft.text = format(*value)
+		in = ui.TextInputBase(draft)
+		in.Placeholder(placeholderText(p.Placeholder, p.PlaceholderText))
+		in.FocusRing(false)
+		in.OnSubmit(commit)
+		in.OnShortcut(0, ui.KeyUp, func() { stepBy(step) })
+		in.OnShortcut(0, ui.KeyDown, func() { stepBy(-step) })
+		in.OnFocus(func(has bool) {
+			if !has {
+				commit()
+			}
+			focused = has
+		})
+		in.Style(s.Grow(1), s.MinWidth(0), s.FontFeatures("tnum"), placeholderColor())
+		root.Style(fieldSurface(p.Size, p.Variant, func() bool { return false }, in.Focused))
+		if p.NoControls {
+			return
 		}
-		draft.focused = focused
-		if !p.NoControls {
-			ui.Column(c).Shrink(0).Margin(0, -6, 0, 0).Children(func() {
-				if numberControl(c, tk, p.Size, lucide.ChevronUp(), l10n.Text(c, "numberIncrease")) {
-					set(*value + step)
-					draft.text = format(*value)
-				}
-				if numberControl(c, tk, p.Size, lucide.ChevronDown(), l10n.Text(c, "numberDecrease")) {
-					set(*value - step)
-					draft.text = format(*value)
-				}
-			})
+		ui.Column().Style(s.NoShrink(true), s.Margin(0, -6, 0, 0)).Children(func() {
+			numberControl(p.Size, lucide.ChevronUp(), "numberIncrease", func() { stepBy(step) })
+			numberControl(p.Size, lucide.ChevronDown(), "numberDecrease", func() { stepBy(-step) })
+		})
+	})
+	// The app's own updates show while the field is not being edited.
+	ui.Watch(value.Get, func(v, _ float64) {
+		if !focused {
+			draft.Set(format(v))
 		}
 	})
-	styleField(root, tk, p.Variant, false, input.Focused())
-	return input
+	return in.Element
 }
 
-func numberControl(c *ui.Context, tk *theme.Tokens, size theme.Size, glyph *ui.SVG, label string) bool {
+func numberControl(size theme.Size, glyph *ui.SVG, labelKey string, step func()) {
 	w, h, icon, radius := float32(20), float32(13), float32(12), float32(4)
 	switch size {
 	case theme.Small:
@@ -114,43 +129,72 @@ func numberControl(c *ui.Context, tk *theme.Tokens, size theme.Size, glyph *ui.S
 	case theme.Large:
 		w, h, icon = 22, 15, 13
 	}
-	b := ui.ButtonBase(c.Key(label)).Label(label).Size(w, h).Radius(radius).Center().Cursor(ui.CursorPointer).
-		TextColor(tk.TextTertiary).Transition(optionTransition)
-	if b.Hovered() {
-		b.Background(tk.FillSecondary).TextColor(tk.Text)
-	}
-	b.Children(func() { ui.Icon(c, glyph).FontSize(icon) })
-	return b.Clicked()
+	b := ui.ButtonBase()
+	b.Label(func() string { return l10n.Text(labelKey) })
+	b.Style(
+		s.Width(w),
+		s.Height(h),
+		s.Radius(radius),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+		s.Cursor(s.CursorPointer),
+		optionTransition,
+		theme.Style(func(tk *theme.Tokens) s.Attr {
+			return s.Of(
+				s.TextColor(tk.TextTertiary),
+				s.Hover(s.Background(tk.FillSecondary), s.TextColor(tk.Text)),
+			)
+		}),
+	)
+	b.OnClick(step)
+	b.Children(func() { ui.Icon(glyph).Style(s.FontSize(icon)) })
 }
 
 // InputPassword is an Input that hides what it holds, with an eye button at the end that shows
 // it. It returns the text input.
-func InputPassword(c *ui.Context, value *string, p InputProps) ui.Element {
-	tk := theme.TokensOf(c)
-	root := fieldRow(c, tk, p.Size).Gap(8)
-	visible := ui.Local(root, "visible", func() bool { return false })
-	var input ui.Element
+func InputPassword(value *ui.Signal[string], p InputProps) *ui.TextInputElement {
+	invalid := boolOr(p.Invalid, p.InvalidWhen)
+	visible := ui.NewSignal(false)
+	var in *ui.TextInputElement
+	root := fieldRow(p.Size)
 	root.Children(func() {
-		affix(c, tk, p.Prefix)
-		input = ui.TextInputBase(c, value).Grow(1).MinWidth(0).FocusRing(false).
-			Placeholder(p.Placeholder).PlaceholderColor(tk.TextPlaceholder)
-		if !*visible {
-			input.Password()
-		}
-		label, glyph := l10n.Text(c, "showPassword"), lucide.EyeOff()
-		if *visible {
-			label, glyph = l10n.Text(c, "hidePassword"), lucide.Eye()
-		}
-		b := ui.ButtonBase(c).Label(label).Center().Shrink(0).Cursor(ui.CursorPointer).
-			TextColor(tk.TextTertiary).Transition(optionTransition)
-		if b.Hovered() {
-			b.TextColor(tk.Text)
-		}
-		if b.Clicked() {
-			*visible = !*visible
-		}
-		b.Children(func() { ui.Icon(c, glyph).FontSize(16) })
+		affix(p.Prefix)
+		in = ui.TextInputBase(value)
+		in.Placeholder(placeholderText(p.Placeholder, p.PlaceholderText))
+		in.Password(func() bool { return !visible.Get() })
+		in.Invalid(invalid)
+		in.FocusRing(false)
+		in.Style(s.Grow(1), s.MinWidth(0), placeholderColor())
+		root.Style(fieldSurface(p.Size, p.Variant, invalid, in.Focused))
+		b := ui.ButtonBase()
+		b.Label(func() string {
+			if visible.Get() {
+				return l10n.Text("hidePassword")
+			}
+			return l10n.Text("showPassword")
+		})
+		b.Style(
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.NoShrink(true),
+			s.Cursor(s.CursorPointer),
+			optionTransition,
+			theme.Style(func(tk *theme.Tokens) s.Attr {
+				return s.Of(
+					s.TextColor(tk.TextTertiary),
+					s.Hover(s.TextColor(tk.Text)),
+				)
+			}),
+		)
+		b.OnClick(func() { visible.Set(!visible.Peek()) })
+		b.Children(func() {
+			ui.Icon(func() *ui.SVG {
+				if visible.Get() {
+					return lucide.Eye()
+				}
+				return lucide.EyeOff()
+			}).Style(s.FontSize(16))
+		})
 	})
-	styleField(root, tk, p.Variant, p.Invalid, input.Focused())
-	return input
+	return in
 }
