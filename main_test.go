@@ -961,6 +961,9 @@ func TestRefreshFavoritesPreviews(t *testing.T) {
 	if got, ok := a.previewMgr.GetMemoryThumbnail(key); !ok || got != img || !a.previewMgr.IsMemoryThumbnailStale(key, time.Hour) {
 		t.Fatal("Favorites refresh should keep the old cover until the capture replaces it")
 	}
+	// The refresh started before a UI dispatcher was installed: let its
+	// captures finish so none publishes into the retained window below.
+	waitPreviewRefreshTest(t, a)
 	a.enableAutoProbes = true
 	completions := make(chan func(), 1)
 	a.dispatchUIFn = func(_ uiChange, fn func()) { completions <- fn }
@@ -998,8 +1001,34 @@ func TestRefreshFavoritesPreviews(t *testing.T) {
 	// Clear the deliberate failure cooldown above so the cached favorite must be skipped by
 	// the missing-only check itself.
 	a.previewMgr.InvalidateThumbnails([]string{key})
+	// Queue the scan and every capture completion so none publishes straight
+	// from a preview worker after the tester records its reactive cleanliness.
+	captures := make(chan func(), 64)
+	a.dispatchMu.Lock()
+	a.dispatchUIFn = func(_ uiChange, fn func()) { captures <- fn }
+	a.dispatchUIQuietFn = func(fn func() uiChange) { captures <- func() { _ = fn() } }
+	a.dispatchMu.Unlock()
 	a.refreshMissingPreviewsForFavorites()
-	waitPreviewRefreshTest(t, a)
+drainCaptures:
+	for {
+		select {
+		case fn := <-captures:
+			fn()
+			continue
+		default:
+		}
+		waitPreviewRefreshTest(t, a)
+		select {
+		case fn := <-captures:
+			fn()
+		default:
+			break drainCaptures
+		}
+	}
+	a.dispatchMu.Lock()
+	a.dispatchUIFn = nil
+	a.dispatchUIQuietFn = nil
+	a.dispatchMu.Unlock()
 	assertPreviewRefreshNotice(t, a, "已开始刷新 32 个无预览频道...")
 	for i, fav := range a.favorites {
 		busy, _ := a.previewMgr.IsPendingOrCooling(a.channelProbeCacheKey(nil, fav.Channel))
@@ -1961,6 +1990,7 @@ func TestGridSingleClickPlayKeyboardMenuAndStableSelection(t *testing.T) {
 	// Select item 3 by EntryID, then filter to query "1" which hides item 3: selection must clear, NOT jump to item 11!
 	a.homeSelectedID = a.configs[2].Channels[2].EntryID()
 	a.searchQuery = "1"
+	a.publishUI(changeCatalog)
 	tt.Frame()
 	if a.homeSelectedID != "" {
 		t.Fatalf("expected selection cleared when item 3 filtered out, got %q", a.homeSelectedID)
@@ -1968,9 +1998,11 @@ func TestGridSingleClickPlayKeyboardMenuAndStableSelection(t *testing.T) {
 
 	// Zero-result filter path must ALSO clear selection so clearing the query doesn't resurrect an old selection.
 	a.searchQuery = ""
+	a.publishUI(changeCatalog)
 	tt.Frame()
 	a.homeSelectedID = a.configs[2].Channels[0].EntryID()
 	a.searchQuery = "zzzz-no-match"
+	a.publishUI(changeCatalog)
 	tt.Frame()
 	if a.homeSelectedID != "" {
 		t.Fatalf("expected zero-result filter to clear selection, got %q", a.homeSelectedID)
@@ -2796,6 +2828,7 @@ func TestCompactLayoutHonorsIPv6IndicatorPreference(t *testing.T) {
 	}
 
 	a.settings.showIPv6Icon = false
+	a.publishUI(changeSettings)
 	tt.Frame()
 	if tt.HasText("IPv6") {
 		t.Fatalf("compact layout must hide IPv6 badge when showIPv6Icon=false, texts=%q", tt.Texts())
@@ -2996,16 +3029,14 @@ func TestRound6DropAndMergeOffUIThreadScopedIPv6AndMultilineHeaders(t *testing.T
 
 	// 1. P2-5: Drag-and-drop import runs off UI thread.
 	a.importDroppedFileAsync(dropFile, 0)
-	for step := 0; step < 2; step++ {
+	dropDeadline := time.After(15 * time.Second)
+	for len(a.configs) != 1 || len(a.configs[0].Channels) != 30000 {
 		select {
 		case fn := <-dispatchCh:
 			runUIWithStoreWriteLocked(t, dbPath, fn)
-		case <-time.After(15 * time.Second):
-			t.Fatalf("timed out waiting for drop dispatch step %d", step+1)
+		case <-dropDeadline:
+			t.Fatalf("timed out waiting for drop import: configs=%d", len(a.configs))
 		}
-	}
-	if len(a.configs) != 1 || len(a.configs[0].Channels) != 30000 {
-		t.Fatalf("drop import failed: configs=%d", len(a.configs))
 	}
 
 	// 2. P2-5: Merge creation runs off UI thread.
@@ -3013,12 +3044,13 @@ func TestRound6DropAndMergeOffUIThreadScopedIPv6AndMultilineHeaders(t *testing.T
 	a.formTitle = "30k聚合"
 	a.mergeSelectedIDs = []string{a.configs[0].ID}
 	a.submitMergeConfigAsync()
-	for step := 0; step < 2; step++ {
+	mergeDeadline := time.After(15 * time.Second)
+	for len(a.configs) != 2 || a.addModalOpen {
 		select {
 		case fn := <-dispatchCh:
 			runUIWithStoreWriteLocked(t, dbPath, fn)
-		case <-time.After(15 * time.Second):
-			t.Fatalf("timed out waiting for merge dispatch step %d", step+1)
+		case <-mergeDeadline:
+			t.Fatalf("timed out waiting for merge creation: configs=%d open=%v err=%q", len(a.configs), a.addModalOpen, a.formError)
 		}
 	}
 	if len(a.configs) != 2 || len(a.configs[1].Channels) != 30000 || a.addModalOpen {
@@ -3323,11 +3355,14 @@ func TestRound8HeadersXtreamTvgIDMergeDropAndZeroAllocRefresh(t *testing.T) {
 	a.formTitle = "不应部分聚合"
 	a.mergeSelectedIDs = []string{"merge-a", "merge-b"}
 	a.submitMergeConfigAsync()
-	select {
-	case d1 := <-dispatchCh:
-		d1()
-	case <-time.After(5 * time.Second):
-		t.Fatal("timed out waiting for merge creation rejection")
+	rejectDeadline := time.After(5 * time.Second)
+	for a.formError == "" {
+		select {
+		case d1 := <-dispatchCh:
+			d1()
+		case <-rejectDeadline:
+			t.Fatal("timed out waiting for merge creation rejection")
+		}
 	}
 	if !a.addModalOpen || a.formError == "" {
 		t.Fatalf("expected merge creation rejected when selected source B archived in SQLite, open=%v err=%q", a.addModalOpen, a.formError)

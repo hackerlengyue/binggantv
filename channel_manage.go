@@ -6449,6 +6449,7 @@ func (a *app) openFavoriteGroupModal(favKey string) {
 	}
 	a.favGroupModalHasSnap = true
 	a.favGroupModalOpen = true
+	a.publishUI(changeModal)
 }
 
 func (a *app) updateFavoriteGroup(favKey, newGroup string) error {

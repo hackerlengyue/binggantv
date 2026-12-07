@@ -1553,22 +1553,25 @@ type app struct {
 	autoRefreshLastErrAt    map[string]time.Time
 
 	// Main window navigation: "home" / "favorites" / "configs" / "search"
-	activeTab              string
-	sidebarSel             string
-	activeConfigID         string
-	selectedFilter         string
-	searchQuery            string // channel page search
-	favSearchQuery         string // favorites page search
-	favGroupFilter         string // favorites page group filter ("" = all, favGroupUngroupedFilter = ungrouped)
-	favGroupModalOpen      bool
-	favGroupModalKey       string
-	favGroupModalName      string
-	favGroupModalVal       string
-	favGroupModalErr       string
-	favGroupModalSnap      model.Favorite
-	favGroupModalHasSnap   bool
-	cfgSearchQuery         string // configs page search
-	globalSearchQuery      string // 聚合搜索 page search
+	activeTab            string
+	sidebarSel           string
+	activeConfigID       string
+	selectedFilter       string
+	searchQuery          string // channel page search
+	favSearchQuery       string // favorites page search
+	favGroupFilter       string // favorites page group filter ("" = all, favGroupUngroupedFilter = ungrouped)
+	favGroupModalOpen    bool
+	favGroupModalKey     string
+	favGroupModalName    string
+	favGroupModalVal     string
+	favGroupModalErr     string
+	favGroupModalSnap    model.Favorite
+	favGroupModalHasSnap bool
+	cfgSearchQuery       string // configs page search
+	globalSearchQuery    string // 聚合搜索 page search
+	// mainPop is the mounted main window's toolbar popover state, kept here so
+	// bindings can follow it without asking MyGo for the current window.
+	mainPop                *mainPopoverPair
 	configsEditMode        bool
 	configsEditSelected    map[string]bool
 	configsBatchDeleteOpen bool
@@ -9646,6 +9649,7 @@ func (a *app) mountMainShell(w *windowSignals, shell *mainShell, k mainShellKey)
 	dir := lobeLangDirection(k.language)
 	pop := homeGroupPopover()
 	favPop := favGroupPopover()
+	a.mainPop = &mainPopoverPair{home: pop, fav: favPop}
 
 	guardShortcut := func(fn func()) func() {
 		return func() {
@@ -10082,6 +10086,9 @@ func (a *app) renderSearchHeader(w *windowSignals, shell *mainShell, tr func(str
 	a.renderBusyIndicator(w, shell, tr)
 	ui.Dynamic(func() {
 		_ = shell.epoch.Get()
+		// Follow the window's active-config projection: deleting or switching the
+		// applied config must add or drop the scope switcher without a remount.
+		_ = w.catalog.activeConfigID.Get()
 		hasActiveCfg := a.activeConfigID != "" && a.findConfigByID(a.activeConfigID) != nil
 		if !hasActiveCfg {
 			return
@@ -10179,10 +10186,28 @@ func (a *app) renderToolbarToggleButton(svg *ui.SVG, key string, label, tooltip 
 // commits user edits through commit.
 func (a *app) renderToolbarSearch(w *windowSignals, shell *mainShell, query *ui.Signal[string], key, placeholder, label string, width float32, commit func(string)) *ui.TextInputElement {
 	shortKey := func() string {
-		if width < 150 || a.isNarrowContentBar(w) || a.pageModalOpen() || homeGroupPopover().isOpen() || favGroupPopover().isOpen() {
+		if width < 150 || a.isNarrowContentBar(w) {
 			return ""
 		}
-		return shortcutSearchHotkey(a.shortcutReg().BindingFor("main.focus_search"), ui.Current().FocusTakesText())
+		// Follow the group popovers through their published signals: the helper
+		// registers this hotkey itself, and its registration must leave while a
+		// popover owns the keyboard, exactly as the page shortcut guard does.
+		// Read the app-held pair, not ui.Current, since bindings run outside a
+		// window during direct model callbacks; modals stay with the page guard.
+		pair := a.mainPop
+		if pair == nil {
+			return shortcutSearchHotkey(a.shortcutReg().BindingFor("main.focus_search"), false)
+		}
+		if pair.home != nil && pair.home.openS != nil {
+			_ = pair.home.openS.Get()
+		}
+		if pair.fav != nil && pair.fav.openS != nil {
+			_ = pair.fav.openS.Get()
+		}
+		if pair.home.isOpen() || pair.fav.isOpen() {
+			return ""
+		}
+		return shortcutSearchHotkey(a.shortcutReg().BindingFor("main.focus_search"), false)
 	}
 	minWidth := float32(92)
 	if width >= 150 && !a.shortcutReg().BindingFor("main.focus_search").IsEmpty() {
@@ -10429,7 +10454,7 @@ func (a *app) renderHomeGroupPopover(w *windowSignals, shell *mainShell, cfg *mo
 					})
 					search.Key("home-group-search").Label(label).AutoFocus()
 					search.OnSubmit(func() {
-						if list := matches(); len(list) == 1 {
+						if list := matches(); len(list) > 0 {
 							selectFilter(list[0].value)
 						}
 					})
@@ -10499,12 +10524,23 @@ func (a *app) renderHomeGroupPopover(w *windowSignals, shell *mainShell, cfg *mo
 }
 
 func (a *app) renderPreviewRefreshMenuItems(w *windowSignals, shell *mainShell, tr func(string) string, m *ui.Menu) {
+	// The Home and Favorites toolbars share this menu; each tab refreshes its
+	// own listed channels, never the other tab's hidden catalog.
+	favorites := a.activeTab == "favorites"
 	m.Item(tr("刷新全部预览图")).OnClick(func() {
-		a.refreshAllPreviewsForActive()
+		if favorites {
+			a.refreshAllPreviewsForFavorites()
+		} else {
+			a.refreshAllPreviewsForActive()
+		}
 		a.publishUI(changeCatalog | changeCatalogCards)
 	})
 	m.Item(tr("刷新无预览频道")).OnClick(func() {
-		a.refreshMissingPreviewsForActive()
+		if favorites {
+			a.refreshMissingPreviewsForFavorites()
+		} else {
+			a.refreshMissingPreviewsForActive()
+		}
 		a.publishUI(changeCatalog | changeCatalogCards)
 	})
 	if a.previewPaused {

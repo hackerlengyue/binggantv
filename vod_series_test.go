@@ -184,6 +184,7 @@ func TestVODSeriesSegmentedBarVisibilityAndDefaultLive(t *testing.T) {
 	a.setConfigs([]*model.Config{remoteCfg, xtreamCfg})
 	a.activeConfigID = xtreamCfg.ID
 	a.markConfigChannelsLoaded(xtreamCfg.ID)
+	a.publishUI(changeNavigation | changeCatalog)
 
 	tt.Frame()
 	if !tt.HasText("直播") || !tt.HasText("点播") || !tt.HasText("剧集") || !tt.HasText("Live One") {
@@ -262,11 +263,13 @@ func TestVODSeriesLazyLoadCacheRefreshAndPlayback(t *testing.T) {
 	}
 	a.selectedFilter = ""
 	a.searchQuery = "super"
+	a.publishUI(changeCatalog)
 	tt.Frame()
 	if tt.HasText("Dune") || !tt.HasText("Superbad") {
 		t.Fatalf("search query should match Superbad, texts=%q", tt.Texts())
 	}
 	a.searchQuery = ""
+	a.publishUI(changeCatalog)
 	tt.Frame()
 
 	// Switching Live -> VOD reuses in-memory cache (still 1 HTTP call).
@@ -1573,6 +1576,9 @@ func TestVODSeriesRefreshFailuresNotifyAndPreserveCachedContent(t *testing.T) {
 			a.settings.customProxyType = "HTTP"
 			a.settings.customProxyAddr = "invalid proxy address"
 			tc.refresh()
+			// The proxy failure is detected synchronously, but its notice is
+			// queued on the UI dispatcher like every other notice: drain it.
+			disp.waitAndDrain(t, func() bool { return errors.Is(*tc.err, errVODProxySetup) })
 			if !errors.Is(*tc.err, errVODProxySetup) {
 				t.Fatalf("expected proxy setup failure, got %v", *tc.err)
 			}
@@ -1588,10 +1594,22 @@ func TestMemoryWarningPreservesActiveVODAndSeriesCatalogsAndTrimsInactive(t *tes
 			a := newApp()
 			defer a.shutdown()
 			a.settings.language = "简体中文"
+			// This test pins VOD/Series cache eviction, not media artwork: skip
+			// built-in logo decodes so their worker completions cannot publish
+			// while the tester records a reactive scope.
+			a.settings.useBuiltinLogo = false
 
 			wm := &windowManager{app: a, mainWin: &mygo.Window{}}
 			wm.bindAppHooks()
 			wm.setDispatchRunner(func(fn func()) { fn() })
+			// Run app dispatches inline on the calling (test) goroutine: a window
+			// manager worker publishing from its own goroutine would race the
+			// tester's reactive scopes and be reported as an owned write.
+			a.dispatchMu.Lock()
+			a.dispatchFn = func(fn func()) { fn() }
+			a.dispatchUIFn = func(_ uiChange, fn func()) { fn() }
+			a.dispatchUIQuietFn = func(fn func() uiChange) { _ = fn() }
+			a.dispatchMu.Unlock()
 			t.Cleanup(func() {
 				unregisterWindowManager(a)
 				wm.closeDispatch()
@@ -1748,6 +1766,7 @@ func TestMemoryWarningPreservesActiveVODAndSeriesCatalogsAndTrimsInactive(t *tes
 			// 4. Non-home sidebar tab (e.g. settings) trims ALL VOD/Series caches.
 			seedAll()
 			a.activeTab = "settings"
+			a.publishUI(changeNavigation)
 			st.activeTab = homeModeVOD
 			st.lastTab = homeModeVOD
 			wm.handleNativeMemoryWarning()
@@ -2212,6 +2231,10 @@ func TestCloseToTrayMemoryWarningEvictsAllVODSeriesAndReloadsOnRestore(t *testin
 			if wm.trayMainHidden.Load() || restoredCount.Load() != 1 {
 				t.Fatalf("unexpected tray restore state: hidden=%v restored=%d", wm.trayMainHidden.Load(), restoredCount.Load())
 			}
+			// The mock restore does not lift MyGo's native-hidden gate, which is
+			// what repaints a retained window in the app: publish the catalog
+			// change it would deliver so the reload starts.
+			a.publishUI(changeCatalog)
 			tt.Frame()
 			tt.Frame()
 			if !tt.HasText(tc.loadingTx) || tt.HasText(tc.emptyTx) {

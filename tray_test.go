@@ -708,11 +708,11 @@ func TestTrayToggleReportsUnavailableAdapter(t *testing.T) {
 
 	tt := newUITester(t, a.settingsWindowView, 1100, 1300)
 	settingsPageClick(t, tt, "显示系统托盘图标")
-	if !a.settings.showTrayIcon || a.isSettingsTrayLive() || len(a.scopedNotices) != 1 {
-		t.Fatalf("unexpected tray state after failure: %v", a.scopedNotices)
-	}
-	if n := a.scopedNotices[0]; n.scope != winScopeSettings || n.toast.Title != "当前系统环境不支持托盘图标" {
-		t.Fatalf("incorrect tray feedback: %+v", n)
+	// The Settings toast host drains the scoped notice into a visible toast in
+	// the same click frame, so assert what the user sees (and that no global
+	// toast was used).
+	if !a.settings.showTrayIcon || a.isSettingsTrayLive() || !tt.HasText("当前系统环境不支持托盘图标") || len(a.pendingToasts) != 0 {
+		t.Fatalf("unexpected tray state after failure: texts=%q show=%v live=%v pending=%v", tt.Texts(), a.settings.showTrayIcon, a.isSettingsTrayLive(), a.pendingToasts)
 	}
 	if rect, ok := tt.Find("关闭窗口时最小化到托盘"); ok {
 		tt.ClickAt(ui.Point{X: rect.X + rect.W/2, Y: rect.Y + rect.H/2})

@@ -234,6 +234,7 @@ func TestPlayerEPGCatchupFusionAndSubtitleOverlay(t *testing.T) {
 func TestChannelManagementCategoriesBatchOrderRecentlyAndDeepLink(t *testing.T) {
 	st := openMemoryStore(t)
 	a := newAppWithStore(st)
+	defer a.shutdown()
 	a.settings.language = "简体中文"
 
 	cfg1 := &model.Config{
@@ -313,6 +314,7 @@ func TestChannelManagementCategoriesBatchOrderRecentlyAndDeepLink(t *testing.T) 
 
 	// 4. Recently Played strip renders and clears cleanly.
 	a.settings.showRecently = true
+	a.publishUI(changeSettings)
 	a.openChannelInPlayerFromConfig("cfg-a", a.findConfigByID("cfg-a").Channels[0], a.findConfigByID("cfg-a").Channels, 0)
 	tt.Frame()
 	if !tt.HasText("最近播放") || !tt.HasText("清空") {
@@ -1427,7 +1429,12 @@ func TestFavoriteToggleReorderAndDeleteShareFIFO(t *testing.T) {
 	listed := []model.Channel{a.favorites[0].Channel, a.favorites[1].Channel, a.favorites[2].Channel}
 	keyA, keyC := a.favorites[0].Key, a.favorites[2].Key
 	jobs := make(chan func(), 8)
+	a.dispatchMu.Lock()
 	a.dispatchFn = func(fn func()) { jobs <- fn }
+	// Notices share the UI FIFO; run them inline so the four store
+	// completions below stay the only jobs this test drains.
+	a.dispatchUIFn = func(_ uiChange, fn func()) { fn() }
+	a.dispatchMu.Unlock()
 
 	if err := a.toggleFavoriteFromConfig(nil, channel("D")); err != nil {
 		t.Fatal(err)
@@ -1887,6 +1894,7 @@ func TestGlobalSearchScopeSwitcherAndHistoryPersistence(t *testing.T) {
 	}
 
 	a.activeConfigID = "missing"
+	a.publishUI(changeNavigation)
 	tt.Frame()
 	if _, ok := tt.Find("搜索范围"); ok {
 		t.Fatal("toolbar offered current scope for a missing config")
@@ -1900,6 +1908,7 @@ func TestGlobalSearchScopeSwitcherAndHistoryPersistence(t *testing.T) {
 
 	// Clear search query to return to empty page and click 清空历史.
 	a.globalSearchQuery = ""
+	a.publishUI(changeCatalog)
 	tt.Frame()
 	if err := tt.Click("清空历史"); err != nil {
 		t.Fatalf("click 清空历史: %v", err)
@@ -2143,7 +2152,13 @@ func TestHomeMoveGroupUsesSelectionAtDialogOpen(t *testing.T) {
 	if got := len(a.homeChannelsProjection(cfg).items); got != 2 {
 		t.Fatalf("probe did not reveal the second selected row: %d", got)
 	}
-	a.batchMoveGroup = "Moved"
+	// The dialog's target-group field is focused on open: type the destination
+	// through the input so the dialog's own signal carries it.
+	tt.Type("Moved")
+	tt.Frame()
+	if a.batchMoveGroup != "Moved" {
+		t.Fatalf("dialog target group = %q, want Moved", a.batchMoveGroup)
+	}
 	if err := tt.Click("移动"); err != nil {
 		t.Fatal(err)
 	}
@@ -2203,6 +2218,7 @@ func TestHomeContextMenuReorderGuard(t *testing.T) {
 func TestChannelPinCategoryOrderRecentDeleteAndFavoritesGrouping(t *testing.T) {
 	st := openMemoryStore(t)
 	a := newAppWithStore(st)
+	defer a.shutdown()
 
 	cfg := &model.Config{
 		ID:    "cfg-org",
@@ -2331,6 +2347,7 @@ func TestChannelPinCategoryOrderRecentDeleteAndFavoritesGrouping(t *testing.T) {
 		t.Fatalf("expected empty prefill for ungrouped favorite, got open=%v val=%q", a.favGroupModalOpen, a.favGroupModalVal)
 	}
 	a.activeTab = "favorites"
+	a.publishUI(changeNavigation | changeCatalog)
 	tt.Frame()
 	if !tt.HasText("修改收藏分组") {
 		t.Fatalf("expected favorite group modal rendered, texts=%q", tt.Texts())
@@ -2503,6 +2520,7 @@ func TestPinningBlockedDuringStoreRestorePendingGap(t *testing.T) {
 func TestFavoriteGroupModalGuardsCleanupAndRestoreProtection(t *testing.T) {
 	st := openMemoryStore(t)
 	a := newAppWithStore(st)
+	defer a.shutdown()
 
 	ch1 := model.Channel{model.KeyName: "FavAlpha", model.KeyURL: "https://example.test/alpha.m3u8", model.KeyGroupTitle: "旧组"}
 	ch2 := model.Channel{model.KeyName: "FavBeta", model.KeyURL: "https://example.test/beta.m3u8", model.KeyGroupTitle: "影院"}
@@ -2542,6 +2560,7 @@ func TestFavoriteGroupModalGuardsCleanupAndRestoreProtection(t *testing.T) {
 	a.activeTab = "favorites"
 	a.batchSelectMode = true
 	a.setBatchSelected(favKey, true)
+	a.publishUI(changeNavigation | changeCatalog)
 	tt.Frame()
 	if err := tt.Click("收藏分组筛选"); err != nil {
 		t.Fatalf("Click 收藏分组筛选: %v", err)
@@ -2844,6 +2863,7 @@ func TestDeletingRecentEntryRetiresQueuedPlayback(t *testing.T) {
 func TestFavoritePinAndGroupEditFollowQueuedToggle(t *testing.T) {
 	st := openMemoryStore(t)
 	a := newAppWithStore(st)
+	defer a.shutdown()
 	pinned := model.Channel{model.KeyName: "Pin", model.KeyURL: "https://example.test/pinned"}
 	added := model.Channel{model.KeyName: "Add", model.KeyURL: "https://example.test/added"}
 	if err := a.toggleFavoriteFromConfig(nil, pinned); err != nil {
@@ -2851,7 +2871,12 @@ func TestFavoritePinAndGroupEditFollowQueuedToggle(t *testing.T) {
 	}
 	key := a.favorites[0].Key
 	jobs := make(chan func(), 8)
+	a.dispatchMu.Lock()
 	a.dispatchFn = func(fn func()) { jobs <- fn }
+	// Notices share the UI FIFO; run them inline so the queued store
+	// mutations below stay the only jobs this test drains.
+	a.dispatchUIFn = func(_ uiChange, fn func()) { fn() }
+	a.dispatchMu.Unlock()
 
 	if err := a.toggleFavoriteFromConfig(nil, added); err != nil {
 		t.Fatal(err)

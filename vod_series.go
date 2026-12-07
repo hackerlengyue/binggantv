@@ -602,14 +602,20 @@ func (a *app) vodSeriesBusy(cfg *model.Config) bool {
 	if !a.isVODOrSeriesMode(cfg) {
 		return false
 	}
-	switch a.vodSeries().activeTab {
+	// Read the caches without creating them: a memory-pressure trim just
+	// released them, and a toolbar repaint must not restore an entry.
+	st := a.vodSeries()
+	switch st.activeTab {
 	case homeModeVOD:
-		return a.vodCacheEntryFor(cfg).loading
+		if entry := st.vodByCfg[cfg.ID]; entry != nil {
+			return entry.loading
+		}
 	case homeModeSeries:
-		return a.seriesCacheEntryFor(cfg).loading
-	default:
-		return false
+		if entry := st.seriesByCfg[cfg.ID]; entry != nil {
+			return entry.loading
+		}
 	}
+	return false
 }
 
 func (a *app) ensureVODLoaded(cfg *model.Config, force bool) {
@@ -1000,7 +1006,7 @@ func (entry *seriesCatalogCacheEntry) catalogView() *mediaCatalogView[source.Ser
 
 // effectiveHomeToolbarFilterStats supplies categories for the current media mode.
 func (a *app) effectiveHomeToolbarFilterStats(cfg *model.Config) toolbarFilterStats {
-	if a.isVODOrSeriesMode(cfg) {
+	if a.isVODOrSeriesMode(cfg) && a.mainWindowAvailableForVODSeries() && a.activeTab == "home" {
 		switch a.vodSeries().activeTab {
 		case homeModeVOD:
 			return a.vodCacheEntryFor(cfg).catalogView().stats
@@ -1158,6 +1164,9 @@ func (a *app) mountVODSeriesModeBar(w *windowSignals, cfg *model.Config, mode *u
 		ui.Spacer()
 		ui.Dynamic(func() {
 			_ = rev.Get()
+			if !a.mainWindowAvailableForVODSeries() || a.activeTab != "home" || a.activeConfigID != cfg.ID {
+				return
+			}
 			switch mode.Get() {
 			case homeModeVOD:
 				entry := a.vodCacheEntryFor(cfg)
@@ -1277,6 +1286,14 @@ func (a *app) mountVODCatalogPage(w *windowSignals, cfg *model.Config, cards *ui
 			lastSel = st.vodSelectedID
 			selected.Set(st.vodSelectedID)
 		}
+		if !a.mainWindowAvailableForVODSeries() || a.activeTab != "home" {
+			// The main window is closed, hidden to the tray, or showing another
+			// tab: a memory-pressure trim already released these catalogs, and
+			// a repaint of this stale page must not repopulate them.
+			data.Set(vodCatalogData{status: pagesChannelsLoading, rev: rev.Peek() + 1})
+			rev.Update(func(v uint64) uint64 { return v + 1 })
+			return
+		}
 		entry := a.vodCacheEntryFor(cfg)
 		if !entry.loaded && !entry.loading && entry.err == nil {
 			a.ensureVODLoaded(cfg, false)
@@ -1311,6 +1328,9 @@ func (a *app) mountVODCatalogPage(w *windowSignals, cfg *model.Config, cards *ui
 		view := a.vodCacheEntryFor(cfg).catalogView()
 		stats := view.stats
 		a.mountVODSeriesCategoryPills(w, tr, "vod", func() toolbarFilterStats {
+			if !a.mainWindowAvailableForVODSeries() || a.activeTab != "home" {
+				return toolbarFilterStats{}
+			}
 			return a.vodCacheEntryFor(cfg).catalogView().stats
 		}, rev)
 		_ = stats
@@ -1474,6 +1494,11 @@ func (a *app) mountSeriesCatalogPage(w *windowSignals, cfg *model.Config, cards 
 			lastSel = st.seriesSelected
 			selected.Set(st.seriesSelected)
 		}
+		if !a.mainWindowAvailableForVODSeries() || a.activeTab != "home" {
+			data.Set(seriesCatalogData{status: pagesChannelsLoading, rev: rev.Peek() + 1})
+			rev.Update(func(v uint64) uint64 { return v + 1 })
+			return
+		}
 		entry := a.seriesCacheEntryFor(cfg)
 		if !entry.loaded && !entry.loading && entry.err == nil {
 			a.ensureSeriesLoaded(cfg, false)
@@ -1506,6 +1531,9 @@ func (a *app) mountSeriesCatalogPage(w *windowSignals, cfg *model.Config, cards 
 	ready := func() bool { return data.Get().status == pagesChannelsReady }
 	ui.Show(ready, func() {
 		a.mountVODSeriesCategoryPills(w, tr, "series", func() toolbarFilterStats {
+			if !a.mainWindowAvailableForVODSeries() || a.activeTab != "home" {
+				return toolbarFilterStats{}
+			}
 			return a.seriesCacheEntryFor(cfg).catalogView().stats
 		}, rev)
 		ui.Show(func() bool { return len(data.Get().items) == 0 }, func() {
@@ -1654,6 +1682,14 @@ type seriesPickerScope struct {
 	season   int
 }
 
+// seriesEpisodeRow keys one episode list row by its position as well as its
+// provider id: Xtream catalogs can repeat an episode id, and the position is
+// the only field guaranteed unique within a season.
+type seriesEpisodeRow struct {
+	ep  source.SeriesEpisode
+	key string
+}
+
 // mountSeriesPickerModal mounts the Season & Episode picker, lazy-loading the
 // series detail and following the chosen season through a structural branch.
 func (a *app) mountSeriesPickerModal(w *windowSignals) {
@@ -1668,6 +1704,13 @@ func (a *app) mountSeriesPickerModal(w *windowSignals) {
 			open.Set(st.modalOpen)
 		}
 		rev.Update(func(v uint64) uint64 { return v + 1 })
+		// A tray-hidden or closed main window must not repopulate a detail cache
+		// a memory-pressure trim just released; a visible window reloads it.
+		if st.modalOpen && st.modalCfgID != "" && st.modalSeries.SeriesID != "" && a.mainWindowAvailableForVODSeries() {
+			if cfg := a.findConfigByID(st.modalCfgID); cfg != nil {
+				a.ensureSeriesInfoLoaded(cfg, st.modalSeries, false)
+			}
+		}
 	})
 	a.watchWindowUI(w, changeCatalogCards, func() {
 		cards.Update(func(v uint64) uint64 { return v + 1 })
@@ -1691,6 +1734,9 @@ func (a *app) mountSeriesPickerModal(w *windowSignals) {
 				_ = rev.Get()
 				cfg := a.findConfigByID(st.modalCfgID)
 				if cfg == nil {
+					return
+				}
+				if !a.mainWindowAvailableForVODSeries() {
 					return
 				}
 				entry := a.seriesInfoCacheEntryFor(cfg, st.modalSeries.SeriesID)
@@ -1828,12 +1874,14 @@ func (a *app) mountSeriesPickerModal(w *windowSignals) {
 						return
 					}
 					epSelected := ui.NewSignal("")
-					list := ui.List(func() []source.SeriesEpisode { return episodes }, func(ep source.SeriesEpisode) string {
-						if ep.ID != "" {
-							return "id:" + ep.ID
-						}
-						return fmt.Sprintf("s%d-e%d", ep.Season, ep.EpisodeNum)
-					}, func(ep source.SeriesEpisode, r ui.ListRow) {
+					rows := make([]seriesEpisodeRow, len(episodes))
+					for i, ep := range episodes {
+						rows[i] = seriesEpisodeRow{ep: ep, key: fmt.Sprintf("%d\x00%s", i, ep.ID)}
+					}
+					list := ui.List(func() []seriesEpisodeRow { return rows }, func(er seriesEpisodeRow) string {
+						return er.key
+					}, func(er seriesEpisodeRow, r ui.ListRow) {
+						ep := er.ep
 						epTitle := strings.TrimSpace(ep.Title)
 						if epTitle == "" {
 							epTitle = fmt.Sprintf(a.locText("第 %d 集"), ep.EpisodeNum)
