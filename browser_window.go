@@ -4010,8 +4010,16 @@ func (a *app) refreshBrowserBookmarks(st *browserWindowState) {
 	seq := st.bookmarkLoadSeq
 	if db == nil {
 		st.bookmarkLoading = false
-		st.bookmarks = nil
-		st.bookmarkURLSet = nil
+		// No store to read from: the list the state already holds is all there
+		// is of it, so keep it (and its lookup set) instead of dropping it from
+		// under the view.
+		urlSet := make(map[string]struct{}, len(st.bookmarks))
+		for _, bm := range st.bookmarks {
+			if !bm.IsRemoved && bm.URL != "" {
+				urlSet[bm.URL] = struct{}{}
+			}
+		}
+		st.bookmarkURLSet = urlSet
 		st.bookmarkRev++
 		st.bookmarkErr = tr("本地存储不可用")
 		st.mu.Unlock()
@@ -7638,8 +7646,6 @@ func (a *app) mountBrowser(w *windowSignals) {
 	tr := trFunc(w)
 	st := a.browserState()
 	a.browserEnsureTab(st)
-	a.ensureBrowserBookmarks(st)
-	a.ensureBrowserPrefs(st)
 	st.snifferDrawerOpen.Store(st.showSniffer)
 
 	rt := a.newBrowserUI(w, st, tr)
@@ -7647,6 +7653,17 @@ func (a *app) mountBrowser(w *windowSignals) {
 	st.uiRT = rt
 	st.mu.Unlock()
 	ui.OnCleanup(rt.unmount)
+
+	// The initial store reads finish after the mount: their result publishes a
+	// revision, and a write made while the mount is still building would report
+	// as an owned write.
+	ui.Current().Post(func() {
+		if !rt.alive {
+			return
+		}
+		a.ensureBrowserBookmarks(st)
+		a.ensureBrowserPrefs(st)
+	})
 
 	a.watchWindowUI(w, changeAppearance|changeShortcuts, func() {
 		if !rt.alive {
@@ -7690,6 +7707,10 @@ func (a *app) mountBrowser(w *windowSignals) {
 			rt.renderStatusBar()
 		})
 	})
+	// Keyboard focus starts at the window root, so window-level key handling (the
+	// Quick Play fallback in bindBrowserWindowShortcuts) hears a chord pressed while
+	// no control has the focus; a focused control or its AutoFocus takes over.
+	ui.Current().Root().Focusable().Focus(ui.FocusOptions{PreventScroll: true})
 }
 
 // bindBrowserWindowShortcuts wires Esc and the standard browser shortcuts of the window:
@@ -8804,6 +8825,17 @@ func (rt *browserUI) renderBookmarkRow(bm model.BrowserBookmark) {
 	hovered := ui.NewSignal(false)
 	pressed := ui.NewSignal(false)
 	tk := lobeTokens()
+	displayURL := redactDisplayURL(bm.URL)
+	// The button's accessible name is the whole text it shows (title, then URL):
+	// a name repeating only part of it would be read twice by assistive
+	// technology and listed twice by a Tester.
+	name := bm.Title
+	if displayURL != "" {
+		if name != "" {
+			name += " "
+		}
+		name += displayURL
+	}
 	ui.Row().Key("bw-bm-row-"+bm.RecordID).Style(
 		s.Width(s.Fill), s.Align(s.Center), s.Gap(2),
 	).Children(func() {
@@ -8820,14 +8852,14 @@ func (rt *browserUI) renderBookmarkRow(bm model.BrowserBookmark) {
 				}
 				return s.Attr{}
 			}),
-		).Label(bm.Title)
+		).Label(name)
 		open.OnHover(func(in bool) { hovered.Set(in) })
 		open.OnPress(func(down bool) { pressed.Set(down) })
 		open.Children(func() {
 			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
 				ui.Text(bm.Title).Style(s.FontSize(12.5), s.FontWeight(500), s.SingleLine(true),
 					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }))
-				ui.Text(redactDisplayURL(bm.URL)).Style(s.FontSize(10.5), s.SingleLine(true),
+				ui.Text(displayURL).Style(s.FontSize(10.5), s.SingleLine(true),
 					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
 			})
 		})

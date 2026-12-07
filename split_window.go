@@ -625,15 +625,20 @@ func splitSlotDisplayTitle(slot *splitSlot) string {
 }
 
 func newSplitSlotUI(slot *splitSlot, aspect int) *splitSlotUI {
+	// The first values are a one-time snapshot of a live player, which has
+	// signals of its own: read it untracked, as the window's watches project
+	// later changes, so the tile's body reads no signal outside a binding.
+	mode := ui.Untrack(func() splitTileMode { return splitTileModeOf(slot) })
+	ended := ui.Untrack(func() bool { return splitSlotEnded(slot) })
 	return &splitSlotUI{
 		present:      ui.NewSignal(slot.channel != nil),
 		title:        ui.NewSignal(splitSlotDisplayTitle(slot)),
 		errMsg:       ui.NewSignal(slot.errMsg),
 		startID:      ui.NewSignal(slot.startID),
-		mode:         ui.NewSignal(splitTileModeOf(slot)),
+		mode:         ui.NewSignal(mode),
 		aspect:       ui.NewSignal(aspect),
 		loading:      ui.NewSignal(slot.loading),
-		ended:        ui.NewSignal(splitSlotEnded(slot)),
+		ended:        ui.NewSignal(ended),
 		buffering:    ui.NewSignal(splitNativeBuffering(slot)),
 		audible:      ui.NewSignal(false),
 		playing:      ui.NewSignal(false),

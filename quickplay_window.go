@@ -82,13 +82,12 @@ func (a *app) mountQuick(w *windowSignals) {
 	})
 	// Mod+Enter plays the typed address, Mod+1 / Mod+2 switch the playback tabs. The
 	// shortcuts stay inert on the Local tab, which has no URL to submit.
+	edits := &quickPlayFormEdits{}
 	ui.Shortcut(ui.Cmd, ui.KeyEnter, func() {
 		if q.tab.Peek() != 0 {
 			return
 		}
-		a.commitQuickPlayForm(q)
-		a.submitQuickPlayNetwork()
-		a.publishUI(changeQuick)
+		a.submitQuickPlayForm(q, edits)
 	})
 	ui.Shortcut(ui.Cmd, ui.Key1, func() { q.tab.Set(0) })
 	ui.Shortcut(ui.Cmd, ui.Key2, func() { q.tab.Set(1) })
@@ -139,7 +138,7 @@ func (a *app) mountQuick(w *windowSignals) {
 		layout.ScrollArea(layout.ScrollAreaProps{}, func() {
 			ui.Column().Style(s.Width(s.Fill), s.Padding(14, 20, 20, 20), s.Gap(12)).Children(func() {
 				ui.Show(func() bool { return q.tab.Get() == 0 },
-					func() { a.renderQuickPlayNetworkTab(w, q, confirm, &rootEl) },
+					func() { a.renderQuickPlayNetworkTab(w, q, confirm, edits, &rootEl) },
 					func() { a.renderQuickPlayLocalTab(w, q, confirm) },
 				)
 			})
@@ -233,7 +232,53 @@ func quickPlayRecordRowID(rec quickPlayRecord) string {
 	return rec.dedupeKey()
 }
 
-func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confirm *ui.Signal[int], rootEl *ui.Element) {
+// quickPlayFormEdits records which network-tab fields the user edited in this
+// window. A field the user has not taken over still follows the canonical model,
+// so a programmatic fill that lands there (from a captured stream, a saved record
+// or a restored session) is adopted at the next submission even when no publish
+// projected it into the form.
+type quickPlayFormEdits struct {
+	url, name, ua, referer, headers, httpProxy, socks5Proxy bool
+}
+
+// adoptQuickPlayProgrammaticFills copies the canonical Quick Play fields into
+// the window's form signals for every field the user has not edited.
+func (a *app) adoptQuickPlayProgrammaticFills(q *quickSignals, edits *quickPlayFormEdits) {
+	if q == nil {
+		return
+	}
+	if edits == nil {
+		edits = &quickPlayFormEdits{}
+	}
+	for _, f := range []struct {
+		edited bool
+		dst    *ui.Signal[string]
+		src    string
+	}{
+		{edits.url, q.url, a.quickPlayURL},
+		{edits.name, q.name, a.quickPlayName},
+		{edits.ua, q.ua, a.quickPlayUA},
+		{edits.referer, q.referer, a.quickPlayReferer},
+		{edits.headers, q.headers, a.quickPlayHeaders},
+		{edits.httpProxy, q.httpProxy, a.quickPlayHTTPProxy},
+		{edits.socks5Proxy, q.socks5Proxy, a.quickPlaySOCKS5Proxy},
+	} {
+		if !f.edited {
+			f.dst.Set(f.src)
+		}
+	}
+}
+
+// submitQuickPlayForm adopts programmatic fills, commits the window's form to
+// the canonical model, and starts playback.
+func (a *app) submitQuickPlayForm(q *quickSignals, edits *quickPlayFormEdits) {
+	a.adoptQuickPlayProgrammaticFills(q, edits)
+	a.commitQuickPlayForm(q)
+	a.submitQuickPlayNetwork()
+	a.publishUI(changeQuick)
+}
+
+func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confirm *ui.Signal[int], edits *quickPlayFormEdits, rootEl *ui.Element) {
 	c := ui.Current()
 	tr := trFunc(w)
 	trText := func(key string) string { return i18n.T(a.settings.language, key) }
@@ -253,9 +298,7 @@ func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confi
 		a.publishUI(changeQuick)
 	}
 	submit := func() {
-		a.commitQuickPlayForm(q)
-		a.submitQuickPlayNetwork()
-		a.publishUI(changeQuick)
+		a.submitQuickPlayForm(q, edits)
 	}
 
 	layout.Block(layout.BlockProps{
@@ -275,6 +318,7 @@ func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confi
 				urlIn.OnChange(func() {
 					// Editing the address supersedes (and cancels) an in-flight
 					// probe of the previous one.
+					edits.url = true
 					a.quickPlayURL = q.url.Peek()
 					a.quickPlayError = ""
 					a.nextQuickProbeSeq()
@@ -333,13 +377,16 @@ func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confi
 		})
 
 		ui.Field("频道名称", func() {
-			lobeInput(q.name, tr("频道名称（可选）"), staticBool(false), staticBool(false)).OnSubmit(submit)
+			in := lobeInput(q.name, tr("频道名称（可选）"), staticBool(false), staticBool(false))
+			in.OnChange(func() { edits.name = true })
+			in.OnSubmit(submit)
 		})
 
 		ui.Row().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
 			ui.Field("User-Agent", func() {
 				in := lobeInput(q.ua, tr("Mozilla/5.0（可选）"), staticBool(false), staticBool(false))
 				in.OnChange(func() {
+					edits.ua = true
 					commitRouting(func() { a.quickPlayUA = q.ua.Peek() })
 				})
 				in.OnSubmit(submit)
@@ -347,6 +394,7 @@ func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confi
 			ui.Field("Referer", func() {
 				in := lobeInput(q.referer, tr("https://example.com（可选）"), staticBool(false), staticBool(false))
 				in.OnChange(func() {
+					edits.referer = true
 					commitRouting(func() { a.quickPlayReferer = q.referer.Peek() })
 				})
 				in.OnSubmit(submit)
@@ -356,6 +404,7 @@ func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confi
 		ui.Field("HTTP 请求头", func() {
 			in := lobeTextArea(q.headers, tr("HTTP 请求头（可选，每行 Key: Value）"), 2, 4, staticBool(false), staticBool(false))
 			in.OnChange(func() {
+				edits.headers = true
 				commitRouting(func() { a.quickPlayHeaders = q.headers.Peek() })
 			})
 		})
@@ -364,6 +413,7 @@ func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confi
 			ui.Field("HTTP 代理", func() {
 				in := lobeInput(q.httpProxy, tr("host:port（可选）"), staticBool(false), staticBool(false))
 				in.OnChange(func() {
+					edits.httpProxy = true
 					commitRouting(func() { a.quickPlayHTTPProxy = q.httpProxy.Peek() })
 				})
 				in.OnSubmit(submit)
@@ -371,6 +421,7 @@ func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confi
 			ui.Field("SOCKS5 代理", func() {
 				in := lobeInput(q.socks5Proxy, tr("host:port（可选）"), staticBool(false), staticBool(false))
 				in.OnChange(func() {
+					edits.socks5Proxy = true
 					commitRouting(func() { a.quickPlaySOCKS5Proxy = q.socks5Proxy.Peek() })
 				})
 				in.OnSubmit(submit)
@@ -865,6 +916,10 @@ func (a *app) recordQuickPlayHistory(rec quickPlayRecord) {
 		a.quickPlayHistory = prev
 		a.setNotice(failure+err.Error(), true)
 	}
+	// The window's history list is a projection of this slice: a record made
+	// without the form (a direct play or a replay of a row) reaches it through
+	// this publish.
+	a.publishUI(changeQuick)
 }
 
 type quickPlayHistoryWrite struct {

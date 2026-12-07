@@ -739,7 +739,10 @@ func (a *app) mountSplitPresetModal(w *windowSignals, sw *splitWindowUI, st *spl
 			lobeModalHeader(title, func() bool { return false }, "sp-preset-modal-close", tr("取消"), func() {
 				a.closeSplitPresetModal(st)
 			})
-			ui.Field(i18n.T(lang(), "预设名称"), func() {
+			// The label is fixed when the dialog is made; the language is read
+			// untracked (Peek) so the body reads no signal outside a binding,
+			// and the title and messages beside it stay bound.
+			ui.Field(i18n.T(w.appearance.language.Peek(), "预设名称"), func() {
 				in := lobeInput(sw.presetName, tr("输入预设名称"), func() bool { return false }, func() bool {
 					return sw.presetErr.Get() != ""
 				})
