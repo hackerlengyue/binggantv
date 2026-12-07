@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"binggantv/internal/model"
+	"binggantv/internal/scan"
 )
 
 func laneCDispatchQueue(a *app) <-chan func() {
@@ -108,5 +109,77 @@ func TestScanRejectedStartPreservesResultsAndRunUserAgent(t *testing.T) {
 	result.UserAgent = "" // Exercise results whose probe did not supply a UA.
 	if got := a.scanResultChannel(result)[model.KeyHTTPUserAgent]; got != "Original-UA" {
 		t.Fatalf("scan result changed after input edit: %q", got)
+	}
+}
+
+// TestScanRetainedWindowProjectsScanState mounts the retained Scanner window and
+// checks that progress counters, the result list, and the running controls
+// follow the canonical scanner state through changeScan publication.
+func TestScanRetainedWindowProjectsScanState(t *testing.T) {
+	a := newApp()
+	a.settings.language = "简体中文"
+	a.scanTemplate = "http://scan.example/ch(1-2).m3u8"
+	tt := newUITester(t, a.scanWindowView, 900, 600)
+	if !tt.HasText("开始扫描") {
+		t.Fatalf("start button missing, texts=%q", tt.Texts())
+	}
+	if !tt.HasText("将展开 2 个候选地址") {
+		t.Fatalf("candidate hint missing, texts=%q", tt.Texts())
+	}
+
+	scanStateMu.Lock()
+	a.scanRunning = true
+	a.scanPhase = scan.PhaseRunning
+	a.scanTotal = 2
+	a.scanCompleted = 2
+	a.scanFound = 1
+	a.scanResults = []scan.Result{{
+		Candidate: scan.Candidate{Index: 7, Name: "测试频道", URL: "http://scan.example/ch1.m3u8"},
+		Reachable: true,
+		Meta: scan.ProbeMetadata{
+			Codec:       "h264",
+			Width:       1920,
+			Height:      1080,
+			DPI:         "1080P",
+			FPS:         30,
+			Latency:     1200 * time.Millisecond,
+			AudioLayout: "aac",
+		},
+	}}
+	scanStateMu.Unlock()
+	a.publishUI(changeScan)
+	tt.Frame()
+	for _, want := range []string{"停止扫描", "测试频道", "进度 2 / 2", "发现可用 1 条"} {
+		if !tt.HasText(want) {
+			t.Fatalf("%q missing after scan publication, texts=%q", want, tt.Texts())
+		}
+	}
+}
+
+// TestScanRetainedModalFollowsOpenFlag mounts the fallback scanner modal inside a
+// mountWindowUI main-window mount and checks that closeScanModal state projects
+// through the modal's open signal.
+func TestScanRetainedModalFollowsOpenFlag(t *testing.T) {
+	a := newApp()
+	a.settings.language = "简体中文"
+	a.scanModalOpen = true
+	a.scanTemplate = "http://scan.example/ch(1-2).m3u8"
+	tt := newUITester(t, a.mountWindowUI(windowMain, a.mountScanModal), 1080, 720)
+	if !tt.HasText("扫源工具") {
+		t.Fatalf("scan modal header missing, texts=%q", tt.Texts())
+	}
+	if !tt.HasText("开始扫描") {
+		t.Fatalf("scan modal body missing, texts=%q", tt.Texts())
+	}
+
+	a.scanModalOpen = false
+	a.publishUI(changeScan)
+	tt.Frame()
+	if a.scanModalOpen {
+		t.Fatal("programmatic close did not clear scanModalOpen")
+	}
+	tt.Advance(600 * time.Millisecond)
+	if tt.HasText("开始扫描") {
+		t.Fatalf("scan modal content stayed mounted after close, texts=%q", tt.Texts())
 	}
 }

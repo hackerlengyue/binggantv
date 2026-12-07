@@ -251,3 +251,41 @@ func TestQuickPlayScriptAndExtensionlessOriginRejectingRangeWith400And403(t *tes
 		}
 	})
 }
+
+// TestQuickPlayRetainedWindowProjectsQuickState mounts the retained Quick Play
+// window and checks that canonical quick state projects into it: history rows,
+// the shared link probe, appended history, and the playback tab switch.
+func TestQuickPlayRetainedWindowProjectsQuickState(t *testing.T) {
+	a := newApp()
+	a.settings.language = "简体中文"
+	a.quickPlayURL = "http://quick.example/live.m3u8"
+	a.quickPlayHistory = []quickPlayRecord{
+		{ID: "qp-hist-1", Name: "综合频道", URL: "http://quick.example/1.m3u8"},
+	}
+	tt := newUITester(t, a.quickPlayWindowView, 640, 700)
+	if !tt.HasText("综合频道") {
+		t.Fatalf("history row missing, texts=%q", tt.Texts())
+	}
+
+	a.setQuickLinkProbe(modalLinkProbe{checking: true, url: a.quickPlayURL})
+	a.publishUI(changeQuick)
+	tt.Frame()
+	if !tt.HasText("正在检测链接...") {
+		t.Fatalf("probe checking state did not project, texts=%q", tt.Texts())
+	}
+
+	a.quickPlayHistory = append(a.quickPlayHistory, quickPlayRecord{ID: "qp-hist-2", Name: "体育频道", URL: "http://quick.example/2.m3u8"})
+	a.publishUI(changeQuick)
+	tt.Frame()
+	if !tt.HasText("体育频道") {
+		t.Fatalf("appended history row missing, texts=%q", tt.Texts())
+	}
+
+	if err := tt.Click("本地播放"); err != nil {
+		t.Fatalf("click 本地播放: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("本地视频") {
+		t.Fatalf("local tab did not build, texts=%q", tt.Texts())
+	}
+}
