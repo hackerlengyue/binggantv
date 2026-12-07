@@ -86,6 +86,7 @@ type uiSettings struct {
 	defaultPlayer          string // "自动 1" / "自动 2" / "增强播放器" / "系统播放器" / "IINA"
 	preferredDPI           string // "默认" / "高清优先" / "流畅优先"
 	defaultAspect          string // "自动" / "16:9" / "铺满"
+	autoFitPlayerWindow    bool
 	subtitleSelection      string // "自动" / "关闭"
 	videoEnhanceEnabled    bool
 	videoEnhanceKeep       bool
