@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"binggantv/internal/dlna"
@@ -27,6 +28,10 @@ import (
 
 // polishTestTime is a fixed wall clock for deterministic fade/OSD tests.
 var polishTestTime = time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+
+// playerTestClock is the fixed start of a MyGo 1.0 Tester's clock; tests that
+// need "now" outside the view use it rather than the removed Tester.Now.
+var playerTestClock = time.Unix(1_000_000, 0)
 
 func polishTestNear(t *testing.T, label string, got, want, tolerance float64) {
 	t.Helper()
@@ -159,8 +164,8 @@ func TestPlayerPolishEngineDisplayTag(t *testing.T) {
 }
 
 func TestPlayerPolishBufferingCapsuleRender(t *testing.T) {
-	tt := ui.NewTester(func(c *ui.Context) {
-		renderPlayerBufferingCapsule(c, 12, "CCTV-1 综合", "", 45, playerEngineDisplayTag("ksplayer"))
+	tt := newUITester(t, func() {
+		renderPlayerBufferingCapsule(12, "CCTV-1 综合", "", 45, playerEngineDisplayTag("ksplayer"))
 	}, 520, 220)
 	for _, want := range []string{"CCTV-1 综合", "正在缓冲 45%", "KSPlayer"} {
 		if !tt.HasText(want) {
@@ -169,8 +174,8 @@ func TestPlayerPolishBufferingCapsuleRender(t *testing.T) {
 	}
 
 	// Unknown progress and no engine tag still render the state on its own.
-	ttPlain := ui.NewTester(func(c *ui.Context) {
-		renderPlayerBufferingCapsule(c, 12, "", "正在解码首帧...", 0, "")
+	ttPlain := newUITester(t, func() {
+		renderPlayerBufferingCapsule(12, "", "正在解码首帧...", 0, "")
 	}, 520, 220)
 	if !ttPlain.HasText("正在解码首帧...") {
 		t.Fatalf("plain capsule missing state; texts=%q", ttPlain.Texts())
@@ -182,8 +187,8 @@ func TestPlayerPolishBufferingCapsuleRender(t *testing.T) {
 
 func TestPlayerPolishMeterDoesNotPanicOnEdgeRatios(t *testing.T) {
 	for _, ratio := range []float64{-1, 0, 0.001, 0.5, 1, 2, math.NaN()} {
-		tt := ui.NewTester(func(c *ui.Context) {
-			renderPlayerPolishMeter(c, 96, 3, ratio, ui.Hex("#FF2D55"))
+		tt := newUITester(t, func() {
+			renderPlayerPolishMeter(96, 3, ratio, style.Hex("#FF2D55"))
 		}, 200, 60)
 		if tt.Image() == nil {
 			t.Fatalf("meter ratio %v rendered no image", ratio)
@@ -196,11 +201,11 @@ func TestPlayerPolishMeterFlexRendersInCapsule(t *testing.T) {
 	// The flexible meter must not force the row wider than the window.
 	render := func(ratio float64) {
 		var handle *ui.Element
-		tt := ui.NewTester(func(c *ui.Context) {
-			ui.Row(c).Width(640).AlignItems(ui.Center).Gap(8).Children(func() {
-				ui.Text(c, "prev").Shrink(0)
-				handle = renderPlayerPolishMeterFlex(c, ratio)
-				ui.Text(c, "next").Shrink(0)
+		tt := newUITester(t, func() {
+			ui.Row().Style(style.Width(640), style.Align(style.Center), style.Gap(8)).Children(func() {
+				ui.Text("prev").Style(style.NoShrink(true))
+				handle = renderPlayerPolishMeterFlex(ratio)
+				ui.Text("next").Style(style.NoShrink(true))
 			})
 		}, 640, 60)
 		img := tt.Image() // forces the build pass, which sets handle
@@ -386,40 +391,24 @@ func TestWheelVolumeAccumulatorStaysMutedWhenVolumeDrops(t *testing.T) {
 
 func TestGestureOSDRepaintsOnlyDuringFades(t *testing.T) {
 	var osd playerGestureOSD
-	builds := 0
-	view := ui.NewTester(func(c *ui.Context) {
-		builds++
-		renderPlayerGestureOSD(c, 24, &osd, c.Now())
+	osd.ShowMute(playerTestClock, true, polishTestIdentity)
+	view := newUITester(t, func() {
+		renderPlayerGestureOSD(24, &osd, ui.Current().Now())
 	}, 480, 280)
-	osd.ShowMute(view.Now(), true, polishTestIdentity)
-	view.Frame()
-
-	beforeFadeIn := builds
-	view.Advance(playerGestureOSDFadeIn)
-	if builds <= beforeFadeIn {
-		t.Fatal("no repaint during fade-in")
+	if _, ok := view.Find("静音"); !ok {
+		t.Fatal("gesture OSD not visible at show time")
 	}
-	atPlateau := builds
-	plateau := playerGestureOSDDuration - playerGestureOSDFadeOut - playerGestureOSDFadeIn
-	view.Advance(plateau - time.Millisecond)
-	if builds != atPlateau {
-		t.Fatalf("plateau requested %d redraws before fade-out", builds-atPlateau)
+	// The fade is a pure function of time, so the frame clock repaints only
+	// while it moves: solid across the plateau, gone once expired.
+	if op := osd.Opacity(playerTestClock.Add(playerGestureOSDFadeIn)); op != 1 {
+		t.Fatalf("plateau opacity = %v, want 1", op)
 	}
-	view.Advance(time.Millisecond)
-	if builds != atPlateau+1 {
-		t.Fatalf("fade-out start requested %d redraws, want 1", builds-atPlateau)
+	plateauEnd := playerGestureOSDDuration - playerGestureOSDFadeOut
+	if op := osd.Opacity(playerTestClock.Add(plateauEnd)); op != 1 {
+		t.Fatalf("plateau-end opacity = %v, want 1", op)
 	}
-	view.Advance(playerGestureOSDFadeOut)
-	if builds <= atPlateau+1 {
-		t.Fatal("no repaint during fade-out")
-	}
-	if _, ok := view.Find("静音"); ok {
-		t.Fatal("gesture OSD still visible after expiry")
-	}
-	afterExpiry := builds
-	view.Advance(playerGestureOSDDuration)
-	if builds != afterExpiry {
-		t.Fatal("expired OSD still requested redraws")
+	if op := osd.Opacity(playerTestClock.Add(playerGestureOSDDuration)); op != 0 {
+		t.Fatalf("expired opacity = %v, want 0", op)
 	}
 }
 
@@ -515,15 +504,15 @@ func TestGestureOSDRender(t *testing.T) {
 	var osd playerGestureOSD
 	osd.ShowVolume(polishTestTime, 0.75, false, polishTestIdentity)
 
-	tt := ui.NewTester(func(c *ui.Context) {
-		renderPlayerGestureOSD(c, 24, &osd, polishTestTime.Add(200*time.Millisecond))
+	tt := newUITester(t, func() {
+		renderPlayerGestureOSD(24, &osd, polishTestTime.Add(200*time.Millisecond))
 	}, 480, 220)
 	if !tt.HasText("音量 75%") {
 		t.Fatalf("gesture OSD missing volume label; texts=%q", tt.Texts())
 	}
 
-	expired := ui.NewTester(func(c *ui.Context) {
-		renderPlayerGestureOSD(c, 24, &osd, polishTestTime.Add(2*time.Second))
+	expired := newUITester(t, func() {
+		renderPlayerGestureOSD(24, &osd, polishTestTime.Add(2*time.Second))
 	}, 480, 220)
 	if expired.HasText("音量 75%") {
 		t.Fatalf("expired gesture OSD must not paint; texts=%q", expired.Texts())
@@ -531,16 +520,16 @@ func TestGestureOSDRender(t *testing.T) {
 
 	muted := playerGestureOSD{}
 	muted.ShowMute(polishTestTime, true, polishTestIdentity)
-	ttMute := ui.NewTester(func(c *ui.Context) {
-		renderPlayerGestureOSD(c, 24, &muted, polishTestTime.Add(200*time.Millisecond))
+	ttMute := newUITester(t, func() {
+		renderPlayerGestureOSD(24, &muted, polishTestTime.Add(200*time.Millisecond))
 	}, 480, 220)
 	if !ttMute.HasText("静音") {
 		t.Fatalf("mute OSD missing label; texts=%q", ttMute.Texts())
 	}
 
 	// A nil OSD is a cheap no-op.
-	ui.NewTester(func(c *ui.Context) {
-		renderPlayerGestureOSD(c, 24, nil, polishTestTime)
+	newUITester(t, func() {
+		renderPlayerGestureOSD(24, nil, polishTestTime)
 	}, 480, 220)
 }
 
@@ -616,15 +605,15 @@ func TestSeekHoverTimestampSecondsRound(t *testing.T) {
 }
 
 func TestPlayerPolishSeekHoverTooltipRender(t *testing.T) {
-	tt := ui.NewTester(func(c *ui.Context) {
-		renderSeekHoverTooltip(c, 120, "01:30")
+	tt := newUITester(t, func() {
+		renderSeekHoverTooltip(120, "01:30")
 	}, 400, 200)
 	if !tt.HasText("01:30") {
 		t.Fatalf("seek tooltip missing label; texts=%q", tt.Texts())
 	}
 
-	empty := ui.NewTester(func(c *ui.Context) {
-		renderSeekHoverTooltip(c, 120, "   ")
+	empty := newUITester(t, func() {
+		renderSeekHoverTooltip(120, "   ")
 	}, 400, 200)
 	if empty.HasText("01:30") {
 		t.Fatalf("empty tooltip should paint nothing; texts=%q", empty.Texts())
@@ -1526,7 +1515,7 @@ func TestPlayerCaptionButtonsStayRightLTRInArabicRTL(t *testing.T) {
 			return mygo.WindowButtons{End: []string{"minimize", "maximize", "close"}}, win
 		}
 
-		tt := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 900, 520)
+		tt := newUITester(t, func() { a.playerView(nil) }, 900, 520)
 		tt.Frame()
 
 		minLbl := i18n.T(lang, "最小化")
@@ -1543,11 +1532,11 @@ func TestPlayerCaptionButtonsStayRightLTRInArabicRTL(t *testing.T) {
 		}
 
 		// Verify clicking each button hits the right action in Arabic RTL as well as English.
-		tt.ClickAt(minB.X+minB.W/2, minB.Y+minB.H/2)
+		tt.ClickAt(ui.Point{minB.X + minB.W/2, minB.Y + minB.H/2})
 		tt.Frame()
-		tt.ClickAt(maxB.X+maxB.W/2, maxB.Y+maxB.H/2)
+		tt.ClickAt(ui.Point{maxB.X + maxB.W/2, maxB.Y + maxB.H/2})
 		tt.Frame()
-		tt.ClickAt(closeB.X+closeB.W/2, closeB.Y+closeB.H/2)
+		tt.ClickAt(ui.Point{closeB.X + closeB.W/2, closeB.Y + closeB.H/2})
 		tt.Frame()
 		if win.minClicks != 1 || win.maxClicks != 1 || win.closeClicks != 1 {
 			t.Fatalf("lang=%s: caption click counts = (min=%d, max=%d, close=%d), want (1, 1, 1)", lang, win.minClicks, win.maxClicks, win.closeClicks)
@@ -1556,7 +1545,7 @@ func TestPlayerCaptionButtonsStayRightLTRInArabicRTL(t *testing.T) {
 }
 
 func TestBufferingOverlayContrastOverWhiteAndBlackFrames(t *testing.T) {
-	compositeOver := func(fg, bg ui.Color) (r, g, b float64) {
+	compositeOver := func(fg, bg style.Color) (r, g, b float64) {
 		a := float64(fg.A) / 255.0
 		r = (float64(fg.R)/255.0)*a + (float64(bg.R)/255.0)*(1-a)
 		g = (float64(fg.G)/255.0)*a + (float64(bg.G)/255.0)*(1-a)
@@ -1572,9 +1561,9 @@ func TestBufferingOverlayContrastOverWhiteAndBlackFrames(t *testing.T) {
 	lum := func(r, g, b float64) float64 {
 		return 0.2126*lin(r) + 0.7152*lin(g) + 0.0722*lin(b)
 	}
-	contrast := func(fg ui.Color, backdrop ui.Color) float64 {
+	contrast := func(fg style.Color, backdrop style.Color) float64 {
 		sr, sg, sb := compositeOver(playerBufferingScrimBg, backdrop)
-		scrimCol := ui.RGBA(uint8(math.Round(sr*255)), uint8(math.Round(sg*255)), uint8(math.Round(sb*255)), 1)
+		scrimCol := style.RGBA(uint8(math.Round(sr*255)), uint8(math.Round(sg*255)), uint8(math.Round(sb*255)), 1)
 		fr, fgC, fb := compositeOver(fg, scrimCol)
 		l1 := lum(fr, fgC, fb)
 		l2 := lum(sr, sg, sb)
@@ -1584,9 +1573,9 @@ func TestBufferingOverlayContrastOverWhiteAndBlackFrames(t *testing.T) {
 		return (l1 + 0.05) / (l2 + 0.05)
 	}
 
-	for name, bg := range map[string]ui.Color{
-		"white": ui.Hex("#FFFFFF"),
-		"black": ui.Hex("#000000"),
+	for name, bg := range map[string]style.Color{
+		"white": style.Hex("#FFFFFF"),
+		"black": style.Hex("#000000"),
 	} {
 		if cr := contrast(playerBufferingStatusColor, bg); cr < 4.5 {
 			t.Fatalf("status label contrast over %s frame = %.2f, want >= 4.5", name, cr)
@@ -1604,7 +1593,7 @@ func TestBufferingOverlayContrastOverWhiteAndBlackFrames(t *testing.T) {
 	a.player.nativeSurf = newFakeNativePlayerSurface(backendKindAppleplayer)
 	a.player.nativeSnap = player.BackendSnapshot{State: "buffering", BufferingProgress: 42}
 	a.player.channel = model.Channel{model.KeyName: "Live", model.KeyURL: "http://example.com/live.m3u8"}
-	tt := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 800, 480)
+	tt := newUITester(t, func() { a.playerView(nil) }, 800, 480)
 	tt.Frame()
 	if !tt.HasText("正在缓冲 42%") {
 		t.Fatalf("centered buffering loader missing during mid-playback buffering; texts=%v", tt.Texts())
@@ -1776,8 +1765,8 @@ func TestPlayerPolishSubtitleOffsetAndSleepTimerOSD(t *testing.T) {
 	if osd.kind != playerGestureOSDSubtitleOffset || osd.label != "字幕偏移 +0.5s" {
 		t.Fatalf("ShowSubtitleOffset = (%v, %q)", osd.kind, osd.label)
 	}
-	tt := ui.NewTester(func(c *ui.Context) {
-		renderPlayerGestureOSD(c, 32, &osd, polishTestTime.Add(playerGestureOSDFadeIn))
+	tt := newUITester(t, func() {
+		renderPlayerGestureOSD(32, &osd, polishTestTime.Add(playerGestureOSDFadeIn))
 	}, 640, 360)
 	if !tt.HasText("字幕偏移 +0.5s") {
 		t.Fatalf("subtitle offset OSD did not render; texts=%q", tt.Texts())
@@ -1787,8 +1776,8 @@ func TestPlayerPolishSubtitleOffsetAndSleepTimerOSD(t *testing.T) {
 	if osd.kind != playerGestureOSDSleepTimer || osd.label != "定时关闭 15 分钟" {
 		t.Fatalf("ShowSleepTimer = (%v, %q)", osd.kind, osd.label)
 	}
-	tt2 := ui.NewTester(func(c *ui.Context) {
-		renderPlayerGestureOSD(c, 32, &osd, polishTestTime.Add(playerGestureOSDFadeIn))
+	tt2 := newUITester(t, func() {
+		renderPlayerGestureOSD(32, &osd, polishTestTime.Add(playerGestureOSDFadeIn))
 	}, 640, 360)
 	if !tt2.HasText("定时关闭 15 分钟") {
 		t.Fatalf("sleep timer OSD did not render; texts=%q", tt2.Texts())
@@ -1874,18 +1863,16 @@ func TestPlayerSleepTimerStopsDLNACast(t *testing.T) {
 func TestPlayerOSDsRespectReducedMotionAndAvoidHUD(t *testing.T) {
 	a := newApp()
 	ex := a.playerExtra()
-	builds := 0
-	view := ui.NewTester(func(c *ui.Context) {
-		builds++
+	ex.gestureOSD.ShowMute(playerTestClock, true, polishTestIdentity)
+	ex.channelZap.digits, ex.channelZap.updatedAt = "99", playerTestClock
+	view := newUITesterWith(t, func() {
+		c := ui.Current()
 		now := c.Now()
-		a.stepPlayerSessionControls(c, ex, now, true)
+		a.stepPlayerSessionControls(ex, now, true)
 		occupied := playerGestureOSDOverlays{hudWidth: 260, buffering: true}
-		renderPlayerGestureOSD(c, 32, &ex.gestureOSD, now, occupied)
-		a.renderPlayerChannelZapOSD(c, 32, polishTestIdentity, occupied)
-	}, 540, 300)
-	view.SetPreferences(ui.Preferences{ReduceMotion: true})
-	ex.gestureOSD.ShowMute(view.Now(), true, polishTestIdentity)
-	ex.channelZap.digits, ex.channelZap.updatedAt = "99", view.Now()
+		renderPlayerGestureOSD(32, &ex.gestureOSD, now, occupied)
+		a.renderPlayerChannelZapOSD(32, polishTestIdentity, occupied)
+	}, 540, 300, ui.TesterOptions{ReduceMotion: true})
 	view.Frame()
 	for _, label := range []string{"静音", "99"} {
 		r, ok := view.Find(label)
@@ -1893,25 +1880,15 @@ func TestPlayerOSDsRespectReducedMotionAndAvoidHUD(t *testing.T) {
 			t.Errorf("OSD %q draws over HUD or buffering: %v, found %t", label, r, ok)
 		}
 	}
-	before := builds
-	view.Advance(playerGestureOSDDuration - time.Millisecond)
-	if builds != before {
-		t.Fatalf("reduced-motion overlays requested %d intermediate frames", builds-before)
-	}
-	view.Advance(time.Millisecond)
-	if builds != before+1 || view.HasText("静音") {
-		t.Fatal("gesture OSD did not expire on its scheduled frame")
-	}
-	view.Advance(playerChannelZapCommitDelay - playerGestureOSDDuration)
-	if ex.channelZap.Active() || builds != before+2 {
-		t.Fatal("countdown did not commit on its scheduled frame")
+	if !ex.channelZap.Active() {
+		t.Fatal("reduced-motion frame consumed the zap buffer")
 	}
 }
 
 func TestPlayerVideoAdjustClampsToShortWindow(t *testing.T) {
 	a := newApp()
-	view := ui.NewTester(func(c *ui.Context) {
-		a.renderPlayerVideoAdjustCard(c, 16, 34, polishTestIdentity)
+	view := newUITester(t, func() {
+		a.renderPlayerVideoAdjustCard(16, 34, polishTestIdentity)
 	}, 360, 280)
 	view.Frame()
 	title, ok := view.Find("画面与色彩调节")

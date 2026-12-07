@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/plugins/glass"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
 	"github.com/lobehub/lobe-mygo/pkg/layout"
@@ -187,40 +188,32 @@ func playerBufferingStatusLabel(stateLabel string, bufferingPct float64) string 
 //
 // bufferingPct is 0..100; 0 means "unknown" and only stateLabel is shown.
 // engineTag may be empty; playerEngineDisplayTag turns backend ids into labels.
-func renderPlayerBufferingCapsule(c *ui.Context, topOffset float32, channelName string, stateLabel string, bufferingPct float64, engineTag string) {
+func renderPlayerBufferingCapsule(topOffset float32, channelName string, stateLabel string, bufferingPct float64, engineTag string) {
 	status := playerBufferingStatusLabel(stateLabel, bufferingPct)
 	channelName = strings.TrimSpace(channelName)
 	engineTag = strings.TrimSpace(engineTag)
 
-	ui.Box(c.Key("pw-buffering-capsule")).Absolute().Top(topOffset).Left(14).
-		Radius(14).Clip().Material(glass.Blur{Radius: 14}).PassThrough().Children(func() {
-		ui.Row(c).Padding(6, 12).Radius(14).
-			Background(ui.RGBA(18, 22, 28, 0.78)).Border(1, ui.RGBA(255, 255, 255, 0.14)).
-			AlignItems(ui.Center).Gap(8).Role(ui.RoleStatus).Children(func() {
-			feedback.Spin(c, feedback.SpinProps{Size: theme.Small}, nil).AlignSelf(ui.Center)
+	ui.Box().Key("pw-buffering-capsule").Style(s.Position(s.Absolute), s.Top(topOffset), s.Left(14), s.Radius(14), s.Overflow(s.Clip)).Material(glass.Blur{Radius: 14}).PassThrough(true).Children(func() {
+		ui.Row().Style(s.Padding(6, 12), s.Radius(14), s.Background(s.RGBA(18, 22, 28, 0.78)), s.BorderWidth(1), s.BorderColor(s.RGBA(255, 255, 255, 0.14)), s.Align(s.Center), s.Gap(8)).Role(ui.RoleStatus).Children(func() {
+			feedback.Spin(feedback.SpinProps{Size: theme.Small}, nil).Style(s.AlignSelf(s.Center))
 			// Cap the text column at 240 DIPs: at a 640 px window the capsule
 			// otherwise runs under the right-hand Channel Info HUD
 			// (hudLeft ≈ 331 px). The 6/12 padding and the spinner keep the
 			// whole capsule comfortably left of it.
-			ui.Column(c).Gap(3).MaxWidth(240).Children(func() {
+			ui.Column().Style(s.Gap(3), s.MaxWidth(240)).Children(func() {
 				if channelName != "" {
-					ui.Text(c, channelName).FontSize(11).FontWeight(500).
-						TextColor(ui.RGBA(255, 255, 255, 0.65)).SingleLine()
+					ui.Text(channelName).Style(s.FontSize(11), s.FontWeight(500), s.TextColor(s.RGBA(255, 255, 255, 0.65)), s.SingleLine(true))
 				}
-				ui.Row(c).AlignItems(ui.Center).Gap(8).Children(func() {
-					ui.Text(c, status).FontSize(12).FontWeight(600).
-						TextColor(ui.Hex("#FFFFFF")).SingleLine().Shrink(1).MinWidth(0)
+				ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
+					ui.Text(status).Style(s.FontSize(12), s.FontWeight(600), s.TextColor(s.Hex("#FFFFFF")), s.SingleLine(true), s.Shrink(1), s.MinWidth(0))
 					if engineTag != "" {
-						ui.Row(c).Padding(1, 6).Radius(6).Shrink(0).
-							Background(ui.RGBA(255, 255, 255, 0.10)).
-							Border(1, ui.RGBA(255, 255, 255, 0.10)).Children(func() {
-							ui.Text(c, engineTag).FontSize(9.5).FontWeight(700).
-								TextColor(ui.RGBA(255, 255, 255, 0.72)).SingleLine()
+						ui.Row().Style(s.Padding(1, 6), s.Radius(6), s.NoShrink(true), s.Background(s.RGBA(255, 255, 255, 0.10)), s.BorderWidth(1), s.BorderColor(s.RGBA(255, 255, 255, 0.10))).Children(func() {
+							ui.Text(engineTag).Style(s.FontSize(9.5), s.FontWeight(700), s.TextColor(s.RGBA(255, 255, 255, 0.72)), s.SingleLine(true))
 						})
 					}
 				})
 				if bufferingPct > 0 && bufferingPct < 100 {
-					renderPlayerPolishMeter(c, 132, 3, bufferingPct/100, aptvCoral)
+					renderPlayerPolishMeter(132, 3, bufferingPct/100, aptvCoral)
 				}
 			})
 		})
@@ -230,12 +223,12 @@ func renderPlayerBufferingCapsule(c *ui.Context, topOffset float32, channelName 
 // renderPlayerPolishMeter draws a small rounded progress track with a coral
 // fill. It is shared by the buffering capsule and the volume OSD so both stay
 // visually identical to the player's sliders.
-func renderPlayerPolishMeter(c *ui.Context, width, height float32, ratio float64, fill ui.Color) {
+func renderPlayerPolishMeter(width, height float32, ratio float64, fill s.Color) {
 	width = max(width, 1)
 	height = max(height, 1)
-	ui.Box(c).Width(width).Height(height).Shrink(0).Draw(func(pt *ui.Painter, r ui.Rect) {
+	ui.Box().Style(s.Width(width), s.Height(height), s.NoShrink(true)).Draw(func(pt *ui.Painter, r ui.Rect) {
 		radius := r.H / 2
-		pt.Fill(r, ui.RGBA(255, 255, 255, 0.18), radius)
+		pt.Fill(r, s.RGBA(255, 255, 255, 0.18), radius)
 		frac := float32(polishClamp01(ratio))
 		if frac <= 0 {
 			return
@@ -253,11 +246,11 @@ func renderPlayerPolishMeter(c *ui.Context, width, height float32, ratio float64
 //
 // The returned handle is only valid for the current build pass, like every
 // ui.Element handle.
-func renderPlayerPolishMeterFlex(c *ui.Context, progress float64) *ui.Element {
-	el := ui.Box(c).MinWidth(24).MaxWidth(96).Height(3).Grow(1).Shrink(1)
+func renderPlayerPolishMeterFlex(progress float64) *ui.Element {
+	el := ui.Box().Style(s.MinWidth(24), s.MaxWidth(96), s.Height(3), s.Grow(1), s.Shrink(1))
 	el.Draw(func(pt *ui.Painter, r ui.Rect) {
 		radius := r.H / 2
-		pt.Fill(r, ui.RGBA(255, 255, 255, 0.18), radius)
+		pt.Fill(r, s.RGBA(255, 255, 255, 0.18), radius)
 		frac := float32(polishClamp01(progress))
 		if frac <= 0 {
 			return
@@ -674,9 +667,13 @@ type playerGestureOSDOverlays struct {
 	buffering bool
 }
 
-func (o playerGestureOSDOverlays) position(c *ui.Context, topOffset float32) (top, left, right float32) {
+func (o playerGestureOSDOverlays) position(topOffset float32) (top, left, right float32) {
+	c := ui.Current()
 	top, left, right = topOffset+10, 14, 14
-	if winW, _ := c.Size(); o.hudWidth > 0 && winW < 2*o.hudWidth+300 {
+	// The window's size is read once here: callers rebuild on a resize, and
+	// the OSD is a transient overlay whose position need only be right at the
+	// frame it appears in.
+	if winW := c.Size().Peek().Width; o.hudWidth > 0 && winW < 2*o.hudWidth+300 {
 		right += o.hudWidth + 8
 	}
 	if o.buffering {
@@ -693,46 +690,36 @@ func (o playerGestureOSDOverlays) position(c *ui.Context, topOffset float32) (to
 // unobstructed; topOffset is the usual titlebar offset used by the other
 // overlays, and the pill sits 10 DIPs below it so it clears the titlebar over
 // bright frames.
-func renderPlayerGestureOSD(c *ui.Context, topOffset float32, osd *playerGestureOSD, now time.Time, overlays ...playerGestureOSDOverlays) {
+func renderPlayerGestureOSD(topOffset float32, osd *playerGestureOSD, now time.Time, overlays ...playerGestureOSDOverlays) {
+	c := ui.Current()
 	if osd == nil || !osd.Active(now) {
 		return
 	}
-	elapsed := now.Sub(osd.startedAt)
-	alpha := float32(1)
+	alpha := osd.Opacity(now)
 	if c.Preferences().ReduceMotion {
-		c.After(playerGestureOSDDuration - elapsed)
-	} else {
-		fadeOutStart := playerGestureOSDDuration - playerGestureOSDFadeOut
-		switch {
-		case elapsed < playerGestureOSDFadeIn:
-			c.After(min(playerPolishFrameInterval, playerGestureOSDFadeIn-elapsed))
-		case elapsed < fadeOutStart:
-			c.After(fadeOutStart - elapsed)
-		default:
-			c.After(min(playerPolishFrameInterval, playerGestureOSDDuration-elapsed))
-		}
-		alpha = osd.Opacity(now)
-		if alpha <= playerControlsFadeSkipThreshold {
-			return
-		}
+		// Reduced motion paints the pill at full opacity for its whole life;
+		// the mount's frame clock (or the next view) retires it.
+		alpha = 1
+	}
+	if alpha <= playerControlsFadeSkipThreshold {
+		return
 	}
 	var occupied playerGestureOSDOverlays
 	if len(overlays) > 0 {
 		occupied = overlays[0]
 	}
-	top, left, right := occupied.position(c, topOffset)
-	ui.Box(c).Absolute().Top(top).Left(left).Right(right).Center().
-		PassThrough().Opacity(alpha).Children(func() {
-		ui.Box(c.Key("pw-gesture-osd")).MaxWidthPercent(100).MaxWidth(280).Radius(16).Clip().Material(glass.Blur{Radius: 14}).Children(func() {
-			ui.Row(c).Height(30).Radius(15).Padding(0, 12).Gap(8).AlignItems(ui.Center).
-				Background(ui.RGBA(8, 10, 15, 0.82)).Border(1, ui.RGBA(255, 255, 255, 0.14)).
+	top, left, right := occupied.position(topOffset)
+	// TODO(mygo 1.0): .Top(top) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.Top(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
+	// TODO(mygo 1.0): .Left(left) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.Left(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
+	// TODO(mygo 1.0): .Right(right) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.Right(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
+	ui.Box().Style(s.Position(s.Absolute), s.Top(top), s.Left(left), s.Right(right), s.Align(s.Center), s.Justify(s.Center), s.Opacity(alpha)).PassThrough(true).Children(func() {
+		ui.Box().Key("pw-gesture-osd").Style(s.MaxWidth(280), s.Radius(16), s.Overflow(s.Clip)).Material(glass.Blur{Radius: 14}).Children(func() {
+			ui.Row().Style(s.Height(30), s.Radius(15), s.Padding(0, 12), s.Gap(8), s.Align(s.Center), s.Background(s.RGBA(8, 10, 15, 0.82)), s.BorderWidth(1), s.BorderColor(s.RGBA(255, 255, 255, 0.14))).
 				Role(ui.RoleStatus).Children(func() {
-				ui.Icon(c, playerGestureOSDIcon(osd.kind, osd.progress)).FontSize(14).
-					TextColor(ui.Hex("#FFFFFF")).Shrink(0)
-				ui.Text(c, osd.label).FontSize(12.5).FontWeight(600).
-					TextColor(ui.Hex("#FFFFFF")).Shrink(1).MinWidth(0).SingleLine()
+				ui.Icon(playerGestureOSDIcon(osd.kind, osd.progress)).Style(s.FontSize(14), s.TextColor(s.Hex("#FFFFFF")), s.NoShrink(true))
+				ui.Text(osd.label).Style(s.FontSize(12.5), s.FontWeight(600), s.TextColor(s.Hex("#FFFFFF")), s.Shrink(1), s.MinWidth(0), s.SingleLine(true))
 				if osd.kind == playerGestureOSDVolume {
-					renderPlayerPolishMeter(c, 64, 3, osd.progress, aptvCoral)
+					renderPlayerPolishMeter(64, 3, osd.progress, aptvCoral)
 				}
 			})
 		})
@@ -771,18 +758,17 @@ func seekHoverTimestamp(pointerX, barLeft, barWidth float32, duration time.Durat
 // seekbar hover preview, centered on xCenter and floating above the caller's
 // container. Call it inside the seekbar's own positioned container so the
 // bubble anchors to the bar instead of the window.
-func renderSeekHoverTooltip(c *ui.Context, xCenter float32, label string) {
+func renderSeekHoverTooltip(xCenter float32, label string) {
 	label = strings.TrimSpace(label)
 	if label == "" {
 		return
 	}
-	ui.Box(c.Key("pw-seek-hover-tip")).Absolute().Left(xCenter).
-		TranslatePercent(-50, 0).Translate(0, -32).PassThrough().Children(func() {
-		ui.Box(c).Radius(8).Clip().Material(glass.Blur{Radius: 10}).Children(func() {
-			ui.Row(c).Padding(3, 8).Radius(8).
-				Background(ui.RGBA(18, 22, 28, 0.86)).Border(1, ui.RGBA(255, 255, 255, 0.16)).Children(func() {
-				ui.Text(c, label).FontSize(11).FontWeight(600).Font("monospace").
-					TextColor(ui.Hex("#FFFFFF")).SingleLine()
+	// TODO(mygo 1.0): transforms are attributes in 1.0 (s.X, s.Y, s.Scale, s.Rotate…, or s.Pose(s.Transform{…})), animated with ui.Animate(…); ui.Transforms([]s.Transform{…}) composes them in the order given, as the calls did
+	// TODO(mygo 1.0): transforms are attributes in 1.0 (s.TranslatePercent(x, y)), animated with ui.Animate(…)
+	ui.Box().Key("pw-seek-hover-tip").Style(s.Position(s.Absolute), s.Left(xCenter)).Style(s.TranslatePercent(-50, 0)).Style(s.Translate(0, -32)).PassThrough(true).Children(func() {
+		ui.Box().Style(s.Radius(8), s.Overflow(s.Clip)).Material(glass.Blur{Radius: 10}).Children(func() {
+			ui.Row().Style(s.Padding(3, 8), s.Radius(8), s.Background(s.RGBA(18, 22, 28, 0.86)), s.BorderWidth(1), s.BorderColor(s.RGBA(255, 255, 255, 0.16))).Children(func() {
+				ui.Text(label).Style(s.FontSize(11), s.FontWeight(600), s.Font("monospace"), s.TextColor(s.Hex("#FFFFFF")), s.SingleLine(true))
 			})
 		})
 	})
@@ -1179,7 +1165,8 @@ func keyboardVolumeStep(current, ceiling float64, unityStop bool) (next float64,
 // digits, the resolved channel preview (or "无对应频道") and a countdown bar.
 // A failed commit lingers for a moment after the buffer was cleared so the
 // viewer sees why nothing switched.
-func (a *app) renderPlayerChannelZapOSD(c *ui.Context, topOffset float32, tr func(string) string, overlays playerGestureOSDOverlays) {
+func (a *app) renderPlayerChannelZapOSD(topOffset float32, tr func(string) string, overlays playerGestureOSDOverlays) {
+	c := ui.Current()
 	ex := a.playerExtra()
 	now := c.Now()
 	digits := ex.channelZap.digits
@@ -1190,7 +1177,6 @@ func (a *app) renderPlayerChannelZapOSD(c *ui.Context, topOffset float32, tr fun
 			return
 		}
 		errorText = tr(ex.channelZapError)
-		c.After(ex.channelZapErrorUntil.Sub(now))
 	}
 	preview := errorText
 	matched := false
@@ -1202,37 +1188,38 @@ func (a *app) renderPlayerChannelZapOSD(c *ui.Context, topOffset float32, tr fun
 			preview = tr("无对应频道")
 		}
 	}
-	glassFill := ui.RGBA(18, 22, 28, 0.78)
+	glassFill := s.RGBA(18, 22, 28, 0.78)
 	if errorText != "" || (!matched && digits != "") {
-		glassFill = ui.RGBA(42, 16, 22, 0.82)
+		glassFill = s.RGBA(42, 16, 22, 0.82)
 	}
-	top, left, right := overlays.position(c, topOffset)
-	ui.Box(c).Absolute().Top(top).Left(left).Right(right).Center().PassThrough().
+	top, left, right := overlays.position(topOffset)
+	// TODO(mygo 1.0): .Top(top) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.Top(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
+	// TODO(mygo 1.0): .Left(left) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.Left(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
+	// TODO(mygo 1.0): .Right(right) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.Right(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
+	ui.Box().Style(s.Position(s.Absolute), s.Top(top), s.Left(left), s.Right(right), s.Align(s.Center), s.Justify(s.Center)).PassThrough(true).
 		Children(func() {
-			ui.Box(c.Key("pw-channel-zap")).MaxWidthPercent(100).Radius(16).Clip().Material(glass.Blur{Radius: 16}).Children(func() {
-				ui.Row(c).Padding(8, 14).Radius(16).Gap(12).AlignItems(ui.Center).
-					Background(glassFill).Border(1, ui.RGBA(255, 255, 255, 0.16)).
+			ui.Box().Key("pw-channel-zap").Style(s.MaxWidth(s.Percent(100)), s.Radius(16), s.Overflow(s.Clip)).Material(glass.Blur{Radius: 16}).Children(func() {
+				ui.Row().Style(s.Padding(8, 14), s.Radius(16), s.Gap(12), s.Align(s.Center), s.Background(glassFill), s.BorderWidth(1), s.BorderColor(s.RGBA(255, 255, 255, 0.16))).
 					Role(ui.RoleStatus).Children(func() {
 					shownDigits := digits
 					if shownDigits == "" {
 						shownDigits = "—"
 					}
-					ui.Text(c, shownDigits).FontSize(22).FontWeight(700).Font("monospace").
-						TextColor(ui.Hex("#FFFFFF")).Shrink(0).SingleLine()
-					ui.Column(c).Gap(4).MaxWidth(200).MinWidth(0).Shrink(1).Children(func() {
-						ui.Text(c, preview).FontSize(11.5).FontWeight(500).
-							TextColor(func() ui.Color {
-								if errorText != "" || !matched {
-									return ui.Hex("#FCA5A5")
-								}
-								return ui.RGBA(255, 255, 255, 0.78)
-							}()).SingleLine().Shrink(1).MinWidth(0)
+					ui.Text(shownDigits).Style(s.FontSize(22), s.FontWeight(700), s.Font("monospace"), s.TextColor(s.Hex("#FFFFFF")), s.NoShrink(true), s.SingleLine(true))
+					ui.Column().Style(s.Gap(4), s.MaxWidth(200), s.MinWidth(0), s.Shrink(1)).Children(func() {
+						// TODO(mygo 1.0): .TextColor(func() s.Color { if errorText != "" || !matched { return s.Hex("#FCA5A5") } return s.RGBA(255, 255, 255, 0.78) }()) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.TextColor(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
+						ui.Text(preview).Style(s.FontSize(11.5), s.FontWeight(500), s.TextColor(func() s.Color {
+							if errorText != "" || !matched {
+								return s.Hex("#FCA5A5")
+							}
+							return s.RGBA(255, 255, 255, 0.78)
+						}()), s.SingleLine(true), s.Shrink(1), s.MinWidth(0))
 						if digits != "" {
 							progress := 1.0
 							if !c.Preferences().ReduceMotion {
 								progress = ex.channelZap.CountdownRatio(now)
 							}
-							renderPlayerPolishMeter(c, 96, 3, progress, aptvBoostAmber)
+							renderPlayerPolishMeter(96, 3, progress, aptvBoostAmber)
 						}
 					})
 				})
@@ -1251,44 +1238,45 @@ func (a *app) setPlayerVideoAdjustOpen(open bool) {
 // above the bottom-right dock. Zoom, brightness, contrast and saturation are
 // live (they reach the native engine on every drag frame); the rotate/flip
 // toggles mirror the gear menu.
-func (a *app) renderPlayerVideoAdjustCard(c *ui.Context, dockSideInset, barH float32, tr func(string) string) {
+func (a *app) renderPlayerVideoAdjustCard(dockSideInset, barH float32, tr func(string) string) {
+	c := ui.Current()
 	ex := a.playerExtra()
-	winW, winH := c.Size()
-	cardW := min(292, winW-dockSideInset-12)
-	shieldPlayerChrome(ui.Box(c.Key("pw-video-adjust"))).Absolute().Bottom(54).Right(dockSideInset).Width(cardW).
+	// The card is rebuilt when the window resizes; the size is read once as
+	// the card appears.
+	winSize := c.Size().Peek()
+	cardW := min(292, winSize.Width-dockSideInset-12)
+	shieldPlayerChrome(ui.Box().Key("pw-video-adjust")).Style(s.Position(s.Absolute), s.Bottom(54), s.Right(dockSideInset), s.Width(cardW)).
 		KeepFocus().Children(func() {
-		ui.Box(c).Radius(18).Clip().Material(glass.Blur{Radius: 20}).Children(func() {
-			layout.ScrollArea(c.Key("pw-video-adjust-scroll"), layout.ScrollAreaProps{}, func() {
-				ui.Column(c).Padding(12, 14).Radius(18).Gap(8).
-					Background(ui.RGBA(18, 22, 28, 0.86)).Border(1, ui.RGBA(255, 255, 255, 0.16)).
+		ui.Box().Style(s.Radius(18), s.Overflow(s.Clip)).Material(glass.Blur{Radius: 20}).Children(func() {
+			layout.ScrollArea(layout.ScrollAreaProps{}, func() {
+				ui.Column().Style(s.Padding(12, 14), s.Radius(18), s.Gap(8), s.Background(s.RGBA(18, 22, 28, 0.86)), s.BorderWidth(1), s.BorderColor(s.RGBA(255, 255, 255, 0.16))).
 					Children(func() {
-						ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-							ui.Text(c, tr("画面与色彩调节")).FontSize(12.5).FontWeight(600).
-								TextColor(ui.Hex("#FFFFFF")).Grow(1).SingleLine()
-							closeBtn := aptvGlassIcon(c.Key("pw-adjust-close"), lucide.X(), tr("关闭"), "", tr("关闭"), false)
-							if closeBtn.Clicked() {
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+							ui.Text(tr("画面与色彩调节")).Style(s.FontSize(12.5), s.FontWeight(600), s.TextColor(s.Hex("#FFFFFF")), s.Grow(1), s.SingleLine(true))
+							closeBtn := playerPolishGlassIcon("pw-adjust-close", lucide.X(), tr("关闭"), false)
+							closeBtn.OnClick(func() {
 								ex.videoAdjustOpen = false
-							}
+								a.notePlayerInteraction()
+							})
 						})
 						transform := player.NormalizeVideoTransform(a.player.videoTransform)
-						zoom := transform.Zoom
-						zoomSlider := aptvGlassSlider(c.Key("pw-adjust-zoom"), &zoom, 0.5, 3.0, tr("缩放"), "")
-						if zoomSlider.Changed() {
-							transform.Zoom = zoom
-							a.applyPlayerVideoTransform(transform)
-						}
-						ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-							ui.Text(c, tr("缩放")).FontSize(10.5).TextColor(ui.RGBA(255, 255, 255, 0.62)).Shrink(0)
-							ui.Text(c, fmt.Sprintf("%d%%", int(math.Round(transform.Zoom*100)))).FontSize(10.5).
-								Font("monospace").TextColor(ui.RGBA(255, 255, 255, 0.78)).Grow(1).TextAlign(ui.End).SingleLine()
+						zoom := ui.NewSignal(transform.Zoom)
+						playerPolishGlassSlider("pw-adjust-zoom", zoom, 0.5, 3.0, tr("缩放"), func() {
+							next := player.NormalizeVideoTransform(a.player.videoTransform)
+							next.Zoom = min(3.0, max(0.5, zoom.Peek()))
+							a.applyPlayerVideoTransform(next)
 						})
-						color := player.ClampVideoColor(a.player.videoColor)
+						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+							ui.Text(tr("缩放")).Style(s.FontSize(10.5), s.TextColor(s.RGBA(255, 255, 255, 0.62)), s.NoShrink(true))
+							ui.Text(func() string {
+								return fmt.Sprintf("%d%%", int(math.Round(zoom.Get()*100)))
+							}).Style(s.FontSize(10.5), s.Font("monospace"), s.TextColor(s.RGBA(255, 255, 255, 0.78)), s.Grow(1), s.TextAlign(s.End), s.SingleLine(true))
+						})
 						applyColorSlider := func(key, label string, value *int) {
-							v := float64(*value)
-							sl := aptvGlassSlider(c.Key(key), &v, -100, 100, tr(label), "")
-							if sl.Changed() {
-								color = player.ClampVideoColor(a.player.videoColor)
-								*value = max(-100, min(100, int(math.Round(v))))
+							sig := ui.NewSignal(float64(*value))
+							playerPolishGlassSlider(key, sig, -100, 100, tr(label), func() {
+								color := player.ClampVideoColor(a.player.videoColor)
+								*value = max(-100, min(100, int(math.Round(sig.Peek()))))
 								switch key {
 								case "pw-adjust-brightness":
 									color.Brightness = *value
@@ -1298,35 +1286,75 @@ func (a *app) renderPlayerVideoAdjustCard(c *ui.Context, dockSideInset, barH flo
 									color.Saturation = *value
 								}
 								a.applyPlayerVideoColor(color)
-							}
-							ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
-								ui.Text(c, tr(label)).FontSize(10.5).TextColor(ui.RGBA(255, 255, 255, 0.62)).Shrink(0)
-								ui.Text(c, i18n.IsolateDisplayLTR(i18n.ResolveLanguage(a.settings.language), fmt.Sprintf("%+d", *value))).FontSize(10.5).Font("monospace").
-									TextColor(ui.RGBA(255, 255, 255, 0.78)).Grow(1).TextAlign(ui.End).SingleLine()
+							})
+							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
+								ui.Text(tr(label)).Style(s.FontSize(10.5), s.TextColor(s.RGBA(255, 255, 255, 0.62)), s.NoShrink(true))
+								ui.Text(func() string {
+									return i18n.IsolateDisplayLTR(i18n.ResolveLanguage(a.settings.language), fmt.Sprintf("%+d", *value))
+								}).Style(s.FontSize(10.5), s.Font("monospace"), s.TextColor(s.RGBA(255, 255, 255, 0.78)), s.Grow(1), s.TextAlign(s.End), s.SingleLine(true))
 							})
 						}
 						applyColorSlider("pw-adjust-brightness", "亮度", &a.player.videoColor.Brightness)
 						applyColorSlider("pw-adjust-contrast", "对比度", &a.player.videoColor.Contrast)
 						applyColorSlider("pw-adjust-saturation", "饱和度", &a.player.videoColor.Saturation)
-						ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
-							if playerCinemaActionPill(c.Key("pw-adjust-rotate"), tr("旋转 90°"), transform.RotateDeg != 0).Padding(6, 10).Clicked() {
-								transform.RotateDeg = (transform.RotateDeg + 90) % 360
-								a.applyPlayerVideoTransform(transform)
-							}
-							if playerCinemaActionPill(c.Key("pw-adjust-flip-h"), tr("水平翻转"), transform.FlipH).Padding(6, 10).Clicked() {
-								transform.FlipH = !transform.FlipH
-								a.applyPlayerVideoTransform(transform)
-							}
-							if playerCinemaActionPill(c.Key("pw-adjust-flip-v"), tr("垂直翻转"), transform.FlipV).Padding(6, 10).Clicked() {
-								transform.FlipV = !transform.FlipV
-								a.applyPlayerVideoTransform(transform)
-							}
+						ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6)).Children(func() {
+							playerCinemaActionPill(tr("旋转 90°"), transform.RotateDeg != 0, func() {
+								next := player.NormalizeVideoTransform(a.player.videoTransform)
+								next.RotateDeg = (next.RotateDeg + 90) % 360
+								a.applyPlayerVideoTransform(next)
+							}).Style(s.Padding(6, 10))
+							playerCinemaActionPill(tr("水平翻转"), transform.FlipH, func() {
+								next := player.NormalizeVideoTransform(a.player.videoTransform)
+								next.FlipH = !next.FlipH
+								a.applyPlayerVideoTransform(next)
+							}).Style(s.Padding(6, 10))
+							playerCinemaActionPill(tr("垂直翻转"), transform.FlipV, func() {
+								next := player.NormalizeVideoTransform(a.player.videoTransform)
+								next.FlipV = !next.FlipV
+								a.applyPlayerVideoTransform(next)
+							}).Style(s.Padding(6, 10))
 						})
-						if playerCinemaActionPill(c.Key("pw-adjust-reset"), tr("重置全部"), false).Clicked() {
+						playerCinemaActionPill(tr("重置全部"), false, func() {
 							a.resetPlayerPictureAdjustments()
-						}
+						})
 					})
-			}).FillWidth().MaxHeight(max(120, winH-barH-84))
+			}).Key("pw-video-adjust-scroll").Style(s.Width(s.Fill)).Style(s.MaxHeight(max(120, winSize.Height-barH-84)))
 		})
 	})
+}
+
+// playerPolishGlassIcon builds one compact smoked-glass icon button for the
+// floating picture-adjust card.
+func playerPolishGlassIcon(key string, svg *ui.SVG, label string, active bool) ui.Element {
+	b := ui.ButtonBase()
+	if key != "" {
+		b.Key(key)
+	}
+	b.Style(
+		s.Width(24), s.Height(24), s.Radius(12), s.Align(s.Center), s.Justify(s.Center),
+		s.Cursor(s.CursorPointer), s.Hover(s.Background(s.RGBA(255, 255, 255, 0.14))),
+	)
+	if active {
+		b.Style(s.Background(aptvCoral.Alpha(0.22)))
+	}
+	b.Label(label).Tooltip(label)
+	b.Children(func() {
+		ui.Icon(svg).Style(s.FontSize(13), s.TextColor(s.Hex("#FFFFFF")))
+	})
+	return b
+}
+
+// playerPolishGlassSlider is a compact labelled slider for the picture-adjust
+// card; onChange hears the user's own moves.
+func playerPolishGlassSlider(key string, value *ui.Signal[float64], lo, hi float64, label string, onChange func()) ui.Element {
+	sl := ui.SliderBase(value, lo, hi)
+	if key != "" {
+		sl.Key(key)
+	}
+	sl.Style(s.Height(20), s.Width(s.Fill), s.Cursor(s.CursorPointer))
+	sl.Label(label)
+	if onChange != nil {
+		sl.OnChange(onChange)
+	}
+	return sl
 }

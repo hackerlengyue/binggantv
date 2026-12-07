@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"binggantv/internal/epg"
@@ -138,13 +139,13 @@ func TestEPGDayPillsFitNarrowViews(t *testing.T) {
 	for _, width := range []int{340, 360, 380, 440, 460} {
 		t.Run(fmt.Sprint(width), func(t *testing.T) {
 			a := &app{}
-			view := ui.NewTester(func(c *ui.Context) {
-				ui.Scroll(c).Fill().Children(func() {
-					ui.Column(c).FillWidth().PaddingX(16).Children(func() {
-						a.renderPlayerEPGDays(c, lobeTokens(c), days, nil, todayKey, true)
+			view := newUITester(t, func() {
+				ui.ScrollView().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() {
+					ui.Column().Style(style.Width(style.Fill), style.Padding(0, 16, 0, 16)).Children(func() {
+						a.renderPlayerEPGDays(lobeTokens(), days, nil, todayKey, true)
 					})
 				})
-			}, width, 150)
+			}, float32(width), 150)
 			view.Frame()
 			if a.player.epgSelectedDay != todayKey {
 				t.Fatalf("selected day = %q, want %q", a.player.epgSelectedDay, todayKey)
@@ -174,7 +175,7 @@ func TestEPGPlayerCompanionTitleBarInsets(t *testing.T) {
 
 	for _, tc := range []struct {
 		title string
-		view  func(*ui.Context, func())
+		view  func(func())
 	}{
 		{"频道信息", a.playerInfoWindowView},
 		{"节目单", a.playerEPGWindowView},
@@ -184,8 +185,8 @@ func TestEPGPlayerCompanionTitleBarInsets(t *testing.T) {
 			const width = 380
 			bar := ui.TitleBar{Height: 48, Left: 78, Right: 96, Bottom: 32}
 			closed := 0
-			view := ui.NewTester(func(c *ui.Context) {
-				tc.view(c, func() { closed++ })
+			view := newUITester(t, func() {
+				tc.view(func() { closed++ })
 			}, width, 540)
 			view.SetTitleBar(bar)
 			bounds, ok := view.Find(tc.title + " · CCTV-1 综合")
@@ -197,7 +198,7 @@ func TestEPGPlayerCompanionTitleBarInsets(t *testing.T) {
 				t.Fatalf("duplicate body title %q", tc.title)
 			}
 			view.Key(0, ui.KeyEscape)
-			view.KeyRepeat(0, ui.KeyEscape)
+			view.Key(0, ui.KeyEscape)
 			if closed != 1 {
 				t.Fatalf("Escape closed the companion %d times, want 1", closed)
 			}
@@ -227,9 +228,10 @@ func TestEPGHeaderAndDaysStayOutsideScrollbarAndRowsReserveGutter(t *testing.T) 
 	}
 
 	const width = 380
-	view := ui.NewTester(func(c *ui.Context) {
-		applyAPTVTheme(c, true, "深色")
-		a.playerEPGWindowView(c, nil)
+	w := companionTestSignals(a)
+	view := newUITester(t, func() {
+		applyAPTVTheme(w, true)
+		a.playerEPGWindowView(nil)
 	}, width, 640)
 	view.Frame()
 	view.Frame()
@@ -424,7 +426,7 @@ func TestReturnToLiveButtonAdvancesPlaybackIntent(t *testing.T) {
 	a.setLaunchFileCancel(beforeGen, staleCancel)
 	t.Cleanup(staleCancel)
 
-	pt := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+	pt := newUITester(t, func() { a.playerView(nil) }, 960, 560)
 	if !pt.HasText("返回直播") {
 		t.Fatalf("expected 返回直播 button in catchup mode, texts=%q", pt.Texts())
 	}
@@ -470,9 +472,10 @@ func TestPlayerEPGDrawerProgramKeywordSearch(t *testing.T) {
 		SourceURL: "https://epg.example.test/xmltv.xml",
 	}
 
-	view := ui.NewTester(func(c *ui.Context) {
-		applyAPTVTheme(c, true, "深色")
-		a.playerEPGWindowView(c, nil)
+	w := companionTestSignals(a)
+	view := newUITester(t, func() {
+		applyAPTVTheme(w, true)
+		a.playerEPGWindowView(nil)
 	}, 380, 640)
 	view.Frame()
 	view.Frame()
@@ -535,13 +538,14 @@ func TestPlayerEPGQuerySurvivesMountAndEmptyDay(t *testing.T) {
 	closed := false
 	a.closePlayerCompanionsFn = func() { closed = true }
 	drawerFocused, companionFocused := false, false
-	drawer := ui.NewTester(func(c *ui.Context) {
-		ui.Column(c).Fill().Children(func() { a.renderPlayerEPGDrawer(c) })
-		drawerFocused = ex.isEPGSearchFocused(c)
+	drawerSignals := companionTestSignals(a)
+	drawer := newUITester(t, func() {
+		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() { a.renderPlayerEPGDrawer(drawerSignals) })
+		drawerFocused = ex.isEPGSearchFocused()
 	}, 380, 640)
-	companion := ui.NewTester(func(c *ui.Context) {
-		a.playerEPGWindowView(c, nil)
-		companionFocused = ex.isEPGSearchFocused(c)
+	companion := newUITester(t, func() {
+		a.playerEPGWindowView(nil)
+		companionFocused = ex.isEPGSearchFocused()
 	}, 380, 640)
 	drawer.Frame()
 	if err := drawer.Click("搜索节目"); err != nil {
@@ -603,11 +607,11 @@ func TestEPGProgrammeRowStatusSlotAndContentEdges(t *testing.T) {
 		return a
 	}
 	render := func(a *app, dark bool, appearance string) *ui.Tester {
-		view := ui.NewTester(func(c *ui.Context) {
-			applyAPTVTheme(c, dark, appearance)
-			lobeApplyLangDirection(c, a.settings.language)
-			ui.Column(c).Fill().Padding(14, 16, 22, 16).Children(func() {
-				a.renderPlayerEPGDrawerPadded(c, &a.playerExtra().epgCompanionSearchHandle, 0, 0, 0, 0)
+		w := companionTestSignals(a)
+		view := newUITester(t, func() {
+			applyAPTVTheme(w, dark || appearance == "深色")
+			ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Padding(14, 16, 22, 16)).Children(func() {
+				a.renderPlayerEPGDrawerPadded(w, &a.playerExtra().epgCompanionSearchEl, 0, 0, 0, 0)
 			})
 		}, 380, 640)
 		view.Frame()
@@ -708,4 +712,14 @@ func TestEPGProgrammeRowStatusSlotAndContentEdges(t *testing.T) {
 		sameRight(t, right, "Aired", aired)
 		sameRight(t, right, "Live", live)
 	})
+}
+
+// companionTestSignals builds the minimal window signals the companion views
+// read when they render outside a full window mount.
+func companionTestSignals(a *app) *windowSignals {
+	w := &windowSignals{kind: windowPlayerEPG, scope: winScopePlayer, alive: true}
+	a.initPlayerSignals(w)
+	w.appearance.language = ui.NewSignal(a.settings.language)
+	w.appearance.appearance = ui.NewSignal(a.settings.appearance)
+	return w
 }

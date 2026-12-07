@@ -34,16 +34,16 @@ const (
 
 var (
 	// Testable OS/environment hooks for deterministic screenshot unit tests.
-	screenshotGOOS            = runtime.GOOS
-	screenshotUserHomeDir     = os.UserHomeDir
-	screenshotUserConfigDir   = os.UserConfigDir
+	screenshotGOOS               = runtime.GOOS
+	screenshotUserHomeDir        = os.UserHomeDir
+	screenshotUserConfigDir      = os.UserConfigDir
 	screenshotMkdirTempFn        = os.MkdirTemp
 	publishScreenshotPNGInRootFn = player.PublishScreenshotPNGInRoot
 	screenshotNowFn              = time.Now
-	resolveScreenshotDirFn    func() (string, error)
-	captureScreenshotFFmpegFn = player.CaptureScreenshotWithFFmpeg
-	revealScreenshotPathFn    = revealScreenshotInFileManager
-	screenshotFindFFmpegFn    = player.FindFFmpeg
+	resolveScreenshotDirFn       func() (string, error)
+	captureScreenshotFFmpegFn    = player.CaptureScreenshotWithFFmpeg
+	revealScreenshotPathFn       = revealScreenshotInFileManager
+	screenshotFindFFmpegFn       = player.FindFFmpeg
 
 	screenshotRequestSeq             atomic.Uint64
 	configureScreenshotRevealProcess = func(*exec.Cmd) {}
@@ -858,7 +858,7 @@ func (a *app) revealScreenshotAsync(path string) {
 	}
 	go func() {
 		if err := revealFn(path); err != nil {
-			a.dispatchTo(winScopePlayer, func() {
+			a.dispatchUI(changeNotices, func() {
 				a.enqueuePlayerToast(ui.Toast{
 					ID:          "player-screenshot-reveal-err",
 					Title:       a.trPlayer("打开截图目录失败"),
@@ -941,7 +941,7 @@ func (a *app) capturePlayerScreenshotAsync() {
 			}
 		}
 
-		a.dispatchTo(winScopePlayer, func() {
+		a.dispatchUI(changePlayerChrome|changeNotices, func() {
 			ex := a.playerExtra()
 			if ex.screenshotRequestID != requestID || a.player.loadReqID != loadID {
 				return

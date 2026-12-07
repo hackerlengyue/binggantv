@@ -8,8 +8,6 @@ import (
 	"binggantv/internal/model"
 	"binggantv/internal/player"
 	"binggantv/internal/subtitle"
-
-	"github.com/egoist/mygo/ui"
 )
 
 func TestRollingCatchupOverlayRendersFreshWallClockCaptions(t *testing.T) {
@@ -59,8 +57,8 @@ func TestRollingCatchupOverlayRendersFreshWallClockCaptions(t *testing.T) {
 				t.Fatal("rolling catch-up ASR session should run in live/wall-clock mode, not finite")
 			}
 
-			tt := ui.NewTester(func(c *ui.Context) {
-				a.renderPlayerSubtitleOverlay(c, pos, true)
+			tt := newUITester(t, func() {
+				a.renderPlayerSubtitleOverlay(pos, true)
 			}, 640, 360)
 
 			// Inject a fresh wall-clock caption with zero MediaEnd (the exact shape
@@ -69,7 +67,7 @@ func TestRollingCatchupOverlayRendersFreshWallClockCaptions(t *testing.T) {
 				ID:        1,
 				Original:  "Rolling catch-up live caption",
 				Final:     true,
-				Timestamp: tt.Now(),
+				Timestamp: playerTestClock,
 				MediaEnd:  0,
 			})
 
@@ -107,8 +105,8 @@ func TestBoundedCatchupArchiveOverlaySelectsStrictlyByMediaPlayhead(t *testing.T
 	}
 
 	pos := 5 * time.Second
-	tt := ui.NewTester(func(c *ui.Context) {
-		a.renderPlayerSubtitleOverlay(c, pos, true)
+	tt := newUITester(t, func() {
+		a.renderPlayerSubtitleOverlay(pos, true)
 	}, 640, 360)
 
 	// Inject a finite caption for [8s, 12s] plus a zero-MediaEnd caption that
@@ -118,7 +116,7 @@ func TestBoundedCatchupArchiveOverlaySelectsStrictlyByMediaPlayhead(t *testing.T
 			ID:         1,
 			Original:   "Bounded archive caption",
 			Final:      true,
-			Timestamp:  tt.Now(),
+			Timestamp:  playerTestClock,
 			MediaStart: 8 * time.Second,
 			MediaEnd:   12 * time.Second,
 		},
@@ -126,7 +124,7 @@ func TestBoundedCatchupArchiveOverlaySelectsStrictlyByMediaPlayhead(t *testing.T
 			ID:        2,
 			Original:  "Unexpected zero MediaEnd line",
 			Final:     true,
-			Timestamp: tt.Now(),
+			Timestamp: playerTestClock,
 			MediaEnd:  0,
 		},
 	}

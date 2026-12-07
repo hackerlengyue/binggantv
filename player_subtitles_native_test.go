@@ -6,8 +6,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/egoist/mygo/ui"
-
 	"binggantv/internal/player"
 	"binggantv/internal/subtitle"
 )
@@ -40,7 +38,7 @@ func TestSubtitleLiveEmbeddedCuesKeepRenderingAfterTrim(t *testing.T) {
 	publish(batch)
 	first := &a.player.subCues[0]
 	pos := batch[limit-1].Start
-	view := ui.NewTester(func(c *ui.Context) { a.renderPlayerSubtitleOverlay(c, pos) }, 640, 420)
+	view := newUITester(t, func() { a.renderPlayerSubtitleOverlay(pos) }, 640, 420)
 	if _, ok := view.Find("initial cue"); !ok {
 		t.Fatal("initial cue did not render")
 	}

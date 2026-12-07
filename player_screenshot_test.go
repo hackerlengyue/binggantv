@@ -281,7 +281,7 @@ func TestPlayerScreenshotBusyGuardNativeFallbackAndWindowClose(t *testing.T) {
 		return nil
 	}
 
-	tt := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 1040, 620)
+	tt := newUITester(t, func() { a.playerView(nil) }, 1040, 620)
 	if _, ok := tt.Find("画面截图"); !ok {
 		t.Fatalf("missing screenshot dock button; texts=%v", tt.Texts())
 	}

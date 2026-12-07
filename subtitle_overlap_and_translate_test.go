@@ -58,8 +58,8 @@ func TestOverlappingImportedSubtitlesVisibleInBothOverlayPaths(t *testing.T) {
 			a.replacePlayerSubtitleCues(cues)
 
 			pos := time.Duration(0)
-			tt := ui.NewTester(func(c *ui.Context) {
-				a.renderPlayerSubtitleOverlay(c, pos, true)
+			tt := newUITester(t, func() {
+				a.renderPlayerSubtitleOverlay(pos, true)
 			}, 640, 360)
 
 			check := func(at time.Duration, wantPresent []string, wantAbsent []string, wantNext time.Duration, wantHasNext bool) {
@@ -151,8 +151,8 @@ func TestOverlappingImportedSubtitlesPreservePerCueTranslationIdentity(t *testin
 	})
 
 	pos := 2500 * time.Millisecond
-	tt := ui.NewTester(func(c *ui.Context) {
-		a.renderPlayerSubtitleOverlay(c, pos, true)
+	tt := newUITester(t, func() {
+		a.renderPlayerSubtitleOverlay(pos, true)
 	}, 640, 360)
 
 	// Render a second frame immediately while translations are in flight;
@@ -370,8 +370,8 @@ func TestDuplicateEmbeddedCuesKeepStableTranslationIdentityAcrossShiftAndTrim(t 
 		a.replacePlayerSubtitleCues([]subtitle.Cue{dup, dup})
 
 		pos := 5500 * time.Millisecond
-		ui.NewTester(func(c *ui.Context) {
-			a.renderPlayerSubtitleOverlay(c, pos, true)
+		newUITester(t, func() {
+			a.renderPlayerSubtitleOverlay(pos, true)
 		}, 640, 360)
 
 		// Collect both in-flight translation callbacks before applying either.
@@ -441,8 +441,8 @@ func TestDuplicateEmbeddedCuesKeepStableTranslationIdentityAcrossShiftAndTrim(t 
 		idsBefore := append([]uint64(nil), ex.ensureSubCueIDs(a.player.subCues)...)
 
 		// Trigger translation at t=500ms: both cues[0] and cues[1] dispatch.
-		ui.NewTester(func(c *ui.Context) {
-			a.renderPlayerSubtitleOverlay(c, 500*time.Millisecond, true)
+		newUITester(t, func() {
+			a.renderPlayerSubtitleOverlay(500*time.Millisecond, true)
 		}, 640, 360)
 
 		var cb0, cb1 func()
@@ -541,8 +541,8 @@ func TestDenseOverlappingCuesBoundRetryStateAndConcurrentAdmission(t *testing.T)
 	}
 	a.replacePlayerSubtitleCues(cues)
 
-	tt := ui.NewTester(func(c *ui.Context) {
-		a.renderPlayerSubtitleOverlay(c, 5*time.Second, true)
+	tt := newUITester(t, func() {
+		a.renderPlayerSubtitleOverlay(5*time.Second, true)
 	}, 640, 360)
 
 	// Immediately render a second frame while first batch is blocked.
@@ -634,8 +634,8 @@ func TestPartialTranslationKeepsSimultaneousDialogueAndPerCueWarning(t *testing.
 	})
 
 	pos := 2500 * time.Millisecond
-	tt := ui.NewTester(func(c *ui.Context) {
-		a.renderPlayerSubtitleOverlay(c, pos, true)
+	tt := newUITester(t, func() {
+		a.renderPlayerSubtitleOverlay(pos, true)
 	}, 640, 360)
 
 	// Drain Cue B's failure first, then release and drain Cue A's success.
@@ -700,13 +700,14 @@ func TestRelaySubtitleOverlaySchedulesShortCueBoundaryRepaints(t *testing.T) {
 
 	var start time.Time
 	renders := 0
-	tt := ui.NewTester(func(c *ui.Context) {
+	tt := newUITester(t, func() {
+		c := ui.Current()
 		renders++
 		if start.IsZero() {
 			start = c.Now()
 		}
 		pos := c.Now().Sub(start)
-		a.renderPlayerSubtitleOverlay(c, pos, true)
+		a.renderPlayerSubtitleOverlay(pos, true)
 	}, 640, 360)
 
 	// At t=0: before the short cue starts.
@@ -788,8 +789,8 @@ func TestSingleCueErrTranslationBusyRetriesPromptlyWithout30sCooldown(t *testing
 		{Start: 1 * time.Second, End: 10 * time.Second, Text: "Single busy cue"},
 	})
 
-	tt := ui.NewTester(func(c *ui.Context) {
-		a.renderPlayerSubtitleOverlay(c, 2*time.Second, true)
+	tt := newUITester(t, func() {
+		a.renderPlayerSubtitleOverlay(2*time.Second, true)
 	}, 640, 360)
 
 	// Drain the ErrTranslationBusy callback and verify the worker released its
@@ -905,9 +906,9 @@ func TestNativeEOFStopsSchedulingSubtitleRepaints(t *testing.T) {
 	})
 
 	renders := 0
-	tt := ui.NewTester(func(c *ui.Context) {
+	tt := newUITester(t, func() {
 		renders++
-		a.renderPlayerSubtitleOverlay(c, 5*time.Second, true)
+		a.renderPlayerSubtitleOverlay(5*time.Second, true)
 	}, 640, 360)
 
 	// While playing, the end boundary at 10s (5s ahead) schedules a c.After repaint.

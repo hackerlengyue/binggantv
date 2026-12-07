@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 
 	"binggantv/internal/dlna"
@@ -34,11 +35,11 @@ func TestPlayerChromeIdleWithoutPointer(t *testing.T) {
 	a.player.nativeActive = true
 	a.player.nativeSurf = newFakeNativePlayerSurface(backendKindAppleplayer)
 	a.player.nativeSnap.State = "buffering"
-	tt := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+	tt := newUITester(t, func() { a.playerView(nil) }, 960, 560)
 	visible := func(want bool) {
 		t.Helper()
 		if _, ok := tt.Find("静音"); ok != want {
-			t.Fatalf("dock visible=%v, want %v, time=%v, texts=%v", ok, want, tt.Now(), tt.Texts())
+			t.Fatalf("dock visible=%v, want %v, time=%v, texts=%v", ok, want, playerTestClock, tt.Texts())
 		}
 	}
 	visible(true)
@@ -50,7 +51,7 @@ func TestPlayerChromeIdleWithoutPointer(t *testing.T) {
 	visible(true)
 	tt.Advance(time.Millisecond + playerControlsFadeDuration)
 	visible(false)
-	tt.Move(260, 250)
+	tt.MoveTo(ui.Point{260, 250})
 	visible(true)
 }
 
@@ -62,7 +63,7 @@ func TestPlayerChromeHUDShortcutClosesDockPopovers(t *testing.T) {
 			a.player.loadReqID = 1
 			a.player.nativeSurf = newFakeNativePlayerSurface(backendKindAppleplayer)
 			a.player.nativeSnap.State = "playing"
-			tt := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+			tt := newUITester(t, func() { a.playerView(nil) }, 960, 560)
 			tt.Frame()
 			ex := a.playerExtra()
 			ex.videoAdjustOpen = popover == "video"
@@ -111,24 +112,24 @@ func TestPlayerChromeHoverExitAndMenu(t *testing.T) {
 	a.player.loadReqID = 1
 	a.player.nativeSurf = newFakeNativePlayerSurface(backendKindAppleplayer)
 	a.player.nativeSnap.State = "playing"
-	tt := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+	tt := newUITester(t, func() { a.playerView(nil) }, 960, 560)
 	checkHidden := func(want bool) {
 		t.Helper()
 		if a.playerExtra().chrome.hidden != want {
-			t.Fatalf("hidden=%v, want %v at %v", !want, want, tt.Now())
+			t.Fatalf("hidden=%v, want %v at %v", !want, want, playerTestClock)
 		}
 	}
 	mute, ok := tt.Find("静音")
 	if !ok {
 		t.Fatal("missing volume button")
 	}
-	tt.Move(mute.X+mute.W/2, mute.Y+mute.H/2)
+	tt.MoveTo(ui.Point{mute.X + mute.W/2, mute.Y + mute.H/2})
 	tt.Advance(2 * playerControlsIdleTimeout)
 	checkHidden(false)
 	if !a.player.volumePopoverOpen {
 		t.Fatal("volume capsule did not open")
 	}
-	tt.Move(-5, -5)
+	tt.MoveTo(ui.Point{-5, -5})
 	tt.Advance(playerControlsExitDelay - time.Millisecond)
 	checkHidden(false)
 	tt.Advance(time.Millisecond + playerControlsFadeDuration)
@@ -136,14 +137,14 @@ func TestPlayerChromeHoverExitAndMenu(t *testing.T) {
 	if a.player.volumePopoverOpen {
 		t.Fatal("volume capsule retained hover outside window")
 	}
-	tt.Move(300, 240)
+	tt.MoveTo(ui.Point{300, 240})
 	checkHidden(false)
 	tt.Advance(playerControlsIdleTimeout - time.Millisecond)
 	checkHidden(false)
 	tt.Advance(time.Millisecond + playerControlsFadeDuration)
 	checkHidden(true)
-	tt.Move(320, 240)
-	tt.RightClickAt(320, 240)
+	tt.MoveTo(ui.Point{320, 240})
+	tt.RightClickAt(ui.Point{320, 240})
 	if len(tt.Menu()) == 0 {
 		t.Fatal("canvas menu did not open")
 	}
@@ -155,7 +156,7 @@ func TestPlayerChromeHoverExitAndMenu(t *testing.T) {
 	}
 	tt.Advance(playerControlsIdleTimeout + playerControlsFadeDuration)
 	checkHidden(true)
-	tt.Move(380, 15)
+	tt.MoveTo(ui.Point{380, 15})
 	tt.Advance(2 * playerControlsIdleTimeout)
 	checkHidden(false)
 	tt.SetWindowActive(false)
@@ -164,7 +165,7 @@ func TestPlayerChromeHoverExitAndMenu(t *testing.T) {
 
 	// Keep the pointer stationary on the canvas while focus leaves and returns.
 	tt.SetWindowActive(true)
-	tt.Move(380, 240)
+	tt.MoveTo(ui.Point{380, 240})
 	tt.SetWindowActive(false)
 	tt.Advance(playerControlsExitDelay + playerControlsFadeDuration)
 	checkHidden(true)
@@ -223,7 +224,7 @@ func TestPlayerRelayChromeRestoredWhenOwnershipEnds(t *testing.T) {
 			a.player.nativeSurf = &recordingChromeSurface{fakeNativePlayerSurface: newFakeNativePlayerSurface(backendKindAppleplayer)}
 			a.player.nativeActive = true
 			a.player.nativeSnap.State = "paused"
-			ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+			newUITester(t, func() { a.playerView(nil) }, 960, 560)
 		}},
 		{"player close", func(a *app) { a.closePlayerSession() }},
 		{"relay teardown", func(a *app) { a.closeActiveVideosAndRelays() }},
@@ -263,7 +264,7 @@ func TestPlayerChromePlaybackTransitions(t *testing.T) {
 	a.player.loadReqID = 1
 	a.player.playing, a.player.nativeActive, a.player.sessionActive = true, true, true
 	a.player.nativeSnap.State = "playing"
-	tt := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+	tt := newUITester(t, func() { a.playerView(nil) }, 960, 560)
 	waitIdle := func() {
 		t.Helper()
 		tt.Advance(playerControlsIdleTimeout + playerControlsFadeDuration)
@@ -348,20 +349,20 @@ func TestPlayerChromeExitDuringSeek(t *testing.T) {
 	a.player.nativeSurf = newFakeNativePlayerSurface(backendKindAppleplayer)
 	a.player.nativeSnap.State = "playing"
 	a.player.nativeSnap.DurationSec = 300
-	tt := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+	tt := newUITester(t, func() { a.playerView(nil) }, 960, 560)
 	seek, ok := tt.Find("播放进度")
 	if !ok {
 		t.Fatal("missing seek slider")
 	}
 	x, y := seek.X+seek.W/2, seek.Y+seek.H/2
-	tt.Move(x, y)
-	tt.PressButton(0, x, y)
-	tt.Move(-8, y)
+	tt.MoveTo(ui.Point{x, y})
+	tt.PressButton(ui.Point{x, y}, 0, 1)
+	tt.MoveTo(ui.Point{-8, y})
 	tt.Advance(playerControlsIdleTimeout + playerControlsFadeDuration)
 	if !a.playerExtra().seekDragging || a.playerExtra().chrome.hidden {
 		t.Fatal("seek drag lost chrome outside window")
 	}
-	tt.ReleaseButton(0, -8, y)
+	tt.ReleaseButton(ui.Point{-8, y}, 0)
 	tt.Advance(playerControlsExitDelay + playerControlsFadeDuration)
 	if !a.playerExtra().chrome.hidden {
 		t.Fatal("release outside did not use short exit deadline")
@@ -386,7 +387,7 @@ func TestPlayerSubtitleOffsetOverlayAndReset(t *testing.T) {
 	now := time.Date(2026, 12, 3, 21, 0, 0, 0, time.UTC)
 
 	// At 4.4s with 0ms offset, neither cue is active.
-	tt := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+	tt := newUITester(t, func() { a.playerView(nil) }, 960, 560)
 	if tt.HasText("cue-late") || tt.HasText("cue-early") {
 		t.Fatalf("expected no active cue at 4.4s with 0ms offset; texts=%v", tt.Texts())
 	}
@@ -412,8 +413,8 @@ func TestPlayerSubtitleOffsetOverlayAndReset(t *testing.T) {
 	checkOverlay := func(name, text string) {
 		t.Helper()
 		pos := 4400 * time.Millisecond
-		tester := ui.NewTester(func(c *ui.Context) {
-			a.renderPlayerSubtitleOverlay(c, pos, true)
+		tester := newUITester(t, func() {
+			a.renderPlayerSubtitleOverlay(pos, true)
 		}, 640, 360)
 		if tester.HasText(text) {
 			t.Errorf("%s advanced the cue at 4.4s: %v", name, tester.Texts())
@@ -436,10 +437,10 @@ func TestPlayerSubtitleOffsetOverlayAndReset(t *testing.T) {
 
 	a.player.isLocalFile = false
 	a.player.subLiveLines = nil
-	ttLive := ui.NewTester(func(c *ui.Context) {
-		a.renderPlayerSubtitleOverlay(c, 0, true)
+	ttLive := newUITester(t, func() {
+		a.renderPlayerSubtitleOverlay(0, true)
 	}, 640, 360)
-	a.player.subLiveLines = []subtitle.LiveSubtitleLine{{Original: "live caption", Timestamp: ttLive.Now()}}
+	a.player.subLiveLines = []subtitle.LiveSubtitleLine{{Original: "live caption", Timestamp: playerTestClock}}
 	ttLive.Frame()
 	if ttLive.HasText("live caption") {
 		t.Fatal("live caption appeared before its positive delay elapsed")
@@ -504,8 +505,8 @@ func TestPlayerSleepTimerLifecycleAndExpiry(t *testing.T) {
 		t.Fatalf("initial wake locks = %d, want 1", system.awake)
 	}
 
-	tt := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
-	base := tt.Now()
+	tt := newUITester(t, func() { a.playerView(nil) }, 960, 560)
+	base := playerTestClock
 	a.setPlayerSleepTimer(15*time.Minute, base)
 	if !a.playerSleepTimerActive() {
 		t.Fatal("sleep timer should be active after setPlayerSleepTimer")
@@ -516,7 +517,7 @@ func TestPlayerSleepTimerLifecycleAndExpiry(t *testing.T) {
 	}
 
 	// Canvas right-click menu exposes the active sleep timer submenu.
-	tt.RightClickAt(320, 240)
+	tt.RightClickAt(ui.Point{320, 240})
 	foundSleepMenu := false
 	for _, item := range tt.Menu() {
 		if strings.HasPrefix(item, "定时关闭") {
@@ -681,7 +682,7 @@ func TestPlayerSubtitleMenuClearsOffsetOnSourceOrTrackChange(t *testing.T) {
 			}
 			a.adjustPlayerSubtitleOffset(500, time.Now())
 
-			tt := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+			tt := newUITester(t, func() { a.playerView(nil) }, 960, 560)
 			if err := tt.Click("字幕设置"); err != nil {
 				t.Fatal(err)
 			}
@@ -718,7 +719,7 @@ func TestPlayerSubtitleOffsetLibmpvReplayFallback(t *testing.T) {
 		t.Fatal("replay did not arm fallback after terminal EOF")
 	}
 	ex.libmpvReplayAt = time.Now().Add(-time.Second)
-	ui.NewTester(func(c *ui.Context) { a.updateNativePlaybackWatchdogs(c, ex, 60*time.Second) }, 100, 100)
+	newUITester(t, func() { a.updateNativePlaybackWatchdogs(ex, 60*time.Second) }, 100, 100)
 	if a.player.loadReqID != 2 || a.player.pendingSeek != nil || !a.player.appliedResume {
 		t.Fatalf("replay did not reload from the beginning: request %d, seek %v, applied resume %v",
 			a.player.loadReqID, a.player.pendingSeek, a.player.appliedResume)
@@ -759,10 +760,11 @@ func TestPlayerSubtitleOffsetNativeEmbedded(t *testing.T) {
 		t.Fatal("embedded offset controls are enabled on a backend without a delay setter")
 	}
 	a.player.subOffsetMs = 500
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Box(c).Fill().ContextMenu(func(m *ui.Menu) { a.buildPlayerSubtitleOffsetSubmenu(m, c.Now()) })
+	tt := newUITester(t, func() {
+		c := ui.Current()
+		ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill)).ContextMenu(func(m *ui.Menu) { a.buildPlayerSubtitleOffsetSubmenu(m, c.Now()) })
 	}, 480, 300)
-	tt.RightClickAt(120, 100)
+	tt.RightClickAt(ui.Point{120, 100})
 	if err := tt.ChooseMenuItem("字幕偏移", "此播放器不支持内嵌字幕偏移"); err == nil || !strings.Contains(err.Error(), "disabled") {
 		t.Fatalf("expected a disabled explanation for the native track, got %v", err)
 	}
@@ -772,7 +774,7 @@ func TestPlayerSubtitleOffsetNativeEmbedded(t *testing.T) {
 		t.Fatal("a Go-rendered sidecar should still have offset controls")
 	}
 	tt.CloseMenu()
-	tt.RightClickAt(120, 100)
+	tt.RightClickAt(ui.Point{120, 100})
 	if !slices.Contains(tt.Menu(), "字幕偏移 (+0.5s)") {
 		t.Fatalf("available offset submenu has no current value: %v", tt.Menu())
 	}
@@ -1122,13 +1124,14 @@ func TestPlayerArabicOffsetAndSleepLabels(t *testing.T) {
 		t.Fatalf("Arabic mini sleep pill = (%q, %q)", label, countdown)
 	}
 	tr := i18n.Translator(a.settings.language)
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Box(c).Fill().ContextMenu(func(m *ui.Menu) {
+	tt := newUITester(t, func() {
+		c := ui.Current()
+		ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill)).ContextMenu(func(m *ui.Menu) {
 			a.buildPlayerSubtitleOffsetSubmenu(m, c.Now())
 			a.buildPlayerSleepTimerSubmenu(m, c.Now())
 		})
 	}, 480, 300)
-	a.setPlayerSleepTimer(15*time.Minute, tt.Now())
+	a.setPlayerSleepTimer(15*time.Minute, playerTestClock)
 	defer a.clearPlayerSleepTimer()
 	sleepMenu := tr("定时关闭") + localeColon(a.settings.language) + token
 	// Drive each real menu action by its full label, including the isolate marks.
@@ -1137,7 +1140,7 @@ func TestPlayerArabicOffsetAndSleepLabels(t *testing.T) {
 		ms    int
 	}{{"-0.5s", -500}, {"+0.5s", 500}, {"-0.1s", -100}, {"+0.1s", 100}} {
 		a.player.subOffsetMs = 500
-		tt.RightClickAt(120, 100)
+		tt.RightClickAt(ui.Point{120, 100})
 		if !slices.Contains(tt.Menu(), sleepMenu) {
 			t.Fatalf("Arabic context menu is missing %q: %q", sleepMenu, tt.Menu())
 		}
@@ -1206,14 +1209,14 @@ func TestPlayerRoutesDrawerSpeedTestAndLatencyBadges(t *testing.T) {
 			}
 		}
 	}
-	tt := ui.NewTester(func(c *ui.Context) { a.renderPlayerRoutesDrawer(c, routes) }, 360, 480)
+	tt := newUITester(t, func() { a.renderPlayerRoutesDrawer(routes) }, 360, 480)
 	testAll := func() {
 		t.Helper()
 		btn, ok := tt.Find("全部测速")
 		if !ok {
 			t.Fatalf("routes drawer is missing the Test All button: %v", tt.Texts())
 		}
-		tt.ClickAt(btn.X+btn.W/2, btn.Y+btn.H/2)
+		tt.ClickAt(ui.Point{btn.X + btn.W/2, btn.Y + btn.H/2})
 	}
 	testAll()
 	waitForProbes()
@@ -1349,8 +1352,8 @@ func TestPlayerEPGCompanionEscapeClearsThenCloses(t *testing.T) {
 	a := newTestAppWithStore(t)
 	closed := 0
 	ex := a.playerExtra()
-	tt := ui.NewTester(func(c *ui.Context) { a.playerEPGWindowView(c, func() { closed++ }) }, 550, 620)
-	now := tt.Now()
+	tt := newUITester(t, func() { a.playerEPGWindowView(func() { closed++ }) }, 550, 620)
+	now := playerTestClock
 	a.player.epgResult = &epg.LookupResult{Programs: []epg.Programme{
 		{Title: "News", Start: now.Add(-time.Minute), Stop: now.Add(time.Hour)},
 	}}
@@ -1360,7 +1363,7 @@ func TestPlayerEPGCompanionEscapeClearsThenCloses(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Key(0, ui.KeyEscape)
-	tt.KeyRepeat(0, ui.KeyEscape)
+	tt.Key(0, ui.KeyEscape)
 	if ex.epgSearchQuery != "" || closed != 0 {
 		t.Fatalf("after first Escape and repeat: search=%q closes=%d", ex.epgSearchQuery, closed)
 	}
@@ -1373,8 +1376,8 @@ func TestPlayerEPGCompanionEscapeClearsThenCloses(t *testing.T) {
 func TestPlayerSleepTimerRearmedOnWakeAndExpiresOnRender(t *testing.T) {
 	a, system := newDesktopMediaPowerTestApp(t)
 	s := a.desktopMediaPower()
-	view := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 720, 420)
-	now := view.Now()
+	view := newUITester(t, func() { a.playerView(nil) }, 720, 420)
+	now := playerTestClock
 	s.hooks.now = func() time.Time { return now }
 
 	a.setPlayerSleepTimer(30*time.Minute, now)

@@ -472,8 +472,8 @@ func TestChannelZapTimeoutRespectsGuardsAndReportsSwitch(t *testing.T) {
 		ex := a.playerExtra()
 		ex.channelZap.AppendDigit('2', base)
 		var switched bool
-		tester := ui.NewTester(func(c *ui.Context) {
-			switched = a.stepPlayerSessionControls(c, ex, base.Add(playerChannelZapCommitDelay), allowed) || switched
+		tester := newUITester(t, func() {
+			switched = a.stepPlayerSessionControls(ex, base.Add(playerChannelZapCommitDelay), allowed) || switched
 		}, 100, 100)
 		tester.Frame()
 		if switched != allowed || ex.channelZap.Active() || ((a.player.playlistIdx == 1) != allowed) {
@@ -517,8 +517,8 @@ func TestLoopSingleHandlesOneTerminalEOFAndEnablesWhenDurationArrives(t *testing
 	ex := a.playerExtra()
 	a.player.nativeSnap.State = "ended"
 	now := time.Now()
-	tester := ui.NewTester(func(c *ui.Context) {
-		a.stepPlayerSessionControls(c, ex, now, false)
+	tester := newUITester(t, func() {
+		a.stepPlayerSessionControls(ex, now, false)
 	}, 100, 100)
 	tester.Frame()
 	if !surf.playing || ex.libmpvReplayPendingReqID != a.player.loadReqID {
@@ -556,7 +556,7 @@ func TestPlayerGearLoopMenuVisibility(t *testing.T) {
 			if tc.catchup {
 				a.player.lookback = &player.LookBackSession{}
 			}
-			tt := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+			tt := newUITester(t, func() { a.playerView(nil) }, 960, 560)
 			if err := tt.Click("播放设置"); err != nil {
 				t.Fatal(err)
 			}
@@ -608,8 +608,8 @@ func TestPlayerLoopListHandlesEOF(t *testing.T) {
 			}
 			now := time.Unix(100, 0)
 			switches := 0
-			tester := ui.NewTester(func(c *ui.Context) {
-				if a.stepPlayerSessionControls(c, ex, now, false) {
+			tester := newUITester(t, func() {
+				if a.stepPlayerSessionControls(ex, now, false) {
 					switches++
 				}
 			}, 100, 100)
@@ -648,8 +648,8 @@ func TestPlayerABLoopRelaySeeksBackAtBoundary(t *testing.T) {
 	now := time.Unix(100, 0)
 	beforeEnd := end - time.Millisecond
 	video.Seek(beforeEnd)
-	tester := ui.NewTester(func(c *ui.Context) {
-		if a.stepPlayerSessionControls(c, ex, now, false) {
+	tester := newUITester(t, func() {
+		if a.stepPlayerSessionControls(ex, now, false) {
 			t.Error("an A-B loop tick switched channels")
 		}
 	}, 100, 100)
@@ -753,9 +753,9 @@ func TestPlayerEnterShortcutOnlyClaimsActiveModes(t *testing.T) {
 	a.player.channel.EnsureKey()
 	ex := a.playerExtra()
 	fallback := 0
-	tt := ui.NewTester(func(c *ui.Context) {
-		a.playerView(c, nil)
-		c.OnShortcut(0, ui.KeyEnter, func() { fallback++ })
+	tt := newUITester(t, func() {
+		a.playerView(nil)
+		ui.Shortcut(0, ui.KeyEnter, func() { fallback++ })
 	}, 960, 540)
 	tt.Frame()
 	tt.Key(0, ui.KeyEnter)
@@ -763,7 +763,7 @@ func TestPlayerEnterShortcutOnlyClaimsActiveModes(t *testing.T) {
 		t.Fatal("idle player swallowed Enter")
 	}
 
-	ex.channelZap.AppendDigit('9', tt.Now())
+	ex.channelZap.AppendDigit('9', playerTestClock)
 	tt.Frame()
 	tt.Key(0, ui.KeyEnter)
 	if ex.channelZap.Active() || ex.channelZapError == "" || fallback != 1 {
@@ -820,7 +820,7 @@ func TestPlayerVideoAdjustShieldsCanvasAndDismissesOnOutsideDoubleClick(t *testi
 	a.player.nativeSurf = &fakeNativePlayerSurface{}
 	a.player.drawerOpen = true
 	ex := a.playerExtra()
-	tt := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 600)
+	tt := newUITester(t, func() { a.playerView(nil) }, 960, 600)
 	tt.Key(ui.Shift, ui.KeyC)
 	if !ex.videoAdjustOpen || a.player.drawerOpen {
 		t.Fatal("Shift+C did not open video adjustment and close the drawer")
@@ -831,20 +831,20 @@ func TestPlayerVideoAdjustShieldsCanvasAndDismissesOnOutsideDoubleClick(t *testi
 		t.Fatal("video adjustment card did not render")
 	}
 	x, y := title.X+4, title.Y-3
-	tt.RightClickAt(x, y)
+	tt.RightClickAt(ui.Point{x, y})
 	if tt.HasText("复制播放地址") {
 		t.Fatal("secondary press on video adjustment opened the canvas menu")
 	}
-	tt.ClickAt(x, y)
+	tt.ClickAt(ui.Point{x, y})
 	if !ex.videoAdjustOpen || a.player.fullScreen {
 		t.Fatal("press on video adjustment reached the canvas")
 	}
 
-	tt.ClickAt(100, 200)
+	tt.ClickAt(ui.Point{100, 200})
 	if ex.videoAdjustOpen {
 		t.Fatal("outside click did not dismiss video adjustment")
 	}
-	tt.ClickAt(100, 200)
+	tt.ClickAt(ui.Point{100, 200})
 	if a.player.fullScreen {
 		t.Fatal("the double click that dismissed video adjustment toggled fullscreen")
 	}

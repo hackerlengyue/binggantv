@@ -76,7 +76,7 @@ func TestPlayerVODProgressUsesPageDurationForSaveAndResume(t *testing.T) {
 			if a.player.video != nil {
 				a.player.video.Seek(0)
 			}
-			ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+			newUITester(t, func() { a.playerView(nil) }, 960, 560)
 			if got := seekPosition(); got != 33*time.Second || !a.player.appliedResume {
 				t.Fatalf("resume seek = %v, applied = %v", got, a.player.appliedResume)
 			}
@@ -130,7 +130,7 @@ func TestPlayerForwardSeekReleasesAtEarlierKeyframe(t *testing.T) {
 		{Start: keyframe, End: keyframe + time.Second, Text: "Keyframe caption"},
 		{Start: target, End: target + 3*time.Second, Text: "Pending target caption"},
 	})
-	view := ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+	view := newUITester(t, func() { a.playerView(nil) }, 960, 560)
 	a.queuePlayerSeek(target)
 	seek := a.player.pendingSeek
 	a.applyPlayerSeek(seek, a.effectivePlayerDuration())
@@ -138,8 +138,8 @@ func TestPlayerForwardSeekReleasesAtEarlierKeyframe(t *testing.T) {
 		t.Fatalf("applied seek has no grace deadline: %+v", seek)
 	}
 
-	seek.appliedAt = view.Now()
-	if got := a.currentPlayerPositionAt(view.Now().Add(playerSeekKeyframeGrace)); got != target || a.player.pendingSeek != seek {
+	seek.appliedAt = playerTestClock
+	if got := a.currentPlayerPositionAt(playerTestClock.Add(playerSeekKeyframeGrace)); got != target || a.player.pendingSeek != seek {
 		t.Fatalf("stale pre-seek position replaced pending target: position=%v, seek=%+v", got, a.player.pendingSeek)
 	}
 	a.player.nativeSnap.PositionSec = keyframe.Seconds()
@@ -219,7 +219,7 @@ func TestPlayerFusionAudioRecoveryKeepsVODPositionWithoutRecording(t *testing.T)
 			a.player.video, a.player.videoReqID = vp, reqID
 			if relayExit {
 				a.player.fusionAudioRelaySess = exitedFusionAudioRelay(t)
-				ui.NewTester(func(c *ui.Context) { a.playerView(c, nil) }, 960, 560)
+				newUITester(t, func() { a.playerView(nil) }, 960, 560)
 			} else {
 				a.failFusionAudioPlayback(reqID, "融合音轨播放失败", errors.New("decoder failed"))
 			}
@@ -324,8 +324,8 @@ func TestPlayerSniffedVODSeekableAndNotMisclassifiedAsLive(t *testing.T) {
 			t.Fatalf("effectivePlayerDuration = %v, want 185s", got)
 		}
 
-		view := ui.NewTester(func(c *ui.Context) {
-			a.playerView(c, nil)
+		view := newUITester(t, func() {
+			a.playerView(nil)
 		}, 960, 600)
 		view.Frame()
 		if !view.HasText("播放进度") {
@@ -353,8 +353,8 @@ func TestPlayerSniffedVODSeekableAndNotMisclassifiedAsLive(t *testing.T) {
 			t.Fatal("expected explicit VOD channel without duration to still report finite")
 		}
 
-		view := ui.NewTester(func(c *ui.Context) {
-			a.playerView(c, nil)
+		view := newUITester(t, func() {
+			a.playerView(nil)
 		}, 960, 600)
 		view.Frame()
 		if !view.HasText("点播") {

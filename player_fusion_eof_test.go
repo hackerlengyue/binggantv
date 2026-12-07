@@ -128,8 +128,8 @@ func TestPlayerFusionEOFPausesCompanionAudioAndReplayRestartsBoth(t *testing.T) 
 	}
 
 	now := time.Unix(1000, 0)
-	tester := ui.NewTester(func(c *ui.Context) {
-		a.stepPlayerSessionControls(c, ex, now, false)
+	tester := newUITester(t, func() {
+		a.stepPlayerSessionControls(ex, now, false)
 		if a.player.fusionEngine != nil && a.player.playing {
 			a.player.fusionEngine.Step()
 		}
@@ -181,8 +181,8 @@ func TestPlayerFusionSeekBackFromEOFResumesCompanionAudioWhenPlaying(t *testing.
 
 	vp.Seek(videoDur)
 	ap.Seek(11 * time.Second)
-	tester := ui.NewTester(func(c *ui.Context) {
-		a.stepPlayerSessionControls(c, ex, time.Unix(2000, 0), false)
+	tester := newUITester(t, func() {
+		a.stepPlayerSessionControls(ex, time.Unix(2000, 0), false)
 	}, 120, 120)
 	tester.Frame()
 	if ap.Playing() {
@@ -232,8 +232,8 @@ func TestPlayerFusionSingleLoopWrapsBothTracks(t *testing.T) {
 	vp.Seek(videoDur)
 	ap.Seek(12 * time.Second)
 
-	tester := ui.NewTester(func(c *ui.Context) {
-		a.stepPlayerSessionControls(c, ex, time.Unix(3000, 0), false)
+	tester := newUITester(t, func() {
+		a.stepPlayerSessionControls(ex, time.Unix(3000, 0), false)
 		if a.player.fusionEngine != nil && a.player.playing {
 			a.player.fusionEngine.Step()
 		}
@@ -510,8 +510,8 @@ func TestPlayerFusionShorterCompanionAudioResumesOnABWrapAndBackwardSeek(t *test
 		}
 
 		playCalls := spyResumeVideoPlayer(t)
-		tester := ui.NewTester(func(c *ui.Context) {
-			a.stepPlayerSessionControls(c, ex, time.Unix(4000, 0), false)
+		tester := newUITester(t, func() {
+			a.stepPlayerSessionControls(ex, time.Unix(4000, 0), false)
 		}, 120, 120)
 		tester.Frame()
 
@@ -539,8 +539,8 @@ func TestPlayerFusionShorterCompanionAudioResumesOnABWrapAndBackwardSeek(t *test
 		ap.Seek(audioDur)
 
 		playCalls := spyResumeVideoPlayer(t)
-		tester := ui.NewTester(func(c *ui.Context) {
-			a.stepPlayerSessionControls(c, ex, time.Unix(4100, 0), false)
+		tester := newUITester(t, func() {
+			a.stepPlayerSessionControls(ex, time.Unix(4100, 0), false)
 		}, 120, 120)
 		tester.Frame()
 
@@ -666,8 +666,8 @@ func TestPlayerFusionShorterCompanionAudioResumesOnABWrapAndBackwardSeek(t *test
 		a.player.pendingSeek = nil
 		vp.Seek(10 * time.Second)
 		ap.Seek(audioDur - time.Millisecond)
-		tester := ui.NewTester(func(c *ui.Context) {
-			a.stepPlayerSessionControls(c, ex, time.Unix(4200, 0), false)
+		tester := newUITester(t, func() {
+			a.stepPlayerSessionControls(ex, time.Unix(4200, 0), false)
 		}, 120, 120)
 		tester.Frame()
 		if playCalls[ap] != 2 {
