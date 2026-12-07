@@ -215,6 +215,9 @@ func (a *app) toggleSplitPauseOthersOnZoom(s *splitWindowState) {
 		return
 	}
 	s.pauseOthersOnZoom = !s.pauseOthersOnZoom
+	// Every path republishes, including the unzoomed toggle and the pause-on
+	// path: the zoom bar's chip and the Settings readout follow the signal.
+	defer a.publishUI(changeSplitLayout | changeSplitTiles)
 	if s.zoomedSlot < 0 {
 		return
 	}
@@ -229,7 +232,6 @@ func (a *app) toggleSplitPauseOthersOnZoom(s *splitWindowState) {
 		a.muteMainPlayerForSplit()
 	}
 	a.applySplitAudioFocus()
-	a.publishUI(changeSplitLayout | changeSplitTiles)
 }
 
 // mountSplitZoomBar mounts the floating smoked-glass pill over a zoomed tile: return-to-grid,

@@ -1178,6 +1178,11 @@ func (a *app) renderScanToolBody(w *windowSignals, standalone bool) {
 	}, nil)
 	showAudio := func() bool { return !compact() && (winW() <= 0 || winW() >= 720) && hasAudio.Get() }
 
+	// The enhanced-mode box follows the canonical mode through its projection:
+	// a detached signal would keep showing the value it was built with.
+	enhanced := ui.NewSignal(a.scanMode == 1)
+	ui.Watch(sc.mode.Get, func(mode, _ int) { enhanced.Set(mode == 1) })
+
 	ui.Shortcut(ui.Cmd, ui.KeyEnter, func() {
 		if formDisabled() {
 			return
@@ -1326,12 +1331,12 @@ func (a *app) renderScanToolBody(w *windowSignals, standalone bool) {
 						return s.Grow(1)
 					}))
 					ui.Row().Style(s.Gap(12), s.Wrap(true)).Children(func() {
-						ui.Field("并发数", func() {
+						ui.Field(i18n.TForLang(w.appearance.resolvedLang.Peek(), "并发数"), func() {
 							lobeNumberInput(sc.concurrency, 1, 99, 1, formDisabled, func(v float64) {
 								a.scanConcurrency = v
 							})
 						}).Style(s.MinWidth(0))
-						ui.Field("超时（秒）", func() {
+						ui.Field(i18n.TForLang(w.appearance.resolvedLang.Peek(), "超时（秒）"), func() {
 							lobeNumberInput(sc.timeout, 1, 99, 1, formDisabled, func(v float64) {
 								a.scanTimeout = v
 							})
@@ -1339,7 +1344,6 @@ func (a *app) renderScanToolBody(w *windowSignals, standalone bool) {
 					})
 				})
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-					enhanced := ui.NewSignal(a.scanMode == 1)
 					label := tr("增强模式（支持组播/RTSP 探测与分辨率/编码识别）")
 					cb := choice.Checkbox(enhanced, staticStr(""), choice.CheckboxProps{}).
 						Label(label).Disabled(formDisabled).Style(s.NoShrink(true))
@@ -1350,6 +1354,7 @@ func (a *app) renderScanToolBody(w *windowSignals, standalone bool) {
 						if enhanced.Peek() {
 							a.scanMode = 1
 						}
+						sc.mode.Set(a.scanMode)
 					})
 				})
 			})

@@ -2004,9 +2004,8 @@ func (a *app) browserNewTabFocusAddress(st *browserWindowState) {
 		st.mu.Lock()
 		st.addressFocus = tab.id
 		st.mu.Unlock()
-		if rt := st.mountedUI(); rt != nil {
-			rt.requestAddressFocus()
-		}
+		// The toolbar remakes on the active tab, and its address field reads
+		// st.addressFocus as it mounts: that is the focus request.
 	}
 }
 
@@ -4654,11 +4653,15 @@ func (a *app) browserApplyUserAgent(st *browserWindowState, tab *browserTab, pre
 	if preset == browser.UAPresetCustom {
 		cleaned, err := browser.ValidateCustomUA(custom)
 		if err != nil {
+			text := browserUAValidationErrorText(a.settings.language, err)
 			st.mu.Lock()
-			st.uaDraftErr = browserUAValidationErrorText(a.settings.language, err)
+			st.uaDraftErr = text
 			st.mu.Unlock()
+			// Only the message is projected: republishing the whole session
+			// would restore the draft text and the tab-only choice from the
+			// state before the user's edit.
 			if rt := st.mountedUI(); rt != nil {
-				rt.setUASession(st)
+				setSignal(rt.uaDraftErr, text)
 			}
 			return err
 		}
@@ -7106,8 +7109,7 @@ type browserUI struct {
 	uaDraftErr          *ui.Signal[string]
 	uaDraftTabOnly      *ui.Signal[bool]
 
-	addressFocusReq *ui.Signal[uint64]
-	catalogRev      *ui.Signal[uint64]
+	catalogRev *ui.Signal[uint64]
 	// uaRev advances when the UA switcher's effective state may have changed, so
 	// bindings that read the tab's preset follow an applied User-Agent.
 	uaRev *ui.Signal[uint64]
@@ -7238,7 +7240,6 @@ func (a *app) newBrowserUI(w *windowSignals, st *browserWindowState, tr func(str
 		uaDraftCustom:       ui.NewSignal(uaDraftCustom),
 		uaDraftErr:          ui.NewSignal(uaDraftErr),
 		uaDraftTabOnly:      ui.NewSignal(uaDraftTabOnly),
-		addressFocusReq:     ui.NewSignal[uint64](0),
 		catalogRev:          ui.NewSignal[uint64](0),
 		uaRev:               ui.NewSignal[uint64](0),
 		alive:               true,
@@ -7320,10 +7321,6 @@ func (rt *browserUI) setUASession(st *browserWindowState) {
 	setSignal(rt.uaDraftTabOnly, tabOnly)
 }
 
-func (rt *browserUI) requestAddressFocus() {
-	rt.addressFocusReq.Set(rt.addressFocusReq.Peek() + 1)
-}
-
 // ensureTabUI creates a tab's signal projection before a handler makes the tab
 // active, so the toolbar remount that follows never finds it missing.
 func (rt *browserUI) ensureTabUI(tab *browserTab) {
@@ -7388,12 +7385,22 @@ func sameBrowserWebViews(a, b []browserWebViewItem) bool {
 	return true
 }
 
+// sameBrowserSnifferCards compares the cards by identity and by every field the
+// drawer renders: the collector may enrich a stream in place under the same
+// key (resolution, media mode, duration, a separate audio track), and that
+// update must still reach the card.
 func sameBrowserSnifferCards(a, b []browserSnifferCard) bool {
 	if len(a) != len(b) {
 		return false
 	}
 	for i := range a {
 		if a[i].key != b[i].key {
+			return false
+		}
+		x, y := a[i].stream, b[i].stream
+		if x.Quality != y.Quality || x.MediaMode != y.MediaMode ||
+			x.DurationSec != y.DurationSec || x.AudioURL != y.AudioURL ||
+			x.Format != y.Format || x.Kind != y.Kind || x.URL != y.URL {
 			return false
 		}
 	}
@@ -7489,6 +7496,17 @@ func (rt *browserUI) sync() {
 			stopped: tab.stopped,
 			zoom:    browserTabZoomLocked(tab), viewGen: tab.viewGen, webView: tab.webView,
 		})
+	}
+	// Drop the projections of closed tabs: without this the map keeps a
+	// signal set for every tab the window ever opened.
+	openTabs := make(map[string]struct{}, len(snaps))
+	for _, snap := range snaps {
+		openTabs[snap.tab.id] = struct{}{}
+	}
+	for id := range rt.tabUIs {
+		if _, ok := openTabs[id]; !ok {
+			delete(rt.tabUIs, id)
+		}
 	}
 	var activeTab *browserTab
 	for _, tab := range st.tabs {
@@ -8451,7 +8469,12 @@ func (rt *browserUI) renderContent() {
 			tabUI := rt.tabUIs[rt.w.browser.activeTabID.Get()]
 			return tabUI != nil && strings.TrimSpace(tabUI.pageURL.Get()) != "" && !tabUI.hasView.Get()
 		}, func() {
-			rt.renderPreviewCard()
+			// Key the card on the tab: switching between two headless tabs
+			// keeps the Show body mounted, so without this remount the card
+			// would keep showing, and retrying, the tab it was built for.
+			ui.DynamicOn(func() string { return rt.w.browser.activeTabID.Get() }, func(string) {
+				rt.renderPreviewCard()
+			})
 		})
 	})
 }
@@ -9294,11 +9317,17 @@ func (tab *browserTab) snifferDrawerChannelKey(i int, lang i18n.Lang) string {
 func (rt *browserUI) renderSnifferDrawer() {
 	st := rt.st
 	tr := rt.tr
-	tabUI, tab := rt.activeTabUI()
-	if tabUI == nil || tab == nil {
+	tabUI, _ := rt.activeTabUI()
+	if tabUI == nil {
 		return
 	}
-	onStartPage := func() bool { return strings.TrimSpace(tabUI.pageURL.Get()) == "" }
+	// The drawer outlives tab switches: resolve the active tab inside the
+	// binding so "立即嗅探" follows a start-page tab of any tab, not the one
+	// that was active when the drawer mounted.
+	onStartPage := func() bool {
+		active := rt.tabUIs[rt.w.browser.activeTabID.Get()]
+		return active == nil || strings.TrimSpace(active.pageURL.Get()) == ""
+	}
 	ui.Box().Style(s.Width(1), s.AlignSelf(s.Stretch), s.NoShrink(true),
 		theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.Border) }))
 	ui.Column().Key("bw-sniffer-drawer").Style(
@@ -9336,6 +9365,10 @@ func (rt *browserUI) renderSnifferDrawer() {
 						st.snifferFilter = key
 						st.mu.Unlock()
 						st.wakeBrowserSniffer()
+						// Republish the collections so the drawer re-filters the
+						// streams it already holds: a filter change shows its
+						// result at once, without waiting for new captures.
+						st.publishBrowser(changeBrowserCollections)
 					})
 				}
 			})
@@ -9700,11 +9733,18 @@ func (rt *browserUI) renderUAPopoverBody() {
 				in.Disabled(func() bool { return !prefsReady() })
 				in.AutoFocus()
 				in.OnChange(func() {
+					// Keep the canonical draft with the text: a validation
+					// error republishes the session, and must not restore the
+					// stale draft over what the user is typing.
+					draft := rt.uaDraftCustom.Peek()
+					st.mu.Lock()
+					st.uaDraftCustom = draft
+					if st.uaDraftErr != "" {
+						st.uaDraftErr = ""
+					}
+					st.mu.Unlock()
 					if rt.uaDraftErr.Peek() != "" {
 						rt.uaDraftErr.Set("")
-						st.mu.Lock()
-						st.uaDraftErr = ""
-						st.mu.Unlock()
 					}
 				})
 				in.OnSubmit(func() {
@@ -9736,8 +9776,16 @@ func (rt *browserUI) renderUAPopoverBody() {
 
 		layout.Divider(layout.DividerProps{})
 
-		choice.Checkbox(rt.uaDraftTabOnly, tr("仅应用于当前标签页"), choice.CheckboxProps{}).
+		tabOnly := choice.Checkbox(rt.uaDraftTabOnly, tr("仅应用于当前标签页"), choice.CheckboxProps{}).
 			Disabled(func() bool { return !prefsReady() })
+		tabOnly.OnChange(func() {
+			// Persist the checkbox with the draft too, so a validation error's
+			// session republish keeps the user's choice.
+			only := rt.uaDraftTabOnly.Peek()
+			st.mu.Lock()
+			st.uaDraftTabOnly = only
+			st.mu.Unlock()
+		})
 
 		ui.Column().Style(s.Width(s.Fill), s.Gap(2), s.Padding(6, 8),
 			s.Radius(lobeTokens().BorderRadiusSM),

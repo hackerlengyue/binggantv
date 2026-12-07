@@ -309,7 +309,7 @@ func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confi
 		s.Gap(10),
 		theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusLG) }),
 	).Children(func() {
-		ui.Field("播放地址 *", func() {
+		ui.Field(i18n.TForLang(w.appearance.resolvedLang.Peek(), "播放地址 *"), func() {
 			ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
 				var urlIn *ui.TextInputElement
 				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
@@ -376,9 +376,15 @@ func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confi
 			})
 		})
 
-		ui.Field("频道名称", func() {
+		ui.Field(i18n.TForLang(w.appearance.resolvedLang.Peek(), "频道名称"), func() {
 			in := lobeInput(q.name, tr("频道名称（可选）"), staticBool(false), staticBool(false))
-			in.OnChange(func() { edits.name = true })
+			in.OnChange(func() {
+				edits.name = true
+				// Commit the name like the routing fields: a later publish (an
+				// edited header, UA or proxy, or a probe) projects the canonical
+				// state back into the form, and must not drop what was typed.
+				a.quickPlayName = q.name.Peek()
+			})
 			in.OnSubmit(submit)
 		})
 
@@ -401,7 +407,7 @@ func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confi
 			}).Style(s.Grow(1), s.MinWidth(0))
 		})
 
-		ui.Field("HTTP 请求头", func() {
+		ui.Field(i18n.TForLang(w.appearance.resolvedLang.Peek(), "HTTP 请求头"), func() {
 			in := lobeTextArea(q.headers, tr("HTTP 请求头（可选，每行 Key: Value）"), 2, 4, staticBool(false), staticBool(false))
 			in.OnChange(func() {
 				edits.headers = true
@@ -410,7 +416,7 @@ func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confi
 		})
 
 		ui.Row().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
-			ui.Field("HTTP 代理", func() {
+			ui.Field(i18n.TForLang(w.appearance.resolvedLang.Peek(), "HTTP 代理"), func() {
 				in := lobeInput(q.httpProxy, tr("host:port（可选）"), staticBool(false), staticBool(false))
 				in.OnChange(func() {
 					edits.httpProxy = true
@@ -418,7 +424,7 @@ func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confi
 				})
 				in.OnSubmit(submit)
 			}).Style(s.Grow(1), s.MinWidth(0))
-			ui.Field("SOCKS5 代理", func() {
+			ui.Field(i18n.TForLang(w.appearance.resolvedLang.Peek(), "SOCKS5 代理"), func() {
 				in := lobeInput(q.socks5Proxy, tr("host:port（可选）"), staticBool(false), staticBool(false))
 				in.OnChange(func() {
 					edits.socks5Proxy = true
@@ -1789,6 +1795,11 @@ func (a *app) importQuickPlayPlaylist(rawURL string) {
 			a.formTitle = det.Title
 		}
 	}
+	// The config form was filled programmatically: advance its revision and
+	// publish so the prefilled URL, UA, headers, proxy and advanced state show
+	// at once instead of only after the next unrelated publish.
+	a.bumpConfigFormRev()
+	a.publishUI(changeModal)
 }
 
 // playQuickLocalVideoPath plays the history entry for path, or does nothing

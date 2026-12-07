@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -674,6 +675,13 @@ type splitWindowUI struct {
 	liveAudio     *ui.Signal[bool]
 
 	ensurePoll func()
+
+	// dragActive tracks a tile drag in flight, and dragSuppressDrop says a
+	// non-primary button was pressed during it. MyGo ends a value drag on any
+	// button's release, so the drop that follows such a press must not swap
+	// tiles: only the primary button's release completes a drag.
+	dragActive       bool
+	dragSuppressDrop bool
 }
 
 // newSplitWindowUI allocates the window projection from the canonical state.
@@ -705,7 +713,7 @@ func (a *app) newSplitWindowUI(w *windowSignals, st *splitWindowState) *splitWin
 	w.split.tilesRev = ui.NewSignal[uint64](0)
 	w.split.presetsRev = ui.NewSignal[uint64](0)
 	w.split.pickerEntries = ui.NewSignalFunc([]splitPickerEntry(nil), nil)
-	w.split.presets = ui.NewSignalFunc([]splitPreset(nil), nil)
+	w.split.presets = ui.NewSignalFunc([]splitPreset(nil), splitPresetsEqual)
 	aspect := splitAspectIndex(a.settings.defaultAspect)
 	for i := 0; i < maxSplitSlots; i++ {
 		sw.slots[i] = newSplitSlotUI(&st.slots[i], aspect)
@@ -742,6 +750,23 @@ func (a *app) syncSplitPresetsUI(sw *splitWindowUI) {
 	st := sw.st
 	sw.w.split.presets.Set(st.presets)
 	sw.w.split.presetsRev.Set(sw.w.split.presetsRev.Peek() + 1)
+}
+
+// splitPresetsEqual compares preset caches by value, so a health tick that
+// publishes the layout again never repaints the presets popover for an
+// unchanged cache.
+func splitPresetsEqual(a, b []splitPreset) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID || a[i].Name != b[i].Name || a[i].LayoutMode != b[i].LayoutMode ||
+			a[i].ActiveSlot != b[i].ActiveSlot || a[i].UpdatedAt != b[i].UpdatedAt ||
+			!slices.Equal(a[i].Slots, b[i].Slots) {
+			return false
+		}
+	}
+	return true
 }
 
 // syncSplitTilesUI copies every physical slot's visible state, and the
@@ -865,6 +890,32 @@ func (a *app) applySplitPendingWakeSeeks(st *splitWindowState) {
 	}
 }
 
+// splitLayoutTickKey is the layout-relevant slice of splitWindowState, the
+// values syncSplitLayoutUI projects. Comparing it across a health tick tells
+// whether the tick still needs a layout publish.
+type splitLayoutTickKey struct {
+	mode                                             string
+	activeSlot, zoomedSlot, pickerSlot, pickerSource int
+	globalMuted, pauseOthersOnZoom                   bool
+	presetMenuOpen, presetModalOpen                  bool
+	clearConfirmOpen                                 bool
+}
+
+func splitLayoutTickKeyOf(st *splitWindowState) splitLayoutTickKey {
+	return splitLayoutTickKey{
+		mode:              st.layoutMode,
+		activeSlot:        st.activeSlot,
+		zoomedSlot:        st.zoomedSlot,
+		pickerSlot:        st.pickerSlot,
+		pickerSource:      st.pickerSource,
+		globalMuted:       st.globalMuted,
+		pauseOthersOnZoom: st.pauseOthersOnZoom,
+		presetMenuOpen:    st.presetMenuOpen,
+		presetModalOpen:   st.presetModalOpen,
+		clearConfirmOpen:  st.clearConfirmOpen,
+	}
+}
+
 // mountSplitPolling runs the split window's seeding, preset reload and health
 // polling in a visibility-gated component: hidden windows drop their timer and
 // revision subscriptions, and restoring the window catches up and resumes.
@@ -893,13 +944,21 @@ func (a *app) mountSplitPolling(w *windowSignals, sw *splitWindowUI) {
 		a.applySplitPendingWakeSeeks(st)
 		now := c.Now()
 		if !now.Before(st.nextHealthCheck) {
+			layoutBefore := splitLayoutTickKeyOf(st)
 			st.pollHealth = a.reapSplitSlotRuntimeFailures(st, now, c.Preferences().ReduceMotion)
 			if st.pollHealth {
 				st.nextHealthCheck = now.Add(splitLivePollInterval)
 			} else {
 				st.nextHealthCheck = time.Time{}
 			}
-			a.publishUI(changeSplitTiles | changeSplitLayout)
+			// A health tick that left the layout alone republishes only the
+			// tiles: the 1s poll must not re-project every layout signal and
+			// repaint the presets popover on each pass.
+			changes := changeSplitTiles
+			if splitLayoutTickKeyOf(st) != layoutBefore {
+				changes |= changeSplitLayout
+			}
+			a.publishUI(changes)
 		}
 		if st.pollHealth || splitPollNeeded(st) {
 			cancel = c.After(splitLivePollInterval, tick)
@@ -1515,7 +1574,10 @@ func (a *app) mountSplitToolbar(w *windowSignals, sw *splitWindowUI, st *splitWi
 						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }),
 					)
 					ui.Text(func() string {
-						return i18n.T(lang(), splitLayoutTags[splitLayoutModeIndex(st.layoutMode)])
+						// Read the window's projection, not the canonical field:
+						// a menu, the L shortcut or a preset change publishes it,
+						// and this label must follow.
+						return i18n.T(lang(), splitLayoutTags[splitLayoutModeIndex(w.split.layoutMode.Get())])
 					}).Style(
 						s.FontSize(12), s.FontWeight(500), s.SingleLine(true),
 						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }),
@@ -2027,6 +2089,21 @@ func (a *app) mountSplitSlotTile(w *windowSignals, sw *splitWindowUI, st *splitW
 				a.toggleSplitZoom(idx)
 			}
 		})
+		// MyGo ends a value drag on any button's release, and the drop that
+		// follows would swap the tiles. A press of another button during a
+		// drag cancels that drop: only the primary button's release completes
+		// a tile drag, and the next drag starts clean.
+		el.ObserveInput(func(ev ui.InputEvent) {
+			if ev.Kind == ui.InputPointerDown && ev.Button != 0 && sw.dragActive {
+				sw.dragSuppressDrop = true
+			}
+		})
+		el.OnDragging(func(dragging bool) {
+			sw.dragActive = dragging
+			if dragging {
+				sw.dragSuppressDrop = false
+			}
+		})
 		el.DragFrom(func() any {
 			if w.split.zoomedSlot.Get() != -1 || !su.present.Get() {
 				return nil
@@ -2034,7 +2111,7 @@ func (a *app) mountSplitSlotTile(w *windowSignals, sw *splitWindowUI, st *splitW
 			return splitSlotDragPayload{fromIdx: idx}
 		})
 		el.OnDrop(func(payload splitSlotDragPayload, _ ui.Point) {
-			if payload.fromIdx != idx {
+			if payload.fromIdx != idx && !sw.dragSuppressDrop {
 				a.swapSplitSlots(payload.fromIdx, idx)
 			}
 		})
@@ -5344,6 +5421,9 @@ func (a *app) swapSplitSlotWithMain(idx int) {
 		return
 	}
 	a.applySplitAudioFocus()
+	// swapSplitSlots published before the primary focus moved: republish so
+	// the unzoomed grid's active-slot marker follows the swap too.
+	a.publishUI(changeSplitTiles | changeSplitLayout)
 }
 
 // closeSplitSlot releases one slot and reconciles the remaining audio owners. Closing the

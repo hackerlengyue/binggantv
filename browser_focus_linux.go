@@ -142,8 +142,17 @@ func browserGTKPtr(p, offset uintptr) uintptr {
 
 // browserGTKWidgetType returns the GType of a GObject: GTypeInstance's
 // g_class is its first field and GTypeClass's g_type is the class's first.
+// A null widget, or a widget whose g_class has not been set, has no type:
+// dereferencing either would fault on a widget the walk met half-built.
 func browserGTKWidgetType(widget uintptr) uintptr {
-	return browserGTKPtr(browserGTKPtr(widget, 0), 0)
+	if widget == 0 {
+		return 0
+	}
+	gClass := browserGTKPtr(widget, 0)
+	if gClass == 0 {
+		return 0
+	}
+	return browserGTKPtr(gClass, 0)
 }
 
 const (
