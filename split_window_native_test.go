@@ -767,7 +767,12 @@ func TestSplitNativeCoalescesSnapshotsOnUIThread(t *testing.T) {
 	})
 
 	cfg := a.activeConfig()
-	a.assignSplitSlotChannel(0, cfg.ID, splitNativeTestChannel("并发分屏频道", 41))
+	ch := splitNativeTestChannel("并发分屏频道", 41)
+	// Use an inherently-live non-HTTP scheme so Linux/Windows native opens do not
+	// defer into an async HTTP pre-open probe before SetOnUpdate is registered;
+	// this test specifically verifies OnUpdate snapshot coalescing.
+	ch[model.KeyURL] = "rtmp://example.test/split-native/41"
+	a.assignSplitSlotChannel(0, cfg.ID, ch)
 	if len(queued) != 0 {
 		t.Fatalf("assign queued %d UI updates, want 0", len(queued))
 	}
