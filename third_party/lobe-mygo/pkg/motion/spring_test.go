@@ -15,18 +15,16 @@ type springRun struct {
 
 func runSpring(t *testing.T, a ui.Animation, total time.Duration) springRun {
 	t.Helper()
-	var target float32
-	var value float32
-	tt := ui.NewTester(func(c *ui.Context) {
-		box := ui.Box(c).Size(10, 10)
-		value = box.AnimateTo("v", target, a)
-	}, 50, 50)
-	target = 1
-	tt.Frame()
-	run := springRun{step: 4 * time.Millisecond}
-	for elapsed := time.Duration(0); elapsed < total; elapsed += run.step {
-		tt.Advance(run.step)
-		run.values = append(run.values, value)
+	var x *ui.Animated
+	tt := ui.NewTester(func() { x = ui.NewAnimated(0, a) }, 50, 50)
+	x.Set(1)
+	// Advance(0) runs the frame due 16 ms on, so each sample is one display
+	// refresh of the animation apart.
+	const step = 16 * time.Millisecond
+	run := springRun{step: step}
+	for elapsed := time.Duration(0); elapsed < total; elapsed += step {
+		tt.Advance(0)
+		run.values = append(run.values, x.Peek())
 	}
 	return run
 }

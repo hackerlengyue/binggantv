@@ -14,8 +14,8 @@ func TestIconsParseOnceAndDraw(t *testing.T) {
 	if Save() != first {
 		t.Error("Save() parsed twice")
 	}
-	tt := ui.NewTester(func(c *ui.Context) {
-		ui.Icon(c, Trash()).Label("Delete")
+	tt := ui.NewTester(func() {
+		ui.Icon(Trash()).Label("Delete")
 	}, 64, 64)
 	if _, ok := tt.Find("Delete"); !ok {
 		t.Error("Trash2 icon did not render")

@@ -9,7 +9,7 @@ import (
 
 func say(locale, key string) string {
 	var got string
-	tt := ui.NewTester(func(c *ui.Context) { got = Text(c, key) }, 100, 100)
+	tt := ui.NewTester(func() { got = Text(key) }, 100, 100)
 	if locale != "" {
 		tt.SetLocale(locale)
 	}

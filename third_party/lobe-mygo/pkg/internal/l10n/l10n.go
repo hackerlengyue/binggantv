@@ -29,10 +29,13 @@ var catalog = func() *i18n.Catalog {
 	return c
 }()
 
-// Text says the message of key in the language of c's window.
-func Text(c *ui.Context, key string) string { return catalog.Format(c.Locale(), key, nil) }
+// Text says the message of key in the language of the window being built or
+// handled. Call it while a view is made or while a binding, effect or handler
+// runs; a view that read the language is made anew as it changes.
+func Text(key string) string { return catalog.Format(ui.Current().Locale(), key, nil) }
 
-// Format says the message of key with args in the language of c's window.
-func Format(c *ui.Context, key string, args map[string]any) string {
-	return catalog.Format(c.Locale(), key, args)
+// Format says the message of key with args in the language of the window being
+// built or handled.
+func Format(key string, args map[string]any) string {
+	return catalog.Format(ui.Current().Locale(), key, args)
 }

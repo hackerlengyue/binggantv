@@ -3,23 +3,24 @@ package theme
 import (
 	"testing"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
 func TestGeneratedTokensMatchLobeUI(t *testing.T) {
 	cases := []struct {
 		name string
-		got  ui.Color
-		want ui.Color
+		got  style.Color
+		want style.Color
 	}{
-		{"light Text", Light().Text, ui.Hex("#1f1f1f")},
-		{"light BgContainer", Light().BgContainer, ui.Hex("#ffffff")},
-		{"light Fill", Light().Fill, ui.RGBA(0, 0, 0, 0.12)},
-		{"light Primary", Light().Primary, ui.Hex("#222222")},
-		{"dark Text", Dark().Text, ui.Hex("#e6e6e6")},
-		{"dark BgContainer", Dark().BgContainer, ui.Hex("#0d0d0d")},
-		{"dark FillSecondary", Dark().FillSecondary, ui.RGBA(255, 255, 255, 0.10)},
-		{"dark BgLayout", Dark().BgLayout, ui.Hex("#000000")},
+		{"light Text", Light().Text, style.Hex("#1f1f1f")},
+		{"light BgContainer", Light().BgContainer, style.Hex("#ffffff")},
+		{"light Fill", Light().Fill, style.RGBA(0, 0, 0, 0.12)},
+		{"light Primary", Light().Primary, style.Hex("#222222")},
+		{"dark Text", Dark().Text, style.Hex("#e6e6e6")},
+		{"dark BgContainer", Dark().BgContainer, style.Hex("#0d0d0d")},
+		{"dark FillSecondary", Dark().FillSecondary, style.RGBA(255, 255, 255, 0.10)},
+		{"dark BgLayout", Dark().BgLayout, style.Hex("#000000")},
 	}
 	for _, c := range cases {
 		if c.got != c.want {
@@ -62,15 +63,14 @@ func TestColorLookupByName(t *testing.T) {
 
 func TestTokensOfFollowsTheme(t *testing.T) {
 	var got *Tokens
-	tt := ui.NewTester(func(c *ui.Context) {
-		Apply(c)
-		got = TokensOf(c)
+	tt := ui.NewTester(func() {
+		Apply()
+		ui.Effect(func() { got = Of() })
 	}, 100, 100)
 	if got == nil || got.Dark {
 		t.Fatalf("light: TokensOf = %+v", got)
 	}
 	tt.SetDark(true)
-	tt.Frame()
 	if !got.Dark || got.BgContainer != Dark().BgContainer {
 		t.Errorf("dark: TokensOf Dark=%v", got.Dark)
 	}
@@ -78,20 +78,16 @@ func TestTokensOfFollowsTheme(t *testing.T) {
 
 func TestTokensOfResultIsACopy(t *testing.T) {
 	var first, second *Tokens
-	tt := ui.NewTester(func(c *ui.Context) {
-		Apply(c)
-		if first == nil {
-			first = TokensOf(c)
-			first.Text = ui.RGB(1, 2, 3)
-		} else {
-			second = TokensOf(c)
-		}
+	ui.NewTester(func() {
+		Apply()
+		first = Of()
+		first.Text = style.RGB(1, 2, 3)
+		second = Of()
 	}, 100, 100)
-	tt.Frame()
 	if second == nil {
-		t.Fatal("view built only once")
+		t.Fatal("view built no tokens")
 	}
-	if second.Text != ui.Hex("#1f1f1f") {
+	if second.Text != style.Hex("#1f1f1f") {
 		t.Errorf("mutating one TokensOf result changed the next: Text = %+v", second.Text)
 	}
 }
@@ -100,12 +96,12 @@ func TestPresetPaletteTokens(t *testing.T) {
 	l := Light()
 	cases := []struct {
 		name      string
-		got, want ui.Color
+		got, want style.Color
 	}{
-		{"Red", l.Red, ui.Hex("#f4416c")},
-		{"RedActive", l.RedActive, ui.Hex("#d6225d")},
-		{"RedFillTertiary", l.RedFillTertiary, ui.RGBA(255, 15, 15, 0.05)},
-		{"Gray", l.Gray, ui.Hex("#888888")},
+		{"Red", l.Red, style.Hex("#f4416c")},
+		{"RedActive", l.RedActive, style.Hex("#d6225d")},
+		{"RedFillTertiary", l.RedFillTertiary, style.RGBA(255, 15, 15, 0.05)},
+		{"Gray", l.Gray, style.Hex("#888888")},
 		{"GeekblueFillQuaternary", l.GeekblueFillQuaternary, l.GeekblueFillQuaternary},
 	}
 	for _, c := range cases {

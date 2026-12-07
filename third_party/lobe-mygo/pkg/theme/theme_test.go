@@ -3,18 +3,18 @@ package theme
 import (
 	"testing"
 
-	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/style"
 )
 
 func TestMixPremultipliesAlphaAsCSSColorMix(t *testing.T) {
 	cases := []struct {
 		name string
-		got  ui.Color
-		want ui.Color
+		got  style.Color
+		want style.Color
 	}{
-		{"red 10% into transparent keeps its hue", Mix(ui.RGB(255, 0, 0), ui.Transparent, 0.9), ui.Color{R: 255, A: 26}},
-		{"translucent fill 85% with text 15%", Mix(ui.Color{A: 31}, ui.Hex("#1f1f1f"), 0.15), ui.Color{R: 18, G: 18, B: 18, A: 65}},
-		{"opaque 88% with white", Mix(ui.Hex("#000000"), ui.RGB(255, 255, 255), 0.12), ui.RGB(31, 31, 31)},
+		{"red 10% into transparent keeps its hue", Mix(style.RGB(255, 0, 0), style.Transparent, 0.9), style.RGBA(255, 0, 0, 26.0/255)},
+		{"translucent fill 85% with text 15%", Mix(style.RGBA(0, 0, 0, 31.0/255), style.Hex("#1f1f1f"), 0.15), style.RGBA(18, 18, 18, 65.0/255)},
+		{"opaque 88% with white", Mix(style.Hex("#000000"), style.RGB(255, 255, 255), 0.12), style.RGB(31, 31, 31)},
 	}
 	for _, c := range cases {
 		if c.got != c.want {
@@ -44,7 +44,7 @@ func TestThemeMapsLobeTokensOntoMygoTheme(t *testing.T) {
 		th := tk.Theme()
 		checks := []struct {
 			field     string
-			got, want ui.Color
+			got, want style.Color
 		}{
 			{"Background", th.Background, tk.BgLayout},
 			{"Text", th.Text, tk.Text},
@@ -78,5 +78,28 @@ func TestThemeScrollbarUsesQuaternaryText(t *testing.T) {
 		if th.Scrollbar != tk.TextQuaternary || th.ScrollbarWidth != 6 {
 			t.Errorf("dark %v: scrollbar %+v width %v, want TextQuaternary %+v at 6", tk.Dark, th.Scrollbar, th.ScrollbarWidth, tk.TextQuaternary)
 		}
+	}
+}
+
+// MyGo before 1.0 grayed a zero InactiveAccent; 1.0 keeps the accent instead,
+// so the Lobe themes set the gray they used to get.
+func TestThemeKeepsThePreOneOhInactiveAccent(t *testing.T) {
+	for _, c := range []struct {
+		tk   *Tokens
+		want style.Color
+	}{
+		{Light(), style.RGB(112, 112, 112)},
+		{Dark(), style.RGB(140, 140, 140)},
+	} {
+		if got := c.tk.Theme().InactiveAccent; got != c.want {
+			t.Errorf("dark=%v InactiveAccent = %+v, want %+v", c.tk.Dark, got, c.want)
+		}
+	}
+	custom := *Light()
+	custom.PrimaryForeground = style.RGBA(10, 80, 150, 0.5)
+	got := custom.Theme().InactiveAccent
+	want := custom.PrimaryForeground.Mix(style.RGB(255, 255, 255), 0.55)
+	if got != want {
+		t.Errorf("translucent PrimaryForeground InactiveAccent = %+v, want %+v", got, want)
 	}
 }

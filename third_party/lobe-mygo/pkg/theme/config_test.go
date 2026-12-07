@@ -1,15 +1,19 @@
 package theme
 
 import (
+	"runtime"
 	"testing"
+	"time"
+	"weak"
 
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
 func brand() *Config {
 	light, dark := *Light(), *Dark()
-	light.Primary, light.PrimaryHover, light.PrimaryActive = ui.Hex("#0559ff"), ui.Hex("#044ee0"), ui.Hex("#0343c2")
-	dark.Primary, dark.PrimaryHover, dark.PrimaryActive = ui.Hex("#1e61e6"), ui.Hex("#1c5ad6"), ui.Hex("#174bb3")
+	light.Primary, light.PrimaryHover, light.PrimaryActive = style.Hex("#0559ff"), style.Hex("#044ee0"), style.Hex("#0343c2")
+	dark.Primary, dark.PrimaryHover, dark.PrimaryActive = style.Hex("#1e61e6"), style.Hex("#1c5ad6"), style.Hex("#174bb3")
 	light.PrimaryForeground, dark.PrimaryForeground = light.TextLightSolid, dark.TextLightSolid
 	return NewConfig(light, dark)
 }
@@ -25,27 +29,27 @@ func TestDefaultTokensKeepLobeUIPrimaryForeground(t *testing.T) {
 func TestConfigTokensFollowAppearance(t *testing.T) {
 	cfg := brand()
 	var got *Tokens
-	tt := ui.NewTester(func(c *ui.Context) {
-		cfg.Apply(c)
-		got = TokensOf(c)
+	tt := ui.NewTester(func() {
+		cfg.Apply()
+		ui.Effect(func() { got = Of() })
 	}, 100, 100)
-	if got.Dark || got.Primary != ui.Hex("#0559ff") || got.PrimaryForeground != got.TextLightSolid {
+	if got.Dark || got.Primary != style.Hex("#0559ff") || got.PrimaryForeground != got.TextLightSolid {
 		t.Errorf("light tokens = Dark %v Primary %+v PrimaryForeground %+v", got.Dark, got.Primary, got.PrimaryForeground)
 	}
 	tt.SetDark(true)
-	if !got.Dark || got.Primary != ui.Hex("#1e61e6") {
+	if !got.Dark || got.Primary != style.Hex("#1e61e6") {
 		t.Errorf("dark tokens = Dark %v Primary %+v", got.Dark, got.Primary)
 	}
 }
 
 func TestConfigSetsTheWindowTheme(t *testing.T) {
 	cfg := brand()
-	var accent, text ui.Color
-	ui.NewTester(func(c *ui.Context) {
-		cfg.Apply(c)
-		accent, text = c.Theme().Accent, c.Theme().AccentText
+	var accent, text style.Color
+	ui.NewTester(func() {
+		cfg.Apply()
+		accent, text = ui.Current().Theme().Accent, ui.Current().Theme().AccentText
 	}, 100, 100)
-	if accent != ui.Hex("#0559ff") || text != Light().TextLightSolid {
+	if accent != style.Hex("#0559ff") || text != Light().TextLightSolid {
 		t.Errorf("theme accent %+v on %+v, want brand primary under TextLightSolid", accent, text)
 	}
 }
@@ -53,24 +57,24 @@ func TestConfigSetsTheWindowTheme(t *testing.T) {
 func TestTokensOfFollowsAThemedSubtree(t *testing.T) {
 	cfg := brand()
 	var outside, inside *Tokens
-	ui.NewTester(func(c *ui.Context) {
-		Apply(c)
-		outside = TokensOf(c)
-		ui.Themed(c, cfg.Theme(true)).Children(func() { inside = TokensOf(c) })
+	ui.NewTester(func() {
+		Apply()
+		outside = Of()
+		ui.Themed(cfg.Theme(true)).Children(func() { inside = Of() })
 	}, 100, 100)
 	if outside.Primary != Light().Primary {
 		t.Errorf("outside Primary = %+v, want Lobe UI's %+v", outside.Primary, Light().Primary)
 	}
-	if !inside.Dark || inside.Primary != ui.Hex("#1e61e6") {
+	if !inside.Dark || inside.Primary != style.Hex("#1e61e6") {
 		t.Errorf("inside = Dark %v Primary %+v, want the brand's dark tokens", inside.Dark, inside.Primary)
 	}
 }
 
 func TestTokensOfAnotherThemeUsesLobeUIDefaults(t *testing.T) {
 	var got *Tokens
-	ui.NewTester(func(c *ui.Context) {
-		c.SetTheme(ui.DarkTheme())
-		got = TokensOf(c)
+	ui.NewTester(func() {
+		ui.Current().SetTheme(ui.DarkTheme())
+		got = Of()
 	}, 100, 100)
 	if *got != *Dark() {
 		t.Error("a theme no Config made should take Lobe UI's dark tokens")
@@ -79,11 +83,119 @@ func TestTokensOfAnotherThemeUsesLobeUIDefaults(t *testing.T) {
 
 func TestConfigTokensAreCopies(t *testing.T) {
 	cfg := brand()
-	cfg.Tokens(false).Primary = ui.Hex("#ff0000")
-	if cfg.Tokens(false).Primary != ui.Hex("#0559ff") {
+	cfg.Tokens(false).Primary = style.Hex("#ff0000")
+	if cfg.Tokens(false).Primary != style.Hex("#0559ff") {
 		t.Error("changing returned tokens changed the Config")
 	}
 	if NewConfig(*Dark(), *Dark()).Tokens(false).Dark {
 		t.Error("NewConfig should mark the light set as light")
+	}
+}
+
+func TestOfRequiresAWindow(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Error("Of outside a window did not panic")
+		}
+	}()
+	Of()
+}
+
+func TestStyleFollowsWindowAppearanceAndTokensForHandlesInactiveDraw(t *testing.T) {
+	redL, redD := *Light(), *Dark()
+	redL.Primary = style.RGB(240, 32, 0)
+	redD.Primary = style.RGB(0, 64, 240)
+	cfg := NewConfig(redL, redD)
+	cfg.Theme(false).TooltipDelay = 2 * time.Second
+
+	pxAt := func(tt *ui.Tester) style.Color {
+		img := tt.Image()
+		scale := img.Bounds().Dx() / 100
+		p := img.RGBAAt(10*scale, 10*scale)
+		return style.RGB(p.R, p.G, p.B)
+	}
+
+	// Style follows window dark/light appearance via Of().
+	tt := ui.NewTester(func() {
+		cfg.Apply()
+		ui.Box().Style(
+			style.Width(40),
+			style.Height(40),
+			Style(func(tk *Tokens) style.Attr {
+				return style.Background(tk.Primary)
+			}),
+		)
+	}, 100, 100)
+	if got := pxAt(tt); got != style.RGB(240, 32, 0) {
+		t.Fatalf("light pixel = %+v, want red", got)
+	}
+	tt.SetDark(true)
+	if got := pxAt(tt); got != style.RGB(0, 64, 240) {
+		t.Fatalf("dark pixel = %+v, want blue", got)
+	}
+
+	// Custom Draw using TokensFor(p.Theme()) keeps brand Primary while the
+	// window is inactive, even with a custom TooltipDelay.
+	ttDraw := ui.NewTester(func() {
+		cfg.Apply()
+		ui.Box().Style(style.Width(40), style.Height(40)).Draw(func(p *ui.Painter, r ui.Rect) {
+			p.Fill(r, TokensFor(p.Theme()).Primary, 0)
+		})
+	}, 100, 100)
+	if got := pxAt(ttDraw); got != style.RGB(240, 32, 0) {
+		t.Fatalf("active draw pixel = %+v, want red", got)
+	}
+	ttDraw.SetWindowActive(false)
+	if got := pxAt(ttDraw); got != style.RGB(240, 32, 0) {
+		t.Fatalf("inactive draw pixel = %+v, want red", got)
+	}
+
+	// A ui.Themed subtree whose Config differs from the default window theme
+	// only in Primary must still resolve its own brand tokens while inactive.
+	onlyPrimaryL, onlyPrimaryD := *Light(), *Dark()
+	onlyPrimaryL.Primary = style.RGB(240, 32, 0)
+	onlyPrimaryCfg := NewConfig(onlyPrimaryL, onlyPrimaryD)
+	ttSubtree := ui.NewTester(func() {
+		Apply()
+		ui.Themed(onlyPrimaryCfg.Theme(false)).Children(func() {
+			ui.Box().Style(style.Width(40), style.Height(40)).Draw(func(p *ui.Painter, r ui.Rect) {
+				p.Fill(r, TokensFor(p.Theme()).Primary, 0)
+			})
+		})
+	}, 100, 100)
+	if got := pxAt(ttSubtree); got != style.RGB(240, 32, 0) {
+		t.Fatalf("active themed subtree draw pixel = %+v, want red", got)
+	}
+	ttSubtree.SetWindowActive(false)
+	if got := pxAt(ttSubtree); got != style.RGB(240, 32, 0) {
+		t.Fatalf("inactive themed subtree draw pixel = %+v, want red", got)
+	}
+
+	// Unregistered theme copies (custom accent or partially dimmed without
+	// Selection dimmed) must fall back to Lobe defaults.
+	unregistered := Light().Theme()
+	unregistered.Accent = style.RGB(0, 200, 0)
+	if got := TokensFor(unregistered).Primary; got != Light().Primary {
+		t.Fatalf("unregistered theme Primary = %+v, want default %+v", got, Light().Primary)
+	}
+	redCopy := *cfg.Theme(false)
+	ia := redCopy.Resolve(redCopy.InactiveAccent)
+	redCopy.Accent, redCopy.AccentHover, redCopy.AccentPressed = ia, ia, ia
+	if got := TokensFor(&redCopy).Primary; got != Light().Primary {
+		t.Fatalf("partially dimmed unregistered copy Primary = %+v, want default %+v", got, Light().Primary)
+	}
+
+	// Apply must not retain window contexts globally.
+	var weakCtx weak.Pointer[ui.Context]
+	func() {
+		_ = ui.NewTester(func() {
+			Apply()
+			weakCtx = weak.Make(ui.Current())
+		}, 40, 40)
+	}()
+	runtime.GC()
+	runtime.GC()
+	if weakCtx.Value() != nil {
+		t.Fatal("Apply retained *ui.Context after Tester was dropped")
 	}
 }

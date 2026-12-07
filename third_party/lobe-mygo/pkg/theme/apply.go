@@ -2,11 +2,14 @@ package theme
 
 import (
 	"sync"
+	"sync/atomic"
+	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
-// Config is a light and a dark set of tokens that a window applies in place of
+// Config is a light and a dark set of tokens that a window uses in place of
 // Lobe UI's defaults, such as tokens generated from an app's own brand. Make it
 // once with NewConfig and apply it at the top of each view; the components
 // inside then draw with its tokens.
@@ -17,12 +20,62 @@ type Config struct {
 
 var (
 	// configs maps each theme a Config made to the tokens it came from, so
-	// TokensOf follows whichever theme the widgets being built take: the
-	// window's, or that of a Themed around them.
+	// TokensFor/TokensOf resolves exact brand tokens.
 	configs sync.Map // *ui.Theme -> *Tokens
+
+	nextConfigTag atomic.Int64
 
 	defaults = NewConfig(lightTokens, darkTokens)
 )
+
+const defaultTooltipDelay = 600 * time.Millisecond
+
+func withAlpha(c s.Color, a uint8) s.Color {
+	c.A = a
+	return c
+}
+
+// isDimmedCopyOf reports whether dimmed is the inactive-window shallow copy
+// MyGo's dimmed(orig) produces (same fields as *orig, with Accent, AccentHover,
+// AccentPressed and Selection faded to InactiveAccent).
+func isDimmedCopyOf(dimmed, orig *ui.Theme) bool {
+	if dimmed == nil || orig == nil || !orig.InactiveAccent.IsSet() {
+		return false
+	}
+	a := orig.Resolve(orig.InactiveAccent)
+	sel := withAlpha(a, orig.Resolve(orig.Selection).A)
+	if dimmed.Accent != a || dimmed.AccentHover != a || dimmed.AccentPressed != a || dimmed.Selection != sel {
+		return false
+	}
+	return dimmed.Dark == orig.Dark &&
+		dimmed.DisableAutoDimming == orig.DisableAutoDimming &&
+		dimmed.Background == orig.Background &&
+		dimmed.Surface == orig.Surface &&
+		dimmed.SurfaceHover == orig.SurfaceHover &&
+		dimmed.SurfacePressed == orig.SurfacePressed &&
+		dimmed.Border == orig.Border &&
+		dimmed.Text == orig.Text &&
+		dimmed.TextMuted == orig.TextMuted &&
+		dimmed.AccentText == orig.AccentText &&
+		dimmed.InactiveAccent == orig.InactiveAccent &&
+		dimmed.Danger == orig.Danger &&
+		dimmed.Warning == orig.Warning &&
+		dimmed.Success == orig.Success &&
+		dimmed.Focus == orig.Focus &&
+		dimmed.FocusRingWidth == orig.FocusRingWidth &&
+		dimmed.FocusRingOffset == orig.FocusRingOffset &&
+		dimmed.Scrollbar == orig.Scrollbar &&
+		dimmed.ScrollbarWidth == orig.ScrollbarWidth &&
+		dimmed.ScrollbarStyle == orig.ScrollbarStyle &&
+		dimmed.BorderStrong == orig.BorderStrong &&
+		dimmed.Inverse == orig.Inverse &&
+		dimmed.InverseText == orig.InverseText &&
+		dimmed.Radius == orig.Radius &&
+		dimmed.FontSize == orig.FontSize &&
+		dimmed.Font == orig.Font &&
+		dimmed.Spacing == orig.Spacing &&
+		dimmed.TooltipDelay == orig.TooltipDelay
+}
 
 // NewConfig makes a Config from a light and a dark set of tokens. Their Dark
 // fields are set to match. Keep the Config for the life of the app rather than
@@ -31,18 +84,26 @@ func NewConfig(light, dark Tokens) *Config {
 	light.Dark, dark.Dark = false, true
 	cfg := &Config{light: light, dark: dark}
 	cfg.lightTheme, cfg.darkTheme = cfg.light.Theme(), cfg.dark.Theme()
+	// Tag each Config theme with a unique nanosecond offset below MyGo's 600ms
+	// default TooltipDelay so MyGo's dimmed(*ui.Theme) shallow copy stays
+	// distinguishable between Configs that differ only in accent fields.
+	// Because isDimmedCopyOf reads live fields on *orig, callers may still
+	// customize TooltipDelay afterward.
+	cfg.lightTheme.TooltipDelay = defaultTooltipDelay - time.Duration(nextConfigTag.Add(1))
+	cfg.darkTheme.TooltipDelay = defaultTooltipDelay - time.Duration(nextConfigTag.Add(1))
 	configs.Store(cfg.lightTheme, &cfg.light)
 	configs.Store(cfg.darkTheme, &cfg.dark)
 	return cfg
 }
 
-// Apply makes the frame use the Config's light or dark theme, following the
-// system's appearance.
-func (cfg *Config) Apply(c *ui.Context) {
-	c.SetTheme(cfg.Theme(c.Theme().Dark))
+// Apply makes the window follow the system's appearance with the Config's
+// light and dark themes. Call it while a view is made, or from a handler.
+func (cfg *Config) Apply() {
+	ui.Current().SetThemes(cfg.lightTheme, cfg.darkTheme)
 }
 
-// Theme returns the Config's dark or light theme, for a Themed subtree.
+// Theme returns the Config's dark or light theme, for a Themed subtree or
+// Context.SetTheme.
 func (cfg *Config) Theme(dark bool) *ui.Theme {
 	if dark {
 		return cfg.darkTheme
@@ -62,18 +123,78 @@ func (cfg *Config) Tokens(dark bool) *Tokens {
 // Default returns the Config of Lobe UI's own tokens, which Apply uses.
 func Default() *Config { return defaults }
 
-// Apply makes the frame use Lobe UI's light or dark theme, following the
-// system's appearance.
-func Apply(c *ui.Context) { defaults.Apply(c) }
+// Apply makes the window follow the system's appearance with Lobe UI's light
+// and dark themes. Call it while a view is made, or from a handler.
+func Apply() { defaults.Apply() }
 
-// TokensOf returns a copy of the tokens of the theme the widgets being built
-// take: those of the Config that made it, or Lobe UI's light or dark tokens
-// for any other theme.
-func TokensOf(c *ui.Context) *Tokens {
-	th := c.Theme()
+func tryCurrentLitTheme() (th *ui.Theme) {
+	defer func() {
+		if recover() != nil {
+			th = nil
+		}
+	}()
+	c := ui.Current()
+	return ui.Untrack(c.Theme)
+}
+
+// TokensFor returns a copy of the tokens registered for th, or Lobe UI's light
+// or dark defaults for any other theme. When MyGo hands Painter.Theme() an
+// inactive-window dimmed copy of a registered Config theme, TokensFor resolves
+// the matching Config's tokens.
+func TokensFor(th *ui.Theme) *Tokens {
+	if th == nil {
+		return defaults.Tokens(false)
+	}
 	if tk, ok := configs.Load(th); ok {
 		t := *tk.(*Tokens)
 		return &t
 	}
+	if lit := tryCurrentLitTheme(); isDimmedCopyOf(th, lit) {
+		if tk, ok := configs.Load(lit); ok {
+			t := *tk.(*Tokens)
+			return &t
+		}
+	}
+	var unique *Tokens
+	ambiguous := false
+	configs.Range(func(k, v any) bool {
+		orig := k.(*ui.Theme)
+		if !isDimmedCopyOf(th, orig) {
+			return true
+		}
+		tk := v.(*Tokens)
+		if unique == nil {
+			unique = tk
+		} else if *unique != *tk {
+			ambiguous = true
+		}
+		return true
+	})
+	if unique != nil && !ambiguous {
+		t := *unique
+		return &t
+	}
 	return defaults.Tokens(th.Dark)
+}
+
+// TokensOf returns a copy of the tokens of c.Theme(). Matching MyGo's
+// Context.Theme() contract, this reads an enclosing ui.Themed during view
+// construction and tracks the window's theme in bindings and effects. For
+// reactive styles inside a ui.Themed subtree, use style.Palette,
+// style.LightDark, or TokensFor(p.Theme()) inside Draw.
+func TokensOf(c *ui.Context) *Tokens {
+	return TokensFor(c.Theme())
+}
+
+// Of returns a copy of the tokens of ui.Current().Theme().
+func Of() *Tokens {
+	return TokensOf(ui.Current())
+}
+
+// Style builds a reactive style.Dynamic attribute bound to the window's active
+// Lobe tokens via Of().
+func Style(fn func(*Tokens) s.Attr) s.Attr {
+	return s.Dynamic(func() s.Attr {
+		return fn(Of())
+	})
 }
