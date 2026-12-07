@@ -4,6 +4,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"weak"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -270,14 +271,14 @@ func Style(fn func(*Tokens) s.Attr) s.Attr {
 			return fn(TokensFor(cur))
 		})
 	}
-	var last *ui.Context
+	var last weak.Pointer[ui.Context]
 	return s.Dynamic(func() s.Attr {
 		if c := tryCurrentContext(); c != nil {
-			last = c
+			last = weak.Make(c)
 			return fn(TokensOf(c))
 		}
-		if last != nil {
-			return fn(TokensOf(last))
+		if c := last.Value(); c != nil {
+			return fn(TokensOf(c))
 		}
 		return fn(Of())
 	})

@@ -292,3 +292,22 @@ func TestScopedStylePreservesPaletteOnRootThemeFlip(t *testing.T) {
 		t.Fatalf("after root SetTheme(dark), scoped pixel = %+v, want %+v", got, scopedL.BgContainer)
 	}
 }
+
+func TestPrebuiltStyleDoesNotRetainDroppedContext(t *testing.T) {
+	prebuilt := Style(func(tk *Tokens) style.Attr {
+		return style.Background(tk.BgContainer)
+	})
+	var weakCtx weak.Pointer[ui.Context]
+	func() {
+		_ = ui.NewTester(func() {
+			Apply()
+			weakCtx = weak.Make(ui.Current())
+			ui.Box().Style(style.Width(20), style.Height(20), prebuilt)
+		}, 40, 40)
+	}()
+	runtime.GC()
+	runtime.GC()
+	if weakCtx.Value() != nil {
+		t.Fatal("retained prebuilt Style kept *ui.Context alive after Tester was dropped")
+	}
+}

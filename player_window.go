@@ -15884,6 +15884,7 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 										a.notePlayerInteraction()
 										a.player.drawerTab = 2
 										a.player.drawerOpen = true
+										m.afterChromeMutation()
 									})
 								} else {
 									ui.Text(routeStr).Style(s.FontSize(10.5), s.TextColor(s.RGBA(255, 255, 255, 0.56)), s.NoShrink(true), s.SingleLine(true))
@@ -15950,6 +15951,7 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 							} else {
 								a.player.drawerTab = 1
 								a.player.drawerOpen = true
+								m.afterChromeMutation()
 							}
 						})
 					}
@@ -17631,7 +17633,10 @@ func (a *app) renderPlayerCompanionPanel(w *windowSignals, routes []model.Channe
 					case 2:
 						a.renderPlayerRoutesDrawer(routes)
 					default:
-						a.renderPlayerInfoDrawer()
+						a.playerCompanionRevisionSignal()
+						ui.DynamicOn(func() string { return a.playerCompanionBodyKey(w, 0) }, func(_ string) {
+							a.renderPlayerInfoDrawer()
+						})
 					}
 				})
 			}).Key("pw-drawer-scroll").Style(s.Grow(1)).Style(s.Width(s.Fill)).Style(s.MinHeight(0))
