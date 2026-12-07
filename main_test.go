@@ -201,6 +201,153 @@ func TestSidebarKeyboardNavigationWithoutSettingsTrap(t *testing.T) {
 	}
 }
 
+func TestSidebarTypographyUnifiedNavigation(t *testing.T) {
+	if sidebarNavFontSize != 13 || sidebarNavWeightIdle != 500 || sidebarNavWeightSelected != 600 {
+		t.Fatalf("shared sidebar metrics = (%v, %d, %d), want (13, 500, 600)",
+			sidebarNavFontSize, sidebarNavWeightIdle, sidebarNavWeightSelected)
+	}
+	if got := sidebarNavWeight(false); got != sidebarNavWeightIdle {
+		t.Fatalf("idle sidebar weight = %d, want %d", got, sidebarNavWeightIdle)
+	}
+	if got := sidebarNavWeight(true); got != sidebarNavWeightSelected {
+		t.Fatalf("selected sidebar weight = %d, want %d", got, sidebarNavWeightSelected)
+	}
+
+	// MyGo exposes no text-style introspection, so render reference text in the
+	// same theme, font and process and compare its laid-out line height and ink
+	// box with the sidebar labels. Weight never changes that box: the 500/600
+	// selection rule is covered by sidebarNavWeight above.
+	tk := kankanLobeTheme.Tokens(false)
+	labelInk := func(tt *ui.Tester, r ui.Rect) (w, h float32) {
+		img := tt.Image()
+		minX, minY, maxX, maxY := 1e9, 1e9, -1e9, -1e9
+		bg := img.RGBAAt(int(r.X+r.W)-2, int(r.Y)+1)
+		bgL := 0.2126*float64(bg.R) + 0.7152*float64(bg.G) + 0.0722*float64(bg.B)
+		for y := int(r.Y); y < int(r.Y+r.H); y++ {
+			for x := int(r.X); x < int(r.X+r.W); x++ {
+				c := img.RGBAAt(x, y)
+				l := 0.2126*float64(c.R) + 0.7152*float64(c.G) + 0.0722*float64(c.B)
+				if math.Abs(l-bgL) > 60 {
+					minX, minY = math.Min(minX, float64(x)), math.Min(minY, float64(y))
+					maxX, maxY = math.Max(maxX, float64(x)), math.Max(maxY, float64(y))
+				}
+			}
+		}
+		return float32(maxX - minX + 1), float32(maxY - minY + 1)
+	}
+	type refMetrics struct{ lineH, inkW, inkH float32 }
+	ref := func(text string, size float32, bg, fg ui.Color) refMetrics {
+		t.Helper()
+		v := ui.NewTester(func(c *ui.Context) {
+			_ = applyAPTVTheme(c, false, "浅色", "简体中文")
+			c.Root().Background(bg)
+			ui.Text(c, text).FontSize(size).FontWeight(sidebarNavWeightIdle).TextColor(fg).SingleLine()
+		}, 240, 80)
+		v.Frame()
+		r, ok := v.Find(text)
+		if !ok {
+			t.Fatalf("reference %q text missing, texts=%q", text, v.Texts())
+		}
+		w, h := labelInk(v, r)
+		return refMetrics{r.H, w, h}
+	}
+	// Allow a pixel for platform hinting and fractional label offsets; a 14px
+	// label differs from 13px by at least two ink pixels across.
+	sameInk := func(gotW, gotH, wantW, wantH float32) bool {
+		return math.Abs(float64(gotW-wantW)) <= 1 && math.Abs(float64(gotH-wantH)) <= 1
+	}
+
+	small := ref("参考字号十三", sidebarNavFontSize, tk.BgLayout, tk.Text)
+	large := ref("参考字号十六", 16, tk.BgLayout, tk.Text)
+	if small.lineH >= large.lineH {
+		t.Fatalf("13px label height %v is not below the 16px height %v", small.lineH, large.lineH)
+	}
+
+	a := newApp()
+	a.settings.language = "简体中文"
+	a.settings.appearance = "浅色"
+	a.activeTab = "favorites" // 频道 idle: its ink must match the plain-text reference
+	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt.Frame()
+	// Every main sidebar row, including a 我的配置 row, shares the 13px line.
+	for _, label := range []string{"频道", "收藏", "配置", "搜索", "示例配置 A"} {
+		r, ok := tt.Find(label)
+		if !ok {
+			t.Fatalf("main sidebar label %q missing, texts=%q", label, tt.Texts())
+		}
+		if r.H != small.lineH {
+			t.Fatalf("main sidebar %q label height %v != shared 13px height %v", label, r.H, small.lineH)
+		}
+	}
+	channel, ok := tt.Find("频道")
+	if !ok {
+		t.Fatalf("main sidebar 频道 missing, texts=%q", tt.Texts())
+	}
+	channelRef := ref("频道", sidebarNavFontSize, tk.BgLayout, tk.Text)
+	if w, h := labelInk(tt, channel); !sameInk(w, h, channelRef.inkW, channelRef.inkH) {
+		t.Fatalf("main sidebar 频道 ink %vx%v != shared 13px ink %vx%v",
+			w, h, channelRef.inkW, channelRef.inkH)
+	}
+
+	// The inline 设置 launcher names its ButtonBase, so Find returns the whole
+	// button: crop past the 16px icon and compare the label ink box instead.
+	launcherRef := ref("设置", sidebarNavFontSize, tk.BgLayout, tk.Text)
+	launcherLarge := ref("设置", 16, tk.BgLayout, tk.Text)
+	if launcherRef.inkW >= launcherLarge.inkW || launcherRef.inkH >= launcherLarge.inkH {
+		t.Fatalf("reference ink did not grow from 13px %vx%v to 16px %vx%v",
+			launcherRef.inkW, launcherRef.inkH, launcherLarge.inkW, launcherLarge.inkH)
+	}
+	launcher, ok := tt.Find("设置")
+	if !ok {
+		t.Fatalf("inline 设置 launcher missing, texts=%q", tt.Texts())
+	}
+	if w, h := labelInk(tt, ui.Rect{X: launcher.X + 30, Y: launcher.Y, W: launcher.W - 30, H: launcher.H}); !sameInk(w, h, launcherRef.inkW, launcherRef.inkH) {
+		t.Fatalf("inline 设置 label ink %vx%v != shared 13px ink %vx%v",
+			w, h, launcherRef.inkW, launcherRef.inkH)
+	}
+
+	// Settings rail rows name their ButtonBase too, so Find returns the row:
+	// crop past the 24px icon badge to the title ink.
+	a.settingsCategoryID = "general" // 频道 is an idle rail row here
+	st := ui.NewTester(a.settingsWindowView, 820, 660)
+	st.Frame()
+	rail, ok := st.Find("频道")
+	if !ok {
+		t.Fatalf("settings rail 频道 row missing, texts=%q", st.Texts())
+	}
+	railRef := ref("频道", sidebarNavFontSize, tk.BgContainer, tk.Text)
+	if w, h := labelInk(st, ui.Rect{X: rail.X + 40, Y: rail.Y, W: rail.W - 40, H: rail.H}); !sameInk(w, h, railRef.inkW, railRef.inkH) {
+		t.Fatalf("settings rail 频道 label ink %vx%v != shared 13px ink %vx%v",
+			w, h, railRef.inkW, railRef.inkH)
+	}
+}
+
+func TestSidebarTypographySettingsLauncherKeepsSelection(t *testing.T) {
+	a := newApp()
+	a.settings.language = "简体中文"
+	opens := 0
+	a.setWindowHooks(windowHooks{openSettings: func() { opens++ }})
+	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+
+	if err := tt.Click("收藏"); err != nil {
+		t.Fatalf("click 收藏: %v", err)
+	}
+	if a.sidebarSel != "favorites" {
+		t.Fatalf("expected favorites selected, sidebarSel=%q", a.sidebarSel)
+	}
+	for click := 1; click <= 2; click++ {
+		if err := tt.Click("设置"); err != nil {
+			t.Fatalf("click 设置 (%d): %v", click, err)
+		}
+		if opens != click {
+			t.Fatalf("click %d of 设置 opened Settings %d times", click, opens)
+		}
+		if a.sidebarSel != "favorites" {
+			t.Fatalf("click %d of 设置 mutated sidebar selection to %q", click, a.sidebarSel)
+		}
+	}
+}
+
 func TestShortcutSearchFilterAndExtraFrames(t *testing.T) {
 	a := newApp()
 	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)

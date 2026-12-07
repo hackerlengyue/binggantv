@@ -564,6 +564,25 @@ func lobeSettingsLinkRow(c *ui.Context, key, label, desc, value string, showDivi
 	return btn.Clicked()
 }
 
+// Shared sidebar navigation label metrics. The main APTV sidebar, its inline
+// 设置 launcher, and the Settings rail render one type scale, so the two
+// sidebars read as a single navigation system.
+const (
+	sidebarNavFontSize       float32 = 13
+	sidebarNavWeightIdle     int     = 500
+	sidebarNavWeightSelected int     = 600
+)
+
+// sidebarNavWeight reports the label weight of a sidebar navigation row for its
+// selected state: 600 whenever the row is selected, independently of keyboard
+// focus, and 500 otherwise.
+func sidebarNavWeight(selected bool) int {
+	if selected {
+		return sidebarNavWeightSelected
+	}
+	return sidebarNavWeightIdle
+}
+
 // lobeSettingsNavRow renders an APTV-style rich icon-badge row in the Settings window sidebar.
 func lobeSettingsNavRow(c *ui.Context, key string, icon *ui.SVG, badgeBg ui.Color, title, subtitle string, active, danger bool) bool {
 	tk := lobeTokens(c)
@@ -590,16 +609,14 @@ func lobeSettingsNavRow(c *ui.Context, key string, icon *ui.SVG, badgeBg ui.Colo
 		})
 		ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
 			titleColor := tk.Text
-			weight := 500
 			subColor := tk.TextDescription
 			if active {
 				titleColor = tk.TextHeading
-				weight = 600
 			}
 			if danger {
 				titleColor = tk.Error
 			}
-			ui.Text(c, title).FontSize(13).FontWeight(weight).TextColor(titleColor).SingleLine()
+			ui.Text(c, title).FontSize(sidebarNavFontSize).FontWeight(sidebarNavWeight(active)).TextColor(titleColor).SingleLine()
 			if subtitle != "" {
 				ui.Text(c, subtitle).FontSize(10.5).TextColor(subColor).SingleLine()
 			}

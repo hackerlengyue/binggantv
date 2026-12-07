@@ -9503,7 +9503,10 @@ func (a *app) renderSidebarNavigation(c *ui.Context, tk *theme.Tokens, tLang fun
 	sidebarItem := func(id string, icon *ui.SVG, label string) ui.Element {
 		// SidebarItem uses Accent for both the focus fill and unselected icons.
 		// Paint the leading icon separately to keep it legible on the neutral theme.
-		item := ui.SidebarItem(c, id, nil, label).PaddingStart(th.Space(4) + 16)
+		// The shared label metrics keep this sidebar on the Settings rail's type
+		// scale; the selected weight follows the selection, independently of focus.
+		item := ui.SidebarItem(c, id, nil, label).PaddingStart(th.Space(4) + 16).
+			FontSize(sidebarNavFontSize).FontWeight(sidebarNavWeight(a.sidebarSel == id))
 		color := tk.TextSecondary
 		if focused && a.sidebarSel == id {
 			color = tk.TextHeading
@@ -9543,7 +9546,9 @@ func (a *app) renderSidebarNavigation(c *ui.Context, tk *theme.Tokens, tLang fun
 		}
 		setBtn.Children(func() {
 			ui.Icon(c, iconSettings).FontSize(16).TextColor(tk.TextSecondary)
-			ui.Text(c, tLang("设置")).Grow(1).SingleLine()
+			// The launcher opens a window and has no selected state, so its label
+			// stays on the idle weight of the shared sidebar type scale.
+			ui.Text(c, tLang("设置")).FontSize(sidebarNavFontSize).FontWeight(sidebarNavWeightIdle).Grow(1).SingleLine()
 		})
 		if setBtn.Clicked() {
 			a.openSettingsWindow()
