@@ -119,7 +119,9 @@ func FloatingPanel(open *ui.Signal[bool], p FloatingPanelProps, content func()) 
 					}),
 				)
 				mask.IgnoreInput(func() bool { return !open.Get() })
-				mask.OnClick(func() { open.Set(false) })
+				if !p.NoOutsideClose {
+					mask.OnClick(func() { open.Set(false) })
+				}
 			}
 			frame := ui.Column()
 			frame.Style(s.Position(s.Absolute), s.Left(0), s.Right(0), s.Top(0), s.Bottom(0))

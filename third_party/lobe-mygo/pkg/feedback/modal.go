@@ -98,10 +98,11 @@ func Modal(open *ui.Signal[bool], p ModalProps, content func()) {
 				column.Children(content)
 			})
 			if !p.NoFooter {
+				c := ui.Current()
 				ui.Row().Style(s.Gap(8), s.Padding(12, 16), s.Justify(s.End)).Children(func() {
-					action.Button(textOr(p.CancelText, l10n.Text("cancel")), action.ButtonProps{}).
+					action.Button(func() string { return textOr(p.CancelText, l10n.TextOf(c, "cancel")) }, action.ButtonProps{}).
 						OnClick(func() { open.Set(false) })
-					action.Button(textOr(p.OkText, l10n.Text("ok")), action.ButtonProps{Variant: action.Primary}).
+					action.Button(func() string { return textOr(p.OkText, l10n.TextOf(c, "ok")) }, action.ButtonProps{Variant: action.Primary}).
 						OnClick(func() {
 							if p.OnOK != nil {
 								p.OnOK()

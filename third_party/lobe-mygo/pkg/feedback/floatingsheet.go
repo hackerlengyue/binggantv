@@ -231,12 +231,15 @@ func FloatingSheet(open *ui.Signal[bool], p FloatingSheetProps, content func()) 
 	} else {
 		theme.Elevate(root, theme.BoxShadowSecondary)
 	}
-	root.Hidden(func() bool { return !open.Get() && shown.Get() <= 0 })
+	mounted := func() bool { return open.Get() || shown.Get() > 0 }
+	root.Hidden(func() bool { return !mounted() })
 	root.Style(s.Height(func() float32 { return shown.Get() }))
 
 	root.Children(func() {
-		sheetHeader(st, open, shown, container, pressing, p)
-		ui.ScrollView().Style(s.Grow(1), s.Basis(0)).Children(content)
+		ui.Show(mounted, func() {
+			sheetHeader(st, open, shown, container, pressing, p)
+			ui.ScrollView().Style(s.Grow(1), s.Basis(0)).Children(content)
+		})
 	})
 	return root
 }
@@ -270,12 +273,27 @@ func sheetHeader(st *sheetDragState, open *ui.Signal[bool], shown *ui.Animated, 
 			st.dist = st.startY - ev.Window.Y
 			sz := sheetSizesOf(p, container.Peek())
 			shown.Jump(sz.drag(st.startH + st.dist))
-		case ui.PointerRelease, ui.PointerCancel:
+		case ui.PointerCancel:
 			if !st.pressing {
 				return
 			}
 			st.pressing = false
 			pressing.Set(false)
+			if !open.Peek() {
+				shown.Set(0)
+				return
+			}
+			shown.Set(st.startH)
+		case ui.PointerRelease:
+			if !st.pressing {
+				return
+			}
+			st.pressing = false
+			pressing.Set(false)
+			if !open.Peek() {
+				shown.Set(0)
+				return
+			}
 			sz := sheetSizesOf(p, container.Peek())
 			elapsed := float32(now.Sub(st.startT).Milliseconds())
 			velocity := float32(0)

@@ -272,83 +272,95 @@ func progressText(p ProgressProps, pct float32) string {
 }
 
 func progressCircle(pct func() float32, shown *ui.Animated, fill func(*theme.Tokens) s.Color, p ProgressProps) ui.Element {
+	c := ui.Current()
 	d := map[theme.Size]float32{theme.Small: 20, theme.Middle: 40, theme.Large: 72}[p.Size]
 	stroke := map[theme.Size]float32{theme.Small: 2, theme.Middle: 3, theme.Large: 4}[p.Size]
-	color := ui.NewMemo(func() s.Color { return fill(theme.Of()) })
-	root := ui.Row().Role(ui.RoleProgress).Range(0, 100, func() float64 {
-		return float64(pct())
-	})
-	root.Style(
-		s.Width(d),
-		s.Height(d),
-		s.Align(s.Center),
-		s.Justify(s.Center),
-		s.NoShrink(true),
-		s.AlignSelf(s.Start),
-		theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }),
-	)
-	root.Draw(func(pt *ui.Painter, r ui.Rect) {
-		tk := theme.TokensFor(pt.Theme())
-		frac := shown.Peek() / 100
-		cx, cy, rad := r.X+r.W/2, r.Y+r.H/2, d/2-stroke
-		var ring ui.Path
-		pt.StrokePath(ring.Circle(cx, cy, rad), stroke, tk.FillTertiary)
-		if frac <= 0 {
-			return
-		}
-		tint := color.Peek()
-		var arc ui.Path
-		steps := max(2, int(96*frac))
-		for i := 0; i <= steps; i++ {
-			a := float64(frac) * 2 * math.Pi * float64(i) / float64(steps)
-			x, y := cx+rad*float32(math.Sin(a)), cy-rad*float32(math.Cos(a))
-			if i == 0 {
-				arc.MoveTo(x, y)
-			} else {
-				arc.LineTo(x, y)
-			}
-		}
-		pt.StrokePath(arc.Cap(ui.RoundCap), stroke, tint)
-	})
-	ui.Effect(func() {
-		_ = shown.Get()
-		_ = color.Get()
-		root.Repaint()
-	})
-	if p.ShowInfo && d >= 40 {
-		font := float32(12)
-		if d >= 72 {
-			font = 17
-		}
-		root.Style(s.FontSize(font))
-		root.Children(func() {
-			ui.Show(func() bool {
-				st := p.Status
-				if p.StatusSource != nil {
-					st = p.StatusSource()
-				}
-				return st == ProgressSuccess || st == ProgressException
-			}, func() {
-				ui.Icon(func() *ui.SVG {
-					if statusOf(p) == ProgressSuccess {
-						return lucide.Check()
-					}
-					return lucide.X()
-				}).Style(s.FontSize(font+2), theme.Style(func(tk *theme.Tokens) s.Attr {
-					return s.TextColor(fill(tk))
-				}))
-			}, func() {
-				ui.Text(func() string {
-					text := strconv.FormatFloat(float64(pct()), 'f', -1, 32) + "%"
-					if p.Format != nil {
-						text = p.Format(pct())
-					}
-					return text
-				}).Style(s.SingleLine(true), s.FontFeatures("tnum"))
-			})
+	color := ui.NewMemo(func() s.Color { return fill(theme.TokensOf(c)) })
+	buildCircle := func() ui.Element {
+		root := ui.Row().Role(ui.RoleProgress).Range(0, 100, func() float64 {
+			return float64(pct())
 		})
+		root.Style(
+			s.Width(d),
+			s.Height(d),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.NoShrink(true),
+			s.AlignSelf(s.Start),
+			theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }),
+		)
+		root.Draw(func(pt *ui.Painter, r ui.Rect) {
+			tk := theme.TokensFor(pt.Theme())
+			frac := shown.Peek() / 100
+			cx, cy, rad := r.X+r.W/2, r.Y+r.H/2, d/2-stroke
+			var ring ui.Path
+			pt.StrokePath(ring.Circle(cx, cy, rad), stroke, tk.FillTertiary)
+			if frac <= 0 {
+				return
+			}
+			tint := fill(tk)
+			var arc ui.Path
+			steps := max(2, int(96*frac))
+			for i := 0; i <= steps; i++ {
+				a := float64(frac) * 2 * math.Pi * float64(i) / float64(steps)
+				x, y := cx+rad*float32(math.Sin(a)), cy-rad*float32(math.Cos(a))
+				if i == 0 {
+					arc.MoveTo(x, y)
+				} else {
+					arc.LineTo(x, y)
+				}
+			}
+			pt.StrokePath(arc.Cap(ui.RoundCap), stroke, tint)
+		})
+		ui.Effect(func() {
+			_ = shown.Get()
+			_ = color.Get()
+			root.Repaint()
+		})
+		if p.ShowInfo && d >= 40 {
+			font := float32(12)
+			if d >= 72 {
+				font = 17
+			}
+			root.Style(s.FontSize(font))
+			root.Children(func() {
+				ui.Show(func() bool {
+					st := statusOf(p)
+					return st == ProgressSuccess || st == ProgressException
+				}, func() {
+					ui.Icon(func() *ui.SVG {
+						if statusOf(p) == ProgressSuccess {
+							return lucide.Check()
+						}
+						return lucide.X()
+					}).Style(s.FontSize(font+2), theme.Style(func(tk *theme.Tokens) s.Attr {
+						return s.TextColor(fill(tk))
+					}))
+				}, func() {
+					ui.Text(func() string {
+						text := strconv.FormatFloat(float64(pct()), 'f', -1, 32) + "%"
+						if p.Format != nil {
+							text = p.Format(pct())
+						}
+						return text
+					}).Style(s.SingleLine(true), s.FontFeatures("tnum"))
+				})
+			})
+		}
+		return root
 	}
-	return root
+	if p.DescriptionText == nil {
+		return buildCircle()
+	}
+	wrap := ui.Column().Style(s.Gap(6), s.Align(s.Center), s.NoShrink(true), s.AlignSelf(s.Start))
+	wrap.Children(func() {
+		buildCircle().Style(s.AlignSelf(s.Center))
+		ui.Text(p.DescriptionText).Style(
+			s.FontSize(12),
+			theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }),
+		)
+	})
+	return wrap
 }
 
 func statusOf(p ProgressProps) ProgressStatus {

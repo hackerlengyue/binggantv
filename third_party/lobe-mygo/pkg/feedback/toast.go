@@ -85,14 +85,14 @@ const (
 func ToastHost(p ToastHostProps) ui.Element {
 	top := p.Placement >= ToastTopRight
 	ui.ToastViewportBase(func(v ui.Element) {
-		v.Style(s.Position(s.Absolute), s.Padding(16), s.Gap(toastGap))
+		v.Style(s.Position(s.Absolute), s.Left(0), s.Right(0), s.Padding(16), s.Gap(toastGap))
 		switch p.Placement {
 		case ToastBottomLeft, ToastTopLeft:
-			v.Style(s.Left(0), s.Align(s.Start))
+			v.Style(s.Align(s.Start))
 		case ToastBottom, ToastTop:
-			v.Style(s.Left(0), s.Right(0), s.Align(s.Center))
+			v.Style(s.Align(s.Center))
 		default:
-			v.Style(s.Right(0), s.Align(s.End))
+			v.Style(s.Align(s.End))
 		}
 		if top {
 			v.Style(s.Top(0))
@@ -103,7 +103,7 @@ func ToastHost(p ToastHostProps) ui.Element {
 		toast(t, top)
 	})
 	holder := ui.Box().IgnoreInput(true)
-	holder.Style(s.Width(0), s.Height(0))
+	holder.Style(s.Position(s.Absolute), s.Width(0), s.Height(0))
 	return holder
 }
 
@@ -143,7 +143,7 @@ func toast(t ui.ToastParts, top bool) {
 						ui.Text(t.Description).Style(s.LineHeight(1.5), s.Grow(1))
 					}
 					close := t.CloseButton()
-					close.Label(l10n.Text("close"))
+					close.Label(l10n.Bind("close"))
 					close.Style(
 						s.Width(20),
 						s.Height(20),

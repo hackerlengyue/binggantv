@@ -173,7 +173,7 @@ func alertIcon(t AlertType) *ui.SVG {
 }
 
 func closeButton() ui.Element {
-	b := ui.ButtonBase().Label(l10n.Text("close"))
+	b := ui.ButtonBase().Label(l10n.Bind("close"))
 	b.Style(
 		s.Width(32),
 		s.Height(32),
