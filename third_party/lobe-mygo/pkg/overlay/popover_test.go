@@ -125,3 +125,39 @@ func TestPopoverPanelTakesTheWindowsConfig(t *testing.T) {
 		t.Errorf("panel = %+v, want the Config's BgElevated %+v", got, light.BgElevated)
 	}
 }
+
+func TestPopoverPreservesAnchorOnClickBeforeAndAfter(t *testing.T) {
+	openBefore := ui.NewSignal(false)
+	openAfter := ui.NewSignal(false)
+	clicksBefore, clicksAfter := 0, 0
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		ui.Row().Style(s.Gap(24)).Children(func() {
+			a := ui.ButtonBase().Style(s.Padding(6, 12)).OnClick(func() { clicksBefore++ }).Children(func() {
+				ui.Text("Before")
+			})
+			Popover(a, openBefore, PopoverProps{}, func(panel ui.Element) { ui.Text("PopBefore") })
+
+			b := ui.ButtonBase().Style(s.Padding(6, 12)).Children(func() {
+				ui.Text("After")
+			})
+			Popover(b, openAfter, PopoverProps{}, func(panel ui.Element) { ui.Text("PopAfter") })
+			b.OnClick(func() { clicksAfter++ })
+		})
+	}), 400, 300)
+
+	if err := tt.Click("Before"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(time.Second)
+	if clicksBefore != 1 || !openBefore.Peek() || !tt.HasText("PopBefore") {
+		t.Fatalf("before: clicks=%d open=%v hasText=%v", clicksBefore, openBefore.Peek(), tt.HasText("PopBefore"))
+	}
+
+	if err := tt.Click("After"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(time.Second)
+	if clicksAfter != 1 || !openAfter.Peek() || !tt.HasText("PopAfter") {
+		t.Fatalf("after: clicks=%d open=%v hasText=%v", clicksAfter, openAfter.Peek(), tt.HasText("PopAfter"))
+	}
+}

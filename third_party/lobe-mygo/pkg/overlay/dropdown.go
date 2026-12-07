@@ -93,37 +93,73 @@ func menuPanel(panel ui.Element) {
 	theme.Elevate(panel, theme.BoxShadowSecondary)
 }
 
-// menuRows makes the menu's rows, following an ItemsSource as it changes.
-func menuRows(m *ui.MenuParts, p DropdownMenuProps) {
-	ui.Dynamic(func() {
-		items := p.Items
-		if p.ItemsSource != nil {
-			items = p.ItemsSource()
-		}
-		for i, it := range items {
-			if it.Divider {
-				m.Separator().Key(i).Style(
-					s.Height(1),
-					s.Margin(4, 0),
-					s.AlignSelf(s.Stretch),
-					theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.Border) }),
-				)
-				continue
-			}
-			key := any(it.Key)
-			if it.Key == "" {
-				key = i
-			}
-			menuItem(m, it, p.OnChoose).Key(key)
-		}
-	})
+type menuRowKey struct {
+	divider bool
+	key     string
+	occ     int
+	idx     int
 }
 
-func menuItem(m *ui.MenuParts, it MenuItem, choose func(string)) ui.Element {
-	item := m.Item().Disabled(it.Disabled)
+type menuEntry struct {
+	rowKey menuRowKey
+	item   MenuItem
+}
+
+func buildMenuEntries(items []MenuItem) []menuEntry {
+	entries := make([]menuEntry, len(items))
+	counts := make(map[string]int, len(items))
+	for i, it := range items {
+		var rk menuRowKey
+		switch {
+		case it.Divider:
+			rk = menuRowKey{divider: true, idx: i}
+		case it.Key != "":
+			occ := counts[it.Key]
+			counts[it.Key] = occ + 1
+			rk = menuRowKey{key: it.Key, occ: occ}
+		default:
+			rk = menuRowKey{idx: i}
+		}
+		entries[i] = menuEntry{rowKey: rk, item: it}
+	}
+	return entries
+}
+
+// menuRows makes the menu's rows, preserving row identity and keyboard focus across ItemsSource
+// updates when item keys stay the same.
+func menuRows(m *ui.MenuParts, p DropdownMenuProps) {
+	renderRow := func(entry *ui.Store[menuEntry]) {
+		if entry.Peek().item.Divider {
+			m.Separator().Style(
+				s.Height(1),
+				s.Margin(4, 0),
+				s.AlignSelf(s.Stretch),
+				theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.Border) }),
+			)
+			return
+		}
+		menuItem(m, entry, p.OnChoose)
+	}
+	keyFn := func(e menuEntry) menuRowKey { return e.rowKey }
+	if p.ItemsSource != nil {
+		ui.ForStore(func() []menuEntry { return buildMenuEntries(p.ItemsSource()) }, keyFn, renderRow)
+		return
+	}
+	ui.ForStore(buildMenuEntries(p.Items), keyFn, renderRow)
+}
+
+func menuItem(m *ui.MenuParts, entry *ui.Store[menuEntry], choose func(string)) ui.Element {
+	disabled := entry.Select(func(e *menuEntry) bool { return e.item.Disabled })
+	label := entry.Select(func(e *menuEntry) string { return e.item.Label })
+	extra := entry.Select(func(e *menuEntry) string { return e.item.Extra })
+	hotkey := entry.Select(func(e *menuEntry) string { return e.item.Hotkey })
+	icon := entry.Select(func(e *menuEntry) *ui.SVG { return e.item.Icon })
+
+	item := m.Item().Disabled(disabled)
 	item.Style(
 		menuItemTransition,
 		theme.Style(func(tk *theme.Tokens) s.Attr {
+			it := entry.Get().item
 			attrs := []s.Attr{
 				s.Padding(6, 12),
 				s.MinHeight(32),
@@ -155,41 +191,47 @@ func menuItem(m *ui.MenuParts, it MenuItem, choose func(string)) ui.Element {
 	)
 	item.OnClick(func() {
 		if choose != nil {
-			choose(it.Key)
+			choose(entry.Peek().item.Key)
 		}
 	})
 	item.Children(func() {
 		ui.Row().Style(s.Grow(1)).Children(func() {
-			if it.Icon != nil {
-				ui.Icon(it.Icon).Style(
-					s.FontSize(14),
-					s.Margin(0, 12, 0, 0),
-					theme.Style(func(tk *theme.Tokens) s.Attr {
-						switch {
-						case it.Disabled:
-							return s.TextColor(tk.TextDisabled)
-						case it.Danger:
-							return s.TextColor(tk.Error)
-						}
-						return s.TextColor(tk.TextSecondary)
-					}),
-				)
-			}
-			ui.Text(it.Label).Style(s.Grow(1), s.SingleLine(true))
-			if it.Extra != "" {
-				ui.Text(it.Extra).Style(
+			ui.Show(func() bool { return icon.Get() != nil }, func() {
+				ui.DynamicOn(icon.Get, func(svg *ui.SVG) {
+					if svg == nil {
+						return
+					}
+					ui.Icon(svg).Style(
+						s.FontSize(14),
+						s.Margin(0, 12, 0, 0),
+						theme.Style(func(tk *theme.Tokens) s.Attr {
+							it := entry.Get().item
+							switch {
+							case it.Disabled:
+								return s.TextColor(tk.TextDisabled)
+							case it.Danger:
+								return s.TextColor(tk.Error)
+							}
+							return s.TextColor(tk.TextSecondary)
+						}),
+					)
+				})
+			})
+			ui.Text(label).Style(s.Grow(1), s.SingleLine(true))
+			ui.Show(func() bool { return extra.Get() != "" }, func() {
+				ui.Text(extra).Style(
 					s.Font("monospace"),
 					s.FontSize(12),
 					s.Padding(0, 0, 0, 16),
 					s.SingleLine(true),
 					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) }),
 				)
-			}
-			if it.Hotkey != "" {
+			})
+			ui.Show(func() bool { return hotkey.Get() != "" }, func() {
 				// The cap sits 5 DIPs from the row's top, bottom and end alike, so its glyphs line up
 				// with the icon's 12 DIP inset; the negative margins keep it from growing the 32 DIP row.
-				display.Hotkey(it.Hotkey, display.HotkeyProps{Compact: true}).Style(s.Margin(-2, -7, -2, 16))
-			}
+				display.Hotkey(hotkey, display.HotkeyProps{Compact: true}).Style(s.Margin(-2, -7, -2, 16))
+			})
 		})
 	})
 	return item

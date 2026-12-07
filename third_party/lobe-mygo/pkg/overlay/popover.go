@@ -19,7 +19,36 @@ func Popover(anchor ui.Element, open *ui.Signal[bool], p PopoverProps, content f
 	if anchor.ID() == 0 || open == nil {
 		return
 	}
-	anchor.OnClick(func() { open.Set(!open.Peek()) })
+	// Toggle via chained pointer and key handlers rather than OnClick so caller OnClick
+	// handlers registered either before or after Popover are preserved.
+	anchorSize := anchor.Size()
+	pressed := false
+	anchor.OnPointer(func(ev ui.PointerEvent) {
+		if ev.Button != 0 {
+			return
+		}
+		switch ev.Kind {
+		case ui.PointerPress:
+			pressed = true
+		case ui.PointerCancel:
+			pressed = false
+		case ui.PointerRelease:
+			if !pressed {
+				return
+			}
+			pressed = false
+			sz := anchorSize.Peek()
+			if ev.X >= 0 && ev.Y >= 0 && ev.X <= sz.Width && ev.Y <= sz.Height {
+				open.Set(!open.Peek())
+			}
+		}
+	})
+	anchor.OnKey(func(ev ui.KeyEvent) bool {
+		if ev.Mods == 0 && !ev.Repeat && (ev.Key == ui.KeyEnter || ev.Key == ui.KeySpace) {
+			open.Set(!open.Peek())
+		}
+		return false
+	})
 	ui.PopoverBase(anchor, open, func(panel ui.Element) {
 		panel.Style(
 			s.Padding(12),

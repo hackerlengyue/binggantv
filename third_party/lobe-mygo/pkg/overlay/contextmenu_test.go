@@ -42,3 +42,40 @@ func TestContextMenuOpensOnRightClick(t *testing.T) {
 		t.Errorf("chosen %q, texts %q", chosen, tt.Texts())
 	}
 }
+
+func TestContextMenuPreservesKeyboardFocusAcrossItemsSourceUpdate(t *testing.T) {
+	label := ui.NewSignal("Rename")
+	var chosen []string
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20)).Children(func() {
+			target := ui.Box().Focusable().Style(s.Width(200), s.Height(100)).Label("file")
+			ContextMenu(target, DropdownMenuProps{
+				ItemsSource: func() []MenuItem {
+					return []MenuItem{
+						{Key: "rename", Label: label.Get()},
+						{Key: "delete", Label: "Delete"},
+					}
+				},
+				OnChoose: func(k string) { chosen = append(chosen, k) },
+			})
+		})
+	}, 400, 300)
+
+	tt.Key(0, ui.KeyTab)
+	tt.Key(ui.Shift, ui.KeyF10)
+	tt.Advance(time.Second)
+	if !tt.HasText("Rename") {
+		t.Fatalf("context menu did not open via keyboard: %q", tt.Texts())
+	}
+	label.Set("Renommer")
+	tt.Frame()
+	if !tt.HasText("Renommer") {
+		t.Fatalf("label did not update: %q", tt.Texts())
+	}
+	tt.Key(0, ui.KeyEnter)
+	tt.Advance(time.Second)
+	if len(chosen) != 1 || chosen[0] != "rename" {
+		t.Fatalf("chosen = %v, want [rename]", chosen)
+	}
+}

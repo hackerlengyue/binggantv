@@ -29,28 +29,79 @@ var tipContentTransition = s.Of(
 	s.Enter(s.Opacity(0)),
 )
 
-// One tip shows at a time in a window, so the warm window in which the next shows at once is kept
-// for the window, as MyGo's own tips keep it: the window is held weakly, so that keeping it here
-// does not keep the window alive.
-var tipWarmth struct {
-	mu sync.Mutex
-	c  weak.Pointer[ui.Context]
-	at time.Time
+// One tip shows at a time in a window, so both the active tip and the warm window in which the
+// next shows at once are kept per window, held weakly so keeping them here does not retain closed
+// windows.
+type tipHandle struct {
+	deactivate func()
 }
 
-func markTipHidden(c *ui.Context, at time.Time) {
-	tipWarmth.mu.Lock()
-	tipWarmth.c, tipWarmth.at = weak.Make(c), at
-	tipWarmth.mu.Unlock()
+type windowTips struct {
+	c      weak.Pointer[ui.Context]
+	active *tipHandle
+	lastAt time.Time
 }
 
-func lastTipHidden(c *ui.Context) (time.Time, bool) {
-	tipWarmth.mu.Lock()
-	defer tipWarmth.mu.Unlock()
-	if tipWarmth.c.Value() != c {
-		return time.Time{}, false
+var tipRegistry struct {
+	mu      sync.Mutex
+	windows []*windowTips
+}
+
+func tipWindowLocked(c *ui.Context, create bool) *windowTips {
+	var found *windowTips
+	n := 0
+	for _, w := range tipRegistry.windows {
+		wc := w.c.Value()
+		if wc == nil {
+			continue
+		}
+		tipRegistry.windows[n] = w
+		n++
+		if wc == c {
+			found = w
+		}
 	}
-	return tipWarmth.at, true
+	clear(tipRegistry.windows[n:])
+	tipRegistry.windows = tipRegistry.windows[:n]
+	if found == nil && create {
+		found = &windowTips{c: weak.Make(c)}
+		tipRegistry.windows = append(tipRegistry.windows, found)
+	}
+	return found
+}
+
+func activateTip(c *ui.Context, h *tipHandle) {
+	tipRegistry.mu.Lock()
+	w := tipWindowLocked(c, true)
+	var prev *tipHandle
+	if w.active != h {
+		prev = w.active
+		w.active = h
+	}
+	tipRegistry.mu.Unlock()
+	if prev != nil && prev.deactivate != nil {
+		prev.deactivate()
+	}
+}
+
+func deactivateTip(c *ui.Context, h *tipHandle, at time.Time) {
+	tipRegistry.mu.Lock()
+	if w := tipWindowLocked(c, false); w != nil && w.active == h {
+		w.active = nil
+		if !at.IsZero() {
+			w.lastAt = at
+		}
+	}
+	tipRegistry.mu.Unlock()
+}
+
+func tipWarmState(c *ui.Context, h *tipHandle) (otherActive bool, lastAt time.Time) {
+	tipRegistry.mu.Lock()
+	defer tipRegistry.mu.Unlock()
+	if w := tipWindowLocked(c, false); w != nil {
+		return w.active != nil && w.active != h, w.lastAt
+	}
+	return false, time.Time{}
 }
 
 type TooltipProps struct {
@@ -69,12 +120,47 @@ func Tooltip[L ui.StringValue](anchor ui.Element, text L, p TooltipProps) {
 	anchor.Description(text)
 	c := ui.Current()
 	read := stringValue(text)
-	open := ui.NewSignal(false)
+
+	// Capture the theme active at mount time (which includes any enclosing ui.Themed scope),
+	// and follow window theme changes only when the window theme itself changes afterward.
+	mountTheme := c.Theme()
+	activeTheme := mountTheme
+	ui.Watch(c.Theme, func(t, _ *ui.Theme) {
+		if t != nil && t != mountTheme {
+			activeTheme = t
+		}
+	})
+
+	armed := ui.NewSignal(false)
+	visible := ui.NewMemo(func() bool {
+		return armed.Get() && read() != ""
+	})
+
 	var cancel func()
-	showing, hovering := false, false
+	hovering, focused, dismissed := false, false, false
+
+	cancelTimer := func() {
+		if cancel != nil {
+			cancel()
+			cancel = nil
+		}
+	}
+
+	var handle *tipHandle
+	handle = &tipHandle{
+		deactivate: func() {
+			cancelTimer()
+			if armed.Peek() {
+				armed.Set(false)
+			}
+		},
+	}
 
 	delay := func() time.Duration {
-		d := c.Theme().TooltipDelay
+		var d time.Duration
+		if activeTheme != nil {
+			d = activeTheme.TooltipDelay
+		}
 		switch {
 		case d < 0:
 			return 0
@@ -84,81 +170,97 @@ func Tooltip[L ui.StringValue](anchor ui.Element, text L, p TooltipProps) {
 		return d
 	}
 	hide := func() {
-		if cancel != nil {
-			cancel()
-			cancel = nil
-		}
-		if open.Peek() {
-			open.Set(false)
-			showing = false
-			markTipHidden(c, c.Now())
+		cancelTimer()
+		if armed.Peek() {
+			armed.Set(false)
 		}
 	}
-	show := func() {
-		if read() == "" {
-			return
-		}
-		if cancel != nil {
-			cancel()
-			cancel = nil
-		}
-		if !open.Peek() {
-			open.Set(true)
-			showing = true
+	dismiss := func() {
+		dismissed = true
+		hide()
+	}
+	arm := func() {
+		cancelTimer()
+		if !armed.Peek() {
+			armed.Set(true)
 		}
 	}
 	warm := func() bool {
-		if showing {
+		if visible.Peek() {
 			return true
 		}
-		at, ok := lastTipHidden(c)
-		return ok && c.Now().Sub(at) <= delay()*2/3
+		other, at := tipWarmState(c, handle)
+		if other {
+			return true
+		}
+		return !at.IsZero() && c.Now().Sub(at) <= delay()*2/3
 	}
 
-	ui.OnCleanup(func() {
-		if cancel != nil {
-			cancel()
-			cancel = nil
+	ui.Watch(visible.Get, func(on, _ bool) {
+		if on {
+			activateTip(c, handle)
+		} else {
+			deactivateTip(c, handle, c.Now())
 		}
+	})
+
+	ui.OnCleanup(func() {
+		cancelTimer()
+		deactivateTip(c, handle, time.Time{})
 	})
 	anchor.OnHover(func(in bool) {
 		hovering = in
-		switch {
-		case !in && !anchor.FocusVisible():
-			hide()
-		case in && (warm() || delay() == 0):
-			show()
-		case in:
-			if cancel != nil {
-				cancel()
-				cancel = nil
+		if !in {
+			if !focused {
+				dismissed = false
+				hide()
 			}
-			cancel = c.After(delay(), func() {
-				cancel = nil
-				show()
-			})
+			return
 		}
+		if dismissed {
+			return
+		}
+		if warm() || delay() == 0 {
+			arm()
+			return
+		}
+		cancelTimer()
+		cancel = c.After(delay(), func() {
+			cancel = nil
+			if hovering && !dismissed {
+				arm()
+			}
+		})
 	})
 	anchor.OnFocus(func(on bool) {
+		focused = on && anchor.FocusVisible()
 		if on {
-			if anchor.FocusVisible() {
-				show()
+			if focused && !dismissed {
+				arm()
 			}
-		} else if !hovering {
+			return
+		}
+		if !hovering {
+			dismissed = false
 			hide()
 		}
 	})
-	anchor.OnPress(func(down bool) {
-		if down {
-			hide()
+	anchor.ObserveInput(func(ev ui.InputEvent) {
+		switch ev.Kind {
+		case ui.InputPointerDown:
+			dismiss()
+		case ui.InputKeyDown:
+			if ev.Key == ui.KeyEnter || ev.Key == ui.KeySpace || ev.Key == ui.KeyEscape {
+				dismiss()
+			}
 		}
 	})
 
-	ui.Show(open.Get, func() {
+	ui.Show(visible.Get, func() {
 		ui.AttachTo(anchor, p.Placement.place(tipGap), func(tip ui.Element) {
 			tip.Role(ui.RoleTooltip).
 				IgnoreInput(true).
-				OverlayShortcut(0, ui.KeyEscape, hide).
+				OverlayShortcut(0, ui.KeyEscape, dismiss).
 				Style(
 					s.Padding(4, 8),
 					s.MaxWidth(320),
@@ -174,6 +276,9 @@ func Tooltip[L ui.StringValue](anchor ui.Element, text L, p TooltipProps) {
 				)
 			theme.Elevate(tip, theme.BoxShadowTertiary)
 			ui.DynamicOn(read, func(text string) {
+				if text == "" {
+					return
+				}
 				ui.Row().Style(s.Gap(6), tipContentTransition).Children(func() {
 					ui.Text(text)
 					if p.Hotkey != "" {

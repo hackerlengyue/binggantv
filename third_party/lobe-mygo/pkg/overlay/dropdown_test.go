@@ -124,3 +124,39 @@ func TestDropdownMenuItemLook(t *testing.T) {
 		t.Errorf("Delete is %v DIPs below Share, want a row plus the 9 DIP divider", gap)
 	}
 }
+
+func TestDropdownMenuPreservesKeyboardFocusAcrossItemsSourceUpdate(t *testing.T) {
+	open := ui.NewSignal(false)
+	label := ui.NewSignal("Rename")
+	var chosen []string
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		DropdownMenu(open, DropdownMenuProps{
+			ItemsSource: func() []MenuItem {
+				return []MenuItem{
+					{Key: "rename", Label: label.Get()},
+					{Key: "delete", Label: "Delete"},
+				}
+			},
+			OnChoose: func(key string) { chosen = append(chosen, key) },
+		}, func(tr ui.Element) {
+			tr.Style(s.Padding(6, 12)).Children(func() { ui.Text("Actions") })
+		})
+	}), 400, 400)
+
+	tt.Key(0, ui.KeyTab)
+	tt.Key(0, ui.KeyEnter)
+	tt.Advance(time.Second)
+	if !open.Peek() || !tt.HasText("Rename") {
+		t.Fatalf("menu did not open via keyboard: open=%v texts=%q", open.Peek(), tt.Texts())
+	}
+	label.Set("Renommer")
+	tt.Frame()
+	if !tt.HasText("Renommer") {
+		t.Fatalf("label did not update: texts=%q", tt.Texts())
+	}
+	tt.Key(0, ui.KeyEnter)
+	tt.Advance(time.Second)
+	if len(chosen) != 1 || chosen[0] != "rename" {
+		t.Fatalf("chosen = %v, want [rename]", chosen)
+	}
+}

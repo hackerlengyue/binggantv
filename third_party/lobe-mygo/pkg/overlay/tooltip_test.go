@@ -119,3 +119,110 @@ func TestTooltipMovingToAnotherAnchorKeepsTheTextOnItsLines(t *testing.T) {
 		}
 	}
 }
+
+func TestTooltipOnTextInsideButtonDoesNotBlockClick(t *testing.T) {
+	clicks := 0
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		ui.ButtonBase().Style(s.Padding(8, 16)).OnClick(func() { clicks++ }).Children(func() {
+			lbl := ui.Text("Save")
+			Tooltip(lbl, "Save file", TooltipProps{})
+		})
+	}), 400, 300)
+	if err := tt.Click("Save"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if clicks != 1 {
+		t.Fatalf("clicks = %d, want 1", clicks)
+	}
+}
+
+func TestTooltipKeyboardDismissAndSingleTipPerWindow(t *testing.T) {
+	firstClicks := 0
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		ui.Row().Style(s.Gap(16)).Children(func() {
+			b1 := ui.ButtonBase().Style(s.Padding(6, 12)).OnClick(func() { firstClicks++ }).Children(func() {
+				ui.Text("First")
+			})
+			Tooltip(b1, "First tip", TooltipProps{})
+			b2 := ui.ButtonBase().Style(s.Padding(6, 12)).Children(func() {
+				ui.Text("Second")
+			})
+			Tooltip(b2, "Second tip", TooltipProps{})
+		})
+	}), 400, 300)
+	// Tab to First: tip shows; press Enter: action runs and tip hides.
+	tt.Key(0, ui.KeyTab)
+	tt.Advance(time.Second)
+	if !tt.HasText("First tip") {
+		t.Fatalf("expected First tip on Tab focus, texts=%q", tt.Texts())
+	}
+	tt.Key(0, ui.KeyEnter)
+	tt.Advance(time.Second)
+	if firstClicks != 1 {
+		t.Fatalf("firstClicks = %d, want 1", firstClicks)
+	}
+	if tt.HasText("First tip") {
+		t.Fatalf("First tip still visible after Enter activation, texts=%q", tt.Texts())
+	}
+	// Tab to Second: Second tip shows; hover First while Second keeps focus: only First tip shows.
+	tt.Key(0, ui.KeyTab)
+	tt.Advance(time.Second)
+	if !tt.HasText("Second tip") {
+		t.Fatalf("expected Second tip on Tab focus, texts=%q", tt.Texts())
+	}
+	firstRect, ok := tt.Find("First")
+	if !ok {
+		t.Fatal("First button not found")
+	}
+	tt.MoveTo(ui.Point{X: firstRect.X + firstRect.W/2, Y: firstRect.Y + firstRect.H/2})
+	tt.Advance(time.Second)
+	if !tt.HasText("First tip") {
+		t.Fatalf("expected First tip after hovering First, texts=%q", tt.Texts())
+	}
+	if tt.HasText("Second tip") {
+		t.Fatalf("both tips visible simultaneously, texts=%q", tt.Texts())
+	}
+}
+
+func TestTooltipEmptyTextTransitions(t *testing.T) {
+	text := ui.NewSignal("")
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		anchor := ui.Box().Style(s.Width(80), s.Height(32), s.Background(s.RGB(200, 200, 200)))
+		Tooltip(anchor, text, TooltipProps{Hotkey: "mod+k"})
+	}), 400, 300)
+	hoverAnchor(tt)
+	if tt.HasText("K") {
+		t.Fatalf("tip shown while text is empty: %q", tt.Texts())
+	}
+	text.Set("Loaded")
+	tt.Advance(time.Second)
+	if !tt.HasText("Loaded") || !tt.HasText("K") {
+		t.Fatalf("tip did not appear when text became non-empty: %q", tt.Texts())
+	}
+	text.Set("")
+	tt.Advance(time.Second)
+	if tt.HasText("Loaded") || tt.HasText("K") {
+		t.Fatalf("tip or hotkey remained visible after text cleared: %q", tt.Texts())
+	}
+}
+
+func TestTooltipRespectsScopedThemeDelay(t *testing.T) {
+	scoped := *ui.LightTheme()
+	scoped.TooltipDelay = 2 * time.Second
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		ui.Themed(&scoped).Children(func() {
+			anchor := ui.Box().Style(s.Width(80), s.Height(32), s.Background(s.RGB(200, 200, 200)))
+			Tooltip(anchor, "Slow tip", TooltipProps{})
+		})
+	}), 400, 300)
+	tt.MoveTo(ui.Point{X: 200, Y: 150})
+	tt.Advance(time.Second)
+	if tt.HasText("Slow tip") {
+		t.Fatal("tip appeared after 1s despite scoped 2s TooltipDelay")
+	}
+	tt.Advance(1200 * time.Millisecond)
+	if !tt.HasText("Slow tip") {
+		t.Fatal("tip did not appear after scoped 2s TooltipDelay elapsed")
+	}
+}
