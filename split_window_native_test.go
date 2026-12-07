@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -179,10 +180,9 @@ func TestSplitRelayWakeResumesVODWithoutDecoderDuration(t *testing.T) {
 		a.finishSplitStartup(s.slots[idx].startID, s.windowGen, &player.Session{}, nil)
 	}
 	a.resumeSplitSlotsAfterSuspend()
-	ui.NewTester(func(c *ui.Context) {
-		applyAPTVTheme(c, true, "")
-		a.renderSplitSlotTile(c, s, 0)
-	}, 480, 320)
+	view := newUITester(t, a.splitWindowView, 480, 320)
+	view.Frame()
+	view.Advance(splitLivePollInterval)
 	if slot.vp == old || seeked != 38*time.Second || slot.wakePosition != 0 {
 		t.Fatalf("wake seek = %v, pending = %v", seeked, slot.wakePosition)
 	}
@@ -266,12 +266,6 @@ func splitNativeFakeListeners(f *fakeNativePlayerSurface) int {
 	return len(f.listeners)
 }
 
-func splitNativeFakeRenders(f *fakeNativePlayerSurface) []fakeRenderCall {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]fakeRenderCall(nil), f.renders...)
-}
-
 // TestSplitNativeTileOpensInProcessSurface covers the happy path: an eligible
 // live tile opens on the platform engine with the channel's HTTP identity and
 // the window's transport/decode switches, renders through the surface, and
@@ -283,10 +277,11 @@ func splitNativeFakeRenders(f *fakeNativePlayerSurface) []fakeRenderCall {
 func TestSplitNativeTileOpensInProcessSurface(t *testing.T) {
 	a := splitNativeTestApp(t)
 	fake := newFakeNativePlayerSurface("test-native")
+	surface := &splitNativeRenderLog{fakeNativePlayerSurface: fake}
 	constructed := 0
 	installSplitNativeConstructor(t, func() (nativePlayerSurface, error) {
 		constructed++
-		return fake, nil
+		return surface, nil
 	})
 
 	a.settings.defaultPlayer = "自动 2"
@@ -321,8 +316,8 @@ func TestSplitNativeTileOpensInProcessSurface(t *testing.T) {
 	if constructed != 1 {
 		t.Fatalf("native constructor called %d times, want 1", constructed)
 	}
-	if slot.nativeSurf != fake {
-		t.Fatalf("slot native surface = %#v, want the fake", slot.nativeSurf)
+	if slot.nativeSurf != surface {
+		t.Fatalf("slot native surface = %#v, want the recorder", slot.nativeSurf)
 	}
 	if slot.nativeUnsub == nil {
 		t.Fatal("native surface subscription was not kept")
@@ -396,17 +391,11 @@ func TestSplitNativeTileOpensInProcessSurface(t *testing.T) {
 		t.Fatal("the audio-focus tile must be unmuted after audio focus is applied")
 	}
 
-	view := ui.NewTester(a.splitWindowView, 960, 600)
+	view := newUITester(t, a.splitWindowView, 960, 600)
 	view.Frame()
-	rendered := false
-	for _, call := range splitNativeFakeRenders(fake) {
-		if call.key == "sp-native-0" && call.aspectIdx == 1 {
-			rendered = true
-			break
-		}
-	}
-	if !rendered {
-		t.Fatalf("tile did not render through the native surface: %#v", splitNativeFakeRenders(fake))
+	renders := surface.rendered()
+	if len(renders) != 1 || !strings.HasPrefix(renders[0], "sp-native-") {
+		t.Fatalf("tile did not render once under its load identity: %#v", renders)
 	}
 }
 
@@ -922,7 +911,7 @@ func TestSplitNativeAudibleReadoutAndBuffering(t *testing.T) {
 	}
 
 	slot.nativeSnap.State = "playing"
-	view := ui.NewTester(a.splitWindowView, 960, 600)
+	view := newUITester(t, a.splitWindowView, 960, 600)
 	view.Frame()
 	if !view.HasText("当前发声：画面 1") {
 		t.Fatalf("native audio readout missing: %q", view.Texts())
@@ -939,6 +928,26 @@ func TestSplitNativeAudibleReadoutAndBuffering(t *testing.T) {
 	if _, ok := view.Find("发声"); ok {
 		t.Fatalf("a muted native window must not show the audio badge: %q", view.Texts())
 	}
+}
+
+// splitNativeRenderLog records the keys a native surface renders under, so a
+// test can prove the retained tile mounts the surface with its load identity.
+type splitNativeRenderLog struct {
+	*fakeNativePlayerSurface
+	mu      sync.Mutex
+	renders []string
+}
+
+func (l *splitNativeRenderLog) Render(key string, _ func() int) {
+	l.mu.Lock()
+	l.renders = append(l.renders, key)
+	l.mu.Unlock()
+}
+
+func (l *splitNativeRenderLog) rendered() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]string(nil), l.renders...)
 }
 
 // splitNativeCountingSurface counts Open calls while delegating to the fake, so
@@ -1084,7 +1093,7 @@ func TestSplitNativeHandoffToSinglePlayerSilencesTiles(t *testing.T) {
 	}
 
 	// The handed-off tile renders its idle Play card again, never a dead surface.
-	view := ui.NewTester(a.splitWindowView, 960, 600)
+	view := newUITester(t, a.splitWindowView, 960, 600)
 	view.Frame()
 	if !view.HasText("交接分屏二台") {
 		t.Fatalf("handed-off tile lost its title: %q", view.Texts())
@@ -1160,7 +1169,7 @@ func TestSplitNativeIdleTilePlayMutesMainPlayer(t *testing.T) {
 	a.player.playing = true
 	a.player.muted = false
 
-	view := ui.NewTester(a.splitWindowView, 960, 600)
+	view := newUITester(t, a.splitWindowView, 960, 600)
 	view.Frame()
 	if err := view.Click("播放"); err != nil {
 		t.Fatalf("click idle Play: %v (texts=%q)", err, view.Texts())

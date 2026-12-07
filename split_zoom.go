@@ -1,11 +1,12 @@
 package main
 
 import (
-	"fmt"
 	"strings"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
+	"github.com/lobehub/lobe-mygo/pkg/theme"
 
 	"binggantv/internal/i18n"
 )
@@ -64,6 +65,7 @@ func (a *app) enterSplitZoom(s *splitWindowState, idx int) bool {
 	}
 	a.applySplitAudioFocus()
 	a.resumeSplitSlotsAfterSuspend()
+	a.publishUI(changeSplitLayout | changeSplitTiles)
 	return true
 }
 
@@ -105,6 +107,7 @@ func (a *app) exitSplitZoom(s *splitWindowState) bool {
 		a.muteMainPlayerForSplit()
 	}
 	a.applySplitAudioFocus()
+	a.publishUI(changeSplitLayout | changeSplitTiles)
 	return true
 }
 
@@ -226,61 +229,93 @@ func (a *app) toggleSplitPauseOthersOnZoom(s *splitWindowState) {
 		a.muteMainPlayerForSplit()
 	}
 	a.applySplitAudioFocus()
+	a.publishUI(changeSplitLayout | changeSplitTiles)
 }
 
-// renderSplitZoomBar draws the floating smoked-glass pill over a zoomed tile: return-to-grid,
+// mountSplitZoomBar mounts the floating smoked-glass pill over a zoomed tile: return-to-grid,
 // the slot badge, and the optional background-pause chip.
-func (a *app) renderSplitZoomBar(c *ui.Context, s *splitWindowState) {
-	tr := i18n.Translator(a.settings.language)
-	idx := s.zoomedSlot
-	if idx < 0 || idx >= splitLayoutSlotCount(s.layoutMode) {
-		return
-	}
-	ui.Row(c.Key("sp-zoom-bar")).Absolute().Left(14).Top(14).
-		Padding(5, 7).Gap(6).AlignItems(ui.Center).Radius(999).
-		Background(splitGlassBarFill).Border(1, splitGlassBorder).Children(func() {
-		backLabel := tr("返回分屏") + " (Esc)"
-		back := ui.ButtonBase(c.Key("sp-zoom-back")).Row().Height(26).Padding(0, 10).
-			Radius(999).Gap(5).AlignItems(ui.Center).Cursor(ui.CursorPointer).KeepFocus().
-			Label(tr("返回分屏")).Tooltip(backLabel)
-		back.Background(splitGlassFill).Border(1, splitGlassBorder)
-		if back.Hovered() || back.Pressed() {
-			back.Background(splitGlassFillHover)
-		}
-		back.Children(func() {
-			ui.Icon(c, lobeDirectionalIcon(c, lucide.ArrowLeft(), lucide.ArrowRight())).FontSize(13).TextColor(splitGlassInk).Shrink(0)
-			ui.Text(c, backLabel).FontSize(12).FontWeight(500).TextColor(splitGlassInk).SingleLine()
-		})
-		if back.Clicked() {
-			a.exitSplitZoom(s)
-			return
-		}
+func (a *app) mountSplitZoomBar(w *windowSignals, sw *splitWindowUI, st *splitWindowState) {
+	tr := trFunc(w)
+	lang := func() string { return w.appearance.language.Get() }
+	backLabel := func() string { return i18n.T(lang(), "返回分屏") + " (Esc)" }
+	ui.Row().
+		Style(
+			s.Position(s.Absolute), s.Left(14), s.Top(14),
+			s.Padding(5, 7), s.Gap(6), s.Align(s.Center), s.Radius(999),
+			s.Background(splitGlassBarFill),
+			s.BorderWidth(1), s.BorderColor(splitGlassBorder),
+		).
+		Children(func() {
+			back := ui.ButtonBase().
+				Style(
+					s.Height(26), s.PaddingX(10), s.Radius(999), s.Gap(5),
+					s.Align(s.Center), s.Cursor(s.CursorPointer),
+					s.Background(splitGlassFill),
+					s.BorderWidth(1), s.BorderColor(splitGlassBorder),
+					s.Hover(s.Background(splitGlassFillHover)),
+					s.Pressed(s.Background(splitGlassFillHover)),
+				).
+				KeepFocus().
+				Label(tr("返回分屏")).
+				Tooltip(backLabel)
+			back.Children(func() {
+				ui.Icon(lobeDirectionalIcon(lucide.ArrowLeft(), lucide.ArrowRight())).
+					Style(s.FontSize(13), s.NoShrink(true), s.TextColor(splitGlassInk))
+				ui.Text(backLabel).Style(
+					s.FontSize(12), s.FontWeight(500), s.SingleLine(true),
+					s.TextColor(splitGlassInk),
+				)
+			})
+			back.OnClick(func() { a.exitSplitZoom(st) })
 
-		ui.Text(c, fmt.Sprintf(tr("画面 %d"), idx+1)).FontSize(11.5).
-			TextColor(ui.RGBA(255, 255, 255, 0.72)).Padding(0, 2).SingleLine()
+			ui.Text(func() string {
+				return i18n.Tf(lang(), "画面 %d", w.split.zoomedSlot.Get()+1)
+			}).Style(
+				s.FontSize(11.5), s.Padding(0, 2), s.SingleLine(true),
+				s.TextColor(s.RGBA(255, 255, 255, 0.72)),
+			)
 
-		pauseLabel := tr("暂停后台画面")
-		pauseChip := ui.ButtonBase(c.Key("sp-zoom-pause")).Row().Height(24).Padding(0, 9).
-			Radius(999).Gap(4).AlignItems(ui.Center).Cursor(ui.CursorPointer).KeepFocus().
-			Label(pauseLabel).Tooltip(pauseLabel)
-		if s.pauseOthersOnZoom {
-			pauseChip.Background(splitGlassActiveFill).Border(1, splitGlassActiveInk)
-		} else {
-			pauseChip.Background(splitGlassFill).Border(1, splitGlassBorder)
-		}
-		if pauseChip.Hovered() || pauseChip.Pressed() {
-			pauseChip.Background(splitGlassFillHover)
-		}
-		pauseChip.Children(func() {
-			ink := splitGlassInk
-			if s.pauseOthersOnZoom {
-				ink = splitGlassActiveInk
-			}
-			ui.Icon(c, lucide.Pause()).FontSize(12).TextColor(ink).Shrink(0)
-			ui.Text(c, pauseLabel).FontSize(11.5).FontWeight(500).TextColor(ink).SingleLine()
+			pauseLabel := tr("暂停后台画面")
+			pauseChip := ui.ButtonBase().
+				Style(
+					s.Height(24), s.PaddingX(9), s.Radius(999), s.Gap(4),
+					s.Align(s.Center), s.Cursor(s.CursorPointer),
+					theme.Style(func(tk *theme.Tokens) s.Attr {
+						if sw.w.split.pauseOthersOnZoom.Get() {
+							return s.Of(
+								s.Background(splitGlassActiveFill),
+								s.BorderWidth(1), s.BorderColor(splitGlassActiveInk),
+								s.Hover(s.Background(splitGlassFillHover)),
+								s.Pressed(s.Background(splitGlassFillHover)),
+							)
+						}
+						return s.Of(
+							s.Background(splitGlassFill),
+							s.BorderWidth(1), s.BorderColor(splitGlassBorder),
+							s.Hover(s.Background(splitGlassFillHover), s.BorderColor(splitGlassBorder)),
+							s.Pressed(s.Background(splitGlassFillHover), s.BorderColor(splitGlassBorder)),
+						)
+					}),
+				).
+				KeepFocus().
+				Label(pauseLabel).
+				Tooltip(pauseLabel)
+			pauseChip.Children(func() {
+				ink := func() s.Color {
+					if sw.w.split.pauseOthersOnZoom.Get() {
+						return splitGlassActiveInk
+					}
+					return splitGlassInk
+				}
+				ui.Icon(lucide.Pause()).Style(
+					s.FontSize(12), s.NoShrink(true),
+					s.Dynamic(func() s.Attr { return s.TextColor(ink()) }),
+				)
+				ui.Text(pauseLabel).Style(
+					s.FontSize(11.5), s.FontWeight(500), s.SingleLine(true),
+					s.Dynamic(func() s.Attr { return s.TextColor(ink()) }),
+				)
+			})
+			pauseChip.OnClick(func() { a.toggleSplitPauseOthersOnZoom(st) })
 		})
-		if pauseChip.Clicked() {
-			a.toggleSplitPauseOthersOnZoom(s)
-		}
-	})
 }

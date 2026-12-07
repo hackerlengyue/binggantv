@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -588,7 +589,7 @@ func TestSplitDoubleClickZoomsAndEscapeRestores(t *testing.T) {
 	ch := splitNativeTestChannel("双击缩放", 1)
 	s.slots[0] = splitSlot{channel: &ch, title: ch.Name(), configID: "", streamURL: ch.URL(), routes: []model.Channel{ch}}
 
-	view := ui.NewTester(a.splitWindowView, 960, 600)
+	view := newUITester(t, a.splitWindowView, 960, 600)
 	view.Frame()
 	rect, ok := view.Find("画面 1")
 	if !ok {
@@ -596,10 +597,8 @@ func TestSplitDoubleClickZoomsAndEscapeRestores(t *testing.T) {
 	}
 	// Click the quiet top-left corner: the idle card's centered Play button owns
 	// the tile's geometric center, and a double click there is a Play click.
-	x, y := rect.X+16, rect.Y+16
-	view.ClickAt(x, y)
-	view.Frame()
-	view.ClickAt(x, y)
+	point := ui.Point{X: rect.X + 16, Y: rect.Y + 16}
+	view.ClickCount(point, 2)
 	view.Frame()
 	if s.zoomedSlot != 0 {
 		t.Fatalf("double click did not zoom slot 0 (zoomedSlot=%d, texts=%q)", s.zoomedSlot, view.Texts())
@@ -663,7 +662,7 @@ func TestSplitPresetPopoverAndModalRender(t *testing.T) {
 	s.presetsEpoch = a.storeEpoch.Load()
 	s.presetMenuOpen = true
 
-	view := ui.NewTester(a.splitWindowView, 900, 600)
+	view := newUITester(t, a.splitWindowView, 900, 600)
 	view.Frame()
 	if !view.HasText("界面预设") || !view.HasText("保存当前布局…") {
 		t.Fatalf("presets popover missing rows: %q", view.Texts())
@@ -673,6 +672,7 @@ func TestSplitPresetPopoverAndModalRender(t *testing.T) {
 	s.presetModalOpen = true
 	s.presetModalMode = splitPresetModalSave
 	s.presetModalName = "界面预设"
+	a.publishUI(changeSplitLayout)
 	view.Frame()
 	if !view.HasText("保存预设") || !view.HasText("将覆盖同名预设「界面预设」") {
 		t.Fatalf("save modal missing validation hint: %q", view.Texts())
@@ -799,7 +799,7 @@ func TestSplitPresetSaveAtCapacityThroughPopover(t *testing.T) {
 	}
 	firstID := s.presets[0].ID
 	s.presetMenuOpen = true
-	view := ui.NewTester(a.splitWindowView, 960, 600)
+	view := newUITester(t, a.splitWindowView, 960, 600)
 	view.Frame()
 	if view.Click(i18n.T(string(i18n.LangEn), "保存当前布局…")) != nil || !s.presetModalOpen {
 		t.Error("Save Current Layout must open the modal at capacity")
@@ -828,13 +828,20 @@ func TestSplitDeletePresetReportsDeletedName(t *testing.T) {
 		}
 	}
 	s.presetMenuOpen = true
-	view := ui.NewTester(a.splitWindowView, 960, 600)
+	view := newUITester(t, a.splitWindowView, 960, 600)
 	view.Frame()
 	if view.Click("删除 首个预设") != nil || len(s.presets) != 1 || s.presets[0].Name != "下个预设" {
 		t.Fatalf("delete did not remove the first preset: %+v", s.presets)
 	}
-	if len(a.scopedNotices) != 1 || a.scopedNotices[0].scope != winScopeSplit ||
-		a.scopedNotices[0].toast.Title != "已删除预设「首个预设」" {
+	// The notice may still wait in the scoped queue or already show as a toast
+	// through the window's toast host, so accept either.
+	named := view.HasText("已删除预设「首个预设」")
+	for _, n := range a.scopedNotices {
+		if n.scope == winScopeSplit && n.toast.Title == "已删除预设「首个预设」" {
+			named = true
+		}
+	}
+	if !named {
 		t.Fatalf("delete notice did not name the deleted preset: %+v", a.scopedNotices)
 	}
 }
@@ -848,7 +855,7 @@ func TestSplitPresetPopoverEscapeAndMutualExclusion(t *testing.T) {
 			s.slots[1] = splitPresetTestSlot(ch, "", ch.Name(), false)
 			s.presetMenuOpen = true
 			s.clearConfirmOpen = action == "escape"
-			view := ui.NewTester(a.splitWindowView, 960, 600)
+			view := newUITester(t, a.splitWindowView, 960, 600)
 			view.Frame()
 			switch action {
 			case "escape":
@@ -881,53 +888,73 @@ type splitRenderRecorder struct {
 	record func(string)
 }
 
-func (f *splitRenderRecorder) Render(_ *ui.Context, key string, _ int) {
+func (f *splitRenderRecorder) Render(key string, _ func() int) {
 	f.record(key)
 }
 
-func TestSplitDragSwapRendersEachSurfaceOncePerBuild(t *testing.T) {
+// TestSplitDragSwapPreservesSurfaces covers the tile surface lifetime: mounting
+// the window renders each tile's native surface once, an unrelated tile's
+// health tick never remounts a sibling's surface, and a drag-swap moves the
+// live slot structs (and their load-keyed surfaces) without restarting them.
+func TestSplitDragSwapPreservesSurfaces(t *testing.T) {
 	for _, mode := range []string{splitLayoutGrid, splitLayoutMainSub} {
 		t.Run(mode, func(t *testing.T) {
 			a := splitNativeTestApp(t)
 			s := a.splitState()
 			s.layoutMode = mode
 			a.settings.splitLayoutMode = mode
-			var keys [2][]string
-			for i := range keys {
+			var renders [2][]string
+			var startIDs [2]uint64
+			for i := range renders {
+				i := i
 				ch := splitNativeTestChannel("Draggable", i)
+				startIDs[i] = nextSplitStartID()
 				s.slots[i] = splitSlot{
 					channel: &ch,
+					title:   ch.Name(),
+					startID: startIDs[i],
 					nativeSurf: &splitRenderRecorder{
 						fakeNativePlayerSurface: newFakeNativePlayerSurface("test-native"),
-						record:                  func(key string) { keys[i] = append(keys[i], key) },
+						record:                  func(key string) { renders[i] = append(renders[i], key) },
 					},
 				}
 			}
 			first := s.slots[0].nativeSurf
-			var builds [][2][]string
-			view := ui.NewTester(func(c *ui.Context) {
-				keys = [2][]string{}
-				a.splitWindowView(c)
-				builds = append(builds, keys)
-			}, 1100, 650)
+			firstKey := "sp-native-" + strconv.FormatUint(startIDs[0], 10)
+			view := newUITester(t, a.splitWindowView, 1100, 650)
+			view.Frame()
+			if len(renders[0]) != 1 || len(renders[1]) != 1 {
+				t.Fatalf("mount should render each surface once: %v", renders)
+			}
+			if renders[0][0] != firstKey {
+				t.Fatalf("slot 0 render key = %q, want its load identity %q", renders[0][0], firstKey)
+			}
+
+			// A health tick on slot 0 must not remount slot 1's surface.
+			s.slots[0].nativeSnap = player.BackendSnapshot{State: "playing"}
+			a.publishUI(changeSplitTiles | changeSplitLayout)
+			view.Frame()
+			if len(renders[0]) != 1 || len(renders[1]) != 1 {
+				t.Fatalf("a slot-0 health tick remounted a surface: %v", renders)
+			}
+
 			from, ok1 := view.Find("画面 1")
 			to, ok2 := view.Find("画面 2")
 			if !ok1 || !ok2 {
-				t.Fatal("drag tiles are missing")
+				t.Fatalf("drag tiles are missing: %q", view.Texts())
 			}
-			view.Press(from.X+16, from.Y+16)
-			view.Move(from.X+40, from.Y+16)
-			view.Move(to.X+16, to.Y+16)
-			builds = nil
-			view.Release(to.X+16, to.Y+16)
+			view.Press(ui.Point{X: from.X + 16, Y: from.Y + 16}, 0)
+			view.MoveTo(ui.Point{X: from.X + 40, Y: from.Y + 16})
+			view.MoveTo(ui.Point{X: to.X + 16, Y: to.Y + 16})
+			view.Release(ui.Point{X: to.X + 16, Y: to.Y + 16})
 			view.Frame()
 			if s.slots[1].nativeSurf != first {
 				t.Fatal("drop did not swap the surfaces")
 			}
-			for _, build := range builds {
-				if len(build[0]) != 1 || len(build[1]) != 1 || build[0][0] == build[1][0] {
-					t.Fatalf("a build should mount both surfaces exactly once: %v", build)
-				}
+			// The swap moved both load identities to new slots, so each surface
+			// mounts once more under its own tab, never the other's.
+			if len(renders[0]) != 2 || len(renders[1]) != 2 {
+				t.Fatalf("swap should remount each moved surface once: %v", renders)
 			}
 		})
 	}
@@ -936,7 +963,7 @@ func TestSplitDragSwapRendersEachSurfaceOncePerBuild(t *testing.T) {
 func TestSplitZoomShortcutsIgnoreInvalidActiveSlot(t *testing.T) {
 	a := splitNativeTestApp(t)
 	s := a.splitState()
-	view := ui.NewTester(a.splitWindowView, 960, 600)
+	view := newUITester(t, a.splitWindowView, 960, 600)
 	for _, active := range []int{-1, maxSplitSlots} {
 		s.activeSlot = active
 		view.Frame()
@@ -1029,15 +1056,13 @@ func TestSplitPresetReferencesBaseChannelAndFavoritedMedia(t *testing.T) {
 }
 
 func TestSplitPresetPopoverActionsShareTheirPresetRow(t *testing.T) {
-	a := &app{settings: uiSettings{language: "简体中文"}}
-	s := &splitWindowState{
-		presetsLoaded: true, presetMenuOpen: true,
-		presets: []splitPreset{{ID: "a", Name: "Layout A"}, {ID: "b", Name: "Layout B"}},
-	}
-	tester := ui.NewTester(func(c *ui.Context) {
-		anchor := ui.Button(c.Key("anchor"), "Presets")
-		a.renderSplitPresets(c, s, anchor)
-	}, 800, 600)
+	a := splitNativeTestApp(t)
+	s := a.splitState()
+	s.presetsLoaded = true
+	s.presetsEpoch = a.storeEpoch.Load()
+	s.presets = []splitPreset{{ID: "a", Name: "Layout A"}, {ID: "b", Name: "Layout B"}}
+	s.presetMenuOpen = true
+	tester := newUITester(t, a.splitWindowView, 800, 600)
 	tester.Frame()
 	for _, p := range s.presets {
 		load, ok := tester.Find(p.Name)

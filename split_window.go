@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -15,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/video"
 	"github.com/lobehub/lobe-mygo/pkg/action"
@@ -80,55 +80,69 @@ const (
 // The split window always uses the Lobe Dark cinema palette so tiles and
 // overlays maintain crisp light-on-dark contrast with calm blue focus cues.
 var (
-	splitGlassInk        = ui.RGBA(255, 255, 255, 0.94)
-	splitGlassDangerInk  = ui.RGBA(255, 186, 186, 0.95)
-	splitGlassActiveInk  = ui.Hex("#60A5FA")
-	splitGlassHoverFill  = ui.RGBA(255, 255, 255, 0.16)
-	splitGlassActiveFill = ui.RGBA(59, 130, 246, 0.22)
-	splitGlassBarFill    = ui.RGBA(10, 12, 16, 0.80)
-	splitBadgePillFill   = ui.RGBA(10, 12, 16, 0.72)
+	splitGlassInk        = s.RGBA(255, 255, 255, 0.94)
+	splitGlassDangerInk  = s.RGBA(255, 186, 186, 0.95)
+	splitGlassActiveInk  = s.Hex("#60A5FA")
+	splitGlassHoverFill  = s.RGBA(255, 255, 255, 0.16)
+	splitGlassActiveFill = s.RGBA(59, 130, 246, 0.22)
+	splitGlassBarFill    = s.RGBA(10, 12, 16, 0.80)
+	splitBadgePillFill   = s.RGBA(10, 12, 16, 0.72)
 
 	// The tile call-to-action pills use the same fixed dark-glass palette as the
 	// overlays so controls remain crisp over video frames.
-	splitGlassFill           = ui.RGBA(255, 255, 255, 0.14)
-	splitGlassFillHover      = ui.RGBA(255, 255, 255, 0.22)
-	splitGlassBorder         = ui.RGBA(255, 255, 255, 0.16)
-	splitGlassPrimaryFill    = ui.Hex("#2563EB")
-	splitGlassPrimaryHover   = ui.Hex("#3B82F6")
-	splitGlassPrimaryPressed = ui.Hex("#1D4ED8")
-	splitGlassLoadingInk     = ui.RGBA(255, 255, 255, 0.85)
+	splitGlassFill           = s.RGBA(255, 255, 255, 0.14)
+	splitGlassFillHover      = s.RGBA(255, 255, 255, 0.22)
+	splitGlassBorder         = s.RGBA(255, 255, 255, 0.16)
+	splitGlassPrimaryFill    = s.Hex("#2563EB")
+	splitGlassPrimaryHover   = s.Hex("#3B82F6")
+	splitGlassPrimaryPressed = s.Hex("#1D4ED8")
+	splitGlassLoadingInk     = s.RGBA(255, 255, 255, 0.85)
 	// splitTileActiveBorder and splitTileIdleBorder frame the audio-focus and
 	// idle tiles. Both focus states keep a 2px frame: the width never changes,
 	// so moving focus cannot shrink the picture or resize the macOS NSView hosting it.
-	splitTileActiveBorder      = ui.Hex("#3B82F6")
-	splitTileMutedActiveBorder = ui.RGBA(59, 130, 246, 0.35)
-	splitTileIdleBorder        = ui.RGBA(255, 255, 255, 0.09)
-	splitTileEmptyHoverBorder  = ui.RGBA(255, 255, 255, 0.22)
+	splitTileActiveBorder      = s.Hex("#3B82F6")
+	splitTileMutedActiveBorder = s.RGBA(59, 130, 246, 0.35)
+	splitTileIdleBorder        = s.RGBA(255, 255, 255, 0.09)
+	splitTileEmptyHoverBorder  = s.RGBA(255, 255, 255, 0.22)
 	// splitTileDropBorder and splitTileDropFill highlight a tile a dragged channel would land on.
-	splitTileDropBorder = ui.Hex("#60A5FA")
-	splitTileDropFill   = ui.RGBA(96, 165, 250, 0.16)
+	splitTileDropBorder = s.Hex("#60A5FA")
+	splitTileDropFill   = s.RGBA(96, 165, 250, 0.16)
 
 	// Calm opaque dark-cinema highlights for picker rows and toolbar pills, avoiding
 	// blinding white Accent/Primary fills in dark cinema mode.
-	splitPickerSelectedFill   = ui.Hex("#1D3557")
-	splitPickerSelectedBorder = ui.Hex("#3B82F6")
-	splitPickerHoverFill      = ui.Hex("#172235")
-	splitPickerHoverBorder    = ui.RGBA(59, 130, 246, 0.45)
-	splitMuteActiveFill       = ui.Hex("#4A3214")
-	splitMuteActiveHover      = ui.Hex("#5C3F19")
-	splitMuteActiveBorder     = ui.RGBA(245, 158, 11, 0.55)
-	splitMuteActiveIcon       = ui.Hex("#FCD34D")
-	splitReadoutLiveFill      = ui.Hex("#172B4D")
-	splitReadoutLiveHover     = ui.Hex("#1D3557")
-	splitReadoutLiveBorder    = ui.RGBA(59, 130, 246, 0.55)
-	splitDangerPillFill       = ui.Hex("#5B1D24")
-	splitDangerPillHover      = ui.Hex("#73232D")
-	splitDangerPillBorder     = ui.RGBA(248, 113, 113, 0.55)
+	splitPickerSelectedFill   = s.Hex("#1D3557")
+	splitPickerSelectedBorder = s.Hex("#3B82F6")
+	splitPickerHoverFill      = s.Hex("#172235")
+	splitPickerHoverBorder    = s.RGBA(59, 130, 246, 0.45)
+	splitMuteActiveFill       = s.Hex("#4A3214")
+	splitMuteActiveHover      = s.Hex("#5C3F19")
+	splitMuteActiveBorder     = s.RGBA(245, 158, 11, 0.55)
+	splitMuteActiveIcon       = s.Hex("#FCD34D")
+	splitReadoutLiveFill      = s.Hex("#172B4D")
+	splitReadoutLiveHover     = s.Hex("#1D3557")
+	splitReadoutLiveBorder    = s.RGBA(59, 130, 246, 0.55)
+	splitDangerPillFill       = s.Hex("#5B1D24")
+	splitDangerPillHover      = s.Hex("#73232D")
+	splitDangerPillBorder     = s.RGBA(248, 113, 113, 0.55)
 )
+
+// nativeAspectMatchesTile reports whether one decoded frame's aspect ratio matches the tile it
+// is drawn into, so the renderer may crop encoder macroblock padding instead of leaving hairline
+// bars around it (see player.NativeFrameAspectPaddingTolerance).
+//
+// The tile is the box the surface was asked to paint, never the window: a 16:9 split-screen
+// window holds ~4:3 tiles, so comparing a 16:9 frame against the window made every tile look
+// like a padded frame and Cover cropped 20-25% of the picture away.
+//
+// It lives here rather than beside the libmpv surface (player_backend_mpv.go, linux/windows
+// only) so the fit decision is unit-testable on every platform.
+func nativeAspectMatchesTile(tileW, tileH float32, frameW, frameH int) bool {
+	return player.NativeFrameAspectMatchesCanvas(float64(tileW), float64(tileH), float64(frameW), float64(frameH))
+}
 
 // splitOverlayIconInk reports the glyph color an overlay control draws in its state: white by
 // default, cinema blue for the audio-focus control, and a soft red for the close control.
-func splitOverlayIconInk(active, danger bool) ui.Color {
+func splitOverlayIconInk(active, danger bool) s.Color {
 	switch {
 	case danger:
 		return splitGlassDangerInk
@@ -146,178 +160,85 @@ func splitVideoFit(aspect string) ui.Fit {
 	return ui.Contain
 }
 
-// splitAspectIndex maps the app's aspect preference onto the native surface's framing index
-// (0=自适应/contain, 1=16:9, 2=铺满/cover, 3=4:3), exactly as the single-player window's
-// applyAspectPreference does, so a split tile frames its picture like the main player.
-func splitAspectIndex(aspect string) int {
-	switch strings.TrimSpace(aspect) {
-	case "16:9":
-		return 1
-	case "铺满":
-		return 2
-	case "4:3":
-		return 3
-	default:
-		return 0
-	}
-}
-
-// nativeAspectMatchesTile reports whether one decoded frame's aspect ratio matches the tile it
-// is drawn into, so the renderer may crop encoder macroblock padding instead of leaving hairline
-// bars around it (see player.NativeFrameAspectPaddingTolerance).
-//
-// The tile is the box the surface was asked to paint, never the window: a 16:9 split-screen
-// window holds ~4:3 tiles, so comparing a 16:9 frame against the window made every tile look
-// like a padded frame and Cover cropped 20-25% of the picture away.
-//
-// It lives here rather than beside the libmpv surface (player_backend_mpv.go, linux/windows
-// only) so the fit decision is unit-testable on every platform.
-func nativeAspectMatchesTile(tileW, tileH float32, frameW, frameH int) bool {
-	return player.NativeFrameAspectMatchesCanvas(float64(tileW), float64(tileH), float64(frameW), float64(frameH))
-}
-
 // splitGlassIcon draws one borderless overlay control with the light-on-dark treatment of
 // player_window.go's aptvGlassIcon, so every icon stays crisp over the video in both themes.
-func splitGlassIcon(c *ui.Context, svg *ui.SVG, label, tooltip string, active, danger bool) ui.Element {
-	b := ui.ButtonBase(c).Size(24, 24).Radius(6).Center().Cursor(ui.CursorPointer).Label(label)
-	if tooltip != "" {
-		b.Tooltip(tooltip)
-	}
-	switch {
-	case active:
-		b.Background(splitGlassActiveFill)
-	case b.Hovered():
-		b.Background(splitGlassHoverFill)
-	}
+// active is read in the control's bindings, so moving the audio focus repaints only this glyph.
+func splitGlassIcon[V ui.StringValue, I ui.SVGValue](svg I, label, tooltip V, active func() bool, danger bool, onClick func()) ui.Element {
+	b := ui.ButtonBase().
+		Style(
+			s.Width(24), s.Height(24), s.Radius(6),
+			s.Align(s.Center), s.Justify(s.Center),
+			s.Cursor(s.CursorPointer),
+			s.Dynamic(func() s.Attr {
+				if active() {
+					return s.Background(splitGlassActiveFill)
+				}
+				return s.Of(
+					s.Background(s.Transparent),
+					s.Hover(s.Background(splitGlassHoverFill)),
+					s.Pressed(s.Background(splitGlassHoverFill)),
+				)
+			}),
+		).
+		Label(label)
+	b.Tooltip(tooltip)
 	b.Children(func() {
-		ui.Icon(c, svg).FontSize(14).TextColor(splitOverlayIconInk(active, danger))
+		ui.Icon(svg).Style(
+			s.FontSize(14),
+			s.Dynamic(func() s.Attr { return s.TextColor(splitOverlayIconInk(active(), danger)) }),
+		)
 	})
+	if onClick != nil {
+		b.OnClick(onClick)
+	}
 	return b
-}
-
-// splitTileBorder reports a tile's frame width and color for its audio-focus
-// state. The width is constant so switching focus never resizes the picture.
-// The active color is the calm dark-cinema blue for crisp non-text contrast.
-func splitTileBorder(active bool) (float32, ui.Color) {
-	if active {
-		return 2, splitTileActiveBorder
-	}
-	return 2, splitTileIdleBorder
-}
-
-// splitTileBorderForSlot reports a tile's constant 2px frame for its populated/muted focus state.
-// Empty tiles stay on the idle border, globally muted active tiles soften the blue cue, and only
-// a populated unmuted active tile draws the bright #3B82F6 focus frame.
-func splitTileBorderForSlot(s *splitWindowState, idx int) (float32, ui.Color) {
-	if s == nil || idx < 0 || idx >= splitLayoutSlotCount(s.layoutMode) {
-		return splitTileBorder(false)
-	}
-	if s.activeSlot != idx || s.slots[idx].channel == nil {
-		return splitTileBorder(false)
-	}
-	if s.globalMuted {
-		return 2, splitTileMutedActiveBorder
-	}
-	return splitTileBorder(true)
-}
-
-// splitLayoutSlotCount reports how many tiles the layout mode shows. It is the single source of
-// truth for every active-slot bound in the window; unknown modes report 0.
-func splitLayoutSlotCount(mode string) int {
-	switch mode {
-	case splitLayout2x1:
-		return 2
-	case splitLayoutMainSub, splitLayoutGrid:
-		return 4
-	case splitLayout3x2:
-		return 6
-	case splitLayout3x3:
-		return 9
-	}
-	return 0
-}
-
-// splitSlotCompact reports whether slot idx should collapse secondary overlay actions into an
-// overflow menu based on its layout width share at winW.
-func splitSlotCompact(layoutMode string, idx int, winW float32) bool {
-	switch layoutMode {
-	case splitLayoutMainSub:
-		return idx > 0 && winW < splitMainSubCompactWidth
-	case splitLayout2x1:
-		return winW < splitGrid2CompactWidth
-	case splitLayout3x2, splitLayout3x3:
-		return winW < splitGridDenseCompactWidth
-	default:
-		return winW < splitGridCompactWidth
-	}
-}
-
-// splitRelaySessionCount reports how many visible tiles currently run an FFmpeg-backed relay
-// session, so the toolbar can warn before six or nine transmuxers saturate the machine.
-func splitRelaySessionCount(s *splitWindowState) int {
-	if s == nil {
-		return 0
-	}
-	count := 0
-	for i := 0; i < splitLayoutSlotCount(s.layoutMode); i++ {
-		if s.slots[i].relaySess != nil {
-			count++
-		}
-	}
-	return count
-}
-
-// splitPopulatedCount reports how many visible split slots currently hold a channel. Hidden
-// capacity beyond the active layout is never counted.
-func splitPopulatedCount(s *splitWindowState) int {
-	if s == nil {
-		return 0
-	}
-	visible := splitLayoutSlotCount(s.layoutMode)
-	n := 0
-	for i := 0; i < visible; i++ {
-		if s.slots[i].channel != nil {
-			n++
-		}
-	}
-	return n
 }
 
 // splitGlassButton draws one tile call to action as a dark-glass pill in the
 // tiles' fixed light-on-dark palette. primary paints the cinema-blue call to
 // action with white text.
-func splitGlassButton(c *ui.Context, key, label string, primary bool) ui.Element {
-	b := ui.ButtonBase(c.Key(key)).Row().Center().Padding(4, 12).Radius(999).
-		Cursor(ui.CursorPointer).Label(label)
-	switch {
-	case primary && b.Pressed():
-		b.Background(splitGlassPrimaryPressed).Border(1, splitGlassPrimaryPressed)
-	case primary && b.Hovered():
-		b.Background(splitGlassPrimaryHover).Border(1, splitGlassPrimaryHover)
-	case primary:
-		b.Background(splitGlassPrimaryFill).Border(1, splitGlassPrimaryFill)
-	case b.Pressed():
-		b.Background(splitGlassFillHover).Border(1, splitGlassBorder)
-	case b.Hovered():
-		b.Background(splitGlassFillHover).Border(1, splitGlassBorder)
-	default:
-		b.Background(splitGlassFill).Border(1, splitGlassBorder)
-	}
+func splitGlassButton[L ui.StringValue](label L, primary bool, onClick func()) ui.Element {
 	ink := splitGlassInk
 	if primary {
-		ink = ui.Hex("#FFFFFF")
+		ink = s.Hex("#FFFFFF")
 	}
+	b := ui.ButtonBase().
+		Style(
+			s.Padding(4, 12), s.Radius(999),
+			s.Cursor(s.CursorPointer),
+			s.Dynamic(func() s.Attr {
+				if primary {
+					return s.Of(
+						s.Background(splitGlassPrimaryFill),
+						s.BorderWidth(1), s.BorderColor(splitGlassPrimaryFill),
+						s.Hover(s.Background(splitGlassPrimaryHover), s.BorderColor(splitGlassPrimaryHover)),
+						s.Pressed(s.Background(splitGlassPrimaryPressed), s.BorderColor(splitGlassPrimaryPressed)),
+					)
+				}
+				return s.Of(
+					s.Background(splitGlassFill),
+					s.BorderWidth(1), s.BorderColor(splitGlassBorder),
+					s.Hover(s.Background(splitGlassFillHover), s.BorderColor(splitGlassBorder)),
+					s.Pressed(s.Background(splitGlassFillHover), s.BorderColor(splitGlassBorder)),
+				)
+			}),
+		).
+		Label(label)
 	b.Children(func() {
-		ui.Text(c, label).FontSize(12).FontWeight(500).TextColor(ink).SingleLine()
+		ui.Text(label).Style(s.FontSize(12), s.FontWeight(500), s.TextColor(ink), s.SingleLine(true))
 	})
+	if onClick != nil {
+		b.OnClick(onClick)
+	}
 	return b
 }
 
 // splitTileSpinner draws a tile's loading indicator in the fixed bright
 // light-on-dark ink; the theme's secondary text is dark in Light mode and
 // would vanish over the black tile.
-func splitTileSpinner(c *ui.Context) {
-	feedback.Spin(c, feedback.SpinProps{Size: theme.Middle}, nil).AlignSelf(ui.Center).TextColor(splitGlassLoadingInk)
+func splitTileSpinner() {
+	feedback.Spin(feedback.SpinProps{Size: theme.Middle}, nil).
+		Style(s.AlignSelf(s.Center), s.TextColor(splitGlassLoadingInk))
 }
 
 // splitSlotPlaybackFn replaces the real relay + native player startup in headless tests, so
@@ -564,18 +485,12 @@ type splitWindowState struct {
 	nextHealthCheck time.Time
 	pollHealth      bool
 
-	pickerSlot         int // -1 while the picker is closed
-	pickerQuery        string
-	pickerSelected     int  // selected row in the picker list, -1 for none
-	pickerSource       int  // 0 = active config, 1 = favorites
-	pickerFocusSearch  bool // auto-focus search bar when opening picker
-	pickerFocusList    bool // move focus to picker list when arrowing from search
-	pickerScrollReset  bool
-	pickerSearchHandle ui.Handle
-	pickerListHandle   ui.Handle
-	toolbarFocus       int  // FocusBind value for toolbar buttons to clear focus after activation
-	clearConfirmOpen   bool // two-step confirmation popover for 清空全部
-	seeded             bool
+	pickerSlot       int // -1 while the picker is closed
+	pickerQuery      string
+	pickerSelected   int  // selected row in the picker list, -1 for none
+	pickerSource     int  // 0 = active config, 1 = favorites
+	clearConfirmOpen bool // two-step confirmation popover for 清空全部
+	seeded           bool
 
 	// Cached picker source & filter so a 10,000-channel config is not rescanned every frame.
 	// pickerFilterValid is cleared whenever pickerAll is refreshed: the filter key alone cannot
@@ -595,13 +510,12 @@ type splitWindowState struct {
 	presetsEpoch  uint64
 	// presetMenuOpen owns the toolbar presets popover; presetModalOpen owns the
 	// compact Save/Rename modal. presetModalMode, name and id describe its edit.
-	presetMenuOpen   bool
-	presetModalOpen  bool
-	presetModalMode  splitPresetModalMode
-	presetModalName  string
-	presetModalID    string
-	presetModalErr   string
-	presetModalFocus bool
+	presetMenuOpen  bool
+	presetModalOpen bool
+	presetModalMode splitPresetModalMode
+	presetModalName string
+	presetModalID   string
+	presetModalErr  string
 	// lowMemoryNoticeShown keeps the automatic low-memory notice to once per window.
 	lowMemoryNoticeShown bool
 }
@@ -639,43 +553,508 @@ func (a *app) lookupSplitState() (*splitWindowState, bool) {
 	return v.(*splitWindowState), true
 }
 
-// splitWindowView renders the independent multi-view live window. window.go opens it through
+// splitWindowView mounts the independent multi-view live window. window.go opens it through
 // windowManager.openSplit, which points its content at this method.
-func (a *app) splitWindowView(c *ui.Context) {
-	_ = applyAPTVTheme(c, true, "深色", a.settings.language)
-	lobeApplyLangDirection(c, a.settings.language)
-	c.Root().Background(ui.Hex("#0B0C0E"))
+func (a *app) splitWindowView() {
+	a.mountWindowUI(windowSplit, a.mountSplit)()
+}
 
-	s := a.splitState()
-	a.reloadSplitPresetsIfNeeded(s)
-	if !s.seeded {
-		a.seedSplitSlotFromCurrentPlayer()
+// splitTileMode names what one tile shows right now. It is the only key the
+// tile's content subtree remounts on, so a health tick on one slot never
+// rebuilds another slot's picture.
+type splitTileMode int
+
+const (
+	splitTileModeEmpty splitTileMode = iota
+	splitTileModeIdle
+	splitTileModeLoading
+	splitTileModeError
+	splitTileModeRelay
+	splitTileModeNative
+)
+
+// splitSlotUI holds one physical slot's fine-grained signals. Values are
+// copied from the canonical splitSlot by the window's watches; the tile binds
+// them directly, and its native surface is keyed by the slot's load generation.
+type splitSlotUI struct {
+	present      *ui.Signal[bool]
+	title        *ui.Signal[string]
+	errMsg       *ui.Signal[string]
+	startID      *ui.Signal[uint64]
+	mode         *ui.Signal[splitTileMode]
+	aspect       *ui.Signal[int]
+	loading      *ui.Signal[bool]
+	ended        *ui.Signal[bool]
+	buffering    *ui.Signal[bool]
+	audible      *ui.Signal[bool]
+	playing      *ui.Signal[bool]
+	hovered      *ui.Signal[bool]
+	draggingOver *ui.Signal[bool]
+	vp           *ui.Signal[*ui.VideoPlayer]
+	surf         *ui.Signal[nativePlayerSurface]
+}
+
+func splitTileModeOf(slot *splitSlot) splitTileMode {
+	switch {
+	case splitSlotEnded(slot):
+		return splitTileModeIdle
+	case slot.vp != nil:
+		return splitTileModeRelay
+	case slot.nativeSurf != nil && slot.errMsg == "":
+		return splitTileModeNative
+	case slot.loading:
+		return splitTileModeLoading
+	case slot.errMsg != "":
+		return splitTileModeError
+	case slot.channel == nil:
+		return splitTileModeEmpty
+	default:
+		return splitTileModeIdle
 	}
-	if splitLowMemoryProfile(s) {
-		a.announceSplitLowMemory(s)
+}
+
+// splitSlotDisplayTitle is the tile's channel label, or "" for an empty slot.
+func splitSlotDisplayTitle(slot *splitSlot) string {
+	if slot == nil || slot.channel == nil {
+		return ""
 	}
-	now := c.Now()
-	if !now.Before(s.nextHealthCheck) {
-		s.pollHealth = a.reapSplitSlotRuntimeFailures(s, now, c.Preferences().ReduceMotion)
-		if s.pollHealth {
-			s.nextHealthCheck = now.Add(splitLivePollInterval)
+	if title := strings.TrimSpace(slot.title); title != "" {
+		return title
+	}
+	return slot.channel.Name()
+}
+
+func newSplitSlotUI(slot *splitSlot, aspect int) *splitSlotUI {
+	return &splitSlotUI{
+		present:      ui.NewSignal(slot.channel != nil),
+		title:        ui.NewSignal(splitSlotDisplayTitle(slot)),
+		errMsg:       ui.NewSignal(slot.errMsg),
+		startID:      ui.NewSignal(slot.startID),
+		mode:         ui.NewSignal(splitTileModeOf(slot)),
+		aspect:       ui.NewSignal(aspect),
+		loading:      ui.NewSignal(slot.loading),
+		ended:        ui.NewSignal(splitSlotEnded(slot)),
+		buffering:    ui.NewSignal(splitNativeBuffering(slot)),
+		audible:      ui.NewSignal(false),
+		playing:      ui.NewSignal(false),
+		hovered:      ui.NewSignal(false),
+		draggingOver: ui.NewSignal(false),
+		vp:           ui.NewSignal(slot.vp),
+		surf:         ui.NewSignal(slot.nativeSurf),
+	}
+}
+
+// splitWindowUI is one mount's local signals beside the shared w.split
+// projection: overlay visibility, the picker's live query and selection, and
+// each physical slot's readers.
+type splitWindowUI struct {
+	w  *windowSignals
+	st *splitWindowState
+
+	slots     [maxSplitSlots]*splitSlotUI
+	layoutIdx *ui.Signal[int]
+
+	pickerOpen *ui.Signal[bool]
+
+	presetMenuOpen  *ui.Signal[bool]
+	presetModalOpen *ui.Signal[bool]
+	clearConfirm    *ui.Signal[bool]
+	presetName      *ui.Signal[string]
+	presetErr       *ui.Signal[string]
+
+	pickerList *ui.ListElement[splitPickerEntry, string]
+
+	populated     *ui.Signal[int]
+	relaySessions *ui.Signal[int]
+	liveAudio     *ui.Signal[bool]
+
+	ensurePoll func()
+}
+
+// newSplitWindowUI allocates the window projection from the canonical state.
+func (a *app) newSplitWindowUI(w *windowSignals, st *splitWindowState) *splitWindowUI {
+	sw := &splitWindowUI{
+		w:               w,
+		st:              st,
+		layoutIdx:       ui.NewSignal(splitLayoutModeIndex(st.layoutMode)),
+		pickerOpen:      ui.NewSignal(st.pickerSlot >= 0),
+		presetMenuOpen:  ui.NewSignal(st.presetMenuOpen),
+		presetModalOpen: ui.NewSignal(st.presetModalOpen),
+		clearConfirm:    ui.NewSignal(st.clearConfirmOpen),
+		presetName:      ui.NewSignal(st.presetModalName),
+		presetErr:       ui.NewSignal(st.presetModalErr),
+		populated:       ui.NewSignal(splitPopulatedCount(st)),
+		relaySessions:   ui.NewSignal(splitRelaySessionCount(st)),
+		liveAudio:       ui.NewSignal(false),
+		ensurePoll:      func() {},
+	}
+	w.split.layoutMode = ui.NewSignal(st.layoutMode)
+	w.split.pickerQuery = ui.NewSignal(st.pickerQuery)
+	w.split.pickerSelectedKey = ui.NewSignal("")
+	w.split.activeSlot = ui.NewSignal(st.activeSlot)
+	w.split.zoomedSlot = ui.NewSignal(st.zoomedSlot)
+	w.split.pickerSlot = ui.NewSignal(st.pickerSlot)
+	w.split.pickerSource = ui.NewSignal(st.pickerSource)
+	w.split.globalMuted = ui.NewSignal(st.globalMuted)
+	w.split.pauseOthersOnZoom = ui.NewSignal(st.pauseOthersOnZoom)
+	w.split.tilesRev = ui.NewSignal[uint64](0)
+	w.split.presetsRev = ui.NewSignal[uint64](0)
+	w.split.pickerEntries = ui.NewSignalFunc([]splitPickerEntry(nil), nil)
+	w.split.presets = ui.NewSignalFunc([]splitPreset(nil), nil)
+	aspect := splitAspectIndex(a.settings.defaultAspect)
+	for i := 0; i < maxSplitSlots; i++ {
+		sw.slots[i] = newSplitSlotUI(&st.slots[i], aspect)
+	}
+	return sw
+}
+
+// syncSplitLayoutUI projects the canonical layout, focus, zoom and overlay
+// state onto the window signals.
+func (a *app) syncSplitLayoutUI(sw *splitWindowUI) {
+	st, w := sw.st, sw.w
+	if st.zoomedSlot >= 0 &&
+		(st.zoomedSlot >= splitLayoutSlotCount(st.layoutMode) || st.slots[st.zoomedSlot].channel == nil) {
+		// The zoomed tile was cleared or the layout shrank under it.
+		a.exitSplitZoom(st)
+	}
+	w.split.layoutMode.Set(st.layoutMode)
+	w.split.activeSlot.Set(st.activeSlot)
+	w.split.zoomedSlot.Set(st.zoomedSlot)
+	w.split.globalMuted.Set(st.globalMuted)
+	w.split.pauseOthersOnZoom.Set(st.pauseOthersOnZoom)
+	w.split.pickerSlot.Set(st.pickerSlot)
+	w.split.pickerSource.Set(st.pickerSource)
+	sw.layoutIdx.Set(splitLayoutModeIndex(st.layoutMode))
+	sw.pickerOpen.Set(st.pickerSlot >= 0)
+	sw.presetMenuOpen.Set(st.presetMenuOpen)
+	sw.presetModalOpen.Set(st.presetModalOpen)
+	sw.clearConfirm.Set(st.clearConfirmOpen)
+	a.syncSplitPresetsUI(sw)
+}
+
+// syncSplitPresetsUI copies the device-local preset cache onto the popover's list.
+func (a *app) syncSplitPresetsUI(sw *splitWindowUI) {
+	st := sw.st
+	sw.w.split.presets.Set(st.presets)
+	sw.w.split.presetsRev.Set(sw.w.split.presetsRev.Peek() + 1)
+}
+
+// syncSplitTilesUI copies every physical slot's visible state, and the
+// window-wide counts, onto their signals. Signal equality keeps an unchanged
+// slot from notifying its tile, so unrelated health ticks never repaint it.
+func (a *app) syncSplitTilesUI(sw *splitWindowUI) {
+	st, w := sw.st, sw.w
+	aspect := splitAspectIndex(a.settings.defaultAspect)
+	for i := 0; i < maxSplitSlots; i++ {
+		su := sw.slots[i]
+		slot := &st.slots[i]
+		su.present.Set(slot.channel != nil)
+		su.title.Set(splitSlotDisplayTitle(slot))
+		su.errMsg.Set(slot.errMsg)
+		su.startID.Set(slot.startID)
+		su.mode.Set(splitTileModeOf(slot))
+		su.aspect.Set(aspect)
+		su.loading.Set(slot.loading)
+		su.ended.Set(splitSlotEnded(slot))
+		su.buffering.Set(splitNativeBuffering(slot))
+		su.audible.Set(splitSlotAudible(st, i))
+		su.playing.Set(splitSlotActivelyPlaying(slot) && !slot.loading)
+		su.vp.Set(slot.vp)
+		su.surf.Set(slot.nativeSurf)
+	}
+	sw.populated.Set(splitPopulatedCount(st))
+	sw.relaySessions.Set(splitRelaySessionCount(st))
+	sw.liveAudio.Set(splitSlotAudible(st, st.activeSlot))
+	w.split.tilesRev.Set(w.split.tilesRev.Peek() + 1)
+}
+
+// syncSplitChromeUI refreshes the audio-focus presentation when the player
+// chrome publishes, so the toolbar readout and tile badges stay truthful.
+func (a *app) syncSplitChromeUI(sw *splitWindowUI) {
+	st := sw.st
+	for i := 0; i < maxSplitSlots; i++ {
+		sw.slots[i].audible.Set(splitSlotAudible(st, i))
+		sw.slots[i].playing.Set(splitSlotActivelyPlaying(&st.slots[i]) && !st.slots[i].loading)
+	}
+	sw.liveAudio.Set(splitSlotAudible(st, st.activeSlot))
+}
+
+// syncSplitSettingsUI applies the aspect preference to the retained tiles and
+// to every warm native surface, without touching a slot's playback.
+func (a *app) syncSplitSettingsUI(sw *splitWindowUI) {
+	st := sw.st
+	want := splitAspectIndex(a.settings.defaultAspect)
+	for i := 0; i < maxSplitSlots; i++ {
+		slot := &st.slots[i]
+		if slot.nativeSurf != nil && slot.aspectIdx != want {
+			slot.nativeSurf.SetAspectMode(want)
+			slot.aspectIdx = want
+		}
+		sw.slots[i].aspect.Set(want)
+	}
+}
+
+// refreshSplitPickerEntries rebuilds the cached, filtered picker list and
+// publishes it to the list element. It runs in watch applies only.
+func (a *app) refreshSplitPickerEntries(sw *splitWindowUI) {
+	st := sw.st
+	entries := a.filteredSplitPickerEntries(st)
+	sw.w.split.pickerEntries.Set(entries)
+	if sw.pickerList != nil && sw.pickerList.Valid() && len(entries) > 0 {
+		sw.pickerList.ScrollTo(0, s.Start)
+	}
+	if key := sw.w.split.pickerSelectedKey.Peek(); key != "" {
+		idx := -1
+		for i := range entries {
+			if entries[i].listKey() == key {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			sw.w.split.pickerSelectedKey.Set("")
+			st.pickerSelected = -1
 		} else {
-			s.nextHealthCheck = time.Time{}
+			st.pickerSelected = idx
 		}
 	}
-	if s.pollHealth {
-		// A stalled backend can stop asking for frames and publishing snapshots.
-		c.After(s.nextHealthCheck.Sub(now))
-	}
-	a.bindSplitWindowShortcuts(c, s)
+}
 
-	ui.Column(c.Key("sp-root")).Fill().Children(func() {
-		a.renderSplitToolbar(c, s)
-		a.renderSplitSurface(c, s)
+// splitPollNeeded reports whether a tile still needs the health timer: it is
+// loading, waiting for a wake reconnect, or presenting live video.
+func splitPollNeeded(st *splitWindowState) bool {
+	if st == nil {
+		return false
+	}
+	if st.pollHealth {
+		return true
+	}
+	for i := range st.slots {
+		slot := &st.slots[i]
+		if slot.channel == nil || slot.powerPaused {
+			continue
+		}
+		if slot.loading || slot.wakePosition > 0 || splitSlotActivelyPlaying(slot) {
+			return true
+		}
+	}
+	return false
+}
+
+// applySplitPendingWakeSeeks resumes a finite relay tile at the playhead sleep
+// recorded, once its decoder is ready. The old view body did this on the frame
+// that observed readiness; the visibility-gated poll does it instead.
+func (a *app) applySplitPendingWakeSeeks(st *splitWindowState) {
+	for i := range st.slots {
+		slot := &st.slots[i]
+		if slot.startID == 0 || slot.loading || slot.errMsg != "" || slot.powerPaused || slot.zoomPaused {
+			continue
+		}
+		if slot.vp == nil || slot.relaySess == nil || slot.wakePosition <= 0 || !slot.vp.Ready() {
+			continue
+		}
+		position := slot.wakePosition
+		slot.wakePosition = 0
+		slot.vp.Seek(position)
+		a.publishUI(changeSplitTiles | changeSplitLayout)
+	}
+}
+
+// mountSplitPolling runs the split window's seeding, preset reload and health
+// polling in a visibility-gated component: hidden windows drop their timer and
+// revision subscriptions, and restoring the window catches up and resumes.
+func (a *app) mountSplitPolling(w *windowSignals, sw *splitWindowUI) {
+	st := sw.st
+	c := ui.Current()
+	var cancel func()
+	var ticking bool
+	stop := func() {
+		if cancel != nil {
+			cancel()
+			cancel = nil
+		}
+	}
+	var tick func()
+	tick = func() {
+		if ticking {
+			return
+		}
+		ticking = true
+		defer func() { ticking = false }()
+		cancel = nil
+		if !w.alive || w.hidden.Get() {
+			return
+		}
+		a.applySplitPendingWakeSeeks(st)
+		now := c.Now()
+		if !now.Before(st.nextHealthCheck) {
+			st.pollHealth = a.reapSplitSlotRuntimeFailures(st, now, c.Preferences().ReduceMotion)
+			if st.pollHealth {
+				st.nextHealthCheck = now.Add(splitLivePollInterval)
+			} else {
+				st.nextHealthCheck = time.Time{}
+			}
+			a.publishUI(changeSplitTiles | changeSplitLayout)
+		}
+		if st.pollHealth || splitPollNeeded(st) {
+			cancel = c.After(splitLivePollInterval, tick)
+		}
+	}
+	ensure := func() {
+		if !w.alive || w.hidden.Get() || cancel != nil {
+			return
+		}
+		if splitPollNeeded(st) {
+			tick()
+		}
+	}
+	sw.ensurePoll = ensure
+	ui.Watch(func() bool { return !w.hidden.Get() }, func(visible, _ bool) {
+		if !visible {
+			stop()
+			return
+		}
+		a.reloadSplitPresetsIfNeeded(st)
+		if !st.seeded {
+			a.seedSplitSlotFromCurrentPlayer()
+		}
+		if splitLowMemoryProfile(st) {
+			a.announceSplitLowMemory(st)
+		}
+		ensure()
 	})
-	a.renderSplitPicker(c, s)
-	a.renderSplitPresetModal(c, s)
-	a.flushToasts(c)
+	ui.OnCleanup(stop)
+}
+
+// watchSplitWindowUI wires the window's revision watches and the widget-owned
+// state that flows back into the canonical model.
+func (a *app) watchSplitWindowUI(w *windowSignals, sw *splitWindowUI) {
+	st := sw.st
+	a.watchWindowUI(w, changeAppearance, func() { applyAPTVTheme(w, true) })
+	a.watchWindowUI(w, changeSplitLayout, func() {
+		a.syncSplitLayoutUI(sw)
+		sw.ensurePoll()
+	})
+	a.watchWindowUI(w, changeSplitTiles, func() {
+		a.syncSplitTilesUI(sw)
+		sw.ensurePoll()
+	})
+	a.watchWindowUI(w, changeCatalog, func() {
+		a.reloadSplitPresetsIfNeeded(st)
+		a.syncSplitPresetsUI(sw)
+		a.refreshSplitPickerEntries(sw)
+	})
+	a.watchWindowUI(w, changeSettings, func() {
+		// A backup restore or settings reset replaces the store snapshot; the
+		// device-local preset cache must follow the epoch instead of keeping rows
+		// from before the restore.
+		a.reloadSplitPresetsIfNeeded(st)
+		a.syncSplitPresetsUI(sw)
+		a.syncSplitSettingsUI(sw)
+	})
+	a.watchWindowUI(w, changePlayerChrome, func() { a.syncSplitChromeUI(sw) })
+
+	// Widget-owned state: the search field, the list's selection, the layout
+	// segment, and the popovers all write signals first, and these applies
+	// move the choice into the canonical model.
+	ui.Watch(w.split.pickerSlot.Get, func(slot, prev int) {
+		if slot == prev {
+			return
+		}
+		st.pickerQuery = ""
+		st.pickerSelected = -1
+		st.pickerFilterValid = false
+		w.split.pickerQuery.Set("")
+		w.split.pickerSelectedKey.Set("")
+	})
+	ui.Watch(w.split.pickerQuery.Get, func(query, _ string) {
+		if st.pickerQuery != query {
+			st.pickerQuery = query
+			st.pickerSelected = -1
+			w.split.pickerSelectedKey.Set("")
+		}
+		a.refreshSplitPickerEntries(sw)
+	})
+	ui.Watch(w.split.pickerSource.Get, func(source, prev int) {
+		if st.pickerSource != source {
+			st.pickerSource = source
+			st.pickerFilterValid = false
+			st.pickerSelected = -1
+			w.split.pickerSelectedKey.Set("")
+		}
+		if source != prev {
+			a.refreshSplitPickerEntries(sw)
+		}
+	})
+	ui.Watch(w.split.pickerSelectedKey.Get, func(key, _ string) {
+		entries := a.filteredSplitPickerEntries(st)
+		idx := -1
+		for i := range entries {
+			if entries[i].listKey() == key {
+				idx = i
+				break
+			}
+		}
+		st.pickerSelected = idx
+	})
+	ui.Watch(sw.layoutIdx.Get, func(v, _ int) {
+		if v < 0 || v >= len(splitLayoutModes) {
+			return
+		}
+		if mode := splitLayoutModes[v]; mode != st.layoutMode {
+			a.setSplitLayoutMode(mode)
+		}
+	})
+	ui.Watch(sw.presetMenuOpen.Get, func(open, _ bool) {
+		if !open && st.presetMenuOpen {
+			st.presetMenuOpen = false
+			a.publishUI(changeSplitLayout)
+		}
+	})
+	ui.Watch(sw.clearConfirm.Get, func(open, _ bool) {
+		if !open && st.clearConfirmOpen {
+			st.clearConfirmOpen = false
+			a.publishUI(changeSplitLayout)
+		}
+	})
+	ui.Watch(sw.presetModalOpen.Get, func(open, _ bool) {
+		if open {
+			sw.presetName.Set(st.presetModalName)
+			sw.presetErr.Set(st.presetModalErr)
+			return
+		}
+		if st.presetModalOpen {
+			st.presetModalOpen = false
+			a.publishUI(changeSplitLayout)
+		}
+	})
+	ui.Watch(sw.presetName.Get, func(name, _ string) {
+		st.presetModalName = name
+		if st.presetModalErr != "" {
+			st.presetModalErr = ""
+			sw.presetErr.Set("")
+		}
+	})
+}
+
+// mountSplit mounts the retained split window: it applies the dark cinema
+// theme, installs the toast host and the window's signals, then builds the
+// toolbar, surface, picker and preset modal once.
+func (a *app) mountSplit(w *windowSignals) {
+	applyAPTVTheme(w, true)
+	a.mountToastFor(w)
+	ui.Current().Root().Style(s.Background(s.Hex("#0B0C0E")))
+	st := a.splitState()
+	sw := a.newSplitWindowUI(w, st)
+	a.mountSplitPolling(w, sw)
+	a.watchSplitWindowUI(w, sw)
+	a.bindSplitWindowShortcuts(w, st)
+	ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+		a.mountSplitToolbar(w, sw, st)
+		a.mountSplitSurface(w, sw, st)
+	})
+	a.mountSplitPicker(w, sw, st)
+	a.mountSplitPresetModal(w, sw, st)
 }
 
 // bindSplitWindowShortcuts wires Escape (with its exact overlay precedence), 1-9 audio focus,
@@ -683,30 +1062,33 @@ func (a *app) splitWindowView(c *ui.Context) {
 // scope. Escape is a window shortcut rather than a focused-element poll so a focused tile button,
 // the picker's search field, or a just-closed overlay never swallows it. Every shortcut stands
 // down while a text field or the picker owns the keyboard.
-func (a *app) bindSplitWindowShortcuts(c *ui.Context, s *splitWindowState) {
-	c.OnShortcut(0, ui.KeyEscape, func() {
+func (a *app) bindSplitWindowShortcuts(w *windowSignals, st *splitWindowState) {
+	c := ui.Current()
+	ui.Shortcut(0, ui.KeyEscape, func() {
 		if c.ShortcutRepeated() {
 			return
 		}
 		// Exact precedence: picker -> preset modal/popover -> clear confirm ->
 		// zoom -> native fullscreen -> close window.
-		if s.pickerSlot >= 0 {
+		if st.pickerSlot >= 0 {
 			a.closeSplitPicker()
 			return
 		}
-		if s.presetModalOpen {
-			a.closeSplitPresetModal(s)
+		if st.presetModalOpen {
+			a.closeSplitPresetModal(st)
 			return
 		}
-		if s.presetMenuOpen {
-			s.presetMenuOpen = false
+		if st.presetMenuOpen {
+			st.presetMenuOpen = false
+			a.publishUI(changeSplitLayout)
 			return
 		}
-		if s.clearConfirmOpen {
-			s.clearConfirmOpen = false
+		if st.clearConfirmOpen {
+			st.clearConfirmOpen = false
+			a.publishUI(changeSplitLayout)
 			return
 		}
-		if a.exitSplitZoom(s) {
+		if a.exitSplitZoom(st) {
 			return
 		}
 		// Fullscreen is a layer above the tile layout: Escape leaves it before
@@ -716,87 +1098,87 @@ func (a *app) bindSplitWindowShortcuts(c *ui.Context, s *splitWindowState) {
 		}
 		a.closeSplitWindow()
 	})
-	visible := splitLayoutSlotCount(s.layoutMode)
-	for i := 0; i < visible; i++ {
+	for i := 0; i < maxSplitSlots; i++ {
 		slot := i
-		c.OnShortcut(0, splitDigitKeys[slot], func() {
+		ui.Shortcut(0, splitDigitKeys[slot], func() {
 			if c.ShortcutRepeated() {
 				return
 			}
 			// The open picker owns the keyboard: number keys type into its
 			// search field instead of moving the background audio focus.
-			if c.FocusTakesText() || s.pickerSlot >= 0 || s.presetModalOpen {
+			if c.FocusTakesText() || st.pickerSlot >= 0 || st.presetModalOpen {
 				return
 			}
-			if s.slots[slot].channel != nil {
-				s.clearConfirmOpen = false
-				s.presetMenuOpen = false
-				if s.zoomedSlot >= 0 {
-					// While zoomed, a number key switches the zoomed picture so
-					// the sound never comes from a hidden tile.
-					a.enterSplitZoom(s, slot)
-				} else {
-					a.focusSplitSlot(slot)
-				}
+			if slot >= splitLayoutSlotCount(st.layoutMode) || st.slots[slot].channel == nil {
+				return
+			}
+			st.clearConfirmOpen = false
+			st.presetMenuOpen = false
+			if st.zoomedSlot >= 0 {
+				// While zoomed, a number key switches the zoomed picture so
+				// the sound never comes from a hidden tile.
+				a.enterSplitZoom(st, slot)
+			} else {
+				a.focusSplitSlot(slot)
 			}
 		})
 	}
-	c.OnShortcut(0, ui.KeyM, func() {
+	ui.Shortcut(0, ui.KeyM, func() {
 		if c.ShortcutRepeated() {
 			return
 		}
-		if c.FocusTakesText() || s.pickerSlot >= 0 || s.presetModalOpen {
+		if c.FocusTakesText() || st.pickerSlot >= 0 || st.presetModalOpen {
 			return
 		}
-		s.clearConfirmOpen = false
-		s.presetMenuOpen = false
+		st.clearConfirmOpen = false
+		st.presetMenuOpen = false
 		a.toggleSplitGlobalMute()
 	})
-	c.OnShortcut(0, ui.KeyL, func() {
+	ui.Shortcut(0, ui.KeyL, func() {
 		if c.ShortcutRepeated() {
 			return
 		}
-		if c.FocusTakesText() || s.pickerSlot >= 0 || s.presetModalOpen {
+		if c.FocusTakesText() || st.pickerSlot >= 0 || st.presetModalOpen {
 			return
 		}
-		s.clearConfirmOpen = false
-		s.presetMenuOpen = false
+		st.clearConfirmOpen = false
+		st.presetMenuOpen = false
 		a.toggleSplitLayoutMode()
 	})
-	c.OnShortcut(0, ui.KeyP, func() {
+	ui.Shortcut(0, ui.KeyP, func() {
 		if c.ShortcutRepeated() {
 			return
 		}
-		if c.FocusTakesText() || s.pickerSlot >= 0 || s.presetModalOpen {
+		if c.FocusTakesText() || st.pickerSlot >= 0 || st.presetModalOpen {
 			return
 		}
-		s.clearConfirmOpen = false
-		s.presetMenuOpen = !s.presetMenuOpen
+		st.clearConfirmOpen = false
+		st.presetMenuOpen = !st.presetMenuOpen
+		a.publishUI(changeSplitLayout)
 	})
 	zoomActive := func() bool {
-		if c.FocusTakesText() || s.pickerSlot >= 0 || s.presetModalOpen || s.presetMenuOpen || s.clearConfirmOpen {
-			return false
-		}
-		return true
+		return !c.FocusTakesText() && st.pickerSlot < 0 && !st.presetModalOpen &&
+			!st.presetMenuOpen && !st.clearConfirmOpen
 	}
 	for _, key := range []ui.Key{ui.KeySpace, ui.KeyF} {
-		c.OnShortcut(0, key, func() {
+		ui.Shortcut(0, key, func() {
 			if c.ShortcutRepeated() || !zoomActive() {
 				return
 			}
-			if active := s.activeSlot; active >= 0 && active < visible && s.slots[active].channel != nil {
+			active := st.activeSlot
+			if active >= 0 && active < splitLayoutSlotCount(st.layoutMode) && st.slots[active].channel != nil {
 				a.toggleSplitZoom(active)
 			}
 		})
 	}
-	c.OnShortcut(0, ui.KeyEnter, func() {
+	ui.Shortcut(0, ui.KeyEnter, func() {
 		if c.ShortcutRepeated() {
 			return
 		}
-		if c.FocusTakesText() || s.pickerSlot >= 0 || s.clearConfirmOpen || s.presetModalOpen || s.presetMenuOpen {
+		if c.FocusTakesText() || st.pickerSlot >= 0 || st.clearConfirmOpen || st.presetModalOpen || st.presetMenuOpen {
 			return
 		}
-		a.openSplitSlotInPlayer(s.activeSlot)
+		a.openSplitSlotInPlayer(st.activeSlot)
 	})
 }
 
@@ -903,9 +1285,6 @@ func (a *app) closeSplitRuntime() {
 	s.pickerQuery = ""
 	s.pickerSelected = -1
 	s.pickerSource = 0
-	s.pickerFocusSearch = false
-	s.pickerFocusList = false
-	s.toolbarFocus = splitFocusNone
 	s.clearConfirmOpen = false
 	s.zoomedSlot = -1
 	s.pauseOthersOnZoom = false
@@ -923,6 +1302,7 @@ func (a *app) closeSplitRuntime() {
 	s.pickerFilterKey = ""
 	a.restoreMainPlayerAudioAfterSplit(s)
 	a.syncDesktopDisplayAwake()
+	a.publishUI(changeSplitTiles | changeSplitLayout)
 }
 
 // restoreMainPlayerAudioAfterSplit unmutes the single player when the split
@@ -966,300 +1346,556 @@ func (a *app) seedSplitSlotFromCurrentPlayer() {
 	if _, refused := a.splitSlotLocalOriginGate(a.findConfigByID(slot.configID), slot.routeChannel(), slot.configID, slot.streamURL, slot.isTrustedLocalRoute()); refused {
 		a.refuseSplitLocalOrigin(s, 0)
 	}
+	a.publishUI(changeSplitTiles | changeSplitLayout)
 }
 
-// renderSplitToolbar renders the unified hidden-inset dark titlebar with the layout switcher,
-// interactive audio-focus readout, calm mute pill, and guarded clear-all control.
-func (a *app) renderSplitToolbar(c *ui.Context, s *splitWindowState) {
-	tr := i18n.Translator(a.settings.language)
-	tk := lobeTokens(c)
-	bar := c.TitleBar()
-	barH := max(resolvedTitleBarHeight(bar), 46)
-	padL, padR := titleBarEdgeInsets(c, bar, true)
-	padL = max(max(padL, bar.Left)+8, 14)
-	padR = max(max(padR, bar.Right)+8, 14)
-	winW, _ := c.Size()
-	availW := winW - padL - padR
-	narrow := availW < splitNarrowToolbarWidth
-	gap := float32(10)
-	if narrow {
-		gap = 6
+// splitAspectIndex maps the app's aspect preference onto the native surface's framing index
+// (0=自适应/contain, 1=16:9, 2=铺满/cover, 3=4:3), exactly as the single-player window's
+// applyAspectPreference does, so a split tile frames its picture like the main player.
+func splitAspectIndex(aspect string) int {
+	switch strings.TrimSpace(aspect) {
+	case "16:9":
+		return 1
+	case "铺满":
+		return 2
+	case "4:3":
+		return 3
+	default:
+		return 0
 	}
-	populated := splitPopulatedCount(s)
-	if populated == 0 {
-		s.clearConfirmOpen = false
+}
+
+// splitLayoutSlotCount reports how many tiles the layout mode shows. It is the single source of
+// truth for every active-slot bound in the window; unknown modes report 0.
+func splitLayoutSlotCount(mode string) int {
+	switch mode {
+	case splitLayout2x1:
+		return 2
+	case splitLayoutMainSub, splitLayoutGrid:
+		return 4
+	case splitLayout3x2:
+		return 6
+	case splitLayout3x3:
+		return 9
+	}
+	return 0
+}
+
+// splitSlotCompact reports whether slot idx should collapse secondary overlay actions into an
+// overflow menu based on its layout width share at winW.
+func splitSlotCompact(layoutMode string, idx int, winW float32) bool {
+	switch layoutMode {
+	case splitLayoutMainSub:
+		return idx > 0 && winW < splitMainSubCompactWidth
+	case splitLayout2x1:
+		return winW < splitGrid2CompactWidth
+	case splitLayout3x2, splitLayout3x3:
+		return winW < splitGridDenseCompactWidth
+	default:
+		return winW < splitGridCompactWidth
+	}
+}
+
+// splitRelaySessionCount reports how many visible tiles currently run an FFmpeg-backed relay
+// session, so the toolbar can warn before six or nine transmuxers saturate the machine.
+func splitRelaySessionCount(s *splitWindowState) int {
+	if s == nil {
+		return 0
+	}
+	count := 0
+	for i := 0; i < splitLayoutSlotCount(s.layoutMode); i++ {
+		if s.slots[i].relaySess != nil {
+			count++
+		}
+	}
+	return count
+}
+
+// splitPopulatedCount reports how many visible split slots currently hold a channel. Hidden
+// capacity beyond the active layout is never counted.
+func splitPopulatedCount(s *splitWindowState) int {
+	if s == nil {
+		return 0
+	}
+	visible := splitLayoutSlotCount(s.layoutMode)
+	n := 0
+	for i := 0; i < visible; i++ {
+		if s.slots[i].channel != nil {
+			n++
+		}
+	}
+	return n
+}
+
+// splitI18nFormat returns a binding of one formatted translation, following
+// the window's language.
+func splitI18nFormat(w *windowSignals, format string, args ...any) func() string {
+	return func() string { return i18n.Tf(w.appearance.language.Get(), format, args...) }
+}
+
+// mountSplitToolbar builds the unified hidden-inset dark titlebar with the layout switcher,
+// interactive audio-focus readout, calm mute pill, guarded clear-all control and preset anchor.
+func (a *app) mountSplitToolbar(w *windowSignals, sw *splitWindowUI, st *splitWindowState) {
+	tr := trFunc(w)
+	lang := func() string { return w.appearance.language.Get() }
+	barHeight := func() float32 { return max(resolvedTitleBarHeight(w.titleBar.Get()), 46) }
+	insets := func() (float32, float32) {
+		bar := w.titleBar.Get()
+		left, right := titleBarEdgeInsets(lobeLangDirection(lang()), bar, true)
+		return max(max(left, bar.Left)+8, 14), max(max(right, bar.Right)+8, 14)
+	}
+	availWidth := func() float32 {
+		padL, padR := insets()
+		return w.size.Get().Width - padL - padR
+	}
+	narrow := func() bool { return availWidth() < splitNarrowToolbarWidth }
+	gap := func() float32 {
+		if narrow() {
+			return 6
+		}
+		return 10
 	}
 
 	var clearBtn, presetsBtn ui.Element
-	ui.Row(c.Key("sp-toolbar")).FillWidth().Shrink(0).Height(barH).
-		Padding(0, padR, 0, padL).Gap(gap).AlignItems(ui.Center).
-		Background(ui.Hex("#111215")).DragWindow().Children(func() {
-		ui.Row(c).AlignItems(ui.Center).Gap(6).Shrink(1).MinWidth(0).Children(func() {
-			ui.Icon(c, lucide.Grid2X2()).FontSize(15).TextColor(tk.TextSecondary).Shrink(0)
-			ui.Text(c, tr("多画面分屏")).FontSize(13.5).FontWeight(600).TextColor(tk.TextHeading).SingleLine().Shrink(1).MinWidth(0)
-		})
-
-		// Five layouts fit as a segmented pill on wide windows. Below
-		// splitLayoutMenuWidth they collapse into one dropdown so the audio
-		// readout, presets, mute and clear controls never clip (BUG-066 class).
-		currentLayout := splitLayoutModeIndex(s.layoutMode)
-		if availW < splitLayoutMenuWidth {
-			layoutBtn := ui.ButtonBase(c.Key("sp-layout-menu")).Row().Height(24).Padding(0, 8).
-				Radius(999).Gap(5).AlignItems(ui.Center).Shrink(0).KeepFocus().
-				Label(tr("分屏布局")).Tooltip(tr("分屏布局") + " (L)")
-			layoutBtn.Background(tk.FillTertiary).Border(1, ui.RGBA(255, 255, 255, 0.08))
-			layoutBtn.Children(func() {
-				ui.Icon(c, lucide.LayoutGrid()).FontSize(13).TextColor(tk.TextSecondary).Shrink(0)
-				ui.Text(c, tr(splitLayoutTags[currentLayout])).FontSize(12).FontWeight(500).TextColor(tk.Text).SingleLine()
-				ui.Icon(c, lucide.ChevronDown()).FontSize(12).TextColor(tk.TextTertiary).Shrink(0)
+	ui.Row().
+		Style(
+			s.Width(s.Fill), s.NoShrink(true),
+			s.Dynamic(func() s.Attr {
+				padL, padR := insets()
+				return s.Of(
+					s.Height(barHeight()),
+					s.Padding(0, padR, 0, padL),
+					s.Gap(gap()),
+					s.Align(s.Center),
+					s.Background(s.Hex("#111215")),
+				)
+			}),
+		).
+		DragWindow().
+		Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Shrink(1), s.MinWidth(0)).Children(func() {
+				ui.Icon(lucide.Grid2X2()).Style(
+					s.FontSize(15),
+					s.NoShrink(true),
+					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }),
+				)
+				ui.Text(tr("多画面分屏")).Style(
+					s.FontSize(13.5), s.FontWeight(600), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextHeading) }),
+				)
 			})
-			layoutBtn.Menu(func(m *ui.Menu) {
-				for i, mode := range splitLayoutModes {
-					if m.Item(tr(splitLayoutTags[i])).Radio(s.layoutMode == mode).Chosen() {
-						s.toolbarFocus = splitFocusNone
-						s.clearConfirmOpen = false
-						a.setSplitLayoutMode(mode)
+
+			// Five layouts fit as a segmented pill on wide windows. Below
+			// splitLayoutMenuWidth they collapse into one dropdown so the audio
+			// readout, presets, mute and clear controls never clip (BUG-066 class).
+			ui.Show(func() bool { return availWidth() < splitLayoutMenuWidth }, func() {
+				layoutBtn := ui.ButtonBase().
+					Style(
+						s.Height(24), s.PaddingX(8), s.Radius(999), s.Gap(5),
+						s.Align(s.Center), s.NoShrink(true),
+						theme.Style(func(tk *theme.Tokens) s.Attr {
+							return s.Of(
+								s.Background(tk.FillTertiary),
+								s.BorderWidth(1),
+								s.BorderColor(s.RGBA(255, 255, 255, 0.08)),
+							)
+						}),
+					).
+					KeepFocus().
+					Label(tr("分屏布局")).
+					Tooltip(func() string { return i18n.T(lang(), "分屏布局") + " (L)" })
+				layoutBtn.Children(func() {
+					ui.Icon(lucide.LayoutGrid()).Style(
+						s.FontSize(13), s.NoShrink(true),
+						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }),
+					)
+					ui.Text(func() string {
+						return i18n.T(lang(), splitLayoutTags[splitLayoutModeIndex(st.layoutMode)])
+					}).Style(
+						s.FontSize(12), s.FontWeight(500), s.SingleLine(true),
+						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }),
+					)
+					ui.Icon(lucide.ChevronDown()).Style(
+						s.FontSize(12), s.NoShrink(true),
+						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) }),
+					)
+				})
+				layoutBtn.Menu(func(m *ui.Menu) {
+					for i, mode := range splitLayoutModes {
+						mode := mode
+						m.Item(i18n.T(lang(), splitLayoutTags[i])).
+							Radio(st.layoutMode == mode).
+							OnClick(func() {
+								st.clearConfirmOpen = false
+								a.setSplitLayoutMode(mode)
+							})
+					}
+				})
+			}, func() {
+				seg := action.Segmented(sw.layoutIdx, make([]string, len(splitLayoutTags)), action.SegmentedProps{
+					Variant: action.SegmentedFilled,
+					Size:    theme.Small,
+					LabelAt: func(i int) string { return i18n.T(lang(), splitLayoutLabels[i]) },
+				})
+				seg.Style(s.NoShrink(true)).Label(tr("分屏布局"))
+				seg.Tooltip(func() string { return i18n.T(lang(), "分屏布局") + " (L)" })
+			})
+
+			ui.Box().Style(s.Grow(1), s.MinWidth(0))
+
+			presetsBtn = ui.ButtonBase().
+				Style(
+					s.Height(24), s.Radius(999), s.Gap(5), s.Align(s.Center), s.NoShrink(true),
+					s.Cursor(s.CursorPointer),
+					s.Dynamic(func() s.Attr {
+						if narrow() {
+							return s.Width(26)
+						}
+						return s.PaddingX(9)
+					}),
+					theme.Style(func(tk *theme.Tokens) s.Attr {
+						if sw.presetMenuOpen.Get() {
+							return s.Of(
+								s.Background(splitPickerSelectedFill),
+								s.BorderWidth(1), s.BorderColor(splitPickerSelectedBorder),
+							)
+						}
+						return s.Of(
+							s.Background(tk.FillTertiary),
+							s.BorderWidth(1), s.BorderColor(s.RGBA(255, 255, 255, 0.08)),
+							s.Hover(s.Background(tk.FillSecondary), s.BorderColor(s.RGBA(255, 255, 255, 0.12))),
+							s.Pressed(s.Background(tk.FillSecondary), s.BorderColor(s.RGBA(255, 255, 255, 0.12))),
+						)
+					}),
+				).
+				KeepFocus().
+				Label(tr("分屏预设")).
+				Tooltip(func() string { return i18n.T(lang(), "分屏预设") + " (P)" })
+			presetsBtn.Children(func() {
+				ui.Icon(lucide.BookmarkPlus()).Style(
+					s.FontSize(13), s.NoShrink(true),
+					theme.Style(func(tk *theme.Tokens) s.Attr {
+						if sw.presetMenuOpen.Get() {
+							return s.TextColor(splitGlassActiveInk)
+						}
+						return s.TextColor(tk.TextSecondary)
+					}),
+				)
+				ui.Show(func() bool { return !narrow() }, func() {
+					ui.Text(tr("分屏预设")).Style(
+						s.FontSize(12), s.FontWeight(500), s.SingleLine(true),
+						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }),
+					)
+				})
+			})
+			presetsBtn.OnClick(func() {
+				st.clearConfirmOpen = false
+				st.presetMenuOpen = !st.presetMenuOpen
+				a.publishUI(changeSplitLayout)
+			})
+
+			ui.Show(func() bool { return splitLayoutSlotCount(w.split.layoutMode.Get()) >= 6 }, func() {
+				// Subtle non-blocking badge: the high-density layout automatically
+				// trades enhancement filters and decoder memory for stability.
+				warning := tr("低内存解码模式已启用")
+				ui.Box().
+					Style(
+						s.Width(24), s.Height(24), s.Radius(6),
+						s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+						s.Background(s.RGBA(96, 165, 250, 0.12)),
+					).
+					Label(warning).
+					Tooltip(warning).
+					Children(func() {
+						ui.Icon(lucide.MemoryStick()).Style(s.FontSize(13), s.TextColor(splitGlassActiveInk))
+					})
+			})
+			ui.Show(func() bool { return sw.relaySessions.Get() >= 4 }, func() {
+				warning := func() string {
+					return i18n.Tf(lang(), "增强转发会话：%d（CPU 占用可能较高）", sw.relaySessions.Get())
+				}
+				ui.Box().
+					Style(
+						s.Width(24), s.Height(24), s.Radius(6),
+						s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+						s.Background(s.RGBA(245, 158, 11, 0.14)),
+					).
+					Label(warning).
+					Tooltip(warning).
+					Children(func() {
+						ui.Icon(lucide.TriangleAlert()).Style(s.FontSize(13), s.TextColor(splitMuteActiveIcon))
+					})
+			})
+
+			// Keep long translations inside the toolbar by giving the readout the only
+			// flexible width in the row: it keeps its words and its Label, and gives up
+			// letters and then the whole word under pressure instead of pushing 清空全部
+			// past the edge (BUG-066).
+			readout := ui.ButtonBase().
+				Style(
+					s.Height(24), s.PaddingX(8), s.Radius(999), s.Gap(5),
+					s.Align(s.Center), s.NoShrink(false), s.MinWidth(0), s.Shrink(1),
+					s.Dynamic(func() s.Attr {
+						if sw.populated.Get() > 0 {
+							return s.Cursor(s.CursorPointer)
+						}
+						return s.Cursor(s.CursorDefault)
+					}),
+					theme.Style(func(tk *theme.Tokens) s.Attr {
+						if sw.liveAudio.Get() {
+							return s.Of(
+								s.Background(splitReadoutLiveFill),
+								s.BorderWidth(1), s.BorderColor(splitReadoutLiveBorder),
+								s.Hover(s.Background(splitReadoutLiveHover), s.BorderColor(splitReadoutLiveBorder)),
+								s.Pressed(s.Background(splitReadoutLiveHover), s.BorderColor(splitReadoutLiveBorder)),
+							)
+						}
+						if sw.populated.Get() > 0 {
+							return s.Of(
+								s.Background(tk.FillTertiary),
+								s.BorderWidth(1), s.BorderColor(s.RGBA(255, 255, 255, 0.08)),
+								s.Hover(s.Background(tk.FillSecondary), s.BorderColor(s.RGBA(255, 255, 255, 0.14))),
+								s.Pressed(s.Background(tk.FillSecondary), s.BorderColor(s.RGBA(255, 255, 255, 0.14))),
+							)
+						}
+						return s.Of(
+							s.Background(tk.FillTertiary),
+							s.BorderWidth(1), s.BorderColor(s.RGBA(255, 255, 255, 0.08)),
+						)
+					}),
+				).
+				KeepFocus().
+				Disabled(func() bool { return sw.populated.Get() == 0 }).
+				Label(splitAudioReadoutText(w, sw, st)).
+				Tooltip(func() string { return i18n.T(lang(), "发声") + " (1–9)" })
+			readout.Children(func() {
+				ui.Icon(func() *ui.SVG {
+					if sw.liveAudio.Get() {
+						return lucide.Volume2()
+					}
+					return lucide.VolumeX()
+				}).Style(
+					s.FontSize(13), s.NoShrink(true),
+					theme.Style(func(tk *theme.Tokens) s.Attr {
+						switch {
+						case sw.liveAudio.Get():
+							return s.TextColor(splitGlassActiveInk)
+						case sw.populated.Get() > 0:
+							return s.TextColor(tk.TextSecondary)
+						default:
+							return s.TextColor(tk.TextTertiary)
+						}
+					}),
+				)
+				ui.Text(splitAudioReadoutText(w, sw, st)).Style(
+					s.FontSize(12), s.FontWeight(500), s.SingleLine(true), s.MinWidth(0), s.Shrink(1),
+					theme.Style(func(tk *theme.Tokens) s.Attr {
+						if sw.liveAudio.Get() {
+							return s.TextColor(s.Hex("#FFFFFF"))
+						}
+						return s.TextColor(tk.TextSecondary)
+					}),
+				)
+			})
+			readout.OnClick(func() {
+				st.clearConfirmOpen = false
+				a.handleSplitAudioReadoutClick()
+			})
+
+			muteLabel := func() string {
+				if sw.w.split.globalMuted.Get() {
+					return i18n.T(lang(), "取消静音")
+				}
+				return i18n.T(lang(), "静音全部")
+			}
+			muteBtn := ui.ButtonBase().
+				Style(
+					s.Height(24), s.Radius(999), s.Gap(5), s.Align(s.Center), s.NoShrink(true),
+					s.Dynamic(func() s.Attr {
+						if narrow() {
+							return s.Width(26)
+						}
+						return s.PaddingX(10)
+					}),
+					theme.Style(func(tk *theme.Tokens) s.Attr {
+						if sw.w.split.globalMuted.Get() {
+							return s.Of(
+								s.Background(splitMuteActiveFill),
+								s.BorderWidth(1), s.BorderColor(splitMuteActiveBorder),
+								s.Hover(s.Background(splitMuteActiveHover), s.BorderColor(splitMuteActiveBorder)),
+								s.Pressed(s.Background(splitMuteActiveHover), s.BorderColor(splitMuteActiveBorder)),
+							)
+						}
+						return s.Of(
+							s.Background(tk.FillTertiary),
+							s.BorderWidth(1), s.BorderColor(s.RGBA(255, 255, 255, 0.08)),
+							s.Hover(s.Background(tk.FillSecondary), s.BorderColor(s.RGBA(255, 255, 255, 0.12))),
+							s.Pressed(s.Background(tk.Fill), s.BorderColor(s.RGBA(255, 255, 255, 0.14))),
+						)
+					}),
+				).
+				KeepFocus().
+				Label(muteLabel).
+				Tooltip(func() string { return muteLabel() + " (M)" })
+			muteBtn.Children(func() {
+				ui.Icon(func() *ui.SVG {
+					if sw.w.split.globalMuted.Get() {
+						return lucide.VolumeX()
+					}
+					return lucide.Volume2()
+				}).Style(
+					s.FontSize(13), s.NoShrink(true),
+					theme.Style(func(tk *theme.Tokens) s.Attr {
+						if sw.w.split.globalMuted.Get() {
+							return s.TextColor(splitMuteActiveIcon)
+						}
+						return s.TextColor(tk.TextSecondary)
+					}),
+				)
+				ui.Show(func() bool { return !narrow() }, func() {
+					ui.Text(muteLabel).Style(
+						s.FontSize(12), s.FontWeight(500), s.SingleLine(true),
+						theme.Style(func(tk *theme.Tokens) s.Attr {
+							if sw.w.split.globalMuted.Get() {
+								return s.TextColor(s.Hex("#FFFFFF"))
+							}
+							return s.TextColor(tk.Text)
+						}),
+					)
+				})
+			})
+			muteBtn.OnClick(func() {
+				st.clearConfirmOpen = false
+				a.toggleSplitGlobalMute()
+			})
+
+			clearBtn = ui.ButtonBase().
+				Style(
+					s.Height(24), s.Radius(999), s.Gap(4), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+					s.Dynamic(func() s.Attr {
+						if narrow() {
+							return s.Width(26)
+						}
+						return s.PaddingX(8)
+					}),
+					s.Dynamic(func() s.Attr {
+						if sw.populated.Get() > 0 {
+							return s.Cursor(s.CursorPointer)
+						}
+						return s.Cursor(s.CursorDefault)
+					}),
+					theme.Style(func(tk *theme.Tokens) s.Attr {
+						switch {
+						case sw.populated.Get() == 0:
+							return s.Of(s.Background(s.Transparent), s.BorderWidth(1), s.BorderColor(s.Transparent))
+						case sw.clearConfirm.Get():
+							return s.Of(
+								s.Background(splitDangerPillFill),
+								s.BorderWidth(1), s.BorderColor(splitDangerPillBorder),
+							)
+						default:
+							return s.Of(
+								s.Background(s.Transparent),
+								s.BorderWidth(1), s.BorderColor(s.Transparent),
+								s.Hover(s.Background(tk.FillSecondary)),
+								s.Pressed(s.Background(tk.FillSecondary)),
+							)
+						}
+					}),
+				).
+				KeepFocus().
+				Disabled(func() bool { return sw.populated.Get() == 0 }).
+				Label(tr("清空全部")).
+				Tooltip(tr("清空全部"))
+			clearBtn.Children(func() {
+				clearInk := func(tk *theme.Tokens) s.Color {
+					switch {
+					case sw.populated.Get() == 0:
+						return tk.TextDisabled
+					case sw.clearConfirm.Get():
+						return s.Hex("#FFFFFF")
+					default:
+						return tk.Text
 					}
 				}
-			})
-		} else {
-			layoutLabels := make([]string, len(splitLayoutTags))
-			for i := range splitLayoutTags {
-				layoutLabels[i] = tr(splitLayoutTags[i])
-			}
-			layoutIdx := currentLayout
-			layoutSeg := action.Segmented(c.Key("sp-layout-seg"), &layoutIdx, layoutLabels, action.SegmentedProps{
-				Variant: action.SegmentedFilled,
-				Size:    theme.Small,
-			}).Label(tr("分屏布局")).Shrink(0).KeepFocus()
-			layoutSeg.Tooltip(tr("分屏布局") + " (L)")
-			if layoutIdx != currentLayout {
-				s.toolbarFocus = splitFocusNone
-				s.clearConfirmOpen = false
-				a.setSplitLayoutMode(splitLayoutModes[layoutIdx])
-			}
-		}
-
-		ui.Box(c).Grow(1).MinWidth(0)
-
-		presetsBtn = ui.ButtonBase(c.Key("sp-presets-btn")).Row().Height(24).
-			Radius(999).Gap(5).AlignItems(ui.Center).Shrink(0).KeepFocus().
-			Cursor(ui.CursorPointer).Label(tr("分屏预设")).Tooltip(tr("分屏预设") + " (P)")
-		if narrow {
-			presetsBtn.Size(26, 24)
-		} else {
-			presetsBtn.Padding(0, 9)
-		}
-		if s.presetMenuOpen {
-			presetsBtn.Background(splitPickerSelectedFill).Border(1, splitPickerSelectedBorder)
-		} else if presetsBtn.Hovered() || presetsBtn.Pressed() {
-			presetsBtn.Background(tk.FillSecondary).Border(1, ui.RGBA(255, 255, 255, 0.12))
-		} else {
-			presetsBtn.Background(tk.FillTertiary).Border(1, ui.RGBA(255, 255, 255, 0.08))
-		}
-		presetsBtn.Children(func() {
-			ink := tk.TextSecondary
-			if s.presetMenuOpen {
-				ink = splitGlassActiveInk
-			}
-			ui.Icon(c, lucide.BookmarkPlus()).FontSize(13).TextColor(ink).Shrink(0)
-			if !narrow {
-				ui.Text(c, tr("分屏预设")).FontSize(12).FontWeight(500).TextColor(tk.Text).SingleLine()
-			}
-		})
-		if presetsBtn.Clicked() {
-			s.toolbarFocus = splitFocusNone
-			s.clearConfirmOpen = false
-			s.presetMenuOpen = !s.presetMenuOpen
-		}
-
-		if splitLayoutSlotCount(s.layoutMode) >= 6 {
-			// Subtle non-blocking badge: the high-density layout automatically
-			// trades enhancement filters and decoder memory for stability.
-			ui.Box(c.Key("sp-lowmem")).Size(24, 24).Radius(6).Center().Shrink(0).
-				Background(ui.RGBA(96, 165, 250, 0.12)).Label(tr("低内存解码模式已启用")).
-				Tooltip(tr("低内存解码模式已启用")).Children(func() {
-				ui.Icon(c, lucide.MemoryStick()).FontSize(13).TextColor(splitGlassActiveInk)
-			})
-		}
-		if n := splitRelaySessionCount(s); n >= 4 {
-			warning := i18n.Tf(a.settings.language, "增强转发会话：%d（CPU 占用可能较高）", n)
-			ui.Box(c.Key("sp-relay-warn")).Size(24, 24).Radius(6).Center().Shrink(0).
-				Background(ui.RGBA(245, 158, 11, 0.14)).Label(warning).Tooltip(warning).
-				Children(func() {
-					ui.Icon(c, lucide.TriangleAlert()).FontSize(13).TextColor(splitMuteActiveIcon)
+				ui.Icon(lucide.Trash2()).Style(
+					s.FontSize(13), s.NoShrink(true),
+					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(clearInk(tk)) }),
+				)
+				ui.Show(func() bool { return !narrow() }, func() {
+					ui.Text(tr("清空全部")).Style(
+						s.FontSize(12), s.FontWeight(500), s.SingleLine(true),
+						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(clearInk(tk)) }),
+					)
 				})
-		}
-
-		liveAudio := splitSlotAudible(s, s.activeSlot)
-		readoutText := i18n.T(a.settings.language, "当前发声：无")
-		if liveAudio {
-			readoutText = i18n.Tf(a.settings.language, "当前发声：画面 %d", s.activeSlot+1)
-		}
-		readoutBtn := ui.ButtonBase(c.Key("sp-audio-readout")).Row().Height(24).Padding(0, 8).
-			Radius(999).Gap(5).AlignItems(ui.Center).KeepFocus().
-			FocusBind(&s.toolbarFocus, splitFocusReadout).
-			Label(readoutText).Tooltip(tr("发声") + " (1–9)").Disabled(populated == 0)
-		// Keep long translations inside the toolbar by giving the readout the only
-		// flexible width in the row: it keeps its words and its Label, and gives up letters and
-		// then the whole word under pressure instead of pushing 清空全部 past the edge (BUG-066).
-		readoutBtn.MinWidth(0).Shrink(1)
-		if populated > 0 {
-			readoutBtn.Cursor(ui.CursorPointer)
-		}
-		readoutIcon := lucide.VolumeX()
-		readoutIconInk := tk.TextTertiary
-		readoutTextInk := tk.TextSecondary
-		switch {
-		case liveAudio:
-			readoutIcon = lucide.Volume2()
-			readoutIconInk = splitGlassActiveInk
-			readoutTextInk = ui.Hex("#FFFFFF")
-			if readoutBtn.Hovered() || readoutBtn.Pressed() {
-				readoutBtn.Background(splitReadoutLiveHover).Border(1, splitReadoutLiveBorder)
-			} else {
-				readoutBtn.Background(splitReadoutLiveFill).Border(1, splitReadoutLiveBorder)
-			}
-		case populated > 0 && (readoutBtn.Hovered() || readoutBtn.Pressed()):
-			readoutBtn.Background(tk.FillSecondary).Border(1, ui.RGBA(255, 255, 255, 0.14))
-		default:
-			readoutBtn.Background(tk.FillTertiary).Border(1, ui.RGBA(255, 255, 255, 0.08))
-		}
-		readoutBtn.Children(func() {
-			ui.Icon(c, readoutIcon).FontSize(13).TextColor(readoutIconInk).Shrink(0)
-			ui.Text(c, readoutText).FontSize(12).FontWeight(500).TextColor(readoutTextInk).
-				SingleLine().MinWidth(0).Shrink(1)
+			})
+			clearBtn.OnClick(func() {
+				if sw.populated.Get() == 0 {
+					return
+				}
+				st.presetMenuOpen = false
+				st.clearConfirmOpen = !st.clearConfirmOpen
+				a.publishUI(changeSplitLayout)
+			})
 		})
-		if readoutBtn.Clicked() {
-			s.toolbarFocus = splitFocusNone
-			s.clearConfirmOpen = false
-			a.handleSplitAudioReadoutClick()
-		}
 
-		muteLabel := tr("静音全部")
-		muteIcon := lucide.Volume2()
-		if s.globalMuted {
-			muteLabel = tr("取消静音")
-			muteIcon = lucide.VolumeX()
-		}
-		muteBtn := ui.ButtonBase(c.Key("sp-mute-all")).Row().Height(24).
-			Radius(999).Gap(5).AlignItems(ui.Center).Shrink(0).KeepFocus().
-			FocusBind(&s.toolbarFocus, splitFocusMute).
-			Cursor(ui.CursorPointer).Label(muteLabel).Tooltip(muteLabel + " (M)")
-		// Narrow windows collapse the mute pill to an icon-only button, the way 清空全部 already
-		// collapses: the words live on in Label and Tooltip for assistive tech, while the row
-		// keeps room for the title, the readout and the guarded clear control (BUG-066).
-		if narrow {
-			muteBtn.Size(26, 24)
-		} else {
-			muteBtn.Padding(0, 10)
-		}
-		muteIconInk := tk.TextSecondary
-		muteTextInk := tk.Text
-		if s.globalMuted {
-			muteIconInk = splitMuteActiveIcon
-			muteTextInk = ui.Hex("#FFFFFF")
-			if muteBtn.Hovered() || muteBtn.Pressed() {
-				muteBtn.Background(splitMuteActiveHover).Border(1, splitMuteActiveBorder)
-			} else {
-				muteBtn.Background(splitMuteActiveFill).Border(1, splitMuteActiveBorder)
-			}
-		} else {
-			switch {
-			case muteBtn.Pressed():
-				muteBtn.Background(tk.Fill).Border(1, ui.RGBA(255, 255, 255, 0.14))
-			case muteBtn.Hovered():
-				muteBtn.Background(tk.FillSecondary).Border(1, ui.RGBA(255, 255, 255, 0.12))
-			default:
-				muteBtn.Background(tk.FillTertiary).Border(1, ui.RGBA(255, 255, 255, 0.08))
-			}
-		}
-		muteBtn.Children(func() {
-			ui.Icon(c, muteIcon).FontSize(13).TextColor(muteIconInk).Shrink(0)
-			if !narrow {
-				ui.Text(c, muteLabel).FontSize(12).FontWeight(500).TextColor(muteTextInk).SingleLine()
-			}
+	ui.Popover(clearBtn, sw.clearConfirm, func(panel ui.Element) {
+		panel.Style(s.Padding(10, 12), s.Gap(8), s.MinWidth(180))
+		ui.Column().Style(s.Gap(8)).Children(func() {
+			ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
+				ui.Icon(lucide.TriangleAlert()).Style(
+					s.FontSize(14), s.NoShrink(true),
+					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(splitGlassDangerInk) }),
+				)
+				ui.Text(tr("清空全部")).Style(
+					s.FontSize(12.5), s.FontWeight(600), s.SingleLine(true),
+					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextHeading) }),
+				)
+			})
+			ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(6)).Children(func() {
+				action.Button(tr("取消"), action.ButtonProps{
+					Variant: action.Default,
+					Size:    theme.Small,
+				}).KeepFocus().OnClick(func() {
+					sw.clearConfirm.Set(false)
+				})
+				confirm := ui.ButtonBase().
+					Style(
+						s.Height(24), s.PaddingX(10), s.Radius(6),
+						s.Align(s.Center), s.Justify(s.Center),
+						s.Cursor(s.CursorPointer),
+						s.Background(splitDangerPillFill),
+						s.BorderWidth(1), s.BorderColor(splitDangerPillBorder),
+						s.Hover(s.Background(splitDangerPillHover), s.BorderColor(splitDangerPillBorder)),
+						s.Pressed(s.Background(splitDangerPillHover), s.BorderColor(splitDangerPillBorder)),
+					).
+					KeepFocus().
+					Label(tr("清空"))
+				confirm.Children(func() {
+					ui.Text(tr("清空")).Style(s.FontSize(12), s.FontWeight(600), s.SingleLine(true), s.TextColor(s.Hex("#FFFFFF")))
+				})
+				confirm.OnClick(func() {
+					sw.clearConfirm.Set(false)
+					a.clearSplitSlots()
+				})
+			})
 		})
-		if muteBtn.Clicked() {
-			s.toolbarFocus = splitFocusNone
-			s.clearConfirmOpen = false
-			a.toggleSplitGlobalMute()
-		}
-
-		clearBtn = ui.ButtonBase(c.Key("sp-clear-all")).Row().Height(24).Radius(999).
-			Gap(4).Center().Shrink(0).KeepFocus().
-			FocusBind(&s.toolbarFocus, splitFocusClear).
-			Label(tr("清空全部")).Tooltip(tr("清空全部")).Disabled(populated == 0)
-		if narrow {
-			clearBtn.Size(26, 24)
-		} else {
-			clearBtn.Padding(0, 8)
-		}
-		if populated > 0 {
-			clearBtn.Cursor(ui.CursorPointer)
-		}
-		clearInk := tk.Text
-		switch {
-		case populated == 0:
-			clearInk = tk.TextDisabled
-			clearBtn.Background(ui.Transparent).Border(1, ui.Transparent)
-		case s.clearConfirmOpen:
-			clearInk = ui.Hex("#FFFFFF")
-			clearBtn.Background(splitDangerPillFill).Border(1, splitDangerPillBorder)
-		case clearBtn.Hovered() || clearBtn.Pressed():
-			clearBtn.Background(tk.FillSecondary).Border(1, ui.Transparent)
-		default:
-			clearBtn.Background(ui.Transparent).Border(1, ui.Transparent)
-		}
-		clearBtn.Children(func() {
-			ui.Icon(c, lucide.Trash2()).FontSize(13).TextColor(clearInk).Shrink(0)
-			if !narrow {
-				ui.Text(c, tr("清空全部")).FontSize(12).FontWeight(500).TextColor(clearInk).SingleLine()
-			}
-		})
-		if clearBtn.Clicked() && populated > 0 {
-			s.toolbarFocus = splitFocusNone
-			s.presetMenuOpen = false
-			s.clearConfirmOpen = !s.clearConfirmOpen
-		}
 	})
-	if populated > 0 {
-		ui.Popover(c.Key("sp-clear-popover"), clearBtn, &s.clearConfirmOpen, func() {
-			ui.Column(c).Padding(10, 12).Gap(8).MinWidth(180).Children(func() {
-				ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
-					ui.Icon(c, lucide.TriangleAlert()).FontSize(14).TextColor(splitGlassDangerInk).Shrink(0)
-					ui.Text(c, tr("清空全部")).FontSize(12.5).FontWeight(600).TextColor(tk.TextHeading).SingleLine()
-				})
-				ui.Row(c).FillWidth().Justify(ui.End).Gap(6).Children(func() {
-					cancelBtn := action.Button(c.Key("sp-clear-cancel"), tr("取消"), action.ButtonProps{
-						Variant: action.Default,
-						Size:    theme.Small,
-					}).KeepFocus()
-					if cancelBtn.Clicked() {
-						s.toolbarFocus = splitFocusNone
-						s.clearConfirmOpen = false
-					}
-					confirmBtn := ui.ButtonBase(c.Key("sp-clear-confirm")).Height(24).Padding(0, 10).
-						Radius(tk.BorderRadiusSM).Center().Cursor(ui.CursorPointer).KeepFocus().Label(tr("清空"))
-					if confirmBtn.Hovered() || confirmBtn.Pressed() {
-						confirmBtn.Background(splitDangerPillHover).Border(1, splitDangerPillBorder)
-					} else {
-						confirmBtn.Background(splitDangerPillFill).Border(1, splitDangerPillBorder)
-					}
-					confirmBtn.Children(func() {
-						ui.Text(c, tr("清空")).FontSize(12).FontWeight(600).TextColor(ui.Hex("#FFFFFF")).SingleLine()
-					})
-					if confirmBtn.Clicked() {
-						s.toolbarFocus = splitFocusNone
-						s.clearConfirmOpen = false
-						a.clearSplitSlots()
-					}
-				})
-			})
-		})
+
+	a.mountSplitPresets(w, sw, st, presetsBtn)
+	layout.Divider(layout.DividerProps{})
+}
+
+// splitAudioReadoutText is the toolbar's "当前发声" binding.
+func splitAudioReadoutText(w *windowSignals, sw *splitWindowUI, st *splitWindowState) func() string {
+	return func() string {
+		_ = sw.liveAudio.Get()
+		_ = sw.w.split.activeSlot.Get()
+		if splitSlotAudible(st, st.activeSlot) {
+			return i18n.Tf(w.appearance.language.Get(), "当前发声：画面 %d", st.activeSlot+1)
+		}
+		return i18n.T(w.appearance.language.Get(), "当前发声：无")
 	}
-	a.renderSplitPresets(c, s, presetsBtn)
-	layout.Divider(c, layout.DividerProps{})
 }
 
 // splitLayoutModes lists the toolbar dropdown/segment order: 2 tiles, 1+3, 2x2, 3x2 and 3x3.
@@ -1291,572 +1927,546 @@ func splitLayoutTag(tr func(string) string, mode string) string {
 	return tr(splitLayoutTags[splitLayoutModeIndex(mode)])
 }
 
-// renderSplitSurface lays out the zoomed single tile or the active layout's grid.
-func (a *app) renderSplitSurface(c *ui.Context, s *splitWindowState) {
-	surface := ui.Column(c.Key("sp-surface")).FillWidth().Grow(1).Padding(8).Gap(6).
-		Background(ui.Hex("#0B0C0E"))
-
-	if s.zoomedSlot >= 0 {
-		if s.zoomedSlot < splitLayoutSlotCount(s.layoutMode) && s.slots[s.zoomedSlot].channel != nil {
-			surface.Children(func() {
-				a.renderSplitSlotTile(c, s, s.zoomedSlot)
+// mountSplitSurface lays out the zoomed single tile or the active layout's grid.
+func (a *app) mountSplitSurface(w *windowSignals, sw *splitWindowUI, st *splitWindowState) {
+	surface := ui.Column().Style(
+		s.Width(s.Fill), s.Grow(1), s.Padding(8), s.Gap(6),
+		s.Background(s.Hex("#0B0C0E")),
+	)
+	surface.Children(func() {
+		ui.Show(func() bool { return w.split.zoomedSlot.Get() >= 0 }, func() {
+			ui.DynamicOn(func() int { return w.split.zoomedSlot.Get() }, func(idx int) {
+				a.mountSplitSlotTile(w, sw, st, idx)
 				// The bar floats over the zoomed tile, so it lives inside the
 				// surface and its Absolute coordinates start below the toolbar.
-				a.renderSplitZoomBar(c, s)
+				a.mountSplitZoomBar(w, sw, st)
 			})
-			return
-		}
-		// The zoomed tile was cleared or the layout shrank under it.
-		a.exitSplitZoom(s)
-	}
+		}, func() {
+			ui.DynamicOn(func() string { return w.split.layoutMode.Get() }, func(mode string) {
+				a.mountSplitGrid(w, sw, st, mode)
+			})
+		})
+	})
+}
 
-	visible := splitLayoutSlotCount(s.layoutMode)
+// mountSplitGrid mounts the active layout's tiles in reading order.
+func (a *app) mountSplitGrid(w *windowSignals, sw *splitWindowUI, st *splitWindowState, mode string) {
+	visible := splitLayoutSlotCount(mode)
 	if visible <= 0 {
 		return
 	}
-	var dropFrom, dropTo int
-	var dropped bool
-	renderTile := func(idx int) {
-		if from, ok := a.renderSplitSlotTile(c, s, idx); ok {
-			dropFrom, dropTo, dropped = from, idx, true
-		}
-	}
-	// Every layout mounts inside the one surface box: leaving the grids outside it
-	// left sp-surface as an empty Grow(1) slab that took the top half of the
-	// window and pushed the grid into the bottom half.
-	surface.Children(func() {
-		switch s.layoutMode {
-		case splitLayoutMainSub:
-			ui.Row(c.Key("sp-main-sub")).FillWidth().Grow(1).Gap(6).Children(func() {
-				ui.Column(c).Grow(3).FillHeight().AlignItems(ui.Stretch).Children(func() {
-					renderTile(0)
-				})
-				ui.Column(c).Grow(1).FillHeight().Gap(6).AlignItems(ui.Stretch).Children(func() {
-					for i := 1; i < visible; i++ {
-						renderTile(i)
-					}
-				})
+	switch mode {
+	case splitLayoutMainSub:
+		ui.Row().Style(s.Width(s.Fill), s.Grow(1), s.Gap(6)).Children(func() {
+			ui.Column().Style(s.Grow(3), s.Height(s.Fill), s.Align(s.Stretch)).Children(func() {
+				a.mountSplitSlotTile(w, sw, st, 0)
 			})
+			ui.Column().Style(s.Grow(1), s.Height(s.Fill), s.Gap(6), s.Align(s.Stretch)).Children(func() {
+				for i := 1; i < visible; i++ {
+					a.mountSplitSlotTile(w, sw, st, i)
+				}
+			})
+		})
+	default:
+		cols, rows := 2, 2
+		switch mode {
 		case splitLayout2x1:
-			renderSplitGrid(c, 2, 1, renderTile)
+			cols, rows = 2, 1
 		case splitLayout3x2:
-			renderSplitGrid(c, 3, 2, renderTile)
+			cols, rows = 3, 2
 		case splitLayout3x3:
-			renderSplitGrid(c, 3, 3, renderTile)
-		default:
-			renderSplitGrid(c, 2, 2, renderTile)
+			cols, rows = 3, 3
 		}
-	})
-	// Swap only after every tile has mounted its original surface for this build.
-	if dropped && a.swapSplitSlots(dropFrom, dropTo) {
-		c.Invalidate()
+		a.mountSplitTileRows(w, sw, st, cols, rows)
 	}
 }
 
-// renderSplitGrid lays out rows x cols tiles in reading order.
-func renderSplitGrid(c *ui.Context, cols, rows int, renderTile func(int)) {
-	ui.Column(c).FillWidth().Grow(1).Gap(6).Children(func() {
+// mountSplitTileRows lays out rows x cols tiles in reading order.
+func (a *app) mountSplitTileRows(w *windowSignals, sw *splitWindowUI, st *splitWindowState, cols, rows int) {
+	ui.Column().Style(s.Width(s.Fill), s.Grow(1), s.Gap(6)).Children(func() {
 		for row := 0; row < rows; row++ {
-			row := row
-			ui.Row(c.Key("sp-grid-row-" + strconv.Itoa(row))).FillWidth().Grow(1).Gap(6).Children(func() {
+			base := row * cols
+			ui.Row().Style(s.Width(s.Fill), s.Grow(1), s.Gap(6)).Children(func() {
 				for col := 0; col < cols; col++ {
-					renderTile(row*cols + col)
+					a.mountSplitSlotTile(w, sw, st, base+col)
 				}
 			})
 		}
 	})
 }
 
-// renderSplitSlotTile renders one live view with its overlay title, audio-focus marker, and
+// mountSplitSlotTile mounts one live view with its overlay title, audio-focus marker, and
 // compact controls. The audio-focus slot carries a calm cinema-blue border; every tile keeps
 // the same 2px frame so moving focus never resizes the picture.
-func (a *app) renderSplitSlotTile(c *ui.Context, s *splitWindowState, idx int) (dropFrom int, dropped bool) {
-	tr := i18n.Translator(a.settings.language)
-	tk := lobeTokens(c)
-	slot := &s.slots[idx]
-	// VideoPlayer exposes terminal state on the UI thread without a separate
-	// callback. Handle it on the frame that observes it. A tile paused for
-	// system sleep is excluded: its relay connection dies with the network
-	// while the machine is asleep, and that disconnect is not a playback
-	// verdict — the wake handler reconnects it on a fresh attempt.
-	if slot.startID != 0 && !slot.loading && slot.errMsg == "" && !slot.powerPaused &&
-		slot.vp != nil && slot.relaySess != nil {
-		if !a.handleSplitRelayTerminal(idx, slot, false) && slot.wakePosition > 0 {
-			if slot.vp.Ready() {
-				position := slot.wakePosition
-				slot.wakePosition = 0
-				slot.vp.Seek(position)
-			} else {
-				c.After(splitLivePollInterval)
-			}
-		}
-	}
-	id := strconv.Itoa(idx)
-
-	borderWidth, borderColor := splitTileBorderForSlot(s, idx)
-
-	tileTitle := fmt.Sprintf(tr("画面 %d"), idx+1)
-	tile := ui.Box(c.Key("sp-tile-" + id)).Grow(1).FillHeight().Clip().
-		Radius(tk.BorderRadiusLG).
-		Background(ui.Hex("#0F1116")).Cursor(ui.CursorPointer).
-		Label(tileTitle)
-	tileHovered := tile.Hovered()
-	tileFocused := tile.FocusWithin()
+func (a *app) mountSplitSlotTile(w *windowSignals, sw *splitWindowUI, st *splitWindowState, idx int) {
+	su := sw.slots[idx]
+	tr := trFunc(w)
+	tileTitle := splitI18nFormat(w, "画面 %d", idx+1)
 
 	// Drag-swap: every visible tile is a drop target (empty tiles included), and
 	// only populated tiles are drag sources. The 4-DIP drag threshold keeps plain
 	// clicks and double-clicks intact. A drop moves the live slot structs, so
 	// startID, surface, relay session and snapshot all travel with the picture
 	// and neither stream restarts.
-	draggingOver := false
-	if s.zoomedSlot < 0 {
-		if slot.channel != nil {
-			tile.Drag(splitSlotDragPayload{fromIdx: idx})
-		}
-		if payload, ok := ui.Drop[splitSlotDragPayload](tile); ok {
-			dropFrom, dropped = payload.fromIdx, true
-		}
-		if payload, over := ui.DragOver[splitSlotDragPayload](tile); over && payload.fromIdx != idx {
-			draggingOver = true
-		}
-	}
-	if draggingOver {
-		borderWidth, borderColor = 2, splitTileDropBorder
-	} else if slot.channel == nil && tileHovered {
-		borderColor = splitTileEmptyHoverBorder
-	}
-	tile.Border(borderWidth, borderColor)
-	if tile.Clicked() {
-		s.clearConfirmOpen = false
-		if slot.channel != nil {
-			a.focusSplitSlot(idx)
-		} else {
-			a.openSplitPicker(idx)
-		}
-	}
-	if tile.DoubleClicked() && slot.channel != nil {
-		a.toggleSplitZoom(idx)
-	}
-	tile.ContextMenu(func(m *ui.Menu) { a.buildSplitTileMenu(m, s, idx) })
-
-	tile.Children(func() {
-		if draggingOver {
-			ui.Box(c).Absolute().Fill().Background(splitTileDropFill)
-		}
-		switch {
-		case splitSlotEnded(slot):
-			a.renderSplitSlotIdle(c, s, idx)
-		case slot.vp != nil:
-			a.renderSplitRelayVideo(c, tile, s.layoutMode, id, slot.vp)
-		case slot.nativeSurf != nil && slot.errMsg == "":
-			want := splitAspectIndex(a.settings.defaultAspect)
-			if want != slot.aspectIdx {
-				slot.nativeSurf.SetAspectMode(want)
-				slot.aspectIdx = want
-			}
-			slot.nativeSurf.Render(c, "sp-native-"+id, want)
-			// MyGo routes pointer events over a native view through later sibling hits.
-			ui.Box(c).Absolute().Fill()
-			if splitNativeBuffering(slot) {
-				ui.Column(c).Absolute().Fill().Center().Children(func() {
-					splitTileSpinner(c)
-				})
-			}
-		case slot.loading:
-			ui.Column(c).Fill().Center().Gap(8).Padding(6, 10, 42, 10).Children(func() {
-				splitTileSpinner(c)
-				ui.Text(c, tr("正在连接...")).FontSize(12).TextColor(ui.RGBA(255, 255, 255, 0.72))
-			})
-		case slot.errMsg != "":
-			a.renderSplitSlotError(c, s, idx)
-		case slot.channel == nil:
-			a.renderSplitSlotEmpty(c, idx, tileTitle, tr)
-		default:
-			a.renderSplitSlotIdle(c, s, idx)
-		}
-		if slot.channel != nil {
-			a.renderSplitSlotOverlay(c, s, idx, tileHovered, tileFocused)
-		}
-	})
-	return dropFrom, dropped
-}
-
-func (a *app) renderSplitRelayVideo(c *ui.Context, tile ui.Element, layoutMode, id string, vp *ui.VideoPlayer) {
-	ratio := fixedPlayerAspectRatio(splitAspectIndex(a.settings.defaultAspect))
-	if ratio == 0 {
-		ui.Video(c.Key("sp-vid-"+id), vp).Fill().Fit(splitVideoFit(a.settings.defaultAspect))
-		return
-	}
-	// Bounds are committed after layout. Request a second pass after a window
-	// resize or layout change so the video fits the new tile.
-	type tileLayout struct {
-		width, height float32
-		mode          string
-	}
-	prev := ui.Local(tile, "relay-layout", func() tileLayout { return tileLayout{} })
-	w, h := c.Size()
-	layout := tileLayout{w, h, layoutMode}
-	if *prev != layout {
-		*prev = layout
-		c.After(0)
-	}
-	bounds := tile.LayoutBounds()
-	w, h = fitPlayerAspect(max(0, bounds.W-4), max(0, bounds.H-4), ratio)
-	ui.Box(c).Fill().Center().Children(func() {
-		ui.Video(c.Key("sp-vid-"+id), vp).Size(w, h).Fit(ui.FillBox)
-	})
-}
-
-// renderSplitSlotEmpty draws the dark placeholder and its choose-channel action.
-func (a *app) renderSplitSlotEmpty(c *ui.Context, idx int, title string, tr func(string) string) {
-	id := strconv.Itoa(idx)
-	ui.Column(c).Fill().Center().Gap(6).Padding(8, 10, 12, 10).Children(func() {
-		ui.Icon(c, lucide.Tv()).FontSize(22).TextColor(ui.RGBA(255, 255, 255, 0.32))
-		ui.Text(c, title).
-			FontSize(12.5).FontWeight(500).TextColor(ui.RGBA(255, 255, 255, 0.6)).SingleLine()
-		choose := splitGlassButton(c, "sp-choose-"+id, tr("+ 选择频道"), true).KeepFocus()
-		choose.Label(fmt.Sprintf(tr("画面 %d 选择频道"), idx+1))
-		if choose.Clicked() {
-			a.openSplitPicker(idx)
-		}
-	})
-}
-
-// renderSplitSlotError draws a startup failure with a retry action. Bottom padding clears the
-// overlay action bar so "重试" stays 100% unobstructed even on short mainSub secondary tiles at
-// MinHeight = 460px.
-func (a *app) renderSplitSlotError(c *ui.Context, s *splitWindowState, idx int) {
-	tr := i18n.Translator(a.settings.language)
-	id := strconv.Itoa(idx)
-	slot := &s.slots[idx]
-	ui.Column(c).Fill().Center().Gap(4).Padding(6, 10, 42, 10).Children(func() {
-		ui.Icon(c, lucide.TriangleAlert()).FontSize(16).TextColor(ui.RGBA(255, 120, 120, 0.85))
-		ui.Text(c, formatPlayerErrorSummary(slot.errMsg, tr)).
-			FontSize(11).TextColor(ui.RGBA(255, 190, 190, 0.9)).Center().
-			MaxWidth(260).MaxLines(2)
-		if splitGlassButton(c, "sp-retry-"+id, tr("重试"), false).KeepFocus().Clicked() {
-			a.retrySplitSlotPlayback(idx)
-		}
-	})
-}
-
-// renderSplitSlotIdle draws a metadata-only card, as when a slot was seeded from the main
-// player or a headless test attached a channel without a native player. Bottom padding clears
-// the overlay bar so "播放" stays unobstructed even at MinHeight = 460px.
-func (a *app) renderSplitSlotIdle(c *ui.Context, s *splitWindowState, idx int) {
-	tr := i18n.Translator(a.settings.language)
-	id := strconv.Itoa(idx)
-	slot := &s.slots[idx]
-	ui.Column(c).Fill().Center().Gap(4).Padding(6, 10, 42, 10).Children(func() {
-		ui.Icon(c, lucide.SquarePlay()).FontSize(18).TextColor(ui.RGBA(255, 255, 255, 0.42))
-		ui.Text(c, slot.title).FontSize(12.5).FontWeight(600).TextColor(ui.RGBA(255, 255, 255, 0.88)).SingleLine()
-		label := tr("播放")
-		if splitSlotEnded(slot) {
-			label = tr("立即播放")
-		}
-		if splitGlassButton(c, "sp-play-"+id, label, true).KeepFocus().Clicked() {
-			a.playSplitSlotFromTile(idx)
-		}
-	})
-}
-
-// renderSplitSlotOverlay draws the tile chrome: unhovered playing tiles collapse to a slim
-// bottom-left badge (channel name + audible dot) so video subtitles stay unobstructed, while
-// hovered, keyboard-focused, or non-playing tiles reveal the full action bar.
-func (a *app) renderSplitSlotOverlay(c *ui.Context, s *splitWindowState, idx int, tileHovered, tileFocused bool) {
-	tr := i18n.Translator(a.settings.language)
-	id := strconv.Itoa(idx)
-	slot := &s.slots[idx]
-	audible := splitSlotAudible(s, idx)
-	isPlaying := splitSlotActivelyPlaying(slot) && !slot.loading
-	isIdle := splitSlotEnded(slot) || (slot.channel != nil && slot.vp == nil && slot.nativeSurf == nil && !slot.loading && slot.errMsg == "")
-
-	winW, _ := c.Size()
-	compact := splitSlotCompact(s.layoutMode, idx, winW)
-	badgeOnly := isPlaying && !tileHovered && !tileFocused
-	if badgeOnly {
-		ui.Row(c.Key("sp-badge-"+id)).Absolute().Left(8).Right(8).Bottom(8).MaxWidth(220).
-			Padding(3, 8).Gap(6).AlignItems(ui.Center).Radius(6).
-			Background(splitBadgePillFill).Children(func() {
-			if audible {
-				ui.Box(c).Size(6, 6).Radius(3).Background(splitTileActiveBorder).Shrink(0).Label(tr("发声"))
-			}
-			ui.Text(c, slot.title).FontSize(11).FontWeight(500).
-				TextColor(splitGlassInk).SingleLine().Shrink(1).MinWidth(0)
-		})
-		if !compact {
-			return
-		}
-		// Keep the compact menu owner built to receive a native menu choice
-		// even if the pointer has already left the tile.
-	}
-
-	swapTitle := fmt.Sprintf(tr("将画面 %d 换到主画面"), idx+1)
-	singleTitle := fmt.Sprintf(tr("在单屏播放画面 %d"), idx+1)
-	changeTitle := fmt.Sprintf(tr("更换画面 %d 的频道"), idx+1)
-	zoomed := s.zoomedSlot == idx
-	zoomTitle := tr("放大此画面 (Space)")
-	zoomIcon := lucide.Expand()
-	if zoomed {
-		zoomTitle = tr("恢复分屏网格 (Esc)")
-		zoomIcon = lucide.Minimize2()
-	}
-
-	ui.Row(c.Key("sp-bar-"+id)).Hidden(badgeOnly).Absolute().Left(0).Right(0).Bottom(0).FillWidth().
-		Padding(5, 8).Gap(4).AlignItems(ui.Center).
-		Background(splitGlassBarFill).Children(func() {
-		if isIdle {
-			// The idle card already renders slot.title centered above; skip repeating it here.
-			ui.Box(c).Grow(1).MinWidth(0)
-		} else {
-			ui.Text(c, slot.title).FontSize(11.5).FontWeight(500).
-				TextColor(ui.RGBA(255, 255, 255, 0.94)).Grow(1).MinWidth(0).SingleLine()
-		}
-		// Audio state is already conveyed by the highlighted speaker icon below,
-		// the active tile border, and the top bar's 当前发声 readout.
-
-		audioIcon := lucide.VolumeX()
-		if audible {
-			audioIcon = lucide.Volume2()
-		}
-		audioTitle := fmt.Sprintf(tr("画面 %d 音频"), idx+1)
-		if splitGlassIcon(c, audioIcon, audioTitle, fmt.Sprintf("%s (%d)", audioTitle, idx+1), audible, false).KeepFocus().Clicked() {
-			a.toggleSplitSlotAudio(idx)
-		}
-
-		if compact {
-			moreTitle := fmt.Sprintf(tr("画面 %d 更多操作"), idx+1)
-			more := splitGlassIcon(c, lucide.Ellipsis(), moreTitle, moreTitle, false, false).KeepFocus()
-			more.Menu(func(m *ui.Menu) {
-				if m.Item(zoomTitle).Chosen() {
-					a.toggleSplitZoom(idx)
-				}
-				if idx > 0 && s.zoomedSlot < 0 {
-					if m.Item(swapTitle).Chosen() {
-						a.swapSplitSlotWithMain(idx)
-					}
-				}
-				if m.Item(singleTitle).Chosen() {
-					a.openSplitSlotInPlayer(idx)
-				}
-				if m.Item(changeTitle).Chosen() {
-					a.openSplitPicker(idx)
-				}
-			})
-		} else {
-			if idx > 0 && s.zoomedSlot < 0 {
-				if splitGlassIcon(c, lucide.ArrowLeftRight(), swapTitle, swapTitle, false, false).KeepFocus().Clicked() {
-					a.swapSplitSlotWithMain(idx)
-				}
-			}
-			if splitGlassIcon(c, zoomIcon, zoomTitle, zoomTitle, zoomed, false).KeepFocus().Clicked() {
-				a.toggleSplitZoom(idx)
-			}
-			if splitGlassIcon(c, lucide.ExternalLink(), singleTitle, singleTitle, false, false).KeepFocus().Clicked() {
-				a.openSplitSlotInPlayer(idx)
-			}
-			if splitGlassIcon(c, lucide.ListVideo(), changeTitle, changeTitle, false, false).KeepFocus().Clicked() {
+	attachInteractions := func(el ui.Element) {
+		el.OnClick(func() {
+			st.clearConfirmOpen = false
+			if su.present.Peek() {
+				a.focusSplitSlot(idx)
+			} else {
 				a.openSplitPicker(idx)
 			}
-		}
+		})
+		el.OnPointer(func(ev ui.PointerEvent) {
+			if ev.Kind == ui.PointerPress && ev.Clicks == 2 && su.present.Peek() {
+				a.toggleSplitZoom(idx)
+			}
+		})
+		el.DragFrom(func() any {
+			if w.split.zoomedSlot.Get() != -1 || !su.present.Get() {
+				return nil
+			}
+			return splitSlotDragPayload{fromIdx: idx}
+		})
+		el.OnDrop(func(payload splitSlotDragPayload, _ ui.Point) {
+			if payload.fromIdx != idx {
+				a.swapSplitSlots(payload.fromIdx, idx)
+			}
+		})
+		el.OnDragOver(func(payload splitSlotDragPayload, over bool) {
+			if payload.fromIdx != idx {
+				su.draggingOver.Set(over)
+			}
+		})
+	}
 
-		closeTitle := i18n.Tf(a.settings.language, "关闭画面 %d", idx+1)
-		if splitGlassIcon(c, lucide.X(), closeTitle, closeTitle, false, true).KeepFocus().Clicked() {
-			a.closeSplitSlot(idx)
-		}
+	tile := ui.Box().
+		Style(
+			s.Grow(1), s.Height(s.Fill), s.Overflow(s.Clip), s.Radius(8),
+			s.Background(s.Hex("#0F1116")), s.Cursor(s.CursorPointer),
+			theme.Style(func(tk *theme.Tokens) s.Attr {
+				width, color := float32(2), splitTileIdleBorder
+				if idx < splitLayoutSlotCount(w.split.layoutMode.Get()) &&
+					w.split.activeSlot.Get() == idx && su.present.Get() {
+					if w.split.globalMuted.Get() {
+						color = splitTileMutedActiveBorder
+					} else {
+						color = splitTileActiveBorder
+					}
+				}
+				if su.draggingOver.Get() {
+					color = splitTileDropBorder
+				} else if !su.present.Get() && su.hovered.Get() {
+					color = splitTileEmptyHoverBorder
+				}
+				return s.Of(s.BorderWidth(width), s.BorderColor(color))
+			}),
+		).
+		Label(tileTitle)
+	tileSize := tile.Size()
+	attachInteractions(tile)
+	tile.OnHover(func(in bool) { su.hovered.Set(in) })
+	tile.ContextMenu(func(m *ui.Menu) { a.buildSplitTileMenu(m, st, idx) })
+
+	tile.Children(func() {
+		ui.Show(func() bool { return su.draggingOver.Get() }, func() {
+			ui.Box().Style(
+				s.Position(s.Absolute), s.Width(s.Fill), s.Height(s.Fill),
+				s.Background(splitTileDropFill),
+			)
+		})
+		ui.DynamicOn(func() splitTileMode { return su.mode.Get() }, func(mode splitTileMode) {
+			switch mode {
+			case splitTileModeRelay:
+				ui.DynamicOn(func() splitRelayVideoKey {
+					return splitRelayVideoKey{vp: su.vp.Get(), aspect: su.aspect.Get()}
+				}, func(key splitRelayVideoKey) {
+					if key.vp == nil {
+						return
+					}
+					aspect := a.settings.defaultAspect
+					ratio := fixedPlayerAspectRatio(key.aspect)
+					if ratio == 0 {
+						ui.Video(key.vp).Fit(splitVideoFit(aspect)).
+							Style(s.Width(s.Fill), s.Height(s.Fill))
+						return
+					}
+					// Bounds are committed after layout; the size reader follows a
+					// window resize or layout change, so the video fits its new tile.
+					ui.Box().Style(
+						s.Width(s.Fill), s.Height(s.Fill),
+						s.Align(s.Center), s.Justify(s.Center),
+					).Children(func() {
+						ui.Video(key.vp).Fit(ui.FillBox).Style(s.Dynamic(func() s.Attr {
+							b := tileSize.Get()
+							w, h := fitPlayerAspect(max(0, b.Width-4), max(0, b.Height-4), ratio)
+							return s.Of(s.Width(w), s.Height(h))
+						}))
+					})
+				})
+			case splitTileModeNative:
+				ui.DynamicOn(func() splitNativeSurfaceKey {
+					return splitNativeSurfaceKey{slot: idx, load: su.startID.Get()}
+				}, func(key splitNativeSurfaceKey) {
+					if surf := su.surf.Peek(); surf != nil {
+						// The render key is the load identity, not the slot: a
+						// drag-swap moves the surface to another tile without
+						// replacing its native view.
+						surf.Render("sp-native-"+strconv.FormatUint(key.load, 10), func() int {
+							return su.aspect.Get()
+						})
+					}
+					// MyGo routes pointer events over a native view through later
+					// sibling hits, so this layer keeps every tile gesture alive.
+					hit := ui.Box().Style(s.Position(s.Absolute), s.Width(s.Fill), s.Height(s.Fill))
+					attachInteractions(hit)
+				})
+				ui.Show(func() bool { return su.buffering.Get() }, func() {
+					ui.Column().Style(
+						s.Position(s.Absolute), s.Width(s.Fill), s.Height(s.Fill),
+						s.Align(s.Center), s.Justify(s.Center),
+					).Children(func() {
+						splitTileSpinner()
+					})
+				})
+			case splitTileModeLoading:
+				ui.Column().Style(
+					s.Width(s.Fill), s.Height(s.Fill),
+					s.Align(s.Center), s.Justify(s.Center), s.Gap(8),
+					s.Padding(6, 10, 42, 10),
+				).Children(func() {
+					splitTileSpinner()
+					ui.Text(tr("正在连接...")).Style(
+						s.FontSize(12), s.TextColor(s.RGBA(255, 255, 255, 0.72)),
+					)
+				})
+			case splitTileModeError:
+				ui.Column().Style(
+					s.Width(s.Fill), s.Height(s.Fill),
+					s.Align(s.Center), s.Justify(s.Center), s.Gap(4),
+					s.Padding(6, 10, 42, 10),
+				).Children(func() {
+					ui.Icon(lucide.TriangleAlert()).Style(
+						s.FontSize(16), s.TextColor(s.RGBA(255, 120, 120, 0.85)),
+					)
+					ui.Text(func() string {
+						return formatPlayerErrorSummary(su.errMsg.Get(), i18n.Translator(w.appearance.language.Get()))
+					}).Style(
+						s.FontSize(11), s.TextColor(s.RGBA(255, 190, 190, 0.9)),
+						s.TextAlign(s.Center), s.MaxWidth(260), s.MaxLines(2),
+					)
+					splitGlassButton(tr("重试"), false, func() { a.retrySplitSlotPlayback(idx) }).KeepFocus()
+				})
+			case splitTileModeEmpty:
+				ui.Column().Style(
+					s.Width(s.Fill), s.Height(s.Fill),
+					s.Align(s.Center), s.Justify(s.Center), s.Gap(6),
+					s.Padding(8, 10, 12, 10),
+				).Children(func() {
+					ui.Icon(lucide.Tv()).Style(s.FontSize(22), s.TextColor(s.RGBA(255, 255, 255, 0.32)))
+					ui.Text(tileTitle).Style(
+						s.FontSize(12.5), s.FontWeight(500), s.SingleLine(true),
+						s.TextColor(s.RGBA(255, 255, 255, 0.6)),
+					)
+					choose := splitGlassButton(tr("+ 选择频道"), true, func() { a.openSplitPicker(idx) }).KeepFocus()
+					choose.Label(splitI18nFormat(w, "画面 %d 选择频道", idx+1))
+				})
+			default:
+				// A metadata-only card, as when a slot was seeded from the main
+				// player or a headless test attached a channel without a player.
+				// Bottom padding clears the overlay bar so "播放" stays unobstructed.
+				ui.Column().Style(
+					s.Width(s.Fill), s.Height(s.Fill),
+					s.Align(s.Center), s.Justify(s.Center), s.Gap(4),
+					s.Padding(6, 10, 42, 10),
+				).Children(func() {
+					ui.Icon(lucide.SquarePlay()).Style(
+						s.FontSize(18), s.TextColor(s.RGBA(255, 255, 255, 0.42)),
+					)
+					ui.Text(su.title).Style(
+						s.FontSize(12.5), s.FontWeight(600), s.SingleLine(true),
+						s.TextColor(s.RGBA(255, 255, 255, 0.88)),
+					)
+					label := func() string {
+						if su.ended.Get() {
+							return i18n.T(w.appearance.language.Get(), "立即播放")
+						}
+						return i18n.T(w.appearance.language.Get(), "播放")
+					}
+					splitGlassButton(label, true, func() { a.playSplitSlotFromTile(idx) }).KeepFocus()
+				})
+			}
+		})
+		ui.Show(func() bool { return su.present.Get() }, func() {
+			a.mountSplitSlotOverlay(w, sw, idx, tile)
+		})
 	})
+}
+
+// splitNativeSurfaceKey is the remount key of a tile's native surface: one
+// physical slot and one load generation. A health tick on any other slot leaves
+// it equal, so the surface is never recreated by unrelated telemetry.
+type splitNativeSurfaceKey struct {
+	slot int
+	load uint64
+}
+
+// splitRelayVideoKey identifies one mounted relay picture: a new video player
+// or framing remounts the video element, never another tile's update.
+type splitRelayVideoKey struct {
+	vp     *ui.VideoPlayer
+	aspect int
+}
+
+// mountSplitSlotOverlay draws the tile chrome: unhovered playing tiles collapse to a slim
+// bottom-left badge (channel name + audible dot) so video subtitles stay unobstructed, while
+// hovered, keyboard-focused, or non-playing tiles reveal the full action bar.
+func (a *app) mountSplitSlotOverlay(w *windowSignals, sw *splitWindowUI, idx int, tile ui.Element) {
+	su := sw.slots[idx]
+	tr := trFunc(w)
+	lang := func() string { return w.appearance.language.Get() }
+	audible := func() bool { return su.audible.Get() }
+	badgeOnly := func() bool {
+		return su.playing.Get() && !su.hovered.Get() && !tile.FocusWithin()
+	}
+	compact := func() bool {
+		return splitSlotCompact(w.split.layoutMode.Get(), idx, w.size.Get().Width)
+	}
+	zoomed := func() bool { return w.split.zoomedSlot.Get() == idx }
+
+	badge := ui.Row().
+		Style(
+			s.Position(s.Absolute), s.Left(8), s.Right(8), s.Bottom(8), s.MaxWidth(220),
+			s.Padding(3, 8), s.Gap(6), s.Align(s.Center), s.Radius(6),
+			s.Background(splitBadgePillFill),
+		).
+		Hidden(func() bool { return !badgeOnly() })
+	badge.Children(func() {
+		ui.Show(audible, func() {
+			ui.Box().
+				Style(s.Width(6), s.Height(6), s.Radius(3), s.NoShrink(true), s.Background(splitTileActiveBorder)).
+				Label(tr("发声"))
+		})
+		ui.Text(su.title).Style(
+			s.FontSize(11), s.FontWeight(500), s.SingleLine(true), s.Shrink(1), s.MinWidth(0),
+			s.TextColor(splitGlassInk),
+		)
+	})
+
+	swapTitle := splitI18nFormat(w, "将画面 %d 换到主画面", idx+1)
+	singleTitle := splitI18nFormat(w, "在单屏播放画面 %d", idx+1)
+	changeTitle := splitI18nFormat(w, "更换画面 %d 的频道", idx+1)
+	zoomTitle := func() string {
+		if zoomed() {
+			return i18n.T(lang(), "恢复分屏网格 (Esc)")
+		}
+		return i18n.T(lang(), "放大此画面 (Space)")
+	}
+	zoomIcon := func() *ui.SVG {
+		if zoomed() {
+			return lucide.Minimize2()
+		}
+		return lucide.Expand()
+	}
+
+	bar := ui.Row().
+		Style(
+			s.Position(s.Absolute), s.Left(0), s.Right(0), s.Bottom(0),
+			s.Width(s.Fill), s.Padding(5, 8), s.Gap(4), s.Align(s.Center),
+			s.Background(splitGlassBarFill),
+		).
+		Hidden(badgeOnly)
+	bar.Children(func() {
+		ui.Show(func() bool { return su.mode.Get() != splitTileModeIdle }, func() {
+			ui.Text(su.title).Style(
+				s.FontSize(11.5), s.FontWeight(500), s.Grow(1), s.MinWidth(0), s.SingleLine(true),
+				s.TextColor(s.RGBA(255, 255, 255, 0.94)),
+			)
+		}, func() {
+			// The idle card already renders the title centered above; skip repeating it here.
+			ui.Box().Style(s.Grow(1), s.MinWidth(0))
+		})
+		// Audio state is already conveyed by the highlighted speaker icon, the
+		// active tile border, and the top bar's 当前发声 readout.
+		audioTitle := splitI18nFormat(w, "画面 %d 音频", idx+1)
+		audioIcon := func() *ui.SVG {
+			if audible() {
+				return lucide.Volume2()
+			}
+			return lucide.VolumeX()
+		}
+		splitGlassIcon(audioIcon, audioTitle, func() string {
+			return audioTitle() + " (" + strconv.Itoa(idx+1) + ")"
+		}, audible, false, func() { a.toggleSplitSlotAudio(idx) }).KeepFocus()
+
+		ui.Show(compact, func() {
+			moreTitle := splitI18nFormat(w, "画面 %d 更多操作", idx+1)
+			more := splitGlassIcon(lucide.Ellipsis(), moreTitle, moreTitle, func() bool { return false }, false, nil).KeepFocus()
+			more.Menu(func(m *ui.Menu) {
+				if zoomed() {
+					m.Item(i18n.T(lang(), "恢复分屏网格 (Esc)")).OnClick(func() {
+						if cur, ok := a.lookupSplitState(); ok {
+							a.exitSplitZoom(cur)
+						}
+					})
+				} else {
+					m.Item(i18n.T(lang(), "放大此画面 (Space)")).OnClick(func() { a.toggleSplitZoom(idx) })
+				}
+				if idx > 0 && w.split.zoomedSlot.Get() < 0 {
+					m.Item(i18n.Tf(lang(), "将画面 %d 换到主画面", idx+1)).OnClick(func() { a.swapSplitSlotWithMain(idx) })
+				}
+				m.Item(i18n.Tf(lang(), "在单屏播放画面 %d", idx+1)).OnClick(func() { a.openSplitSlotInPlayer(idx) })
+				m.Item(i18n.Tf(lang(), "更换画面 %d 的频道", idx+1)).OnClick(func() { a.openSplitPicker(idx) })
+			})
+		}, func() {
+			ui.Show(func() bool {
+				// Read the signal before any plain value short-circuits the
+				// binding, or slot 0's Show would depend on nothing.
+				gridShowing := w.split.zoomedSlot.Get() < 0
+				return idx > 0 && gridShowing
+			}, func() {
+				splitGlassIcon(lucide.ArrowLeftRight(), swapTitle, swapTitle, func() bool { return false }, false, func() {
+					a.swapSplitSlotWithMain(idx)
+				}).KeepFocus()
+			})
+			splitGlassIcon(zoomIcon, zoomTitle, zoomTitle, zoomed, false, func() {
+				a.toggleSplitZoom(idx)
+			}).KeepFocus()
+			splitGlassIcon(lucide.ExternalLink(), singleTitle, singleTitle, func() bool { return false }, false, func() {
+				a.openSplitSlotInPlayer(idx)
+			}).KeepFocus()
+			splitGlassIcon(lucide.ListVideo(), changeTitle, changeTitle, func() bool { return false }, false, func() {
+				a.openSplitPicker(idx)
+			}).KeepFocus()
+		})
+
+		closeTitle := splitI18nFormat(w, "关闭画面 %d", idx+1)
+		splitGlassIcon(lucide.X(), closeTitle, closeTitle, func() bool { return false }, true, func() {
+			a.closeSplitSlot(idx)
+		}).KeepFocus()
+	})
+
 }
 
 // buildSplitTileMenu fills a tile's right-click menu with its slot's actions. Items the slot
 // cannot take, as Retry without a failure, are left out rather than shown disabled.
-func (a *app) buildSplitTileMenu(m *ui.Menu, s *splitWindowState, idx int) {
+func (a *app) buildSplitTileMenu(m *ui.Menu, st *splitWindowState, idx int) {
 	tr := func(text string) string { return i18n.T(a.settings.language, text) }
-	slot := &s.slots[idx]
+	slot := &st.slots[idx]
 	if slot.channel != nil {
-		if m.Item(tr("聚焦音频")).Chosen() {
-			a.focusSplitSlot(idx)
+		m.Item(tr("聚焦音频")).OnClick(func() { a.focusSplitSlot(idx) })
+		if st.zoomedSlot == idx {
+			m.Item(tr("恢复分屏网格 (Esc)")).OnClick(func() { a.exitSplitZoom(st) })
+		} else {
+			m.Item(tr("放大此画面 (Space)")).OnClick(func() { a.toggleSplitZoom(idx) })
 		}
-		if s.zoomedSlot == idx {
-			if m.Item(tr("恢复分屏网格 (Esc)")).Chosen() {
-				a.exitSplitZoom(s)
-			}
-		} else if m.Item(tr("放大此画面 (Space)")).Chosen() {
-			a.toggleSplitZoom(idx)
+		if idx > 0 && st.zoomedSlot < 0 {
+			m.Item(tr("与主画面交换")).OnClick(func() { a.swapSplitSlotWithMain(idx) })
 		}
-		if idx > 0 && s.zoomedSlot < 0 {
-			if m.Item(tr("与主画面交换")).Chosen() {
-				a.swapSplitSlotWithMain(idx)
-			}
-		}
-		if m.Item(tr("在单屏播放")).Chosen() {
-			a.openSplitSlotInPlayer(idx)
-		}
+		m.Item(tr("在单屏播放")).OnClick(func() { a.openSplitSlotInPlayer(idx) })
 	}
-	if m.Item(tr("更换频道")).Chosen() {
-		a.openSplitPicker(idx)
-	}
+	m.Item(tr("更换频道")).OnClick(func() { a.openSplitPicker(idx) })
 	if slot.errMsg != "" {
-		if m.Item(tr("重试")).Chosen() {
-			a.retrySplitSlotPlayback(idx)
-		}
+		m.Item(tr("重试")).OnClick(func() { a.retrySplitSlotPlayback(idx) })
 	}
 	if slot.channel != nil {
 		m.Separator()
-		if m.Item(tr("关闭画面")).Chosen() {
-			a.closeSplitSlot(idx)
-		}
+		m.Item(tr("关闭画面")).OnClick(func() { a.closeSplitSlot(idx) })
 	}
 }
 
-// renderSplitPicker renders the channel picker modal for pickerSlot with a virtualized list.
-// Arrow keys move pickerSelected without committing; only explicit pointer clicks or Enter
-// (Submitted) assign the channel. A scoped ui.Themed suppresses MyGo's default #EEEEEE row fill
-// so rows render with an opaque dark-cinema highlight.
-func (a *app) renderSplitPicker(c *ui.Context, s *splitWindowState) {
-	if s.pickerSlot < 0 {
-		return
-	}
-	tr := i18n.Translator(a.settings.language)
-	tk := lobeTokens(c)
-
-	open := true
-	lobeModalKeyed(c, "sp-picker-modal", &open, func() {
-		ui.Column(c).Width(520).MaxWidth(560).Gap(10).Children(func() {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-				ui.Text(c, tr("选择分屏频道")).FontSize(15).FontWeight(600).TextColor(tk.TextHeading).Grow(1).SingleLine()
-				ui.Text(c, fmt.Sprintf(tr("画面 %d"), s.pickerSlot+1)).
-					FontSize(12).TextColor(tk.TextDescription).SingleLine()
-				if action.Button(c.Key("sp-picker-close"), tr("关闭"), action.ButtonProps{
+// mountSplitPicker mounts the channel picker modal for pickerSlot with a virtualized list.
+// The list chooses by stable channel key; a single click or Enter assigns the channel.
+func (a *app) mountSplitPicker(w *windowSignals, sw *splitWindowUI, st *splitWindowState) {
+	tr := trFunc(w)
+	lang := func() string { return w.appearance.language.Get() }
+	lobeModalKeyed("sp-picker-modal", sw.pickerOpen, func() {
+		a.closeSplitPicker()
+	}, func() {
+		ui.Column().Style(s.Width(520), s.MaxWidth(560), s.Gap(10)).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+				ui.Text(tr("选择分屏频道")).Style(
+					s.FontSize(15), s.FontWeight(600), s.Grow(1), s.SingleLine(true),
+					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextHeading) }),
+				)
+				ui.Text(func() string {
+					return i18n.Tf(lang(), "画面 %d", w.split.pickerSlot.Get()+1)
+				}).Style(
+					s.FontSize(12), s.SingleLine(true),
+					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
+				)
+				action.Button(tr("关闭"), action.ButtonProps{
 					Variant: action.Text,
 					Size:    theme.Small,
-				}).Clicked() {
-					a.closeSplitPicker()
-				}
+				}).OnClick(func() { a.closeSplitPicker() })
 			})
 
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-				prevQuery := s.pickerQuery
-				var searchInput ui.Element
-				ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-					searchInput = field.SearchBar(c.Key("sp-picker-search"), &s.pickerQuery, field.SearchBarProps{
-						Placeholder: tr("搜索频道"),
-						Variant:     field.InputOutlined,
-						Size:        theme.Middle,
-						OnSearch: func(string) {
-							a.commitSplitPickerSelection(s)
-						},
-					}).Label(tr("搜索频道")).Bind(&s.pickerSearchHandle)
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+				search := field.SearchBar(w.split.pickerQuery, field.SearchBarProps{
+					PlaceholderText: tr("搜索频道"),
+					Variant:         field.InputOutlined,
+					Size:            theme.Middle,
+					OnSearch: func(string) {
+						a.commitSplitPickerSelection(st)
+					},
 				})
-				if s.pickerQuery != prevQuery {
-					s.pickerSelected = -1
-					s.pickerScrollReset = true
-				}
-				if s.pickerFocusSearch {
-					s.pickerFocusSearch = false
-					searchInput.Focus()
-				}
-				searchInput.OnShortcut(0, ui.KeyDown, func() {
-					list := a.filteredSplitPickerEntries(s)
-					if len(list) == 0 {
-						return
+				search.Label(tr("搜索频道")).AutoFocus()
+				search.OnShortcut(0, ui.KeyDown, func() {
+					if sw.pickerList != nil {
+						sw.pickerList.Focus()
 					}
-					if s.pickerSelected < 0 || s.pickerSelected >= len(list) {
-						s.pickerSelected = 0
-					} else if s.pickerSelected < len(list)-1 {
-						s.pickerSelected++
-					}
-					s.pickerFocusList = true
 				})
-				searchInput.OnShortcut(0, ui.KeyUp, func() {
-					list := a.filteredSplitPickerEntries(s)
-					if len(list) == 0 {
-						return
+				search.OnShortcut(0, ui.KeyUp, func() {
+					if sw.pickerList != nil {
+						sw.pickerList.Focus()
 					}
-					if s.pickerSelected <= 0 || s.pickerSelected >= len(list) {
-						s.pickerSelected = len(list) - 1
-					} else {
-						s.pickerSelected--
-					}
-					s.pickerFocusList = true
 				})
-
-				prevSource := s.pickerSource
-				action.Segmented(c.Key("sp-picker-source"), &s.pickerSource, []string{tr("当前配置"), tr("收藏")}, action.SegmentedProps{
+				action.Segmented(w.split.pickerSource, make([]string, 2), action.SegmentedProps{
 					Variant: action.SegmentedFilled,
 					Size:    theme.Small,
-				}).Label(tr("当前配置")).Shrink(0)
-				if s.pickerSource != prevSource {
-					s.pickerSelected = -1
-					s.pickerFilterValid = false
-					s.pickerScrollReset = true
-				}
-			})
-
-			entries := a.filteredSplitPickerEntries(s)
-			ui.Column(c.Key("sp-picker-list-box")).FillWidth().Height(240).Children(func() {
-				if len(entries) == 0 {
-					ui.Column(c).Fill().Center().Children(func() {
-						ui.Text(c, tr("暂无频道")).FontSize(12).TextColor(tk.TextDescription)
-					})
-					return
-				}
-				origTheme := c.Theme()
-				listTheme := *origTheme
-				listTheme.Accent = ui.Transparent
-				// Non-zero RGB with alpha 0 prevents MyGo's inactiveAccent() from falling back
-				// to an opaque gray fill when the window is unfocused.
-				listTheme.InactiveAccent = ui.Color{R: 1, A: 0}
-				listTheme.SurfaceHover = ui.Transparent
-				listTheme.SurfacePressed = ui.Transparent
-				listTheme.AccentText = origTheme.Text
-				ui.Themed(c.Key("sp-picker-list-theme"), &listTheme).Background(ui.Transparent).Fill().Children(func() {
-					ls := ui.Local(c.Root(), "sp-picker-list-state", func() ui.ListState { return ui.ListState{} })
-					if s.pickerScrollReset {
-						ls.ScrollTo(0, ui.Start)
-						s.pickerScrollReset = false
-					}
-					ls.Selected = &s.pickerSelected
-					if s.pickerFocusList {
-						ls.Choose(s.pickerSelected)
-						ls.ScrollIntoView(s.pickerSelected)
-					}
-					lv := ui.List(c.Key("sp-picker-list"), ls, len(entries))
-					lv.Bind(&s.pickerListHandle)
-					lv.ItemKey(func(i int) any { return entries[i].listKey() })
-					clickedIdx := -1
-					lv.Rows(func(row ui.ListRow) {
-						if a.renderSplitPickerRow(c, origTheme, entries[row.Index], row, row.Index == s.pickerSelected) {
-							clickedIdx = row.Index
+					LabelAt: func(i int) string {
+						if i == 1 {
+							return i18n.T(lang(), "收藏")
 						}
-					})
-					lv.Fill()
-					if s.pickerFocusList {
-						s.pickerFocusList = false
-						lv.Focus()
-					}
-					if clickedIdx >= 0 && clickedIdx < len(entries) {
-						entry := entries[clickedIdx]
-						a.assignSplitSlotChannel(s.pickerSlot, entry.configID, entry.channel)
-					} else if lv.Submitted() && s.pickerSelected >= 0 && s.pickerSelected < len(entries) {
-						entry := entries[s.pickerSelected]
-						a.assignSplitSlotChannel(s.pickerSlot, entry.configID, entry.channel)
-					}
-				})
+						return i18n.T(lang(), "当前配置")
+					},
+				}).Style(s.NoShrink(true)).Label(tr("当前配置"))
 			})
 
-			ui.Row(c).FillWidth().Justify(ui.End).Children(func() {
-				if action.Button(c.Key("sp-picker-cancel"), tr("取消"), action.ButtonProps{
+			ui.Column().Style(s.Width(s.Fill), s.Height(240)).Children(func() {
+				ui.Show(func() bool { return len(w.split.pickerEntries.Get()) == 0 }, func() {
+					ui.Column().Style(
+						s.Width(s.Fill), s.Height(s.Fill),
+						s.Align(s.Center), s.Justify(s.Center),
+					).Children(func() {
+						ui.Text(tr("暂无频道")).Style(
+							s.FontSize(12),
+							theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
+						)
+					})
+				})
+				list := ui.List(w.split.pickerEntries, func(entry splitPickerEntry) string {
+					return entry.listKey()
+				}, func(entry splitPickerEntry, row ui.ListRow) {
+					a.mountSplitPickerRow(w, sw, st, entry, row)
+				})
+				list.Select(w.split.pickerSelectedKey)
+				list.OnActivate(func(entry splitPickerEntry) {
+					a.assignSplitSlotChannel(st.pickerSlot, entry.configID, entry.channel)
+				})
+				list.RowLabel(func(entry splitPickerEntry) string { return entry.channel.Name() })
+				list.Style(s.Width(s.Fill), s.Height(s.Fill))
+				sw.pickerList = list
+			})
+
+			ui.Row().Style(s.Width(s.Fill), s.Justify(s.End)).Children(func() {
+				action.Button(tr("取消"), action.ButtonProps{
 					Variant: action.Default,
 					Size:    theme.Small,
-				}).Clicked() {
-					a.closeSplitPicker()
-				}
+				}).OnClick(func() { a.closeSplitPicker() })
 			})
 		})
 	})
-	if !open {
-		a.closeSplitPicker()
-	}
 }
 
 // commitSplitPickerSelection assigns the currently highlighted picker row if valid.
@@ -1872,52 +2482,75 @@ func (a *app) commitSplitPickerSelection(s *splitWindowState) {
 	a.assignSplitSlotChannel(s.pickerSlot, entry.configID, entry.channel)
 }
 
-// renderSplitPickerRow renders one channel row with a calm opaque dark-cinema highlight and
-// reports whether it received an explicit primary pointer click.
-func (a *app) renderSplitPickerRow(c *ui.Context, origTheme *ui.Theme, entry splitPickerEntry, row ui.ListRow, selected bool) bool {
+// mountSplitPickerRow mounts one channel row with a calm opaque dark-cinema
+// highlight. The row's chosen state is read in bindings, so the list can move
+// the highlight without remaking the row.
+func (a *app) mountSplitPickerRow(w *windowSignals, sw *splitWindowUI, st *splitWindowState, entry splitPickerEntry, row ui.ListRow) {
+	tr := trFunc(w)
 	used := a.splitChannelSlotIndex(entry.channel)
-	clicked := false
-	ui.Themed(c.Key("sp-picker-row-theme-"+strconv.Itoa(row.Index)), origTheme).Background(ui.Transparent).FillWidth().Children(func() {
-		tk := lobeTokens(c)
-		isSelected := selected || row.Selected()
-		cell := ui.Box(c.Key("sp-picker-row-"+strconv.Itoa(row.Index))).FillWidth().Row().
-			Padding(7, 10).Gap(10).AlignItems(ui.Center).Radius(tk.BorderRadius).
-			Cursor(ui.CursorPointer).Label(entry.channel.Name())
-		titleInk := tk.Text
-		groupInk := tk.TextDescription
-		iconInk := tk.TextTertiary
-		switch {
-		case isSelected:
-			cell.Background(splitPickerSelectedFill).Border(1, splitPickerSelectedBorder)
-			titleInk = ui.Hex("#FFFFFF")
-			groupInk = ui.RGBA(255, 255, 255, 0.78)
-			iconInk = splitGlassActiveInk
-		case row.Pressed():
-			cell.Background(splitPickerSelectedFill).Border(1, splitPickerHoverBorder)
-			titleInk = ui.Hex("#FFFFFF")
-		case row.Hovered():
-			cell.Background(splitPickerHoverFill).Border(1, splitPickerHoverBorder)
-			titleInk = ui.Hex("#FFFFFF")
-		default:
-			cell.Border(1, ui.Transparent)
-		}
-		if cell.RowClicked() {
-			clicked = true
-		}
-		cell.Children(func() {
-			ui.Icon(c, lucide.Tv()).FontSize(14).TextColor(iconInk).Shrink(0)
-			ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-				ui.Text(c, entry.channel.Name()).FontSize(12.5).FontWeight(500).TextColor(titleInk).SingleLine()
-				if group := strings.TrimSpace(entry.channel.Group()); group != "" {
-					ui.Text(c, group).FontSize(10.5).TextColor(groupInk).SingleLine()
+	cell := ui.Box().
+		Style(
+			s.Width(s.Fill), s.Padding(7, 10), s.Gap(10),
+			theme.Style(func(tk *theme.Tokens) s.Attr {
+				attrs := []s.Attr{
+					s.Align(s.Center),
+					s.Radius(tk.BorderRadius),
+					s.Cursor(s.CursorPointer),
+					s.BorderWidth(1),
 				}
-			})
-			if used >= 0 {
-				lobeTag(c, i18n.T(a.settings.language, "使用中"), display.TagGray, display.TagOutlined)
+				if row.Selected() {
+					attrs = append(attrs, s.Background(splitPickerSelectedFill), s.BorderColor(splitPickerSelectedBorder))
+				} else {
+					attrs = append(attrs,
+						s.Background(s.Transparent), s.BorderColor(s.Transparent),
+						s.Hover(s.Background(splitPickerHoverFill), s.BorderColor(splitPickerHoverBorder)),
+						s.Pressed(s.Background(splitPickerSelectedFill), s.BorderColor(splitPickerHoverBorder)),
+					)
+				}
+				return s.Of(attrs...)
+			}),
+		).
+		Label(entry.channel.Name())
+	cell.OnClick(func() {
+		w.split.pickerSelectedKey.Set(entry.listKey())
+		a.assignSplitSlotChannel(st.pickerSlot, entry.configID, entry.channel)
+	})
+	cell.Children(func() {
+		ui.Icon(lucide.Tv()).Style(
+			s.FontSize(14), s.NoShrink(true),
+			theme.Style(func(tk *theme.Tokens) s.Attr {
+				if row.Selected() {
+					return s.TextColor(splitGlassActiveInk)
+				}
+				return s.TextColor(tk.TextTertiary)
+			}),
+		)
+		ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+			ui.Text(entry.channel.Name()).Style(
+				s.FontSize(12.5), s.FontWeight(500), s.SingleLine(true),
+				theme.Style(func(tk *theme.Tokens) s.Attr {
+					if row.Selected() {
+						return s.TextColor(s.Hex("#FFFFFF"))
+					}
+					return s.TextColor(tk.Text)
+				}),
+			)
+			if group := strings.TrimSpace(entry.channel.Group()); group != "" {
+				ui.Text(group).Style(
+					s.FontSize(10.5), s.SingleLine(true),
+					theme.Style(func(tk *theme.Tokens) s.Attr {
+						if row.Selected() {
+							return s.TextColor(s.RGBA(255, 255, 255, 0.78))
+						}
+						return s.TextColor(tk.TextDescription)
+					}),
+				)
 			}
 		})
+		if used >= 0 {
+			lobeTag(tr("使用中"), display.TagGray, display.TagOutlined)
+		}
 	})
-	return clicked
 }
 
 // splitChannelSlotIndex reports the slot already showing ch, or -1.
@@ -1956,10 +2589,8 @@ func (a *app) openSplitPicker(idx int) {
 	if len(a.favorites) > 0 && len(a.filteredSplitPickerEntries(s)) == 0 {
 		s.pickerSource = 1
 	}
-	s.pickerFocusSearch = true
-	s.pickerFocusList = false
-	s.pickerScrollReset = true
 	s.pickerFilterValid = false
+	a.publishUI(changeSplitLayout)
 }
 
 // closeSplitPicker closes the picker modal and clears its query.
@@ -1971,8 +2602,7 @@ func (a *app) closeSplitPicker() {
 	s.pickerSlot = -1
 	s.pickerQuery = ""
 	s.pickerSelected = -1
-	s.pickerFocusSearch = false
-	s.pickerFocusList = false
+	a.publishUI(changeSplitLayout)
 }
 
 // splitPickerSource identifies the selected tab and its current generation.
@@ -2079,6 +2709,7 @@ func (a *app) assignSplitSlotChannelAtRouteWithCookies(idx int, cfgID string, ch
 	s.pickerQuery = ""
 	s.pickerSelected = -1
 	a.startDetachedSplitSlotPlayback(s, idx)
+	a.publishUI(changeSplitTiles | changeSplitLayout)
 }
 
 func (a *app) setSplitSlotChannel(slot *splitSlot, cfgID string, ch model.Channel, route int) {
@@ -2227,6 +2858,7 @@ func (a *app) startSlotPlayback(idx int) {
 	detachSplitSlotPlayback(slot)
 	slot.wakePosition = wakePosition
 	a.startDetachedSplitSlotPlayback(s, idx)
+	a.publishUI(changeSplitTiles | changeSplitLayout)
 }
 
 func (a *app) startDetachedSplitSlotPlayback(s *splitWindowState, idx int) {
@@ -2350,7 +2982,7 @@ func (a *app) startSplitSlotRelay(s *splitWindowState, idx int, opts player.Stre
 		defer cancel()
 		defer closeBrowserHandoffIdleConnections(opts.HTTPClient)
 		sess, err := relaySrv.StartSession(loadCtx, opts)
-		a.dispatchTo(winScopeSplit, func() {
+		a.dispatchUI(changeSplitTiles|changeSplitLayout, func() {
 			a.finishSplitStartup(startID, winGen, sess, err)
 		})
 	}()
@@ -2500,7 +3132,7 @@ func (a *app) beginSplitDarwinProxyLookup(s *splitWindowState, idx int, rawURL s
 		if ctx.Err() != nil {
 			return
 		}
-		a.dispatchTo(winScopeSplit, func() {
+		a.dispatchUI(changeSplitTiles|changeSplitLayout, func() {
 			a.finishSplitDarwinProxyLookup(startID, winGen, rawURL, opts, backendKind, plannedEngine, hasPolicy)
 		})
 	}
@@ -2833,10 +3465,11 @@ func (a *app) startSplitNativeOpen(s *splitWindowState, idx int, rawURL string, 
 					defer sess.EndPreOpenProbe()
 					result := probe.classify(ctx)
 					sess.EndPreOpenProbe()
-					a.dispatchTo(winScopeSplit, func() {
+					a.dispatchUI(changeSplitTiles|changeSplitLayout, func() {
 						a.finishSplitPreOpenProbe(startID, winGen, rawURL, opts, surf, sess, result)
 					})
 				}()
+				a.publishUI(changeSplitTiles | changeSplitLayout)
 				return true
 			}
 			ctx, cancel := context.WithTimeout(a.baseContext(), nativePreOpenProbeTimeout)
@@ -2900,6 +3533,7 @@ func (a *app) completeSplitNativeOpen(s *splitWindowState, idx int, rawURL strin
 		if a.settings.defaultPlayer == "系统播放器" && a.settings.enhancedSystemPlayer {
 			slot.triedAltEngine = true
 		}
+		a.publishUI(changeSplitTiles | changeSplitLayout)
 		return false
 	}
 	slot.nativeSurf = surf
@@ -2943,6 +3577,7 @@ func (a *app) completeSplitNativeOpen(s *splitWindowState, idx int, rawURL strin
 	}
 	slot.nativeUnsub = a.subscribeSplitNativeSlot(slot.startID, s.windowGen, surf)
 	a.syncDesktopDisplayAwake()
+	a.publishUI(changeSplitTiles | changeSplitLayout)
 	return true
 }
 
@@ -2981,7 +3616,7 @@ func (a *app) subscribeSplitNativeSlot(startID, winGen uint64, surf nativePlayer
 		if !pending.CompareAndSwap(false, true) {
 			return
 		}
-		a.dispatchTo(winScopeSplit, func() {
+		a.dispatchUI(changeSplitTiles|changeSplitLayout, func() {
 			pending.Store(false)
 			if newest := latest.Load(); newest != nil {
 				a.applySplitNativeSnapshot(startID, winGen, surf, *newest)
@@ -3017,6 +3652,7 @@ func (a *app) applySplitNativeSnapshot(startID, winGen uint64, surf nativePlayer
 	wasPlaying := splitSlotActivelyPlaying(slot)
 	wasEnded := splitSlotEnded(slot)
 	slot.nativeSnap = snap
+	a.publishUI(changeSplitTiles | changeSplitLayout)
 	// A finite tile that just reached EOF must not keep audio exclusivity over
 	// its live siblings. The transition test (rather than the current state)
 	// keeps a deliberately refocused finished tile from stealing focus back.
@@ -3057,7 +3693,7 @@ func (a *app) applySplitNativeSnapshot(startID, winGen uint64, surf nativePlayer
 			go func() {
 				defer cancel()
 				result, rejected := probe.classifyWithMeta(ctx)
-				a.dispatchTo(winScopeSplit, func() { a.finishSplitNativeHLSProbeWithRejection(startID, winGen, result, rejected) })
+				a.dispatchUI(changeSplitTiles|changeSplitLayout, func() { a.finishSplitNativeHLSProbeWithRejection(startID, winGen, result, rejected) })
 			}()
 		}
 	}
@@ -3139,6 +3775,7 @@ func (a *app) finishSplitNativeHLSProbeWithRejection(startID, winGen uint64, res
 			}
 		}
 	}
+	a.publishUI(changeSplitTiles | changeSplitLayout)
 }
 
 // handleSplitNativeSnapshotFailure turns an asynchronous native decode failure
@@ -3552,6 +4189,7 @@ func (a *app) finishSplitStartup(startID, winGen uint64, sess *player.Session, s
 		}
 	}
 	a.syncDesktopDisplayAwake()
+	a.publishUI(changeSplitTiles | changeSplitLayout)
 }
 
 // splitSlotRawURL returns the URL a slot's engine plan is built from.
@@ -3714,6 +4352,7 @@ func (a *app) finishSplitSlotRouteFailure(s *splitWindowState, idx int, failure 
 		}
 	}
 	a.applySplitAudioFocus()
+	a.publishUI(changeSplitTiles | changeSplitLayout)
 }
 
 // retrySplitSlotPlayback starts a fresh manual attempt, clearing the one-shot
@@ -4065,6 +4704,7 @@ func (a *app) focusSplitSlot(idx int) {
 		a.muteMainPlayerForSplit()
 	}
 	a.applySplitAudioFocus()
+	a.publishUI(changeSplitTiles | changeSplitLayout)
 }
 
 // toggleSplitSlotAudio silences audio when idx is already the audible slot; otherwise it clears
@@ -4081,6 +4721,7 @@ func (a *app) toggleSplitSlotAudio(idx int) {
 	if s.activeSlot == idx && !s.globalMuted {
 		s.globalMuted = true
 		a.applySplitAudioFocus()
+		a.publishUI(changeSplitTiles | changeSplitLayout)
 		return
 	}
 	if s.zoomedSlot >= 0 && s.zoomedSlot != idx {
@@ -4095,6 +4736,7 @@ func (a *app) toggleSplitSlotAudio(idx int) {
 		a.muteMainPlayerForSplit()
 	}
 	a.applySplitAudioFocus()
+	a.publishUI(changeSplitTiles | changeSplitLayout)
 }
 
 // handleSplitAudioReadoutClick unmutes the split window when globally muted (preferring the
@@ -4132,6 +4774,7 @@ func (a *app) handleSplitAudioReadoutClick() {
 			a.muteMainPlayerForSplit()
 		}
 		a.applySplitAudioFocus()
+		a.publishUI(changeSplitTiles | changeSplitLayout)
 		return
 	}
 	visible := splitLayoutSlotCount(s.layoutMode)
@@ -4285,6 +4928,7 @@ func (a *app) toggleSplitGlobalMute() {
 		}
 	}
 	a.applySplitAudioFocus()
+	a.publishUI(changeSplitTiles | changeSplitLayout)
 }
 
 // clearDeferredSplitAudioHandoff drops a pending EOF handoff, usually because
@@ -4573,6 +5217,7 @@ func (a *app) pauseSplitSlotsForSuspend() bool {
 			slot.nativeSurf.Pause()
 		}
 	}
+	a.publishUI(changeSplitTiles | changeSplitLayout)
 	return paused
 }
 
@@ -4622,6 +5267,7 @@ func (a *app) resumeSplitSlotsAfterSuspend() {
 		a.applySplitAudioFocus()
 		a.syncDesktopDisplayAwake()
 	}
+	a.publishUI(changeSplitTiles | changeSplitLayout)
 }
 
 // swapSplitSlots exchanges two visible tiles in place. The whole splitSlot struct moves, so a
@@ -4655,6 +5301,7 @@ func (a *app) swapSplitSlots(from, to int) bool {
 		s.deferredAudioHandoffIdx = remap(s.deferredAudioHandoffIdx)
 	}
 	a.applySplitAudioFocus()
+	a.publishUI(changeSplitTiles | changeSplitLayout)
 	return true
 }
 
@@ -4688,6 +5335,7 @@ func (a *app) swapSplitSlotWithMain(idx int) {
 		}
 		a.applySplitAudioFocus()
 		a.resumeSplitSlotsAfterSuspend()
+		a.publishUI(changeSplitTiles | changeSplitLayout)
 		return
 	}
 	a.applySplitAudioFocus()
@@ -4720,6 +5368,7 @@ func (a *app) closeSplitSlot(idx int) {
 		a.reconcileSplitAudioOwner(s)
 	}
 	a.applySplitAudioFocus()
+	a.publishUI(changeSplitTiles | changeSplitLayout)
 }
 
 // reconcileSplitAudioOwner prefers a playing or loading tile after an audio
@@ -4823,12 +5472,11 @@ func (a *app) clearSplitSlots() {
 	s.pickerSlot = -1
 	s.pickerQuery = ""
 	s.pickerSelected = -1
-	s.pickerFocusSearch = false
-	s.pickerFocusList = false
 	s.clearConfirmOpen = false
 	// No tile is left to own the sound: give it back to the single player.
 	a.restoreMainPlayerAudioAfterSplit(s)
 	a.syncDesktopDisplayAwake()
+	a.publishUI(changeSplitLayout | changeSplitTiles)
 }
 
 // setSplitLayoutMode switches layouts and persists the preference. A layout change leaves zoom,
@@ -4850,6 +5498,7 @@ func (a *app) setSplitLayoutMode(mode string) {
 	if splitLayoutSlotCount(mode) >= 6 && prevCount < 6 {
 		a.announceSplitLowMemory(s)
 	}
+	a.publishUI(changeSplitTiles | changeSplitLayout)
 }
 
 // applySplitLayoutModeLocked applies a layout without persisting it. Shrink teardown is the
@@ -4867,6 +5516,7 @@ func (a *app) applySplitLayoutModeLocked(s *splitWindowState, mode string) bool 
 	if newCount >= oldCount {
 		s.layoutMode = mode
 		a.exitSplitZoom(s)
+		a.publishUI(changeSplitTiles | changeSplitLayout)
 		return true
 	}
 	var surfaces []nativePlayerSurface
@@ -4912,6 +5562,7 @@ func (a *app) applySplitLayoutModeLocked(s *splitWindowState, mode string) bool 
 		a.restoreMainPlayerAudioAfterSplit(s)
 	}
 	a.syncDesktopDisplayAwake()
+	a.publishUI(changeSplitTiles | changeSplitLayout)
 	return true
 }
 
@@ -5007,11 +5658,13 @@ func (a *app) openSplitSlotInPlayer(idx int) {
 	}
 	if initial == (playerStartPoint{}) {
 		a.openPlayerChannelWithProvenance(slot.configID, *slot.channel, playlist, playlistCfgIDs, playIdx, true, nil, trustedLocal, playlistTrustedLocal)
+		a.publishUI(changeSplitTiles | changeSplitLayout)
 		return
 	}
 	a.noteLaunchIntent()
 	a.playerExtra().externalHandoffSeq++
 	a.openPlayerChannelBuiltin(slot.configID, *slot.channel, playlist, playlistCfgIDs, playIdx, true, nil, trustedLocal, initial, playlistTrustedLocal...)
+	a.publishUI(changeSplitTiles | changeSplitLayout)
 }
 
 // openChannelInSplit hands ch (from cfgID) to the split window from any other window: it fills
@@ -5118,6 +5771,7 @@ func (a *app) splitApplySettings(prev, cur uiSettings) {
 		prev.forceAVSync != cur.forceAVSync
 	homePodChanged := prev.homePodMode != cur.homePodMode
 	if !decoderChanged && !homePodChanged {
+		a.publishUI(changeSplitTiles | changeSplitLayout)
 		return
 	}
 	for i := range s.slots {
@@ -5149,6 +5803,7 @@ func (a *app) splitApplySettings(prev, cur uiSettings) {
 			a.startSlotPlayback(i)
 		}
 	}
+	a.publishUI(changeSplitTiles | changeSplitLayout)
 }
 
 // splitWindowOpen reports whether a split-window runtime currently exists for this app.

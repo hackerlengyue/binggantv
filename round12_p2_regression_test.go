@@ -444,13 +444,13 @@ func TestSplitFinalFiniteClipRestoresMainPlayerAudio(t *testing.T) {
 
 	t.Run("exiting_zoom_after_zoomed_eof_immediately_remutes_main_player", func(t *testing.T) {
 		for _, tc := range []struct {
-			name            string
-			clearHandoff    bool
-			globalMuteExit  bool
-			wantMainMuted   bool
-			wantActiveSlot  int
-			wantSurf1Muted  bool
-			release         func(a *app, s *splitWindowState)
+			name           string
+			clearHandoff   bool
+			globalMuteExit bool
+			wantMainMuted  bool
+			wantActiveSlot int
+			wantSurf1Muted bool
+			release        func(a *app, s *splitWindowState)
 		}{
 			{
 				name:           "exit_zoom_with_no_new_snapshot",

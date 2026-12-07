@@ -10,6 +10,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/layout"
@@ -373,6 +374,7 @@ func (a *app) saveSplitPresetCurrent(s *splitWindowState, name string) (splitPre
 			s.presets[idx] = previous
 			return splitPreset{}, skipped, err
 		}
+		a.publishUI(changeSplitLayout)
 		return *preset, skipped, nil
 	}
 	preset := splitPreset{
@@ -388,6 +390,7 @@ func (a *app) saveSplitPresetCurrent(s *splitWindowState, name string) (splitPre
 		s.presets = s.presets[:len(s.presets)-1]
 		return splitPreset{}, skipped, err
 	}
+	a.publishUI(changeSplitLayout)
 	return preset, skipped, nil
 }
 
@@ -412,6 +415,7 @@ func (a *app) overwriteSplitPreset(s *splitWindowState, id string) (int, error) 
 		s.presets[idx] = previous
 		return skipped, err
 	}
+	a.publishUI(changeSplitLayout)
 	return skipped, nil
 }
 
@@ -436,6 +440,7 @@ func (a *app) renameSplitPreset(s *splitWindowState, id, name string) error {
 		s.presets[idx] = previous
 		return err
 	}
+	a.publishUI(changeSplitLayout)
 	return nil
 }
 
@@ -452,6 +457,7 @@ func (a *app) deleteSplitPreset(s *splitWindowState, id string) error {
 		s.presets = previous
 		return err
 	}
+	a.publishUI(changeSplitLayout)
 	return nil
 }
 
@@ -504,6 +510,7 @@ func (a *app) loadSplitPreset(s *splitWindowState, preset splitPreset) (loaded, 
 		a.muteMainPlayerForSplit()
 	}
 	a.applySplitAudioFocus()
+	a.publishUI(changeSplitLayout | changeSplitTiles)
 	return loaded, missing
 }
 
@@ -517,6 +524,7 @@ func (a *app) loadSplitPresetByID(s *splitWindowState, id string) {
 	preset := s.presets[idx]
 	_, missing := a.loadSplitPreset(s, preset)
 	s.presetMenuOpen = false
+	a.publishUI(changeSplitLayout)
 	if missing > 0 {
 		a.setInfoNoticeFor(winScopeSplit, i18n.Tf(a.settings.language, "已加载预设「%s」（%d 个频道已失效）", preset.Name, missing))
 	}
@@ -530,7 +538,7 @@ func (a *app) openSplitPresetSaveModal(s *splitWindowState) {
 	s.presetModalName = ""
 	s.presetModalID = ""
 	s.presetModalErr = ""
-	s.presetModalFocus = true
+	a.publishUI(changeSplitLayout)
 }
 
 // openSplitPresetRenameModal opens the compact rename dialog for one preset.
@@ -545,7 +553,7 @@ func (a *app) openSplitPresetRenameModal(s *splitWindowState, id string) {
 	s.presetModalName = s.presets[idx].Name
 	s.presetModalID = id
 	s.presetModalErr = ""
-	s.presetModalFocus = true
+	a.publishUI(changeSplitLayout)
 }
 
 func (a *app) closeSplitPresetModal(s *splitWindowState) {
@@ -556,6 +564,7 @@ func (a *app) closeSplitPresetModal(s *splitWindowState) {
 	s.presetModalName = ""
 	s.presetModalID = ""
 	s.presetModalErr = ""
+	a.publishUI(changeSplitLayout)
 }
 
 // submitSplitPresetModal validates and applies the Save/Rename dialog.
@@ -597,150 +606,173 @@ func (a *app) submitSplitPresetModal(s *splitWindowState) {
 			a.setInfoNoticeFor(winScopeSplit, i18n.Tf(a.settings.language, "已跳过 %d 个临时/本地画面", skipped))
 		}
 	}
+	a.publishUI(changeSplitLayout)
 	a.closeSplitPresetModal(s)
 }
 
-// renderSplitPresets draws the toolbar presets popover: save-current, load, overwrite, rename and
+// mountSplitPresets mounts the toolbar presets popover: save-current, load, overwrite, rename and
 // delete for up to maxSplitPresets device-local presets.
-func (a *app) renderSplitPresets(c *ui.Context, s *splitWindowState, anchor ui.Element) {
-	if s == nil {
-		return
-	}
-	a.reloadSplitPresetsIfNeeded(s)
-	tr := i18n.Translator(a.settings.language)
-	tk := lobeTokens(c)
-	populated := splitPopulatedCount(s)
-	ui.Popover(c.Key("sp-presets-popover"), anchor, &s.presetMenuOpen, func() {
-		ui.Column(c).Width(300).MaxWidth(340).Padding(10, 12).Gap(8).Children(func() {
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-				ui.Text(c, fmt.Sprintf(tr("分屏预设 (%d/%d)"), len(s.presets), maxSplitPresets)).
-					FontSize(12.5).FontWeight(600).TextColor(tk.TextHeading).Grow(1).MinWidth(0).SingleLine()
-				saveBtn := action.Button(c.Key("sp-preset-save-current"), tr("保存当前布局…"), action.ButtonProps{
+func (a *app) mountSplitPresets(w *windowSignals, sw *splitWindowUI, st *splitWindowState, anchor ui.Element) {
+	tr := trFunc(w)
+	lang := func() string { return w.appearance.language.Get() }
+	ui.Popover(anchor, sw.presetMenuOpen, func(panel ui.Element) {
+		panel.Style(s.Width(300), s.MaxWidth(340), s.Padding(10, 12), s.Gap(8))
+		ui.Column().Style(s.Gap(8)).Children(func() {
+			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+				ui.Text(func() string {
+					return i18n.Tf(lang(), "分屏预设 (%d/%d)", len(sw.w.split.presets.Get()), maxSplitPresets)
+				}).Style(
+					s.FontSize(12.5), s.FontWeight(600), s.Grow(1), s.MinWidth(0), s.SingleLine(true),
+					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextHeading) }),
+				)
+				saveBtn := action.Button(tr("保存当前布局…"), action.ButtonProps{
 					Variant: action.Primary,
 					Size:    theme.Small,
 				}).KeepFocus()
-				saveBtn.Disabled(populated == 0)
-				if saveBtn.Clicked() {
-					a.openSplitPresetSaveModal(s)
-				}
+				saveBtn.Disabled(func() bool { return sw.populated.Get() == 0 })
+				saveBtn.OnClick(func() { a.openSplitPresetSaveModal(st) })
 			})
-			layout.Divider(c, layout.DividerProps{})
-			if len(s.presets) == 0 {
-				ui.Text(c, tr("暂无预设")).FontSize(12).TextColor(tk.TextDescription).Padding(4, 2)
-				return
-			}
-			layout.ScrollArea(c.Key("sp-presets-scroll"), layout.ScrollAreaProps{}, func() {
-				ui.Column(c).FillWidth().Gap(3).Children(func() {
-					for _, preset := range s.presets {
-						rowKey := "sp-preset-row-" + preset.ID
-						row := ui.Row(c.Key(rowKey)).FillWidth().Padding(4, 5).Gap(4).AlignItems(ui.Center).Radius(6)
-						if row.Hovered() {
-							row.Background(splitPickerHoverFill)
-						}
-						row.Children(func() {
-							load := ui.ButtonBase(c.Key("sp-preset-load-"+preset.ID)).Row().Grow(1).MinWidth(0).
-								Gap(8).AlignItems(ui.Center).Padding(2, 4).Radius(4).
-								Cursor(ui.CursorPointer).KeepFocus().Label(preset.Name)
-							load.Children(func() {
-								ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-									ui.Text(c, preset.Name).FontSize(12).FontWeight(500).TextColor(tk.Text).SingleLine()
-									ui.Text(c, fmt.Sprintf("%s · %d/%d", splitLayoutTag(tr, preset.LayoutMode), len(preset.Slots), splitLayoutSlotCount(preset.LayoutMode))).
-										FontSize(10.5).TextColor(tk.TextDescription).SingleLine()
-								})
-							})
-							if load.Clicked() {
-								a.loadSplitPresetByID(s, preset.ID)
-								return
-							}
-							overwriteLabel := tr("覆盖") + " " + preset.Name
-							if splitGlassIcon(c.Key("sp-preset-overwrite-"+preset.ID), lucide.Save(), overwriteLabel, tr("覆盖"), false, false).KeepFocus().Clicked() {
-								skipped, err := a.overwriteSplitPreset(s, preset.ID)
-								if err != nil {
-									a.setNoticeFor(winScopeSplit, splitPresetErrorText(tr, err), true)
-								} else {
-									a.setInfoNoticeFor(winScopeSplit, i18n.Tf(a.settings.language, "已更新预设「%s」", preset.Name))
-									if skipped > 0 {
-										a.setInfoNoticeFor(winScopeSplit, i18n.Tf(a.settings.language, "已跳过 %d 个临时/本地画面", skipped))
-									}
-								}
-							}
-							renameLabel := tr("重命名") + " " + preset.Name
-							if splitGlassIcon(c.Key("sp-preset-rename-"+preset.ID), lucide.Pencil(), renameLabel, tr("重命名"), false, false).KeepFocus().Clicked() {
-								a.openSplitPresetRenameModal(s, preset.ID)
-							}
-							deleteLabel := tr("删除") + " " + preset.Name
-							if splitGlassIcon(c.Key("sp-preset-delete-"+preset.ID), lucide.Trash2(), deleteLabel, tr("删除"), false, true).KeepFocus().Clicked() {
-								if err := a.deleteSplitPreset(s, preset.ID); err != nil {
-									a.setNoticeFor(winScopeSplit, splitPresetErrorText(tr, err), true)
-								} else {
-									a.setInfoNoticeFor(winScopeSplit, i18n.Tf(a.settings.language, "已删除预设「%s」", preset.Name))
-								}
-							}
+			layout.Divider(layout.DividerProps{})
+			ui.Show(func() bool { return len(sw.w.split.presets.Get()) == 0 }, func() {
+				ui.Text(tr("暂无预设")).Style(
+					s.FontSize(12), s.Padding(4, 2),
+					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
+				)
+			})
+			ui.Show(func() bool { return len(sw.w.split.presets.Get()) > 0 }, func() {
+				layout.ScrollArea(layout.ScrollAreaProps{}, func() {
+					ui.Column().Style(s.Width(s.Fill), s.Gap(3)).Children(func() {
+						ui.For(sw.w.split.presets, func(preset splitPreset) string { return preset.ID }, func(preset splitPreset) {
+							a.mountSplitPresetRow(w, st, preset)
 						})
-					}
-				})
-			}).FillWidth().MaxHeight(260)
+					})
+				}).Style(s.Width(s.Fill), s.MaxHeight(260))
+			})
 		})
 	})
 }
 
-// renderSplitPresetModal draws the compact Save/Rename dialog with validated name input.
-func (a *app) renderSplitPresetModal(c *ui.Context, s *splitWindowState) {
-	if s == nil || !s.presetModalOpen {
-		return
-	}
-	tr := i18n.Translator(a.settings.language)
-	tk := lobeTokens(c)
-	title := tr("保存预设")
-	if s.presetModalMode == splitPresetModalRename {
-		title = tr("重命名预设")
-	}
-	m := lobeModalKeyed(c, "sp-preset-modal", &s.presetModalOpen, func() {
-		ui.Column(c).Width(380).MaxWidth(440).Gap(10).Children(func() {
-			lobeModalHeader(c, title, false, "sp-preset-modal-close", tr("取消"), func() {
-				a.closeSplitPresetModal(s)
+// mountSplitPresetRow mounts one saved preset with its load, overwrite,
+// rename and delete actions sharing the row.
+func (a *app) mountSplitPresetRow(w *windowSignals, st *splitWindowState, preset splitPreset) {
+	tr := trFunc(w)
+	lang := func() string { return w.appearance.language.Get() }
+	row := ui.Row().
+		Style(
+			s.Width(s.Fill), s.Padding(4, 5), s.Gap(4), s.Align(s.Center), s.Radius(6),
+			s.Hover(s.Background(splitPickerHoverFill)),
+		)
+	row.Children(func() {
+		load := ui.ButtonBase().
+			Style(
+				s.Grow(1), s.MinWidth(0), s.Gap(8), s.Align(s.Center),
+				s.Padding(2, 4), s.Radius(4), s.Cursor(s.CursorPointer),
+			).
+			KeepFocus().
+			Label(preset.Name)
+		load.Children(func() {
+			ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+				ui.Text(preset.Name).Style(
+					s.FontSize(12), s.FontWeight(500), s.SingleLine(true),
+					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }),
+				)
+				ui.Text(func() string {
+					return fmt.Sprintf("%s · %d/%d",
+						splitLayoutTag(i18n.Translator(lang()), preset.LayoutMode),
+						len(preset.Slots), splitLayoutSlotCount(preset.LayoutMode))
+				}).Style(
+					s.FontSize(10.5), s.SingleLine(true),
+					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
+				)
 			})
-			ui.Field(c.Key("sp-preset-name-field"), tr("预设名称"), func() {
-				var in ui.Element
-				ui.Column(c.Key("sp-preset-name")).FillWidth().Children(func() {
-					in = lobeInput(c, &s.presetModalName, tr("输入预设名称"), false, s.presetModalErr != "")
-				})
-				if s.presetModalFocus {
-					s.presetModalFocus = false
-					in.Focus()
-				}
-				if in.Changed() && s.presetModalErr != "" {
-					s.presetModalErr = ""
-				}
-				if in.Submitted() {
-					a.submitSplitPresetModal(s)
-				}
-			})
-			if s.presetModalErr != "" {
-				ui.Text(c, s.presetModalErr).FontSize(11.5).TextColor(splitGlassDangerInk)
-			} else if s.presetModalMode == splitPresetModalSave {
-				if name := strings.TrimSpace(s.presetModalName); name != "" && splitPresetNameIndex(s, name) >= 0 {
-					ui.Text(c, i18n.Tf(a.settings.language, "将覆盖同名预设「%s」", name)).
-						FontSize(11.5).TextColor(tk.TextDescription)
-				}
+		})
+		load.OnClick(func() { a.loadSplitPresetByID(st, preset.ID) })
+
+		overwriteLabel := func() string { return i18n.T(lang(), "覆盖") + " " + preset.Name }
+		splitGlassIcon(lucide.Save(), overwriteLabel, tr("覆盖"), func() bool { return false }, false, func() {
+			skipped, err := a.overwriteSplitPreset(st, preset.ID)
+			if err != nil {
+				a.setNoticeFor(winScopeSplit, splitPresetErrorText(i18n.Translator(lang()), err), true)
+				return
 			}
-			ui.Row(c).FillWidth().Justify(ui.End).Gap(8).Children(func() {
-				if action.Button(c.Key("sp-preset-modal-cancel"), tr("取消"), action.ButtonProps{
+			a.setInfoNoticeFor(winScopeSplit, i18n.Tf(lang(), "已更新预设「%s」", preset.Name))
+			if skipped > 0 {
+				a.setInfoNoticeFor(winScopeSplit, i18n.Tf(lang(), "已跳过 %d 个临时/本地画面", skipped))
+			}
+		}).KeepFocus()
+
+		renameLabel := func() string { return i18n.T(lang(), "重命名") + " " + preset.Name }
+		splitGlassIcon(lucide.Pencil(), renameLabel, tr("重命名"), func() bool { return false }, false, func() {
+			a.openSplitPresetRenameModal(st, preset.ID)
+		}).KeepFocus()
+
+		deleteLabel := func() string { return i18n.T(lang(), "删除") + " " + preset.Name }
+		splitGlassIcon(lucide.Trash2(), deleteLabel, tr("删除"), func() bool { return false }, true, func() {
+			if err := a.deleteSplitPreset(st, preset.ID); err != nil {
+				a.setNoticeFor(winScopeSplit, splitPresetErrorText(i18n.Translator(lang()), err), true)
+				return
+			}
+			a.setInfoNoticeFor(winScopeSplit, i18n.Tf(lang(), "已删除预设「%s」", preset.Name))
+		}).KeepFocus()
+	})
+}
+
+// mountSplitPresetModal mounts the compact Save/Rename dialog with validated name input.
+func (a *app) mountSplitPresetModal(w *windowSignals, sw *splitWindowUI, st *splitWindowState) {
+	tr := trFunc(w)
+	lang := func() string { return w.appearance.language.Get() }
+	title := func() string {
+		if st.presetModalMode == splitPresetModalRename {
+			return i18n.T(lang(), "重命名预设")
+		}
+		return i18n.T(lang(), "保存预设")
+	}
+	submit := func() {
+		st.presetModalName = sw.presetName.Peek()
+		a.submitSplitPresetModal(st)
+		sw.presetErr.Set(st.presetModalErr)
+	}
+	lobeModalKeyed("sp-preset-modal", sw.presetModalOpen, func() {
+		a.closeSplitPresetModal(st)
+	}, func() {
+		ui.Column().Style(s.Width(380), s.MaxWidth(440), s.Gap(10)).Children(func() {
+			lobeModalHeader(title, func() bool { return false }, "sp-preset-modal-close", tr("取消"), func() {
+				a.closeSplitPresetModal(st)
+			})
+			ui.Field(i18n.T(lang(), "预设名称"), func() {
+				in := lobeInput(sw.presetName, tr("输入预设名称"), func() bool { return false }, func() bool {
+					return sw.presetErr.Get() != ""
+				})
+				in.OnSubmit(submit)
+				in.AutoFocus()
+			})
+			ui.Show(func() bool { return sw.presetErr.Get() != "" }, func() {
+				ui.Text(sw.presetErr).Style(s.FontSize(11.5), s.TextColor(splitGlassDangerInk))
+			})
+			ui.Show(func() bool {
+				return sw.presetErr.Get() == "" && st.presetModalMode == splitPresetModalSave
+			}, func() {
+				ui.Text(func() string {
+					name := strings.TrimSpace(sw.presetName.Get())
+					if name != "" && splitPresetNameIndex(st, name) >= 0 {
+						return i18n.Tf(lang(), "将覆盖同名预设「%s」", name)
+					}
+					return ""
+				}).Style(
+					s.FontSize(11.5),
+					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
+				)
+			})
+			ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
+				action.Button(tr("取消"), action.ButtonProps{
 					Variant: action.Default,
 					Size:    theme.Small,
-				}).Clicked() {
-					a.closeSplitPresetModal(s)
-				}
-				if action.Button(c.Key("sp-preset-modal-submit"), tr("保存"), action.ButtonProps{
+				}).OnClick(func() { a.closeSplitPresetModal(st) })
+				action.Button(tr("保存"), action.ButtonProps{
 					Variant: action.Primary,
 					Size:    theme.Small,
-				}).Clicked() {
-					a.submitSplitPresetModal(s)
-				}
+				}).OnClick(submit)
 			})
 		})
 	})
-	if m.Dismissed() {
-		a.closeSplitPresetModal(s)
-	}
 }
