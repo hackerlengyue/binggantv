@@ -471,20 +471,20 @@ func (a *app) mountDuplicateConfigAlert(w *windowSignals, f *modalFormSignals) {
 	lobeModalKeyed("alert-dup-config", f.dupOpen, func() {
 		a.dismissDuplicateConfig()
 	}, func() {
-		ui.DynamicOn(func() string { return w.appearance.language.Get() }, func(string) {
-			title := func() string { return i18n.T(w.appearance.language.Get(), "已存在相同的配置") }
+		ui.DynamicOn(func() string { return string(w.appearance.resolvedLang.Get()) }, func(string) {
+			title := func() string { return i18n.TForLang(w.appearance.resolvedLang.Get(), "已存在相同的配置") }
 			message := func() string {
-				return fmt.Sprintf(i18n.T(w.appearance.language.Get(), "配置「%s」已存在，仍然添加会创建一条重复的配置。确定继续吗？"), f.dupTitle.Get())
+				return fmt.Sprintf(i18n.TForLang(w.appearance.resolvedLang.Get(), "配置「%s」已存在，仍然添加会创建一条重复的配置。确定继续吗？"), f.dupTitle.Get())
 			}
 			ui.Column().Style(a9ModalWidth(w, 420), s.Gap(12)).Children(func() {
-				ui.Text(title).Style(s.FontSize(15), s.FontWeight(600), a9HeadingText)
-				ui.Text(message).Style(s.FontSize(13), a9SecondaryText, s.MinWidth(s.Percent(100)))
+				ui.Text(title).Style(s.FontSize(15), s.FontWeight(600), a9HeadingTextStyle())
+				ui.Text(message).Style(s.FontSize(13), a9SecondaryTextStyle(), s.MinWidth(s.Percent(100)))
 				ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
 					action.Button(tr("取消"), action.ButtonProps{Variant: action.Filled}).AutoFocus().OnClick(func() {
 						f.dupOpen.Set(false)
 						a.dismissDuplicateConfig()
 					})
-					action.Button(tr("仍然添加"), action.ButtonProps{Variant: action.Default}).Style(a9ErrorText).OnClick(func() {
+					action.Button(tr("仍然添加"), action.ButtonProps{Variant: action.Default}).Style(a9ErrorTextStyle()).OnClick(func() {
 						f.dupOpen.Set(false)
 						a.approveDuplicateConfig()
 					})
@@ -861,19 +861,65 @@ func (a *app) detectRemoteLinkAsync() {
 
 const configFormStackWidth float32 = 580
 
+// The a9* styles are built per mount, not shared as package-level theme.Style
+// values: a value made outside a window binds to the first window that
+// evaluates it, so two open sheets could paint the other window's tokens.
+// Fresh helpers keep every sheet bound to the window that renders it.
+func a9PrimaryTextStyle() s.Attr {
+	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) })
+}
+
+func a9SecondaryTextStyle() s.Attr {
+	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) })
+}
+
+func a9DescriptionTextStyle() s.Attr {
+	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) })
+}
+
+func a9HeadingTextStyle() s.Attr {
+	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextHeading) })
+}
+
+func a9ErrorTextStyle() s.Attr {
+	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Error) })
+}
+
+func a9WarningTextStyle() s.Attr {
+	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Warning) })
+}
+
+func a9RadiusStyle() s.Attr {
+	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadius) })
+}
+
+func a9RadiusLGStyle() s.Attr {
+	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusLG) })
+}
+
+func a9ContainerBgStyle() s.Attr {
+	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgContainer) })
+}
+
+func a9BorderLineStyle() s.Attr {
+	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BorderSecondary) })
+}
+
+func a9InfoFillBgStyle() s.Attr {
+	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.InfoFillTertiary) })
+}
+
+func a9InfoBorderColorStyle() s.Attr {
+	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.BorderColor(tk.InfoBorder) })
+}
+
+// The shared share-link view still reads these package-level styles.
 var (
-	a9PrimaryText     = theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) })
-	a9SecondaryText   = theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) })
-	a9DescriptionText = theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) })
-	a9HeadingText     = theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextHeading) })
-	a9ErrorText       = theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Error) })
-	a9WarningText     = theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Warning) })
-	a9Radius          = theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadius) })
-	a9RadiusLG        = theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusLG) })
-	a9ContainerBg     = theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgContainer) })
-	a9BorderLine      = theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BorderSecondary) })
-	a9InfoFillBg      = theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.InfoFillTertiary) })
-	a9InfoBorderColor = theme.Style(func(tk *theme.Tokens) s.Attr { return s.BorderColor(tk.InfoBorder) })
+	a9PrimaryText = theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) })
+	a9ErrorText   = theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Error) })
+	a9WarningText = theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Warning) })
+	a9Radius      = theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadius) })
+	a9RadiusLG    = theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusLG) })
 )
 
 // a9ClampedWidth fits a sheet's desired content width inside the window with a
@@ -909,7 +955,7 @@ func a9BodyMaxHeight(w *windowSignals, base, frame, minV float32, alert func() b
 }
 
 func a9DividerLine() {
-	ui.Box().Style(s.Width(s.Fill), s.Height(1), a9BorderLine)
+	ui.Box().Style(s.Width(s.Fill), s.Height(1), a9BorderLineStyle())
 }
 
 // configFormColumns renders a config form's core fields inside an outlined Lobe
@@ -917,7 +963,7 @@ func a9DividerLine() {
 func configFormColumns(left, right func()) {
 	ui.Column().Style(s.Width(s.Fill), s.Gap(14)).Children(func() {
 		layout.Block(layout.BlockProps{Variant: layout.BlockOutlined}).
-			Style(s.Width(s.Fill), a9RadiusLG, s.Padding(16, 18), s.Gap(12)).
+			Style(s.Width(s.Fill), a9RadiusLGStyle(), s.Padding(16, 18), s.Gap(12)).
 			Children(left)
 		ui.Column().Style(s.Width(s.Fill)).Children(right)
 	})
@@ -1709,17 +1755,20 @@ func formatHeadersString(h map[string]string) string {
 
 // buildProxySelectOptions builds ID-keyed SelectOptions for proxy pickers, disambiguating
 // duplicate display names with their host:port so every named proxy remains uniquely selectable.
-func (a *app) buildProxySelectOptions() []field.SelectOption {
-	nameCount := make(map[string]int, len(a.userProxies))
-	for _, p := range a.userProxies {
+// proxies and lang come from the window's reactive signals at the call site, so a
+// rename/delete or a language switch refreshes an already-open picker instead of
+// freezing its first options.
+func buildProxySelectOptions(proxies []model.UserProxy, lang i18n.Lang) []field.SelectOption {
+	nameCount := make(map[string]int, len(proxies))
+	for _, p := range proxies {
 		nameCount[p.DisplayName()]++
 	}
-	opts := make([]field.SelectOption, 0, len(a.userProxies)+2)
+	opts := make([]field.SelectOption, 0, len(proxies)+2)
 	opts = append(opts,
-		field.SelectOption{Value: "", Label: i18n.T(a.settings.language, "跟随全局代理")},
-		field.SelectOption{Value: proxyChoiceDirect, Label: i18n.T(a.settings.language, "直连（不使用代理）")},
+		field.SelectOption{Value: "", Label: i18n.TForLang(lang, "跟随全局代理")},
+		field.SelectOption{Value: proxyChoiceDirect, Label: i18n.TForLang(lang, "直连（不使用代理）")},
 	)
-	for _, p := range a.userProxies {
+	for _, p := range proxies {
 		lbl := p.DisplayName()
 		if nameCount[lbl] > 1 {
 			lbl = fmt.Sprintf("%s (%s:%s)", lbl, p.Host, p.Port)
@@ -2917,6 +2966,12 @@ func (a *app) ensureModalSignals(w *windowSignals) {
 	ensureRevSignal(&m.channelFormRev)
 	ensureRevSignal(&m.shareRev)
 	ensureRevSignal(&m.lanRev)
+	// The config window's proxy picker reads the named-proxy list reactively;
+	// projectModalSignals keeps this signal in step with the app on every
+	// changeSettings/changeModal tick (the Settings window seeds its own).
+	if w.settings.userProxies == nil {
+		w.settings.userProxies = ui.NewSignalFunc(slices.Clone(a.userProxies), slices.Equal)
+	}
 }
 
 // modalRevSet names the form revision signals of one mounted window. Model
@@ -3011,6 +3066,11 @@ func (a *app) projectModalSignals(w *windowSignals, f *modalFormSignals) {
 	m.addChannelOpen.Set(a.channelModalOpen)
 	m.editChannelOpen.Set(a.editChModalOpen)
 	m.lanOpen.Set(a.lanModalOpen)
+	if w.settings.userProxies != nil {
+		if cur := w.settings.userProxies.Peek(); !slices.Equal(cur, a.userProxies) {
+			w.settings.userProxies.Set(slices.Clone(a.userProxies))
+		}
+	}
 
 	f.configWindowPresent.Set(a.hasConfigFormWindow())
 	f.guideTitle.Set(a.guideModalTitle)
@@ -3125,6 +3185,10 @@ func (a *app) projectModalSignals(w *windowSignals, f *modalFormSignals) {
 		f.chVDelay.Set(a.editChVideoDelay)
 		f.chADelay.Set(a.editChAudioDelay)
 		f.chFusion.Set(a.editChIsFusion)
+		// Seed the fusion stream fields too; without them the Edit sheet's Video &
+		// Audio URL inputs rendered blank/stale until the user retyped them.
+		f.chFusVideo.Set(a.editChFusionVideo)
+		f.chFusAudio.Set(a.editChFusionAudio)
 		f.chEditIsFav.Set(a.editChIsFav)
 		f.chError.Set(a.editChError)
 		f.chBusy.Set(a.editChannelModalWriteInFlight())
@@ -3268,12 +3332,12 @@ func (a *app) mountGuideModal(w *windowSignals, f *modalFormSignals) {
 		a.guideModalOpen = false
 		a.publishUI(changeModal)
 	}, func() {
-		ui.DynamicOn(func() string { return w.appearance.language.Get() }, func(string) {
+		ui.DynamicOn(func() string { return string(w.appearance.resolvedLang.Get()) }, func(string) {
 			title := func() string {
 				if f.guideTitle.Get() != "" {
 					return f.guideTitle.Get()
 				}
-				return i18n.T(w.appearance.language.Get(), "如何开始?")
+				return i18n.TForLang(w.appearance.resolvedLang.Get(), "如何开始?")
 			}
 			ui.Column().Style(a9ModalWidth(w, 440), s.Gap(14)).Children(func() {
 				lobeModalHeader(title, staticBool(false), "guide-close", tr("关闭"), func() {
@@ -3281,7 +3345,7 @@ func (a *app) mountGuideModal(w *windowSignals, f *modalFormSignals) {
 					a.publishUI(changeModal)
 				})
 				ui.Text(tr("点击「配置」页右上角添加按钮，导入 M3U/TXT 订阅、本地文件、Xtream Codes 或 Stalker Portal 直播源，即可播放直播、查看 EPG 节目单、回看、投屏及开启 AI 实时字幕。")).
-					Style(a9SecondaryText, s.FontSize(13))
+					Style(a9SecondaryTextStyle(), s.FontSize(13))
 				ui.Row().Style(s.Gap(8), s.Justify(s.End)).Children(func() {
 					ui.Show(func() bool { return a.settings.showConfigTab }, func() {
 						action.Button(tr("前往配置中心"), action.ButtonProps{Variant: action.Default}).OnClick(func() {
@@ -3359,8 +3423,10 @@ func (a *app) renderConfigDisplaySwitches(w *windowSignals, f *modalFormSignals,
 				s.Grow(1),
 				s.MinWidth(s.Px(0)),
 				s.SingleLine(true),
-				s.Dynamic(func() s.Attr {
-					tk := lobeTokens()
+				// theme.Style captures this window's tokens instead of
+				// the shared token helper, whose ui.Current() panics when an async
+				// conflict/error callback evaluates the style outside a window.
+				theme.Style(func(tk *theme.Tokens) s.Attr {
 					if it.muted() {
 						return s.TextColor(tk.TextDescription)
 					}
@@ -3381,9 +3447,9 @@ func (a *app) renderConfigDisplaySwitches(w *windowSignals, f *modalFormSignals,
 	}
 
 	ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-		ui.Text(tr("更新与显示")).Style(s.FontSize(12), s.FontWeight(600), a9SecondaryText, s.Padding(0, 4))
+		ui.Text(tr("更新与显示")).Style(s.FontSize(12), s.FontWeight(600), a9SecondaryTextStyle(), s.Padding(0, 4))
 		layout.Block(layout.BlockProps{Variant: layout.BlockOutlined}).
-			Style(s.Width(s.Fill), a9RadiusLG, s.Padding(2, 0), s.Gap(0)).
+			Style(s.Width(s.Fill), a9RadiusLGStyle(), s.Padding(2, 0), s.Gap(0)).
 			Children(func() {
 				ui.DynamicOn(func() bool {
 					winW := w.size.Get().Width
@@ -3407,7 +3473,7 @@ func (a *app) renderConfigDisplaySwitches(w *windowSignals, f *modalFormSignals,
 							right := items[i+1]
 							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(0)).Children(func() {
 								ui.Column().Style(s.Grow(1), s.MinWidth(s.Px(0))).Children(func() { renderCell(left) })
-								ui.Box().Style(s.Width(1), s.Height(20), a9BorderLine, s.NoShrink(true))
+								ui.Box().Style(s.Width(1), s.Height(20), a9BorderLineStyle(), s.NoShrink(true))
 								ui.Column().Style(s.Grow(1), s.MinWidth(s.Px(0))).Children(func() { renderCell(right) })
 							})
 						}
@@ -3420,7 +3486,7 @@ func (a *app) renderConfigDisplaySwitches(w *windowSignals, f *modalFormSignals,
 					ui.Show(func() bool { return showAutoRefresh && f.autoRefresh.Get() }, func() {
 						emitDivider()
 						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Padding(8, 16), s.Gap(12)).Children(func() {
-							ui.Text(tr("刷新间隔（分钟）")).Style(s.FontSize(12.5), a9SecondaryText, s.Grow(1), s.MinWidth(s.Px(0)), s.SingleLine(true))
+							ui.Text(tr("刷新间隔（分钟）")).Style(s.FontSize(12.5), a9SecondaryTextStyle(), s.Grow(1), s.MinWidth(s.Px(0)), s.SingleLine(true))
 							lobeNumberInputSized(f.refreshMins, 30, 1440, 30, 96, disabled, func(float64) {
 								a.cfgSetFloat(f, f.refreshMins, &a.formRefreshMins, &a.editCfgRefreshMins)
 							})
@@ -3435,7 +3501,7 @@ func (a *app) renderConfigDisplaySwitches(w *windowSignals, f *modalFormSignals,
 // form: headers, EPG, fetch consent and the per-config proxy picker.
 func (a *app) renderConfigAdvancedSection(w *windowSignals, f *modalFormSignals, keyPrefix string, open *ui.Signal[bool], showFetchConsent, showProxy bool, disabled func() bool, edit bool) {
 	tr := trFunc(w)
-	langNow := func() string { return w.appearance.language.Peek() }
+	langNow := func() string { return string(w.appearance.resolvedLang.Peek()) }
 	t := func(key string) string { return i18n.T(langNow(), key) }
 
 	configured := func() int {
@@ -3462,13 +3528,13 @@ func (a *app) renderConfigAdvancedSection(w *windowSignals, f *modalFormSignals,
 	}
 	subtitle := func() string {
 		if n := configured(); n > 0 {
-			return fmt.Sprintf(i18n.T(w.appearance.language.Get(), "已配置 %d 项"), n)
+			return fmt.Sprintf(i18n.TForLang(w.appearance.resolvedLang.Get(), "已配置 %d 项"), n)
 		}
-		return i18n.T(w.appearance.language.Get(), "User-Agent、Referer、Header、EPG、代理")
+		return i18n.TForLang(w.appearance.resolvedLang.Get(), "User-Agent、Referer、Header、EPG、代理")
 	}
 
 	layout.Block(layout.BlockProps{Variant: layout.BlockOutlined}).
-		Style(s.Width(s.Fill), a9RadiusLG, s.Padding(0), s.Gap(0), s.Overflow(s.Clip)).
+		Style(s.Width(s.Fill), a9RadiusLGStyle(), s.Padding(0), s.Gap(0), s.Overflow(s.Clip)).
 		Children(func() {
 			toggle := ui.ButtonBase().
 				Style(
@@ -3493,8 +3559,8 @@ func (a *app) renderConfigAdvancedSection(w *windowSignals, f *modalFormSignals,
 			})
 			toggle.Children(func() {
 				ui.Column().Style(s.Grow(1), s.MinWidth(s.Px(0)), s.Align(s.Start), s.Gap(2)).Children(func() {
-					ui.Text(tr("高级设置")).Style(s.FontSize(13), s.FontWeight(600), a9HeadingText, s.SingleLine(true))
-					ui.Text(subtitle).Style(s.FontSize(11.5), a9DescriptionText, s.SingleLine(true))
+					ui.Text(tr("高级设置")).Style(s.FontSize(13), s.FontWeight(600), a9HeadingTextStyle(), s.SingleLine(true))
+					ui.Text(subtitle).Style(s.FontSize(11.5), a9DescriptionTextStyle(), s.SingleLine(true))
 				})
 				chev := lobeDisclosureChevron()
 				ui.Icon(func() *ui.SVG {
@@ -3502,7 +3568,7 @@ func (a *app) renderConfigAdvancedSection(w *windowSignals, f *modalFormSignals,
 						return lucide.ChevronDown()
 					}
 					return chev()
-				}).Style(s.FontSize(14), a9SecondaryText, s.NoShrink(true))
+				}).Style(s.FontSize(14), a9SecondaryTextStyle(), s.NoShrink(true))
 			})
 
 			ui.Show(open.Get, func() {
@@ -3534,7 +3600,7 @@ func (a *app) renderConfigAdvancedSection(w *windowSignals, f *modalFormSignals,
 					})
 
 					headerKey := "自定义请求头 (每行 Key: Value)"
-					invalidHeaders := func() bool { return f.cfgError.Get() == i18n.T(w.appearance.language.Get(), headerKey) }
+					invalidHeaders := func() bool { return f.cfgError.Get() == i18n.TForLang(w.appearance.resolvedLang.Get(), headerKey) }
 					ui.Field(t("自定义 Header"), func() {
 						lobeTextArea(f.headers, tr("每行一条 Name: Value 或 Name=Value"), 2, 4, disabled, invalidHeaders).
 							OnChange(func() {
@@ -3546,19 +3612,19 @@ func (a *app) renderConfigAdvancedSection(w *windowSignals, f *modalFormSignals,
 							})
 					}).Error(func() string {
 						if invalidHeaders() {
-							return i18n.T(w.appearance.language.Get(), headerKey)
+							return i18n.TForLang(w.appearance.resolvedLang.Get(), headerKey)
 						}
 						return ""
 					})
 
 					epgKey := "专属 EPG 地址必须为有效的 http:// 或 https:// 地址"
-					invalidEPG := func() bool { return f.cfgError.Get() == i18n.T(w.appearance.language.Get(), epgKey) }
+					invalidEPG := func() bool { return f.cfgError.Get() == i18n.TForLang(w.appearance.resolvedLang.Get(), epgKey) }
 					ui.Field(t("专属 EPG 地址"), func() {
 						lobeInput(f.epgURL, tr("可选，优先于全局 EPG"), disabled, invalidEPG).
 							OnChange(func() { a.cfgSetString(f, f.epgURL, &a.formEPGURL, &a.editCfgEPGURL) })
 					}).Error(func() string {
 						if invalidEPG() {
-							return i18n.T(w.appearance.language.Get(), epgKey)
+							return i18n.TForLang(w.appearance.resolvedLang.Get(), epgKey)
 						}
 						return ""
 					})
@@ -3573,7 +3639,11 @@ func (a *app) renderConfigAdvancedSection(w *windowSignals, f *modalFormSignals,
 							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 								ui.Column().Style(s.Grow(1), s.MinWidth(s.Px(0))).Children(func() {
 									lobeSelectOptions(f.proxyChoice,
-										func() []field.SelectOption { return a.buildProxySelectOptions() },
+										func() []field.SelectOption {
+											// Reactive sources: a rename/delete in Settings or a
+											// live language switch updates the open picker.
+											return buildProxySelectOptions(w.settings.userProxies.Get(), w.appearance.resolvedLang.Get())
+										},
 										0, disabled,
 										func(string) {
 											a.cfgSetString(f, f.proxyChoice, &a.formProxyChoice, &a.editCfgProxyID)
@@ -3585,6 +3655,9 @@ func (a *app) renderConfigAdvancedSection(w *windowSignals, f *modalFormSignals,
 									OnClick(func() {
 										a.openNewProxySheet()
 										a.openSettingsWindow()
+										// An already-open Settings window switches to the sheet on
+										// this publish; opening it fresh reads the state at mount.
+										a.publishUI(changeSettings)
 									})
 							})
 						})
@@ -3635,7 +3708,9 @@ func (a *app) mountConfigForm(w *windowSignals) {
 	a.watchModalSignals(w, f)
 	a.mountToastFor(w)
 	ui.Current().Root().Style(theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgLayout) }))
-	ui.DynamicOn(func() string { return w.appearance.language.Get() }, func(string) {
+	// Keyed on the resolved language: under 跟随系统 the stored setting does not
+	// change when the OS locale does, but this tree's labels must.
+	ui.DynamicOn(func() string { return string(w.appearance.resolvedLang.Get()) }, func(string) {
 		a.mountConfigFormContent(w, f)
 	})
 	a.mountDuplicateConfigAlert(w, f)
@@ -3663,25 +3738,25 @@ func (a *app) mountConfigFormContent(w *windowSignals, f *modalFormSignals) {
 		title := func() string {
 			switch f.cfgMode.Get() {
 			case 1:
-				return addConfigFormTitle(w.appearance.language.Get(), f.cfgTab.Get())
+				return addConfigFormTitle(string(w.appearance.resolvedLang.Get()), f.cfgTab.Get())
 			case 2:
-				return i18n.T(w.appearance.language.Get(), "修改配置")
+				return i18n.TForLang(w.appearance.resolvedLang.Get(), "修改配置")
 			}
 			return ""
 		}
 		barStyle := s.Dynamic(func() s.Attr {
 			bar := w.titleBar.Get()
-			dir := lobeLangDirection(w.appearance.language.Get())
+			dir := lobeLangDirection(string(w.appearance.resolvedLang.Get()))
 			padL, padR := titleBarEdgeInsets(dir, bar, true)
 			padL = max(max(padL, bar.Left)+8, 16)
 			padR = max(max(padR, bar.Right)+8, 16)
 			return s.Of(s.Height(s.Px(max(resolvedTitleBarHeight(bar), 42))), s.Padding(0, padR, 0, padL))
 		})
 		bar := ui.Row().Key("cfg-form-titlebar").
-			Style(s.Width(s.Fill), s.NoShrink(true), s.Align(s.Center), s.Gap(8), a9ContainerBg, barStyle)
+			Style(s.Width(s.Fill), s.NoShrink(true), s.Align(s.Center), s.Gap(8), a9ContainerBgStyle(), barStyle)
 		bar.DragWindow()
 		bar.Children(func() {
-			ui.Text(title).Style(s.FontSize(13.5), s.FontWeight(600), a9HeadingText, s.SingleLine(true))
+			ui.Text(title).Style(s.FontSize(13.5), s.FontWeight(600), a9HeadingTextStyle(), s.SingleLine(true))
 			ui.Show(func() bool { return f.cfgMode.Get() == 2 }, func() {
 				lobeTag(func() string { return a.editConfigTypeTag() }, "", display.TagFilled).Style(s.NoShrink(true))
 			})
@@ -3738,7 +3813,7 @@ func (a *app) renderConfigFormShellWithAlert(w *windowSignals, f *modalFormSigna
 
 	if inWindow {
 		a9DividerLine()
-		ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), a9ContainerBg, s.Padding(12, 20), s.Align(s.Center), s.Justify(s.End), s.Gap(8)).Children(footer)
+		ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), a9ContainerBgStyle(), s.Padding(12, 20), s.Align(s.Center), s.Justify(s.End), s.Gap(8)).Children(footer)
 	} else {
 		ui.Row().Style(s.Width(s.Fill), s.NoShrink(true), s.Padding(6, 0, 0, 0), s.Align(s.Center), s.Justify(s.End), s.Gap(8)).Children(footer)
 	}
@@ -3752,10 +3827,13 @@ func (a *app) renderAddConfigCancel(w *windowSignals, f *modalFormSignals) {
 }
 
 func (a *app) renderAddConfigFormBody(w *windowSignals, f *modalFormSignals, inWindow bool) {
-	if inWindow {
-		curTitle := func() string { return addConfigFormTitle(w.appearance.language.Get(), f.cfgTab.Get()) }
+	// Only the fallback sheet needs the inline title: the independent config
+	// window already draws it in its own title bar, so rendering it here too
+	// stacked a duplicate heading.
+	if !inWindow {
+		curTitle := func() string { return addConfigFormTitle(string(w.appearance.resolvedLang.Peek()), f.cfgTab.Get()) }
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Padding(0, 0, 4, 0)).Children(func() {
-			ui.Text(curTitle).Style(s.FontSize(15), s.FontWeight(600), a9HeadingText, s.Grow(1), s.SingleLine(true))
+			ui.Text(curTitle).Style(s.FontSize(15), s.FontWeight(600), a9HeadingTextStyle(), s.Grow(1), s.SingleLine(true))
 		})
 	}
 	ui.Dynamic(func() {
@@ -3782,8 +3860,12 @@ func (a *app) mountAddConfigFallback(w *windowSignals, f *modalFormSignals) {
 			a.closeAddConfigModal()
 		}, func() {
 			ui.Shortcut(ui.Cmd, ui.KeyEnter, a.submitConfigForm)
-			ui.Column().Style(a9ClampedWidth(w, 620, 460, 64), s.Gap(10)).Children(func() {
-				a.renderAddConfigFormBody(w, f, false)
+			// The panel is rebuilt on a live language (or OS locale) switch so the
+			// static field labels follow the resolved language while it is open.
+			ui.DynamicOn(func() string { return string(w.appearance.resolvedLang.Get()) }, func(string) {
+				ui.Column().Style(a9ClampedWidth(w, 620, 460, 64), s.Gap(10)).Children(func() {
+					a.renderAddConfigFormBody(w, f, false)
+				})
 			})
 		})
 	})
@@ -3795,8 +3877,10 @@ func (a *app) mountEditConfigFallback(w *windowSignals, f *modalFormSignals) {
 			a.closeEditConfigModal()
 		}, func() {
 			ui.Shortcut(ui.Cmd, ui.KeyEnter, a.submitConfigForm)
-			ui.Column().Style(a9ClampedWidth(w, 620, 460, 64), s.Gap(10)).Children(func() {
-				a.renderEditConfigFormBody(w, f, false)
+			ui.DynamicOn(func() string { return string(w.appearance.resolvedLang.Get()) }, func(string) {
+				ui.Column().Style(a9ClampedWidth(w, 620, 460, 64), s.Gap(10)).Children(func() {
+					a.renderEditConfigFormBody(w, f, false)
+				})
 			})
 		})
 	})
@@ -3818,10 +3902,10 @@ func (a *app) renderEditConfigModal() {
 
 func (a *app) renderAddRemoteForm(w *windowSignals, f *modalFormSignals, inWindow bool) {
 	tr := trFunc(w)
-	langNow := func(key string) string { return i18n.T(w.appearance.language.Peek(), key) }
-	t := func(key string) string { return i18n.T(w.appearance.language.Peek(), key) }
+	langNow := func(key string) string { return i18n.TForLang(w.appearance.resolvedLang.Peek(), key) }
+	t := func(key string) string { return i18n.TForLang(w.appearance.resolvedLang.Peek(), key) }
 	urlErrKey := "请输入有效的 http:// 或 https:// 订阅地址"
-	urlBad := func() bool { return f.cfgError.Get() == i18n.T(w.appearance.language.Get(), urlErrKey) }
+	urlBad := func() bool { return f.cfgError.Get() == i18n.TForLang(w.appearance.resolvedLang.Get(), urlErrKey) }
 	banner := func() string {
 		msg := f.cfgError.Get()
 		if msg == "" {
@@ -3862,15 +3946,15 @@ func (a *app) renderAddRemoteForm(w *windowSignals, f *modalFormSignals, inWindo
 			})
 
 			ui.Show(func() bool { return f.probeChecking.Get() }, func() {
-				ui.Text(tr("正在检测链接...")).Style(s.FontSize(12), a9DescriptionText, s.SingleLine(true))
+				ui.Text(tr("正在检测链接...")).Style(s.FontSize(12), a9DescriptionTextStyle(), s.SingleLine(true))
 			})
 			ui.Show(func() bool { return f.probeKind.Get() == source.SniffOutcomeSingleStream }, func() {
 				layout.Block(layout.BlockProps{Variant: layout.BlockFilled}).
 					Style(s.Width(s.Fill), s.Padding(8, 10)).Children(func() {
 					ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
-						ui.Text(tr("该链接是单个直播流，不是订阅播放列表")).Style(s.FontSize(12), a9PrimaryText, s.SingleLine(true))
+						ui.Text(tr("该链接是单个直播流，不是订阅播放列表")).Style(s.FontSize(12), a9PrimaryTextStyle(), s.SingleLine(true))
 						ui.Show(func() bool { return f.probeDetail.Get() != "" }, func() {
-							ui.Text(f.probeDetail).Style(s.FontSize(11), a9DescriptionText, s.SingleLine(true))
+							ui.Text(f.probeDetail).Style(s.FontSize(11), a9DescriptionTextStyle(), s.SingleLine(true))
 						})
 						ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8), s.Wrap(true)).Children(func() {
 							action.Button(tr("立即播放"), action.ButtonProps{Variant: action.Default, Size: theme.Small}).
@@ -3887,9 +3971,9 @@ func (a *app) renderAddRemoteForm(w *windowSignals, f *modalFormSignals, inWindo
 				layout.Block(layout.BlockProps{Variant: layout.BlockFilled}).
 					Style(s.Width(s.Fill), s.Padding(8, 10)).Children(func() {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-						ui.Text(tr("检测到订阅播放列表，可直接保存")).Style(s.FontSize(12), a9PrimaryText, s.Grow(1))
+						ui.Text(tr("检测到订阅播放列表，可直接保存")).Style(s.FontSize(12), a9PrimaryTextStyle(), s.Grow(1))
 						ui.Show(func() bool { return f.probeDetail.Get() != "" }, func() {
-							ui.Text(f.probeDetail).Style(s.FontSize(11), a9DescriptionText, s.SingleLine(true), s.NoShrink(true))
+							ui.Text(f.probeDetail).Style(s.FontSize(11), a9DescriptionTextStyle(), s.SingleLine(true), s.NoShrink(true))
 						})
 					})
 				})
@@ -3901,7 +3985,7 @@ func (a *app) renderAddRemoteForm(w *windowSignals, f *modalFormSignals, inWindo
 				}
 			}
 			convertToXtream := func(kindCopyKey string) {
-				ui.Text(tr(kindCopyKey)).Style(s.FontSize(12), a9PrimaryText, s.Grow(1))
+				ui.Text(tr(kindCopyKey)).Style(s.FontSize(12), a9PrimaryTextStyle(), s.Grow(1))
 				action.Button(tr("转换为 Xtream（获取全部频道）"), action.ButtonProps{Variant: action.Default, Size: theme.Small}).
 					OnClick(func() {
 						det := source.DetectURL(strings.TrimSpace(f.url.Peek()))
@@ -3947,7 +4031,7 @@ func (a *app) renderAddRemoteForm(w *windowSignals, f *modalFormSignals, inWindo
 				layout.Block(layout.BlockProps{Variant: layout.BlockFilled}).
 					Style(s.Width(s.Fill), s.Padding(8, 10)).Children(func() {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-						ui.Text(tr("检测到单频道地址")).Style(s.FontSize(12), a9PrimaryText, s.Grow(1))
+						ui.Text(tr("检测到单频道地址")).Style(s.FontSize(12), a9PrimaryTextStyle(), s.Grow(1))
 						action.Button(tr("存为空白配置"), action.ButtonProps{Variant: action.Default, Size: theme.Small}).
 							OnClick(func() {
 								defer a.publishUI(changeModal | changeNotices)
@@ -3991,9 +4075,9 @@ func (a *app) renderAddRemoteForm(w *windowSignals, f *modalFormSignals, inWindo
 		a.renderAddConfigCancel(w, f)
 		lbl := func() string {
 			if f.cfgBusy.Get() {
-				return i18n.T(w.appearance.language.Get(), "正在验证...")
+				return i18n.TForLang(w.appearance.resolvedLang.Get(), "正在验证...")
 			}
-			return i18n.T(w.appearance.language.Get(), "保存")
+			return i18n.TForLang(w.appearance.resolvedLang.Get(), "保存")
 		}
 		lobeButton(lbl, action.ButtonProps{Variant: action.Primary}, f.cfgBusy.Get).OnClick(a.submitRemoteConfig)
 	})
@@ -4001,11 +4085,11 @@ func (a *app) renderAddRemoteForm(w *windowSignals, f *modalFormSignals, inWindo
 
 func (a *app) renderAddLocalPasteForm(w *windowSignals, f *modalFormSignals, inWindow bool) {
 	tr := trFunc(w)
-	langNow := func(key string) string { return i18n.T(w.appearance.language.Peek(), key) }
+	langNow := func(key string) string { return i18n.TForLang(w.appearance.resolvedLang.Peek(), key) }
 	epgErr := func() string { return validateOptionalEPGURL(f.epgURL.Get()) }
 	a.renderConfigFormShell(w, f, "add-local-scroll", inWindow, func() {
 		layout.Block(layout.BlockProps{Variant: layout.BlockOutlined}).
-			Style(s.Width(s.Fill), a9RadiusLG, s.Padding(16, 18), s.Gap(12)).Children(func() {
+			Style(s.Width(s.Fill), a9RadiusLGStyle(), s.Padding(16, 18), s.Gap(12)).Children(func() {
 			ui.Field(langNow("配置名称"), func() {
 				lobeInput(f.title, tr("例如：本地直播源"), f.cfgBusy.Get, staticBool(false)).
 					OnChange(func() { a.addSetString(f, f.title, &a.formTitle) })
@@ -4020,7 +4104,7 @@ func (a *app) renderAddLocalPasteForm(w *windowSignals, f *modalFormSignals, inW
 					OnChange(func() { a.addSetString(f, f.epgURL, &a.formEPGURL) })
 			}).Error(func() string {
 				if key := epgErr(); key != "" {
-					return i18n.T(w.appearance.language.Get(), key)
+					return i18n.TForLang(w.appearance.resolvedLang.Get(), key)
 				}
 				return ""
 			})
@@ -4036,9 +4120,9 @@ func (a *app) renderAddLocalPasteForm(w *windowSignals, f *modalFormSignals, inW
 		a.renderAddConfigCancel(w, f)
 		lbl := func() string {
 			if f.cfgBusy.Get() {
-				return i18n.T(w.appearance.language.Get(), "正在解析...")
+				return i18n.TForLang(w.appearance.resolvedLang.Get(), "正在解析...")
 			}
-			return i18n.T(w.appearance.language.Get(), "导入")
+			return i18n.TForLang(w.appearance.resolvedLang.Get(), "导入")
 		}
 		lobeButton(lbl, action.ButtonProps{Variant: action.Primary}, f.cfgBusy.Get).OnClick(a.submitLocalPasteConfig)
 	})
@@ -4117,9 +4201,9 @@ func (a *app) advancedConfigFieldShowsError(message string, expanded bool) bool 
 
 func (a *app) renderAddBlankForm(w *windowSignals, f *modalFormSignals, inWindow bool) {
 	tr := trFunc(w)
-	langNow := func(key string) string { return i18n.T(w.appearance.language.Peek(), key) }
+	langNow := func(key string) string { return i18n.TForLang(w.appearance.resolvedLang.Peek(), key) }
 	titleErrKey := "配置名称不能为空"
-	titleBad := func() bool { return f.cfgError.Get() == i18n.T(w.appearance.language.Get(), titleErrKey) }
+	titleBad := func() bool { return f.cfgError.Get() == i18n.TForLang(w.appearance.resolvedLang.Get(), titleErrKey) }
 	banner := func() string {
 		msg := f.cfgError.Get()
 		if msg == "" {
@@ -4172,11 +4256,11 @@ func (a *app) submitBlankConfig() {
 
 func (a *app) renderAddMergeForm(w *windowSignals, f *modalFormSignals, inWindow bool) {
 	tr := trFunc(w)
-	langNow := func(key string) string { return i18n.T(w.appearance.language.Peek(), key) }
+	langNow := func(key string) string { return i18n.TForLang(w.appearance.resolvedLang.Peek(), key) }
 	sourceErrKeys := []string{"请至少选择一个配置进行聚合", "所选来源配置在聚合期间已变更、归档或删除，请重试"}
 	sourceBad := func() bool {
 		msg := f.cfgError.Get()
-		lang := w.appearance.language.Get()
+		lang := string(w.appearance.resolvedLang.Get())
 		for _, key := range sourceErrKeys {
 			if msg == i18n.T(lang, key) {
 				return true
@@ -4215,9 +4299,9 @@ func (a *app) renderAddMergeForm(w *windowSignals, f *modalFormSignals, inWindow
 		a.renderAddConfigCancel(w, f)
 		lbl := func() string {
 			if f.cfgBusy.Get() {
-				return i18n.T(w.appearance.language.Get(), "正在聚合...")
+				return i18n.TForLang(w.appearance.resolvedLang.Get(), "正在聚合...")
 			}
-			return i18n.T(w.appearance.language.Get(), "保存")
+			return i18n.TForLang(w.appearance.resolvedLang.Get(), "保存")
 		}
 		lobeButton(lbl, action.ButtonProps{Variant: action.Primary}, f.cfgBusy.Get).OnClick(a.submitMergeConfigAsync)
 	})
@@ -4262,7 +4346,7 @@ func (a *app) cfgErrorShowsAdvanced(w *windowSignals, f *modalFormSignals) bool 
 	if msg == "" || !f.advancedOpen.Get() {
 		return false
 	}
-	lang := w.appearance.language.Get()
+	lang := string(w.appearance.resolvedLang.Get())
 	return msg == i18n.T(lang, "专属 EPG 地址必须为有效的 http:// 或 https:// 地址") ||
 		msg == i18n.T(lang, "自定义请求头 (每行 Key: Value)")
 }
@@ -4326,11 +4410,12 @@ func (a *app) renderMergeSourcePicker(w *windowSignals, f *modalFormSignals, key
 			})
 
 			list := layout.Block(layout.BlockProps{Variant: layout.BlockFilled}).
-				Style(s.Width(s.Fill), a9Radius, s.Overflow(s.Clip))
+				Style(s.Width(s.Fill), a9RadiusStyle(), s.Overflow(s.Clip))
 			if message != nil {
-				list.Style(s.Dynamic(func() s.Attr {
+				// theme.Style keeps async merge-conflict callbacks off
+				// the shared token helper, which panics outside a window.
+				list.Style(theme.Style(func(tk *theme.Tokens) s.Attr {
 					if message() != "" {
-						tk := lobeTokens()
 						return s.Of(s.BorderWidth(1), s.BorderColor(tk.Error))
 					}
 					return s.Attr{}
@@ -4342,11 +4427,11 @@ func (a *app) renderMergeSourcePicker(w *windowSignals, f *modalFormSignals, key
 						ui.Show(func() bool { return len(f.mergeView.Get()) == 0 }, func() {
 							empty := func() string {
 								if len(f.mergeItems.Get()) > 0 {
-									return i18n.T(w.appearance.language.Get(), "未找到匹配的配置")
+									return i18n.TForLang(w.appearance.resolvedLang.Get(), "未找到匹配的配置")
 								}
-								return i18n.T(w.appearance.language.Get(), "暂无可聚合的非归档配置")
+								return i18n.TForLang(w.appearance.resolvedLang.Get(), "暂无可聚合的非归档配置")
 							}
-							ui.Text(empty).Style(s.FontSize(12), a9DescriptionText)
+							ui.Text(empty).Style(s.FontSize(12), a9DescriptionTextStyle())
 						})
 						ui.For(f.mergeView, func(it mergeSourceItem) string { return it.id }, func(it mergeSourceItem) {
 							a.renderMergeSourceRow(w, f, key, it, disabled)
@@ -4356,7 +4441,7 @@ func (a *app) renderMergeSourcePicker(w *windowSignals, f *modalFormSignals, key
 			})
 			if message != nil {
 				ui.Show(func() bool { return message() != "" }, func() {
-					ui.Text(message).Style(s.FontSize(12), a9ErrorText).Role(ui.RoleStatus)
+					ui.Text(message).Style(s.FontSize(12), a9ErrorTextStyle()).Role(ui.RoleStatus)
 				})
 			}
 		})
@@ -4368,7 +4453,7 @@ func (a *app) renderMergeSourceRow(w *windowSignals, f *modalFormSignals, key st
 	checked := ui.NewSignal(slices.Contains(f.mergeSelected.Peek(), it.id))
 	rowLabel := func() string {
 		sel := f.mergeSelected.Get()
-		base := fmt.Sprintf(i18n.T(w.appearance.language.Get(), "%s（%d 频道）"), it.label, it.count)
+		base := fmt.Sprintf(i18n.TForLang(w.appearance.resolvedLang.Get(), "%s（%d 频道）"), it.label, it.count)
 		if idx := slices.Index(sel, it.id); idx >= 0 {
 			return fmt.Sprintf("[%d] %s", idx+1, base)
 		}
@@ -4378,6 +4463,12 @@ func (a *app) renderMergeSourceRow(w *windowSignals, f *modalFormSignals, key st
 		cb := choice.Checkbox(checked, rowLabel, choice.CheckboxProps{}).Style(s.Width(s.Fill)).Label(rowLabel)
 		cb.Disabled(disabled)
 		cb.OnChange(func() { a.setMergeSelected(f, it.id, checked.Peek()) })
+		// A conflict reload or a switch to another merge config reseeds
+		// mergeSelected outside this row; follow it so the box never shows a
+		// selection the order no longer holds.
+		ui.Watch(func() bool { return slices.Contains(f.mergeSelected.Get(), it.id) }, func(selected, _ bool) {
+			checked.Set(selected)
+		})
 		ui.Show(func() bool {
 			sel := f.mergeSelected.Get()
 			return slices.Index(sel, it.id) >= 0 && len(sel) > 1
@@ -4468,6 +4559,9 @@ func (a *app) applyFormOptionsToConfig(cfg *model.Config, allowProxy bool) {
 }
 
 func (a *app) submitMergeConfigAsync() {
+	// Validation errors (no source chosen, invalid EPG/headers) and the busy
+	// latch must reach the sheet on this same frame, as every other submit does.
+	defer a.publishUI(changeModal)
 	if a.addConfigSubmitBlocked() {
 		return
 	}
@@ -4617,11 +4711,11 @@ func (a *app) submitMergeConfigAsync() {
 
 func (a *app) renderAddXtreamForm(w *windowSignals, f *modalFormSignals, inWindow bool) {
 	tr := trFunc(w)
-	langNow := func(key string) string { return i18n.T(w.appearance.language.Peek(), key) }
+	langNow := func(key string) string { return i18n.TForLang(w.appearance.resolvedLang.Peek(), key) }
 	urlErrKey := "请输入有效的 http:// 或 https:// 服务地址"
 	missingKey := "请完整填写服务地址、用户名和密码"
-	urlBad := func() bool { return f.cfgError.Get() == i18n.T(w.appearance.language.Get(), urlErrKey) }
-	missing := func() bool { return f.cfgError.Get() == i18n.T(w.appearance.language.Get(), missingKey) }
+	urlBad := func() bool { return f.cfgError.Get() == i18n.TForLang(w.appearance.resolvedLang.Get(), urlErrKey) }
+	missing := func() bool { return f.cfgError.Get() == i18n.TForLang(w.appearance.resolvedLang.Get(), missingKey) }
 	urlInvalid := func() bool {
 		return urlBad() || missing() && strings.TrimSpace(f.url.Get()) == ""
 	}
@@ -4690,9 +4784,9 @@ func (a *app) renderAddXtreamForm(w *windowSignals, f *modalFormSignals, inWindo
 		a.renderAddConfigCancel(w, f)
 		lbl := func() string {
 			if f.cfgBusy.Get() {
-				return i18n.T(w.appearance.language.Get(), "正在连接...")
+				return i18n.TForLang(w.appearance.resolvedLang.Get(), "正在连接...")
 			}
-			return i18n.T(w.appearance.language.Get(), "保存")
+			return i18n.TForLang(w.appearance.resolvedLang.Get(), "保存")
 		}
 		lobeButton(lbl, action.ButtonProps{Variant: action.Primary}, f.cfgBusy.Get).OnClick(a.submitXtreamConfig)
 	})
@@ -4700,13 +4794,13 @@ func (a *app) renderAddXtreamForm(w *windowSignals, f *modalFormSignals, inWindo
 
 func (a *app) renderAddStalkerForm(w *windowSignals, f *modalFormSignals, inWindow bool) {
 	tr := trFunc(w)
-	langNow := func(key string) string { return i18n.T(w.appearance.language.Peek(), key) }
+	langNow := func(key string) string { return i18n.TForLang(w.appearance.resolvedLang.Peek(), key) }
 	urlErrKey := "请输入有效的 http:// 或 https:// Portal 地址"
 	missingKey := "请填写 Portal 地址和 MAC 地址"
 	macErrKey := "请输入有效的 MAC 地址（如 00:1A:79:00:00:01）"
-	urlBad := func() bool { return f.cfgError.Get() == i18n.T(w.appearance.language.Get(), urlErrKey) }
-	missing := func() bool { return f.cfgError.Get() == i18n.T(w.appearance.language.Get(), missingKey) }
-	macBad := func() bool { return f.cfgError.Get() == i18n.T(w.appearance.language.Get(), macErrKey) }
+	urlBad := func() bool { return f.cfgError.Get() == i18n.TForLang(w.appearance.resolvedLang.Get(), urlErrKey) }
+	missing := func() bool { return f.cfgError.Get() == i18n.TForLang(w.appearance.resolvedLang.Get(), missingKey) }
+	macBad := func() bool { return f.cfgError.Get() == i18n.TForLang(w.appearance.resolvedLang.Get(), macErrKey) }
 	urlInvalid := func() bool { return urlBad() || missing() && strings.TrimSpace(f.url.Get()) == "" }
 	macInvalid := func() bool {
 		return macBad() || missing() && normalizeStalkerMAC(strings.TrimSpace(f.mac.Get())) == ""
@@ -4758,7 +4852,7 @@ func (a *app) renderAddStalkerForm(w *windowSignals, f *modalFormSignals, inWind
 		}, func() {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 				a.renderConfigDisplaySwitches(w, f, "add-sp", true, false, false, f.cfgBusy.Get)
-				ui.Text(tr("Stalker Portal 协议限制：默认关闭实时预览图。")).Style(s.FontSize(11.5), a9DescriptionText, s.Padding(0, 4))
+				ui.Text(tr("Stalker Portal 协议限制：默认关闭实时预览图。")).Style(s.FontSize(11.5), a9DescriptionTextStyle(), s.Padding(0, 4))
 			})
 		})
 		a.renderConfigAdvancedSection(w, f, "add-sp", f.advancedOpen, true, true, f.cfgBusy.Get, false)
@@ -4766,9 +4860,9 @@ func (a *app) renderAddStalkerForm(w *windowSignals, f *modalFormSignals, inWind
 		a.renderAddConfigCancel(w, f)
 		lbl := func() string {
 			if f.cfgBusy.Get() {
-				return i18n.T(w.appearance.language.Get(), "正在握手...")
+				return i18n.TForLang(w.appearance.resolvedLang.Get(), "正在握手...")
 			}
-			return i18n.T(w.appearance.language.Get(), "保存")
+			return i18n.TForLang(w.appearance.resolvedLang.Get(), "保存")
 		}
 		lobeButton(lbl, action.ButtonProps{Variant: action.Primary}, f.cfgBusy.Get).OnClick(a.submitStalkerConfig)
 	})
@@ -5146,10 +5240,12 @@ func (a *app) submitStalkerConfig() {
 
 func (a *app) renderEditConfigFormBody(w *windowSignals, f *modalFormSignals, inWindow bool) {
 	tr := trFunc(w)
-	langNow := func(key string) string { return i18n.T(w.appearance.language.Peek(), key) }
-	if inWindow {
+	langNow := func(key string) string { return i18n.TForLang(w.appearance.resolvedLang.Peek(), key) }
+	// Only the fallback sheet needs the inline title; the independent config
+	// window draws 修改配置 in its own title bar.
+	if !inWindow {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.Padding(0, 0, 4, 0)).Children(func() {
-			ui.Text(tr("修改配置")).Style(s.FontSize(15), s.FontWeight(600), a9HeadingText, s.SingleLine(true))
+			ui.Text(tr("修改配置")).Style(s.FontSize(15), s.FontWeight(600), a9HeadingTextStyle(), s.SingleLine(true))
 			lobeTag(func() string { return a.editConfigTypeTag() }, "", display.TagFilled).Style(s.NoShrink(true))
 			ui.Spacer()
 		})
@@ -5163,10 +5259,10 @@ func (a *app) renderEditConfigFormBody(w *windowSignals, f *modalFormSignals, in
 	}
 	credentialKeys := []string{"请完整填写服务地址、用户名和密码", "请填写 Portal 地址和 MAC 地址"}
 	mergeKeys := []string{"请至少选择一个有效的来源配置", "部分来源配置已被删除或归档，请重新选择"}
-	titleBad := func() bool { return f.cfgError.Get() == i18n.T(w.appearance.language.Get(), titleErrKey) }
+	titleBad := func() bool { return f.cfgError.Get() == i18n.TForLang(w.appearance.resolvedLang.Get(), titleErrKey) }
 	urlBad := func() bool {
 		msg := f.cfgError.Get()
-		lang := w.appearance.language.Get()
+		lang := string(w.appearance.resolvedLang.Get())
 		for _, key := range urlErrKeys {
 			if msg == i18n.T(lang, key) {
 				return true
@@ -5176,7 +5272,7 @@ func (a *app) renderEditConfigFormBody(w *windowSignals, f *modalFormSignals, in
 	}
 	credentialsMissing := func() bool {
 		msg := f.cfgError.Get()
-		lang := w.appearance.language.Get()
+		lang := string(w.appearance.resolvedLang.Get())
 		for _, key := range credentialKeys {
 			if msg == i18n.T(lang, key) {
 				return true
@@ -5186,7 +5282,7 @@ func (a *app) renderEditConfigFormBody(w *windowSignals, f *modalFormSignals, in
 	}
 	mergeBad := func() bool {
 		msg := f.cfgError.Get()
-		lang := w.appearance.language.Get()
+		lang := string(w.appearance.resolvedLang.Get())
 		for _, key := range mergeKeys {
 			if msg == i18n.T(lang, key) {
 				return true
@@ -6079,7 +6175,7 @@ func catchupModeSelectOptions(language, current string) []field.SelectOption {
 }
 
 func renderChannelModalTitle(title string) {
-	ui.Text(title).Style(s.FontSize(16), s.FontWeight(600), a9HeadingText, s.SingleLine(true), s.NoShrink(true))
+	ui.Text(title).Style(s.FontSize(16), s.FontWeight(600), a9HeadingTextStyle(), s.SingleLine(true), s.NoShrink(true))
 	layout.Divider(layout.DividerProps{})
 }
 
@@ -6126,12 +6222,12 @@ func (a *app) mountAddChannelModal(w *windowSignals, f *modalFormSignals) {
 		a.closeAddChannelModal()
 	}, func() {
 		ui.Shortcut(ui.Cmd, ui.KeyEnter, a.submitChannelModalForm)
-		ui.DynamicOn(func() string { return w.appearance.language.Get() }, func(string) {
-			langNow := func(key string) string { return i18n.T(w.appearance.language.Peek(), key) }
+		ui.DynamicOn(func() string { return string(w.appearance.resolvedLang.Get()) }, func(string) {
+			langNow := func(key string) string { return i18n.TForLang(w.appearance.resolvedLang.Peek(), key) }
 			urlErrKey := "请输入有效的直播流地址（http/https/rtsp/rtmp/rtp 等）"
 			fusionErrKey := "请填写有效的视频流地址与音频流地址"
-			urlBad := func() bool { return f.chError.Get() == i18n.T(w.appearance.language.Get(), urlErrKey) }
-			fusionBad := func() bool { return f.chError.Get() == i18n.T(w.appearance.language.Get(), fusionErrKey) }
+			urlBad := func() bool { return f.chError.Get() == i18n.TForLang(w.appearance.resolvedLang.Get(), urlErrKey) }
+			fusionBad := func() bool { return f.chError.Get() == i18n.TForLang(w.appearance.resolvedLang.Get(), fusionErrKey) }
 			alertShows := func() bool {
 				if f.chError.Get() == "" || f.chTab.Get() == 1 {
 					return false
@@ -6236,7 +6332,7 @@ func (a *app) mountAddChannelModal(w *windowSignals, f *modalFormSignals) {
 									ui.Field(langNow("回看模式 (catchup)"), func() {
 										lobeSelectOptions(f.chCatchup,
 											func() []field.SelectOption {
-												return catchupModeSelectOptions(w.appearance.language.Peek(), f.chCatchup.Peek())
+												return catchupModeSelectOptions(string(w.appearance.resolvedLang.Peek()), f.chCatchup.Peek())
 											}, 0, func() bool { return f.chBusy.Get() },
 											func(string) {
 												a.chSetString(f, f.chCatchup, &a.chFormCatchup, &a.editChCatchup)
@@ -6330,13 +6426,13 @@ func (a *app) mountAddChannelModal(w *windowSignals, f *modalFormSignals) {
 							feedback.Alert(f.chError, feedback.AlertProps{Type: feedback.Error})
 						})
 						layout.Block(layout.BlockProps{Variant: layout.BlockOutlined}).
-							Style(s.Width(s.Fill), a9Radius, s.Overflow(s.Clip)).
+							Style(s.Width(s.Fill), a9RadiusStyle(), s.Overflow(s.Clip)).
 							Children(func() {
 								layout.ScrollArea(layout.ScrollAreaProps{}, func() {
 									ui.Column().Style(s.Width(s.Fill), s.Padding(6, 12), s.Gap(4)).Children(func() {
 										ui.Show(func() bool { return len(f.favorites.Get()) == 0 }, func() {
 											ui.Column().Style(s.Width(s.Fill), s.Padding(24, 8), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
-												ui.Text(tr("暂无收藏频道，请先在频道列表中收藏频道")).Style(s.FontSize(13), a9DescriptionText)
+												ui.Text(tr("暂无收藏频道，请先在频道列表中收藏频道")).Style(s.FontSize(13), a9DescriptionTextStyle())
 											})
 										})
 										ui.For(f.favorites, func(fav model.Favorite) string { return fav.Key }, func(fav model.Favorite) {
@@ -6345,12 +6441,12 @@ func (a *app) mountAddChannelModal(w *windowSignals, f *modalFormSignals) {
 											btnKey := "add-fav-btn-" + fav.Key
 											ui.Row().Key(rowKey).Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.Padding(5, 0)).Children(func() {
 												ui.Column().Style(s.Grow(1), s.MinWidth(s.Px(0)), s.Gap(2)).Children(func() {
-													ui.Text(favCh.Name()).Style(s.FontSize(13), s.FontWeight(500), a9PrimaryText, s.SingleLine(true))
+													ui.Text(favCh.Name()).Style(s.FontSize(13), s.FontWeight(500), a9PrimaryTextStyle(), s.SingleLine(true))
 													sub := favCh.Group()
 													if u := redactDisplayURL(favCh.URL()); u != "" {
 														sub = sub + " · " + u
 													}
-													ui.Text(sub).Style(s.FontSize(11), a9DescriptionText, s.SingleLine(true))
+													ui.Text(sub).Style(s.FontSize(11), a9DescriptionTextStyle(), s.SingleLine(true))
 												})
 												ui.Show(func() bool { return f.favAdded.Has(fav.Key) }, func() {
 													lobeTag(tr("完成"), "", display.TagFilled).Style(s.NoShrink(true))
@@ -6374,9 +6470,9 @@ func (a *app) mountAddChannelModal(w *windowSignals, f *modalFormSignals) {
 				renderChannelModalFooter(func() {
 					closeLabel := func() string {
 						if f.chTab.Get() == 3 {
-							return i18n.T(w.appearance.language.Get(), "关闭")
+							return i18n.TForLang(w.appearance.resolvedLang.Get(), "关闭")
 						}
-						return i18n.T(w.appearance.language.Get(), "取消")
+						return i18n.TForLang(w.appearance.resolvedLang.Get(), "取消")
 					}
 					lobeButton(closeLabel, action.ButtonProps{Variant: action.Default}, f.chBusy.Get).OnClick(a.closeAddChannelModal)
 					ui.Dynamic(func() {
@@ -6388,9 +6484,9 @@ func (a *app) mountAddChannelModal(w *windowSignals, f *modalFormSignals) {
 						case 1:
 							key, label = "submit-batch-ch", func() string {
 								if f.chBusy.Get() {
-									return i18n.T(w.appearance.language.Get(), "正在解析...")
+									return i18n.TForLang(w.appearance.resolvedLang.Get(), "正在解析...")
 								}
-								return i18n.T(w.appearance.language.Get(), "批量添加")
+								return i18n.TForLang(w.appearance.resolvedLang.Get(), "批量添加")
 							}
 						case 2:
 							key, label = "submit-fusion-ch", tr("保存融合频道")
@@ -7045,20 +7141,20 @@ func (a *app) mountDeleteConfirmModal(w *windowSignals, f *modalFormSignals) {
 	lobeModalKeyed("modal-delete-cfg", f.deleteOpen, func() {
 		a.dismissDeleteConfirm()
 	}, func() {
-		ui.DynamicOn(func() string { return w.appearance.language.Get() }, func(string) {
+		ui.DynamicOn(func() string { return string(w.appearance.resolvedLang.Get()) }, func(string) {
 			title := func() string {
-				prefix := i18n.T(w.appearance.language.Get(), "删除配置「")
+				prefix := i18n.TForLang(w.appearance.resolvedLang.Get(), "删除配置「")
 				return prefix + f.deleteTitle.Get() + playerClosingQuote(prefix)
 			}
 			ui.Column().Style(a9ModalWidth(w, 420), s.Gap(12)).Children(func() {
-				ui.Text(title).Style(s.FontSize(15), s.FontWeight(600), a9HeadingText)
-				ui.Text(tr("删除后无法恢复，请问您确定删除该配置吗？")).Style(s.FontSize(13), a9SecondaryText, s.MinWidth(s.Percent(100)))
+				ui.Text(title).Style(s.FontSize(15), s.FontWeight(600), a9HeadingTextStyle())
+				ui.Text(tr("删除后无法恢复，请问您确定删除该配置吗？")).Style(s.FontSize(13), a9SecondaryTextStyle(), s.MinWidth(s.Percent(100)))
 				ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
 					action.Button(tr("取消"), action.ButtonProps{Variant: action.Filled}).AutoFocus().OnClick(func() {
 						f.deleteOpen.Set(false)
 						a.dismissDeleteConfirm()
 					})
-					action.Button(tr("确认删除"), action.ButtonProps{Variant: action.Default}).Style(a9ErrorText).OnClick(func() {
+					action.Button(tr("确认删除"), action.ButtonProps{Variant: action.Default}).Style(a9ErrorTextStyle()).OnClick(func() {
 						f.deleteOpen.Set(false)
 						a.confirmDeleteRequested()
 					})
@@ -7081,9 +7177,9 @@ func (a *app) mountLANUploadModal(w *windowSignals, f *modalFormSignals) {
 				a.confirmPendingLANUpload()
 			}
 		})
-		ui.DynamicOn(func() string { return w.appearance.language.Get() }, func(string) {
+		ui.DynamicOn(func() string { return string(w.appearance.resolvedLang.Get()) }, func(string) {
 			pendingHeading := func() string {
-				lang := w.appearance.language.Get()
+				lang := string(w.appearance.resolvedLang.Get())
 				if f.lanPendingQueueLen.Get() > 1 {
 					return fmt.Sprintf(i18n.T(lang, "待确认导入（剩余 %d 份）：「%s」（%d 个频道）"),
 						f.lanPendingQueueLen.Get(), f.lanPendingTitle.Get(), f.lanPendingCount.Get())
@@ -7101,27 +7197,27 @@ func (a *app) mountLANUploadModal(w *windowSignals, f *modalFormSignals) {
 				})
 				ui.Show(func() bool { return f.lanURL.Get() != "" }, func() {
 					ui.Text(tr("在同一局域网下的浏览器打开以下带临时令牌的地址上传 .m3u / .txt：")).
-						Style(s.FontSize(12.5), a9SecondaryText)
+						Style(s.FontSize(12.5), a9SecondaryTextStyle())
 					layout.Block(layout.BlockProps{Variant: layout.BlockFilled}).Style(s.Width(s.Fill), s.Padding(10, 12)).Children(func() {
 						ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-							ui.Text(f.lanURL).Style(s.FontSize(12.5), s.FontWeight(600), s.Font("monospace"), a9PrimaryText, s.Grow(1), s.MinWidth(s.Px(0))).Selectable()
+							ui.Text(f.lanURL).Style(s.FontSize(12.5), s.FontWeight(600), s.Font("monospace"), a9PrimaryTextStyle(), s.Grow(1), s.MinWidth(s.Px(0))).Selectable()
 							action.CopyButton(f.lanURL, action.CopyButtonProps{Size: theme.Small}).Style(s.NoShrink(true))
 						})
 					})
-					ui.Text(f.lanStatus).Style(s.FontSize(12), a9DescriptionText)
+					ui.Text(f.lanStatus).Style(s.FontSize(12), a9DescriptionTextStyle())
 				})
 				ui.Show(f.lanPending.Get, func() {
 					layout.Block(layout.BlockProps{Variant: layout.BlockOutlined}).
-						Style(s.Width(s.Fill), a9Radius, s.Padding(12, 14), s.Gap(8), a9InfoFillBg, a9InfoBorderColor).
+						Style(s.Width(s.Fill), a9RadiusStyle(), s.Padding(12, 14), s.Gap(8), a9InfoFillBgStyle(), a9InfoBorderColorStyle()).
 						Children(func() {
-							ui.Text(pendingHeading).Style(s.FontSize(13), s.FontWeight(600), a9HeadingText)
+							ui.Text(pendingHeading).Style(s.FontSize(13), s.FontWeight(600), a9HeadingTextStyle())
 						})
 					renderChannelModalFooter(func() {
 						confirmLabel := func() string {
 							if f.lanConfirmBusy.Get() {
-								return i18n.T(w.appearance.language.Get(), "正在导入...")
+								return i18n.TForLang(w.appearance.resolvedLang.Get(), "正在导入...")
 							}
-							return i18n.T(w.appearance.language.Get(), "确认导入")
+							return i18n.TForLang(w.appearance.resolvedLang.Get(), "确认导入")
 						}
 						lobeButton(tr("忽略"), action.ButtonProps{Variant: action.Default, Size: theme.Small}, f.lanConfirmBusy.Get).
 							OnClick(a.discardPendingLANUpload)
@@ -7146,11 +7242,17 @@ func (a *app) closeEditChannelModal() {
 func (a *app) mountEditChannelModal(w *windowSignals, f *modalFormSignals) {
 	tr := trFunc(w)
 	lobeModalKeyed("modal-edit-ch", w.modal.editChannelOpen, func() {
+		// A save in flight owns the sheet, as in the Add Channel and LAN sheets:
+		// a stray backdrop click or Escape must not strand the write.
+		if f.chBusy.Peek() {
+			w.modal.editChannelOpen.Set(true)
+			return
+		}
 		a.closeEditChannelModal()
 	}, func() {
 		ui.Shortcut(ui.Cmd, ui.KeyEnter, a.saveEditedChannel)
-		ui.DynamicOn(func() string { return w.appearance.language.Get() }, func(string) {
-			langNow := func(key string) string { return i18n.T(w.appearance.language.Peek(), key) }
+		ui.DynamicOn(func() string { return string(w.appearance.resolvedLang.Get()) }, func(string) {
+			langNow := func(key string) string { return i18n.TForLang(w.appearance.resolvedLang.Peek(), key) }
 			nameErrKey := "频道名称不能为空"
 			urlErrKey := "请输入有效的直播流地址（http/https/rtsp/rtmp/rtp 等）"
 			fusionErrKey := "请填写有效的视频流地址与音频流地址"
@@ -7158,7 +7260,7 @@ func (a *app) mountEditChannelModal(w *windowSignals, f *modalFormSignals) {
 			audioDelayErrKey := "音频延迟必须为整数（毫秒）"
 			tvgShiftErrKey := "EPG 时区偏移必须为 -168 至 +168 之间的数字（小时）"
 			errIs := func(key string) func() bool {
-				return func() bool { return f.chError.Get() == i18n.T(w.appearance.language.Get(), key) }
+				return func() bool { return f.chError.Get() == i18n.TForLang(w.appearance.resolvedLang.Get(), key) }
 			}
 			nameBad := errIs(nameErrKey)
 			urlBad := errIs(urlErrKey)
@@ -7287,7 +7389,7 @@ func (a *app) mountEditChannelModal(w *windowSignals, f *modalFormSignals) {
 						ui.Field(langNow("EPG 时区偏移 (tvg-shift)"), func() {
 							a.channelFormInput(f, f.chTvgShift, nil, &a.editChTvgShift,
 								func() string {
-									return i18n.IsolateDisplayLTR(i18n.ResolveLanguage(w.appearance.language.Peek()), "+8 / -1 / 0.5")
+									return i18n.IsolateDisplayLTR(w.appearance.resolvedLang.Peek(), "+8 / -1 / 0.5")
 								}, tvgShiftBad, submit)
 						}).Error(func() string {
 							if tvgShiftBad() {
@@ -7320,7 +7422,7 @@ func (a *app) mountEditChannelModal(w *windowSignals, f *modalFormSignals) {
 							ui.Field(langNow("回看模式 (catchup)"), func() {
 								lobeSelectOptions(f.chCatchup,
 									func() []field.SelectOption {
-										return catchupModeSelectOptions(w.appearance.language.Peek(), f.chCatchup.Peek())
+										return catchupModeSelectOptions(string(w.appearance.resolvedLang.Peek()), f.chCatchup.Peek())
 									}, 0, staticBool(false),
 									func(string) { a.chSetString(f, f.chCatchup, &a.chFormCatchup, &a.editChCatchup) })
 							})

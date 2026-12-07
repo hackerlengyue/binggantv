@@ -48,6 +48,10 @@ type updateCheckExtraState struct {
 	autoCancel   context.CancelFunc
 	resultSeq    uint64
 	publishedSeq uint64
+	// lastErr keeps the structured manual-check failure so the status row can
+	// re-translate it when the UI language changes instead of freezing the
+	// language that happened to be active when the check failed.
+	lastErr error
 }
 
 var (
@@ -301,6 +305,7 @@ func (a *app) startUpdateCheckInternal(isAuto bool) bool {
 				a.updateCheckLastAt = time.Time{}
 				if seq >= cur.publishedSeq {
 					cur.publishedSeq = seq
+					cur.lastErr = err
 					a.updateCheckErr = updaterErrorText(a.settings.language, err)
 					a.updateCheckResult = nil
 					if cur.autoBusy && cur.autoSeq < seq {
@@ -319,6 +324,7 @@ func (a *app) startUpdateCheckInternal(isAuto bool) bool {
 			a.updateCheckLastAt = time.Now()
 			if seq >= cur.publishedSeq {
 				cur.publishedSeq = seq
+				cur.lastErr = nil
 				a.updateCheckErr = ""
 				a.updateCheckResult = result
 				if cur.autoBusy && cur.autoSeq < seq {
@@ -371,6 +377,19 @@ func updaterErrorText(lang string, err error) string {
 func (a *app) mountUpdateCheckStatus(w *windowSignals) {
 	c := ui.Current()
 	tr := trFunc(w)
+	extra := a.updateCheckExtra()
+	// Re-translate the structured failure for the window's current resolved
+	// language; the pre-translated a.updateCheckErr string is the fallback for a
+	// state that arrived without one (and still drives hasErr's reactivity).
+	errText := func() string {
+		// Always track the published string so a later failure still repaints;
+		// its pre-translated text is the fallback when no structured error is held.
+		tracked := w.settings.updateCheckErr.Get()
+		if extra.lastErr != nil {
+			return updaterErrorText(string(w.appearance.resolvedLang.Peek()), extra.lastErr)
+		}
+		return tracked
+	}
 	tkText := func(pick func(*theme.Tokens) s.Color) s.Attr {
 		return theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(pick(tk)) })
 	}
@@ -393,7 +412,7 @@ func (a *app) mountUpdateCheckStatus(w *windowSignals) {
 		layout.Divider(layout.DividerProps{})
 		ui.Column().Key("about-update-error").Style(s.Width(s.Fill), s.Padding(11, 14), s.Gap(6)).Children(func() {
 			ui.Text(func() string {
-				return tr("检查更新失败：")() + w.settings.updateCheckErr.Get()
+				return tr("检查更新失败：")() + errText()
 			}).Style(s.FontSize(12), tkText(func(tk *theme.Tokens) s.Color { return tk.Error }))
 			action.Button(tr("检查更新"), action.ButtonProps{
 				Variant: action.Default,

@@ -2966,6 +2966,7 @@ type settingsState struct {
 
 	lastSettings uiSettings
 	lastEPG      [4]string
+	lastEPGReset uint64
 	lastASRRev   uint64
 	suppressOps  bool
 
@@ -3202,6 +3203,7 @@ func newSettingsState(a *app, w *windowSignals) *settingsState {
 
 		lastSettings: s,
 		lastEPG:      settingsEPGURLs(s),
+		lastEPGReset: settingsEPGURLResetGen(a),
 
 		categoryID: w.settings.categoryID,
 		subSheet:   w.settings.subSheet,
@@ -3463,14 +3465,18 @@ func (a *app) mountSettings(w *windowSignals) {
 	a.mountToastFor(w)
 	a.watchWindowUI(w, changeSettings|changeShortcuts|changeCatalog|changePlayerChrome, st.project)
 	// Probe-backed rows memoize for settingsProbeTTL; refresh them on that
-	// cadence while the window stays open, with one cancellable timer slot.
+	// cadence while the window stays open, with one cancellable timer slot. A
+	// hidden window never needs the refresh: the next show rebuilds from its
+	// revision watch, so the tick skips bumping while hidden.
 	var probeTimer func()
 	var scheduleProbeTick func()
 	scheduleProbeTick = func() {
 		probeTimer = c.After(settingsProbeTTL, func() {
 			probeTimer = nil
 			if w.alive {
-				st.bumpOps()
+				if w.hidden == nil || !w.hidden.Peek() {
+					st.bumpOps()
+				}
 				scheduleProbeTick()
 			}
 		})
@@ -3501,9 +3507,11 @@ func (a *app) mountSettings(w *windowSignals) {
 	a.bindSettingsWindowSidebarShortcut(st)
 
 	// Translated text made at build time is remade when the language changes; the
-	// signals the tree made itself stay stable otherwise.
+	// signals the tree made itself stay stable otherwise. The key is the resolved
+	// language, not the stored setting: under 跟随系统 the setting never changes
+	// while a live OS locale switch must still rebuild the translated tree.
 	ui.DynamicOn(func() i18n.Lang {
-		return i18n.ResolveLanguage(w.appearance.language.Get())
+		return w.appearance.resolvedLang.Get()
 	}, func(lang i18n.Lang) {
 		c.Root().Direction(lobeLangDirection(string(lang)))
 		a.buildSettingsWindow(st)
@@ -3512,8 +3520,10 @@ func (a *app) mountSettings(w *windowSignals) {
 
 // bindSettingsWindowSidebarShortcut registers the 收起左侧菜单 chord shown by the
 // row's hint, including the Option+Cmd+S / Ctrl+Alt+S alias while it is free.
-// The registry is read in a DynamicOn keyed by the binding so a rebind made in
-// the 快捷键 pane reaches this window without a remount.
+// The registry is read in a DynamicOn keyed by the binding, the shortcut epoch
+// and the recording state, so a rebind made in the 快捷键 pane reaches this
+// window without a remount and the alias is never armed while a chord is being
+// recorded (the recorder must see the bare key).
 func (a *app) bindSettingsWindowSidebarShortcut(st *settingsState) {
 	c := ui.Current()
 	toggle := func() {
@@ -3525,15 +3535,25 @@ func (a *app) bindSettingsWindowSidebarShortcut(st *settingsState) {
 		st.project()
 		a.publishUI(changeNavigation | changeSettings)
 	}
-	ui.DynamicOn(func() ShortcutBinding {
-		return a.shortcutReg().BindingFor("main.toggle_sidebar")
-	}, func(b ShortcutBinding) {
+	type sidebarShortcutKey struct {
+		Binding   ShortcutBinding
+		Epoch     uint64
+		Recording string
+	}
+	ui.DynamicOn(func() sidebarShortcutKey {
+		return sidebarShortcutKey{
+			Binding:   a.shortcutReg().BindingFor("main.toggle_sidebar"),
+			Epoch:     st.w.appearance.shortcutEpoch.Get(),
+			Recording: st.w.appearance.shortcutRecordingID.Get(),
+		}
+	}, func(key sidebarShortcutKey) {
+		b := key.Binding
 		if b.IsEmpty() {
 			return
 		}
 		a.bindMainShortcut(st.w, "main.toggle_sidebar", toggle)
 		altSidebar := ShortcutBinding{Mods: ui.Cmd | ui.Alt, Key: ui.KeyS}
-		if b != altSidebar && a.isShortcutBindingFreeInScope(ScopeMain, altSidebar) {
+		if key.Recording == "" && b != altSidebar && a.isShortcutBindingFreeInScope(ScopeMain, altSidebar) {
 			ui.Shortcut(altSidebar.Mods, altSidebar.Key, toggle)
 		}
 	})
@@ -3632,7 +3652,17 @@ func (st *settingsState) project() {
 
 	st.enableEPG.Set(s.enableEPG)
 	st.refreshInterval.Set(s.refreshInterval)
-	if urls := settingsEPGURLs(s); urls != st.lastEPG {
+	// Reset All and a settings backup restore bump a real reset epoch even when
+	// the committed URLs already equal the defaults, so an invalid uncommitted
+	// draft is cleared instead of surviving the reset.
+	if gen := settingsEPGURLResetGen(a); gen != st.lastEPGReset {
+		st.lastEPGReset = gen
+		urls := settingsEPGURLs(s)
+		st.lastEPG = urls
+		for i := range st.epgDraft {
+			st.epgDraft[i].Set(urls[i])
+		}
+	} else if urls := settingsEPGURLs(s); urls != st.lastEPG {
 		st.lastEPG = urls
 		for i := range st.epgDraft {
 			st.epgDraft[i].Set(urls[i])
@@ -6649,22 +6679,16 @@ func (a *app) renderAPTVSettingsGeneral(st *settingsState) {
 		})
 		ui.Show(func() bool { return st.playOnLaunch.Get() }, func() {
 			lobeSettingsRow(tr("启动播放来源"), tr("选择启动自动播放时的频道来源"), true, func() {
-				labels := []string{st.trs("最近播放"), st.trs("当前配置"), st.trs("收藏")}
-				values := []string{"recently", "config", "favorite"}
-				cur := labels[0]
-				for i, v := range values {
-					if a.settings.launchPlaySource == v {
-						cur = labels[i]
-						break
+				// Bound to the projected setting (not a fresh local signal) so Reset All
+				// and a backup restore move the picker with the model.
+				lobeSelectOptions(st.launchSource, func() []field.SelectOption {
+					return []field.SelectOption{
+						{Value: "recently", Label: st.trs("最近播放")},
+						{Value: "config", Label: st.trs("当前配置")},
+						{Value: "favorite", Label: st.trs("收藏")},
 					}
-				}
-				selected := ui.NewSignal(cur)
-				lobeSelectString(selected, func() []string { return labels }, 156, staticBool(false), func(label string) {
-					idx := slices.Index(labels, label)
-					if idx < 0 {
-						return
-					}
-					a.settingsCommit(st, func() { a.settings.launchPlaySource = values[idx] })
+				}, 156, staticBool(false), func(v string) {
+					a.settingsCommit(st, func() { a.settings.launchPlaySource = v })
 				})
 			})
 		})
@@ -6883,73 +6907,113 @@ func languageDisplayName(code i18n.Lang) string {
 
 var settingsLanguageOptions = append([]i18n.LanguageOption{i18n.FollowSystemOption()}, i18n.SupportedLanguages()...)
 
-func (a *app) renderAPTVSettingsLanguage(st *settingsState) {
-	resolvedCur := i18n.ResolveLanguage(st.w.appearance.language.Peek())
-	tr := st.trs
-	isFollowSystem := a.settings.language == "" || a.settings.language == i18n.FollowSystem
+// settingsLanguageKey remakes the language rows when the projected setting or
+// the resolved language moves. Switching 跟随系统 to the OS's own language
+// resolves to the same tag, so the stored setting is part of the key too.
+type settingsLanguageKey struct {
+	Setting  string
+	Resolved i18n.Lang
+}
 
+func (a *app) renderAPTVSettingsLanguage(st *settingsState) {
 	lobeSettingsGroup(st.tr("界面语言"), func() {
-		for i, l := range settingsLanguageOptions {
-			if i > 0 {
-				layout.Divider(layout.DividerProps{})
+		ui.DynamicOn(func() settingsLanguageKey {
+			return settingsLanguageKey{
+				Setting:  st.language.Get(),
+				Resolved: st.w.appearance.resolvedLang.Get(),
 			}
-			var selected bool
-			if l.SettingValue == i18n.FollowSystem {
-				selected = isFollowSystem
-			} else if !isFollowSystem {
-				selected = a.settings.language == l.SettingValue || l.Code == resolvedCur
-			}
-			// The stored follow-system value stays "跟随系统" in every language;
-			// only its display label follows the current UI language (P0-5).
-			label := l.SettingValue
-			sub := l.EnglishName
-			if l.SettingValue == i18n.FollowSystem {
-				label = tr(i18n.FollowSystem)
-				systemLang := resolvedCur
-				if !isFollowSystem {
-					systemLang = i18n.ResolveLanguage(i18n.FollowSystem)
+		}, func(key settingsLanguageKey) {
+			// Translate from the key's own resolved language, not a Peek of the
+			// window signal: the apply and the appearance projection can land in
+			// either order within one flush.
+			tr := func(zhHans string) string { return i18n.TForLang(key.Resolved, zhHans) }
+			isFollowSystem := key.Setting == "" || key.Setting == i18n.FollowSystem
+			for i, l := range settingsLanguageOptions {
+				if i > 0 {
+					layout.Divider(layout.DividerProps{})
 				}
-				sub = languageDisplayName(systemLang)
-			}
-			option := l
-			btn := ui.ButtonBase()
-			btn.Style(
-				s.Width(s.Fill),
-				s.Padding(11, 14),
-				s.Align(s.Center),
-				s.Justify(s.Start),
-				s.Gap(10),
-				s.Cursor(s.CursorPointer),
-				s.Hover(s.Background(s.Palette.SurfaceHover)),
-			)
-			if selected {
-				btn.Style(theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.FillSecondary) }))
-			}
-			btn.Label(label)
-			btn.Children(func() {
-				ui.Column().Style(s.Grow(1), s.Gap(1), s.Align(s.Start)).Children(func() {
-					ui.Text(label).Style(s.FontSize(13.5), s.FontWeight(s.Medium), lobeBodyColor())
-					ui.Text(sub).Style(s.FontSize(11.5), lobeDescriptionColor())
-				})
+				var selected bool
+				if l.SettingValue == i18n.FollowSystem {
+					selected = isFollowSystem
+				} else if !isFollowSystem {
+					selected = key.Setting == l.SettingValue || l.Code == key.Resolved
+				}
+				// The stored follow-system value stays "跟随系统" in every language;
+				// only its display label follows the current UI language (P0-5).
+				label := l.SettingValue
+				sub := l.EnglishName
+				if l.SettingValue == i18n.FollowSystem {
+					label = tr(i18n.FollowSystem)
+					systemLang := key.Resolved
+					if !isFollowSystem {
+						systemLang = i18n.ResolveLanguage(i18n.FollowSystem)
+					}
+					sub = languageDisplayName(systemLang)
+				}
+				option := l
+				btn := ui.ButtonBase()
+				btn.Style(
+					s.Width(s.Fill),
+					s.Padding(11, 14),
+					s.Align(s.Center),
+					s.Justify(s.Start),
+					s.Gap(10),
+					s.Cursor(s.CursorPointer),
+					s.Hover(s.Background(s.Palette.SurfaceHover)),
+				)
 				if selected {
-					ui.Icon(lucide.Check()).Style(s.FontSize(15), theme.Style(func(tk *theme.Tokens) s.Attr {
-						return s.TextColor(tk.Primary)
-					}))
+					btn.Style(theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.FillSecondary) }))
 				}
-			})
-			btn.OnClick(func() {
-				a.settingsCommit(st, func() { a.settings.language = option.SettingValue })
-			})
-		}
+				btn.Label(label)
+				btn.Children(func() {
+					ui.Column().Style(s.Grow(1), s.Gap(1), s.Align(s.Start)).Children(func() {
+						ui.Text(label).Style(s.FontSize(13.5), s.FontWeight(s.Medium), lobeBodyColor())
+						ui.Text(sub).Style(s.FontSize(11.5), lobeDescriptionColor())
+					})
+					if selected {
+						ui.Icon(lucide.Check()).Style(s.FontSize(15), theme.Style(func(tk *theme.Tokens) s.Attr {
+							return s.TextColor(tk.Primary)
+						}))
+					}
+				})
+				btn.OnClick(func() {
+					a.settingsCommit(st, func() { a.settings.language = option.SettingValue })
+				})
+			}
+		})
 	})
 }
 func (a *app) renderAPTVSettingsCache(st *settingsState) {
 	tr := st.tr
-	ui.DynamicOn(st.w.settings.opsRev.Get, func(uint64) {
+	// The key carries the actual stats: every ops tick re-reads them (they are
+	// memoized for settingsProbeTTL), but the group only rebuilds when a number
+	// really moved, so unrelated ticks never steal focus from these rows.
+	ui.DynamicOn(func() settingsCacheStatsKey {
+		_ = st.w.settings.opsRev.Get()
 		now := time.Now()
 		probes := st.probes
 		thumbFiles, thumbBytes, epgFiles, epgBytes := probes.cacheStats(now, a.previewMgr, a.epgMgr)
 		logoFiles, logoBytes := probes.logoCacheStats(now)
+		var entries strings.Builder
+		if a.epgMgr != nil {
+			list := probes.epgCacheEntries(now, a.epgMgr)
+			for i := 0; i < list.Len(); i++ {
+				ent := list.At(i)
+				entries.WriteString(ent.Key)
+				fmt.Fprintf(&entries, "\x00%d\x00%s\x00", ent.Size, ent.UpdatedAt.Format(time.RFC3339Nano))
+			}
+		}
+		return settingsCacheStatsKey{
+			ThumbFiles: thumbFiles, ThumbBytes: thumbBytes,
+			EPGFiles: epgFiles, EPGBytes: epgBytes,
+			LogoFiles: logoFiles, LogoBytes: logoBytes,
+			Entries: entries.String(),
+		}
+	}, func(key settingsCacheStatsKey) {
+		now := time.Now()
+		probes := st.probes
+		thumbFiles, thumbBytes, epgFiles, epgBytes := key.ThumbFiles, key.ThumbBytes, key.EPGFiles, key.EPGBytes
+		logoFiles, logoBytes := key.LogoFiles, key.LogoBytes
 		totalCacheBytes := thumbBytes + logoBytes + epgBytes
 
 		// Separate Preview Cache & Icon Cache cards matching real APTV (13-cache.png).
@@ -7582,6 +7646,21 @@ func (a *app) resetSettingsEPGURLDrafts() {
 	runtime.KeepAlive(a)
 }
 
+// settingsEPGURLResetGen reads the reset epoch Reset All and a settings backup
+// restore bump. project() compares it so the drafts are cleared even when the
+// committed URLs already match the restored defaults.
+func settingsEPGURLResetGen(a *app) uint64 {
+	if a == nil {
+		return 0
+	}
+	if gen, ok := settingsEPGURLResetGens.Load(weak.Make(a)); ok {
+		if v, ok := gen.(uint64); ok {
+			return v
+		}
+	}
+	return 0
+}
+
 func settingsEPGURLField(st *settingsState, key, labelKey string, draft *ui.Signal[string], apply func(*uiSettings, string)) {
 	tr := st.tr
 	label := st.trs(labelKey)
@@ -8086,11 +8165,13 @@ func (a *app) testUserProxyAsync(p model.UserProxy) {
 	if hostErr != nil || p.PortInt() <= 0 {
 		a.proxyTestErrors[p.ID] = true
 		a.proxyTestResults[p.ID] = tr("失败: 代理地址或端口无效")
+		a.publishUI(changeSettings)
 		return
 	}
 	if _, parseErr := source.ParseProxyURL(p.Type, p.URLString()); parseErr != nil {
 		a.proxyTestErrors[p.ID] = true
 		a.proxyTestResults[p.ID] = tr("失败: 代理地址或端口无效")
+		a.publishUI(changeSettings)
 		return
 	}
 	a.proxyTestGen[p.ID]++
@@ -8098,6 +8179,7 @@ func (a *app) testUserProxyAsync(p model.UserProxy) {
 	delete(a.proxyTestErrors, p.ID)
 	a.proxyTestResults[p.ID] = tr("测速中...")
 	if !a.hasDispatcher() {
+		a.publishUI(changeSettings)
 		return
 	}
 	a.proxyTesting[p.ID] = true
@@ -8470,10 +8552,13 @@ func (a *app) renderAPTVSettingsAdvanced(st *settingsState) {
 			a.syncSubtitleTranslator()
 		})
 		ui.Show(func() bool { return st.useCustomProxy.Get() && st.selectProxyID.Get() != "" }, func() {
-			ui.DynamicOn(st.proxyRev.Get, func(uint64) {
+			ui.DynamicOn(func() settingsProxySummaryKey {
+				return settingsProxySummaryKey{Rev: st.proxyRev.Get(), ID: st.selectProxyID.Get()}
+			}, func(key settingsProxySummaryKey) {
 				// A named line owns the address: show host:port read-only (never expose raw
-				// credentials in Settings text).
-				if p, ok := a.userProxyByID(st.selectProxyID.Peek()); ok {
+				// credentials in Settings text). The key carries the selected ID so a new
+				// pick immediately redraws this summary.
+				if p, ok := a.userProxyByID(key.ID); ok {
 					pType := normalizeUserProxyType(p.Type)
 					scheme := strings.ToLower(pType)
 					displayAddr := scheme + "://" + net.JoinHostPort(strings.Trim(strings.TrimSpace(p.Host), "[]"), strings.TrimSpace(p.Port))
@@ -8542,7 +8627,19 @@ func (a *app) renderAPTVSettingsAdvanced(st *settingsState) {
 		})
 
 		ui.DynamicOn(func() settingsProxyListKey {
-			return settingsProxyListKey{Rev: st.proxyRev.Get(), Ops: st.w.settings.opsRev.Get()}
+			_ = st.w.settings.opsRev.Get() // re-key on probe ticks without rebuilding on each
+			var results strings.Builder
+			for _, p := range a.userProxies {
+				results.WriteString(p.ID)
+				results.WriteByte(0)
+				results.WriteString(a.proxyTestResults[p.ID])
+				if a.proxyTestErrors[p.ID] {
+					results.WriteByte('1')
+				} else {
+					results.WriteByte('0')
+				}
+			}
+			return settingsProxyListKey{Rev: st.proxyRev.Get(), Results: results.String()}
 		}, func(settingsProxyListKey) {
 			for _, p := range a.userProxies {
 				proxy := p
@@ -8685,11 +8782,27 @@ func (a *app) renderAPTVSettingsAdvanced(st *settingsState) {
 	})
 }
 
-// settingsProxyListKey remakes the named-proxy rows when the list or a test
-// result (carried by the external publication epoch) changed.
+// settingsProxyListKey remakes the named-proxy rows only when the list or a
+// row's test result changed. The external publication epoch is read so probe
+// ticks re-evaluate the key, but it is not part of it: an unrelated ops tick
+// leaves the rows (and any focus inside them) alone.
 type settingsProxyListKey struct {
+	Rev     uint64
+	Results string
+}
+
+// settingsProxySummaryKey remakes the selected named line's host:port summary
+// when the proxy list or the current selection changes.
+type settingsProxySummaryKey struct {
 	Rev uint64
-	Ops uint64
+	ID  string
+}
+
+// settingsCacheStatsKey remakes the cache cards only when a stat really moved.
+type settingsCacheStatsKey struct {
+	ThumbFiles, EPGFiles, LogoFiles int
+	ThumbBytes, EPGBytes, LogoBytes int64
+	Entries                         string
 }
 
 // staticStrings returns an options function over a fixed list.
@@ -8799,18 +8912,22 @@ func (a *app) downloadASRModelAsync(target subtitle.ASRModelSpec, force bool) {
 	}
 	if target.Installed && !force {
 		a.asrDownloadMsg = tr("模型已安装：") + target.LocalPath
+		a.publishUI(changeSettings)
 		return
 	}
 	dlClient, err := a.asrDownloadHTTPClient()
 	if err != nil {
 		a.asrDownloadMsg = tr("代理配置错误：") + err.Error()
+		a.publishUI(changeSettings)
 		return
 	}
 	a.asrDownloading = true
-	a.publishUI(changeSettings)
 	a.setASRDownloadProgress(0, false)
 	a.setWindowProgress(winScopeSettings, 0, mygo.ProgressIndeterminate)
 	a.asrDownloadMsg = tr("正在下载并校验模型 ") + target.Name + "..."
+	// Publish after every status field is in place so the sheet's first frame
+	// shows the busy row with its message and spinner, never an empty state.
+	a.publishUI(changeSettings)
 	lang := a.settings.language
 	ctx, cancel := context.WithTimeout(a.baseContext(), 10*time.Minute)
 	handle := &asrDownloadHandle{
@@ -9060,28 +9177,16 @@ func (a *app) renderAPTVSettingsLab(st *settingsState) {
 		lobeSettingsRow(tr("分屏默认布局"), staticStr(""), false, func() {
 			// Toolbar order: 2 tiles, 1+3, 2x2, 3x2 and 3x3. splitLayoutLabels
 			// carries the same order as splitLayoutModes, so the picker can never
-			// drift from the toolbar switcher.
-			labels := make([]string, len(splitLayoutLabels))
-			for i := range splitLayoutLabels {
-				labels[i] = st.trs(splitLayoutLabels[i])
-			}
-			values := make([]string, 0, len(splitLayoutModes))
-			for _, mode := range splitLayoutModes {
-				values = append(values, mode)
-			}
-			cur := labels[0]
-			for i, v := range values {
-				if a.settings.splitLayoutMode == v {
-					cur = labels[i]
-					break
+			// drift from the toolbar switcher. Bound to the projected setting so
+			// Reset All and a backup restore move the picker with the model.
+			lobeSelectOptions(st.splitLayoutMode, func() []field.SelectOption {
+				opts := make([]field.SelectOption, 0, len(splitLayoutModes))
+				for i, mode := range splitLayoutModes {
+					opts = append(opts, field.SelectOption{Value: mode, Label: st.trs(splitLayoutLabels[i])})
 				}
-			}
-			selected := ui.NewSignal(cur)
-			lobeSelectString(selected, staticStrings(labels), 176, staticBool(false), func(label string) {
-				idx := slices.Index(labels, label)
-				if idx >= 0 {
-					a.settingsCommit(st, func() { a.settings.splitLayoutMode = values[idx] })
-				}
+				return opts
+			}, 176, staticBool(false), func(mode string) {
+				a.settingsCommit(st, func() { a.settings.splitLayoutMode = mode })
 			})
 		})
 		lobeSettingsRow(tr("多屏分屏"), tr("同时观看多个频道"), true, func() {
@@ -9152,7 +9257,6 @@ func settingsAppVersion() string {
 func (a *app) renderAPTVSettingsAbout(st *settingsState) {
 	c := ui.Current()
 	tr := st.tr
-	hasFFmpeg := st.probes.hasFFmpeg(time.Now())
 	version := "v" + settingsAppVersion()
 
 	// Centered Apple-native hero card: real app icon, wordmark, concise tagline, and version badge.
@@ -9218,19 +9322,21 @@ func (a *app) renderAPTVSettingsAbout(st *settingsState) {
 				a.publishUI(changeSettings)
 			})
 		})
-		diag := fmt.Sprintf(
-			"饼干TV (Cookie TV / binggantv) %s\nPlatform: %s/%s\nRuntime: %s\nEngine: %s (Preferred: %s)\nFFmpeg: %s\nLanguage: %s\nAppearance: %s",
-			version, runtime.GOOS, runtime.GOARCH, runtime.Version(),
-			aboutEngineLabel(), a.settings.defaultPlayer,
-			func() string {
-				if hasFFmpeg {
-					return "available"
-				}
-				return "not found"
-			}(), a.settings.language, a.settings.appearance,
-		)
 		lobeSettingsRow(tr("诊断信息"), tr("复制系统环境、播放引擎与版本信息用于反馈"), true, func() {
-			action.CopyButton(func() string { return diag }, action.CopyButtonProps{
+			// Built inside the copy callback so an async FFmpeg probe that lands
+			// after this pane was built is reflected in what gets copied.
+			action.CopyButton(func() string {
+				ffmpegState := "not found"
+				if st.probes.hasFFmpeg(time.Now()) {
+					ffmpegState = "available"
+				}
+				return fmt.Sprintf(
+					"饼干TV (Cookie TV / binggantv) %s\nPlatform: %s/%s\nRuntime: %s\nEngine: %s (Preferred: %s)\nFFmpeg: %s\nLanguage: %s\nAppearance: %s",
+					version, runtime.GOOS, runtime.GOARCH, runtime.Version(),
+					aboutEngineLabel(), a.settings.defaultPlayer,
+					ffmpegState, a.settings.language, a.settings.appearance,
+				)
+			}, action.CopyButtonProps{
 				Variant: action.ActionIconOutlined,
 				Size:    theme.Small,
 			})
@@ -9264,74 +9370,74 @@ func (a *app) renderAPTVSettingsAbout(st *settingsState) {
 
 // renderAboutInfoModals shows the About page's release notes and self-help FAQ
 // sheets. Widths are clamped to the window so they never clip on a narrow
-// Settings window.
+// Settings window. Both dialogs mount directly (DialogBase builds its panel
+// lazily): a backdrop/Escape dismissal only clears the open signal, and a
+// Watch inside a Show branch would be disposed with that same change before
+// it could mirror the dismissal into the app flags.
 func (a *app) renderAboutInfoModals(st *settingsState) {
 	tr := st.tr
+	lang := func() string { return string(st.w.appearance.resolvedLang.Peek()) }
 
-	ui.Show(st.w.settings.updateLogModalOpen.Get, func() {
+	lobeModalKeyed("modal-update-log", st.w.settings.updateLogModalOpen, func() {
+		a.updateLogModalOpen = false
+		a.publishUI(changeSettings)
+	}, func() {
 		version := settingsAppVersion()
 		scrollMax := st.scrollMaxAttr(420, 200, 160)
-		lobeModalKeyed("modal-update-log", st.w.settings.updateLogModalOpen, func() {
-			a.updateLogModalOpen = false
-			a.publishUI(changeSettings)
-		}, func() {
-			ui.Column().Style(st.sheetWidthAttr(560), s.Gap(12)).Children(func() {
-				lobeModalHeader(tr("更新日志"), staticBool(false), "updatelog-close", tr("完成"), func() {
-					a.updateLogModalOpen = false
-					st.w.settings.updateLogModalOpen.Set(false)
-					a.publishUI(changeSettings)
-				})
-				layout.ScrollArea(layout.ScrollAreaProps{}, func() {
-					ui.Column().Style(s.Width(s.Fill), s.Gap(8), s.Padding(0, 2, 4, 2)).Children(func() {
-						for i, release := range aboutReleases {
-							if i > 0 {
-								layout.Divider(layout.DividerProps{})
-							}
-							ui.Row().Key("updatelog-release-"+release.Version).Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
-								ui.Text("v"+release.Version).Style(s.FontSize(14), s.FontWeight(s.Semibold), lobeHeadingColor())
-								ui.Text(release.Date).Style(s.FontSize(11.5), lobeDescriptionColor())
-								if release.Version == version {
-									lobeTag(tr("当前版本"), display.TagInfo, display.TagFilled)
-								}
-							})
-							for _, line := range aboutReleaseNotesForLanguage(release, a.settings.language) {
-								ui.Text("• "+line).Style(s.FontSize(12.5), lobeBodyColor())
-							}
-						}
-					})
-				}).Style(s.Width(s.Fill), scrollMax)
+		ui.Column().Style(st.sheetWidthAttr(560), s.Gap(12)).Children(func() {
+			lobeModalHeader(tr("更新日志"), staticBool(false), "updatelog-close", tr("完成"), func() {
+				a.updateLogModalOpen = false
+				st.w.settings.updateLogModalOpen.Set(false)
+				a.publishUI(changeSettings)
 			})
+			layout.ScrollArea(layout.ScrollAreaProps{}, func() {
+				ui.Column().Style(s.Width(s.Fill), s.Gap(8), s.Padding(0, 2, 4, 2)).Children(func() {
+					for i, release := range aboutReleases {
+						if i > 0 {
+							layout.Divider(layout.DividerProps{})
+						}
+						ui.Row().Key("updatelog-release-"+release.Version).Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+							ui.Text("v"+release.Version).Style(s.FontSize(14), s.FontWeight(s.Semibold), lobeHeadingColor())
+							ui.Text(release.Date).Style(s.FontSize(11.5), lobeDescriptionColor())
+							if release.Version == version {
+								lobeTag(tr("当前版本"), display.TagInfo, display.TagFilled)
+							}
+						})
+						for _, line := range aboutReleaseNotesForLanguage(release, lang()) {
+							ui.Text("• "+line).Style(s.FontSize(12.5), lobeBodyColor())
+						}
+					}
+				})
+			}).Style(s.Width(s.Fill), scrollMax)
 		})
 	})
 
-	ui.Show(st.w.settings.faqModalOpen.Get, func() {
+	lobeModalKeyed("modal-faq", st.w.settings.faqModalOpen, func() {
+		a.faqModalOpen = false
+		a.publishUI(changeSettings)
+	}, func() {
 		scrollMax := st.scrollMaxAttr(420, 200, 160)
-		lobeModalKeyed("modal-faq", st.w.settings.faqModalOpen, func() {
-			a.faqModalOpen = false
-			a.publishUI(changeSettings)
-		}, func() {
-			ui.Column().Style(st.sheetWidthAttr(600), s.Gap(12)).Children(func() {
-				lobeModalHeader(tr("常见问题 (FAQ)"), staticBool(false), "faq-close", tr("完成"), func() {
-					a.faqModalOpen = false
-					st.w.settings.faqModalOpen.Set(false)
-					a.publishUI(changeSettings)
-				})
-				layout.ScrollArea(layout.ScrollAreaProps{}, func() {
-					ui.Column().Style(s.Width(s.Fill), s.Gap(12), s.Padding(0, 2, 4, 2)).Children(func() {
-						for _, qa := range [][2]string{
-							{"播放列表显示 0 个频道？", "检查订阅地址是否可访问，确认 UA / Referer 与源站要求一致，然后在「配置中心」重新刷新。"},
-							{"EPG 节目单为空？", "确认默认 EPG 地址可用；部分频道需要在频道设置中单独绑定节目单，刷新间隔过短也会被缓存限制。"},
-							{"DLNA 投屏找不到设备？", "确保电视与电脑在同一局域网，防火墙放行投屏端口；仍无法发现时改用「增强投屏」重试。"},
-							{"代理不生效？", "在「高级 › 代理」中填写 host:port 并先测速；系统代理与自定义代理只会生效一个。"},
-						} {
-							ui.Column().Style(s.Width(s.Fill), s.Gap(3)).Children(func() {
-								ui.Text(st.trs(qa[0])).Style(s.FontSize(13), s.FontWeight(s.Semibold), lobeHeadingColor())
-								ui.Text(st.trs(qa[1])).Style(s.FontSize(12), lobeDescriptionColor())
-							})
-						}
-					})
-				}).Style(s.Width(s.Fill), scrollMax)
+		ui.Column().Style(st.sheetWidthAttr(600), s.Gap(12)).Children(func() {
+			lobeModalHeader(tr("常见问题 (FAQ)"), staticBool(false), "faq-close", tr("完成"), func() {
+				a.faqModalOpen = false
+				st.w.settings.faqModalOpen.Set(false)
+				a.publishUI(changeSettings)
 			})
+			layout.ScrollArea(layout.ScrollAreaProps{}, func() {
+				ui.Column().Style(s.Width(s.Fill), s.Gap(12), s.Padding(0, 2, 4, 2)).Children(func() {
+					for _, qa := range [][2]string{
+						{"播放列表显示 0 个频道？", "检查订阅地址是否可访问，确认 UA / Referer 与源站要求一致，然后在「配置中心」重新刷新。"},
+						{"EPG 节目单为空？", "确认默认 EPG 地址可用；部分频道需要在频道设置中单独绑定节目单，刷新间隔过短也会被缓存限制。"},
+						{"DLNA 投屏找不到设备？", "确保电视与电脑在同一局域网，防火墙放行投屏端口；仍无法发现时改用「增强投屏」重试。"},
+						{"代理不生效？", "在「高级 › 代理」中填写 host:port 并先测速；系统代理与自定义代理只会生效一个。"},
+					} {
+						ui.Column().Style(s.Width(s.Fill), s.Gap(3)).Children(func() {
+							ui.Text(st.trs(qa[0])).Style(s.FontSize(13), s.FontWeight(s.Semibold), lobeHeadingColor())
+							ui.Text(st.trs(qa[1])).Style(s.FontSize(12), lobeDescriptionColor())
+						})
+					}
+				})
+			}).Style(s.Width(s.Fill), scrollMax)
 		})
 	})
 }
@@ -9342,127 +9448,134 @@ func (a *app) renderAboutInfoModals(st *settingsState) {
 // after the user confirms the target scope.
 func (a *app) renderBackupScopeModal(st *settingsState) {
 	tr := st.tr
-	ui.Show(st.backupScopeOpen.Get, func() {
+	// Mounted directly: the dialog builds its panel lazily, and a backdrop or
+	// Escape dismissal only clears the open signal. The same signal also closes
+	// the sheet when the app itself continues to the Replace confirmation, whose
+	// flow still needs the pending restore, so only the open flag and the action
+	// are mirrored here (the explicit close buttons clear the pending state).
+	lobeModalKeyed("modal-backup-scope", st.backupScopeOpen, func() {
+		st.a.backupScopeOpen = false
+		st.a.backupScopeAction = ""
+		st.a.publishUI(changeSettings)
+	}, func() {
 		isRestore := st.backupScopeRestore.Peek()
 		isMergeRestore := isRestore && st.backupScopeMerge.Peek()
 		counts := st.backupScopeCounts.Peek()
 		sel := st.backupScopeSel.Peek()
-		lobeModalKeyed("modal-backup-scope", st.backupScopeOpen, func() {
-			a.closeBackupScopeModal()
-			st.project()
-			a.publishUI(changeSettings)
-		}, func() {
-			ui.Column().Style(st.sheetWidthAttr(500), s.Gap(12)).Children(func() {
-				lobeModalHeader(tr("备份范围"), staticBool(false), "backup-scope-close", tr("关闭"), func() {
+		ui.Column().Style(st.sheetWidthAttr(500), s.Gap(12)).Children(func() {
+			lobeModalHeader(tr("备份范围"), staticBool(false), "backup-scope-close", tr("关闭"), func() {
+				a.closeBackupScopeModal()
+				st.backupScopeOpen.Set(false)
+				st.project()
+				a.publishUI(changeSettings)
+			})
+			ui.Text(tr("选择要导出或恢复的备份内容")).Style(s.FontSize(12), lobeDescriptionColor())
+			type scopeItem struct {
+				key     string
+				label   string
+				val     *ui.Signal[bool]
+				count   int
+				initial bool
+			}
+			// A merge restore disables sections the chosen file does not carry;
+			// the seed absorbs that so this build never writes a signal.
+			enabled := func(on bool, count int) bool {
+				return on && !(isMergeRestore && count == 0)
+			}
+			items := []scopeItem{
+				{"backup-scope-configs", "配置源", ui.NewSignal(enabled(sel.Configs, counts.Configs)), counts.Configs, enabled(sel.Configs, counts.Configs)},
+				{"backup-scope-favorites", "收藏", ui.NewSignal(enabled(sel.Favorites, counts.Favorites)), counts.Favorites, enabled(sel.Favorites, counts.Favorites)},
+				{"backup-scope-proxies", "命名代理", ui.NewSignal(enabled(sel.UserProxies, counts.UserProxies)), counts.UserProxies, enabled(sel.UserProxies, counts.UserProxies)},
+				{"backup-scope-prefs", "偏好设置", ui.NewSignal(enabled(sel.Settings, counts.Settings)), counts.Settings, enabled(sel.Settings, counts.Settings)},
+				{"backup-scope-calibrations", "音画同步校准", ui.NewSignal(enabled(sel.FusionCalibrations, counts.FusionCalibrations)), counts.FusionCalibrations, enabled(sel.FusionCalibrations, counts.FusionCalibrations)},
+				{"backup-scope-recent", "最近播放", ui.NewSignal(enabled(sel.RecentlyPlayed, counts.RecentlyPlayed)), counts.RecentlyPlayed, enabled(sel.RecentlyPlayed, counts.RecentlyPlayed)},
+				{"backup-scope-progress", "播放进度", ui.NewSignal(enabled(sel.PlaybackProgress, counts.PlaybackProgress)), counts.PlaybackProgress, enabled(sel.PlaybackProgress, counts.PlaybackProgress)},
+				{"backup-scope-bookmarks", "网页书签", ui.NewSignal(enabled(sel.BrowserBookmarks, counts.BrowserBookmarks)), counts.BrowserBookmarks, enabled(sel.BrowserBookmarks, counts.BrowserBookmarks)},
+			}
+			layout.Block(layout.BlockProps{Variant: layout.BlockOutlined}).Key("backup-scope-options").
+				Style(s.Width(s.Fill), theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusLG) }), s.Overflow(s.Clip)).
+				Children(func() {
+					layout.ScrollArea(layout.ScrollAreaProps{}, func() {
+						ui.Column().Style(s.Width(s.Fill)).Children(func() {
+							for i, it := range items {
+								item := it
+								desc := staticStr("")
+								if isRestore {
+									count := item.count
+									desc = func() string { return fmt.Sprintf(st.trs("%d 项"), count) }
+								}
+								disabled := isMergeRestore && item.count == 0
+								lobeSettingsSwitchRowDisabled(item.key, tr(item.label), desc, item.val, i > 0, staticBool(disabled), func(bool) {})
+							}
+						})
+					}).Style(s.Width(s.Fill), st.scrollMaxAttr(340, 240, 140))
+				})
+			anySelected := func() bool {
+				for i := range items {
+					if items[i].val.Get() {
+						return true
+					}
+				}
+				return false
+			}
+			ui.Show(func() bool { return !anySelected() }, func() {
+				ui.Text(tr("至少选择一项备份内容")).Style(s.FontSize(12), lobeErrorColor())
+			})
+			ui.Row().Key("backup-scope-actions").Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.End), s.Gap(8)).Children(func() {
+				action.Button(tr("取消"), action.ButtonProps{
+					Variant: action.Default,
+					Size:    theme.Small,
+				}).OnClick(func() {
 					a.closeBackupScopeModal()
 					st.backupScopeOpen.Set(false)
 					st.project()
 					a.publishUI(changeSettings)
 				})
-				ui.Text(tr("选择要导出或恢复的备份内容")).Style(s.FontSize(12), lobeDescriptionColor())
-				type scopeItem struct {
-					key     string
-					label   string
-					val     *ui.Signal[bool]
-					count   int
-					initial bool
-				}
-				// A merge restore disables sections the chosen file does not carry;
-				// the seed absorbs that so this build never writes a signal.
-				enabled := func(on bool, count int) bool {
-					return on && !(isMergeRestore && count == 0)
-				}
-				items := []scopeItem{
-					{"backup-scope-configs", "配置源", ui.NewSignal(enabled(sel.Configs, counts.Configs)), counts.Configs, enabled(sel.Configs, counts.Configs)},
-					{"backup-scope-favorites", "收藏", ui.NewSignal(enabled(sel.Favorites, counts.Favorites)), counts.Favorites, enabled(sel.Favorites, counts.Favorites)},
-					{"backup-scope-proxies", "命名代理", ui.NewSignal(enabled(sel.UserProxies, counts.UserProxies)), counts.UserProxies, enabled(sel.UserProxies, counts.UserProxies)},
-					{"backup-scope-prefs", "偏好设置", ui.NewSignal(enabled(sel.Settings, counts.Settings)), counts.Settings, enabled(sel.Settings, counts.Settings)},
-					{"backup-scope-calibrations", "音画同步校准", ui.NewSignal(enabled(sel.FusionCalibrations, counts.FusionCalibrations)), counts.FusionCalibrations, enabled(sel.FusionCalibrations, counts.FusionCalibrations)},
-					{"backup-scope-recent", "最近播放", ui.NewSignal(enabled(sel.RecentlyPlayed, counts.RecentlyPlayed)), counts.RecentlyPlayed, enabled(sel.RecentlyPlayed, counts.RecentlyPlayed)},
-					{"backup-scope-progress", "播放进度", ui.NewSignal(enabled(sel.PlaybackProgress, counts.PlaybackProgress)), counts.PlaybackProgress, enabled(sel.PlaybackProgress, counts.PlaybackProgress)},
-					{"backup-scope-bookmarks", "网页书签", ui.NewSignal(enabled(sel.BrowserBookmarks, counts.BrowserBookmarks)), counts.BrowserBookmarks, enabled(sel.BrowserBookmarks, counts.BrowserBookmarks)},
-				}
-				layout.Block(layout.BlockProps{Variant: layout.BlockOutlined}).Key("backup-scope-options").
-					Style(s.Width(s.Fill), theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusLG) }), s.Overflow(s.Clip)).
-					Children(func() {
-						layout.ScrollArea(layout.ScrollAreaProps{}, func() {
-							ui.Column().Style(s.Width(s.Fill)).Children(func() {
-								for i, it := range items {
-									item := it
-									desc := staticStr("")
-									if isRestore {
-										count := item.count
-										desc = func() string { return fmt.Sprintf(st.trs("%d 项"), count) }
-									}
-									disabled := isMergeRestore && item.count == 0
-									lobeSettingsSwitchRowDisabled(item.key, tr(item.label), desc, item.val, i > 0, staticBool(disabled), func(bool) {})
-								}
-							})
-						}).Style(s.Width(s.Fill), st.scrollMaxAttr(340, 240, 140))
-					})
-				anySelected := func() bool {
-					for i := range items {
-						if items[i].val.Get() {
-							return true
-						}
-					}
-					return false
-				}
-				ui.Show(func() bool { return !anySelected() }, func() {
-					ui.Text(tr("至少选择一项备份内容")).Style(s.FontSize(12), lobeErrorColor())
-				})
-				ui.Row().Key("backup-scope-actions").Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.End), s.Gap(8)).Children(func() {
-					action.Button(tr("取消"), action.ButtonProps{
-						Variant: action.Default,
-						Size:    theme.Small,
-					}).OnClick(func() {
+				action.Button(tr("继续"), action.ButtonProps{
+					Variant: action.Filled,
+					Size:    theme.Small,
+				}).Disabled(func() bool { return !anySelected() }).OnClick(func() {
+					chosen := store.BackupSelection{}
+					chosen.Configs = items[0].val.Peek()
+					chosen.Favorites = items[1].val.Peek()
+					chosen.UserProxies = items[2].val.Peek()
+					chosen.Settings = items[3].val.Peek()
+					chosen.FusionCalibrations = items[4].val.Peek()
+					chosen.RecentlyPlayed = items[5].val.Peek()
+					chosen.PlaybackProgress = items[6].val.Peek()
+					chosen.BrowserBookmarks = items[7].val.Peek()
+					// Persist the kept-checked scope before the flow branches: the
+					// Replace confirmation reads effectiveBackupSelection, so it must
+					// restore only what the user left checked here.
+					a.backupScopeSel = chosen
+					act := a.backupScopeAction
+					switch act {
+					case "export":
 						a.closeBackupScopeModal()
 						st.backupScopeOpen.Set(false)
-						st.project()
-						a.publishUI(changeSettings)
-					})
-					action.Button(tr("继续"), action.ButtonProps{
-						Variant: action.Filled,
-						Size:    theme.Small,
-					}).Disabled(func() bool { return !anySelected() }).OnClick(func() {
-						chosen := store.BackupSelection{}
-						chosen.Configs = items[0].val.Peek()
-						chosen.Favorites = items[1].val.Peek()
-						chosen.UserProxies = items[2].val.Peek()
-						chosen.Settings = items[3].val.Peek()
-						chosen.FusionCalibrations = items[4].val.Peek()
-						chosen.RecentlyPlayed = items[5].val.Peek()
-						chosen.PlaybackProgress = items[6].val.Peek()
-						chosen.BrowserBookmarks = items[7].val.Peek()
-						act := a.backupScopeAction
-						switch act {
-						case "export":
+						a.exportBackupDialogAsyncWithSelection(chosen)
+					case "restore":
+						if a.backupScopePendingMode == store.BackupRestoreReplace {
+							// Keep pending path & selection alive until the Replace confirmation resolves.
+							a.backupScopeOpen = false
+							a.backupScopeAction = ""
+							a.backupReplaceConfirmOpen = true
+						} else {
+							path := a.backupScopePendingPath
 							a.closeBackupScopeModal()
 							st.backupScopeOpen.Set(false)
-							a.exportBackupDialogAsyncWithSelection(chosen)
-						case "restore":
-							if a.backupScopePendingMode == store.BackupRestoreReplace {
-								// Keep pending path & selection alive until the Replace confirmation resolves.
-								a.backupScopeOpen = false
-								a.backupScopeAction = ""
-								a.backupReplaceConfirmOpen = true
-							} else {
-								path := a.backupScopePendingPath
-								a.closeBackupScopeModal()
-								st.backupScopeOpen.Set(false)
-								if path != "" {
-									if a.store == nil {
-										a.setNotice(st.trs("恢复备份失败：数据存储未初始化"), true)
-									} else if !a.backupBusy {
-										a.backupBusy = true
-										a.importBackupFromPathAsync(a.store, path, store.BackupRestoreMerge, a.settings.language, chosen)
-									}
+							if path != "" {
+								if a.store == nil {
+									a.setNotice(st.trs("恢复备份失败：数据存储未初始化"), true)
+								} else if !a.backupBusy {
+									a.backupBusy = true
+									a.importBackupFromPathAsync(a.store, path, store.BackupRestoreMerge, a.settings.language, chosen)
 								}
 							}
 						}
-						st.project()
-						a.publishUI(changeSettings)
-					})
+					}
+					st.project()
+					a.publishUI(changeSettings)
 				})
 			})
 		})
@@ -9472,6 +9585,23 @@ func (a *app) renderBackupScopeModal(st *settingsState) {
 // renderSettingsSubSheets renders APTV-style dedicated modal sheets for 标签栏, 语音识别模型,
 // 字幕样式 (with live bilingual preview), 翻译服务配置, and 添加/编辑代理.
 func (a *app) renderSettingsSubSheets(st *settingsState) {
+	// A backdrop or Escape dismissal clears the dialog's own open signal, which
+	// disposes the Show branch below together with the Watch inside
+	// lobeModalKeyed. Mirror the close into the model here, outside the Show, so
+	// no later changeSettings tick resurrects the sheet. The ASR download keeps
+	// its sheet: the lock holds against a stray dismissal without a flash.
+	watchSettingsConfirmDismissal(st.sheetOpen, func() {
+		app := st.a
+		if app.settingsSubSheet == "" {
+			return
+		}
+		if app.settingsSubSheet == "asr" && app.asrDownloading {
+			st.sheetOpen.Set(true)
+			return
+		}
+		app.closeSettingsSubSheetState(app.settingsSubSheet)
+		app.publishUI(changeSettings)
+	})
 	ui.Show(func() bool { return st.sheetOpen.Get() && st.proxyDeleteID.Get() == "" }, func() {
 		dismiss := func() {
 			if st.a.settingsSubSheet == "asr" && st.a.asrDownloading {
@@ -9503,13 +9633,15 @@ func (a *app) renderSettingsSubSheets(st *settingsState) {
 	})
 }
 
-// settingsTabKey remakes the 标签栏 sheet when a tab visibility switch changes.
+// settingsTabKey remakes the 标签栏 sheet when a tab visibility switch or the
+// projected default tab changes.
 type settingsTabKey struct {
 	Channel  bool
 	Favorite bool
 	Config   bool
 	Search   bool
 	Recent   bool
+	Default  string
 }
 
 func (a *app) renderAPTVSettingsShortcuts(st *settingsState) {
@@ -9702,6 +9834,7 @@ func (a *app) renderSettingsTabbarSheet(st *settingsState) {
 						Config:   st.showConfigTab.Get(),
 						Search:   st.showSearchTab.Get(),
 						Recent:   st.showRecently.Get(),
+						Default:  st.defaultTab.Get(),
 					}
 				}, func(key settingsTabKey) {
 					visibleDefaultTabs := make([]string, 0, 4)
@@ -9726,18 +9859,23 @@ func (a *app) renderSettingsTabbarSheet(st *settingsState) {
 						visibleDefaultTabs = []string{st.trs("频道")}
 						visibleValues = []string{"频道"}
 					}
-					cur := st.trs(a.settings.defaultTab)
-					if slices.Index(visibleDefaultTabs, cur) < 0 {
-						cur = visibleDefaultTabs[0]
+					// The stored default can name a tab hidden by a switch in this same
+					// sheet: keep it in the option list so the trigger still shows a
+					// label, and bind the picker to the projected signal so Reset All
+					// and a backup restore move it with the model.
+					if key.Default != "" && slices.Index(visibleValues, key.Default) < 0 {
+						visibleDefaultTabs = append([]string{st.trs(key.Default)}, visibleDefaultTabs...)
+						visibleValues = append([]string{key.Default}, visibleValues...)
 					}
-					selected := ui.NewSignal(cur)
 					lobeSettingsRow(tr("默认启动标签页"), tr("打开应用时默认进入的侧边栏页面"), false, func() {
-						lobeSelectString(selected, staticStrings(visibleDefaultTabs), 144, staticBool(false), func(label string) {
-							idx := slices.Index(visibleDefaultTabs, label)
-							if idx < 0 || idx >= len(visibleValues) {
-								return
+						lobeSelectOptions(st.defaultTab, func() []field.SelectOption {
+							opts := make([]field.SelectOption, 0, len(visibleValues))
+							for i, v := range visibleValues {
+								opts = append(opts, field.SelectOption{Value: v, Label: visibleDefaultTabs[i]})
 							}
-							a.settingsCommit(st, func() { a.settings.defaultTab = visibleValues[idx] })
+							return opts
+						}, 144, staticBool(false), func(v string) {
+							a.settingsCommit(st, func() { a.settings.defaultTab = v })
 						})
 					})
 					lobeSettingsSwitchRow("set-show-recent", tr("显示最近播放"), tr("在侧边栏中显示最近观看的频道记录"), st.showRecently, true, func(v bool) {
@@ -9793,16 +9931,24 @@ func (a *app) renderSettingsTabbarSheet(st *settingsState) {
 	})
 }
 
+// settingsASRListKey remakes the ASR model rows when the catalog/probe epoch
+// changes or the selected model moves (a commit that suppresses the ops bump).
+type settingsASRListKey struct {
+	Ops   uint64
+	Model string
+}
+
 func (a *app) renderSettingsASRSheet(st *settingsState) {
 	tr := st.tr
-	dismissLocked := st.asrDownloading.Peek()
 	ui.Column().Style(st.sheetWidthAttr(540), s.Gap(12)).Children(func() {
 		header := ui.Column()
 		header.Style(s.Width(s.Fill), s.Gap(12))
-		header.Disabled(dismissLocked)
+		// Reactive, not a frozen Peek: the lock follows the download from the
+		// first progress callback through its completion dispatch.
+		header.Disabled(func() bool { return st.asrDownloading.Get() })
 		header.Children(func() {
 			lobeModalHeader(tr("语音识别模型"), func() bool { return st.asrDownloading.Get() }, "sub-asr-close", tr("完成"), func() {
-				if dismissLocked {
+				if st.asrDownloading.Peek() {
 					return
 				}
 				st.closeSubSheet()
@@ -9824,23 +9970,33 @@ func (a *app) renderSettingsASRSheet(st *settingsState) {
 					})
 				})
 				ui.Show(func() bool { return st.asrDownloading.Get() }, func() {
-					feedback.Progress(func() float64 {
-						pct := st.asrProgress.Get()
-						if !st.asrProgressKnown.Get() && pct <= 0 {
-							return 15
-						}
-						return pct
-					}, feedback.ProgressProps{
-						Status:   feedback.ProgressActive,
-						Size:     theme.Middle,
-						ShowInfo: st.asrProgressKnown.Peek(),
+					// ShowInfo is a plain bool on the progress; key a small DynamicOn on
+					// the known flag so the percentage appears the moment the server
+					// reports a total, instead of staying frozen at the sheet's mount.
+					ui.DynamicOn(st.asrProgressKnown.Get, func(known bool) {
+						feedback.Progress(func() float64 {
+							pct := st.asrProgress.Get()
+							if !known && pct <= 0 {
+								return 15
+							}
+							return pct
+						}, feedback.ProgressProps{
+							Status:   feedback.ProgressActive,
+							Size:     theme.Middle,
+							ShowInfo: known,
+						})
 					})
 				})
 			})
 		})
 		layout.ScrollArea(layout.ScrollAreaProps{}, func() {
 			lobeSettingsGroup(staticStr(""), func() {
-				ui.DynamicOn(st.w.settings.opsRev.Get, func(uint64) {
+				// 选用 commits through settingsCommit, whose projection suppresses the
+				// ops bump; keying on the projected model name as well keeps the
+				// 使用中 / 选用 badges in step with the choice immediately.
+				ui.DynamicOn(func() settingsASRListKey {
+					return settingsASRListKey{Ops: st.w.settings.opsRev.Get(), Model: st.asrModelName.Get()}
+				}, func(settingsASRListKey) {
 					models := st.probes.asrModels(time.Now(), asrCatalogRev.Load())
 					punct := st.probes.punctuationModel(time.Now(), asrCatalogRev.Load())
 					asrDeleteBusy := a.asrDeleteRunning()
@@ -10115,10 +10271,10 @@ func (a *app) renderSettingsSubtitleStyleSheet(st *settingsState) {
 	bgColors := [][2]string{{"黑色", "#000000"}, {"深灰", "#1F2937"}, {"深蓝", "#0F172A"}}
 	outlineColors := [][2]string{{"黑色", "#000000"}, {"白色", "#FFFFFF"}, {"深灰", "#374151"}}
 	// The preview is a window-sized mock, so its type stays legible at 44pt even when the
-	// real fullscreen size is larger; the note below says so (APTV Ch. 8.2).
+	// real fullscreen size is larger; the note below says so (APTV Ch. 8.2). Both the
+	// note and the clamped preview follow the size signals, so editing past 44pt
+	// toggles the warning without remounting the sheet.
 	const previewMaxFont float64 = 44
-	mainSz, origSz := st.subMainSize.Peek(), st.subOrigSize.Peek()
-	clampedPreview := mainSz > previewMaxFont || origSz > previewMaxFont
 	original := "Breaking news live tonight"
 	if i18n.ResolveLanguage(st.w.appearance.language.Peek()) == i18n.LangEn {
 		original = "今晚直播突发新闻"
@@ -10147,9 +10303,11 @@ func (a *app) renderSettingsSubtitleStyleSheet(st *settingsState) {
 		).Children(func() {
 			a.renderSettingsSubtitlePreview(st, original, st.trs("今晚直播突发新闻"), false)
 		})
-		if clampedPreview {
+		ui.Show(func() bool {
+			return st.subMainSize.Get() > previewMaxFont || st.subOrigSize.Get() > previewMaxFont
+		}, func() {
 			ui.Text(tr("预览字号上限 44pt，全屏播放时按实际字号渲染")).Style(s.FontSize(11), lobeDescriptionColor())
-		}
+		})
 		layout.ScrollArea(layout.ScrollAreaProps{}, func() {
 			ui.Column().Style(s.Width(s.Fill), s.Padding(0, 0, 2, 0)).Children(func() {
 				lobeSettingsGroup(staticStr(""), func() {
