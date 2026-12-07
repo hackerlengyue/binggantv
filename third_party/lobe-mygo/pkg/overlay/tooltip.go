@@ -121,17 +121,25 @@ func Tooltip[L ui.StringValue](anchor ui.Element, text L, p TooltipProps) {
 	c := ui.Current()
 	read := stringValue(text)
 
-	// Capture the theme active at mount time (which includes any enclosing ui.Themed scope),
-	// and follow window theme changes only when the window theme itself changes afterward.
+	// Capture the theme active at mount time (which includes any enclosing ui.Themed scope).
+	// On the first posted callback (outside any Themed build scope), compare with the window
+	// theme so window dark-mode switches do not clobber a scoped Themed subtree's TooltipDelay.
 	mountTheme := c.Theme()
 	activeTheme := mountTheme
+	isScoped := false
+	c.Post(func() {
+		if c.Theme() != mountTheme {
+			isScoped = true
+		}
+	})
 	ui.Watch(c.Theme, func(t, _ *ui.Theme) {
-		if t != nil && t != mountTheme {
+		if !isScoped && t != nil && t != mountTheme {
 			activeTheme = t
 		}
 	})
 
 	armed := ui.NewSignal(false)
+	handedOff := ui.NewSignal(false)
 	visible := ui.NewMemo(func() bool {
 		return armed.Get() && read() != ""
 	})
@@ -150,6 +158,7 @@ func Tooltip[L ui.StringValue](anchor ui.Element, text L, p TooltipProps) {
 	handle = &tipHandle{
 		deactivate: func() {
 			cancelTimer()
+			handedOff.Set(true)
 			if armed.Peek() {
 				armed.Set(false)
 			}
@@ -181,6 +190,7 @@ func Tooltip[L ui.StringValue](anchor ui.Element, text L, p TooltipProps) {
 	}
 	arm := func() {
 		cancelTimer()
+		handedOff.Set(false)
 		if !armed.Peek() {
 			armed.Set(true)
 		}
@@ -211,8 +221,10 @@ func Tooltip[L ui.StringValue](anchor ui.Element, text L, p TooltipProps) {
 	anchor.OnHover(func(in bool) {
 		hovering = in
 		if !in {
+			// Always clear dismissed when the pointer leaves so re-entering can show the tip
+			// again even if keyboard focus remained on the anchor after a click.
+			dismissed = false
 			if !focused {
-				dismissed = false
 				hide()
 			}
 			return
@@ -264,7 +276,12 @@ func Tooltip[L ui.StringValue](anchor ui.Element, text L, p TooltipProps) {
 				Style(
 					s.Padding(4, 8),
 					s.MaxWidth(320),
-					motion.Toward(motion.Tooltip(), p.Placement.side()).Attr(),
+					s.Dynamic(func() s.Attr {
+						if handedOff.Get() {
+							return s.Attr{}
+						}
+						return motion.Toward(motion.Tooltip(), p.Placement.side()).Attr()
+					}),
 					theme.Style(func(tk *theme.Tokens) s.Attr {
 						return s.Of(
 							s.Radius(tk.BorderRadiusSM),

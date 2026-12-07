@@ -226,3 +226,52 @@ func TestTooltipRespectsScopedThemeDelay(t *testing.T) {
 		t.Fatal("tip did not appear after scoped 2s TooltipDelay elapsed")
 	}
 }
+
+func TestTooltipDismissedByClickReappearsOnPointerReentry(t *testing.T) {
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		b := ui.ButtonBase().Style(s.Padding(6, 12)).Children(func() { ui.Text("Save") })
+		Tooltip(b, "Save tip", TooltipProps{})
+	}), 400, 300)
+	tt.Key(0, ui.KeyTab)
+	tt.Advance(time.Second)
+	if !tt.HasText("Save tip") {
+		t.Fatal("tip did not show on focus")
+	}
+	if err := tt.Click("Save"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Advance(time.Second)
+	if tt.HasText("Save tip") {
+		t.Fatal("tip did not dismiss on click")
+	}
+	tt.MoveTo(ui.Point{X: 5, Y: 5})
+	tt.Frame()
+	r, _ := tt.Find("Save")
+	tt.MoveTo(ui.Point{X: r.X + r.W/2, Y: r.Y + r.H/2})
+	tt.Advance(time.Second)
+	if !tt.HasText("Save tip") {
+		t.Fatal("dismissed tip stayed hidden on pointer re-entry")
+	}
+}
+
+func TestTooltipScopedDelaySurvivesWindowDarkSwitch(t *testing.T) {
+	scoped := *ui.LightTheme()
+	scoped.TooltipDelay = 2 * time.Second
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		ui.Themed(&scoped).Children(func() {
+			anchor := ui.Box().Style(s.Width(80), s.Height(32), s.Background(s.RGB(200, 200, 200)))
+			Tooltip(anchor, "Slow scoped", TooltipProps{})
+		})
+	}), 400, 300)
+	tt.SetDark(true)
+	tt.Frame()
+	tt.MoveTo(ui.Point{X: 200, Y: 150})
+	tt.Advance(time.Second)
+	if tt.HasText("Slow scoped") {
+		t.Fatal("scoped 2s delay lost after SetDark(true)")
+	}
+	tt.Advance(1200 * time.Millisecond)
+	if !tt.HasText("Slow scoped") {
+		t.Fatal("tip did not appear after 2s scoped delay")
+	}
+}

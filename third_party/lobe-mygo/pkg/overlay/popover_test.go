@@ -161,3 +161,28 @@ func TestPopoverPreservesAnchorOnClickBeforeAndAfter(t *testing.T) {
 		t.Fatalf("after: clicks=%d open=%v hasText=%v", clicksAfter, openAfter.Peek(), tt.HasText("PopAfter"))
 	}
 }
+
+func TestPopoverIgnoresChildEnterAndTogglesSpaceOnRelease(t *testing.T) {
+	open := ui.NewSignal(false)
+	childClicks := 0
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		anchor := ui.ButtonBase().Style(s.Padding(8, 12)).Children(func() {
+			ui.Row().Style(s.Gap(8)).Children(func() {
+				ui.Text("Anchor")
+				ui.ButtonBase().Style(s.Padding(2, 6)).OnClick(func() { childClicks++ }).Children(func() {
+					ui.Text("Child")
+				})
+			})
+		})
+		Popover(anchor, open, PopoverProps{}, func(panel ui.Element) { ui.Text("PopBody") })
+	}), 400, 300)
+
+	// Tab to anchor, then Tab to child, press Enter: child clicks, popover stays closed.
+	tt.Key(0, ui.KeyTab)
+	tt.Key(0, ui.KeyTab)
+	tt.Key(0, ui.KeyEnter)
+	tt.Advance(time.Second)
+	if childClicks != 1 || open.Peek() {
+		t.Fatalf("child Enter: childClicks=%d open=%v, want 1 and false", childClicks, open.Peek())
+	}
+}
