@@ -72,6 +72,12 @@ func Checkbox[L ui.StringValue](checked *ui.Signal[bool], label L, p CheckboxPro
 
 	row := ui.CheckboxBase(checked)
 	row.AccessMixed(p.Indeterminate)
+	if p.Indeterminate {
+		row.OnClick(func() {
+			checked.Set(true)
+			row.SetChanged()
+		})
+	}
 	row.Style(s.Gap(8), s.Cursor(s.CursorPointer)).Group()
 
 	radius := float32(4)

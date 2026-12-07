@@ -92,11 +92,27 @@ func Rate(value *ui.Signal[float64], p RateProps) ui.Element {
 	root.OnHover(over.Set)
 	root.OnPointerMove(func(x, _ float32) { hoverX.Set(x) })
 	if !p.Disabled {
+		rootSize := root.Size()
+		pressed := false
 		root.OnPointer(func(ev ui.PointerEvent) {
-			if ev.Kind != ui.PointerPress || ev.Button != 0 {
+			if ev.Button != 0 {
 				return
 			}
-			value.Set(at(ev.X))
+			switch ev.Kind {
+			case ui.PointerPress:
+				pressed = true
+			case ui.PointerCancel:
+				pressed = false
+			case ui.PointerRelease:
+				if !pressed {
+					return
+				}
+				pressed = false
+				sz := rootSize.Peek()
+				if ev.X >= 0 && ev.Y >= 0 && ev.X <= sz.Width && ev.Y <= sz.Height {
+					value.Set(at(ev.X))
+				}
+			}
 		})
 		for _, k := range []struct {
 			key ui.Key

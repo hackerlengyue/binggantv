@@ -166,7 +166,7 @@ func customPicker(value *ui.Signal[s.Color], p ColorSwatchesProps, size float32,
 				s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
 				s.Background(func() s.Color { return value.Get() }),
 			).IgnoreInput(true)
-			ui.Row().Style(
+			ui.Box().Style(
 				s.Position(s.Absolute),
 				s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
 				s.Align(s.Center),
@@ -179,6 +179,13 @@ func customPicker(value *ui.Signal[s.Color], p ColorSwatchesProps, size float32,
 					}),
 					s.GroupHover(s.Opacity(0)),
 				)
+			})
+			ui.Box().Style(
+				s.Position(s.Absolute),
+				s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
+				s.Align(s.Center),
+				s.Justify(s.Center),
+			).IgnoreInput(true).Children(func() {
 				ui.Icon(lucide.Pencil()).Style(
 					s.FontSize(12),
 					s.Opacity(0),

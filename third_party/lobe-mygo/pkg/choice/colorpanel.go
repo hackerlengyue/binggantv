@@ -337,8 +337,14 @@ func compare(value, original *ui.Signal[s.Color], alpha bool) {
 
 func colorInputs(value *ui.Signal[s.Color], st *ui.Signal[pickerState], alpha *ui.Signal[float64], hasAlpha bool) {
 	hex := ui.NewSignal(formatHex(value.Peek()))
+	hexDirty := false
 	var hexIn *ui.TextInputElement
 	commitHex := func() {
+		if !hexDirty {
+			hex.Set(formatHex(value.Peek()))
+			return
+		}
+		hexDirty = false
 		text := hex.Peek()
 		if col, ok := parseHex(text); ok {
 			if len(strings.TrimPrefix(strings.TrimSpace(text), "#")) <= 6 && hasAlpha {
@@ -350,8 +356,14 @@ func colorInputs(value *ui.Signal[s.Color], st *ui.Signal[pickerState], alpha *u
 	}
 
 	alphaText := ui.NewSignal(strconv.Itoa(int(float32(value.Peek().A)/255*100 + 0.5)))
+	alphaDirty := false
 	var alphaIn *ui.TextInputElement
 	commitAlpha := func() {
+		if !alphaDirty {
+			alphaText.Set(strconv.Itoa(int(float32(value.Peek().A)/255*100 + 0.5)))
+			return
+		}
+		alphaDirty = false
 		if n, err := strconv.Atoi(strings.TrimSuffix(strings.TrimSpace(alphaText.Peek()), "%")); err == nil {
 			h := st.Peek().hsv
 			h.a = clamp01(float32(n) / 100)
@@ -361,10 +373,21 @@ func colorInputs(value *ui.Signal[s.Color], st *ui.Signal[pickerState], alpha *u
 		alphaText.Set(strconv.Itoa(int(float32(value.Peek().A)/255*100 + 0.5)))
 	}
 
+	// Commit pending edits if the popover dismisses and unmounts before blur runs.
+	ui.OnCleanup(func() {
+		if hexDirty {
+			commitHex()
+		}
+		if alphaDirty {
+			commitAlpha()
+		}
+	})
+
 	ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
 		ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 			hexIn = field.Input(hex, field.InputProps{Size: theme.Small})
 			hexIn.Label("Hex")
+			hexIn.OnChange(func() { hexDirty = true })
 			hexIn.OnSubmit(commitHex)
 			hexIn.OnFocus(func(focused bool) {
 				if !focused {
@@ -379,6 +402,7 @@ func colorInputs(value *ui.Signal[s.Color], st *ui.Signal[pickerState], alpha *u
 		ui.Box().Style(s.Width(52), s.NoShrink(true)).Children(func() {
 			alphaIn = field.Input(alphaText, field.InputProps{Size: theme.Small})
 			alphaIn.Label(l10n.Bind("colorAlphaPercent"))
+			alphaIn.OnChange(func() { alphaDirty = true })
 			alphaIn.OnSubmit(commitAlpha)
 			alphaIn.OnFocus(func(focused bool) {
 				if !focused {
@@ -390,10 +414,10 @@ func colorInputs(value *ui.Signal[s.Color], st *ui.Signal[pickerState], alpha *u
 	})
 
 	ui.Watch(value.Get, func(v, _ s.Color) {
-		if hexIn != nil && !hexIn.Focused() {
+		if !hexDirty {
 			hex.Set(formatHex(v))
 		}
-		if alphaIn != nil && !alphaIn.Focused() {
+		if !alphaDirty {
 			alphaText.Set(strconv.Itoa(int(float32(v.A)/255*100 + 0.5)))
 		}
 	})
