@@ -28,7 +28,8 @@ type SkeletonProps struct {
 
 // Skeleton holds the place of content that is loading.
 func Skeleton(p SkeletonProps) ui.Element {
-	tokens := theme.Of
+	c := ui.Current()
+	tokens := func() *theme.Tokens { return theme.TokensOf(c) }
 	e := ui.Box()
 	e.Style(s.NoShrink(true))
 	e.Unselectable()
@@ -91,7 +92,8 @@ type SkeletonTextProps struct {
 
 // SkeletonText holds the place of a paragraph that is loading: lines as tall as its text.
 func SkeletonText(p SkeletonTextProps) ui.Element {
-	tokens := theme.Of
+	c := ui.Current()
+	tokens := func() *theme.Tokens { return theme.TokensOf(c) }
 	font := func() float32 {
 		if p.FontSize > 0 {
 			return p.FontSize

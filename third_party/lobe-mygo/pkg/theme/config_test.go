@@ -115,15 +115,17 @@ func TestStyleFollowsWindowAppearanceAndTokensForHandlesInactiveDraw(t *testing.
 		return style.RGB(p.R, p.G, p.B)
 	}
 
-	// Style follows window dark/light appearance via Of().
+	// Style can be prepared before any window exists and still follows
+	// window appearance once applied inside a view.
+	preBuilt := Style(func(tk *Tokens) style.Attr {
+		return style.Background(tk.Primary)
+	})
 	tt := ui.NewTester(func() {
 		cfg.Apply()
 		ui.Box().Style(
 			style.Width(40),
 			style.Height(40),
-			Style(func(tk *Tokens) style.Attr {
-				return style.Background(tk.Primary)
-			}),
+			preBuilt,
 		)
 	}, 100, 100)
 	if got := pxAt(tt); got != style.RGB(240, 32, 0) {
@@ -132,6 +134,23 @@ func TestStyleFollowsWindowAppearanceAndTokensForHandlesInactiveDraw(t *testing.
 	tt.SetDark(true)
 	if got := pxAt(tt); got != style.RGB(0, 64, 240) {
 		t.Fatalf("dark pixel = %+v, want blue", got)
+	}
+
+	// Reusing the same prebuilt Style attribute in a second window with a
+	// different Config must use the second window's theme, not the first.
+	greenL, greenD := *Light(), *Dark()
+	greenL.Primary = style.RGB(0, 180, 64)
+	greenCfg := NewConfig(greenL, greenD)
+	ttSecond := ui.NewTester(func() {
+		greenCfg.Apply()
+		ui.Box().Style(
+			style.Width(40),
+			style.Height(40),
+			preBuilt,
+		)
+	}, 100, 100)
+	if got := pxAt(ttSecond); got != style.RGB(0, 180, 64) {
+		t.Fatalf("second window pixel = %+v, want green", got)
 	}
 
 	// Custom Draw using TokensFor(p.Theme()) keeps brand Primary while the

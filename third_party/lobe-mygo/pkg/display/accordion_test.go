@@ -82,6 +82,20 @@ func TestAccordionPanelAnimatesOpen(t *testing.T) {
 	}
 }
 
+func TestAccordionSinglePreservesOutsideAndProgrammaticKeys(t *testing.T) {
+	open := ui.NewSet("a", "outside")
+	tt := accordionTester(t, open, AccordionProps{Single: true})
+	tt.Click("Security")
+	if !open.PeekHas("b") || open.PeekHas("a") || !open.PeekHas("outside") {
+		t.Fatalf("single click overwrote outside key: a=%v b=%v outside=%v", open.PeekHas("a"), open.PeekHas("b"), open.PeekHas("outside"))
+	}
+	open.Replace("a", "b")
+	tt.Frame()
+	if !open.PeekHas("a") || !open.PeekHas("b") {
+		t.Fatalf("programmatic open.Replace(a,b) rewritten: a=%v b=%v", open.PeekHas("a"), open.PeekHas("b"))
+	}
+}
+
 func TestAccordionVariants(t *testing.T) {
 	tk := theme.Light()
 	tt := accordionTester(t, ui.NewSet[string](), AccordionProps{Variant: AccordionFilled})

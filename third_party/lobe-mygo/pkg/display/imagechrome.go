@@ -49,7 +49,7 @@ func (v *imageViewer) naturalRatio() float32 {
 	if fit.W <= 0 {
 		return 1
 	}
-	nw, _ := naturalSize(v.itemAt(v.index.Get()).src, v.quarter.Get())
+	nw, _ := naturalSize(v.itemAtTracked(v.index.Get()).src, v.quarter.Get())
 	if nw <= 0 {
 		return 1
 	}
@@ -71,13 +71,12 @@ func (v *imageViewer) percent() int {
 // chromeControls builds the viewer's buttons over the backdrop: close, the pager, rotation, zoom
 // and the download the image offered.
 func (v *imageViewer) chromeControls() {
-	n := len(v.items)
 	closePill := viewerPill()
 	closePill.Style(s.Position(s.Absolute), s.Top(16), s.Right(16))
 	closePill.Children(func() {
 		chromeIconButton(l10n.Text("close"), lucide.X(), func() { v.close() })
 	})
-	if n > 1 {
+	ui.Show(func() bool { return v.itemCount() > 1 }, func() {
 		counter := ui.Row()
 		counter.Style(s.Position(s.Absolute), s.Top(16), s.Left(0), s.Right(0), s.Justify(s.Center))
 		counter.IgnoreInput(true)
@@ -86,7 +85,7 @@ func (v *imageViewer) chromeControls() {
 			pill.Style(s.Padding(4, 12))
 			pill.Children(func() {
 				ui.Text(func() string {
-					return strconv.Itoa(v.index.Get()+1) + " / " + strconv.Itoa(n)
+					return strconv.Itoa(v.index.Get()+1) + " / " + strconv.Itoa(v.itemCount())
 				}).Style(
 					s.FontSize(12),
 					s.FontFeatures("tnum"),
@@ -108,7 +107,7 @@ func (v *imageViewer) chromeControls() {
 		next := ui.Column()
 		next.Style(s.Position(s.Absolute), s.Right(16), s.Top(0), s.Bottom(0), s.Justify(s.Center))
 		next.Children(func() {
-			ui.Show(func() bool { return v.index.Get() < n-1 }, func() {
+			ui.Show(func() bool { return v.index.Get() < v.itemCount()-1 }, func() {
 				viewerPill().Children(func() {
 					chromeIconButton(l10n.Text("imageNext"), lucide.ChevronRight(), func() {
 						v.showIndex(v.index.Peek() + 1)
@@ -116,7 +115,7 @@ func (v *imageViewer) chromeControls() {
 				})
 			})
 		})
-	}
+	})
 	toolbar := ui.Row()
 	toolbar.Style(s.Position(s.Absolute), s.Bottom(16), s.Left(0), s.Right(0), s.Justify(s.Center))
 	toolbar.Children(func() {
@@ -157,7 +156,7 @@ func (v *imageViewer) chromeControls() {
 					}
 				})
 			})
-			ui.Show(func() bool { return v.itemAt(v.index.Get()).onDownload != nil }, func() {
+			ui.Show(func() bool { return v.itemAtTracked(v.index.Get()).onDownload != nil }, func() {
 				chromeIconButton(l10n.Text("download"), lucide.Download(), func() {
 					item := v.itemAt(v.index.Peek())
 					if item.onDownload != nil {

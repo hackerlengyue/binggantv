@@ -85,15 +85,23 @@ func accordionSection(acc *ui.AccordionParts, open *ui.Set[string], it Accordion
 		}
 	})
 	ui.Watch(flag.Get, func(in, _ bool) {
+		// Programmatic writes to open already match in; do not re-apply
+		// Single-mode pruning or overwrite caller-owned keys.
+		if open.PeekHas(it.Key) == in {
+			return
+		}
 		if !in {
 			open.Delete(it.Key)
 			return
 		}
 		if p.Single {
-			open.Replace(it.Key)
-		} else {
-			open.Add(it.Key)
+			for _, other := range p.Items {
+				if other.Key != it.Key {
+					open.Delete(other.Key)
+				}
+			}
 		}
+		open.Add(it.Key)
 	})
 	progress := ui.AnimateTo(func() float32 {
 		if flag.Get() {

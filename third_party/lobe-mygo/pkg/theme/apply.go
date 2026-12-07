@@ -127,13 +127,20 @@ func Default() *Config { return defaults }
 // and dark themes. Call it while a view is made, or from a handler.
 func Apply() { defaults.Apply() }
 
-func tryCurrentLitTheme() (th *ui.Theme) {
+func tryCurrentContext() (c *ui.Context) {
 	defer func() {
 		if recover() != nil {
-			th = nil
+			c = nil
 		}
 	}()
-	c := ui.Current()
+	return ui.Current()
+}
+
+func tryCurrentLitTheme() (th *ui.Theme) {
+	c := tryCurrentContext()
+	if c == nil {
+		return nil
+	}
 	return ui.Untrack(c.Theme)
 }
 
@@ -191,10 +198,26 @@ func Of() *Tokens {
 	return TokensOf(ui.Current())
 }
 
-// Style builds a reactive style.Dynamic attribute bound to the window's active
-// Lobe tokens via Of().
+// Style builds a reactive style.Dynamic attribute bound to the calling
+// window's Lobe tokens (capturing ui.Current() when called inside a view so
+// multiple windows sharing a signal stay isolated). If called outside a window
+// before mount, it binds lazily to the first window that evaluates it; for
+// package-level multi-window styles, use style.Palette or style.LightDark.
 func Style(fn func(*Tokens) s.Attr) s.Attr {
+	if bound := tryCurrentContext(); bound != nil {
+		return s.Dynamic(func() s.Attr {
+			return fn(TokensOf(bound))
+		})
+	}
+	var last *ui.Context
 	return s.Dynamic(func() s.Attr {
+		if c := tryCurrentContext(); c != nil {
+			last = c
+			return fn(TokensOf(c))
+		}
+		if last != nil {
+			return fn(TokensOf(last))
+		}
 		return fn(Of())
 	})
 }

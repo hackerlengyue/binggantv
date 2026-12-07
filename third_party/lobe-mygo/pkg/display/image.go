@@ -47,7 +47,6 @@ type ImageProps struct {
 
 // ImageGallery is the state ImageGroup shares between its images.
 type ImageGallery struct {
-	items  []viewerItem
 	viewer imageViewer
 }
 
@@ -58,9 +57,8 @@ func ImageGroup(content func(g *ImageGallery)) ui.Element {
 	root := ui.Box()
 	g := &ImageGallery{viewer: *newImageViewer()}
 	root.Children(func() {
-		content(g)
-		g.viewer.items = g.items
 		g.viewer.values()
+		content(g)
 		g.viewer.build()
 	})
 	return root
@@ -124,24 +122,31 @@ func Image(src ui.ImageSource, p ImageProps) ui.Element {
 	root.Unselectable()
 
 	var v *imageViewer
-	index := 0
+	itemID := 0
 	if p.Gallery != nil {
 		v = &p.Gallery.viewer
-		index = len(p.Gallery.items)
-		p.Gallery.items = append(p.Gallery.items, viewerItem{
+		itemID = v.addItem(viewerItem{
 			src: src, alt: p.Alt, onDownload: p.OnDownload,
 			bounds: func() ui.Rect { return root.Bounds() },
 		})
+		ui.Watch(root.Size().Get, func(sz, _ ui.Size) {
+			if sz.Width > 0 || sz.Height > 0 {
+				v.syncOrder()
+			}
+		})
+		ui.OnCleanup(func() { v.removeItem(itemID) })
 	} else if previewable {
 		v = newImageViewer()
-		v.items = []viewerItem{{
+		itemID = v.addItem(viewerItem{
 			src: src, alt: p.Alt, onDownload: p.OnDownload,
 			bounds: func() ui.Rect { return root.Bounds() },
-		}}
+		})
 		v.values()
 	}
 	if previewable {
-		root.OnClick(func() { v.openAt(index, root.Bounds()) })
+		root.OnClick(func() {
+			v.openItem(itemID, root.Bounds())
+		})
 	}
 
 	var hover *ui.Signal[bool]
@@ -164,7 +169,7 @@ func Image(src ui.ImageSource, p ImageProps) ui.Element {
 			}
 			if v != nil {
 				img.Style(s.Opacity(func() float32 {
-					if v.shown.Get() && v.index.Get() == index {
+					if v.shown.Get() && v.itemAtTracked(v.index.Get()).id == itemID {
 						return 0
 					}
 					return 1

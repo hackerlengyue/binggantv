@@ -2,6 +2,7 @@ package display
 
 import (
 	"math"
+	"slices"
 	"time"
 
 	s "github.com/egoist/mygo/style"
@@ -29,6 +30,7 @@ var (
 )
 
 type viewerItem struct {
+	id         int
 	src        ui.ImageSource
 	alt        string
 	onDownload func(ui.ImageSource)
@@ -42,7 +44,7 @@ type imageViewer struct {
 	c *ui.Context
 
 	open, shown, pendingClick *ui.Signal[bool]
-	index                     *ui.Signal[int]
+	index, itemsRev           *ui.Signal[int]
 	scale, x, y               *ui.Signal[float32]
 	quarter                   *ui.Signal[int]
 	from, viewport            *ui.Signal[ui.Rect]
@@ -50,9 +52,135 @@ type imageViewer struct {
 	progress, fade, chromeA, arrival *ui.Animated
 	width, height, offX, offY, turn  *ui.Animated
 
-	items       []viewerItem
-	cancelClick func()
-	built       bool
+	items         []viewerItem
+	nextItemID    int
+	currentItemID int
+	activeItem    viewerItem
+	cancelClick   func()
+	built         bool
+	disposed      bool
+}
+
+func (v *imageViewer) addItem(item viewerItem) int {
+	v.nextItemID++
+	item.id = v.nextItemID
+	v.items = append(v.items, item)
+	if v.shown.Peek() && v.currentItemID != 0 && v.indexOf(v.currentItemID) < 0 {
+		// A replacement mounted after the previous active item unmounted:
+		// adopt it and retire any pending click timer belonging to the old image.
+		v.currentItemID = item.id
+		v.activeItem = item
+		v.pendingClick.Set(false)
+		v.cancelPending()
+		v.scale.Set(1)
+		v.x.Set(0)
+		v.y.Set(0)
+		v.quarter.Set(0)
+		v.index.Set(len(v.items) - 1)
+	}
+	v.itemsRev.Set(v.itemsRev.Peek() + 1)
+	return item.id
+}
+
+func (v *imageViewer) syncOrder() {
+	if !v.sortByBounds() {
+		return
+	}
+	if v.shown.Peek() && v.currentItemID != 0 {
+		if idx := v.indexOf(v.currentItemID); idx >= 0 && idx != v.index.Peek() {
+			v.index.Set(idx)
+		}
+	}
+	v.itemsRev.Set(v.itemsRev.Peek() + 1)
+}
+
+func (v *imageViewer) removeItem(id int) {
+	for i, it := range v.items {
+		if it.id == id {
+			v.items = append(v.items[:i], v.items[i+1:]...)
+			break
+		}
+	}
+	if v.shown.Peek() && v.currentItemID != 0 {
+		if idx := v.indexOf(v.currentItemID); idx >= 0 {
+			if idx != v.index.Peek() {
+				v.index.Set(idx)
+			}
+		} else if len(v.items) > 0 {
+			clamped := min(max(v.index.Peek(), 0), len(v.items)-1)
+			v.currentItemID = v.items[clamped].id
+			v.activeItem = v.items[clamped]
+			v.pendingClick.Set(false)
+			v.cancelPending()
+			v.scale.Set(1)
+			v.x.Set(0)
+			v.y.Set(0)
+			v.quarter.Set(0)
+			v.index.Set(clamped)
+		}
+	}
+	v.itemsRev.Set(v.itemsRev.Peek() + 1)
+}
+
+func (v *imageViewer) sortByBounds() bool {
+	if len(v.items) <= 1 {
+		return false
+	}
+	type measured struct {
+		item viewerItem
+		rect ui.Rect
+	}
+	list := make([]measured, len(v.items))
+	for i, it := range v.items {
+		var r ui.Rect
+		if it.bounds != nil {
+			r = it.bounds()
+		}
+		if r.W <= 0 && r.H <= 0 {
+			return false
+		}
+		list[i] = measured{item: it, rect: r}
+	}
+	slices.SortStableFunc(list, func(a, b measured) int {
+		// Compare vertical centers for a strict, transitive total order:
+		// center-aligned rows of mixed heights share the same center Y and
+		// order left-to-right by X, while staggered/grid rows never cycle.
+		acy := a.rect.Y + a.rect.H/2
+		bcy := b.rect.Y + b.rect.H/2
+		if dy := acy - bcy; dy < -1 {
+			return -1
+		} else if dy > 1 {
+			return 1
+		}
+		if dx := a.rect.X - b.rect.X; dx < -1 {
+			return -1
+		} else if dx > 1 {
+			return 1
+		}
+		return a.item.id - b.item.id
+	})
+	changed := false
+	for i, m := range list {
+		if v.items[i].id != m.item.id {
+			changed = true
+		}
+		v.items[i] = m.item
+	}
+	return changed
+}
+
+func (v *imageViewer) indexOf(id int) int {
+	for i, it := range v.items {
+		if it.id == id {
+			return i
+		}
+	}
+	return -1
+}
+
+func (v *imageViewer) itemCount() int {
+	_ = v.itemsRev.Get()
+	return len(v.items)
 }
 
 // newImageViewer makes the viewer's signals. Call it while a view is made.
@@ -61,12 +189,13 @@ func newImageViewer() *imageViewer {
 		c:            ui.Current(),
 		open:         ui.NewSignal(false),
 		shown:        ui.NewSignal(false),
-		pendingClick: ui.NewSignal(false),
-		index:        ui.NewSignal(0),
-		scale:        ui.NewSignal(float32(1)),
-		x:            ui.NewSignal(float32(0)),
-		y:            ui.NewSignal(float32(0)),
-		quarter:      ui.NewSignal(0),
+		pendingClick: ui.NewSignal(false).OwnedWrite(),
+		index:        ui.NewSignal(0).OwnedWrite(),
+		itemsRev:     ui.NewSignal(0).OwnedWrite(),
+		scale:        ui.NewSignal(float32(1)).OwnedWrite(),
+		x:            ui.NewSignal(float32(0)).OwnedWrite(),
+		y:            ui.NewSignal(float32(0)).OwnedWrite(),
+		quarter:      ui.NewSignal(0).OwnedWrite(),
 		from:         ui.NewSignal(ui.Rect{}),
 		viewport:     ui.NewSignal(ui.Rect{}),
 	}
@@ -107,9 +236,14 @@ func (v *imageViewer) chromeValue() float32 {
 
 func (v *imageViewer) itemAt(i int) viewerItem {
 	if len(v.items) == 0 {
-		return viewerItem{}
+		return v.activeItem
 	}
 	return v.items[min(max(i, 0), len(v.items)-1)]
+}
+
+func (v *imageViewer) itemAtTracked(i int) viewerItem {
+	_ = v.itemsRev.Get()
+	return v.itemAt(i)
 }
 
 func naturalSize(src ui.ImageSource, quarter int) (w, h float32) {
@@ -132,7 +266,7 @@ func fitOf(item viewerItem, viewport, from ui.Rect, quarter int) ui.Rect {
 }
 
 func (v *imageViewer) fitValue() ui.Rect {
-	return fitOf(v.itemAt(v.index.Get()), v.viewport.Get(), v.from.Get(), v.quarter.Get())
+	return fitOf(v.itemAtTracked(v.index.Get()), v.viewport.Get(), v.from.Get(), v.quarter.Get())
 }
 
 func (v *imageViewer) fitPeek() ui.Rect {
@@ -187,11 +321,21 @@ func (v *imageViewer) snap() {
 	v.turn.Jump(v.turnPeek())
 }
 
+func (v *imageViewer) openItem(id int, from ui.Rect) {
+	v.sortByBounds()
+	if idx := v.indexOf(id); idx >= 0 {
+		v.openAt(idx, from)
+	}
+}
+
 func (v *imageViewer) openAt(index int, from ui.Rect) {
 	if len(v.items) == 0 {
 		return
 	}
-	v.index.Set(min(max(index, 0), len(v.items)-1))
+	idx := min(max(index, 0), len(v.items)-1)
+	v.currentItemID = v.items[idx].id
+	v.activeItem = v.items[idx]
+	v.index.Set(idx)
 	v.from.Set(from)
 	v.scale.Set(1)
 	v.x.Set(0)
@@ -228,7 +372,10 @@ func (v *imageViewer) showIndex(i int) {
 	if len(v.items) == 0 {
 		return
 	}
-	v.index.Set(min(max(i, 0), len(v.items)-1))
+	idx := min(max(i, 0), len(v.items)-1)
+	v.currentItemID = v.items[idx].id
+	v.activeItem = v.items[idx]
+	v.index.Set(idx)
 	v.scale.Set(1)
 	v.x.Set(0)
 	v.y.Set(0)
@@ -316,7 +463,7 @@ func (v *imageViewer) clickAt(x, y float32) {
 		v.pendingClick.Set(true)
 		v.cancelPending()
 		v.cancelClick = v.c.After(doubleClickHold, func() {
-			if !v.pendingClick.Peek() {
+			if v.disposed || !v.pendingClick.Peek() {
 				return
 			}
 			v.pendingClick.Set(false)
@@ -329,10 +476,12 @@ func (v *imageViewer) clickAt(x, y float32) {
 
 // build shows the overlay while the viewer is shown, its exit playing as it closes.
 func (v *imageViewer) build() {
-	if len(v.items) == 0 {
-		return
-	}
+	ui.OnCleanup(func() {
+		v.disposed = true
+		v.cancelPending()
+	})
 	ui.Show(func() bool { return v.shown.Get() }, func() {
+		ui.OnCleanup(v.cancelPending)
 		ui.Overlay(func() { v.overlay() })
 	})
 }
@@ -414,7 +563,7 @@ func (v *imageViewer) overlay() {
 	})
 
 	layer.Children(func() {
-		ui.Image(func() ui.ImageSource { return v.itemAt(v.index.Get()).src }).
+		ui.Image(func() ui.ImageSource { return v.itemAtTracked(v.index.Get()).src }).
 			Fit(ui.Cover).
 			Label(l10n.Text("imagePreview")).
 			IgnoreInput(true).
