@@ -58,14 +58,14 @@ func TestOverlappingImportedSubtitlesVisibleInBothOverlayPaths(t *testing.T) {
 			a.replacePlayerSubtitleCues(cues)
 
 			pos := time.Duration(0)
-			tt := newUITester(t, func() {
+			tt := newSubtitleOverlayHarness(t, func() {
 				a.renderPlayerSubtitleOverlay(pos, true)
 			}, 640, 360)
 
 			check := func(at time.Duration, wantPresent []string, wantAbsent []string, wantNext time.Duration, wantHasNext bool) {
 				t.Helper()
 				pos = at
-				tt.Frame()
+				tt.rebuild()
 				joined := strings.Join(tt.Texts(), "\n")
 				for _, s := range wantPresent {
 					if !strings.Contains(joined, s) {
@@ -151,13 +151,13 @@ func TestOverlappingImportedSubtitlesPreservePerCueTranslationIdentity(t *testin
 	})
 
 	pos := 2500 * time.Millisecond
-	tt := newUITester(t, func() {
+	tt := newSubtitleOverlayHarness(t, func() {
 		a.renderPlayerSubtitleOverlay(pos, true)
 	}, 640, 360)
 
 	// Render a second frame immediately while translations are in flight;
 	// neither overlapping cue should spawn a duplicate request.
-	tt.Frame()
+	tt.rebuild()
 
 	drain := func(n int) {
 		t.Helper()
@@ -187,7 +187,7 @@ func TestOverlappingImportedSubtitlesPreservePerCueTranslationIdentity(t *testin
 	}
 
 	// Render at 2.5s: both original and translated lines appear together.
-	tt.Frame()
+	tt.rebuild()
 	joined := strings.Join(tt.Texts(), "\n")
 	for _, want := range []string{"Hello there", "Watch out", "ZH:Hello there", "ZH:Watch out"} {
 		if !strings.Contains(joined, want) {
@@ -197,7 +197,7 @@ func TestOverlappingImportedSubtitlesPreservePerCueTranslationIdentity(t *testin
 
 	// At 3.0s: Cue 1 disappears while Cue 0 keeps both original and translation.
 	pos = 3 * time.Second
-	tt.Frame()
+	tt.rebuild()
 	joined = strings.Join(tt.Texts(), "\n")
 	if !strings.Contains(joined, "Hello there") || !strings.Contains(joined, "ZH:Hello there") {
 		t.Fatalf("at 3.0s Cue 0 missing from %q", joined)
@@ -208,7 +208,7 @@ func TestOverlappingImportedSubtitlesPreservePerCueTranslationIdentity(t *testin
 
 	// At 5.5s: two identical-timing cues both receive their own write-backs.
 	pos = 5500 * time.Millisecond
-	tt.Frame()
+	tt.rebuild()
 	drain(2)
 	if a.player.subCues[2].Translated != "ZH:Same line" || a.player.subCues[3].Translated != "ZH:Same line" {
 		t.Fatalf("identical simultaneous cues translated = (%q, %q), want both translated",
@@ -541,12 +541,12 @@ func TestDenseOverlappingCuesBoundRetryStateAndConcurrentAdmission(t *testing.T)
 	}
 	a.replacePlayerSubtitleCues(cues)
 
-	tt := newUITester(t, func() {
+	tt := newSubtitleOverlayHarness(t, func() {
 		a.renderPlayerSubtitleOverlay(5*time.Second, true)
 	}, 640, 360)
 
 	// Immediately render a second frame while first batch is blocked.
-	tt.Frame()
+	tt.rebuild()
 
 	ex := a.playerExtra()
 	if got := int(ex.subCueInFlight.Load()); got != maxCueTranslationInFlight {
@@ -577,7 +577,7 @@ func TestDenseOverlappingCuesBoundRetryStateAndConcurrentAdmission(t *testing.T)
 		select {
 		case fn := <-dispatches:
 			fn()
-			tt.Frame()
+			tt.rebuild()
 		case <-deadline:
 			translated := 0
 			for i := range a.player.subCues {
@@ -634,7 +634,7 @@ func TestPartialTranslationKeepsSimultaneousDialogueAndPerCueWarning(t *testing.
 	})
 
 	pos := 2500 * time.Millisecond
-	tt := newUITester(t, func() {
+	tt := newSubtitleOverlayHarness(t, func() {
 		a.renderPlayerSubtitleOverlay(pos, true)
 	}, 640, 360)
 
@@ -657,7 +657,7 @@ func TestPartialTranslationKeepsSimultaneousDialogueAndPerCueWarning(t *testing.
 	// 1. Cue A shows its translation "译文甲", AND Cue B's original "Speaker Beta"
 	//    MUST still be visible instead of vanishing!
 	// 2. Cue B's warning pill MUST stay visible even though Cue A succeeded after it!
-	tt.Frame()
+	tt.rebuild()
 	joined := strings.Join(tt.Texts(), "\n")
 	if !strings.Contains(joined, "译文甲") {
 		t.Fatalf("missing translated Cue A in %q", joined)
@@ -673,7 +673,7 @@ func TestPartialTranslationKeepsSimultaneousDialogueAndPerCueWarning(t *testing.
 	// Advance to 4.5s: Cue B has left screen, only translated Cue A remains.
 	// Warning pill MUST now clear cleanly.
 	pos = 4500 * time.Millisecond
-	tt.Frame()
+	tt.rebuild()
 	joined = strings.Join(tt.Texts(), "\n")
 	if !strings.Contains(joined, "译文甲") || strings.Contains(joined, "Speaker Beta") {
 		t.Fatalf("at 4.5s unexpected texts: %q", joined)
@@ -699,10 +699,8 @@ func TestRelaySubtitleOverlaySchedulesShortCueBoundaryRepaints(t *testing.T) {
 	})
 
 	var start time.Time
-	renders := 0
-	tt := newUITester(t, func() {
+	tt := newSubtitleOverlayHarness(t, func() {
 		c := ui.Current()
-		renders++
 		if start.IsZero() {
 			start = c.Now()
 		}
@@ -715,26 +713,35 @@ func TestRelaySubtitleOverlaySchedulesShortCueBoundaryRepaints(t *testing.T) {
 		t.Fatalf("short cue appeared too early at t=0: %v", tt.Texts())
 	}
 
-	// Advance 120ms without manual Frame(): relay overlay's c.After MUST wake
-	// on the exact start boundary (well under the 500ms relay tick).
+	// Advance 120ms without manual rebuild: the overlay's scheduled wake MUST
+	// land on the exact start boundary (well under the 500ms relay tick).
+	before := tt.wakeCount()
 	tt.Advance(120 * time.Millisecond)
+	if tt.wakeCount() <= before {
+		t.Fatalf("relay overlay scheduled no repaint for the 120ms cue start")
+	}
 	if !tt.HasText("Brief Flash") {
 		t.Fatalf("relay overlay missed short cue start boundary at 120ms: %v", tt.Texts())
 	}
 
-	// Advance 160ms to 280ms: relay overlay's c.After MUST wake on the end boundary.
+	// Advance 160ms to 280ms: the overlay's wake MUST land on the end boundary.
+	before = tt.wakeCount()
 	tt.Advance(160 * time.Millisecond)
+	if tt.wakeCount() <= before {
+		t.Fatalf("relay overlay scheduled no repaint for the 280ms cue end")
+	}
 	if tt.HasText("Brief Flash") {
 		t.Fatalf("relay overlay missed short cue end boundary at 280ms: %v", tt.Texts())
 	}
 
-	// Stopping playback must stop scheduling future cue-boundary repaints.
+	// Stopping playback must stop scheduling future cue-boundary repaints: a
+	// frame after the stop rebuilds the overlay, which then schedules nothing.
 	a.player.playing = false
-	tt.Frame()
-	afterStop := renders
+	tt.rebuild()
+	afterStop := tt.wakeCount()
 	tt.Advance(time.Second)
-	if renders != afterStop {
-		t.Fatalf("stopped relay playback still fired cue-boundary repaints (renders grew from %d to %d)", afterStop, renders)
+	if tt.wakeCount() != afterStop {
+		t.Fatalf("stopped relay playback still fired cue-boundary repaints (wakes grew from %d to %d)", afterStop, tt.wakeCount())
 	}
 }
 
@@ -789,7 +796,7 @@ func TestSingleCueErrTranslationBusyRetriesPromptlyWithout30sCooldown(t *testing
 		{Start: 1 * time.Second, End: 10 * time.Second, Text: "Single busy cue"},
 	})
 
-	tt := newUITester(t, func() {
+	tt := newSubtitleOverlayHarness(t, func() {
 		a.renderPlayerSubtitleOverlay(2*time.Second, true)
 	}, 640, 360)
 
@@ -838,7 +845,7 @@ func TestSingleCueErrTranslationBusyRetriesPromptlyWithout30sCooldown(t *testing
 	}
 
 	// Render while paused and saturated: consumes busyRetryPending and arms 250ms timer.
-	tt.Frame()
+	tt.rebuild()
 
 	// Free translator capacity, then advance 250ms WITHOUT manual tt.Frame():
 	// the scheduled 250ms timer MUST wake the paused overlay and retry the cue!
@@ -905,26 +912,25 @@ func TestNativeEOFStopsSchedulingSubtitleRepaints(t *testing.T) {
 		{Start: 0, End: 10 * time.Second, Text: "Final line"},
 	})
 
-	renders := 0
-	tt := newUITester(t, func() {
-		renders++
+	tt := newSubtitleOverlayHarness(t, func() {
 		a.renderPlayerSubtitleOverlay(5*time.Second, true)
 	}, 640, 360)
 
-	// While playing, the end boundary at 10s (5s ahead) schedules a c.After repaint.
-	before := renders
+	// While playing, the end boundary at 10s (5s ahead) schedules a repaint.
+	before := tt.wakeCount()
 	tt.Advance(5 * time.Second)
-	if renders <= before {
-		t.Fatalf("playing native overlay did not fire cue-end repaint (renders=%d)", renders)
+	if tt.wakeCount() <= before {
+		t.Fatalf("playing native overlay did not schedule the cue-end repaint (wakes=%d)", tt.wakeCount())
 	}
 
 	// Native EOF: even if a.player.playing is still true and the cue extends past
-	// the final position, subtitle repaints MUST stop scheduling.
+	// the final position, subtitle repaints MUST stop scheduling. The frame after
+	// the EOF rebuilds the overlay, which then schedules nothing.
 	a.player.nativeSnap.State = "ended"
-	tt.Frame()
-	afterEOF := renders
+	tt.rebuild()
+	afterEOF := tt.wakeCount()
 	tt.Advance(10 * time.Second)
-	if renders != afterEOF {
-		t.Fatalf("native EOF kept firing subtitle boundary repaints (renders grew from %d to %d)", afterEOF, renders)
+	if tt.wakeCount() != afterEOF {
+		t.Fatalf("native EOF kept firing subtitle boundary repaints (wakes grew from %d to %d)", afterEOF, tt.wakeCount())
 	}
 }

@@ -215,7 +215,7 @@ func TestCaptionTranslationFollowsTimedCue(t *testing.T) {
 			if !reorder {
 				a.player.subCues = []subtitle.Cue{early, late}
 			}
-			view := newUITester(t, func() {
+			view := newSubtitleOverlayHarness(t, func() {
 				a.renderPlayerSubtitleOverlay(pos, false)
 			}, 840, 560)
 			apply := readUpdate()
@@ -227,7 +227,7 @@ func TestCaptionTranslationFollowsTimedCue(t *testing.T) {
 				t.Fatalf("translation assigned to the wrong occurrence: %v", a.player.subCues)
 			}
 			pos = early.Start
-			view.Frame()
+			view.rebuild()
 			readUpdate()()
 			if a.player.subCues[0].Translated != "Correct" {
 				t.Fatal("repeat stayed untranslated")

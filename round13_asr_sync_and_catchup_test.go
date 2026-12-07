@@ -57,7 +57,7 @@ func TestRollingCatchupOverlayRendersFreshWallClockCaptions(t *testing.T) {
 				t.Fatal("rolling catch-up ASR session should run in live/wall-clock mode, not finite")
 			}
 
-			tt := newUITester(t, func() {
+			tt := newSubtitleOverlayHarness(t, func() {
 				a.renderPlayerSubtitleOverlay(pos, true)
 			}, 640, 360)
 
@@ -71,7 +71,7 @@ func TestRollingCatchupOverlayRendersFreshWallClockCaptions(t *testing.T) {
 				MediaEnd:  0,
 			})
 
-			tt.Frame()
+			tt.rebuild()
 			if !tt.HasText("Rolling catch-up live caption") {
 				t.Fatalf("rolling catch-up wall-clock caption did not render in overlay; texts=%v", tt.Texts())
 			}
@@ -105,7 +105,7 @@ func TestBoundedCatchupArchiveOverlaySelectsStrictlyByMediaPlayhead(t *testing.T
 	}
 
 	pos := 5 * time.Second
-	tt := newUITester(t, func() {
+	tt := newSubtitleOverlayHarness(t, func() {
 		a.renderPlayerSubtitleOverlay(pos, true)
 	}, 640, 360)
 
@@ -130,14 +130,14 @@ func TestBoundedCatchupArchiveOverlaySelectsStrictlyByMediaPlayhead(t *testing.T
 	}
 
 	// Before MediaStart (5s < 8s): neither line should render.
-	tt.Frame()
+	tt.rebuild()
 	if tt.HasText("Bounded archive caption") || tt.HasText("Unexpected zero MediaEnd line") {
 		t.Fatalf("caption rendered before MediaStart at pos=%v; texts=%v", pos, tt.Texts())
 	}
 
 	// Inside active media window (10s): bounded caption renders, zero-MediaEnd stays filtered out.
 	pos = 10 * time.Second
-	tt.Frame()
+	tt.rebuild()
 	if !tt.HasText("Bounded archive caption") {
 		t.Fatalf("bounded archive caption missing at active playhead pos=%v; texts=%v", pos, tt.Texts())
 	}
@@ -147,7 +147,7 @@ func TestBoundedCatchupArchiveOverlaySelectsStrictlyByMediaPlayhead(t *testing.T
 
 	// Past MediaEnd + 12s hold (25s): caption clears.
 	pos = 25 * time.Second
-	tt.Frame()
+	tt.rebuild()
 	if tt.HasText("Bounded archive caption") {
 		t.Fatalf("bounded archive caption lingered past hold at pos=%v; texts=%v", pos, tt.Texts())
 	}

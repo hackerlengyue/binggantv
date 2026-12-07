@@ -143,10 +143,12 @@ func TestPlayerForwardSeekReleasesAtEarlierKeyframe(t *testing.T) {
 		t.Fatalf("stale pre-seek position replaced pending target: position=%v, seek=%+v", got, a.player.pendingSeek)
 	}
 	a.player.nativeSnap.PositionSec = keyframe.Seconds()
-	view.Frame()
-	view.Advance(playerSeekKeyframeGrace - time.Millisecond)
+	// Tester.Advance ends with a frame one refresh on, so stop two refreshes
+	// and a millisecond short of the grace window: the check below lands just
+	// inside it, and the next Advance's frame crosses it.
+	view.Advance(playerSeekKeyframeGrace - 2*playerPolishFrameInterval - time.Millisecond)
 	if _, ok := view.Find("Pending target caption"); !ok || a.player.pendingSeek != seek {
-		t.Fatal("seek settled before the grace period")
+		t.Fatalf("seek settled before the grace period: caption=%t pending=%v texts=%q", ok, a.player.pendingSeek != nil, view.Texts())
 	}
 	view.Advance(time.Millisecond)
 	if got := a.currentPlayerPosition(); got != keyframe || a.player.pendingSeek != nil {

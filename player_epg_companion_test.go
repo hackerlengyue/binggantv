@@ -253,7 +253,15 @@ func TestEPGHeaderAndDaysStayOutsideScrollbarAndRowsReserveGutter(t *testing.T) 
 	}
 	// First visible programme row must start strictly below the pinned date strip
 	// and keep its right-side status badge clear of the right-edge scrollbar track.
-	progBounds, ok := view.Find("节目 01")
+	// The drawer scrolls the live programme to the top, so that row is the first
+	// one on screen; the row just before it stays scrolled out of view (a
+	// retained list still reports the bounds of clipped rows). A guide with no
+	// live programme starts at the first row.
+	firstVisible := "节目 01"
+	if cur, _ := epg.FindNowNext(progs, now); cur != nil {
+		firstVisible = cur.Title
+	}
+	progBounds, ok := view.Find(firstVisible)
 	if !ok {
 		for _, text := range view.Texts() {
 			if len(text) >= len("节目 ") && text[:len("节目 ")] == "节目 " {
@@ -266,7 +274,7 @@ func TestEPGHeaderAndDaysStayOutsideScrollbarAndRowsReserveGutter(t *testing.T) 
 		t.Fatalf("no programme row rendered; texts=%q", view.Texts())
 	}
 	if progBounds.Y < todayBounds.Y+todayBounds.H {
-		t.Fatalf("programme row (%+v) overlaps pinned date strip (%+v)", progBounds, todayBounds)
+		t.Fatalf("programme row (%+v) overlaps pinned date strip (%+v); diag=%+v texts=%q", progBounds, todayBounds, diagBounds, view.Texts())
 	}
 	for _, badge := range []string{"已播放", "直播中", "未播放"} {
 		if b, found := view.Find(badge); found {
@@ -486,7 +494,12 @@ func TestPlayerEPGDrawerProgramKeywordSearch(t *testing.T) {
 	}
 
 	// Filtering by description substring narrows list and updates count.
-	a.playerExtra().epgSearchQuery = "champions"
+	// The retained drawer follows the search field's own signal, so type the
+	// query there as the user does.
+	if err := view.Focus("搜索节目"); err != nil {
+		t.Fatal(err)
+	}
+	view.Type("champions")
 	view.Frame()
 	if _, ok := view.Find("找到 1 / 3 档节目"); !ok {
 		t.Fatalf("expected filtered count label, texts=%q", view.Texts())
@@ -499,7 +512,8 @@ func TestPlayerEPGDrawerProgramKeywordSearch(t *testing.T) {
 	}
 
 	// Non-matching query renders empty-match state with 清除搜索 button.
-	a.playerExtra().epgSearchQuery = "不存在的节目"
+	view.Key(0, ui.KeyEscape)
+	view.Type("不存在的节目")
 	view.Frame()
 	if _, ok := view.Find("未找到包含「不存在的节目」的节目"); !ok {
 		t.Fatalf("expected empty-match message, texts=%q", view.Texts())
@@ -537,15 +551,14 @@ func TestPlayerEPGQuerySurvivesMountAndEmptyDay(t *testing.T) {
 	ex.epgSearchQuery = "news"
 	closed := false
 	a.closePlayerCompanionsFn = func() { closed = true }
-	drawerFocused, companionFocused := false, false
+	// The retained views follow the search field's own focus, so read it
+	// live rather than from a mount-time capture.
 	drawerSignals := companionTestSignals(a)
 	drawer := newUITester(t, func() {
 		ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill)).Children(func() { a.renderPlayerEPGDrawer(drawerSignals) })
-		drawerFocused = ex.isEPGSearchFocused()
 	}, 380, 640)
 	companion := newUITester(t, func() {
 		a.playerEPGWindowView(nil)
-		companionFocused = ex.isEPGSearchFocused()
 	}, 380, 640)
 	drawer.Frame()
 	if err := drawer.Click("搜索节目"); err != nil {
@@ -553,8 +566,8 @@ func TestPlayerEPGQuerySurvivesMountAndEmptyDay(t *testing.T) {
 	}
 	companion.Frame()
 	drawer.Frame()
-	if ex.epgSearchQuery != "news" || !drawerFocused {
-		t.Fatalf("mount affected drawer query or focus: %q, %v", ex.epgSearchQuery, drawerFocused)
+	if ex.epgSearchQuery != "news" || !ex.isEPGSearchFocused() {
+		t.Fatalf("mount affected drawer query or focus: %q, %v", ex.epgSearchQuery, ex.isEPGSearchFocused())
 	}
 	a.player.loadReqID++
 	a.player.epgResult = &epg.LookupResult{}
@@ -567,7 +580,7 @@ func TestPlayerEPGQuerySurvivesMountAndEmptyDay(t *testing.T) {
 	if err := companion.Click("搜索节目"); err != nil {
 		t.Fatalf("empty date hid active search: %v", err)
 	}
-	if !companionFocused {
+	if !ex.isEPGSearchFocused() {
 		t.Fatal("companion search focus was not detected")
 	}
 	companion.Key(0, ui.KeyEscape)

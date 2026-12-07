@@ -119,6 +119,10 @@ func TestPlayerChromeHoverExitAndMenu(t *testing.T) {
 			t.Fatalf("hidden=%v, want %v at %v", !want, want, playerTestClock)
 		}
 	}
+	// Tester.Advance ends with a frame one refresh on, and the frame check
+	// looked at re-arms the deadline, so stop two refreshes short of a
+	// deadline to land just before it.
+	advanceJustBefore := func(d time.Duration) { tt.Advance(d - 2*playerPolishFrameInterval) }
 	mute, ok := tt.Find("静音")
 	if !ok {
 		t.Fatal("missing volume button")
@@ -130,7 +134,7 @@ func TestPlayerChromeHoverExitAndMenu(t *testing.T) {
 		t.Fatal("volume capsule did not open")
 	}
 	tt.MoveTo(ui.Point{X: -5, Y: -5})
-	tt.Advance(playerControlsExitDelay - time.Millisecond)
+	advanceJustBefore(playerControlsExitDelay)
 	checkHidden(false)
 	tt.Advance(time.Millisecond + playerControlsFadeDuration)
 	checkHidden(true)
@@ -139,19 +143,21 @@ func TestPlayerChromeHoverExitAndMenu(t *testing.T) {
 	}
 	tt.MoveTo(ui.Point{X: 300, Y: 240})
 	checkHidden(false)
-	tt.Advance(playerControlsIdleTimeout - time.Millisecond)
+	advanceJustBefore(playerControlsIdleTimeout)
 	checkHidden(false)
 	tt.Advance(time.Millisecond + playerControlsFadeDuration)
 	checkHidden(true)
 	tt.MoveTo(ui.Point{X: 320, Y: 240})
 	tt.RightClickAt(ui.Point{X: 320, Y: 240})
-	if len(tt.Menu()) == 0 {
+	// The player draws its menus in the window (SetMenuPresentation), so the
+	// items are part of the scene rather than the host's system menu.
+	if !tt.HasText("定时关闭") {
 		t.Fatal("canvas menu did not open")
 	}
 	tt.Advance(2 * playerControlsIdleTimeout)
 	checkHidden(false)
 	tt.Key(0, ui.KeyEscape)
-	if len(tt.Menu()) != 0 {
+	if tt.HasText("定时关闭") {
 		t.Fatal("canvas menu did not close")
 	}
 	tt.Advance(playerControlsIdleTimeout + playerControlsFadeDuration)
@@ -171,7 +177,7 @@ func TestPlayerChromeHoverExitAndMenu(t *testing.T) {
 	checkHidden(true)
 	tt.SetWindowActive(true)
 	checkHidden(false)
-	tt.Advance(playerControlsIdleTimeout - time.Millisecond)
+	advanceJustBefore(playerControlsIdleTimeout)
 	checkHidden(false)
 	tt.Advance(time.Millisecond + playerControlsFadeDuration)
 	checkHidden(true)
@@ -310,7 +316,8 @@ func TestPlayerChromePlaybackTransitions(t *testing.T) {
 			}
 			tc.change(false)
 			tt.Frame()
-			tt.Advance(playerControlsIdleTimeout - time.Millisecond)
+			advanceJustBefore := func(d time.Duration) { tt.Advance(d - 2*playerPolishFrameInterval) }
+			advanceJustBefore(playerControlsIdleTimeout)
 			if surface.hidden {
 				t.Fatal("previous deadline carried across hold")
 			}
@@ -413,14 +420,14 @@ func TestPlayerSubtitleOffsetOverlayAndReset(t *testing.T) {
 	checkOverlay := func(name, text string) {
 		t.Helper()
 		pos := 4400 * time.Millisecond
-		tester := newUITester(t, func() {
+		tester := newSubtitleOverlayHarness(t, func() {
 			a.renderPlayerSubtitleOverlay(pos, true)
 		}, 640, 360)
 		if tester.HasText(text) {
 			t.Errorf("%s advanced the cue at 4.4s: %v", name, tester.Texts())
 		}
 		pos = 5300 * time.Millisecond
-		tester.Frame()
+		tester.rebuild()
 		if !tester.HasText(text) {
 			t.Errorf("%s missed the delayed 5.3s boundary: %v", name, tester.Texts())
 		}
@@ -436,18 +443,19 @@ func TestPlayerSubtitleOffsetOverlayAndReset(t *testing.T) {
 	checkOverlay("finite AI caption", "finite caption")
 
 	a.player.isLocalFile = false
-	a.player.subLiveLines = nil
-	ttLive := newUITester(t, func() {
+	// The +0.5s subtitle offset delays this caption: its timestamp sits ahead
+	// of the offset display clock, and the retained overlay schedules the
+	// reveal for when that delay elapses.
+	a.player.subLiveLines = []subtitle.LiveSubtitleLine{{Original: "live caption", Timestamp: playerTestClock}}
+	ttLive := newSubtitleOverlayHarness(t, func() {
 		a.renderPlayerSubtitleOverlay(0, true)
 	}, 640, 360)
-	a.player.subLiveLines = []subtitle.LiveSubtitleLine{{Original: "live caption", Timestamp: playerTestClock}}
-	ttLive.Frame()
 	if ttLive.HasText("live caption") {
 		t.Fatal("live caption appeared before its positive delay elapsed")
 	}
 	ttLive.Advance(500 * time.Millisecond)
 	if !ttLive.HasText("live caption") {
-		t.Fatal("live caption did not appear when its delay elapsed")
+		t.Fatalf("live caption did not appear when its delay elapsed (wakes=%d texts=%v)", ttLive.wakeCount(), ttLive.Texts())
 	}
 	ttLive.Advance(11*time.Second + 750*time.Millisecond)
 	if !ttLive.HasText("live caption") {
@@ -519,14 +527,14 @@ func TestPlayerSleepTimerLifecycleAndExpiry(t *testing.T) {
 	// Canvas right-click menu exposes the active sleep timer submenu.
 	tt.RightClickAt(ui.Point{X: 320, Y: 240})
 	foundSleepMenu := false
-	for _, item := range tt.Menu() {
+	for _, item := range tt.Texts() {
 		if strings.HasPrefix(item, "定时关闭") {
 			foundSleepMenu = true
 			break
 		}
 	}
 	if !foundSleepMenu {
-		t.Fatalf("canvas menu missing 定时关闭 submenu: %+v", tt.Menu())
+		t.Fatalf("canvas menu missing 定时关闭 submenu: %+v", tt.Texts())
 	}
 	tt.Key(0, ui.KeyEscape)
 
@@ -686,7 +694,7 @@ func TestPlayerSubtitleMenuClearsOffsetOnSourceOrTrackChange(t *testing.T) {
 			if err := tt.Click("字幕设置"); err != nil {
 				t.Fatal(err)
 			}
-			if err := tt.ChooseMenuItem(tc.choice); err != nil {
+			if err := tt.Click(tc.choice); err != nil {
 				t.Fatal(err)
 			}
 			if a.player.subtitleMode != tc.wantMode || a.player.subTrackIdx != tc.wantTrack || a.hasImportedSubtitleCues() {
@@ -1014,14 +1022,28 @@ func TestPlayerSleepTimerCancelsPendingDLNACast(t *testing.T) {
 					t.Fatal("unpublished cast was not canceled")
 				}
 				synctest.Wait()
-				select {
-				case done := <-completion:
-					done()
-				default:
+				// The sleep timer also queues its notice on the same
+				// dispatcher, so run every queued job until the cast stop
+				// completion lands.
+				drain := func() int {
+					n := 0
+					for {
+						select {
+						case done := <-completion:
+							done()
+							n++
+						default:
+							return n
+						}
+					}
+				}
+				if drain() == 0 {
 					t.Fatal("cast stop did not dispatch completion")
 				}
+				synctest.Wait()
+				drain()
 				if a.player.dlnaStatus.State != dlna.CastIdle || a.player.dlnaCastCancel != nil {
-					t.Fatal("cast state did not reset after stopping")
+					t.Fatalf("cast state did not reset after stopping: state=%q err=%q cancel=%v", a.player.dlnaStatus.State, a.player.dlnaStatus.Error, a.player.dlnaCastCancel != nil)
 				}
 			})
 		})
@@ -1194,6 +1216,13 @@ func TestPlayerRoutesDrawerSpeedTestAndLatencyBadges(t *testing.T) {
 	a.player.channel = routes[0].Clone()
 	completed := make(chan uiChange, 8)
 	a.dispatchUIFn = func(changes uiChange, fn func()) { completed <- changes }
+	// Probe completions publish through the quiet lane, as the window
+	// manager's do.
+	a.dispatchUIQuietFn = func(fn func() uiChange) { completed <- fn() }
+	// The retained drawer reads the probe manager at each build, so the test
+	// rebuilds it from its own revision as the window manager's publications
+	// would.
+	drawerRev := ui.NewSignal[uint64](0)
 	waitForProbes := func() {
 		t.Helper()
 		deadline := time.NewTimer(5 * time.Second)
@@ -1204,12 +1233,17 @@ func TestPlayerRoutesDrawerSpeedTestAndLatencyBadges(t *testing.T) {
 				if changes&(changePlayerChrome|changePlayerTransport|changePlayerGuide|changePlayerCaptions) == 0 {
 					t.Errorf("probe completion did not publish player change: %v", changes)
 				}
+				drawerRev.Set(drawerRev.Peek() + 1)
 			case <-deadline.C:
 				t.Fatal("timed out waiting for route completion dispatch")
 			}
 		}
 	}
-	tt := newUITester(t, func() { a.renderPlayerRoutesDrawer(routes) }, 360, 480)
+	tt := newUITester(t, func() {
+		ui.DynamicOn(func() uint64 { return drawerRev.Get() }, func(_ uint64) {
+			a.renderPlayerRoutesDrawer(routes)
+		})
+	}, 360, 480)
 	testAll := func() {
 		t.Helper()
 		btn, ok := tt.Find("全部测速")
@@ -1217,6 +1251,8 @@ func TestPlayerRoutesDrawerSpeedTestAndLatencyBadges(t *testing.T) {
 			t.Fatalf("routes drawer is missing the Test All button: %v", tt.Texts())
 		}
 		tt.ClickAt(ui.Point{X: btn.X + btn.W/2, Y: btn.Y + btn.H/2})
+		drawerRev.Set(drawerRev.Peek() + 1)
+		tt.Frame()
 	}
 	testAll()
 	waitForProbes()
@@ -1352,20 +1388,21 @@ func TestPlayerEPGCompanionEscapeClearsThenCloses(t *testing.T) {
 	a := newTestAppWithStore(t)
 	closed := 0
 	ex := a.playerExtra()
-	tt := newUITester(t, func() { a.playerEPGWindowView(func() { closed++ }) }, 550, 620)
 	now := playerTestClock
 	a.player.epgResult = &epg.LookupResult{Programs: []epg.Programme{
 		{Title: "News", Start: now.Add(-time.Minute), Stop: now.Add(time.Hour)},
 	}}
 	ex.epgSearchQuery = "News"
-	tt.Frame()
+	tt := newUITester(t, func() { a.playerEPGWindowView(func() { closed++ }) }, 550, 620)
 	if err := tt.Click(a.trPlayer("搜索节目")); err != nil {
 		t.Fatal(err)
 	}
-	tt.Key(0, ui.KeyEscape)
+	// The field takes the first Escape to clear the active query without
+	// closing. (MyGo 1.0's Tester sends no key repeat; the repeat guard is
+	// covered by the ui package's own ShortcutRepeated test.)
 	tt.Key(0, ui.KeyEscape)
 	if ex.epgSearchQuery != "" || closed != 0 {
-		t.Fatalf("after first Escape and repeat: search=%q closes=%d", ex.epgSearchQuery, closed)
+		t.Fatalf("after first Escape: search=%q closes=%d", ex.epgSearchQuery, closed)
 	}
 	tt.Key(0, ui.KeyEscape)
 	if closed != 1 {
@@ -2026,4 +2063,42 @@ func TestPlayerAspectFitBackupRestoreConsumesPendingFit(t *testing.T) {
 	if win.setBoundsCalls != 0 {
 		t.Fatalf("SetBounds calls = %d, want 0", win.setBoundsCalls)
 	}
+}
+
+// subtitleOverlayHarness mounts the standalone subtitle overlay the way the
+// pre-1.0 frame ran it: the whole view rebuilds when the overlay's own
+// scheduling asks for a repaint (a caption hold, a cue boundary or a
+// translation retry) and when the test moves the playhead and calls rebuild.
+// The layer around the view is what a retained window does not provide, so
+// tests of the immediate overlay need it.
+type subtitleOverlayHarness struct {
+	*ui.Tester
+	tick  *ui.Signal[uint64]
+	wakes int
+}
+
+// rebuild re-runs the harness's view for the current player state.
+func (h *subtitleOverlayHarness) rebuild() {
+	h.tick.Set(h.tick.Peek() + 1)
+	h.Frame()
+}
+
+// wakeCount is how many repaints the overlay's own scheduling requested.
+func (h *subtitleOverlayHarness) wakeCount() int { return h.wakes }
+
+func newSubtitleOverlayHarness(t *testing.T, render func(), width, height float32) *subtitleOverlayHarness {
+	t.Helper()
+	h := &subtitleOverlayHarness{tick: ui.NewSignal[uint64](0)}
+	prev := playerSubtitleOverlayRepaint
+	playerSubtitleOverlayRepaint = func() {
+		h.wakes++
+		h.tick.Set(h.tick.Peek() + 1)
+	}
+	t.Cleanup(func() { playerSubtitleOverlayRepaint = prev })
+	h.Tester = newUITester(t, func() {
+		ui.DynamicOn(func() uint64 { return h.tick.Get() }, func(_ uint64) {
+			render()
+		})
+	}, width, height)
+	return h
 }

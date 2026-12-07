@@ -38,7 +38,7 @@ func TestSubtitleLiveEmbeddedCuesKeepRenderingAfterTrim(t *testing.T) {
 	publish(batch)
 	first := &a.player.subCues[0]
 	pos := batch[limit-1].Start
-	view := newUITester(t, func() { a.renderPlayerSubtitleOverlay(pos) }, 640, 420)
+	view := newSubtitleOverlayHarness(t, func() { a.renderPlayerSubtitleOverlay(pos) }, 640, 420)
 	if _, ok := view.Find("initial cue"); !ok {
 		t.Fatal("initial cue did not render")
 	}
@@ -53,7 +53,7 @@ func TestSubtitleLiveEmbeddedCuesKeepRenderingAfterTrim(t *testing.T) {
 		if got := a.playerExtra().subCuesGen; got != gen+1 {
 			t.Fatalf("cue generation = %d, want %d", got, gen+1)
 		}
-		view.Frame()
+		view.rebuild()
 		if _, ok := view.Find(label); !ok {
 			t.Fatalf("%q missing after trim. Overlay texts: %v", label, view.Texts())
 		}

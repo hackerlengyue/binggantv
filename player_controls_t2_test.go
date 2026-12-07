@@ -560,9 +560,18 @@ func TestPlayerGearLoopMenuVisibility(t *testing.T) {
 			if err := tt.Click("播放设置"); err != nil {
 				t.Fatal(err)
 			}
-			menu := tt.Menu()
+			// The player draws its menus in the window, so the gear menu's
+			// rows are labeled elements in the scene.
+			menu := tt.Texts()
 			if len(menu) == 0 {
 				t.Fatal("gear menu did not open")
+			}
+			opened := false
+			for _, label := range menu {
+				opened = opened || strings.HasPrefix(label, "播放速度")
+			}
+			if !opened {
+				t.Fatalf("gear menu did not open: %v", menu)
 			}
 			for _, prefix := range []string{"循环模式", "A-B 循环"} {
 				found := false

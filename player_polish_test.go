@@ -392,8 +392,10 @@ func TestWheelVolumeAccumulatorStaysMutedWhenVolumeDrops(t *testing.T) {
 func TestGestureOSDRepaintsOnlyDuringFades(t *testing.T) {
 	var osd playerGestureOSD
 	osd.ShowMute(playerTestClock, true, polishTestIdentity)
+	// The retained view builds once, so render it once the fade-in has
+	// begun rather than at the exact show instant, where it paints nothing.
 	view := newUITester(t, func() {
-		renderPlayerGestureOSD(24, &osd, ui.Current().Now())
+		renderPlayerGestureOSD(24, &osd, playerTestClock.Add(playerGestureOSDFadeIn))
 	}, 480, 280)
 	if _, ok := view.Find("静音"); !ok {
 		t.Fatal("gesture OSD not visible at show time")
