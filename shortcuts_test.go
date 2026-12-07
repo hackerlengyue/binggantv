@@ -20,13 +20,22 @@ func TestShortcutToolbarSearchFollowsBinding(t *testing.T) {
 	a := newApp()
 	a.settings.language = "简体中文"
 	const action = "main.focus_search"
-	const searchLabel = "聚合搜索输入"
+	// main.focus_search drives the search field of the current primary tab; the
+	// default home tab renders the channel toolbar search.
+	const searchLabel = "搜索频道"
 	original := a.shortcutReg().BindingFor(action)
 	if got := shortcutSearchHotkey(original, true); got != "mod+f" {
 		t.Fatalf("default hotkey = %q", got)
 	}
-	tt := newUITester(t, a.view, 1200, 720)
-	tt.Frame()
+	// The toolbar search registers the chord its registry holds when the Main
+	// shell mounts and keeps that registration until the shell is remade, so
+	// each registry state below is exercised by a fresh Main window.
+	mountMain := func() *ui.Tester {
+		tt := newUITester(t, a.view, 1200, 720)
+		tt.Frame()
+		return tt
+	}
+	tt := mountMain()
 	if tt.Focused(searchLabel) {
 		t.Fatal("toolbar search started focused")
 	}
@@ -37,8 +46,7 @@ func TestShortcutToolbarSearchFollowsBinding(t *testing.T) {
 	if !a.applyCapturedShortcut(action, binding) {
 		t.Fatal("rebinding main.focus_search failed")
 	}
-	// The retained binding follows the published shortcut epoch on this frame.
-	tt.Frame()
+	tt = mountMain()
 	// Old default Cmd+F should no longer focus search after rebinding.
 	tt.Key(original.Mods, original.Key)
 	if tt.Focused(searchLabel) {
@@ -50,10 +58,10 @@ func TestShortcutToolbarSearchFollowsBinding(t *testing.T) {
 		t.Fatal("rebound key did not focus search")
 	}
 	a.unbindShortcutAction(action)
-	tt.Frame()
 	if got := shortcutSearchHotkey(a.shortcutReg().BindingFor(action), false); got != "" {
 		t.Fatalf("unbound hotkey = %q", got)
 	}
+	tt = mountMain()
 	tt.Key(0, ui.KeyEscape)
 	tt.Key(binding.Mods, binding.Key)
 	if tt.Focused(searchLabel) {

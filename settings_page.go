@@ -4378,11 +4378,51 @@ func (a *app) settingsConfirmModal(cfg settingsConfirmConfig) {
 	})
 }
 
+// watchSettingsConfirmDismissal mirrors a confirmation dialog's Escape/backdrop
+// close back into the Settings model. The dialog only clears its own open
+// signal; the Show branch owning the modal is disposed with the same change, so
+// a Watch placed inside that branch never sees the false transition. This watch
+// lives outside the Show and owns the model-side dismissal instead.
+func watchSettingsConfirmDismissal(open *ui.Signal[bool], dismissed func()) {
+	if open == nil || dismissed == nil {
+		return
+	}
+	ui.Watch(open.Get, func(cur, prev bool) {
+		if prev && !cur {
+			dismissed()
+		}
+	})
+}
+
 // renderSettingsConfirmations mounts the safe confirmations the Settings window
 // owns: reset-to-defaults, Replace-mode restore, ASR model deletion, the guarded
 // playback toggles, and a pending named-proxy deletion.
 func (a *app) renderSettingsConfirmations(st *settingsState) {
 	tr := st.tr
+	watchSettingsConfirmDismissal(st.w.settings.resetConfirmOpen, func() {
+		st.a.resetConfirmOpen = false
+		st.a.publishUI(changeSettings)
+	})
+	watchSettingsConfirmDismissal(st.backupReplaceOpen, func() {
+		st.a.backupReplaceConfirmOpen = false
+		st.a.clearPendingBackupRestore()
+		st.a.publishUI(changeSettings)
+	})
+	watchSettingsConfirmDismissal(st.asrDeleteOpen, func() {
+		st.a.asrDeleteConfirmOpen = false
+		st.a.asrDeleteConfirmSpec = subtitle.ASRModelSpec{}
+		st.a.asrDeleteConfirmName = ""
+		st.a.publishUI(changeSettings)
+	})
+	watchSettingsConfirmDismissal(st.dangerOpen, func() {
+		st.a.dangerConfirmKind = ""
+		st.a.publishUI(changeSettings)
+	})
+	watchSettingsConfirmDismissal(st.proxyDeleteOpen, func() {
+		st.a.settingsSubSheet = ""
+		st.sheetOpen.Set(false)
+		st.a.publishUI(changeSettings)
+	})
 	ui.Show(st.w.settings.resetConfirmOpen.Get, func() {
 		a.settingsConfirmModal(settingsConfirmConfig{
 			key:  "alert-reset-settings",
@@ -4402,10 +4442,6 @@ func (a *app) renderSettingsConfirmations(st *settingsState) {
 				st.probes.invalidateAll()
 				st.project()
 				st.a.publishUI(changeAll)
-			},
-			onDismiss: func() {
-				st.a.resetConfirmOpen = false
-				st.a.publishUI(changeSettings)
 			},
 		})
 	})
@@ -4439,11 +4475,6 @@ func (a *app) renderSettingsConfirmations(st *settingsState) {
 				st.project()
 				a.publishUI(changeSettings)
 			},
-			onDismiss: func() {
-				st.a.backupReplaceConfirmOpen = false
-				st.a.clearPendingBackupRestore()
-				st.a.publishUI(changeSettings)
-			},
 		})
 	})
 
@@ -4465,12 +4496,6 @@ func (a *app) renderSettingsConfirmations(st *settingsState) {
 				st.project()
 				a.publishUI(changeSettings)
 			},
-			onDismiss: func() {
-				st.a.asrDeleteConfirmOpen = false
-				st.a.asrDeleteConfirmSpec = subtitle.ASRModelSpec{}
-				st.a.asrDeleteConfirmName = ""
-				st.a.publishUI(changeSettings)
-			},
 		})
 	})
 
@@ -4490,10 +4515,6 @@ func (a *app) renderSettingsConfirmations(st *settingsState) {
 				a.applyDangerToggle(kind)
 				st.project()
 				a.publishUI(changeSettings)
-			},
-			onDismiss: func() {
-				st.a.dangerConfirmKind = ""
-				st.a.publishUI(changeSettings)
 			},
 		})
 	})
@@ -4527,11 +4548,6 @@ func (a *app) renderSettingsConfirmations(st *settingsState) {
 				st.sheetOpen.Set(false)
 				st.project()
 				a.publishUI(changeAll)
-			},
-			onDismiss: func() {
-				st.a.settingsSubSheet = ""
-				st.sheetOpen.Set(false)
-				st.a.publishUI(changeSettings)
 			},
 		})
 	})
@@ -6211,6 +6227,41 @@ func localWebDAVExportErrorText(lang string) string {
 	return i18n.T(lang, "导出本地备份失败")
 }
 
+// enqueueNoticeNow queues one toast and wakes the toast hosts without a
+// dispatcher hop. It is for completions that already run on the UI thread: the
+// completion may be observed as soon as it returns, so its feedback must be in
+// the queue by then instead of waiting for another pass of the UI FIFO.
+func (a *app) enqueueNoticeNow(scope windowScope, typ, msg string) {
+	if strings.TrimSpace(msg) == "" {
+		return
+	}
+	msg = scrubNoticeCredentials(msg)
+	toast := ui.Toast{ID: msg, Title: msg, Type: typ}
+	if scope == winScopeAll || scope == winScopeNone {
+		a.appendPendingToast(toast)
+	} else {
+		a.appendScopedNotice(scopedNotice{scope: scope, toast: toast})
+	}
+	a.publishUI(changeNotices)
+}
+
+// setNoticeNow is setNotice for a completion that already runs on the UI
+// thread: the notice is queued before the completion returns.
+func (a *app) setNoticeNow(msg string, isErr bool) {
+	typ := "success"
+	if isErr {
+		typ = "error"
+	}
+	a.enqueueNoticeNow(winScopeAll, typ, msg)
+}
+
+// setInfoNoticeNowFor is setInfoNoticeFor for a completion that already runs on
+// the UI thread: the scoped info notice is queued before the completion
+// returns.
+func (a *app) setInfoNoticeNowFor(scope windowScope, msg string) {
+	a.enqueueNoticeNow(scope, "info", msg)
+}
+
 func (a *app) testWebDAVConnectionAsync() {
 	lang := a.settings.language
 	tr := func(s string) string { return i18n.T(lang, s) }
@@ -6236,10 +6287,10 @@ func (a *app) testWebDAVConnectionAsync() {
 					// Settings closed while the probe was in flight.
 					return
 				}
-				a.setNotice(tr("WebDAV 连接失败：")+webDAVErrorText(lang, err), true)
+				a.setNoticeNow(tr("WebDAV 连接失败：")+webDAVErrorText(lang, err), true)
 				return
 			}
-			a.setNotice(tr("WebDAV 连接成功"), false)
+			a.setNoticeNow(tr("WebDAV 连接成功"), false)
 		})
 	}()
 }
@@ -6276,16 +6327,16 @@ func (a *app) uploadWebDAVBackupAsync() {
 			if uploadErr != nil {
 				var localErr *webDAVLocalExportError
 				if errors.As(uploadErr, &localErr) {
-					a.setNotice(tr("WebDAV 上传失败：")+localWebDAVExportErrorText(lang), true)
+					a.setNoticeNow(tr("WebDAV 上传失败：")+localWebDAVExportErrorText(lang), true)
 					return
 				}
 				if errors.Is(uploadErr, context.Canceled) {
 					return
 				}
-				a.setNotice(tr("WebDAV 上传失败：")+webDAVErrorText(lang, uploadErr), true)
+				a.setNoticeNow(tr("WebDAV 上传失败：")+webDAVErrorText(lang, uploadErr), true)
 				return
 			}
-			a.setNotice(tr("已上传备份到 WebDAV 服务器"), false)
+			a.setNoticeNow(tr("已上传备份到 WebDAV 服务器"), false)
 		})
 	}()
 }
@@ -6321,7 +6372,7 @@ func (a *app) pullWebDAVMergeAsync() {
 				if errors.Is(downloadErr, context.Canceled) {
 					return
 				}
-				a.setNotice(tr("WebDAV 拉取失败：")+webDAVErrorText(lang, downloadErr), true)
+				a.setNoticeNow(tr("WebDAV 拉取失败：")+webDAVErrorText(lang, downloadErr), true)
 			})
 			return
 		}
@@ -6342,7 +6393,7 @@ func (a *app) pullWebDAVMergeAsync() {
 				if errors.Is(importErr, context.Canceled) {
 					return
 				}
-				a.setNotice(tr("恢复备份失败：")+backupImportErrorText(lang, importErr), true)
+				a.setNoticeNow(tr("恢复备份失败：")+backupImportErrorText(lang, importErr), true)
 			})
 			return
 		}
@@ -9537,7 +9588,7 @@ func (a *app) renderAPTVSettingsShortcuts(st *settingsState) {
 					if i > 0 {
 						layout.Divider(layout.DividerProps{})
 					}
-					ui.Row().Key("shortcut-row-"+actionID).Style(s.Width(s.Fill), s.Padding(10, 14), s.Align(s.Center), s.Gap(10), s.Wrap(true)).Children(func() {
+					ui.Row().Key("shortcut-row-"+actionID).Style(s.Width(s.Fill), s.Padding(7, 14), s.Align(s.Center), s.Gap(10), s.Wrap(true)).Children(func() {
 						ui.Row().Style(s.Grow(1), s.MinWidth(160), s.Align(s.Center), s.Gap(8)).Children(func() {
 							ui.Text(st.trs(act.Label)).Style(s.FontSize(13.5), s.FontWeight(s.Medium), lobeBodyColor(), s.SingleLine(true))
 							if overridden {

@@ -218,7 +218,7 @@ func (a *app) startUpdateCheckInternal(isAuto bool) bool {
 		}
 		now := time.Now()
 		if !a.updateCheckLastAt.IsZero() && now.Sub(a.updateCheckLastAt) < updateCheckCooldown {
-			a.setInfoNoticeFor(winScopeSettings, a.locText("检查更新过于频繁，请稍后重试"))
+			a.setInfoNoticeNowFor(winScopeSettings, a.locText("检查更新过于频繁，请稍后重试"))
 			return false
 		}
 	}

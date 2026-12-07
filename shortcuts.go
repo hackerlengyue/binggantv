@@ -890,7 +890,9 @@ func (a *app) bindMainShortcut(w *windowSignals, actionID string, fn func()) {
 // bindPlayerShortcut registers a ScopePlayer shortcut through the custom
 // registry, re-registering in place as the binding or capture state changes.
 // blocked is read at delivery time, preserving the player's focus, modal and
-// menu guards.
+// menu guards. For the fullscreen action it also carries the bare F11 alias
+// while the Main window claims F11: the native View menu then no longer owns
+// the key, so the player must take it over without a remount.
 func (a *app) bindPlayerShortcut(w *windowSignals, blocked func() bool, actionID string, fn func()) {
 	if fn == nil {
 		return
@@ -902,6 +904,22 @@ func (a *app) bindPlayerShortcut(w *windowSignals, blocked func() bool, actionID
 			return
 		}
 		ui.Shortcut(k.mods, k.key, func() {
+			if blocked != nil && blocked() {
+				return
+			}
+			fn()
+		})
+		if actionID != "player.toggle_fullscreen" || !a.playerFullscreenF11Available() ||
+			a.shortcutReg().BindingFor(actionID) == (ShortcutBinding{Key: ui.KeyF11}) {
+			return
+		}
+		// The View menu exposes F11 only while Main leaves that chord free.
+		// Once Main takes F11 the menu stops owning it, and the mounted player
+		// registers its own alias for the new shortcut epoch.
+		if a.isShortcutBindingFreeInScope(ScopeMain, ShortcutBinding{Key: ui.KeyF11}) {
+			return
+		}
+		ui.Shortcut(0, ui.KeyF11, func() {
 			if blocked != nil && blocked() {
 				return
 			}

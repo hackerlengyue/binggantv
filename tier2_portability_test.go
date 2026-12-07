@@ -439,6 +439,9 @@ func TestUpdaterAboutFetchesAndRendersRelease(t *testing.T) {
 	waitForUpdateCheck(t, a, jobs)
 
 	a.updateCheckResult = &updater.Result{Current: "0.1.4"}
+	// A result change reaches the retained Settings window through its settings
+	// projection, exactly as the completion dispatched by startUpdateCheck does.
+	a.publishUI(changeSettings)
 	tt.Frame()
 	if !tt.HasText("已是最新版本（v0.1.4）") {
 		t.Fatalf("up-to-date text missing: %q", tt.Texts())
