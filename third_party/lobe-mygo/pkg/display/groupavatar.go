@@ -1,6 +1,7 @@
 package display
 
 import (
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
@@ -11,7 +12,7 @@ type GroupAvatarItem struct {
 	// Image shows instead, covering the avatar.
 	Image ui.ImageSource
 	// Background fills the avatar.
-	Background ui.Color
+	Background s.Color
 	// Fallback is what a name shows without an Image, as Avatar's.
 	Fallback AvatarFallback
 }
@@ -62,8 +63,7 @@ var groupCornerRadius = map[GroupCorner]float32{
 
 // GroupAvatar shows a group, as a group chat, by the avatars of its members in a grid on a light
 // fill; one member's avatar shows large.
-func GroupAvatar(c *ui.Context, p GroupAvatarProps) ui.Element {
-	tk := theme.TokensOf(c)
+func GroupAvatar(p GroupAvatarProps) ui.Element {
 	size := p.Size
 	if size <= 0 {
 		size = 32
@@ -83,25 +83,41 @@ func GroupAvatar(c *ui.Context, p GroupAvatarProps) ui.Element {
 	pitch := (total-float32(cols-1)*gap)/float32(cols) + gap
 	items := p.Avatars[:min(len(p.Avatars), cols*cols)]
 
-	root := ui.Box(c).Size(size, size).Shrink(0).Clip().Background(tk.FillTertiary).Radius(size * groupCornerRadius[p.Corner])
-	return root.Children(func() {
+	root := ui.Box()
+	root.Style(
+		s.Width(size),
+		s.Height(size),
+		s.NoShrink(true),
+		s.Overflow(s.Clip),
+		s.Radius(size*groupCornerRadius[p.Corner]),
+		theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.FillTertiary) }),
+	)
+	root.Children(func() {
 		if len(items) == 1 {
 			one := size * 0.8
-			groupMember(c.Key(0), items[0], one, p.AvatarShape).Absolute().Left((size - one) / 2).Top((size - one) / 2)
+			groupMember(items[0], one, p.AvatarShape).Style(
+				s.Position(s.Absolute),
+				s.Left((size-one)/2),
+				s.Top((size-one)/2),
+			)
 			return
 		}
 		rows := (len(items) + cols - 1) / cols
 		top := (size - (float32(rows-1)*pitch + avatar)) / 2
 		left := (size - total) / 2
 		for i, it := range items {
-			groupMember(c.Key(i), it, avatar, p.AvatarShape).Absolute().
-				Left(left + float32(i%cols)*pitch).Top(top + float32(i/cols)*pitch)
+			groupMember(it, avatar, p.AvatarShape).Style(
+				s.Position(s.Absolute),
+				s.Left(left+float32(i%cols)*pitch),
+				s.Top(top+float32(i/cols)*pitch),
+			)
 		}
 	})
+	return root
 }
 
-func groupMember(c *ui.Context, it GroupAvatarItem, size float32, shape AvatarShape) ui.Element {
-	return Avatar(c, it.Avatar, AvatarProps{Size: size, Shape: shape, Image: it.Image, Background: it.Background, Fallback: it.Fallback})
+func groupMember(it GroupAvatarItem, size float32, shape AvatarShape) ui.Element {
+	return Avatar(it.Avatar, AvatarProps{Size: size, Shape: shape, Image: it.Image, Background: it.Background, Fallback: it.Fallback})
 }
 
 func floor(v float32) float32 { return float32(int(v)) }

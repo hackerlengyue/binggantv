@@ -3,6 +3,7 @@ package display
 import (
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
@@ -17,7 +18,7 @@ const (
 )
 
 type ListItem struct {
-	// Key is what List returns in the frame the item is clicked, and what Active names.
+	// Key is what OnSelect reports when the item is clicked, and what Active names.
 	Key string
 	// Label is the item's text, on one line; Description shows under it in small type.
 	Label, Description string
@@ -42,128 +43,197 @@ type ListItem struct {
 type ListProps struct {
 	// Items are the rows, in order.
 	Items []ListItem
-	// Active is the Key of the row shown as chosen.
-	Active string
+	// Active reports the Key of the row shown as chosen, followed as it changes; nil is none.
+	Active func() string
+	// OnSelect runs with the Key of a row clicked.
+	OnSelect func(key string)
 	// Variant picks the container: Filled tints it and Outlined borders it, both padded by 4.
 	Variant ListVariant
 	// Compact narrows the rows' side padding from 12 to 8.
 	Compact bool
-	// Collapse turns the rows, from 0 to 1, into squares centered in RailWidth that show only
-	// their icon or avatar, as a side nav collapsing to a rail: follow its progress for the rows
-	// to slide along with its width.
-	Collapse float32
+	// Collapse follows the rows, from 0 to 1, as they turn into squares centered in RailWidth
+	// that show only their icon or avatar, as a side nav collapsing to a rail: give its progress
+	// for the rows to slide along with its width.
+	Collapse func() float32
 	// RailWidth is the width the collapsed rows center in: the list's own when zero.
 	RailWidth float32
 }
 
-var listTransition = ui.ElementTransition{Duration: 150 * time.Millisecond, Ease: motion.EaseOut, Colors: true}
-
-// List shows rows of navigation or settings, each with an icon, a label, an optional description
-// and extra text; it returns the Key of the row clicked in the frame, or "".
-func List(c *ui.Context, p ListProps) string {
-	tk := theme.TokensOf(c)
-	root := ui.Column(c).Gap(2).AlignSelf(ui.Stretch)
-	switch p.Variant {
-	case ListFilled:
-		root.Padding(4).Radius(tk.BorderRadiusLG).Background(tk.FillQuaternary)
-	case ListOutlined:
-		root.Padding(4).Radius(tk.BorderRadiusLG).Border(1, tk.BorderSecondary)
-	}
-	clicked := ""
-	root.Children(func() {
-		for i, it := range p.Items {
-			if it.Divider {
-				ui.Box(c.Key(i)).Height(1).Margin(4, 0).AlignSelf(ui.Stretch).Background(tk.BorderSecondary)
-				continue
-			}
-			if listRow(c.Key(it.Key), tk, it, it.Key == p.Active, p, root.LayoutBounds().W) {
-				clicked = it.Key
-			}
-		}
-	})
-	return clicked
+var listTransition = &ui.Transition{
+	Animation: ui.Animation{Duration: 150 * time.Millisecond, Ease: motion.EaseOut},
+	Colors:    true,
 }
 
-func listRow(c *ui.Context, tk *theme.Tokens, it ListItem, active bool, p ListProps, width float32) bool {
-	clicked := false
-	cell := ui.Box(c).AlignSelf(ui.Stretch)
+// List shows rows of navigation or settings, each with an icon, a label, an optional description
+// and extra text; OnSelect gets the Key of the row clicked.
+func List(p ListProps) ui.Element {
+	root := ui.Column()
+	root.Style(s.Gap(2), s.AlignSelf(s.Stretch))
+	switch p.Variant {
+	case ListFilled:
+		root.Style(s.Padding(4), theme.Style(func(tk *theme.Tokens) s.Attr {
+			return s.Of(s.Radius(tk.BorderRadiusLG), s.Background(tk.FillQuaternary))
+		}))
+	case ListOutlined:
+		root.Style(s.Padding(4), theme.Style(func(tk *theme.Tokens) s.Attr {
+			return s.Of(s.Radius(tk.BorderRadiusLG), s.BorderWidth(1), s.BorderColor(tk.BorderSecondary))
+		}))
+	}
+	root.Children(func() {
+		for _, it := range p.Items {
+			if it.Divider {
+				ui.Box().Style(
+					s.Height(1),
+					s.Margin(4, 0),
+					s.AlignSelf(s.Stretch),
+					theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BorderSecondary) }),
+				)
+				continue
+			}
+			listRow(root, it, p)
+		}
+	})
+	return root
+}
+
+func listRow(root ui.Element, it ListItem, p ListProps) {
+	active := func() bool { return p.Active != nil && p.Active() == it.Key }
+	collapse := func() float32 {
+		if p.Collapse == nil {
+			return 0
+		}
+		return min(max(p.Collapse(), 0), 1)
+	}
+	pad := float32(12)
+	if p.Compact {
+		pad = 8
+	}
+	hover := ui.NewSignal(false)
+	cell := ui.Box().Style(s.AlignSelf(s.Stretch))
+	cell.OnHover(hover.Set)
 	cell.Children(func() {
-		row := ui.ButtonBase(c).Label(it.Label).Disabled(it.Disabled).Row().Gap(12).AlignItems(ui.Center).
-			Justify(ui.Start).MinHeight(32).PaddingY(6).PaddingX(12).Radius(tk.BorderRadius).
-			FontSize(14).AlignSelf(ui.Stretch).Transition(listTransition)
-		pad := float32(12)
-		if p.Compact {
-			pad = 8
-			row.PaddingX(8)
-		}
-		k := min(max(p.Collapse, 0), 1)
-		fg := tk.TextSecondary
-		switch {
-		case it.Disabled:
-			row.Opacity(0.45).Cursor(ui.CursorNotAllowed)
-		case active:
-			fg = tk.Text
-			row.Background(tk.FillSecondary).Cursor(ui.CursorPointer)
-		case row.Hovered():
-			fg = tk.Text
-			row.Background(tk.FillTertiary).Cursor(ui.CursorPointer)
-		default:
-			row.Cursor(ui.CursorPointer)
-		}
-		if it.Danger {
-			fg = tk.Error
-		}
-		row.TextColor(fg)
+		row := ui.ButtonBase().Label(it.Label)
+		row.Style(
+			s.Direction(s.Horizontal),
+			s.Gap(12),
+			s.Align(s.Center),
+			s.Justify(s.Start),
+			s.MinHeight(32),
+			s.PaddingY(6),
+			s.PaddingX(pad),
+			s.FontSize(14),
+			s.AlignSelf(s.Stretch),
+			s.Cursor(s.CursorPointer),
+			s.Disabled(s.Opacity(0.45), s.Cursor(s.CursorNotAllowed)),
+			ui.Animate(listTransition),
+			theme.Style(func(tk *theme.Tokens) s.Attr {
+				isActive := active()
+				attrs := []s.Attr{}
+				switch {
+				case it.Disabled:
+					attrs = append(attrs, s.TextColor(tk.TextSecondary))
+				case isActive:
+					attrs = append(attrs, s.TextColor(tk.Text), s.Background(tk.FillSecondary), s.Cursor(s.CursorPointer))
+				default:
+					attrs = append(attrs, s.TextColor(tk.TextSecondary),
+						s.Hover(s.Background(tk.FillTertiary), s.TextColor(tk.Text), s.Cursor(s.CursorPointer)))
+				}
+				if it.Danger {
+					attrs = append(attrs, s.TextColor(tk.Error))
+				}
+				attrs = append(attrs, s.Radius(tk.BorderRadius))
+				return s.Of(attrs...)
+			}),
+		)
+		row.Disabled(it.Disabled)
+		row.OnClick(func() {
+			if !it.Disabled && p.OnSelect != nil {
+				p.OnSelect(it.Key)
+			}
+		})
+
 		var lead ui.Element
 		row.Children(func() {
-			lead = ui.Row(c).Shrink(0).Children(func() {
+			lead = ui.Row().Style(s.NoShrink(true))
+			lead.Children(func() {
 				switch {
 				case it.Avatar != nil:
 					it.Avatar()
 				case it.Icon != nil:
-					ui.Icon(c, it.Icon).FontSize(16)
+					ui.Icon(it.Icon).Style(s.FontSize(16))
 				}
 			})
-			text := ui.Column(c).Gap(1).Grow(1).Basis(0).MinWidth(0)
-			if k > 0 {
-				text.Clip().Opacity(1 - k)
-			}
+			text := ui.Column().Style(s.Gap(1), s.Grow(1), s.Basis(0), s.MinWidth(0), s.Overflow(s.Clip),
+				s.Opacity(func() float32 { return 1 - collapse() }))
 			text.Children(func() {
-				label := ui.Text(c, it.Label).SingleLine()
-				if active {
-					label.FontWeight(500)
-				}
+				ui.Text(it.Label).Style(
+					s.SingleLine(true),
+					s.FontWeight(func() s.Weight {
+						if active() {
+							return s.Medium
+						}
+						return s.Regular
+					}),
+				)
 				if it.Description != "" {
-					ui.Text(c, it.Description).SingleLine().FontSize(12).LineHeight(1.4).TextColor(tk.TextDescription)
+					ui.Text(it.Description).Style(
+						s.SingleLine(true),
+						s.FontSize(12),
+						s.LineHeight(1.4),
+						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
+					)
 				}
 			})
-			if it.Extra != "" && k < 1 {
-				ui.Text(c, it.Extra).FontSize(12).TextColor(tk.TextDescription).Shrink(0).Opacity(1 - k)
+			if it.Extra != "" {
+				extra := ui.Text(it.Extra).Style(
+					s.FontSize(12),
+					s.NoShrink(true),
+					s.Opacity(func() float32 { return 1 - collapse() }),
+					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
+				)
+				extra.Hidden(func() bool { return collapse() >= 1 })
 			}
 		})
-		if k > 0 {
-			railRow(c, row, lead, k, pad, p.RailWidth, width)
+
+		if p.Collapse != nil {
+			rowSize, leadSize, rootSize := row.Size(), lead.Size(), root.Size()
+			row.Style(s.Dynamic(func() s.Attr {
+				k := collapse()
+				sz := rowSize.Get()
+				glyph := leadSize.Get().Width
+				width := rootSize.Get().Width
+				if k <= 0 || sz.Height <= 0 || glyph <= 0 || width <= 0 {
+					return s.Attr{}
+				}
+				rail := p.RailWidth
+				if rail <= 0 {
+					rail = width
+				}
+				sq := sz.Height
+				lerp := func(a, b float32) float32 { return a + (b-a)*k }
+				return s.Of(
+					s.AlignSelf(s.Start),
+					s.Width(lerp(width, sq)),
+					s.Gap(lerp(12, 0)),
+					s.Margin(0, 0, 0, lerp(0, (rail-sq)/2)),
+					s.Padding(6, lerp(pad, 0), 6, lerp(pad, (sq-glyph)/2)),
+				)
+			}))
 		}
-		clicked = row.Clicked()
-		if it.Actions != nil && (it.ShowAction || cell.Hovered() || cell.FocusWithin()) {
-			ui.Row(c).Absolute().Right(8).Top(0).Bottom(0).Gap(4).AlignItems(ui.Center).Children(it.Actions)
+
+		if it.Actions != nil {
+			ui.Show(func() bool {
+				return it.ShowAction || hover.Get() || cell.FocusWithin()
+			}, func() {
+				ui.Row().Style(
+					s.Position(s.Absolute),
+					s.Right(8),
+					s.Top(0),
+					s.Bottom(0),
+					s.Gap(4),
+					s.Align(s.Center),
+				).Children(it.Actions)
+			})
 		}
 	})
-	return clicked
-}
-
-// railRow narrows row toward a square centered in the rail, its lead centered in the square, as
-// k goes to 1. The sizes are those of the last frame, as the rows keep their height.
-func railRow(c *ui.Context, row, lead ui.Element, k, pad, rail, width float32) {
-	sq, glyph := row.LayoutBounds().H, lead.LayoutBounds().W
-	if sq <= 0 || glyph <= 0 || width <= 0 {
-		c.Invalidate()
-		return
-	}
-	if rail <= 0 {
-		rail = width
-	}
-	lerp := func(a, b float32) float32 { return a + (b-a)*k }
-	row.AlignSelf(ui.Start).Width(lerp(width, sq)).Gap(lerp(12, 0)).
-		Margin(0, 0, 0, lerp(0, (rail-sq)/2)).Padding(6, lerp(pad, 0), 6, lerp(pad, (sq-glyph)/2))
 }

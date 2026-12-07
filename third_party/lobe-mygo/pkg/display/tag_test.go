@@ -1,11 +1,12 @@
 package display
 
 import (
-	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
-	"github.com/lobehub/lobe-mygo/pkg/theme"
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
+	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
 type tagHarness struct {
@@ -19,10 +20,12 @@ func newTagHarness(t *testing.T, p TagProps) *tagHarness {
 	if p.Closable {
 		p.OnClose = func() { h.closed++ }
 	}
-	h.tt = ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Fill().Center().Children(func() {
-			Tag(c, "Beta", p).Label("TagBox")
+	h.tt = testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(
+			s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center),
+		).Children(func() {
+			Tag("Beta", p).Label("TagBox")
 		})
 	}, 200, 120)
 	return h
@@ -37,14 +40,14 @@ func (h *tagHarness) bounds() ui.Rect {
 	return b
 }
 
-func (h *tagHarness) pixel(x, y float32) ui.Color {
+func (h *tagHarness) pixel(x, y float32) s.Color {
 	img := h.tt.Image()
 	scale := float32(img.Bounds().Dx()) / 200
 	px := img.RGBAAt(int(x*scale), int(y*scale))
-	return ui.RGB(px.R, px.G, px.B)
+	return s.RGB(px.R, px.G, px.B)
 }
 
-func (h *tagHarness) surface() ui.Color {
+func (h *tagHarness) surface() s.Color {
 	b := h.bounds()
 	return h.pixel(b.X+2.5, b.Y+b.H/2)
 }
@@ -65,14 +68,14 @@ func TestTagSurfaces(t *testing.T) {
 	cases := []struct {
 		name string
 		p    TagProps
-		want ui.Color
+		want s.Color
 	}{
 		{"default filled", TagProps{}, testkit.Over(tk.BgLayout, tk.FillTertiary)},
 		{"red filled", TagProps{Color: TagRed}, testkit.Over(tk.BgLayout, tk.RedFillTertiary)},
 		{"red solid", TagProps{Color: TagRed, Variant: TagSolid}, tk.Red},
 		{"error filled", TagProps{Color: TagError}, testkit.Over(tk.BgLayout, tk.ErrorFillTertiary)},
 		{"processing is info", TagProps{Color: TagProcessing}, testkit.Over(tk.BgLayout, tk.InfoFillTertiary)},
-		{"custom hex", TagProps{Color: TagColor("#7c3aed")}, ui.Hex("#7c3aed")},
+		{"custom hex", TagProps{Color: TagColor("#7c3aed")}, s.Hex("#7c3aed")},
 		{"borderless", TagProps{Color: TagRed, Variant: TagBorderless}, tk.BgLayout},
 		{"outlined default", TagProps{Variant: TagOutlined}, tk.BgContainer},
 	}
@@ -93,14 +96,14 @@ func TestTagOutlinedBorder(t *testing.T) {
 }
 
 func TestReadableOn(t *testing.T) {
-	black, white := ui.RGB(0, 0, 0), ui.RGB(255, 255, 255)
+	black, white := s.RGB(0, 0, 0), s.RGB(255, 255, 255)
 	for _, c := range []struct {
-		bg, want ui.Color
+		bg, want s.Color
 	}{
-		{ui.Hex("#ffffff"), black},
-		{ui.Hex("#fadb14"), black},
-		{ui.Hex("#000000"), white},
-		{ui.Hex("#0958d9"), white},
+		{s.Hex("#ffffff"), black},
+		{s.Hex("#fadb14"), black},
+		{s.Hex("#000000"), white},
+		{s.Hex("#0958d9"), white},
 	} {
 		if got := readableOn(c.bg); got != c.want {
 			t.Errorf("readableOn(%+v) = %+v, want %+v", c.bg, got, c.want)

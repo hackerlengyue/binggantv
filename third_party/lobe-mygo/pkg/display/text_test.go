@@ -4,16 +4,18 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
-func textTester(s string, p TextProps, width float32) *ui.Tester {
-	return ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Padding(20).Children(func() {
-			ui.Column(c).Width(width).Children(func() { Text(c, s, p) })
+func textTester(t *testing.T, text string, p TextProps, width float32) *ui.Tester {
+	t.Helper()
+	return testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20)).Children(func() {
+			ui.Column().Style(s.Width(width)).Children(func() { Text(text, p) })
 		})
 	}, 400, 200)
 }
@@ -22,15 +24,15 @@ func TestTextTypesColorTheInk(t *testing.T) {
 	tk := theme.Light()
 	for _, tc := range []struct {
 		typ  TextType
-		want ui.Color
+		want s.Color
 	}{{TextDefault, tk.Text}, {TextSecondary, tk.TextDescription}, {TextDanger, tk.Error}, {TextSuccess, tk.Success}} {
-		tt := textTester("MMMM", TextProps{Type: tc.typ, FontSize: 32, Strong: true}, 300)
+		tt := textTester(t, "MMMM", TextProps{Type: tc.typ, FontSize: 32, Strong: true}, 300)
 		r, _ := tt.Find("MMMM")
 		if got := testkit.Ink(tt, 400, r, tk.BgLayout); !testkit.Near(got, tc.want) {
 			t.Errorf("type %d ink %+v, want %+v", tc.typ, got, tc.want)
 		}
 	}
-	tt := textTester("MMMM", TextProps{Type: TextDanger, Disabled: true, FontSize: 32}, 300)
+	tt := textTester(t, "MMMM", TextProps{Type: TextDanger, Disabled: true, FontSize: 32}, 300)
 	r, _ := tt.Find("MMMM")
 	if got := testkit.Ink(tt, 400, r, tk.BgLayout); !testkit.Near(got, tk.TextDisabled) {
 		t.Errorf("disabled ink %+v, want TextDisabled", got)
@@ -40,7 +42,7 @@ func TestTextTypesColorTheInk(t *testing.T) {
 func TestTextHeadingsScaleTheFont(t *testing.T) {
 	sizes := map[int]float32{}
 	for _, h := range []int{0, 1, 2, 3, 4, 5} {
-		tt := textTester("Title", TextProps{Heading: h}, 300)
+		tt := textTester(t, "Title", TextProps{Heading: h}, 300)
 		r, _ := tt.Find("Title")
 		sizes[h] = r.H
 	}
@@ -54,9 +56,9 @@ func TestTextHeadingsScaleTheFont(t *testing.T) {
 
 func TestTextEllipsisRows(t *testing.T) {
 	long := "Talk to your agents and keep every conversation in one place, searchable and shared."
-	one := textTester(long, TextProps{Rows: 1}, 120)
-	two := textTester(long, TextProps{Rows: 2}, 120)
-	free := textTester(long, TextProps{}, 120)
+	one := textTester(t, long, TextProps{Rows: 1}, 120)
+	two := textTester(t, long, TextProps{Rows: 2}, 120)
+	free := textTester(t, long, TextProps{}, 120)
 	r1, _ := one.Find(long)
 	r2, _ := two.Find(long)
 	rf, _ := free.Find(long)
@@ -67,7 +69,7 @@ func TestTextEllipsisRows(t *testing.T) {
 
 func TestTextMarkHighlights(t *testing.T) {
 	tk := theme.Light()
-	tt := textTester("Note", TextProps{Mark: true}, 300)
+	tt := textTester(t, "Note", TextProps{Mark: true}, 300)
 	r, _ := tt.Find("Note")
 	if got := testkit.PixelAt(tt, 400, r.X+r.W/2, r.Y+1); !testkit.Near(got, tk.Yellow) {
 		t.Errorf("mark background %+v, want Yellow", got)
@@ -76,7 +78,7 @@ func TestTextMarkHighlights(t *testing.T) {
 
 func TestTextShinySweeps(t *testing.T) {
 	tk := theme.Light()
-	tt := textTester("MMMMMMMMMMMM", TextProps{Shiny: true, FontSize: 32, Strong: true}, 380)
+	tt := textTester(t, "MMMMMMMMMMMM", TextProps{Shiny: true, FontSize: 32, Strong: true}, 380)
 	r, _ := tt.Find("MMMMMMMMMMMM")
 	left := ui.Rect{X: r.X, Y: r.Y, W: r.W / 4, H: r.H}
 	right := ui.Rect{X: r.X + r.W*3/4, Y: r.Y, W: r.W / 4, H: r.H}

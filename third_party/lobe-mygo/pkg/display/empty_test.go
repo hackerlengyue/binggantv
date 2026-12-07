@@ -3,16 +3,18 @@ package display
 import (
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
 func TestEmptyStacksIconTitleDescriptionAction(t *testing.T) {
-	tt := ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Width(400).Children(func() {
-			Empty(c, EmptyProps{Icon: lucide.Inbox(), Title: "No messages", Description: "New messages show here.", Action: func() { ui.Text(c, "Compose") }})
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Width(400)).Children(func() {
+			Empty(EmptyProps{Icon: lucide.Inbox(), Title: "No messages", Description: "New messages show here.", Action: func() { ui.Text("Compose") }})
 		})
 	}, 400, 400)
 	title, _ := tt.Find("No messages")
@@ -35,9 +37,11 @@ func TestEmptyStacksIconTitleDescriptionAction(t *testing.T) {
 }
 
 func TestEmptyPageType(t *testing.T) {
-	tt := ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Width(400).Children(func() { Empty(c, EmptyProps{Title: "Nothing here", Page: true}) })
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Width(400)).Children(func() {
+			Empty(EmptyProps{Title: "Nothing here", Page: true})
+		})
 	}, 400, 400)
 	r, _ := tt.Find("Nothing here")
 	if r.H < 20 {

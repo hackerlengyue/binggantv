@@ -4,39 +4,46 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
-func listTester(active *string, clicked *[]string, actions *int) *ui.Tester {
-	return ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Padding(20).Width(320).Children(func() {
-			k := List(c, ListProps{Active: *active, Items: []ListItem{
-				{Key: "chat", Label: "Chat", Description: "Talk to agents", Icon: lucide.MessageSquare(), Extra: "12"},
-				{Key: "files", Label: "Files", Actions: func() {
-					if ui.ButtonBase(c).Label("Pin").Size(20, 20).Clicked() {
-						*actions++
-					}
-				}},
-				{Divider: true},
-				{Key: "trash", Label: "Trash", Danger: true},
-				{Key: "locked", Label: "Locked", Disabled: true},
-			}})
-			if k != "" {
-				*clicked = append(*clicked, k)
-				*active = k
-			}
+func listTester(t *testing.T, active *ui.Signal[string], clicked *[]string, actions *int) *ui.Tester {
+	t.Helper()
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20), s.Width(320)).Children(func() {
+			List(ListProps{
+				Active: active.Get,
+				OnSelect: func(k string) {
+					*clicked = append(*clicked, k)
+					active.Set(k)
+				},
+				Items: []ListItem{
+					{Key: "chat", Label: "Chat", Description: "Talk to agents", Icon: lucide.MessageSquare(), Extra: "12"},
+					{Key: "files", Label: "Files", Actions: func() {
+						pin := ui.ButtonBase().Label("Pin")
+						pin.Style(s.Width(20), s.Height(20))
+						pin.OnClick(func() { *actions++ })
+					}},
+					{Divider: true},
+					{Key: "trash", Label: "Trash", Danger: true},
+					{Key: "locked", Label: "Locked", Disabled: true},
+				},
+			})
 		})
 	}, 360, 300)
+	tt.Frame()
+	return tt
 }
 
 func TestListClicksAndActive(t *testing.T) {
 	tk := theme.Light()
-	active, clicked, actions := "chat", []string{}, 0
-	tt := listTester(&active, &clicked, &actions)
+	active, clicked, actions := ui.NewSignal("chat"), []string{}, 0
+	tt := listTester(t, active, &clicked, &actions)
 	chat, _ := tt.AccessByRole(ui.RoleButton, "Chat")
 	if got := testkit.PixelAt(tt, 360, chat.Bounds.X+4, chat.Bounds.Y+chat.Bounds.H/2); !testkit.Near(got, testkit.Over(tk.BgLayout, tk.FillSecondary)) {
 		t.Errorf("active row %+v, want FillSecondary", got)
@@ -56,19 +63,19 @@ func TestListClicksAndActive(t *testing.T) {
 	tt.Frame()
 	tt.Click("Locked")
 	tt.Frame()
-	if len(clicked) != 1 || clicked[0] != "trash" || active != "trash" {
-		t.Errorf("clicked %q active %q", clicked, active)
+	if len(clicked) != 1 || clicked[0] != "trash" || active.Peek() != "trash" {
+		t.Errorf("clicked %q active %q", clicked, active.Peek())
 	}
 }
 
 func TestListActionsShowOnHover(t *testing.T) {
-	active, clicked, actions := "", []string{}, 0
-	tt := listTester(&active, &clicked, &actions)
+	active, clicked, actions := ui.NewSignal(""), []string{}, 0
+	tt := listTester(t, active, &clicked, &actions)
 	if _, ok := tt.AccessByRole(ui.RoleButton, "Pin"); ok {
 		t.Fatal("actions show while the row is not hovered")
 	}
 	files, _ := tt.AccessByRole(ui.RoleButton, "Files")
-	tt.Move(files.Bounds.X+40, files.Bounds.Y+files.Bounds.H/2)
+	tt.MoveTo(ui.Point{X: files.Bounds.X + 40, Y: files.Bounds.Y + files.Bounds.H/2})
 	tt.Advance(time.Second)
 	tt.Frame()
 	pin, ok := tt.AccessByRole(ui.RoleButton, "Pin")
@@ -78,29 +85,38 @@ func TestListActionsShowOnHover(t *testing.T) {
 	if end := files.Bounds.X + files.Bounds.W - 8; pin.Bounds.X+pin.Bounds.W < end-0.5 || pin.Bounds.X+pin.Bounds.W > end+0.5 {
 		t.Errorf("actions end at %v, want 8 DIPs from the row end %v", pin.Bounds.X+pin.Bounds.W, end)
 	}
-	tt.ClickAt(pin.Bounds.X+10, pin.Bounds.Y+10)
+	tt.ClickAt(pin.Bounds.Center())
 	tt.Frame()
 	if actions != 1 || len(clicked) != 0 {
 		t.Errorf("action clicks %d, row clicks %q: want the action alone", actions, clicked)
 	}
 }
 
-func railTester(collapse *float32, width float32) *ui.Tester {
-	return ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Width(width).Children(func() {
-			List(c, ListProps{Active: "home", Collapse: *collapse, RailWidth: 53, Items: []ListItem{
-				{Key: "home", Label: "Home", Icon: lucide.House()},
-				{Key: "files", Label: "Files", Icon: lucide.Folder()},
-				{Key: "rene", Label: "Rene Wang", Description: "Playing Cursor", Avatar: func() {
-					ui.Box(c).Size(36, 36).Background(ui.RGB(20, 120, 220)).Label("avatar")
-				}},
-			}})
+func railTester(t *testing.T, collapse *ui.Signal[float32], width float32) *ui.Tester {
+	t.Helper()
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Width(width)).Children(func() {
+			List(ListProps{
+				Active:    func() string { return "home" },
+				Collapse:  collapse.Get,
+				RailWidth: 53,
+				Items: []ListItem{
+					{Key: "home", Label: "Home", Icon: lucide.House()},
+					{Key: "files", Label: "Files", Icon: lucide.Folder()},
+					{Key: "rene", Label: "Rene Wang", Description: "Playing Cursor", Avatar: func() {
+						ui.Box().Style(s.Width(36), s.Height(36), s.Background(s.RGB(20, 120, 220))).Label("avatar")
+					}},
+				},
+			})
 		})
 	}, 400, 300)
+	tt.Frame()
+	tt.Frame()
+	return tt
 }
 
-func glyphX(t *testing.T, tt *ui.Tester, bg ui.Color, row ui.Rect) float32 {
+func glyphX(t *testing.T, tt *ui.Tester, bg s.Color, row ui.Rect) float32 {
 	t.Helper()
 	for x := row.X; x < row.X+row.W; x += 0.5 {
 		if !testkit.Near(testkit.PixelAt(tt, 400, x, row.Y+row.H/2), bg) {
@@ -113,8 +129,8 @@ func glyphX(t *testing.T, tt *ui.Tester, bg ui.Color, row ui.Rect) float32 {
 
 func TestListCollapsedRailCentersSquareRows(t *testing.T) {
 	tk := theme.Light()
-	collapse := float32(1)
-	tt := railTester(&collapse, 53)
+	collapse := ui.NewSignal(float32(1))
+	tt := railTester(t, collapse, 53)
 	home, _ := tt.AccessByRole(ui.RoleButton, "Home")
 	if home.Bounds.W != home.Bounds.H {
 		t.Errorf("collapsed active row %+v, want a square", home.Bounds)
@@ -137,11 +153,12 @@ func TestListCollapsedRailCentersSquareRows(t *testing.T) {
 }
 
 func TestListCollapseMovesRowsAlongTheWay(t *testing.T) {
-	collapse := float32(0)
-	tt := railTester(&collapse, 300)
+	collapse := ui.NewSignal(float32(0))
+	tt := railTester(t, collapse, 300)
 	av, _ := tt.Find("avatar")
 	open := av.X
-	collapse = 0.5
+	collapse.Set(0.5)
+	tt.Frame()
 	tt.Frame()
 	av, _ = tt.Find("avatar")
 	half := av.X

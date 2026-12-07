@@ -4,24 +4,26 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
-func accordionTester(open map[string]bool, p AccordionProps) *ui.Tester {
+func accordionTester(t *testing.T, open *ui.Set[string], p AccordionProps) *ui.Tester {
+	t.Helper()
 	p.Items = []AccordionItem{{Key: "a", Title: "Billing"}, {Key: "b", Title: "Security"}, {Key: "c", Title: "Members"}}
-	return ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Width(440).Padding(0, 20).Children(func() {
-			Accordion(c, open, p, func(key string) { ui.Text(c, "Panel "+key) })
+	return testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Width(440), s.Padding(0, 20)).Children(func() {
+			Accordion(open, p, func(key string) { ui.Text("Panel " + key) })
 		})
 	}, 440, 400)
 }
 
 func TestAccordionOpensAndClosesSections(t *testing.T) {
-	open := map[string]bool{}
-	tt := accordionTester(open, AccordionProps{})
+	open := ui.NewSet[string]()
+	tt := accordionTester(t, open, AccordionProps{})
 	if tt.HasText("Panel a") {
 		t.Fatal("panel shows while closed")
 	}
@@ -31,8 +33,8 @@ func TestAccordionOpensAndClosesSections(t *testing.T) {
 	}
 	tt.Advance(time.Second)
 	tt.Frame()
-	if !open["a"] || !tt.HasText("Panel a") {
-		t.Fatalf("clicking Billing: open %v, texts %q", open, tt.Texts())
+	if !open.Has("a") || !tt.HasText("Panel a") {
+		t.Fatalf("clicking Billing: open %v, texts %q", open.Keys(), tt.Texts())
 	}
 	if moved, _ := tt.Find("Security"); moved.Y <= sec.Y {
 		t.Errorf("Security at %v after opening Billing, want pushed below %v", moved.Y, sec.Y)
@@ -41,32 +43,32 @@ func TestAccordionOpensAndClosesSections(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Advance(time.Second)
-	if !open["a"] || !open["b"] {
-		t.Errorf("sections open on their own: %v", open)
+	if !open.Has("a") || !open.Has("b") {
+		t.Errorf("sections open on their own: %v", open.Keys())
 	}
 	tt.Click("Billing")
 	tt.Advance(time.Second)
 	tt.Frame()
-	if open["a"] || tt.HasText("Panel a") {
-		t.Errorf("clicking Billing again: open %v", open)
+	if open.Has("a") || tt.HasText("Panel a") {
+		t.Errorf("clicking Billing again: open %v", open.Keys())
 	}
 }
 
 func TestAccordionSingleKeepsOneOpen(t *testing.T) {
-	open := map[string]bool{}
-	tt := accordionTester(open, AccordionProps{Single: true})
+	open := ui.NewSet[string]()
+	tt := accordionTester(t, open, AccordionProps{Single: true})
 	tt.Click("Billing")
 	tt.Advance(time.Second)
 	tt.Click("Security")
 	tt.Advance(time.Second)
-	if open["a"] || !open["b"] {
-		t.Errorf("single: %v, want only b", open)
+	if open.Has("a") || !open.Has("b") {
+		t.Errorf("single: %v, want only b", open.Keys())
 	}
 }
 
 func TestAccordionPanelAnimatesOpen(t *testing.T) {
-	open := map[string]bool{}
-	tt := accordionTester(open, AccordionProps{})
+	open := ui.NewSet[string]()
+	tt := accordionTester(t, open, AccordionProps{})
 	sec, _ := tt.Find("Security")
 	tt.Click("Billing")
 	tt.Advance(60 * time.Millisecond)
@@ -82,18 +84,18 @@ func TestAccordionPanelAnimatesOpen(t *testing.T) {
 
 func TestAccordionVariants(t *testing.T) {
 	tk := theme.Light()
-	tt := accordionTester(map[string]bool{}, AccordionProps{Variant: AccordionFilled})
+	tt := accordionTester(t, ui.NewSet[string](), AccordionProps{Variant: AccordionFilled})
 	b, _ := tt.Find("Billing")
 	if got := testkit.PixelAt(tt, 440, 24, b.Y+b.H/2); !testkit.Near(got, testkit.Over(tk.BgLayout, tk.FillTertiary)) {
 		t.Errorf("filled header %+v, want FillTertiary", got)
 	}
-	tt = accordionTester(map[string]bool{}, AccordionProps{Variant: AccordionOutlined})
+	tt = accordionTester(t, ui.NewSet[string](), AccordionProps{Variant: AccordionOutlined})
 	if got := testkit.PixelAt(tt, 440, 20.5, 30); !testkit.Near(got, testkit.Over(tk.BgLayout, tk.BorderSecondary)) {
 		t.Errorf("outlined edge %+v, want BorderSecondary", got)
 	}
 	b, _ = tt.Find("Billing")
-	s, _ := tt.Find("Security")
-	if got := testkit.PixelAt(tt, 440, 200, (b.Y+b.H+s.Y)/2); !testkit.Near(got, testkit.Over(tk.BgLayout, tk.BorderSecondary)) {
+	sec, _ := tt.Find("Security")
+	if got := testkit.PixelAt(tt, 440, 200, (b.Y+b.H+sec.Y)/2); !testkit.Near(got, testkit.Over(tk.BgLayout, tk.BorderSecondary)) {
 		t.Errorf("outlined divider between sections %+v, want BorderSecondary", got)
 	}
 }
@@ -109,8 +111,8 @@ func darkestIn(tt *ui.Tester, width int, r ui.Rect) float32 {
 }
 
 func TestAccordionContentFadesIn(t *testing.T) {
-	open := map[string]bool{}
-	tt := accordionTester(open, AccordionProps{})
+	open := ui.NewSet[string]()
+	tt := accordionTester(t, open, AccordionProps{})
 	tt.Click("Billing")
 	tt.Advance(time.Second)
 	tt.Frame()

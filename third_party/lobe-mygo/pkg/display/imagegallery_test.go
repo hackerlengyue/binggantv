@@ -4,37 +4,39 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
 var (
-	green = ui.RGB(30, 200, 60)
-	blue  = ui.RGB(40, 60, 220)
+	green = s.RGB(30, 200, 60)
+	blue  = s.RGB(40, 60, 220)
 )
 
-func galleryTester() *ui.Tester {
+func galleryTester(t *testing.T) *ui.Tester {
+	t.Helper()
 	srcs := []ui.ImageSource{solidOf(400, 200, red), solidOf(400, 200, green), solidOf(400, 200, blue)}
 	names := []string{"one", "two", "three"}
-	return ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Padding(40).Children(func() {
-			ImageGroup(c, func(g *ImageGallery) {
+	return testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(40)).Children(func() {
+			ImageGroup(func(g *ImageGallery) {
 				for i, src := range srcs {
-					Image(c.Key(i), src, ImageProps{Size: 80, Gallery: g}).Label(names[i])
+					Image(src, ImageProps{Size: 80, Gallery: g}).Label(names[i])
 				}
-			}).Row().Gap(8)
+			}).Style(s.Direction(s.Horizontal), s.Gap(8))
 		})
 	}, winW, winH)
 }
 
-func previewColor(tt *ui.Tester) ui.Color { return testkit.PixelAt(tt, winW, 400, 300) }
+func previewColor(tt *ui.Tester) s.Color { return testkit.PixelAt(tt, winW, 400, 300) }
 
 func TestImageGroupSwitchesBetweenImages(t *testing.T) {
-	tt := galleryTester()
+	tt := galleryTester(t)
 	two, _ := tt.Find("two")
-	tt.ClickAt(two.X+40, two.Y+40)
+	tt.ClickAt(ui.Point{X: two.X + 40, Y: two.Y + 40})
 	tt.Advance(time.Second)
 	tt.Frame()
 	if !tt.HasText("2 / 3") || !testkit.Near(previewColor(tt), green) {
@@ -64,7 +66,7 @@ func TestImageGroupSwitchesBetweenImages(t *testing.T) {
 		t.Errorf("the shown image's thumbnail stays visible under the backdrop: %+v", got)
 	}
 	tt.Key(0, ui.KeyEscape)
-	tt.Advance(250 * time.Millisecond)
+	tt.Advance(150 * time.Millisecond)
 	tt.Frame()
 	r, ok := previewBox(t, tt)
 	cx := r.X + r.W/2
@@ -74,7 +76,7 @@ func TestImageGroupSwitchesBetweenImages(t *testing.T) {
 }
 
 func TestImagePreviewRotates(t *testing.T) {
-	tt := imageTester(solid(400, 200), ImageProps{Width: 120, Height: 80})
+	tt := imageTester(t, solid(400, 200), ImageProps{Width: 120, Height: 80})
 	openPreview(t, tt)
 	clickTitle(t, tt, "Rotate right")
 	tt.Advance(time.Second)
@@ -94,13 +96,13 @@ func TestImagePreviewRotates(t *testing.T) {
 func TestImagePreviewDownload(t *testing.T) {
 	var got []ui.ImageSource
 	src := solid(400, 200)
-	tt := imageTester(src, ImageProps{Width: 120, Height: 80, OnDownload: func(s ui.ImageSource) { got = append(got, s) }})
+	tt := imageTester(t, src, ImageProps{Width: 120, Height: 80, OnDownload: func(s ui.ImageSource) { got = append(got, s) }})
 	openPreview(t, tt)
 	clickTitle(t, tt, "Download")
 	if len(got) != 1 || got[0] != ui.ImageSource(src) {
 		t.Errorf("downloads %v, want the image once", got)
 	}
-	plain := imageTester(src, ImageProps{Width: 120, Height: 80})
+	plain := imageTester(t, src, ImageProps{Width: 120, Height: 80})
 	openPreview(t, plain)
 	if _, ok := plain.AccessByRole(ui.RoleButton, "Download"); ok {
 		t.Error("Download shows without OnDownload")

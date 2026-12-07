@@ -1,10 +1,12 @@
 package display
 
 import (
+	"reflect"
 	"strings"
 	"sync"
 	"unicode"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
@@ -43,38 +45,64 @@ type HotkeyProps struct {
 var isApple = sync.OnceValue(appleDevice)
 
 // Hotkey shows a keyboard shortcut written as keys joined by "+", such as "mod+shift+k": mod is
-// Command on Apple devices and Ctrl elsewhere.
-func Hotkey(c *ui.Context, keys string, p HotkeyProps) ui.Element {
-	tk := theme.TokensOf(c)
+// Command on Apple devices and Ctrl elsewhere. Given a function or signal of the keys, it follows
+// them, making the key caps anew as they change.
+func Hotkey[L ui.StringValue](keys L, p HotkeyProps) ui.Element {
 	apple := p.Platform == HotkeyApple || p.Platform == HotkeyAuto && isApple()
-	parts := splitKeys(keys)
-	joined := p.Compact || p.Variant == HotkeyBorderless
 	gap := float32(2)
 	if p.Variant == HotkeyBorderless {
 		gap = 6
 	}
-	root := ui.Row(c).Gap(gap).AlignItems(ui.Center).Shrink(0)
+	root := ui.Row()
+	root.Style(s.Gap(gap), s.Align(s.Center), s.NoShrink(true))
+	read := stringReader(keys)
 	root.Children(func() {
-		if joined {
-			capGap := float32(6)
-			if p.Size == theme.Small {
-				capGap = 4
-			}
-			hotkeyCap(c, tk, p.Variant, p.Size).Gap(capGap).Children(func() {
-				for i, k := range parts {
-					hotkeyKey(c.Key(i), k, apple, p.Size)
-				}
-			})
-			return
-		}
-		for i, k := range parts {
-			hotkeyCap(c.Key(i), tk, p.Variant, p.Size).Children(func() { hotkeyKey(c, k, apple, p.Size) })
-		}
+		ui.DynamicOn(read, func(keys string) {
+			buildHotkey(keys, apple, p)
+		})
 	})
 	return root
 }
 
-func hotkeyCap(c *ui.Context, tk *theme.Tokens, v HotkeyVariant, size theme.Size) ui.Element {
+// stringReader reads any ui.StringValue, a named string type included.
+func stringReader[V ui.StringValue](v V) func() string {
+	if rv := reflect.ValueOf(v); rv.Kind() == reflect.String {
+		return rv.String
+	}
+	switch x := any(v).(type) {
+	case func() string:
+		return x
+	case *ui.Signal[string]:
+		return x.Get
+	case *ui.Memo[string]:
+		return x.Get
+	case *ui.Async[string]:
+		return x.Get
+	}
+	panic("display: unsupported ui.StringValue")
+}
+
+func buildHotkey(keys string, apple bool, p HotkeyProps) {
+	parts := splitKeys(keys)
+	joined := p.Compact || p.Variant == HotkeyBorderless
+	if joined {
+		capGap := float32(6)
+		if p.Size == theme.Small {
+			capGap = 4
+		}
+		hotkeyCap(p.Variant, p.Size).Style(s.Gap(capGap)).Children(func() {
+			for _, k := range parts {
+				hotkeyKey(k, apple, p.Size)
+			}
+		})
+		return
+	}
+	for _, k := range parts {
+		hotkeyCap(p.Variant, p.Size).Children(func() { hotkeyKey(k, apple, p.Size) })
+	}
+}
+
+func hotkeyCap(v HotkeyVariant, size theme.Size) ui.Element {
 	font := float32(12)
 	height := font * 1.8
 	padX := float32(8)
@@ -83,16 +111,29 @@ func hotkeyCap(c *ui.Context, tk *theme.Tokens, v HotkeyVariant, size theme.Size
 		height = 16
 		padX = 6
 	}
-	e := ui.Row(c).AlignItems(ui.Center).Justify(ui.Center).Height(height).MinWidth(height).
-		PaddingX(padX).Radius(tk.BorderRadiusSM).FontSize(font).LineHeight(1.1).TextColor(tk.TextSecondary).Shrink(0)
-	switch v {
-	case HotkeyOutlined:
-		e.Border(1, tk.BorderSecondary)
-	case HotkeyBorderless:
-		e.PaddingX(4)
-	default:
-		e.Background(tk.FillTertiary)
-	}
+	e := ui.Row()
+	e.Style(
+		s.Align(s.Center),
+		s.Justify(s.Center),
+		s.Height(height),
+		s.MinWidth(height),
+		s.PaddingX(padX),
+		s.FontSize(font),
+		s.LineHeight(1.1),
+		s.NoShrink(true),
+		theme.Style(func(tk *theme.Tokens) s.Attr {
+			attrs := []s.Attr{s.Radius(tk.BorderRadiusSM), s.TextColor(tk.TextSecondary)}
+			switch v {
+			case HotkeyOutlined:
+				attrs = append(attrs, s.BorderWidth(1), s.BorderColor(tk.BorderSecondary))
+			case HotkeyBorderless:
+				attrs = append(attrs, s.PaddingX(4))
+			default:
+				attrs = append(attrs, s.Background(tk.FillTertiary))
+			}
+			return s.Of(attrs...)
+		}),
+	)
 	return e
 }
 
@@ -129,7 +170,7 @@ var keyNames = map[string]keyName{
 	"equal":     {text: "+"},
 }
 
-func hotkeyKey(c *ui.Context, key string, apple bool, size theme.Size) {
+func hotkeyKey(key string, apple bool, size theme.Size) {
 	iconSize := float32(12)
 	if size == theme.Small {
 		iconSize = 11
@@ -137,13 +178,13 @@ func hotkeyKey(c *ui.Context, key string, apple bool, size theme.Size) {
 	n, ok := keyNames[strings.ToLower(key)]
 	switch {
 	case ok && apple && n.apple != nil:
-		ui.Icon(c, n.apple()).FontSize(iconSize * n.scale)
+		ui.Icon(n.apple()).Style(s.FontSize(iconSize * n.scale))
 	case ok && n.text != "":
-		ui.Text(c, n.text).SingleLine()
+		ui.Text(n.text).Style(s.SingleLine(true))
 	case ok && n.icon != nil:
-		ui.Icon(c, n.icon()).FontSize(iconSize)
+		ui.Icon(n.icon()).Style(s.FontSize(iconSize))
 	default:
-		ui.Text(c, startCase(key)).SingleLine()
+		ui.Text(startCase(key)).Style(s.SingleLine(true))
 	}
 }
 

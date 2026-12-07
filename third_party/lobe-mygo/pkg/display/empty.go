@@ -1,6 +1,7 @@
 package display
 
 import (
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
@@ -17,41 +18,68 @@ type EmptyProps struct {
 }
 
 // Empty fills the place of content there is none of yet.
-func Empty(c *ui.Context, p EmptyProps) ui.Element {
-	tk := theme.TokensOf(c)
+func Empty(p EmptyProps) ui.Element {
 	if p.Page {
-		root := ui.Row(c).Padding(8).Gap(20).AlignItems(ui.Start).FillWidth()
+		root := ui.Row()
+		root.Style(s.Padding(8), s.Gap(20), s.Align(s.Start), s.Width(s.Fill))
 		root.Children(func() {
 			if p.Icon != nil {
-				ui.Icon(c, p.Icon).FontSize(36).TextColor(tk.TextQuaternary).Shrink(0)
+				ui.Icon(p.Icon).Style(
+					s.FontSize(36),
+					s.NoShrink(true),
+					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextQuaternary) }),
+				)
 			}
-			ui.Column(c).Grow(1).MinWidth(0).Children(func() {
+			ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 				if p.Title != "" {
-					ui.Text(c, p.Title).FontSize(18).FontWeight(600).TextColor(tk.Text).Margin(0, 0, 4, 0)
+					ui.Text(p.Title).Style(
+						s.FontSize(18),
+						s.FontWeight(s.Semibold),
+						s.Margin(0, 0, 4, 0),
+						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }),
+					)
 				}
 				if p.Description != "" {
-					ui.Text(c, p.Description).FontSize(13).TextColor(tk.TextTertiary).MaxWidth(13 * 0.55 * 52)
+					ui.Text(p.Description).Style(
+						s.FontSize(13),
+						s.MaxWidth(13*0.55*52),
+						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) }),
+					)
 				}
 				if p.Action != nil {
-					ui.Row(c).Gap(8).Margin(14, 0, 0, 0).Children(p.Action)
+					ui.Row().Style(s.Gap(8), s.Margin(14, 0, 0, 0)).Children(p.Action)
 				}
 			})
 		})
 		return root
 	}
-	root := ui.Column(c).Gap(4).Padding(16, 8).AlignItems(ui.Center).FillWidth()
+	root := ui.Column()
+	root.Style(s.Gap(4), s.Padding(16, 8), s.Align(s.Center), s.Width(s.Fill))
 	root.Children(func() {
 		if p.Icon != nil {
-			ui.Icon(c, p.Icon).FontSize(32).TextColor(tk.TextQuaternary)
+			ui.Icon(p.Icon).Style(
+				s.FontSize(32),
+				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextQuaternary) }),
+			)
 		}
 		if p.Title != "" {
-			ui.Text(c, p.Title).FontWeight(500).TextColor(tk.Text).TextAlign(ui.Center).Margin(8, 0, 0, 0)
+			ui.Text(p.Title).Style(
+				s.FontWeight(s.Medium),
+				s.TextAlign(s.Center),
+				s.Margin(8, 0, 0, 0),
+				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }),
+			)
 		}
 		if p.Description != "" {
-			ui.Text(c, p.Description).FontSize(13).TextColor(tk.TextTertiary).TextAlign(ui.Center).MaxWidth(13 * 0.55 * 34)
+			ui.Text(p.Description).Style(
+				s.FontSize(13),
+				s.TextAlign(s.Center),
+				s.MaxWidth(13*0.55*34),
+				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) }),
+			)
 		}
 		if p.Action != nil {
-			ui.Row(c).Margin(8, 0, 0, 0).Children(p.Action)
+			ui.Row().Style(s.Margin(8, 0, 0, 0)).Children(p.Action)
 		}
 	})
 	return root

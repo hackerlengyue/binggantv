@@ -1,6 +1,7 @@
 package display
 
 import (
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
@@ -53,26 +54,27 @@ type ImageGallery struct {
 // ImageGroup builds content, whose Images given the gallery open in one viewer that steps between
 // them with its arrows, Left and Right, counting where it is. It returns the box content is built
 // in, for the caller to lay out.
-func ImageGroup(c *ui.Context, content func(g *ImageGallery)) ui.Element {
-	tk := theme.TokensOf(c)
-	root := ui.Box(c)
-	g := ui.Local(root, "gallery", func() ImageGallery { return ImageGallery{} })
-	g.items = g.items[:0]
-	root.Children(func() { content(g) })
-	g.viewer.build(c, tk, root, g.items)
+func ImageGroup(content func(g *ImageGallery)) ui.Element {
+	root := ui.Box()
+	g := &ImageGallery{viewer: *newImageViewer()}
+	root.Children(func() {
+		content(g)
+		g.viewer.items = g.items
+		g.viewer.values()
+		g.viewer.build()
+	})
 	return root
 }
 
 var (
-	fallbackLight = [2]ui.Color{ui.RGB(0xEC, 0xEC, 0xEC), ui.RGB(0xD7, 0xD7, 0xD7)}
-	fallbackDark  = [2]ui.Color{ui.RGB(0x3B, 0x3B, 0x3B), ui.RGB(0x62, 0x62, 0x62)}
+	fallbackLight = [2]s.Color{s.RGB(0xEC, 0xEC, 0xEC), s.RGB(0xD7, 0xD7, 0xD7)}
+	fallbackDark  = [2]s.Color{s.RGB(0x3B, 0x3B, 0x3B), s.RGB(0x62, 0x62, 0x62)}
 )
 
 // Image shows src in a rounded frame and, clicked, opens it in a viewer over the window that
 // zooms with the wheel, a pinch, a double click or its toolbar and pans when dragged. Give src
 // nil with Loading or Failed while there is no picture to show.
-func Image(c *ui.Context, src ui.ImageSource, p ImageProps) ui.Element {
-	tk := theme.TokensOf(c)
+func Image(src ui.ImageSource, p ImageProps) ui.Element {
 	w, h := p.Width, p.Height
 	if w == 0 {
 		w = p.Size
@@ -81,86 +83,131 @@ func Image(c *ui.Context, src ui.ImageSource, p ImageProps) ui.Element {
 		h = p.Size
 	}
 	if p.Loading {
-		return Skeleton(c, SkeletonProps{Width: w, Height: h})
+		return Skeleton(SkeletonProps{Width: w, Height: h})
 	}
 	previewable := !p.NoPreview && src != nil && !p.Failed
 	var root ui.Element
 	if previewable {
-		root = ui.ButtonBase(c).Column().Cursor(ui.CursorZoomIn)
+		root = ui.ButtonBase()
+		root.Style(s.Cursor(s.CursorZoomIn))
 	} else {
-		root = ui.Box(c)
+		root = ui.Box()
 	}
-	root.Radius(tk.BorderRadius).Clip().Shrink(0).Unselectable()
+	root.Style(
+		s.NoShrink(true),
+		s.Overflow(s.Clip),
+		theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadius) }),
+	)
 	if p.Alt != "" {
 		root.Label(p.Alt)
 	}
 	if w > 0 {
-		root.Width(w)
+		root.Style(s.Width(w))
 	}
 	if h > 0 {
-		root.Height(h)
+		root.Style(s.Height(h))
 	}
 	if w == 0 && h == 0 {
-		root.MaxWidthPercent(100)
+		root.Style(s.MaxWidth(s.Percent(100)))
 	}
 	switch p.Variant {
 	case ImageOutlined:
-		root.Border(1, tk.BorderSecondary).Background(tk.BgContainer)
+		root.Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+			return s.Of(s.BorderWidth(1), s.BorderColor(tk.BorderSecondary), s.Background(tk.BgContainer))
+		}))
 	case ImageBorderless:
 	default:
-		root.Border(1, tk.BorderSecondary).Background(tk.FillTertiary)
+		root.Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+			return s.Of(s.BorderWidth(1), s.BorderColor(tk.BorderSecondary), s.Background(tk.FillTertiary))
+		}))
+	}
+	root.Unselectable()
+
+	var v *imageViewer
+	index := 0
+	if p.Gallery != nil {
+		v = &p.Gallery.viewer
+		index = len(p.Gallery.items)
+		p.Gallery.items = append(p.Gallery.items, viewerItem{
+			src: src, alt: p.Alt, onDownload: p.OnDownload,
+			bounds: func() ui.Rect { return root.Bounds() },
+		})
+	} else if previewable {
+		v = newImageViewer()
+		v.items = []viewerItem{{
+			src: src, alt: p.Alt, onDownload: p.OnDownload,
+			bounds: func() ui.Rect { return root.Bounds() },
+		}}
+		v.values()
+	}
+	if previewable {
+		root.OnClick(func() { v.openAt(index, root.Bounds()) })
 	}
 
-	v, index := ui.Local(root, "viewer", func() imageViewer { return imageViewer{} }), 0
-	if p.Gallery != nil {
-		v, index = &p.Gallery.viewer, len(p.Gallery.items)
-		p.Gallery.items = append(p.Gallery.items, viewerItem{src: src, alt: p.Alt, onDownload: p.OnDownload, bounds: root.Bounds()})
-	}
-	if previewable && root.Clicked() {
-		v.openAt(index, root.Bounds())
+	var hover *ui.Signal[bool]
+	if p.Actions != nil {
+		hover = ui.NewSignal(false)
+		root.OnHover(hover.Set)
 	}
 	root.Children(func() {
-		switch {
-		case p.Failed || src == nil:
-			imageFallback(c, tk, w, h)
-		default:
-			img := ui.Image(c, src).Fit(ui.Cover)
+		if p.Failed || src == nil {
+			imageFallback(w, h)
+		} else {
+			img := ui.Image(func() ui.ImageSource { return src }).Fit(ui.Cover)
 			if p.Contain {
 				img.Fit(ui.Contain)
 			}
 			if w > 0 || h > 0 {
-				img.Fill()
+				img.Style(s.Width(s.Fill), s.Height(s.Fill))
 			} else {
-				img.MaxWidthPercent(100)
+				img.Style(s.MaxWidth(s.Percent(100)))
 			}
-			if v.shown && v.index == index {
-				img.Opacity(0)
+			if v != nil {
+				img.Style(s.Opacity(func() float32 {
+					if v.shown.Get() && v.index.Get() == index {
+						return 0
+					}
+					return 1
+				}))
 			}
 		}
-		if p.Actions != nil && (p.AlwaysShowActions || root.Hovered() || root.FocusWithin()) {
-			ui.Row(c).Absolute().Top(0).Right(0).ZIndex(1).Children(p.Actions)
+		if p.Actions != nil {
+			ui.Show(func() bool {
+				return p.AlwaysShowActions || hover.Get() || root.FocusWithin()
+			}, func() {
+				ui.Row().Style(
+					s.Position(s.Absolute),
+					s.Top(0),
+					s.Right(0),
+					s.ZIndex(1),
+				).Children(p.Actions)
+			})
+		}
+		if v != nil && p.Gallery == nil {
+			v.build()
 		}
 	})
-	if previewable && p.Gallery == nil {
-		v.build(c, tk, root, []viewerItem{{src: src, alt: p.Alt, onDownload: p.OnDownload, bounds: root.Bounds()}})
-	}
 	return root
 }
 
-func imageFallback(c *ui.Context, tk *theme.Tokens, w, h float32) {
-	colors := fallbackLight
-	if tk.Dark {
-		colors = fallbackDark
-	}
-	box := ui.Row(c).Background(colors[0]).TextColor(colors[1]).Justify(ui.Center).AlignItems(ui.Center)
+func imageFallback(w, h float32) {
+	box := ui.Row()
+	box.Style(
+		s.Background(s.LightDark(fallbackLight[0], fallbackDark[0])),
+		s.TextColor(s.LightDark(fallbackLight[1], fallbackDark[1])),
+		s.Justify(s.Center),
+		s.Align(s.Center),
+	)
 	if w > 0 || h > 0 {
-		box.Fill()
+		box.Style(s.Width(s.Fill), s.Height(s.Fill))
 	} else {
-		box.Size(128, 128)
+		box.Style(s.Width(128), s.Height(128))
 	}
 	side := min(w, h)
 	if side <= 0 {
 		side = max(w, h, 128)
 	}
-	box.Children(func() { ui.Icon(c, lucide.Image()).FontSize(max(16, side*0.28)) })
+	box.Children(func() {
+		ui.Icon(lucide.Image()).Style(s.FontSize(max(16, side*0.28)))
+	})
 }

@@ -1,20 +1,18 @@
 package display
 
 import (
-	"github.com/lobehub/lobe-mygo/pkg/theme"
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 )
 
-func iconBox(t *testing.T, view func(c *ui.Context)) (ui.Rect, *ui.Tester) {
+func iconBox(t *testing.T, view func()) (ui.Rect, *ui.Tester) {
 	t.Helper()
-	tt := ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Fill().Center().Children(func() { view(c) })
-	}, 200, 200)
+	tt := testkit.NewTester(t, testkit.Centered(view), 200, 200)
 	box, ok := tt.Find("Glyph")
 	if !ok {
 		t.Fatal("icon labelled Glyph not found")
@@ -27,8 +25,8 @@ func TestIconPresetSizes(t *testing.T) {
 		size IconSize
 		want float32
 	}{{IconSmall, 14}, {IconMiddle, 20}, {IconLarge, 24}} {
-		box, _ := iconBox(t, func(ctx *ui.Context) {
-			Icon(ctx, lucide.Save(), IconProps{Size: c.size}).Label("Glyph")
+		box, _ := iconBox(t, func() {
+			Icon(lucide.Save(), IconProps{Size: c.size}).Label("Glyph")
 		})
 		if box.W != c.want || box.H != c.want {
 			t.Errorf("size %v = %vx%v, want %v", c.size, box.W, box.H, c.want)
@@ -37,9 +35,9 @@ func TestIconPresetSizes(t *testing.T) {
 }
 
 func TestIconInheritsFontSize(t *testing.T) {
-	box, _ := iconBox(t, func(c *ui.Context) {
-		ui.Row(c).FontSize(18).Children(func() {
-			Icon(c, lucide.Save(), IconProps{}).Label("Glyph")
+	box, _ := iconBox(t, func() {
+		ui.Row().Style(s.FontSize(18)).Children(func() {
+			Icon(lucide.Save(), IconProps{}).Label("Glyph")
 		})
 	})
 	if box.H != 18 {
@@ -48,11 +46,11 @@ func TestIconInheritsFontSize(t *testing.T) {
 }
 
 func TestIconSpinKeepsAnimating(t *testing.T) {
-	_, tt := iconBox(t, func(c *ui.Context) {
-		Icon(c, lucide.LoaderCircle(), IconProps{Spin: true}).Label("Glyph")
+	_, tt := iconBox(t, func() {
+		Icon(lucide.LoaderCircle(), IconProps{Spin: true}).Label("Glyph")
 	})
 	tt.Advance(300 * time.Millisecond)
-	if !tt.FramePending() {
+	if !tt.FrameRequested() {
 		t.Error("spinning icon stopped asking for frames")
 	}
 }

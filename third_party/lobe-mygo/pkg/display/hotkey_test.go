@@ -8,22 +8,23 @@ import (
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
-func hotkeyTester(keys string, p HotkeyProps) *ui.Tester {
-	return ui.NewTester(testkit.Centered(func(c *ui.Context) { Hotkey(c, keys, p) }), 300, 100)
+func hotkeyTester(t *testing.T, keys string, p HotkeyProps) *ui.Tester {
+	t.Helper()
+	return testkit.NewTester(t, testkit.Centered(func() { Hotkey(keys, p) }), 300, 100)
 }
 
 func TestHotkeyNamesKeysForThePlatform(t *testing.T) {
-	tt := hotkeyTester("mod+shift+k", HotkeyProps{Platform: HotkeyOther})
+	tt := hotkeyTester(t, "mod+shift+k", HotkeyProps{Platform: HotkeyOther})
 	for _, s := range []string{"Ctrl", "Shift", "K"} {
 		if !tt.HasText(s) {
 			t.Errorf("other platform: no %q in %q", s, tt.Texts())
 		}
 	}
-	tt = hotkeyTester("mod+shift+k", HotkeyProps{Platform: HotkeyApple})
+	tt = hotkeyTester(t, "mod+shift+k", HotkeyProps{Platform: HotkeyApple})
 	if tt.HasText("Ctrl") || tt.HasText("Shift") || !tt.HasText("K") {
 		t.Errorf("apple: texts %q, want glyphs for mod and shift and K", tt.Texts())
 	}
-	tt = hotkeyTester("enter", HotkeyProps{Platform: HotkeyOther})
+	tt = hotkeyTester(t, "enter", HotkeyProps{Platform: HotkeyOther})
 	if !tt.HasText("Enter") {
 		t.Errorf("enter on other platforms: %q", tt.Texts())
 	}
@@ -31,7 +32,7 @@ func TestHotkeyNamesKeysForThePlatform(t *testing.T) {
 
 func TestHotkeyChipsAndCompact(t *testing.T) {
 	tk := theme.Light()
-	tt := hotkeyTester("ctrl+k", HotkeyProps{Platform: HotkeyOther})
+	tt := hotkeyTester(t, "ctrl+k", HotkeyProps{Platform: HotkeyOther})
 	ctrl, _ := tt.Find("Ctrl")
 	k, _ := tt.Find("K")
 	if gap := k.X - (ctrl.X + ctrl.W); gap < 2+16-0.5 {
@@ -40,7 +41,7 @@ func TestHotkeyChipsAndCompact(t *testing.T) {
 	if got := testkit.PixelAt(tt, 300, ctrl.X-4, ctrl.Y+ctrl.H/2); !testkit.Near(got, testkit.Over(tk.BgLayout, tk.FillTertiary)) {
 		t.Errorf("filled chip %+v, want FillTertiary", got)
 	}
-	tt = hotkeyTester("ctrl+k", HotkeyProps{Platform: HotkeyOther, Compact: true})
+	tt = hotkeyTester(t, "ctrl+k", HotkeyProps{Platform: HotkeyOther, Compact: true})
 	ctrl, _ = tt.Find("Ctrl")
 	k, _ = tt.Find("K")
 	if gap := k.X - (ctrl.X + ctrl.W); gap < 5.5 || gap > 6.5 {
@@ -65,7 +66,7 @@ func TestHotkeySizes(t *testing.T) {
 		{"large", theme.Large, 9, 12},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tt := hotkeyTester("ctrl+k", HotkeyProps{Platform: HotkeyOther, Compact: true, Size: tc.size})
+			tt := hotkeyTester(t, "ctrl+k", HotkeyProps{Platform: HotkeyOther, Compact: true, Size: tc.size})
 			ctrl, ok := tt.Find("Ctrl")
 			if !ok {
 				t.Fatal("missing Ctrl")

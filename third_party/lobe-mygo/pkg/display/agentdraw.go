@@ -4,13 +4,14 @@ import (
 	"fmt"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
 type agentDrawing struct {
 	g                     *agentShapeGeometry
 	state                 AgentState
-	body, bg, badge, mark ui.Color
+	body, bg, badge, mark s.Color
 	lean                  float32
 	small, animated       bool
 	phase                 time.Duration
@@ -106,8 +107,8 @@ var badgeTrack = track{cycle(1500), []keyframe{at(0, still), at(0.08, move(0, -2
 func (d *agentDrawing) paint(p *ui.Painter, r ui.Rect, now time.Time) {
 	t := time.Duration(now.UnixNano()) - d.phase
 	view := ui.Scaling(r.W/100, r.H/100).Then(ui.Translation(r.X, r.Y))
-	p.Transform(view, 0, 0, func() {
-		p.Transform(ui.Rotation(d.lean), 50, 94, func() {
+	p.Transform(view, func() {
+		p.Transform(ui.Rotation(d.lean).Around(50, 94), func() {
 			bp := still
 			if d.state == AgentWaiting {
 				bp = turn(-3)
@@ -115,7 +116,7 @@ func (d *agentDrawing) paint(p *ui.Painter, r ui.Rect, now time.Time) {
 			if d.animated {
 				bp = bodyTracks[d.state].at(t)
 			}
-			p.Transform(poseTransform(bp), 50, 94, func() {
+			p.Transform(poseTransform(bp).Around(50, 94), func() {
 				p.FillPath(d.g.body, d.body)
 				d.eyes(p, t)
 			})
@@ -129,7 +130,7 @@ func (d *agentDrawing) paint(p *ui.Painter, r ui.Rect, now time.Time) {
 	})
 }
 
-func poseTransform(ps pose) ui.Transform {
+func poseTransform(ps pose) ui.Matrix {
 	return ui.Scaling(ps.sx, ps.sy).Then(ui.Rotation(ps.rot)).Then(ui.Translation(ps.tx, ps.ty))
 }
 
@@ -165,7 +166,7 @@ func (d *agentDrawing) eyes(p *ui.Painter, t time.Duration) {
 	if tr, ok := blinkTracks[d.state]; ok && d.animated {
 		lid = tr.at(t)
 	}
-	p.Transform(ui.Scaling(1, lid.sy), 50, g.eyeY, func() {
+	p.Transform(ui.Scaling(1, lid.sy).Around(50, g.eyeY), func() {
 		for _, x := range xs {
 			sclera := scleraPath(x, g.eyeY, radius)
 			p.FillPath(sclera, agentSclera)
@@ -192,7 +193,7 @@ func (d *agentDrawing) thoughts(p *ui.Painter, t time.Duration) {
 		if ps.sx <= 0 || ps.op <= 0 {
 			continue
 		}
-		p.Transform(poseTransform(ps), cx, cy, func() {
+		p.Transform(poseTransform(ps).Around(cx, cy), func() {
 			circle := new(ui.Path).Circle(cx, cy, rad)
 			if !g.noHalo {
 				p.StrokePath(circle, 2.5, d.bg.Alpha(opacity*ps.op))

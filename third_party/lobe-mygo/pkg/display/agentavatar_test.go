@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
@@ -32,45 +33,42 @@ func TestAgentTraitsMatchLobe(t *testing.T) {
 }
 
 func TestAgentShapesHoldTheirEyes(t *testing.T) {
-	for s := AgentFace; s <= AgentCat; s++ {
-		g := agentGeometry(s)
+	for shape := AgentFace; shape <= AgentCat; shape++ {
+		g := agentGeometry(shape)
 		if g.body == nil {
-			t.Fatalf("shape %d has no body", s)
+			t.Fatalf("shape %d has no body", shape)
 		}
 		for _, x := range []float32{50 - g.eyeGap/2, 50, 50 + g.eyeGap/2} {
 			if !g.body.Contains(x, g.eyeY) {
-				t.Errorf("shape %d: body leaves out %v,%v", s, x, g.eyeY)
+				t.Errorf("shape %d: body leaves out %v,%v", shape, x, g.eyeY)
 			}
 		}
 		for _, p := range [][2]float32{{2, 2}, {98, 98}, {2, 98}} {
 			if g.body.Contains(p[0], p[1]) {
-				t.Errorf("shape %d reaches the corner %v", s, p)
+				t.Errorf("shape %d reaches the corner %v", shape, p)
 			}
 		}
 	}
 }
 
-type agentApp struct {
-	p AgentAvatarProps
-}
-
-func agentTester(a *agentApp) *ui.Tester {
-	return ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Padding(20).AlignItems(ui.Start).Children(func() {
-			AgentAvatar(c, a.p).Label("agent")
+func agentTester(t *testing.T, p AgentAvatarProps) *ui.Tester {
+	t.Helper()
+	return testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20), s.Align(s.Start)).Children(func() {
+			AgentAvatar(p).Label("agent")
 		})
 	}, 300, 200)
 }
 
 var (
-	scleraColor = ui.Hex("#fff8f6")
-	pupilColor  = ui.Hex("#080808")
+	scleraColor = s.Hex("#fff8f6")
+	pupilColor  = s.Hex("#080808")
 )
 
-func agentAt(t *testing.T, tt *ui.Tester, x, y float32) ui.Color {
+func agentAt(t *testing.T, tt *ui.Tester, x, y float32) s.Color {
 	t.Helper()
-	info, ok := tt.Access("agent")
+	info, ok := tt.AccessNamed("agent")
 	if !ok {
 		t.Fatal("no agent avatar")
 	}
@@ -80,8 +78,8 @@ func agentAt(t *testing.T, tt *ui.Tester, x, y float32) ui.Color {
 
 func TestAgentAvatarPaintsBodyAndEyes(t *testing.T) {
 	tk := theme.Light()
-	tt := agentTester(&agentApp{AgentAvatarProps{Size: 100, Shape: AgentFace, Color: AgentPurple, NoTilt: true}})
-	if info, _ := tt.Access("agent"); info.Bounds.W != 100 || info.Bounds.H != 100 {
+	tt := agentTester(t, AgentAvatarProps{Size: 100, Shape: AgentFace, Color: AgentPurple, NoTilt: true})
+	if info, _ := tt.AccessNamed("agent"); info.Bounds.W != 100 || info.Bounds.H != 100 {
 		t.Fatalf("bounds %+v", info.Bounds)
 	}
 	if got := agentAt(t, tt, 50, 80); !testkit.Near(got, tk.Purple8) {
@@ -99,9 +97,9 @@ func TestAgentAvatarPaintsBodyAndEyes(t *testing.T) {
 }
 
 func TestAgentAvatarDefaultSizeAndCustomColor(t *testing.T) {
-	custom := ui.RGB(20, 160, 120)
-	tt := agentTester(&agentApp{AgentAvatarProps{Shape: AgentFace, CustomColor: custom, NoTilt: true}})
-	if info, _ := tt.Access("agent"); info.Bounds.W != 40 {
+	custom := s.RGB(20, 160, 120)
+	tt := agentTester(t, AgentAvatarProps{Shape: AgentFace, CustomColor: custom, NoTilt: true})
+	if info, _ := tt.AccessNamed("agent"); info.Bounds.W != 40 {
 		t.Errorf("width %v, want 40", info.Bounds.W)
 	}
 	if got := agentAt(t, tt, 50, 80); !testkit.Near(got, custom) {
@@ -115,25 +113,25 @@ func TestAgentAvatarStates(t *testing.T) {
 
 	done := base
 	done.State = AgentDone
-	tt := agentTester(&agentApp{done})
+	tt := agentTester(t, done)
 	if got := agentAt(t, tt, 33, 44); testkit.Near(got, pupilColor) {
 		t.Error("a done agent still shows its pupils")
 	}
 
 	blocked := base
 	blocked.State = AgentBlocked
-	tt = agentTester(&agentApp{blocked})
+	tt = agentTester(t, blocked)
 	if got := agentAt(t, tt, 85.5, 9); !testkit.Near(got, tk.Error) {
 		t.Errorf("badge %+v, want the error color", got)
 	}
 
 	thinking := base
 	thinking.State = AgentThinking
-	tt = agentTester(&agentApp{thinking})
+	tt = agentTester(t, thinking)
 	if got := agentAt(t, tt, 70, 10); testkit.Near(got, tk.BgLayout) {
 		t.Error("no thought bubble")
 	}
-	tt = agentTester(&agentApp{base})
+	tt = agentTester(t, base)
 	if got := agentAt(t, tt, 70, 10); !testkit.Near(got, tk.BgLayout) {
 		t.Errorf("an idle agent shows %+v where thinking shows a bubble", got)
 	}
@@ -157,33 +155,28 @@ func differs(a, b []byte) bool {
 }
 
 func TestAgentAvatarTilt(t *testing.T) {
-	a := &agentApp{AgentAvatarProps{Size: 100, Seed: "LobeChat", NoTilt: true}}
-	tt := agentTester(a)
-	still := frameOf(tt)
-	a.p.NoTilt = false
-	tt.Frame()
-	if !differs(still, frameOf(tt)) {
+	upright := frameOf(agentTester(t, AgentAvatarProps{Size: 100, Seed: "LobeChat", NoTilt: true}))
+	tilted := frameOf(agentTester(t, AgentAvatarProps{Size: 100, Seed: "LobeChat"}))
+	if !differs(upright, tilted) {
 		t.Error("a seeded tilt of -2° draws the same as none")
 	}
 }
 
 func TestAgentAvatarAnimates(t *testing.T) {
-	a := &agentApp{AgentAvatarProps{Size: 100, Shape: AgentFace, Color: AgentPurple, NoTilt: true, State: AgentWorking}}
-	tt := agentTester(a)
-	first := frameOf(tt)
-	tt.Advance(375 * time.Millisecond)
-	tt.Frame()
-	if differs(first, frameOf(tt)) {
+	still := agentTester(t, AgentAvatarProps{Size: 100, Shape: AgentFace, Color: AgentPurple, NoTilt: true, State: AgentWorking})
+	first := frameOf(still)
+	still.Advance(375 * time.Millisecond)
+	still.Frame()
+	if differs(first, frameOf(still)) {
 		t.Error("a still agent moved")
 	}
-	a.p.Animated = true
-	tt.Frame()
-	start := frameOf(tt)
+	moving := agentTester(t, AgentAvatarProps{Size: 100, Shape: AgentFace, Color: AgentPurple, NoTilt: true, State: AgentWorking, Animated: true})
+	start := frameOf(moving)
 	moved := false
 	for range 6 {
-		tt.Advance(120 * time.Millisecond)
-		tt.Frame()
-		if differs(start, frameOf(tt)) {
+		moving.Advance(120 * time.Millisecond)
+		moving.Frame()
+		if differs(start, frameOf(moving)) {
 			moved = true
 			break
 		}
@@ -194,9 +187,9 @@ func TestAgentAvatarAnimates(t *testing.T) {
 }
 
 func TestAgentAvatarNamesItself(t *testing.T) {
-	tt := ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		AgentAvatar(c, AgentAvatarProps{Name: "Research agent"})
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		AgentAvatar(AgentAvatarProps{Name: "Research agent"})
 	}, 200, 200)
 	if _, ok := tt.AccessByRole(ui.RoleImage, "Research agent"); !ok {
 		t.Error("no image named Research agent")
@@ -204,9 +197,8 @@ func TestAgentAvatarNamesItself(t *testing.T) {
 }
 
 func TestAgentAvatarBlockedShakes(t *testing.T) {
-	a := &agentApp{AgentAvatarProps{Size: 100, Shape: AgentFace, Color: AgentPurple, NoTilt: true, State: AgentBlocked, Animated: true}}
-	tt := agentTester(a)
-	seen := map[ui.Color]bool{}
+	tt := agentTester(t, AgentAvatarProps{Size: 100, Shape: AgentFace, Color: AgentPurple, NoTilt: true, State: AgentBlocked, Animated: true})
+	seen := map[s.Color]bool{}
 	for range 40 {
 		tt.Advance(40 * time.Millisecond)
 		tt.Frame()
@@ -220,7 +212,7 @@ func TestAgentAvatarBlockedShakes(t *testing.T) {
 func TestAgentAvatarNameSeeds(t *testing.T) {
 	render := func(p AgentAvatarProps) []byte {
 		p.Size = 100
-		return frameOf(agentTester(&agentApp{p}))
+		return frameOf(agentTester(t, p))
 	}
 	byName := render(AgentAvatarProps{Name: "LobeChat"})
 	if differs(byName, render(AgentAvatarProps{Name: "LobeChat", Seed: "LobeChat"})) {
@@ -233,12 +225,12 @@ func TestAgentAvatarNameSeeds(t *testing.T) {
 
 func TestAgentAvatarBlockedPupilsShrink(t *testing.T) {
 	base := AgentAvatarProps{Size: 100, Shape: AgentFace, Color: AgentPurple, NoTilt: true, State: AgentBlocked}
-	tt := agentTester(&agentApp{base})
+	tt := agentTester(t, base)
 	if got := agentAt(t, tt, 33, 50); !testkit.Near(got, scleraColor) {
 		t.Errorf("blocked pupil reaches %+v at 8 units from its center, want the eye white", got)
 	}
 	base.State = AgentWaiting
-	tt = agentTester(&agentApp{base})
+	tt = agentTester(t, base)
 	if got := agentAt(t, tt, 33, 50); !testkit.Near(got, pupilColor) {
 		t.Errorf("waiting pupil %+v at 8 units below center, want the pupil", got)
 	}
@@ -246,8 +238,8 @@ func TestAgentAvatarBlockedPupilsShrink(t *testing.T) {
 
 func TestAgentAvatarSmallPupils(t *testing.T) {
 	share := func(size float32) float32 {
-		tt := agentTester(&agentApp{AgentAvatarProps{Size: size, Shape: AgentFace, Color: AgentPurple, NoTilt: true, State: AgentIdle}})
-		info, _ := tt.Access("agent")
+		tt := agentTester(t, AgentAvatarProps{Size: size, Shape: AgentFace, Color: AgentPurple, NoTilt: true, State: AgentIdle})
+		info, _ := tt.AccessNamed("agent")
 		b := info.Bounds
 		dark := 0
 		for y := b.Y; y < b.Y+b.H; y += 0.25 {
@@ -265,16 +257,16 @@ func TestAgentAvatarSmallPupils(t *testing.T) {
 }
 
 func TestAgentAvatarAsksForFramesOnlyWhenAnimated(t *testing.T) {
-	a := &agentApp{AgentAvatarProps{Shape: AgentFace, State: AgentWorking}}
-	tt := agentTester(a)
-	tt.Advance(time.Second)
-	tt.Frame()
-	if tt.FramePending() {
+	still := agentTester(t, AgentAvatarProps{Shape: AgentFace, State: AgentWorking})
+	still.Advance(time.Second)
+	still.Frame()
+	if still.FrameRequested() {
 		t.Error("a still agent asks for frames")
 	}
-	a.p.Animated = true
-	tt.Frame()
-	if !tt.FramePending() {
+	moving := agentTester(t, AgentAvatarProps{Shape: AgentFace, State: AgentWorking, Animated: true})
+	moving.Advance(16 * time.Millisecond)
+	moving.Frame()
+	if !moving.FrameRequested() {
 		t.Error("an animated agent asks for no next frame")
 	}
 }

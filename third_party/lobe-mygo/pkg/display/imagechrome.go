@@ -4,106 +4,167 @@ import (
 	"math"
 	"strconv"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/l10n"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
-func viewerPill(c *ui.Context, tk *theme.Tokens) ui.Element {
-	return ui.Row(c).Padding(4).Radius(999).Background(tk.BgLayout.Alpha(0.6)).AlignItems(ui.Center)
+func viewerPill() ui.Element {
+	e := ui.Row()
+	e.Style(
+		s.Padding(4),
+		s.Radius(999),
+		s.Align(s.Center),
+		theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgLayout.Alpha(0.6)) }),
+	)
+	return e
 }
 
-func (v *imageViewer) chrome(c *ui.Context, tk *theme.Tokens, items []viewerItem, fit ui.Rect) bool {
-	used := false
-	icon := func(svg *ui.SVG, title string) bool {
-		b := ui.ButtonBase(c.Key(title)).Label(title).Size(36, 36).Radius(999).Justify(ui.Center).AlignItems(ui.Center).
-			Cursor(ui.CursorPointer).Transition(listTransition)
-		if b.Hovered() {
-			b.Background(tk.FillTertiary).TextColor(tk.Text)
-		} else {
-			b.TextColor(tk.TextSecondary)
-		}
-		b.Children(func() { ui.Icon(c, svg).FontSize(20) })
-		clicked := b.Clicked()
-		used = used || clicked
-		return clicked
-	}
-	item := items[v.index]
-	nw, _ := v.natural(item.src)
-	natural := float32(1)
-	if fit.W > 0 {
-		natural = nw / fit.W
-	}
-	cx, cy := v.viewport.W/2, v.viewport.H/2
+func chromeIconButton[S ui.SVGValue, L ui.StringValue](title L, svg S, fn func()) {
+	b := ui.ButtonBase().Label(title)
+	b.Style(
+		s.Width(36),
+		s.Height(36),
+		s.Radius(999),
+		s.Justify(s.Center),
+		s.Align(s.Center),
+		s.Cursor(s.CursorPointer),
+		ui.Animate(listTransition),
+		theme.Style(func(tk *theme.Tokens) s.Attr {
+			return s.Of(
+				s.TextColor(tk.TextSecondary),
+				s.Hover(s.Background(tk.FillTertiary), s.TextColor(tk.Text)),
+			)
+		}),
+	)
+	b.OnClick(fn)
+	b.Children(func() { ui.Icon(svg).Style(s.FontSize(20)) })
+}
 
-	viewerPill(c, tk).Absolute().Top(16).Right(16).Children(func() {
-		if icon(lucide.X(), l10n.Text(c, "close")) {
-			v.close()
-		}
+// naturalRatio is what the picture shows at compared with its natural size there: 1 at 100%.
+func (v *imageViewer) naturalRatio() float32 {
+	fit := v.fitValue()
+	if fit.W <= 0 {
+		return 1
+	}
+	nw, _ := naturalSize(v.itemAt(v.index.Get()).src, v.quarter.Get())
+	if nw <= 0 {
+		return 1
+	}
+	return nw / fit.W
+}
+
+func (v *imageViewer) actualSize() bool {
+	return math.Abs(float64(v.scale.Get()-v.naturalRatio())) > 0.01
+}
+
+func (v *imageViewer) percent() int {
+	ratio := v.naturalRatio()
+	if ratio <= 0 {
+		return 0
+	}
+	return int(math.Round(float64(v.scale.Get() / ratio * 100)))
+}
+
+// chromeControls builds the viewer's buttons over the backdrop: close, the pager, rotation, zoom
+// and the download the image offered.
+func (v *imageViewer) chromeControls() {
+	n := len(v.items)
+	closePill := viewerPill()
+	closePill.Style(s.Position(s.Absolute), s.Top(16), s.Right(16))
+	closePill.Children(func() {
+		chromeIconButton(l10n.Text("close"), lucide.X(), func() { v.close() })
 	})
-	if n := len(items); n > 1 {
-		ui.Row(c).Absolute().Top(16).Left(0).Right(0).Justify(ui.Center).IgnoreInput(true).Children(func() {
-			viewerPill(c, tk).Padding(4, 12).Children(func() {
-				ui.Text(c, strconv.Itoa(v.index+1)+" / "+strconv.Itoa(n)).FontSize(12).
-					TextColor(tk.TextSecondary).FontFeatures("tnum")
+	if n > 1 {
+		counter := ui.Row()
+		counter.Style(s.Position(s.Absolute), s.Top(16), s.Left(0), s.Right(0), s.Justify(s.Center))
+		counter.IgnoreInput(true)
+		counter.Children(func() {
+			pill := viewerPill()
+			pill.Style(s.Padding(4, 12))
+			pill.Children(func() {
+				ui.Text(func() string {
+					return strconv.Itoa(v.index.Get()+1) + " / " + strconv.Itoa(n)
+				}).Style(
+					s.FontSize(12),
+					s.FontFeatures("tnum"),
+					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }),
+				)
 			})
 		})
-		ui.Column(c).Absolute().Left(16).Top(0).Bottom(0).Justify(ui.Center).Children(func() {
-			if v.index > 0 {
-				viewerPill(c, tk).Children(func() {
-					if icon(lucide.ChevronLeft(), l10n.Text(c, "imagePrevious")) {
-						v.showIndex(v.index - 1)
-					}
+		prev := ui.Column()
+		prev.Style(s.Position(s.Absolute), s.Left(16), s.Top(0), s.Bottom(0), s.Justify(s.Center))
+		prev.Children(func() {
+			ui.Show(func() bool { return v.index.Get() > 0 }, func() {
+				viewerPill().Children(func() {
+					chromeIconButton(l10n.Text("imagePrevious"), lucide.ChevronLeft(), func() {
+						v.showIndex(v.index.Peek() - 1)
+					})
 				})
-			}
+			})
 		})
-		ui.Column(c).Absolute().Right(16).Top(0).Bottom(0).Justify(ui.Center).Children(func() {
-			if v.index < n-1 {
-				viewerPill(c, tk).Children(func() {
-					if icon(lucide.ChevronRight(), l10n.Text(c, "imageNext")) {
-						v.showIndex(v.index + 1)
-					}
+		next := ui.Column()
+		next.Style(s.Position(s.Absolute), s.Right(16), s.Top(0), s.Bottom(0), s.Justify(s.Center))
+		next.Children(func() {
+			ui.Show(func() bool { return v.index.Get() < n-1 }, func() {
+				viewerPill().Children(func() {
+					chromeIconButton(l10n.Text("imageNext"), lucide.ChevronRight(), func() {
+						v.showIndex(v.index.Peek() + 1)
+					})
 				})
-			}
+			})
 		})
 	}
-	ui.Row(c).Absolute().Bottom(16).Left(0).Right(0).Justify(ui.Center).Children(func() {
-		viewerPill(c, tk).Padding(4, 6).Children(func() {
-			if icon(lucide.RotateCcw(), l10n.Text(c, "imageRotateLeft")) {
-				v.rotate(-1)
-			}
-			if icon(lucide.RotateCw(), l10n.Text(c, "imageRotateRight")) {
-				v.rotate(1)
-			}
-			if icon(lucide.ZoomOut(), l10n.Text(c, "imageZoomOut")) {
-				v.zoomTo(fit, v.scale/zoomStep, cx, cy)
-			}
-			pct := int(math.Round(float64(v.scale / natural * 100)))
-			ui.Row(c).Size(56, 36).Justify(ui.Center).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, strconv.Itoa(pct)+"%").FontSize(12).TextColor(tk.TextTertiary).FontFeatures("tnum")
+	toolbar := ui.Row()
+	toolbar.Style(s.Position(s.Absolute), s.Bottom(16), s.Left(0), s.Right(0), s.Justify(s.Center))
+	toolbar.Children(func() {
+		pill := viewerPill()
+		pill.Style(s.Padding(4, 6))
+		pill.Children(func() {
+			chromeIconButton(l10n.Text("imageRotateLeft"), lucide.RotateCcw(), func() { v.rotate(-1) })
+			chromeIconButton(l10n.Text("imageRotateRight"), lucide.RotateCw(), func() { v.rotate(1) })
+			chromeIconButton(l10n.Text("imageZoomOut"), lucide.ZoomOut(), func() {
+				v.zoomTo(v.fitPeek(), v.scale.Peek()/zoomStep, v.viewport.Peek().W/2, v.viewport.Peek().H/2)
 			})
-			if icon(lucide.ZoomIn(), l10n.Text(c, "imageZoomIn")) {
-				v.zoomTo(fit, v.scale*zoomStep, cx, cy)
-			}
-			if natural > 1.001 {
-				actual := math.Abs(float64(v.scale-natural)) > 0.01
-				title, svg := l10n.Text(c, "imageFitToScreen"), lucide.Shrink()
-				if actual {
-					title, svg = l10n.Text(c, "imageActualSize"), lucide.Expand()
-				}
-				if icon(svg, title) {
-					if actual {
-						v.zoomTo(fit, natural, cx, cy)
+			ui.Row().Style(s.Width(56), s.Height(36), s.Justify(s.Center), s.Align(s.Center)).Children(func() {
+				ui.Text(func() string { return strconv.Itoa(v.percent()) + "%" }).Style(
+					s.FontSize(12),
+					s.FontFeatures("tnum"),
+					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) }),
+				)
+			})
+			chromeIconButton(l10n.Text("imageZoomIn"), lucide.ZoomIn(), func() {
+				v.zoomTo(v.fitPeek(), v.scale.Peek()*zoomStep, v.viewport.Peek().W/2, v.viewport.Peek().H/2)
+			})
+			ui.Show(func() bool { return v.naturalRatio() > 1.001 }, func() {
+				chromeIconButton(func() string {
+					if v.actualSize() {
+						return l10n.Text("imageActualSize")
+					}
+					return l10n.Text("imageFitToScreen")
+				}, func() *ui.SVG {
+					if v.actualSize() {
+						return lucide.Expand()
+					}
+					return lucide.Shrink()
+				}, func() {
+					if v.actualSize() {
+						v.zoomTo(v.fitPeek(), v.naturalRatio(), v.viewport.Peek().W/2, v.viewport.Peek().H/2)
 					} else {
 						v.reset()
 					}
-				}
-			}
-			if item.onDownload != nil && icon(lucide.Download(), l10n.Text(c, "download")) {
-				item.onDownload(item.src)
-			}
+				})
+			})
+			ui.Show(func() bool { return v.itemAt(v.index.Get()).onDownload != nil }, func() {
+				chromeIconButton(l10n.Text("download"), lucide.Download(), func() {
+					item := v.itemAt(v.index.Peek())
+					if item.onDownload != nil {
+						item.onDownload(item.src)
+					}
+				})
+			})
 		})
 	})
-	return used
 }

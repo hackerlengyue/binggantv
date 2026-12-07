@@ -3,15 +3,19 @@ package display
 import (
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
-func avatarTester(avatar string, p AvatarProps) *ui.Tester {
-	return ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Padding(10).Children(func() { Avatar(c, avatar, p).Label("avatar").Role(ui.RoleImage) })
+func avatarTester(t *testing.T, avatar string, p AvatarProps) *ui.Tester {
+	t.Helper()
+	return testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(10)).Children(func() {
+			Avatar(avatar, p).Label("avatar").Role(ui.RoleImage)
+		})
 	}, 200, 200)
 }
 
@@ -26,7 +30,7 @@ func avatarBox(t *testing.T, tt *ui.Tester) ui.Rect {
 
 func TestAvatarSizeAndShape(t *testing.T) {
 	tk := theme.Light()
-	tt := avatarTester("Ada Lovelace", AvatarProps{Fallback: AvatarText})
+	tt := avatarTester(t, "Ada Lovelace", AvatarProps{Fallback: AvatarText})
 	if b := avatarBox(t, tt); b.W != 48 || b.H != 48 {
 		t.Errorf("default size %vx%v, want 48", b.W, b.H)
 	}
@@ -36,7 +40,7 @@ func TestAvatarSizeAndShape(t *testing.T) {
 	if got := testkit.PixelAt(tt, 200, 10+4, 10+24); !testkit.Near(got, tk.Border) {
 		t.Errorf("text avatar fill %+v, want Border %+v", got, tk.Border)
 	}
-	tt = avatarTester("Ada Lovelace", AvatarProps{Fallback: AvatarText, Size: 32, Shape: AvatarCircle})
+	tt = avatarTester(t, "Ada Lovelace", AvatarProps{Fallback: AvatarText, Size: 32, Shape: AvatarCircle})
 	if b := avatarBox(t, tt); b.W != 32 {
 		t.Errorf("size 32: %v", b.W)
 	}
@@ -46,19 +50,19 @@ func TestAvatarSizeAndShape(t *testing.T) {
 }
 
 func TestAvatarTextShowsFirstTwoLetters(t *testing.T) {
-	tt := avatarTester("ada lovelace", AvatarProps{Fallback: AvatarText})
+	tt := avatarTester(t, "ada lovelace", AvatarProps{Fallback: AvatarText})
 	if !tt.HasText("AD") {
 		t.Errorf("texts %q, want AD", tt.Texts())
 	}
-	tt = avatarTester("Lobe", AvatarProps{Fallback: AvatarText, Full: true})
+	tt = avatarTester(t, "Lobe", AvatarProps{Fallback: AvatarText, Full: true})
 	if !tt.HasText("LOBE") {
 		t.Errorf("texts %q, want the whole text LOBE", tt.Texts())
 	}
 }
 
 func TestAvatarMarbleIsStableAndDiffersBySeed(t *testing.T) {
-	px := func(name string) ui.Color {
-		return testkit.PixelAt(avatarTester(name, AvatarProps{}), 200, 10+24, 10+24)
+	px := func(name string) s.Color {
+		return testkit.PixelAt(avatarTester(t, name, AvatarProps{}), 200, 10+24, 10+24)
 	}
 	if a, b := px("ada"), px("ada"); a != b {
 		t.Errorf("same seed painted %+v and %+v", a, b)
@@ -66,13 +70,13 @@ func TestAvatarMarbleIsStableAndDiffersBySeed(t *testing.T) {
 	if a, b := px("ada"), px("grace"); a == b {
 		t.Errorf("different seeds painted the same %+v", a)
 	}
-	if tt := avatarTester("ada", AvatarProps{}); tt.HasText("AD") {
+	if tt := avatarTester(t, "ada", AvatarProps{}); tt.HasText("AD") {
 		t.Error("marble avatar shows text")
 	}
 }
 
 func TestAvatarEmoji(t *testing.T) {
-	tt := avatarTester("🦊", AvatarProps{})
+	tt := avatarTester(t, "🦊", AvatarProps{})
 	if !tt.HasText("🦊") {
 		t.Errorf("texts %q, want the emoji", tt.Texts())
 	}

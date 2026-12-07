@@ -6,6 +6,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
@@ -37,52 +38,78 @@ type AvatarProps struct {
 	// Full shows all of the text in the AvatarText fallback, not only its first two letters.
 	Full bool
 	// Background fills the avatar, and the text takes the color that reads on it.
-	Background ui.Color
+	Background s.Color
 }
 
-var avatarPalette = []ui.Color{ui.Hex("#383838"), ui.Hex("#7858f9"), ui.Hex("#f8f7bf"), ui.Hex("#ffdd1f"), ui.Hex("#f88c13")}
+var avatarPalette = []s.Color{s.Hex("#383838"), s.Hex("#7858f9"), s.Hex("#f8f7bf"), s.Hex("#ffdd1f"), s.Hex("#f88c13")}
 
 // Avatar shows a user or an agent: an Image, an emoji, or a name drawn as the Fallback says.
-func Avatar(c *ui.Context, avatar string, p AvatarProps) ui.Element {
-	tk := theme.TokensOf(c)
+func Avatar(avatar string, p AvatarProps) ui.Element {
 	size := p.Size
 	if size == 0 {
 		size = 48
 	}
-	root := ui.Row(c).Size(size, size).Shrink(0).AlignItems(ui.Center).Justify(ui.Center).Clip().Unselectable()
+	emoji := isEmoji(avatar)
+	root := ui.Row()
+	root.Style(
+		s.Width(size),
+		s.Height(size),
+		s.NoShrink(true),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+		s.Overflow(s.Clip),
+	)
 	switch {
 	case p.Shape == AvatarCircle:
-		root.Radius(size / 2)
+		root.Style(s.Radius(size / 2))
 	case size < 24:
-		root.Radius(size * 0.33)
+		root.Style(s.Radius(size * 0.33))
 	default:
-		root.Radius(max(size/6, 2))
+		root.Style(s.Radius(max(size/6, 2)))
 	}
-	emoji := isEmoji(avatar)
-	bg := p.Background
-	if bg == (ui.Color{}) && !emoji {
-		bg = tk.Border
-	}
-	root.Background(bg)
+	root.Unselectable()
+	root.Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+		bg := p.Background
+		if !bg.IsSet() && !emoji {
+			bg = tk.Border
+		}
+		if !bg.IsSet() {
+			return s.Attr{}
+		}
+		return s.Background(bg)
+	}))
 
 	root.Children(func() {
 		switch {
 		case p.Image != nil:
-			ui.Image(c, p.Image).Fill().Fit(ui.Cover)
+			ui.Image(func() ui.ImageSource { return p.Image }).Fit(ui.Cover).
+				Style(s.Width(s.Fill), s.Height(s.Fill))
 		case emoji:
 			scale := float32(0.8)
-			if p.Background != (ui.Color{}) {
+			if p.Background.IsSet() {
 				scale *= 0.85
 			}
-			ui.Text(c, avatar).FontSize(size * scale).LineHeight(1).SingleLine()
+			ui.Text(avatar).Style(s.FontSize(size*scale), s.LineHeight(1), s.SingleLine(true))
 		case p.Fallback == AvatarText:
 			text := strings.ToUpper(avatar)
 			if !p.Full {
 				text = string([]rune(text)[:min(2, utf8.RuneCountInString(text))])
 			}
-			ui.Text(c, text).FontSize(size * 0.5).FontWeight(700).LineHeight(1).SingleLine().TextColor(readable(bg))
+			ui.Text(text).Style(
+				s.FontSize(size*0.5),
+				s.FontWeight(s.Bold),
+				s.LineHeight(1),
+				s.SingleLine(true),
+				theme.Style(func(tk *theme.Tokens) s.Attr {
+					bg := p.Background
+					if !bg.IsSet() && !emoji {
+						bg = tk.Border
+					}
+					return s.TextColor(readable(bg))
+				}),
+			)
 		default:
-			marble(c, avatar, size)
+			marble(avatar, size)
 		}
 	})
 	return root
@@ -93,22 +120,22 @@ func isEmoji(s string) bool {
 	return r >= 0x1F000 || unicode.Is(unicode.So, r)
 }
 
-func readable(bg ui.Color) ui.Color {
+func readable(bg s.Color) s.Color {
 	if luminance(bg) > 0.4 {
-		return ui.RGB(0, 0, 0)
+		return s.RGB(0, 0, 0)
 	}
-	return ui.RGB(255, 255, 255)
+	return s.RGB(255, 255, 255)
 }
 
-func luminance(c ui.Color) float32 {
+func luminance(c s.Color) float32 {
 	return (0.2126*float32(c.R) + 0.7152*float32(c.G) + 0.0722*float32(c.B)) / 255
 }
 
-func marble(c *ui.Context, seed string, size float32) {
+func marble(seed string, size float32) {
 	h := fnv.New32a()
 	h.Write([]byte(seed))
 	n := h.Sum32()
-	pick := func(i uint32) ui.Color { return avatarPalette[(n>>(i*3)+i)%uint32(len(avatarPalette))] }
+	pick := func(i uint32) s.Color { return avatarPalette[(n>>(i*3)+i)%uint32(len(avatarPalette))] }
 	unit := func(i uint32) float32 { return float32((n>>(i*4))&0xf)/15 - 0.5 }
 	base, a, b := pick(0), pick(1), pick(2)
 	if a == base {
@@ -118,9 +145,13 @@ func marble(c *ui.Context, seed string, size float32) {
 		b = avatarPalette[(n+2)%uint32(len(avatarPalette))]
 	}
 	blur := size * 7 / 80
-	ui.Box(c).Absolute().Fill().Background(base)
-	ui.Box(c).Absolute().Size(size*0.9, size*1.1).Radius(size * 0.45).Background(a).
-		Left(size * (0.35 + 0.3*unit(1))).Top(size * (-0.2 + 0.3*unit(2))).Rotate(180 * unit(3)).Blur(blur)
-	ui.Box(c).Absolute().Size(size*0.8, size*0.7).Radius(size * 0.35).Background(b).
-		Left(size * (-0.15 + 0.3*unit(4))).Top(size * (0.4 + 0.3*unit(5))).Rotate(180 * unit(6)).Blur(blur)
+	ui.Box().Style(s.Position(s.Absolute), s.Width(s.Fill), s.Height(s.Fill), s.Background(base))
+	ui.Box().Style(s.Position(s.Absolute), s.Width(size*0.9), s.Height(size*1.1), s.Radius(size*0.45), s.Background(a),
+		s.Left(size*(0.35+0.3*unit(1))), s.Top(size*(-0.2+0.3*unit(2))), s.Rotate(180*unit(3)), s.Blur(blur), marbleBlur)
+	ui.Box().Style(s.Position(s.Absolute), s.Width(size*0.8), s.Height(size*0.7), s.Radius(size*0.35), s.Background(b),
+		s.Left(size*(-0.15+0.3*unit(4))), s.Top(size*(0.4+0.3*unit(5))), s.Rotate(180*unit(6)), s.Blur(blur), marbleBlur)
 }
+
+// marbleBlur brings the motion engine that paints s.Blur: MyGo 1.0 links blur to transitions, so a
+// blurred layer of an app that makes none would paint sharp.
+var marbleBlur = ui.Animate(&ui.Transition{})

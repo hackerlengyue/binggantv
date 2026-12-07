@@ -3,6 +3,7 @@ package display
 import (
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -34,13 +35,15 @@ func iconPixels(s IconSize) float32 {
 	return 0
 }
 
-func Icon(c *ui.Context, svg *ui.SVG, p IconProps) ui.Element {
-	icon := ui.Icon(c, svg)
+// Icon shows svg at the size p says, turning while Spin.
+func Icon(svg *ui.SVG, p IconProps) ui.Element {
+	icon := ui.Icon(svg)
 	if px := iconPixels(p.Size); px > 0 {
-		icon.FontSize(px)
+		icon.Style(s.FontSize(px))
 	}
 	if p.Spin {
-		icon.Rotate(icon.Loop("spin", time.Second, ui.Linear) * 360)
+		spin := ui.Loop(time.Second, ui.Linear)
+		icon.Style(s.Rotate(func() float32 { return spin.Get() * 360 }))
 	}
 	return icon
 }
