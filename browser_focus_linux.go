@@ -11,25 +11,34 @@ import (
 	"github.com/egoist/mygo"
 )
 
-// On Linux MyGo draws the window's native UI in a GtkGLArea (or a
-// GtkDrawingArea without GL) that sits in an overlay with the WebKitGTK web
-// views. A focused web view keeps the keyboard while the host UI shows a
-// focused-looking field, so the focus transfer hands GTK's focus back to that
-// surface widget. MyGo loads GTK with purego, and so does this file: the build
-// uses CGO_ENABLED=0 on every platform.
+// On Linux MyGo draws a window's native UI itself, in a widget of its own
+// type (MyGoWidget), inside a GtkGraphicsOffload. Once the window has
+// WebKitGTK web views, the widget moves into a GtkOverlay over a GtkFixed
+// that holds a clip widget (a MyGoWidget too) per page. A focused web view
+// keeps the keyboard while the host UI shows a focused-looking field, so the
+// focus transfer hands GTK's focus back to that surface widget. MyGo loads
+// GTK with purego, and so does this file: the build uses CGO_ENABLED=0 on
+// every platform.
+//
+// GTK 4 removed GtkContainer and gtk_container_get_children, so the walk
+// descends with gtk_widget_get_first_child and gtk_widget_get_next_sibling.
+// It never runs GTK 4 calls on a window of another toolkit (a GTK 3 MyGo
+// build, whose GtkWindow* they would corrupt): the GTK 4 entry points are
+// only bound once MyGo has GTK 4 loaded into the process.
 
-// browserGTKFocusAPI bundles the GTK 3 calls the focus transfer needs. The
+// browserGTKFocusAPI bundles the GTK 4 calls the focus transfer needs. The
 // widget functions are fields so tests can drive the tree walk with a fake
 // widget hierarchy.
 type browserGTKFocusAPI struct {
-	widgetGrabFocus func(widget uintptr)
-	widgetType      func(widget uintptr) uintptr
-	widgetChildren  func(widget uintptr) []uintptr
-	typeName        func(t uintptr) string
-	typeIsA         func(t, isA uintptr) int32
-	glAreaType      func() uintptr
-	drawingAreaType func() uintptr
-	containerType   func() uintptr
+	widgetGrabFocus   func(widget uintptr) bool
+	widgetType        func(widget uintptr) uintptr
+	widgetFirstChild  func(widget uintptr) uintptr
+	widgetNextSibling func(widget uintptr) uintptr
+	widgetFocusable   func(widget uintptr) bool
+	typeName          func(t uintptr) string
+	typeIsA           func(t, isA uintptr) int32
+	glAreaType        func() uintptr
+	drawingAreaType   func() uintptr
 }
 
 var (
@@ -58,9 +67,9 @@ func focusBrowserNativeSurface(bw *mygo.Window) {
 	}
 }
 
-// browserGTKFocusAPIFor loads the GTK entry points once and reports nil when
-// GTK cannot be resolved, so a host without GTK degrades to no focus transfer
-// instead of failing the window.
+// browserGTKFocusAPIFor loads the GTK 4 entry points once and reports nil
+// when GTK cannot be resolved, so a host without GTK degrades to no focus
+// transfer instead of failing the window.
 func browserGTKFocusAPIFor() *browserGTKFocusAPI {
 	browserGTKFocusOnce.Do(func() {
 		browserGTKFocusLib = loadBrowserGTKFocus()
@@ -69,41 +78,47 @@ func browserGTKFocusAPIFor() *browserGTKFocusAPI {
 }
 
 func loadBrowserGTKFocus() *browserGTKFocusAPI {
-	lib, err := purego.Dlopen("libgtk-3.so.0", purego.RTLD_NOW|purego.RTLD_GLOBAL)
+	// MyGo loads libgtk-4.so.1 with RTLD_GLOBAL before it makes a window.
+	// Binding only when GTK 4 is already in the process keeps a GTK 3 MyGo
+	// build from passing a GTK 3 GtkWindow* to GTK 4's tree walk, which
+	// would corrupt it; there is nothing to hand focus to then.
+	if sym, err := purego.Dlsym(purego.RTLD_DEFAULT, "gtk_widget_get_first_child"); err != nil || sym == 0 {
+		return nil
+	}
+	lib, err := purego.Dlopen("libgtk-4.so.1", purego.RTLD_NOW|purego.RTLD_GLOBAL)
 	if err != nil {
 		return nil
 	}
 	var (
-		grabFocus     func(widget uintptr)
-		containerKids func(container uintptr) uintptr
-		listFree      func(list uintptr)
-		typeName      func(t uintptr) string
-		typeIsA       func(t, isA uintptr) int32
-		glAreaType    func() uintptr
-		drawingType   func() uintptr
-		containerType func() uintptr
+		grabFocus   func(widget uintptr) bool
+		firstChild  func(widget uintptr) uintptr
+		nextSibling func(widget uintptr) uintptr
+		focusable   func(widget uintptr) bool
+		typeName    func(t uintptr) string
+		typeIsA     func(t, isA uintptr) int32
+		glAreaType  func() uintptr
+		drawingType func() uintptr
 	)
 	if !browserBindGTK(lib, &grabFocus, "gtk_widget_grab_focus") ||
-		!browserBindGTK(lib, &containerKids, "gtk_container_get_children") ||
-		!browserBindGTK(lib, &listFree, "g_list_free") ||
+		!browserBindGTK(lib, &firstChild, "gtk_widget_get_first_child") ||
+		!browserBindGTK(lib, &nextSibling, "gtk_widget_get_next_sibling") ||
+		!browserBindGTK(lib, &focusable, "gtk_widget_get_focusable") ||
 		!browserBindGTK(lib, &typeName, "g_type_name") ||
 		!browserBindGTK(lib, &typeIsA, "g_type_is_a") ||
 		!browserBindGTK(lib, &glAreaType, "gtk_gl_area_get_type") ||
-		!browserBindGTK(lib, &drawingType, "gtk_drawing_area_get_type") ||
-		!browserBindGTK(lib, &containerType, "gtk_container_get_type") {
+		!browserBindGTK(lib, &drawingType, "gtk_drawing_area_get_type") {
 		return nil
 	}
 	return &browserGTKFocusAPI{
-		widgetGrabFocus: grabFocus,
-		widgetType:      browserGTKWidgetType,
-		widgetChildren: func(widget uintptr) []uintptr {
-			return browserGTKWidgetChildren(containerKids, listFree, widget)
-		},
-		typeName:        typeName,
-		typeIsA:         typeIsA,
-		glAreaType:      glAreaType,
-		drawingAreaType: drawingType,
-		containerType:   containerType,
+		widgetGrabFocus:   grabFocus,
+		widgetType:        browserGTKWidgetType,
+		widgetFirstChild:  firstChild,
+		widgetNextSibling: nextSibling,
+		widgetFocusable:   focusable,
+		typeName:          typeName,
+		typeIsA:           typeIsA,
+		glAreaType:        glAreaType,
+		drawingAreaType:   drawingType,
 	}
 }
 
@@ -131,29 +146,19 @@ func browserGTKWidgetType(widget uintptr) uintptr {
 	return browserGTKPtr(browserGTKPtr(widget, 0), 0)
 }
 
-// browserGTKWidgetChildren reads the children of a GtkContainer through its
-// GList, whose nodes hold data then next. The count is capped so a corrupt
-// list can never spin the focus transfer.
-func browserGTKWidgetChildren(containerKids func(uintptr) uintptr, listFree func(uintptr), widget uintptr) []uintptr {
-	list := containerKids(widget)
-	if list == 0 {
-		return nil
-	}
-	defer listFree(list)
-	out := make([]uintptr, 0, 8)
-	// GList's second field is the next pointer; its width follows the
-	// architecture instead of assuming 64-bit.
-	nextOffset := unsafe.Sizeof(uintptr(0))
-	for node := list; node != 0 && len(out) < browserGTKMaxWidgetChildren; node = browserGTKPtr(node, nextOffset) {
-		out = append(out, browserGTKPtr(node, 0))
-	}
-	return out
-}
+const (
+	// browserGTKMaxWidgetChildren bounds the children read from one widget,
+	// so a corrupt sibling list can never spin the focus transfer.
+	browserGTKMaxWidgetChildren = 4096
+	// browserGTKMaxWidgets bounds the walk as a whole, and
+	// browserGTKMaxWidgetDepth its depth, for the same reason on a deeper
+	// or denser corrupt tree.
+	browserGTKMaxWidgets     = 16384
+	browserGTKMaxWidgetDepth = 256
+)
 
-const browserGTKMaxWidgetChildren = 4096
-
-// widget ranks of the surface lookup: a named MyGo surface wins over any base
-// GtkGLArea, which wins over a GtkDrawingArea.
+// widget ranks of the surface lookup: MyGo's named surface widget wins over
+// any base GtkGLArea, which wins over a GtkDrawingArea.
 const (
 	browserGTKRankNone = iota
 	browserGTKRankDrawing
@@ -161,51 +166,72 @@ const (
 	browserGTKRankNamed
 )
 
-// findSurface returns MyGo's surface widget below the window. MyGo's
-// accessibility support registers subclasses (MyGoSurfaceGLArea,
-// MyGoSurfaceArea), which are matched by name; the base types cover builds
-// without it. WebKit's own widget tree is skipped: its internal drawing
-// widgets are not the surface.
+// findSurface returns MyGo's surface widget below the window. MyGo's surface
+// is a focusable MyGoWidget; the clips of its web views are MyGoWidgets that
+// are not focusable, and are skipped with the WebKit tree they hold. The base
+// types cover a MyGo build without the named type. The walk iterates instead
+// of recursing, with visited widgets, a depth bound and a child bound, so a
+// corrupt or cyclic tree cannot hang it.
 func (api *browserGTKFocusAPI) findSurface(window uintptr) uintptr {
+	if window == 0 {
+		return 0
+	}
 	best, bestRank := uintptr(0), browserGTKRankNone
-	var walk func(widget uintptr)
-	walk = func(widget uintptr) {
-		if widget == 0 || bestRank == browserGTKRankNamed {
-			return
+	visited := make(map[uintptr]struct{}, 32)
+	type walkNode struct {
+		widget uintptr
+		depth  int
+	}
+	stack := []walkNode{{widget: window}}
+	for len(stack) > 0 {
+		if bestRank == browserGTKRankNamed || len(visited) >= browserGTKMaxWidgets {
+			break
 		}
-		widgetType := api.widgetType(widget)
+		node := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if node.widget == 0 {
+			continue
+		}
+		if _, seen := visited[node.widget]; seen {
+			continue
+		}
+		visited[node.widget] = struct{}{}
+
+		widgetType := api.widgetType(node.widget)
 		name := ""
 		if widgetType != 0 {
 			name = api.typeName(widgetType)
 		}
-		if strings.HasPrefix(name, "WebKitWebView") {
-			return
-		}
-		rank := browserGTKRankNone
-		switch name {
-		case "MyGoSurfaceGLArea", "MyGoSurfaceArea":
-			rank = browserGTKRankNamed
-		default:
-			switch {
-			case widgetType != 0 && api.typeIsA(widgetType, api.glAreaType()) != 0:
-				rank = browserGTKRankGL
-			case widgetType != 0 && api.typeIsA(widgetType, api.drawingAreaType()) != 0:
-				rank = browserGTKRankDrawing
+		switch {
+		case strings.HasPrefix(name, "WebKitWebView"):
+			continue // the page's own widget tree is not the surface
+		case name == "MyGoWidget":
+			if !api.widgetFocusable(node.widget) {
+				continue // a web view's clip, together with the page in it
+			}
+			best, bestRank = node.widget, browserGTKRankNamed
+			continue
+		case widgetType != 0 && api.typeIsA(widgetType, api.glAreaType()) != 0:
+			if browserGTKRankGL > bestRank {
+				best, bestRank = node.widget, browserGTKRankGL
+			}
+		case widgetType != 0 && api.typeIsA(widgetType, api.drawingAreaType()) != 0:
+			if browserGTKRankDrawing > bestRank {
+				best, bestRank = node.widget, browserGTKRankDrawing
 			}
 		}
-		if rank > bestRank {
-			best, bestRank = widget, rank
+		if node.depth >= browserGTKMaxWidgetDepth {
+			continue
 		}
-		if bestRank == browserGTKRankNamed {
-			return
+		children := make([]uintptr, 0, 8)
+		for child := api.widgetFirstChild(node.widget); child != 0 && len(children) < browserGTKMaxWidgetChildren; child = api.widgetNextSibling(child) {
+			children = append(children, child)
 		}
-		if widgetType == 0 || api.typeIsA(widgetType, api.containerType()) == 0 {
-			return
-		}
-		for _, child := range api.widgetChildren(widget) {
-			walk(child)
+		// Reversed, so the first child is walked first, as GTK and readers
+		// of a fake tree expect.
+		for i := len(children) - 1; i >= 0; i-- {
+			stack = append(stack, walkNode{widget: children[i], depth: node.depth + 1})
 		}
 	}
-	walk(window)
 	return best
 }
