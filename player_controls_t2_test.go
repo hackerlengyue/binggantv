@@ -648,18 +648,19 @@ func TestPlayerABLoopRelaySeeksBackAtBoundary(t *testing.T) {
 	now := time.Unix(100, 0)
 	beforeEnd := end - time.Millisecond
 	video.Seek(beforeEnd)
-	tester := newUITester(t, func() {
+	step := func() {
 		if a.stepPlayerSessionControls(ex, now, false) {
 			t.Error("an A-B loop tick switched channels")
 		}
-	}, 100, 100)
+	}
+	step()
 	if got := video.Position(); got != beforeEnd || a.player.pendingSeek != nil {
 		t.Fatalf("before B: position = %v, pending seek = %+v", got, a.player.pendingSeek)
 	}
 
 	now = now.Add(100 * time.Millisecond)
 	video.Seek(end)
-	tester.Frame()
+	step()
 	first := a.player.pendingSeek
 	if got := video.Position(); got != start || first == nil || first.target != start || first.needsApply {
 		t.Fatalf("at B: position = %v, pending seek = %+v, want an applied seek to %v", got, first, start)
@@ -669,7 +670,7 @@ func TestPlayerABLoopRelaySeeksBackAtBoundary(t *testing.T) {
 	now = now.Add(100 * time.Millisecond)
 	afterEnd := end + time.Millisecond
 	video.Seek(afterEnd)
-	tester.Frame()
+	step()
 	if got := video.Position(); got != afterEnd || a.player.pendingSeek != first {
 		t.Fatalf("pending seek was repeated: position = %v, pending seek = %+v", got, a.player.pendingSeek)
 	}
@@ -681,7 +682,7 @@ func TestPlayerABLoopRelaySeeksBackAtBoundary(t *testing.T) {
 	}
 	now = now.Add(time.Second)
 	video.Seek(afterEnd)
-	tester.Frame()
+	step()
 	if got := video.Position(); got != start || a.player.pendingSeek == nil || a.player.pendingSeek == first {
 		t.Fatalf("past B after settling: position = %v, pending seek = %+v, want another seek to %v", got, a.player.pendingSeek, start)
 	}
@@ -831,20 +832,20 @@ func TestPlayerVideoAdjustShieldsCanvasAndDismissesOnOutsideDoubleClick(t *testi
 		t.Fatal("video adjustment card did not render")
 	}
 	x, y := title.X+4, title.Y-3
-	tt.RightClickAt(ui.Point{x, y})
+	tt.RightClickAt(ui.Point{X: x, Y: y})
 	if tt.HasText("复制播放地址") {
 		t.Fatal("secondary press on video adjustment opened the canvas menu")
 	}
-	tt.ClickAt(ui.Point{x, y})
+	tt.ClickAt(ui.Point{X: x, Y: y})
 	if !ex.videoAdjustOpen || a.player.fullScreen {
 		t.Fatal("press on video adjustment reached the canvas")
 	}
 
-	tt.ClickAt(ui.Point{100, 200})
+	tt.ClickAt(ui.Point{X: 100, Y: 200})
 	if ex.videoAdjustOpen {
 		t.Fatal("outside click did not dismiss video adjustment")
 	}
-	tt.ClickAt(ui.Point{100, 200})
+	tt.ClickAt(ui.Point{X: 100, Y: 200})
 	if a.player.fullScreen {
 		t.Fatal("the double click that dismissed video adjustment toggled fullscreen")
 	}

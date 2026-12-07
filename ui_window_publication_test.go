@@ -119,9 +119,9 @@ func TestWindowPublicationHiddenDoesNoWork(t *testing.T) {
 		t.Fatal("the visible window stopped projecting while the other was hidden")
 	}
 
-	settingsGate.Set(false)
 	a.searchQuery = "恢复后"
 	a.publishUI(changeCatalog)
+	settingsGate.Set(false)
 	tt.Frame()
 
 	if settingsProbe.applies != hiddenApplies+1 {

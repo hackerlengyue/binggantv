@@ -6157,7 +6157,12 @@ func (a *app) mountAddChannelModal(w *windowSignals, f *modalFormSignals) {
 					Size:    theme.Small,
 					Block:   true,
 				}).Disabled(f.chBusy)
+				chTabWatchFirst := true
 				ui.Watch(f.chTab.Get, func(cur, prev int) {
+					if chTabWatchFirst {
+						chTabWatchFirst = false
+						return
+					}
 					if cur == prev {
 						return
 					}

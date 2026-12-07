@@ -965,7 +965,10 @@ func TestRefreshFavoritesPreviews(t *testing.T) {
 	completions := make(chan func(), 1)
 	a.dispatchUIFn = func(_ uiChange, fn func()) { completions <- fn }
 	a.dispatchUIQuietFn = func(fn func() uiChange) { completions <- func() { _ = fn() } }
-	newUITester(t, a.renderFavoritesPage, fallbackWindowWidth, fallbackWindowHeight).Frame()
+	newUITester(t, a.mountWindowUI(windowMain, func(w *windowSignals) {
+		applyAPTVTheme(w, false)
+		a.mountFavoritesPage(w)
+	}), fallbackWindowWidth, fallbackWindowHeight).Frame()
 	waitPreviewRefreshTest(t, a)
 	a.enableAutoProbes = false
 	a.dispatchUIFn = nil
@@ -1055,9 +1058,15 @@ func TestPreviewRefreshBatchActions(t *testing.T) {
 					a.favorites = append(a.favorites, model.Favorite{Key: ch.Key(), Channel: ch})
 				}
 				cfg = nil
-				view = a.renderFavoritesPage
+				view = a.mountWindowUI(windowMain, func(w *windowSignals) {
+					applyAPTVTheme(w, false)
+					a.mountFavoritesPage(w)
+				})
 			} else {
-				view = a.renderChannelsPage
+				view = a.mountWindowUI(windowMain, func(w *windowSignals) {
+					applyAPTVTheme(w, false)
+					a.mountChannelsPage(w)
+				})
 			}
 			tester := newUITester(t, view, fallbackWindowWidth, fallbackWindowHeight)
 			_ = tester.Click("刷新预览图")

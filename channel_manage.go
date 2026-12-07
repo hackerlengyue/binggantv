@@ -4860,9 +4860,9 @@ func (a *app) mountCategoryManageModal(w *windowSignals) {
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 					ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 						in := field.SearchBar(search, field.SearchBarProps{
-							Placeholder: tr("搜索分类")(),
-							Variant:     field.InputOutlined,
-							Size:        theme.Small,
+							PlaceholderText: tr("搜索分类"),
+							Variant:         field.InputOutlined,
+							Size:            theme.Small,
 						}).Label(tr("搜索分类"))
 						in.OnKey(func(ev ui.KeyEvent) bool {
 							if ev.Key == ui.KeyEscape && ev.Mods == 0 && search.Peek() != "" {
@@ -4945,7 +4945,7 @@ func (a *app) mountCategoryManageModal(w *windowSignals) {
 								enabled := !bannedSet[cat]
 								canEditCategory := writable && cat != model.DefaultUncategorizedGroup && cat != model.FilterAllChannels
 								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.Padding(5, 0)).Children(func() {
-									if canEditCategory && renameOrig.Get() == cat {
+									ui.Show(func() bool { return canEditCategory && renameOrig.Get() == cat }, func() {
 										saveRename := func() {
 											a.renameCategoryInConfigAsync(cfg, cat, renameNew.Peek(), func(err error) {
 												if err != nil {
@@ -4964,84 +4964,84 @@ func (a *app) mountCategoryManageModal(w *windowSignals) {
 										})
 										action.Button(tr("保存"), action.ButtonProps{Variant: action.Primary, Size: theme.Middle}).OnClick(saveRename)
 										action.Button(tr("取消"), action.ButtonProps{Variant: action.Text, Size: theme.Middle}).OnClick(cancelRename)
-										return
-									}
-									ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
-										ui.Text(cat).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-											col := tk.Text
-											if !enabled {
-												col = tk.TextDisabled
-											}
-											return s.Of(s.FontSize(13), s.FontWeight(500), s.TextColor(col))
-										}), s.SingleLine(true))
-										ui.Text(func() string { return fmt.Sprintf(tr("%d 个频道")(), counts[cat]) }).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-											return s.Of(s.FontSize(11), s.TextColor(tk.TextDescription))
-										}), s.SingleLine(true))
-									})
-									catIdx, ok := catIndex[cat]
-									if !ok {
-										catIdx = -1
-									}
-									if deleteConfirm.Get() != cat && len(cats) > 1 {
-										lobeActionIcon(lucide.Pin(), tr("置顶分类"), nil, func() bool { return catIdx <= 0 }, func() {
-											a.pinCategoryToTop(cfg, cat)
+									}, func() {
+										ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+											ui.Text(cat).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+												col := tk.Text
+												if !enabled {
+													col = tk.TextDisabled
+												}
+												return s.Of(s.FontSize(13), s.FontWeight(500), s.TextColor(col))
+											}), s.SingleLine(true))
+											ui.Text(func() string { return fmt.Sprintf(tr("%d 个频道")(), counts[cat]) }).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+												return s.Of(s.FontSize(11), s.TextColor(tk.TextDescription))
+											}), s.SingleLine(true))
 										})
-										lobeActionIcon(lucide.ChevronUp(), tr("上移"), nil, func() bool { return q != "" || catIdx <= 0 }, func() {
-											a.moveCategoryOrder(cfg, cat, -1)
+										catIdx, ok := catIndex[cat]
+										if !ok {
+											catIdx = -1
+										}
+										ui.Show(func() bool { return deleteConfirm.Get() != cat && len(cats) > 1 }, func() {
+											lobeActionIcon(lucide.Pin(), tr("置顶分类"), nil, func() bool { return catIdx <= 0 }, func() {
+												a.pinCategoryToTop(cfg, cat)
+											})
+											lobeActionIcon(lucide.ChevronUp(), tr("上移"), nil, func() bool { return q != "" || catIdx <= 0 }, func() {
+												a.moveCategoryOrder(cfg, cat, -1)
+											})
+											lobeActionIcon(lucide.ChevronDown(), tr("下移"), nil, func() bool {
+												return q != "" || catIdx < 0 || catIdx >= len(cats)-1
+											}, func() { a.moveCategoryOrder(cfg, cat, 1) })
 										})
-										lobeActionIcon(lucide.ChevronDown(), tr("下移"), nil, func() bool {
-											return q != "" || catIdx < 0 || catIdx >= len(cats)-1
-										}, func() { a.moveCategoryOrder(cfg, cat, 1) })
-									}
-									if canEditCategory {
-										if deleteConfirm.Get() == cat {
-											// Deleting a category reassigns its channels: a second,
-											// explicit click confirms it.
-											del := action.Button(tr("确认删除"), action.ButtonProps{Variant: action.Default, Size: theme.Small})
-											del.Style(theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Error) }))
-											del.OnClick(func() {
-												a.deleteCategoryInConfigAsync(cfg, cat, func(err error) {
-													if err != nil {
-														modalErr.Set(categoryMutationErrorText(a.settings.language, err))
-														return
-													}
+										if canEditCategory {
+											ui.Show(func() bool { return deleteConfirm.Get() == cat }, func() {
+												// Deleting a category reassigns its channels: a second,
+												// explicit click confirms it.
+												del := action.Button(tr("确认删除"), action.ButtonProps{Variant: action.Default, Size: theme.Small})
+												del.Style(theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Error) }))
+												del.OnClick(func() {
+													a.deleteCategoryInConfigAsync(cfg, cat, func(err error) {
+														if err != nil {
+															modalErr.Set(categoryMutationErrorText(a.settings.language, err))
+															return
+														}
+														deleteConfirm.Set("")
+														modalErr.Set("")
+													})
+												})
+												action.Button(tr("取消"), action.ButtonProps{Variant: action.Text, Size: theme.Small}).OnClick(func() {
 													deleteConfirm.Set("")
 													modalErr.Set("")
 												})
-											})
-											action.Button(tr("取消"), action.ButtonProps{Variant: action.Text, Size: theme.Small}).OnClick(func() {
-												deleteConfirm.Set("")
-												modalErr.Set("")
-											})
-										} else {
-											lobeActionIcon(lucide.Pencil(), tr("重命名分类"), nil, nil, func() {
-												renameOrig.Set(cat)
-												renameNew.Set(cat)
-												modalErr.Set("")
-												deleteConfirm.Set("")
-											})
-											delBtn := action.ActionIcon(lucide.Trash2(), action.ActionIconProps{
-												Variant: action.ActionIconBorderless, BlockSize: 28, GlyphSize: 15,
-												Danger: true, Title: tr("删除分类")(),
-											})
-											delBtn.OnClick(func() {
-												deleteConfirm.Set(cat)
-												modalErr.Set("")
+											}, func() {
+												lobeActionIcon(lucide.Pencil(), tr("重命名分类"), nil, nil, func() {
+													renameOrig.Set(cat)
+													renameNew.Set(cat)
+													modalErr.Set("")
+													deleteConfirm.Set("")
+												})
+												delBtn := action.ActionIcon(lucide.Trash2(), action.ActionIconProps{
+													Variant: action.ActionIconBorderless, BlockSize: 28, GlyphSize: 15,
+													Danger: true, TitleText: tr("删除分类"),
+												})
+												delBtn.OnClick(func() {
+													deleteConfirm.Set(cat)
+													modalErr.Set("")
+												})
 											})
 										}
-									}
-									enabledSig := ui.NewSignal(enabled)
-									ui.Watch(func() bool {
-										_ = rev.Get()
-										cur := a.findConfigByID(a.catModalCfgID)
-										return cur != nil && !slices.Contains(cur.BanCategoryList, cat)
-									}, func(v, _ bool) {
-										if enabledSig.Peek() != v {
-											enabledSig.Set(v)
-										}
+										enabledSig := ui.NewSignal(enabled)
+										ui.Watch(func() bool {
+											_ = rev.Get()
+											cur := a.findConfigByID(a.catModalCfgID)
+											return cur != nil && !slices.Contains(cur.BanCategoryList, cat)
+										}, func(v, _ bool) {
+											if enabledSig.Peek() != v {
+												enabledSig.Set(v)
+											}
+										})
+										sw := choice.Switch(enabledSig, choice.SwitchProps{Size: theme.Small, Label: cat})
+										sw.OnChange(func() { a.toggleBanCategory(cfg, cat) })
 									})
-									sw := choice.Switch(enabledSig, choice.SwitchProps{Size: theme.Small, Label: cat})
-									sw.OnChange(func() { a.toggleBanCategory(cfg, cat) })
 								})
 							})
 						})

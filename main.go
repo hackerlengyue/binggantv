@@ -6622,6 +6622,7 @@ func (a *app) setInfoNotice(msg string) {
 // only while the window is visible and active, so a background window never
 // steals a toast meant for the focused surface. The host mounts once.
 func (a *app) mountToastFor(w *windowSignals) {
+	c := ui.Current()
 	feedback.ToastHost(feedback.ToastHostProps{Placement: feedback.ToastBottomRight})
 	revSig := a.ensureRevisionSignal()
 	ui.Watch(func() watchWindowState {
@@ -6639,7 +6640,12 @@ func (a *app) mountToastFor(w *windowSignals) {
 		if !cur.visible || w == nil || !w.alive {
 			return
 		}
-		a.flushNoticesFor(w.scope)
+		a.postWindowUI(w, c, func() {
+			if (w.hidden != nil && w.hidden.Peek()) || (w.active != nil && !w.active.Peek()) {
+				return
+			}
+			a.flushNoticesFor(w.scope)
+		})
 	})
 }
 
@@ -9467,12 +9473,13 @@ func (a *app) seedMainSignals(w *windowSignals) {
 	cfg.configs = ui.NewSignalFunc(slices.Clone(a.configs), nil)
 	cfg.favorites = ui.NewSignalFunc(slices.Clone(a.favorites), nil)
 	cfg.recentPlayed = ui.NewSignalFunc(slices.Clone(a.recentPlayed), nil)
-	cfg.batchSelected = ui.NewSet[string]()
+	var batchIDs []string
 	for id, on := range a.batchSelected {
 		if on {
-			cfg.batchSelected.Add(id)
+			batchIDs = append(batchIDs, id)
 		}
 	}
+	cfg.batchSelected = ui.NewSet(batchIDs...)
 
 	modal := &w.modal
 	modal.addConfigOpen = ui.NewSignal(a.addModalOpen)
@@ -9698,10 +9705,11 @@ func (a *app) mountMainShell(w *windowSignals, shell *mainShell, k mainShellKey)
 	a.bindMainShortcut(w, "main.open_browser", guardShortcut(a.openBrowserWindow))
 	a.bindMainShortcut(w, "main.open_split", guardShortcut(a.openSplitWindow))
 
-	vibrant := ui.Current().Vibrancy().Get() && k.appearance == "跟随系统"
+	c := ui.Current()
+	vibrant := c.Vibrancy().Peek() && k.appearance == "跟随系统"
 	root := ui.Box().Key("main-root")
 	root.Style(s.Width(s.Fill), s.Height(s.Fill), s.Dynamic(func() s.Attr {
-		if ui.Current().Vibrancy().Get() && w.appearance.appearance.Get() == "跟随系统" {
+		if c.Vibrancy().Get() && w.appearance.appearance.Get() == "跟随系统" {
 			return s.Background(s.Transparent)
 		}
 		return s.Background(lobeTokens().BgLayout)
@@ -9717,7 +9725,7 @@ func (a *app) mountMainShell(w *windowSignals, shell *mainShell, k mainShellKey)
 
 // splitMainPane lays out the sidebar and content panes with the drag divider.
 func (a *app) splitMainPane(w *windowSignals, shell *mainShell, tr func(string) string, dir ui.Direction, vibrant bool) {
-	bar := w.titleBar.Get()
+	bar := w.titleBar.Peek()
 	minWidth := mainSidebarMinWidth(dir, bar)
 	split := ui.Split(w.catalog.sidebarWidth, func() {
 		a.sidebarPane(w, shell, tr, dir, bar, vibrant)
@@ -9777,11 +9785,12 @@ func (a *app) sidebarPane(w *windowSignals, shell *mainShell, tr func(string) st
 }
 
 func (a *app) renderSidebarToggleButton(w *windowSignals, shell *mainShell, tr func(string) string) {
-	label := tr("收起侧边栏")
-	if w.catalog.collapsed.Get() {
-		label = tr("展开侧边栏")
+	title := func() string {
+		if w.catalog.collapsed.Get() {
+			return tr("展开侧边栏")
+		}
+		return tr("收起侧边栏")
 	}
-	title := staticStr(label)
 	btn := lobeActionIcon(lucide.PanelLeft(), title, nil, nil, a.toggleSidebarCollapsed)
 	btn.Key("sidebar-toggle").Label(title)
 	overlay.Tooltip(btn, title, overlay.TooltipProps{Hotkey: a.shortcutTooltipHotkey("main.toggle_sidebar")})
@@ -9834,7 +9843,7 @@ func (a *app) renderSidebarNavigation(w *windowSignals, shell *mainShell, tr fun
 		// Inline Settings command styled identically to SidebarItem (no footer, no divider line).
 		settingsTooltip := tr("打开设置")
 		if hint := a.shortcutReg().BindingFor("main.open_settings").DisplayString(); hint != "" {
-			settingsTooltip += " " + i18n.IsolateDisplayLTR(i18n.ResolveLanguage(w.appearance.language.Get()), "("+hint+")")
+			settingsTooltip += " " + i18n.IsolateDisplayLTR(i18n.ResolveLanguage(w.appearance.language.Peek()), "("+hint+")")
 		}
 		setLabel := tr("设置")
 		setBtn := ui.ButtonBase().Key("sidebar-settings-btn")
@@ -10176,7 +10185,7 @@ func (a *app) renderToolbarSearch(w *windowSignals, shell *mainShell, query *ui.
 		return shortcutSearchHotkey(a.shortcutReg().BindingFor("main.focus_search"), ui.Current().FocusTakesText())
 	}
 	minWidth := float32(92)
-	if shortKey() != "" {
+	if width >= 150 && !a.shortcutReg().BindingFor("main.focus_search").IsEmpty() {
 		minWidth = 124
 	}
 	input := lobeToolbarSearchWithShortcut(query, staticStr(placeholder), staticStr(label), shortKey, width, minWidth)
@@ -10209,7 +10218,6 @@ func (a *app) renderToolbarSearch(w *windowSignals, shell *mainShell, query *ui.
 
 func (a *app) renderHomeToolbar(w *windowSignals, shell *mainShell, tr func(string) string) {
 	cfg := a.activeConfig()
-	narrow := func() bool { return a.isNarrowContentBar(w) }
 	busyOrVOD := func() bool {
 		_ = w.catalog.cardsRev.Get()
 		return shell.busy.Get() != "" || a.vodSeriesBusy(cfg)
@@ -10297,11 +10305,7 @@ func (a *app) renderHomeToolbar(w *windowSignals, shell *mainShell, tr func(stri
 	}).Label(tr("频道操作")).Style(s.Shrink(1))
 
 	if cfg != nil {
-		searchWidth := float32(156)
-		if narrow() {
-			searchWidth = 100
-		}
-		a.renderToolbarSearch(w, shell, w.catalog.searchQuery, "toolbar-search", tr("搜索频道"), tr("搜索频道"), searchWidth, func(query string) {
+		a.renderToolbarSearch(w, shell, w.catalog.searchQuery, "toolbar-search", tr("搜索频道"), tr("搜索频道"), 156, func(query string) {
 			a.searchQuery = query
 			a.publishUI(changeCatalog)
 		})

@@ -282,7 +282,7 @@ exit 7
 
 func TestPlayerFusionASRUsesAudioPositionAndVideoTimeBase(t *testing.T) {
 	a := testVODPlayer(t)
-	a.player.fusionAudioVideo = &ui.VideoPlayer{}
+	a.player.fusionAudioVideo = newDummyVideoPlayer(t)
 	a.player.fusionEngine = player.NewFusionSyncEngine(nil, nil)
 	a.player.fusionEngine.SetOffsetMs(750)
 	at := 30 * time.Second

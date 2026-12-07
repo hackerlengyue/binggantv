@@ -12302,12 +12302,16 @@ func (m *playerMount) topBarIcon(key string, svg *ui.SVG, label string, active f
 // glassIcon builds one smoked-glass dock icon button with an optional second
 // accessible label and active highlight.
 func (m *playerMount) glassIcon(key string, svg *ui.SVG, primaryLabel string, secondaryLabel func() string, tooltip string, active func() bool) ui.Element {
-	b := ui.ButtonBase().Key(key).Style(
+	b := ui.ButtonBase()
+	if key != "" {
+		b.Key(key)
+	}
+	b.Style(
 		s.Width(playerDockIconSize), s.Height(playerDockIconSize), s.Radius(15),
 		s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer),
 		s.Hover(s.Background(s.RGBA(255, 255, 255, 0.14))),
 		s.Dynamic(func() s.Attr {
-			if active() {
+			if active != nil && active() {
 				return s.Background(aptvCoral.Alpha(0.24))
 			}
 			return s.Attr{}
@@ -12318,7 +12322,7 @@ func (m *playerMount) glassIcon(key string, svg *ui.SVG, primaryLabel string, se
 	}
 	b.Children(func() {
 		ic := ui.Icon(svg).Style(s.FontSize(15.5), s.TextColor(func() s.Color {
-			if active() {
+			if active != nil && active() {
 				return aptvCoral
 			}
 			return s.RGBA(255, 255, 255, 0.92)
@@ -12371,18 +12375,16 @@ func playerCinemaBluePill(label string, active, disabled bool, onTap func()) ui.
 	case active:
 		fill = s.Hex("#2563EB")
 	}
+	hoverFill := s.RGBA(255, 255, 255, 0.18)
+	if disabled {
+		hoverFill = s.RGBA(255, 255, 255, 0.06)
+	} else if active {
+		hoverFill = s.Hex("#3B82F6")
+	}
 	btn := ui.ButtonBase().Style(
 		s.Height(22), s.Padding(0, 9), s.Radius(11), s.Align(s.Center), s.Justify(s.Center),
 		s.Cursor(cursor), s.Background(fill),
-		s.Hover(s.Background(func() s.Color {
-			if disabled {
-				return s.RGBA(255, 255, 255, 0.06)
-			}
-			if active {
-				return s.Hex("#3B82F6")
-			}
-			return s.RGBA(255, 255, 255, 0.18)
-		})),
+		s.Hover(s.Background(hoverFill)),
 	).Label(label).Disabled(disabled)
 	btn.OnClick(func() {
 		if !disabled && onTap != nil {
@@ -13460,6 +13462,9 @@ func (a *app) playerView(window *playerViewWindow) {
 // chrome projection, and a visibility-gated frame clock runs the playback
 // watchdogs and transport samples.
 func (a *app) mountPlayer(w *windowSignals, window *playerViewWindow) {
+	if w.player.epgResult == nil {
+		a.initPlayerSignals(w)
+	}
 	c := ui.Current()
 	applyAPTVTheme(w, true)
 	a.mountToastFor(w)
@@ -14395,7 +14400,7 @@ func (m *playerMount) playerCaptionAt(now time.Time, pos time.Duration) playerCa
 	if view.orig == "" && view.trans == "" && len(a.player.subCues) > 0 {
 		activeIndices, nextChange, hasNext := ex.nativeSubBridge.ActiveCues(a.player.subCues, ex.subCuesGen, pos, offsetMs)
 		cuePlaying := a.player.playing && !a.playerSleepProtected() && a.player.loadErr == "" && !a.activePlayerEnded()
-		if cuePlaying && !a.hasNativePlayer() && a.player.video != nil && a.player.video.Ended() {
+		if cuePlaying && !a.hasNativePlayer() && a.player.video != nil && ui.Untrack(func() bool { return a.player.video.Ended() }) {
 			cuePlaying = false
 		}
 		if wait := nativeSubtitleRepaintDelay(cuePlaying, hasNext, pos, nextChange, a.player.rateIdx); wait > 0 {
@@ -15341,7 +15346,7 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 						}
 						ui.Row().Style(s.Width(s.Fill), s.MinHeight(row1MinH), s.Align(s.Center), s.Gap(12)).Children(func() {
 							ui.Text(chName).Style(s.FontSize(titleSize), s.FontWeight(600), s.TextColor(s.Hex("#FFFFFF")), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
-							if logoBmp := a.resolveChannelLogoBitmap(ui.Current(), cfgForLogo, logoCh, chName, false); logoBmp != nil {
+							if logoBmp := a.resolveChannelLogoBitmap(cfgForLogo, logoCh, chName, false); logoBmp != nil {
 								bw, bh := logoBmp.Size()
 								lw, lh, rad := playerHUDLogoMetrics(bw, bh, isChannelHUD)
 								logoBox := ui.Row().Key("pw-hud-logo").Style(s.Width(lw), s.Height(lh)).Style(s.NoShrink(true), s.Align(s.Center), s.Justify(s.End))
@@ -16842,6 +16847,9 @@ func (ex *playerExtraState) isEPGSearchFocused() bool {
 // mountPlayerCompanionWindow builds one retained companion window (info, EPG
 // or cast): theme, shortcuts, a live-guide refresh timer and the window body.
 func (a *app) mountPlayerCompanionWindow(w *windowSignals, titleKey, scrollKey string, closeWindow func(), body func()) {
+	if w.player.epgResult == nil {
+		a.initPlayerSignals(w)
+	}
 	c := ui.Current()
 	applyAPTVTheme(w, true)
 	a.mountToastFor(w)
@@ -17504,7 +17512,7 @@ func (a *app) renderPlayerSubtitleOverlay(pos time.Duration, paintControls ...bo
 		// for both native and relay playback paths.
 		activeIndices, nextChange, hasNext := ex.nativeSubBridge.ActiveCues(a.player.subCues, ex.subCuesGen, pos, offsetMs)
 		cuePlaying := a.player.playing && !a.playerSleepProtected() && a.player.loadErr == "" && !a.activePlayerEnded()
-		if cuePlaying && !a.hasNativePlayer() && a.player.video != nil && a.player.video.Ended() {
+		if cuePlaying && !a.hasNativePlayer() && a.player.video != nil && ui.Untrack(func() bool { return a.player.video.Ended() }) {
 			cuePlaying = false
 		}
 		_ = nativeSubtitleRepaintDelay(cuePlaying, hasNext, pos, nextChange, a.player.rateIdx)
@@ -17676,8 +17684,7 @@ func (a *app) renderPlayerSubtitleOverlay(pos time.Duration, paintControls ...bo
 	}
 	leftInset, rightInset := float32(24), float32(24)
 	if a.player.drawerOpen {
-		// TODO(mygo 1.0): c.TitleBar() returns a ui.Reader[ui.TitleBar] in 1.0: read it with Get in a binding to follow it
-		drawerW, drawerRight := playerDrawerGeometry(c.TitleBar().Get())
+		drawerW, drawerRight := playerDrawerGeometry(c.TitleBar().Peek())
 		rightInset = drawerW + drawerRight + 10
 		leftInset = 12
 	}
@@ -18441,6 +18448,12 @@ func (a *app) renderPlayerEPGDrawer(w *windowSignals) {
 }
 
 func (a *app) renderPlayerEPGDrawerPadded(w *windowSignals, searchEl *ui.Element, padTop, padRight, padBottom, padLeft float32) {
+	if w.player.epgResult == nil {
+		a.initPlayerSignals(w)
+		a.watchWindowUI(w, changePlayerGuide|changePlayerChrome, func() {
+			a.projectPlayerGuide(w)
+		})
+	}
 	c := ui.Current()
 	tk := lobeTokens()
 	lang := i18n.ResolveLanguage(a.settings.language)
@@ -18485,9 +18498,18 @@ func (a *app) renderPlayerEPGDrawerPadded(w *windowSignals, searchEl *ui.Element
 			})
 		})
 		ui.DynamicOn(func() string {
-			return fmt.Sprintf("%s\x00%s\x00%d\x00%t\x00%t", searchSig.Get(), w.player.epgSelectedDay.Get(),
+			curLang := i18n.ResolveLanguage(a.settings.language)
+			if w != nil && w.appearance.resolvedLang != nil {
+				curLang = w.appearance.resolvedLang.Get()
+			}
+			return fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%t\x00%t", curLang, searchSig.Get(), w.player.epgSelectedDay.Get(),
 				w.player.guideRev.Get(), w.player.epgLoading.Get(), diagAtFooter.Get())
 		}, func(_ string) {
+			lang := i18n.ResolveLanguage(a.settings.language)
+			if w != nil && w.appearance.resolvedLang != nil {
+				lang = w.appearance.resolvedLang.Peek()
+			}
+			tr := func(key string) string { return i18n.TForLang(lang, key) }
 			hasPrograms := a.player.epgResult != nil && len(a.player.epgResult.Programs) > 0
 			now := playerEPGNow()
 			curProg, _ := a.currentAndNextLiveEPGAt(now)
@@ -18872,7 +18894,7 @@ func (a *app) renderPlayerEPGDrawerPadded(w *windowSignals, searchEl *ui.Element
 											Size:    theme.Small,
 										}).Key("epg-copy-" + rowKey).Tooltip(tr("拷贝回看链接")).OnClick(func() {
 											if u, ok := lookBackProgram(prog, effStop).CatchupURL(activeCh, cfgCatchup, cfgSource, a.settings.lookBackReplacePLTV); ok {
-												a.copyToClipboard(ui.Current(), u, "已拷贝回看链接")
+												a.copyToClipboard(u, "已拷贝回看链接")
 											}
 
 										})
@@ -19904,7 +19926,7 @@ func (a *app) buildPlayerCanvasMenu(m *ui.Menu) {
 	}
 	if streamURL := a.activePlayerURL(); streamURL != "" {
 		m.Item(tr("复制播放地址")).OnClick(func() {
-			a.copyToClipboard(ui.Current(), streamURL, "已复制链接")
+			a.copyToClipboard(streamURL, "已复制链接")
 
 		})
 	}

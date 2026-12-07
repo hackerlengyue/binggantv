@@ -1794,14 +1794,17 @@ func (a *app) dispatchConfigLoad(fn func()) bool {
 		return false
 	}
 	a.dispatchMu.RLock()
-	scoped, plain := a.dispatchScopedFn, a.dispatchFn
+	d, plain := a.dispatchUIFn, a.dispatchFn
 	a.dispatchMu.RUnlock()
-	if scoped != nil {
-		scoped(winScopeMain, fn)
+	if d != nil {
+		d(changeCatalog|changeCatalogCards|changeNotices, fn)
 		return true
 	}
 	if plain != nil {
-		plain(fn)
+		plain(func() {
+			fn()
+			a.publishUI(changeCatalog | changeCatalogCards | changeNotices)
+		})
 		return true
 	}
 	return false
@@ -2156,10 +2159,13 @@ func (a *app) emptyCentered(body func()) {
 	})
 }
 
-// pagesCardLightSurface reports whether card surfaces are light, as the logo
-// tone adaptation needs it; read in a binding, it follows the theme.
-func pagesCardLightSurface() bool {
-	th := ui.Current().Theme()
+// pagesCardLightSurfaceOf reports whether card surfaces are light for ctx, as the logo
+// tone adaptation needs it; capture ctx at mount time before using inside a memo/binding.
+func pagesCardLightSurfaceOf(c *ui.Context) bool {
+	if c == nil {
+		return false
+	}
+	th := c.Theme()
 	return th != nil && !th.Dark
 }
 
@@ -2177,18 +2183,20 @@ func (a *app) pagesCardThumbnail(cfg *model.Config, ch model.Channel, probeKey s
 
 // pagesCardLogo resolves the channel's own logo (remote or built-in), adapted
 // to the surface tone, and reports whether a thumbnail already covers it.
-func (a *app) pagesCardLogo(cfg *model.Config, ch model.Channel) *ui.Bitmap {
-	bm := a.resolveChannelLogoBitmap(cfg, ch, ch.Name(), pagesCardLightSurface())
+func (a *app) pagesCardLogo(c *ui.Context, cfg *model.Config, ch model.Channel) *ui.Bitmap {
+	light := pagesCardLightSurfaceOf(c)
+	bm := a.resolveChannelLogoBitmap(cfg, ch, ch.Name(), light)
 	if bm == nil {
 		return nil
 	}
-	return logoBitmapForSurface(bm, pagesCardLightSurface())
+	return logoBitmapForSurface(bm, light)
 }
 
 // mountChannelCardThumbnail builds the layered thumbnail of one channel card:
 // the live preview frame, else the channel logo, else the neutral media glyph.
 // It returns a memo telling the card footer whether the logo already shows.
 func (a *app) mountChannelCardThumbnail(cfg *model.Config, ch model.Channel, probeKey string, cardsRev *ui.Signal[uint64]) *ui.Memo[bool] {
+	c := ui.Current()
 	thumb := ui.NewMemo(func() *ui.Bitmap {
 		if cardsRev != nil {
 			_ = cardsRev.Get()
@@ -2199,7 +2207,7 @@ func (a *app) mountChannelCardThumbnail(cfg *model.Config, ch model.Channel, pro
 		if cardsRev != nil {
 			_ = cardsRev.Get()
 		}
-		return a.pagesCardLogo(cfg, ch)
+		return a.pagesCardLogo(c, cfg, ch)
 	})
 	shownLogo := ui.NewMemo(func() bool {
 		return thumb.Get() == nil && logo.Get() != nil
@@ -2469,7 +2477,8 @@ func (a *app) clearRecentlyPlayed() {
 // built in a theme whose accent and hover fills are transparent; each card
 // body wrapped with the returned helper shows in the real theme again.
 func mountTransparentSelectionTheme(tr func(string) func() string, fillHeight bool, fn func(wrapItem func(body func()))) {
-	orig := ui.NewMemo(func() *ui.Theme { return ui.Current().Theme() })
+	c := ui.Current()
+	orig := ui.NewMemo(func() *ui.Theme { return c.Theme() })
 	clean := ui.NewMemo(func() *ui.Theme {
 		base := orig.Get()
 		if base == nil {
@@ -3176,11 +3185,12 @@ func (a *app) mountCardProbe(env *pagesGridEnv, ch model.Channel) {
 // pagesCardShowsLogo tells the card footer whether the thumbnail already shows
 // the channel's logo, following the card generation.
 func (a *app) pagesCardShowsLogo(env *pagesGridEnv, ch model.Channel, probeKey string) *ui.Memo[bool] {
+	c := ui.Current()
 	return ui.NewMemo(func() bool {
 		if env.cards != nil {
 			_ = env.cards.Get()
 		}
-		return a.pagesCardThumbnail(env.cfg, ch, probeKey) == nil && a.pagesCardLogo(env.cfg, ch) != nil
+		return a.pagesCardThumbnail(env.cfg, ch, probeKey) == nil && a.pagesCardLogo(c, env.cfg, ch) != nil
 	})
 }
 
@@ -3581,11 +3591,12 @@ type pagesLogoDims struct {
 
 // mountChannelCardLogo renders the compact wordmark logo at the card footer.
 func (a *app) mountChannelCardLogo(cfg *model.Config, ch model.Channel, cards *ui.Signal[uint64]) {
+	c := ui.Current()
 	bm := ui.NewMemo(func() *ui.Bitmap {
 		if cards != nil {
 			_ = cards.Get()
 		}
-		return a.pagesCardLogo(cfg, ch)
+		return a.pagesCardLogo(c, cfg, ch)
 	})
 	dims := ui.NewMemo(func() pagesLogoDims {
 		b := bm.Get()
@@ -4478,12 +4489,13 @@ func (a *app) mountConfigsRow(w *windowSignals, tr func(string) func() string, d
 		checked.Set(editMode.Peek() && a.configsEditSelected[cfg.ID])
 	})
 	buildCfgMenu := func(m *ui.Menu) {
-		if !active() && !cfg.Archive {
-			m.Item(tr("应用配置")()).OnClick(func() { _ = a.selectConfig(cfg.ID) })
+		trNow := a.locText
+		if !(cfg.ID == w.catalog.activeConfigID.Peek() && !cfg.Archive) && !cfg.Archive {
+			m.Item(trNow("应用配置")).OnClick(func() { _ = a.selectConfig(cfg.ID) })
 		}
-		m.Item(tr("编辑配置")()).OnClick(func() { a.openEditConfigModal(cfg) })
+		m.Item(trNow("编辑配置")).OnClick(func() { a.openEditConfigModal(cfg) })
 		if !cfg.Archive {
-			m.Item(tr("刷新配置")()).OnClick(func() {
+			m.Item(trNow("刷新配置")).OnClick(func() {
 				if canRefresh {
 					a.refreshConfigInScopeAsync(cfg, configLoadForTarget)
 				} else {
@@ -4491,32 +4503,32 @@ func (a *app) mountConfigsRow(w *windowSignals, tr func(string) func() string, d
 				}
 			})
 		}
-		m.Item(tr("分类管理...")()).OnClick(func() { a.openCategoryManageModal(cfg) })
+		m.Item(trNow("分类管理...")).OnClick(func() { a.openCategoryManageModal(cfg) })
 		if canWrite {
 			m.Separator()
-			m.Item(tr("添加单个频道")()).OnClick(func() { a.openAddChannelModalTab(cfg.ID, 0) })
-			m.Item(tr("添加多个频道")()).OnClick(func() { a.openAddChannelModalTab(cfg.ID, 1) })
-			m.Item(tr("添加融合频道")()).OnClick(func() { a.openAddChannelModalTab(cfg.ID, 2) })
+			m.Item(trNow("添加单个频道")).OnClick(func() { a.openAddChannelModalTab(cfg.ID, 0) })
+			m.Item(trNow("添加多个频道")).OnClick(func() { a.openAddChannelModalTab(cfg.ID, 1) })
+			m.Item(trNow("添加融合频道")).OnClick(func() { a.openAddChannelModalTab(cfg.ID, 2) })
 		}
 		m.Separator()
 		if cfg.RemoteURL != "" {
-			m.Item(tr("拷贝链接")()).OnClick(func() { a.copyChannelText(cfg.RemoteURL, "已拷贝配置链接") })
+			m.Item(trNow("拷贝链接")).OnClick(func() { a.copyChannelText(cfg.RemoteURL, "已拷贝配置链接") })
 		}
 		switch cfg.Type {
 		case model.ConfigTypeRemote, model.ConfigTypeXtream, model.ConfigTypeStalker, model.ConfigTypeBlank:
-			m.Item(tr("生成分享链接...")()).OnClick(func() { a.openShareConfigDeepLink(cfg) })
+			m.Item(trNow("生成分享链接...")).OnClick(func() { a.openShareConfigDeepLink(cfg) })
 		}
-		m.Item(tr("导出 M3U")()).OnClick(func() { a.exportConfigM3UAsync(cfg) })
+		m.Item(trNow("导出 M3U")).OnClick(func() { a.exportConfigM3UAsync(cfg) })
 		m.Separator()
-		m.Item(tr("上移")()).Disabled(a.configMoveTarget(cfg.ID, -1) < 0).OnClick(func() { a.moveConfigOrder(cfg.ID, -1) })
-		m.Item(tr("下移")()).Disabled(a.configMoveTarget(cfg.ID, 1) < 0).OnClick(func() { a.moveConfigOrder(cfg.ID, 1) })
-		archLbl := tr("归档")
+		m.Item(trNow("上移")).Disabled(a.configMoveTarget(cfg.ID, -1) < 0).OnClick(func() { a.moveConfigOrder(cfg.ID, -1) })
+		m.Item(trNow("下移")).Disabled(a.configMoveTarget(cfg.ID, 1) < 0).OnClick(func() { a.moveConfigOrder(cfg.ID, 1) })
+		archLbl := trNow("归档")
 		if cfg.Archive {
-			archLbl = tr("移出归档")
+			archLbl = trNow("移出归档")
 		}
-		m.Item(archLbl()).OnClick(func() { _ = a.toggleArchiveConfig(cfg) })
+		m.Item(archLbl).OnClick(func() { _ = a.toggleArchiveConfig(cfg) })
 		m.Separator()
-		m.Item(tr("删除")()).OnClick(func() { a.requestDeleteConfig(cfg) })
+		m.Item(trNow("删除")).OnClick(func() { a.requestDeleteConfig(cfg) })
 	}
 	card := layout.Block(layout.BlockProps{Variant: layout.BlockOutlined}).Style(
 		s.Width(s.Fill), s.MinHeight(68),
@@ -4536,10 +4548,18 @@ func (a *app) mountConfigsRow(w *windowSignals, tr func(string) func() string, d
 			return s.Attr{}
 		}),
 	)
-	if !editMode.Peek() && !cfg.Archive && !active() {
-		card.Style(s.Cursor(s.CursorPointer))
-		card.Tooltip(tr("应用配置"))
-	}
+	card.Style(s.Dynamic(func() s.Attr {
+		if !editMode.Get() && !cfg.Archive && !active() {
+			return s.Cursor(s.CursorPointer)
+		}
+		return s.Cursor(s.CursorDefault)
+	}))
+	card.Tooltip(func() string {
+		if !editMode.Get() && !cfg.Archive && !active() {
+			return tr("应用配置")()
+		}
+		return ""
+	})
 	card.ContextMenu(buildCfgMenu)
 	renderInfo := func() {
 		ui.Box().Style(
@@ -4590,18 +4610,20 @@ func (a *app) mountConfigsRow(w *windowSignals, tr func(string) func() string, d
 					lobeTag("EPG", "", display.TagFilled).Style(s.NoShrink(true))
 				}
 			})
-			stats := strings.ReplaceAll(fmt.Sprintf(tr("%d 个频道  ·  %d 个分组")(), cfg.ChannelCount, len(cfg.CategoryList)), "  ·  ", " · ")
-			if len(cfg.BanCategoryList) > 0 {
-				stats += fmt.Sprintf(tr("（隐藏 %d）")(), len(cfg.BanCategoryList))
-			}
-			meta := a.localizedConfigTypeLabel(cfg.Type) + " · " + stats
-			if cfg.ExpDate != "" {
-				meta += strings.ReplaceAll(tr("  ·  到期 ")(), "  ·  ", " · ") + cfg.ExpDate
-			}
-			if !cfg.UpdatedAt.IsZero() {
-				meta += " · " + cfg.UpdatedAt.Format("01-02 15:04")
-			}
-			ui.Text(meta).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+			ui.Text(func() string {
+				stats := strings.ReplaceAll(fmt.Sprintf(tr("%d 个频道  ·  %d 个分组")(), cfg.ChannelCount, len(cfg.CategoryList)), "  ·  ", " · ")
+				if len(cfg.BanCategoryList) > 0 {
+					stats += fmt.Sprintf(tr("（隐藏 %d）")(), len(cfg.BanCategoryList))
+				}
+				meta := a.localizedConfigTypeLabel(cfg.Type) + " · " + stats
+				if cfg.ExpDate != "" {
+					meta += strings.ReplaceAll(tr("  ·  到期 ")(), "  ·  ", " · ") + cfg.ExpDate
+				}
+				if !cfg.UpdatedAt.IsZero() {
+					meta += " · " + cfg.UpdatedAt.Format("01-02 15:04")
+				}
+				return meta
+			}).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
 				return s.Of(s.FontSize(12), s.TextColor(tk.TextDescription))
 			}), s.SingleLine(true), s.MinWidth(0), s.NoShrink(false))
 		})
@@ -4659,7 +4681,7 @@ func (a *app) mountConfigsRow(w *windowSignals, tr func(string) func() string, d
 						if !cfg.Archive {
 							action.ActionIcon(lucide.RefreshCw(), action.ActionIconProps{
 								Variant: action.ActionIconBorderless, BlockSize: 28, GlyphSize: 14,
-								Title: tr("刷新配置")(),
+								TitleText: tr("刷新配置"),
 							}).OnClick(func() {
 								if canRefresh {
 									a.refreshConfigInScopeAsync(cfg, configLoadForTarget)
@@ -4670,11 +4692,11 @@ func (a *app) mountConfigsRow(w *windowSignals, tr func(string) func() string, d
 						}
 						action.ActionIcon(lucide.Pencil(), action.ActionIconProps{
 							Variant: action.ActionIconBorderless, BlockSize: 28, GlyphSize: 14,
-							Title: tr("编辑配置")(),
+							TitleText: tr("编辑配置"),
 						}).OnClick(func() { a.openEditConfigModal(cfg) })
 						moreBtn := action.ActionIcon(lucide.Ellipsis(), action.ActionIconProps{
 							Variant: action.ActionIconBorderless, BlockSize: 28, GlyphSize: 15,
-							Title: tr("配置操作：")(),
+							TitleText: tr("配置操作："),
 						})
 						moreBtn.Menu(buildCfgMenu)
 					})
@@ -4879,11 +4901,11 @@ func (a *app) mountSearchEmpty(w *windowSignals, tr func(string) func() string, 
 							}),
 						)
 						chip.ContextMenu(func(m *ui.Menu) {
-							m.Item(tr("移除此记录")()).OnClick(func() {
+							m.Item(a.locText("移除此记录")).OnClick(func() {
 								a.removeGlobalSearchHistory(term)
 								a.publishUI(changeCatalog)
 							})
-							m.Item(tr("清空历史")()).OnClick(func() {
+							m.Item(a.locText("清空历史")).OnClick(func() {
 								a.clearGlobalSearchHistory()
 								a.publishUI(changeCatalog)
 							})

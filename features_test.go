@@ -200,6 +200,7 @@ func TestPlayerEPGCatchupFusionAndSubtitleOverlay(t *testing.T) {
 
 	// FusionSync calibration persists to SQLite.
 	a.player.drawerTab = 0
+	a.publishUI(changePlayerChrome)
 	pt.Frame()
 	if err := pt.Click("+100"); err != nil {
 		t.Fatalf("click +100: %v", err)
@@ -214,11 +215,13 @@ func TestPlayerEPGCatchupFusionAndSubtitleOverlay(t *testing.T) {
 	a.player.subLiveLines = []subtitle.LiveSubtitleLine{
 		{ID: 1, Original: "Breaking news tonight", Translated: "今晚突发新闻", Final: true},
 	}
+	a.publishUI(changePlayerCaptions)
 	pt.Frame()
 	if !pt.HasText("今晚突发新闻") || !pt.HasText("Breaking news tonight") {
 		t.Fatalf("expected bilingual subtitle overlay lines, texts=%q", pt.Texts())
 	}
 	a.settings.subTranslationMode = "仅译文"
+	a.publishUI(changeSettings | changePlayerCaptions)
 	pt.Frame()
 	if !pt.HasText("今晚突发新闻") || pt.HasText("Breaking news tonight") {
 		t.Fatalf("expected translated-only subtitle overlay, texts=%q", pt.Texts())
@@ -1190,7 +1193,10 @@ func TestSearchCachesClearedOnEmptyQueryExitAndMemoryPressure(t *testing.T) {
 	a.activeTab = "search"
 	_ = a.searchProjection("cctv", false)
 	a.globalSearchQuery = ""
-	tt := newUITester(t, a.renderSearchPage, 800, 500)
+	tt := newUITester(t, a.mountWindowUI(windowMain, func(w *windowSignals) {
+		applyAPTVTheme(w, false)
+		a.mountSearchPage(w)
+	}), 800, 500)
 	tt.Frame()
 	if len(extra.searchCatalog) != 0 || extra.searchProj.valid {
 		t.Fatal("empty search query did not clear searchCatalog and searchProj")
@@ -1314,7 +1320,10 @@ func TestFilteredEmptyStateResetBatchMoveInlineErrorAndQuickPlaySubmit(t *testin
 	a := newApp()
 	a.searchQuery = "no-such-channel-xyz"
 	a.selectedFilter = "央视"
-	chView := newUITester(t, a.renderChannelsPage, 900, 600)
+	chView := newUITester(t, a.mountWindowUI(windowMain, func(w *windowSignals) {
+		applyAPTVTheme(w, false)
+		a.mountChannelsPage(w)
+	}), 900, 600)
 	chView.Frame()
 	if err := chView.Click("重置"); err != nil {
 		t.Fatalf("filtered empty channels state click 重置: %v", err)
@@ -1326,7 +1335,10 @@ func TestFilteredEmptyStateResetBatchMoveInlineErrorAndQuickPlaySubmit(t *testin
 
 	// 2. Favorites filtered empty state renders 重置 button and clears favSearchQuery.
 	a.favSearchQuery = "no-such-fav-xyz"
-	favView := newUITester(t, a.renderFavoritesPage, 900, 600)
+	favView := newUITester(t, a.mountWindowUI(windowMain, func(w *windowSignals) {
+		applyAPTVTheme(w, false)
+		a.mountFavoritesPage(w)
+	}), 900, 600)
 	favView.Frame()
 	if err := favView.Click("重置"); err != nil {
 		t.Fatalf("filtered empty favorites state click 重置: %v", err)
@@ -1343,7 +1355,10 @@ func TestFilteredEmptyStateResetBatchMoveInlineErrorAndQuickPlaySubmit(t *testin
 	a.setBatchSelected(itemSelectionID(cfg.Channels[0], false), true)
 	a.openBatchMoveDialog(cfg.ID, cfg.Channels)
 	a.batchMoveGroup = "bad,group"
-	bmView := newUITester(t, a.renderChannelsPage, 900, 600)
+	bmView := newUITester(t, a.mountWindowUI(windowMain, func(w *windowSignals) {
+		applyAPTVTheme(w, false)
+		a.mountChannelsPage(w)
+	}), 900, 600)
 	bmView.Frame()
 	if err := bmView.Click("移动"); err != nil {
 		t.Fatalf("click 移动 in modal-batch-move: %v", err)

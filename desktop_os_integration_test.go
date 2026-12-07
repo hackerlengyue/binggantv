@@ -477,13 +477,12 @@ func TestDesktopOSInitCleanupAndEventHandlers(t *testing.T) {
 		dockCount  int
 		jumpCount  int
 		menuCount  int
-		scopes     []windowScope
 	)
 	nativeSetThemeSource = func(mygo.ThemeSource) { themeCount++ }
 	nativeSetDockMenu = func(*mygo.Menu) { dockCount++ }
 	nativeSetJumpListTasks = func([]mygo.JumpListTask) { jumpCount++ }
 	rebuildOSMenuBar = func(*windowManager) { menuCount++ }
-	wm.setScopeInvalidateObserver(func(s windowScope) { scopes = append(scopes, s) })
+	revSig := a.ensureRevisionSignal()
 
 	cleanup := wm.initDesktopOSIntegration()
 	if mygo.App.Version() != desktopAppVersion {
@@ -493,11 +492,11 @@ func TestDesktopOSInitCleanupAndEventHandlers(t *testing.T) {
 		t.Fatalf("init counts: theme=%d dock=%d jump=%d, want 1 each", themeCount, dockCount, jumpCount)
 	}
 
-	// Theme update invalidates all windows.
-	scopes = nil
+	// Theme update publishes appearance revision to all mounted windows.
+	beforeAppearanceRev := revSig.Peek()[0]
 	wm.handleNativeThemeUpdated()
-	if len(scopes) != 1 || scopes[0] != winScopeAll {
-		t.Fatalf("theme updated scopes = %v, want [winScopeAll]", scopes)
+	if afterAppearanceRev := revSig.Peek()[0]; afterAppearanceRev != beforeAppearanceRev+1 {
+		t.Fatalf("theme updated appearance rev = %d, want %d", afterAppearanceRev, beforeAppearanceRev+1)
 	}
 
 	// Locale change refreshes chrome only when language is 跟随系统.
@@ -531,7 +530,7 @@ func TestDesktopOSInitCleanupAndEventHandlers(t *testing.T) {
 	a.remoteLogoMu.Unlock()
 	prevThumbGen := a.thumbBitmapGen
 
-	scopes = nil
+	beforeMemRevs := revSig.Peek()
 	wm.handleNativeMemoryWarning()
 	if len(a.thumbBitmaps) != 0 || a.thumbBitmapGen <= prevThumbGen {
 		t.Fatalf("memory warning did not clear thumbBitmaps: len=%d gen=%d->%d", len(a.thumbBitmaps), prevThumbGen, a.thumbBitmapGen)
@@ -548,8 +547,9 @@ func TestDesktopOSInitCleanupAndEventHandlers(t *testing.T) {
 		t.Fatalf("memory warning did not clear remote logo cache: len=%d inFlight=%d epoch=%d->%d",
 			remLen, remInFlight, prevRemoteEpoch, remEpoch)
 	}
-	if len(scopes) != 1 || scopes[0] != (winScopeMain|winScopePlayer) {
-		t.Fatalf("memory warning scopes = %v, want [winScopeMain|winScopePlayer]", scopes)
+	afterMemRevs := revSig.Peek()
+	if afterMemRevs[0] <= beforeMemRevs[0] || afterMemRevs[2] <= beforeMemRevs[2] || afterMemRevs[3] <= beforeMemRevs[3] {
+		t.Fatalf("memory warning did not publish appearance/catalog/cards revisions: before=%v after=%v", beforeMemRevs, afterMemRevs)
 	}
 
 	// Cleanup is idempotent, and nil manager returns a safe no-op cleanup.

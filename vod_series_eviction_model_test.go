@@ -470,15 +470,9 @@ func verifyRealVODSeriesEvictionParity(t *testing.T) {
 		seriesInfoCacheKey(cfg0.ID, "s0"): {loaded: true},
 		seriesInfoCacheKey(cfg1.ID, "s1"): {loaded: true},
 	}
-	st.vodGridBox = &vodGridItemsBox{items: st.vodByCfg[cfg0.ID].items}
-	st.vodGridCfgID = cfg0.ID
-	st.seriesGridBox = &seriesGridItemsBox{items: st.seriesByCfg[cfg0.ID].items}
-	st.seriesGridCfgID = cfg0.ID
 	st.modalOpen = true
 	st.modalCfgID = cfg0.ID
 	st.modalSeries = source.SeriesItem{SeriesID: "s0"}
-	st.modalEpisodeBox = &modalEpisodesBox{plot: "plot"}
-	st.modalEpisodeInfoKey = seriesInfoCacheKey(cfg0.ID, "s0")
 
 	ctx0, cancel0 := context.WithCancel(context.Background())
 	ctx1, cancel1 := context.WithCancel(context.Background())
@@ -490,8 +484,8 @@ func verifyRealVODSeriesEvictionParity(t *testing.T) {
 	if st.vodByCfg[cfg0.ID] == nil || st.vodByCfg[cfg1.ID] != nil {
 		t.Fatalf("real trimVODSeriesCaches VOD eviction mismatch: cfg0=%v cfg1=%v", st.vodByCfg[cfg0.ID] != nil, st.vodByCfg[cfg1.ID] != nil)
 	}
-	if len(st.seriesByCfg) != 0 || st.seriesGridBox != nil {
-		t.Fatalf("real trimVODSeriesCaches did not evict inactive series cache/grid")
+	if len(st.seriesByCfg) != 0 {
+		t.Fatalf("real trimVODSeriesCaches did not evict inactive series cache")
 	}
 	if st.seriesInfoByKey[seriesInfoCacheKey(cfg0.ID, "s0")] == nil || st.seriesInfoByKey[seriesInfoCacheKey(cfg1.ID, "s1")] != nil {
 		t.Fatalf("real trimVODSeriesCaches modal info retention mismatch")

@@ -20,9 +20,7 @@ func newPlayerWindowSizeTestApp(t *testing.T) (*app, *ui.Tester) {
 	a.settingsCategoryID = "video"
 	a.settings.defaultAspect = "16:9"
 	a.settings.autoFitPlayerWindow = false
-	// A4 lands settingsWindowView() with no arguments; until then the legacy
-	// context-taking signature is bridged here.
-	tt := newUITester(t, func() { a.settingsWindowView(ui.Current()) }, 820, 900)
+	tt := newUITester(t, a.settingsWindowView, 820, 900)
 	tt.Frame()
 	return a, tt
 }
@@ -52,7 +50,7 @@ func TestPlayerWindowSizeControlRendering(t *testing.T) {
 func TestPlayerWindowSizeControlPointerToggle(t *testing.T) {
 	a, tt := newPlayerWindowSizeTestApp(t)
 	info := playerWindowSizeSwitch(t, tt)
-	tt.ClickAt(ui.Point{info.Bounds.X + info.Bounds.W/2, info.Bounds.Y + info.Bounds.H/2})
+	tt.ClickAt(ui.Point{X: info.Bounds.X + info.Bounds.W/2, Y: info.Bounds.Y + info.Bounds.H/2})
 	tt.Frame()
 	if !a.settings.autoFitPlayerWindow {
 		t.Fatal("pointer click on the switch did not enable autoFitPlayerWindow")

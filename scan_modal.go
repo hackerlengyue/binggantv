@@ -329,7 +329,7 @@ func (a *app) cancelScanRun(closing bool) {
 		// scan.Run owns the final results and the completion dispatch; keep it running so
 		// hits still unflushed from the 80ms batch are published by that final slice instead
 		// of being dropped here.
-		a.scanCancelling[a] = true
+		scanCancelling[a] = true
 		scanStateMu.Unlock()
 		cancel()
 		a.setWindowProgress(winScopeScan, 0, mygo.ProgressNone)

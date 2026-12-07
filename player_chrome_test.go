@@ -51,7 +51,7 @@ func TestPlayerChromeIdleWithoutPointer(t *testing.T) {
 	visible(true)
 	tt.Advance(time.Millisecond + playerControlsFadeDuration)
 	visible(false)
-	tt.MoveTo(ui.Point{260, 250})
+	tt.MoveTo(ui.Point{X: 260, Y: 250})
 	visible(true)
 }
 
@@ -123,13 +123,13 @@ func TestPlayerChromeHoverExitAndMenu(t *testing.T) {
 	if !ok {
 		t.Fatal("missing volume button")
 	}
-	tt.MoveTo(ui.Point{mute.X + mute.W/2, mute.Y + mute.H/2})
+	tt.MoveTo(ui.Point{X: mute.X + mute.W/2, Y: mute.Y + mute.H/2})
 	tt.Advance(2 * playerControlsIdleTimeout)
 	checkHidden(false)
 	if !a.player.volumePopoverOpen {
 		t.Fatal("volume capsule did not open")
 	}
-	tt.MoveTo(ui.Point{-5, -5})
+	tt.MoveTo(ui.Point{X: -5, Y: -5})
 	tt.Advance(playerControlsExitDelay - time.Millisecond)
 	checkHidden(false)
 	tt.Advance(time.Millisecond + playerControlsFadeDuration)
@@ -137,14 +137,14 @@ func TestPlayerChromeHoverExitAndMenu(t *testing.T) {
 	if a.player.volumePopoverOpen {
 		t.Fatal("volume capsule retained hover outside window")
 	}
-	tt.MoveTo(ui.Point{300, 240})
+	tt.MoveTo(ui.Point{X: 300, Y: 240})
 	checkHidden(false)
 	tt.Advance(playerControlsIdleTimeout - time.Millisecond)
 	checkHidden(false)
 	tt.Advance(time.Millisecond + playerControlsFadeDuration)
 	checkHidden(true)
-	tt.MoveTo(ui.Point{320, 240})
-	tt.RightClickAt(ui.Point{320, 240})
+	tt.MoveTo(ui.Point{X: 320, Y: 240})
+	tt.RightClickAt(ui.Point{X: 320, Y: 240})
 	if len(tt.Menu()) == 0 {
 		t.Fatal("canvas menu did not open")
 	}
@@ -156,7 +156,7 @@ func TestPlayerChromeHoverExitAndMenu(t *testing.T) {
 	}
 	tt.Advance(playerControlsIdleTimeout + playerControlsFadeDuration)
 	checkHidden(true)
-	tt.MoveTo(ui.Point{380, 15})
+	tt.MoveTo(ui.Point{X: 380, Y: 15})
 	tt.Advance(2 * playerControlsIdleTimeout)
 	checkHidden(false)
 	tt.SetWindowActive(false)
@@ -165,7 +165,7 @@ func TestPlayerChromeHoverExitAndMenu(t *testing.T) {
 
 	// Keep the pointer stationary on the canvas while focus leaves and returns.
 	tt.SetWindowActive(true)
-	tt.MoveTo(ui.Point{380, 240})
+	tt.MoveTo(ui.Point{X: 380, Y: 240})
 	tt.SetWindowActive(false)
 	tt.Advance(playerControlsExitDelay + playerControlsFadeDuration)
 	checkHidden(true)
@@ -355,14 +355,14 @@ func TestPlayerChromeExitDuringSeek(t *testing.T) {
 		t.Fatal("missing seek slider")
 	}
 	x, y := seek.X+seek.W/2, seek.Y+seek.H/2
-	tt.MoveTo(ui.Point{x, y})
-	tt.PressButton(ui.Point{x, y}, 0, 1)
-	tt.MoveTo(ui.Point{-8, y})
+	tt.MoveTo(ui.Point{X: x, Y: y})
+	tt.PressButton(ui.Point{X: x, Y: y}, 0, 1)
+	tt.MoveTo(ui.Point{X: -8, Y: y})
 	tt.Advance(playerControlsIdleTimeout + playerControlsFadeDuration)
 	if !a.playerExtra().seekDragging || a.playerExtra().chrome.hidden {
 		t.Fatal("seek drag lost chrome outside window")
 	}
-	tt.ReleaseButton(ui.Point{-8, y}, 0)
+	tt.ReleaseButton(ui.Point{X: -8, Y: y}, 0)
 	tt.Advance(playerControlsExitDelay + playerControlsFadeDuration)
 	if !a.playerExtra().chrome.hidden {
 		t.Fatal("release outside did not use short exit deadline")
@@ -517,7 +517,7 @@ func TestPlayerSleepTimerLifecycleAndExpiry(t *testing.T) {
 	}
 
 	// Canvas right-click menu exposes the active sleep timer submenu.
-	tt.RightClickAt(ui.Point{320, 240})
+	tt.RightClickAt(ui.Point{X: 320, Y: 240})
 	foundSleepMenu := false
 	for _, item := range tt.Menu() {
 		if strings.HasPrefix(item, "定时关闭") {
@@ -764,7 +764,7 @@ func TestPlayerSubtitleOffsetNativeEmbedded(t *testing.T) {
 		c := ui.Current()
 		ui.Box().Style(style.Width(style.Fill), style.Height(style.Fill)).ContextMenu(func(m *ui.Menu) { a.buildPlayerSubtitleOffsetSubmenu(m, c.Now()) })
 	}, 480, 300)
-	tt.RightClickAt(ui.Point{120, 100})
+	tt.RightClickAt(ui.Point{X: 120, Y: 100})
 	if err := tt.ChooseMenuItem("字幕偏移", "此播放器不支持内嵌字幕偏移"); err == nil || !strings.Contains(err.Error(), "disabled") {
 		t.Fatalf("expected a disabled explanation for the native track, got %v", err)
 	}
@@ -774,7 +774,7 @@ func TestPlayerSubtitleOffsetNativeEmbedded(t *testing.T) {
 		t.Fatal("a Go-rendered sidecar should still have offset controls")
 	}
 	tt.CloseMenu()
-	tt.RightClickAt(ui.Point{120, 100})
+	tt.RightClickAt(ui.Point{X: 120, Y: 100})
 	if !slices.Contains(tt.Menu(), "字幕偏移 (+0.5s)") {
 		t.Fatalf("available offset submenu has no current value: %v", tt.Menu())
 	}
@@ -834,8 +834,8 @@ func TestPlayerSleepTimerDispatchWithoutFrames(t *testing.T) {
 		a.player.nativeSurf = surf
 		a.player.nativeActive = true
 		dispatch := make(chan func(), 2)
-		a.dispatchScopedFn = func(scope windowScope, fn func()) {
-			if scope == winScopePlayer {
+		a.dispatchUIFn = func(changes uiChange, fn func()) {
+			if changes&(changePlayerChrome|changePlayerTransport|changePlayerGuide|changePlayerCaptions) != 0 {
 				dispatch <- fn
 			}
 		}
@@ -1140,7 +1140,7 @@ func TestPlayerArabicOffsetAndSleepLabels(t *testing.T) {
 		ms    int
 	}{{"-0.5s", -500}, {"+0.5s", 500}, {"-0.1s", -100}, {"+0.1s", 100}} {
 		a.player.subOffsetMs = 500
-		tt.RightClickAt(ui.Point{120, 100})
+		tt.RightClickAt(ui.Point{X: 120, Y: 100})
 		if !slices.Contains(tt.Menu(), sleepMenu) {
 			t.Fatalf("Arabic context menu is missing %q: %q", sleepMenu, tt.Menu())
 		}
@@ -1192,17 +1192,17 @@ func TestPlayerRoutesDrawerSpeedTestAndLatencyBadges(t *testing.T) {
 		},
 	}
 	a.player.channel = routes[0].Clone()
-	completed := make(chan windowScope, 8)
-	a.dispatchScopedFn = func(scope windowScope, fn func()) { completed <- scope }
+	completed := make(chan uiChange, 8)
+	a.dispatchUIFn = func(changes uiChange, fn func()) { completed <- changes }
 	waitForProbes := func() {
 		t.Helper()
 		deadline := time.NewTimer(5 * time.Second)
 		defer deadline.Stop()
 		for range routes {
 			select {
-			case scope := <-completed:
-				if scope&winScopePlayer == 0 {
-					t.Errorf("probe completion did not invalidate the player: scope %v", scope)
+			case changes := <-completed:
+				if changes&(changePlayerChrome|changePlayerTransport|changePlayerGuide|changePlayerCaptions) == 0 {
+					t.Errorf("probe completion did not publish player change: %v", changes)
 				}
 			case <-deadline.C:
 				t.Fatal("timed out waiting for route completion dispatch")
@@ -1216,7 +1216,7 @@ func TestPlayerRoutesDrawerSpeedTestAndLatencyBadges(t *testing.T) {
 		if !ok {
 			t.Fatalf("routes drawer is missing the Test All button: %v", tt.Texts())
 		}
-		tt.ClickAt(ui.Point{btn.X + btn.W/2, btn.Y + btn.H/2})
+		tt.ClickAt(ui.Point{X: btn.X + btn.W/2, Y: btn.Y + btn.H/2})
 	}
 	testAll()
 	waitForProbes()
@@ -1608,7 +1608,7 @@ func TestPlayerAspectFitRunsOncePerChannelSelection(t *testing.T) {
 	}
 
 	// A native -> relay handover and adaptive resolution changes keep it too.
-	a.player.video = &ui.VideoPlayer{}
+	a.player.video = newDummyVideoPlayer(t)
 	a.player.videoReqID = a.player.loadReqID
 	if a.maybeFitPlayerWindowToRelayVideo(a.player.videoReqID, 1280, 720) {
 		t.Fatal("backend handover refitted the window")
@@ -1640,7 +1640,7 @@ func TestPlayerAspectFitRejectsStaleRequests(t *testing.T) {
 	a.settings.autoFitPlayerWindow = true
 	win := &aspectFitTestWindow{fakeMiniModeWindow: fakeMiniModeWindow{bounds: mygo.Rectangle{X: 100, Y: 100, Width: 1024, Height: 768}}}
 	useAspectFitTestWindow(t, win)
-	a.player.video = &ui.VideoPlayer{}
+	a.player.video = newDummyVideoPlayer(t)
 	a.player.videoReqID = a.player.loadReqID
 	a.notePlayerChannelSelectionForFit()
 
@@ -1817,7 +1817,7 @@ func TestPlayerAspectFitEnablingMidPlaybackWaitsForNextChannel(t *testing.T) {
 	a.settings.autoFitPlayerWindow = true
 	a.notePlayerChannelSelectionForFit()
 	a.player.loadReqID++
-	a.player.video = &ui.VideoPlayer{}
+	a.player.video = newDummyVideoPlayer(t)
 	a.player.videoReqID = a.player.loadReqID
 	if a.maybeFitPlayerWindowToRelayVideo(a.player.videoReqID, 640, 480) {
 		t.Fatal("maximized relay window should not fit")

@@ -7,6 +7,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"binggantv/internal/epg"
+	"binggantv/internal/i18n"
 	"binggantv/internal/model"
 	"binggantv/internal/scan"
 	"binggantv/internal/updater"
@@ -109,6 +110,7 @@ type windowSignals struct {
 
 type appearanceSignals struct {
 	language            *ui.Signal[string]
+	resolvedLang        *ui.Signal[i18n.Lang]
 	appearance          *ui.Signal[string]
 	shortcutEpoch       *ui.Signal[uint64]
 	shortcutRecordingID *ui.Signal[string]
@@ -449,6 +451,7 @@ func (a *app) mountWindowUI(kind windowKind, view func(*windowSignals)) func() {
 			titleBar: c.TitleBar(),
 			appearance: appearanceSignals{
 				language:            ui.NewSignal(a.settings.language),
+				resolvedLang:        ui.NewSignal(i18n.ResolveLanguage(a.settings.language)),
 				appearance:          ui.NewSignal(a.settings.appearance),
 				shortcutEpoch:       ui.NewSignal[uint64](0),
 				shortcutRecordingID: ui.NewSignal(a.shortcutRecordingID),
@@ -459,6 +462,7 @@ func (a *app) mountWindowUI(kind windowKind, view func(*windowSignals)) func() {
 		})
 		a.watchWindowUI(w, changeAppearance|changeShortcuts, func() {
 			w.appearance.language.Set(a.settings.language)
+			w.appearance.resolvedLang.Set(i18n.ResolveLanguage(a.settings.language))
 			w.appearance.appearance.Set(a.settings.appearance)
 			w.appearance.shortcutRecordingID.Set(a.shortcutRecordingID)
 			w.appearance.shortcutEpoch.Set(a.shortcutEpoch)

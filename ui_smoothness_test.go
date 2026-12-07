@@ -26,7 +26,10 @@ func BenchmarkSearchPaint40Groups(b *testing.B) {
 	}
 	a.setConfigs(configs)
 	b.Cleanup(func() { pagesExtraByApp.Delete(a) })
-	t := newUITester(b, a.renderSearchPage, 1080, 660)
+	t := newUITester(b, a.mountWindowUI(windowMain, func(w *windowSignals) {
+		applyAPTVTheme(w, false)
+		a.mountSearchPage(w)
+	}), 1080, 660)
 	t.Frame()
 	b.ReportAllocs()
 	for b.Loop() {
@@ -115,7 +118,10 @@ func TestVirtualSearchPaintAndHorizontalScroll(t *testing.T) {
 	}
 	a.setConfigs(configs)
 	defer pagesExtraByApp.Delete(a)
-	tt := newUITester(t, a.renderSearchPage, 850, 550)
+	tt := newUITester(t, a.mountWindowUI(windowMain, func(w *windowSignals) {
+		applyAPTVTheme(w, false)
+		a.mountSearchPage(w)
+	}), 850, 550)
 	tt.Frame()
 	if _, ok := tt.Find("Group 39"); ok {
 		t.Fatal("offscreen group was built")
@@ -221,7 +227,10 @@ func TestEPGVirtualRowsStartAtLiveProgramme(t *testing.T) {
 		programs[i] = epg.Programme{Start: at, Stop: at.Add(time.Minute), Title: fmt.Sprintf("Show %02d", i)}
 	}
 	a.player.epgResult = &epg.LookupResult{Programs: programs}
-	tt := newUITester(t, a.renderPlayerEPGDrawer, 480, 500)
+	tt := newUITester(t, a.mountWindowUI(windowPlayerEPG, func(w *windowSignals) {
+		applyAPTVTheme(w, false)
+		a.renderPlayerEPGDrawer(w)
+	}), 480, 500)
 	tt.Frame()
 	if _, ok := tt.Find("Show 75"); !ok {
 		t.Fatal("live programme was not materialized")
@@ -232,6 +241,7 @@ func TestEPGVirtualRowsStartAtLiveProgramme(t *testing.T) {
 	initial := a.playerExtra().epgRowTimes[75].key
 	extra := epg.Programme{Start: start.Add(-time.Minute), Stop: start, Title: "Earlier"}
 	a.player.epgResult = &epg.LookupResult{Programs: append([]epg.Programme{extra}, programs...)}
+	a.publishUI(changePlayerGuide)
 	tt.Frame()
 	if a.playerExtra().epgRowTimes[76].key != initial {
 		t.Fatal("inserting an earlier programme changed row identity")

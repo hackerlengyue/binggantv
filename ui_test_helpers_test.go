@@ -1,10 +1,38 @@
 package main
 
 import (
+	"image"
+	"io"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 )
+
+type dummyTestVideoDecoder struct{ sent bool }
+
+func (d *dummyTestVideoDecoder) Rewind() error { d.sent = false; return nil }
+func (d *dummyTestVideoDecoder) Close() error  { return nil }
+
+func (d *dummyTestVideoDecoder) Next() (ui.VideoFrame, error) {
+	if d.sent {
+		return ui.VideoFrame{}, io.EOF
+	}
+	d.sent = true
+	return ui.VideoFrame{Image: image.NewRGBA(image.Rect(0, 0, 2, 2)), Duration: time.Minute}, nil
+}
+
+// newDummyVideoPlayer constructs an initialized MyGo 1.0 VideoPlayer backed by a
+// single-frame in-memory decoder so status signals are non-nil in unit tests.
+func newDummyVideoPlayer(t testing.TB) *ui.VideoPlayer {
+	t.Helper()
+	vp, err := ui.NewVideoPlayer(&dummyTestVideoDecoder{})
+	if err != nil {
+		t.Fatalf("NewVideoPlayer: %v", err)
+	}
+	t.Cleanup(vp.Close)
+	return vp
+}
 
 // newUITester creates a MyGo 1.0 ui.Tester and registers cleanup assertions
 // that fail if any untracked signal reads, static effects, or owned writes were

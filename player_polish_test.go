@@ -1428,7 +1428,8 @@ func TestPlayerIdleRedrawTimersParkWhenPausedEndedOrSleep(t *testing.T) {
 	powerState.suspended = false
 
 	// Relay 2 Hz timer: stops when paused or sleep-protected, runs when playing or FusionSync holding.
-	vp := &ui.VideoPlayer{}
+	vp := newDummyVideoPlayer(t)
+	a.player.relaySess = &player.Session{}
 	a.player.playing = false
 	if a.shouldScheduleRelayPlayerTick(vp, 0) {
 		t.Fatal("paused relay session should not schedule 500ms redraw timer")
@@ -1454,7 +1455,7 @@ func TestAudioOnlyStreamSuppressesPermanentBufferingSpinner(t *testing.T) {
 	a.player.playing = true
 	a.player.loadReqID = 1
 	a.player.relaySess = &player.Session{RelayMode: "ffmpeg-hls", AudioOnly: true}
-	a.player.video = &ui.VideoPlayer{}
+	a.player.video = newDummyVideoPlayer(t)
 	a.player.videoReqID = 1
 
 	// Healthy audio-only playback has no video first frame, yet must NOT show permanent buffering spinner.
@@ -1532,11 +1533,11 @@ func TestPlayerCaptionButtonsStayRightLTRInArabicRTL(t *testing.T) {
 		}
 
 		// Verify clicking each button hits the right action in Arabic RTL as well as English.
-		tt.ClickAt(ui.Point{minB.X + minB.W/2, minB.Y + minB.H/2})
+		tt.ClickAt(ui.Point{X: minB.X + minB.W/2, Y: minB.Y + minB.H/2})
 		tt.Frame()
-		tt.ClickAt(ui.Point{maxB.X + maxB.W/2, maxB.Y + maxB.H/2})
+		tt.ClickAt(ui.Point{X: maxB.X + maxB.W/2, Y: maxB.Y + maxB.H/2})
 		tt.Frame()
-		tt.ClickAt(ui.Point{closeB.X + closeB.W/2, closeB.Y + closeB.H/2})
+		tt.ClickAt(ui.Point{X: closeB.X + closeB.W/2, Y: closeB.Y + closeB.H/2})
 		tt.Frame()
 		if win.minClicks != 1 || win.maxClicks != 1 || win.closeClicks != 1 {
 			t.Fatalf("lang=%s: caption click counts = (min=%d, max=%d, close=%d), want (1, 1, 1)", lang, win.minClicks, win.maxClicks, win.closeClicks)

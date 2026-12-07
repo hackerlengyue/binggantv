@@ -98,11 +98,18 @@ func lobeSignalStr(sig *ui.Signal[string]) string {
 // never freezes the language it was built in.
 func trFunc(w *windowSignals) func(key string) func() string {
 	var language *ui.Signal[string]
+	var resolved *ui.Signal[i18n.Lang]
 	if w != nil {
 		language = w.appearance.language
+		resolved = w.appearance.resolvedLang
 	}
 	return func(key string) func() string {
-		return func() string { return i18n.T(lobeSignalStr(language), key) }
+		return func() string {
+			if resolved != nil {
+				return i18n.TForLang(resolved.Get(), key)
+			}
+			return i18n.T(lobeSignalStr(language), key)
+		}
 	}
 }
 

@@ -181,7 +181,10 @@ func BenchmarkAppRound2ConfigCenter(b *testing.B) {
 		cfg.Title = "Regional Channels " + strconv.Itoa(i)
 	}
 	a.cfgSearchQuery = "CHANNELS 99"
-	tester := newUITester(b, a.renderConfigsPage, 820, 660)
+	tester := newUITester(b, a.mountWindowUI(windowMain, func(w *windowSignals) {
+		applyAPTVTheme(w, false)
+		a.mountConfigsPage(w)
+	}), 820, 660)
 	tester.Frame()
 	b.ReportAllocs()
 	for b.Loop() {
@@ -221,7 +224,10 @@ func BenchmarkAppRound2EPGDrawer(b *testing.B) {
 		result.Programs[i] = epg.Programme{Start: begin, Stop: begin.Add(15 * time.Minute), Title: "Programme " + strconv.Itoa(i)}
 	}
 	a.player.epgResult = result
-	tester := newUITester(b, a.renderPlayerEPGDrawer, 480, 660)
+	tester := newUITester(b, a.mountWindowUI(windowPlayerEPG, func(w *windowSignals) {
+		applyAPTVTheme(w, false)
+		a.renderPlayerEPGDrawer(w)
+	}), 480, 660)
 	tester.Frame()
 	b.ReportAllocs()
 	for b.Loop() {
@@ -312,12 +318,15 @@ func BenchmarkAppRound2ConfigSwitches(b *testing.B) {
 	b.Setenv("LC_ALL", "en_US.UTF-8")
 	a := &app{}
 	a.settings.language = i18n.FollowSystem
-	autoRefresh, noPreview, autoPreview, hideDelay, hideLogo, hideGroup := true, false, true, false, false, false
-	minutes := float64(60)
-	tester := newUITester(b, func() {
-		a.renderConfigDisplaySwitches("bench", true, &autoRefresh, &minutes, true,
-			&noPreview, &autoPreview, true, &hideDelay, &hideLogo, &hideGroup, false)
-	}, 820, 660)
+	f := newModalFormSignals()
+	f.autoRefresh.Set(true)
+	f.refreshMins.Set(60)
+	f.noPreview.Set(false)
+	f.autoPreviewView.Set(true)
+	tester := newUITester(b, a.mountWindowUI(windowConfigForm, func(w *windowSignals) {
+		applyAPTVTheme(w, false)
+		a.renderConfigDisplaySwitches(w, f, "bench", true, true, true, staticBool(false))
+	}), 820, 660)
 	tester.Frame()
 	b.ReportAllocs()
 	for b.Loop() {
@@ -423,12 +432,16 @@ func TestRound2EPGLabelsFollowLiveLocale(t *testing.T) {
 	a.player.epgResult = &epg.LookupResult{Programs: []epg.Programme{
 		{Title: "Midday", Start: start, Stop: start.Add(time.Hour)},
 	}}
-	tester := newUITester(t, a.renderPlayerEPGDrawer, 480, 660)
+	tester := newUITester(t, a.mountWindowUI(windowPlayerEPG, func(w *windowSignals) {
+		applyAPTVTheme(w, false)
+		a.renderPlayerEPGDrawer(w)
+	}), 480, 660)
 	for _, tc := range []struct {
 		locale string
 		lang   i18n.Lang
 	}{{"zh-CN", i18n.LangZhHans}, {"en-US", i18n.LangEn}} {
 		i18n.SetRuntimeSystemLocale(tc.locale)
+		a.publishUI(changeAppearance)
 		tester.Frame()
 		want := "→ 13:00 · " + i18n.TForLang(tc.lang, "时长") + "：1h"
 		if _, ok := tester.Find(want); !ok {

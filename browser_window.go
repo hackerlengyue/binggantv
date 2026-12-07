@@ -7652,7 +7652,6 @@ func (a *app) mountBrowser(w *windowSignals) {
 		if !rt.alive {
 			return
 		}
-		applyAPTVTheme(w, false)
 		rt.sync()
 	})
 	a.watchWindowUI(w, changeSettings, func() {
@@ -9439,7 +9438,7 @@ func (rt *browserUI) renderStreamCard(card browserSnifferCard) {
 				Variant: action.ActionIconBorderless, BlockSize: 24, GlyphSize: 13,
 				TitleText: tr("拷贝链接"),
 			}, staticBool(false)).OnClick(func() {
-				rt.app.copyToClipboard(ui.Current(), stream.URL, "已复制链接")
+				rt.app.copyToClipboard(stream.URL, "已复制链接")
 			})
 		})
 	})

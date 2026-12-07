@@ -128,13 +128,13 @@ func TestPlayerFusionEOFPausesCompanionAudioAndReplayRestartsBoth(t *testing.T) 
 	}
 
 	now := time.Unix(1000, 0)
-	tester := newUITester(t, func() {
+	step := func() {
 		a.stepPlayerSessionControls(ex, now, false)
 		if a.player.fusionEngine != nil && a.player.playing {
 			a.player.fusionEngine.Step()
 		}
-	}, 120, 120)
-	tester.Frame()
+	}
+	step()
 
 	// UI offers Replay, and companion audio must be paused (never left running).
 	tr := func(s string) string { return s }
@@ -147,7 +147,7 @@ func TestPlayerFusionEOFPausesCompanionAudioAndReplayRestartsBoth(t *testing.T) 
 
 	// Extra frames at EOF must keep companion audio paused.
 	now = now.Add(time.Second)
-	tester.Frame()
+	step()
 	if ap.Playing() {
 		t.Fatal("companion audio resumed during repeated frames at video EOF")
 	}
@@ -165,7 +165,7 @@ func TestPlayerFusionEOFPausesCompanionAudioAndReplayRestartsBoth(t *testing.T) 
 
 	// Subsequent sync steps keep both tracks playing cleanly.
 	now = now.Add(time.Second)
-	tester.Frame()
+	step()
 	if !vp.Playing() || !ap.Playing() {
 		t.Fatalf("tracks did not stay playing after Replay: video=%v audio=%v", vp.Playing(), ap.Playing())
 	}
@@ -181,10 +181,7 @@ func TestPlayerFusionSeekBackFromEOFResumesCompanionAudioWhenPlaying(t *testing.
 
 	vp.Seek(videoDur)
 	ap.Seek(11 * time.Second)
-	tester := newUITester(t, func() {
-		a.stepPlayerSessionControls(ex, time.Unix(2000, 0), false)
-	}, 120, 120)
-	tester.Frame()
+	a.stepPlayerSessionControls(ex, time.Unix(2000, 0), false)
 	if ap.Playing() {
 		t.Fatal("companion audio was not paused at video EOF")
 	}
@@ -232,13 +229,10 @@ func TestPlayerFusionSingleLoopWrapsBothTracks(t *testing.T) {
 	vp.Seek(videoDur)
 	ap.Seek(12 * time.Second)
 
-	tester := newUITester(t, func() {
-		a.stepPlayerSessionControls(ex, time.Unix(3000, 0), false)
-		if a.player.fusionEngine != nil && a.player.playing {
-			a.player.fusionEngine.Step()
-		}
-	}, 120, 120)
-	tester.Frame()
+	a.stepPlayerSessionControls(ex, time.Unix(3000, 0), false)
+	if a.player.fusionEngine != nil && a.player.playing {
+		a.player.fusionEngine.Step()
+	}
 
 	if vp.Ended() || !vp.Playing() || vp.Position() != 0 {
 		t.Fatalf("video did not loop from 0: ended=%v playing=%v pos=%v", vp.Ended(), vp.Playing(), vp.Position())
@@ -510,10 +504,7 @@ func TestPlayerFusionShorterCompanionAudioResumesOnABWrapAndBackwardSeek(t *test
 		}
 
 		playCalls := spyResumeVideoPlayer(t)
-		tester := newUITester(t, func() {
-			a.stepPlayerSessionControls(ex, time.Unix(4000, 0), false)
-		}, 120, 120)
-		tester.Frame()
+		a.stepPlayerSessionControls(ex, time.Unix(4000, 0), false)
 
 		if vp.Position() != 2*time.Second {
 			t.Fatalf("video did not wrap to A=2s: pos=%v", vp.Position())
@@ -539,10 +530,7 @@ func TestPlayerFusionShorterCompanionAudioResumesOnABWrapAndBackwardSeek(t *test
 		ap.Seek(audioDur)
 
 		playCalls := spyResumeVideoPlayer(t)
-		tester := newUITester(t, func() {
-			a.stepPlayerSessionControls(ex, time.Unix(4100, 0), false)
-		}, 120, 120)
-		tester.Frame()
+		a.stepPlayerSessionControls(ex, time.Unix(4100, 0), false)
 
 		if vp.Position() != 6*time.Second {
 			t.Fatalf("video did not wrap to A=6s: pos=%v", vp.Position())
@@ -666,10 +654,7 @@ func TestPlayerFusionShorterCompanionAudioResumesOnABWrapAndBackwardSeek(t *test
 		a.player.pendingSeek = nil
 		vp.Seek(10 * time.Second)
 		ap.Seek(audioDur - time.Millisecond)
-		tester := newUITester(t, func() {
-			a.stepPlayerSessionControls(ex, time.Unix(4200, 0), false)
-		}, 120, 120)
-		tester.Frame()
+		a.stepPlayerSessionControls(ex, time.Unix(4200, 0), false)
 		if playCalls[ap] != 2 {
 			t.Fatalf("A-B wrap from audioDur-1ms did not call audio.Play(): %d (want 2)", playCalls[ap])
 		}

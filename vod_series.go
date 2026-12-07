@@ -1343,7 +1343,7 @@ func (a *app) mountVODCatalogPage(w *windowSignals, cfg *model.Config, cards *ui
 							}
 							outer := ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center))
 							outer.ContextMenu(func(m *ui.Menu) {
-								m.Item(tr("播放")()).OnClick(openItem)
+								m.Item(a.locText("播放")).OnClick(openItem)
 								favLabel := tr("收藏")
 								if isFav {
 									favLabel = tr("取消收藏")
@@ -1531,7 +1531,7 @@ func (a *app) mountSeriesCatalogPage(w *windowSignals, cfg *model.Config, cards 
 							openSeries := func() { a.openSeriesModal(cfg, it) }
 							outer := ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center))
 							outer.ContextMenu(func(m *ui.Menu) {
-								m.Item(tr("播放")()).OnClick(openSeries)
+								m.Item(a.locText("播放")).OnClick(openSeries)
 							})
 							outer.Children(func() {
 								card := ui.Column().Style(s.Width(s.Fill), s.MaxWidth(vodPosterCardMaxWidth), s.Height(s.Fill), s.Gap(6))
@@ -1694,9 +1694,6 @@ func (a *app) mountSeriesPickerModal(w *windowSignals) {
 					return
 				}
 				entry := a.seriesInfoCacheEntryFor(cfg, st.modalSeries.SeriesID)
-				if !entry.loaded && !entry.loading && entry.err == nil {
-					a.ensureSeriesInfoLoaded(cfg, st.modalSeries, false)
-				}
 				series := st.modalSeries
 				if entry.info != nil {
 					series = entry.info.Series
@@ -1807,7 +1804,7 @@ func (a *app) mountSeriesPickerModal(w *windowSignals) {
 							season := season
 							label := strings.TrimSpace(season.Name)
 							if label == "" {
-								label = fmt.Sprintf(tr("第 %d 季")(), season.SeasonNumber)
+								label = fmt.Sprintf(a.locText("第 %d 季"), season.SeasonNumber)
 							}
 							variant := action.Filled
 							if i == idx {
@@ -1839,7 +1836,7 @@ func (a *app) mountSeriesPickerModal(w *windowSignals) {
 					}, func(ep source.SeriesEpisode, r ui.ListRow) {
 						epTitle := strings.TrimSpace(ep.Title)
 						if epTitle == "" {
-							epTitle = fmt.Sprintf(tr("第 %d 集")(), ep.EpisodeNum)
+							epTitle = fmt.Sprintf(a.locText("第 %d 集"), ep.EpisodeNum)
 						}
 						row := ui.ButtonBase().Label(func() string { return tr("播放")() + " " + epTitle }).Style(
 							s.Direction(s.Horizontal), s.Width(s.Fill), s.Padding(9, 12),

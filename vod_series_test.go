@@ -77,7 +77,6 @@ func newTestUIDispatcher(a *app) *testUIDispatcher {
 		}
 	}
 	a.dispatchMu.Lock()
-	a.dispatchScopedFn = func(_ windowScope, fn func()) { enqueue(fn) }
 	a.dispatchUIFn = func(changes uiChange, fn func()) {
 		enqueue(func() {
 			fn()
