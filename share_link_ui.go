@@ -426,32 +426,31 @@ func (a *app) mountShareLinkDialog(w *windowSignals, sm *shareModalSignals) {
 	lobeModalKeyed("modal-share-link", w.modal.shareOpen, func() {
 		a.closeShareLinkModal()
 	}, func() {
-		ui.DynamicOn(func() string { return w.appearance.language.Get() }, func(string) {
+		ui.DynamicOn(func() i18n.Lang { return w.appearance.resolvedLang.Get() }, func(lang i18n.Lang) {
 			ui.Column().Style(a9ModalWidth(w, 580), s.Gap(12)).Children(func() {
 				lobeModalHeader(tr("分享链接"), staticBool(false), "share-link-close", tr("关闭"), func() {
 					a.closeShareLinkModal()
 				})
 				ui.Show(func() bool { return sm.err.Get() != "" }, func() {
 					ui.Text(func() string {
-						lang := w.appearance.language.Get()
-						return i18n.T(lang, "生成分享链接失败：") + i18n.T(lang, sm.err.Get())
-					}).Style(s.FontSize(12.5), a9ErrorText)
+						return i18n.TForLang(lang, "生成分享链接失败：") + i18n.TForLang(lang, sm.err.Get())
+					}).Style(s.FontSize(12.5), a9ErrorTextStyle())
 				}, func() {
 					layout.Block(layout.BlockProps{Variant: layout.BlockOutlined}).
-						Style(s.Width(s.Fill), a9RadiusLG, s.Padding(10, 12)).
+						Style(s.Width(s.Fill), a9RadiusLGStyle(), s.Padding(10, 12)).
 						Children(func() {
 							layout.ScrollArea(layout.ScrollAreaProps{}, func() {
 								ui.Text(func() string { return i18n.IsolateDisplayPath(sm.url.Get()) }).
-									Style(s.FontSize(12), a9PrimaryText)
+									Style(s.FontSize(12), a9PrimaryTextStyle())
 							}).Style(s.Width(s.Fill), s.MaxHeight(108))
 						})
 					ui.Show(func() bool { return len(sm.notices.Get()) > 0 }, func() {
 						layout.Block(layout.BlockProps{Variant: layout.BlockOutlined}).
-							Style(s.Width(s.Fill), a9Radius, s.Padding(8, 10)).
+							Style(s.Width(s.Fill), a9RadiusStyle(), s.Padding(8, 10)).
 							Children(func() {
 								ui.Column().Style(s.Width(s.Fill), s.Gap(4)).Children(func() {
 									ui.For(sm.notices, func(line string) string { return line }, func(line string) {
-										ui.Text(line).Style(s.FontSize(11.5), a9WarningText)
+										ui.Text(line).Style(s.FontSize(11.5), a9WarningTextStyle())
 									})
 								})
 							})
@@ -486,37 +485,34 @@ func (a *app) mountDeepLinkConfirmDialog(w *windowSignals, sm *shareModalSignals
 	lobeModalKeyed("modal-deeplink-play-confirm", w.modal.deepLinkConfirmOpen, func() {
 		a.cancelDeepLinkPlay()
 	}, func() {
-		ui.DynamicOn(func() string { return w.appearance.language.Get() }, func(string) {
+		ui.DynamicOn(func() i18n.Lang { return w.appearance.resolvedLang.Get() }, func(lang i18n.Lang) {
 			authLine := func() string {
-				lang := w.appearance.language.Get()
-				return i18n.T(lang, "认证请求头：") + strings.Join(sm.dlAuth.Get(), ", ") + " " + i18n.T(lang, "（凭据值已隐藏）")
+				return i18n.TForLang(lang, "认证请求头：") + strings.Join(sm.dlAuth.Get(), ", ") + " " + i18n.TForLang(lang, "（凭据值已隐藏）")
 			}
 			ui.Column().Style(a9ModalWidth(w, 580), s.Gap(12)).Children(func() {
 				lobeModalHeader(tr("确认打开外部播放链接"), staticBool(false), "deeplink-play-close", tr("关闭"), func() {
 					a.cancelDeepLinkPlay()
 				})
 				ui.Text(tr("此播放链接包含自定义代理或认证请求头，请确认来源可信后再继续。")).
-					Style(s.FontSize(12.5), a9WarningText)
+					Style(s.FontSize(12.5), a9WarningTextStyle())
 				layout.Block(layout.BlockProps{Variant: layout.BlockOutlined}).
-					Style(s.Width(s.Fill), a9RadiusLG, s.Padding(10, 12)).
+					Style(s.Width(s.Fill), a9RadiusLGStyle(), s.Padding(10, 12)).
 					Children(func() {
 						ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
 							ui.Text(func() string {
-								lang := w.appearance.language.Get()
-								return i18n.T(lang, "目标地址：") + i18n.IsolateDisplayPath(sm.dlURL.Get())
-							}).Style(s.FontSize(12), a9PrimaryText)
+								return i18n.TForLang(lang, "目标地址：") + i18n.IsolateDisplayPath(sm.dlURL.Get())
+							}).Style(s.FontSize(12), a9PrimaryTextStyle())
 							ui.Show(func() bool { return sm.dlProxy.Get() != "" }, func() {
 								ui.Text(func() string {
-									lang := w.appearance.language.Get()
-									line := i18n.T(lang, "专用代理：") + i18n.IsolateDisplayPath(sm.dlProxy.Get())
+									line := i18n.TForLang(lang, "专用代理：") + i18n.IsolateDisplayPath(sm.dlProxy.Get())
 									if model.ShareURLHasEmbeddedSecrets(a.deepLinkPendingProxy()) {
-										line += " " + i18n.T(lang, "（包含代理认证凭据，已隐藏）")
+										line += " " + i18n.TForLang(lang, "（包含代理认证凭据，已隐藏）")
 									}
 									return line
-								}).Style(s.FontSize(12), a9PrimaryText)
+								}).Style(s.FontSize(12), a9PrimaryTextStyle())
 							})
 							ui.Show(func() bool { return len(sm.dlAuth.Get()) > 0 }, func() {
-								ui.Text(authLine).Style(s.FontSize(12), a9PrimaryText)
+								ui.Text(authLine).Style(s.FontSize(12), a9PrimaryTextStyle())
 							})
 						})
 					})

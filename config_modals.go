@@ -913,15 +913,6 @@ func a9InfoBorderColorStyle() s.Attr {
 	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.BorderColor(tk.InfoBorder) })
 }
 
-// The shared share-link view still reads these package-level styles.
-var (
-	a9PrimaryText = theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) })
-	a9ErrorText   = theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Error) })
-	a9WarningText = theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Warning) })
-	a9Radius      = theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadius) })
-	a9RadiusLG    = theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusLG) })
-)
-
 // a9ClampedWidth fits a sheet's desired content width inside the window with a
 // physical margin on each side, following the window as it resizes.
 func a9ClampedWidth(w *windowSignals, desired, minimum, margin float32) s.Attr {
