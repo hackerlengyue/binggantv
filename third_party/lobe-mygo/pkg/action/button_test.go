@@ -1,12 +1,13 @@
 package action
 
 import (
-	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
-	"github.com/lobehub/lobe-mygo/pkg/theme"
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
+	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
 type buttonHarness struct {
@@ -17,12 +18,15 @@ type buttonHarness struct {
 
 func newButtonHarness(t *testing.T, props ButtonProps) *buttonHarness {
 	h := &buttonHarness{t: t}
-	h.tt = ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Fill().Center().Children(func() {
-			if Button(c, "Save", props).Clicked() {
-				h.clicked = true
-			}
+	h.tt = testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(
+			s.Width(s.Fill),
+			s.Height(s.Fill),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+		).Children(func() {
+			Button("Save", props).OnClick(func() { h.clicked = true })
 		})
 	}, 320, 200)
 	return h
@@ -37,18 +41,15 @@ func (h *buttonHarness) bounds() ui.Rect {
 	return info.Bounds
 }
 
-func (h *buttonHarness) fill() ui.Color {
+func (h *buttonHarness) fill() s.Color {
 	h.t.Helper()
 	b := h.bounds()
-	img := h.tt.Image()
-	scale := float32(img.Bounds().Dx()) / 320
-	px := img.RGBAAt(int((b.X+5)*scale), int((b.Y+b.H/2)*scale))
-	return ui.RGB(px.R, px.G, px.B)
+	return testkit.PixelAt(h.tt, 320, b.X+5, b.Y+b.H/2)
 }
 
-func (h *buttonHarness) center() (float32, float32) {
+func (h *buttonHarness) center() ui.Point {
 	b := h.bounds()
-	return b.X + b.W/2, b.Y + b.H/2
+	return ui.Point{X: b.X + b.W/2, Y: b.Y + b.H/2}
 }
 
 func TestPrimaryButtonPaintsPrimary(t *testing.T) {
@@ -74,14 +75,14 @@ func TestFilledButtonWashesOnHoverAndPress(t *testing.T) {
 		t.Errorf("rest = %+v, want FillTertiary over BgLayout %+v", got, want)
 	}
 
-	x, y := h.center()
-	h.tt.Move(x, y)
+	p := h.center()
+	h.tt.MoveTo(p)
 	h.tt.Advance(time.Second)
 	if got, want := h.fill(), testkit.Over(tk.BgLayout, tk.FillSecondary); !testkit.Near(got, want) {
 		t.Errorf("hover = %+v, want FillSecondary over BgLayout %+v", got, want)
 	}
 
-	h.tt.Press(x, y)
+	h.tt.Press(p, 0)
 	h.tt.Advance(time.Second)
 	if got, want := h.fill(), testkit.Over(tk.BgLayout, tk.Fill); !testkit.Near(got, want) {
 		t.Errorf("pressed = %+v, want Fill over BgLayout %+v", got, want)
@@ -106,18 +107,45 @@ func TestButtonReportsClicked(t *testing.T) {
 		t.Fatal(err)
 	}
 	if !h.clicked {
-		t.Error("Clicked() did not report the click")
+		t.Error("OnClick did not report the click")
+	}
+}
+
+func TestButtonLabelFollowsItsValue(t *testing.T) {
+	label := ui.NewSignal("Save")
+	tt := testkit.NewTester(t, testkit.Centered(func() { Button(label, ButtonProps{}) }), 320, 200)
+	if _, ok := tt.AccessByRole(ui.RoleButton, "Save"); !ok {
+		t.Fatal("no button named Save")
+	}
+	label.Set("Publish")
+	tt.Frame()
+	if _, ok := tt.AccessByRole(ui.RoleButton, "Publish"); !ok {
+		t.Errorf("label did not follow the signal: %q", tt.Texts())
+	}
+}
+
+type localizedLabel string
+
+func TestButtonTakesANamedStringLabel(t *testing.T) {
+	tt := testkit.NewTester(t, testkit.Centered(func() { Button(localizedLabel("保存"), ButtonProps{}) }), 320, 200)
+	if _, ok := tt.AccessByRole(ui.RoleButton, "保存"); !ok {
+		t.Errorf("no button named 保存 in %q", tt.Texts())
 	}
 }
 
 func TestPrimaryButtonDrawsAConfigsBrand(t *testing.T) {
 	light, dark := *theme.Light(), *theme.Dark()
-	light.Primary, dark.Primary = ui.Hex("#0559ff"), ui.Hex("#1e61e6")
+	light.Primary, dark.Primary = s.Hex("#0559ff"), s.Hex("#1e61e6")
 	light.PrimaryForeground, dark.PrimaryForeground = light.TextLightSolid, dark.TextLightSolid
 	cfg := theme.NewConfig(light, dark)
-	tt := ui.NewTester(func(c *ui.Context) {
-		cfg.Apply(c)
-		ui.Column(c).Fill().Center().Children(func() { Button(c, "Save", ButtonProps{Variant: Primary}) })
+	tt := testkit.NewTester(t, func() {
+		cfg.Apply()
+		ui.Column().Style(
+			s.Width(s.Fill),
+			s.Height(s.Fill),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+		).Children(func() { Button("Save", ButtonProps{Variant: Primary}) })
 	}, 320, 200)
 	for _, isDark := range []bool{false, true} {
 		tt.SetDark(isDark)
@@ -134,5 +162,14 @@ func TestPrimaryButtonDrawsAConfigsBrand(t *testing.T) {
 		if got := testkit.Ink(tt, 320, b, want.Primary); !testkit.Near(got, want.PrimaryForeground) {
 			t.Errorf("dark=%v label = %+v, want PrimaryForeground %+v", isDark, got, want.PrimaryForeground)
 		}
+	}
+}
+
+func TestStyleButtonLeavesAnEmptyLabelToItsChildren(t *testing.T) {
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		StyleButton(ui.ButtonBase(), "", ButtonProps{}).Children(func() { ui.Text("Open") })
+	}), 300, 100)
+	if got := tt.Texts(); len(got) != 1 || got[0] != "Open" {
+		t.Errorf("texts %q, want only the children's", got)
 	}
 }

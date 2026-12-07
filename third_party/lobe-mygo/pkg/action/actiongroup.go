@@ -1,6 +1,7 @@
 package action
 
 import (
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/l10n"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
@@ -9,7 +10,7 @@ import (
 )
 
 type ActionGroupItem struct {
-	// Key is what ActionIconGroup returns in the frame the icon is clicked.
+	// Key is what ActionGroupProps.OnChoose gets when the icon is clicked.
 	Key string
 	// Icon is the button's glyph; Label names it and shows as its tooltip.
 	Icon  *ui.SVG
@@ -28,7 +29,7 @@ const (
 	GroupBorderless
 )
 
-type ActionIconGroupProps struct {
+type ActionGroupProps struct {
 	// Items are the icons, in order.
 	Items []ActionGroupItem
 	// Menu, if set, adds a More icon at the end that opens a menu of these items.
@@ -44,58 +45,82 @@ type ActionIconGroupProps struct {
 	Disabled bool
 	// Shadow lifts the group with a soft layered shadow in the border colors.
 	Shadow bool
+	// OnChoose runs with the Key of the icon or menu item clicked.
+	OnChoose func(key string)
 }
 
-// ActionIconGroup shows a row of icon buttons on one surface, as the actions under a message, with
-// an optional More menu; it returns the Key of the icon or menu item clicked in the frame, or "".
-func ActionIconGroup(c *ui.Context, p ActionIconGroupProps) string {
-	tk := theme.TokensOf(c)
-	root := ui.Row(c).Padding(2).Radius(tk.BorderRadius).AlignItems(ui.Center).AlignSelf(ui.Start).
-		Transition(buttonTransition)
+// ActionIconGroupProps is the former name of ActionGroupProps.
+type ActionIconGroupProps = ActionGroupProps
+
+// ActionGroup shows a row of icon buttons on one surface, as the actions under a message, with
+// an optional More menu; it runs p.OnChoose with the Key of the icon or menu item clicked.
+func ActionGroup(p ActionGroupProps) ui.Element {
+	root := ui.Row()
+	root.Style(
+		s.Padding(2),
+		s.Align(s.Center),
+		s.AlignSelf(s.Start),
+		s.NoShrink(true),
+		buttonTransition,
+		theme.Style(func(tk *theme.Tokens) s.Attr {
+			attrs := []s.Attr{s.Radius(tk.BorderRadius)}
+			switch p.Variant {
+			case GroupOutlined:
+				attrs = append(attrs, s.BorderWidth(1), s.BorderColor(tk.BorderSecondary), s.Background(tk.BgContainer))
+			case GroupBorderless:
+				attrs = append(attrs, s.Hover(s.Background(tk.FillTertiary)))
+			default:
+				attrs = append(attrs, s.Background(tk.FillTertiary))
+			}
+			if p.Shadow {
+				attrs = append(attrs, s.Shadow([]s.BoxShadow{
+					{Y: 1, Blur: 0, Spread: -1, Color: tk.Border},
+					{Y: 1, Blur: 2, Spread: -0.5, Color: tk.Border},
+					{Y: 2, Blur: 2, Spread: -1, Color: tk.BorderSecondary},
+					{Y: 3, Blur: 6, Spread: -4, Color: tk.BorderSecondary},
+				}))
+			}
+			return s.Of(attrs...)
+		}),
+	)
 	if p.Vertical {
-		root.Column()
-	}
-	switch p.Variant {
-	case GroupOutlined:
-		root.Border(1, tk.BorderSecondary).Background(tk.BgContainer)
-	case GroupBorderless:
-		if root.Hovered() {
-			root.Background(tk.FillTertiary)
-		}
-	default:
-		root.Background(tk.FillTertiary)
+		root.Style(s.Direction(s.Vertical))
 	}
 	if p.Disabled {
-		root.Opacity(0.5).Cursor(ui.CursorNotAllowed)
+		root.Style(s.Opacity(0.5), s.Cursor(s.CursorNotAllowed))
 	}
-	if p.Shadow {
-		root.Shadow(0, 1, 0, -1, tk.Border).Shadow(0, 1, 2, -0.5, tk.Border).
-			Shadow(0, 2, 2, -1, tk.BorderSecondary).Shadow(0, 3, 6, -4, tk.BorderSecondary)
-	}
+
 	icon := ActionIconProps{Size: p.Size}
-	chosen := ""
-	open := ui.Local(root, "more", func() bool { return false })
+	open := ui.NewSignal(false)
 	root.Children(func() {
 		for _, it := range p.Items {
 			ip := icon
 			ip.Danger, ip.Title = it.Danger, it.Label
-			b := ActionIcon(c.Key(it.Key), it.Icon, ip).Disabled(p.Disabled || it.Disabled)
-			if b.Clicked() {
-				chosen = it.Key
-			}
+			ActionIcon(it.Icon, ip).
+				Key(it.Key).
+				Disabled(p.Disabled || it.Disabled).
+				OnClick(func() { choose(p.OnChoose, it.Key) })
 		}
 		if len(p.Menu) > 0 {
-			if p.Disabled {
-				*open = false
-			}
 			mp := icon
-			mp.Title, mp.Active = l10n.Text(c, "more"), *open
-			if k := overlay.DropdownMenu(c, open, overlay.DropdownMenuProps{Items: p.Menu}, func(t ui.Element) {
-				StyleActionIcon(c, t.Disabled(p.Disabled), lucide.Ellipsis(), mp)
-			}); k != "" {
-				chosen = k
-			}
+			mp.TitleText = func() string { return l10n.Text("more") }
+			mp.ActiveWhen = open.Get
+			overlay.DropdownMenu(open, overlay.DropdownMenuProps{
+				Items:    p.Menu,
+				OnChoose: func(key string) { choose(p.OnChoose, key) },
+			}, func(t ui.Element) {
+				StyleActionIcon(t.Disabled(p.Disabled), lucide.Ellipsis(), mp)
+			})
 		}
 	})
-	return chosen
+	return root
+}
+
+// ActionIconGroup shows ActionGroup, keeping the name it had before.
+func ActionIconGroup(p ActionGroupProps) ui.Element { return ActionGroup(p) }
+
+func choose(fn func(key string), key string) {
+	if fn != nil {
+		fn(key)
+	}
 }

@@ -1,60 +1,71 @@
 package action
 
 import (
-	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
-	"github.com/lobehub/lobe-mygo/pkg/theme"
+	"math"
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
+	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
-var solidGlyph = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" fill="currentColor"/></svg>`))
+var (
+	solidGlyph = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><rect width="24" height="24" fill="currentColor"/></svg>`))
+	emptyGlyph = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"></svg>`))
+)
 
 type actionIconHarness struct {
 	t       *testing.T
 	tt      *ui.Tester
+	name    string
 	clicked bool
 }
 
 func newActionIconHarness(t *testing.T, p ActionIconProps) *actionIconHarness {
 	h := &actionIconHarness{t: t}
-	if p.Title == "" {
+	if p.Title == "" && p.TitleText == nil {
 		p.Title = "Settings"
 	}
-	h.tt = ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Fill().Center().Children(func() {
-			if ActionIcon(c, solidGlyph, p).Clicked() {
-				h.clicked = true
-			}
+	name := p.Title
+	if p.TitleText != nil {
+		name = p.TitleText()
+	}
+	h.tt = testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(
+			s.Width(s.Fill),
+			s.Height(s.Fill),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+		).Children(func() {
+			ActionIcon(solidGlyph, p).OnClick(func() { h.clicked = true })
 		})
 	}, 200, 200)
+	h.name = name
 	return h
 }
 
 func (h *actionIconHarness) bounds() ui.Rect {
 	h.t.Helper()
-	info, ok := h.tt.AccessByRole(ui.RoleButton, "Settings")
+	info, ok := h.tt.AccessByRole(ui.RoleButton, h.name)
 	if !ok {
-		h.t.Fatalf("no button named Settings")
+		h.t.Fatalf("no button named %s", h.name)
 	}
 	return info.Bounds
 }
 
-func (h *actionIconHarness) pixel(x, y float32) ui.Color {
-	img := h.tt.Image()
-	scale := float32(img.Bounds().Dx()) / 200
-	px := img.RGBAAt(int(x*scale), int(y*scale))
-	return ui.RGB(px.R, px.G, px.B)
+func (h *actionIconHarness) pixel(x, y float32) s.Color {
+	return testkit.PixelAt(h.tt, 200, x, y)
 }
 
-func (h *actionIconHarness) surface() ui.Color {
+func (h *actionIconHarness) surface() s.Color {
 	b := h.bounds()
 	return h.pixel(b.X+2, b.Y+b.H/2)
 }
 
-func (h *actionIconHarness) glyph() ui.Color {
+func (h *actionIconHarness) glyph() s.Color {
 	b := h.bounds()
 	return h.pixel(b.X+b.W/2, b.Y+b.H/2)
 }
@@ -78,7 +89,7 @@ func TestActionIconGlyphColorFollowsState(t *testing.T) {
 		t.Errorf("rest glyph = %+v, want TextTertiary %+v", got, tk.TextTertiary)
 	}
 	b := h.bounds()
-	h.tt.Move(b.X+b.W/2, b.Y+b.H/2)
+	h.tt.MoveTo(ui.Point{X: b.X + b.W/2, Y: b.Y + b.H/2})
 	h.tt.Advance(time.Second)
 	if got := h.glyph(); !testkit.Near(got, tk.TextSecondary) {
 		t.Errorf("hover glyph = %+v, want TextSecondary %+v", got, tk.TextSecondary)
@@ -106,24 +117,75 @@ func TestActionIconFilledAndActiveSurfaces(t *testing.T) {
 	}
 }
 
+func TestActionIconActiveWhenFollows(t *testing.T) {
+	tk := theme.Light()
+	active := ui.NewSignal(false)
+	h := newActionIconHarness(t, ActionIconProps{ActiveWhen: active.Get})
+	if got := h.surface(); !testkit.Near(got, tk.BgLayout) {
+		t.Errorf("inactive surface = %+v, want BgLayout %+v", got, tk.BgLayout)
+	}
+	active.Set(true)
+	h.tt.Advance(time.Second)
+	if got, want := h.surface(), testkit.Over(tk.BgLayout, tk.FillSecondary); !testkit.Near(got, want) {
+		t.Errorf("active surface = %+v, want FillSecondary over BgLayout %+v", got, want)
+	}
+}
+
 func TestActionIconClicks(t *testing.T) {
 	h := newActionIconHarness(t, ActionIconProps{})
 	b := h.bounds()
-	h.tt.ClickAt(b.X+b.W/2, b.Y+b.H/2)
+	h.tt.ClickAt(ui.Point{X: b.X + b.W/2, Y: b.Y + b.H/2})
 	if !h.clicked {
-		t.Error("Clicked() did not report the click")
+		t.Error("OnClick did not report the click")
 	}
 }
 
 func TestActionIconTitleShowsTheLobeTooltip(t *testing.T) {
 	tk := theme.Light()
-	tt := ui.NewTester(testkit.Centered(func(c *ui.Context) {
-		ActionIcon(c, solidGlyph, ActionIconProps{Title: "Copy"})
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		ActionIcon(solidGlyph, ActionIconProps{Title: "Copy"})
 	}), 300, 200)
-	tt.Move(150, 100)
+	tt.MoveTo(ui.Point{X: 150, Y: 100})
 	tt.Advance(time.Second)
 	if got := testkit.PixelAt(tt, 300, 150, 100-18-6-1.5); !testkit.Near(got, tk.BgElevated) {
 		t.Errorf("tooltip surface above the icon %+v, want BgElevated %+v", got, tk.BgElevated)
+	}
+}
+
+func TestActionIconTitleTextOverridesTitle(t *testing.T) {
+	title := ui.NewSignal("Settings")
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		ActionIcon(solidGlyph, ActionIconProps{Title: "Static", TitleText: title.Get})
+	}), 200, 200)
+	if _, ok := tt.AccessByRole(ui.RoleButton, "Settings"); !ok {
+		t.Fatalf("TitleText did not override Title: %q", tt.Texts())
+	}
+	title.Set("General")
+	tt.Frame()
+	if _, ok := tt.AccessByRole(ui.RoleButton, "General"); !ok {
+		t.Errorf("title did not follow its signal: %q", tt.Texts())
+	}
+}
+
+func TestActionIconIconSourceFollows(t *testing.T) {
+	tk := theme.Light()
+	icon := ui.NewSignal(solidGlyph)
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		ActionIcon(solidGlyph, ActionIconProps{Title: "Glyph", IconSource: icon.Get})
+	}), 200, 200)
+	info, ok := tt.AccessByRole(ui.RoleButton, "Glyph")
+	if !ok {
+		t.Fatal("no Glyph button")
+	}
+	center := ui.Point{X: info.Bounds.X + info.Bounds.W/2, Y: info.Bounds.Y + info.Bounds.H/2}
+	if got := testkit.PixelAt(tt, 200, center.X, center.Y); !testkit.Near(got, tk.TextTertiary) {
+		t.Errorf("glyph pixel = %+v, want TextTertiary %+v", got, tk.TextTertiary)
+	}
+	icon.Set(emptyGlyph)
+	tt.Frame()
+	tt.Advance(time.Second)
+	if got := testkit.PixelAt(tt, 200, center.X, center.Y); !testkit.Near(got, tk.BgLayout) {
+		t.Errorf("glyph did not follow IconSource: pixel %+v, want BgLayout %+v", got, tk.BgLayout)
 	}
 }
 
@@ -138,7 +200,7 @@ func TestActionIconCustomSizes(t *testing.T) {
 	} {
 		h := newActionIconHarness(t, c.p)
 		b := h.bounds()
-		if b.W != c.box || b.H != c.box {
+		if math.Abs(float64(b.W-c.box)) > 0.01 || math.Abs(float64(b.H-c.box)) > 0.01 {
 			t.Errorf("%s: box %vx%v, want %v", c.name, b.W, b.H, c.box)
 		}
 		mid := b.Y + b.H/2

@@ -1,10 +1,12 @@
 package action
 
 import (
-	"github.com/lobehub/lobe-mygo/pkg/theme"
+	"reflect"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
 type ButtonVariant int
@@ -30,50 +32,73 @@ type buttonMetrics struct {
 	height, paddingX, fontSize float32
 }
 
-var buttonTransition = ui.ElementTransition{
-	Duration: 160 * time.Millisecond,
-	Ease:     ui.CubicBezier(0.32, 0.72, 0, 1),
-	Colors:   true,
-}
+// buttonTransition animates the colors of a button as its state or the appearance changes.
+var buttonTransition = ui.Animate(&ui.Transition{
+	Animation: ui.Animation{Duration: 160 * time.Millisecond, Ease: ui.CubicBezier(0.32, 0.72, 0, 1)},
+	Colors:    true,
+})
 
-func Button(c *ui.Context, label string, p ButtonProps) ui.Element {
-	return StyleButton(c, ui.ButtonBase(c), label, p)
+// Button shows a button with label, which follows a function, signal or memo of a string.
+func Button[L ui.StringValue](label L, p ButtonProps) ui.Element {
+	return StyleButton(ui.ButtonBase(), label, p)
 }
 
 // StyleButton gives b, a button of any kind, as a menu's trigger (ui.MenuBase), the look of Button
-// with label.
-func StyleButton(c *ui.Context, b ui.Element, label string, p ButtonProps) ui.Element {
-	tk := theme.TokensOf(c)
-	m, radius := buttonSize(tk, p.Size)
-
-	b.Height(m.height).PaddingX(m.paddingX).Gap(6).Radius(radius).
-		FontSize(m.fontSize).FontWeight(500).
-		Cursor(ui.CursorPointer).Transition(buttonTransition)
-
-	bg, border, fg := buttonColors(tk, p.Variant, stateOf(b))
-	b.Background(bg).Border(1, border).TextColor(fg)
-	switch p.Variant {
-	case Dashed:
-		b.BorderStyle(ui.BorderDashed)
-	case Link:
-		b.PaddingX(0)
-	}
-
-	if label != "" {
-		b.Children(func() { ui.Text(c, label).SingleLine() })
+// with label. It styles the element it is given and installs no control of its own.
+func StyleButton[L ui.StringValue](b ui.Element, label L, p ButtonProps) ui.Element {
+	m := buttonSize(p.Size)
+	b.Style(
+		s.Height(m.height),
+		s.PaddingX(m.paddingX),
+		s.Gap(6),
+		s.FontSize(m.fontSize),
+		s.FontWeight(s.Medium),
+		s.Cursor(s.CursorPointer),
+		buttonTransition,
+		theme.Style(func(tk *theme.Tokens) s.Attr {
+			attrs := []s.Attr{
+				s.Radius(buttonRadius(tk, p.Size)),
+				s.BorderWidth(1),
+			}
+			switch p.Variant {
+			case Dashed:
+				attrs = append(attrs, s.BorderStyle(s.Dashed))
+			case Link:
+				attrs = append(attrs, s.PaddingX(0))
+			}
+			return s.Of(append(attrs, buttonColorAttrs(tk, p.Variant)...)...)
+		}),
+	)
+	if !staticEmpty(label) {
+		b.Children(func() { ui.Text(label).Style(s.SingleLine(true)) })
 	}
 	return b
 }
 
-func buttonSize(tk *theme.Tokens, s theme.Size) (buttonMetrics, float32) {
+// staticEmpty reports whether v is the empty string itself, not a function, signal or memo that
+// may say something else later.
+func staticEmpty[V ui.StringValue](v V) bool {
+	rv := reflect.ValueOf(v)
+	return rv.Kind() == reflect.String && rv.Len() == 0
+}
+
+func buttonSize(s theme.Size) buttonMetrics {
 	switch s {
 	case theme.Small:
-		return buttonMetrics{24, 8, 12}, tk.BorderRadiusSM
+		return buttonMetrics{24, 8, 12}
 	case theme.Large:
-		return buttonMetrics{40, 16, 14}, tk.BorderRadius
+		return buttonMetrics{40, 16, 14}
 	default:
-		return buttonMetrics{32, 14, 13}, tk.BorderRadiusSM
+		return buttonMetrics{32, 14, 13}
 	}
+}
+
+func buttonRadius(tk *theme.Tokens, s theme.Size) float32 {
+	switch s {
+	case theme.Small, theme.Middle:
+		return tk.BorderRadiusSM
+	}
+	return tk.BorderRadius
 }
 
 type buttonState int
@@ -84,19 +109,24 @@ const (
 	buttonActive
 )
 
-func stateOf(e ui.Element) buttonState {
-	switch {
-	case e.Pressed():
-		return buttonActive
-	case e.Hovered():
-		return buttonHover
+// buttonColorAttrs returns the colors of a button in each of its states, as the style states
+// Hover and Pressed show them.
+func buttonColorAttrs(tk *theme.Tokens, v ButtonVariant) []s.Attr {
+	restBg, restBorder, restFg := buttonColors(tk, v, buttonRest)
+	hoverBg, hoverBorder, hoverFg := buttonColors(tk, v, buttonHover)
+	pressBg, pressBorder, pressFg := buttonColors(tk, v, buttonActive)
+	return []s.Attr{
+		s.Background(restBg),
+		s.BorderColor(restBorder),
+		s.TextColor(restFg),
+		s.Hover(s.Background(hoverBg), s.BorderColor(hoverBorder), s.TextColor(hoverFg)),
+		s.Pressed(s.Background(pressBg), s.BorderColor(pressBorder), s.TextColor(pressFg)),
 	}
-	return buttonRest
 }
 
-func buttonColors(tk *theme.Tokens, v ButtonVariant, s buttonState) (bg, border, fg ui.Color) {
-	pick := func(rest, hover, active ui.Color) ui.Color {
-		switch s {
+func buttonColors(tk *theme.Tokens, v ButtonVariant, st buttonState) (bg, border, fg s.Color) {
+	pick := func(rest, hover, active s.Color) s.Color {
+		switch st {
 		case buttonActive:
 			return active
 		case buttonHover:
@@ -109,21 +139,21 @@ func buttonColors(tk *theme.Tokens, v ButtonVariant, s buttonState) (bg, border,
 		c := pick(tk.Primary, tk.PrimaryHover, tk.PrimaryActive)
 		return c, c, tk.PrimaryForeground
 	case Filled:
-		return pick(tk.FillTertiary, tk.FillSecondary, tk.Fill), ui.Transparent, tk.Text
+		return pick(tk.FillTertiary, tk.FillSecondary, tk.Fill), s.Transparent, tk.Text
 	case Text:
-		return pick(ui.Transparent, tk.FillSecondary, tk.FillSecondary), ui.Transparent, tk.Text
+		return pick(s.Transparent, tk.FillSecondary, tk.FillSecondary), s.Transparent, tk.Text
 	case Link:
-		return ui.Transparent, ui.Transparent, pick(tk.Primary, tk.PrimaryHover, tk.PrimaryHover)
+		return s.Transparent, s.Transparent, pick(tk.Primary, tk.PrimaryHover, tk.PrimaryHover)
 	default:
 		bg = pick(tk.BgContainer, layer(tk.BgContainer, tk.FillTertiary), layer(tk.BgContainer, tk.FillSecondary))
 		border = tk.Border
-		if s != buttonRest {
+		if st != buttonRest {
 			border = theme.Mix(tk.Border, tk.Text, 0.08)
 		}
 		return bg, border, tk.Text
 	}
 }
 
-func layer(base, top ui.Color) ui.Color {
-	return base.Mix(ui.RGB(top.R, top.G, top.B), float32(top.A)/255)
+func layer(base, top s.Color) s.Color {
+	return base.Mix(s.RGB(top.R, top.G, top.B), float32(top.A)/255)
 }

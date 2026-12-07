@@ -1,11 +1,13 @@
 package action
 
 import (
-	"github.com/lobehub/lobe-mygo/pkg/theme"
+	"math"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
+	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
 type SegmentedVariant int
@@ -23,14 +25,23 @@ type SegmentedProps struct {
 	Size theme.Size
 	// Block stretches the track across its parent and shares the width between the items.
 	Block bool
+	// LabelAt, when not nil, supplies the label shown for the option at an index in place of the
+	// option itself.
+	LabelAt func(int) string
 }
 
-type segmentedMatch struct{ selected *int }
+const (
+	segmentInset = float32(3)
+	segmentGap   = float32(4)
+)
 
 var segmentPress = ui.Animation{Duration: 120 * time.Millisecond, Ease: motion.EaseOut}
 
-func Segmented(c *ui.Context, selected *int, options []string, p SegmentedProps) ui.Element {
-	tk := theme.TokensOf(c)
+var segmentSlide = ui.Animation{Duration: 240 * time.Millisecond, Ease: motion.EaseOut}
+
+// Segmented shows a row of options of which selected holds the chosen index, and sets it as one
+// is clicked or reached with the arrow keys.
+func Segmented(selected *ui.Signal[int], options []string, p SegmentedProps) ui.Element {
 	height, padding, fontSize := float32(32), float32(12), float32(13)
 	switch p.Size {
 	case theme.Small:
@@ -39,45 +50,119 @@ func Segmented(c *ui.Context, selected *int, options []string, p SegmentedProps)
 		height, padding, fontSize = 36, 16, 14
 	}
 
-	indicator := tk.BgElevated
-	parts := ui.SegmentedBase(c, selected, len(options))
-	track := parts.Track.Padding(3).Gap(4).Radius(tk.BorderRadiusLG)
-	if p.Variant == SegmentedOutlined {
-		track.Border(1, tk.BorderSecondary)
-		indicator = tk.FillSecondary
-	} else {
-		track.Background(tk.BgLayout).Border(1, tk.FillQuaternary)
-	}
+	parts := ui.SegmentedBase(selected)
+	track := parts.Group
+	track.Style(
+		s.Padding(segmentInset),
+		s.Gap(segmentGap),
+		s.Align(s.Center),
+		s.NoShrink(true),
+		theme.Style(func(tk *theme.Tokens) s.Attr {
+			attrs := []s.Attr{s.Radius(tk.BorderRadiusLG), s.BorderWidth(1)}
+			if p.Variant == SegmentedOutlined {
+				attrs = append(attrs, s.BorderColor(tk.BorderSecondary))
+			} else {
+				attrs = append(attrs, s.BorderColor(tk.FillQuaternary), s.Background(tk.BgLayout))
+			}
+			return s.Of(attrs...)
+		}),
+	)
 	if p.Block {
-		track.AlignSelf(ui.Stretch)
+		track.Style(s.AlignSelf(s.Stretch))
 	}
 
-	slide := ui.ElementTransition{Duration: 240 * time.Millisecond, Ease: motion.EaseOut, Match: segmentedMatch{selected}}
+	slides := ui.AnimateTo(func() float32 {
+		return float32(segmentIndex(selected, len(options)))
+	}, segmentSlide)
 
+	sizes := make([]ui.Reader[ui.Size], len(options))
 	track.Children(func() {
 		for i, option := range options {
-			seg := parts.Segment(i).Height(height).PaddingX(padding).Radius(tk.BorderRadius).
-				FontSize(fontSize).FontWeight(500).Cursor(ui.CursorPointer)
+			label := option
+			if p.LabelAt != nil {
+				label = p.LabelAt(i)
+			}
+			seg := parts.Segment()
+			seg.Style(
+				s.Height(height),
+				s.PaddingX(padding),
+				s.FontSize(fontSize),
+				s.FontWeight(s.Medium),
+				s.Cursor(s.CursorPointer),
+				ui.Animate(&ui.Transition{Animation: segmentPress, Colors: true, Pose: true}),
+				theme.Style(func(tk *theme.Tokens) s.Attr {
+					return s.Of(
+						s.Radius(tk.BorderRadius),
+						s.TextColor(tk.TextSecondary),
+						s.Hover(s.TextColor(tk.Text)),
+						s.Pressed(s.Scale(0.98)),
+						s.Checked(s.TextColor(tk.Text)),
+					)
+				}),
+			)
 			if p.Block {
-				seg.Grow(1).Basis(0)
+				seg.Style(s.Grow(1), s.Basis(0))
 			}
-			text := tk.TextSecondary
-			if i == *selected || seg.Hovered() {
-				text = tk.Text
-			}
-			pose := ui.Pose{}
-			if seg.Pressed() {
-				pose.Scale = 0.98
-			}
-			seg.TextColor(text).AnimatePose(pose, segmentPress)
-			seg.Children(func() {
-				if i == *selected {
-					ui.Box(c).Absolute().Top(0).Left(0).Right(0).Bottom(0).
-						Radius(tk.BorderRadius).Background(indicator).ZIndex(-1).Transition(slide)
-				}
-				ui.Text(c, option).SingleLine()
-			})
+			sizes[i] = seg.Size()
+			seg.Children(func() { ui.Text(label).Style(s.SingleLine(true)) })
+		}
+		if len(options) > 0 {
+			indicator := ui.Box()
+			indicator.Style(
+				s.Position(s.Absolute),
+				s.Top(segmentInset),
+				s.Height(height),
+				s.ZIndex(-1),
+				theme.Style(func(tk *theme.Tokens) s.Attr {
+					return s.Of(
+						s.Radius(tk.BorderRadius),
+						s.Background(segmentIndicator(tk, p.Variant)),
+					)
+				}),
+				s.Dynamic(func() s.Attr { return segmentIndicatorAttrs(sizes, slides, len(options)) }),
+			)
 		}
 	})
 	return track
+}
+
+// segmentIndicator colors the background under the chosen option.
+func segmentIndicator(tk *theme.Tokens, v SegmentedVariant) s.Color {
+	if v == SegmentedOutlined {
+		return tk.FillSecondary
+	}
+	return tk.BgElevated
+}
+
+// segmentIndicatorAttrs places the background under the chosen option, sliding between the
+// options as the selection changes.
+func segmentIndicatorAttrs(sizes []ui.Reader[ui.Size], slides *ui.Animated, n int) s.Attr {
+	pos := min(max(slides.Get(), 0), float32(n-1))
+	at := int(math.Floor(float64(pos)))
+	next := min(at+1, n-1)
+	frac := pos - float32(at)
+	w0, w1 := sizes[at].Get().Width, sizes[next].Get().Width
+	x0, x1 := segmentOffset(sizes, at), segmentOffset(sizes, next)
+	if w0 <= 0 || w1 <= 0 {
+		// The segments have not been measured yet; the sizes they report will run this again.
+		return s.Of(s.InsetStart(segmentInset), s.Width(0))
+	}
+	return s.Of(s.InsetStart(x0+(x1-x0)*frac), s.Width(w0+(w1-w0)*frac))
+}
+
+// segmentOffset returns how far the option at i is from the track's padding edge.
+func segmentOffset(sizes []ui.Reader[ui.Size], i int) float32 {
+	x := segmentInset
+	for k := range i {
+		x += sizes[k].Get().Width + segmentGap
+	}
+	return x
+}
+
+// segmentIndex reads selected, kept within the options.
+func segmentIndex(selected *ui.Signal[int], n int) int {
+	if n == 0 {
+		return 0
+	}
+	return min(max(selected.Get(), 0), n-1)
 }

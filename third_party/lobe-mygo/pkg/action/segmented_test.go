@@ -1,12 +1,13 @@
 package action
 
 import (
-	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
-	"github.com/lobehub/lobe-mygo/pkg/theme"
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
+	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
 var periods = []string{"Day", "Week", "Month"}
@@ -25,9 +26,9 @@ func TestSegmentedItemHeights(t *testing.T) {
 		size theme.Size
 		want float32
 	}{{theme.Small, 26}, {theme.Middle, 32}, {theme.Large, 36}} {
-		selected := 0
-		tt := ui.NewTester(testkit.Centered(func(ctx *ui.Context) {
-			Segmented(ctx, &selected, periods, SegmentedProps{Size: c.size})
+		selected := ui.NewSignal(0)
+		tt := testkit.NewTester(t, testkit.Centered(func() {
+			Segmented(selected, periods, SegmentedProps{Size: c.size})
 		}), 400, 120)
 		if got := segment(t, tt, "Week").H; got != c.want {
 			t.Errorf("size %v item height = %v, want %v", c.size, got, c.want)
@@ -37,13 +38,14 @@ func TestSegmentedItemHeights(t *testing.T) {
 
 func TestSegmentedIndicatorFollowsSelection(t *testing.T) {
 	tk := theme.Light()
-	selected := 0
-	tt := ui.NewTester(testkit.Centered(func(c *ui.Context) {
-		Segmented(c, &selected, periods, SegmentedProps{})
+	selected := ui.NewSignal(0)
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		Segmented(selected, periods, SegmentedProps{})
 	}), 400, 120)
+	tt.Advance(time.Second)
 	week := segment(t, tt, "Week")
 	day := segment(t, tt, "Day")
-	edge := func(r ui.Rect) ui.Color { return testkit.PixelAt(tt, 400, r.X+3, r.Y+r.H/2) }
+	edge := func(r ui.Rect) s.Color { return testkit.PixelAt(tt, 400, r.X+3, r.Y+r.H/2) }
 	if got := edge(day); !testkit.Near(got, tk.BgElevated) {
 		t.Errorf("selected Day = %+v, want BgElevated indicator %+v", got, tk.BgElevated)
 	}
@@ -53,10 +55,10 @@ func TestSegmentedIndicatorFollowsSelection(t *testing.T) {
 	if err := tt.Click("Week"); err != nil {
 		t.Fatal(err)
 	}
-	tt.Move(0, 0)
+	tt.MoveTo(ui.Point{})
 	tt.Advance(time.Second)
-	if selected != 1 {
-		t.Fatalf("selected = %d after clicking Week", selected)
+	if selected.Peek() != 1 {
+		t.Fatalf("selected = %d after clicking Week", selected.Peek())
 	}
 	if got := edge(week); !testkit.Near(got, tk.BgElevated) {
 		t.Errorf("selected Week = %+v, want BgElevated indicator", got)
@@ -67,9 +69,9 @@ func TestSegmentedIndicatorFollowsSelection(t *testing.T) {
 }
 
 func TestSegmentedBlockStretches(t *testing.T) {
-	selected := 0
-	tt := ui.NewTester(testkit.Centered(func(c *ui.Context) {
-		Segmented(c, &selected, periods, SegmentedProps{Block: true})
+	selected := ui.NewSignal(0)
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		Segmented(selected, periods, SegmentedProps{Block: true})
 	}), 400, 120)
 	day, month := segment(t, tt, "Day"), segment(t, tt, "Month")
 	if day.W != month.W {
@@ -78,15 +80,15 @@ func TestSegmentedBlockStretches(t *testing.T) {
 }
 
 func TestSegmentedIndicatorSlides(t *testing.T) {
-	selected := 0
-	tt := ui.NewTester(testkit.Centered(func(c *ui.Context) {
-		Segmented(c, &selected, periods, SegmentedProps{})
+	selected := ui.NewSignal(0)
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		Segmented(selected, periods, SegmentedProps{})
 	}), 400, 120)
 	tt.Advance(time.Second)
 	day, week := segment(t, tt, "Day"), segment(t, tt, "Week")
 	gap := testkit.PixelAt(tt, 400, day.X+day.W+2, day.Y+day.H/2)
-	tt.ClickAt(week.X+week.W/2, week.Y+week.H/2)
-	tt.Move(0, 0)
+	tt.ClickAt(ui.Point{X: week.X + week.W/2, Y: week.Y + week.H/2})
+	tt.MoveTo(ui.Point{})
 	tt.Advance(100 * time.Millisecond)
 	mid := testkit.PixelAt(tt, 400, day.X+day.W+2, day.Y+day.H/2)
 	if mid == gap {
@@ -96,9 +98,9 @@ func TestSegmentedIndicatorSlides(t *testing.T) {
 
 func TestSegmentedSelectedLabelShowsOverIndicator(t *testing.T) {
 	for _, v := range []SegmentedVariant{SegmentedFilled, SegmentedOutlined} {
-		selected := 0
-		tt := ui.NewTester(testkit.Centered(func(c *ui.Context) {
-			Segmented(c, &selected, periods, SegmentedProps{Variant: v})
+		selected := ui.NewSignal(0)
+		tt := testkit.NewTester(t, testkit.Centered(func() {
+			Segmented(selected, periods, SegmentedProps{Variant: v})
 		}), 400, 120)
 		day := segment(t, tt, "Day")
 		darkest := 255
@@ -109,5 +111,42 @@ func TestSegmentedSelectedLabelShowsOverIndicator(t *testing.T) {
 		if darkest > 120 {
 			t.Errorf("variant %v: the selected label is hidden (darkest pixel %d)", v, darkest)
 		}
+	}
+}
+
+func TestSegmentedLabelAtNamesTheOptions(t *testing.T) {
+	selected := ui.NewSignal(0)
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		Segmented(selected, periods, SegmentedProps{
+			LabelAt: func(i int) string { return []string{"日", "周", "月"}[i] },
+		})
+	}), 400, 120)
+	if _, ok := tt.AccessByRole(ui.RoleRadio, "周"); !ok {
+		t.Fatalf("LabelAt labels not shown: %q", tt.Texts())
+	}
+	if err := tt.Click("周"); err != nil {
+		t.Fatal(err)
+	}
+	if selected.Peek() != 1 {
+		t.Errorf("selected = %d after clicking the second option", selected.Peek())
+	}
+}
+
+func TestSegmentedKeyboardChooses(t *testing.T) {
+	selected := ui.NewSignal(0)
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		Segmented(selected, periods, SegmentedProps{})
+	}), 400, 120)
+	tt.Advance(time.Second)
+	if err := tt.Focus("Day"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(0, ui.KeyRight)
+	if selected.Peek() != 1 {
+		t.Errorf("selected = %d after Right, want 1", selected.Peek())
+	}
+	tt.Key(0, ui.KeyEnd)
+	if selected.Peek() != 2 {
+		t.Errorf("selected = %d after End, want 2", selected.Peek())
 	}
 }
