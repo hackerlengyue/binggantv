@@ -58,6 +58,7 @@ func InputNumber(value *ui.Signal[float64], p InputNumberProps) ui.Element {
 		}
 		return v
 	}
+	c := ui.Current()
 	draft := ui.NewSignal(format(value.Peek()))
 	dirty := false
 	skipBlurCommit := false
@@ -99,6 +100,16 @@ func InputNumber(value *ui.Signal[float64], p InputNumberProps) ui.Element {
 	}
 
 	var in *ui.TextInputElement
+	onStepPressEnd := func() {
+		// If the pointer released outside the stepper button (so OnClick did not run), commit
+		// any pending draft edit after the blur that happened on pointer down.
+		c.Post(func() {
+			skipBlurCommit = false
+			if dirty && in != nil && !in.Focused() {
+				commit()
+			}
+		})
+	}
 	root := fieldRow(p.Size)
 	root.Children(func() {
 		in = ui.TextInputBase(draft)
@@ -123,8 +134,8 @@ func InputNumber(value *ui.Signal[float64], p InputNumberProps) ui.Element {
 			return
 		}
 		ui.Column().Style(s.NoShrink(true), s.Margin(0, -6, 0, 0)).Children(func() {
-			numberControl(p.Size, lucide.ChevronUp(), "numberIncrease", func() { skipBlurCommit = true }, func() { stepBy(step) })
-			numberControl(p.Size, lucide.ChevronDown(), "numberDecrease", func() { skipBlurCommit = true }, func() { stepBy(-step) })
+			numberControl(p.Size, lucide.ChevronUp(), "numberIncrease", func() { skipBlurCommit = true }, onStepPressEnd, func() { stepBy(step) })
+			numberControl(p.Size, lucide.ChevronDown(), "numberDecrease", func() { skipBlurCommit = true }, onStepPressEnd, func() { stepBy(-step) })
 		})
 	})
 	// Follow programmatic updates whenever the user does not have an uncommitted draft edit.
@@ -136,7 +147,7 @@ func InputNumber(value *ui.Signal[float64], p InputNumberProps) ui.Element {
 	return in.Element
 }
 
-func numberControl(size theme.Size, glyph *ui.SVG, labelKey string, onPressDown, step func()) {
+func numberControl(size theme.Size, glyph *ui.SVG, labelKey string, onPressDown, onPressEnd, step func()) {
 	w, h, icon, radius := float32(20), float32(13), float32(12), float32(4)
 	switch size {
 	case theme.Small:
@@ -149,6 +160,11 @@ func numberControl(size theme.Size, glyph *ui.SVG, labelKey string, onPressDown,
 	b.ObserveInput(func(ev ui.InputEvent) {
 		if ev.Kind == ui.InputPointerDown && ev.Button == 0 && onPressDown != nil {
 			onPressDown()
+		}
+	})
+	b.OnPointer(func(ev ui.PointerEvent) {
+		if (ev.Kind == ui.PointerRelease || ev.Kind == ui.PointerCancel) && ev.Button == 0 && onPressEnd != nil {
+			onPressEnd()
 		}
 	})
 	b.Style(

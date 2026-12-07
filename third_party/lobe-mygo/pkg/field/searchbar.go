@@ -61,13 +61,18 @@ func SearchBar(query *ui.Signal[string], p SearchBarProps) *ui.TextInputElement 
 			return l10n.TextOf(c, "searchPlaceholder")
 		})
 		in.FocusRing(false)
-		// Listen via chained OnKey rather than OnSubmit so caller-chained OnSubmit still runs.
-		in.OnKey(func(ev ui.KeyEvent) bool {
-			if ev.Mods == 0 && !ev.Repeat && ev.Key == ui.KeyEnter && p.OnSearch != nil {
-				p.OnSearch(query.Peek())
-			}
-			return false
-		})
+		// Install a no-op OnSubmit when OnSearch is set so Enter is consumed by the input
+		// (not leaked to enclosing Enter shortcuts), while invoking OnSearch via chained OnKey
+		// so a caller's chained .OnSubmit(...) also runs.
+		if p.OnSearch != nil {
+			in.OnSubmit(func() {})
+			in.OnKey(func(ev ui.KeyEvent) bool {
+				if (ev.Mods == 0 || ev.Mods == ui.Shift) && !ev.Repeat && ev.Key == ui.KeyEnter {
+					p.OnSearch(query.Peek())
+				}
+				return false
+			})
+		}
 		in.Style(s.Grow(1), s.MinWidth(0), placeholderColor())
 		root.Style(fieldSurface(p.Size, p.Variant, func() bool { return false }, in.Focused))
 		ui.Show(func() bool { return query.Get() != "" }, func() {

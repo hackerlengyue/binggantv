@@ -169,7 +169,9 @@ func Select(selected *ui.Signal[string], p SelectProps) ui.Element {
 					for _, o := range opts {
 						val := o.Value
 						item := selectOption(sel, selected, o)
-						item.OnFocus(func(in bool) {
+						// Observe focus via Watch rather than OnFocus so SelectParts.Item's own
+						// OnFocus (which updates accessibility selection) is preserved.
+						ui.Watch(item.Focused, func(in, _ bool) {
 							if in {
 								focusedVal = val
 								hasFocused = true
