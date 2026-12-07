@@ -2,9 +2,11 @@ package feedback
 
 import (
 	"math"
+	"reflect"
 	"strconv"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
@@ -41,20 +43,24 @@ type ProgressProps struct {
 	// Variant draws the line as one bar, as Segments blocks, or as a filled pill beside the rest.
 	Variant ProgressVariant
 	// Status colors it: Active adds a moving shine, Success and Exception show a check and a cross
-	// instead of the percent.
-	Status ProgressStatus
+	// instead of the percent. StatusSource, when not nil, supplies it instead, following what it
+	// reads.
+	Status       ProgressStatus
+	StatusSource func() ProgressStatus
 	// Size sets the line's thickness (2, 4 or 6) and the circle's diameter (20, 40 or 72).
 	Size theme.Size
 	// ShowInfo shows the percent, or the status's icon.
 	ShowInfo bool
 	// Label shows above the line, on the start side.
 	Label string
+	// DescriptionText, when not nil, shows under the indicator, following what it reads.
+	DescriptionText func() string
 	// Format writes the percent: "40%" when nil.
 	Format func(percent float32) string
 	// Segments is how many blocks the Segments variant has: 20 when zero.
 	Segments int
 	// Color fills the progress instead of the status color.
-	Color ui.Color
+	Color s.Color
 }
 
 var (
@@ -63,116 +69,238 @@ var (
 )
 
 // Progress shows how far along a task is, from 0 to 100 percent; the fill grows to a new percent
-// over 300 ms.
-func Progress(c *ui.Context, percent float32, p ProgressProps) ui.Element {
-	tk := theme.TokensOf(c)
-	pct := min(max(percent, 0), 100)
-	fill := p.Color
-	if fill == (ui.Color{}) {
-		fill = map[ProgressStatus]ui.Color{ProgressNormal: tk.Primary, ProgressActive: tk.Info,
-			ProgressSuccess: tk.Success, ProgressException: tk.Error}[p.Status]
+// over 300 ms. percent follows a function, signal or memo of a number.
+func Progress[V ui.FloatValue](percent V, p ProgressProps) ui.Element {
+	read, moving := float32Value(percent)
+	pct := func() float32 { return clampFloat(read(), 0, 100) }
+	var shown *ui.Animated
+	if moving {
+		shown = ui.AnimateTo(pct, progressMove)
+	} else {
+		shown = ui.NewAnimated(pct(), progressMove)
 	}
-	info := func(size float32) {
-		switch p.Status {
-		case ProgressSuccess:
-			ui.Icon(c, lucide.Check()).FontSize(size).TextColor(fill)
-		case ProgressException:
-			ui.Icon(c, lucide.X()).FontSize(size).TextColor(fill)
-		default:
-			text := strconv.FormatFloat(float64(pct), 'f', -1, 32) + "%"
-			if p.Format != nil {
-				text = p.Format(pct)
-			}
-			ui.Text(c, text).SingleLine().FontFeatures("tnum")
+	status := func() ProgressStatus {
+		if p.StatusSource != nil {
+			return p.StatusSource()
 		}
+		return p.Status
+	}
+	fill := func(tk *theme.Tokens) s.Color {
+		if p.Color.IsSet() {
+			return p.Color
+		}
+		switch status() {
+		case ProgressActive:
+			return tk.Info
+		case ProgressSuccess:
+			return tk.Success
+		case ProgressException:
+			return tk.Error
+		}
+		return tk.Primary
 	}
 	if p.Type == ProgressCircle {
-		return progressCircle(c, tk, pct, fill, p, info)
+		return progressCircle(pct, shown, fill, p)
 	}
 	thick := map[theme.Size]float32{theme.Small: 2, theme.Middle: 4, theme.Large: 6}[p.Size]
 	block := map[theme.Size]float32{theme.Small: 4, theme.Middle: 8, theme.Large: 12}[p.Size]
 
-	root := ui.Column(c).Gap(6).FillWidth().Role(ui.RoleProgress).Range(0, 100, float64(pct))
-	shown := root.AnimateTo("pct", pct, progressMove) / 100
+	root := ui.Column().Role(ui.RoleProgress).Range(0, 100, func() float64 { return float64(pct()) })
+	root.Style(s.Gap(6), s.Width(s.Fill))
 	root.Children(func() {
 		switch p.Variant {
-		case ProgressSegments, ProgressInset:
-			ui.Row(c).Gap(10).AlignItems(ui.Center).FillWidth().Children(func() {
-				if p.Variant == ProgressSegments {
-					n := p.Segments
-					if n <= 0 {
-						n = 20
-					}
-					filled := int(math.Round(float64(n) * float64(pct) / 100))
-					ui.Row(c).Grow(1).MinWidth(0).Gap(2).Height(block).Children(func() {
-						for i := range n {
-							bg := tk.FillTertiary
-							if i < filled {
-								bg = fill
-							}
-							ui.Box(c.Key(i)).Grow(1).Basis(0).Height(block).Radius(1).Background(bg)
-						}
-					})
-				} else {
-					ui.Row(c).Grow(1).MinWidth(0).Gap(3).Height(block).Children(func() {
-						if shown > 0 {
-							ui.Box(c).Grow(shown).Basis(0).MinWidth(block).Height(block).Radius(block / 2).Background(fill)
-						}
-						if pct < 100 {
-							ui.Box(c).Grow(1 - shown).Basis(0).Height(block).Radius(block / 2).Background(tk.FillSecondary)
-						}
-					})
+		case ProgressSegments:
+			ui.Row().Style(s.Gap(10), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
+				n := p.Segments
+				if n <= 0 {
+					n = 20
 				}
+				filled := func() int { return int(math.Round(float64(n) * float64(pct()) / 100)) }
+				ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Gap(2), s.Height(block)).Children(func() {
+					for i := range n {
+						ui.Box().Style(
+							s.Grow(1),
+							s.Basis(0),
+							s.Height(block),
+							s.Radius(1),
+							theme.Style(func(tk *theme.Tokens) s.Attr {
+								if i < filled() {
+									return s.Background(fill(tk))
+								}
+								return s.Background(tk.FillTertiary)
+							}),
+						)
+					}
+				})
 				if p.ShowInfo {
-					ui.Row(c).Justify(ui.End).MinWidth(32).FontSize(12).Font("monospace").TextColor(tk.TextSecondary).
-						Children(func() { info(14) })
+					progressInfoRow(fill, pct, status, 14, p)
+				}
+			})
+		case ProgressInset:
+			ui.Row().Style(s.Gap(10), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
+				ui.Row().Style(s.Grow(1), s.MinWidth(0), s.Gap(3), s.Height(block)).Children(func() {
+					ui.Show(func() bool { return shown.Get() > 0 }, func() {
+						ui.Box().Style(
+							s.Grow(func() float32 { return shown.Get() / 100 }),
+							s.Basis(0),
+							s.MinWidth(block),
+							s.Height(block),
+							s.Radius(block/2),
+							theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(fill(tk)) }),
+						)
+					})
+					ui.Show(func() bool { return pct() < 100 }, func() {
+						ui.Box().Style(
+							s.Grow(func() float32 { return 1 - shown.Get()/100 }),
+							s.Basis(0),
+							s.Height(block),
+							s.Radius(block/2),
+							theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.FillSecondary) }),
+						)
+					})
+				})
+				if p.ShowInfo {
+					progressInfoRow(fill, pct, status, 14, p)
 				}
 			})
 		default:
 			if p.Label != "" || p.ShowInfo {
-				ui.Row(c).Gap(12).Justify(ui.SpaceBetween).FontSize(12).TextColor(tk.TextSecondary).Children(func() {
-					ui.Text(c, p.Label)
+				ui.Row().Style(
+					s.Gap(12),
+					s.Justify(s.SpaceBetween),
+					s.FontSize(12),
+					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }),
+				).Children(func() {
+					ui.Text(p.Label)
 					if p.ShowInfo {
-						ui.Row(c).Font("monospace").TextColor(tk.Text).Children(func() { info(14) })
+						ui.Row().Style(s.Font("monospace"), theme.Style(func(tk *theme.Tokens) s.Attr {
+							return s.TextColor(tk.Text)
+						})).Children(func() { progressInfo(fill, pct, status, 14, p) })
 					}
 				})
 			}
-			track := ui.Box(c).FillWidth().Height(thick).Radius(thick / 2).Clip().Background(tk.FillTertiary)
+			track := ui.Box().Style(
+				s.Width(s.Fill),
+				s.Height(thick),
+				s.Radius(thick/2),
+				s.Overflow(s.Clip),
+				theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.FillTertiary) }),
+			)
 			track.Children(func() {
-				bar := ui.Box(c).Absolute().Left(0).Top(0).Bottom(0).WidthPercent(100 * shown).Radius(thick / 2).Background(fill)
-				if p.Status == ProgressActive {
-					t := bar.Loop("shine", progressShine, ui.Linear)
-					w := track.Bounds().W
-					bar.Clip().Children(func() {
-						ui.Box(c).Absolute().Top(0).Bottom(0).Width(80).Left(-80 + (w+80)*t).LinearGradient(ui.LinearGradient{
-							Angle: 90, Stops: []ui.GradientStop{{Color: ui.RGBA(255, 255, 255, 0), At: 0},
-								{Color: ui.RGBA(255, 255, 255, 0.35), At: 0.5}, {Color: ui.RGBA(255, 255, 255, 0), At: 1}},
-						})
+				bar := ui.Box().Style(
+					s.Position(s.Absolute),
+					s.Left(0),
+					s.Top(0),
+					s.Bottom(0),
+					s.Width(func() s.Length { return s.Percent(shown.Get()) }),
+					s.Radius(thick/2),
+					theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(fill(tk)) }),
+				)
+				ui.Show(func() bool { return status() == ProgressActive }, func() {
+					shine := ui.Loop(progressShine, ui.Linear)
+					bar.Style(s.Overflow(s.Clip))
+					bar.Children(func() {
+						ui.Box().IgnoreInput(true).Style(
+							s.Position(s.Absolute),
+							s.Top(0),
+							s.Bottom(0),
+							s.Width(80),
+							s.Left(func() float32 {
+								w := track.Size().Get().Width
+								return -80 + (w+80)*shine.Get()
+							}),
+							ui.GradientFill(ui.LinearGradient{
+								Angle: 90,
+								Stops: []ui.GradientStop{
+									{Color: s.RGBA(255, 255, 255, 0), At: 0},
+									{Color: s.RGBA(255, 255, 255, 0.35), At: 0.5},
+									{Color: s.RGBA(255, 255, 255, 0), At: 1},
+								},
+							}),
+						)
 					})
-				}
+				})
 			})
+		}
+		if p.DescriptionText != nil {
+			ui.Text(p.DescriptionText).Style(
+				s.FontSize(12),
+				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }),
+			)
 		}
 	})
 	return root
 }
 
-func progressCircle(c *ui.Context, tk *theme.Tokens, pct float32, fill ui.Color, p ProgressProps, info func(float32)) ui.Element {
+// progressInfoRow shows the percent or the status's icon at the end of a row.
+func progressInfoRow(fill func(*theme.Tokens) s.Color, pct func() float32, status func() ProgressStatus, size float32, p ProgressProps) {
+	ui.Row().Style(
+		s.Justify(s.End),
+		s.MinWidth(32),
+		s.FontSize(12),
+		s.Font("monospace"),
+		theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }),
+	).Children(func() { progressInfo(fill, pct, status, size, p) })
+}
+
+// progressInfo shows the percent as text, or a check or a cross for a finished status.
+func progressInfo(fill func(*theme.Tokens) s.Color, pct func() float32, status func() ProgressStatus, size float32, p ProgressProps) {
+	ui.Show(func() bool {
+		st := status()
+		return st == ProgressSuccess || st == ProgressException
+	}, func() {
+		ui.Icon(func() *ui.SVG {
+			if status() == ProgressSuccess {
+				return lucide.Check()
+			}
+			return lucide.X()
+		}).Style(
+			s.FontSize(size),
+			theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(fill(tk)) }),
+		)
+	}, func() {
+		ui.Text(func() string { return progressText(p, pct()) }).
+			Style(s.SingleLine(true), s.FontFeatures("tnum"))
+	})
+}
+
+func progressText(p ProgressProps, pct float32) string {
+	if p.Format != nil {
+		return p.Format(pct)
+	}
+	return strconv.FormatFloat(float64(pct), 'f', -1, 32) + "%"
+}
+
+func progressCircle(pct func() float32, shown *ui.Animated, fill func(*theme.Tokens) s.Color, p ProgressProps) ui.Element {
 	d := map[theme.Size]float32{theme.Small: 20, theme.Middle: 40, theme.Large: 72}[p.Size]
 	stroke := map[theme.Size]float32{theme.Small: 2, theme.Middle: 3, theme.Large: 4}[p.Size]
-	root := ui.Row(c).Size(d, d).Center().Shrink(0).AlignSelf(ui.Start).Role(ui.RoleProgress).Range(0, 100, float64(pct))
-	shown := root.AnimateTo("pct", pct, progressMove) / 100
-	track := tk.FillTertiary
+	color := ui.NewMemo(func() s.Color { return fill(theme.Of()) })
+	root := ui.Row().Role(ui.RoleProgress).Range(0, 100, func() float64 {
+		return float64(pct())
+	})
+	root.Style(
+		s.Width(d),
+		s.Height(d),
+		s.Align(s.Center),
+		s.Justify(s.Center),
+		s.NoShrink(true),
+		s.AlignSelf(s.Start),
+		theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }),
+	)
 	root.Draw(func(pt *ui.Painter, r ui.Rect) {
+		tk := theme.TokensFor(pt.Theme())
+		frac := shown.Peek() / 100
 		cx, cy, rad := r.X+r.W/2, r.Y+r.H/2, d/2-stroke
 		var ring ui.Path
-		pt.StrokePath(ring.Circle(cx, cy, rad), stroke, track)
-		if shown <= 0 {
+		pt.StrokePath(ring.Circle(cx, cy, rad), stroke, tk.FillTertiary)
+		if frac <= 0 {
 			return
 		}
+		tint := color.Peek()
 		var arc ui.Path
-		steps := max(2, int(96*shown))
+		steps := max(2, int(96*frac))
 		for i := 0; i <= steps; i++ {
-			a := float64(shown) * 2 * math.Pi * float64(i) / float64(steps)
+			a := float64(frac) * 2 * math.Pi * float64(i) / float64(steps)
 			x, y := cx+rad*float32(math.Sin(a)), cy-rad*float32(math.Cos(a))
 			if i == 0 {
 				arc.MoveTo(x, y)
@@ -180,14 +308,83 @@ func progressCircle(c *ui.Context, tk *theme.Tokens, pct float32, fill ui.Color,
 				arc.LineTo(x, y)
 			}
 		}
-		pt.StrokePath(arc.Cap(ui.RoundCap), stroke, fill)
+		pt.StrokePath(arc.Cap(ui.RoundCap), stroke, tint)
+	})
+	ui.Effect(func() {
+		_ = shown.Get()
+		_ = color.Get()
+		root.Repaint()
 	})
 	if p.ShowInfo && d >= 40 {
 		font := float32(12)
 		if d >= 72 {
 			font = 17
 		}
-		root.FontSize(font).TextColor(tk.Text).Children(func() { info(font + 2) })
+		root.Style(s.FontSize(font))
+		root.Children(func() {
+			ui.Show(func() bool {
+				st := p.Status
+				if p.StatusSource != nil {
+					st = p.StatusSource()
+				}
+				return st == ProgressSuccess || st == ProgressException
+			}, func() {
+				ui.Icon(func() *ui.SVG {
+					if statusOf(p) == ProgressSuccess {
+						return lucide.Check()
+					}
+					return lucide.X()
+				}).Style(s.FontSize(font+2), theme.Style(func(tk *theme.Tokens) s.Attr {
+					return s.TextColor(fill(tk))
+				}))
+			}, func() {
+				ui.Text(func() string {
+					text := strconv.FormatFloat(float64(pct()), 'f', -1, 32) + "%"
+					if p.Format != nil {
+						text = p.Format(pct())
+					}
+					return text
+				}).Style(s.SingleLine(true), s.FontFeatures("tnum"))
+			})
+		})
 	}
 	return root
+}
+
+func statusOf(p ProgressProps) ProgressStatus {
+	if p.StatusSource != nil {
+		return p.StatusSource()
+	}
+	return p.Status
+}
+
+// float32Value reads any ui.FloatValue, a named number type included, each time it is called, and
+// reports whether it changes.
+func float32Value[V ui.FloatValue](v V) (func() float32, bool) {
+	switch x := any(v).(type) {
+	case float32:
+		return func() float32 { return x }, false
+	case float64:
+		return func() float32 { return float32(x) }, false
+	case int:
+		return func() float32 { return float32(x) }, false
+	case func() float64:
+		return func() float32 { return float32(x()) }, true
+	case *ui.Signal[float64]:
+		return func() float32 { return float32(x.Get()) }, true
+	case *ui.Memo[float64]:
+		return func() float32 { return float32(x.Get()) }, true
+	case *ui.Async[float64]:
+		return func() float32 { return float32(x.Get()) }, true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Float32, reflect.Float64:
+		f := float32(rv.Float())
+		return func() float32 { return f }, false
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		n := float32(rv.Int())
+		return func() float32 { return n }, false
+	}
+	panic("feedback: Progress takes a number")
 }

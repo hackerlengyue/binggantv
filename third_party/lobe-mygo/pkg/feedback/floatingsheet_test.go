@@ -4,39 +4,45 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
 type sheetApp struct {
-	open    bool
+	open    *ui.Signal[bool]
 	p       FloatingSheetProps
 	snapped []float32
 }
 
-func sheetTester(a *sheetApp) *ui.Tester {
+func newSheetApp(open bool) *sheetApp {
+	return &sheetApp{open: ui.NewSignal(open)}
+}
+
+func sheetTester(t *testing.T, a *sheetApp) *ui.Tester {
+	t.Helper()
 	if a.p.Title == "" {
 		a.p.Title = "Notes"
 	}
 	a.p.OnSnapPointChange = func(v float32) { a.snapped = append(a.snapped, v) }
-	return ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Size(600, 500).Children(func() {
-			page := ui.Box(c).Label("page")
+	return testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Width(600), s.Height(500)).Children(func() {
+			page := ui.Box().Label("page")
 			if a.p.Inline {
-				page.Grow(1)
+				page.Style(s.Grow(1))
 			} else {
-				page.Fill()
+				page.Style(s.Width(s.Fill), s.Height(s.Fill))
 			}
-			FloatingSheet(c, &a.open, a.p, func() { ui.Text(c, "Sheet body") }).Label("sheet")
+			FloatingSheet(a.open, a.p, func() { ui.Text("Sheet body") }).Label("sheet")
 		})
 	}, 700, 600)
 }
 
 func sheetBounds(t *testing.T, tt *ui.Tester) ui.Rect {
 	t.Helper()
-	info, ok := tt.Access("sheet")
+	info, ok := tt.AccessNamed("sheet")
 	if !ok {
 		t.Fatal("no sheet")
 	}
@@ -44,18 +50,20 @@ func sheetBounds(t *testing.T, tt *ui.Tester) ui.Rect {
 }
 
 func sheetDrag(tt *ui.Tester, x, y0, y1 float32, steps int, step time.Duration) {
-	tt.Press(x, y0)
+	tt.Press(ui.Point{X: x, Y: y0}, 0)
 	for i := 1; i <= steps; i++ {
-		tt.Move(x, y0+(y1-y0)*float32(i)/float32(steps))
-		tt.Advance(step)
+		tt.MoveTo(ui.Point{X: x, Y: y0 + (y1-y0)*float32(i)/float32(steps)})
+		if step > 0 {
+			tt.Advance(step)
+		}
 	}
-	tt.Release(x, y1)
+	tt.Release(ui.Point{X: x, Y: y1})
 	settle(tt)
 }
 
 func TestFloatingSheetRestsAtTheBottom(t *testing.T) {
-	a := &sheetApp{open: true}
-	tt := sheetTester(a)
+	a := newSheetApp(true)
+	tt := sheetTester(t, a)
 	settle(tt)
 	r := sheetBounds(t, tt)
 	if r.X != 0 || r.W != 600 || r.H != 200 || r.Y+r.H != 500 {
@@ -87,8 +95,9 @@ func TestFloatingSheetHeights(t *testing.T) {
 		{FloatingSheetProps{MinHeight: 120}, 120},
 		{FloatingSheetProps{RestingHeight: 0.95, MaxHeight: 300}, 300},
 	} {
-		a := &sheetApp{open: true, p: cs.p}
-		tt := sheetTester(a)
+		a := newSheetApp(true)
+		a.p = cs.p
+		tt := sheetTester(t, a)
 		settle(tt)
 		if r := sheetBounds(t, tt); r.H != cs.want {
 			t.Errorf("%+v: height %v, want %v", cs.p, r.H, cs.want)
@@ -97,13 +106,13 @@ func TestFloatingSheetHeights(t *testing.T) {
 }
 
 func TestFloatingSheetOpensAndClosesByHeight(t *testing.T) {
-	a := &sheetApp{}
-	tt := sheetTester(a)
+	a := newSheetApp(false)
+	tt := sheetTester(t, a)
 	settle(tt)
 	if tt.HasText("Sheet body") {
 		t.Error("closed sheet shows its body")
 	}
-	a.open = true
+	a.open.Set(true)
 	tt.Frame()
 	tt.Advance(60 * time.Millisecond)
 	tt.Frame()
@@ -111,7 +120,7 @@ func TestFloatingSheetOpensAndClosesByHeight(t *testing.T) {
 		t.Errorf("opening: height %v, want growing toward 200", r.H)
 	}
 	settle(tt)
-	a.open = false
+	a.open.Set(false)
 	settle(tt)
 	if tt.HasText("Sheet body") {
 		t.Error("closed sheet still shows its body")
@@ -119,8 +128,8 @@ func TestFloatingSheetOpensAndClosesByHeight(t *testing.T) {
 }
 
 func TestFloatingSheetDragResizesAndDismisses(t *testing.T) {
-	a := &sheetApp{open: true}
-	tt := sheetTester(a)
+	a := newSheetApp(true)
+	tt := sheetTester(t, a)
 	settle(tt)
 	sheetDrag(tt, 300, 312, 212, 10, 30*time.Millisecond)
 	if r := sheetBounds(t, tt); r.H != 300 {
@@ -131,26 +140,28 @@ func TestFloatingSheetDragResizesAndDismisses(t *testing.T) {
 		t.Errorf("dragged past the max: height %v, want 400", r.H)
 	}
 	sheetDrag(tt, 300, 112, 330, 10, 30*time.Millisecond)
-	if r := sheetBounds(t, tt); r.H != 200 || !a.open {
-		t.Errorf("dragged under the min: height %v, open %v, want back at 200", r.H, a.open)
+	if r := sheetBounds(t, tt); r.H != 200 || !a.open.Peek() {
+		t.Errorf("dragged under the min: height %v, open %v, want back at 200", r.H, a.open.Peek())
 	}
 	sheetDrag(tt, 300, 312, 480, 10, 30*time.Millisecond)
-	if a.open {
+	if a.open.Peek() {
 		t.Error("dragged under a quarter of the min: still open")
 	}
 
-	a = &sheetApp{open: true, p: FloatingSheetProps{NoDismiss: true}}
-	tt = sheetTester(a)
+	a = newSheetApp(true)
+	a.p = FloatingSheetProps{NoDismiss: true}
+	tt = sheetTester(t, a)
 	settle(tt)
 	sheetDrag(tt, 300, 312, 480, 10, 30*time.Millisecond)
-	if r := sheetBounds(t, tt); !a.open || r.H != 200 {
-		t.Errorf("NoDismiss dragged down: open %v, height %v", a.open, r.H)
+	if r := sheetBounds(t, tt); !a.open.Peek() || r.H != 200 {
+		t.Errorf("NoDismiss dragged down: open %v, height %v", a.open.Peek(), r.H)
 	}
 }
 
 func TestFloatingSheetSnapPoints(t *testing.T) {
-	a := &sheetApp{open: true, p: FloatingSheetProps{SnapPoints: []float32{0.4, 0.6, 0.9}}}
-	tt := sheetTester(a)
+	a := newSheetApp(true)
+	a.p = FloatingSheetProps{SnapPoints: []float32{0.4, 0.6, 0.9}}
+	tt := sheetTester(t, a)
 	settle(tt)
 	if r := sheetBounds(t, tt); r.H != 200 {
 		t.Fatalf("resting %v, want the lowest snap point 200", r.H)
@@ -162,29 +173,32 @@ func TestFloatingSheetSnapPoints(t *testing.T) {
 	if len(a.snapped) != 1 || a.snapped[0] != 0.6 {
 		t.Errorf("OnSnapPointChange got %v, want [0.6]", a.snapped)
 	}
-	sheetDrag(tt, 300, 212, 182, 2, 16*time.Millisecond)
+	sheetDrag(tt, 300, 212, 182, 2, 0)
 	if r := sheetBounds(t, tt); r.H != 400 {
 		t.Errorf("flung up 30: height %v, want the next snap point 400", r.H)
 	}
-	sheetDrag(tt, 300, 112, 142, 2, 16*time.Millisecond)
-	sheetDrag(tt, 300, 212, 242, 2, 16*time.Millisecond)
+	sheetDrag(tt, 300, 112, 142, 2, 0)
+	sheetDrag(tt, 300, 212, 242, 2, 0)
 	if r := sheetBounds(t, tt); r.H != 200 {
 		t.Errorf("flung down twice: height %v, want 200", r.H)
 	}
-	sheetDrag(tt, 300, 312, 342, 2, 16*time.Millisecond)
-	if a.open {
+	sheetDrag(tt, 300, 312, 342, 2, 0)
+	if a.open.Peek() {
 		t.Error("flung down from the lowest snap point: still open")
 	}
 }
 
 func TestFloatingSheetActiveSnapPoint(t *testing.T) {
-	a := &sheetApp{open: true, p: FloatingSheetProps{SnapPoints: []float32{0.4, 0.6}, ActiveSnapPoint: 0.6}}
-	tt := sheetTester(a)
+	a := newSheetApp(true)
+	a.p = FloatingSheetProps{SnapPoints: []float32{0.4, 0.6}, ActiveSnapPoint: 0.6}
+	tt := sheetTester(t, a)
 	settle(tt)
 	if r := sheetBounds(t, tt); r.H != 300 {
 		t.Errorf("ActiveSnapPoint 0.6: height %v, want 300", r.H)
 	}
-	a.p.ActiveSnapPoint = 0.4
+	a = newSheetApp(true)
+	a.p = FloatingSheetProps{SnapPoints: []float32{0.4, 0.6}, ActiveSnapPoint: 0.4}
+	tt = sheetTester(t, a)
 	settle(tt)
 	if r := sheetBounds(t, tt); r.H != 200 {
 		t.Errorf("ActiveSnapPoint 0.4: height %v, want 200", r.H)
@@ -193,16 +207,14 @@ func TestFloatingSheetActiveSnapPoint(t *testing.T) {
 
 func TestFloatingSheetHeaderActionsDoNotDrag(t *testing.T) {
 	clicks := 0
-	a := &sheetApp{open: true}
-	tt := ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Size(600, 500).Children(func() {
-			ui.Box(c).Fill()
-			FloatingSheet(c, &a.open, FloatingSheetProps{Title: "Notes", HeaderActions: func() {
-				ui.Box(c).Size(24, 24).Label("Tag")
-				if ui.ButtonBase(c).Label("Pin").Size(24, 24).Clicked() {
-					clicks++
-				}
+	a := newSheetApp(true)
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Width(600), s.Height(500)).Children(func() {
+			ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill))
+			FloatingSheet(a.open, FloatingSheetProps{Title: "Notes", HeaderActions: func() {
+				ui.Box().Label("Tag").Style(s.Width(24), s.Height(24))
+				ui.ButtonBase().Label("Pin").Style(s.Width(24), s.Height(24)).OnClick(func() { clicks++ })
 			}}, func() {}).Label("sheet")
 		})
 	}, 700, 600)
@@ -216,7 +228,7 @@ func TestFloatingSheetHeaderActionsDoNotDrag(t *testing.T) {
 	if r := sheetBounds(t, tt); r.H != 200 {
 		t.Errorf("dragging from an action resized the sheet to %v", r.H)
 	}
-	tag, _ := tt.Access("Tag")
+	tag, _ := tt.AccessNamed("Tag")
 	sheetDrag(tt, tag.Bounds.X+12, tag.Bounds.Y+12, tag.Bounds.Y-88, 10, 30*time.Millisecond)
 	if r := sheetBounds(t, tt); r.H != 200 {
 		t.Errorf("dragging from a plain action resized the sheet to %v", r.H)
@@ -224,16 +236,17 @@ func TestFloatingSheetHeaderActionsDoNotDrag(t *testing.T) {
 }
 
 func TestFloatingSheetInlineOverlapsUpward(t *testing.T) {
-	a := &sheetApp{open: true, p: FloatingSheetProps{Inline: true}}
-	tt := sheetTester(a)
+	a := newSheetApp(true)
+	a.p = FloatingSheetProps{Inline: true}
+	tt := sheetTester(t, a)
 	settle(tt)
-	page, _ := tt.Access("page")
+	page, _ := tt.AccessNamed("page")
 	if page.Bounds.H != 300 {
 		t.Errorf("inline: page %v tall, want the room the sheet leaves", page.Bounds.H)
 	}
 	sheetDrag(tt, 300, 312, 212, 10, 30*time.Millisecond)
 	r := sheetBounds(t, tt)
-	page, _ = tt.Access("page")
+	page, _ = tt.AccessNamed("page")
 	if r.H != 300 || r.Y+r.H != 500 || page.Bounds.H != 300 {
 		t.Errorf("inline dragged up: sheet %+v, page %v tall, want the sheet over the page", r, page.Bounds.H)
 	}
@@ -241,8 +254,9 @@ func TestFloatingSheetInlineOverlapsUpward(t *testing.T) {
 
 func TestFloatingSheetVariants(t *testing.T) {
 	tk := theme.Light()
-	a := &sheetApp{open: true, p: FloatingSheetProps{Embedded: true}}
-	tt := sheetTester(a)
+	a := newSheetApp(true)
+	a.p = FloatingSheetProps{Embedded: true}
+	tt := sheetTester(t, a)
 	settle(tt)
 	r := sheetBounds(t, tt)
 	if got := testkit.PixelAt(tt, 700, 300, r.Y+0.5); !testkit.Near(got, testkit.Over(tk.BgContainer, tk.BorderSecondary)) {
@@ -251,8 +265,8 @@ func TestFloatingSheetVariants(t *testing.T) {
 	if got := testkit.PixelAt(tt, 700, 300, r.Y-0.5); !testkit.Near(got, tk.BgLayout) {
 		t.Errorf("above the embedded sheet %+v, want no shadow", got)
 	}
-	a = &sheetApp{open: true}
-	tt = sheetTester(a)
+	a = newSheetApp(true)
+	tt = sheetTester(t, a)
 	settle(tt)
 	if got := testkit.PixelAt(tt, 700, 300, r.Y-0.5); testkit.Near(got, tk.BgLayout) {
 		t.Error("above the elevated sheet: want its shadow")
@@ -260,8 +274,9 @@ func TestFloatingSheetVariants(t *testing.T) {
 }
 
 func TestFloatingSheetRestsAtTheLowestSnapPoint(t *testing.T) {
-	a := &sheetApp{open: true, p: FloatingSheetProps{SnapPoints: []float32{0.7, 0.5}}}
-	tt := sheetTester(a)
+	a := newSheetApp(true)
+	a.p = FloatingSheetProps{SnapPoints: []float32{0.7, 0.5}}
+	tt := sheetTester(t, a)
 	settle(tt)
 	if r := sheetBounds(t, tt); r.H != 250 {
 		t.Errorf("resting %v, want the lowest snap point 250", r.H)
@@ -269,38 +284,38 @@ func TestFloatingSheetRestsAtTheLowestSnapPoint(t *testing.T) {
 }
 
 func TestFloatingSheetDragStopsAtTheMax(t *testing.T) {
-	a := &sheetApp{open: true}
-	tt := sheetTester(a)
+	a := newSheetApp(true)
+	tt := sheetTester(t, a)
 	settle(tt)
-	tt.Press(300, 312)
+	tt.Press(ui.Point{X: 300, Y: 312}, 0)
 	for i := 1; i <= 10; i++ {
-		tt.Move(300, 312-30*float32(i))
+		tt.MoveTo(ui.Point{X: 300, Y: 312 - 30*float32(i)})
 		tt.Advance(16 * time.Millisecond)
 	}
 	tt.Frame()
 	if r := sheetBounds(t, tt); r.H != 400 {
 		t.Errorf("held 300 up: height %v, want stopped at 400", r.H)
 	}
-	tt.Release(300, 12)
+	tt.Release(ui.Point{X: 300, Y: 12})
 }
 
 func TestFloatingSheetShowsWhenOpenFromTheStart(t *testing.T) {
-	a := &sheetApp{open: true}
-	tt := sheetTester(a)
+	a := newSheetApp(true)
+	tt := sheetTester(t, a)
 	if r := sheetBounds(t, tt); r.H != 200 {
 		t.Errorf("height %v without any input, want 200", r.H)
 	}
 }
 
 func TestFloatingSheetSettlesAfterReleaseWithoutMoreInput(t *testing.T) {
-	a := &sheetApp{open: true}
-	tt := sheetTester(a)
-	tt.Press(300, 312)
+	a := newSheetApp(true)
+	tt := sheetTester(t, a)
+	tt.Press(ui.Point{X: 300, Y: 312}, 0)
 	for _, y := range []float32{332, 352, 372, 392} {
-		tt.Move(300, y)
+		tt.MoveTo(ui.Point{X: 300, Y: y})
 		tt.Advance(50 * time.Millisecond)
 	}
-	tt.Release(300, 392)
+	tt.Release(ui.Point{X: 300, Y: 392})
 	tt.Advance(time.Second)
 	if r := sheetBounds(t, tt); r.H != 200 {
 		t.Errorf("released under the min: height %v a second later, want back at 200", r.H)

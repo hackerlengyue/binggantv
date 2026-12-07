@@ -3,6 +3,7 @@ package feedback
 import (
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/l10n"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
@@ -40,15 +41,21 @@ type ToastProps struct {
 	OnAction func()
 }
 
-// ShowToast shows a toast in the ToastHost and returns its ID.
-func ShowToast(c *ui.Context, o ToastProps) string {
+// ShowToast shows a toast in the ToastHost and returns its ID. Call it from a handler, or from a
+// Watch's apply; a view body runs once and is not the place for it.
+func ShowToast(o ToastProps) string {
 	timeout := o.Timeout
 	if timeout == 0 {
 		timeout = 5 * time.Second
 	}
-	return c.AddToast(ui.Toast{
-		ID: o.ID, Title: o.Title, Description: o.Description, Type: toastTypeNames[o.Type],
-		Timeout: timeout, Action: o.Action, OnAction: o.OnAction,
+	return ui.Current().AddToast(ui.Toast{
+		ID:          o.ID,
+		Title:       o.Title,
+		Description: o.Description,
+		Type:        toastTypeNames[o.Type],
+		Timeout:     timeout,
+		Action:      o.Action,
+		OnAction:    o.OnAction,
 	})
 }
 
@@ -71,186 +78,162 @@ type ToastHostProps struct {
 const (
 	toastWidth = 360
 	toastGap   = 12
-	toastPeek  = 12
 )
 
-var (
-	toastStack = ui.Animation{Duration: 400 * time.Millisecond, Ease: motion.ToastEase}
-	toastFade  = ui.Animation{Duration: 200 * time.Millisecond, Ease: motion.EaseOut}
-	toastSize  = ui.Animation{Duration: 150 * time.Millisecond, Ease: motion.CSSEase}
-)
-
-// ToastHost shows the toasts ShowToast adds; call it once in the view. The newest shows in front
-// with the older ones peeking behind it, and the pointer resting on them spreads them out.
-func ToastHost(c *ui.Context, p ToastHostProps) ui.Element {
-	tk := theme.TokensOf(c)
+// ToastHost shows the toasts ShowToast adds; call it once in the view. The newest shows last,
+// nearest the corner, and the pointer resting on them stops their time.
+func ToastHost(p ToastHostProps) ui.Element {
 	top := p.Placement >= ToastTopRight
-	return ui.ToastViewportBase(c, func(viewport ui.Element, toasts []ui.Toast) {
-		viewport.Padding(16)
+	ui.ToastViewportBase(func(v ui.Element) {
+		v.Style(s.Position(s.Absolute), s.Padding(16), s.Gap(toastGap))
 		switch p.Placement {
 		case ToastBottomLeft, ToastTopLeft:
-			viewport.AlignItems(ui.Start)
+			v.Style(s.Left(0), s.Align(s.Start))
 		case ToastBottom, ToastTop:
-			viewport.AlignItems(ui.Center)
+			v.Style(s.Left(0), s.Right(0), s.Align(s.Center))
 		default:
-			viewport.AlignItems(ui.End)
+			v.Style(s.Right(0), s.Align(s.End))
 		}
 		if top {
-			viewport.Justify(ui.Start)
+			v.Style(s.Top(0))
 		} else {
-			viewport.Justify(ui.End)
+			v.Style(s.Bottom(0))
 		}
-
-		stack := ui.Box(c).Width(toastWidth).MaxWidthPercent(100)
-		heights := *ui.Local(stack, "heights", func() map[string]float32 { return map[string]float32{} })
-		expanded := stack.Hovered()
-		n := len(toasts)
-		front := float32(0)
-		if n > 0 {
-			front = heights[toasts[n-1].ID]
-		}
-		total := front + toastPeek*float32(max(n-1, 0))
-		if expanded {
-			total = 0
-			for _, t := range toasts {
-				total += heights[t.ID]
-			}
-			total += toastGap * float32(max(n-1, 0))
-		}
-		stack.Height(total)
-
-		layouts := make([]toastLayout, n)
-		offset := float32(0)
-		for k := n - 1; k >= 0; k-- {
-			depth := n - 1 - k
-			scale := 1 - 0.05*float32(depth)
-			l := toastLayout{depth: depth, y: float32(depth)*toastPeek + (1-scale)*front, scale: scale,
-				collapsed: !expanded && depth > 0, front: front, top: top}
-			if expanded {
-				l.y, l.scale = offset, 1
-			}
-			offset += heights[toasts[k].ID] + toastGap
-			layouts[k] = l
-		}
-		stack.Children(func() {
-			for k, t := range toasts {
-				toast(c, tk, t, heights, layouts[k])
-			}
-		})
+	}, func(t ui.ToastParts) {
+		toast(t, top)
 	})
+	holder := ui.Box().IgnoreInput(true)
+	holder.Style(s.Width(0), s.Height(0))
+	return holder
 }
 
-type toastLayout struct {
-	depth           int
-	y, scale, front float32
-	collapsed, top  bool
-}
-
-// The stack moves its toasts with transforms of their own; their Transition plays only their Enter
-// and Exit, as a layout move animated too would drag the front toast along while the stack resizes.
-func toast(c *ui.Context, tk *theme.Tokens, t ui.Toast, heights map[string]float32, l toastLayout) {
-	parts := ui.ToastBase(c, t)
-	root := parts.Root.Absolute().Left(0).Right(0).Radius(tk.BorderRadiusLG).Clip().
-		Background(tk.BgElevated).TextColor(tk.Text).FontSize(14)
-	tk.Elevate(root, theme.BoxShadowSecondary)
-	enter := motion.Toast(motion.Bottom)
-	y := -l.y
-	if l.top {
-		enter = motion.Toast(motion.Top)
-		root.Top(0).TransformOrigin(0.5, 0)
-		y = l.y
-	} else {
-		root.Bottom(0).TransformOrigin(0.5, 1)
-	}
-	enter.Colors = true
-	root.Transition(enter)
-	height := heights[t.ID]
-	if l.collapsed && l.front > 0 {
-		height = l.front
-	}
-	if height > 0 {
-		root.Height(root.AnimateTo("height", height, toastSize))
-	}
-	root.Translate(0, root.AnimateTo("y", y, toastStack))
-	scale := root.AnimateTo("scale", l.scale, toastStack)
-	root.Scale(scale, scale)
-
-	shown := float32(1)
-	if l.collapsed {
-		shown = 0
-	}
-	var body ui.Element
+// toast builds one of ToastHost's toasts.
+func toast(t ui.ToastParts, top bool) {
+	root := t.Root
+	root.Style(
+		s.Width(toastWidth),
+		s.MaxWidth(s.Percent(100)),
+		s.NoShrink(true),
+		s.Overflow(s.Clip),
+		s.FontSize(14),
+		motion.Toast(toastSide(top)).Attr(),
+		theme.Style(func(tk *theme.Tokens) s.Attr {
+			return s.Of(
+				s.Radius(tk.BorderRadiusLG),
+				s.Background(tk.BgElevated),
+				s.TextColor(tk.Text),
+			)
+		}),
+	)
+	theme.Elevate(root, theme.BoxShadowSecondary)
 	root.Children(func() {
-		body = ui.Row(c).Gap(12).Padding(12, 16).AlignItems(ui.Start).Shrink(0).
-			Opacity(root.AnimateTo("content", shown, toastFade))
-		body.Children(func() {
-			icon, color := toastIcon(tk, t.Type)
-			ui.Row(c).Height(21).AlignItems(ui.Center).Shrink(0).Children(func() {
-				ui.Icon(c, icon()).FontSize(18).TextColor(color)
+		ui.Row().Style(s.Gap(12), s.Padding(12, 16), s.Align(s.Start), s.NoShrink(true)).Children(func() {
+			ui.Row().Style(s.Height(21), s.Align(s.Center), s.NoShrink(true)).Children(func() {
+				ui.Icon(toastGlyph(t.Type)).Style(
+					s.FontSize(18),
+					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(toastTone(tk, t.Type)) }),
+				)
 			})
-			ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-				ui.Row(c).Gap(8).AlignItems(ui.Start).Children(func() {
+			ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+				ui.Row().Style(s.Gap(8), s.Align(s.Start)).Children(func() {
 					switch {
 					case t.Title != "":
-						ui.Text(c, t.Title).FontWeight(500).LineHeight(1.5).Grow(1)
+						ui.Text(t.Title).Style(s.FontWeight(s.Medium), s.LineHeight(1.5), s.Grow(1))
 					default:
-						ui.Text(c, t.Description).LineHeight(1.5).Grow(1)
+						ui.Text(t.Description).Style(s.LineHeight(1.5), s.Grow(1))
 					}
-					toastClose(c, tk, parts.CloseButton())
+					close := t.CloseButton()
+					close.Label(l10n.Text("close"))
+					close.Style(
+						s.Width(20),
+						s.Height(20),
+						s.NoShrink(true),
+						s.Margin(1, 0, 0, 0),
+						s.Cursor(s.CursorPointer),
+						dialogCloseTransition,
+						theme.Style(func(tk *theme.Tokens) s.Attr {
+							return s.Of(
+								s.Radius(tk.BorderRadiusSM),
+								s.TextColor(tk.TextSecondary),
+								s.Hover(s.Background(tk.FillSecondary), s.TextColor(tk.Text)),
+							)
+						}),
+					)
+					close.Children(func() { ui.Icon(lucide.X()).Style(s.FontSize(14)) })
 				})
 				if t.Title != "" && t.Description != "" {
-					ui.Text(c, t.Description).FontSize(13).LineHeight(1.5).TextColor(tk.TextSecondary).Margin(4, 0, 0, 0)
+					ui.Text(t.Description).Style(
+						s.FontSize(13),
+						s.LineHeight(1.5),
+						s.Margin(4, 0, 0, 0),
+						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }),
+					)
 				}
 				if t.Action != "" {
-					ui.Row(c).Justify(ui.End).Margin(8, 0, 0, 0).Children(func() {
-						toastAction(c, tk, parts.ActionButton(), t.Action)
+					ui.Row().Style(s.Justify(s.End), s.Margin(8, 0, 0, 0)).Children(func() {
+						action := t.ActionButton()
+						action.Style(
+							s.Height(28),
+							s.PaddingX(12),
+							s.FontSize(12),
+							s.FontWeight(s.Medium),
+							s.Cursor(s.CursorPointer),
+							dialogCloseTransition,
+							theme.Style(func(tk *theme.Tokens) s.Attr {
+								return s.Of(
+									s.Radius(tk.BorderRadiusSM),
+									s.Background(tk.Primary),
+									s.TextColor(tk.PrimaryForeground),
+									s.Hover(s.Background(tk.PrimaryHover)),
+									s.Pressed(s.Background(tk.PrimaryActive)),
+								)
+							}),
+						)
+						action.Children(func() {
+							ui.Text(t.Action).Style(s.SingleLine(true))
+						})
 					})
 				}
 			})
 		})
 	})
-	if h := body.Bounds().H; h > 0 && h != heights[t.ID] {
-		heights[t.ID] = h
-		c.Invalidate()
-	}
 }
 
-func toastIcon(tk *theme.Tokens, typ string) (func() *ui.SVG, ui.Color) {
+func toastSide(top bool) motion.Side {
+	if top {
+		return motion.Top
+	}
+	return motion.Bottom
+}
+
+func toastGlyph(typ string) *ui.SVG {
 	switch typ {
 	case "info":
-		return lucide.Info, tk.Info
+		return lucide.Info()
 	case "success":
-		return lucide.CircleCheck, tk.Success
+		return lucide.CircleCheck()
 	case "warning":
-		return lucide.TriangleAlert, tk.Warning
+		return lucide.TriangleAlert()
 	case "error":
-		return lucide.CircleX, tk.Error
+		return lucide.CircleX()
 	case "loading":
-		return lucide.LoaderCircle, tk.TextSecondary
+		return lucide.LoaderCircle()
 	}
-	return lucide.Info, tk.Text
+	return lucide.Info()
 }
 
-func toastClose(c *ui.Context, tk *theme.Tokens, b ui.Element) {
-	b.Label(l10n.Text(c, "close")).Size(20, 20).Radius(tk.BorderRadiusSM).Shrink(0).Margin(1, 0, 0, 0).
-		Cursor(ui.CursorPointer).Transition(dialogCloseTransition)
-	if b.Hovered() {
-		b.Background(tk.FillSecondary).TextColor(tk.Text)
-	} else {
-		b.TextColor(tk.TextSecondary)
+func toastTone(tk *theme.Tokens, typ string) s.Color {
+	switch typ {
+	case "info":
+		return tk.Info
+	case "success":
+		return tk.Success
+	case "warning":
+		return tk.Warning
+	case "error":
+		return tk.Error
+	case "loading":
+		return tk.TextSecondary
 	}
-	b.Children(func() { ui.Icon(c, lucide.X()).FontSize(14) })
-}
-
-func toastAction(c *ui.Context, tk *theme.Tokens, b ui.Element, label string) {
-	bg := tk.Primary
-	switch {
-	case b.Pressed():
-		bg = tk.PrimaryActive
-	case b.Hovered():
-		bg = tk.PrimaryHover
-	}
-	b.Height(28).PaddingX(12).Radius(tk.BorderRadiusSM).Background(bg).TextColor(tk.PrimaryForeground).
-		FontSize(12).FontWeight(500).Cursor(ui.CursorPointer).Transition(dialogCloseTransition)
-	b.Children(func() { ui.Text(c, label).SingleLine() })
+	return tk.Text
 }

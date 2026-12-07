@@ -5,6 +5,7 @@ import (
 	"slices"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
@@ -44,13 +45,11 @@ type FloatingSheetProps struct {
 	Width float32
 }
 
-type sheetState struct {
-	probed, measured     bool
-	wasOpen              bool
-	height, lastResting  float32
-	pressing, fromAction bool
-	startH, dist, dragH  float32
-	startT               time.Time
+type sheetDragState struct {
+	pressing     bool
+	startH, dist float32
+	startY       float32
+	startT       time.Time
 }
 
 const (
@@ -87,6 +86,7 @@ func sheetSizesOf(p FloatingSheetProps, container float32) sheetSizes {
 	slices.Sort(s.snaps)
 	switch {
 	case container <= 0:
+		s.resting = s.base
 	case len(s.snaps) > 0 && p.ActiveSnapPoint > 0:
 		s.resting = clampFloat(resolve(p.ActiveSnapPoint), s.minH, s.maxH)
 	case len(s.snaps) > 0:
@@ -156,122 +156,165 @@ func (s sheetSizes) release(start, dist, velocity float32, p FloatingSheetProps)
 	return s.snaps[s.closest(h)]
 }
 
-// FloatingSheet is a bottom sheet inside its container, open while *open is true: its header
+// FloatingSheet is a bottom sheet inside its container, open while open is true: its header
 // drags it taller or shorter, to its SnapPoints when given, and down to close.
-func FloatingSheet(c *ui.Context, open *bool, p FloatingSheetProps, content func()) ui.Element {
-	tk := theme.TokensOf(c)
-	probe := ui.Box(c).Absolute().Left(0).Top(0).Bottom(0).Width(0).IgnoreInput(true)
-	st := ui.Local(probe, "sheet", func() sheetState { return sheetState{} })
-	container := probe.LayoutBounds().H
-	sz := sheetSizesOf(p, container)
+func FloatingSheet(open *ui.Signal[bool], p FloatingSheetProps, content func()) ui.Element {
+	if open == nil {
+		return ui.Box()
+	}
+	probe := ui.Box().IgnoreInput(true)
+	probe.Style(s.Position(s.Absolute), s.Left(0), s.Top(0), s.Bottom(0), s.Width(1))
+	probeSize := probe.Size()
+	container := ui.NewMemo(func() float32 { return probeSize.Get().Height })
+	sizes := func() sheetSizes { return sheetSizesOf(p, container.Get()) }
 
-	if !st.probed || (container > 0 && !st.measured) {
-		st.probed, st.measured = true, container > 0
-		c.Invalidate()
+	initial := float32(0)
+	if open.Peek() {
+		initial = sheetSizesOf(p, container.Peek()).resting
 	}
-	switch {
-	case *open && !st.wasOpen:
-		st.height = sz.resting
-	case !*open && st.wasOpen:
-		st.height = 0
-	case *open && !st.pressing && sz.resting != st.lastResting:
-		st.height = sz.resting
-	}
-	jump := *open && st.wasOpen && st.lastResting == 0 && sz.resting > 0
-	st.wasOpen, st.lastResting = *open, sz.resting
+	shown := ui.NewAnimated(initial, sheetMotion)
+	pressing := ui.NewSignal(false)
+	st := &sheetDragState{}
+	ui.Watch(open.Get, func(is, was bool) {
+		if is {
+			shown.Set(sizes().resting)
+		} else {
+			shown.Set(0)
+		}
+	})
+	ui.Watch(func() float32 {
+		if !open.Get() {
+			return 0
+		}
+		return sizes().resting
+	}, func(rest, prev float32) {
+		if rest > 0 && rest != prev && !pressing.Peek() && open.Peek() {
+			shown.Set(rest)
+		}
+	})
 
-	root := ui.Column(c).Clip().Background(tk.BgContainer).TextColor(tk.Text).FontSize(tk.FontSize)
-	var shown float32
-	switch {
-	case st.pressing:
-		shown = root.Jump("height", st.dragH)
-	case jump:
-		shown = root.Jump("height", st.height)
-	default:
-		shown = root.AnimateTo("height", st.height, sheetMotion)
-	}
+	root := ui.Column()
+	root.Style(
+		s.Overflow(s.Clip),
+		theme.Style(func(tk *theme.Tokens) s.Attr {
+			return s.Of(
+				s.Background(tk.BgContainer),
+				s.TextColor(tk.Text),
+				s.FontSize(tk.FontSize),
+			)
+		}),
+	)
 	if p.Inline {
-		root.Shrink(0).Radius(12).ZIndex(1)
-		if over := shown - sz.base; over > 0 && *open {
-			root.Margin(-over, 0, 0, 0)
-		}
+		root.Style(s.NoShrink(true), s.Radius(12), s.ZIndex(1))
+		root.Style(s.Dynamic(func() s.Attr {
+			over := shown.Get() - sheetSizesOf(p, container.Get()).base
+			if over > 0 && open.Get() {
+				return s.Margin(-over, 0, 0, 0)
+			}
+			return s.Attr{}
+		}))
 	} else {
-		root.Absolute().Left(0).Bottom(0).ZIndex(10).Radius(12, 12, 0, 0)
-		if p.Width <= 0 {
-			root.Right(0)
-		}
+		root.Style(s.Position(s.Absolute), s.Left(0), s.Bottom(0), s.ZIndex(10), s.Radius(12, 12, 0, 0))
 	}
 	if p.Width > 0 {
-		root.Width(p.Width)
+		root.Style(s.Width(p.Width))
 	} else {
-		root.AlignSelf(ui.Stretch)
+		root.Style(s.AlignSelf(s.Stretch))
+		if !p.Inline {
+			root.Style(s.Right(0))
+		}
 	}
 	if p.Embedded {
-		root.Border(1, tk.BorderSecondary)
+		root.Style(s.BorderWidth(1), theme.Style(func(tk *theme.Tokens) s.Attr {
+			return s.BorderColor(tk.BorderSecondary)
+		}))
 	} else {
-		tk.Elevate(root, theme.BoxShadowSecondary)
+		theme.Elevate(root, theme.BoxShadowSecondary)
 	}
-	if !*open && shown <= 0 {
-		return root.Height(0).Hidden(true)
-	}
-	root.Height(shown)
-	return root.Children(func() {
-		sheetHeader(c, tk, st, sz, open, p)
-		ui.Scroll(c).Grow(1).Basis(0).Children(content)
+	root.Hidden(func() bool { return !open.Get() && shown.Get() <= 0 })
+	root.Style(s.Height(func() float32 { return shown.Get() }))
+
+	root.Children(func() {
+		sheetHeader(st, open, shown, container, pressing, p)
+		ui.ScrollView().Style(s.Grow(1), s.Basis(0)).Children(content)
 	})
+	return root
 }
 
-func sheetHeader(c *ui.Context, tk *theme.Tokens, st *sheetState, sz sheetSizes, open *bool, p FloatingSheetProps) {
-	header := ui.Column(c).Shrink(0).Padding(8, 16, 4, 16).AlignItems(ui.Center).Cursor(ui.CursorGrab)
-	if st.pressing {
-		header.Cursor(ui.CursorGrabbing)
-	}
-	_, dy, held := header.Dragged()
-	var actions ui.Element
-	header.Children(func() {
-		ui.Box(c).Size(32, 4).Radius(2).Margin(0, 0, 8, 0).Background(tk.BorderSecondary)
-		ui.Row(c).AlignSelf(ui.Stretch).MinHeight(24).AlignItems(ui.Center).Justify(ui.SpaceBetween).Children(func() {
-			ui.Text(c, p.Title).Grow(1).Basis(0).SingleLine()
-			if p.HeaderActions != nil {
-				actions = ui.Row(c).Shrink(0).Gap(4).AlignItems(ui.Center).Children(p.HeaderActions)
+func sheetHeader(st *sheetDragState, open *ui.Signal[bool], shown *ui.Animated, container *ui.Memo[float32], pressing *ui.Signal[bool], p FloatingSheetProps) {
+	header := ui.Column()
+	header.Style(
+		s.NoShrink(true),
+		s.Padding(8, 16, 4, 16),
+		s.Align(s.Center),
+		s.Cursor(func() s.CursorShape {
+			if pressing.Get() {
+				return s.CursorGrabbing
 			}
-		})
-	})
-	switch {
-	case held && !st.pressing && !st.fromAction:
-		if actions != (ui.Element{}) && actions.Hovered() {
-			st.fromAction = true
+			return s.CursorGrab
+		}),
+	)
+	header.OnPointer(func(ev ui.PointerEvent) {
+		if ev.Button != 0 {
 			return
 		}
-		st.pressing, st.startH, st.dist, st.startT = true, st.height, 0, c.Now()
-		fallthrough
-	case held && st.pressing:
-		st.dist -= dy
-		st.dragH = sz.drag(st.startH + st.dist)
-		c.Invalidate()
-	case !held && st.pressing:
-		st.pressing = false
-		c.Invalidate()
-		elapsed := float32(c.Now().Sub(st.startT).Milliseconds())
-		velocity := float32(0)
-		if elapsed > 0 {
-			velocity = abs32(st.dist) / elapsed
-		}
-		h := sz.release(st.startH, st.dist, velocity, p)
-		if h < 0 {
-			*open, st.height = false, 0
-			return
-		}
-		st.height = h
-		if p.OnSnapPointChange != nil {
-			for _, sp := range p.SnapPoints {
-				if sz.resolve(sp) == h || clampFloat(sz.resolve(sp), sz.minH, sz.maxH) == h {
-					p.OnSnapPointChange(sp)
-					break
+		now := ui.Current().Now()
+		switch ev.Kind {
+		case ui.PointerPress:
+			st.pressing, st.startH, st.startY, st.dist, st.startT = true, shown.Peek(), ev.Window.Y, 0, now
+			pressing.Set(true)
+		case ui.PointerMove:
+			if !st.pressing {
+				return
+			}
+			st.dist = st.startY - ev.Window.Y
+			sz := sheetSizesOf(p, container.Peek())
+			shown.Jump(sz.drag(st.startH + st.dist))
+		case ui.PointerRelease, ui.PointerCancel:
+			if !st.pressing {
+				return
+			}
+			st.pressing = false
+			pressing.Set(false)
+			sz := sheetSizesOf(p, container.Peek())
+			elapsed := float32(now.Sub(st.startT).Milliseconds())
+			velocity := float32(0)
+			if elapsed > 0 {
+				velocity = abs32(st.dist) / elapsed
+			}
+			h := sz.release(st.startH, st.dist, velocity, p)
+			if h < 0 {
+				open.Set(false)
+				shown.Set(0)
+				return
+			}
+			shown.Set(h)
+			if p.OnSnapPointChange != nil {
+				for _, sp := range p.SnapPoints {
+					if sz.resolve(sp) == h || clampFloat(sz.resolve(sp), sz.minH, sz.maxH) == h {
+						p.OnSnapPointChange(sp)
+						break
+					}
 				}
 			}
 		}
-	case !held:
-		st.fromAction = false
-	}
+	})
+	header.Children(func() {
+		ui.Box().IgnoreInput(true).Style(
+			s.Width(32),
+			s.Height(4),
+			s.Radius(2),
+			s.Margin(0, 0, 8, 0),
+			theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BorderSecondary) }),
+		)
+		ui.Row().Style(s.AlignSelf(s.Stretch), s.MinHeight(24), s.Align(s.Center), s.Justify(s.SpaceBetween)).Children(func() {
+			ui.Text(p.Title).Style(s.Grow(1), s.Basis(0), s.SingleLine(true))
+			if p.HeaderActions != nil {
+				actions := ui.Row()
+				actions.Style(s.NoShrink(true), s.Gap(4), s.Align(s.Center))
+				actions.OnPointer(func(ui.PointerEvent) {})
+				actions.Children(p.HeaderActions)
+			}
+		})
+	})
 }

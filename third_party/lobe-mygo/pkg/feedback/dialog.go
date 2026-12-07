@@ -1,64 +1,81 @@
 package feedback
 
 import (
+	"time"
+
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/internal/l10n"
+	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
+	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
-// DialogBase stops building the dialog the frame it closes, and builds the panel inside the
-// backdrop, which appears in the same frame, so neither the panel's Enter nor its Exit would play:
-// present keeps the dialog built while it leaves and animates values it jumps to their start,
-// which hold across the two builds of a frame a click makes, where a first pose would not.
-// Dialogs animate the backdrop's color, not its opacity, which the panel inside it would take too.
-type dialogState struct{ shown, closing, entered bool }
+var dialogCloseTransition = ui.Animate(&ui.Transition{
+	Animation: ui.Animation{Duration: 160 * time.Millisecond, Ease: motion.SoftEase},
+	Colors:    true,
+})
 
-type dialogMotion struct{ in, out, fade ui.Animation }
-
-func motionOf(panel ui.ElementTransition) dialogMotion {
-	b := motion.Backdrop()
-	return dialogMotion{
-		in:   ui.Animation{Duration: panel.Duration, Ease: panel.Ease},
-		out:  ui.Animation{Duration: panel.ExitDuration, Ease: panel.ExitEase},
-		fade: ui.Animation{Duration: b.Duration, Ease: b.Ease},
+// dialogShow follows open through a presence signal, so that a DialogBase keeps its panel built
+// while it animates out: open shows it at once and animates shown to 1, and open false animates
+// shown to 0 and takes present false once it settles, which closes the layer. DialogBase's own
+// Exit would not do: it unbuilds its layer before the exit tracks it starts can move.
+func dialogShow(open *ui.Signal[bool], in, out ui.Animation) (present *ui.Signal[bool], shown *ui.Animated) {
+	start := float32(0)
+	if open.Peek() {
+		start = 1
 	}
+	present = ui.NewSignal(open.Peek())
+	shown = ui.NewAnimated(start, in)
+	ui.Watch(open.Get, func(is, was bool) {
+		if is {
+			present.Set(true)
+			shown.Animate(1, in)
+		} else {
+			shown.Animate(0, out)
+		}
+	})
+	ui.Watch(shown.Settled, func(settled, _ bool) {
+		if settled && !open.Peek() {
+			present.Set(false)
+		}
+	})
+	// DialogBase's backdrop press and Escape set present to false. A dialog the caller still has
+	// open closes that way: take the caller's open false and keep the layer for its exit, which
+	// the next watch closes once shown settles.
+	ui.Watch(present.Get, func(is, was bool) {
+		if was && !is && open.Peek() {
+			open.Set(false)
+			present.Set(true)
+		}
+	})
+	return present, shown
 }
 
-// present shows a dialog while *open is true and while it animates out after: build styles the
-// backdrop and the panel from shown and dim, which go from 0 to 1 as it opens and back as it
-// closes, and builds the panel's content.
-func present(c *ui.Context, open *bool, m dialogMotion, build func(backdrop, panel ui.Element, shown, dim float32, closing bool)) {
-	st := ui.Local(ui.Box(c).Absolute().Size(0, 0), "dialog", func() dialogState { return dialogState{} })
-	if *open {
-		st.shown, st.closing = true, false
-	} else if st.shown {
-		st.closing = true
+// dialogClose makes a dialog's close button, which sets whatever its caller has it close.
+func dialogClose(glyph float32) ui.Element {
+	b := ui.ButtonBase().Label(l10n.Text("close"))
+	b.Style(
+		s.Width(32),
+		s.Height(32),
+		s.Radius(8),
+		s.Cursor(s.CursorPointer),
+		dialogCloseTransition,
+		theme.Style(func(tk *theme.Tokens) s.Attr {
+			return s.Of(
+				s.TextColor(tk.TextTertiary),
+				s.Hover(s.Background(tk.FillSecondary), s.TextColor(tk.Text)),
+			)
+		}),
+	)
+	b.Children(func() { ui.Icon(lucide.X()).Style(s.FontSize(glyph)) })
+	return b
+}
+
+// textOr returns v, or fallback when v is empty.
+func textOr(v, fallback string) string {
+	if v == "" {
+		return fallback
 	}
-	if !st.shown {
-		return
-	}
-	gone := false
-	ui.DialogBase(c, &st.shown, func(backdrop, panel ui.Element) {
-		if !st.entered {
-			st.entered = true
-			panel.Jump("shown", 0)
-			backdrop.Jump("dim", 0)
-		}
-		target, anim := float32(1), m.in
-		if st.closing {
-			target, anim = 0, m.out
-			backdrop.IgnoreInput(true)
-		}
-		shown := panel.AnimateTo("shown", target, anim)
-		dim := backdrop.AnimateTo("dim", target, m.fade)
-		gone = st.closing && shown <= 0 && dim <= 0
-		build(backdrop, panel, shown, dim, st.closing)
-	})
-	switch {
-	case !st.shown:
-		*open, st.shown, st.closing = false, true, true
-		c.Invalidate()
-	case gone:
-		*st = dialogState{}
-		c.Invalidate()
-	}
+	return v
 }

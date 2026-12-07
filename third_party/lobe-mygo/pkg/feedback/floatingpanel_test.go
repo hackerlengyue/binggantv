@@ -4,21 +4,27 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
 type floatApp struct {
-	open    bool
+	open    *ui.Signal[bool]
 	p       FloatingPanelProps
 	body    float32
 	under   int
 	w, h    int
-	content func(c *ui.Context)
+	content func()
 }
 
-func floatTester(a *floatApp) *ui.Tester {
+func newFloatApp(open bool) *floatApp {
+	return &floatApp{open: ui.NewSignal(open), w: 1000, h: 700, body: 200}
+}
+
+func floatTester(t *testing.T, a *floatApp) *ui.Tester {
+	t.Helper()
 	if a.w == 0 {
 		a.w, a.h = 1000, 700
 	}
@@ -28,21 +34,21 @@ func floatTester(a *floatApp) *ui.Tester {
 	if a.p.Title == "" {
 		a.p.Title = "Run"
 	}
-	return ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Fill().Children(func() {
-			if ui.ButtonBase(c).Label("Under").Absolute().Left(0).Top(0).Right(0).Bottom(0).Clicked() {
-				a.under++
-			}
+	return testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+			ui.ButtonBase().Label("Under").Style(
+				s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
+			).OnClick(func() { a.under++ })
+			FloatingPanel(a.open, a.p, func() {
+				if a.content != nil {
+					a.content()
+					return
+				}
+				ui.Box().Label("body").Style(s.Height(a.body))
+			})
 		})
-		FloatingPanel(c, &a.open, a.p, func() {
-			if a.content != nil {
-				a.content(c)
-				return
-			}
-			ui.Box(c).Height(a.body).Label("body")
-		})
-	}, a.w, a.h)
+	}, float32(a.w), float32(a.h))
 }
 
 func floatPanel(t *testing.T, tt *ui.Tester, title string) ui.Rect {
@@ -55,8 +61,8 @@ func floatPanel(t *testing.T, tt *ui.Tester, title string) ui.Rect {
 }
 
 func TestFloatingPanelAnchorsBottomRight(t *testing.T) {
-	a := &floatApp{open: true}
-	tt := floatTester(a)
+	a := newFloatApp(true)
+	tt := floatTester(t, a)
 	settle(tt)
 	r := floatPanel(t, tt, "Run")
 	if r.W != 640 {
@@ -65,7 +71,7 @@ func TestFloatingPanelAnchorsBottomRight(t *testing.T) {
 	if r.X+r.W != 992 || r.Y+r.H != 692 {
 		t.Errorf("panel %+v, want its corner 8 DIPs in from the bottom right", r)
 	}
-	body, _ := tt.Access("body")
+	body, _ := tt.AccessNamed("body")
 	if body.Bounds.Y < r.Y+48 || body.Bounds.X != r.X || body.Bounds.W != r.W {
 		t.Errorf("body %+v in %+v: want under a 48 DIP header, edge to edge", body.Bounds, r)
 	}
@@ -88,8 +94,9 @@ func TestFloatingPanelPlacementsAndOffset(t *testing.T) {
 		{FloatingBottomLeft, func(r ui.Rect) float32 { return r.X }, func(r ui.Rect) float32 { return r.Y + r.H }, [2]float32{20, 680}},
 	}
 	for _, cs := range cases {
-		a := &floatApp{open: true, p: FloatingPanelProps{Placement: cs.at, Offset: 20}}
-		tt := floatTester(a)
+		a := newFloatApp(true)
+		a.p = FloatingPanelProps{Placement: cs.at, Offset: 20}
+		tt := floatTester(t, a)
 		settle(tt)
 		r := floatPanel(t, tt, "Run")
 		if got := [2]float32{cs.x(r), cs.y(r)}; got != cs.want {
@@ -99,24 +106,28 @@ func TestFloatingPanelPlacementsAndOffset(t *testing.T) {
 }
 
 func TestFloatingPanelSizes(t *testing.T) {
-	a := &floatApp{open: true, w: 500, h: 400, body: 1000}
-	tt := floatTester(a)
+	a := newFloatApp(true)
+	a.w, a.h, a.body = 500, 400, 1000
+	tt := floatTester(t, a)
 	settle(tt)
 	r := floatPanel(t, tt, "Run")
 	if r.W != 468 || r.H != 368 {
 		t.Errorf("panel %+v in a 500 × 400 window, want 32 DIPs less each way", r)
 	}
 
-	a = &floatApp{open: true, body: 20, p: FloatingPanelProps{Width: 400}}
-	tt = floatTester(a)
+	a = newFloatApp(true)
+	a.body = 20
+	a.p = FloatingPanelProps{Width: 400}
+	tt = floatTester(t, a)
 	settle(tt)
 	r = floatPanel(t, tt, "Run")
 	if r.W != 400 || r.H != 180 {
 		t.Errorf("panel %v × %v, want 400 wide and at least 180 tall", r.W, r.H)
 	}
 
-	a = &floatApp{open: true, p: FloatingPanelProps{Height: 300}}
-	tt = floatTester(a)
+	a = newFloatApp(true)
+	a.p = FloatingPanelProps{Height: 300}
+	tt = floatTester(t, a)
 	settle(tt)
 	if r = floatPanel(t, tt, "Run"); r.H != 300 {
 		t.Errorf("panel %v tall, want Height 300", r.H)
@@ -126,18 +137,18 @@ func TestFloatingPanelSizes(t *testing.T) {
 func TestFloatingPanelCloses(t *testing.T) {
 	for name, dismiss := range map[string]func(tt *ui.Tester){
 		"escape":  func(tt *ui.Tester) { tt.Key(0, ui.KeyEscape) },
-		"outside": func(tt *ui.Tester) { tt.ClickAt(50, 50) },
+		"outside": func(tt *ui.Tester) { tt.ClickAt(ui.Point{X: 50, Y: 50}) },
 		"close": func(tt *ui.Tester) {
 			b, _ := tt.AccessByRole(ui.RoleButton, "Close")
-			tt.ClickAt(b.Bounds.X+b.Bounds.W/2, b.Bounds.Y+b.Bounds.H/2)
+			tt.ClickAt(ui.Point{X: b.Bounds.X + b.Bounds.W/2, Y: b.Bounds.Y + b.Bounds.H/2})
 		},
 	} {
-		a := &floatApp{open: true}
-		tt := floatTester(a)
+		a := newFloatApp(true)
+		tt := floatTester(t, a)
 		settle(tt)
 		dismiss(tt)
 		settle(tt)
-		if a.open {
+		if a.open.Peek() {
 			t.Errorf("%s left it open", name)
 		}
 		if _, ok := tt.AccessByRole(ui.RoleDialog, "Run"); ok {
@@ -147,66 +158,70 @@ func TestFloatingPanelCloses(t *testing.T) {
 }
 
 func TestFloatingPanelLeavesThePageUsable(t *testing.T) {
-	a := &floatApp{open: true, p: FloatingPanelProps{NoOutsideClose: true}}
-	tt := floatTester(a)
+	a := newFloatApp(true)
+	a.p = FloatingPanelProps{NoOutsideClose: true}
+	tt := floatTester(t, a)
 	settle(tt)
-	tt.ClickAt(50, 50)
+	tt.ClickAt(ui.Point{X: 50, Y: 50})
 	settle(tt)
-	if !a.open || a.under != 1 {
-		t.Errorf("click outside: open %v, page clicked %d times: want open and the page clicked", a.open, a.under)
+	if !a.open.Peek() || a.under != 1 {
+		t.Errorf("click outside: open %v, page clicked %d times: want open and the page clicked", a.open.Peek(), a.under)
 	}
-	a = &floatApp{open: true, p: FloatingPanelProps{NoKeyboard: true}}
-	tt = floatTester(a)
+	a = newFloatApp(true)
+	a.p = FloatingPanelProps{NoKeyboard: true}
+	tt = floatTester(t, a)
 	settle(tt)
 	tt.Key(0, ui.KeyEscape)
 	settle(tt)
-	if !a.open {
+	if !a.open.Peek() {
 		t.Error("NoKeyboard: Escape closed it")
 	}
-	a = &floatApp{open: true, p: FloatingPanelProps{NoClose: true}}
-	tt = floatTester(a)
+	a = newFloatApp(true)
+	a.p = FloatingPanelProps{NoClose: true}
+	tt = floatTester(t, a)
 	settle(tt)
 	if _, ok := tt.AccessByRole(ui.RoleButton, "Close"); ok {
 		t.Error("NoClose still has a Close button")
 	}
-	if body, _ := tt.Access("body"); body.Bounds.Y-floatPanel(t, tt, "Run").Y != 48 {
+	if body, _ := tt.AccessNamed("body"); body.Bounds.Y-floatPanel(t, tt, "Run").Y != 48 {
 		t.Errorf("body %v under the top, want a 48 DIP header", body.Bounds.Y-floatPanel(t, tt, "Run").Y)
 	}
 }
 
 func TestFloatingPanelMask(t *testing.T) {
 	tk := theme.Light()
-	a := &floatApp{open: true, p: FloatingPanelProps{Mask: true}}
-	tt := floatTester(a)
+	a := newFloatApp(true)
+	a.p = FloatingPanelProps{Mask: true}
+	tt := floatTester(t, a)
 	settle(tt)
 	if got := testkit.PixelAt(tt, 1000, 50, 50); testkit.Near(got, tk.BgLayout) {
 		t.Error("Mask does not dim the page")
 	}
-	tt.ClickAt(50, 50)
+	tt.ClickAt(ui.Point{X: 50, Y: 50})
 	settle(tt)
-	if a.open || a.under != 0 {
-		t.Errorf("click on the mask: open %v, page clicked %d: want closed, the page untouched", a.open, a.under)
+	if a.open.Peek() || a.under != 0 {
+		t.Errorf("click on the mask: open %v, page clicked %d: want closed, the page untouched", a.open.Peek(), a.under)
 	}
 }
 
 func TestFloatingPanelHeaderActionsAndFooter(t *testing.T) {
-	a := &floatApp{open: true}
-	tt := ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		FloatingPanel(c, &a.open, FloatingPanelProps{
+	a := newFloatApp(true)
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		FloatingPanel(a.open, FloatingPanelProps{
 			Title:   "Run",
-			Actions: func() { ui.Box(c).Size(32, 32).Label("act") },
-			Footer:  func() { ui.Box(c).Size(80, 32).Label("foot") },
-		}, func() { ui.Box(c).Height(200).Label("body") })
+			Actions: func() { ui.Box().Label("act").Style(s.Width(32), s.Height(32)) },
+			Footer:  func() { ui.Box().Label("foot").Style(s.Width(80), s.Height(32)) },
+		}, func() { ui.Box().Label("body").Style(s.Height(200)) })
 	}, 1000, 700)
 	settle(tt)
 	r := floatPanel(t, tt, "Run")
-	act, _ := tt.Access("act")
+	act, _ := tt.AccessNamed("act")
 	cl, _ := tt.AccessByRole(ui.RoleButton, "Close")
 	if gap := cl.Bounds.X - (act.Bounds.X + act.Bounds.W); gap != 4 {
 		t.Errorf("actions %v before Close, want 4", gap)
 	}
-	foot, _ := tt.Access("foot")
+	foot, _ := tt.AccessNamed("foot")
 	if end := foot.Bounds.X + foot.Bounds.W; end != r.X+r.W-16 {
 		t.Errorf("footer ends at %v, want 16 in from %v", end, r.X+r.W)
 	}
@@ -216,18 +231,18 @@ func TestFloatingPanelHeaderActionsAndFooter(t *testing.T) {
 }
 
 func floatDrag(tt *ui.Tester, x0, y0, x1, y1 float32) {
-	tt.Press(x0, y0)
+	tt.Press(ui.Point{X: x0, Y: y0}, 0)
 	for i := 1; i <= 10; i++ {
-		tt.Move(x0+(x1-x0)*float32(i)/10, y0+(y1-y0)*float32(i)/10)
+		tt.MoveTo(ui.Point{X: x0 + (x1-x0)*float32(i)/10, Y: y0 + (y1-y0)*float32(i)/10})
 		tt.Advance(16 * time.Millisecond)
 	}
-	tt.Release(x1, y1)
+	tt.Release(ui.Point{X: x1, Y: y1})
 	settle(tt)
 }
 
 func TestFloatingPanelResizesFromItsFreeEdges(t *testing.T) {
-	a := &floatApp{open: true}
-	tt := floatTester(a)
+	a := newFloatApp(true)
+	tt := floatTester(t, a)
 	settle(tt)
 	r := floatPanel(t, tt, "Run")
 	floatDrag(tt, r.X, r.Y+r.H/2, r.X-100, r.Y+r.H/2)
@@ -252,8 +267,9 @@ func TestFloatingPanelResizesFromItsFreeEdges(t *testing.T) {
 }
 
 func TestFloatingPanelResizeBoundsAndNoResize(t *testing.T) {
-	a := &floatApp{open: true, p: FloatingPanelProps{Placement: FloatingTopLeft, MaxWidth: 700, MinWidth: 400}}
-	tt := floatTester(a)
+	a := newFloatApp(true)
+	a.p = FloatingPanelProps{Placement: FloatingTopLeft, MaxWidth: 700, MinWidth: 400}
+	tt := floatTester(t, a)
 	settle(tt)
 	r := floatPanel(t, tt, "Run")
 	floatDrag(tt, r.X+r.W, r.Y+r.H/2, r.X+r.W+200, r.Y+r.H/2)
@@ -265,8 +281,9 @@ func TestFloatingPanelResizeBoundsAndNoResize(t *testing.T) {
 		t.Errorf("past MinWidth: %v, want 400", got.W)
 	}
 
-	a = &floatApp{open: true, p: FloatingPanelProps{NoResize: true}}
-	tt = floatTester(a)
+	a = newFloatApp(true)
+	a.p = FloatingPanelProps{NoResize: true}
+	tt = floatTester(t, a)
 	settle(tt)
 	r = floatPanel(t, tt, "Run")
 	floatDrag(tt, r.X, r.Y+r.H/2, r.X-100, r.Y+r.H/2)
@@ -276,10 +293,10 @@ func TestFloatingPanelResizeBoundsAndNoResize(t *testing.T) {
 }
 
 func TestFloatingPanelEntersFromBelow(t *testing.T) {
-	a := &floatApp{}
-	tt := floatTester(a)
+	a := newFloatApp(false)
+	tt := floatTester(t, a)
 	tt.Frame()
-	a.open = true
+	a.open.Set(true)
 	tt.Frame()
 	tt.Advance(40 * time.Millisecond)
 	tt.Frame()
@@ -294,11 +311,13 @@ func TestFloatingPanelEntersFromBelow(t *testing.T) {
 
 func TestFloatingPanelLinesUnderTheHeaderAndOverTheFooter(t *testing.T) {
 	for _, dark := range []bool{false, true} {
-		a := &floatApp{open: true}
-		tt := ui.NewTester(func(c *ui.Context) {
-			theme.Apply(c)
-			FloatingPanel(c, &a.open, FloatingPanelProps{Title: "Run", Footer: func() { ui.Box(c).Size(80, 32) }},
-				func() { ui.Box(c).Height(200).Label("body") })
+		a := newFloatApp(true)
+		tt := testkit.NewTester(t, func() {
+			theme.Apply()
+			FloatingPanel(a.open, FloatingPanelProps{
+				Title:  "Run",
+				Footer: func() { ui.Box().Style(s.Width(80), s.Height(32)) },
+			}, func() { ui.Box().Label("body").Style(s.Height(200)) })
 		}, 1000, 700)
 		tt.SetDark(dark)
 		settle(tt)
@@ -307,7 +326,7 @@ func TestFloatingPanelLinesUnderTheHeaderAndOverTheFooter(t *testing.T) {
 			tk = theme.Dark()
 		}
 		r := floatPanel(t, tt, "Run")
-		body, _ := tt.Access("body")
+		body, _ := tt.AccessNamed("body")
 		line := testkit.Over(tk.BgElevated, tk.BorderSecondary)
 		if got := testkit.PixelAt(tt, 1000, r.X+r.W/2, body.Bounds.Y-0.5); !testkit.Near(got, line) {
 			t.Errorf("dark %v: under the header %+v, want the line %+v", dark, got, line)

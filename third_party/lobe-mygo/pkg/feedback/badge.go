@@ -4,6 +4,7 @@ import (
 	"strconv"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
@@ -30,76 +31,139 @@ type BadgeProps struct {
 	// Small makes the count 14 DIPs tall instead of 18.
 	Small bool
 	// Color fills the count or the dot: the error color when unset.
-	Color ui.Color
+	Color s.Color
 	// Status colors the status dot shown when the badge has no content; Processing pulses.
 	Status BadgeStatus
 	// Text shows beside the status dot.
 	Text string
+	// TextSource, when not nil, supplies the text instead, following what it reads.
+	TextSource func() string
 }
 
 var badgePulse = 1200 * time.Millisecond
 
 // Badge shows a count or a dot on the top right corner of what content builds, or, without
 // content, a status dot beside p.Text.
-func Badge(c *ui.Context, p BadgeProps, content func()) ui.Element {
-	tk := theme.TokensOf(c)
+func Badge(p BadgeProps, content func()) ui.Element {
 	if content == nil {
-		return badgeStatus(c, tk, p)
+		return badgeStatus(p)
 	}
-	root := ui.Box(c).AlignSelf(ui.Start).Shrink(0)
+	root := ui.Box().Style(s.AlignSelf(s.Start), s.NoShrink(true))
 	root.Children(func() {
 		content()
-		max := p.OverflowCount
-		if max <= 0 {
-			max = 99
-		}
 		if !p.Dot && p.Count == 0 && !p.ShowZero {
 			return
 		}
-		bg := p.Color
-		if bg == (ui.Color{}) {
-			bg = tk.Error
-		}
-		pill := ui.Row(c).Absolute().Top(0).Right(0).TranslatePercent(50, -50).Background(bg).Center().IgnoreInput(true)
+		pill := ui.Row().IgnoreInput(true)
+		pill.Style(
+			s.Position(s.Absolute),
+			s.Top(0),
+			s.Right(0),
+			s.TranslatePercent(50, -50),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			s.TextColor(s.RGB(255, 255, 255)),
+			s.FontWeight(s.Medium),
+			s.FontFeatures("tnum"),
+			s.Font("monospace"),
+			theme.Style(func(tk *theme.Tokens) s.Attr {
+				bg := p.Color
+				if !bg.IsSet() {
+					bg = tk.Error
+				}
+				return s.Background(bg)
+			}),
+		)
 		if p.Dot {
-			pill.Size(8, 8).Radius(4)
+			pill.Style(s.Width(8), s.Height(8), s.Radius(4))
 			return
 		}
 		h := float32(18)
 		if p.Small {
 			h = 14
 		}
-		text := strconv.Itoa(p.Count)
-		if p.Count > max {
-			text = strconv.Itoa(max) + "+"
+		limit := p.OverflowCount
+		if limit <= 0 {
+			limit = 99
 		}
-		pill.Height(h).MinWidth(h).PaddingX(5).Radius(h/2).Shadow(0, 0, 0, 1.5, tk.BgContainer).
-			TextColor(ui.RGB(255, 255, 255)).FontSize(11).FontWeight(500).Font("monospace").FontFeatures("tnum")
-		pill.Children(func() { ui.Text(c, text).SingleLine().LineHeight(1) })
+		text := strconv.Itoa(p.Count)
+		if p.Count > limit {
+			text = strconv.Itoa(limit) + "+"
+		}
+		pill.Style(
+			s.Height(h),
+			s.MinWidth(h),
+			s.PaddingX(5),
+			s.Radius(h/2),
+			s.FontSize(11),
+			theme.Style(func(tk *theme.Tokens) s.Attr {
+				return s.Shadow(s.BoxShadow{Spread: 1.5, Color: tk.BgContainer})
+			}),
+		)
+		pill.Children(func() {
+			ui.Text(text).Style(s.SingleLine(true), s.LineHeight(1))
+		})
 	})
 	return root
 }
 
-func badgeStatus(c *ui.Context, tk *theme.Tokens, p BadgeProps) ui.Element {
-	color := p.Color
-	if color == (ui.Color{}) {
-		color = map[BadgeStatus]ui.Color{
-			BadgeDefault: tk.TextQuaternary, BadgeSuccess: tk.Success, BadgeProcessing: tk.Info,
-			BadgeError: tk.Error, BadgeWarning: tk.Warning,
-		}[p.Status]
+func badgeStatus(p BadgeProps) ui.Element {
+	color := func(tk *theme.Tokens) s.Color {
+		if p.Color.IsSet() {
+			return p.Color
+		}
+		switch p.Status {
+		case BadgeSuccess:
+			return tk.Success
+		case BadgeProcessing:
+			return tk.Info
+		case BadgeError:
+			return tk.Error
+		case BadgeWarning:
+			return tk.Warning
+		}
+		return tk.TextQuaternary
 	}
-	root := ui.Row(c).Gap(8).AlignItems(ui.Center).AlignSelf(ui.Start)
+	root := ui.Row().Style(s.Gap(8), s.Align(s.Center), s.AlignSelf(s.Start))
 	root.Children(func() {
-		dot := ui.Box(c).Size(6, 6).Radius(3).Background(color).Shrink(0)
+		dot := ui.Box().IgnoreInput(true)
+		dot.Style(
+			s.Width(6),
+			s.Height(6),
+			s.Radius(3),
+			s.NoShrink(true),
+			theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(color(tk)) }),
+		)
 		if p.Status == BadgeProcessing {
-			t := dot.Loop("pulse", badgePulse, ui.EaseOut)
+			pulse := ui.Loop(badgePulse, ui.EaseOut)
 			dot.Children(func() {
-				s := 1 + 1.4*t
-				ui.Box(c).Absolute().Left(-1).Top(-1).Size(8, 8).Radius(4).Border(1, color).Scale(s, s).Opacity(1 - t)
+				ui.Box().IgnoreInput(true).Style(
+					s.Position(s.Absolute),
+					s.Left(-1),
+					s.Top(-1),
+					s.Width(8),
+					s.Height(8),
+					s.Radius(4),
+					s.BorderWidth(1),
+					s.Dynamic(func() s.Attr {
+						t := pulse.Get()
+						return s.Of(s.Scale(1+1.4*t), s.Opacity(1-t))
+					}),
+					theme.Style(func(tk *theme.Tokens) s.Attr { return s.BorderColor(color(tk)) }),
+				)
 			})
 		}
-		if p.Text != "" {
-			ui.Text(c, p.Text).TextColor(tk.Text)
+		text := p.Text
+		if p.TextSource != nil {
+			ui.Text(p.TextSource).Style(
+				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }),
+			)
+			return
+		}
+		if text != "" {
+			ui.Text(text).Style(
+				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }),
+			)
 		}
 	})
 	return root

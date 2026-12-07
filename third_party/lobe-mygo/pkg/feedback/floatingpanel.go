@@ -3,6 +3,7 @@ package feedback
 import (
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
@@ -30,7 +31,8 @@ type FloatingPanelProps struct {
 	Offset float32
 	// Width is the panel's width, at most the window's less 32: 640 DIPs when zero.
 	Width float32
-	// Height is the panel's height: as tall as its content when zero, at most the window's less 32.
+	// Height is the panel's height: as tall as its content when zero, at most the window's less
+	// 32.
 	Height float32
 	// MinWidth and MinHeight bound the size a drag gives it: 320 and 180 DIPs when zero.
 	MinWidth, MinHeight float32
@@ -55,18 +57,17 @@ type floatEdge struct {
 }
 
 type floatState struct {
-	w, h           float32
 	pressing       bool
 	startW, startH float32
-	accX, accY     float32
+	pressAt        ui.Point
 }
 
-var (
-	floatIn  = ui.Animation{Duration: 200 * time.Millisecond, Ease: ui.CubicBezier(0.32, 0.72, 0, 1)}
-	floatOut = ui.Animation{Duration: 140 * time.Millisecond, Ease: ui.CubicBezier(0.4, 0, 1, 1)}
-)
+var floatShown = ui.Animation{Duration: 200 * time.Millisecond, Ease: motion.SoftEase}
 
-func (pl FloatingPanelPlacement) top() bool { return pl == FloatingTopLeft || pl == FloatingTopRight }
+func (pl FloatingPanelPlacement) top() bool {
+	return pl == FloatingTopLeft || pl == FloatingTopRight
+}
+
 func (pl FloatingPanelPlacement) left() bool {
 	return pl == FloatingTopLeft || pl == FloatingBottomLeft
 }
@@ -82,204 +83,290 @@ func floatEdges(pl FloatingPanelPlacement) []floatEdge {
 	return []floatEdge{v, h, {left: h.left, right: h.right, top: v.top, bottom: v.bottom}}
 }
 
-// FloatingPanel shows content in a panel floating at a corner of the window while *open is true,
+// FloatingPanel shows content in a panel floating at a corner of the window while open is true,
 // beside the page rather than over it: the page stays usable, and a press on it, Escape or the
-// close button closes the panel. Its free edges resize it.
-func FloatingPanel(c *ui.Context, open *bool, p FloatingPanelProps, content func()) {
-	tk := theme.TokensOf(c)
-	holder := ui.Box(c).Absolute().Size(0, 0)
-	st := ui.Local(holder, "floating", func() floatState { return floatState{} })
-	target, anim := float32(0), floatOut
-	if *open {
-		target, anim = 1, floatIn
-	}
-	shown := holder.AnimateTo("shown", target, anim)
-	fade := motion.Backdrop()
-	dim := holder.AnimateTo("dim", target, ui.Animation{Duration: fade.Duration, Ease: fade.Ease})
-	if !*open && shown <= 0 && dim <= 0 {
+// close button sets open to false. Its free edges resize it.
+func FloatingPanel(open *ui.Signal[bool], p FloatingPanelProps, content func()) {
+	if open == nil {
 		return
 	}
+	shown := ui.AnimateTo(func() float32 {
+		if open.Get() {
+			return 1
+		}
+		return 0
+	}, floatShown)
+	resizedW := ui.NewSignal(float32(0))
+	resizedH := ui.NewSignal(float32(0))
 	offset := p.Offset
 	if offset <= 0 {
 		offset = 8
 	}
 	far := max(0, 32-offset)
-	ui.Overlay(c, func() {
-		if p.Mask {
-			ui.Box(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).Background(tk.BgMask.Alpha(dim)).IgnoreInput(!*open)
-		}
-		frame := ui.Column(c).Absolute().Left(0).Top(0).Right(0).Bottom(0).PassThrough()
-		if p.Placement.top() {
-			frame.Padding(offset, 0, far, 0)
-		} else {
-			frame.Padding(far, 0, offset, 0).Justify(ui.End)
-		}
-		if p.Placement.left() {
-			frame.PaddingStart(offset).PaddingEnd(far).AlignItems(ui.Start)
-		} else {
-			frame.PaddingStart(far).PaddingEnd(offset).AlignItems(ui.End)
-		}
-		frame.Children(func() {
-			floatingBody(c, tk, frame, open, st, shown, p, content)
+
+	ui.Show(func() bool { return open.Get() || shown.Get() > 0 }, func() {
+		ui.Overlay(func() {
+			if p.Mask {
+				mask := ui.Box()
+				mask.Style(
+					s.Position(s.Absolute),
+					s.Left(0),
+					s.Right(0),
+					s.Top(0),
+					s.Bottom(0),
+					theme.Style(func(tk *theme.Tokens) s.Attr {
+						return s.Background(tk.BgMask.Alpha(shown.Get()))
+					}),
+				)
+				mask.IgnoreInput(func() bool { return !open.Get() })
+				mask.OnClick(func() { open.Set(false) })
+			}
+			frame := ui.Column()
+			frame.Style(s.Position(s.Absolute), s.Left(0), s.Right(0), s.Top(0), s.Bottom(0))
+			frame.PassThrough(true)
+			if p.Placement.top() {
+				frame.Style(s.Padding(offset, 0, far, 0), s.Justify(s.Start))
+			} else {
+				frame.Style(s.Padding(far, 0, offset, 0), s.Justify(s.End))
+			}
+			if p.Placement.left() {
+				frame.Style(s.PaddingStart(offset), s.PaddingEnd(far), s.Align(s.Start))
+			} else {
+				frame.Style(s.PaddingStart(far), s.PaddingEnd(offset), s.Align(s.End))
+			}
+			frame.Children(func() {
+				floatBody(frame, open, shown, resizedW, resizedH, p, content)
+			})
 		})
+		if !p.NoKeyboard {
+			ui.Shortcut(0, ui.KeyEscape, func() {
+				if open.Peek() {
+					open.Set(false)
+				}
+			})
+		}
 	})
 }
 
-func floatingBody(c *ui.Context, tk *theme.Tokens, frame ui.Element, open *bool, st *floatState, shown float32, p FloatingPanelProps, content func()) {
+func floatBody(frame ui.Element, open *ui.Signal[bool], shown *ui.Animated, resizedW, resizedH *ui.Signal[float32], p FloatingPanelProps, content func()) {
 	minW, minH := orDefault(p.MinWidth, 320), orDefault(p.MinHeight, 180)
-	panel := ui.Box(c).Role(ui.RoleDialog).Label(p.Title).Shrink(1).
-		Width(orDefault(p.Width, 640)).MaxWidthPercent(100).MaxHeightPercent(100).MinWidth(minW).MinHeight(minH)
-	switch {
-	case st.w > 0:
-		panel.Width(st.w).Height(st.h)
-	case p.Height > 0:
-		panel.Height(p.Height)
-	}
 	rise := float32(12)
 	origin := float32(1)
 	if p.Placement.top() {
 		rise, origin = -12, 0
 	}
-	scale := 0.98 + 0.02*shown
-	panel.TransformOrigin(1, origin).Scale(scale, scale).Translate(0, rise*(1-shown)).Opacity(shown)
-	if !*open {
-		panel.IgnoreInput(true)
-	} else {
-		if !p.NoKeyboard && panel.OverlayShortcut(0, ui.KeyEscape) {
-			*open = false
-		}
-		if !p.NoOutsideClose && panel.PressedOutside() {
-			*open = false
-		}
+	panel := ui.Column().Role(ui.RoleDialog).Label(p.Title)
+	panel.Style(
+		s.Width(orDefault(p.Width, 640)),
+		s.MaxWidth(s.Percent(100)),
+		s.MaxHeight(s.Percent(100)),
+		s.MinWidth(minW),
+		s.MinHeight(minH),
+		s.Dynamic(func() s.Attr {
+			if resizedW.Get() > 0 {
+				return s.Of(s.Width(resizedW.Get()), s.Height(resizedH.Get()))
+			}
+			if p.Height > 0 {
+				return s.Height(p.Height)
+			}
+			return s.Attr{}
+		}),
+		s.Dynamic(func() s.Attr {
+			v := shown.Get()
+			scale := 0.98 + 0.02*v
+			return s.Of(
+				s.Origin(1, origin),
+				s.Scale(scale),
+				s.Translate(0, rise*(1-v)),
+				s.Opacity(v),
+			)
+		}),
+	)
+	panel.IgnoreInput(func() bool { return !open.Get() })
+	if !p.NoOutsideClose {
+		panel.OnPressOutside(func() {
+			if open.Peek() {
+				open.Set(false)
+			}
+		})
 	}
-	tk.Elevate(panel, theme.BoxShadowSecondary)
-	panel.Radius(12).Children(func() {
-		ui.Column(c).Fill().Radius(12).Clip().Background(tk.BgElevated).TextColor(tk.Text).FontSize(tk.FontSize).Children(func() {
-			floatHeader(c, tk, open, p)
-			ui.Scroll(c).Grow(1).Shrink(1).Children(content)
+	panel.Children(func() {
+		ui.Column().Style(
+			s.Width(s.Fill),
+			s.Height(s.Fill),
+			s.Radius(12),
+			s.Overflow(s.Clip),
+			theme.Style(func(tk *theme.Tokens) s.Attr {
+				return s.Of(
+					s.Background(tk.BgElevated),
+					s.TextColor(tk.Text),
+					s.FontSize(tk.FontSize),
+				)
+			}),
+		).Children(func() {
+			floatHeader(open, p)
+			ui.ScrollView().Style(s.Grow(1), s.Shrink(1)).Children(content)
 			if p.Footer != nil {
-				ui.Row(c).Shrink(0).Gap(8).Padding(12, 16).AlignItems(ui.Center).Justify(ui.End).
-					BorderWidth(1, 0, 0, 0).BorderColor(tk.BorderSecondary).Children(p.Footer)
+				ui.Row().Style(
+					s.NoShrink(true),
+					s.Gap(8),
+					s.Padding(12, 16),
+					s.Align(s.Center),
+					s.Justify(s.End),
+					s.BorderWidth(1, 0, 0, 0),
+					theme.Style(func(tk *theme.Tokens) s.Attr { return s.BorderColor(tk.BorderSecondary) }),
+				).Children(p.Footer)
 			}
 		})
 		if !p.NoResize {
-			floatResize(c, tk, panel, frame, st, minW, minH, p)
+			floatResize(panel, frame, resizedW, resizedH, minW, minH, p)
 		}
 	})
+	theme.Elevate(panel, theme.BoxShadowSecondary)
 }
 
-func floatHeader(c *ui.Context, tk *theme.Tokens, open *bool, p FloatingPanelProps) {
-	ui.Row(c).Shrink(0).MinHeight(48).Padding(8, 16).Gap(8).AlignItems(ui.Center).Justify(ui.SpaceBetween).
-		BorderWidth(0, 0, 1, 0).BorderColor(tk.BorderSecondary).Children(func() {
-		ui.Text(c, p.Title).FontSize(14).FontWeight(600).SingleLine().Grow(1).Basis(0)
-		ui.Row(c).Shrink(0).Gap(4).AlignItems(ui.Center).MarginEnd(-4).Children(func() {
+func floatHeader(open *ui.Signal[bool], p FloatingPanelProps) {
+	ui.Row().Style(
+		s.NoShrink(true),
+		s.MinHeight(48),
+		s.Padding(8, 16),
+		s.Gap(8),
+		s.Align(s.Center),
+		s.Justify(s.SpaceBetween),
+		s.BorderWidth(0, 0, 1, 0),
+		theme.Style(func(tk *theme.Tokens) s.Attr { return s.BorderColor(tk.BorderSecondary) }),
+	).Children(func() {
+		ui.Text(p.Title).Style(
+			s.FontSize(14),
+			s.FontWeight(s.Semibold),
+			s.SingleLine(true),
+			s.Grow(1),
+			s.Basis(0),
+		)
+		ui.Row().Style(s.NoShrink(true), s.Gap(4), s.Align(s.Center), s.MarginEnd(-4)).Children(func() {
 			if p.Actions != nil {
 				p.Actions()
 			}
-			if !p.NoClose && dialogClose(c, tk, 16).Clicked() {
-				*open = false
+			if !p.NoClose {
+				close := dialogClose(16)
+				close.OnClick(func() { open.Set(false) })
 			}
 		})
 	})
 }
 
-func floatResize(c *ui.Context, tk *theme.Tokens, panel, frame ui.Element, st *floatState, minW, minH float32, p FloatingPanelProps) {
-	window := frame.LayoutBounds()
-	maxW, maxH := orDefault(p.MaxWidth, window.W-16), orDefault(p.MaxHeight, window.H-16)
-	anyHeld := false
-	for i, e := range floatEdges(p.Placement) {
-		dx, dy, held := floatHandle(c.Key(i), tk, e)
-		if !held {
-			continue
-		}
-		anyHeld = true
-		if !st.pressing {
-			b := panel.LayoutBounds()
-			st.pressing, st.startW, st.startH, st.accX, st.accY = true, b.W, b.H, 0, 0
-		}
-		st.accX += dx
-		st.accY += dy
-		w, h := st.startW, st.startH
+func floatResize(panel, frame ui.Element, resizedW, resizedH *ui.Signal[float32], minW, minH float32, p FloatingPanelProps) {
+	st := &floatState{}
+	for _, e := range floatEdges(p.Placement) {
+		handle := ui.Box()
+		handle.Style(s.Position(s.Absolute), s.ZIndex(1))
+		corner := (e.left || e.right) && (e.top || e.bottom)
 		switch {
-		case e.left:
-			w -= st.accX
-		case e.right:
-			w += st.accX
+		case corner:
+			handle.Style(s.Width(16), s.Height(16))
+			if e.left {
+				handle.Style(s.Left(-5))
+			} else {
+				handle.Style(s.Right(-5))
+			}
+			if e.top {
+				handle.Style(s.Top(-5))
+			} else {
+				handle.Style(s.Bottom(-5))
+			}
+			if e.left == e.top {
+				handle.Style(s.Cursor(s.CursorResizeNWSE))
+			} else {
+				handle.Style(s.Cursor(s.CursorResizeNESW))
+			}
+		case e.top || e.bottom:
+			handle.Style(s.Left(16), s.Right(16), s.Height(8), s.Cursor(s.CursorResizeNS))
+			if e.top {
+				handle.Style(s.Top(-4))
+			} else {
+				handle.Style(s.Bottom(-4))
+			}
+		default:
+			handle.Style(s.Top(16), s.Bottom(16), s.Width(8), s.Cursor(s.CursorResizeEW))
+			if e.left {
+				handle.Style(s.Left(-4))
+			} else {
+				handle.Style(s.Right(-4))
+			}
 		}
-		switch {
-		case e.top:
-			h -= st.accY
-		case e.bottom:
-			h += st.accY
-		}
-		st.w, st.h = clampFloat(w, minW, max(minW, maxW)), clampFloat(h, minH, max(minH, maxH))
-		if p.OnResize != nil {
-			p.OnResize(st.w, st.h)
-		}
-	}
-	if !anyHeld {
-		st.pressing = false
-	}
-}
-
-func floatHandle(c *ui.Context, tk *theme.Tokens, e floatEdge) (float32, float32, bool) {
-	h := ui.Box(c).Absolute().ZIndex(1)
-	corner := (e.left || e.right) && (e.top || e.bottom)
-	switch {
-	case corner:
-		h.Size(16, 16)
-		if e.left {
-			h.Left(-5)
-		} else {
-			h.Right(-5)
-		}
-		if e.top {
-			h.Top(-5)
-		} else {
-			h.Bottom(-5)
-		}
-		if e.left == e.top {
-			h.Cursor(ui.CursorResizeNWSE)
-		} else {
-			h.Cursor(ui.CursorResizeNESW)
-		}
-	case e.top || e.bottom:
-		h.Left(16).Right(16).Height(8).Cursor(ui.CursorResizeNS)
-		if e.top {
-			h.Top(-4)
-		} else {
-			h.Bottom(-4)
-		}
-	default:
-		h.Top(16).Bottom(16).Width(8).Cursor(ui.CursorResizeEW)
-		if e.left {
-			h.Left(-4)
-		} else {
-			h.Right(-4)
-		}
-	}
-	dx, dy, held := h.Dragged()
-	if !corner {
-		lit := float32(0)
-		if held || h.Hovered() {
-			lit = 0.55
-		}
-		alpha := h.AnimateTo("lit", lit, ui.Animation{Duration: 120 * time.Millisecond, Ease: ui.Linear})
-		h.Children(func() {
-			line := ui.Box(c).Absolute().Radius(999).IgnoreInput(true).Background(tk.Primary.Alpha(alpha))
-			switch {
-			case e.top:
-				line.Left(0).Right(0).Top(3).Height(2)
-			case e.bottom:
-				line.Left(0).Right(0).Bottom(3).Height(2)
-			case e.left:
-				line.Top(0).Bottom(0).Left(3).Width(2)
-			default:
-				line.Top(0).Bottom(0).Right(3).Width(2)
+		pressed := ui.NewSignal(false)
+		handle.OnPointer(func(ev ui.PointerEvent) {
+			if ev.Button != 0 {
+				return
+			}
+			switch ev.Kind {
+			case ui.PointerPress:
+				b := panel.Bounds()
+				st.pressing, st.startW, st.startH, st.pressAt = true, b.W, b.H, ev.Window
+				pressed.Set(true)
+			case ui.PointerMove:
+				if !st.pressing {
+					return
+				}
+				dx, dy := ev.Window.X-st.pressAt.X, ev.Window.Y-st.pressAt.Y
+				nw, nh := st.startW, st.startH
+				switch {
+				case e.left:
+					nw -= dx
+				case e.right:
+					nw += dx
+				}
+				switch {
+				case e.top:
+					nh -= dy
+				case e.bottom:
+					nh += dy
+				}
+				window := frame.Bounds()
+				maxW, maxH := orDefault(p.MaxWidth, window.W-16), orDefault(p.MaxHeight, window.H-16)
+				nw = clampFloat(nw, minW, max(minW, maxW))
+				nh = clampFloat(nh, minH, max(minH, maxH))
+				resizedW.Set(nw)
+				resizedH.Set(nh)
+				if p.OnResize != nil {
+					p.OnResize(nw, nh)
+				}
+			case ui.PointerRelease, ui.PointerCancel:
+				st.pressing = false
+				pressed.Set(false)
 			}
 		})
+		if !corner {
+			hovered := ui.NewSignal(false)
+			handle.OnHover(func(in bool) { hovered.Set(in) })
+			lit := ui.AnimateTo(func() float32 {
+				if pressed.Get() || hovered.Get() {
+					return 0.55
+				}
+				return 0
+			}, ui.Animation{Duration: 120 * time.Millisecond, Ease: ui.Linear})
+			handle.Children(func() {
+				line := ui.Box().IgnoreInput(true)
+				line.Style(
+					s.Position(s.Absolute),
+					s.Radius(999),
+					theme.Style(func(tk *theme.Tokens) s.Attr {
+						return s.Background(tk.Primary.Alpha(lit.Get()))
+					}),
+				)
+				switch {
+				case e.top:
+					line.Style(s.Left(0), s.Right(0), s.Top(3), s.Height(2))
+				case e.bottom:
+					line.Style(s.Left(0), s.Right(0), s.Bottom(3), s.Height(2))
+				case e.left:
+					line.Style(s.Top(0), s.Bottom(0), s.Left(3), s.Width(2))
+				default:
+					line.Style(s.Top(0), s.Bottom(0), s.Right(3), s.Width(2))
+				}
+			})
+		}
 	}
-	return dx, dy, held
 }
 
 func orDefault(v, fallback float32) float32 {

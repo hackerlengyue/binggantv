@@ -3,6 +3,7 @@ package feedback
 import (
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
@@ -10,11 +11,15 @@ import (
 
 func TestResultStacksIconTitleAndExtra(t *testing.T) {
 	tk := theme.Light()
-	tt := ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Width(400).Children(func() {
-			Result(c, ResultProps{Status: ResultSuccess, Title: "Payment received", SubTitle: "A receipt is on its way.",
-				Extra: func() { ui.Text(c, "Back home") }})
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Width(400)).Children(func() {
+			Result(ResultProps{
+				Status:   ResultSuccess,
+				Title:    "Payment received",
+				SubTitle: "A receipt is on its way.",
+				Extra:    func() { ui.Text("Back home") },
+			})
 		})
 	}, 400, 400)
 	title, ok := tt.Find("Payment received")
@@ -31,5 +36,22 @@ func TestResultStacksIconTitleAndExtra(t *testing.T) {
 	}
 	if got := testkit.PixelAt(tt, 400, 200-30, 16+36); !testkit.Near(got, testkit.Over(tk.BgLayout, tk.Success.Alpha(0.12))) {
 		t.Errorf("icon circle %+v, want 12%% success", got)
+	}
+}
+
+func TestResultTextsFollowTheirSources(t *testing.T) {
+	title := ui.NewSignal("Uploading")
+	sub := ui.NewSignal("")
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Width(400)).Children(func() {
+			Result(ResultProps{TitleText: title.Get, SubTitleText: sub.Get})
+		})
+	}, 400, 400)
+	title.Set("Uploaded")
+	sub.Set("3 files")
+	tt.Frame()
+	if !tt.HasText("Uploaded") || !tt.HasText("3 files") {
+		t.Errorf("texts %q, want the sources' values", tt.Texts())
 	}
 }
