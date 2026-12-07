@@ -67,8 +67,7 @@ type testUIDispatcher struct {
 
 func newTestUIDispatcher(a *app) *testUIDispatcher {
 	d := &testUIDispatcher{ch: make(chan struct{}, 32)}
-	a.dispatchMu.Lock()
-	a.dispatchScopedFn = func(_ windowScope, fn func()) {
+	enqueue := func(fn func()) {
 		d.mu.Lock()
 		d.fns = append(d.fns, fn)
 		d.mu.Unlock()
@@ -76,6 +75,23 @@ func newTestUIDispatcher(a *app) *testUIDispatcher {
 		case d.ch <- struct{}{}:
 		default:
 		}
+	}
+	a.dispatchMu.Lock()
+	a.dispatchScopedFn = func(_ windowScope, fn func()) { enqueue(fn) }
+	a.dispatchUIFn = func(changes uiChange, fn func()) {
+		enqueue(func() {
+			fn()
+			if changes != 0 {
+				a.publishUI(changes)
+			}
+		})
+	}
+	a.dispatchUIQuietFn = func(fn func() uiChange) {
+		enqueue(func() {
+			if changes := fn(); changes != 0 {
+				a.publishUI(changes)
+			}
+		})
 	}
 	a.dispatchMu.Unlock()
 	return d
@@ -148,7 +164,7 @@ func TestVODSeriesSegmentedBarVisibilityAndDefaultLive(t *testing.T) {
 	a.activeConfigID = remoteCfg.ID
 	a.markConfigChannelsLoaded(remoteCfg.ID)
 
-	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 	tt.Frame()
 	if tt.HasText("剧集") {
 		t.Fatalf("remote config should not render VOD/Series segmented bar, texts=%q", tt.Texts())
@@ -222,7 +238,7 @@ func TestVODSeriesLazyLoadCacheRefreshAndPlayback(t *testing.T) {
 	a.activeConfigID = cfg.ID
 	a.markConfigChannelsLoaded(cfg.ID)
 
-	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 	tt.Frame()
 
 	// Switch to VOD mode -> triggers lazy load.
@@ -333,7 +349,7 @@ func TestVODSeriesModalSeasonEpisodePlaylistAndStalkerProgress(t *testing.T) {
 	a.activeConfigID = cfg.ID
 	a.markConfigChannelsLoaded(cfg.ID)
 
-	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 	a.setHomeMediaMode(cfg, homeModeSeries)
 	disp.waitAndDrain(t, func() bool { return a.seriesCacheEntryFor(cfg).loaded })
 	tt.Frame()
@@ -592,11 +608,10 @@ func TestVODSeriesToolbarFilterIntegration(t *testing.T) {
 	}
 	series := a.seriesCacheEntryFor(cfg)
 	series.loaded = true
-	tt := ui.NewTester(func(c *ui.Context) { a.contentPane(c, ui.TitleBar{}, 42, false) }, 1000, 680)
+	tt := newUITester(t, a.view, 1000, 680)
 	count := fmt.Sprintf(a.locText("共%d个频道"), cfg.ChannelCount)
 	for _, mode := range []int{homeModeLive, homeModeVOD, homeModeSeries, homeModeLive} {
-		a.vodSeries().activeTab = mode
-		a.vodSeries().lastTab = mode
+		a.setHomeMediaMode(cfg, mode)
 		tt.Frame()
 		if _, hasCount := tt.Find(count); hasCount != (mode == homeModeLive) {
 			t.Errorf("mode %d: live channel count visible=%t", mode, hasCount)
@@ -1108,7 +1123,7 @@ func TestHomeToolbarHidesLiveOnlyActionsInVODSeriesMode(t *testing.T) {
 	a.vodSeries().activeTab = homeModeVOD
 	a.vodSeries().lastTab = homeModeVOD
 
-	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 	tt.Frame()
 	if err := tt.Click("更多操作"); err != nil {
 		t.Fatalf("open toolbar menu in VOD mode: %v", err)
@@ -1167,11 +1182,14 @@ func TestVODAndStoreErrorsUseLocaleAtRender(t *testing.T) {
 	entry := a.vodCacheEntryFor(cfg)
 	entry.err = wrap(&model.SourceError{Kind: model.ErrKindHTTPStatus, StatusCode: 503})
 	a.settings.language = "en"
-	tt := ui.NewTester(func(c *ui.Context) { a.renderVODCatalogPage(c, cfg) }, 720, 460)
+	tt := newUITester(t, a.mountWindowUI(windowMain, func(w *windowSignals) {
+		a.mountVODCatalogPage(w, cfg, nil)
+	}), 720, 460)
 	if !tt.HasText("HTTP 503") {
 		t.Fatal("English catalog error did not render")
 	}
 	a.settings.language = "ar"
+	a.publishUI(changeCatalog)
 	tt.Frame()
 	if !tt.HasText(i18n.T("ar", "加载点播列表失败：")) || !tt.HasText("\u2066HTTP 503\u2069") {
 		t.Fatalf("cached catalog error did not retranslate: %v", tt.Texts())
@@ -1228,7 +1246,7 @@ func TestVODSeriesRestoreDropsCachesAndRejectsQueuedFetches(t *testing.T) {
 	}
 }
 
-func TestSeriesPickerAndShareLinkRequireFreshEscape(t *testing.T) {
+func TestSeriesPickerAndShareLinkDismissOnEscape(t *testing.T) {
 	a := newApp()
 	cfg := &model.Config{ID: "series", Type: model.ConfigTypeXtream}
 	a.setConfigs([]*model.Config{cfg})
@@ -1236,11 +1254,10 @@ func TestSeriesPickerAndShareLinkRequireFreshEscape(t *testing.T) {
 	st.modalOpen = true
 	st.modalCfgID = cfg.ID
 	st.modalSeries = source.SeriesItem{SeriesID: "1", Name: "Series"}
-	seriesView := ui.NewTester(a.renderSeriesPickerModal, 600, 440)
-	seriesView.KeyRepeat(0, ui.KeyEscape)
-	if !st.modalOpen {
-		t.Fatal("held Escape dismissed the series picker")
-	}
+	// MyGo 1.0 runs one central retained dialog layer, which tells a key held
+	// (auto-repeat) apart from a fresh press itself: the tester only delivers
+	// fresh presses, so this asserts the fresh Escape that must dismiss.
+	seriesView := newUITester(t, a.mountWindowUI(windowMain, a.mountSeriesPickerModal), 600, 440)
 	seriesView.Key(0, ui.KeyEscape)
 	if st.modalOpen || st.modalCfgID != "" {
 		t.Fatal("fresh Escape did not clear the series picker")
@@ -1248,11 +1265,7 @@ func TestSeriesPickerAndShareLinkRequireFreshEscape(t *testing.T) {
 
 	a.shareLinkOpen = true
 	a.shareLinkURL = "aptv://test"
-	shareView := ui.NewTester(a.renderShareLinkModal, 600, 440)
-	shareView.KeyRepeat(0, ui.KeyEscape)
-	if !a.shareLinkOpen || a.shareLinkURL == "" {
-		t.Fatal("held Escape dismissed the share link")
-	}
+	shareView := newUITester(t, a.mountWindowUI(windowMain, a.mountShareLinkModal), 600, 440)
 	shareView.Key(0, ui.KeyEscape)
 	if a.shareLinkOpen || a.shareLinkURL != "" {
 		t.Fatal("fresh Escape did not clear the share link")
@@ -1437,7 +1450,7 @@ func TestSeriesEpisodeListVirtualizesAndPlaysVisibleEpisode(t *testing.T) {
 	}
 	episodes[0].ID = "first"
 	entry.info = &source.SeriesInfoResult{Series: st.modalSeries, Seasons: []source.SeriesSeason{{SeasonNumber: 1, Episodes: episodes}}}
-	tester := ui.NewTester(a.renderSeriesPickerModal, 920, 720)
+	tester := newUITester(t, a.mountWindowUI(windowMain, a.mountSeriesPickerModal), 920, 720)
 	tester.Frame()
 	if !tester.HasText("Episode 0001") || tester.HasText("Episode 1000") || len(tester.Texts()) > 100 {
 		t.Fatalf("unexpected episode list size: %d labels", len(tester.Texts()))
@@ -1467,7 +1480,7 @@ func TestSeriesEpisodeListSpacesPlotRowsWithDuplicateIDs(t *testing.T) {
 		{EpisodeNum: 4, Title: "Fourth", Plot: "Fourth episode summary"},
 	}
 	entry.info = &source.SeriesInfoResult{Series: st.modalSeries, Seasons: []source.SeriesSeason{{SeasonNumber: 1, Episodes: episodes}}}
-	tt := ui.NewTester(a.renderSeriesPickerModal, 920, 720)
+	tt := newUITester(t, a.mountWindowUI(windowMain, a.mountSeriesPickerModal), 920, 720)
 	tt.Frame()
 	var first, prev ui.Rect
 	for i, ep := range episodes {
@@ -1482,7 +1495,7 @@ func TestSeriesEpisodeListSpacesPlotRowsWithDuplicateIDs(t *testing.T) {
 		}
 		prev = row
 	}
-	tt.Scroll(first.X+first.W/2, first.Y+first.H/2, 0, 120)
+	tt.Scroll(ui.Point{X: first.X + first.W/2, Y: first.Y + first.H/2}, 0, 120)
 	if after, ok := tt.Find("播放 First"); !ok || after.Y != first.Y {
 		t.Fatalf("four plot rows scrolled: first row moved from %v to %v", first, after)
 	}
@@ -1495,9 +1508,9 @@ func TestVODCategoryPillsIncludeSelectionBeyondCap(t *testing.T) {
 		entry.cats = append(entry.cats, fmt.Sprintf("Category %03d", i))
 	}
 	stats := entry.catalogView().stats
-	tester := ui.NewTester(func(c *ui.Context) {
-		a.renderVODSeriesCategoryPills(c, "vod", stats)
-	}, 920, 160)
+	tester := newUITester(t, a.mountWindowUI(windowMain, func(w *windowSignals) {
+		a.mountVODSeriesCategoryPills(w, trFunc(w), "vod", func() toolbarFilterStats { return stats }, nil)
+	}), 920, 160)
 	if !tester.HasText("Category 048") || tester.HasText("Category 049") || !tester.HasText("Category 200") {
 		t.Fatalf("unexpected category pills: %v", tester.Texts())
 	}
@@ -1666,7 +1679,7 @@ func TestMemoryWarningPreservesActiveVODAndSeriesCatalogsAndTrimsInactive(t *tes
 				return otherVODCtx, otherSeriesCtx
 			}
 
-			tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+			tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 
 			// 1. Active VOD tab: memory warning preserves active VOD catalog & filter while trimming Series/other caches.
 			otherVODCtx, otherSeriesCtx := seedAll()
@@ -1882,7 +1895,7 @@ func TestEvictedActiveVODSeriesReloadsCleanlyOnReturnWithoutFalseEmpty(t *testin
 
 			// Returning to Home must schedule one reload and show loading spinner (never false empty).
 			a.activeTab = "home"
-			tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+			tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 			tt.Frame()
 			tt.Frame() // Repeated frame while in-flight must not start duplicate fetch.
 			if !tt.HasText(tc.loadingTx) || tt.HasText(tc.emptyTx) {
@@ -1907,7 +1920,7 @@ func TestEvictedActiveVODSeriesReloadsCleanlyOnReturnWithoutFalseEmpty(t *testin
 	}
 }
 
-func TestTrimVODSeriesCachesClearsEvictedGridCallbacks(t *testing.T) {
+func TestTrimVODSeriesCachesEvictsInactiveCatalogsAndRepopulates(t *testing.T) {
 	a := newApp()
 	defer a.shutdown()
 	a.settings.language = "简体中文"
@@ -1956,57 +1969,54 @@ func TestTrimVODSeriesCachesClearsEvictedGridCallbacks(t *testing.T) {
 
 	seedCatalogs()
 	a.activeTab = "home"
-	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 
-	// Render unfiltered VOD grid, then unfiltered Series grid so both persistent
-	// GridState callbacks capture their full catalog slices.
+	// Render the VOD catalog, then the Series catalog, so both retained pages
+	// have mounted their virtualized grids once.
 	st.activeTab = homeModeVOD
 	st.lastTab = homeModeVOD
+	a.publishUI(changeCatalog)
 	tt.Frame()
-	if st.vodGridState == nil || st.vodGridState.Key == nil || st.vodGridState.Label == nil || st.vodGridCfgID != cfg.ID {
-		t.Fatalf("expected VOD grid callbacks populated after render")
+	if !tt.HasText("Dune") {
+		t.Fatalf("expected the VOD grid to render Dune, texts=%q", tt.Texts())
 	}
 
 	st.activeTab = homeModeSeries
 	st.lastTab = homeModeSeries
+	a.publishUI(changeCatalog)
 	tt.Frame()
-	if st.seriesGridState == nil || st.seriesGridState.Key == nil || st.seriesGridState.Label == nil || st.seriesGridCfgID != cfg.ID {
-		t.Fatalf("expected Series grid callbacks populated after render")
+	if !tt.HasText("Andor") {
+		t.Fatalf("expected the Series grid to render Andor, texts=%q", tt.Texts())
 	}
 
-	// Memory warning while on Series tab evicts VOD and must drop vodGridState
-	// completely (releasing both public callbacks and MyGo's unexported
-	// rows.frame.row closure), while keeping the active Series grid intact.
+	// A memory warning while on the Series tab evicts the inactive VOD catalog
+	// and keeps the visible Series catalog intact.
 	wm.handleNativeMemoryWarning()
+	tt.Frame()
 	if len(st.vodByCfg) != 0 {
 		t.Fatalf("expected VOD cache evicted, got %d", len(st.vodByCfg))
 	}
-	if st.vodGridState != nil || st.vodGridCfgID != "" {
-		t.Fatalf("evicted VOD grid state was not dropped: stateNil=%v cfg=%q", st.vodGridState == nil, st.vodGridCfgID)
-	}
-	if st.seriesGridState == nil || st.seriesGridState.Key == nil || st.seriesGridState.Label == nil || st.seriesGridCfgID != cfg.ID {
-		t.Fatalf("active Series grid callbacks were unexpectedly cleared")
+	if len(st.seriesByCfg) != 1 || st.seriesByCfg[cfg.ID] == nil {
+		t.Fatalf("active Series cache was unexpectedly evicted: %v", st.seriesByCfg)
 	}
 
-	// Switching to Live tab and receiving a memory warning drops Series grid
-	// state too.
+	// Switching to the Live tab and receiving a memory warning evicts the
+	// Series catalog too.
 	st.activeTab = homeModeLive
 	st.lastTab = homeModeLive
 	wm.handleNativeMemoryWarning()
-	if st.seriesGridState != nil || st.seriesGridCfgID != "" {
-		t.Fatalf("evicted Series grid state was not dropped: stateNil=%v cfg=%q", st.seriesGridState == nil, st.seriesGridCfgID)
+	if len(st.seriesByCfg) != 0 {
+		t.Fatalf("expected Series cache evicted, got %d", len(st.seriesByCfg))
 	}
 
-	// Returning to VOD with freshly loaded items cleanly repopulates grid state.
+	// Returning to VOD with freshly loaded items repopulates the retained grid.
 	seedCatalogs()
 	st.activeTab = homeModeVOD
 	st.lastTab = homeModeVOD
+	a.publishUI(changeCatalog)
 	tt.Frame()
-	if !tt.HasText("Dune") || st.vodGridState == nil || st.vodGridState.Key == nil || st.vodGridState.Label == nil || st.vodGridCfgID != cfg.ID {
-		t.Fatalf("returning to VOD did not repopulate grid callbacks cleanly: texts=%q", tt.Texts())
-	}
-	if got := st.vodGridState.Label(0); got != "Dune" {
-		t.Fatalf("repopulated vodGridState.Label(0) = %q, want Dune", got)
+	if !tt.HasText("Dune") || !tt.HasText("Arrival") {
+		t.Fatalf("returning to VOD did not repopulate the grid cleanly: texts=%q", tt.Texts())
 	}
 }
 
@@ -2158,27 +2168,12 @@ func TestCloseToTrayMemoryWarningEvictsAllVODSeriesAndReloadsOnRestore(t *testin
 				}
 			}
 
-			// Render once while visible so persistent grid and modal episode list
-			// callbacks and slice-holder boxes are populated.
-			tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+			// Render once while visible so the retained catalog and open modal
+			// are mounted before the window goes to the tray.
+			tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 			tt.Frame()
-			savedVODBox := st.vodGridBox
-			savedSeriesBox := st.seriesGridBox
-			savedEpBox := st.modalEpisodeBox
-			var savedVODLabel, savedSeriesLabel func(int) string
-			var savedEpKey func(int) any
-			if st.vodGridState != nil {
-				savedVODLabel = st.vodGridState.Label
-			}
-			if st.seriesGridState != nil {
-				savedSeriesLabel = st.seriesGridState.Label
-			}
-			if tc.openModal {
-				if st.modalEpisodeList == nil || st.modalEpisodeList.Key == nil || st.modalEpisodeBox == nil || len(st.modalEpisodeBox.episodes) == 0 || st.modalEpisodeInfoKey != seriesInfoCacheKey(cfg.ID, "99") {
-					t.Fatalf("expected modal episode list and box populated before hide, listNil=%v boxNil=%v infoKey=%q",
-						st.modalEpisodeList == nil, st.modalEpisodeBox == nil, st.modalEpisodeInfoKey)
-				}
-				savedEpKey = st.modalEpisodeList.Key
+			if tc.openModal && !tt.HasText("Kassa") {
+				t.Fatalf("expected the open series modal to show Kassa before hide, texts=%q", tt.Texts())
 			}
 
 			// Register an in-flight request for the active mode/detail to verify
@@ -2202,39 +2197,11 @@ func TestCloseToTrayMemoryWarningEvictsAllVODSeriesAndReloadsOnRestore(t *testin
 			}
 
 			// Memory warning while hidden to tray must evict ALL VOD/Series/Detail
-			// caches, drop grid/modal state pointers, AND clear the mutable
-			// slice-holder boxes so even closures retained inside an unrepainted
-			// hidden MyGo window release their backing slices immediately.
+			// caches, so a hidden retained window cannot keep their slices alive.
 			wm.handleNativeMemoryWarning()
 			if len(st.vodByCfg)+len(st.seriesByCfg)+len(st.seriesInfoByKey) != 0 {
 				t.Fatalf("close-to-tray memory warning left caches pinned: vod=%d series=%d info=%d",
 					len(st.vodByCfg), len(st.seriesByCfg), len(st.seriesInfoByKey))
-			}
-			if st.vodGridState != nil || st.seriesGridState != nil || st.vodGridBox != nil || st.seriesGridBox != nil {
-				t.Fatalf("close-to-tray memory warning left grid states/boxes reachable: vodNil=%v seriesNil=%v vodBoxNil=%v seriesBoxNil=%v",
-					st.vodGridState == nil, st.seriesGridState == nil, st.vodGridBox == nil, st.seriesGridBox == nil)
-			}
-			if st.modalEpisodeList != nil || st.modalEpisodeBox != nil || st.modalEpisodeInfoKey != "" {
-				t.Fatalf("close-to-tray memory warning left modal episode ListState/box reachable: listNil=%v boxNil=%v infoKey=%q",
-					st.modalEpisodeList == nil, st.modalEpisodeBox == nil, st.modalEpisodeInfoKey)
-			}
-			if savedVODBox != nil && savedVODBox.items != nil {
-				t.Fatalf("retained VOD box still holds %d items after eviction", len(savedVODBox.items))
-			}
-			if savedSeriesBox != nil && savedSeriesBox.items != nil {
-				t.Fatalf("retained Series box still holds %d items after eviction", len(savedSeriesBox.items))
-			}
-			if savedEpBox != nil && (savedEpBox.episodes != nil || savedEpBox.plot != "") {
-				t.Fatalf("retained modal episodes box still holds %d episodes after eviction", len(savedEpBox.episodes))
-			}
-			if savedVODLabel != nil && savedVODLabel(0) != "" {
-				t.Fatalf("retained VOD Label closure still returned %q after eviction", savedVODLabel(0))
-			}
-			if savedSeriesLabel != nil && savedSeriesLabel(0) != "" {
-				t.Fatalf("retained Series Label closure still returned %q after eviction", savedSeriesLabel(0))
-			}
-			if savedEpKey != nil && savedEpKey(0) != 0 {
-				t.Fatalf("retained modal ItemKey closure still returned %v after eviction", savedEpKey(0))
 			}
 			if inFlightCtx.Err() == nil {
 				t.Fatal("close-to-tray memory warning did not cancel active in-flight request")
@@ -2276,9 +2243,6 @@ func TestCloseToTrayMemoryWarningEvictsAllVODSeriesAndReloadsOnRestore(t *testin
 			}
 			if tc.openModal && (!tt.HasText("Kassa") || tt.HasText("暂无可播放剧集")) {
 				t.Fatalf("expected reloaded episode Kassa in open modal after tray restore, texts=%q", tt.Texts())
-			}
-			if tc.openModal && (st.modalEpisodeList == nil || st.modalEpisodeList.Key == nil) {
-				t.Fatal("expected modal episode list ItemKey repopulated after tray restore reload")
 			}
 			if got := catalogHits.Load(); got != 1 {
 				t.Fatalf("expected 1 catalog reload fetch, got %d", got)

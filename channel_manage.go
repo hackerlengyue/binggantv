@@ -32,6 +32,7 @@ import (
 	"unicode"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/choice"
@@ -823,7 +824,6 @@ type remoteLogoFetchJob struct {
 	logoEpoch     uint64
 	reqCtx        context.Context
 	hasDispatcher bool
-	services      ui.Services
 	systemScope   string
 	resolveProxy  func(*http.Request) (*url.URL, error)
 	nativeState   *remoteLogoNativeProxyState
@@ -1143,10 +1143,10 @@ func executeRemoteLogoFetch(job remoteLogoFetchJob) {
 	if job.reqCtx.Err() != nil || a.isShuttingDown() {
 		finishWithoutResult()
 	} else if job.hasDispatcher {
-		a.dispatchTo(winScopeMain|winScopePlayer, commit)
+		a.dispatchUI(changeCatalogCards, commit)
 	} else {
 		commit()
-		job.services.Invalidate()
+		a.publishUI(changeCatalogCards)
 	}
 }
 
@@ -2071,7 +2071,7 @@ func (a *app) remoteLogoCacheKey(cfg *model.Config, ch model.Channel, logoURL st
 	return key, true
 }
 
-func (a *app) getRemoteLogoBitmapWithContext(c *ui.Context, cfg *model.Config, ch model.Channel, logoURL string) *ui.Bitmap {
+func (a *app) getRemoteLogoBitmap(cfg *model.Config, ch model.Channel, logoURL string) *ui.Bitmap {
 	logoURL = strings.TrimSpace(logoURL)
 	reqCtx := a.baseContext()
 	if logoURL == "" || reqCtx.Err() != nil {
@@ -2117,7 +2117,7 @@ func (a *app) getRemoteLogoBitmapWithContext(c *ui.Context, cfg *model.Config, c
 	}
 	hasDispatcher := a.hasDispatcher()
 	if a.remoteLogoInFlight[cacheKey] || time.Now().Before(a.remoteLogoRetryAfter[cacheKey]) ||
-		(!hasDispatcher && (c == nil || !a.enableAutoProbes)) {
+		(!hasDispatcher && !a.enableAutoProbes) {
 		return nil
 	}
 	if !a.needsCustomLogoClient(cfg, ch) {
@@ -2128,10 +2128,6 @@ func (a *app) getRemoteLogoBitmapWithContext(c *ui.Context, cfg *model.Config, c
 		return nil
 	}
 	logoEpoch := a.remoteLogoEpoch
-	var services ui.Services
-	if !hasDispatcher && c != nil {
-		services = c.Services()
-	}
 	job := remoteLogoFetchJob{
 		app:           a,
 		client:        client,
@@ -2141,7 +2137,6 @@ func (a *app) getRemoteLogoBitmapWithContext(c *ui.Context, cfg *model.Config, c
 		logoEpoch:     logoEpoch,
 		reqCtx:        reqCtx,
 		hasDispatcher: hasDispatcher,
-		services:      services,
 		systemScope:   systemScope,
 		resolveProxy:  remoteLogoNativeProxyResolver,
 		nativeState:   nativeState,
@@ -2299,7 +2294,7 @@ func executeLogoDecode(job logoDecodeJob) {
 		return
 	}
 	// Repaint both main and player windows so getLogoBitmap promotes the decoded image.
-	a.dispatchTo(winScopeMain|winScopePlayer, func() {})
+	a.dispatchUI(changeCatalogCards, nil)
 }
 
 // validateCustomLocalLogoPath validates that raw is an absolute PNG path directly inside
@@ -2392,13 +2387,13 @@ func (a *app) getCustomLocalLogoBitmap(rawPath string) *ui.Bitmap {
 // 2) explicitly imported local custom PNG under customLogosDir (always honored even when built-in logos are disabled),
 // 3) real on-disk built-in or custom PNG (respecting useBuiltinLogo and per-config HideBuiltinLogo).
 // Returns nil when the channel has no real logo asset.
-func (a *app) resolveChannelLogoBitmap(c *ui.Context, cfg *model.Config, ch model.Channel, chName string, lightTheme bool) *ui.Bitmap {
+func (a *app) resolveChannelLogoBitmap(cfg *model.Config, ch model.Channel, chName string, lightTheme bool) *ui.Bitmap {
 	if ch != nil {
 		if logoVal := strings.TrimSpace(ch[model.KeyTvgLogo]); logoVal != "" {
 			scheme, _, hasScheme := strings.Cut(logoVal, "://")
 			if hasScheme && (strings.EqualFold(scheme, "http") || strings.ToLower(scheme) == "https") {
 				if a.isLiveUI() {
-					if bm := a.getRemoteLogoBitmapWithContext(c, cfg, ch, logoVal); bm != nil {
+					if bm := a.getRemoteLogoBitmap(cfg, ch, logoVal); bm != nil {
 						return bm
 					}
 				}
@@ -3012,10 +3007,9 @@ func (a *app) publishCustomLogo(staged, dest string) error {
 		if a.hasDispatcher() {
 			go func() {
 				resolver.Reload()
-				a.dispatch(func() {
+				a.dispatchUI(changeCatalog, func() {
 					if a.logoResolver == resolver {
 						a.clearImportedLogoCache()
-						a.invalidateOtherWindows()
 					}
 				})
 			}()
@@ -3117,7 +3111,7 @@ func (a *app) runChannelLogoImport(scope channelLogoImportScope) {
 		return
 	}
 	staged, dest, cleanup, applyErr := prepareCustomLogo(paths[0], scope.chName)
-	a.dispatch(func() {
+	a.dispatchUI(changeCatalog, func() {
 		if cleanup != nil {
 			defer cleanup()
 		}
@@ -3140,7 +3134,6 @@ func (a *app) runChannelLogoImport(scope channelLogoImportScope) {
 		}
 		a.chFormLogo = dest
 		a.setNotice(fmt.Sprintf(scope.successTemplate, filepath.Base(dest)), false)
-		a.invalidateOtherWindows()
 	})
 }
 
@@ -3148,17 +3141,22 @@ func (a *app) runChannelLogoImport(scope channelLogoImportScope) {
 // logo field, so importing a logo never needs a hand-typed path. The dialog opens on its own
 // goroutine because it blocks until dismissed; the form scope and the button's localized texts
 // are captured here, on the UI thread, before it starts.
-func (a *app) renderChannelLogoImportButton(c *ui.Context) {
-	busy := a.channelModalBusy || a.addChannelModalWriteInFlight()
-	btn := action.Button(c.Key("ch-logo-import"), a.locText("导入本地台标..."), action.ButtonProps{
+func (a *app) renderChannelLogoImportButton(w *windowSignals) {
+	tr := trFunc(w)
+	busy := func() bool { return a.channelModalBusy || a.addChannelModalWriteInFlight() }
+	btn := action.Button(tr("导入本地台标..."), action.ButtonProps{
 		Variant: action.Default,
 		Size:    theme.Middle,
-	}).Disabled(busy)
-	btn.Tooltip(a.locText("从本地选择 png、jpg、jpeg 或 webp 图片，复制到内置台标目录"))
-	if !busy && btn.Clicked() {
+	})
+	btn.Disabled(busy)
+	btn.Tooltip(tr("从本地选择 png、jpg、jpeg 或 webp 图片，复制到内置台标目录"))
+	btn.OnClick(func() {
+		if busy() {
+			return
+		}
 		scope := a.captureChannelLogoImport()
 		go a.runChannelLogoImport(scope)
-	}
+	})
 }
 
 // invalidateConfigThumbnails marks cached thumbnails for cfg's channels as stale when
@@ -3379,7 +3377,7 @@ func (a *app) requestChannelProbeKeyed(cfg *model.Config, ch model.Channel, key 
 				Force:              forcePreview,
 				SkipWhenQueueFull:  capabilityMask != 0,
 			}, func(res preview.ThumbnailResult) {
-				a.dispatchTo(winScopeMain, func() {
+				a.dispatchUI(changeCatalogCards, func() {
 					if a.thumbBitmapGen != bmGen {
 						return
 					}
@@ -3410,7 +3408,7 @@ func (a *app) requestChannelProbeKeyed(cfg *model.Config, ch model.Channel, key 
 			// (it opens with `_ = client`), so resolving a pooled *http.Client here only
 			// allocated a proxy config per frame for a value nothing reads (BUG-083b).
 			a.previewMgr.RequestRefresh(key, ch.URL(), ua, ref, hdrs, nil, proxyURL, disableSysProxy, a.settings.rtspOverTCP, func(refreshedKey string) {
-				a.dispatchTo(winScopeMain, func() {
+				a.dispatchUI(changeCatalogCards, func() {
 					if a.thumbBitmapGen != bmGen {
 						return
 					}
@@ -3439,7 +3437,7 @@ func (a *app) requestChannelLatency(ctx context.Context, cfg *model.Config, ch m
 		headers = probeHeaders
 	}
 	onDone := func(_ preview.LatencyEntry) {
-		a.dispatchTo(winScopeMain|winScopePlayer, func() {})
+		a.dispatchUIQuiet(func() uiChange { return a.pagesProbeCompletionBits() })
 	}
 	if force {
 		return a.previewMgr.RefreshLatency(ctx, client, key, streamURL, ua, headers, onDone)
@@ -3759,7 +3757,7 @@ func (a *app) recordRecentlyPlayed(cfgID string, ch model.Channel) {
 		if err := db.RecordRecentlyPlayed(cfgID, ch, maxCount); err == nil {
 			if list, listErr := db.ListRecentlyPlayed(maxCount); listErr == nil {
 				a.recentPlayed = list
-				a.invalidateOtherWindows()
+				a.publishUI(changeCatalog)
 				return
 			}
 		}
@@ -3775,7 +3773,7 @@ func (a *app) recordRecentlyPlayed(cfgID string, ch model.Channel) {
 	if len(a.recentPlayed) > maxCount {
 		a.recentPlayed = a.recentPlayed[:maxCount]
 	}
-	a.invalidateOtherWindows()
+	a.publishUI(changeCatalog)
 }
 
 // deleteChannelFromConfig atomically removes one channel entry from a writable config via SQLite CAS.
@@ -4135,7 +4133,7 @@ func (a *app) moveConfigOrder(id string, delta int) {
 	for i, c := range a.configs {
 		c.Seq = i
 	}
-	a.invalidateOtherWindows()
+	a.publishUI(changeCatalog | changeNavigation)
 }
 
 func (a *app) noticeChannelStoreWriteRefusal(err error) {
@@ -4144,11 +4142,9 @@ func (a *app) noticeChannelStoreWriteRefusal(err error) {
 		// A mutator and its UI caller may both report the same refusal; keep the
 		// standard notice single instead of stacking duplicate toasts.
 		if n := len(a.pendingToasts); n > 0 && a.pendingToasts[n-1].Title == msg {
-			a.invalidateOtherWindows()
 			return
 		}
 		a.setNotice(msg, true)
-		a.invalidateOtherWindows()
 		return
 	}
 	// beginUIStoreWrite already reports restore refusals.
@@ -4236,7 +4232,7 @@ func (a *app) persistFavoriteOrder(reorder func([]model.Favorite) []model.Favori
 		a.favorites = next
 		a.rebuildFavoriteIndex()
 		a.favoritesRev++
-		a.invalidateOtherWindows()
+		a.publishUI(changeCatalog | changeNavigation)
 		return true
 	}
 	if a.store != nil && a.hasDispatcher() {
@@ -4432,7 +4428,7 @@ func (a *app) applyDeletedFavorites(keySet map[string]bool, deleted int) {
 		removed = deleted
 	}
 	a.setNotice(fmt.Sprintf(a.locText("已取消收藏 %d 个频道"), removed), false)
-	a.invalidateOtherWindows()
+	a.publishUI(changeCatalog | changeNavigation)
 }
 
 // reorderListedFavorites moves the favorites at the listed positions before listed position
@@ -4571,7 +4567,7 @@ func (a *app) reorderListedChannels(cfgID string, listed []model.Channel, from [
 	invalidated := false
 	defer func() {
 		if reloaded && !invalidated {
-			a.invalidateOtherWindows()
+			a.publishUI(changeCatalog | changeNavigation)
 		}
 	}()
 	const maxAttempts = 4
@@ -4586,7 +4582,7 @@ func (a *app) reorderListedChannels(cfgID string, listed []model.Channel, from [
 			cp.Selected = cur.Selected
 			*cur = *cp
 			a.bumpConfigRev(cur.ID)
-			a.invalidateOtherWindows()
+			a.publishUI(changeCatalog | changeNavigation)
 			invalidated = true
 			return true
 		}
@@ -4601,7 +4597,7 @@ func (a *app) reorderListedChannels(cfgID string, listed []model.Channel, from [
 			cp.Rev = newRev
 			*cur = *cp
 			a.bumpConfigRev(cur.ID)
-			a.invalidateOtherWindows()
+			a.publishUI(changeCatalog | changeNavigation)
 			invalidated = true
 			return true
 		}
@@ -4695,141 +4691,13 @@ func (a *app) reorderListedConfigs(listed []*model.Config, from []int, to int) b
 	for i, cfg := range a.configs {
 		cfg.Seq = i
 	}
-	a.invalidateOtherWindows()
+	a.publishUI(changeCatalog | changeNavigation)
 	return true
 }
 
-// beginChannelGridSelection returns the grid's multi-selection for the listed channels when
-// batch mode is on, preloaded from a.batchSelected so the grid draws the chosen cells. With the
-// Selection set the grid itself handles Cmd-click, Shift-click, Shift with the arrows and Cmd+A;
-// the play buttons and checkboxes of a cell update the same Selection (channelGridToggle), so
-// the two never disagree. It returns nil, leaving the grid without multi-selection, otherwise.
-//
-// Unchanged selection and projection revisions let repaint frames reuse the
-// Selection without allocating a map or walking the listed channels.
-func (a *app) beginChannelGridSelection(gs *ui.GridState, items []model.Channel, isFavList, enabled bool) *ui.Selection[string] {
-	if gs == nil {
-		return nil
-	}
-	extra := a.pagesExtra()
-	if !enabled {
-		gs.Selection = nil
-		if extra.gridSelections != nil {
-			delete(extra.gridSelections, gs)
-		}
-		return nil
-	}
-	projRev := extra.homeProj.rev
-	if isFavList {
-		projRev = extra.favProj.rev
-	}
-	if cached, ok := extra.gridSelections[gs]; ok && cached.sel != nil &&
-		cached.selectionRev == a.batchSelectionRev && cached.projRev == projRev &&
-		cached.count == len(items) && cached.selected == len(a.batchSelected) {
-		gs.Selection = cached.sel
-		return cached.sel
-	}
-	sel := &ui.Selection[string]{}
-	for i := range items {
-		if !a.batchSelected[itemSelectionID(items[i], isFavList)] {
-			continue
-		}
-		if key, ok := gs.Key(i).(string); ok {
-			sel.Add(key)
-		}
-	}
-	gs.Selection = sel
-	if extra.gridSelections == nil {
-		extra.gridSelections = make(map[*ui.GridState]pagesGridSelectionCache)
-	}
-	extra.gridSelections[gs] = pagesGridSelectionCache{
-		sel: sel, selectionRev: a.batchSelectionRev, projRev: projRev, count: len(items), selected: len(a.batchSelected),
-	}
-	return sel
-}
-
-// applyChannelGridSelection writes the grid's selection back into a.batchSelected. Only the
-// listed channels are touched: a channel hidden by a search, the category filter or a banned
-// category keeps the selection that the batch bar leaves out of 移动分组 and 删除选中 anyway.
-func (a *app) applyChannelGridSelection(sel *ui.Selection[string], gs *ui.GridState, items []model.Channel, isFavList bool) {
-	if sel == nil {
-		return
-	}
-	for i := range items {
-		eid := itemSelectionID(items[i], isFavList)
-		if key, ok := gs.Key(i).(string); ok && sel.Has(key) {
-			a.setBatchSelected(eid, true)
-		} else {
-			a.setBatchSelected(eid, false)
-		}
-	}
-	// The grid's selection is current now; remember the matching revision so the next
-	// frame can keep reusing this Selection instead of rebuilding it.
-	extra := a.pagesExtra()
-	if cached, ok := extra.gridSelections[gs]; ok && cached.sel == sel {
-		cached.selectionRev = a.batchSelectionRev
-		cached.count = len(items)
-		cached.selected = len(a.batchSelected)
-		extra.gridSelections[gs] = cached
-	}
-}
-
-// channelGridToggle toggles listed item i in the grid's Selection, reporting whether it did.
-// Without a Selection, the caller falls back to toggling a.batchSelected itself.
-func channelGridToggle(sel *ui.Selection[string], gs *ui.GridState, i int) bool {
-	if sel == nil {
-		return false
-	}
-	key, ok := gs.Key(i).(string)
-	if !ok {
-		return false
-	}
-	if sel.Has(key) {
-		sel.Remove(key)
-	} else {
-		sel.Add(key)
-	}
-	return true
-}
-
-// channelGridSet chooses or unchoses listed item i in the grid's Selection.
-func channelGridSet(sel *ui.Selection[string], gs *ui.GridState, i int, on bool) bool {
-	if sel == nil {
-		return false
-	}
-	key, ok := gs.Key(i).(string)
-	if !ok {
-		return false
-	}
-	if on {
-		sel.Add(key)
-	} else {
-		sel.Remove(key)
-	}
-	return true
-}
-
-// toggleChannelGridSelection toggles listed item i of a batch selection, keeping a.batchSelected
-// authoritative for the next frame when the grid has no Selection.
-func (a *app) toggleChannelGridSelection(sel *ui.Selection[string], gs *ui.GridState, i int, eid string) {
-	if channelGridToggle(sel, gs, i) {
-		return
-	}
-	a.setBatchSelected(eid, !a.batchSelected[eid])
-}
-
-// setChannelGridSelection chooses or unchoses listed item i of a batch selection.
-func (a *app) setChannelGridSelection(sel *ui.Selection[string], gs *ui.GridState, i int, eid string, on bool) {
-	if channelGridSet(sel, gs, i, on) {
-		return
-	}
-	a.setBatchSelected(eid, on)
-}
-
-// dragOrderGuard snapshots the rendered item ID order when a primary pointer press starts
-// over a reorderable grid/list so a mid-drag refresh, insertion, deletion, or external
-// reorder cannot cause MyGo's index-based Reorder callback to move the wrong item on drop.
-// Immutable projection snapshots let the guard verify an unchanged drop in O(1).
+// dragOrderGuard refuses a drop whose rendered order changed between the press
+// that started the drag and the drop, so a stale drag can never reorder a list
+// the page has already rebuilt.
 type dragOrderGuard struct {
 	renderedOrder []string
 	renderedRev   uint64
@@ -4838,14 +4706,9 @@ type dragOrderGuard struct {
 	hasPressOrder bool
 }
 
-func dragOrderGuardState(c *ui.Context, key string) *dragOrderGuard {
-	return ui.Local(c.Root(), key, func() dragOrderGuard {
-		return dragOrderGuard{}
-	})
-}
-
-// setRenderedWithRev registers an immutable ID slice (such as a projection's itemIDs) and
-// its monotonic revision so observe records the snapshot in O(1) with zero allocations.
+// setRenderedWithRev registers an immutable ID slice (such as a projection's
+// itemIDs) and its monotonic revision so observe records the snapshot in O(1)
+// with zero allocations.
 func (g *dragOrderGuard) setRenderedWithRev(order []string, rev uint64) {
 	if g == nil {
 		return
@@ -4880,227 +4743,520 @@ func (g *dragOrderGuard) acceptDrop(currentOrder []string) bool {
 	return slices.Equal(pressOrder, currentOrder)
 }
 
-// batchSessionState tracks batch-mode enter/exit transitions on the window root so exiting
-// batch mode in any view or tab invalidates stored Shift-click anchors everywhere.
-type batchSessionState struct {
-	active bool
-	gen    uint64
-}
-
-func syncBatchSession(c *ui.Context, active bool) uint64 {
-	sess := ui.Local(c.Root(), "kankan:batch-session", func() batchSessionState {
-		return batchSessionState{}
-	})
-	if sess.active != active {
-		sess.active = active
-		sess.gen++
-	}
-	return sess.gen
-}
-
-func clearChannelGridSelections(states ...*ui.GridState) {
-	for _, gs := range states {
-		if gs != nil {
-			gs.Selection = nil
+// a3ModalWidth clamps a modal's desired width to the window, keeping a gutter
+// on both sides. Read in a style binding, it follows a window resize.
+func a3ModalWidth(w *windowSignals, desired float32) s.Attr {
+	return s.Dynamic(func() s.Attr {
+		winW := float32(0)
+		if w != nil && w.size != nil {
+			winW = w.size.Get().Width
 		}
-	}
-}
-
-// channelGridBatchPivot tracks the last non-Shift anchor item by stable item ID (plus its
-// batch-session generation) so Shift-click survives filtering, deletion, and reordering, and
-// resets cleanly across batch-mode exits/re-entries.
-type channelGridBatchPivot struct {
-	anchorID   string
-	sessionGen uint64
-}
-
-func channelGridPivotState(c *ui.Context, key string) *channelGridBatchPivot {
-	return ui.Local(c.Root(), key, func() channelGridBatchPivot {
-		return channelGridBatchPivot{}
+		width := desired
+		if winW > 0 {
+			width = min(width, max(float32(320), winW-48))
+		}
+		return s.Width(width)
 	})
 }
 
-func prepareChannelGridBatchPivot(c *ui.Context, key string, gs *ui.GridState, batchMode bool) *channelGridBatchPivot {
-	gen := syncBatchSession(c, batchMode)
-	pivot := channelGridPivotState(c, key)
-	if !batchMode || pivot.sessionGen != gen {
-		pivot.anchorID = ""
-		pivot.sessionGen = gen
-	}
-	if !batchMode && gs != nil {
-		gs.Selection = nil
-	}
-	return pivot
+// a3ModalHeight clamps a modal body's height to the window.
+func a3ModalHeight(w *windowSignals, desired, overhead, floor float32) s.Attr {
+	return s.Dynamic(func() s.Attr {
+		winH := float32(0)
+		if w != nil && w.size != nil {
+			winH = w.size.Get().Height
+		}
+		height := desired
+		if winH > 0 {
+			height = min(height, max(floor, winH-overhead))
+		}
+		return s.MaxHeight(height)
+	})
 }
 
-// channelGridSelectAll selects every listed item in gs while leaving the Shift-click anchor
-// untouched.
-func channelGridSelectAll(sel *ui.Selection[string], gs *ui.GridState, n int) {
-	if sel == nil || n <= 0 {
+// mountChannelModals mounts every modal this lane owns: the category manager,
+// the favorite group editor, the channel detail sheet, and the series picker.
+func (a *app) mountChannelModals(w *windowSignals) {
+	if w == nil {
 		return
 	}
-	for j := range n {
-		if key, ok := gs.Key(j).(string); ok {
-			sel.Add(key)
+	a.mountCategoryManageModal(w)
+	a.mountFavoriteGroupModal(w)
+	a.mountChannelDetailModal(w)
+	a.mountSeriesPickerModal(w)
+}
+
+// mountCategoryManageModal mounts the 频道分类 manager. Its body follows the
+// catalog revision, so an asynchronous add/rename/delete shows as it lands.
+func (a *app) mountCategoryManageModal(w *windowSignals) {
+	if w.modal.categoryOpen == nil {
+		w.modal.categoryOpen = ui.NewSignal(a.catModalOpen)
+	}
+	open := w.modal.categoryOpen
+	tr := trFunc(w)
+	rev := ui.NewSignal[uint64](0)
+	a.watchWindowUI(w, changeModal|changeCatalog, func() {
+		if open.Peek() != a.catModalOpen {
+			open.Set(a.catModalOpen)
+		}
+		rev.Update(func(v uint64) uint64 { return v + 1 })
+	})
+	search := ui.NewSignal(a.catSearchQuery)
+	newName := ui.NewSignal(a.catNewName)
+	renameOrig := ui.NewSignal(a.catRenameOrig)
+	renameNew := ui.NewSignal(a.catRenameNew)
+	modalErr := ui.NewSignal(a.catModalError)
+	deleteConfirm := ui.NewSignal("")
+	cancelRename := func() {
+		renameOrig.Set("")
+		renameNew.Set("")
+		modalErr.Set("")
+	}
+	closeModal := func() {
+		a.catModalOpen = false
+		a.catModalError = ""
+		a.catNewName = ""
+		a.catRenameOrig = ""
+		a.catRenameNew = ""
+		deleteConfirm.Set("")
+		cancelRename()
+		a.publishUI(changeModal)
+	}
+	ui.Watch(search.Get, func(v, _ string) {
+		a.catSearchQuery = v
+		deleteConfirm.Set("")
+		cancelRename()
+	})
+	ui.Watch(newName.Get, func(v, _ string) { a.catNewName = v })
+	ui.Watch(renameOrig.Get, func(v, _ string) { a.catRenameOrig = v })
+	ui.Watch(renameNew.Get, func(v, _ string) { a.catRenameNew = v })
+	ui.Watch(modalErr.Get, func(v, _ string) { a.catModalError = v })
+	inlineActive := func() bool {
+		return deleteConfirm.Get() != "" || renameOrig.Get() != ""
+	}
+	// Escape backs out of the inline state before it closes the modal.
+	ui.Shortcut(0, ui.KeyEscape, func() {
+		if !open.Peek() || !inlineActive() {
+			return
+		}
+		deleteConfirm.Set("")
+		cancelRename()
+	})
+	lobeModalKeyed("modal-cat-manage", open, closeModal, func() {
+		ui.Column().Style(a3ModalWidth(w, 520), s.Gap(12)).Children(func() {
+			lobeModalHeader(func() string { return a.locText("频道分类") }, nil, "cat-close", func() string { return a.locText("关闭") }, closeModal)
+			ui.Dynamic(func() {
+				_ = rev.Get()
+				cfg := a.findConfigByID(a.catModalCfgID)
+				if cfg == nil {
+					ui.Text(tr("目标配置不存在")).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+						return s.Of(s.FontSize(13), s.TextColor(tk.TextDescription))
+					}))
+					return
+				}
+				writable := isConfigWritable(cfg)
+				cats := cfg.OrderedCategories()
+				counts := a.categoryChannelCounts(cfg)
+				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+					ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+						in := field.SearchBar(search, field.SearchBarProps{
+							Placeholder: tr("搜索分类")(),
+							Variant:     field.InputOutlined,
+							Size:        theme.Small,
+						}).Label(tr("搜索分类"))
+						in.OnKey(func(ev ui.KeyEvent) bool {
+							if ev.Key == ui.KeyEscape && ev.Mods == 0 && search.Peek() != "" {
+								search.Set("")
+								return true
+							}
+							return false
+						})
+					})
+					action.Button(tr("全部启用"), action.ButtonProps{Variant: action.Default, Size: theme.Small}).OnClick(func() {
+						a.setAllCategoriesBanned(cfg, false)
+					})
+					action.Button(tr("全部禁用"), action.ButtonProps{Variant: action.Default, Size: theme.Small}).OnClick(func() {
+						a.setAllCategoriesBanned(cfg, true)
+					})
+				})
+				if writable {
+					addCategory := func() {
+						a.addCategoryToConfigAsync(cfg, newName.Peek(), func(err error) {
+							if err != nil {
+								modalErr.Set(categoryMutationErrorText(a.settings.language, err))
+								return
+							}
+							newName.Set("")
+							modalErr.Set("")
+						})
+					}
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
+						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+							in := lobeInput(newName, tr("新增频道分类名称"), nil, func() bool {
+								return modalErr.Get() != "" && renameOrig.Get() == "" && deleteConfirm.Get() == ""
+							})
+							in.OnChange(func() { modalErr.Set("") })
+							if renameOrig.Peek() == "" {
+								in.AutoFocus()
+							}
+							in.OnSubmit(addCategory)
+						})
+						action.Button(tr("新增分类"), action.ButtonProps{Variant: action.Primary, Size: theme.Middle}).OnClick(addCategory)
+					})
+				}
+				ui.Show(func() bool { return modalErr.Get() != "" }, func() {
+					ui.Text(func() string { return modalErr.Get() }).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+						return s.Of(s.FontSize(12), s.TextColor(tk.Error))
+					}))
+				})
+				q := strings.TrimSpace(strings.ToLower(search.Get()))
+				filtered := make([]string, 0, len(cats))
+				for _, cat := range cats {
+					if q != "" && !strings.Contains(strings.ToLower(cat), q) {
+						continue
+					}
+					filtered = append(filtered, cat)
+				}
+				layout.Block(layout.BlockProps{Variant: layout.BlockOutlined}).Style(
+					s.Width(s.Fill),
+					theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadius) }),
+					s.Overflow(s.Clip),
+				).Children(func() {
+					layout.ScrollArea(layout.ScrollAreaProps{}, func() {
+						ui.Column().Style(s.Width(s.Fill), s.Padding(6, 12), s.Gap(4)).Children(func() {
+							ui.Show(func() bool { return len(filtered) == 0 }, func() {
+								ui.Column().Style(s.Width(s.Fill), s.Padding(24, 8), s.Align(s.Center)).Children(func() {
+									ui.Text(tr("暂无匹配分类")).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+										return s.Of(s.FontSize(13), s.TextColor(tk.TextDescription))
+									}))
+								})
+							})
+							bannedSet := make(map[string]bool, len(cfg.BanCategoryList))
+							for _, b := range cfg.BanCategoryList {
+								bannedSet[b] = true
+							}
+							catIndex := make(map[string]int, len(cats))
+							for idx, cName := range cats {
+								if _, exists := catIndex[cName]; !exists {
+									catIndex[cName] = idx
+								}
+							}
+							ui.For(filtered, func(cat string) string { return cat }, func(cat string) {
+								enabled := !bannedSet[cat]
+								canEditCategory := writable && cat != model.DefaultUncategorizedGroup && cat != model.FilterAllChannels
+								ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.Padding(5, 0)).Children(func() {
+									if canEditCategory && renameOrig.Get() == cat {
+										saveRename := func() {
+											a.renameCategoryInConfigAsync(cfg, cat, renameNew.Peek(), func(err error) {
+												if err != nil {
+													modalErr.Set(categoryMutationErrorText(a.settings.language, err))
+													return
+												}
+												cancelRename()
+												deleteConfirm.Set("")
+											})
+										}
+										ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+											in := lobeInput(renameNew, tr("分类名称"), nil, func() bool { return modalErr.Get() != "" })
+											in.OnChange(func() { modalErr.Set("") })
+											in.AutoFocus()
+											in.OnSubmit(saveRename)
+										})
+										action.Button(tr("保存"), action.ButtonProps{Variant: action.Primary, Size: theme.Middle}).OnClick(saveRename)
+										action.Button(tr("取消"), action.ButtonProps{Variant: action.Text, Size: theme.Middle}).OnClick(cancelRename)
+										return
+									}
+									ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(1)).Children(func() {
+										ui.Text(cat).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+											col := tk.Text
+											if !enabled {
+												col = tk.TextDisabled
+											}
+											return s.Of(s.FontSize(13), s.FontWeight(500), s.TextColor(col))
+										}), s.SingleLine(true))
+										ui.Text(func() string { return fmt.Sprintf(tr("%d 个频道")(), counts[cat]) }).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+											return s.Of(s.FontSize(11), s.TextColor(tk.TextDescription))
+										}), s.SingleLine(true))
+									})
+									catIdx, ok := catIndex[cat]
+									if !ok {
+										catIdx = -1
+									}
+									if deleteConfirm.Get() != cat && len(cats) > 1 {
+										lobeActionIcon(lucide.Pin(), tr("置顶分类"), nil, func() bool { return catIdx <= 0 }, func() {
+											a.pinCategoryToTop(cfg, cat)
+										})
+										lobeActionIcon(lucide.ChevronUp(), tr("上移"), nil, func() bool { return q != "" || catIdx <= 0 }, func() {
+											a.moveCategoryOrder(cfg, cat, -1)
+										})
+										lobeActionIcon(lucide.ChevronDown(), tr("下移"), nil, func() bool {
+											return q != "" || catIdx < 0 || catIdx >= len(cats)-1
+										}, func() { a.moveCategoryOrder(cfg, cat, 1) })
+									}
+									if canEditCategory {
+										if deleteConfirm.Get() == cat {
+											// Deleting a category reassigns its channels: a second,
+											// explicit click confirms it.
+											del := action.Button(tr("确认删除"), action.ButtonProps{Variant: action.Default, Size: theme.Small})
+											del.Style(theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Error) }))
+											del.OnClick(func() {
+												a.deleteCategoryInConfigAsync(cfg, cat, func(err error) {
+													if err != nil {
+														modalErr.Set(categoryMutationErrorText(a.settings.language, err))
+														return
+													}
+													deleteConfirm.Set("")
+													modalErr.Set("")
+												})
+											})
+											action.Button(tr("取消"), action.ButtonProps{Variant: action.Text, Size: theme.Small}).OnClick(func() {
+												deleteConfirm.Set("")
+												modalErr.Set("")
+											})
+										} else {
+											lobeActionIcon(lucide.Pencil(), tr("重命名分类"), nil, nil, func() {
+												renameOrig.Set(cat)
+												renameNew.Set(cat)
+												modalErr.Set("")
+												deleteConfirm.Set("")
+											})
+											delBtn := action.ActionIcon(lucide.Trash2(), action.ActionIconProps{
+												Variant: action.ActionIconBorderless, BlockSize: 28, GlyphSize: 15,
+												Danger: true, Title: tr("删除分类")(),
+											})
+											delBtn.OnClick(func() {
+												deleteConfirm.Set(cat)
+												modalErr.Set("")
+											})
+										}
+									}
+									enabledSig := ui.NewSignal(enabled)
+									ui.Watch(func() bool {
+										_ = rev.Get()
+										cur := a.findConfigByID(a.catModalCfgID)
+										return cur != nil && !slices.Contains(cur.BanCategoryList, cat)
+									}, func(v, _ bool) {
+										if enabledSig.Peek() != v {
+											enabledSig.Set(v)
+										}
+									})
+									sw := choice.Switch(enabledSig, choice.SwitchProps{Size: theme.Small, Label: cat})
+									sw.OnChange(func() { a.toggleBanCategory(cfg, cat) })
+								})
+							})
+						})
+					}).Style(s.Width(s.Fill), a3ModalHeight(w, 280, 256, 110))
+				})
+			})
+			ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
+				action.Button(tr("关闭"), action.ButtonProps{Variant: action.Default}).OnClick(closeModal)
+			})
+		})
+	})
+}
+
+// mountFavoriteGroupModal mounts the 修改收藏分组 editor.
+func (a *app) mountFavoriteGroupModal(w *windowSignals) {
+	open := ui.NewSignal(a.favGroupModalOpen)
+	tr := trFunc(w)
+	rev := ui.NewSignal[uint64](0)
+	a.watchWindowUI(w, changeModal|changeCatalog, func() {
+		if open.Peek() != a.favGroupModalOpen {
+			open.Set(a.favGroupModalOpen)
+		}
+		rev.Update(func(v uint64) uint64 { return v + 1 })
+	})
+	value := ui.NewSignal(a.favGroupModalVal)
+	errSig := ui.NewSignal(a.favGroupModalErr)
+	ui.Watch(open.Get, func(on, _ bool) {
+		if on {
+			value.Set(a.favGroupModalVal)
+			errSig.Set(a.favGroupModalErr)
+		}
+	})
+	ui.Watch(value.Get, func(v, _ string) { a.favGroupModalVal = v })
+	closeModal := func() {
+		a.clearFavoriteGroupModal()
+		a.publishUI(changeModal)
+	}
+	saveGroup := func() {
+		if err := a.updateFavoriteGroup(a.favGroupModalKey, value.Peek()); err != nil {
+			switch {
+			case errors.Is(err, store.ErrFavoriteGroupTooLong):
+				errSig.Set(fmt.Sprintf(a.locText("分组名称过长（最大 %d 字节）"), store.MaxBackupStringLen))
+			case errors.Is(err, errStoreRestorePending):
+				errSig.Set(a.locText("正在导入..."))
+			default:
+				errSig.Set(channelStoreErrorText(a.settings.language, err))
+			}
+			a.favGroupModalErr = errSig.Peek()
+			return
+		}
+		closeModal()
+	}
+	lobeModalKeyed("modal-fav-group", open, closeModal, func() {
+		ui.Column().Style(a3ModalWidth(w, 420), s.Gap(12)).Children(func() {
+			lobeModalHeader(func() string { return a.locText("修改收藏分组") }, nil, "fav-group-cancel", func() string { return a.locText("取消") }, closeModal)
+			ui.Show(func() bool { return a.favGroupModalName != "" }, func() {
+				ui.Text(func() string { return a.favGroupModalName }).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+					return s.Of(s.FontSize(12.5), s.TextColor(tk.TextDescription))
+				}), s.SingleLine(true))
+			})
+			in := lobeInput(value, tr("输入分组名称（留空为未分组）"), nil, func() bool { return errSig.Get() != "" })
+			in.OnChange(func() { errSig.Set("") })
+			in.AutoFocus()
+			in.OnSubmit(saveGroup)
+			ui.Dynamic(func() {
+				_ = rev.Get()
+				opts, _ := a.favoriteGroupOptions()
+				var existing []string
+				for _, opt := range opts {
+					if opt.value != "" && opt.value != favGroupUngroupedFilter {
+						existing = append(existing, opt.value)
+					}
+				}
+				ui.Show(func() bool { return len(existing) > 0 }, func() {
+					ui.Column().Style(s.Width(s.Fill), s.Gap(6)).Children(func() {
+						ui.Text(tr("已有分组")).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+							return s.Of(s.FontSize(11.5), s.TextColor(tk.TextDescription))
+						}))
+						layout.ScrollArea(layout.ScrollAreaProps{}, func() {
+							ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6)).Children(func() {
+								for _, g := range existing {
+									groupName := g
+									variant := action.Default
+									if strings.TrimSpace(value.Peek()) == groupName {
+										variant = action.Primary
+									}
+									action.Button(groupName, action.ButtonProps{Variant: variant, Size: theme.Small}).OnClick(func() {
+										value.Set(groupName)
+										errSig.Set("")
+										rev.Update(func(v uint64) uint64 { return v + 1 })
+									})
+								}
+							})
+						}).Style(s.Width(s.Fill), a3ModalHeight(w, 180, 300, 72))
+					})
+				})
+			})
+			ui.Show(func() bool { return errSig.Get() != "" }, func() {
+				ui.Text(func() string { return errSig.Get() }).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+					return s.Of(s.FontSize(12), s.TextColor(tk.Error))
+				}))
+			})
+			ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
+				action.Button(tr("取消"), action.ButtonProps{Variant: action.Default}).OnClick(closeModal)
+				action.Button(tr("保存"), action.ButtonProps{Variant: action.Primary}).OnClick(saveGroup)
+			})
+		})
+	})
+}
+
+// mountChannelDetailModal mounts the 频道详情 sheet.
+func (a *app) mountChannelDetailModal(w *windowSignals) {
+	if w.modal.channelDetailOpen == nil {
+		w.modal.channelDetailOpen = ui.NewSignal(a.detailChModalOpen)
+	}
+	open := w.modal.channelDetailOpen
+	tr := trFunc(w)
+	rev := ui.NewSignal[uint64](0)
+	a.watchWindowUI(w, changeModal|changeCatalog, func() {
+		if open.Peek() != a.detailChModalOpen {
+			open.Set(a.detailChModalOpen)
+		}
+		rev.Update(func(v uint64) uint64 { return v + 1 })
+	})
+	closeModal := func() {
+		a.detailChModalOpen = false
+		a.publishUI(changeModal)
+	}
+	lobeModalKeyed("modal-ch-detail", open, closeModal, func() {
+		ui.Column().Style(a3ModalWidth(w, 460), s.Gap(12)).Children(func() {
+			lobeModalHeader(func() string { return a.locText("频道详情") }, nil, "ch-detail-close", func() string { return a.locText("关闭") }, closeModal)
+			ui.Dynamic(func() {
+				_ = rev.Get()
+				ch := a.detailCh
+				if ch != nil {
+					a.mountChannelDetailRows(w, tr, ch)
+				}
+			})
+			ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
+				action.Button(tr("关闭"), action.ButtonProps{Variant: action.Default}).OnClick(closeModal)
+			})
+		})
+	})
+}
+
+// mountChannelDetailRows renders the detail sheet's redacted field rows.
+func (a *app) mountChannelDetailRows(w *windowSignals, tr func(string) func() string, ch model.Channel) {
+	type detailRow struct {
+		label, value string
+		monospace    bool
+	}
+	rows := []detailRow{
+		{a.locText("频道名称"), ch.Name(), false},
+		{a.locText("所属分类"), ch.Group(), false},
+		{"EPG ID", ch.TvgID(), false},
+		{a.locText("EPG 名称"), ch.TvgName(), false},
+		{a.locText("台标链接"), redactDisplayURL(ch.TvgLogo()), true},
+		{a.locText(chDetailURLRowLabel), redactDisplayURL(ch.URL()), true},
+	}
+	for _, row := range []detailRow{
+		{strings.TrimSuffix(a.locText("融合视频流地址 *"), " *"), redactDisplayURL(ch[model.KeyFusionVideo]), true},
+		{strings.TrimSuffix(a.locText("融合音频流地址 *"), " *"), redactDisplayURL(ch[model.KeyFusionAudio]), true},
+		{a.locText("视频延迟 (ms)"), ch[model.KeyVideoDelay], true},
+		{a.locText("音频延迟 (ms)"), ch[model.KeyAudioDelay], true},
+		{"User-Agent", ch[model.KeyHTTPUserAgent], false},
+		{"Referer", redactDisplayURL(ch[model.KeyHTTPReferrer]), true},
+		{a.locText("HTTP 请求头"), redactDisplayHeaders(ch[model.KeyHTTPHeader]), true},
+		{a.locText("HTTP 代理"), redactDisplayEndpoint(ch[model.KeyHTTPProxy]), true},
+		{a.locText("SOCKS5 代理"), redactDisplayEndpoint(ch[model.KeySOCKS5Proxy]), true},
+		{a.locText("回看规则"), ch[model.KeyCatchupSource], true},
+	} {
+		if strings.TrimSpace(row.value) != "" {
+			rows = append(rows, row)
 		}
 	}
+	if ch.SubChannelCount() > 0 {
+		rows = append(rows, detailRow{a.locText("备选线路"), fmt.Sprintf(a.locText("%d 条"), ch.SubChannelCount()), false})
+	}
+	layout.Block(layout.BlockProps{Variant: layout.BlockOutlined}).Style(
+		s.Width(s.Fill),
+		theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadius) }),
+		s.Overflow(s.Clip),
+	).Children(func() {
+		layout.ScrollArea(layout.ScrollAreaProps{}, func() {
+			ui.Column().Style(s.Width(s.Fill), s.Padding(0, 12, 0, 0)).Children(func() {
+				for i, row := range rows {
+					val := strings.TrimSpace(row.value)
+					if val == "" {
+						val = "--"
+					}
+					if i > 0 {
+						layout.Divider(layout.DividerProps{})
+					}
+					ui.Row().Style(s.Width(s.Fill), s.Padding(9, 12), s.Gap(12), s.Align(s.Start)).Children(func() {
+						ui.Text(row.label).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+							return s.Of(s.FontSize(12), s.TextColor(tk.TextDescription))
+						}), s.Width(104), s.NoShrink(true))
+						value := ui.Text(val).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+							return s.Of(s.FontSize(12.5), s.TextColor(tk.Text))
+						}), s.Grow(1), s.MinWidth(0))
+						if row.monospace {
+							value.Style(s.Font("monospace"))
+						}
+						value.Selectable()
+						if row.label == a.locText(chDetailURLRowLabel) && ch.URL() != "" {
+							action.CopyButton(ch.URL(), action.CopyButtonProps{Size: theme.Small}).Style(s.NoShrink(true))
+						}
+					})
+				}
+			})
+		}).Style(s.Width(s.Fill), a3ModalHeight(w, 360, 180, 140))
+	})
+	_ = tr
 }
 
-// channelGridSelectRange replaces sel with the inclusive range [min(from,to)..max(from,to)]
-// of listed items in gs.
-func channelGridSelectRange(sel *ui.Selection[string], gs *ui.GridState, n, from, to int) {
-	if sel == nil || n <= 0 {
-		return
-	}
-	if from < 0 || from >= n {
-		from = to
-	}
-	if to < 0 || to >= n {
-		return
-	}
-	lo, hi := min(from, to), max(from, to)
-	sel.Clear()
-	for j := lo; j <= hi; j++ {
-		if key, ok := gs.Key(j).(string); ok {
-			sel.Add(key)
-		}
-	}
-}
-
-// applyChannelBatchShiftRange resolves pivot.anchorID in the current visible items slice:
-// if present at anchorIdx it selects [min(anchorIdx,targetIdx)..max(anchorIdx,targetIdx)],
-// otherwise it treats targetIdx as the fresh anchor and selects only items[targetIdx].
-func (a *app) applyChannelBatchShiftRange(
-	sel *ui.Selection[string],
-	gs *ui.GridState,
-	pivot *channelGridBatchPivot,
-	items []model.Channel,
-	isFavList bool,
-	targetIdx int,
-) {
-	if targetIdx < 0 || targetIdx >= len(items) {
-		return
-	}
-	targetID := itemSelectionID(items[targetIdx], isFavList)
-	anchorIdx := -1
-	if pivot != nil && pivot.anchorID != "" {
-		anchorIdx = findEntryIndex(items, pivot.anchorID, isFavList)
-	}
-	if anchorIdx < 0 {
-		if pivot != nil {
-			pivot.anchorID = targetID
-		}
-		if sel != nil {
-			channelGridSelectRange(sel, gs, len(items), targetIdx, targetIdx)
-		} else {
-			a.setChannelGridSelection(sel, gs, targetIdx, targetID, true)
-		}
-		return
-	}
-	if sel != nil {
-		channelGridSelectRange(sel, gs, len(items), anchorIdx, targetIdx)
-	} else {
-		a.setChannelGridSelection(sel, gs, targetIdx, targetID, true)
-	}
-}
-
-// handleChannelBatchClick handles a click on a channel card/row/thumbnail button while batch
-// mode is active: plain/Cmd clicks toggle item i and update the ID anchor, Shift-click selects
-// [min(anchor,i)..max(anchor,i)] (or resets anchor to i if the old anchor is absent), and
-// every click moves cursor and keyboard focus to GridView.
-func (a *app) handleChannelBatchClick(
-	c *ui.Context,
-	sel *ui.Selection[string],
-	gs *ui.GridState,
-	pivot *channelGridBatchPivot,
-	items []model.Channel,
-	isFavList bool,
-	selectedID *string,
-	i int,
-	eid string,
-	mods ui.Modifiers,
-) bool {
-	if a.pagesExtra().consumeMarqueeClickSuppress() {
-		// A drag-box selection just chose the cards under the pointer; the release click of
-		// the card it started on must not toggle that card back out.
-		*selectedID = eid
-		gs.Focus(c)
-		return false
-	}
-	if mods&ui.Shift != 0 {
-		a.applyChannelBatchShiftRange(sel, gs, pivot, items, isFavList, i)
-	} else {
-		a.toggleChannelGridSelection(sel, gs, i, eid)
-		if pivot != nil {
-			pivot.anchorID = eid
-		}
-	}
-	*selectedID = eid
-	gs.Focus(c)
-	return true
-}
-
-// handleChannelBatchCheckbox applies a batch checkbox toggle or Shift-click range extension,
-// updating the per-grid ID anchor, selected cursor, and GridView keyboard focus.
-func (a *app) handleChannelBatchCheckbox(
-	c *ui.Context,
-	sel *ui.Selection[string],
-	gs *ui.GridState,
-	pivot *channelGridBatchPivot,
-	items []model.Channel,
-	isFavList bool,
-	selectedID *string,
-	i int,
-	eid string,
-	checked bool,
-	mods ui.Modifiers,
-) {
-	if mods&ui.Shift != 0 {
-		a.applyChannelBatchShiftRange(sel, gs, pivot, items, isFavList, i)
-	} else {
-		a.setChannelGridSelection(sel, gs, i, eid, checked)
-		if pivot != nil {
-			pivot.anchorID = eid
-		}
-	}
-	*selectedID = eid
-	gs.Focus(c)
-}
-
-// syncChannelBatchGridChange reconciles the per-grid ID anchor and Shift range after
-// GridView processes a direct cell click or keyboard navigation. Because Cmd+A is handled
-// explicitly via gv.Shortcut(ui.Cmd, ui.KeyA) before gv.Changed(), any non-Shift change here
-// (including Cmd-clicking the last unselected cell) always updates anchorID to items[selIdx].
-func (a *app) syncChannelBatchGridChange(
-	c *ui.Context,
-	sel *ui.Selection[string],
-	gs *ui.GridState,
-	pivot *channelGridBatchPivot,
-	items []model.Channel,
-	isFavList bool,
-	selIdx int,
-	batchMode bool,
-) {
-	if pivot == nil {
-		return
-	}
-	if !batchMode || len(items) == 0 {
-		pivot.anchorID = ""
-		return
-	}
-	if selIdx < 0 || selIdx >= len(items) {
-		return
-	}
-	mods := c.Modifiers()
-	if mods&ui.Shift != 0 {
-		a.applyChannelBatchShiftRange(sel, gs, pivot, items, isFavList, selIdx)
-		return
-	}
-	pivot.anchorID = itemSelectionID(items[selIdx], isFavList)
-}
-
-// toggleBanCategory enables/disables a category on a Config and persists banCategoryList.
-// Every window that lists the config's channels or categories is asked to repaint.
 func (a *app) toggleBanCategory(cfg *model.Config, cat string) {
 	if cfg == nil || cat == "" {
 		return
@@ -5118,7 +5274,7 @@ func (a *app) toggleBanCategory(cfg *model.Config, cat string) {
 		if a.activeConfigID == cfg.ID && a.selectedFilter == cat && slices.Contains(next, cat) {
 			a.selectedFilter = ""
 		}
-		a.invalidateOtherWindows()
+		a.publishUI(changeCatalog)
 		return
 	}
 	if a.storeRestorePending.Load() {
@@ -5186,7 +5342,7 @@ func (a *app) toggleBanCategory(cfg *model.Config, cat string) {
 			if a.activeConfigID == cfgID && a.selectedFilter == cat && slices.Contains(cur.BanCategoryList, cat) {
 				a.selectedFilter = ""
 			}
-			a.invalidateOtherWindows()
+			a.publishUI(changeCatalog)
 		}
 	})
 }
@@ -5332,7 +5488,7 @@ func (a *app) refreshListedPreviews(cfg *model.Config, mode previewRefreshMode) 
 		if probeApp.settings.showDelay && (cfgSnap == nil || !cfgSnap.HideDelay) {
 			latencyKeys = keys
 		}
-		a.dispatchTo(winScopeMain, func() {
+		a.dispatchUI(changeCatalogCards, func() {
 			if ctx.Err() != nil || a.previewPaused || !a.settings.showPreview ||
 				(mode != previewRefreshMissing && a.settings.listStyle == "简洁") ||
 				(mode == previewRefreshSelected && a.batchSelectionRev != selectionRev) ||
@@ -5367,7 +5523,6 @@ func (a *app) refreshListedPreviews(cfg *model.Config, mode previewRefreshMode) 
 				}
 			default:
 				a.armManualPreviewKeys(target, keys)
-				a.invalidateOtherWindows()
 				if mode == previewRefreshSelected {
 					a.setInfoNotice(fmt.Sprintf(a.locText("已开始刷新 %d 个选中频道预览图..."), eligible))
 				} else {
@@ -5421,7 +5576,7 @@ func (a *app) setAllCategoriesBanned(cfg *model.Config, banAll bool) {
 		if a.activeConfigID == cfg.ID && banAll {
 			a.selectedFilter = ""
 		}
-		a.invalidateOtherWindows()
+		a.publishUI(changeCatalog)
 		return
 	}
 	if a.storeRestorePending.Load() {
@@ -5470,7 +5625,7 @@ func (a *app) setAllCategoriesBanned(cfg *model.Config, banAll bool) {
 			if a.activeConfigID == cfgID && banAll {
 				a.selectedFilter = ""
 			}
-			a.invalidateOtherWindows()
+			a.publishUI(changeCatalog)
 		}
 	})
 }
@@ -5499,7 +5654,7 @@ func (a *app) commitCategoryOrderCAS(cfg *model.Config, compute func(cats []stri
 		if !changed || len(nextCats) == 0 {
 			if reloaded {
 				a.bumpConfigRev(cfg.ID)
-				a.invalidateOtherWindows()
+				a.publishUI(changeCatalog | changeNavigation)
 			}
 			return
 		}
@@ -5508,7 +5663,7 @@ func (a *app) commitCategoryOrderCAS(cfg *model.Config, compute func(cats []stri
 			cfg.CategoryList = nextCats
 			cfg.CategoryMap = nextMap
 			a.bumpConfigRev(cfg.ID)
-			a.invalidateOtherWindows()
+			a.publishUI(changeCatalog | changeNavigation)
 			return
 		}
 		newRev, err := a.store.UpdateConfigCategoryOrderCAS(cfg.ID, cfg.Rev, nextCats, nextMap)
@@ -5517,13 +5672,13 @@ func (a *app) commitCategoryOrderCAS(cfg *model.Config, compute func(cats []stri
 			cfg.CategoryMap = nextMap
 			cfg.Rev = newRev
 			a.bumpConfigRev(cfg.ID)
-			a.invalidateOtherWindows()
+			a.publishUI(changeCatalog | changeNavigation)
 			return
 		}
 		if !errors.Is(err, store.ErrConfigConflict) {
 			a.setNotice(a.locText(errorPrefix)+err.Error(), true)
 			if reloaded {
-				a.invalidateOtherWindows()
+				a.publishUI(changeCatalog | changeNavigation)
 			}
 			return
 		}
@@ -5541,7 +5696,7 @@ func (a *app) commitCategoryOrderCAS(cfg *model.Config, compute func(cats []stri
 		reloaded = true
 	}
 	a.setNotice(a.locText(errorPrefix)+channelStoreErrorText(a.settings.language, store.ErrConfigConflict), true)
-	a.invalidateOtherWindows()
+	a.publishUI(changeCatalog | changeNavigation)
 }
 
 // moveCategoryOrder shifts cat up (delta < 0) or down (delta > 0) by one position in cfg's
@@ -5640,7 +5795,7 @@ func (a *app) mutateStoredChannels(id string, mutate func(*model.Config) error, 
 			if done != nil {
 				done(cur)
 			}
-			a.invalidateOtherWindows()
+			a.publishUI(changeCatalog | changeNavigation)
 		}
 	})
 }
@@ -5690,7 +5845,7 @@ func (a *app) commitConfigMutationCAS(cfg *model.Config, mutate func(cp *model.C
 			cp.Selected = cfg.Selected
 			*cfg = *cp
 			a.bumpConfigRev(cfg.ID)
-			a.invalidateOtherWindows()
+			a.publishUI(changeCatalog)
 			return nil
 		}
 		prep, err := store.PrepareConfigSaveNormalized(cp)
@@ -5703,7 +5858,7 @@ func (a *app) commitConfigMutationCAS(cfg *model.Config, mutate func(cp *model.C
 			cp.Rev = newRev
 			*cfg = *cp
 			a.bumpConfigRev(cfg.ID)
-			a.invalidateOtherWindows()
+			a.publishUI(changeCatalog)
 			return nil
 		}
 		if !errors.Is(err, store.ErrConfigConflict) {
@@ -6034,7 +6189,7 @@ func (a *app) commitCategoryMutationCASAsync(cfg *model.Config, readOnlyMsg stri
 					a.markConfigChannelsLoaded(cfgID)
 					a.bumpConfigRev(cfgID)
 				}
-				a.invalidateOtherWindows()
+				a.publishUI(changeCatalog)
 			}
 			if onDone != nil {
 				onDone(err)
@@ -6258,305 +6413,6 @@ func (a *app) openCategoryManageModal(cfg *model.Config) {
 	extra.catSearchSeen = ""
 }
 
-func (a *app) renderCategoryManageModal(c *ui.Context) {
-	if !a.catModalOpen {
-		return
-	}
-	tk := lobeTokens(c)
-	extra := a.pagesExtra()
-	// Keep the modal inside a 720×480 window: its width shrinks with the window, and the list
-	// shortens so the header, search, add row and buttons all stay on screen.
-	winW, winH := c.Size()
-	modalW := float32(520)
-	if winW > 0 {
-		modalW = min(modalW, max(float32(320), winW-48))
-	}
-	cfg := a.findConfigByID(a.catModalCfgID)
-	writable := cfg != nil && isConfigWritable(cfg)
-	maxListH := float32(280)
-	if winH > 0 {
-		overhead := float32(220)
-		if writable {
-			overhead = 256
-		}
-		maxListH = min(maxListH, max(float32(110), winH-overhead))
-	}
-	cancelRename := func() {
-		a.catRenameOrig = ""
-		a.catRenameNew = ""
-		a.catModalError = ""
-	}
-	// A new search is a new list: both inline states belong to a row the search has just
-	// hidden. A pending delete confirmation and an open rename editor are keyed by category
-	// name, so the filtered list can simply not render them any more; the state would then
-	// sit on a row nobody can see or cancel, and its own error line would keep describing a
-	// rename that is no longer on screen (BUG-062a).
-	if extra.catSearchSeen != a.catSearchQuery {
-		extra.catSearchSeen = a.catSearchQuery
-		extra.catDeleteConfirmName = ""
-		cancelRename()
-	}
-	closeModal := func() {
-		a.catModalOpen = false
-		extra.catDeleteConfirmName = ""
-		cancelRename()
-	}
-	// Escape backs out of the inline state before it closes the modal (BUG-062b).
-	// Reserve it on the whole content column so it still cancels the inline action
-	// after focus moves from the input to another control in the modal.
-	inlineActive := func() bool {
-		return extra.catDeleteConfirmName != "" || a.catRenameOrig != ""
-	}
-	reserveInlineEscape := func(e ui.Element) ui.Element {
-		if !inlineActive() {
-			return e
-		}
-		return e.OnShortcut(0, ui.KeyEscape, func() {
-			if c.ShortcutRepeated() {
-				return
-			}
-			cancelRename()
-			extra.catDeleteConfirmName = ""
-		})
-	}
-	footer := func() {
-		renderChannelModalFooter(c, func() {
-			action.Button(c.Key("cat-close"), a.locText("关闭"), action.ButtonProps{
-				Variant: action.Default,
-			}).OnClick(closeModal)
-		})
-	}
-	m := lobeModalKeyed(c, "modal-cat-manage", &a.catModalOpen, func() {
-		reserveInlineEscape(ui.Column(c).Width(modalW).Gap(12)).Children(func() {
-			renderChannelModalTitle(c, a.locText("频道分类"))
-			if cfg == nil {
-				ui.Text(c, a.locText("目标配置不存在")).FontSize(13).TextColor(tk.TextDescription)
-				footer()
-				return
-			}
-			cats := cfg.OrderedCategories()
-			counts := a.categoryChannelCounts(cfg)
-
-			// Search + quick bulk Enable/Disable controls (APTV 24-category-management.png).
-			ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-				ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-					search := field.SearchBar(c.Key("cat-search"), &a.catSearchQuery, field.SearchBarProps{
-						Placeholder: a.locText("搜索分类"),
-						Variant:     field.InputOutlined,
-						Size:        theme.Small,
-					}).Label(a.locText("搜索分类"))
-					if a.catSearchQuery != "" {
-						search.OnShortcut(0, ui.KeyEscape, func() {
-							if c.ShortcutRepeated() {
-								return
-							}
-							a.catSearchQuery = ""
-						})
-					}
-				})
-				if action.Button(c.Key("cat-enable-all"), a.locText("全部启用"), action.ButtonProps{
-					Variant: action.Default,
-					Size:    theme.Small,
-				}).Clicked() {
-					a.setAllCategoriesBanned(cfg, false)
-				}
-				if action.Button(c.Key("cat-disable-all"), a.locText("全部禁用"), action.ButtonProps{
-					Variant: action.Default,
-					Size:    theme.Small,
-				}).Clicked() {
-					a.setAllCategoriesBanned(cfg, true)
-				}
-			})
-
-			if writable {
-				addCategory := func() {
-					a.addCategoryToConfigAsync(cfg, a.catNewName, func(err error) {
-						if err != nil {
-							a.catModalError = categoryMutationErrorText(a.settings.language, err)
-						} else {
-							a.catNewName = ""
-							a.catModalError = ""
-						}
-					})
-				}
-				ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
-					ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-						invalid := a.catModalError != "" && a.catRenameOrig == "" && extra.catDeleteConfirmName == ""
-						in := lobeInput(c.Key("cat-new-input"), &a.catNewName, a.locText("新增频道分类名称"), false, invalid)
-						clearOnChange(in, &a.catModalError)
-						if a.catRenameOrig == "" {
-							in.AutoFocus()
-						}
-						if in.Submitted() {
-							addCategory()
-						}
-					})
-					if action.Button(c.Key("cat-new-add"), a.locText("新增分类"), action.ButtonProps{
-						Variant: action.Primary,
-						Size:    theme.Middle,
-					}).Clicked() {
-						addCategory()
-					}
-				})
-			}
-			if a.catModalError != "" {
-				ui.Text(c, a.catModalError).FontSize(12).TextColor(tk.Error)
-			}
-
-			q := strings.TrimSpace(strings.ToLower(a.catSearchQuery))
-			var filtered []string
-			for _, cat := range cats {
-				if q != "" && !strings.Contains(strings.ToLower(cat), q) {
-					continue
-				}
-				filtered = append(filtered, cat)
-			}
-
-			layout.Block(c, layout.BlockProps{
-				Variant: layout.BlockOutlined,
-			}).FillWidth().Radius(tk.BorderRadius).Clip().Children(func() {
-				layout.ScrollArea(c.Key("cat-list-scroll"), layout.ScrollAreaProps{}, func() {
-					ui.Column(c).FillWidth().Padding(6, 12).Gap(4).Children(func() {
-						if len(filtered) == 0 {
-							ui.Column(c).FillWidth().Padding(24, 8).Center().Children(func() {
-								ui.Text(c, a.locText("暂无匹配分类")).FontSize(13).TextColor(tk.TextDescription)
-							})
-							return
-						}
-						bannedSet := make(map[string]bool, len(cfg.BanCategoryList))
-						for _, b := range cfg.BanCategoryList {
-							bannedSet[b] = true
-						}
-						catIndex := make(map[string]int, len(cats))
-						for idx, cName := range cats {
-							if _, exists := catIndex[cName]; !exists {
-								catIndex[cName] = idx
-							}
-						}
-						for i, cat := range filtered {
-							if i > 0 {
-								layout.Divider(c, layout.DividerProps{})
-							}
-							enabled := !bannedSet[cat]
-							canEditCategory := writable && cat != model.DefaultUncategorizedGroup && cat != model.FilterAllChannels
-							ui.Row(c.Key("cat-row-"+cat)).FillWidth().AlignItems(ui.Center).Gap(8).Padding(5, 0).Children(func() {
-								if canEditCategory && a.catRenameOrig == cat {
-									saveRename := func() {
-										a.renameCategoryInConfigAsync(cfg, cat, a.catRenameNew, func(err error) {
-											if err != nil {
-												a.catModalError = categoryMutationErrorText(a.settings.language, err)
-											} else {
-												cancelRename()
-												extra.catDeleteConfirmName = ""
-											}
-										})
-									}
-									ui.Column(c).Grow(1).MinWidth(0).Children(func() {
-										in := lobeInput(c.Key("cat-ren-in-"+cat), &a.catRenameNew, a.locText("分类名称"), false, a.catModalError != "")
-										clearOnChange(in, &a.catModalError)
-										in.AutoFocus()
-										if in.Submitted() {
-											saveRename()
-										}
-									})
-									if action.Button(c.Key("cat-ren-ok-"+cat), a.locText("保存"), action.ButtonProps{
-										Variant: action.Primary,
-										Size:    theme.Middle,
-									}).Clicked() {
-										saveRename()
-									}
-									action.Button(c.Key("cat-ren-cancel-"+cat), a.locText("取消"), action.ButtonProps{
-										Variant: action.Text,
-										Size:    theme.Middle,
-									}).OnClick(cancelRename)
-									return
-								}
-
-								ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
-									col := tk.Text
-									if !enabled {
-										col = tk.TextDisabled
-									}
-									ui.Text(c, cat).FontSize(13).FontWeight(500).TextColor(col).SingleLine()
-									ui.Text(c, fmt.Sprintf(a.locText("%d 个频道"), counts[cat])).FontSize(11).TextColor(tk.TextDescription).SingleLine()
-								})
-								catIdx, ok := catIndex[cat]
-								if !ok {
-									catIdx = -1
-								}
-								inDeleteConfirm := canEditCategory && extra.catDeleteConfirmName == cat
-								if !inDeleteConfirm && len(cats) > 1 {
-									if lobeActionIcon(c.Key("cat-pin-"+cat), lucide.Pin(), a.locText("置顶分类"), false, catIdx <= 0) {
-										a.pinCategoryToTop(cfg, cat)
-									}
-									if lobeActionIcon(c.Key("cat-up-"+cat), lucide.ChevronUp(), a.locText("上移"), false, q != "" || catIdx <= 0) {
-										a.moveCategoryOrder(cfg, cat, -1)
-									}
-									if lobeActionIcon(c.Key("cat-down-"+cat), lucide.ChevronDown(), a.locText("下移"), false, q != "" || catIdx < 0 || catIdx >= len(cats)-1) {
-										a.moveCategoryOrder(cfg, cat, 1)
-									}
-								}
-								if canEditCategory {
-									if extra.catDeleteConfirmName == cat {
-										// Deleting a category reassigns its channels, so it takes a
-										// second, explicit click, with 取消 to back out.
-										if action.Button(c.Key("cat-del-confirm-"+cat), a.locText("确认删除"), action.ButtonProps{
-											Variant: action.Default,
-											Size:    theme.Small,
-										}).TextColor(tk.Error).Clicked() {
-											a.deleteCategoryInConfigAsync(cfg, cat, func(err error) {
-												if err != nil {
-													a.catModalError = categoryMutationErrorText(a.settings.language, err)
-												} else {
-													extra.catDeleteConfirmName = ""
-													a.catModalError = ""
-												}
-											})
-										}
-										if action.Button(c.Key("cat-del-cancel-"+cat), a.locText("取消"), action.ButtonProps{
-											Variant: action.Text,
-											Size:    theme.Small,
-										}).Clicked() {
-											extra.catDeleteConfirmName = ""
-											a.catModalError = ""
-										}
-									} else {
-										if lobeActionIcon(c.Key("cat-ren-"+cat), lucide.Pencil(), a.locText("重命名分类"), false, false) {
-											a.catRenameOrig = cat
-											a.catRenameNew = cat
-											a.catModalError = ""
-											extra.catDeleteConfirmName = ""
-										}
-										delBtn := action.ActionIcon(c.Key("cat-del-"+cat), lucide.Trash2(), action.ActionIconProps{
-											Variant:   action.ActionIconBorderless,
-											BlockSize: 28,
-											GlyphSize: 15,
-											Danger:    true,
-											Title:     a.locText("删除分类"),
-										})
-										if delBtn.Clicked() {
-											extra.catDeleteConfirmName = cat
-											a.catModalError = ""
-										}
-									}
-								}
-								sw := choice.Switch(c.Key("cat-sw-"+cat), &enabled, choice.SwitchProps{Size: 0}).Label(cat)
-								if sw.Changed() {
-									a.toggleBanCategory(cfg, cat)
-								}
-							})
-						}
-					})
-				}).FillWidth().MaxHeight(maxListH)
-			})
-			footer()
-		})
-	})
-	if dismissedByFreshInput(c, m, &a.catModalOpen) {
-		closeModal()
-	}
-}
-
 func (a *app) clearFavoriteGroupModal() {
 	a.favGroupModalOpen = false
 	a.favGroupModalKey = ""
@@ -6633,7 +6489,7 @@ func (a *app) updateFavoriteGroup(favKey, newGroup string) error {
 					a.favorites = favs
 					a.favoritesRev++
 					a.rebuildFavoriteIndex()
-					a.invalidateOtherWindows()
+					a.publishUI(changeCatalog)
 				}
 				if err := errors.Join(err, reloadErr); err != nil {
 					a.setNotice(a.locText(errorPrefix)+channelStoreErrorText(a.settings.language, err), true)
@@ -6708,92 +6564,8 @@ func (a *app) updateFavoriteGroup(favKey, newGroup string) error {
 	}
 	a.favoritesRev++
 	a.setNotice(a.locText("已更新收藏分组"), false)
-	a.invalidateOtherWindows()
+	a.publishUI(changeCatalog)
 	return nil
-}
-
-func (a *app) renderFavoriteGroupModal(c *ui.Context) {
-	if !a.favGroupModalOpen {
-		return
-	}
-	tk := lobeTokens(c)
-	_, winH := c.Size()
-	maxChipsH := float32(180)
-	if winH > 0 {
-		maxChipsH = min(maxChipsH, max(float32(72), winH-300))
-	}
-	closeModal := a.clearFavoriteGroupModal
-	saveGroup := func() {
-		if err := a.updateFavoriteGroup(a.favGroupModalKey, a.favGroupModalVal); err != nil {
-			switch {
-			case errors.Is(err, store.ErrFavoriteGroupTooLong):
-				a.favGroupModalErr = fmt.Sprintf(a.locText("分组名称过长（最大 %d 字节）"), store.MaxBackupStringLen)
-			case errors.Is(err, errStoreRestorePending):
-				a.favGroupModalErr = a.locText("正在导入...")
-			default:
-				a.favGroupModalErr = channelStoreErrorText(a.settings.language, err)
-			}
-			return
-		}
-		closeModal()
-	}
-	opts, _ := a.favoriteGroupOptions()
-	var existingGroups []string
-	for _, opt := range opts {
-		if opt.value != "" && opt.value != favGroupUngroupedFilter {
-			existingGroups = append(existingGroups, opt.value)
-		}
-	}
-	m := lobeModalKeyed(c, "modal-fav-group", &a.favGroupModalOpen, func() {
-		ui.Column(c).Width(modalClampedWidth(c, 420)).Gap(12).Children(func() {
-			renderChannelModalTitle(c, a.locText("修改收藏分组"))
-			if a.favGroupModalName != "" {
-				ui.Text(c, a.favGroupModalName).FontSize(12.5).TextColor(tk.TextDescription).SingleLine()
-			}
-			in := lobeInput(c.Key("fav-group-input"), &a.favGroupModalVal, a.locText("输入分组名称（留空为未分组）"), false, a.favGroupModalErr != "")
-			clearOnChange(in, &a.favGroupModalErr)
-			in.AutoFocus()
-			if in.Submitted() {
-				saveGroup()
-			}
-			if len(existingGroups) > 0 {
-				ui.Column(c).FillWidth().Gap(6).Children(func() {
-					ui.Text(c, a.locText("已有分组")).FontSize(11.5).TextColor(tk.TextDescription)
-					layout.ScrollArea(c.Key("fav-group-chips-scroll"), layout.ScrollAreaProps{}, func() {
-						ui.Row(c).FillWidth().Wrap().Gap(6).Children(func() {
-							for _, g := range existingGroups {
-								variant := action.Default
-								if strings.TrimSpace(a.favGroupModalVal) == g {
-									variant = action.Primary
-								}
-								if action.Button(c.Key("fav-grp-pick-"+g), g, action.ButtonProps{
-									Variant: variant,
-									Size:    theme.Small,
-								}).Clicked() {
-									a.favGroupModalVal = g
-									a.favGroupModalErr = ""
-								}
-							}
-						})
-					}).FillWidth().MaxHeight(maxChipsH)
-				})
-			}
-			if a.favGroupModalErr != "" {
-				ui.Text(c, a.favGroupModalErr).FontSize(12).TextColor(tk.Error)
-			}
-			renderChannelModalFooter(c, func() {
-				action.Button(c.Key("fav-group-cancel"), a.locText("取消"), action.ButtonProps{
-					Variant: action.Default,
-				}).OnClick(closeModal)
-				action.Button(c.Key("fav-group-save"), a.locText("保存"), action.ButtonProps{
-					Variant: action.Primary,
-				}).OnClick(saveGroup)
-			})
-		})
-	})
-	if dismissedByFreshInput(c, m, &a.favGroupModalOpen) {
-		closeModal()
-	}
 }
 
 func (a *app) openChannelDetailModal(cfgID string, ch model.Channel) {
@@ -6803,28 +6575,6 @@ func (a *app) openChannelDetailModal(cfgID string, ch model.Channel) {
 	a.detailChCfgID = cfgID
 	a.detailCh = ch.Clone()
 	a.detailChModalOpen = true
-}
-
-func (a *app) renderChannelDetailModal(c *ui.Context) {
-	_, winH := c.Size()
-	maxBodyH := float32(360)
-	if winH > 0 {
-		maxBodyH = min(maxBodyH, max(float32(140), winH-180))
-	}
-	lobeModalKeyed(c, "modal-ch-detail", &a.detailChModalOpen, func() {
-		ch := a.detailCh
-		ui.Column(c).Width(modalClampedWidth(c, 460)).Gap(12).Children(func() {
-			renderChannelModalTitle(c, a.locText("频道详情"))
-			if ch != nil {
-				a.renderChannelDetailRows(c, ch, maxBodyH)
-			}
-			renderChannelModalFooter(c, func() {
-				action.Button(c.Key("ch-detail-close"), a.locText("关闭"), action.ButtonProps{
-					Variant: action.Default,
-				}).OnClick(func() { a.detailChModalOpen = false })
-			})
-		})
-	})
 }
 
 // displayXtreamPathCredentials matches the username/password path segments Xtream
@@ -6890,68 +6640,6 @@ func redactDisplayHeaders(raw string) string {
 	return strings.Join(lines, "\n")
 }
 
-func (a *app) renderChannelDetailRows(c *ui.Context, ch model.Channel, maxBodyH float32) {
-	tk := lobeTokens(c)
-	type detailRow struct {
-		label, value string
-		monospace    bool
-	}
-	rows := []detailRow{
-		{a.locText("频道名称"), ch.Name(), false},
-		{a.locText("所属分类"), ch.Group(), false},
-		{"EPG ID", ch.TvgID(), false},
-		{a.locText("EPG 名称"), ch.TvgName(), false},
-		{a.locText("台标链接"), redactDisplayURL(ch.TvgLogo()), true},
-		{a.locText(chDetailURLRowLabel), redactDisplayURL(ch.URL()), true},
-	}
-	for _, row := range []detailRow{
-		{strings.TrimSuffix(a.locText("融合视频流地址 *"), " *"), redactDisplayURL(ch[model.KeyFusionVideo]), true},
-		{strings.TrimSuffix(a.locText("融合音频流地址 *"), " *"), redactDisplayURL(ch[model.KeyFusionAudio]), true},
-		{a.locText("视频延迟 (ms)"), ch[model.KeyVideoDelay], true},
-		{a.locText("音频延迟 (ms)"), ch[model.KeyAudioDelay], true},
-		{"User-Agent", ch[model.KeyHTTPUserAgent], false},
-		{"Referer", redactDisplayURL(ch[model.KeyHTTPReferrer]), true},
-		{a.locText("HTTP 请求头"), redactDisplayHeaders(ch[model.KeyHTTPHeader]), true},
-		{a.locText("HTTP 代理"), redactDisplayEndpoint(ch[model.KeyHTTPProxy]), true},
-		{a.locText("SOCKS5 代理"), redactDisplayEndpoint(ch[model.KeySOCKS5Proxy]), true},
-		{a.locText("回看规则"), ch[model.KeyCatchupSource], true},
-	} {
-		if strings.TrimSpace(row.value) != "" {
-			rows = append(rows, row)
-		}
-	}
-	if ch.SubChannelCount() > 0 {
-		rows = append(rows, detailRow{a.locText("备选线路"), fmt.Sprintf(a.locText("%d 条"), ch.SubChannelCount()), false})
-	}
-	layout.Block(c, layout.BlockProps{
-		Variant: layout.BlockOutlined,
-	}).FillWidth().Radius(tk.BorderRadius).Clip().Children(func() {
-		layout.ScrollArea(c.Key("ch-detail-scroll"), layout.ScrollAreaProps{}, func() {
-			ui.Column(c).FillWidth().Padding(0, 12, 0, 0).Children(func() {
-				for i, row := range rows {
-					val := strings.TrimSpace(row.value)
-					if val == "" {
-						val = "--"
-					}
-					if i > 0 {
-						layout.Divider(c, layout.DividerProps{})
-					}
-					ui.Row(c).FillWidth().Padding(9, 12).Gap(12).AlignItems(ui.Start).Children(func() {
-						ui.Text(c, row.label).FontSize(12).TextColor(tk.TextDescription).Width(104).Shrink(0)
-						value := ui.Text(c, val).FontSize(12.5).TextColor(tk.Text).Selectable().Grow(1).MinWidth(0)
-						if row.monospace {
-							value.Font("monospace")
-						}
-						if row.label == a.locText(chDetailURLRowLabel) && ch.URL() != "" {
-							action.CopyButton(c.Key("ch-detail-copy-url"), ch.URL(), action.CopyButtonProps{Size: theme.Small}).Shrink(0)
-						}
-					})
-				}
-			})
-		}).FillWidth().MaxHeight(maxBodyH)
-	})
-}
-
 // chDetailURLRowLabel names the channel detail row whose value the copy button copies; it is
 // compared untranslated, and only shown translated.
 const chDetailURLRowLabel = "播放地址"
@@ -6970,7 +6658,6 @@ func deepLinkRequestHeaderValue(value string) string {
 func (a *app) rejectDeepLinkPlayURL() {
 	a.focusMainWindow()
 	a.setNotice(a.locText(deepLinkPlayUnsupportedURLNotice), true)
-	a.invalidateOtherWindows()
 }
 
 // handleDeepLink handles aptv:// and kankan:// URLs (APTV Ch. 4.10).
@@ -7000,7 +6687,6 @@ func (a *app) handleDeepLink(rawURL string) {
 		title := strings.TrimSpace(a.locText("深链解析失败："))
 		a.setNotice(strings.TrimRight(title, ":："), true)
 		a.focusMainWindow()
-		a.invalidateOtherWindows()
 		return
 	}
 	ua := deepLinkRequestHeaderValue(dl.UserAgent)
@@ -7030,14 +6716,12 @@ func (a *app) handleDeepLink(rawURL string) {
 			if strings.TrimSpace(dl.Proxy) == "" {
 				a.focusMainWindow()
 				a.setNotice(a.locText("深链播放已拒绝：代理地址格式无效"), true)
-				a.invalidateOtherWindows()
 				return
 			}
 			u, proxyErr := source.ParseProxyURL("", dl.Proxy)
 			if proxyErr != nil {
 				a.focusMainWindow()
 				a.setNotice(a.locText("深链播放已拒绝：代理地址格式无效"), true)
-				a.invalidateOtherWindows()
 				return
 			}
 			normalizedProxy = u.String()
@@ -7074,7 +6758,7 @@ func (a *app) handleDeepLink(rawURL string) {
 			}
 			a.deepLinkPlayConfirmOpen = true
 			a.focusMainWindow()
-			a.invalidateWindowScope(winScopeMain | winScopeSettings)
+			a.publishUI(changeModal)
 			return
 		}
 		ch := model.Channel{
@@ -7099,7 +6783,7 @@ func (a *app) handleDeepLink(rawURL string) {
 	}
 	if a.hasUnsavedAddConfigDraft() || a.hasUnsavedEditConfigDraft() {
 		a.focusExistingConfigForm()
-		a.invalidateWindowScope(winScopeMain | winScopeSettings)
+		a.publishUI(changeModal)
 		return
 	}
 	a.focusMainWindow()
@@ -7174,7 +6858,7 @@ func (a *app) handleDeepLink(rawURL string) {
 	a.applyDeepLinkDisplayPrefill(dl)
 	a.recordAddConfigDeepLinkBaseline()
 	a.setNotice(a.locText("已从深链预填配置表单"), false)
-	a.invalidateWindowScope(winScopeMain | winScopeSettings)
+	a.publishUI(changeModal | changeSettings)
 }
 
 // deepLinkFormRefreshMins bounds mirror the 刷新间隔（分钟） field of the add-config form

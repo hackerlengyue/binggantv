@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/egoist/mygo"
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
@@ -99,23 +101,6 @@ type seriesEpisodesScope struct {
 	season   int
 }
 
-// Mutable slice-holder boxes owned by vodSeriesAppState so MyGo's retained
-// GridView/List row closures (which can stay reachable on a hidden window that
-// skips repaint) capture only a small box pointer whose backing slice is
-// cleared immediately on cache eviction.
-type vodGridItemsBox struct {
-	items []model.Channel
-}
-
-type seriesGridItemsBox struct {
-	items []source.SeriesItem
-}
-
-type modalEpisodesBox struct {
-	episodes []source.SeriesEpisode
-	plot     string
-}
-
 type vodSeriesAppState struct {
 	activeTab int // 0 = Live, 1 = VOD, 2 = Series
 	lastTab   int
@@ -124,24 +109,14 @@ type vodSeriesAppState struct {
 	seriesByCfg     map[string]*seriesCatalogCacheEntry
 	seriesInfoByKey map[string]*seriesInfoCacheEntry
 
-	vodGridState    *ui.GridState
-	vodGridBox      *vodGridItemsBox
-	vodGridCfgID    string
-	vodSelectedID   string
-	seriesGridState *ui.GridState
-	seriesGridBox   *seriesGridItemsBox
-	seriesGridCfgID string
-	seriesSelected  string
+	vodSelectedID  string
+	seriesSelected string
 
 	// Season & Episode picker modal state.
-	modalOpen             bool
-	modalCfgID            string
-	modalSeries           source.SeriesItem
-	modalSeasonIdx        int
-	modalEpisodeList      *ui.ListState
-	modalEpisodeBox       *modalEpisodesBox
-	modalEpisodeListScope seriesEpisodesScope
-	modalEpisodeInfoKey   string
+	modalOpen      bool
+	modalCfgID     string
+	modalSeries    source.SeriesItem
+	modalSeasonIdx int
 
 	// cancelMu guards active request cancellations so shutdown or config switch
 	// can abort in-flight background fetches cleanly from any thread.
@@ -226,62 +201,11 @@ func (st *vodSeriesAppState) cancelRequestsExcept(keepSlots map[string]struct{})
 	}
 }
 
-func clearGridCallbacks(grid *ui.GridState) {
-	if grid == nil {
-		return
-	}
-	grid.Key = nil
-	grid.Label = nil
-	grid.Selected = nil
-	grid.Selection = nil
-	grid.Reorder = nil
-}
-
-func (st *vodSeriesAppState) clearVODGridCallbacks() {
-	if st.vodGridBox != nil {
-		st.vodGridBox.items = nil
-		st.vodGridBox = nil
-	}
-	clearGridCallbacks(st.vodGridState)
-	st.vodGridState = nil
-	st.vodGridCfgID = ""
-}
-
-func (st *vodSeriesAppState) clearSeriesGridCallbacks() {
-	if st.seriesGridBox != nil {
-		st.seriesGridBox.items = nil
-		st.seriesGridBox = nil
-	}
-	clearGridCallbacks(st.seriesGridState)
-	st.seriesGridState = nil
-	st.seriesGridCfgID = ""
-}
-
-func (st *vodSeriesAppState) clearModalEpisodeListCallbacks() {
-	if st.modalEpisodeBox != nil {
-		st.modalEpisodeBox.episodes = nil
-		st.modalEpisodeBox.plot = ""
-		st.modalEpisodeBox = nil
-	}
-	if st.modalEpisodeList != nil {
-		st.modalEpisodeList.Key = nil
-		st.modalEpisodeList.Label = nil
-		st.modalEpisodeList.Selected = nil
-		st.modalEpisodeList.Selection = nil
-		st.modalEpisodeList = nil
-	}
-	st.modalEpisodeListScope = seriesEpisodesScope{}
-	st.modalEpisodeInfoKey = ""
-}
-
 func (st *vodSeriesAppState) clearCaches() {
 	st.cancelAllRequests()
 	clear(st.vodByCfg)
 	clear(st.seriesByCfg)
 	clear(st.seriesInfoByKey)
-	st.clearVODGridCallbacks()
-	st.clearSeriesGridCallbacks()
-	st.clearModalEpisodeListCallbacks()
 }
 
 func (st *vodSeriesAppState) trimCaches(keepVODCfgID, keepSeriesCfgID, keepInfoKey string) {
@@ -330,15 +254,6 @@ func (st *vodSeriesAppState) trimCaches(keepVODCfgID, keepSeriesCfgID, keepInfoK
 		if key != keepInfoKey {
 			delete(st.seriesInfoByKey, key)
 		}
-	}
-	if keepVODCfgID == "" || st.vodGridCfgID != keepVODCfgID {
-		st.clearVODGridCallbacks()
-	}
-	if keepSeriesCfgID == "" || st.seriesGridCfgID != keepSeriesCfgID {
-		st.clearSeriesGridCallbacks()
-	}
-	if keepInfoKey == "" || st.modalEpisodeInfoKey != keepInfoKey {
-		st.clearModalEpisodeListCallbacks()
 	}
 }
 
@@ -419,6 +334,7 @@ func (a *app) trimVODSeriesCaches() {
 		}
 	}
 	st.trimCaches(keepVODCfgID, keepSeriesCfgID, keepInfoKey)
+	a.publishUI(changeCatalog)
 }
 
 func (a *app) dropVODSeriesConfig(id string) {
@@ -437,18 +353,10 @@ func (a *app) dropVODSeriesConfig(id string) {
 			delete(st.seriesInfoByKey, key)
 		}
 	}
-	if st.vodGridCfgID == "" || st.vodGridCfgID == id {
-		st.clearVODGridCallbacks()
-	}
-	if st.seriesGridCfgID == "" || st.seriesGridCfgID == id {
-		st.clearSeriesGridCallbacks()
-	}
-	if st.modalEpisodeInfoKey == "" || strings.HasPrefix(st.modalEpisodeInfoKey, id+"\x00") {
-		st.clearModalEpisodeListCallbacks()
-	}
 	if st.modalCfgID == id {
 		a.resetSeriesModal()
 	}
+	a.publishUI(changeCatalog)
 }
 
 // stalkerMediaParamsForChannel extracts optional Stalker VOD/Series parameters
@@ -498,9 +406,6 @@ func (a *app) resetSeriesModal() {
 	st.modalCfgID = ""
 	st.modalSeries = source.SeriesItem{}
 	st.modalSeasonIdx = 0
-	st.clearModalEpisodeListCallbacks()
-	st.modalEpisodeList = nil
-	st.modalEpisodeListScope = seriesEpisodesScope{}
 }
 
 func (a *app) resetVODSeriesOnConfigSwitch() {
@@ -528,9 +433,8 @@ func (a *app) resetVODSeriesOnConfigSwitch() {
 	st.lastTab = homeModeLive
 	st.vodSelectedID = ""
 	st.seriesSelected = ""
-	st.clearVODGridCallbacks()
-	st.clearSeriesGridCallbacks()
 	a.resetSeriesModal()
+	a.publishUI(changeCatalog | changeModal)
 }
 
 func (a *app) resetVODSeriesOnRestore() {
@@ -544,6 +448,7 @@ func (a *app) resetVODSeriesOnRestore() {
 			st.lastTab = homeModeLive
 		}
 		a.resetSeriesModal()
+		a.publishUI(changeCatalog | changeModal)
 	}
 }
 
@@ -577,9 +482,6 @@ func (a *app) vodCacheEntryFor(cfg *model.Config) *vodCatalogCacheEntry {
 		entry.items = nil
 		entry.cats = nil
 		entry.catalog = mediaCatalogView[model.Channel]{}
-		if st.vodGridCfgID == "" || st.vodGridCfgID == cfg.ID {
-			st.clearVODGridCallbacks()
-		}
 	}
 	return entry
 }
@@ -606,9 +508,6 @@ func (a *app) seriesCacheEntryFor(cfg *model.Config) *seriesCatalogCacheEntry {
 		entry.items = nil
 		entry.cats = nil
 		entry.catalog = mediaCatalogView[source.SeriesItem]{}
-		if st.seriesGridCfgID == "" || st.seriesGridCfgID == cfg.ID {
-			st.clearSeriesGridCallbacks()
-		}
 	}
 	return entry
 }
@@ -636,9 +535,6 @@ func (a *app) seriesInfoCacheEntryFor(cfg *model.Config, seriesID string) *serie
 			}
 			st.registerCancel("info:"+oldestKey, nil)
 			delete(st.seriesInfoByKey, oldestKey)
-			if st.modalEpisodeInfoKey == oldestKey {
-				st.clearModalEpisodeListCallbacks()
-			}
 		}
 		st.seriesInfoInsertOrder++
 		entry = &seriesInfoCacheEntry{configRev: rev, insertOrder: st.seriesInfoInsertOrder}
@@ -653,9 +549,6 @@ func (a *app) seriesInfoCacheEntryFor(cfg *model.Config, seriesID string) *serie
 		entry.loading = false
 		entry.err = nil
 		entry.info = nil
-		if st.modalEpisodeInfoKey == "" || st.modalEpisodeInfoKey == key {
-			st.clearModalEpisodeListCallbacks()
-		}
 	}
 	return entry
 }
@@ -676,12 +569,6 @@ func (a *app) setHomeMediaMode(cfg *model.Config, mode int) {
 		a.selectedFilter = ""
 		st.vodSelectedID = ""
 		st.seriesSelected = ""
-		if st.vodGridState != nil {
-			st.vodGridState.ScrollTo(0, ui.Start)
-		}
-		if st.seriesGridState != nil {
-			st.seriesGridState.ScrollTo(0, ui.Start)
-		}
 		if mode != homeModeLive && a.batchSelectMode {
 			a.batchSelectMode = false
 			a.clearBatchSelection()
@@ -693,6 +580,7 @@ func (a *app) setHomeMediaMode(cfg *model.Config, mode int) {
 	case homeModeSeries:
 		a.ensureSeriesLoaded(cfg, false)
 	}
+	a.publishUI(changeCatalog)
 }
 
 func (a *app) refreshActiveVODSeriesIfNeeded(cfg *model.Config) bool {
@@ -771,7 +659,7 @@ func (a *app) ensureVODLoaded(cfg *model.Config, force bool) {
 		case model.ConfigTypeStalker:
 			res, fetchErr = source.FetchStalkerVOD(ctx, client, cfgSnap)
 		}
-		a.dispatchTo(winScopeMain, func() {
+		a.dispatchUI(changeCatalog, func() {
 			if a.isShuttingDown() || a.storeEpoch.Load() != epoch {
 				return
 			}
@@ -848,7 +736,7 @@ func (a *app) ensureSeriesLoaded(cfg *model.Config, force bool) {
 		case model.ConfigTypeStalker:
 			res, fetchErr = source.FetchStalkerSeries(ctx, client, cfgSnap)
 		}
-		a.dispatchTo(winScopeMain, func() {
+		a.dispatchUI(changeCatalog, func() {
 			if a.isShuttingDown() || a.storeEpoch.Load() != epoch {
 				return
 			}
@@ -888,10 +776,12 @@ func (a *app) openSeriesModal(cfg *model.Config, item source.SeriesItem) {
 	st.modalSeries = item
 	st.modalSeasonIdx = 0
 	a.ensureSeriesInfoLoaded(cfg, item, false)
+	a.publishUI(changeModal)
 }
 
 func (a *app) closeSeriesModal() {
 	a.resetSeriesModal()
+	a.publishUI(changeModal)
 }
 
 func (a *app) ensureSeriesInfoLoaded(cfg *model.Config, item source.SeriesItem, force bool) {
@@ -942,7 +832,7 @@ func (a *app) ensureSeriesInfoLoaded(cfg *model.Config, item source.SeriesItem, 
 		case model.ConfigTypeStalker:
 			res, fetchErr = source.FetchStalkerSeriesInfo(ctx, client, cfgSnap, itemSnap)
 		}
-		a.dispatchTo(winScopeMain, func() {
+		a.dispatchUI(changeCatalog, func() {
 			if a.isShuttingDown() || a.storeEpoch.Load() != epoch {
 				return
 			}
@@ -1128,138 +1018,91 @@ func mediaCatalogFilter(stats toolbarFilterStats, selected string) string {
 	return selected
 }
 
-func (a *app) renderVODSeriesModeBar(c *ui.Context, cfg *model.Config) {
-	tk := lobeTokens(c)
-	tr := i18n.Translator(a.settings.language)
-	st := a.vodSeries()
+type vodCatalogData struct {
+	rev      uint64
+	status   pagesChannelsStatus
+	items    []model.Channel
+	identity string
+	emptyKey string
+	errMsg   string
+}
 
-	// Sync lazy loading when the bound segmented control value changes across
-	// passes, or when the active catalog entry was evicted while staying on
-	// VOD/Series (e.g. background memory trim, restore, or in-place config edit).
-	if st.activeTab != st.lastTab {
-		a.setHomeMediaMode(cfg, st.activeTab)
-	} else {
-		switch st.activeTab {
-		case homeModeVOD:
-			if entry := a.vodCacheEntryFor(cfg); !entry.loaded && !entry.loading && entry.err == nil {
-				a.ensureVODLoaded(cfg, false)
-			}
-		case homeModeSeries:
-			if entry := a.seriesCacheEntryFor(cfg); !entry.loaded && !entry.loading && entry.err == nil {
-				a.ensureSeriesLoaded(cfg, false)
+type seriesCatalogData struct {
+	rev      uint64
+	status   pagesChannelsStatus
+	items    []source.SeriesItem
+	identity string
+	emptyKey string
+	errMsg   string
+}
+
+// buildVODCatalogData projects the VOD catalog from its cache entry.
+func (a *app) buildVODCatalogData(cfg *model.Config) vodCatalogData {
+	entry := a.vodCacheEntryFor(cfg)
+	d := vodCatalogData{status: pagesChannelsReady, emptyKey: "当前配置暂无点播内容"}
+	switch {
+	case entry.loading && !entry.loaded:
+		d.status = pagesChannelsLoading
+	case entry.err != nil && !entry.loaded:
+		d.status = pagesChannelsLoadError
+		d.errMsg = a.locText("加载点播列表失败：") + vodSeriesErrorText(a.settings.language, entry.err)
+	case !entry.loaded:
+		d.status = pagesChannelsLoading
+	default:
+		view := entry.catalogView()
+		a.selectedFilter = mediaCatalogFilter(view.stats, a.selectedFilter)
+		proj := view.project(entry.items, a.selectedFilter, a.searchQuery)
+		d.items = proj.items
+		d.identity = strings.Join([]string{"vod", cfg.ID, a.selectedFilter, a.searchQuery}, "\x00")
+		if len(d.items) == 0 {
+			switch {
+			case len(entry.items) == 0:
+				d.emptyKey = "当前配置暂无点播内容"
+			case a.selectedFilter != "" && strings.TrimSpace(a.searchQuery) == "":
+				d.emptyKey = "当前分类暂无点播"
+			default:
+				d.emptyKey = "暂无匹配点播"
 			}
 		}
 	}
+	return d
+}
 
-	ui.Row(c.Key("home-vod-mode-bar")).FillWidth().Height(42).Shrink(0).Padding(0, 16).
-		AlignItems(ui.Center).Gap(10).Background(tk.BgContainer).Children(func() {
-		seg := action.Segmented(c.Key("home-vod-mode-seg"), &st.activeTab, []string{
-			tr("直播"),
-			tr("点播"),
-			tr("剧集"),
-		}, action.SegmentedProps{
-			Variant: action.SegmentedFilled,
-			Size:    theme.Small,
-		}).Label(tr("点播/剧集模式"))
-		if seg.Changed() {
-			a.setHomeMediaMode(cfg, st.activeTab)
-		}
-
-		ui.Box(c).Grow(1)
-
-		if st.activeTab == homeModeVOD {
-			entry := a.vodCacheEntryFor(cfg)
-			if entry.loaded {
-				view := entry.catalogView()
-				filtered := view.project(entry.items, mediaCatalogFilter(view.stats, a.selectedFilter), a.searchQuery).items
-				ui.Text(c, fmt.Sprintf(tr("共 %d 部"), len(filtered))).FontSize(12).TextColor(tk.TextDescription).SingleLine().Shrink(0)
-			}
-			if lobeButton(c.Key("vod-refresh-btn"), tr("刷新"), action.ButtonProps{
-				Variant: action.Default,
-				Size:    theme.Small,
-			}, entry.loading).Tooltip(tr("刷新点播列表")).Shrink(0).Clicked() {
-				a.ensureVODLoaded(cfg, true)
-			}
-		} else if st.activeTab == homeModeSeries {
-			entry := a.seriesCacheEntryFor(cfg)
-			if entry.loaded {
-				view := entry.catalogView()
-				filtered := view.project(entry.items, mediaCatalogFilter(view.stats, a.selectedFilter), a.searchQuery).items
-				ui.Text(c, fmt.Sprintf(tr("共 %d 部"), len(filtered))).FontSize(12).TextColor(tk.TextDescription).SingleLine().Shrink(0)
-			}
-			if lobeButton(c.Key("series-refresh-btn"), tr("刷新"), action.ButtonProps{
-				Variant: action.Default,
-				Size:    theme.Small,
-			}, entry.loading).Tooltip(tr("刷新剧集列表")).Shrink(0).Clicked() {
-				a.ensureSeriesLoaded(cfg, true)
+// buildSeriesCatalogData projects the Series catalog from its cache entry.
+func (a *app) buildSeriesCatalogData(cfg *model.Config) seriesCatalogData {
+	entry := a.seriesCacheEntryFor(cfg)
+	d := seriesCatalogData{status: pagesChannelsReady, emptyKey: "当前配置暂无剧集内容"}
+	switch {
+	case entry.loading && !entry.loaded:
+		d.status = pagesChannelsLoading
+	case entry.err != nil && !entry.loaded:
+		d.status = pagesChannelsLoadError
+		d.errMsg = a.locText("加载剧集列表失败：") + vodSeriesErrorText(a.settings.language, entry.err)
+	case !entry.loaded:
+		d.status = pagesChannelsLoading
+	default:
+		view := entry.catalogView()
+		a.selectedFilter = mediaCatalogFilter(view.stats, a.selectedFilter)
+		proj := view.project(entry.items, a.selectedFilter, a.searchQuery)
+		d.items = proj.items
+		d.identity = strings.Join([]string{"series", cfg.ID, a.selectedFilter, a.searchQuery}, "\x00")
+		if len(d.items) == 0 {
+			switch {
+			case len(entry.items) == 0:
+				d.emptyKey = "当前配置暂无剧集内容"
+			case a.selectedFilter != "" && strings.TrimSpace(a.searchQuery) == "":
+				d.emptyKey = "当前分类暂无剧集"
+			default:
+				d.emptyKey = "暂无匹配剧集"
 			}
 		}
-	})
-	layout.Divider(c, layout.DividerProps{})
-}
-
-func (a *app) renderVODSeriesCategoryPills(c *ui.Context, prefix string, stats toolbarFilterStats) {
-	if len(stats.opts) <= 1 {
-		return
 	}
-	tk := lobeTokens(c)
-	tr := i18n.Translator(a.settings.language)
-
-	a.selectedFilter = mediaCatalogFilter(stats, a.selectedFilter)
-	const maxCategoryPills = 48
-	cats := stats.opts[1:min(len(stats.opts), 1+maxCategoryPills)]
-
-	ui.Row(c.Key(prefix+"-cat-bar")).FillWidth().Height(40).Shrink(0).Padding(0, 16).
-		AlignItems(ui.Center).Background(tk.BgContainer).Children(func() {
-		ui.ScrollHorizontal(c.Key(prefix + "-cat-scroll")).Grow(1).Children(func() {
-			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-				allVariant := action.Filled
-				if a.selectedFilter == "" {
-					allVariant = action.Primary
-				}
-				if action.Button(c.Key(prefix+"-cat-all"), tr("全部分类"), action.ButtonProps{
-					Variant: allVariant,
-					Size:    theme.Small,
-				}).Shrink(0).Clicked() {
-					a.selectedFilter = ""
-				}
-				selected := a.selectedFilter
-				renderPill := func(cat string) {
-					variant := action.Filled
-					if selected == cat {
-						variant = action.Primary
-					}
-					if action.Button(c.Key(prefix+"-cat-"+cat), cat, action.ButtonProps{
-						Variant: variant,
-						Size:    theme.Small,
-					}).Shrink(0).Clicked() {
-						a.selectedFilter = cat
-					}
-				}
-				selectedShown := false
-				for _, cat := range cats {
-					renderPill(cat.value)
-					selectedShown = selectedShown || cat.value == selected
-				}
-				if selected != "" && !selectedShown {
-					renderPill(selected)
-				}
-			})
-		})
-	})
-	layout.Divider(c, layout.DividerProps{})
+	return d
 }
 
-func (a *app) renderVODSeriesContent(c *ui.Context, cfg *model.Config) {
-	switch a.vodSeries().activeTab {
-	case homeModeVOD:
-		a.renderVODCatalogPage(c, cfg)
-	case homeModeSeries:
-		a.renderSeriesCatalogPage(c, cfg)
-	}
-}
-
-func (a *app) resolvePosterBitmap(c *ui.Context, cfg *model.Config, posterURL, title string) *ui.Bitmap {
+// resolvePosterBitmap returns the poster already cached for a VOD or Series
+// card, requesting it in the background on a miss.
+func (a *app) resolvePosterBitmap(cfg *model.Config, posterURL, title string) *ui.Bitmap {
 	posterURL = strings.TrimSpace(posterURL)
 	if posterURL == "" || !a.isLiveUI() {
 		return nil
@@ -1272,367 +1115,525 @@ func (a *app) resolvePosterBitmap(c *ui.Context, cfg *model.Config, posterURL, t
 		model.KeyName:    title,
 		model.KeyTvgLogo: posterURL,
 	}
-	return a.getRemoteLogoBitmapWithContext(c, cfg, ch, posterURL)
+	return a.getRemoteLogoBitmap(cfg, ch, posterURL)
 }
 
+// mountVODSeriesModeBar mounts the Live | VOD | Series segmented bar above the
+// Home page, with the mode's count and refresh action.
+func (a *app) mountVODSeriesModeBar(w *windowSignals, cfg *model.Config, mode *ui.Signal[int]) {
+	tr := trFunc(w)
+	rev := ui.NewSignal[uint64](0)
+	a.watchWindowUI(w, changeCatalog|changeNavigation, func() {
+		rev.Update(func(v uint64) uint64 { return v + 1 })
+	})
+	ui.Watch(mode.Get, func(v, prev int) {
+		if v < homeModeLive || v > homeModeSeries {
+			mode.Set(homeModeLive)
+			return
+		}
+		if v != prev && v != a.vodSeries().activeTab {
+			a.setHomeMediaMode(cfg, v)
+		}
+	})
+	ui.Row().Style(
+		s.Width(s.Fill), s.Height(42), s.NoShrink(true), s.Padding(0, 16),
+		s.Align(s.Center), s.Gap(10),
+		theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgContainer) }),
+	).Children(func() {
+		seg := action.Segmented(mode, []string{"直播", "点播", "剧集"}, action.SegmentedProps{
+			Variant: action.SegmentedFilled,
+			Size:    theme.Small,
+			LabelAt: func(i int) string {
+				switch i {
+				case homeModeVOD:
+					return tr("点播")()
+				case homeModeSeries:
+					return tr("剧集")()
+				default:
+					return tr("直播")()
+				}
+			},
+		})
+		seg.Label(tr("点播/剧集模式"))
+		ui.Spacer()
+		ui.Dynamic(func() {
+			_ = rev.Get()
+			switch mode.Get() {
+			case homeModeVOD:
+				entry := a.vodCacheEntryFor(cfg)
+				if !entry.loaded && !entry.loading && entry.err == nil {
+					a.ensureVODLoaded(cfg, false)
+				}
+				if entry.loaded {
+					view := entry.catalogView()
+					filtered := view.project(entry.items, mediaCatalogFilter(view.stats, a.selectedFilter), a.searchQuery).items
+					ui.Text(func() string { return fmt.Sprintf(tr("共 %d 部")(), len(filtered)) }).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+						return s.Of(s.FontSize(12), s.TextColor(tk.TextDescription))
+					}), s.SingleLine(true), s.NoShrink(true))
+				}
+				lobeButton(tr("刷新"), action.ButtonProps{Variant: action.Default, Size: theme.Small}, func() bool {
+					return entry.loading
+				}).Style(s.NoShrink(true)).Tooltip(tr("刷新点播列表")).OnClick(func() {
+					a.ensureVODLoaded(cfg, true)
+				})
+			case homeModeSeries:
+				entry := a.seriesCacheEntryFor(cfg)
+				if !entry.loaded && !entry.loading && entry.err == nil {
+					a.ensureSeriesLoaded(cfg, false)
+				}
+				if entry.loaded {
+					view := entry.catalogView()
+					filtered := view.project(entry.items, mediaCatalogFilter(view.stats, a.selectedFilter), a.searchQuery).items
+					ui.Text(func() string { return fmt.Sprintf(tr("共 %d 部")(), len(filtered)) }).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+						return s.Of(s.FontSize(12), s.TextColor(tk.TextDescription))
+					}), s.SingleLine(true), s.NoShrink(true))
+				}
+				lobeButton(tr("刷新"), action.ButtonProps{Variant: action.Default, Size: theme.Small}, func() bool {
+					return entry.loading
+				}).Style(s.NoShrink(true)).Tooltip(tr("刷新剧集列表")).OnClick(func() {
+					a.ensureSeriesLoaded(cfg, true)
+				})
+			}
+		})
+	})
+	layout.Divider(layout.DividerProps{})
+}
+
+// mountVODSeriesCategoryPills mounts the catalog's category pills.
+func (a *app) mountVODSeriesCategoryPills(w *windowSignals, tr func(string) func() string, prefix string, stats func() toolbarFilterStats, rev *ui.Signal[uint64]) {
+	ui.Dynamic(func() {
+		if rev != nil {
+			_ = rev.Get()
+		}
+		statsNow := stats()
+		if len(statsNow.opts) <= 1 {
+			return
+		}
+		a.selectedFilter = mediaCatalogFilter(statsNow, a.selectedFilter)
+		const maxCategoryPills = 48
+		cats := statsNow.opts[1:min(len(statsNow.opts), 1+maxCategoryPills)]
+		ui.Row().Style(
+			s.Width(s.Fill), s.Height(40), s.NoShrink(true), s.Padding(0, 16), s.Align(s.Center),
+			theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgContainer) }),
+		).Children(func() {
+			ui.ScrollView().Style(s.Grow(1), s.Direction(s.Horizontal), s.Overflow(s.ScrollX)).Children(func() {
+				ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+					allVariant := action.Filled
+					if a.selectedFilter == "" {
+						allVariant = action.Primary
+					}
+					action.Button(tr("全部分类"), action.ButtonProps{Variant: allVariant, Size: theme.Small}).Style(s.NoShrink(true)).OnClick(func() {
+						a.selectedFilter = ""
+						a.publishUI(changeCatalog)
+					})
+					selected := a.selectedFilter
+					renderPill := func(cat string) {
+						variant := action.Filled
+						if selected == cat {
+							variant = action.Primary
+						}
+						action.Button(cat, action.ButtonProps{Variant: variant, Size: theme.Small}).Style(s.NoShrink(true)).OnClick(func() {
+							a.selectedFilter = cat
+							a.publishUI(changeCatalog)
+						})
+					}
+					selectedShown := false
+					for _, cat := range cats {
+						renderPill(cat.value)
+						selectedShown = selectedShown || cat.value == selected
+					}
+					if selected != "" && !selectedShown {
+						renderPill(selected)
+					}
+				})
+			})
+		})
+		layout.Divider(layout.DividerProps{})
+	})
+}
+
+// mountVODCatalogPage mounts the VOD catalog's poster grid.
 // vodPosterCardMaxWidth is the widest a VOD/Series poster card may grow: the
 // 256 DIP grid row less the 2 DIP cell border on each side, the 22 DIP title
 // row and the 6 DIP gap above it, at 2:3. A wider cell centers the card
 // instead of stretching it.
 const vodPosterCardMaxWidth = float32(256-4-22-6) * 2.0 / 3.0
 
-func (a *app) renderVODCatalogPage(c *ui.Context, cfg *model.Config) {
-	tk := lobeTokens(c)
-	tr := i18n.Translator(a.settings.language)
+func (a *app) mountVODCatalogPage(w *windowSignals, cfg *model.Config, cards *ui.Signal[uint64]) {
+	tr := trFunc(w)
 	st := a.vodSeries()
-	entry := a.vodCacheEntryFor(cfg)
-	if !entry.loaded && !entry.loading && entry.err == nil {
-		a.ensureVODLoaded(cfg, false)
+	data := ui.NewSignalFunc(vodCatalogData{}, func(x, y vodCatalogData) bool { return x.rev == y.rev })
+	rev := ui.NewSignal[uint64](0)
+	selected := ui.NewSignal(st.vodSelectedID)
+	lastSel := st.vodSelectedID
+	ui.Watch(selected.Get, func(v, _ string) {
+		lastSel = v
+		st.vodSelectedID = v
+	})
+	apply := func() {
+		if selected.Peek() != lastSel {
+			lastSel = selected.Peek()
+		} else if st.vodSelectedID != lastSel {
+			lastSel = st.vodSelectedID
+			selected.Set(st.vodSelectedID)
+		}
+		entry := a.vodCacheEntryFor(cfg)
+		if !entry.loaded && !entry.loading && entry.err == nil {
+			a.ensureVODLoaded(cfg, false)
+		}
+		d := a.buildVODCatalogData(cfg)
+		d.rev = rev.Peek() + 1
+		rev.Update(func(v uint64) uint64 { return v + 1 })
+		data.Set(d)
+		pagesSyncSignal(w.catalog.selectedFilter, a.selectedFilter)
 	}
-
-	if entry.loading && !entry.loaded {
-		st.clearVODGridCallbacks()
-		a.renderEmptyCentered(c, func() {
-			feedback.Spin(c, feedback.SpinProps{Size: theme.Small}, nil)
-			ui.Text(c, tr("正在加载点播列表...")).FontSize(13).TextColor(tk.TextDescription)
+	a.watchWindowUI(w, changeCatalog|changeNavigation|changeSettings, apply)
+	ui.Show(func() bool { return data.Get().status == pagesChannelsLoading }, func() {
+		a.emptyCentered(func() {
+			feedback.Spin(feedback.SpinProps{Size: theme.Small}, nil)
+			ui.Text(tr("正在加载点播列表...")).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+				return s.Of(s.FontSize(13), s.TextColor(tk.TextDescription))
+			}))
 		})
-		return
-	}
-	if entry.err != nil && !entry.loaded {
-		st.clearVODGridCallbacks()
-		a.renderEmptyCentered(c, func() {
-			ui.Text(c, tr("加载点播列表失败：")+vodSeriesErrorText(a.settings.language, entry.err)).FontSize(13.5).TextColor(tk.Error)
-			if action.Button(c.Key("vod-retry-btn"), tr("重试"), action.ButtonProps{
-				Variant: action.Primary,
-				Size:    theme.Small,
-			}).Clicked() {
+	})
+	ui.Show(func() bool { return data.Get().status == pagesChannelsLoadError }, func() {
+		a.emptyCentered(func() {
+			ui.Text(func() string { return data.Get().errMsg }).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+				return s.Of(s.FontSize(13.5), s.TextColor(tk.Error))
+			}))
+			action.Button(tr("重试"), action.ButtonProps{Variant: action.Primary, Size: theme.Small}).OnClick(func() {
 				a.ensureVODLoaded(cfg, true)
-			}
+			})
 		})
-		return
-	}
-	if !entry.loaded {
-		st.clearVODGridCallbacks()
-		return
-	}
-
-	view := entry.catalogView()
-	a.renderVODSeriesCategoryPills(c, "vod", view.stats)
-	projection := view.project(entry.items, a.selectedFilter, a.searchQuery)
-	items := projection.items
-	if len(items) == 0 {
-		st.clearVODGridCallbacks()
-		msg := tr("暂无匹配点播")
-		if len(entry.items) == 0 {
-			msg = tr("当前配置暂无点播内容")
-		} else if a.selectedFilter != "" && strings.TrimSpace(a.searchQuery) == "" {
-			msg = tr("当前分类暂无点播")
-		}
-		a.renderEmptyCentered(c, func() {
-			ui.Text(c, msg).FontSize(14.5).FontWeight(600).TextColor(tk.TextHeading)
-		})
-		return
-	}
-
-	if st.vodGridState == nil {
-		st.vodGridState = &ui.GridState{}
-	}
-	if st.vodGridBox == nil {
-		st.vodGridBox = &vodGridItemsBox{}
-	}
-	vodBox := st.vodGridBox
-	vodBox.items = items
-	gridState := st.vodGridState
-	selIdx := projection.selectedIndex(st.vodSelectedID)
-	st.vodGridCfgID = cfg.ID
-	gridState.Key = func(i int) any {
-		if i < 0 || i >= len(vodBox.items) {
-			return i
-		}
-		return vodBox.items[i].EntryID()
-	}
-	gridState.Label = func(i int) string {
-		if i < 0 || i >= len(vodBox.items) {
-			return ""
-		}
-		return vodBox.items[i].Name()
-	}
-	gridState.Selected = &selIdx
-	gridState.Reorder = nil
-
-	showGroup := a.settings.showGroup && !cfg.HideGroup()
-	var gv ui.Element
-	a.withTransparentSelectionTheme(c, true, func(wrapItem func(func())) {
-		gv = ui.GridView(c.Key("vod-gridview"), gridState, len(items), 172, 256, func(i int) {
-			wrapItem(func() {
-				if i < 0 || i >= len(vodBox.items) {
-					return
-				}
-				ch := vodBox.items[i]
-				eid := ch.EntryID()
-				isFav := a.isChannelFavorited(cfg, ch)
-				activate := func() {
-					st.vodSelectedID = eid
-					gridState.Focus(c)
-					a.openChannelInPlayerFromConfig(cfg.ID, ch, vodBox.items, i)
-				}
-
-				// Center the capped 2:3 poster in its cell: GridView lets a cell grow
-				// well past the poster's natural width before it adds a column.
-				ui.Column(c).Fill().AlignItems(ui.Center).Children(func() {
-					card := ui.Column(c).FillWidth().MaxWidth(vodPosterCardMaxWidth).FillHeight().Gap(6)
-					card.ContextMenu(func(m *ui.Menu) {
-						if m.Item(tr("播放")).Chosen() {
-							activate()
-						}
-						favLabel := tr("收藏")
-						if isFav {
-							favLabel = tr("取消收藏")
-						}
-						if m.Item(favLabel).Chosen() {
-							_ = a.toggleFavoriteFromConfig(cfg, ch)
-						}
-					})
-					card.Children(func() {
-						posterBtn := ui.ButtonBase(c.Key("vod-play")).
-							FillWidth().AspectRatio(2.0 / 3).Shrink(0).Padding(0).Radius(10).Clip().
-							Cursor(ui.CursorPointer).Label(tr("播放") + " " + ch.Name())
-						switch {
-						case i == selIdx:
-							posterBtn.Border(1.5, tk.Primary)
-						case posterBtn.Pressed():
-							posterBtn.Border(1, tk.TextTertiary)
-						case posterBtn.Hovered():
-							posterBtn.Border(1, tk.Border)
-						default:
-							posterBtn.Border(1, tk.BorderSecondary)
-						}
-						posterBtn.Children(func() {
-							ui.Box(c).Fill().Children(func() {
-								if bm := a.resolvePosterBitmap(c, cfg, ch.TvgLogo(), ch.Name()); bm != nil {
-									ui.Image(c, bm).Fill().Fit(ui.Cover).Role(ui.RoleImage)
-								} else {
-									ui.Box(c).Fill().Center().Background(tk.FillTertiary).Children(func() {
-										ui.Icon(c, lucide.Film()).FontSize(26).TextColor(tk.TextQuaternary)
-									})
+	})
+	ready := func() bool { return data.Get().status == pagesChannelsReady }
+	ui.Show(ready, func() {
+		view := a.vodCacheEntryFor(cfg).catalogView()
+		stats := view.stats
+		a.mountVODSeriesCategoryPills(w, tr, "vod", func() toolbarFilterStats {
+			return a.vodCacheEntryFor(cfg).catalogView().stats
+		}, rev)
+		_ = stats
+		ui.Show(func() bool { return len(data.Get().items) == 0 }, func() {
+			a.emptyCentered(func() {
+				ui.Text(func() string { return tr(data.Get().emptyKey)() }).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+					return s.Of(s.FontSize(14.5), s.FontWeight(600), s.TextColor(tk.TextHeading))
+				}))
+			})
+		}, func() {
+			var grid *ui.GridElement[model.Channel, string]
+			mountTransparentSelectionTheme(tr, true, func(wrapItem func(func())) {
+				grid = ui.GridView(
+					func() []model.Channel { return data.Get().items },
+					func(ch model.Channel) string { return ch.EntryID() },
+					func(ch model.Channel, r ui.ListRow) {
+						wrapItem(func() {
+							eid := ch.EntryID()
+							isFav := a.isChannelFavorited(cfg, ch)
+							poster := ui.NewMemo(func() *ui.Bitmap {
+								if cards != nil {
+									_ = cards.Get()
 								}
-								if rating := strings.TrimSpace(ch[model.KeyVODRating]); rating != "" {
-									ui.Box(c).Absolute().Top(6).Right(6).Padding(2, 6).Radius(tk.BorderRadiusXS).
-										Background(ui.RGBA(0, 0, 0, 0.68)).Children(func() {
-										ui.Text(c, "★ "+rating).FontSize(10).FontWeight(600).TextColor(ui.Hex("#FFD166")).SingleLine()
-									})
+								return a.resolvePosterBitmap(cfg, ch.TvgLogo(), ch.Name())
+							})
+							openItem := func() {
+								d := data.Peek()
+								idx := slices.IndexFunc(d.items, func(x model.Channel) bool { return x.EntryID() == eid })
+								a.openChannelInPlayerFromConfig(cfg.ID, ch, d.items, idx)
+							}
+							outer := ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center))
+							outer.ContextMenu(func(m *ui.Menu) {
+								m.Item(tr("播放")()).OnClick(openItem)
+								favLabel := tr("收藏")
+								if isFav {
+									favLabel = tr("取消收藏")
 								}
-								if year := strings.TrimSpace(ch[model.KeyVODYear]); year != "" {
-									ui.Box(c).Absolute().Bottom(6).Left(6).Padding(1, 5).Radius(tk.BorderRadiusXS).
-										Background(ui.RGBA(0, 0, 0, 0.62)).Children(func() {
-										ui.Text(c, year).FontSize(10).Font("monospace").FontWeight(600).TextColor(ui.Hex("#FFFFFF")).SingleLine()
+								m.Item(favLabel()).OnClick(func() { _ = a.toggleFavoriteFromConfig(cfg, ch) })
+							})
+							outer.Children(func() {
+								card := ui.Column().Style(s.Width(s.Fill), s.MaxWidth(vodPosterCardMaxWidth), s.Height(s.Fill), s.Gap(6))
+								card.Children(func() {
+									posterBtn := ui.ButtonBase().Label(func() string { return tr("播放")() + " " + ch.Name() }).Style(
+										s.Width(s.Fill), s.AspectRatio(2.0/3), s.NoShrink(true), s.Padding(0), s.Radius(10), s.Overflow(s.Clip),
+										s.Cursor(s.CursorPointer), s.BorderWidth(1),
+										theme.Style(func(tk *theme.Tokens) s.Attr {
+											return s.Of(
+												s.BorderColor(tk.BorderSecondary),
+												s.Hover(s.BorderColor(tk.Border)),
+												s.Pressed(s.BorderColor(tk.TextTertiary)),
+											)
+										}),
+										s.Dynamic(func() s.Attr {
+											if r.Selected() {
+												return s.Of(s.BorderWidth(1.5), s.BorderColor(s.Palette.Accent))
+											}
+											return s.Attr{}
+										}),
+									)
+									posterBtn.Children(func() {
+										ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+											ui.Show(func() bool { return poster.Get() != nil }, func() {
+												ui.Image(func() ui.ImageSource { return poster.Get() }).Fit(ui.Cover).Style(s.Width(s.Fill), s.Height(s.Fill))
+											}, func() {
+												ui.Box().Style(
+													s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center),
+													theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.FillTertiary) }),
+												).Children(func() {
+													ui.Icon(lucide.Film()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+														return s.Of(s.FontSize(26), s.TextColor(tk.TextQuaternary))
+													}))
+												})
+											})
+											if rating := strings.TrimSpace(ch[model.KeyVODRating]); rating != "" {
+												ui.Box().Style(
+													s.Position(s.Absolute), s.Top(6), s.Right(6), s.Padding(2, 6),
+													theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusXS) }),
+													s.Background(s.RGBA(0, 0, 0, 0.68)),
+												).Children(func() {
+													ui.Text("★ "+rating).Style(s.FontSize(10), s.FontWeight(600), s.TextColor(s.Hex("#FFD166")), s.SingleLine(true))
+												})
+											}
+											if year := strings.TrimSpace(ch[model.KeyVODYear]); year != "" {
+												ui.Box().Style(
+													s.Position(s.Absolute), s.Bottom(6), s.Left(6), s.Padding(1, 5),
+													theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusXS) }),
+													s.Background(s.RGBA(0, 0, 0, 0.62)),
+												).Children(func() {
+													ui.Text(year).Style(s.FontSize(10), s.Font("monospace"), s.FontWeight(600), s.TextColor(s.Hex("#FFFFFF")), s.SingleLine(true))
+												})
+											}
+											ui.Show(func() bool { return a.settings.showGroup && !cfg.HideGroup() }, func() {
+												ui.Box().Style(
+													s.Position(s.Absolute), s.Bottom(6), s.Right(6), s.MaxWidth(90), s.Overflow(s.Clip), s.Padding(1, 6),
+													theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusXS) }),
+													s.Background(s.RGBA(0, 0, 0, 0.62)),
+												).Children(func() {
+													ui.Text(ch.Group()).Style(s.FontSize(10), s.FontWeight(500), s.TextColor(s.Hex("#FFFFFF")), s.SingleLine(true))
+												})
+											})
+										})
 									})
-								}
-								if showGroup {
-									ui.Box(c).Absolute().Bottom(6).Right(6).MaxWidth(90).Clip().Padding(1, 6).Radius(tk.BorderRadiusXS).
-										Background(ui.RGBA(0, 0, 0, 0.62)).Children(func() {
-										ui.Text(c, ch.Group()).FontSize(10).FontWeight(500).TextColor(ui.Hex("#FFFFFF")).SingleLine()
+									posterBtn.OnClick(openItem)
+									titleBtn := ui.ButtonBase().Label(func() string { return ch.Name() }).Style(
+										s.Direction(s.Horizontal), s.Width(s.Fill), s.Height(22), s.NoShrink(true),
+										s.Align(s.Center), s.Justify(s.Start), s.Gap(4), s.Padding(0, 2), s.Cursor(s.CursorPointer),
+									)
+									titleBtn.Children(func() {
+										ui.Text(ch.Name()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+											return s.Of(s.FontSize(12.5), s.FontWeight(600), s.TextColor(tk.TextHeading))
+										}), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
+										if isFav {
+											ui.Icon(iconHeart).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+												return s.Of(s.FontSize(11), s.TextColor(tk.Error))
+											}), s.NoShrink(true))
+										}
 									})
-								}
+									titleBtn.OnClick(openItem)
+								})
 							})
 						})
-						if posterBtn.Clicked() || posterBtn.Shortcut(0, ui.KeyEnter) || posterBtn.Shortcut(0, ui.KeySpace) {
-							activate()
-						}
-
-						titleBtn := ui.ButtonBase(c.Key("vod-title")).
-							Row().FillWidth().Height(22).Shrink(0).AlignItems(ui.Center).Justify(ui.Start).Gap(4).
-							Padding(0, 2).Cursor(ui.CursorPointer)
-						titleBtn.Children(func() {
-							ui.Text(c, ch.Name()).FontSize(12.5).FontWeight(600).TextColor(tk.TextHeading).SingleLine().Grow(1).MinWidth(0)
-							if isFav {
-								ui.Icon(c, iconHeart).FontSize(11).TextColor(tk.Error).Shrink(0)
-							}
-						})
-						if titleBtn.Clicked() {
-							activate()
+					},
+				).CellSize(172, 256)
+				if grid != nil {
+					grid.Select(selected)
+					grid.OnActivate(func(ch model.Channel) {
+						d := data.Peek()
+						idx := slices.IndexFunc(d.items, func(x model.Channel) bool { return x.EntryID() == ch.EntryID() })
+						a.openChannelInPlayerFromConfig(cfg.ID, ch, d.items, idx)
+					})
+					grid.ItemLabel(func(ch model.Channel) string { return ch.Name() })
+					grid.Style(s.Grow(1), s.Width(s.Fill), s.Padding(14, 18, 20, 18))
+					identity := ui.NewMemo(func() string { return data.Get().identity })
+					ui.Watch(identity.Get, func(v, prev string) {
+						if v != prev {
+							grid.ScrollTo(0, s.Start)
 						}
 					})
-				})
+				}
 			})
-		}).Grow(1).FillWidth().Padding(14, 18, 20, 18)
+		})
 	})
-	if gv.Changed() && selIdx >= 0 && selIdx < len(items) {
-		st.vodSelectedID = items[selIdx].EntryID()
-	}
-	if gv.Submitted() && selIdx >= 0 && selIdx < len(items) {
-		a.openChannelInPlayerFromConfig(cfg.ID, items[selIdx], items, selIdx)
-	}
 }
 
-func (a *app) renderSeriesCatalogPage(c *ui.Context, cfg *model.Config) {
-	tk := lobeTokens(c)
-	tr := i18n.Translator(a.settings.language)
+// mountSeriesCatalogPage mounts the Series catalog's poster grid.
+func (a *app) mountSeriesCatalogPage(w *windowSignals, cfg *model.Config, cards *ui.Signal[uint64]) {
+	tr := trFunc(w)
 	st := a.vodSeries()
-	entry := a.seriesCacheEntryFor(cfg)
-	if !entry.loaded && !entry.loading && entry.err == nil {
-		a.ensureSeriesLoaded(cfg, false)
+	data := ui.NewSignalFunc(seriesCatalogData{}, func(x, y seriesCatalogData) bool { return x.rev == y.rev })
+	rev := ui.NewSignal[uint64](0)
+	selected := ui.NewSignal(st.seriesSelected)
+	lastSel := st.seriesSelected
+	ui.Watch(selected.Get, func(v, _ string) {
+		lastSel = v
+		st.seriesSelected = v
+	})
+	apply := func() {
+		if selected.Peek() != lastSel {
+			lastSel = selected.Peek()
+		} else if st.seriesSelected != lastSel {
+			lastSel = st.seriesSelected
+			selected.Set(st.seriesSelected)
+		}
+		entry := a.seriesCacheEntryFor(cfg)
+		if !entry.loaded && !entry.loading && entry.err == nil {
+			a.ensureSeriesLoaded(cfg, false)
+		}
+		d := a.buildSeriesCatalogData(cfg)
+		d.rev = rev.Peek() + 1
+		rev.Update(func(v uint64) uint64 { return v + 1 })
+		data.Set(d)
+		pagesSyncSignal(w.catalog.selectedFilter, a.selectedFilter)
 	}
-
-	if entry.loading && !entry.loaded {
-		st.clearSeriesGridCallbacks()
-		a.renderEmptyCentered(c, func() {
-			feedback.Spin(c, feedback.SpinProps{Size: theme.Small}, nil)
-			ui.Text(c, tr("正在加载剧集列表...")).FontSize(13).TextColor(tk.TextDescription)
+	a.watchWindowUI(w, changeCatalog|changeNavigation|changeSettings, apply)
+	ui.Show(func() bool { return data.Get().status == pagesChannelsLoading }, func() {
+		a.emptyCentered(func() {
+			feedback.Spin(feedback.SpinProps{Size: theme.Small}, nil)
+			ui.Text(tr("正在加载剧集列表...")).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+				return s.Of(s.FontSize(13), s.TextColor(tk.TextDescription))
+			}))
 		})
-		return
-	}
-	if entry.err != nil && !entry.loaded {
-		st.clearSeriesGridCallbacks()
-		a.renderEmptyCentered(c, func() {
-			ui.Text(c, tr("加载剧集列表失败：")+vodSeriesErrorText(a.settings.language, entry.err)).FontSize(13.5).TextColor(tk.Error)
-			if action.Button(c.Key("series-retry-btn"), tr("重试"), action.ButtonProps{
-				Variant: action.Primary,
-				Size:    theme.Small,
-			}).Clicked() {
+	})
+	ui.Show(func() bool { return data.Get().status == pagesChannelsLoadError }, func() {
+		a.emptyCentered(func() {
+			ui.Text(func() string { return data.Get().errMsg }).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+				return s.Of(s.FontSize(13.5), s.TextColor(tk.Error))
+			}))
+			action.Button(tr("重试"), action.ButtonProps{Variant: action.Primary, Size: theme.Small}).OnClick(func() {
 				a.ensureSeriesLoaded(cfg, true)
-			}
+			})
 		})
-		return
-	}
-	if !entry.loaded {
-		st.clearSeriesGridCallbacks()
-		return
-	}
-
-	view := entry.catalogView()
-	a.renderVODSeriesCategoryPills(c, "series", view.stats)
-	projection := view.project(entry.items, a.selectedFilter, a.searchQuery)
-	items := projection.items
-	if len(items) == 0 {
-		st.clearSeriesGridCallbacks()
-		msg := tr("暂无匹配剧集")
-		if len(entry.items) == 0 {
-			msg = tr("当前配置暂无剧集内容")
-		} else if a.selectedFilter != "" && strings.TrimSpace(a.searchQuery) == "" {
-			msg = tr("当前分类暂无剧集")
-		}
-		a.renderEmptyCentered(c, func() {
-			ui.Text(c, msg).FontSize(14.5).FontWeight(600).TextColor(tk.TextHeading)
-		})
-		return
-	}
-
-	if st.seriesGridState == nil {
-		st.seriesGridState = &ui.GridState{}
-	}
-	if st.seriesGridBox == nil {
-		st.seriesGridBox = &seriesGridItemsBox{}
-	}
-	seriesBox := st.seriesGridBox
-	seriesBox.items = items
-	gridState := st.seriesGridState
-	selIdx := projection.selectedIndex(st.seriesSelected)
-	st.seriesGridCfgID = cfg.ID
-	gridState.Key = func(i int) any {
-		if i < 0 || i >= len(seriesBox.items) {
-			return i
-		}
-		return seriesBox.items[i].SeriesID
-	}
-	gridState.Label = func(i int) string {
-		if i < 0 || i >= len(seriesBox.items) {
-			return ""
-		}
-		return seriesBox.items[i].Name
-	}
-	gridState.Selected = &selIdx
-	gridState.Reorder = nil
-
-	showGroup := a.settings.showGroup && !cfg.HideGroup()
-	var gv ui.Element
-	a.withTransparentSelectionTheme(c, true, func(wrapItem func(func())) {
-		gv = ui.GridView(c.Key("series-gridview"), gridState, len(items), 172, 256, func(i int) {
-			wrapItem(func() {
-				if i < 0 || i >= len(seriesBox.items) {
-					return
-				}
-				it := seriesBox.items[i]
-				openSeries := func() {
-					st.seriesSelected = it.SeriesID
-					gridState.Focus(c)
-					a.openSeriesModal(cfg, it)
-				}
-
-				// Center the capped 2:3 poster in its cell: GridView lets a cell grow
-				// well past the poster's natural width before it adds a column.
-				ui.Column(c).Fill().AlignItems(ui.Center).Children(func() {
-					card := ui.Column(c).FillWidth().MaxWidth(vodPosterCardMaxWidth).FillHeight().Gap(6)
-					card.Children(func() {
-						posterBtn := ui.ButtonBase(c.Key("series-open")).
-							FillWidth().AspectRatio(2.0 / 3).Shrink(0).Padding(0).Radius(10).Clip().
-							Cursor(ui.CursorPointer).Label(tr("选择季和剧集") + " " + it.Name)
-						switch {
-						case i == selIdx:
-							posterBtn.Border(1.5, tk.Primary)
-						case posterBtn.Pressed():
-							posterBtn.Border(1, tk.TextTertiary)
-						case posterBtn.Hovered():
-							posterBtn.Border(1, tk.Border)
-						default:
-							posterBtn.Border(1, tk.BorderSecondary)
-						}
-						posterBtn.Children(func() {
-							ui.Box(c).Fill().Children(func() {
-								if bm := a.resolvePosterBitmap(c, cfg, it.Cover, it.Name); bm != nil {
-									ui.Image(c, bm).Fill().Fit(ui.Cover).Role(ui.RoleImage)
-								} else {
-									ui.Box(c).Fill().Center().Background(tk.FillTertiary).Children(func() {
-										ui.Icon(c, lucide.Clapperboard()).FontSize(26).TextColor(tk.TextQuaternary)
-									})
+	})
+	ready := func() bool { return data.Get().status == pagesChannelsReady }
+	ui.Show(ready, func() {
+		a.mountVODSeriesCategoryPills(w, tr, "series", func() toolbarFilterStats {
+			return a.seriesCacheEntryFor(cfg).catalogView().stats
+		}, rev)
+		ui.Show(func() bool { return len(data.Get().items) == 0 }, func() {
+			a.emptyCentered(func() {
+				ui.Text(func() string { return tr(data.Get().emptyKey)() }).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+					return s.Of(s.FontSize(14.5), s.FontWeight(600), s.TextColor(tk.TextHeading))
+				}))
+			})
+		}, func() {
+			var grid *ui.GridElement[source.SeriesItem, string]
+			mountTransparentSelectionTheme(tr, true, func(wrapItem func(func())) {
+				grid = ui.GridView(
+					func() []source.SeriesItem { return data.Get().items },
+					func(it source.SeriesItem) string { return it.SeriesID },
+					func(it source.SeriesItem, r ui.ListRow) {
+						wrapItem(func() {
+							poster := ui.NewMemo(func() *ui.Bitmap {
+								if cards != nil {
+									_ = cards.Get()
 								}
-								if rating := strings.TrimSpace(it.Rating); rating != "" {
-									ui.Box(c).Absolute().Top(6).Right(6).Padding(2, 6).Radius(tk.BorderRadiusXS).
-										Background(ui.RGBA(0, 0, 0, 0.68)).Children(func() {
-										ui.Text(c, "★ "+rating).FontSize(10).FontWeight(600).TextColor(ui.Hex("#FFD166")).SingleLine()
+								return a.resolvePosterBitmap(cfg, it.Cover, it.Name)
+							})
+							openSeries := func() { a.openSeriesModal(cfg, it) }
+							outer := ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center))
+							outer.ContextMenu(func(m *ui.Menu) {
+								m.Item(tr("播放")()).OnClick(openSeries)
+							})
+							outer.Children(func() {
+								card := ui.Column().Style(s.Width(s.Fill), s.MaxWidth(vodPosterCardMaxWidth), s.Height(s.Fill), s.Gap(6))
+								card.Children(func() {
+									posterBtn := ui.ButtonBase().Label(func() string {
+										return tr("选择季和剧集")() + " " + it.Name
+									}).Style(
+										s.Width(s.Fill), s.AspectRatio(2.0/3), s.NoShrink(true), s.Padding(0), s.Radius(10), s.Overflow(s.Clip),
+										s.Cursor(s.CursorPointer), s.BorderWidth(1),
+										theme.Style(func(tk *theme.Tokens) s.Attr {
+											return s.Of(
+												s.BorderColor(tk.BorderSecondary),
+												s.Hover(s.BorderColor(tk.Border)),
+												s.Pressed(s.BorderColor(tk.TextTertiary)),
+											)
+										}),
+										s.Dynamic(func() s.Attr {
+											if r.Selected() {
+												return s.Of(s.BorderWidth(1.5), s.BorderColor(s.Palette.Accent))
+											}
+											return s.Attr{}
+										}),
+									)
+									posterBtn.Children(func() {
+										ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+											ui.Show(func() bool { return poster.Get() != nil }, func() {
+												ui.Image(func() ui.ImageSource { return poster.Get() }).Fit(ui.Cover).Style(s.Width(s.Fill), s.Height(s.Fill))
+											}, func() {
+												ui.Box().Style(
+													s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center),
+													theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.FillTertiary) }),
+												).Children(func() {
+													ui.Icon(lucide.Clapperboard()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+														return s.Of(s.FontSize(26), s.TextColor(tk.TextQuaternary))
+													}))
+												})
+											})
+											if rating := strings.TrimSpace(it.Rating); rating != "" {
+												ui.Box().Style(
+													s.Position(s.Absolute), s.Top(6), s.Right(6), s.Padding(2, 6),
+													theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusXS) }),
+													s.Background(s.RGBA(0, 0, 0, 0.68)),
+												).Children(func() {
+													ui.Text("★ "+rating).Style(s.FontSize(10), s.FontWeight(600), s.TextColor(s.Hex("#FFD166")), s.SingleLine(true))
+												})
+											}
+											if year := strings.TrimSpace(it.ReleaseDate); year != "" {
+												if len(year) > 4 {
+													year = year[:4]
+												}
+												ui.Box().Style(
+													s.Position(s.Absolute), s.Bottom(6), s.Left(6), s.Padding(1, 5),
+													theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusXS) }),
+													s.Background(s.RGBA(0, 0, 0, 0.62)),
+												).Children(func() {
+													ui.Text(year).Style(s.FontSize(10), s.Font("monospace"), s.FontWeight(600), s.TextColor(s.Hex("#FFFFFF")), s.SingleLine(true))
+												})
+											}
+											ui.Show(func() bool {
+												return a.settings.showGroup && !cfg.HideGroup() && it.CategoryName != ""
+											}, func() {
+												ui.Box().Style(
+													s.Position(s.Absolute), s.Bottom(6), s.Right(6), s.MaxWidth(90), s.Overflow(s.Clip), s.Padding(1, 6),
+													theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusXS) }),
+													s.Background(s.RGBA(0, 0, 0, 0.62)),
+												).Children(func() {
+													ui.Text(it.CategoryName).Style(s.FontSize(10), s.FontWeight(500), s.TextColor(s.Hex("#FFFFFF")), s.SingleLine(true))
+												})
+											})
+										})
 									})
-								}
-								if year := strings.TrimSpace(it.ReleaseDate); year != "" {
-									if len(year) > 4 {
-										year = year[:4]
-									}
-									ui.Box(c).Absolute().Bottom(6).Left(6).Padding(1, 5).Radius(tk.BorderRadiusXS).
-										Background(ui.RGBA(0, 0, 0, 0.62)).Children(func() {
-										ui.Text(c, year).FontSize(10).Font("monospace").FontWeight(600).TextColor(ui.Hex("#FFFFFF")).SingleLine()
+									posterBtn.OnClick(openSeries)
+									titleBtn := ui.ButtonBase().Label(func() string { return it.Name }).Style(
+										s.Direction(s.Horizontal), s.Width(s.Fill), s.Height(22), s.NoShrink(true),
+										s.Align(s.Center), s.Justify(s.Start), s.Padding(0, 2), s.Cursor(s.CursorPointer),
+									)
+									titleBtn.Children(func() {
+										ui.Text(it.Name).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+											return s.Of(s.FontSize(12.5), s.FontWeight(600), s.TextColor(tk.TextHeading))
+										}), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
 									})
-								}
-								if showGroup && it.CategoryName != "" {
-									ui.Box(c).Absolute().Bottom(6).Right(6).MaxWidth(90).Clip().Padding(1, 6).Radius(tk.BorderRadiusXS).
-										Background(ui.RGBA(0, 0, 0, 0.62)).Children(func() {
-										ui.Text(c, it.CategoryName).FontSize(10).FontWeight(500).TextColor(ui.Hex("#FFFFFF")).SingleLine()
-									})
-								}
+									titleBtn.OnClick(openSeries)
+								})
 							})
 						})
-						if posterBtn.Clicked() || posterBtn.Shortcut(0, ui.KeyEnter) || posterBtn.Shortcut(0, ui.KeySpace) {
-							openSeries()
-						}
-
-						titleBtn := ui.ButtonBase(c.Key("series-title")).
-							Row().FillWidth().Height(22).Shrink(0).AlignItems(ui.Center).Justify(ui.Start).
-							Padding(0, 2).Cursor(ui.CursorPointer)
-						titleBtn.Children(func() {
-							ui.Text(c, it.Name).FontSize(12.5).FontWeight(600).TextColor(tk.TextHeading).SingleLine().Grow(1).MinWidth(0)
-						})
-						if titleBtn.Clicked() {
-							openSeries()
+					},
+				).CellSize(172, 256)
+				if grid != nil {
+					grid.Select(selected)
+					grid.OnActivate(func(it source.SeriesItem) { a.openSeriesModal(cfg, it) })
+					grid.ItemLabel(func(it source.SeriesItem) string { return it.Name })
+					grid.Style(s.Grow(1), s.Width(s.Fill), s.Padding(14, 18, 20, 18))
+					identity := ui.NewMemo(func() string { return data.Get().identity })
+					ui.Watch(identity.Get, func(v, prev string) {
+						if v != prev {
+							grid.ScrollTo(0, s.Start)
 						}
 					})
-				})
+				}
 			})
-		}).Grow(1).FillWidth().Padding(14, 18, 20, 18)
+		})
 	})
-	if gv.Changed() && selIdx >= 0 && selIdx < len(items) {
-		st.seriesSelected = items[selIdx].SeriesID
-	}
-	if gv.Submitted() && selIdx >= 0 && selIdx < len(items) {
-		a.openSeriesModal(cfg, items[selIdx])
-	}
 }
 
 func (a *app) playSeriesEpisode(cfgID string, season source.SeriesSeason, epIdx int) {
@@ -1647,238 +1648,263 @@ func (a *app) playSeriesEpisode(cfgID string, season source.SeriesSeason, epIdx 
 	a.openChannelInPlayerFromConfig(cfgID, playlist[epIdx], playlist, epIdx)
 }
 
-func (a *app) renderSeriesPickerModal(c *ui.Context) {
+type seriesPickerScope struct {
+	cfgID    string
+	seriesID string
+	season   int
+}
+
+// mountSeriesPickerModal mounts the Season & Episode picker, lazy-loading the
+// series detail and following the chosen season through a structural branch.
+func (a *app) mountSeriesPickerModal(w *windowSignals) {
 	st := a.vodSeries()
-	if !st.modalOpen {
-		return
-	}
-	cfg := a.findConfigByID(st.modalCfgID)
-	if cfg == nil {
-		st.modalOpen = false
-		return
-	}
-	tk := lobeTokens(c)
-	tr := i18n.Translator(a.settings.language)
-	entry := a.seriesInfoCacheEntryFor(cfg, st.modalSeries.SeriesID)
-	if !entry.loaded && !entry.loading && entry.err == nil {
-		a.ensureSeriesInfoLoaded(cfg, st.modalSeries, false)
-	}
-	series := st.modalSeries
-	if entry.info != nil {
-		series = entry.info.Series
-	}
-
-	_, winH := c.Size()
-	m := lobeModalKeyed(c, "modal-series-picker", &st.modalOpen, func() {
-		modalW := modalClampedWidth(c, 640)
-		ui.Column(c).Width(modalW).Gap(12).Children(func() {
-			title := strings.TrimSpace(series.Name)
-			if title == "" {
-				title = tr("剧集详情")
-			}
-			lobeModalHeader(c, title, entry.loading, "series-modal-close", tr("关闭"), func() {
-				a.closeSeriesModal()
-			})
-
-			// Metadata hero section: poster + rating/year/genre/cast/plot.
-			ui.Row(c).FillWidth().Gap(14).AlignItems(ui.Start).Children(func() {
-				ui.Box(c).Size(92, 132).Radius(8).Clip().Shrink(0).Border(1, tk.BorderSecondary).Children(func() {
-					if bm := a.resolvePosterBitmap(c, cfg, series.Cover, series.Name); bm != nil {
-						ui.Image(c, bm).Fill().Fit(ui.Cover).Role(ui.RoleImage)
-					} else {
-						ui.Box(c).Fill().Center().Background(tk.FillTertiary).Children(func() {
-							ui.Icon(c, lucide.Clapperboard()).FontSize(24).TextColor(tk.TextQuaternary)
-						})
-					}
-				})
-				ui.Column(c).Grow(1).MinWidth(0).Gap(6).Children(func() {
-					ui.Row(c).FillWidth().Wrap().Gap(6).AlignItems(ui.Center).Children(func() {
-						if series.Rating != "" {
-							lobeTag(c, "★ "+series.Rating, display.TagWarning, display.TagFilled)
-						}
-						if series.ReleaseDate != "" {
-							lobeTag(c, series.ReleaseDate, display.TagGray, display.TagFilled)
-						}
-						if series.Genre != "" {
-							lobeTag(c, series.Genre, display.TagInfo, display.TagFilled)
-						}
-						ui.Box(c).Grow(1)
-						if lobeButton(c.Key("series-info-refresh"), tr("刷新剧集"), action.ButtonProps{
-							Variant: action.Text,
-							Size:    theme.Small,
-						}, entry.loading).Shrink(0).Clicked() {
-							a.ensureSeriesInfoLoaded(cfg, st.modalSeries, true)
-						}
-					})
-					if series.Cast != "" {
-						ui.Text(c, tr("演员：")+series.Cast).FontSize(12).TextColor(tk.TextSecondary)
-					}
-					if series.Plot != "" {
-						ui.Text(c, series.Plot).FontSize(12.5).TextColor(tk.Text).MaxLines(3)
-					}
-				})
-			})
-
-			layout.Divider(c, layout.DividerProps{})
-
-			if entry.loading && !entry.loaded {
-				st.clearModalEpisodeListCallbacks()
-				ui.Row(c).FillWidth().Padding(28, 0).Center().Gap(8).Children(func() {
-					feedback.Spin(c, feedback.SpinProps{Size: theme.Small}, nil)
-					ui.Text(c, tr("正在加载分集列表...")).FontSize(13).TextColor(tk.TextDescription)
-				})
-				return
-			}
-			if entry.err != nil && !entry.loaded {
-				st.clearModalEpisodeListCallbacks()
-				ui.Column(c).FillWidth().Padding(24, 0).Center().Gap(10).Children(func() {
-					ui.Text(c, tr("加载分集列表失败：")+vodSeriesErrorText(a.settings.language, entry.err)).FontSize(13).TextColor(tk.Error)
-					if action.Button(c.Key("series-info-retry"), tr("重试"), action.ButtonProps{
-						Variant: action.Primary,
-						Size:    theme.Small,
-					}).Clicked() {
-						a.ensureSeriesInfoLoaded(cfg, st.modalSeries, true)
-					}
-				})
-				return
-			}
-			if !entry.loaded {
-				st.clearModalEpisodeListCallbacks()
-				return
-			}
-
-			var seasons []source.SeriesSeason
-			if entry.info != nil {
-				seasons = entry.info.Seasons
-			}
-			if len(seasons) == 0 {
-				st.clearModalEpisodeListCallbacks()
-				ui.Row(c).FillWidth().Padding(24, 0).Center().Children(func() {
-					ui.Text(c, tr("暂无可播放剧集")).FontSize(13.5).TextColor(tk.TextDescription)
-				})
-				return
-			}
-
-			if st.modalSeasonIdx < 0 || st.modalSeasonIdx >= len(seasons) {
-				st.modalSeasonIdx = 0
-			}
-
-			// Season tabs.
-			ui.ScrollHorizontal(c.Key("series-seasons-scroll")).FillWidth().Shrink(0).Children(func() {
-				ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-					for i, s := range seasons {
-						label := strings.TrimSpace(s.Name)
-						if label == "" {
-							label = fmt.Sprintf(tr("第 %d 季"), s.SeasonNumber)
-						}
-						variant := action.Filled
-						if i == st.modalSeasonIdx {
-							variant = action.Primary
-						}
-						if action.Button(c.Key(fmt.Sprintf("series-season-%d", s.SeasonNumber)), label, action.ButtonProps{
-							Variant: variant,
-							Size:    theme.Small,
-						}).Shrink(0).Clicked() {
-							st.modalSeasonIdx = i
-						}
-					}
-				})
-			})
-
-			activeSeason := seasons[st.modalSeasonIdx]
-
-			// Scope the scroll position to the series and season while keeping the
-			// ListState owned by vodSeriesAppState so memory-pressure eviction can
-			// clear its ItemKey closure immediately without waiting for a hidden
-			// window repaint.
-			scope := seriesEpisodesScope{
-				cfgID:    cfg.ID,
-				seriesID: st.modalSeries.SeriesID,
-				season:   activeSeason.SeasonNumber,
-			}
-			if st.modalEpisodeList == nil || st.modalEpisodeListScope != scope {
-				if st.modalEpisodeBox != nil {
-					st.modalEpisodeBox.episodes = nil
-					st.modalEpisodeBox.plot = ""
-				}
-				st.modalEpisodeList = &ui.ListState{}
-				st.modalEpisodeBox = &modalEpisodesBox{}
-				st.modalEpisodeListScope = scope
-			}
-			if st.modalEpisodeBox == nil {
-				st.modalEpisodeBox = &modalEpisodesBox{}
-			}
-			listState := st.modalEpisodeList
-			epBox := st.modalEpisodeBox
-			epBox.episodes = activeSeason.Episodes
-			epBox.plot = series.Plot
-			st.modalEpisodeInfoKey = seriesInfoCacheKey(cfg.ID, st.modalSeries.SeriesID)
-			epCount := len(epBox.episodes)
-			clickedEpIdx := -1
-			listHost := ui.Column(c.Key(scope)).FillWidth()
-			listHost.Children(func() {
-				height := min(float32(epCount)*60, max(120, min(300, winH-300)))
-				ui.List(c.Key("series-episodes-scroll"), listState, epCount).FillWidth().Height(height).Gap(4).
-					ItemKey(func(i int) any {
-						if i < 0 || i >= len(epBox.episodes) {
-							return i
-						}
-						ep := epBox.episodes[i]
-						if ep.ID != "" {
-							return struct {
-								id    string
-								index int
-							}{ep.ID, i}
-						}
-						return fmt.Sprintf("s%d-e%d-%d", ep.Season, ep.EpisodeNum, i)
-					}).Rows(func(listRow ui.ListRow) {
-					epIdx := listRow.Index
-					if epIdx < 0 || epIdx >= len(epBox.episodes) {
-						return
-					}
-					ep := epBox.episodes[epIdx]
-					row := ui.ButtonBase(c.Key("play")).
-						Row().FillWidth().Padding(9, 12).Radius(tk.BorderRadius).
-						AlignItems(ui.Center).Justify(ui.Start).Gap(10).
-						Cursor(ui.CursorPointer).Label(tr("播放") + " " + ep.Title)
-					switch {
-					case row.Pressed():
-						row.Background(tk.Fill)
-					case row.Hovered():
-						row.Background(tk.FillSecondary)
-					default:
-						row.Background(tk.FillQuaternary)
-					}
-					row.Children(func() {
-						ui.Box(c).Padding(2, 7).Radius(tk.BorderRadiusXS).Background(tk.FillTertiary).Shrink(0).Children(func() {
-							ui.Text(c, fmt.Sprintf("E%02d", ep.EpisodeNum)).FontSize(11).Font("monospace").FontWeight(600).TextColor(tk.PrimaryText).SingleLine()
-						})
-						ui.Column(c).Grow(1).MinWidth(0).Gap(2).Children(func() {
-							epTitle := strings.TrimSpace(ep.Title)
-							if epTitle == "" {
-								epTitle = fmt.Sprintf(tr("第 %d 集"), ep.EpisodeNum)
-							}
-							ui.Text(c, epTitle).FontSize(13).FontWeight(500).TextColor(tk.TextHeading).SingleLine()
-							if ep.Plot != "" && ep.Plot != epBox.plot {
-								ui.Text(c, ep.Plot).FontSize(11.5).TextColor(tk.TextDescription).SingleLine()
-							}
-						})
-						if ep.Duration != "" {
-							ui.Text(c, ep.Duration).FontSize(11).Font("monospace").TextColor(tk.TextDescription).Shrink(0).SingleLine()
-						}
-						ui.Icon(c, lucide.Play()).FontSize(13).TextColor(tk.TextSecondary).Shrink(0)
-					})
-					if row.Clicked() {
-						clickedEpIdx = epIdx
-					}
-				})
-			})
-			if clickedEpIdx >= 0 {
-				a.playSeriesEpisode(cfg.ID, activeSeason, clickedEpIdx)
-			}
-		})
+	tr := trFunc(w)
+	open := ui.NewSignal(st.modalOpen)
+	rev := ui.NewSignal[uint64](0)
+	cards := ui.NewSignal[uint64](0)
+	seasonIdx := ui.NewSignal(st.modalSeasonIdx)
+	a.watchWindowUI(w, changeModal|changeCatalog, func() {
+		if open.Peek() != st.modalOpen {
+			open.Set(st.modalOpen)
+		}
+		rev.Update(func(v uint64) uint64 { return v + 1 })
 	})
-	if dismissedByFreshInput(c, m, &st.modalOpen) {
+	a.watchWindowUI(w, changeCatalogCards, func() {
+		cards.Update(func(v uint64) uint64 { return v + 1 })
+	})
+	ui.Watch(seasonIdx.Get, func(v, _ int) { st.modalSeasonIdx = v })
+	ui.Watch(open.Get, func(on, prev bool) {
+		if !on || prev {
+			return
+		}
+		seasonIdx.Set(st.modalSeasonIdx)
+		if cfg := a.findConfigByID(st.modalCfgID); cfg != nil {
+			a.ensureSeriesInfoLoaded(cfg, st.modalSeries, false)
+		}
+	})
+	closeModal := func() {
 		a.closeSeriesModal()
 	}
+	lobeModalKeyed("modal-series-picker", open, closeModal, func() {
+		ui.Column().Style(a3ModalWidth(w, 640), s.Gap(12)).Children(func() {
+			ui.Dynamic(func() {
+				_ = rev.Get()
+				cfg := a.findConfigByID(st.modalCfgID)
+				if cfg == nil {
+					return
+				}
+				entry := a.seriesInfoCacheEntryFor(cfg, st.modalSeries.SeriesID)
+				if !entry.loaded && !entry.loading && entry.err == nil {
+					a.ensureSeriesInfoLoaded(cfg, st.modalSeries, false)
+				}
+				series := st.modalSeries
+				if entry.info != nil {
+					series = entry.info.Series
+				}
+				title := strings.TrimSpace(series.Name)
+				if title == "" {
+					title = a.locText("剧集详情")
+				}
+				lobeModalHeader(func() string { return title }, func() bool { return entry.loading }, "series-modal-close", func() string {
+					return a.locText("关闭")
+				}, closeModal)
+				poster := ui.NewMemo(func() *ui.Bitmap {
+					_ = cards.Get()
+					return a.resolvePosterBitmap(cfg, series.Cover, series.Name)
+				})
+				ui.Row().Style(s.Width(s.Fill), s.Gap(14), s.Align(s.Start)).Children(func() {
+					ui.Box().Style(
+						s.Width(92), s.Height(132), s.NoShrink(true), s.Overflow(s.Clip), s.BorderWidth(1),
+						theme.Style(func(tk *theme.Tokens) s.Attr {
+							return s.Of(s.Radius(8), s.BorderColor(tk.BorderSecondary))
+						}),
+					).Children(func() {
+						ui.Show(func() bool { return poster.Get() != nil }, func() {
+							ui.Image(func() ui.ImageSource { return poster.Get() }).Fit(ui.Cover).Style(s.Width(s.Fill), s.Height(s.Fill))
+						}, func() {
+							ui.Box().Style(
+								s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center),
+								theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.FillTertiary) }),
+							).Children(func() {
+								ui.Icon(lucide.Clapperboard()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+									return s.Of(s.FontSize(24), s.TextColor(tk.TextQuaternary))
+								}))
+							})
+						})
+					})
+					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(6)).Children(func() {
+						ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6), s.Align(s.Center)).Children(func() {
+							if series.Rating != "" {
+								lobeTag("★ "+series.Rating, display.TagWarning, display.TagFilled)
+							}
+							if series.ReleaseDate != "" {
+								lobeTag(series.ReleaseDate, display.TagGray, display.TagFilled)
+							}
+							if series.Genre != "" {
+								lobeTag(series.Genre, display.TagInfo, display.TagFilled)
+							}
+							ui.Spacer()
+							lobeButton(tr("刷新剧集"), action.ButtonProps{Variant: action.Text, Size: theme.Small}, func() bool {
+								return entry.loading
+							}).Style(s.NoShrink(true)).OnClick(func() {
+								a.ensureSeriesInfoLoaded(cfg, st.modalSeries, true)
+							})
+						})
+						if series.Cast != "" {
+							ui.Text(func() string { return tr("演员：")() + series.Cast }).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+								return s.Of(s.FontSize(12), s.TextColor(tk.TextSecondary))
+							}))
+						}
+						if series.Plot != "" {
+							ui.Text(series.Plot).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+								return s.Of(s.FontSize(12.5), s.TextColor(tk.Text))
+							}), s.MaxLines(3))
+						}
+					})
+				})
+				layout.Divider(layout.DividerProps{})
+				if entry.loading && !entry.loaded {
+					ui.Row().Style(s.Width(s.Fill), s.Padding(28, 0), s.Align(s.Center), s.Justify(s.Center), s.Gap(8)).Children(func() {
+						feedback.Spin(feedback.SpinProps{Size: theme.Small}, nil)
+						ui.Text(tr("正在加载分集列表...")).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+							return s.Of(s.FontSize(13), s.TextColor(tk.TextDescription))
+						}))
+					})
+					return
+				}
+				if entry.err != nil && !entry.loaded {
+					ui.Column().Style(s.Width(s.Fill), s.Padding(24, 0), s.Align(s.Center), s.Justify(s.Center), s.Gap(10)).Children(func() {
+						ui.Text(func() string {
+							return tr("加载分集列表失败：")() + vodSeriesErrorText(a.settings.language, entry.err)
+						}).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+							return s.Of(s.FontSize(13), s.TextColor(tk.Error))
+						}))
+						action.Button(tr("重试"), action.ButtonProps{Variant: action.Primary, Size: theme.Small}).OnClick(func() {
+							a.ensureSeriesInfoLoaded(cfg, st.modalSeries, true)
+						})
+					})
+					return
+				}
+				if !entry.loaded {
+					return
+				}
+				var seasons []source.SeriesSeason
+				if entry.info != nil {
+					seasons = entry.info.Seasons
+				}
+				if len(seasons) == 0 {
+					ui.Row().Style(s.Width(s.Fill), s.Padding(24, 0), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+						ui.Text(tr("暂无可播放剧集")).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+							return s.Of(s.FontSize(13.5), s.TextColor(tk.TextDescription))
+						}))
+					})
+					return
+				}
+				idx := min(max(0, seasonIdx.Get()), len(seasons)-1)
+				ui.ScrollView().Style(s.Width(s.Fill), s.NoShrink(true), s.Direction(s.Horizontal), s.Overflow(s.ScrollX)).Children(func() {
+					ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+						for i, season := range seasons {
+							season := season
+							label := strings.TrimSpace(season.Name)
+							if label == "" {
+								label = fmt.Sprintf(tr("第 %d 季")(), season.SeasonNumber)
+							}
+							variant := action.Filled
+							if i == idx {
+								variant = action.Primary
+							}
+							action.Button(label, action.ButtonProps{Variant: variant, Size: theme.Small}).Style(s.NoShrink(true)).OnClick(func() {
+								seasonIdx.Set(i)
+								st.modalSeasonIdx = i
+								a.publishUI(changeCatalog)
+							})
+						}
+					})
+				})
+				active := seasons[idx]
+				plot := series.Plot
+				ui.DynamicOn(func() seriesPickerScope {
+					return seriesPickerScope{cfgID: cfg.ID, seriesID: st.modalSeries.SeriesID, season: active.SeasonNumber}
+				}, func(scope seriesPickerScope) {
+					episodes := active.Episodes
+					if len(episodes) == 0 {
+						return
+					}
+					epSelected := ui.NewSignal("")
+					list := ui.List(func() []source.SeriesEpisode { return episodes }, func(ep source.SeriesEpisode) string {
+						if ep.ID != "" {
+							return "id:" + ep.ID
+						}
+						return fmt.Sprintf("s%d-e%d", ep.Season, ep.EpisodeNum)
+					}, func(ep source.SeriesEpisode, r ui.ListRow) {
+						epTitle := strings.TrimSpace(ep.Title)
+						if epTitle == "" {
+							epTitle = fmt.Sprintf(tr("第 %d 集")(), ep.EpisodeNum)
+						}
+						row := ui.ButtonBase().Label(func() string { return tr("播放")() + " " + epTitle }).Style(
+							s.Direction(s.Horizontal), s.Width(s.Fill), s.Padding(9, 12),
+							s.Align(s.Center), s.Justify(s.Start), s.Gap(10), s.Cursor(s.CursorPointer),
+							theme.Style(func(tk *theme.Tokens) s.Attr {
+								return s.Of(
+									s.Radius(tk.BorderRadius), s.Background(tk.FillQuaternary),
+									s.Hover(s.Background(tk.FillSecondary)),
+									s.Pressed(s.Background(tk.Fill)),
+								)
+							}),
+						)
+						row.Children(func() {
+							ui.Box().Style(
+								s.Padding(2, 7), s.NoShrink(true),
+								theme.Style(func(tk *theme.Tokens) s.Attr {
+									return s.Of(s.Radius(tk.BorderRadiusXS), s.Background(tk.FillTertiary))
+								}),
+							).Children(func() {
+								ui.Text(func() string { return fmt.Sprintf("E%02d", ep.EpisodeNum) }).Style(
+									s.FontSize(11), s.Font("monospace"), s.FontWeight(600), s.SingleLine(true),
+									theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.PrimaryText) }),
+								)
+							})
+							ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
+								ui.Text(epTitle).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+									return s.Of(s.FontSize(13), s.FontWeight(500), s.TextColor(tk.TextHeading))
+								}), s.SingleLine(true))
+								if ep.Plot != "" && ep.Plot != plot {
+									ui.Text(ep.Plot).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+										return s.Of(s.FontSize(11.5), s.TextColor(tk.TextDescription))
+									}), s.SingleLine(true))
+								}
+							})
+							if ep.Duration != "" {
+								ui.Text(ep.Duration).Style(
+									s.FontSize(11), s.Font("monospace"), s.NoShrink(true), s.SingleLine(true),
+									theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
+								)
+							}
+							ui.Icon(lucide.Play()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+								return s.Of(s.FontSize(13), s.TextColor(tk.TextSecondary))
+							}), s.NoShrink(true))
+						})
+						row.OnClick(func() {
+							a.playSeriesEpisode(cfg.ID, active, r.Index())
+						})
+					}).Select(epSelected).Style(
+						s.Width(s.Fill), s.Gap(4),
+						s.Dynamic(func() s.Attr {
+							count := len(active.Episodes)
+							winH := float32(0)
+							if w.size != nil {
+								winH = w.size.Get().Height
+							}
+							height := min(float32(count)*60, max(float32(120), min(float32(300), winH-300)))
+							if winH <= 0 {
+								height = min(float32(count)*60, 300)
+							}
+							return s.Height(height)
+						}),
+					)
+					_ = list
+				})
+			})
+		})
+	})
 }

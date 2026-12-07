@@ -11,8 +11,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/egoist/mygo/ui"
-
 	"binggantv/internal/dlna"
 	"binggantv/internal/model"
 	"binggantv/internal/player"
@@ -345,7 +343,7 @@ func TestShareDialogSurfacesAuthCookieProxyAndUnsupportedSettings(t *testing.T) 
 			a.shareLinkOpen, a.shareLinkSecretCapable, a.shareIncludeSecrets)
 	}
 
-	tt := ui.NewTester(a.renderShareLinkModal, 720, 620)
+	tt := newUITester(t, a.mountWindowUI(windowMain, a.mountShareLinkModal), 720, 620)
 	allText := strings.Join(tt.Texts(), "\n")
 	for _, want := range []string{"当前链接未包含", "Authorization", "Cookie", "代理凭据", "打开链接时需接收端手动确认", "专用代理", "以下设置无法通过深链自动应用", "Host"} {
 		if !strings.Contains(allText, want) {
@@ -379,7 +377,7 @@ func TestShareDialogSurfacesAuthCookieProxyAndUnsupportedSettings(t *testing.T) 
 
 	// English localization check.
 	a.settings.language = "English"
-	ttEn := ui.NewTester(a.renderShareLinkModal, 720, 620)
+	ttEn := newUITester(t, a.mountWindowUI(windowMain, a.mountShareLinkModal), 720, 620)
 	enText := strings.Join(ttEn.Texts(), "\n")
 	for _, want := range []string{"Requires recipient confirmation when opened:", "Authorization", "Cookie", "Dedicated proxy", "Cannot be applied automatically via share link:", "Host"} {
 		if !strings.Contains(enText, want) {
@@ -430,7 +428,7 @@ func TestIncomingPlayDeepLinkRequiresConfirmationForAuthAndProxy(t *testing.T) {
 				a.player.sessionActive, a.player.channel)
 		}
 
-		tt := ui.NewTester(a.renderShareLinkModal, 720, 620)
+		tt := newUITester(t, a.mountWindowUI(windowMain, a.mountShareLinkModal), 720, 620)
 		modalText := strings.NewReplacer("\u2066", "", "\u2067", "", "\u2068", "", "\u2069", "").Replace(strings.Join(tt.Texts(), "\n"))
 		for _, want := range []string{"确认打开外部播放链接", "https://stream.example.test/vip.m3u8", "socks5://127.0.0.1:1080", "Authorization", "Cookie"} {
 			if !strings.Contains(modalText, want) {
@@ -460,7 +458,7 @@ func TestIncomingPlayDeepLinkRequiresConfirmationForAuthAndProxy(t *testing.T) {
 		if !a.deepLinkPlayConfirmOpen {
 			t.Fatal("confirmation dialog not open")
 		}
-		tt := ui.NewTester(a.renderShareLinkModal, 720, 620)
+		tt := newUITester(t, a.mountWindowUI(windowMain, a.mountShareLinkModal), 720, 620)
 		if err := tt.Click("应用并播放"); err != nil {
 			t.Fatalf("Click apply: %v", err)
 		}
@@ -489,7 +487,7 @@ func TestIncomingPlayDeepLinkRequiresConfirmationForAuthAndProxy(t *testing.T) {
 	t.Run("play_without_proxy_and_auth_drops_sensitive_settings_explicitly", func(t *testing.T) {
 		a := newRecipient(t)
 		a.handleDeepLink(link)
-		tt := ui.NewTester(a.renderShareLinkModal, 720, 620)
+		tt := newUITester(t, a.mountWindowUI(windowMain, a.mountShareLinkModal), 720, 620)
 		if err := tt.Click("忽略代理与认证播放"); err != nil {
 			t.Fatalf("Click strip: %v", err)
 		}
@@ -1457,7 +1455,7 @@ func TestShareChannelRoundTripBareProxyAndEqualsHeaders(t *testing.T) {
 			}
 
 			// Opt in to include credentials via the real modal toggle.
-			tt := ui.NewTester(sender.renderShareLinkModal, 720, 620)
+			tt := newUITester(t, sender.mountWindowUI(windowMain, sender.mountShareLinkModal), 720, 620)
 			if err := tt.Click("包含账号密码与敏感请求头"); err != nil {
 				t.Fatalf("Click secrets toggle: %v", err)
 			}
@@ -1478,7 +1476,7 @@ func TestShareChannelRoundTripBareProxyAndEqualsHeaders(t *testing.T) {
 			if !recipient.deepLinkPlayConfirmOpen || recipient.deepLinkPlayPending == nil {
 				t.Fatalf("recipient confirmation dialog did not open for %q", shareURL)
 			}
-			recTT := ui.NewTester(recipient.renderShareLinkModal, 720, 620)
+			recTT := newUITester(t, recipient.mountWindowUI(windowMain, recipient.mountShareLinkModal), 720, 620)
 			if err := recTT.Click("应用并播放"); err != nil {
 				t.Fatalf("Click apply: %v", err)
 			}
