@@ -294,8 +294,14 @@ type playerExtraState struct {
 	nextSubCueID                uint64
 	subCueInFlight              atomic.Int32
 	nativePausedBeforeBuffering bool
-	nativeFittedReqID           uint64
 	nativeFirstFrameShownReqID  uint64
+
+	// Player-window aspect fit bookkeeping. channelFitGen advances only on an
+	// explicit channel open/switch; fittedChannelFitGen records the selection
+	// whose one opt-in aspect fit already ran, so reconnects, retries and
+	// backend handovers can never resize the window again.
+	channelFitGen       uint64
+	fittedChannelFitGen uint64
 
 	// probedSubtitleTracks retains FFprobe's own subtitle list (container
 	// order) for the current load. applyNativeProbeMetrics merges the engine's
@@ -2014,6 +2020,9 @@ func (a *app) openPlayerChannelBuiltin(cfgID string, ch model.Channel, playlist 
 	if ch == nil {
 		return
 	}
+	// A user channel open is the only event that advances the opt-in window-fit
+	// selection token; reconnects and fallbacks within this selection do not.
+	a.notePlayerChannelSelectionForFit()
 	if received == nil {
 		a.setReceivedTransportState("STOPPED")
 		a.supersedePendingDLNACast()
@@ -5752,16 +5761,12 @@ func (a *app) applyNativeSnapshot(surf nativePlayerSurface, reqID uint64, snap p
 			}
 			a.player.connectLatencyMs = ms
 		}
-		// Match IINA windowed ergonomics: once a new channel reports its natural
-		// dimensions in windowed mode (not fullscreen, not mini-mode), snap the
-		// player window height to the exact video aspect ratio so there are zero
-		// black letterbox bars top & bottom.
-		if snap.Width > 0 && snap.Height > 0 && !a.player.fullScreen && !a.player.miniMode && a.player.aspectIdx == 0 {
-			exFit := a.playerExtra()
-			if exFit.nativeFittedReqID != reqID {
-				exFit.nativeFittedReqID = reqID
-				a.fitPlayerWindowToVideoAspect(snap.Width, snap.Height)
-			}
+		// Opt-in windowed ergonomics: when the user enabled auto-fit, snap the
+		// player window to the exact video aspect ratio once for this channel
+		// selection. Reconnects, retries, fallbacks and engine handovers keep
+		// the same selection token and never resize the window again.
+		if snap.Width > 0 && snap.Height > 0 {
+			a.maybeFitPlayerWindowToVideoAspect(reqID, snap.Width, snap.Height)
 		}
 	}
 	// An embedded subtitle track cannot be selected until the engine decoded
@@ -11472,6 +11477,9 @@ func (a *app) switchPlayerChannelInternal(delta int, fromKeyboard, isAutoFailove
 			return
 		}
 		a.noteLaunchIntent()
+		// A user channel switch starts a new selection for the opt-in aspect
+		// fit. Automatic failover keeps the current selection's token.
+		a.notePlayerChannelSelectionForFit()
 	}
 	a.setReceivedTransportState("STOPPED")
 	a.supersedePendingDLNACast()
@@ -13748,6 +13756,14 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 				}
 			}
 			if attached && vp != nil {
+				// Relay counterpart of the native decoded-size hook: apply the
+				// opt-in aspect fit once per channel selection, through the same
+				// shared gate, as soon as the ui/video decoder reports a size.
+				if vp == a.player.video && a.autoFitPlayerWindowPending() {
+					if w, h := a.activePlayerSize(); w > 0 && h > 0 {
+						a.maybeFitPlayerWindowToRelayVideo(a.player.videoReqID, w, h)
+					}
+				}
 				if vp.Ready() && canRecover && vp.Playing() && !vp.Buffering() &&
 					a.notePlaybackProgressSample(vp.Position()) {
 					// Only a playhead that advanced past this load's first
@@ -18066,58 +18082,19 @@ func (a *app) renderPlayerRoutesDrawer(c *ui.Context, routes []model.Channel) {
 }
 
 // fitPlayerWindowToVideoAspect snaps a windowed (non-fullscreen, non-mini)
-// player window's height to the exact video aspect ratio when natural stream
-// dimensions first arrive, matching IINA so 16:9 / 4:3 channels fill edge-to-edge
-// without top/bottom black bars.
-func (a *app) fitPlayerWindowToVideoAspect(videoW, videoH int) {
-	if videoW <= 0 || videoH <= 0 || a.player.fullScreen || a.player.miniMode {
-		return
+// player window to the exact video aspect ratio of the attached stream. It is
+// only called through the opt-in per-selection gate, and reports whether an
+// eligible window was available.
+func (a *app) fitPlayerWindowToVideoAspect(videoW, videoH int) bool {
+	if videoW <= 0 || videoH <= 0 || a.player.fullScreen || a.player.miniMode || a.player.aspectIdx != 0 {
+		return false
 	}
-	win := a.currentPlayerWindow()
-	if win == nil || win.IsDestroyed() {
-		return
+	win := playerFitWindowFor(a)
+	if win == nil || win.IsFullScreen() || win.IsMaximized() || win.IsMinimized() {
+		return false
 	}
-	fitPlayerWindowBoundsToVideo(win, a.clampBoundsToWorkArea, float64(videoW)/float64(videoH))
-}
-
-func fitPlayerWindowBoundsToVideo(win interface {
-	IsFullScreen() bool
-	IsMaximized() bool
-	IsMinimized() bool
-	Bounds() mygo.Rectangle
-	SetBounds(mygo.Rectangle)
-}, clamp func(mygo.Rectangle) mygo.Rectangle, ratio float64) {
-	if win.IsFullScreen() || win.IsMaximized() || win.IsMinimized() {
-		return
-	}
-	if ratio < 0.5 || ratio > 3.0 {
-		return
-	}
-	bounds := win.Bounds()
-	if !playerWindowBoundsUsable(bounds) || bounds.Width < 320 || bounds.Height < 200 {
-		return
-	}
-	curRatio := float64(bounds.Width) / float64(bounds.Height)
-	if math.Abs(curRatio-ratio)/math.Max(curRatio, ratio) <= 0.025 {
-		return
-	}
-	targetH := int(math.Round(float64(bounds.Width) / ratio))
-	if targetH < 360 {
-		targetH = 360
-	}
-	if math.Abs(float64(targetH-bounds.Height)) <= 1 {
-		return
-	}
-	dy := (bounds.Height - targetH) / 2
-	bounds.Y += dy
-	bounds.Height = targetH
-	// Keep the resized window fully on a display work area: centering the new
-	// height can push the titlebar under the menu bar or off-screen on a
-	// secondary display.
-	bounds = clamp(bounds)
-	if playerWindowBoundsUsable(bounds) {
-		win.SetBounds(bounds)
-	}
+	fitPlayerWindowBoundsToVideo(win, connectedDisplayWorkAreas(), float64(videoW)/float64(videoH))
+	return true
 }
 
 func (a *app) togglePlayerFullScreen() {

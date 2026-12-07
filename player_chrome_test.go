@@ -1525,6 +1525,22 @@ type aspectFitTestWindow struct {
 
 func (w *aspectFitTestWindow) IsMinimized() bool { return w.minimized }
 
+// useAspectFitTestWindow points the opt-in window fit at a fake window.
+func useAspectFitTestWindow(t *testing.T, win *aspectFitTestWindow) {
+	t.Helper()
+	prev := playerFitWindowFor
+	playerFitWindowFor = func(*app) playerFitWindow { return win }
+	t.Cleanup(func() { playerFitWindowFor = prev })
+}
+
+func newAspectFitTestApp(t *testing.T) *app {
+	t.Helper()
+	a := &app{}
+	t.Cleanup(a.clearPlayerExtra)
+	a.player.loadReqID = 7
+	return a
+}
+
 func TestPlayerAspectFitRejectsMinimizedAndIconicBounds(t *testing.T) {
 	normal := mygo.Rectangle{X: 100, Y: 100, Width: 1024, Height: 768}
 	for _, tc := range []struct {
@@ -1539,7 +1555,7 @@ func TestPlayerAspectFitRejectsMinimizedAndIconicBounds(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			win := &aspectFitTestWindow{fakeMiniModeWindow: fakeMiniModeWindow{bounds: tc.bounds}, minimized: tc.minimized}
-			fitPlayerWindowBoundsToVideo(win, func(r mygo.Rectangle) mygo.Rectangle { return r }, 16.0/9.0)
+			fitPlayerWindowBoundsToVideo(win, nil, 16.0/9.0)
 			if win.setBoundsCalls != tc.wantCalls {
 				t.Fatalf("SetBounds calls = %d, want %d", win.setBoundsCalls, tc.wantCalls)
 			}
@@ -1547,5 +1563,151 @@ func TestPlayerAspectFitRejectsMinimizedAndIconicBounds(t *testing.T) {
 				t.Fatalf("fitted height = %d, want 576", win.bounds.Height)
 			}
 		})
+	}
+}
+
+func TestPlayerAspectFitStaysSteadyByDefault(t *testing.T) {
+	a := newAspectFitTestApp(t)
+	steady := mygo.Rectangle{X: 120, Y: 80, Width: 960, Height: 540}
+	win := &aspectFitTestWindow{fakeMiniModeWindow: fakeMiniModeWindow{bounds: steady}}
+	useAspectFitTestWindow(t, win)
+	for _, size := range [][2]int{{1920, 1080}, {640, 480}, {1920, 1080}} {
+		a.notePlayerChannelSelectionForFit()
+		a.player.loadReqID++
+		if a.maybeFitPlayerWindowToVideoAspect(a.player.loadReqID, size[0], size[1]) {
+			t.Fatalf("default settings fitted %dx%d", size[0], size[1])
+		}
+	}
+	if win.setBoundsCalls != 0 || win.bounds != steady {
+		t.Fatalf("steady window changed: calls=%d bounds=%+v", win.setBoundsCalls, win.bounds)
+	}
+}
+
+func TestPlayerAspectFitRunsOncePerChannelSelection(t *testing.T) {
+	a := newAspectFitTestApp(t)
+	a.settings.autoFitPlayerWindow = true
+	win := &aspectFitTestWindow{fakeMiniModeWindow: fakeMiniModeWindow{bounds: mygo.Rectangle{X: 160, Y: 90, Width: 1024, Height: 768}}}
+	useAspectFitTestWindow(t, win)
+
+	// Native backend: the selection's first decoded size fits the window.
+	a.notePlayerChannelSelectionForFit()
+	if !a.maybeFitPlayerWindowToVideoAspect(a.player.loadReqID, 1920, 1080) {
+		t.Fatal("native decoded size did not fit the window")
+	}
+	if win.setBoundsCalls != 1 || win.bounds.Height != 576 {
+		t.Fatalf("native fit calls=%d bounds=%+v", win.setBoundsCalls, win.bounds)
+	}
+
+	// A reconnect advances only the load request, never the selection token.
+	a.player.loadReqID++
+	if a.maybeFitPlayerWindowToVideoAspect(a.player.loadReqID, 640, 480) {
+		t.Fatal("reconnect refitted the window")
+	}
+
+	// A native -> relay handover and adaptive resolution changes keep it too.
+	a.player.video = &ui.VideoPlayer{}
+	a.player.videoReqID = a.player.loadReqID
+	if a.maybeFitPlayerWindowToRelayVideo(a.player.videoReqID, 1280, 720) {
+		t.Fatal("backend handover refitted the window")
+	}
+	if a.maybeFitPlayerWindowToRelayVideo(a.player.videoReqID, 640, 480) {
+		t.Fatal("resolution change refitted the window")
+	}
+	if win.setBoundsCalls != 1 {
+		t.Fatalf("SetBounds calls = %d, want 1", win.setBoundsCalls)
+	}
+
+	// The next user selection fits once, through the relay path this time.
+	a.notePlayerChannelSelectionForFit()
+	a.player.loadReqID++
+	a.player.videoReqID = a.player.loadReqID
+	if !a.maybeFitPlayerWindowToRelayVideo(a.player.videoReqID, 640, 480) {
+		t.Fatal("new selection did not fit on the relay path")
+	}
+	if win.setBoundsCalls != 2 || win.bounds.Width != 1024 || win.bounds.Height != 768 {
+		t.Fatalf("relay fit calls=%d bounds=%+v", win.setBoundsCalls, win.bounds)
+	}
+	if a.maybeFitPlayerWindowToRelayVideo(a.player.videoReqID, 1920, 1080) {
+		t.Fatal("relay refitted the same selection")
+	}
+}
+
+func TestPlayerAspectFitRejectsStaleRequests(t *testing.T) {
+	a := newAspectFitTestApp(t)
+	a.settings.autoFitPlayerWindow = true
+	win := &aspectFitTestWindow{fakeMiniModeWindow: fakeMiniModeWindow{bounds: mygo.Rectangle{X: 100, Y: 100, Width: 1024, Height: 768}}}
+	useAspectFitTestWindow(t, win)
+	a.player.video = &ui.VideoPlayer{}
+	a.player.videoReqID = a.player.loadReqID
+	a.notePlayerChannelSelectionForFit()
+
+	if a.maybeFitPlayerWindowToVideoAspect(a.player.loadReqID-1, 1920, 1080) {
+		t.Fatal("stale native request fitted the window")
+	}
+	if a.maybeFitPlayerWindowToRelayVideo(a.player.videoReqID-1, 1920, 1080) {
+		t.Fatal("stale relay request fitted the window")
+	}
+	// A relay request whose load has been replaced is stale even when the
+	// video request id itself still matches.
+	a.player.loadReqID++
+	if a.maybeFitPlayerWindowToRelayVideo(a.player.videoReqID, 1920, 1080) {
+		t.Fatal("replaced load fitted the window")
+	}
+	if win.setBoundsCalls != 0 {
+		t.Fatalf("SetBounds calls = %d, want 0", win.setBoundsCalls)
+	}
+}
+
+func TestPlayerAspectFitSkipsBlockedModes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		prep func(a *app, win *aspectFitTestWindow)
+	}{
+		{name: "mini", prep: func(a *app, _ *aspectFitTestWindow) { a.player.miniMode = true }},
+		{name: "fullscreen flag", prep: func(a *app, _ *aspectFitTestWindow) { a.player.fullScreen = true }},
+		{name: "manual aspect", prep: func(a *app, _ *aspectFitTestWindow) { a.player.aspectIdx = 1 }},
+		{name: "window fullscreen", prep: func(_ *app, w *aspectFitTestWindow) { w.fullScreen = true }},
+		{name: "maximized", prep: func(_ *app, w *aspectFitTestWindow) { w.maximized = true }},
+		{name: "minimized", prep: func(_ *app, w *aspectFitTestWindow) { w.minimized = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newAspectFitTestApp(t)
+			a.settings.autoFitPlayerWindow = true
+			win := &aspectFitTestWindow{fakeMiniModeWindow: fakeMiniModeWindow{bounds: mygo.Rectangle{X: 100, Y: 100, Width: 1024, Height: 768}}}
+			useAspectFitTestWindow(t, win)
+			a.notePlayerChannelSelectionForFit()
+			tc.prep(a, win)
+			if a.maybeFitPlayerWindowToVideoAspect(a.player.loadReqID, 1920, 1080) {
+				t.Fatal("fit ran in a blocked mode")
+			}
+			if win.setBoundsCalls != 0 {
+				t.Fatalf("SetBounds calls = %d, want 0", win.setBoundsCalls)
+			}
+		})
+	}
+}
+
+func TestPlayerAspectFitClampsToSecondaryWorkArea(t *testing.T) {
+	areas := []mygo.Rectangle{
+		{Width: 1920, Height: 1040},
+		{X: 1920, Y: 0, Width: 1280, Height: 720},
+	}
+	win := &aspectFitTestWindow{fakeMiniModeWindow: fakeMiniModeWindow{bounds: mygo.Rectangle{X: 2000, Y: 50, Width: 1200, Height: 1000}}}
+	fitPlayerWindowBoundsToVideo(win, areas, 4.0/3.0)
+	if win.setBoundsCalls != 1 {
+		t.Fatalf("SetBounds calls = %d, want 1", win.setBoundsCalls)
+	}
+	got := win.bounds
+	if got.X != 2000 || got.Y != 0 || got.Width != 960 || got.Height != 720 {
+		t.Fatalf("secondary fit = %+v, want {2000 0 960 720}", got)
+	}
+}
+
+func TestPlayerAspectFitKeepsFrameWhenDisplayCannotFit(t *testing.T) {
+	steady := mygo.Rectangle{X: 40, Y: 40, Width: 800, Height: 600}
+	win := &aspectFitTestWindow{fakeMiniModeWindow: fakeMiniModeWindow{bounds: steady}}
+	fitPlayerWindowBoundsToVideo(win, []mygo.Rectangle{{Width: 640, Height: 360}}, 4.0/3.0)
+	if win.setBoundsCalls != 0 || win.bounds != steady {
+		t.Fatalf("undersized display distorted the frame: calls=%d bounds=%+v", win.setBoundsCalls, win.bounds)
 	}
 }
