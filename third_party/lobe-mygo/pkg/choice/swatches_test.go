@@ -4,18 +4,19 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
 func TestColorSwatchesChoose(t *testing.T) {
-	red, blue := ui.Hex("#f5222d"), ui.Hex("#1677ff")
-	v := red
-	tt := ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Padding(20).Children(func() {
-			ColorSwatches(c, &v, ColorSwatchesProps{Colors: []ColorSwatch{{Color: red, Title: "Red"}, {Color: blue, Title: "Blue"}}})
+	red, blue := s.Hex("#f5222d"), s.Hex("#1677ff")
+	v := ui.NewSignal(red)
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20)).Children(func() {
+			ColorSwatches(v, ColorSwatchesProps{Colors: []ColorSwatch{{Color: red, Title: "Red"}, {Color: blue, Title: "Blue"}}})
 		})
 	}, 300, 100)
 	info, ok := tt.AccessByRole(ui.RoleRadio, "Blue")
@@ -29,11 +30,11 @@ func TestColorSwatchesChoose(t *testing.T) {
 	if got := testkit.PixelAt(tt, 300, b.X+5, b.Y+12); !testkit.Near(got, blue) {
 		t.Errorf("blue swatch %+v", got)
 	}
-	tt.ClickAt(b.X+12, b.Y+12)
+	tt.ClickAt(ui.Point{X: b.X + 12, Y: b.Y + 12})
 	tt.Advance(time.Second)
 	tt.Frame()
-	if v != blue {
-		t.Errorf("value %+v after clicking Blue", v)
+	if v.Get() != blue {
+		t.Errorf("value %+v after clicking Blue", v.Get())
 	}
 	if info, _ := tt.AccessByRole(ui.RoleRadio, "Blue"); !info.Checked {
 		t.Error("Blue not checked")
@@ -41,12 +42,12 @@ func TestColorSwatchesChoose(t *testing.T) {
 }
 
 func TestColorSwatchesCheckIsCentered(t *testing.T) {
-	blue := ui.Hex("#1677ff")
-	v := blue
-	tt := ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Padding(20).Children(func() {
-			ColorSwatches(c, &v, ColorSwatchesProps{Colors: []ColorSwatch{{Color: blue, Title: "Blue"}}, Size: 32})
+	blue := s.Hex("#1677ff")
+	v := ui.NewSignal(blue)
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20)).Children(func() {
+			ColorSwatches(v, ColorSwatchesProps{Colors: []ColorSwatch{{Color: blue, Title: "Blue"}}, Size: 32})
 		})
 	}, 300, 100)
 	info, _ := tt.AccessByRole(ui.RoleRadio, "Blue")

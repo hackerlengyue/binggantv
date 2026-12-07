@@ -1,10 +1,12 @@
 package choice
 
 import (
-	"github.com/lobehub/lobe-mygo/pkg/theme"
+	"reflect"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
 type CheckboxShape int
@@ -27,36 +29,50 @@ var (
 	checkGlyph = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>`))
 	dashGlyph  = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/></svg>`))
 
-	checkboxTransition = ui.ElementTransition{Duration: 150 * time.Millisecond, Ease: ui.CubicBezier(0.215, 0.61, 0.355, 1), Colors: true}
+	checkboxTransition = ui.Animate(&ui.Transition{
+		Animation: ui.Animation{Duration: 150 * time.Millisecond, Ease: ui.CubicBezier(0.215, 0.61, 0.355, 1)},
+		Colors:    true,
+	})
 )
 
-func Checkbox(c *ui.Context, checked *bool, label string, p CheckboxProps) ui.Element {
-	tk := theme.TokensOf(c)
+// textReader reads a ui.StringValue as a function of its current text.
+func textReader[V ui.StringValue](v V) func() string {
+	if rv := reflect.ValueOf(v); rv.Kind() == reflect.String {
+		return rv.String
+	}
+	switch x := any(v).(type) {
+	case func() string:
+		return x
+	case *ui.Signal[string]:
+		return x.Get
+	case *ui.Memo[string]:
+		return x.Get
+	case *ui.Async[string]:
+		return x.Get
+	}
+	panic("choice: unsupported ui.StringValue")
+}
+
+// showText adds label as a single-line text while it has any text, following its reader.
+func showText[V ui.StringValue](label V, read func() string) {
+	ui.Show(func() bool { return read() != "" }, func() {
+		ui.Text(label).Style(s.SingleLine(true))
+	})
+}
+
+// Checkbox shows *checked as a box with a check, with a label that clicking also checks. Label
+// follows what it reads, so a translated or changing label updates in place. Attach .OnChange to
+// hear the user's own changes, not the app's.
+func Checkbox[L ui.StringValue](checked *ui.Signal[bool], label L, p CheckboxProps) ui.Element {
 	size := p.Size
 	if size <= 0 {
 		size = 16
 	}
+	read := textReader(label)
 
-	state := ui.CheckOff
-	switch {
-	case p.Indeterminate:
-		state = ui.CheckMixed
-	case *checked:
-		state = ui.CheckOn
-	}
-	row := ui.CheckboxStateBase(c, &state).Gap(8).Cursor(ui.CursorPointer)
-	if row.Changed() {
-		*checked = state == ui.CheckOn
-	}
-
-	filled := state != ui.CheckOff
-	border, bg := tk.BorderSecondary, tk.BgContainer
-	switch {
-	case filled:
-		border, bg = tk.Primary, tk.Primary
-	case row.Hovered():
-		border = tk.Border
-	}
+	row := ui.CheckboxBase(checked)
+	row.AccessMixed(p.Indeterminate)
+	row.Style(s.Gap(8), s.Cursor(s.CursorPointer)).Group()
 
 	radius := float32(4)
 	glyphScale := float32(0.75)
@@ -64,20 +80,43 @@ func Checkbox(c *ui.Context, checked *bool, label string, p CheckboxProps) ui.El
 		radius, glyphScale = size/2, 0.66
 	}
 
+	filled := func() bool { return p.Indeterminate || checked.Get() }
+
 	row.Children(func() {
-		box := ui.Box(c).Size(size, size).Radius(radius).Border(1, border).Background(bg).
-			TextColor(tk.PrimaryForeground).Center().Transition(checkboxTransition)
+		box := ui.Box().Style(
+			s.Width(size),
+			s.Height(size),
+			s.Radius(radius),
+			s.BorderWidth(1),
+			s.Align(s.Center),
+			s.Justify(s.Center),
+			checkboxTransition,
+			theme.Style(func(tk *theme.Tokens) s.Attr {
+				if filled() {
+					return s.Of(
+						s.BorderColor(tk.Primary),
+						s.Background(tk.Primary),
+						s.TextColor(tk.PrimaryForeground),
+					)
+				}
+				return s.Of(
+					s.BorderColor(tk.BorderSecondary),
+					s.Background(tk.BgContainer),
+					s.TextColor(tk.PrimaryForeground),
+					s.GroupHover(s.BorderColor(tk.Border)),
+				)
+			}),
+		)
 		box.Children(func() {
-			switch state {
-			case ui.CheckOn:
-				ui.Icon(c, checkGlyph).FontSize(size * glyphScale)
-			case ui.CheckMixed:
-				ui.Icon(c, dashGlyph).FontSize(size * glyphScale)
-			}
+			ui.Show(filled, func() {
+				glyph := checkGlyph
+				if p.Indeterminate {
+					glyph = dashGlyph
+				}
+				ui.Icon(glyph).Style(s.FontSize(size * glyphScale))
+			})
 		})
-		if label != "" {
-			ui.Text(c, label).SingleLine()
-		}
+		showText(label, read)
 	})
 	return row
 }

@@ -6,14 +6,15 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
-func solidBitmap(c ui.Color) *ui.Bitmap { return solidSized(c, 8, 8) }
+func solidBitmap(c s.Color) *ui.Bitmap { return solidSized(c, 8, 8) }
 
-func solidSized(c ui.Color, w, h int) *ui.Bitmap {
+func solidSized(c s.Color, w, h int) *ui.Bitmap {
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
 	for y := range h {
 		for x := range w {
@@ -24,35 +25,36 @@ func solidSized(c ui.Color, w, h int) *ui.Bitmap {
 }
 
 var (
-	lightPic = ui.RGB(200, 220, 255)
-	darkPic  = ui.RGB(40, 60, 90)
+	lightPic = s.RGB(200, 220, 255)
+	darkPic  = s.RGB(40, 60, 90)
 )
 
-func imageSelectTester(v *string, p ImageSelectProps[string]) *ui.Tester {
+func imageSelectTester(t *testing.T, v *ui.Signal[string], p ImageSelectProps[string]) *ui.Tester {
+	t.Helper()
 	if p.Options == nil {
 		p.Options = []ImageSelectItem[string]{
 			{Value: "light", Label: "Light", Image: solidBitmap(lightPic)},
 			{Value: "dark", Label: "Dark", Image: solidBitmap(darkPic)},
 		}
 	}
-	return ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Padding(20).Children(func() { ImageSelect(c, v, p) })
+	return testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20)).Children(func() { ImageSelect(v, p) })
 	}, 500, 200)
 }
 
 func TestImageSelectChoosesOnClick(t *testing.T) {
-	v := "light"
-	tt := imageSelectTester(&v, ImageSelectProps[string]{})
+	v := ui.NewSignal("light")
+	tt := imageSelectTester(t, v, ImageSelectProps[string]{})
 	info, ok := tt.AccessByRole(ui.RoleRadio, "Dark")
 	if !ok {
 		t.Fatal("no Dark option")
 	}
-	tt.ClickAt(info.Bounds.X+20, info.Bounds.Y+20)
+	tt.ClickAt(ui.Point{X: info.Bounds.X + 20, Y: info.Bounds.Y + 20})
 	tt.Advance(time.Second)
 	tt.Frame()
-	if v != "dark" {
-		t.Fatalf("value %q after clicking Dark", v)
+	if v.Get() != "dark" {
+		t.Fatalf("value %q after clicking Dark", v.Get())
 	}
 	if info, _ := tt.AccessByRole(ui.RoleRadio, "Dark"); !info.Checked {
 		t.Error("Dark not checked")
@@ -60,14 +62,14 @@ func TestImageSelectChoosesOnClick(t *testing.T) {
 	tt.Key(0, ui.KeyLeft)
 	tt.Advance(time.Second)
 	tt.Frame()
-	if v != "light" {
-		t.Errorf("value %q after Left, want light", v)
+	if v.Get() != "light" {
+		t.Errorf("value %q after Left, want light", v.Get())
 	}
 }
 
 func TestImageSelectFrameSizeAndPicture(t *testing.T) {
-	v := ""
-	tt := imageSelectTester(&v, ImageSelectProps[string]{})
+	v := ui.NewSignal("")
+	tt := imageSelectTester(t, v, ImageSelectProps[string]{})
 	info, _ := tt.AccessByRole(ui.RoleRadio, "Light")
 	b := info.Bounds
 	if b.W != 144 {
@@ -86,7 +88,7 @@ func TestImageSelectFrameSizeAndPicture(t *testing.T) {
 		t.Errorf("texts %q", tt.Texts())
 	}
 
-	tt = imageSelectTester(&v, ImageSelectProps[string]{Width: 100, Height: 60})
+	tt = imageSelectTester(t, v, ImageSelectProps[string]{Width: 100, Height: 60})
 	info, _ = tt.AccessByRole(ui.RoleRadio, "Light")
 	if info.Bounds.W != 100 {
 		t.Errorf("option width %v, want 100", info.Bounds.W)
@@ -97,13 +99,13 @@ func TestImageSelectFrameSizeAndPicture(t *testing.T) {
 }
 
 func TestImageSelectRingsTheChosen(t *testing.T) {
-	v := "dark"
-	tt := imageSelectTester(&v, ImageSelectProps[string]{})
+	v := ui.NewSignal("dark")
+	tt := imageSelectTester(t, v, ImageSelectProps[string]{})
 	tk := theme.Light()
 	page := tk.BgLayout
 	chosen, _ := tt.AccessByRole(ui.RoleRadio, "Dark")
 	other, _ := tt.AccessByRole(ui.RoleRadio, "Light")
-	ringAt := func(b ui.Rect) ui.Color { return testkit.PixelAt(tt, 500, b.X-1, b.Y+43) }
+	ringAt := func(b ui.Rect) s.Color { return testkit.PixelAt(tt, 500, b.X-1, b.Y+43) }
 	if got := ringAt(chosen.Bounds); testkit.Near(got, page) {
 		t.Errorf("chosen ring %+v, want a ring outside the picture", got)
 	}
@@ -113,10 +115,10 @@ func TestImageSelectRingsTheChosen(t *testing.T) {
 }
 
 func TestImageSelectLabelColors(t *testing.T) {
-	v := "dark"
-	tt := imageSelectTester(&v, ImageSelectProps[string]{})
+	v := ui.NewSignal("dark")
+	tt := imageSelectTester(t, v, ImageSelectProps[string]{})
 	tk := theme.Light()
-	label := func(name string) ui.Color {
+	label := func(name string) s.Color {
 		info, _ := tt.AccessByRole(ui.RoleRadio, name)
 		b := info.Bounds
 		return testkit.Ink(tt, 500, ui.Rect{X: b.X, Y: b.Y + 90, W: b.W, H: b.H - 90}, tk.BgLayout)
@@ -130,8 +132,8 @@ func TestImageSelectLabelColors(t *testing.T) {
 }
 
 func TestImageSelectWidePictureCoversItsFrame(t *testing.T) {
-	v := ""
-	tt := imageSelectTester(&v, ImageSelectProps[string]{Options: []ImageSelectItem[string]{
+	v := ui.NewSignal("")
+	tt := imageSelectTester(t, v, ImageSelectProps[string]{Options: []ImageSelectItem[string]{
 		{Value: "wide", Label: "Wide", Image: solidSized(lightPic, 60, 8)},
 	}})
 	info, _ := tt.AccessByRole(ui.RoleRadio, "Wide")
@@ -144,11 +146,11 @@ func TestImageSelectWidePictureCoversItsFrame(t *testing.T) {
 }
 
 func TestImageSelectHoverRingsInText(t *testing.T) {
-	v := ""
-	tt := imageSelectTester(&v, ImageSelectProps[string]{})
+	v := ui.NewSignal("")
+	tt := imageSelectTester(t, v, ImageSelectProps[string]{})
 	info, _ := tt.AccessByRole(ui.RoleRadio, "Light")
 	b := info.Bounds
-	tt.Move(b.X+72, b.Y+43)
+	tt.MoveTo(ui.Point{X: b.X + 72, Y: b.Y + 43})
 	tt.Advance(time.Second)
 	tt.Frame()
 	if got := testkit.PixelAt(tt, 500, b.X-1, b.Y+43); !testkit.Near(got, theme.Light().Text) {

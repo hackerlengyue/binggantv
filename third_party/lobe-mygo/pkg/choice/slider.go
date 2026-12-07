@@ -4,6 +4,7 @@ import (
 	"math"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
@@ -26,42 +27,69 @@ const (
 var thumbRing = ui.Animation{Duration: 150 * time.Millisecond, Ease: motion.EaseOut}
 
 // Slider sets *value between p.Min and p.Max by dragging or clicking along its track, or with the
-// arrows, Home and End while it has the focus.
-func Slider(c *ui.Context, value *float64, p SliderProps) ui.Element {
-	tk := theme.TokensOf(c)
+// arrows, Home and End while it has the focus. Attach .OnChange to hear the user's own changes,
+// not the app's.
+func Slider(value *ui.Signal[float64], p SliderProps) ui.Element {
 	lo, hi := p.Min, p.Max
 	if lo == 0 && hi == 0 {
 		hi = 100
 	}
-	s := ui.SliderBase(c, value, lo, hi).Height(20).PaddingX(thumbW / 2).FillWidth().Cursor(ui.CursorPointer)
+	var sl ui.Element
 	if p.Step > 0 {
-		s.Step(p.Step)
+		sl = ui.SliderBase(value, lo, hi, ui.SliderOptions{Step: p.Step})
+	} else {
+		sl = ui.SliderBase(value, lo, hi)
 	}
+	sl.Style(
+		s.Height(20),
+		s.PaddingX(thumbW/2),
+		s.Width(s.Fill),
+		s.Cursor(s.CursorPointer),
+	)
 	if p.Disabled {
-		s.Disabled(true).Cursor(ui.CursorNotAllowed)
+		sl.Disabled(true).Style(s.Cursor(s.CursorNotAllowed))
 	}
-	fill := tk.Primary
-	if p.Disabled {
-		fill = tk.TextQuaternary
+
+	hovered, pressed := ui.NewSignal(false), ui.NewSignal(false)
+	sl.OnHover(hovered.Set)
+	sl.OnPress(pressed.Set)
+	ring := ui.AnimateTo(func() float32 {
+		if !p.Disabled && (hovered.Get() || pressed.Get()) {
+			return 1
+		}
+		return 0
+	}, thumbRing)
+
+	// The track, fill and thumb are painted from *value, so repaint as it moves: the slider's own
+	// drag and keys write the same signal the app holds.
+	ui.Effect(func() {
+		value.Get()
+		ring.Get()
+		sl.Repaint()
+	})
+
+	frac := func() float32 {
+		if hi <= lo {
+			return 0
+		}
+		return float32(math.Min(math.Max((value.Peek()-lo)/(hi-lo), 0), 1))
 	}
-	ring := float32(0)
-	if !p.Disabled && (s.Hovered() || s.Pressed()) {
-		ring = 1
-	}
-	ring = s.AnimateTo("ring", ring, thumbRing)
-	frac := float32(0)
-	if hi > lo {
-		frac = float32(math.Min(math.Max((*value-lo)/(hi-lo), 0), 1))
-	}
-	track, ringColor, gap := tk.FillSecondary, tk.PrimaryBorder, tk.BgContainer
-	s.Draw(func(pt *ui.Painter, r ui.Rect) {
+
+	sl.Draw(func(pt *ui.Painter, r ui.Rect) {
+		tk := theme.TokensFor(pt.Theme())
+		fill := tk.Primary
+		if p.Disabled {
+			fill = tk.TextQuaternary
+		}
+		track, ringColor, gap := tk.FillSecondary, tk.PrimaryBorder, tk.BgContainer
+
 		x0, w := r.X+thumbW/2, r.W-thumbW
 		cy := r.Y + r.H/2
-		x := x0 + w*frac
+		x := x0 + w*frac()
 		pt.Fill(ui.Rect{X: x0, Y: cy - 2, W: w, H: 4}, track, 2)
 		pt.Fill(ui.Rect{X: x0, Y: cy - 2, W: x - x0, H: 4}, fill, 2)
 		thumb := ui.Rect{X: x - thumbW/2, Y: cy - thumbH/2, W: thumbW, H: thumbH}
-		if ring > 0 {
+		if ring := ring.Peek(); ring > 0 {
 			o := 2 * ring
 			pt.Fill(ui.Rect{X: thumb.X - o, Y: thumb.Y - o, W: thumb.W + 2*o, H: thumb.H + 2*o}, ringColor, thumbW/2+o)
 		} else {
@@ -69,5 +97,5 @@ func Slider(c *ui.Context, value *float64, p SliderProps) ui.Element {
 		}
 		pt.Fill(thumb, fill, thumbW/2)
 	})
-	return s
+	return sl
 }

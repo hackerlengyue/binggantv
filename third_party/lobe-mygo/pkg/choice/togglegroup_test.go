@@ -4,51 +4,53 @@ import (
 	"slices"
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
-func toggleTester(sel *[]string, p ToggleGroupProps) *ui.Tester {
+func toggleTester(t *testing.T, sel *ui.Signal[[]string], p ToggleGroupProps) *ui.Tester {
+	t.Helper()
 	p.Items = []ToggleItem{{Value: "b", Label: "Bold"}, {Value: "i", Label: "Italic"}, {Value: "u", Label: "Underline"}}
-	return ui.NewTester(testkit.Centered(func(c *ui.Context) { ToggleGroup(c, sel, p) }), 400, 100)
+	return testkit.NewTester(t, testkit.Centered(func() { ToggleGroup(sel, p) }), 400, 100)
 }
 
 func TestToggleGroupSingle(t *testing.T) {
-	sel := []string{"b"}
-	tt := toggleTester(&sel, ToggleGroupProps{})
+	sel := ui.NewSignalFunc([]string{"b"}, slices.Equal)
+	tt := toggleTester(t, sel, ToggleGroupProps{})
 	tt.Click("Italic")
 	tt.Frame()
-	if !slices.Equal(sel, []string{"i"}) {
-		t.Fatalf("single: %v after clicking Italic, want [i]", sel)
+	if !slices.Equal(sel.Get(), []string{"i"}) {
+		t.Fatalf("single: %v after clicking Italic, want [i]", sel.Get())
 	}
 	tt.Click("Italic")
 	tt.Frame()
-	if len(sel) != 0 {
-		t.Errorf("single: %v after clicking Italic again, want none", sel)
+	if len(sel.Get()) != 0 {
+		t.Errorf("single: %v after clicking Italic again, want none", sel.Get())
 	}
 }
 
 func TestToggleGroupMultiple(t *testing.T) {
-	sel := []string{"b"}
-	tt := toggleTester(&sel, ToggleGroupProps{Multiple: true})
+	sel := ui.NewSignalFunc([]string{"b"}, slices.Equal)
+	tt := toggleTester(t, sel, ToggleGroupProps{Multiple: true})
 	tt.Click("Underline")
 	tt.Frame()
-	if !slices.Equal(sel, []string{"b", "u"}) {
-		t.Fatalf("multiple: %v, want [b u] in item order", sel)
+	if !slices.Equal(sel.Get(), []string{"b", "u"}) {
+		t.Fatalf("multiple: %v, want [b u] in item order", sel.Get())
 	}
 	tt.Click("Bold")
 	tt.Frame()
-	if !slices.Equal(sel, []string{"u"}) {
-		t.Errorf("multiple: %v after clicking Bold, want [u]", sel)
+	if !slices.Equal(sel.Get(), []string{"u"}) {
+		t.Errorf("multiple: %v after clicking Bold, want [u]", sel.Get())
 	}
 }
 
 func TestToggleGroupPressedLook(t *testing.T) {
 	tk := theme.Light()
-	sel := []string{"b"}
-	tt := toggleTester(&sel, ToggleGroupProps{})
-	tt.Move(0, 0)
+	sel := ui.NewSignalFunc([]string{"b"}, slices.Equal)
+	tt := toggleTester(t, sel, ToggleGroupProps{})
+	tt.MoveTo(ui.Point{})
 	b, _ := tt.Find("Bold")
 	i, _ := tt.Find("Italic")
 	if got := testkit.PixelAt(tt, 400, b.X+3, b.Y+b.H/2); !testkit.Near(got, testkit.Over(tk.BgLayout, tk.FillSecondary)) {
@@ -64,15 +66,28 @@ func TestToggleGroupPressedLook(t *testing.T) {
 
 func TestToggleGroupHugsItsItems(t *testing.T) {
 	tk := theme.Light()
-	sel := []string{}
-	tt := ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Width(400).Children(func() {
-			ToggleGroup(c, &sel, ToggleGroupProps{Items: []ToggleItem{{Value: "a", Label: "A"}, {Value: "b", Label: "B"}}})
+	sel := ui.NewSignalFunc([]string{}, slices.Equal)
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Width(400)).Children(func() {
+			ToggleGroup(sel, ToggleGroupProps{Items: []ToggleItem{{Value: "a", Label: "A"}, {Value: "b", Label: "B"}}})
 		})
 	}, 400, 100)
 	b, _ := tt.Find("B")
 	if got := testkit.PixelAt(tt, 400, 399.5, b.Y+b.H/2); !testkit.Near(got, tk.BgLayout) {
 		t.Errorf("group border at the column's right edge %+v: want the group as wide as its items", got)
+	}
+}
+
+func TestToggleGroupSegmentedStillToggles(t *testing.T) {
+	sel := ui.NewSignalFunc([]string{"b"}, slices.Equal)
+	tt := toggleTester(t, sel, ToggleGroupProps{Variant: ToggleSegmented})
+	tt.Click("Italic")
+	tt.Frame()
+	if !slices.Equal(sel.Get(), []string{"i"}) {
+		t.Fatalf("segmented: %v after clicking Italic, want [i]", sel.Get())
+	}
+	if info, ok := tt.AccessByRole(ui.RoleToggleButton, "Italic"); !ok || !info.Checked {
+		t.Errorf("segmented Italic %+v, want it pressed", info)
 	}
 }

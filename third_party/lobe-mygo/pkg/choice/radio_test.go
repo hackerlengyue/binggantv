@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
@@ -11,12 +12,12 @@ import (
 
 func TestRadioGroupSelectsOneValue(t *testing.T) {
 	tk := theme.Light()
-	size := "m"
-	tt := ui.NewTester(testkit.Centered(func(c *ui.Context) {
-		RadioGroup(c, RadioGroupProps{}, func() {
-			Radio(c, &size, "s", "Small", RadioProps{})
-			Radio(c, &size, "m", "Medium", RadioProps{})
-			Radio(c, &size, "l", "Large", RadioProps{})
+	size := ui.NewSignal("m")
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		RadioGroup(RadioGroupProps{}, func() {
+			Radio(size, "s", "Small", RadioProps{})
+			Radio(size, "m", "Medium", RadioProps{})
+			Radio(size, "l", "Large", RadioProps{})
 		})
 	}), 400, 100)
 	if err := tt.Click("Large"); err != nil {
@@ -24,12 +25,12 @@ func TestRadioGroupSelectsOneValue(t *testing.T) {
 	}
 	tt.Advance(time.Second)
 	tt.Frame()
-	if size != "l" {
-		t.Fatalf("size %q after clicking Large", size)
+	if size.Get() != "l" {
+		t.Fatalf("size %q after clicking Large", size.Get())
 	}
 	l, _ := tt.Find("Large")
 	m, _ := tt.Find("Medium")
-	dot := func(r ui.Rect) (ui.Color, ui.Color) {
+	dot := func(r ui.Rect) (s.Color, s.Color) {
 		cx, cy := r.X-8-8, r.Y+r.H/2
 		return testkit.PixelAt(tt, 400, cx, cy), testkit.PixelAt(tt, 400, cx+5.5, cy)
 	}
@@ -43,11 +44,11 @@ func TestRadioGroupSelectsOneValue(t *testing.T) {
 
 func TestRadioDotScalesInAndOut(t *testing.T) {
 	tk := theme.Light()
-	size := "m"
-	tt := ui.NewTester(testkit.Centered(func(c *ui.Context) {
-		RadioGroup(c, RadioGroupProps{}, func() {
-			Radio(c, &size, "m", "Medium", RadioProps{})
-			Radio(c, &size, "l", "Large", RadioProps{})
+	size := ui.NewSignal("m")
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		RadioGroup(RadioGroupProps{}, func() {
+			Radio(size, "m", "Medium", RadioProps{})
+			Radio(size, "l", "Large", RadioProps{})
 		})
 	}), 400, 100)
 	center := func(label string) (float32, float32) {
@@ -55,15 +56,14 @@ func TestRadioDotScalesInAndOut(t *testing.T) {
 		return r.X - 16, r.Y + r.H/2
 	}
 	tt.Click("Large")
-	tt.Advance(30 * time.Millisecond)
 	tt.Frame()
 	lx, ly := center("Large")
 	if got := testkit.PixelAt(tt, 400, lx+1.8, ly); testkit.Near(got, tk.BgLayout) {
-		t.Errorf("Large's dot 30 ms after choosing it reaches 1.8 DIPs out (%+v): want it still growing", got)
+		t.Errorf("Large's dot a frame after choosing it reaches 1.8 DIPs out (%+v): want it still growing", got)
 	}
 	mx, my := center("Medium")
 	if got := testkit.PixelAt(tt, 400, mx, my); !testkit.Near(got, tk.BgLayout) {
-		t.Errorf("Medium's dot gone 30 ms after leaving it (%+v): want it shrinking away", got)
+		t.Errorf("Medium's dot gone a frame after leaving it (%+v): want it shrinking away", got)
 	}
 	tt.Advance(time.Second)
 	tt.Frame()
@@ -72,5 +72,24 @@ func TestRadioDotScalesInAndOut(t *testing.T) {
 	}
 	if got := testkit.PixelAt(tt, 400, mx, my); testkit.Near(got, tk.BgLayout) {
 		t.Errorf("Medium's dot still shows once settled")
+	}
+}
+
+func TestRadioDisabledCannotBeChosen(t *testing.T) {
+	size := ui.NewSignal("m")
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		RadioGroup(RadioGroupProps{}, func() {
+			Radio(size, "m", "Medium", RadioProps{})
+			Radio(size, "l", "Large", RadioProps{Disabled: true})
+		})
+	}), 400, 100)
+	tt.Click("Large")
+	tt.Advance(time.Second)
+	tt.Frame()
+	if size.Get() != "m" {
+		t.Errorf("size %q after clicking the disabled radio", size.Get())
+	}
+	if info, ok := tt.AccessByRole(ui.RoleRadio, "Large"); !ok || !info.Disabled {
+		t.Errorf("disabled radio %+v, want it disabled", info)
 	}
 }
