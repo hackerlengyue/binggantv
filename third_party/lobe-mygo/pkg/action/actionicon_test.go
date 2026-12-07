@@ -218,3 +218,34 @@ func TestActionIconCustomSizes(t *testing.T) {
 		}
 	}
 }
+
+func TestActionIconKeepsScopedThemeAcrossActiveWhenToggles(t *testing.T) {
+	light, dark := *theme.Light(), *theme.Dark()
+	light.FillSecondary = s.Hex("#e02424")
+	scopedCfg := theme.NewConfig(light, dark)
+	active := ui.NewSignal(true)
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		ui.Themed(scopedCfg.Theme(false)).Style(s.Padding(12)).Children(func() {
+			ActionIcon(solidGlyph, ActionIconProps{Title: "Pin", ActiveWhen: active.Get})
+		})
+	}), 240, 160)
+	tt.Advance(time.Second)
+	info, ok := tt.AccessByRole(ui.RoleButton, "Pin")
+	if !ok {
+		t.Fatal("Pin button not found")
+	}
+	sample := func() s.Color {
+		return testkit.PixelAt(tt, 240, info.Bounds.X+3, info.Bounds.Y+3)
+	}
+	wantRed := testkit.Over(light.BgContainer, light.FillSecondary)
+	if got := sample(); !testkit.Near(got, wantRed) {
+		t.Fatalf("initial active color = %+v, want scoped red %+v", got, wantRed)
+	}
+	active.Set(false)
+	tt.Advance(time.Second)
+	active.Set(true)
+	tt.Advance(time.Second)
+	if got := sample(); !testkit.Near(got, wantRed) {
+		t.Fatalf("re-activated color = %+v, want scoped red %+v", got, wantRed)
+	}
+}

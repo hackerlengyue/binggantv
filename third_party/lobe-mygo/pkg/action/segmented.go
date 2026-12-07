@@ -50,6 +50,15 @@ func Segmented(selected *ui.Signal[int], options []string, p SegmentedProps) ui.
 		height, padding, fontSize = 36, 16, 14
 	}
 
+	if len(options) > 0 && selected != nil {
+		clamp := func(v int) int { return min(max(v, 0), len(options)-1) }
+		ui.Watch(selected.Get, func(v, _ int) {
+			if c := clamp(v); c != v {
+				selected.Set(c)
+			}
+		})
+	}
+
 	parts := ui.SegmentedBase(selected)
 	track := parts.Group
 	track.Style(
@@ -78,14 +87,14 @@ func Segmented(selected *ui.Signal[int], options []string, p SegmentedProps) ui.
 	sizes := make([]ui.Reader[ui.Size], len(options))
 	track.Children(func() {
 		for i, option := range options {
-			label := option
-			if p.LabelAt != nil {
-				label = p.LabelAt(i)
-			}
+			idx := i
+			opt := option
 			seg := parts.Segment()
 			seg.Style(
 				s.Height(height),
 				s.PaddingX(padding),
+				s.Align(s.Center),
+				s.Justify(s.Center),
 				s.FontSize(fontSize),
 				s.FontWeight(s.Medium),
 				s.Cursor(s.CursorPointer),
@@ -104,7 +113,13 @@ func Segmented(selected *ui.Signal[int], options []string, p SegmentedProps) ui.
 				seg.Style(s.Grow(1), s.Basis(0))
 			}
 			sizes[i] = seg.Size()
-			seg.Children(func() { ui.Text(label).Style(s.SingleLine(true)) })
+			seg.Children(func() {
+				if p.LabelAt != nil {
+					ui.Text(func() string { return p.LabelAt(idx) }).Style(s.SingleLine(true))
+					return
+				}
+				ui.Text(opt).Style(s.SingleLine(true))
+			})
 		}
 		if len(options) > 0 {
 			indicator := ui.Box()

@@ -150,3 +150,65 @@ func TestSegmentedKeyboardChooses(t *testing.T) {
 		t.Errorf("selected = %d after End, want 2", selected.Peek())
 	}
 }
+
+func TestSegmentedLabelAtReactsToSignalUpdates(t *testing.T) {
+	selected := ui.NewSignal(0)
+	first := ui.NewSignal("Day")
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		Segmented(selected, []string{"day", "week"}, SegmentedProps{
+			LabelAt: func(i int) string {
+				if i == 0 {
+					return first.Get()
+				}
+				return "Week"
+			},
+		})
+	}), 400, 120)
+	if !tt.HasText("Day") {
+		t.Fatalf("initial label missing: %q", tt.Texts())
+	}
+	first.Set("Today and tomorrow")
+	tt.Frame()
+	if !tt.HasText("Today and tomorrow") {
+		t.Fatalf("LabelAt did not update reactively: %q", tt.Texts())
+	}
+}
+
+func TestSegmentedBlockCentersLabels(t *testing.T) {
+	selected := ui.NewSignal(0)
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Padding(16)).Children(func() {
+			Segmented(selected, []string{"Short", "Longer option"}, SegmentedProps{Block: true})
+		})
+	}, 400, 120)
+	tt.Advance(time.Second)
+	seg, ok := tt.AccessByRole(ui.RoleRadio, "Short")
+	if !ok {
+		t.Fatalf("Short radio not found")
+	}
+	lbl, ok := tt.Find("Short")
+	if !ok {
+		t.Fatalf("Short text not found")
+	}
+	segCenter := seg.Bounds.X + seg.Bounds.W/2
+	lblCenter := lbl.X + lbl.W/2
+	if d := segCenter - lblCenter; d < -2 || d > 2 {
+		t.Fatalf("Short label center = %.1f, segment center = %.1f (want centered)", lblCenter, segCenter)
+	}
+}
+
+func TestSegmentedClampsOutOfRangeSelection(t *testing.T) {
+	selected := ui.NewSignal(99)
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		Segmented(selected, []string{"One", "Two"}, SegmentedProps{})
+	}), 400, 120)
+	tt.Advance(time.Second)
+	if selected.Peek() != 1 {
+		t.Fatalf("selected = %d, want clamped 1", selected.Peek())
+	}
+	two, ok := tt.AccessByRole(ui.RoleRadio, "Two")
+	if !ok || !two.Checked {
+		t.Fatalf("option Two checked=%v (ok=%v), want true", two.Checked, ok)
+	}
+}

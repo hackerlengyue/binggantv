@@ -205,8 +205,27 @@ func Of() *Tokens {
 // package-level multi-window styles, use style.Palette or style.LightDark.
 func Style(fn func(*Tokens) s.Attr) s.Attr {
 	if bound := tryCurrentContext(); bound != nil {
+		mountTheme := bound.Theme()
+		var firstWinTheme *ui.Theme
+		isScoped := false
+		bound.Post(func() {
+			firstWinTheme = bound.Theme()
+			if firstWinTheme != mountTheme {
+				isScoped = true
+			}
+		})
 		return s.Dynamic(func() s.Attr {
-			return fn(TokensOf(bound))
+			cur := bound.Theme()
+			if isScoped {
+				return fn(TokensFor(mountTheme))
+			}
+			if firstWinTheme != nil && cur == firstWinTheme {
+				return fn(TokensFor(mountTheme))
+			}
+			if firstWinTheme == nil && cur != mountTheme {
+				return fn(TokensFor(mountTheme))
+			}
+			return fn(TokensFor(cur))
 		})
 	}
 	var last *ui.Context
