@@ -186,3 +186,43 @@ func TestPopoverIgnoresChildEnterAndTogglesSpaceOnRelease(t *testing.T) {
 		t.Fatalf("child Enter: childClicks=%d open=%v, want 1 and false", childClicks, open.Peek())
 	}
 }
+
+func TestPopoverAndTooltipCoexistInEitherOrder(t *testing.T) {
+	openA := ui.NewSignal(false)
+	openB := ui.NewSignal(false)
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		ui.Row().Style(s.Gap(24)).Children(func() {
+			a := ui.ButtonBase().Style(s.Padding(6, 12)).Children(func() { ui.Text("TipFirst") })
+			Tooltip(a, "Tip A", TooltipProps{})
+			Popover(a, openA, PopoverProps{}, func(panel ui.Element) { ui.Text("Pop A") })
+
+			b := ui.ButtonBase().Style(s.Padding(6, 12)).Children(func() { ui.Text("PopFirst") })
+			Popover(b, openB, PopoverProps{}, func(panel ui.Element) { ui.Text("Pop B") })
+			Tooltip(b, "Tip B", TooltipProps{})
+		})
+	}), 400, 300)
+
+	tt.Key(0, ui.KeyTab)
+	tt.Advance(time.Second)
+	if !tt.HasText("Tip A") {
+		t.Fatalf("Tooltip registered before Popover did not show on Tab: %q", tt.Texts())
+	}
+	tt.Key(0, ui.KeySpace)
+	tt.Advance(time.Second)
+	if !openA.Peek() {
+		t.Fatal("Popover registered after Tooltip did not open on Space")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Advance(time.Second)
+
+	tt.Key(0, ui.KeyTab)
+	tt.Advance(time.Second)
+	if !tt.HasText("Tip B") {
+		t.Fatalf("Tooltip registered after Popover did not show on Tab: %q", tt.Texts())
+	}
+	tt.Key(0, ui.KeySpace)
+	tt.Advance(time.Second)
+	if !openB.Peek() {
+		t.Fatal("Popover registered before Tooltip did not open on Space")
+	}
+}
