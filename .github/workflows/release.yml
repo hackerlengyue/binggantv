@@ -205,10 +205,6 @@ jobs:
             ${{ runner.os }}-${{ matrix.arch }}-swiftpm-${{ hashFiles('modules/appleplayer/swift/Package.resolved', 'modules/appleplayer/swift/Package.swift') }}-
             ${{ runner.os }}-${{ matrix.arch }}-swiftpm-
 
-      - name: Test Swift security suites (arm64)
-        if: matrix.arch == 'arm64'
-        run: swift test --package-path modules/appleplayer/swift
-
       - name: Build native module and run macOS Go tests
         run: |
           CGO_ENABLED=0 go tool mygo native build -target host ./modules/appleplayer

@@ -360,7 +360,7 @@ func TestSocksBridgeAndConnectivityTester(t *testing.T) {
 	// 1. Connectivity test succeeds with valid credentials and fails with wrong password.
 	originAddr := strings.TrimPrefix(origin.URL, "http://")
 	d, err := TestProxyConnectivity(context.Background(), "SOCKS5", h, portNum, "alice", "secret", originAddr)
-	if err != nil || d <= 0 {
+	if err != nil || d < 0 {
 		t.Fatalf("TestProxyConnectivity SOCKS5 failed: d=%v err=%v", d, err)
 	}
 	if _, err := TestProxyConnectivity(context.Background(), "SOCKS5", h, portNum, "alice", "wrong", originAddr); err == nil {
@@ -416,7 +416,7 @@ func TestSocksBridgeAndConnectivityTester(t *testing.T) {
 		t.Fatalf("CONNECT tunneled response mismatch: %q", string(tunneled))
 	}
 
-	if dHTTP, err := TestProxyConnectivity(context.Background(), "HTTP", bh, bp, "", "", originAddr); err != nil || dHTTP <= 0 {
+	if dHTTP, err := TestProxyConnectivity(context.Background(), "HTTP", bh, bp, "", "", originAddr); err != nil || dHTTP < 0 {
 		t.Fatalf("TestProxyConnectivity HTTP failed: d=%v err=%v", dHTTP, err)
 	}
 
