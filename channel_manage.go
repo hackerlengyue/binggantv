@@ -4867,6 +4867,17 @@ func (a *app) mountCategoryManageModal(w *windowSignals) {
 			cancelRename()
 			return true
 		})
+		// When clicking the trash icon unmounts it (or focus lands on modal
+		// background), e.focused becomes 0 and body.OnKey is skipped. An
+		// OverlayShortcut runs after focused OnKey (so non-empty search still
+		// clears first) and before DialogBase's escapeLayer.
+		ui.Show(inlineActive, func() {
+			ui.Box().Style(s.Position(s.Absolute)).PassThrough(true).
+				OverlayShortcut(0, ui.KeyEscape, func() {
+					deleteConfirm.Set("")
+					cancelRename()
+				})
+		})
 		body.Children(func() {
 			lobeModalHeader(func() string { return a.locText("频道分类") }, nil, "cat-close", func() string { return a.locText("关闭") }, closeModal)
 			cfgNow := func() *model.Config { return a.findConfigByID(a.catModalCfgID) }
@@ -5057,7 +5068,9 @@ func (a *app) mountCategoryManageModal(w *windowSignals) {
 															modalErr.Set("")
 														})
 													})
-													action.Button(tr("取消"), action.ButtonProps{Variant: action.Text, Size: theme.Small}).OnClick(func() {
+													cancelDel := action.Button(tr("取消"), action.ButtonProps{Variant: action.Text, Size: theme.Small})
+													cancelDel.AutoFocus()
+													cancelDel.OnClick(func() {
 														deleteConfirm.Set("")
 														modalErr.Set("")
 													})

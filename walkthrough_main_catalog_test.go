@@ -304,6 +304,30 @@ func TestWalkthroughCategoryManagerOpensAndKeepsSearchFocus(t *testing.T) {
 	if a.catRenameOrig != "" || a.catRenameNew != "" {
 		t.Fatalf("first Escape did not cancel the inline rename: orig=%q new=%q", a.catRenameOrig, a.catRenameNew)
 	}
+	// Click a row's trash icon to open inline delete confirmation, then press
+	// Escape: even if focus leaves the row, the first Escape must cancel only
+	// the inline confirmation and keep the Category Manager open.
+	if err := tt.Click("删除分类"); err != nil {
+		t.Fatalf("start inline delete confirm: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText("确认删除") {
+		t.Fatalf("inline delete confirmation did not appear: %q", tt.Texts())
+	}
+	// Click non-focusable modal heading so e.focused == 0, exercising the
+	// OverlayShortcut fallback as well.
+	if err := tt.Click("频道分类"); err != nil {
+		t.Fatalf("click modal title: %v", err)
+	}
+	tt.Frame()
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if !a.catModalOpen {
+		t.Fatal("Escape during inline delete confirmation dismissed the category manager")
+	}
+	if tt.HasText("确认删除") {
+		t.Fatalf("Escape did not cancel inline delete confirmation: %q", tt.Texts())
+	}
 	tt.Key(0, ui.KeyEscape)
 	tt.Frame()
 	if a.catModalOpen {

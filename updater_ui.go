@@ -291,6 +291,7 @@ func (a *app) startUpdateCheckInternal(isAuto bool) bool {
 					return
 				}
 				cur.publishedSeq = seq
+				cur.lastErr = nil
 				a.updateCheckErr = ""
 				a.updateCheckResult = result
 				return

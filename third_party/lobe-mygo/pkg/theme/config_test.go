@@ -253,3 +253,42 @@ func TestStyleFollowsImmediateThemeFlipWithoutLatching(t *testing.T) {
 		t.Fatalf("after subsequent SetTheme(light), pixel = %+v, want %+v", got, light.BgContainer)
 	}
 }
+
+func TestScopedStylePreservesPaletteOnRootThemeFlip(t *testing.T) {
+	light, dark := *Light(), *Dark()
+	light.BgContainer = style.RGB(235, 240, 245)
+	dark.BgContainer = style.RGB(20, 24, 30)
+	rootCfg := NewConfig(light, dark)
+
+	scopedL, scopedD := *Light(), *Dark()
+	scopedL.BgContainer = style.RGB(224, 48, 36)
+	scopedCfg := NewConfig(scopedL, scopedD)
+
+	var ctx *ui.Context
+	tt := ui.NewTester(func() {
+		ctx = ui.Current()
+		ctx.SetTheme(rootCfg.Theme(false))
+		ui.Themed(scopedCfg.Theme(false)).Children(func() {
+			ui.Box().Style(
+				style.Width(40),
+				style.Height(40),
+				Style(func(tk *Tokens) style.Attr {
+					return style.Background(tk.BgContainer)
+				}),
+			)
+		})
+	}, 80, 80)
+
+	pxAt := func() style.Color {
+		c := tt.Image().RGBAAt(20, 20)
+		return style.RGBA(c.R, c.G, c.B, float32(c.A)/255)
+	}
+	if got := pxAt(); got != scopedL.BgContainer {
+		t.Fatalf("initial scoped pixel = %+v, want %+v", got, scopedL.BgContainer)
+	}
+	ctx.SetTheme(rootCfg.Theme(true))
+	tt.Frame()
+	if got := pxAt(); got != scopedL.BgContainer {
+		t.Fatalf("after root SetTheme(dark), scoped pixel = %+v, want %+v", got, scopedL.BgContainer)
+	}
+}

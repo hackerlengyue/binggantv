@@ -198,6 +198,41 @@ func Of() *Tokens {
 	return TokensOf(ui.Current())
 }
 
+type styleScopeProbe struct {
+	mountTheme   *ui.Theme
+	themeFlipped *bool
+	isScoped     *bool
+}
+
+var (
+	styleScopeMu      sync.Mutex
+	styleScopePending = map[*ui.Context][]styleScopeProbe{}
+)
+
+func scheduleStyleScopeProbe(c *ui.Context, probe styleScopeProbe) {
+	styleScopeMu.Lock()
+	_, queued := styleScopePending[c]
+	styleScopePending[c] = append(styleScopePending[c], probe)
+	styleScopeMu.Unlock()
+	if queued {
+		return
+	}
+	// One Post per context per mount batch; the map entry is removed on run so
+	// no *ui.Context is retained beyond the current frame flush.
+	c.Post(func() {
+		styleScopeMu.Lock()
+		probes := styleScopePending[c]
+		delete(styleScopePending, c)
+		styleScopeMu.Unlock()
+		winTheme := ui.Untrack(c.Theme)
+		for _, p := range probes {
+			if !*p.themeFlipped && winTheme != p.mountTheme {
+				*p.isScoped = true
+			}
+		}
+	})
+}
+
 // Style builds a reactive style.Dynamic attribute bound to the calling
 // window's Lobe tokens (capturing ui.Current() when called inside a view so
 // multiple windows sharing a signal stay isolated). If called outside a window
@@ -205,14 +240,34 @@ func Of() *Tokens {
 // package-level multi-window styles, use style.Palette or style.LightDark.
 func Style(fn func(*Tokens) s.Attr) s.Attr {
 	if bound := tryCurrentContext(); bound != nil {
-		// NewMemo evaluates bound.Theme() on first read while c.parent is still
-		// inside any enclosing ui.Themed scope, and only recomputes when the
-		// window's theme signal changes. That preserves scoped ui.Themed tokens
-		// across unrelated signal updates without queueing a bound.Post per
-		// element or latching stale themes when SetTheme runs before Post.
-		th := ui.NewMemo(bound.Theme)
+		var mountTheme *ui.Theme
+		themeRuns := 0
+		themeFlipped := false
+		isScoped := false
+		th := ui.NewMemo(func() *ui.Theme {
+			cur := bound.Theme()
+			themeRuns++
+			if themeRuns == 1 {
+				mountTheme = cur
+				scheduleStyleScopeProbe(bound, styleScopeProbe{
+					mountTheme:   mountTheme,
+					themeFlipped: &themeFlipped,
+					isScoped:     &isScoped,
+				})
+			} else {
+				themeFlipped = true
+			}
+			return cur
+		})
 		return s.Dynamic(func() s.Attr {
-			return fn(TokensFor(th.Get()))
+			if isScoped {
+				return fn(TokensFor(mountTheme))
+			}
+			cur := th.Get()
+			if isScoped {
+				return fn(TokensFor(mountTheme))
+			}
+			return fn(TokensFor(cur))
 		})
 	}
 	var last *ui.Context

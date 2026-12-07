@@ -2094,7 +2094,7 @@ func (a *app) mountSplitSlotTile(w *windowSignals, sw *splitWindowUI, st *splitW
 		// drag cancels that drop: only the primary button's release completes
 		// a tile drag, and the next drag starts clean.
 		el.ObserveInput(func(ev ui.InputEvent) {
-			if ev.Kind == ui.InputPointerDown && ev.Button != 0 && sw.dragActive {
+			if (ev.Kind == ui.InputPointerDown || ev.Kind == ui.InputPointerUp) && ev.Button != 0 && sw.dragActive {
 				sw.dragSuppressDrop = true
 			}
 		})

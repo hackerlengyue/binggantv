@@ -11707,6 +11707,14 @@ func (a *app) hasImportedSubtitleCues() bool {
 // setSubtitleTranslationMode applies 双语 / 仅译文 from the player menu.
 func (a *app) setSubtitleTranslationMode(mode string, pos time.Duration) {
 	a.settings.subTranslationMode = mode
+	if a.settings.enableSubTranslation && a.player.subtitleMode != 2 {
+		// Translation is already active: switching 双语 / 仅译文 only changes
+		// how existing cues render, so keep cached cue and live translations
+		// intact instead of resetting the translator or live session.
+		_ = a.persistUIState()
+		a.publishUI(changeSettings | changePlayerCaptions | changePlayerChrome)
+		return
+	}
 	a.setSubtitleTranslationEnabled(true, pos)
 }
 
@@ -13226,39 +13234,43 @@ type playerChromeKey struct {
 	ended           bool
 	configID        string
 	floatingSubs    bool
-	epgDiagOpen     bool
-	epgLoading      bool
-	epgResultLen    int
-	epgSelectedDay  string
-	guideRev        uint64
-	captionRev      uint64
 	subLabel        string
 	dlnaScanning    bool
 	dlnaDeviceCount int
 	dlnaState       string
 	dlnaMuted       bool
 	titleBarH       int
-	guideMinute     int64
-	hudSpeed        string
-	hudBitrate      string
-	hudResolution   string
-	hudAudio        string
-	hudRange        string
-	hudRoutes       string
-	epgTitle        string
-	epgNext         string
 	streamURL       string
 	videoTracks     int
 	audioTracks     int
-	filterValue     string
 	paintControls   bool
 	hideChrome      bool
 	shownFirstFrame bool
 	finite          bool
-	connectLatency  int
+}
+
+// playerHUDKey is the comparable projection for the top-right Channel Info HUD
+// card alone, isolated from playerChromeKey so live resolution, latency, or EPG
+// updates never remount sliders, popovers, or drawer inputs.
+type playerHUDKey struct {
+	show            bool
+	chName          string
+	configID        string
+	isLocalFile     bool
+	attached        bool
+	routeCount      int
+	activeRoute     int
+	hasMetrics      bool
 	hudWidth        int
 	hudHeight       int
-	hasMetrics      bool
+	audioLayout     string
+	dynamicRange    string
+	hasBitrate      bool
+	connectLatency  int
+	epgTitle        string
+	epgNext         string
+	guideRev        uint64
+	compact         bool
 }
 
 // playerCompanionTelemetry is the comparable snapshot of everything the Info
@@ -13305,6 +13317,8 @@ type playerCompanionTelemetry struct {
 // between chrome remounts.
 type playerUISignals struct {
 	chromeKey     *ui.Signal[playerChromeKey]
+	hudKey        *ui.Signal[playerHUDKey]
+	hudShownW     *ui.Signal[float32]
 	surfaceKey    *ui.Signal[playerSurfaceKey]
 	fade          *ui.Signal[float32]
 	paintControls *ui.Signal[bool]
@@ -13695,6 +13709,8 @@ func (a *app) mountPlayer(w *windowSignals, window *playerViewWindow) {
 		// The first keys snapshot the attached player once, as the view is
 		// made; the frame clock keeps them current afterwards.
 		chromeKey:      ui.NewSignal(ui.Untrack(m.computeChromeKey)),
+		hudKey:         ui.NewSignal(ui.Untrack(m.computeHUDKey)),
+		hudShownW:      ui.NewSignal[float32](0),
 		surfaceKey:     ui.NewSignal(ui.Untrack(m.surfaceKey)),
 		fade:           ui.NewSignal[float32](1),
 		paintControls:  ui.NewSignal(true),
@@ -14084,14 +14100,6 @@ func (m *playerMount) computeChromeKey() playerChromeKey {
 	k.ended = a.activePlayerEnded()
 	k.configID = a.player.configID
 	k.floatingSubs = a.floatingSubtitlesActive()
-	k.epgDiagOpen = a.player.epgDiagOpen
-	k.epgLoading = a.player.epgLoading
-	if a.player.epgResult != nil {
-		k.epgResultLen = len(a.player.epgResult.Programs)
-	}
-	k.epgSelectedDay = a.player.epgSelectedDay
-	k.guideRev = ex.guideRev
-	k.captionRev = ex.subRev
 	k.subLabel = a.playerSubtitleLabel()
 	k.dlnaScanning = a.player.dlnaScanning
 	k.dlnaDeviceCount = len(a.player.dlnaDevices)
@@ -14108,12 +14116,39 @@ func (m *playerMount) computeChromeKey() playerChromeKey {
 	k.hideChrome = m.chromeHidden
 	k.shownFirstFrame = a.activePlayerHasShownFirstFrame()
 	k.finite = a.effectivePlayerDuration() > 0
+	return k
+}
+
+// computeHUDKey projects the top-right Channel Info HUD's live metrics and EPG
+// state independently of playerChromeKey.
+func (m *playerMount) computeHUDKey() playerHUDKey {
+	a, ex := m.a, m.a.playerExtra()
+	var k playerHUDKey
+	hasPicture := (a.player.video != nil || a.activeNativeSurface() != nil || ex.nativePictureRetained) && a.player.loadErr == ""
+	hudReady := !a.player.loading && (!hasPicture || a.activePlayerHasShownFirstFrame())
+	if !hudReady || !a.settings.showChannelInfo || a.player.channel == nil || a.player.loadErr != "" || a.player.miniMode || a.player.drawerOpen || !m.paintControls {
+		return k
+	}
+	k.show = true
+	k.chName = a.player.channel.Name()
+	k.configID = a.player.configID
+	k.isLocalFile = a.player.isLocalFile
+	k.attached = a.activePlayerAttached()
+	k.routeCount = len(a.currentPlayerRoutes())
+	k.activeRoute = a.player.activeRoute
 	k.connectLatency = int(a.player.connectLatencyMs)
 	k.hasMetrics = a.player.metrics != nil
 	if met := a.player.metrics; met != nil {
 		k.hudWidth = met.Width
 		k.hudHeight = met.Height
+		k.audioLayout = formatAPTVAudioLayout(met, m.tr)
+		k.dynamicRange = player.FormatDynamicRangeBadge(player.DynamicRangeKind(met.DynamicRange))
+		k.hasBitrate = met.VideoBitrate > 0
 	}
+	if a.hasNativePlayer() && ex.displayBitrateBps > 0 {
+		k.hasBitrate = true
+	}
+	k.guideRev = ex.guideRev
 	if cur, next := a.currentAndNextLiveEPG(); cur != nil || next != nil {
 		if cur != nil {
 			if title, _, _, ok := liveCapsuleEPGProgressLocalized(cur, m.frameNow, m.tr); ok {
@@ -14124,13 +14159,16 @@ func (m *playerMount) computeChromeKey() playerChromeKey {
 			k.epgNext = strings.TrimSpace(next.Title)
 		}
 	}
+	if winW := m.w.size.Peek().Width; winW > 0 && winW <= 760 {
+		k.compact = true
+	}
 	return k
 }
 
 // syncChromeKey republishes the structural projection when it changed. It also
-// republishes the picture's surface identity and the fine-grained readouts, so
-// every watch and frame tick that reaches the chrome also reaches the surface
-// dynamic and the bound readout texts.
+// republishes the picture's surface identity, the isolated HUD key, and the
+// fine-grained readouts, so every watch and frame tick reaches each subtree
+// without tearing down unrelated controls.
 func (m *playerMount) syncChromeKey() {
 	// The key snapshots the attached picture; the watch applies that call
 	// this are not computations, so the reads must not be reported as
@@ -14138,6 +14176,20 @@ func (m *playerMount) syncChromeKey() {
 	next := ui.Untrack(m.computeChromeKey)
 	if next != m.ui.chromeKey.Peek() {
 		m.ui.chromeKey.Set(next)
+	}
+	nextHUD := ui.Untrack(m.computeHUDKey)
+	if nextHUD != m.ui.hudKey.Peek() {
+		m.ui.hudKey.Set(nextHUD)
+	}
+	var hw float32
+	if nextHUD.show {
+		hw = 368
+		if winW := m.w.size.Peek().Width; winW > 0 && winW <= 760 {
+			hw = min(368, max(264, winW*0.48))
+		}
+	}
+	if hw != m.ui.hudShownW.Peek() {
+		m.ui.hudShownW.Set(hw)
 	}
 	m.syncSurfaceKey()
 	m.syncReadoutSignals()
@@ -15673,10 +15725,12 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 	}
 
 	// Top-right smoked-glass Channel Info HUD card.
-	// Wait until initial channel connect / first-frame decode finishes so the card
-	// appears once with real stream metrics instead of jumping in height during entry.
-	hudReady := !a.player.loading && (!hasPicture || ui.Untrack(a.activePlayerHasShownFirstFrame))
-	if hudReady && a.settings.showChannelInfo && ch != nil && a.player.loadErr == "" && !a.player.miniMode && !a.player.drawerOpen && paintControls {
+	// Isolated in its own DynamicOn(hudKey) so resolution, latency, or EPG
+	// updates repaint the HUD without remounting sliders or drawer inputs.
+	ui.DynamicOn(func() playerHUDKey { return m.ui.hudKey.Get() }, func(hk playerHUDKey) {
+		if !hk.show {
+			return
+		}
 		curProg, nextProg := a.currentAndNextLiveEPG()
 		winW := m.w.size.Peek().Width
 		hudW := float32(368)
@@ -15715,8 +15769,6 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 		hasHUDContent := hasMeta || len(routes) > 1 || curProg != nil || nextProg != nil || attached
 
 		if hasHUDContent {
-			hudShown = true
-			hudShownW = hudW
 			hudOuter := ui.Box().Key("pw-info-hud").Style(s.Position(s.Absolute), s.Top(barH+14), s.Right(14), s.Width(hudW), s.Radius(16), s.Overflow(s.Clip), s.Opacity(func() float32 { return m.ui.fade.Get() })).Material(glass.Blur{Radius: 24})
 			shieldPlayerChrome(hudOuter)
 			hudOuter.OnHover(func(in bool) { m.hudHovered = in })
@@ -15904,7 +15956,7 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 				})
 			})
 		}
-	}
+	})
 
 	// Subtitle overlay (sits cleanly above the bottom Liquid Glass 3-pill dock).
 	m.buildSubtitleOverlay()
@@ -17122,8 +17174,12 @@ func (m *playerMount) gestureOSDPosition(topOffset, hudWidth float32, buffering 
 	}
 	right = func() float32 {
 		r := float32(14)
-		if hudWidth > 0 && m.w.size.Get().Width < 2*hudWidth+300 {
-			r += hudWidth + 8
+		hw := hudWidth
+		if hw <= 0 {
+			hw = m.ui.hudShownW.Get()
+		}
+		if hw > 0 && m.w.size.Get().Width < 2*hw+300 {
+			r += hw + 8
 		}
 		return r
 	}

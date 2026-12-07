@@ -4107,6 +4107,7 @@ func settingsChangeBits(prev, cur uiSettings, prevCollapsed, curCollapsed bool, 
 		prev.castUserAgent != cur.castUserAgent ||
 		prev.subTextColor != cur.subTextColor ||
 		prev.subBgOpacity != cur.subBgOpacity ||
+		prev.subTranslationMode != cur.subTranslationMode ||
 		prev.subBilingualSwap != cur.subBilingualSwap ||
 		prev.subFloating != cur.subFloating ||
 		prev.splitLayoutMode != cur.splitLayoutMode ||
@@ -4665,7 +4666,6 @@ func settingsAffectSubtitleTranslator(prev, cur uiSettings) bool {
 		prev.enableSubTranslation != cur.enableSubTranslation ||
 		prev.validateTranslation != cur.validateTranslation ||
 		prev.subTargetLang != cur.subTargetLang ||
-		prev.subTranslationMode != cur.subTranslationMode ||
 		prev.subProvider != cur.subProvider ||
 		prev.subMSKey != cur.subMSKey ||
 		prev.subMSRegion != cur.subMSRegion ||
@@ -4853,6 +4853,7 @@ func settingsChangeWindowScope(prev, cur uiSettings, prevCollapsed, curCollapsed
 		prev.castUserAgent != cur.castUserAgent ||
 		prev.subTextColor != cur.subTextColor ||
 		prev.subBgOpacity != cur.subBgOpacity ||
+		prev.subTranslationMode != cur.subTranslationMode ||
 		prev.subBilingualSwap != cur.subBilingualSwap ||
 		prev.subFloating != cur.subFloating ||
 		prev.splitLayoutMode != cur.splitLayoutMode ||

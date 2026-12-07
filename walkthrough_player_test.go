@@ -133,6 +133,7 @@ func TestWalkthroughPlayerTranslatedOnlyHidesOriginalLines(t *testing.T) {
 		t.Run(fmt.Sprintf("reduceMotion=%v", reduceMotion), func(t *testing.T) {
 			a := newTestAppWithStore(t)
 			a.settings.language = "简体中文"
+			a.settings.enableSubTranslation = true
 			a.settings.subTranslationMode = "双语"
 			a.player.playlist = []model.Channel{{model.KeyName: "CCTV-1", model.KeyURL: "https://example.test/live.m3u8"}}
 			a.player.channel = a.player.playlist[0]
@@ -160,9 +161,9 @@ func TestWalkthroughPlayerTranslatedOnlyHidesOriginalLines(t *testing.T) {
 				t.Fatalf("bilingual caption missing the translations: %q", tt.Texts())
 			}
 
-			// The settings page and the subtitle menu both land here.
-			a.settings.subTranslationMode = "仅译文"
-			a.publishUI(changeSettings | changePlayerCaptions)
+			// Switching via the subtitle menu path must keep cached cue
+			// translations intact and hide both original lines immediately.
+			a.setSubtitleTranslationMode("仅译文", 5*time.Second)
 			tt.Frame()
 			if tt.HasText("Original A") || tt.HasText("Original B") {
 				t.Fatalf("仅译文 kept an original line: %q", tt.Texts())
@@ -601,5 +602,113 @@ func TestWalkthroughPlayerTransportPublishesOnlyOnChange(t *testing.T) {
 	tt.Advance(10 * playerPolishFrameInterval)
 	if dispatches != before {
 		t.Fatalf("steady paused ticks published transport %d times", dispatches-before)
+	}
+}
+
+// Live resolution changes and EPG guide updates must not rebuild the chrome
+// subtree or interrupt active volume/seek drags or filter/EPG typing.
+func TestWalkthroughPlayerResolutionAndEPGUpdatesDoNotInterruptDragsOrTyping(t *testing.T) {
+	a, _, tt := walkthroughPlayerApp(t)
+	a.settings.showChannelInfo = true
+	a.player.metrics = &player.StreamMetrics{Width: 1280, Height: 720, FPS: 25}
+	a.player.volumePopoverOpen = true
+	a.publishUI(changePlayerChrome)
+	tt.Frame()
+
+	// 1. Resolution change mid-volume-drag keeps volumeDragging active.
+	volInfo, ok := tt.AccessByRole(ui.RoleSlider, "音量")
+	if !ok {
+		t.Fatalf("volume slider missing: %q", tt.Texts())
+	}
+	vFrom := ui.Point{X: volInfo.Bounds.X + volInfo.Bounds.W*0.3, Y: volInfo.Bounds.Y + volInfo.Bounds.H/2}
+	vTo := ui.Point{X: volInfo.Bounds.X + volInfo.Bounds.W*0.6, Y: volInfo.Bounds.Y + volInfo.Bounds.H/2}
+	tt.PressButton(vFrom, 0, 1)
+	tt.MoveTo(vTo)
+	tt.Frame()
+	if !a.playerExtra().volumeDragging {
+		t.Fatal("volume drag did not start")
+	}
+	a.player.metrics = &player.StreamMetrics{Width: 1920, Height: 1080, FPS: 50}
+	a.publishUI(changePlayerChrome | changePlayerTransport)
+	tt.Frame()
+	if !a.playerExtra().volumeDragging {
+		t.Fatal("resolution change interrupted volume drag")
+	}
+	tt.ReleaseButton(vTo, 0)
+	tt.Frame()
+
+	// 2. Resolution change mid-seek-drag keeps seekDragging active.
+	a.player.volumePopoverOpen = false
+	a.publishUI(changePlayerChrome)
+	tt.Frame()
+	seek, ok := tt.Find("播放进度")
+	if !ok {
+		t.Fatalf("seek slider missing: %q", tt.Texts())
+	}
+	sx, sy := seek.X+seek.W/2, seek.Y+seek.H/2
+	tt.PressButton(ui.Point{X: sx, Y: sy}, 0, 1)
+	tt.MoveTo(ui.Point{X: sx + 15, Y: sy})
+	tt.Frame()
+	if !a.playerExtra().seekDragging {
+		t.Fatal("seek drag did not start")
+	}
+	a.player.metrics = &player.StreamMetrics{Width: 3840, Height: 2160, FPS: 60}
+	a.publishUI(changePlayerChrome | changePlayerTransport)
+	tt.Frame()
+	if !a.playerExtra().seekDragging {
+		t.Fatal("resolution change interrupted seek drag")
+	}
+	tt.ReleaseButton(ui.Point{X: sx + 15, Y: sy}, 0)
+	tt.Frame()
+
+	// 3. Resolution change while typing in channel filter keeps focus.
+	a.player.drawerOpen = true
+	a.player.drawerTab = 3
+	a.publishUI(changePlayerChrome)
+	tt.Frame()
+	if err := tt.Focus("筛选播放列表频道"); err != nil {
+		t.Fatalf("focus channel filter: %v", err)
+	}
+	tt.Type("cc")
+	tt.Frame()
+	a.player.metrics = &player.StreamMetrics{Width: 1280, Height: 720, FPS: 25}
+	a.publishUI(changePlayerChrome | changePlayerTransport)
+	tt.Frame()
+	if !tt.Focused("筛选播放列表频道") {
+		t.Fatal("resolution change blurred channel filter")
+	}
+	tt.Type("t")
+	tt.Frame()
+	if a.player.channelFilter != "cct" {
+		t.Fatalf("channelFilter = %q, want cct", a.player.channelFilter)
+	}
+
+	// 4. EPG program-count change while typing in EPG search keeps focus.
+	today := time.Now().Truncate(24 * time.Hour)
+	a.player.epgResult = &epg.LookupResult{Programs: []epg.Programme{
+		{Title: "Morning News", Start: today.Add(8 * time.Hour), Stop: today.Add(9 * time.Hour)},
+	}}
+	a.player.drawerTab = 1
+	a.publishUI(changePlayerChrome | changePlayerGuide)
+	tt.Frame()
+	if err := tt.Focus("搜索节目"); err != nil {
+		t.Fatalf("focus EPG search: %v", err)
+	}
+	tt.Type("News")
+	tt.Frame()
+	a.player.epgResult = &epg.LookupResult{Programs: []epg.Programme{
+		{Title: "Morning News", Start: today.Add(8 * time.Hour), Stop: today.Add(9 * time.Hour)},
+		{Title: "Evening News", Start: today.Add(18 * time.Hour), Stop: today.Add(19 * time.Hour)},
+	}}
+	a.playerExtra().guideRev++
+	a.publishUI(changePlayerGuide | changePlayerChrome)
+	tt.Frame()
+	if !tt.Focused("搜索节目") {
+		t.Fatal("guide update blurred EPG search")
+	}
+	tt.Type("!")
+	tt.Frame()
+	if a.playerExtra().epgSearchQuery != "News!" {
+		t.Fatalf("epgSearchQuery = %q, want News!", a.playerExtra().epgSearchQuery)
 	}
 }
