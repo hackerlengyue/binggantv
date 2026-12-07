@@ -1359,102 +1359,102 @@ func TestConfigAndChannelModalErrorBannersStayOutsideScrollArea(t *testing.T) {
 	cases := []struct {
 		name      string
 		footerLbl string
-		render    func(a *app, c *ui.Context)
+		render    func(a *app)
 	}{
 		{
 			name:      "add-remote",
 			footerLbl: "保存",
-			render: func(a *app, c *ui.Context) {
+			render: func(a *app) {
 				a.addModalOpen = true
 				a.addTabIndex = 0
 				a.formError = errMsg
-				a.renderAddConfigModal(c)
+				a.renderAddConfigModal()
 			},
 		},
 		{
 			name:      "add-blank",
 			footerLbl: "创建",
-			render: func(a *app, c *ui.Context) {
+			render: func(a *app) {
 				a.addModalOpen = true
 				a.addTabIndex = 2
 				a.formError = errMsg
-				a.renderAddConfigModal(c)
+				a.renderAddConfigModal()
 			},
 		},
 		{
 			name:      "add-merge",
 			footerLbl: "保存",
-			render: func(a *app, c *ui.Context) {
+			render: func(a *app) {
 				a.addModalOpen = true
 				a.addTabIndex = 3
 				a.formError = errMsg
-				a.renderAddConfigModal(c)
+				a.renderAddConfigModal()
 			},
 		},
 		{
 			name:      "add-xtream",
 			footerLbl: "保存",
-			render: func(a *app, c *ui.Context) {
+			render: func(a *app) {
 				a.addModalOpen = true
 				a.addTabIndex = 4
 				a.formError = errMsg
-				a.renderAddConfigModal(c)
+				a.renderAddConfigModal()
 			},
 		},
 		{
 			name:      "add-stalker",
 			footerLbl: "保存",
-			render: func(a *app, c *ui.Context) {
+			render: func(a *app) {
 				a.addModalOpen = true
 				a.addTabIndex = 5
 				a.formError = errMsg
-				a.renderAddConfigModal(c)
+				a.renderAddConfigModal()
 			},
 		},
 		{
 			name:      "edit-config",
 			footerLbl: "保存修改",
-			render: func(a *app, c *ui.Context) {
+			render: func(a *app) {
 				a.editCfgModalOpen = true
 				a.editCfgType = model.ConfigTypeRemote
 				a.editCfgTitle = "Demo"
 				a.editCfgURL = "https://example.com/list.m3u"
 				a.editCfgError = errMsg
-				a.renderEditConfigModal(c)
+				a.renderEditConfigModal()
 			},
 		},
 		{
 			name:      "add-channel-single",
 			footerLbl: "保存频道",
-			render: func(a *app, c *ui.Context) {
+			render: func(a *app) {
 				a.channelModalOpen = true
 				a.channelModalCfgID = a.activeConfigID
 				a.channelModalTab = 0
 				a.channelFormError = errMsg
-				a.renderAddChannelModal(c)
+				a.renderAddChannelModal()
 			},
 		},
 		{
 			name:      "add-channel-fusion",
 			footerLbl: "保存融合频道",
-			render: func(a *app, c *ui.Context) {
+			render: func(a *app) {
 				a.channelModalOpen = true
 				a.channelModalCfgID = a.activeConfigID
 				a.channelModalTab = 2
 				a.channelFormError = errMsg
-				a.renderAddChannelModal(c)
+				a.renderAddChannelModal()
 			},
 		},
 		{
 			name:      "edit-channel",
 			footerLbl: "保存修改",
-			render: func(a *app, c *ui.Context) {
+			render: func(a *app) {
 				a.editChModalOpen = true
 				a.editChCfgID = a.activeConfigID
 				a.editChName = "CCTV-1"
 				a.editChURL = "http://example.com/live.m3u8"
 				a.editChError = errMsg
-				a.renderEditChannelModal(c)
+				a.renderEditChannelModal()
 			},
 		},
 	}
@@ -1462,12 +1462,12 @@ func TestConfigAndChannelModalErrorBannersStayOutsideScrollArea(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			a := newApp()
-			tt := ui.NewTester(func(c *ui.Context) {
-				tc.render(a, c)
+			tt := newUITester(t, func() {
+				tc.render(a)
 			}, 720, 380)
 			tt.Frame()
 			// Scroll aggressively down in the modal body; pinned alert and footer must remain visible.
-			tt.Scroll(360, 200, 0, -1200)
+			tt.Scroll(ui.Point{X: 360, Y: 200}, 0, -1200)
 			tt.Frame()
 			if !tt.HasText(errMsg) {
 				t.Fatalf("%s: error alert %q not visible after scrolling", tc.name, errMsg)
@@ -1586,7 +1586,7 @@ func TestEditChannelTVGShiftValidationAndPersistence(t *testing.T) {
 	}
 
 	// Render modal and confirm the EPG 时区偏移 (tvg-shift) field is present.
-	tt := ui.NewTester(a.view, fallbackWindowWidth, fallbackWindowHeight)
+	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 	tt.Frame()
 	if _, ok := tt.Find("EPG 时区偏移 (tvg-shift)"); !ok {
 		t.Fatalf("missing EPG 时区偏移 (tvg-shift) field in modal; texts=%q", tt.Texts())
