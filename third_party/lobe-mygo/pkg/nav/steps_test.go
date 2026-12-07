@@ -3,22 +3,26 @@ package nav
 import (
 	"testing"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
 
-func stepsTester(p StepsProps) *ui.Tester {
+func stepsTester(t *testing.T, p StepsProps) *ui.Tester {
+	t.Helper()
 	p.Items = []StepItem{{Title: "Account"}, {Title: "Profile", Description: "Name and avatar"}, {Title: "Done"}}
-	return ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Column(c).Padding(20).Width(500).Children(func() { Steps(c, p) })
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20), s.Width(500)).Children(func() { Steps(p) })
 	}, 540, 200)
+	tt.Frame()
+	return tt
 }
 
 func TestStepsStatuses(t *testing.T) {
 	tk := theme.Light()
-	tt := stepsTester(StepsProps{Current: 1})
+	tt := stepsTester(t, StepsProps{Current: 1})
 	if tt.HasText("1") || !tt.HasText("2") || !tt.HasText("3") {
 		t.Errorf("texts %q: want a check for the finished first step and numbers after", tt.Texts())
 	}
@@ -42,7 +46,7 @@ func TestStepsStatuses(t *testing.T) {
 }
 
 func TestStepsVertical(t *testing.T) {
-	tt := stepsTester(StepsProps{Current: 2, Vertical: true})
+	tt := stepsTester(t, StepsProps{Current: 2, Vertical: true})
 	a, _ := tt.Find("Account")
 	p, _ := tt.Find("Profile")
 	d, _ := tt.Find("Name and avatar")
@@ -52,15 +56,16 @@ func TestStepsVertical(t *testing.T) {
 }
 
 func TestVerticalNavLeavesNoStrayElement(t *testing.T) {
-	sel := 0
-	tt := ui.NewTester(func(c *ui.Context) {
-		theme.Apply(c)
-		ui.Row(c).Gap(16).Children(func() {
-			Steps(c, StepsProps{Vertical: true, Items: []StepItem{{Title: "One"}}})
-			Tabs(c, &sel, TabsProps{Vertical: true, Items: []TabItem{{Label: "Tab"}}}, nil)
-			ui.Box(c).Size(10, 10).Label("End")
+	sel := ui.NewSignal(0)
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Row().Style(s.Gap(16)).Children(func() {
+			Steps(StepsProps{Vertical: true, Items: []StepItem{{Title: "One"}}})
+			Tabs(sel, TabsProps{Vertical: true, Items: []TabItem{{Label: "Tab"}}}, nil)
+			ui.Box().Style(s.Width(10), s.Height(10)).Label("End")
 		})
 	}, 400, 100)
+	tt.Frame()
 	one, _ := tt.Find("One")
 	tab := tabBox(t, tt, "Tab")
 	end, _ := tt.Find("End")
@@ -74,17 +79,19 @@ func TestVerticalNavLeavesNoStrayElement(t *testing.T) {
 
 func TestCurrentStepLabelTakesPrimaryForeground(t *testing.T) {
 	light, dark := *theme.Light(), *theme.Dark()
-	light.Primary, dark.Primary = ui.Hex("#0559ff"), ui.Hex("#1e61e6")
+	light.Primary, dark.Primary = s.Hex("#0559ff"), s.Hex("#1e61e6")
 	light.PrimaryForeground, dark.PrimaryForeground = light.TextLightSolid, dark.TextLightSolid
 	cfg := theme.NewConfig(light, dark)
-	tt := ui.NewTester(func(c *ui.Context) {
-		cfg.Apply(c)
-		ui.Column(c).Padding(20).Width(500).Children(func() {
-			Steps(c, StepsProps{Current: 1, Items: []StepItem{{Title: "Account"}, {Title: "Profile"}, {Title: "Done"}}})
+	tt := testkit.NewTester(t, func() {
+		cfg.Apply()
+		ui.Column().Style(s.Padding(20), s.Width(500)).Children(func() {
+			Steps(StepsProps{Current: 1, Items: []StepItem{{Title: "Account"}, {Title: "Profile"}, {Title: "Done"}}})
 		})
 	}, 540, 200)
+	tt.Frame()
 	for _, isDark := range []bool{false, true} {
 		tt.SetDark(isDark)
+		tt.Frame()
 		want := cfg.Tokens(isDark)
 		r, ok := tt.Find("2")
 		if !ok {

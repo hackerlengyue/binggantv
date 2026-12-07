@@ -1,6 +1,7 @@
 package nav
 
 import (
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/display"
@@ -32,111 +33,184 @@ type BurgerProps struct {
 
 // Burger is a mobile header's menu button: it opens a drawer of rows from the top while *opened
 // is true and turns into a close button.
-func Burger(c *ui.Context, opened *bool, p BurgerProps) ui.Element {
-	tk := theme.TokensOf(c)
+func Burger(opened *ui.Signal[bool], p BurgerProps) ui.Element {
 	header := p.HeaderHeight
 	if header <= 0 {
 		header = 64
 	}
-	icon, label := lucide.Menu(), l10n.Text(c, "menuOpen")
-	if *opened {
-		icon, label = lucide.X(), l10n.Text(c, "menuClose")
-	}
-	toggle := action.ActionIcon(c, icon, action.ActionIconProps{Size: p.Size, Variant: p.Variant}).Label(label)
-	if toggle.Clicked() {
-		*opened = !*opened
-	}
-	burgerPanel(c, tk, toggle, opened, header, p)
+	toggle := action.ActionIcon(lucide.Menu(), action.ActionIconProps{
+		Size:    p.Size,
+		Variant: p.Variant,
+		TitleText: func() string {
+			if opened.Get() {
+				return l10n.Text("menuClose")
+			}
+			return l10n.Text("menuOpen")
+		},
+		IconSource: func() *ui.SVG {
+			if opened.Get() {
+				return lucide.X()
+			}
+			return lucide.Menu()
+		},
+	})
+	toggle.OnClick(func() { opened.Set(!opened.Peek()) })
+	burgerPanel(opened, header, p)
 	return toggle
 }
 
-func burgerRow(c *ui.Context, tk *theme.Tokens, it display.ListItem, current, large bool) ui.Element {
-	b := ui.ButtonBase(c).Label(it.Label).Row().AlignItems(ui.Center).Justify(ui.Start).AlignSelf(ui.Stretch).Disabled(it.Disabled).Cursor(ui.CursorPointer)
-	if it.Disabled {
-		b.Opacity(0.5).Cursor(ui.CursorNotAllowed)
-	}
-	hovered := b.Hovered() && !it.Disabled
+func burgerRow(key int, it display.ListItem, current, large bool) ui.Element {
+	b := ui.ButtonBase()
+	b.Key(key)
+	b.Label(it.Label)
+	b.Disabled(it.Disabled)
+	b.Style(
+		s.Direction(s.Horizontal),
+		s.Align(s.Center),
+		s.Justify(s.Start),
+		s.AlignSelf(s.Stretch),
+		s.Cursor(s.CursorPointer),
+		s.Disabled(s.Opacity(0.5), s.Cursor(s.CursorNotAllowed)),
+	)
 	if large {
-		fg := tk.TextQuaternary
-		if current || hovered {
-			fg = tk.Text
-		}
-		b.MinHeight(48).PaddingX(8).Radius(12).FontSize(32).FontWeight(600).LineHeight(1.15).TextColor(fg)
-		if hovered && !current {
-			b.Background(tk.FillTertiary)
-		}
-		return b.Children(func() { ui.Text(c, it.Label) })
+		b.Style(
+			s.MinHeight(48),
+			s.PaddingX(8),
+			s.Radius(12),
+			s.FontSize(32),
+			s.FontWeight(s.Semibold),
+			s.LineHeight(1.15),
+			theme.Style(func(tk *theme.Tokens) s.Attr {
+				if current {
+					return s.TextColor(tk.Text)
+				}
+				if it.Disabled {
+					return s.TextColor(tk.TextQuaternary)
+				}
+				return s.Of(
+					s.TextColor(tk.TextQuaternary),
+					s.Hover(s.TextColor(tk.Text), s.Background(tk.FillTertiary)),
+				)
+			}),
+		)
+		b.Children(func() { ui.Text(it.Label) })
+		return b
 	}
-	b.Height(52).Gap(14).PaddingX(16).Radius(999).FontSize(17).TextColor(tk.Text)
-	switch {
-	case current:
-		b.Background(tk.Text).TextColor(tk.BgContainer).FontWeight(600)
-	case hovered:
-		b.Background(tk.FillTertiary)
-	}
-	return b.Children(func() {
+	b.Style(
+		s.Height(52),
+		s.Gap(14),
+		s.PaddingX(16),
+		s.Radius(999),
+		s.FontSize(17),
+		theme.Style(func(tk *theme.Tokens) s.Attr {
+			if current {
+				return s.Of(
+					s.Background(tk.Text),
+					s.TextColor(tk.BgContainer),
+					s.FontWeight(s.Semibold),
+				)
+			}
+			if it.Disabled {
+				return s.TextColor(tk.Text)
+			}
+			return s.Of(
+				s.TextColor(tk.Text),
+				s.Hover(s.Background(tk.FillTertiary)),
+			)
+		}),
+	)
+	b.Children(func() {
 		if it.Icon != nil {
-			ui.Icon(c, it.Icon).FontSize(20)
+			ui.Icon(it.Icon).Style(s.FontSize(20))
 		}
-		ui.Text(c, it.Label).SingleLine()
+		ui.Text(it.Label).Style(s.SingleLine(true))
 	})
+	return b
 }
 
-func burgerPanel(c *ui.Context, tk *theme.Tokens, anchor ui.Element, opened *bool, header float32, p BurgerProps) {
-	slide, fade := motion.Drawer(motion.Top), motion.Backdrop()
-	target, anim := float32(0), ui.Animation{Duration: slide.ExitDuration, Ease: slide.ExitEase}
-	if *opened {
-		target, anim = 1, ui.Animation{Duration: slide.Duration, Ease: slide.Ease}
-	}
-	shown := anchor.AnimateTo("burger", target, anim)
-	dim := anchor.AnimateTo("burger-dim", target, ui.Animation{Duration: fade.Duration, Ease: fade.Ease})
-	if !*opened && shown <= 0 && dim <= 0 {
-		return
-	}
-	top := header
-	if p.Fullscreen {
-		top = 0
-	}
-	ui.Overlay(c, func() {
-		ui.Box(c).Absolute().Left(0).Right(0).Top(top).Bottom(0).Background(tk.BgMask.Alpha(dim))
-		frame := ui.Box(c).Absolute().Left(0).Right(0).Top(top).Bottom(0).Clip()
-		frame.Children(func() {
-			panel := ui.Column(c).Fill().Background(tk.BgContainer).TextColor(tk.Text).TranslatePercent(0, -100*(1-shown))
-			if panel.OverlayShortcut(0, ui.KeyEscape) {
-				*opened = false
-			}
-			if !p.Fullscreen {
-				panel.Padding(8, 12)
-			}
-			panel.Children(func() { burgerContent(c, tk, opened, header, p) })
+func burgerPanel(opened *ui.Signal[bool], header float32, p BurgerProps) {
+	slide := motion.Drawer(motion.Top)
+	fade := motion.Backdrop()
+	ui.Show(opened.Get, func() {
+		top := header
+		if p.Fullscreen {
+			top = 0
+		}
+		ui.Overlay(func() {
+			ui.Box().Style(
+				s.Position(s.Absolute),
+				s.Left(0), s.Right(0), s.Top(top), s.Bottom(0),
+				ui.Animate(&ui.Transition{
+					Animation:    fade.Animation,
+					ExitDuration: fade.ExitDuration,
+					ExitEase:     fade.ExitEase,
+					Opacity:      true,
+				}),
+				s.Enter(s.Opacity(0)),
+				s.Exit(s.Opacity(0)),
+				theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgMask) }),
+			)
+			frame := ui.Box().Style(
+				s.Position(s.Absolute),
+				s.Left(0), s.Right(0), s.Top(top), s.Bottom(0),
+				s.Overflow(s.Clip),
+			)
+			frame.Children(func() {
+				panel := ui.Column().Style(
+					s.Width(s.Fill), s.Height(s.Fill),
+					slide.Attr(),
+					theme.Style(func(tk *theme.Tokens) s.Attr {
+						return s.Of(s.Background(tk.BgContainer), s.TextColor(tk.Text))
+					}),
+				)
+				panel.OverlayShortcut(0, ui.KeyEscape, func() { opened.Set(false) })
+				if !p.Fullscreen {
+					panel.Style(s.Padding(8, 12))
+				}
+				panel.Children(func() { burgerContent(opened, header, p) })
+			})
 		})
 	})
 }
 
-func burgerContent(c *ui.Context, tk *theme.Tokens, opened *bool, header float32, p BurgerProps) {
+func burgerContent(opened *ui.Signal[bool], header float32, p BurgerProps) {
 	if p.Fullscreen {
-		ui.Row(c).Height(header).PaddingX(12).AlignItems(ui.Center).Justify(ui.End).Shrink(0).Children(func() {
-			if action.ActionIcon(c, lucide.X(), action.ActionIconProps{Size: p.Size}).Label(l10n.Text(c, "menuClose")).Clicked() {
-				*opened = false
-			}
+		ui.Row().Style(
+			s.Height(header),
+			s.PaddingX(12),
+			s.Align(s.Center),
+			s.Justify(s.End),
+			s.NoShrink(true),
+		).Children(func() {
+			closeButton := action.ActionIcon(lucide.X(), action.ActionIconProps{
+				Size:      p.Size,
+				TitleText: func() string { return l10n.Text("menuClose") },
+			})
+			closeButton.OnClick(func() { opened.Set(false) })
 		})
 	}
 	for i, it := range p.Items {
 		if it.Divider {
 			if !p.Fullscreen {
-				ui.Box(c.Key(i)).Height(1).Margin(4, 16).AlignSelf(ui.Stretch).Background(tk.Split)
+				ui.Box().Key(i).Style(
+					s.Height(1),
+					s.Margin(4, 16),
+					s.AlignSelf(s.Stretch),
+					theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.Split) }),
+				)
 			}
 			continue
 		}
-		if burgerRow(c.Key(i), tk, it, it.Key == p.Active, p.Fullscreen).Clicked() {
+		row := burgerRow(i, it, it.Key == p.Active, p.Fullscreen)
+		row.OnClick(func() {
 			if p.OnSelect != nil {
 				p.OnSelect(it.Key)
 			}
-			*opened = false
-		}
+			opened.Set(false)
+		})
 	}
 	if p.Fullscreen && p.Footer != nil {
-		ui.Spacer(c)
-		ui.Row(c).Padding(20).Gap(8).Children(p.Footer)
+		ui.Spacer()
+		ui.Row().Style(s.Padding(20), s.Gap(8)).Children(p.Footer)
 	}
 }

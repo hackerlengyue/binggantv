@@ -3,6 +3,7 @@ package nav
 import (
 	"strconv"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/lucide"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
@@ -57,69 +58,80 @@ func stepStatus(i, current int, it StepItem) StepStatus {
 
 // Steps shows the steps of a process, numbered circles linked by connectors that turn primary
 // after the steps finished.
-func Steps(c *ui.Context, p StepsProps) ui.Element {
-	tk := theme.TokensOf(c)
+func Steps(p StepsProps) ui.Element {
 	var root ui.Element
 	if p.Vertical {
-		root = ui.Column(c).AlignSelf(ui.Stretch)
+		root = ui.Column().Style(s.AlignSelf(s.Stretch))
 	} else {
-		root = ui.Row(c).Gap(8).AlignItems(ui.Center).AlignSelf(ui.Stretch)
+		root = ui.Row().Style(s.Gap(8), s.Align(s.Center), s.AlignSelf(s.Stretch))
 	}
 	root.Children(func() {
 		for i, it := range p.Items {
 			status := stepStatus(i, p.Current, it)
 			last := i == len(p.Items)-1
-			item := ui.Row(c.Key(i)).Gap(8).AlignItems(ui.Center).MinWidth(0)
+			item := ui.Row().Key(i).Style(s.Gap(8), s.Align(s.Center), s.MinWidth(0))
 			if p.Vertical {
-				item.Gap(12).AlignItems(ui.Start)
+				item.Style(s.Gap(12), s.Align(s.Start))
 				if !last {
-					item.Padding(0, 0, 18, 0)
+					item.Style(s.Padding(0, 0, 18, 0))
 				}
 			} else if !last {
-				item.Grow(1).Basis(0)
+				item.Style(s.Grow(1), s.Basis(0))
 			}
 			item.Children(func() {
-				stepIndicator(c, tk, i, it, status, p.Dot)
+				stepIndicator(i, it, status, p.Dot)
 				if it.Title != "" || it.Description != "" {
-					body := ui.Column(c).Gap(2).MinWidth(0)
+					body := ui.Column().Style(s.Gap(2), s.MinWidth(0))
 					if p.Vertical {
-						body.Grow(1)
+						body.Style(s.Grow(1))
 					}
 					body.Children(func() {
 						if it.Title != "" {
-							title := ui.Text(c, it.Title).FontSize(14).LineHeight(22.0 / 14)
-							switch status {
-							case StepError:
-								title.TextColor(tk.Error)
-							case StepWait:
-								title.TextColor(tk.TextDescription)
-							case StepProcess:
-								title.TextColor(tk.Text).FontWeight(500)
-							default:
-								title.TextColor(tk.Text)
-							}
+							title := ui.Text(it.Title).Style(
+								s.FontSize(14),
+								s.LineHeight(22.0/14),
+								theme.Style(func(tk *theme.Tokens) s.Attr {
+									switch status {
+									case StepError:
+										return s.TextColor(tk.Error)
+									case StepWait:
+										return s.TextColor(tk.TextDescription)
+									case StepProcess:
+										return s.Of(s.TextColor(tk.Text), s.FontWeight(s.Medium))
+									}
+									return s.TextColor(tk.Text)
+								}),
+							)
 							if !p.Vertical {
-								title.SingleLine()
+								title.Style(s.SingleLine(true))
 							}
 						}
 						if it.Description != "" {
-							ui.Text(c, it.Description).FontSize(13).LineHeight(1.5).TextColor(tk.TextSecondary)
+							ui.Text(it.Description).Style(
+								s.FontSize(13),
+								s.LineHeight(1.5),
+								theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextSecondary) }),
+							)
 						}
 					})
 				}
 				if !last {
-					line := tk.BorderSecondary
-					if status == StepFinish {
-						line = tk.Primary
+					line := func(tk *theme.Tokens) s.Color {
+						if status == StepFinish {
+							return tk.Primary
+						}
+						return tk.BorderSecondary
 					}
-					conn := ui.Box(c).Background(line)
+					conn := ui.Box().Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+						return s.Background(line(tk))
+					}))
 					switch {
 					case p.Vertical && p.Dot:
-						conn.Absolute().Top(20).Bottom(4).Left(3).Width(1)
+						conn.Style(s.Position(s.Absolute), s.Top(20), s.Bottom(4), s.Left(3), s.Width(1))
 					case p.Vertical:
-						conn.Absolute().Top(26).Bottom(4).Left(11).Width(1)
+						conn.Style(s.Position(s.Absolute), s.Top(26), s.Bottom(4), s.Left(11), s.Width(1))
 					default:
-						conn.Height(1).Grow(1).MinWidth(16)
+						conn.Style(s.Height(1), s.Grow(1), s.MinWidth(16))
 					}
 				}
 			})
@@ -128,37 +140,53 @@ func Steps(c *ui.Context, p StepsProps) ui.Element {
 	return root
 }
 
-func stepIndicator(c *ui.Context, tk *theme.Tokens, i int, it StepItem, status StepStatus, dot bool) {
+func stepIndicator(key int, it StepItem, status StepStatus, dot bool) {
 	if dot {
-		bg := tk.TextQuaternary
-		if status == StepProcess || status == StepFinish {
-			bg = tk.Primary
+		bg := func(tk *theme.Tokens) s.Color {
+			if status == StepProcess || status == StepFinish {
+				return tk.Primary
+			}
+			return tk.TextQuaternary
 		}
-		ui.Box(c).Size(7, 7).Radius(3.5).Shrink(0).Background(bg).Margin(8, 0, 0, 0)
+		ui.Box().Key(key).Style(
+			s.Width(7), s.Height(7), s.Radius(3.5), s.NoShrink(true), s.Margin(8, 0, 0, 0),
+			theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(bg(tk)) }),
+		)
 		return
 	}
-	border, fg := tk.Border, tk.TextDescription
-	ind := ui.Row(c).Size(22, 22).Radius(11).Shrink(0).Justify(ui.Center).AlignItems(ui.Center).
-		FontSize(12).FontWeight(500)
-	switch status {
-	case StepError:
-		border, fg = tk.Error, tk.Error
-	case StepFinish:
-		border, fg = tk.Primary, tk.Primary
-	case StepProcess:
-		border, fg = tk.Primary, tk.PrimaryForeground
-		ind.Background(tk.Primary)
-	case stepGuide:
-		fg = tk.TextSecondary
-	}
-	ind.Border(1, border).TextColor(fg).Children(func() {
+	ind := ui.Row().Key(key).Style(
+		s.Width(22), s.Height(22), s.Radius(11), s.NoShrink(true),
+		s.Justify(s.Center), s.Align(s.Center),
+		s.FontSize(12), s.FontWeight(s.Medium),
+		theme.Style(func(tk *theme.Tokens) s.Attr {
+			border, fg := tk.Border, tk.TextDescription
+			attrs := []s.Attr{}
+			switch status {
+			case StepError:
+				border, fg = tk.Error, tk.Error
+			case StepFinish:
+				border, fg = tk.Primary, tk.Primary
+			case StepProcess:
+				border, fg = tk.Primary, tk.PrimaryForeground
+				attrs = append(attrs, s.Background(tk.Primary))
+			case stepGuide:
+				fg = tk.TextSecondary
+			}
+			return s.Of(append(attrs,
+				s.BorderWidth(1),
+				s.BorderColor(border),
+				s.TextColor(fg),
+			)...)
+		}),
+	)
+	ind.Children(func() {
 		switch {
 		case it.Icon != nil:
-			ui.Icon(c, it.Icon).FontSize(12)
+			ui.Icon(it.Icon).Style(s.FontSize(12))
 		case status == StepFinish:
-			ui.Icon(c, lucide.Check()).FontSize(12)
+			ui.Icon(lucide.Check()).Style(s.FontSize(12))
 		default:
-			ui.Text(c, strconv.Itoa(i+1)).FontFeatures("tnum")
+			ui.Text(strconv.Itoa(key + 1)).Style(s.FontFeatures("tnum"))
 		}
 	})
 }
