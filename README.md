@@ -5,7 +5,7 @@
   <p>跨平台桌面 IPTV 播放器 · 多源管理 · 实时字幕 · 投屏与分屏</p>
   <p>
     <a href="https://github.com/hackerlengyue/binggantv/actions/workflows/ci.yml"><img src="https://github.com/hackerlengyue/binggantv/actions/workflows/ci.yml/badge.svg" alt="自动构建" /></a>
-    <img src="https://img.shields.io/badge/version-0.1.6-f2b9c7?style=flat-square" alt="版本 0.1.6" />
+    <img src="https://img.shields.io/badge/version-0.1.7-f2b9c7?style=flat-square" alt="版本 0.1.7" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square" alt="许可 GPL-3.0" /></a>
     <img src="https://img.shields.io/badge/Go-1.27.4-00ADD8?style=flat-square" alt="Go 1.27.4" />
     <img src="https://img.shields.io/badge/MyGo-0.10.0-252525?style=flat-square" alt="MyGo 0.10.0" />
