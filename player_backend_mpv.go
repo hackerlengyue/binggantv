@@ -179,9 +179,11 @@ func (surf *mpvNativeSurface) Render(key string, aspect func() int) {
 	if aspect != nil {
 		ui.Watch(aspect, func(aspectIdx, _ int) {
 			surf.drawAspect.Store(int64(aspectIdx))
-			if surf.applyAspect(aspectIdx) {
-				el.Repaint()
-			}
+			surf.applyAspect(aspectIdx)
+			// The frame is retained: a paused libmpv keeps the last bitmap, so
+			// the aspect change must repaint it even when the backend reports
+			// no new frame.
+			el.Repaint()
 		})
 	}
 	// The layout size, not the window, is the libmpv Fill-mode render target.
@@ -355,11 +357,14 @@ func (s *mpvNativeSurface) SetAspectMode(mode int) {
 		return
 	}
 	s.aspectMu.Lock()
-	defer s.aspectMu.Unlock()
 	s.drawAspect.Store(int64(mode))
 	s.backend.SetAspectMode(mode)
 	s.aspectSet = true
 	s.lastAspectIdx = mode
+	s.aspectMu.Unlock()
+	// A paused libmpv has no new frame to deliver: coalesce an explicit
+	// repaint of the retained mount so the new framing shows immediately.
+	s.notifyFrame()
 }
 
 func (s *mpvNativeSurface) SetAudioDelayMs(ms int) {

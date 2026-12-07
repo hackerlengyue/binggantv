@@ -47,6 +47,11 @@ import (
 // without polling when they are idle.
 const playerPolishFrameInterval = 16 * time.Millisecond
 
+// playerIdleFrameInterval is the relaxed frame-clock cadence used when playback
+// is steady and nothing on screen animates: watchdogs, the guide clock and the
+// sleep timer stay responsive without a 16 ms timer spinning on a paused player.
+const playerIdleFrameInterval = 200 * time.Millisecond
+
 // playerControlsFadeDuration is the HUD / dock fade duration. It is short
 // enough to feel instant but long enough to read as motion rather than a cut.
 const playerControlsFadeDuration = 180 * time.Millisecond
@@ -1261,6 +1266,9 @@ func (a *app) renderPlayerVideoAdjustCard(dockSideInset, barH float32, tr func(s
 						})
 						transform := player.NormalizeVideoTransform(a.player.videoTransform)
 						zoom := ui.NewSignal(transform.Zoom)
+						rotSig := ui.NewSignal(transform.RotateDeg != 0)
+						flipHSig := ui.NewSignal(transform.FlipH)
+						flipVSig := ui.NewSignal(transform.FlipV)
 						playerPolishGlassSlider("pw-adjust-zoom", zoom, 0.5, 3.0, tr("缩放"), func() {
 							next := player.NormalizeVideoTransform(a.player.videoTransform)
 							next.Zoom = min(3.0, max(0.5, zoom.Peek()))
@@ -1272,50 +1280,65 @@ func (a *app) renderPlayerVideoAdjustCard(dockSideInset, barH float32, tr func(s
 								return fmt.Sprintf("%d%%", int(math.Round(zoom.Get()*100)))
 							}).Style(s.FontSize(10.5), s.Font("monospace"), s.TextColor(s.RGBA(255, 255, 255, 0.78)), s.Grow(1), s.TextAlign(s.End), s.SingleLine(true))
 						})
-						applyColorSlider := func(key, label string, value *int) {
-							sig := ui.NewSignal(float64(*value))
+						// Each color slider keeps its own value signal, and every
+						// label binds it: a drag repaints the readout in place,
+						// and 重置全部 pushes the neutral values back into both
+						// the sliders and their labels.
+						applyColorSlider := func(key, label string, get func() int, set func(*player.VideoColor, int)) *ui.Signal[float64] {
+							sig := ui.NewSignal(float64(get()))
 							playerPolishGlassSlider(key, sig, -100, 100, tr(label), func() {
 								color := player.ClampVideoColor(a.player.videoColor)
-								*value = max(-100, min(100, int(math.Round(sig.Peek()))))
-								switch key {
-								case "pw-adjust-brightness":
-									color.Brightness = *value
-								case "pw-adjust-contrast":
-									color.Contrast = *value
-								case "pw-adjust-saturation":
-									color.Saturation = *value
-								}
+								set(&color, max(-100, min(100, int(math.Round(sig.Peek())))))
 								a.applyPlayerVideoColor(color)
 							})
 							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center)).Children(func() {
 								ui.Text(tr(label)).Style(s.FontSize(10.5), s.TextColor(s.RGBA(255, 255, 255, 0.62)), s.NoShrink(true))
 								ui.Text(func() string {
-									return i18n.IsolateDisplayLTR(i18n.ResolveLanguage(a.settings.language), fmt.Sprintf("%+d", *value))
+									return i18n.IsolateDisplayLTR(i18n.ResolveLanguage(a.settings.language), fmt.Sprintf("%+d", int(math.Round(sig.Get()))))
 								}).Style(s.FontSize(10.5), s.Font("monospace"), s.TextColor(s.RGBA(255, 255, 255, 0.78)), s.Grow(1), s.TextAlign(s.End), s.SingleLine(true))
 							})
+							return sig
 						}
-						applyColorSlider("pw-adjust-brightness", "亮度", &a.player.videoColor.Brightness)
-						applyColorSlider("pw-adjust-contrast", "对比度", &a.player.videoColor.Contrast)
-						applyColorSlider("pw-adjust-saturation", "饱和度", &a.player.videoColor.Saturation)
+						brightSig := applyColorSlider("pw-adjust-brightness", "亮度",
+							func() int { return a.player.videoColor.Brightness },
+							func(c *player.VideoColor, v int) { c.Brightness = v })
+						contrastSig := applyColorSlider("pw-adjust-contrast", "对比度",
+							func() int { return a.player.videoColor.Contrast },
+							func(c *player.VideoColor, v int) { c.Contrast = v })
+						satSig := applyColorSlider("pw-adjust-saturation", "饱和度",
+							func() int { return a.player.videoColor.Saturation },
+							func(c *player.VideoColor, v int) { c.Saturation = v })
 						ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6)).Children(func() {
-							playerCinemaActionPill(tr("旋转 90°"), transform.RotateDeg != 0, func() {
+							playerCinemaTogglePill(tr("旋转 90°"), func() bool { return rotSig.Get() }, func() {
 								next := player.NormalizeVideoTransform(a.player.videoTransform)
 								next.RotateDeg = (next.RotateDeg + 90) % 360
 								a.applyPlayerVideoTransform(next)
-							}).Style(s.Padding(6, 10))
-							playerCinemaActionPill(tr("水平翻转"), transform.FlipH, func() {
+								rotSig.Set(next.RotateDeg != 0)
+							})
+							playerCinemaTogglePill(tr("水平翻转"), func() bool { return flipHSig.Get() }, func() {
 								next := player.NormalizeVideoTransform(a.player.videoTransform)
 								next.FlipH = !next.FlipH
 								a.applyPlayerVideoTransform(next)
-							}).Style(s.Padding(6, 10))
-							playerCinemaActionPill(tr("垂直翻转"), transform.FlipV, func() {
+								flipHSig.Set(next.FlipH)
+							})
+							playerCinemaTogglePill(tr("垂直翻转"), func() bool { return flipVSig.Get() }, func() {
 								next := player.NormalizeVideoTransform(a.player.videoTransform)
 								next.FlipV = !next.FlipV
 								a.applyPlayerVideoTransform(next)
-							}).Style(s.Padding(6, 10))
+								flipVSig.Set(next.FlipV)
+							})
 						})
 						playerCinemaActionPill(tr("重置全部"), false, func() {
 							a.resetPlayerPictureAdjustments()
+							next := player.NormalizeVideoTransform(a.player.videoTransform)
+							zoom.Set(next.Zoom)
+							rotSig.Set(next.RotateDeg != 0)
+							flipHSig.Set(next.FlipH)
+							flipVSig.Set(next.FlipV)
+							color := player.ClampVideoColor(a.player.videoColor)
+							brightSig.Set(float64(color.Brightness))
+							contrastSig.Set(float64(color.Contrast))
+							satSig.Set(float64(color.Saturation))
 						})
 					})
 			}).Key("pw-video-adjust-scroll").Style(s.Width(s.Fill)).Style(s.MaxHeight(max(120, winSize.Height-barH-84)))

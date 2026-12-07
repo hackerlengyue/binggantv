@@ -362,6 +362,17 @@ type playerExtraState struct {
 	// the calibration card and the Info drawer. Cleared on channel switch and
 	// whenever the fusion engine goes away.
 	fusionDriftMs int
+	// FusionSync calibration overlay bindings: the draft offset, the measured
+	// drift and the save error render through these so a -100/+100/归零 click or
+	// an arrow key updates the card in place.
+	fusionCalDraftSig *ui.Signal[int]
+	fusionDriftSig    *ui.Signal[int]
+	fusionCalErrSig   *ui.Signal[string]
+	// playerCompanionTelemetry/companionRev feed the Info and Cast companion
+	// bodies: the revision advances whenever their snapshot changes.
+	companionTelemetry playerCompanionTelemetry
+	companionRev       uint64
+	companionRevSig    *ui.Signal[uint64]
 
 	// Seek drag state: the slider owns the progress value while the pointer is
 	// down, live seeks are throttled, and the final target commits on release.
@@ -9069,6 +9080,7 @@ func (a *app) saveFusionCalibrationOffset() error {
 	if err != nil {
 		ex.fusionCalSaveErr = a.trPlayer("保存失败：") + err.Error()
 	}
+	a.syncFusionCalSignals()
 	return err
 }
 
@@ -9192,6 +9204,7 @@ func (a *app) openFusionCalibration() {
 	ex.fusionCalHoldAt = time.Time{}
 	ex.fusionCalHoldLast = time.Time{}
 	ex.fusionCalHoldDir = 0
+	a.syncFusionCalSignals()
 	a.notePlayerInteraction()
 }
 
@@ -9229,6 +9242,7 @@ func (a *app) applyFusionCalibrationStep(delta int, now time.Time) {
 		a.player.audioOffsetM = ex.fusionCalDraftMs
 		a.applyPlayerAudioOffset(true)
 	}
+	a.syncFusionCalSignals()
 }
 
 // applyPlayerAudioOffset updates the active playback or reopens it when the
@@ -9259,6 +9273,7 @@ func (a *app) saveFusionCalibrationOverlay() {
 	ex.fusionCalHoldAt = time.Time{}
 	ex.fusionCalHoldLast = time.Time{}
 	ex.fusionCalHoldDir = 0
+	a.syncFusionCalSignals()
 	a.applyPlayerAudioOffset(true)
 }
 
@@ -9277,6 +9292,7 @@ func (a *app) cancelFusionCalibrationOverlay() {
 	prevOffset := a.player.audioOffsetM
 	a.player.audioOffsetM = ex.fusionCalOrigMs
 	a.applyPlayerAudioOffset(a.player.audioOffsetM != prevOffset)
+	a.syncFusionCalSignals()
 }
 
 func (a *app) startDLNADiscoveryAsync() {
@@ -11133,6 +11149,7 @@ func (a *app) resetPlayerRouteControls() {
 	ex.fusionCalOpen = false
 	ex.fusionCalDraftMs = 0
 	ex.fusionDriftMs = 0
+	a.syncFusionCalSignals()
 	ex.subAdjustMode = false
 	a.resetPlayerAudioTrackControls()
 	a.player.subTrackIdx = 0
@@ -12307,6 +12324,12 @@ func (m *playerMount) topBarIcon(key string, svg *ui.SVG, label string, active f
 // glassIcon builds one smoked-glass dock icon button with an optional second
 // accessible label and active highlight.
 func (m *playerMount) glassIcon(key string, svg *ui.SVG, primaryLabel string, secondaryLabel func() string, tooltip string, active func() bool) ui.Element {
+	return m.glassIconSVG(key, func() *ui.SVG { return svg }, primaryLabel, secondaryLabel, tooltip, active)
+}
+
+// glassIconSVG is glassIcon with a bound icon, so a value the chrome binds (the
+// mute state's volume glyph) changes in place instead of remounting the dock.
+func (m *playerMount) glassIconSVG(key string, svg func() *ui.SVG, primaryLabel string, secondaryLabel func() string, tooltip string, active func() bool) ui.Element {
 	b := ui.ButtonBase()
 	if key != "" {
 		b.Key(key)
@@ -12360,6 +12383,34 @@ func playerCinemaActionPill(label string, primary bool, onTap func()) ui.Element
 		)
 	}
 	b.OnClick(onTap)
+	b.Children(func() {
+		ui.Text(label).Style(s.FontSize(13), s.FontWeight(500), s.TextColor(s.Hex("#FFFFFF")), s.SingleLine(true))
+	})
+	return b
+}
+
+// playerCinemaTogglePill is playerCinemaActionPill with a bound active state:
+// the rotate/flip toggles in the picture-adjust card repaint in place when the
+// transform changes instead of waiting for the card to remount.
+func playerCinemaTogglePill(label string, active func() bool, onTap func()) ui.Element {
+	b := ui.ButtonBase().Style(
+		s.Direction(s.Horizontal), s.Align(s.Center), s.Justify(s.Center),
+		s.Padding(6, 10), s.Radius(18), s.Cursor(s.CursorPointer),
+		s.Background(s.RGBA(255, 255, 255, 0.11)), s.BorderWidth(1), s.BorderColor(s.RGBA(255, 255, 255, 0.18)),
+		s.Hover(s.Background(s.RGBA(255, 255, 255, 0.18)), s.BorderColor(s.RGBA(255, 255, 255, 0.24))),
+		s.Pressed(s.Background(s.RGBA(255, 255, 255, 0.24)), s.BorderColor(s.RGBA(255, 255, 255, 0.28))),
+		s.Dynamic(func() s.Attr {
+			if active != nil && active() {
+				return s.Background(aptvCoral.Alpha(0.28))
+			}
+			return s.Attr{}
+		}),
+	).Label(label)
+	b.OnClick(func() {
+		if onTap != nil {
+			onTap()
+		}
+	})
 	b.Children(func() {
 		ui.Text(label).Style(s.FontSize(13), s.FontWeight(500), s.TextColor(s.Hex("#FFFFFF")), s.SingleLine(true))
 	})
@@ -13167,7 +13218,6 @@ type playerChromeKey struct {
 	screenshotBusy  bool
 	pinned          bool
 	sleepArmed      bool
-	sleepCountdown  string
 	routeCount      int
 	activeRoute     int
 	routeProbeRev   uint64
@@ -13180,8 +13230,6 @@ type playerChromeKey struct {
 	epgLoading      bool
 	epgResultLen    int
 	epgSelectedDay  string
-	epgSearch       string
-	channelFilter   string
 	guideRev        uint64
 	captionRev      uint64
 	subLabel        string
@@ -13190,15 +13238,12 @@ type playerChromeKey struct {
 	dlnaState       string
 	dlnaMuted       bool
 	titleBarH       int
-	winW            int
-	winH            int
 	guideMinute     int64
 	hudSpeed        string
 	hudBitrate      string
 	hudResolution   string
 	hudAudio        string
 	hudRange        string
-	hudLatency      string
 	hudRoutes       string
 	epgTitle        string
 	epgNext         string
@@ -13210,19 +13255,57 @@ type playerChromeKey struct {
 	hideChrome      bool
 	shownFirstFrame bool
 	finite          bool
-	muted           bool
-	volumeBucket    int
 	connectLatency  int
-	hudFPS          int
 	hudWidth        int
 	hudHeight       int
 	hasMetrics      bool
+}
+
+// playerCompanionTelemetry is the comparable snapshot of everything the Info
+// and Cast companion bodies print. Companion windows are static bodies, so a
+// revision counter advances when this snapshot changes and the bodies remount
+// on the new data instead of showing what they read when they opened.
+type playerCompanionTelemetry struct {
+	metrics           *player.StreamMetrics
+	width, height     int
+	fps               float64
+	videoBitrate      int64
+	displayBitrateBps int64
+	videoCodec        string
+	audioCodec        string
+	dynamicRange      string
+	audioChannels     int
+	audioSampleRate   int
+	videoTracks       int
+	audioTracks       int
+	audioTrackIdx     int
+	audioOffsetM      int
+	connectLatency    int
+	nativeActive      bool
+	hardwareDecode    bool
+	nativeEngine      string
+	relayMode         string
+	routeCount        int
+	channelKey        string
+	channelName       string
+	dlnaScanning      bool
+	dlnaDevices       int
+	dlnaState         string
+	dlnaDeviceName    string
+	dlnaMuted         bool
+	dlnaEnhanced      bool
+	isVOD             bool
+	localFile         bool
+	loading           bool
+	playing           bool
+	ended             bool
 }
 
 // playerUISignals holds the window-local bindings the frame clock updates
 // between chrome remounts.
 type playerUISignals struct {
 	chromeKey     *ui.Signal[playerChromeKey]
+	surfaceKey    *ui.Signal[playerSurfaceKey]
 	fade          *ui.Signal[float32]
 	paintControls *ui.Signal[bool]
 	chromeHidden  *ui.Signal[bool]
@@ -13260,14 +13343,22 @@ type playerUISignals struct {
 	screenshotBusy *ui.Signal[bool]
 	hudSpeed       *ui.Signal[string]
 	hudBitrate     *ui.Signal[string]
-	arrowMode      *ui.Signal[int]
-	enterMode      *ui.Signal[int]
-	refreshTick    *ui.Signal[uint64]
+	// Fine-grained readouts the chrome binds in place of remounting: the
+	// volume bucket/mute icon, the sleep countdown text and the HUD spec line.
+	volumeBucket  *ui.Signal[int]
+	muted         *ui.Signal[bool]
+	sleepText     *ui.Signal[string]
+	hudResolution *ui.Signal[string]
+	arrowMode     *ui.Signal[int]
+	enterMode     *ui.Signal[int]
 }
 
-// playerCaptionView is the caption text the overlay shows between ticks.
+// playerCaptionView is the caption text the overlay shows between ticks, plus
+// the mode it was projected under: changing 双语/仅译文 changes the key even
+// when the visible lines happen to read the same.
 type playerCaptionView struct {
 	orig, trans, status, warning string
+	mode                         string
 }
 
 // playerMount is one mounted player window: its window services, the chrome
@@ -13287,6 +13378,10 @@ type playerMount struct {
 	ui             playerUISignals
 	tr             func(string) string
 	trf            func(string) func() string
+	// reduceMotion follows the window's motion preference, read from the
+	// captured context by the frame clock so the gesture OSD and its fades
+	// honour it without a remount.
+	reduceMotion func() bool
 
 	stopTick      func()
 	stopSleep     func()
@@ -13311,6 +13406,9 @@ type playerMount struct {
 	paintControls bool
 	chromeHidden  bool
 	fade          float32
+	// fadeAnimating reports whether the dock fade moved on the last tick, so
+	// the frame clock keeps its fast cadence until the fade settles.
+	fadeAnimating bool
 
 	lastPointerWasInside bool
 	lastPointerX         float32
@@ -13429,6 +13527,9 @@ func (a *app) projectPlayerChrome(w *windowSignals) {
 	p.sessionID.Set(a.player.loadReqID)
 	p.guideRev.Set(ex.guideRev)
 	p.captionRev.Set(ex.subRev)
+	// Companion windows print a snapshot of the same model: advance their
+	// revision when anything they show changed.
+	a.syncPlayerCompanionTelemetry()
 }
 
 // projectPlayerTransport copies the frame clock's transport samples, which the
@@ -13465,6 +13566,103 @@ func (a *app) projectPlayerCaptions(w *windowSignals) {
 	p.captionRev.Set(a.playerExtra().subRev)
 }
 
+// playerCompanionRevisionSignal returns the companion-body revision signal,
+// creating it on first use. The signal is app-owned: the Info, EPG and Cast
+// windows all read the same revision and remount their bodies together.
+func (a *app) playerCompanionRevisionSignal() *ui.Signal[uint64] {
+	ex := a.playerExtra()
+	if ex.companionRevSig == nil {
+		ex.companionRevSig = ui.NewSignal(ex.companionRev)
+	}
+	return ex.companionRevSig
+}
+
+// companionTelemetryNow snapshots the model values the companion bodies print.
+func (a *app) companionTelemetryNow() playerCompanionTelemetry {
+	var t playerCompanionTelemetry
+	t.metrics = a.player.metrics
+	if m := a.player.metrics; m != nil {
+		t.width, t.height = m.Width, m.Height
+		t.fps = m.FPS
+		t.videoBitrate = m.VideoBitrate
+		t.videoCodec, t.audioCodec = m.VideoCodec, m.AudioCodec
+		t.dynamicRange = m.DynamicRange
+		t.audioChannels, t.audioSampleRate = m.AudioChannels, m.AudioSampleRate
+		t.videoTracks, t.audioTracks = len(m.SubtitleTracks), len(m.AudioTracks)
+	}
+	t.displayBitrateBps = a.playerExtra().displayBitrateBps
+	t.audioTrackIdx = a.player.audioTrackIdx
+	t.audioOffsetM = a.player.audioOffsetM
+	t.connectLatency = int(a.player.connectLatencyMs)
+	t.nativeActive = a.player.nativeActive && a.player.nativeSurf != nil
+	t.hardwareDecode = a.player.nativeSnap.HardwareDecode
+	t.nativeEngine = a.player.nativeSnap.ActiveEngine
+	if a.player.relaySess != nil {
+		t.relayMode = a.player.relaySess.RelayMode
+	}
+	routes := a.currentPlayerRoutes()
+	t.routeCount = len(routes)
+	if ch := a.player.channel; ch != nil {
+		t.channelKey, t.channelName = ch.Key(), ch.Name()
+	}
+	t.dlnaScanning = a.player.dlnaScanning
+	t.dlnaDevices = len(a.player.dlnaDevices)
+	t.dlnaState = string(a.player.dlnaStatus.State)
+	t.dlnaDeviceName = a.player.dlnaStatus.DeviceName
+	t.dlnaMuted = a.player.dlnaMuted
+	t.dlnaEnhanced = a.player.dlnaEnhanced
+	if ch := a.activeRouteChannel(); ch != nil && ch.IsMediaVOD() {
+		t.isVOD = true
+	}
+	t.localFile = a.player.isLocalFile
+	t.loading = a.player.loading
+	t.playing = a.player.playing
+	t.ended = a.activePlayerEnded()
+	return t
+}
+
+// syncPlayerCompanionTelemetry advances the companion revision when the
+// snapshot the companion bodies print has changed.
+func (a *app) syncPlayerCompanionTelemetry() {
+	ex := a.playerExtra()
+	if ex.companionRevSig == nil {
+		return
+	}
+	next := a.companionTelemetryNow()
+	if next == ex.companionTelemetry {
+		return
+	}
+	ex.companionTelemetry = next
+	ex.companionRev++
+	ex.companionRevSig.Set(ex.companionRev)
+}
+
+// playerCompanionBodyKey is the companion body dynamic's key: the telemetry
+// revision, the active channel/route and the resolved locale. Reading the
+// projected signals keeps each part live without projecting the whole model.
+func (a *app) playerCompanionBodyKey(w *windowSignals, extra uint64) string {
+	rev := extra
+	if ex := a.playerExtra(); ex.companionRevSig != nil {
+		rev += ex.companionRevSig.Get()
+	}
+	lang := i18n.ResolveLanguage(a.settings.language)
+	chKey, chName, route := "", "", 0
+	if w != nil {
+		if w.appearance.resolvedLang != nil {
+			lang = w.appearance.resolvedLang.Get()
+		}
+		if w.player.channel != nil {
+			if ch := w.player.channel.Get(); ch != nil {
+				chKey, chName = ch.Key(), ch.Name()
+			}
+		}
+		if w.player.activeRoute != nil {
+			route = w.player.activeRoute.Get()
+		}
+	}
+	return fmt.Sprintf("%d\x00%s\x00%s\x00%s\x00%d", rev, chKey, chName, lang, route)
+}
+
 // playerView renders the player window.
 func (a *app) playerView(window *playerViewWindow) {
 	a.mountWindowUI(windowPlayer, func(w *windowSignals) {
@@ -13477,9 +13675,6 @@ func (a *app) playerView(window *playerViewWindow) {
 // chrome projection, and a visibility-gated frame clock runs the playback
 // watchdogs and transport samples.
 func (a *app) mountPlayer(w *windowSignals, window *playerViewWindow) {
-	if w.player.epgResult == nil {
-		a.initPlayerSignals(w)
-	}
 	c := ui.Current()
 	applyAPTVTheme(w, true)
 	a.mountToastFor(w)
@@ -13494,11 +13689,13 @@ func (a *app) mountPlayer(w *windowSignals, window *playerViewWindow) {
 		shortcutRepeat: c.ShortcutRepeated,
 		focusTakesText: c.FocusTakesText,
 		tr:             tr, trf: trFunc(w), frameNow: c.Now(),
+		reduceMotion: func() bool { return c.Preferences().ReduceMotion || c.Instant() },
 	}
 	m.ui = playerUISignals{
-		// The first key snapshots the attached player once, as the view is
-		// made; the frame clock keeps it current afterwards.
+		// The first keys snapshot the attached player once, as the view is
+		// made; the frame clock keeps them current afterwards.
 		chromeKey:      ui.NewSignal(ui.Untrack(m.computeChromeKey)),
+		surfaceKey:     ui.NewSignal(ui.Untrack(m.surfaceKey)),
 		fade:           ui.NewSignal[float32](1),
 		paintControls:  ui.NewSignal(true),
 		chromeHidden:   ui.NewSignal(false),
@@ -13533,9 +13730,12 @@ func (a *app) mountPlayer(w *windowSignals, window *playerViewWindow) {
 		screenshotBusy: ui.NewSignal(false),
 		hudSpeed:       ui.NewSignal(""),
 		hudBitrate:     ui.NewSignal(""),
+		volumeBucket:   ui.NewSignal(2),
+		muted:          ui.NewSignal(a.player.muted),
+		sleepText:      ui.NewSignal(""),
+		hudResolution:  ui.NewSignal(""),
 		arrowMode:      ui.NewSignal(0),
 		enterMode:      ui.NewSignal(0),
-		refreshTick:    ui.NewSignal[uint64](0),
 	}
 	c.SetMenuPresentation(ui.PopoverMenus)
 	ui.Watch(func() bool { return m.ui.gearMenuOpen.Get() }, func(open, _ bool) {
@@ -13558,9 +13758,13 @@ func (a *app) mountPlayer(w *windowSignals, window *playerViewWindow) {
 	a.watchWindowUI(w, changePlayerCaptions, func() {
 		a.projectPlayerCaptions(w)
 		m.syncChromeKey()
+		// Re-project the caption text now: switching 双语/仅译文 while paused
+		// must hide the original lines without waiting for a playback tick.
+		m.tickCaptions(m.now(), a.currentPlayerPositionAt(m.now()))
 	})
 	a.watchWindowUI(w, changeSettings, func() {
 		m.syncChromeKey()
+		m.tickCaptions(m.now(), a.currentPlayerPositionAt(m.now()))
 	})
 	a.watchWindowUI(w, changeCatalog, func() {
 		m.syncChromeKey()
@@ -13574,7 +13778,7 @@ func (a *app) mountPlayer(w *windowSignals, window *playerViewWindow) {
 	)
 	m.bindRoot(root)
 	root.Children(func() {
-		ui.DynamicOn(func() playerSurfaceKey { return m.surfaceKey() }, func(k playerSurfaceKey) {
+		ui.DynamicOn(func() playerSurfaceKey { return m.ui.surfaceKey.Get() }, func(k playerSurfaceKey) {
 			m.buildSurface(k)
 		})
 		ui.DynamicOn(func() playerChromeKey { return m.ui.chromeKey.Get() }, func(k playerChromeKey) {
@@ -13762,8 +13966,9 @@ func (m *playerMount) surfaceKey() playerSurfaceKey {
 		k.native = surf
 		k.reqID = a.player.loadReqID
 		k.show = a.player.loadErr == ""
-		k.cover = a.player.aspectIdx == 2
-		k.fixed = fixedSurfaceAspect(a.player.aspectIdx)
+		// The native surface paints its own aspect from the live binding: aspect
+		// changes must update it in place, never tear down the NSView/libmpv
+		// surface and mount a new one.
 		return k
 	}
 	if a.player.video != nil && a.player.loadErr == "" {
@@ -13866,9 +14071,8 @@ func (m *playerMount) computeChromeKey() playerChromeKey {
 	k.enhanceOn = a.player.qualityEnhance || a.player.frameInterp
 	k.screenshotBusy = ex.screenshotBusy
 	k.pinned = a.player.pinned
-	if rem, ok := a.playerSleepTimerRemaining(m.frameNow); ok {
+	if _, ok := a.playerSleepTimerRemaining(m.frameNow); ok {
 		k.sleepArmed = true
-		k.sleepCountdown = a.playerSleepTimerCountdown(rem)
 	}
 	k.routeCount = len(a.currentPlayerRoutes())
 	k.routeProbeRev = ex.routeProbeRev
@@ -13886,8 +14090,6 @@ func (m *playerMount) computeChromeKey() playerChromeKey {
 		k.epgResultLen = len(a.player.epgResult.Programs)
 	}
 	k.epgSelectedDay = a.player.epgSelectedDay
-	k.epgSearch = ex.epgSearchQuery
-	k.channelFilter = a.player.channelFilter
 	k.guideRev = ex.guideRev
 	k.captionRev = ex.subRev
 	k.subLabel = a.playerSubtitleLabel()
@@ -13897,9 +14099,6 @@ func (m *playerMount) computeChromeKey() playerChromeKey {
 	k.dlnaMuted = a.player.dlnaMuted
 	bar := m.w.titleBar.Peek()
 	k.titleBarH = int(playerBarHeight(bar, a.player.fullScreen))
-	win := m.w.size.Peek()
-	k.winW = int(win.Width)
-	k.winH = int(win.Height)
 	k.streamURL = a.activePlayerURL()
 	if a.player.metrics != nil {
 		k.videoTracks = len(a.player.metrics.SubtitleTracks)
@@ -13909,28 +14108,16 @@ func (m *playerMount) computeChromeKey() playerChromeKey {
 	k.hideChrome = m.chromeHidden
 	k.shownFirstFrame = a.activePlayerHasShownFirstFrame()
 	k.finite = a.effectivePlayerDuration() > 0
-	k.muted = a.player.muted
-	switch {
-	case a.player.muted || a.player.volume == 0:
-		k.volumeBucket = 0
-	case a.player.volume < 0.5:
-		k.volumeBucket = 1
-	default:
-		k.volumeBucket = 2
-	}
 	k.connectLatency = int(a.player.connectLatencyMs)
 	k.hasMetrics = a.player.metrics != nil
 	if met := a.player.metrics; met != nil {
-		k.hudFPS = int(met.FPS)
 		k.hudWidth = met.Width
 		k.hudHeight = met.Height
 	}
 	if cur, next := a.currentAndNextLiveEPG(); cur != nil || next != nil {
 		if cur != nil {
-			title, progress, _, ok := liveCapsuleEPGProgressLocalized(cur, m.frameNow, m.tr)
-			if ok {
+			if title, _, _, ok := liveCapsuleEPGProgressLocalized(cur, m.frameNow, m.tr); ok {
 				k.epgTitle = title
-				k.hudLatency = fmt.Sprintf("%d", int(progress*100))
 			}
 		}
 		if next != nil {
@@ -13940,7 +14127,10 @@ func (m *playerMount) computeChromeKey() playerChromeKey {
 	return k
 }
 
-// syncChromeKey republishes the structural projection when it changed.
+// syncChromeKey republishes the structural projection when it changed. It also
+// republishes the picture's surface identity and the fine-grained readouts, so
+// every watch and frame tick that reaches the chrome also reaches the surface
+// dynamic and the bound readout texts.
 func (m *playerMount) syncChromeKey() {
 	// The key snapshots the attached picture; the watch applies that call
 	// this are not computations, so the reads must not be reported as
@@ -13948,6 +14138,62 @@ func (m *playerMount) syncChromeKey() {
 	next := ui.Untrack(m.computeChromeKey)
 	if next != m.ui.chromeKey.Peek() {
 		m.ui.chromeKey.Set(next)
+	}
+	m.syncSurfaceKey()
+	m.syncReadoutSignals()
+}
+
+// syncSurfaceKey republishes the picture dynamic's identity. A native surface
+// that attaches after the first mount (a delayed engine handoff) changes the
+// key here, and the picture subtree mounts immediately.
+func (m *playerMount) syncSurfaceKey() {
+	next := ui.Untrack(m.surfaceKey)
+	if next != m.ui.surfaceKey.Peek() {
+		m.ui.surfaceKey.Set(next)
+	}
+}
+
+// syncReadoutSignals projects the small values the chrome binds in place of a
+// remount: the volume icon bucket and mute state, the sleep countdown text and
+// the HUD's resolution/FPS line.
+func (m *playerMount) syncReadoutSignals() {
+	a := m.a
+	bucket := 0
+	switch {
+	case a.player.muted || a.player.volume == 0:
+		bucket = 0
+	case a.player.volume < 0.5:
+		bucket = 1
+	default:
+		bucket = 2
+	}
+	if bucket != m.ui.volumeBucket.Peek() {
+		m.ui.volumeBucket.Set(bucket)
+	}
+	if a.player.muted != m.ui.muted.Peek() {
+		m.ui.muted.Set(a.player.muted)
+	}
+	countdown := ""
+	if rem, ok := a.playerSleepTimerRemaining(m.frameNow); ok {
+		countdown = a.playerSleepTimerCountdown(rem)
+	}
+	if countdown != m.ui.sleepText.Peek() {
+		m.ui.sleepText.Set(countdown)
+	}
+	var vw, vh int
+	var fps float64
+	if a.activePlayerAttached() {
+		vw, vh = a.activePlayerSize()
+	}
+	if (vw <= 0 || vh <= 0) && a.player.metrics != nil {
+		vw, vh = a.player.metrics.Width, a.player.metrics.Height
+	}
+	if a.player.metrics != nil {
+		fps = a.player.metrics.FPS
+	}
+	spec := formatHUDResolution(vw, vh, fps)
+	if spec != m.ui.hudResolution.Peek() {
+		m.ui.hudResolution.Set(spec)
 	}
 }
 
@@ -14033,6 +14279,15 @@ func (m *playerMount) frameTick() time.Duration {
 	if !a.player.drawerOpen || a.player.drawerTab != 3 {
 		ex.filterFocused = false
 	}
+	// Mirror the real input focus into the shortcut/Escape gates, which read
+	// the window-local signals: typing in the channel filter or the EPG search
+	// must clear the query on Escape and block bare player shortcuts.
+	if ex.filterFocused != m.ui.filterFocused.Peek() {
+		m.ui.filterFocused.Set(ex.filterFocused)
+	}
+	if f := ex.isEPGSearchFocused(); f != m.ui.epgFocused.Peek() {
+		m.ui.epgFocused.Set(f)
+	}
 
 	vp := a.player.video
 	attached := a.activePlayerAttached()
@@ -14104,19 +14359,71 @@ func (m *playerMount) frameTick() time.Duration {
 		next = minDuration(next, time.Second)
 	}
 	m.syncChromeKey()
-	m.p.position.Set(pos)
-	m.p.duration.Set(effDur)
-	if !ex.seekDragging {
-		m.p.seekPos.Set(a.player.seekPos)
+	transportChanged := false
+	if m.p.position.Peek() != pos {
+		m.p.position.Set(pos)
+		transportChanged = true
 	}
-	m.p.playing.Set(a.player.playing)
-	m.p.volume.Set(a.player.volume)
-	a.publishUI(changePlayerTransport)
+	if m.p.duration.Peek() != effDur {
+		m.p.duration.Set(effDur)
+		transportChanged = true
+	}
+	if !ex.seekDragging && m.p.seekPos.Peek() != a.player.seekPos {
+		m.p.seekPos.Set(a.player.seekPos)
+		transportChanged = true
+	}
+	if m.p.playing.Peek() != a.player.playing {
+		m.p.playing.Set(a.player.playing)
+		transportChanged = true
+	}
+	if m.p.volume.Peek() != a.player.volume {
+		m.p.volume.Set(a.player.volume)
+	}
+	if transportChanged {
+		a.publishUI(changePlayerTransport)
+	}
 	// Keep the EPG refresh producer alive while the window is visible.
 	if wait := a.tickPlayerLiveEPGAt(now); wait > 0 {
 		next = minDuration(next, max(wait, 250*time.Millisecond))
 	}
+	// Park the frame clock at a slow cadence once playback is steady, so a
+	// paused or idle player does not spin a 16 ms timer (and its transport
+	// publishes) for nothing. Any fade, OSD, drag, menu, pending seek or cue
+	// boundary keeps the fast cadence.
+	if next < playerIdleFrameInterval && m.steadyIdle(menuWasOpen) {
+		next = playerIdleFrameInterval
+	}
 	return next
+}
+
+// steadyIdle reports whether nothing on screen needs a fast repaint: no live or
+// paused session is attached, and no fade, OSD, drag, menu, seek or cue
+// boundary is live.
+func (m *playerMount) steadyIdle(menuWasOpen bool) bool {
+	a, ex := m.a, m.a.playerExtra()
+	// A mounted channel session keeps the fast clock even while paused: the
+	// keyboard modes (numeric zap, FusionSync calibration, subtitle nudging)
+	// are frame-driven and read model state a handler may have just set, so a
+	// parked clock would miss them for up to one idle interval. Once playback
+	// ended, failed or no channel is attached, nothing is left to advance.
+	if a.player.sessionActive && a.player.channel != nil && !a.activePlayerEnded() {
+		return false
+	}
+	if m.fadeAnimating || a.player.loading || a.player.loadErr != "" ||
+		a.activePlayerBuffering() || a.player.pendingSeek != nil {
+		return false
+	}
+	// With no session and no picture attached, a stale playing flag (an idle
+	// window keeps the default player state) has nothing to advance.
+	if a.activePlayerAttached() && a.player.playing {
+		return false
+	}
+	if m.ui.osdVisible.Peek() || ex.channelZap.Active() || menuWasOpen {
+		return false
+	}
+	return !a.player.drawerOpen && !a.player.volumePopoverOpen && !ex.fusionCalOpen &&
+		!ex.subAdjustMode && !ex.videoAdjustOpen && !ex.seekDragging && !ex.volumeDragging &&
+		m.captionWait == 0
 }
 
 // updateModes publishes the small mode signals the conditional shortcut
@@ -14258,7 +14565,11 @@ func (m *playerMount) tickRelayPlayback(now time.Time, pos time.Duration, vp *ui
 		}
 		if a.player.fusionEngine != nil && a.player.playing {
 			driftMs, _ := a.player.fusionEngine.Step()
-			ex.fusionDriftMs = int(math.Round(driftMs))
+			if next := int(math.Round(driftMs)); next != ex.fusionDriftMs {
+				ex.fusionDriftMs = next
+				// The calibration card and the Info drawer print this live.
+				a.syncFusionCalSignals()
+			}
 		}
 	}
 	return pos, vp, attached
@@ -14306,15 +14617,16 @@ func (m *playerMount) tickChrome(now time.Time, menuWasOpen bool, attached, poin
 	if !a.activePlayerAttached() {
 		ex.controlsFade = playerControlsFadeState{}
 		fade = 1
+		animating = false
 	}
 	m.fade = fade
+	m.fadeAnimating = animating
 	m.chromeHidden = hideChrome
 	paintControls := menuWasOpen || !playerControlsFadeSkip(fade, hideChrome)
 	m.paintControls = paintControls
 	m.ui.fade.Set(fade)
 	m.ui.paintControls.Set(paintControls)
 	m.ui.chromeHidden.Set(hideChrome)
-	_ = animating
 	if m.volBtnHovered && m.pointerInside && !a.player.miniMode && !ex.videoAdjustOpen && !a.player.drawerOpen &&
 		(pointerMoved || m.hoverEligible || a.player.volumePopoverOpen) && !a.player.volumePopoverOpen {
 		a.player.volumePopoverOpen = true
@@ -14601,6 +14913,9 @@ func (m *playerMount) playerCaptionAt(now time.Time, pos time.Duration) playerCa
 	if a.settings.validateTranslation {
 		view.warning = ex.subTransError
 	}
+	// The display mode is part of the projection: switching to 仅译文 must
+	// rebuild the overlay even while paused, with overlapping cues on screen.
+	view.mode = fmt.Sprintf("%d|%s", a.player.subtitleMode, a.settings.subTranslationMode)
 	return view
 }
 
@@ -14609,6 +14924,11 @@ func (m *playerMount) tickOSD(now time.Time) {
 	ex := m.a.playerExtra()
 	osd := &ex.gestureOSD
 	alpha := osd.Opacity(now)
+	if m.reduceMotion != nil && m.reduceMotion() {
+		// Reduced motion paints the pill at full opacity for its whole life;
+		// the frame clock retires it when it expires.
+		alpha = 1
+	}
 	active := osd.Active(now)
 	if active != m.ui.osdVisible.Peek() {
 		m.ui.osdVisible.Set(active)
@@ -14708,7 +15028,8 @@ func (m *playerMount) registerShortcuts() {
 	ex := a.playerExtra()
 	blocked := func() bool {
 		return m.menuWasOpen || ex.fusionCalOpen || a.player.dlnaModalOpen || m.focusTakesText() ||
-			m.ui.filterFocused.Peek() || m.ui.epgFocused.Peek()
+			m.ui.filterFocused.Peek() || m.ui.epgFocused.Peek() ||
+			ex.filterFocused || ex.isEPGSearchFocused()
 	}
 	shortcutBlocked := func() bool { return blocked() || ex.subAdjustMode }
 	miniChrome := func() bool { return a.player.miniMode && !a.player.fullScreen }
@@ -14855,9 +15176,9 @@ func (m *playerMount) registerShortcuts() {
 			a.player.volumePopoverOpen = false
 		} else if ex.videoAdjustOpen {
 			ex.videoAdjustOpen = false
-		} else if m.ui.filterFocused.Peek() && a.player.channelFilter != "" {
+		} else if (m.ui.filterFocused.Peek() || ex.filterFocused) && a.player.channelFilter != "" {
 			a.player.channelFilter = ""
-		} else if m.ui.epgFocused.Peek() && ex.epgSearchQuery != "" {
+		} else if (m.ui.epgFocused.Peek() || ex.isEPGSearchFocused()) && ex.epgSearchQuery != "" {
 			ex.epgSearchQuery = ""
 		} else if a.player.dlnaModalOpen {
 			a.player.dlnaModalOpen = false
@@ -14960,7 +15281,6 @@ func (m *playerMount) registerShortcuts() {
 			}
 			a.notePlayerInteraction()
 			m.a.playerExtra().channelZap.AppendDigit(digit, m.now())
-			m.ui.refreshTick.Update(func(v uint64) uint64 { return v + 1 })
 		})
 	}
 	ui.Shortcut(0, ui.KeyBackspace, func() {
@@ -14969,7 +15289,6 @@ func (m *playerMount) registerShortcuts() {
 		}
 		a.notePlayerInteraction()
 		m.a.playerExtra().channelZap.Backspace(m.now())
-		m.ui.refreshTick.Update(func(v uint64) uint64 { return v + 1 })
 	})
 	ui.DynamicOn(func() int { return m.ui.enterMode.Get() }, func(mode int) {
 		if mode == 0 {
@@ -15160,6 +15479,25 @@ func (m *playerMount) beginMenu() {
 func (m *playerMount) afterChromeMutation() {
 	m.syncChromeKey()
 	m.a.publishUI(changePlayerChrome)
+}
+
+// resetDragState clears every pointer-drag and hover flag a remounting chrome
+// subtree could otherwise leave behind.
+func (m *playerMount) resetDragState() {
+	ex := m.a.playerExtra()
+	m.seekDragging = false
+	m.volDragging = false
+	m.dockHovered = false
+	m.volBtnHovered = false
+	m.volPopHovered = false
+	ex.seekDragging = false
+	ex.volumeDragging = false
+	if m.ui.seekDragging.Peek() {
+		m.ui.seekDragging.Set(false)
+	}
+	if m.ui.volDragging.Peek() {
+		m.ui.volDragging.Set(false)
+	}
 }
 
 // syncSubtitlePosition mirrors the floating subtitle center into its bindings.
@@ -15422,7 +15760,13 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 								ui.Row().Style(s.Grow(1), s.Shrink(1), s.MinWidth(0), s.Overflow(s.Clip), s.Align(s.Center), s.Gap(7)).Children(func() {
 									if resolution != "" {
-										ui.Text(i18n.IsolateDisplayLTR(i18n.ResolveLanguage(a.settings.language), resolution)).Style(s.FontSize(12), s.FontWeight(500), s.TextColor(s.RGBA(255, 255, 255, 0.88)), s.Shrink(1), s.MinWidth(0), s.SingleLine(true))
+										ui.Text(func() string {
+											spec := m.ui.hudResolution.Get()
+											if spec == "" {
+												spec = resolution
+											}
+											return i18n.IsolateDisplayLTR(i18n.ResolveLanguage(a.settings.language), spec)
+										}).Style(s.FontSize(12), s.FontWeight(500), s.TextColor(s.RGBA(255, 255, 255, 0.88)), s.Shrink(1), s.MinWidth(0), s.SingleLine(true))
 									}
 									if audioLayoutStr != "" {
 										ui.Text(audioLayoutStr).Style(s.FontSize(11.5), s.TextColor(s.RGBA(255, 255, 255, 0.62)), s.Shrink(1), s.MinWidth(0), s.SingleLine(true))
@@ -15595,6 +15939,21 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 		}
 	}
 	m.dockSideInset = dockSideInset
+	dockInset := func() float32 {
+		// A live binding, so resizing the window re-centres the dock without
+		// remounting the chrome.
+		winW := m.w.size.Get().Width
+		if !a.player.miniMode && winW > 0 {
+			maxDockW := float32(660)
+			if effDur > 0 {
+				maxDockW = 820
+			}
+			if winW > maxDockW+32 {
+				return (winW - maxDockW) / 2
+			}
+		}
+		return 16
+	}
 	if paintControls {
 		// Subtle non-interactive bottom cinema scrim keeps smoked glass pills
 		// effortlessly readable over white subtitles or bright video edges.
@@ -15606,7 +15965,7 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 					To:    s.RGBA(0, 0, 0, 0.50),
 				}, 0)
 			})
-		dockEl := ui.Row().Key("pw-overlay-dock").Style(s.Position(s.Absolute), s.Bottom(16), s.Left(dockSideInset), s.Right(dockSideInset), s.Align(s.Center), s.Gap(8), s.Opacity(func() float32 { return m.ui.fade.Get() })).Style(s.Direction(s.Horizontal))
+		dockEl := ui.Row().Key("pw-overlay-dock").Style(s.Position(s.Absolute), s.Bottom(16), s.Left(dockInset), s.Right(dockInset), s.Align(s.Center), s.Gap(8), s.Opacity(func() float32 { return m.ui.fade.Get() })).Style(s.Direction(s.Horizontal))
 		shieldPlayerChrome(dockEl)
 		dockEl.OnHover(func(in bool) { m.dockHovered = in })
 		dockEl.Children(func() {
@@ -15738,6 +16097,9 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 									}
 								}
 							})
+							// An unmount mid-drag (channel switch, mode change,
+							// minimising) must never strand the dragging flags.
+							ui.OnCleanup(func() { m.resetDragState() })
 							ui.Watch(func() float64 { return m.p.seekPos.Get() }, func(cur, _ float64) {
 								if !seekPressed.Peek() || !canSeek || !a.activePlayerAttached() {
 									return
@@ -15753,7 +16115,7 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 								}
 							})
 						})
-						ui.Text(formatMediaTimeReadout(pos, effDur)).
+						ui.Text(func() string { return m.ui.seekReadout.Get() }).
 							Style(s.FontSize(12.5), s.FontWeight(500), s.Font("monospace"), s.TextColor(s.Hex("#FFFFFF")), s.NoShrink(true), s.SingleLine(true))
 					} else {
 						localPlay := a.player.isLocalFile
@@ -15814,14 +16176,16 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 				ui.Row().Key("pw-right-pill").Style(s.Width(rightPillW), s.Height(38), s.Radius(19), s.Padding(0, playerRightPillPad), s.Align(s.Center), s.Gap(playerRightPillGap), s.NoShrink(true), s.BorderWidth(1), s.BorderColor(aptvCinemaGlassBorder)).Style(s.Direction(s.Horizontal)).KeepFocus().
 					Material(glass.Glass{Style: glass.Clear, Tint: aptvGlassTint}).
 					Children(func() {
-						volIcon := lucide.Volume2()
-						switch {
-						case a.player.muted || a.player.volume == 0:
-							volIcon = lucide.VolumeX()
-						case a.player.volume < 0.5:
-							volIcon = lucide.Volume1()
-						}
-						volBtn := m.glassIcon("", volIcon, tr("静音"), func() string { return tr("音量") }, tr("音量"), func() bool { return a.player.muted })
+						volBtn := m.glassIconSVG("", func() *ui.SVG {
+							switch m.ui.volumeBucket.Get() {
+							case 0:
+								return lucide.VolumeX()
+							case 1:
+								return lucide.Volume1()
+							default:
+								return lucide.Volume2()
+							}
+						}, tr("静音"), func() string { return tr("音量") }, tr("音量"), func() bool { return m.ui.muted.Get() })
 						volBtn.OnHover(func(in bool) {
 							m.volBtnHovered = in
 							if in {
@@ -15836,6 +16200,7 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 							if !a.player.miniMode {
 								a.player.volumePopoverOpen = true
 							}
+							m.syncReadoutSignals()
 							a.reportDLNAReceivedAudio(false, true)
 							a.applyPlayerAudio(false, true)
 						})
@@ -16142,9 +16507,15 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 								for i, lbl := range aspectLabels {
 									sm.Item(playerAspectLabel(a.settings.language, lbl)).Checked(a.player.aspectIdx == i).OnClick(func() {
 										a.player.aspectIdx = i
+										// Both render paths follow the bound signal: the
+										// native surface repaints in place and the relay
+										// video's cover/fixed framing remounts through the
+										// chrome publication.
+										m.p.aspectIdx.Set(i)
 										if surf := a.activeNativeSurface(); surf != nil {
 											surf.SetAspectMode(i)
 										}
+										a.publishUI(changePlayerChrome)
 
 									})
 								}
@@ -16415,7 +16786,12 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 					if label != "" {
 						ui.Text(label).Style(s.FontSize(11), s.FontWeight(600), s.TextColor(s.RGBA(255, 255, 255, 0.92)), s.SingleLine(true))
 					}
-					ui.Text(countdown).Style(s.FontSize(11), s.FontWeight(600), s.Font("monospace"), s.TextColor(s.RGBA(255, 255, 255, 0.92)), s.SingleLine(true))
+					ui.Text(func() string {
+						if text := m.ui.sleepText.Get(); text != "" {
+							return text
+						}
+						return countdown
+					}).Style(s.FontSize(11), s.FontWeight(600), s.Font("monospace"), s.TextColor(s.RGBA(255, 255, 255, 0.92)), s.SingleLine(true))
 				})
 			}
 
@@ -16432,11 +16808,6 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 					}
 					if !a.player.miniMode {
 						castEl := m.topBarIcon("pw-top-cast", lucide.Airplay(), tr("投电视"), func() bool { return a.player.dlnaModalOpen })
-						// Keep the AirPlay picker anchored to the cast button even
-						// after a resize; the zero rect becomes a safe top-right anchor.
-						if winSize := m.w.size.Peek(); winSize.Width > 0 && winSize.Height > 0 {
-							a.player.nativeAirPlayRect = airPlayAnchorRect(winSize.Width, winSize.Height, castEl.Bounds())
-						}
 						openDLNA := func() {
 							a.notePlayerInteraction()
 							a.player.volumePopoverOpen = false
@@ -16448,14 +16819,23 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 								a.player.dlnaModalOpen = true
 							}
 						}
-						if airPlaySurf := a.activeNativeSurface(); airPlaySurf != nil && airPlaySurf.SupportsAirPlay() {
+						airPlaySurf := a.activeNativeSurface()
+						if airPlaySurf != nil && airPlaySurf.SupportsAirPlay() {
 							// macOS keeps both routes: the system AirPlay picker and
-							// the app's DLNA casting, from one cast button.
+							// the app's DLNA casting, from one cast button. A Menu
+							// owns the button's activation, so no OnClick runs over it.
 							castEl.Menu(func(menu *ui.Menu) {
 								m.beginMenu()
 								ex.openMenuActive = true
 								menu.Item(tr("AirPlay 投屏")).OnClick(func() {
 									a.player.volumePopoverOpen = false
+									// Anchor the picker lazily, after layout: the
+									// button's bounds are only known then, and a
+									// resize between builds must not leave a stale
+									// rect behind.
+									if winSize := m.w.size.Peek(); winSize.Width > 0 && winSize.Height > 0 {
+										a.player.nativeAirPlayRect = airPlayAnchorRect(winSize.Width, winSize.Height, castEl.Bounds())
+									}
 									if !triggerPlayerAirPlayOrDLNA(airPlaySurf, a.currentPlayerWindow(), a.player.nativeAirPlayRect, nil) {
 										a.setNotice(tr("系统 AirPlay 暂不可用"), true)
 									}
@@ -16466,11 +16846,15 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 
 								})
 							})
+						} else {
+							// Every non-AirPlay surface (and relay playback) opens
+							// the DLNA picker on click, including keyboard and
+							// assistive activation.
+							castEl.OnClick(func() {
+								focusPlayer()
+								openDLNA()
+							})
 						}
-						castEl.OnClick(func() {
-							focusPlayer()
-							openDLNA()
-						})
 						m.topBarIcon("pw-top-info", lucide.Info(), tr("简介"), func() bool { return a.player.drawerOpen && a.player.drawerTab == 0 }).OnClick(func() {
 							focusPlayer()
 							a.notePlayerInteraction()
@@ -16562,6 +16946,7 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 						m.ui.volDragging.Set(down)
 						ex.volumeDragging = down
 					})
+					ui.OnCleanup(func() { m.resetDragState() })
 					ui.Watch(func() float64 { return m.p.volume.Get() }, func(cur, _ float64) {
 						cur = min(volMax, max(0, cur))
 						if cur == a.player.volume {
@@ -16573,6 +16958,7 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 						if unmuted {
 							a.player.muted = false
 						}
+						m.syncReadoutSignals()
 						a.reportDLNAReceivedAudio(true, unmuted)
 						a.applyPlayerAudio(true, unmuted)
 						if a.player.muted != prevMuted {
@@ -16931,13 +17317,16 @@ func (a *app) mountPlayerCompanionWindow(w *windowSignals, titleKey, scrollKey s
 	})
 	titleLabel := tr(titleKey)
 	// Keep the guide refresh producer alive while a companion window is open:
-	// the main player window may be hidden behind it.
+	// the main player window may be hidden behind it. A hidden/minimized
+	// companion parks the producer until it shows again.
 	var stopTick func()
 	var tick func()
 	tick = func() {
-		next := a.tickPlayerLiveEPGAt(c.Now())
-		if next < 250*time.Millisecond {
-			next = 250 * time.Millisecond
+		next := 250 * time.Millisecond
+		if w.hidden == nil || !w.hidden.Peek() {
+			if wait := a.tickPlayerLiveEPGAt(c.Now()); wait > next {
+				next = wait
+			}
 		}
 		stopTick = c.After(next, tick)
 	}
@@ -16950,8 +17339,9 @@ func (a *app) mountPlayerCompanionWindow(w *windowSignals, titleKey, scrollKey s
 	})
 	// The watch runs its apply as it is made, projecting the player state from
 	// a Watch apply rather than the view body, where signal writes are owned.
-	a.watchWindowUI(w, changePlayerChrome|changePlayerGuide|changePlayerCaptions, func() {
+	a.watchWindowUI(w, changePlayerChrome|changePlayerTransport|changePlayerGuide|changePlayerCaptions, func() {
 		a.projectPlayerChrome(w)
+		a.projectPlayerTransport(w, c.Now)
 		a.projectPlayerGuide(w)
 		a.projectPlayerCaptions(w)
 	})
@@ -16971,9 +17361,14 @@ func (a *app) mountPlayerCompanionWindow(w *windowSignals, titleKey, scrollKey s
 			theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgContainer) }),
 		).DragWindow().Children(func() {
 			ui.Text(func() string {
+				// Every part is a projected signal, so a channel or route switch
+				// and a live locale switch relabel the title in place.
 				t := titleLabel()
-				if ch := a.activeRouteChannel(); ch != nil && ch.Name() != "" {
-					t += " · " + ch.Name()
+				if w.appearance.resolvedLang != nil {
+					w.appearance.resolvedLang.Get()
+				}
+				if name := projectedActiveChannelName(w); name != "" {
+					t += " · " + name
 				}
 				return t
 			}).Style(s.FontSize(13.5), s.FontWeight(600), s.TextColor(tk.TextHeading), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
@@ -16998,8 +17393,18 @@ func (a *app) playerInfoWindowView(closeWindow func()) {
 
 // mountPlayerInfo builds the retained channel-info companion window.
 func (a *app) mountPlayerInfo(w *windowSignals, closeWindow func()) {
+	a.playerCompanionRevisionSignal()
 	a.mountPlayerCompanionWindow(w, "频道信息", "pw-info-win-scroll", closeWindow, func() {
-		a.renderPlayerInfoBody(true)
+		// The body prints resolution, codecs, bitrate, audio tracks, delay and
+		// the active route: key it on the companion revision, the channel/route
+		// and the resolved locale so all of those update live.
+		ui.DynamicOn(func() string { return a.playerCompanionBodyKey(w, 0) }, func(_ string) {
+			lang := i18n.ResolveLanguage(a.settings.language)
+			if w != nil && w.appearance.resolvedLang != nil {
+				lang = w.appearance.resolvedLang.Peek()
+			}
+			a.renderPlayerInfoBodyLang(true, lang)
+		})
 	})
 }
 
@@ -17026,9 +17431,19 @@ func (a *app) playerCastWindowView(closeWindow func()) {
 
 // mountPlayerCast builds the retained 投电视 companion window.
 func (a *app) mountPlayerCast(w *windowSignals, closeWindow func()) {
+	a.playerCompanionRevisionSignal()
 	a.mountPlayerCompanionWindow(w, "投电视", "pw-cast-win-scroll", closeWindow, func() {
-		dur := a.effectivePlayerDuration()
-		a.renderPlayerDLNABody(dur > 0, dur, true)
+		// Scan, device list, cast state, volume and mute are all printed by the
+		// body: key it on the companion revision plus the resolved locale so a
+		// discovery result or a cast state change repaints live.
+		ui.DynamicOn(func() string { return a.playerCompanionBodyKey(w, 0) }, func(_ string) {
+			lang := i18n.ResolveLanguage(a.settings.language)
+			if w != nil && w.appearance.resolvedLang != nil {
+				lang = w.appearance.resolvedLang.Peek()
+			}
+			dur := a.effectivePlayerDuration()
+			a.renderPlayerDLNABodyLang(dur > 0, dur, true, lang)
+		})
 	})
 }
 
@@ -17045,6 +17460,31 @@ func (a *app) toggleDLNAReceiverFromPlayer() {
 	}
 	a.toggleDLNAReceiverFromSettings()
 	a.publishUI(changeSettings | changePlayerChrome)
+}
+
+// projectedActiveChannelName is the companion title's channel suffix, read
+// from the projected channel/route signals so a switch repaints the title
+// without touching the canonical model.
+func projectedActiveChannelName(w *windowSignals) string {
+	if w == nil || w.player.channel == nil {
+		return ""
+	}
+	ch := w.player.channel.Get()
+	if ch == nil {
+		return ""
+	}
+	route := 0
+	if w.player.activeRoute != nil {
+		route = w.player.activeRoute.Get()
+	}
+	if route > 0 {
+		if subs := ch.SubChannels(); route-1 < len(subs) {
+			if name := strings.TrimSpace(subs[route-1].Name()); name != "" {
+				return name
+			}
+		}
+	}
+	return ch.Name()
 }
 
 // playerDrawerGeometryFor computes the in-window drawer's width and right
@@ -17841,6 +18281,33 @@ func shieldPlayerChrome(el ui.Element) ui.Element {
 	return el.OnPress(func(bool) {})
 }
 
+// fusionCalSignals returns the calibration overlay's bindings, creating them
+// from the current model on first use.
+func (a *app) fusionCalSignals() (draft *ui.Signal[int], drift *ui.Signal[int], err *ui.Signal[string]) {
+	ex := a.playerExtra()
+	if ex.fusionCalDraftSig == nil {
+		ex.fusionCalDraftSig = ui.NewSignal(ex.fusionCalDraftMs)
+		ex.fusionDriftSig = ui.NewSignal(ex.fusionDriftMs)
+		ex.fusionCalErrSig = ui.NewSignal(ex.fusionCalSaveErr)
+	}
+	return ex.fusionCalDraftSig, ex.fusionDriftSig, ex.fusionCalErrSig
+}
+
+// syncFusionCalSignals republishes the calibration draft, drift and error.
+func (a *app) syncFusionCalSignals() {
+	ex := a.playerExtra()
+	draft, drift, errSig := a.fusionCalSignals()
+	if draft.Peek() != ex.fusionCalDraftMs {
+		draft.Set(ex.fusionCalDraftMs)
+	}
+	if drift.Peek() != ex.fusionDriftMs {
+		drift.Set(ex.fusionDriftMs)
+	}
+	if errSig.Peek() != ex.fusionCalSaveErr {
+		errSig.Set(ex.fusionCalSaveErr)
+	}
+}
+
 func (a *app) renderFusionCalibrationOverlay() {
 	c := ui.Current()
 	ex := a.playerExtra()
@@ -17848,6 +18315,7 @@ func (a *app) renderFusionCalibrationOverlay() {
 		return
 	}
 	tr := i18n.Translator(a.settings.language)
+	draftSig, driftSig, errSig := a.fusionCalSignals()
 	winW := c.Size().Peek().Width
 	cardW := float32(430)
 	if winW > 0 && winW < 560 {
@@ -17863,20 +18331,26 @@ func (a *app) renderFusionCalibrationOverlay() {
 				ui.Text(tr("音画同步校准 (FusionSync)")).Style(s.FontSize(14), s.FontWeight(600), s.TextColor(s.Hex("#FFFFFF")), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
 			})
 			// TODO(mygo 1.0): this if runs once, as the view is made: if it depends on state, use ui.Show, ui.For or ui.Dynamic
-			if ex.fusionCalSaveErr != "" {
-				ui.Text(ex.fusionCalSaveErr).Style(s.FontSize(12), s.TextColor(aptvCoral))
-			}
-			draft := ex.fusionCalDraftMs
-			ui.Text(i18n.IsolateDisplayLTR(i18n.ResolveLanguage(a.settings.language), player.FormatCalibrationOffset(draft))).Style(s.FontSize(20), s.FontWeight(700), s.TextColor(s.Hex("#FFFFFF")), s.SingleLine(true))
-			// Measured drift, classified exactly as the Info drawer does.
-			driftMs := time.Duration(ex.fusionDriftMs) * time.Millisecond
-			driftKind := player.FusionDriftUncalibrated
-			if f := a.player.fusionEngine; f != nil {
-				driftKind = player.ClassifyFusionDrift(f.Holding(), driftMs, draft, f.DriftThreshold())
-			} else if draft != 0 && driftMs == 0 {
-				driftKind = player.FusionDriftSynced
-			}
-			ui.Text(player.FormatFusionDriftLabel(driftKind, driftMs, draft, tr)).Style(s.FontSize(11.5), s.TextColor(s.RGBA(255, 255, 255, 0.72)))
+			ui.Show(func() bool { return errSig.Get() != "" }, func() {
+				ui.Text(func() string { return errSig.Get() }).Style(s.FontSize(12), s.TextColor(aptvCoral))
+			})
+			ui.Text(func() string {
+				return i18n.IsolateDisplayLTR(i18n.ResolveLanguage(a.settings.language), player.FormatCalibrationOffset(draftSig.Get()))
+			}).Style(s.FontSize(20), s.FontWeight(700), s.TextColor(s.Hex("#FFFFFF")), s.SingleLine(true))
+			// Measured drift, classified exactly as the Info drawer does. The
+			// draft and drift are bound signals, so ←/→ or -100/+100/归零 update
+			// the label immediately while the overlay stays mounted.
+			ui.Text(func() string {
+				draft := draftSig.Get()
+				driftMs := time.Duration(driftSig.Get()) * time.Millisecond
+				driftKind := player.FusionDriftUncalibrated
+				if f := a.player.fusionEngine; f != nil {
+					driftKind = player.ClassifyFusionDrift(f.Holding(), driftMs, draft, f.DriftThreshold())
+				} else if draft != 0 && driftMs == 0 {
+					driftKind = player.FusionDriftSynced
+				}
+				return player.FormatFusionDriftLabel(driftKind, driftMs, draft, tr)
+			}).Style(s.FontSize(11.5), s.TextColor(s.RGBA(255, 255, 255, 0.72)))
 			ui.Text(tr("左画面快按 → 键，右画面快按 ← 键")).Style(s.FontSize(12), s.TextColor(s.RGBA(255, 255, 255, 0.82)))
 			ui.Text(tr("短按 100ms 精调 · 长按加速 · 回车保存")).Style(s.FontSize(11), s.TextColor(s.RGBA(255, 255, 255, 0.62)))
 			ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6), s.Wrap(true)).Children(func() {
@@ -17898,12 +18372,15 @@ func (a *app) renderFusionCalibrationOverlay() {
 				resetBtn := action.Button(tr("归零"), action.ButtonProps{
 					Variant: action.Filled,
 					Size:    theme.Small,
-				}).Key("pw-fusion-cal-reset").Disabled(draft == 0 && ex.fusionCalSaveErr == "")
+				}).Key("pw-fusion-cal-reset").Disabled(func() bool {
+					return draftSig.Get() == 0 && errSig.Get() == ""
+				})
 				resetBtn.OnClick(func() {
 					ex.fusionCalDraftMs = 0
 					ex.fusionCalSaveErr = ""
 					a.player.audioOffsetM = 0
 					a.applyPlayerAudioOffset(true)
+					a.syncFusionCalSignals()
 
 				})
 				action.Button(tr("取消 (Esc)"), action.ButtonProps{
@@ -17979,10 +18456,13 @@ func (a *app) renderPlayerInfoDrawer() {
 }
 
 func (a *app) renderPlayerInfoBody(standalone bool) {
+	a.renderPlayerInfoBodyLang(standalone, i18n.ResolveLanguage(a.settings.language))
+}
+
+func (a *app) renderPlayerInfoBodyLang(standalone bool, lang i18n.Lang) {
 	c := ui.Current()
 	tk := lobeTokens()
-	tr := i18n.Translator(a.settings.language)
-	lang := i18n.ResolveLanguage(a.settings.language)
+	tr := func(key string) string { return i18n.TForLang(lang, key) }
 	attached := a.activePlayerAttached()
 	// 播放内核 names the engine; 解码方式 only says hardware or software decode.
 	// The two are separate rows, so neither repeats the other (AUDIT-3).
@@ -18143,6 +18623,9 @@ func (a *app) renderPlayerInfoBody(standalone bool) {
 					a.saveFusionCalibrationOffset()
 					a.applyPlayerAudioOffset(true)
 					a.playerExtra().gestureOSD.ShowAudioDelay(c.Now(), a.player.audioOffsetM, a.settings.language)
+					// Republish so the Info companion (and the drawer) rebuild
+					// the offset label and the reset button's state.
+					a.publishUI(changePlayerChrome)
 				}
 				ui.Row().Style(s.Width(s.Fill), s.Gap(6), s.Wrap(true)).Children(func() {
 					// TODO(mygo 1.0): c.Key is gone: give an element its key with .Key(k), and keyed rows with ui.For
@@ -18169,6 +18652,7 @@ func (a *app) renderPlayerInfoBody(standalone bool) {
 						a.saveFusionCalibrationOffset()
 						a.applyPlayerAudioOffset(true)
 						a.playerExtra().gestureOSD.ShowAudioDelay(c.Now(), 0, a.settings.language)
+						a.publishUI(changePlayerChrome)
 
 					})
 					action.Button("+25", action.ButtonProps{
@@ -18282,7 +18766,9 @@ func (a *app) renderPlayerInfoBody(standalone bool) {
 						row.OnClick(func() {
 							if i != a.player.audioTrackIdx {
 								a.selectPlayerAudioTrack(i)
-
+								// Republish so the Info companion's "当前" tag
+								// follows the choice even without a snapshot.
+								a.publishUI(changePlayerChrome)
 							}
 						})
 					}
@@ -18380,8 +18866,13 @@ func (a *app) cachedEPGDays(todayKey string, lang i18n.Lang, tr func(string) str
 
 func (a *app) selectPlayerEPGDay(key, todayKey string, hasRows, diy bool) {
 	if !diy {
+		// An XMLTV guide already carries every day it covers: selecting one
+		// just filters in place, and the drawer must republish so the new day's
+		// rows actually replace the old ones.
 		a.invalidatePendingEPG()
 		a.player.epgSelectedDay = key
+		a.playerExtra().guideRev++
+		a.publishUI(changePlayerGuide)
 		return
 	}
 	day := playerEPGDayFromKey(key)
@@ -18568,16 +19059,16 @@ func (a *app) renderPlayerEPGDrawerPadded(w *windowSignals, searchEl *ui.Element
 	tk := lobeTokens()
 	lang := i18n.ResolveLanguage(a.settings.language)
 	tr := func(key string) string { return i18n.TForLang(lang, key) }
-	cfg := a.findConfigByID(a.player.configID)
-	activeCh := a.activeRouteChannel()
-	cfgCatchup, cfgSource := catchupConfigDefaults(cfg, activeCh)
-	canCatchup := activeCh != nil && player.SupportsCatchup(activeCh, cfgCatchup, cfgSource)
 	ex := a.playerExtra()
 	guide := ui.Column().Key("pw-epg-guide").Style(s.Grow(1), s.MinHeight(0), s.Width(s.Fill), s.Gap(10))
 	// The search field and the diagnostics placement are window-local state;
 	// the guide itself is canonical and remounts with its generation.
 	searchSig := ui.NewSignal(ex.epgSearchQuery)
 	diagAtFooter := ui.NewSignal(false)
+	// Bumped by the footer's source-details button so the rebuilt footer card
+	// scrolls itself into view once; a counter keeps the build body read-only.
+	revealFooterDiag := ui.NewSignal[uint64](0)
+	lastFooterReveal := uint64(0)
 	ui.Watch(func() string { return searchSig.Get() }, func(q, _ string) {
 		if ex.epgSearchQuery != q {
 			ex.epgSearchQuery = q
@@ -18596,7 +19087,16 @@ func (a *app) renderPlayerEPGDrawerPadded(w *windowSignals, searchEl *ui.Element
 				Size:        theme.Small,
 			})
 			el.Key("epg-program-search")
-			el.Label(tr("搜索节目"))
+			// The label follows the live resolved locale, so an OS/app language
+			// switch relabels the mounted search field (the input itself stays
+			// outside the rows' rebuild and never blurs mid-typing).
+			el.Label(func() string {
+				cur := i18n.ResolveLanguage(a.settings.language)
+				if w != nil && w.appearance.resolvedLang != nil {
+					cur = w.appearance.resolvedLang.Get()
+				}
+				return i18n.TForLang(cur, "搜索节目")
+			})
 			if searchEl != nil {
 				el.Ref(searchEl)
 			}
@@ -18624,14 +19124,31 @@ func (a *app) renderPlayerEPGDrawerPadded(w *windowSignals, searchEl *ui.Element
 			if res != nil {
 				resLen = len(res.Programs)
 			}
-			return fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%t\x00%t\x00%p\x00%d", curLang, searchSig.Get(), w.player.epgSelectedDay.Get(),
-				w.player.guideRev.Get(), w.player.epgLoading.Get(), diagAtFooter.Get(), res, resLen)
+			// The channel/route decide catch-up eligibility and the Add to
+			// Calendar target, so a channel switch rebuilds the rows too.
+			chKey, route := "", 0
+			if ch := w.player.channel.Get(); ch != nil {
+				chKey = ch.Key()
+			}
+			if w.player.activeRoute != nil {
+				route = w.player.activeRoute.Get()
+			}
+			return fmt.Sprintf("%s\x00%s\x00%s\x00%d\x00%t\x00%t\x00%p\x00%d\x00%t\x00%s\x00%d", curLang, searchSig.Get(), w.player.epgSelectedDay.Get(),
+				w.player.guideRev.Get(), w.player.epgLoading.Get(), diagAtFooter.Get(), res, resLen,
+				a.player.epgDiagOpen, chKey, route)
 		}, func(_ string) {
 			lang := i18n.ResolveLanguage(a.settings.language)
 			if w != nil && w.appearance.resolvedLang != nil {
 				lang = w.appearance.resolvedLang.Peek()
 			}
 			tr := func(key string) string { return i18n.TForLang(lang, key) }
+			// Catch-up eligibility belongs to the channel the key tracks: it is
+			// read inside the dynamic so a channel/route switch updates the
+			// 回看/拷贝/加日历 actions together with the title.
+			cfg := a.findConfigByID(a.player.configID)
+			activeCh := a.activeRouteChannel()
+			cfgCatchup, cfgSource := catchupConfigDefaults(cfg, activeCh)
+			canCatchup := activeCh != nil && player.SupportsCatchup(activeCh, cfgCatchup, cfgSource)
 			hasPrograms := a.player.epgResult != nil && len(a.player.epgResult.Programs) > 0
 			now := playerEPGNow()
 			curProg, _ := a.currentAndNextLiveEPGAt(now)
@@ -18710,6 +19227,7 @@ func (a *app) renderPlayerEPGDrawerPadded(w *windowSignals, searchEl *ui.Element
 						if a.player.epgDiagOpen {
 							pendingScroll = 0
 						}
+						a.playerExtra().guideRev++
 						a.publishUI(changePlayerGuide)
 
 					})
@@ -18757,6 +19275,8 @@ func (a *app) renderPlayerEPGDrawerPadded(w *windowSignals, searchEl *ui.Element
 										}).Key("epg-empty-diag-btn").OnClick(func() {
 											a.player.epgDiagOpen = true
 											diagAtFooter.Set(false)
+											a.playerExtra().guideRev++
+											a.publishUI(changePlayerGuide)
 
 										})
 										action.Button(tr("EPG 设置"), action.ButtonProps{
@@ -18806,7 +19326,13 @@ func (a *app) renderPlayerEPGDrawerPadded(w *windowSignals, searchEl *ui.Element
 			}
 			footer := func() {
 				// APTV bottom footer bar: 正在播放 + 查看节目单来源详情 (26-player-epg.png).
+				// A reveal counter (outside the rebuilt body) tells the next
+				// build to scroll the opened diagnostics card into view.
 				revealFooterDiagnostics := false
+				if n := revealFooterDiag.Peek(); n != lastFooterReveal {
+					lastFooterReveal = n
+					revealFooterDiagnostics = true
+				}
 				if hasFooter {
 					// TODO(mygo 1.0): .Background(tk.FillTertiary) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.Background(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
 					ui.Column().Style(s.Width(s.Fill), s.Padding(10, 12), s.Radius(12), s.Background(tk.FillTertiary), s.Align(s.Center), s.Gap(8)).Children(func() {
@@ -18818,7 +19344,10 @@ func (a *app) renderPlayerEPGDrawerPadded(w *windowSignals, searchEl *ui.Element
 						}).Key("epg-source-details-btn").OnClick(func() {
 							a.player.epgDiagOpen = !a.player.epgDiagOpen || !diagAtFooter.Peek()
 							diagAtFooter.Set(a.player.epgDiagOpen)
-							revealFooterDiagnostics = a.player.epgDiagOpen
+							if a.player.epgDiagOpen {
+								revealFooterDiag.Set(revealFooterDiag.Peek() + 1)
+							}
+							a.playerExtra().guideRev++
 							a.publishUI(changePlayerGuide)
 
 						})
@@ -19221,6 +19750,8 @@ func (a *app) renderEPGDiagnosticsCard() {
 				Size:    theme.Small,
 			}).Key("epg-diag-close").OnClick(func() {
 				a.player.epgDiagOpen = false
+				a.playerExtra().guideRev++
+				a.publishUI(changePlayerGuide)
 
 			})
 		})
@@ -20121,13 +20652,14 @@ func (a *app) renderPlayerChannelListDrawer(w *windowSignals) {
 			ui.Text(tr("暂无频道列表")).Style(s.FontSize(13), s.TextColor(tk.TextDescription))
 			return
 		}
-		visible := a.playerChannelListVisibleFor(w.player.channelFilter.Peek())
-		// TODO(mygo 1.0): this if runs once, as the view is made: if it depends on state, use ui.Show, ui.For or ui.Dynamic
-		if len(visible) == 0 {
-			// TODO(mygo 1.0): .TextColor(tk.TextDescription) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.TextColor(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
+		// The filter lives outside the list's own rebuild: typing narrows the
+		// rows without remounting (and blurring) the input, so the empty state
+		// follows the filter signal instead of the build-time value.
+		ui.Show(func() bool {
+			return len(a.playerChannelListVisibleFor(w.player.channelFilter.Get())) == 0
+		}, func() {
 			ui.Text(tr("未找到匹配频道")).Style(s.FontSize(12.5), s.TextColor(tk.TextDescription))
-			return
-		}
+		})
 		playlist := a.player.playlist
 		chList := ui.List(func() []int {
 			return a.playerChannelListVisibleFor(w.player.channelFilter.Get())
@@ -20214,9 +20746,13 @@ func (a *app) renderPlayerDLNAModal(isVOD bool, dur time.Duration) {
 }
 
 func (a *app) renderPlayerDLNABody(isVOD bool, dur time.Duration, standalone bool) {
+	a.renderPlayerDLNABodyLang(isVOD, dur, standalone, i18n.ResolveLanguage(a.settings.language))
+}
+
+func (a *app) renderPlayerDLNABodyLang(isVOD bool, dur time.Duration, standalone bool, lang i18n.Lang) {
 	c := ui.Current()
 	tk := lobeTokens()
-	tr := i18n.Translator(a.settings.language)
+	tr := func(key string) string { return i18n.TForLang(lang, key) }
 
 	renderRescan := func() {
 		// TODO(mygo 1.0): c.Key is gone: give an element its key with .Key(k), and keyed rows with ui.For
