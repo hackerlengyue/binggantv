@@ -12,6 +12,7 @@ import (
 	"time"
 	"weak"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
 	"github.com/lobehub/lobe-mygo/pkg/feedback"
@@ -88,7 +89,11 @@ func (a *app) syncUpdateCheckBusy(st *updateCheckExtraState) {
 	if a == nil || st == nil {
 		return
 	}
+	prev := a.updateCheckBusy
 	a.updateCheckBusy = st.manualBusy || st.autoBusy
+	if a.updateCheckBusy != prev {
+		a.publishUI(changeSettings)
+	}
 }
 
 // cancelSettingsUpdateCheck retires any Settings-window-owned manual update
@@ -262,7 +267,7 @@ func (a *app) startUpdateCheckInternal(isAuto bool) bool {
 			a.storeRestoreMu.RUnlock()
 			a.endStoreWrite()
 		}
-		a.dispatchTo(winScopeSettings, func() {
+		a.dispatchUI(changeSettings, func() {
 			if a.isShuttingDown() {
 				return
 			}
@@ -360,64 +365,86 @@ func updaterErrorText(lang string, err error) string {
 	}
 }
 
-// renderUpdateCheckStatus paints the inline result card below the 版本更新 row.
-func (a *app) renderUpdateCheckStatus(c *ui.Context) {
-	tr := i18n.Translator(a.settings.language)
-	tk := lobeTokens(c)
-	switch {
-	case a.updateCheckBusy:
-		layout.Divider(c, layout.DividerProps{})
-		ui.Row(c.Key("about-update-busy")).FillWidth().Padding(11, 14).AlignItems(ui.Center).Gap(10).Children(func() {
-			feedback.Spin(c, feedback.SpinProps{Size: theme.Small}, nil).Shrink(0)
-			ui.Text(c, tr("正在检查更新…")).FontSize(12.5).TextColor(tk.TextSecondary)
+// mountUpdateCheckStatus paints the inline result card below the 版本更新 row.
+// It follows the window's update-check signals, so a check started by the
+// startup timer or by another window lands here without a rebuild.
+func (a *app) mountUpdateCheckStatus(w *windowSignals) {
+	c := ui.Current()
+	tr := trFunc(w)
+	tkText := func(pick func(*theme.Tokens) s.Color) s.Attr {
+		return theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(pick(tk)) })
+	}
+	busy := func() bool { return w.settings.updateCheckBusy.Get() }
+	hasErr := func() bool {
+		return !busy() && w.settings.updateCheckErr.Get() != ""
+	}
+	hasResult := func() bool {
+		return !busy() && w.settings.updateCheckErr.Get() == "" && w.settings.updateCheckResult.Get() != nil
+	}
+
+	ui.Show(busy, func() {
+		layout.Divider(layout.DividerProps{})
+		ui.Row().Key("about-update-busy").Style(s.Width(s.Fill), s.Padding(11, 14), s.Align(s.Center), s.Gap(10)).Children(func() {
+			feedback.Spin(feedback.SpinProps{Size: theme.Small}, nil).Style(s.NoShrink(true))
+			ui.Text(tr("正在检查更新…")).Style(s.FontSize(12.5), tkText(func(tk *theme.Tokens) s.Color { return tk.TextSecondary }))
 		})
-	case a.updateCheckErr != "":
-		layout.Divider(c, layout.DividerProps{})
-		ui.Column(c.Key("about-update-error")).FillWidth().Padding(11, 14).Gap(6).Children(func() {
-			ui.Text(c, tr("检查更新失败：")+a.updateCheckErr).FontSize(12).TextColor(tk.Error)
-			if action.Button(c.Key("about-update-retry"), tr("检查更新"), action.ButtonProps{
+	})
+	ui.Show(hasErr, func() {
+		layout.Divider(layout.DividerProps{})
+		ui.Column().Key("about-update-error").Style(s.Width(s.Fill), s.Padding(11, 14), s.Gap(6)).Children(func() {
+			ui.Text(func() string {
+				return tr("检查更新失败：")() + w.settings.updateCheckErr.Get()
+			}).Style(s.FontSize(12), tkText(func(tk *theme.Tokens) s.Color { return tk.Error }))
+			action.Button(tr("检查更新"), action.ButtonProps{
 				Variant: action.Default,
 				Size:    theme.Small,
-			}).Clicked() {
+			}).OnClick(func() {
 				a.startUpdateCheck()
-			}
+			})
 		})
-	case a.updateCheckResult != nil:
-		res := a.updateCheckResult
-		layout.Divider(c, layout.DividerProps{})
-		ui.Column(c.Key("about-update-result")).FillWidth().Padding(11, 14).Gap(8).Children(func() {
-			if !res.HasUpdate {
-				ui.Text(c, fmt.Sprintf(tr("已是最新版本（v%s）"), displayVersion(res.Current))).
-					FontSize(12.5).TextColor(tk.TextSecondary)
+	})
+	ui.Show(hasResult, func() {
+		ui.DynamicOn(w.settings.updateCheckResult.Get, func(res *updater.Result) {
+			if res == nil {
 				return
 			}
-			ui.Text(c, fmt.Sprintf(tr("发现新版本 v%s（当前 v%s）"),
-				displayVersion(res.Release.Version), displayVersion(res.Current))).
-				FontSize(13).FontWeight(600).TextColor(tk.TextHeading)
-			if name := strings.TrimSpace(res.Release.Name); name != "" && name != res.Release.Version {
-				ui.Text(c, name).FontSize(12).TextColor(tk.TextSecondary)
-			}
-			if body := strings.TrimSpace(res.Release.Body); body != "" {
-				ui.Text(c, tr("更新说明")).FontSize(12).FontWeight(600).TextColor(tk.TextHeading)
-				layout.ScrollArea(c.Key("about-update-notes"), layout.ScrollAreaProps{}, func() {
-					ui.Text(c, body).FontSize(12).TextColor(tk.TextSecondary)
-				}).FillWidth().MaxHeight(160)
-			}
-			if action.Button(c.Key("about-update-download"), tr("前往下载"), action.ButtonProps{
-				Variant: action.Filled,
-				Size:    theme.Small,
-			}).Clicked() {
-				// Re-check the URL at the click boundary: the checker already
-				// validated it, but the browser launch is the last place a
-				// javascript:/file: pivot could still happen.
-				if updater.IsAllowedReleaseURL(res.Release.HTMLURL) {
-					c.Services().OpenURL(res.Release.HTMLURL)
-				} else {
-					a.setNoticeFor(winScopeSettings, tr("检查更新失败：")+updaterErrorText(a.settings.language, updater.ErrInvalidRelease), true)
+			layout.Divider(layout.DividerProps{})
+			ui.Column().Key("about-update-result").Style(s.Width(s.Fill), s.Padding(11, 14), s.Gap(8)).Children(func() {
+				if !res.HasUpdate {
+					ui.Text(func() string {
+						return fmt.Sprintf(tr("已是最新版本（v%s）")(), displayVersion(res.Current))
+					}).Style(s.FontSize(12.5), tkText(func(tk *theme.Tokens) s.Color { return tk.TextSecondary }))
+					return
 				}
-			}
+				ui.Text(func() string {
+					return fmt.Sprintf(tr("发现新版本 v%s（当前 v%s）")(),
+						displayVersion(res.Release.Version), displayVersion(res.Current))
+				}).Style(s.FontSize(13), s.FontWeight(s.Semibold), tkText(func(tk *theme.Tokens) s.Color { return tk.TextHeading }))
+				if name := strings.TrimSpace(res.Release.Name); name != "" && name != res.Release.Version {
+					ui.Text(name).Style(s.FontSize(12), tkText(func(tk *theme.Tokens) s.Color { return tk.TextSecondary }))
+				}
+				if body := strings.TrimSpace(res.Release.Body); body != "" {
+					ui.Text(tr("更新说明")).Style(s.FontSize(12), s.FontWeight(s.Semibold), tkText(func(tk *theme.Tokens) s.Color { return tk.TextHeading }))
+					layout.ScrollArea(layout.ScrollAreaProps{}, func() {
+						ui.Text(body).Style(s.FontSize(12), tkText(func(tk *theme.Tokens) s.Color { return tk.TextSecondary }))
+					}).Key("about-update-notes").Style(s.Width(s.Fill), s.MaxHeight(160))
+				}
+				action.Button(tr("前往下载"), action.ButtonProps{
+					Variant: action.Filled,
+					Size:    theme.Small,
+				}).OnClick(func() {
+					// Re-check the URL at the click boundary: the checker already
+					// validated it, but the browser launch is the last place a
+					// javascript:/file: pivot could still happen.
+					if updater.IsAllowedReleaseURL(res.Release.HTMLURL) {
+						c.OpenURL(res.Release.HTMLURL)
+					} else {
+						a.setNoticeFor(winScopeSettings, tr("检查更新失败：")()+updaterErrorText(a.settings.language, updater.ErrInvalidRelease), true)
+					}
+				})
+			})
 		})
-	}
+	})
 }
 
 func displayVersion(raw string) string {

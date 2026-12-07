@@ -67,7 +67,7 @@ func TestAboutChangelogModalRendersReleasesAndCloses(t *testing.T) {
 	a.settings.language = "简体中文"
 	a.settingsCategoryID = "about"
 	a.updateLogModalOpen = true
-	tt := ui.NewTester(a.settingsWindowView, 1000, 700)
+	tt := newUITester(t, a.settingsWindowView, 1000, 700)
 	tt.Frame()
 	for _, want := range []string{"更新日志", "完成", "v0.1.7", "当前版本", "v0.1.6", "v0.1.0", "Windows 右侧顶栏窗口拖拽修复"} {
 		if !tt.HasText(want) {
@@ -95,7 +95,7 @@ func TestAboutChangelogModalRendersReleasesAndCloses(t *testing.T) {
 	scrollX := v017Rect.X + v017Rect.W/2
 	scrollY := v017Rect.Y + 40
 	for range 20 {
-		tt.Scroll(scrollX, scrollY, 0, 180)
+		tt.Scroll(ui.Point{X: scrollX, Y: scrollY}, 0, 180)
 		tt.Frame()
 	}
 	v010After, ok := tt.Find("v0.1.0")

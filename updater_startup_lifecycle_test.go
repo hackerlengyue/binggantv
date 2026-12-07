@@ -7,8 +7,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/egoist/mygo/ui"
 )
 
 func TestStartupUpdateCheckSurvivesClosingSettings(t *testing.T) {
@@ -77,7 +75,7 @@ func TestStartupUpdateCheckSurvivesClosingSettings(t *testing.T) {
 	}
 
 	// Reopening Settings -> About must show the available update.
-	tt := ui.NewTester(a.settingsWindowView, 1000, 1100)
+	tt := newUITester(t, a.settingsWindowView, 1000, 1100)
 	if !tt.HasText(fmt.Sprintf("发现新版本 v9.8.7（当前 v%s）", desktopAppVersion)) ||
 		!tt.HasText("前往下载") || !tt.HasText("Startup release notes") {
 		t.Fatalf("About view missing startup update details after reopen: %q", tt.Texts())
@@ -375,7 +373,7 @@ func TestCanceledManualRecheckPreservesStartupUpdateResult(t *testing.T) {
 		t.Fatal("manual recheck did not enter busy state")
 	}
 	// While busy, the About view shows the loading spinner while retaining the published result.
-	ttBusy := ui.NewTester(a.settingsWindowView, 1000, 1100)
+	ttBusy := newUITester(t, a.settingsWindowView, 1000, 1100)
 	if !ttBusy.HasText("正在检查更新…") {
 		t.Fatalf("About view missing busy indicator during manual recheck: %q", ttBusy.Texts())
 	}
@@ -407,7 +405,7 @@ doneDrain:
 	}
 
 	// 4. Reopening Settings -> About still displays the startup update result.
-	tt := ui.NewTester(a.settingsWindowView, 1000, 1100)
+	tt := newUITester(t, a.settingsWindowView, 1000, 1100)
 	if !tt.HasText(fmt.Sprintf("发现新版本 v9.8.7（当前 v%s）", desktopAppVersion)) ||
 		!tt.HasText("前往下载") || !tt.HasText("Startup release notes") {
 		t.Fatalf("reopened About view missing startup update result: %q", tt.Texts())

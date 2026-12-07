@@ -70,7 +70,7 @@ func settingsPageClick(t *testing.T, tt *ui.Tester, label string) {
 // guard skipped the restart and left the engine permanently on the off track.
 func TestSettingsSubtitleAutoReenablesNativeTrackWithoutProbeMetrics(t *testing.T) {
 	a, surface := newSettingsNativeSubtitleTestApp(t, nil, 7)
-	tt := ui.NewTester(a.settingsWindowView, 1000, 1100)
+	tt := newUITester(t, a.settingsWindowView, 1000, 1100)
 	settingsPageClick(t, tt, "关闭") // open the select; the value is already 关闭
 	settingsPageClick(t, tt, "自动")
 
@@ -120,7 +120,7 @@ func TestSettingsResetRestartsEmbeddedSubtitles(t *testing.T) {
 func TestSettingsSubtitleAutoClampsNativeOnlyTrackIndex(t *testing.T) {
 	a, surface := newSettingsNativeSubtitleTestApp(t, nil, 7)
 	a.player.subTrackIdx = 5
-	tt := ui.NewTester(a.settingsWindowView, 1000, 1100)
+	tt := newUITester(t, a.settingsWindowView, 1000, 1100)
 	settingsPageClick(t, tt, "关闭")
 	settingsPageClick(t, tt, "自动")
 
@@ -137,7 +137,7 @@ func TestSettingsSubtitleAutoClampsNativeOnlyTrackIndex(t *testing.T) {
 func TestSettingsSubtitleAutoUsesNativeTracksWhenProbeListEmpty(t *testing.T) {
 	metrics := &player.StreamMetrics{SubtitleTracks: []player.TrackItem{}}
 	a, surface := newSettingsNativeSubtitleTestApp(t, metrics, 7)
-	tt := ui.NewTester(a.settingsWindowView, 1000, 1100)
+	tt := newUITester(t, a.settingsWindowView, 1000, 1100)
 	settingsPageClick(t, tt, "关闭")
 	settingsPageClick(t, tt, "自动")
 
@@ -203,7 +203,7 @@ func TestSettingsSubtitleTranslationTogglesNativeOnlyTrack(t *testing.T) {
 		return previousStream(ctx, ffmpegPath, mediaURL, userAgent, headers, proxyURL, disableSystemProxy, trackIdx, onCue)
 	}
 	t.Cleanup(func() { streamEmbeddedSubtitlesFn = previousStream })
-	tt := ui.NewTester(a.settingsWindowView, 960, 900)
+	tt := newUITester(t, a.settingsWindowView, 960, 900)
 
 	settingsPageClick(t, tt, "启用字幕翻译")
 	if !a.settings.enableSubTranslation {
@@ -373,7 +373,7 @@ func TestSettingsSubtitleTranslationKeepsNativeTrackWhenExtractorUnavailable(t *
 	a, surface := settingsNativeHandoffTestApp(t, &player.StreamMetrics{SubtitleTracks: []player.TrackItem{{Language: "eng"}}})
 	a.settingsCategoryID = "ai"
 	a.settings.enableSubTranslation = false
-	tt := ui.NewTester(a.settingsWindowView, 960, 900)
+	tt := newUITester(t, a.settingsWindowView, 960, 900)
 
 	settingsPageClick(t, tt, "启用字幕翻译")
 	if !a.settings.enableSubTranslation {
@@ -476,7 +476,7 @@ func TestSettingsSubtitleTranslationDisableRestoresOutOfRangeNativeTrack(t *test
 			a.settings.enableSubTranslation = true
 			a.player.subtitleMode = 1
 			a.player.subTrackIdx = tc.idx
-			tt := ui.NewTester(a.settingsWindowView, 960, 900)
+			tt := newUITester(t, a.settingsWindowView, 960, 900)
 
 			settingsPageClick(t, tt, "启用字幕翻译")
 			if a.settings.enableSubTranslation {
@@ -2621,7 +2621,7 @@ func TestDeleteUserProxyReloadsOnlyHydratedConfigs(t *testing.T) {
 func TestSettingsWebDAVCardRenders(t *testing.T) {
 	a := newApp()
 	a.settings.language = "简体中文"
-	tt := ui.NewTester(a.renderAPTVSettingsWebDAV, 820, 560)
+	tt := newSettingsWebDAVTester(t, a, 820, 560)
 	for _, label := range []string{
 		"WebDAV 云同步",
 		"服务器地址",
@@ -2656,7 +2656,7 @@ func TestSettingsWebDAVTestConnectionClick(t *testing.T) {
 	jobs := make(chan func(), 4)
 	a.setWindowHooks(windowHooks{dispatch: func(fn func()) { jobs <- fn }})
 
-	tt := ui.NewTester(a.renderAPTVSettingsWebDAV, 820, 560)
+	tt := newSettingsWebDAVTester(t, a, 820, 560)
 	if err := tt.Click("测试连接"); err != nil {
 		t.Fatalf("click 测试连接: %v, texts: %v", err, tt.Texts())
 	}
@@ -2944,7 +2944,7 @@ func TestSettingsWebDAVRemotePathKeepsTypedSlash(t *testing.T) {
 	a.settings.language = "简体中文"
 	a.settings.webdavRemotePath = ""
 	t.Cleanup(a.flushWebDAVLocalPersist)
-	tt := ui.NewTester(a.settingsWindowView, 1000, 1400)
+	tt := newUITester(t, a.settingsWindowView, 1000, 1400)
 	focusWebDAVSettingsInput(t, tt, "远程文件名")
 	tt.Type("folder")
 	tt.Type("/")
@@ -3066,7 +3066,7 @@ func TestSettingsWebDAVEditsLeaveUIStateRevisionUnchanged(t *testing.T) {
 				a.flushWebDAVLocalPersist()
 				_ = a.flushUIStatePersist(true)
 			})
-			tt := ui.NewTester(a.settingsWindowView, 1000, 1400)
+			tt := newUITester(t, a.settingsWindowView, 1000, 1400)
 			for _, edit := range []struct{ label, value string }{
 				{"服务器地址", "https://dav.example.test/"},
 				{"用户名", "alice"},
@@ -3171,12 +3171,8 @@ func TestWebDAVFieldsFitAndRemainEditableAtSettingsMinimum(t *testing.T) {
 		t.Run(lang, func(t *testing.T) {
 			a := newApp()
 			a.settings.language = lang
-			tt := ui.NewTester(func(c *ui.Context) {
-				lobeApplyLangDirection(c, lang)
-				ui.Row(c).Fill().Children(func() {
-					ui.Box(c).Width(180).Shrink(0)
-					ui.Column(c).Grow(1).MinWidth(0).Children(func() { a.renderAPTVSettingsWebDAV(c) })
-				})
+			tt := newUITester(t, func() {
+				mountSettingsWebDAVPane(a)
 			}, 700, 620)
 			for _, field := range []struct {
 				label string
@@ -3238,8 +3234,8 @@ func TestBackupPickerIgnoresCompletionAfterSettingsClose(t *testing.T) {
 	win := new(mygo.Window)
 	jobs := make(chan func(), 4)
 	a.setWindowHooks(windowHooks{
-		settingsWin:    func() *mygo.Window { return win },
-		dispatchScoped: func(_ windowScope, fn func()) { jobs <- fn },
+		settingsWin: func() *mygo.Window { return win },
+		dispatch:    func(fn func()) { jobs <- fn },
 	})
 	backupOpenDialog = func(opts mygo.OpenDialogOptions) ([]string, error) {
 		if opts.Parent == nil {
@@ -3336,4 +3332,26 @@ func TestBackupRestoreCancelsPreviewJobsWhenNetworkInputsChange(t *testing.T) {
 			waitPreviewRefreshTest(t, a)
 		})
 	}
+}
+
+// mountSettingsWebDAVPane mounts only the WebDAV card under a synthetic
+// Settings window mount, so the card can be measured at any width without the
+// rest of the Settings rail.
+func mountSettingsWebDAVPane(a *app) {
+	a.mountWindowUI(windowSettings, func(w *windowSignals) {
+		st := newMountedSettingsState(a, w)
+		ui.Current().Root().Direction(lobeLangDirection(a.settings.language))
+		applyAPTVTheme(w, false)
+		a.watchWindowUI(w, changeSettings|changeShortcuts|changeCatalog|changePlayerChrome, st.project)
+		ui.DynamicOn(func() i18n.Lang {
+			return i18n.ResolveLanguage(w.appearance.language.Get())
+		}, func(i18n.Lang) {
+			a.renderAPTVSettingsWebDAV(st)
+		})
+	})()
+}
+
+func newSettingsWebDAVTester(t *testing.T, a *app, width, height float32) *ui.Tester {
+	t.Helper()
+	return newUITester(t, func() { mountSettingsWebDAVPane(a) }, width, height)
 }
