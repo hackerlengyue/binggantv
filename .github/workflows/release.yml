@@ -304,10 +304,11 @@ jobs:
   package-linux:
     name: Package Linux
     needs: [prepare, test]
-    # Ubuntu 22.04 (glibc 2.35) is the oldest supported runtime. Building on
-    # 24.04 would pick up libmpv2 and dependencies that require glibc 2.38 and
-    # fail on 22.04 machines.
-    runs-on: ubuntu-22.04
+    # Ubuntu 24.04 (glibc 2.39) is the oldest supported runtime: it ships
+    # GTK 4.14 and WebKitGTK 6.0, which MyGo v1.0.0-beta.2 requires, while
+    # 22.04's GTK 4.6 is too old. Building here keeps the portable bundle on
+    # the 24.04 floor.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - name: Checkout
@@ -358,9 +359,9 @@ jobs:
           # patchelf writes the relocatable $ORIGIN RUNPATHs for libmpv and its
           # private dependencies.
           sudo apt-get install -y --no-install-recommends patchelf
-          # Ubuntu 22.04 ships libmpv1; newer releases ship libmpv2. Install
-          # whichever this runner has so the portable bundle stays on the
-          # glibc 2.35 baseline instead of borrowing a newer runner's libmpv.
+          # Ubuntu 24.04 ships libmpv2; keep libmpv1 as a fallback for a
+          # runner whose repositories only carry the older name. The bundle
+          # stays on the runner's glibc 2.39 baseline.
           libmpv_package=""
           for candidate in libmpv2 libmpv1; do
             if sudo apt-get install -y --no-install-recommends "$candidate"; then
@@ -439,8 +440,8 @@ jobs:
             echo "::error::AppImage ${appimages[0]} is missing usr/bin/lib/libmpv.so.{2,1} lookup path." >&2
             exit 1
           fi
-          # The portable bundle must run on the Ubuntu 22.04 baseline (glibc
-          # 2.35). The runner is pinned there, and this catches a bundled
+          # The portable bundle must run on the Ubuntu 24.04 baseline (glibc
+          # 2.39). The runner is pinned there, and this catches a bundled
           # library that still references newer GLIBC symbols. Enumeration uses
           # find with its exit status captured explicitly, every file's header
           # is read (an unreadable file fails closed), and each ELF is
@@ -629,16 +630,16 @@ jobs:
               echo "::error::No GLIBC symbol versions were found in ${#dynamic_files[@]} scanned dynamic ELF files; cannot verify the glibc baseline." >&2
               return 1
             fi
-            newest_glibc="$(printf '%s\n2.35\n' "$glibc_versions" | sort -V | tail -n 1)"
-            if [[ "$newest_glibc" != "2.35" ]]; then
-              echo "::error::Bundled libraries require glibc $newest_glibc, newer than the Ubuntu 22.04 baseline 2.35." >&2
+            newest_glibc="$(printf '%s\n2.39\n' "$glibc_versions" | sort -V | tail -n 1)"
+            if [[ "$newest_glibc" != "2.39" ]]; then
+              echo "::error::Bundled libraries require glibc $newest_glibc, newer than the Ubuntu 24.04 baseline 2.39." >&2
               return 1
             fi
           }
           verify_glibc_baseline "$extract_dir/squashfs-root"
           depends="$(dpkg-deb -f "${debs[0]}" Depends)"
           recommends="$(dpkg-deb -f "${debs[0]}" Recommends)"
-          if [[ "$depends" != 'libgtk-3-0 | libgtk-3-0t64, libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37' ]]; then
+          if [[ "$depends" != 'libgtk-4-1 (>= 4.14), libwebkitgtk-6.0-4' ]]; then
             echo "::error::Unexpected .deb Depends: $depends" >&2
             exit 1
           fi
@@ -828,12 +829,12 @@ jobs:
   verify-linux-runtime:
     name: Verify Linux runtime (relocated, no LD_LIBRARY_PATH)
     needs: package-linux
-    # Baseline runtime image: the same Ubuntu 22.04 (glibc 2.35) floor the
+    # Baseline runtime image: the same Ubuntu 24.04 (glibc 2.39) floor the
     # bundle targets, deliberately without libmpv installed, so the only
     # libmpv available is the one carried by the tarball. LD_LIBRARY_PATH is
     # unset during the smoke test, so a missing $ORIGIN RUNPATH cannot be
     # masked by the build environment.
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - name: Download Linux artifacts
@@ -850,8 +851,8 @@ jobs:
           # libraries libmpv is expected to take from the system. libmpv
           # itself is deliberately NOT installed: the tarball must supply it.
           sudo apt-get install -y --no-install-recommends \
-            libgtk-3-0 libwebkit2gtk-4.0-37 \
-            libasound2 libpulse0 libvulkan1 \
+            libgtk-4-1 libwebkitgtk-6.0-4 \
+            libasound2t64 libpulse0 libvulkan1 \
             libegl1 libgl1 libgbm1 libdrm2 \
             libx11-6 libxext6 libxinerama1 libxrandr2 libxss1 libxv1 \
             libwayland-client0 libwayland-cursor0 libwayland-egl1
@@ -906,6 +907,10 @@ jobs:
           # RUNPATH fails here instead of being hidden by the build shell.
           (cd / && env -u LD_LIBRARY_PATH python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1])' "${bundled[0]}")
           echo "Loaded bundled libmpv from $bundle without LD_LIBRARY_PATH."
+
+          # Also verify the baseline Linux runtime satisfies MyGo beta.2's
+          # GTK >= 4.14 and WebKitGTK 6.0 floor directly.
+          (cd / && env -u LD_LIBRARY_PATH python3 -c 'import ctypes, sys; gtk = ctypes.CDLL("libgtk-4.so.1"); gtk.gtk_get_major_version.restype = ctypes.c_uint; gtk.gtk_get_minor_version.restype = ctypes.c_uint; ver = (gtk.gtk_get_major_version(), gtk.gtk_get_minor_version()); ver >= (4, 14) or sys.exit(f"GTK {ver[0]}.{ver[1]} < 4.14"); ctypes.CDLL("libwebkitgtk-6.0.so.4"); print(f"Verified host GTK {ver[0]}.{ver[1]} and WebKitGTK 6.0.")')
 
   release:
     name: Publish Release

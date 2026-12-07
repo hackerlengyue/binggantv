@@ -49,7 +49,7 @@ Cookie TV（饼干TV）是一个用纯 Go（`CGO_ENABLED=0`）和 MyGo 开发的
 | --- | --- |
 | macOS (`13.0+`) | Apple Silicon (`arm64`) 与 Intel (`amd64`)；内嵌 Swift `appleplayer`（KSPlayer + AVPlayer），打包为签名 LZMA `.dmg`（约 20 MB）。 |
 | Windows (`x64`) | 内置 `libmpv` 与外部播放器回退；打包为 `.msi` 安装包与便携 `.zip`。 |
-| Linux (`x64`) | 内置 `libmpv` 与外部播放器回退；打包为 `.AppImage`、`.deb` 与 `.tar.gz`。 |
+| Linux (`x64`，Ubuntu 24.04+) | 内置 `libmpv` 与外部播放器回退；打包为 `.AppImage`、`.deb` 与 `.tar.gz`。 |
 
 ## 快速开始
 
@@ -57,7 +57,7 @@ Cookie TV（饼干TV）是一个用纯 Go（`CGO_ENABLED=0`）和 MyGo 开发的
 
 前往 [Releases](https://github.com/hackerlengyue/binggantv/releases) 下载对应平台的安装包，或在 [Actions 构建记录](https://github.com/hackerlengyue/binggantv/actions/workflows/ci.yml) 里获取最新自动构建产物与 `.sha256` 校验文件。
 
-Linux 运行依赖包括 `libgtk-3-0 | libgtk-3-0t64` 和 `libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37`。建议为播放安装 `libmpv2 | libmpv1`，为系统托盘安装 `libayatana-appindicator3-1 | libappindicator3-1`。`ffmpeg` 可选。
+Linux 版要求 Ubuntu 24.04+ / Debian 13+ / Fedora 40+（GTK 4.14+ 与 WebKitGTK 6.0），对应 Debian 运行依赖 `libgtk-4-1 (>= 4.14)` 和 `libwebkitgtk-6.0-4`；Ubuntu 22.04 的 GTK 4.6 过旧，无法运行。建议为播放安装 `libmpv2 | libmpv1`。系统托盘通过会话 D-Bus 的 StatusNotifierItem 提供，无需额外库；安装 `xdg-desktop-portal` 后文件对话框与深色模式跟随桌面 portal。`ffmpeg` 可选。
 
 ### 从源码运行
 

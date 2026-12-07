@@ -9,8 +9,11 @@
 #
 # Playback on Linux uses the in-process libmpv backend when libmpv can be
 # loaded, and falls back to other engines when it cannot, so libmpv is never a
-# hard dependency: the .deb declares it as "Recommends: libmpv2 | libmpv1",
-# and recommends libayatana-appindicator3-1 | libappindicator3-1 for tray support.
+# hard dependency: the .deb declares it as "Recommends: libmpv2 | libmpv1".
+# GTK 4.14+ and WebKitGTK 6.0 (for web pages) are the hard dependencies: the
+# .deb depends on libgtk-4-1 (>= 4.14) and libwebkitgtk-6.0-4. Tray icons are
+# StatusNotifierItems served on the session D-Bus, so no appindicator library
+# is needed, and file dialogs use xdg-desktop-portal when it is installed.
 # LIBMPV_SO bundles a specific libmpv.so.N into the portable
 # AppImage and tarball for machines without a system copy. The player looks for
 # <exedir>/lib/libmpv.so.{2,1} before the system paths, so bundled copies are
@@ -1536,7 +1539,7 @@ stage_appdir() {
 }
 
 # library_family_name reduces a library file name to the unversioned .so name
-# the linker uses: libgtk-3.so.0 -> libgtk-3.so, libssl.so -> libssl.so. A name
+# the linker uses: libgtk-4.so.1 -> libgtk-4.so, libssl.so -> libssl.so. A name
 # that ends in neither .so nor .so.<version> is not a shared library name.
 library_family_name() {
 	case "$1" in
@@ -1571,10 +1574,10 @@ is_base_library() {
 
 # Host desktop, graphics driver, and C++ runtime ABI libraries that portable
 # Linux bundles (AppImage / tarball) must leave on the host so GPU drivers and
-# the system GTK3/WebKit2GTK stack are never shadowed by build-host copies.
-# OpenSSL, GnuTLS and NSS are included: a bundled TLS stack would silently
-# replace the distribution's security updates. Each pattern matches the
-# unversioned family, so both libgtk-3.so.0 and an unversioned libgtk-3.so
+# the system GTK 4 / WebKitGTK 6.0 stack are never shadowed by build-host
+# copies. OpenSSL, GnuTLS and NSS are included: a bundled TLS stack would
+# silently replace the distribution's security updates. Each pattern matches
+# the unversioned family, so both libgtk-4.so.1 and an unversioned libgtk-4.so
 # (or libssl.so) are rejected.
 is_host_abi_library_name() {
 	local family
@@ -1587,18 +1590,19 @@ is_host_abi_library_name() {
 	libxcb-dri2.so | libxcb-dri3.so | libxcb-glx.so | libxcb-present.so | \
 	libxcb-randr.so | libxcb-render.so | libxcb-shm.so | libxcb-sync.so | \
 	libxcb-xfixes.so | libXext.so | libXfixes.so | \
-	libXrender.so | libXrandr.so | libXss.so | libXv.so | libXpresent.so | \
+	libXrender.so | libXrandr.so | libXss.so | libXv.so | \
 	libwayland-*.so | libasound.so | libpulse*.so | libpipewire-*.so | \
 	libglib-2.0.so | libgobject-2.0.so | libgmodule-2.0.so | libgio-2.0.so | \
 	libfontconfig.so | libfreetype.so | libharfbuzz.so | libfribidi.so | \
 	libdbus-1.so | libsystemd.so | libudev.so | libz.so | libexpat.so | \
 	libuuid.so | libgpg-error.so | libselinux.so | libpcre2-*.so | \
 	libmount.so | libblkid.so | libcap.so | libnss_*.so | \
-	libgtk-3.so | libgdk-3.so | libgdk_pixbuf-2.0.so | libepoxy.so | \
+	libgtk-4.so | libgsk-4.so | libgraphene-1.0.so | \
+	libgdk_pixbuf-2.0.so | libepoxy.so | \
 	libcairo.so | libcairo-gobject.so | \
 	libpango-1.0.so | libpangocairo-1.0.so | libpangoft2-1.0.so | \
 	libatk-1.0.so | libatk-bridge-2.0.so | libatspi.so | \
-	libwebkit2gtk-*.so | libjavascriptcoregtk-*.so | libsoup-*.so | \
+	libwebkitgtk-*.so | libjavascriptcoregtk-*.so | libsoup-*.so | \
 	libssl.so | libcrypto.so | libgnutls.so | libgcrypt.so | \
 	libnss3.so | libnspr4.so | libzstd.so | liblzma.so | libbz2.so)
 		return 0 ;;
@@ -1705,7 +1709,7 @@ bundle_libmpv_deps() {
 			resolved_base="$(basename "$resolved")"
 			# An explicit deps directory is still untrusted input. Check the
 			# entry name, the file its symlink resolves to, and the ELF
-			# DT_SONAME: an unversioned libgtk-3.so or libssl.so symlink, or
+			# DT_SONAME: an unversioned libgtk-4.so or libssl.so symlink, or
 			# a harmless-looking file whose SONAME is libssl.so.3, would
 			# otherwise shadow the host library the system expects to load.
 			soname="$(library_soname "$resolved")"
@@ -2019,8 +2023,8 @@ Maintainer: binggantv <binggantv@localhost>
 Installed-Size: $size
 Section: video
 Priority: optional
-Depends: libgtk-3-0 | libgtk-3-0t64, libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37
-Recommends: libmpv2 | libmpv1, libayatana-appindicator3-1 | libappindicator3-1
+Depends: libgtk-4-1 (>= 4.14), libwebkitgtk-6.0-4
+Recommends: libmpv2 | libmpv1
 Suggests: ffmpeg
 Description: IPTV player with live channels, EPG and casting
  binggantv plays M3U/M3U8 IPTV playlists with EPG, channel management and
@@ -2083,7 +2087,7 @@ print_plan() {
 			log "  usr/lib/mpv/  (private deps with \$ORIGIN RUNPATHs; requires patchelf)"
 		fi
 	else
-		log "  libmpv  (skipped: set LIBMPV_SO to bundle it; the .deb recommends libmpv2 | libmpv1 and libayatana-appindicator3-1 | libappindicator3-1)"
+		log "  libmpv  (skipped: set LIBMPV_SO to bundle it; the .deb recommends libmpv2 | libmpv1)"
 	fi
 	log "  $BUNDLE_ID.desktop (MimeType=$DESKTOP_MIME_TYPES)"
 	log "  binggantv.png, .DirIcon, AppRun"
@@ -2098,7 +2102,7 @@ print_plan() {
 		log "appimagetool is not installed; would skip: $appimage"
 	fi
 	if command -v dpkg-deb >/dev/null 2>&1; then
-		log "Would create: $deb (Recommends: libmpv2 | libmpv1, libayatana-appindicator3-1 | libappindicator3-1, Suggests: ffmpeg)"
+		log "Would create: $deb (Depends: libgtk-4-1 (>= 4.14), libwebkitgtk-6.0-4; Recommends: libmpv2 | libmpv1; Suggests: ffmpeg)"
 	else
 		log "dpkg-deb is not installed; would skip: $deb"
 	fi

@@ -16,7 +16,7 @@ concurrency:
 jobs:
   test:
     name: Tests and vet
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -169,7 +169,7 @@ jobs:
           recommends="$(dpkg-deb -f "${debs[0]}" Recommends)"
           echo "Depends: $depends"
           echo "Recommends: $recommends"
-          if [[ "$depends" != 'libgtk-3-0 | libgtk-3-0t64, libwebkit2gtk-4.1-0 | libwebkit2gtk-4.0-37' ]]; then
+          if [[ "$depends" != 'libgtk-4-1 (>= 4.14), libwebkitgtk-6.0-4' ]]; then
             echo "::error::Unexpected .deb Depends: $depends" >&2
             exit 1
           fi
