@@ -3196,6 +3196,9 @@ func (a *app) settingsWindowView(c *ui.Context) {
 	}
 
 	if !resetPerformed && (a.settings != prevSettings || a.collapsed != prevCollapsed || a.sidebarWidth != prevSideW) {
+		if prevSettings.autoFitPlayerWindow != a.settings.autoFitPlayerWindow {
+			a.consumePlayerChannelSelectionForFit()
+		}
 		inputSettings := a.settings
 		// A guarded toggle turned on is a request, not a change: the stored value goes back
 		// to off before anything below persists it or acts on it, and the confirmation is
@@ -4012,7 +4015,11 @@ func (a *app) performResetSettings() {
 	prevEnhanceActive := a.player.qualityEnhance || a.player.frameInterp
 	prevRecentlyMax := a.settings.recentlyMax
 	prevAppearance := a.settings.appearance
+	prevAutoFit := a.settings.autoFitPlayerWindow
 	a.settings = defaultUISettings()
+	if a.settings.autoFitPlayerWindow != prevAutoFit || !a.settings.autoFitPlayerWindow {
+		a.consumePlayerChannelSelectionForFit()
+	}
 	// The device-local WebDAV connection is preserved by ResetSettings (it is not part of
 	// the preference payload), so reload it instead of leaving the in-memory fields blank.
 	a.loadWebDAVLocalSettings()
@@ -4383,9 +4390,11 @@ func (a *app) applyRestoredBackupStateWithSelection(mode store.BackupRestoreMode
 	if sel.Settings {
 		a.clearShortcutSettingsUIState()
 	}
+	prevAutoFit := a.settings.autoFitPlayerWindow
 	if mode == store.BackupRestoreReplace {
 		if sel.Settings {
 			a.settings = defaultUISettings()
+			a.consumePlayerChannelSelectionForFit()
 			a.sidebarWidth = a.resetWidth()
 			a.sidebarWidthLoaded = false
 			a.collapsed = false
@@ -4405,6 +4414,9 @@ func (a *app) applyRestoredBackupStateWithSelection(mode store.BackupRestoreMode
 	}
 	if sel.Settings || (mode == store.BackupRestoreReplace && sel.UserProxies) {
 		a.loadPersistedStateFromStore()
+		if sel.Settings && (a.settings.autoFitPlayerWindow != prevAutoFit || !a.settings.autoFitPlayerWindow) {
+			a.consumePlayerChannelSelectionForFit()
+		}
 		a.pruneLocalVideoSizeCache()
 		if a.settings.appearance != prevAppearance {
 			a.applyNativeAppearance()

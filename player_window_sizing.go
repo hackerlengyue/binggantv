@@ -2,6 +2,10 @@ package main
 
 import (
 	"math"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 
 	"github.com/egoist/mygo"
 )
@@ -31,8 +35,23 @@ var playerFitWindowFor = func(a *app) playerFitWindow {
 // token. It is bumped only when the user opens or switches channels, never on
 // reconnect, retry, engine fallback, backend handover, or an adaptive
 // resolution change, so the opt-in aspect fit runs at most once per selection.
+// When opt-in auto-fit is off at selection time, the token is consumed up front
+// so enabling the setting later only affects subsequent channel selections and
+// never resizes a channel that is already playing.
 func (a *app) notePlayerChannelSelectionForFit() {
-	a.playerExtra().channelFitGen++
+	ex := a.playerExtra()
+	ex.channelFitGen++
+	if !a.settings.autoFitPlayerWindow {
+		ex.fittedChannelFitGen = ex.channelFitGen
+	}
+}
+
+// consumePlayerChannelSelectionForFit marks the current channel selection's
+// opt-in aspect-fit budget as spent, so toggling autoFitPlayerWindow off/on
+// never retroactively resizes the channel that is already playing.
+func (a *app) consumePlayerChannelSelectionForFit() {
+	ex := a.playerExtra()
+	ex.fittedChannelFitGen = ex.channelFitGen
 }
 
 // autoFitPlayerWindowPending reports whether the current channel selection
@@ -50,7 +69,14 @@ func (a *app) autoFitPlayerWindowPending() bool {
 // reported by the native backend. A snapshot from an older request is stale
 // and must not resize a window belonging to the current channel.
 func (a *app) maybeFitPlayerWindowToVideoAspect(reqID uint64, videoW, videoH int) bool {
-	if videoW <= 0 || videoH <= 0 || reqID != a.player.loadReqID || !a.autoFitPlayerWindowPending() {
+	if videoW <= 0 || videoH <= 0 || reqID != a.player.loadReqID {
+		return false
+	}
+	if !a.settings.autoFitPlayerWindow {
+		a.consumePlayerChannelSelectionForFit()
+		return false
+	}
+	if !a.autoFitPlayerWindowPending() {
 		return false
 	}
 	return a.applyPlayerWindowAspectFit(videoW, videoH)
@@ -79,24 +105,129 @@ func (a *app) applyPlayerWindowAspectFit(videoW, videoH int) bool {
 	return false
 }
 
+// linuxWaylandNoGlobalBounds reports whether the current platform is Linux
+// Wayland, where MyGo windows have no global screen coordinates and bounds.X/Y
+// are reported at (0,0).
+func linuxWaylandNoGlobalBounds() bool {
+	if runtime.GOOS != "linux" {
+		return false
+	}
+	return isLinuxWaylandEnv(
+		os.Getenv("GDK_BACKEND"),
+		os.Getenv("WAYLAND_DISPLAY"),
+		os.Getenv("XDG_SESSION_TYPE"),
+		os.Getenv("DISPLAY"),
+		linuxDefaultWaylandSocketExists(os.Getenv("XDG_RUNTIME_DIR")),
+	)
+}
+
+// linuxDefaultWaylandSocketExists checks for libwayland-client's implicit
+// default socket ($XDG_RUNTIME_DIR/wayland-0) used when WAYLAND_DISPLAY is unset.
+func linuxDefaultWaylandSocketExists(xdgRuntimeDir string) bool {
+	dir := strings.TrimSpace(xdgRuntimeDir)
+	if dir == "" {
+		return false
+	}
+	info, err := os.Stat(filepath.Join(dir, "wayland-0"))
+	return err == nil && info.Mode()&os.ModeSocket != 0
+}
+
+// isLinuxWaylandEnv mirrors GTK3's backend selection order on Linux so that
+// GDK_BACKEND fallback lists (e.g. "wayland,x11" without WAYLAND_DISPLAY),
+// libwayland's default wayland-0 socket, and forced backends (e.g. "wayland"
+// or "x11") match GTK's active display backend.
+func isLinuxWaylandEnv(gdkBackend, waylandDisplay, xdgSessionType, display string, hasDefaultWaylandSocket bool) bool {
+	hasWayland := strings.TrimSpace(waylandDisplay) != "" || hasDefaultWaylandSocket
+	hasX11 := strings.TrimSpace(display) != ""
+	if gdk := strings.ToLower(strings.TrimSpace(gdkBackend)); gdk != "" {
+		sawWayland := false
+		for part := range strings.SplitSeq(gdk, ",") {
+			switch strings.TrimSpace(part) {
+			case "wayland":
+				if hasWayland {
+					return true
+				}
+				sawWayland = true
+			case "x11":
+				if hasX11 {
+					return false
+				}
+			case "*":
+				if hasWayland {
+					return true
+				}
+				if hasX11 {
+					return false
+				}
+				if strings.EqualFold(strings.TrimSpace(xdgSessionType), "wayland") {
+					return true
+				}
+			}
+		}
+		return sawWayland
+	}
+	if hasWayland {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(xdgSessionType), "wayland") && !hasX11
+}
+
+// selectPlayerFitWorkArea picks the bounding work area for aspect fitting.
+// When global window coordinates are unavailable (Linux Wayland reporting
+// (0,0)) and multiple displays are connected, it intersects their dimensions
+// conservatively so the fitted window stays within whichever monitor currently
+// hosts it. Any non-zero window coordinate proves global positioning is active
+// and always enables clamping to that monitor's work area.
+func selectPlayerFitWorkArea(bounds mygo.Rectangle, areas []mygo.Rectangle, noGlobalPos bool) (workArea mygo.Rectangle, clampPos bool) {
+	if len(areas) == 0 {
+		return mygo.Rectangle{}, false
+	}
+	originUnknown := noGlobalPos && bounds.X == 0 && bounds.Y == 0
+	if originUnknown && len(areas) > 1 {
+		minW, minH := 0, 0
+		for _, a := range areas {
+			if a.Width <= 0 || a.Height <= 0 {
+				continue
+			}
+			if minW == 0 || a.Width < minW {
+				minW = a.Width
+			}
+			if minH == 0 || a.Height < minH {
+				minH = a.Height
+			}
+		}
+		if minW > 0 && minH > 0 {
+			return mygo.Rectangle{Width: minW, Height: minH}, false
+		}
+		return mygo.Rectangle{}, false
+	}
+	return bestWorkAreaFor(bounds, areas), !originUnknown
+}
+
 // fitPlayerWindowBoundsToVideo applies the aspect fit to win. areas are the
 // connected displays' work areas: the display that holds the current frame
 // bounds the result, and the width is preserved when that display can hold the
 // matching height. It reports whether the frame was actually resized.
 func fitPlayerWindowBoundsToVideo(win playerFitWindow, areas []mygo.Rectangle, ratio float64) bool {
+	return fitPlayerWindowBoundsToVideoWithPositionMode(win, areas, ratio, linuxWaylandNoGlobalBounds())
+}
+
+func fitPlayerWindowBoundsToVideoWithPositionMode(win playerFitWindow, areas []mygo.Rectangle, ratio float64, noGlobalPos bool) bool {
 	if win.IsFullScreen() || win.IsMaximized() || win.IsMinimized() {
 		return false
 	}
 	bounds := win.Bounds()
-	var workArea mygo.Rectangle
-	if len(areas) > 0 {
-		workArea = bestWorkAreaFor(bounds, areas)
-	}
+	workArea, clampPos := selectPlayerFitWorkArea(bounds, areas, noGlobalPos)
 	target, ok := playerWindowAspectFitBounds(bounds, ratio, workArea)
 	if !ok {
 		return false
 	}
-	if workArea.Width > 0 && workArea.Height > 0 {
+	if noGlobalPos && bounds.X == 0 && bounds.Y == 0 {
+		// On Wayland global origin is unknown; keep (0,0) and let the compositor
+		// position the resized surface cleanly.
+		target.X = bounds.X
+		target.Y = bounds.Y
+	} else if clampPos && workArea.Width > 0 && workArea.Height > 0 {
 		// Centre the new height inside the work area of the monitor that held
 		// the original frame, never letting it drift to another display.
 		target = clampRectToWorkAreas(target, []mygo.Rectangle{workArea})
@@ -122,16 +253,15 @@ func playerWindowAspectFitBounds(bounds mygo.Rectangle, ratio float64, workArea 
 	if !playerWindowBoundsUsable(bounds) || bounds.Width < 320 || bounds.Height < 200 {
 		return bounds, false
 	}
-	curRatio := float64(bounds.Width) / float64(bounds.Height)
-	if math.Abs(curRatio-ratio)/math.Max(curRatio, ratio) <= 0.025 {
-		return bounds, false
-	}
 	hasArea := workArea.Width > 0 && workArea.Height > 0
 
 	// Preferred: keep the current width, centre the new height vertically.
 	if !hasArea || (bounds.Width >= playerWindowMinWidth && bounds.Width <= workArea.Width) {
 		targetH := int(math.Round(float64(bounds.Width) / ratio))
 		if targetH >= playerWindowMinHeight && (!hasArea || targetH <= workArea.Height) {
+			if math.Abs(float64(targetH-bounds.Height)) <= 1 {
+				return bounds, false
+			}
 			return centredAspectBounds(bounds, bounds.Width, targetH), true
 		}
 	}
@@ -151,6 +281,9 @@ func playerWindowAspectFitBounds(bounds mygo.Rectangle, ratio float64, workArea 
 	targetW := clampIntToRange(bounds.Width, minW, maxW)
 	targetH := int(math.Round(float64(targetW) / ratio))
 	if targetH < playerWindowMinHeight || targetH > workArea.Height {
+		return bounds, false
+	}
+	if targetW == bounds.Width && math.Abs(float64(targetH-bounds.Height)) <= 1 {
 		return bounds, false
 	}
 	return centredAspectBounds(bounds, targetW, targetH), true

@@ -8685,6 +8685,14 @@ func (a *app) startCatchupPlayback(prog epg.Programme) {
 }
 
 func (a *app) startCatchupPlaybackWithEffectiveStop(prog epg.Programme, effStop time.Time) bool {
+	return a.startCatchupPlaybackWithMode(prog, effStop, true)
+}
+
+func (a *app) startCatchupPlaybackAuto(prog epg.Programme, effStop time.Time) bool {
+	return a.startCatchupPlaybackWithMode(prog, effStop, false)
+}
+
+func (a *app) startCatchupPlaybackWithMode(prog epg.Programme, effStop time.Time, userInitiated bool) bool {
 	ch := a.activeRouteChannel()
 	if ch == nil {
 		return false
@@ -8721,6 +8729,11 @@ func (a *app) startCatchupPlaybackWithEffectiveStop(prog epg.Programme, effStop 
 	// failure left playing=false and the catchup attach would open paused.
 	a.player.playing = true
 	a.claimMainPlayerAudio()
+	if userInitiated {
+		a.notePlayerChannelSelectionForFit()
+	} else {
+		a.consumePlayerChannelSelectionForFit()
+	}
 	a.startPlayerPlayback()
 	return true
 }
@@ -8803,6 +8816,14 @@ func (a *app) catchupGuideProgramme(p player.LookBackProgram) epg.Programme {
 }
 
 func (a *app) exitCatchupToLive() {
+	a.exitCatchupToLiveWithMode(true)
+}
+
+func (a *app) exitCatchupToLiveAuto() {
+	a.exitCatchupToLiveWithMode(false)
+}
+
+func (a *app) exitCatchupToLiveWithMode(userInitiated bool) {
 	if a.player.lookback == nil {
 		return
 	}
@@ -8818,6 +8839,11 @@ func (a *app) exitCatchupToLive() {
 	a.player.autoNextHops = 0
 	a.player.playing = true
 	a.claimMainPlayerAudio()
+	if userInitiated {
+		a.notePlayerChannelSelectionForFit()
+	} else {
+		a.consumePlayerChannelSelectionForFit()
+	}
 	a.startPlayerPlayback()
 }
 
@@ -8853,7 +8879,7 @@ func (a *app) handleCatchupPlaybackEnded() {
 		next, switchedToLive, ok := lb.AdvanceToNextProgram(ch, cfgCatchup, cfgSource, a.settings.lookBackReplacePLTV, now)
 		if ok {
 			if switchedToLive {
-				a.exitCatchupToLive()
+				a.exitCatchupToLiveAuto()
 				return
 			}
 			a.saveActivePlaybackProgress()
@@ -8872,6 +8898,7 @@ func (a *app) handleCatchupPlaybackEnded() {
 			a.resetPlaybackFallbackState()
 			a.player.autoNextHops = 0
 			a.player.seekPos = 0
+			a.consumePlayerChannelSelectionForFit()
 			a.startPlayerPlayback()
 			if a.isLiveUI() && a.player.loadErr == "" {
 				a.loadPlayerEPGLookupAsync(time.Time{}, false)
@@ -8880,7 +8907,7 @@ func (a *app) handleCatchupPlaybackEnded() {
 		}
 	}
 	if lb.FollowsLiveTimeline || lb.ProgramEnd.IsZero() || !lb.ProgramEnd.Before(now) {
-		a.exitCatchupToLive()
+		a.exitCatchupToLiveAuto()
 		return
 	}
 	if a.player.epgResult != nil && len(a.player.epgResult.Programs) > 0 {
@@ -8897,12 +8924,12 @@ func (a *app) handleCatchupPlaybackEnded() {
 		if bestIdx >= 0 {
 			next := progs[bestIdx]
 			effStop := epg.EffectiveStop(progs, bestIdx)
-			if a.startCatchupPlaybackWithEffectiveStop(next, effStop) {
+			if a.startCatchupPlaybackAuto(next, effStop) {
 				return
 			}
 		}
 	}
-	a.exitCatchupToLive()
+	a.exitCatchupToLiveAuto()
 }
 
 // catchupLiveHandoverWindow is how close playback must be to the end of the
@@ -11478,8 +11505,14 @@ func (a *app) switchPlayerChannelInternal(delta int, fromKeyboard, isAutoFailove
 		}
 		a.noteLaunchIntent()
 		// A user channel switch starts a new selection for the opt-in aspect
-		// fit. Automatic failover keeps the current selection's token.
+		// fit.
 		a.notePlayerChannelSelectionForFit()
+	} else {
+		// Automatic playlist advance (auto-play-next failover or list loop) is
+		// not a user channel selection: retire any unconsumed pending fit from
+		// the previous channel so restoring the window later cannot resize to
+		// the automatically-started channel.
+		a.consumePlayerChannelSelectionForFit()
 	}
 	a.setReceivedTransportState("STOPPED")
 	a.supersedePendingDLNACast()
@@ -12931,7 +12964,7 @@ func (a *app) updateNativePlaybackWatchdogs(c *ui.Context, ex *playerExtraState,
 		case player.LookBackNearEndLive:
 			// Native catch-up follows the live timeline: hand over as soon as the
 			// live edge is within the window instead of waiting for EOF.
-			a.exitCatchupToLive()
+			a.exitCatchupToLiveAuto()
 			return liveDur
 		}
 	}
@@ -13713,7 +13746,7 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 						// The current recording does not end here; its live-following
 						// window reached the edge, so rejoin the live stream instead of
 						// advancing a queued programme the viewer has not reached.
-						a.exitCatchupToLive()
+						a.exitCatchupToLiveAuto()
 					} else {
 						// EOF, or a queued programme that has already started: advance.
 						a.handleCatchupPlaybackEnded()
@@ -13759,9 +13792,13 @@ func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
 				// Relay counterpart of the native decoded-size hook: apply the
 				// opt-in aspect fit once per channel selection, through the same
 				// shared gate, as soon as the ui/video decoder reports a size.
-				if vp == a.player.video && a.autoFitPlayerWindowPending() {
-					if w, h := a.activePlayerSize(); w > 0 && h > 0 {
-						a.maybeFitPlayerWindowToRelayVideo(a.player.videoReqID, w, h)
+				if vp == a.player.video {
+					if !a.settings.autoFitPlayerWindow {
+						a.consumePlayerChannelSelectionForFit()
+					} else if a.autoFitPlayerWindowPending() {
+						if w, h := a.activePlayerSize(); w > 0 && h > 0 {
+							a.maybeFitPlayerWindowToRelayVideo(a.player.videoReqID, w, h)
+						}
 					}
 				}
 				if vp.Ready() && canRecover && vp.Playing() && !vp.Buffering() &&

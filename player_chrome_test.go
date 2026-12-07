@@ -1711,3 +1711,316 @@ func TestPlayerAspectFitKeepsFrameWhenDisplayCannotFit(t *testing.T) {
 		t.Fatalf("undersized display distorted the frame: calls=%d bounds=%+v", win.setBoundsCalls, win.bounds)
 	}
 }
+
+func TestPlayerAspectFitExactHeightAndWaylandMultiMonitor(t *testing.T) {
+	// A 960x550 frame is within 2.5% of 16:9, but 960x540 is feasible and must fit.
+	win := &aspectFitTestWindow{fakeMiniModeWindow: fakeMiniModeWindow{bounds: mygo.Rectangle{X: 100, Y: 100, Width: 960, Height: 550}}}
+	if !fitPlayerWindowBoundsToVideo(win, []mygo.Rectangle{{Width: 1920, Height: 1040}}, 16.0/9.0) {
+		t.Fatal("expected 960x550 to snap to 960x540 for 16:9")
+	}
+	if win.bounds.Width != 960 || win.bounds.Height != 540 {
+		t.Fatalf("fitted bounds = %+v, want 960x540", win.bounds)
+	}
+
+	// On Linux Wayland with unequal monitors and (0,0) local bounds, intersect
+	// work areas conservatively and keep (0,0) without fabricating coordinates.
+	waylandWin := &aspectFitTestWindow{fakeMiniModeWindow: fakeMiniModeWindow{bounds: mygo.Rectangle{X: 0, Y: 0, Width: 1200, Height: 1000}}}
+	areas := []mygo.Rectangle{
+		{Width: 1920, Height: 1040},
+		{X: 1920, Y: 0, Width: 1280, Height: 720},
+	}
+	if !fitPlayerWindowBoundsToVideoWithPositionMode(waylandWin, areas, 4.0/3.0, true) {
+		t.Fatal("expected Wayland multi-monitor fit to resize within shared bounds")
+	}
+	if waylandWin.bounds.X != 0 || waylandWin.bounds.Y != 0 || waylandWin.bounds.Width != 960 || waylandWin.bounds.Height != 720 {
+		t.Fatalf("wayland fit = %+v, want {0 0 960 720}", waylandWin.bounds)
+	}
+
+	// Even if Wayland session env vars are set, a window with non-zero global
+	// coordinates (e.g. GDK_BACKEND=x11 inside Wayland) must still clamp inside
+	// its monitor work area instead of drifting above Y=0.
+	x11InWayland := &aspectFitTestWindow{fakeMiniModeWindow: fakeMiniModeWindow{bounds: mygo.Rectangle{X: 100, Y: 20, Width: 960, Height: 540}}}
+	if !fitPlayerWindowBoundsToVideoWithPositionMode(x11InWayland, []mygo.Rectangle{{Width: 1920, Height: 1040}}, 4.0/3.0, true) {
+		t.Fatal("expected X11-in-Wayland window to fit to 4:3")
+	}
+	if x11InWayland.bounds.Y < 0 || x11InWayland.bounds.Width != 960 || x11InWayland.bounds.Height != 720 {
+		t.Fatalf("X11-in-Wayland fit drifted off work area: %+v", x11InWayland.bounds)
+	}
+
+	// GDK_BACKEND=wayland,x11 without WAYLAND_DISPLAY or default wayland-0
+	// socket falls back to X11, so a window at (0,0) on the primary monitor uses
+	// the primary 1920x1040 area (1200x900) rather than intersecting with the
+	// smaller secondary display.
+	if isLinuxWaylandEnv("wayland,x11", "", "wayland", ":0", false) {
+		t.Fatal("GDK_BACKEND=wayland,x11 without WAYLAND_DISPLAY or wayland-0 socket should detect X11 fallback")
+	}
+	if !isLinuxWaylandEnv("wayland,x11", "", "wayland", ":0", true) {
+		t.Fatal("GDK_BACKEND=wayland,x11 with default wayland-0 socket should detect Wayland")
+	}
+	if !isLinuxWaylandEnv("wayland", "", "", ":0", false) {
+		t.Fatal("GDK_BACKEND=wayland alone must detect Wayland even when WAYLAND_DISPLAY is unset")
+	}
+	if !isLinuxWaylandEnv("wayland,x11", "wayland-0", "wayland", ":0", false) {
+		t.Fatal("GDK_BACKEND=wayland,x11 with WAYLAND_DISPLAY should detect Wayland")
+	}
+	if isLinuxWaylandEnv("x11,wayland", "wayland-0", "wayland", ":0", true) {
+		t.Fatal("GDK_BACKEND=x11,wayland with DISPLAY should detect X11")
+	}
+	x11FallbackWin := &aspectFitTestWindow{fakeMiniModeWindow: fakeMiniModeWindow{bounds: mygo.Rectangle{X: 0, Y: 0, Width: 1200, Height: 1000}}}
+	if !fitPlayerWindowBoundsToVideoWithPositionMode(x11FallbackWin, areas, 4.0/3.0, isLinuxWaylandEnv("wayland,x11", "", "wayland", ":0", false)) {
+		t.Fatal("expected X11 fallback window at (0,0) to fit on primary monitor")
+	}
+	if x11FallbackWin.bounds.Width != 1200 || x11FallbackWin.bounds.Height != 900 {
+		t.Fatalf("X11 fallback fit = %+v, want 1200x900 on primary monitor", x11FallbackWin.bounds)
+	}
+}
+
+func TestPlayerAspectFitEnablingMidPlaybackWaitsForNextChannel(t *testing.T) {
+	a := newAspectFitTestApp(t)
+	steady := mygo.Rectangle{X: 120, Y: 80, Width: 960, Height: 550}
+	win := &aspectFitTestWindow{fakeMiniModeWindow: fakeMiniModeWindow{bounds: steady}}
+	useAspectFitTestWindow(t, win)
+
+	// Channel selected while opt-in auto-fit is off.
+	a.notePlayerChannelSelectionForFit()
+	if a.maybeFitPlayerWindowToVideoAspect(a.player.loadReqID, 1920, 1080) {
+		t.Fatal("auto-fit should stay off before toggle")
+	}
+
+	// User enables auto-fit in Settings while this channel is already playing.
+	a.settings.autoFitPlayerWindow = true
+	if a.maybeFitPlayerWindowToVideoAspect(a.player.loadReqID, 1920, 1080) {
+		t.Fatal("enabling auto-fit resized the already-playing channel")
+	}
+	if win.setBoundsCalls != 0 || win.bounds != steady {
+		t.Fatalf("already-playing window changed after enabling auto-fit: calls=%d bounds=%+v", win.setBoundsCalls, win.bounds)
+	}
+
+	// The next channel selection honors the enabled setting cleanly.
+	a.notePlayerChannelSelectionForFit()
+	a.player.loadReqID++
+	if !a.maybeFitPlayerWindowToVideoAspect(a.player.loadReqID, 1920, 1080) {
+		t.Fatal("next channel selection did not fit after enabling auto-fit")
+	}
+	if win.setBoundsCalls != 1 || win.bounds.Width != 960 || win.bounds.Height != 540 {
+		t.Fatalf("next channel fit = calls=%d bounds=%+v, want 1 call 960x540", win.setBoundsCalls, win.bounds)
+	}
+
+	// Maximized relay start with auto-fit on -> disable -> restore -> re-enable
+	// must NOT retroactively resize the already-playing relay channel.
+	relayWin := &aspectFitTestWindow{fakeMiniModeWindow: fakeMiniModeWindow{bounds: mygo.Rectangle{X: 100, Y: 100, Width: 960, Height: 540}}}
+	relayWin.maximized = true
+	useAspectFitTestWindow(t, relayWin)
+	a.settings.autoFitPlayerWindow = true
+	a.notePlayerChannelSelectionForFit()
+	a.player.loadReqID++
+	a.player.video = &ui.VideoPlayer{}
+	a.player.videoReqID = a.player.loadReqID
+	if a.maybeFitPlayerWindowToRelayVideo(a.player.videoReqID, 640, 480) {
+		t.Fatal("maximized relay window should not fit")
+	}
+	// User turns auto-fit off while still playing, restores window, then turns it back on.
+	a.settings.autoFitPlayerWindow = false
+	if a.maybeFitPlayerWindowToRelayVideo(a.player.videoReqID, 640, 480) {
+		t.Fatal("disabled auto-fit should not resize relay")
+	}
+	relayWin.maximized = false
+	a.settings.autoFitPlayerWindow = true
+	if a.maybeFitPlayerWindowToRelayVideo(a.player.videoReqID, 640, 480) {
+		t.Fatal("re-enabling auto-fit resized the already-playing relay channel")
+	}
+	if relayWin.setBoundsCalls != 0 {
+		t.Fatalf("relay SetBounds calls = %d, want 0", relayWin.setBoundsCalls)
+	}
+}
+
+func TestPlayerAspectFitAdvancesOnCatchupAndReturnToLive(t *testing.T) {
+	a := newAspectFitTestApp(t)
+	a.settings.autoFitPlayerWindow = true
+	win := &aspectFitTestWindow{fakeMiniModeWindow: fakeMiniModeWindow{bounds: mygo.Rectangle{X: 120, Y: 80, Width: 960, Height: 540}}}
+	useAspectFitTestWindow(t, win)
+
+	// Consume the live selection's fit budget (already 16:9).
+	a.notePlayerChannelSelectionForFit()
+	if !a.maybeFitPlayerWindowToVideoAspect(a.player.loadReqID, 1920, 1080) {
+		t.Fatal("eligible live selection should consume fit budget")
+	}
+	beforeGen := a.playerExtra().channelFitGen
+
+	ch := model.Channel{
+		model.KeyName:          "CCTV-7",
+		model.KeyURL:           "http://example.test/live/ch7.m3u8",
+		model.KeyCatchup:       "default",
+		model.KeyCatchupSource: "http://example.test/replay/ch7.m3u8?start=${(b)yyyyMMddHHmmss}&end=${(e)yyyyMMddHHmmss}",
+	}
+	ch.EnsureKey()
+	a.player.channel = ch
+	now := time.Now()
+	prog := epg.Programme{Title: "回看节目", Start: now.Add(-2 * time.Hour), Stop: now.Add(-1 * time.Hour)}
+	if !a.startCatchupPlaybackWithEffectiveStop(prog, prog.Stop) {
+		t.Fatal("startCatchupPlaybackWithEffectiveStop returned false")
+	}
+	if a.playerExtra().channelFitGen <= beforeGen {
+		t.Fatal("catch-up selection did not advance channelFitGen")
+	}
+	if !a.maybeFitPlayerWindowToVideoAspect(a.player.loadReqID, 640, 480) {
+		t.Fatal("4:3 catch-up recording did not fit window")
+	}
+	if win.bounds.Height != 720 {
+		t.Fatalf("catch-up fitted height = %d, want 720", win.bounds.Height)
+	}
+
+	catchupGen := a.playerExtra().channelFitGen
+	a.exitCatchupToLive()
+	if a.playerExtra().channelFitGen <= catchupGen {
+		t.Fatal("exitCatchupToLive did not advance channelFitGen")
+	}
+	if !a.maybeFitPlayerWindowToVideoAspect(a.player.loadReqID, 1920, 1080) {
+		t.Fatal("returning to 16:9 live did not fit window back")
+	}
+	if win.bounds.Height != 540 {
+		t.Fatalf("live fitted height = %d, want 540", win.bounds.Height)
+	}
+
+	// Automatic catch-up transitions (live-edge handover and automatic next-program
+	// advance on EOF) must NOT create a fresh auto-fit opportunity without user action.
+	prog1 := epg.Programme{Title: "历史节目1", Start: now.Add(-3 * time.Hour), Stop: now.Add(-2 * time.Hour)}
+	prog2 := epg.Programme{Title: "历史节目2", Start: now.Add(-2 * time.Hour), Stop: now.Add(-1 * time.Hour)}
+	a.player.epgResult = &epg.LookupResult{Programs: []epg.Programme{prog1, prog2}}
+	if !a.startCatchupPlaybackWithEffectiveStop(prog1, prog1.Stop) {
+		t.Fatal("user catchup selection of prog1 failed")
+	}
+	if !a.maybeFitPlayerWindowToVideoAspect(a.player.loadReqID, 640, 480) {
+		t.Fatal("user-selected 4:3 prog1 did not fit")
+	}
+	if win.bounds.Height != 720 {
+		t.Fatalf("prog1 fitted height = %d, want 720", win.bounds.Height)
+	}
+	// Clear FollowingPrograms so handleCatchupPlaybackEnded exercises the EPG
+	// fallback path (startCatchupPlaybackAuto).
+	a.player.lookback.FollowingPrograms = nil
+	genBeforeAutoNext := a.playerExtra().channelFitGen
+	a.handleCatchupPlaybackEnded()
+	if a.playerExtra().channelFitGen != genBeforeAutoNext {
+		t.Fatalf("automatic next-program fallback advanced channelFitGen %d -> %d", genBeforeAutoNext, a.playerExtra().channelFitGen)
+	}
+	if a.maybeFitPlayerWindowToVideoAspect(a.player.loadReqID, 1920, 1080) {
+		t.Fatal("automatic next-program fallback resized the window")
+	}
+	if win.bounds.Height != 720 {
+		t.Fatalf("window resized on automatic next-program fallback: height=%d", win.bounds.Height)
+	}
+	// Automatic live-edge handover must also keep the window steady.
+	a.exitCatchupToLiveAuto()
+	if a.playerExtra().channelFitGen != genBeforeAutoNext {
+		t.Fatalf("automatic live-edge handover advanced channelFitGen %d -> %d", genBeforeAutoNext, a.playerExtra().channelFitGen)
+	}
+	if a.maybeFitPlayerWindowToVideoAspect(a.player.loadReqID, 1920, 1080) {
+		t.Fatal("automatic live-edge handover resized the window")
+	}
+	if win.bounds.Height != 720 {
+		t.Fatalf("window resized on automatic live-edge handover: height=%d", win.bounds.Height)
+	}
+
+	// Opening catch-up while maximized leaves its fit pending; an automatic
+	// return to live (or automatic queued next-program advance) must retire that
+	// pending fit so restoring the window later does NOT resize the live stream.
+	maxWin := &aspectFitTestWindow{fakeMiniModeWindow: fakeMiniModeWindow{bounds: mygo.Rectangle{X: 120, Y: 80, Width: 960, Height: 600}}}
+	maxWin.maximized = true
+	useAspectFitTestWindow(t, maxWin)
+	if !a.startCatchupPlaybackWithEffectiveStop(prog1, prog1.Stop) {
+		t.Fatal("maximized catchup start failed")
+	}
+	if !a.autoFitPlayerWindowPending() {
+		t.Fatal("expected pending fit after maximized catchup start")
+	}
+	a.exitCatchupToLiveAuto()
+	maxWin.maximized = false
+	if a.maybeFitPlayerWindowToVideoAspect(a.player.loadReqID, 1920, 1080) {
+		t.Fatal("automatic return to live inherited pending maximized catchup fit")
+	}
+	if maxWin.setBoundsCalls != 0 || maxWin.bounds.Height != 600 {
+		t.Fatalf("restored window resized after automatic return to live: calls=%d bounds=%+v", maxWin.setBoundsCalls, maxWin.bounds)
+	}
+
+	// Same guard when advancing automatically to a queued next programme while maximized.
+	maxWin.maximized = true
+	if !a.startCatchupPlaybackWithEffectiveStop(prog1, prog1.Stop) {
+		t.Fatal("second maximized catchup start failed")
+	}
+	if !a.autoFitPlayerWindowPending() {
+		t.Fatal("expected pending fit before automatic queued next-program advance")
+	}
+	a.handleCatchupPlaybackEnded()
+	maxWin.maximized = false
+	if a.maybeFitPlayerWindowToVideoAspect(a.player.loadReqID, 1920, 1080) {
+		t.Fatal("automatic queued next-program advance inherited pending maximized catchup fit")
+	}
+	if maxWin.setBoundsCalls != 0 || maxWin.bounds.Height != 600 {
+		t.Fatalf("restored window resized after automatic queued advance: calls=%d bounds=%+v", maxWin.setBoundsCalls, maxWin.bounds)
+	}
+
+	// Automatic playlist advance (auto-play-next failover or list loop) while
+	// maximized must also retire any unconsumed pending fit from the previous
+	// channel so restoring the window later does NOT resize to the new channel.
+	autoWin := &aspectFitTestWindow{fakeMiniModeWindow: fakeMiniModeWindow{bounds: mygo.Rectangle{X: 120, Y: 80, Width: 960, Height: 540}}}
+	autoWin.maximized = true
+	useAspectFitTestWindow(t, autoWin)
+	ch1 := model.Channel{model.KeyName: "Ch-1", model.KeyURL: "http://example.test/ch1.m3u8"}
+	ch2 := model.Channel{model.KeyName: "Ch-2", model.KeyURL: "http://example.test/ch2.m3u8"}
+	ch1.EnsureKey()
+	ch2.EnsureKey()
+	a.settings.autoPlayNext = true
+	a.player.playlist = []model.Channel{ch1, ch2}
+	a.player.playlistIdx = 0
+	a.player.channel = ch1
+	a.player.playing = true
+	a.player.autoNextHops = 0
+	a.notePlayerChannelSelectionForFit()
+	if !a.autoFitPlayerWindowPending() {
+		t.Fatal("expected pending fit after maximized channel open")
+	}
+	if !a.tryAutoPlayNextChannel() {
+		t.Fatal("tryAutoPlayNextChannel returned false")
+	}
+	autoWin.maximized = false
+	if a.maybeFitPlayerWindowToVideoAspect(a.player.loadReqID, 640, 480) {
+		t.Fatal("automatic playlist advance inherited pending maximized fit")
+	}
+	if autoWin.setBoundsCalls != 0 || autoWin.bounds.Height != 540 {
+		t.Fatalf("restored window resized after automatic playlist advance: calls=%d bounds=%+v", autoWin.setBoundsCalls, autoWin.bounds)
+	}
+}
+
+func TestPlayerAspectFitBackupRestoreConsumesPendingFit(t *testing.T) {
+	a := newAspectFitTestApp(t)
+	win := &aspectFitTestWindow{fakeMiniModeWindow: fakeMiniModeWindow{bounds: mygo.Rectangle{X: 120, Y: 80, Width: 960, Height: 540}}}
+	win.maximized = true
+	useAspectFitTestWindow(t, win)
+
+	// Start maximized with auto-fit on; fit stays pending while maximized.
+	a.settings.autoFitPlayerWindow = true
+	a.notePlayerChannelSelectionForFit()
+	if !a.autoFitPlayerWindowPending() {
+		t.Fatal("expected pending fit after maximized channel start")
+	}
+
+	// Simulate restoring a backup that turns auto-fit off, then restoring one
+	// that turns it back on, while playback is paused (no snapshot delivered).
+	offDTO := defaultUISettings().toDTO(a.sidebarWidth, a.collapsed)
+	offDTO.AutoFitPlayerWindow = false
+	a.applyPersistedSettings(offDTO)
+
+	onDTO := defaultUISettings().toDTO(a.sidebarWidth, a.collapsed)
+	onDTO.AutoFitPlayerWindow = true
+	a.applyPersistedSettings(onDTO)
+
+	// Unmaximizing and resuming must NOT resize the already-playing channel.
+	win.maximized = false
+	if a.maybeFitPlayerWindowToVideoAspect(a.player.loadReqID, 640, 480) {
+		t.Fatal("backup restore off->on resized the already-playing channel after unmaximize")
+	}
+	if win.setBoundsCalls != 0 {
+		t.Fatalf("SetBounds calls = %d, want 0", win.setBoundsCalls)
+	}
+}

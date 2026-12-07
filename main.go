@@ -3450,7 +3450,11 @@ func (a *app) refreshCurrentContext() {
 // applyPersistedSettings applies a decoded settings DTO to the live app, filling
 // platform-dependent defaults and normalizing legacy migrations in one place.
 func (a *app) applyPersistedSettings(dto persistedSettingsDTO) {
+	prevAutoFit := a.settings.autoFitPlayerWindow
 	a.settings = dto.toSettings()
+	if a.settings.autoFitPlayerWindow != prevAutoFit {
+		a.consumePlayerChannelSelectionForFit()
+	}
 	if a.settings.customUserAgent == "" {
 		a.settings.customUserAgent = defaultPlatformUserAgent()
 	}
@@ -9573,7 +9577,7 @@ func (a *app) renderSidebarNavigation(c *ui.Context, tk *theme.Tokens, tLang fun
 					if chosenFocused {
 						countColor = tk.TextHeading
 					}
-					ui.Text(c, fmt.Sprintf("%d", cfg.ChannelCount)).FontSize(11).TextColor(countColor).SingleLine()
+					ui.Text(c, fmt.Sprintf("%d", cfg.ChannelCount)).FontSize(11).FontWeight(400).TextColor(countColor).SingleLine()
 					if cfg.ID == a.activeConfigID {
 						checkColor := tk.Primary
 						if chosenFocused {
