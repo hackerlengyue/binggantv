@@ -103,8 +103,17 @@ func Pagination(current *ui.Signal[int], p PaginationProps) ui.Element {
 	case AlignEnd:
 		root.Style(s.AlignSelf(s.Stretch), s.Justify(s.End))
 	}
-	cur := func() int { return min(max(current.Get(), 1), count) }
-	goTo := func(page int) { current.Set(min(max(page, 1), count)) }
+	clamp := func(page int) int { return min(max(page, 1), count) }
+	if current != nil {
+		ui.Watch(current.Get, func(v, _ int) {
+			if c := clamp(v); c != v {
+				current.Set(c)
+			}
+		})
+	}
+	cur := func() int { return clamp(current.Get()) }
+	curPeek := func() int { return clamp(current.Peek()) }
+	goTo := func(page int) { current.Set(clamp(page)) }
 
 	root.Children(func() {
 		if p.ShowTotal != nil {
@@ -121,61 +130,65 @@ func Pagination(current *ui.Signal[int], p PaginationProps) ui.Element {
 				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) }),
 			)
 		}
-		ui.DynamicOn(cur, func(page int) {
-			pagerButtons(page, count, buffer, jump, side, fontSize, p.Disabled, goTo)
-		})
+		prev := pagerButton(
+			func() string { return l10n.Text("paginationPrevious") },
+			func() bool { return p.Disabled || cur() <= 1 },
+			func() bool { return false },
+			side, fontSize,
+			func() { goTo(curPeek() - 1) },
+		)
+		prev.Children(func() { ui.Icon(lucide.ChevronLeft()).Style(s.FontSize(fontSize + 3)) })
+
+		ui.For(
+			func() []pageItem { return pageItems(cur(), count, buffer) },
+			func(it pageItem) pageItem { return it },
+			func(it pageItem) {
+				switch it {
+				case ellipsisPrev, ellipsisNext:
+					label, icon, delta := func() string {
+						return l10n.Format("paginationNextPages", map[string]any{"count": jump})
+					}, lucide.ChevronsRight, jump
+					if it == ellipsisPrev {
+						label, icon, delta = func() string {
+							return l10n.Format("paginationPreviousPages", map[string]any{"count": jump})
+						}, lucide.ChevronsLeft, -jump
+					}
+					e := pagerEllipsis(label, p.Disabled, side, func() { goTo(curPeek() + delta) })
+					hover := ui.NewSignal(false)
+					e.OnHover(hover.Set)
+					e.Children(func() {
+						ui.Show(hover.Get, func() {
+							ui.Icon(icon()).Style(s.FontSize(14))
+						}, func() {
+							ui.Text("•••").Style(s.FontSize(8), s.LetterSpacing(2), s.Margin(0, 0, 0, 2))
+						})
+					})
+				default:
+					target := int(it)
+					b := pagerButton(
+						func() string { return strconv.Itoa(target) },
+						func() bool { return p.Disabled },
+						func() bool { return cur() == target },
+						side, fontSize,
+						func() { goTo(target) },
+					)
+					b.Children(func() {
+						ui.Text(strconv.Itoa(target)).Style(s.FontFeatures("tnum"))
+					})
+				}
+			},
+		)
+
+		next := pagerButton(
+			func() string { return l10n.Text("paginationNext") },
+			func() bool { return p.Disabled || cur() >= count },
+			func() bool { return false },
+			side, fontSize,
+			func() { goTo(curPeek() + 1) },
+		)
+		next.Children(func() { ui.Icon(lucide.ChevronRight()).Style(s.FontSize(fontSize + 3)) })
 	})
 	return root
-}
-
-// pagerButtons builds the previous button, the pages and ellipses, and the next button, for the
-// page shown.
-func pagerButtons(page, count, buffer, jump int, side, fontSize float32, disabled bool, goTo func(int)) {
-	prev := pagerButton(
-		func() string { return l10n.Text("paginationPrevious") },
-		disabled || page == 1, false, side, fontSize,
-		func() { goTo(page - 1) },
-	)
-	prev.Children(func() { ui.Icon(lucide.ChevronLeft()).Style(s.FontSize(fontSize + 3)) })
-	for _, it := range pageItems(page, count, buffer) {
-		switch it {
-		case ellipsisPrev, ellipsisNext:
-			label, icon, target := func() string {
-				return l10n.Format("paginationNextPages", map[string]any{"count": jump})
-			}, lucide.ChevronsRight, page+jump
-			if it == ellipsisPrev {
-				label, icon, target = func() string {
-					return l10n.Format("paginationPreviousPages", map[string]any{"count": jump})
-				}, lucide.ChevronsLeft, page-jump
-			}
-			e := pagerEllipsis(label, disabled, side, func() { goTo(target) })
-			hover := ui.NewSignal(false)
-			e.OnHover(hover.Set)
-			e.Children(func() {
-				ui.Show(hover.Get, func() {
-					ui.Icon(icon()).Style(s.FontSize(14))
-				}, func() {
-					ui.Text("•••").Style(s.FontSize(8), s.LetterSpacing(2), s.Margin(0, 0, 0, 2))
-				})
-			})
-		default:
-			target := int(it)
-			b := pagerButton(
-				func() string { return strconv.Itoa(target) },
-				disabled, target == page, side, fontSize,
-				func() { goTo(target) },
-			)
-			b.Children(func() {
-				ui.Text(strconv.Itoa(target)).Style(s.FontFeatures("tnum"))
-			})
-		}
-	}
-	next := pagerButton(
-		func() string { return l10n.Text("paginationNext") },
-		disabled || page == count, false, side, fontSize,
-		func() { goTo(page + 1) },
-	)
-	next.Children(func() { ui.Icon(lucide.ChevronRight()).Style(s.FontSize(fontSize + 3)) })
 }
 
 // pagerEllipsis makes the button between pages that jumps several at once: a muted square that
@@ -205,7 +218,7 @@ func pagerEllipsis(label func() string, disabled bool, side float32, onClick fun
 }
 
 // pagerButton makes a page or arrow button with the Lobe look, named label.
-func pagerButton(label func() string, disabled, selected bool, side, fontSize float32, onClick func()) ui.Element {
+func pagerButton(label func() string, disabled, selected func() bool, side, fontSize float32, onClick func()) ui.Element {
 	b := ui.ButtonBase()
 	b.Label(label)
 	b.Disabled(disabled)
@@ -221,13 +234,13 @@ func pagerButton(label func() string, disabled, selected bool, side, fontSize fl
 		theme.Style(func(tk *theme.Tokens) s.Attr {
 			attrs := []s.Attr{s.Radius(tk.BorderRadius)}
 			switch {
-			case disabled:
+			case disabled():
 				attrs = append(attrs,
 					s.TextColor(tk.TextQuaternary),
 					s.FontWeight(s.Medium),
 					s.Cursor(s.CursorDefault),
 				)
-			case selected:
+			case selected():
 				attrs = append(attrs,
 					s.TextColor(tk.Text),
 					s.Background(tk.FillSecondary),

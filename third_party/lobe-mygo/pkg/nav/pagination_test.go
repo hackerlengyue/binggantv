@@ -81,3 +81,30 @@ func TestPaginationTotalAndSmallCounts(t *testing.T) {
 		t.Error("a single page shows despite HideOnSinglePage")
 	}
 }
+
+func TestPaginationKeepsFocusAcrossPageTurnsAndClampsSignal(t *testing.T) {
+	low := ui.NewSignal(0)
+	pagerTester(t, low, PaginationProps{Total: 50})
+	if low.Peek() != 1 {
+		t.Fatalf("low signal = %d, want clamped 1", low.Peek())
+	}
+
+	high := ui.NewSignal(100)
+	pagerTester(t, high, PaginationProps{Total: 50})
+	if high.Peek() != 5 {
+		t.Fatalf("high signal = %d, want clamped 5", high.Peek())
+	}
+
+	cur := ui.NewSignal(2)
+	tt := pagerTester(t, cur, PaginationProps{Total: 50})
+	if err := tt.Focus("Next page"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if cur.Peek() != 4 {
+		t.Fatalf("cur = %d after two Enter presses on Next page, want 4", cur.Peek())
+	}
+}
