@@ -85,19 +85,19 @@ const (
 func ToastHost(p ToastHostProps) ui.Element {
 	top := p.Placement >= ToastTopRight
 	ui.ToastViewportBase(func(v ui.Element) {
-		v.Style(s.Position(s.Absolute), s.Left(0), s.Right(0), s.Padding(16), s.Gap(toastGap))
+		v.Style(s.Position(s.Absolute), s.MaxWidth(s.Percent(100)), s.Padding(0, 16), s.Gap(toastGap))
 		switch p.Placement {
 		case ToastBottomLeft, ToastTopLeft:
-			v.Style(s.Align(s.Start))
+			v.Style(s.Left(0), s.Align(s.Start))
 		case ToastBottom, ToastTop:
-			v.Style(s.Align(s.Center))
+			v.Style(s.Left(0), s.Right(0), s.Align(s.Center))
 		default:
-			v.Style(s.Align(s.End))
+			v.Style(s.Right(0), s.Align(s.End))
 		}
 		if top {
-			v.Style(s.Top(0))
+			v.Style(s.Top(16))
 		} else {
-			v.Style(s.Bottom(0))
+			v.Style(s.Bottom(16))
 		}
 	}, func(t ui.ToastParts) {
 		toast(t, top)
