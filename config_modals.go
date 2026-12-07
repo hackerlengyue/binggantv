@@ -2831,7 +2831,7 @@ func (a *app) editConfigTypeTag() string {
 
 // configFormWindowView renders the independent Add / Edit Config window (matching real APTV).
 func (a *app) configFormWindowView(c *ui.Context) {
-	_ = applyAPTVTheme(c, false, a.settings.appearance)
+	_ = applyAPTVTheme(c, false, a.settings.appearance, a.settings.language)
 	lobeApplyLangDirection(c, a.settings.language)
 	tk := lobeTokens(c)
 	c.Root().Background(tk.BgLayout)

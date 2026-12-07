@@ -79,6 +79,7 @@ func TestSplitFusionLocalAudioUsesConfigOrigin(t *testing.T) {
 
 func TestSplitNativeHandoffSanitizesPosition(t *testing.T) {
 	ch := splitNativeTestChannel("VOD", 1)
+	ch[model.KeyMediaMode] = "vod"
 	slot := &splitSlot{
 		channel:     &ch,
 		nativeSurf:  newFakeNativePlayerSurface("test-native"),

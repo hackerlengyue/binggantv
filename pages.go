@@ -3794,6 +3794,12 @@ func channelOrdinalLabel(n int) string {
 	return strconv.Itoa(n)
 }
 
+// channelCardMaxWidth is the widest a channel card's 16:9 thumbnail may grow:
+// the 152 DIP grid row less the 2 DIP cell border on each side, the 24 DIP
+// title row and the 6 DIP gap above it, at 16:9. A wider cell centers the
+// card instead of stretching it.
+const channelCardMaxWidth = float32(152-4-24-6) * 16.0 / 9.0
+
 // renderChannelCardGridView renders the APTV 宫格 layout (16:9 thumbnail + corner channel number/group/latency + clean title).
 func (a *app) renderChannelCardGridView(c *ui.Context, cfgID string, proj *pagesChannelProjection, prefix string, gs *ui.GridState, selectedID *string, isFavList, allowReorder bool) {
 	tk := lobeTokens(c)
@@ -3859,112 +3865,116 @@ func (a *app) renderChannelCardGridView(c *ui.Context, cfgID string, proj *pages
 				// Real APTV two-region card: standalone rounded 16:9 thumbnail card on top,
 				// clean floating title + logo strip directly on the page background below.
 				// Right-click anywhere on the tile opens the channel context menu.
-				card := ui.Column(c).Fill().Gap(6)
-				a.registerMarqueeCard(prefix, eid, card)
-				card.ContextMenu(func(m *ui.Menu) {
-					a.buildChannelMenu(c, m, cfgID, ch, items, i, isFavList)
-				})
-				card.Children(func() {
-					playBtn := ui.ButtonBase(c.Key("play")).
-						FillWidth().Grow(1).Padding(0).Radius(10).Clip().
-						Cursor(ui.CursorPointer).Label(tr("播放") + " " + ch.Name())
-					switch {
-					case batchMode && a.batchSelected[eid]:
-						playBtn.Border(1.5, tk.Primary)
-					case !batchMode && i == selIdx:
-						playBtn.Border(1.5, tk.Primary)
-					case playBtn.Pressed():
-						playBtn.Border(1, tk.TextTertiary)
-					case playBtn.Hovered():
-						playBtn.Border(1, tk.Border)
-					default:
-						playBtn.Border(1, tk.BorderSecondary)
-					}
-					shownLogo := false
-					playBtn.Children(func() {
-						ui.Box(c).Fill().Children(func() {
-							shownLogo = a.renderChannelThumbnailKeyed(c, cfg, ch, probeKey)
-							switch {
-							case batchMode && a.batchSelected[eid]:
-								ui.Box(c).Absolute().Top(0).Right(0).Bottom(0).Left(0).Background(tk.InfoFillTertiary)
-							case playBtn.Pressed():
-								ui.Box(c).Absolute().Top(0).Right(0).Bottom(0).Left(0).Background(tk.Text.Alpha(0.08))
-							case playBtn.Hovered():
-								ui.Box(c).Absolute().Top(0).Right(0).Bottom(0).Left(0).Background(tk.Text.Alpha(0.04))
-							}
-							// Top-right: resolution + latency badges.
-							a.renderCardTopRightBadgesKeyed(c, cfg, ch, probeKey)
-							// Bottom-left: 3-digit channel number + optional IPv6 micro-badge.
-							ui.Row(c).Absolute().Bottom(6).Left(6).AlignItems(ui.Center).Gap(4).Children(func() {
-								ui.Box(c).Padding(1, 5).Radius(tk.BorderRadiusXS).
-									Background(ui.Hex("#000000").Alpha(0.58)).Children(func() {
-									ui.Text(c, channelOrdinalLabel(i+1)).FontSize(10).Font("monospace").FontWeight(600).TextColor(ui.Hex("#FFFFFF")).SingleLine()
-								})
-								if a.channelShowsIPv6Badge(ch) {
+				// Center the capped 16:9 card in its cell: GridView lets a cell grow
+				// well past the card's natural width before it adds a column.
+				ui.Column(c).Fill().AlignItems(ui.Center).Children(func() {
+					card := ui.Column(c).FillWidth().MaxWidth(channelCardMaxWidth).FillHeight().Gap(6)
+					a.registerMarqueeCard(prefix, eid, card)
+					card.ContextMenu(func(m *ui.Menu) {
+						a.buildChannelMenu(c, m, cfgID, ch, items, i, isFavList)
+					})
+					card.Children(func() {
+						playBtn := ui.ButtonBase(c.Key("play")).
+							FillWidth().AspectRatio(16.0 / 9).Shrink(0).Padding(0).Radius(10).Clip().
+							Cursor(ui.CursorPointer).Label(tr("播放") + " " + ch.Name())
+						switch {
+						case batchMode && a.batchSelected[eid]:
+							playBtn.Border(1.5, tk.Primary)
+						case !batchMode && i == selIdx:
+							playBtn.Border(1.5, tk.Primary)
+						case playBtn.Pressed():
+							playBtn.Border(1, tk.TextTertiary)
+						case playBtn.Hovered():
+							playBtn.Border(1, tk.Border)
+						default:
+							playBtn.Border(1, tk.BorderSecondary)
+						}
+						shownLogo := false
+						playBtn.Children(func() {
+							ui.Box(c).Fill().Children(func() {
+								shownLogo = a.renderChannelThumbnailKeyed(c, cfg, ch, probeKey)
+								switch {
+								case batchMode && a.batchSelected[eid]:
+									ui.Box(c).Absolute().Top(0).Right(0).Bottom(0).Left(0).Background(tk.InfoFillTertiary)
+								case playBtn.Pressed():
+									ui.Box(c).Absolute().Top(0).Right(0).Bottom(0).Left(0).Background(tk.Text.Alpha(0.08))
+								case playBtn.Hovered():
+									ui.Box(c).Absolute().Top(0).Right(0).Bottom(0).Left(0).Background(tk.Text.Alpha(0.04))
+								}
+								// Top-right: resolution + latency badges.
+								a.renderCardTopRightBadgesKeyed(c, cfg, ch, probeKey)
+								// Bottom-left: 3-digit channel number + optional IPv6 micro-badge.
+								ui.Row(c).Absolute().Bottom(6).Left(6).AlignItems(ui.Center).Gap(4).Children(func() {
 									ui.Box(c).Padding(1, 5).Radius(tk.BorderRadiusXS).
-										Background(ui.RGBA(0, 0, 0, 0.62)).Children(func() {
-										ui.Text(c, "IPv6").FontSize(9.5).FontWeight(600).TextColor(ui.Hex("#FFFFFF")).SingleLine()
+										Background(ui.Hex("#000000").Alpha(0.58)).Children(func() {
+										ui.Text(c, channelOrdinalLabel(i+1)).FontSize(10).Font("monospace").FontWeight(600).TextColor(ui.Hex("#FFFFFF")).SingleLine()
+									})
+									if a.channelShowsIPv6Badge(ch) {
+										ui.Box(c).Padding(1, 5).Radius(tk.BorderRadiusXS).
+											Background(ui.RGBA(0, 0, 0, 0.62)).Children(func() {
+											ui.Text(c, "IPv6").FontSize(9.5).FontWeight(600).TextColor(ui.Hex("#FFFFFF")).SingleLine()
+										})
+									}
+								})
+								// Bottom-right: dark-translucent group pill and route micro-pill, narrow enough
+								// to never meet the number and IPv6 badge on the bottom-left of a 208px card.
+								if showGroup || subCount > 0 {
+									groupMaxW := float32(92)
+									if subCount > 0 {
+										groupMaxW = 56
+									}
+									ui.Row(c).Absolute().Bottom(6).Right(6).AlignItems(ui.Center).Gap(4).Children(func() {
+										if showGroup {
+											ui.Box(c).MaxWidth(groupMaxW).Clip().Padding(1, 6).Radius(tk.BorderRadiusXS).
+												Background(ui.RGBA(0, 0, 0, 0.62)).Children(func() {
+												ui.Text(c, ch.Group()).FontSize(10).FontWeight(500).TextColor(ui.Hex("#FFFFFF")).SingleLine()
+											})
+										}
+										if subCount > 0 {
+											ui.Box(c).Shrink(0).Padding(1, 5).Radius(tk.BorderRadiusXS).
+												Background(ui.RGBA(0, 0, 0, 0.62)).Children(func() {
+												ui.Text(c, fmt.Sprintf(tr("%d 线路"), subCount+1)).FontSize(10).FontWeight(500).TextColor(ui.Hex("#FFFFFF")).SingleLine()
+											})
+										}
 									})
 								}
 							})
-							// Bottom-right: dark-translucent group pill and route micro-pill, narrow enough
-							// to never meet the number and IPv6 badge on the bottom-left of a 208px card.
-							if showGroup || subCount > 0 {
-								groupMaxW := float32(92)
-								if subCount > 0 {
-									groupMaxW = 56
-								}
-								ui.Row(c).Absolute().Bottom(6).Right(6).AlignItems(ui.Center).Gap(4).Children(func() {
-									if showGroup {
-										ui.Box(c).MaxWidth(groupMaxW).Clip().Padding(1, 6).Radius(tk.BorderRadiusXS).
-											Background(ui.RGBA(0, 0, 0, 0.62)).Children(func() {
-											ui.Text(c, ch.Group()).FontSize(10).FontWeight(500).TextColor(ui.Hex("#FFFFFF")).SingleLine()
-										})
-									}
-									if subCount > 0 {
-										ui.Box(c).Shrink(0).Padding(1, 5).Radius(tk.BorderRadiusXS).
-											Background(ui.RGBA(0, 0, 0, 0.62)).Children(func() {
-											ui.Text(c, fmt.Sprintf(tr("%d 线路"), subCount+1)).FontSize(10).FontWeight(500).TextColor(ui.Hex("#FFFFFF")).SingleLine()
-										})
-									}
-								})
-							}
 						})
-					})
-					if playBtn.Clicked() || playBtn.Shortcut(0, ui.KeyEnter) || playBtn.Shortcut(0, ui.KeySpace) {
-						activate(playBtn)
-					}
+						if playBtn.Clicked() || playBtn.Shortcut(0, ui.KeyEnter) || playBtn.Shortcut(0, ui.KeySpace) {
+							activate(playBtn)
+						}
 
-					ui.Row(c).FillWidth().Height(24).AlignItems(ui.Center).Padding(0, 2).Gap(6).Shrink(0).Children(func() {
-						if batchMode {
-							checked := a.batchSelected[eid]
-							cb := choice.Checkbox(c.Key("select"), &checked, "", choice.CheckboxProps{Size: 15}).
-								Label(tr("勾选") + " " + ch.Name())
-							a.registerMarqueeExclude(prefix, cb)
-							if cb.Changed() {
-								mods := cb.ClickModifiers()
-								if mods == 0 {
-									mods = c.Modifiers()
+						ui.Row(c).FillWidth().Height(24).AlignItems(ui.Center).Padding(0, 2).Gap(6).Shrink(0).Children(func() {
+							if batchMode {
+								checked := a.batchSelected[eid]
+								cb := choice.Checkbox(c.Key("select"), &checked, "", choice.CheckboxProps{Size: 15}).
+									Label(tr("勾选") + " " + ch.Name())
+								a.registerMarqueeExclude(prefix, cb)
+								if cb.Changed() {
+									mods := cb.ClickModifiers()
+									if mods == 0 {
+										mods = c.Modifiers()
+									}
+									a.handleChannelBatchCheckbox(c, sel, gs, pivot, items, isFavList, selectedID, i, eid, checked, mods)
+									selectionDirty = true
 								}
-								a.handleChannelBatchCheckbox(c, sel, gs, pivot, items, isFavList, selectedID, i, eid, checked, mods)
-								selectionDirty = true
 							}
-						}
-						titleBtn := ui.ButtonBase(c.Key("title")).
-							Row().Grow(1).MinWidth(0).FillHeight().AlignItems(ui.Center).Justify(ui.Start).Gap(6).
-							Padding(0).Cursor(ui.CursorPointer)
-						titleBtn.Children(func() {
-							ui.Text(c, ch.Name()).FontSize(13).FontWeight(600).TextColor(tk.TextHeading).SingleLine().Grow(1).MinWidth(0)
-							if isFav {
-								ui.Icon(c, iconHeart).FontSize(12).TextColor(tk.Error).Shrink(0)
-							}
-							if !shownLogo {
-								a.renderChannelCardLogo(c, cfg, ch, tk)
+							titleBtn := ui.ButtonBase(c.Key("title")).
+								Row().Grow(1).MinWidth(0).FillHeight().AlignItems(ui.Center).Justify(ui.Start).Gap(6).
+								Padding(0).Cursor(ui.CursorPointer)
+							titleBtn.Children(func() {
+								ui.Text(c, ch.Name()).FontSize(13).FontWeight(600).TextColor(tk.TextHeading).SingleLine().Grow(1).MinWidth(0)
+								if isFav {
+									ui.Icon(c, iconHeart).FontSize(12).TextColor(tk.Error).Shrink(0)
+								}
+								if !shownLogo {
+									a.renderChannelCardLogo(c, cfg, ch, tk)
+								}
+							})
+							if titleBtn.Clicked() || titleBtn.Shortcut(0, ui.KeyEnter) || titleBtn.Shortcut(0, ui.KeySpace) {
+								activate(titleBtn)
 							}
 						})
-						if titleBtn.Clicked() || titleBtn.Shortcut(0, ui.KeyEnter) || titleBtn.Shortcut(0, ui.KeySpace) {
-							activate(titleBtn)
-						}
 					})
 				})
 			})

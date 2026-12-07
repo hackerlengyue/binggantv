@@ -2947,7 +2947,7 @@ func (a *app) settingsWindowView(c *ui.Context) {
 	prevSideW := a.sidebarWidth
 	prevScan := a.scanModalOpen
 
-	_ = applyAPTVTheme(c, false, a.settings.appearance)
+	_ = applyAPTVTheme(c, false, a.settings.appearance, a.settings.language)
 	// Arabic reads right to left: apply the language's direction before any child
 	// is built, so the whole Settings window (and its sheets) mirror together.
 	lobeApplyLangDirection(c, a.settings.language)

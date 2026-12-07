@@ -40,7 +40,7 @@ import (
 // quickPlayWindowView renders the independent Quick Play window using Lobe MyGo components.
 func (a *app) quickPlayWindowView(c *ui.Context) {
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
-	_ = applyAPTVTheme(c, false, a.settings.appearance)
+	_ = applyAPTVTheme(c, false, a.settings.appearance, a.settings.language)
 	tk := lobeTokens(c)
 	c.Root().Background(tk.BgLayout)
 	confirmation := quickPlayClearConfirmation(c)

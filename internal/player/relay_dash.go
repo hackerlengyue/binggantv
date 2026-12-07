@@ -732,7 +732,7 @@ func (s *Session) resolveDASHRequest(tok, localPath, rawQuery string, forceQuery
 	return "", false, false
 }
 
-func (s *Session) serveDASHManifest(w http.ResponseWriter, resp *http.Response, prefix []byte, headOnly, fragment, parentPersistent bool) {
+func (s *Session) serveDASHManifest(w http.ResponseWriter, resp *http.Response, prefix []byte, headOnly, fragment, parentPersistent bool, preOpenInFlight *preOpenCachedResponse) {
 	// A coding this relay cannot decode was never inspected, and a HEAD probe
 	// must not promise a manifest body the GET path would reject.
 	if netx.HasContentEncoding(resp) {
@@ -756,6 +756,7 @@ func (s *Session) serveDASHManifest(w http.ResponseWriter, resp *http.Response, 
 		return
 	}
 	s.recordBytes(int64(len(raw)))
+	s.recordDASHManifestLiveness(raw)
 	rewritten, err := s.rewriteDASHManifestWithLifetime(raw, resp.Request.URL, fragment, parentPersistent)
 	switch {
 	case errors.Is(err, context.Canceled):
@@ -765,6 +766,16 @@ func (s *Session) serveDASHManifest(w http.ResponseWriter, resp *http.Response, 
 	case err != nil:
 		http.Error(w, "upstream DASH manifest cannot be rewritten", http.StatusBadGateway)
 	default:
+		if preOpenInFlight != nil {
+			hdr := make(http.Header)
+			hdr.Set("Content-Type", dashMediaType)
+			hdr.Set("Content-Length", strconv.Itoa(len(rewritten)))
+			hdr.Set("Cache-Control", "no-cache")
+			preOpenInFlight.statusCode = http.StatusOK
+			preOpenInFlight.header = hdr
+			preOpenInFlight.body = append([]byte(nil), rewritten...)
+			return
+		}
 		w.Header().Set("Content-Type", dashMediaType)
 		w.Header().Set("Content-Length", strconv.Itoa(len(rewritten)))
 		w.Header().Set("Cache-Control", "no-cache")

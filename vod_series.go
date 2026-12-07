@@ -1275,6 +1275,12 @@ func (a *app) resolvePosterBitmap(c *ui.Context, cfg *model.Config, posterURL, t
 	return a.getRemoteLogoBitmapWithContext(c, cfg, ch, posterURL)
 }
 
+// vodPosterCardMaxWidth is the widest a VOD/Series poster card may grow: the
+// 256 DIP grid row less the 2 DIP cell border on each side, the 22 DIP title
+// row and the 6 DIP gap above it, at 2:3. A wider cell centers the card
+// instead of stretching it.
+const vodPosterCardMaxWidth = float32(256-4-22-6) * 2.0 / 3.0
+
 func (a *app) renderVODCatalogPage(c *ui.Context, cfg *model.Config) {
 	tk := lobeTokens(c)
 	tr := i18n.Translator(a.settings.language)
@@ -1371,78 +1377,82 @@ func (a *app) renderVODCatalogPage(c *ui.Context, cfg *model.Config) {
 					a.openChannelInPlayerFromConfig(cfg.ID, ch, vodBox.items, i)
 				}
 
-				card := ui.Column(c).Fill().Gap(6)
-				card.ContextMenu(func(m *ui.Menu) {
-					if m.Item(tr("播放")).Chosen() {
-						activate()
-					}
-					favLabel := tr("收藏")
-					if isFav {
-						favLabel = tr("取消收藏")
-					}
-					if m.Item(favLabel).Chosen() {
-						_ = a.toggleFavoriteFromConfig(cfg, ch)
-					}
-				})
-				card.Children(func() {
-					posterBtn := ui.ButtonBase(c.Key("vod-play")).
-						FillWidth().Grow(1).Padding(0).Radius(10).Clip().
-						Cursor(ui.CursorPointer).Label(tr("播放") + " " + ch.Name())
-					switch {
-					case i == selIdx:
-						posterBtn.Border(1.5, tk.Primary)
-					case posterBtn.Pressed():
-						posterBtn.Border(1, tk.TextTertiary)
-					case posterBtn.Hovered():
-						posterBtn.Border(1, tk.Border)
-					default:
-						posterBtn.Border(1, tk.BorderSecondary)
-					}
-					posterBtn.Children(func() {
-						ui.Box(c).Fill().Children(func() {
-							if bm := a.resolvePosterBitmap(c, cfg, ch.TvgLogo(), ch.Name()); bm != nil {
-								ui.Image(c, bm).Fill().Fit(ui.Cover).Role(ui.RoleImage)
-							} else {
-								ui.Box(c).Fill().Center().Background(tk.FillTertiary).Children(func() {
-									ui.Icon(c, lucide.Film()).FontSize(26).TextColor(tk.TextQuaternary)
-								})
-							}
-							if rating := strings.TrimSpace(ch[model.KeyVODRating]); rating != "" {
-								ui.Box(c).Absolute().Top(6).Right(6).Padding(2, 6).Radius(tk.BorderRadiusXS).
-									Background(ui.RGBA(0, 0, 0, 0.68)).Children(func() {
-									ui.Text(c, "★ "+rating).FontSize(10).FontWeight(600).TextColor(ui.Hex("#FFD166")).SingleLine()
-								})
-							}
-							if year := strings.TrimSpace(ch[model.KeyVODYear]); year != "" {
-								ui.Box(c).Absolute().Bottom(6).Left(6).Padding(1, 5).Radius(tk.BorderRadiusXS).
-									Background(ui.RGBA(0, 0, 0, 0.62)).Children(func() {
-									ui.Text(c, year).FontSize(10).Font("monospace").FontWeight(600).TextColor(ui.Hex("#FFFFFF")).SingleLine()
-								})
-							}
-							if showGroup {
-								ui.Box(c).Absolute().Bottom(6).Right(6).MaxWidth(90).Clip().Padding(1, 6).Radius(tk.BorderRadiusXS).
-									Background(ui.RGBA(0, 0, 0, 0.62)).Children(func() {
-									ui.Text(c, ch.Group()).FontSize(10).FontWeight(500).TextColor(ui.Hex("#FFFFFF")).SingleLine()
-								})
-							}
-						})
-					})
-					if posterBtn.Clicked() || posterBtn.Shortcut(0, ui.KeyEnter) || posterBtn.Shortcut(0, ui.KeySpace) {
-						activate()
-					}
-
-					titleBtn := ui.ButtonBase(c.Key("vod-title")).
-						Row().FillWidth().Height(22).Shrink(0).AlignItems(ui.Center).Justify(ui.Start).Gap(4).
-						Padding(0, 2).Cursor(ui.CursorPointer)
-					titleBtn.Children(func() {
-						ui.Text(c, ch.Name()).FontSize(12.5).FontWeight(600).TextColor(tk.TextHeading).SingleLine().Grow(1).MinWidth(0)
+				// Center the capped 2:3 poster in its cell: GridView lets a cell grow
+				// well past the poster's natural width before it adds a column.
+				ui.Column(c).Fill().AlignItems(ui.Center).Children(func() {
+					card := ui.Column(c).FillWidth().MaxWidth(vodPosterCardMaxWidth).FillHeight().Gap(6)
+					card.ContextMenu(func(m *ui.Menu) {
+						if m.Item(tr("播放")).Chosen() {
+							activate()
+						}
+						favLabel := tr("收藏")
 						if isFav {
-							ui.Icon(c, iconHeart).FontSize(11).TextColor(tk.Error).Shrink(0)
+							favLabel = tr("取消收藏")
+						}
+						if m.Item(favLabel).Chosen() {
+							_ = a.toggleFavoriteFromConfig(cfg, ch)
 						}
 					})
-					if titleBtn.Clicked() {
-						activate()
-					}
+					card.Children(func() {
+						posterBtn := ui.ButtonBase(c.Key("vod-play")).
+							FillWidth().AspectRatio(2.0 / 3).Shrink(0).Padding(0).Radius(10).Clip().
+							Cursor(ui.CursorPointer).Label(tr("播放") + " " + ch.Name())
+						switch {
+						case i == selIdx:
+							posterBtn.Border(1.5, tk.Primary)
+						case posterBtn.Pressed():
+							posterBtn.Border(1, tk.TextTertiary)
+						case posterBtn.Hovered():
+							posterBtn.Border(1, tk.Border)
+						default:
+							posterBtn.Border(1, tk.BorderSecondary)
+						}
+						posterBtn.Children(func() {
+							ui.Box(c).Fill().Children(func() {
+								if bm := a.resolvePosterBitmap(c, cfg, ch.TvgLogo(), ch.Name()); bm != nil {
+									ui.Image(c, bm).Fill().Fit(ui.Cover).Role(ui.RoleImage)
+								} else {
+									ui.Box(c).Fill().Center().Background(tk.FillTertiary).Children(func() {
+										ui.Icon(c, lucide.Film()).FontSize(26).TextColor(tk.TextQuaternary)
+									})
+								}
+								if rating := strings.TrimSpace(ch[model.KeyVODRating]); rating != "" {
+									ui.Box(c).Absolute().Top(6).Right(6).Padding(2, 6).Radius(tk.BorderRadiusXS).
+										Background(ui.RGBA(0, 0, 0, 0.68)).Children(func() {
+										ui.Text(c, "★ "+rating).FontSize(10).FontWeight(600).TextColor(ui.Hex("#FFD166")).SingleLine()
+									})
+								}
+								if year := strings.TrimSpace(ch[model.KeyVODYear]); year != "" {
+									ui.Box(c).Absolute().Bottom(6).Left(6).Padding(1, 5).Radius(tk.BorderRadiusXS).
+										Background(ui.RGBA(0, 0, 0, 0.62)).Children(func() {
+										ui.Text(c, year).FontSize(10).Font("monospace").FontWeight(600).TextColor(ui.Hex("#FFFFFF")).SingleLine()
+									})
+								}
+								if showGroup {
+									ui.Box(c).Absolute().Bottom(6).Right(6).MaxWidth(90).Clip().Padding(1, 6).Radius(tk.BorderRadiusXS).
+										Background(ui.RGBA(0, 0, 0, 0.62)).Children(func() {
+										ui.Text(c, ch.Group()).FontSize(10).FontWeight(500).TextColor(ui.Hex("#FFFFFF")).SingleLine()
+									})
+								}
+							})
+						})
+						if posterBtn.Clicked() || posterBtn.Shortcut(0, ui.KeyEnter) || posterBtn.Shortcut(0, ui.KeySpace) {
+							activate()
+						}
+
+						titleBtn := ui.ButtonBase(c.Key("vod-title")).
+							Row().FillWidth().Height(22).Shrink(0).AlignItems(ui.Center).Justify(ui.Start).Gap(4).
+							Padding(0, 2).Cursor(ui.CursorPointer)
+						titleBtn.Children(func() {
+							ui.Text(c, ch.Name()).FontSize(12.5).FontWeight(600).TextColor(tk.TextHeading).SingleLine().Grow(1).MinWidth(0)
+							if isFav {
+								ui.Icon(c, iconHeart).FontSize(11).TextColor(tk.Error).Shrink(0)
+							}
+						})
+						if titleBtn.Clicked() {
+							activate()
+						}
+					})
 				})
 			})
 		}).Grow(1).FillWidth().Padding(14, 18, 20, 18)
@@ -1549,65 +1559,70 @@ func (a *app) renderSeriesCatalogPage(c *ui.Context, cfg *model.Config) {
 					a.openSeriesModal(cfg, it)
 				}
 
-				ui.Column(c).Fill().Gap(6).Children(func() {
-					posterBtn := ui.ButtonBase(c.Key("series-open")).
-						FillWidth().Grow(1).Padding(0).Radius(10).Clip().
-						Cursor(ui.CursorPointer).Label(tr("选择季和剧集") + " " + it.Name)
-					switch {
-					case i == selIdx:
-						posterBtn.Border(1.5, tk.Primary)
-					case posterBtn.Pressed():
-						posterBtn.Border(1, tk.TextTertiary)
-					case posterBtn.Hovered():
-						posterBtn.Border(1, tk.Border)
-					default:
-						posterBtn.Border(1, tk.BorderSecondary)
-					}
-					posterBtn.Children(func() {
-						ui.Box(c).Fill().Children(func() {
-							if bm := a.resolvePosterBitmap(c, cfg, it.Cover, it.Name); bm != nil {
-								ui.Image(c, bm).Fill().Fit(ui.Cover).Role(ui.RoleImage)
-							} else {
-								ui.Box(c).Fill().Center().Background(tk.FillTertiary).Children(func() {
-									ui.Icon(c, lucide.Clapperboard()).FontSize(26).TextColor(tk.TextQuaternary)
-								})
-							}
-							if rating := strings.TrimSpace(it.Rating); rating != "" {
-								ui.Box(c).Absolute().Top(6).Right(6).Padding(2, 6).Radius(tk.BorderRadiusXS).
-									Background(ui.RGBA(0, 0, 0, 0.68)).Children(func() {
-									ui.Text(c, "★ "+rating).FontSize(10).FontWeight(600).TextColor(ui.Hex("#FFD166")).SingleLine()
-								})
-							}
-							if year := strings.TrimSpace(it.ReleaseDate); year != "" {
-								if len(year) > 4 {
-									year = year[:4]
+				// Center the capped 2:3 poster in its cell: GridView lets a cell grow
+				// well past the poster's natural width before it adds a column.
+				ui.Column(c).Fill().AlignItems(ui.Center).Children(func() {
+					card := ui.Column(c).FillWidth().MaxWidth(vodPosterCardMaxWidth).FillHeight().Gap(6)
+					card.Children(func() {
+						posterBtn := ui.ButtonBase(c.Key("series-open")).
+							FillWidth().AspectRatio(2.0 / 3).Shrink(0).Padding(0).Radius(10).Clip().
+							Cursor(ui.CursorPointer).Label(tr("选择季和剧集") + " " + it.Name)
+						switch {
+						case i == selIdx:
+							posterBtn.Border(1.5, tk.Primary)
+						case posterBtn.Pressed():
+							posterBtn.Border(1, tk.TextTertiary)
+						case posterBtn.Hovered():
+							posterBtn.Border(1, tk.Border)
+						default:
+							posterBtn.Border(1, tk.BorderSecondary)
+						}
+						posterBtn.Children(func() {
+							ui.Box(c).Fill().Children(func() {
+								if bm := a.resolvePosterBitmap(c, cfg, it.Cover, it.Name); bm != nil {
+									ui.Image(c, bm).Fill().Fit(ui.Cover).Role(ui.RoleImage)
+								} else {
+									ui.Box(c).Fill().Center().Background(tk.FillTertiary).Children(func() {
+										ui.Icon(c, lucide.Clapperboard()).FontSize(26).TextColor(tk.TextQuaternary)
+									})
 								}
-								ui.Box(c).Absolute().Bottom(6).Left(6).Padding(1, 5).Radius(tk.BorderRadiusXS).
-									Background(ui.RGBA(0, 0, 0, 0.62)).Children(func() {
-									ui.Text(c, year).FontSize(10).Font("monospace").FontWeight(600).TextColor(ui.Hex("#FFFFFF")).SingleLine()
-								})
-							}
-							if showGroup && it.CategoryName != "" {
-								ui.Box(c).Absolute().Bottom(6).Right(6).MaxWidth(90).Clip().Padding(1, 6).Radius(tk.BorderRadiusXS).
-									Background(ui.RGBA(0, 0, 0, 0.62)).Children(func() {
-									ui.Text(c, it.CategoryName).FontSize(10).FontWeight(500).TextColor(ui.Hex("#FFFFFF")).SingleLine()
-								})
-							}
+								if rating := strings.TrimSpace(it.Rating); rating != "" {
+									ui.Box(c).Absolute().Top(6).Right(6).Padding(2, 6).Radius(tk.BorderRadiusXS).
+										Background(ui.RGBA(0, 0, 0, 0.68)).Children(func() {
+										ui.Text(c, "★ "+rating).FontSize(10).FontWeight(600).TextColor(ui.Hex("#FFD166")).SingleLine()
+									})
+								}
+								if year := strings.TrimSpace(it.ReleaseDate); year != "" {
+									if len(year) > 4 {
+										year = year[:4]
+									}
+									ui.Box(c).Absolute().Bottom(6).Left(6).Padding(1, 5).Radius(tk.BorderRadiusXS).
+										Background(ui.RGBA(0, 0, 0, 0.62)).Children(func() {
+										ui.Text(c, year).FontSize(10).Font("monospace").FontWeight(600).TextColor(ui.Hex("#FFFFFF")).SingleLine()
+									})
+								}
+								if showGroup && it.CategoryName != "" {
+									ui.Box(c).Absolute().Bottom(6).Right(6).MaxWidth(90).Clip().Padding(1, 6).Radius(tk.BorderRadiusXS).
+										Background(ui.RGBA(0, 0, 0, 0.62)).Children(func() {
+										ui.Text(c, it.CategoryName).FontSize(10).FontWeight(500).TextColor(ui.Hex("#FFFFFF")).SingleLine()
+									})
+								}
+							})
 						})
-					})
-					if posterBtn.Clicked() || posterBtn.Shortcut(0, ui.KeyEnter) || posterBtn.Shortcut(0, ui.KeySpace) {
-						openSeries()
-					}
+						if posterBtn.Clicked() || posterBtn.Shortcut(0, ui.KeyEnter) || posterBtn.Shortcut(0, ui.KeySpace) {
+							openSeries()
+						}
 
-					titleBtn := ui.ButtonBase(c.Key("series-title")).
-						Row().FillWidth().Height(22).Shrink(0).AlignItems(ui.Center).Justify(ui.Start).
-						Padding(0, 2).Cursor(ui.CursorPointer)
-					titleBtn.Children(func() {
-						ui.Text(c, it.Name).FontSize(12.5).FontWeight(600).TextColor(tk.TextHeading).SingleLine().Grow(1).MinWidth(0)
+						titleBtn := ui.ButtonBase(c.Key("series-title")).
+							Row().FillWidth().Height(22).Shrink(0).AlignItems(ui.Center).Justify(ui.Start).
+							Padding(0, 2).Cursor(ui.CursorPointer)
+						titleBtn.Children(func() {
+							ui.Text(c, it.Name).FontSize(12.5).FontWeight(600).TextColor(tk.TextHeading).SingleLine().Grow(1).MinWidth(0)
+						})
+						if titleBtn.Clicked() {
+							openSeries()
+						}
 					})
-					if titleBtn.Clicked() {
-						openSeries()
-					}
 				})
 			})
 		}).Grow(1).FillWidth().Padding(14, 18, 20, 18)

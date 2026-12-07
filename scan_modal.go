@@ -954,7 +954,7 @@ func (a *app) exportScanResultsM3UAsync() {
 
 // scanWindowView renders the independent APTV-style Scanner window (900x600).
 func (a *app) scanWindowView(c *ui.Context) {
-	_ = applyAPTVTheme(c, false, a.settings.appearance)
+	_ = applyAPTVTheme(c, false, a.settings.appearance, a.settings.language)
 	lobeApplyLangDirection(c, a.settings.language)
 	tk := lobeTokens(c)
 	c.Root().Background(tk.BgLayout)

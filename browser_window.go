@@ -6859,7 +6859,7 @@ func browserPresetIcon(id string) *ui.SVG {
 // browserWindowView builds the sniffer browser window.
 func (a *app) browserWindowView(c *ui.Context) {
 	tr := i18n.Translator(a.settings.language)
-	_ = applyAPTVTheme(c, false, a.settings.appearance)
+	_ = applyAPTVTheme(c, false, a.settings.appearance, a.settings.language)
 	tk := lobeTokens(c)
 	c.Root().Background(tk.BgLayout)
 

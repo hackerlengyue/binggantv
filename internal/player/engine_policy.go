@@ -75,12 +75,17 @@ type NativeOpenConfig struct {
 	Referer   string
 	Headers   map[string]string
 
-	PreferredDPI          string
-	TimeoutSec            int
-	ForceAVSync           bool
-	HardwareDecode        bool
-	SecondOpen            bool
-	MiniBufferSec         float64
+	PreferredDPI   string
+	TimeoutSec     int
+	ForceAVSync    bool
+	HardwareDecode bool
+	SecondOpen     bool
+	MiniBufferSec  float64
+	// LiveStream marks a rolling live stream: the caller classified the load as
+	// live (explicit live channel, live-following catch-up, live IPTV catalog
+	// entry) rather than finite VOD, a local file or a bounded catch-up archive.
+	// The engine fills its initial cache before advancing playback for it.
+	LiveStream            bool
 	AutoDeinterlace       bool
 	DeinterlaceDoubleRate bool
 	RTSPOverTCP           bool
@@ -151,6 +156,7 @@ func PlanNativeOpenRequest(cfg NativeOpenConfig) BackendOpenRequest {
 		ForceAVSync:           cfg.ForceAVSync,
 		HardwareDecode:        cfg.HardwareDecode,
 		SecondOpen:            cfg.SecondOpen,
+		LiveStream:            cfg.LiveStream,
 		MiniBufferSec:         nativeMiniBufferSec(cfg.MiniBufferSec, cfg.SecondOpen),
 		AutoDeinterlace:       cfg.AutoDeinterlace,
 		DeinterlaceDoubleRate: cfg.DeinterlaceDoubleRate,

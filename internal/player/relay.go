@@ -295,6 +295,19 @@ type Session struct {
 	mu                sync.Mutex
 	lastValidPlaylist string
 	segmentReaders    map[*os.File]struct{}
+
+	// manifestLiveness caches the liveness observed from proxied HLS/DASH
+	// manifests served to playback (ManifestLiveness), avoiding redundant
+	// post-open re-fetches on single-use URLs.
+	manifestLiveness atomic.Uint32
+
+	// One-shot pre-open probe cache (guarded by mu): while preOpenProbeActive
+	// is true, GET requests through handleProxy run under session ownership so
+	// a probe timeout does not cancel a slow single-use upstream fetch, and
+	// playback can take over or replay the exact same upstream response
+	// (including startup Range requests).
+	preOpenProbeActive bool
+	preOpenCache       map[string]*preOpenCachedResponse
 	stopped           bool
 	stopDone          chan struct{} // closed after the caller that claimed Stop finishes teardown
 	hasKnownLength    bool
@@ -455,6 +468,14 @@ func (s *Session) beginStop() (cleanup func(), stopDone <-chan struct{}) {
 	s.tempDirHandle = nil
 	readers := s.segmentReaders
 	s.segmentReaders = nil
+	var preOpenCached []*preOpenCachedResponse
+	for _, entry := range s.preOpenCache {
+		if entry != nil && entry.finished {
+			preOpenCached = append(preOpenCached, entry)
+		}
+	}
+	s.preOpenCache = nil
+	s.preOpenProbeActive = false
 	cleanupProxy := s.cleanupProxy
 	releaseSupervisor := s.releaseSupervisor
 	upstreamSess := s.upstreamSess
@@ -483,6 +504,9 @@ func (s *Session) beginStop() (cleanup func(), stopDone <-chan struct{}) {
 		// retries. Release our segment handles before removing the directory.
 		for f := range readers {
 			_ = f.Close()
+		}
+		for _, cached := range preOpenCached {
+			cached.close()
 		}
 		if upstreamSess != nil {
 			upstreamSess.Stop()
@@ -4485,7 +4509,11 @@ type relayIdleTransport struct {
 
 func (t relayIdleTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	ctx, cancel := context.WithCancelCause(req.Context())
-	resp, err := t.base.RoundTrip(req.WithContext(ctx))
+	reqWithCtx := req.WithContext(ctx)
+	resp, err := t.base.RoundTrip(reqWithCtx)
+	if resp != nil && resp.Request == nil {
+		resp.Request = reqWithCtx
+	}
 	if err != nil || resp == nil || resp.Body == nil {
 		cancel(nil)
 		return resp, err
@@ -4634,14 +4662,112 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 	// URI, and the redirect policy below refuses to follow one there.
 	allowRestricted := !sess.isPublicOrigin()
 
-	upCtx, cancelUp := context.WithCancel(req.Context())
-	defer cancelUp()
-	if sess.sessCtx != nil {
-		stopWatch := context.AfterFunc(sess.sessCtx, cancelUp)
-		defer stopWatch()
-		if sess.sessCtx.Err() != nil {
+	rng := strings.TrimSpace(req.Header.Get("Range"))
+	if nominatedHas(sess.nominatedHeaders, "range") || requestConnectionNominates(req, "range") {
+		rng = ""
+	}
+	ifRange := ""
+	if rng != "" && !nominatedHas(sess.nominatedHeaders, "if-range") && !requestConnectionNominates(req, "if-range") {
+		ifRange = strings.TrimSpace(req.Header.Get("If-Range"))
+	}
+	headOnly := req.Method == http.MethodHead
+	preOpenProbing := !dashScoped && !headOnly && req.Method == http.MethodGet && sess.isPreOpenProbeActive()
+	if preOpenProbing {
+		if sess.sessCtx != nil && sess.sessCtx.Err() != nil {
 			http.Error(w, "session closed", http.StatusGone)
 			return
+		}
+		inFlight, isOwner := sess.claimPreOpenInFlight(tok)
+		if isOwner {
+			go func() {
+				capture := &preOpenProbeCaptureWriter{header: make(http.Header)}
+				defer func() {
+					if rec := recover(); rec != nil {
+						// Never re-panic outside net/http's handler recovery:
+						// turn unexpected pre-open panics into a failed probe so
+						// playback falls back cleanly to a fresh GET.
+						inFlight.body = nil
+						inFlight.isParked = false
+						inFlight.close()
+						inFlight.finish(sess, tok, http.StatusBadGateway)
+						return
+					}
+					inFlight.finish(sess, tok, capture.statusCode)
+				}()
+				r.executeProxyRequest(capture, nil, sess, tok, leaf, upstreamURL, query, inherited, dashPath, dashScoped, dashScopePersistent, allowRestricted, "", "", false, inFlight)
+			}()
+		}
+		select {
+		case <-inFlight.ready:
+			sess.writePreOpenProbeResult(w, inFlight)
+		case <-req.Context().Done():
+			// Probe timed out (e.g. 1.5s). Release the probe handler while the
+			// session-owned upstream fetch continues so playback can take it over.
+		}
+		return
+	}
+	if !dashScoped && !headOnly && req.Method == http.MethodGet {
+		if entry := sess.peekPreOpenCached(tok); entry != nil {
+			select {
+			case <-entry.ready:
+			case <-req.Context().Done():
+				return
+			}
+			if entry.isReusable() {
+				if sess.servePreOpenCached(w, req, tok, rng, ifRange, entry) {
+					return
+				}
+			} else {
+				sess.discardPreOpenCached(tok, entry)
+			}
+		}
+	}
+
+	r.executeProxyRequest(w, req, sess, tok, leaf, upstreamURL, query, inherited, dashPath, dashScoped, dashScopePersistent, allowRestricted, rng, ifRange, headOnly, nil)
+}
+
+func (r *RelayServer) executeProxyRequest(
+	w http.ResponseWriter,
+	req *http.Request,
+	sess *Session,
+	tok, leaf, upstreamURL string,
+	query url.Values,
+	inherited source.HLSVariables,
+	dashPath string,
+	dashScoped, dashScopePersistent, allowRestricted bool,
+	rng, ifRange string,
+	headOnly bool,
+	preOpenInFlight *preOpenCachedResponse,
+) {
+	preOpenProbing := preOpenInFlight != nil
+	var upCtx context.Context
+	var cancelUp context.CancelFunc
+	parked := false
+	if preOpenProbing {
+		baseCtx := sess.sessCtx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		if baseCtx.Err() != nil {
+			http.Error(w, "session closed", http.StatusGone)
+			return
+		}
+		upCtx, cancelUp = context.WithCancel(baseCtx)
+		defer func() {
+			if !parked {
+				cancelUp()
+			}
+		}()
+	} else {
+		upCtx, cancelUp = context.WithCancel(req.Context())
+		defer cancelUp()
+		if sess.sessCtx != nil {
+			stopWatch := context.AfterFunc(sess.sessCtx, cancelUp)
+			defer stopWatch()
+			if sess.sessCtx.Err() != nil {
+				http.Error(w, "session closed", http.StatusGone)
+				return
+			}
 		}
 	}
 
@@ -4649,8 +4775,7 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 	if headers != sess.crossHeaders && (sess.origOrigin == "" || canonicalOrigin(upstreamURL) != sess.origOrigin) {
 		headers = sess.crossHeaders
 	}
-	rng := strings.TrimSpace(req.Header.Get("Range"))
-	headOnly := req.Method == http.MethodHead
+	var lastWireContentLength int64 = -1
 	fetch := func(ctx context.Context, method string, withoutRange bool) (*http.Response, error) {
 		upReq, err := http.NewRequestWithContext(ctx, method, upstreamURL, nil)
 		if err != nil {
@@ -4673,14 +4798,11 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 		if withoutRange {
 			upReq.Header.Del("Range")
 			upReq.Header.Del("If-Range")
-		} else if rng != "" && !nominatedHas(sess.nominatedHeaders, "range") {
-			// A Connection nomination makes Range hop-by-hop, so a downstream
-			// seek's range is not forwarded. If-Range is meaningless without the
-			// Range it validates and is skipped with it, and never sent when the
-			// origin nominated If-Range itself.
+		} else if rng != "" {
+			// rng and ifRange already honor Connection nomination policy.
 			upReq.Header.Set("Range", rng)
-			if validator := req.Header.Get("If-Range"); validator != "" && !nominatedHas(sess.nominatedHeaders, "if-range") {
-				upReq.Header.Set("If-Range", validator)
+			if ifRange != "" {
+				upReq.Header.Set("If-Range", ifRange)
 			}
 		}
 		reqClient := wrapRelayScopedClientNominated(client, sess.jar, upstreamURL, allowRestricted, sess.nominatedHeaders)
@@ -4706,20 +4828,31 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 		if err != nil {
 			return nil, err
 		}
+		handedOff := false
+		defer func() {
+			if !handedOff && resp != nil && resp.Body != nil {
+				safeCloseBody(resp.Body)
+			}
+		}()
+		if resp.Request == nil {
+			resp.Request = upReq
+		}
 		if !allowRestricted && resp.StatusCode/100 == 3 && !relayRedirectPermitted(resp) {
-			resp.Body.Close()
 			return nil, errRelayRestrictedTarget
 		}
 		// "identity" is not a coding at all (RFC 9110 §8.4). Dropping it here
 		// keeps the sniff and rewrite paths in charge of the body instead of
 		// treating the response as an opaque, undecodable stream.
 		netx.NormalizeIdentityContentEncoding(resp)
+		// Capture the upstream wire Content-Length before gzip decompression
+		// clears it, so bounded gzip-compressed recordings keep length evidence.
+		lastWireContentLength = resp.ContentLength
 		if !headOnly && resp.StatusCode == http.StatusOK {
 			if err = netx.DecodeGzipResponse(resp); err != nil {
-				resp.Body.Close()
 				return nil, err
 			}
 		}
+		handedOff = true
 		return resp, nil
 	}
 
@@ -4999,7 +5132,7 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		if resp.StatusCode == http.StatusOK {
-			sess.serveDASHManifest(w, resp, sniffed, headOnly, dashScoped, dashXLinkPersistent)
+			sess.serveDASHManifest(w, resp, sniffed, headOnly, dashScoped, dashXLinkPersistent, preOpenInFlight)
 			return
 		}
 	}
@@ -5090,9 +5223,20 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 		if hasPlaylistHeader {
+			sess.recordHLSManifestLiveness(text)
 			rewritten, rwErr := sess.rewritePlaylistBounded(text, resp.Request.URL, inherited)
 			if rwErr != nil {
 				writeHLSRewriteError(w, rwErr)
+				return
+			}
+			if preOpenProbing {
+				hdr := make(http.Header)
+				hdr.Set("Content-Type", "application/vnd.apple.mpegurl")
+				hdr.Set("Content-Length", strconv.Itoa(len(rewritten)))
+				hdr.Set("Cache-Control", "no-cache")
+				preOpenInFlight.statusCode = http.StatusOK
+				preOpenInFlight.header = hdr
+				preOpenInFlight.body = []byte(rewritten)
 				return
 			}
 			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
@@ -5109,6 +5253,82 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 		extendRelayWriteDeadline(w)
 		w.WriteHeader(resp.StatusCode)
 		_, _ = w.Write(raw)
+		return
+	}
+
+	if preOpenProbing && resp.StatusCode == http.StatusOK {
+		// Park the already-open upstream stream and its sniffed prefix so
+		// playback consumes the exact same upstream response (preserving
+		// single-use URLs and avoiding any dropped initial bytes).
+		const probePrefixCap = 564
+		knownStreamType := false
+		switch mediaType {
+		case "video/mp2t", "video/vnd.dlna.mpeg-tts", "application/x-mpegts", "video/x-flv", "flv-application/octet-stream",
+			"video/mp4", "video/x-matroska", "video/webm", "video/quicktime", "video/x-msvideo", "audio/mp4", "audio/flac", "audio/wav", "audio/x-wav":
+			knownStreamType = true
+		}
+		if !knownStreamType && len(sniffed) < probePrefixCap && !sniffEOF {
+			extra := make([]byte, probePrefixCap-len(sniffed))
+			n, rErr := readPrefix(resp.Body, extra, len(extra))
+			if n > 0 {
+				combined := make([]byte, 0, len(sniffed)+n)
+				combined = append(combined, sniffed...)
+				combined = append(combined, extra[:n]...)
+				sniffed = combined
+			}
+			if rErr == io.EOF {
+				sniffEOF = true
+			} else if rErr != nil {
+				http.Error(w, sanitizedRelayError(rErr), http.StatusBadGateway)
+				return
+			}
+		}
+		prefixCopy := append([]byte(nil), sniffed...)
+		// Capture immutable playback headers once while resp is exclusively owned,
+		// so concurrent teardown/close can never race or nil-dereference parkedResp.
+		playHdr := make(http.Header)
+		setProxyResponseHeaders(playHdr, resp, leaf)
+		if sniffedTS {
+			playHdr.Set("Content-Type", "video/mp2t")
+		}
+		if !resp.Uncompressed && (resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusPartialContent) {
+			for _, name := range []string{"ETag", "Last-Modified"} {
+				if validator := resp.Header.Get(name); validator != "" {
+					playHdr.Set(name, validator)
+				}
+			}
+		}
+		probeHdr := make(http.Header)
+		setProxyResponseHeaders(probeHdr, resp, leaf)
+		if sniffedTS {
+			probeHdr.Set("Content-Type", "video/mp2t")
+		}
+		for _, h := range []string{"Icy-Name", "Icy-Metaint"} {
+			if v := resp.Header.Get(h); v != "" {
+				probeHdr.Set(h, v)
+			}
+		}
+		upstreamLen := resp.ContentLength
+		if upstreamLen < 0 && lastWireContentLength >= 0 {
+			upstreamLen = lastWireContentLength
+		}
+		probeHdr.Del("Content-Length")
+		probeHdr.Set("X-Kankan-Upstream-Content-Length", strconv.FormatInt(upstreamLen, 10))
+		probeHdr.Set("Content-Length", strconv.Itoa(len(prefixCopy)))
+		preOpenInFlight.statusCode = http.StatusOK
+		preOpenInFlight.probeHeader = probeHdr
+		preOpenInFlight.isParked = true
+		preOpenInFlight.parkedStatus = resp.StatusCode
+		preOpenInFlight.parkedHeader = playHdr
+		preOpenInFlight.parkedOriginDate = strings.TrimSpace(resp.Header.Get("Date"))
+		preOpenInFlight.parkedContentLength = resp.ContentLength
+		preOpenInFlight.parkedResp = resp
+		preOpenInFlight.parkedCancel = cancelUp
+		preOpenInFlight.parkedPrefix = prefixCopy
+		preOpenInFlight.parkedEOF = sniffEOF
+		preOpenInFlight.parkedWireLen = upstreamLen
+		parked = true
+		resp = nil
 		return
 	}
 

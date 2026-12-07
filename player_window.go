@@ -3,12 +3,14 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"maps"
 	"math"
+	"mime"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -2439,6 +2441,14 @@ func (a *app) hasCurrentAttachedVideo() bool {
 }
 
 func (a *app) isCurrentMediaFinite(dur time.Duration) bool {
+	// A native load's open-time classification is authoritative: its engine may
+	// report a live sliding window as a duration, which must never read finite.
+	switch a.nativeLoadKind() {
+	case nativeLoadLive:
+		return false
+	case nativeLoadFinite:
+		return true
+	}
 	if a.player.isLocalFile || a.player.lookback != nil {
 		return true
 	}
@@ -4525,7 +4535,7 @@ func (a *app) startNativePlayerPlayback(loadCtx context.Context, cancel context.
 		nativeProxyPolicyNeedsRelay(runtime.GOOS, openCfg.BackendKind, plannedEngine,
 			opts.URL, proxyURL, opts.DisableSystemProxy, opts.Headers, ownedRelay, false)
 	open := func(useProxy bool) bool {
-		return a.openNativePlayerPlayback(loadCtx, cancel, reqID, opts, proxyURL, surf, openCfg, useProxy)
+		return a.openNativePlayerPlayback(loadCtx, cancel, reqID, opts, proxyURL, surf, openCfg, useProxy, fallback)
 	}
 	if !needsProxy && runtime.GOOS == "darwin" &&
 		strings.EqualFold(strings.TrimSpace(openCfg.BackendKind), backendKindAppleplayer) &&
@@ -4585,10 +4595,11 @@ func (a *app) deferNativePlayerProxyLookup(ctx context.Context, reqID uint64, ta
 
 // openNativePlayerPlayback runs on the UI thread. The current transport
 // controls may have changed while the route was being resolved.
-func (a *app) openNativePlayerPlayback(loadCtx context.Context, cancel context.CancelFunc, reqID uint64, opts player.StreamOptions, proxyURL string, surf nativePlayerSurface, openCfg player.NativeOpenConfig, needsProxy bool) bool {
+func (a *app) openNativePlayerPlayback(loadCtx context.Context, cancel context.CancelFunc, reqID uint64, opts player.StreamOptions, proxyURL string, surf nativePlayerSurface, openCfg player.NativeOpenConfig, needsProxy bool, fallback func()) bool {
 	if loadCtx.Err() != nil {
 		return false
 	}
+	var startedSess *player.Session
 	if needsProxy {
 		if a.relaySrv == nil {
 			return false
@@ -4619,17 +4630,91 @@ func (a *app) openNativePlayerPlayback(loadCtx context.Context, cancel context.C
 			return false
 		}
 		a.player.relaySess = sess
+		startedSess = sess
 		openCfg.PlayURL = sess.LocalURL
 		openCfg.UserAgent, openCfg.Referer, openCfg.Headers = "", "", nil
 	}
 	if loadCtx.Err() != nil {
-		if sess := a.player.relaySess; sess != nil {
-			stopPlayerRelaySession(sess)
+		if startedSess != nil && a.player.relaySess == startedSess {
+			stopPlayerRelaySession(startedSess)
 			a.player.relaySess = nil
 		}
 		return false
 	}
 
+	// Classify the load once, from the app's own evidence, before the engine's
+	// duration is allowed to mean anything. Ambiguous HTTP feeds are probed
+	// before submitting Open ONLY when playback goes through our native proxy
+	// session (which shares the initial upstream response 1-shot so single-use
+	// playback URLs are never consumed twice). Direct non-proxied opens skip
+	// the pre-open GET and leave post-open classification armed instead.
+	nativeKind := a.nativeLoadKindForOpen(opts)
+	if nativeKind == nativeLoadUnknown && startedSess != nil && nativeHLSProbeCandidate(opts.URL) {
+		probe := nativeHLSProbe{
+			client: http.DefaultClient, url: openCfg.PlayURL, mediaURL: opts.URL,
+			ua: openCfg.UserAgent, headers: openCfg.Headers, preferredDPI: opts.PreferredDPI, ownedRelay: true,
+		}
+		if a.hasDispatcher() {
+			ex := a.playerExtra()
+			if ex.nativeHLSCancel != nil {
+				ex.nativeHLSCancel()
+			}
+			probeCtx, probeCancel := context.WithTimeout(loadCtx, nativePreOpenProbeTimeout)
+			ex.nativeHLSCancel = probeCancel
+			ex.nativeHLS = nativeHLSChecking
+			ex.nativeHLSProbe = nil
+			startedSess.BeginPreOpenProbe()
+			go func() {
+				defer probeCancel()
+				defer startedSess.EndPreOpenProbe()
+				result := probe.classify(probeCtx)
+				startedSess.EndPreOpenProbe()
+				a.dispatchTo(winScopePlayer, func() {
+					if loadCtx.Err() != nil || a.player.loadReqID != reqID || a.player.nativeSurf != surf || a.isShuttingDown() || a.playerWakeReconnectPending() {
+						if a.player.relaySess == startedSess {
+							stopPlayerRelaySession(startedSess)
+							a.player.relaySess = nil
+						}
+						return
+					}
+					ex := a.playerExtra()
+					ex.nativeHLSCancel = nil
+					resolvedKind := preOpenProbeResultToLoadKind(result)
+					if !a.finishNativePlayerOpen(loadCtx, cancel, reqID, opts, proxyURL, surf, openCfg, resolvedKind, needsProxy, startedSess) && fallback != nil {
+						fallback()
+					}
+				})
+			}()
+			return true
+		}
+		probeCtx, probeCancel := context.WithTimeout(loadCtx, nativePreOpenProbeTimeout)
+		startedSess.BeginPreOpenProbe()
+		result := probe.classify(probeCtx)
+		startedSess.EndPreOpenProbe()
+		probeCancel()
+		nativeKind = preOpenProbeResultToLoadKind(result)
+	}
+	return a.finishNativePlayerOpen(loadCtx, cancel, reqID, opts, proxyURL, surf, openCfg, nativeKind, needsProxy, startedSess)
+}
+
+const nativePreOpenProbeTimeout = 1500 * time.Millisecond
+
+// preOpenProbeResultToLoadKind maps a pre-open probe verdict to a load kind.
+// Only definitive Live or Finite results lock in the classification; a timed-out
+// or inconclusive pre-open probe stays nativeLoadUnknown so post-open probing
+// remains armed instead of freezing a transient timeout into a permanent verdict.
+func preOpenProbeResultToLoadKind(result nativeHLSProbeResult) nativeLoadKind {
+	switch result {
+	case nativeHLSProbeLive:
+		return nativeLoadLive
+	case nativeHLSProbeFinite:
+		return nativeLoadFinite
+	default:
+		return nativeLoadUnknown
+	}
+}
+
+func (a *app) finishNativePlayerOpen(loadCtx context.Context, cancel context.CancelFunc, reqID uint64, opts player.StreamOptions, proxyURL string, surf nativePlayerSurface, openCfg player.NativeOpenConfig, nativeKind nativeLoadKind, needsProxy bool, startedSess *player.Session) bool {
 	openCfg.AspectMode = a.player.aspectIdx
 	openCfg.AutoPlay = a.player.playing
 	openCfg.Volume = a.player.volume
@@ -4640,9 +4725,13 @@ func (a *app) openNativePlayerPlayback(loadCtx context.Context, cancel context.C
 	openCfg.VideoColor = a.player.videoColor
 	openCfg.LoopFile = playerLoopFileEnabled(a.settings.loopMode, opts.IsFinite, a.player.lookback != nil)
 	openCfg.ABLoopA, openCfg.ABLoopB = a.playerABLoopForOpen(opts.IsFinite)
+	openCfg.LiveStream = a.nativeOpenLiveStream(nativeKind, opts.URL)
 	req := player.PlanNativeOpenRequest(openCfg)
 	if err := openNativeSurfaceFromRequest(surf, req); err != nil {
-		if sess := a.player.relaySess; sess != nil {
+		if startedSess != nil && a.player.relaySess == startedSess {
+			stopPlayerRelaySession(startedSess)
+			a.player.relaySess = nil
+		} else if sess := a.player.relaySess; sess != nil {
 			stopPlayerRelaySession(sess)
 			a.player.relaySess = nil
 		}
@@ -4658,7 +4747,7 @@ func (a *app) openNativePlayerPlayback(loadCtx context.Context, cancel context.C
 		}
 		return false
 	}
-	if !opts.IsFinite && a.player.lookback == nil && !a.player.isLocalFile && a.hasDispatcher() && nativeHLSProbeCandidate(opts.URL) {
+	if nativeKind == nativeLoadUnknown && a.hasDispatcher() && nativeHLSProbeCandidate(opts.URL) {
 		client := opts.HTTPClient
 		ownedRelay := needsProxy || a.ownsLocalRelayURL(openCfg.PlayURL)
 		if needsProxy {
@@ -4666,10 +4755,12 @@ func (a *app) openNativePlayerPlayback(loadCtx context.Context, cancel context.C
 			client = http.DefaultClient
 		}
 		a.playerExtra().nativeHLSProbe = &nativeHLSProbe{
-			client: client, url: openCfg.PlayURL, ua: openCfg.UserAgent, headers: openCfg.Headers, preferredDPI: opts.PreferredDPI, ownedRelay: ownedRelay,
+			client: client, url: openCfg.PlayURL, mediaURL: opts.URL,
+			ua: openCfg.UserAgent, headers: openCfg.Headers, preferredDPI: opts.PreferredDPI, ownedRelay: ownedRelay,
 		}
 	}
 	ex := a.playerExtra()
+	a.applyNativeLoadKind(ex, nativeKind)
 	ex.nativeLoopReqID, ex.nativeLoopFile = reqID, req.LoopFile
 	a.attachNativePlayer(surf, reqID, opts.URL, opts.UserAgent, opts.Headers, proxyURL, opts.HardwareDecode, opts.RTSPOverTCP)
 	// The load context only bounded startup, so release its timer now.
@@ -4683,10 +4774,258 @@ const (
 	nativeHLSUnknown nativeHLSState = iota
 	nativeHLSChecking
 	nativeHLSLive
+	// nativeHLSFinite means the stream was confirmed finite: a bounded catch-up
+	// archive, an explicit VOD, or an HLS playlist carrying #EXT-X-ENDLIST /
+	// #EXT-X-PLAYLIST-TYPE:VOD. Its engine duration and seekbar are real.
+	nativeHLSFinite
 )
 
 func (a *app) nativeHLSHidesDuration() bool {
-	return a.hasNativePlayer() && a.playerExtra().nativeHLS != nativeHLSUnknown
+	if !a.hasNativePlayer() {
+		return false
+	}
+	switch a.playerExtra().nativeHLS {
+	case nativeHLSChecking, nativeHLSLive:
+		return true
+	default:
+		return false
+	}
+}
+
+// nativeLoadKind is the single classification of one native load. libmpv
+// reports the length of a live HLS/TS sliding window as a positive duration,
+// so a duration alone can never decide whether a stream is finite. Finite
+// loads (VOD, local files, bounded catch-up) may show a seekbar and resume
+// where the user left off; live loads must show LIVE and never latch that
+// window as a media length; unknown loads are ambiguous HLS/extensionless
+// streams whose liveness the probe still has to settle.
+type nativeLoadKind uint8
+
+const (
+	nativeLoadUnknown nativeLoadKind = iota
+	nativeLoadFinite
+	nativeLoadLive
+)
+
+// nativeLoadKind returns the classification recorded when the current native
+// load was opened (applyNativeLoadKind). The relay path always reports
+// unknown: its finite/live rules stay with the relay session.
+func (a *app) nativeLoadKind() nativeLoadKind {
+	if !a.hasNativePlayer() {
+		return nativeLoadUnknown
+	}
+	switch a.playerExtra().nativeHLS {
+	case nativeHLSLive:
+		return nativeLoadLive
+	case nativeHLSFinite:
+		return nativeLoadFinite
+	default:
+		return nativeLoadUnknown
+	}
+}
+
+// nativeLoadKindForOpen classifies a native open from the app's own evidence
+// before any engine duration is trusted. The order matters: an explicit finite
+// target (VOD/Series, local file, catch-up DVR timeline) always keeps its
+// timeline, while explicit live channels and live transport protocols/streams
+// classify live immediately at open.
+func (a *app) nativeLoadKindForOpen(opts player.StreamOptions) nativeLoadKind {
+	if opts.IsFinite || a.player.isLocalFile || a.player.lookback != nil {
+		return nativeLoadFinite
+	}
+	mediaURL := strings.TrimSpace(opts.URL)
+	if ch := a.activeRouteChannel(); ch != nil {
+		if ch.IsMediaVOD() {
+			return nativeLoadFinite
+		}
+		// A Stalker media type other than "itv" is a VOD/series entry even when
+		// it predates the explicit media-mode field.
+		if mt := strings.ToLower(strings.TrimSpace(ch[model.KeyStalkerMediaType])); mt != "" && mt != "itv" {
+			return nativeLoadFinite
+		}
+		if ch.IsMediaLive() || a.nativeLiveCatalogChannel(ch, mediaURL) {
+			return nativeLoadLive
+		}
+	}
+	if nativeLiveTransportURL(mediaURL) {
+		return nativeLoadLive
+	}
+	if nativeFiniteMediaExtension(nativeStreamExtension(mediaURL)) {
+		return nativeLoadFinite
+	}
+	return nativeLoadUnknown
+}
+
+// nativeOpenLiveStream decides whether the native backend should enable initial
+// live-stream cache buffering (mpv cache-pause-initial=yes). Confirmed live
+// loads and rolling live-following catch-up sessions both benefit from initial
+// buffering, while rolling catch-up still keeps its DVR timeline via
+// nativeLoadFinite. When an HLS load timed out before Open (nativeLoadUnknown),
+// non-VOD/non-DLNA/non-local .m3u8/.m3u streams still receive startup buffering
+// while post-open classification remains armed to settle their timeline.
+func (a *app) nativeOpenLiveStream(kind nativeLoadKind, mediaURL string) bool {
+	if a.player.lookback != nil {
+		return !a.player.lookback.IsFinite(time.Now())
+	}
+	if kind == nativeLoadLive {
+		return true
+	}
+	if kind == nativeLoadFinite {
+		return false
+	}
+	if a.player.isLocalFile || a.player.isDLNAReceived || a.isCurrentDLNAReceivedMedia() {
+		return false
+	}
+	if ch := a.activeRouteChannel(); ch != nil && ch.IsMediaVOD() {
+		return false
+	}
+	switch nativeStreamExtension(mediaURL) {
+	case ".m3u8", ".m3u":
+		return true
+	default:
+		return false
+	}
+}
+
+// nativeLiveTransportURL reports whether rawURL uses an inherently live
+// transport protocol (RTSP/UDP/RTP/RTMP/SRT/MMS/ICY). HTTP(S) .ts/.flv streams
+// can be either bounded recordings or live delivery, so they are classified
+// using HTTP length evidence rather than extension alone.
+func nativeLiveTransportURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(u.Scheme)) {
+	case "rtsp", "rtsps", "udp", "rtp", "rtmp", "rtmps", "srt", "mms", "mmsh", "icy":
+		return true
+	}
+	return false
+}
+
+// nativeLiveCatalogChannel reports whether an IPTV catalog entry is
+// unambiguously live from portal metadata: an Xtream live stream or a Stalker
+// live channel. HTTP .ts/.flv URLs in generic M3U playlists are left to the
+// HTTP length probe so bounded MPEG-TS recordings keep duration and seeking.
+func (a *app) nativeLiveCatalogChannel(ch model.Channel, mediaURL string) bool {
+	if ch == nil || ch.IsMediaVOD() || a.player.isDLNAReceived || a.isCurrentDLNAReceivedMedia() {
+		return false
+	}
+	if mt := strings.ToLower(strings.TrimSpace(ch[model.KeyStalkerMediaType])); mt != "" && mt != "itv" {
+		return false
+	}
+	if !a.nativeIPTVCatalogChannel(ch) {
+		return false
+	}
+	cfg := a.findConfigByID(a.player.configID)
+	if cfg != nil && cfg.Type == model.ConfigTypeXtream && strings.TrimSpace(ch[model.KeyStreamID]) != "" {
+		return true
+	}
+	return strings.TrimSpace(ch[model.KeyStalkerCmd]) != ""
+}
+
+// nativeIPTVCatalogChannel distinguishes an entry that came from a playlist or
+// portal from a single address typed into Quick Play (or a kept video history
+// entry), which carries no catalog identity.
+func (a *app) nativeIPTVCatalogChannel(ch model.Channel) bool {
+	if ch == nil {
+		return false
+	}
+	if strings.TrimSpace(a.player.configID) != "" {
+		return true
+	}
+	return strings.TrimSpace(ch[model.KeyStreamID]) != "" || strings.TrimSpace(ch[model.KeyStalkerCmd]) != ""
+}
+
+// nativeStreamExtension returns the lowercased path extension of an HTTP(S)
+// media URL ("", ".m3u8", ".ts", ...). Non-HTTP URLs and unparsable values have
+// no extension: their container is decided by the engine, not the address.
+func nativeStreamExtension(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return ""
+	}
+	return strings.ToLower(filepath.Ext(u.Path))
+}
+
+// nativeFiniteMediaExtension lists the container extensions that mean a finite
+// recording. Everything else in a live-shaped load is left live: .ts/.flv
+// transport streams, .m3u8/.mpd manifests and extensionless endpoints. The
+// native HLS probe refuses those bodies, so a failed probe must never demote
+// them to a fake VOD seekbar.
+func nativeFiniteMediaExtension(ext string) bool {
+	switch ext {
+	case ".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".mp3", ".flac", ".wav":
+		return true
+	default:
+		return false
+	}
+}
+
+// applyNativeLoadKind records the open-time classification. It runs before the
+// surface attaches, so no snapshot can latch a live sliding-window duration as
+// the media length, offer a seekbar, or fire a resume seek.
+func (a *app) applyNativeLoadKind(ex *playerExtraState, kind nativeLoadKind) {
+	switch kind {
+	case nativeLoadLive:
+		ex.nativeHLS = nativeHLSLive
+		ex.nativeHLSProbe = nil
+		// A live window's positive duration is the seekable DVR depth, not the
+		// media length: never keep it as the timeline or as a resume target.
+		a.player.knownDuration = 0
+		a.player.pendingSeek = nil
+	case nativeLoadFinite:
+		ex.nativeHLS = nativeHLSFinite
+		ex.nativeHLSProbe = nil
+	default:
+		ex.nativeHLS = nativeHLSUnknown
+	}
+}
+
+// applyNativeLiveClassification turns the current load live: the seekbar,
+// resume seek, progress checkpoint and loop are all driven off this one state.
+func (a *app) applyNativeLiveClassification(ex *playerExtraState) {
+	ex.nativeHLS = nativeHLSLive
+	a.player.knownDuration = 0
+	a.player.pendingSeek = nil
+	a.applyPlayerLoopMode()
+	a.applyPlayerABLoop(-1, -1)
+}
+
+// applyNativeFiniteClassification turns the current load finite: its engine
+// duration, seekbar, loop and deferred resume seek become usable again.
+func (a *app) applyNativeFiniteClassification(ex *playerExtraState) {
+	ex.nativeHLS = nativeHLSFinite
+	a.applyPlayerLoopMode()
+}
+
+// nativeHLSInconclusiveMeansLive decides what an unresolvable liveness probe
+// means for this load. Only an IPTV portal channel with explicit live portal
+// identity (StreamID, StalkerCmd, or media-mode=live) on an HLS playlist falls
+// back to live on an inconclusive probe; generic M3U catalog entries, static
+// DASH (.mpd), and other non-HLS responses never overwrite an existing playback
+// duration on an inconclusive/rejected re-fetch.
+func (a *app) nativeHLSInconclusiveMeansLive(mediaURL string) bool {
+	if a.player.isLocalFile || a.player.lookback != nil ||
+		a.player.isDLNAReceived || a.isCurrentDLNAReceivedMedia() {
+		return false
+	}
+	ch := a.activeRouteChannel()
+	if ch == nil || ch.IsMediaVOD() {
+		return false
+	}
+	hasPortalLiveID := ch.IsMediaLive() ||
+		strings.TrimSpace(ch[model.KeyStreamID]) != "" ||
+		strings.TrimSpace(ch[model.KeyStalkerCmd]) != ""
+	if !hasPortalLiveID {
+		return false
+	}
+	switch nativeStreamExtension(mediaURL) {
+	case ".m3u8", ".m3u":
+		return true
+	default:
+		return false
+	}
 }
 
 func nativeHLSProbeCandidate(rawURL string) bool {
@@ -4695,27 +5034,78 @@ func nativeHLSProbeCandidate(rawURL string) bool {
 		return false
 	}
 	switch strings.ToLower(filepath.Ext(u.Path)) {
-	case ".mp4", ".m4v", ".m4s", ".mov", ".mkv", ".webm", ".avi", ".mp3", ".flac", ".wav", ".ts", ".flv":
+	case ".mp4", ".m4v", ".m4s", ".mov", ".mkv", ".webm", ".avi", ".mp3", ".flac", ".wav":
 		return false
 	default:
 		return true
 	}
 }
 
+func (a *app) applySessionManifestLiveness(ex *playerExtraState) bool {
+	if a.player.relaySess == nil {
+		return false
+	}
+	switch a.player.relaySess.ManifestLiveness() {
+	case player.ManifestLivenessLive:
+		ex.nativeHLSProbe = nil
+		a.applyNativeLiveClassification(ex)
+		return true
+	case player.ManifestLivenessFinite:
+		ex.nativeHLSProbe = nil
+		a.applyNativeFiniteClassification(ex)
+		a.applyDeferredSeekIfReady()
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *app) applyDeferredSeekIfReady() {
+	if seek := a.player.pendingSeek; seek != nil && seek.needsApply {
+		if seek.probeHoldExpired(time.Now()) {
+			// The probe resolved after the bounded hold: the seek is already
+			// stale and must never reach the backend.
+			a.clearRejectedPendingSeek(seek)
+			return
+		}
+		if a.activePlayerReady() {
+			a.applyPlayerSeek(seek, a.effectivePlayerDuration())
+		}
+	}
+}
+
 func (a *app) maybeProbeNativeHLS(ex *playerExtraState) {
-	if probe := ex.nativeHLSProbe; probe != nil && a.player.nativeSnap.DurationSec > 0 {
+	if probe := ex.nativeHLSProbe; probe != nil && (a.player.nativeSnap.DurationSec > 0 || strings.EqualFold(strings.TrimSpace(a.player.nativeSnap.State), "ended")) {
+		if a.applySessionManifestLiveness(ex) {
+			return
+		}
 		ex.nativeHLSProbe = nil
 		a.startNativeHLSProbe(ex, a.player.nativeSurf, a.player.loadReqID, *probe)
 	}
 }
 
 type nativeHLSProbe struct {
-	client       *http.Client
-	url, ua      string
-	headers      map[string]string
-	preferredDPI player.PreferredDPI
-	ownedRelay   bool
+	client *http.Client
+	// url is the address the engine actually opens (the loopback relay when the
+	// load is proxied); mediaURL keeps the original channel address so extension
+	// evidence survives the proxy rewrite.
+	url, mediaURL, ua string
+	headers           map[string]string
+	preferredDPI      player.PreferredDPI
+	ownedRelay        bool
 }
+
+// nativeHLSProbeResult is the tri-state outcome of an initial liveness probe.
+// Inconclusive is deliberately distinct from finite: a probe that could not
+// read the playlist (network error, 403, timeout, non-HLS body) says nothing
+// about the stream, and callers must not treat it as a VOD verdict.
+type nativeHLSProbeResult uint8
+
+const (
+	nativeHLSProbeInconclusive nativeHLSProbeResult = iota
+	nativeHLSProbeLive
+	nativeHLSProbeFinite
+)
 
 var errNativeHLSProbeRestricted = errors.New("native HLS probe destination restricted")
 
@@ -4727,62 +5117,78 @@ func (a *app) startNativeHLSProbe(ex *playerExtraState, surf nativePlayerSurface
 	ex.nativeHLS = nativeHLSChecking
 	go func() {
 		defer cancel()
-		live := probe.isLive(ctx)
+		result, rejected := probe.classifyWithMeta(ctx)
 		a.dispatchTo(winScopePlayer, func() {
-			if a.player.loadReqID != reqID || a.player.nativeSurf != surf || !a.player.nativeActive {
-				return
-			}
-			ex := a.playerExtra()
-			ex.nativeHLSCancel = nil
-			ex.nativeHLS = nativeHLSUnknown
-			if live {
-				ex.nativeHLS = nativeHLSLive
-				a.player.knownDuration = 0
-				a.player.pendingSeek = nil
-				a.applyPlayerLoopMode()
-				a.applyPlayerABLoop(-1, -1)
-				return
-			}
-			a.applyPlayerLoopMode()
-			if seek := a.player.pendingSeek; seek != nil && seek.needsApply {
-				if seek.probeHoldExpired(time.Now()) {
-					// The probe resolved after the bounded hold: the seek is
-					// already stale and must never reach the backend.
-					a.clearRejectedPendingSeek(seek)
-					return
-				}
-				if a.activePlayerReady() {
-					a.applyPlayerSeek(seek, a.effectivePlayerDuration())
-				}
-			}
+			a.applyNativeHLSProbeResultWithRejection(surf, reqID, probe.mediaURL, result, rejected)
 		})
 	}()
 }
 
+// applyNativeHLSProbeResult folds one probe outcome into the load. Stale
+// callbacks (a newer load, another surface, or a detached player) are ignored.
+func (a *app) applyNativeHLSProbeResult(surf nativePlayerSurface, reqID uint64, mediaURL string, result nativeHLSProbeResult) {
+	a.applyNativeHLSProbeResultWithRejection(surf, reqID, mediaURL, result, false)
+}
+
+func (a *app) applyNativeHLSProbeResultWithRejection(surf nativePlayerSurface, reqID uint64, mediaURL string, result nativeHLSProbeResult, rejected bool) {
+	if a.player.loadReqID != reqID || a.player.nativeSurf != surf || !a.player.nativeActive {
+		return
+	}
+	ex := a.playerExtra()
+	ex.nativeHLSCancel = nil
+	switch {
+	case result == nativeHLSProbeLive:
+		a.applyNativeLiveClassification(ex)
+		return
+	case result == nativeHLSProbeInconclusive:
+		if a.applySessionManifestLiveness(ex) {
+			return
+		}
+		// A rejected re-fetch (such as HTTP 410 Gone on a single-use URL after
+		// playback already fetched it and reported a duration) must never wipe
+		// out the existing timeline or force EOF reconnect.
+		if !(rejected && a.player.nativeSnap.DurationSec > 0) && a.nativeHLSInconclusiveMeansLive(mediaURL) {
+			a.applyNativeLiveClassification(ex)
+			return
+		}
+	}
+	a.applyNativeFiniteClassification(ex)
+	a.applyDeferredSeekIfReady()
+}
+
 func (p nativeHLSProbe) isLive(ctx context.Context) bool {
+	return p.classify(ctx) == nativeHLSProbeLive
+}
+
+func (p nativeHLSProbe) classify(ctx context.Context) nativeHLSProbeResult {
+	res, _ := p.classifyWithMeta(ctx)
+	return res
+}
+
+func (p nativeHLSProbe) classifyWithMeta(ctx context.Context) (nativeHLSProbeResult, bool) {
 	const maxPlaylistBytes = 4 << 20
 	entry, err := url.Parse(strings.TrimSpace(p.url))
 	if err != nil || entry.Opaque != "" {
-		return false
+		return nativeHLSProbeInconclusive, false
 	}
 	entryScheme := strings.ToLower(strings.TrimSpace(entry.Scheme))
 	if entryScheme != "http" && entryScheme != "https" {
-		return false
+		return nativeHLSProbeInconclusive, false
 	}
 	entryHost := entry.Hostname()
 	if source.NormalizeMediaHost(entryHost) == "" {
-		return false
+		return nativeHLSProbeInconclusive, false
 	}
 	relayOrigin := ""
 	if p.ownedRelay {
 		relayOrigin = source.CanonicalOrigin(entry.String())
 		if relayOrigin == "" {
-			return false
+			return nativeHLSProbeInconclusive, false
 		}
 	}
 	entryTier := classifyLogoHost(entryHost)
 	if !p.ownedRelay && entryTier == logoHostUnreachable {
-		return false
+		return nativeHLSProbeInconclusive, false
 	}
 	publicOnly := !p.ownedRelay && !source.IsRestrictedMediaHost(entryHost)
 	destinationAllowed := func(u *url.URL) bool {
@@ -4806,7 +5212,7 @@ func (p nativeHLSProbe) isLive(ctx context.Context) bool {
 		return logoHostAllowed(classifyLogoHost(host), entryTier)
 	}
 	if !destinationAllowed(entry) {
-		return false
+		return nativeHLSProbeInconclusive, false
 	}
 	client := source.SameOriginClient(p.client)
 	prevCheck := client.CheckRedirect
@@ -4835,65 +5241,167 @@ func (p nativeHLSProbe) isLive(ctx context.Context) bool {
 	// filters the header map, and without the carried set a nominated
 	// User-Agent/Referer would be restored from the dedicated fallback fields.
 	nominated := player.NominatedHeaders(p.headers)
-	getPlaylist := func(target *url.URL, reqHeaders map[string]string) (string, *url.URL) {
+	if nominatedHeaderPresent(nominated, "accept-encoding") {
+		if disabled, changed := source.WithDisabledCompression(client); changed {
+			client = disabled
+			defer client.CloseIdleConnections()
+		}
+	}
+	inspectTarget := func(target *url.URL, reqHeaders map[string]string, allowNonHLS bool) (string, *url.URL, nativeHLSProbeResult, bool, bool) {
 		if !destinationAllowed(target) {
-			return "", nil
+			return "", nil, nativeHLSProbeInconclusive, true, false
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 		if err != nil {
-			return "", nil
+			return "", nil, nativeHLSProbeInconclusive, true, false
 		}
 		source.ForwardHLSDeliveryDirectives(req.URL, nil)
 		player.ApplyRelayHeadersNominated(req, reqHeaders, p.ua, nominated)
 		req.Header.Del("Range")
+		if len(req.Header.Values("Accept-Encoding")) == 0 && !nominatedHeaderPresent(nominated, "accept-encoding") {
+			// Negotiate gzip explicitly so net/http's transport does not
+			// auto-decompress and erase the wire Content-Length before
+			// classifyWithMeta captures it.
+			if tr, ok := client.Transport.(*http.Transport); !ok || tr == nil || !tr.DisableCompression {
+				req.Header.Set("Accept-Encoding", "gzip")
+			}
+		}
 		resp, err := client.Do(req)
 		if err != nil {
-			return "", nil
+			return "", nil, nativeHLSProbeInconclusive, true, false
 		}
 		if resp.Request != nil && resp.Request.URL != nil && !destinationAllowed(resp.Request.URL) {
 			_ = resp.Body.Close()
-			return "", nil
+			return "", nil, nativeHLSProbeInconclusive, true, false
 		}
-		if resp.StatusCode != http.StatusOK || netx.DecodeGzipResponse(resp) != nil {
+		if resp.StatusCode != http.StatusOK {
+			rejected := resp.StatusCode == http.StatusGone || resp.StatusCode == http.StatusForbidden ||
+				resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusNotFound
 			_ = resp.Body.Close()
-			return "", nil
+			return "", nil, nativeHLSProbeInconclusive, true, rejected
+		}
+		// Capture wire Content-Length before gzip decompression clears it.
+		wireLength := resp.ContentLength
+		if netx.DecodeGzipResponse(resp) != nil {
+			_ = resp.Body.Close()
+			return "", nil, nativeHLSProbeInconclusive, true, false
 		}
 		defer resp.Body.Close()
-		// Refuse non-playlist bodies after a short prefix (for example raw TS).
-		var prefix [10]byte // #EXTM3U plus an optional UTF-8 BOM
-		if _, err := io.ReadFull(resp.Body, prefix[:]); err != nil {
-			return "", nil
-		}
-		head := bytes.TrimPrefix(prefix[:], []byte("\xef\xbb\xbf"))
-		if !bytes.HasPrefix(head, []byte("#EXTM3U")) {
-			return "", nil
-		}
-		rest, err := io.ReadAll(io.LimitReader(resp.Body, maxPlaylistBytes+1-int64(len(prefix))))
-		if err != nil || len(prefix)+len(rest) > maxPlaylistBytes {
-			return "", nil
-		}
+		finalTarget := target
 		if resp.Request != nil && resp.Request.URL != nil {
-			target = resp.Request.URL
+			finalTarget = resp.Request.URL
 		}
-		return string(head) + string(rest), target
+		mediaType := ""
+		if ct := strings.TrimSpace(resp.Header.Get("Content-Type")); ct != "" {
+			if parsed, _, parseErr := mime.ParseMediaType(ct); parseErr == nil {
+				mediaType = strings.ToLower(strings.TrimSpace(parsed))
+			}
+		}
+		// Use upstream HTTP length evidence to separate bounded recordings
+		// (explicit Content-Length >= 0) from unbounded live delivery (< 0).
+		// When the loopback proxy parks an open stream during pre-open probing,
+		// it passes the original upstream Content-Length in a loopback header.
+		upstreamLength := resp.ContentLength
+		if upstreamLength < 0 && wireLength >= 0 {
+			upstreamLength = wireLength
+		}
+		if p.ownedRelay {
+			if hdr := strings.TrimSpace(resp.Header.Get("X-Kankan-Upstream-Content-Length")); hdr != "" {
+				if parsed, parseErr := strconv.ParseInt(hdr, 10, 64); parseErr == nil {
+					upstreamLength = parsed
+				}
+			}
+		}
+		classifyByLength := func() nativeHLSProbeResult {
+			if upstreamLength < 0 {
+				return nativeHLSProbeLive
+			}
+			return nativeHLSProbeFinite
+		}
+		if allowNonHLS {
+			if strings.TrimSpace(resp.Header.Get("Icy-Name")) != "" || strings.TrimSpace(resp.Header.Get("Icy-Metaint")) != "" {
+				return "", finalTarget, nativeHLSProbeLive, true, false
+			}
+			switch mediaType {
+			case "video/mp2t", "video/vnd.dlna.mpeg-tts", "application/x-mpegts", "video/x-flv", "flv-application/octet-stream":
+				return "", finalTarget, classifyByLength(), true, false
+			case "video/mp4", "video/x-matroska", "video/webm", "video/quicktime", "video/x-msvideo", "audio/mp4", "audio/flac", "audio/wav", "audio/x-wav":
+				return "", finalTarget, nativeHLSProbeFinite, true, false
+			}
+		}
+		// Read up to 3 MPEG-TS packets (564 bytes) so manifests (#EXTM3U / <MPD)
+		// and container magic bytes (MPEG-TS, FLV, MP4, EBML) can be classified
+		// without draining an infinite live stream.
+		var prefix [564]byte
+		n, readErr := io.ReadFull(resp.Body, prefix[:])
+		if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+			return "", finalTarget, nativeHLSProbeInconclusive, true, false
+		}
+		raw := prefix[:n]
+		head := bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf"))
+		trimmedHead := bytes.TrimLeft(head, " \t\r\n")
+		if bytes.HasPrefix(trimmedHead, []byte("#EXTM3U")) {
+			rest, err := io.ReadAll(io.LimitReader(resp.Body, maxPlaylistBytes+1-int64(len(raw))))
+			if err != nil || len(raw)+len(rest) > maxPlaylistBytes {
+				return "", finalTarget, nativeHLSProbeInconclusive, true, false
+			}
+			return string(head) + string(rest), finalTarget, nativeHLSProbeInconclusive, false, false
+		}
+		if !allowNonHLS {
+			return "", finalTarget, nativeHLSProbeInconclusive, true, false
+		}
+		isDASH := mediaType == "application/dash+xml" ||
+			strings.EqualFold(filepath.Ext(finalTarget.Path), ".mpd") ||
+			bytes.Contains(head, []byte("<MPD")) ||
+			bytes.Contains(head, []byte("<mpd"))
+		if isDASH {
+			const maxDASHProbeBytes = 64 << 10
+			rest, err := io.ReadAll(io.LimitReader(resp.Body, maxDASHProbeBytes-int64(len(raw))))
+			if err != nil {
+				return "", finalTarget, nativeHLSProbeInconclusive, true, false
+			}
+			full := make([]byte, 0, len(head)+len(rest))
+			full = append(full, head...)
+			full = append(full, rest...)
+			return "", finalTarget, parseDASHMPDProbeResult(full), true, false
+		}
+		if len(raw) >= 4 && raw[0] == 'F' && raw[1] == 'L' && raw[2] == 'V' && raw[3] == 1 {
+			return "", finalTarget, classifyByLength(), true, false
+		}
+		if (len(raw) >= 377 && raw[0] == 0x47 && raw[188] == 0x47 && raw[376] == 0x47) ||
+			(len(raw) >= 189 && raw[0] == 0x47 && raw[188] == 0x47 && upstreamLength < 0) {
+			return "", finalTarget, classifyByLength(), true, false
+		}
+		switch nativeStreamExtension(p.mediaURL) {
+		case ".ts", ".m2ts", ".mpegts", ".flv":
+			return "", finalTarget, classifyByLength(), true, false
+		}
+		if (len(raw) >= 8 && string(raw[4:8]) == "ftyp") ||
+			(len(raw) >= 4 && raw[0] == 0x1a && raw[1] == 0x45 && raw[2] == 0xdf && raw[3] == 0xa3) {
+			return "", finalTarget, nativeHLSProbeFinite, true, false
+		}
+		return "", finalTarget, nativeHLSProbeInconclusive, true, false
 	}
 	headers := p.headers
-	playlist, base := getPlaylist(entry, headers)
+	playlist, base, direct, hasDirect, rejected := inspectTarget(entry, headers, true)
+	if hasDirect {
+		return direct, rejected
+	}
 	if playlist == "" {
-		return false
+		return nativeHLSProbeInconclusive, rejected
 	}
 	master, err := player.ParseMasterPlaylist(playlist, base)
 	if err != nil {
-		return false
+		return nativeHLSProbeInconclusive, false
 	}
 	if master != nil {
 		variant, ok := player.SelectVariant(master, p.preferredDPI)
 		if !ok {
-			return false
+			return nativeHLSProbeInconclusive, false
 		}
 		target, err := base.Parse(variant.URI)
 		if err != nil || !destinationAllowed(target) {
-			return false
+			return nativeHLSProbeInconclusive, false
 		}
 		if origin := source.CanonicalOrigin(p.url); origin != source.CanonicalOrigin(base.String()) || origin != source.CanonicalOrigin(target.String()) {
 			// Honor the Connection nomination before the credential strip
@@ -4902,17 +5410,68 @@ func (p nativeHLSProbe) isLive(ctx context.Context) bool {
 			headers = source.StripCredentialHeaders(player.FilterNominatedHeaders(headers))
 			target.User = nil
 		}
-		playlist, _ = getPlaylist(target, headers)
+		playlist, _, _, _, rejected = inspectTarget(target, headers, false)
 	}
 	mediaPlaylist := false
 	for line := range strings.SplitSeq(playlist, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "#EXT-X-ENDLIST" || line == "#EXT-X-PLAYLIST-TYPE:VOD" {
-			return false
+			return nativeHLSProbeFinite, false
 		}
 		mediaPlaylist = mediaPlaylist || strings.HasPrefix(line, "#EXT-X-TARGETDURATION:")
 	}
-	return mediaPlaylist
+	if !mediaPlaylist {
+		// A body that parsed as HLS but neither ends nor declares target
+		// durations cannot be classified either way.
+		return nativeHLSProbeInconclusive, rejected
+	}
+	return nativeHLSProbeLive, false
+}
+
+func nominatedHeaderPresent(nominated map[string]struct{}, name string) bool {
+	if _, ok := nominated[name]; ok {
+		return true
+	}
+	for k := range nominated {
+		if strings.EqualFold(k, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// parseDASHMPDProbeResult classifies an MPEG-DASH MPD manifest from its root
+// MPD@type attribute: "dynamic" is a live presentation, while "static" (and an
+// omitted type, which ISO/IEC 23009-1 defaults to static) is finite VOD.
+func parseDASHMPDProbeResult(body []byte) nativeHLSProbeResult {
+	dec := xml.NewDecoder(bytes.NewReader(body))
+	for {
+		tok, err := dec.Token()
+		if err != nil {
+			return nativeHLSProbeInconclusive
+		}
+		se, ok := tok.(xml.StartElement)
+		if !ok {
+			continue
+		}
+		if !strings.EqualFold(se.Name.Local, "MPD") {
+			return nativeHLSProbeInconclusive
+		}
+		for _, attr := range se.Attr {
+			if !strings.EqualFold(attr.Name.Local, "type") {
+				continue
+			}
+			switch strings.ToLower(strings.TrimSpace(attr.Value)) {
+			case "dynamic":
+				return nativeHLSProbeLive
+			case "static", "":
+				return nativeHLSProbeFinite
+			default:
+				return nativeHLSProbeInconclusive
+			}
+		}
+		return nativeHLSProbeFinite
+	}
 }
 
 func nativeSnapshotShowsFirstFrame(snap player.BackendSnapshot) bool {
@@ -11564,7 +12123,9 @@ func (a *app) clearPlayerABLoopOutside(pos time.Duration) {
 }
 
 func (a *app) resumeSavedPlayback(pos, dur time.Duration, ready bool) time.Duration {
-	if a.player.appliedResume || a.player.resumeSec <= 2 || !ready {
+	if a.player.appliedResume || a.player.resumeSec <= 2 || !ready || a.nativeLoadKind() == nativeLoadLive {
+		// A live window has no saved position: a checkpoint left over from an
+		// earlier VOD play of the same channel must never seek the live feed.
 		return pos
 	}
 	if a.player.resumeSec >= dur.Seconds()-5 {
@@ -12245,6 +12806,19 @@ func formatAPTVDurationHuman(d time.Duration, tr func(string) string) string {
 	}
 }
 
+// nativeLiveEOFReconnect reports whether an ended native load is a live stream
+// that should reconnect rather than a finished finite item. The load's
+// classification decides it: a live sliding window ends at a manifest edge, a
+// finite file ends because it is over, and an unclassified stream keeps the
+// historical reconnect (only a probe still in flight defers it).
+func (a *app) nativeLiveEOFReconnect() bool {
+	if !a.activePlayerEnded() || a.player.lookback != nil || a.player.isLocalFile {
+		return false
+	}
+	ex := a.playerExtra()
+	return ex.nativeHLS != nativeHLSChecking && ex.nativeHLSProbe == nil && !a.isCurrentMediaFinite(0)
+}
+
 // updateNativePlaybackWatchdogs runs the native counterpart of the ui/video
 // first-frame watchdog, resume handover, subtitle-follow and progress tick, and
 // returns the duration the engine reported (zero for a rolling live stream).
@@ -12303,8 +12877,7 @@ func (a *app) updateNativePlaybackWatchdogs(c *ui.Context, ex *playerExtraState,
 			c.After(150 * time.Millisecond)
 		}
 	}
-	liveEnded := a.activePlayerEnded() && a.player.lookback == nil && !a.player.isLocalFile &&
-		ex.nativeHLS != nativeHLSChecking && !a.isCurrentMediaFinite(0)
+	liveEnded := a.nativeLiveEOFReconnect()
 	// An engine that ends while the machine sleeps (or while wake's reconnect for
 	// this load is still queued) must not reconnect or skip channels: wake's
 	// timer reloads the parked stream once the network is back.
@@ -12508,7 +13081,7 @@ type playerViewWindow struct {
 }
 
 func (a *app) playerView(c *ui.Context, window *playerViewWindow) {
-	_ = applyAPTVTheme(c, true, "")
+	_ = applyAPTVTheme(c, true, "", a.settings.language)
 	tk := lobeTokens(c)
 	tr := i18n.Translator(a.settings.language)
 	ex := a.playerExtra()
@@ -14885,7 +15458,7 @@ func (ex *playerExtraState) isEPGSearchFocused(c *ui.Context) bool {
 }
 
 func (a *app) renderPlayerCompanionWindow(c *ui.Context, title, scrollKey string, closeWindow, body func()) {
-	_ = applyAPTVTheme(c, true, "")
+	_ = applyAPTVTheme(c, true, "", a.settings.language)
 	lobeApplyLangDirection(c, a.settings.language)
 	tk := lobeTokens(c)
 	c.Root().Background(tk.BgLayout)

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -640,7 +642,7 @@ func (a *app) lookupSplitState() (*splitWindowState, bool) {
 // splitWindowView renders the independent multi-view live window. window.go opens it through
 // windowManager.openSplit, which points its content at this method.
 func (a *app) splitWindowView(c *ui.Context) {
-	_ = applyAPTVTheme(c, true, "深色")
+	_ = applyAPTVTheme(c, true, "深色", a.settings.language)
 	lobeApplyLangDirection(c, a.settings.language)
 	c.Root().Background(ui.Hex("#0B0C0E"))
 
@@ -1319,9 +1321,12 @@ func (a *app) renderSplitSurface(c *ui.Context, s *splitWindowState) {
 			dropFrom, dropTo, dropped = from, idx, true
 		}
 	}
-	switch s.layoutMode {
-	case splitLayoutMainSub:
-		surface.Children(func() {
+	// Every layout mounts inside the one surface box: leaving the grids outside it
+	// left sp-surface as an empty Grow(1) slab that took the top half of the
+	// window and pushed the grid into the bottom half.
+	surface.Children(func() {
+		switch s.layoutMode {
+		case splitLayoutMainSub:
 			ui.Row(c.Key("sp-main-sub")).FillWidth().Grow(1).Gap(6).Children(func() {
 				ui.Column(c).Grow(3).FillHeight().AlignItems(ui.Stretch).Children(func() {
 					renderTile(0)
@@ -1332,16 +1337,16 @@ func (a *app) renderSplitSurface(c *ui.Context, s *splitWindowState) {
 					}
 				})
 			})
-		})
-	case splitLayout2x1:
-		renderSplitGrid(c, 2, 1, renderTile)
-	case splitLayout3x2:
-		renderSplitGrid(c, 3, 2, renderTile)
-	case splitLayout3x3:
-		renderSplitGrid(c, 3, 3, renderTile)
-	default:
-		renderSplitGrid(c, 2, 2, renderTile)
-	}
+		case splitLayout2x1:
+			renderSplitGrid(c, 2, 1, renderTile)
+		case splitLayout3x2:
+			renderSplitGrid(c, 3, 2, renderTile)
+		case splitLayout3x3:
+			renderSplitGrid(c, 3, 3, renderTile)
+		default:
+			renderSplitGrid(c, 2, 2, renderTile)
+		}
+	})
 	// Swap only after every tile has mounted its original surface for this build.
 	if dropped && a.swapSplitSlots(dropFrom, dropTo) {
 		c.Invalidate()
@@ -2614,6 +2619,14 @@ func (a *app) splitNativeOpenConfig(s *splitWindowState, idx int, surf nativePla
 			miniBuffer = 3.0
 		}
 	}
+	liveStream := false
+	if !opts.IsFinite {
+		if idx >= 0 && idx < len(s.slots) && s.slots[idx].channel != nil {
+			liveStream = splitSlotLiveSource(&s.slots[idx])
+		} else {
+			liveStream = splitLiveStreamURL(rawURL)
+		}
+	}
 	// The tile's request is planned by the same APTV Ch. 7.1 policy as the
 	// single-player window, so its HomePod audio advance, buffer window,
 	// rate/volume clamps, and engine token (libmpv surfaces always plan mpv)
@@ -2643,6 +2656,7 @@ func (a *app) splitNativeOpenConfig(s *splitWindowState, idx int, surf nativePla
 		Muted:                 muted,
 		Rate:                  a.splitNativeRate(),
 		LowMemoryProfile:      lowMemory,
+		LiveStream:            liveStream,
 	}
 }
 
@@ -2682,8 +2696,66 @@ func (a *app) openSplitNativeSlot(s *splitWindowState, idx int, rawURL string, o
 	return a.startSplitNativeOpen(s, idx, rawURL, opts, surf, openCfg, req, needsProxy, createdSurf)
 }
 
+// splitSlotOpenKind classifies a split tile's native open from explicit
+// metadata and transport protocol before any engine duration is consulted.
+func splitSlotOpenKind(slot *splitSlot, rawURL string, opts player.StreamOptions) nativeLoadKind {
+	if opts.IsFinite {
+		return nativeLoadFinite
+	}
+	if slot != nil {
+		if slot.channel != nil && (slot.routeChannel().IsMediaVOD() || (*slot.channel).IsMediaVOD()) {
+			return nativeLoadFinite
+		}
+		if slot.isTrustedLocalRoute() {
+			return nativeLoadFinite
+		}
+		if slot.channel != nil && slot.routeChannel().IsMediaLive() {
+			return nativeLoadLive
+		}
+	}
+	if nativeLiveTransportURL(rawURL) {
+		return nativeLoadLive
+	}
+	if nativeFiniteMediaExtension(nativeStreamExtension(rawURL)) {
+		return nativeLoadFinite
+	}
+	return nativeLoadUnknown
+}
+
+func splitInconclusiveMeansLive(slot *splitSlot, rawURL string) bool {
+	if slot != nil && (slot.isTrustedLocalRoute() || (slot.channel != nil && (slot.routeChannel().IsMediaVOD() || (*slot.channel).IsMediaVOD()))) {
+		return false
+	}
+	switch nativeStreamExtension(rawURL) {
+	case ".m3u8", ".m3u":
+		return true
+	default:
+		return false
+	}
+}
+
+// splitPreOpenProbeState maps a pre-open probe verdict to the slot's
+// initial nativeHLS state and LiveStream flag. Only definitive Live or Finite
+// verdicts lock in the state; a timed-out or inconclusive pre-open probe keeps
+// nativeHLSUnknown so post-open probing remains armed before any EOF reconnect.
+func splitPreOpenProbeState(slot *splitSlot, rawURL string, result nativeHLSProbeResult) (nativeHLSState, bool) {
+	switch result {
+	case nativeHLSProbeLive:
+		return nativeHLSLive, true
+	case nativeHLSProbeFinite:
+		return nativeHLSFinite, false
+	default:
+		return nativeHLSUnknown, splitInconclusiveMeansLive(slot, rawURL)
+	}
+}
+
 // startSplitNativeOpen performs the actual open on an existing surface,
-// optionally through the relay's native proxy session.
+// optionally through the relay's native proxy session. Ambiguous HTTP feeds
+// (untyped HLS/DASH/TS/extensionless streams) are probed before submitting Open
+// ONLY when playback goes through our native proxy session (which shares the
+// initial upstream response 1-shot so single-use playback URLs are never
+// consumed twice). Direct non-proxied opens skip the pre-open GET and keep
+// post-open probing armed instead.
 func (a *app) startSplitNativeOpen(s *splitWindowState, idx int, rawURL string, opts player.StreamOptions, surf nativePlayerSurface, openCfg player.NativeOpenConfig, req player.BackendOpenRequest, needsProxy, createdSurf bool) bool {
 	slot := &s.slots[idx]
 	var sess *player.Session
@@ -2720,7 +2792,7 @@ func (a *app) startSplitNativeOpen(s *splitWindowState, idx int, rawURL string, 
 			}
 			return false
 		}
-		// Transfer ownership to the slot only after its surface opens.
+		// Transfer ownership to the slot only after its surface opens (or is parked for pre-open probe).
 		defer func() {
 			if slot.relaySess != sess {
 				splitStopSessionFn(sess)
@@ -2730,11 +2802,100 @@ func (a *app) startSplitNativeOpen(s *splitWindowState, idx int, rawURL string, 
 		openCfg.UserAgent = ""
 		openCfg.Referer = ""
 		openCfg.Headers = nil
-		req = player.PlanNativeOpenRequest(openCfg)
 	}
+
+	openKind := splitSlotOpenKind(slot, rawURL, opts)
+	resolvedState := nativeHLSUnknown
+	switch openKind {
+	case nativeLoadLive:
+		resolvedState = nativeHLSLive
+		openCfg.LiveStream = true
+	case nativeLoadFinite:
+		resolvedState = nativeHLSFinite
+		openCfg.LiveStream = false
+	default:
+		if sess != nil && nativeHLSProbeCandidate(rawURL) {
+			probe := nativeHLSProbe{
+				client: http.DefaultClient, url: openCfg.PlayURL, mediaURL: rawURL,
+				ua: openCfg.UserAgent, headers: openCfg.Headers, preferredDPI: opts.PreferredDPI, ownedRelay: true,
+			}
+			if a.hasDispatcher() {
+				slot.nativeSurf = surf
+				slot.relaySess = sess
+				slot.nativeHLS = nativeHLSChecking
+				slot.nativeHLSProbe = nil
+				startID, winGen := slot.startID, s.windowGen
+				ctx, cancel := context.WithTimeout(a.baseContext(), nativePreOpenProbeTimeout)
+				slot.cancel = cancel
+				sess.BeginPreOpenProbe()
+				go func() {
+					defer cancel()
+					defer sess.EndPreOpenProbe()
+					result := probe.classify(ctx)
+					sess.EndPreOpenProbe()
+					a.dispatchTo(winScopeSplit, func() {
+						a.finishSplitPreOpenProbe(startID, winGen, rawURL, opts, surf, sess, result)
+					})
+				}()
+				return true
+			}
+			ctx, cancel := context.WithTimeout(a.baseContext(), nativePreOpenProbeTimeout)
+			sess.BeginPreOpenProbe()
+			result := probe.classify(ctx)
+			sess.EndPreOpenProbe()
+			cancel()
+			resolvedState, openCfg.LiveStream = splitPreOpenProbeState(slot, rawURL, result)
+		} else {
+			openCfg.LiveStream = splitSlotLiveSource(slot)
+		}
+	}
+
+	req = player.PlanNativeOpenRequest(openCfg)
+	return a.completeSplitNativeOpen(s, idx, rawURL, opts, surf, openCfg, req, sess, resolvedState)
+}
+
+func (a *app) finishSplitPreOpenProbe(startID, winGen uint64, rawURL string, opts player.StreamOptions, surf nativePlayerSurface, sess *player.Session, result nativeHLSProbeResult) {
+	s, ok := a.lookupSplitState()
+	if !ok || s.windowGen != winGen || a.isShuttingDown() {
+		return
+	}
+	owner := splitStartupOwner(s, startID)
+	if owner < 0 {
+		return
+	}
+	slot := &s.slots[owner]
+	if slot.channel == nil || slot.nativeSurf != surf || slot.nativeHLS != nativeHLSChecking {
+		return
+	}
+	slot.cancel = nil
+	// Recompute the open configuration from current slot, zoom, and audio state:
+	// the viewer may have exited zoom or toggled audio focus while the probe ran.
+	openCfg := a.splitNativeOpenConfig(s, owner, surf, rawURL, opts)
+	if sess != nil {
+		openCfg.PlayURL = sess.LocalURL
+		openCfg.UserAgent = ""
+		openCfg.Referer = ""
+		openCfg.Headers = nil
+	}
+	resolvedState, liveStream := splitPreOpenProbeState(slot, rawURL, result)
+	openCfg.LiveStream = liveStream
+	req := player.PlanNativeOpenRequest(openCfg)
+	if !a.completeSplitNativeOpen(s, owner, rawURL, opts, surf, openCfg, req, sess, resolvedState) {
+		a.startSplitSlotRelay(s, owner, opts)
+	}
+}
+
+func (a *app) completeSplitNativeOpen(s *splitWindowState, idx int, rawURL string, opts player.StreamOptions, surf nativePlayerSurface, openCfg player.NativeOpenConfig, req player.BackendOpenRequest, sess *player.Session, resolvedState nativeHLSState) bool {
+	slot := &s.slots[idx]
 	if err := openNativeSurfaceFromRequest(surf, req); err != nil {
+		if sess != nil && slot.relaySess == sess {
+			splitStopSessionFn(sess)
+			slot.relaySess = nil
+		}
 		_ = surf.Close()
 		slot.nativeSurf = nil
+		slot.nativeHLS = nativeHLSUnknown
+		slot.nativeHLSProbe = nil
 		slot.aspectIdx = 0
 		if a.settings.defaultPlayer == "系统播放器" && a.settings.enhancedSystemPlayer {
 			slot.triedAltEngine = true
@@ -2743,6 +2904,8 @@ func (a *app) startSplitNativeOpen(s *splitWindowState, idx int, rawURL string, 
 	}
 	slot.nativeSurf = surf
 	slot.relaySess = sess
+	slot.nativeHLS = resolvedState
+	slot.nativeHLSProbe = nil
 	slot.aspectIdx = req.AspectMode
 	slot.loading = false
 	slot.errMsg = ""
@@ -2770,13 +2933,13 @@ func (a *app) startSplitNativeOpen(s *splitWindowState, idx int, rawURL string, 
 		_ = slot.nativeUnsub.Close()
 		slot.nativeUnsub = nil
 	}
-	if !opts.IsFinite && !(*slot.channel).IsMediaVOD() && a.hasDispatcher() && nativeHLSProbeCandidate(rawURL) {
+	if resolvedState == nativeHLSUnknown && !opts.IsFinite && (slot.channel == nil || !(*slot.channel).IsMediaVOD()) && a.hasDispatcher() && nativeHLSProbeCandidate(rawURL) {
 		client := opts.HTTPClient
 		ownedRelay := sess != nil || a.ownsLocalRelayURL(openCfg.PlayURL)
 		if sess != nil {
 			client = http.DefaultClient
 		}
-		slot.nativeHLSProbe = &nativeHLSProbe{client: client, url: openCfg.PlayURL, ua: openCfg.UserAgent, headers: openCfg.Headers, preferredDPI: opts.PreferredDPI, ownedRelay: ownedRelay}
+		slot.nativeHLSProbe = &nativeHLSProbe{client: client, url: openCfg.PlayURL, mediaURL: rawURL, ua: openCfg.UserAgent, headers: openCfg.Headers, preferredDPI: opts.PreferredDPI, ownedRelay: ownedRelay}
 	}
 	slot.nativeUnsub = a.subscribeSplitNativeSlot(slot.startID, s.windowGen, surf)
 	a.syncDesktopDisplayAwake()
@@ -2883,16 +3046,20 @@ func (a *app) applySplitNativeSnapshot(startID, winGen uint64, surf nativePlayer
 		a.handleSplitNativeSnapshotFailure(cur, owner, surf, snap)
 		return
 	}
-	if probe := slot.nativeHLSProbe; probe != nil && finiteNativeDuration(snap.DurationSec) > 0 {
-		slot.nativeHLSProbe = nil
-		slot.nativeHLS = nativeHLSChecking
-		ctx, cancel := context.WithTimeout(a.baseContext(), 3*time.Second)
-		slot.cancel = cancel
-		go func() {
-			defer cancel()
-			live := probe.isLive(ctx)
-			a.dispatchTo(winScopeSplit, func() { a.finishSplitNativeHLSProbe(startID, winGen, live) })
-		}()
+	if probe := slot.nativeHLSProbe; probe != nil && (finiteNativeDuration(snap.DurationSec) > 0 || snap.State == "ended") {
+		if a.applySplitSessionManifestLiveness(cur, owner, slot) {
+			// Manifest evidence already observed from playback's proxied fetch.
+		} else {
+			slot.nativeHLSProbe = nil
+			slot.nativeHLS = nativeHLSChecking
+			ctx, cancel := context.WithTimeout(a.baseContext(), 3*time.Second)
+			slot.cancel = cancel
+			go func() {
+				defer cancel()
+				result, rejected := probe.classifyWithMeta(ctx)
+				a.dispatchTo(winScopeSplit, func() { a.finishSplitNativeHLSProbeWithRejection(startID, winGen, result, rejected) })
+			}()
+		}
 	}
 	if nativeSnapshotPlaybackStarted(snap) {
 		slot.routeFailoverHops = 0
@@ -2902,12 +3069,40 @@ func (a *app) applySplitNativeSnapshot(startID, winGen uint64, surf nativePlayer
 		slot.wakePosition = 0
 		surf.Seek(position.Seconds())
 	}
-	if !splitSlotFinite(slot) && (snap.State == "ended" || (!cur.pollHealth && nativeLiveStatePlaying(snap.State))) {
+	if !splitSlotFinite(slot) && slot.nativeHLS != nativeHLSChecking && slot.nativeHLSProbe == nil && (snap.State == "ended" || (!cur.pollHealth && nativeLiveStatePlaying(snap.State))) {
 		cur.nextHealthCheck = time.Time{}
 	}
 }
 
-func (a *app) finishSplitNativeHLSProbe(startID, winGen uint64, live bool) {
+func (a *app) applySplitSessionManifestLiveness(s *splitWindowState, owner int, slot *splitSlot) bool {
+	if slot == nil || slot.relaySess == nil {
+		return false
+	}
+	switch slot.relaySess.ManifestLiveness() {
+	case player.ManifestLivenessLive:
+		slot.nativeHLSProbe = nil
+		slot.nativeHLS = nativeHLSLive
+		if s != nil {
+			s.nextHealthCheck = time.Time{}
+		}
+		return true
+	case player.ManifestLivenessFinite:
+		slot.nativeHLSProbe = nil
+		slot.nativeHLS = nativeHLSFinite
+		if splitSlotEnded(slot) {
+			a.reconcileSplitAudioOwnerAfterEnd(owner)
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *app) finishSplitNativeHLSProbe(startID, winGen uint64, result nativeHLSProbeResult) {
+	a.finishSplitNativeHLSProbeWithRejection(startID, winGen, result, false)
+}
+
+func (a *app) finishSplitNativeHLSProbeWithRejection(startID, winGen uint64, result nativeHLSProbeResult, rejected bool) {
 	s, ok := a.lookupSplitState()
 	if !ok || s.windowGen != winGen {
 		return
@@ -2921,10 +3116,28 @@ func (a *app) finishSplitNativeHLSProbe(startID, winGen uint64, live bool) {
 		return // A suspended tile may still receive its canceled probe result.
 	}
 	slot.cancel = nil
-	slot.nativeHLS = nativeHLSUnknown
-	if live {
+	switch result {
+	case nativeHLSProbeLive:
 		slot.nativeHLS = nativeHLSLive
 		s.nextHealthCheck = time.Time{}
+	case nativeHLSProbeFinite:
+		slot.nativeHLS = nativeHLSFinite
+		if splitSlotEnded(slot) {
+			a.reconcileSplitAudioOwnerAfterEnd(owner)
+		}
+	default:
+		if a.applySplitSessionManifestLiveness(s, owner, slot) {
+			return
+		}
+		if !(rejected && finiteNativeDuration(slot.nativeSnap.DurationSec) > 0) && splitInconclusiveMeansLive(slot, splitSlotRawURL(slot)) {
+			slot.nativeHLS = nativeHLSLive
+			s.nextHealthCheck = time.Time{}
+		} else {
+			slot.nativeHLS = nativeHLSFinite
+			if splitSlotEnded(slot) {
+				a.reconcileSplitAudioOwnerAfterEnd(owner)
+			}
+		}
 	}
 }
 
@@ -3566,6 +3779,12 @@ func (a *app) reapSplitSlotRuntimeFailures(s *splitWindowState, now time.Time, r
 			snap := slot.nativeSnap
 			if splitSlotFinite(slot) {
 				slot.liveProgress = splitLiveProgress{}
+				continue
+			}
+			// Keep a tile whose post-open liveness probe is still pending or
+			// running from entering live EOF recovery before classification settles.
+			if snap.State == "ended" && (slot.nativeHLS == nativeHLSChecking || slot.nativeHLSProbe != nil) {
+				keepPolling = true
 				continue
 			}
 			state, positionSec = snap.State, snap.PositionSec
@@ -4219,9 +4438,82 @@ func splitSlotEnded(slot *splitSlot) bool {
 }
 
 func splitSlotFinite(slot *splitSlot) bool {
-	return (slot.channel != nil && (slot.routeChannel().IsMediaVOD() || (*slot.channel).IsMediaVOD())) ||
-		(slot.vp != nil && !slot.relaySess.LiveEOFAfterEndList() && slot.vp.Duration() > 0) ||
-		(slot.nativeSurf != nil && slot.nativeHLS == nativeHLSUnknown && finiteNativeDuration(slot.nativeSnap.DurationSec) > 0)
+	if slot == nil {
+		return false
+	}
+	if slot.channel != nil && (slot.routeChannel().IsMediaVOD() || (*slot.channel).IsMediaVOD()) {
+		return true
+	}
+	// Relay playback (ui.VideoPlayer + relaySess) already distinguishes finite
+	// recordings from live streams via decoder duration and LiveEOFAfterEndList.
+	// Scope the native sliding-window heuristic strictly to native playback.
+	if slot.vp != nil {
+		return !slot.relaySess.LiveEOFAfterEndList() && slot.vp.Duration() > 0
+	}
+	if slot.nativeSurf != nil {
+		switch slot.nativeHLS {
+		case nativeHLSFinite:
+			return true
+		case nativeHLSLive, nativeHLSChecking:
+			return false
+		}
+		// Some native engines (libmpv in particular) report a positive duration
+		// for a live HLS sliding window. That window is not a file length, so a
+		// live native source must never be counted finite on its duration alone.
+		if splitSlotLiveSource(slot) {
+			return false
+		}
+		return finiteNativeDuration(slot.nativeSnap.DurationSec) > 0
+	}
+	return false
+}
+
+// splitSlotLiveSource reports whether the tile streams live: the channel is
+// marked live, or the route is a network stream that is neither VOD nor a
+// finite media file. A confirmed finite probe, a local file, a trusted local
+// playlist and an explicit VOD channel all stay finite even when their engine
+// duration is still unknown.
+func splitSlotLiveSource(slot *splitSlot) bool {
+	if slot == nil {
+		return false
+	}
+	if slot.nativeHLS == nativeHLSFinite {
+		return false
+	}
+	if slot.nativeHLS == nativeHLSLive {
+		return true
+	}
+	if slot.channel == nil {
+		return false
+	}
+	ch := slot.routeChannel()
+	if ch.IsMediaLive() {
+		return true
+	}
+	if ch.IsMediaVOD() || slot.isTrustedLocalRoute() {
+		return false
+	}
+	return splitLiveStreamURL(splitSlotRawURL(slot))
+}
+
+// splitLiveStreamURL reports whether raw addresses a live network stream: a
+// network URL whose path does not end in a finite media file extension. Local
+// paths and per-scheme streams (rtsp, udp, rtmp...) count as live; anything the
+// built-in player opens as a file or a progressive media URL does not.
+func splitLiveStreamURL(raw string) bool {
+	raw = strings.TrimSpace(raw)
+	if !isBuiltInNetworkStreamURL(raw) {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	switch strings.ToLower(filepath.Ext(u.Path)) {
+	case ".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".mp3", ".flac", ".wav":
+		return false
+	}
+	return true
 }
 
 // pauseSplitSlotsForSuspend marks playing and connecting tiles for a reconnect

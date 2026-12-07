@@ -166,6 +166,11 @@ func (a *app) resumeSplitZoomPausedSlot(s *splitWindowState, i int) bool {
 	}
 	if slot.nativeSurf != nil {
 		if strings.EqualFold(strings.TrimSpace(slot.nativeSnap.State), "ended") {
+			if slot.nativeHLS == nativeHLSChecking || slot.nativeHLSProbe != nil {
+				// Let the pending post-open liveness probe settle before deciding
+				// whether this finished tile is finite VOD or a live stream to restart.
+				return true
+			}
 			if !splitSlotFinite(slot) {
 				a.startSlotPlayback(i)
 			}

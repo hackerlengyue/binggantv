@@ -2,6 +2,8 @@ package main
 
 import (
 	"math"
+	"runtime"
+	"strings"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/action"
@@ -16,10 +18,22 @@ import (
 	"binggantv/internal/i18n"
 )
 
-// kankanLobeTheme configures Lobe MyGo's authentic light and dark design tokens once for the app lifetime.
-var kankanLobeTheme = buildKankanLobeTheme()
+// kankanWindowsTraditionalChineseFont is the Windows font list for Traditional
+// Chinese. MyGo's theme leaves Font empty, so DirectWrite picks fallback faces by
+// the UI locale: with zh-Hant or zh-HK it reaches Microsoft JhengHei UI / PMingLiU,
+// whose regular strokes look markedly fainter than Microsoft YaHei UI's. Naming
+// YaHei before the Traditional faces puts it first in DirectWrite's fallback chain
+// for CJK glyphs while Segoe UI stays the Latin face.
+const kankanWindowsTraditionalChineseFont = "Segoe UI, Microsoft YaHei UI, Microsoft YaHei, Microsoft JhengHei UI, Microsoft JhengHei"
 
-func buildKankanLobeTheme() *theme.Config {
+// kankanLobeTheme configures Lobe MyGo's authentic light and dark design tokens once for the app lifetime.
+// A second Config is registered for Windows Traditional Chinese, where the font fallback must differ.
+var (
+	kankanLobeTheme          = buildKankanLobeTheme("")
+	kankanLobeThemeWinZhHant = buildKankanLobeTheme(kankanWindowsTraditionalChineseFont)
+)
+
+func buildKankanLobeTheme(font string) *theme.Config {
 	light := *theme.Light()
 	dark := *theme.Dark()
 	cfg := theme.NewConfig(light, dark)
@@ -28,6 +42,12 @@ func buildKankanLobeTheme() *theme.Config {
 	// both light and dark modes.
 	cfg.Theme(false).Selection = light.Info.Alpha(0.24)
 	cfg.Theme(true).Selection = dark.Info.Alpha(0.38)
+	// Set the font on the registered *ui.Theme itself, so theme.TokensOf keeps
+	// resolving this Config's tokens by pointer identity.
+	if font != "" {
+		cfg.Theme(false).Font = font
+		cfg.Theme(true).Font = font
+	}
 	// Match Lobe ScrollArea's slim translucent scrollbar across native ui.List views.
 	cfg.Theme(false).ScrollbarStyle = ui.ScrollbarStyle{
 		TrackWidth: 8,
@@ -48,17 +68,66 @@ func buildKankanLobeTheme() *theme.Config {
 	return cfg
 }
 
-// applyAPTVTheme applies Lobe MyGo's light or dark theme to the frame so every Lobe component
-// and every native MyGo widget (Sidebar, GridView, List, Video, ContextMenu) share the exact tokens.
-func applyAPTVTheme(c *ui.Context, forceDark bool, appearance string) *ui.Theme {
-	dark := c.Theme().Dark
+// isTraditionalChineseLanguage reports whether a UI language setting or BCP 47
+// locale names Traditional Chinese (zh-Hant, zh-HK and the regional spellings).
+func isTraditionalChineseLanguage(tag string) bool {
+	s := strings.TrimSpace(tag)
+	if s == "" {
+		return false
+	}
+	switch s {
+	case "繁體中文", "繁體中文（香港）", "繁體中文(香港)", "繁體中文（台灣）", "繁體中文(台灣)",
+		"繁體中文（澳門）", "繁體中文(澳門)", "粵語", "粤语":
+		return true
+	}
+	switch i18n.ResolveLanguage(s) {
+	case i18n.LangZhHant, i18n.LangZhHK:
+		return true
+	}
+	return false
+}
+
+// shouldUseWindowsTraditionalChineseFont reports whether the Windows font list for
+// Traditional Chinese should be used. An explicit language setting decides; with
+// follow-system the locale the window resolved decides.
+func shouldUseWindowsTraditionalChineseFont(goos, langSetting, contextLocale string) bool {
+	if goos != "windows" {
+		return false
+	}
+	lang := strings.TrimSpace(langSetting)
+	if lang == "" || lang == i18n.FollowSystem {
+		lang = strings.TrimSpace(contextLocale)
+	}
+	return isTraditionalChineseLanguage(lang)
+}
+
+// selectKankanLobeTheme picks the Lobe theme for the appearance and language.
+// currentDark is the window's appearance before forceDark or an explicit
+// appearance setting overrides it.
+func selectKankanLobeTheme(goos string, currentDark, forceDark bool, appearance, langSetting, contextLocale string) *ui.Theme {
+	dark := currentDark
 	switch {
 	case forceDark || appearance == "深色":
 		dark = true
 	case appearance == "浅色":
 		dark = false
 	}
-	th := kankanLobeTheme.Theme(dark)
+	cfg := kankanLobeTheme
+	if shouldUseWindowsTraditionalChineseFont(goos, langSetting, contextLocale) {
+		cfg = kankanLobeThemeWinZhHant
+	}
+	return cfg.Theme(dark)
+}
+
+// applyAPTVTheme applies Lobe MyGo's light or dark theme to the frame so every Lobe component
+// and every native MyGo widget (Sidebar, GridView, List, Video, ContextMenu) share the exact tokens.
+// The optional lang is the persisted language setting; without it the window locale decides.
+func applyAPTVTheme(c *ui.Context, forceDark bool, appearance string, lang ...string) *ui.Theme {
+	langSetting := ""
+	if len(lang) > 0 {
+		langSetting = lang[0]
+	}
+	th := selectKankanLobeTheme(runtime.GOOS, c.Theme().Dark, forceDark, appearance, langSetting, c.Locale())
 	c.SetTheme(th)
 	return th
 }

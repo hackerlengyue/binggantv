@@ -73,16 +73,21 @@ func (c VideoColor) IsNeutral() bool {
 // BackendOpenRequest configures one stream load on an in-process native backend
 // (macOS KSPlayer/AVPlayer or Linux/Windows libmpv).
 type BackendOpenRequest struct {
-	URL                   string
-	Engine                string
-	UserAgent             string
-	Referer               string
-	Headers               map[string]string
-	PreferredDPI          string
-	TimeoutSec            int
-	ForceAVSync           bool
-	HardwareDecode        bool
-	SecondOpen            bool
+	URL            string
+	Engine         string
+	UserAgent      string
+	Referer        string
+	Headers        map[string]string
+	PreferredDPI   string
+	TimeoutSec     int
+	ForceAVSync    bool
+	HardwareDecode bool
+	SecondOpen     bool
+	// LiveStream marks a rolling live stream (as opposed to finite VOD, local
+	// files and bounded catch-up windows). Engines use it to fill their initial
+	// cache before advancing playback, so a live open does not flash the first
+	// packet, starve while the next HLS/TS chunk arrives, and freeze.
+	LiveStream            bool
 	MiniBufferSec         float64
 	AutoDeinterlace       bool
 	DeinterlaceDoubleRate bool

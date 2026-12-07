@@ -130,6 +130,13 @@ func mediaOptions(req player.BackendOpenRequest) []option {
 		{Name: "network-timeout", Value: strconv.Itoa(networkTimeoutSec(req.TimeoutSec))},
 		{Name: "cache-secs", Value: secondsValue(buf.CacheSecs)},
 		{Name: "demuxer-readahead-secs", Value: secondsValue(buf.ReadaheadSecs)},
+		// Fill the initial cache before advancing a live stream. mpv's default
+		// (no) starts playback on the very first packet with an empty demuxer
+		// cache, so a live HLS/TS feed freezes for several seconds right after
+		// its first frame while the next chunk arrives. Finite/VOD/local opens
+		// write "no" explicitly: the property survives loadfile, and a reused
+		// backend must never carry a live open's "yes" onto a VOD seek.
+		{Name: "cache-pause-initial", Value: yesNo(req.LiveStream)},
 		{Name: "demuxer-max-bytes", Value: demuxerMax},
 		{Name: "demuxer-max-back-bytes", Value: demuxerBack},
 		{Name: "vd-lavc-threads", Value: decoderThreads},

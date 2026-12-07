@@ -9314,7 +9314,7 @@ func (a *app) view(c *ui.Context) {
 		a.resetPrimaryTabSelection()
 	}
 
-	_ = applyAPTVTheme(c, false, a.settings.appearance)
+	_ = applyAPTVTheme(c, false, a.settings.appearance, a.settings.language)
 	tk := lobeTokens(c)
 	vibrant := c.Vibrancy() && a.settings.appearance == "跟随系统"
 	applyRootBg := func() {
@@ -9669,9 +9669,15 @@ func (a *app) contentPane(c *ui.Context, bar ui.TitleBar, barH float32, showTogg
 	}
 	leftPad, rightPad := mainContentBarPadding(c, bar, showToggle)
 	ui.Column(c.Key("content-pane")).Fill().MinWidth(0).Background(tk.BgLayout).Children(func() {
-		ui.Row(c).Height(barH).Shrink(0).AlignItems(ui.Center).
-			TabStop(false).FocusRing(false).Bind(&a.contentHeaderHandle).
-			Padding(0, rightPad, 0, leftPad).Gap(8).Background(tk.BgContainer).DragWindow().Children(func() {
+		// The focus handle and the window drag live on separate nodes: MyGo's
+		// DragWindow answers only when the node under the pointer is a drag handle
+		// and nothing else, and TabStop itself sets flagFocusable. The wrapper
+		// holds the focus (TabStop(false): clicks and Focus reach it, Tab skips
+		// it) while the row inside stays a pure drag handle.
+		ui.Box(c.Key("content-header-wrap")).FillWidth().Height(barH).Shrink(0).
+			TabStop(false).FocusRing(false).Bind(&a.contentHeaderHandle).Children(func() {
+			ui.Row(c).Fill().AlignItems(ui.Center).
+				Padding(0, rightPad, 0, leftPad).Gap(8).Background(tk.BgContainer).DragWindow().Children(func() {
 			if showToggle {
 				a.renderSidebarToggleButton(c)
 			}
@@ -9767,6 +9773,7 @@ func (a *app) contentPane(c *ui.Context, bar ui.TitleBar, barH float32, showTogg
 					a.globalSearchFocusNext = false
 				}
 			}
+		})
 		})
 		layout.Divider(c, layout.DividerProps{})
 
