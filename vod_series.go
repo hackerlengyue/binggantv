@@ -637,6 +637,7 @@ func (a *app) ensureVODLoaded(cfg *model.Config, force bool) {
 		if entry.loaded {
 			a.setNoticeFor(winScopeMain, vodSeriesErrorText(a.settings.language, entry.err), true)
 		}
+		a.publishUI(changeCatalog)
 		return
 	}
 	entry.gen++
@@ -644,6 +645,9 @@ func (a *app) ensureVODLoaded(cfg *model.Config, force bool) {
 	epoch := a.storeEpoch.Load()
 	entry.loading = true
 	entry.err = nil
+	// The loading state is visible (spinner, disabled refresh) before any
+	// network completion, so publish it now instead of waiting for the fetch.
+	a.publishUI(changeCatalog)
 
 	// Apply the same effective headers as live subscription refresh: global UA /
 	// custom headers, expanded dynamic UA expressions, and the config's
@@ -714,6 +718,7 @@ func (a *app) ensureSeriesLoaded(cfg *model.Config, force bool) {
 		if entry.loaded {
 			a.setNoticeFor(winScopeMain, vodSeriesErrorText(a.settings.language, entry.err), true)
 		}
+		a.publishUI(changeCatalog)
 		return
 	}
 	entry.gen++
@@ -721,6 +726,7 @@ func (a *app) ensureSeriesLoaded(cfg *model.Config, force bool) {
 	epoch := a.storeEpoch.Load()
 	entry.loading = true
 	entry.err = nil
+	a.publishUI(changeCatalog)
 
 	// Apply the same effective headers as live subscription refresh: global UA /
 	// custom headers, expanded dynamic UA expressions, and the config's
@@ -810,6 +816,7 @@ func (a *app) ensureSeriesInfoLoaded(cfg *model.Config, item source.SeriesItem, 
 		if entry.loaded {
 			a.setNoticeFor(winScopeMain, vodSeriesErrorText(a.settings.language, entry.err), true)
 		}
+		a.publishUI(changeCatalog)
 		return
 	}
 	entry.gen++
@@ -817,6 +824,7 @@ func (a *app) ensureSeriesInfoLoaded(cfg *model.Config, item source.SeriesItem, 
 	epoch := a.storeEpoch.Load()
 	entry.loading = true
 	entry.err = nil
+	a.publishUI(changeCatalog)
 
 	// Apply the same effective headers as live subscription refresh: global UA /
 	// custom headers, expanded dynamic UA expressions, and the config's
@@ -1141,11 +1149,27 @@ func (a *app) mountVODSeriesModeBar(w *windowSignals, cfg *model.Config, mode *u
 			a.setHomeMediaMode(cfg, v)
 		}
 	})
+	// Loading is a side effect, so it belongs to this watch (which also runs at
+	// mount), never to the render-only dynamic below. That keeps a
+	// publishUI-on-loading-state out of view construction.
+	ui.Watch(mode.Get, func(v, _ int) {
+		if !a.mainWindowAvailableForVODSeries() || a.activeTab != "home" || a.activeConfigID != cfg.ID {
+			return
+		}
+		switch v {
+		case homeModeVOD:
+			a.ensureVODLoaded(cfg, false)
+		case homeModeSeries:
+			a.ensureSeriesLoaded(cfg, false)
+		}
+	})
 	ui.Row().Style(
 		s.Width(s.Fill), s.Height(42), s.NoShrink(true), s.Padding(0, 16),
 		s.Align(s.Center), s.Gap(10),
 		theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgContainer) }),
 	).Children(func() {
+		// The displayed labels are localized by LabelAt, which renders inside a
+		// text binding (tracked): the options themselves are never shown.
 		seg := action.Segmented(mode, []string{"直播", "点播", "剧集"}, action.SegmentedProps{
 			Variant: action.SegmentedFilled,
 			Size:    theme.Small,
@@ -1170,9 +1194,6 @@ func (a *app) mountVODSeriesModeBar(w *windowSignals, cfg *model.Config, mode *u
 			switch mode.Get() {
 			case homeModeVOD:
 				entry := a.vodCacheEntryFor(cfg)
-				if !entry.loaded && !entry.loading && entry.err == nil {
-					a.ensureVODLoaded(cfg, false)
-				}
 				if entry.loaded {
 					view := entry.catalogView()
 					filtered := view.project(entry.items, mediaCatalogFilter(view.stats, a.selectedFilter), a.searchQuery).items
@@ -1187,9 +1208,6 @@ func (a *app) mountVODSeriesModeBar(w *windowSignals, cfg *model.Config, mode *u
 				})
 			case homeModeSeries:
 				entry := a.seriesCacheEntryFor(cfg)
-				if !entry.loaded && !entry.loading && entry.err == nil {
-					a.ensureSeriesLoaded(cfg, false)
-				}
 				if entry.loaded {
 					view := entry.catalogView()
 					filtered := view.project(entry.items, mediaCatalogFilter(view.stats, a.selectedFilter), a.searchQuery).items
@@ -1349,7 +1367,12 @@ func (a *app) mountVODCatalogPage(w *windowSignals, cfg *model.Config, cards *ui
 					func(ch model.Channel, r ui.ListRow) {
 						wrapItem(func() {
 							eid := ch.EntryID()
-							isFav := a.isChannelFavorited(cfg, ch)
+							favorited := func() bool {
+								if w.catalog.favoritesRev != nil {
+									_ = w.catalog.favoritesRev.Get()
+								}
+								return a.isChannelFavorited(cfg, ch)
+							}
 							poster := ui.NewMemo(func() *ui.Bitmap {
 								if cards != nil {
 									_ = cards.Get()
@@ -1364,8 +1387,10 @@ func (a *app) mountVODCatalogPage(w *windowSignals, cfg *model.Config, cards *ui
 							outer := ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center))
 							outer.ContextMenu(func(m *ui.Menu) {
 								m.Item(a.locText("播放")).OnClick(openItem)
+								// The menu is built on open, so it reads the favorite
+								// state then instead of a row-build snapshot.
 								favLabel := tr("收藏")
-								if isFav {
+								if a.isChannelFavorited(cfg, ch) {
 									favLabel = tr("取消收藏")
 								}
 								m.Item(favLabel()).OnClick(func() { _ = a.toggleFavoriteFromConfig(cfg, ch) })
@@ -1422,7 +1447,10 @@ func (a *app) mountVODCatalogPage(w *windowSignals, cfg *model.Config, cards *ui
 													ui.Text(year).Style(s.FontSize(10), s.Font("monospace"), s.FontWeight(600), s.TextColor(s.Hex("#FFFFFF")), s.SingleLine(true))
 												})
 											}
-											ui.Show(func() bool { return a.settings.showGroup && !cfg.HideGroup() }, func() {
+											ui.Show(func() bool {
+												_ = w.settings.values.Get()
+												return a.settings.showGroup && !cfg.HideGroup()
+											}, func() {
 												ui.Box().Style(
 													s.Position(s.Absolute), s.Bottom(6), s.Right(6), s.MaxWidth(90), s.Overflow(s.Clip), s.Padding(1, 6),
 													theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusXS) }),
@@ -1442,11 +1470,11 @@ func (a *app) mountVODCatalogPage(w *windowSignals, cfg *model.Config, cards *ui
 										ui.Text(ch.Name()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
 											return s.Of(s.FontSize(12.5), s.FontWeight(600), s.TextColor(tk.TextHeading))
 										}), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
-										if isFav {
+										ui.Show(favorited, func() {
 											ui.Icon(iconHeart).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
 												return s.Of(s.FontSize(11), s.TextColor(tk.Error))
 											}), s.NoShrink(true))
-										}
+										})
 									})
 									titleBtn.OnClick(openItem)
 								})
@@ -1619,6 +1647,7 @@ func (a *app) mountSeriesCatalogPage(w *windowSignals, cfg *model.Config, cards 
 												})
 											}
 											ui.Show(func() bool {
+												_ = w.settings.values.Get()
 												return a.settings.showGroup && !cfg.HideGroup() && it.CategoryName != ""
 											}, func() {
 												ui.Box().Style(
@@ -1746,7 +1775,7 @@ func (a *app) mountSeriesPickerModal(w *windowSignals) {
 				}
 				title := strings.TrimSpace(series.Name)
 				if title == "" {
-					title = a.locText("剧集详情")
+					title = tr("剧集详情")()
 				}
 				lobeModalHeader(func() string { return title }, func() bool { return entry.loading }, "series-modal-close", func() string {
 					return a.locText("关闭")
@@ -1843,32 +1872,53 @@ func (a *app) mountSeriesPickerModal(w *windowSignals) {
 					})
 					return
 				}
-				idx := min(max(0, seasonIdx.Get()), len(seasons)-1)
-				ui.ScrollView().Style(s.Width(s.Fill), s.NoShrink(true), s.Direction(s.Horizontal), s.Overflow(s.ScrollX)).Children(func() {
-					ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
-						for i, season := range seasons {
-							season := season
-							label := strings.TrimSpace(season.Name)
-							if label == "" {
-								label = fmt.Sprintf(a.locText("第 %d 季"), season.SeasonNumber)
+				seasonAt := func() int {
+					return min(max(0, seasonIdx.Get()), len(seasons)-1)
+				}
+				// Only the season pills and the episode list follow the chosen
+				// season; the header and poster above stay mounted, so switching
+				// seasons neither reloads the poster nor remounts the sheet.
+				ui.Dynamic(func() {
+					idx := seasonAt()
+					ui.ScrollView().Style(s.Width(s.Fill), s.NoShrink(true), s.Direction(s.Horizontal), s.Overflow(s.ScrollX)).Children(func() {
+						ui.Row().Style(s.Gap(6), s.Align(s.Center)).Children(func() {
+							for i, season := range seasons {
+								season := season
+								label := strings.TrimSpace(season.Name)
+								if label == "" {
+									label = fmt.Sprintf(tr("第 %d 季")(), season.SeasonNumber)
+								}
+								variant := action.Filled
+								if i == idx {
+									variant = action.Primary
+								}
+								action.Button(label, action.ButtonProps{Variant: variant, Size: theme.Small}).Style(s.NoShrink(true)).OnClick(func() {
+									seasonIdx.Set(i)
+									st.modalSeasonIdx = i
+									a.publishUI(changeCatalog)
+								})
 							}
-							variant := action.Filled
-							if i == idx {
-								variant = action.Primary
-							}
-							action.Button(label, action.ButtonProps{Variant: variant, Size: theme.Small}).Style(s.NoShrink(true)).OnClick(func() {
-								seasonIdx.Set(i)
-								st.modalSeasonIdx = i
-								a.publishUI(changeCatalog)
-							})
-						}
+						})
 					})
 				})
-				active := seasons[idx]
 				plot := series.Plot
+				// Localized strings the episode rows reuse are resolved here, in
+				// the tracked dynamic, not inside the untracked list body.
+				playLabel := tr("播放")()
+				episodeFormat := tr("第 %d 集")()
+				seasonFor := func(number int) source.SeriesSeason {
+					for _, season := range seasons {
+						if season.SeasonNumber == number {
+							return season
+						}
+					}
+					return seasons[0]
+				}
 				ui.DynamicOn(func() seriesPickerScope {
+					active := seasons[seasonAt()]
 					return seriesPickerScope{cfgID: cfg.ID, seriesID: st.modalSeries.SeriesID, season: active.SeasonNumber}
 				}, func(scope seriesPickerScope) {
+					active := seasonFor(scope.season)
 					episodes := active.Episodes
 					if len(episodes) == 0 {
 						return
@@ -1884,9 +1934,9 @@ func (a *app) mountSeriesPickerModal(w *windowSignals) {
 						ep := er.ep
 						epTitle := strings.TrimSpace(ep.Title)
 						if epTitle == "" {
-							epTitle = fmt.Sprintf(a.locText("第 %d 集"), ep.EpisodeNum)
+							epTitle = fmt.Sprintf(episodeFormat, ep.EpisodeNum)
 						}
-						row := ui.ButtonBase().Label(func() string { return tr("播放")() + " " + epTitle }).Style(
+						row := ui.ButtonBase().Label(func() string { return playLabel + " " + epTitle }).Style(
 							s.Direction(s.Horizontal), s.Width(s.Fill), s.Padding(9, 12),
 							s.Align(s.Center), s.Justify(s.Start), s.Gap(10), s.Cursor(s.CursorPointer),
 							theme.Style(func(tk *theme.Tokens) s.Attr {

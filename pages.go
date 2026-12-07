@@ -2740,7 +2740,9 @@ func (a *app) mountLiveChannelsBody(w *windowSignals, tr func(string) func() str
 				action.Button(tr("添加配置"), action.ButtonProps{Variant: action.Primary, Size: theme.Small}).OnClick(func() {
 					a.openAddConfigModal(0)
 				})
-				helpBtn := action.StyleButton(ui.ButtonBase(), tr("如何开始?"), action.ButtonProps{Variant: action.Text, Size: theme.Small})
+				// No label: the button's children below already render the text,
+				// so passing it here too would draw "如何开始?" twice.
+				helpBtn := action.StyleButton(ui.ButtonBase(), "", action.ButtonProps{Variant: action.Text, Size: theme.Small})
 				helpBtn.Style(theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Info) }))
 				helpBtn.Children(func() {
 					ui.Icon(lucide.CircleHelp()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
@@ -2766,7 +2768,9 @@ func (a *app) mountLiveChannelsBody(w *windowSignals, tr func(string) func() str
 	})
 	ui.Show(func() bool { return data.Get().status == pagesChannelsLoadError }, func() {
 		a.emptyCentered(func() {
-			ui.Text(func() string { return a.locText("读取配置内容失败：") + data.Get().emptyKey }).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+			// emptyKey already carries the "读取配置内容失败：" prefix for this
+			// state; translating it as-is keeps the prefix from doubling.
+			ui.Text(func() string { return tr(data.Get().emptyKey)() }).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
 				return s.Of(s.FontSize(14.5), s.TextColor(tk.TextHeading))
 			}))
 			action.Button(tr("重试"), action.ButtonProps{Size: theme.Small}).OnClick(func() {
@@ -2780,7 +2784,14 @@ func (a *app) mountLiveChannelsBody(w *windowSignals, tr func(string) func() str
 	ui.Show(ready, func() {
 		ui.Show(func() bool { return len(data.Get().items) > 0 }, func() {
 			a.mountHomeBatchBar(w, tr, cfg, data, batchMode, batch)
-			a.mountChannelCollection(w, tr, cfg, "", false, data, cards, probeEpoch, settingsRev, batchMode, batch, sel)
+			// Pass the config's ID, not "": playback routing, context menus, Edit
+			// Channel, Channel Detail, favorites provenance, Share Link headers,
+			// reorder, and delete all resolve channels through this ID.
+			cfgID := ""
+			if cfg != nil {
+				cfgID = cfg.ID
+			}
+			a.mountChannelCollection(w, tr, cfg, cfgID, false, data, cards, probeEpoch, settingsRev, batchMode, batch, sel)
 		}, func() {
 			a.mountChannelsEmptyState(tr, cfg, data)
 		})
@@ -3084,10 +3095,13 @@ type pagesGridEnv struct {
 	cards       *ui.Signal[uint64]
 	probeEpoch  *ui.Signal[uint64]
 	settingsRev *ui.Signal[uint64]
-	batchSet    *ui.Set[string]
-	tr          func(string) func() string
-	ms          *ui.Signal[pagesMarqueeState]
-	box         *ui.Signal[ui.Rect]
+	// favRev follows the window's favorites generation so a heart icon on an
+	// already-mounted card flips as soon as a favorite toggles.
+	favRev   *ui.Signal[uint64]
+	batchSet *ui.Set[string]
+	tr       func(string) func() string
+	ms       *ui.Signal[pagesMarqueeState]
+	box      *ui.Signal[ui.Rect]
 }
 
 // mountChannelCollection mounts one channel grid whose structure follows the
@@ -3097,6 +3111,7 @@ func (a *app) mountChannelCollection(w *windowSignals, tr func(string) func() st
 	env := &pagesGridEnv{
 		cfg: cfg, cfgID: cfgID, isFavList: isFavList,
 		data: data, cards: cards, probeEpoch: probeEpoch, settingsRev: settingsRev,
+		favRev:   w.catalog.favoritesRev,
 		batchSet: batch.set, tr: tr,
 		ms: ui.NewSignal(pagesMarqueeState{}), box: ui.NewSignal(ui.Rect{}),
 	}
@@ -3184,6 +3199,16 @@ func (a *app) pagesChannelMenu(m *ui.Menu, env *pagesGridEnv, ch model.Channel) 
 	a.buildChannelMenu(m, env.cfgID, ch, d.items, d.index[eid], env.isFavList)
 }
 
+// pagesCardFavorite reports whether the channel is a favorite and follows the
+// window's favorites generation, so a heart already on screen flips as soon as
+// the favorite toggles.
+func (a *app) pagesCardFavorite(env *pagesGridEnv, ch model.Channel) bool {
+	if env.favRev != nil {
+		_ = env.favRev.Get()
+	}
+	return a.isChannelFavorited(env.cfg, ch)
+}
+
 // mountCardProbe requests the card's preview, resolution and latency once at
 // mount and again whenever the network fingerprint moves, through a watch so
 // the work belongs to the card's lifetime and stops with it.
@@ -3234,11 +3259,10 @@ func (a *app) mountChannelCardGrid(env *pagesGridEnv, mode pagesGridMode, sel *p
 		grid = ui.GridView(items, key, func(ch model.Channel, r ui.ListRow) {
 			wrapItem(func() {
 				eid := itemSelectionID(ch, env.isFavList)
-				isFav := a.isChannelFavorited(env.cfg, ch)
 				probeKey := a.channelProbeCacheKeyCached(env.cfg, ch, eid)
-				if a.isLiveUI() && !a.previewPaused {
-					a.requestChannelPreviewAndLatencyKeyed(env.cfg, ch, probeKey, false, false)
-				}
+				// Mount-time probe plus a re-probe whenever the network
+				// fingerprint moves (proxy change, network switch).
+				a.mountCardProbe(env, ch)
 				shownLogo := a.pagesCardShowsLogo(env, ch, probeKey)
 				badges := a.pagesCardBadgeState(env.cfg, ch, probeKey, env.cards, env.settingsRev)
 				groupMaxW := float32(92)
@@ -3334,6 +3358,9 @@ func (a *app) mountChannelCardGrid(env *pagesGridEnv, mode pagesGridMode, sel *p
 							})
 						})
 						playBtn.OnClick(func() {
+							if a.consumeMarqueeClickSuppress() {
+								return
+							}
 							if mode.batch {
 								env.batchSet.Toggle(eid)
 								return
@@ -3363,16 +3390,19 @@ func (a *app) mountChannelCardGrid(env *pagesGridEnv, mode pagesGridMode, sel *p
 								ui.Text(ch.Name()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
 									return s.Of(s.FontSize(13), s.FontWeight(600), s.TextColor(tk.TextHeading))
 								}), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
-								if isFav {
+								ui.Show(func() bool { return a.pagesCardFavorite(env, ch) }, func() {
 									ui.Icon(iconHeart).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
 										return s.Of(s.FontSize(12), s.TextColor(tk.Error))
 									}), s.NoShrink(true))
-								}
+								})
 								ui.Show(func() bool { return !shownLogo.Get() }, func() {
 									a.mountChannelCardLogo(env.cfg, ch, env.cards)
 								})
 							})
 							titleBtn.OnClick(func() {
+								if a.consumeMarqueeClickSuppress() {
+									return
+								}
 								if mode.batch {
 									env.batchSet.Toggle(eid)
 									return
@@ -3400,11 +3430,10 @@ func (a *app) mountChannelTwoColGrid(env *pagesGridEnv, mode pagesGridMode, sel 
 		grid = ui.GridView(items, key, func(ch model.Channel, r ui.ListRow) {
 			wrapItem(func() {
 				eid := itemSelectionID(ch, env.isFavList)
-				isFav := a.isChannelFavorited(env.cfg, ch)
 				probeKey := a.channelProbeCacheKeyCached(env.cfg, ch, eid)
-				if a.isLiveUI() && !a.previewPaused {
-					a.requestChannelPreviewAndLatencyKeyed(env.cfg, ch, probeKey, false, false)
-				}
+				// Mount-time probe plus a re-probe whenever the network
+				// fingerprint moves (proxy change, network switch).
+				a.mountCardProbe(env, ch)
 				badges := a.pagesCardBadgeState(env.cfg, ch, probeKey, env.cards, env.settingsRev)
 				card := ui.Row().Style(
 					s.Width(s.Fill), s.Height(s.Fill), s.Padding(8, 10), s.Align(s.Center), s.Gap(10),
@@ -3457,11 +3486,11 @@ func (a *app) mountChannelTwoColGrid(env *pagesGridEnv, mode pagesGridMode, sel 
 								ui.Text(ch.Name()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
 									return s.Of(s.FontSize(13.5), s.FontWeight(600), s.TextColor(tk.Text))
 								}), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
-								if isFav {
+								ui.Show(func() bool { return a.pagesCardFavorite(env, ch) }, func() {
 									ui.Icon(iconHeart).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
 										return s.Of(s.FontSize(12), s.TextColor(tk.Error))
 									}), s.NoShrink(true))
-								}
+								})
 							})
 							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(5), s.Overflow(s.Clip)).Children(func() {
 								ui.Text(func() string { return channelOrdinalLabel(r.Index() + 1) }).Style(
@@ -3490,6 +3519,9 @@ func (a *app) mountChannelTwoColGrid(env *pagesGridEnv, mode pagesGridMode, sel 
 						})
 					})
 					playArea.OnClick(func() {
+						if a.consumeMarqueeClickSuppress() {
+							return
+						}
 						if mode.batch {
 							env.batchSet.Toggle(eid)
 							return
@@ -3516,7 +3548,6 @@ func (a *app) mountChannelSimpleGrid(env *pagesGridEnv, mode pagesGridMode, sel 
 		grid = ui.GridView(items, key, func(ch model.Channel, r ui.ListRow) {
 			wrapItem(func() {
 				eid := itemSelectionID(ch, env.isFavList)
-				isFav := a.isChannelFavorited(env.cfg, ch)
 				probeKey := a.channelProbeCacheKeyCached(env.cfg, ch, eid)
 				if a.isLiveUI() && !a.previewPaused && a.settings.showDelay && (env.cfg == nil || !env.cfg.HideDelay) {
 					a.requestChannelLatencyOnlyKeyed(env.cfg, ch, probeKey, false)
@@ -3580,13 +3611,16 @@ func (a *app) mountChannelSimpleGrid(env *pagesGridEnv, mode pagesGridMode, sel 
 								display.Tag(v.latLabel, pagesLatencyTag(v))
 							}
 						})
-						if isFav {
+						ui.Show(func() bool { return a.pagesCardFavorite(env, ch) }, func() {
 							ui.Icon(iconHeart).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
 								return s.Of(s.FontSize(12), s.TextColor(tk.Error))
 							}), s.NoShrink(true))
-						}
+						})
 					})
 					playBtn.OnClick(func() {
+						if a.consumeMarqueeClickSuppress() {
+							return
+						}
 						if mode.batch {
 							env.batchSet.Toggle(eid)
 							return
@@ -3700,10 +3734,9 @@ func (a *app) mountMarqueeWrapper(env *pagesGridEnv, batch bool, body func()) ui
 		extra.marqueeWrapRTL[env.prefix] = ui.Current().Direction() == ui.RightToLeft
 		wrap.Draw(func(_ *ui.Painter, r ui.Rect) {
 			extra.marqueeWrapRects[env.prefix] = r
-			extra.marqueeClickSuppress = false
 		})
 		wrap.ObserveInput(func(ev ui.InputEvent) {
-			a.observeMarqueeInput(extra, ms, box, env.prefix, env.isFavList, ev)
+			a.observeMarqueeInput(extra, ms, box, env.prefix, env.batchSet, env.isFavList, ev)
 		})
 	} else {
 		if extra.marqueePainted != nil {
@@ -3753,12 +3786,12 @@ func (a *app) marqueeDragMove(env *pagesGridEnv, ev ui.PointerEvent) {
 	if !ok {
 		return
 	}
-	a.moveMarquee(extra, env.ms, env.box, env.prefix, ev.Window.X-wb.X, ev.Window.Y-wb.Y)
+	a.moveMarquee(extra, env.ms, env.box, env.prefix, env.batchSet, ev.Window.X-wb.X, ev.Window.Y-wb.Y)
 }
 
 // moveMarquee advances an active drag from the wrapper's pointer position and
 // applies the selection the box touches.
-func (a *app) moveMarquee(extra *pagesExtraState, ms *ui.Signal[pagesMarqueeState], box *ui.Signal[ui.Rect], prefix string, x, y float32) {
+func (a *app) moveMarquee(extra *pagesExtraState, ms *ui.Signal[pagesMarqueeState], box *ui.Signal[ui.Rect], prefix string, set *ui.Set[string], x, y float32) {
 	st := ms.Peek()
 	if !st.pressing {
 		return
@@ -3776,20 +3809,40 @@ func (a *app) moveMarquee(extra *pagesExtraState, ms *ui.Signal[pagesMarqueeStat
 		return
 	}
 	ms.Set(st)
-	rect := ui.Rect{
-		X: wb.X + min(st.startX, st.curX),
-		Y: wb.Y + min(st.startY, st.curY),
+	// The painted marquee box is a child of the wrapper with Position(Absolute),
+	// so its coordinates are wrapper-local, like startX/startY already are.
+	local := ui.Rect{
+		X: min(st.startX, st.curX),
+		Y: min(st.startY, st.curY),
 		W: abs32(st.curX - st.startX),
 		H: abs32(st.curY - st.startY),
 	}
-	box.Set(rect)
-	a.applyMarqueeSelection(extra.marqueePainting[prefix], rect)
+	box.Set(local)
+	// Hit-testing compares against the cards' painted boxes, which are in
+	// window coordinates.
+	a.applyMarqueeSelection(set, extra.marqueePainting[prefix], ui.Rect{
+		X: wb.X + local.X,
+		Y: wb.Y + local.Y,
+		W: local.W,
+		H: local.H,
+	})
+}
+
+// consumeMarqueeClickSuppress reports whether the release click that follows a
+// drag-box should be swallowed, clearing the flag so only that one click is.
+func (a *app) consumeMarqueeClickSuppress() bool {
+	extra := a.pagesExtra()
+	if !extra.marqueeClickSuppress {
+		return false
+	}
+	extra.marqueeClickSuppress = false
+	return true
 }
 
 // observeMarqueeInput starts and finishes a drag-box. The wrapper sees the
 // press and release that happen over it, with coordinates relative to its own
 // box, which its last paint recorded.
-func (a *app) observeMarqueeInput(extra *pagesExtraState, ms *ui.Signal[pagesMarqueeState], box *ui.Signal[ui.Rect], prefix string, isFavList bool, ev ui.InputEvent) {
+func (a *app) observeMarqueeInput(extra *pagesExtraState, ms *ui.Signal[pagesMarqueeState], box *ui.Signal[ui.Rect], prefix string, set *ui.Set[string], isFavList bool, ev ui.InputEvent) {
 	switch ev.Kind {
 	case ui.InputKeyDown:
 		extra.marqueeClickSuppress = false
@@ -3832,7 +3885,7 @@ func (a *app) observeMarqueeInput(extra *pagesExtraState, ms *ui.Signal[pagesMar
 			return
 		}
 		if box, ok := marqueeBoxInWindow(extra, prefix, st); ok {
-			a.applyMarqueeSelection(marqueeRegistryForInput(extra, prefix), box)
+			a.applyMarqueeSelection(set, marqueeRegistryForInput(extra, prefix), box)
 		}
 		extra.marqueeClickSuppress = true
 	}
@@ -3871,7 +3924,9 @@ func (a *app) registerMarqueeCard(prefix, eid string, el ui.Element) {
 }
 
 // registerMarqueeExclude records an interactive control whose area must not
-// initiate a marquee drag.
+// initiate a marquee drag. The rects are deduplicated as they repaint: a
+// control that keeps its place adds nothing, so the list is bounded by the
+// painted control positions rather than growing every frame.
 func (a *app) registerMarqueeExclude(prefix string, el ui.Element) {
 	if !a.batchSelectMode {
 		return
@@ -3884,7 +3939,11 @@ func (a *app) registerMarqueeExclude(prefix string, el ui.Element) {
 		if extra.marqueeExcludedPainting == nil {
 			extra.marqueeExcludedPainting = make(map[string][]ui.Rect)
 		}
-		extra.marqueeExcludedPainting[prefix] = append(extra.marqueeExcludedPainting[prefix], r)
+		rects := extra.marqueeExcludedPainting[prefix]
+		if slices.Contains(rects, r) {
+			return
+		}
+		extra.marqueeExcludedPainting[prefix] = append(rects, r)
 	})
 }
 
@@ -3914,18 +3973,41 @@ func marqueeOriginExcluded(extra *pagesExtraState, prefix string, originX, origi
 
 // applyMarqueeSelection adds every painted card the box touches to the batch
 // selection. A drag only adds, so a box over an existing selection never
-// clears it.
-func (a *app) applyMarqueeSelection(cards map[string]pagesMarqueeCard, box ui.Rect) {
+// clears it. The window's batch set is updated directly (one publication when
+// anything changed) instead of publishing once per touched card.
+func (a *app) applyMarqueeSelection(set *ui.Set[string], cards map[string]pagesMarqueeCard, box ui.Rect) {
 	if box.W <= 0 && box.H <= 0 {
 		return
 	}
+	changed := false
 	for _, entry := range cards {
 		if entry.card.W <= 0 || entry.card.H <= 0 {
 			continue
 		}
-		if rectsOverlap(box, entry.card) {
-			a.setBatchSelected(entry.eid, true)
+		if !rectsOverlap(box, entry.card) {
+			continue
 		}
+		if set != nil {
+			if !set.PeekHas(entry.eid) {
+				set.Add(entry.eid)
+				changed = true
+			}
+			continue
+		}
+		if !a.batchSelected[entry.eid] {
+			a.setBatchSelected(entry.eid, true)
+			changed = true
+		}
+	}
+	if changed {
+		// Adopt the window set into the model before publishing: the catalog
+		// projection prunes the window set down to the model, and an adoption
+		// left to the async watch would arrive after that prune and lose the
+		// drag's selection.
+		if set != nil {
+			a.applyBatchSelectionKeys(set.PeekKeys())
+		}
+		a.publishUI(changeCatalog)
 	}
 }
 
@@ -4410,7 +4492,7 @@ func (a *app) mountConfigsList(w *windowSignals, tr func(string) func() string, 
 							}
 						}
 					}
-					a.publishUI(changeCatalog)
+					a.publishUI(changeCatalog | changeCatalogCards)
 				})
 			})
 		})
@@ -4455,6 +4537,9 @@ func (a *app) mountConfigsList(w *windowSignals, tr func(string) func() string, 
 						a.configsEditSelected[cfg.ID] = true
 					}
 					editSelRev.Update(func(v uint64) uint64 { return v + 1 })
+					// The toolbar's select-all and delete labels/counts follow the
+					// selection through this publication.
+					a.publishUI(changeCatalogCards)
 				})
 				list.Reorder(func(rows []int, to int) {
 					d := data.Peek()
@@ -4489,6 +4574,7 @@ func (a *app) mountConfigsList(w *windowSignals, tr func(string) func() string, 
 					a.configsEditSelected[id] = true
 				}
 				editSelRev.Update(func(v uint64) uint64 { return v + 1 })
+				a.publishUI(changeCatalogCards)
 			})
 		})
 		a.mountConfigsBatchDelete(w, tr)
@@ -4500,9 +4586,14 @@ func (a *app) mountConfigsList(w *windowSignals, tr func(string) func() string, 
 func (a *app) mountConfigsRow(w *windowSignals, tr func(string) func() string, data *ui.Signal[pagesConfigsData], editMode *ui.Signal[bool], editSelRev *ui.Signal[uint64], cfg *model.Config, r ui.ListRow) {
 	extra := a.pagesExtra()
 	active := func() bool { return cfg.ID == w.catalog.activeConfigID.Get() && !cfg.Archive }
-	canRefresh := isConfigRefreshable(cfg)
-	canWrite := isConfigWritable(cfg)
-	hasEPG := strings.TrimSpace(cfg.EPGURL) != "" || len(cfg.URLTvgs) > 0 || cfg.Type == model.ConfigTypeXtream
+	// These follow the config value, not its mount-time snapshot: the row body
+	// re-runs on the projection revision, so an edit in place (a type change,
+	// an archive toggle, a new EPG URL) updates its actions and tags.
+	canRefresh := func() bool { return isConfigRefreshable(cfg) }
+	canWrite := func() bool { return isConfigWritable(cfg) }
+	hasEPG := func() bool {
+		return strings.TrimSpace(cfg.EPGURL) != "" || len(cfg.URLTvgs) > 0 || cfg.Type == model.ConfigTypeXtream
+	}
 	checked := ui.NewSignal(editMode.Peek() && a.configsEditSelected[cfg.ID])
 	ui.Watch(editSelRev.Get, func(_, _ uint64) {
 		checked.Set(editMode.Peek() && a.configsEditSelected[cfg.ID])
@@ -4515,7 +4606,7 @@ func (a *app) mountConfigsRow(w *windowSignals, tr func(string) func() string, d
 		m.Item(trNow("编辑配置")).OnClick(func() { a.openEditConfigModal(cfg) })
 		if !cfg.Archive {
 			m.Item(trNow("刷新配置")).OnClick(func() {
-				if canRefresh {
+				if canRefresh() {
 					a.refreshConfigInScopeAsync(cfg, configLoadForTarget)
 				} else {
 					a.refreshLocalConfigAssets(cfg)
@@ -4523,7 +4614,7 @@ func (a *app) mountConfigsRow(w *windowSignals, tr func(string) func() string, d
 			})
 		}
 		m.Item(trNow("分类管理...")).OnClick(func() { a.openCategoryManageModal(cfg) })
-		if canWrite {
+		if canWrite() {
 			m.Separator()
 			m.Item(trNow("添加单个频道")).OnClick(func() { a.openAddChannelModalTab(cfg.ID, 0) })
 			m.Item(trNow("添加多个频道")).OnClick(func() { a.openAddChannelModalTab(cfg.ID, 1) })
@@ -4568,12 +4659,14 @@ func (a *app) mountConfigsRow(w *windowSignals, tr func(string) func() string, d
 		}),
 	)
 	card.Style(s.Dynamic(func() s.Attr {
+		_ = data.Get().rev
 		if !editMode.Get() && !cfg.Archive && !active() {
 			return s.Cursor(s.CursorPointer)
 		}
 		return s.Cursor(s.CursorDefault)
 	}))
 	card.Tooltip(func() string {
+		_ = data.Get().rev
 		if !editMode.Get() && !cfg.Archive && !active() {
 			return tr("应用配置")()
 		}
@@ -4625,7 +4718,7 @@ func (a *app) mountConfigsRow(w *windowSignals, tr func(string) func() string, d
 				if cfg.Archive {
 					lobeTag(tr("已归档"), display.TagGray, display.TagOutlined).Style(s.NoShrink(true))
 				}
-				if hasEPG {
+				if hasEPG() {
 					lobeTag("EPG", "", display.TagFilled).Style(s.NoShrink(true))
 				}
 			})
@@ -4667,6 +4760,7 @@ func (a *app) mountConfigsRow(w *windowSignals, tr func(string) func() string, d
 						} else {
 							delete(a.configsEditSelected, cfg.ID)
 						}
+						a.publishUI(changeCatalogCards)
 					})
 					toggleBtn := ui.ButtonBase().Style(
 						s.Direction(s.Horizontal), s.Grow(1), s.MinWidth(0), s.Align(s.Center), s.Justify(s.Start), s.Gap(12),
@@ -4681,6 +4775,7 @@ func (a *app) mountConfigsRow(w *windowSignals, tr func(string) func() string, d
 						}
 						checked.Set(a.configsEditSelected[cfg.ID])
 						extra.configsSelectedID = cfg.ID
+						a.publishUI(changeCatalogCards)
 					})
 				}, func() {
 					renderInfo()
@@ -4702,7 +4797,7 @@ func (a *app) mountConfigsRow(w *windowSignals, tr func(string) func() string, d
 								Variant: action.ActionIconBorderless, BlockSize: 28, GlyphSize: 14,
 								TitleText: tr("刷新配置"),
 							}).OnClick(func() {
-								if canRefresh {
+								if canRefresh() {
 									a.refreshConfigInScopeAsync(cfg, configLoadForTarget)
 								} else {
 									a.refreshLocalConfigAssets(cfg)
@@ -4970,10 +5065,12 @@ func (a *app) mountSearchEmpty(w *windowSignals, tr func(string) func() string, 
 }
 
 // pagesSearchStripWindow is the slice of one config's search-hit strip built
-// around its horizontal scroll position: the cards in [first, last).
+// around its horizontal scroll position: the cards in [first, last). limit is
+// the strip's current expansion, so "展开更多" widens it in place.
 type pagesSearchStripWindow struct {
 	first int
 	last  int
+	limit int
 }
 
 // mountSearchGroup renders one config's strip of hits.
@@ -4984,17 +5081,22 @@ func (a *app) mountSearchGroup(w *windowSignals, tr func(string) func() string, 
 		return
 	}
 	showGroup := a.settings.showGroup && !cfg.HideGroup()
-	limit := 20
-	if a.searchStripLimit != nil && a.searchStripLimit[cfg.ID] > limit {
-		limit = a.searchStripLimit[cfg.ID]
+	stored := 20
+	if a.searchStripLimit != nil && a.searchStripLimit[cfg.ID] > stored {
+		stored = a.searchStripLimit[cfg.ID]
 	}
-	limit = min(len(hits), limit)
-	remaining := len(hits) - limit
+	// The limit is a signal, not a mount-time snapshot: "展开更多" must widen
+	// the strip past its first 20 hits without the row being remade.
+	limitSig := ui.NewSignal(min(len(hits), stored))
+	limitNow := func() int { return min(len(hits), limitSig.Get()) }
+	remainingNow := func() int { return len(hits) - limitNow() }
 	expand := func() {
 		if a.searchStripLimit == nil {
 			a.searchStripLimit = make(map[string]int)
 		}
-		a.searchStripLimit[cfg.ID] = limit + 20
+		next := min(len(hits), limitSig.Peek()+20)
+		a.searchStripLimit[cfg.ID] = next
+		limitSig.Set(next)
 		a.publishUI(changeCatalog)
 	}
 	ui.Column().Style(s.Width(s.Fill), s.Gap(10)).Children(func() {
@@ -5009,8 +5111,8 @@ func (a *app) mountSearchGroup(w *windowSignals, tr func(string) func() string, 
 				return s.Of(s.FontSize(12), s.TextColor(tk.TextDescription))
 			}), s.SingleLine(true))
 			ui.Spacer()
-			ui.Show(func() bool { return remaining > 0 }, func() {
-				action.Button(func() string { return fmt.Sprintf(tr("展开更多 (+%d)")(), remaining) }, action.ButtonProps{
+			ui.Show(func() bool { return remainingNow() > 0 }, func() {
+				action.Button(func() string { return fmt.Sprintf(tr("展开更多 (+%d)")(), remainingNow()) }, action.ButtonProps{
 					Variant: action.Text, Size: theme.Small,
 				}).OnClick(expand)
 			})
@@ -5035,10 +5137,12 @@ func (a *app) mountSearchGroup(w *windowSignals, tr func(string) func() string, 
 				if width <= 0 {
 					width = fallbackWindowWidth
 				}
+				limit := limitNow()
 				first := min(limit, max(0, int(strip.X()/pitch)-1))
 				last := min(limit, first+int(width/pitch)+3)
-				return pagesSearchStripWindow{first: first, last: last}
+				return pagesSearchStripWindow{first: first, last: last, limit: limit}
 			}, func(win pagesSearchStripWindow) {
+				remaining := len(hits) - win.limit
 				ui.Row().Style(s.Gap(10), s.Padding(2, 0, 10, 0)).Children(func() {
 					if win.first > 0 {
 						ui.Box().Style(s.Width(float32(win.first)*pitch-10), s.NoShrink(true))
@@ -5047,7 +5151,6 @@ func (a *app) mountSearchGroup(w *windowSignals, tr func(string) func() string, 
 						ch := hits[i]
 						idx := i
 						eid := itemSelectionID(ch, false)
-						isFav := a.isChannelFavorited(cfg, ch)
 						probeKey := a.channelProbeCacheKeyCached(cfg, ch, eid)
 						card := ui.Column().Style(s.Width(196), s.Height(142), s.Gap(6), s.NoShrink(true))
 						card.ContextMenu(func(m *ui.Menu) {
@@ -5102,11 +5205,16 @@ func (a *app) mountSearchGroup(w *windowSignals, tr func(string) func() string, 
 								ui.Text(ch.Name()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
 									return s.Of(s.FontSize(12.5), s.FontWeight(600), s.TextColor(tk.TextHeading))
 								}), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
-								if isFav {
+								ui.Show(func() bool {
+									if w.catalog.favoritesRev != nil {
+										_ = w.catalog.favoritesRev.Get()
+									}
+									return a.isChannelFavorited(cfg, ch)
+								}, func() {
 									ui.Icon(iconHeart).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
 										return s.Of(s.FontSize(11), s.TextColor(tk.Error))
 									}), s.NoShrink(true))
-								}
+								})
 							})
 							titleBtn.OnClick(func() {
 								a.recordGlobalSearchHistory(a.globalSearchQuery)
@@ -5114,8 +5222,8 @@ func (a *app) mountSearchGroup(w *windowSignals, tr func(string) func() string, 
 							})
 						})
 					}
-					if win.last < limit {
-						ui.Box().Style(s.Width(float32(limit-win.last)*pitch-10), s.NoShrink(true))
+					if win.last < win.limit {
+						ui.Box().Style(s.Width(float32(win.limit-win.last)*pitch-10), s.NoShrink(true))
 					}
 					ui.Show(func() bool { return remaining > 0 }, func() {
 						moreBtn := ui.ButtonBase().Label(func() string { return fmt.Sprintf(tr("展开更多 (+%d)")(), remaining) }).Style(
