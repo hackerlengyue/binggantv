@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -852,5 +853,66 @@ func TestSettingsBughuntTrsFollowsResolvedLanguage(t *testing.T) {
 	w.appearance.resolvedLang.Set(i18n.LangZhHans)
 	if got, want := st.trs("设置"), "设置"; got != want {
 		t.Fatalf("trs(设置) after locale switch = %q, want %q", got, want)
+	}
+}
+
+// TestSettingsBughuntEgressValidationErrorsLocalized pins that both translator
+// URL and custom proxy inline validation messages localize (including %d byte
+// limit templates) in non-zh-Hans locales instead of rendering raw Chinese.
+func TestSettingsBughuntEgressValidationErrorsLocalized(t *testing.T) {
+	a := newTestAppWithStore(t)
+	a.settings.language = "English"
+	w := &windowSignals{}
+	w.appearance.language = ui.NewSignal("English")
+	w.appearance.resolvedLang = ui.NewSignal(i18n.LangEn)
+	st := &settingsState{a: a, w: w}
+
+	oversizedTranslator := "https://api.example.com/" + strings.Repeat("a", store.MaxBackupStringLen)
+	tmpl, args := settingsTranslatorURLValidation(oversizedTranslator)
+	if got, want := st.formatValidationMsg(tmpl, args), fmt.Sprintf(i18n.TForLang(i18n.LangEn, "翻译服务地址过长（最大 %d 字节）"), store.MaxBackupStringLen); got != want {
+		t.Fatalf("oversized translator error = %q, want %q", got, want)
+	}
+	tmpl, args = settingsTranslatorURLValidation("https://user:pass@api.example.com/v1")
+	if got, want := st.formatValidationMsg(tmpl, args), i18n.TForLang(i18n.LangEn, "翻译服务地址不能包含用户名或口令"); got != want {
+		t.Fatalf("translator userinfo error = %q, want %q", got, want)
+	}
+
+	oversizedProxy := "proxy.example:8080" + strings.Repeat("x", store.MaxBackupStringLen)
+	for _, tc := range []struct {
+		raw string
+		key string
+		fmt bool
+	}{
+		{raw: oversizedProxy, key: "代理地址过长（最大 %d 字节）", fmt: true},
+		{raw: "proxy.example:8080\t", key: "代理地址包含控制字符"},
+		{raw: "proxy example:8080", key: "代理地址不能包含空白字符"},
+		{raw: "javascript:alert(1)", key: "代理地址使用了不支持的 URL 协议"},
+		{raw: "ftp://proxy.example:21", key: "代理地址使用了不支持的代理协议"},
+		{raw: "http://proxy.example:8080/path", key: "代理地址只能包含主机与端口"},
+		{raw: "http://user:pass@proxy.example:8080", key: "代理地址不能包含用户名或口令"},
+		{raw: "proxy.example:99999", key: "代理端口无效"},
+		{raw: "bad$host:8080", key: "代理主机无效"},
+	} {
+		tmpl, args := settingsProxyAddrUIValidation("HTTP", tc.raw)
+		got := st.formatValidationMsg(tmpl, args)
+		want := i18n.TForLang(i18n.LangEn, tc.key)
+		if tc.fmt {
+			want = fmt.Sprintf(want, store.MaxBackupStringLen)
+		}
+		if got != want {
+			t.Errorf("proxy UI error for %q = %q, want %q", tc.raw, got, want)
+		}
+	}
+
+	// Also verify the rendered Settings UI displays localized inline errors in English.
+	a.settingsCategoryID = "advanced"
+	a.settings.useCustomProxy = true
+	a.settings.customProxyType = "HTTP"
+	a.settings.customProxyAddr = "http://user:pass@proxy.example:8080"
+	tt := newUITester(t, a.settingsWindowView, 1000, 1200)
+	tt.Frame()
+	wantProxyText := i18n.TForLang(i18n.LangEn, "代理地址不能包含用户名或口令")
+	if got := settingsBughuntExactTexts(tt, wantProxyText); got != 1 {
+		t.Fatalf("rendered Settings advanced UI did not show localized proxy error %q (count=%d), texts=%v", wantProxyText, got, tt.Texts())
 	}
 }

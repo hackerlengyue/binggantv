@@ -394,6 +394,14 @@ type playerExtraState struct {
 	// remounts the banners instead of the whole panel and its sliders.
 	castBannerKey string
 	castBannerSig *ui.Signal[string]
+	// castStructKey/castStructSig mirror playerCastStructureKey (minus the
+	// window-local resolvedLang) so every cast structural change — including a
+	// same-duration trackGen advance, a device list rename/swap, a route
+	// switch, or a preloadable change — wakes both the Cast companion window
+	// and the in-window Cast modal without drifting behind companionRev or
+	// playerChromeKey.
+	castStructKey playerCastStructureKey
+	castStructSig *ui.Signal[playerCastStructureKey]
 
 	// Seek drag state: the slider owns the progress value while the pointer is
 	// down, live seeks are throttled, and the final target commits on release.
@@ -668,6 +676,7 @@ func (a *app) clearPlayerExtra() {
 	// its opacity back before its bookkeeping is discarded.
 	ex.relayChrome.restore(a.player.fullScreen)
 	ex.resetPlayerSessionState()
+	a.syncPlayerCastStructure()
 }
 
 // resetPlayerSessionState returns every per-session field to its starting
@@ -13959,6 +13968,7 @@ func (a *app) projectPlayerChrome(w *windowSignals) {
 	// Cast warning/error banners follow their own generation so a status text
 	// update remounts them alone, never the panel's sliders.
 	a.syncPlayerCastBanners()
+	a.syncPlayerCastStructure()
 }
 
 // projectPlayerTransport copies the frame clock's transport samples, which the
@@ -13979,6 +13989,7 @@ func (a *app) projectPlayerTransport(w *windowSignals, clock func() time.Time) {
 	// companions' snapshot: advance their revision from the same tick instead
 	// of only when the chrome projection runs.
 	a.syncPlayerCompanionTelemetry()
+	a.syncPlayerCastStructure()
 }
 
 // projectPlayerGuide republishes the guide generation so the EPG drawer and
@@ -14179,20 +14190,46 @@ func (a *app) playerCastStructureNow(lang i18n.Lang, dur time.Duration) playerCa
 	return k
 }
 
-// playerCastCompanionKey is the Cast companion body's key. It reads the
-// companion revision so every snapshot wakes the dynamic, but returns only the
-// cast structure: a dropped-frame sample, speed readout or FusionSync drift
-// advances the revision without changing this key, so the retained panel (and
-// any slider drag in it) survives.
-func (a *app) playerCastCompanionKey(w *windowSignals) playerCastStructureKey {
-	if ex := a.playerExtra(); ex.companionRevSig != nil {
-		_ = ex.companionRevSig.Get()
+// playerCastStructureSignal returns the Cast panel's reactive structural key
+// signal, creating it on first use. Both the Cast companion window and the
+// in-window Cast modal read it so any structural change (including a
+// same-duration trackGen advance) wakes and remounts them reliably.
+func (a *app) playerCastStructureSignal() *ui.Signal[playerCastStructureKey] {
+	ex := a.playerExtra()
+	if ex.castStructSig == nil {
+		ex.castStructKey = a.playerCastStructureNow("", ui.Untrack(a.effectivePlayerDuration))
+		ex.castStructSig = ui.NewSignal(ex.castStructKey)
 	}
+	return ex.castStructSig
+}
+
+// syncPlayerCastStructure publishes the current cast structural key whenever
+// any field in playerCastStructureKey changed.
+func (a *app) syncPlayerCastStructure() {
+	ex := a.playerExtra()
+	if ex.castStructSig == nil {
+		return
+	}
+	next := a.playerCastStructureNow("", ui.Untrack(a.effectivePlayerDuration))
+	if next == ex.castStructKey {
+		return
+	}
+	ex.castStructKey = next
+	ex.castStructSig.Set(next)
+}
+
+// playerCastCompanionKey is the Cast companion body's key. It reads the
+// reactive cast structure signal and the window's resolved language so every
+// cast structural change wakes the dynamic while Channel Info telemetry and
+// status text updates leave the retained panel (and any slider drag) intact.
+func (a *app) playerCastCompanionKey(w *windowSignals) playerCastStructureKey {
+	k := a.playerCastStructureSignal().Get()
 	lang := i18n.ResolveLanguage(a.settings.language)
 	if w != nil && w.appearance.resolvedLang != nil {
 		lang = w.appearance.resolvedLang.Get()
 	}
-	return a.playerCastStructureNow(lang, a.effectivePlayerDuration())
+	k.lang = lang
+	return k
 }
 
 // playerCastBannerSignal returns the Cast panel's banner generation, creating
@@ -14255,8 +14292,10 @@ type playerDLNAModalKey struct {
 	cast     playerCastStructureKey
 }
 
-// dlnaModalKey wakes on every chrome projection, which is where cast state and
-// warning publishes land, and returns only the modal's structural identity.
+// dlnaModalKey wakes on chrome open/language/duration changes and on the
+// reactive cast structure signal so any structural cast change (including a
+// same-duration track advance) remounts the modal while warnings and live
+// telemetry updates leave it mounted.
 func (m *playerMount) dlnaModalKey() playerDLNAModalKey {
 	k := m.ui.chromeKey.Get()
 	dur := time.Duration(0)
@@ -14267,10 +14306,14 @@ func (m *playerMount) dlnaModalKey() playerDLNAModalKey {
 	if lang == "" {
 		lang = i18n.ResolveLanguage(m.a.settings.language)
 	}
+	cast := m.a.playerCastStructureSignal().Get()
+	seekable, _ := m.a.activeDLNACastSeekWindow(dur > 0, dur)
+	cast.seekable = seekable
+	cast.lang = lang
 	return playerDLNAModalKey{
 		open:     k.dlnaOpen,
 		duration: dur,
-		cast:     m.a.playerCastStructureNow(lang, dur),
+		cast:     cast,
 	}
 }
 
@@ -14371,6 +14414,7 @@ func (a *app) mountPlayer(w *windowSignals, window *playerViewWindow) {
 		m.ui.menuOpen.Set(open)
 	})
 
+	a.playerCastStructureSignal()
 	a.watchWindowUI(w, changePlayerChrome, func() {
 		a.projectPlayerChrome(w)
 		m.syncChromeKey()
@@ -14845,6 +14889,7 @@ func (m *playerMount) syncChromeKey() {
 	}
 	m.syncSurfaceKey()
 	m.syncReadoutSignals()
+	m.a.syncPlayerCastStructure()
 }
 
 // syncSurfaceKey republishes the picture dynamic's identity. A native surface
@@ -18200,6 +18245,7 @@ func (a *app) playerCastWindowView(closeWindow func()) {
 func (a *app) mountPlayerCast(w *windowSignals, closeWindow func()) {
 	a.playerCompanionRevisionSignal()
 	a.playerCastBannerSignal()
+	a.playerCastStructureSignal()
 	a.mountPlayerCompanionWindow(w, "投电视", "pw-cast-win-scroll", closeWindow, func() {
 		// Scan, device list, cast state, volume and mute are all printed by
 		// the body. Its key follows the companion revision for wake-ups but

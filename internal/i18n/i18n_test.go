@@ -10953,10 +10953,33 @@ func TestIntegrationCopyAndArabicIsolateBoundaries(t *testing.T) {
 			"代理配置无效", "播放列表为空", "认证失败，请检查账号、密码或 MAC 地址",
 			"账号已过期", "账号已被禁用", "直播源设置无效", "无法加载内容",
 			"收藏已被其他操作修改或恢复，请重新打开编辑", "历史记录 ID 不能为空",
+			"翻译服务地址过长（最大 %d 字节）",
+			"翻译服务地址不能包含用户名或口令",
+			"代理地址过长（最大 %d 字节）",
+			"代理地址包含控制字符",
+			"代理地址不能包含空白字符",
+			"代理地址使用了不支持的 URL 协议",
+			"代理地址使用了不支持的代理协议",
+			"代理地址只能包含主机与端口",
+			"代理地址不能包含用户名或口令",
+			"代理端口无效",
+			"代理主机无效",
 		} {
 			got := TForLang(opt.Code, key)
 			if strings.TrimSpace(got) == "" || (got == key && opt.Code != LangZhHant && opt.Code != LangZhHK) {
 				t.Errorf("no %s translation for %q", opt.Code, key)
+			}
+		}
+	}
+	for key, tokens := range map[string][]string{
+		"翻译服务地址过长（最大 %d 字节）": {"%d"},
+		"代理地址过长（最大 %d 字节）":    {"%d"},
+		"代理地址使用了不支持的 URL 协议":  {"URL"},
+	} {
+		got := TForLang(LangAr, key)
+		for _, token := range tokens {
+			if !strings.Contains(got, "\u2066"+token+"\u2069") {
+				t.Errorf("Arabic %q = %q, missing isolated %q", key, got, token)
 			}
 		}
 	}

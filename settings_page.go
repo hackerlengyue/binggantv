@@ -7681,49 +7681,80 @@ func settingsFieldPathTraversal(path string) bool {
 	return false
 }
 
-// settingsTranslatorURLError validates one translation endpoint draft with the
-// same rules backup restore applies to subDeepLEndpoint, subMTranURL and
+// formatValidationMsg translates a validation message template for the
+// window's resolved language and formats any placeholder arguments afterward.
+func (st *settingsState) formatValidationMsg(tmpl string, args []any) string {
+	if tmpl == "" {
+		return ""
+	}
+	lang := i18n.ResolveLanguage(st.a.settings.language)
+	if st.w != nil && st.w.appearance.resolvedLang != nil {
+		lang = st.w.appearance.resolvedLang.Get()
+	}
+	translated := i18n.TForLang(lang, tmpl)
+	if len(args) == 0 {
+		return translated
+	}
+	return fmt.Sprintf(translated, args...)
+}
+
+// settingsTranslatorURLValidation validates one translation endpoint draft with
+// the same rules backup restore applies to subDeepLEndpoint, subMTranURL and
 // subLLMBaseURL: empty clears, non-empty must be an absolute http(s) URL with a
 // hostname, no backslashes, no raw or percent-decoded control characters and no
 // traversing path — and never embedded credentials. A draft that fails here
 // must stay out of ui_state_v1 or the user's next local/WebDAV backup would be
-// rejected on restore.
-func settingsTranslatorURLError(raw string) string {
+// rejected on restore. It returns a translatable zh-Hans template plus format
+// args so callers can localize before formatting.
+func settingsTranslatorURLValidation(raw string) (string, []any) {
 	const invalid = "请输入有效的 http:// 或 https:// 地址"
 	// backup restore rejects any ui_state_v1 string member above
 	// store.MaxBackupStringLen bytes before it even looks at the URL, so a
 	// longer draft must never be committed either.
 	if len(raw) > store.MaxBackupStringLen {
-		return fmt.Sprintf("翻译服务地址过长（最大 %d 字节）", store.MaxBackupStringLen)
+		return "翻译服务地址过长（最大 %d 字节）", []any{store.MaxBackupStringLen}
 	}
 	if settingsFieldHasControlChars(raw) {
-		return invalid
+		return invalid, nil
 	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return ""
+		return "", nil
 	}
 	if settingsFieldForbiddenURLScheme(trimmed) {
-		return invalid
+		return invalid, nil
 	}
 	u, err := url.Parse(trimmed)
 	if err != nil {
-		return invalid
+		return invalid, nil
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return invalid
+		return invalid, nil
 	}
 	if strings.TrimSpace(u.Hostname()) == "" {
-		return invalid
+		return invalid, nil
 	}
 	if u.User != nil {
-		return "翻译服务地址不能包含用户名或口令"
+		return "翻译服务地址不能包含用户名或口令", nil
 	}
 	if strings.ContainsRune(trimmed, '\\') || settingsFieldHasControlChars(u.Path) ||
 		settingsFieldPathTraversal(u.Path) || !m3u.IsValidHTTPURL(trimmed) {
-		return invalid
+		return invalid, nil
 	}
-	return ""
+	return "", nil
+}
+
+// settingsTranslatorURLError formats settingsTranslatorURLValidation in zh-Hans
+// for non-localized commit gates and tests.
+func settingsTranslatorURLError(raw string) string {
+	tmpl, args := settingsTranslatorURLValidation(raw)
+	if tmpl == "" {
+		return ""
+	}
+	if len(args) == 0 {
+		return tmpl
+	}
+	return fmt.Sprintf(tmpl, args...)
 }
 
 // settingsProxyDNSNameValid mirrors internal/store.validateUserProxyDNSName.
@@ -7816,28 +7847,29 @@ func settingsProxyHostValid(host string) bool {
 	return settingsProxyDNSNameValid(unwrapped)
 }
 
-// settingsProxyAddrBackupError mirrors internal/store.validateBackupProxyAddr
+// settingsProxyAddrBackupValidation mirrors internal/store.validateBackupProxyAddr
 // so a customProxyAddr that Settings persists always survives backup export and
-// restore. It accepts a bare host:port or a full http/https/socks5(h) URL.
-func settingsProxyAddrBackupError(raw string) string {
+// restore. It accepts a bare host:port or a full http/https/socks5(h) URL and
+// returns a translatable zh-Hans template plus optional format args.
+func settingsProxyAddrBackupValidation(raw string) (string, []any) {
 	// backup restore rejects any ui_state_v1 string member above
 	// store.MaxBackupStringLen bytes before it validates the address, so an
 	// oversized draft (a huge IPv6 zone, say) must never be committed.
 	if len(raw) > store.MaxBackupStringLen {
-		return fmt.Sprintf("代理地址过长（最大 %d 字节）", store.MaxBackupStringLen)
+		return "代理地址过长（最大 %d 字节）", []any{store.MaxBackupStringLen}
 	}
 	addr := strings.TrimSpace(raw)
 	if settingsFieldHasControlChars(raw) {
-		return "代理地址包含控制字符"
+		return "代理地址包含控制字符", nil
 	}
 	if addr == "" {
-		return ""
+		return "", nil
 	}
 	if strings.ContainsAny(addr, " \t\r\n") {
-		return "代理地址不能包含空白字符"
+		return "代理地址不能包含空白字符", nil
 	}
 	if settingsFieldForbiddenURLScheme(addr) {
-		return "代理地址使用了不支持的 URL 协议"
+		return "代理地址使用了不支持的 URL 协议", nil
 	}
 	full := addr
 	hostPort := addr
@@ -7845,7 +7877,7 @@ func settingsProxyAddrBackupError(raw string) string {
 		switch strings.ToLower(addr[:idx]) {
 		case "http", "https", "socks5", "socks5h":
 		default:
-			return "代理地址使用了不支持的代理协议"
+			return "代理地址使用了不支持的代理协议", nil
 		}
 		hostPort = addr[idx+3:]
 	} else {
@@ -7858,40 +7890,65 @@ func settingsProxyAddrBackupError(raw string) string {
 		full = strings.TrimSuffix(full, "/")
 	}
 	if strings.ContainsAny(hostPort, "/?#") {
-		return "代理地址只能包含主机与端口"
+		return "代理地址只能包含主机与端口", nil
 	}
 	// Credentials belong in the named-proxy table; an embedded pair would reach
 	// the dialer unseen and break backups.
 	if strings.ContainsRune(hostPort, '@') {
-		return "代理地址不能包含用户名或口令"
+		return "代理地址不能包含用户名或口令", nil
 	}
 	u, err := url.Parse(full)
 	if err != nil {
 		if strings.Contains(err.Error(), "invalid port") {
-			return "代理端口无效"
+			return "代理端口无效", nil
 		}
-		return "代理主机无效"
+		return "代理主机无效", nil
 	}
 	if strings.HasSuffix(u.Host, ":") {
-		return "代理端口无效"
+		return "代理端口无效", nil
 	}
 	if u.Host == "" || u.Hostname() == "" ||
 		u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
-		return "代理主机无效"
+		return "代理主机无效", nil
 	}
 	if u.User != nil {
-		return "代理地址不能包含用户名或口令"
+		return "代理地址不能包含用户名或口令", nil
 	}
 	if !settingsProxyHostValid(u.Hostname()) {
-		return "代理主机无效"
+		return "代理主机无效", nil
 	}
 	if port := u.Port(); port != "" {
 		n, err := strconv.Atoi(port)
 		if err != nil || n <= 0 || n > 65535 || strconv.Itoa(n) != port {
-			return "代理端口无效"
+			return "代理端口无效", nil
 		}
 	}
-	return ""
+	return "", nil
+}
+
+// settingsProxyAddrBackupError formats settingsProxyAddrBackupValidation in
+// zh-Hans for commit gates and tests.
+func settingsProxyAddrBackupError(raw string) string {
+	tmpl, args := settingsProxyAddrBackupValidation(raw)
+	if tmpl == "" {
+		return ""
+	}
+	if len(args) == 0 {
+		return tmpl
+	}
+	return fmt.Sprintf(tmpl, args...)
+}
+
+// settingsProxyAddrUIValidation returns the translatable template and args for
+// the inline custom proxy error text, including the "enabled but empty" hint.
+func settingsProxyAddrUIValidation(proxyType, raw string) (string, []any) {
+	if tmpl, args := settingsProxyAddrBackupValidation(raw); tmpl != "" {
+		return tmpl, args
+	}
+	if _, err := source.ParseProxyURL(proxyType, strings.TrimSpace(raw)); err != nil {
+		return err.Error(), nil
+	}
+	return "", nil
 }
 
 // settingsProxyAddrDraftError is the commit gate for the custom proxy address
@@ -8953,7 +9010,8 @@ func (a *app) renderAPTVSettingsAdvanced(st *settingsState) {
 		})
 		ui.Show(func() bool { return st.useCustomProxy.Get() && st.selectProxyID.Get() == "" }, func() {
 			customProxyErr := func() string {
-				return settingsProxyAddrUIError(st.customProxyType.Get(), st.customProxyAddr.Get())
+				tmpl, args := settingsProxyAddrUIValidation(st.customProxyType.Get(), st.customProxyAddr.Get())
+				return st.formatValidationMsg(tmpl, args)
 			}
 			ui.Column().Style(s.Width(s.Fill), s.Padding(0, 14, 12, 14), s.Gap(6)).Children(func() {
 				ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
@@ -10990,10 +11048,8 @@ func (a *app) renderSettingsTranslatorSheet(st *settingsState) {
 								in.Style(s.Width(s.Fill))
 							})
 							endpointField.Error(func() string {
-								if msg := settingsTranslatorURLError(st.subDeepLEndpoint.Get()); msg != "" {
-									return st.trs(msg)
-								}
-								return ""
+								tmpl, args := settingsTranslatorURLValidation(st.subDeepLEndpoint.Get())
+								return st.formatValidationMsg(tmpl, args)
 							})
 						})
 						ui.Show(func() bool { return !st.subDeepLCustom.Get() }, func() {
@@ -11050,10 +11106,8 @@ func (a *app) renderSettingsTranslatorSheet(st *settingsState) {
 								in.Style(s.Width(s.Fill))
 							})
 							mtranField.Error(func() string {
-								if msg := settingsTranslatorURLError(st.subMTranURL.Get()); msg != "" {
-									return st.trs(msg)
-								}
-								return ""
+								tmpl, args := settingsTranslatorURLValidation(st.subMTranURL.Get())
+								return st.formatValidationMsg(tmpl, args)
 							})
 							ui.Field(st.trs("API Token（可选）"), func() {
 								in := lobePasswordInput(st.subMTranKey, staticStr(""), staticBool(false), staticBool(false))
@@ -11083,10 +11137,8 @@ func (a *app) renderSettingsTranslatorSheet(st *settingsState) {
 							in.Style(s.Width(s.Fill))
 						})
 						llmURLField.Error(func() string {
-							if msg := settingsTranslatorURLError(st.subLLMBaseURL.Get()); msg != "" {
-								return st.trs(msg)
-							}
-							return ""
+							tmpl, args := settingsTranslatorURLValidation(st.subLLMBaseURL.Get())
+							return st.formatValidationMsg(tmpl, args)
 						})
 						ui.Field("API Key", func() {
 							in := lobePasswordInput(st.subLLMKey, staticStr(""), staticBool(false), staticBool(false))

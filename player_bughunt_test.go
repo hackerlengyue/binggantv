@@ -869,7 +869,7 @@ func TestPlayerBughuntCastSeekDragCancelsOnTrackAdvance(t *testing.T) {
 		uriB = "http://192.0.2.74/track-b.mp4"
 	)
 
-	runCase := func(t *testing.T, companion bool) {
+	runCase := func(t *testing.T, companion bool, nextDurStr string, nextDur time.Duration, wantMid, wantRight, wantFar string) {
 		t.Helper()
 		var (
 			a  *app
@@ -962,17 +962,17 @@ func TestPlayerBughuntCastSeekDragCancelsOnTrackAdvance(t *testing.T) {
 		baseline := len(fake.seekTargets)
 		fake.mu.Unlock()
 
-		// The renderer advances to a new 20:00 track while the button is held.
+		// The renderer advances to a new track while the button is held.
 		genBefore := a.dlnaCastSeek.trackGen
 		fake.mu.Lock()
 		fake.currentURI = uriB
-		fake.trackDuration = "00:20:00"
+		fake.trackDuration = nextDurStr
 		fake.relTime = "00:00:00"
 		fake.mu.Unlock()
 		waitUntilCondition(t, 3*time.Second, func() bool {
 			drainQueuedTestDispatcher(a)
-			return a.dlnaCastSeek.trackGen > genBefore && a.dlnaCastSeek.duration == 20*time.Minute
-		}, "renderer track advance to the 20:00 track")
+			return a.dlnaCastSeek.trackGen > genBefore && a.dlnaCastSeek.duration == nextDur
+		}, "renderer track advance to "+nextDurStr)
 		if a.dlnaCastSeek.dragging {
 			t.Fatal("the track advance did not cancel the held cast seek drag")
 		}
@@ -1038,18 +1038,18 @@ func TestPlayerBughuntCastSeekDragCancelsOnTrackAdvance(t *testing.T) {
 			n := len(fake.seekTargets)
 			fake.mu.Unlock()
 			return n > baseline && !a.player.dlnaSeekInFlight && !a.player.dlnaSeekHasPending
-		}, "a click's Seek on the 20:00 track to reach the renderer")
+		}, "a click's Seek on "+nextDurStr+" to reach the renderer")
 		fake.mu.Lock()
 		clicked := fake.seekTargets[len(fake.seekTargets)-1]
 		fake.mu.Unlock()
-		if clicked != "00:10:00" {
-			t.Fatalf("a click at the middle of the new track sought %q, want 00:10:00", clicked)
+		if clicked != wantMid {
+			t.Fatalf("a click at the middle of the new track sought %q, want %s", clicked, wantMid)
 		}
 
 		// The click left the new track's slider focused. Its arrows are user
 		// changes that never come from a drag, and they belong to the mounted
-		// track generation: Right seeks one step (a hundredth of the 20:00
-		// range) further than the click, and Left seeks back to it.
+		// track generation: Right seeks one step (a hundredth of the range)
+		// further than the click, and Left seeks back to it.
 		seekByArrow := func(key ui.Key) string {
 			t.Helper()
 			fake.mu.Lock()
@@ -1062,20 +1062,20 @@ func TestPlayerBughuntCastSeekDragCancelsOnTrackAdvance(t *testing.T) {
 				n := len(fake.seekTargets)
 				fake.mu.Unlock()
 				return n > before && !a.player.dlnaSeekInFlight && !a.player.dlnaSeekHasPending
-			}, "an arrow key's Seek on the 20:00 track to reach the renderer")
+			}, "an arrow key's Seek on "+nextDurStr+" to reach the renderer")
 			fake.mu.Lock()
 			last := fake.seekTargets[len(fake.seekTargets)-1]
 			fake.mu.Unlock()
 			return last
 		}
-		if got := seekByArrow(ui.KeyRight); got != "00:10:12" {
-			t.Fatalf("Right arrow after click-focus sought %q on the 20:00 track, want 00:10:12", got)
+		if got := seekByArrow(ui.KeyRight); got != wantRight {
+			t.Fatalf("Right arrow after click-focus sought %q on %s, want %s", got, nextDurStr, wantRight)
 		}
-		if got := seekByArrow(ui.KeyLeft); got != "00:10:00" {
-			t.Fatalf("Left arrow after click-focus sought %q on the 20:00 track, want 00:10:00", got)
+		if got := seekByArrow(ui.KeyLeft); got != wantMid {
+			t.Fatalf("Left arrow after click-focus sought %q on %s, want %s", got, nextDurStr, wantMid)
 		}
 
-		// A fresh press on the 20:00 track starts a clean drag and seeks it.
+		// A fresh press on the new track starts a clean drag and seeks it.
 		to = pressCastSeekDrag(t, tt, 1.0)
 		if !a.dlnaCastSeek.dragging {
 			t.Fatal("a fresh press on the new track did not start a cast seek drag")
@@ -1089,12 +1089,12 @@ func TestPlayerBughuntCastSeekDragCancelsOnTrackAdvance(t *testing.T) {
 			n := len(fake.seekTargets)
 			fake.mu.Unlock()
 			return n > baseline && !a.player.dlnaSeekInFlight && !a.player.dlnaSeekHasPending
-		}, "the fresh drag's Seek on the 20:00 track to reach the renderer")
+		}, "the fresh drag's Seek on "+nextDurStr+" to reach the renderer")
 		fake.mu.Lock()
 		last := fake.seekTargets[len(fake.seekTargets)-1]
 		fake.mu.Unlock()
-		if last != "00:20:00" {
-			t.Fatalf("fresh drag at the far right sought %q on the new track, want 00:20:00", last)
+		if last != wantFar {
+			t.Fatalf("fresh drag at the far right sought %q on %s, want %s", last, nextDurStr, wantFar)
 		}
 		tt.ReleaseButton(to, 0)
 		tt.Frame()
@@ -1103,8 +1103,18 @@ func TestPlayerBughuntCastSeekDragCancelsOnTrackAdvance(t *testing.T) {
 		}
 	}
 
-	t.Run("companion", func(t *testing.T) { runCase(t, true) })
-	t.Run("modal", func(t *testing.T) { runCase(t, false) })
+	t.Run("companion", func(t *testing.T) {
+		runCase(t, true, "00:20:00", 20*time.Minute, "00:10:00", "00:10:12", "00:20:00")
+	})
+	t.Run("modal", func(t *testing.T) {
+		runCase(t, false, "00:20:00", 20*time.Minute, "00:10:00", "00:10:12", "00:20:00")
+	})
+	t.Run("companion_same_duration", func(t *testing.T) {
+		runCase(t, true, "00:10:00", 10*time.Minute, "00:05:00", "00:05:06", "00:10:00")
+	})
+	t.Run("modal_same_duration", func(t *testing.T) {
+		runCase(t, false, "00:10:00", 10*time.Minute, "00:05:00", "00:05:06", "00:10:00")
+	})
 }
 
 // TestPlayerBughuntVolumePopoverSeamHoverClears is the P2-2 regression: the
