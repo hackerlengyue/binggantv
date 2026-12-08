@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -593,6 +592,7 @@ type xmltvScanner struct {
 	tokBuf     []byte
 	textBuf    []byte
 	decBuf     []byte
+	entBuf     []byte
 	startRaw   []byte
 	stopRaw    []byte
 	chanIDBuf  []byte
@@ -768,8 +768,7 @@ func isValidXMLRune(r rune) bool {
 
 func decodeXMLEntity(src []byte, dst []byte) ([]byte, int, error) {
 	// src[0] == '&'
-	limit := min(len(src), 16)
-	semi := bytes.IndexByte(src[1:limit], ';')
+	semi := bytes.IndexByte(src[1:], ';')
 	if semi <= 0 {
 		return nil, 0, errors.New("XML syntax error: invalid entity reference")
 	}
@@ -790,23 +789,84 @@ func decodeXMLEntity(src []byte, dst []byte) ([]byte, int, error) {
 		if len(ent) < 2 {
 			return nil, 0, errors.New("XML syntax error: empty character reference")
 		}
-		var v uint64
-		var err error
+		var v rune
 		if ent[1] == 'x' || ent[1] == 'X' {
-			if len(ent) < 3 {
+			digits := ent[2:]
+			if len(digits) == 0 {
 				return nil, 0, errors.New("XML syntax error: empty hex character reference")
 			}
-			v, err = strconv.ParseUint(string(ent[2:]), 16, 32)
+			for _, c := range digits {
+				var d rune
+				switch {
+				case c >= '0' && c <= '9':
+					d = rune(c - '0')
+				case c >= 'a' && c <= 'f':
+					d = rune(c-'a') + 10
+				case c >= 'A' && c <= 'F':
+					d = rune(c-'A') + 10
+				default:
+					return nil, 0, errors.New("XML syntax error: invalid character reference")
+				}
+				if v <= utf8.MaxRune {
+					v = v*16 + d
+				}
+			}
 		} else {
-			v, err = strconv.ParseUint(string(ent[1:]), 10, 32)
+			digits := ent[1:]
+			for _, c := range digits {
+				if c < '0' || c > '9' {
+					return nil, 0, errors.New("XML syntax error: invalid character reference")
+				}
+				if v <= utf8.MaxRune {
+					v = v*10 + rune(c-'0')
+				}
+			}
 		}
-		if err != nil || !isValidXMLRune(rune(v)) {
+		if !isValidXMLRune(v) {
 			return nil, 0, errors.New("XML syntax error: invalid character reference")
 		}
-		return utf8.AppendRune(dst, rune(v)), consumed, nil
+		return utf8.AppendRune(dst, v), consumed, nil
 	default:
 		return nil, 0, errors.New("XML syntax error: unknown entity")
 	}
+}
+
+func (s *xmltvScanner) resetEntBuf() {
+	if cap(s.entBuf) > 4096 {
+		s.entBuf = nil
+	} else {
+		s.entBuf = s.entBuf[:0]
+	}
+}
+
+// feedPendingEntity feeds chunk into an entity reference split across buffer
+// boundaries (s.entBuf starts with '&'). It returns (decoded, adv, complete, err).
+// When complete is false, the entire chunk was absorbed into s.entBuf and the
+// caller should advance by len(chunk) and continue reading.
+func (s *xmltvScanner) feedPendingEntity(chunk []byte) ([]byte, int, bool, error) {
+	semi := bytes.IndexByte(chunk, ';')
+	if semi < 0 {
+		if bytes.IndexByte(chunk, '&') >= 0 {
+			return nil, 0, false, errors.New("XML syntax error: invalid entity reference")
+		}
+		s.entBuf = append(s.entBuf, chunk...)
+		return nil, len(chunk), false, nil
+	}
+	if bytes.IndexByte(chunk[:semi], '&') >= 0 {
+		return nil, 0, false, errors.New("XML syntax error: invalid entity reference")
+	}
+	s.entBuf = append(s.entBuf, chunk[:semi+1]...)
+	decoded, n, err := decodeXMLEntity(s.entBuf, s.decBuf[:0])
+	if err != nil || n != len(s.entBuf) {
+		s.resetEntBuf()
+		if err != nil {
+			return nil, 0, false, err
+		}
+		return nil, 0, false, errors.New("XML syntax error: invalid entity reference")
+	}
+	s.decBuf = decoded
+	s.resetEntBuf()
+	return decoded, semi + 1, true, nil
 }
 
 func decodeXMLBytes(src, dst []byte) ([]byte, error) {
@@ -1238,19 +1298,15 @@ func parseEndTagName(tag []byte) ([]byte, error) {
 func (s *xmltvScanner) skipTextUntilLT(limit int, limitErr error, rejectNonSpace bool) error {
 	consumed := 0
 	bomAllowed := rejectNonSpace
-	var carry [20]byte
-	carryLen := 0
+	s.resetEntBuf()
 	for {
 		avail := s.buf[s.pos:s.end]
 		if len(avail) == 0 {
 			if err := s.fill(); err != nil {
 				if errors.Is(err, io.EOF) {
-					if carryLen > 0 {
-						if decoded, err := decodeXMLBytes(carry[:carryLen], s.decBuf[:0]); err != nil {
-							return err
-						} else {
-							s.decBuf = decoded
-						}
+					if len(s.entBuf) > 0 {
+						s.resetEntBuf()
+						return errors.New("XML syntax error: unterminated entity reference")
 					}
 					return nil
 				}
@@ -1264,31 +1320,19 @@ func (s *xmltvScanner) skipTextUntilLT(limit int, limitErr error, rejectNonSpace
 			chunk = avail[:lt]
 		}
 		if consumed+len(chunk) > limit {
+			s.resetEntBuf()
 			return limitErr
 		}
 		if len(chunk) > 0 {
-			if carryLen > 0 {
-				take := min(len(chunk), len(carry)-carryLen)
-				copy(carry[carryLen:], chunk[:take])
-				combined := carry[:carryLen+take]
-				if bytes.IndexByte(combined, '&') >= 0 {
-					// Validate up to last complete entity.
-					if semi := bytes.IndexByte(combined, ';'); semi >= 0 {
-						decoded, err := decodeXMLBytes(combined[:semi+1], s.decBuf[:0])
-						if err != nil {
-							return err
-						}
-						s.decBuf = decoded
-						advanceChunk := semi + 1 - carryLen
-						carryLen = 0
-						if advanceChunk > 0 {
-							s.advance(advanceChunk)
-							consumed += advanceChunk
-							continue
-						}
-					}
+			if len(s.entBuf) > 0 {
+				_, adv, _, err := s.feedPendingEntity(chunk)
+				if err != nil {
+					s.resetEntBuf()
+					return err
 				}
-				carryLen = 0
+				s.advance(adv)
+				consumed += adv
+				continue
 			}
 			if rejectNonSpace {
 				check := chunk
@@ -1302,20 +1346,15 @@ func (s *xmltvScanner) skipTextUntilLT(limit int, limitErr error, rejectNonSpace
 					}
 				}
 			} else if bytes.IndexByte(chunk, '&') >= 0 {
-				// If an entity starts near the end of chunk and crosses buffer boundary,
-				// hold it in carry until next refill.
 				check := chunk
 				if lt < 0 {
 					if lastAmp := bytes.LastIndexByte(chunk, '&'); lastAmp >= 0 && bytes.IndexByte(chunk[lastAmp:], ';') < 0 {
-						tail := chunk[lastAmp:]
-						if len(tail) > 16 {
-							return errors.New("XML syntax error: invalid entity reference")
-						}
-						carryLen = copy(carry[:], tail)
+						s.entBuf = append(s.entBuf[:0], chunk[lastAmp:]...)
 						check = chunk[:lastAmp]
 					}
 				}
 				if decoded, err := decodeXMLBytes(check, s.decBuf[:0]); err != nil {
+					s.resetEntBuf()
 					return err
 				} else {
 					s.decBuf = decoded
@@ -1325,7 +1364,8 @@ func (s *xmltvScanner) skipTextUntilLT(limit int, limitErr error, rejectNonSpace
 			consumed += len(chunk)
 		}
 		if lt >= 0 {
-			if carryLen > 0 {
+			if len(s.entBuf) > 0 {
+				s.resetEntBuf()
 				return errors.New("XML syntax error: unterminated entity reference")
 			}
 			return nil
@@ -1737,13 +1777,13 @@ func (s *xmltvScanner) appendTextCapped(chunk []byte, total *int, maxBytes int) 
 // normalizing CR/CRLF, appending directly into s.textBuf with zero closure allocations.
 func (s *xmltvScanner) readDecodedTextCapped(limit int, limitErr error, total *int, maxBytes int) error {
 	consumed := 0
-	var carry [20]byte
-	carryLen := 0
+	s.resetEntBuf()
 	pendingCR := false
 	for {
 		avail := s.buf[s.pos:s.end]
 		if len(avail) == 0 {
 			if err := s.fill(); err != nil {
+				s.resetEntBuf()
 				if errors.Is(err, io.EOF) {
 					return errors.New("XML syntax error: unexpected EOF")
 				}
@@ -1757,6 +1797,7 @@ func (s *xmltvScanner) readDecodedTextCapped(limit int, limitErr error, total *i
 			chunk = avail[:lt]
 		}
 		if consumed+len(chunk) > limit {
+			s.resetEntBuf()
 			return limitErr
 		}
 		if len(chunk) > 0 {
@@ -1774,24 +1815,17 @@ func (s *xmltvScanner) readDecodedTextCapped(limit int, limitErr error, total *i
 					}
 				}
 			}
-			if carryLen > 0 {
-				take := min(len(chunk), len(carry)-carryLen)
-				copy(carry[carryLen:], chunk[:take])
-				combined := carry[:carryLen+take]
-				semi := bytes.IndexByte(combined, ';')
-				if semi <= 0 {
-					return errors.New("XML syntax error: invalid entity reference")
-				}
-				decoded, err := decodeXMLBytes(combined[:semi+1], s.decBuf[:0])
+			if len(s.entBuf) > 0 {
+				decoded, adv, complete, err := s.feedPendingEntity(chunk)
 				if err != nil {
+					s.resetEntBuf()
 					return err
 				}
-				s.decBuf = decoded
-				if err := s.appendTextCapped(decoded, total, maxBytes); err != nil {
-					return err
+				if complete {
+					if err := s.appendTextCapped(decoded, total, maxBytes); err != nil {
+						return err
+					}
 				}
-				adv := semi + 1 - carryLen
-				carryLen = 0
 				s.advance(adv)
 				consumed += adv
 				continue
@@ -1799,28 +1833,27 @@ func (s *xmltvScanner) readDecodedTextCapped(limit int, limitErr error, total *i
 			work := chunk
 			if lt < 0 {
 				if lastAmp := bytes.LastIndexByte(work, '&'); lastAmp >= 0 && bytes.IndexByte(work[lastAmp:], ';') < 0 {
-					tail := work[lastAmp:]
-					if len(tail) > 16 {
-						return errors.New("XML syntax error: invalid entity reference")
-					}
-					carryLen = copy(carry[:], tail)
+					s.entBuf = append(s.entBuf[:0], work[lastAmp:]...)
 					work = work[:lastAmp]
 				}
 			}
-			if len(work) > 0 && lt < 0 && carryLen == 0 && work[len(work)-1] == '\r' {
+			if len(work) > 0 && lt < 0 && len(s.entBuf) == 0 && work[len(work)-1] == '\r' {
 				pendingCR = true
 			}
 			if bytes.IndexByte(work, '&') < 0 && bytes.IndexByte(work, '\r') < 0 {
 				if err := s.appendTextCapped(work, total, maxBytes); err != nil {
+					s.resetEntBuf()
 					return err
 				}
 			} else {
 				decoded, err := decodeXMLBytes(work, s.decBuf[:0])
 				if err != nil {
+					s.resetEntBuf()
 					return err
 				}
 				s.decBuf = decoded
 				if err := s.appendTextCapped(decoded, total, maxBytes); err != nil {
+					s.resetEntBuf()
 					return err
 				}
 			}
@@ -1828,7 +1861,8 @@ func (s *xmltvScanner) readDecodedTextCapped(limit int, limitErr error, total *i
 			consumed += len(chunk)
 		}
 		if lt >= 0 {
-			if carryLen > 0 {
+			if len(s.entBuf) > 0 {
+				s.resetEntBuf()
 				return errors.New("XML syntax error: unterminated entity reference")
 			}
 			return nil
@@ -1840,13 +1874,13 @@ func (s *xmltvScanner) readDecodedTextCapped(limit int, limitErr error, total *i
 // normalizing CR/CRLF, invoking cb on each decoded slice while bounding raw bytes by limit.
 func (s *xmltvScanner) readDecodedTextChunks(limit int, limitErr error, cb func([]byte) error) error {
 	consumed := 0
-	var carry [20]byte
-	carryLen := 0
+	s.resetEntBuf()
 	pendingCR := false
 	for {
 		avail := s.buf[s.pos:s.end]
 		if len(avail) == 0 {
 			if err := s.fill(); err != nil {
+				s.resetEntBuf()
 				if errors.Is(err, io.EOF) {
 					return errors.New("XML syntax error: unexpected EOF")
 				}
@@ -1860,6 +1894,7 @@ func (s *xmltvScanner) readDecodedTextChunks(limit int, limitErr error, cb func(
 			chunk = avail[:lt]
 		}
 		if consumed+len(chunk) > limit {
+			s.resetEntBuf()
 			return limitErr
 		}
 		if len(chunk) > 0 {
@@ -1877,24 +1912,17 @@ func (s *xmltvScanner) readDecodedTextChunks(limit int, limitErr error, cb func(
 					}
 				}
 			}
-			if carryLen > 0 {
-				take := min(len(chunk), len(carry)-carryLen)
-				copy(carry[carryLen:], chunk[:take])
-				combined := carry[:carryLen+take]
-				semi := bytes.IndexByte(combined, ';')
-				if semi <= 0 {
-					return errors.New("XML syntax error: invalid entity reference")
-				}
-				decoded, err := decodeXMLBytes(combined[:semi+1], s.decBuf[:0])
+			if len(s.entBuf) > 0 {
+				decoded, adv, complete, err := s.feedPendingEntity(chunk)
 				if err != nil {
+					s.resetEntBuf()
 					return err
 				}
-				s.decBuf = decoded
-				if err := cb(decoded); err != nil {
-					return err
+				if complete {
+					if err := cb(decoded); err != nil {
+						return err
+					}
 				}
-				adv := semi + 1 - carryLen
-				carryLen = 0
 				s.advance(adv)
 				consumed += adv
 				continue
@@ -1902,28 +1930,27 @@ func (s *xmltvScanner) readDecodedTextChunks(limit int, limitErr error, cb func(
 			work := chunk
 			if lt < 0 {
 				if lastAmp := bytes.LastIndexByte(work, '&'); lastAmp >= 0 && bytes.IndexByte(work[lastAmp:], ';') < 0 {
-					tail := work[lastAmp:]
-					if len(tail) > 16 {
-						return errors.New("XML syntax error: invalid entity reference")
-					}
-					carryLen = copy(carry[:], tail)
+					s.entBuf = append(s.entBuf[:0], work[lastAmp:]...)
 					work = work[:lastAmp]
 				}
 			}
-			if len(work) > 0 && lt < 0 && carryLen == 0 && work[len(work)-1] == '\r' {
+			if len(work) > 0 && lt < 0 && len(s.entBuf) == 0 && work[len(work)-1] == '\r' {
 				pendingCR = true
 			}
 			if bytes.IndexByte(work, '&') < 0 && bytes.IndexByte(work, '\r') < 0 {
 				if err := cb(work); err != nil {
+					s.resetEntBuf()
 					return err
 				}
 			} else {
 				decoded, err := decodeXMLBytes(work, s.decBuf[:0])
 				if err != nil {
+					s.resetEntBuf()
 					return err
 				}
 				s.decBuf = decoded
 				if err := cb(decoded); err != nil {
+					s.resetEntBuf()
 					return err
 				}
 			}
@@ -1931,7 +1958,8 @@ func (s *xmltvScanner) readDecodedTextChunks(limit int, limitErr error, cb func(
 			consumed += len(chunk)
 		}
 		if lt >= 0 {
-			if carryLen > 0 {
+			if len(s.entBuf) > 0 {
+				s.resetEntBuf()
 				return errors.New("XML syntax error: unterminated entity reference")
 			}
 			return nil

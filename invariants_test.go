@@ -609,5 +609,91 @@ func TestProperty_RootUISignalsAndFavoriteLookupInvariants(t *testing.T) {
 			t.Fatalf("trial %d: isChannelFavorited=%t want=%t (cfgType=%s headers=%v)", trial, got, want, cfg.Type, cfg.Headers)
 		}
 	}
+
+	// Property 3: catalog signal projection stays reactive for media mode, filters,
+	// cold-start hydration, and in-place proxy stripping on recentPlayed.
+	cfgHyd := &model.Config{
+		ID:       "cfg-hyd-1",
+		Title:    "Hydration",
+		Type:     model.ConfigTypeXtream,
+		Channels: nil,
+		Rev:      5,
+	}
+	rpCh := model.Channel{
+		model.KeyName:          "Recent 1",
+		model.KeyURL:           "https://stream.example.test/recent.m3u8",
+		model.KeySourceProxyID: "proxy-del-1",
+	}
+	catApp := &app{
+		settings:       uiSettings{language: "简体中文"},
+		configs:        []*model.Config{cfgHyd},
+		activeConfigID: cfgHyd.ID,
+		configRevs:     map[string]uint64{cfgHyd.ID: 1},
+		channelsLoaded: map[string]bool{},
+		recentPlayed:   []model.RecentlyPlay{{Key: rpCh.RecomputeKey(), ConfigID: cfgHyd.ID, Channel: rpCh}},
+		userProxies:    []model.UserProxy{{ID: "proxy-del-1", Name: "Del", Type: "HTTP", Host: "127.0.0.1", Port: "7890"}},
+	}
+	var catWin *windowSignals
+	recentNotifies := 0
+	ui.NewTester(func() {
+		catWin = &windowSignals{alive: true}
+		catApp.seedMainSignals(catWin)
+		ui.Watch(func() string {
+			recs := catWin.catalog.recentPlayed.Get()
+			if len(recs) == 0 {
+				return ""
+			}
+			return recs[0].Channel[model.KeySourceProxyID]
+		}, func(_, _ string) {
+			recentNotifies++
+		})
+	}, 320, 240)
+	recentNotifies = 0
+
+	// Cold-start hydration at same Rev must bump configsViewRev and notify catalog.
+	revBeforeHyd := catApp.configsViewRev
+	fresh := &model.Config{
+		ID:           cfgHyd.ID,
+		Rev:          5,
+		Channels:     []model.Channel{{model.KeyName: "Ch1", model.KeyURL: "https://example.test/1.m3u8"}},
+		ChannelCount: 1,
+		CategoryList: []string{"News"},
+	}
+	catApp.installConfigChannels(cfgHyd.ID, 5, fresh)
+	if catApp.configsViewRev <= revBeforeHyd {
+		t.Fatalf("installConfigChannels did not bump configsViewRev (%d -> %d)", revBeforeHyd, catApp.configsViewRev)
+	}
+
+	// Switching Live -> VOD -> Live updates homeMediaMode without needing slice clone.
+	catApp.vodCacheEntryFor(cfgHyd).loaded = true
+	catApp.setHomeMediaMode(cfgHyd, homeModeVOD)
+	catApp.projectMainCatalog(catWin)
+	if got := catWin.catalog.homeMediaMode.Peek(); got != homeModeVOD {
+		t.Fatalf("homeMediaMode after VOD switch = %d, want %d", got, homeModeVOD)
+	}
+	catApp.setHomeMediaMode(cfgHyd, homeModeLive)
+	catApp.projectMainCatalog(catWin)
+	if got := catWin.catalog.homeMediaMode.Peek(); got != homeModeLive {
+		t.Fatalf("homeMediaMode after Live switch = %d, want %d", got, homeModeLive)
+	}
+
+	// Group filter switches update projected signals on changeCatalog.
+	catApp.selectedFilter = "News"
+	catApp.favGroupFilter = "FavoritesGrp"
+	catApp.projectMainCatalog(catWin)
+	if catWin.catalog.selectedFilter.Peek() != "News" || catWin.catalog.favGroupFilter.Peek() != "FavoritesGrp" {
+		t.Fatalf("filter signals stale: selectedFilter=%q favGroupFilter=%q",
+			catWin.catalog.selectedFilter.Peek(), catWin.catalog.favGroupFilter.Peek())
+	}
+
+	// In-place proxy stripping on recentPlayed must bump recentPlayedRev and notify signal.
+	catApp.applyDeletedProxy("proxy-del-1", nil, nil)
+	catApp.projectMainCatalog(catWin)
+	if recentNotifies == 0 {
+		t.Fatal("applyDeletedProxy in-place recentPlayed scrub did not notify w.catalog.recentPlayed")
+	}
+	if got := catWin.catalog.recentPlayed.Peek()[0].Channel[model.KeySourceProxyID]; got != "" {
+		t.Fatalf("projected recentPlayed still holds deleted proxy ID %q", got)
+	}
 	_ = time.Second
 }

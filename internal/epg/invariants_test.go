@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/ulikunitz/xz"
@@ -240,6 +241,65 @@ func TestInvariant_XZBudgetCapAndNestedMagicRejection(t *testing.T) {
 		}
 		if !errors.Is(err, errMultipleXZLayers) {
 			t.Fatalf("expected errMultipleXZLayers for nested XZ payload, got %v", err)
+		}
+	})
+}
+
+func TestInvariant_XMLTVEntityParsingAndLargeFeedNoFallback(t *testing.T) {
+	t.Run("leading_zero_char_refs_and_one_byte_reads", func(t *testing.T) {
+		raw := `<?xml version="1.0" encoding="UTF-8"?>` +
+			`<tv>` +
+			`<channel id="ch&amp;1"><display-name>Alpha &amp; &#00000000000000000066; &#x000000000000000043;</display-name></channel>` +
+			`<programme start="20260401000000 +0000" stop="20260401010000 +0000" channel="ch&amp;1">` +
+			`<title>News &amp; &#00000000000000000065;&#x000000000000000042;</title>` +
+			`<sub-title>Ignored &amp; &#00000000000000000067; text</sub-title>` +
+			`<desc>Line &lt;1&gt; &quot;ok&quot; &apos;yes&apos; &#00000000000000000090;</desc>` +
+			`</programme>` +
+			`</tv>`
+		// iotest.OneByteReader forces every single byte of every entity to cross a chunk boundary.
+		g, err := ParseXMLTV(iotest.OneByteReader(strings.NewReader(raw)))
+		if err != nil {
+			t.Fatalf("ParseXMLTV failed on valid 1-byte-chunked entities: %v", err)
+		}
+		progs := g.ProgramsByChannel["ch&1"]
+		if len(progs) != 1 {
+			t.Fatalf("got %d programmes, want 1", len(progs))
+		}
+		if progs[0].Title != "News & AB" {
+			t.Fatalf("title = %q, want %q", progs[0].Title, "News & AB")
+		}
+		if progs[0].Desc != `Line <1> "ok" 'yes' Z` {
+			t.Fatalf("desc = %q, want %q", progs[0].Desc, `Line <1> "ok" 'yes' Z`)
+		}
+	})
+
+	t.Run("large_over_16MiB_valid_feed_with_entities_succeeds_in_strict_pass", func(t *testing.T) {
+		// Stream a >16.5 MiB valid XMLTV feed (above the 16 MiB lenient fallback cap)
+		// containing leading-zero numeric entities and &amp; across 32 KiB buffer boundaries.
+		const targetBytes = maxLenientXMLTVBytes + (512 << 10)
+		pad := strings.Repeat("x", 900)
+		item := `<programme start="20260401000000 +0000" stop="20260401010000 +0000" channel="c1">` +
+			`<title>Show &amp; &#00000000000000000065;</title>` +
+			`<sub-title>` + pad + ` &amp; &#x000000000000000042;</sub-title>` +
+			`</programme>` + "\n"
+		reps := targetBytes/len(item) + 1
+		pr, pw := io.Pipe()
+		go func() {
+			defer pw.Close()
+			_, _ = io.WriteString(pw, `<?xml version="1.0" encoding="UTF-8"?><tv><channel id="c1"><display-name>C &amp; &#00000000000000000049;</display-name></channel>`+"\n")
+			for range reps {
+				if _, err := io.WriteString(pw, item); err != nil {
+					return
+				}
+			}
+			_, _ = io.WriteString(pw, "</tv>\n")
+		}()
+		g, err := ParseXMLTV(pr)
+		if err != nil {
+			t.Fatalf("valid >16 MiB XMLTV feed with entities failed strict pass: %v", err)
+		}
+		if got := len(g.ProgramsByChannel["c1"]); got != reps {
+			t.Fatalf("programmes = %d, want %d", got, reps)
 		}
 	})
 }

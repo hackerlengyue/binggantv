@@ -140,6 +140,8 @@ type catalogSignals struct {
 	configsEditMode     *ui.Signal[bool]
 	showArchivedConfigs *ui.Signal[bool]
 	batchSelectMode     *ui.Signal[bool]
+	homeMediaMode       *ui.Signal[int]
+	homeMediaBusy       *ui.Signal[bool]
 	configsRev          *ui.Signal[uint64]
 	activeConfigRev     *ui.Signal[uint64]
 	favoritesRev        *ui.Signal[uint64]

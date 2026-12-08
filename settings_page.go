@@ -3499,6 +3499,7 @@ func (a *app) applySettingsEdit(st *settingsState, prev uiSettings, prevCollapse
 			a.reloadRecentlyPlayedForLimit(limit)
 		} else if len(a.recentPlayed) > limit {
 			a.recentPlayed = a.recentPlayed[:limit]
+			a.recentPlayedRev++
 		}
 	}
 	if a.previewMgr != nil && (a.settings.previewConcurrency != prev.previewConcurrency || a.settings.previewTimeout != prev.previewTimeout) {
@@ -4075,6 +4076,7 @@ func (a *app) reloadRecentlyPlayedForLimit(limit int) {
 	defer finish()
 	if rec, err := a.store.ListRecentlyPlayed(limit); err == nil {
 		a.recentPlayed = rec
+		a.recentPlayedRev++
 	}
 }
 
@@ -4512,9 +4514,11 @@ func (a *app) performResetSettings() {
 	if limit := max(1, int(a.settings.recentlyMax)); a.store != nil && a.settings.recentlyMax > prevRecentlyMax {
 		if rec, err := a.store.ListRecentlyPlayed(limit); err == nil {
 			a.recentPlayed = rec
+			a.recentPlayedRev++
 		}
 	} else if len(a.recentPlayed) > limit {
 		a.recentPlayed = a.recentPlayed[:limit]
+		a.recentPlayedRev++
 	}
 	a.playerExtra().volumePersistDirty = false
 	a.syncSubtitleTranslator()
@@ -4997,6 +5001,7 @@ func (a *app) applyRestoredBackupStateWithSelection(mode store.BackupRestoreMode
 		}
 		if limit := max(1, int(a.settings.recentlyMax)); len(a.recentPlayed) > limit {
 			a.recentPlayed = a.recentPlayed[:limit]
+			a.recentPlayedRev++
 		}
 		a.playerExtra().volumePersistDirty = false
 		a.player.applyPreferences(a.settings)
@@ -7681,11 +7686,16 @@ func (a *app) applyDeletedProxy(id string, updatedRevs map[string]int64, loaded 
 	if favChanged {
 		a.favoritesRev++
 	}
+	recentChanged := false
 	for i := range a.recentPlayed {
 		cp := a.recentPlayed[i].Channel.Clone()
 		if store.StripChannelProxyID(cp, id) {
 			a.recentPlayed[i].Channel = cp
+			recentChanged = true
 		}
+	}
+	if recentChanged {
+		a.recentPlayedRev++
 	}
 	a.scrubLiveProxyIDs(func(proxyID string) bool { return proxyID == id })
 	if a.proxyTestGen == nil {

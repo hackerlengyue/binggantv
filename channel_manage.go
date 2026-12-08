@@ -3384,6 +3384,7 @@ func (a *app) recordRecentlyPlayed(cfgID string, ch model.Channel) {
 		if err := db.RecordRecentlyPlayed(cfgID, ch, maxCount); err == nil {
 			if list, listErr := db.ListRecentlyPlayed(maxCount); listErr == nil {
 				a.recentPlayed = list
+				a.recentPlayedRev++
 				a.publishUI(changeCatalog)
 				return
 			}
@@ -3400,6 +3401,7 @@ func (a *app) recordRecentlyPlayed(cfgID string, ch model.Channel) {
 	if len(a.recentPlayed) > maxCount {
 		a.recentPlayed = a.recentPlayed[:maxCount]
 	}
+	a.recentPlayedRev++
 	a.publishUI(changeCatalog)
 }
 

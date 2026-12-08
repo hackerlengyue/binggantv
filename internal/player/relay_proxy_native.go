@@ -483,7 +483,15 @@ func (c *preOpenCachedResponse) finish(s *Session, tok string, captureStatus int
 	c.finished = true
 	if s.stopped {
 		shouldClose = true
-	} else if (c.err != nil || (c.invalidatedByDirective && !c.isParked)) && s.preOpenCache != nil && s.preOpenCache[tok] == c {
+	} else if c.invalidatedByDirective && !c.isParked {
+		// An LL-HLS delivery directive already fetched a fresher manifest while
+		// this probe was in flight; mark non-reusable and evict so neither
+		// waiting probes nor subsequent plain GETs can regress in sequence.
+		c.err = errPreOpenNotReusable
+		if s.preOpenCache != nil && s.preOpenCache[tok] == c {
+			delete(s.preOpenCache, tok)
+		}
+	} else if c.err != nil && s.preOpenCache != nil && s.preOpenCache[tok] == c {
 		delete(s.preOpenCache, tok)
 	}
 	s.mu.Unlock()
@@ -601,7 +609,11 @@ func (s *Session) claimPreOpenInFlight(tok string, query url.Values, rawQuery st
 		s.preOpenCache = make(map[string]*preOpenCachedResponse, 2)
 	}
 	if existing := s.preOpenCache[tok]; existing != nil {
-		return existing, false
+		if existing.invalidatedByDirective && !existing.isParked {
+			delete(s.preOpenCache, tok)
+		} else {
+			return existing, false
+		}
 	}
 	entry := &preOpenCachedResponse{
 		ready:          make(chan struct{}),
@@ -632,12 +644,25 @@ func (s *Session) retirePreOpenManifestCached(tok string) {
 	s.mu.Unlock()
 }
 
+func (s *Session) isPreOpenManifestInvalidated(c *preOpenCachedResponse) bool {
+	if s == nil || c == nil {
+		return false
+	}
+	s.mu.Lock()
+	invalidated := c.invalidatedByDirective && !c.isParked
+	s.mu.Unlock()
+	return invalidated
+}
+
 func (s *Session) peekPreOpenCached(tok string) *preOpenCachedResponse {
 	if s == nil || tok == "" {
 		return nil
 	}
 	s.mu.Lock()
 	entry := s.preOpenCache[tok]
+	if entry != nil && entry.invalidatedByDirective && !entry.isParked {
+		entry = nil
+	}
 	s.mu.Unlock()
 	return entry
 }
@@ -803,7 +828,7 @@ func (s *Session) servePreOpenCached(w http.ResponseWriter, req *http.Request, t
 		}
 		var allowed bool
 		s.mu.Lock()
-		if s.preOpenCache != nil && s.preOpenCache[tok] == cached {
+		if s.preOpenCache != nil && s.preOpenCache[tok] == cached && !cached.invalidatedByDirective {
 			allowed = true
 			if isBoundedProbeRange && cached.manifestUse == 0 {
 				cached.manifestUse++

@@ -1838,8 +1838,8 @@ func (a *app) installConfigChannels(id string, rev int64, fresh *model.Config) {
 	} else {
 		fresh.Selected = cfg.Selected
 		*cfg = *fresh
-		a.bumpConfigRev(id)
 	}
+	a.bumpConfigRev(id)
 	a.markConfigChannelsLoaded(id)
 	extra := a.pagesExtra()
 	extra.searchProj = pagesSearchProjection{}
@@ -1959,6 +1959,12 @@ func (a *app) ensureCatalogSignals(w *windowSignals) {
 	if c.showArchivedConfigs == nil {
 		c.showArchivedConfigs = ui.NewSignal(a.showArchivedConfigs)
 	}
+	if c.homeMediaMode == nil {
+		c.homeMediaMode = ui.NewSignal(a.homeMediaModeForActive())
+	}
+	if c.homeMediaBusy == nil {
+		c.homeMediaBusy = ui.NewSignal(a.vodSeriesBusy(a.activeConfig()))
+	}
 	if c.batchSelected == nil {
 		keys := make([]string, 0, len(a.batchSelected))
 		for key := range a.batchSelected {
@@ -1999,6 +2005,8 @@ func (a *app) syncCatalogSignals(w *windowSignals) {
 	pagesSyncSignal(c.batchSelectMode, a.batchSelectMode)
 	pagesSyncSignal(c.configsEditMode, a.configsEditMode)
 	pagesSyncSignal(c.showArchivedConfigs, a.showArchivedConfigs)
+	pagesSyncSignal(c.homeMediaMode, a.homeMediaModeForActive())
+	pagesSyncSignal(c.homeMediaBusy, a.vodSeriesBusy(a.activeConfig()))
 	c.syncConfigs(a.configs, a.configsViewRev, false)
 	c.syncFavorites(a.favorites, a.favoritesRev, false)
 	c.syncRecentPlayed(a.recentPlayed, a.recentPlayedRev, false)
@@ -2469,6 +2477,7 @@ func (a *app) clearRecentlyPlayed() {
 		}
 	}
 	a.recentPlayed = nil
+	a.recentPlayedRev++
 	a.noteLaunchIntent()
 	a.setNotice(a.locText("已清空最近播放记录"), false)
 	a.publishUI(changeCatalog)
@@ -5707,6 +5716,7 @@ func (a *app) deleteRecentlyPlayedItem(key string) error {
 		if !a.storeRestorePending.Load() && a.storeEpoch.Load() == epoch {
 			if rec, reloadErr := a.store.ListRecentlyPlayed(maxRec); reloadErr == nil {
 				a.recentPlayed = rec
+				a.recentPlayedRev++
 				reloaded = true
 			}
 		}
@@ -5720,6 +5730,7 @@ func (a *app) deleteRecentlyPlayedItem(key string) error {
 			next = append(next, r)
 		}
 		a.recentPlayed = next
+		a.recentPlayedRev++
 	}
 	a.noteLaunchIntent()
 	a.setNotice(a.locText("已移除最近播放记录"), false)

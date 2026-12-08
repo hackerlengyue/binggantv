@@ -1001,6 +1001,70 @@ func TestPreOpenCacheBypassesLLHLSDirectivesAndDifferingQuery(t *testing.T) {
 	}
 }
 
+func TestPreOpenInFlightProbeDoesNotRegressAfterConcurrentLLHLSDirective(t *testing.T) {
+	probeEntered := make(chan struct{})
+	releaseProbe := make(chan struct{})
+	var hits atomic.Int32
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seq := int(hits.Add(1))
+		if seq == 1 {
+			close(probeEntered)
+			<-releaseProbe
+		}
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		fmt.Fprintf(w, "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:%d\n#EXTINF:2.0,\nseg-%d.ts\n", seq, seq)
+	}))
+	t.Cleanup(origin.Close)
+
+	relay := NewRelayServer(false)
+	defer relay.Close()
+
+	sess, err := relay.StartNativeProxySession(t.Context(), SessionRequest{
+		URL:                origin.URL + "/live/ll.m3u8",
+		DisableSystemProxy: true,
+		HTTPClient:         origin.Client(),
+	})
+	if err != nil {
+		t.Fatalf("StartNativeProxySession: %v", err)
+	}
+	defer sess.Stop()
+
+	client := origin.Client()
+	sess.BeginPreOpenProbe()
+
+	type probeRes struct {
+		body []byte
+	}
+	probeDone := make(chan probeRes, 1)
+	go func() {
+		_, b := nativeProxyGet(t, client, sess.LocalURL)
+		probeDone <- probeRes{body: b}
+	}()
+
+	<-probeEntered
+
+	// While the initial pre-open probe is still in flight at seq 1, an LL-HLS
+	// directive request arrives and returns seq 2.
+	_, dirBody := nativeProxyGet(t, client, sess.LocalURL+"&_HLS_msn=2")
+	if !strings.Contains(string(dirBody), "#EXT-X-MEDIA-SEQUENCE:2\n") {
+		t.Fatalf("LL-HLS directive request did not return seq 2:\n%s", dirBody)
+	}
+
+	// Release the in-flight seq 1 probe response. Neither the waiting probe
+	// request nor a subsequent plain GET may regress to seq 1.
+	close(releaseProbe)
+	res := <-probeDone
+	if strings.Contains(string(res.body), "#EXT-X-MEDIA-SEQUENCE:1\n") {
+		t.Fatalf("in-flight pre-open probe regressed to stale seq 1 after LL-HLS seq 2:\n%s", res.body)
+	}
+	sess.EndPreOpenProbe()
+
+	_, plainBody := nativeProxyGet(t, client, sess.LocalURL)
+	if strings.Contains(string(plainBody), "#EXT-X-MEDIA-SEQUENCE:1\n") {
+		t.Fatalf("post-probe plain reload regressed to stale seq 1:\n%s", plainBody)
+	}
+}
+
 type benchFixedChunkBody struct {
 	remaining int64
 }

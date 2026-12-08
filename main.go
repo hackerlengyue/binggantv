@@ -4888,6 +4888,7 @@ func (a *app) reloadFromStore() {
 	}
 	if rec, err := a.store.ListRecentlyPlayed(maxRec); err == nil {
 		a.recentPlayed = rec
+		a.recentPlayedRev++
 	} else if firstErr == nil {
 		firstErr = err
 	}
@@ -9348,6 +9349,8 @@ func (a *app) seedMainSignals(w *windowSignals) {
 	cfg.configsEditMode = ui.NewSignal(a.configsEditMode)
 	cfg.showArchivedConfigs = ui.NewSignal(a.showArchivedConfigs)
 	cfg.batchSelectMode = ui.NewSignal(a.batchSelectMode)
+	cfg.homeMediaMode = ui.NewSignal(a.homeMediaModeForActive())
+	cfg.homeMediaBusy = ui.NewSignal(a.vodSeriesBusy(a.activeConfig()))
 	cfg.configsRev = ui.NewSignal(a.configsViewRev)
 	cfg.activeConfigRev = ui.NewSignal(a.configRevs[a.activeConfigID])
 	cfg.favoritesRev = ui.NewSignal(a.favoritesRev)
@@ -9423,6 +9426,7 @@ func (a *app) projectMainCatalog(w *windowSignals) {
 	cfg.syncFavorites(a.favorites, a.favoritesRev, true)
 	cfg.favoritesRev.Set(a.favoritesRev)
 	cfg.syncRecentPlayed(a.recentPlayed, a.recentPlayedRev, true)
+	cfg.selectedFilter.Set(a.selectedFilter)
 	cfg.searchQuery.Set(a.searchQuery)
 	cfg.favSearchQuery.Set(a.favSearchQuery)
 	cfg.favGroupFilter.Set(a.favGroupFilter)
@@ -9435,6 +9439,8 @@ func (a *app) projectMainCatalog(w *windowSignals) {
 	cfg.batchSelectMode.Set(a.batchSelectMode)
 	cfg.configsEditMode.Set(a.configsEditMode)
 	cfg.showArchivedConfigs.Set(a.showArchivedConfigs)
+	cfg.homeMediaMode.Set(a.homeMediaModeForActive())
+	cfg.homeMediaBusy.Set(a.vodSeriesBusy(a.activeConfig()))
 	if len(a.batchSelected) > 0 || cfg.batchSelected.Len() > 0 {
 		sync := make(map[string]bool, len(a.batchSelected))
 		for id, on := range a.batchSelected {
@@ -10021,6 +10027,14 @@ type homeToolbarKey struct {
 	busy  bool
 }
 
+func (a *app) homeMediaModeForActive() int {
+	cfg := a.activeConfig()
+	if a.isVODOrSeriesMode(cfg) {
+		return a.vodSeries().activeTab
+	}
+	return homeModeLive
+}
+
 func (a *app) renderHomeHeader(w *windowSignals, shell *mainShell, tr func(string) string) {
 	ui.Column().Style(s.Grow(1), s.Shrink(1), s.MinWidth(64), s.Gap(1)).Children(func() {
 		ui.Text(func() string {
@@ -10029,8 +10043,9 @@ func (a *app) renderHomeHeader(w *windowSignals, shell *mainShell, tr func(strin
 			}
 			return tr("频道列表")
 		}).Style(s.FontSize(14), s.FontWeight(600), mainTextColor(func(tk *theme.Tokens) s.Color { return tk.TextHeading }), s.SingleLine(true))
-		ui.Show(func() bool { return !a.isVODOrSeriesMode(projectedActiveConfig(w)) }, func() {
+		ui.Show(func() bool { return w.catalog.homeMediaMode.Get() == homeModeLive }, func() {
 			ui.Text(func() string {
+				_ = w.catalog.activeConfigRev.Get()
 				if cfg := projectedActiveConfig(w); cfg != nil {
 					return fmt.Sprintf(tr("共%d个频道"), cfg.ChannelCount)
 				}
@@ -10039,24 +10054,14 @@ func (a *app) renderHomeHeader(w *windowSignals, shell *mainShell, tr func(strin
 		})
 	})
 	a.renderBusyIndicator(w, shell, tr)
-	// The media mode and its loading state publish through changeCatalog; the
-	// memo keeps the remount to real mode/load transitions, so typing in the
-	// toolbar's search field never remounts it.
+	// The media mode and its loading state are projected into scalar signals so
+	// switching Live/VOD/Series or finishing a catalog load remounts the toolbar
+	// without forcing a slice clone on unrelated catalog publishes.
 	key := ui.NewMemo(func() homeToolbarKey {
 		cfgID := w.catalog.activeConfigID.Get()
-		// The catalog's own projection re-notifies on every changeCatalog
-		// publication (including a Live/VOD/Series switch and loader progress);
-		// the memo's value only changes when the mode or its busy state does.
-		_ = w.catalog.configs.Get()
-		cfg := a.findConfigByID(cfgID)
-		if cfg != nil && cfg.Archive {
-			cfg = nil
-		}
-		mode := homeModeLive
-		if a.isVODOrSeriesMode(cfg) {
-			mode = a.vodSeries().activeTab
-		}
-		return homeToolbarKey{cfgID: cfgID, mode: mode, busy: a.vodSeriesBusy(cfg)}
+		mode := w.catalog.homeMediaMode.Get()
+		busy := w.catalog.homeMediaBusy.Get()
+		return homeToolbarKey{cfgID: cfgID, mode: mode, busy: busy}
 	})
 	ui.DynamicOn(key.Get, func(homeToolbarKey) {
 		a.renderHomeToolbar(w, shell, tr)
@@ -10419,9 +10424,13 @@ func (a *app) renderHomeGroupPopover(w *windowSignals, shell *mainShell, cfg *mo
 	// The trigger label follows the catalog: a config edit, refresh, or group
 	// change re-reads the (cached) filter stats without remounting the button.
 	curFilterLabel := func() string {
+		sel := w.catalog.selectedFilter.Get()
+		_ = w.catalog.activeConfigRev.Get()
+		_ = w.catalog.homeMediaMode.Get()
+		_ = w.catalog.homeMediaBusy.Get()
 		_ = w.catalog.configs.Get()
 		stats := a.effectiveHomeToolbarFilterStats(cfg)
-		if label, ok := stats.groupLabels[a.selectedFilter]; ok {
+		if label, ok := stats.groupLabels[sel]; ok {
 			return label
 		}
 		return allLabel
@@ -10512,6 +10521,10 @@ func (a *app) renderHomeGroupPopover(w *windowSignals, shell *mainShell, cfg *mo
 			// stealing its focus. The catalog read keeps group counts fresh.
 			ui.Dynamic(func() {
 				q := pop.queryS.Get()
+				_ = w.catalog.selectedFilter.Get()
+				_ = w.catalog.activeConfigRev.Get()
+				_ = w.catalog.homeMediaMode.Get()
+				_ = w.catalog.homeMediaBusy.Get()
 				_ = w.catalog.configs.Get()
 				stats := a.effectiveHomeToolbarFilterStats(cfg)
 				list := matches(stats, q)
@@ -10700,10 +10713,8 @@ func (a *app) renderFavoritesGroupPopover(w *windowSignals, shell *mainShell, tr
 	// The trigger label follows the favorites projection, so adding, removing,
 	// or regrouping a favorite updates the button in place.
 	curLabel := func() string {
-		// The catalog projection re-notifies on every changeCatalog publication,
-		// including the group filter switch itself.
 		_ = w.catalog.favorites.Get()
-		switch a.favGroupFilter {
+		switch w.catalog.favGroupFilter.Get() {
 		case "":
 			return allLabel
 		case favGroupUngroupedFilter:
@@ -10775,6 +10786,7 @@ func (a *app) renderFavoritesGroupPopover(w *windowSignals, shell *mainShell, tr
 			// it, so typing filters the list without remounting the input.
 			ui.Dynamic(func() {
 				q := pop.queryS.Get()
+				_ = w.catalog.favGroupFilter.Get()
 				_ = w.catalog.favorites.Get()
 				opts, activeValid := a.favoriteGroupOptions()
 				if !activeValid {

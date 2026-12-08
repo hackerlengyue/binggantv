@@ -4956,14 +4956,22 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 		if isOwner || inFlight.matchesRequestQuery(query, req.URL.RawQuery) {
 			select {
 			case <-inFlight.ready:
+				if sess.isPreOpenManifestInvalidated(inFlight) {
+					// A concurrent LL-HLS delivery directive already returned a newer
+					// playlist while this probe was in flight; fall through to fetch
+					// fresh instead of regressing to the stale probed sequence.
+					break
+				}
 				sess.writePreOpenProbeResult(w, inFlight)
+				return
 			case <-req.Context().Done():
 				// Probe timed out (e.g. 1.5s). Release the probe handler while the
 				// session-owned upstream fetch continues so playback can take it over.
+				return
 			}
-			return
+		} else {
+			sess.retirePreOpenManifestCached(tok)
 		}
-		sess.retirePreOpenManifestCached(tok)
 	}
 	if !dashScoped && !headOnly && req.Method == http.MethodGet {
 		if hasDeliveryDirectives {
