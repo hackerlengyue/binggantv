@@ -1018,9 +1018,18 @@ func TestShortcutCrossPlatformCmdCtrlAliasingAndSuperCapture(t *testing.T) {
 }
 
 func TestShortcutRegistryCtrlCmdConflictSymmetryWithBackup(t *testing.T) {
+	// The backup validator is host-independent: it treats "ctrl+…" and "cmd+…"
+	// as the same chord so a backup restored on Windows/Linux never produces
+	// duplicate keys. Run the registry under Windows/Linux semantics (where
+	// ui.Cmd == ui.Ctrl) so the same collapse applies; macOS keeps ⌃ and ⌘
+	// distinct, which TestShortcutDarwinKeepsCtrlAndCmdDistinct covers.
+	origOS := shortcutRuntimeOS
+	shortcutRuntimeOS = func() string { return "windows" }
+	t.Cleanup(func() { shortcutRuntimeOS = origOS })
+
 	// 1. SetBinding must report an intra-scope conflict for Ctrl+F against
-	// main.focus_search's default Cmd+F (even on macOS where ui.Cmd != ui.Ctrl)
-	// so persisted overrides can never fail ValidateBackupShortcutsSetting.
+	// main.focus_search's default Cmd+F so persisted overrides can never fail
+	// ValidateBackupShortcutsSetting.
 	reg := newShortcutRegistry()
 	err := reg.SetBinding("main.refresh", ShortcutBinding{Mods: ui.Ctrl, Key: ui.KeyF})
 	var conflictErr *ShortcutConflictError
@@ -1092,6 +1101,478 @@ func TestShortcutRegistryCtrlCmdConflictSymmetryWithBackup(t *testing.T) {
 	}
 	if got := loaded.BindingFor("main.refresh").String(); got != "cmd+r" {
 		t.Fatalf("colliding ctrl+f override should be skipped on load, got main.refresh=%q", got)
+	}
+}
+
+// TestShortcutDarwinKeepsCtrlAndCmdDistinct pins macOS modifier semantics:
+// ⌃F and ⌘F are different chords, so they never conflict, and resolving a
+// conflict must never unbind the default ⌘F action.
+func TestShortcutDarwinKeepsCtrlAndCmdDistinct(t *testing.T) {
+	if ui.Cmd == ui.Ctrl {
+		t.Skip("Cmd and Ctrl share a modifier bit on this platform")
+	}
+	ctrlF := ShortcutBinding{Mods: ui.Ctrl, Key: ui.KeyF}
+	cmdF := ShortcutBinding{Mods: ui.Cmd, Key: ui.KeyF}
+	if got := ctrlF.String(); got != "ctrl+f" {
+		t.Fatalf("Ctrl+F String() = %q, want ctrl+f", got)
+	}
+	if got := cmdF.String(); got != "cmd+f" {
+		t.Fatalf("Cmd+F String() = %q, want cmd+f", got)
+	}
+
+	reg := newShortcutRegistry()
+	if act, conflict := reg.FindConflict(ScopeMain, ctrlF, "main.refresh"); conflict {
+		t.Fatalf("Ctrl+F falsely conflicts with %s (%s)", act.ID, act.Label)
+	}
+	if err := reg.SetBinding("main.refresh", ctrlF); err != nil {
+		t.Fatalf("SetBinding(main.refresh, Ctrl+F): %v", err)
+	}
+	if got := reg.BindingFor("main.focus_search"); got != cmdF {
+		t.Fatalf("setting Ctrl+F altered the default Cmd+F binding to %q", got.String())
+	}
+	if err := reg.ReplaceBinding("main.add_config", ctrlF); err != nil {
+		t.Fatalf("ReplaceBinding(main.add_config, Ctrl+F): %v", err)
+	}
+	if got := reg.BindingFor("main.focus_search"); got != cmdF {
+		t.Fatalf("replacing with Ctrl+F unbound the default Cmd+F binding (now %q)", got.String())
+	}
+
+	// Load and save must keep the ⌃ and ⌘ spellings completely distinct.
+	loaded := newShortcutRegistry()
+	if err := loaded.LoadOverridesJSON(`{"main.refresh":"ctrl+f"}`); err != nil {
+		t.Fatalf("LoadOverridesJSON: %v", err)
+	}
+	if got := loaded.BindingFor("main.refresh"); got != ctrlF {
+		t.Fatalf("loaded main.refresh = %q, want ctrl+f", got.String())
+	}
+	if got := loaded.BindingFor("main.focus_search"); got != cmdF {
+		t.Fatalf("loading ctrl+f altered the default Cmd+F binding to %q", got.String())
+	}
+	encoded, err := loaded.MarshalOverrides()
+	if err != nil {
+		t.Fatalf("MarshalOverrides: %v", err)
+	}
+	if encoded != `{"main.refresh":"ctrl+f"}` {
+		t.Fatalf("persisted overrides = %s, want exactly ctrl+f", encoded)
+	}
+
+	// A same-chord "cmd+f" override still conflicts with the default Cmd+F and
+	// is dropped on load, as before.
+	colliding := newShortcutRegistry()
+	if err := colliding.LoadOverridesJSON(`{"main.refresh":"cmd+f"}`); err != nil {
+		t.Fatalf("LoadOverridesJSON(cmd+f): %v", err)
+	}
+	if got := colliding.BindingFor("main.refresh").String(); got != "cmd+r" {
+		t.Fatalf("cmd+f override should still collide with default Cmd+F, got main.refresh=%q", got)
+	}
+
+	// Restoring the default Cmd+F must not unbind a Ctrl+F override.
+	resetting := newShortcutRegistry()
+	if err := resetting.SetBinding("main.focus_search", ShortcutBinding{Mods: ui.Alt, Key: ui.KeyF}); err != nil {
+		t.Fatalf("SetBinding(main.focus_search, Alt+F): %v", err)
+	}
+	if err := resetting.SetBinding("main.refresh", ctrlF); err != nil {
+		t.Fatalf("SetBinding(main.refresh, Ctrl+F): %v", err)
+	}
+	if !resetting.ResetAction("main.focus_search") {
+		t.Fatal("ResetAction(main.focus_search) returned false")
+	}
+	if got := resetting.BindingFor("main.refresh"); got != ctrlF {
+		t.Fatalf("restoring default Cmd+F unbound the Ctrl+F override (now %q)", got.String())
+	}
+}
+
+// TestShortcutNonDarwinCtrlCmdEquivalenceAndPersistence pins Windows/Linux
+// semantics on any host: Ctrl and Cmd are one physical shortcut modifier, so
+// they conflict, while a "ctrl+…" spelling loaded from disk is written back
+// verbatim instead of being rewritten to "cmd+…" (which would mutate a macOS
+// binding during a WebDAV round-trip).
+func TestShortcutNonDarwinCtrlCmdEquivalenceAndPersistence(t *testing.T) {
+	origOS := shortcutRuntimeOS
+	shortcutRuntimeOS = func() string { return "windows" }
+	t.Cleanup(func() { shortcutRuntimeOS = origOS })
+
+	ctrlF := ShortcutBinding{Mods: ui.Ctrl, Key: ui.KeyF}
+	ctrlK := ShortcutBinding{Mods: ui.Ctrl, Key: ui.KeyK}
+	savedOverride := func(t *testing.T, reg *shortcutRegistry, actionID string) string {
+		t.Helper()
+		encoded, err := reg.MarshalOverrides()
+		if err != nil {
+			t.Fatalf("MarshalOverrides: %v", err)
+		}
+		var saved map[string]string
+		if err := json.Unmarshal([]byte(encoded), &saved); err != nil {
+			t.Fatalf("unmarshal overrides %s: %v", encoded, err)
+		}
+		return saved[actionID]
+	}
+
+	reg := newShortcutRegistry()
+	var conflictErr *ShortcutConflictError
+	if err := reg.SetBinding("main.refresh", ctrlF); !errors.As(err, &conflictErr) ||
+		conflictErr.ExistingActionID != "main.focus_search" {
+		t.Fatalf("SetBinding(main.refresh, Ctrl+F) = %v, want conflict with main.focus_search", err)
+	}
+
+	replacing := newShortcutRegistry()
+	if err := replacing.ReplaceBinding("main.refresh", ctrlF); err != nil {
+		t.Fatalf("ReplaceBinding(main.refresh, Ctrl+F): %v", err)
+	}
+	if got := replacing.BindingFor("main.focus_search"); !got.IsEmpty() {
+		t.Fatalf("ReplaceBinding(Ctrl+F) must unbind Cmd+F on non-darwin, got %q", got.String())
+	}
+	if got := savedOverride(t, replacing, "main.refresh"); got != "cmd+f" {
+		t.Fatalf("capture-assigned Ctrl+F persisted as %q, want cmd+f", got)
+	}
+
+	// A macOS backup's "ctrl+…" token survives the load -> save round-trip.
+	loaded := newShortcutRegistry()
+	if err := loaded.LoadOverridesJSON(`{"main.refresh":"ctrl+k"}`); err != nil {
+		t.Fatalf("LoadOverridesJSON(ctrl+k): %v", err)
+	}
+	if got := loaded.BindingFor("main.refresh"); got != ctrlK {
+		t.Fatalf("loaded main.refresh = %q, want ctrl+k", got.String())
+	}
+	if got := savedOverride(t, loaded, "main.refresh"); got != "ctrl+k" {
+		t.Fatalf("loaded ctrl+k persisted as %q, want ctrl+k (macOS token mutated)", got)
+	}
+
+	// Loading a ctrl+f override still loses to the default Ctrl/Cmd+F chord.
+	colliding := newShortcutRegistry()
+	if err := colliding.LoadOverridesJSON(`{"main.refresh":"ctrl+f"}`); err != nil {
+		t.Fatalf("LoadOverridesJSON(ctrl+f): %v", err)
+	}
+	if got := colliding.BindingFor("main.refresh").String(); got != "cmd+r" {
+		t.Fatalf("colliding ctrl+f override should be skipped on load, got main.refresh=%q", got)
+	}
+}
+
+// shortcutActiveChordViolations reports every pair of active actions that
+// share one physical chord in the same scope under goos semantics.
+func shortcutActiveChordViolations(reg *shortcutRegistry, goos string) []string {
+	var violations []string
+	for _, scope := range []ShortcutScope{ScopeMain, ScopePlayer} {
+		owners := make(map[ShortcutBinding]string)
+		for _, act := range defaultShortcutCatalog {
+			if act.Scope != scope {
+				continue
+			}
+			b := reg.BindingFor(act.ID)
+			if b.IsEmpty() {
+				continue
+			}
+			chord := collapseShortcutCtrlToCmdForOS(goos, b)
+			if other, taken := owners[chord]; taken {
+				violations = append(violations, fmt.Sprintf("%s and %s share %q in %s", other, act.ID, chord, scope))
+				continue
+			}
+			owners[chord] = act.ID
+		}
+	}
+	return violations
+}
+
+// TestShortcutNonDarwinDefaultSpellingSurvivesRoundTrip pins the Windows/Linux
+// half of the WebDAV round-trip: a "ctrl+f" token that resolves to the local
+// Ctrl/Cmd+F default must still persist, so saving an unrelated rebind does not
+// rewrite the synced macOS ⌃F back to ⌘F.
+func TestShortcutNonDarwinDefaultSpellingSurvivesRoundTrip(t *testing.T) {
+	origOS := shortcutRuntimeOS
+	shortcutRuntimeOS = func() string { return "windows" }
+	t.Cleanup(func() { shortcutRuntimeOS = origOS })
+
+	reg := newShortcutRegistry()
+	if err := reg.LoadOverridesJSON(`{"main.focus_search":"ctrl+f"}`); err != nil {
+		t.Fatalf("LoadOverridesJSON: %v", err)
+	}
+	if got := reg.BindingFor("main.focus_search"); got != (ShortcutBinding{Mods: ui.Cmd, Key: ui.KeyF}) {
+		t.Fatalf("main.focus_search effective binding = %#v, want the local Ctrl/Cmd+F default", got)
+	}
+	if got := reg.OverridesMap()["main.focus_search"]; got != "ctrl+f" {
+		t.Fatalf("OverridesMap()[main.focus_search] = %q, want ctrl+f", got)
+	}
+	encoded, err := reg.MarshalOverrides()
+	if err != nil {
+		t.Fatalf("MarshalOverrides: %v", err)
+	}
+	if encoded != `{"main.focus_search":"ctrl+f"}` {
+		t.Fatalf("MarshalOverrides() = %s, want exactly main.focus_search=ctrl+f", encoded)
+	}
+
+	// An unrelated rebind must not drop or rewrite the loaded spelling.
+	if err := reg.SetBinding("player.toggle_mute", ShortcutBinding{Mods: ui.Shift, Key: ui.KeyK}); err != nil {
+		t.Fatalf("SetBinding(player.toggle_mute, Shift+K): %v", err)
+	}
+	encoded, err = reg.MarshalOverrides()
+	if err != nil {
+		t.Fatalf("MarshalOverrides after rebind: %v", err)
+	}
+	var saved map[string]string
+	if err := json.Unmarshal([]byte(encoded), &saved); err != nil {
+		t.Fatalf("unmarshal overrides %s: %v", encoded, err)
+	}
+	if len(saved) != 2 || saved["main.focus_search"] != "ctrl+f" || saved["player.toggle_mute"] != "shift+k" {
+		t.Fatalf("saved overrides = %v, want main.focus_search=ctrl+f and player.toggle_mute=shift+k", saved)
+	}
+	// The spelling-only entry is not a user customization of the local chord.
+	if reg.IsOverridden("main.focus_search") {
+		t.Fatal("cross-OS default spelling reported as a user customization")
+	}
+
+	// Resetting the action removes the spelling even though it never showed as
+	// an override; ResetAll removes it as well.
+	if !reg.ResetAction("main.focus_search") {
+		t.Fatal("ResetAction(main.focus_search) returned false for a loaded cross-OS spelling")
+	}
+	if _, ok := reg.OverridesMap()["main.focus_search"]; ok {
+		t.Fatal("ResetAction left the loaded ctrl+f spelling behind")
+	}
+	if err := reg.LoadOverridesJSON(`{"main.focus_search":"ctrl+f"}`); err != nil {
+		t.Fatalf("LoadOverridesJSON: %v", err)
+	}
+	if !reg.ResetAll() {
+		t.Fatal("ResetAll returned false with only a cross-OS spelling loaded")
+	}
+	encoded, err = reg.MarshalOverrides()
+	if err != nil {
+		t.Fatalf("MarshalOverrides after ResetAll: %v", err)
+	}
+	if encoded != "" {
+		t.Fatalf("MarshalOverrides after ResetAll = %s, want empty", encoded)
+	}
+}
+
+// TestShortcutLoadResolvesDefaultAliasCollisions pins that a persisted map can
+// never leave two actions on one physical chord after load. On Windows/Linux an
+// override onto another action's untouched default loses, while macOS keeps ⌃R
+// and ⌘R distinct.
+func TestShortcutLoadResolvesDefaultAliasCollisions(t *testing.T) {
+	const payload = `{"main.focus_search":"ctrl+r","main.refresh":"cmd+r"}`
+
+	origOS := shortcutRuntimeOS
+	t.Cleanup(func() { shortcutRuntimeOS = origOS })
+
+	shortcutRuntimeOS = func() string { return "windows" }
+	winReg := newShortcutRegistry()
+	if err := winReg.LoadOverridesJSON(payload); err != nil {
+		t.Fatalf("LoadOverridesJSON: %v", err)
+	}
+	if violations := shortcutActiveChordViolations(winReg, "windows"); len(violations) != 0 {
+		t.Fatalf("duplicate active chords after load on Windows/Linux: %v", violations)
+	}
+	// main.refresh keeps its default, so main.focus_search must not take it.
+	if got := winReg.BindingFor("main.focus_search"); got != (ShortcutBinding{Mods: ui.Cmd, Key: ui.KeyF}) {
+		t.Fatalf("Windows/Linux main.focus_search = %#v, want the Cmd+F default", got)
+	}
+	if got := winReg.BindingFor("main.refresh"); got != (ShortcutBinding{Mods: ui.Cmd, Key: ui.KeyR}) {
+		t.Fatalf("Windows/Linux main.refresh = %#v, want the Cmd+R default", got)
+	}
+	if encoded, err := winReg.MarshalOverrides(); err != nil || encoded != "" {
+		t.Fatalf("Windows/Linux MarshalOverrides = %q, %v; want empty", encoded, err)
+	}
+
+	// Two overrides fighting for one new chord keep only one winner; the loser
+	// rests on its default instead of sharing the key.
+	dupReg := newShortcutRegistry()
+	if err := dupReg.LoadOverridesJSON(`{"main.focus_search":"ctrl+k","main.refresh":"cmd+k"}`); err != nil {
+		t.Fatalf("LoadOverridesJSON(duplicate targets): %v", err)
+	}
+	if violations := shortcutActiveChordViolations(dupReg, "windows"); len(violations) != 0 {
+		t.Fatalf("duplicate active chords after duplicate-target load: %v", violations)
+	}
+	if got := dupReg.BindingFor("main.refresh"); got != (ShortcutBinding{Mods: ui.Cmd, Key: ui.KeyR}) {
+		t.Fatalf("duplicate-target loser main.refresh = %#v, want its Cmd+R default", got)
+	}
+
+	// A swap moves both actions off their defaults and must still load intact.
+	swapReg := newShortcutRegistry()
+	if err := swapReg.LoadOverridesJSON(`{"main.focus_search":"cmd+r","main.refresh":"cmd+f"}`); err != nil {
+		t.Fatalf("LoadOverridesJSON(swap): %v", err)
+	}
+	if violations := shortcutActiveChordViolations(swapReg, "windows"); len(violations) != 0 {
+		t.Fatalf("duplicate active chords after swap load: %v", violations)
+	}
+	if got := swapReg.BindingFor("main.focus_search"); got != (ShortcutBinding{Mods: ui.Cmd, Key: ui.KeyR}) {
+		t.Fatalf("swap main.focus_search = %#v, want Cmd+R", got)
+	}
+	if got := swapReg.BindingFor("main.refresh"); got != (ShortcutBinding{Mods: ui.Cmd, Key: ui.KeyF}) {
+		t.Fatalf("swap main.refresh = %#v, want Cmd+F", got)
+	}
+
+	// macOS keeps ⌃ and ⌘ distinct, so the same payload is a valid pair.
+	if ui.Cmd == ui.Ctrl {
+		t.Skip("host aliases Cmd with Ctrl; macOS ⌃R/⌘R are indistinguishable here")
+	}
+	shortcutRuntimeOS = func() string { return "darwin" }
+	macReg := newShortcutRegistry()
+	if err := macReg.LoadOverridesJSON(payload); err != nil {
+		t.Fatalf("LoadOverridesJSON on darwin: %v", err)
+	}
+	if violations := shortcutActiveChordViolations(macReg, "darwin"); len(violations) != 0 {
+		t.Fatalf("duplicate active chords after load on macOS: %v", violations)
+	}
+	if got := macReg.BindingFor("main.focus_search"); got != (ShortcutBinding{Mods: ui.Ctrl, Key: ui.KeyR}) {
+		t.Fatalf("macOS main.focus_search = %#v, want ctrl+r", got)
+	}
+	if got := macReg.BindingFor("main.refresh"); got != (ShortcutBinding{Mods: ui.Cmd, Key: ui.KeyR}) {
+		t.Fatalf("macOS main.refresh = %#v, want cmd+r", got)
+	}
+	encoded, err := macReg.MarshalOverrides()
+	if err != nil {
+		t.Fatalf("MarshalOverrides on darwin: %v", err)
+	}
+	if encoded != `{"main.focus_search":"ctrl+r"}` {
+		t.Fatalf("macOS MarshalOverrides = %s, want only main.focus_search=ctrl+r", encoded)
+	}
+}
+
+// TestShortcutLoadPreservesExplicitUnbind keeps the "" persisted form intact
+// through the same load -> marshal path that resolves alias conflicts.
+func TestShortcutLoadPreservesExplicitUnbind(t *testing.T) {
+	reg := newShortcutRegistry()
+	if err := reg.LoadOverridesJSON(`{"player.toggle_mute":""}`); err != nil {
+		t.Fatalf("LoadOverridesJSON: %v", err)
+	}
+	if got := reg.BindingFor("player.toggle_mute"); !got.IsEmpty() {
+		t.Fatalf("loaded unbind has binding %q, want unbound", got.String())
+	}
+	if !reg.IsOverridden("player.toggle_mute") {
+		t.Fatal("explicit unbind not reported as an override")
+	}
+	encoded, err := reg.MarshalOverrides()
+	if err != nil {
+		t.Fatalf("MarshalOverrides: %v", err)
+	}
+	if encoded != `{"player.toggle_mute":""}` {
+		t.Fatalf("MarshalOverrides = %s, want the explicit unbind preserved", encoded)
+	}
+}
+
+// TestShortcutReplaceBindingSurvivesReload pins the T5-R3 regression: after
+// ReplaceBinding moves main.refresh's Cmd+R onto main.focus_search (leaving
+// main.refresh explicitly unbound), a restart must preserve that exact pair.
+// An action saved as "" no longer keeps its default chord, so the loader must
+// neither reserve Cmd+R for main.refresh nor drop main.focus_search back to
+// Cmd+F. Both macOS and Windows/Linux semantics are covered.
+func TestShortcutReplaceBindingSurvivesReload(t *testing.T) {
+	const payload = `{"main.focus_search":"cmd+r","main.refresh":""}`
+
+	origOS := shortcutRuntimeOS
+	t.Cleanup(func() { shortcutRuntimeOS = origOS })
+
+	for _, goos := range []string{"darwin", "windows"} {
+		goos := goos
+		shortcutRuntimeOS = func() string { return goos }
+		t.Run(goos, func(t *testing.T) {
+			cmdR := ShortcutBinding{Mods: ui.Cmd, Key: ui.KeyR}
+			reg := newShortcutRegistry()
+			if err := reg.ReplaceBinding("main.focus_search", cmdR); err != nil {
+				t.Fatalf("ReplaceBinding(main.focus_search, Cmd+R): %v", err)
+			}
+			if got := reg.BindingFor("main.focus_search"); got != cmdR {
+				t.Fatalf("main.focus_search = %#v, want Cmd+R", got)
+			}
+			if got := reg.BindingFor("main.refresh"); !got.IsEmpty() {
+				t.Fatalf("main.refresh = %q, want unbound after replacement", got.String())
+			}
+			encoded, err := reg.MarshalOverrides()
+			if err != nil {
+				t.Fatalf("MarshalOverrides: %v", err)
+			}
+			if encoded != payload {
+				t.Fatalf("MarshalOverrides = %s, want %s", encoded, payload)
+			}
+
+			// A restart loads the saved map, whether produced by ReplaceBinding
+			// or restored verbatim from disk.
+			for _, raw := range []string{encoded, payload} {
+				reloaded := newShortcutRegistry()
+				if err := reloaded.LoadOverridesJSON(raw); err != nil {
+					t.Fatalf("LoadOverridesJSON(%s): %v", raw, err)
+				}
+				if got := reloaded.BindingFor("main.focus_search"); got != cmdR {
+					t.Fatalf("reloaded main.focus_search = %#v, want Cmd+R (new binding lost on restart)", got)
+				}
+				if got := reloaded.BindingFor("main.refresh"); !got.IsEmpty() {
+					t.Fatalf("reloaded main.refresh = %q, want still unbound", got.String())
+				}
+				if !reloaded.IsOverridden("main.refresh") {
+					t.Fatal("reloaded explicit unbind not reported as an override")
+				}
+				if violations := shortcutActiveChordViolations(reloaded, goos); len(violations) != 0 {
+					t.Fatalf("duplicate active chords after reload: %v", violations)
+				}
+				reencoded, err := reloaded.MarshalOverrides()
+				if err != nil {
+					t.Fatalf("MarshalOverrides after reload: %v", err)
+				}
+				if reencoded != payload {
+					t.Fatalf("round-trip MarshalOverrides = %s, want %s", reencoded, payload)
+				}
+			}
+		})
+	}
+}
+
+// TestShortcutSpellingOnlyOverrideEnablesRestoreDefaults pins the T5-R3 bonus:
+// a loaded cross-OS spelling ({"main.focus_search":"ctrl+f"} under Windows/Linux
+// semantics) is not a physical customization, but it still needs persisting, so
+// the Settings "恢复默认" control must be enabled (settings_page.go gates it on
+// HasOverrides) and clicking it must clear the spelling through ResetAll.
+func TestShortcutSpellingOnlyOverrideEnablesRestoreDefaults(t *testing.T) {
+	origOS := shortcutRuntimeOS
+	shortcutRuntimeOS = func() string { return "windows" }
+	t.Cleanup(func() { shortcutRuntimeOS = origOS })
+
+	st, err := store.Open(filepath.Join(t.TempDir(), "spelling_only.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if err := st.SetSetting(kvKeyShortcuts, `{"main.focus_search":"ctrl+f"}`); err != nil {
+		t.Fatalf("SetSetting: %v", err)
+	}
+
+	a := newAppWithStore(st)
+	a.settings.language = "简体中文"
+	a.settingsCategoryID = "shortcuts"
+
+	reg := a.shortcutReg()
+	if reg.IsOverridden("main.focus_search") {
+		t.Fatal("spelling-only entry reported as a physical customization")
+	}
+	if !reg.HasOverrides() {
+		t.Fatal("HasOverrides() = false for a spelling-only entry; 恢复默认 would stay disabled")
+	}
+	if got := reg.OverridesMap()["main.focus_search"]; got != "ctrl+f" {
+		t.Fatalf("OverridesMap()[main.focus_search] = %q, want ctrl+f", got)
+	}
+
+	tt := newUITester(t, a.settingsWindowView, 1000, 960)
+	tt.Frame()
+	info, ok := tt.AccessNamed("恢复默认")
+	if !ok {
+		t.Fatalf("恢复默认 missing from the shortcuts pane: %q", tt.Texts())
+	}
+	if info.Disabled {
+		t.Fatal("恢复默认 disabled with a spelling-only loaded override; the entry could never be cleared")
+	}
+
+	if err := tt.Click("恢复默认"); err != nil {
+		t.Fatalf("Click 恢复默认 failed: %v", err)
+	}
+	if a.shortcutReg().HasOverrides() {
+		t.Fatal("HasOverrides() still true after 恢复默认")
+	}
+	if m := a.shortcutReg().OverridesMap(); len(m) != 0 {
+		t.Fatalf("恢复默认 left overrides %v", m)
+	}
+	if _, ok, err := st.GetSetting(kvKeyShortcuts); err != nil || ok {
+		t.Fatalf("expected shortcuts_v1 deleted after 恢复默认, ok=%v err=%v", ok, err)
+	}
+	tt.Frame()
+	if info, ok := tt.AccessNamed("恢复默认"); !ok || !info.Disabled {
+		t.Fatalf("恢复默认 after reset = %+v (found=%v), want disabled", info, ok)
 	}
 }
 

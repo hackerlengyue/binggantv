@@ -211,8 +211,18 @@ func init() {
 }
 
 // shortcutRuntimeOS defaults to runtime.GOOS; tests may override it to verify
-// cross-platform key-capture handling (such as rejecting ui.Super on Windows/Linux).
+// cross-platform key-capture handling (such as rejecting ui.Super on
+// Windows/Linux) and Ctrl/Cmd modifier equivalence.
 var shortcutRuntimeOS = func() string { return runtime.GOOS }
+
+// shortcutCtrlCmdAliasedForOS reports whether goos treats Ctrl and the
+// platform shortcut modifier (Cmd) as the same physical key, as Windows and
+// Linux do. macOS and iOS keep ⌃ and ⌘ distinct modifiers. It mirrors
+// ui.Cmd == ui.Ctrl, in a form that other-platform semantics can test on any
+// host.
+func shortcutCtrlCmdAliasedForOS(goos string) bool {
+	return goos != "darwin" && goos != "ios"
+}
 
 func isShortcutFunctionKey(k ui.Key) bool {
 	return k >= ui.KeyF1 && k <= ui.KeyF12
@@ -243,6 +253,14 @@ func normalizeShortcutModifiers(mods ui.Modifiers) ui.Modifiers {
 // String formats b into its canonical lowercase persistence token, such as
 // "cmd+shift+m", "shift+r", "[", "space", or "" when unbound.
 func (b ShortcutBinding) String() string {
+	return shortcutBindingTokenForOS(runtime.GOOS, b)
+}
+
+// shortcutBindingTokenForOS formats b into the canonical persistence token for
+// goos. Platforms that alias Ctrl with Cmd spell a Ctrl-only chord "cmd+…"
+// (what a native build there persists), while macOS keeps "ctrl+…" and "cmd+…"
+// distinct.
+func shortcutBindingTokenForOS(goos string, b ShortcutBinding) string {
 	if b.Key == ui.KeyUnknown {
 		return ""
 	}
@@ -255,7 +273,11 @@ func (b ShortcutBinding) String() string {
 	if mods&ui.Cmd != 0 {
 		parts = append(parts, "cmd")
 	} else if mods&ui.Ctrl != 0 {
-		parts = append(parts, "ctrl")
+		if shortcutCtrlCmdAliasedForOS(goos) {
+			parts = append(parts, "cmd")
+		} else {
+			parts = append(parts, "ctrl")
+		}
 	}
 	if mods&ui.Alt != 0 {
 		parts = append(parts, "alt")
@@ -433,11 +455,21 @@ func IsReservedShortcut(scope ShortcutScope, b ShortcutBinding) (bool, string) {
 // all cataloged Main Window and Player Window actions.
 type shortcutRegistry struct {
 	overrides map[string]ShortcutBinding
+	// loadedTokens preserves the canonical modifier spelling of overrides read
+	// from JSON (for example "ctrl+f" versus "cmd+f"). Where ui.Cmd and ui.Ctrl
+	// share a modifier bit, String() cannot tell those spellings apart, so
+	// without this a macOS "ctrl+…" binding synced through Windows/Linux would
+	// be saved back as "cmd+…" and mutated on the WebDAV round-trip. An entry
+	// may also stand alone: "ctrl+f" for an action whose local default chord is
+	// already Ctrl/Cmd+F persists as a spelling even though it is not listed in
+	// overrides. Any direct set, replace, or reset drops the spelling.
+	loadedTokens map[string]string
 }
 
 func newShortcutRegistry() *shortcutRegistry {
 	return &shortcutRegistry{
-		overrides: make(map[string]ShortcutBinding),
+		overrides:    make(map[string]ShortcutBinding),
+		loadedTokens: make(map[string]string),
 	}
 }
 
@@ -480,23 +512,35 @@ func (r *shortcutRegistry) IsOverridden(actionID string) bool {
 	return ok
 }
 
-// HasOverrides reports whether any action has a custom override.
+// HasOverrides reports whether any action has a custom override or a loaded
+// cross-OS spelling that still needs to be persisted (or cleared by ResetAll).
+// Callers gate the global "restore defaults" control on this, so a spelling-only
+// entry such as "ctrl+f" loaded on Windows/Linux counts even though it resolves
+// to the local Ctrl/Cmd+F default and is not a user customization of that chord.
 func (r *shortcutRegistry) HasOverrides() bool {
-	return r != nil && len(r.overrides) > 0
+	return r != nil && (len(r.overrides) > 0 || len(r.loadedTokens) > 0)
 }
 
-// collapseShortcutCtrlToCmd normalizes modifiers and maps ui.Ctrl to ui.Cmd so
-// intra-scope conflict checks stay symmetric with validateBackupShortcutsSetting
-// across macOS (ui.Cmd != ui.Ctrl) and Windows/Linux (ui.Cmd == ui.Ctrl).
-func collapseShortcutCtrlToCmd(b ShortcutBinding) ShortcutBinding {
+// collapseShortcutCtrlToCmdForOS normalizes modifiers and, only on platforms
+// that alias Ctrl with Cmd, maps ui.Ctrl onto ui.Cmd so intra-scope conflict
+// checks treat "ctrl+…" and "cmd+…" as one chord. On macOS and iOS ⌃ and ⌘
+// are distinct keys and must never be collapsed into each other.
+func collapseShortcutCtrlToCmdForOS(goos string, b ShortcutBinding) ShortcutBinding {
 	if b.IsEmpty() {
 		return ShortcutBinding{}
 	}
 	mods := normalizeShortcutModifiers(b.Mods)
-	if mods&ui.Ctrl != 0 {
+	if shortcutCtrlCmdAliasedForOS(goos) && mods&ui.Ctrl != 0 {
 		mods = (mods &^ ui.Ctrl) | ui.Cmd
 	}
 	return ShortcutBinding{Mods: mods, Key: b.Key}
+}
+
+// shortcutBindingsEquivalentForOS reports whether a and b are the same physical
+// chord on goos: Windows and Linux alias Ctrl with the Cmd/Ctrl shortcut
+// modifier, while macOS and iOS keep ⌃ and ⌘ distinct.
+func shortcutBindingsEquivalentForOS(goos string, a, b ShortcutBinding) bool {
+	return collapseShortcutCtrlToCmdForOS(goos, a) == collapseShortcutCtrlToCmdForOS(goos, b)
 }
 
 // FindConflict checks whether binding is already bound to another action in scope.
@@ -504,13 +548,14 @@ func (r *shortcutRegistry) FindConflict(scope ShortcutScope, binding ShortcutBin
 	if binding.IsEmpty() {
 		return ShortcutAction{}, false
 	}
-	target := collapseShortcutCtrlToCmd(binding)
+	goos := shortcutRuntimeOS()
+	target := collapseShortcutCtrlToCmdForOS(goos, binding)
 	for _, act := range defaultShortcutCatalog {
 		if act.Scope != scope || act.ID == excludeActionID {
 			continue
 		}
 		eff := r.BindingFor(act.ID)
-		if !eff.IsEmpty() && collapseShortcutCtrlToCmd(eff) == target {
+		if !eff.IsEmpty() && collapseShortcutCtrlToCmdForOS(goos, eff) == target {
 			return act, true
 		}
 	}
@@ -558,13 +603,14 @@ func (r *shortcutRegistry) ReplaceBinding(actionID string, binding ShortcutBindi
 		return &ShortcutReservedError{Scope: act.Scope, Binding: binding, ReasonKey: reason}
 	}
 	if !binding.IsEmpty() {
-		target := collapseShortcutCtrlToCmd(binding)
+		goos := shortcutRuntimeOS()
+		target := collapseShortcutCtrlToCmdForOS(goos, binding)
 		for _, other := range defaultShortcutCatalog {
 			if other.Scope != act.Scope || other.ID == actionID {
 				continue
 			}
 			eff := r.BindingFor(other.ID)
-			if !eff.IsEmpty() && collapseShortcutCtrlToCmd(eff) == target {
+			if !eff.IsEmpty() && collapseShortcutCtrlToCmdForOS(goos, eff) == target {
 				r.setOverrideLocked(other, ShortcutBinding{})
 			}
 		}
@@ -577,7 +623,13 @@ func (r *shortcutRegistry) setOverrideLocked(act ShortcutAction, binding Shortcu
 	if r.overrides == nil {
 		r.overrides = make(map[string]ShortcutBinding)
 	}
-	if binding == act.Default {
+	// Any direct set, replace, unbound, or reset invalidates the spelling that
+	// was loaded from disk; only LoadOverridesJSON re-records it.
+	delete(r.loadedTokens, act.ID)
+	// A binding that only reaches the default through the platform's Ctrl/Cmd
+	// alias (Ctrl+R for a Cmd+R default on Windows/Linux) changes nothing on
+	// this host, so it must not persist as an override.
+	if shortcutBindingsEquivalentForOS(shortcutRuntimeOS(), binding, act.Default) {
 		delete(r.overrides, act.ID)
 		return
 	}
@@ -592,43 +644,97 @@ func (r *shortcutRegistry) ResetAction(actionID string) bool {
 	if !ok || r == nil {
 		return false
 	}
-	if !r.IsOverridden(actionID) {
+	// A loaded cross-OS spelling can be pending even when the effective
+	// binding already equals the local default; resetting the action must drop
+	// that spelling too.
+	if _, hasToken := r.loadedTokens[actionID]; !r.IsOverridden(actionID) && !hasToken {
 		return false
 	}
 	if conflict, exists := r.FindConflict(act.Scope, act.Default, actionID); exists {
 		r.setOverrideLocked(conflict, ShortcutBinding{})
 	}
 	delete(r.overrides, actionID)
+	delete(r.loadedTokens, actionID)
 	return true
 }
 
 // ResetAll clears every override, restoring the full default catalog.
 func (r *shortcutRegistry) ResetAll() bool {
-	if r == nil || len(r.overrides) == 0 {
+	if r == nil || (len(r.overrides) == 0 && len(r.loadedTokens) == 0) {
 		return false
 	}
 	clear(r.overrides)
+	clear(r.loadedTokens)
 	return true
 }
 
-// OverridesMap returns a fresh map containing ONLY non-default overrides
-// (actionID -> canonical binding string; "" means explicitly unbound).
+// OverridesMap returns a fresh map containing what must persist: effective
+// non-default overrides ("" means explicitly unbound), plus loaded cross-OS
+// spellings such as "ctrl+f" that already resolve to the local Ctrl/Cmd+F
+// default. Dropping those spellings would rewrite a synced macOS ⌃F as ⌘F the
+// next time any unrelated shortcut is saved.
 func (r *shortcutRegistry) OverridesMap() map[string]string {
-	if r == nil || len(r.overrides) == 0 {
+	if r == nil || (len(r.overrides) == 0 && len(r.loadedTokens) == 0) {
 		return nil
 	}
-	out := make(map[string]string, len(r.overrides))
+	goos := shortcutRuntimeOS()
+	out := make(map[string]string, len(r.overrides)+1)
 	for id, b := range r.overrides {
 		act, ok := shortcutActionIndex[id]
-		if !ok || b == act.Default {
+		if !ok || shortcutBindingsEquivalentForOS(goos, b, act.Default) {
 			continue
 		}
-		out[id] = b.String()
+		out[id] = r.overrideToken(goos, id, b)
+	}
+	for id := range r.loadedTokens {
+		if _, persisted := out[id]; persisted {
+			continue
+		}
+		if _, overridden := r.overrides[id]; overridden {
+			continue
+		}
+		if token, ok := r.spellingOnlyToken(goos, id); ok {
+			out[id] = token
+		}
 	}
 	if len(out) == 0 {
 		return nil
 	}
 	return out
+}
+
+// spellingOnlyToken returns the loaded spelling that must survive even though
+// it resolves to actionID's local default chord: a "ctrl+…" token loaded on
+// Windows/Linux, where the same chord persists natively as "cmd+…".
+func (r *shortcutRegistry) spellingOnlyToken(goos, actionID string) (string, bool) {
+	token, ok := r.loadedTokens[actionID]
+	if !ok {
+		return "", false
+	}
+	parsed, err := ParseShortcutBinding(token)
+	if err != nil {
+		return "", false
+	}
+	eff := r.BindingFor(actionID)
+	if !shortcutBindingsEquivalentForOS(goos, parsed, eff) {
+		return "", false
+	}
+	if token == shortcutBindingTokenForOS(goos, eff) {
+		return "", false
+	}
+	return token, true
+}
+
+// overrideToken returns the persisted spelling for an override: the token
+// originally loaded from disk while it still parses to the same effective
+// binding, otherwise the platform's canonical spelling.
+func (r *shortcutRegistry) overrideToken(goos, actionID string, b ShortcutBinding) string {
+	if token, ok := r.loadedTokens[actionID]; ok {
+		if parsed, err := ParseShortcutBinding(token); err == nil && parsed == b {
+			return token
+		}
+	}
+	return shortcutBindingTokenForOS(goos, b)
 }
 
 // MarshalOverrides encodes ONLY non-default overrides as JSON, returning ""
@@ -647,13 +753,15 @@ func (r *shortcutRegistry) MarshalOverrides() (string, error) {
 
 // LoadOverridesJSON replaces the registry's overrides from a persisted JSON
 // map, validating every entry against the catalog, reserved keys, and
-// intra-scope uniqueness. Invalid or conflicting entries are skipped so a
-// corrupt row cannot break startup.
+// intra-scope uniqueness. Invalid, redundant, or conflicting entries are
+// skipped so a corrupt row cannot break startup, and the registry it leaves
+// behind never has two active actions on one physical chord in a scope.
 func (r *shortcutRegistry) LoadOverridesJSON(raw string) error {
 	if r == nil {
 		return nil
 	}
 	clear(r.overrides)
+	clear(r.loadedTokens)
 	raw = strings.TrimSpace(raw)
 	if raw == "" || raw == "null" {
 		return nil
@@ -662,9 +770,17 @@ func (r *shortcutRegistry) LoadOverridesJSON(raw string) error {
 	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
 		return err
 	}
-	// Apply unbinds first so swapped bindings (e.g. A->B, B->A) never trigger
-	// transient collisions while loading.
-	candidate := make(map[string]ShortcutBinding, len(parsed))
+	goos := shortcutRuntimeOS()
+
+	type shortcutLoadEntry struct {
+		binding ShortcutBinding
+		token   string
+		unbind  bool
+		// relocating entries vacate their default chord and claim a different
+		// one; everything else leaves the action on its default.
+		relocating bool
+	}
+	entries := make(map[string]*shortcutLoadEntry, len(parsed))
 	for id, val := range parsed {
 		act, ok := shortcutActionIndex[id]
 		if !ok {
@@ -678,35 +794,101 @@ func (r *shortcutRegistry) LoadOverridesJSON(raw string) error {
 		if reserved, _ := IsReservedShortcut(act.Scope, b); reserved {
 			continue
 		}
-		candidate[id] = b
+		entry := &shortcutLoadEntry{binding: b, token: val, unbind: b.IsEmpty()}
+		entry.relocating = !entry.unbind && !shortcutBindingsEquivalentForOS(goos, b, act.Default)
+		entries[id] = entry
 	}
-	// Resolve effective map per scope and drop any duplicate bindings cleanly.
+
 	usedByScope := map[ShortcutScope]map[ShortcutBinding]string{
 		ScopeMain:   make(map[ShortcutBinding]string),
 		ScopePlayer: make(map[ShortcutBinding]string),
 	}
-	// Reserve defaults of un-overridden actions first so an override cannot
-	// silently shadow a default that wasn't rebound/unbound.
-	for _, act := range defaultShortcutCatalog {
-		if _, hasOverride := candidate[act.ID]; !hasOverride && !act.Default.IsEmpty() {
-			usedByScope[act.Scope][collapseShortcutCtrlToCmd(act.Default)] = act.ID
+	// dropped records relocating entries that lost conflict resolution; their
+	// actions fall back to their defaults.
+	dropped := make(map[string]bool, len(entries))
+	var applied map[string]bool
+	for {
+		for _, used := range usedByScope {
+			clear(used)
+		}
+		// Reserve the default chords of every action that stays put: no loaded
+		// entry, an entry restating the default, or a dropped entry. Relocating
+		// entries vacate their defaults so swaps (A->B, B->A) load cleanly, and
+		// explicitly unbound entries vacate theirs too: an action saved as ""
+		// no longer keeps its default, so it must not block another action's
+		// claim to that old default chord (ReplaceBinding then restart).
+		for _, act := range defaultShortcutCatalog {
+			entry, hasEntry := entries[act.ID]
+			if hasEntry && (entry.unbind || (entry.relocating && !dropped[act.ID])) {
+				continue
+			}
+			if act.Default.IsEmpty() {
+				continue
+			}
+			usedByScope[act.Scope][collapseShortcutCtrlToCmdForOS(goos, act.Default)] = act.ID
+		}
+		applied = make(map[string]bool, len(entries))
+		for _, act := range defaultShortcutCatalog {
+			entry, hasEntry := entries[act.ID]
+			if !hasEntry || entry.unbind || !entry.relocating || dropped[act.ID] {
+				continue
+			}
+			collapsed := collapseShortcutCtrlToCmdForOS(goos, entry.binding)
+			if _, taken := usedByScope[act.Scope][collapsed]; taken {
+				continue
+			}
+			usedByScope[act.Scope][collapsed] = act.ID
+			applied[act.ID] = true
+		}
+		// A skipped entry rests on its default chord. If a winning override now
+		// sits on that chord, the two actions would share one physical key, so
+		// the winner yields and resolution runs again.
+		var losers []string
+		for _, act := range defaultShortcutCatalog {
+			entry, hasEntry := entries[act.ID]
+			if !hasEntry || entry.unbind || !entry.relocating || applied[act.ID] || dropped[act.ID] || act.Default.IsEmpty() {
+				continue
+			}
+			owner := usedByScope[act.Scope][collapseShortcutCtrlToCmdForOS(goos, act.Default)]
+			if owner != "" && owner != act.ID && applied[owner] {
+				losers = append(losers, owner)
+			}
+		}
+		if len(losers) == 0 {
+			break
+		}
+		for _, id := range losers {
+			dropped[id] = true
 		}
 	}
+
 	for _, act := range defaultShortcutCatalog {
-		b, hasOverride := candidate[act.ID]
-		if !hasOverride {
+		entry, hasEntry := entries[act.ID]
+		if !hasEntry || dropped[act.ID] {
 			continue
 		}
-		if b.IsEmpty() {
+		if entry.unbind {
 			r.setOverrideLocked(act, ShortcutBinding{})
 			continue
 		}
-		collapsed := collapseShortcutCtrlToCmd(b)
-		if _, taken := usedByScope[act.Scope][collapsed]; taken {
+		if !entry.relocating {
+			// The loaded spelling resolves to the local default chord on this
+			// platform, so nothing changed physically. Keep a distinct cross-OS
+			// spelling ("ctrl+f" loaded where the default persists as "cmd+f")
+			// so syncing back to macOS restores ⌃F instead of rewriting it, but
+			// do not materialize an override.
+			if entry.token != shortcutBindingTokenForOS(goos, act.Default) {
+				r.loadedTokens[act.ID] = entry.token
+			}
 			continue
 		}
-		usedByScope[act.Scope][collapsed] = act.ID
-		r.setOverrideLocked(act, b)
+		if !applied[act.ID] {
+			continue
+		}
+		r.setOverrideLocked(act, entry.binding)
+		// Remember the exact loaded spelling so a WebDAV round-trip through a
+		// platform that aliases Ctrl with Cmd keeps "ctrl+…" as written.
+		r.loadedTokens[act.ID] = entry.token
 	}
 	return nil
 }
