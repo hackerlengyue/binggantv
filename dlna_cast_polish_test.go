@@ -1226,4 +1226,118 @@ func TestDLNAPositionAndSeekOrdering(t *testing.T) {
 			t.Fatalf("stale-track Seek surfaced error %q, want empty", gotErr)
 		}
 	})
+
+	t.Run("CE6 live GetPositionInfo stale-track Seek syncs advanced track without fatal error or pending leak", func(t *testing.T) {
+		a := newApp()
+		t.Cleanup(func() {
+			if a.dlnaCtrl != nil {
+				_ = a.dlnaCtrl.Stop(context.Background())
+			}
+			a.shutdown()
+		})
+		drain := newFIFOTestDispatcher(t, a)
+
+		fake := newFakeDLNACastRenderer(t)
+		// Pause periodic monitor polling so only ctrl.Seek's own live
+		// GetPositionInfo probe can discover the renderer's silent track advance.
+		a.dlnaCtrl.SetPollInterval(time.Hour)
+
+		const (
+			uriA = "http://192.0.2.65/track-a.mp4"
+			uriB = "http://192.0.2.65/track-b.mp4"
+		)
+		chA := model.Channel{
+			model.KeyName:              "Track A",
+			model.KeyURL:               uriA,
+			model.KeyMediaMode:         "vod",
+			model.KeySkipGlobalHeaders: "1",
+			model.KeySourceDirectProxy: "1",
+		}
+		chB := model.Channel{
+			model.KeyName:              "Track B",
+			model.KeyURL:               uriB,
+			model.KeyMediaMode:         "vod",
+			model.KeySkipGlobalHeaders: "1",
+			model.KeySourceDirectProxy: "1",
+		}
+		chA.EnsureKey()
+		chB.EnsureKey()
+		a.player.channel = chA
+		a.player.playlist = []model.Channel{chA, chB}
+		a.player.playlistIdx = 0
+		a.player.sessionActive = true
+		a.player.knownDuration = 2 * time.Minute
+		a.player.dlnaEnhanced = false
+
+		dev := fake.device("uuid:ce6-live-probe-tv")
+		a.dispatchFn(func() { a.castToDLNADeviceAsync(dev) })
+		waitUntilCondition(t, 3*time.Second, func() bool {
+			var st dlna.CastStatus
+			a.dispatchFn(func() { st = a.player.dlnaStatus })
+			drain()
+			return st.State == dlna.CastCasting
+		}, "cast to enter CastCasting")
+
+		a.dispatchFn(func() { a.preloadNextChannelToDLNA() })
+		waitUntilCondition(t, 3*time.Second, func() bool {
+			fake.mu.Lock()
+			defer fake.mu.Unlock()
+			return fake.setNextCalls == 1 && fake.nextURI == uriB
+		}, "SetNextAVTransportURI for Track B")
+
+		// Renderer silently advances to Track B (10m duration, currently at 1m = 10%)
+		// before any periodic monitor poll runs.
+		fake.mu.Lock()
+		fake.currentURI = uriB
+		fake.trackDuration = "00:10:00"
+		fake.relTime = "00:01:00"
+		fake.mu.Unlock()
+
+		// User drags cast slider to 75% of Track A and queues two coalesced seeks.
+		a.dispatchFn(func() {
+			a.player.dlnaSeekPos = 0.75
+			a.queueDLNASeekAsync(90 * time.Second)
+			a.queueDLNASeekAsync(105 * time.Second)
+		})
+
+		waitUntilCondition(t, 3*time.Second, func() bool {
+			var inFlight, hasPending bool
+			a.dispatchFn(func() {
+				inFlight = a.player.dlnaSeekInFlight
+				hasPending = a.player.dlnaSeekHasPending
+			})
+			drain()
+			return !inFlight && !hasPending
+		}, "CE#6 stale-track seek and coalesced pending seek to settle")
+		drain()
+
+		fake.mu.Lock()
+		seeksSent := len(fake.seekTargets)
+		fake.mu.Unlock()
+		if seeksSent != 0 {
+			t.Fatalf("renderer received %d SOAP Seek call(s) on advanced Track B, want 0", seeksSent)
+		}
+
+		var (
+			gotErr      string
+			gotPos      float64
+			gotSeekable bool
+			gotDur      time.Duration
+		)
+		a.dispatchFn(func() {
+			gotErr = a.player.dlnaStatus.Error
+			gotPos = a.player.dlnaSeekPos
+			gotSeekable, gotDur = a.activeDLNACastSeekWindow(true, 2*time.Minute)
+		})
+		drain()
+		if gotErr != "" {
+			t.Fatalf("CE#6 stale-track seek set fatal error %q, want empty", gotErr)
+		}
+		if !gotSeekable || gotDur != 10*time.Minute {
+			t.Fatalf("seek window after CE#6 live probe = (%v, %v), want (true, 10m)", gotSeekable, gotDur)
+		}
+		if math.Abs(gotPos-0.10) > 0.01 {
+			t.Fatalf("dlnaSeekPos after CE#6 stale-track rejection = %v, want 0.10 (synced to Track B 00:01:00/00:10:00)", gotPos)
+		}
+	})
 }

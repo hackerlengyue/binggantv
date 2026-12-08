@@ -11,7 +11,6 @@ import (
 	"math"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,99 +24,6 @@ import (
 // track. Both the Off choice and an external sidecar file carry it, so the
 // native engine keeps its own captions hidden.
 const subtitleTrackOffID = -1
-
-// subtitleTrackKind classifies one entry of the unified subtitle track menu.
-type subtitleTrackKind uint8
-
-const (
-	subtitleTrackOff subtitleTrackKind = iota
-	subtitleTrackEmbedded
-	subtitleTrackSidecar
-)
-
-// subtitleTrackChoice is one row of the player's subtitle menu. It unifies the
-// backend-reported embedded tracks and the loaded external sidecar file so the
-// menu renders and dispatches from a single list.
-type subtitleTrackChoice struct {
-	Kind subtitleTrackKind
-	// Label is the track's own name / language / codec joined for display. It
-	// is empty when the engine reported no metadata; MenuLabel then supplies a
-	// localized fallback.
-	Label    string
-	Language string
-	Codec    string
-	// TrackID is the native backend track id for
-	// PlaybackBackend.SelectSubtitleTrack. Off and sidecar choices carry
-	// subtitleTrackOffID so no embedded track is shown.
-	TrackID int
-	// EmbedIdx is the index into the embedded track slice, which is also the
-	// stream ordinal the ffmpeg extraction path uses. It is -1 for Off and
-	// sidecar choices.
-	EmbedIdx int
-	// Selected mirrors the backend's current selection flag. Off and sidecar
-	// choices leave it false: whether they are active depends on the subtitle
-	// mode, which the caller owns.
-	Selected bool
-}
-
-// MenuLabel returns the text to render for the choice. A track with its own
-// metadata keeps that label untouched; otherwise the fallback wording is
-// translated with tr. A nil tr yields the Simplified Chinese base strings.
-func (c subtitleTrackChoice) MenuLabel(tr func(string) string) string {
-	if c.Label != "" {
-		return c.Label
-	}
-	if tr == nil {
-		tr = func(s string) string { return s }
-	}
-	switch c.Kind {
-	case subtitleTrackOff:
-		return tr("关闭字幕")
-	case subtitleTrackSidecar:
-		return tr("外挂字幕")
-	case subtitleTrackEmbedded:
-		return tr("内嵌字幕") + " #" + strconv.Itoa(c.EmbedIdx+1)
-	}
-	return ""
-}
-
-// mergeSubtitleTrackOptions builds the unified subtitle menu list: an Off
-// entry, one entry per embedded native track in backend order, and the
-// external sidecar track when sidecarLabel is non-empty.
-func mergeSubtitleTrackOptions(embedded []player.BackendTrack, sidecarLabel string) []subtitleTrackChoice {
-	choices := make([]subtitleTrackChoice, 0, len(embedded)+2)
-	choices = append(choices, subtitleTrackChoice{
-		Kind:     subtitleTrackOff,
-		TrackID:  subtitleTrackOffID,
-		EmbedIdx: -1,
-	})
-	for i, trk := range embedded {
-		// Keep the locale-independent metadata used by these track choices.
-		rawLanguage := strings.TrimSpace(trk.Language)
-		languageLabel := strings.ToUpper(rawLanguage)
-		if strings.EqualFold(rawLanguage, "und") {
-			languageLabel = ""
-		}
-		choices = append(choices, subtitleTrackChoice{
-			Kind:     subtitleTrackEmbedded,
-			Label:    subtitleTrackMetadataLabel(trk.Name, languageLabel, trk.Codec),
-			Language: rawLanguage,
-			Codec:    strings.TrimSpace(trk.Codec),
-			TrackID:  trk.ID,
-			EmbedIdx: i,
-			Selected: trk.Selected,
-		})
-	}
-	if label := strings.TrimSpace(sidecarLabel); label != "" {
-		choices = append(choices, subtitleTrackChoice{
-			Kind:     subtitleTrackSidecar,
-			Label:    label,
-			TrackID:  subtitleTrackOffID,
-			EmbedIdx: -1,
-		})
-	}
-	return choices
-}
 
 // nativeSubtitleTrackLabel formats an embedded track's localized metadata.
 // An empty label lets the menu supply a fallback.
@@ -163,12 +69,10 @@ type cueAttemptQueueItem struct {
 // nativeSubtitleBridge caches timing information on the UI thread. Cues are
 // sorted by start time. Translation updates only change their Translated field.
 type nativeSubtitleBridge struct {
-	idx               *subtitle.LiveCueIndex
 	sortedIdx         *subtitle.SortedCueIndex
 	gen               uint64
 	first             *subtitle.Cue
 	length            int
-	maxEnd            []time.Duration // latest end among cues through each index
 	transAttempts     map[uint64]time.Time
 	transAttemptQueue []cueAttemptQueueItem
 	transAttemptHead  int
@@ -177,73 +81,13 @@ type nativeSubtitleBridge struct {
 	transErrorQueue   []uint64
 	transErrorHead    int
 	lastActiveIDs     []uint64
+	activeIndicesBuf  []int
+	activeIDsBuf      []uint64
 	lastAttemptCueID  uint64
 	busyRetryPending  bool
 	transAttemptLoad  uint64
 	transAttemptSub   uint64
 	transAttemptGen   uint64
-}
-
-// ActiveCue reports the most recently started active cue and the next instant
-// its identity can change. Even consecutive cues with matching original text
-// can have different translations. Equal starts retain input order.
-func (b *nativeSubtitleBridge) ActiveCue(cues []subtitle.Cue, gen uint64, pos time.Duration, offsetMs int64) (idx int, cue subtitle.Cue, nextChange time.Duration, hasNext bool, found bool) {
-	b.bindCues(cues, gen)
-	if len(b.maxEnd) != len(cues) {
-		b.maxEnd = slices.Grow(b.maxEnd, len(cues)-len(b.maxEnd))
-		for i := len(b.maxEnd); i < len(cues); i++ {
-			end := cues[i].End
-			if i > 0 {
-				end = max(end, b.maxEnd[i-1])
-			}
-			b.maxEnd = append(b.maxEnd, end)
-		}
-	}
-	offsetMs = min(max(offsetMs, math.MinInt64/int64(time.Millisecond)), math.MaxInt64/int64(time.Millisecond))
-	t := nativeSubtitleOffsetTime(pos, -offsetMs)
-	hi := sort.Search(len(cues), func(i int) bool { return cues[i].Start > t })
-	idx = -1
-	if hi < len(cues) {
-		nextChange, hasNext = cues[hi].Start, true
-	}
-	// Stop at the first expired prefix, including on frames in a caption gap.
-	for i := hi - 1; i >= 0 && b.maxEnd[i] > t; i-- {
-		if found && cues[i].Start != cue.Start {
-			break
-		}
-		if t < cues[i].End {
-			idx, cue, found = i, cues[i], true
-		}
-	}
-	if found && (!hasNext || cue.End < nextChange) {
-		nextChange, hasNext = cue.End, true
-	}
-	if hasNext {
-		nextChange = nativeSubtitleOffsetTime(nextChange, offsetMs)
-		hasNext = nextChange > pos
-	}
-	return
-}
-
-// ActiveText returns the caption text visible at pos with the user's subtitle
-// delay applied, plus the next position after pos at which that text changes.
-// The caller keeps the current overlay until nextChange and schedules a
-// repaint there instead of polling; hasNext is false when the text never
-// changes again.
-func (b *nativeSubtitleBridge) ActiveText(cues []subtitle.Cue, gen uint64, pos time.Duration, offsetMs int) (text string, nextChange time.Duration, hasNext bool) {
-	b.bindCues(cues, gen)
-	if b.idx == nil {
-		b.idx = subtitle.NewLiveCueIndex(cues)
-	}
-	idx := b.idx
-	if idx.Len() == 0 {
-		return "", 0, false
-	}
-	// LiveCueIndex adds a lookup offset. A positive playback delay looks back.
-	lookupOffsetMs := -max(offsetMs, -math.MaxInt)
-	text = idx.ActiveText(pos, lookupOffsetMs)
-	nextChange, hasNext = idx.NextChangeAfter(pos, lookupOffsetMs)
-	return text, nextChange, hasNext
 }
 
 // nativeSubtitleOffsetTime applies a millisecond subtitle delay to pos with
@@ -273,38 +117,13 @@ func (b *nativeSubtitleBridge) ActiveCues(cues []subtitle.Cue, gen uint64, pos t
 	}
 	offsetMs = min(max(offsetMs, math.MinInt64/int64(time.Millisecond)), math.MaxInt64/int64(time.Millisecond))
 	t := nativeSubtitleOffsetTime(pos, -offsetMs)
-	indices, nextChange, hasNext = b.sortedIdx.ActiveIndices(t, nil)
+	b.activeIndicesBuf, nextChange, hasNext = b.sortedIdx.ActiveIndices(t, b.activeIndicesBuf[:0])
+	indices = b.activeIndicesBuf
 	if hasNext {
 		nextChange = nativeSubtitleOffsetTime(nextChange, offsetMs)
 		hasNext = nextChange > pos
 	}
 	return indices, nextChange, hasNext
-}
-
-// SortedCueAt returns the latest active cue at pos using a cached prefix-max-end
-// index so dialogue gaps do not scan the preceding track.
-func (b *nativeSubtitleBridge) SortedCueAt(cues []subtitle.Cue, gen uint64, pos time.Duration) *subtitle.Cue {
-	b.bindCues(cues, gen)
-	if len(cues) == 0 {
-		return nil
-	}
-	if b.sortedIdx == nil {
-		b.sortedIdx = subtitle.NewSortedCueIndex(cues)
-	}
-	return b.sortedIdx.At(pos)
-}
-
-// SortedCuesAt returns all cues active at pos in ascending start-time (and
-// input) order using the cached prefix-max-end index.
-func (b *nativeSubtitleBridge) SortedCuesAt(cues []subtitle.Cue, gen uint64, pos time.Duration) []*subtitle.Cue {
-	b.bindCues(cues, gen)
-	if len(cues) == 0 {
-		return nil
-	}
-	if b.sortedIdx == nil {
-		b.sortedIdx = subtitle.NewSortedCueIndex(cues)
-	}
-	return b.sortedIdx.AllAt(pos)
 }
 
 func (b *nativeSubtitleBridge) clearTranslationState() {
@@ -325,9 +144,7 @@ func (b *nativeSubtitleBridge) clearTranslationState() {
 // batch merges into or trims the active track while preserving surviving cues'
 // stable IDs).
 func (b *nativeSubtitleBridge) invalidateIndices() {
-	b.idx = nil
 	b.sortedIdx = nil
-	b.maxEnd = b.maxEnd[:0]
 	b.first = nil
 	b.length = 0
 }
@@ -593,11 +410,8 @@ func (b *nativeSubtitleBridge) bindCues(cues []subtitle.Cue, gen uint64) {
 		first = &cues[0]
 	}
 	if b.gen != gen || b.first != first || b.length != len(cues) {
-		if b.first != first || len(cues) <= b.length {
-			b.maxEnd = b.maxEnd[:0]
-		}
 		b.gen, b.first, b.length = gen, first, len(cues)
-		b.idx, b.sortedIdx = nil, nil
+		b.sortedIdx = nil
 	}
 }
 

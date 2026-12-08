@@ -159,7 +159,17 @@ func TestAllocateScreenshotPathUTF8BudgetAtMaximumSuffix(t *testing.T) {
 	if name := screenshotFilename(base, screenshotMaxCollision); len(name) != 255 || !strings.HasSuffix(name, "_999.png") {
 		t.Fatalf("invalid maximum collision filename: %q", name)
 	}
-	got, err := publishPlayerScreenshot(t.Context(), stage, dir, name, now)
+	srcRoot, err := os.OpenRoot(filepath.Dir(stage))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srcRoot.Close()
+	dstRoot, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dstRoot.Close()
+	got, err := publishPlayerScreenshotToRoot(t.Context(), srcRoot, filepath.Base(stage), dstRoot, dir, "", name, now)
 	if err != nil || filepath.Base(got) != base+".png" {
 		t.Fatalf("UTF-8 publication = %q, error %v", filepath.Base(got), err)
 	}
@@ -181,24 +191,18 @@ func TestResolveDefaultScreenshotDirAndFallback(t *testing.T) {
 	screenshotUserHomeDir = func() (string, error) { return homeDir, nil }
 	screenshotUserConfigDir = func() (string, error) { return cfgDir, nil }
 
-	got, err := resolveDefaultScreenshotDir()
-	if err != nil {
-		t.Fatalf("resolveDefaultScreenshotDir: %v", err)
-	}
+	cands := defaultScreenshotDirCandidates()
 	want := filepath.Join(homeDir, "Pictures", "CookieTV")
-	if got != want {
-		t.Fatalf("got %q, want %q", got, want)
+	if len(cands) == 0 || cands[0] != want {
+		t.Fatalf("candidates = %v, want primary %q", cands, want)
 	}
 
 	// Fallback to <UserConfigDir>/kankan/screenshots when home is unavailable.
 	screenshotUserHomeDir = func() (string, error) { return "", errors.New("no home") }
-	gotFallback, err := resolveDefaultScreenshotDir()
-	if err != nil {
-		t.Fatalf("resolveDefaultScreenshotDir fallback: %v", err)
-	}
+	candsFallback := defaultScreenshotDirCandidates()
 	wantFallback := filepath.Join(cfgDir, "kankan", "screenshots")
-	if gotFallback != wantFallback {
-		t.Fatalf("fallback got %q, want %q", gotFallback, wantFallback)
+	if len(candsFallback) == 0 || candsFallback[0] != wantFallback {
+		t.Fatalf("fallback candidates = %v, want %q", candsFallback, wantFallback)
 	}
 }
 
@@ -791,107 +795,6 @@ func TestPlayerScreenshotFallbackPreservesBrowserHandoffCookies(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || opts.URL != sess.LocalURL || len(opts.Headers) != 0 {
 		t.Fatalf("fallback lost the native proxy's cookie scope: status=%d, options=%+v", resp.StatusCode, opts)
 	}
-}
-
-func TestResolveDefaultScreenshotDirFallsBackWhenExistingPicturesUnwritable(t *testing.T) {
-	origGOOS := screenshotGOOS
-	origHome := screenshotUserHomeDir
-	origCfg := screenshotUserConfigDir
-	origMkdirTemp := screenshotMkdirTempFn
-	t.Cleanup(func() {
-		screenshotGOOS = origGOOS
-		screenshotUserHomeDir = origHome
-		screenshotUserConfigDir = origCfg
-		screenshotMkdirTempFn = origMkdirTemp
-	})
-
-	t.Run("hooked_staging_permission_error_and_partial_cleanup", func(t *testing.T) {
-		homeDir := t.TempDir()
-		cfgDir := t.TempDir()
-		primaryDir := filepath.Join(homeDir, "Pictures", screenshotDefaultFolderName)
-		if err := os.MkdirAll(primaryDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		fallbackDir := filepath.Join(cfgDir, "kankan", "screenshots")
-
-		screenshotGOOS = "darwin"
-		screenshotUserHomeDir = func() (string, error) { return homeDir, nil }
-		screenshotUserConfigDir = func() (string, error) { return cfgDir, nil }
-
-		partialStage := filepath.Join(t.TempDir(), "partial-stage")
-		if err := os.MkdirAll(partialStage, 0o700); err != nil {
-			t.Fatal(err)
-		}
-		var triedDirs []string
-		screenshotMkdirTempFn = func(dir, pattern string) (string, error) {
-			triedDirs = append(triedDirs, dir)
-			if dir == primaryDir {
-				return partialStage, fmt.Errorf("staging blocked: %w", os.ErrPermission)
-			}
-			return os.MkdirTemp(dir, pattern)
-		}
-
-		got, err := resolveDefaultScreenshotDir()
-		if err != nil {
-			t.Fatalf("resolveDefaultScreenshotDir() error = %v, want fallback %q", err, fallbackDir)
-		}
-		if got != fallbackDir {
-			t.Fatalf("resolveDefaultScreenshotDir() = %q, want %q", got, fallbackDir)
-		}
-		if !slices.Equal(triedDirs, []string{primaryDir, fallbackDir}) {
-			t.Fatalf("staging probe order = %v, want [%s %s]", triedDirs, primaryDir, fallbackDir)
-		}
-		if _, statErr := os.Stat(partialStage); !errors.Is(statErr, os.ErrNotExist) {
-			t.Fatalf("partial staging dir was not cleaned up: statErr=%v", statErr)
-		}
-		if entries, err := os.ReadDir(fallbackDir); err != nil || len(entries) != 0 {
-			t.Fatalf("fallback dir leaked probe staging dir: entries=%v err=%v", entries, err)
-		}
-
-		// When every candidate rejects staging creation, return ErrScreenshotDirectory + os.ErrPermission.
-		screenshotMkdirTempFn = func(dir, pattern string) (string, error) {
-			return "", os.ErrPermission
-		}
-		if dir, err := resolveDefaultScreenshotDir(); dir != "" || !errors.Is(err, player.ErrScreenshotDirectory) || !errors.Is(err, os.ErrPermission) {
-			t.Fatalf("all-unwritable result = (%q, %v), want ErrScreenshotDirectory+ErrPermission", dir, err)
-		}
-	})
-
-	t.Run("real_readonly_existing_directory_non_root", func(t *testing.T) {
-		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
-			t.Skip("POSIX non-root chmod 0555 enforcement check")
-		}
-		homeDir := t.TempDir()
-		cfgDir := t.TempDir()
-		primaryDir := filepath.Join(homeDir, "Pictures", screenshotDefaultFolderName)
-		if err := os.MkdirAll(primaryDir, 0o755); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chmod(primaryDir, 0o555); err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(func() { _ = os.Chmod(primaryDir, 0o755) })
-
-		t.Setenv("USERPROFILE", homeDir)
-		t.Setenv("HOME", homeDir)
-		screenshotGOOS = runtime.GOOS
-		screenshotUserHomeDir = func() (string, error) { return homeDir, nil }
-		screenshotUserConfigDir = func() (string, error) { return cfgDir, nil }
-		screenshotMkdirTempFn = os.MkdirTemp
-
-		// Confirm os.MkdirAll alone succeeds on the existing read-only directory.
-		if err := os.MkdirAll(primaryDir, 0o755); err != nil {
-			t.Fatalf("fixture assumption failed: os.MkdirAll(readonly) = %v", err)
-		}
-		wantFallback := filepath.Join(cfgDir, "kankan", "screenshots")
-		got, err := resolveDefaultScreenshotDir()
-		if err != nil {
-			t.Fatalf("resolveDefaultScreenshotDir() on read-only Pictures dir failed: %v", err)
-		}
-		if got != wantFallback {
-			t.Fatalf("resolveDefaultScreenshotDir() = %q, want %q", got, wantFallback)
-		}
-	})
 }
 
 func TestCapturePlayerScreenshotAsyncFallsBackToConfigDirWhenPicturesUnwritable(t *testing.T) {

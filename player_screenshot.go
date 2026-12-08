@@ -233,50 +233,6 @@ func verifyPublishedScreenshotPath(dstRoot *os.Root, dstDir, filename string) er
 	return nil
 }
 
-// probeWritableScreenshotDir ensures the first writable non-symlink candidate
-// directory exists and verifies writability by creating and immediately
-// removing an isolated probe directory via a pinned *os.Root handle.
-func probeWritableScreenshotDir(candidates []string) (string, error) {
-	var dirErr error
-	for _, candidate := range candidates {
-		candidate = strings.TrimSpace(candidate)
-		if candidate == "" {
-			continue
-		}
-		dirRoot, openErr := openNonSymlinkScreenshotDir(candidate)
-		if openErr != nil {
-			dirErr = errors.Join(dirErr, openErr)
-			continue
-		}
-		stagePath, stageErr := createScreenshotStageInDir(candidate)
-		if stageErr != nil {
-			_ = dirRoot.Close()
-			dirErr = errors.Join(dirErr, stageErr)
-			continue
-		}
-		if rel, relErr := filepath.Rel(candidate, stagePath); relErr == nil &&
-			rel != "." && rel != ".." && !strings.ContainsRune(rel, filepath.Separator) {
-			_ = dirRoot.RemoveAll(rel)
-		} else {
-			_ = os.RemoveAll(stagePath)
-		}
-		_ = dirRoot.Close()
-		return candidate, nil
-	}
-	return "", errors.Join(player.ErrScreenshotDirectory, dirErr)
-}
-
-// resolveDefaultScreenshotDir returns the platform screenshot folder:
-//   - macOS / Linux: ~/Pictures/CookieTV
-//   - Windows:       %USERPROFILE%\Pictures\CookieTV
-//
-// If the user's home/Pictures location is unavailable or unwritable (including
-// an existing read-only directory), it falls back to
-// <UserConfigDir>/kankan/screenshots.
-func resolveDefaultScreenshotDir() (string, error) {
-	return probeWritableScreenshotDir(defaultScreenshotDirCandidates())
-}
-
 // sanitizeScreenshotChannelName converts an untrusted channel display name into
 // a safe cross-platform filename stem, stripping URLs, credentials, control
 // characters, path separators, Windows-illegal characters, and reserved device
@@ -480,22 +436,6 @@ func publishPlayerScreenshotToPinnedAndFallback(
 		return "", pubErr
 	}
 	return "", player.ErrScreenshotDirectory
-}
-
-// publishPlayerScreenshot takes the first available filename in the capture's
-// timestamp series. Publication checks for collisions without overwriting files.
-func publishPlayerScreenshot(ctx context.Context, stagedPath, dir, channelName string, now time.Time) (string, error) {
-	srcRoot, err := os.OpenRoot(filepath.Dir(stagedPath))
-	if err != nil {
-		return "", err
-	}
-	defer srcRoot.Close()
-	dstRoot, err := os.OpenRoot(dir)
-	if err != nil {
-		return "", err
-	}
-	defer dstRoot.Close()
-	return publishPlayerScreenshotToRoot(ctx, srcRoot, filepath.Base(stagedPath), dstRoot, dir, "", channelName, now)
 }
 
 func screenshotFilename(stem string, collision int) string {

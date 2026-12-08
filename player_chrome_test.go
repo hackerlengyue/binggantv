@@ -2110,6 +2110,67 @@ func (h *subtitleOverlayHarness) rebuild() {
 // wakeCount is how many repaints the overlay's own scheduling requested.
 func (h *subtitleOverlayHarness) wakeCount() int { return h.wakes }
 
+var playerSubtitleOverlayRepaint func()
+
+func (a *app) renderPlayerSubtitleOverlay(pos time.Duration, paintControls ...bool) {
+	if a.player.subtitleMode == 0 {
+		return
+	}
+	c := ui.Current()
+	ex := a.playerExtra()
+	controlsVisible := !ex.chrome.hidden
+	if len(paintControls) > 0 {
+		controlsVisible = paintControls[0]
+	}
+	w := &windowSignals{
+		kind:     windowPlayer,
+		scope:    winScopePlayer,
+		alive:    true,
+		size:     c.Size(),
+		titleBar: c.TitleBar(),
+	}
+	repaint := ui.NewSignal[uint64](0)
+	var cancel func()
+	ui.DynamicOn(func() uint64 { return repaint.Get() }, func(_ uint64) {
+		ui.OnCleanup(func() {
+			if cancel != nil {
+				cancel()
+				cancel = nil
+			}
+		})
+		cx, cy := a.floatingSubtitleCenter()
+		m := &playerMount{
+			a: a,
+			w: w,
+			ui: playerUISignals{
+				paintControls: ui.NewSignal(controlsVisible),
+				captionEmpty:  ui.NewSignal(true),
+				subCenterX:    ui.NewSignal(float32(cx)),
+				subCenterY:    ui.NewSignal(float32(cy)),
+			},
+		}
+		view := m.playerCaptionAt(c.Now(), pos)
+		m.ui.caption = ui.NewSignal(view)
+		if m.captionWait > 0 {
+			if cancel != nil {
+				cancel()
+			}
+			cancel = c.After(m.captionWait, func() {
+				cancel = nil
+				if playerSubtitleOverlayRepaint != nil {
+					playerSubtitleOverlayRepaint()
+					return
+				}
+				repaint.Set(repaint.Peek() + 1)
+			})
+		}
+		if view.orig == "" && view.trans == "" && view.status == "" && view.warning == "" {
+			return
+		}
+		m.buildSubtitleOverlay()
+	})
+}
+
 func newSubtitleOverlayHarness(t *testing.T, render func(), width, height float32) *subtitleOverlayHarness {
 	t.Helper()
 	h := &subtitleOverlayHarness{tick: ui.NewSignal[uint64](0)}
@@ -2125,4 +2186,218 @@ func newSubtitleOverlayHarness(t *testing.T, render func(), width, height float3
 		})
 	}, width, height)
 	return h
+}
+
+func TestPlayerRoutesDrawerClearsStaleProxyTimeoutOnProxyEdit(t *testing.T) {
+	a := newTestAppWithStore(t)
+	a.settings.language = "简体中文"
+	a.settings.showDelay = true
+	a.settings.useSystemHTTPProxy = false
+
+	// Local closed listener acts as a deterministic dead proxy producing "超时".
+	deadSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+	}))
+	deadHost, deadPort, ok := strings.Cut(strings.TrimPrefix(deadSrv.URL, "http://"), ":")
+	if !ok {
+		t.Fatalf("unexpected dead server URL %q", deadSrv.URL)
+	}
+	deadSrv.Close()
+
+	a.userProxies = []model.UserProxy{{
+		ID:   "proxy-ce4",
+		Name: "Named Proxy",
+		Type: "HTTP",
+		Host: deadHost,
+		Port: deadPort,
+	}}
+	ch := model.Channel{
+		model.KeyName:          "Proxy Route Channel",
+		model.KeyURL:           "http://192.0.2.99/live.m3u8",
+		model.KeySourceProxyID: "proxy-ce4",
+	}
+	ch.EnsureKey()
+	a.player.channel = ch.Clone()
+	a.player.playlist = []model.Channel{ch.Clone()}
+	a.player.sessionActive = true
+	a.player.playing = true
+	a.player.loadReqID = 1
+	a.player.nativeActive = true
+	a.player.nativeSurf = newFakeNativePlayerSurface(backendKindAppleplayer)
+	a.player.nativeSnap.State = "playing"
+	a.player.drawerOpen = true
+	a.player.drawerTab = 2
+
+	targetBefore := a.playerRouteProbeTarget(nil, a.player.channel)
+	if targetBefore.key == "" {
+		t.Fatal("expected non-empty route probe key for named proxy channel")
+	}
+	done := make(chan preview.LatencyEntry, 1)
+	client, err := a.httpClientForChannel(nil, a.player.channel)
+	if err != nil {
+		t.Fatalf("httpClientForChannel: %v", err)
+	}
+	if !a.previewMgr.RefreshLatency(t.Context(), client, targetBefore.key, targetBefore.url, "", nil, func(e preview.LatencyEntry) {
+		done <- e
+	}) {
+		t.Fatal("RefreshLatency did not enqueue probe")
+	}
+	select {
+	case entry := <-done:
+		if entry.Reachable {
+			t.Fatalf("expected unreachable probe through dead proxy, got %+v", entry)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for dead proxy probe")
+	}
+
+	tt := newUITester(t, func() { a.playerView(nil) }, 960, 560)
+	tt.Frame()
+	if !tt.HasText("超时") {
+		t.Fatalf("expected initial 超时 badge in open Routes drawer, texts=%v", tt.Texts())
+	}
+
+	// Edit the named proxy's host/port in Settings while leaving the Routes
+	// drawer open and publish changeAll, just as Settings save does.
+	a.userProxies[0].Host = "127.0.0.1"
+	a.userProxies[0].Port = "18889"
+	targetAfter := a.playerRouteProbeTarget(nil, a.player.channel)
+	if targetAfter.key == "" || targetAfter.key == targetBefore.key {
+		t.Fatalf("expected route probe key to change after proxy edit: before=%q after=%q", targetBefore.key, targetAfter.key)
+	}
+	a.publishUI(changeAll)
+	tt.Frame()
+	if tt.HasText("超时") {
+		t.Fatalf("stale 超时 badge remained in Routes drawer after named proxy edit: texts=%v", tt.Texts())
+	}
+}
+
+func BenchmarkProjectPlayerChrome_20kPlaylist(b *testing.B) {
+	a := newApp()
+	defer a.shutdown()
+
+	const n = 20_000
+	playlist := make([]model.Channel, n)
+	cfgIDs := make([]string, n)
+	for i := range n {
+		ch := model.Channel{
+			model.KeyName:       fmt.Sprintf("Channel %05d HD", i),
+			model.KeyURL:        fmt.Sprintf("http://example.test/live/%05d.m3u8", i),
+			model.KeyGroupTitle: fmt.Sprintf("Group %02d", i%32),
+			model.KeyTvgLogo:    fmt.Sprintf("http://example.test/logo/%05d.png", i),
+			model.KeyTvgID:      fmt.Sprintf("tvg-%05d", i),
+		}
+		ch.EnsureKey()
+		playlist[i] = ch
+		cfgIDs[i] = "cfg-bench"
+	}
+	a.player.configID = "cfg-bench"
+	a.player.channel = playlist[0].Clone()
+	a.player.playlist = playlist
+	a.player.playlistConfigIDs = cfgIDs
+	a.player.playlistIdx = 0
+	a.player.sessionActive = true
+	a.player.playing = true
+
+	w := &windowSignals{kind: windowPlayer, scope: winScopePlayer, alive: true}
+	a.initPlayerSignals(w)
+	a.projectPlayerChrome(w)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		a.projectPlayerChrome(w)
+	}
+}
+
+func BenchmarkPlayerTickReadoutsAndCaptions(b *testing.B) {
+	a := newApp()
+	defer a.shutdown()
+
+	ch := model.Channel{
+		model.KeyName: "Bench VOD",
+		model.KeyURL:  "http://example.test/vod.mp4",
+	}
+	ch.EnsureKey()
+	a.player.channel = ch
+	a.player.sessionActive = true
+	a.player.playing = true
+	a.player.loadReqID = 1
+	a.player.subtitleMode = 1
+	a.settings.subTranslationMode = "双语"
+	a.player.metrics = &player.StreamMetrics{
+		Width:        1920,
+		Height:       1080,
+		FPS:          60,
+		VideoBitrate: 8_500_000,
+	}
+	a.player.subCues = []subtitle.Cue{
+		{Start: 10 * time.Second, End: 20 * time.Second, Text: "Hello world", Translated: "你好，世界"},
+		{Start: 25 * time.Second, End: 35 * time.Second, Text: "Next line", Translated: "下一句"},
+	}
+	a.playerExtra().subCuesGen = 1
+
+	w := &windowSignals{kind: windowPlayer, scope: winScopePlayer, alive: true}
+	a.initPlayerSignals(w)
+	m := &playerMount{
+		a: a,
+		w: w,
+		p: &w.player,
+		ui: playerUISignals{
+			seekReadout:    ui.NewSignal(""),
+			hudBitrate:     ui.NewSignal(""),
+			hudSpeed:       ui.NewSignal(""),
+			seekMarks:      ui.NewSignal(aptvSliderMarks{}),
+			screenshotBusy: ui.NewSignal(false),
+			subtitleOn:     ui.NewSignal(true),
+			subCenterX:     ui.NewSignal[float32](0.5),
+			subCenterY:     ui.NewSignal[float32](0.9),
+			caption:        ui.NewSignal(playerCaptionView{}),
+			captionEmpty:   ui.NewSignal(false),
+			volumeBucket:   ui.NewSignal(2),
+			muted:          ui.NewSignal(false),
+			sleepText:      ui.NewSignal(""),
+			hudResolution:  ui.NewSignal(""),
+		},
+	}
+	now := time.Unix(1_700_000_000, 0)
+	dur := 2 * time.Hour
+	m.tickReadouts(now, 15*time.Second, dur)
+	m.tickCaptions(now, 15*time.Second)
+	m.syncReadoutSignals()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	var step int64
+	for b.Loop() {
+		// Advance within the same whole second (60Hz ticks at +16ms mod 900ms).
+		pos := 15*time.Second + time.Duration((step*16)%900)*time.Millisecond
+		step++
+		m.tickReadouts(now, pos, dur)
+		m.tickCaptions(now, pos)
+		m.syncReadoutSignals()
+	}
+}
+
+func BenchmarkCurrentPlayerRoutes(b *testing.B) {
+	a := newApp()
+	defer a.shutdown()
+
+	ch := model.Channel{
+		model.KeyName: "Multi Route",
+		model.KeyURL:  "http://example.test/r1.m3u8",
+	}
+	ch.EnsureKey()
+	ch.SetSubChannels([]model.Channel{
+		{model.KeyName: "Backup 1", model.KeyURL: "http://example.test/r2.m3u8"},
+		{model.KeyName: "Backup 2", model.KeyURL: "http://example.test/r3.m3u8"},
+	})
+	a.player.channel = ch
+	_ = a.currentPlayerRoutes()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		_ = a.currentPlayerRoutes()
+	}
 }

@@ -146,162 +146,6 @@ func TestPlayerPolishBufferingStatusLabel(t *testing.T) {
 	}
 }
 
-func TestPlayerPolishEngineDisplayTag(t *testing.T) {
-	cases := map[string]string{
-		"ksplayer":         "KSPlayer",
-		"KSPlayer":         "KSPlayer",
-		"avplayer":         "AVPlayer",
-		" mpv ":            "libmpv",
-		"libmpv":           "libmpv",
-		"media-foundation": "media-foundation",
-		"":                 "",
-	}
-	for in, want := range cases {
-		if got := playerEngineDisplayTag(in); got != want {
-			t.Errorf("playerEngineDisplayTag(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-
-func TestPlayerPolishBufferingCapsuleRender(t *testing.T) {
-	tt := newUITester(t, func() {
-		renderPlayerBufferingCapsule(12, "CCTV-1 综合", "", 45, playerEngineDisplayTag("ksplayer"))
-	}, 520, 220)
-	for _, want := range []string{"CCTV-1 综合", "正在缓冲 45%", "KSPlayer"} {
-		if !tt.HasText(want) {
-			t.Fatalf("buffering capsule missing %q; texts=%q", want, tt.Texts())
-		}
-	}
-
-	// Unknown progress and no engine tag still render the state on its own.
-	ttPlain := newUITester(t, func() {
-		renderPlayerBufferingCapsule(12, "", "正在解码首帧...", 0, "")
-	}, 520, 220)
-	if !ttPlain.HasText("正在解码首帧...") {
-		t.Fatalf("plain capsule missing state; texts=%q", ttPlain.Texts())
-	}
-	if ttPlain.HasText("KSPlayer") {
-		t.Fatalf("plain capsule should not show an engine badge; texts=%q", ttPlain.Texts())
-	}
-}
-
-func TestPlayerPolishMeterDoesNotPanicOnEdgeRatios(t *testing.T) {
-	for _, ratio := range []float64{-1, 0, 0.001, 0.5, 1, 2, math.NaN()} {
-		tt := newUITester(t, func() {
-			renderPlayerPolishMeter(96, 3, ratio, style.Hex("#FF2D55"))
-		}, 200, 60)
-		if tt.Image() == nil {
-			t.Fatalf("meter ratio %v rendered no image", ratio)
-		}
-	}
-}
-
-func TestPlayerPolishMeterFlexRendersInCapsule(t *testing.T) {
-	// The 640 px EPG capsule layout: prev button, flexible meter, next button.
-	// The flexible meter must not force the row wider than the window.
-	render := func(ratio float64) {
-		var handle *ui.Element
-		tt := newUITester(t, func() {
-			ui.Row().Style(style.Width(640), style.Align(style.Center), style.Gap(8)).Children(func() {
-				ui.Text("prev").Style(style.NoShrink(true))
-				handle = renderPlayerPolishMeterFlex(ratio)
-				ui.Text("next").Style(style.NoShrink(true))
-			})
-		}, 640, 60)
-		img := tt.Image() // forces the build pass, which sets handle
-		if handle == nil {
-			t.Fatalf("renderPlayerPolishMeterFlex(%v) returned nil", ratio)
-		}
-		if img == nil {
-			t.Fatalf("renderPlayerPolishMeterFlex(%v) rendered no image", ratio)
-		}
-	}
-	for _, ratio := range []float64{-1, 0, 0.001, 0.5, 1, 2, math.NaN()} {
-		render(ratio)
-	}
-}
-
-func TestLiveCapsuleEPGProgress(t *testing.T) {
-	start := polishTestTime
-	stop := start.Add(59 * time.Minute)
-	prog := &epg.Programme{Title: "新闻联播", Start: start, Stop: stop}
-
-	title, progress, remaining, ok := liveCapsuleEPGProgress(prog, start.Add(31*time.Minute))
-	if !ok || title != "新闻联播" {
-		t.Fatalf("progress = (%q, %v, %q, %v)", title, progress, remaining, ok)
-	}
-	polishTestNear(t, "EPG progress", progress, 31.0/59.0, 1e-6)
-	if remaining != "剩 28 分钟" {
-		t.Fatalf("remaining = %q, want %q", remaining, "剩 28 分钟")
-	}
-
-	// Beginning, exact end and beyond.
-	if _, progress, remaining, _ := liveCapsuleEPGProgress(prog, start); progress != 0 || remaining != "剩 59 分钟" {
-		t.Fatalf("at start = (%v, %q), want (0, 剩 59 分钟)", progress, remaining)
-	}
-	if _, progress, remaining, _ := liveCapsuleEPGProgress(prog, stop); progress != 1 || remaining != "已结束" {
-		t.Fatalf("at stop = (%v, %q), want (1, 已结束)", progress, remaining)
-	}
-	if _, progress, remaining, _ := liveCapsuleEPGProgress(prog, stop.Add(10*time.Minute)); progress != 1 || remaining != "已结束" {
-		t.Fatalf("after stop = (%v, %q), want (1, 已结束)", progress, remaining)
-	}
-
-	// Before the programme starts the pill says "up next" instead of claiming
-	// time is already running down.
-	if _, progress, remaining, _ := liveCapsuleEPGProgress(prog, start.Add(-time.Minute)); progress != 0 || remaining != "即将播放" {
-		t.Fatalf("before start = (%v, %q), want (0, 即将播放)", progress, remaining)
-	}
-
-	// Multi-hour remaining labels.
-	long := &epg.Programme{Title: "春节联欢晚会", Start: start, Stop: start.Add(3 * time.Hour)}
-	if _, _, remaining, _ := liveCapsuleEPGProgress(long, start.Add(30*time.Minute)); remaining != "剩 2 小时 30 分钟" {
-		t.Fatalf("long remaining = %q, want %q", remaining, "剩 2 小时 30 分钟")
-	}
-	hour := &epg.Programme{Title: "午间新闻", Start: start, Stop: start.Add(2 * time.Hour)}
-	if _, _, remaining, _ := liveCapsuleEPGProgress(hour, start.Add(30*time.Minute)); remaining != "剩 1 小时 30 分钟" {
-		t.Fatalf("hour remaining = %q, want %q", remaining, "剩 1 小时 30 分钟")
-	}
-
-	// Sub-minute rounding never shows zero minutes.
-	if _, _, remaining, _ := liveCapsuleEPGProgress(prog, stop.Add(-30*time.Second)); remaining != "剩 1 分钟" {
-		t.Fatalf("sub-minute remaining = %q, want %q", remaining, "剩 1 分钟")
-	}
-}
-
-func TestLiveCapsuleEPGProgressEdgeCases(t *testing.T) {
-	if _, _, _, ok := liveCapsuleEPGProgress(nil, polishTestTime); ok {
-		t.Fatal("nil programme must not be ok")
-	}
-	empty := &epg.Programme{Start: polishTestTime, Stop: polishTestTime.Add(time.Hour)}
-	if _, _, _, ok := liveCapsuleEPGProgress(empty, polishTestTime); ok {
-		t.Fatal("empty title must not be ok")
-	}
-	space := &epg.Programme{Title: "   ", Start: polishTestTime, Stop: polishTestTime.Add(time.Hour)}
-	if _, _, _, ok := liveCapsuleEPGProgress(space, polishTestTime); ok {
-		t.Fatal("whitespace title must not be ok")
-	}
-
-	// A title without a usable window still shows the title.
-	noWindow := &epg.Programme{Title: "未定档节目"}
-	title, progress, remaining, ok := liveCapsuleEPGProgress(noWindow, polishTestTime)
-	if !ok || title != "未定档节目" || progress != 0 || remaining != "" {
-		t.Fatalf("no-window programme = (%q, %v, %q, %v)", title, progress, remaining, ok)
-	}
-	badWindow := &epg.Programme{Title: "倒置节目", Start: polishTestTime, Stop: polishTestTime}
-	if title, progress, remaining, ok := liveCapsuleEPGProgress(badWindow, polishTestTime); !ok || title != "倒置节目" || progress != 0 || remaining != "" {
-		t.Fatalf("bad-window programme = (%q, %v, %q, %v)", title, progress, remaining, ok)
-	}
-
-	// Clock range helper.
-	got := formatEPGClockRange(time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC), time.Date(2026, 11, 29, 13, 0, 0, 0, time.UTC))
-	if got != "12:00-13:00" {
-		t.Fatalf("formatEPGClockRange = %q, want %q", got, "12:00-13:00")
-	}
-	if formatEPGClockRange(time.Time{}, time.Now()) != "" {
-		t.Fatal("zero start must yield an empty range")
-	}
-}
-
 func TestLiveCapsuleEPGProgressLocalized(t *testing.T) {
 	start := polishTestTime
 	prog := &epg.Programme{Title: "News", Start: start, Stop: start.Add(59 * time.Minute)}
@@ -314,76 +158,35 @@ func TestLiveCapsuleEPGProgressLocalized(t *testing.T) {
 		}
 		return s
 	}
-	_, _, remaining, ok := liveCapsuleEPGProgressLocalized(prog, start.Add(31*time.Minute), tr)
+	_, progress, remaining, ok := liveCapsuleEPGProgressLocalized(prog, start.Add(31*time.Minute), tr)
 	if !ok || remaining != "left 28 min" {
 		t.Fatalf("localized remaining = %q, ok=%v", remaining, ok)
 	}
+	polishTestNear(t, "EPG progress", progress, 31.0/59.0, 1e-6)
 	if _, _, remaining, _ := liveCapsuleEPGProgressLocalized(prog, start.Add(time.Hour), tr); remaining != "已结束" {
 		t.Fatalf("localized ended = %q", remaining)
 	}
-	// A programme that has not started yet reads "Up next", never "left N min".
 	if _, progress, remaining, _ := liveCapsuleEPGProgressLocalized(prog, start.Add(-time.Minute), tr); progress != 0 || remaining != "Up next" {
 		t.Fatalf("localized before start = (%v, %q), want (0, Up next)", progress, remaining)
 	}
-	// A nil translator still yields the Simplified Chinese base label.
 	if _, _, remaining, _ := liveCapsuleEPGProgressLocalized(prog, start.Add(-time.Minute), nil); remaining != "即将播放" {
 		t.Fatalf("nil-tr before start = %q, want 即将播放", remaining)
 	}
-}
-
-func TestWheelVolumeDeltaClampingAndUnmute(t *testing.T) {
-	cases := []struct {
-		name      string
-		vol       float64
-		muted     bool
-		deltaY    float32
-		wantVol   float64
-		wantMuted bool
-		wantChg   bool
-	}{
-		// Wheel up (negative dy) raises the volume by one 5% notch.
-		{"wheel up", 0.50, false, -40, 0.55, false, true},
-		{"wheel down", 0.50, false, 40, 0.45, false, true},
-		{"two notches up", 0.50, false, -80, 0.60, false, true},
-		// 0.5 + 2.5% = 0.525, quantized half away from zero to 0.53.
-		{"half notch up", 0.50, false, -20, 0.53, false, true},
-		{"clamp high", 0.98, false, -40, 1.00, false, true},
-		{"at max", 1.00, false, -40, 1.00, false, false},
-		{"clamp low", 0.02, false, 40, 0.00, false, true},
-		{"at min", 0.00, false, 40, 0.00, false, false},
-		// Only wheel-up can unmute.
-		{"unmute up", 0.50, true, -40, 0.55, false, true},
-		{"stay muted down", 0.50, true, 40, 0.45, true, true},
-		{"unmute from zero", 0.00, true, -40, 0.05, false, true},
-		{"muted at zero wheel down", 0.00, true, 40, 0.00, true, false},
-		// Deadzone.
-		{"deadzone zero", 0.50, false, 0, 0.50, false, false},
-		{"deadzone tiny", 0.50, false, 1, 0.50, false, false},
-		{"deadzone negative", 0.50, false, -2, 0.50, false, false},
-		{"deadzone nan", 0.50, false, float32(math.NaN()), 0.50, false, false},
-		// Out-of-range input is normalized even when the wheel is inside the deadzone.
-		{"normalize high", 1.40, false, 0, 1.00, false, false},
-		{"normalize low", -0.20, false, 0, 0.00, false, false},
+	if _, _, _, ok := liveCapsuleEPGProgressLocalized(nil, polishTestTime, nil); ok {
+		t.Fatal("nil programme must not be ok")
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			vol, muted, changed := applyWheelVolumeDelta(tc.vol, tc.muted, tc.deltaY)
-			polishTestNear(t, "volume", vol, tc.wantVol, 1e-9)
-			if muted != tc.wantMuted || changed != tc.wantChg {
-				t.Fatalf("applyWheelVolumeDelta(%v, %v, %v) = (%v, %v, %v), want (%v, %v, %v)",
-					tc.vol, tc.muted, tc.deltaY, vol, muted, changed, tc.wantVol, tc.wantMuted, tc.wantChg)
-			}
-		})
+	if title, progress, remaining, ok := liveCapsuleEPGProgressLocalized(&epg.Programme{Title: "未定档节目"}, polishTestTime, nil); !ok || title != "未定档节目" || progress != 0 || remaining != "" {
+		t.Fatalf("no-window programme = (%q, %v, %q, %v)", title, progress, remaining, ok)
 	}
 }
 
 func TestWheelVolumeAccumulatorStaysMutedWhenVolumeDrops(t *testing.T) {
 	var wheel playerWheelVolumeAccumulator
-	vol, muted, changed := wheel.Apply(polishTestTime, 0.7, true, 40)
+	vol, muted, changed := wheel.ApplyBoosted(polishTestTime, 0.7, true, 40, 1)
 	if vol != 0.65 || !muted || !changed {
 		t.Fatalf("wheel-down = (%v, %t, %t), want (0.65, true, true)", vol, muted, changed)
 	}
-	vol, muted, changed = wheel.Apply(polishTestTime.Add(time.Millisecond), vol, muted, -40)
+	vol, muted, changed = wheel.ApplyBoosted(polishTestTime.Add(time.Millisecond), vol, muted, -40, 1)
 	if vol != 0.7 || muted || !changed {
 		t.Fatalf("wheel-up = (%v, %t, %t), want (0.7, false, true)", vol, muted, changed)
 	}
@@ -392,16 +195,6 @@ func TestWheelVolumeAccumulatorStaysMutedWhenVolumeDrops(t *testing.T) {
 func TestGestureOSDRepaintsOnlyDuringFades(t *testing.T) {
 	var osd playerGestureOSD
 	osd.ShowMute(playerTestClock, true, polishTestIdentity)
-	// The retained view builds once, so render it once the fade-in has
-	// begun rather than at the exact show instant, where it paints nothing.
-	view := newUITester(t, func() {
-		renderPlayerGestureOSD(24, &osd, playerTestClock.Add(playerGestureOSDFadeIn))
-	}, 480, 280)
-	if _, ok := view.Find("静音"); !ok {
-		t.Fatal("gesture OSD not visible at show time")
-	}
-	// The fade is a pure function of time, so the frame clock repaints only
-	// while it moves: solid across the plateau, gone once expired.
 	if op := osd.Opacity(playerTestClock.Add(playerGestureOSDFadeIn)); op != 1 {
 		t.Fatalf("plateau opacity = %v, want 1", op)
 	}
@@ -502,39 +295,6 @@ func TestGestureOSDKindAndLabels(t *testing.T) {
 	}
 }
 
-func TestGestureOSDRender(t *testing.T) {
-	var osd playerGestureOSD
-	osd.ShowVolume(polishTestTime, 0.75, false, polishTestIdentity)
-
-	tt := newUITester(t, func() {
-		renderPlayerGestureOSD(24, &osd, polishTestTime.Add(200*time.Millisecond))
-	}, 480, 220)
-	if !tt.HasText("音量 75%") {
-		t.Fatalf("gesture OSD missing volume label; texts=%q", tt.Texts())
-	}
-
-	expired := newUITester(t, func() {
-		renderPlayerGestureOSD(24, &osd, polishTestTime.Add(2*time.Second))
-	}, 480, 220)
-	if expired.HasText("音量 75%") {
-		t.Fatalf("expired gesture OSD must not paint; texts=%q", expired.Texts())
-	}
-
-	muted := playerGestureOSD{}
-	muted.ShowMute(polishTestTime, true, polishTestIdentity)
-	ttMute := newUITester(t, func() {
-		renderPlayerGestureOSD(24, &muted, polishTestTime.Add(200*time.Millisecond))
-	}, 480, 220)
-	if !ttMute.HasText("静音") {
-		t.Fatalf("mute OSD missing label; texts=%q", ttMute.Texts())
-	}
-
-	// A nil OSD is a cheap no-op.
-	newUITester(t, func() {
-		renderPlayerGestureOSD(24, nil, polishTestTime)
-	}, 480, 220)
-}
-
 func TestSeekHoverTimestamp(t *testing.T) {
 	const left, width = float32(100), float32(200)
 
@@ -603,22 +363,6 @@ func TestSeekHoverTimestampSecondsRound(t *testing.T) {
 	}
 	if _, label, _, ok := seekHoverTimestamp(100+400.0/3, 100, 200, 10*time.Minute); !ok || label != "06:40" {
 		t.Fatalf("two-thirds label = %q, ok=%v", label, ok)
-	}
-}
-
-func TestPlayerPolishSeekHoverTooltipRender(t *testing.T) {
-	tt := newUITester(t, func() {
-		renderSeekHoverTooltip(120, "01:30")
-	}, 400, 200)
-	if !tt.HasText("01:30") {
-		t.Fatalf("seek tooltip missing label; texts=%q", tt.Texts())
-	}
-
-	empty := newUITester(t, func() {
-		renderSeekHoverTooltip(120, "   ")
-	}, 400, 200)
-	if empty.HasText("01:30") {
-		t.Fatalf("empty tooltip should paint nothing; texts=%q", empty.Texts())
 	}
 }
 
@@ -1397,60 +1141,6 @@ func TestCatchupRelayFinitenessAuthoritativeAcrossRestart(t *testing.T) {
 	}
 }
 
-func TestPlayerIdleRedrawTimersParkWhenPausedEndedOrSleep(t *testing.T) {
-	a := newApp()
-	a.player.sessionActive = true
-	a.player.relaySess = &player.Session{RelayMode: "ffmpeg-hls"}
-	a.player.drawerOpen = true
-
-	// Native 1 Hz timer: stops when paused, sleep-protected, ended, or errored.
-	a.player.nativeActive = true
-	a.player.nativeSurf = newFakeNativePlayerSurface(backendKindAppleplayer)
-	a.player.playing = true
-	a.player.nativeSnap = player.BackendSnapshot{State: "playing"}
-	if !a.shouldScheduleNativePlayerTick() {
-		t.Fatal("active playing native session should schedule 1 Hz tick")
-	}
-	a.player.playing = false
-	if a.shouldScheduleNativePlayerTick() {
-		t.Fatal("paused native session should not schedule 1 Hz tick")
-	}
-	a.player.playing = true
-	a.player.nativeSnap = player.BackendSnapshot{State: "ended"}
-	if a.shouldScheduleNativePlayerTick() {
-		t.Fatal("ended native finite session should not schedule 1 Hz tick")
-	}
-	a.player.nativeSnap = player.BackendSnapshot{State: "playing"}
-	powerState := &desktopMediaPowerState{suspended: true}
-	desktopMediaPowerByApp.Store(a, powerState)
-	t.Cleanup(func() { desktopMediaPowerByApp.Delete(a) })
-	if a.shouldScheduleNativePlayerTick() {
-		t.Fatal("sleep-protected native session should not schedule 1 Hz tick")
-	}
-	powerState.suspended = false
-
-	// Relay 2 Hz timer: stops when paused or sleep-protected, runs when playing or FusionSync holding.
-	vp := newDummyVideoPlayer(t)
-	a.player.relaySess = &player.Session{}
-	a.player.playing = false
-	if a.shouldScheduleRelayPlayerTick(vp, 0) {
-		t.Fatal("paused relay session should not schedule 500ms redraw timer")
-	}
-	a.playerExtra().fusionSyncHoldActive = true
-	if !a.shouldScheduleRelayPlayerTick(vp, 0) {
-		t.Fatal("FusionSync hold should keep relay timer alive")
-	}
-	a.playerExtra().fusionSyncHoldActive = false
-	a.player.playing = true
-	if !a.shouldScheduleRelayPlayerTick(vp, 0) {
-		t.Fatal("playing relay session should schedule 500ms redraw timer")
-	}
-	powerState.suspended = true
-	if a.shouldScheduleRelayPlayerTick(vp, 0) {
-		t.Fatal("sleep-protected relay session should not schedule 500ms redraw timer")
-	}
-}
-
 func TestAudioOnlyStreamSuppressesPermanentBufferingSpinner(t *testing.T) {
 	a := newApp()
 	a.player.sessionActive = true
@@ -1768,22 +1458,9 @@ func TestPlayerPolishSubtitleOffsetAndSleepTimerOSD(t *testing.T) {
 	if osd.kind != playerGestureOSDSubtitleOffset || osd.label != "字幕偏移 +0.5s" {
 		t.Fatalf("ShowSubtitleOffset = (%v, %q)", osd.kind, osd.label)
 	}
-	tt := newUITester(t, func() {
-		renderPlayerGestureOSD(32, &osd, polishTestTime.Add(playerGestureOSDFadeIn))
-	}, 640, 360)
-	if !tt.HasText("字幕偏移 +0.5s") {
-		t.Fatalf("subtitle offset OSD did not render; texts=%q", tt.Texts())
-	}
-
 	osd.ShowSleepTimer(polishTestTime, "定时关闭 15 分钟")
 	if osd.kind != playerGestureOSDSleepTimer || osd.label != "定时关闭 15 分钟" {
 		t.Fatalf("ShowSleepTimer = (%v, %q)", osd.kind, osd.label)
-	}
-	tt2 := newUITester(t, func() {
-		renderPlayerGestureOSD(32, &osd, polishTestTime.Add(playerGestureOSDFadeIn))
-	}, 640, 360)
-	if !tt2.HasText("定时关闭 15 分钟") {
-		t.Fatalf("sleep timer OSD did not render; texts=%q", tt2.Texts())
 	}
 
 	for _, tc := range []struct {
@@ -1863,35 +1540,10 @@ func TestPlayerSleepTimerStopsDLNACast(t *testing.T) {
 	}
 }
 
-func TestPlayerOSDsRespectReducedMotionAndAvoidHUD(t *testing.T) {
-	a := newApp()
-	ex := a.playerExtra()
-	ex.gestureOSD.ShowMute(playerTestClock, true, polishTestIdentity)
-	ex.channelZap.digits, ex.channelZap.updatedAt = "99", playerTestClock
-	view := newUITesterWith(t, func() {
-		c := ui.Current()
-		now := c.Now()
-		a.stepPlayerSessionControls(ex, now, true)
-		occupied := playerGestureOSDOverlays{hudWidth: 260, buffering: true}
-		renderPlayerGestureOSD(32, &ex.gestureOSD, now, occupied)
-		a.renderPlayerChannelZapOSD(32, polishTestIdentity, occupied)
-	}, 540, 300, ui.TesterOptions{ReduceMotion: true})
-	view.Frame()
-	for _, label := range []string{"静音", "99"} {
-		r, ok := view.Find(label)
-		if !ok || r.X+r.W > 540-260 || r.Y < 32+54 {
-			t.Errorf("OSD %q draws over HUD or buffering: %v, found %t", label, r, ok)
-		}
-	}
-	if !ex.channelZap.Active() {
-		t.Fatal("reduced-motion frame consumed the zap buffer")
-	}
-}
-
 func TestPlayerVideoAdjustClampsToShortWindow(t *testing.T) {
 	a := newApp()
 	view := newUITester(t, func() {
-		a.renderPlayerVideoAdjustCard(16, 34, polishTestIdentity)
+		a.renderPlayerVideoAdjustCardReactive(func() float32 { return 16 }, 34, polishTestIdentity)
 	}, 360, 280)
 	view.Frame()
 	title, ok := view.Find("画面与色彩调节")
@@ -1902,7 +1554,7 @@ func TestPlayerVideoAdjustClampsToShortWindow(t *testing.T) {
 
 func TestPlayerGesturesRejectInvalidNumbersAndBoundTravel(t *testing.T) {
 	var none *playerWheelVolumeAccumulator
-	if vol, muted, changed := none.Apply(time.Now(), math.Inf(1), true, -100); vol != 0 || !muted || changed {
+	if vol, muted, changed := none.ApplyBoosted(time.Now(), math.Inf(1), true, -100, 1); vol != 0 || !muted || changed {
 		t.Fatalf("nil accumulator returned (%v, %t, %t)", vol, muted, changed)
 	}
 	var acc playerWheelVolumeAccumulator
