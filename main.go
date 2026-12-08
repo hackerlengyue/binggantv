@@ -9798,17 +9798,23 @@ func (a *app) mountMainShell(w *windowSignals, shell *mainShell, k mainShellKey)
 
 // splitMainPane lays out the sidebar and content panes with the drag divider.
 func (a *app) splitMainPane(w *windowSignals, shell *mainShell, tr func(string) string, dir ui.Direction, vibrant func() bool) {
-	bar := w.titleBar.Peek()
-	minWidth := mainSidebarMinWidth(dir, bar)
+	minWidth := mainSidebarMinWidth(dir, w.titleBar.Peek())
 	split := ui.Split(w.catalog.sidebarWidth, func() {
-		a.sidebarPane(w, shell, tr, dir, bar, vibrant)
+		a.sidebarPane(w, shell, tr, dir, vibrant)
 	}, func() {
 		a.contentPane(w, shell, tr, dir, false)
 	})
 	split.Reset(max(a.resetWidth(), minWidth))
 	split.Limits(ui.SplitLimits{FirstMin: minWidth})
+	ui.Watch(func() float32 {
+		return mainSidebarMinWidth(dir, w.titleBar.Get())
+	}, func(minW, _ float32) {
+		split.Limits(ui.SplitLimits{FirstMin: minW})
+		split.Reset(max(a.resetWidth(), minW))
+	})
 	split.OnChange(func() {
-		width := max(clampSidebarWidth(w.catalog.sidebarWidth.Peek()), minWidth)
+		curMin := mainSidebarMinWidth(dir, w.titleBar.Peek())
+		width := max(clampSidebarWidth(w.catalog.sidebarWidth.Peek()), curMin)
 		if width != w.catalog.sidebarWidth.Peek() {
 			w.catalog.sidebarWidth.Set(width)
 		}
@@ -9820,7 +9826,7 @@ func (a *app) splitMainPane(w *windowSignals, shell *mainShell, tr func(string) 
 }
 
 // sidebarPane draws the navigation rail.
-func (a *app) sidebarPane(w *windowSignals, shell *mainShell, tr func(string) string, dir ui.Direction, bar ui.TitleBar, vibrant func() bool) {
+func (a *app) sidebarPane(w *windowSignals, shell *mainShell, tr func(string) string, dir ui.Direction, vibrant func() bool) {
 	col := ui.Column().Key("sidebar-pane")
 	col.Style(s.Width(s.Fill), s.Height(s.Fill), s.MinWidth(0))
 	col.Style(theme.Style(func(tk *theme.Tokens) s.Attr {
@@ -9830,18 +9836,27 @@ func (a *app) sidebarPane(w *windowSignals, shell *mainShell, tr func(string) st
 		return s.Background(tk.BgLayout)
 	}))
 	col.Children(func() {
-		barH := resolvedTitleBarHeight(bar)
-		barLeft, barRight := titleBarEdgeInsets(dir, bar, true)
-		leftPad := float32(12)
-		if barLeft > 0 {
-			leftPad = max(barLeft+6, 12)
-		}
-		rightPad := float32(8)
-		if barRight > 0 {
-			rightPad = max(barRight+6, 12)
-		}
-		ui.Row().Style(s.Height(barH), s.NoShrink(true), s.Align(s.Center), s.Padding(0, rightPad, 0, leftPad)).DragWindow().Children(func() {
-			if barLeft == 0 && barRight == 0 {
+		ui.Row().Style(
+			s.Height(func() float32 { return resolvedTitleBarHeight(w.titleBar.Get()) }),
+			s.NoShrink(true),
+			s.Align(s.Center),
+			s.Dynamic(func() s.Attr {
+				barLeft, barRight := titleBarEdgeInsets(dir, w.titleBar.Get(), true)
+				leftPad := float32(12)
+				if barLeft > 0 {
+					leftPad = max(barLeft+6, 12)
+				}
+				rightPad := float32(8)
+				if barRight > 0 {
+					rightPad = max(barRight+6, 12)
+				}
+				return s.Padding(0, rightPad, 0, leftPad)
+			}),
+		).DragWindow().Children(func() {
+			ui.Show(func() bool {
+				barLeft, barRight := titleBarEdgeInsets(dir, w.titleBar.Get(), true)
+				return barLeft == 0 && barRight == 0
+			}, func() {
 				ui.Row().Style(s.Align(s.Center), s.Gap(6)).Children(func() {
 					if bmp := aboutAppIconBitmap(); bmp != nil {
 						ui.Box().Key("sidebar-app-icon").Style(s.Width(18), s.Height(18), s.Radius(4), s.Overflow(s.Clip)).Children(func() {
@@ -9852,7 +9867,7 @@ func (a *app) sidebarPane(w *windowSignals, shell *mainShell, tr func(string) st
 					}
 					ui.Text(tr("饼干TV")).Style(s.FontSize(13.5), s.FontWeight(600), mainTextColor(func(tk *theme.Tokens) s.Color { return tk.TextHeading }), s.SingleLine(true))
 				})
-			}
+			})
 			ui.Spacer()
 			a.renderSidebarToggleButton(w, shell, tr)
 		})

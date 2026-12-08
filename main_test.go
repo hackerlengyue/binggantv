@@ -237,8 +237,10 @@ func TestSidebarTypographyUnifiedNavigation(t *testing.T) {
 		return float32(maxX - minX + 1), float32(maxY - minY + 1)
 	}
 	type refMetrics struct{ lineH, inkW, inkH float32 }
+	// Use English labels so minimal headless Linux runners without CJK fonts
+	// still rasterize real glyphs and measure genuine ink boxes.
 	refApp := newApp()
-	refApp.settings.language = "简体中文"
+	refApp.settings.language = "English"
 	refApp.settings.appearance = "浅色"
 	ref := func(text string, size float32, bg, fg s.Color) refMetrics {
 		t.Helper()
@@ -253,6 +255,9 @@ func TestSidebarTypographyUnifiedNavigation(t *testing.T) {
 			t.Fatalf("reference %q text missing, texts=%q", text, v.Texts())
 		}
 		w, h := labelInk(v, r)
+		if w <= 0 || h <= 0 {
+			t.Fatalf("reference %q painted no ink pixels (%vx%v)", text, w, h)
+		}
 		return refMetrics{r.H, w, h}
 	}
 	// Allow a pixel for platform hinting and fractional label offsets; a 14px
@@ -261,20 +266,21 @@ func TestSidebarTypographyUnifiedNavigation(t *testing.T) {
 		return math.Abs(float64(gotW-wantW)) <= 1 && math.Abs(float64(gotH-wantH)) <= 1
 	}
 
-	small := ref("参考字号十三", sidebarNavFontSize, tk.BgLayout, tk.Text)
-	large := ref("参考字号十六", 16, tk.BgLayout, tk.Text)
+	small := ref("Reference 13px", sidebarNavFontSize, tk.BgLayout, tk.Text)
+	large := ref("Reference 16px", 16, tk.BgLayout, tk.Text)
 	if small.lineH >= large.lineH {
 		t.Fatalf("13px label height %v is not below the 16px height %v", small.lineH, large.lineH)
 	}
 
 	a := newApp()
-	a.settings.language = "简体中文"
+	a.settings.language = "English"
 	a.settings.appearance = "浅色"
-	a.activeTab = "favorites" // 频道 idle: its ink must match the plain-text reference
+	a.configs[0].Title = "Sample Config A"
+	a.activeTab = "favorites" // Channels idle: its ink must match the plain-text reference
 	tt := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 	tt.Frame()
-	// Every main sidebar row, including a 我的配置 row, shares the 13px line.
-	for _, label := range []string{"频道", "收藏", "配置", "搜索", "示例配置 A"} {
+	// Every main sidebar row, including a My Configs row, shares the 13px line.
+	for _, label := range []string{"Channels", "Favorites", "Configs", "Search", "Sample Config A"} {
 		r, ok := tt.Find(label)
 		if !ok {
 			t.Fatalf("main sidebar label %q missing, texts=%q", label, tt.Texts())
@@ -283,45 +289,45 @@ func TestSidebarTypographyUnifiedNavigation(t *testing.T) {
 			t.Fatalf("main sidebar %q label height %v != shared 13px height %v", label, r.H, small.lineH)
 		}
 	}
-	channel, ok := tt.Find("频道")
+	channel, ok := tt.Find("Channels")
 	if !ok {
-		t.Fatalf("main sidebar 频道 missing, texts=%q", tt.Texts())
+		t.Fatalf("main sidebar Channels missing, texts=%q", tt.Texts())
 	}
-	channelRef := ref("频道", sidebarNavFontSize, tk.BgLayout, tk.Text)
+	channelRef := ref("Channels", sidebarNavFontSize, tk.BgLayout, tk.Text)
 	if w, h := labelInk(tt, channel); !sameInk(w, h, channelRef.inkW, channelRef.inkH) {
-		t.Fatalf("main sidebar 频道 ink %vx%v != shared 13px ink %vx%v",
+		t.Fatalf("main sidebar Channels ink %vx%v != shared 13px ink %vx%v",
 			w, h, channelRef.inkW, channelRef.inkH)
 	}
 
-	// The inline 设置 launcher names its ButtonBase, so Find returns the whole
+	// The inline Settings launcher names its ButtonBase, so Find returns the whole
 	// button: crop past the 16px icon and compare the label ink box instead.
-	launcherRef := ref("设置", sidebarNavFontSize, tk.BgLayout, tk.Text)
-	launcherLarge := ref("设置", 16, tk.BgLayout, tk.Text)
+	launcherRef := ref("Settings", sidebarNavFontSize, tk.BgLayout, tk.Text)
+	launcherLarge := ref("Settings", 16, tk.BgLayout, tk.Text)
 	if launcherRef.inkW >= launcherLarge.inkW || launcherRef.inkH >= launcherLarge.inkH {
 		t.Fatalf("reference ink did not grow from 13px %vx%v to 16px %vx%v",
 			launcherRef.inkW, launcherRef.inkH, launcherLarge.inkW, launcherLarge.inkH)
 	}
-	launcher, ok := tt.Find("设置")
+	launcher, ok := tt.Find("Settings")
 	if !ok {
-		t.Fatalf("inline 设置 launcher missing, texts=%q", tt.Texts())
+		t.Fatalf("inline Settings launcher missing, texts=%q", tt.Texts())
 	}
 	if w, h := labelInk(tt, ui.Rect{X: launcher.X + 30, Y: launcher.Y, W: launcher.W - 30, H: launcher.H}); !sameInk(w, h, launcherRef.inkW, launcherRef.inkH) {
-		t.Fatalf("inline 设置 label ink %vx%v != shared 13px ink %vx%v",
+		t.Fatalf("inline Settings label ink %vx%v != shared 13px ink %vx%v",
 			w, h, launcherRef.inkW, launcherRef.inkH)
 	}
 
 	// Settings rail rows name their ButtonBase too, so Find returns the row:
 	// crop past the 24px icon badge to the title ink.
-	a.settingsCategoryID = "general" // 频道 is an idle rail row here
+	a.settingsCategoryID = "general" // Channels is an idle rail row here
 	st := newUITester(t, a.settingsWindowView, 820, 660)
 	st.Frame()
-	rail, ok := st.Find("频道")
+	rail, ok := st.Find("Channels")
 	if !ok {
-		t.Fatalf("settings rail 频道 row missing, texts=%q", st.Texts())
+		t.Fatalf("settings rail Channels row missing, texts=%q", st.Texts())
 	}
-	railRef := ref("频道", sidebarNavFontSize, tk.BgContainer, tk.Text)
+	railRef := ref("Channels", sidebarNavFontSize, tk.BgContainer, tk.Text)
 	if w, h := labelInk(st, ui.Rect{X: rail.X + 40, Y: rail.Y, W: rail.W - 40, H: rail.H}); !sameInk(w, h, railRef.inkW, railRef.inkH) {
-		t.Fatalf("settings rail 频道 label ink %vx%v != shared 13px ink %vx%v",
+		t.Fatalf("settings rail Channels label ink %vx%v != shared 13px ink %vx%v",
 			w, h, railRef.inkW, railRef.inkH)
 	}
 }
@@ -1177,6 +1183,17 @@ func TestCrossPlatformTitleBarAndMinimumWidthBounds(t *testing.T) {
 	centerY := toggleRect.Y + toggleRect.H/2
 	if centerY < 25 || centerY > 27 {
 		t.Fatalf("expected macOS toggle centered near y=26 in 52 DIP bar, got centerY=%.1f rect=%+v", centerY, toggleRect)
+	}
+	// Changing the title bar height after mount must move the sidebar toggle
+	// reactively on every OS, not stay stuck on platformTitleBarHeight().
+	ttMac.SetTitleBar(ui.TitleBar{Height: 64, Left: 78, Bottom: 33})
+	ttMac.Frame()
+	toggleTall, ok := ttMac.Find("收起侧边栏")
+	if !ok {
+		t.Fatal("expected sidebar toggle button after title bar height change")
+	}
+	if tallCenterY := toggleTall.Y + toggleTall.H/2; tallCenterY < 31 || tallCenterY > 33 {
+		t.Fatalf("expected toggle centered near y=32 in 64 DIP bar, got centerY=%.1f rect=%+v", tallCenterY, toggleTall)
 	}
 
 	// Minimum supported main window width (720 DIP) with widest sidebar (260 DIP) + long title + active busy refresh.
