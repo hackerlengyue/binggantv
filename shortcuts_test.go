@@ -1018,11 +1018,14 @@ func TestShortcutCrossPlatformCmdCtrlAliasingAndSuperCapture(t *testing.T) {
 }
 
 func TestShortcutRegistryCtrlCmdConflictSymmetryWithBackup(t *testing.T) {
-	// The backup validator is host-independent: it treats "ctrl+…" and "cmd+…"
-	// as the same chord so a backup restored on Windows/Linux never produces
-	// duplicate keys. Run the registry under Windows/Linux semantics (where
-	// ui.Cmd == ui.Ctrl) so the same collapse applies; macOS keeps ⌃ and ⌘
-	// distinct, which TestShortcutDarwinKeepsCtrlAndCmdDistinct covers.
+	// The backup validator keeps "ctrl+…" and "cmd+…" as distinct portable
+	// tokens (⌃F and ⌘F are different chords on macOS), so a macOS backup may
+	// carry Refresh=⌃F alongside Focus Search's default ⌘F. On Windows/Linux,
+	// where Ctrl aliases Cmd, the registry must still never leave two active
+	// actions on one physical chord: LoadOverridesJSON resolves the collision.
+	// Run the registry under Windows/Linux semantics; macOS distinctness is
+	// covered by TestShortcutDarwinKeepsCtrlAndCmdDistinct and
+	// TestShortcutRegistryCtrlCmdDistinctBackupAcrossOS.
 	origOS := shortcutRuntimeOS
 	shortcutRuntimeOS = func() string { return "windows" }
 	t.Cleanup(func() { shortcutRuntimeOS = origOS })
@@ -1179,6 +1182,119 @@ func TestShortcutDarwinKeepsCtrlAndCmdDistinct(t *testing.T) {
 	}
 	if got := resetting.BindingFor("main.refresh"); got != ctrlF {
 		t.Fatalf("restoring default Cmd+F unbound the Ctrl+F override (now %q)", got.String())
+	}
+}
+
+// assertNoDuplicateActiveChords fails when two actions in one scope hold the
+// same physical chord on goos.
+func assertNoDuplicateActiveChords(t *testing.T, goos string, reg *shortcutRegistry) {
+	t.Helper()
+	seen := map[ShortcutScope]map[ShortcutBinding]string{}
+	for _, act := range defaultShortcutCatalog {
+		b := reg.BindingFor(act.ID)
+		if b.IsEmpty() {
+			continue
+		}
+		if seen[act.Scope] == nil {
+			seen[act.Scope] = make(map[ShortcutBinding]string)
+		}
+		collapsed := collapseShortcutCtrlToCmdForOS(goos, b)
+		if owner, dup := seen[act.Scope][collapsed]; dup {
+			t.Fatalf("scope %s: actions %s and %s both hold %s on %s", act.Scope, owner, act.ID, collapsed, goos)
+		}
+		seen[act.Scope][collapsed] = act.ID
+	}
+}
+
+// TestShortcutRegistryCtrlCmdDistinctBackupAcrossOS restores a macOS layout
+// that binds main.refresh to ⌃F while main.focus_search keeps its default ⌘F.
+// The store must export and import it on any host, macOS must keep both chords
+// active, and Windows/Linux must resolve the Ctrl==Cmd alias to zero duplicate
+// active chords.
+func TestShortcutRegistryCtrlCmdDistinctBackupAcrossOS(t *testing.T) {
+	if ui.Cmd == ui.Ctrl {
+		t.Skip("Cmd and Ctrl share a modifier bit on this platform")
+	}
+	const macBackup = `{"main.refresh":"ctrl+f"}`
+
+	restoredRegistry := func(t *testing.T) *shortcutRegistry {
+		t.Helper()
+		src, err := store.Open(filepath.Join(t.TempDir(), "ctrlcmd_src.db"))
+		if err != nil {
+			t.Fatalf("store.Open src: %v", err)
+		}
+		t.Cleanup(func() { _ = src.Close() })
+		if err := src.SetSetting(kvKeyShortcuts, macBackup); err != nil {
+			t.Fatalf("SetSetting: %v", err)
+		}
+		raw, err := src.ExportBackup()
+		if err != nil {
+			t.Fatalf("ExportBackup with ctrl+f alongside default cmd+f: %v", err)
+		}
+		dst, err := store.Open(filepath.Join(t.TempDir(), "ctrlcmd_dst.db"))
+		if err != nil {
+			t.Fatalf("store.Open dst: %v", err)
+		}
+		t.Cleanup(func() { _ = dst.Close() })
+		if _, err := dst.ImportBackup(raw, store.BackupRestoreReplace); err != nil {
+			t.Fatalf("ImportBackup with ctrl+f alongside default cmd+f: %v", err)
+		}
+		return newAppWithStore(dst).shortcutReg()
+	}
+
+	t.Run("darwin", func(t *testing.T) {
+		origOS := shortcutRuntimeOS
+		shortcutRuntimeOS = func() string { return "darwin" }
+		t.Cleanup(func() { shortcutRuntimeOS = origOS })
+
+		reg := restoredRegistry(t)
+		if got := shortcutBindingTokenForOS("darwin", reg.BindingFor("main.refresh")); got != "ctrl+f" {
+			t.Fatalf("main.refresh = %q, want ctrl+f", got)
+		}
+		if got := shortcutBindingTokenForOS("darwin", reg.BindingFor("main.focus_search")); got != "cmd+f" {
+			t.Fatalf("main.focus_search = %q, want cmd+f", got)
+		}
+		assertNoDuplicateActiveChords(t, "darwin", reg)
+		encoded, err := reg.MarshalOverrides()
+		if err != nil {
+			t.Fatalf("MarshalOverrides: %v", err)
+		}
+		if encoded != macBackup {
+			t.Fatalf("MarshalOverrides = %s, want %s preserved", encoded, macBackup)
+		}
+		if err := store.ValidateBackupShortcutsSetting(encoded); err != nil {
+			t.Fatalf("re-encoded overrides rejected by backup validator: %v", err)
+		}
+	})
+
+	for _, goos := range []string{"windows", "linux"} {
+		t.Run(goos, func(t *testing.T) {
+			origOS := shortcutRuntimeOS
+			shortcutRuntimeOS = func() string { return goos }
+			t.Cleanup(func() { shortcutRuntimeOS = origOS })
+
+			reg := restoredRegistry(t)
+			// Ctrl aliases Cmd here, so the ⌃F relocation cannot coexist with
+			// Focus Search's default ⌘F: main.refresh falls back to its own
+			// default and no physical chord is shared.
+			if got := shortcutBindingTokenForOS(goos, reg.BindingFor("main.focus_search")); got != "cmd+f" {
+				t.Fatalf("main.focus_search = %q, want cmd+f", got)
+			}
+			if got := shortcutBindingTokenForOS(goos, reg.BindingFor("main.refresh")); got != "cmd+r" {
+				t.Fatalf("main.refresh = %q, want its default cmd+r after alias-safe load", got)
+			}
+			assertNoDuplicateActiveChords(t, goos, reg)
+		})
+	}
+
+	// True duplicates are still rejected at the backup boundary on every OS.
+	for _, raw := range []string{
+		`{"main.refresh":"cmd+f"}`,
+		`{"main.refresh":"ctrl+f","main.focus_search":"ctrl+f"}`,
+	} {
+		if err := store.ValidateBackupShortcutsSetting(raw); err == nil {
+			t.Fatalf("ValidateBackupShortcutsSetting(%s) succeeded, want duplicate rejection", raw)
+		}
 	}
 }
 

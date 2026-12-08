@@ -2191,20 +2191,34 @@ func TestBackupRestoreClampsPlaybackVolumeBeforePersisting(t *testing.T) {
 	}
 }
 
-func TestValidateBackupShortcutsSettingCrossPlatformCmdCtrlAliasing(t *testing.T) {
+func TestValidateBackupShortcutsSettingCtrlCmdDistinctPortableTokens(t *testing.T) {
 	// Reject simultaneous cmd+ctrl modifiers.
 	if err := ValidateBackupShortcutsSetting(`{"main.refresh":"cmd+ctrl+k"}`); err == nil {
 		t.Fatal("expected cmd+ctrl+k to be rejected")
 	}
 
-	// Reject ctrl+f when main.focus_search keeps default cmd+f (collides on Windows/Linux).
-	if err := ValidateBackupShortcutsSetting(`{"main.refresh":"ctrl+f"}`); err == nil {
-		t.Fatal("expected ctrl+f colliding with default cmd+f to be rejected")
+	// ⌃ and ⌘ are distinct portable tokens: a macOS layout that binds
+	// main.refresh to ⌃F while main.focus_search keeps its default ⌘F is valid
+	// and must validate on every OS.
+	if err := ValidateBackupShortcutsSetting(`{"main.refresh":"ctrl+f"}`); err != nil {
+		t.Fatalf("expected ctrl+f alongside default cmd+f to succeed, got: %v", err)
+	}
+	if err := ValidateBackupShortcutsSetting(`{"main.refresh":"ctrl+f","main.focus_search":"cmd+f"}`); err != nil {
+		t.Fatalf("expected explicit ctrl+f / cmd+f split to succeed, got: %v", err)
 	}
 
-	// Reject cmd+k and ctrl+k assigned to two actions in the same scope.
-	if err := ValidateBackupShortcutsSetting(`{"main.refresh":"cmd+k","main.add_config":"ctrl+k"}`); err == nil {
-		t.Fatal("expected same-scope cmd+k and ctrl+k collision to be rejected")
+	// True duplicates remain strictly rejected: an override bound to another
+	// non-overridden action's identical default...
+	if err := ValidateBackupShortcutsSetting(`{"main.refresh":"cmd+f"}`); err == nil {
+		t.Fatal("expected cmd+f colliding with main.focus_search default cmd+f to be rejected")
+	}
+	// ...and two same-scope actions bound to the same normalized portable token,
+	// whether cmd or ctrl.
+	if err := ValidateBackupShortcutsSetting(`{"main.refresh":"ctrl+f","main.focus_search":"ctrl+f"}`); err == nil {
+		t.Fatal("expected same-scope ctrl+f / ctrl+f collision to be rejected")
+	}
+	if err := ValidateBackupShortcutsSetting(`{"main.refresh":"cmd+k","main.add_config":"cmd+k"}`); err == nil {
+		t.Fatal("expected same-scope cmd+k / cmd+k collision to be rejected")
 	}
 
 	// Accept ctrl+f on main.refresh once main.focus_search is explicitly unbound.
@@ -2215,6 +2229,35 @@ func TestValidateBackupShortcutsSettingCrossPlatformCmdCtrlAliasing(t *testing.T
 	// Accept cmd+k in ScopeMain and ctrl+k in ScopePlayer (distinct scopes).
 	if err := ValidateBackupShortcutsSetting(`{"main.refresh":"cmd+k","player.reconnect":"ctrl+k"}`); err != nil {
 		t.Fatalf("expected cross-scope cmd+k / ctrl+k to succeed, got: %v", err)
+	}
+
+	// End-to-end: a macOS ⌃F layout must survive ExportBackup -> ImportBackup.
+	st1, err := Open(filepath.Join(t.TempDir(), "ctrlcmd_src.db"))
+	if err != nil {
+		t.Fatalf("Open src: %v", err)
+	}
+	t.Cleanup(func() { _ = st1.Close() })
+	if err := st1.SetSetting(shortcutsSettingKey, `{"main.refresh":"ctrl+f"}`); err != nil {
+		t.Fatalf("SetSetting: %v", err)
+	}
+	backupRaw, err := st1.ExportBackup()
+	if err != nil {
+		t.Fatalf("ExportBackup with ctrl+f alongside default cmd+f: %v", err)
+	}
+	st2, err := Open(filepath.Join(t.TempDir(), "ctrlcmd_dst.db"))
+	if err != nil {
+		t.Fatalf("Open dst: %v", err)
+	}
+	t.Cleanup(func() { _ = st2.Close() })
+	if _, err := st2.ImportBackup(backupRaw, BackupRestoreReplace); err != nil {
+		t.Fatalf("ImportBackup with ctrl+f alongside default cmd+f: %v", err)
+	}
+	restored, ok, err := st2.GetSetting(shortcutsSettingKey)
+	if err != nil || !ok {
+		t.Fatalf("restored shortcuts_v1 missing, ok=%v err=%v", ok, err)
+	}
+	if restored != `{"main.refresh":"ctrl+f"}` {
+		t.Fatalf("restored shortcuts_v1 = %s, want main.refresh=ctrl+f", restored)
 	}
 }
 

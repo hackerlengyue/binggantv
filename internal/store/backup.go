@@ -4464,14 +4464,13 @@ func validateBackupShortcutsSetting(raw string) error {
 		return fmt.Errorf("备份设置 %s 不是有效的 JSON 对象", shortcutsSettingKey)
 	}
 	// Check intra-scope duplicates across the resolved effective binding table
-	// (defaults overlaid with overrides), under both exact macOS keys and
-	// Windows/Linux ctrl->cmd-collapsed keys so cross-platform restores never
-	// produce colliding shortcuts.
-	seenExactByScope := map[string]map[string]string{
-		"main":   make(map[string]string),
-		"player": make(map[string]string),
-	}
-	seenCollapsedByScope := map[string]map[string]string{
+	// (defaults overlaid with overrides). Portable tokens compare exactly: on
+	// macOS ⌃ and ⌘ are distinct modifiers, so "ctrl+f" and "cmd+f" are different
+	// chords and a valid macOS layout must survive export and restore on every
+	// OS. Windows/Linux, where Ctrl aliases Cmd, resolve such a pair safely when
+	// the app loads the setting (shortcutRegistry.LoadOverridesJSON drops the
+	// losing relocation), so the backup need not pre-collapse them.
+	seenByScope := map[string]map[string]string{
 		"main":   make(map[string]string),
 		"player": make(map[string]string),
 	}
@@ -4483,24 +4482,12 @@ func validateBackupShortcutsSetting(raw string) error {
 		if eff == "" {
 			continue
 		}
-		if _, dup := seenExactByScope[meta.scope][eff]; dup {
+		if _, dup := seenByScope[meta.scope][eff]; dup {
 			return fmt.Errorf("备份设置 %s 在同一作用域内存在重复的快捷键绑定", shortcutsSettingKey)
 		}
-		collapsed := collapseBackupShortcutCtrlToCmd(eff)
-		if _, dup := seenCollapsedByScope[meta.scope][collapsed]; dup {
-			return fmt.Errorf("备份设置 %s 在同一作用域内存在重复的快捷键绑定", shortcutsSettingKey)
-		}
-		seenExactByScope[meta.scope][eff] = actionID
-		seenCollapsedByScope[meta.scope][collapsed] = actionID
+		seenByScope[meta.scope][eff] = actionID
 	}
 	return nil
-}
-
-func collapseBackupShortcutCtrlToCmd(canonical string) string {
-	if strings.HasPrefix(canonical, "ctrl+") {
-		return "cmd+" + strings.TrimPrefix(canonical, "ctrl+")
-	}
-	return canonical
 }
 
 func validateCanonicalBackupShortcut(scope, binding string) error {
