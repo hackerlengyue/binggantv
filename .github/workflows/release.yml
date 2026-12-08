@@ -855,7 +855,7 @@ jobs:
           # itself is deliberately NOT installed: the tarball must supply it.
           sudo apt-get install -y --no-install-recommends \
             libgtk-4-1 libwebkitgtk-6.0-4 \
-            libasound2t64 libpulse0 libvulkan1 \
+            libasound2t64 libpulse0 libpipewire-0.3-0t64 libvulkan1 \
             libegl1 libgl1 libgbm1 libdrm2 \
             libx11-6 libxext6 libxinerama1 libxrandr2 libxss1 libxv1 \
             libwayland-client0 libwayland-cursor0 libwayland-egl1

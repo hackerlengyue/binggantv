@@ -888,8 +888,9 @@ func TestAuxWindowsBughuntScanModalKeepsOpenWhileSaving(t *testing.T) {
 // locale change under 跟随系统: ui.Field labels are plain strings, so the network
 // tab must rebuild from the resolved language, not the stored setting.
 func TestAuxWindowsBughuntQuickPlayLabelsFollowResolvedLocale(t *testing.T) {
+	prevLocale := i18n.RuntimeSystemLocale()
+	t.Cleanup(func() { i18n.SetRuntimeSystemLocale(prevLocale) })
 	i18n.SetRuntimeSystemLocale("en-US")
-	t.Cleanup(func() { i18n.SetRuntimeSystemLocale("") })
 	a := newApp()
 	a.settings.language = i18n.FollowSystem
 	tt := newUITester(t, a.quickPlayWindowView, 760, 620)
@@ -911,8 +912,9 @@ func TestAuxWindowsBughuntQuickPlayLabelsFollowResolvedLocale(t *testing.T) {
 // but the focused input must stay mounted, keep the keyboard focus and the typed
 // draft, and accept the rest of the address without another click.
 func TestAuxWindowsBughuntQuickPlayURLKeepsFocusAcrossLocaleChange(t *testing.T) {
+	prevLocale := i18n.RuntimeSystemLocale()
+	t.Cleanup(func() { i18n.SetRuntimeSystemLocale(prevLocale) })
 	i18n.SetRuntimeSystemLocale("en-US")
-	t.Cleanup(func() { i18n.SetRuntimeSystemLocale("") })
 	a := newApp()
 	t.Cleanup(a.shutdown)
 	a.settings.language = i18n.FollowSystem
@@ -968,8 +970,9 @@ func TestAuxWindowsBughuntQuickPlayURLKeepsFocusAcrossLocaleChange(t *testing.T)
 // live locale change on the scanner's advanced labels: they translate in place
 // instead of remounting the fields.
 func TestAuxWindowsBughuntScanAdvancedLabelsFollowResolvedLocale(t *testing.T) {
+	prevLocale := i18n.RuntimeSystemLocale()
+	t.Cleanup(func() { i18n.SetRuntimeSystemLocale(prevLocale) })
 	i18n.SetRuntimeSystemLocale("en-US")
-	t.Cleanup(func() { i18n.SetRuntimeSystemLocale("") })
 	a := newApp()
 	a.settings.language = i18n.FollowSystem
 	a.scanAdvancedOpen = true
@@ -993,8 +996,9 @@ func TestAuxWindowsBughuntScanAdvancedLabelsFollowResolvedLocale(t *testing.T) {
 // the labels and leave both controls mounted. Enter into the still-focused
 // input then commits what was typed.
 func TestAuxWindowsBughuntScanAdvancedNumberDraftSurvivesLocaleChange(t *testing.T) {
+	prevLocale := i18n.RuntimeSystemLocale()
+	t.Cleanup(func() { i18n.SetRuntimeSystemLocale(prevLocale) })
 	i18n.SetRuntimeSystemLocale("en-US")
-	t.Cleanup(func() { i18n.SetRuntimeSystemLocale("") })
 	a := newApp()
 	t.Cleanup(a.shutdown)
 	a.settings.language = i18n.FollowSystem

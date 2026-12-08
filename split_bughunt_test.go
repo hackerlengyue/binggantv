@@ -329,8 +329,9 @@ func TestSplitNativeViewTeardownIsSynchronous(t *testing.T) {
 func TestSplitFollowsLiveSystemLocale(t *testing.T) {
 	a := splitNativeTestApp(t)
 	a.settings.language = i18n.FollowSystem
+	prevLocale := i18n.RuntimeSystemLocale()
+	t.Cleanup(func() { i18n.SetRuntimeSystemLocale(prevLocale) })
 	i18n.SetRuntimeSystemLocale("en-US")
-	t.Cleanup(func() { i18n.SetRuntimeSystemLocale("") })
 
 	s := a.splitState()
 	s.layoutMode = splitLayoutGrid
@@ -377,8 +378,9 @@ func splitAccessTextFieldValue(tt *ui.Tester, label string) (string, bool) {
 func TestSplitSavePresetModalFollowsLiveSystemLocale(t *testing.T) {
 	a := splitNativeTestApp(t)
 	a.settings.language = i18n.FollowSystem
+	prevLocale := i18n.RuntimeSystemLocale()
+	t.Cleanup(func() { i18n.SetRuntimeSystemLocale(prevLocale) })
 	i18n.SetRuntimeSystemLocale("en-US")
-	t.Cleanup(func() { i18n.SetRuntimeSystemLocale("") })
 
 	s := a.splitState()
 	s.layoutMode = splitLayoutGrid
