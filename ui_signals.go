@@ -640,6 +640,32 @@ func maskRevisions(rev uiRevisions, mask uiChange) uiRevisions {
 	return out
 }
 
+// peekRevisionSlot returns the current value of one per-bit revision slot without tracking.
+func (a *app) peekRevisionSlot(idx int) uint64 {
+	if idx < 0 || idx >= uiChangeCount {
+		return 0
+	}
+	a.signals.mu.Lock()
+	var sig *ui.Signal[uint64]
+	if a.signals.slotsReady {
+		sig = a.signals.slots[idx]
+	}
+	a.signals.mu.Unlock()
+	if sig == nil {
+		return 0
+	}
+	return sig.Peek()
+}
+
+// readMaskedSlots tracks only the per-bit slots named by idxs and returns their values in a uiRevisions array.
+func (a *app) readMaskedSlots(idxs []int) uiRevisions {
+	var out uiRevisions
+	for _, idx := range idxs {
+		out[idx] = a.signals.slots[idx].Get()
+	}
+	return out
+}
+
 // watchChanges subscribes to only the per-bit revision slots named by changes.
 func (a *app) watchChanges(changes uiChange, apply func()) {
 	if apply == nil {

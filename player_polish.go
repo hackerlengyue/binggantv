@@ -976,10 +976,7 @@ func (a *app) renderPlayerVideoAdjustCardReactive(dockInset func() float32, barH
 								}
 							}
 						}
-						revSig := a.ensureRevisionSignal()
-						ui.Watch(func() uiRevisions {
-							return maskRevisions(revSig.Get(), changePlayerChrome|changeSettings)
-						}, func(_, _ uiRevisions) { syncFromModel() })
+						a.watchChanges(changePlayerChrome|changeSettings, syncFromModel)
 						ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6)).Children(func() {
 							playerCinemaTogglePill(tr("旋转 90°"), func() bool { return rotSig.Get() }, func() {
 								next := player.NormalizeVideoTransform(a.player.videoTransform)

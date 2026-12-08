@@ -13910,7 +13910,8 @@ func (a *app) mountPlayer(w *windowSignals, window *playerViewWindow) {
 		titleBar  ui.TitleBar
 		revisions uiRevisions
 	}
-	revSig := a.ensureRevisionSignal()
+	a.ensureRevisionSlots()
+	watchIdxs := changeSlotIndices(playerWatchMask)
 	ui.Watch(func() playerWatchState {
 		if w.hidden != nil && w.hidden.Get() {
 			return playerWatchState{}
@@ -13918,7 +13919,7 @@ func (a *app) mountPlayer(w *windowSignals, window *playerViewWindow) {
 		return playerWatchState{
 			visible:   true,
 			titleBar:  w.titleBar.Get(),
-			revisions: maskRevisions(revSig.Get(), playerWatchMask),
+			revisions: a.readMaskedSlots(watchIdxs),
 		}
 	}, func(cur, prev playerWatchState) {
 		if !cur.visible || !w.alive {
@@ -14678,9 +14679,7 @@ func (m *playerMount) frameTick() time.Duration {
 	if transportChanged {
 		a.syncPlayerCompanionTelemetry()
 		a.publishUI(changePlayerTransport)
-		if revSig := a.signals.revisions; revSig != nil {
-			m.selfTransportRev = revSig.Peek()[5]
-		}
+		m.selfTransportRev = a.peekRevisionSlot(5)
 	}
 	// Keep the EPG refresh producer alive while the window is visible.
 	if wait := a.tickPlayerLiveEPGAt(now); wait > 0 {
@@ -15817,9 +15816,7 @@ func (m *playerMount) beginMenu() {
 
 func (m *playerMount) publishSelfChrome() {
 	m.a.publishUI(changePlayerChrome)
-	if revSig := m.a.signals.revisions; revSig != nil {
-		m.selfChromeRev = revSig.Peek()[4]
-	}
+	m.selfChromeRev = m.a.peekRevisionSlot(4)
 }
 
 // afterChromeMutation publishes the player chrome after a handler changed the
@@ -17494,8 +17491,7 @@ func (a *app) openPlayerEPGSettings() {
 }
 
 func (a *app) watchPlayerRevisions(mask uiChange, fn func()) {
-	revSig := a.ensureRevisionSignal()
-	ui.Watch(func() uiRevisions { return maskRevisions(revSig.Get(), mask) }, func(_, _ uiRevisions) { fn() })
+	a.watchChanges(mask, fn)
 }
 
 func (a *app) watchPlayerDLNAReceiverSignal(sig *ui.Signal[bool]) {
@@ -19947,7 +19943,8 @@ func (a *app) renderPlayerRoutesDrawer(routes []model.Channel) {
 	tk := lobeTokens()
 	tr := i18n.Translator(a.settings.language)
 	probeRevSig := a.playerRouteProbeRevSignal()
-	revSig := a.ensureRevisionSignal()
+	a.ensureRevisionSlots()
+	probeSlotIdxs := changeSlotIndices(changeSettings | changePlayerChrome)
 	ui.Column().Style(s.Width(s.Fill), s.Gap(8)).Children(func() {
 		if len(routes) == 0 {
 			ui.Text(tr("暂无可用线路")).Style(s.FontSize(13), s.TextColor(tk.TextDescription))
@@ -19955,7 +19952,7 @@ func (a *app) renderPlayerRoutesDrawer(routes []model.Channel) {
 		}
 		observeProbeDeps := func() {
 			probeRevSig.Get()
-			_ = maskRevisions(revSig.Get(), changeSettings|changePlayerChrome)
+			_ = a.readSlotSum(probeSlotIdxs)
 		}
 		ui.Row().Key("pw-routes-header").Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 			ui.Textf(tr("共 %d 条线路"), len(routes)).Style(s.FontSize(12), s.TextColor(tk.TextSecondary), s.Grow(1), s.MinWidth(0), s.SingleLine(true))
