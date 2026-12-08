@@ -363,15 +363,20 @@ func (a *app) saveSplitPresetCurrent(s *splitWindowState, name string) (splitPre
 	}
 	now := timeNowUnix()
 	if idx >= 0 {
-		previous := s.presets[idx]
-		preset := &s.presets[idx]
+		// Copy-on-write: the presets signal may still be holding the old slice,
+		// and mutating its backing array in place would make splitPresetsEqual
+		// compare the new value against itself and suppress the popover update.
+		previous := s.presets
+		next := slices.Clone(previous)
+		preset := &next[idx]
 		preset.Name = name
 		preset.LayoutMode = s.layoutMode
 		preset.ActiveSlot = clampedSplitActiveSlot(s, s.activeSlot)
 		preset.Slots = refs
 		preset.UpdatedAt = now
+		s.presets = next
 		if err := a.persistSplitPresets(s); err != nil {
-			s.presets[idx] = previous
+			s.presets = previous
 			return splitPreset{}, skipped, err
 		}
 		a.publishUI(changeSplitLayout)
@@ -405,14 +410,18 @@ func (a *app) overwriteSplitPreset(s *splitWindowState, id string) (int, error) 
 	if len(refs) == 0 {
 		return skipped, splitPresetError("该布局下没有可保存的画面")
 	}
-	previous := s.presets[idx]
-	preset := &s.presets[idx]
+	// Copy-on-write for the same reason as saveSplitPresetCurrent: an in-place
+	// write would leave the presets signal comparing an aliased old value.
+	previous := s.presets
+	next := slices.Clone(previous)
+	preset := &next[idx]
 	preset.LayoutMode = s.layoutMode
 	preset.ActiveSlot = clampedSplitActiveSlot(s, s.activeSlot)
 	preset.Slots = refs
 	preset.UpdatedAt = timeNowUnix()
+	s.presets = next
 	if err := a.persistSplitPresets(s); err != nil {
-		s.presets[idx] = previous
+		s.presets = previous
 		return skipped, err
 	}
 	a.publishUI(changeSplitLayout)
@@ -433,11 +442,15 @@ func (a *app) renameSplitPreset(s *splitWindowState, id, name string) error {
 	if other := splitPresetNameIndex(s, name); other >= 0 && other != idx {
 		return splitPresetError("已存在同名预设")
 	}
-	previous := s.presets[idx]
-	s.presets[idx].Name = name
-	s.presets[idx].UpdatedAt = timeNowUnix()
+	// Copy-on-write so the presets signal notices the rename instead of
+	// comparing a mutated backing array against itself.
+	previous := s.presets
+	next := slices.Clone(previous)
+	next[idx].Name = name
+	next[idx].UpdatedAt = timeNowUnix()
+	s.presets = next
 	if err := a.persistSplitPresets(s); err != nil {
-		s.presets[idx] = previous
+		s.presets = previous
 		return err
 	}
 	a.publishUI(changeSplitLayout)
@@ -614,7 +627,7 @@ func (a *app) submitSplitPresetModal(s *splitWindowState) {
 // delete for up to maxSplitPresets device-local presets.
 func (a *app) mountSplitPresets(w *windowSignals, sw *splitWindowUI, st *splitWindowState, anchor ui.Element) {
 	tr := trFunc(w)
-	lang := func() string { return w.appearance.language.Get() }
+	lang := func() string { return string(w.appearance.resolvedLang.Get()) }
 	ui.Popover(anchor, sw.presetMenuOpen, func(panel ui.Element) {
 		panel.Style(s.Width(300), s.MaxWidth(340), s.Padding(10, 12), s.Gap(8))
 		ui.Column().Style(s.Gap(8)).Children(func() {
@@ -656,7 +669,7 @@ func (a *app) mountSplitPresets(w *windowSignals, sw *splitWindowUI, st *splitWi
 // rename and delete actions sharing the row.
 func (a *app) mountSplitPresetRow(w *windowSignals, st *splitWindowState, preset splitPreset) {
 	tr := trFunc(w)
-	lang := func() string { return w.appearance.language.Get() }
+	lang := func() string { return string(w.appearance.resolvedLang.Get()) }
 	row := ui.Row().
 		Style(
 			s.Width(s.Fill), s.Padding(4, 5), s.Gap(4), s.Align(s.Center), s.Radius(6),
@@ -720,7 +733,7 @@ func (a *app) mountSplitPresetRow(w *windowSignals, st *splitWindowState, preset
 // mountSplitPresetModal mounts the compact Save/Rename dialog with validated name input.
 func (a *app) mountSplitPresetModal(w *windowSignals, sw *splitWindowUI, st *splitWindowState) {
 	tr := trFunc(w)
-	lang := func() string { return w.appearance.language.Get() }
+	lang := func() string { return string(w.appearance.resolvedLang.Get()) }
 	title := func() string {
 		if st.presetModalMode == splitPresetModalRename {
 			return i18n.T(lang(), "重命名预设")
@@ -739,15 +752,21 @@ func (a *app) mountSplitPresetModal(w *windowSignals, sw *splitWindowUI, st *spl
 			lobeModalHeader(title, func() bool { return false }, "sp-preset-modal-close", tr("取消"), func() {
 				a.closeSplitPresetModal(st)
 			})
-			// The label is fixed when the dialog is made; the language is read
-			// untracked (Peek) so the body reads no signal outside a binding,
-			// and the title and messages beside it stay bound.
-			ui.Field(i18n.T(w.appearance.language.Peek(), "预设名称"), func() {
-				in := lobeInput(sw.presetName, tr("输入预设名称"), func() bool { return false }, func() bool {
-					return sw.presetErr.Get() != ""
+			// Field fixes its label once, so the field is remade when the
+			// resolved language changes: an OS locale switch under "跟随系统"
+			// must relabel the open dialog, title and field alike. The input's
+			// text signal lives on the window, outside the dynamic, so what the
+			// user already typed survives the remount.
+			ui.DynamicOn(func() string {
+				return i18n.T(string(w.appearance.resolvedLang.Get()), "预设名称")
+			}, func(label string) {
+				ui.Field(label, func() {
+					in := lobeInput(sw.presetName, tr("输入预设名称"), func() bool { return false }, func() bool {
+						return sw.presetErr.Get() != ""
+					})
+					in.OnSubmit(submit)
+					in.AutoFocus()
 				})
-				in.OnSubmit(submit)
-				in.AutoFocus()
 			})
 			ui.Show(func() bool { return sw.presetErr.Get() != "" }, func() {
 				ui.Text(sw.presetErr).Style(s.FontSize(11.5), s.TextColor(splitGlassDangerInk))

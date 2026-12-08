@@ -1513,14 +1513,14 @@ func splitPopulatedCount(s *splitWindowState) int {
 // splitI18nFormat returns a binding of one formatted translation, following
 // the window's language.
 func splitI18nFormat(w *windowSignals, format string, args ...any) func() string {
-	return func() string { return i18n.Tf(w.appearance.language.Get(), format, args...) }
+	return func() string { return i18n.Tf(string(w.appearance.resolvedLang.Get()), format, args...) }
 }
 
 // mountSplitToolbar builds the unified hidden-inset dark titlebar with the layout switcher,
 // interactive audio-focus readout, calm mute pill, guarded clear-all control and preset anchor.
 func (a *app) mountSplitToolbar(w *windowSignals, sw *splitWindowUI, st *splitWindowState) {
 	tr := trFunc(w)
-	lang := func() string { return w.appearance.language.Get() }
+	lang := func() string { return string(w.appearance.resolvedLang.Get()) }
 	barHeight := func() float32 { return max(resolvedTitleBarHeight(w.titleBar.Get()), 46) }
 	insets := func() (float32, float32) {
 		bar := w.titleBar.Get()
@@ -1978,9 +1978,9 @@ func splitAudioReadoutText(w *windowSignals, sw *splitWindowUI, st *splitWindowS
 		_ = sw.liveAudio.Get()
 		_ = sw.w.split.activeSlot.Get()
 		if splitSlotAudible(st, st.activeSlot) {
-			return i18n.Tf(w.appearance.language.Get(), "当前发声：画面 %d", st.activeSlot+1)
+			return i18n.Tf(string(w.appearance.resolvedLang.Get()), "当前发声：画面 %d", st.activeSlot+1)
 		}
-		return i18n.T(w.appearance.language.Get(), "当前发声：无")
+		return i18n.T(string(w.appearance.resolvedLang.Get()), "当前发声：无")
 	}
 }
 
@@ -2251,7 +2251,7 @@ func (a *app) mountSplitSlotTile(w *windowSignals, sw *splitWindowUI, st *splitW
 						s.FontSize(16), s.TextColor(s.RGBA(255, 120, 120, 0.85)),
 					)
 					ui.Text(func() string {
-						return formatPlayerErrorSummary(su.errMsg.Get(), i18n.Translator(w.appearance.language.Get()))
+						return formatPlayerErrorSummary(su.errMsg.Get(), i18n.Translator(string(w.appearance.resolvedLang.Get())))
 					}).Style(
 						s.FontSize(11), s.TextColor(s.RGBA(255, 190, 190, 0.9)),
 						s.TextAlign(s.Center), s.MaxWidth(260), s.MaxLines(2),
@@ -2290,9 +2290,9 @@ func (a *app) mountSplitSlotTile(w *windowSignals, sw *splitWindowUI, st *splitW
 					)
 					label := func() string {
 						if su.ended.Get() {
-							return i18n.T(w.appearance.language.Get(), "立即播放")
+							return i18n.T(string(w.appearance.resolvedLang.Get()), "立即播放")
 						}
-						return i18n.T(w.appearance.language.Get(), "播放")
+						return i18n.T(string(w.appearance.resolvedLang.Get()), "播放")
 					}
 					splitGlassButton(label, true, func() { a.playSplitSlotFromTile(idx) }).KeepFocus()
 				})
@@ -2325,7 +2325,7 @@ type splitRelayVideoKey struct {
 func (a *app) mountSplitSlotOverlay(w *windowSignals, sw *splitWindowUI, idx int, tile ui.Element) {
 	su := sw.slots[idx]
 	tr := trFunc(w)
-	lang := func() string { return w.appearance.language.Get() }
+	lang := func() string { return string(w.appearance.resolvedLang.Get()) }
 	audible := func() bool { return su.audible.Get() }
 	badgeOnly := func() bool {
 		return su.playing.Get() && !su.hovered.Get() && !tile.FocusWithin()
@@ -2480,7 +2480,7 @@ func (a *app) buildSplitTileMenu(m *ui.Menu, st *splitWindowState, idx int) {
 // The list chooses by stable channel key; a single click or Enter assigns the channel.
 func (a *app) mountSplitPicker(w *windowSignals, sw *splitWindowUI, st *splitWindowState) {
 	tr := trFunc(w)
-	lang := func() string { return w.appearance.language.Get() }
+	lang := func() string { return string(w.appearance.resolvedLang.Get()) }
 	lobeModalKeyed("sp-picker-modal", sw.pickerOpen, func() {
 		a.closeSplitPicker()
 	}, func() {
@@ -3978,7 +3978,8 @@ func (a *app) teardownSplitNativeSurfaces(surfaces []nativePlayerSurface) {
 		if surf == nil {
 			continue
 		}
-		if strings.EqualFold(strings.TrimSpace(surf.BackendKind()), backendKindAppleplayer) {
+		if isPlatformNativeViewSurface(surf) ||
+			strings.EqualFold(strings.TrimSpace(surf.BackendKind()), backendKindAppleplayer) {
 			surf.Stop()
 			_ = surf.Close()
 			continue
@@ -5298,6 +5299,16 @@ func (a *app) pauseSplitSlotsForSuspend() bool {
 			slot.startID = 0
 			slot.cancel()
 			slot.cancel = nil
+			// A startup parked in the pre-open HLS probe owns a relay session
+			// and the loading flag. Zeroing startID makes the probe's
+			// completion a no-op, so release the session and the loading state
+			// here instead of leaking them until an unrelated teardown.
+			if slot.relaySess != nil {
+				splitStopSessionFn(slot.relaySess)
+				slot.relaySess = nil
+			}
+			slot.loading = false
+			slot.nativeHLS = nativeHLSUnknown
 			continue
 		}
 		if finite && slot.wakePosition == 0 {
@@ -5476,11 +5487,22 @@ func (a *app) closeSplitSlot(idx int) {
 }
 
 // reconcileSplitAudioOwner prefers a playing or loading tile after an audio
-// owner disappears. Idle and failed tiles only retain the visual selection.
+// owner disappears. A tile parked for wake or by the zoom bar is the next
+// candidate, since failover can resume it. Idle and failed tiles only retain
+// the visual selection.
 func (a *app) reconcileSplitAudioOwner(s *splitWindowState) {
 	isLive := func(i int) bool {
 		slot := &s.slots[i]
 		return slot.channel != nil && (slot.loading || splitSlotActivelyPlaying(slot))
+	}
+	// A populated tile held by power sleep or by the zoom bar's background
+	// pause can be woken again, so it may own the sound. Suspend clears a
+	// probing tile's loading flag, so without this a wake reconnect failure
+	// leaves the focus and zoom on the dead tile while a resumable sibling
+	// waits behind it.
+	isResumable := func(i int) bool {
+		slot := &s.slots[i]
+		return slot.channel != nil && slot.errMsg == "" && (slot.powerPaused || slot.zoomPaused)
 	}
 	if s.activeSlot < 0 || s.activeSlot >= len(s.slots) || !isLive(s.activeSlot) {
 		next := -1
@@ -5489,8 +5511,16 @@ func (a *app) reconcileSplitAudioOwner(s *splitWindowState) {
 				next = i
 				break
 			}
-			if next < 0 && s.slots[i].channel != nil {
+			if next < 0 && isResumable(i) {
 				next = i
+			}
+		}
+		if next < 0 {
+			for i := range s.slots {
+				if s.slots[i].channel != nil {
+					next = i
+					break
+				}
 			}
 		}
 		next = max(0, next)
@@ -5505,6 +5535,13 @@ func (a *app) reconcileSplitAudioOwner(s *splitWindowState) {
 						a.syncDesktopDisplayAwake()
 					}
 				}
+			}
+			if s.slots[next].powerPaused {
+				// The new audio owner was parked by system sleep. Resume it, or
+				// the failover zooms onto a frozen tile that stays paused until
+				// an unrelated zoom or wake event. The resume itself stays
+				// gated on the system still being asleep.
+				a.resumeSplitSlotsAfterSuspend()
 			}
 			// A new audio owner is itself an explicit choice: a startup claim
 			// recorded before this handoff must not take the focus back later.
@@ -5804,6 +5841,13 @@ func (a *app) openChannelInSplitAtRoute(ch model.Channel, cfgID string, route in
 	routes := append([]model.Channel{ch}, ch.SubChannels()...)
 	routeIdx := min(max(route, 0), len(routes)-1)
 	jar := a.matchingBrowserHandoffCookies(routes[routeIdx])
+	if s.zoomedSlot >= 0 && s.zoomedSlot != target {
+		// Opening into a background slot while another tile fills the surface
+		// would start the channel behind the zoomed picture: invisible, and
+		// without audio focus. Leave zoom first so the new tile is on screen
+		// and its startup claim is honored.
+		a.exitSplitZoom(s)
+	}
 	a.assignSplitSlotChannelAtRouteWithCookies(target, cfgID, ch, route, trustedLocal, jar)
 	a.openSplitWindow()
 }

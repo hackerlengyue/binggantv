@@ -238,7 +238,7 @@ func (a *app) toggleSplitPauseOthersOnZoom(s *splitWindowState) {
 // the slot badge, and the optional background-pause chip.
 func (a *app) mountSplitZoomBar(w *windowSignals, sw *splitWindowUI, st *splitWindowState) {
 	tr := trFunc(w)
-	lang := func() string { return w.appearance.language.Get() }
+	lang := func() string { return string(w.appearance.resolvedLang.Get()) }
 	backLabel := func() string { return i18n.T(lang(), "返回分屏") + " (Esc)" }
 	ui.Row().
 		Style(
