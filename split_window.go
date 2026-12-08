@@ -1119,6 +1119,25 @@ func (a *app) mountSplit(w *windowSignals) {
 	})
 	a.mountSplitPicker(w, sw, st)
 	a.mountSplitPresetModal(w, sw, st)
+	ui.OnCleanup(func() {
+		// Release embedded platform native.View surfaces while e.nodes is still
+		// alive (before MyGo's engine.close clears it and fires win.OnClosed).
+		v, ok := splitStates.Load(a)
+		if !ok {
+			return
+		}
+		cur := v.(*splitWindowState)
+		for i := range cur.slots {
+			slot := &cur.slots[i]
+			if !isPlatformNativeViewSurface(slot.nativeSurf) {
+				continue
+			}
+			if surf := detachSplitSlotNativeSurface(slot); surf != nil {
+				surf.Stop()
+				_ = surf.Close()
+			}
+		}
+	})
 }
 
 // bindSplitWindowShortcuts wires Escape (with its exact overlay precedence), 1-9 audio focus,

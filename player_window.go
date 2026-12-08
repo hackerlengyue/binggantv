@@ -13835,6 +13835,12 @@ func (a *app) mountPlayer(w *windowSignals, window *playerViewWindow) {
 			m.stopSleep()
 			m.stopSleep = nil
 		}
+		if isPlatformNativeViewSurface(m.a.player.nativeSurf) {
+			m.a.saveActivePlaybackProgress()
+			if surf := m.a.detachPlayerNativeSurface(); surf != nil {
+				m.a.releasePlayerNativeSurface(surf)
+			}
+		}
 	})
 }
 

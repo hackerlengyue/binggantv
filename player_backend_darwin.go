@@ -60,6 +60,8 @@ func createPlatformNativePlayerSurface() (nativePlayerSurface, error) {
 // BackendKind implements nativePlayerSurface.
 func (s *appleNativeSurface) BackendKind() string { return backendKindAppleplayer }
 
+func (s *appleNativeSurface) isPlatformNativeView() bool { return s != nil }
+
 // Render implements nativePlayerSurface: the native view fills its parent box
 // and handles aspect ratio and letterboxing inside itself.
 //

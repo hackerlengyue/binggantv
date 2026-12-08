@@ -59,6 +59,24 @@ type nativeChromeHider interface {
 	SetChromeHidden(hidden bool)
 }
 
+// platformNativeViewSurface is implemented by surfaces embedded through MyGo's
+// ui.NativeView (macOS appleplayer). MyGo's engine.close() disposes view
+// ui.OnCleanup callbacks before clearing e.nodes, then fires win.OnClosed once
+// e.nodes is nil. Closing a ui.NativeView inside win.OnClosed triggers
+// platformView.leave() -> e.mark(...) on the empty node table and panics, so
+// player and split views release these surfaces during top-level ui.OnCleanup.
+type platformNativeViewSurface interface {
+	isPlatformNativeView() bool
+}
+
+func isPlatformNativeViewSurface(surf nativePlayerSurface) bool {
+	if surf == nil {
+		return false
+	}
+	v, ok := surf.(platformNativeViewSurface)
+	return ok && v.isPlatformNativeView()
+}
+
 // newNativePlayerSurface builds the platform's native player surface. Tests
 // replace it to drive the player windows with fakeNativePlayerSurface.
 var newNativePlayerSurface = createPlatformNativePlayerSurface
