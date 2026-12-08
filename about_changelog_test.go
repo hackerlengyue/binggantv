@@ -11,7 +11,7 @@ import (
 )
 
 func TestAboutChangelogReleasesCoverShippedHistory(t *testing.T) {
-	want := []string{"0.1.8", "0.1.7", "0.1.6", "0.1.5", "0.1.4", "0.1.3", "0.1.2", "0.1.1", "0.1.0"}
+	want := []string{"0.1.9", "0.1.8", "0.1.7", "0.1.6", "0.1.5", "0.1.4", "0.1.3", "0.1.2", "0.1.1", "0.1.0"}
 	if aboutReleases[0].Version != desktopAppVersion {
 		t.Fatalf("newest changelog release %q != desktopAppVersion %q: add release notes when bumping the version", aboutReleases[0].Version, desktopAppVersion)
 	}
@@ -69,7 +69,7 @@ func TestAboutChangelogModalRendersReleasesAndCloses(t *testing.T) {
 	a.updateLogModalOpen = true
 	tt := newUITester(t, a.settingsWindowView, 1000, 700)
 	tt.Frame()
-	for _, want := range []string{"更新日志", "完成", "v0.1.8", "当前版本", "v0.1.7", "v0.1.0", "全量迁移至 MyGo 1.0 保留式响应式 UI 架构"} {
+	for _, want := range []string{"更新日志", "完成", "v0.1.9", "当前版本", "v0.1.8", "v0.1.0", "两万频道规模下的主界面同步"} {
 		if !tt.HasText(want) {
 			t.Fatalf("changelog modal missing %q", want)
 		}
@@ -82,9 +82,9 @@ func TestAboutChangelogModalRendersReleasesAndCloses(t *testing.T) {
 	if !ok {
 		t.Fatal("changelog Done button missing")
 	}
-	v018Rect, ok := tt.Find("v0.1.8")
+	v019Rect, ok := tt.Find("v0.1.9")
 	if !ok {
-		t.Fatal("v0.1.8 heading missing")
+		t.Fatal("v0.1.9 heading missing")
 	}
 	v010Before, ok := tt.Find("v0.1.0")
 	if !ok {
@@ -92,8 +92,8 @@ func TestAboutChangelogModalRendersReleasesAndCloses(t *testing.T) {
 	}
 	// Scroll inside the changelog body until v0.1.0 moves upward into view while
 	// the modal header stays pinned above the scroll area.
-	scrollX := v018Rect.X + v018Rect.W/2
-	scrollY := v018Rect.Y + 40
+	scrollX := v019Rect.X + v019Rect.W/2
+	scrollY := v019Rect.Y + 40
 	for range 25 {
 		tt.Scroll(ui.Point{X: scrollX, Y: scrollY}, 0, 180)
 		tt.Frame()

@@ -18,6 +18,28 @@ type aboutRelease struct {
 // so a version bump cannot ship without user-facing notes.
 var aboutReleases = []aboutRelease{
 	{
+		Version: "0.1.9",
+		Date:    "2026-12-08",
+		NotesZH: []string{
+			"两万频道规模下的主界面同步、播放器状态刷新、按位 UI 信号分发、弹窗与收藏判定全面提速，大幅降低内存占用与卡顿",
+			"EPG XMLTV 流式解析、多语言词库查表、本地媒体转发泵、字幕剥离与 SQLite 备份合并导入实现数倍至数十倍性能提升",
+			"全面精简自有代码 2.7 万余行，合并 113 个多语言字典文件为单文件内嵌并重构多窗口、弹窗与配置页重复逻辑",
+			"修复跨系统快捷键保存丢失与写库回滚、命名代理并发防复活、线路抽屉代理超时同步、隐藏分屏瓦片息屏策略、DLNA 切曲实时验轨、LL-HLS 交付指令线性化与 TXT 引号解析等 8 项边界缺陷",
+		},
+		NotesZHHant: []string{
+			"兩萬頻道規模下的主介面同步、播放器狀態重新整理、按位 UI 訊號分發、彈窗與收藏判定全面提速，大幅降低記憶體佔用與卡頓",
+			"EPG XMLTV 串流解析、多語言詞庫查表、本機媒體轉發泵、字幕剝離與 SQLite 備份合併匯入實現數倍至數十倍效能提升",
+			"全面精簡自有程式碼 2.7 萬餘行，合併 113 個多語言字典檔案為單檔案內嵌並重構多視窗、彈窗與設定頁重複邏輯",
+			"修復跨系統快捷鍵儲存遺失與寫庫回滾、命名代理並發防復活、線路抽屜代理逾時同步、隱藏分屏畫面息屏策略、DLNA 切曲即時驗軌、LL-HLS 交付指令線性化與 TXT 引號解析等 8 項邊界缺陷",
+		},
+		NotesEN: []string{
+			"Massive speedups across 20k-channel catalog sync, player chrome projection, per-bit UI signal dispatch, modal gating, and favorite lookups with near-zero hot-path allocations",
+			"Up to 4x-50x faster streaming XMLTV EPG parsing, 13-language i18n lookup, local media relay I/O pump, caption markup stripping, and SQLite backup merge imports",
+			"Trimmed over 27,000 lines of first-party boilerplate by collapsing 113 i18n dictionary files into a single embedded catalog.tsv and unifying window, modal, and catalog UI builders",
+			"Fixed 8 verified edge-case bugs including cross-OS shortcut preservation & write-failure rollback, atomic named-proxy updates, Routes drawer proxy-edit invalidation, hidden split-tile sleep policy, live DLNA seek track verification, linearized LL-HLS pre-open retirement, and quoted TXT option parsing",
+		},
+	},
+	{
 		Version: "0.1.8",
 		Date:    "2026-12-08",
 		NotesZH: []string{
