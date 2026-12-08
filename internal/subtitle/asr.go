@@ -5130,8 +5130,8 @@ func (t *asrPinnedProxyTransport) dialPinnedTunnel(dialCtx context.Context, prox
 		if _, err := io.WriteString(conn, request.String()); err != nil {
 			return fail(err)
 		}
-		reader := bufio.NewReader(conn)
-		if err := asrProxyConnectResponse(reader); err != nil {
+		reader, err := asrReadProxyConnectResponse(conn)
+		if err != nil {
 			return fail(err)
 		}
 		if reader.Buffered() > 0 {
@@ -5153,6 +5153,69 @@ func (t *asrPinnedProxyTransport) dialPinnedTunnel(dialCtx context.Context, prox
 	return tlsOrigin, nil
 }
 
+// asrProxyConnectHeaderLimit caps the bytes read while parsing a proxy's
+// answer to CONNECT, matching the netx proxy bridge header budget. Once the
+// final response head is accepted the limiter becomes pass-through so the
+// origin TLS handshake and the HTTP body stream without bound.
+const asrProxyConnectHeaderLimit = 64 << 10
+
+// asrProxyConnectInterimLimit bounds the 1xx interim responses a proxy may send
+// before its final CONNECT answer. A proxy that streams 1xx forever therefore
+// fails closed instead of looping.
+const asrProxyConnectInterimLimit = 16
+
+// errASRProxyConnectHeaderTooLarge reports a proxy answer whose header section
+// exceeds asrProxyConnectHeaderLimit while a tunnel is being established.
+var errASRProxyConnectHeaderTooLarge = errors.New("模型下载代理 CONNECT 响应头超过 64 KiB 上限")
+
+// asrProxyHeaderLimiter caps bytes read while parsing an HTTP response head and
+// then switches to pass-through mode so tunnel bytes stream without bound. It
+// mirrors netx.proxyBridgeHeaderLimiter for the pinned ASR download tunnel.
+type asrProxyHeaderLimiter struct {
+	r         io.Reader
+	remaining int64
+	unlimited bool
+	exceeded  bool
+}
+
+func newASRProxyHeaderLimiter(r io.Reader, limit int64) *asrProxyHeaderLimiter {
+	return &asrProxyHeaderLimiter{r: r, remaining: limit}
+}
+
+func (l *asrProxyHeaderLimiter) Read(p []byte) (int, error) {
+	if l.unlimited || l.remaining < 0 {
+		return l.r.Read(p)
+	}
+	if l.remaining == 0 {
+		l.exceeded = true
+		return 0, errASRProxyConnectHeaderTooLarge
+	}
+	if int64(len(p)) > l.remaining {
+		p = p[:l.remaining]
+	}
+	n, err := l.r.Read(p)
+	l.remaining -= int64(n)
+	return n, err
+}
+
+// asrReadProxyConnectResponse reads the proxy's answer to CONNECT through a
+// bounded header limiter and returns the reader so the caller can preserve
+// tunnel bytes the proxy already sent. The limiter turns pass-through before
+// returning: capping reads after the head would truncate the origin TLS
+// handshake when the response prefix had to be buffered.
+func asrReadProxyConnectResponse(conn net.Conn) (*bufio.Reader, error) {
+	limiter := newASRProxyHeaderLimiter(conn, asrProxyConnectHeaderLimit)
+	reader := bufio.NewReader(limiter)
+	if err := asrProxyConnectResponse(reader); err != nil {
+		if limiter.exceeded {
+			return nil, errASRProxyConnectHeaderTooLarge
+		}
+		return nil, err
+	}
+	limiter.unlimited = true
+	return reader, nil
+}
+
 // asrProxyConnectResponse reads the proxy's answer to CONNECT. A rejected
 // answer is returned before its body is touched: a proxy may declare a
 // Content-Length and keep the socket open without sending it, and draining
@@ -5166,15 +5229,30 @@ func (t *asrPinnedProxyTransport) dialPinnedTunnel(dialCtx context.Context, prox
 // mistakenly carries a positive Content-Length would drain declared body bytes
 // from reader and either stall until the deadline or consume buffered tunnel
 // handshake bytes, so return directly with reader intact.
+//
+// 1xx interim responses (for example "100 Continue") are permitted before the
+// final answer, up to asrProxyConnectInterimLimit. A 101 is not interim here:
+// CONNECT has no protocol switch, so it is rejected like any non-2xx status.
 func asrProxyConnectResponse(reader *bufio.Reader) error {
-	response, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
-	if err != nil {
-		return fmt.Errorf("模型下载代理 CONNECT 失败：%w", err)
+	for interim := 0; ; interim++ {
+		response, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
+		if err != nil {
+			return fmt.Errorf("模型下载代理 CONNECT 失败：%w", err)
+		}
+		if response.StatusCode >= 100 && response.StatusCode < 200 && response.StatusCode != http.StatusSwitchingProtocols {
+			// A 1xx response has no body; Close releases the response and keeps
+			// the reader positioned at the next response head.
+			_ = response.Body.Close()
+			if interim >= asrProxyConnectInterimLimit {
+				return fmt.Errorf("模型下载代理 CONNECT 失败：1xx 临时响应超过 %d 条", asrProxyConnectInterimLimit)
+			}
+			continue
+		}
+		if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+			return fmt.Errorf("模型下载代理 CONNECT 失败：HTTP %d", response.StatusCode)
+		}
+		return nil
 	}
-	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return fmt.Errorf("模型下载代理 CONNECT 失败：HTTP %d", response.StatusCode)
-	}
-	return nil
 }
 
 // asrSOCKS5Tunnel performs an RFC 1928 CONNECT against a SOCKS5 proxy, with
@@ -5237,6 +5315,12 @@ func asrSOCKS5Tunnel(conn net.Conn, proxy *url.URL, ip netip.Addr, port string) 
 		var result [2]byte
 		if _, err := io.ReadFull(conn, result[:]); err != nil {
 			return fmt.Errorf("模型下载 SOCKS5 认证失败：%w", err)
+		}
+		// RFC 1929 §2: the subnegotiation reply must carry VER=0x01. Checking
+		// only the status byte would accept a non-conforming 0x00 0x00 reply
+		// and proceed to CONNECT.
+		if result[0] != authVersion {
+			return fmt.Errorf("模型下载 SOCKS5 认证应答版本不受支持：%d", result[0])
 		}
 		if result[1] != 0x00 {
 			return errors.New("模型下载 SOCKS5 代理认证被拒绝")

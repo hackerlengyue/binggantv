@@ -26,6 +26,7 @@ import (
 	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/MoeForge/moego/regexp"
 	"golang.org/x/net/http/httpguts"
@@ -191,6 +192,19 @@ func (lines *captionInput) next() (string, bool) {
 
 func parseArrowCues(next func() (string, bool), vtt bool) []Cue {
 	var cues []Cue
+	parseArrowCueSpans(next, vtt, func(start, end time.Duration, text string) {
+		cues = appendCueAt(cues, start, end, text)
+	})
+	return sortCues(cues)
+}
+
+// parseArrowCueSpans parses SRT/WebVTT cue blocks and hands each trimmed cue
+// text to emit without copying it. The text may alias the block's joined line
+// buffer, which dies once the block is flushed, so a caller that keeps it past
+// the next parser step must clone it; parseArrowCues does that through
+// appendCueAt. An accumulating extraction can instead copy the bytes into a
+// shared buffer and skip the per-cue allocation entirely.
+func parseArrowCueSpans(next func() (string, bool), vtt bool, emit func(start, end time.Duration, text string)) {
 	for {
 		first, more := next()
 		if !more {
@@ -236,9 +250,12 @@ func parseArrowCues(next func() (string, bool), vtt bool) []Cue {
 		if strings.Contains(body, "<") {
 			body = captionTags.ReplaceAllString(body, "")
 		}
-		cues = appendCueAt(cues, start, stop, html.UnescapeString(body))
+		body = strings.TrimSpace(html.UnescapeString(body))
+		if start >= stop || body == "" {
+			continue
+		}
+		emit(start, stop, body)
 	}
-	return sortCues(cues)
 }
 
 // parseCueTimingLine recognizes a real cue timing line: text on both sides of
@@ -445,6 +462,14 @@ func appendCueAt(cues []Cue, start, end time.Duration, text string) []Cue {
 	if start >= end || text == "" {
 		return cues
 	}
+	// TrimSpace and the parser helpers all return substrings of a larger
+	// allocation: the untrimmed cue block, or the entire ASS sidecar for an
+	// event without override tags. Keeping that view would pin the whole
+	// backing array for as long as the Cue lives - a WebVTT track padded with
+	// whitespace retained hundreds of KiB per one-byte cue - while the caller
+	// only budgets len(Text). Clone so every retained cue owns exactly the
+	// bytes it reports.
+	text = strings.Clone(text)
 	return append(cues, Cue{Start: start, End: end, Text: text})
 }
 
@@ -1879,15 +1904,104 @@ func subtitleNetworkFilePath(path string) bool {
 	return len(path) >= 2 && strings.ContainsRune(`/\`, rune(path[0])) && strings.ContainsRune(`/\`, rune(path[1]))
 }
 
+const (
+	// maxEmbeddedSubtitleBytes bounds the memory ExtractEmbeddedSubtitles
+	// retains: all extracted cue text plus one exact-size Cue per cue. That
+	// accumulator keeps every cue until EOF, so a hostile or unbounded live
+	// track could otherwise OOM the app.
+	maxEmbeddedSubtitleBytes = 32 << 20
+	// maxEmbeddedSubtitleCues bounds the cue count for tracks of tiny cues,
+	// where per-cue retention overhead dominates the text length.
+	maxEmbeddedSubtitleCues = 1 << 18
+	// goHeapPageBytes is Go's heap page size. Allocations larger than the
+	// 32 KiB small-object threshold occupy whole pages, so the budget must
+	// charge rounded allocation sizes or an exact 32 MiB payload retains
+	// more than 32 MiB.
+	goHeapPageBytes = 8192
+)
+
+// roundUpHeapAlloc rounds n up to the bytes Go's allocator retains for it.
+// Every allocation at or below Go's 32 KiB small-object threshold takes a
+// size class no larger than roundUp(n, goHeapPageBytes), and every larger
+// allocation occupies whole 8 KiB pages, so page-rounding each live
+// allocation is a tight upper bound on retained heap.
+func roundUpHeapAlloc(n int64) int64 {
+	if n <= 0 {
+		return 0
+	}
+	return (n + goHeapPageBytes - 1) / goHeapPageBytes * goHeapPageBytes
+}
+
+// embeddedCueSpan is one cue's position in the shared extraction text buffer.
+// One buffer plus these spans, instead of a string per cue, keeps the retained
+// heap equal to what the finalized cues hold: Go rounds every allocation up to
+// a size class or page boundary, so a 32 KiB cue stored as its own string
+// occupies a 40 KiB object, and a track just under 32 MiB of text would retain
+// more than 32 MiB of heap.
+type embeddedCueSpan struct {
+	start, end time.Duration
+	off, n     int
+}
+
 // ExtractEmbeddedSubtitles reads one zero-indexed subtitle track via FFmpeg.
 // The track must be text based so FFmpeg can transcode it into WebVTT.
+//
+// The extraction runs under a cancellable child context and fails closed once
+// the retained cue payload exceeds maxEmbeddedSubtitleBytes or the track holds
+// more than maxEmbeddedSubtitleCues cues: sorted VOD output is small, while a
+// hostile or never-ending live track must not grow the accumulator without
+// bound.
 func ExtractEmbeddedSubtitles(ctx context.Context, ffmpegPath, mediaURL string, trackIdx int) ([]Cue, error) {
-	var cues []Cue
-	err := StreamEmbeddedSubtitles(ctx, ffmpegPath, mediaURL, "", nil, "", trackIdx, func(c Cue) {
-		cues = append(cues, c)
-	})
-	if err != nil && len(cues) == 0 {
+	if ctx == nil {
+		// StreamEmbeddedSubtitles defaults a nil context; do the same before
+		// deriving the cancellable child context.
+		ctx = context.Background()
+	}
+	extractCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	// Cue text is packed into one contiguous buffer as it streams in, and each
+	// cue keeps only a small span. The finalized cues retain one exact-size
+	// string plus one exact-size []Cue, and Go rounds each of those
+	// allocations up to a heap page or size class. The byte budget therefore
+	// charges what the finalized cues actually retain: the page-rounded
+	// Sizeof(Cue{}) per cue plus the page-rounded buffer length, with no
+	// per-string allocation rounding and no 128-byte placeholder charge that
+	// would reject 262,144 tiny cues.
+	var textBuf []byte
+	var spans []embeddedCueSpan
+	var limitErr error
+	err := streamEmbeddedSubtitleSpansWithOptions(extractCtx, ffmpegPath, mediaURL, "", nil, "", false, trackIdx,
+		func(start, end time.Duration, text string) {
+			if limitErr != nil {
+				return
+			}
+			retained := roundUpHeapAlloc(int64(len(spans)+1)*int64(unsafe.Sizeof(Cue{}))) +
+				roundUpHeapAlloc(int64(len(textBuf)+len(text)))
+			if len(spans) >= maxEmbeddedSubtitleCues || retained > maxEmbeddedSubtitleBytes {
+				// Cancel the child context so FFmpeg is killed and the read end
+				// is dropped; the accumulated text becomes garbage on return.
+				limitErr = fmt.Errorf("嵌入式字幕轨道超过内存上限（%d MiB 或 %d 条字幕，已缓冲 %d 条）",
+					maxEmbeddedSubtitleBytes>>20, maxEmbeddedSubtitleCues, len(spans))
+				cancel()
+				return
+			}
+			off := len(textBuf)
+			textBuf = append(textBuf, text...)
+			spans = append(spans, embeddedCueSpan{start: start, end: end, off: off, n: len(text)})
+		})
+	if limitErr != nil {
+		return nil, limitErr
+	}
+	if err != nil && len(spans) == 0 {
 		return nil, err
+	}
+	// Finalize with one exact-size text allocation and one exact-size cue
+	// slice: no growth slack, and every cue text is a slice of that single
+	// string.
+	flat := string(textBuf)
+	cues := make([]Cue, len(spans))
+	for i, sp := range spans {
+		cues[i] = Cue{Start: sp.start, End: sp.end, Text: flat[sp.off : sp.off+sp.n]}
 	}
 	return sortCues(cues), err
 }
@@ -1914,6 +2028,30 @@ func StreamEmbeddedSubtitlesWithOptions(
 	disableSystemProxy bool,
 	trackIdx int,
 	onCue func(Cue),
+) error {
+	return streamEmbeddedSubtitleSpansWithOptions(ctx, ffmpegPath, mediaURL, userAgent, headers, proxyURL, disableSystemProxy, trackIdx,
+		func(start, end time.Duration, text string) {
+			if onCue != nil {
+				// Detach the emitted text from the block's joined line buffer,
+				// which is dropped once the block is flushed; a consumer that
+				// keeps the cue must not pin that transient allocation.
+				onCue(Cue{Start: start, End: end, Text: strings.Clone(text)})
+			}
+		})
+}
+
+// streamEmbeddedSubtitleSpansWithOptions is the span-level core of
+// StreamEmbeddedSubtitlesWithOptions. It hands each cue over as its timing
+// plus trimmed text, so an accumulating caller can pack the bytes into one
+// buffer instead of paying a heap allocation per cue string.
+func streamEmbeddedSubtitleSpansWithOptions(
+	ctx context.Context,
+	ffmpegPath, mediaURL, userAgent string,
+	headers map[string]string,
+	proxyURL string,
+	disableSystemProxy bool,
+	trackIdx int,
+	emit func(start, end time.Duration, text string),
 ) error {
 	// Defensive default, matching FetchSubtitleFromURL and the punctuation
 	// helper: a nil context must not panic inside WithCancel or ctx.Err().
@@ -1953,21 +2091,21 @@ func StreamEmbeddedSubtitlesWithOptions(
 	}
 	useProxyUpstream := isHTTP && subtitleHTTPInputNeedsProxy(mediaURL, headers)
 	emitted := false
-	emit := func(cue Cue) {
+	wrapped := func(start, end time.Duration, text string) {
 		emitted = true
-		if onCue != nil {
-			onCue(cue)
+		if emit != nil {
+			emit(start, end, text)
 		}
 	}
-	err = streamEmbeddedSubtitles(ctx, bin, mediaURL, inputTarget, opts, trackIdx, isHTTP, useProxyUpstream, emit)
+	err = streamEmbeddedSubtitleSpans(ctx, bin, mediaURL, inputTarget, opts, trackIdx, isHTTP, useProxyUpstream, wrapped)
 	var exitErr *exec.ExitError
 	if isHTTP && !useProxyUpstream && !emitted && ctx.Err() == nil && errors.As(err, &exitErr) {
-		return streamEmbeddedSubtitles(ctx, bin, mediaURL, inputTarget, opts, trackIdx, true, true, emit)
+		return streamEmbeddedSubtitleSpans(ctx, bin, mediaURL, inputTarget, opts, trackIdx, true, true, wrapped)
 	}
 	return err
 }
 
-func streamEmbeddedSubtitles(ctx context.Context, bin, mediaURL, inputTarget string, opts source.SameOriginProxyOptions, trackIdx int, isHTTP, useProxyUpstream bool, emit func(Cue)) error {
+func streamEmbeddedSubtitleSpans(ctx context.Context, bin, mediaURL, inputTarget string, opts source.SameOriginProxyOptions, trackIdx int, isHTTP, useProxyUpstream bool, emit func(start, end time.Duration, text string)) error {
 	args := []string{"-nostdin", "-v", "error"}
 	if useProxyUpstream {
 		localURL, stopProxy, pErr := source.StartSameOriginHTTPProxyWithOptions(ctx, mediaURL, opts)
@@ -2029,21 +2167,18 @@ func streamEmbeddedSubtitles(ctx context.Context, bin, mediaURL, inputTarget str
 			return
 		}
 		remaining := block
-		parsed := parseArrowCues(func() (string, bool) {
+		parseArrowCueSpans(func() (string, bool) {
 			if len(remaining) == 0 {
 				return "", false
 			}
 			line := remaining[0]
 			remaining = remaining[1:]
 			return line, true
-		}, true)
+		}, true, emit)
 		block = block[:0]
 		// The 32 MiB cap guards one cue block, not the whole stream: a live
 		// subtitle track can legitimately run for days.
 		limitedStdout.read = 0
-		for _, cue := range parsed {
-			emit(cue)
-		}
 	}
 	for scanner.Scan() {
 		line := strings.TrimRight(scanner.Text(), "\r")

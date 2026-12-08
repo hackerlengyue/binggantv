@@ -3,7 +3,6 @@
 package subtitle
 
 import (
-	"bufio"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
@@ -634,8 +633,11 @@ func (t *providerMetadataGuardTransport) dialPinnedTunnel(dialCtx context.Contex
 		if _, err := io.WriteString(conn, request.String()); err != nil {
 			return fail(err)
 		}
-		reader := bufio.NewReader(conn)
-		if err := asrProxyConnectResponse(reader); err != nil {
+		// Bound the CONNECT answer with the same 64 KiB head budget as the ASR
+		// download tunnel; the limiter turns pass-through once the final 2xx
+		// head is accepted so the origin TLS handshake is never capped.
+		reader, err := asrReadProxyConnectResponse(conn)
+		if err != nil {
 			return fail(err)
 		}
 		if reader.Buffered() > 0 {

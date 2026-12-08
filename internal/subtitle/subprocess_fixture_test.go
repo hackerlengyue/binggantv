@@ -1,13 +1,16 @@
 package subtitle
 
 import (
+	"bufio"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -100,6 +103,29 @@ func runSubtitleFixture(name string, args []string) error {
 	case punctuationCLIName:
 		return runPunctuationFixture(args)
 	case "ffmpeg":
+		if os.Getenv("KANKAN_TEST_OVERSIZE_SUBTITLES") == "1" {
+			return writeOversizedSubtitleFixture(os.Stdout)
+		}
+		if os.Getenv("KANKAN_TEST_PADDED_SUBTITLES") == "1" {
+			return writePaddedSubtitleFixture(os.Stdout)
+		}
+		if raw := os.Getenv("KANKAN_TEST_TINY_SUBTITLES"); raw != "" {
+			count, err := strconv.Atoi(raw)
+			if err != nil || count < 0 {
+				return fmt.Errorf("invalid tiny subtitle cue count %q", raw)
+			}
+			return writeTinySubtitleFixture(os.Stdout, count)
+		}
+		if raw := os.Getenv("KANKAN_TEST_WIDE_SUBTITLES"); raw != "" {
+			count, err := strconv.Atoi(raw)
+			if err != nil || count < 0 {
+				return fmt.Errorf("invalid wide subtitle cue count %q", raw)
+			}
+			return writeWideSubtitleFixture(os.Stdout, count)
+		}
+		if raw := os.Getenv("KANKAN_TEST_EDGE_SUBTITLES"); raw != "" {
+			return writeEdgeSubtitleFixture(os.Stdout, raw)
+		}
 		if marker := os.Getenv("KANKAN_TEST_CAPTURE_MARKER"); marker != "" {
 			if err := os.WriteFile(marker, []byte("started"), 0600); err != nil {
 				return err
@@ -153,6 +179,132 @@ func runSubtitleFixture(name string, args []string) error {
 		return err
 	}
 	return fmt.Errorf("unknown test helper %q", name)
+}
+
+// writeOversizedSubtitleFixture emits valid WebVTT cues whose cumulative text
+// exceeds maxEmbeddedSubtitleBytes, so ExtractEmbeddedSubtitles must stop at
+// its in-memory cue cap instead of retaining the whole stream.
+func writeOversizedSubtitleFixture(w io.Writer) error {
+	if _, err := io.WriteString(w, "WEBVTT\n\n"); err != nil {
+		return err
+	}
+	text := strings.Repeat("x", 64<<10)
+	for range 600 {
+		if _, err := fmt.Fprintf(w, "00:00:01.000 --> 00:00:02.000\n%s\n\n", text); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// paddedSubtitleCueCount and paddedSubtitleCuePadding size the whitespace-padded
+// fixture: every cue is one visible byte followed by 8 KiB of spaces, so the
+// stream is ~8 MiB while the trimmed cue texts total one byte each.
+const (
+	paddedSubtitleCueCount   = 1024
+	paddedSubtitleCuePadding = 8 << 10
+)
+
+// writePaddedSubtitleFixture emits valid WebVTT cues whose text is a single
+// visible byte followed by a large whitespace run. Trimming must detach the cue
+// text from the padded block, or extracting the track retains the whole stream.
+func writePaddedSubtitleFixture(w io.Writer) error {
+	_, err := io.WriteString(w, buildPaddedWebVTT())
+	return err
+}
+
+// buildPaddedWebVTT builds the padded track in memory so parser-level tests can
+// measure retention after the returned string is dropped.
+func buildPaddedWebVTT() string {
+	var b strings.Builder
+	b.WriteString("WEBVTT\n\n")
+	padding := strings.Repeat(" ", paddedSubtitleCuePadding)
+	for range paddedSubtitleCueCount {
+		b.WriteString("00:00:01.000 --> 00:00:02.000\nx")
+		b.WriteString(padding)
+		b.WriteString("\n\n")
+	}
+	return b.String()
+}
+
+// wideSubtitleCueBytes is one byte past Go's 32 KiB large-object threshold, so
+// a per-cue string allocation rounds every cue up to a 40 KiB object instead of
+// its reported 32,769 bytes.
+const wideSubtitleCueBytes = (32 << 10) + 1
+
+// writeTinySubtitleFixture emits count one-byte WebVTT cues so tests can pin
+// the exact cue-count cap without the byte budget tripping first.
+func writeTinySubtitleFixture(w io.Writer, count int) error {
+	bw := bufio.NewWriterSize(w, 64<<10)
+	if _, err := io.WriteString(bw, "WEBVTT\n\n"); err != nil {
+		return err
+	}
+	const cue = "00:00:01.000 --> 00:00:02.000\nx\n\n"
+	for range count {
+		if _, err := io.WriteString(bw, cue); err != nil {
+			return err
+		}
+	}
+	return bw.Flush()
+}
+
+// writeWideSubtitleFixture emits count WebVTT cues of wideSubtitleCueBytes
+// bytes each, so tests can pin both the retained-heap budget and the reject
+// threshold for large cue texts.
+func writeWideSubtitleFixture(w io.Writer, count int) error {
+	bw := bufio.NewWriterSize(w, 64<<10)
+	if _, err := io.WriteString(bw, "WEBVTT\n\n"); err != nil {
+		return err
+	}
+	text := strings.Repeat("x", wideSubtitleCueBytes)
+	for range count {
+		if _, err := fmt.Fprintf(bw, "00:00:01.000 --> 00:00:02.000\n%s\n\n", text); err != nil {
+			return err
+		}
+	}
+	return bw.Flush()
+}
+
+const (
+	// edgeSubtitleCueBytes is the exact-boundary cue text length: 1,024 cues of
+	// this size page-round with the 1,024-cue slice to exactly 32 MiB.
+	edgeSubtitleCueBytes = 32719
+	// edgeSubtitleTailBytes is the extra cue that pushes the page-rounded
+	// allocations one page past the 32 MiB budget while the unrounded payload
+	// stays exactly at it.
+	edgeSubtitleTailBytes = 976
+)
+
+// edgeSubtitleFixtureShapes are the exact heap-page boundary tracks: "reject"
+// is the 1,024-cue payload plus one 976-byte cue, whose unrounded total is
+// exactly 32 MiB but whose page-rounded allocations retain 33,562,624 bytes;
+// "accept" is the 1,024-cue prefix, which page-rounds to exactly 33,554,432.
+var edgeSubtitleFixtureShapes = map[string][]struct{ count, bytes int }{
+	"reject": {{1024, edgeSubtitleCueBytes}, {1, edgeSubtitleTailBytes}},
+	"accept": {{1024, edgeSubtitleCueBytes}},
+}
+
+// writeEdgeSubtitleFixture emits a WebVTT track whose finalized cue text and
+// []Cue allocations land exactly on Go's 8 KiB heap page boundaries, so tests
+// can pin the difference between the unrounded payload and the retained heap.
+func writeEdgeSubtitleFixture(w io.Writer, mode string) error {
+	shapes, ok := edgeSubtitleFixtureShapes[mode]
+	if !ok {
+		return fmt.Errorf("invalid edge subtitle fixture %q", mode)
+	}
+	bw := bufio.NewWriterSize(w, 64<<10)
+	if _, err := io.WriteString(bw, "WEBVTT\n\n"); err != nil {
+		return err
+	}
+	for _, shape := range shapes {
+		text := strings.Repeat("x", shape.bytes)
+		for range shape.count {
+			if _, err := fmt.Fprintf(bw, "00:00:01.000 --> 00:00:02.000\n%s\n\n", text); err != nil {
+				return err
+			}
+		}
+	}
+	return bw.Flush()
 }
 
 func runWhisperFixture(args []string) error {

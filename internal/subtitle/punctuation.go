@@ -186,10 +186,25 @@ func (r *PunctuationRestorer) restoreWithCLI(ctx context.Context, raw, text stri
 	if inv.bin == "" {
 		return "", false
 	}
-	// A cached model may have been deleted since the lookup. Pin the file
-	// before starting the helper so deletion waits for this invocation.
+	// The cached model may have been deleted, replaced by an upgrade into a new
+	// directory, or queued for deferred cleanup since the lookup. Invalidate the
+	// cache and resolve once more so a freshly installed model is usable
+	// immediately instead of after punctuationResolveTTL.
 	asrDirMu.Lock()
-	if isDeferredCleanupPathLocked(inv.model) || !regularModelFile(inv.model) {
+	stale := isDeferredCleanupPathLocked(inv.model) || !regularModelFile(inv.model)
+	if stale {
+		asrDirMu.Unlock()
+		r.cache = punctuationCLIInvocation{}
+		inv = r.invocation()
+		if inv.bin == "" {
+			return "", false
+		}
+		asrDirMu.Lock()
+		stale = isDeferredCleanupPathLocked(inv.model) || !regularModelFile(inv.model)
+	}
+	// Pin the file before starting the helper so deletion waits for this
+	// invocation.
+	if stale {
 		asrDirMu.Unlock()
 		return "", false
 	}
