@@ -42,7 +42,7 @@ func TestRollingCatchupOverlayRendersFreshWallClockCaptions(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			a := newApp()
 			a.dispatchFn = func(fn func()) { fn() }
-			a.settings.asrModelName = ""
+			a.settings.asrModelName = "未选择"
 			a.player.playing = true
 			a.player.subtitleMode = 2
 			a.player.knownDuration = 30 * time.Minute
@@ -88,7 +88,7 @@ func TestRollingCatchupOverlayRendersFreshWallClockCaptions(t *testing.T) {
 func TestBoundedCatchupArchiveOverlaySelectsStrictlyByMediaPlayhead(t *testing.T) {
 	a := newApp()
 	a.dispatchFn = func(fn func()) { fn() }
-	a.settings.asrModelName = ""
+	a.settings.asrModelName = "未选择"
 	a.player.playing = true
 	a.player.subtitleMode = 2
 	a.player.knownDuration = 60 * time.Minute
@@ -156,7 +156,7 @@ func TestBoundedCatchupArchiveOverlaySelectsStrictlyByMediaPlayhead(t *testing.T
 func TestFiniteASRUsesPlaybackRateAndRestartsOnSpeedChange(t *testing.T) {
 	a := newApp()
 	a.dispatchFn = func(fn func()) { fn() }
-	a.settings.asrModelName = ""
+	a.settings.asrModelName = "未选择"
 	a.player.isLocalFile = true
 	a.player.localPath = "/tmp/movie.mp4"
 	a.player.channel = model.Channel{model.KeyName: "Movie", model.KeyURL: "/tmp/movie.mp4"}
@@ -246,7 +246,7 @@ func TestSpeedChangeSkipsRestartForLiveOrPausedAndResumeUsesUpdatedRate(t *testi
 	t.Run("live stream does not restart ASR", func(t *testing.T) {
 		a := newApp()
 		a.dispatchFn = func(fn func()) { fn() }
-		a.settings.asrModelName = ""
+		a.settings.asrModelName = "未选择"
 		a.player.channel = model.Channel{model.KeyName: "Live TV", model.KeyURL: "https://example.test/live.m3u8"}
 		a.player.playing = true
 		a.player.subtitleMode = 2
@@ -269,7 +269,7 @@ func TestSpeedChangeSkipsRestartForLiveOrPausedAndResumeUsesUpdatedRate(t *testi
 	t.Run("paused finite playback defers new rate until resume", func(t *testing.T) {
 		a := newApp()
 		a.dispatchFn = func(fn func()) { fn() }
-		a.settings.asrModelName = ""
+		a.settings.asrModelName = "未选择"
 		a.player.isLocalFile = true
 		a.player.localPath = "/tmp/paused.mp4"
 		a.player.channel = model.Channel{model.KeyName: "Paused", model.KeyURL: "/tmp/paused.mp4"}
@@ -317,7 +317,7 @@ func TestFiniteASRLocalFileBeforeDurationLoadsUsesRateAndRestarts(t *testing.T) 
 		t.Run(tc.name, func(t *testing.T) {
 			a := newApp()
 			a.dispatchFn = func(fn func()) { fn() }
-			a.settings.asrModelName = ""
+			a.settings.asrModelName = "未选择"
 			a.player.isLocalFile = false
 			a.player.knownDuration = 0
 			a.player.channel = model.Channel{model.KeyName: "Local Clip", model.KeyURL: tc.url}

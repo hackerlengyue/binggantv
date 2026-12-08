@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -1005,8 +1006,17 @@ func TestPlayerSleepTimerCancelsPendingDLNACast(t *testing.T) {
 		t.Run(string(state), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				a := &app{dlnaCtrl: dlna.NewController(dlna.NewClient(nil))}
-				completion := make(chan func(), 1)
-				a.dispatchFn = func(fn func()) { completion <- fn }
+				// The sleep timer dispatches both the cast-stop completion and
+				// its expiry notice while the stop goroutine runs; a one-slot
+				// channel deadlocked the second send. Queue every job instead
+				// and run them on the test goroutine.
+				var queueMu sync.Mutex
+				var queue []func()
+				a.dispatchFn = func(fn func()) {
+					queueMu.Lock()
+					queue = append(queue, fn)
+					queueMu.Unlock()
+				}
 				a.player.dlnaStatus.State = state
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
@@ -1028,12 +1038,16 @@ func TestPlayerSleepTimerCancelsPendingDLNACast(t *testing.T) {
 				drain := func() int {
 					n := 0
 					for {
-						select {
-						case done := <-completion:
-							done()
-							n++
-						default:
+						queueMu.Lock()
+						batch := queue
+						queue = nil
+						queueMu.Unlock()
+						if len(batch) == 0 {
 							return n
+						}
+						for _, fn := range batch {
+							fn()
+							n++
 						}
 					}
 				}
@@ -1214,11 +1228,20 @@ func TestPlayerRoutesDrawerSpeedTestAndLatencyBadges(t *testing.T) {
 		},
 	}
 	a.player.channel = routes[0].Clone()
+	// Non-probe player publications are not what this test inspects; record a
+	// few without ever blocking a worker.
 	completed := make(chan uiChange, 8)
-	a.dispatchUIFn = func(changes uiChange, fn func()) { completed <- changes }
+	a.dispatchUIFn = func(changes uiChange, fn func()) {
+		select {
+		case completed <- changes:
+		default:
+		}
+	}
 	// Probe completions publish through the quiet lane, as the window
-	// manager's do.
-	a.dispatchUIQuietFn = func(fn func() uiChange) { completed <- fn() }
+	// manager's do. Queue each closure and run it on the test goroutine: two
+	// probe workers incrementing routeProbeRev inline raced each other.
+	quietProbes := make(chan func() uiChange, 8)
+	a.dispatchUIQuietFn = func(fn func() uiChange) { quietProbes <- fn }
 	// The retained drawer reads the probe manager at each build, so the test
 	// rebuilds it from its own revision as the window manager's publications
 	// would.
@@ -1229,7 +1252,8 @@ func TestPlayerRoutesDrawerSpeedTestAndLatencyBadges(t *testing.T) {
 		defer deadline.Stop()
 		for range routes {
 			select {
-			case changes := <-completed:
+			case fn := <-quietProbes:
+				changes := fn()
 				if changes&(changePlayerChrome|changePlayerTransport|changePlayerGuide|changePlayerCaptions) == 0 {
 					t.Errorf("probe completion did not publish player change: %v", changes)
 				}

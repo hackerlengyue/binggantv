@@ -32,6 +32,50 @@ import (
 	"binggantv/internal/subtitle"
 )
 
+// queuedTestDispatcher records UI callbacks dispatched by background workers
+// (embedded-subtitle extraction, ASR model scans) so the test goroutine — the
+// one that owns the Tester — runs them, mimicking MyGo's single UI thread.
+// Running them inline on the worker raced the Settings view build under -race.
+type queuedTestDispatcher struct {
+	mu  sync.Mutex
+	fns []func()
+}
+
+var queuedTestDispatchers sync.Map // *app -> *queuedTestDispatcher
+
+func installQueuedTestDispatcher(a *app) *queuedTestDispatcher {
+	d := &queuedTestDispatcher{}
+	a.dispatchMu.Lock()
+	a.dispatchFn = func(fn func()) {
+		d.mu.Lock()
+		d.fns = append(d.fns, fn)
+		d.mu.Unlock()
+	}
+	a.dispatchMu.Unlock()
+	queuedTestDispatchers.Store(a, d)
+	return d
+}
+
+func drainQueuedTestDispatcher(a *app) {
+	v, ok := queuedTestDispatchers.Load(a)
+	if !ok {
+		return
+	}
+	d := v.(*queuedTestDispatcher)
+	for {
+		d.mu.Lock()
+		batch := d.fns
+		d.fns = nil
+		d.mu.Unlock()
+		if len(batch) == 0 {
+			return
+		}
+		for _, fn := range batch {
+			fn()
+		}
+	}
+}
+
 // newSettingsNativeSubtitleTestApp builds an app with a live native surface
 // that discovered embedded subtitle tracks while ffprobe metrics stayed
 // nil/empty — the state a native-only engine reaches before (or without) a
@@ -39,6 +83,7 @@ import (
 func newSettingsNativeSubtitleTestApp(t *testing.T, metrics *player.StreamMetrics, trackID int) (*app, *fakeNativePlayerSurface) {
 	t.Helper()
 	a := newApp()
+	installQueuedTestDispatcher(a)
 	a.settingsCategoryID = "video"
 	a.settings.subtitleSelection = "关闭"
 	a.settings.enableSubTranslation = false
@@ -183,10 +228,9 @@ func TestSettingsSubtitleTranslationTogglesNativeOnlyTrack(t *testing.T) {
 	a, surface := newSettingsNativeSubtitleTestApp(t, nil, 7)
 	a.settingsCategoryID = "ai"
 	a.player.subtitleMode = 1
-	// A synchronous dispatcher keeps the extraction on the test goroutine: the
-	// toggle must actually reach the extractor instead of stopping at the
-	// no-dispatcher early return.
-	a.dispatchFn = func(fn func()) { fn() }
+	// The fixture installs a dispatcher, so the toggle reaches the extractor
+	// instead of stopping at the no-dispatcher early return; its callbacks are
+	// drained on this goroutine by drainQueuedTestDispatcher.
 	// Block the extractor until the pipeline is stopped so the assertion below
 	// cannot race a failed extraction restoring the native track.
 	pinEmbeddedSubtitleExtraction(t, true, func(ctx context.Context, trackIdx int) error {
@@ -291,7 +335,6 @@ func settingsNativeHandoffTestApp(t *testing.T, metrics *player.StreamMetrics) (
 	a.settings.subtitleSelection = "自动"
 	a.settings.enableSubTranslation = true
 	a.player.subtitleMode = 1
-	a.dispatchFn = func(fn func()) { fn() }
 	return a, surface
 }
 
@@ -301,10 +344,11 @@ func settingsFakeSubtitleTrack(surface *fakeNativePlayerSurface) int {
 	return surface.subtitleTrack
 }
 
-func settingsWaitFakeSubtitleTrack(t *testing.T, surface *fakeNativePlayerSurface, want int) {
+func settingsWaitFakeSubtitleTrack(t *testing.T, a *app, surface *fakeNativePlayerSurface, want int) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
 	for {
+		drainQueuedTestDispatcher(a)
 		if got := settingsFakeSubtitleTrack(surface); got == want {
 			return
 		} else if time.Now().After(deadline) {
@@ -446,7 +490,7 @@ func TestSettingsSubtitleExtractionRestoresNativeTrackOnFailure(t *testing.T) {
 			case <-time.After(3 * time.Second):
 				t.Fatal("extractor never ran")
 			}
-			settingsWaitFakeSubtitleTrack(t, surface, 9)
+			settingsWaitFakeSubtitleTrack(t, a, surface, 9)
 			if tc.status != "" && !strings.Contains(a.player.subStatus, tc.status) {
 				t.Fatalf("subStatus = %q, want it to mention %q", a.player.subStatus, tc.status)
 			}

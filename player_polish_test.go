@@ -1123,7 +1123,7 @@ func TestLiveStreamASRPausesAndRestartsOnceOnResume(t *testing.T) {
 	}
 
 	// Resume restarts ASR once; redundant setPlayerPlaying(true) does not restart again.
-	a.settings.asrModelName = ""
+	a.settings.asrModelName = "未选择"
 	a.setPlayerPlaying(true)
 	restartedSess := a.player.subSession
 	if restartedSess == nil || restartedSess == oldSess {
@@ -1612,7 +1612,7 @@ func TestRollingCatchupASRUsesLiveCaptureOnResume(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			a := newApp()
 			a.dispatchFn = func(fn func()) { fn() }
-			a.settings.asrModelName = ""
+			a.settings.asrModelName = "未选择"
 			a.player.playing = true
 			a.player.subtitleMode = 2
 			a.player.knownDuration = 30 * time.Minute

@@ -2566,16 +2566,36 @@ func TestProxySettingsRouteSourceFetchAndHonestCopyAndContrast(t *testing.T) {
 	a.settings.customProxyAddr = strings.TrimPrefix(proxySrv.URL, "http://")
 	a.syncManagedHTTPClient()
 
+	var dispMu sync.Mutex
+	var dispQueue []func()
 	done := make(chan struct{}, 1)
 	a.setWindowHooks(windowHooks{
 		dispatch: func(fn func()) {
-			fn()
+			// Queue the completion for the test goroutine: running it inline on
+			// the refresh worker raced logo decodes and the UI tester's paint.
+			dispMu.Lock()
+			dispQueue = append(dispQueue, fn)
+			dispMu.Unlock()
 			select {
 			case done <- struct{}{}:
 			default:
 			}
 		},
 	})
+	drain := func() {
+		for {
+			dispMu.Lock()
+			batch := dispQueue
+			dispQueue = nil
+			dispMu.Unlock()
+			if len(batch) == 0 {
+				return
+			}
+			for _, fn := range batch {
+				fn()
+			}
+		}
+	}
 	cfg := &model.Config{
 		ID:        "proxy-cfg",
 		Title:     "代理测试源",
@@ -2588,6 +2608,7 @@ func TestProxySettingsRouteSourceFetchAndHonestCopyAndContrast(t *testing.T) {
 	a.refreshConfigAsync(a.findConfigByID("proxy-cfg"))
 	select {
 	case <-done:
+		drain()
 	case <-time.After(5 * time.Second):
 		t.Fatal("timed out waiting for proxied refresh")
 	}
@@ -2610,11 +2631,13 @@ func TestProxySettingsRouteSourceFetchAndHonestCopyAndContrast(t *testing.T) {
 	}
 
 	// 3. Verify Getting Started guide and EPG settings reflect live production capabilities.
+	drain()
 	a.guideModalOpen = true
 	ttMain := newUITester(t, a.view, fallbackWindowWidth, fallbackWindowHeight)
 	if !ttMain.HasText("播放直播") || !ttMain.HasText("EPG 节目单") {
 		t.Fatalf("guide modal should describe playback and EPG features, texts=%q", ttMain.Texts())
 	}
+	drain()
 	a.settingsCategoryID = "epg"
 	ttSet := newUITester(t, a.settingsWindowView, 860, 620)
 	if !ttSet.HasText("节目单配置") || !ttSet.HasText("自动加载 EPG") {

@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 	"github.com/lobehub/lobe-mygo/pkg/internal/testkit"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
@@ -48,8 +49,14 @@ func TestDrawerSlidesInAtItsEdge(t *testing.T) {
 }
 
 func panelEdge(tt *ui.Tester, y float32) float32 {
+	// Render the last frame once: PixelAt re-rasterizes the whole display list
+	// on every call, which made this per-pixel scan time out under -race.
+	img := tt.Image()
+	scale := float32(img.Bounds().Dx()) / float32(800)
+	bg := theme.Light().BgContainer
 	for x := float32(0.5); x < 800; x++ {
-		if testkit.Near(testkit.PixelAt(tt, 800, x, y), theme.Light().BgContainer) {
+		px := img.RGBAAt(int(x*scale), int(y*scale))
+		if testkit.Near(s.RGB(px.R, px.G, px.B), bg) {
 			return x
 		}
 	}

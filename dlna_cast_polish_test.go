@@ -24,11 +24,24 @@ func newFIFOTestDispatcher(t *testing.T, a *app) (drain func()) {
 	t.Helper()
 	queue := make(chan func(), 256)
 	done := make(chan struct{})
+	exited := make(chan struct{})
 	var stopOnce sync.Once
 	stop := func() {
-		stopOnce.Do(func() { close(done) })
+		stopOnce.Do(func() {
+			close(done)
+			// Wait for the worker to leave its last callback before the test's
+			// own cleanup touches the same UI state (controller Stop, shutdown).
+			// Without this the worker's position-update or seek completion
+			// raced cleanup under -race.
+			select {
+			case <-exited:
+			case <-time.After(5 * time.Second):
+				t.Errorf("test UI dispatcher worker did not exit")
+			}
+		})
 	}
 	go func() {
+		defer close(exited)
 		for {
 			select {
 			case fn := <-queue:
@@ -486,7 +499,6 @@ func TestDLNAPreloadedTrackAdvanceUpdatesSeekWindowAndDisablesWhenUnknown(t *tes
 	}
 }
 
-
 // TestDLNAReceivedSeekForPendingCastDoesNotSeekPreviousCast verifies Finding 1:
 // when Cast A is still attached in the player while Cast B's async guard proxy
 // is opening, a SOAP Seek for Cast B must NOT seek Cast A, and once Cast B
@@ -686,10 +698,10 @@ func TestDLNAEquivalentURISpellingDoesNotTriggerFalseTrackChange(t *testing.T) {
 	a.dlnaCtrl = ctrl
 
 	const (
-		uriA         = "http://192.0.2.50:80/track-~a.mp4"
-		uriAEquiv    = "HTTP://192.0.2.50/track-%7Ea.mp4"
-		uriB         = "http://192.0.2.50:80/track-~b.mp4"
-		uriBEquiv    = "HTTP://192.0.2.50/track-%7Eb.mp4"
+		uriA      = "http://192.0.2.50:80/track-~a.mp4"
+		uriAEquiv = "HTTP://192.0.2.50/track-%7Ea.mp4"
+		uriB      = "http://192.0.2.50:80/track-~b.mp4"
+		uriBEquiv = "HTTP://192.0.2.50/track-%7Eb.mp4"
 	)
 	a.player.dlnaStatus = dlna.CastStatus{State: dlna.CastCasting, StreamURL: uriA}
 	a.dlnaCastSeek.pending = map[uint64]dlnaCastSeekMeta{

@@ -42,7 +42,14 @@ func TestGroupAvatarTwoByTwo(t *testing.T) {
 	if b.W != 64 || b.H != 64 {
 		t.Fatalf("bounds %+v, want 64 square", b)
 	}
-	at := func(x, y float32) s.Color { return testkit.PixelAt(tt, 300, b.X+x, b.Y+y) }
+	// Render the last frame once: PixelAt re-rasterizes the whole display list
+	// on every call, which made the 64 × 64 sweep below time out under -race.
+	img := tt.Image()
+	scale := float32(img.Bounds().Dx()) / float32(300)
+	at := func(x, y float32) s.Color {
+		px := img.RGBAAt(int((b.X+x)*scale), int((b.Y+y)*scale))
+		return s.RGB(px.R, px.G, px.B)
+	}
 	for _, k := range []struct {
 		x, y float32
 		col  s.Color

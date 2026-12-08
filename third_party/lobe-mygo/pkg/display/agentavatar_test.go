@@ -241,10 +241,16 @@ func TestAgentAvatarSmallPupils(t *testing.T) {
 		tt := agentTester(t, AgentAvatarProps{Size: size, Shape: AgentFace, Color: AgentPurple, NoTilt: true, State: AgentIdle})
 		info, _ := tt.AccessNamed("agent")
 		b := info.Bounds
+		// Render the last frame once: PixelAt re-rasterizes the whole display
+		// list on every call, which made this quarter-DIP scan time out under
+		// -race.
+		img := tt.Image()
+		scale := float32(img.Bounds().Dx()) / float32(300)
 		dark := 0
 		for y := b.Y; y < b.Y+b.H; y += 0.25 {
 			for x := b.X; x < b.X+b.W/2; x += 0.25 {
-				if testkit.Near(testkit.PixelAt(tt, 300, x, y), pupilColor) {
+				px := img.RGBAAt(int(x*scale), int(y*scale))
+				if testkit.Near(s.RGB(px.R, px.G, px.B), pupilColor) {
 					dark++
 				}
 			}

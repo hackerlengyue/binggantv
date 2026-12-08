@@ -1,6 +1,7 @@
 package i18n
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -9,6 +10,7 @@ import (
 	"go/parser"
 	"go/token"
 	"go/types"
+	"hash/fnv"
 	"io/fs"
 	"maps"
 	"os"
@@ -599,6 +601,10 @@ func TestAllCodebaseTranslationLiteralsCovered(t *testing.T) {
 		if _, exists := dirFiles[dir]; !exists {
 			dirs = append(dirs, dir)
 		}
+		idents := collectFileIdents(file)
+		if alias := fileI18nAlias(file); alias != "" {
+			idents[alias] = struct{}{}
+		}
 		relPath, _ := filepath.Rel(repoRoot, path)
 		dirFiles[dir] = append(dirFiles[dir], parsedGoFile{
 			path:       path,
@@ -606,6 +612,7 @@ func TestAllCodebaseTranslationLiteralsCovered(t *testing.T) {
 			dir:        dir,
 			file:       file,
 			constraint: parseFileBuildConstraint(file, d.Name()),
+			idents:     idents,
 		})
 		return nil
 	})
@@ -707,6 +714,34 @@ type parsedGoFile struct {
 	dir        string
 	file       *ast.File
 	constraint constraint.Expr
+	// idents is every identifier appearing in the file plus the i18n import
+	// alias: a superset of the package-level names the scan can look up. It
+	// keys the per-file analysis cache across build-tag subsets.
+	idents map[string]struct{}
+}
+
+// identifierSet returns the file's identifier names, computing them for
+// fixtures built without the parse-phase precomputation.
+func (pf parsedGoFile) identifierSet(alias string) map[string]struct{} {
+	if pf.idents != nil {
+		return pf.idents
+	}
+	idents := collectFileIdents(pf.file)
+	if alias != "" {
+		idents[alias] = struct{}{}
+	}
+	return idents
+}
+
+func collectFileIdents(file *ast.File) map[string]struct{} {
+	idents := make(map[string]struct{})
+	ast.Inspect(file, func(n ast.Node) bool {
+		if id, ok := n.(*ast.Ident); ok {
+			idents[id.Name] = struct{}{}
+		}
+		return true
+	})
+	return idents
 }
 
 var knownGOOS = map[string]bool{
@@ -1313,27 +1348,80 @@ func scanTranslationKeysInPackageFiles(
 			}
 		}
 
+		type fileScanResult struct {
+			found    map[string][]string
+			callLocs map[string]struct{}
+			errs     []string
+		}
+		// Build-tag subsets that resolve every name a file can look up
+		// identically produce the same scan for that file; reuse it instead of
+		// re-walking the AST. Subsets run sequentially, files within one run
+		// concurrently, so the cache needs a mutex.
+		type scanCacheKey struct {
+			file *ast.File
+			sig  uint64
+		}
+		scanCache := make(map[scanCacheKey]fileScanResult)
+		var scanCacheMu sync.Mutex
 		for _, active := range subsets {
 			pkgBindings := make(map[string]pkgBindingDecl)
 			for _, idx := range active {
 				collectPkgFileBindings(group[idx].file, pkgBindings)
 			}
-			for _, idx := range active {
-				pf := group[idx]
-				fileFound, fileCallLocs, errs := scanTranslationKeysInFileInternal(fset, pf.file, pf.relPath, pkgBindings)
-				for _, se := range errs {
+			// Resolve the package bindings once per build-tag subset. Every file
+			// scan in the subset would otherwise re-derive the same wrapper
+			// closures, re-walking every package function body.
+			pkgRoot := newLexicalScopeStack(pkgBindings)
+			pkgRoot.markShared()
+			env := newScanSubsetEnv(pkgBindings, pkgRoot)
+			results := make([]fileScanResult, len(active))
+			var wg sync.WaitGroup
+			fileWorkers := runtime.GOMAXPROCS(0)
+			if fileWorkers > len(active) {
+				fileWorkers = len(active)
+			}
+			if fileWorkers < 1 {
+				fileWorkers = 1
+			}
+			fileSem := make(chan struct{}, fileWorkers)
+			for j, idx := range active {
+				wg.Add(1)
+				go func(j, idx int) {
+					defer wg.Done()
+					fileSem <- struct{}{}
+					defer func() { <-fileSem }()
+					pf := group[idx]
+					key := scanCacheKey{file: pf.file, sig: env.signature(pf.identifierSet(fileI18nAlias(pf.file)))}
+					scanCacheMu.Lock()
+					res, ok := scanCache[key]
+					scanCacheMu.Unlock()
+					if ok {
+						results[j] = res
+						return
+					}
+					fileFound, fileCallLocs, errs := scanTranslationKeysInFileInternal(fset, pf.file, pf.relPath, pkgBindings, pkgRoot)
+					res = fileScanResult{found: fileFound, callLocs: fileCallLocs, errs: errs}
+					scanCacheMu.Lock()
+					scanCache[key] = res
+					scanCacheMu.Unlock()
+					results[j] = res
+				}(j, idx)
+			}
+			wg.Wait()
+			for _, res := range results {
+				for _, se := range res.errs {
 					if !slices.Contains(scanErrs, se) {
 						scanErrs = append(scanErrs, se)
 					}
 				}
-				for k, locs := range fileFound {
+				for k, locs := range res.found {
 					for _, loc := range locs {
 						if !slices.Contains(found[k], loc) {
 							found[k] = append(found[k], loc)
 						}
 					}
 				}
-				for callLoc := range fileCallLocs {
+				for callLoc := range res.callLocs {
 					seenCallSites[callLoc] = struct{}{}
 				}
 			}
@@ -1393,6 +1481,11 @@ type pkgBindingDecl struct {
 	funcDecl  *ast.FuncDecl
 	// fields maps struct field names to their declared type names.
 	fields map[string]string
+	// typeExpr is the declared type expression for `type X ...` declarations.
+	// The scan cache signature walks it to reach every type the declaration
+	// mentions, including embedded fields and pointer/slice/array/map/chan
+	// element types that the string-valued fields map drops.
+	typeExpr ast.Expr
 	// recvType is the receiver type name for method declarations.
 	recvType string
 	// aliasOf records the underlying type name for `type alias = target`.
@@ -1472,6 +1565,7 @@ func collectPkgFileBindings(file *ast.File, out map[string]pkgBindingDecl) {
 					if ts, ok := spec.(*ast.TypeSpec); ok && ts.Name != nil && ts.Name.Name != "_" {
 						pd := out[ts.Name.Name]
 						pd.i18nAlias = alias
+						pd.typeExpr = ts.Type
 						if ts.Assign.IsValid() {
 							pd.aliasOf = resolvedTypeName(ts.Type)
 						}
@@ -1681,10 +1775,19 @@ func unionFragmentEntries(a, b []dictFragmentEntry) []dictFragmentEntry {
 		return cloneFragmentEntries(a)
 	}
 	out := cloneFragmentEntries(a)
+	// Dictionary literals hold thousands of entries, and scanning "out" for
+	// every candidate makes the union quadratic (and far worse under -race).
+	// An identity set keeps the same "first occurrence wins" result.
+	seen := make(map[dictFragmentEntry]struct{}, len(out)+len(b))
+	for _, e := range out {
+		seen[e] = struct{}{}
+	}
 	for _, e := range b {
-		if !slices.Contains(out, e) {
-			out = append(out, e)
+		if _, ok := seen[e]; ok {
+			continue
 		}
+		seen[e] = struct{}{}
+		out = append(out, e)
 	}
 	return out
 }
@@ -1738,6 +1841,36 @@ func unionStrings(a, b []string) []string {
 type scopeFrame struct {
 	bindings map[string]resolvedStringBinding
 	id       int64
+	// declIndex lazily indexes bindings by declaration identity. The package
+	// scope holds every package-level declaration, so walking it for every
+	// captured-declaration lookup is quadratic in package size.
+	declIndex map[int64]declBindingEntry
+}
+
+// declBindingEntry keeps a binding's name next to its value so capture
+// analysis can write the value back without re-scanning the frame.
+type declBindingEntry struct {
+	name    string
+	binding resolvedStringBinding
+}
+
+// declBindingsByID returns the frame's declaration-identity index, building it
+// on first use. ensureWritable drops it before any mutation, so a stale index
+// can never be observed.
+func (f *scopeFrame) declBindingsByID() map[int64]declBindingEntry {
+	if f.declIndex == nil {
+		idx := make(map[int64]declBindingEntry)
+		for name, b := range f.bindings {
+			if b.declID == 0 {
+				continue
+			}
+			if _, exists := idx[b.declID]; !exists {
+				idx[b.declID] = declBindingEntry{name: name, binding: b}
+			}
+		}
+		f.declIndex = idx
+	}
+	return f.declIndex
 }
 
 type lexicalBindingScope struct {
@@ -1826,8 +1959,21 @@ func bindingEqual(va, vb resolvedStringBinding) bool {
 			return false
 		}
 	}
+	// Large fragment lists come from source dictionary literals; scan them via
+	// an identity set instead of a nested Contains over every entry.
+	var fragSet map[dictFragmentEntry]struct{}
+	if len(vb.frags) > 8 {
+		fragSet = make(map[dictFragmentEntry]struct{}, len(vb.frags))
+		for _, fr := range vb.frags {
+			fragSet[fr] = struct{}{}
+		}
+	}
 	for _, fr := range va.frags {
-		if !slices.Contains(vb.frags, fr) {
+		if fragSet != nil {
+			if _, ok := fragSet[fr]; !ok {
+				return false
+			}
+		} else if !slices.Contains(vb.frags, fr) {
 			return false
 		}
 	}
@@ -1842,6 +1988,7 @@ func bindingEqual(va, vb resolvedStringBinding) bool {
 func (s *lexicalScopeStack) ensureWritable(idx int) map[string]resolvedStringBinding {
 	sc := &s.scopes[idx]
 	if !sc.shared {
+		sc.frame.declIndex = nil
 		return sc.frame.bindings
 	}
 	orig := sc.frame.bindings
@@ -2026,6 +2173,16 @@ func newLexicalScopeStack(pkgBindings map[string]pkgBindingDecl) *lexicalScopeSt
 	}
 }
 
+// markShared makes every frame of this stack copy-on-write up front, so it can
+// be cloned from several goroutines at once without racing on the shared flag
+// or lazily building a frame's declaration index.
+func (s *lexicalScopeStack) markShared() {
+	for i := range s.scopes {
+		s.scopes[i].shared = true
+		s.scopes[i].frame.declBindingsByID()
+	}
+}
+
 func (s *lexicalScopeStack) cloneTrimmed(depth int) *lexicalScopeStack {
 	if depth > len(s.scopes) {
 		depth = len(s.scopes)
@@ -2040,7 +2197,9 @@ func (s *lexicalScopeStack) cloneTrimmed(depth int) *lexicalScopeStack {
 		capturedDecls: s.capturedDecls,
 	}
 	for i := 0; i < depth; i++ {
-		s.scopes[i].shared = true
+		if !s.scopes[i].shared {
+			s.scopes[i].shared = true
+		}
 		cp.scopes[i] = lexicalBindingScope{frame: s.scopes[i].frame, shared: true}
 	}
 	if len(s.escaped) > 0 {
@@ -2090,8 +2249,21 @@ func (s *lexicalScopeStack) equal(other *lexicalScopeStack) bool {
 		if !ok || len(entries) != len(otherEntries) {
 			return false
 		}
+		// Dictionary fragment lists can hold thousands of entries; comparing
+		// them via nested Contains is quadratic.
+		var entrySet map[dictFragmentEntry]struct{}
+		if len(otherEntries) > 8 {
+			entrySet = make(map[dictFragmentEntry]struct{}, len(otherEntries))
+			for _, e := range otherEntries {
+				entrySet[e] = struct{}{}
+			}
+		}
 		for _, e := range entries {
-			if !slices.Contains(otherEntries, e) {
+			if entrySet != nil {
+				if _, ok := entrySet[e]; !ok {
+					return false
+				}
+			} else if !slices.Contains(otherEntries, e) {
 				return false
 			}
 		}
@@ -2423,10 +2595,8 @@ func (s *lexicalScopeStack) lookupByDeclID(declID int64) (resolvedStringBinding,
 		return resolvedStringBinding{}, false
 	}
 	for i := len(s.scopes) - 1; i >= 0; i-- {
-		for _, b := range s.scopes[i].frame.bindings {
-			if b.declID == declID {
-				return b, true
-			}
+		if e, ok := s.scopes[i].frame.declBindingsByID()[declID]; ok {
+			return e.binding, true
 		}
 	}
 	return resolvedStringBinding{}, false
@@ -3376,21 +3546,290 @@ func collectPackageTypeFields(file *ast.File, pkgBindings map[string]pkgBindingD
 	return out
 }
 
+// scanSubsetEnv is everything a file scan reads from a build-tag subset's
+// package scope: resolved package bindings, package types, and the translating
+// method table. Two subsets whose environment resolves every name a file can
+// look up identically produce identical scan results, so the expensive
+// symbolic walk can be reused across them.
+type scanSubsetEnv struct {
+	resolved    map[string]resolvedStringBinding
+	typeFields  map[string]map[string]string
+	funcs       map[string]*ast.FuncType
+	methods     map[string]map[string]*ast.FuncType
+	aliases     map[string]string
+	translating map[string]map[string]bool
+	// methodIdents covers every name a package tr/trPlayer/locText method body
+	// references: collectTranslatingMethods analyzes those bodies per file, so
+	// their package-scope lookups are subset-dependent too.
+	methodIdents map[string]struct{}
+	// typeRefs maps a reachable name to every type name its declaration can
+	// lead selector and method resolution to: struct fields (named, embedded,
+	// and through pointers/slices/arrays/maps/channels), function and method
+	// signatures, and alias targets. The per-file cache signature closes over
+	// these edges so facts about types reached transitively through fields are
+	// part of the key, not just facts about names the file spells out.
+	typeRefs map[string][]string
+	// factDigest holds one precomputed digest of the package facts above per
+	// name, so each file's signature only hashes the names in its closure.
+	factDigest map[string]uint64
+}
+
+func newScanSubsetEnv(pkgBindings map[string]pkgBindingDecl, pkgRoot *lexicalScopeStack) *scanSubsetEnv {
+	typeFields := collectPackageTypeFields(nil, pkgBindings)
+	resolver := newGoTypeResolver(nil, pkgBindings, typeFields)
+	env := &scanSubsetEnv{
+		resolved:     pkgRoot.scopes[0].frame.bindings,
+		typeFields:   typeFields,
+		funcs:        resolver.funcs,
+		methods:      resolver.methods,
+		aliases:      resolver.aliases,
+		translating:  collectTranslatingMethods(nil, pkgBindings, pkgRoot),
+		methodIdents: make(map[string]struct{}),
+	}
+	for _, decl := range pkgBindings {
+		fd := decl.funcDecl
+		if fd == nil || fd.Recv == nil || fd.Body == nil || fd.Name == nil || receiverTypeName(fd.Recv) == "" {
+			continue
+		}
+		switch fd.Name.Name {
+		case "tr", "trPlayer", "locText":
+		default:
+			continue
+		}
+		if decl.i18nAlias != "" {
+			env.methodIdents[decl.i18nAlias] = struct{}{}
+		}
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			if id, ok := n.(*ast.Ident); ok {
+				env.methodIdents[id.Name] = struct{}{}
+			}
+			return true
+		})
+	}
+	env.buildSignatureIndex(pkgBindings)
+	return env
+}
+
+// buildSignatureIndex precomputes, once per build subset, the type-reference
+// edges and per-name fact digests the per-file cache signature hashes.
+func (e *scanSubsetEnv) buildSignatureIndex(pkgBindings map[string]pkgBindingDecl) {
+	e.typeRefs = make(map[string][]string, len(pkgBindings))
+	addRefs := func(name string, expr ast.Expr) {
+		if name == "" || expr == nil {
+			return
+		}
+		seen := make(map[string]struct{})
+		ast.Inspect(expr, func(n ast.Node) bool {
+			id, ok := n.(*ast.Ident)
+			if !ok || id.Name == "" || id.Name == "_" {
+				return true
+			}
+			if _, dup := seen[id.Name]; dup {
+				return true
+			}
+			seen[id.Name] = struct{}{}
+			e.typeRefs[name] = append(e.typeRefs[name], id.Name)
+			return true
+		})
+	}
+	// Declared types and struct fields. A struct's type expression carries its
+	// embedded field types and the element types of pointer, slice, array, map
+	// and channel fields, which the scan's string-valued field map drops.
+	for name, decl := range pkgBindings {
+		addRefs(name, decl.typeExpr)
+	}
+	// Function and method signatures: a call result's type decides how
+	// `makeWidget().tr(...)` resolves, so its declaration is reachable too.
+	for name, ft := range e.funcs {
+		addRefs(name, ft)
+	}
+	for recv, methods := range e.methods {
+		for _, ft := range methods {
+			addRefs(recv, ft)
+		}
+	}
+	for name, fields := range e.typeFields {
+		for _, tn := range fields {
+			if tn != "" {
+				e.typeRefs[name] = append(e.typeRefs[name], tn)
+			}
+		}
+	}
+	for name, target := range e.aliases {
+		if target != "" {
+			e.typeRefs[name] = append(e.typeRefs[name], target)
+		}
+	}
+
+	names := make(map[string]struct{}, len(e.resolved))
+	for name := range e.resolved {
+		names[name] = struct{}{}
+	}
+	for name := range e.typeFields {
+		names[name] = struct{}{}
+	}
+	for name := range e.funcs {
+		names[name] = struct{}{}
+	}
+	for name := range e.methods {
+		names[name] = struct{}{}
+	}
+	for name := range e.translating {
+		names[name] = struct{}{}
+	}
+	for name := range e.aliases {
+		names[name] = struct{}{}
+	}
+	e.factDigest = make(map[string]uint64, len(names))
+	for name := range names {
+		e.factDigest[name] = e.nameFactDigest(name)
+	}
+}
+
+// nameFactDigest hashes every package-scope fact the file scan can observe for
+// one name: its resolved constant/wrapper binding, struct fields, function and
+// method signatures, translating methods, and alias target.
+func (e *scanSubsetEnv) nameFactDigest(name string) uint64 {
+	h := fnv.New64a()
+	var scratch [8]byte
+	writeStr := func(s string) {
+		_, _ = h.Write([]byte(s))
+		scratch[0] = 0x1f
+		_, _ = h.Write(scratch[:1])
+	}
+	writeBool := func(b bool) {
+		if b {
+			scratch[0] = 1
+		} else {
+			scratch[0] = 0
+		}
+		_, _ = h.Write(scratch[:1])
+	}
+	writeFuncType := func(ft *ast.FuncType) {
+		writeStr(fmt.Sprintf("%p", ft))
+	}
+	if b, ok := e.resolved[name]; ok {
+		writeBool(true)
+		for _, v := range b.vals {
+			writeStr(v)
+		}
+		writeBool(b.isWrapper)
+	}
+	if fields, ok := e.typeFields[name]; ok {
+		keys := make([]string, 0, len(fields))
+		for k := range fields {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		writeStr("fields")
+		for _, k := range keys {
+			writeStr(k)
+			writeStr(fields[k])
+		}
+	}
+	if ft, ok := e.funcs[name]; ok {
+		writeStr("func")
+		writeFuncType(ft)
+	}
+	if methods, ok := e.methods[name]; ok {
+		keys := make([]string, 0, len(methods))
+		for k := range methods {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		writeStr("methods")
+		for _, k := range keys {
+			writeStr(k)
+			writeFuncType(methods[k])
+		}
+	}
+	if m, ok := e.translating[name]; ok {
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		writeStr("translating")
+		for _, k := range keys {
+			writeStr(k)
+			writeBool(m[k])
+		}
+	}
+	if target, ok := e.aliases[name]; ok {
+		writeStr("alias")
+		writeStr(target)
+	}
+	return h.Sum64()
+}
+
+// signature hashes every package-scope fact the file scan can observe. Names
+// are the file's identifiers (a superset of the names its walk looks up) plus
+// the translator helpers, then everything reachable from them through struct
+// fields, method/function result types and alias chains. Facts about a type
+// reached only through a struct field therefore key the cache too, so a build
+// subset where that field's type translates cannot reuse another subset's scan.
+func (e *scanSubsetEnv) signature(idents map[string]struct{}) uint64 {
+	nameSet := make(map[string]struct{}, len(idents)+len(e.methodIdents)+4)
+	for name := range idents {
+		nameSet[name] = struct{}{}
+	}
+	for name := range e.methodIdents {
+		nameSet[name] = struct{}{}
+	}
+	for _, name := range [...]string{"tr", "tLang", "trHint"} {
+		nameSet[name] = struct{}{}
+	}
+	pending := make([]string, 0, len(nameSet))
+	for name := range nameSet {
+		pending = append(pending, name)
+	}
+	for len(pending) > 0 {
+		name := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+		for _, ref := range e.typeRefs[name] {
+			if _, seen := nameSet[ref]; seen {
+				continue
+			}
+			nameSet[ref] = struct{}{}
+			pending = append(pending, ref)
+		}
+	}
+	names := make([]string, 0, len(nameSet))
+	for name := range nameSet {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	h := fnv.New64a()
+	var scratch [16]byte
+	for _, name := range names {
+		_, _ = h.Write([]byte(name))
+		scratch[0] = 0x1f
+		_, _ = h.Write(scratch[:1])
+		binary.LittleEndian.PutUint64(scratch[:8], e.factDigest[name])
+		_, _ = h.Write(scratch[:8])
+	}
+	return h.Sum64()
+}
+
 func scanTranslationKeysInFile(
 	fset *token.FileSet,
 	file *ast.File,
 	relPath string,
 	pkgBindings map[string]pkgBindingDecl,
 ) (map[string][]string, int, []string) {
-	found, callLocs, errs := scanTranslationKeysInFileInternal(fset, file, relPath, pkgBindings)
+	found, callLocs, errs := scanTranslationKeysInFileInternal(fset, file, relPath, pkgBindings, nil)
 	return found, len(callLocs), errs
 }
 
+// pkgRoot carries package bindings already resolved by an enclosing package
+// scan, so each file does not re-run resolvePkgBindings over the whole package.
 func scanTranslationKeysInFileInternal(
 	fset *token.FileSet,
 	file *ast.File,
 	relPath string,
 	pkgBindings map[string]pkgBindingDecl,
+	pkgRoot *lexicalScopeStack,
 ) (map[string][]string, map[string]struct{}, []string) {
 	i18nAlias := fileI18nAlias(file)
 	conventionalOnly := i18nAlias == ""
@@ -3405,7 +3844,17 @@ func scanTranslationKeysInFileInternal(
 		}
 	}
 
-	baseStack := newLexicalScopeStack(pkgBindings)
+	var baseStack *lexicalScopeStack
+	if pkgRoot != nil {
+		// Clone the resolved package scope so this file's writes never leak
+		// into a sibling file's analysis. Captured declarations are tracked per
+		// file scan; sharing pkgRoot's map would let concurrent file scans write
+		// it.
+		baseStack = pkgRoot.clone()
+		baseStack.capturedDecls = make(map[int64]bool)
+	} else {
+		baseStack = newLexicalScopeStack(pkgBindings)
+	}
 	typeResolver := newGoTypeResolver(file, pkgBindings, collectPackageTypeFields(file, pkgBindings))
 	// Record file-level var/const/func/type declarations into the file scope before walking bodies.
 	baseStack.push()
@@ -3561,9 +4010,9 @@ func scanTranslationKeysInFileInternal(
 		})
 		for _, p := range st.paths {
 			for _, sc := range p.scopes {
-				for name, b := range sc.frame.bindings {
-					if b.declID != 0 && used[name] {
-						captured[b.declID] = true
+				for declID, e := range sc.frame.declBindingsByID() {
+					if used[e.name] {
+						captured[declID] = true
 					}
 				}
 			}
@@ -3571,38 +4020,36 @@ func scanTranslationKeysInFileInternal(
 	}
 	// refreshCapturedValues carries the caller's current values into a
 	// closure's saved definition environment, matching bindings by declaration
-	// identity rather than by name.
-	refreshCapturedValues := func(defPath, callPath *lexicalScopeStack, propagatable map[int64]bool) {
-		current := make(map[int64]resolvedStringBinding)
-		for i := len(callPath.scopes) - 1; i >= 0; i-- {
-			for _, b := range callPath.scopes[i].frame.bindings {
-				if b.declID == 0 {
-					continue
-				}
-				if _, exists := current[b.declID]; !exists {
-					current[b.declID] = b
-				}
+	// identity rather than by name. propagatable collects the captured
+	// declaration identities for projectCapturedState; it is a slice because
+	// declaration IDs are unique per frame and a map per closure call dwarfed
+	// the analysis itself.
+	refreshCapturedValues := func(defPath, callPath *lexicalScopeStack, propagatable *[]int64) {
+		// Resolve the caller's value for each captured declaration on demand.
+		// Materializing every visible declaration first would build a map of the
+		// whole file scope (hundreds of entries) for every closure call.
+		callerValue := func(declID int64) (resolvedStringBinding, bool) {
+			if b, ok := callPath.lookupByDeclID(declID); ok {
+				return b, true
 			}
-		}
-		// Captured variables whose lexical frame already popped stay alive by
-		// declaration identity; they are the values an escaping closure reads.
-		for id, b := range callPath.escaped {
-			if _, exists := current[id]; !exists {
-				current[id] = b
-			}
+			b, ok := callPath.escaped[declID]
+			return b, ok
 		}
 		for i := range defPath.scopes {
-			for name, b := range defPath.scopes[i].frame.bindings {
-				if b.declID == 0 {
-					continue
-				}
-				cur, ok := current[b.declID]
+			for declID, e := range defPath.scopes[i].frame.declBindingsByID() {
+				cur, ok := callerValue(declID)
 				if !ok {
 					continue
 				}
-				cur.typeName = b.typeName
-				defPath.ensureWritable(i)[name] = cur
-				propagatable[b.declID] = true
+				cur.typeName = e.binding.typeName
+				*propagatable = append(*propagatable, declID)
+				// The definition frame is copy-on-write. Writing an unchanged
+				// value would copy the whole frame (the file scope holds every
+				// file-level declaration) for nothing.
+				if bindingEqual(e.binding, cur) && bindingMetadataEqual(e.binding, cur) {
+					continue
+				}
+				defPath.ensureWritable(i)[e.name] = cur
 			}
 		}
 	}
@@ -3618,12 +4065,9 @@ func scanTranslationKeysInFileInternal(
 		}
 		callVals := make(map[int64][]string)
 		for i := len(callPath.scopes) - 1; i >= 0; i-- {
-			for _, b := range callPath.scopes[i].frame.bindings {
-				if b.declID == 0 {
-					continue
-				}
-				if _, exists := callVals[b.declID]; !exists {
-					callVals[b.declID] = b.vals
+			for declID, e := range callPath.scopes[i].frame.declBindingsByID() {
+				if _, exists := callVals[declID]; !exists {
+					callVals[declID] = e.binding.vals
 				}
 			}
 		}
@@ -3637,16 +4081,13 @@ func scanTranslationKeysInFileInternal(
 		for _, cand := range candidates {
 			score := 0
 			for _, sc := range cand.scopes {
-				for _, b := range sc.frame.bindings {
-					if b.declID == 0 {
-						continue
-					}
-					cv, ok := callVals[b.declID]
-					if !ok || len(cv) != len(b.vals) {
+				for declID, e := range sc.frame.declBindingsByID() {
+					cv, ok := callVals[declID]
+					if !ok || len(cv) != len(e.binding.vals) {
 						continue
 					}
 					equalSet := true
-					for _, v := range b.vals {
+					for _, v := range e.binding.vals {
 						if !slices.Contains(cv, v) {
 							equalSet = false
 							break
@@ -3667,45 +4108,41 @@ func scanTranslationKeysInFileInternal(
 	// projectCapturedState writes the values observed at one closure exit path
 	// back into the single matching caller path, preserving the caller's
 	// branch correlation instead of unioning values across unrelated paths.
-	projectCapturedState := func(callPath, exitPath *lexicalScopeStack, propagatable map[int64]bool) {
+	projectCapturedState := func(callPath, exitPath *lexicalScopeStack, propagatable []int64) {
 		if exitPath == nil || !exitPath.reachable || len(propagatable) == 0 {
 			return
 		}
-		found := make(map[int64]bool)
-		for i := len(callPath.scopes) - 1; i >= 0; i-- {
-			for name, b := range callPath.scopes[i].frame.bindings {
-				if b.declID == 0 || !propagatable[b.declID] || found[b.declID] {
-					continue
-				}
-				eb, ok := exitPath.lookupByDeclID(b.declID)
-				if !ok {
-					continue
-				}
-				found[b.declID] = true
-				nb := eb
-				nb.declID = b.declID
-				nb.typeName = b.typeName
-				if bindingEqual(b, nb) && bindingMetadataEqual(b, nb) {
-					continue
-				}
-				callPath.ensureWritable(i)[name] = nb
-			}
-		}
-		// Captured declarations no longer visible in the caller keep their
-		// latest value for closures that escape the block.
-		for id := range propagatable {
-			if found[id] {
-				continue
-			}
-			eb, ok := exitPath.lookupByDeclID(id)
+		for _, declID := range propagatable {
+			eb, ok := exitPath.lookupByDeclID(declID)
 			if !ok {
 				continue
 			}
+			placed := false
+			for i := len(callPath.scopes) - 1; i >= 0; i-- {
+				e, ok := callPath.scopes[i].frame.declBindingsByID()[declID]
+				if !ok {
+					continue
+				}
+				placed = true
+				nb := eb
+				nb.declID = declID
+				nb.typeName = e.binding.typeName
+				if bindingEqual(e.binding, nb) && bindingMetadataEqual(e.binding, nb) {
+					break
+				}
+				callPath.ensureWritable(i)[e.name] = nb
+				break
+			}
+			if placed {
+				continue
+			}
+			// Captured declarations no longer visible in the caller keep their
+			// latest value for closures that escape the block.
 			if callPath.escaped == nil {
 				callPath.escaped = make(map[int64]resolvedStringBinding)
 			}
-			eb.declID = id
-			callPath.escaped[id] = eb
+			eb.declID = declID
+			callPath.escaped[declID] = eb
 		}
 		// Writes through an alias of a shared map are visible to the caller.
 		for id, entries := range exitPath.mapWrites {
@@ -3993,7 +4430,7 @@ func scanTranslationKeysInFileInternal(
 			if cp == nil || !cp.reachable {
 				continue
 			}
-			propagatable := make(map[int64]bool)
+			propagatable := make([]int64, 0, 8)
 			var np *lexicalScopeStack
 			if defState != nil && defState.reachable() {
 				if dp := bestMatchingDefPath(defState.paths, cp); dp != nil {
@@ -4003,7 +4440,7 @@ func scanTranslationKeysInFileInternal(
 			if np == nil {
 				np = cp.clone()
 			}
-			refreshCapturedValues(np, cp, propagatable)
+			refreshCapturedValues(np, cp, &propagatable)
 			np.pushAt(fnLit.Body.Pos())
 			argBase := argEnv
 			if argBase == nil {
@@ -7893,6 +8330,148 @@ func scanDuplicateSourceDictionaryKeys(fset *token.FileSet, files []struct {
 		stack.pop()
 	}
 	return seen, dups
+}
+
+// TestScanCacheSignatureCoversReachableTypes pins the per-file scan cache key:
+// facts about every type reachable from the file through struct fields
+// (including embedded fields and slice/pointer element types) and through call
+// results must key the cache too. A build subset where only such a reached
+// type changes must not reuse another subset's cached scan.
+func TestScanCacheSignatureCoversReachableTypes(t *testing.T) {
+	parseFixtureFiles := func(t *testing.T, srcs map[string]string) (map[string]*ast.File, *token.FileSet) {
+		t.Helper()
+		fset := token.NewFileSet()
+		files := make(map[string]*ast.File, len(srcs))
+		names := make([]string, 0, len(srcs))
+		for name := range srcs {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			f, err := parser.ParseFile(fset, name, srcs[name], parser.ParseComments)
+			if err != nil {
+				t.Fatalf("parse %s: %v", name, err)
+			}
+			files[name] = f
+		}
+		return files, fset
+	}
+	leafSources := func(common, caller string) map[string]string {
+		return map[string]string{
+			"common.go": common,
+			"caller.go": caller,
+			"leaf_off.go": `//go:build !tagon
+
+package sample
+
+type leaf = passthrough
+`,
+			"leaf_on.go": `//go:build tagon
+
+package sample
+
+type leaf = translator
+`,
+		}
+	}
+	// A fixture package whose two custom-tag subsets differ only in facts
+	// reached through a field/return type: passthrough.tr does not translate,
+	// translator.tr forwards its argument to i18n.T.
+	const sharedLeafTypes = `
+type passthrough struct{}
+
+type translator struct{}
+
+func (p passthrough) tr(s string) string { return s }
+
+func (v translator) tr(s string) string { return i18n.T("en", s) }
+`
+
+	t.Run("NestedStructReceiverAcrossBuildTags", func(t *testing.T) {
+		common := `package sample
+
+import "binggantv/internal/i18n"
+
+type widget struct{ Nested nested }
+
+type nested struct{ Leaf leaf }
+` + sharedLeafTypes
+		caller := `package sample
+
+func useNested() string {
+	w := widget{}
+	return w.Nested.Leaf.tr("t1_missing_tagged_nested_receiver")
+}
+`
+		files, fset := parseFixtureFiles(t, leafSources(common, caller))
+		typeCheckTestFixture(t, fset, "sample", []*ast.File{files["common.go"], files["caller.go"], files["leaf_off.go"]}, false)
+		typeCheckTestFixture(t, fset, "sample", []*ast.File{files["common.go"], files["caller.go"], files["leaf_on.go"]}, false)
+		found, _, errs := scanTranslationKeysInPackageFiles(fset, []parsedGoFile{
+			{relPath: "common.go", file: files["common.go"], constraint: parseFileBuildConstraint(files["common.go"], "common.go")},
+			{relPath: "caller.go", file: files["caller.go"], constraint: parseFileBuildConstraint(files["caller.go"], "caller.go")},
+			{relPath: "leaf_off.go", file: files["leaf_off.go"], constraint: parseFileBuildConstraint(files["leaf_off.go"], "leaf_off.go")},
+			{relPath: "leaf_on.go", file: files["leaf_on.go"], constraint: parseFileBuildConstraint(files["leaf_on.go"], "leaf_on.go")},
+		})
+		if len(errs) > 0 {
+			t.Fatalf("unexpected scan errors: %v", errs)
+		}
+		if len(found["t1_missing_tagged_nested_receiver"]) == 0 {
+			t.Fatalf("tag-on subset reused the tag-off cached scan and lost the nested receiver key: %v", found)
+		}
+	})
+
+	t.Run("FieldElementAndResultTypeEdgesChangeSignature", func(t *testing.T) {
+		common := `package sample
+
+import "binggantv/internal/i18n"
+
+type widget struct {
+	ByField   viaField
+	ByEmbed   viaEmbed
+	BySlice   viaSlice
+	ByPointer viaPointer
+}
+
+type viaField struct{ Leaf leaf }
+
+type viaEmbed struct{ leaf }
+
+type viaSlice struct{ Leaves []leaf }
+
+type viaPointer struct{ Ptr *leaf }
+
+func makeLeaf() leaf { var zero leaf; return zero }
+` + sharedLeafTypes
+		caller := `package sample
+
+func useLeaf() string {
+	w := widget{}
+	v := makeLeaf()
+	return w.ByField.Leaf.tr("field-edge") + v.tr("result-edge")
+}
+`
+		files, _ := parseFixtureFiles(t, leafSources(common, caller))
+		signatureFor := func(tagOn bool) uint64 {
+			active := map[string]bool{
+				"common.go":   true,
+				"caller.go":   true,
+				"leaf_off.go": !tagOn,
+				"leaf_on.go":  tagOn,
+			}
+			pkgBindings := make(map[string]pkgBindingDecl)
+			for name, file := range files {
+				if active[name] {
+					collectPkgFileBindings(file, pkgBindings)
+				}
+			}
+			pkgRoot := newLexicalScopeStack(pkgBindings)
+			env := newScanSubsetEnv(pkgBindings, pkgRoot)
+			return env.signature(collectFileIdents(files["caller.go"]))
+		}
+		if got, want := signatureFor(true), signatureFor(false); got == want {
+			t.Fatalf("cache signature ignored types reached only through fields/return types: both subsets hashed to %d", got)
+		}
+	})
 }
 
 func TestNoDuplicateSourceDictionaryKeys(t *testing.T) {

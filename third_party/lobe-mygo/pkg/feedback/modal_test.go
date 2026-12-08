@@ -154,11 +154,15 @@ func TestModalStaysBuiltWhileItAnimatesOut(t *testing.T) {
 
 // darkest returns the lowest sum of the channels in r, to tell paint from what is behind it.
 func darkest(tt *ui.Tester, width int, r ui.Rect) int {
+	// Render the last frame once: PixelAt re-rasterizes the whole display list
+	// on every call, which made this per-pixel loop time out under -race.
+	img := tt.Image()
+	scale := float32(img.Bounds().Dx()) / float32(width)
 	low := 255 * 3
 	for x := r.X; x < r.X+r.W; x++ {
 		for y := r.Y; y < r.Y+r.H; y++ {
-			p := testkit.PixelAt(tt, width, x, y)
-			low = min(low, int(p.R)+int(p.G)+int(p.B))
+			px := img.RGBAAt(int(x*scale), int(y*scale))
+			low = min(low, int(px.R)+int(px.G)+int(px.B))
 		}
 	}
 	return low

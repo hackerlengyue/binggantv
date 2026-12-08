@@ -115,10 +115,15 @@ func TestAccordionVariants(t *testing.T) {
 }
 
 func darkestIn(tt *ui.Tester, width int, r ui.Rect) float32 {
+	// Render the last frame once: PixelAt re-rasterizes the whole display list
+	// on every call, which made this per-pixel loop time out under -race.
+	img := tt.Image()
+	scale := float32(img.Bounds().Dx()) / float32(width)
 	d := float32(1)
 	for y := r.Y; y < r.Y+r.H; y++ {
 		for x := r.X; x < r.X+r.W; x++ {
-			d = min(d, luminance(testkit.PixelAt(tt, width, x, y)))
+			px := img.RGBAAt(int(x*scale), int(y*scale))
+			d = min(d, luminance(s.RGB(px.R, px.G, px.B)))
 		}
 	}
 	return d

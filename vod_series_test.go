@@ -1947,7 +1947,49 @@ func TestTrimVODSeriesCachesEvictsInactiveCatalogsAndRepopulates(t *testing.T) {
 
 	wm := &windowManager{app: a, mainWin: &mygo.Window{}}
 	wm.bindAppHooks()
-	wm.setDispatchRunner(func(fn func()) { fn() })
+	// Every dispatch path queues its UI callback for the test goroutine, which
+	// owns the Tester. A synchronous runner executed the fake main-thread work
+	// on the dispatch worker, racing Tester.Frame()'s paint under -race.
+	var dispMu sync.Mutex
+	var dispQueue []func()
+	enqueueDispatch := func(fn func()) {
+		dispMu.Lock()
+		dispQueue = append(dispQueue, fn)
+		dispMu.Unlock()
+	}
+	wm.setDispatchRunner(enqueueDispatch)
+	a.dispatchMu.Lock()
+	a.dispatchFn = enqueueDispatch
+	a.dispatchUIFn = func(changes uiChange, fn func()) {
+		enqueueDispatch(func() {
+			fn()
+			if changes != 0 {
+				a.publishUI(changes)
+			}
+		})
+	}
+	a.dispatchUIQuietFn = func(fn func() uiChange) {
+		enqueueDispatch(func() {
+			if changes := fn(); changes != 0 {
+				a.publishUI(changes)
+			}
+		})
+	}
+	a.dispatchMu.Unlock()
+	drainDispatch := func() {
+		for {
+			dispMu.Lock()
+			batch := dispQueue
+			dispQueue = nil
+			dispMu.Unlock()
+			if len(batch) == 0 {
+				return
+			}
+			for _, fn := range batch {
+				fn()
+			}
+		}
+	}
 	t.Cleanup(func() {
 		unregisterWindowManager(a)
 		wm.closeDispatch()
@@ -2012,6 +2054,7 @@ func TestTrimVODSeriesCachesEvictsInactiveCatalogsAndRepopulates(t *testing.T) {
 	// A memory warning while on the Series tab evicts the inactive VOD catalog
 	// and keeps the visible Series catalog intact.
 	wm.handleNativeMemoryWarning()
+	drainDispatch()
 	tt.Frame()
 	if len(st.vodByCfg) != 0 {
 		t.Fatalf("expected VOD cache evicted, got %d", len(st.vodByCfg))
@@ -2025,6 +2068,7 @@ func TestTrimVODSeriesCachesEvictsInactiveCatalogsAndRepopulates(t *testing.T) {
 	st.activeTab = homeModeLive
 	st.lastTab = homeModeLive
 	wm.handleNativeMemoryWarning()
+	drainDispatch()
 	if len(st.seriesByCfg) != 0 {
 		t.Fatalf("expected Series cache evicted, got %d", len(st.seriesByCfg))
 	}
@@ -2034,6 +2078,7 @@ func TestTrimVODSeriesCachesEvictsInactiveCatalogsAndRepopulates(t *testing.T) {
 	st.activeTab = homeModeVOD
 	st.lastTab = homeModeVOD
 	a.publishUI(changeCatalog)
+	drainDispatch()
 	tt.Frame()
 	if !tt.HasText("Dune") || !tt.HasText("Arrival") {
 		t.Fatalf("returning to VOD did not repopulate the grid cleanly: texts=%q", tt.Texts())
