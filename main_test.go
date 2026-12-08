@@ -1239,6 +1239,15 @@ func TestCrossPlatformTitleBarAndMinimumWidthBounds(t *testing.T) {
 	aMin.openChannelInPlayer(aMin.configs[2].Channels[0], aMin.configs[2].Channels, 0)
 	aMin.player.drawerOpen = true
 	ptWin := newUITester(t, func() { aMin.playerView(nil) }, 640, 400)
+	// First verify a same-height Right inset update (matching Linux/Windows
+	// where Height stays equal to platformTitleBarHeight() while Right arrives).
+	ptWin.SetTitleBar(ui.TitleBar{Height: float32(platformTitleBarHeight()), Right: 138, Bottom: float32(platformTitleBarHeight())})
+	ptWin.Frame()
+	if sameHClose, ok := ptWin.Find("收起"); !ok {
+		t.Fatal("expected drawer close button after same-height Right inset update")
+	} else if sameHClose.X+sameHClose.W > 640-138 {
+		t.Fatalf("player drawer close button overlaps caption area after same-height Right inset update: %.1f > %d", sameHClose.X+sameHClose.W, 640-138)
+	}
 	ptWin.SetTitleBar(ui.TitleBar{Height: 48, Right: 138, Bottom: 48})
 	ptWin.Frame()
 

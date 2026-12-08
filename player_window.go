@@ -13626,6 +13626,7 @@ type playerChromeKey struct {
 	dlnaRecvErr     string
 	dlnaRecvBusy    bool
 	titleBarH       int
+	titleBar        ui.TitleBar
 	streamURL       string
 	videoTracks     int
 	audioTracks     int
@@ -14451,6 +14452,9 @@ func (a *app) mountPlayer(w *windowSignals, window *playerViewWindow) {
 	a.watchWindowUI(w, changeCatalog, func() {
 		m.syncChromeKey()
 	})
+	ui.Watch(w.titleBar.Get, func(_, _ ui.TitleBar) {
+		m.syncChromeKey()
+	})
 	a.watchWindowUI(w, changeShortcuts, func() {})
 
 	m.registerShortcuts()
@@ -14804,6 +14808,7 @@ func (m *playerMount) computeChromeKey() playerChromeKey {
 	k.castSeekable, k.castDur = a.activeDLNACastSeekWindow(k.vodMedia, a.effectivePlayerDuration())
 	bar := m.w.titleBar.Peek()
 	k.titleBarH = int(playerBarHeight(bar, a.player.fullScreen))
+	k.titleBar = bar
 	k.streamURL = a.activePlayerURL()
 	if a.player.metrics != nil {
 		k.videoTracks = len(a.player.metrics.SubtitleTracks)
@@ -16406,7 +16411,7 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 	if !hasPicture {
 		ui.Column().Key("pw-empty-state").Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(14),
 			s.Padding(func() s.Edges {
-				return s.Pad(playerBarHeight(m.w.titleBar.Peek(), a.player.fullScreen)+16, 28, 88, 28)
+				return s.Pad(playerBarHeight(m.w.titleBar.Get(), a.player.fullScreen)+16, 28, 88, 28)
 			})).
 			Children(func() {
 				switch {
