@@ -7955,7 +7955,7 @@ func (rt *browserUI) renderTabBar() {
 		bar := w.titleBar.Get()
 		return browserTitleBarKey{
 			Height: bar.Height, Left: bar.Left, Right: bar.Right, Bottom: bar.Bottom,
-			RTL: lobeLangDirection(w.appearance.language.Get()) == ui.RightToLeft,
+			RTL: lobeLangDirection(string(w.appearance.resolvedLang.Get())) == ui.RightToLeft,
 		}
 	}, func(key browserTitleBarKey) {
 		bar := ui.TitleBar{Height: key.Height, Left: key.Left, Right: key.Right, Bottom: key.Bottom}
@@ -7987,12 +7987,27 @@ func (rt *browserUI) renderTabBar() {
 	})
 }
 
+// browserBadgeDot overlays an 8-DIP dot on content, colored from the window's
+// tokens. feedback.Badge takes a plain Color, so its dot froze whichever light
+// or dark token the window mounted with; this follows a live theme flip.
+func browserBadgeDot(dot func() bool, pick func(*theme.Tokens) s.Color, content func()) {
+	ui.Box().Style(s.AlignSelf(s.Center), s.NoShrink(true)).Children(func() {
+		content()
+		ui.Show(dot, func() {
+			ui.Box().IgnoreInput(true).Style(
+				s.Position(s.Absolute), s.Top(0), s.Right(0), s.TranslatePercent(50, -50),
+				s.Width(8), s.Height(8), s.Radius(4),
+				theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(pick(tk)) }),
+			)
+		})
+	})
+}
+
 func (rt *browserUI) renderTabItem(id string) {
 	tabUI := rt.tabUIs[id]
 	if tabUI == nil {
 		return
 	}
-	tk := lobeTokens()
 	activeAttr := theme.Style(func(tk *theme.Tokens) s.Attr {
 		switch {
 		case rt.w.browser.activeTabID.Get() == id:
@@ -8005,14 +8020,16 @@ func (rt *browserUI) renderTabItem(id string) {
 	})
 	item := ui.Row().Key("bw-tabitem-"+id).Style(
 		s.Align(s.Center), s.Gap(2), s.Padding(2, 4, 2, 6),
-		s.Radius(tk.BorderRadius), s.Shrink(1), s.MinWidth(0), s.MaxWidth(212),
+		theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadius) }),
+		s.Shrink(1), s.MinWidth(0), s.MaxWidth(212),
 		s.BorderWidth(1), activeAttr,
 	)
 	item.OnHover(func(in bool) { tabUI.hovered.Set(in) })
 	item.Children(func() {
 		btn := ui.ButtonBase().Key("bw-tab-"+id).Style(
 			s.Direction(s.Horizontal), s.Align(s.Center), s.Gap(6), s.Padding(4, 5),
-			s.Radius(tk.BorderRadiusSM), s.Cursor(s.CursorPointer), s.Shrink(1),
+			theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusSM) }),
+			s.Cursor(s.CursorPointer), s.Shrink(1),
 			s.MinWidth(0), s.MaxWidth(176),
 		).Label(func() string { return tabUI.title.Get() })
 		btn.Children(func() {
@@ -8057,7 +8074,7 @@ func (rt *browserUI) renderNewTabButton() {
 		BlockSize: 24,
 		GlyphSize: 13,
 		TitleText: func() string {
-			return fmt.Sprintf("%s (%d/%d)", i18n.T(rt.w.appearance.language.Get(), "新建标签页"),
+			return fmt.Sprintf("%s (%d/%d)", i18n.TForLang(rt.w.appearance.resolvedLang.Get(), "新建标签页"),
 				len(tabs.Get()), browser.MaxTabs)
 		},
 	}, func() bool { return len(tabs.Get()) >= browser.MaxTabs }).OnClick(func() {
@@ -8123,9 +8140,9 @@ func (rt *browserUI) renderToolbarFor(id string) {
 				Variant: action.ActionIconBorderless, BlockSize: 28, GlyphSize: 15,
 				TitleText: func() string {
 					if tabUI.loading.Get() {
-						return i18n.T(rt.w.appearance.language.Get(), "停止加载")
+						return i18n.TForLang(rt.w.appearance.resolvedLang.Get(), "停止加载")
 					}
-					return i18n.T(rt.w.appearance.language.Get(), "刷新页面")
+					return i18n.TForLang(rt.w.appearance.resolvedLang.Get(), "刷新页面")
 				},
 				IconSource: func() *ui.SVG {
 					if tabUI.loading.Get() {
@@ -8211,9 +8228,9 @@ func (rt *browserUI) renderToolbarFor(id string) {
 				Variant: action.ActionIconBorderless, BlockSize: 28, GlyphSize: 15,
 				TitleText: func() string {
 					if tabUI.muted.Get() {
-						return i18n.T(rt.w.appearance.language.Get(), "取消静音")
+						return i18n.TForLang(rt.w.appearance.resolvedLang.Get(), "取消静音")
 					}
-					return i18n.T(rt.w.appearance.language.Get(), "静音")
+					return i18n.TForLang(rt.w.appearance.resolvedLang.Get(), "静音")
 				},
 				ActiveWhen: func() bool { return tabUI.muted.Get() },
 				IconSource: func() *ui.SVG {
@@ -8236,9 +8253,9 @@ func (rt *browserUI) renderToolbarFor(id string) {
 				ActiveWhen: func() bool { return tabUI.bookmarked.Get() },
 				TitleText: func() string {
 					if tabUI.bookmarked.Get() {
-						return i18n.T(rt.w.appearance.language.Get(), "取消收藏")
+						return i18n.TForLang(rt.w.appearance.resolvedLang.Get(), "取消收藏")
 					}
-					return i18n.T(rt.w.appearance.language.Get(), "添加书签")
+					return i18n.TForLang(rt.w.appearance.resolvedLang.Get(), "添加书签")
 				},
 			}, func() bool { return onStartPage() || (rt.app.store != nil && rt.bookmarkBusy.Get()) }).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
 				if tabUI.bookmarked.Get() && !onStartPage() {
@@ -8248,38 +8265,34 @@ func (rt *browserUI) renderToolbarFor(id string) {
 			})).OnClick(func() { rt.app.browserToggleBookmark(st, tab) })
 
 			ui.DynamicOn(func() bool { return len(rt.w.browser.bookmarks.Get()) > 0 }, func(hasAny bool) {
-				feedback.Badge(feedback.BadgeProps{
-					Dot:   hasAny,
-					Color: lobeTokens().TextSecondary,
-				}, func() {
-					lobeStyledActionIcon(lucide.Bookmark(), action.ActionIconProps{
-						Variant: action.ActionIconBorderless, BlockSize: 28, GlyphSize: 15,
-						TitleText:  tr("书签"),
-						ActiveWhen: func() bool { return rt.w.browser.showBookmarks.Get() },
-					}, staticBool(false)).OnClick(func() {
-						st.setShowBookmarks(!st.showBookmarks)
+				browserBadgeDot(func() bool { return hasAny },
+					func(tk *theme.Tokens) s.Color { return tk.TextSecondary }, func() {
+						lobeStyledActionIcon(lucide.Bookmark(), action.ActionIconProps{
+							Variant: action.ActionIconBorderless, BlockSize: 28, GlyphSize: 15,
+							TitleText:  tr("书签"),
+							ActiveWhen: func() bool { return rt.w.browser.showBookmarks.Get() },
+						}, staticBool(false)).OnClick(func() {
+							st.setShowBookmarks(!st.showBookmarks)
+						})
 					})
-				}).Style(s.AlignSelf(s.Center))
 			})
 
 			historyTooltip := func() string {
-				label := i18n.T(rt.w.appearance.language.Get(), "历史记录")
+				label := i18n.TForLang(rt.w.appearance.resolvedLang.Get(), "历史记录")
 				if rt.w.browser.historyPaused.Get() {
-					label = i18n.T(rt.w.appearance.language.Get(), "已暂停记录浏览历史")
+					label = i18n.TForLang(rt.w.appearance.resolvedLang.Get(), "已暂停记录浏览历史")
 				}
-				return browserShortcutTooltip(rt.w.appearance.language.Get(), runtime.GOOS, label, "Y", false)
+				return browserShortcutTooltip(string(rt.w.appearance.resolvedLang.Get()), runtime.GOOS, label, "Y", false)
 			}
 			ui.DynamicOn(func() bool { return rt.w.browser.historyPaused.Get() }, func(paused bool) {
-				feedback.Badge(feedback.BadgeProps{
-					Dot:   paused,
-					Color: lobeTokens().Warning,
-				}, func() {
-					lobeStyledActionIcon(lucide.History(), action.ActionIconProps{
-						Variant: action.ActionIconBorderless, BlockSize: 28, GlyphSize: 15,
-						TitleText:  historyTooltip,
-						ActiveWhen: func() bool { return rt.w.browser.showHistory.Get() },
-					}, staticBool(false)).OnClick(func() { rt.app.browserToggleHistoryDrawer(st) })
-				}).Style(s.AlignSelf(s.Center))
+				browserBadgeDot(func() bool { return paused },
+					func(tk *theme.Tokens) s.Color { return tk.Warning }, func() {
+						lobeStyledActionIcon(lucide.History(), action.ActionIconProps{
+							Variant: action.ActionIconBorderless, BlockSize: 28, GlyphSize: 15,
+							TitleText:  historyTooltip,
+							ActiveWhen: func() bool { return rt.w.browser.showHistory.Get() },
+						}, staticBool(false)).OnClick(func() { rt.app.browserToggleHistoryDrawer(st) })
+					})
 			})
 
 			ui.Show(func() bool { return rt.snifferTotal.Get() > 0 }, func() {
@@ -8323,7 +8336,7 @@ func (rt *browserUI) renderSnifferPill() {
 		ui.Icon(lucide.Radar()).Style(s.FontSize(14), s.NoShrink(true),
 			theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.SuccessText) }))
 		ui.Text(func() string {
-			return i18n.Tf(rt.w.appearance.language.Get(), "%d 个视频流", rt.snifferTotal.Get())
+			return i18n.Tf(string(rt.w.appearance.resolvedLang.Get()), "%d 个视频流", rt.snifferTotal.Get())
 		}).Style(s.FontSize(12), s.FontWeight(500), s.SingleLine(true),
 			theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.SuccessText) }))
 	})
@@ -8735,7 +8748,7 @@ func (rt *browserUI) renderPreviewCard() {
 		}
 		ui.Show(showUnavailable, func() {
 			ui.Text(func() string {
-				return strings.TrimRight(i18n.T(rt.w.appearance.language.Get(), "内置浏览器不可用："), ":： ")
+				return strings.TrimRight(i18n.TForLang(rt.w.appearance.resolvedLang.Get(), "内置浏览器不可用："), ":： ")
 			}).Style(s.FontSize(15), s.FontWeight(600), s.TextAlign(s.Center), s.MaxWidth(520),
 				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextHeading) }))
 			if needsRuntime {
@@ -8745,7 +8758,7 @@ func (rt *browserUI) renderPreviewCard() {
 			}
 			ui.Show(func() bool { return tabUI.attachErr.Get() != "" }, func() {
 				ui.Text(func() string {
-					return browserAttachErrorText(rt.w.appearance.language.Get(), tabUI.attachErr.Get())
+					return browserAttachErrorText(string(rt.w.appearance.resolvedLang.Get()), tabUI.attachErr.Get())
 				}).Style(s.FontSize(13), s.TextAlign(s.Center), s.MaxWidth(520),
 					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
 			})
@@ -8801,7 +8814,7 @@ func (rt *browserUI) renderBookmarksDrawer() {
 			}, staticBool(false)).OnClick(func() { st.setShowBookmarks(false) })
 		})
 		ui.Text(func() string {
-			return fmt.Sprintf(i18n.T(rt.w.appearance.language.Get(), "已收藏 %d / 100"),
+			return fmt.Sprintf(i18n.TForLang(rt.w.appearance.resolvedLang.Get(), "已收藏 %d / 100"),
 				len(rt.w.browser.bookmarks.Get()))
 		}).Style(s.FontSize(11), s.Padding(0, 14, 8, 14),
 			theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
@@ -8847,7 +8860,6 @@ func (rt *browserUI) renderBookmarkRow(bm model.BrowserBookmark) {
 	st := rt.st
 	hovered := ui.NewSignal(false)
 	pressed := ui.NewSignal(false)
-	tk := lobeTokens()
 	displayURL := redactDisplayURL(bm.URL)
 	// The button's accessible name is the whole text it shows (title, then URL):
 	// a name repeating only part of it would be read twice by assistive
@@ -8864,7 +8876,8 @@ func (rt *browserUI) renderBookmarkRow(bm model.BrowserBookmark) {
 	).Children(func() {
 		open := ui.ButtonBase().Key("bw-bm-"+bm.RecordID).Style(
 			s.Direction(s.Horizontal), s.Basis(0), s.Grow(1), s.Shrink(1), s.MinWidth(0),
-			s.Align(s.Center), s.Gap(8), s.Padding(6, 8), s.Radius(tk.BorderRadius),
+			s.Align(s.Center), s.Gap(8), s.Padding(6, 8),
+			theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadius) }),
 			s.Cursor(s.CursorPointer),
 			theme.Style(func(tk *theme.Tokens) s.Attr {
 				switch {
@@ -8960,7 +8973,10 @@ func (rt *browserUI) renderHistoryDrawer() {
 				choice.Switch(rt.recordingOn, choice.SwitchProps{
 					Size:      theme.Small,
 					LabelText: tr("记录历史"),
-				}).Disabled(func() bool { return !rt.prefsReady.Get() }).OnClick(func() {
+				}).Disabled(func() bool { return !rt.prefsReady.Get() }).OnChange(func() {
+					// OnChange runs after the switch has set its bound signal, so
+					// the new value is the user's choice. OnClick heard the press
+					// without that ordering and could pause the wrong way.
 					rt.app.browserSetHistoryPaused(st, !rt.recordingOn.Peek())
 				})
 				ui.Text(tr("记录历史")).Style(s.FontSize(12), s.SingleLine(true), s.NoShrink(true),
@@ -9015,7 +9031,7 @@ func (rt *browserUI) renderHistoryDrawer() {
 								st.mu.Unlock()
 							})
 							confirm := ui.ButtonBase().Key("bw-history-clear-confirm").Style(
-								s.Height(24), s.Padding(0, 10), s.Radius(lobeTokens().BorderRadiusSM),
+								s.Height(24), s.Padding(0, 10), theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusSM) }),
 								s.Align(s.Center), s.Justify(s.Center), s.Cursor(s.CursorPointer),
 								theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.Error) }),
 							).KeepFocus().Label(tr("确认清空"))
@@ -9103,13 +9119,13 @@ func (rt *browserUI) refreshHistoryItems() {
 func (rt *browserUI) renderHistoryListItem(item browserHistoryListItem) {
 	if item.isHeader {
 		ui.Text(func() string {
-			return i18n.T(rt.w.appearance.language.Get(), item.headerKey)
+			return i18n.TForLang(rt.w.appearance.resolvedLang.Get(), item.headerKey)
 		}).Style(
 			s.FontSize(11), s.FontWeight(600), s.Padding(6, 8, 2, 8), s.SingleLine(true),
 			theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) }))
 		return
 	}
-	lang := func() i18n.Lang { return i18n.ResolveLanguage(rt.w.appearance.language.Get()) }
+	lang := func() i18n.Lang { return rt.w.appearance.resolvedLang.Get() }
 	rt.app.renderBrowserHistoryRow(rt.st, item, lang)
 }
 
@@ -9130,13 +9146,12 @@ func (a *app) renderBrowserHistoryRow(st *browserWindowState, item browserHistor
 	}
 	hovered := ui.NewSignal(false)
 	pressed := ui.NewSignal(false)
-	tr := i18n.Translator(a.settings.language)
 	ui.Row().Key("bw-hist-row-"+entry.ID).Style(
 		s.Width(s.Fill), s.Align(s.Center), s.Gap(2),
 	).Children(func() {
 		open := ui.ButtonBase().Key("bw-hist-"+entry.ID).Style(
 			s.Direction(s.Horizontal), s.Basis(0), s.Grow(1), s.Shrink(1), s.MinWidth(0),
-			s.Align(s.Center), s.Gap(8), s.Padding(6, 8), s.Radius(lobeTokens().BorderRadius),
+			s.Align(s.Center), s.Gap(8), s.Padding(6, 8), theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadius) }),
 			s.Cursor(s.CursorPointer),
 			theme.Style(func(tk *theme.Tokens) s.Attr {
 				switch {
@@ -9175,7 +9190,7 @@ func (a *app) renderBrowserHistoryRow(st *browserWindowState, item browserHistor
 		})
 		lobeStyledActionIcon(lucide.Trash2(), action.ActionIconProps{
 			Variant: action.ActionIconBorderless, BlockSize: 24, GlyphSize: 12,
-			TitleText: func() string { return tr("删除历史记录") },
+			TitleText: func() string { return i18n.TForLang(lang(), "删除历史记录") },
 		}, staticBool(false)).OnClick(func() { a.browserDeleteHistoryEntry(st, entry.ID) })
 	})
 }
@@ -9355,7 +9370,7 @@ func (rt *browserUI) renderSnifferDrawer() {
 					}
 					key := option.key
 					action.Button(func() string {
-						return i18n.T(rt.w.appearance.language.Get(), option.label)
+						return i18n.TForLang(rt.w.appearance.resolvedLang.Get(), option.label)
 					}, action.ButtonProps{
 						Variant: variant,
 						Size:    theme.Small,
@@ -9392,7 +9407,7 @@ func (rt *browserUI) renderSnifferDrawer() {
 				rt.app.browserClearSniffer(st)
 			})
 			ui.Text(func() string {
-				return i18n.Tf(rt.w.appearance.language.Get(), "%d 个视频流", rt.snifferTotal.Get())
+				return i18n.Tf(string(rt.w.appearance.resolvedLang.Get()), "%d 个视频流", rt.snifferTotal.Get())
 			}).Style(s.FontSize(11), s.Grow(1), s.SingleLine(true),
 				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
 		})
@@ -9422,7 +9437,7 @@ func (rt *browserUI) renderStreamCard(card browserSnifferCard) {
 	stream := card.stream
 	kindLabel := func() string {
 		label, _ := browserKindTag(stream.Kind, func(key string) string {
-			return i18n.T(rt.w.appearance.language.Get(), key)
+			return i18n.TForLang(rt.w.appearance.resolvedLang.Get(), key)
 		})
 		return label
 	}
@@ -9430,21 +9445,21 @@ func (rt *browserUI) renderStreamCard(card browserSnifferCard) {
 	format := card.format
 	formatLabel := func() string {
 		if format == "" {
-			return i18n.T(rt.w.appearance.language.Get(), "未知")
+			return i18n.TForLang(rt.w.appearance.resolvedLang.Get(), "未知")
 		}
 		return format
 	}
 	favoriteLabel := func() string {
 		rt.catalogRev.Get()
-		lang := i18n.ResolveLanguage(rt.w.appearance.language.Get())
+		lang := rt.w.appearance.resolvedLang.Get()
 		favorited := false
 		if len(rt.app.favoriteKeys) > 0 {
 			favorited = rt.app.favoriteKeys[rt.app.browserChannelKey(stream, lang)]
 		}
 		if favorited {
-			return i18n.T(rt.w.appearance.language.Get(), "取消收藏")
+			return i18n.TForLang(rt.w.appearance.resolvedLang.Get(), "取消收藏")
 		}
-		return i18n.T(rt.w.appearance.language.Get(), "收藏")
+		return i18n.TForLang(rt.w.appearance.resolvedLang.Get(), "收藏")
 	}
 	favorite := func() {
 		if err := rt.app.toggleFavoriteFromConfig(nil, rt.app.browserChannelFromStream(stream)); err != nil {
@@ -9452,7 +9467,7 @@ func (rt *browserUI) renderStreamCard(card browserSnifferCard) {
 		}
 	}
 	layout.Block(layout.BlockProps{Variant: layout.BlockOutlined}).Key(card.key).Style(
-		s.Width(s.Fill), s.Padding(10, 12), s.Gap(6), s.Radius(lobeTokens().BorderRadius),
+		s.Width(s.Fill), s.Padding(10, 12), s.Gap(6), theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadius) }),
 		s.BorderWidth(1),
 		theme.Style(func(tk *theme.Tokens) s.Attr { return s.BorderColor(tk.BorderSecondary) }),
 	).Children(func() {
@@ -9461,7 +9476,7 @@ func (rt *browserUI) renderStreamCard(card browserSnifferCard) {
 			lobeTag(kindLabel, kindColor, display.TagBorderless)
 			if stream.MediaMode == "vod" {
 				label := func() string {
-					text := i18n.T(rt.w.appearance.language.Get(), "点播")
+					text := i18n.TForLang(rt.w.appearance.resolvedLang.Get(), "点播")
 					if stream.DurationSec > 0 {
 						text += " · " + formatMediaDuration(time.Duration(stream.DurationSec*float64(time.Second)))
 					}
@@ -9576,14 +9591,14 @@ func (rt *browserUI) renderUASwitcher() {
 	st := rt.st
 	uaTooltip := func() string {
 		preset, _ := rt.effectiveUAPreset()
-		label := i18n.T(rt.w.appearance.language.Get(), "切换 User-Agent")
+		label := i18n.TForLang(rt.w.appearance.resolvedLang.Get(), "切换 User-Agent")
 		if preset != browser.UAPresetDefault {
 			spec := browser.UAPresetByID(preset)
 			if spec.ID == browser.UAPresetCustom {
-				label = i18n.T(rt.w.appearance.language.Get(), spec.LabelKey)
+				label = i18n.TForLang(rt.w.appearance.resolvedLang.Get(), spec.LabelKey)
 			}
 		}
-		return browserShortcutTooltip(rt.w.appearance.language.Get(), runtime.GOOS, label, "U", true)
+		return browserShortcutTooltip(string(rt.w.appearance.resolvedLang.Get()), runtime.GOOS, label, "U", true)
 	}
 	anchor := ui.ButtonBase().Key("bw-ua-btn").Style(
 		s.Direction(s.Horizontal), s.Height(28), s.PaddingX(8), s.Gap(5), s.Align(s.Center),
@@ -9621,7 +9636,7 @@ func (rt *browserUI) renderUASwitcher() {
 				if badge == "" {
 					badge = "系统"
 				}
-				return i18n.T(rt.w.appearance.language.Get(), badge)
+				return i18n.TForLang(rt.w.appearance.resolvedLang.Get(), badge)
 			}).Style(s.FontSize(11.5), s.FontWeight(500), s.SingleLine(true),
 				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.PrimaryText) }))
 		})
@@ -9788,14 +9803,14 @@ func (rt *browserUI) renderUAPopoverBody() {
 		})
 
 		ui.Column().Style(s.Width(s.Fill), s.Gap(2), s.Padding(6, 8),
-			s.Radius(lobeTokens().BorderRadiusSM),
+			theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusSM) }),
 			theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.FillQuaternary) }),
 		).Children(func() {
 			ui.Text(tr("当前生效 UA")).Style(s.FontSize(10.5), s.FontWeight(500), s.SingleLine(true),
 				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) }))
 			ui.Text(func() string {
 				rt.uaRev.Get()
-				return browserDisplayUA(rt.w.appearance.language.Get(), rt.effectiveUAString())
+				return browserDisplayUA(string(rt.w.appearance.resolvedLang.Get()), rt.effectiveUAString())
 			}).Style(s.FontSize(11), s.SingleLine(true),
 				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
 		})
@@ -9809,7 +9824,7 @@ func (rt *browserUI) renderUAOption(opt browser.UAPresetSpec, draftPreset func()
 	selected := func() bool { return draftPreset() == opt.ID }
 	row := ui.ButtonBase().Key("bw-ua-opt-"+opt.ID).Style(
 		s.Direction(s.Horizontal), s.Width(s.Fill), s.Align(s.Center), s.Gap(8),
-		s.Padding(6, 8), s.Radius(lobeTokens().BorderRadius), s.Cursor(s.CursorPointer),
+		s.Padding(6, 8), theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadius) }), s.Cursor(s.CursorPointer),
 		theme.Style(func(tk *theme.Tokens) s.Attr {
 			switch {
 			case selected():

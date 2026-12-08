@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -618,6 +619,153 @@ func (a *app) vodSeriesBusy(cfg *model.Config) bool {
 	return false
 }
 
+// stalkerSessionSnapshot reads the endpoint/token pair a Stalker config carried
+// into a catalog request, trimmed the way the source package reads them.
+func stalkerSessionSnapshot(meta map[string]string) (endpoint, token string) {
+	return strings.TrimSpace(meta["endpoint"]), strings.TrimSpace(meta["token"])
+}
+
+// stalkerCatalogSnapshot freezes, on the UI thread, the config state a Stalker
+// catalog request started from. A session the fetch negotiated may only be
+// persisted while the full connection identity and the metadata revision still
+// match this snapshot.
+type stalkerCatalogSnapshot struct {
+	// origin is a metadata-only clone of the config at request start; its
+	// Channels and category lists are dropped.
+	origin model.Config
+}
+
+// captureStalkerCatalogSnapshot clones cfg's connection identity for a request
+// that is about to start. It must run on the UI thread.
+func captureStalkerCatalogSnapshot(cfg *model.Config) stalkerCatalogSnapshot {
+	if cfg == nil || cfg.Type != model.ConfigTypeStalker {
+		return stalkerCatalogSnapshot{}
+	}
+	return stalkerCatalogSnapshot{origin: cloneConfigMetadataSnapshot(cfg)}
+}
+
+func (s stalkerCatalogSnapshot) valid() bool {
+	return s.origin.ID != "" && s.origin.Type == model.ConfigTypeStalker
+}
+
+// matches reports whether cfg still holds exactly the connection and revision
+// the request started from. Any change to the portal, the MAC, the credentials,
+// the request headers or the routing can rebind the negotiated session; any
+// committed write advances the revision, which makes the in-flight request's
+// snapshot stale by definition.
+func (s stalkerCatalogSnapshot) matches(cfg *model.Config) bool {
+	if !s.valid() || cfg == nil || cfg.Type != model.ConfigTypeStalker || cfg.Archive {
+		return false
+	}
+	if cfg.Rev != s.origin.Rev {
+		return false
+	}
+	return sameStalkerConnection(cfg, &s.origin)
+}
+
+// sameStalkerConnection compares every field that decides which portal session
+// a Stalker request presents itself as: portal URL, MAC, username/password,
+// request headers (User-Agent and custom headers), proxy routing, and the
+// whole metadata map, which carries any additional device identity keys
+// (serial, device ids, signature, login, ...) next to endpoint/token.
+func sameStalkerConnection(a, b *model.Config) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return a.Type == b.Type &&
+		a.RemoteURL == b.RemoteURL &&
+		a.Username == b.Username &&
+		a.Password == b.Password &&
+		strings.TrimSpace(a.ProxyID) == strings.TrimSpace(b.ProxyID) &&
+		a.DirectProxy() == b.DirectProxy() &&
+		maps.Equal(a.Headers, b.Headers) &&
+		maps.Equal(a.MetaData, b.MetaData)
+}
+
+// persistRefreshedStalkerSession folds the endpoint/token a Stalker catalog fetch
+// wrote into its request snapshot back into the live config and its SQLite row,
+// so later VOD/Series requests reuse the negotiated portal session instead of
+// handshaking again. It runs on the UI thread inside the dispatch that already
+// checked storeEpoch and shutdown, and refuses unless the config still matches
+// the request snapshot: a connection edit, another refresh, or any committed
+// write that the live config has not caught up with yet owns the row instead.
+func (a *app) persistRefreshedStalkerSession(cfgID string, snap stalkerCatalogSnapshot, refreshed map[string]string) {
+	if a.isShuttingDown() || !snap.valid() {
+		return
+	}
+	endpoint := strings.TrimSpace(refreshed["endpoint"])
+	token := strings.TrimSpace(refreshed["token"])
+	if endpoint == "" && token == "" {
+		return
+	}
+	cur := a.findConfigByID(cfgID)
+	if cur == nil || cur.Type != model.ConfigTypeStalker || cur.Archive {
+		return
+	}
+	// An Edit Config save that already committed its row to SQLite still owns
+	// this config until its completion applies that row to live memory. Live
+	// memory is the stale side of that handoff: writing it back now would
+	// revert the new URL/metadata in SQLite and advance the revision past the
+	// edit, so its completion would skip applying the new values.
+	if a.editConfigSaveInFlightFor(cfgID) {
+		return
+	}
+	if !snap.matches(cur) {
+		// A connection edit or another refresh rewrote the portal/MAC/session
+		// while this request was in flight; the fetched pair belongs to a
+		// stale portal.
+		return
+	}
+	prevEndpoint, prevToken := stalkerSessionSnapshot(snap.origin.MetaData)
+	nextEndpoint, nextToken := prevEndpoint, prevToken
+	if endpoint != "" {
+		nextEndpoint = endpoint
+	}
+	if token != "" {
+		nextToken = token
+	}
+	if nextEndpoint == prevEndpoint && nextToken == prevToken {
+		return
+	}
+	meta := make(map[string]string, len(cur.MetaData)+2)
+	for k, v := range cur.MetaData {
+		meta[k] = v
+	}
+	meta["endpoint"] = nextEndpoint
+	meta["token"] = nextToken
+	if a.store == nil {
+		cur.MetaData = meta
+		return
+	}
+	finish, err := a.beginUIStoreWrite("")
+	if err != nil {
+		return
+	}
+	defer finish()
+	// Live memory may trail a write whose SQLite row already moved (another
+	// worker's completion is still queued). Require the stored row itself to
+	// match the request snapshot, then CAS the write against that row's
+	// revision in the same transaction so a commit landing after this read
+	// refuses the patch instead of having its metadata reverted. The CAS
+	// applies to rev 0 too: a migrated row's first metadata write must still
+	// reject a concurrent bump instead of landing unguarded.
+	stored, err := a.store.GetConfig(cfgID)
+	if err != nil || !snap.matches(stored) {
+		return
+	}
+	cp := *cur
+	cp.MetaData = meta
+	if a.testBeforeStoreWrite != nil {
+		a.testBeforeStoreWrite()
+	}
+	newRev, err := a.store.UpdateConfigMetadataCheckedRev(&cp, &snap.origin)
+	if err != nil {
+		return
+	}
+	cur.MetaData = cp.MetaData
+	cur.Rev = newRev
+}
+
 func (a *app) ensureVODLoaded(cfg *model.Config, force bool) {
 	if !a.configSupportsVODSeries(cfg) || a.isShuttingDown() {
 		return
@@ -654,6 +802,10 @@ func (a *app) ensureVODLoaded(cfg *model.Config, force bool) {
 	// FetchWithHeaders gate. Stalker seeded-session MetaData is deep-copied too.
 	cfgSnap := a.withEffectiveRequestHeaders(cfg)
 	cfgID := cfgSnap.ID
+	var stalkerSnap stalkerCatalogSnapshot
+	if cfgSnap.Type == model.ConfigTypeStalker {
+		stalkerSnap = captureStalkerCatalogSnapshot(cfg)
+	}
 	ctx, cancel := context.WithCancel(a.baseContext())
 	token := st.registerCancel(slot, cancel)
 
@@ -684,6 +836,9 @@ func (a *app) ensureVODLoaded(cfg *model.Config, force bool) {
 					a.setNoticeFor(winScopeMain, vodSeriesErrorText(a.settings.language, fetchErr), true)
 				}
 				return
+			}
+			if cfgSnap.Type == model.ConfigTypeStalker {
+				a.persistRefreshedStalkerSession(cfgID, stalkerSnap, cfgSnap.MetaData)
 			}
 			cur.gen++ // A view may have cached the old items during the refresh.
 			cur.loaded = true
@@ -733,6 +888,10 @@ func (a *app) ensureSeriesLoaded(cfg *model.Config, force bool) {
 	// FetchWithHeaders gate. Stalker seeded-session MetaData is deep-copied too.
 	cfgSnap := a.withEffectiveRequestHeaders(cfg)
 	cfgID := cfgSnap.ID
+	var stalkerSnap stalkerCatalogSnapshot
+	if cfgSnap.Type == model.ConfigTypeStalker {
+		stalkerSnap = captureStalkerCatalogSnapshot(cfg)
+	}
 	ctx, cancel := context.WithCancel(a.baseContext())
 	token := st.registerCancel(slot, cancel)
 
@@ -763,6 +922,9 @@ func (a *app) ensureSeriesLoaded(cfg *model.Config, force bool) {
 					a.setNoticeFor(winScopeMain, vodSeriesErrorText(a.settings.language, fetchErr), true)
 				}
 				return
+			}
+			if cfgSnap.Type == model.ConfigTypeStalker {
+				a.persistRefreshedStalkerSession(cfgID, stalkerSnap, cfgSnap.MetaData)
 			}
 			cur.gen++ // A view may have cached the old items during the refresh.
 			cur.loaded = true
@@ -831,6 +993,10 @@ func (a *app) ensureSeriesInfoLoaded(cfg *model.Config, item source.SeriesItem, 
 	// FetchWithHeaders gate. Stalker seeded-session MetaData is deep-copied too.
 	cfgSnap := a.withEffectiveRequestHeaders(cfg)
 	itemSnap := item
+	var stalkerSnap stalkerCatalogSnapshot
+	if cfgSnap.Type == model.ConfigTypeStalker {
+		stalkerSnap = captureStalkerCatalogSnapshot(cfg)
+	}
 	ctx, cancel := context.WithCancel(a.baseContext())
 	token := st.registerCancel(slot, cancel)
 
@@ -861,6 +1027,9 @@ func (a *app) ensureSeriesInfoLoaded(cfg *model.Config, item source.SeriesItem, 
 					a.setNoticeFor(winScopeMain, vodSeriesErrorText(a.settings.language, fetchErr), true)
 				}
 				return
+			}
+			if cfgSnap.Type == model.ConfigTypeStalker {
+				a.persistRefreshedStalkerSession(cfgSnap.ID, stalkerSnap, cfgSnap.MetaData)
 			}
 			cur.loaded = true
 			cur.err = nil
@@ -1717,6 +1886,10 @@ type seriesPickerScope struct {
 type seriesEpisodeRow struct {
 	ep  source.SeriesEpisode
 	key string
+	// idx is the episode's position in the season. The row keeps it so the
+	// list's OnActivate (Enter or double click) can play it without reading the
+	// list's own render index.
+	idx int
 }
 
 // mountSeriesPickerModal mounts the Season & Episode picker, lazy-loading the
@@ -1926,7 +2099,7 @@ func (a *app) mountSeriesPickerModal(w *windowSignals) {
 					epSelected := ui.NewSignal("")
 					rows := make([]seriesEpisodeRow, len(episodes))
 					for i, ep := range episodes {
-						rows[i] = seriesEpisodeRow{ep: ep, key: fmt.Sprintf("%d\x00%s", i, ep.ID)}
+						rows[i] = seriesEpisodeRow{ep: ep, key: fmt.Sprintf("%d\x00%s", i, ep.ID), idx: i}
 					}
 					list := ui.List(func() []seriesEpisodeRow { return rows }, func(er seriesEpisodeRow) string {
 						return er.key
@@ -1982,6 +2155,10 @@ func (a *app) mountSeriesPickerModal(w *windowSignals) {
 						row.OnClick(func() {
 							a.playSeriesEpisode(cfg.ID, active, r.Index())
 						})
+					}).OnActivate(func(er seriesEpisodeRow) {
+						// Enter with a row chosen, or a double click: play the
+						// episode the row carries, even when ids repeat in the season.
+						a.playSeriesEpisode(cfg.ID, active, er.idx)
 					}).Select(epSelected).Style(
 						s.Width(s.Fill), s.Gap(4),
 						s.Dynamic(func() s.Attr {

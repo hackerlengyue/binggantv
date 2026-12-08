@@ -1999,7 +1999,7 @@ func PrepareConfigSaveNormalized(cfg *model.Config) (*PreparedConfigSave, error)
 // UpdateConfigMetadata updates ONLY user-editable config metadata columns without touching
 // channels_json, category_list_json, channel_count, or selected. Returns the new persisted rev.
 func (s *Store) UpdateConfigMetadata(cfg *model.Config) (int64, error) {
-	return s.updateConfigMetadata(cfg, nil)
+	return s.updateConfigMetadata(cfg, nil, false)
 }
 
 // UpdateConfigMetadataChecked updates ONLY user-editable config metadata columns, and only
@@ -2015,7 +2015,26 @@ func (s *Store) UpdateConfigMetadataChecked(cfg, origin *model.Config) (int64, e
 	if cfg == nil || strings.TrimSpace(cfg.ID) == "" || origin.ID != cfg.ID {
 		return 0, errors.New("invalid config")
 	}
-	return s.updateConfigMetadata(cfg, origin)
+	return s.updateConfigMetadata(cfg, origin, false)
+}
+
+// UpdateConfigMetadataCheckedRev is UpdateConfigMetadataChecked plus an atomic revision CAS:
+// the UPDATE only matches while the row still holds origin.Rev, including a migrated row that
+// still carries rev 0. A background write that committed a full row (a channel refresh, an
+// archive) after the caller read the row advanced the revision without touching any editable
+// column, so the column checks alone would let the stale write revert metadata the background
+// commit's row does not carry; checking the revision in the same UPDATE makes that write match
+// no row and return ErrConfigConflict. Callers that fold background state into a row they read
+// themselves (the Stalker session write) use this. The Edit Config save deliberately does not:
+// its user-owned form must survive a channel-only auto-refresh that bumped the revision.
+func (s *Store) UpdateConfigMetadataCheckedRev(cfg, origin *model.Config) (int64, error) {
+	if origin == nil {
+		return 0, errors.New("nil origin config")
+	}
+	if cfg == nil || strings.TrimSpace(cfg.ID) == "" || origin.ID != cfg.ID {
+		return 0, errors.New("invalid config")
+	}
+	return s.updateConfigMetadata(cfg, origin, true)
 }
 
 // The editor holds decoded values. Equivalent map key order, JSON whitespace,
@@ -2044,7 +2063,7 @@ func checkMetadataCollections(tx *sql.Tx, cfg, origin *model.Config) error {
 	return nil
 }
 
-func (s *Store) updateConfigMetadata(cfg, origin *model.Config) (int64, error) {
+func (s *Store) updateConfigMetadata(cfg, origin *model.Config, checkRev bool) (int64, error) {
 	if cfg == nil || strings.TrimSpace(cfg.ID) == "" {
 		return 0, errors.New("invalid config")
 	}
@@ -2119,6 +2138,19 @@ WHERE id = ?`
 			boolToInt(cfg.HideDelay), boolToInt(origin.HideDelay),
 			strings.TrimSpace(cfg.ProxyID), strings.TrimSpace(origin.ProxyID),
 		)
+		// The row must still be at the revision origin was read from, even when that
+		// revision is 0: a row persisted before config revisions existed must still
+		// reject a concurrent bump atomically on its first metadata write. A
+		// background commit (a channel refresh, an archive) advances the revision
+		// without changing any editable column, so the column checks above alone
+		// would let this stale write revert metadata the background row no longer
+		// carries. Checking the revision in the same UPDATE makes that write match
+		// no row.
+		if checkRev {
+			q += `
+	AND rev = ?`
+			args = append(args, origin.Rev)
+		}
 	}
 	q += `
 RETURNING rev;
@@ -2127,8 +2159,9 @@ RETURNING rev;
 	err = tx.QueryRow(q, args...).Scan(&newRev)
 	if errors.Is(err, sql.ErrNoRows) {
 		if origin != nil {
-			// The row is gone, or a metadata column moved to a third value while the form
-			// was open. Both mean this form is stale.
+			// The row is gone, or it moved past the revision this snapshot was
+			// read from, or a metadata column moved to a third value while the
+			// form was open. All mean this write is stale.
 			return 0, ErrConfigConflict
 		}
 		return 0, fmt.Errorf("配置不存在：%s", cfg.ID)

@@ -53,9 +53,6 @@ func (a *app) mountQuick(w *windowSignals) {
 	a.mountToastFor(w)
 	q := a.mountQuickSignals(w)
 	tr := trFunc(w)
-	ui.Effect(func() {
-		c.Root().Direction(lobeLangDirection(w.appearance.language.Get()))
-	})
 	c.Root().Style(theme.Style(func(tk *theme.Tokens) s.Attr {
 		return s.Background(tk.BgLayout)
 	}))
@@ -95,7 +92,7 @@ func (a *app) mountQuick(w *windowSignals) {
 	bar := func() ui.TitleBar { return w.titleBar.Get() }
 	titlePad := func() s.Edges {
 		tb := bar()
-		dir := lobeLangDirection(w.appearance.language.Get())
+		dir := lobeLangDirection(string(w.appearance.resolvedLang.Get()))
 		padL, padR := titleBarEdgeInsets(dir, tb, true)
 		padL = max(max(padL, tb.Left)+8, 16)
 		padR = max(max(padR, tb.Right)+8, 16)
@@ -137,6 +134,9 @@ func (a *app) mountQuick(w *windowSignals) {
 		layout.Divider(layout.DividerProps{}).Style(s.NoShrink(true))
 		layout.ScrollArea(layout.ScrollAreaProps{}, func() {
 			ui.Column().Style(s.Width(s.Fill), s.Padding(14, 20, 20, 20), s.Gap(12)).Children(func() {
+				// The network tab is built once and stays mounted: its field labels
+				// translate reactively, so a live locale change never unmounts an
+				// input and never drops a typed draft or the keyboard focus.
 				ui.Show(func() bool { return q.tab.Get() == 0 },
 					func() { a.renderQuickPlayNetworkTab(w, q, confirm, edits, &rootEl) },
 					func() { a.renderQuickPlayLocalTab(w, q, confirm) },
@@ -300,6 +300,20 @@ func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confi
 	submit := func() {
 		a.submitQuickPlayForm(q, edits)
 	}
+	// ui.Field takes its label as a plain string, and rebuilding a field on a
+	// live locale change would unmount its input, dropping any uncommitted
+	// draft and the keyboard focus. Keep each field mounted and translate only
+	// its label text, in ui.Field's visual style; LabelledBy keeps the label
+	// naming and focusing its control.
+	quickField := func(labelKey string, input func() ui.Element) ui.Element {
+		var label ui.Element
+		return ui.Column().Style(s.Gap(6), s.MinWidth(0)).Children(func() {
+			label = ui.Text(tr(labelKey)).Style(s.FontWeight(s.Medium))
+			ui.Column().Style(s.Gap(6)).Children(func() {
+				input().LabelledBy(label)
+			})
+		})
+	}
 
 	layout.Block(layout.BlockProps{
 		Variant: layout.BlockOutlined,
@@ -309,36 +323,45 @@ func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confi
 		s.Gap(10),
 		theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusLG) }),
 	).Children(func() {
-		ui.Field(i18n.TForLang(w.appearance.resolvedLang.Peek(), "播放地址 *"), func() {
-			ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
+		ui.Column().Style(s.Gap(6), s.MinWidth(0)).Children(func() {
+			label := ui.Text(tr("播放地址 *")).Style(s.FontWeight(s.Medium))
+			ui.Column().Style(s.Gap(6)).Children(func() {
 				var urlIn *ui.TextInputElement
-				ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-					urlIn = lobeInput(q.url, tr("支持 http、rtp、rtsp、rtmp 等直播流地址"), staticBool(false), invalidURL)
-				})
-				urlIn.OnChange(func() {
-					// Editing the address supersedes (and cancels) an in-flight
-					// probe of the previous one.
-					edits.url = true
-					a.quickPlayURL = q.url.Peek()
-					a.quickPlayError = ""
-					a.nextQuickProbeSeq()
-					a.setQuickLinkProbe(modalLinkProbe{})
-					a.publishUI(changeQuick)
-				})
-				urlIn.OnSubmit(submit)
-				action.Button(tr("粘贴"), action.ButtonProps{
-					Variant: action.Default,
-				}).Key("qp-paste").OnClick(func() {
-					if clip := strings.TrimSpace(c.Clipboard().Text()); clip != "" {
+				ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
+					ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
+						urlIn = lobeInput(q.url, tr("支持 http、rtp、rtsp、rtmp 等直播流地址"), staticBool(false), invalidURL)
+					})
+					urlIn.OnChange(func() {
+						// Editing the address supersedes (and cancels) an in-flight
+						// probe of the previous one.
+						edits.url = true
+						a.quickPlayURL = q.url.Peek()
+						a.quickPlayError = ""
 						a.nextQuickProbeSeq()
 						a.setQuickLinkProbe(modalLinkProbe{})
-						a.quickPlayURL = clip
-						a.quickPlayError = ""
 						a.publishUI(changeQuick)
-					}
+					})
+					urlIn.OnSubmit(submit)
+					action.Button(tr("粘贴"), action.ButtonProps{
+						Variant: action.Default,
+					}).Key("qp-paste").OnClick(func() {
+						if clip := strings.TrimSpace(c.Clipboard().Text()); clip != "" {
+							a.nextQuickProbeSeq()
+							a.setQuickLinkProbe(modalLinkProbe{})
+							a.quickPlayURL = clip
+							a.quickPlayError = ""
+							a.publishUI(changeQuick)
+						}
+					})
 				})
+				urlIn.LabelledBy(label)
+				// As ui.Field.Error does: the message shows below the control in
+				// the danger color while there is one, and describes the input.
+				errText := ui.Text(q.err).Style(s.FontSize(12), a9ErrorTextStyle()).
+					Hidden(func() bool { return q.err.Get() == "" })
+				urlIn.ErrorMessage(errText)
 			})
-		}).Error(q.err)
+		})
 
 		ui.Show(checking, func() {
 			ui.Text(tr("正在检测链接...")).Style(
@@ -376,7 +399,7 @@ func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confi
 			})
 		})
 
-		ui.Field(i18n.TForLang(w.appearance.resolvedLang.Peek(), "频道名称"), func() {
+		quickField("频道名称", func() ui.Element {
 			in := lobeInput(q.name, tr("频道名称（可选）"), staticBool(false), staticBool(false))
 			in.OnChange(func() {
 				edits.name = true
@@ -386,51 +409,57 @@ func (a *app) renderQuickPlayNetworkTab(w *windowSignals, q *quickSignals, confi
 				a.quickPlayName = q.name.Peek()
 			})
 			in.OnSubmit(submit)
+			return in.Element
 		})
 
 		ui.Row().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
-			ui.Field("User-Agent", func() {
+			quickField("User-Agent", func() ui.Element {
 				in := lobeInput(q.ua, tr("Mozilla/5.0（可选）"), staticBool(false), staticBool(false))
 				in.OnChange(func() {
 					edits.ua = true
 					commitRouting(func() { a.quickPlayUA = q.ua.Peek() })
 				})
 				in.OnSubmit(submit)
+				return in.Element
 			}).Style(s.Grow(1), s.MinWidth(0))
-			ui.Field("Referer", func() {
+			quickField("Referer", func() ui.Element {
 				in := lobeInput(q.referer, tr("https://example.com（可选）"), staticBool(false), staticBool(false))
 				in.OnChange(func() {
 					edits.referer = true
 					commitRouting(func() { a.quickPlayReferer = q.referer.Peek() })
 				})
 				in.OnSubmit(submit)
+				return in.Element
 			}).Style(s.Grow(1), s.MinWidth(0))
 		})
 
-		ui.Field(i18n.TForLang(w.appearance.resolvedLang.Peek(), "HTTP 请求头"), func() {
+		quickField("HTTP 请求头", func() ui.Element {
 			in := lobeTextArea(q.headers, tr("HTTP 请求头（可选，每行 Key: Value）"), 2, 4, staticBool(false), staticBool(false))
 			in.OnChange(func() {
 				edits.headers = true
 				commitRouting(func() { a.quickPlayHeaders = q.headers.Peek() })
 			})
+			return in.Element
 		})
 
 		ui.Row().Style(s.Width(s.Fill), s.Gap(12)).Children(func() {
-			ui.Field(i18n.TForLang(w.appearance.resolvedLang.Peek(), "HTTP 代理"), func() {
+			quickField("HTTP 代理", func() ui.Element {
 				in := lobeInput(q.httpProxy, tr("host:port（可选）"), staticBool(false), staticBool(false))
 				in.OnChange(func() {
 					edits.httpProxy = true
 					commitRouting(func() { a.quickPlayHTTPProxy = q.httpProxy.Peek() })
 				})
 				in.OnSubmit(submit)
+				return in.Element
 			}).Style(s.Grow(1), s.MinWidth(0))
-			ui.Field(i18n.TForLang(w.appearance.resolvedLang.Peek(), "SOCKS5 代理"), func() {
+			quickField("SOCKS5 代理", func() ui.Element {
 				in := lobeInput(q.socks5Proxy, tr("host:port（可选）"), staticBool(false), staticBool(false))
 				in.OnChange(func() {
 					edits.socks5Proxy = true
 					commitRouting(func() { a.quickPlaySOCKS5Proxy = q.socks5Proxy.Peek() })
 				})
 				in.OnSubmit(submit)
+				return in.Element
 			}).Style(s.Grow(1), s.MinWidth(0))
 		})
 

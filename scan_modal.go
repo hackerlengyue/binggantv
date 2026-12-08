@@ -925,9 +925,6 @@ func (a *app) mountScan(w *windowSignals) {
 	c := ui.Current()
 	applyAPTVTheme(w, false)
 	a.mountScanSignals(w)
-	ui.Effect(func() {
-		c.Root().Direction(lobeLangDirection(w.appearance.language.Get()))
-	})
 	c.Root().Style(theme.Style(func(tk *theme.Tokens) s.Attr {
 		return s.Background(tk.BgLayout)
 	}))
@@ -1058,6 +1055,10 @@ func (a *app) mountScanModal(w *windowSignals) {
 	}, func() {
 		lobeModalKeyed("modal-scan-tool", open, func() {
 			if a.isScanSaving() {
+				// A save owns the results this modal is showing: re-open rather
+				// than let Escape or a backdrop press dismiss it mid-write. The
+				// completion closes the window when that save succeeds.
+				open.Set(true)
 				return
 			}
 			a.stopScanTool()
@@ -1071,10 +1072,11 @@ func (a *app) mountScanModal(w *windowSignals) {
 			)
 			col.Children(func() {
 				// Match scanWindowView: Escape stops a running scan (and stays a no-op
-				// while cancellation is winding down) instead of letting the modal
-				// backdrop's generic Escape handler close the scanner. Backdrop clicks
-				// and the header close button still close the modal.
-				ui.Show(sc.running, func() {
+				// while cancellation is winding down or a save is writing) instead of
+				// letting the modal backdrop's generic Escape handler close the
+				// scanner. Backdrop clicks and the header close button still close the
+				// modal.
+				ui.Show(func() bool { return sc.running.Get() || sc.saving.Get() }, func() {
 					ui.Box().OverlayShortcut(0, ui.KeyEscape, func() {
 						if ui.Current().ShortcutRepeated() {
 							return
@@ -1331,16 +1333,32 @@ func (a *app) renderScanToolBody(w *windowSignals, standalone bool) {
 						return s.Grow(1)
 					}))
 					ui.Row().Style(s.Gap(12), s.Wrap(true)).Children(func() {
-						ui.Field(i18n.TForLang(w.appearance.resolvedLang.Peek(), "并发数"), func() {
-							lobeNumberInput(sc.concurrency, 1, 99, 1, formDisabled, func(v float64) {
+						// ui.Field takes its label as a plain string, and rebuilding
+						// the field on a live locale change would destroy the
+						// field.Number control inside it, which owns an
+						// uncommitted typed draft and the keyboard focus. Keep each
+						// control mounted and translate only its label text, in
+						// ui.Field's visual style.
+						scanNumberField := func(labelKey string, input func() ui.Element) {
+							ui.Column().Style(s.Gap(6), s.MinWidth(0)).Children(func() {
+								label := ui.Text(func() string {
+									return i18n.TForLang(w.appearance.resolvedLang.Get(), labelKey)
+								}).Style(s.FontWeight(s.Medium))
+								ui.Column().Style(s.Gap(6)).Children(func() {
+									input().LabelledBy(label)
+								})
+							})
+						}
+						scanNumberField("并发数", func() ui.Element {
+							return lobeNumberInput(sc.concurrency, 1, 99, 1, formDisabled, func(v float64) {
 								a.scanConcurrency = v
 							})
-						}).Style(s.MinWidth(0))
-						ui.Field(i18n.TForLang(w.appearance.resolvedLang.Peek(), "超时（秒）"), func() {
-							lobeNumberInput(sc.timeout, 1, 99, 1, formDisabled, func(v float64) {
+						})
+						scanNumberField("超时（秒）", func() ui.Element {
+							return lobeNumberInput(sc.timeout, 1, 99, 1, formDisabled, func(v float64) {
 								a.scanTimeout = v
 							})
-						}).Style(s.MinWidth(0))
+						})
 					})
 				})
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
@@ -1498,7 +1516,7 @@ func (a *app) renderScanToolBody(w *windowSignals, standalone bool) {
 			}, func() {
 				ui.Text(func() string {
 					found, failed, total := scanSignalCounters(sc)
-					return scanSummaryText(w.appearance.language.Get(), found, failed, total)
+					return scanSummaryText(string(w.appearance.resolvedLang.Get()), found, failed, total)
 				}).Style(
 					s.FontSize(12),
 					s.Grow(1),

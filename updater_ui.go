@@ -387,7 +387,7 @@ func (a *app) mountUpdateCheckStatus(w *windowSignals) {
 		// its pre-translated text is the fallback when no structured error is held.
 		tracked := w.settings.updateCheckErr.Get()
 		if extra.lastErr != nil {
-			return updaterErrorText(string(w.appearance.resolvedLang.Peek()), extra.lastErr)
+			return updaterErrorText(string(w.appearance.resolvedLang.Get()), extra.lastErr)
 		}
 		return tracked
 	}

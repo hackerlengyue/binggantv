@@ -2493,7 +2493,11 @@ const (
 )
 
 type modalWriteState struct {
-	gen  uint64
+	gen uint64
+	// id names the config row an Edit Config write is committing, so a
+	// background Stalker session refresh can tell whether the config it read
+	// is still owned by a write whose result has not reached live memory yet.
+	id   string
 	stop func() bool
 }
 
@@ -2533,6 +2537,41 @@ func (a *app) endModalWrite(slot modalWriteSlot, gen uint64) {
 		state.stop()
 	}
 	modalWritesMu.Unlock()
+}
+
+// beginModalWriteForConfig is beginModalWrite for an Edit Config save that
+// commits one config row; it records which row the write owns.
+func (a *app) beginModalWriteForConfig(id string, gen uint64) bool {
+	if !a.beginModalWrite(modalWriteEditConfig, gen) {
+		return false
+	}
+	modalWritesMu.Lock()
+	if state := modalWrites[modalWriteKey{app: a, slot: modalWriteEditConfig}]; state != nil && state.gen == gen {
+		state.id = id
+	}
+	modalWritesMu.Unlock()
+	return true
+}
+
+// editConfigSaveInFlightFor reports whether an Edit Config save for id is
+// still in flight. It covers the form's save slot and the asynchronous
+// Stalker connection worker, whose SQLite row is committed before its
+// completion applies the row to live memory. While it holds, live memory for
+// id is stale by design and must not be written back to the store.
+func (a *app) editConfigSaveInFlightFor(id string) bool {
+	editConfigSavingMu.Lock()
+	cur, ok := editConfigSavings[a]
+	saving := ok && cur.active && cur.id == id
+	editConfigSavingMu.Unlock()
+	if saving {
+		return true
+	}
+	modalWritesMu.Lock()
+	defer modalWritesMu.Unlock()
+	state := modalWrites[modalWriteKey{app: a, slot: modalWriteEditConfig}]
+	// An untargeted edit-config write is treated as owning every row, and a
+	// targeted one only its own.
+	return state != nil && (state.id == "" || state.id == id)
 }
 
 func (a *app) clearModalWrites(slot modalWriteSlot) {
@@ -3658,14 +3697,16 @@ func (a *app) renderConfigAdvancedSection(w *windowSignals, f *modalFormSignals,
 		})
 }
 
-func (a *app) editConfigTypeTag() string {
-	lang := i18n.ResolveLanguage(a.settings.language)
-	name := a.editCfgType.DisplayName()
+// editConfigTypeTag localizes the type badge above the Edit Config form. Callers
+// pass the form's own type and the window's resolved language as signals, so the
+// badge follows a switch to another config and a live OS locale change.
+func editConfigTypeTag(cfgType model.ConfigType, lang i18n.Lang) string {
+	name := cfgType.DisplayName()
 	translated := i18n.TForLang(lang, name)
 	if lang == i18n.LangZhHans || translated != name {
 		return translated
 	}
-	switch a.editCfgType {
+	switch cfgType {
 	case model.ConfigTypeRemote:
 		return i18n.TForLang(lang, "订阅配置")
 	case model.ConfigTypeLocal:
@@ -3678,6 +3719,47 @@ func (a *app) editConfigTypeTag() string {
 		return i18n.TForLang(lang, "收藏")
 	default:
 		return translated
+	}
+}
+
+// convertAddFormToXtream rewrites the Add form's detected Xtream address into
+// service URL plus credentials and switches the form to the Xtream tab. The
+// config window's native title names the tab it opened with, so it is retitled
+// in place too; otherwise the OS title stays "添加订阅配置" over an Xtream form.
+func (a *app) convertAddFormToXtream(rawURL string) {
+	det := source.DetectURL(strings.TrimSpace(rawURL))
+	a.addTabIndex = 4
+	a.formURL = det.ServerURL
+	a.formUsername = det.Username
+	a.formPassword = det.Password
+	if a.formTitle == "" {
+		a.formTitle = det.Title
+	}
+	a.formError = ""
+	a.syncConfigFormNativeTitle()
+	a.publishUI(changeModal)
+}
+
+// syncConfigFormNativeTitle retitles an open Add/Edit Config window after its
+// tab changed under it. The manager's stored key moves with the new title, so a
+// later language change re-translates the tab on screen rather than the one the
+// window opened with.
+func (a *app) syncConfigFormNativeTitle() {
+	v, ok := windowManagers.Load(a)
+	if !ok {
+		return
+	}
+	m, ok := v.(*windowManager)
+	if !ok || m == nil {
+		return
+	}
+	key := configFormTitleKeyForApp(a, "")
+	m.mu.Lock()
+	win := m.configFormWin
+	m.configFormTitleKey = key
+	m.mu.Unlock()
+	if win != nil {
+		applyWindowTitle(win, i18n.T(a.settings.language, key))
 	}
 }
 
@@ -3749,7 +3831,9 @@ func (a *app) mountConfigFormContent(w *windowSignals, f *modalFormSignals) {
 		bar.Children(func() {
 			ui.Text(title).Style(s.FontSize(13.5), s.FontWeight(600), a9HeadingTextStyle(), s.SingleLine(true))
 			ui.Show(func() bool { return f.cfgMode.Get() == 2 }, func() {
-				lobeTag(func() string { return a.editConfigTypeTag() }, "", display.TagFilled).Style(s.NoShrink(true))
+				lobeTag(func() string {
+					return editConfigTypeTag(f.cfgType.Get(), w.appearance.resolvedLang.Get())
+				}, "", display.TagFilled).Style(s.NoShrink(true))
 			})
 			ui.Spacer()
 		})
@@ -3978,18 +4062,7 @@ func (a *app) renderAddRemoteForm(w *windowSignals, f *modalFormSignals, inWindo
 			convertToXtream := func(kindCopyKey string) {
 				ui.Text(tr(kindCopyKey)).Style(s.FontSize(12), a9PrimaryTextStyle(), s.Grow(1))
 				action.Button(tr("转换为 Xtream（获取全部频道）"), action.ButtonProps{Variant: action.Default, Size: theme.Small}).
-					OnClick(func() {
-						det := source.DetectURL(strings.TrimSpace(f.url.Peek()))
-						a.addTabIndex = 4
-						a.formURL = det.ServerURL
-						a.formUsername = det.Username
-						a.formPassword = det.Password
-						if a.formTitle == "" {
-							a.formTitle = det.Title
-						}
-						a.formError = ""
-						a.publishUI(changeModal)
-					})
+					OnClick(func() { a.convertAddFormToXtream(f.url.Peek()) })
 			}
 			ui.Show(detectionShown(source.URLKindXtreamList), func() {
 				layout.Block(layout.BlockProps{Variant: layout.BlockFilled}).
@@ -5229,6 +5302,13 @@ func (a *app) submitStalkerConfig() {
 	}()
 }
 
+// editConfigTypeKey keys the Edit Config form's type-dependent subtrees: the
+// edited config's type and whether it can refresh.
+type editConfigTypeKey struct {
+	typ        model.ConfigType
+	canRefresh bool
+}
+
 func (a *app) renderEditConfigFormBody(w *windowSignals, f *modalFormSignals, inWindow bool) {
 	tr := trFunc(w)
 	langNow := func(key string) string { return i18n.TForLang(w.appearance.resolvedLang.Peek(), key) }
@@ -5237,7 +5317,9 @@ func (a *app) renderEditConfigFormBody(w *windowSignals, f *modalFormSignals, in
 	if !inWindow {
 		ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8), s.Padding(0, 0, 4, 0)).Children(func() {
 			ui.Text(tr("修改配置")).Style(s.FontSize(15), s.FontWeight(600), a9HeadingTextStyle(), s.SingleLine(true))
-			lobeTag(func() string { return a.editConfigTypeTag() }, "", display.TagFilled).Style(s.NoShrink(true))
+			lobeTag(func() string {
+				return editConfigTypeTag(f.cfgType.Get(), w.appearance.resolvedLang.Get())
+			}, "", display.TagFilled).Style(s.NoShrink(true))
 			ui.Spacer()
 		})
 	}
@@ -5299,9 +5381,13 @@ func (a *app) renderEditConfigFormBody(w *windowSignals, f *modalFormSignals, in
 		}
 		return ""
 	}
-	isStalker := f.cfgType.Peek() == model.ConfigTypeStalker
-	canRefresh := f.cfgCanRefresh.Peek()
-	isMerge := f.cfgType.Peek() == model.ConfigTypeMerge
+	// The type-dependent switches and advanced section used to freeze the type
+	// the form was first built with. Switching to another config while the form
+	// stays open (or a live projection changing cfgCanRefresh) must rebuild them,
+	// so they are keyed on the form's type signals rather than read once.
+	editTypeKey := func() editConfigTypeKey {
+		return editConfigTypeKey{typ: f.cfgType.Get(), canRefresh: f.cfgCanRefresh.Get()}
+	}
 
 	a.renderConfigFormShellWithAlert(w, f, "ecfg-scroll", inWindow, banner, func() {
 		ui.Column().Style(s.Width(s.Fill), s.Gap(14)).Disabled(f.cfgBusy).Children(func() {
@@ -5378,11 +5464,17 @@ func (a *app) renderEditConfigFormBody(w *windowSignals, f *modalFormSignals, in
 				})
 			}, func() {
 				ui.Column().Style(s.Width(s.Fill)).Children(func() {
-					a.renderConfigDisplaySwitches(w, f, "ecfg", canRefresh, !isStalker, !isStalker, staticBool(false))
+					ui.DynamicOn(editTypeKey, func(key editConfigTypeKey) {
+						isStalker := key.typ == model.ConfigTypeStalker
+						a.renderConfigDisplaySwitches(w, f, "ecfg", key.canRefresh, !isStalker, !isStalker, staticBool(false))
+					})
 				})
 			})
-			a.renderConfigAdvancedSection(w, f, "ecfg", f.advancedOpen,
-				!isMerge, !isMerge, staticBool(false), true)
+			ui.DynamicOn(editTypeKey, func(key editConfigTypeKey) {
+				isMerge := key.typ == model.ConfigTypeMerge
+				a.renderConfigAdvancedSection(w, f, "ecfg", f.advancedOpen,
+					!isMerge, !isMerge, staticBool(false), true)
+			})
 		})
 	}, func() {
 		action.Button(tr("取消"), action.ButtonProps{Variant: action.Default}).OnClick(a.closeEditConfigModal)
@@ -6036,7 +6128,7 @@ func (a *app) saveEditedStalkerConnectionAsync(cur, meta *model.Config, andRefre
 	edit := stalkerConnectionEdit{id: id, selected: cur.Selected, origin: origin, hasOrigin: hasOrigin, meta: meta}
 	st := a.store
 	epoch := a.storeEpoch.Load()
-	if !a.beginModalWrite(modalWriteEditConfig, formGen) {
+	if !a.beginModalWriteForConfig(id, formGen) {
 		return
 	}
 	if !a.beginStoreWrite() {
