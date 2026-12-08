@@ -1206,9 +1206,9 @@ func TestPreOpenRetiredUnfinishedProbeDoesNotStallPlainGETAndMarksCompletedInval
 		t.Fatalf("retired probe regressed to seq 1:\n%s", probeBody)
 	}
 
-	// Also verify completed-entry invalidation: if a probe finishes BEFORE directive
-	// retirement, retiring the token marks both the entry and token invalidated so
-	// a handler holding the completed entry never serves seq 1.
+	// Also verify linearizability of probe writes vs directive retirement:
+	// (a) an already-begun probe write completes before retirePreOpenManifestForDirective returns;
+	// (b) once retired, tryBeginPreOpenProbeWrite refuses the completed entry.
 	tok := "tok-completed"
 	doneEntry := &preOpenCachedResponse{ready: make(chan struct{}), finished: true, body: []byte("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n")}
 	close(doneEntry.ready)
@@ -1218,9 +1218,33 @@ func TestPreOpenRetiredUnfinishedProbeDoesNotStallPlainGETAndMarksCompletedInval
 	}
 	sess.preOpenCache[tok] = doneEntry
 	sess.mu.Unlock()
-	sess.retirePreOpenManifestForDirective(tok)
-	if !sess.isPreOpenManifestInvalidated(tok, doneEntry) {
-		t.Fatal("completed probe entry was not marked invalidated after directive retirement")
+
+	finishWrite, ok := sess.tryBeginPreOpenProbeWrite(tok, doneEntry)
+	if !ok {
+		t.Fatal("expected tryBeginPreOpenProbeWrite to succeed before retirement")
+	}
+	retireDone := make(chan struct{})
+	go func() {
+		sess.retirePreOpenManifestForDirective(t.Context(), tok)
+		close(retireDone)
+	}()
+	// Wait until the token is marked retired while our write is still in progress.
+	for !sess.isPreOpenManifestRetired(tok) {
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case <-retireDone:
+		t.Fatal("retirePreOpenManifestForDirective returned while an in-progress probe write was still active")
+	default:
+	}
+	finishWrite()
+	select {
+	case <-retireDone:
+	case <-time.After(time.Second):
+		t.Fatal("retirePreOpenManifestForDirective did not unblock after probe write finished")
+	}
+	if _, ok := sess.tryBeginPreOpenProbeWrite(tok, doneEntry); ok {
+		t.Fatal("completed probe entry was still allowed to write after directive retirement")
 	}
 }
 

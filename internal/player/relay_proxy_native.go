@@ -642,7 +642,7 @@ func (s *Session) claimPreOpenInFlight(tok string, query url.Values, rawQuery st
 	return entry, true
 }
 
-func (s *Session) retirePreOpenManifestForDirective(tok string) {
+func (s *Session) retirePreOpenManifestForDirective(ctx context.Context, tok string) {
 	if s == nil || tok == "" {
 		return
 	}
@@ -657,7 +657,18 @@ func (s *Session) retirePreOpenManifestForDirective(tok string) {
 			delete(s.preOpenCache, tok)
 		}
 	}
+	waitCh := s.preOpenManifestWriterCh[tok]
 	s.mu.Unlock()
+	if waitCh != nil {
+		if ctx == nil {
+			<-waitCh
+			return
+		}
+		select {
+		case <-waitCh:
+		case <-ctx.Done():
+		}
+	}
 }
 
 func (s *Session) retirePreOpenManifestCached(tok string) {
@@ -674,15 +685,54 @@ func (s *Session) retirePreOpenManifestCached(tok string) {
 	s.mu.Unlock()
 }
 
-func (s *Session) isPreOpenManifestInvalidated(tok string, c *preOpenCachedResponse) bool {
+func (s *Session) acquirePreOpenManifestWriterLocked(tok string) func() {
+	if s.preOpenManifestWriters == nil {
+		s.preOpenManifestWriters = make(map[string]int, 2)
+		s.preOpenManifestWriterCh = make(map[string]chan struct{}, 2)
+	}
+	if s.preOpenManifestWriters[tok] == 0 {
+		s.preOpenManifestWriterCh[tok] = make(chan struct{})
+	}
+	s.preOpenManifestWriters[tok]++
+	return func() {
+		s.mu.Lock()
+		if n := s.preOpenManifestWriters[tok] - 1; n <= 0 {
+			delete(s.preOpenManifestWriters, tok)
+			if ch := s.preOpenManifestWriterCh[tok]; ch != nil {
+				close(ch)
+				delete(s.preOpenManifestWriterCh, tok)
+			}
+		} else {
+			s.preOpenManifestWriters[tok] = n
+		}
+		s.mu.Unlock()
+	}
+}
+
+// tryBeginPreOpenProbeWrite linearizes writing a buffered manifest probe result
+// against retirePreOpenManifestForDirective so a probe cannot check !retired,
+// pause, and then write sequence 1 after an LL-HLS directive has returned sequence 2.
+func (s *Session) tryBeginPreOpenProbeWrite(tok string, c *preOpenCachedResponse) (func(), bool) {
 	if s == nil || c == nil {
-		return false
+		return nil, false
 	}
 	s.mu.Lock()
+	if !c.finished {
+		s.mu.Unlock()
+		return nil, false
+	}
+	if c.isParked {
+		s.mu.Unlock()
+		return func() {}, true
+	}
 	_, retired := s.preOpenManifestRetired[tok]
-	invalidated := c.finished && !c.isParked && (c.invalidatedByDirective || retired)
+	if c.invalidatedByDirective || retired {
+		s.mu.Unlock()
+		return nil, false
+	}
+	done := s.acquirePreOpenManifestWriterLocked(tok)
 	s.mu.Unlock()
-	return invalidated
+	return done, true
 }
 
 func (s *Session) peekPreOpenCached(tok string) *preOpenCachedResponse {
@@ -861,11 +911,11 @@ func (s *Session) servePreOpenCached(w http.ResponseWriter, req *http.Request, t
 		if _, _, hasEnd, ok := parsePreOpenByteRange(rng); ok && hasEnd {
 			isBoundedProbeRange = true
 		}
-		var allowed bool
+		var finishWrite func()
 		s.mu.Lock()
 		_, retired := s.preOpenManifestRetired[tok]
 		if s.preOpenCache != nil && s.preOpenCache[tok] == cached && !cached.invalidatedByDirective && !retired {
-			allowed = true
+			finishWrite = s.acquirePreOpenManifestWriterLocked(tok)
 			if isBoundedProbeRange && cached.manifestUse == 0 {
 				cached.manifestUse++
 			} else {
@@ -873,9 +923,10 @@ func (s *Session) servePreOpenCached(w http.ResponseWriter, req *http.Request, t
 			}
 		}
 		s.mu.Unlock()
-		if !allowed {
+		if finishWrite == nil {
 			return false
 		}
+		defer finishWrite()
 		for k, vals := range cached.header {
 			for _, v := range vals {
 				w.Header().Add(k, v)

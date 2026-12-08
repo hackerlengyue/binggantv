@@ -308,9 +308,11 @@ type Session struct {
 	// a probe timeout does not cancel a slow single-use upstream fetch, and
 	// playback can take over or replay the exact same upstream response
 	// (including startup Range requests).
-	preOpenProbeActive     bool
-	preOpenCache           map[string]*preOpenCachedResponse
-	preOpenManifestRetired map[string]struct{}
+	preOpenProbeActive      bool
+	preOpenCache            map[string]*preOpenCachedResponse
+	preOpenManifestRetired  map[string]struct{}
+	preOpenManifestWriters  map[string]int
+	preOpenManifestWriterCh map[string]chan struct{}
 	stopped           bool
 	stopDone          chan struct{} // closed after the caller that claimed Stop finishes teardown
 	hasKnownLength    bool
@@ -4959,13 +4961,17 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 			if isOwner || inFlight.matchesRequestQuery(query, req.URL.RawQuery) {
 				select {
 				case <-inFlight.ready:
-					if sess.isPreOpenManifestInvalidated(tok, inFlight) {
-						// A concurrent LL-HLS delivery directive already returned a newer
-						// playlist while this probe was in flight or completing; fall through
-						// to fetch fresh instead of regressing to the stale probed sequence.
+					finishWrite, ok := sess.tryBeginPreOpenProbeWrite(tok, inFlight)
+					if !ok {
+						// A concurrent LL-HLS delivery directive already retired this token
+						// before we committed the probe write; fall through to fetch fresh
+						// instead of regressing to the stale probed sequence.
 						break
 					}
-					sess.writePreOpenProbeResult(w, inFlight)
+					func() {
+						defer finishWrite()
+						sess.writePreOpenProbeResult(w, inFlight)
+					}()
 					return
 				case <-req.Context().Done():
 					// Probe timed out (e.g. 1.5s). Release the probe handler while the
@@ -4979,7 +4985,7 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 	}
 	if !dashScoped && !headOnly && req.Method == http.MethodGet {
 		if hasDeliveryDirectives {
-			sess.retirePreOpenManifestForDirective(tok)
+			sess.retirePreOpenManifestForDirective(req.Context(), tok)
 		} else if entry := sess.peekPreOpenCached(tok); entry != nil {
 			if !entry.matchesRequestQuery(query, req.URL.RawQuery) {
 				sess.retirePreOpenManifestCached(tok)
