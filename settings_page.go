@@ -44,6 +44,7 @@ import (
 	"binggantv/internal/i18n"
 	"binggantv/internal/model"
 	"binggantv/internal/netx"
+	"binggantv/internal/parser/m3u"
 	"binggantv/internal/player"
 	"binggantv/internal/preview"
 	"binggantv/internal/source"
@@ -2967,8 +2968,17 @@ type settingsState struct {
 	lastSettings uiSettings
 	lastEPG      [4]string
 	lastEPGReset uint64
-	lastASRRev   uint64
-	suppressOps  bool
+	// lastDraftReset / lastCategoryID / lastProxyAddr / lastTranslator track the
+	// committed values behind the validated text drafts: project() only rewrites
+	// a draft when the committed setting actually moved (or a reset/restore or
+	// category switch retired it), so unrelated player/settings UI ticks never
+	// clobber an invalid draft the user is still editing.
+	lastDraftReset uint64
+	lastCategoryID string
+	lastProxyAddr  string
+	lastTranslator [3]string
+	lastASRRev     uint64
+	suppressOps    bool
 
 	// 导航
 	categoryID *ui.Signal[string]
@@ -3201,9 +3211,13 @@ func newSettingsState(a *app, w *windowSignals) *settingsState {
 		w:      w,
 		probes: probes,
 
-		lastSettings: s,
-		lastEPG:      settingsEPGURLs(s),
-		lastEPGReset: settingsEPGURLResetGen(a),
+		lastSettings:   s,
+		lastEPG:        settingsEPGURLs(s),
+		lastEPGReset:   settingsEPGURLResetGen(a),
+		lastDraftReset: settingsEPGURLResetGen(a),
+		lastCategoryID: a.settingsCategoryID,
+		lastProxyAddr:  s.customProxyAddr,
+		lastTranslator: settingsTranslatorURLs(s),
 
 		categoryID: w.settings.categoryID,
 		subSheet:   w.settings.subSheet,
@@ -3395,7 +3409,9 @@ func (st *settingsState) tr(key string) func() string {
 // builds; components that must follow a live language change are rebuilt by the
 // window's language DynamicOn.
 func (st *settingsState) trs(key string) string {
-	return i18n.TForLang(i18n.ResolveLanguage(st.w.appearance.language.Peek()), key)
+	// The resolved language follows a live OS locale switch under 跟随系统;
+	// the stored setting does not change then.
+	return i18n.TForLang(st.w.appearance.resolvedLang.Peek(), key)
 }
 
 // sheetWidth fits a sheet's desired width inside the Settings window with a
@@ -3559,12 +3575,13 @@ func (a *app) bindSettingsWindowSidebarShortcut(st *settingsState) {
 	})
 }
 
-// selectCategory switches the Settings rail selection.
+// selectCategory switches the Settings rail selection. It always retires a
+// key-capture recorder or its banners, even when the clicked category is the
+// one already selected: clicking anywhere in the rail must end recording
+// instead of leaving every shortcut disabled behind a zombie capture.
 func (st *settingsState) selectCategory(id string) {
 	a := st.a
-	if a.settingsCategoryID != id {
-		a.clearShortcutSettingsUIState()
-	}
+	a.clearShortcutSettingsUIState()
 	a.settingsCategoryID = id
 	a.settingsSubSheet = ""
 	st.categoryID.Set(id)
@@ -3684,10 +3701,20 @@ func (st *settingsState) project() {
 	st.optimizeMulticast.Set(s.optimizeMulticast)
 	st.uaPreview.Set(a.uaPreviewResult)
 
+	// A reset/restore epoch or a category switch retires an uncommitted draft;
+	// an unrelated UI publication does not, or typing an invalid address would
+	// be overwritten by the last saved one mid-edit.
+	resetGen := settingsEPGURLResetGen(a)
+	draftReset := resetGen != st.lastDraftReset
+	st.lastDraftReset = resetGen
+	if cat := st.categoryID.Peek(); cat != st.lastCategoryID {
+		st.lastCategoryID = cat
+		draftReset = true
+	}
 	st.selectProxyID.Set(s.selectProxyID)
 	st.useCustomProxy.Set(s.useCustomProxy)
 	st.customProxyType.Set(s.customProxyType)
-	st.customProxyAddr.Set(s.customProxyAddr)
+	st.syncValidatedDraft(st.customProxyAddr, &st.lastProxyAddr, s.customProxyAddr, draftReset)
 	st.proxyFormName.Set(a.proxyFormName)
 	st.proxyFormHost.Set(a.proxyFormHost)
 	st.proxyFormPort.Set(a.proxyFormPort)
@@ -3744,14 +3771,15 @@ func (st *settingsState) project() {
 	st.subGoogleKey.Set(s.subGoogleKey)
 	st.subDeepLCustom.Set(s.subDeepLCustom)
 	st.subDeepLKey.Set(s.subDeepLKey)
-	st.subDeepLEndpoint.Set(s.subDeepLEndpoint)
+	translators := settingsTranslatorURLs(s)
+	st.syncValidatedDraft(st.subDeepLEndpoint, &st.lastTranslator[0], translators[0], draftReset)
 	st.subTencentID.Set(s.subTencentID)
 	st.subTencentKey.Set(s.subTencentKey)
 	st.subTencentRegion.Set(s.subTencentRegion)
 	st.subMTranCustom.Set(s.subMTranCustom)
-	st.subMTranURL.Set(s.subMTranURL)
+	st.syncValidatedDraft(st.subMTranURL, &st.lastTranslator[1], translators[1], draftReset)
 	st.subMTranKey.Set(s.subMTranKey)
-	st.subLLMBaseURL.Set(s.subLLMBaseURL)
+	st.syncValidatedDraft(st.subLLMBaseURL, &st.lastTranslator[2], translators[2], draftReset)
 	st.subLLMKey.Set(s.subLLMKey)
 	st.subLLMModel.Set(s.subLLMModel)
 	st.subLLMEnableCtx.Set(s.subLLMEnableCtx)
@@ -3829,6 +3857,18 @@ func (st *settingsState) project() {
 			st.bumpOps()
 		}
 	}
+}
+
+// syncValidatedDraft mirrors a committed value into its validated text draft.
+// A draft that still belongs to the committed value (or one the user has since
+// edited into an invalid state) is left alone unless force retires it, so
+// unrelated UI ticks cannot overwrite an in-progress edit.
+func (st *settingsState) syncValidatedDraft(draft *ui.Signal[string], last *string, committed string, force bool) {
+	if !force && *last == committed {
+		return
+	}
+	*last = committed
+	draft.Set(committed)
 }
 
 // bumpOps announces that an external source a derived row reads has changed.
@@ -4181,7 +4221,7 @@ func settingsTitleBarHeight(w *windowSignals) float32 {
 func (a *app) buildSettingsWindow(st *settingsState) {
 	w := st.w
 	c := ui.Current()
-	dir := lobeLangDirection(w.appearance.language.Peek())
+	dir := lobeLangDirection(string(w.appearance.resolvedLang.Peek()))
 	tr := st.tr
 
 	vibrant := func() bool {
@@ -5129,6 +5169,10 @@ func (a *app) performResetSettings() {
 		return
 	}
 	defer finish()
+	// A debounced WebDAV field edit holds the newest device-local connection.
+	// Commit it before the reset reloads that connection, or the reload can read
+	// the stale stored copy while the pending timer later writes the new one.
+	a.flushPendingWebDAVLocalPersist()
 	// Cancel any pending debounced UI-state write before deleting kvKeyUIState so a
 	// 300ms timer cannot re-write pre-reset preferences right after the delete.
 	a.cancelUIStatePersist()
@@ -5179,6 +5223,10 @@ func (a *app) performResetSettings() {
 	// The reset can change the ASR model, language, display mode and punctuation under a
 	// running live subtitle session: stop it instead of letting it run stale (Codex #2 P0-5).
 	a.resetSubtitlePipelines()
+	// Transient detection/translation verdicts describe the preferences that were just
+	// replaced; they must not survive the reset and reappear as stale feedback.
+	a.uaPreviewResult = ""
+	a.playerExtra().subTransError = ""
 	if a.uaSession != nil {
 		a.uaSession.Reset()
 	}
@@ -5341,6 +5389,10 @@ func (a *app) reconcileRestoredModalState(mode store.BackupRestoreMode, sel stor
 	extra := a.pagesExtra()
 	// Close the share-link modal so pre-restore credentials or targets never linger.
 	a.closeShareLinkModal()
+	// The Share Link dismiss must not retire an incoming deep-link play
+	// confirmation, so this restore path cancels it explicitly: the pending
+	// link was built against the pre-restore snapshot.
+	a.cancelDeepLinkPlay()
 	// Confirmations and popovers were built against the pre-restore snapshot.
 	a.channelMenuOpenKey = ""
 	a.deleteConfirmOpen = false
@@ -5792,6 +5844,10 @@ func (a *app) importBackupFromPathWithSelection(path string, mode store.BackupRe
 	if err != nil {
 		return err
 	}
+	// The restore below reloads the device-local WebDAV connection. Commit a
+	// pending debounced edit first so that reload cannot resurrect the stale
+	// stored copy while the timer later writes the newer one.
+	a.flushPendingWebDAVLocalPersist()
 	a.suspendUIStatePersist()
 	a.storeRestorePending.Store(true)
 	summary, err := a.restoreBackupWithSelection(a.store, raw, mode, sel)
@@ -6163,6 +6219,11 @@ func (a *app) finalizeRestoredCheckpoints() {
 }
 
 func (a *app) importBackupFromPathAsync(st *store.Store, path string, mode store.BackupRestoreMode, lang string, sel store.BackupSelection) {
+	// The restored state reloads the device-local WebDAV connection on the UI
+	// thread. Commit a pending debounced edit here, before the worker starts, or
+	// that reload can read the stale stored copy while the timer later writes
+	// the newer one (the same race the synchronous import path already avoids).
+	a.flushPendingWebDAVLocalPersist()
 	go func() {
 		accepted, summary, readErr, importErr := a.runTrackedBackupImportWithSelection(st, path, mode, sel)
 		if !accepted {
@@ -6788,7 +6849,7 @@ func (a *app) renderAPTVSettingsGeneral(st *settingsState) {
 // local backup so the store is exported/imported by one operation at a time.
 func (a *app) renderAPTVSettingsWebDAV(st *settingsState) {
 	tr := st.tr
-	lang := i18n.ResolveLanguage(st.w.appearance.language.Peek())
+	lang := st.w.appearance.resolvedLang.Peek()
 	busy := func() bool {
 		return st.w.settings.backupBusy.Get() || st.w.settings.webdavTestBusy.Get()
 	}
@@ -7584,6 +7645,321 @@ func validateOptionalEPGURL(raw string) string {
 
 func settingsEPGURLs(s uiSettings) [4]string {
 	return [4]string{s.epgDefaultURL, s.epgBackupURL1, s.epgBackupURL2, s.epgBackupURL3}
+}
+
+func settingsTranslatorURLs(s uiSettings) [3]string {
+	return [3]string{s.subDeepLEndpoint, s.subMTranURL, s.subLLMBaseURL}
+}
+
+// settingsFieldHasControlChars mirrors internal/store's backup scan: any ASCII
+// control byte or Unicode control rune blocks export/restore.
+func settingsFieldHasControlChars(s string) bool {
+	return strings.ContainsFunc(s, func(r rune) bool {
+		return r < 0x20 || r == 0x7f || unicode.IsControl(r)
+	})
+}
+
+// settingsFieldForbiddenURLScheme mirrors the schemes internal/store refuses in
+// every stored egress field.
+func settingsFieldForbiddenURLScheme(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	for _, prefix := range []string{"file:", "javascript:", "vbscript:", "data:", "blob:"} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// settingsFieldPathTraversal mirrors internal/store's parent-segment scan.
+func settingsFieldPathTraversal(path string) bool {
+	for part := range strings.FieldsFuncSeq(path, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if part == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// settingsTranslatorURLError validates one translation endpoint draft with the
+// same rules backup restore applies to subDeepLEndpoint, subMTranURL and
+// subLLMBaseURL: empty clears, non-empty must be an absolute http(s) URL with a
+// hostname, no backslashes, no raw or percent-decoded control characters and no
+// traversing path — and never embedded credentials. A draft that fails here
+// must stay out of ui_state_v1 or the user's next local/WebDAV backup would be
+// rejected on restore.
+func settingsTranslatorURLError(raw string) string {
+	const invalid = "请输入有效的 http:// 或 https:// 地址"
+	// backup restore rejects any ui_state_v1 string member above
+	// store.MaxBackupStringLen bytes before it even looks at the URL, so a
+	// longer draft must never be committed either.
+	if len(raw) > store.MaxBackupStringLen {
+		return fmt.Sprintf("翻译服务地址过长（最大 %d 字节）", store.MaxBackupStringLen)
+	}
+	if settingsFieldHasControlChars(raw) {
+		return invalid
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if settingsFieldForbiddenURLScheme(trimmed) {
+		return invalid
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return invalid
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return invalid
+	}
+	if strings.TrimSpace(u.Hostname()) == "" {
+		return invalid
+	}
+	if u.User != nil {
+		return "翻译服务地址不能包含用户名或口令"
+	}
+	if strings.ContainsRune(trimmed, '\\') || settingsFieldHasControlChars(u.Path) ||
+		settingsFieldPathTraversal(u.Path) || !m3u.IsValidHTTPURL(trimmed) {
+		return invalid
+	}
+	return ""
+}
+
+// settingsProxyDNSNameValid mirrors internal/store.validateUserProxyDNSName.
+func settingsProxyDNSNameValid(host string) bool {
+	trimmed := strings.TrimSuffix(host, ".")
+	if trimmed == "" || len(trimmed) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(trimmed, ".") {
+		if label == "" {
+			return false
+		}
+		if strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-") {
+			return false
+		}
+		isASCII := true
+		for _, r := range label {
+			if r <= 0x7f {
+				if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_') {
+					return false
+				}
+			} else {
+				isASCII = false
+				if !(unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r)) {
+					return false
+				}
+			}
+		}
+		if isASCII && len(label) > 63 {
+			return false
+		}
+	}
+	return true
+}
+
+// settingsProxyHostValid mirrors internal/store.validateCanonicalUserProxyHost
+// for the hostname net/url hands back. ui_state_v1's customProxyAddr is checked
+// with stricter DNS rules than the Add/Edit proxy form, so the Settings input
+// must match those here to keep every committed address backup-safe.
+func settingsProxyHostValid(host string) bool {
+	for _, r := range host {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			return false
+		}
+	}
+	trimmed := strings.Trim(host, " ")
+	if trimmed == "" {
+		return false
+	}
+	hasOpen := strings.HasPrefix(trimmed, "[")
+	hasClose := strings.HasSuffix(trimmed, "]")
+	if hasOpen != hasClose {
+		return false
+	}
+	bracketed := hasOpen && hasClose
+	unwrapped := trimmed
+	if bracketed {
+		unwrapped = trimmed[1 : len(trimmed)-1]
+		if unwrapped == "" {
+			return false
+		}
+	}
+	if strings.ContainsAny(unwrapped, "[]") {
+		return false
+	}
+	if strings.Contains(unwrapped, "://") || strings.ContainsAny(unwrapped, "/\\?#@<>\"`{}|^") {
+		return false
+	}
+	for _, r := range unwrapped {
+		if unicode.IsSpace(r) {
+			return false
+		}
+	}
+	if bracketed || strings.Contains(unwrapped, ":") {
+		addr, err := netip.ParseAddr(unwrapped)
+		if err != nil || !addr.Is6() {
+			return false
+		}
+		if z := addr.Zone(); strings.ContainsAny(z, ":%") {
+			return false
+		}
+		return true
+	}
+	if strings.Contains(unwrapped, "%") {
+		return false
+	}
+	if addr, err := netip.ParseAddr(unwrapped); err == nil && addr.Is4() {
+		return true
+	}
+	return settingsProxyDNSNameValid(unwrapped)
+}
+
+// settingsProxyAddrBackupError mirrors internal/store.validateBackupProxyAddr
+// so a customProxyAddr that Settings persists always survives backup export and
+// restore. It accepts a bare host:port or a full http/https/socks5(h) URL.
+func settingsProxyAddrBackupError(raw string) string {
+	// backup restore rejects any ui_state_v1 string member above
+	// store.MaxBackupStringLen bytes before it validates the address, so an
+	// oversized draft (a huge IPv6 zone, say) must never be committed.
+	if len(raw) > store.MaxBackupStringLen {
+		return fmt.Sprintf("代理地址过长（最大 %d 字节）", store.MaxBackupStringLen)
+	}
+	addr := strings.TrimSpace(raw)
+	if settingsFieldHasControlChars(raw) {
+		return "代理地址包含控制字符"
+	}
+	if addr == "" {
+		return ""
+	}
+	if strings.ContainsAny(addr, " \t\r\n") {
+		return "代理地址不能包含空白字符"
+	}
+	if settingsFieldForbiddenURLScheme(addr) {
+		return "代理地址使用了不支持的 URL 协议"
+	}
+	full := addr
+	hostPort := addr
+	if idx := strings.Index(addr, "://"); idx >= 0 {
+		switch strings.ToLower(addr[:idx]) {
+		case "http", "https", "socks5", "socks5h":
+		default:
+			return "代理地址使用了不支持的代理协议"
+		}
+		hostPort = addr[idx+3:]
+	} else {
+		full = "http://" + addr
+	}
+	// A single root slash is legal and dropped when dialing; any other path,
+	// query or fragment would be silently dropped by the proxy dialer.
+	if strings.HasSuffix(hostPort, "/") {
+		hostPort = strings.TrimSuffix(hostPort, "/")
+		full = strings.TrimSuffix(full, "/")
+	}
+	if strings.ContainsAny(hostPort, "/?#") {
+		return "代理地址只能包含主机与端口"
+	}
+	// Credentials belong in the named-proxy table; an embedded pair would reach
+	// the dialer unseen and break backups.
+	if strings.ContainsRune(hostPort, '@') {
+		return "代理地址不能包含用户名或口令"
+	}
+	u, err := url.Parse(full)
+	if err != nil {
+		if strings.Contains(err.Error(), "invalid port") {
+			return "代理端口无效"
+		}
+		return "代理主机无效"
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return "代理端口无效"
+	}
+	if u.Host == "" || u.Hostname() == "" ||
+		u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+		return "代理主机无效"
+	}
+	if u.User != nil {
+		return "代理地址不能包含用户名或口令"
+	}
+	if !settingsProxyHostValid(u.Hostname()) {
+		return "代理主机无效"
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n <= 0 || n > 65535 || strconv.Itoa(n) != port {
+			return "代理端口无效"
+		}
+	}
+	return ""
+}
+
+// settingsProxyAddrDraftError is the commit gate for the custom proxy address
+// draft. Empty is legal so clearing persists cleanly; anything else must be a
+// backup-safe address that the runtime dialer also accepts with the selected
+// proxy type.
+func settingsProxyAddrDraftError(proxyType, raw string) string {
+	if msg := settingsProxyAddrBackupError(raw); msg != "" {
+		return msg
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if _, err := source.ParseProxyURL(proxyType, trimmed); err != nil {
+		return err.Error()
+	}
+	return ""
+}
+
+// settingsProxyAddrUIError adds the "enabled but empty" hint the input shows.
+// It never blocks clearing: the draft gate above treats empty as legal.
+func settingsProxyAddrUIError(proxyType, raw string) string {
+	if msg := settingsProxyAddrDraftError(proxyType, raw); msg != "" {
+		return msg
+	}
+	if strings.TrimSpace(raw) == "" {
+		if _, err := source.ParseProxyURL(proxyType, raw); err != nil {
+			return err.Error()
+		}
+	}
+	return ""
+}
+
+// applyCustomProxyAddrDraft commits the address input only when it is valid;
+// invalid in-progress typing stays in the draft and never poisons ui_state_v1.
+// The gate validates the raw draft, exactly like the field's inline error, so a
+// value the input marks invalid (a leading tab or a trailing NEL, say) can never
+// be trimmed into a silent commit. Only the plain whitespace trim applied to a
+// value that passed is stored.
+func (st *settingsState) applyCustomProxyAddrDraft() {
+	raw := st.customProxyAddr.Peek()
+	if settingsProxyAddrDraftError(st.customProxyType.Peek(), raw) != "" {
+		return
+	}
+	addr := strings.TrimSpace(raw)
+	a := st.a
+	prevType, prevAddr := a.settings.customProxyType, a.settings.customProxyAddr
+	a.settingsCommit(st, func() { a.settings.customProxyAddr = addr })
+	if prevType != a.settings.customProxyType || prevAddr != a.settings.customProxyAddr {
+		a.closePooledProxyClients(false)
+		a.syncManagedHTTPClient()
+		a.syncSubtitleTranslator()
+	}
+}
+
+// commitTranslatorEndpointDraft commits a translation endpoint input only when
+// it is valid; invalid in-progress typing stays in the draft and never poisons
+// ui_state_v1 or the next backup. The gate validates the raw draft, exactly
+// like the field's inline error, so a leading tab or a trailing control rune
+// the input marks invalid can never be trimmed into a silent commit.
+func (st *settingsState) commitTranslatorEndpointDraft(draft *ui.Signal[string], apply func(*uiSettings, string)) {
+	raw := draft.Peek()
+	if settingsTranslatorURLError(raw) != "" {
+		return
+	}
+	value := strings.TrimSpace(raw)
+	st.commitTranslator(func() { apply(&st.a.settings, value) })
 }
 
 func (a *app) cancelSettingsEPGReload() {
@@ -8577,10 +8953,7 @@ func (a *app) renderAPTVSettingsAdvanced(st *settingsState) {
 		})
 		ui.Show(func() bool { return st.useCustomProxy.Get() && st.selectProxyID.Get() == "" }, func() {
 			customProxyErr := func() string {
-				if _, err := source.ParseProxyURL(st.customProxyType.Get(), st.customProxyAddr.Get()); err != nil {
-					return err.Error()
-				}
-				return ""
+				return settingsProxyAddrUIError(st.customProxyType.Get(), st.customProxyAddr.Get())
 			}
 			ui.Column().Style(s.Width(s.Fill), s.Padding(0, 14, 12, 14), s.Gap(6)).Children(func() {
 				ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Align(s.Center)).Children(func() {
@@ -8599,13 +8972,9 @@ func (a *app) renderAPTVSettingsAdvanced(st *settingsState) {
 						})
 						in.Label(st.trs("代理地址"))
 						in.OnChange(func() {
-							prevType, prevAddr := a.settings.customProxyType, a.settings.customProxyAddr
-							a.settingsCommit(st, func() { a.settings.customProxyAddr = st.customProxyAddr.Peek() })
-							if prevType != a.settings.customProxyType || prevAddr != a.settings.customProxyAddr {
-								a.closePooledProxyClients(false)
-								a.syncManagedHTTPClient()
-								a.syncSubtitleTranslator()
-							}
+							// Only a valid address reaches the committed model; an
+							// invalid in-progress edit stays in the draft input.
+							st.applyCustomProxyAddrDraft()
 						})
 						in.Style(s.Width(s.Fill))
 					})
@@ -8906,6 +9275,33 @@ func (a *app) cancelASRModelDownload() {
 	}
 }
 
+// dedicatedSettingsWindow returns the live dedicated Settings window, if one
+// is open. Unlike settingsWindow it never falls back to the main window, which
+// exists for dialog parents but carries no Settings task.
+func (a *app) dedicatedSettingsWindow() *mygo.Window {
+	a.dispatchMu.RLock()
+	fn := a.settingsWinFn
+	a.dispatchMu.RUnlock()
+	if fn == nil {
+		return nil
+	}
+	if win := fn(); win != nil && !win.IsDestroyed() {
+		return win
+	}
+	return nil
+}
+
+// setSettingsWindowProgress applies taskbar/Dock progress for a Settings-window
+// task only while that window itself exists to carry it. Closing Settings
+// clears its progress; a later download tick must not re-light the app icon
+// through settingsWindow's main-window fallback.
+func (a *app) setSettingsWindowProgress(value float64, state mygo.ProgressState) {
+	if a.dedicatedSettingsWindow() == nil {
+		return
+	}
+	a.setWindowProgress(winScopeSettings, value, state)
+}
+
 func (a *app) downloadASRModelAsync(target subtitle.ASRModelSpec, force bool) {
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
 	if a.asrDownloading || a.asrDeleteRunning() || !a.hasDispatcher() {
@@ -8937,7 +9333,7 @@ func (a *app) downloadASRModelAsync(target subtitle.ASRModelSpec, force bool) {
 	}
 	asrDownloadCancels.Store(a, handle)
 	var offClose func()
-	if win := a.settingsWindow(); win != nil {
+	if win := a.dedicatedSettingsWindow(); win != nil {
 		var offMu sync.Mutex
 		var rawOff func()
 		offClose = sync.OnceFunc(func() {
@@ -9000,9 +9396,9 @@ func (a *app) downloadASRModelAsync(target subtitle.ASRModelSpec, force bool) {
 				a.asrDownloadMsg = msg
 				a.setASRDownloadProgress(pct, known)
 				if known {
-					a.setWindowProgress(winScopeSettings, float64(pct)/100, mygo.ProgressNormal)
+					a.setSettingsWindowProgress(float64(pct)/100, mygo.ProgressNormal)
 				} else {
-					a.setWindowProgress(winScopeSettings, 0, mygo.ProgressIndeterminate)
+					a.setSettingsWindowProgress(0, mygo.ProgressIndeterminate)
 				}
 			})
 		})
@@ -9647,94 +10043,110 @@ type settingsTabKey struct {
 
 func (a *app) renderAPTVSettingsShortcuts(st *settingsState) {
 	tr := st.tr
-	isRTL := i18n.IsRTL(i18n.ResolveLanguage(st.w.appearance.language.Peek()))
-	ui.DynamicOn(func() settingsShortcutKey {
-		return settingsShortcutKey{
-			Recording: st.w.appearance.shortcutRecordingID.Get(),
-			Epoch:     st.w.appearance.shortcutEpoch.Get(),
-		}
-	}, func(key settingsShortcutKey) {
-		reg := a.shortcutReg()
-		// Top description & global Reset-to-Defaults control.
-		ui.Row().Key("shortcuts-header").Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10), s.Wrap(true)).Children(func() {
-			ui.Text(tr("点击任意快捷键后按下新组合键，按 Esc 取消。")).
-				Style(s.FontSize(12.5), lobeDescriptionColor(), s.Grow(1), s.MinWidth(180))
-			action.Button(tr("恢复默认"), action.ButtonProps{
-				Variant: action.Default,
-				Size:    theme.Small,
-			}).Disabled(!reg.HasOverrides()).OnClick(func() {
-				a.resetAllShortcuts()
-				a.setNoticeFor(winScopeSettings, st.trs("已恢复默认快捷键"), false)
-			})
-		})
+	isRTL := i18n.IsRTL(st.w.appearance.resolvedLang.Peek())
+	reg := a.shortcutReg()
+	// The registry is read non-reactively; the shortcut epoch is the signal that
+	// marks a rebind. Reading it in each small reactive region refreshes exactly
+	// what that edit changed.
+	epoch := func() uint64 { return st.w.appearance.shortcutEpoch.Get() }
 
-		// Inline conflict banner with one-click replace ("替换原有绑定").
-		ui.Show(func() bool { return st.shortcutConflict.Get() != "" }, func() {
-			parts := strings.SplitN(st.shortcutConflict.Peek(), "\x00", 2)
-			conflictDisplay := parts[0]
-			existingName := ""
-			if len(parts) > 1 {
-				existingName = parts[1]
-			}
-			if isRTL && conflictDisplay != "" {
-				conflictDisplay = "⁦" + conflictDisplay + "⁩"
-			}
-			msg := fmt.Sprintf(st.trs("快捷键「%s」已被「%s」占用"), conflictDisplay, st.trs(existingName))
-			ui.Column().Key("shortcuts-conflict-banner").Style(s.Width(s.Fill), s.Padding(10, 12), s.Gap(8), s.Radius(8),
-				theme.Style(func(tk *theme.Tokens) s.Attr {
-					return s.Of(s.Background(tk.WarningBg), s.BorderWidth(1), s.BorderColor(tk.WarningBorder))
-				})).Children(func() {
-				ui.Text(msg).Style(s.FontSize(12.5), s.FontWeight(s.Medium), theme.Style(func(tk *theme.Tokens) s.Attr {
-					return s.TextColor(tk.WarningText)
-				}))
-				ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Wrap(true)).Children(func() {
-					action.Button(tr("替换原有绑定"), action.ButtonProps{
-						Variant: action.Primary,
-						Size:    theme.Small,
-					}).OnClick(func() {
-						a.confirmReplaceShortcutConflict()
-					})
-					action.Button(tr("取消"), action.ButtonProps{
-						Variant: action.Default,
-						Size:    theme.Small,
-					}).OnClick(func() {
-						a.clearShortcutSettingsUIState()
-					})
+	// Top description & global Reset-to-Defaults control.
+	ui.Row().Key("shortcuts-header").Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(10), s.Wrap(true)).Children(func() {
+		ui.Text(tr("点击任意快捷键后按下新组合键，按 Esc 取消。")).
+			Style(s.FontSize(12.5), lobeDescriptionColor(), s.Grow(1), s.MinWidth(180))
+		action.Button(tr("恢复默认"), action.ButtonProps{
+			Variant: action.Default,
+			Size:    theme.Small,
+		}).Disabled(func() bool {
+			_ = epoch()
+			return !a.shortcutReg().HasOverrides()
+		}).OnClick(func() {
+			a.resetAllShortcuts()
+			a.setNoticeFor(winScopeSettings, st.trs("已恢复默认快捷键"), false)
+		})
+	})
+
+	// Inline conflict banner with one-click replace ("替换原有绑定").
+	ui.Show(func() bool { return st.shortcutConflict.Get() != "" }, func() {
+		parts := strings.SplitN(st.shortcutConflict.Peek(), "\x00", 2)
+		conflictDisplay := parts[0]
+		existingName := ""
+		if len(parts) > 1 {
+			existingName = parts[1]
+		}
+		if isRTL && conflictDisplay != "" {
+			conflictDisplay = "⁦" + conflictDisplay + "⁩"
+		}
+		msg := fmt.Sprintf(st.trs("快捷键「%s」已被「%s」占用"), conflictDisplay, st.trs(existingName))
+		ui.Column().Key("shortcuts-conflict-banner").Style(s.Width(s.Fill), s.Padding(10, 12), s.Gap(8), s.Radius(8),
+			theme.Style(func(tk *theme.Tokens) s.Attr {
+				return s.Of(s.Background(tk.WarningBg), s.BorderWidth(1), s.BorderColor(tk.WarningBorder))
+			})).Children(func() {
+			ui.Text(msg).Style(s.FontSize(12.5), s.FontWeight(s.Medium), theme.Style(func(tk *theme.Tokens) s.Attr {
+				return s.TextColor(tk.WarningText)
+			}))
+			ui.Row().Style(s.Width(s.Fill), s.Gap(8), s.Wrap(true)).Children(func() {
+				action.Button(tr("替换原有绑定"), action.ButtonProps{
+					Variant: action.Primary,
+					Size:    theme.Small,
+				}).OnClick(func() {
+					a.confirmReplaceShortcutConflict()
+				})
+				action.Button(tr("取消"), action.ButtonProps{
+					Variant: action.Default,
+					Size:    theme.Small,
+				}).OnClick(func() {
+					a.clearShortcutSettingsUIState()
 				})
 			})
 		})
+	})
 
-		// Inline reserved-key validation banner.
-		ui.Show(func() bool { return st.shortcutError.Get() != "" }, func() {
-			feedback.Alert(func() string { return st.trs(st.shortcutError.Get()) }, feedback.AlertProps{Type: feedback.Error}).
-				Key("shortcuts-error-banner")
-		})
+	// Inline reserved-key validation banner.
+	ui.Show(func() bool { return st.shortcutError.Get() != "" }, func() {
+		feedback.Alert(func() string { return st.trs(st.shortcutError.Get()) }, feedback.AlertProps{Type: feedback.Error}).
+			Key("shortcuts-error-banner")
+	})
 
-		renderScopeGroup := func(groupKey, groupTitle string, scope ShortcutScope) {
-			actions := reg.Actions(scope)
-			lobeSettingsGroup(staticStr(groupTitle), func() {
-				for i, act := range actions {
-					actionID := act.ID
-					binding := reg.BindingFor(actionID)
-					overridden := reg.IsOverridden(actionID)
-					recording := key.Recording == actionID
-					if i > 0 {
-						layout.Divider(layout.DividerProps{})
-					}
-					ui.Row().Key("shortcut-row-"+actionID).Style(s.Width(s.Fill), s.Padding(7, 14), s.Align(s.Center), s.Gap(10), s.Wrap(true)).Children(func() {
-						ui.Row().Style(s.Grow(1), s.MinWidth(160), s.Align(s.Center), s.Gap(8)).Children(func() {
-							ui.Text(st.trs(act.Label)).Style(s.FontSize(13.5), s.FontWeight(s.Medium), lobeBodyColor(), s.SingleLine(true))
-							if overridden {
-								ui.Box().Style(s.Padding(1, 6), s.Radius(4), theme.Style(func(tk *theme.Tokens) s.Attr {
-									return s.Background(tk.PrimaryBg)
-								})).Children(func() {
-									ui.Text(tr("已自定义")).Style(s.FontSize(10.5), s.FontWeight(s.Medium),
-										theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.PrimaryText) }), s.SingleLine(true))
-								})
-							}
+	renderScopeGroup := func(groupKey, groupTitle string, scope ShortcutScope) {
+		actions := reg.Actions(scope)
+		lobeSettingsGroup(staticStr(groupTitle), func() {
+			for i, act := range actions {
+				actionID := act.ID
+				if i > 0 {
+					layout.Divider(layout.DividerProps{})
+				}
+				ui.Row().Key("shortcut-row-"+actionID).Style(s.Width(s.Fill), s.Padding(7, 14), s.Align(s.Center), s.Gap(10), s.Wrap(true)).Children(func() {
+					ui.Row().Style(s.Grow(1), s.MinWidth(160), s.Align(s.Center), s.Gap(8)).Children(func() {
+						ui.Text(st.trs(act.Label)).Style(s.FontSize(13.5), s.FontWeight(s.Medium), lobeBodyColor(), s.SingleLine(true))
+						ui.Show(func() bool {
+							_ = epoch()
+							return a.shortcutReg().IsOverridden(actionID)
+						}, func() {
+							ui.Box().Style(s.Padding(1, 6), s.Radius(4), theme.Style(func(tk *theme.Tokens) s.Attr {
+								return s.Background(tk.PrimaryBg)
+							})).Children(func() {
+								ui.Text(tr("已自定义")).Style(s.FontSize(10.5), s.FontWeight(s.Medium),
+									theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.PrimaryText) }), s.SingleLine(true))
+							})
 						})
-						ui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
-							if recording {
+					})
+					ui.Row().Style(s.Align(s.Center), s.Gap(6), s.NoShrink(true)).Children(func() {
+						// Only this row's badge remakes when its recorder or binding
+						// moves, so a blur-driven cancel never rebuilds the sibling
+						// buttons of the row the user is clicking. The epoch read is
+						// tracked so a registry change re-evaluates this key, but the
+						// epoch itself is not part of the key: a sibling row's blur
+						// bump must not remake this badge mid-click and swallow the
+						// pointer-up that would start its recorder.
+						ui.DynamicOn(func() settingsShortcutBadgeKey {
+							_ = st.w.appearance.shortcutEpoch.Get()
+							return settingsShortcutBadgeKey{
+								Recording: st.w.appearance.shortcutRecordingID.Get() == actionID,
+								Binding:   a.shortcutReg().BindingFor(actionID),
+							}
+						}, func(key settingsShortcutBadgeKey) {
+							if key.Recording {
 								rec := ui.Box()
 								rec.Key("shortcut-rec-" + actionID)
 								rec.Style(
@@ -9754,6 +10166,14 @@ func (a *app) renderAPTVSettingsShortcuts(st *settingsState) {
 								rec.Label(tr("请按下快捷键…"))
 								rec.Focusable()
 								rec.AutoFocus()
+								// Losing focus mid-window (another widget or blank space)
+								// must end the capture, or every shortcut stays disabled
+								// behind a recorder the user can no longer see.
+								rec.OnFocus(func(in bool) {
+									if !in && a.shortcutRecordingID == actionID {
+										a.clearShortcutSettingsUIState()
+									}
+								})
 								rec.OnKey(func(ev ui.KeyEvent) bool {
 									if a.settingsConfirmationOpen() {
 										return false
@@ -9782,7 +10202,7 @@ func (a *app) renderAPTVSettingsShortcuts(st *settingsState) {
 										theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.PrimaryText) }), s.SingleLine(true))
 								})
 							} else {
-								badgeLabel := binding.DisplayString()
+								badgeLabel := key.Binding.DisplayString()
 								if badgeLabel == "" {
 									badgeLabel = st.trs("未绑定")
 								} else if isRTL {
@@ -9795,29 +10215,35 @@ func (a *app) renderAPTVSettingsShortcuts(st *settingsState) {
 									a.startShortcutRecording(actionID)
 								})
 							}
-							action.Button(tr("清除"), action.ButtonProps{
+						})
+						action.Button(tr("清除"), action.ButtonProps{
+							Variant: action.Default,
+							Size:    theme.Small,
+						}).Disabled(func() bool {
+							_ = epoch()
+							return a.shortcutReg().BindingFor(actionID).IsEmpty()
+						}).OnClick(func() {
+							a.unbindShortcutAction(actionID)
+						})
+						ui.Show(func() bool {
+							_ = epoch()
+							return a.shortcutReg().IsOverridden(actionID)
+						}, func() {
+							action.Button(tr("恢复默认"), action.ButtonProps{
 								Variant: action.Default,
 								Size:    theme.Small,
-							}).Disabled(binding.IsEmpty()).OnClick(func() {
-								a.unbindShortcutAction(actionID)
+							}).OnClick(func() {
+								a.resetShortcutAction(actionID)
 							})
-							if overridden {
-								action.Button(tr("恢复默认"), action.ButtonProps{
-									Variant: action.Default,
-									Size:    theme.Small,
-								}).OnClick(func() {
-									a.resetShortcutAction(actionID)
-								})
-							}
 						})
 					})
-				}
-			})
-		}
+				})
+			}
+		})
+	}
 
-		renderScopeGroup("fs-shortcuts-main", st.trs("主窗口"), ScopeMain)
-		renderScopeGroup("fs-shortcuts-player", st.trs("播放器"), ScopePlayer)
-	})
+	renderScopeGroup("fs-shortcuts-main", st.trs("主窗口"), ScopeMain)
+	renderScopeGroup("fs-shortcuts-player", st.trs("播放器"), ScopePlayer)
 }
 
 func (a *app) renderSettingsTabbarSheet(st *settingsState) {
@@ -10277,7 +10703,7 @@ func (a *app) renderSettingsSubtitleStyleSheet(st *settingsState) {
 	// toggles the warning without remounting the sheet.
 	const previewMaxFont float64 = 44
 	original := "Breaking news live tonight"
-	if i18n.ResolveLanguage(st.w.appearance.language.Peek()) == i18n.LangEn {
+	if st.w.appearance.resolvedLang.Peek() == i18n.LangEn {
 		original = "今晚直播突发新闻"
 	}
 	ui.Column().Style(st.sheetWidthAttr(520), s.Gap(12)).Children(func() {
@@ -10551,13 +10977,23 @@ func (a *app) renderSettingsTranslatorSheet(st *settingsState) {
 								})
 								in.Style(s.Width(s.Fill))
 							})
-							ui.Field(st.trs("自定义端点（可选）"), func() {
-								in := lobeInput(st.subDeepLEndpoint, staticStr(st.trs("留空自动选择")), staticBool(false), staticBool(false))
+							endpointField := ui.Field(st.trs("自定义端点（可选）"), func() {
+								in := lobeInput(st.subDeepLEndpoint, staticStr(st.trs("留空自动选择")), staticBool(false), func() bool {
+									return settingsTranslatorURLError(st.subDeepLEndpoint.Get()) != ""
+								})
 								in.Label(st.trs("自定义端点（可选）"))
 								in.OnChange(func() {
-									st.commitTranslator(func() { a.settings.subDeepLEndpoint = st.subDeepLEndpoint.Peek() })
+									st.commitTranslatorEndpointDraft(st.subDeepLEndpoint, func(u *uiSettings, v string) {
+										u.subDeepLEndpoint = v
+									})
 								})
 								in.Style(s.Width(s.Fill))
+							})
+							endpointField.Error(func() string {
+								if msg := settingsTranslatorURLError(st.subDeepLEndpoint.Get()); msg != "" {
+									return st.trs(msg)
+								}
+								return ""
 							})
 						})
 						ui.Show(func() bool { return !st.subDeepLCustom.Get() }, func() {
@@ -10601,13 +11037,23 @@ func (a *app) renderSettingsTranslatorSheet(st *settingsState) {
 							})
 						})
 						ui.Show(func() bool { return st.subMTranCustom.Get() }, func() {
-							ui.Field(st.trs("服务器地址"), func() {
-								in := lobeInput(st.subMTranURL, staticStr("http://127.0.0.1:8989"), staticBool(false), staticBool(false))
+							mtranField := ui.Field(st.trs("服务器地址"), func() {
+								in := lobeInput(st.subMTranURL, staticStr("http://127.0.0.1:8989"), staticBool(false), func() bool {
+									return settingsTranslatorURLError(st.subMTranURL.Get()) != ""
+								})
 								in.Label(st.trs("服务器地址"))
 								in.OnChange(func() {
-									st.commitTranslator(func() { a.settings.subMTranURL = st.subMTranURL.Peek() })
+									st.commitTranslatorEndpointDraft(st.subMTranURL, func(u *uiSettings, v string) {
+										u.subMTranURL = v
+									})
 								})
 								in.Style(s.Width(s.Fill))
+							})
+							mtranField.Error(func() string {
+								if msg := settingsTranslatorURLError(st.subMTranURL.Get()); msg != "" {
+									return st.trs(msg)
+								}
+								return ""
 							})
 							ui.Field(st.trs("API Token（可选）"), func() {
 								in := lobePasswordInput(st.subMTranKey, staticStr(""), staticBool(false), staticBool(false))
@@ -10624,13 +11070,23 @@ func (a *app) renderSettingsTranslatorSheet(st *settingsState) {
 							})
 						})
 					case "LLM":
-						ui.Field(st.trs("OpenAI 兼容 Base URL"), func() {
-							in := lobeInput(st.subLLMBaseURL, staticStr("https://api.openai.com/v1"), staticBool(false), staticBool(false))
+						llmURLField := ui.Field(st.trs("OpenAI 兼容 Base URL"), func() {
+							in := lobeInput(st.subLLMBaseURL, staticStr("https://api.openai.com/v1"), staticBool(false), func() bool {
+								return settingsTranslatorURLError(st.subLLMBaseURL.Get()) != ""
+							})
 							in.Label(st.trs("OpenAI 兼容 Base URL"))
 							in.OnChange(func() {
-								st.commitTranslator(func() { a.settings.subLLMBaseURL = st.subLLMBaseURL.Peek() })
+								st.commitTranslatorEndpointDraft(st.subLLMBaseURL, func(u *uiSettings, v string) {
+									u.subLLMBaseURL = v
+								})
 							})
 							in.Style(s.Width(s.Fill))
+						})
+						llmURLField.Error(func() string {
+							if msg := settingsTranslatorURLError(st.subLLMBaseURL.Get()); msg != "" {
+								return st.trs(msg)
+							}
+							return ""
 						})
 						ui.Field("API Key", func() {
 							in := lobePasswordInput(st.subLLMKey, staticStr(""), staticBool(false), staticBool(false))
@@ -10781,9 +11237,14 @@ func (a *app) renderSettingsProxySheet(st *settingsState) {
 	})
 }
 
-// settingsShortcutKey remakes the shortcut list when the recording target or
-// the registry changed.
-type settingsShortcutKey struct {
-	Recording string
-	Epoch     uint64
+// settingsShortcutBadgeKey follows one shortcut row's recorder and binding in
+// place; a change only remakes that row's badge, never its sibling buttons.
+// Epoch is read in the key function so a registry change (恢复默认, 清除,
+// ResetAll, conflict replacement) re-evaluates the key and repaints the badge
+// even though BindingFor itself is not reactive. Epoch stays out of the struct
+// so an unrelated row's recorder blur, which bumps the epoch without moving
+// this row's binding, does not remake this badge mid-click.
+type settingsShortcutBadgeKey struct {
+	Recording bool
+	Binding   ShortcutBinding
 }
