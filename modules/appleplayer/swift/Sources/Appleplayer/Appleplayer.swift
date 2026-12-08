@@ -1124,6 +1124,10 @@ final class ApplePlayerView: NSView, Player {
         currentOptions = options
 
         let layer = KSPlayerLayer(url: resolvedURL, isAutoPlay: req.autoPlay, options: options, delegate: self)
+        // Go's desktop_media_power.go is the single owner of macOS display
+        // wake locks. A layer-owned assertion would be double-acquired and
+        // leak NoDisplaySleep while the window is ordered out.
+        layer.managesDisplaySleep = false
         playerLayer = layer
         layer.setPlaybackWindow(window)
         bindAirPlayPickerPlayer()
@@ -1767,6 +1771,9 @@ final class ApplePlayerView: NSView, Player {
         }
         try Task.checkCancellation()
         guard let cgImage = await player.thumbnailImageAtCurrentTime() else {
+            // The thumbnail wait aborts on cancellation; report that rather
+            // than a misleading "no decoded frame" error.
+            try Task.checkCancellation()
             throw NSError(
                 domain: "Appleplayer",
                 code: 3,

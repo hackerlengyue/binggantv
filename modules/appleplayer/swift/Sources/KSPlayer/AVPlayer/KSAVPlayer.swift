@@ -1464,6 +1464,89 @@ extension KSAVPlayer {
     }
 }
 
+/// A `Sendable` handle for one image generation request. `AVAssetImageGenerator`
+/// is not `Sendable`, so the task's cancellation handler reaches it through
+/// this wrapper instead of sharing the generator itself.
+private final class CancellableImageGenerator: @unchecked Sendable {
+    private let generator: AVAssetImageGenerator
+
+    init(_ generator: AVAssetImageGenerator) {
+        self.generator = generator
+    }
+
+    func generate(at time: CMTime, completion: @escaping @Sendable (Result<CGImage, Error>) -> Void) {
+        generator.generateCGImageAsynchronously(for: time) { image, _, error in
+            if let image {
+                completion(.success(image))
+            } else if let error {
+                completion(.failure(error))
+            } else {
+                completion(.failure(CancellationError()))
+            }
+        }
+    }
+
+    func cancel() {
+        generator.cancelAllCGImageGeneration()
+    }
+}
+
+/// Single-resume state box shared by `imageCancellably`'s continuation, its
+/// generator completion handler and its cancellation handler. The awaiting
+/// task is resumed exactly once: by the generated image, by the generator's
+/// error, or by cancellation — whichever happens first.
+private final class ImageCancellationRequest: @unchecked Sendable {
+    private struct State {
+        var continuation: CheckedContinuation<CGImage, Error>?
+        var cancelled = false
+        var settled = false
+    }
+
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    /// Stores the awaiting continuation. Returns false when cancellation won
+    /// the race, in which case the caller must resume its continuation with
+    /// `CancellationError` and submit no generator work.
+    func install(_ continuation: CheckedContinuation<CGImage, Error>) -> Bool {
+        state.withLock { state in
+            guard !state.cancelled, !state.settled else {
+                state.settled = true
+                return false
+            }
+            state.continuation = continuation
+            return true
+        }
+    }
+
+    /// Resolves the request with the generator's result, unless it was already
+    /// settled by cancellation.
+    func finish(_ result: Result<CGImage, Error>) {
+        let continuation = state.withLock { state -> CheckedContinuation<CGImage, Error>? in
+            guard !state.settled else { return nil }
+            state.settled = true
+            defer { state.continuation = nil }
+            return state.continuation
+        }
+        continuation?.resume(with: result)
+    }
+
+    /// Marks the request cancelled and returns the continuation to resume when
+    /// the awaiting task has not been unwound yet.
+    func cancel() -> CheckedContinuation<CGImage, Error>? {
+        state.withLock { state in
+            state.cancelled = true
+            guard !state.settled else { return nil }
+            state.settled = true
+            defer { state.continuation = nil }
+            return state.continuation
+        }
+    }
+
+    var isCancelled: Bool {
+        state.withLock { $0.cancelled }
+    }
+}
+
 extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency MediaPlayback {
     public var subtitleDataSouce: SubtitleDataSouce? { nil }
     public var isPlaying: Bool { player.rate > 0 ? true : playbackState == .playing }
@@ -1531,9 +1614,54 @@ extension KSAVPlayer: @preconcurrency MediaPlayerProtocol, @preconcurrency Media
         guard time.isNumeric else { return nil }
         let generator = item.asset.createImageGenerator()
         generator.appliesPreferredTrackTransform = true
-        let result = try? await generator.image(at: time)
+        let result = try? await imageCancellably(using: generator, at: time)
         guard !Task.isCancelled, player.currentItem === item else { return nil }
-        return result?.image
+        return result
+    }
+
+    /// Generates a frame while cancelling the Objective-C image generator as
+    /// soon as the Swift task is cancelled (channel switch, close, timeout),
+    /// so abandoned `AVAssetImageGenerator` work never outlives the request.
+    ///
+    /// `AVAssetImageGenerator`'s async `image(at:)` waits for the asset to
+    /// finish loading before it returns, even after
+    /// `cancelAllCGImageGeneration()`. On the live player's shared
+    /// `AVURLAsset` a stalled resource loader would keep the task suspended
+    /// long after its caller moved on, so this submits the completion-handler
+    /// API directly and unwinds the awaiting task from the cancellation
+    /// handler: the generator is cancelled and the caller resumes at once
+    /// without touching `AVURLAsset.cancelLoading()` on the shared asset.
+    @MainActor
+    package func imageCancellably(using generator: AVAssetImageGenerator, at time: CMTime) async throws -> CGImage? {
+        // A task cancelled before this point must submit no work at all.
+        try Task.checkCancellation()
+        let handle = CancellableImageGenerator(generator)
+        let request = ImageCancellationRequest()
+        let image: CGImage = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<CGImage, Error>) in
+                guard request.install(continuation) else {
+                    // Cancellation won before the continuation was stored, so
+                    // the cancellation handler could not resume it. Unwind here
+                    // without ever submitting generator work.
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                handle.generate(at: time) { result in
+                    request.finish(result)
+                }
+                // Cancellation may have raced the submission above and already
+                // unwound the awaiting task. Cancel the work just submitted so
+                // it does not outlive the request on the generator.
+                if request.isCancelled {
+                    handle.cancel()
+                }
+            }
+        } onCancel: {
+            let continuation = request.cancel()
+            handle.cancel()
+            continuation?.resume(throwing: CancellationError())
+        }
+        return image
     }
 
     private func detachScreenshotOutput() {

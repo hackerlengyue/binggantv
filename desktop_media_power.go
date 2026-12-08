@@ -23,6 +23,17 @@ const desktopWakeLockReason = "binggantv video playback"
 // Platforms with whole-app hiding can subscribe to its visibility changes.
 var observeDesktopAppHidden func(func(bool)) func()
 
+// desktopWindowOccluded reports whether the platform considers a window fully
+// covered by another window, off screen or on another Space. desktop_media_power_darwin.go
+// installs the AppKit query; platforms without an occlusion concept leave it nil.
+var desktopWindowOccluded func(win *mygo.Window) bool
+
+// observeDesktopWindowOcclusion subscribes to the platform's window occlusion
+// notifications so a covered window releases the display wake lock at once
+// instead of on the next throttled hidden-state check.
+// desktop_media_power_darwin.go installs it; it stays nil elsewhere.
+var observeDesktopWindowOcclusion func(changed func()) func()
+
 // desktopMediaSwitchGuardWindow rejects timeline-specific OS media commands
 // (MediaSeek) that arrive immediately after a live channel switch. MyGo
 // v0.10.0's NowPlaying.OnCommand carries no per-track generation token
@@ -82,6 +93,14 @@ type desktopMediaPowerHooks struct {
 	// minimized or hidden. Nil uses the live window; tests inject them.
 	playerHidden func() bool
 	splitHidden  func() bool
+	// windowOffScreen reports whether the live player or split window cannot
+	// present its video: minimized, ordered out, or fully occluded. Nil falls
+	// back to the MyGo window flags plus the platform occlusion query; tests
+	// inject it to model windows without AppKit.
+	windowOffScreen func(win *mygo.Window) bool
+	// observeWindowOcclusion subscribes to native window occlusion changes;
+	// nil on platforms without them.
+	observeWindowOcclusion func(changed func()) func()
 	// wakeReason overrides the KeepAwake assertion reason. Production defaults
 	// to ASCII desktopWakeLockReason so Windows `powercfg /requests` stays clean.
 	wakeReason string
@@ -200,14 +219,15 @@ func defaultDesktopMediaPowerHooks(a *app) desktopMediaPowerHooks {
 		refresh = a.refreshNetworkStatusAsync
 	}
 	return desktopMediaPowerHooks{
-		nowPlaying:        mygo.NowPlaying,
-		power:             mygo.Power,
-		network:           mygo.Network,
-		refreshNetwork:    refresh,
-		onAppHidden:       observeDesktopAppHidden,
-		wakeReason:        desktopWakeLockReason,
-		now:               time.Now,
-		switchGuardWindow: desktopMediaSwitchGuardWindow,
+		nowPlaying:             mygo.NowPlaying,
+		power:                  mygo.Power,
+		network:                mygo.Network,
+		refreshNetwork:         refresh,
+		onAppHidden:            observeDesktopAppHidden,
+		wakeReason:             desktopWakeLockReason,
+		now:                    time.Now,
+		switchGuardWindow:      desktopMediaSwitchGuardWindow,
+		observeWindowOcclusion: observeDesktopWindowOcclusion,
 		afterFunc: func(delay time.Duration, fn func()) func() {
 			timer := time.AfterFunc(delay, fn)
 			return func() { timer.Stop() }
@@ -287,6 +307,17 @@ func (a *app) initDesktopMediaAndPowerWithHooks(hooks desktopMediaPowerHooks, wh
 			if hooks.onAppHidden != nil {
 				state.unsubscribe = append(state.unsubscribe, hooks.onAppHidden(func(hidden bool) {
 					state.appHidden = hidden
+					state.hiddenCheckedAt, state.splitHiddenCheckedAt = time.Time{}, time.Time{}
+					a.syncDesktopDisplayAwake()
+				}))
+			}
+			if hooks.observeWindowOcclusion != nil {
+				state.unsubscribe = append(state.unsubscribe, hooks.observeWindowOcclusion(func() {
+					// AppKit posts occlusion changes on the main thread: a window
+					// became fully covered, was uncovered, moved off screen or
+					// switched Space. Drop the throttled hidden cache and
+					// re-evaluate the wake level now instead of up to a second
+					// later.
 					state.hiddenCheckedAt, state.splitHiddenCheckedAt = time.Time{}, time.Time{}
 					a.syncDesktopDisplayAwake()
 				}))
@@ -691,9 +722,29 @@ func (a *app) desktopWakeRequirement(s *desktopMediaPowerState) (keep, display b
 	return true, false
 }
 
-// desktopPlayerWindowHidden reports whether the player window is minimized
-// or hidden. The platform query is throttled to once a second because the
-// player publishes playback state every frame.
+// desktopWindowOffScreen reports whether win cannot present its video:
+// minimized, ordered out, or — on macOS — fully covered by another window, off
+// screen or on another Space. AppKit keeps `NSWindow.isVisible` true in all
+// three cases and only clears the occlusion .visible bit, so the platform
+// query must be consulted too. Tests replace the whole query through the
+// windowOffScreen hook.
+func (s *desktopMediaPowerState) desktopWindowOffScreen(win *mygo.Window) bool {
+	if win == nil || win.IsDestroyed() {
+		return false
+	}
+	if s != nil && s.hooks.windowOffScreen != nil {
+		return s.hooks.windowOffScreen(win)
+	}
+	if win.IsMinimized() || !win.IsVisible() {
+		return true
+	}
+	return desktopWindowOccluded != nil && desktopWindowOccluded(win)
+}
+
+// desktopPlayerWindowHidden reports whether the player window is minimized,
+// hidden or fully occluded. The platform query is throttled to once a second
+// because the player publishes playback state every frame; occlusion
+// notifications reset the cache when the window server reports a change.
 func (a *app) desktopPlayerWindowHidden(s *desktopMediaPowerState) bool {
 	if s.appHidden {
 		return true
@@ -714,12 +765,12 @@ func (a *app) desktopPlayerWindowHidden(s *desktopMediaPowerState) bool {
 		s.hiddenCached = false
 		return false
 	}
-	s.hiddenCached = win.IsMinimized() || !win.IsVisible()
+	s.hiddenCached = s.desktopWindowOffScreen(win)
 	return s.hiddenCached
 }
 
 // desktopSplitWindowHidden reports whether the multi-view split window is
-// minimized or hidden.
+// minimized, hidden or fully occluded.
 func (a *app) desktopSplitWindowHidden(s *desktopMediaPowerState) bool {
 	if s.appHidden {
 		return true
@@ -740,7 +791,7 @@ func (a *app) desktopSplitWindowHidden(s *desktopMediaPowerState) bool {
 		s.splitHiddenCached = false
 		return false
 	}
-	s.splitHiddenCached = win.IsMinimized() || !win.IsVisible()
+	s.splitHiddenCached = s.desktopWindowOffScreen(win)
 	return s.splitHiddenCached
 }
 

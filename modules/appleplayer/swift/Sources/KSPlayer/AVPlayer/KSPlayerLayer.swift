@@ -373,7 +373,7 @@ open class KSPlayerLayer: NSObject {
     }
     private(set) var holdsSleepAssertion = false
     private var sleepPreventionRequested = false
-    private var playbackWindowHidden = false
+    private(set) var playbackWindowHidden = false
     private var screenLocked = false
     private var appHidden = false
     private weak var playbackWindow: NSWindow?
@@ -510,7 +510,7 @@ open class KSPlayerLayer: NSObject {
         }
     }
 
-    private func setPlaybackSleepPrevention(_ enabled: Bool) {
+    package func setPlaybackSleepPrevention(_ enabled: Bool) {
         runOnMainThread { [weak self] in
             #if os(macOS)
             guard let self else { return }
@@ -528,23 +528,37 @@ open class KSPlayerLayer: NSObject {
     public func setPlaybackWindow(_ window: NSWindow?) {
         let center = NotificationCenter.default
         let notifications = [NSWindow.didMiniaturizeNotification, NSWindow.didDeminiaturizeNotification,
-                             NSWindow.willCloseNotification]
+                             NSWindow.willCloseNotification, NSWindow.didChangeOcclusionStateNotification]
         for name in notifications {
             center.removeObserver(self, name: name, object: playbackWindow)
         }
         playbackWindow = window
-        playbackWindowHidden = window?.isMiniaturized ?? true
         if let window {
+            playbackWindowHidden = Self.playbackWindowIsHidden(window)
             for name in notifications {
                 center.addObserver(self, selector: #selector(playbackWindowChanged(_:)), name: name, object: window)
             }
+        } else {
+            playbackWindowHidden = true
         }
         updateDisplaySleepAssertion()
     }
 
+    /// A window whose player is off screen — minimized, ordered out, or fully
+    /// occluded — must not keep the display awake.
+    @MainActor
+    private static func playbackWindowIsHidden(_ window: NSWindow) -> Bool {
+        window.isMiniaturized || !window.isVisible || !window.occlusionState.contains(.visible)
+    }
+
     @MainActor @objc private func playbackWindowChanged(_ notification: Notification) {
         guard let window = notification.object as? NSWindow, window === playbackWindow else { return }
-        playbackWindowHidden = notification.name != NSWindow.didDeminiaturizeNotification
+        if notification.name == NSWindow.willCloseNotification {
+            // `willClose` fires while the window may still report itself visible.
+            playbackWindowHidden = true
+        } else {
+            playbackWindowHidden = Self.playbackWindowIsHidden(window)
+        }
         updateDisplaySleepAssertion()
     }
 

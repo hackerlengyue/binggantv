@@ -1,6 +1,7 @@
 import AVFoundation
 import AppKit
 import MediaPlayer
+import PlaybackTestSupport
 import Testing
 @testable import KSPlayer
 
@@ -1443,8 +1444,8 @@ struct PlayerLayerRecoveryTests {
     @Test func displaySleepAssertionFollowsThePlaybackWindow() throws {
         let layer = makeLayer(autoplay: false)
         defer { layer.stop() }
-        let window = NSWindow(contentRect: .zero, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: true)
-        let unrelatedWindow = NSWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: true)
+        let window = PlaybackTestWindow(contentRect: .zero, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: true)
+        let unrelatedWindow = PlaybackTestWindow(contentRect: .zero, styleMask: [.titled], backing: .buffered, defer: true)
         layer.setPlaybackWindow(window)
         layer.play()
         try #require(layer.holdsSleepAssertion)
@@ -1452,10 +1453,12 @@ struct PlayerLayerRecoveryTests {
         let center = NotificationCenter.default
         center.post(name: NSWindow.didMiniaturizeNotification, object: unrelatedWindow)
         #expect(layer.holdsSleepAssertion)
+        window.testIsMiniaturized = true
         center.post(name: NSWindow.didMiniaturizeNotification, object: window)
         #expect(!layer.holdsSleepAssertion)
         layer.play()
         #expect(!layer.holdsSleepAssertion)
+        window.testIsMiniaturized = false
         center.post(name: NSWindow.didDeminiaturizeNotification, object: window)
         #expect(layer.holdsSleepAssertion)
         layer.pause()
@@ -1478,7 +1481,7 @@ struct PlayerLayerRecoveryTests {
     @Test func screenLockAndAppHideReleaseDisplaySleepAssertion() throws {
         let layer = makeLayer(autoplay: false)
         defer { layer.stop() }
-        let window = NSWindow(contentRect: .zero, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: true)
+        let window = PlaybackTestWindow(contentRect: .zero, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: true)
         layer.setPlaybackWindow(window)
         layer.play()
         try #require(layer.holdsSleepAssertion)
@@ -1503,11 +1506,12 @@ struct PlayerLayerRecoveryTests {
     @Test func pictureInPictureKeepsDisplayAwakeWhenPlaybackWindowIsMinimized() throws {
         let layer = makeLayer(autoplay: false)
         defer { layer.stop() }
-        let window = NSWindow(contentRect: .zero, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: true)
+        let window = PlaybackTestWindow(contentRect: .zero, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: true)
         layer.setPlaybackWindow(window)
         layer.play()
         try #require(layer.holdsSleepAssertion)
         layer.isPictureInPictureActive = true
+        window.testIsMiniaturized = true
         NotificationCenter.default.post(name: NSWindow.didMiniaturizeNotification, object: window)
         #expect(layer.holdsSleepAssertion)
         layer.pause()

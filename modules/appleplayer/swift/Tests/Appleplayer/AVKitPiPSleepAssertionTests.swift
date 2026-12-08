@@ -1,5 +1,6 @@
 import AppKit
 import AVKit
+import PlaybackTestSupport
 import Testing
 @testable import Appleplayer
 @testable import KSPlayer
@@ -32,7 +33,7 @@ private final class TestAVPlayer: KSAVPlayer {
 struct AVKitPiPSleepAssertionTests {
     @Test func avkitPiPKeepsTheDisplayAwakeWhilePlayingInAMinimizedWindow() async throws {
         let view = ApplePlayerView(frame: .zero)
-        let window = NSWindow(contentRect: .zero, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: true)
+        let window = PlaybackTestWindow(contentRect: .zero, styleMask: [.titled, .miniaturizable], backing: .buffered, defer: true)
         window.isReleasedWhenClosed = false
         window.contentView = view
         defer {
@@ -51,6 +52,9 @@ struct AVKitPiPSleepAssertionTests {
             loopFile: false, abLoopA: -1, abLoopB: -1
         ))
         let layer = try #require(view.playerLayer)
+        // The app leaves display sleep to Go; this test drives the layer's
+        // own assertion logic as a standalone KSPlayer consumer would.
+        layer.managesDisplaySleep = true
         let engine = TestAVPlayer(url: layer.url, options: layer.options)
         layer.player = engine
         view.pause()
@@ -59,6 +63,7 @@ struct AVKitPiPSleepAssertionTests {
 
         let controller = engine.testController
         controller.reportActive(true)
+        window.testIsMiniaturized = true
         NotificationCenter.default.post(name: NSWindow.didMiniaturizeNotification, object: window)
         #expect(layer.holdsSleepAssertion)
 
