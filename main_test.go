@@ -4114,3 +4114,181 @@ func TestRefreshForceChannelProbesRejectsCanceledDispatch(t *testing.T) {
 		t.Fatal("canceled scan invalidated a latency result")
 	}
 }
+
+func TestIsChannelFavoritedParityWithSnapshot(t *testing.T) {
+	channels := []model.Channel{
+		{model.KeyName: "Plain", model.KeyURL: "http://example.test/live/1.m3u8"},
+		{model.KeyName: "WithSub", model.KeyURL: "http://example.test/live/2.m3u8", model.KeySubChannels: `[{"name":"B","url":"http://b.test/2.m3u8"}]`},
+		{model.KeyName: "WithUA", model.KeyURL: "http://example.test/live/3.m3u8", model.KeyHTTPUserAgent: "ChUA/1"},
+		{model.KeyName: "StaleKey", model.KeyURL: "http://example.test/live/4.m3u8", model.KeyChannelKey: "stale-custom-key"},
+		{model.KeyName: "StalkerCh", model.KeyURL: "http://portal.test/play/5", model.KeyStalkerCmd: "ffmpeg http://portal.test/play/5"},
+		{model.KeyName: "XtreamCh", model.KeyURL: "http://xtream.test/live/u/p/6.ts", model.KeyStreamID: "6"},
+	}
+	configs := []*model.Config{
+		nil,
+		{ID: "plain", Type: model.ConfigTypeLocal},
+		{ID: "remote-hdr", Type: model.ConfigTypeRemote, Headers: map[string]string{"User-Agent": "SrcUA/2", "Referer": "http://ref.test/"}},
+		{ID: "stalker", Type: model.ConfigTypeStalker, RemoteURL: "http://portal.test/c/", Password: "00:1A:79:11:22:33", Headers: map[string]string{"X-Test": "1"}},
+		{ID: "xtream", Type: model.ConfigTypeXtream, RemoteURL: "http://xtream.test", Username: "u", Password: "p"},
+		{ID: "merge", Type: model.ConfigTypeMerge},
+	}
+	for _, cfg := range configs {
+		for _, ch := range channels {
+			var wantKey string
+			if cfg == nil {
+				wantKey = ch.Key()
+			} else {
+				wantKey = source.SnapshotChannelWithSource(ch, cfg).RecomputeKey()
+			}
+			a := newApp()
+			a.favoriteKeys = map[string]bool{wantKey: true}
+			if !a.isChannelFavorited(cfg, ch) {
+				t.Fatalf("expected favorited=true for cfg=%v ch=%q (wantKey=%q)", cfg, ch.Name(), wantKey)
+			}
+			a.favoriteKeys = map[string]bool{"other-key": true}
+			clear(a.favoriteLookup)
+			if a.isChannelFavorited(cfg, ch) {
+				t.Fatalf("expected favorited=false for cfg=%v ch=%q", cfg, ch.Name())
+			}
+		}
+	}
+}
+
+func BenchmarkIsChannelFavorited_Cold20k(b *testing.B) {
+	const n = 20000
+	channels := make([]model.Channel, n)
+	for i := range n {
+		channels[i] = model.Channel{
+			model.KeyName:        fmt.Sprintf("Channel %05d", i),
+			model.KeyURL:         fmt.Sprintf("http://example.test/live/%05d.m3u8", i),
+			model.KeyGroupTitle:  fmt.Sprintf("Group %d", i%20),
+			model.KeyEntryID:     fmt.Sprintf("e-%05d", i),
+			model.KeySubChannels: `[{"name":"Backup","url":"http://backup.test/stream.m3u8"}]`,
+		}
+	}
+	cfgPlain := &model.Config{
+		ID:       "cfg-plain",
+		Title:    "Plain M3U",
+		Type:     model.ConfigTypeLocal,
+		Channels: channels,
+	}
+	cfgHeaders := &model.Config{
+		ID:       "cfg-hdr",
+		Title:    "M3U With Headers",
+		Type:     model.ConfigTypeLocal,
+		Headers:  map[string]string{"User-Agent": "BenchUA/1.0", "X-Token": "abc"},
+		Channels: channels,
+	}
+	b.Run("PlainM3U", func(b *testing.B) {
+		a := newApp()
+		a.favoriteKeys = map[string]bool{channels[0].Key(): true, channels[n-1].Key(): true}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			clear(a.favoriteLookup)
+			hits := 0
+			for i := range n {
+				if a.isChannelFavorited(cfgPlain, channels[i]) {
+					hits++
+				}
+			}
+			if hits != 2 {
+				b.Fatalf("hits = %d, want 2", hits)
+			}
+		}
+	})
+	b.Run("WithHeaders", func(b *testing.B) {
+		a := newApp()
+		a.favoriteKeys = map[string]bool{
+			source.SnapshotChannelWithSource(channels[0], cfgHeaders).RecomputeKey(): true,
+		}
+		b.ReportAllocs()
+		b.ResetTimer()
+		for b.Loop() {
+			clear(a.favoriteLookup)
+			hits := 0
+			for i := range n {
+				if a.isChannelFavorited(cfgHeaders, channels[i]) {
+					hits++
+				}
+			}
+			if hits != 1 {
+				b.Fatalf("hits = %d, want 1", hits)
+			}
+		}
+	})
+}
+
+func BenchmarkProjectMainCatalog_20k(b *testing.B) {
+	a := newApp()
+	a.configs = make([]*model.Config, 20)
+	for i := range a.configs {
+		a.configs[i] = &model.Config{ID: fmt.Sprintf("cfg-%d", i), Title: fmt.Sprintf("Source %d", i)}
+	}
+	a.activeConfigID = a.configs[0].ID
+	a.favorites = make([]model.Favorite, 20000)
+	for i := range a.favorites {
+		ch := model.Channel{
+			model.KeyName: fmt.Sprintf("Fav %05d", i),
+			model.KeyURL:  fmt.Sprintf("http://example.test/fav/%05d.m3u8", i),
+		}
+		a.favorites[i] = model.Favorite{Key: fmt.Sprintf("k-%05d", i), Channel: ch, Seq: i}
+	}
+	a.recentPlayed = make([]model.RecentlyPlay, 50)
+	for i := range a.recentPlayed {
+		a.recentPlayed[i] = model.RecentlyPlay{Key: fmt.Sprintf("r-%02d", i), ConfigID: a.activeConfigID}
+	}
+	w := &windowSignals{kind: windowMain, alive: true}
+	a.seedMainSignals(w)
+	a.ensureCatalogSignals(w)
+	a.projectMainCatalog(w)
+	a.syncCatalogSignals(w)
+
+	b.Run("ProjectMainCatalog", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		i := 0
+		for b.Loop() {
+			i++
+			a.searchQuery = fmt.Sprintf("q%d", i&7)
+			a.projectMainCatalog(w)
+		}
+	})
+	b.Run("SyncCatalogSignals", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		i := 0
+		for b.Loop() {
+			i++
+			a.searchQuery = fmt.Sprintf("q%d", i&7)
+			a.syncCatalogSignals(w)
+		}
+	})
+}
+
+func BenchmarkChannelProbeCacheKeyCached_ColdNetSig(b *testing.B) {
+	a := newApp()
+	cfg := &model.Config{ID: "cfg-probe", Title: "Probe", Type: model.ConfigTypeLocal}
+	const n = 200
+	channels := make([]model.Channel, n)
+	for i := range n {
+		channels[i] = model.Channel{
+			model.KeyName:    fmt.Sprintf("Ch %03d", i),
+			model.KeyURL:     fmt.Sprintf("http://example.test/live/%03d.m3u8", i),
+			model.KeyEntryID: fmt.Sprintf("entry-%03d", i),
+		}
+	}
+	cfg.Channels = channels
+	// Warm probeKeys once, then simulate empty probeNetSig before card loop.
+	for i := range n {
+		_ = a.channelProbeCacheKeyCached(cfg, channels[i], channels[i][model.KeyEntryID])
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		a.pagesExtra().probeNetSig = ""
+		for i := range n {
+			_ = a.channelProbeCacheKeyCached(cfg, channels[i], channels[i][model.KeyEntryID])
+		}
+	}
+}

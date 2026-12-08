@@ -939,6 +939,7 @@ func (a *app) channelProbeCacheKeyCached(cfg *model.Config, ch model.Channel, en
 	netSig := extra.probeNetSig
 	if netSig == "" {
 		netSig = a.pagesProbeNetSignature()
+		extra.probeNetSig = netSig
 	}
 	key := pagesProbeKey{netSig: netSig, entryID: entryID}
 	if cfg != nil {
@@ -1967,12 +1968,15 @@ func (a *app) ensureCatalogSignals(w *windowSignals) {
 	}
 	if c.configs == nil {
 		c.configs = ui.NewSignalFunc(slices.Clone(a.configs), pagesSameConfigs)
+		c.recordConfigs(a.configs, a.configsViewRev)
 	}
 	if c.favorites == nil {
 		c.favorites = ui.NewSignalFunc(slices.Clone(a.favorites), pagesSameFavorites)
+		c.recordFavorites(a.favorites, a.favoritesRev)
 	}
 	if c.recentPlayed == nil {
 		c.recentPlayed = ui.NewSignalFunc(slices.Clone(a.recentPlayed), pagesSameRecentlyPlayed)
+		c.recordRecentPlayed(a.recentPlayed, a.recentPlayedRev)
 	}
 }
 
@@ -1995,24 +1999,9 @@ func (a *app) syncCatalogSignals(w *windowSignals) {
 	pagesSyncSignal(c.batchSelectMode, a.batchSelectMode)
 	pagesSyncSignal(c.configsEditMode, a.configsEditMode)
 	pagesSyncSignal(c.showArchivedConfigs, a.showArchivedConfigs)
-	if c.configs != nil {
-		next := slices.Clone(a.configs)
-		if !pagesSameConfigs(c.configs.Peek(), next) {
-			c.configs.Set(next)
-		}
-	}
-	if c.favorites != nil {
-		next := slices.Clone(a.favorites)
-		if !pagesSameFavorites(c.favorites.Peek(), next) {
-			c.favorites.Set(next)
-		}
-	}
-	if c.recentPlayed != nil {
-		next := slices.Clone(a.recentPlayed)
-		if !pagesSameRecentlyPlayed(c.recentPlayed.Peek(), next) {
-			c.recentPlayed.Set(next)
-		}
-	}
+	c.syncConfigs(a.configs, a.configsViewRev, false)
+	c.syncFavorites(a.favorites, a.favoritesRev, false)
+	c.syncRecentPlayed(a.recentPlayed, a.recentPlayedRev, false)
 }
 
 // pagesSyncSignal writes v into sig when it differs. It runs in a watch's
@@ -2852,126 +2841,143 @@ func (a *app) mountChannelsEmptyState(tr func(string) func() string, cfg *model.
 // mountHomeBatchBar renders the Channels page's batch action bar and binds its
 // shortcuts while batch mode is on.
 func (a *app) mountHomeBatchBar(w *windowSignals, tr func(string) func() string, cfg *model.Config, data *ui.Signal[pagesChannelPageData], batchMode func() bool, batch *pagesBatchBridge) {
+	a.mountChannelBatchBar(w, tr, cfg, false, data, batchMode, batch)
+}
+
+// mountChannelBatchBar renders the shared batch action bar, shortcuts, and
+// delete confirmation dialog for both Channels and Favorites pages.
+func (a *app) mountChannelBatchBar(w *windowSignals, tr func(string) func() string, cfg *model.Config, isFavList bool, data *ui.Signal[pagesChannelPageData], batchMode func() bool, batch *pagesBatchBridge) {
 	extra := a.pagesExtra()
 	selectedCount := ui.NewMemo(func() int {
 		d := data.Get()
 		n := 0
 		if batch.set != nil {
 			_ = batch.set.Len()
-			for _, id := range d.ids {
-				if batch.set.Has(id) {
-					n++
+			if isFavList {
+				for _, ch := range d.items {
+					if batch.set.Has(itemSelectionID(ch, true)) {
+						n++
+					}
+				}
+			} else {
+				for _, id := range d.ids {
+					if batch.set.Has(id) {
+						n++
+					}
 				}
 			}
 		}
 		return n
 	})
 	listedCount := ui.NewMemo(func() int { return len(data.Get().items) })
+	exitBatch := func() {
+		a.batchSelectMode = false
+		a.clearBatchSelection()
+		a.publishUI(changeNavigation | changeCatalog)
+	}
+	noSelection := func() bool { return selectedCount.Get() == 0 }
+	openDeleteConfirm := func() {
+		ids := a.materializeSelectedIDs(data.Peek().items, isFavList)
+		extra.batchDeleteConfirmOpen = true
+		extra.batchDeleteFav = isFavList
+		if cfg != nil && !isFavList {
+			extra.batchDeleteCfgID = cfg.ID
+		} else {
+			extra.batchDeleteCfgID = ""
+		}
+		extra.batchDeleteIDs = ids
+		extra.batchDeleteCount = len(ids)
+		a.publishUI(changeModal)
+	}
 	ui.Show(batchMode, func() {
 		ui.Shortcut(0, ui.KeyEscape, func() {
-			if a.pageModalOpen() {
-				return
+			if !a.pageModalOpen() {
+				exitBatch()
 			}
-			a.batchSelectMode = false
-			a.clearBatchSelection()
-			a.publishUI(changeNavigation | changeCatalog)
 		})
 		ui.Shortcut(ui.Cmd, ui.KeyA, func() {
-			if a.pageModalOpen() {
-				return
+			if !a.pageModalOpen() {
+				a.setListedChannelSelection(data.Peek().items, isFavList, true)
 			}
-			a.setListedChannelSelection(data.Peek().items, false, true)
 		})
 		ui.Row().Style(
 			s.Width(s.Fill), s.NoShrink(true), s.Wrap(true), s.Padding(8, 16), s.Align(s.Center), s.Gap(8),
 			theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgContainer) }),
 		).Children(func() {
 			ui.Text(func() string {
-				return fmt.Sprintf(a.locText("已选 %d / %d 个频道"), selectedCount.Get(), listedCount.Get())
+				return fmt.Sprintf(tr("已选 %d / %d 个频道")(), selectedCount.Get(), listedCount.Get())
 			}).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
 				return s.Of(s.FontSize(12.5), s.FontWeight(500), s.TextColor(tk.Text))
 			}), s.SingleLine(true), s.Grow(1))
 			lobeButton(tr("全选当前"), action.ButtonProps{Variant: action.Filled, Size: theme.Small}, func() bool {
 				return listedCount.Get() == 0 || selectedCount.Get() == listedCount.Get()
-			}).OnClick(func() {
-				a.setListedChannelSelection(data.Peek().items, false, true)
-			})
-			lobeButton(tr("取消全选"), action.ButtonProps{Variant: action.Default, Size: theme.Small}, func() bool {
-				return selectedCount.Get() == 0
-			}).OnClick(func() {
-				a.setListedChannelSelection(data.Peek().items, false, false)
+			}).OnClick(func() { a.setListedChannelSelection(data.Peek().items, isFavList, true) })
+			lobeButton(tr("取消全选"), action.ButtonProps{Variant: action.Default, Size: theme.Small}, noSelection).OnClick(func() {
+				a.setListedChannelSelection(data.Peek().items, isFavList, false)
 			})
 			lobeButton(tr("反选"), action.ButtonProps{Variant: action.Default, Size: theme.Small}, func() bool {
 				return listedCount.Get() == 0
-			}).OnClick(func() {
-				a.invertListedChannelSelection(data.Peek().items, false)
-			})
-			lobeButton(tr("刷新预览图"), action.ButtonProps{Variant: action.Default, Size: theme.Small}, func() bool {
-				return selectedCount.Get() == 0
-			}).OnClick(func() {
+			}).OnClick(func() { a.invertListedChannelSelection(data.Peek().items, isFavList) })
+			lobeButton(tr("刷新预览图"), action.ButtonProps{Variant: action.Default, Size: theme.Small}, noSelection).OnClick(func() {
 				a.refreshListedPreviews(cfg, previewRefreshSelected)
 			})
-			lobeButton(tr("导出 M3U"), action.ButtonProps{Variant: action.Default, Size: theme.Small}, func() bool {
-				return selectedCount.Get() == 0
-			}).OnClick(func() {
-				a.exportSelectedChannelsM3UAsync(cfg, a.materializeSelectedChannels(data.Peek().items, false))
+			lobeButton(tr("导出 M3U"), action.ButtonProps{Variant: action.Default, Size: theme.Small}, noSelection).OnClick(func() {
+				a.exportSelectedChannelsM3UAsync(cfg, a.materializeSelectedChannels(data.Peek().items, isFavList))
 			})
-			ui.Show(func() bool { return isConfigWritable(cfg) }, func() {
-				lobeButton(tr("移动分组..."), action.ButtonProps{Variant: action.Default, Size: theme.Small}, func() bool {
-					return selectedCount.Get() == 0
-				}).OnClick(func() {
-					a.openBatchMoveDialog(cfg.ID, data.Peek().items)
-					a.publishUI(changeModal)
-				})
-				delBtn := lobeButton(tr("删除选中"), action.ButtonProps{Variant: action.Default, Size: theme.Small}, func() bool {
-					return selectedCount.Get() == 0
-				})
+			mountDelBtn := func() {
+				delBtn := lobeButton(tr("删除选中"), action.ButtonProps{Variant: action.Default, Size: theme.Small}, noSelection)
 				delBtn.Style(theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Error) }))
-				delBtn.OnClick(func() {
-					ids := a.materializeSelectedIDs(data.Peek().items, false)
-					extra.batchDeleteConfirmOpen = true
-					extra.batchDeleteFav = false
-					extra.batchDeleteCfgID = cfg.ID
-					extra.batchDeleteIDs = ids
-					extra.batchDeleteCount = len(ids)
-					a.publishUI(changeModal)
+				delBtn.OnClick(openDeleteConfirm)
+			}
+			if isFavList {
+				mountDelBtn()
+			} else {
+				ui.Show(func() bool { return isConfigWritable(cfg) }, func() {
+					lobeButton(tr("移动分组..."), action.ButtonProps{Variant: action.Default, Size: theme.Small}, noSelection).OnClick(func() {
+						a.openBatchMoveDialog(cfg.ID, data.Peek().items)
+						a.publishUI(changeModal)
+					})
+					mountDelBtn()
 				})
-			})
-			action.Button(tr("完成"), action.ButtonProps{Variant: action.Primary, Size: theme.Small}).OnClick(func() {
-				a.batchSelectMode = false
-				a.clearBatchSelection()
-				a.publishUI(changeNavigation | changeCatalog)
-			})
+			}
+			action.Button(tr("完成"), action.ButtonProps{Variant: action.Primary, Size: theme.Small}).OnClick(exitBatch)
 		})
 		layout.Divider(layout.DividerProps{})
 	})
-	a.mountBatchDeleteConfirm(w, tr, extra)
+	a.mountBatchDeleteConfirmFor(w, tr, extra, isFavList)
 }
 
-// mountBatchDeleteConfirm mounts the explicit confirmation of 删除选中 for the
-// Channels page, operating only on the IDs captured when it opened.
-func (a *app) mountBatchDeleteConfirm(w *windowSignals, tr func(string) func() string, extra *pagesExtraState) {
-	open := ui.NewSignal(extra.batchDeleteConfirmOpen && !extra.batchDeleteFav)
+func (a *app) mountBatchDeleteConfirmFor(w *windowSignals, tr func(string) func() string, extra *pagesExtraState, isFavList bool) {
+	open := ui.NewSignal(extra.batchDeleteConfirmOpen && extra.batchDeleteFav == isFavList)
 	a.watchWindowUI(w, changeModal, func() {
-		want := extra.batchDeleteConfirmOpen && !extra.batchDeleteFav
+		want := extra.batchDeleteConfirmOpen && extra.batchDeleteFav == isFavList
 		if open.Peek() != want {
 			open.Set(want)
 		}
 	})
-	onDismiss := func() {
-		if extra.batchDeleteConfirmOpen {
-			a.clearBatchDeleteConfirm(extra)
-			a.publishUI(changeModal)
-		}
+	modalKey := "modal-batch-delete-chs"
+	if isFavList {
+		modalKey = "modal-batch-delete-favs"
 	}
-	a.mountDestructiveConfirm(tr, open, "modal-batch-delete-chs",
+	a.mountDestructiveConfirm(tr, open, modalKey,
 		func() string { return a.locText("删除选中频道？") },
 		func() string {
 			return fmt.Sprintf(a.locText("删除后无法恢复，确定删除选中的 %d 个频道吗？"), extra.batchDeleteCount)
 		},
 		func() string { return a.locText("确认删除") },
-		onDismiss,
 		func() {
+			if extra.batchDeleteConfirmOpen {
+				a.clearBatchDeleteConfirm(extra)
+				a.publishUI(changeModal)
+			}
+		},
+		func() {
+			if isFavList {
+				if err := a.batchDeleteFavorites(slices.Clone(extra.batchDeleteIDs)); err != nil {
+					a.noticeChannelStoreWriteRefusal(err)
+				}
+				return
+			}
 			ids := make(map[string]bool, len(extra.batchDeleteIDs))
 			for _, id := range extra.batchDeleteIDs {
 				ids[id] = true
@@ -3255,18 +3261,6 @@ func (a *app) mountCardProbe(env *pagesGridEnv, ch model.Channel) {
 	})
 }
 
-// pagesCardShowsLogo tells the card footer whether the thumbnail already shows
-// the channel's logo, following the card generation.
-func (a *app) pagesCardShowsLogo(env *pagesGridEnv, ch model.Channel, probeKey string) *ui.Memo[bool] {
-	c := ui.Current()
-	return ui.NewMemo(func() bool {
-		if env.cards != nil {
-			_ = env.cards.Get()
-		}
-		return a.pagesCardThumbnail(env.cfg, ch, probeKey) == nil && a.pagesCardLogo(c, env.cfg, ch) != nil
-	})
-}
-
 // mountGridIdentityWatch scrolls a grid back to its start whenever the list's
 // identity (config, query, filter, sort) changes.
 func (a *app) mountGridIdentityWatch(data *ui.Signal[pagesChannelPageData], grid *ui.GridElement[model.Channel, string]) {
@@ -3278,9 +3272,7 @@ func (a *app) mountGridIdentityWatch(data *ui.Signal[pagesChannelPageData], grid
 	})
 }
 
-// mountChannelCardGrid is the 宫格 layout: a 16:9 thumbnail card with corner
-// badges and a clean title row.
-func (a *app) mountChannelCardGrid(env *pagesGridEnv, mode pagesGridMode, sel *pagesSelectionBridge, items func() []model.Channel, key func(model.Channel) string) {
+func (a *app) mountChannelGridView(env *pagesGridEnv, mode pagesGridMode, sel *pagesSelectionBridge, items func() []model.Channel, key func(model.Channel) string, cellW, cellH float32, renderItem func(ch model.Channel, r ui.ListRow, eid, probeKey string, badges *ui.Memo[pagesCardBadges])) {
 	guard := &dragOrderGuard{}
 	ui.WatchFunc(env.data.Get, func(d, _ pagesChannelPageData) { guard.setRenderedWithRev(d.ids, d.rev) }, nil)
 	var grid *ui.GridElement[model.Channel, string]
@@ -3289,381 +3281,280 @@ func (a *app) mountChannelCardGrid(env *pagesGridEnv, mode pagesGridMode, sel *p
 			wrapItem(func() {
 				eid := itemSelectionID(ch, env.isFavList)
 				probeKey := a.channelProbeCacheKeyCached(env.cfg, ch, eid)
-				// Mount-time probe plus a re-probe whenever the network
-				// fingerprint moves (proxy change, network switch).
-				a.mountCardProbe(env, ch)
-				shownLogo := a.pagesCardShowsLogo(env, ch, probeKey)
 				badges := a.pagesCardBadgeState(env.cfg, ch, probeKey, env.cards, env.settingsRev)
-				groupMaxW := float32(92)
-				if ch.SubChannelCount() > 0 {
-					groupMaxW = 56
-				}
-				outer := ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center))
-				a.registerMarqueeCard(env.prefix, eid, outer, env.batchOn)
-				outer.ContextMenu(func(m *ui.Menu) { a.pagesChannelMenu(m, env, ch) })
-				outer.Children(func() {
-					card := ui.Column().Style(s.Width(s.Fill), s.MaxWidth(channelCardMaxWidth), s.Height(s.Fill), s.Gap(6))
-					card.Children(func() {
-						playBtn := ui.ButtonBase().Label(func() string { return env.tr("播放")() + " " + ch.Name() }).Style(
-							s.Width(s.Fill), s.AspectRatio(16.0/9), s.NoShrink(true), s.Padding(0), s.Radius(10), s.Overflow(s.Clip), s.Cursor(s.CursorPointer),
-							s.BorderWidth(1),
+				renderItem(ch, r, eid, probeKey, badges)
+			})
+		}).CellSize(cellW, cellH)
+		pagesApplyGridSelection(a, env, mode, sel, grid, guard)
+		a.mountGridIdentityWatch(env.data, grid)
+	})
+}
+
+func (a *app) mountChannelBatchCheckbox(env *pagesGridEnv, ch model.Channel, eid string) {
+	checked := ui.NewSignal(env.batchSet.PeekHas(eid))
+	ui.Watch(func() bool { return env.batchSet.Has(eid) }, func(v, _ bool) {
+		if checked.Peek() != v {
+			checked.Set(v)
+		}
+	})
+	cb := choice.Checkbox(checked, "", choice.CheckboxProps{Size: 15}).Label(func() string {
+		return env.tr("勾选")() + " " + ch.Name()
+	})
+	cb.OnChange(func() { env.batchSet.Set(eid, checked.Peek()) })
+	a.registerMarqueeExclude(env.prefix, cb, env.batchOn)
+}
+
+func (a *app) wireChannelPlayTrigger(env *pagesGridEnv, mode pagesGridMode, ch model.Channel, eid string, btn ui.Element) {
+	btn.OnClick(func() {
+		if a.consumeMarqueeClickSuppress() {
+			return
+		}
+		if mode.batch {
+			env.batchSet.Toggle(eid)
+			return
+		}
+		a.pagesOpenChannel(env, ch)
+	})
+	btn.OnPointer(func(ev ui.PointerEvent) { a.marqueeDragMove(env, ev) })
+}
+
+func pagesSelectableRowStyle(r ui.ListRow, pad, gap s.Attr) s.Attr {
+	return s.Of(
+		s.Width(s.Fill), s.Height(s.Fill), pad, s.Align(s.Center), gap, s.BorderWidth(1),
+		theme.Style(func(tk *theme.Tokens) s.Attr {
+			return s.Of(
+				s.Radius(tk.BorderRadius), s.Background(tk.BgContainer), s.BorderColor(tk.BorderSecondary),
+				s.Hover(s.Background(tk.FillTertiary)),
+				s.GroupPressed(s.Background(tk.FillSecondary)),
+			)
+		}),
+		s.Dynamic(func() s.Attr {
+			if r.Selected() {
+				return s.Of(s.BorderWidth(1.5), s.BorderColor(s.Palette.Accent))
+			}
+			return s.Attr{}
+		}),
+	)
+}
+
+func mountFavHeartIcon(size float32) {
+	ui.Icon(iconHeart).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+		return s.Of(s.FontSize(size), s.TextColor(tk.Error))
+	}), s.NoShrink(true))
+}
+
+func mountCardDarkPill(text any, fontSize float32, weight int, alpha float32, boxAttrs ...s.Attr) {
+	attrs := append([]s.Attr{
+		theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusXS) }),
+		s.Background(s.RGBA(0, 0, 0, alpha)),
+	}, boxAttrs...)
+	ui.Box().Style(attrs...).Children(func() {
+		textAttrs := []s.Attr{s.FontSize(fontSize), s.FontWeight(weight), s.TextColor(s.Hex("#FFFFFF")), s.SingleLine(true)}
+		switch v := text.(type) {
+		case string:
+			ui.Text(v).Style(textAttrs...)
+		case func() string:
+			ui.Text(v).Style(append(textAttrs, s.Font("monospace"))...)
+		}
+	})
+}
+
+func mountChannelInlineBadges(badges *ui.Memo[pagesCardBadges]) {
+	ui.Show(func() bool { return badges.Get().ipv6 }, func() {
+		lobeTag("IPv6", display.TagBlue, display.TagFilled).Style(s.NoShrink(true))
+	})
+	ui.Show(func() bool { return badges.Get().resLabel != "" }, func() {
+		display.Tag(func() string { return badges.Get().resLabel }, display.TagProps{Color: display.TagInfo, Variant: display.TagFilled})
+	})
+	ui.Dynamic(func() {
+		if v := badges.Get(); v.hasLat {
+			display.Tag(v.latLabel, pagesLatencyTag(v))
+		}
+	})
+}
+
+// mountChannelCardGrid is the 宫格 layout: a 16:9 thumbnail card with corner
+// badges and a clean title row.
+func (a *app) mountChannelCardGrid(env *pagesGridEnv, mode pagesGridMode, sel *pagesSelectionBridge, items func() []model.Channel, key func(model.Channel) string) {
+	a.mountChannelGridView(env, mode, sel, items, key, 208, 152, func(ch model.Channel, r ui.ListRow, eid, probeKey string, badges *ui.Memo[pagesCardBadges]) {
+		a.mountCardProbe(env, ch)
+		var shownLogo *ui.Memo[bool]
+		groupMaxW := float32(92)
+		if ch.SubChannelCount() > 0 {
+			groupMaxW = 56
+		}
+		outer := ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center))
+		a.registerMarqueeCard(env.prefix, eid, outer, env.batchOn)
+		outer.ContextMenu(func(m *ui.Menu) { a.pagesChannelMenu(m, env, ch) })
+		outer.Children(func() {
+			ui.Column().Style(s.Width(s.Fill), s.MaxWidth(channelCardMaxWidth), s.Height(s.Fill), s.Gap(6)).Children(func() {
+				playBtn := ui.ButtonBase().Label(func() string { return env.tr("播放")() + " " + ch.Name() }).Style(
+					s.Width(s.Fill), s.AspectRatio(16.0/9), s.NoShrink(true), s.Padding(0), s.Radius(10), s.Overflow(s.Clip), s.Cursor(s.CursorPointer),
+					s.BorderWidth(1),
+					theme.Style(func(tk *theme.Tokens) s.Attr {
+						return s.Of(s.BorderColor(tk.BorderSecondary), s.Hover(s.BorderColor(tk.Border)), s.Pressed(s.BorderColor(tk.TextTertiary)))
+					}),
+					s.Dynamic(func() s.Attr {
+						if r.Selected() {
+							return s.Of(s.BorderWidth(1.5), s.BorderColor(s.Palette.Accent))
+						}
+						return s.Attr{}
+					}),
+				)
+				playBtn.Children(func() {
+					ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
+						shownLogo = a.mountChannelCardThumbnail(env.cfg, ch, probeKey, env.cards)
+						ui.Box().Style(
+							s.Position(s.Absolute), s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
 							theme.Style(func(tk *theme.Tokens) s.Attr {
-								return s.Of(
-									s.BorderColor(tk.BorderSecondary),
-									s.Hover(s.BorderColor(tk.Border)),
-									s.Pressed(s.BorderColor(tk.TextTertiary)),
-								)
+								return s.Of(s.GroupHover(s.Background(tk.Text.Alpha(0.04))), s.GroupPressed(s.Background(tk.Text.Alpha(0.08))))
 							}),
 							s.Dynamic(func() s.Attr {
 								if r.Selected() {
-									return s.Of(s.BorderWidth(1.5), s.BorderColor(s.Palette.Accent))
+									return s.Background(s.Palette.Accent.Alpha(0.12))
 								}
 								return s.Attr{}
 							}),
 						)
-						playBtn.Children(func() {
-							ui.Box().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
-								a.mountChannelCardThumbnail(env.cfg, ch, probeKey, env.cards)
-								ui.Box().Style(
-									s.Position(s.Absolute), s.Top(0), s.Right(0), s.Bottom(0), s.Left(0),
-									theme.Style(func(tk *theme.Tokens) s.Attr {
-										return s.Of(
-											s.GroupHover(s.Background(tk.Text.Alpha(0.04))),
-											s.GroupPressed(s.Background(tk.Text.Alpha(0.08))),
-										)
-									}),
-									s.Dynamic(func() s.Attr {
-										if r.Selected() {
-											return s.Background(s.Palette.Accent.Alpha(0.12))
-										}
-										return s.Attr{}
-									}),
-								)
-								mountCardTopRightBadges(badges)
-								ui.Row().Style(s.Position(s.Absolute), s.Bottom(6), s.Left(6), s.Align(s.Center), s.Gap(4)).Children(func() {
+						mountCardTopRightBadges(badges)
+						ui.Row().Style(s.Position(s.Absolute), s.Bottom(6), s.Left(6), s.Align(s.Center), s.Gap(4)).Children(func() {
+							mountCardDarkPill(func() string { return channelOrdinalLabel(r.Index() + 1) }, 10, 600, 0.58, s.Padding(1, 5))
+							ui.Show(func() bool { return badges.Get().ipv6 }, func() {
+								mountCardDarkPill("IPv6", 9.5, 600, 0.62, s.Padding(1, 5))
+							})
+						})
+						ui.Show(func() bool { return mode.showGroup || ch.SubChannelCount() > 0 }, func() {
+							ui.Row().Style(s.Position(s.Absolute), s.Bottom(6), s.Right(6), s.Align(s.Center), s.Gap(4)).Children(func() {
+								ui.Show(func() bool { return mode.showGroup }, func() {
+									mountCardDarkPill(ch.Group(), 10, 500, 0.62, s.MaxWidth(groupMaxW), s.Overflow(s.Clip), s.Padding(1, 6))
+								})
+								ui.Show(func() bool { return ch.SubChannelCount() > 0 }, func() {
 									ui.Box().Style(
-										s.Padding(1, 5),
+										s.NoShrink(true), s.Padding(1, 5),
 										theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusXS) }),
-										s.Background(s.RGBA(0, 0, 0, 0.58)),
+										s.Background(s.RGBA(0, 0, 0, 0.62)),
 									).Children(func() {
-										ui.Text(func() string { return channelOrdinalLabel(r.Index() + 1) }).Style(
-											s.FontSize(10), s.Font("monospace"), s.FontWeight(600), s.TextColor(s.Hex("#FFFFFF")), s.SingleLine(true),
-										)
-									})
-									ui.Show(func() bool { return badges.Get().ipv6 }, func() {
-										ui.Box().Style(
-											s.Padding(1, 5),
-											theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusXS) }),
-											s.Background(s.RGBA(0, 0, 0, 0.62)),
-										).Children(func() {
-											ui.Text("IPv6").Style(s.FontSize(9.5), s.FontWeight(600), s.TextColor(s.Hex("#FFFFFF")), s.SingleLine(true))
-										})
-									})
-								})
-								ui.Show(func() bool { return mode.showGroup || ch.SubChannelCount() > 0 }, func() {
-									ui.Row().Style(s.Position(s.Absolute), s.Bottom(6), s.Right(6), s.Align(s.Center), s.Gap(4)).Children(func() {
-										ui.Show(func() bool { return mode.showGroup }, func() {
-											ui.Box().Style(
-												s.MaxWidth(groupMaxW), s.Overflow(s.Clip), s.Padding(1, 6),
-												theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusXS) }),
-												s.Background(s.RGBA(0, 0, 0, 0.62)),
-											).Children(func() {
-												ui.Text(ch.Group()).Style(s.FontSize(10), s.FontWeight(500), s.TextColor(s.Hex("#FFFFFF")), s.SingleLine(true))
-											})
-										})
-										ui.Show(func() bool { return ch.SubChannelCount() > 0 }, func() {
-											ui.Box().Style(
-												s.NoShrink(true), s.Padding(1, 5),
-												theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusXS) }),
-												s.Background(s.RGBA(0, 0, 0, 0.62)),
-											).Children(func() {
-												ui.Text(func() string {
-													return fmt.Sprintf(env.tr("%d 线路")(), ch.SubChannelCount()+1)
-												}).Style(s.FontSize(10), s.FontWeight(500), s.TextColor(s.Hex("#FFFFFF")), s.SingleLine(true))
-											})
-										})
+										ui.Text(func() string {
+											return fmt.Sprintf(env.tr("%d 线路")(), ch.SubChannelCount()+1)
+										}).Style(s.FontSize(10), s.FontWeight(500), s.TextColor(s.Hex("#FFFFFF")), s.SingleLine(true))
 									})
 								})
 							})
-						})
-						playBtn.OnClick(func() {
-							if a.consumeMarqueeClickSuppress() {
-								return
-							}
-							if mode.batch {
-								env.batchSet.Toggle(eid)
-								return
-							}
-							a.pagesOpenChannel(env, ch)
-						})
-						playBtn.OnPointer(func(ev ui.PointerEvent) { a.marqueeDragMove(env, ev) })
-						ui.Row().Style(s.Width(s.Fill), s.Height(24), s.Align(s.Center), s.Padding(0, 2), s.Gap(6), s.NoShrink(true)).Children(func() {
-							if mode.batch {
-								checked := ui.NewSignal(env.batchSet.PeekHas(eid))
-								ui.Watch(func() bool { return env.batchSet.Has(eid) }, func(v, _ bool) {
-									if checked.Peek() != v {
-										checked.Set(v)
-									}
-								})
-								cb := choice.Checkbox(checked, "", choice.CheckboxProps{Size: 15}).Label(func() string {
-									return env.tr("勾选")() + " " + ch.Name()
-								})
-								cb.OnChange(func() { env.batchSet.Set(eid, checked.Peek()) })
-								a.registerMarqueeExclude(env.prefix, cb, env.batchOn)
-							}
-							titleBtn := ui.ButtonBase().Label(func() string { return ch.Name() }).Style(
-								s.Direction(s.Horizontal), s.Grow(1), s.MinWidth(0), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Start), s.Gap(6),
-								s.Padding(0), s.Cursor(s.CursorPointer),
-							)
-							titleBtn.Children(func() {
-								ui.Text(ch.Name()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-									return s.Of(s.FontSize(13), s.FontWeight(600), s.TextColor(tk.TextHeading))
-								}), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
-								ui.Show(func() bool { return a.pagesCardFavorite(env, ch) }, func() {
-									ui.Icon(iconHeart).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-										return s.Of(s.FontSize(12), s.TextColor(tk.Error))
-									}), s.NoShrink(true))
-								})
-								ui.Show(func() bool { return !shownLogo.Get() }, func() {
-									a.mountChannelCardLogo(env.cfg, ch, env.cards)
-								})
-							})
-							titleBtn.OnClick(func() {
-								if a.consumeMarqueeClickSuppress() {
-									return
-								}
-								if mode.batch {
-									env.batchSet.Toggle(eid)
-									return
-								}
-								a.pagesOpenChannel(env, ch)
-							})
-							titleBtn.OnPointer(func(ev ui.PointerEvent) { a.marqueeDragMove(env, ev) })
 						})
 					})
 				})
+				a.wireChannelPlayTrigger(env, mode, ch, eid, playBtn)
+				ui.Row().Style(s.Width(s.Fill), s.Height(24), s.Align(s.Center), s.Padding(0, 2), s.Gap(6), s.NoShrink(true)).Children(func() {
+					if mode.batch {
+						a.mountChannelBatchCheckbox(env, ch, eid)
+					}
+					titleBtn := ui.ButtonBase().Label(func() string { return ch.Name() }).Style(
+						s.Direction(s.Horizontal), s.Grow(1), s.MinWidth(0), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Start), s.Gap(6),
+						s.Padding(0), s.Cursor(s.CursorPointer),
+					)
+					titleBtn.Children(func() {
+						ui.Text(ch.Name()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+							return s.Of(s.FontSize(13), s.FontWeight(600), s.TextColor(tk.TextHeading))
+						}), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
+						ui.Show(func() bool { return a.pagesCardFavorite(env, ch) }, func() { mountFavHeartIcon(12) })
+						ui.Show(func() bool { return !shownLogo.Get() }, func() {
+							a.mountChannelCardLogo(env.cfg, ch, env.cards)
+						})
+					})
+					a.wireChannelPlayTrigger(env, mode, ch, eid, titleBtn)
+				})
 			})
-		}).CellSize(208, 152)
-		pagesApplyGridSelection(a, env, mode, sel, grid, guard)
-		a.mountGridIdentityWatch(env.data, grid)
+		})
 	})
 }
 
 // mountChannelTwoColGrid is the 单列表 layout: wide horizontal cards with the
 // thumbnail on the left and the title and badges on the right.
 func (a *app) mountChannelTwoColGrid(env *pagesGridEnv, mode pagesGridMode, sel *pagesSelectionBridge, items func() []model.Channel, key func(model.Channel) string) {
-	guard := &dragOrderGuard{}
-	ui.WatchFunc(env.data.Get, func(d, _ pagesChannelPageData) { guard.setRenderedWithRev(d.ids, d.rev) }, nil)
-	var grid *ui.GridElement[model.Channel, string]
-	mountTransparentSelectionTheme(env.tr, true, func(wrapItem func(func())) {
-		grid = ui.GridView(items, key, func(ch model.Channel, r ui.ListRow) {
-			wrapItem(func() {
-				eid := itemSelectionID(ch, env.isFavList)
-				probeKey := a.channelProbeCacheKeyCached(env.cfg, ch, eid)
-				// Mount-time probe plus a re-probe whenever the network
-				// fingerprint moves (proxy change, network switch).
-				a.mountCardProbe(env, ch)
-				badges := a.pagesCardBadgeState(env.cfg, ch, probeKey, env.cards, env.settingsRev)
-				card := ui.Row().Style(
-					s.Width(s.Fill), s.Height(s.Fill), s.Padding(8, 10), s.Align(s.Center), s.Gap(10),
-					s.BorderWidth(1),
+	a.mountChannelGridView(env, mode, sel, items, key, 340, 74, func(ch model.Channel, r ui.ListRow, eid, probeKey string, badges *ui.Memo[pagesCardBadges]) {
+		a.mountCardProbe(env, ch)
+		card := ui.Row().Style(pagesSelectableRowStyle(r, s.Padding(8, 10), s.Gap(10)))
+		a.registerMarqueeCard(env.prefix, eid, card, env.batchOn)
+		card.ContextMenu(func(m *ui.Menu) { a.pagesChannelMenu(m, env, ch) })
+		card.Children(func() {
+			if mode.batch {
+				a.mountChannelBatchCheckbox(env, ch, eid)
+			}
+			playArea := ui.ButtonBase().Label(func() string { return env.tr("播放")() + " " + ch.Name() }).Style(
+				s.Direction(s.Horizontal), s.Grow(1), s.MinWidth(0), s.Overflow(s.Clip),
+				s.Align(s.Center), s.Justify(s.Start), s.Gap(10), s.Padding(0), s.Cursor(s.CursorPointer),
+			)
+			playArea.Children(func() {
+				ui.Box().Style(
+					s.Width(94), s.Height(54), s.NoShrink(true), s.Overflow(s.Clip), s.BorderWidth(1),
 					theme.Style(func(tk *theme.Tokens) s.Attr {
-						return s.Of(
-							s.Radius(tk.BorderRadius), s.Background(tk.BgContainer), s.BorderColor(tk.BorderSecondary),
-							s.Hover(s.Background(tk.FillTertiary)),
-							s.GroupPressed(s.Background(tk.FillSecondary)),
+						return s.Of(s.Radius(tk.BorderRadiusSM), s.Background(tk.FillTertiary), s.BorderColor(tk.BorderSecondary))
+					}),
+				).Children(func() {
+					a.mountChannelCardThumbnail(env.cfg, ch, probeKey, env.cards)
+				})
+				ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(5)).Children(func() {
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
+						ui.Text(ch.Name()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+							return s.Of(s.FontSize(13.5), s.FontWeight(600), s.TextColor(tk.Text))
+						}), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
+						ui.Show(func() bool { return a.pagesCardFavorite(env, ch) }, func() { mountFavHeartIcon(12) })
+					})
+					ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(5), s.Overflow(s.Clip)).Children(func() {
+						ui.Text(func() string { return channelOrdinalLabel(r.Index() + 1) }).Style(
+							s.FontSize(10.5), s.Font("monospace"), s.SingleLine(true), s.NoShrink(true),
+							theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
 						)
-					}),
-					s.Dynamic(func() s.Attr {
-						if r.Selected() {
-							return s.Of(s.BorderWidth(1.5), s.BorderColor(s.Palette.Accent))
-						}
-						return s.Attr{}
-					}),
-				)
-				a.registerMarqueeCard(env.prefix, eid, card, env.batchOn)
-				card.ContextMenu(func(m *ui.Menu) { a.pagesChannelMenu(m, env, ch) })
-				card.Children(func() {
-					if mode.batch {
-						checked := ui.NewSignal(env.batchSet.PeekHas(eid))
-						ui.Watch(func() bool { return env.batchSet.Has(eid) }, func(v, _ bool) {
-							if checked.Peek() != v {
-								checked.Set(v)
-							}
+						ui.Show(func() bool { return mode.showGroup }, func() {
+							lobeTag(ch.Group(), "", display.TagFilled).Style(s.MaxWidth(96), s.Overflow(s.Clip), s.NoShrink(false), s.MinWidth(0))
 						})
-						cb := choice.Checkbox(checked, "", choice.CheckboxProps{Size: 15}).Label(func() string {
-							return env.tr("勾选")() + " " + ch.Name()
-						})
-						cb.OnChange(func() { env.batchSet.Set(eid, checked.Peek()) })
-						a.registerMarqueeExclude(env.prefix, cb, env.batchOn)
-					}
-					playArea := ui.ButtonBase().Label(func() string { return env.tr("播放")() + " " + ch.Name() }).Style(
-						s.Direction(s.Horizontal), s.Grow(1), s.MinWidth(0), s.Overflow(s.Clip),
-						s.Align(s.Center), s.Justify(s.Start), s.Gap(10), s.Padding(0), s.Cursor(s.CursorPointer),
-					)
-					playArea.Children(func() {
-						ui.Box().Style(
-							s.Width(94), s.Height(54), s.NoShrink(true), s.Overflow(s.Clip), s.BorderWidth(1),
-							theme.Style(func(tk *theme.Tokens) s.Attr {
-								return s.Of(s.Radius(tk.BorderRadiusSM), s.Background(tk.FillTertiary), s.BorderColor(tk.BorderSecondary))
-							}),
-						).Children(func() {
-							a.mountChannelCardThumbnail(env.cfg, ch, probeKey, env.cards)
-						})
-						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(5)).Children(func() {
-							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(6)).Children(func() {
-								ui.Text(ch.Name()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-									return s.Of(s.FontSize(13.5), s.FontWeight(600), s.TextColor(tk.Text))
-								}), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
-								ui.Show(func() bool { return a.pagesCardFavorite(env, ch) }, func() {
-									ui.Icon(iconHeart).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-										return s.Of(s.FontSize(12), s.TextColor(tk.Error))
-									}), s.NoShrink(true))
-								})
-							})
-							ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(5), s.Overflow(s.Clip)).Children(func() {
-								ui.Text(func() string { return channelOrdinalLabel(r.Index() + 1) }).Style(
-									s.FontSize(10.5), s.Font("monospace"), s.SingleLine(true), s.NoShrink(true),
-									theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }),
-								)
-								ui.Show(func() bool { return mode.showGroup }, func() {
-									lobeTag(ch.Group(), "", display.TagFilled).Style(s.MaxWidth(96), s.Overflow(s.Clip), s.NoShrink(false), s.MinWidth(0))
-								})
-								ui.Show(func() bool { return badges.Get().ipv6 }, func() {
-									lobeTag("IPv6", display.TagBlue, display.TagFilled).Style(s.NoShrink(true))
-								})
-								ui.Show(func() bool { return badges.Get().resLabel != "" }, func() {
-									display.Tag(func() string { return badges.Get().resLabel }, display.TagProps{Color: display.TagInfo, Variant: display.TagFilled})
-								})
-								ui.Dynamic(func() {
-									v := badges.Get()
-									if v.hasLat {
-										display.Tag(v.latLabel, pagesLatencyTag(v))
-									}
-								})
-								ui.Show(func() bool { return ch.SubChannelCount() > 0 }, func() {
-									lobeTag(func() string { return fmt.Sprintf(env.tr("%d 线路")(), ch.SubChannelCount()+1) }, display.TagInfo, display.TagFilled).Style(s.NoShrink(true))
-								})
-							})
+						mountChannelInlineBadges(badges)
+						ui.Show(func() bool { return ch.SubChannelCount() > 0 }, func() {
+							lobeTag(func() string { return fmt.Sprintf(env.tr("%d 线路")(), ch.SubChannelCount()+1) }, display.TagInfo, display.TagFilled).Style(s.NoShrink(true))
 						})
 					})
-					playArea.OnClick(func() {
-						if a.consumeMarqueeClickSuppress() {
-							return
-						}
-						if mode.batch {
-							env.batchSet.Toggle(eid)
-							return
-						}
-						a.pagesOpenChannel(env, ch)
-					})
-					playArea.OnPointer(func(ev ui.PointerEvent) { a.marqueeDragMove(env, ev) })
-					menuBtn := a.mountChannelActionMenuButton(env, ch, probeKey)
-					a.registerMarqueeExclude(env.prefix, menuBtn, env.batchOn)
 				})
 			})
-		}).CellSize(340, 74)
-		pagesApplyGridSelection(a, env, mode, sel, grid, guard)
-		a.mountGridIdentityWatch(env.data, grid)
+			a.wireChannelPlayTrigger(env, mode, ch, eid, playArea)
+			menuBtn := a.mountChannelActionMenuButton(env, ch, probeKey)
+			a.registerMarqueeExclude(env.prefix, menuBtn, env.batchOn)
+		})
 	})
 }
 
 // mountChannelSimpleGrid is the 简洁 layout: one compact row per channel.
 func (a *app) mountChannelSimpleGrid(env *pagesGridEnv, mode pagesGridMode, sel *pagesSelectionBridge, items func() []model.Channel, key func(model.Channel) string) {
-	guard := &dragOrderGuard{}
-	ui.WatchFunc(env.data.Get, func(d, _ pagesChannelPageData) { guard.setRenderedWithRev(d.ids, d.rev) }, nil)
-	var grid *ui.GridElement[model.Channel, string]
-	mountTransparentSelectionTheme(env.tr, true, func(wrapItem func(func())) {
-		grid = ui.GridView(items, key, func(ch model.Channel, r ui.ListRow) {
-			wrapItem(func() {
-				eid := itemSelectionID(ch, env.isFavList)
-				probeKey := a.channelProbeCacheKeyCached(env.cfg, ch, eid)
-				if a.isLiveUI() && !a.previewPaused && a.settings.showDelay && (env.cfg == nil || !env.cfg.HideDelay) {
-					a.requestChannelLatencyOnlyKeyed(env.cfg, ch, probeKey, false)
-				}
-				badges := a.pagesCardBadgeState(env.cfg, ch, probeKey, env.cards, env.settingsRev)
-				row := ui.Row().Style(
-					s.Width(s.Fill), s.Height(s.Fill), s.Padding(0, 8, 0, 10), s.Align(s.Center), s.Gap(6),
-					s.BorderWidth(1),
-					theme.Style(func(tk *theme.Tokens) s.Attr {
-						return s.Of(
-							s.Radius(tk.BorderRadius), s.Background(tk.BgContainer), s.BorderColor(tk.BorderSecondary),
-							s.Hover(s.Background(tk.FillTertiary)),
-							s.GroupPressed(s.Background(tk.FillSecondary)),
-						)
-					}),
-					s.Dynamic(func() s.Attr {
-						if r.Selected() {
-							return s.Of(s.BorderWidth(1.5), s.BorderColor(s.Palette.Accent))
-						}
-						return s.Attr{}
-					}),
-				)
-				a.registerMarqueeCard(env.prefix, eid, row, env.batchOn)
-				row.ContextMenu(func(m *ui.Menu) { a.pagesChannelMenu(m, env, ch) })
-				row.Children(func() {
-					if mode.batch {
-						checked := ui.NewSignal(env.batchSet.PeekHas(eid))
-						ui.Watch(func() bool { return env.batchSet.Has(eid) }, func(v, _ bool) {
-							if checked.Peek() != v {
-								checked.Set(v)
-							}
-						})
-						cb := choice.Checkbox(checked, "", choice.CheckboxProps{Size: 15}).Label(func() string {
-							return env.tr("勾选")() + " " + ch.Name()
-						})
-						cb.OnChange(func() { env.batchSet.Set(eid, checked.Peek()) })
-						a.registerMarqueeExclude(env.prefix, cb, env.batchOn)
-					}
-					playBtn := ui.ButtonBase().Label(func() string { return env.tr("播放")() + " " + ch.Name() }).Style(
-						s.Direction(s.Horizontal), s.Grow(1), s.MinWidth(0), s.Overflow(s.Clip),
-						s.Align(s.Center), s.Justify(s.Start), s.Gap(6), s.Padding(4, 2), s.Cursor(s.CursorPointer),
-					)
-					playBtn.Children(func() {
-						ui.Text(ch.Name()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-							return s.Of(s.FontSize(13), s.FontWeight(500), s.TextColor(tk.Text))
-						}), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
-						ui.Show(func() bool { return mode.showGroup }, func() {
-							ui.Text(ch.Group()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-								return s.Of(s.FontSize(11), s.TextColor(tk.TextDescription))
-							}), s.SingleLine(true), s.MaxWidth(64), s.Overflow(s.Clip), s.NoShrink(false), s.MinWidth(0))
-						})
-						ui.Show(func() bool { return badges.Get().ipv6 }, func() {
-							lobeTag("IPv6", display.TagBlue, display.TagFilled).Style(s.NoShrink(true))
-						})
-						ui.Show(func() bool { return badges.Get().resLabel != "" }, func() {
-							display.Tag(func() string { return badges.Get().resLabel }, display.TagProps{Color: display.TagInfo, Variant: display.TagFilled})
-						})
-						ui.Dynamic(func() {
-							v := badges.Get()
-							if v.hasLat {
-								display.Tag(v.latLabel, pagesLatencyTag(v))
-							}
-						})
-						ui.Show(func() bool { return a.pagesCardFavorite(env, ch) }, func() {
-							ui.Icon(iconHeart).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-								return s.Of(s.FontSize(12), s.TextColor(tk.Error))
-							}), s.NoShrink(true))
-						})
-					})
-					playBtn.OnClick(func() {
-						if a.consumeMarqueeClickSuppress() {
-							return
-						}
-						if mode.batch {
-							env.batchSet.Toggle(eid)
-							return
-						}
-						a.pagesOpenChannel(env, ch)
-					})
-					playBtn.OnPointer(func(ev ui.PointerEvent) { a.marqueeDragMove(env, ev) })
-					menuBtn := a.mountChannelActionMenuButton(env, ch, probeKey)
-					a.registerMarqueeExclude(env.prefix, menuBtn, env.batchOn)
+	a.mountChannelGridView(env, mode, sel, items, key, 236, 46, func(ch model.Channel, r ui.ListRow, eid, probeKey string, badges *ui.Memo[pagesCardBadges]) {
+		if a.isLiveUI() && !a.previewPaused && a.settings.showDelay && (env.cfg == nil || !env.cfg.HideDelay) {
+			a.requestChannelLatencyOnlyKeyed(env.cfg, ch, probeKey, false)
+		}
+		row := ui.Row().Style(pagesSelectableRowStyle(r, s.Padding(0, 8, 0, 10), s.Gap(6)))
+		a.registerMarqueeCard(env.prefix, eid, row, env.batchOn)
+		row.ContextMenu(func(m *ui.Menu) { a.pagesChannelMenu(m, env, ch) })
+		row.Children(func() {
+			if mode.batch {
+				a.mountChannelBatchCheckbox(env, ch, eid)
+			}
+			playBtn := ui.ButtonBase().Label(func() string { return env.tr("播放")() + " " + ch.Name() }).Style(
+				s.Direction(s.Horizontal), s.Grow(1), s.MinWidth(0), s.Overflow(s.Clip),
+				s.Align(s.Center), s.Justify(s.Start), s.Gap(6), s.Padding(4, 2), s.Cursor(s.CursorPointer),
+			)
+			playBtn.Children(func() {
+				ui.Text(ch.Name()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+					return s.Of(s.FontSize(13), s.FontWeight(500), s.TextColor(tk.Text))
+				}), s.SingleLine(true), s.Grow(1), s.MinWidth(0))
+				ui.Show(func() bool { return mode.showGroup }, func() {
+					ui.Text(ch.Group()).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+						return s.Of(s.FontSize(11), s.TextColor(tk.TextDescription))
+					}), s.SingleLine(true), s.MaxWidth(64), s.Overflow(s.Clip), s.NoShrink(false), s.MinWidth(0))
 				})
+				mountChannelInlineBadges(badges)
+				ui.Show(func() bool { return a.pagesCardFavorite(env, ch) }, func() { mountFavHeartIcon(12) })
 			})
-		}).CellSize(236, 46)
-		pagesApplyGridSelection(a, env, mode, sel, grid, guard)
-		a.mountGridIdentityWatch(env.data, grid)
+			a.wireChannelPlayTrigger(env, mode, ch, eid, playBtn)
+			menuBtn := a.mountChannelActionMenuButton(env, ch, probeKey)
+			a.registerMarqueeExclude(env.prefix, menuBtn, env.batchOn)
+		})
 	})
 }
 
@@ -4206,115 +4097,7 @@ func (a *app) buildFavoritesPageData() pagesChannelPageData {
 // mountFavoritesBody mounts the batch bar, the delete confirmation and the
 // shared channel collection for the Favorites page.
 func (a *app) mountFavoritesBody(w *windowSignals, tr func(string) func() string, data *ui.Signal[pagesChannelPageData], cards, probeEpoch, settingsRev *ui.Signal[uint64], batchMode func() bool, batch *pagesBatchBridge, sel *pagesSelectionBridge) {
-	extra := a.pagesExtra()
-	selectedCount := ui.NewMemo(func() int {
-		d := data.Get()
-		n := 0
-		if batch.set != nil {
-			_ = batch.set.Len()
-			for _, ch := range d.items {
-				if batch.set.Has(itemSelectionID(ch, true)) {
-					n++
-				}
-			}
-		}
-		return n
-	})
-	listedCount := ui.NewMemo(func() int { return len(data.Get().items) })
-	ui.Show(batchMode, func() {
-		ui.Shortcut(0, ui.KeyEscape, func() {
-			if a.pageModalOpen() {
-				return
-			}
-			a.batchSelectMode = false
-			a.clearBatchSelection()
-			a.publishUI(changeNavigation | changeCatalog)
-		})
-		ui.Shortcut(ui.Cmd, ui.KeyA, func() {
-			if a.pageModalOpen() {
-				return
-			}
-			a.setListedChannelSelection(data.Peek().items, true, true)
-		})
-		ui.Row().Style(
-			s.Width(s.Fill), s.NoShrink(true), s.Wrap(true), s.Padding(8, 16), s.Align(s.Center), s.Gap(8),
-			theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgContainer) }),
-		).Children(func() {
-			ui.Text(func() string {
-				return fmt.Sprintf(tr("已选 %d / %d 个频道")(), selectedCount.Get(), listedCount.Get())
-			}).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-				return s.Of(s.FontSize(12.5), s.FontWeight(500), s.TextColor(tk.Text))
-			}), s.SingleLine(true), s.Grow(1))
-			lobeButton(tr("全选当前"), action.ButtonProps{Variant: action.Filled, Size: theme.Small}, func() bool {
-				return listedCount.Get() == 0 || selectedCount.Get() == listedCount.Get()
-			}).OnClick(func() {
-				a.setListedChannelSelection(data.Peek().items, true, true)
-			})
-			lobeButton(tr("取消全选"), action.ButtonProps{Variant: action.Default, Size: theme.Small}, func() bool {
-				return selectedCount.Get() == 0
-			}).OnClick(func() {
-				a.setListedChannelSelection(data.Peek().items, true, false)
-			})
-			lobeButton(tr("反选"), action.ButtonProps{Variant: action.Default, Size: theme.Small}, func() bool {
-				return listedCount.Get() == 0
-			}).OnClick(func() {
-				a.invertListedChannelSelection(data.Peek().items, true)
-			})
-			lobeButton(tr("刷新预览图"), action.ButtonProps{Variant: action.Default, Size: theme.Small}, func() bool {
-				return selectedCount.Get() == 0
-			}).OnClick(func() {
-				a.refreshListedPreviews(nil, previewRefreshSelected)
-			})
-			lobeButton(tr("导出 M3U"), action.ButtonProps{Variant: action.Default, Size: theme.Small}, func() bool {
-				return selectedCount.Get() == 0
-			}).OnClick(func() {
-				a.exportSelectedChannelsM3UAsync(nil, a.materializeSelectedChannels(data.Peek().items, true))
-			})
-			delBtn := lobeButton(tr("删除选中"), action.ButtonProps{Variant: action.Default, Size: theme.Small}, func() bool {
-				return selectedCount.Get() == 0
-			})
-			delBtn.Style(theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Error) }))
-			delBtn.OnClick(func() {
-				keys := a.materializeSelectedIDs(data.Peek().items, true)
-				extra.batchDeleteConfirmOpen = true
-				extra.batchDeleteFav = true
-				extra.batchDeleteCfgID = ""
-				extra.batchDeleteIDs = keys
-				extra.batchDeleteCount = len(keys)
-				a.publishUI(changeModal)
-			})
-			action.Button(tr("完成"), action.ButtonProps{Variant: action.Primary, Size: theme.Small}).OnClick(func() {
-				a.batchSelectMode = false
-				a.clearBatchSelection()
-				a.publishUI(changeNavigation | changeCatalog)
-			})
-		})
-		layout.Divider(layout.DividerProps{})
-	})
-	open := ui.NewSignal(extra.batchDeleteConfirmOpen && extra.batchDeleteFav)
-	a.watchWindowUI(w, changeModal, func() {
-		want := extra.batchDeleteConfirmOpen && extra.batchDeleteFav
-		if open.Peek() != want {
-			open.Set(want)
-		}
-	})
-	a.mountDestructiveConfirm(tr, open, "modal-batch-delete-favs",
-		func() string { return a.locText("删除选中频道？") },
-		func() string {
-			return fmt.Sprintf(a.locText("删除后无法恢复，确定删除选中的 %d 个频道吗？"), extra.batchDeleteCount)
-		},
-		func() string { return a.locText("确认删除") },
-		func() {
-			if extra.batchDeleteConfirmOpen {
-				a.clearBatchDeleteConfirm(extra)
-				a.publishUI(changeModal)
-			}
-		},
-		func() {
-			if err := a.batchDeleteFavorites(slices.Clone(extra.batchDeleteIDs)); err != nil {
-				a.noticeChannelStoreWriteRefusal(err)
-			}
-		})
+	a.mountChannelBatchBar(w, tr, nil, true, data, batchMode, batch)
 	ui.Show(func() bool { return len(data.Get().items) > 0 }, func() {
 		a.mountChannelCollection(w, tr, nil, "", true, data, cards, probeEpoch, settingsRev, batchMode, batch, sel)
 	}, func() {
@@ -5292,22 +5075,10 @@ func (a *app) mountSearchGroup(w *windowSignals, tr func(string) func() string, 
 									badges := a.pagesCardBadgeState(cfg, ch, probeKey, cards, nil)
 									mountCardTopRightBadges(badges)
 									ui.Show(func() bool { return badges.Get().ipv6 }, func() {
-										ui.Box().Style(
-											s.Position(s.Absolute), s.Bottom(6), s.Left(6), s.Padding(1, 5),
-											theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusXS) }),
-											s.Background(s.RGBA(0, 0, 0, 0.62)),
-										).Children(func() {
-											ui.Text("IPv6").Style(s.FontSize(9.5), s.FontWeight(600), s.TextColor(s.Hex("#FFFFFF")), s.SingleLine(true))
-										})
+										mountCardDarkPill("IPv6", 9.5, 600, 0.62, s.Position(s.Absolute), s.Bottom(6), s.Left(6), s.Padding(1, 5))
 									})
 									ui.Show(func() bool { return showGroup }, func() {
-										ui.Box().Style(
-											s.Position(s.Absolute), s.Bottom(6), s.Right(6), s.MaxWidth(92), s.Overflow(s.Clip), s.Padding(1, 6),
-											theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadiusXS) }),
-											s.Background(s.RGBA(0, 0, 0, 0.62)),
-										).Children(func() {
-											ui.Text(ch.Group()).Style(s.FontSize(10), s.FontWeight(500), s.TextColor(s.Hex("#FFFFFF")), s.SingleLine(true))
-										})
+										mountCardDarkPill(ch.Group(), 10, 500, 0.62, s.Position(s.Absolute), s.Bottom(6), s.Right(6), s.MaxWidth(92), s.Overflow(s.Clip), s.Padding(1, 6))
 									})
 								})
 							})
@@ -5328,11 +5099,7 @@ func (a *app) mountSearchGroup(w *windowSignals, tr func(string) func() string, 
 										_ = w.catalog.favoritesRev.Get()
 									}
 									return a.isChannelFavorited(cfg, ch)
-								}, func() {
-									ui.Icon(iconHeart).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-										return s.Of(s.FontSize(11), s.TextColor(tk.Error))
-									}), s.NoShrink(true))
-								})
+								}, func() { mountFavHeartIcon(11) })
 							})
 							titleBtn.OnClick(func() {
 								a.recordGlobalSearchHistory(a.globalSearchQuery)

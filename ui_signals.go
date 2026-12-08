@@ -1,8 +1,11 @@
 package main
 
 import (
+	"math/bits"
+	"slices"
 	"sync"
 	"time"
+	"unsafe"
 
 	"github.com/egoist/mygo/ui"
 
@@ -85,7 +88,9 @@ func windowKindScope(kind windowKind) windowScope {
 
 type appSignals struct {
 	mu           sync.Mutex
-	revisions    *ui.Signal[uiRevisions]
+	slots        [uiChangeCount]*ui.Signal[uint64]
+	slotsReady   bool
+	revisions    *ui.Signal[uiRevisions] // lazy compatibility shim
 	nativeHidden [windowKindCount]*ui.Signal[bool]
 }
 
@@ -144,6 +149,18 @@ type catalogSignals struct {
 	favorites           *ui.Signal[[]model.Favorite]
 	recentPlayed        *ui.Signal[[]model.RecentlyPlay]
 	batchSelected       *ui.Set[string]
+	configsSynced       bool
+	configsLastRev      uint64
+	configsLastPtr      **model.Config
+	configsLastLen      int
+	favoritesSynced     bool
+	favoritesLastRev    uint64
+	favoritesLastPtr    *model.Favorite
+	favoritesLastLen    int
+	recentSynced        bool
+	recentLastRev       uint64
+	recentLastPtr       *model.RecentlyPlay
+	recentLastLen       int
 }
 
 type playerSignals struct {
@@ -299,12 +316,106 @@ type scanSignals struct {
 	results      *ui.Signal[[]scan.Result]
 }
 
-// ensureRevisionSignal initializes the app-wide revision signal on first mount.
+func (c *catalogSignals) recordConfigs(configs []*model.Config, rev uint64) {
+	c.configsSynced = true
+	c.configsLastRev = rev
+	c.configsLastPtr = unsafe.SliceData(configs)
+	c.configsLastLen = len(configs)
+}
+
+func (c *catalogSignals) recordFavorites(favorites []model.Favorite, rev uint64) {
+	c.favoritesSynced = true
+	c.favoritesLastRev = rev
+	c.favoritesLastPtr = unsafe.SliceData(favorites)
+	c.favoritesLastLen = len(favorites)
+}
+
+func (c *catalogSignals) recordRecentPlayed(recent []model.RecentlyPlay, rev uint64) {
+	c.recentSynced = true
+	c.recentLastRev = rev
+	c.recentLastPtr = unsafe.SliceData(recent)
+	c.recentLastLen = len(recent)
+}
+
+func (c *catalogSignals) syncConfigs(configs []*model.Config, rev uint64, forceOnChange bool) {
+	if c.configs == nil {
+		return
+	}
+	ptr := unsafe.SliceData(configs)
+	n := len(configs)
+	if c.configsSynced && c.configsLastRev == rev && c.configsLastPtr == ptr && c.configsLastLen == n {
+		return
+	}
+	c.configsSynced = true
+	c.configsLastRev = rev
+	c.configsLastPtr = ptr
+	c.configsLastLen = n
+	if forceOnChange || !pagesSameConfigs(c.configs.Peek(), configs) {
+		c.configs.Set(slices.Clone(configs))
+	}
+}
+
+func (c *catalogSignals) syncFavorites(favorites []model.Favorite, rev uint64, forceOnChange bool) {
+	if c.favorites == nil {
+		return
+	}
+	ptr := unsafe.SliceData(favorites)
+	n := len(favorites)
+	if c.favoritesSynced && c.favoritesLastRev == rev && c.favoritesLastPtr == ptr && c.favoritesLastLen == n {
+		return
+	}
+	c.favoritesSynced = true
+	c.favoritesLastRev = rev
+	c.favoritesLastPtr = ptr
+	c.favoritesLastLen = n
+	if forceOnChange || !pagesSameFavorites(c.favorites.Peek(), favorites) {
+		c.favorites.Set(slices.Clone(favorites))
+	}
+}
+
+func (c *catalogSignals) syncRecentPlayed(recent []model.RecentlyPlay, rev uint64, forceOnChange bool) {
+	if c.recentPlayed == nil {
+		return
+	}
+	ptr := unsafe.SliceData(recent)
+	n := len(recent)
+	if c.recentSynced && c.recentLastRev == rev && c.recentLastPtr == ptr && c.recentLastLen == n {
+		return
+	}
+	c.recentSynced = true
+	c.recentLastRev = rev
+	c.recentLastPtr = ptr
+	c.recentLastLen = n
+	if forceOnChange || !pagesSameRecentlyPlayed(c.recentPlayed.Peek(), recent) {
+		c.recentPlayed.Set(slices.Clone(recent))
+	}
+}
+
+// ensureRevisionSlots initializes the per-bit revision signals on first mount.
+func (a *app) ensureRevisionSlots() {
+	a.signals.mu.Lock()
+	if !a.signals.slotsReady {
+		for i := range uiChangeCount {
+			a.signals.slots[i] = ui.NewSignal[uint64](0)
+		}
+		a.signals.slotsReady = true
+	}
+	a.signals.mu.Unlock()
+}
+
+// ensureRevisionSignal lazily initializes the legacy monolithic revision signal
+// only when a caller explicitly requests it.
 func (a *app) ensureRevisionSignal() *ui.Signal[uiRevisions] {
 	a.signals.mu.Lock()
 	defer a.signals.mu.Unlock()
 	if a.signals.revisions == nil {
-		a.signals.revisions = ui.NewSignal(uiRevisions{})
+		var init uiRevisions
+		if a.signals.slotsReady {
+			for i := range uiChangeCount {
+				init[i] = a.signals.slots[i].Peek()
+			}
+		}
+		a.signals.revisions = ui.NewSignal(init)
 	}
 	return a.signals.revisions
 }
@@ -344,27 +455,44 @@ func (a *app) nativeHiddenGate(kind windowKind) *ui.Signal[bool] {
 	return gate
 }
 
-// publishUI increments the revision slots named by changes in one coalesced Set.
-// Main-thread-only; a no-op before the first mount initializes the revision signal.
+// publishUI increments only the per-bit revision signals named by changes.
+// Single-bit publishes (such as 60Hz changePlayerTransport) do one Signal.Set
+// and wake only watchers subscribed to that bit.
 func (a *app) publishUI(changes uiChange) {
 	if changes == 0 {
 		return
 	}
 	a.signals.mu.Lock()
+	slotsReady := a.signals.slotsReady
 	revSig := a.signals.revisions
 	a.signals.mu.Unlock()
-	if revSig == nil {
+	if !slotsReady && revSig == nil {
 		return
 	}
-	cur := revSig.Peek()
-	var bit uiChange = 1
-	for i := range uiChangeCount {
-		if changes&bit != 0 {
-			cur[i]++
+	if slotsReady {
+		if changes&(changes-1) == 0 {
+			if idx := bits.TrailingZeros32(uint32(changes)); idx < uiChangeCount {
+				sig := a.signals.slots[idx]
+				sig.Set(sig.Peek() + 1)
+			}
+		} else {
+			for m := uint32(changes); m != 0; m &= m - 1 {
+				if idx := bits.TrailingZeros32(m); idx < uiChangeCount {
+					sig := a.signals.slots[idx]
+					sig.Set(sig.Peek() + 1)
+				}
+			}
 		}
-		bit <<= 1
 	}
-	revSig.Set(cur)
+	if revSig != nil {
+		cur := revSig.Peek()
+		for m := uint32(changes); m != 0; m &= m - 1 {
+			if idx := bits.TrailingZeros32(m); idx < uiChangeCount {
+				cur[idx]++
+			}
+		}
+		revSig.Set(cur)
+	}
 }
 
 // dispatchUI enqueues fn onto the app FIFO and publishes changes once the batch drains.
@@ -431,7 +559,7 @@ func (a *app) dispatchUIQuiet(fn func() uiChange) {
 // dead on ui.OnCleanup so stale posted closures never run after teardown.
 func (a *app) mountWindowUI(kind windowKind, view func(*windowSignals)) func() {
 	return func() {
-		a.ensureRevisionSignal()
+		a.ensureRevisionSlots()
 		c := ui.Current()
 		gate := a.nativeHiddenGate(kind)
 		ctxHidden := c.WindowHidden()
@@ -473,41 +601,78 @@ func (a *app) mountWindowUI(kind windowKind, view func(*windowSignals)) func() {
 	}
 }
 
-type watchWindowState struct {
-	visible   bool
-	revisions uiRevisions
+type watchSlotState struct {
+	visible bool
+	revSum  uint64
+}
+
+func changeSlotIndices(mask uiChange) []int {
+	if mask == 0 {
+		return nil
+	}
+	idxs := make([]int, 0, bits.OnesCount32(uint32(mask)))
+	for m := uint32(mask); m != 0; m &= m - 1 {
+		if idx := bits.TrailingZeros32(m); idx < uiChangeCount {
+			idxs = append(idxs, idx)
+		}
+	}
+	return idxs
+}
+
+func (a *app) readSlotSum(idxs []int) uint64 {
+	if len(idxs) == 1 {
+		return a.signals.slots[idxs[0]].Get()
+	}
+	var sum uint64
+	for _, idx := range idxs {
+		sum += a.signals.slots[idx].Get()
+	}
+	return sum
 }
 
 func maskRevisions(rev uiRevisions, mask uiChange) uiRevisions {
 	var out uiRevisions
-	var bit uiChange = 1
-	for i := range uiChangeCount {
-		if mask&bit != 0 {
-			out[i] = rev[i]
+	for m := uint32(mask); m != 0; m &= m - 1 {
+		if idx := bits.TrailingZeros32(m); idx < uiChangeCount {
+			out[idx] = rev[idx]
 		}
-		bit <<= 1
 	}
 	return out
 }
 
+// watchChanges subscribes to only the per-bit revision slots named by changes.
+func (a *app) watchChanges(changes uiChange, apply func()) {
+	if apply == nil {
+		return
+	}
+	a.ensureRevisionSlots()
+	idxs := changeSlotIndices(changes)
+	ui.Watch(func() uint64 {
+		return a.readSlotSum(idxs)
+	}, func(_, _ uint64) {
+		apply()
+	})
+}
+
 // watchWindowUI projects canonical model state into window-local signals while
 // the window is visible. When hidden, the computed value returns zero without
-// reading the app revision vector, dropping all revision subscriptions until
-// the window becomes visible again, at which point apply runs once to catch up.
+// reading any revision slots, dropping all subscriptions until the window
+// becomes visible again, at which point apply runs once to catch up.
 func (a *app) watchWindowUI(w *windowSignals, changes uiChange, apply func()) {
 	if w == nil || apply == nil {
 		return
 	}
-	revSig := a.ensureRevisionSignal()
-	ui.Watch(func() watchWindowState {
+	a.ensureRevisionSlots()
+	idxs := changeSlotIndices(changes)
+	ui.Watch(func() watchSlotState {
 		if w.hidden != nil && w.hidden.Get() {
-			return watchWindowState{}
+			return watchSlotState{}
 		}
-		return watchWindowState{
-			visible:   true,
-			revisions: maskRevisions(revSig.Get(), changes),
+		return watchSlotState{
+			visible: true,
+			revSum:  a.readSlotSum(idxs),
 		}
-	}, func(cur, _ watchWindowState) {
+	}, func(cur, _ watchSlotState) {
 		if !cur.visible || !w.alive {
 			return
 		}

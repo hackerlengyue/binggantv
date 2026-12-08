@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strconv"
@@ -24,6 +25,7 @@ import (
 	"time"
 	_ "time/tzdata"
 	"unicode"
+	"unsafe"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/egoist/mygo"
@@ -541,339 +543,181 @@ func firstVisibleDefaultTab(showCh, showFav, showCfg, showSearch bool) string {
 	}
 }
 
+type settingsFieldPair struct {
+	dtoIdx int
+	uiIdx  int
+	dtoPtr bool
+}
+
+var (
+	settingsFieldPairsOnce sync.Once
+	settingsFieldPairs     []settingsFieldPair
+)
+
+func getSettingsFieldPairs() []settingsFieldPair {
+	settingsFieldPairsOnce.Do(func() {
+		dt := reflect.TypeFor[persistedSettingsDTO]()
+		ut := reflect.TypeFor[uiSettings]()
+		uiByLower := make(map[string]int, ut.NumField())
+		for i := range ut.NumField() {
+			uiByLower[strings.ToLower(ut.Field(i).Name)] = i
+		}
+		for i := range dt.NumField() {
+			df := dt.Field(i)
+			uiIdx, ok := uiByLower[strings.ToLower(df.Name)]
+			if !ok {
+				continue
+			}
+			settingsFieldPairs = append(settingsFieldPairs, settingsFieldPair{
+				dtoIdx: i,
+				uiIdx:  uiIdx,
+				dtoPtr: df.Type.Kind() == reflect.Pointer,
+			})
+		}
+	})
+	return settingsFieldPairs
+}
+
 func (s uiSettings) toDTO(sideW float32, collapsed bool) persistedSettingsDTO {
 	def := defaultUISettings()
-	showCh := s.showChannelTab
-	enhSys := s.enhancedSystemPlayer
-	subPunct := s.enableSubPunctuation
-	subColor := sanitizeSettingsHexColor(s.subTextColor, def.subTextColor)
-	subBgOpacity := sanitizeFloat64(s.subBgOpacity, def.subBgOpacity, 0, 1)
-	subMainBold := s.subMainBold
-	subOrigBgOpacity := sanitizeFloat64(s.subOrigBgOpacity, def.subOrigBgOpacity, 0, 1)
-	subOrigOutlineWidth := sanitizeFloat64(s.subOrigOutlineWidth, def.subOrigOutlineWidth, 0, 5)
-	playbackVolume := clampPlaybackVolume(s.playbackVolume, s.allowVolumeBoost)
-	showBlankConfigTip := s.showBlankConfigTip
-	showTrayIcon := s.showTrayIcon
-	return persistedSettingsDTO{
-		Appearance:                s.appearance,
-		DefaultTab:                s.defaultTab,
-		ShowChannelTab:            &showCh,
-		ShowFavoriteTab:           s.showFavoriteTab,
-		ShowConfigTab:             s.showConfigTab,
-		ShowSearchTab:             s.showSearchTab,
-		Language:                  s.language,
-		DefaultPlayer:             s.defaultPlayer,
-		PreferredDPI:              s.preferredDPI,
-		DefaultAspect:             s.defaultAspect,
-		AutoFitPlayerWindow:       s.autoFitPlayerWindow,
-		SubtitleSelection:         s.subtitleSelection,
-		VideoEnhanceEnabled:       s.videoEnhanceEnabled,
-		VideoEnhanceKeep:          s.videoEnhanceKeep,
-		PlayTimeout:               sanitizeFloat64(s.playTimeout, def.playTimeout, 1, 99),
-		MiniBufferTime:            sanitizeFloat64(s.miniBufferTime, def.miniBufferTime, 0, 30),
-		SecondOpen:                s.secondOpen,
-		ClearVideoOnSwitch:        s.clearVideoOnSwitch,
-		AutoPlayNext:              s.autoPlayNext,
-		ShowChannelInfo:           s.showChannelInfo,
-		RecordPlaybackProgress:    s.recordPlaybackProgress,
-		ListStyle:                 s.listStyle,
-		ShowGroup:                 s.showGroup,
-		ShowIPv6Icon:              s.showIPv6Icon,
-		ShowDelay:                 s.showDelay,
-		ShowResolution:            s.showResolution,
-		ShowPreview:               s.showPreview,
-		UseBuiltinLogo:            s.useBuiltinLogo,
-		ShowRecently:              s.showRecently,
-		RecentlyMax:               sanitizeFloat64(s.recentlyMax, def.recentlyMax, 1, 50),
-		SwitchReversal:            s.switchReversal,
-		EnableEPG:                 s.enableEPG,
-		EPGDefaultURL:             s.epgDefaultURL,
-		EPGBackupURL1:             s.epgBackupURL1,
-		EPGBackupURL2:             s.epgBackupURL2,
-		EPGBackupURL3:             s.epgBackupURL3,
-		RefreshInterval:           sanitizeFloat64(s.refreshInterval, def.refreshInterval, 30, 1440),
-		HardwareDecode:            s.hardwareDecode,
-		AutoDeinterlace:           s.autoDeinterlace,
-		DeinterlaceDoubleRate:     s.deinterlaceDoubleRate,
-		CustomUserAgent:           s.customUserAgent,
-		CustomHTTPHeaders:         s.customHTTPHeaders,
-		PreviewConcurrency:        sanitizeFloat64(s.previewConcurrency, def.previewConcurrency, -1, preview.MaxConcurrency),
-		PreviewTimeout:            sanitizeFloat64(s.previewTimeout, def.previewTimeout, 1, 99),
-		UseSystemHTTPProxy:        s.useSystemHTTPProxy,
-		UseCustomProxy:            s.useCustomProxy,
-		CustomProxyType:           s.customProxyType,
-		CustomProxyAddr:           s.customProxyAddr,
-		HLSVariantPreselect:       s.hlsVariantPreselect,
-		RTSPRedirect:              s.rtspRedirect,
-		RTSPOverTCP:               s.rtspOverTCP,
-		OptimizeMulticast:         s.optimizeMulticast,
-		ASRModelName:              s.asrModelName,
-		AutoRealtimeSubtitle:      s.autoRealtimeSubtitle,
-		EnableSubTranslation:      s.enableSubTranslation,
-		ValidateTranslation:       s.validateTranslation,
-		SubTargetLang:             s.subTargetLang,
-		SubTranslationMode:        s.subTranslationMode,
-		SubProvider:               s.subProvider,
-		SubMainFontSize:           sanitizeFloat64(s.subMainFontSize, def.subMainFontSize, 10, 150),
-		SubOrigFontSize:           sanitizeFloat64(s.subOrigFontSize, def.subOrigFontSize, 10, 150),
-		SubOutlineWidth:           sanitizeFloat64(s.subOutlineWidth, def.subOutlineWidth, 0, 5),
-		SubTextColor:              subColor,
-		SubBgOpacity:              &subBgOpacity,
-		SubLLMDisableThink:        s.subLLMDisableThink,
-		HomePodMode:               s.homePodMode,
-		FloatPlayer:               s.floatPlayer,
-		EnhancedSystemPlayer:      &enhSys,
-		LookBackReplacePLTV:       s.lookBackReplacePLTV,
-		CastUserAgent:             s.castUserAgent,
-		SubMSKey:                  s.subMSKey,
-		SubMSRegion:               s.subMSRegion,
-		SubMSCustom:               s.subMSCustom,
-		SubGoogleKey:              s.subGoogleKey,
-		SubGoogleCustom:           s.subGoogleCustom,
-		SubDeepLKey:               s.subDeepLKey,
-		SubDeepLEndpoint:          s.subDeepLEndpoint,
-		SubTencentID:              s.subTencentID,
-		SubTencentKey:             s.subTencentKey,
-		SubTencentRegion:          s.subTencentRegion,
-		SubMTranURL:               s.subMTranURL,
-		SubMTranKey:               s.subMTranKey,
-		SubLLMBaseURL:             s.subLLMBaseURL,
-		SubLLMKey:                 s.subLLMKey,
-		SubLLMModel:               s.subLLMModel,
-		SubLLMEnableCtx:           s.subLLMEnableCtx,
-		SubLLMMaxCtx:              sanitizeFloat64(s.subLLMMaxCtx, def.subLLMMaxCtx, 1, 20),
-		SubBilingualSwap:          s.subBilingualSwap,
-		SubFloating:               s.subFloating,
-		PlayOnLaunch:              s.playOnLaunch,
-		LaunchPlaySource:          sanitizeEnum(s.launchPlaySource, def.launchPlaySource, settingsDTOLaunchPlaySources...),
-		CheckUpdatesOnLaunch:      s.checkUpdatesOnLaunch,
-		SplitLayoutMode:           sanitizeEnum(s.splitLayoutMode, def.splitLayoutMode, "grid2", "mainSub", "grid", "grid6", "grid9"),
-		SubDisplayMode:            sanitizeEnum(s.subDisplayMode, def.subDisplayMode, "实时模式", "平滑模式", "稳定模式"),
-		SubMainFontSizeFullscreen: sanitizeFloat64(s.subMainFontSizeFullscreen, def.subMainFontSizeFullscreen, 10, 150),
-		SubOrigFontSizeFullscreen: sanitizeFloat64(s.subOrigFontSizeFullscreen, def.subOrigFontSizeFullscreen, 10, 150),
-		SubFloatCenterX:           sanitizeFloat64(s.subFloatCenterX, def.subFloatCenterX, 0.1, 0.9),
-		SubFloatCenterY:           sanitizeFloat64(s.subFloatCenterY, def.subFloatCenterY, 0.1, 0.95),
-		SubFloatFullCenterX:       sanitizeFloat64(s.subFloatFullCenterX, def.subFloatFullCenterX, 0.1, 0.9),
-		SubFloatFullCenterY:       sanitizeFloat64(s.subFloatFullCenterY, def.subFloatFullCenterY, 0.1, 0.95),
-		EnableSubPunctuation:      &subPunct,
-		SubMainBold:               &subMainBold,
-		SubBgMode:                 sanitizeEnum(s.subBgMode, def.subBgMode, "transparent", "color", "blur"),
-		SubBgColor:                sanitizeSettingsHexColor(s.subBgColor, def.subBgColor),
-		SubOutlineColor:           sanitizeSettingsHexColor(s.subOutlineColor, def.subOutlineColor),
-		SubOrigTextColor:          sanitizeSettingsHexColor(s.subOrigTextColor, def.subOrigTextColor),
-		SubOrigBold:               s.subOrigBold,
-		SubOrigBgColor:            sanitizeSettingsHexColor(s.subOrigBgColor, def.subOrigBgColor),
-		SubOrigBgOpacity:          &subOrigBgOpacity,
-		SubOrigOutlineWidth:       &subOrigOutlineWidth,
-		SubOrigOutlineColor:       sanitizeSettingsHexColor(s.subOrigOutlineColor, def.subOrigOutlineColor),
-		PlaybackVolume:            &playbackVolume,
-		VideoQualityEnhancement:   s.videoQualityEnhancement,
-		VideoFrameInterpolation:   s.videoFrameInterpolation,
-		ForceAVSync:               s.forceAVSync,
-		AllowVolumeBoost:          s.allowVolumeBoost,
-		MouseWheelMode:            sanitizeEnum(s.mouseWheelMode, def.mouseWheelMode, "volume", "channel", "disabled"),
-		LoopMode:                  sanitizeEnum(s.loopMode, def.loopMode, "off", "single", "list"),
-		SelectProxyID:             strings.TrimSpace(s.selectProxyID),
-		SubDeepLCustom:            s.subDeepLCustom,
-		SubMTranCustom:            s.subMTranCustom,
-		ShowBlankConfigTip:        &showBlankConfigTip,
-		AddConfigAdvancedExpanded: s.addConfigAdvancedExpanded,
-		ThemeColor:                strings.TrimSpace(s.themeColor),
-		ShowTrayIcon:              &showTrayIcon,
-		MinimizeToTray:            s.minimizeToTray,
-		SidebarWidth:              sanitizeFloat32(sideW, minInitSidebarW, minSidebarWidth, maxSidebarWidth),
-		SidebarCollapsed:          collapsed,
+	var d persistedSettingsDTO
+	dv := reflect.ValueOf(&d).Elem()
+	sv := reflect.ValueOf(&s).Elem()
+	for _, p := range getSettingsFieldPairs() {
+		df := dv.Field(p.dtoIdx)
+		sf := sv.Field(p.uiIdx)
+		sfVal := reflect.NewAt(sf.Type(), unsafe.Pointer(sf.UnsafeAddr())).Elem()
+		if p.dtoPtr {
+			ptr := reflect.New(sf.Type())
+			ptr.Elem().Set(sfVal)
+			df.Set(ptr)
+		} else {
+			df.Set(sfVal)
+		}
 	}
+	d.PlayTimeout = sanitizeFloat64(s.playTimeout, def.playTimeout, 1, 99)
+	d.MiniBufferTime = sanitizeFloat64(s.miniBufferTime, def.miniBufferTime, 0, 30)
+	d.RecentlyMax = sanitizeFloat64(s.recentlyMax, def.recentlyMax, 1, 50)
+	d.RefreshInterval = sanitizeFloat64(s.refreshInterval, def.refreshInterval, 30, 1440)
+	d.PreviewConcurrency = sanitizeFloat64(s.previewConcurrency, def.previewConcurrency, -1, preview.MaxConcurrency)
+	d.PreviewTimeout = sanitizeFloat64(s.previewTimeout, def.previewTimeout, 1, 99)
+	d.SubMainFontSize = sanitizeFloat64(s.subMainFontSize, def.subMainFontSize, 10, 150)
+	d.SubOrigFontSize = sanitizeFloat64(s.subOrigFontSize, def.subOrigFontSize, 10, 150)
+	d.SubOutlineWidth = sanitizeFloat64(s.subOutlineWidth, def.subOutlineWidth, 0, 5)
+	d.SubTextColor = sanitizeSettingsHexColor(s.subTextColor, def.subTextColor)
+	*d.SubBgOpacity = sanitizeFloat64(s.subBgOpacity, def.subBgOpacity, 0, 1)
+	d.SubLLMMaxCtx = sanitizeFloat64(s.subLLMMaxCtx, def.subLLMMaxCtx, 1, 20)
+	d.LaunchPlaySource = sanitizeEnum(s.launchPlaySource, def.launchPlaySource, settingsDTOLaunchPlaySources...)
+	d.SplitLayoutMode = sanitizeEnum(s.splitLayoutMode, def.splitLayoutMode, "grid2", "mainSub", "grid", "grid6", "grid9")
+	d.SubDisplayMode = sanitizeEnum(s.subDisplayMode, def.subDisplayMode, "实时模式", "平滑模式", "稳定模式")
+	d.SubMainFontSizeFullscreen = sanitizeFloat64(s.subMainFontSizeFullscreen, def.subMainFontSizeFullscreen, 10, 150)
+	d.SubOrigFontSizeFullscreen = sanitizeFloat64(s.subOrigFontSizeFullscreen, def.subOrigFontSizeFullscreen, 10, 150)
+	d.SubFloatCenterX = sanitizeFloat64(s.subFloatCenterX, def.subFloatCenterX, 0.1, 0.9)
+	d.SubFloatCenterY = sanitizeFloat64(s.subFloatCenterY, def.subFloatCenterY, 0.1, 0.95)
+	d.SubFloatFullCenterX = sanitizeFloat64(s.subFloatFullCenterX, def.subFloatFullCenterX, 0.1, 0.9)
+	d.SubFloatFullCenterY = sanitizeFloat64(s.subFloatFullCenterY, def.subFloatFullCenterY, 0.1, 0.95)
+	d.SubBgMode = sanitizeEnum(s.subBgMode, def.subBgMode, "transparent", "color", "blur")
+	d.SubBgColor = sanitizeSettingsHexColor(s.subBgColor, def.subBgColor)
+	d.SubOutlineColor = sanitizeSettingsHexColor(s.subOutlineColor, def.subOutlineColor)
+	d.SubOrigTextColor = sanitizeSettingsHexColor(s.subOrigTextColor, def.subOrigTextColor)
+	d.SubOrigBgColor = sanitizeSettingsHexColor(s.subOrigBgColor, def.subOrigBgColor)
+	*d.SubOrigBgOpacity = sanitizeFloat64(s.subOrigBgOpacity, def.subOrigBgOpacity, 0, 1)
+	*d.SubOrigOutlineWidth = sanitizeFloat64(s.subOrigOutlineWidth, def.subOrigOutlineWidth, 0, 5)
+	d.SubOrigOutlineColor = sanitizeSettingsHexColor(s.subOrigOutlineColor, def.subOrigOutlineColor)
+	*d.PlaybackVolume = clampPlaybackVolume(s.playbackVolume, s.allowVolumeBoost)
+	d.MouseWheelMode = sanitizeEnum(s.mouseWheelMode, def.mouseWheelMode, "volume", "channel", "disabled")
+	d.LoopMode = sanitizeEnum(s.loopMode, def.loopMode, "off", "single", "list")
+	d.SelectProxyID = strings.TrimSpace(s.selectProxyID)
+	d.ThemeColor = strings.TrimSpace(s.themeColor)
+	d.SidebarWidth = sanitizeFloat32(sideW, minInitSidebarW, minSidebarWidth, maxSidebarWidth)
+	d.SidebarCollapsed = collapsed
+	return d
 }
 
 func (d persistedSettingsDTO) toSettings() uiSettings {
 	def := defaultUISettings()
-	showCh := true
-	if d.ShowChannelTab != nil {
-		showCh = *d.ShowChannelTab
+	s := def
+	dv := reflect.ValueOf(&d).Elem()
+	sv := reflect.ValueOf(&s).Elem()
+	for _, p := range getSettingsFieldPairs() {
+		df := dv.Field(p.dtoIdx)
+		sf := sv.Field(p.uiIdx)
+		sfVal := reflect.NewAt(sf.Type(), unsafe.Pointer(sf.UnsafeAddr())).Elem()
+		if p.dtoPtr {
+			if !df.IsNil() {
+				sfVal.Set(df.Elem())
+			}
+		} else {
+			sfVal.Set(df)
+		}
 	}
-	showFav := d.ShowFavoriteTab
-	showCfg := d.ShowConfigTab
-	showSearch := d.ShowSearchTab
-	if !showCh && !showFav && !showCfg && !showSearch {
-		showCh = true
+	if !s.showChannelTab && !s.showFavoriteTab && !s.showConfigTab && !s.showSearchTab {
+		s.showChannelTab = true
 	}
-	defaultTab := sanitizeEnum(d.DefaultTab, def.defaultTab, "频道", "收藏", "配置", "搜索")
-	if !isDefaultTabVisible(defaultTab, showCh, showFav, showCfg, showSearch) {
-		defaultTab = firstVisibleDefaultTab(showCh, showFav, showCfg, showSearch)
+	s.defaultTab = sanitizeEnum(d.DefaultTab, def.defaultTab, "频道", "收藏", "配置", "搜索")
+	if !isDefaultTabVisible(s.defaultTab, s.showChannelTab, s.showFavoriteTab, s.showConfigTab, s.showSearchTab) {
+		s.defaultTab = firstVisibleDefaultTab(s.showChannelTab, s.showFavoriteTab, s.showConfigTab, s.showSearchTab)
 	}
-	enhSys := def.enhancedSystemPlayer
-	if d.EnhancedSystemPlayer != nil {
-		enhSys = *d.EnhancedSystemPlayer
-	}
-	subPunct := def.enableSubPunctuation
-	if d.EnableSubPunctuation != nil {
-		subPunct = *d.EnableSubPunctuation
-	}
-	subMainBold := def.subMainBold
-	if d.SubMainBold != nil {
-		subMainBold = *d.SubMainBold
-	}
-	showBlankConfigTip := def.showBlankConfigTip
-	if d.ShowBlankConfigTip != nil {
-		showBlankConfigTip = *d.ShowBlankConfigTip
-	}
-	showTrayIcon := def.showTrayIcon
-	if d.ShowTrayIcon != nil {
-		showTrayIcon = *d.ShowTrayIcon
-	}
-	subColor := sanitizeSettingsHexColor(d.SubTextColor, def.subTextColor)
-	subBg := def.subBgOpacity
+	allowedSubTargetLangs := append(slices.Clone(subtitleTargetLanguageOptions), "繁體中文")
+	s.appearance = sanitizeEnum(d.Appearance, def.appearance, "跟随系统", "浅色", "深色")
+	s.language = canonicalizeSettingLanguage(d.Language, def.language)
+	s.defaultPlayer = sanitizeEnum(d.DefaultPlayer, def.defaultPlayer, "自动 1", "自动 2", "增强播放器", "系统播放器", "IINA")
+	s.preferredDPI = canonicalizePreferredDPI(d.PreferredDPI, def.preferredDPI)
+	s.defaultAspect = sanitizeEnum(d.DefaultAspect, def.defaultAspect, "自动", "16:9", "铺满", "4:3")
+	s.subtitleSelection = sanitizeEnum(d.SubtitleSelection, def.subtitleSelection, "自动", "关闭")
+	s.playTimeout = sanitizeFloat64(d.PlayTimeout, def.playTimeout, 1, 99)
+	s.miniBufferTime = sanitizeFloat64(d.MiniBufferTime, def.miniBufferTime, 0, 30)
+	s.listStyle = sanitizeEnum(d.ListStyle, def.listStyle, "宫格", "单列表", "列表", "简洁")
+	s.recentlyMax = sanitizeFloat64(d.RecentlyMax, def.recentlyMax, 1, 50)
+	s.refreshInterval = sanitizeFloat64(d.RefreshInterval, def.refreshInterval, 30, 1440)
+	s.previewConcurrency = sanitizeFloat64(d.PreviewConcurrency, def.previewConcurrency, -1, preview.MaxConcurrency)
+	s.previewTimeout = sanitizeFloat64(d.PreviewTimeout, def.previewTimeout, 1, 99)
+	s.customProxyType = sanitizeEnum(strings.ToUpper(strings.TrimSpace(d.CustomProxyType)), def.customProxyType, "HTTP", "HTTPS", "SOCKS5", "SOCKS5H")
+	s.asrModelName = sanitizeEnum(d.ASRModelName, def.asrModelName, "", "未选择", "中文流式", "英语流式", "粤语", "日语", "韩语", "西班牙语", "德语", "法语")
+	s.subTargetLang = sanitizeEnum(d.SubTargetLang, def.subTargetLang, allowedSubTargetLangs...)
+	s.subTranslationMode = sanitizeEnum(d.SubTranslationMode, def.subTranslationMode, "双语", "仅译文")
+	s.subProvider = sanitizeEnum(d.SubProvider, def.subProvider, "免费翻译（Edge 通道）", "微软", "谷歌", "DeepL", "腾讯", "MTranServer", "LLM")
+	s.subMainFontSize = sanitizeFloat64(d.SubMainFontSize, def.subMainFontSize, 10, 150)
+	s.subOrigFontSize = sanitizeFloat64(d.SubOrigFontSize, def.subOrigFontSize, 10, 150)
+	s.subOutlineWidth = sanitizeFloat64(d.SubOutlineWidth, def.subOutlineWidth, 0, 5)
+	s.subTextColor = sanitizeSettingsHexColor(d.SubTextColor, def.subTextColor)
 	if d.SubBgOpacity != nil {
-		subBg = sanitizeFloat64(*d.SubBgOpacity, def.subBgOpacity, 0, 1)
+		s.subBgOpacity = sanitizeFloat64(*d.SubBgOpacity, def.subBgOpacity, 0, 1)
 	}
-	subOrigBgOpacity := def.subOrigBgOpacity
+	s.subLLMMaxCtx = sanitizeFloat64(d.SubLLMMaxCtx, def.subLLMMaxCtx, 1, 20)
+	s.launchPlaySource = sanitizeEnum(d.LaunchPlaySource, def.launchPlaySource, settingsDTOLaunchPlaySources...)
+	s.splitLayoutMode = sanitizeEnum(d.SplitLayoutMode, def.splitLayoutMode, "grid2", "mainSub", "grid", "grid6", "grid9")
+	s.subDisplayMode = sanitizeEnum(d.SubDisplayMode, def.subDisplayMode, "实时模式", "平滑模式", "稳定模式")
+	s.subMainFontSizeFullscreen = sanitizeFloat64ZeroDefault(d.SubMainFontSizeFullscreen, def.subMainFontSizeFullscreen, 10, 150)
+	s.subOrigFontSizeFullscreen = sanitizeFloat64ZeroDefault(d.SubOrigFontSizeFullscreen, def.subOrigFontSizeFullscreen, 10, 150)
+	s.subFloatCenterX = sanitizeFloat64ZeroDefault(d.SubFloatCenterX, def.subFloatCenterX, 0.1, 0.9)
+	s.subFloatCenterY = sanitizeFloat64ZeroDefault(d.SubFloatCenterY, def.subFloatCenterY, 0.1, 0.95)
+	s.subFloatFullCenterX = sanitizeFloat64ZeroDefault(d.SubFloatFullCenterX, def.subFloatFullCenterX, 0.1, 0.9)
+	s.subFloatFullCenterY = sanitizeFloat64ZeroDefault(d.SubFloatFullCenterY, def.subFloatFullCenterY, 0.1, 0.95)
+	s.subBgMode = sanitizeEnum(d.SubBgMode, def.subBgMode, "transparent", "color", "blur")
+	s.subBgColor = sanitizeSettingsHexColor(d.SubBgColor, def.subBgColor)
+	s.subOutlineColor = sanitizeSettingsHexColor(d.SubOutlineColor, def.subOutlineColor)
+	s.subOrigTextColor = sanitizeSettingsHexColor(d.SubOrigTextColor, def.subOrigTextColor)
+	s.subOrigBgColor = sanitizeSettingsHexColor(d.SubOrigBgColor, def.subOrigBgColor)
 	if d.SubOrigBgOpacity != nil {
-		subOrigBgOpacity = sanitizeFloat64(*d.SubOrigBgOpacity, def.subOrigBgOpacity, 0, 1)
+		s.subOrigBgOpacity = sanitizeFloat64(*d.SubOrigBgOpacity, def.subOrigBgOpacity, 0, 1)
 	}
-	subOrigOutlineWidth := def.subOrigOutlineWidth
 	if d.SubOrigOutlineWidth != nil {
-		subOrigOutlineWidth = sanitizeFloat64(*d.SubOrigOutlineWidth, def.subOrigOutlineWidth, 0, 5)
+		s.subOrigOutlineWidth = sanitizeFloat64(*d.SubOrigOutlineWidth, def.subOrigOutlineWidth, 0, 5)
 	}
-	playbackVolume := def.playbackVolume
+	s.subOrigOutlineColor = sanitizeSettingsHexColor(d.SubOrigOutlineColor, def.subOrigOutlineColor)
 	if d.PlaybackVolume != nil {
-		// A restored volume above 100% only survives when that device opted
-		// into the boost ceiling; otherwise it is clamped back to full volume.
 		maxVol := 1.0
 		if d.AllowVolumeBoost {
 			maxVol = playerVolumeBoostMax
 		}
-		playbackVolume = sanitizeFloat64(*d.PlaybackVolume, def.playbackVolume, 0, maxVol)
+		s.playbackVolume = sanitizeFloat64(*d.PlaybackVolume, def.playbackVolume, 0, maxVol)
 	}
-	allowedSubTargetLangs := append(slices.Clone(subtitleTargetLanguageOptions), "繁體中文")
-	s := uiSettings{
-		appearance:                sanitizeEnum(d.Appearance, def.appearance, "跟随系统", "浅色", "深色"),
-		defaultTab:                defaultTab,
-		showChannelTab:            showCh,
-		showFavoriteTab:           showFav,
-		showConfigTab:             showCfg,
-		showSearchTab:             showSearch,
-		language:                  canonicalizeSettingLanguage(d.Language, def.language),
-		defaultPlayer:             sanitizeEnum(d.DefaultPlayer, def.defaultPlayer, "自动 1", "自动 2", "增强播放器", "系统播放器", "IINA"),
-		preferredDPI:              canonicalizePreferredDPI(d.PreferredDPI, def.preferredDPI),
-		defaultAspect:             sanitizeEnum(d.DefaultAspect, def.defaultAspect, "自动", "16:9", "铺满", "4:3"),
-		autoFitPlayerWindow:       d.AutoFitPlayerWindow,
-		subtitleSelection:         sanitizeEnum(d.SubtitleSelection, def.subtitleSelection, "自动", "关闭"),
-		videoEnhanceEnabled:       d.VideoEnhanceEnabled,
-		videoEnhanceKeep:          d.VideoEnhanceKeep,
-		playTimeout:               sanitizeFloat64(d.PlayTimeout, def.playTimeout, 1, 99),
-		miniBufferTime:            sanitizeFloat64(d.MiniBufferTime, def.miniBufferTime, 0, 30),
-		secondOpen:                d.SecondOpen,
-		clearVideoOnSwitch:        d.ClearVideoOnSwitch,
-		autoPlayNext:              d.AutoPlayNext,
-		showChannelInfo:           d.ShowChannelInfo,
-		recordPlaybackProgress:    d.RecordPlaybackProgress,
-		listStyle:                 sanitizeEnum(d.ListStyle, def.listStyle, "宫格", "单列表", "列表", "简洁"),
-		showGroup:                 d.ShowGroup,
-		showIPv6Icon:              d.ShowIPv6Icon,
-		showDelay:                 d.ShowDelay,
-		showResolution:            d.ShowResolution,
-		showPreview:               d.ShowPreview,
-		useBuiltinLogo:            d.UseBuiltinLogo,
-		showRecently:              d.ShowRecently,
-		recentlyMax:               sanitizeFloat64(d.RecentlyMax, def.recentlyMax, 1, 50),
-		switchReversal:            d.SwitchReversal,
-		enableEPG:                 d.EnableEPG,
-		epgDefaultURL:             d.EPGDefaultURL,
-		epgBackupURL1:             d.EPGBackupURL1,
-		epgBackupURL2:             d.EPGBackupURL2,
-		epgBackupURL3:             d.EPGBackupURL3,
-		refreshInterval:           sanitizeFloat64(d.RefreshInterval, def.refreshInterval, 30, 1440),
-		hardwareDecode:            d.HardwareDecode,
-		autoDeinterlace:           d.AutoDeinterlace,
-		deinterlaceDoubleRate:     d.DeinterlaceDoubleRate,
-		customUserAgent:           d.CustomUserAgent,
-		customHTTPHeaders:         d.CustomHTTPHeaders,
-		previewConcurrency:        sanitizeFloat64(d.PreviewConcurrency, def.previewConcurrency, -1, preview.MaxConcurrency),
-		previewTimeout:            sanitizeFloat64(d.PreviewTimeout, def.previewTimeout, 1, 99),
-		useSystemHTTPProxy:        d.UseSystemHTTPProxy,
-		useCustomProxy:            d.UseCustomProxy,
-		customProxyType:           sanitizeEnum(strings.ToUpper(strings.TrimSpace(d.CustomProxyType)), def.customProxyType, "HTTP", "HTTPS", "SOCKS5", "SOCKS5H"),
-		customProxyAddr:           d.CustomProxyAddr,
-		hlsVariantPreselect:       d.HLSVariantPreselect,
-		rtspRedirect:              d.RTSPRedirect,
-		rtspOverTCP:               d.RTSPOverTCP,
-		optimizeMulticast:         d.OptimizeMulticast,
-		asrModelName:              sanitizeEnum(d.ASRModelName, def.asrModelName, "", "未选择", "中文流式", "英语流式", "粤语", "日语", "韩语", "西班牙语", "德语", "法语"),
-		autoRealtimeSubtitle:      d.AutoRealtimeSubtitle,
-		enableSubTranslation:      d.EnableSubTranslation,
-		validateTranslation:       d.ValidateTranslation,
-		subTargetLang:             sanitizeEnum(d.SubTargetLang, def.subTargetLang, allowedSubTargetLangs...),
-		subTranslationMode:        sanitizeEnum(d.SubTranslationMode, def.subTranslationMode, "双语", "仅译文"),
-		subProvider:               sanitizeEnum(d.SubProvider, def.subProvider, "免费翻译（Edge 通道）", "微软", "谷歌", "DeepL", "腾讯", "MTranServer", "LLM"),
-		subMainFontSize:           sanitizeFloat64(d.SubMainFontSize, def.subMainFontSize, 10, 150),
-		subOrigFontSize:           sanitizeFloat64(d.SubOrigFontSize, def.subOrigFontSize, 10, 150),
-		subOutlineWidth:           sanitizeFloat64(d.SubOutlineWidth, def.subOutlineWidth, 0, 5),
-		subTextColor:              subColor,
-		subBgOpacity:              subBg,
-		subLLMDisableThink:        d.SubLLMDisableThink,
-		homePodMode:               d.HomePodMode,
-		floatPlayer:               d.FloatPlayer,
-		enhancedSystemPlayer:      enhSys,
-		lookBackReplacePLTV:       d.LookBackReplacePLTV,
-		castUserAgent:             d.CastUserAgent,
-		subMSKey:                  d.SubMSKey,
-		subMSRegion:               d.SubMSRegion,
-		subMSCustom:               d.SubMSCustom,
-		subGoogleKey:              d.SubGoogleKey,
-		subGoogleCustom:           d.SubGoogleCustom,
-		subDeepLKey:               d.SubDeepLKey,
-		subDeepLEndpoint:          d.SubDeepLEndpoint,
-		subTencentID:              d.SubTencentID,
-		subTencentKey:             d.SubTencentKey,
-		subTencentRegion:          d.SubTencentRegion,
-		subMTranURL:               d.SubMTranURL,
-		subMTranKey:               d.SubMTranKey,
-		subLLMBaseURL:             d.SubLLMBaseURL,
-		subLLMKey:                 d.SubLLMKey,
-		subLLMModel:               d.SubLLMModel,
-		subLLMEnableCtx:           d.SubLLMEnableCtx,
-		subLLMMaxCtx:              sanitizeFloat64(d.SubLLMMaxCtx, def.subLLMMaxCtx, 1, 20),
-		subBilingualSwap:          d.SubBilingualSwap,
-		subFloating:               d.SubFloating,
-		playOnLaunch:              d.PlayOnLaunch,
-		launchPlaySource:          sanitizeEnum(d.LaunchPlaySource, def.launchPlaySource, settingsDTOLaunchPlaySources...),
-		checkUpdatesOnLaunch:      d.CheckUpdatesOnLaunch,
-		splitLayoutMode:           sanitizeEnum(d.SplitLayoutMode, def.splitLayoutMode, "grid2", "mainSub", "grid", "grid6", "grid9"),
-		subDisplayMode:            sanitizeEnum(d.SubDisplayMode, def.subDisplayMode, "实时模式", "平滑模式", "稳定模式"),
-		subMainFontSizeFullscreen: sanitizeFloat64ZeroDefault(d.SubMainFontSizeFullscreen, def.subMainFontSizeFullscreen, 10, 150),
-		subOrigFontSizeFullscreen: sanitizeFloat64ZeroDefault(d.SubOrigFontSizeFullscreen, def.subOrigFontSizeFullscreen, 10, 150),
-		subFloatCenterX:           sanitizeFloat64ZeroDefault(d.SubFloatCenterX, def.subFloatCenterX, 0.1, 0.9),
-		subFloatCenterY:           sanitizeFloat64ZeroDefault(d.SubFloatCenterY, def.subFloatCenterY, 0.1, 0.95),
-		subFloatFullCenterX:       sanitizeFloat64ZeroDefault(d.SubFloatFullCenterX, def.subFloatFullCenterX, 0.1, 0.9),
-		subFloatFullCenterY:       sanitizeFloat64ZeroDefault(d.SubFloatFullCenterY, def.subFloatFullCenterY, 0.1, 0.95),
-		enableSubPunctuation:      subPunct,
-		subMainBold:               subMainBold,
-		subBgMode:                 sanitizeEnum(d.SubBgMode, def.subBgMode, "transparent", "color", "blur"),
-		subBgColor:                sanitizeSettingsHexColor(d.SubBgColor, def.subBgColor),
-		subOutlineColor:           sanitizeSettingsHexColor(d.SubOutlineColor, def.subOutlineColor),
-		subOrigTextColor:          sanitizeSettingsHexColor(d.SubOrigTextColor, def.subOrigTextColor),
-		subOrigBold:               d.SubOrigBold,
-		subOrigBgColor:            sanitizeSettingsHexColor(d.SubOrigBgColor, def.subOrigBgColor),
-		subOrigBgOpacity:          subOrigBgOpacity,
-		subOrigOutlineWidth:       subOrigOutlineWidth,
-		subOrigOutlineColor:       sanitizeSettingsHexColor(d.SubOrigOutlineColor, def.subOrigOutlineColor),
-		playbackVolume:            playbackVolume,
-		videoQualityEnhancement:   d.VideoQualityEnhancement,
-		videoFrameInterpolation:   d.VideoFrameInterpolation,
-		forceAVSync:               d.ForceAVSync,
-		allowVolumeBoost:          d.AllowVolumeBoost,
-		mouseWheelMode:            sanitizeEnum(d.MouseWheelMode, def.mouseWheelMode, "volume", "channel", "disabled"),
-		loopMode:                  sanitizeEnum(d.LoopMode, def.loopMode, "off", "single", "list"),
-		selectProxyID:             strings.TrimSpace(d.SelectProxyID),
-		subDeepLCustom:            d.SubDeepLCustom,
-		subMTranCustom:            d.SubMTranCustom,
-		showBlankConfigTip:        showBlankConfigTip,
-		addConfigAdvancedExpanded: d.AddConfigAdvancedExpanded,
-		themeColor:                strings.TrimSpace(d.ThemeColor),
-		showTrayIcon:              showTrayIcon,
-		minimizeToTray:            showTrayIcon && d.MinimizeToTray,
-	}
+	s.mouseWheelMode = sanitizeEnum(d.MouseWheelMode, def.mouseWheelMode, "volume", "channel", "disabled")
+	s.loopMode = sanitizeEnum(d.LoopMode, def.loopMode, "off", "single", "list")
+	s.selectProxyID = strings.TrimSpace(d.SelectProxyID)
+	s.themeColor = strings.TrimSpace(d.ThemeColor)
+	s.minimizeToTray = s.showTrayIcon && d.MinimizeToTray
 	if s.webdavRemotePath == "" {
 		s.webdavRemotePath = store.DefaultWebDAVRemotePath
 	}
@@ -1921,6 +1765,7 @@ type app struct {
 	testAfterRefreshAdmission func()
 
 	recentPlayed             []model.RecentlyPlay
+	recentPlayedRev          uint64
 	userProxies              []model.UserProxy
 	netStatus                netx.NetworkStatus
 	netStatusRequest         uint64
@@ -6168,6 +6013,13 @@ func (a *app) isChannelFavorited(cfg *model.Config, ch model.Channel) bool {
 	if cfg == nil {
 		return a.favoriteKeys[chKey]
 	}
+	// Plain-M3U fast path: when cfg carries no source-level header/portal/account
+	// overrides and ch has no pre-stored KeyChannelKey that could diverge from
+	// RecomputeKey(), ch.Key() already computed the exact snapshot key.
+	if cfg.Type != model.ConfigTypeStalker && cfg.Type != model.ConfigTypeXtream &&
+		len(cfg.Headers) == 0 && ch[model.KeyChannelKey] == "" {
+		return a.favoriteKeys[chKey]
+	}
 	key := favoriteLookupCacheKey{
 		cfgID:        cfg.ID,
 		cfgRev:       a.configRevs[cfg.ID],
@@ -6178,7 +6030,7 @@ func (a *app) isChannelFavorited(cfg *model.Config, ch model.Channel) bool {
 	if v, ok := a.favoriteLookup[key]; ok {
 		return v
 	}
-	favorited := a.favoriteKeys[source.SnapshotChannelWithSource(ch, cfg).RecomputeKey()]
+	favorited := a.favoriteKeys[source.SnapshotChannelKeyWithSource(ch, cfg)]
 	if a.favoriteLookup == nil {
 		a.favoriteLookup = make(map[favoriteLookupCacheKey]bool, 256)
 	} else if len(a.favoriteLookup) >= maxFavoriteLookupCache {
@@ -6648,19 +6500,20 @@ func (a *app) setInfoNotice(msg string) {
 func (a *app) mountToastFor(w *windowSignals) {
 	c := ui.Current()
 	feedback.ToastHost(feedback.ToastHostProps{Placement: feedback.ToastBottomRight})
-	revSig := a.ensureRevisionSignal()
-	ui.Watch(func() watchWindowState {
+	a.ensureRevisionSlots()
+	idxs := changeSlotIndices(changeNotices)
+	ui.Watch(func() watchSlotState {
 		if w == nil || !w.alive || (w.hidden != nil && w.hidden.Get()) {
-			return watchWindowState{}
+			return watchSlotState{}
 		}
 		if w.active != nil && !w.active.Get() {
-			return watchWindowState{}
+			return watchSlotState{}
 		}
-		return watchWindowState{
-			visible:   true,
-			revisions: maskRevisions(revSig.Get(), changeNotices),
+		return watchSlotState{
+			visible: true,
+			revSum:  a.readSlotSum(idxs),
 		}
-	}, func(cur, _ watchWindowState) {
+	}, func(cur, _ watchSlotState) {
 		if !cur.visible || w == nil || !w.alive {
 			return
 		}
@@ -9501,8 +9354,11 @@ func (a *app) seedMainSignals(w *windowSignals) {
 	cfg.cardsRev = ui.NewSignal[uint64](0)
 	cfg.selectionEpoch = ui.NewSignal(a.selectionEpoch)
 	cfg.configs = ui.NewSignalFunc(slices.Clone(a.configs), nil)
+	cfg.recordConfigs(a.configs, a.configsViewRev)
 	cfg.favorites = ui.NewSignalFunc(slices.Clone(a.favorites), nil)
+	cfg.recordFavorites(a.favorites, a.favoritesRev)
 	cfg.recentPlayed = ui.NewSignalFunc(slices.Clone(a.recentPlayed), nil)
+	cfg.recordRecentPlayed(a.recentPlayed, a.recentPlayedRev)
 	var batchIDs []string
 	for id, on := range a.batchSelected {
 		if on {
@@ -9561,12 +9417,12 @@ func (a *app) projectMainNavigation(w *windowSignals) {
 // projectMainCatalog publishes the catalog and search model into the window.
 func (a *app) projectMainCatalog(w *windowSignals) {
 	cfg := &w.catalog
-	cfg.configs.Set(slices.Clone(a.configs))
+	cfg.syncConfigs(a.configs, a.configsViewRev, true)
 	cfg.activeConfigRev.Set(a.configRevs[a.activeConfigID])
 	cfg.configsRev.Set(a.configsViewRev)
-	cfg.favorites.Set(slices.Clone(a.favorites))
+	cfg.syncFavorites(a.favorites, a.favoritesRev, true)
 	cfg.favoritesRev.Set(a.favoritesRev)
-	cfg.recentPlayed.Set(slices.Clone(a.recentPlayed))
+	cfg.syncRecentPlayed(a.recentPlayed, a.recentPlayedRev, true)
 	cfg.searchQuery.Set(a.searchQuery)
 	cfg.favSearchQuery.Set(a.favSearchQuery)
 	cfg.favGroupFilter.Set(a.favGroupFilter)
@@ -9579,16 +9435,18 @@ func (a *app) projectMainCatalog(w *windowSignals) {
 	cfg.batchSelectMode.Set(a.batchSelectMode)
 	cfg.configsEditMode.Set(a.configsEditMode)
 	cfg.showArchivedConfigs.Set(a.showArchivedConfigs)
-	sync := make(map[string]bool, len(a.batchSelected))
-	for id, on := range a.batchSelected {
-		if on {
-			sync[id] = true
-			cfg.batchSelected.Add(id)
+	if len(a.batchSelected) > 0 || cfg.batchSelected.Len() > 0 {
+		sync := make(map[string]bool, len(a.batchSelected))
+		for id, on := range a.batchSelected {
+			if on {
+				sync[id] = true
+				cfg.batchSelected.Add(id)
+			}
 		}
-	}
-	for _, id := range cfg.batchSelected.PeekKeys() {
-		if !sync[id] {
-			cfg.batchSelected.Delete(id)
+		for _, id := range cfg.batchSelected.PeekKeys() {
+			if !sync[id] {
+				cfg.batchSelected.Delete(id)
+			}
 		}
 	}
 }

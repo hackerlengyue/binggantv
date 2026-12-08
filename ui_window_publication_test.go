@@ -319,3 +319,85 @@ func TestWindowPublicationInactiveToastDoesNotSteal(t *testing.T) {
 		t.Fatalf("active window did not drain its notice: %+v", a.scopedNotices)
 	}
 }
+
+func TestPublishUIPerBitDoesNotWakeUnrelatedWatchers(t *testing.T) {
+	a := newApp()
+	a.settings.language = "简体中文"
+	var unrelatedComputes, unrelatedApplies, transportApplies int
+	tt := newUITester(t, func() {
+		a.mountWindowUI(windowMain, func(w *windowSignals) {
+			a.watchWindowUI(w, changeCatalog, func() {
+				unrelatedApplies++
+			})
+			// Directly subscribe to changeSettings slot to verify compute does not re-run.
+			a.ensureRevisionSlots()
+			settingsIdxs := changeSlotIndices(changeSettings)
+			ui.Watch(func() uint64 {
+				unrelatedComputes++
+				return a.readSlotSum(settingsIdxs)
+			}, func(_, _ uint64) {})
+			a.watchWindowUI(w, changePlayerTransport, func() {
+				transportApplies++
+			})
+		})()
+	}, 400, 300)
+	tt.Frame()
+
+	compBefore := unrelatedComputes
+	appBefore := unrelatedApplies
+	trBefore := transportApplies
+	for range 10 {
+		a.publishUI(changePlayerTransport)
+	}
+	tt.Frame()
+
+	if unrelatedComputes != compBefore {
+		t.Fatalf("unrelated watcher compute ran %d times on changePlayerTransport, want 0", unrelatedComputes-compBefore)
+	}
+	if unrelatedApplies != appBefore {
+		t.Fatalf("unrelated watcher apply ran %d times on changePlayerTransport, want 0", unrelatedApplies-appBefore)
+	}
+	if transportApplies <= trBefore {
+		t.Fatalf("transport watcher did not fire: %d -> %d", trBefore, transportApplies)
+	}
+}
+
+func BenchmarkPublishUI_TransportTickWith10Watchers(b *testing.B) {
+	a := newApp()
+	a.settings.language = "简体中文"
+	unrelatedChanges := []uiChange{
+		changeAppearance,
+		changeNavigation,
+		changeCatalog,
+		changeCatalogCards,
+		changePlayerChrome,
+		changePlayerGuide,
+		changeSplitLayout,
+		changeBrowserTabs,
+		changeSettings,
+		changeModal,
+	}
+	var transportHits int
+	tt := newUITester(b, func() {
+		a.mountWindowUI(windowMain, func(w *windowSignals) {
+			for _, ch := range unrelatedChanges {
+				a.watchWindowUI(w, ch, func() {})
+			}
+			a.watchWindowUI(w, changePlayerTransport, func() {
+				transportHits++
+			})
+		})()
+	}, 400, 300)
+	tt.Frame()
+	transportHits = 0
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		a.publishUI(changePlayerTransport)
+	}
+	b.StopTimer()
+	if transportHits == 0 {
+		b.Fatal("transport watcher did not fire")
+	}
+}
