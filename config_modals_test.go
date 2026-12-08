@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1822,4 +1823,161 @@ func TestValidCustomHeaderLinesHostPort(t *testing.T) {
 			t.Errorf("validCustomHeaderLines(%q, allowEquals=%v) = %v, want %v", tc.raw, tc.allowEquals, got, tc.want)
 		}
 	}
+}
+
+func BenchmarkProjectModalSignals_AllClosed(b *testing.B) {
+	a := newApp()
+	cfgs := make([]*model.Config, 64)
+	for i := range cfgs {
+		c := &model.Config{
+			ID:           fmt.Sprintf("cfg-%03d", i),
+			Title:        fmt.Sprintf("Subscription %03d", i),
+			Type:         model.ConfigTypeRemote,
+			RemoteURL:    fmt.Sprintf("https://example.test/sub-%03d.m3u", i),
+			ChannelCount: 200,
+			Selected:     i == 0,
+		}
+		c.NormalizeDefaults()
+		cfgs[i] = c
+	}
+	a.setConfigs(cfgs)
+	favs := make([]model.Favorite, 120)
+	for i := range favs {
+		ch := model.Channel{
+			model.KeyName: fmt.Sprintf("Fav %03d", i),
+			model.KeyURL:  fmt.Sprintf("https://example.test/live/%03d.m3u8", i),
+		}
+		favs[i] = model.Favorite{Key: ch.Key(), Channel: ch}
+	}
+	a.favorites = favs
+	a.userProxies = []model.UserProxy{
+		{ID: "proxy-1", Name: "HK", Type: "SOCKS5", Host: "127.0.0.1", Port: "1080"},
+	}
+
+	var ws *windowSignals
+	var fs *modalFormSignals
+	tt := newUITester(b, a.mountWindowUI(windowMain, func(w *windowSignals) {
+		a.ensureModalSignals(w)
+		ws = w
+		fs = newModalFormSignals()
+		a.watchModalSignals(w, fs)
+	}), 1024, 768)
+	tt.Frame()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		a.projectModalSignals(ws, fs)
+	}
+}
+
+func BenchmarkMergeSourcePickerRender(b *testing.B) {
+	a := newApp()
+	cfgs := make([]*model.Config, 160)
+	selected := make([]string, 0, 50)
+	for i := range cfgs {
+		id := fmt.Sprintf("cfg-%03d", i)
+		c := &model.Config{
+			ID:           id,
+			Title:        fmt.Sprintf("Source %03d", i),
+			Type:         model.ConfigTypeRemote,
+			RemoteURL:    fmt.Sprintf("https://example.test/%03d.m3u", i),
+			ChannelCount: 100 + i,
+			Selected:     i == 0,
+		}
+		c.NormalizeDefaults()
+		cfgs[i] = c
+		if i%3 == 0 && len(selected) < 50 {
+			selected = append(selected, id)
+		}
+	}
+	a.setConfigs(cfgs)
+	a.addModalOpen = true
+	a.addTabIndex = 5 // Merge tab
+	a.mergeSelectedIDs = slices.Clone(selected)
+
+	var fs *modalFormSignals
+	tt := newUITester(b, a.mountWindowUI(windowMain, func(w *windowSignals) {
+		applyAPTVTheme(w, false)
+		a.ensureModalSignals(w)
+		fs = newModalFormSignals()
+		a.watchModalSignals(w, fs)
+		a.renderMergeSourcePicker(w, fs, "bench-merge", "聚合来源", nil, func() bool { return false })
+	}), 1024, 900)
+	tt.Frame()
+
+	selA := slices.Clone(selected)
+	selB := slices.Clone(selected)
+	selB[0], selB[len(selB)-1] = selB[len(selB)-1], selB[0]
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if i%2 == 0 {
+			fs.mergeSelected.Set(selB)
+		} else {
+			fs.mergeSelected.Set(selA)
+		}
+		tt.Frame()
+	}
+}
+
+var benchProbeKeySink string
+
+func BenchmarkChannelProbeCacheKeyForURL(b *testing.B) {
+	a := newApp()
+	cfg := &model.Config{
+		ID:        "cfg-probe-bench",
+		Type:      model.ConfigTypeRemote,
+		RemoteURL: "https://example.test/list.m3u",
+	}
+	cfg.NormalizeDefaults()
+	chDefault := model.Channel{
+		model.KeyName: "CCTV-1",
+		model.KeyURL:  "https://stream.example.test/cctv1/index.m3u8",
+	}
+	chCustom := model.Channel{
+		model.KeyName:          "CCTV-5+",
+		model.KeyURL:           "rtsp://stream.example.test/cctv5p/live",
+		model.KeyHTTPReferrer:  "https://origin.example.test/",
+		model.KeyHTTPUserAgent: "CustomPlayer/2.0",
+		model.KeyHTTPHeader:    "X-Token: abc123\nX-Region: hk",
+	}
+	a.settings.rtspOverTCP = true
+
+	b.Run("DefaultInPass", func(b *testing.B) {
+		for _, k := range []string{"HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy"} {
+			b.Setenv(k, "")
+		}
+		endPass := a.beginRemoteLogoRenderPass()
+		defer endPass()
+		url := chDefault.URL()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			benchProbeKeySink = a.channelProbeCacheKeyForURL(cfg, chDefault, url)
+		}
+	})
+
+	b.Run("CustomHeadersRTSP", func(b *testing.B) {
+		endPass := a.beginRemoteLogoRenderPass()
+		defer endPass()
+		url := chCustom.URL()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			benchProbeKeySink = a.channelProbeCacheKeyForURL(cfg, chCustom, url)
+		}
+	})
+
+	b.Run("RemoteLogoSysProxyScope_WithEnv", func(b *testing.B) {
+		b.Setenv("HTTP_PROXY", "http://127.0.0.1:7890")
+		b.Setenv("HTTPS_PROXY", "http://127.0.0.1:7890")
+		b.Setenv("NO_PROXY", "localhost,127.0.0.1,.local")
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := 0; i < b.N; i++ {
+			benchProbeKeySink = remoteLogoSysProxyScope()
+		}
+	})
 }

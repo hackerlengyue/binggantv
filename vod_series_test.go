@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -2319,6 +2320,60 @@ func TestCloseToTrayMemoryWarningEvictsAllVODSeriesAndReloadsOnRestore(t *testin
 			if tc.openModal && infoHits.Load() != 1 {
 				t.Fatalf("expected 1 series info reload fetch, got %d", infoHits.Load())
 			}
+		})
+	}
+}
+
+func BenchmarkPersistRefreshedStalkerSession(b *testing.B) {
+	st, err := store.Open(filepath.Join(b.TempDir(), "stalker_bench.db"))
+	if err != nil {
+		b.Fatalf("store.Open: %v", err)
+	}
+	b.Cleanup(func() { _ = st.Close() })
+
+	channels := make([]model.Channel, 5000)
+	for i := range channels {
+		channels[i] = model.Channel{
+			model.KeyName:       fmt.Sprintf("Stalker Live Channel %04d", i),
+			model.KeyURL:        fmt.Sprintf("http://portal.example.test/ch/%04d.ts", i),
+			model.KeyGroupTitle: fmt.Sprintf("Category %02d", i%40),
+			model.KeyTvgID:      fmt.Sprintf("epg-%04d", i),
+			model.KeyTvgLogo:    fmt.Sprintf("http://portal.example.test/logos/%04d.png", i),
+		}
+	}
+	cfg := &model.Config{
+		ID:        "cfg-stalker-bench",
+		Title:     "Stalker Bench",
+		Type:      model.ConfigTypeStalker,
+		RemoteURL: "http://portal.example.test/c/",
+		Password:  "00:1A:79:AA:BB:CC",
+		MetaData: map[string]string{
+			"endpoint": "http://portal.example.test/stalker_portal/server/load.php",
+			"token":    "tok-initial",
+		},
+		Channels:     channels,
+		ChannelCount: len(channels),
+		Selected:     true,
+	}
+	cfg.NormalizeDefaults()
+	if err := st.SaveConfig(cfg); err != nil {
+		b.Fatalf("SaveConfig: %v", err)
+	}
+
+	a := newAppWithStore(st)
+	live := a.findConfigByID(cfg.ID)
+	if live == nil {
+		b.Fatal("live config missing")
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		snap := captureStalkerCatalogSnapshot(live)
+		nextTok := fmt.Sprintf("tok-%d", i+1)
+		a.persistRefreshedStalkerSession(cfg.ID, snap, map[string]string{
+			"endpoint": "http://portal.example.test/stalker_portal/server/load.php",
+			"token":    nextTok,
 		})
 	}
 }

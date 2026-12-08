@@ -484,12 +484,6 @@ func (r *shortcutRegistry) Actions(scope ShortcutScope) []ShortcutAction {
 	return out
 }
 
-// ActionByID looks up a catalog action by ID.
-func (r *shortcutRegistry) ActionByID(actionID string) (ShortcutAction, bool) {
-	act, ok := shortcutActionIndex[actionID]
-	return act, ok
-}
-
 // BindingFor returns the effective binding for actionID (override if set, else default).
 func (r *shortcutRegistry) BindingFor(actionID string) ShortcutBinding {
 	if r != nil {
@@ -619,6 +613,58 @@ func (r *shortcutRegistry) ReplaceBinding(actionID string, binding ShortcutBindi
 	return nil
 }
 
+type shortcutRegistrySnapshot struct {
+	overrides    map[string]ShortcutBinding
+	loadedTokens map[string]string
+}
+
+func (r *shortcutRegistry) snapshot() shortcutRegistrySnapshot {
+	if r == nil {
+		return shortcutRegistrySnapshot{}
+	}
+	ov := make(map[string]ShortcutBinding, len(r.overrides))
+	for k, v := range r.overrides {
+		ov[k] = v
+	}
+	lt := make(map[string]string, len(r.loadedTokens))
+	for k, v := range r.loadedTokens {
+		lt[k] = v
+	}
+	return shortcutRegistrySnapshot{overrides: ov, loadedTokens: lt}
+}
+
+func (r *shortcutRegistry) restore(snap shortcutRegistrySnapshot) {
+	if r == nil {
+		return
+	}
+	clear(r.overrides)
+	for k, v := range snap.overrides {
+		r.overrides[k] = v
+	}
+	clear(r.loadedTokens)
+	for k, v := range snap.loadedTokens {
+		r.loadedTokens[k] = v
+	}
+}
+
+func portableDefaultShortcutToken(act ShortcutAction) string {
+	return shortcutBindingTokenForOS("darwin", act.Default)
+}
+
+func (r *shortcutRegistry) dropCollidingPreservedTokens(scope ShortcutScope, excludeID, claimedToken string) {
+	if r == nil || claimedToken == "" {
+		return
+	}
+	for id, tok := range r.loadedTokens {
+		if id == excludeID || tok != claimedToken || r.IsOverridden(id) {
+			continue
+		}
+		if other, ok := shortcutActionIndex[id]; ok && other.Scope == scope {
+			delete(r.loadedTokens, id)
+		}
+	}
+}
+
 func (r *shortcutRegistry) setOverrideLocked(act ShortcutAction, binding ShortcutBinding) {
 	if r.overrides == nil {
 		r.overrides = make(map[string]ShortcutBinding)
@@ -626,14 +672,17 @@ func (r *shortcutRegistry) setOverrideLocked(act ShortcutAction, binding Shortcu
 	// Any direct set, replace, unbound, or reset invalidates the spelling that
 	// was loaded from disk; only LoadOverridesJSON re-records it.
 	delete(r.loadedTokens, act.ID)
+	goos := shortcutRuntimeOS()
 	// A binding that only reaches the default through the platform's Ctrl/Cmd
 	// alias (Ctrl+R for a Cmd+R default on Windows/Linux) changes nothing on
 	// this host, so it must not persist as an override.
-	if shortcutBindingsEquivalentForOS(shortcutRuntimeOS(), binding, act.Default) {
+	if shortcutBindingsEquivalentForOS(goos, binding, act.Default) {
 		delete(r.overrides, act.ID)
+		r.dropCollidingPreservedTokens(act.Scope, act.ID, portableDefaultShortcutToken(act))
 		return
 	}
 	r.overrides[act.ID] = binding
+	r.dropCollidingPreservedTokens(act.Scope, act.ID, shortcutBindingTokenForOS(goos, binding))
 }
 
 // ResetAction reverts a single action back to its default binding. If another
@@ -655,6 +704,7 @@ func (r *shortcutRegistry) ResetAction(actionID string) bool {
 	}
 	delete(r.overrides, actionID)
 	delete(r.loadedTokens, actionID)
+	r.dropCollidingPreservedTokens(act.Scope, actionID, portableDefaultShortcutToken(act))
 	return true
 }
 
@@ -668,33 +718,125 @@ func (r *shortcutRegistry) ResetAll() bool {
 	return true
 }
 
+// resolvePortableShortcutTokens resolves non-colliding relocating portable
+// tokens across unaliased modifier space ("ctrl+…" != "cmd+…"). Entries marked
+// in locked (active local overrides) are placed before unlocked preserved
+// cross-OS tokens so an explicit local edit always takes precedence.
+func resolvePortableShortcutTokens(candidates map[string]string, locked map[string]bool) map[string]bool {
+	if len(candidates) == 0 {
+		return nil
+	}
+	isRelocating := func(act ShortcutAction, tok string) bool {
+		return tok != "" && tok != portableDefaultShortcutToken(act)
+	}
+	usedByScope := map[ShortcutScope]map[string]string{
+		ScopeMain:   make(map[string]string),
+		ScopePlayer: make(map[string]string),
+	}
+	dropped := make(map[string]bool, len(candidates))
+	var applied map[string]bool
+	for {
+		for _, used := range usedByScope {
+			clear(used)
+		}
+		for _, act := range defaultShortcutCatalog {
+			tok, has := candidates[act.ID]
+			if has && (tok == "" || (isRelocating(act, tok) && !dropped[act.ID])) {
+				continue
+			}
+			if defTok := portableDefaultShortcutToken(act); defTok != "" {
+				usedByScope[act.Scope][defTok] = act.ID
+			}
+		}
+		applied = make(map[string]bool, len(candidates))
+		applyPass := func(wantLocked bool) {
+			for _, act := range defaultShortcutCatalog {
+				if (locked != nil && locked[act.ID]) != wantLocked {
+					continue
+				}
+				tok, has := candidates[act.ID]
+				if !has || !isRelocating(act, tok) || dropped[act.ID] {
+					continue
+				}
+				if _, taken := usedByScope[act.Scope][tok]; taken {
+					continue
+				}
+				usedByScope[act.Scope][tok] = act.ID
+				applied[act.ID] = true
+			}
+		}
+		applyPass(true)
+		applyPass(false)
+
+		var losers []string
+		for _, act := range defaultShortcutCatalog {
+			tok, has := candidates[act.ID]
+			defTok := portableDefaultShortcutToken(act)
+			if !has || !isRelocating(act, tok) || applied[act.ID] || dropped[act.ID] || defTok == "" {
+				continue
+			}
+			if owner := usedByScope[act.Scope][defTok]; owner != "" && owner != act.ID && applied[owner] {
+				losers = append(losers, owner)
+			}
+		}
+		if len(losers) == 0 {
+			break
+		}
+		for _, id := range losers {
+			dropped[id] = true
+		}
+	}
+	return applied
+}
+
 // OverridesMap returns a fresh map containing what must persist: effective
-// non-default overrides ("" means explicitly unbound), plus loaded cross-OS
-// spellings such as "ctrl+f" that already resolve to the local Ctrl/Cmd+F
-// default. Dropping those spellings would rewrite a synced macOS ⌃F as ⌘F the
-// next time any unrelated shortcut is saved.
+// non-default overrides ("" means explicitly unbound), loaded cross-OS
+// spellings such as "ctrl+f" that resolve to the local Ctrl/Cmd+F default, and
+// untouched cross-OS relocating tokens (such as macOS "ctrl+r" alongside
+// default "cmd+r") that fell back locally due to Ctrl/Cmd aliasing.
 func (r *shortcutRegistry) OverridesMap() map[string]string {
 	if r == nil || (len(r.overrides) == 0 && len(r.loadedTokens) == 0) {
 		return nil
 	}
 	goos := shortcutRuntimeOS()
-	out := make(map[string]string, len(r.overrides)+1)
+	out := make(map[string]string, len(r.overrides)+len(r.loadedTokens))
+	candidates := make(map[string]string, len(r.overrides)+len(r.loadedTokens))
+	locked := make(map[string]bool, len(r.overrides)+len(r.loadedTokens))
 	for id, b := range r.overrides {
 		act, ok := shortcutActionIndex[id]
 		if !ok || shortcutBindingsEquivalentForOS(goos, b, act.Default) {
 			continue
 		}
-		out[id] = r.overrideToken(goos, id, b)
+		tok := r.overrideToken(goos, id, b)
+		out[id] = tok
+		candidates[id] = tok
+		locked[id] = true
 	}
-	for id := range r.loadedTokens {
+	hasPreservedRelocating := false
+	for id, tok := range r.loadedTokens {
 		if _, persisted := out[id]; persisted {
 			continue
 		}
 		if _, overridden := r.overrides[id]; overridden {
 			continue
 		}
-		if token, ok := r.spellingOnlyToken(goos, id); ok {
-			out[id] = token
+		if spTok, ok := r.spellingOnlyToken(goos, id); ok {
+			out[id] = spTok
+			candidates[id] = spTok
+			locked[id] = true
+			continue
+		}
+		if act, ok := shortcutActionIndex[id]; ok && tok != "" && tok != portableDefaultShortcutToken(act) {
+			candidates[id] = tok
+			hasPreservedRelocating = true
+		}
+	}
+	if hasPreservedRelocating {
+		portableApplied := resolvePortableShortcutTokens(candidates, locked)
+		for id, tok := range candidates {
+			if !locked[id] && portableApplied[id] {
+				out[id] = tok
+			}
 		}
 	}
 	if len(out) == 0 {
@@ -862,9 +1004,24 @@ func (r *shortcutRegistry) LoadOverridesJSON(raw string) error {
 		}
 	}
 
+	var portableApplied map[string]bool
+	if shortcutCtrlCmdAliasedForOS(goos) && len(entries) > 0 {
+		rawTokens := make(map[string]string, len(entries))
+		for id, entry := range entries {
+			rawTokens[id] = entry.token
+		}
+		portableApplied = resolvePortableShortcutTokens(rawTokens, nil)
+	}
+
 	for _, act := range defaultShortcutCatalog {
 		entry, hasEntry := entries[act.ID]
-		if !hasEntry || dropped[act.ID] {
+		if !hasEntry {
+			continue
+		}
+		if dropped[act.ID] {
+			if !entry.unbind && entry.relocating && portableApplied[act.ID] {
+				r.loadedTokens[act.ID] = entry.token
+			}
 			continue
 		}
 		if entry.unbind {
@@ -883,6 +1040,12 @@ func (r *shortcutRegistry) LoadOverridesJSON(raw string) error {
 			continue
 		}
 		if !applied[act.ID] {
+			// Preserve valid cross-OS relocating tokens (such as macOS "ctrl+r"
+			// alongside default "cmd+r") when they collide locally only due to
+			// Ctrl/Cmd aliasing, so unrelated saves never discard them.
+			if portableApplied[act.ID] {
+				r.loadedTokens[act.ID] = entry.token
+			}
 			continue
 		}
 		r.setOverrideLocked(act, entry.binding)
@@ -933,38 +1096,53 @@ func (a *app) loadShortcutsFromStore() {
 	a.shortcutsLoaded = true
 }
 
+var errShortcutRestorePending = errors.New("shortcut persistence blocked during backup restore")
+
+func (a *app) shortcutPersistErrorKey(err error) string {
+	if a != nil && a.isShuttingDown() {
+		return "应用正在退出"
+	}
+	if errors.Is(err, errShortcutRestorePending) || (a != nil && a.storeRestorePending.Load()) {
+		return "正在导入..."
+	}
+	return "本地存储不可用"
+}
+
 // persistShortcuts writes ONLY non-default overrides to kv_settings under
 // "shortcuts_v1", deleting the key when all bindings are at their defaults.
-func (a *app) persistShortcuts() {
+func (a *app) persistShortcuts() error {
 	if a == nil || a.store == nil {
-		return
+		return nil
 	}
 	expectedEpoch := a.storeEpoch.Load()
 	if a.storeRestorePending.Load() {
-		return
+		return errShortcutRestorePending
 	}
 	finish, err := a.beginUIStoreBarrier("")
 	if err != nil {
-		return
+		return err
 	}
 	defer finish()
 	if a.storeRestorePending.Load() || a.storeEpoch.Load() != expectedEpoch {
-		return
+		return errShortcutRestorePending
 	}
 	encoded, err := a.shortcutReg().MarshalOverrides()
 	if err != nil {
 		log.Printf("kankan: 序列化快捷键配置失败: %v", err)
-		return
+		return err
 	}
 	if encoded == "" {
 		if err := a.store.DeleteSetting(kvKeyShortcuts); err != nil {
 			log.Printf("kankan: 清除快捷键配置失败: %v", err)
+			return err
 		}
-		return
+		return nil
 	}
 	if err := a.store.SetSetting(kvKeyShortcuts, encoded); err != nil {
 		log.Printf("kankan: 保存快捷键配置失败: %v", err)
+		return err
 	}
+	return nil
 }
 
 // shortcutSearchHotkey formats a binding that the search bar can display and register.
@@ -1233,9 +1411,19 @@ func (a *app) applyCapturedShortcut(actionID string, binding ShortcutBinding) bo
 	a.shortcutConflictActionID = ""
 	a.shortcutError = ""
 
-	err := a.shortcutReg().SetBinding(actionID, binding)
+	reg := a.shortcutReg()
+	snap := reg.snapshot()
+	err := reg.SetBinding(actionID, binding)
 	if err == nil {
-		a.persistShortcuts()
+		if persistErr := a.persistShortcuts(); persistErr != nil {
+			reg.restore(snap)
+			a.shortcutError = a.shortcutPersistErrorKey(persistErr)
+			if wasRecording {
+				a.notifyShortcutsMenuBarChanged()
+			}
+			a.publishUI(changeShortcuts)
+			return false
+		}
 		a.notifyShortcutsMenuBarChanged()
 		a.publishShortcutChange()
 		return true
@@ -1268,11 +1456,61 @@ func (a *app) confirmReplaceShortcutConflict() bool {
 	}
 	actionID := a.shortcutConflictActionID
 	binding := a.shortcutConflict.Binding
-	if err := a.shortcutReg().ReplaceBinding(actionID, binding); err != nil {
+	wasRecording := a.shortcutRecordingID != ""
+	reg := a.shortcutReg()
+	snap := reg.snapshot()
+	if err := reg.ReplaceBinding(actionID, binding); err != nil {
 		return false
 	}
-	a.clearShortcutSettingsUIState()
-	a.persistShortcuts()
+	a.shortcutRecordingID = ""
+	a.shortcutConflict = nil
+	a.shortcutConflictActionID = ""
+	a.shortcutError = ""
+	if persistErr := a.persistShortcuts(); persistErr != nil {
+		reg.restore(snap)
+		a.shortcutError = a.shortcutPersistErrorKey(persistErr)
+		if wasRecording {
+			a.notifyShortcutsMenuBarChanged()
+		}
+		a.publishUI(changeShortcuts)
+		return false
+	}
+	a.notifyShortcutsMenuBarChanged()
+	a.publishShortcutChange()
+	return true
+}
+
+// commitShortcutMutation runs fn on a's shortcutRegistry and persists the
+// result, rolling back in-memory state and setting shortcutError on failure.
+func (a *app) commitShortcutMutation(alwaysPersist bool, fn func(*shortcutRegistry) bool) bool {
+	if a == nil {
+		return false
+	}
+	wasRecording := a.shortcutRecordingID != ""
+	a.shortcutRecordingID = ""
+	a.shortcutConflict = nil
+	a.shortcutConflictActionID = ""
+	a.shortcutError = ""
+
+	reg := a.shortcutReg()
+	snap := reg.snapshot()
+	changed := fn(reg)
+	if !changed && !alwaysPersist {
+		if wasRecording {
+			a.notifyShortcutsMenuBarChanged()
+		}
+		a.publishShortcutChange()
+		return false
+	}
+	if persistErr := a.persistShortcuts(); persistErr != nil {
+		reg.restore(snap)
+		a.shortcutError = a.shortcutPersistErrorKey(persistErr)
+		if wasRecording {
+			a.notifyShortcutsMenuBarChanged()
+		}
+		a.publishUI(changeShortcuts)
+		return false
+	}
 	a.notifyShortcutsMenuBarChanged()
 	a.publishShortcutChange()
 	return true
@@ -1280,39 +1518,22 @@ func (a *app) confirmReplaceShortcutConflict() bool {
 
 // unbindShortcutAction explicitly unbinds actionID and persists the change.
 func (a *app) unbindShortcutAction(actionID string) {
-	if a == nil {
-		return
-	}
-	a.clearShortcutSettingsUIState()
-	if err := a.shortcutReg().SetBinding(actionID, ShortcutBinding{}); err == nil {
-		a.persistShortcuts()
-		a.notifyShortcutsMenuBarChanged()
-		a.publishShortcutChange()
-	}
+	a.commitShortcutMutation(false, func(reg *shortcutRegistry) bool {
+		return reg.SetBinding(actionID, ShortcutBinding{}) == nil
+	})
 }
 
 // resetShortcutAction restores one action to its default binding.
 func (a *app) resetShortcutAction(actionID string) {
-	if a == nil {
-		return
-	}
-	a.clearShortcutSettingsUIState()
-	if a.shortcutReg().ResetAction(actionID) {
-		a.persistShortcuts()
-		a.notifyShortcutsMenuBarChanged()
-		a.publishShortcutChange()
-	}
+	a.commitShortcutMutation(false, func(reg *shortcutRegistry) bool {
+		return reg.ResetAction(actionID)
+	})
 }
 
 // resetAllShortcuts restores every action to its default binding and removes
 // the shortcuts_v1 setting key.
-func (a *app) resetAllShortcuts() {
-	if a == nil {
-		return
-	}
-	a.clearShortcutSettingsUIState()
-	a.shortcutReg().ResetAll()
-	a.persistShortcuts()
-	a.notifyShortcutsMenuBarChanged()
-	a.publishShortcutChange()
+func (a *app) resetAllShortcuts() bool {
+	return a.commitShortcutMutation(true, func(reg *shortcutRegistry) bool {
+		return reg.ResetAll()
+	})
 }

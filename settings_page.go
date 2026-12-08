@@ -1506,81 +1506,44 @@ func (a *app) recordDLNAPendingRenderingLocked(myGen uint64, media dlna.Received
 	if cur != nil && cur.recvGen == myGen && media.MediaGen != 0 && cur.mediaGen > media.MediaGen {
 		return
 	}
+	ensureCur := func() *dlnaPendingRendering {
+		if cur != nil && cur.recvGen == myGen && cur.mediaGen == media.MediaGen {
+			return cur
+		}
+		next := &dlnaPendingRendering{recvGen: myGen, mediaGen: media.MediaGen}
+		dlnaPendingRenderings.Store(a, next)
+		return next
+	}
 	switch media.Action {
 	case "SetAVTransportURI":
 		dlnaPendingRenderings.Store(a, &dlnaPendingRendering{
-			recvGen:           myGen,
-			mediaGen:          media.MediaGen,
-			volume:            media.Volume,
-			muted:             media.Muted,
-			hasVolume:         media.HasRenderingState,
-			hasMuted:          media.HasRenderingState,
-			hasRenderingState: media.HasRenderingState,
+			recvGen: myGen, mediaGen: media.MediaGen, volume: media.Volume, muted: media.Muted,
+			hasVolume: media.HasRenderingState, hasMuted: media.HasRenderingState, hasRenderingState: media.HasRenderingState,
 		})
 	case "Play":
-		if cur != nil && cur.recvGen == myGen && cur.mediaGen == media.MediaGen {
-			if media.HasRenderingState {
-				cur.volume = media.Volume
-				cur.muted = media.Muted
-				cur.hasVolume = true
-				cur.hasMuted = true
-				cur.hasRenderingState = true
-			}
-			return
+		r := ensureCur()
+		if media.HasRenderingState {
+			r.volume, r.muted = media.Volume, media.Muted
+			r.hasVolume, r.hasMuted, r.hasRenderingState = true, true, true
 		}
-		dlnaPendingRenderings.Store(a, &dlnaPendingRendering{
-			recvGen:           myGen,
-			mediaGen:          media.MediaGen,
-			volume:            media.Volume,
-			muted:             media.Muted,
-			hasVolume:         media.HasRenderingState,
-			hasMuted:          media.HasRenderingState,
-			hasRenderingState: media.HasRenderingState,
-		})
 	case "SetVolume":
-		if cur != nil && cur.recvGen == myGen && cur.mediaGen == media.MediaGen {
-			cur.volume = media.Volume
-			cur.hasVolume = true
-			if media.HasRenderingState {
-				if !cur.hasMuted {
-					cur.muted = media.Muted
-					cur.hasMuted = true
-				}
-				cur.hasRenderingState = true
+		r := ensureCur()
+		r.volume, r.hasVolume = media.Volume, true
+		if media.HasRenderingState {
+			if !r.hasMuted {
+				r.muted, r.hasMuted = media.Muted, true
 			}
-			return
+			r.hasRenderingState = true
 		}
-		dlnaPendingRenderings.Store(a, &dlnaPendingRendering{
-			recvGen:           myGen,
-			mediaGen:          media.MediaGen,
-			volume:            media.Volume,
-			muted:             media.Muted,
-			hasVolume:         true,
-			hasMuted:          media.HasRenderingState,
-			hasRenderingState: media.HasRenderingState,
-		})
 	case "SetMute":
-		if cur != nil && cur.recvGen == myGen && cur.mediaGen == media.MediaGen {
-			cur.muted = media.Muted
-			cur.hasMuted = true
-			if media.HasRenderingState {
-				if !cur.hasVolume {
-					cur.volume = media.Volume
-					cur.hasVolume = true
-				}
-				cur.hasRenderingState = true
+		r := ensureCur()
+		r.muted, r.hasMuted = media.Muted, true
+		if media.HasRenderingState {
+			if !r.hasVolume {
+				r.volume, r.hasVolume = media.Volume, true
 			}
-			return
+			r.hasRenderingState = true
 		}
-		dlnaPendingRenderings.Store(a, &dlnaPendingRendering{
-			recvGen:           myGen,
-			mediaGen:          media.MediaGen,
-			volume:            media.Volume,
-			muted:             media.Muted,
-			hasVolume:         media.HasRenderingState,
-			hasMuted:          true,
-			hasRenderingState: media.HasRenderingState,
-		})
 	}
 }
 
@@ -1612,29 +1575,12 @@ func (a *app) mergeDLNAPendingRenderingLocked(myGen uint64, media dlna.ReceivedM
 }
 
 // applyDLNAReceivedCast records the accepted cast and opens it in the player.
-// Both the receiver generation and the active media generation are rechecked
-// under dlnaPositionMu before mutating player state or opening playback,
-// because a Stop, newer SetAVTransportURI, upload, or receiver restart can
-// advance dlnaActiveMediaGen after guard setup finished its earlier check.
 func (a *app) applyDLNAReceivedCast(myGen uint64, media dlna.ReceivedMedia, rawURL, playURL, title string, play bool) {
 	a.applyDLNAReceivedCastWithProxyForSeq(myGen, media, rawURL, playURL, nil, title, play, false, 0, false, 0)
 }
 
 func (a *app) applyDLNAReceivedCastForSeq(myGen uint64, media dlna.ReceivedMedia, rawURL, playURL, title string, play bool, castLocalSeq uint64) {
 	a.applyDLNAReceivedCastWithProxyForSeq(myGen, media, rawURL, playURL, nil, title, play, false, 0, true, castLocalSeq)
-}
-
-func (a *app) applyDLNAReceivedCastWithProxy(
-	myGen uint64,
-	media dlna.ReceivedMedia,
-	rawURL, playURL string,
-	pendingProxy *dlnaGuardProxy,
-	title string,
-	play bool,
-	hasSeek bool,
-	seekPos time.Duration,
-) bool {
-	return a.applyDLNAReceivedCastWithProxyForSeq(myGen, media, rawURL, playURL, pendingProxy, title, play, hasSeek, seekPos, false, 0)
 }
 
 func (a *app) applyDLNAReceivedCastWithProxyForSeq(
@@ -2388,534 +2334,245 @@ var settingsProbeStats struct {
 // next frame instead of after settingsProbeTTL (Agy #2 P0-7).
 var asrCatalogRev atomic.Uint64
 
-// settingsProbeCache memoizes Settings' expensive disk/PATH/network probes. It lives in
-// the window root element state (ui.Local), so it is scoped to one Settings window,
-// closes when that window closes, and never leaks between app instances or testers.
-// When app.hasDispatcher() is true, expired or invalidated probes run off the UI thread
-// and publish results back via winScopeSettings; headless tests without a dispatcher
-// probe synchronously for deterministic assertions.
-type settingsProbeCache struct {
-	mu     sync.Mutex
-	app    *app
-	closed bool
-
-	openAtLogin   bool
-	openAtLoginAt time.Time
-
-	previewMgr        *preview.Manager
-	previewPendingMgr *preview.Manager
-	previewAt         time.Time
-	previewFiles      int
-	previewBytes      int64
-	previewGen        uint64
-	previewInFlight   bool
-
-	epgMgr        *epg.Manager
-	epgPendingMgr *epg.Manager
-	epgAt         time.Time
-	epgFiles      int
-	epgBytes      int64
-	// epgEntries is the per-source listing captured in the same pass as the stats above.
-	epgEntries  epgCacheEntries
-	epgGen      uint64
-	epgInFlight bool
-
-	ffmpegChecked  bool
-	ffmpegAt       time.Time
-	ffmpegPath     string
-	ffmpegGen      uint64
-	ffmpegInFlight bool
-
-	logoCacheLoaded bool
-	logoCacheAt     time.Time
-	logoCacheFiles  int
-	logoCacheBytes  int64
-	logoGen         uint64
-	logoInFlight    bool
-
-	asrLoaded     bool
-	asrAt         time.Time
-	asrRev        uint64
-	asrPendingRev uint64
-	asrSpecs      []subtitle.ASRModelSpec
-	punctSpec     subtitle.ASRModelSpec
-	asrGen        uint64
-	asrInFlight   bool
-
-	lanIPLoaded   bool
-	lanIPAt       time.Time
-	lanIP         string
-	lanIPGen      uint64
-	lanIPInFlight bool
+type ttlProbeSlot[K comparable, V any] struct {
+	loaded   bool
+	key      K
+	pendingK K
+	at       time.Time
+	val      V
+	gen      uint64
+	inFlight bool
 }
 
-// Close marks the probe cache closed when its Settings window tears down so any
-// in-flight background probe discards its result instead of mutating stale state.
+func (s *ttlProbeSlot[K, V]) invalidate(clearVal bool) {
+	s.gen++
+	s.inFlight = false
+	var zeroK K
+	s.key, s.pendingK, s.loaded, s.at = zeroK, zeroK, false, time.Time{}
+	if clearVal {
+		var zeroV V
+		s.val = zeroV
+	}
+}
+
+func probeSlotGet[K comparable, V any](p *settingsProbeCache, slot *ttlProbeSlot[K, V], now time.Time, key K, clearOnKeySwap bool, compute func() V) V {
+	var asyncApp *app
+	var asyncGen uint64
+	launch := false
+
+	p.mu.Lock()
+	if !slot.loaded || slot.key != key || now.Sub(slot.at) >= settingsProbeTTL {
+		if p.canAsyncLocked() {
+			if !(slot.inFlight && slot.pendingK == key) {
+				if clearOnKeySwap && slot.loaded && slot.key != key {
+					var zeroV V
+					slot.val = zeroV
+				}
+				slot.gen++
+				slot.inFlight = true
+				slot.pendingK = key
+				asyncApp, asyncGen, launch = p.app, slot.gen, true
+			}
+		} else {
+			p.mu.Unlock()
+			val := compute()
+			p.mu.Lock()
+			slot.loaded, slot.key, slot.at, slot.val = true, key, now, val
+		}
+	}
+	res := slot.val
+	p.mu.Unlock()
+
+	if launch {
+		go func(a *app, k K, gen uint64) {
+			val := compute()
+			a.dispatchUI(changeSettings, func() {
+				p.mu.Lock()
+				defer p.mu.Unlock()
+				if p.closed || slot.gen != gen {
+					return
+				}
+				var zeroK K
+				slot.inFlight, slot.pendingK = false, zeroK
+				slot.loaded, slot.key, slot.at, slot.val = true, k, time.Now(), val
+			})
+		}(asyncApp, key, asyncGen)
+	}
+	return res
+}
+
+type (
+	fileByteStats struct {
+		files int
+		bytes int64
+	}
+	epgProbeVal struct {
+		stats   fileByteStats
+		entries epgCacheEntries
+	}
+	asrProbeVal struct {
+		specs []subtitle.ASRModelSpec
+		punct subtitle.ASRModelSpec
+	}
+)
+
+// settingsProbeCache memoizes Settings' disk, PATH, and network probes per window.
+type settingsProbeCache struct {
+	mu      sync.Mutex
+	app     *app
+	closed  bool
+	preview ttlProbeSlot[*preview.Manager, fileByteStats]
+	epg     ttlProbeSlot[*epg.Manager, epgProbeVal]
+	ffmpeg  ttlProbeSlot[struct{}, string]
+	logo    ttlProbeSlot[struct{}, fileByteStats]
+	asr     ttlProbeSlot[uint64, asrProbeVal]
+	lanIP   ttlProbeSlot[struct{}, string]
+}
+
 func (p *settingsProbeCache) Close() error {
 	if p == nil {
 		return nil
 	}
 	p.mu.Lock()
 	p.closed = true
-	p.previewGen++
-	p.epgGen++
-	p.ffmpegGen++
-	p.logoGen++
-	p.asrGen++
-	p.lanIPGen++
+	p.preview.gen++
+	p.epg.gen++
+	p.ffmpeg.gen++
+	p.logo.gen++
+	p.asr.gen++
+	p.lanIP.gen++
 	p.mu.Unlock()
 	return nil
 }
 
 func (p *settingsProbeCache) setApp(a *app) {
-	if p == nil {
-		return
+	if p != nil {
+		p.mu.Lock()
+		p.app = a
+		p.mu.Unlock()
 	}
-	p.mu.Lock()
-	p.app = a
-	p.mu.Unlock()
 }
 
-func (p *settingsProbeCache) canAsyncLocked() bool {
-	return p.app != nil && p.app.hasDispatcher()
-}
+func (p *settingsProbeCache) canAsyncLocked() bool { return p.app != nil && p.app.hasDispatcher() }
 
-// epgCacheEntries is a read-only view of the memoized EPG cache listing. Elements are handed
-// out as copies, so no frame can mutate what later frames reuse.
-type epgCacheEntries struct {
-	entries []epg.CacheEntry
-}
+type epgCacheEntries struct{ entries []epg.CacheEntry }
 
-// Len returns how many cached EPG sources the listing holds.
-func (e epgCacheEntries) Len() int { return len(e.entries) }
-
-// At returns the i-th cached EPG source.
+func (e epgCacheEntries) Len() int                { return len(e.entries) }
 func (e epgCacheEntries) At(i int) epg.CacheEntry { return e.entries[i] }
 
 func epgStatsFromEntries(entries []epg.CacheEntry) (files int, totalBytes int64) {
-	files = len(entries)
 	for _, ent := range entries {
 		totalBytes += ent.Size
 	}
-	return files, totalBytes
+	return len(entries), totalBytes
 }
 
-// cacheStats returns preview and EPG cache sizes, probing each manager at most once
-// per settingsProbeTTL (or immediately after a manager swap or explicit invalidation).
-func (p *settingsProbeCache) cacheStats(now time.Time, pm *preview.Manager, em *epg.Manager) (previewFiles int, previewBytes int64, epgFiles int, epgBytes int64) {
-	var asyncApp *app
-	var asyncGen uint64
-	launchPreview := false
-
-	p.mu.Lock()
+func (p *settingsProbeCache) cacheStats(now time.Time, pm *preview.Manager, em *epg.Manager) (int, int64, int, int64) {
+	var ps fileByteStats
 	if pm == nil {
-		p.previewGen++
-		p.previewInFlight = false
-		p.previewPendingMgr = nil
-		p.previewMgr, p.previewAt, p.previewFiles, p.previewBytes = nil, time.Time{}, 0, 0
-	} else if p.previewMgr != pm || now.Sub(p.previewAt) >= settingsProbeTTL {
-		if p.canAsyncLocked() {
-			if p.previewInFlight && p.previewPendingMgr == pm {
-				// Already probing this manager; return previous cached snapshot.
-			} else {
-				if p.previewMgr != nil && p.previewMgr != pm {
-					p.previewFiles, p.previewBytes = 0, 0
-				}
-				p.previewGen++
-				p.previewInFlight = true
-				p.previewPendingMgr = pm
-				asyncApp = p.app
-				asyncGen = p.previewGen
-				launchPreview = true
-			}
-		} else {
-			p.mu.Unlock()
+		p.mu.Lock()
+		p.preview.invalidate(true)
+		p.mu.Unlock()
+	} else {
+		ps = probeSlotGet(p, &p.preview, now, pm, true, func() fileByteStats {
 			settingsProbeStats.preview.Add(1)
-			files, bytes := pm.CacheStats()
-			p.mu.Lock()
-			p.previewMgr = pm
-			p.previewAt = now
-			p.previewFiles = files
-			p.previewBytes = bytes
-		}
+			f, b := pm.CacheStats()
+			return fileByteStats{files: f, bytes: b}
+		})
 	}
-	previewFiles, previewBytes = p.previewFiles, p.previewBytes
-	p.mu.Unlock()
-
-	if launchPreview {
-		go func(a *app, mgr *preview.Manager, gen uint64) {
-			settingsProbeStats.preview.Add(1)
-			files, bytes := mgr.CacheStats()
-			a.dispatchUI(changeSettings, func() {
-				p.mu.Lock()
-				defer p.mu.Unlock()
-				if p.closed || p.previewGen != gen {
-					return
-				}
-				p.previewInFlight = false
-				p.previewPendingMgr = nil
-				p.previewMgr = mgr
-				p.previewAt = time.Now()
-				p.previewFiles = files
-				p.previewBytes = bytes
-			})
-		}(asyncApp, pm, asyncGen)
-	}
-
-	// The EPG stats are captured together with the per-source listing.
-	p.epgCacheEntries(now, em)
+	_ = p.epgCacheEntries(now, em)
 	p.mu.Lock()
-	epgFiles, epgBytes = p.epgFiles, p.epgBytes
+	es := p.epg.val.stats
 	p.mu.Unlock()
-	return previewFiles, previewBytes, epgFiles, epgBytes
+	return ps.files, ps.bytes, es.files, es.bytes
 }
 
-// epgCacheEntries returns the per-source EPG cache listing. It re-reads the cache directory at
-// most once per settingsProbeTTL, or right after a manager swap or invalidateEPGStats, instead
-// of on every Settings frame (Round 56: a listing is a ReadDir plus one ReadFile per source).
-// The totals epgFiles / epgBytes are derived directly from the single ListCacheEntries pass
-// (eliminating a duplicate directory scan via CacheStats), so the header count and the rows
-// under it always describe the exact same snapshot.
 func (p *settingsProbeCache) epgCacheEntries(now time.Time, em *epg.Manager) epgCacheEntries {
-	var asyncApp *app
-	var asyncGen uint64
-	launchEPG := false
-
-	p.mu.Lock()
-	switch {
-	case em == nil:
-		p.epgGen++
-		p.epgInFlight = false
-		p.epgPendingMgr = nil
-		p.epgMgr, p.epgAt, p.epgFiles, p.epgBytes, p.epgEntries = nil, time.Time{}, 0, 0, epgCacheEntries{}
-	case p.epgMgr != em || now.Sub(p.epgAt) >= settingsProbeTTL:
-		if p.canAsyncLocked() {
-			if p.epgInFlight && p.epgPendingMgr == em {
-				// Already probing this manager; return previous cached snapshot.
-			} else {
-				if p.epgMgr != nil && p.epgMgr != em {
-					p.epgFiles, p.epgBytes, p.epgEntries = 0, 0, epgCacheEntries{}
-				}
-				p.epgGen++
-				p.epgInFlight = true
-				p.epgPendingMgr = em
-				asyncApp = p.app
-				asyncGen = p.epgGen
-				launchEPG = true
-			}
-		} else {
-			p.mu.Unlock()
-			settingsProbeStats.epg.Add(1)
-			settingsProbeStats.epgEntries.Add(1)
-			entries := em.ListCacheEntries()
-			files, totalBytes := epgStatsFromEntries(entries)
-			p.mu.Lock()
-			p.epgMgr = em
-			p.epgAt = now
-			p.epgFiles = files
-			p.epgBytes = totalBytes
-			p.epgEntries = epgCacheEntries{entries: entries}
-		}
+	if em == nil {
+		p.mu.Lock()
+		p.epg.invalidate(true)
+		p.mu.Unlock()
+		return epgCacheEntries{}
 	}
-	res := p.epgEntries
-	p.mu.Unlock()
-
-	if launchEPG {
-		go func(a *app, mgr *epg.Manager, gen uint64) {
-			settingsProbeStats.epg.Add(1)
-			settingsProbeStats.epgEntries.Add(1)
-			entries := mgr.ListCacheEntries()
-			files, totalBytes := epgStatsFromEntries(entries)
-			a.dispatchUI(changeSettings, func() {
-				p.mu.Lock()
-				defer p.mu.Unlock()
-				if p.closed || p.epgGen != gen {
-					return
-				}
-				p.epgInFlight = false
-				p.epgPendingMgr = nil
-				p.epgMgr = mgr
-				p.epgAt = time.Now()
-				p.epgFiles = files
-				p.epgBytes = totalBytes
-				p.epgEntries = epgCacheEntries{entries: entries}
-			})
-		}(asyncApp, em, asyncGen)
-	}
-	return res
+	return probeSlotGet(p, &p.epg, now, em, true, func() epgProbeVal {
+		settingsProbeStats.epg.Add(1)
+		settingsProbeStats.epgEntries.Add(1)
+		entries := em.ListCacheEntries()
+		f, b := epgStatsFromEntries(entries)
+		return epgProbeVal{stats: fileByteStats{files: f, bytes: b}, entries: epgCacheEntries{entries: entries}}
+	}).entries
 }
 
-// hasFFmpeg reports FFmpeg availability, re-running the PATH/standard-folder lookup
-// at most once per settingsProbeTTL.
 func (p *settingsProbeCache) hasFFmpeg(now time.Time) bool {
-	var asyncApp *app
-	var asyncGen uint64
-	launch := false
-
-	p.mu.Lock()
-	if !p.ffmpegChecked || now.Sub(p.ffmpegAt) >= settingsProbeTTL {
-		if p.canAsyncLocked() {
-			if !p.ffmpegInFlight {
-				p.ffmpegGen++
-				p.ffmpegInFlight = true
-				asyncApp = p.app
-				asyncGen = p.ffmpegGen
-				launch = true
-			}
-		} else {
-			p.mu.Unlock()
-			settingsProbeStats.ffmpeg.Add(1)
-			path := preview.FindFFmpeg("")
-			p.mu.Lock()
-			p.ffmpegChecked = true
-			p.ffmpegAt = now
-			p.ffmpegPath = path
-		}
-	}
-	has := p.ffmpegPath != ""
-	p.mu.Unlock()
-
-	if launch {
-		go func(a *app, gen uint64) {
-			settingsProbeStats.ffmpeg.Add(1)
-			path := preview.FindFFmpeg("")
-			a.dispatchUI(changeSettings, func() {
-				p.mu.Lock()
-				defer p.mu.Unlock()
-				if p.closed || p.ffmpegGen != gen {
-					return
-				}
-				p.ffmpegInFlight = false
-				p.ffmpegChecked = true
-				p.ffmpegAt = time.Now()
-				p.ffmpegPath = path
-			})
-		}(asyncApp, asyncGen)
-	}
-	return has
+	return probeSlotGet(p, &p.ffmpeg, now, struct{}{}, false, func() string {
+		settingsProbeStats.ffmpeg.Add(1)
+		return preview.FindFFmpeg("")
+	}) != ""
 }
 
-// invalidatePreviewStats makes the next frame re-walk the preview cache directory.
-func (p *settingsProbeCache) invalidatePreviewStats() {
-	p.mu.Lock()
-	p.previewGen++
-	p.previewInFlight = false
-	p.previewPendingMgr = nil
-	p.previewMgr, p.previewAt = nil, time.Time{}
-	p.mu.Unlock()
-}
-
-// invalidateEPGStats makes the next frame re-walk the EPG cache directory: both the
-// totals and the per-source listing.
-func (p *settingsProbeCache) invalidateEPGStats() {
-	p.mu.Lock()
-	p.epgGen++
-	p.epgInFlight = false
-	p.epgPendingMgr = nil
-	p.epgMgr, p.epgAt, p.epgEntries = nil, time.Time{}, epgCacheEntries{}
-	p.mu.Unlock()
-}
-
-// invalidateFFmpeg makes the next frame re-run the FFmpeg lookup.
-func (p *settingsProbeCache) invalidateFFmpeg() {
-	p.mu.Lock()
-	p.ffmpegGen++
-	p.ffmpegInFlight = false
-	p.ffmpegChecked, p.ffmpegAt, p.ffmpegPath = false, time.Time{}, ""
-	p.mu.Unlock()
-}
-
-// logoCacheStats returns the disk usage of mygo's remote logo cache, memoized for
-// settingsProbeTTL so Settings frames do not walk the cache directory on every repaint.
 func (p *settingsProbeCache) logoCacheStats(now time.Time) (int, int64) {
-	var asyncApp *app
-	var asyncGen uint64
-	launch := false
-
-	p.mu.Lock()
-	if !p.logoCacheLoaded || now.Sub(p.logoCacheAt) >= settingsProbeTTL {
-		if p.canAsyncLocked() {
-			if !p.logoInFlight {
-				p.logoGen++
-				p.logoInFlight = true
-				asyncApp = p.app
-				asyncGen = p.logoGen
-				launch = true
-			}
-		} else {
-			p.mu.Unlock()
-			files, totalBytes := netImageDiskCacheStats()
-			p.mu.Lock()
-			p.logoCacheLoaded = true
-			p.logoCacheAt = now
-			p.logoCacheFiles = files
-			p.logoCacheBytes = totalBytes
-		}
-	}
-	files, totalBytes := p.logoCacheFiles, p.logoCacheBytes
-	p.mu.Unlock()
-
-	if launch {
-		go func(a *app, gen uint64) {
-			f, b := netImageDiskCacheStats()
-			a.dispatchUI(changeSettings, func() {
-				p.mu.Lock()
-				defer p.mu.Unlock()
-				if p.closed || p.logoGen != gen {
-					return
-				}
-				p.logoInFlight = false
-				p.logoCacheLoaded = true
-				p.logoCacheAt = time.Now()
-				p.logoCacheFiles = f
-				p.logoCacheBytes = b
-			})
-		}(asyncApp, asyncGen)
-	}
-	return files, totalBytes
+	st := probeSlotGet(p, &p.logo, now, struct{}{}, false, func() fileByteStats {
+		f, b := netImageDiskCacheStats()
+		return fileByteStats{files: f, bytes: b}
+	})
+	return st.files, st.bytes
 }
 
-func (p *settingsProbeCache) invalidateLogoStats() {
-	p.mu.Lock()
-	p.logoGen++
-	p.logoInFlight = false
-	p.logoCacheLoaded, p.logoCacheAt, p.logoCacheFiles, p.logoCacheBytes = false, time.Time{}, 0, 0
-	p.mu.Unlock()
-}
-
-// asrModels returns the memoized ASR model catalog, avoiding synchronous filesystem
-// scans and temp-dir cleanup on every Settings UI build pass. A catalog revision bump
-// (a download completed or a model was deleted) re-scans immediately, whatever the TTL.
 func (p *settingsProbeCache) asrModels(now time.Time, rev uint64) []subtitle.ASRModelSpec {
-	var asyncApp *app
-	var asyncGen uint64
-	launch := false
-
-	p.mu.Lock()
-	if !p.asrLoaded || p.asrRev != rev || now.Sub(p.asrAt) >= settingsProbeTTL {
-		if p.canAsyncLocked() {
-			if p.asrInFlight && p.asrPendingRev == rev {
-				// Already scanning this catalog revision; return previous cached snapshot.
-			} else {
-				p.asrGen++
-				p.asrInFlight = true
-				p.asrPendingRev = rev
-				asyncApp = p.app
-				asyncGen = p.asrGen
-				launch = true
-			}
-		} else {
-			p.mu.Unlock()
-			specs := subtitle.BuiltinASRModels()
-			punct := subtitle.PunctuationModelSpec()
-			p.mu.Lock()
-			p.asrLoaded = true
-			p.asrAt = now
-			p.asrRev = rev
-			p.asrSpecs = specs
-			p.punctSpec = punct
-		}
-	}
-	specs := p.asrSpecs
-	p.mu.Unlock()
-
-	if launch {
-		go func(a *app, targetRev, gen uint64) {
-			specs := subtitle.BuiltinASRModels()
-			punct := subtitle.PunctuationModelSpec()
-			a.dispatchUI(changeSettings, func() {
-				p.mu.Lock()
-				defer p.mu.Unlock()
-				if p.closed || p.asrGen != gen {
-					return
-				}
-				p.asrInFlight = false
-				p.asrLoaded = true
-				p.asrAt = time.Now()
-				p.asrRev = targetRev
-				p.asrSpecs = specs
-				p.punctSpec = punct
-			})
-		}(asyncApp, rev, asyncGen)
-	}
-	return specs
+	return probeSlotGet(p, &p.asr, now, rev, false, func() asrProbeVal {
+		return asrProbeVal{specs: subtitle.BuiltinASRModels(), punct: subtitle.PunctuationModelSpec()}
+	}).specs
 }
 
-// punctuationModel returns the memoized punctuation model status captured alongside asrModels.
 func (p *settingsProbeCache) punctuationModel(now time.Time, rev uint64) subtitle.ASRModelSpec {
 	_ = p.asrModels(now, rev)
 	p.mu.Lock()
-	spec := p.punctSpec
+	spec := p.asr.val.punct
 	p.mu.Unlock()
 	return spec
 }
 
-// invalidateASRModelsNow drops both the scan schedule and the cached snapshot. It is the
-// hard reset for paths that must not keep showing the old catalog at all.
-func (p *settingsProbeCache) invalidateASRModelsNow() {
+func (p *settingsProbeCache) localLANIPv4(now time.Time) string {
+	return probeSlotGet(p, &p.lanIP, now, struct{}{}, false, func() string {
+		settingsProbeStats.lanIP.Add(1)
+		return settingsLocalLANIPv4Fn()
+	})
+}
+
+func (p *settingsProbeCache) invalidatePreviewStats() {
 	p.mu.Lock()
-	p.asrGen++
-	p.asrInFlight = false
-	p.asrLoaded, p.asrAt, p.asrSpecs, p.punctSpec = false, time.Time{}, nil, subtitle.ASRModelSpec{}
+	p.preview.invalidate(false)
 	p.mu.Unlock()
 }
 
-// localLANIPv4 returns the memoized LAN IPv4 address so the Advanced tab does
-// not enumerate net.Interfaces() on every frame.
-func (p *settingsProbeCache) localLANIPv4(now time.Time) string {
-	var asyncApp *app
-	var asyncGen uint64
-	launch := false
-
+func (p *settingsProbeCache) invalidateEPGStats() {
 	p.mu.Lock()
-	if !p.lanIPLoaded || now.Sub(p.lanIPAt) >= settingsProbeTTL {
-		if p.canAsyncLocked() {
-			if !p.lanIPInFlight {
-				p.lanIPGen++
-				p.lanIPInFlight = true
-				asyncApp = p.app
-				asyncGen = p.lanIPGen
-				launch = true
-			}
-		} else {
-			p.mu.Unlock()
-			settingsProbeStats.lanIP.Add(1)
-			ip := settingsLocalLANIPv4Fn()
-			p.mu.Lock()
-			p.lanIPLoaded = true
-			p.lanIPAt = now
-			p.lanIP = ip
-		}
-	}
-	ip := p.lanIP
+	p.epg.invalidate(false)
+	p.epg.val.entries = epgCacheEntries{}
 	p.mu.Unlock()
+}
 
-	if launch {
-		go func(a *app, gen uint64) {
-			settingsProbeStats.lanIP.Add(1)
-			resolved := settingsLocalLANIPv4Fn()
-			a.dispatchUI(changeSettings, func() {
-				p.mu.Lock()
-				defer p.mu.Unlock()
-				if p.closed || p.lanIPGen != gen {
-					return
-				}
-				p.lanIPInFlight = false
-				p.lanIPLoaded = true
-				p.lanIPAt = time.Now()
-				p.lanIP = resolved
-			})
-		}(asyncApp, asyncGen)
-	}
-	return ip
+func (p *settingsProbeCache) invalidateFFmpeg() {
+	p.mu.Lock()
+	p.ffmpeg.invalidate(true)
+	p.mu.Unlock()
+}
+
+func (p *settingsProbeCache) invalidateLogoStats() {
+	p.mu.Lock()
+	p.logo.invalidate(true)
+	p.mu.Unlock()
+}
+
+func (p *settingsProbeCache) invalidateASRModelsNow() {
+	p.mu.Lock()
+	p.asr.invalidate(true)
+	p.mu.Unlock()
 }
 
 func (p *settingsProbeCache) invalidateLANIP() {
 	p.mu.Lock()
-	p.lanIPGen++
-	p.lanIPInFlight = false
-	p.lanIPLoaded = false
-	p.lanIPAt = time.Time{}
+	p.lanIP.invalidate(false)
 	p.mu.Unlock()
 }
 
@@ -2924,254 +2581,104 @@ func (p *settingsProbeCache) invalidateAll() {
 	p.invalidateEPGStats()
 	p.invalidateFFmpeg()
 	p.invalidateLogoStats()
-	// A settings reset drops every cached probe immediately, including the ASR
-	// catalog snapshot: unlike a catalog bump, nothing here should stay on screen.
 	p.invalidateASRModelsNow()
 	p.invalidateLANIP()
 }
 
-// lobeTextToken returns a reactive text color from the window's Lobe tokens, so
-// a theme or appearance change restyles the label in place.
 func lobeTextToken(pick func(*theme.Tokens) s.Color) s.Attr {
 	return theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(pick(tk)) })
 }
-
 func lobeHeadingColor() s.Attr {
 	return lobeTextToken(func(tk *theme.Tokens) s.Color { return tk.TextHeading })
 }
-
-func lobeBodyColor() s.Attr {
-	return lobeTextToken(func(tk *theme.Tokens) s.Color { return tk.Text })
-}
-
+func lobeBodyColor() s.Attr { return lobeTextToken(func(tk *theme.Tokens) s.Color { return tk.Text }) }
 func lobeSecondaryColor() s.Attr {
 	return lobeTextToken(func(tk *theme.Tokens) s.Color { return tk.TextSecondary })
 }
-
 func lobeDescriptionColor() s.Attr {
 	return lobeTextToken(func(tk *theme.Tokens) s.Color { return tk.TextDescription })
 }
-
 func lobeErrorColor() s.Attr {
 	return lobeTextToken(func(tk *theme.Tokens) s.Color { return tk.Error })
 }
 
-// settingsState is the Settings window's per-mount retained state. It owns the
-// write-through form signals (seeded from the committed model as the window
-// mounts), the probe cache, and the projection of the app-owned modal and job
-// state the sheets follow. Nothing here outlives the mount.
+// settingsState is the Settings window's per-mount retained state.
 type settingsState struct {
 	a      *app
 	w      *windowSignals
 	probes *settingsProbeCache
 
-	lastSettings uiSettings
-	lastEPG      [4]string
-	lastEPGReset uint64
-	// lastDraftReset / lastCategoryID / lastProxyAddr / lastTranslator track the
-	// committed values behind the validated text drafts: project() only rewrites
-	// a draft when the committed setting actually moved (or a reset/restore or
-	// category switch retired it), so unrelated player/settings UI ticks never
-	// clobber an invalid draft the user is still editing.
-	lastDraftReset uint64
-	lastCategoryID string
-	lastProxyAddr  string
-	lastTranslator [3]string
-	lastASRRev     uint64
-	suppressOps    bool
+	lastSettings                             uiSettings
+	lastEPG                                  [4]string
+	lastEPGReset, lastDraftReset, lastASRRev uint64
+	lastCategoryID, lastProxyAddr            string
+	lastTranslator                           [3]string
+	suppressOps                              bool
 
-	// 导航
-	categoryID *ui.Signal[string]
-	subSheet   *ui.Signal[string]
+	categoryID, subSheet *ui.Signal[string]
 
-	// 通用
-	appearance     *ui.Signal[string]
-	language       *ui.Signal[string]
-	playOnLaunch   *ui.Signal[bool]
-	launchSource   *ui.Signal[string]
-	openAtLogin    *ui.Signal[bool]
-	showTrayIcon   *ui.Signal[bool]
-	minimizeToTray *ui.Signal[bool]
-	collapsed      *ui.Signal[bool]
-	sidebarWidth   *ui.Signal[float64]
+	appearance, language, launchSource                      *ui.Signal[string]
+	playOnLaunch, openAtLogin, showTrayIcon, minimizeToTray *ui.Signal[bool]
+	collapsed                                               *ui.Signal[bool]
+	sidebarWidth                                            *ui.Signal[float64]
 
-	// WebDAV
-	webdavEndpoint *ui.Signal[string]
-	webdavUser     *ui.Signal[string]
-	webdavPass     *ui.Signal[string]
-	webdavRemote   *ui.Signal[string]
+	webdavEndpoint, webdavUser, webdavPass, webdavRemote *ui.Signal[string]
 
-	// 视频
-	defaultPlayer     *ui.Signal[string]
-	preferredDPI      *ui.Signal[string]
-	defaultAspect     *ui.Signal[string]
-	autoFitWindow     *ui.Signal[bool]
-	wheelMode         *ui.Signal[string]
-	subtitleSelection *ui.Signal[string]
-	videoEnhance      *ui.Signal[bool]
-	videoEnhanceKeep  *ui.Signal[bool]
-	forceAVSync       *ui.Signal[bool]
-	secondOpen        *ui.Signal[bool]
-	allowVolumeBoost  *ui.Signal[bool]
-	clearOnSwitch     *ui.Signal[bool]
-	autoPlayNext      *ui.Signal[bool]
-	showChannelInfo   *ui.Signal[bool]
-	recordProgress    *ui.Signal[bool]
-	playTimeout       *ui.Signal[float64]
-	miniBuffer        *ui.Signal[float64]
+	defaultPlayer, preferredDPI, defaultAspect, wheelMode, subtitleSelection *ui.Signal[string]
+	autoFitWindow, videoEnhance, videoEnhanceKeep, forceAVSync, secondOpen   *ui.Signal[bool]
+	allowVolumeBoost, clearOnSwitch, autoPlayNext, showChannelInfo           *ui.Signal[bool]
+	recordProgress                                                           *ui.Signal[bool]
+	playTimeout, miniBuffer                                                  *ui.Signal[float64]
 
-	// 频道
-	showDelay      *ui.Signal[bool]
-	showResolution *ui.Signal[bool]
-	showPreview    *ui.Signal[bool]
-	showGroup      *ui.Signal[bool]
-	showIPv6       *ui.Signal[bool]
-	useBuiltinLogo *ui.Signal[bool]
-	switchReversal *ui.Signal[bool]
+	showDelay, showResolution, showPreview, showGroup   *ui.Signal[bool]
+	showIPv6, useBuiltinLogo, switchReversal, enableEPG *ui.Signal[bool]
+	refreshInterval                                     *ui.Signal[float64]
+	epgDraft                                            [4]*ui.Signal[string]
 
-	// EPG
-	enableEPG       *ui.Signal[bool]
-	refreshInterval *ui.Signal[float64]
-	epgDraft        [4]*ui.Signal[string]
+	hardwareDecode, autoDeinterlace, doubleRate, enhancedSystemPlayer *ui.Signal[bool]
+	customUA, castUA, customHeaders, uaPreview                        *ui.Signal[string]
+	previewConcurrency, previewTimeout                                *ui.Signal[float64]
+	useSystemProxy, rtspRedirect, rtspOverTCP, optimizeMulticast      *ui.Signal[bool]
 
-	// 高级
-	hardwareDecode       *ui.Signal[bool]
-	autoDeinterlace      *ui.Signal[bool]
-	doubleRate           *ui.Signal[bool]
-	enhancedSystemPlayer *ui.Signal[bool]
-	customUA             *ui.Signal[string]
-	castUA               *ui.Signal[string]
-	customHeaders        *ui.Signal[string]
-	previewConcurrency   *ui.Signal[float64]
-	previewTimeout       *ui.Signal[float64]
-	useSystemProxy       *ui.Signal[bool]
-	rtspRedirect         *ui.Signal[bool]
-	rtspOverTCP          *ui.Signal[bool]
-	optimizeMulticast    *ui.Signal[bool]
-	uaPreview            *ui.Signal[string]
+	selectProxyID, customProxyType, customProxyAddr            *ui.Signal[string]
+	useCustomProxy                                             *ui.Signal[bool]
+	proxyFormName, proxyFormHost, proxyFormPort, proxyFormUser *ui.Signal[string]
+	proxyFormPass, proxyFormType, proxyFormErr                 *ui.Signal[string]
+	proxyRev                                                   *ui.Signal[uint64]
 
-	selectProxyID   *ui.Signal[string]
-	useCustomProxy  *ui.Signal[bool]
-	customProxyType *ui.Signal[string]
-	customProxyAddr *ui.Signal[string]
-	proxyFormName   *ui.Signal[string]
-	proxyFormHost   *ui.Signal[string]
-	proxyFormPort   *ui.Signal[string]
-	proxyFormUser   *ui.Signal[string]
-	proxyFormPass   *ui.Signal[string]
-	proxyFormType   *ui.Signal[string]
-	proxyFormErr    *ui.Signal[string]
-	proxyRev        *ui.Signal[uint64]
+	asrModelName, asrMsg, subDisplayMode, subTargetLang, subTranslationMode *ui.Signal[string]
+	asrDownloading, asrProgressKnown, asrDeleteBusy, subPunctuation         *ui.Signal[bool]
+	autoRealtimeSubtitle, enableSubTranslation, validateTranslation         *ui.Signal[bool]
+	asrProgress                                                             *ui.Signal[float64]
 
-	// AI 字幕
-	asrModelName         *ui.Signal[string]
-	asrDownloading       *ui.Signal[bool]
-	asrMsg               *ui.Signal[string]
-	asrProgress          *ui.Signal[float64]
-	asrProgressKnown     *ui.Signal[bool]
-	asrDeleteBusy        *ui.Signal[bool]
-	subDisplayMode       *ui.Signal[string]
-	subPunctuation       *ui.Signal[bool]
-	autoRealtimeSubtitle *ui.Signal[bool]
-	enableSubTranslation *ui.Signal[bool]
-	validateTranslation  *ui.Signal[bool]
-	subTargetLang        *ui.Signal[string]
-	subTranslationMode   *ui.Signal[string]
+	subTextColor, subBgMode, subBgColor, subOutlineColor                 *ui.Signal[string]
+	subOrigTextColor, subOrigBgColor, subOrigOutlineColor                *ui.Signal[string]
+	subBgOpacity, subOutlineWidth, subOrigBgOpacity, subOrigOutlineWidth *ui.Signal[float64]
+	subMainSize, subOrigSize, subMainSizeFS, subOrigSizeFS               *ui.Signal[float64]
+	subMainBold, subOrigBold, subBilingualSwap, subFloating              *ui.Signal[bool]
+	subTrackIdx                                                          *ui.Signal[int]
 
-	// 字幕样式
-	subTextColor        *ui.Signal[string]
-	subBgMode           *ui.Signal[string]
-	subBgColor          *ui.Signal[string]
-	subBgOpacity        *ui.Signal[float64]
-	subOutlineWidth     *ui.Signal[float64]
-	subOutlineColor     *ui.Signal[string]
-	subMainBold         *ui.Signal[bool]
-	subOrigTextColor    *ui.Signal[string]
-	subOrigBold         *ui.Signal[bool]
-	subOrigBgColor      *ui.Signal[string]
-	subOrigBgOpacity    *ui.Signal[float64]
-	subOrigOutlineWidth *ui.Signal[float64]
-	subOrigOutlineColor *ui.Signal[string]
-	subMainSize         *ui.Signal[float64]
-	subOrigSize         *ui.Signal[float64]
-	subMainSizeFS       *ui.Signal[float64]
-	subOrigSizeFS       *ui.Signal[float64]
-	subBilingualSwap    *ui.Signal[bool]
-	subFloating         *ui.Signal[bool]
-	subTrackIdx         *ui.Signal[int]
+	subProvider, subMSKey, subMSRegion, subGoogleKey, subDeepLKey, subDeepLEndpoint *ui.Signal[string]
+	subTencentID, subTencentKey, subTencentRegion, subMTranURL, subMTranKey         *ui.Signal[string]
+	subLLMBaseURL, subLLMKey, subLLMModel, subTestResult, subTestErr                *ui.Signal[string]
+	subMSCustom, subGoogleCustom, subDeepLCustom, subMTranCustom                    *ui.Signal[bool]
+	subLLMEnableCtx, subLLMDisableThink, subTestBusy                                *ui.Signal[bool]
+	subLLMMaxCtx                                                                    *ui.Signal[float64]
 
-	// 翻译服务
-	subProvider        *ui.Signal[string]
-	subMSCustom        *ui.Signal[bool]
-	subMSKey           *ui.Signal[string]
-	subMSRegion        *ui.Signal[string]
-	subGoogleCustom    *ui.Signal[bool]
-	subGoogleKey       *ui.Signal[string]
-	subDeepLCustom     *ui.Signal[bool]
-	subDeepLKey        *ui.Signal[string]
-	subDeepLEndpoint   *ui.Signal[string]
-	subTencentID       *ui.Signal[string]
-	subTencentKey      *ui.Signal[string]
-	subTencentRegion   *ui.Signal[string]
-	subMTranCustom     *ui.Signal[bool]
-	subMTranURL        *ui.Signal[string]
-	subMTranKey        *ui.Signal[string]
-	subLLMBaseURL      *ui.Signal[string]
-	subLLMKey          *ui.Signal[string]
-	subLLMModel        *ui.Signal[string]
-	subLLMEnableCtx    *ui.Signal[bool]
-	subLLMMaxCtx       *ui.Signal[float64]
-	subLLMDisableThink *ui.Signal[bool]
-	subTestBusy        *ui.Signal[bool]
-	subTestResult      *ui.Signal[string]
-	subTestErr         *ui.Signal[string]
+	hlsVariantPreselect, lookBackReplaceTVOD, homePodMode, floatPlayer *ui.Signal[bool]
+	splitLayoutMode, defaultTab                                        *ui.Signal[string]
+	showChannelTab, showFavoriteTab, showConfigTab, showSearchTab      *ui.Signal[bool]
+	showRecently, checkUpdatesOnLaunch                                 *ui.Signal[bool]
+	recentlyMax                                                        *ui.Signal[float64]
 
-	// 实验室
-	hlsVariantPreselect *ui.Signal[bool]
-	lookBackReplaceTVOD *ui.Signal[bool]
-	homePodMode         *ui.Signal[bool]
-	floatPlayer         *ui.Signal[bool]
-	splitLayoutMode     *ui.Signal[string]
+	backupReplaceOpen, asrDeleteOpen, dangerOpen, backupScopeOpen, sheetOpen *ui.Signal[bool]
+	backupScopeRestore, backupScopeMerge, proxyDeleteOpen                    *ui.Signal[bool]
+	backupScopeSel                                                           *ui.Signal[store.BackupSelection]
+	backupScopeCounts                                                        *ui.Signal[store.BackupRestoreSummary]
+	proxyDeleteID, shortcutError, shortcutConflict                           *ui.Signal[string]
 
-	// 标签栏
-	defaultTab      *ui.Signal[string]
-	showChannelTab  *ui.Signal[bool]
-	showFavoriteTab *ui.Signal[bool]
-	showConfigTab   *ui.Signal[bool]
-	showSearchTab   *ui.Signal[bool]
-	showRecently    *ui.Signal[bool]
-	recentlyMax     *ui.Signal[float64]
-
-	// 关于
-	checkUpdatesOnLaunch *ui.Signal[bool]
-
-	// 模态状态镜像（w.settings 拥有 reset/updateLog/faq 三个开关）
-	backupReplaceOpen  *ui.Signal[bool]
-	asrDeleteOpen      *ui.Signal[bool]
-	dangerOpen         *ui.Signal[bool]
-	backupScopeOpen    *ui.Signal[bool]
-	sheetOpen          *ui.Signal[bool]
-	backupScopeSel     *ui.Signal[store.BackupSelection]
-	backupScopeCounts  *ui.Signal[store.BackupRestoreSummary]
-	backupScopeRestore *ui.Signal[bool]
-	backupScopeMerge   *ui.Signal[bool]
-	proxyDeleteID      *ui.Signal[string]
-	proxyDeleteOpen    *ui.Signal[bool]
-
-	// 快捷键界面
-	shortcutError    *ui.Signal[string]
-	shortcutConflict *ui.Signal[string]
-
-	// 缓存清理与投屏接收的忙碌状态
-	previewClearing *ui.Signal[bool]
-	logoClearing    *ui.Signal[bool]
-	epgClearing     *ui.Signal[bool]
-	dlnaRecvOn      *ui.Signal[bool]
-	dlnaBusy        *ui.Signal[bool]
-
-	// 外部发布纪元：探测结果、缓存统计、ASR 目录、网络环境等到达时递增，
-	// 让派生行重新读取它们。
-	opsRev *ui.Signal[uint64]
+	previewClearing, logoClearing, epgClearing, dlnaRecvOn, dlnaBusy *ui.Signal[bool]
+	opsRev                                                           *ui.Signal[uint64]
 }
 
 // newSettingsState seeds every editor signal from the committed model and the
@@ -3400,24 +2907,10 @@ func newSettingsState(a *app, w *windowSignals) *settingsState {
 	return st
 }
 
-// tr returns a translated label that follows the window's language signal.
-func (st *settingsState) tr(key string) func() string {
-	return trFunc(st.w)(key)
-}
+func (st *settingsState) tr(key string) func() string { return trFunc(st.w)(key) }
 
-// trs returns the label translated for the language current as the component
-// builds; components that must follow a live language change are rebuilt by the
-// window's language DynamicOn.
 func (st *settingsState) trs(key string) string {
-	// The resolved language follows a live OS locale switch under 跟随系统;
-	// the stored setting does not change then.
 	return i18n.TForLang(st.w.appearance.resolvedLang.Peek(), key)
-}
-
-// sheetWidth fits a sheet's desired width inside the Settings window with a
-// 24 DIP margin on each side.
-func (st *settingsState) sheetWidth(want float32) float32 {
-	return st.sheetWidthFor(st.w.size.Peek().Width, want)
 }
 
 func (st *settingsState) sheetWidthFor(winW, want float32) float32 {
@@ -3616,10 +3109,7 @@ func (st *settingsState) closeSubSheet() {
 	a.publishUI(changeSettings)
 }
 
-// project rewrites the window's signals from the committed model and the app's
-// Settings-window state. It is the watch apply target and runs only on the UI
-// thread. An external publication bumps the derived-row epoch so probe-backed
-// rows re-read their sources.
+// project rewrites the window's signals from the committed model on the UI thread.
 func (st *settingsState) project() {
 	a, w := st.a, st.w
 	s := a.settings
@@ -3635,7 +3125,6 @@ func (st *settingsState) project() {
 	st.minimizeToTray.Set(s.minimizeToTray)
 	st.collapsed.Set(a.collapsed)
 	st.sidebarWidth.Set(float64(a.sidebarWidth))
-
 	st.webdavEndpoint.Set(s.webdavEndpointURL)
 	st.webdavUser.Set(s.webdavUsername)
 	st.webdavPass.Set(s.webdavPassword)
@@ -3666,21 +3155,10 @@ func (st *settingsState) project() {
 	st.showIPv6.Set(s.showIPv6Icon)
 	st.useBuiltinLogo.Set(s.useBuiltinLogo)
 	st.switchReversal.Set(s.switchReversal)
-
 	st.enableEPG.Set(s.enableEPG)
 	st.refreshInterval.Set(s.refreshInterval)
-	// Reset All and a settings backup restore bump a real reset epoch even when
-	// the committed URLs already equal the defaults, so an invalid uncommitted
-	// draft is cleared instead of surviving the reset.
-	if gen := settingsEPGURLResetGen(a); gen != st.lastEPGReset {
-		st.lastEPGReset = gen
-		urls := settingsEPGURLs(s)
-		st.lastEPG = urls
-		for i := range st.epgDraft {
-			st.epgDraft[i].Set(urls[i])
-		}
-	} else if urls := settingsEPGURLs(s); urls != st.lastEPG {
-		st.lastEPG = urls
+	if gen, urls := settingsEPGURLResetGen(a), settingsEPGURLs(s); gen != st.lastEPGReset || urls != st.lastEPG {
+		st.lastEPGReset, st.lastEPG = gen, urls
 		for i := range st.epgDraft {
 			st.epgDraft[i].Set(urls[i])
 		}
@@ -3701,9 +3179,6 @@ func (st *settingsState) project() {
 	st.optimizeMulticast.Set(s.optimizeMulticast)
 	st.uaPreview.Set(a.uaPreviewResult)
 
-	// A reset/restore epoch or a category switch retires an uncommitted draft;
-	// an unrelated UI publication does not, or typing an invalid address would
-	// be overwritten by the last saved one mid-edit.
 	resetGen := settingsEPGURLResetGen(a)
 	draftReset := resetGen != st.lastDraftReset
 	st.lastDraftReset = resetGen
@@ -4465,30 +3940,19 @@ func watchSettingsConfirmDismissal(open *ui.Signal[bool], dismissed func()) {
 	})
 }
 
-// renderSettingsConfirmations mounts the safe confirmations the Settings window
-// owns: reset-to-defaults, Replace-mode restore, ASR model deletion, the guarded
-// playback toggles, and a pending named-proxy deletion.
 func (a *app) renderSettingsConfirmations(st *settingsState) {
 	tr := st.tr
-	watchSettingsConfirmDismissal(st.w.settings.resetConfirmOpen, func() {
-		st.a.resetConfirmOpen = false
-		st.a.publishUI(changeSettings)
-	})
+	watchSettingsConfirmDismissal(st.w.settings.resetConfirmOpen, func() { st.a.resetConfirmOpen = false; st.a.publishUI(changeSettings) })
 	watchSettingsConfirmDismissal(st.backupReplaceOpen, func() {
 		st.a.backupReplaceConfirmOpen = false
 		st.a.clearPendingBackupRestore()
 		st.a.publishUI(changeSettings)
 	})
 	watchSettingsConfirmDismissal(st.asrDeleteOpen, func() {
-		st.a.asrDeleteConfirmOpen = false
-		st.a.asrDeleteConfirmSpec = subtitle.ASRModelSpec{}
-		st.a.asrDeleteConfirmName = ""
+		st.a.asrDeleteConfirmOpen, st.a.asrDeleteConfirmSpec, st.a.asrDeleteConfirmName = false, subtitle.ASRModelSpec{}, ""
 		st.a.publishUI(changeSettings)
 	})
-	watchSettingsConfirmDismissal(st.dangerOpen, func() {
-		st.a.dangerConfirmKind = ""
-		st.a.publishUI(changeSettings)
-	})
+	watchSettingsConfirmDismissal(st.dangerOpen, func() { st.a.dangerConfirmKind = ""; st.a.publishUI(changeSettings) })
 	watchSettingsConfirmDismissal(st.proxyDeleteOpen, func() {
 		st.a.settingsSubSheet = ""
 		st.sheetOpen.Set(false)
@@ -4496,16 +3960,12 @@ func (a *app) renderSettingsConfirmations(st *settingsState) {
 	})
 	ui.Show(st.w.settings.resetConfirmOpen.Get, func() {
 		a.settingsConfirmModal(settingsConfirmConfig{
-			key:  "alert-reset-settings",
-			open: st.w.settings.resetConfirmOpen,
-			title: func() string {
-				return tr("恢复所有设置")()
-			},
-			message: func() string {
-				return tr("仅重置应用偏好设置与侧边栏布局，不会删除配置源、收藏、最近播放。部分设置需要重启 App 后生效。确定恢复默认吗？")()
-			},
-			confirm: func() string { return tr("恢复默认")() },
-			cancel:  func() string { return tr("取消")() },
+			key:     "alert-reset-settings",
+			open:    st.w.settings.resetConfirmOpen,
+			title:   tr("恢复所有设置"),
+			message: tr("仅重置应用偏好设置与侧边栏布局，不会删除配置源、收藏、最近播放。部分设置需要重启 App 后生效。确定恢复默认吗？"),
+			confirm: tr("恢复默认"),
+			cancel:  tr("取消"),
 			onConfirm: func() {
 				st.a.resetConfirmOpen = false
 				st.w.settings.resetConfirmOpen.Set(false)
@@ -4516,23 +3976,17 @@ func (a *app) renderSettingsConfirmations(st *settingsState) {
 			},
 		})
 	})
-
 	ui.Show(st.backupReplaceOpen.Get, func() {
 		a.settingsConfirmModal(settingsConfirmConfig{
-			key:  "alert-backup-replace",
-			open: st.backupReplaceOpen,
-			title: func() string {
-				return tr("覆盖还原备份")()
-			},
-			message: func() string {
-				return tr("覆盖还原将清空当前所选范围内的数据，且无法撤销。确定继续吗？")()
-			},
-			confirm: func() string { return tr("确认覆盖还原")() },
-			cancel:  func() string { return tr("取消")() },
+			key:     "alert-backup-replace",
+			open:    st.backupReplaceOpen,
+			title:   tr("覆盖还原备份"),
+			message: tr("覆盖还原将清空当前所选范围内的数据，且无法撤销。确定继续吗？"),
+			confirm: tr("确认覆盖还原"),
+			cancel:  tr("取消"),
 			onConfirm: func() {
 				a := st.a
-				path := a.backupScopePendingPath
-				sel := a.effectiveBackupSelection()
+				path, sel := a.backupScopePendingPath, a.effectiveBackupSelection()
 				a.clearPendingBackupRestore()
 				a.backupReplaceConfirmOpen = false
 				if path != "" {
@@ -4548,18 +4002,14 @@ func (a *app) renderSettingsConfirmations(st *settingsState) {
 			},
 		})
 	})
-
-	ui.Show(func() bool { return st.asrDeleteOpen.Get() }, func() {
-		title := func() string {
-			return fmt.Sprintf(tr("删除语音识别模型「%s」")(), st.a.asrDeleteConfirmName)
-		}
+	ui.Show(st.asrDeleteOpen.Get, func() {
 		a.settingsConfirmModal(settingsConfirmConfig{
 			key:     "alert-asr-delete",
 			open:    st.asrDeleteOpen,
-			title:   title,
-			message: func() string { return tr("删除后需要重新下载该模型文件，确定删除吗？")() },
-			confirm: func() string { return tr("确认删除")() },
-			cancel:  func() string { return tr("取消")() },
+			title:   func() string { return fmt.Sprintf(tr("删除语音识别模型「%s」")(), st.a.asrDeleteConfirmName) },
+			message: tr("删除后需要重新下载该模型文件，确定删除吗？"),
+			confirm: tr("确认删除"),
+			cancel:  tr("取消"),
 			onConfirm: func() {
 				a := st.a
 				a.asrDeleteConfirmOpen = false
@@ -4569,17 +4019,16 @@ func (a *app) renderSettingsConfirmations(st *settingsState) {
 			},
 		})
 	})
-
-	ui.Show(func() bool { return st.dangerOpen.Get() }, func() {
+	ui.Show(st.dangerOpen.Get, func() {
 		kind := st.w.settings.dangerConfirmKind.Peek()
 		title, message := dangerToggleCopy(func(s string) string { return tr(s)() }, kind)
 		a.settingsConfirmModal(settingsConfirmConfig{
 			key:     "alert-danger-" + kind,
 			open:    st.dangerOpen,
-			title:   func() string { return title },
-			message: func() string { return message },
-			confirm: func() string { return tr("确认开启")() },
-			cancel:  func() string { return tr("取消")() },
+			title:   staticStr(title),
+			message: staticStr(message),
+			confirm: tr("确认开启"),
+			cancel:  tr("取消"),
 			onConfirm: func() {
 				a := st.a
 				a.dangerConfirmKind = ""
@@ -4589,14 +4038,10 @@ func (a *app) renderSettingsConfirmations(st *settingsState) {
 			},
 		})
 	})
-
-	ui.Show(func() bool { return st.proxyDeleteOpen.Get() }, func() {
+	ui.Show(st.proxyDeleteOpen.Get, func() {
 		id := st.proxyDeleteID.Peek()
 		p, ok := st.a.userProxyByID(id)
 		if !ok {
-			// The proxy vanished while its confirmation was open: close the
-			// pending delete after this build rather than writing signals from
-			// a view body.
 			st.a.postWindowUI(st.w, ui.Current(), func() {
 				st.a.settingsSubSheet = ""
 				st.a.publishUI(changeSettings)
@@ -4604,14 +4049,12 @@ func (a *app) renderSettingsConfirmations(st *settingsState) {
 			return
 		}
 		a.settingsConfirmModal(settingsConfirmConfig{
-			key:   "alert-delete-uproxy",
-			open:  st.proxyDeleteOpen,
-			title: func() string { return fmt.Sprintf(tr("删除命名代理「%s」")(), p.DisplayName()) },
-			message: func() string {
-				return tr("删除后，已绑定该代理的配置、频道与收藏将恢复使用全局代理，且无法恢复。确定删除吗？")()
-			},
-			confirm: func() string { return tr("确认删除")() },
-			cancel:  func() string { return tr("取消")() },
+			key:     "alert-delete-uproxy",
+			open:    st.proxyDeleteOpen,
+			title:   func() string { return fmt.Sprintf(tr("删除命名代理「%s」")(), p.DisplayName()) },
+			message: tr("删除后，已绑定该代理的配置、频道与收藏将恢复使用全局代理，且无法恢复。确定删除吗？"),
+			confirm: tr("确认删除"),
+			cancel:  tr("取消"),
 			onConfirm: func() {
 				a := st.a
 				a.deleteUserProxy(p.ID)
@@ -4756,183 +4199,27 @@ func settingsGlobalRequestOptionsChanged(prev, cur uiSettings) bool {
 		prev.customHTTPHeaders != cur.customHTTPHeaders
 }
 
-// settingsOnlyTextOrNumericChanged reports whether the Settings diff only touched
-// text inputs, numeric controls, or sidebar width (and no discrete toggle/picker),
-// so live UI edits can be debounced through scheduleUIStatePersist().
 func settingsOnlyTextOrNumericChanged(prev, cur uiSettings, prevCollapsed, curCollapsed bool, prevSideW, curSideW float32) bool {
 	if prevCollapsed != curCollapsed {
 		return false
 	}
-	masked := prev
-	// Text fields
-	masked.epgDefaultURL = cur.epgDefaultURL
-	masked.epgBackupURL1 = cur.epgBackupURL1
-	masked.epgBackupURL2 = cur.epgBackupURL2
-	masked.epgBackupURL3 = cur.epgBackupURL3
-	masked.customUserAgent = cur.customUserAgent
-	masked.customHTTPHeaders = cur.customHTTPHeaders
-	masked.customProxyAddr = cur.customProxyAddr
-	masked.castUserAgent = cur.castUserAgent
-	masked.subMSKey = cur.subMSKey
-	masked.subMSRegion = cur.subMSRegion
-	masked.subGoogleKey = cur.subGoogleKey
-	masked.subDeepLKey = cur.subDeepLKey
-	masked.subDeepLEndpoint = cur.subDeepLEndpoint
-	masked.subTencentID = cur.subTencentID
-	masked.subTencentKey = cur.subTencentKey
-	masked.subTencentRegion = cur.subTencentRegion
-	masked.subMTranURL = cur.subMTranURL
-	masked.subMTranKey = cur.subMTranKey
-	masked.subLLMBaseURL = cur.subLLMBaseURL
-	masked.subLLMKey = cur.subLLMKey
-	masked.subLLMModel = cur.subLLMModel
-	masked.subTextColor = cur.subTextColor
-	masked.subBgColor = cur.subBgColor
-	masked.subOutlineColor = cur.subOutlineColor
-	masked.subOrigTextColor = cur.subOrigTextColor
-	masked.subOrigBgColor = cur.subOrigBgColor
-	masked.subOrigOutlineColor = cur.subOrigOutlineColor
-	// Numeric fields
-	masked.playTimeout = cur.playTimeout
-	masked.miniBufferTime = cur.miniBufferTime
-	masked.recentlyMax = cur.recentlyMax
-	masked.refreshInterval = cur.refreshInterval
-	masked.previewConcurrency = cur.previewConcurrency
-	masked.previewTimeout = cur.previewTimeout
-	masked.subMainFontSize = cur.subMainFontSize
-	masked.subOrigFontSize = cur.subOrigFontSize
-	masked.subOutlineWidth = cur.subOutlineWidth
-	masked.subBgOpacity = cur.subBgOpacity
-	masked.subLLMMaxCtx = cur.subLLMMaxCtx
-	masked.subMainFontSizeFullscreen = cur.subMainFontSizeFullscreen
-	masked.subOrigFontSizeFullscreen = cur.subOrigFontSizeFullscreen
-	masked.subFloatCenterX = cur.subFloatCenterX
-	masked.subFloatCenterY = cur.subFloatCenterY
-	masked.subFloatFullCenterX = cur.subFloatFullCenterX
-	masked.subFloatFullCenterY = cur.subFloatFullCenterY
-	masked.subOrigBgOpacity = cur.subOrigBgOpacity
-	masked.subOrigOutlineWidth = cur.subOrigOutlineWidth
-	masked.playbackVolume = cur.playbackVolume
-	return masked == cur && (prev != cur || prevSideW != curSideW)
+	m := prev
+	m.epgDefaultURL, m.epgBackupURL1, m.epgBackupURL2, m.epgBackupURL3 = cur.epgDefaultURL, cur.epgBackupURL1, cur.epgBackupURL2, cur.epgBackupURL3
+	m.customUserAgent, m.customHTTPHeaders, m.customProxyAddr, m.castUserAgent = cur.customUserAgent, cur.customHTTPHeaders, cur.customProxyAddr, cur.castUserAgent
+	m.subMSKey, m.subMSRegion, m.subGoogleKey, m.subDeepLKey, m.subDeepLEndpoint = cur.subMSKey, cur.subMSRegion, cur.subGoogleKey, cur.subDeepLKey, cur.subDeepLEndpoint
+	m.subTencentID, m.subTencentKey, m.subTencentRegion = cur.subTencentID, cur.subTencentKey, cur.subTencentRegion
+	m.subMTranURL, m.subMTranKey, m.subLLMBaseURL, m.subLLMKey, m.subLLMModel = cur.subMTranURL, cur.subMTranKey, cur.subLLMBaseURL, cur.subLLMKey, cur.subLLMModel
+	m.subTextColor, m.subBgColor, m.subOutlineColor = cur.subTextColor, cur.subBgColor, cur.subOutlineColor
+	m.subOrigTextColor, m.subOrigBgColor, m.subOrigOutlineColor = cur.subOrigTextColor, cur.subOrigBgColor, cur.subOrigOutlineColor
+	m.playTimeout, m.miniBufferTime, m.recentlyMax, m.refreshInterval = cur.playTimeout, cur.miniBufferTime, cur.recentlyMax, cur.refreshInterval
+	m.previewConcurrency, m.previewTimeout, m.subLLMMaxCtx, m.playbackVolume = cur.previewConcurrency, cur.previewTimeout, cur.subLLMMaxCtx, cur.playbackVolume
+	m.subMainFontSize, m.subOrigFontSize, m.subMainFontSizeFullscreen, m.subOrigFontSizeFullscreen = cur.subMainFontSize, cur.subOrigFontSize, cur.subMainFontSizeFullscreen, cur.subOrigFontSizeFullscreen
+	m.subOutlineWidth, m.subBgOpacity, m.subOrigBgOpacity, m.subOrigOutlineWidth = cur.subOutlineWidth, cur.subBgOpacity, cur.subOrigBgOpacity, cur.subOrigOutlineWidth
+	m.subFloatCenterX, m.subFloatCenterY, m.subFloatFullCenterX, m.subFloatFullCenterY = cur.subFloatCenterX, cur.subFloatCenterY, cur.subFloatFullCenterX, cur.subFloatFullCenterY
+	return m == cur && (prev != cur || prevSideW != curSideW)
 }
 
-// settingsChangeWindowScope returns the minimal set of native windows that need
-// repainting for a Settings edit, avoiding full-app repaints on every keystroke.
-func settingsChangeWindowScope(prev, cur uiSettings, prevCollapsed, curCollapsed bool, prevSideW, curSideW float32) windowScope {
-	if prev.appearance != cur.appearance ||
-		prev.themeColor != cur.themeColor ||
-		prev.language != cur.language {
-		return winScopeAll
-	}
-	var scope windowScope
-	if prev.asrModelName != cur.asrModelName || prev.checkUpdatesOnLaunch != cur.checkUpdatesOnLaunch {
-		scope |= winScopeSettings
-	}
-	if prevCollapsed != curCollapsed ||
-		prevSideW != curSideW ||
-		prev.defaultTab != cur.defaultTab ||
-		prev.showChannelTab != cur.showChannelTab ||
-		prev.showFavoriteTab != cur.showFavoriteTab ||
-		prev.showConfigTab != cur.showConfigTab ||
-		prev.showSearchTab != cur.showSearchTab ||
-		prev.listStyle != cur.listStyle ||
-		prev.showGroup != cur.showGroup ||
-		prev.showIPv6Icon != cur.showIPv6Icon ||
-		prev.showDelay != cur.showDelay ||
-		prev.showResolution != cur.showResolution ||
-		prev.showPreview != cur.showPreview ||
-		prev.useBuiltinLogo != cur.useBuiltinLogo ||
-		prev.showRecently != cur.showRecently ||
-		prev.recentlyMax != cur.recentlyMax ||
-		prev.previewConcurrency != cur.previewConcurrency ||
-		prev.previewTimeout != cur.previewTimeout ||
-		settingsGlobalRequestOptionsChanged(prev, cur) ||
-		prev.rtspOverTCP != cur.rtspOverTCP ||
-		prev.playOnLaunch != cur.playOnLaunch ||
-		prev.launchPlaySource != cur.launchPlaySource ||
-		prev.showBlankConfigTip != cur.showBlankConfigTip ||
-		prev.addConfigAdvancedExpanded != cur.addConfigAdvancedExpanded {
-		scope |= winScopeMain
-	}
-	if prev.defaultPlayer != cur.defaultPlayer ||
-		prev.preferredDPI != cur.preferredDPI ||
-		prev.defaultAspect != cur.defaultAspect ||
-		prev.subtitleSelection != cur.subtitleSelection ||
-		prev.videoEnhanceEnabled != cur.videoEnhanceEnabled ||
-		prev.videoEnhanceKeep != cur.videoEnhanceKeep ||
-		prev.playTimeout != cur.playTimeout ||
-		prev.miniBufferTime != cur.miniBufferTime ||
-		prev.secondOpen != cur.secondOpen ||
-		prev.clearVideoOnSwitch != cur.clearVideoOnSwitch ||
-		prev.autoPlayNext != cur.autoPlayNext ||
-		prev.showChannelInfo != cur.showChannelInfo ||
-		prev.recordPlaybackProgress != cur.recordPlaybackProgress ||
-		prev.switchReversal != cur.switchReversal ||
-		prev.enableEPG != cur.enableEPG ||
-		prev.epgDefaultURL != cur.epgDefaultURL ||
-		prev.epgBackupURL1 != cur.epgBackupURL1 ||
-		prev.epgBackupURL2 != cur.epgBackupURL2 ||
-		prev.epgBackupURL3 != cur.epgBackupURL3 ||
-		prev.refreshInterval != cur.refreshInterval ||
-		prev.hardwareDecode != cur.hardwareDecode ||
-		prev.autoDeinterlace != cur.autoDeinterlace ||
-		prev.deinterlaceDoubleRate != cur.deinterlaceDoubleRate ||
-		prev.hlsVariantPreselect != cur.hlsVariantPreselect ||
-		prev.rtspRedirect != cur.rtspRedirect ||
-		prev.rtspOverTCP != cur.rtspOverTCP ||
-		prev.optimizeMulticast != cur.optimizeMulticast ||
-		settingsAffectSubtitleTranslator(prev, cur) ||
-		prev.autoRealtimeSubtitle != cur.autoRealtimeSubtitle ||
-		prev.subMainFontSize != cur.subMainFontSize ||
-		prev.subOrigFontSize != cur.subOrigFontSize ||
-		prev.subOutlineWidth != cur.subOutlineWidth ||
-		prev.homePodMode != cur.homePodMode ||
-		prev.floatPlayer != cur.floatPlayer ||
-		prev.enhancedSystemPlayer != cur.enhancedSystemPlayer ||
-		prev.lookBackReplacePLTV != cur.lookBackReplacePLTV ||
-		prev.castUserAgent != cur.castUserAgent ||
-		prev.subTextColor != cur.subTextColor ||
-		prev.subBgOpacity != cur.subBgOpacity ||
-		prev.subTranslationMode != cur.subTranslationMode ||
-		prev.subBilingualSwap != cur.subBilingualSwap ||
-		prev.subFloating != cur.subFloating ||
-		prev.splitLayoutMode != cur.splitLayoutMode ||
-		prev.subDisplayMode != cur.subDisplayMode ||
-		prev.subMainFontSizeFullscreen != cur.subMainFontSizeFullscreen ||
-		prev.subOrigFontSizeFullscreen != cur.subOrigFontSizeFullscreen ||
-		prev.subFloatCenterX != cur.subFloatCenterX ||
-		prev.subFloatCenterY != cur.subFloatCenterY ||
-		prev.subFloatFullCenterX != cur.subFloatFullCenterX ||
-		prev.subFloatFullCenterY != cur.subFloatFullCenterY ||
-		prev.enableSubPunctuation != cur.enableSubPunctuation ||
-		prev.subMainBold != cur.subMainBold ||
-		prev.subBgMode != cur.subBgMode ||
-		prev.subBgColor != cur.subBgColor ||
-		prev.subOutlineColor != cur.subOutlineColor ||
-		prev.subOrigTextColor != cur.subOrigTextColor ||
-		prev.subOrigBold != cur.subOrigBold ||
-		prev.subOrigBgColor != cur.subOrigBgColor ||
-		prev.subOrigBgOpacity != cur.subOrigBgOpacity ||
-		prev.subOrigOutlineWidth != cur.subOrigOutlineWidth ||
-		prev.subOrigOutlineColor != cur.subOrigOutlineColor ||
-		prev.playbackVolume != cur.playbackVolume ||
-		prev.videoQualityEnhancement != cur.videoQualityEnhancement ||
-		prev.videoFrameInterpolation != cur.videoFrameInterpolation ||
-		prev.forceAVSync != cur.forceAVSync ||
-		prev.allowVolumeBoost != cur.allowVolumeBoost ||
-		prev.mouseWheelMode != cur.mouseWheelMode ||
-		prev.loopMode != cur.loopMode {
-		scope |= winScopePlayer | winScopeSplit
-	}
-	if scope == winScopeNone {
-		return winScopeSettings
-	}
-	return scope
-}
-
-// settingsWindowCloser closes the Settings window from its Escape handler. It is
-// a variable so tests can observe that Escape reaches the window only when no
-// sheet, modal or confirmation dialog is open.
+// settingsWindowCloser closes the Settings window from its Escape handler.
 var settingsWindowCloser = func(win *mygo.Window) {
 	if win != nil && !win.IsDestroyed() {
 		win.Close()
@@ -5072,23 +4359,6 @@ func (a *app) requestDangerToggle(kind string) {
 	a.dangerConfirmKind = kind
 }
 
-// guardDangerToggle turns a just-flipped guarded switch back off and queues its
-// confirmation instead, whether or not a stream is playing: APTV warns about the
-// consequences of 反交错 / 帧率翻倍 / HomePod 模式 at the moment they are enabled.
-// prev and now bracket the switch constructor, whose input runs as it returns: without
-// this, the value would reach the end-of-frame settings diff and be persisted (and
-// HomePod would restart playback) before the user answered the dialog (Codex sign-off P1).
-func (a *app) guardDangerToggle(kind string, prev, now bool) {
-	if !now || prev {
-		return
-	}
-	a.requestDangerToggle(kind)
-}
-
-// applyDangerToggle commits a guarded setting once the user confirms it. The
-// confirmation runs after this pass's settings diff, so the store and the live
-// stream are updated here instead of waiting for a diff the next pass would
-// snapshot as its baseline.
 func settingsChangeDecoderOrEngine(prev, cur uiSettings) bool {
 	return cur.hardwareDecode != prev.hardwareDecode ||
 		cur.forceAVSync != prev.forceAVSync ||
@@ -6844,65 +6114,28 @@ func (a *app) renderAPTVSettingsGeneral(st *settingsState) {
 	a.renderAPTVSettingsWebDAV(st)
 }
 
-// renderAPTVSettingsWebDAV draws the APTV-style WebDAV cloud-sync card beside the local
-// backup card. Every action runs off the UI thread; upload/download share backupBusy with
-// local backup so the store is exported/imported by one operation at a time.
 func (a *app) renderAPTVSettingsWebDAV(st *settingsState) {
 	tr := st.tr
 	lang := st.w.appearance.resolvedLang.Peek()
-	busy := func() bool {
-		return st.w.settings.backupBusy.Get() || st.w.settings.webdavTestBusy.Get()
+	busy := func() bool { return st.w.settings.backupBusy.Get() || st.w.settings.webdavTestBusy.Get() }
+	webdavField := func(label, placeholder string, sig *ui.Signal[string], password bool, set func(string)) {
+		ui.Field(label, func() {
+			var in *ui.TextInputElement
+			if password {
+				in = lobePasswordInput(sig, staticStr(placeholder), busy, staticBool(false))
+			} else {
+				in = lobeInput(sig, staticStr(placeholder), busy, staticBool(false))
+			}
+			in.Label(label).OnChange(func() { a.settingsCommit(st, func() { set(sig.Peek()) }) }).Style(s.Width(s.Fill))
+		}).Style(s.Width(s.Fill))
 	}
 	lobeSettingsGroup(tr("WebDAV 云同步"), func() {
 		ui.Column().Style(s.Width(s.Fill), s.Padding(11, 14), s.Gap(10)).Children(func() {
-			ui.Text(tr("通过 WebDAV 服务器在多台设备间同步配置、收藏与偏好设置")).
-				Style(s.FontSize(12), lobeDescriptionColor())
-			endpoint := st.trs("服务器地址")
-			ui.Field(endpoint, func() {
-				in := lobeInput(st.webdavEndpoint, staticStr(i18n.IsolateDisplayLTR(lang, "https://example.com/dav/")), busy, staticBool(false))
-				in.Label(endpoint)
-				in.OnChange(func() {
-					a.settingsCommit(st, func() {
-						a.settings.webdavEndpointURL = st.webdavEndpoint.Peek()
-					})
-				})
-				in.Style(s.Width(s.Fill))
-			}).Style(s.Width(s.Fill))
-			username := st.trs("用户名")
-			ui.Field(username, func() {
-				in := lobeInput(st.webdavUser, staticStr(""), busy, staticBool(false))
-				in.Label(username)
-				in.OnChange(func() {
-					a.settingsCommit(st, func() {
-						a.settings.webdavUsername = st.webdavUser.Peek()
-					})
-				})
-				in.Style(s.Width(s.Fill))
-			}).Style(s.Width(s.Fill))
-			password := st.trs("密码")
-			ui.Field(password, func() {
-				in := lobePasswordInput(st.webdavPass, staticStr(""), busy, staticBool(false))
-				in.Label(password)
-				in.OnChange(func() {
-					a.settingsCommit(st, func() {
-						a.settings.webdavPassword = st.webdavPass.Peek()
-					})
-				})
-				in.Style(s.Width(s.Fill))
-			}).Style(s.Width(s.Fill))
-			remote := st.trs("远程文件名")
-			ui.Field(remote, func() {
-				in := lobeInput(st.webdavRemote, staticStr(i18n.IsolateDisplayLTR(lang, store.DefaultWebDAVRemotePath)), busy, staticBool(false))
-				in.Label(remote)
-				in.OnChange(func() {
-					a.settingsCommit(st, func() {
-						// The live draft keeps the user's typed slash; the device-local
-						// snapshot normalizes it when it is written.
-						a.settings.webdavRemotePath = st.webdavRemote.Peek()
-					})
-				})
-				in.Style(s.Width(s.Fill))
-			}).Style(s.Width(s.Fill))
+			ui.Text(tr("通过 WebDAV 服务器在多台设备间同步配置、收藏与偏好设置")).Style(s.FontSize(12), lobeDescriptionColor())
+			webdavField(st.trs("服务器地址"), i18n.IsolateDisplayLTR(lang, "https://example.com/dav/"), st.webdavEndpoint, false, func(v string) { a.settings.webdavEndpointURL = v })
+			webdavField(st.trs("用户名"), "", st.webdavUser, false, func(v string) { a.settings.webdavUsername = v })
+			webdavField(st.trs("密码"), "", st.webdavPass, true, func(v string) { a.settings.webdavPassword = v })
+			webdavField(st.trs("远程文件名"), i18n.IsolateDisplayLTR(lang, store.DefaultWebDAVRemotePath), st.webdavRemote, false, func(v string) { a.settings.webdavRemotePath = v })
 			ui.Text(tr("留空使用 binggantv-backup.json")).Style(s.FontSize(12), lobeDescriptionColor())
 		})
 		layout.Divider(layout.DividerProps{})
@@ -6912,24 +6145,9 @@ func (a *app) renderAPTVSettingsWebDAV(st *settingsState) {
 				ui.Text(tr("先测试连接，再上传备份或拉取合并")).Style(s.FontSize(11.5), lobeDescriptionColor())
 			})
 			ui.Row().Style(s.Align(s.Center), s.Gap(8), s.Wrap(true), s.NoShrink(true)).Children(func() {
-				action.Button(tr("测试连接"), action.ButtonProps{
-					Variant: action.Default,
-					Size:    theme.Small,
-				}).Disabled(busy).OnClick(func() {
-					a.testWebDAVConnectionAsync()
-				})
-				action.Button(tr("上传备份"), action.ButtonProps{
-					Variant: action.Default,
-					Size:    theme.Small,
-				}).Disabled(func() bool { return a.store == nil || busy() }).OnClick(func() {
-					a.uploadWebDAVBackupAsync()
-				})
-				action.Button(tr("拉取并合并"), action.ButtonProps{
-					Variant: action.Primary,
-					Size:    theme.Small,
-				}).Disabled(func() bool { return a.store == nil || busy() }).OnClick(func() {
-					a.pullWebDAVMergeAsync()
-				})
+				action.Button(tr("测试连接"), action.ButtonProps{Variant: action.Default, Size: theme.Small}).Disabled(busy).OnClick(a.testWebDAVConnectionAsync)
+				action.Button(tr("上传备份"), action.ButtonProps{Variant: action.Default, Size: theme.Small}).Disabled(func() bool { return a.store == nil || busy() }).OnClick(a.uploadWebDAVBackupAsync)
+				action.Button(tr("拉取并合并"), action.ButtonProps{Variant: action.Primary, Size: theme.Small}).Disabled(func() bool { return a.store == nil || busy() }).OnClick(a.pullWebDAVMergeAsync)
 			})
 		})
 	})
@@ -7244,31 +6462,29 @@ func (a *app) clearLogoUIBitmaps() {
 	clearLogoAdaptedBitmaps()
 }
 
-// clearEPGCacheAsync empties the EPG memory+disk cache off the UI thread (BUG-038).
-// ClearCache unlinks every guide and its sidecars under the manager's disk lock, which
-// stalled the click frame on a populated cache directory. The dispatch back refreshes
-// the per-source listing, reloads the live programme guide and posts the notice.
-func (a *app) clearEPGCacheAsync(probes *settingsProbeCache) {
+func (a *app) runEPGCacheMutationAsync(probes *settingsProbeCache, failed, okMsg string, op func(*epg.Manager) error) {
 	if a == nil || a.epgCacheClearing() {
 		return
 	}
-	tr := func(s string) string { return i18n.T(a.settings.language, s) }
-	failed := tr("清除 EPG 缓存失败：")
-	cleared := tr("已清除 EPG 节目单内存与磁盘缓存")
-	if !a.hasDispatcher() {
-		if a.epgMgr != nil {
-			if err := a.epgMgr.ClearCache(); err != nil {
-				a.setNotice(failed+err.Error(), true)
-			} else {
-				a.reloadLiveSettingsEPG()
-				a.setNotice(cleared, false)
-			}
-		}
+	mgr := a.epgMgr
+	finish := func(err error) {
 		probes.invalidateEPGStats()
+		if err != nil {
+			a.setNotice(failed+err.Error(), true)
+		} else if mgr != nil {
+			a.reloadLiveSettingsEPG()
+			a.setNotice(okMsg, false)
+		}
 		a.publishUI(changePlayerGuide | changeCatalog | changeSettings)
+	}
+	if !a.hasDispatcher() {
+		var err error
+		if mgr != nil {
+			err = op(mgr)
+		}
+		finish(err)
 		return
 	}
-	mgr := a.epgMgr
 	job := a.beginSettingsJob("epgCacheClear")
 	if job == nil {
 		return
@@ -7276,64 +6492,28 @@ func (a *app) clearEPGCacheAsync(probes *settingsProbeCache) {
 	go func() {
 		var err error
 		if mgr != nil {
-			err = mgr.ClearCache()
+			err = op(mgr)
 		}
-		job.complete(changeSettings|changePlayerGuide|changeCatalog, func() {
-			// Re-list the directory and rebuild the live guide only after the disk half
-			// landed, so the rows never show entries that are already gone.
-			probes.invalidateEPGStats()
-			if err != nil {
-				a.setNotice(failed+err.Error(), true)
-			} else if mgr != nil {
-				a.reloadLiveSettingsEPG()
-				a.setNotice(cleared, false)
-			}
-		})
+		job.complete(changeSettings|changePlayerGuide|changeCatalog, func() { finish(err) })
 	}()
 }
 
-// deleteEPGCacheEntryAsync removes one cached guide off the UI thread (BUG-038).
-func (a *app) deleteEPGCacheEntryAsync(probes *settingsProbeCache, key string) {
-	if a == nil || a.epgCacheClearing() {
+func (a *app) clearEPGCacheAsync(probes *settingsProbeCache) {
+	if a == nil {
 		return
 	}
 	tr := func(s string) string { return i18n.T(a.settings.language, s) }
-	failed := tr("删除 EPG 缓存失败：")
-	deleted := tr("已删除该 EPG 缓存")
-	mgr := a.epgMgr
-	if !a.hasDispatcher() {
-		if mgr != nil {
-			if err := mgr.DeleteCacheEntry(key); err != nil {
-				a.setNotice(failed+err.Error(), true)
-			} else {
-				a.reloadLiveSettingsEPG()
-				a.setNotice(deleted, false)
-			}
-		}
-		probes.invalidateEPGStats()
-		a.publishUI(changePlayerGuide | changeCatalog | changeSettings)
+	a.runEPGCacheMutationAsync(probes, tr("清除 EPG 缓存失败："), tr("已清除 EPG 节目单内存与磁盘缓存"), (*epg.Manager).ClearCache)
+}
+
+func (a *app) deleteEPGCacheEntryAsync(probes *settingsProbeCache, key string) {
+	if a == nil {
 		return
 	}
-	job := a.beginSettingsJob("epgCacheClear")
-	if job == nil {
-		return
-	}
-	go func() {
-		var err error
-		if mgr != nil {
-			err = mgr.DeleteCacheEntry(key)
-		}
-		job.complete(changeSettings|changePlayerGuide|changeCatalog, func() {
-			probes.invalidateEPGStats()
-			if err != nil {
-				a.setNotice(failed+err.Error(), true)
-			} else if mgr != nil {
-				a.reloadLiveSettingsEPG()
-				a.setNotice(deleted, false)
-			}
-			a.publishUI(changePlayerGuide | changeCatalog | changeSettings)
-		})
-	}()
+	tr := func(s string) string { return i18n.T(a.settings.language, s) }
+	a.runEPGCacheMutationAsync(probes, tr("删除 EPG 缓存失败："), tr("已删除该 EPG 缓存"), func(m *epg.Manager) error {
+		return m.DeleteCacheEntry(key)
+	})
 }
 
 // settingsEnhanceBackendRelay is the EnhanceCapabilityInput.BackendKind token
@@ -7982,10 +7162,7 @@ func settingsProxyAddrUIValidation(proxyType, raw string) (string, []any) {
 	return "", nil
 }
 
-// settingsProxyAddrDraftError is the commit gate for the custom proxy address
-// draft. Empty is legal so clearing persists cleanly; anything else must be a
-// backup-safe address that the runtime dialer also accepts with the selected
-// proxy type.
+// settingsProxyAddrDraftError is the commit gate for the custom proxy address draft.
 func settingsProxyAddrDraftError(proxyType, raw string) string {
 	if msg := settingsProxyAddrBackupError(raw); msg != "" {
 		return msg
@@ -8000,26 +7177,7 @@ func settingsProxyAddrDraftError(proxyType, raw string) string {
 	return ""
 }
 
-// settingsProxyAddrUIError adds the "enabled but empty" hint the input shows.
-// It never blocks clearing: the draft gate above treats empty as legal.
-func settingsProxyAddrUIError(proxyType, raw string) string {
-	if msg := settingsProxyAddrDraftError(proxyType, raw); msg != "" {
-		return msg
-	}
-	if strings.TrimSpace(raw) == "" {
-		if _, err := source.ParseProxyURL(proxyType, raw); err != nil {
-			return err.Error()
-		}
-	}
-	return ""
-}
-
-// applyCustomProxyAddrDraft commits the address input only when it is valid;
-// invalid in-progress typing stays in the draft and never poisons ui_state_v1.
-// The gate validates the raw draft, exactly like the field's inline error, so a
-// value the input marks invalid (a leading tab or a trailing NEL, say) can never
-// be trimmed into a silent commit. Only the plain whitespace trim applied to a
-// value that passed is stored.
+// applyCustomProxyAddrDraft commits the address input only when it is valid.
 func (st *settingsState) applyCustomProxyAddrDraft() {
 	raw := st.customProxyAddr.Peek()
 	if settingsProxyAddrDraftError(st.customProxyType.Peek(), raw) != "" {
@@ -8092,12 +7250,6 @@ func (a *app) scheduleLiveSettingsEPG() {
 	})
 }
 
-type settingsEPGURLDraft struct {
-	input, committed string
-	resetGen         uint64
-}
-
-// A weak key lets a draft reset outlive the Settings window without retaining its app.
 var settingsEPGURLResetGens sync.Map // weak.Pointer[app] -> uint64
 
 func (a *app) resetSettingsEPGURLDrafts() {
@@ -8313,27 +7465,57 @@ func (a *app) saveUserProxyForm() {
 				return
 			}
 			if !slices.Contains(rows, before.(model.UserProxy)) {
+				a.userProxies = rows
 				a.clearProxySheetState()
 				a.settingsSubSheet = ""
+				a.publishUI(changeAll)
 				return
 			}
 		}
-		var (
-			saved   model.UserProxy
-			saveErr error
-		)
-		if a.proxyEditCanonical {
-			saved, saveErr = a.store.SaveUserProxyCanonical(p)
+		if a.testBeforeStoreWrite != nil {
+			a.testBeforeStoreWrite()
+		}
+		if _, editing := proxyEditorOriginals.Load(a); editing || editingExisting {
+			updated, saveErr := a.store.UpdateUserProxyChecked(p)
+			if saveErr != nil {
+				a.proxyFormErr = tr("保存代理失败：") + saveErr.Error()
+				return
+			}
+			if list, lErr := a.store.ListUserProxies(); lErr == nil {
+				a.userProxies = list
+			}
+			if !updated {
+				a.clearProxySheetState()
+				a.settingsSubSheet = ""
+				a.publishUI(changeAll)
+				return
+			}
+			idx := slices.IndexFunc(a.userProxies, func(x model.UserProxy) bool { return x.ID == p.ID })
+			if idx < 0 {
+				a.clearProxySheetState()
+				a.settingsSubSheet = ""
+				a.publishUI(changeAll)
+				return
+			}
+			p = a.userProxies[idx]
 		} else {
-			saved, saveErr = a.store.SaveUserProxy(p)
-		}
-		if saveErr != nil {
-			a.proxyFormErr = tr("保存代理失败：") + saveErr.Error()
-			return
-		}
-		p = saved
-		if list, lErr := a.store.ListUserProxies(); lErr == nil {
-			a.userProxies = list
+			var (
+				saved   model.UserProxy
+				saveErr error
+			)
+			if a.proxyEditCanonical {
+				saved, saveErr = a.store.SaveUserProxyCanonical(p)
+			} else {
+				saved, saveErr = a.store.SaveUserProxy(p)
+			}
+			if saveErr != nil {
+				a.proxyFormErr = tr("保存代理失败：") + saveErr.Error()
+				return
+			}
+			p = saved
+			if list, lErr := a.store.ListUserProxies(); lErr == nil {
+				a.userProxies = list
+			}
 		}
 	} else {
 		if p.ID == "" {
@@ -9085,23 +8267,17 @@ func (a *app) renderAPTVSettingsAdvanced(st *settingsState) {
 			})
 		})
 
-		ui.DynamicOn(func() settingsProxyListKey {
-			_ = st.w.settings.opsRev.Get() // re-key on probe ticks without rebuilding on each
-			var results strings.Builder
-			for _, p := range a.userProxies {
-				results.WriteString(p.ID)
-				results.WriteByte(0)
-				results.WriteString(a.proxyTestResults[p.ID])
-				if a.proxyTestErrors[p.ID] {
-					results.WriteByte('1')
-				} else {
-					results.WriteByte('0')
-				}
-			}
-			return settingsProxyListKey{Rev: st.proxyRev.Get(), Results: results.String()}
-		}, func(settingsProxyListKey) {
+		ui.DynamicOn(st.proxyRev.Get, func(uint64) {
 			for _, p := range a.userProxies {
 				proxy := p
+				badge := ui.NewMemo(func() settingsProxyTestBadge {
+					_ = st.w.settings.opsRev.Get()
+					return settingsProxyTestBadge{
+						Result:  a.proxyTestResults[proxy.ID],
+						IsErr:   a.proxyTestErrors[proxy.ID],
+						Testing: a.proxyTesting[proxy.ID],
+					}
+				})
 				layout.Divider(layout.DividerProps{})
 				ui.Row().Key("uproxy-row-"+proxy.ID).Style(s.Width(s.Fill), s.Padding(9, 14), s.Align(s.Center), s.Gap(8)).Children(func() {
 					ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(2)).Children(func() {
@@ -9114,19 +8290,26 @@ func (a *app) renderAPTVSettingsAdvanced(st *settingsState) {
 						ui.Row().Style(s.Width(s.Fill), s.MinWidth(0), s.Align(s.Center), s.Gap(6)).Children(func() {
 							ui.Text(net.JoinHostPort(strings.Trim(strings.TrimSpace(proxy.Host), "[]"), strings.TrimSpace(proxy.Port))).
 								Style(s.FontSize(11), lobeDescriptionColor(), s.MinWidth(0), s.Shrink(1), s.SingleLine(true))
-							if res := a.proxyTestResults[proxy.ID]; res != "" {
+							ui.DynamicOn(func() settingsProxyTestBadge {
+								b := badge.Get()
+								b.Testing = false
+								return b
+							}, func(b settingsProxyTestBadge) {
+								if b.Result == "" {
+									return
+								}
 								resColor := lobeDescriptionColor()
-								if a.proxyTestErrors[proxy.ID] {
+								if b.IsErr {
 									resColor = lobeErrorColor()
 								}
-								ui.Text(res).Style(s.FontSize(11), resColor, s.MinWidth(0), s.Shrink(1), s.SingleLine(true))
-							}
+								ui.Text(b.Result).Style(s.FontSize(11), resColor, s.MinWidth(0), s.Shrink(1), s.SingleLine(true))
+							})
 						})
 					})
 					action.Button(tr("测速"), action.ButtonProps{
 						Variant: action.Default,
 						Size:    theme.Small,
-					}).Disabled(func() bool { return a.proxyTesting[proxy.ID] }).OnClick(func() {
+					}).Disabled(func() bool { return badge.Get().Testing }).OnClick(func() {
 						a.testUserProxyAsync(proxy)
 					})
 					action.Button(tr("编辑"), action.ButtonProps{
@@ -9241,13 +8424,12 @@ func (a *app) renderAPTVSettingsAdvanced(st *settingsState) {
 	})
 }
 
-// settingsProxyListKey remakes the named-proxy rows only when the list or a
-// row's test result changed. The external publication epoch is read so probe
-// ticks re-evaluate the key, but it is not part of it: an unrelated ops tick
-// leaves the rows (and any focus inside them) alone.
-type settingsProxyListKey struct {
-	Rev     uint64
-	Results string
+// settingsProxyTestBadge scopes named-proxy test status/latency/error updates
+// to the single affected row so a probe completion never rebuilds the list.
+type settingsProxyTestBadge struct {
+	Result  string
+	IsErr   bool
+	Testing bool
 }
 
 // settingsProxySummaryKey remakes the selected named line's host:port summary
@@ -10150,8 +9332,9 @@ func (a *app) renderAPTVSettingsShortcuts(st *settingsState) {
 			_ = epoch()
 			return !a.shortcutReg().HasOverrides()
 		}).OnClick(func() {
-			a.resetAllShortcuts()
-			a.setNoticeFor(winScopeSettings, st.trs("已恢复默认快捷键"), false)
+			if a.resetAllShortcuts() {
+				a.setNoticeFor(winScopeSettings, st.trs("已恢复默认快捷键"), false)
+			}
 		})
 	})
 
@@ -10516,13 +9699,10 @@ func (a *app) renderSettingsASRSheet(st *settingsState) {
 					models := st.probes.asrModels(time.Now(), asrCatalogRev.Load())
 					punct := st.probes.punctuationModel(time.Now(), asrCatalogRev.Load())
 					asrDeleteBusy := a.asrDeleteRunning()
-					for i, mdl := range models {
-						if i > 0 {
-							layout.Divider(layout.DividerProps{})
-						}
-						model := mdl
+					busy := func() bool { return st.asrDownloading.Get() || st.asrDeleteBusy.Get() || asrDeleteBusy }
+					renderRow := func(model subtitle.ASRModelSpec, selectable bool) {
 						dispName := asrDisplayNameForID(model.ID)
-						chosen := a.settings.asrModelName == dispName
+						chosen := selectable && a.settings.asrModelName == dispName
 						ui.Row().Key("asr-row-"+model.ID).Style(s.Width(s.Fill), s.Wrap(true), s.Padding(10, 14), s.Align(s.Center), s.Gap(8)).Children(func() {
 							ui.Column().Style(s.Grow(1), s.MinWidth(180), s.Gap(2)).Children(func() {
 								ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(6)).Children(func() {
@@ -10535,31 +9715,20 @@ func (a *app) renderSettingsASRSheet(st *settingsState) {
 								ui.Text(model.Name+" · "+model.Language).Style(s.FontSize(11), lobeDescriptionColor())
 							})
 							ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true), s.NoShrink(true)).Children(func() {
-								if subtitle.SupportsAutoDownload(model) {
+								if !selectable || subtitle.SupportsAutoDownload(model) {
 									dlLabel := st.trs("下载")
 									if model.Installed {
 										dlLabel = st.trs("重新下载")
 									}
-									action.Button(dlLabel, action.ButtonProps{
-										Variant: action.Default,
-										Size:    theme.Small,
-									}).Disabled(func() bool {
-										return st.asrDownloading.Get() || st.asrDeleteBusy.Get() || asrDeleteBusy
-									}).OnClick(func() {
-										a.downloadASRModelAsync(model, model.Installed)
-									})
+									action.Button(dlLabel, action.ButtonProps{Variant: action.Default, Size: theme.Small}).
+										Disabled(busy).OnClick(func() { a.downloadASRModelAsync(model, model.Installed) })
 								} else {
-									action.Button(tr("手动下载"), action.ButtonProps{
-										Variant: action.Default,
-										Size:    theme.Small,
-									}).OnClick(func() {
+									action.Button(tr("手动下载"), action.ButtonProps{Variant: action.Default, Size: theme.Small}).OnClick(func() {
 										manualMsg := st.trs("请在浏览器中下载模型文件并放入：") + model.LocalPath
 										if model.LocalPath == "" {
 											manualMsg = st.trs("已打开模型下载页：") + model.DownloadURL
 										}
 										if a.isLiveUI() && strings.TrimSpace(model.DownloadURL) != "" {
-											// Surface a failed browser launch instead of silently writing
-											// the "download page opened" hint (Agy #3 P2-2).
 											if err := mygo.Shell.OpenExternal(model.DownloadURL); err != nil {
 												manualMsg = st.trs("打开下载页失败：") + err.Error()
 											}
@@ -10570,101 +9739,49 @@ func (a *app) renderSettingsASRSheet(st *settingsState) {
 									})
 								}
 								if model.Installed {
-									action.Button(tr("删除"), action.ButtonProps{
-										Variant: action.Text,
-										Size:    theme.Small,
-									}).Style(lobeErrorColor()).Disabled(func() bool {
-										return st.asrDownloading.Get() || st.asrDeleteBusy.Get() || asrDeleteBusy
-									}).OnClick(func() {
-										a.asrDeleteConfirmSpec = model
-										a.asrDeleteConfirmName = dispName
-										a.asrDeleteConfirmOpen = true
+									action.Button(tr("删除"), action.ButtonProps{Variant: action.Text, Size: theme.Small}).
+										Style(lobeErrorColor()).Disabled(busy).OnClick(func() {
+										a.asrDeleteConfirmSpec, a.asrDeleteConfirmName, a.asrDeleteConfirmOpen = model, dispName, true
 										st.asrDeleteOpen.Set(true)
 										st.project()
 										a.publishUI(changeSettings)
 									})
 								}
-								selLbl := st.trs("选用")
-								selVar := action.Filled
-								if chosen {
-									selLbl = st.trs("使用中")
-									selVar = action.Primary
-								}
-								selBtn := action.Button(selLbl, action.ButtonProps{
-									Variant: selVar,
-									Size:    theme.Small,
-								})
-								selBtn.Disabled(!model.Installed || asrDeleteBusy)
-								if !model.Installed {
-									selBtn.DimDisabled(false)
-									selBtn.Style(s.Opacity(0.55), s.Cursor(s.CursorDefault))
-								}
-								selBtn.OnClick(func() {
-									if !model.Installed {
-										return
+								if selectable {
+									selLbl, selVar := st.trs("选用"), action.Filled
+									if chosen {
+										selLbl, selVar = st.trs("使用中"), action.Primary
 									}
-									a.settingsCommit(st, func() { a.settings.asrModelName = dispName })
-								})
+									selBtn := action.Button(selLbl, action.ButtonProps{Variant: selVar, Size: theme.Small})
+									selBtn.Disabled(!model.Installed || asrDeleteBusy)
+									if !model.Installed {
+										selBtn.DimDisabled(false)
+										selBtn.Style(s.Opacity(0.55), s.Cursor(s.CursorDefault))
+									}
+									selBtn.OnClick(func() {
+										if model.Installed {
+											a.settingsCommit(st, func() { a.settings.asrModelName = dispName })
+										}
+									})
+								}
 							})
 						})
 					}
-					// The async catalog scan publishes nothing on its first frame, so the
-					// sheet must not render an empty list as if no model existed (BUG-040).
+					for i, mdl := range models {
+						if i > 0 {
+							layout.Divider(layout.DividerProps{})
+						}
+						renderRow(mdl, true)
+					}
 					if len(models) == 0 && punct.ID == "" {
 						ui.Column().Key("asr-catalog-loading").Style(s.Width(s.Fill), s.Padding(16, 14), s.Gap(4)).Children(func() {
 							ui.Text(tr("正在读取本地模型…")).Style(s.FontSize(12.5), lobeSecondaryColor())
 							ui.Text(tr("首次打开需要扫描模型目录，请稍候")).Style(s.FontSize(11), lobeDescriptionColor())
 						})
 					}
-					// Optional punctuation-restoration model, listed with the ASR models
-					// because it downloads and installs the same way (APTV Ch. 8.2). A zero
-					// ASRModelSpec (empty ID) means the scan has not published yet: rendering
-					// it would draw a ghost row whose 下载 button always fails (BUG-040).
 					if punct.ID != "" {
 						layout.Divider(layout.DividerProps{})
-						punctModel := punct
-						punctName := asrDisplayNameForID(punctModel.ID)
-						ui.Row().Key("asr-row-"+punctModel.ID).Style(s.Width(s.Fill), s.Wrap(true), s.Padding(10, 14), s.Align(s.Center), s.Gap(8)).Children(func() {
-							ui.Column().Style(s.Grow(1), s.MinWidth(180), s.Gap(2)).Children(func() {
-								ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Align(s.Center), s.Gap(6)).Children(func() {
-									ui.Text(st.trs(punctName)).Style(s.FontSize(13.5), s.FontWeight(s.Medium), lobeBodyColor())
-									lobeTag(punctModel.Runtime, "", display.TagFilled)
-									if punctModel.Installed {
-										lobeTag(st.trs("已安装"), display.TagSuccess, display.TagFilled)
-									}
-								})
-								ui.Text(punctModel.Name+" · "+punctModel.Language).Style(s.FontSize(11), lobeDescriptionColor())
-							})
-							ui.Row().Style(s.Align(s.Center), s.Gap(6), s.Wrap(true), s.NoShrink(true)).Children(func() {
-								dlLabel := st.trs("下载")
-								if punctModel.Installed {
-									dlLabel = st.trs("重新下载")
-								}
-								action.Button(dlLabel, action.ButtonProps{
-									Variant: action.Default,
-									Size:    theme.Small,
-								}).Disabled(func() bool {
-									return st.asrDownloading.Get() || st.asrDeleteBusy.Get() || asrDeleteBusy
-								}).OnClick(func() {
-									a.downloadASRModelAsync(punctModel, punctModel.Installed)
-								})
-								if punctModel.Installed {
-									action.Button(tr("删除"), action.ButtonProps{
-										Variant: action.Text,
-										Size:    theme.Small,
-									}).Style(lobeErrorColor()).Disabled(func() bool {
-										return st.asrDownloading.Get() || st.asrDeleteBusy.Get() || asrDeleteBusy
-									}).OnClick(func() {
-										a.asrDeleteConfirmSpec = punctModel
-										a.asrDeleteConfirmName = punctName
-										a.asrDeleteConfirmOpen = true
-										st.asrDeleteOpen.Set(true)
-										st.project()
-										a.publishUI(changeSettings)
-									})
-								}
-							})
-						})
+						renderRow(punct, false)
 					}
 				})
 			})
@@ -10890,27 +10007,15 @@ func (a *app) renderSettingsSubtitleStyleSheet(st *settingsState) {
 								func(u *uiSettings, v string) { u.subOutlineColor = v })
 						}
 					})
-					// Sizes apply to both tracks and stay visible whichever one is selected.
-					lobeSettingsRow(tr("主字幕字号"), tr("窗口播放时主字幕的字号"), true, func() {
-						lobeNumberInput(st.subMainSize, 10, 150, 2, staticBool(false), func(v float64) {
-							a.settingsCommit(st, func() { a.settings.subMainFontSize = v })
+					sizeRow := func(label, desc func() string, sig *ui.Signal[float64], set func(float64)) {
+						lobeSettingsRow(label, desc, true, func() {
+							lobeNumberInput(sig, 10, 150, 2, staticBool(false), func(v float64) { a.settingsCommit(st, func() { set(v) }) })
 						})
-					})
-					lobeSettingsRow(tr("原文字号"), tr("窗口播放时原文字幕的字号"), true, func() {
-						lobeNumberInput(st.subOrigSize, 10, 150, 2, staticBool(false), func(v float64) {
-							a.settingsCommit(st, func() { a.settings.subOrigFontSize = v })
-						})
-					})
-					lobeSettingsRow(tr("全屏主字号"), tr("全屏播放时主字幕的字号"), true, func() {
-						lobeNumberInput(st.subMainSizeFS, 10, 150, 2, staticBool(false), func(v float64) {
-							a.settingsCommit(st, func() { a.settings.subMainFontSizeFullscreen = v })
-						})
-					})
-					lobeSettingsRow(tr("全屏原文字号"), tr("全屏播放时原文字幕的字号"), true, func() {
-						lobeNumberInput(st.subOrigSizeFS, 10, 150, 2, staticBool(false), func(v float64) {
-							a.settingsCommit(st, func() { a.settings.subOrigFontSizeFullscreen = v })
-						})
-					})
+					}
+					sizeRow(tr("主字幕字号"), tr("窗口播放时主字幕的字号"), st.subMainSize, func(v float64) { a.settings.subMainFontSize = v })
+					sizeRow(tr("原文字号"), tr("窗口播放时原文字幕的字号"), st.subOrigSize, func(v float64) { a.settings.subOrigFontSize = v })
+					sizeRow(tr("全屏主字号"), tr("全屏播放时主字幕的字号"), st.subMainSizeFS, func(v float64) { a.settings.subMainFontSizeFullscreen = v })
+					sizeRow(tr("全屏原文字号"), tr("全屏播放时原文字幕的字号"), st.subOrigSizeFS, func(v float64) { a.settings.subOrigFontSizeFullscreen = v })
 					lobeSettingsSwitchRow("set-ai-swap", tr("双语轨道上下交换"), tr("互换译文与原文在双语字幕中的上下位置"), st.subBilingualSwap, true, func(v bool) {
 						a.settingsCommit(st, func() { a.settings.subBilingualSwap = v })
 					})
@@ -10921,77 +10026,80 @@ func (a *app) renderSettingsSubtitleStyleSheet(st *settingsState) {
 			})
 		}).Style(s.Width(s.Fill), st.scrollMaxAttr(340, 290, 120))
 		ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8), s.NoShrink(true), s.Wrap(true)).Children(func() {
-			action.Button(tr("重置浮动字幕位置"), action.ButtonProps{
-				Variant: action.Default,
-				Size:    theme.Small,
-			}).OnClick(func() {
+			action.Button(tr("重置浮动字幕位置"), action.ButtonProps{Variant: action.Default, Size: theme.Small}).OnClick(func() {
 				def := defaultUISettings()
 				a.settingsCommit(st, func() {
-					a.settings.subFloatCenterX = def.subFloatCenterX
-					a.settings.subFloatCenterY = def.subFloatCenterY
-					a.settings.subFloatFullCenterX = def.subFloatFullCenterX
-					a.settings.subFloatFullCenterY = def.subFloatFullCenterY
+					a.settings.subFloatCenterX, a.settings.subFloatCenterY = def.subFloatCenterX, def.subFloatCenterY
+					a.settings.subFloatFullCenterX, a.settings.subFloatFullCenterY = def.subFloatFullCenterX, def.subFloatFullCenterY
 				})
 			})
-			action.Button(tr("恢复默认样式"), action.ButtonProps{
-				Variant: action.Default,
-				Size:    theme.Small,
-			}).OnClick(func() {
+			action.Button(tr("恢复默认样式"), action.ButtonProps{Variant: action.Default, Size: theme.Small}).OnClick(func() {
 				def := defaultUISettings()
 				a.settingsCommit(st, func() {
-					a.settings.subTextColor = def.subTextColor
-					a.settings.subBgMode = def.subBgMode
-					a.settings.subBgColor = def.subBgColor
-					a.settings.subBgOpacity = def.subBgOpacity
-					a.settings.subOutlineWidth = def.subOutlineWidth
-					a.settings.subOutlineColor = def.subOutlineColor
-					a.settings.subMainBold = def.subMainBold
-					a.settings.subOrigTextColor = def.subOrigTextColor
-					a.settings.subOrigBold = def.subOrigBold
-					a.settings.subOrigBgColor = def.subOrigBgColor
-					a.settings.subOrigBgOpacity = def.subOrigBgOpacity
-					a.settings.subOrigOutlineWidth = def.subOrigOutlineWidth
-					a.settings.subOrigOutlineColor = def.subOrigOutlineColor
-					a.settings.subMainFontSize = def.subMainFontSize
-					a.settings.subOrigFontSize = def.subOrigFontSize
-					a.settings.subMainFontSizeFullscreen = def.subMainFontSizeFullscreen
-					a.settings.subOrigFontSizeFullscreen = def.subOrigFontSizeFullscreen
-					a.settings.subBilingualSwap = def.subBilingualSwap
-					a.settings.subFloating = def.subFloating
+					a.settings.subTextColor, a.settings.subBgMode, a.settings.subBgColor = def.subTextColor, def.subBgMode, def.subBgColor
+					a.settings.subBgOpacity, a.settings.subOutlineWidth, a.settings.subOutlineColor = def.subBgOpacity, def.subOutlineWidth, def.subOutlineColor
+					a.settings.subMainBold, a.settings.subOrigTextColor, a.settings.subOrigBold = def.subMainBold, def.subOrigTextColor, def.subOrigBold
+					a.settings.subOrigBgColor, a.settings.subOrigBgOpacity = def.subOrigBgColor, def.subOrigBgOpacity
+					a.settings.subOrigOutlineWidth, a.settings.subOrigOutlineColor = def.subOrigOutlineWidth, def.subOrigOutlineColor
+					a.settings.subMainFontSize, a.settings.subOrigFontSize = def.subMainFontSize, def.subOrigFontSize
+					a.settings.subMainFontSizeFullscreen, a.settings.subOrigFontSizeFullscreen = def.subMainFontSizeFullscreen, def.subOrigFontSizeFullscreen
+					a.settings.subBilingualSwap, a.settings.subFloating = def.subBilingualSwap, def.subFloating
 				})
 			})
 		})
 	})
 }
 
-// commitTranslator retires any translation test result before committing a
-// provider or credential edit, so a stale verdict never outlives its config.
 func (st *settingsState) commitTranslator(mutate func()) {
 	st.a.settingsCommit(st, func() {
 		mutate()
 		st.a.subTestGen++
-		st.a.subTestBusy = false
-		st.a.subTestResult = ""
-		st.a.subTestErr = ""
+		st.a.subTestBusy, st.a.subTestResult, st.a.subTestErr = false, "", ""
 	})
 }
 
 func (a *app) renderSettingsTranslatorSheet(st *settingsState) {
 	tr := st.tr
+	trInput := func(label, placeholder string, sig *ui.Signal[string], password bool, set func(string)) {
+		ui.Field(label, func() {
+			var in *ui.TextInputElement
+			if password {
+				in = lobePasswordInput(sig, staticStr(placeholder), staticBool(false), staticBool(false))
+			} else {
+				in = lobeInput(sig, staticStr(placeholder), staticBool(false), staticBool(false))
+			}
+			in.Label(label).OnChange(func() { st.commitTranslator(func() { set(sig.Peek()) }) }).Style(s.Width(s.Fill))
+		})
+	}
+	trSwitch := func(fieldLabel, switchLabel string, sig *ui.Signal[bool], set func(bool)) {
+		ui.Field(fieldLabel, func() {
+			choice.Switch(sig, choice.SwitchProps{Label: switchLabel}).OnChange(func() {
+				v := sig.Peek()
+				st.commitTranslator(func() { set(v) })
+			})
+		})
+	}
+	trEndpoint := func(label, placeholder string, sig *ui.Signal[string], apply func(*uiSettings, string)) {
+		f := ui.Field(label, func() {
+			in := lobeInput(sig, staticStr(placeholder), staticBool(false), func() bool {
+				return settingsTranslatorURLError(sig.Get()) != ""
+			})
+			in.Label(label).OnChange(func() { st.commitTranslatorEndpointDraft(sig, apply) }).Style(s.Width(s.Fill))
+		})
+		f.Error(func() string {
+			tmpl, args := settingsTranslatorURLValidation(sig.Get())
+			return st.formatValidationMsg(tmpl, args)
+		})
+	}
 	ui.Column().Style(st.sheetWidthAttr(520), s.Gap(12)).Children(func() {
 		lobeModalHeader(tr("翻译服务配置"), func() bool { return st.subTestBusy.Get() }, "sub-tr-close", tr("完成"), func() {
 			a.subTestGen++
-			a.subTestBusy = false
-			a.subTestResult = ""
-			a.subTestErr = ""
-			a.settingsSubSheet = ""
+			a.subTestBusy, a.subTestResult, a.subTestErr, a.settingsSubSheet = false, "", "", ""
 			st.sheetOpen.Set(false)
 			a.publishUI(changeSettings)
 		})
 		layout.ScrollArea(layout.ScrollAreaProps{}, func() {
 			ui.Column().Style(s.Width(s.Fill), s.Gap(10), s.Padding(0, 4, 4, 0)).Children(func() {
-				// Provider values stay in their persisted Chinese spelling so saved
-				// settings keep matching; only the display label is translated.
 				providerOpts := make([]field.SelectOption, 0, 7)
 				for _, pv := range []string{"免费翻译（Edge 通道）", "微软", "谷歌", "DeepL", "腾讯", "MTranServer", "LLM"} {
 					providerOpts = append(providerOpts, field.SelectOption{Value: pv, Label: st.trs(pv)})
@@ -11004,84 +10112,23 @@ func (a *app) renderSettingsTranslatorSheet(st *settingsState) {
 				ui.DynamicOn(st.subProvider.Get, func(provider string) {
 					switch provider {
 					case "微软":
-						ui.Field(st.trs("使用自定义 Azure Key"), func() {
-							sw := choice.Switch(st.subMSCustom, choice.SwitchProps{Label: st.trs("使用自定义 Azure Key")})
-							sw.OnChange(func() {
-								v := st.subMSCustom.Peek()
-								st.commitTranslator(func() { a.settings.subMSCustom = v })
-							})
-						})
-						ui.Show(func() bool { return st.subMSCustom.Get() }, func() {
-							ui.Field("Azure API Key", func() {
-								in := lobePasswordInput(st.subMSKey, staticStr(""), staticBool(false), staticBool(false))
-								in.Label("Azure API Key")
-								in.OnChange(func() {
-									st.commitTranslator(func() { a.settings.subMSKey = st.subMSKey.Peek() })
-								})
-								in.Style(s.Width(s.Fill))
-							})
-							ui.Field(st.trs("区域 (Region)"), func() {
-								in := lobeInput(st.subMSRegion, staticStr("global / eastasia"), staticBool(false), staticBool(false))
-								in.Label(st.trs("区域 (Region)"))
-								in.OnChange(func() {
-									st.commitTranslator(func() { a.settings.subMSRegion = st.subMSRegion.Peek() })
-								})
-								in.Style(s.Width(s.Fill))
-							})
+						lbl := st.trs("使用自定义 Azure Key")
+						trSwitch(lbl, lbl, st.subMSCustom, func(v bool) { a.settings.subMSCustom = v })
+						ui.Show(st.subMSCustom.Get, func() {
+							trInput("Azure API Key", "", st.subMSKey, true, func(v string) { a.settings.subMSKey = v })
+							trInput(st.trs("区域 (Region)"), "global / eastasia", st.subMSRegion, false, func(v string) { a.settings.subMSRegion = v })
 						})
 					case "谷歌":
-						ui.Field(st.trs("使用自定义 Cloud API Key"), func() {
-							sw := choice.Switch(st.subGoogleCustom, choice.SwitchProps{Label: st.trs("使用自定义 Cloud API Key")})
-							sw.OnChange(func() {
-								v := st.subGoogleCustom.Peek()
-								st.commitTranslator(func() { a.settings.subGoogleCustom = v })
-							})
-						})
-						ui.Show(func() bool { return st.subGoogleCustom.Get() }, func() {
-							ui.Field("Google Translate API Key", func() {
-								in := lobePasswordInput(st.subGoogleKey, staticStr(""), staticBool(false), staticBool(false))
-								in.Label("Google Translate API Key")
-								in.OnChange(func() {
-									st.commitTranslator(func() { a.settings.subGoogleKey = st.subGoogleKey.Peek() })
-								})
-								in.Style(s.Width(s.Fill))
-							})
+						lbl := st.trs("使用自定义 Cloud API Key")
+						trSwitch(lbl, lbl, st.subGoogleCustom, func(v bool) { a.settings.subGoogleCustom = v })
+						ui.Show(st.subGoogleCustom.Get, func() {
+							trInput("Google Translate API Key", "", st.subGoogleKey, true, func(v string) { a.settings.subGoogleKey = v })
 						})
 					case "DeepL":
-						// APTV Ch. 9.3: DeepL ships a built-in credential; the key fields only
-						// appear after the user opts into their own key (subDeepLCustom).
-						ui.Field(st.trs("使用自定义 DeepL Key"), func() {
-							sw := choice.Switch(st.subDeepLCustom, choice.SwitchProps{Label: st.trs("切换自定义 DeepL Key")})
-							sw.OnChange(func() {
-								v := st.subDeepLCustom.Peek()
-								st.commitTranslator(func() { a.settings.subDeepLCustom = v })
-							})
-						})
-						ui.Show(func() bool { return st.subDeepLCustom.Get() }, func() {
-							ui.Field("DeepL Auth Key", func() {
-								in := lobePasswordInput(st.subDeepLKey, staticStr("xxxx:fx"), staticBool(false), staticBool(false))
-								in.Label("DeepL Auth Key")
-								in.OnChange(func() {
-									st.commitTranslator(func() { a.settings.subDeepLKey = st.subDeepLKey.Peek() })
-								})
-								in.Style(s.Width(s.Fill))
-							})
-							endpointField := ui.Field(st.trs("自定义端点（可选）"), func() {
-								in := lobeInput(st.subDeepLEndpoint, staticStr(st.trs("留空自动选择")), staticBool(false), func() bool {
-									return settingsTranslatorURLError(st.subDeepLEndpoint.Get()) != ""
-								})
-								in.Label(st.trs("自定义端点（可选）"))
-								in.OnChange(func() {
-									st.commitTranslatorEndpointDraft(st.subDeepLEndpoint, func(u *uiSettings, v string) {
-										u.subDeepLEndpoint = v
-									})
-								})
-								in.Style(s.Width(s.Fill))
-							})
-							endpointField.Error(func() string {
-								tmpl, args := settingsTranslatorURLValidation(st.subDeepLEndpoint.Get())
-								return st.formatValidationMsg(tmpl, args)
-							})
+						trSwitch(st.trs("使用自定义 DeepL Key"), st.trs("切换自定义 DeepL Key"), st.subDeepLCustom, func(v bool) { a.settings.subDeepLCustom = v })
+						ui.Show(st.subDeepLCustom.Get, func() {
+							trInput("DeepL Auth Key", "xxxx:fx", st.subDeepLKey, true, func(v string) { a.settings.subDeepLKey = v })
+							trEndpoint(st.trs("自定义端点（可选）"), st.trs("留空自动选择"), st.subDeepLEndpoint, func(u *uiSettings, v string) { u.subDeepLEndpoint = v })
 						})
 						ui.Show(func() bool { return !st.subDeepLCustom.Get() }, func() {
 							ui.Field(st.trs("内置翻译服务"), func() {
@@ -11089,65 +10136,14 @@ func (a *app) renderSettingsTranslatorSheet(st *settingsState) {
 							})
 						})
 					case "腾讯":
-						ui.Field("SecretId", func() {
-							in := lobeInput(st.subTencentID, staticStr(""), staticBool(false), staticBool(false))
-							in.Label("SecretId")
-							in.OnChange(func() {
-								st.commitTranslator(func() { a.settings.subTencentID = st.subTencentID.Peek() })
-							})
-							in.Style(s.Width(s.Fill))
-						})
-						ui.Field("SecretKey", func() {
-							in := lobePasswordInput(st.subTencentKey, staticStr(""), staticBool(false), staticBool(false))
-							in.Label("SecretKey")
-							in.OnChange(func() {
-								st.commitTranslator(func() { a.settings.subTencentKey = st.subTencentKey.Peek() })
-							})
-							in.Style(s.Width(s.Fill))
-						})
-						ui.Field(st.trs("地域"), func() {
-							in := lobeInput(st.subTencentRegion, staticStr("ap-guangzhou"), staticBool(false), staticBool(false))
-							in.Label(st.trs("地域"))
-							in.OnChange(func() {
-								st.commitTranslator(func() { a.settings.subTencentRegion = st.subTencentRegion.Peek() })
-							})
-							in.Style(s.Width(s.Fill))
-						})
+						trInput("SecretId", "", st.subTencentID, false, func(v string) { a.settings.subTencentID = v })
+						trInput("SecretKey", "", st.subTencentKey, true, func(v string) { a.settings.subTencentKey = v })
+						trInput(st.trs("地域"), "ap-guangzhou", st.subTencentRegion, false, func(v string) { a.settings.subTencentRegion = v })
 					case "MTranServer":
-						// APTV Ch. 9.3: without a custom server the built-in https://mt.aptv.app
-						// is used, so the URL/Token fields stay hidden and the address is shown.
-						ui.Field(st.trs("使用自定义 MTranServer"), func() {
-							sw := choice.Switch(st.subMTranCustom, choice.SwitchProps{Label: st.trs("切换自定义 MTranServer")})
-							sw.OnChange(func() {
-								v := st.subMTranCustom.Peek()
-								st.commitTranslator(func() { a.settings.subMTranCustom = v })
-							})
-						})
-						ui.Show(func() bool { return st.subMTranCustom.Get() }, func() {
-							mtranField := ui.Field(st.trs("服务器地址"), func() {
-								in := lobeInput(st.subMTranURL, staticStr("http://127.0.0.1:8989"), staticBool(false), func() bool {
-									return settingsTranslatorURLError(st.subMTranURL.Get()) != ""
-								})
-								in.Label(st.trs("服务器地址"))
-								in.OnChange(func() {
-									st.commitTranslatorEndpointDraft(st.subMTranURL, func(u *uiSettings, v string) {
-										u.subMTranURL = v
-									})
-								})
-								in.Style(s.Width(s.Fill))
-							})
-							mtranField.Error(func() string {
-								tmpl, args := settingsTranslatorURLValidation(st.subMTranURL.Get())
-								return st.formatValidationMsg(tmpl, args)
-							})
-							ui.Field(st.trs("API Token（可选）"), func() {
-								in := lobePasswordInput(st.subMTranKey, staticStr(""), staticBool(false), staticBool(false))
-								in.Label(st.trs("API Token（可选）"))
-								in.OnChange(func() {
-									st.commitTranslator(func() { a.settings.subMTranKey = st.subMTranKey.Peek() })
-								})
-								in.Style(s.Width(s.Fill))
-							})
+						trSwitch(st.trs("使用自定义 MTranServer"), st.trs("切换自定义 MTranServer"), st.subMTranCustom, func(v bool) { a.settings.subMTranCustom = v })
+						ui.Show(st.subMTranCustom.Get, func() {
+							trEndpoint(st.trs("服务器地址"), "http://127.0.0.1:8989", st.subMTranURL, func(u *uiSettings, v string) { u.subMTranURL = v })
+							trInput(st.trs("API Token（可选）"), "", st.subMTranKey, true, func(v string) { a.settings.subMTranKey = v })
 						})
 						ui.Show(func() bool { return !st.subMTranCustom.Get() }, func() {
 							ui.Field(st.trs("内置服务地址"), func() {
@@ -11155,46 +10151,16 @@ func (a *app) renderSettingsTranslatorSheet(st *settingsState) {
 							})
 						})
 					case "LLM":
-						llmURLField := ui.Field(st.trs("OpenAI 兼容 Base URL"), func() {
-							in := lobeInput(st.subLLMBaseURL, staticStr("https://api.openai.com/v1"), staticBool(false), func() bool {
-								return settingsTranslatorURLError(st.subLLMBaseURL.Get()) != ""
-							})
-							in.Label(st.trs("OpenAI 兼容 Base URL"))
-							in.OnChange(func() {
-								st.commitTranslatorEndpointDraft(st.subLLMBaseURL, func(u *uiSettings, v string) {
-									u.subLLMBaseURL = v
-								})
-							})
-							in.Style(s.Width(s.Fill))
-						})
-						llmURLField.Error(func() string {
-							tmpl, args := settingsTranslatorURLValidation(st.subLLMBaseURL.Get())
-							return st.formatValidationMsg(tmpl, args)
-						})
-						ui.Field("API Key", func() {
-							in := lobePasswordInput(st.subLLMKey, staticStr(""), staticBool(false), staticBool(false))
-							in.Label("API Key")
-							in.OnChange(func() {
-								st.commitTranslator(func() { a.settings.subLLMKey = st.subLLMKey.Peek() })
-							})
-							in.Style(s.Width(s.Fill))
-						})
-						ui.Field(st.trs("模型名称"), func() {
-							in := lobeInput(st.subLLMModel, staticStr("gpt-4o-mini / qwen-turbo"), staticBool(false), staticBool(false))
-							in.Label(st.trs("模型名称"))
-							in.OnChange(func() {
-								st.commitTranslator(func() { a.settings.subLLMModel = st.subLLMModel.Peek() })
-							})
-							in.Style(s.Width(s.Fill))
-						})
+						trEndpoint(st.trs("OpenAI 兼容 Base URL"), "https://api.openai.com/v1", st.subLLMBaseURL, func(u *uiSettings, v string) { u.subLLMBaseURL = v })
+						trInput("API Key", "", st.subLLMKey, true, func(v string) { a.settings.subLLMKey = v })
+						trInput(st.trs("模型名称"), "gpt-4o-mini / qwen-turbo", st.subLLMModel, false, func(v string) { a.settings.subLLMModel = v })
 						ui.Field(st.trs("携带上下文语境"), func() {
 							ui.Row().Style(s.Align(s.Center), s.Gap(10)).Children(func() {
-								sw := choice.Switch(st.subLLMEnableCtx, choice.SwitchProps{Label: st.trs("携带上下文语境")})
-								sw.OnChange(func() {
+								choice.Switch(st.subLLMEnableCtx, choice.SwitchProps{Label: st.trs("携带上下文语境")}).OnChange(func() {
 									v := st.subLLMEnableCtx.Peek()
 									st.commitTranslator(func() { a.settings.subLLMEnableCtx = v })
 								})
-								ui.Show(func() bool { return st.subLLMEnableCtx.Get() }, func() {
+								ui.Show(st.subLLMEnableCtx.Get, func() {
 									ui.Text(tr("历史行数")).Style(s.FontSize(12), lobeSecondaryColor())
 									lobeNumberInput(st.subLLMMaxCtx, 1, 20, 1, staticBool(false), func(v float64) {
 										st.commitTranslator(func() { a.settings.subLLMMaxCtx = v })
@@ -11202,29 +10168,21 @@ func (a *app) renderSettingsTranslatorSheet(st *settingsState) {
 								})
 							})
 						})
-						ui.Field(st.trs("关闭思考模式"), func() {
-							sw := choice.Switch(st.subLLMDisableThink, choice.SwitchProps{Label: st.trs("关闭思考模式")})
-							sw.OnChange(func() {
-								v := st.subLLMDisableThink.Peek()
-								st.commitTranslator(func() { a.settings.subLLMDisableThink = v })
-							})
-						})
+						lbl := st.trs("关闭思考模式")
+						trSwitch(lbl, lbl, st.subLLMDisableThink, func(v bool) { a.settings.subLLMDisableThink = v })
 					}
 				})
 				ui.Show(func() bool { return st.subTestResult.Get() != "" }, func() {
-					feedback.Alert(func() string { return st.subTestResult.Get() }, feedback.AlertProps{Type: feedback.Success})
+					feedback.Alert(st.subTestResult.Get, feedback.AlertProps{Type: feedback.Success})
 				})
 				ui.Show(func() bool { return st.subTestErr.Get() != "" }, func() {
-					feedback.Alert(func() string { return st.subTestErr.Get() }, feedback.AlertProps{Type: feedback.Error})
+					feedback.Alert(st.subTestErr.Get, feedback.AlertProps{Type: feedback.Error})
 				})
 			})
 		}).Style(s.Width(s.Fill), st.scrollMaxAttr(340, 220, 160))
 		ui.Row().Style(s.Justify(s.End), s.Gap(8), s.NoShrink(true)).Children(func() {
-			action.Button(tr("检测翻译服务"), action.ButtonProps{
-				Variant: action.Primary,
-			}).Disabled(func() bool { return st.subTestBusy.Get() }).OnClick(func() {
-				a.testSubtitleTranslationAsync()
-			})
+			action.Button(tr("检测翻译服务"), action.ButtonProps{Variant: action.Primary}).
+				Disabled(st.subTestBusy.Get).OnClick(a.testSubtitleTranslationAsync)
 		})
 	})
 }

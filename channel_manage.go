@@ -174,12 +174,28 @@ func (a *app) channelProbeCacheKey(cfg *model.Config, ch model.Channel) string {
 	return a.channelProbeCacheKeyForURL(cfg, ch, ch.URL())
 }
 
+func hasRTSPSchemePrefix(raw string) bool {
+	s := strings.TrimSpace(raw)
+	return len(s) >= 7 && strings.EqualFold(s[:7], "rtsp://")
+}
+
+func (a *app) channelHasDefaultProbeHeaders(cfg *model.Config, ch model.Channel) bool {
+	if a.settings.customUserAgent != "" || a.settings.customHTTPHeaders != "" {
+		return false
+	}
+	if cfg != nil && len(cfg.Headers) > 0 {
+		return false
+	}
+	return ch[model.KeyHTTPHeader] == "" &&
+		ch[model.KeyHTTPUserAgent] == "" &&
+		ch[model.KeyHTTPReferrer] == ""
+}
+
 func (a *app) channelProbeCacheKeyForURL(cfg *model.Config, ch model.Channel, streamURL string) string {
 	base := ch.Key()
 	if base == "" {
 		return ""
 	}
-	ua, ref, hdrs := a.probeHeadersForChannelURL(cfg, ch, streamURL)
 	proxyURL, proxyErr := a.resolveProxyURLForChannel(cfg, ch)
 	proxySig := proxyURL
 	if proxyErr != nil {
@@ -191,45 +207,68 @@ func (a *app) channelProbeCacheKeyForURL(cfg *model.Config, ch model.Channel, st
 	} else if proxySig == "" && a.disableSystemProxyForChannel(cfg, ch) {
 		proxySig = "no-sys-proxy"
 	} else if proxySig == "" {
-		proxySig = remoteLogoSysProxyScope()
+		proxySig = a.remoteLogoSysProxyScopeForPass()
 	}
-	isRTSP := strings.HasPrefix(strings.ToLower(strings.TrimSpace(streamURL)), "rtsp://")
-	rtspTCP := isRTSP && a.settings.rtspOverTCP
+	rtspTCP := a.settings.rtspOverTCP && hasRTSPSchemePrefix(streamURL)
 	targetChanged := streamURL != ch.URL()
-	if !targetChanged && proxySig == "" && ref == "" && len(hdrs) == 0 && ua == a.resolveUA("") && !rtspTCP {
+	defaultHdrs := a.channelHasDefaultProbeHeaders(cfg, ch)
+	if !targetChanged && defaultHdrs && !rtspTCP && (proxySig == "" || proxySig == remoteLogoNativeScope) {
 		return base
 	}
-	h := sha256.New()
-	_, _ = h.Write([]byte(base))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(proxySig))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(ua))
-	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(ref))
-	_, _ = h.Write([]byte{0})
+	var ua, ref string
+	var hdrs map[string]string
+	if defaultHdrs {
+		ua = defaultPlatformUserAgent()
+	} else {
+		ua, ref, hdrs = a.probeHeadersForChannelURL(cfg, ch, streamURL)
+		if !targetChanged && (proxySig == "" || proxySig == remoteLogoNativeScope) &&
+			ref == "" && len(hdrs) == 0 && ua == defaultPlatformUserAgent() && !rtspTCP {
+			return base
+		}
+	}
+	var scratch [512]byte
+	buf := scratch[:0]
+	buf = append(buf, base...)
+	buf = append(buf, 0)
+	buf = append(buf, proxySig...)
+	buf = append(buf, 0)
+	buf = append(buf, ua...)
+	buf = append(buf, 0)
+	buf = append(buf, ref...)
+	buf = append(buf, 0)
 	if targetChanged {
-		_, _ = h.Write([]byte(streamURL))
-		_, _ = h.Write([]byte{0})
+		buf = append(buf, streamURL...)
+		buf = append(buf, 0)
 	}
 	if rtspTCP {
-		_, _ = h.Write([]byte("rtsp-tcp"))
+		buf = append(buf, "rtsp-tcp"...)
 	}
 	if len(hdrs) > 0 {
-		keys := make([]string, 0, len(hdrs))
+		var keyStack [8]string
+		keys := keyStack[:0]
+		if len(hdrs) > len(keyStack) {
+			keys = make([]string, 0, len(hdrs))
+		}
 		for k := range hdrs {
 			keys = append(keys, k)
 		}
 		slices.Sort(keys)
 		for _, k := range keys {
-			_, _ = h.Write([]byte{0})
-			_, _ = h.Write([]byte(k))
-			_, _ = h.Write([]byte{'='})
-			_, _ = h.Write([]byte(hdrs[k]))
+			buf = append(buf, 0)
+			buf = append(buf, k...)
+			buf = append(buf, '=')
+			buf = append(buf, hdrs[k]...)
 		}
 	}
-	sum := h.Sum(nil)
-	return base + "#" + hex.EncodeToString(sum[:8])
+	sum := sha256.Sum256(buf)
+	var hexBuf [16]byte
+	hex.Encode(hexBuf[:], sum[:8])
+	var out strings.Builder
+	out.Grow(len(base) + 1 + len(hexBuf))
+	out.WriteString(base)
+	out.WriteByte('#')
+	out.Write(hexBuf[:])
+	return out.String()
 }
 
 // isCrossOriginXtreamChannel reports whether ch belongs to an Xtream config whose
@@ -472,55 +511,24 @@ func (a *app) needsCustomLogoClient(cfg *model.Config, ch model.Channel) bool {
 }
 
 const (
-	// maxRemoteLogoCache bounds the decoded remote logo cache by entry count; the byte budget
-	// below bounds it too.
-	maxRemoteLogoCache = 1024
-	// maxRemoteLogoCacheBytes bounds the approximate RGBA footprint of the decoded remote logo
-	// cache, so a set of large logos cannot grow memory without limit.
-	maxRemoteLogoCacheBytes int64 = 64 << 20
-	// maxRemoteLogoBytes bounds one remote logo download accepted for decoding.
-	maxRemoteLogoBytes int64 = 4 << 20
-	// maxRemoteLogoDimension bounds one decoded remote logo edge.
-	maxRemoteLogoDimension = 4096
-	// maxRemoteLogoPixels bounds width*height of a remote logo, so a crafted header declaring
-	// enormous dimensions is rejected before image.Decode allocates its pixels. The 8 Mpx
-	// dimension limit and the decoded byte budget are checked independently.
-	maxRemoteLogoPixels int64 = 8_000_000
-	// maxRemoteLogoDecodedBytes bounds the decoded pixel footprint implied by the PNG/JPEG/WebP
-	// header, not just its pixel count: a 431 KB 16-bit 4000×2000 PNG decodes to a 64 MiB
-	// *image.NRGBA64, which trimTransparentLogoMargins then copies again. Six concurrent workers
-	// could therefore hold ~729 MiB of heap from one tiny playlist entry; a bit-depth-aware
-	// budget rejects it from the header before image.Decode allocates anything.
-	maxRemoteLogoDecodedBytes int64 = 16 << 20
-	// maxRemoteLogoTrimDimension bounds the edge of the image handed to trimTransparentLogoMargins.
-	// The trim allocates a cropped copy of its input, so trimming a multi-megapixel logo first and
-	// downscaling afterwards triples peak heap for no visual gain. Downscaling to this working size
-	// first keeps the trim to at most ~1 MiB.
-	maxRemoteLogoTrimDimension = 512
-	// maxRemoteLogoDisplayDimension bounds the cached logo's longest edge after off-thread
-	// downscaling, keeping each cached bitmap at most 256×256 RGBA (~256 KiB).
-	maxRemoteLogoDisplayDimension = 256
-	// maxConcurrentRemoteLogoFetches caps simultaneous remote logo HTTP downloads, image
-	// decodes, and off-thread downscales so rapid scrolling cannot spike memory or CPU.
-	maxConcurrentRemoteLogoFetches = 6
-	// maxPendingRemoteLogoFetches caps queued remote logo fetches waiting for a worker slot
-	// so large bursts cannot grow memory unbounded; excess misses retry on the next repaint.
-	maxPendingRemoteLogoFetches = 512
+	maxRemoteLogoCache                   = 1024
+	maxRemoteLogoCacheBytes        int64 = 64 << 20
+	maxRemoteLogoBytes             int64 = 4 << 20
+	maxRemoteLogoDimension               = 4096
+	maxRemoteLogoPixels            int64 = 8_000_000
+	maxRemoteLogoDecodedBytes      int64 = 16 << 20
+	maxRemoteLogoTrimDimension           = 512
+	maxRemoteLogoDisplayDimension        = 256
+	maxConcurrentRemoteLogoFetches       = 6
+	maxPendingRemoteLogoFetches          = 512
 )
 
-// logoHostTier classifies the network reachability class of a URL host, so a logo fetch can be
-// checked against the tier of the playlist that supplied it.
 type logoHostTier int
 
 const (
-	// logoHostPublic is an ordinary internet host (or a name that does not parse as an IP).
 	logoHostPublic logoHostTier = iota
-	// logoHostPrivate is RFC1918 / IPv6 ULA space: a home LAN.
 	logoHostPrivate
-	// logoHostLoopback is 127.0.0.0/8, ::1 or *.localhost: this device.
 	logoHostLoopback
-	// logoHostUnreachable is unspecified, multicast, link-local or cloud metadata space, which a
-	// remote logo has no legitimate reason to reach and which must never be probed.
 	logoHostUnreachable
 )
 
@@ -981,23 +989,23 @@ func remoteLogoGuardedClient(c *http.Client, origin logoHostTier) (*http.Client,
 	return &cp, cleanup
 }
 
-type remoteLogoFetchPool struct {
-	mu     sync.Mutex
-	active int
-	queue  []remoteLogoFetchJob
+type boundedJobPool[J any] struct {
+	mu                  sync.Mutex
+	active              int
+	maxActive, maxQueue int
+	queue               []J
+	run                 func(J)
 }
 
-var defaultRemoteLogoPool remoteLogoFetchPool
-
-func (p *remoteLogoFetchPool) enqueue(job remoteLogoFetchJob) bool {
+func (p *boundedJobPool[J]) enqueue(job J) bool {
 	p.mu.Lock()
-	if p.active < maxConcurrentRemoteLogoFetches {
+	if p.active < p.maxActive {
 		p.active++
 		p.mu.Unlock()
 		go p.runWorker(job)
 		return true
 	}
-	if len(p.queue) >= maxPendingRemoteLogoFetches {
+	if len(p.queue) >= p.maxQueue {
 		p.mu.Unlock()
 		return false
 	}
@@ -1006,10 +1014,10 @@ func (p *remoteLogoFetchPool) enqueue(job remoteLogoFetchJob) bool {
 	return true
 }
 
-func (p *remoteLogoFetchPool) runWorker(first remoteLogoFetchJob) {
-	job := first
+func (p *boundedJobPool[J]) runWorker(job J) {
+	var zero J
 	for {
-		executeRemoteLogoFetch(job)
+		p.run(job)
 		p.mu.Lock()
 		if len(p.queue) == 0 {
 			p.active--
@@ -1017,13 +1025,19 @@ func (p *remoteLogoFetchPool) runWorker(first remoteLogoFetchJob) {
 			return
 		}
 		job = p.queue[0]
-		p.queue[0] = remoteLogoFetchJob{}
+		p.queue[0] = zero
 		p.queue = p.queue[1:]
 		if len(p.queue) == 0 {
 			p.queue = nil
 		}
 		p.mu.Unlock()
 	}
+}
+
+var defaultRemoteLogoPool = boundedJobPool[remoteLogoFetchJob]{
+	maxActive: maxConcurrentRemoteLogoFetches,
+	maxQueue:  maxPendingRemoteLogoFetches,
+	run:       executeRemoteLogoFetch,
 }
 
 func executeRemoteLogoFetch(job remoteLogoFetchJob) {
@@ -1150,18 +1164,13 @@ func executeRemoteLogoFetch(job remoteLogoFetchJob) {
 	}
 }
 
-// errRemoteLogoTooLarge reports a remote logo whose body or declared pixels exceed the bounds
-// above. A logo that fails it is never retried with backoff: another fetch cannot shrink it.
 var errRemoteLogoTooLarge = errors.New("远程台标超出大小限制")
 
-// remoteLogoDimensionsOK reports whether a decoded logo of w×h pixels is within the bounds.
 func remoteLogoDimensionsOK(w, h int) bool {
 	return w > 0 && h > 0 && w <= maxRemoteLogoDimension && h <= maxRemoteLogoDimension &&
 		int64(w)*int64(h) <= maxRemoteLogoPixels
 }
 
-// remoteLogoBytesPerPixel accounts for PNG transparency chunks that can
-// promote grayscale to four channels after DecodeConfig has read the header.
 func remoteLogoBytesPerPixel(cm color.Model) int64 {
 	switch cm {
 	case color.RGBA64Model, color.NRGBA64Model, color.Gray16Model:
@@ -1171,34 +1180,17 @@ func remoteLogoBytesPerPixel(cm color.Model) int64 {
 	}
 }
 
-// remoteLogoDecodedFootprintOK bounds the decoded pixel buffer implied by a header. It is the
-// bit-depth-aware companion to remoteLogoDimensionsOK: a 431 KB 16-bit 4000×2000 PNG declares only
-// 8 Mpx (inside the pixel budget) but decodes to 64 MiB, and every copy made while trimming or
-// downscaling multiplies that again across the concurrent fetch workers.
 func remoteLogoDecodedFootprintOK(cfg image.Config) bool {
-	if cfg.Width <= 0 || cfg.Height <= 0 {
-		return false
-	}
-	return int64(cfg.Width)*int64(cfg.Height)*remoteLogoBytesPerPixel(cfg.ColorModel) <= maxRemoteLogoDecodedBytes
+	return cfg.Width > 0 && cfg.Height > 0 &&
+		int64(cfg.Width)*int64(cfg.Height)*remoteLogoBytesPerPixel(cfg.ColorModel) <= maxRemoteLogoDecodedBytes
 }
 
-// decodeRemoteLogo decodes a downloaded remote logo with hard bounds on its pixels: the header
-// is read first, and an image that declares more than maxRemoteLogoDimension on an edge,
-// maxRemoteLogoPixels in all, or more than maxRemoteLogoDecodedBytes once its bit depth is taken
-// into account is rejected before any pixel buffer is allocated. A 100 KB PNG header claiming
-// 20000×20000 pixels therefore cannot make the app reserve gigabytes.
-//
-// The logo is then reduced to maxRemoteLogoTrimDimension before the transparent-margin trim runs,
-// so the trim's cropped copy is at most ~1 MiB instead of a second multi-megapixel buffer.
 func decodeRemoteLogo(data []byte) (image.Image, error) {
 	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
-	if !remoteLogoDimensionsOK(cfg.Width, cfg.Height) {
-		return nil, errRemoteLogoTooLarge
-	}
-	if !remoteLogoDecodedFootprintOK(cfg) {
+	if !remoteLogoDimensionsOK(cfg.Width, cfg.Height) || !remoteLogoDecodedFootprintOK(cfg) {
 		return nil, errRemoteLogoTooLarge
 	}
 	img, _, err := image.Decode(bytes.NewReader(data))
@@ -1208,24 +1200,16 @@ func decodeRemoteLogo(data []byte) (image.Image, error) {
 	if img == nil {
 		return nil, errors.New("远程台标解码为空")
 	}
-	// DecodeConfig and Decode may disagree on the size when frames differ; bound the pixels
-	// actually allocated too.
 	if b := img.Bounds(); !remoteLogoDimensionsOK(b.Dx(), b.Dy()) {
 		return nil, errRemoteLogoTooLarge
 	}
-	// Downscale before trimming: the trim allocates a cropped full-size copy, so trimming a
-	// 4000×2000 canvas first would hold the decoded image and its copy at once across all six
-	// workers. Working on a ≤512px copy keeps the trim cheap, and the final 256px display size is
-	// reached from there.
 	img = downscaleRemoteLogo(img, maxRemoteLogoTrimDimension)
 	img = trimTransparentLogoMargins(img)
 	return downscaleRemoteLogo(img, maxRemoteLogoDisplayDimension), nil
 }
 
 // trimTransparentLogoMargins crops excessive transparent padding around TV station logos
-// (many IPTV repo PNGs place a wide horizontal wordmark like CCTV13 inside a square
-// transparent canvas). Solid/opaque images and logos with minimal padding are returned
-// unchanged; when cropped, a 2px safety margin preserves antialiased edges.
+// while preserving a 2px antialiased safety margin.
 func trimTransparentLogoMargins(src image.Image) image.Image {
 	if src == nil {
 		return nil
@@ -1236,87 +1220,40 @@ func trimTransparentLogoMargins(src image.Image) image.Image {
 		return src
 	}
 	const alphaCutoff = 8
-	minX, minY := b.Max.X, b.Max.Y
-	maxX, maxY := b.Min.X-1, b.Min.Y-1
-
+	minX, minY, maxX, maxY := b.Max.X, b.Max.Y, b.Min.X-1, b.Min.Y-1
+	expand := func(x, y int) {
+		minX, maxX = min(minX, x), max(maxX, x)
+		minY, maxY = min(minY, y), max(maxY, y)
+	}
+	scanPix := func(pix []uint8, rect image.Rectangle, stride int) {
+		for y := b.Min.Y; y < b.Max.Y; y++ {
+			row := (y - rect.Min.Y) * stride
+			for x := b.Min.X; x < b.Max.X; x++ {
+				if pix[row+(x-rect.Min.X)*4+3] > alphaCutoff {
+					expand(x, y)
+				}
+			}
+		}
+	}
 	switch im := src.(type) {
 	case *image.RGBA:
-		for y := b.Min.Y; y < b.Max.Y; y++ {
-			row := (y - im.Rect.Min.Y) * im.Stride
-			for x := b.Min.X; x < b.Max.X; x++ {
-				if im.Pix[row+(x-im.Rect.Min.X)*4+3] > alphaCutoff {
-					if x < minX {
-						minX = x
-					}
-					if x > maxX {
-						maxX = x
-					}
-					if y < minY {
-						minY = y
-					}
-					if y > maxY {
-						maxY = y
-					}
-				}
-			}
-		}
+		scanPix(im.Pix, im.Rect, im.Stride)
 	case *image.NRGBA:
-		for y := b.Min.Y; y < b.Max.Y; y++ {
-			row := (y - im.Rect.Min.Y) * im.Stride
-			for x := b.Min.X; x < b.Max.X; x++ {
-				if im.Pix[row+(x-im.Rect.Min.X)*4+3] > alphaCutoff {
-					if x < minX {
-						minX = x
-					}
-					if x > maxX {
-						maxX = x
-					}
-					if y < minY {
-						minY = y
-					}
-					if y > maxY {
-						maxY = y
-					}
-				}
-			}
-		}
+		scanPix(im.Pix, im.Rect, im.Stride)
 	default:
 		for y := b.Min.Y; y < b.Max.Y; y++ {
 			for x := b.Min.X; x < b.Max.X; x++ {
-				_, _, _, a := src.At(x, y).RGBA()
-				if a > alphaCutoff<<8 {
-					if x < minX {
-						minX = x
-					}
-					if x > maxX {
-						maxX = x
-					}
-					if y < minY {
-						minY = y
-					}
-					if y > maxY {
-						maxY = y
-					}
+				if _, _, _, a := src.At(x, y).RGBA(); a > alphaCutoff<<8 {
+					expand(x, y)
 				}
 			}
 		}
 	}
-
-	if maxX < minX || maxY < minY {
+	if maxX < minX || maxY < minY || maxX-minX+1 < 4 || maxY-minY+1 < 4 {
 		return src
 	}
-	if maxX-minX+1 < 4 || maxY-minY+1 < 4 {
-		return src
-	}
-	// Preserve a small antialiased safety margin on all four edges.
 	const pad = 2
-	crop := image.Rect(
-		max(b.Min.X, minX-pad),
-		max(b.Min.Y, minY-pad),
-		min(b.Max.X, maxX+1+pad),
-		min(b.Max.Y, maxY+1+pad),
-	)
-	// Skip copying when transparent padding is negligible (< 10% on both axes).
+	crop := image.Rect(max(b.Min.X, minX-pad), max(b.Min.Y, minY-pad), min(b.Max.X, maxX+1+pad), min(b.Max.Y, maxY+1+pad))
 	if crop.Dx() > w*9/10 && crop.Dy() > h*9/10 {
 		return src
 	}
@@ -1325,9 +1262,26 @@ func trimTransparentLogoMargins(src image.Image) image.Image {
 	return dst
 }
 
-// downscaleRemoteLogo shrinks src off the UI thread when either edge exceeds maxDim,
-// preserving aspect ratio via an area-average box filter into an *image.RGBA so cached
-// bitmaps stay small and GPU upload on the UI thread is cheap.
+func clampYCbCr16(v int32) uint64 {
+	if uint32(v)&0xff000000 == 0 {
+		return uint64(uint32(v >> 8))
+	}
+	return uint64(uint32(^(v >> 31) & 0xffff))
+}
+
+func writeBoxAvg16(pix []uint8, off int, sr, sg, sb, sa, count uint64, opaque bool) {
+	half := count / 2
+	pix[off+0] = uint8(((sr + half) / count) >> 8)
+	pix[off+1] = uint8(((sg + half) / count) >> 8)
+	pix[off+2] = uint8(((sb + half) / count) >> 8)
+	if opaque {
+		pix[off+3] = 0xff
+	} else {
+		pix[off+3] = uint8(((sa + half) / count) >> 8)
+	}
+}
+
+// downscaleRemoteLogo shrinks src off the UI thread via an area-average box filter.
 func downscaleRemoteLogo(src image.Image, maxDim int) image.Image {
 	if src == nil || maxDim <= 0 {
 		return src
@@ -1337,13 +1291,9 @@ func downscaleRemoteLogo(src image.Image, maxDim int) image.Image {
 	if srcW <= 0 || srcH <= 0 || (srcW <= maxDim && srcH <= maxDim) {
 		return src
 	}
-	var dstW, dstH int
-	if srcW >= srcH {
-		dstW = maxDim
-		dstH = max(1, (srcH*maxDim+srcW/2)/srcW)
-	} else {
-		dstH = maxDim
-		dstW = max(1, (srcW*maxDim+srcH/2)/srcH)
+	dstW, dstH := maxDim, max(1, (srcH*maxDim+srcW/2)/srcW)
+	if srcW < srcH {
+		dstW, dstH = max(1, (srcW*maxDim+srcH/2)/srcH), maxDim
 	}
 	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
 	switch s := src.(type) {
@@ -1367,8 +1317,7 @@ func downscaleRemoteLogo(src image.Image, maxDim int) image.Image {
 					}
 				}
 				count := uint64((sx1 - sx0) * (sy1 - sy0))
-				half := count / 2
-				off := dstRow + dx*4
+				half, off := count/2, dstRow+dx*4
 				dst.Pix[off+0] = uint8((sr + half) / count)
 				dst.Pix[off+1] = uint8((sg + half) / count)
 				dst.Pix[off+2] = uint8((sb + half) / count)
@@ -1377,8 +1326,7 @@ func downscaleRemoteLogo(src image.Image, maxDim int) image.Image {
 		}
 		return dst
 	case *image.NRGBA:
-		pix := s.Pix
-		minX, minY, stride := s.Rect.Min.X, s.Rect.Min.Y, s.Stride
+		pix, minX, minY, stride := s.Pix, s.Rect.Min.X, s.Rect.Min.Y, s.Stride
 		for dy := range dstH {
 			sy0 := b.Min.Y + dy*srcH/dstH
 			sy1 := max(sy0+1, b.Min.Y+(dy+1)*srcH/dstH)
@@ -1387,22 +1335,19 @@ func downscaleRemoteLogo(src image.Image, maxDim int) image.Image {
 				sx0 := b.Min.X + dx*srcW/dstW
 				sx1 := max(sx0+1, b.Min.X+(dx+1)*srcW/dstW)
 				var sr, sg, sb, sa uint64
-				xOff0 := (sx0 - minX) * 4
-				xOff1 := (sx1 - minX) * 4
+				xOff0, xOff1 := (sx0-minX)*4, (sx1-minX)*4
 				for sy := sy0; sy < sy1; sy++ {
 					row := pix[(sy-minY)*stride:]
 					for off := xOff0; off < xOff1; off += 4 {
 						p := row[off : off+4 : off+4]
-						ca := uint32(p[3])
-						if ca == 0 {
-							continue
-						}
-						if ca == 0xff {
+						switch ca := uint32(p[3]); ca {
+						case 0:
+						case 0xff:
 							sr += uint64(p[0]) * 0x101
 							sg += uint64(p[1]) * 0x101
 							sb += uint64(p[2]) * 0x101
 							sa += 0xffff
-						} else {
+						default:
 							caScale := ca * 0x101
 							sr += uint64((uint32(p[0]) * caScale) / 0xff)
 							sg += uint64((uint32(p[1]) * caScale) / 0xff)
@@ -1411,21 +1356,13 @@ func downscaleRemoteLogo(src image.Image, maxDim int) image.Image {
 						}
 					}
 				}
-				count := uint64((sx1 - sx0) * (sy1 - sy0))
-				half := count / 2
-				off := dstRow + dx*4
-				dst.Pix[off+0] = uint8(((sr + half) / count) >> 8)
-				dst.Pix[off+1] = uint8(((sg + half) / count) >> 8)
-				dst.Pix[off+2] = uint8(((sb + half) / count) >> 8)
-				dst.Pix[off+3] = uint8(((sa + half) / count) >> 8)
+				writeBoxAvg16(dst.Pix, dstRow+dx*4, sr, sg, sb, sa, uint64((sx1-sx0)*(sy1-sy0)), false)
 			}
 		}
 		return dst
 	case *image.YCbCr:
 		yPix, cbPix, crPix := s.Y, s.Cb, s.Cr
-		minX, minY := s.Rect.Min.X, s.Rect.Min.Y
-		yStride, cStride := s.YStride, s.CStride
-		ratio := s.SubsampleRatio
+		minX, minY, yStride, cStride, ratio := s.Rect.Min.X, s.Rect.Min.Y, s.YStride, s.CStride, s.SubsampleRatio
 		if ratio == image.YCbCrSubsampleRatio420 && minX >= 0 && minY >= 0 {
 			minX2, minY2 := minX>>1, minY>>1
 			for dy := range dstH {
@@ -1439,51 +1376,20 @@ func downscaleRemoteLogo(src image.Image, maxDim int) image.Image {
 					for sy := sy0; sy < sy1; sy++ {
 						yRow := yPix[(sy-minY)*yStride:]
 						cRowOff := (sy>>1 - minY2) * cStride
-						cbRow := cbPix[cRowOff:]
-						crRow := crPix[cRowOff:]
-						sx := sx0
-						for sx < sx1 {
+						cbRow, crRow := cbPix[cRowOff:], crPix[cRowOff:]
+						for sx := sx0; sx < sx1; {
 							ci := sx>>1 - minX2
-							cb1 := int32(cbRow[ci]) - 128
-							cr1 := int32(crRow[ci]) - 128
-							rC := 91881 * cr1
-							gC := -22554*cb1 - 46802*cr1
-							bC := 116130 * cb1
-							// Process 1 or 2 horizontally adjacent pixels sharing this chroma sample.
-							endPair := min(sx1, (sx|1)+1)
-							for ; sx < endPair; sx++ {
+							cb1, cr1 := int32(cbRow[ci])-128, int32(crRow[ci])-128
+							rC, gC, bC := 91881*cr1, -22554*cb1-46802*cr1, 116130*cb1
+							for endPair := min(sx1, (sx|1)+1); sx < endPair; sx++ {
 								yy1 := int32(yRow[sx-minX]) * 0x10101
-								r := yy1 + rC
-								if uint32(r)&0xff000000 == 0 {
-									r >>= 8
-								} else {
-									r = ^(r >> 31) & 0xffff
-								}
-								g := yy1 + gC
-								if uint32(g)&0xff000000 == 0 {
-									g >>= 8
-								} else {
-									g = ^(g >> 31) & 0xffff
-								}
-								bVal := yy1 + bC
-								if uint32(bVal)&0xff000000 == 0 {
-									bVal >>= 8
-								} else {
-									bVal = ^(bVal >> 31) & 0xffff
-								}
-								sr += uint64(uint32(r))
-								sg += uint64(uint32(g))
-								sb += uint64(uint32(bVal))
+								sr += clampYCbCr16(yy1 + rC)
+								sg += clampYCbCr16(yy1 + gC)
+								sb += clampYCbCr16(yy1 + bC)
 							}
 						}
 					}
-					count := uint64((sx1 - sx0) * (sy1 - sy0))
-					half := count / 2
-					off := dstRow + dx*4
-					dst.Pix[off+0] = uint8(((sr + half) / count) >> 8)
-					dst.Pix[off+1] = uint8(((sg + half) / count) >> 8)
-					dst.Pix[off+2] = uint8(((sb + half) / count) >> 8)
-					dst.Pix[off+3] = 0xff
+					writeBoxAvg16(dst.Pix, dstRow+dx*4, sr, sg, sb, 0, uint64((sx1-sx0)*(sy1-sy0)), true)
 				}
 			}
 			return dst
@@ -1498,12 +1404,9 @@ func downscaleRemoteLogo(src image.Image, maxDim int) image.Image {
 				var sr, sg, sb uint64
 				for sy := sy0; sy < sy1; sy++ {
 					yRow := (sy - minY) * yStride
-					var cRow int
-					switch ratio {
-					case image.YCbCrSubsampleRatio420, image.YCbCrSubsampleRatio440, image.YCbCrSubsampleRatio410:
+					cRow := (sy - minY) * cStride
+					if ratio == image.YCbCrSubsampleRatio420 || ratio == image.YCbCrSubsampleRatio440 || ratio == image.YCbCrSubsampleRatio410 {
 						cRow = (sy/2 - minY/2) * cStride
-					default:
-						cRow = (sy - minY) * cStride
 					}
 					for sx := sx0; sx < sx1; sx++ {
 						var ci int
@@ -1516,38 +1419,13 @@ func downscaleRemoteLogo(src image.Image, maxDim int) image.Image {
 							ci = cRow + (sx - minX)
 						}
 						yy1 := int32(yPix[yRow+(sx-minX)]) * 0x10101
-						cb1 := int32(cbPix[ci]) - 128
-						cr1 := int32(crPix[ci]) - 128
-						r := yy1 + 91881*cr1
-						if uint32(r)&0xff000000 == 0 {
-							r >>= 8
-						} else {
-							r = ^(r >> 31) & 0xffff
-						}
-						g := yy1 - 22554*cb1 - 46802*cr1
-						if uint32(g)&0xff000000 == 0 {
-							g >>= 8
-						} else {
-							g = ^(g >> 31) & 0xffff
-						}
-						bVal := yy1 + 116130*cb1
-						if uint32(bVal)&0xff000000 == 0 {
-							bVal >>= 8
-						} else {
-							bVal = ^(bVal >> 31) & 0xffff
-						}
-						sr += uint64(uint32(r))
-						sg += uint64(uint32(g))
-						sb += uint64(uint32(bVal))
+						cb1, cr1 := int32(cbPix[ci])-128, int32(crPix[ci])-128
+						sr += clampYCbCr16(yy1 + 91881*cr1)
+						sg += clampYCbCr16(yy1 - 22554*cb1 - 46802*cr1)
+						sb += clampYCbCr16(yy1 + 116130*cb1)
 					}
 				}
-				count := uint64((sx1 - sx0) * (sy1 - sy0))
-				half := count / 2
-				off := dstRow + dx*4
-				dst.Pix[off+0] = uint8(((sr + half) / count) >> 8)
-				dst.Pix[off+1] = uint8(((sg + half) / count) >> 8)
-				dst.Pix[off+2] = uint8(((sb + half) / count) >> 8)
-				dst.Pix[off+3] = 0xff
+				writeBoxAvg16(dst.Pix, dstRow+dx*4, sr, sg, sb, 0, uint64((sx1-sx0)*(sy1-sy0)), true)
 			}
 		}
 		return dst
@@ -1563,8 +1441,7 @@ func downscaleRemoteLogo(src image.Image, maxDim int) image.Image {
 					pal[i] = [4]uint32{cr, cg, cb, ca}
 				}
 			}
-			pix := s.Pix
-			minX, minY, stride := s.Rect.Min.X, s.Rect.Min.Y, s.Stride
+			pix, minX, minY, stride := s.Pix, s.Rect.Min.X, s.Rect.Min.Y, s.Stride
 			for dy := range dstH {
 				sy0 := b.Min.Y + dy*srcH/dstH
 				sy1 := max(sy0+1, b.Min.Y+(dy+1)*srcH/dstH)
@@ -1583,13 +1460,7 @@ func downscaleRemoteLogo(src image.Image, maxDim int) image.Image {
 							sa += uint64(c[3])
 						}
 					}
-					count := uint64((sx1 - sx0) * (sy1 - sy0))
-					half := count / 2
-					off := dstRow + dx*4
-					dst.Pix[off+0] = uint8(((sr + half) / count) >> 8)
-					dst.Pix[off+1] = uint8(((sg + half) / count) >> 8)
-					dst.Pix[off+2] = uint8(((sb + half) / count) >> 8)
-					dst.Pix[off+3] = uint8(((sa + half) / count) >> 8)
+					writeBoxAvg16(dst.Pix, dstRow+dx*4, sr, sg, sb, sa, uint64((sx1-sx0)*(sy1-sy0)), false)
 				}
 			}
 			return dst
@@ -1612,13 +1483,7 @@ func downscaleRemoteLogo(src image.Image, maxDim int) image.Image {
 					sa += uint64(ca)
 				}
 			}
-			count := uint64((sx1 - sx0) * (sy1 - sy0))
-			half := count / 2
-			off := dstRow + dx*4
-			dst.Pix[off+0] = uint8(((sr + half) / count) >> 8)
-			dst.Pix[off+1] = uint8(((sg + half) / count) >> 8)
-			dst.Pix[off+2] = uint8(((sb + half) / count) >> 8)
-			dst.Pix[off+3] = uint8(((sa + half) / count) >> 8)
+			writeBoxAvg16(dst.Pix, dstRow+dx*4, sr, sg, sb, sa, uint64((sx1-sx0)*(sy1-sy0)), false)
 		}
 	}
 	return dst
@@ -1896,13 +1761,15 @@ func (a *app) beginRemoteLogoRenderPass() func() {
 
 func (a *app) remoteLogoSysProxyScopeForPass() string {
 	if a != nil {
-		pass := &a.pagesExtra().remoteLogoPass
-		if pass.active {
-			if !pass.sysScopeSet {
-				pass.sysScope = remoteLogoSysProxyScope()
-				pass.sysScopeSet = true
+		if v, ok := pagesExtraByApp.Load(a); ok {
+			pass := &v.(*pagesExtraState).remoteLogoPass
+			if pass.active {
+				if !pass.sysScopeSet {
+					pass.sysScope = remoteLogoSysProxyScope()
+					pass.sysScopeSet = true
+				}
+				return pass.sysScope
 			}
-			return pass.sysScope
 		}
 	}
 	return remoteLogoSysProxyScope()
@@ -1912,15 +1779,19 @@ func (a *app) remoteLogoSysProxyScopeForPass() string {
 // policy because a redirect can use a different proxy from the starting URL.
 func remoteLogoSysProxyScope() string {
 	remoteLogoSysProxyScopeCalls.Add(1)
-	var policy []byte
-	for _, name := range [...]string{
-		"HTTP_PROXY", "http_proxy", "Http_Proxy",
-		"HTTPS_PROXY", "https_proxy", "Https_Proxy",
-		"ALL_PROXY", "all_proxy", "All_Proxy",
-		"NO_PROXY", "no_proxy", "No_Proxy", "No_proxy", "no_Proxy",
+	var scratch [512]byte
+	policy := scratch[:0]
+	for _, entry := range [...]struct {
+		name     string
+		isNoPrxy bool
+	}{
+		{"HTTP_PROXY", false}, {"http_proxy", false}, {"Http_Proxy", false},
+		{"HTTPS_PROXY", false}, {"https_proxy", false}, {"Https_Proxy", false},
+		{"ALL_PROXY", false}, {"all_proxy", false}, {"All_Proxy", false},
+		{"NO_PROXY", true}, {"no_proxy", true}, {"No_Proxy", true}, {"No_proxy", true}, {"no_Proxy", true},
 	} {
-		if value := os.Getenv(name); value != "" && (!strings.EqualFold(name, "NO_PROXY") || strings.TrimSpace(value) != "") {
-			policy = append(policy, name...)
+		if value := os.Getenv(entry.name); value != "" && (!entry.isNoPrxy || strings.TrimSpace(value) != "") {
+			policy = append(policy, entry.name...)
 			policy = append(policy, '=')
 			policy = append(policy, value...)
 			policy = append(policy, 0)
@@ -1929,7 +1800,12 @@ func remoteLogoSysProxyScope() string {
 	if len(policy) == 0 {
 		return remoteLogoNativeScope
 	}
-	return "sys:env:" + fmt.Sprintf("%x", sha256.Sum256(policy))
+	const prefix = "sys:env:"
+	sum := sha256.Sum256(policy)
+	var out [len(prefix) + sha256.Size*2]byte
+	copy(out[:], prefix)
+	hex.Encode(out[len(prefix):], sum[:])
+	return string(out[:])
 }
 
 type remoteLogoProxyRoutes struct {
@@ -2185,17 +2061,10 @@ func (a *app) recordRemoteLogoFailure(cacheKey string, transient bool) {
 }
 
 const (
-	// maxConcurrentLogoDecodes caps background built-in logo decodes/badge generations so a
-	// fast scroll through a large channel list cannot spike CPU or memory.
 	maxConcurrentLogoDecodes = 4
-	// maxPendingLogoDecodes bounds the queue waiting for a decode worker; excess misses retry
-	// on a later repaint instead of growing the queue.
-	maxPendingLogoDecodes = 512
+	maxPendingLogoDecodes    = 512
 )
 
-// logoDecodeJob resolves one channel's built-in logo (or an explicitly imported
-// local custom logo) away from the UI thread, publishing the decoded image for
-// getLogoBitmap / getCustomLocalLogoBitmap to upload.
 type logoDecodeJob struct {
 	app        *app
 	resolver   *preview.LogoResolver
@@ -2207,56 +2076,12 @@ type logoDecodeJob struct {
 	notify     bool
 }
 
-type logoDecodePool struct {
-	mu     sync.Mutex
-	active int
-	queue  []logoDecodeJob
+var defaultLogoDecodePool = boundedJobPool[logoDecodeJob]{
+	maxActive: maxConcurrentLogoDecodes,
+	maxQueue:  maxPendingLogoDecodes,
+	run:       executeLogoDecode,
 }
 
-var defaultLogoDecodePool logoDecodePool
-
-func (p *logoDecodePool) enqueue(job logoDecodeJob) bool {
-	p.mu.Lock()
-	if p.active < maxConcurrentLogoDecodes {
-		p.active++
-		p.mu.Unlock()
-		go p.runWorker(job)
-		return true
-	}
-	if len(p.queue) >= maxPendingLogoDecodes {
-		p.mu.Unlock()
-		return false
-	}
-	p.queue = append(p.queue, job)
-	p.mu.Unlock()
-	return true
-}
-
-func (p *logoDecodePool) runWorker(first logoDecodeJob) {
-	job := first
-	for {
-		executeLogoDecode(job)
-		p.mu.Lock()
-		if len(p.queue) == 0 {
-			p.active--
-			p.mu.Unlock()
-			return
-		}
-		job = p.queue[0]
-		p.queue[0] = logoDecodeJob{}
-		p.queue = p.queue[1:]
-		if len(p.queue) == 0 {
-			p.queue = nil
-		}
-		p.mu.Unlock()
-	}
-}
-
-// executeLogoDecode resolves one on-disk logo on a worker (APTV Ch. 13.5).
-// ResolveImage indexes the logo directories on first use (on this worker, never
-// the UI thread) and returns only real station/custom PNGs without fabricating
-// synthetic placeholder badges. When job.localPath is set, it decodes that
-// validated custom logo file directly without consulting the built-in resolver.
 func executeLogoDecode(job logoDecodeJob) {
 	a := job.app
 	if a == nil || a.isShuttingDown() {
@@ -2331,16 +2156,7 @@ func validateCustomLocalLogoPath(raw string) (string, bool) {
 	return cleanPath, true
 }
 
-// getCustomLocalLogoBitmap serves an explicitly imported local custom logo PNG under
-// customLogosDir via the async logo decode pool. It intentionally bypasses
-// useBuiltinLogo and per-config HideBuiltinLogo so user-imported channel logos stay
-// visible even when built-in logos are turned off.
-func (a *app) getCustomLocalLogoBitmap(rawPath string) *ui.Bitmap {
-	cleanPath, ok := validateCustomLocalLogoPath(rawPath)
-	if !ok {
-		return nil
-	}
-	cacheKey := "local:" + cleanPath
+func (a *app) lookupOrEnqueueLogoBitmap(cacheKey string, missReady bool, cachedHit func() image.Image, job logoDecodeJob) *ui.Bitmap {
 	if a.logoBitmaps == nil {
 		a.logoBitmaps = make(map[string]*ui.Bitmap)
 	}
@@ -2352,7 +2168,12 @@ func (a *app) getCustomLocalLogoBitmap(rawPath string) *ui.Bitmap {
 	if res, ok := extra.takeLogoDecoded(cacheKey); ok && res.img != nil {
 		return a.storeLogoBitmapWithAdapted(cacheKey, res.img, res.lightAdapted, res.darkAdapted)
 	}
-	if extra.logoDecodeMissedAt(cacheKey) {
+	if cachedHit != nil {
+		if img := cachedHit(); img != nil {
+			return a.storeLogoBitmap(cacheKey, img)
+		}
+	}
+	if extra.logoDecodeMissedAt(cacheKey) && missReady {
 		extra.logoLRU.evictWith(a.logoBitmaps, 256, deleteLogoAdaptedBitmap)
 		a.logoBitmaps[cacheKey] = nil
 		extra.logoLRU.touch(cacheKey)
@@ -2365,13 +2186,8 @@ func (a *app) getCustomLocalLogoBitmap(rawPath string) *ui.Bitmap {
 	epoch := extra.logoDecodeEpoch
 	extra.logoDecodeMu.Unlock()
 	if extra.beginLogoDecode(cacheKey, epoch) {
-		if !defaultLogoDecodePool.enqueue(logoDecodeJob{
-			app:       a,
-			cacheKey:  cacheKey,
-			localPath: cleanPath,
-			epoch:     epoch,
-			notify:    a.hasDispatcher(),
-		}) {
+		job.app, job.cacheKey, job.epoch, job.notify = a, cacheKey, epoch, a.hasDispatcher()
+		if !defaultLogoDecodePool.enqueue(job) {
 			extra.logoDecodeMu.Lock()
 			if extra.logoDecodeEpoch == epoch {
 				delete(extra.logoDecodePending, cacheKey)
@@ -2382,16 +2198,19 @@ func (a *app) getCustomLocalLogoBitmap(rawPath string) *ui.Bitmap {
 	return nil
 }
 
-// resolveChannelLogoBitmap resolves a channel's logo in APTV priority order:
-// 1) remote tvg-logo URL (if http/https),
-// 2) explicitly imported local custom PNG under customLogosDir (always honored even when built-in logos are disabled),
-// 3) real on-disk built-in or custom PNG (respecting useBuiltinLogo and per-config HideBuiltinLogo).
-// Returns nil when the channel has no real logo asset.
+func (a *app) getCustomLocalLogoBitmap(rawPath string) *ui.Bitmap {
+	cleanPath, ok := validateCustomLocalLogoPath(rawPath)
+	if !ok {
+		return nil
+	}
+	return a.lookupOrEnqueueLogoBitmap("local:"+cleanPath, true, nil, logoDecodeJob{localPath: cleanPath})
+}
+
 func (a *app) resolveChannelLogoBitmap(cfg *model.Config, ch model.Channel, chName string, lightTheme bool) *ui.Bitmap {
 	if ch != nil {
 		if logoVal := strings.TrimSpace(ch[model.KeyTvgLogo]); logoVal != "" {
 			scheme, _, hasScheme := strings.Cut(logoVal, "://")
-			if hasScheme && (strings.EqualFold(scheme, "http") || strings.ToLower(scheme) == "https") {
+			if hasScheme && (strings.EqualFold(scheme, "http") || strings.EqualFold(scheme, "https")) {
 				if a.isLiveUI() {
 					if bm := a.getRemoteLogoBitmap(cfg, ch, logoVal); bm != nil {
 						return bm
@@ -2412,11 +2231,6 @@ func (a *app) getLogoBitmapForConfig(cfg *model.Config, chName string, lightThem
 	return a.getLogoBitmap(chName, lightTheme)
 }
 
-// getLogoBitmap serves a channel's built-in logo without ever reading the filesystem on the UI
-// thread (APTV Ch. 13.5, Perf #7): the per-name bitmap cache first, then the resolver's decoded
-// in-memory cache, and otherwise a bounded background decode/badge generation whose completion
-// repaints the main window. A nil result is cached only once the logo index is published, so a
-// lookup made before the first scan cannot freeze a channel on the fallback icon forever.
 func (a *app) getLogoBitmap(chName string, lightTheme bool) *ui.Bitmap {
 	if !a.settings.useBuiltinLogo || a.logoResolver == nil {
 		return nil
@@ -2425,56 +2239,13 @@ func (a *app) getLogoBitmap(chName string, lightTheme bool) *ui.Bitmap {
 	if lightTheme {
 		cacheKey += ":light"
 	}
-	if a.logoBitmaps == nil {
-		a.logoBitmaps = make(map[string]*ui.Bitmap)
-	}
-	extra := a.pagesExtra()
-	if bm, ok := a.logoBitmaps[cacheKey]; ok {
-		extra.logoLRU.touch(cacheKey)
-		return bm
-	}
-	// A worker may have decoded this logo since the last frame.
-	if res, ok := extra.takeLogoDecoded(cacheKey); ok && res.img != nil {
-		return a.storeLogoBitmapWithAdapted(cacheKey, res.img, res.lightAdapted, res.darkAdapted)
-	}
-	// GetCachedImage is the non-blocking render-path lookup: it answers from the published
-	// index and the decoded cache only, never touching the disk.
-	if img, _, ok := a.logoResolver.GetCachedImage(chName, lightTheme); ok && img != nil {
-		return a.storeLogoBitmap(cacheKey, img)
-	}
-	if extra.logoDecodeMissedAt(cacheKey) && a.logoResolver.IsIndexed() {
-		extra.logoLRU.evictWith(a.logoBitmaps, 256, deleteLogoAdaptedBitmap)
-		a.logoBitmaps[cacheKey] = nil
-		extra.logoLRU.touch(cacheKey)
-		return nil
-	}
-	if a.isShuttingDown() {
-		return nil
-	}
-	extra.logoDecodeMu.Lock()
-	epoch := extra.logoDecodeEpoch
-	extra.logoDecodeMu.Unlock()
-	if extra.beginLogoDecode(cacheKey, epoch) {
-		if !defaultLogoDecodePool.enqueue(logoDecodeJob{
-			app:        a,
-			resolver:   a.logoResolver,
-			cacheKey:   cacheKey,
-			chName:     chName,
-			lightTheme: lightTheme,
-			epoch:      epoch,
-			notify:     a.hasDispatcher(),
-		}) {
-			// The queue is full, so no worker will ever run this job. Release the pending
-			// marker; otherwise beginLogoDecode would suppress this key for the rest of the
-			// epoch and a later repaint could never retry the decode.
-			extra.logoDecodeMu.Lock()
-			if extra.logoDecodeEpoch == epoch {
-				delete(extra.logoDecodePending, cacheKey)
-			}
-			extra.logoDecodeMu.Unlock()
+	return a.lookupOrEnqueueLogoBitmap(cacheKey, a.logoResolver.IsIndexed(), func() image.Image {
+		img, _, ok := a.logoResolver.GetCachedImage(chName, lightTheme)
+		if !ok {
+			return nil
 		}
-	}
-	return nil
+		return img
+	}, logoDecodeJob{resolver: a.logoResolver, chName: chName, lightTheme: lightTheme})
 }
 
 // storeLogoBitmap caches a decoded logo image as a GPU bitmap under the bounded per-name LRU,
@@ -2582,10 +2353,53 @@ type logoInkAnalysis struct {
 	transparentCount int
 }
 
-// analyzeExposedTransparentLogo extracts straight RGBA bytes, luma, chroma, and alpha once so
-// both light-surface and dark-surface ink adaptation can reuse the same pixel analysis.
-// Opaque images and images with <8% transparent pixels return nil without allocating pixel arrays
-// on the *image.RGBA / *image.NRGBA fast paths.
+func analyzePixStride(b image.Rectangle, srcPix []uint8, rect image.Rectangle, stride int, premul bool) *logoInkAnalysis {
+	w, h := b.Dx(), b.Dy()
+	n := w * h
+	transparentCount := 0
+	for y := 0; y < h; y++ {
+		rowOff := (b.Min.Y + y - rect.Min.Y) * stride
+		xStart := (b.Min.X - rect.Min.X) * 4
+		for x := 0; x < w; x++ {
+			if srcPix[rowOff+xStart+x*4+3] < 36 {
+				transparentCount++
+			}
+		}
+	}
+	if float64(transparentCount)/float64(n) < 0.08 {
+		return nil
+	}
+	pix, lumaArr, chromaArr, alphaArr := make([]uint8, n*4), make([]float32, n), make([]float32, n), make([]uint8, n)
+	const inv255 = 1.0 / 255.0
+	for y := 0; y < h; y++ {
+		rowOff := (b.Min.Y + y - rect.Min.Y) * stride
+		xStart := (b.Min.X - rect.Min.X) * 4
+		rowIdx := y * w
+		for x := 0; x < w; x++ {
+			idx, sOff := rowIdx+x, rowOff+xStart+x*4
+			a8 := srcPix[sOff+3]
+			alphaArr[idx] = a8
+			if a8 == 0 {
+				continue
+			}
+			r8, g8, b8 := srcPix[sOff+0], srcPix[sOff+1], srcPix[sOff+2]
+			dOff := idx * 4
+			var rf, gf, bf float64
+			if !premul || a8 == 255 {
+				rf, gf, bf = float64(r8)*inv255, float64(g8)*inv255, float64(b8)*inv255
+				pix[dOff+0], pix[dOff+1], pix[dOff+2], pix[dOff+3] = r8, g8, b8, a8
+			} else {
+				invA := 1.0 / float64(a8)
+				rf, gf, bf = float64(r8)*invA, float64(g8)*invA, float64(b8)*invA
+				pix[dOff+0], pix[dOff+1], pix[dOff+2], pix[dOff+3] = clampLogoByte(rf), clampLogoByte(gf), clampLogoByte(bf), a8
+			}
+			chromaArr[idx] = float32(max(rf, max(gf, bf)) - min(rf, min(gf, bf)))
+			lumaArr[idx] = float32(0.2126*rf + 0.7152*gf + 0.0722*bf)
+		}
+	}
+	return &logoInkAnalysis{w: w, h: h, pix: pix, lumaArr: lumaArr, chromaArr: chromaArr, alphaArr: alphaArr, transparentCount: transparentCount}
+}
+
 func analyzeExposedTransparentLogo(src image.Image) *logoInkAnalysis {
 	if src == nil {
 		return nil
@@ -2598,144 +2412,14 @@ func analyzeExposedTransparentLogo(src image.Image) *logoInkAnalysis {
 	if o, ok := src.(interface{ Opaque() bool }); ok && o.Opaque() {
 		return nil
 	}
-	n := w * h
-
-	// Fast alpha pre-check for *image.RGBA and *image.NRGBA avoids allocating ~13*n bytes when
-	// an image has fewer than 8% transparent pixels.
 	switch im := src.(type) {
 	case *image.RGBA:
-		transparentCount := 0
-		for y := 0; y < h; y++ {
-			rowOff := (b.Min.Y + y - im.Rect.Min.Y) * im.Stride
-			xStart := (b.Min.X - im.Rect.Min.X) * 4
-			for x := 0; x < w; x++ {
-				if im.Pix[rowOff+xStart+x*4+3] < 36 {
-					transparentCount++
-				}
-			}
-		}
-		if float64(transparentCount)/float64(n) < 0.08 {
-			return nil
-		}
-		pix := make([]uint8, n*4)
-		lumaArr := make([]float32, n)
-		chromaArr := make([]float32, n)
-		alphaArr := make([]uint8, n)
-		const inv255 = 1.0 / 255.0
-		for y := 0; y < h; y++ {
-			rowOff := (b.Min.Y + y - im.Rect.Min.Y) * im.Stride
-			xStart := (b.Min.X - im.Rect.Min.X) * 4
-			rowIdx := y * w
-			for x := 0; x < w; x++ {
-				idx := rowIdx + x
-				sOff := rowOff + xStart + x*4
-				a8 := im.Pix[sOff+3]
-				alphaArr[idx] = a8
-				if a8 == 0 {
-					continue
-				}
-				r8 := im.Pix[sOff+0]
-				g8 := im.Pix[sOff+1]
-				b8 := im.Pix[sOff+2]
-				var rf, gf, bf float64
-				if a8 == 255 {
-					rf = float64(r8) * inv255
-					gf = float64(g8) * inv255
-					bf = float64(b8) * inv255
-					dOff := idx * 4
-					pix[dOff+0] = r8
-					pix[dOff+1] = g8
-					pix[dOff+2] = b8
-					pix[dOff+3] = 255
-				} else {
-					invA := 1.0 / float64(a8)
-					rf = float64(r8) * invA
-					gf = float64(g8) * invA
-					bf = float64(b8) * invA
-					dOff := idx * 4
-					pix[dOff+0] = clampLogoByte(rf)
-					pix[dOff+1] = clampLogoByte(gf)
-					pix[dOff+2] = clampLogoByte(bf)
-					pix[dOff+3] = a8
-				}
-				mx := max(rf, max(gf, bf))
-				mn := min(rf, min(gf, bf))
-				chromaArr[idx] = float32(mx - mn)
-				lumaArr[idx] = float32(0.2126*rf + 0.7152*gf + 0.0722*bf)
-			}
-		}
-		return &logoInkAnalysis{
-			w:                w,
-			h:                h,
-			pix:              pix,
-			lumaArr:          lumaArr,
-			chromaArr:        chromaArr,
-			alphaArr:         alphaArr,
-			transparentCount: transparentCount,
-		}
+		return analyzePixStride(b, im.Pix, im.Rect, im.Stride, true)
 	case *image.NRGBA:
-		transparentCount := 0
-		for y := 0; y < h; y++ {
-			rowOff := (b.Min.Y + y - im.Rect.Min.Y) * im.Stride
-			xStart := (b.Min.X - im.Rect.Min.X) * 4
-			for x := 0; x < w; x++ {
-				if im.Pix[rowOff+xStart+x*4+3] < 36 {
-					transparentCount++
-				}
-			}
-		}
-		if float64(transparentCount)/float64(n) < 0.08 {
-			return nil
-		}
-		pix := make([]uint8, n*4)
-		lumaArr := make([]float32, n)
-		chromaArr := make([]float32, n)
-		alphaArr := make([]uint8, n)
-		const inv255 = 1.0 / 255.0
-		for y := 0; y < h; y++ {
-			rowOff := (b.Min.Y + y - im.Rect.Min.Y) * im.Stride
-			xStart := (b.Min.X - im.Rect.Min.X) * 4
-			rowIdx := y * w
-			for x := 0; x < w; x++ {
-				idx := rowIdx + x
-				sOff := rowOff + xStart + x*4
-				a8 := im.Pix[sOff+3]
-				alphaArr[idx] = a8
-				if a8 == 0 {
-					continue
-				}
-				r8 := im.Pix[sOff+0]
-				g8 := im.Pix[sOff+1]
-				b8 := im.Pix[sOff+2]
-				dOff := idx * 4
-				pix[dOff+0] = r8
-				pix[dOff+1] = g8
-				pix[dOff+2] = b8
-				pix[dOff+3] = a8
-				rf := float64(r8) * inv255
-				gf := float64(g8) * inv255
-				bf := float64(b8) * inv255
-				mx := max(rf, max(gf, bf))
-				mn := min(rf, min(gf, bf))
-				chromaArr[idx] = float32(mx - mn)
-				lumaArr[idx] = float32(0.2126*rf + 0.7152*gf + 0.0722*bf)
-			}
-		}
-		return &logoInkAnalysis{
-			w:                w,
-			h:                h,
-			pix:              pix,
-			lumaArr:          lumaArr,
-			chromaArr:        chromaArr,
-			alphaArr:         alphaArr,
-			transparentCount: transparentCount,
-		}
+		return analyzePixStride(b, im.Pix, im.Rect, im.Stride, false)
 	}
-
-	pix := make([]uint8, n*4)
-	lumaArr := make([]float32, n)
-	chromaArr := make([]float32, n)
-	alphaArr := make([]uint8, n)
+	n := w * h
+	pix, lumaArr, chromaArr, alphaArr := make([]uint8, n*4), make([]float32, n), make([]float32, n), make([]uint8, n)
 	transparentCount := 0
 	for y := 0; y < h; y++ {
 		for x := 0; x < w; x++ {
@@ -2751,33 +2435,17 @@ func analyzeExposedTransparentLogo(src image.Image) *logoInkAnalysis {
 				transparentCount++
 			}
 			af := float64(a16)
-			rf := float64(r16) / af
-			gf := float64(g16) / af
-			bf := float64(b16) / af
+			rf, gf, bf := float64(r16)/af, float64(g16)/af, float64(b16)/af
 			off := idx * 4
-			pix[off+0] = clampLogoByte(rf)
-			pix[off+1] = clampLogoByte(gf)
-			pix[off+2] = clampLogoByte(bf)
-			pix[off+3] = a8
-			mx := max(rf, max(gf, bf))
-			mn := min(rf, min(gf, bf))
-			chromaArr[idx] = float32(mx - mn)
+			pix[off+0], pix[off+1], pix[off+2], pix[off+3] = clampLogoByte(rf), clampLogoByte(gf), clampLogoByte(bf), a8
+			chromaArr[idx] = float32(max(rf, max(gf, bf)) - min(rf, min(gf, bf)))
 			lumaArr[idx] = float32(0.2126*rf + 0.7152*gf + 0.0722*bf)
 		}
 	}
-	// Opaque avatars/photos do not have a transparent canvas to blend into.
 	if float64(transparentCount)/float64(n) < 0.08 {
 		return nil
 	}
-	return &logoInkAnalysis{
-		w:                w,
-		h:                h,
-		pix:              pix,
-		lumaArr:          lumaArr,
-		chromaArr:        chromaArr,
-		alphaArr:         alphaArr,
-		transparentCount: transparentCount,
-	}
+	return &logoInkAnalysis{w: w, h: h, pix: pix, lumaArr: lumaArr, chromaArr: chromaArr, alphaArr: alphaArr, transparentCount: transparentCount}
 }
 
 func adaptAnalyzedLogoInk(an *logoInkAnalysis, toDark bool) image.Image {
@@ -2786,25 +2454,20 @@ func adaptAnalyzedLogoInk(an *logoInkAnalysis, toDark bool) image.Image {
 	}
 	w, h := an.w, an.h
 	n := w * h
-	alphaArr := an.alphaArr
-	lumaArr := an.lumaArr
-	chromaArr := an.chromaArr
+	alphaArr, lumaArr, chromaArr := an.alphaArr, an.lumaArr, an.chromaArr
 
 	isCandidate := func(idx int) bool {
 		if alphaArr[idx] == 0 {
 			return false
 		}
-		l := lumaArr[idx]
-		ch := chromaArr[idx]
+		l, ch := lumaArr[idx], chromaArr[idx]
 		if toDark {
 			return l > 0.50 && (ch < 0.22 || (l > 0.78 && ch < 0.30))
 		}
 		return l < 0.46 && (ch < 0.22 || (l < 0.22 && ch < 0.30))
 	}
 
-	// Flood-fill from transparent background pixels ONLY through low-contrast candidate pixels.
-	// Any opaque colored emblem acts as a wall, protecting white/black details inside the emblem.
-	visited := make([]uint8, n) // 1 = transparent seed, 2 = exposed low-contrast ink
+	visited := make([]uint8, n)
 	queue := make([]int, 0, an.transparentCount/2+64)
 	for i := 0; i < n; i++ {
 		if alphaArr[i] < 36 {
@@ -2812,30 +2475,19 @@ func adaptAnalyzedLogoInk(an *logoInkAnalysis, toDark bool) image.Image {
 			queue = append(queue, i)
 		}
 	}
-	// Also seed exposed canvas edges if a candidate glyph touches the trimmed image border.
-	for x := 0; x < w; x++ {
-		idxTop := x
-		if visited[idxTop] == 0 && isCandidate(idxTop) {
-			visited[idxTop] = 2
-			queue = append(queue, idxTop)
-		}
-		idxBot := (h-1)*w + x
-		if visited[idxBot] == 0 && isCandidate(idxBot) {
-			visited[idxBot] = 2
-			queue = append(queue, idxBot)
+	tryEnqueue := func(idx int) {
+		if visited[idx] == 0 && isCandidate(idx) {
+			visited[idx] = 2
+			queue = append(queue, idx)
 		}
 	}
+	for x := 0; x < w; x++ {
+		tryEnqueue(x)
+		tryEnqueue((h-1)*w + x)
+	}
 	for y := 1; y < h-1; y++ {
-		idxLeft := y * w
-		if visited[idxLeft] == 0 && isCandidate(idxLeft) {
-			visited[idxLeft] = 2
-			queue = append(queue, idxLeft)
-		}
-		idxRight := y*w + (w - 1)
-		if visited[idxRight] == 0 && isCandidate(idxRight) {
-			visited[idxRight] = 2
-			queue = append(queue, idxRight)
-		}
+		tryEnqueue(y * w)
+		tryEnqueue(y*w + (w - 1))
 	}
 
 	exposedVisible := 0
@@ -2844,38 +2496,20 @@ func adaptAnalyzedLogoInk(an *logoInkAnalysis, toDark bool) image.Image {
 		if visited[cur] == 2 && alphaArr[cur] >= 48 {
 			exposedVisible++
 		}
-		cx := cur % w
-		cy := cur / w
+		cx, cy := cur%w, cur/w
 		if cx > 0 {
-			ni := cur - 1
-			if visited[ni] == 0 && isCandidate(ni) {
-				visited[ni] = 2
-				queue = append(queue, ni)
-			}
+			tryEnqueue(cur - 1)
 		}
 		if cx+1 < w {
-			ni := cur + 1
-			if visited[ni] == 0 && isCandidate(ni) {
-				visited[ni] = 2
-				queue = append(queue, ni)
-			}
+			tryEnqueue(cur + 1)
 		}
 		if cy > 0 {
-			ni := cur - w
-			if visited[ni] == 0 && isCandidate(ni) {
-				visited[ni] = 2
-				queue = append(queue, ni)
-			}
+			tryEnqueue(cur - w)
 		}
 		if cy+1 < h {
-			ni := cur + w
-			if visited[ni] == 0 && isCandidate(ni) {
-				visited[ni] = 2
-				queue = append(queue, ni)
-			}
+			tryEnqueue(cur + w)
 		}
 	}
-	// Require at least a few real exposed pixels so tiny anti-aliasing specks don't trigger a copy.
 	if exposedVisible < 8 {
 		return nil
 	}
@@ -3616,10 +3250,28 @@ func (a *app) ownsDLNAGuardProxyURL(rawURL string) bool {
 	return false
 }
 
-// prepareDLNAReplayGuard validates a DLNA-provenance channel target and creates
-// a playback-session-owned destination-guard proxy for non-loopback HTTP(S)
-// URLs. Non-HTTP targets are restricted to policy-approved IP literals so
-// hostname-based RTSP/RTMP/RTP/UDP URLs cannot DNS-rebind.
+func (a *app) validateDLNAReplayTarget(raw string) (*url.URL, bool, bool) {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Opaque != "" {
+		return nil, false, false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
+	if scheme != "http" && scheme != "https" {
+		return parsed, false, dlnaNonHTTPTargetAllowed(parsed)
+	}
+	host := parsed.Hostname()
+	if host == "" {
+		return nil, false, false
+	}
+	if dlnaHostIsLoopback(host) {
+		if dlnaGuardLoopbackPlayURL(raw) && !a.ownsDLNAGuardProxyURL(raw) {
+			return nil, false, false
+		}
+		return parsed, false, true
+	}
+	return parsed, true, true
+}
+
 func (a *app) prepareDLNAReplayGuard(ch model.Channel, rawURL string) (string, *dlnaGuardProxy, bool) {
 	if a == nil || ch == nil || !dlnaChannelHasCastProvenance(ch) {
 		return rawURL, nil, true
@@ -3628,32 +3280,15 @@ func (a *app) prepareDLNAReplayGuard(ch model.Channel, rawURL string) (string, *
 	if raw == "" {
 		return "", nil, false
 	}
-	if a.isCurrentDLNAReceivedOrGuardedMedia() && a.ownsDLNAGuardProxyURL(raw) {
+	if (a.isCurrentDLNAReceivedOrGuardedMedia() && a.ownsDLNAGuardProxyURL(raw)) ||
+		(a.dlnaRecv != nil && a.dlnaRecv.OwnsUploadedMediaURL(raw)) {
 		return raw, nil, true
 	}
-	if a.dlnaRecv != nil && a.dlnaRecv.OwnsUploadedMediaURL(raw) {
-		return raw, nil, true
-	}
-	parsed, err := url.Parse(raw)
-	if err != nil || parsed.Opaque != "" {
+	_, needsProxy, ok := a.validateDLNAReplayTarget(raw)
+	if !ok {
 		return "", nil, false
 	}
-	scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
-	if scheme != "http" && scheme != "https" {
-		if !dlnaNonHTTPTargetAllowed(parsed) {
-			return "", nil, false
-		}
-		return raw, nil, true
-	}
-	host := parsed.Hostname()
-	if host == "" {
-		return "", nil, false
-	}
-	if dlnaHostIsLoopback(host) {
-		// Reject stale ephemeral loopback guard URLs that are no longer live.
-		if dlnaGuardLoopbackPlayURL(raw) && !a.ownsDLNAGuardProxyURL(raw) {
-			return "", nil, false
-		}
+	if !needsProxy {
 		return raw, nil, true
 	}
 	p, proxyErr := a.createDLNAGuardProxy(raw)
@@ -3666,11 +3301,6 @@ func (a *app) prepareDLNAReplayGuard(ch model.Channel, rawURL string) (string, *
 	return p.localURL, p, true
 }
 
-// guardDLNAHistoryReplayChannel reapplies the DLNA destination guard when a
-// Recently Played entry recorded from a receiver cast is launched. The entry
-// stores the renderer's raw origin URL, so opening it through the ordinary
-// playback path would skip the guard that blocked loopback, link-local, IMDS,
-// and DNS-rebinding destinations during the original cast.
 func (a *app) guardDLNAHistoryReplayChannel(ch model.Channel) (model.Channel, bool) {
 	if a == nil || ch == nil || !dlnaChannelHasCastProvenance(ch) {
 		return ch, true
@@ -3682,43 +3312,25 @@ func (a *app) guardDLNAHistoryReplayChannel(ch model.Channel) (model.Channel, bo
 	if a.dlnaRecv != nil && a.dlnaRecv.OwnsUploadedMediaURL(raw) {
 		return ch, true
 	}
-	parsed, err := url.Parse(raw)
-	if err != nil || parsed.Opaque != "" {
+	fail := func() (model.Channel, bool) {
 		a.setNotice(a.locText("播放失败")+": "+redactDisplayURL(raw), true)
 		return ch, false
 	}
-	scheme := strings.ToLower(strings.TrimSpace(parsed.Scheme))
-	if scheme != "http" && scheme != "https" {
-		if !dlnaNonHTTPTargetAllowed(parsed) {
-			a.setNotice(a.locText("播放失败")+": "+redactDisplayURL(raw), true)
-			return ch, false
-		}
+	parsed, needsProxy, ok := a.validateDLNAReplayTarget(raw)
+	if !ok {
+		return fail()
+	}
+	if !needsProxy {
 		return ch, true
 	}
 	host := parsed.Hostname()
-	if host == "" {
-		a.setNotice(a.locText("播放失败")+": "+redactDisplayURL(raw), true)
-		return ch, false
-	}
-	if dlnaHostIsLoopback(host) {
-		if dlnaGuardLoopbackPlayURL(raw) && !a.ownsDLNAGuardProxyURL(raw) {
-			a.setNotice(a.locText("播放失败")+": "+redactDisplayURL(raw), true)
-			return ch, false
-		}
-		return ch, true
-	}
-	allowPrivateLAN := dlnaHostIsPrivateLAN(host)
-	if !allowPrivateLAN {
-		allowPrivateLAN = dlnaPrivateLANHostAllowed(host)
-	}
+	allowPrivateLAN := dlnaHostIsPrivateLAN(host) || dlnaPrivateLANHostAllowed(host)
 	if !dlnaDestinationURLAllowed(parsed, allowPrivateLAN) {
-		a.setNotice(a.locText("播放失败")+": "+redactDisplayURL(raw), true)
-		return ch, false
+		return fail()
 	}
 	guarded, proxyErr := a.ensureDLNAGuardProxyURL(a.dlnaRecvGen, raw)
 	if proxyErr != nil || guarded == "" {
-		a.setNotice(a.locText("播放失败")+": "+redactDisplayURL(raw), true)
-		return ch, false
+		return fail()
 	}
 	cp := ch.Clone()
 	cp[model.KeyURL] = guarded
@@ -3922,61 +3534,8 @@ const (
 	channelOrderErrorPrefix = "调整频道顺序失败："
 )
 
-// moveChannelOrderInConfig atomically swaps a channel up/down by delta inside a writable config via SQLite CAS.
-// The swap partner is the channel listed next to it, stepping over channels hidden by banned categories.
-// Every window that lists the config's channels is asked to repaint.
-func (a *app) moveChannelOrderInConfig(cfgID, entryID string, delta int) error {
-	if delta == 0 || strings.TrimSpace(entryID) == "" {
-		return nil
-	}
-	cfg := a.findConfigByID(cfgID)
-	if cfg == nil {
-		return errors.New("目标配置不存在")
-	}
-	if !isConfigWritable(cfg) {
-		return errors.New(channelOrderReadOnly)
-	}
-	if !a.canReorderHomeChannels(cfg) {
-		return nil
-	}
-	move := func(cp *model.Config) error {
-		if !isConfigWritable(cp) {
-			return errors.New(channelOrderReadOnly)
-		}
-		idx := slices.IndexFunc(cp.Channels, func(ch model.Channel) bool { return ch.EntryID() == entryID })
-		target := channelMoveTarget(cp, idx, delta)
-		if target < 0 {
-			return errChannelsUnchanged
-		}
-		cp.Channels[idx], cp.Channels[target] = cp.Channels[target], cp.Channels[idx]
-		return nil
-	}
-	if a.store != nil && a.hasDispatcher() {
-		a.mutateStoredChannels(cfgID, move, nil, channelMutationNotice{readOnly: channelOrderReadOnly, errorPrefix: channelOrderErrorPrefix})
-		return nil
-	}
-	err := a.commitConfigMutationCAS(cfg, func(cp *model.Config) error {
-		if err := move(cp); err != nil {
-			return err
-		}
-		cp.NormalizeDefaults()
-		return nil
-	})
-	if errors.Is(err, errChannelsUnchanged) {
-		return nil
-	}
-	return err
-}
-
-// pinChannelToTopInConfig atomically moves a channel to the top of the visible list
-// inside a writable config via SQLite CAS, preserving relative order of all other channels
-// and keeping hidden banned-category channels before the first visible entry undisturbed.
-func (a *app) pinChannelToTopInConfig(cfgID, entryID string) error {
-	entryID = strings.TrimSpace(entryID)
-	if entryID == "" {
-		return nil
-	}
-	if a.storeRestorePending.Load() {
+func (a *app) runWritableChannelOrderMutation(cfgID string, guardRestore bool, step func(*model.Config) error) error {
+	if guardRestore && a.storeRestorePending.Load() {
 		a.noticeChannelStoreWriteRefusal(errStoreRestorePending)
 		return errStoreRestorePending
 	}
@@ -3990,24 +3549,66 @@ func (a *app) pinChannelToTopInConfig(cfgID, entryID string) error {
 	if !a.canReorderHomeChannels(cfg) {
 		return nil
 	}
-	pin := func(cp *model.Config) error {
+	wrapped := func(cp *model.Config) error {
 		if !isConfigWritable(cp) {
 			return errors.New(channelOrderReadOnly)
 		}
+		return step(cp)
+	}
+	if a.store != nil && a.hasDispatcher() {
+		a.mutateStoredChannels(cfgID, wrapped, nil, channelMutationNotice{readOnly: channelOrderReadOnly, errorPrefix: channelOrderErrorPrefix})
+		return nil
+	}
+	if guardRestore {
+		finish, err := a.beginRestoreGuardedUIStoreWrite(channelOrderErrorPrefix)
+		if err != nil {
+			a.noticeChannelStoreWriteRefusal(err)
+			return err
+		}
+		defer finish()
+	}
+	err := a.commitConfigMutationCAS(cfg, func(cp *model.Config) error {
+		if err := wrapped(cp); err != nil {
+			return err
+		}
+		cp.NormalizeDefaults()
+		return nil
+	})
+	if errors.Is(err, errChannelsUnchanged) {
+		return nil
+	}
+	return err
+}
+
+func (a *app) moveChannelOrderInConfig(cfgID, entryID string, delta int) error {
+	if delta == 0 || strings.TrimSpace(entryID) == "" {
+		return nil
+	}
+	return a.runWritableChannelOrderMutation(cfgID, false, func(cp *model.Config) error {
+		idx := slices.IndexFunc(cp.Channels, func(ch model.Channel) bool { return ch.EntryID() == entryID })
+		target := channelMoveTarget(cp, idx, delta)
+		if target < 0 {
+			return errChannelsUnchanged
+		}
+		cp.Channels[idx], cp.Channels[target] = cp.Channels[target], cp.Channels[idx]
+		return nil
+	})
+}
+
+func (a *app) pinChannelToTopInConfig(cfgID, entryID string) error {
+	entryID = strings.TrimSpace(entryID)
+	if entryID == "" {
+		return nil
+	}
+	return a.runWritableChannelOrderMutation(cfgID, true, func(cp *model.Config) error {
 		idx := slices.IndexFunc(cp.Channels, func(ch model.Channel) bool { return ch.EntryID() == entryID })
 		if idx <= 0 {
 			return errChannelsUnchanged
 		}
 		firstVisible := 0
 		if len(cp.BanCategoryList) > 0 {
-			bannedSet := make(map[string]struct{}, len(cp.BanCategoryList))
-			for _, b := range cp.BanCategoryList {
-				bannedSet[b] = struct{}{}
-			}
-			for firstVisible < len(cp.Channels) {
-				if _, banned := bannedSet[cp.Channels[firstVisible].Group()]; !banned {
-					break
-				}
+			bannedSet := groupSet(cp.BanCategoryList)
+			for firstVisible < len(cp.Channels) && bannedSet[cp.Channels[firstVisible].Group()] {
 				firstVisible++
 			}
 		}
@@ -4019,28 +3620,7 @@ func (a *app) pinChannelToTopInConfig(cfgID, entryID string) error {
 		}
 		cp.Channels = moveIndicesBefore(cp.Channels, []int{idx}, firstVisible)
 		return nil
-	}
-	if a.store != nil && a.hasDispatcher() {
-		a.mutateStoredChannels(cfgID, pin, nil, channelMutationNotice{readOnly: channelOrderReadOnly, errorPrefix: channelOrderErrorPrefix})
-		return nil
-	}
-	finish, err := a.beginRestoreGuardedUIStoreWrite(channelOrderErrorPrefix)
-	if err != nil {
-		a.noticeChannelStoreWriteRefusal(err)
-		return err
-	}
-	defer finish()
-	err = a.commitConfigMutationCAS(cfg, func(cp *model.Config) error {
-		if err := pin(cp); err != nil {
-			return err
-		}
-		cp.NormalizeDefaults()
-		return nil
 	})
-	if errors.Is(err, errChannelsUnchanged) {
-		return nil
-	}
-	return err
 }
 
 func (a *app) exportSelectedChannelsM3UAsync(cfg *model.Config, channels []model.Channel) {
@@ -4116,10 +3696,31 @@ func (a *app) configMoveTarget(id string, delta int) int {
 	return -1
 }
 
-// moveConfigOrder shifts a config up/down in a.configs and persists seq to SQLite. The swap
-// partner is the config listed next to it on the configs page, so rows hidden from that page
-// (collapsed archived configs, configs filtered out by the search box) are stepped over
-// instead of silently swapped with.
+func (a *app) commitConfigOrder(next []*model.Config) bool {
+	ids := make([]string, len(next))
+	for i, c := range next {
+		ids[i] = c.ID
+	}
+	const errorPrefix = "保存配置排序失败："
+	finish, err := a.beginUIStoreWrite(errorPrefix)
+	if err != nil {
+		return false
+	}
+	defer finish()
+	if a.store != nil {
+		if err := a.store.ReorderConfigs(ids); err != nil {
+			a.setNotice(a.locText(errorPrefix)+err.Error(), true)
+			return false
+		}
+	}
+	a.setConfigs(next)
+	for i, c := range a.configs {
+		c.Seq = i
+	}
+	a.publishUI(changeCatalog | changeNavigation)
+	return true
+}
+
 func (a *app) moveConfigOrder(id string, delta int) {
 	target := a.configMoveTarget(id, delta)
 	if target < 0 {
@@ -4128,27 +3729,7 @@ func (a *app) moveConfigOrder(id string, delta int) {
 	idx := slices.IndexFunc(a.configs, func(c *model.Config) bool { return c.ID == id })
 	next := slices.Clone(a.configs)
 	next[idx], next[target] = next[target], next[idx]
-	ids := make([]string, len(next))
-	for i, c := range next {
-		ids[i] = c.ID
-	}
-	const errorPrefix = "保存配置排序失败："
-	finish, err := a.beginUIStoreWrite(errorPrefix)
-	if err != nil {
-		return
-	}
-	defer finish()
-	if a.store != nil {
-		if err := a.store.ReorderConfigs(ids); err != nil {
-			a.setNotice(a.locText(errorPrefix)+err.Error(), true)
-			return
-		}
-	}
-	a.setConfigs(next)
-	for i, c := range a.configs {
-		c.Seq = i
-	}
-	a.publishUI(changeCatalog | changeNavigation)
+	a.commitConfigOrder(next)
 }
 
 func (a *app) noticeChannelStoreWriteRefusal(err error) {
@@ -4686,28 +4267,7 @@ func (a *app) reorderListedConfigs(listed []*model.Config, from []int, to int) b
 	if sameOrder(next, a.configs, func(c *model.Config) string { return c.ID }) {
 		return false
 	}
-	ids := make([]string, len(next))
-	for i, cfg := range next {
-		ids[i] = cfg.ID
-	}
-	const errorPrefix = "保存配置排序失败："
-	finish, err := a.beginUIStoreWrite(errorPrefix)
-	if err != nil {
-		return false
-	}
-	defer finish()
-	if a.store != nil {
-		if err := a.store.ReorderConfigs(ids); err != nil {
-			a.setNotice(a.locText(errorPrefix)+err.Error(), true)
-			return false
-		}
-	}
-	a.setConfigs(next)
-	for i, cfg := range a.configs {
-		cfg.Seq = i
-	}
-	a.publishUI(changeCatalog | changeNavigation)
-	return true
+	return a.commitConfigOrder(next)
 }
 
 // dragOrderGuard refuses a drop whose rendered order changed between the press
@@ -4801,96 +4361,48 @@ func (a *app) mountChannelModals(w *windowSignals) {
 	a.mountSeriesPickerModal(w)
 }
 
-// mountCategoryManageModal mounts the 频道分类 manager. Its body follows the
-// catalog revision, so an asynchronous add/rename/delete shows as it lands.
 func (a *app) mountCategoryManageModal(w *windowSignals) {
 	if w.modal.categoryOpen == nil {
 		w.modal.categoryOpen = ui.NewSignal(a.catModalOpen)
 	}
-	open := w.modal.categoryOpen
-	tr := trFunc(w)
+	open, tr := w.modal.categoryOpen, trFunc(w)
 	rev := ui.NewSignal[uint64](0)
-	search := ui.NewSignal(a.catSearchQuery)
-	newName := ui.NewSignal(a.catNewName)
-	renameOrig := ui.NewSignal(a.catRenameOrig)
-	renameNew := ui.NewSignal(a.catRenameNew)
-	modalErr := ui.NewSignal(a.catModalError)
-	deleteConfirm := ui.NewSignal("")
+	search, newName := ui.NewSignal(a.catSearchQuery), ui.NewSignal(a.catNewName)
+	renameOrig, renameNew := ui.NewSignal(a.catRenameOrig), ui.NewSignal(a.catRenameNew)
+	modalErr, deleteConfirm := ui.NewSignal(a.catModalError), ui.NewSignal("")
 	seededOpen, seededGen := open.Peek(), a.catModalGen
 	a.watchWindowUI(w, changeModal|changeCatalog, func() {
-		if open.Peek() != a.catModalOpen {
-			open.Set(a.catModalOpen)
-		}
-		// The inputs outlive one open/close cycle. When the modal opens for a
-		// new (config, generation), re-seed them from the model's just-reset
-		// drafts so the previous config's search text, new-category name and
-		// inline rename/delete state never leak into the next one.
+		open.Set(a.catModalOpen)
 		if a.catModalOpen != seededOpen || a.catModalGen != seededGen {
 			seededOpen, seededGen = a.catModalOpen, a.catModalGen
 			if a.catModalOpen {
-				if search.Peek() != a.catSearchQuery {
-					search.Set(a.catSearchQuery)
-				}
-				if newName.Peek() != a.catNewName {
-					newName.Set(a.catNewName)
-				}
-				if renameOrig.Peek() != a.catRenameOrig {
-					renameOrig.Set(a.catRenameOrig)
-				}
-				if renameNew.Peek() != a.catRenameNew {
-					renameNew.Set(a.catRenameNew)
-				}
-				if modalErr.Peek() != a.catModalError {
-					modalErr.Set(a.catModalError)
-				}
+				search.Set(a.catSearchQuery)
+				newName.Set(a.catNewName)
+				renameOrig.Set(a.catRenameOrig)
+				renameNew.Set(a.catRenameNew)
+				modalErr.Set(a.catModalError)
 			}
-			if deleteConfirm.Peek() != "" {
-				deleteConfirm.Set("")
-			}
+			deleteConfirm.Set("")
 		}
 		rev.Update(func(v uint64) uint64 { return v + 1 })
 	})
-	cancelRename := func() {
-		renameOrig.Set("")
-		renameNew.Set("")
-		modalErr.Set("")
-	}
+	cancelRename := func() { renameOrig.Set(""); renameNew.Set(""); modalErr.Set("") }
 	closeModal := func() {
-		a.catModalOpen = false
-		a.catModalError = ""
-		a.catSearchQuery = ""
-		a.catNewName = ""
-		a.catRenameOrig = ""
-		a.catRenameNew = ""
+		a.catModalOpen, a.catModalError, a.catSearchQuery, a.catNewName, a.catRenameOrig, a.catRenameNew = false, "", "", "", "", ""
 		deleteConfirm.Set("")
 		cancelRename()
 		a.bumpCategoryModalGen()
 		a.publishUI(changeModal)
 	}
-	ui.Watch(search.Get, func(v, _ string) {
-		a.catSearchQuery = v
-		deleteConfirm.Set("")
-		cancelRename()
-	})
+	ui.Watch(search.Get, func(v, _ string) { a.catSearchQuery = v; deleteConfirm.Set(""); cancelRename() })
 	ui.Watch(newName.Get, func(v, _ string) { a.catNewName = v })
 	ui.Watch(renameOrig.Get, func(v, _ string) { a.catRenameOrig = v })
 	ui.Watch(renameNew.Get, func(v, _ string) { a.catRenameNew = v })
 	ui.Watch(modalErr.Get, func(v, _ string) { a.catModalError = v })
-	inlineActive := func() bool {
-		return deleteConfirm.Get() != "" || renameOrig.Get() != ""
-	}
-	// Escape is intercepted in the modal's own focus chain (see body.OnKey
-	// below), which runs before DialogBase's layer dismiss. A window-level
-	// shortcut cannot do it, and would swallow Escape while the modal is shut.
-	// renameGen ties a delayed rename completion to the draft that submitted
-	// it: a slow rename of row 1 must not close or clear row 2's active rename.
+	inlineActive := func() bool { return deleteConfirm.Get() != "" || renameOrig.Get() != "" }
 	renameGen := 0
 	lobeModalKeyed("modal-cat-manage", open, closeModal, func() {
 		body := ui.Column().Style(a3ModalWidth(w, 520), s.Gap(12))
-		// Escape priority: DialogBase's layer dismiss runs before window
-		// shortcuts, so the modal's own focus chain must see Escape first and
-		// cancel only the inline rename or delete-confirm, leaving the manager
-		// open. The search field consumes its own Escape when it has text.
 		body.OnKey(func(ev ui.KeyEvent) bool {
 			if ev.Key != ui.KeyEscape || ev.Mods != 0 || !inlineActive() {
 				return false
@@ -4899,32 +4411,20 @@ func (a *app) mountCategoryManageModal(w *windowSignals) {
 			cancelRename()
 			return true
 		})
-		// When clicking the trash icon unmounts it (or focus lands on modal
-		// background), e.focused becomes 0 and body.OnKey is skipped. An
-		// OverlayShortcut runs after focused OnKey (so non-empty search still
-		// clears first) and before DialogBase's escapeLayer.
 		ui.Show(inlineActive, func() {
-			ui.Box().Style(s.Position(s.Absolute)).PassThrough(true).
-				OverlayShortcut(0, ui.KeyEscape, func() {
-					deleteConfirm.Set("")
-					cancelRename()
-				})
+			ui.Box().Style(s.Position(s.Absolute)).PassThrough(true).OverlayShortcut(0, ui.KeyEscape, func() {
+				deleteConfirm.Set("")
+				cancelRename()
+			})
 		})
 		body.Children(func() {
 			lobeModalHeader(func() string { return a.locText("频道分类") }, nil, "cat-close", func() string { return a.locText("关闭") }, closeModal)
 			cfgNow := func() *model.Config { return a.findConfigByID(a.catModalCfgID) }
-			ui.Show(func() bool {
-				_ = rev.Get()
-				return cfgNow() != nil
-			}, func() {
+			ui.Show(func() bool { _ = rev.Get(); return cfgNow() != nil }, func() {
 				ui.Row().Style(s.Width(s.Fill), s.Align(s.Center), s.Gap(8)).Children(func() {
 					ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-						in := field.SearchBar(search, field.SearchBarProps{
-							PlaceholderText: tr("搜索分类"),
-							Variant:         field.InputOutlined,
-							Size:            theme.Small,
-						}).Label(tr("搜索分类"))
-						in.OnKey(func(ev ui.KeyEvent) bool {
+						field.SearchBar(search, field.SearchBarProps{PlaceholderText: tr("搜索分类"), Variant: field.InputOutlined, Size: theme.Small}).
+							Label(tr("搜索分类")).OnKey(func(ev ui.KeyEvent) bool {
 							if ev.Key == ui.KeyEscape && ev.Mods == 0 && search.Peek() != "" {
 								search.Set("")
 								return true
@@ -4943,22 +4443,14 @@ func (a *app) mountCategoryManageModal(w *windowSignals) {
 						}
 					})
 				})
-				ui.Show(func() bool {
-					_ = rev.Get()
-					cfg := cfgNow()
-					return cfg != nil && isConfigWritable(cfg)
-				}, func() {
+				ui.Show(func() bool { _ = rev.Get(); cfg := cfgNow(); return cfg != nil && isConfigWritable(cfg) }, func() {
 					addCategory := func() {
 						cfg := cfgNow()
 						if cfg == nil {
 							return
 						}
-						cfgID := cfg.ID
-						modalGen := a.catModalGen
+						cfgID, modalGen := cfg.ID, a.catModalGen
 						a.addCategoryToConfigAsync(cfg, newName.Peek(), func(err error) {
-							// A slow completion may land after the manager moved to
-							// another config or closed; its new-name and error
-							// feedback must not touch that other session.
 							if !a.categoryModalSessionActive(cfgID, modalGen) {
 								return
 							}
@@ -4975,44 +4467,33 @@ func (a *app) mountCategoryManageModal(w *windowSignals) {
 							in := lobeInput(newName, tr("新增频道分类名称"), nil, func() bool {
 								return modalErr.Get() != "" && renameOrig.Get() == "" && deleteConfirm.Get() == ""
 							})
-							in.OnChange(func() { modalErr.Set("") })
+							in.OnChange(func() { modalErr.Set("") }).OnSubmit(addCategory)
 							if renameOrig.Peek() == "" {
 								in.AutoFocus()
 							}
-							in.OnSubmit(addCategory)
 						})
 						action.Button(tr("新增分类"), action.ButtonProps{Variant: action.Primary, Size: theme.Middle}).OnClick(addCategory)
 					})
 				})
 				ui.Show(func() bool { return modalErr.Get() != "" }, func() {
-					ui.Text(func() string { return modalErr.Get() }).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-						return s.Of(s.FontSize(12), s.TextColor(tk.Error))
-					}))
+					ui.Text(modalErr.Get).Style(theme.Style(func(tk *theme.Tokens) s.Attr { return s.Of(s.FontSize(12), s.TextColor(tk.Error)) }))
 				})
-				// Only the list follows the search text and the catalog revision;
-				// the search and add inputs above are mounted once, so typing never
-				// steals their focus.
 				ui.Dynamic(func() {
 					_ = rev.Get()
 					cfg := cfgNow()
 					if cfg == nil {
 						return
 					}
-					writable := isConfigWritable(cfg)
-					cats := cfg.OrderedCategories()
-					counts := a.categoryChannelCounts(cfg)
+					writable, cats, counts := isConfigWritable(cfg), cfg.OrderedCategories(), a.categoryChannelCounts(cfg)
 					q := strings.TrimSpace(strings.ToLower(search.Get()))
 					filtered := make([]string, 0, len(cats))
 					for _, cat := range cats {
-						if q != "" && !strings.Contains(strings.ToLower(cat), q) {
-							continue
+						if q == "" || strings.Contains(strings.ToLower(cat), q) {
+							filtered = append(filtered, cat)
 						}
-						filtered = append(filtered, cat)
 					}
 					layout.Block(layout.BlockProps{Variant: layout.BlockOutlined}).Style(
-						s.Width(s.Fill),
-						theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadius) }),
-						s.Overflow(s.Clip),
+						s.Width(s.Fill), theme.Style(func(tk *theme.Tokens) s.Attr { return s.Radius(tk.BorderRadius) }), s.Overflow(s.Clip),
 					).Children(func() {
 						layout.ScrollArea(layout.ScrollAreaProps{}, func() {
 							ui.Column().Style(s.Width(s.Fill), s.Padding(6, 12), s.Gap(4)).Children(func() {
@@ -5023,10 +4504,7 @@ func (a *app) mountCategoryManageModal(w *windowSignals) {
 										}))
 									})
 								})
-								bannedSet := make(map[string]bool, len(cfg.BanCategoryList))
-								for _, b := range cfg.BanCategoryList {
-									bannedSet[b] = true
-								}
+								bannedSet := groupSet(cfg.BanCategoryList)
 								catIndex := make(map[string]int, len(cats))
 								for idx, cName := range cats {
 									if _, exists := catIndex[cName]; !exists {
@@ -5041,9 +4519,7 @@ func (a *app) mountCategoryManageModal(w *windowSignals) {
 											saveRename := func() {
 												submitted := cat
 												renameGen++
-												gen := renameGen
-												cfgID := cfg.ID
-												modalGen := a.catModalGen
+												gen, cfgID, modalGen := renameGen, cfg.ID, a.catModalGen
 												a.renameCategoryInConfigAsync(cfg, submitted, renameNew.Peek(), func(err error) {
 													if !a.categoryModalSessionActive(cfgID, modalGen) {
 														return
@@ -5052,9 +4528,6 @@ func (a *app) mountCategoryManageModal(w *windowSignals) {
 														modalErr.Set(categoryMutationErrorText(a.settings.language, err))
 														return
 													}
-													// Only the draft this completion owns clears: a
-													// rename that landed late for another row leaves
-													// the active draft alone.
 													if renameGen == gen && renameOrig.Peek() == submitted {
 														cancelRename()
 														deleteConfirm.Set("")
@@ -5063,9 +4536,8 @@ func (a *app) mountCategoryManageModal(w *windowSignals) {
 											}
 											ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 												in := lobeInput(renameNew, tr("分类名称"), nil, func() bool { return modalErr.Get() != "" })
-												in.OnChange(func() { modalErr.Set("") })
+												in.OnChange(func() { modalErr.Set("") }).OnSubmit(saveRename)
 												in.AutoFocus()
-												in.OnSubmit(saveRename)
 											})
 											action.Button(tr("保存"), action.ButtonProps{Variant: action.Primary, Size: theme.Middle}).OnClick(saveRename)
 											action.Button(tr("取消"), action.ButtonProps{Variant: action.Text, Size: theme.Middle}).OnClick(cancelRename)
@@ -5087,25 +4559,15 @@ func (a *app) mountCategoryManageModal(w *windowSignals) {
 												catIdx = -1
 											}
 											ui.Show(func() bool { return deleteConfirm.Get() != cat && len(cats) > 1 }, func() {
-												lobeActionIcon(lucide.Pin(), tr("置顶分类"), nil, func() bool { return catIdx <= 0 }, func() {
-													a.pinCategoryToTop(cfg, cat)
-												})
-												lobeActionIcon(lucide.ChevronUp(), tr("上移"), nil, func() bool { return q != "" || catIdx <= 0 }, func() {
-													a.moveCategoryOrder(cfg, cat, -1)
-												})
-												lobeActionIcon(lucide.ChevronDown(), tr("下移"), nil, func() bool {
-													return q != "" || catIdx < 0 || catIdx >= len(cats)-1
-												}, func() { a.moveCategoryOrder(cfg, cat, 1) })
+												lobeActionIcon(lucide.Pin(), tr("置顶分类"), nil, func() bool { return catIdx <= 0 }, func() { a.pinCategoryToTop(cfg, cat) })
+												lobeActionIcon(lucide.ChevronUp(), tr("上移"), nil, func() bool { return q != "" || catIdx <= 0 }, func() { a.moveCategoryOrder(cfg, cat, -1) })
+												lobeActionIcon(lucide.ChevronDown(), tr("下移"), nil, func() bool { return q != "" || catIdx < 0 || catIdx >= len(cats)-1 }, func() { a.moveCategoryOrder(cfg, cat, 1) })
 											})
 											if canEditCategory {
 												ui.Show(func() bool { return deleteConfirm.Get() == cat }, func() {
-													// Deleting a category reassigns its channels: a second,
-													// explicit click confirms it.
-													del := action.Button(tr("确认删除"), action.ButtonProps{Variant: action.Default, Size: theme.Small})
-													del.Style(theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Error) }))
-													del.OnClick(func() {
-														cfgID := cfg.ID
-														modalGen := a.catModalGen
+													action.Button(tr("确认删除"), action.ButtonProps{Variant: action.Default, Size: theme.Small}).
+														Style(theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Error) })).OnClick(func() {
+														cfgID, modalGen := cfg.ID, a.catModalGen
 														a.deleteCategoryInConfigAsync(cfg, cat, func(err error) {
 															if !a.categoryModalSessionActive(cfgID, modalGen) {
 																return
@@ -5118,12 +4580,8 @@ func (a *app) mountCategoryManageModal(w *windowSignals) {
 															modalErr.Set("")
 														})
 													})
-													cancelDel := action.Button(tr("取消"), action.ButtonProps{Variant: action.Text, Size: theme.Small})
-													cancelDel.AutoFocus()
-													cancelDel.OnClick(func() {
-														deleteConfirm.Set("")
-														modalErr.Set("")
-													})
+													action.Button(tr("取消"), action.ButtonProps{Variant: action.Text, Size: theme.Small}).
+														AutoFocus().OnClick(func() { deleteConfirm.Set(""); modalErr.Set("") })
 												}, func() {
 													lobeActionIcon(lucide.Pencil(), tr("重命名分类"), nil, nil, func() {
 														renameGen++
@@ -5132,14 +4590,9 @@ func (a *app) mountCategoryManageModal(w *windowSignals) {
 														modalErr.Set("")
 														deleteConfirm.Set("")
 													})
-													delBtn := action.ActionIcon(lucide.Trash2(), action.ActionIconProps{
-														Variant: action.ActionIconBorderless, BlockSize: 28, GlyphSize: 15,
-														Danger: true, TitleText: tr("删除分类"),
-													})
-													delBtn.OnClick(func() {
-														deleteConfirm.Set(cat)
-														modalErr.Set("")
-													})
+													action.ActionIcon(lucide.Trash2(), action.ActionIconProps{
+														Variant: action.ActionIconBorderless, BlockSize: 28, GlyphSize: 15, Danger: true, TitleText: tr("删除分类"),
+													}).OnClick(func() { deleteConfirm.Set(cat); modalErr.Set("") })
 												})
 											}
 											enabledSig := ui.NewSignal(enabled)
@@ -5147,13 +4600,8 @@ func (a *app) mountCategoryManageModal(w *windowSignals) {
 												_ = rev.Get()
 												cur := a.findConfigByID(a.catModalCfgID)
 												return cur != nil && !slices.Contains(cur.BanCategoryList, cat)
-											}, func(v, _ bool) {
-												if enabledSig.Peek() != v {
-													enabledSig.Set(v)
-												}
-											})
-											sw := choice.Switch(enabledSig, choice.SwitchProps{Size: theme.Small, Label: cat})
-											sw.OnChange(func() { a.toggleBanCategory(cfg, cat) })
+											}, func(v, _ bool) { enabledSig.Set(v) })
+											choice.Switch(enabledSig, choice.SwitchProps{Size: theme.Small, Label: cat}).OnChange(func() { a.toggleBanCategory(cfg, cat) })
 										})
 									})
 								})
@@ -5162,9 +4610,7 @@ func (a *app) mountCategoryManageModal(w *windowSignals) {
 					})
 				})
 			}, func() {
-				ui.Text(tr("目标配置不存在")).Style(theme.Style(func(tk *theme.Tokens) s.Attr {
-					return s.Of(s.FontSize(13), s.TextColor(tk.TextDescription))
-				}))
+				ui.Text(tr("目标配置不存在")).Style(theme.Style(func(tk *theme.Tokens) s.Attr { return s.Of(s.FontSize(13), s.TextColor(tk.TextDescription)) }))
 			})
 			ui.Row().Style(s.Width(s.Fill), s.Justify(s.End), s.Gap(8)).Children(func() {
 				action.Button(tr("关闭"), action.ButtonProps{Variant: action.Default}).OnClick(closeModal)
@@ -5375,21 +4821,52 @@ func (a *app) mountChannelDetailRows(w *windowSignals, tr func(string) func() st
 	_ = tr
 }
 
+func (a *app) finishBanCategoriesMutation(cfgID string, newRev int64, next []string, fresh *model.Config, err error, clearFilter func([]string) bool) {
+	if err != nil {
+		a.setNotice(a.locText("更新分类可见性失败：")+err.Error(), true)
+		return
+	}
+	cur := a.findConfigByID(cfgID)
+	if cur == nil {
+		return
+	}
+	if cur.Rev < newRev {
+		if fresh != nil {
+			fresh.Selected, fresh.Seq = cur.Selected, cur.Seq
+			*cur = *fresh
+			a.markConfigChannelsLoaded(cfgID)
+		} else {
+			if newRev != cur.Rev+1 {
+				cur.Channels = nil
+				delete(a.channelsLoaded, cfgID)
+			}
+			cur.BanCategoryList, cur.Rev = next, newRev
+		}
+		a.bumpConfigRev(cfgID)
+	}
+	if a.activeConfigID == cfgID && clearFilter(cur.BanCategoryList) {
+		a.selectedFilter = ""
+	}
+	a.publishUI(changeCatalog)
+}
+
+func toggleCategoryInSlice(list []string, cat string) []string {
+	next := slices.Clone(list)
+	if idx := slices.Index(next, cat); idx >= 0 {
+		return slices.Delete(next, idx, idx+1)
+	}
+	return append(next, cat)
+}
+
 func (a *app) toggleBanCategory(cfg *model.Config, cat string) {
 	if cfg == nil || cat == "" {
 		return
 	}
-	const errorPrefix = "更新分类可见性失败："
+	clearSel := func(banned []string) bool { return a.selectedFilter == cat && slices.Contains(banned, cat) }
 	if a.store == nil {
-		next := slices.Clone(cfg.BanCategoryList)
-		if idx := slices.Index(next, cat); idx >= 0 {
-			next = slices.Delete(next, idx, idx+1)
-		} else {
-			next = append(next, cat)
-		}
-		cfg.BanCategoryList = next
+		cfg.BanCategoryList = toggleCategoryInSlice(cfg.BanCategoryList, cat)
 		a.bumpConfigRev(cfg.ID)
-		if a.activeConfigID == cfg.ID && a.selectedFilter == cat && slices.Contains(next, cat) {
+		if a.activeConfigID == cfg.ID && clearSel(cfg.BanCategoryList) {
 			a.selectedFilter = ""
 		}
 		a.publishUI(changeCatalog)
@@ -5399,69 +4876,29 @@ func (a *app) toggleBanCategory(cfg *model.Config, cat string) {
 		a.noticeChannelStoreWriteRefusal(&storeRestorePendingError{message: a.locText("正在导入...")})
 		return
 	}
-	cfgID := cfg.ID
-	wasHydrated := a.channelsLoaded[cfgID]
+	cfgID, wasHydrated := cfg.ID, a.channelsLoaded[cfg.ID]
 	a.runSerializedStoreMutation(func(st *store.Store) func() {
-		var (
-			next   []string
-			newRev int64
-			fresh  *model.Config
-			err    error
-		)
-		base, getErr := st.GetConfig(cfgID)
-		if getErr != nil {
-			err = getErr
-		} else {
+		var next []string
+		var newRev int64
+		var fresh *model.Config
+		base, err := st.GetConfig(cfgID)
+		if err == nil {
 			base.NormalizeDefaults()
-			next = slices.Clone(base.BanCategoryList)
-			if idx := slices.Index(next, cat); idx >= 0 {
-				next = slices.Delete(next, idx, idx+1)
-			} else {
-				next = append(next, cat)
-			}
+			next = toggleCategoryInSlice(base.BanCategoryList, cat)
 			newRev, err = st.UpdateConfigBanCategories(cfgID, next)
-			if err == nil && wasHydrated && newRev != base.Rev+1 {
-				if reloaded, rErr := st.GetConfig(cfgID); rErr == nil {
-					reloaded.NormalizeDefaults()
-					fresh = reloaded
-				}
-			} else if err == nil && wasHydrated {
-				base.BanCategoryList = next
-				base.Rev = newRev
-				fresh = base
-			}
-		}
-		return func() {
-			if err != nil {
-				a.setNotice(a.locText(errorPrefix)+err.Error(), true)
-				return
-			}
-			cur := a.findConfigByID(cfgID)
-			if cur == nil {
-				return
-			}
-			if cur.Rev < newRev {
-				if fresh != nil {
-					fresh.Selected = cur.Selected
-					fresh.Seq = cur.Seq
-					*cur = *fresh
-					a.markConfigChannelsLoaded(cfgID)
-				} else if newRev != cur.Rev+1 {
-					cur.BanCategoryList = next
-					cur.Rev = newRev
-					cur.Channels = nil
-					delete(a.channelsLoaded, cfgID)
+			if err == nil && wasHydrated {
+				if newRev != base.Rev+1 {
+					if reloaded, rErr := st.GetConfig(cfgID); rErr == nil {
+						reloaded.NormalizeDefaults()
+						fresh = reloaded
+					}
 				} else {
-					cur.BanCategoryList = next
-					cur.Rev = newRev
+					base.BanCategoryList, base.Rev = next, newRev
+					fresh = base
 				}
-				a.bumpConfigRev(cfgID)
 			}
-			if a.activeConfigID == cfgID && a.selectedFilter == cat && slices.Contains(cur.BanCategoryList, cat) {
-				a.selectedFilter = ""
-			}
-			a.publishUI(changeCatalog)
 		}
+		return func() { a.finishBanCategoriesMutation(cfgID, newRev, next, fresh, err, clearSel) }
 	})
 }
 
@@ -5679,7 +5116,7 @@ func (a *app) setAllCategoriesBanned(cfg *model.Config, banAll bool) {
 	if cfg == nil {
 		return
 	}
-	const errorPrefix = "更新分类可见性失败："
+	clearSel := func([]string) bool { return banAll }
 	if a.store == nil {
 		var next []string
 		if banAll {
@@ -5701,9 +5138,7 @@ func (a *app) setAllCategoriesBanned(cfg *model.Config, banAll bool) {
 		a.noticeChannelStoreWriteRefusal(&storeRestorePendingError{message: a.locText("正在导入...")})
 		return
 	}
-	cfgID := cfg.ID
-	prevRev := cfg.Rev
-	wasHydrated := a.channelsLoaded[cfgID]
+	cfgID, prevRev, wasHydrated := cfg.ID, cfg.Rev, a.channelsLoaded[cfg.ID]
 	a.runSerializedStoreMutation(func(st *store.Store) func() {
 		newRev, next, err := st.SetAllCategoriesBanned(cfgID, banAll)
 		var fresh *model.Config
@@ -5713,38 +5148,7 @@ func (a *app) setAllCategoriesBanned(cfg *model.Config, banAll bool) {
 				fresh = reloaded
 			}
 		}
-		return func() {
-			if err != nil {
-				a.setNotice(a.locText(errorPrefix)+err.Error(), true)
-				return
-			}
-			cur := a.findConfigByID(cfgID)
-			if cur == nil {
-				return
-			}
-			if cur.Rev < newRev {
-				if fresh != nil {
-					fresh.Selected = cur.Selected
-					fresh.Seq = cur.Seq
-					*cur = *fresh
-					a.markConfigChannelsLoaded(cfgID)
-				} else if newRev != cur.Rev+1 {
-					cur.BanCategoryList = next
-					cur.Rev = newRev
-					// Same rule as toggleBanCategory: stale channels must not carry a current rev.
-					cur.Channels = nil
-					delete(a.channelsLoaded, cfgID)
-				} else {
-					cur.BanCategoryList = next
-					cur.Rev = newRev
-				}
-				a.bumpConfigRev(cfgID)
-			}
-			if a.activeConfigID == cfgID && banAll {
-				a.selectedFilter = ""
-			}
-			a.publishUI(changeCatalog)
-		}
+		return func() { a.finishBanCategoriesMutation(cfgID, newRev, next, fresh, err, clearSel) }
 	})
 }
 
@@ -6168,78 +5572,82 @@ func categoryConfigHas(cfg *model.Config, cat string) bool {
 	return false
 }
 
-func (a *app) renameCategoryInConfig(cfg *model.Config, oldName, newName string) error {
+const categoryRenameReadOnly = "仅本地配置和空白配置支持重命名分类"
+
+func prepareCategoryRename(cfg *model.Config, oldName, newName string) (string, bool, error) {
 	newName = strings.TrimSpace(newName)
 	if cfg == nil || oldName == "" {
-		// Nothing named: the historical no-op contract the deeplink tests rely on.
-		return nil
+		return newName, true, nil
 	}
 	if newName == "" {
-		return ErrCategoryEmptyName
+		return "", false, ErrCategoryEmptyName
 	}
 	if err := validateNewCategoryName(newName); err != nil {
-		return err
+		return "", false, err
 	}
 	if oldName == newName {
-		return nil
+		return newName, true, nil
 	}
 	if oldName == model.FilterAllChannels || oldName == model.DefaultUncategorizedGroup {
-		return &ChannelCategoryMutationError{Kind: CategoryErrProtected, Category: oldName}
+		return "", false, &ChannelCategoryMutationError{Kind: CategoryErrProtected, Category: oldName}
 	}
 	if !isConfigWritable(cfg) {
-		return errors.New("仅本地配置和空白配置支持重命名分类")
+		return "", false, errors.New(categoryRenameReadOnly)
+	}
+	return newName, false, nil
+}
+
+func applyCategoryRename(cp *model.Config, oldName, newName string) error {
+	if !categoryConfigHas(cp, oldName) {
+		return &ChannelCategoryMutationError{Kind: CategoryErrNotFound, Category: oldName}
+	}
+	if categoryConfigHas(cp, newName) {
+		return &ChannelCategoryMutationError{Kind: CategoryErrDuplicateName, Category: newName}
+	}
+	for i := range cp.Channels {
+		if cp.Channels[i].Group() == oldName {
+			cp.Channels[i][model.KeyGroupTitle] = newName
+		}
+	}
+	for i, cat := range cp.CategoryList {
+		if cat == oldName {
+			cp.CategoryList[i] = newName
+		}
+	}
+	for i, cat := range cp.BanCategoryList {
+		if cat == oldName {
+			cp.BanCategoryList[i] = newName
+		}
+	}
+	cp.CategoryList = model.MergeCategoriesPreservingExisting(cp.CategoryList, cp.Channels)
+	if len(cp.CategoryMap) > 0 {
+		nextMap := maps.Clone(cp.CategoryMap)
+		delete(nextMap, oldName)
+		delete(nextMap, newName)
+		if rank, ok := cp.CategoryMap[oldName]; ok {
+			nextMap[newName] = rank
+		}
+		if len(nextMap) == 0 {
+			nextMap = nil
+		}
+		cp.CategoryMap = nextMap
+	}
+	cp.NormalizeDefaults()
+	return nil
+}
+
+func (a *app) renameCategoryInConfig(cfg *model.Config, oldName, newName string) error {
+	trimmed, noop, err := prepareCategoryRename(cfg, oldName, newName)
+	if err != nil || noop {
+		return err
 	}
 	if err := a.commitConfigMutationCAS(cfg, func(cp *model.Config) error {
-		if !categoryConfigHas(cp, oldName) {
-			return &ChannelCategoryMutationError{Kind: CategoryErrNotFound, Category: oldName}
-		}
-		if categoryConfigHas(cp, newName) {
-			return &ChannelCategoryMutationError{Kind: CategoryErrDuplicateName, Category: newName}
-		}
-		for i := range cp.Channels {
-			if cp.Channels[i].Group() == oldName {
-				cp.Channels[i][model.KeyGroupTitle] = newName
-			}
-		}
-		for i, cat := range cp.CategoryList {
-			if cat == oldName {
-				cp.CategoryList[i] = newName
-			}
-		}
-		for i, cat := range cp.BanCategoryList {
-			if cat == oldName {
-				cp.BanCategoryList[i] = newName
-			}
-		}
-		// categoryConfigHas also matches a category that only exists on channels, so a rename
-		// of such a group must publish the new name here: NormalizeDefaults only extracts
-		// categories when the list is empty, leaving the renamed group out of the toolbar
-		// filter, the category manager and 全部禁用.
-		cp.CategoryList = model.MergeCategoriesPreservingExisting(cp.CategoryList, cp.Channels)
-		if len(cp.CategoryMap) > 0 {
-			nextMap := make(map[string]int, len(cp.CategoryMap))
-			for k, v := range cp.CategoryMap {
-				if k == oldName || k == newName {
-					continue
-				}
-				nextMap[k] = v
-			}
-			if rank, ok := cp.CategoryMap[oldName]; ok {
-				nextMap[newName] = rank
-			}
-			if len(nextMap) == 0 {
-				cp.CategoryMap = nil
-			} else {
-				cp.CategoryMap = nextMap
-			}
-		}
-		cp.NormalizeDefaults()
-		return nil
+		return applyCategoryRename(cp, oldName, trimmed)
 	}); err != nil {
 		return err
 	}
 	if a.activeConfigID == cfg.ID && a.selectedFilter == oldName {
-		a.selectedFilter = newName
+		a.selectedFilter = trimmed
 	}
 	return nil
 }
@@ -6353,85 +5761,19 @@ func (a *app) addCategoryToConfigAsync(cfg *model.Config, name string, onDone fu
 }
 
 func (a *app) renameCategoryInConfigAsync(cfg *model.Config, oldName, newName string, onDone func(error)) {
-	newName = strings.TrimSpace(newName)
-	if cfg == nil || oldName == "" {
-		if onDone != nil {
-			onDone(nil)
-		}
-		return
-	}
-	if newName == "" {
-		if onDone != nil {
-			onDone(ErrCategoryEmptyName)
-		}
-		return
-	}
-	if err := validateNewCategoryName(newName); err != nil {
+	trimmed, noop, err := prepareCategoryRename(cfg, oldName, newName)
+	if err != nil || noop {
 		if onDone != nil {
 			onDone(err)
 		}
 		return
 	}
-	if oldName == newName {
-		if onDone != nil {
-			onDone(nil)
-		}
-		return
-	}
-	if oldName == model.FilterAllChannels || oldName == model.DefaultUncategorizedGroup {
-		if onDone != nil {
-			onDone(&ChannelCategoryMutationError{Kind: CategoryErrProtected, Category: oldName})
-		}
-		return
-	}
-	const readOnly = "仅本地配置和空白配置支持重命名分类"
-	if !isConfigWritable(cfg) {
-		if onDone != nil {
-			onDone(errors.New(readOnly))
-		}
-		return
-	}
 	cfgID := cfg.ID
-	a.commitCategoryMutationCASAsync(cfg, readOnly, func(cp *model.Config) error {
-		if !categoryConfigHas(cp, oldName) {
-			return &ChannelCategoryMutationError{Kind: CategoryErrNotFound, Category: oldName}
-		}
-		if categoryConfigHas(cp, newName) {
-			return &ChannelCategoryMutationError{Kind: CategoryErrDuplicateName, Category: newName}
-		}
-		for i := range cp.Channels {
-			if cp.Channels[i].Group() == oldName {
-				cp.Channels[i][model.KeyGroupTitle] = newName
-			}
-		}
-		for i, cat := range cp.CategoryList {
-			if cat == oldName {
-				cp.CategoryList[i] = newName
-			}
-		}
-		for i, cat := range cp.BanCategoryList {
-			if cat == oldName {
-				cp.BanCategoryList[i] = newName
-			}
-		}
-		cp.CategoryList = model.MergeCategoriesPreservingExisting(cp.CategoryList, cp.Channels)
-		if len(cp.CategoryMap) > 0 {
-			nextMap := maps.Clone(cp.CategoryMap)
-			delete(nextMap, oldName)
-			delete(nextMap, newName)
-			if rank, ok := cp.CategoryMap[oldName]; ok {
-				nextMap[newName] = rank
-			}
-			if len(nextMap) == 0 {
-				nextMap = nil
-			}
-			cp.CategoryMap = nextMap
-		}
-		cp.NormalizeDefaults()
-		return nil
+	a.commitCategoryMutationCASAsync(cfg, categoryRenameReadOnly, func(cp *model.Config) error {
+		return applyCategoryRename(cp, oldName, trimmed)
 	}, func(err error) {
 		if err == nil && a.activeConfigID == cfgID && a.selectedFilter == oldName {
-			a.selectedFilter = newName
+			a.selectedFilter = trimmed
 		}
 		if onDone != nil {
 			onDone(err)

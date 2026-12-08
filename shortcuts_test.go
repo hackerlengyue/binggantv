@@ -1483,8 +1483,8 @@ func TestShortcutLoadResolvesDefaultAliasCollisions(t *testing.T) {
 	if got := winReg.BindingFor("main.refresh"); got != (ShortcutBinding{Mods: ui.Cmd, Key: ui.KeyR}) {
 		t.Fatalf("Windows/Linux main.refresh = %#v, want the Cmd+R default", got)
 	}
-	if encoded, err := winReg.MarshalOverrides(); err != nil || encoded != "" {
-		t.Fatalf("Windows/Linux MarshalOverrides = %q, %v; want empty", encoded, err)
+	if encoded, err := winReg.MarshalOverrides(); err != nil || encoded != `{"main.focus_search":"ctrl+r"}` {
+		t.Fatalf("Windows/Linux MarshalOverrides = %q, %v; want preserved cross-OS ctrl+r", encoded, err)
 	}
 
 	// Two overrides fighting for one new chord keep only one winner; the loser
@@ -1760,5 +1760,179 @@ func TestSettingsResetDismissesShortcutRecorder(t *testing.T) {
 	view.Key(0, ui.KeyEscape)
 	if a.resetConfirmOpen {
 		t.Fatal("Escape did not dismiss the confirmation")
+	}
+}
+
+// TestShortcutCrossOSCollidingOverridePreservedAcrossUnrelatedEdit reproduces CE#1:
+// On macOS, Focus Search is bound to Ctrl+R while Refresh stays on Cmd+R.
+// Restoring that backup on Windows/Linux (where Ctrl aliases Cmd), editing an
+// unrelated shortcut (player.toggle_hud), and restoring back on macOS must
+// preserve Ctrl+R on Focus Search, while an explicit local edit to Focus Search
+// properly replaces it.
+func TestShortcutCrossOSCollidingOverridePreservedAcrossUnrelatedEdit(t *testing.T) {
+	if ui.Cmd == ui.Ctrl {
+		t.Skip("Cmd and Ctrl share a modifier bit on this host; darwin check requires distinct bits")
+	}
+	origOS := shortcutRuntimeOS
+	t.Cleanup(func() { shortcutRuntimeOS = origOS })
+
+	// 1. macOS user binds Focus Search to Ctrl+R (Refresh remains default Cmd+R).
+	shortcutRuntimeOS = func() string { return "darwin" }
+	macSrcDB, err := store.Open(filepath.Join(t.TempDir(), "mac_src.db"))
+	if err != nil {
+		t.Fatalf("store.Open mac_src: %v", err)
+	}
+	t.Cleanup(func() { _ = macSrcDB.Close() })
+	macApp := newAppWithStore(macSrcDB)
+	if !macApp.applyCapturedShortcut("main.focus_search", ShortcutBinding{Mods: ui.Ctrl, Key: ui.KeyR}) {
+		t.Fatal("macOS applyCapturedShortcut(main.focus_search, Ctrl+R) failed")
+	}
+	macBackup1, err := macSrcDB.ExportBackup()
+	if err != nil {
+		t.Fatalf("macSrcDB.ExportBackup: %v", err)
+	}
+
+	// 2. Restore backup on Windows, change unrelated player.toggle_hud to F9, export backup.
+	shortcutRuntimeOS = func() string { return "windows" }
+	winDB, err := store.Open(filepath.Join(t.TempDir(), "win.db"))
+	if err != nil {
+		t.Fatalf("store.Open win: %v", err)
+	}
+	t.Cleanup(func() { _ = winDB.Close() })
+	if _, err := winDB.ImportBackup(macBackup1, store.BackupRestoreReplace); err != nil {
+		t.Fatalf("winDB.ImportBackup: %v", err)
+	}
+	winApp := newAppWithStore(winDB)
+	// Locally on Windows, Refresh holds Cmd/Ctrl+R and Focus Search falls back to Cmd/Ctrl+F.
+	if got := shortcutBindingTokenForOS("windows", winApp.shortcutReg().BindingFor("main.focus_search")); got != "cmd+f" {
+		t.Fatalf("Windows effective main.focus_search = %q, want cmd+f", got)
+	}
+	assertNoDuplicateActiveChords(t, "windows", winApp.shortcutReg())
+
+	if !winApp.applyCapturedShortcut("player.toggle_hud", ShortcutBinding{Key: ui.KeyF9}) {
+		t.Fatal("Windows applyCapturedShortcut(player.toggle_hud, F9) failed")
+	}
+	winBackup, err := winDB.ExportBackup()
+	if err != nil {
+		t.Fatalf("winDB.ExportBackup: %v", err)
+	}
+
+	// 3. Restore Windows backup back on macOS: Focus Search must still be Ctrl+R and HUD must be F9.
+	shortcutRuntimeOS = func() string { return "darwin" }
+	macDstDB, err := store.Open(filepath.Join(t.TempDir(), "mac_dst.db"))
+	if err != nil {
+		t.Fatalf("store.Open mac_dst: %v", err)
+	}
+	t.Cleanup(func() { _ = macDstDB.Close() })
+	if _, err := macDstDB.ImportBackup(winBackup, store.BackupRestoreReplace); err != nil {
+		t.Fatalf("macDstDB.ImportBackup: %v", err)
+	}
+	macRestored := newAppWithStore(macDstDB)
+	if got := shortcutBindingTokenForOS("darwin", macRestored.shortcutReg().BindingFor("main.focus_search")); got != "ctrl+r" {
+		t.Fatalf("CE#1: macOS restored main.focus_search = %q, want ctrl+r", got)
+	}
+	if got := shortcutBindingTokenForOS("darwin", macRestored.shortcutReg().BindingFor("main.refresh")); got != "cmd+r" {
+		t.Fatalf("macOS restored main.refresh = %q, want cmd+r", got)
+	}
+	if got := shortcutBindingTokenForOS("darwin", macRestored.shortcutReg().BindingFor("player.toggle_hud")); got != "f9" {
+		t.Fatalf("macOS restored player.toggle_hud = %q, want f9", got)
+	}
+
+	// 4. Explicit local edit to Focus Search on Windows properly replaces preserved Ctrl+R.
+	shortcutRuntimeOS = func() string { return "windows" }
+	if !winApp.applyCapturedShortcut("main.focus_search", ShortcutBinding{Mods: ui.Alt, Key: ui.KeyF}) {
+		t.Fatal("Windows explicit edit main.focus_search -> Alt+F failed")
+	}
+	winEditedBackup, err := winDB.ExportBackup()
+	if err != nil {
+		t.Fatalf("winDB.ExportBackup after explicit edit: %v", err)
+	}
+	shortcutRuntimeOS = func() string { return "darwin" }
+	if _, err := macDstDB.ImportBackup(winEditedBackup, store.BackupRestoreReplace); err != nil {
+		t.Fatalf("macDstDB.ImportBackup after explicit edit: %v", err)
+	}
+	macAfterEdit := newAppWithStore(macDstDB)
+	if got := shortcutBindingTokenForOS("darwin", macAfterEdit.shortcutReg().BindingFor("main.focus_search")); got != "alt+f" {
+		t.Fatalf("macOS main.focus_search after explicit Windows edit = %q, want alt+f", got)
+	}
+}
+
+// TestShortcutPersistenceFailureRollsBackRegistry reproduces CE#2:
+// When SQLite fails to write shortcuts_v1, applyCapturedShortcut (and replace /
+// reset / unbind mutations) must return false, roll back the in-memory registry
+// to the prior binding, set a non-empty shortcutError, and not advance shortcutEpoch.
+func TestShortcutPersistenceFailureRollsBackRegistry(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "shortcuts_fail.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	a := newAppWithStore(st)
+	// Seed one valid persisted binding first so rollback from non-default state is tested too.
+	if !a.applyCapturedShortcut("player.toggle_mute", ShortcutBinding{Key: ui.KeyF8}) {
+		t.Fatal("initial applyCapturedShortcut(player.toggle_mute, F8) failed")
+	}
+	priorHUD := a.shortcutReg().BindingFor("player.toggle_hud")
+	priorEpoch := a.shortcutEpoch
+
+	// Close the underlying store to inject a deterministic SQLite write failure.
+	if err := st.Close(); err != nil {
+		t.Fatalf("st.Close: %v", err)
+	}
+
+	a.startShortcutRecording("player.toggle_hud")
+	epochBeforeCapture := a.shortcutEpoch
+	if ok := a.applyCapturedShortcut("player.toggle_hud", ShortcutBinding{Key: ui.KeyF9}); ok {
+		t.Fatal("CE#2: applyCapturedShortcut succeeded despite closed SQLite store")
+	}
+	if got := a.shortcutReg().BindingFor("player.toggle_hud"); got != priorHUD {
+		t.Fatalf("CE#2: player.toggle_hud not rolled back after persistence failure: got %q, want %q", got.String(), priorHUD.String())
+	}
+	if a.shortcutError == "" {
+		t.Fatal("CE#2: expected non-empty a.shortcutError on persistence failure")
+	}
+	if a.shortcutRecordingID != "" {
+		t.Fatalf("expected recording to end on persistence failure, got %q", a.shortcutRecordingID)
+	}
+	if a.shortcutEpoch != epochBeforeCapture || a.shortcutEpoch < priorEpoch {
+		t.Fatalf("CE#2: shortcutEpoch advanced on failed commit: before=%d after=%d", epochBeforeCapture, a.shortcutEpoch)
+	}
+
+	// Conflict replace, unbind, resetAction, and resetAll must also roll back on write failure.
+	a.shortcutError = ""
+	a.shortcutConflict = &ShortcutConflictError{
+		Scope:            ScopePlayer,
+		Binding:          ShortcutBinding{Key: ui.KeyF8},
+		ExistingActionID: "player.toggle_mute",
+	}
+	a.shortcutConflictActionID = "player.toggle_hud"
+	if ok := a.confirmReplaceShortcutConflict(); ok {
+		t.Fatal("confirmReplaceShortcutConflict succeeded despite closed SQLite store")
+	}
+	if got := a.shortcutReg().BindingFor("player.toggle_mute"); got != (ShortcutBinding{Key: ui.KeyF8}) {
+		t.Fatalf("player.toggle_mute lost binding after failed conflict replace: got %q", got.String())
+	}
+	if got := a.shortcutReg().BindingFor("player.toggle_hud"); got != priorHUD {
+		t.Fatalf("player.toggle_hud mutated after failed conflict replace: got %q", got.String())
+	}
+	if a.shortcutError == "" {
+		t.Fatal("expected shortcutError after failed confirmReplaceShortcutConflict")
+	}
+
+	a.shortcutError = ""
+	a.resetShortcutAction("player.toggle_mute")
+	if got := a.shortcutReg().BindingFor("player.toggle_mute"); got != (ShortcutBinding{Key: ui.KeyF8}) {
+		t.Fatalf("player.toggle_mute mutated after failed resetShortcutAction: got %q", got.String())
+	}
+	if a.shortcutError == "" {
+		t.Fatal("expected shortcutError after failed resetShortcutAction")
+	}
+
+	a.shortcutError = ""
+	a.resetAllShortcuts()
+	if got := a.shortcutReg().BindingFor("player.toggle_mute"); got != (ShortcutBinding{Key: ui.KeyF8}) {
+		t.Fatalf("player.toggle_mute mutated after failed resetAllShortcuts: got %q", got.String())
+	}
+	if a.shortcutError == "" {
+		t.Fatal("expected shortcutError after failed resetAllShortcuts")
 	}
 }

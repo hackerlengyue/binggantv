@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -3398,4 +3400,118 @@ func mountSettingsWebDAVPane(a *app) {
 func newSettingsWebDAVTester(t *testing.T, a *app, width, height float32) *ui.Tester {
 	t.Helper()
 	return newUITester(t, func() { mountSettingsWebDAVPane(a) }, width, height)
+}
+
+// TestSettingsProxyEditConcurrentDeleteDoesNotResurrect reproduces CE#3:
+// Opening Edit on a named proxy while an async DeleteUserProxyWithRevs commits
+// between saveUserProxyForm's ListUserProxies check and its write transaction
+// must never resurrect the deleted proxy in SQLite and must close the sheet cleanly.
+func TestSettingsProxyEditConcurrentDeleteDoesNotResurrect(t *testing.T) {
+	st := openMemoryStore(t)
+	a := newAppWithStore(st)
+	a.settings.language = "简体中文"
+	a.settingsCategoryID = "advanced"
+
+	saved, err := st.SaveUserProxy(model.UserProxy{
+		Name: "东京节点",
+		Type: "SOCKS5",
+		Host: "127.0.0.1",
+		Port: "1080",
+	})
+	if err != nil {
+		t.Fatalf("SaveUserProxy: %v", err)
+	}
+	a.userProxies = []model.UserProxy{saved}
+
+	tt := newUITester(t, a.settingsWindowView, 1080, 2400)
+	tt.Frame()
+
+	// Open the Edit sheet for the named proxy while the row is still visible.
+	if err := tt.Click("编辑"); err != nil {
+		t.Fatalf("Click 编辑: %v", err)
+	}
+	tt.Frame()
+	if a.settingsSubSheet != "proxy" || a.proxyEditID != saved.ID {
+		t.Fatalf("expected proxy edit sheet open for %q, got subSheet=%q editID=%q", saved.ID, a.settingsSubSheet, a.proxyEditID)
+	}
+
+	// Simulate the user modifying the port in the open Edit sheet while the async
+	// deletion commits right between ListUserProxies() and the write transaction.
+	a.proxyFormPort = "1081"
+	a.testBeforeStoreWrite = func() {
+		if _, delErr := st.DeleteUserProxyWithRevs(saved.ID); delErr != nil {
+			t.Errorf("DeleteUserProxyWithRevs: %v", delErr)
+		}
+	}
+	t.Cleanup(func() { a.testBeforeStoreWrite = nil })
+
+	a.saveUserProxyForm()
+	tt.Frame()
+
+	rows, err := st.ListUserProxies()
+	if err != nil {
+		t.Fatalf("ListUserProxies: %v", err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("CE#3: stale proxy editor resurrected deleted proxy in SQLite: %+v", rows)
+	}
+	if len(a.userProxies) != 0 {
+		t.Fatalf("CE#3: in-memory userProxies not refreshed after concurrent delete: %+v", a.userProxies)
+	}
+	if a.settingsSubSheet != "" || a.proxyEditID != "" {
+		t.Fatalf("CE#3: proxy sheet did not close cleanly: subSheet=%q editID=%q", a.settingsSubSheet, a.proxyEditID)
+	}
+	if a.proxyFormErr != "" {
+		t.Fatalf("expected clean close without form error, got %q", a.proxyFormErr)
+	}
+	for _, toast := range a.pendingToasts {
+		if strings.Contains(toast.Title, "已保存命名代理") {
+			t.Fatalf("CE#3: falsely reported saved notice %q for deleted proxy", toast.Title)
+		}
+	}
+	for _, txt := range tt.Texts() {
+		if strings.Contains(txt, "已保存命名代理") {
+			t.Fatalf("CE#3: falsely rendered saved notice %q for deleted proxy", txt)
+		}
+	}
+}
+
+func BenchmarkSettingsNamedProxyBadgeUpdate(b *testing.B) {
+	a := newApp()
+	a.settings.language = "简体中文"
+	a.settingsCategoryID = "advanced"
+	proxies := make([]model.UserProxy, 40)
+	for i := range proxies {
+		proxies[i] = model.UserProxy{
+			ID:   fmt.Sprintf("proxy-%02d", i),
+			Name: fmt.Sprintf("Proxy Node %02d", i),
+			Type: "SOCKS5",
+			Host: "127.0.0.1",
+			Port: strconv.Itoa(1080 + i),
+			Seq:  int64(i),
+		}
+	}
+	a.userProxies = proxies
+	a.proxyTestResults = make(map[string]string, len(proxies))
+	a.proxyTestErrors = make(map[string]bool, len(proxies))
+	a.proxyTesting = make(map[string]bool, len(proxies))
+
+	tt := newUITester(b, a.settingsWindowView, 1080, 2600)
+	tt.Frame()
+
+	targetID := proxies[len(proxies)/2].ID
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if i%2 == 0 {
+			a.proxyTesting[targetID] = false
+			a.proxyTestErrors[targetID] = false
+			a.proxyTestResults[targetID] = "42 ms"
+		} else {
+			a.proxyTesting[targetID] = true
+			a.proxyTestResults[targetID] = "测速中..."
+		}
+		a.publishUI(changeSettings)
+		tt.Frame()
+	}
 }
