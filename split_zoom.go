@@ -65,6 +65,7 @@ func (a *app) enterSplitZoom(s *splitWindowState, idx int) bool {
 	}
 	a.applySplitAudioFocus()
 	a.resumeSplitSlotsAfterSuspend()
+	a.syncDesktopDisplayAwake()
 	a.publishUI(changeSplitLayout | changeSplitTiles)
 	return true
 }
@@ -107,6 +108,7 @@ func (a *app) exitSplitZoom(s *splitWindowState) bool {
 		a.muteMainPlayerForSplit()
 	}
 	a.applySplitAudioFocus()
+	a.syncDesktopDisplayAwake()
 	a.publishUI(changeSplitLayout | changeSplitTiles)
 	return true
 }

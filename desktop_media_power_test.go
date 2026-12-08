@@ -748,3 +748,98 @@ func TestDesktopMediaPowerAppHideAndScreenLockOverrideNativePiP(t *testing.T) {
 		t.Fatal("shutdown retained an app visibility callback or wake assertion")
 	}
 }
+
+func TestDesktopMediaPowerSplitHiddenTileWakeAssertion(t *testing.T) {
+	a := &app{settings: uiSettings{language: "简体中文"}}
+	system := &systemOnlyTestPower{desktopMediaPowerTestSystem: desktopMediaPowerTestSystem{t: t}, allowDisplay: true}
+	hooks := system.hooks()
+	hooks.power = system
+	hooks.splitHidden = func() bool { return false }
+	stop := a.initDesktopMediaAndPowerWithHooks(hooks, func(fn func()) { fn() })
+	defer stop()
+
+	st := a.splitState()
+	st.layoutMode = splitLayout2x1
+	st.windowGen = 1
+	st.pauseOthersOnZoom = false
+	st.activeSlot = 0
+
+	chA := splitZoomVODChannel("VOD A", 1)
+	chB := model.Channel{model.KeyName: "Live B", model.KeyURL: "https://example.test/live.m3u8"}
+	surfA := newFakeNativePlayerSurface(backendKindAppleplayer)
+	surfB := newFakeNativePlayerSurface(backendKindAppleplayer)
+
+	st.slots[0] = splitSlot{
+		channel:    &chA,
+		startID:    10,
+		nativeSurf: surfA,
+		nativeHLS:  nativeHLSFinite,
+		nativeSnap: player.BackendSnapshot{State: "playing", DurationSec: 60, PositionSec: 10},
+	}
+	st.slots[1] = splitSlot{
+		channel:    &chB,
+		startID:    20,
+		nativeSurf: surfB,
+		nativeHLS:  nativeHLSLive,
+		nativeSnap: player.BackendSnapshot{State: "playing"},
+	}
+
+	if !a.enterSplitZoom(st, 0) {
+		t.Fatal("enterSplitZoom(0) failed")
+	}
+	st.globalMuted = true
+	a.syncDesktopDisplayAwake()
+	if keep, display := a.desktopWakeRequirement(a.desktopMediaPower()); !keep || !display {
+		t.Fatalf("zoomed playing tile A: wake = (%t, %t), want (true, true)", keep, display)
+	}
+	if system.displayAwake != 1 || system.awake != 0 {
+		t.Fatalf("zoomed playing tile A: assertions display=%d system=%d, want 1, 0", system.displayAwake, system.awake)
+	}
+
+	// Tile A reaches finite EOF while zoomed and muted; tile B stays playing behind it.
+	a.applySplitNativeSnapshot(10, 1, surfA, player.BackendSnapshot{State: "ended", DurationSec: 60, PositionSec: 60})
+	if keep, display := a.desktopWakeRequirement(a.desktopMediaPower()); !keep || display {
+		t.Fatalf("zoomed ended tile A with hidden playing tile B: wake = (%t, %t), want (true, false)", keep, display)
+	}
+	if system.displayAwake != 0 || system.awake != 1 {
+		t.Fatalf("zoomed ended tile A: assertions display=%d system=%d, want 0, 1", system.displayAwake, system.awake)
+	}
+
+	// Exiting zoom makes live tile B visible again -> immediately restore display wake.
+	if !a.exitSplitZoom(st) {
+		t.Fatal("exitSplitZoom failed")
+	}
+	if keep, display := a.desktopWakeRequirement(a.desktopMediaPower()); !keep || !display {
+		t.Fatalf("after exitSplitZoom (tile B visible): wake = (%t, %t), want (true, true)", keep, display)
+	}
+	if system.displayAwake != 1 || system.awake != 0 {
+		t.Fatalf("after exitSplitZoom: assertions display=%d system=%d, want 1, 0", system.displayAwake, system.awake)
+	}
+
+	// Re-entering zoom on ended tile A -> immediately downgrade back to system-only wake.
+	if !a.enterSplitZoom(st, 0) {
+		t.Fatal("second enterSplitZoom(0) failed")
+	}
+	if system.displayAwake != 0 || system.awake != 1 {
+		t.Fatalf("re-zoomed ended tile A: assertions display=%d system=%d, want 0, 1", system.displayAwake, system.awake)
+	}
+
+	// Unzoomed grid with only a hidden slot (>= splitLayoutSlotCount) playing keeps display=false.
+	a.exitSplitZoom(st)
+	st.slots[1] = splitSlot{}
+	chC := model.Channel{model.KeyName: "Hidden C", model.KeyURL: "https://example.test/hidden.m3u8"}
+	st.slots[2] = splitSlot{
+		channel:    &chC,
+		startID:    30,
+		nativeSurf: newFakeNativePlayerSurface(backendKindAppleplayer),
+		nativeHLS:  nativeHLSLive,
+		nativeSnap: player.BackendSnapshot{State: "playing"},
+	}
+	a.syncDesktopDisplayAwake()
+	if keep, display := a.desktopWakeRequirement(a.desktopMediaPower()); !keep || display {
+		t.Fatalf("unzoomed grid with hidden slot 2 playing: wake = (%t, %t), want (true, false)", keep, display)
+	}
+	if system.displayAwake != 0 || system.awake != 1 {
+		t.Fatalf("unzoomed grid with hidden slot 2 playing: assertions display=%d system=%d, want 0, 1", system.displayAwake, system.awake)
+	}
+}

@@ -705,15 +705,16 @@ func (s *desktopMediaPowerState) syncHiddenRelayPoll(a *app) {
 // just the system awake so the display may turn off; when nothing is playing,
 // release the assertion.
 func (a *app) desktopWakeRequirement(s *desktopMediaPowerState) (keep, display bool) {
-	splitPlaying := a.splitSlotsActivelyPlaying()
+	splitAnyPlaying := a.splitSlotsActivelyPlaying()
+	splitVisiblePlaying := a.splitVisibleSlotsActivelyPlaying()
 	playerPlaying := a.desktopPlayerActivelyPlaying()
-	if !splitPlaying && !playerPlaying {
+	if !splitAnyPlaying && !playerPlaying {
 		return false, false
 	}
 	if s != nil && (s.screenLocked || s.appHidden) {
 		return true, false
 	}
-	if splitPlaying && !a.desktopSplitWindowHidden(s) {
+	if splitVisiblePlaying && !a.desktopSplitWindowHidden(s) {
 		return true, true
 	}
 	if playerPlaying && (!a.desktopPlayerWindowHidden(s) || (a.hasNativePlayer() && a.player.nativeSnap.PiPActive)) {

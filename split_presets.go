@@ -347,6 +347,19 @@ func splitPresetNameIndex(s *splitWindowState, name string) int {
 // saveSplitPresetCurrent snapshots the current layout. A duplicate name overwrites that preset
 // in place; otherwise a new preset is appended up to the cap. It returns the saved preset, the
 // number of skipped ephemeral/local tiles, and any error.
+// commitSplitPresets applies a copy-on-write mutation to s.presets, persists it,
+// and rolls back on failure so the presets signal never aliases a mutated slice.
+func (a *app) commitSplitPresets(s *splitWindowState, mutate func([]splitPreset) []splitPreset) error {
+	previous := s.presets
+	s.presets = mutate(slices.Clone(previous))
+	if err := a.persistSplitPresets(s); err != nil {
+		s.presets = previous
+		return err
+	}
+	a.publishUI(changeSplitLayout)
+	return nil
+}
+
 func (a *app) saveSplitPresetCurrent(s *splitWindowState, name string) (splitPreset, int, error) {
 	a.reloadSplitPresetsIfNeeded(s)
 	name, err := splitPresetValidateName(name)
@@ -362,41 +375,32 @@ func (a *app) saveSplitPresetCurrent(s *splitWindowState, name string) (splitPre
 		return splitPreset{}, skipped, errSplitPresetLimitReached
 	}
 	now := timeNowUnix()
-	if idx >= 0 {
-		// Copy-on-write: the presets signal may still be holding the old slice,
-		// and mutating its backing array in place would make splitPresetsEqual
-		// compare the new value against itself and suppress the popover update.
-		previous := s.presets
-		next := slices.Clone(previous)
-		preset := &next[idx]
-		preset.Name = name
-		preset.LayoutMode = s.layoutMode
-		preset.ActiveSlot = clampedSplitActiveSlot(s, s.activeSlot)
-		preset.Slots = refs
-		preset.UpdatedAt = now
-		s.presets = next
-		if err := a.persistSplitPresets(s); err != nil {
-			s.presets = previous
-			return splitPreset{}, skipped, err
+	var saved splitPreset
+	err = a.commitSplitPresets(s, func(next []splitPreset) []splitPreset {
+		if idx >= 0 {
+			preset := &next[idx]
+			preset.Name = name
+			preset.LayoutMode = s.layoutMode
+			preset.ActiveSlot = clampedSplitActiveSlot(s, s.activeSlot)
+			preset.Slots = refs
+			preset.UpdatedAt = now
+			saved = *preset
+			return next
 		}
-		a.publishUI(changeSplitLayout)
-		return *preset, skipped, nil
-	}
-	preset := splitPreset{
-		ID:         store.NewID("spr"),
-		Name:       name,
-		LayoutMode: s.layoutMode,
-		ActiveSlot: clampedSplitActiveSlot(s, s.activeSlot),
-		Slots:      refs,
-		UpdatedAt:  now,
-	}
-	s.presets = append(s.presets, preset)
-	if err := a.persistSplitPresets(s); err != nil {
-		s.presets = s.presets[:len(s.presets)-1]
+		saved = splitPreset{
+			ID:         store.NewID("spr"),
+			Name:       name,
+			LayoutMode: s.layoutMode,
+			ActiveSlot: clampedSplitActiveSlot(s, s.activeSlot),
+			Slots:      refs,
+			UpdatedAt:  now,
+		}
+		return append(next, saved)
+	})
+	if err != nil {
 		return splitPreset{}, skipped, err
 	}
-	a.publishUI(changeSplitLayout)
-	return preset, skipped, nil
+	return saved, skipped, nil
 }
 
 // overwriteSplitPreset replaces a preset's saved layout with the current one, keeping its name.
@@ -410,22 +414,15 @@ func (a *app) overwriteSplitPreset(s *splitWindowState, id string) (int, error) 
 	if len(refs) == 0 {
 		return skipped, splitPresetError("该布局下没有可保存的画面")
 	}
-	// Copy-on-write for the same reason as saveSplitPresetCurrent: an in-place
-	// write would leave the presets signal comparing an aliased old value.
-	previous := s.presets
-	next := slices.Clone(previous)
-	preset := &next[idx]
-	preset.LayoutMode = s.layoutMode
-	preset.ActiveSlot = clampedSplitActiveSlot(s, s.activeSlot)
-	preset.Slots = refs
-	preset.UpdatedAt = timeNowUnix()
-	s.presets = next
-	if err := a.persistSplitPresets(s); err != nil {
-		s.presets = previous
-		return skipped, err
-	}
-	a.publishUI(changeSplitLayout)
-	return skipped, nil
+	err := a.commitSplitPresets(s, func(next []splitPreset) []splitPreset {
+		preset := &next[idx]
+		preset.LayoutMode = s.layoutMode
+		preset.ActiveSlot = clampedSplitActiveSlot(s, s.activeSlot)
+		preset.Slots = refs
+		preset.UpdatedAt = timeNowUnix()
+		return next
+	})
+	return skipped, err
 }
 
 // renameSplitPreset renames a preset, rejecting duplicates of another preset.
@@ -442,19 +439,11 @@ func (a *app) renameSplitPreset(s *splitWindowState, id, name string) error {
 	if other := splitPresetNameIndex(s, name); other >= 0 && other != idx {
 		return splitPresetError("已存在同名预设")
 	}
-	// Copy-on-write so the presets signal notices the rename instead of
-	// comparing a mutated backing array against itself.
-	previous := s.presets
-	next := slices.Clone(previous)
-	next[idx].Name = name
-	next[idx].UpdatedAt = timeNowUnix()
-	s.presets = next
-	if err := a.persistSplitPresets(s); err != nil {
-		s.presets = previous
-		return err
-	}
-	a.publishUI(changeSplitLayout)
-	return nil
+	return a.commitSplitPresets(s, func(next []splitPreset) []splitPreset {
+		next[idx].Name = name
+		next[idx].UpdatedAt = timeNowUnix()
+		return next
+	})
 }
 
 // deleteSplitPreset removes one saved preset.
@@ -464,14 +453,9 @@ func (a *app) deleteSplitPreset(s *splitWindowState, id string) error {
 	if idx < 0 {
 		return splitPresetError("预设不存在")
 	}
-	previous := s.presets
-	s.presets = slices.Delete(slices.Clone(previous), idx, idx+1)
-	if err := a.persistSplitPresets(s); err != nil {
-		s.presets = previous
-		return err
-	}
-	a.publishUI(changeSplitLayout)
-	return nil
+	return a.commitSplitPresets(s, func(next []splitPreset) []splitPreset {
+		return slices.Delete(next, idx, idx+1)
+	})
 }
 
 func clampedSplitActiveSlot(s *splitWindowState, active int) int {
@@ -543,41 +527,35 @@ func (a *app) loadSplitPresetByID(s *splitWindowState, id string) {
 	}
 }
 
-// openSplitPresetSaveModal opens the compact save dialog for the current layout.
-func (a *app) openSplitPresetSaveModal(s *splitWindowState) {
-	s.presetMenuOpen = false
-	s.presetModalOpen = true
-	s.presetModalMode = splitPresetModalSave
-	s.presetModalName = ""
-	s.presetModalID = ""
-	s.presetModalErr = ""
-	a.publishUI(changeSplitLayout)
-}
-
-// openSplitPresetRenameModal opens the compact rename dialog for one preset.
-func (a *app) openSplitPresetRenameModal(s *splitWindowState, id string) {
-	idx := splitPresetIndex(s, id)
-	if idx < 0 {
+func (a *app) setSplitPresetModal(s *splitWindowState, open bool, mode splitPresetModalMode, id, name string) {
+	if s == nil {
 		return
 	}
-	s.presetMenuOpen = false
-	s.presetModalOpen = true
-	s.presetModalMode = splitPresetModalRename
-	s.presetModalName = s.presets[idx].Name
+	if open {
+		s.presetMenuOpen = false
+		s.presetModalMode = mode
+	}
+	s.presetModalOpen = open
+	s.presetModalName = name
 	s.presetModalID = id
 	s.presetModalErr = ""
 	a.publishUI(changeSplitLayout)
 }
 
-func (a *app) closeSplitPresetModal(s *splitWindowState) {
-	if s == nil {
-		return
+// openSplitPresetSaveModal opens the compact save dialog for the current layout.
+func (a *app) openSplitPresetSaveModal(s *splitWindowState) {
+	a.setSplitPresetModal(s, true, splitPresetModalSave, "", "")
+}
+
+// openSplitPresetRenameModal opens the compact rename dialog for one preset.
+func (a *app) openSplitPresetRenameModal(s *splitWindowState, id string) {
+	if idx := splitPresetIndex(s, id); idx >= 0 {
+		a.setSplitPresetModal(s, true, splitPresetModalRename, id, s.presets[idx].Name)
 	}
-	s.presetModalOpen = false
-	s.presetModalName = ""
-	s.presetModalID = ""
-	s.presetModalErr = ""
-	a.publishUI(changeSplitLayout)
+}
+
+func (a *app) closeSplitPresetModal(s *splitWindowState) {
+	a.setSplitPresetModal(s, false, splitPresetModalSave, "", "")
 }
 
 // submitSplitPresetModal validates and applies the Save/Rename dialog.

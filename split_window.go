@@ -1335,22 +1335,7 @@ func (a *app) closeSplitRuntime() {
 		if surf := detachSplitSlotNativeSurface(slot); surf != nil {
 			surfaces = append(surfaces, surf)
 		}
-		if slot.vp != nil {
-			slot.vp.Close()
-			slot.vp = nil
-		}
-		if slot.relaySess != nil {
-			splitStopSessionFn(slot.relaySess)
-			slot.relaySess = nil
-		}
-		if slot.cancel != nil {
-			slot.cancel()
-			slot.cancel = nil
-		}
-		if slot.dlnaReplayGuard != nil {
-			slot.dlnaReplayGuard.stop()
-			slot.dlnaReplayGuard = nil
-		}
+		stopSplitSlotAuxResources(slot)
 		slot.channel = nil
 		slot.trustedLocalFile = false
 		slot.browserCookies = nil
@@ -1518,6 +1503,46 @@ func splitI18nFormat(w *windowSignals, format string, args ...any) func() string
 
 // mountSplitToolbar builds the unified hidden-inset dark titlebar with the layout switcher,
 // interactive audio-focus readout, calm mute pill, guarded clear-all control and preset anchor.
+func splitToolbarBadge[V ui.StringValue](bg, iconColor s.Color, svg *ui.SVG, tip V) {
+	ui.Box().
+		Style(
+			s.Width(24), s.Height(24), s.Radius(6),
+			s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
+			s.Background(bg),
+		).
+		Label(tip).
+		Tooltip(tip).
+		Children(func() {
+			ui.Icon(svg).Style(s.FontSize(13), s.TextColor(iconColor))
+		})
+}
+
+func splitToolbarPillWidth(narrow func() bool, padX float32) s.Attr {
+	return s.Dynamic(func() s.Attr {
+		if narrow() {
+			return s.Width(26)
+		}
+		return s.PaddingX(padX)
+	})
+}
+
+func splitToolbarNeutralPill(tk *theme.Tokens, hoverAlpha, pressAlpha float32, pressedFill s.Color) s.Attr {
+	return s.Of(
+		s.Background(tk.FillTertiary),
+		s.BorderWidth(1), s.BorderColor(s.RGBA(255, 255, 255, 0.08)),
+		s.Hover(s.Background(tk.FillSecondary), s.BorderColor(s.RGBA(255, 255, 255, hoverAlpha))),
+		s.Pressed(s.Background(pressedFill), s.BorderColor(s.RGBA(255, 255, 255, pressAlpha))),
+	)
+}
+
+func splitTileCard(gap, padBottom float32, body func()) {
+	ui.Column().Style(
+		s.Width(s.Fill), s.Height(s.Fill),
+		s.Align(s.Center), s.Justify(s.Center), s.Gap(gap),
+		s.Padding(6, 10, padBottom, 10),
+	).Children(body)
+}
+
 func (a *app) mountSplitToolbar(w *windowSignals, sw *splitWindowUI, st *splitWindowState) {
 	tr := trFunc(w)
 	lang := func() string { return string(w.appearance.resolvedLang.Get()) }
@@ -1632,13 +1657,7 @@ func (a *app) mountSplitToolbar(w *windowSignals, sw *splitWindowUI, st *splitWi
 			presetsBtn = ui.ButtonBase().
 				Style(
 					s.Height(24), s.Radius(999), s.Gap(5), s.Align(s.Center), s.NoShrink(true),
-					s.Cursor(s.CursorPointer),
-					s.Dynamic(func() s.Attr {
-						if narrow() {
-							return s.Width(26)
-						}
-						return s.PaddingX(9)
-					}),
+					s.Cursor(s.CursorPointer), splitToolbarPillWidth(narrow, 9),
 					theme.Style(func(tk *theme.Tokens) s.Attr {
 						if sw.presetMenuOpen.Get() {
 							return s.Of(
@@ -1646,12 +1665,7 @@ func (a *app) mountSplitToolbar(w *windowSignals, sw *splitWindowUI, st *splitWi
 								s.BorderWidth(1), s.BorderColor(splitPickerSelectedBorder),
 							)
 						}
-						return s.Of(
-							s.Background(tk.FillTertiary),
-							s.BorderWidth(1), s.BorderColor(s.RGBA(255, 255, 255, 0.08)),
-							s.Hover(s.Background(tk.FillSecondary), s.BorderColor(s.RGBA(255, 255, 255, 0.12))),
-							s.Pressed(s.Background(tk.FillSecondary), s.BorderColor(s.RGBA(255, 255, 255, 0.12))),
-						)
+						return splitToolbarNeutralPill(tk, 0.12, 0.12, tk.FillSecondary)
 					}),
 				).
 				KeepFocus().
@@ -1683,34 +1697,12 @@ func (a *app) mountSplitToolbar(w *windowSignals, sw *splitWindowUI, st *splitWi
 			ui.Show(func() bool { return splitLayoutSlotCount(w.split.layoutMode.Get()) >= 6 }, func() {
 				// Subtle non-blocking badge: the high-density layout automatically
 				// trades enhancement filters and decoder memory for stability.
-				warning := tr("低内存解码模式已启用")
-				ui.Box().
-					Style(
-						s.Width(24), s.Height(24), s.Radius(6),
-						s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
-						s.Background(s.RGBA(96, 165, 250, 0.12)),
-					).
-					Label(warning).
-					Tooltip(warning).
-					Children(func() {
-						ui.Icon(lucide.MemoryStick()).Style(s.FontSize(13), s.TextColor(splitGlassActiveInk))
-					})
+				splitToolbarBadge(s.RGBA(96, 165, 250, 0.12), splitGlassActiveInk, lucide.MemoryStick(), tr("低内存解码模式已启用"))
 			})
 			ui.Show(func() bool { return sw.relaySessions.Get() >= 4 }, func() {
-				warning := func() string {
+				splitToolbarBadge(s.RGBA(245, 158, 11, 0.14), splitMuteActiveIcon, lucide.TriangleAlert(), func() string {
 					return i18n.Tf(lang(), "增强转发会话：%d（CPU 占用可能较高）", sw.relaySessions.Get())
-				}
-				ui.Box().
-					Style(
-						s.Width(24), s.Height(24), s.Radius(6),
-						s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
-						s.Background(s.RGBA(245, 158, 11, 0.14)),
-					).
-					Label(warning).
-					Tooltip(warning).
-					Children(func() {
-						ui.Icon(lucide.TriangleAlert()).Style(s.FontSize(13), s.TextColor(splitMuteActiveIcon))
-					})
+				})
 			})
 
 			// Keep long translations inside the toolbar by giving the readout the only
@@ -1737,12 +1729,7 @@ func (a *app) mountSplitToolbar(w *windowSignals, sw *splitWindowUI, st *splitWi
 							)
 						}
 						if sw.populated.Get() > 0 {
-							return s.Of(
-								s.Background(tk.FillTertiary),
-								s.BorderWidth(1), s.BorderColor(s.RGBA(255, 255, 255, 0.08)),
-								s.Hover(s.Background(tk.FillSecondary), s.BorderColor(s.RGBA(255, 255, 255, 0.14))),
-								s.Pressed(s.Background(tk.FillSecondary), s.BorderColor(s.RGBA(255, 255, 255, 0.14))),
-							)
+							return splitToolbarNeutralPill(tk, 0.14, 0.14, tk.FillSecondary)
 						}
 						return s.Of(
 							s.Background(tk.FillTertiary),
@@ -1797,12 +1784,7 @@ func (a *app) mountSplitToolbar(w *windowSignals, sw *splitWindowUI, st *splitWi
 			muteBtn := ui.ButtonBase().
 				Style(
 					s.Height(24), s.Radius(999), s.Gap(5), s.Align(s.Center), s.NoShrink(true),
-					s.Dynamic(func() s.Attr {
-						if narrow() {
-							return s.Width(26)
-						}
-						return s.PaddingX(10)
-					}),
+					splitToolbarPillWidth(narrow, 10),
 					theme.Style(func(tk *theme.Tokens) s.Attr {
 						if sw.w.split.globalMuted.Get() {
 							return s.Of(
@@ -1812,12 +1794,7 @@ func (a *app) mountSplitToolbar(w *windowSignals, sw *splitWindowUI, st *splitWi
 								s.Pressed(s.Background(splitMuteActiveHover), s.BorderColor(splitMuteActiveBorder)),
 							)
 						}
-						return s.Of(
-							s.Background(tk.FillTertiary),
-							s.BorderWidth(1), s.BorderColor(s.RGBA(255, 255, 255, 0.08)),
-							s.Hover(s.Background(tk.FillSecondary), s.BorderColor(s.RGBA(255, 255, 255, 0.12))),
-							s.Pressed(s.Background(tk.Fill), s.BorderColor(s.RGBA(255, 255, 255, 0.14))),
-						)
+						return splitToolbarNeutralPill(tk, 0.12, 0.14, tk.Fill)
 					}),
 				).
 				KeepFocus().
@@ -1858,12 +1835,7 @@ func (a *app) mountSplitToolbar(w *windowSignals, sw *splitWindowUI, st *splitWi
 			clearBtn = ui.ButtonBase().
 				Style(
 					s.Height(24), s.Radius(999), s.Gap(4), s.Align(s.Center), s.Justify(s.Center), s.NoShrink(true),
-					s.Dynamic(func() s.Attr {
-						if narrow() {
-							return s.Width(26)
-						}
-						return s.PaddingX(8)
-					}),
+					splitToolbarPillWidth(narrow, 8),
 					s.Dynamic(func() s.Attr {
 						if sw.populated.Get() > 0 {
 							return s.Cursor(s.CursorPointer)
@@ -2231,22 +2203,14 @@ func (a *app) mountSplitSlotTile(w *windowSignals, sw *splitWindowUI, st *splitW
 					})
 				})
 			case splitTileModeLoading:
-				ui.Column().Style(
-					s.Width(s.Fill), s.Height(s.Fill),
-					s.Align(s.Center), s.Justify(s.Center), s.Gap(8),
-					s.Padding(6, 10, 42, 10),
-				).Children(func() {
+				splitTileCard(8, 42, func() {
 					splitTileSpinner()
 					ui.Text(tr("正在连接...")).Style(
 						s.FontSize(12), s.TextColor(s.RGBA(255, 255, 255, 0.72)),
 					)
 				})
 			case splitTileModeError:
-				ui.Column().Style(
-					s.Width(s.Fill), s.Height(s.Fill),
-					s.Align(s.Center), s.Justify(s.Center), s.Gap(4),
-					s.Padding(6, 10, 42, 10),
-				).Children(func() {
+				splitTileCard(4, 42, func() {
 					ui.Icon(lucide.TriangleAlert()).Style(
 						s.FontSize(16), s.TextColor(s.RGBA(255, 120, 120, 0.85)),
 					)
@@ -2259,11 +2223,7 @@ func (a *app) mountSplitSlotTile(w *windowSignals, sw *splitWindowUI, st *splitW
 					splitGlassButton(tr("重试"), false, func() { a.retrySplitSlotPlayback(idx) }).KeepFocus()
 				})
 			case splitTileModeEmpty:
-				ui.Column().Style(
-					s.Width(s.Fill), s.Height(s.Fill),
-					s.Align(s.Center), s.Justify(s.Center), s.Gap(6),
-					s.Padding(8, 10, 12, 10),
-				).Children(func() {
+				splitTileCard(6, 12, func() {
 					ui.Icon(lucide.Tv()).Style(s.FontSize(22), s.TextColor(s.RGBA(255, 255, 255, 0.32)))
 					ui.Text(tileTitle).Style(
 						s.FontSize(12.5), s.FontWeight(500), s.SingleLine(true),
@@ -2276,11 +2236,7 @@ func (a *app) mountSplitSlotTile(w *windowSignals, sw *splitWindowUI, st *splitW
 				// A metadata-only card, as when a slot was seeded from the main
 				// player or a headless test attached a channel without a player.
 				// Bottom padding clears the overlay bar so "播放" stays unobstructed.
-				ui.Column().Style(
-					s.Width(s.Fill), s.Height(s.Fill),
-					s.Align(s.Center), s.Justify(s.Center), s.Gap(4),
-					s.Padding(6, 10, 42, 10),
-				).Children(func() {
+				splitTileCard(4, 42, func() {
 					ui.Icon(lucide.SquarePlay()).Style(
 						s.FontSize(18), s.TextColor(s.RGBA(255, 255, 255, 0.42)),
 					)
@@ -3835,10 +3791,6 @@ func (a *app) applySplitSessionManifestLiveness(s *splitWindowState, owner int, 
 	}
 }
 
-func (a *app) finishSplitNativeHLSProbe(startID, winGen uint64, result nativeHLSProbeResult) {
-	a.finishSplitNativeHLSProbeWithRejection(startID, winGen, result, false)
-}
-
 func (a *app) finishSplitNativeHLSProbeWithRejection(startID, winGen uint64, result nativeHLSProbeResult, rejected bool) {
 	s, ok := a.lookupSplitState()
 	if !ok || s.windowGen != winGen {
@@ -4003,6 +3955,29 @@ func (a *app) teardownSplitNativeSurfaces(surfaces []nativePlayerSurface) {
 // file), so reusing the surface avoids rebuilding the decode pipeline on every
 // zap within a tile. A tile that should instead show its idle Play card goes
 // through stopSplitSlotResources, which closes the surface for good.
+func stopSplitSlotAuxResources(slot *splitSlot) {
+	if slot.vp != nil {
+		slot.vp.Close()
+		slot.vp = nil
+	}
+	if slot.relaySess != nil {
+		splitStopSessionFn(slot.relaySess)
+		slot.relaySess = nil
+	}
+	if slot.cancel != nil {
+		slot.cancel()
+		slot.cancel = nil
+	}
+	if slot.dlnaReplayGuard != nil {
+		slot.dlnaReplayGuard.stop()
+		slot.dlnaReplayGuard = nil
+	}
+}
+
+// detachSplitSlotPlayback stops one slot's active playback without clearing its channel.
+// An existing native surface is kept alive and stopped so a fast restart or route switch
+// can reuse it; full teardown releases it through stopSplitSlotResources, which closes
+// the surface for good.
 func detachSplitSlotPlayback(slot *splitSlot) {
 	if slot == nil {
 		return
@@ -4022,22 +3997,7 @@ func detachSplitSlotPlayback(slot *splitSlot) {
 	if slot.nativeSurf != nil {
 		slot.nativeSurf.Stop()
 	}
-	if slot.vp != nil {
-		slot.vp.Close()
-		slot.vp = nil
-	}
-	if slot.relaySess != nil {
-		splitStopSessionFn(slot.relaySess)
-		slot.relaySess = nil
-	}
-	if slot.cancel != nil {
-		slot.cancel()
-		slot.cancel = nil
-	}
-	if slot.dlnaReplayGuard != nil {
-		slot.dlnaReplayGuard.stop()
-		slot.dlnaReplayGuard = nil
-	}
+	stopSplitSlotAuxResources(slot)
 	slot.loading = false
 	slot.errMsg = ""
 	slot.nativeSnap = player.BackendSnapshot{}
@@ -4753,22 +4713,7 @@ func (a *app) stopSplitSlotResources(idx int) {
 	slot.powerPaused = false
 	slot.zoomPaused = false
 	a.releaseSplitSlotNativeSurface(slot)
-	if slot.vp != nil {
-		slot.vp.Close()
-		slot.vp = nil
-	}
-	if slot.relaySess != nil {
-		splitStopSessionFn(slot.relaySess)
-		slot.relaySess = nil
-	}
-	if slot.cancel != nil {
-		slot.cancel()
-		slot.cancel = nil
-	}
-	if slot.dlnaReplayGuard != nil {
-		slot.dlnaReplayGuard.stop()
-		slot.dlnaReplayGuard = nil
-	}
+	stopSplitSlotAuxResources(slot)
 	slot.loading = false
 	a.syncDesktopDisplayAwake()
 }
@@ -4965,28 +4910,24 @@ func (a *app) notifyMainPlayerUnmuted() {
 // worker. Such a startup could take the audio focus when it lands, so an
 // explicit main-player unmute must supersede it even if the tile has not marked
 // itself loading.
-func splitAnySlotClaimPending(s *splitWindowState) bool {
+func splitAnySlot(s *splitWindowState, pred func(*splitSlot) bool) bool {
 	if s == nil {
 		return false
 	}
 	for i := range s.slots {
-		if s.slots[i].channel != nil && s.slots[i].claimAudioOnStart {
+		if pred(&s.slots[i]) {
 			return true
 		}
 	}
 	return false
 }
 
+func splitAnySlotClaimPending(s *splitWindowState) bool {
+	return splitAnySlot(s, func(slot *splitSlot) bool { return slot.channel != nil && slot.claimAudioOnStart })
+}
+
 func splitAnySlotLoading(s *splitWindowState) bool {
-	if s == nil {
-		return false
-	}
-	for i := range s.slots {
-		if s.slots[i].channel != nil && s.slots[i].loading {
-			return true
-		}
-	}
-	return false
+	return splitAnySlot(s, func(slot *splitSlot) bool { return slot.channel != nil && slot.loading })
 }
 
 // applySplitAudioFocus pushes the audio-focus model onto every attached native player, whether it
@@ -5089,15 +5030,9 @@ func (a *app) applyDeferredSplitAudioHandoff(s *splitWindowState) bool {
 // splitAnySlotAttached reports whether any tile currently has a player
 // attached (relay-backed ui/video or an in-process native surface).
 func splitAnySlotAttached(s *splitWindowState) bool {
-	if s == nil {
-		return false
-	}
-	for i := range s.slots {
-		if s.slots[i].channel != nil && (s.slots[i].vp != nil || s.slots[i].nativeSurf != nil) {
-			return true
-		}
-	}
-	return false
+	return splitAnySlot(s, func(slot *splitSlot) bool {
+		return slot.channel != nil && (slot.vp != nil || slot.nativeSurf != nil)
+	})
 }
 
 // splitAnySlotPlayingOrLoading reports whether any tile is currently playing or
@@ -5105,28 +5040,13 @@ func splitAnySlotAttached(s *splitWindowState) bool {
 // for Replay, so audio ownership over the main player checks this rather than
 // splitAnySlotAttached.
 func splitAnySlotPlayingOrLoading(s *splitWindowState) bool {
-	if s == nil {
-		return false
-	}
-	for i := range s.slots {
-		slot := &s.slots[i]
-		if slot.channel != nil && (slot.loading || splitSlotActivelyPlaying(slot)) {
-			return true
-		}
-	}
-	return false
+	return splitAnySlot(s, func(slot *splitSlot) bool {
+		return slot.channel != nil && (slot.loading || splitSlotActivelyPlaying(slot))
+	})
 }
 
 func splitAnySlotPowerPaused(s *splitWindowState) bool {
-	if s == nil {
-		return false
-	}
-	for i := range s.slots {
-		if s.slots[i].channel != nil && s.slots[i].powerPaused {
-			return true
-		}
-	}
-	return false
+	return splitAnySlot(s, func(slot *splitSlot) bool { return slot.channel != nil && slot.powerPaused })
 }
 
 // splitShouldHoldMainPlayerMute reports whether Split should keep its automatic
@@ -5162,10 +5082,28 @@ func splitSlotActivelyPlaying(slot *splitSlot) bool {
 // display wake lock covers a split-only session with no single player open.
 func (a *app) splitSlotsActivelyPlaying() bool {
 	s, ok := a.lookupSplitState()
+	return ok && splitAnySlot(s, splitSlotActivelyPlaying)
+}
+
+// splitVisibleSlotsActivelyPlaying reports whether any currently visible split
+// tile is actively playing. While zoomed, only the zoomed tile is visible; in
+// grid view, only slots within the active layout's visible slot count count.
+func (a *app) splitVisibleSlotsActivelyPlaying() bool {
+	s, ok := a.lookupSplitState()
 	if !ok {
 		return false
 	}
-	for i := range s.slots {
+	if s.zoomedSlot >= 0 {
+		if s.zoomedSlot >= len(s.slots) {
+			return false
+		}
+		return splitSlotActivelyPlaying(&s.slots[s.zoomedSlot])
+	}
+	visible := splitLayoutSlotCount(s.layoutMode)
+	if visible > len(s.slots) {
+		visible = len(s.slots)
+	}
+	for i := 0; i < visible; i++ {
 		if splitSlotActivelyPlaying(&s.slots[i]) {
 			return true
 		}
@@ -5657,6 +5595,7 @@ func (a *app) applySplitLayoutModeLocked(s *splitWindowState, mode string) bool 
 	if newCount >= oldCount {
 		s.layoutMode = mode
 		a.exitSplitZoom(s)
+		a.syncDesktopDisplayAwake()
 		a.publishUI(changeSplitTiles | changeSplitLayout)
 		return true
 	}
@@ -5667,22 +5606,7 @@ func (a *app) applySplitLayoutModeLocked(s *splitWindowState, mode string) bool 
 		if surf := detachSplitSlotNativeSurface(slot); surf != nil {
 			surfaces = append(surfaces, surf)
 		}
-		if slot.vp != nil {
-			slot.vp.Close()
-			slot.vp = nil
-		}
-		if slot.relaySess != nil {
-			splitStopSessionFn(slot.relaySess)
-			slot.relaySess = nil
-		}
-		if slot.cancel != nil {
-			slot.cancel()
-			slot.cancel = nil
-		}
-		if slot.dlnaReplayGuard != nil {
-			slot.dlnaReplayGuard.stop()
-			slot.dlnaReplayGuard = nil
-		}
+		stopSplitSlotAuxResources(slot)
 		s.slots[i] = splitSlot{}
 	}
 	if len(surfaces) > 0 {
