@@ -712,12 +712,22 @@ func (s *Session) acquirePreOpenManifestWriterLocked(tok string) func() {
 // tryBeginPreOpenProbeWrite linearizes writing a buffered manifest probe result
 // against retirePreOpenManifestForDirective so a probe cannot check !retired,
 // pause, and then write sequence 1 after an LL-HLS directive has returned sequence 2.
+func (s *Session) isStopped() bool {
+	if s == nil {
+		return true
+	}
+	s.mu.Lock()
+	stopped := s.stopped
+	s.mu.Unlock()
+	return stopped
+}
+
 func (s *Session) tryBeginPreOpenProbeWrite(tok string, c *preOpenCachedResponse) (func(), bool) {
 	if s == nil || c == nil {
 		return nil, false
 	}
 	s.mu.Lock()
-	if !c.finished {
+	if s.stopped || !c.finished {
 		s.mu.Unlock()
 		return nil, false
 	}
@@ -740,6 +750,10 @@ func (s *Session) peekPreOpenCached(tok string) *preOpenCachedResponse {
 		return nil
 	}
 	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return nil
+	}
 	if _, retired := s.preOpenManifestRetired[tok]; retired {
 		s.mu.Unlock()
 		return nil
@@ -914,7 +928,7 @@ func (s *Session) servePreOpenCached(w http.ResponseWriter, req *http.Request, t
 		var finishWrite func()
 		s.mu.Lock()
 		_, retired := s.preOpenManifestRetired[tok]
-		if s.preOpenCache != nil && s.preOpenCache[tok] == cached && !cached.invalidatedByDirective && !retired {
+		if !s.stopped && s.preOpenCache != nil && s.preOpenCache[tok] == cached && !cached.invalidatedByDirective && !retired {
 			finishWrite = s.acquirePreOpenManifestWriterLocked(tok)
 			if isBoundedProbeRange && cached.manifestUse == 0 {
 				cached.manifestUse++

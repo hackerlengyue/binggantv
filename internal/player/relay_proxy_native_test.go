@@ -1246,6 +1246,12 @@ func TestPreOpenRetiredUnfinishedProbeDoesNotStallPlainGETAndMarksCompletedInval
 	if _, ok := sess.tryBeginPreOpenProbeWrite(tok, doneEntry); ok {
 		t.Fatal("completed probe entry was still allowed to write after directive retirement")
 	}
+
+	// Stopping the session must never clear retirement or re-admit a paused probe write.
+	sess.Stop()
+	if _, ok := sess.tryBeginPreOpenProbeWrite(tok, doneEntry); ok {
+		t.Fatal("stopped session re-admitted paused probe write after retirement")
+	}
 }
 
 type benchFixedChunkBody struct {

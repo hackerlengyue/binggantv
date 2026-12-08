@@ -508,7 +508,6 @@ func (s *Session) beginStop() (cleanup func(), stopDone <-chan struct{}) {
 		}
 	}
 	s.preOpenCache = nil
-	s.preOpenManifestRetired = nil
 	s.preOpenProbeActive = false
 	cleanupProxy := s.cleanupProxy
 	releaseSupervisor := s.releaseSupervisor
@@ -4963,6 +4962,10 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 				case <-inFlight.ready:
 					finishWrite, ok := sess.tryBeginPreOpenProbeWrite(tok, inFlight)
 					if !ok {
+						if sess.isStopped() {
+							http.Error(w, "session closed", http.StatusGone)
+							return
+						}
 						// A concurrent LL-HLS delivery directive already retired this token
 						// before we committed the probe write; fall through to fetch fresh
 						// instead of regressing to the stale probed sequence.
