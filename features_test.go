@@ -911,7 +911,7 @@ func TestReadOnlyListURLLabelsRedactCredentials(t *testing.T) {
 	// 1. Quick Play history row (and verify Fill keeps full URL).
 	a := newApp()
 	a.quickPlayHistory = []quickPlayRecord{{ID: "qp-1", Name: "Secret Stream", URL: secretURL}}
-	qp := newUITester(t, a.quickPlayWindowView, 900, 600)
+	qp := newUITester(t, a.quickPlayWindowView, 900, 720)
 	qp.Frame()
 	assertRedacted("quickplay history", qp.Texts())
 	if err := qp.Click("填入"); err != nil {
