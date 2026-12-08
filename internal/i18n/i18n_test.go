@@ -453,7 +453,8 @@ func TestDictionariesNonEmptyAndComplete(t *testing.T) {
 }
 
 func TestNoDuplicateSourceDictionaryKeys(t *testing.T) {
-	lines := strings.Split(strings.TrimSuffix(catalogTSV, "\n"), "\n")
+	normalized := strings.ReplaceAll(catalogTSV, "\r\n", "\n")
+	lines := strings.Split(strings.TrimSuffix(normalized, "\n"), "\n")
 	if len(lines) < 2 || lines[0] != catalogTSVHeader {
 		t.Fatalf("catalog.tsv missing expected header %q", catalogTSVHeader)
 	}
@@ -488,6 +489,23 @@ func TestNoDuplicateSourceDictionaryKeys(t *testing.T) {
 	}
 	if len(seen) != len(dictEn) {
 		t.Fatalf("catalog.tsv unique row count %d != dictEn size %d", len(seen), len(dictEn))
+	}
+}
+
+func TestLoadCatalogCRLFEquivalence(t *testing.T) {
+	lf := strings.ReplaceAll(catalogTSV, "\r\n", "\n")
+	crlf := strings.ReplaceAll(lf, "\n", "\r\n")
+	want := loadCatalog(lf)
+	got := loadCatalog(crlf)
+	for col := idxZhHant; col < numLangs; col++ {
+		if len(got[col]) != len(want[col]) {
+			t.Fatalf("col %d (%s): CRLF len=%d != LF len=%d", col, indexToLang[col], len(got[col]), len(want[col]))
+		}
+		for k, wantVal := range want[col] {
+			if gotVal, ok := got[col][k]; !ok || gotVal != wantVal {
+				t.Fatalf("col %d (%s) key %q: CRLF=%q (ok=%v), want %q", col, indexToLang[col], k, gotVal, ok, wantVal)
+			}
+		}
 	}
 }
 
