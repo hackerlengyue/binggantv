@@ -123,3 +123,25 @@ func TestDatePickerClearButtonCenteredAndStates(t *testing.T) {
 		})
 	}
 }
+
+func TestDatePickerRightToLeftPutsClearAtTheEnd(t *testing.T) {
+	v := ui.NewSignal(day(2026, time.November, 12))
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20), s.Width(260)).Children(func() {
+			DatePicker(v, DatePickerProps{AllowClear: true}).Label("Due")
+		})
+	}, 400, 200)
+	tt.SetDirection(ui.RightToLeft)
+	tt.Advance(time.Second)
+	due := role(t, tt, ui.RoleButton, "Due")
+	clear := role(t, tt, ui.RoleButton, "Clear")
+	if clear.X+clear.W/2 > due.X+due.W/2 {
+		t.Fatalf("Clear %v is not at the end %v right to left", clear, due)
+	}
+	tt.ClickAt(clear.Center())
+	tt.Frame()
+	if !v.Get().IsZero() {
+		t.Errorf("value %v after Clear right to left", v.Get())
+	}
+}

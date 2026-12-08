@@ -5,6 +5,7 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/internal/rtl"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
@@ -53,13 +54,18 @@ type FloatingPanelProps struct {
 }
 
 type floatEdge struct {
-	left, right, top, bottom bool
+	// start and end are the free edge across the line: at its start, or its end.
+	start, end  bool
+	top, bottom bool
 }
 
 type floatState struct {
 	pressing       bool
 	startW, startH float32
 	pressAt        ui.Point
+	// pressDir is the direction the drag began in: the free edge dragged is
+	// the other one after a flip, and its pointer x turns the other way.
+	pressDir ui.Direction
 }
 
 var floatShown = ui.Animation{Duration: 200 * time.Millisecond, Ease: motion.SoftEase}
@@ -72,15 +78,20 @@ func (pl FloatingPanelPlacement) left() bool {
 	return pl == FloatingTopLeft || pl == FloatingBottomLeft
 }
 
+// floatEdges returns the edges facing away from the panel's corner: its top or bottom, and its
+// end or start of the line.
 func floatEdges(pl FloatingPanelPlacement) []floatEdge {
-	v, h := floatEdge{top: true}, floatEdge{left: true}
+	v := floatEdge{top: true}
 	if pl.top() {
 		v = floatEdge{bottom: true}
 	}
+	// The panel sits at the line's start (pl.left()): its free edge is the end. At the line's
+	// end, the free edge is the start.
+	h := floatEdge{start: true}
 	if pl.left() {
-		h = floatEdge{right: true}
+		h = floatEdge{end: true}
 	}
-	return []floatEdge{v, h, {left: h.left, right: h.right, top: v.top, bottom: v.bottom}}
+	return []floatEdge{v, h, {start: h.start, end: h.end, top: v.top, bottom: v.bottom}}
 }
 
 // FloatingPanel shows content in a panel floating at a corner of the window while open is true,
@@ -103,6 +114,11 @@ func FloatingPanel(open *ui.Signal[bool], p FloatingPanelProps, content func()) 
 		offset = 8
 	}
 	far := max(0, 32-offset)
+	// The panel's corner follows the element it is called in, not the window:
+	// an overlay layer resolves its own logical sides from the window's
+	// direction alone, which misses a root.Direction override around the
+	// panel's anchor.
+	dir := rtl.Track()
 
 	ui.Show(func() bool { return open.Get() || shown.Get() > 0 }, func() {
 		ui.Overlay(func() {
@@ -124,6 +140,14 @@ func FloatingPanel(open *ui.Signal[bool], p FloatingPanelProps, content func()) 
 				}
 			}
 			frame := ui.Column()
+			// Give the frame the direction the panel's anchor reads in, so that
+			// its logical sides — the corner's padding and align, the resize
+			// handles — resolve as the anchor does, whatever the layer's
+			// window-level direction. Follow the direction as it changes.
+			frame.Direction(rtl.Of(dir.Peek()))
+			ui.Watch(dir.Get, func(rightToLeft, _ bool) {
+				frame.Direction(rtl.Of(rightToLeft))
+			})
 			frame.Style(s.Position(s.Absolute), s.Left(0), s.Right(0), s.Top(0), s.Bottom(0))
 			frame.PassThrough(true)
 			if p.Placement.top() {
@@ -137,7 +161,7 @@ func FloatingPanel(open *ui.Signal[bool], p FloatingPanelProps, content func()) 
 				frame.Style(s.PaddingStart(far), s.PaddingEnd(offset), s.Align(s.End))
 			}
 			frame.Children(func() {
-				floatBody(frame, open, shown, resizedW, resizedH, p, content)
+				floatBody(frame, open, shown, resizedW, resizedH, p, dir, content)
 			})
 		})
 		if !p.NoKeyboard {
@@ -150,7 +174,7 @@ func FloatingPanel(open *ui.Signal[bool], p FloatingPanelProps, content func()) 
 	})
 }
 
-func floatBody(frame ui.Element, open *ui.Signal[bool], shown *ui.Animated, resizedW, resizedH *ui.Signal[float32], p FloatingPanelProps, content func()) {
+func floatBody(frame ui.Element, open *ui.Signal[bool], shown *ui.Animated, resizedW, resizedH *ui.Signal[float32], p FloatingPanelProps, dir *ui.Signal[bool], content func()) {
 	minW, minH := orDefault(p.MinWidth, 320), orDefault(p.MinHeight, 180)
 	rise := float32(12)
 	origin := float32(1)
@@ -176,8 +200,14 @@ func floatBody(frame ui.Element, open *ui.Signal[bool], shown *ui.Animated, resi
 		s.Dynamic(func() s.Attr {
 			v := shown.Get()
 			scale := 0.98 + 0.02*v
+			// The panel grows from its own corner: the start one when it sits at the line's
+			// start, the other side right to left.
+			originX := float32(1)
+			if p.Placement.left() != dir.Get() {
+				originX = 0
+			}
 			return s.Of(
-				s.Origin(1, origin),
+				s.Origin(originX, origin),
 				s.Scale(scale),
 				s.Translate(0, rise*(1-v)),
 				s.Opacity(v),
@@ -221,7 +251,7 @@ func floatBody(frame ui.Element, open *ui.Signal[bool], shown *ui.Animated, resi
 			}
 		})
 		if !p.NoResize {
-			floatResize(panel, frame, resizedW, resizedH, minW, minH, p)
+			floatResize(panel, frame, resizedW, resizedH, minW, minH, p, dir)
 		}
 	})
 	theme.Elevate(panel, theme.BoxShadowSecondary)
@@ -257,30 +287,36 @@ func floatHeader(open *ui.Signal[bool], p FloatingPanelProps) {
 	})
 }
 
-func floatResize(panel, frame ui.Element, resizedW, resizedH *ui.Signal[float32], minW, minH float32, p FloatingPanelProps) {
+func floatResize(panel, frame ui.Element, resizedW, resizedH *ui.Signal[float32], minW, minH float32, p FloatingPanelProps, dir *ui.Signal[bool]) {
+	// leftAt reports whether the free edge is the physical left, which right to left is the
+	// other one: the pointer's x does not mirror, and the edges it drags are physical.
+	leftAt := func(e floatEdge) bool { return e.start != dir.Peek() }
+	// leftTracked reads the same in a binding, which follows the direction.
+	leftTracked := func(e floatEdge) bool { return e.start != dir.Get() }
 	st := &floatState{}
 	for _, e := range floatEdges(p.Placement) {
 		handle := ui.Box()
 		handle.Style(s.Position(s.Absolute), s.ZIndex(1))
-		corner := (e.left || e.right) && (e.top || e.bottom)
+		corner := (e.start || e.end) && (e.top || e.bottom)
 		switch {
 		case corner:
 			handle.Style(s.Width(16), s.Height(16))
-			if e.left {
-				handle.Style(s.Left(-5))
+			if e.start {
+				handle.Style(s.InsetStart(-5))
 			} else {
-				handle.Style(s.Right(-5))
+				handle.Style(s.InsetEnd(-5))
 			}
 			if e.top {
 				handle.Style(s.Top(-5))
 			} else {
 				handle.Style(s.Bottom(-5))
 			}
-			if e.left == e.top {
-				handle.Style(s.Cursor(s.CursorResizeNWSE))
-			} else {
-				handle.Style(s.Cursor(s.CursorResizeNESW))
-			}
+			handle.Style(s.Dynamic(func() s.Attr {
+				if leftTracked(e) == e.top {
+					return s.Cursor(s.CursorResizeNWSE)
+				}
+				return s.Cursor(s.CursorResizeNESW)
+			}))
 		case e.top || e.bottom:
 			handle.Style(s.Left(16), s.Right(16), s.Height(8), s.Cursor(s.CursorResizeNS))
 			if e.top {
@@ -290,10 +326,10 @@ func floatResize(panel, frame ui.Element, resizedW, resizedH *ui.Signal[float32]
 			}
 		default:
 			handle.Style(s.Top(16), s.Bottom(16), s.Width(8), s.Cursor(s.CursorResizeEW))
-			if e.left {
-				handle.Style(s.Left(-4))
+			if e.start {
+				handle.Style(s.InsetStart(-4))
 			} else {
-				handle.Style(s.Right(-4))
+				handle.Style(s.InsetEnd(-4))
 			}
 		}
 		pressed := ui.NewSignal(false)
@@ -305,18 +341,29 @@ func floatResize(panel, frame ui.Element, resizedW, resizedH *ui.Signal[float32]
 			case ui.PointerPress:
 				b := panel.Bounds()
 				st.pressing, st.startW, st.startH, st.pressAt = true, b.W, b.H, ev.Window
+				st.pressDir = rtl.Of(dir.Peek())
 				pressed.Set(true)
 			case ui.PointerMove:
 				if !st.pressing {
 					return
 				}
+				if rtl.Of(dir.Peek()) != st.pressDir {
+					// The direction flipped under the pointer: the free edge
+					// dragged is the other physical one now, and its pointer x
+					// turns the other way, so the width would jump. End the
+					// drag where it is; the next press starts a new one.
+					st.pressing = false
+					pressed.Set(false)
+					return
+				}
 				dx, dy := ev.Window.X-st.pressAt.X, ev.Window.Y-st.pressAt.Y
 				nw, nh := st.startW, st.startH
-				switch {
-				case e.left:
-					nw -= dx
-				case e.right:
-					nw += dx
+				if e.start || e.end {
+					if leftAt(e) {
+						nw -= dx
+					} else {
+						nw += dx
+					}
 				}
 				switch {
 				case e.top:
@@ -361,10 +408,10 @@ func floatResize(panel, frame ui.Element, resizedW, resizedH *ui.Signal[float32]
 					line.Style(s.Left(0), s.Right(0), s.Top(3), s.Height(2))
 				case e.bottom:
 					line.Style(s.Left(0), s.Right(0), s.Bottom(3), s.Height(2))
-				case e.left:
-					line.Style(s.Top(0), s.Bottom(0), s.Left(3), s.Width(2))
+				case e.start:
+					line.Style(s.Top(0), s.Bottom(0), s.InsetStart(3), s.Width(2))
 				default:
-					line.Style(s.Top(0), s.Bottom(0), s.Right(3), s.Width(2))
+					line.Style(s.Top(0), s.Bottom(0), s.InsetEnd(3), s.Width(2))
 				}
 			})
 		}
@@ -379,5 +426,9 @@ func orDefault(v, fallback float32) float32 {
 }
 
 func clampFloat(v, lo, hi float32) float32 {
+	if v != v {
+		// NaN would stay NaN through min and max, and poison the size: take the smallest.
+		return lo
+	}
 	return min(max(v, lo), hi)
 }

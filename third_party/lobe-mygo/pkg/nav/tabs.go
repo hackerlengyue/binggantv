@@ -5,6 +5,7 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/internal/rtl"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
@@ -89,6 +90,7 @@ func Tabs(selected *ui.Signal[int], p TabsProps, panel func(i int)) ui.Element {
 		Match:     tabsMatch{selected},
 	})
 	root.Children(func() {
+		dir := rtl.Track()
 		tabs := ui.TabsBase(selected)
 		list := tabs.List
 		list.Style(s.Gap(2))
@@ -112,7 +114,12 @@ func Tabs(selected *ui.Signal[int], p TabsProps, panel func(i int)) ui.Element {
 		case TabsSquare:
 			list.Style(s.Gap(16), theme.Style(func(tk *theme.Tokens) s.Attr {
 				if p.Vertical {
-					return s.Shadow(s.BoxShadow{X: -1, Color: tk.BorderSecondary, Inset: true})
+					// The seam runs down the side the tabs end on: right to left, their left.
+					x := float32(-1)
+					if dir.Get() {
+						x = 1
+					}
+					return s.Shadow(s.BoxShadow{X: x, Color: tk.BorderSecondary, Inset: true})
 				}
 				return s.Shadow(s.BoxShadow{Y: -1, Color: tk.BorderSecondary, Inset: true})
 			}))
@@ -190,7 +197,7 @@ func Tabs(selected *ui.Signal[int], p TabsProps, panel func(i int)) ui.Element {
 				}
 				body := ui.Column().Style(s.Grow(1), s.MinWidth(0))
 				if p.Vertical {
-					body.Style(s.Padding(0, 0, 0, 12))
+					body.Style(s.PaddingStart(12))
 				} else {
 					body.Style(s.Padding(12, 0, 0, 0))
 				}
@@ -209,7 +216,7 @@ func tabIndicator(v TabsVariant, vertical bool, slide s.Attr) {
 	case TabsSquare:
 		ind.Style(theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.Primary) }))
 		if vertical {
-			ind.Style(s.Top(0), s.Bottom(0), s.Right(0), s.Width(2))
+			ind.Style(s.Top(0), s.Bottom(0), s.InsetEnd(0), s.Width(2))
 		} else {
 			ind.Style(s.Left(0), s.Right(0), s.Bottom(0), s.Height(2))
 		}

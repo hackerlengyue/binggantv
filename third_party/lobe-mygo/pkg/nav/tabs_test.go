@@ -137,3 +137,73 @@ func tabBox(t *testing.T, tt *ui.Tester, name string) ui.Rect {
 	}
 	return info.Bounds
 }
+
+func TestTabsVerticalSquareRightToLeftSeam(t *testing.T) {
+	tk := theme.Light()
+	sel := ui.NewSignal(0)
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20), s.Width(400)).Children(func() {
+			Tabs(sel, TabsProps{
+				Vertical: true,
+				Variant:  TabsSquare,
+				Items:    []TabItem{{Label: "Chat"}, {Label: "Files"}},
+			}, func(i int) { ui.Text("Panel") })
+		})
+	}, 440, 200)
+	tt.SetDirection(ui.RightToLeft)
+	tt.Advance(time.Second)
+	chat := tabBox(t, tt, "Chat")
+	cy := chat.Y + chat.H/2
+	if got := testkit.PixelAt(tt, 440, chat.X+1, cy); !testkit.Near(got, tk.Primary) {
+		t.Errorf("seam at the tab's left %+v, want Primary right to left", got)
+	}
+	if got := testkit.PixelAt(tt, 440, chat.X+chat.W-1, cy); testkit.Near(got, tk.Primary) {
+		t.Errorf("seam at the tab's right %+v, want it gone right to left", got)
+	}
+}
+
+// TestTabsVerticalSquareSeamFollowsARootDirectionFlip pins the vertical square
+// tabs' seam to the side the tabs end on when the root alone turns right to
+// left: the window stays left to right, and a direction read off the build
+// context would leave the seam at the window's side. It samples a tab that is
+// not chosen, away from the chosen tab's indicator.
+func TestTabsVerticalSquareSeamFollowsARootDirectionFlip(t *testing.T) {
+	tk := theme.Light()
+	sel := ui.NewSignal(0)
+	var root ui.Element
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		root = ui.Current().Root()
+		ui.Column().Style(s.Padding(20), s.Width(400)).Children(func() {
+			Tabs(sel, TabsProps{
+				Vertical: true,
+				Variant:  TabsSquare,
+				Items:    []TabItem{{Label: "Chat"}, {Label: "Files"}},
+			}, func(i int) { ui.Text("Panel") })
+		})
+	}, 440, 200)
+	tt.Frame()
+	seam := func(files ui.Rect, left bool) s.Color {
+		x := files.X + 1
+		if !left {
+			x = files.X + files.W - 0.5
+		}
+		return testkit.PixelAt(tt, 440, x, files.Y+files.H-3)
+	}
+	files := tabBox(t, tt, "Files")
+	if got := seam(files, false); !testkit.Near(got, tk.BorderSecondary) {
+		t.Fatalf("seam at the tab's right %+v, want BorderSecondary left to right", got)
+	}
+
+	// The window still reads left to right; the root alone turns.
+	root.Direction(ui.RightToLeft)
+	tt.Frame()
+	files = tabBox(t, tt, "Files")
+	if got := seam(files, true); !testkit.Near(got, tk.BorderSecondary) {
+		t.Errorf("seam at the tab's left %+v, want BorderSecondary on the root's flip", got)
+	}
+	if got := seam(files, false); testkit.Near(got, tk.BorderSecondary) {
+		t.Errorf("seam at the tab's right %+v, want it gone on the root's flip", got)
+	}
+}

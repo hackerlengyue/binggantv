@@ -387,7 +387,7 @@ func lobeToolbarSearch(query *ui.Signal[string], placeholder, label, clearLabel,
 		)
 		root.Children(func() {
 			ui.Icon(lucide.Search()).Style(
-				s.Margin(0, 4, 0, 0),
+				s.MarginEnd(4),
 				s.NoShrink(true),
 				theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextPlaceholder) }),
 			)

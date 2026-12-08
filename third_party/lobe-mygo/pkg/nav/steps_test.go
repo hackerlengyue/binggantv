@@ -2,6 +2,7 @@ package nav
 
 import (
 	"testing"
+	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -100,5 +101,32 @@ func TestCurrentStepLabelTakesPrimaryForeground(t *testing.T) {
 		if got := testkit.Ink(tt, 540, r, want.Primary); !testkit.Near(got, want.PrimaryForeground) {
 			t.Errorf("dark=%v current step number = %+v, want PrimaryForeground %+v", isDark, got, want.PrimaryForeground)
 		}
+	}
+}
+
+func TestStepsVerticalRightToLeftRail(t *testing.T) {
+	tk := theme.Light()
+	tt := stepsTester(t, StepsProps{Current: 1, Vertical: true})
+	tt.SetDirection(ui.RightToLeft)
+	tt.Advance(time.Second)
+	account, ok := tt.Find("Account")
+	if !ok {
+		t.Fatalf("no Account in %q", tt.Texts())
+	}
+	profile, _ := tt.Find("Profile")
+	// The rail runs down from the start of the row, the right right to left, through the middle
+	// of the 22 DIP indicators.
+	x := account.X + account.W + 12 + 11
+	found := false
+	for y := account.Y + 24; y < profile.Y && !found; y++ {
+		for dx := float32(-2); dx <= 2; dx++ {
+			if testkit.Near(testkit.PixelAt(tt, 540, x+dx, y), tk.Primary) {
+				found = true
+				break
+			}
+		}
+	}
+	if !found {
+		t.Errorf("no Primary rail at x %v between Account and Profile right to left", x)
 	}
 }

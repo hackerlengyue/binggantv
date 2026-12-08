@@ -42,9 +42,9 @@ func AutoComplete(value *ui.Signal[string], p AutoCompleteProps) *ui.TextInputEl
 	var in *ui.TextInputElement
 	// The input starts at the field's edge, so the popup it anchors lines up with the field; a
 	// prefix icon draws over its padding instead.
-	padLeft := float32(12)
+	padStart := float32(12)
 	if p.Prefix != nil {
-		padLeft = 12 + 14 + 8
+		padStart = 12 + 14 + 8
 	}
 	root := fieldRow(p.Size)
 	root.Style(s.PaddingX(0))
@@ -53,11 +53,11 @@ func AutoComplete(value *ui.Signal[string], p AutoCompleteProps) *ui.TextInputEl
 		in = cb.Input
 		in.Placeholder(placeholderText(p.Placeholder, p.PlaceholderText))
 		in.FocusRing(false)
-		in.Style(s.Grow(1), s.MinWidth(0), s.PaddingLeft(padLeft), placeholderColor())
+		in.Style(s.Grow(1), s.MinWidth(0), s.PaddingStart(padStart), placeholderColor())
 		if p.Prefix != nil {
 			ui.Box().Style(
 				s.Position(s.Absolute),
-				s.Left(12),
+				s.InsetStart(12),
 				s.Top(0),
 				s.Height(s.Fill),
 				s.Width(14),

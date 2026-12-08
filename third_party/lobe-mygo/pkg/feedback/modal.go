@@ -84,7 +84,7 @@ func Modal(open *ui.Signal[bool], p ModalProps, content func()) {
 		theme.Elevate(panel, theme.BoxShadow)
 		panel.Children(func() {
 			if p.Title != "" {
-				ui.Row().Style(s.MinHeight(48), s.Padding(8, 56, 8, 16)).Children(func() {
+				ui.Row().Style(s.MinHeight(48), s.Padding(8), s.PaddingStart(16), s.PaddingEnd(56)).Children(func() {
 					ui.Text(p.Title).Style(s.FontSize(14), s.FontWeight(s.Semibold))
 				})
 			}
@@ -111,7 +111,7 @@ func Modal(open *ui.Signal[bool], p ModalProps, content func()) {
 				})
 			}
 			close := dialogClose(18)
-			close.Style(s.Position(s.Absolute), s.Top(8), s.Right(12), s.Radius(12))
+			close.Style(s.Position(s.Absolute), s.Top(8), s.InsetEnd(12), s.Radius(12))
 			close.OnClick(func() { open.Set(false) })
 		})
 	})

@@ -6,6 +6,7 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/internal/rtl"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
@@ -91,8 +92,27 @@ func Rate(value *ui.Signal[float64], p RateProps) ui.Element {
 	over := ui.NewSignal(false)
 	root.OnHover(over.Set)
 	root.OnPointerMove(func(x, _ float32) { hoverX.Set(x) })
+	rootSize := root.Size()
+	var dir *ui.Signal[bool]
+	// logicalX turns the pointer's x into the x the stars read it at: right to left, the row runs
+	// from the right, and the first star is the rightmost.
+	logicalX := func(x float32, rightToLeft bool) float32 {
+		if x < 0 {
+			return x
+		}
+		if rightToLeft {
+			return rootSize.Peek().Width - x
+		}
+		return x
+	}
+	along := func(delta float64) float64 {
+		if dir.Peek() {
+			// The arrows point along the line: left raises the value, as the slider's do.
+			delta = -delta
+		}
+		return value.Peek() + delta
+	}
 	if !p.Disabled {
-		rootSize := root.Size()
 		pressed := false
 		root.OnPointer(func(ev ui.PointerEvent) {
 			if ev.Button != 0 {
@@ -110,7 +130,7 @@ func Rate(value *ui.Signal[float64], p RateProps) ui.Element {
 				pressed = false
 				sz := rootSize.Peek()
 				if ev.X >= 0 && ev.Y >= 0 && ev.X <= sz.Width && ev.Y <= sz.Height {
-					value.Set(at(ev.X))
+					value.Set(at(logicalX(ev.X, dir.Peek())))
 				}
 			}
 		})
@@ -118,8 +138,8 @@ func Rate(value *ui.Signal[float64], p RateProps) ui.Element {
 			key ui.Key
 			to  func() float64
 		}{
-			{ui.KeyRight, func() float64 { return value.Peek() + step }}, {ui.KeyUp, func() float64 { return value.Peek() + step }},
-			{ui.KeyLeft, func() float64 { return value.Peek() - step }}, {ui.KeyDown, func() float64 { return value.Peek() - step }},
+			{ui.KeyRight, func() float64 { return along(step) }}, {ui.KeyUp, func() float64 { return value.Peek() + step }},
+			{ui.KeyLeft, func() float64 { return along(-step) }}, {ui.KeyDown, func() float64 { return value.Peek() - step }},
 			{ui.KeyHome, func() float64 { return 0 }}, {ui.KeyEnd, func() float64 { return float64(count) }},
 		} {
 			k := k
@@ -131,16 +151,17 @@ func Rate(value *ui.Signal[float64], p RateProps) ui.Element {
 		if p.Disabled || !over.Get() {
 			return -1
 		}
-		return min(int(hoverX.Get()/(size+gap)), count-1)
+		return min(int(logicalX(hoverX.Get(), dir.Get())/(size+gap)), count-1)
 	}
 	shown := func() float64 {
 		if p.Disabled || !over.Get() {
 			return value.Get()
 		}
-		return at(hoverX.Get())
+		return at(logicalX(hoverX.Get(), dir.Get()))
 	}
 
 	root.Children(func() {
+		dir = rtl.Track()
 		for i := range count {
 			fill := func() float32 {
 				return float32(math.Min(math.Max(shown()-float64(i), 0), 1))
@@ -163,11 +184,11 @@ func Rate(value *ui.Signal[float64], p RateProps) ui.Element {
 					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Text) }),
 					s.Opacity(0.12),
 					s.Position(s.Absolute),
-					s.Left(0), s.Top(0),
+					s.InsetStart(0), s.Top(0),
 				)
 				ui.Box().Style(
 					s.Position(s.Absolute),
-					s.Left(0), s.Top(0),
+					s.InsetStart(0), s.Top(0),
 					s.Height(size),
 					s.Width(func() float32 { return size * fill() }),
 					s.Overflow(s.Clip),
@@ -176,7 +197,7 @@ func Rate(value *ui.Signal[float64], p RateProps) ui.Element {
 						s.FontSize(size),
 						theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(starColor(tk)) }),
 						s.Position(s.Absolute),
-						s.Left(0), s.Top(0),
+						s.InsetStart(0), s.Top(0),
 					)
 				})
 			})

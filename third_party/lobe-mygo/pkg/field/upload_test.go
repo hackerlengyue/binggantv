@@ -139,10 +139,33 @@ func TestUploadNothingAcceptedCallsNothing(t *testing.T) {
 func TestUploadDroppedFolderGivesItsFiles(t *testing.T) {
 	paths := tempFiles(t, "pics/a.png", "pics/sub/b.png", "pics/.DS_Store", "pics/.git/x.png")
 	var got []File
+	tt := uploadTester(t, UploadProps{Dragger: true, Multiple: true, Directory: true, OnFiles: func(f []File) { got = f }}, nil)
+	dropCenter(tt, t, filepath.Dir(paths[0]))
+	if !settleUntil(tt, func() bool { return got != nil }) {
+		t.Fatal("the folder's files never arrived")
+	}
+	if want := []string{"a.png", "b.png"}; !slices.Equal(names(got), want) {
+		t.Fatalf("files %v, want %v", names(got), want)
+	}
+}
+
+func TestUploadFolderIgnoredWithoutDirectory(t *testing.T) {
+	paths := tempFiles(t, "pics/a.png")
+	var got []File
 	tt := uploadTester(t, UploadProps{Dragger: true, Multiple: true, OnFiles: func(f []File) { got = f }}, nil)
 	dropCenter(tt, t, filepath.Dir(paths[0]))
+	if settleUntil(tt, func() bool { return got != nil }) {
+		t.Errorf("a folder dropped on an Upload without Directory was taken: %v", names(got))
+	}
+}
+
+func TestUploadMixedDropLeavesTheFolderOutWithoutDirectory(t *testing.T) {
+	paths := tempFiles(t, "a.png", "pics/b.png")
+	var got []File
+	tt := uploadTester(t, UploadProps{Dragger: true, Multiple: true, OnFiles: func(f []File) { got = f }}, nil)
+	dropCenter(tt, t, paths[0], filepath.Dir(paths[1]))
 	tt.Frame()
-	if want := []string{"a.png", "b.png"}; !slices.Equal(names(got), want) {
+	if want := []string{"a.png"}; !slices.Equal(names(got), want) {
 		t.Fatalf("files %v, want %v", names(got), want)
 	}
 }

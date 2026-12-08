@@ -212,3 +212,20 @@ func TestSegmentedClampsOutOfRangeSelection(t *testing.T) {
 		t.Fatalf("option Two checked=%v (ok=%v), want true", two.Checked, ok)
 	}
 }
+
+func TestSegmentedNilSelectionDoesNotPanic(t *testing.T) {
+	tt := testkit.NewTester(t, testkit.Centered(func() {
+		Segmented(nil, periods, SegmentedProps{})
+	}), 400, 120)
+	tt.Advance(time.Second)
+	if _, ok := tt.AccessByRole(ui.RoleRadio, "Week"); !ok {
+		t.Fatalf("options not shown with no selection: %q", tt.Texts())
+	}
+	if err := tt.Click("Week"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if _, ok := tt.AccessByRole(ui.RoleRadio, "Week"); !ok {
+		t.Fatalf("choosing with no selection lost the options: %q", tt.Texts())
+	}
+}

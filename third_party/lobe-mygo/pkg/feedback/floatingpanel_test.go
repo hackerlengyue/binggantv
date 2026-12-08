@@ -1,6 +1,7 @@
 package feedback
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -17,6 +18,9 @@ type floatApp struct {
 	under   int
 	w, h    int
 	content func()
+	// root is the window's root, kept to set the reading direction on as an
+	// app does.
+	root ui.Element
 }
 
 func newFloatApp(open bool) *floatApp {
@@ -36,6 +40,7 @@ func floatTester(t *testing.T, a *floatApp) *ui.Tester {
 	}
 	return testkit.NewTester(t, func() {
 		theme.Apply()
+		a.root = ui.Current().Root()
 		ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill)).Children(func() {
 			ui.ButtonBase().Label("Under").Style(
 				s.Position(s.Absolute), s.Left(0), s.Top(0), s.Right(0), s.Bottom(0),
@@ -334,5 +339,98 @@ func TestFloatingPanelLinesUnderTheHeaderAndOverTheFooter(t *testing.T) {
 		if got := testkit.PixelAt(tt, 1000, r.X+r.W/2, body.Bounds.Y+body.Bounds.H+0.5); !testkit.Near(got, line) {
 			t.Errorf("dark %v: over the footer %+v, want the line %+v", dark, got, line)
 		}
+	}
+}
+
+func TestFloatingPanelRightToLeftMirrorsPlacementAndResize(t *testing.T) {
+	a := newFloatApp(true)
+	tt := floatTester(t, a)
+	tt.SetDirection(ui.RightToLeft)
+	settle(tt)
+	r := floatPanel(t, tt, "Run")
+	// The bottom-right placement is the bottom of the line's start: the bottom left right to
+	// left.
+	if r.X != 8 || r.Y+r.H != 692 {
+		t.Errorf("panel %+v, want its corner 8 DIPs in from the bottom left right to left", r)
+	}
+	// Its free edge is the right: dragging it out widens the panel, anchored at the left.
+	floatDrag(tt, r.X+r.W-2, r.Y+r.H/2, r.X+r.W+98, r.Y+r.H/2)
+	if got := floatPanel(t, tt, "Run"); got.W != 740 || got.X != 8 {
+		t.Errorf("dragging the right edge 100 right: %+v, want 740 wide, still at the left", got)
+	}
+	r = floatPanel(t, tt, "Run")
+	floatDrag(tt, r.X, r.Y+r.H/2, r.X-100, r.Y+r.H/2)
+	if got := floatPanel(t, tt, "Run"); got.W != r.W {
+		t.Errorf("the anchored left edge resized it to %v", got.W)
+	}
+}
+
+func TestClampFloatKeepsNaNOut(t *testing.T) {
+	if got := clampFloat(float32(math.NaN()), 320, 700); got != 320 {
+		t.Errorf("clampFloat(NaN) = %v, want the minimum 320", got)
+	}
+}
+
+// TestFloatingPanelFollowsRootDirectionOverride keeps the window left to right
+// and sets the direction on the root alone, as applyAPTVTheme does: an overlay
+// layer resolves its logical sides from the window, so the panel would stay on
+// the right, and its resize handles keep their physical edges.
+func TestFloatingPanelFollowsRootDirectionOverride(t *testing.T) {
+	a := newFloatApp(true)
+	tt := floatTester(t, a)
+	settle(tt)
+	r := floatPanel(t, tt, "Run")
+	if r.W != 640 || r.X+r.W != 992 {
+		t.Fatalf("left to right: panel %+v, want 640 wide at the right", r)
+	}
+	a.root.Direction(ui.RightToLeft)
+	tt.Frame()
+	r = floatPanel(t, tt, "Run")
+	// The bottom-right placement is the line's end: the bottom left right to left.
+	if r.W != 640 || r.X != 8 || r.Y+r.H != 692 {
+		t.Errorf("root right to left: panel %+v, want 640 wide at the bottom left", r)
+	}
+	// Its free edge is the physical right now: dragging it out widens the panel,
+	// anchored at the left.
+	floatDrag(tt, r.X+r.W-2, r.Y+r.H/2, r.X+r.W+98, r.Y+r.H/2)
+	if got := floatPanel(t, tt, "Run"); got.W != 740 || got.X != 8 {
+		t.Errorf("dragging the right edge 100 right: %+v, want 740 wide, still at the left", got)
+	}
+}
+
+// TestFloatingPanelResizeDragAcrossDirectionFlipKeepsWidth drags a free edge
+// out, flips the direction under the pointer and moves on: the width must not
+// jump, as the pointer's x turns the other way for the edge that swapped sides.
+func TestFloatingPanelResizeDragAcrossDirectionFlipKeepsWidth(t *testing.T) {
+	a := newFloatApp(true)
+	a.p = FloatingPanelProps{Placement: FloatingTopLeft}
+	tt := floatTester(t, a)
+	settle(tt)
+	r := floatPanel(t, tt, "Run")
+	if r.W != 640 || r.X != 8 {
+		t.Fatalf("panel %+v, want 640 wide at the left", r)
+	}
+	// Drag the right, free edge outward by 20 DIPs.
+	edge := ui.Point{X: r.X + r.W, Y: r.Y + r.H/2}
+	tt.PressButton(edge, 0, 1)
+	tt.MoveTo(ui.Point{X: edge.X + 20, Y: edge.Y})
+	if got := floatPanel(t, tt, "Run"); got.W != 660 {
+		t.Fatalf("dragging out 20: width %v, want 660", got.W)
+	}
+	// Flip the direction while the button is still down, then move on. Before
+	// the drag began the free edge was the right one; now it is the left, and
+	// the pointer travelling right must not turn into a leap inward.
+	tt.SetDirection(ui.RightToLeft)
+	tt.MoveTo(ui.Point{X: edge.X + 21, Y: edge.Y})
+	if got := floatPanel(t, tt, "Run"); got.W != 660 {
+		t.Errorf("one DIP after the flip: width %v, want it held at 660", got.W)
+	}
+	tt.MoveTo(ui.Point{X: edge.X + 80, Y: edge.Y})
+	if got := floatPanel(t, tt, "Run"); got.W != 660 {
+		t.Errorf("further on with the button down: width %v, want the drag ended at 660", got.W)
+	}
+	tt.ReleaseButton(ui.Point{X: edge.X + 80, Y: edge.Y}, 0)
+	if got := floatPanel(t, tt, "Run"); got.W != 660 {
+		t.Errorf("after the release: width %v, want 660", got.W)
 	}
 }

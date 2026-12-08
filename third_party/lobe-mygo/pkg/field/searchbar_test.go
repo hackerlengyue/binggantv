@@ -184,3 +184,389 @@ func TestSmallSearchBarHotkeyHasVerticalSpacing(t *testing.T) {
 		})
 	}
 }
+
+func TestSearchBarBareShortcutLeavesAFocusedFieldAlone(t *testing.T) {
+	q, other := ui.NewSignal(""), ui.NewSignal("")
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20)).Children(func() {
+			SearchBar(q, SearchBarProps{ShortKey: "slash", Platform: display.HotkeyOther}).Label("search")
+			ui.TextInputBase(other).Label("editor").Style(s.Width(s.Fill))
+		})
+	}, 400, 200)
+	if err := tt.Click("editor"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.Focused("editor") {
+		t.Fatal("the editor did not take the focus")
+	}
+	tt.Key(0, ui.KeySlash)
+	tt.Frame()
+	if tt.Focused("search") {
+		t.Error("bare / pulled the focus out of a field that takes text")
+	}
+	if !tt.Focused("editor") {
+		t.Error("bare / did not leave the editor focused")
+	}
+
+	// With no field taking text, the same shortcut still focuses the search.
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	tt.Key(0, ui.KeySlash)
+	tt.Frame()
+	if !tt.Focused("search") {
+		t.Error("bare / did not focus the search while no field took text")
+	}
+}
+
+// TestSearchBarFunctionKeyShortcutFocusesFromAField pins that a function key,
+// which types no text into a field, still takes the search's shortcut while a
+// field has the focus: F2 pulls no character out of the field, so it may pull
+// the focus to the search, as it did before bare keys yielded to typing.
+func TestSearchBarFunctionKeyShortcutFocusesFromAField(t *testing.T) {
+	q, other := ui.NewSignal(""), ui.NewSignal("")
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20)).Children(func() {
+			SearchBar(q, SearchBarProps{ShortKey: "f2", Platform: display.HotkeyOther}).Label("search")
+			ui.TextInputBase(other).Label("editor").Style(s.Width(s.Fill))
+		})
+	}, 400, 200)
+	if err := tt.Click("editor"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.Focused("editor") {
+		t.Fatal("the editor did not take the focus")
+	}
+	tt.Key(0, ui.KeyF2)
+	tt.Frame()
+	if !tt.Focused("search") {
+		t.Error("F2 did not focus the search while a field took text")
+	}
+	if other.Get() != "" {
+		t.Errorf("the editor holds %q after F2, want it to type nothing", other.Get())
+	}
+}
+
+// TestSearchBarBareShortcutYieldsTheKeyToTyping pins that a bare key, "/", is
+// not claimed by any window Shortcut while a field takes text: MyGo reports a
+// key a shortcut matched as handled even when the shortcut's function declines
+// it, so the character would never reach the field. The search's shortcut is
+// expected to exist only with nothing focused; the spy registered before it
+// fires exactly when the search's own is out of the way, showing it is gone
+// rather than silently matching.
+func TestSearchBarBareShortcutYieldsTheKeyToTyping(t *testing.T) {
+	q, other := ui.NewSignal(""), ui.NewSignal("")
+	spy := 0
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20)).Children(func() {
+			ui.Shortcut(0, ui.KeySlash, func() { spy++ })
+			SearchBar(q, SearchBarProps{ShortKey: "slash", Platform: display.HotkeyOther}).Label("search")
+			ui.TextInputBase(other).Label("editor").Style(s.Width(s.Fill))
+		})
+	}, 400, 200)
+
+	// With nothing focused, the search's shortcut, registered after the spy,
+	// hears / and takes the focus.
+	tt.Key(0, ui.KeySlash)
+	tt.Frame()
+	if !tt.Focused("search") {
+		t.Fatal("bare / did not focus the search with nothing focused")
+	}
+	if spy != 0 {
+		t.Fatalf("the spy ran %d times while the search's shortcut was registered", spy)
+	}
+
+	// A field taking text: the search's shortcut is unregistered, and / is left
+	// to the field rather than swallowed.
+	if err := tt.Click("editor"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	spy = 0
+	tt.Key(0, ui.KeySlash)
+	tt.Frame()
+	if spy != 1 {
+		t.Fatalf("a bare-key shortcut still claimed / while a field takes text (spy ran %d times)", spy)
+	}
+	if !tt.Focused("editor") {
+		t.Error("bare / did not leave the field that takes text focused")
+	}
+	tt.Type("/")
+	tt.Frame()
+	if other.Get() != "/" {
+		t.Errorf("the field holds %q, want / typed", other.Get())
+	}
+}
+
+// TestSearchBarUnmountLeavesTheSlashToTheRemainingOne pins that a SearchBar
+// takes its bare-key handler away as it unmounts: a handler the window's root
+// kept per SearchBar would stay behind, take "/" ahead of the ones still
+// mounted, and focus a field that is gone. The spy registered first shows when
+// none of the SearchBars' handlers is left in the way.
+func TestSearchBarUnmountLeavesTheSlashToTheRemainingOne(t *testing.T) {
+	q1, q2 := ui.NewSignal(""), ui.NewSignal("")
+	first, second := ui.NewSignal(true), ui.NewSignal(true)
+	spy := 0
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20)).Children(func() {
+			ui.Shortcut(0, ui.KeySlash, func() { spy++ })
+			ui.Show(first.Get, func() {
+				SearchBar(q1, SearchBarProps{ShortKey: "slash", Platform: display.HotkeyOther}).Label("first")
+			})
+			ui.Show(second.Get, func() {
+				SearchBar(q2, SearchBarProps{ShortKey: "slash", Platform: display.HotkeyOther}).Label("second")
+			})
+			ui.Button("Elsewhere")
+		})
+	}, 480, 240)
+
+	// Both mounted: the one made last hears the key first.
+	if err := tt.Click("Elsewhere"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Key(0, ui.KeySlash)
+	tt.Frame()
+	if !tt.Focused("second") {
+		t.Fatal("with both bars mounted, / did not focus the one made last")
+	}
+
+	// The last made goes: the one left takes the key.
+	second.Set(false)
+	tt.Frame()
+	if err := tt.Click("Elsewhere"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Key(0, ui.KeySlash)
+	tt.Frame()
+	if !tt.Focused("first") {
+		t.Error("after the last bar unmounted, / did not reach the remaining bar")
+	}
+	if spy != 0 {
+		t.Errorf("the spy ran %d times while a bar was mounted", spy)
+	}
+
+	// All gone: nothing of the bars hears / any more, and the spy after them
+	// runs where their handlers would have taken it.
+	first.Set(false)
+	tt.Frame()
+	if err := tt.Click("Elsewhere"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	spy = 0
+	tt.Key(0, ui.KeySlash)
+	tt.Frame()
+	if spy != 1 {
+		t.Errorf("a SearchBar's handler still took / after every bar unmounted (spy ran %d times)", spy)
+	}
+	if !tt.Focused("Elsewhere") {
+		t.Error("/ moved the focus after every bar unmounted")
+	}
+}
+
+// TestSearchBarLeavesTheSlashToAnOverlayField pins that the fallback window
+// Shortcut for a bare key is out of the way while a field in a non-modal
+// overlay takes text: MyGo tells no binding of a focus moving into an overlay,
+// and a window Shortcut takes a key it matches even when its function declines
+// it, so the shortcut has to be gone before the key is routed. The spy
+// registered before the search shows it is gone.
+func TestSearchBarLeavesTheSlashToAnOverlayField(t *testing.T) {
+	q, overlayText := ui.NewSignal(""), ui.NewSignal("")
+	show := ui.NewSignal(false)
+	spy := 0
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20)).Children(func() {
+			ui.Shortcut(0, ui.KeySlash, func() { spy++ })
+			SearchBar(q, SearchBarProps{ShortKey: "slash", Platform: display.HotkeyOther}).Label("search")
+			ui.Show(show.Get, func() {
+				ui.Overlay(func() {
+					ui.TextInputBase(overlayText).Label("overlay field").
+						Style(s.Position(s.Absolute), s.Left(20), s.Top(90), s.Width(160))
+				})
+			})
+		})
+	}, 400, 240)
+
+	show.Set(true)
+	tt.Frame()
+	if err := tt.Click("overlay field"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.Focused("overlay field") {
+		t.Fatal("the overlay field did not take the focus")
+	}
+
+	// / must type into the overlay's field, not pull the focus to the search:
+	// the search's shortcut is unregistered, and only the spy hears it.
+	spy = 0
+	tt.Key(0, ui.KeySlash)
+	tt.Frame()
+	if spy != 1 {
+		t.Errorf("the search's shortcut still matched / while the overlay's field took text (spy ran %d times)", spy)
+	}
+	if tt.Focused("search") {
+		t.Error("bare / pulled the focus out of the overlay's field")
+	}
+	if !tt.Focused("overlay field") {
+		t.Error("bare / did not leave the overlay's field focused")
+	}
+	tt.Type("/")
+	tt.Frame()
+	if overlayText.Get() != "/" {
+		t.Errorf("the overlay's field holds %q, want / typed", overlayText.Get())
+	}
+
+	// With nothing focused again, the same key focuses the search.
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	tt.Key(0, ui.KeySlash)
+	tt.Frame()
+	if !tt.Focused("search") {
+		t.Error("bare / did not focus the search once no field took text")
+	}
+}
+
+func TestSearchBarModifiedShortcutFocusesFromAField(t *testing.T) {
+	q, other := ui.NewSignal(""), ui.NewSignal("")
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20)).Children(func() {
+			SearchBar(q, SearchBarProps{ShortKey: "mod+k", Platform: display.HotkeyApple}).Label("search")
+			ui.TextInputBase(other).Label("editor").Style(s.Width(s.Fill))
+		})
+	}, 400, 200)
+	if err := tt.Click("editor"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Key(ui.Super, ui.KeyK)
+	tt.Frame()
+	if !tt.Focused("search") {
+		t.Error("Cmd+K did not focus the search while a field took text")
+	}
+}
+
+// TestSearchBarEnterShortcutLeavesAFocusedButtonItsActivation pins that an
+// Enter shortcut of a SearchBar does not take the key from a focused button:
+// MyGo lets a focused button take Enter before the window's shortcuts, and the
+// search must stay behind that, firing the button's OnClick once and leaving it
+// focused, as it did before bare keys yielded to typing.
+func TestSearchBarEnterShortcutLeavesAFocusedButtonItsActivation(t *testing.T) {
+	q := ui.NewSignal("")
+	clicks := 0
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20)).Children(func() {
+			SearchBar(q, SearchBarProps{ShortKey: "enter", Platform: display.HotkeyOther}).Label("search")
+			ui.Button("Activate").OnClick(func() { clicks++ })
+		})
+	}, 400, 200)
+	if err := tt.Focus("Activate"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.Focused("Activate") {
+		t.Fatal("the button did not take the focus")
+	}
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if clicks != 1 {
+		t.Errorf("Enter ran the button's OnClick %d times, want 1", clicks)
+	}
+	if !tt.Focused("Activate") {
+		t.Error("Enter pulled the focus out of the button to the search")
+	}
+}
+
+// TestSearchBarSpaceShortcutLeavesAFocusedButtonItsActivation pins the same for
+// Space: the focused button takes it before the window's shortcuts, its OnClick
+// runs once and it stays focused. With nothing focused, the same key focuses
+// the search instead. Space also stays out of a field that takes text, which
+// types it.
+func TestSearchBarSpaceShortcutLeavesAFocusedButtonItsActivation(t *testing.T) {
+	q, other := ui.NewSignal(""), ui.NewSignal("")
+	clicks := 0
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		ui.Column().Style(s.Padding(20)).Children(func() {
+			SearchBar(q, SearchBarProps{ShortKey: "space", Platform: display.HotkeyOther}).Label("search")
+			ui.Button("Activate").OnClick(func() { clicks++ })
+			ui.TextInputBase(other).Label("editor").Style(s.Width(s.Fill))
+		})
+	}, 400, 200)
+
+	// A focused button keeps its activation and its focus.
+	if err := tt.Focus("Activate"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Key(0, ui.KeySpace)
+	tt.Frame()
+	if clicks != 1 {
+		t.Errorf("Space ran the button's OnClick %d times, want 1", clicks)
+	}
+	if !tt.Focused("Activate") {
+		t.Error("Space pulled the focus out of the button to the search")
+	}
+
+	// A field that takes text types the space, keeping the focus.
+	if err := tt.Click("editor"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	tt.Key(0, ui.KeySpace)
+	tt.Type(" ")
+	tt.Frame()
+	if other.Get() != " " {
+		t.Errorf("the editor holds %q, want the space typed", other.Get())
+	}
+	if !tt.Focused("editor") {
+		t.Error("Space pulled the focus out of the field that takes text")
+	}
+
+	// With nothing focused, the shortcut focuses the search.
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	tt.Key(0, ui.KeySpace)
+	tt.Frame()
+	if !tt.Focused("search") {
+		t.Error("Space did not focus the search with nothing focused")
+	}
+	if clicks != 1 {
+		t.Errorf("the button's OnClick ran %d times in all, want 1", clicks)
+	}
+}
+
+func TestSearchBarShortcutYieldsToText(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mods ui.Modifiers
+		key  ui.Key
+		want bool
+	}{
+		{"slash", 0, ui.KeySlash, true},
+		{"letter", 0, ui.KeyK, true},
+		{"space", 0, ui.KeySpace, true},
+		{"shifted slash", ui.Shift, ui.KeySlash, true},
+		{"function key", 0, ui.KeyF2, false},
+		{"escape", 0, ui.KeyEscape, false},
+		{"enter", 0, ui.KeyEnter, false},
+		{"alt letter", ui.Alt, ui.KeyK, false},
+		{"cmd letter", ui.Cmd, ui.KeyK, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := searchBarShortcutYieldsToText(tc.mods, tc.key); got != tc.want {
+				t.Errorf("searchBarShortcutYieldsToText(%v, %v) = %v, want %v", tc.mods, tc.key, got, tc.want)
+			}
+		})
+	}
+}

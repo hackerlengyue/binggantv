@@ -113,7 +113,7 @@ func Upload(p UploadProps, content func()) ui.Element {
 			for _, path := range paths {
 				files = append(files, fileAt(path))
 			}
-			deliver(files, p)
+			deliver(picking, files, p)
 		})
 		b.OnFileDragOver(func(inside bool) { over.Set(inside && !disabled()) })
 	}
@@ -169,7 +169,7 @@ func openPicker(picking *uploadPicking, p UploadProps) {
 				ok := picking.alive
 				picking.mu.Unlock()
 				if ok {
-					deliver(files, p)
+					deliver(picking, files, p)
 				}
 			})
 		}
@@ -238,8 +238,32 @@ var uploadTransition = ui.Animate(&ui.Transition{
 	Colors:    true,
 })
 
-func deliver(files []File, p UploadProps) {
-	files = expandFolders(files)
+// deliver hands the files taken to p. Without Directory only files are taken, so a folder is
+// left out; with it, the folders are walked for their files off the UI thread, and what they
+// give is handed back on it.
+func deliver(picking *uploadPicking, files []File, p UploadProps) {
+	if !p.Directory {
+		files = regularFiles(files)
+	} else if hasFolder(files) {
+		c := ui.Current()
+		go func() {
+			expanded := expandFolders(files)
+			c.Post(func() {
+				picking.mu.Lock()
+				alive := picking.alive
+				picking.mu.Unlock()
+				if alive {
+					deliverFiles(expanded, p)
+				}
+			})
+		}()
+		return
+	}
+	deliverFiles(files, p)
+}
+
+// deliverFiles filters files by what p takes and hands them to p.OnFiles.
+func deliverFiles(files []File, p UploadProps) {
 	taken := make([]File, 0, len(files))
 	for _, f := range files {
 		if !matchesAccept(f, p.Accept) {
@@ -262,6 +286,35 @@ func deliver(files []File, p UploadProps) {
 	}
 }
 
+// regularFiles leaves out the folders among files, which an Upload that takes no folders does
+// not take.
+func regularFiles(files []File) []File {
+	out := make([]File, 0, len(files))
+	for _, f := range files {
+		if f.Path != "" {
+			if info, err := os.Stat(f.Path); err == nil && info.IsDir() {
+				continue
+			}
+		}
+		out = append(out, f)
+	}
+	return out
+}
+
+// hasFolder reports whether any of files is a folder, which takes walking.
+func hasFolder(files []File) bool {
+	for _, f := range files {
+		if f.Path == "" {
+			continue
+		}
+		if info, err := os.Stat(f.Path); err == nil && info.IsDir() {
+			return true
+		}
+	}
+	return false
+}
+
+// expandFolders gives the files of each folder among files, in place of the folder.
 func expandFolders(files []File) []File {
 	out := make([]File, 0, len(files))
 	for _, f := range files {

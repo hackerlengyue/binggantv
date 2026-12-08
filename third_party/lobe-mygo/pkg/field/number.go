@@ -133,7 +133,7 @@ func InputNumber(value *ui.Signal[float64], p InputNumberProps) ui.Element {
 		if p.NoControls {
 			return
 		}
-		ui.Column().Style(s.NoShrink(true), s.Margin(0, -6, 0, 0)).Children(func() {
+		ui.Column().Style(s.NoShrink(true), s.MarginEnd(-6)).Children(func() {
 			numberControl(p.Size, lucide.ChevronUp(), "numberIncrease", func() { skipBlurCommit = true }, onStepPressEnd, func() { stepBy(step) })
 			numberControl(p.Size, lucide.ChevronDown(), "numberDecrease", func() { skipBlurCommit = true }, onStepPressEnd, func() { stepBy(-step) })
 		})

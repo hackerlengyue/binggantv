@@ -3,6 +3,7 @@ package choice
 import (
 	"math"
 	"testing"
+	"time"
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
@@ -136,5 +137,95 @@ func TestSliderStepBoundsKeyboardDragAndOnChange(t *testing.T) {
 	}
 	if len(changes) == 0 || changes[len(changes)-1] != 5 {
 		t.Errorf("changes %v after dragging, want the last 5", changes)
+	}
+}
+
+func TestSliderRightToLeftReadsAndPaintsFromTheRight(t *testing.T) {
+	tk := theme.Light()
+	v := ui.NewSignal(25.0)
+	tt := sliderTester(t, v, SliderProps{}, nil)
+	tt.SetDirection(ui.RightToLeft)
+	tt.Advance(time.Second)
+	info, ok := tt.AccessByRole(ui.RoleSlider, "volume")
+	if !ok {
+		t.Fatal("no slider")
+	}
+	r := info.Bounds
+	cy := r.Y + r.H/2
+
+	// The value fills from the right, and its thumb is there: 25% leaves the left three quarters
+	// as track.
+	if got := testkit.PixelAt(tt, 300, r.X+r.W*0.85, cy); !testkit.Near(got, tk.Primary) {
+		t.Errorf("right-to-left: track at 85%% = %+v, want Primary", got)
+	}
+	if got := testkit.PixelAt(tt, 300, r.X+r.W*0.15, cy); !testkit.Near(got, testkit.Over(tk.BgLayout, tk.FillSecondary)) {
+		t.Errorf("right-to-left: track at 15%% = %+v, want FillSecondary", got)
+	}
+	if got := testkit.PixelAt(tt, 300, r.X+r.W*0.75, cy-6); !testkit.Near(got, tk.Primary) {
+		t.Errorf("right-to-left: thumb at 75%% from the left = %+v, want Primary", got)
+	}
+
+	// A click at 10% from the left is 90% along a track that starts at the right.
+	tt.ClickAt(sliderPoint(r, 0.1))
+	tt.Frame()
+	if math.Abs(v.Get()-90) > 1.5 {
+		t.Errorf("value %v after clicking 10%% from the left, want 90", v.Get())
+	}
+	// The right arrow lowers it right to left, as SliderBase has it.
+	tt.Key(0, ui.KeyRight)
+	tt.Frame()
+	if v.Get() >= 90 {
+		t.Errorf("value %v after Right right to left, want less than 90", v.Get())
+	}
+}
+
+// TestSliderFollowsRootDirectionOverride keeps the window left to right, as
+// lobe_theme's applyAPTVTheme does, and sets the direction on the root alone:
+// SliderBase reads its pointer right to left from there, so the paint must
+// follow it rather than the window's direction.
+func TestSliderFollowsRootDirectionOverride(t *testing.T) {
+	tk := theme.Light()
+	v := ui.NewSignal(25.0)
+	var root ui.Element
+	tt := testkit.NewTester(t, func() {
+		theme.Apply()
+		root = ui.Current().Root()
+		ui.Column().Style(s.Padding(40, 50), s.Width(300)).Children(func() {
+			Slider(v, SliderProps{}).Label("volume")
+		})
+	}, 300, 100)
+	root.Direction(ui.RightToLeft)
+	tt.Frame()
+
+	info, ok := tt.AccessByRole(ui.RoleSlider, "volume")
+	if !ok {
+		t.Fatal("no slider")
+	}
+	r := info.Bounds
+	cy := r.Y + r.H/2
+	if got := testkit.PixelAt(tt, 300, r.X+r.W*0.85, cy); !testkit.Near(got, tk.Primary) {
+		t.Errorf("root right to left: track at 85%% = %+v, want Primary", got)
+	}
+	if got := testkit.PixelAt(tt, 300, r.X+r.W*0.15, cy); !testkit.Near(got, testkit.Over(tk.BgLayout, tk.FillSecondary)) {
+		t.Errorf("root right to left: track at 15%% = %+v, want FillSecondary", got)
+	}
+	if got := testkit.PixelAt(tt, 300, r.X+r.W*0.75, cy-6); !testkit.Near(got, tk.Primary) {
+		t.Errorf("root right to left: thumb at 75%% from the left = %+v, want Primary", got)
+	}
+
+	// SliderBase itself reads that direction: a click at 10% from the left is
+	// 90% along the track.
+	tt.ClickAt(sliderPoint(r, 0.1))
+	tt.Frame()
+	if math.Abs(v.Get()-90) > 1.5 {
+		t.Errorf("value %v after clicking 10%% from the left, want 90", v.Get())
+	}
+
+	// Back to left to right, live: the paint follows.
+	root.Direction(ui.LeftToRight)
+	v.Set(25)
+	tt.Frame()
+	if got := testkit.PixelAt(tt, 300, r.X+r.W*0.15, cy); !testkit.Near(got, tk.Primary) {
+		t.Errorf("left to right again: track at 15%% = %+v, want Primary", got)
 	}
 }

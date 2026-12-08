@@ -160,3 +160,32 @@ func TestDropdownMenuPreservesKeyboardFocusAcrossItemsSourceUpdate(t *testing.T)
 		t.Fatalf("chosen = %v, want [rename]", chosen)
 	}
 }
+
+func TestDropdownMenuRightToLeftMirrorsItsRows(t *testing.T) {
+	open := ui.NewSignal(true)
+	var chosen []string
+	tt := menuTester(t, open, &chosen)
+	tt.SetDirection(ui.RightToLeft)
+	tt.Advance(time.Second)
+	rename, ok := tt.AccessByRole(ui.RoleMenuItem, "Rename F2")
+	if !ok {
+		t.Fatalf("no Rename row in %q", tt.Texts())
+	}
+	key, ok := tt.Find("F2")
+	if !ok {
+		t.Fatal("no F2 hotkey")
+	}
+	// The cap hangs 7 DIPs over the row's end, the left right to left, with 8 DIPs of its own
+	// padding before the text.
+	if want := rename.Bounds.X + 12 - 7 + 8; key.X < want-1.5 || key.X > want+1.5 {
+		t.Errorf("hotkey F2 at x %v, want %v at the row's end", key.X, want)
+	}
+	dup, ok := tt.AccessByRole(ui.RoleMenuItem, "Duplicate x2")
+	if !ok {
+		t.Fatal("no Duplicate row")
+	}
+	extra, ok := tt.Find("x2")
+	if !ok || extra.X < dup.Bounds.X+12-0.5 || extra.X > dup.Bounds.X+12+0.5 {
+		t.Errorf("extra at %+v (shown %v), want flush with the row's end %v", extra, ok, dup.Bounds.X+12)
+	}
+}

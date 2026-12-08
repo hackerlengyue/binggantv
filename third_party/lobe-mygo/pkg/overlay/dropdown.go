@@ -203,7 +203,7 @@ func menuItem(m *ui.MenuParts, entry *ui.Store[menuEntry], choose func(string)) 
 					}
 					ui.Icon(svg).Style(
 						s.FontSize(14),
-						s.Margin(0, 12, 0, 0),
+						s.MarginEnd(12),
 						theme.Style(func(tk *theme.Tokens) s.Attr {
 							it := entry.Get().item
 							switch {
@@ -222,7 +222,7 @@ func menuItem(m *ui.MenuParts, entry *ui.Store[menuEntry], choose func(string)) 
 				ui.Text(extra).Style(
 					s.Font("monospace"),
 					s.FontSize(12),
-					s.Padding(0, 0, 0, 16),
+					s.PaddingStart(16),
 					s.SingleLine(true),
 					theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextTertiary) }),
 				)
@@ -230,7 +230,7 @@ func menuItem(m *ui.MenuParts, entry *ui.Store[menuEntry], choose func(string)) 
 			ui.Show(func() bool { return hotkey.Get() != "" }, func() {
 				// The cap sits 5 DIPs from the row's top, bottom and end alike, so its glyphs line up
 				// with the icon's 12 DIP inset; the negative margins keep it from growing the 32 DIP row.
-				display.Hotkey(hotkey, display.HotkeyProps{Compact: true}).Style(s.Margin(-2, -7, -2, 16))
+				display.Hotkey(hotkey, display.HotkeyProps{Compact: true}).Style(s.MarginY(-2), s.MarginStart(16), s.MarginEnd(-7))
 			})
 		})
 	})

@@ -237,3 +237,28 @@ func TestModalOpenedByAClickShows(t *testing.T) {
 		t.Errorf("texts %q, want the modal open", tt.Texts())
 	}
 }
+
+func TestModalRightToLeftMirrorsItsHeader(t *testing.T) {
+	a := newModalApp(true)
+	tt := modalTester(t, a, ModalProps{Title: "Delete files", Width: 400})
+	tt.SetDirection(ui.RightToLeft)
+	settle(tt)
+	panel, ok := tt.AccessByRole(ui.RoleDialog, "")
+	if !ok {
+		t.Fatal("no dialog panel")
+	}
+	title, ok := tt.Find("Delete files")
+	if !ok {
+		t.Fatalf("no title in %q", tt.Texts())
+	}
+	if end := title.X + title.W; end < panel.Bounds.X+panel.Bounds.W-16-1 || end > panel.Bounds.X+panel.Bounds.W-16+1 {
+		t.Errorf("title ends at %v, want 16 in from the panel's start %v", end, panel.Bounds.X+panel.Bounds.W)
+	}
+	closeInfo, ok := tt.AccessByRole(ui.RoleButton, "Close")
+	if !ok {
+		t.Fatal("no Close button")
+	}
+	if x := closeInfo.Bounds.X + closeInfo.Bounds.W/2; x > panel.Bounds.X+panel.Bounds.W/2 {
+		t.Errorf("Close at x %v is not at the panel's end right to left", x)
+	}
+}

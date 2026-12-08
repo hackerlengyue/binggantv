@@ -127,9 +127,9 @@ func Steps(p StepsProps) ui.Element {
 					}))
 					switch {
 					case p.Vertical && p.Dot:
-						conn.Style(s.Position(s.Absolute), s.Top(20), s.Bottom(4), s.Left(3), s.Width(1))
+						conn.Style(s.Position(s.Absolute), s.Top(20), s.Bottom(4), s.InsetStart(3), s.Width(1))
 					case p.Vertical:
-						conn.Style(s.Position(s.Absolute), s.Top(26), s.Bottom(4), s.Left(11), s.Width(1))
+						conn.Style(s.Position(s.Absolute), s.Top(26), s.Bottom(4), s.InsetStart(11), s.Width(1))
 					default:
 						conn.Style(s.Height(1), s.Grow(1), s.MinWidth(16))
 					}

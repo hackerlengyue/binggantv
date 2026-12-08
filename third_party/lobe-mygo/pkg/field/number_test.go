@@ -114,3 +114,23 @@ func TestInputPasswordHidesUntilShown(t *testing.T) {
 		t.Error("toggle not renamed to Hide password")
 	}
 }
+
+func TestInputNumberRightToLeftPutsTheStepperAtTheEnd(t *testing.T) {
+	v := ui.NewSignal(1.0)
+	tt := numberTester(t, v, InputNumberProps{})
+	tt.SetDirection(ui.RightToLeft)
+	tt.Advance(time.Second)
+	field := role(t, tt, ui.RoleTextField, "count")
+	inc := role(t, tt, ui.RoleButton, "Increase")
+	dec := role(t, tt, ui.RoleButton, "Decrease")
+	if inc.X+inc.W > field.X+1 {
+		t.Errorf("Increase %v is not left of the field %v right to left", inc, field)
+	}
+	if dec.X+dec.W > field.X+1 {
+		t.Errorf("Decrease %v is not left of the field %v right to left", dec, field)
+	}
+	tt.ClickAt(inc.Center())
+	if v.Get() != 2 {
+		t.Errorf("value %v after Increase right to left, want 2", v.Get())
+	}
+}

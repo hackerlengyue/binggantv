@@ -5,6 +5,7 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/internal/rtl"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
@@ -19,7 +20,7 @@ type SwitchProps struct {
 }
 
 type switchMetrics struct {
-	w, h, thumb, checkedX, pressedCheckedX, pressedWidth float32
+	w, h, thumb, checkedX, pressedWidth float32
 }
 
 var switchTransition = ui.Animate(&ui.Transition{
@@ -32,9 +33,9 @@ var switchTransition = ui.Animate(&ui.Transition{
 // or with Space or Enter while it has the focus. Label or LabelText names it to assistive
 // technology. Attach .OnChange to hear the user's own changes, not the app's.
 func Switch(on *ui.Signal[bool], p SwitchProps) ui.Element {
-	m := switchMetrics{36, 22, 18, 14, 10, 22}
+	m := switchMetrics{36, 22, 18, 14, 22}
 	if p.Size == theme.Small {
-		m = switchMetrics{28, 16, 12, 12, 8, 16}
+		m = switchMetrics{28, 16, 12, 12, 16}
 	}
 
 	track := ui.SwitchBase(on)
@@ -69,28 +70,47 @@ func Switch(on *ui.Signal[bool], p SwitchProps) ui.Element {
 	pressed := ui.NewSignal(false)
 	track.OnPress(pressed.Set)
 
-	targetX, targetW := func() float32 {
+	// The thumb's travel is a progress from 0 (off) to 1 (on), independent of
+	// the reading direction. A direction flip only changes the sign the
+	// progress is read with, so the first frame after the flip paints the
+	// thumb at the other end of the pill: animating the signed offset across
+	// a flip would start it at the edge it just left, past the pill's border.
+	onProgress := ui.AnimateTo(func() float32 {
 		if on.Get() {
-			if pressed.Get() {
-				return m.pressedCheckedX
-			}
-			return m.checkedX
+			return 1
 		}
 		return 0
-	}, func() float32 {
+	}, motion.SwitchThumb)
+	targetW := func() float32 {
 		if pressed.Get() {
 			return m.pressedWidth
 		}
 		return m.thumb
 	}
+	// The width is animated here, not by a transition, so that the offset
+	// below reads the width being painted. The pressed width's own spring
+	// settles apart from the press's progress, and an offset taken from the
+	// progress would carry the wider thumb past the pill's inset between
+	// the two: the edge that stays put has to be read off the width itself.
+	width := ui.AnimateTo(targetW, motion.SwitchThumb)
 
 	track.Children(func() {
+		dir := rtl.Track()
 		ui.Box().Style(
 			s.Height(m.thumb),
 			s.Radius(m.thumb/2),
-			s.Width(targetW),
-			s.X(targetX),
-			ui.Animate(&ui.Transition{Animation: motion.SwitchThumb, Width: true, Pose: true}),
+			s.Width(width.Get),
+			s.X(func() float32 {
+				// Checked, the thumb rests at its end of the track; pressed, it
+				// pulls in as it widens so that edge of the pill holds still:
+				// it grows into the track by however much wider it got.
+				x := m.checkedX - (width.Get() - m.thumb)
+				if dir.Get() {
+					// The thumb starts at the right in a right-to-left row: checked, it moves left.
+					x = -x
+				}
+				return onProgress.Get() * x
+			}),
 			theme.Style(func(tk *theme.Tokens) s.Attr {
 				return s.Of(
 					s.Background(tk.BgContainer),

@@ -106,7 +106,7 @@ func DatePicker(value *ui.Signal[time.Time], p DatePickerProps) ui.Element {
 			x.Label(l10n.Bind("clear"))
 			x.Style(
 				s.Position(s.Absolute),
-				s.Right(10),
+				s.InsetEnd(10),
 				s.Top(0),
 				s.Height(s.Fill),
 				s.Width(16),

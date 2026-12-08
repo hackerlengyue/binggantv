@@ -47,7 +47,7 @@ func SearchBar(query *ui.Signal[string], p SearchBarProps) *ui.TextInputElement 
 			icon = ui.Icon(lucide.Search())
 		}
 		icon.Style(
-			s.Margin(0, 4, 0, 0),
+			s.MarginEnd(4),
 			s.NoShrink(true),
 			theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextPlaceholder) }),
 		)
@@ -118,8 +118,50 @@ func SearchBar(query *ui.Signal[string], p SearchBarProps) *ui.TextInputElement 
 	})
 	if p.ShortKey != "" {
 		if mods, key, ok := display.HotkeyBinding(p.ShortKey, p.Platform); ok {
-			ui.Shortcut(mods, key, func() { in.Focus() })
+			if searchBarShortcutYieldsToText(mods, key) {
+				// A key that types, as "/" or Space, types where a field
+				// takes text. A window Shortcut takes a key it matches even
+				// when its function declines it, so while a field takes text
+				// the shortcut must not be registered for a key the field
+				// would type: in a non-modal overlay's panel no binding tells
+				// of a focus moving into the panel. A shortcut can only take a
+				// key, so the guard is applied as each key comes, and reading
+				// the keys held has it applied again then, before the key is
+				// routed.
+				c := ui.Current()
+				ui.Show(func() bool {
+					c.KeysDown()
+					return !c.FocusTakesText()
+				}, func() {
+					ui.Shortcut(mods, key, func() { in.Focus() })
+				})
+			} else {
+				// A key that types nothing, as F2 or Enter, keeps the
+				// shortcut while a field takes text. Registered as a window
+				// Shortcut, never on the root's OnKey: a focused button takes
+				// Space and Enter before the window's shortcuts, and the
+				// search must stay behind that activation.
+				ui.Shortcut(mods, key, func() { in.Focus() })
+			}
 		}
 	}
 	return in
+}
+
+// searchBarShortcutYieldsToText reports whether a focused field takes the
+// shortcut's key as text, so that the shortcut leaves it: a key that types a
+// character with Shift at most, as "/" types a slash. A function key as F2
+// types nothing, and neither does Escape, so they keep the shortcut even
+// while a field has the focus.
+func searchBarShortcutYieldsToText(mods ui.Modifiers, key ui.Key) bool {
+	if mods&^ui.Shift != 0 {
+		return false
+	}
+	switch key {
+	case ui.KeySpace, ui.KeyMinus, ui.KeyEqual, ui.KeyComma, ui.KeyPeriod, ui.KeySlash,
+		ui.KeySemicolon, ui.KeyQuote, ui.KeyBracketLeft, ui.KeyBracketRight,
+		ui.KeyBackslash, ui.KeyBackquote:
+		return true
+	}
+	return key >= ui.Key0 && key <= ui.Key9 || key >= ui.KeyA && key <= ui.KeyZ
 }

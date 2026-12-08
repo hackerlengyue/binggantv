@@ -6,6 +6,7 @@ import (
 
 	s "github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
+	"github.com/lobehub/lobe-mygo/pkg/internal/rtl"
 	"github.com/lobehub/lobe-mygo/pkg/motion"
 	"github.com/lobehub/lobe-mygo/pkg/theme"
 )
@@ -49,6 +50,8 @@ func Slider(value *ui.Signal[float64], p SliderProps) ui.Element {
 	if p.Disabled {
 		sl.Disabled(true).Style(s.Cursor(s.CursorNotAllowed))
 	}
+	var dir *ui.Signal[bool]
+	sl.Children(func() { dir = rtl.Track() })
 
 	hovered, pressed := ui.NewSignal(false), ui.NewSignal(false)
 	sl.OnHover(hovered.Set)
@@ -65,6 +68,7 @@ func Slider(value *ui.Signal[float64], p SliderProps) ui.Element {
 	ui.Effect(func() {
 		value.Get()
 		ring.Get()
+		dir.Get()
 		sl.Repaint()
 	})
 
@@ -86,8 +90,18 @@ func Slider(value *ui.Signal[float64], p SliderProps) ui.Element {
 		x0, w := r.X+thumbW/2, r.W-thumbW
 		cy := r.Y + r.H/2
 		x := x0 + w*frac()
+		rightToLeft := dir.Peek()
+		if rightToLeft {
+			// SliderBase reads right to left: the value fills from the right, as it is set from
+			// there.
+			x = x0 + w*(1-frac())
+		}
 		pt.Fill(ui.Rect{X: x0, Y: cy - 2, W: w, H: 4}, track, 2)
-		pt.Fill(ui.Rect{X: x0, Y: cy - 2, W: x - x0, H: 4}, fill, 2)
+		if rightToLeft {
+			pt.Fill(ui.Rect{X: x, Y: cy - 2, W: x0 + w - x, H: 4}, fill, 2)
+		} else {
+			pt.Fill(ui.Rect{X: x0, Y: cy - 2, W: x - x0, H: 4}, fill, 2)
+		}
 		thumb := ui.Rect{X: x - thumbW/2, Y: cy - thumbH/2, W: thumbW, H: thumbH}
 		if ring := ring.Peek(); ring > 0 {
 			o := 2 * ring

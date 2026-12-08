@@ -42,6 +42,11 @@ var segmentSlide = ui.Animation{Duration: 240 * time.Millisecond, Ease: motion.E
 // Segmented shows a row of options of which selected holds the chosen index, and sets it as one
 // is clicked or reached with the arrow keys.
 func Segmented(selected *ui.Signal[int], options []string, p SegmentedProps) ui.Element {
+	if selected == nil {
+		// With no selection to write, the options still show: the choices go to a signal of
+		// this control's own.
+		selected = ui.NewSignal(0)
+	}
 	height, padding, fontSize := float32(32), float32(12), float32(13)
 	switch p.Size {
 	case theme.Small:
@@ -176,7 +181,7 @@ func segmentOffset(sizes []ui.Reader[ui.Size], i int) float32 {
 
 // segmentIndex reads selected, kept within the options.
 func segmentIndex(selected *ui.Signal[int], n int) int {
-	if n == 0 {
+	if n == 0 || selected == nil {
 		return 0
 	}
 	return min(max(selected.Get(), 0), n-1)
