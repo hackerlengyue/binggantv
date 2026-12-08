@@ -426,15 +426,6 @@ func (r *Receiver) Start(ctx context.Context) (addr string, err error) {
 	return run.addressFor(firstSSDPInterfaceIP(interfaces), nil), err
 }
 
-// SetMaxUploadBytes caps the body of POST /media/upload. A non-positive value
-// restores the 512 MiB default. Call it before Start; a running receiver keeps
-// the limit it started with.
-func (r *Receiver) SetMaxUploadBytes(limit int64) {
-	r.mu.Lock()
-	r.MaxUploadBytes = limit
-	r.mu.Unlock()
-}
-
 // SSDPAddress returns the active UDP socket address, if enabled.
 func (r *Receiver) SSDPAddress() string {
 	r.mu.Lock()
@@ -448,11 +439,6 @@ func (r *Receiver) SSDPAddress() string {
 		return ""
 	}
 	return r.run.ssdp[0].conn.LocalAddr().String()
-}
-
-// SetTransportState reports a local playback change.
-func (r *Receiver) SetTransportState(state string) {
-	r.setTransportState(state, nil, nil)
 }
 
 // SetTransportStateForMedia reports a local transport change for the given media generation.
@@ -489,16 +475,6 @@ func (r *Receiver) setTransportState(state string, mediaGen, commandSeq *uint64)
 	run.unlockCommands()
 }
 
-// SetPosition reports a local seek, including while transport is stopped.
-func (r *Receiver) SetPosition(pos time.Duration) {
-	r.setPosition(pos, nil, nil)
-}
-
-// SetPositionForMedia reports a local seek for the given media generation.
-func (r *Receiver) SetPositionForMedia(mediaGen uint64, pos time.Duration) {
-	r.SetPositionForMediaWithHook(mediaGen, pos, nil)
-}
-
 // SetPositionForMediaWithHook updates the position and runs onApplied while
 // holding the SOAP command lock. The hook must not call back into the Receiver.
 func (r *Receiver) SetPositionForMediaWithHook(mediaGen uint64, pos time.Duration, onApplied func()) bool {
@@ -509,16 +485,6 @@ func (r *Receiver) setPosition(pos time.Duration, mediaGen *uint64, onApplied fu
 	return r.updateMedia(mediaGen, onApplied, func(media *ReceivedMedia) {
 		media.Position = max(0, pos)
 	})
-}
-
-// SetVolumeForMedia reports a local volume change for the given media generation.
-func (r *Receiver) SetVolumeForMedia(mediaGen uint64, volume int) {
-	r.UpdateRenderingForMedia(mediaGen, &volume, nil, nil)
-}
-
-// SetMuteForMedia reports a local mute change for the given media generation.
-func (r *Receiver) SetMuteForMedia(mediaGen uint64, muted bool) {
-	r.UpdateRenderingForMedia(mediaGen, nil, &muted, nil)
 }
 
 // UpdateRenderingForMedia applies the supplied controls and runs onApplied

@@ -323,15 +323,6 @@ func writeStreamInfFrameRate(out *strings.Builder, attr string) {
 	out.Write(strconv.AppendFloat(buf[:0], rate, 'f', 3, 64))
 }
 
-// BuildMiniMaster retains the chosen variant, its renditions, and master playback tags.
-func BuildMiniMaster(mp *MasterPlaylist, chosen Variant, baseURL *url.URL) string {
-	out, err := BuildMiniMasterBounded(mp, chosen, baseURL, source.MaxExpandedHLSPlaylistBytes)
-	if err != nil {
-		return ""
-	}
-	return out
-}
-
 // BuildMiniMasterBounded builds a mini-master playlist while bounding resolved URI lengths
 // and total output size so long base URL paths cannot amplify memory usage.
 func BuildMiniMasterBounded(mp *MasterPlaylist, chosen Variant, baseURL *url.URL, maxBytes int) (string, error) {

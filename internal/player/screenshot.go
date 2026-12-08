@@ -408,19 +408,3 @@ func publishScreenshotPNG(ctx context.Context, stagedPath, destination string, l
 	}
 	return err
 }
-
-// RedactScreenshotError scrubs URLs, query tokens, and credential headers from
-// an error string so neither logs nor UI toasts can expose stream secrets.
-func RedactScreenshotError(raw string, targets ...string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	b := &ffmpegStderr{}
-	_, _ = b.Write([]byte(s))
-	out := strings.TrimSpace(b.summary(targets...))
-	if out == "" {
-		return "截图失败"
-	}
-	return out
-}

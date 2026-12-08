@@ -152,15 +152,6 @@ func (f *FusionSyncEngine) SetOffsetMs(offsetMs int) {
 	f.mu.Unlock()
 }
 
-// AdjustOffsetMs steps calibration by deltaMs (typically ±100ms) and returns the new offset.
-func (f *FusionSyncEngine) AdjustOffsetMs(deltaMs int) int {
-	f.mu.Lock()
-	f.runtimeOffsetMs = addOffsetMs(f.runtimeOffsetMs, deltaMs)
-	v := f.runtimeOffsetMs
-	f.mu.Unlock()
-	return v
-}
-
 // SetHomePodMode enables/disables fixed HomePod AirPlay audio latency compensation (-200ms).
 func (f *FusionSyncEngine) SetHomePodMode(enabled bool) {
 	f.mu.Lock()

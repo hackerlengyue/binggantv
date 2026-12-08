@@ -1054,9 +1054,36 @@ func (c *Controller) Pause(ctx context.Context) error {
 }
 
 func (c *Controller) Seek(ctx context.Context, d time.Duration) error {
-	return c.runPlaybackCommand(ctx, func(ctx context.Context, dev Device) error {
+	var (
+		notifyCastID uint64
+		notifyPos    PositionInfo
+		notifyFn     func(uint64, PositionInfo)
+	)
+	err := c.runSessionCommand(ctx, func(ctx context.Context, session *castSession) error {
+		dev := session.device
+		if dev.usesOpenHomePlaylist() {
+			owned, err := c.client.ownsOpenHomeEntry(ctx, dev.OpenHomePlaylistControlURL, session.openHomeEntry())
+			if err != nil {
+				return err
+			}
+			if !owned {
+				return ErrNoActiveCast
+			}
+		}
 		if expectedURI, ok := ctx.Value(expectedTrackURIKey{}).(string); ok && expectedURI != "" {
-			if curURI := c.currentObservedTrackURI(); curURI != "" && !SameMediaURI(curURI, expectedURI) {
+			if c.hasPublishedTrackAdvanceFrom(session, expectedURI) {
+				return ErrStaleTrack
+			}
+			if !dev.usesOpenHomePlaylist() && dev.AVTransportURL != "" {
+				stale, cid, pos, onUpdate, probeErr := c.verifySeekTrackURILocked(ctx, session, expectedURI)
+				if probeErr != nil {
+					return probeErr
+				}
+				if stale {
+					notifyCastID, notifyPos, notifyFn = cid, pos, onUpdate
+					return ErrStaleTrack
+				}
+			} else if curURI := c.currentObservedTrackURI(); curURI != "" && !SameMediaURI(curURI, expectedURI) {
 				return ErrStaleTrack
 			}
 		}
@@ -1071,6 +1098,97 @@ func (c *Controller) Seek(ctx context.Context, d time.Duration) error {
 		}
 		return err
 	})
+	if notifyFn != nil {
+		notifyFn(notifyCastID, notifyPos)
+	}
+	return err
+}
+
+func (c *Controller) hasPublishedTrackAdvanceFrom(session *castSession, expectedURI string) bool {
+	if session == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.active == nil || c.active.resources != session.resources || !c.active.hasLastPosition {
+		return false
+	}
+	lastURI := strings.TrimSpace(c.active.lastPosition.TrackURI)
+	return !positionProbeInconclusive(lastURI) && !SameMediaURI(lastURI, expectedURI)
+}
+
+func (c *Controller) verifySeekTrackURILocked(ctx context.Context, session *castSession, expectedURI string) (bool, uint64, PositionInfo, func(uint64, PositionInfo), error) {
+	dev := session.device
+	pos, posErr := c.client.GetPositionInfoWithService(ctx, dev.AVTransportURL, dev.AVTransportService())
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return false, 0, PositionInfo{}, nil, ctxErr
+	}
+	liveURI := strings.TrimSpace(pos.TrackURI)
+	if posErr != nil || positionProbeInconclusive(liveURI) || pos.TrackDuration <= 0 {
+		media, mErr := c.client.GetMediaInfoWithService(ctx, dev.AVTransportURL, dev.AVTransportService())
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return false, 0, PositionInfo{}, nil, ctxErr
+		}
+		if mErr == nil {
+			curURI := strings.TrimSpace(media.CurrentURI)
+			if (posErr != nil || positionProbeInconclusive(liveURI)) && !positionProbeInconclusive(curURI) {
+				liveURI = curURI
+				pos = PositionInfo{
+					TrackURI:        curURI,
+					TrackDuration:   media.MediaDuration,
+					RelTime:         0,
+					PositionUnknown: true,
+				}
+				posErr = nil
+			} else if posErr == nil && pos.TrackDuration <= 0 && media.MediaDuration > 0 &&
+				(positionProbeInconclusive(curURI) || SameMediaURI(curURI, liveURI)) {
+				pos.TrackDuration = media.MediaDuration
+			}
+		}
+	}
+	if !positionProbeInconclusive(liveURI) {
+		if !SameMediaURI(liveURI, expectedURI) {
+			session.resources.promoteMatchingRelay(liveURI)
+			pos.TrackURI = liveURI
+			cid, recorded, fn := c.recordSessionPositionInfo(session, pos)
+			return true, cid, recorded, fn, nil
+		}
+		c.noteObservedTrackURI(session, liveURI)
+		return false, 0, PositionInfo{}, nil, nil
+	}
+	if curURI := c.currentObservedTrackURI(); curURI != "" && !SameMediaURI(curURI, expectedURI) {
+		return true, 0, PositionInfo{}, nil, nil
+	}
+	return false, 0, PositionInfo{}, nil, nil
+}
+
+func (c *Controller) recordSessionPositionInfo(session *castSession, pos PositionInfo) (uint64, PositionInfo, func(uint64, PositionInfo)) {
+	if session == nil {
+		return 0, PositionInfo{}, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.active == nil || c.active.resources != session.resources || c.castRequestID != c.active.requestID {
+		return 0, PositionInfo{}, nil
+	}
+	castID := c.active.originID
+	if castID == 0 {
+		castID = c.active.requestID
+	}
+	pos.Epoch = c.positionEpoch
+	if !positionProbeInconclusive(pos.TrackURI) {
+		prev := strings.TrimSpace(c.active.observedTrackURI)
+		if positionProbeInconclusive(prev) {
+			prev = strings.TrimSpace(c.status.StreamURL)
+		}
+		if !positionProbeInconclusive(prev) && !SameMediaURI(pos.TrackURI, prev) {
+			c.active.trackAdvanced = true
+		}
+		c.active.observedTrackURI = strings.TrimSpace(pos.TrackURI)
+	}
+	c.active.lastPosition = pos
+	c.active.hasLastPosition = true
+	return castID, pos, c.onPositionUpdate
 }
 
 func (c *Controller) currentObservedTrackURI() string {

@@ -1131,12 +1131,6 @@ func (p *SleepPreventer) acquireLock() (*SleepLock, error) {
 	return &SleepLock{state: &sleepLockState{p: p}}, nil
 }
 
-var defaultSleepPreventer = newSleepPreventer()
-
-// AcquireSleepLock keeps the display and the system awake until Release is
-// called on the returned lock. Overlapping locks share one platform assertion.
-func AcquireSleepLock() (*SleepLock, error) { return defaultSleepPreventer.acquireLock() }
-
 // processSleepHolder is a sleepHolder backed by a helper process. A waiter
 // goroutine reaps the process and then closes done, so stop() returns with no
 // zombie left behind.

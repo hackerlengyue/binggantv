@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -886,5 +887,266 @@ func TestWritePreOpenProbeResultContentLengthTracksParkedPrefix(t *testing.T) {
 	}
 	if got := w.header.Get("X-Kankan-Upstream-Content-Length"); got != "4096" {
 		t.Fatalf("upstream Content-Length header = %q, want 4096", got)
+	}
+}
+
+func TestPreOpenCacheBypassesLLHLSDirectivesAndDifferingQuery(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		extra     string
+		wantSeq   int
+		wantHits  int32
+		wantQuery string
+	}{
+		{
+			name:      "blocking msn directive",
+			extra:     "_HLS_msn=2",
+			wantSeq:   2,
+			wantHits:  2,
+			wantQuery: "_HLS_msn=2",
+		},
+		{
+			name:      "blocking part directive",
+			extra:     "_HLS_msn=2&_HLS_part=1",
+			wantSeq:   2,
+			wantHits:  2,
+			wantQuery: "_HLS_msn=2&_HLS_part=1",
+		},
+		{
+			name:      "delta skip directive",
+			extra:     "_HLS_skip=YES",
+			wantSeq:   2,
+			wantHits:  2,
+			wantQuery: "_HLS_skip=YES",
+		},
+		{
+			name:      "differing query parameter",
+			extra:     "reload=2",
+			wantSeq:   2,
+			wantHits:  2,
+			wantQuery: "",
+		},
+		{
+			name:      "matching probed query reuses cache",
+			extra:     "",
+			wantSeq:   1,
+			wantHits:  1,
+			wantQuery: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits atomic.Int32
+			var lastRawQuery atomic.Value
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				seq := int(hits.Add(1))
+				lastRawQuery.Store(r.URL.RawQuery)
+				w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+				fmt.Fprintf(w, "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-SERVER-CONTROL:CAN-BLOCK-RELOAD=YES,CAN-SKIP-UNTIL=12.0\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:%d\n#EXTINF:2.0,\nseg-%d.ts\n", seq, seq)
+			}))
+			t.Cleanup(origin.Close)
+
+			relay := NewRelayServer(false)
+			defer relay.Close()
+
+			sess, err := relay.StartNativeProxySession(t.Context(), SessionRequest{
+				URL:                origin.URL + "/live/ll.m3u8",
+				DisableSystemProxy: true,
+				HTTPClient:         origin.Client(),
+			})
+			if err != nil {
+				t.Fatalf("StartNativeProxySession: %v", err)
+			}
+			defer sess.Stop()
+
+			client := origin.Client()
+			sess.BeginPreOpenProbe()
+			_, probeBody := nativeProxyGet(t, client, sess.LocalURL)
+			sess.EndPreOpenProbe()
+
+			if !strings.Contains(string(probeBody), "#EXT-X-MEDIA-SEQUENCE:1\n") {
+				t.Fatalf("probe playlist missing sequence 1:\n%s", probeBody)
+			}
+			if got := hits.Load(); got != 1 {
+				t.Fatalf("origin hits after probe = %d, want 1", got)
+			}
+
+			targetURL := sess.LocalURL
+			if tc.extra != "" {
+				targetURL += "&" + tc.extra
+			}
+			_, nextBody := nativeProxyGet(t, client, targetURL)
+			wantTag := fmt.Sprintf("#EXT-X-MEDIA-SEQUENCE:%d\n", tc.wantSeq)
+			if !strings.Contains(string(nextBody), wantTag) {
+				t.Fatalf("reload body for %q missing %q:\n%s", tc.extra, strings.TrimSpace(wantTag), nextBody)
+			}
+			if got := hits.Load(); got != tc.wantHits {
+				t.Fatalf("origin hits = %d, want %d", got, tc.wantHits)
+			}
+			if tc.wantQuery != "" {
+				gotQ, _ := lastRawQuery.Load().(string)
+				if gotQ != tc.wantQuery {
+					t.Fatalf("origin forwarded RawQuery = %q, want %q", gotQ, tc.wantQuery)
+				}
+			}
+			// After an LL-HLS directive reload advances past sequence 1, a later
+			// plain recovery reload without directives must not regress to the
+			// stale pre-open cached sequence 1 either.
+			if strings.HasPrefix(tc.extra, "_HLS_") {
+				_, plainBody := nativeProxyGet(t, client, sess.LocalURL)
+				if !strings.Contains(string(plainBody), "#EXT-X-MEDIA-SEQUENCE:3\n") {
+					t.Fatalf("post-directive plain reload regressed to stale cached sequence:\n%s", plainBody)
+				}
+			}
+		})
+	}
+}
+
+type benchFixedChunkBody struct {
+	remaining int64
+}
+
+func (r *benchFixedChunkBody) Read(p []byte) (int, error) {
+	if r.remaining <= 0 {
+		return 0, io.EOF
+	}
+	n := len(p)
+	if int64(n) > r.remaining {
+		n = int(r.remaining)
+	}
+	r.remaining -= int64(n)
+	return n, nil
+}
+
+func (r *benchFixedChunkBody) Close() error { return nil }
+
+type benchRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f benchRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+type benchDeadlineResponseWriter struct {
+	hdr      http.Header
+	deadline time.Time
+	written  int64
+}
+
+func (w *benchDeadlineResponseWriter) Header() http.Header         { return w.hdr }
+func (w *benchDeadlineResponseWriter) WriteHeader(int)             {}
+func (w *benchDeadlineResponseWriter) SetWriteDeadline(t time.Time) error {
+	w.deadline = t
+	return nil
+}
+func (w *benchDeadlineResponseWriter) Write(p []byte) (int, error) {
+	w.written += int64(len(p))
+	return len(p), nil
+}
+
+func BenchmarkRelayPump_100MB(b *testing.B) {
+	const totalBytes = 100 << 20
+	b.SetBytes(totalBytes)
+	b.ReportAllocs()
+
+	baseReq, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://origin.example/4k.ts", nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	srcBody := &benchFixedChunkBody{}
+	rt := relayIdleTransport{
+		base: benchRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			srcBody.remaining = totalBytes
+			return &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: totalBytes,
+				Body:          srcBody,
+				Request:       req,
+			}, nil
+		}),
+		timeout: 10 * time.Second,
+	}
+	sink := &benchDeadlineResponseWriter{hdr: make(http.Header, 4)}
+	sess := &Session{}
+
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		sink.written = 0
+		resp, err := rt.RoundTrip(baseReq)
+		if err != nil {
+			b.Fatal(err)
+		}
+		cw := countingResponseWriter{ResponseWriter: sink, session: sess}
+		copied, err := cw.ReadFrom(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil || copied != totalBytes || sink.written != totalBytes {
+			b.Fatalf("copied=%d written=%d err=%v", copied, sink.written, err)
+		}
+	}
+}
+
+type blockingCtxBody struct {
+	ctx    context.Context
+	chunks chan []byte
+}
+
+func (b *blockingCtxBody) Read(p []byte) (int, error) {
+	select {
+	case chunk, ok := <-b.chunks:
+		if !ok {
+			return 0, io.EOF
+		}
+		return copy(p, chunk), nil
+	case <-b.ctx.Done():
+		return 0, b.ctx.Err()
+	}
+}
+
+func (b *blockingCtxBody) Close() error { return nil }
+
+func TestRelayIdleBodyTimeoutAndDownstreamPause(t *testing.T) {
+	const idleTimeout = 45 * time.Millisecond
+	chunks := make(chan []byte, 4)
+	rt := relayIdleTransport{
+		base: benchRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       &blockingCtxBody{ctx: req.Context(), chunks: chunks},
+				Request:    req,
+			}, nil
+		}),
+		timeout: idleTimeout,
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://origin.example/live.ts", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := rt.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	// Fast read #1 followed by a long pause (> 2x idleTimeout) OUTSIDE Read
+	// (simulating downstream write backpressure) must NOT trigger errRelayReadIdle.
+	chunks <- []byte("chunk-1")
+	buf := make([]byte, 32)
+	n, err := resp.Body.Read(buf)
+	if err != nil || string(buf[:n]) != "chunk-1" {
+		t.Fatalf("read #1 = (%q, %v), want chunk-1", buf[:n], err)
+	}
+	time.Sleep(2 * idleTimeout)
+
+	chunks <- []byte("chunk-2")
+	n, err = resp.Body.Read(buf)
+	if err != nil || string(buf[:n]) != "chunk-2" {
+		t.Fatalf("read #2 after downstream pause = (%q, %v), want chunk-2", buf[:n], err)
+	}
+
+	// Now block inside Read without upstream data: must expire with errRelayReadIdle.
+	start := time.Now()
+	_, err = resp.Body.Read(buf)
+	elapsed := time.Since(start)
+	if !errors.Is(err, errRelayReadIdle) {
+		t.Fatalf("stalled read err = %v, want %v", err, errRelayReadIdle)
+	}
+	if elapsed < idleTimeout*8/10 || elapsed > 500*time.Millisecond {
+		t.Fatalf("stalled read timed out in %v, expected near %v", elapsed, idleTimeout)
 	}
 }

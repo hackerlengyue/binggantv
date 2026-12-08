@@ -69,10 +69,6 @@ type mp4Media struct {
 	hasAudio        bool
 }
 
-func probeMP4Layout(p *mediaPrefix) mp4Layout {
-	return probeMP4Media(p).layout
-}
-
 func probeMP4Media(p *mediaPrefix) mp4Media {
 	probe := mp4Probe{
 		input: io.LimitedReader{R: io.MultiReader(bytes.NewReader(p.data), p.rest), N: maxMP4ProbeBytes},

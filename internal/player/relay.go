@@ -288,9 +288,11 @@ type Session struct {
 	upstreamSess      *Session
 	audioUpstreamSess *Session
 
-	totalRead atomic.Int64
-	metricsMu sync.Mutex
-	speed     throughputWindow
+	totalRead         atomic.Int64
+	pendingSpeedBytes atomic.Int64
+	lastSpeedFlushNs  atomic.Int64
+	metricsMu         sync.Mutex
+	speed             throughputWindow
 
 	mu                sync.Mutex
 	lastValidPlaylist string
@@ -364,13 +366,34 @@ func (s *Session) RelayProcessRunning() bool {
 	return s.cmdDone != nil && !s.exited
 }
 
+const relaySpeedFlushInterval = 250 * time.Millisecond
+
 func (s *Session) recordBytes(n int64) {
-	if n <= 0 {
+	if s == nil || n <= 0 {
 		return
 	}
 	s.totalRead.Add(n)
+	s.pendingSpeedBytes.Add(n)
+	nowNs := time.Now().UnixNano()
+	last := s.lastSpeedFlushNs.Load()
+	if last == 0 || nowNs-last >= int64(relaySpeedFlushInterval) {
+		if s.lastSpeedFlushNs.CompareAndSwap(last, nowNs) {
+			s.flushPendingSpeed(time.Unix(0, nowNs))
+		}
+	}
+}
+
+func (s *Session) flushPendingSpeed(now time.Time) {
+	if s == nil {
+		return
+	}
+	pending := s.pendingSpeedBytes.Swap(0)
+	if pending <= 0 {
+		return
+	}
+	s.lastSpeedFlushNs.Store(now.UnixNano())
 	s.metricsMu.Lock()
-	s.speed.add(time.Now(), n)
+	s.speed.add(now, pending)
 	s.metricsMu.Unlock()
 }
 
@@ -392,8 +415,15 @@ func (s *Session) bytesPerSecondSelf(now time.Time) float64 {
 	if s == nil {
 		return 0
 	}
+	pending := s.pendingSpeedBytes.Swap(0)
+	if pending > 0 {
+		s.lastSpeedFlushNs.Store(now.UnixNano())
+	}
 	s.metricsMu.Lock()
 	defer s.metricsMu.Unlock()
+	if pending > 0 {
+		s.speed.add(now, pending)
+	}
 	return s.speed.bytesPerSecond(now)
 }
 
@@ -3675,14 +3705,6 @@ func applyRelayProbeHeaders(req *http.Request, opts StreamOptions, nominated map
 	}
 }
 
-// ApplyRelayHeaders applies validated origin headers to req and removes every
-// field the header map's Connection header nominated as hop-by-hop. Exported
-// so the app's native HLS probe follows the same policy as the relay and the
-// FFmpeg header block.
-func ApplyRelayHeaders(req *http.Request, headers map[string]string, fallbackUA string) {
-	applyRelayRequestHeaders(req, headers, fallbackUA)
-}
-
 // NominatedHeaders returns the hop-by-hop field names a Connection header in
 // headers nominates, lower-cased. Exported so a caller that filters the header
 // map before applying it (the native HLS probe's cross-origin variant leg)
@@ -3691,9 +3713,9 @@ func NominatedHeaders(headers map[string]string) map[string]struct{} {
 	return connectionNominatedHeaders(headers)
 }
 
-// ApplyRelayHeadersNominated is ApplyRelayHeaders with the nomination set
-// supplied by the caller, for header maps whose Connection field was stripped
-// before the request was built.
+// ApplyRelayHeadersNominated applies validated origin headers to req using the
+// nomination set supplied by the caller, for header maps whose Connection field
+// was stripped before the request was built.
 func ApplyRelayHeadersNominated(req *http.Request, headers map[string]string, fallbackUA string, nominated map[string]struct{}) {
 	applyRelayRequestHeadersNominated(req, headers, fallbackUA, nominated)
 }
@@ -4480,6 +4502,13 @@ const relayUpstreamFailure = "upstream media fetch failed"
 // or RelayServer.Close indefinitely.
 const relayWriteTimeout = 15 * time.Second
 
+const (
+	relayDeadlineRenewInterval = 250 * time.Millisecond
+	relayWriteClockStrideMask  = 15
+)
+
+var errInvalidRelayWrite = errors.New("invalid relay write count")
+
 // extendRelayWriteDeadline pushes the response writer's write deadline forward.
 // httptest.ResponseRecorder and other non-network writers do not support
 // deadlines; ResponseController reports that as an error, which is harmless.
@@ -4491,20 +4520,100 @@ func extendRelayWriteDeadline(w http.ResponseWriter) {
 }
 
 // countingResponseWriter records the bytes a handler actually writes to the
-// client. http.ServeContent consults the request method and Range header
-// itself, so counting at write time keeps a ranged 206 response's transferred
-// bytes equal to the range length and a HEAD response (no body writes) at zero
-// instead of the whole file size.
+// client while caching *http.ResponseController and throttling deadline
+// extensions and speed-window updates so high-rate streams avoid per-chunk
+// controller churn and lock contention.
 type countingResponseWriter struct {
 	http.ResponseWriter
-	session *Session
+	session             *Session
+	rc                  *http.ResponseController
+	epoch               time.Time
+	epochUnixNs         int64
+	nextDeadlineNs      int64
+	nextSpeedFlushNs    int64
+	writes              uint32
+	deadlineUnsupported bool
+}
+
+func (c *countingResponseWriter) Unwrap() http.ResponseWriter {
+	return c.ResponseWriter
+}
+
+func (c *countingResponseWriter) Flush() {
+	if flusher, ok := c.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+func (c *countingResponseWriter) initClock() {
+	if c.rc == nil && c.ResponseWriter != nil {
+		c.rc = http.NewResponseController(c.ResponseWriter)
+	}
+	now := time.Now()
+	c.epoch = now
+	c.epochUnixNs = now.UnixNano()
+	if c.rc != nil && !c.deadlineUnsupported {
+		if err := c.rc.SetWriteDeadline(now.Add(relayWriteTimeout)); errors.Is(err, http.ErrNotSupported) {
+			c.deadlineUnsupported = true
+		}
+	}
+	c.nextDeadlineNs = int64(relayDeadlineRenewInterval)
+	c.nextSpeedFlushNs = int64(relaySpeedFlushInterval)
+}
+
+func (c *countingResponseWriter) flush() {
+	s := c.session
+	if s == nil {
+		return
+	}
+	var now time.Time
+	if !c.epoch.IsZero() {
+		now = c.epoch.Add(time.Since(c.epoch))
+	} else {
+		now = time.Now()
+	}
+	s.flushPendingSpeed(now)
 }
 
 func (c *countingResponseWriter) Write(p []byte) (int, error) {
-	extendRelayWriteDeadline(c.ResponseWriter)
+	wIdx := c.writes
+	c.writes = wIdx + 1
+	var elapsedNs int64
+	checkClock := false
+	if wIdx == 0 && c.epoch.IsZero() {
+		c.initClock()
+	} else if (wIdx & relayWriteClockStrideMask) == 0 {
+		checkClock = true
+		elapsedNs = time.Since(c.epoch).Nanoseconds()
+		if !c.deadlineUnsupported && c.rc != nil && elapsedNs >= c.nextDeadlineNs {
+			if err := c.rc.SetWriteDeadline(c.epoch.Add(time.Duration(elapsedNs) + relayWriteTimeout)); errors.Is(err, http.ErrNotSupported) {
+				c.deadlineUnsupported = true
+			}
+			c.nextDeadlineNs = elapsedNs + int64(relayDeadlineRenewInterval)
+		}
+	}
 	n, err := c.ResponseWriter.Write(p)
-	if n > 0 {
-		c.session.recordBytes(int64(n))
+	if n > 0 && c.session != nil {
+		s := c.session
+		s.totalRead.Add(int64(n))
+		s.pendingSpeedBytes.Add(int64(n))
+		if wIdx == 0 {
+			last := s.lastSpeedFlushNs.Load()
+			if last == 0 || c.epochUnixNs-last >= int64(relaySpeedFlushInterval) {
+				if s.lastSpeedFlushNs.CompareAndSwap(last, c.epochUnixNs) {
+					s.flushPendingSpeed(c.epoch)
+				}
+			}
+		} else if checkClock && elapsedNs >= c.nextSpeedFlushNs {
+			c.nextSpeedFlushNs = elapsedNs + int64(relaySpeedFlushInterval)
+			nowUnixNs := c.epochUnixNs + elapsedNs
+			last := s.lastSpeedFlushNs.Load()
+			if last == 0 || nowUnixNs-last >= int64(relaySpeedFlushInterval) {
+				if s.lastSpeedFlushNs.CompareAndSwap(last, nowUnixNs) {
+					s.flushPendingSpeed(c.epoch.Add(time.Duration(elapsedNs)))
+				}
+			}
+		}
 	}
 	return n, err
 }
@@ -4512,9 +4621,37 @@ func (c *countingResponseWriter) Write(p []byte) (int, error) {
 func (c *countingResponseWriter) ReadFrom(r io.Reader) (int64, error) {
 	buf := relayCopyBufPool.Get().(*[32 << 10]byte)
 	defer relayCopyBufPool.Put(buf)
-	// Keep ServeContent's full and ranged transfers on the counted,
-	// deadline-refreshing Write path without recursing through ReadFrom.
-	return io.CopyBuffer(struct{ io.Writer }{c}, r, buf[:])
+	defer c.flush()
+	if c.epoch.IsZero() {
+		c.initClock()
+	}
+	var total int64
+	b := buf[:]
+	for {
+		nr, er := r.Read(b)
+		if nr > 0 {
+			nw, ew := c.Write(b[:nr])
+			if nw < 0 || nr < nw {
+				nw = 0
+				if ew == nil {
+					ew = errInvalidRelayWrite
+				}
+			}
+			total += int64(nw)
+			if ew != nil {
+				return total, ew
+			}
+			if nr != nw {
+				return total, io.ErrShortWrite
+			}
+		}
+		if er != nil {
+			if er != io.EOF {
+				return total, er
+			}
+			return total, nil
+		}
+	}
 }
 
 // relayCopyBufPool recycles the 32 KiB buffers used to pump upstream bodies to
@@ -4552,60 +4689,148 @@ func (t relayIdleTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	return resp, nil
 }
 
+const (
+	relayIdleFlagTimerArmed uint32 = 1 << iota
+	relayIdleFlagTimedOut
+	relayIdleFlagClosed
+)
+
 // relayIdleBody bounds each blocked upstream read, including the reads made
 // by the gzip decoder. Time waiting for headers or a downstream write never
 // consumes this budget.
+//
+// Fast reads avoid per-chunk mutex locks, time.Now() calls, and timer-heap
+// Reset/Stop churn: state's low bit marks an active Read while upper bits form
+// a monotonic sequence counter, watched by a single coarse timer that arms once
+// and disarms automatically once the stream goes idle.
 type relayIdleBody struct {
 	body    io.ReadCloser
 	ctx     context.Context
 	cancel  context.CancelCauseFunc
 	timeout time.Duration
 
-	mu       sync.Mutex
-	timer    *time.Timer
-	deadline time.Time
-	closed   bool
+	state atomic.Uint64
+	flags atomic.Uint32
+
+	mu            sync.Mutex
+	timer         *time.Timer
+	observedState uint64
+	observedSince time.Time
+}
+
+func (b *relayIdleBody) idleCheckStep() time.Duration {
+	if b.timeout <= 0 {
+		return 10 * time.Second
+	}
+	step := b.timeout / 5
+	if step > 250*time.Millisecond {
+		step = 250 * time.Millisecond
+	}
+	if step < time.Millisecond {
+		if b.timeout < time.Millisecond {
+			return max(time.Microsecond, b.timeout)
+		}
+		step = time.Millisecond
+	}
+	return step
+}
+
+func (b *relayIdleBody) armTimer() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.flags.Load()&(relayIdleFlagClosed|relayIdleFlagTimerArmed) != 0 {
+		return
+	}
+	cur := b.state.Load()
+	if cur&1 == 0 {
+		return
+	}
+	if b.timeout <= 0 {
+		b.flags.Or(relayIdleFlagTimedOut)
+		b.cancel(errRelayReadIdle)
+		return
+	}
+	b.observedState = cur
+	b.observedSince = time.Now()
+	b.flags.Or(relayIdleFlagTimerArmed)
+	step := b.idleCheckStep()
+	if b.timer == nil {
+		b.timer = time.AfterFunc(step, b.expireRead)
+	} else {
+		b.timer.Reset(step)
+	}
 }
 
 func (b *relayIdleBody) expireRead() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	// A callback from a previous Read may arrive after the next one starts.
-	if !b.deadline.IsZero() && !time.Now().Before(b.deadline) {
-		b.cancel(errRelayReadIdle)
+	if b.flags.Load()&relayIdleFlagClosed != 0 {
+		b.flags.And(^relayIdleFlagTimerArmed)
+		return
 	}
+	cur := b.state.Load()
+	if cur&1 == 0 {
+		b.flags.And(^relayIdleFlagTimerArmed)
+		// Re-check after clearing TimerArmed so a concurrent Read that stored an
+		// odd state and observed TimerArmed != 0 cannot miss arming the timer.
+		cur = b.state.Load()
+		if cur&1 == 0 || b.flags.Load()&relayIdleFlagClosed != 0 {
+			b.observedState = 0
+			return
+		}
+		b.flags.Or(relayIdleFlagTimerArmed)
+		b.observedState = cur
+		b.observedSince = time.Now()
+		b.timer.Reset(b.idleCheckStep())
+		return
+	}
+	now := time.Now()
+	if cur == b.observedState {
+		elapsed := now.Sub(b.observedSince)
+		if elapsed >= b.timeout {
+			b.flags.Or(relayIdleFlagTimedOut)
+			b.flags.And(^relayIdleFlagTimerArmed)
+			b.cancel(errRelayReadIdle)
+			return
+		}
+		b.timer.Reset(b.timeout - elapsed)
+		return
+	}
+	b.observedState = cur
+	b.observedSince = now
+	b.timer.Reset(b.idleCheckStep())
 }
 
 func (b *relayIdleBody) Read(p []byte) (int, error) {
-	b.mu.Lock()
-	if b.closed {
-		b.mu.Unlock()
+	if b.flags.Load()&relayIdleFlagClosed != 0 {
 		return 0, net.ErrClosed
 	}
-	b.deadline = time.Now().Add(b.timeout)
-	if b.timer == nil {
-		b.timer = time.AfterFunc(b.timeout, b.expireRead)
-	} else {
-		b.timer.Reset(b.timeout)
+	b.state.Add(1)
+	fl := b.flags.Load()
+	if fl&relayIdleFlagClosed != 0 {
+		b.state.Add(1)
+		return 0, net.ErrClosed
 	}
-	b.mu.Unlock()
+	if fl&relayIdleFlagTimerArmed == 0 {
+		b.armTimer()
+	}
 
 	n, err := b.body.Read(p)
 
-	b.mu.Lock()
-	b.deadline = time.Time{}
-	b.timer.Stop()
-	b.mu.Unlock()
-	if context.Cause(b.ctx) == errRelayReadIdle {
+	b.state.Add(1)
+	if b.flags.Load()&relayIdleFlagTimedOut != 0 {
+		return n, errRelayReadIdle
+	}
+	if err != nil && context.Cause(b.ctx) == errRelayReadIdle {
 		return n, errRelayReadIdle
 	}
 	return n, err
 }
 
 func (b *relayIdleBody) Close() error {
+	b.flags.Or(relayIdleFlagClosed)
 	b.mu.Lock()
-	b.closed = true
-	b.deadline = time.Time{}
+	b.flags.And(^relayIdleFlagTimerArmed)
 	if b.timer != nil {
 		b.timer.Stop()
 	}
@@ -4701,13 +4926,14 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 		ifRange = strings.TrimSpace(req.Header.Get("If-Range"))
 	}
 	headOnly := req.Method == http.MethodHead
-	preOpenProbing := !dashScoped && !headOnly && req.Method == http.MethodGet && sess.isPreOpenProbeActive()
+	hasDeliveryDirectives := !dashScoped && hasHLSDeliveryDirectives(query, req.URL.RawQuery)
+	preOpenProbing := !dashScoped && !hasDeliveryDirectives && !headOnly && req.Method == http.MethodGet && sess.isPreOpenProbeActive()
 	if preOpenProbing {
 		if sess.sessCtx != nil && sess.sessCtx.Err() != nil {
 			http.Error(w, "session closed", http.StatusGone)
 			return
 		}
-		inFlight, isOwner := sess.claimPreOpenInFlight(tok)
+		inFlight, isOwner := sess.claimPreOpenInFlight(tok, query, req.URL.RawQuery)
 		if isOwner {
 			go func() {
 				capture := &preOpenProbeCaptureWriter{header: make(http.Header)}
@@ -4727,28 +4953,37 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 				r.executeProxyRequest(capture, nil, sess, tok, leaf, upstreamURL, query, inherited, dashPath, dashScoped, dashScopePersistent, allowRestricted, "", "", false, inFlight)
 			}()
 		}
-		select {
-		case <-inFlight.ready:
-			sess.writePreOpenProbeResult(w, inFlight)
-		case <-req.Context().Done():
-			// Probe timed out (e.g. 1.5s). Release the probe handler while the
-			// session-owned upstream fetch continues so playback can take it over.
+		if isOwner || inFlight.matchesRequestQuery(query, req.URL.RawQuery) {
+			select {
+			case <-inFlight.ready:
+				sess.writePreOpenProbeResult(w, inFlight)
+			case <-req.Context().Done():
+				// Probe timed out (e.g. 1.5s). Release the probe handler while the
+				// session-owned upstream fetch continues so playback can take it over.
+			}
+			return
 		}
-		return
+		sess.retirePreOpenManifestCached(tok)
 	}
 	if !dashScoped && !headOnly && req.Method == http.MethodGet {
-		if entry := sess.peekPreOpenCached(tok); entry != nil {
-			select {
-			case <-entry.ready:
-			case <-req.Context().Done():
-				return
-			}
-			if entry.isReusable() {
-				if sess.servePreOpenCached(w, req, tok, rng, ifRange, entry) {
+		if hasDeliveryDirectives {
+			sess.retirePreOpenManifestCached(tok)
+		} else if entry := sess.peekPreOpenCached(tok); entry != nil {
+			if !entry.matchesRequestQuery(query, req.URL.RawQuery) {
+				sess.retirePreOpenManifestCached(tok)
+			} else {
+				select {
+				case <-entry.ready:
+				case <-req.Context().Done():
 					return
 				}
-			} else {
-				sess.discardPreOpenCached(tok, entry)
+				if entry.isReusable() {
+					if sess.servePreOpenCached(w, req, tok, rng, ifRange, entry) {
+						return
+					}
+				} else {
+					sess.discardPreOpenCached(tok, entry)
+				}
 			}
 		}
 	}
@@ -5375,12 +5610,13 @@ func (r *RelayServer) executeProxyRequest(
 			}
 		}
 	}
-	extendRelayWriteDeadline(w)
+	cw := countingResponseWriter{ResponseWriter: w, session: sess}
+	cw.initClock()
+	defer cw.flush()
 	w.WriteHeader(resp.StatusCode)
 	flusher, _ := w.(http.Flusher)
 	if len(sniffed) > 0 {
-		sess.recordBytes(int64(len(sniffed)))
-		if _, wErr := w.Write(sniffed); wErr != nil {
+		if _, wErr := cw.Write(sniffed); wErr != nil {
 			return
 		}
 	}
@@ -5398,11 +5634,7 @@ func (r *RelayServer) executeProxyRequest(
 	for {
 		n, rErr := resp.Body.Read(buf)
 		if n > 0 {
-			sess.recordBytes(int64(n))
-			// Refresh the deadline before each write: a downstream that stops
-			// reading then fails this write instead of blocking the handler forever.
-			extendRelayWriteDeadline(w)
-			if _, wErr := w.Write(buf[:n]); wErr != nil {
+			if _, wErr := cw.Write(buf[:n]); wErr != nil {
 				return
 			}
 			if flusher != nil {
@@ -5573,7 +5805,9 @@ func (r *RelayServer) handleLocalHLS(w http.ResponseWriter, req *http.Request) {
 		contentType = "video/mp4"
 	}
 	w.Header().Set("Content-Type", contentType)
-	http.ServeContent(&countingResponseWriter{ResponseWriter: w, session: sess}, req, filepath.Base(file), info.ModTime(), f)
+	cw := &countingResponseWriter{ResponseWriter: w, session: sess}
+	defer cw.flush()
+	http.ServeContent(cw, req, filepath.Base(file), info.ModTime(), f)
 }
 
 const (

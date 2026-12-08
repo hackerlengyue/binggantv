@@ -18,13 +18,6 @@ const OpenHomePlaylistServiceType = "urn:av-openhome-org:service:Playlist:1"
 // that present the playlist control surface.
 const openHomeMediaRendererType = "urn:av-openhome-org:device:MediaRenderer:1"
 
-// OpenHomeDeleteAll empties the renderer's playlist. A cast must not call it:
-// the playlist belongs to the user, and cleanup removes only the cast-owned
-// entry through OpenHomeDeleteID.
-func (c *Client) OpenHomeDeleteAll(ctx context.Context, controlURL string) error {
-	return c.openHomeAction(ctx, controlURL, "DeleteAll", "")
-}
-
 // OpenHomeInsert appends uri to the renderer's playlist after the track with
 // afterID (zero inserts at the start of an empty playlist) and returns the ID
 // the renderer assigned to the new track. metadata is a DIDL-Lite document.

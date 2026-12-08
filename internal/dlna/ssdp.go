@@ -28,19 +28,7 @@ import (
 	"binggantv/internal/source"
 )
 
-type DiscoveryState string
-
 const (
-	DiscoveryIdle     DiscoveryState = "idle"
-	DiscoveryScanning DiscoveryState = "scanning"
-	// DiscoverySearching is retained for callers that used the earlier name of
-	// the in-progress state; it carries the same meaning as DiscoveryScanning.
-	DiscoverySearching DiscoveryState = "searching"
-	DiscoveryNotFound  DiscoveryState = "notFound"
-	// DiscoveryNoLAN reports that the host has no usable LAN interface, so an
-	// SSDP scan cannot reach any renderer (APTV Ch. 9.1.1: "未检测到可用局域网").
-	DiscoveryNoLAN DiscoveryState = "noLAN"
-
 	ssdpGroup             = "239.255.255.250:1900"
 	avTransportType       = "urn:schemas-upnp-org:service:AVTransport:1"
 	avTransport2Type      = "urn:schemas-upnp-org:service:AVTransport:2"
@@ -1997,45 +1985,6 @@ func ssdpInterfaces() []ssdpInterface {
 		candidates = append(candidates, ssdpInterfaceCandidate{device: iface, addrs: addrs})
 	}
 	return selectSSDPInterfaces(candidates)
-}
-
-// HasUsableLANInterface reports whether the host has at least one up,
-// multicast-capable IPv4 interface that SSDP discovery and announcements can
-// use. The cast UI surfaces "未检测到可用局域网" when it returns false
-// (APTV Ch. 9.1.1).
-func HasUsableLANInterface() bool {
-	return len(ssdpInterfaces()) > 0
-}
-
-// DiscoveryStateFor classifies one discovery attempt for the cast UI. A host
-// without a usable LAN interface can never see a renderer, so NoLAN wins over
-// the scan progress and empty results.
-func DiscoveryStateFor(scanning bool, deviceCount int) DiscoveryState {
-	if !HasUsableLANInterface() {
-		return DiscoveryNoLAN
-	}
-	if scanning {
-		return DiscoveryScanning
-	}
-	if deviceCount == 0 {
-		return DiscoveryNotFound
-	}
-	return DiscoveryIdle
-}
-
-// Message returns the user-facing hint for a discovery state. States without a
-// dedicated hint return an empty string.
-func (s DiscoveryState) Message() string {
-	switch s {
-	case DiscoveryNoLAN:
-		return "未检测到可用局域网"
-	case DiscoveryScanning, DiscoverySearching:
-		return "正在局域网搜索 UPnP / DLNA 投屏设备..."
-	case DiscoveryNotFound:
-		return "未发现局域网 DLNA 设备"
-	default:
-		return ""
-	}
 }
 
 func configureMulticast(conn *net.UDPConn, ip [4]byte) error {

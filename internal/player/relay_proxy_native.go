@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -356,11 +357,14 @@ func (w *preOpenProbeCaptureWriter) Write(p []byte) (int, error) {
 type preOpenCachedResponse struct {
 	mu sync.Mutex // guards claimed, closed, spooling, spoolTarget, spoolErr, notify, parkedResp, parkedCancel, parkedPrefix, parkedEOF
 
-	ready       chan struct{}
-	finished    bool // guarded by Session.mu
-	err         error
-	probeStatus int
-	manifestUse int // counts manifest range-probe peeks (guarded by Session.mu)
+	ready                  chan struct{}
+	probedQuery            url.Values
+	probedRawQuery         string
+	finished               bool // guarded by Session.mu
+	invalidatedByDirective bool // guarded by Session.mu
+	err                    error
+	probeStatus            int
+	manifestUse            int // counts manifest range-probe peeks (guarded by Session.mu)
 
 	statusCode  int
 	header      http.Header
@@ -479,7 +483,7 @@ func (c *preOpenCachedResponse) finish(s *Session, tok string, captureStatus int
 	c.finished = true
 	if s.stopped {
 		shouldClose = true
-	} else if c.err != nil && s.preOpenCache != nil && s.preOpenCache[tok] == c {
+	} else if (c.err != nil || (c.invalidatedByDirective && !c.isParked)) && s.preOpenCache != nil && s.preOpenCache[tok] == c {
 		delete(s.preOpenCache, tok)
 	}
 	s.mu.Unlock()
@@ -525,7 +529,72 @@ func (s *Session) isPreOpenProbeActive() bool {
 	return active
 }
 
-func (s *Session) claimPreOpenInFlight(tok string) (*preOpenCachedResponse, bool) {
+func isHLSDeliveryDirectiveName(name string) bool {
+	return name == "_HLS_msn" || name == "_HLS_part" || name == "_HLS_skip"
+}
+
+func hasHLSDeliveryDirectives(query url.Values, rawQuery string) bool {
+	if query.Has("_HLS_msn") || query.Has("_HLS_part") || query.Has("_HLS_skip") {
+		return true
+	}
+	if rawQuery == "" {
+		return false
+	}
+	for field := range strings.SplitSeq(rawQuery, "&") {
+		if field == "" {
+			continue
+		}
+		key, _, _ := strings.Cut(field, "=")
+		if isHLSDeliveryDirectiveName(key) {
+			return true
+		}
+		if name, err := url.QueryUnescape(key); err == nil && isHLSDeliveryDirectiveName(name) {
+			return true
+		}
+		if name, err := url.PathUnescape(key); err == nil && isHLSDeliveryDirectiveName(name) {
+			return true
+		}
+	}
+	return false
+}
+
+func cloneURLValues(in url.Values) url.Values {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(url.Values, len(in))
+	for k, vals := range in {
+		out[k] = slices.Clone(vals)
+	}
+	return out
+}
+
+func (c *preOpenCachedResponse) matchesRequestQuery(query url.Values, rawQuery string) bool {
+	if c == nil || hasHLSDeliveryDirectives(query, rawQuery) {
+		return false
+	}
+	if rawQuery == c.probedRawQuery {
+		return true
+	}
+	if _, err := url.ParseQuery(rawQuery); err != nil {
+		return false
+	}
+	if _, err := url.ParseQuery(c.probedRawQuery); err != nil {
+		return false
+	}
+	if len(query) != len(c.probedQuery) {
+		return false
+	}
+	for k, vals := range query {
+		pVals, ok := c.probedQuery[k]
+		if !ok || !slices.Equal(vals, pVals) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Session) claimPreOpenInFlight(tok string, query url.Values, rawQuery string) (*preOpenCachedResponse, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.preOpenCache == nil {
@@ -535,13 +604,32 @@ func (s *Session) claimPreOpenInFlight(tok string) (*preOpenCachedResponse, bool
 		return existing, false
 	}
 	entry := &preOpenCachedResponse{
-		ready:         make(chan struct{}),
-		parkedWireLen: -1,
+		ready:          make(chan struct{}),
+		probedQuery:    cloneURLValues(query),
+		probedRawQuery: rawQuery,
+		parkedWireLen:  -1,
 	}
 	if !s.stopped {
 		s.preOpenCache[tok] = entry
 	}
 	return entry, true
+}
+
+func (s *Session) retirePreOpenManifestCached(tok string) {
+	if s == nil || tok == "" {
+		return
+	}
+	s.mu.Lock()
+	if entry := s.preOpenCache[tok]; entry != nil {
+		if entry.finished {
+			if !entry.isParked {
+				delete(s.preOpenCache, tok)
+			}
+		} else {
+			entry.invalidatedByDirective = true
+		}
+	}
+	s.mu.Unlock()
 }
 
 func (s *Session) peekPreOpenCached(tok string) *preOpenCachedResponse {
@@ -877,7 +965,9 @@ func (s *Session) servePreOpenCached(w http.ResponseWriter, req *http.Request, t
 			w.Header().Add(k, v)
 		}
 	}
-	extendRelayWriteDeadline(w)
+	cw := countingResponseWriter{ResponseWriter: w, session: s}
+	cw.initClock()
+	defer cw.flush()
 	status := cached.parkedStatus
 	if status == 0 {
 		status = http.StatusOK
@@ -886,8 +976,7 @@ func (s *Session) servePreOpenCached(w http.ResponseWriter, req *http.Request, t
 	flusher, _ := w.(http.Flusher)
 	sent := 0
 	if len(prefix) > 0 {
-		s.recordBytes(int64(len(prefix)))
-		if _, wErr := w.Write(prefix); wErr != nil {
+		if _, wErr := cw.Write(prefix); wErr != nil {
 			return true
 		}
 		sent = len(prefix)
@@ -923,9 +1012,7 @@ func (s *Session) servePreOpenCached(w http.ResponseWriter, req *http.Request, t
 		cached.mu.Unlock()
 
 		if len(more) > 0 {
-			s.recordBytes(int64(len(more)))
-			extendRelayWriteDeadline(w)
-			if _, wErr := w.Write(more); wErr != nil {
+			if _, wErr := cw.Write(more); wErr != nil {
 				return true
 			}
 			if flusher != nil {
@@ -958,9 +1045,7 @@ func (s *Session) servePreOpenCached(w http.ResponseWriter, req *http.Request, t
 		n, rErr := resp.Body.Read(buf)
 		if n > 0 {
 			sent += n
-			s.recordBytes(int64(n))
-			extendRelayWriteDeadline(w)
-			if _, wErr := w.Write(buf[:n]); wErr != nil {
+			if _, wErr := cw.Write(buf[:n]); wErr != nil {
 				return true
 			}
 			if flusher != nil {

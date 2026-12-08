@@ -863,3 +863,183 @@ func TestDIDLLiteAdvertisesAudioBroadcastMIME(t *testing.T) {
 		}
 	}
 }
+
+func TestSeekVerifiesLiveTrackURIBetweenPolls(t *testing.T) {
+	const (
+		rawA   = "https://origin.example/ep1.mp4"
+		rawB   = "https://origin.example/ep2.mp4"
+		relayA = "http://192.168.1.50:19001/a.mp4"
+		relayB = "http://192.168.1.50:19002/b.mp4"
+	)
+
+	for _, tc := range []struct {
+		name               string
+		advanceToB         bool
+		omitPositionURI    bool
+		wantErr            error
+		wantSeekCalls      int
+		wantPosHookUpdates int
+	}{
+		{
+			name:               "renderer advanced to B via GetPositionInfo",
+			advanceToB:         true,
+			wantErr:            ErrStaleTrack,
+			wantSeekCalls:      0,
+			wantPosHookUpdates: 1,
+		},
+		{
+			name:               "renderer advanced to B via GetMediaInfo fallback",
+			advanceToB:         true,
+			omitPositionURI:    true,
+			wantErr:            ErrStaleTrack,
+			wantSeekCalls:      0,
+			wantPosHookUpdates: 1,
+		},
+		{
+			name:               "renderer still on A allows Seek",
+			advanceToB:         false,
+			wantErr:            nil,
+			wantSeekCalls:      1,
+			wantPosHookUpdates: 0,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				mu          sync.Mutex
+				currentURI  string
+				nextURI     string
+				relTime     = "00:00:12"
+				duration    = "00:10:00"
+				seekTargets []string
+			)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, action, _ := strings.Cut(strings.Trim(r.Header.Get("SOAPAction"), `"`), "#")
+				bodyBytes, _ := io.ReadAll(r.Body)
+				body := string(bodyBytes)
+
+				mu.Lock()
+				var reply string
+				switch action {
+				case "SetAVTransportURI":
+					if _, after, ok := strings.Cut(body, "<CurrentURI>"); ok {
+						uri, _, _ := strings.Cut(after, "</CurrentURI>")
+						currentURI = uri
+					}
+				case "SetNextAVTransportURI":
+					if _, after, ok := strings.Cut(body, "<NextURI>"); ok {
+						uri, _, _ := strings.Cut(after, "</NextURI>")
+						nextURI = uri
+					}
+				case "GetPositionInfo":
+					reportedURI := currentURI
+					if tc.omitPositionURI {
+						reportedURI = ""
+					}
+					reply = fmt.Sprintf(
+						"<Track>1</Track><TrackDuration>%s</TrackDuration><TrackMetaData></TrackMetaData><TrackURI>%s</TrackURI><RelTime>%s</RelTime><AbsTime>%s</AbsTime><RelCount>0</RelCount><AbsCount>0</AbsCount>",
+						duration, reportedURI, relTime, relTime,
+					)
+				case "GetMediaInfo":
+					reply = fmt.Sprintf(
+						"<NrTracks>1</NrTracks><MediaDuration>%s</MediaDuration><CurrentURI>%s</CurrentURI><CurrentURIMetaData></CurrentURIMetaData><NextURI>%s</NextURI><NextURIMetaData></NextURIMetaData>",
+						duration, currentURI, nextURI,
+					)
+				case "Seek":
+					if _, after, ok := strings.Cut(body, "<Target>"); ok {
+						tgt, _, _ := strings.Cut(after, "</Target>")
+						seekTargets = append(seekTargets, tgt)
+					}
+				}
+				mu.Unlock()
+				writeXML(w, http.StatusOK, BuildSOAPEnvelope(avTransportType, action+"Response", reply))
+			}))
+			t.Cleanup(srv.Close)
+
+			c := NewController(NewClient(srv.Client()))
+			defer c.Close()
+			c.SetPollInterval(time.Hour)
+
+			var (
+				relayAStopped atomic.Bool
+				relayBStopped atomic.Bool
+			)
+			relayFn := func(_ context.Context, rawURL string, _ map[string]string) (string, func(), error) {
+				if rawURL == rawA {
+					return relayA, func() { relayAStopped.Store(true) }, nil
+				}
+				return relayB, func() { relayBStopped.Store(true) }, nil
+			}
+
+			var (
+				hookMu      sync.Mutex
+				hookUpdates []PositionInfo
+				hookCastIDs []uint64
+			)
+			c.SetOnPositionUpdate(func(id uint64, pos PositionInfo) {
+				_ = c.Status()
+				_, _ = c.LastPosition(id)
+				hookMu.Lock()
+				hookCastIDs = append(hookCastIDs, id)
+				hookUpdates = append(hookUpdates, pos)
+				hookMu.Unlock()
+			})
+
+			dev := Device{ID: "uuid:seek-between-polls-" + tc.name, FriendlyName: "LivingRoomTV", AVTransportURL: srv.URL}
+			if err := c.Cast(t.Context(), dev, "Ep 1", rawA, nil, true, relayFn); err != nil {
+				t.Fatalf("Cast: %v", err)
+			}
+			castID := c.ActiveCastID()
+			if err := c.SetNext(t.Context(), "Ep 2", rawB, nil, true, relayFn); err != nil {
+				t.Fatalf("SetNext: %v", err)
+			}
+
+			if tc.advanceToB {
+				mu.Lock()
+				currentURI = nextURI
+				nextURI = ""
+				relTime = "00:00:03"
+				duration = "00:02:00"
+				mu.Unlock()
+			}
+
+			seekCtx := WithExpectedTrackURI(WithExpectedCastID(t.Context(), castID), relayA)
+			err := c.Seek(seekCtx, 45*time.Second)
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Seek error = %v, want %v", err, tc.wantErr)
+			}
+
+			mu.Lock()
+			gotSeeks := len(seekTargets)
+			mu.Unlock()
+			if gotSeeks != tc.wantSeekCalls {
+				t.Fatalf("renderer Seek calls = %d, want %d", gotSeeks, tc.wantSeekCalls)
+			}
+
+			hookMu.Lock()
+			gotHooks := len(hookUpdates)
+			var lastHook PositionInfo
+			var lastHookID uint64
+			if gotHooks > 0 {
+				lastHook = hookUpdates[gotHooks-1]
+				lastHookID = hookCastIDs[gotHooks-1]
+			}
+			hookMu.Unlock()
+			if gotHooks != tc.wantPosHookUpdates {
+				t.Fatalf("position hook updates = %d, want %d", gotHooks, tc.wantPosHookUpdates)
+			}
+
+			if tc.advanceToB {
+				if lastHookID != castID || !SameMediaURI(lastHook.TrackURI, relayB) || lastHook.TrackDuration != 2*time.Minute {
+					t.Fatalf("hook update = (id=%d, %+v), want castID=%d TrackURI=%s dur=2m", lastHookID, lastHook, castID, relayB)
+				}
+				lastPos, ok := c.LastPosition(castID)
+				if !ok || !SameMediaURI(lastPos.TrackURI, relayB) {
+					t.Fatalf("LastPosition = (%+v, %v), want TrackURI=%s", lastPos, ok, relayB)
+				}
+				if !relayAStopped.Load() || relayBStopped.Load() {
+					t.Fatalf("relay state after promotion: A stopped=%v (want true), B stopped=%v (want false)", relayAStopped.Load(), relayBStopped.Load())
+				}
+			}
+		})
+	}
+}
