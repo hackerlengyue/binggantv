@@ -2,6 +2,7 @@ package subtitle
 
 import (
 	"encoding/binary"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -445,5 +446,89 @@ func TestFetchSubtitleUsesDeclaredWindowsCodePage(t *testing.T) {
 				t.Fatalf("decoded cues %+v, %v, want %q", cues, err, tc.want)
 			}
 		})
+	}
+}
+
+func makeBenchWebVTT5000() string {
+	var b strings.Builder
+	b.WriteString("WEBVTT\n\n")
+	for i := 0; i < 5000; i++ {
+		startSec := i * 2
+		endSec := startSec + 1
+		fmt.Fprintf(&b, "%02d:%02d:%02d.000 --> %02d:%02d:%02d.800\n",
+			startSec/3600, (startSec/60)%60, startSec%60,
+			endSec/3600, (endSec/60)%60, endSec%60)
+		switch i % 4 {
+		case 0:
+			b.WriteString("<v Host><c.yellow>Hello world</c> <00:00:01.200>from cue</v>\n\n")
+		case 1:
+			b.WriteString("<i>Line one</i> with <b>bold</b> text\nSecond line here\n\n")
+		case 2:
+			b.WriteString("Plain subtitle line without markup or entities\n\n")
+		default:
+			b.WriteString("<font color=\"#fff\">Rock &amp; Roll</font> &lt;live&gt;\n\n")
+		}
+	}
+	return b.String()
+}
+
+func makeBenchASS5000() string {
+	var b strings.Builder
+	b.WriteString("[Script Info]\nScriptType: v4.00+\n[Events]\n")
+	b.WriteString("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+	for i := 0; i < 5000; i++ {
+		startSec := i * 2
+		endSec := startSec + 1
+		fmt.Fprintf(&b, "Dialogue: 0,%d:%02d:%02d.00,%d:%02d:%02d.80,Default,,0,0,0,,{\\an8}Line %d\\N{\\i1}Second part{\\i0}\n",
+			startSec/3600, (startSec/60)%60, startSec%60,
+			endSec/3600, (endSec/60)%60, endSec%60, i)
+	}
+	return b.String()
+}
+
+func BenchmarkParseWebVTT5000(b *testing.B) {
+	raw := makeBenchWebVTT5000()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		cues := ParseWebVTT(raw)
+		if len(cues) != 5000 {
+			b.Fatalf("len(cues) = %d, want 5000", len(cues))
+		}
+	}
+}
+
+func BenchmarkParseASS5000(b *testing.B) {
+	raw := makeBenchASS5000()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		cues := ParseASS(raw)
+		if len(cues) != 5000 {
+			b.Fatalf("len(cues) = %d, want 5000", len(cues))
+		}
+	}
+}
+
+func BenchmarkStripCaptionMarkup5000(b *testing.B) {
+	samples := []string{
+		"<v Host><c.yellow>Hello world</c> <00:00:01.200>from cue</v>",
+		"<i>Line one</i> with <b>bold</b> text",
+		"Plain subtitle line without markup or entities",
+		"{\\an8}ASS override with <u>underline</u>",
+	}
+	var scratch []byte
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		total := 0
+		for i := 0; i < 5000; i++ {
+			var out string
+			out, scratch = stripCaptionMarkup(samples[i&3], scratch)
+			total += len(out)
+		}
+		if total == 0 {
+			b.Fatal("unexpected zero output")
+		}
 	}
 }

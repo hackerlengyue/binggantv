@@ -5,10 +5,8 @@ package subtitle
 import (
 	"context"
 	"crypto/tls"
-	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -531,134 +529,24 @@ func (t *providerMetadataGuardTransport) tunnelDialer(proxy *url.URL, host, port
 	}
 }
 
-// dialPinnedTunnel establishes one proxy tunnel (HTTP CONNECT or SOCKS5,
-// including SOCKS5 authentication) to the validated numeric destination. The
-// origin TLS handshake, when the target is https, is layered on top with the
-// original hostname as ServerName. No proxy ever receives a hostname.
 func (t *providerMetadataGuardTransport) dialPinnedTunnel(dialCtx context.Context, proxy *url.URL, host string, ip netip.Addr, port string, useTLS bool) (net.Conn, error) {
-	requestCtx := asrTunnelRequestContext(dialCtx)
-	setupDeadline := asrTunnelDeadline(requestCtx, time.Now())
-	setupCtx, cancelSetup := context.WithDeadline(requestCtx, setupDeadline)
-	defer cancelSetup()
-	proxyScheme := strings.ToLower(proxy.Scheme)
-	switch proxyScheme {
-	case "http", "https", "socks5", "socks5h":
-	default:
-		return nil, fmt.Errorf("字幕服务代理协议不受支持：%q", proxy.Scheme)
-	}
 	if !ip.IsValid() || isProviderMetadataAddr(ip) {
 		return nil, errProviderMetadataEndpoint
 	}
-	proxyPort := proxy.Port()
-	if proxyPort == "" {
-		switch proxyScheme {
-		case "https":
-			proxyPort = "443"
-		case "http":
-			proxyPort = "80"
-		default:
-			proxyPort = "1080"
-		}
-	}
-	proxyAddr := net.JoinHostPort(proxy.Hostname(), proxyPort)
 	base := source.BaseHTTPTransport(t.base)
 	if base == nil {
 		return nil, errProviderMetadataEndpoint
 	}
-	dial := base.DialContext
-	if dial == nil {
-		dial = (&net.Dialer{Timeout: 30 * time.Second, KeepAlive: 30 * time.Second}).DialContext
-	}
-	raw, err := dial(setupCtx, "tcp", proxyAddr)
-	if err != nil {
-		return nil, err
-	}
-	conn := net.Conn(raw)
-	_ = raw.SetDeadline(setupDeadline)
-	// Raw I/O (CONNECT, SOCKS5 negotiation) has no context hook of its own;
-	// cancellation closes the socket instead of leaving a hung handshake.
-	stop := context.AfterFunc(setupCtx, func() {
-		_ = raw.SetDeadline(time.Now())
-		_ = raw.Close()
+	return dialPinnedProxyTunnel(dialCtx, pinnedProxyTunnelConfig{
+		base:            base,
+		proxy:           proxy,
+		host:            host,
+		ip:              ip,
+		port:            port,
+		useTLS:          useTLS,
+		errorLabel:      "字幕服务",
+		invalidHeaderEr: errProviderMetadataEndpoint,
 	})
-	fail := func(err error) (net.Conn, error) {
-		stop()
-		_ = raw.Close()
-		return nil, err
-	}
-	if proxyScheme == "https" {
-		// Outer TLS authenticates the proxy, never the origin.
-		proxyTLS := tls.Client(raw, cloneASRTLSConfig(base.TLSClientConfig, proxy.Hostname()))
-		if err := proxyTLS.HandshakeContext(setupCtx); err != nil {
-			return fail(fmt.Errorf("字幕服务代理 TLS 握手失败：%w", err))
-		}
-		conn = proxyTLS
-	}
-	target := net.JoinHostPort(ip.String(), port)
-	if proxyScheme == "socks5" || proxyScheme == "socks5h" {
-		if err := asrSOCKS5Tunnel(conn, proxy, ip, port); err != nil {
-			return fail(err)
-		}
-	} else {
-		headers := make(http.Header)
-		if base.GetProxyConnectHeader != nil {
-			connectHeaders, hErr := base.GetProxyConnectHeader(setupCtx, proxy, net.JoinHostPort(host, port))
-			if hErr != nil {
-				return fail(fmt.Errorf("字幕服务代理请求头生成失败：%w", hErr))
-			}
-			for key, values := range connectHeaders {
-				headers[key] = append([]string(nil), values...)
-			}
-		} else {
-			for key, values := range base.ProxyConnectHeader {
-				headers[key] = append([]string(nil), values...)
-			}
-		}
-		if proxy.User != nil {
-			username := proxy.User.Username()
-			pass, _ := proxy.User.Password()
-			headers.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(username+":"+pass)))
-		}
-		var request strings.Builder
-		fmt.Fprintf(&request, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n", target, target)
-		for key, values := range headers {
-			for _, value := range values {
-				if strings.ContainsAny(key, "\r\n") || strings.ContainsAny(value, "\r\n") {
-					return fail(errProviderMetadataEndpoint)
-				}
-				fmt.Fprintf(&request, "%s: %s\r\n", key, value)
-			}
-		}
-		request.WriteString("\r\n")
-		if _, err := io.WriteString(conn, request.String()); err != nil {
-			return fail(err)
-		}
-		// Bound the CONNECT answer with the same 64 KiB head budget as the ASR
-		// download tunnel; the limiter turns pass-through once the final 2xx
-		// head is accepted so the origin TLS handshake is never capped.
-		reader, err := asrReadProxyConnectResponse(conn)
-		if err != nil {
-			return fail(err)
-		}
-		if reader.Buffered() > 0 {
-			conn = &asrBufferedConn{Conn: conn, reader: reader}
-		}
-	}
-	if !useTLS {
-		stop()
-		_ = conn.SetDeadline(time.Time{})
-		return conn, nil
-	}
-	// Inner TLS authenticates the origin even though CONNECT went to the IP.
-	originTLS := tls.Client(conn, cloneASRTLSConfig(base.TLSClientConfig, host))
-	if err := originTLS.HandshakeContext(setupCtx); err != nil {
-		return fail(fmt.Errorf("字幕服务 TLS 握手失败：%w", err))
-	}
-	// The handshake is done; idle keep-alive connections are no longer tied to
-	// the request that opened them.
-	stop()
-	_ = originTLS.SetDeadline(time.Time{})
-	return originTLS, nil
 }
 
 func (t *providerMetadataGuardTransport) Unwrap() http.RoundTripper { return t.base }

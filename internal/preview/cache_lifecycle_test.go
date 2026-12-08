@@ -1078,45 +1078,6 @@ func TestLogoClearDecodedCacheKeepsIndexAndInvalidatesInflight(t *testing.T) {
 	}
 }
 
-func TestBadgeInFlightDuringClearDoesNotRepopulateDecodedCache(t *testing.T) {
-	r := NewLogoResolver(t.TempDir())
-	r.Index()
-	synctest.Test(t, func(t *testing.T) {
-		beforeStore, resume := make(chan struct{}), make(chan struct{})
-		r.testBeforeStoreDecoded = func() {
-			close(beforeStore)
-			<-resume
-		}
-		const name = "Badge station"
-		result := make(chan image.Image, 1)
-		go func() {
-			img, _ := r.ResolveOrGenerateBadge(name, false)
-			result <- img
-		}()
-		synctest.Wait()
-		select {
-		case <-beforeStore:
-		default:
-			close(resume)
-			t.Fatal("badge generation did not reach cache publication")
-		}
-		r.ClearDecodedCache()
-		close(resume)
-		if img := <-result; img == nil {
-			t.Fatal("in-flight caller did not receive its badge")
-		}
-		if len(r.decoded) != 0 || r.decodedBytes != 0 {
-			t.Fatalf("in-flight badge repopulated the cache: %d entries, %d bytes", len(r.decoded), r.decodedBytes)
-		}
-
-		r.testBeforeStoreDecoded = nil
-		img, ok := r.ResolveOrGenerateBadge(name, false)
-		if cached := r.decoded[badgeCacheKey(NormalizeLogoKey(name), false)]; !ok || img == nil || cached != img {
-			t.Fatal("current-generation badge was not cached")
-		}
-	})
-}
-
 func TestInvalidateThumbnailsOversizedBatch(t *testing.T) {
 	dir := t.TempDir()
 	m := NewManager(dir, "", 1, time.Second)

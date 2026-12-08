@@ -291,7 +291,7 @@ func (r *LogoResolver) resolvePathLocked(key string, lightTheme bool) string {
 //
 // Returns hit=true with the cached image; otherwise it returns the indexed
 // asset path (or "" when nothing matches) so the caller can dispatch
-// DecodeLogoAtPath or ResolveOrGenerateBadge on a background worker. Before the
+// DecodeLogoAtPath on a background worker. Before the
 // index is published it returns (nil, "", false) rather than reporting a false
 // miss.
 func (r *LogoResolver) GetCachedImage(channelName string, lightTheme bool) (image.Image, string, bool) {

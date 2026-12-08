@@ -20,7 +20,6 @@ import (
 	"runtime"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -28,7 +27,6 @@ import (
 	"unicode/utf8"
 	"unsafe"
 
-	"github.com/MoeForge/moego/regexp"
 	"golang.org/x/net/http/httpguts"
 	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/charmap"
@@ -121,12 +119,10 @@ func writeSubtitleFFmpegHeaderBlock(b *strings.Builder, headers map[string]strin
 	}
 }
 
-var captionTags = regexp.MustCompile(`(?i)</?(?:b|i|u|s|font|c|v|lang|ruby|rt)(?:\.[^\s>.]+)*(?:[ \t][^>]*|/)?>|<[0-9]{2}:(?:[0-9]{2}:)?[0-9]{2}\.[0-9]{3}>`)
-
 // ParseSRT returns valid SubRip cues in start-time order.
 func ParseSRT(raw string) []Cue {
 	lines := captionLines(raw)
-	return parseArrowCues(lines.next, false)
+	return parseArrowCues(lines.next, false, len(lines))
 }
 
 // ParseWebVTT returns valid WebVTT cues in start-time order.
@@ -161,7 +157,7 @@ func parseWebVTTLines(lines captionInput) []Cue {
 		}
 		break
 	}
-	return parseArrowCues(lines.next, true)
+	return parseArrowCues(lines.next, true, len(lines))
 }
 
 // A copy of the cursor can inspect the format without consuming parser input.
@@ -176,35 +172,70 @@ func (lines *captionInput) next() (string, bool) {
 	if raw == "" {
 		return "", false
 	}
-	for i := 0; i < len(raw); i++ {
-		if raw[i] == '\n' || raw[i] == '\r' {
-			end := i + 1
-			if raw[i] == '\r' && end < len(raw) && raw[end] == '\n' {
-				end++
+	if nl := strings.IndexByte(raw, '\n'); nl >= 0 {
+		// Check for a standalone CR before this LF (rare classic Mac endings).
+		if cr := strings.IndexByte(raw[:nl], '\r'); cr >= 0 {
+			if cr == nl-1 {
+				*lines = captionInput(raw[nl+1:])
+				return raw[:cr], true
 			}
-			*lines = captionInput(raw[end:])
-			return raw[:i], true
+			*lines = captionInput(raw[cr+1:])
+			return raw[:cr], true
 		}
+		*lines = captionInput(raw[nl+1:])
+		return raw[:nl], true
+	}
+	if cr := strings.IndexByte(raw, '\r'); cr >= 0 {
+		*lines = captionInput(raw[cr+1:])
+		return raw[:cr], true
 	}
 	*lines = ""
 	return raw, true
 }
 
-func parseArrowCues(next func() (string, bool), vtt bool) []Cue {
-	var cues []Cue
-	parseArrowCueSpans(next, vtt, func(start, end time.Duration, text string) {
-		cues = appendCueAt(cues, start, end, text)
-	})
+type parsedCueSpan struct {
+	start, end time.Duration
+	off, n     int
+}
+
+func finalizeCueSpans(spans []parsedCueSpan, textBuf []byte) []Cue {
+	if len(spans) == 0 {
+		return nil
+	}
+	flat := string(textBuf)
+	cues := make([]Cue, len(spans))
+	for i, sp := range spans {
+		cues[i] = Cue{Start: sp.start, End: sp.end, Text: flat[sp.off : sp.off+sp.n]}
+	}
 	return sortCues(cues)
 }
 
+func parseArrowCues(next func() (string, bool), vtt bool, rawLen int) []Cue {
+	var spans []parsedCueSpan
+	var textBuf []byte
+	if rawLen >= 256 {
+		spans = make([]parsedCueSpan, 0, min(rawLen/64, 8192))
+		textBuf = make([]byte, 0, min(rawLen/2, 256<<10))
+	}
+	parseArrowCueSpans(next, vtt, func(start, end time.Duration, text string) {
+		if start >= end || text == "" {
+			return
+		}
+		off := len(textBuf)
+		textBuf = append(textBuf, text...)
+		spans = append(spans, parsedCueSpan{start: start, end: end, off: off, n: len(text)})
+	})
+	return finalizeCueSpans(spans, textBuf)
+}
+
 // parseArrowCueSpans parses SRT/WebVTT cue blocks and hands each trimmed cue
-// text to emit without copying it. The text may alias the block's joined line
-// buffer, which dies once the block is flushed, so a caller that keeps it past
-// the next parser step must clone it; parseArrowCues does that through
-// appendCueAt. An accumulating extraction can instead copy the bytes into a
-// shared buffer and skip the per-cue allocation entirely.
+// text to emit without copying it. The text may alias the parser's reusable
+// scratch buffers, so a caller that keeps it past the next parser step must
+// copy or clone it; parseArrowCues and ExtractEmbeddedSubtitlesWithOptions pack
+// the bytes into one flat buffer instead of paying a per-cue allocation.
 func parseArrowCueSpans(next func() (string, bool), vtt bool, emit func(start, end time.Duration, text string)) {
+	var textBuf []byte
+	var stripBuf []byte
 	for {
 		first, more := next()
 		if !more {
@@ -230,32 +261,224 @@ func parseArrowCueSpans(next func() (string, bool), vtt bool, emit func(start, e
 			start, stop, timed = parseCueTimingLine(line)
 		}
 
-		var text strings.Builder
+		var body string
+		lineCount := 0
+		textBuf = textBuf[:0]
 		for {
 			line, more := next()
 			if !more || strings.TrimSpace(line) == "" {
 				break
 			}
 			if timed && !note {
-				if text.Len() > 0 {
-					text.WriteByte('\n')
+				switch lineCount {
+				case 0:
+					body = line
+				case 1:
+					textBuf = append(textBuf, body...)
+					textBuf = append(textBuf, '\n')
+					textBuf = append(textBuf, line...)
+				default:
+					textBuf = append(textBuf, '\n')
+					textBuf = append(textBuf, line...)
 				}
-				text.WriteString(line)
+				lineCount++
 			}
 		}
-		if text.Len() == 0 {
+		if lineCount == 0 {
 			continue
 		}
-		body := text.String()
-		if strings.Contains(body, "<") {
-			body = captionTags.ReplaceAllString(body, "")
+		if lineCount > 1 {
+			body = unsafe.String(unsafe.SliceData(textBuf), len(textBuf))
 		}
-		body = strings.TrimSpace(html.UnescapeString(body))
+		body, stripBuf = stripCaptionMarkup(body, stripBuf)
+		if strings.IndexByte(body, '&') >= 0 {
+			body = html.UnescapeString(body)
+		}
+		body = strings.TrimSpace(body)
 		if start >= stop || body == "" {
 			continue
 		}
 		emit(start, stop, body)
 	}
+}
+
+// stripCaptionMarkup removes WebVTT/SRT formatting tags, WebVTT inline cue
+// timestamps, and ASS/SubRip brace overrides using a reusable byte scratch
+// buffer without regex overhead. When markup is stripped, the returned string
+// aliases scratch; callers that retain it past the next call must clone it.
+func stripCaptionMarkup(s string, scratch []byte) (string, []byte) {
+	if strings.IndexByte(s, '<') < 0 && strings.IndexByte(s, '{') < 0 {
+		return s, scratch
+	}
+	scratch = scratch[:0]
+	last := 0
+	for i := 0; i < len(s); {
+		switch s[i] {
+		case '<':
+			if end := matchCaptionAngleTag(s, i); end > 0 {
+				scratch = append(scratch, s[last:i]...)
+				i = end
+				last = end
+				continue
+			}
+		case '{':
+			if end := matchCaptionBraceTag(s, i); end > 0 {
+				scratch = append(scratch, s[last:i]...)
+				i = end
+				last = end
+				continue
+			}
+		}
+		i++
+	}
+	if last == 0 {
+		return s, scratch
+	}
+	scratch = append(scratch, s[last:]...)
+	if len(scratch) == 0 {
+		return "", scratch
+	}
+	return unsafe.String(unsafe.SliceData(scratch), len(scratch)), scratch
+}
+
+func isCaptionASCIIDigit(b byte) bool { return b >= '0' && b <= '9' }
+
+func isASCIIWhitespace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f' || b == '\v'
+}
+
+// matchCaptionAngleTag matches WebVTT/SRT formatting tags
+// `</?(?:b|i|u|s|font|c|v|lang|ruby|rt)(?:\.[^\s>.]+)*(?:[ \t][^>]*|/)?>`
+// (case-insensitive) and inline cue timestamps `<[0-9]{2}:(?:[0-9]{2}:)?[0-9]{2}\.[0-9]{3}>`.
+// Returns the index immediately after '>' on match, or -1 otherwise.
+func matchCaptionAngleTag(s string, start int) int {
+	n := len(s)
+	i := start + 1
+	if i >= n {
+		return -1
+	}
+	// Inline WebVTT timestamp tag: <MM:SS.mmm> or <HH:MM:SS.mmm>.
+	if isCaptionASCIIDigit(s[i]) {
+		if start+11 <= n &&
+			isCaptionASCIIDigit(s[start+2]) && s[start+3] == ':' &&
+			isCaptionASCIIDigit(s[start+4]) && isCaptionASCIIDigit(s[start+5]) && s[start+6] == '.' &&
+			isCaptionASCIIDigit(s[start+7]) && isCaptionASCIIDigit(s[start+8]) && isCaptionASCIIDigit(s[start+9]) &&
+			s[start+10] == '>' {
+			return start + 11
+		}
+		if start+14 <= n &&
+			isCaptionASCIIDigit(s[start+2]) && s[start+3] == ':' &&
+			isCaptionASCIIDigit(s[start+4]) && isCaptionASCIIDigit(s[start+5]) && s[start+6] == ':' &&
+			isCaptionASCIIDigit(s[start+7]) && isCaptionASCIIDigit(s[start+8]) && s[start+9] == '.' &&
+			isCaptionASCIIDigit(s[start+10]) && isCaptionASCIIDigit(s[start+11]) && isCaptionASCIIDigit(s[start+12]) &&
+			s[start+13] == '>' {
+			return start + 14
+		}
+		return -1
+	}
+	if s[i] == '/' {
+		i++
+		if i >= n {
+			return -1
+		}
+	}
+	// Tag name: b|i|u|s|font|c|v|lang|ruby|rt (case-insensitive).
+	nameStart := i
+	var lower [4]byte
+	nameLen := 0
+	for i < n && nameLen < len(lower) {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		} else if c < 'a' || c > 'z' {
+			break
+		}
+		lower[nameLen] = c
+		nameLen++
+		i++
+	}
+	if nameLen == 0 || (i < n && ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z'))) {
+		return -1
+	}
+	_ = nameStart
+	switch nameLen {
+	case 1:
+		switch lower[0] {
+		case 'b', 'i', 'u', 's', 'c', 'v':
+		default:
+			return -1
+		}
+	case 2:
+		if lower[0] != 'r' || lower[1] != 't' {
+			return -1
+		}
+	case 4:
+		if !((lower[0] == 'f' && lower[1] == 'o' && lower[2] == 'n' && lower[3] == 't') ||
+			(lower[0] == 'l' && lower[1] == 'a' && lower[2] == 'n' && lower[3] == 'g') ||
+			(lower[0] == 'r' && lower[1] == 'u' && lower[2] == 'b' && lower[3] == 'y')) {
+			return -1
+		}
+	default:
+		return -1
+	}
+	// Optional dot-separated class names: (?:\.[^\s>.]+)*
+	for i < n && s[i] == '.' {
+		i++
+		segStart := i
+		for i < n && s[i] != '>' && s[i] != '.' && !isASCIIWhitespace(s[i]) {
+			i++
+		}
+		if i == segStart {
+			return -1
+		}
+	}
+	if i >= n {
+		return -1
+	}
+	if s[i] == '>' {
+		return i + 1
+	}
+	if s[i] == '/' {
+		if i+1 < n && s[i+1] == '>' {
+			return i + 2
+		}
+		return -1
+	}
+	if s[i] == ' ' || s[i] == '\t' {
+		if rel := strings.IndexByte(s[i+1:], '>'); rel >= 0 {
+			return i + 1 + rel + 1
+		}
+	}
+	return -1
+}
+
+// matchCaptionBraceTag matches ASS override blocks `{\...}` and SubRip style
+// brace tags `{b}`, `{/b}`, `{i}`, `{/i}`, `{u}`, `{/u}`, `{s}`, `{/s}`.
+func matchCaptionBraceTag(s string, start int) int {
+	if start+2 >= len(s) {
+		return -1
+	}
+	rel := strings.IndexByte(s[start+1:], '}')
+	if rel <= 0 {
+		return -1
+	}
+	end := start + 1 + rel + 1
+	inner := s[start+1 : start+1+rel]
+	if inner[0] == '\\' {
+		return end
+	}
+	if len(inner) == 1 {
+		c := inner[0] | 0x20
+		if c == 'b' || c == 'i' || c == 'u' || c == 's' {
+			return end
+		}
+	} else if len(inner) == 2 && inner[0] == '/' {
+		c := inner[1] | 0x20
+		if c == 'b' || c == 'i' || c == 'u' || c == 's' {
+			return end
+		}
+	}
+	return -1
 }
 
 // parseCueTimingLine recognizes a real cue timing line: text on both sides of
@@ -269,14 +492,18 @@ func parseCueTimingLine(line string) (start, end time.Duration, ok bool) {
 		return 0, 0, false
 	}
 	// WebVTT cue layout follows the ending time.
-	var endField string
-	for field := range strings.FieldsSeq(rest) {
-		endField = field
-		break
+	i := 0
+	for i < len(rest) && isASCIIWhitespace(rest[i]) {
+		i++
 	}
-	if endField == "" {
+	if i == len(rest) {
 		return 0, 0, false
 	}
+	endStart := i
+	for i < len(rest) && !isASCIIWhitespace(rest[i]) {
+		i++
+	}
+	endField := rest[endStart:i]
 	start, startOK := captionTimestamp(from)
 	end, endOK := captionTimestamp(endField)
 	if !startOK || !endOK || start >= end {
@@ -296,7 +523,12 @@ func ParseASS(raw string) []Cue {
 }
 
 func parseASSLines(lines captionInput) []Cue {
-	var cues []Cue
+	var spans []parsedCueSpan
+	var textBuf []byte
+	if len(lines) >= 256 {
+		spans = make([]parsedCueSpan, 0, min(len(lines)/64, 8192))
+		textBuf = make([]byte, 0, min(len(lines)/2, 256<<10))
+	}
 	var scratch []byte
 	var values [maxASSFormatFields]string
 	inEvents := true // also accept a standalone events block
@@ -342,12 +574,23 @@ func parseASSLines(lines captionInput) []Cue {
 			if !splitASSFields(fields, values[:count], textIndex) {
 				continue
 			}
+			start, startOK := captionTimestamp(values[startIndex])
+			end, endOK := captionTimestamp(values[endIndex])
+			if !startOK || !endOK || start >= end {
+				continue
+			}
 			var text string
 			text, scratch = formatASSText(values[textIndex], scratch)
-			cues = appendCue(cues, values[startIndex], values[endIndex], text)
+			text = strings.TrimSpace(text)
+			if text == "" {
+				continue
+			}
+			off := len(textBuf)
+			textBuf = append(textBuf, text...)
+			spans = append(spans, parsedCueSpan{start: start, end: end, off: off, n: len(text)})
 		}
 	}
-	return sortCues(cues)
+	return finalizeCueSpans(spans, textBuf)
 }
 
 // maxASSFormatFields bounds a [Events] Format line. Real ASS/SSA files declare at
@@ -445,32 +688,10 @@ func formatASSText(text string, scratch []byte) (string, []byte) {
 			read, written = end+1, written+copy(scratch[written:], scratch[read:end+1])
 		}
 	}
-	return string(scratch[:written]), scratch
-}
-
-func appendCue(cues []Cue, from, to, text string) []Cue {
-	start, startOK := captionTimestamp(from)
-	end, endOK := captionTimestamp(to)
-	if !startOK || !endOK {
-		return cues
+	if written == 0 {
+		return "", scratch
 	}
-	return appendCueAt(cues, start, end, text)
-}
-
-func appendCueAt(cues []Cue, start, end time.Duration, text string) []Cue {
-	text = strings.TrimSpace(text)
-	if start >= end || text == "" {
-		return cues
-	}
-	// TrimSpace and the parser helpers all return substrings of a larger
-	// allocation: the untrimmed cue block, or the entire ASS sidecar for an
-	// event without override tags. Keeping that view would pin the whole
-	// backing array for as long as the Cue lives - a WebVTT track padded with
-	// whitespace retained hundreds of KiB per one-byte cue - while the caller
-	// only budgets len(Text). Clone so every retained cue owns exactly the
-	// bytes it reports.
-	text = strings.Clone(text)
-	return append(cues, Cue{Start: start, End: end, Text: text})
+	return unsafe.String(unsafe.SliceData(scratch), written), scratch
 }
 
 func sortCues(cues []Cue) []Cue {
@@ -483,35 +704,53 @@ func sortCues(cues []Cue) []Cue {
 // Accept hours:minutes:seconds and WebVTT's shortened minutes:seconds.
 // SRT uses comma milliseconds, while WebVTT and ASS use a period.
 func captionTimestamp(raw string) (time.Duration, bool) {
+	s := strings.TrimSpace(raw)
+	if len(s) < 7 {
+		return 0, false
+	}
 	var parts [3]string
 	n := 0
-	for part := range strings.SplitSeq(strings.TrimSpace(raw), ":") {
-		if n == len(parts) {
+	for {
+		colon := strings.IndexByte(s, ':')
+		if colon < 0 {
+			if n >= len(parts) {
+				return 0, false
+			}
+			parts[n] = s
+			n++
+			break
+		}
+		if n >= len(parts)-1 {
 			return 0, false
 		}
-		parts[n] = part
+		parts[n] = s[:colon]
 		n++
+		s = s[colon+1:]
 	}
 	if n < 2 {
 		return 0, false
 	}
 	last := parts[n-1]
-	dot := strings.IndexAny(last, ".,")
-	if dot < 1 || len(last)-dot-1 < 1 || len(last)-dot-1 > 9 {
+	dot := strings.IndexByte(last, '.')
+	if dot < 0 {
+		dot = strings.IndexByte(last, ',')
+	}
+	fracLen := len(last) - dot - 1
+	if dot < 1 || fracLen < 1 || fracLen > 9 {
 		return 0, false
 	}
-	fraction, err := strconv.ParseUint(last[dot+1:], 10, 32)
-	if err != nil {
+	fraction, ok := parseASCIIUint32(last[dot+1:])
+	if !ok {
 		return 0, false
 	}
-	for i := len(last) - dot - 1; i < 9; i++ {
+	for i := fracLen; i < 9; i++ {
 		fraction *= 10
 	}
 	parts[n-1] = last[:dot]
 	var seconds uint64
-	for i, part := range parts[:n] {
-		value, err := strconv.ParseUint(part, 10, 32)
-		if err != nil || (value >= 60 && (i != 0 || n != 3)) {
+	for i := 0; i < n; i++ {
+		value, ok := parseASCIIUint32(parts[i])
+		if !ok || (value >= 60 && (i != 0 || n != 3)) {
 			return 0, false
 		}
 		seconds = seconds*60 + value
@@ -520,6 +759,24 @@ func captionTimestamp(raw string) (time.Duration, bool) {
 		return 0, false
 	}
 	return time.Duration(seconds*uint64(time.Second) + fraction), true
+}
+
+func parseASCIIUint32(s string) (uint64, bool) {
+	if len(s) == 0 || len(s) > 10 {
+		return 0, false
+	}
+	var v uint64
+	for i := 0; i < len(s); i++ {
+		d := s[i] - '0'
+		if d > 9 {
+			return 0, false
+		}
+		v = v*10 + uint64(d)
+	}
+	if v > math.MaxUint32 {
+		return 0, false
+	}
+	return v, true
 }
 
 // DecodeCaptionBytes recognizes Unicode, GB18030 (including GBK), and
@@ -1027,7 +1284,7 @@ func parseCaptionText(raw string) []Cue {
 		break
 	}
 	srt := lines
-	if cues := parseArrowCues(srt.next, false); len(cues) > 0 {
+	if cues := parseArrowCues(srt.next, false, len(srt)); len(cues) > 0 {
 		return cues
 	}
 	return parseASSLines(lines)
@@ -2161,32 +2418,49 @@ func streamEmbeddedSubtitleSpans(ctx context.Context, bin, mediaURL, inputTarget
 	}
 	scanner := bufio.NewScanner(limitedStdout)
 	scanner.Buffer(make([]byte, 0, 64*1024), 4<<20)
-	var block []string
+	var blockBuf []byte
+	var lineEnds []int
 	flushBlock := func() {
-		if len(block) == 0 {
+		if len(lineEnds) == 0 {
 			return
 		}
-		remaining := block
+		idx := 0
+		pos := 0
 		parseArrowCueSpans(func() (string, bool) {
-			if len(remaining) == 0 {
+			if idx >= len(lineEnds) {
 				return "", false
 			}
-			line := remaining[0]
-			remaining = remaining[1:]
+			end := lineEnds[idx]
+			idx++
+			var line string
+			if end > pos {
+				line = unsafe.String(unsafe.SliceData(blockBuf[pos:end]), end-pos)
+			}
+			pos = end
 			return line, true
 		}, true, emit)
-		block = block[:0]
+		if cap(blockBuf) > 256<<10 {
+			blockBuf = nil
+		} else {
+			blockBuf = blockBuf[:0]
+		}
+		if cap(lineEnds) > 4096 {
+			lineEnds = nil
+		} else {
+			lineEnds = lineEnds[:0]
+		}
 		// The 32 MiB cap guards one cue block, not the whole stream: a live
 		// subtitle track can legitimately run for days.
 		limitedStdout.read = 0
 	}
 	for scanner.Scan() {
-		line := strings.TrimRight(scanner.Text(), "\r")
-		if strings.TrimSpace(line) == "" {
+		rawLine := bytes.TrimRight(scanner.Bytes(), "\r")
+		if len(bytes.TrimSpace(rawLine)) == 0 {
 			flushBlock()
 			continue
 		}
-		block = append(block, line)
+		blockBuf = append(blockBuf, rawLine...)
+		lineEnds = append(lineEnds, len(blockBuf))
 	}
 	scanErr := scanner.Err()
 	overflow := limitedStdout.overflow
