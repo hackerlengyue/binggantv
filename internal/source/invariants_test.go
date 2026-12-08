@@ -407,9 +407,9 @@ func TestInvariant_XtreamNumericIDsFloatAndExponent(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Query().Get("action") {
 		case "get_live_categories":
-			_, _ = w.Write([]byte(`[{"category_id":7,"category_name":"Sports"}]`))
+			_, _ = w.Write([]byte(`[{"category_id":7,"category_name":"Sports"},{"category_id":10000000000000000,"category_name":"BigCat"}]`))
 		case "get_live_streams":
-			_, _ = w.Write([]byte(`[{"num":1,"name":"Sports HD","stream_id":1000.0,"category_id":7e0}]`))
+			_, _ = w.Write([]byte(`[{"num":1,"name":"Sports HD","stream_id":1000.0,"category_id":7e0},{"num":2,"name":"Big HD","stream_id":1e16,"category_id":1e16}]`))
 		default:
 			_, _ = w.Write([]byte(`{"user_info":{"auth":1,"status":"Active"},"server_info":{"url":"` + r.Host + `"}}`))
 		}
@@ -427,8 +427,8 @@ func TestInvariant_XtreamNumericIDsFloatAndExponent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("FetchLive failed: %v", err)
 	}
-	if len(res.Channels) != 1 {
-		t.Fatalf("got %d channels, want 1", len(res.Channels))
+	if len(res.Channels) != 2 {
+		t.Fatalf("got %d channels, want 2", len(res.Channels))
 	}
 	ch := res.Channels[0]
 	if !strings.HasSuffix(ch.URL(), "/1000.m3u8") {
@@ -436,5 +436,12 @@ func TestInvariant_XtreamNumericIDsFloatAndExponent(t *testing.T) {
 	}
 	if ch.Group() != "Sports" {
 		t.Fatalf("group = %q, want Sports (category_id 7e0 must normalize to 7)", ch.Group())
+	}
+	ch2 := res.Channels[1]
+	if !strings.HasSuffix(ch2.URL(), "/10000000000000000.m3u8") {
+		t.Fatalf("stream URL 2 = %q, expected normalized /10000000000000000.m3u8", ch2.URL())
+	}
+	if ch2.Group() != "BigCat" {
+		t.Fatalf("group 2 = %q, want BigCat (category_id 1e16 must normalize to 10000000000000000)", ch2.Group())
 	}
 }

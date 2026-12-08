@@ -4959,10 +4959,10 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 			if isOwner || inFlight.matchesRequestQuery(query, req.URL.RawQuery) {
 				select {
 				case <-inFlight.ready:
-					if sess.isPreOpenManifestInvalidated(inFlight) {
+					if sess.isPreOpenManifestInvalidated(tok, inFlight) {
 						// A concurrent LL-HLS delivery directive already returned a newer
-						// playlist while this probe was in flight; fall through to fetch
-						// fresh instead of regressing to the stale probed sequence.
+						// playlist while this probe was in flight or completing; fall through
+						// to fetch fresh instead of regressing to the stale probed sequence.
 						break
 					}
 					sess.writePreOpenProbeResult(w, inFlight)

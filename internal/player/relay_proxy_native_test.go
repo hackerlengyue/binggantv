@@ -1132,6 +1132,98 @@ func TestPreOpenBlockingLLHLSDirectivePreventsRecachingSequence1(t *testing.T) {
 	}
 }
 
+func TestPreOpenRetiredUnfinishedProbeDoesNotStallPlainGETAndMarksCompletedInvalidated(t *testing.T) {
+	probeEntered := make(chan struct{})
+	releaseProbe := make(chan struct{})
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		if r.URL.Query().Get("_HLS_msn") == "2" {
+			fmt.Fprint(w, "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:2\n#EXTINF:2.0,\nseg-2.ts\n")
+			return
+		}
+		select {
+		case <-probeEntered:
+			// Subsequent plain GET after directive must reach origin immediately while probe 1 is still blocked.
+			fmt.Fprint(w, "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:3\n#EXTINF:2.0,\nseg-3.ts\n")
+		default:
+			close(probeEntered)
+			<-releaseProbe
+			fmt.Fprint(w, "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2.0,\nseg-1.ts\n")
+		}
+	}))
+	t.Cleanup(origin.Close)
+
+	relay := NewRelayServer(false)
+	defer relay.Close()
+
+	sess, err := relay.StartNativeProxySession(t.Context(), SessionRequest{
+		URL:                origin.URL + "/live/ll.m3u8",
+		DisableSystemProxy: true,
+		HTTPClient:         origin.Client(),
+	})
+	if err != nil {
+		t.Fatalf("StartNativeProxySession: %v", err)
+	}
+	defer sess.Stop()
+
+	client := origin.Client()
+	sess.BeginPreOpenProbe()
+
+	probeDone := make(chan []byte, 1)
+	go func() {
+		_, b := nativeProxyGet(t, client, sess.LocalURL)
+		probeDone <- b
+	}()
+	<-probeEntered
+
+	// Directive retires the token while probe 1 is still unfinished, returning seq 2.
+	_, dirBody := nativeProxyGet(t, client, sess.LocalURL+"&_HLS_msn=2")
+	if !strings.Contains(string(dirBody), "#EXT-X-MEDIA-SEQUENCE:2\n") {
+		t.Fatalf("directive did not return seq 2:\n%s", dirBody)
+	}
+	sess.EndPreOpenProbe()
+
+	// A plain GET arriving while probe 1 is STILL blocked must reach origin immediately
+	// without stalling on probe 1's ready channel.
+	plainDone := make(chan []byte, 1)
+	go func() {
+		_, b := nativeProxyGet(t, client, sess.LocalURL)
+		plainDone <- b
+	}()
+	select {
+	case plainBody := <-plainDone:
+		if !strings.Contains(string(plainBody), "#EXT-X-MEDIA-SEQUENCE:3\n") {
+			t.Fatalf("plain GET after directive returned unexpected body:\n%s", plainBody)
+		}
+	case <-time.After(2 * time.Second):
+		close(releaseProbe)
+		t.Fatal("plain GET stalled waiting on retired unfinished probe")
+	}
+
+	close(releaseProbe)
+	probeBody := <-probeDone
+	if strings.Contains(string(probeBody), "#EXT-X-MEDIA-SEQUENCE:1\n") {
+		t.Fatalf("retired probe regressed to seq 1:\n%s", probeBody)
+	}
+
+	// Also verify completed-entry invalidation: if a probe finishes BEFORE directive
+	// retirement, retiring the token marks both the entry and token invalidated so
+	// a handler holding the completed entry never serves seq 1.
+	tok := "tok-completed"
+	doneEntry := &preOpenCachedResponse{ready: make(chan struct{}), finished: true, body: []byte("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n")}
+	close(doneEntry.ready)
+	sess.mu.Lock()
+	if sess.preOpenCache == nil {
+		sess.preOpenCache = make(map[string]*preOpenCachedResponse)
+	}
+	sess.preOpenCache[tok] = doneEntry
+	sess.mu.Unlock()
+	sess.retirePreOpenManifestForDirective(tok)
+	if !sess.isPreOpenManifestInvalidated(tok, doneEntry) {
+		t.Fatal("completed probe entry was not marked invalidated after directive retirement")
+	}
+}
+
 type benchFixedChunkBody struct {
 	remaining int64
 }

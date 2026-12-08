@@ -652,12 +652,9 @@ func (s *Session) retirePreOpenManifestForDirective(tok string) {
 	}
 	s.preOpenManifestRetired[tok] = struct{}{}
 	if entry := s.preOpenCache[tok]; entry != nil {
-		if entry.finished {
-			if !entry.isParked {
-				delete(s.preOpenCache, tok)
-			}
-		} else {
-			entry.invalidatedByDirective = true
+		entry.invalidatedByDirective = true
+		if entry.finished && !entry.isParked {
+			delete(s.preOpenCache, tok)
 		}
 	}
 	s.mu.Unlock()
@@ -669,23 +666,21 @@ func (s *Session) retirePreOpenManifestCached(tok string) {
 	}
 	s.mu.Lock()
 	if entry := s.preOpenCache[tok]; entry != nil {
-		if entry.finished {
-			if !entry.isParked {
-				delete(s.preOpenCache, tok)
-			}
-		} else {
-			entry.invalidatedByDirective = true
+		entry.invalidatedByDirective = true
+		if entry.finished && !entry.isParked {
+			delete(s.preOpenCache, tok)
 		}
 	}
 	s.mu.Unlock()
 }
 
-func (s *Session) isPreOpenManifestInvalidated(c *preOpenCachedResponse) bool {
+func (s *Session) isPreOpenManifestInvalidated(tok string, c *preOpenCachedResponse) bool {
 	if s == nil || c == nil {
 		return false
 	}
 	s.mu.Lock()
-	invalidated := c.finished && c.invalidatedByDirective && !c.isParked
+	_, retired := s.preOpenManifestRetired[tok]
+	invalidated := c.finished && !c.isParked && (c.invalidatedByDirective || retired)
 	s.mu.Unlock()
 	return invalidated
 }
@@ -695,9 +690,12 @@ func (s *Session) peekPreOpenCached(tok string) *preOpenCachedResponse {
 		return nil
 	}
 	s.mu.Lock()
+	if _, retired := s.preOpenManifestRetired[tok]; retired {
+		s.mu.Unlock()
+		return nil
+	}
 	entry := s.preOpenCache[tok]
-	_, retired := s.preOpenManifestRetired[tok]
-	if entry != nil && entry.finished && !entry.isParked && (entry.invalidatedByDirective || retired) {
+	if entry != nil && entry.finished && !entry.isParked && entry.invalidatedByDirective {
 		entry = nil
 	}
 	s.mu.Unlock()
