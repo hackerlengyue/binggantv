@@ -945,19 +945,21 @@ func (m *windowManager) retitleOpenWindows() {
 }
 
 // windowsForScope returns the live windows a scope covers. Player scope
-// includes the companion panels; settings scope includes the config form.
+// includes the companion panels; the config form belongs to Main, matching
+// windowKindScope(windowConfigForm) == winScopeMain, so a Settings-scope
+// progress report never paints onto it.
 func (m *windowManager) windowsForScope(scope windowScope) []*mygo.Window {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var wins []*mygo.Window
 	if scope&winScopeMain != 0 {
-		wins = append(wins, m.mainWin)
+		wins = append(wins, m.mainWin, m.configFormWin)
 	}
 	if scope&winScopePlayer != 0 {
 		wins = append(wins, m.playerWin, m.playerInfoWin, m.playerEPGWin, m.playerCastWin)
 	}
 	if scope&winScopeSettings != 0 {
-		wins = append(wins, m.settingsWin, m.configFormWin)
+		wins = append(wins, m.settingsWin)
 	}
 	if scope&winScopeQuick != 0 {
 		wins = append(wins, m.quickWin)
@@ -2812,7 +2814,12 @@ func (a *app) releasePlayerNativeSurface(surf nativePlayerSurface) {
 	if surf == nil {
 		return
 	}
-	if strings.EqualFold(strings.TrimSpace(surf.BackendKind()), backendKindAppleplayer) {
+	// Surfaces embedded through MyGo's ui.NativeView (appleplayer on macOS) and
+	// the appleplayer engine itself are main-thread-only: stop and close them
+	// synchronously here, before the loop can drop a posted RunOnMain. The gate
+	// matches the kind check too, because a platform-native view may report a
+	// test or fallback kind while still owning a native view.
+	if isPlatformNativeViewSurface(surf) || strings.EqualFold(strings.TrimSpace(surf.BackendKind()), backendKindAppleplayer) {
 		surf.Stop()
 		_ = surf.Close()
 		return
@@ -3804,6 +3811,10 @@ func (m *windowManager) clearMainWindowTransientState(hasScanWin, hasCfgFormWin 
 	}
 	a.closeAddChannelModal()
 	a.closeShareLinkModal()
+	// The incoming play-link confirmation is Main-owned too; closing Main must
+	// not leave its captured credentials armed for the next open. It is not
+	// cancelled by closeShareLinkModal: closing just the share sheet leaves it.
+	a.cancelDeepLinkPlay()
 	// Configs-page delete confirmation, plus the target captured when it opened.
 	a.deleteConfirmOpen = false
 	a.deleteConfirmTarget = configDeleteTarget{}
@@ -3827,6 +3838,7 @@ func (m *windowManager) clearMainWindowTransientState(hasScanWin, hasCfgFormWin 
 	a.catRenameOrig = ""
 	a.catRenameNew = ""
 	a.catModalError = ""
+	a.bumpCategoryModalGen()
 	a.clearFavoriteGroupModal()
 	a.batchMoveModalOpen = false
 	a.batchMoveGroup = ""

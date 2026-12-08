@@ -127,7 +127,13 @@ func (a *app) closeBatchMoveDialog() {
 
 func (a *app) confirmBatchMoveDialog() {
 	extra := a.pagesExtra()
-	if !a.batchMoveModalOpen || extra.batchMoveCfgID != a.activeConfigID {
+	if !a.batchMoveModalOpen {
+		return
+	}
+	if extra.batchMoveCfgID != a.activeConfigID {
+		// The dialog captured channels from a config that is no longer applied.
+		// Close it instead of leaving a dead sheet the user cannot finish.
+		a.closeBatchMoveDialog()
 		return
 	}
 	if len(extra.batchMoveIDs) == 0 {
@@ -236,19 +242,26 @@ type pagesExtraState struct {
 	// selection, so a drag never also toggles the channel it started on.
 	marqueeClickSuppress bool
 
-	// marqueePainted holds the card boxes painted in the last completed frame per page
-	// prefix, and marqueePainting the ones the frame being laid out registers. Cards register
-	// through Element.Draw, so a virtualized grid reports exactly the boxes it painted.
-	// marqueeExcludedPainted/Painting track interactive controls (checkboxes, menu buttons)
-	// that must not start a marquee drag. marqueeWrapRects holds the marquee wrapper's window
-	// box from its last paint: input handlers run outside the build, where an Element from the
-	// previous pass has expired.
-	marqueePainted          map[string]map[string]pagesMarqueeCard
-	marqueePainting         map[string]map[string]pagesMarqueeCard
-	marqueeExcludedPainted  map[string][]ui.Rect
-	marqueeExcludedPainting map[string][]ui.Rect
-	marqueeWrapRects        map[string]ui.Rect
-	marqueeWrapRTL          map[string]bool
+	// marqueeCards holds the channel card elements mounted in each page prefix's
+	// virtualized grid, keyed by the batch selection ID. Cards register as their
+	// cells mount and drop out through ui.OnCleanup when the grid retires them,
+	// so the registry follows the retained-UI lifetime rather than paint frames:
+	// a partial repaint that reuses a card's cached paint cannot lose it, and a
+	// card unmounted off screen can never be selected from a stale box.
+	marqueeCards map[string]map[string]ui.Element
+	// marqueeExcluded holds the mounted controls (checkboxes, menu buttons) a
+	// drag must not start from. The registry is keyed by element so a control
+	// replaces itself instead of appending a rect on every repaint, and each
+	// entry leaves in its own ui.OnCleanup, bounding the map by the mounted
+	// controls however long a channel list is scrolled.
+	marqueeExcluded map[string]map[ui.Element]struct{}
+	// marqueeWraps holds each page's mounted drag-box wrapper. Hit-testing clips
+	// against its live Bounds, which reads the current layout (scroll applied)
+	// even when the frame only repainted part of the tree. Input handlers run
+	// outside the build, so the element is kept from mount. marqueeWrapRTL holds
+	// the page's direction for the scrollbar-gutter check.
+	marqueeWraps   map[string]ui.Element
+	marqueeWrapRTL map[string]bool
 
 	// Cached batch selected counts per page projection + selection revision so hover/scroll
 	// frames in batch mode avoid scanning all N channels or allocating selected slices.
@@ -370,13 +383,6 @@ type pagesFavLookupIndex struct {
 	key   pagesFavLookupKey
 	keys  map[string]struct{}
 	urls  map[string]struct{}
-}
-
-// pagesMarqueeCard is the painted box of one channel card in window DIPs, as the
-// drag-box selection hit-tests against it.
-type pagesMarqueeCard struct {
-	eid  string
-	card ui.Rect
 }
 
 // pagesIPv6Checker is the slice of *netx.IPv6Detector the badge uses; tests can substitute
@@ -602,16 +608,16 @@ func (a *app) setBatchSelected(id string, selected bool) {
 	}
 	a.batchSelectionRev++
 	// The batch set on each mounted channel page follows the model through the
-	// changeNavigation watch; publication keeps other readers of the count and
-	// of the chosen rows in step without rebuilding the channel list itself.
-	a.publishUI(changeNavigation)
+	// changeNavigation watch; the catalog publication keeps other readers, such
+	// as the Main toolbar's batch selection count, in step too.
+	a.publishUI(changeNavigation | changeCatalog)
 }
 
 func (a *app) clearBatchSelection() {
 	if len(a.batchSelected) != 0 {
 		clear(a.batchSelected)
 		a.batchSelectionRev++
-		a.publishUI(changeNavigation)
+		a.publishUI(changeNavigation | changeCatalog)
 	}
 }
 
@@ -2868,7 +2874,7 @@ func (a *app) mountHomeBatchBar(w *windowSignals, tr func(string) func() string,
 			}
 			a.batchSelectMode = false
 			a.clearBatchSelection()
-			a.publishUI(changeNavigation)
+			a.publishUI(changeNavigation | changeCatalog)
 		})
 		ui.Shortcut(ui.Cmd, ui.KeyA, func() {
 			if a.pageModalOpen() {
@@ -2934,7 +2940,7 @@ func (a *app) mountHomeBatchBar(w *windowSignals, tr func(string) func() string,
 			action.Button(tr("完成"), action.ButtonProps{Variant: action.Primary, Size: theme.Small}).OnClick(func() {
 				a.batchSelectMode = false
 				a.clearBatchSelection()
-				a.publishUI(changeNavigation)
+				a.publishUI(changeNavigation | changeCatalog)
 			})
 		})
 		layout.Divider(layout.DividerProps{})
@@ -3099,22 +3105,45 @@ type pagesGridEnv struct {
 	// already-mounted card flips as soon as a favorite toggles.
 	favRev   *ui.Signal[uint64]
 	batchSet *ui.Set[string]
-	tr       func(string) func() string
-	ms       *ui.Signal[pagesMarqueeState]
-	box      *ui.Signal[ui.Rect]
+	// batchOn follows the page's batch-mode signal. The wrapper and cards stay
+	// mounted in normal view, so their marquee registrations follow it instead
+	// of the mount: leaving batch mode empties the page's registries even when
+	// the page itself stays.
+	batchOn func() bool
+	tr      func(string) func() string
+	ms      *ui.Signal[pagesMarqueeState]
+	box     *ui.Signal[ui.Rect]
 }
 
 // mountChannelCollection mounts one channel grid whose structure follows the
 // grid mode: Select in normal mode, SelectMany in batch mode, Reorder only
 // when the whole unfiltered list is shown.
 func (a *app) mountChannelCollection(w *windowSignals, tr func(string) func() string, cfg *model.Config, cfgID string, isFavList bool, data *ui.Signal[pagesChannelPageData], cards, probeEpoch, settingsRev *ui.Signal[uint64], batchMode func() bool, batch *pagesBatchBridge, sel *pagesSelectionBridge) {
+	// Home and Favorites can mount the same collection type; each page owns its
+	// own marquee registries under a distinct prefix so one page's painted boxes
+	// can never be hit-tested by the other's drag.
+	prefix := "home"
+	if isFavList {
+		prefix = "fav"
+	}
 	env := &pagesGridEnv{
-		cfg: cfg, cfgID: cfgID, isFavList: isFavList,
+		cfg: cfg, cfgID: cfgID, prefix: prefix, isFavList: isFavList,
 		data: data, cards: cards, probeEpoch: probeEpoch, settingsRev: settingsRev,
 		favRev:   w.catalog.favoritesRev,
-		batchSet: batch.set, tr: tr,
-		ms: ui.NewSignal(pagesMarqueeState{}), box: ui.NewSignal(ui.Rect{}),
+		batchSet: batch.set, batchOn: batchMode, tr: tr,
+		// The wrapper's registration effect aborts a drag this wrapper owns when
+		// batch mode leaves, so those two drag-state signals are written in an
+		// owned scope; they are private to the marquee and have no other writers
+		// in that scope.
+		ms:  ui.NewSignal(pagesMarqueeState{}).OwnedWrite(),
+		box: ui.NewSignal(ui.Rect{}).OwnedWrite(),
 	}
+	// The page's marquee registries live on the app, outside this branch's
+	// elements, and each mounted wrapper, card and exclusion control drops its
+	// own entry in an element-owned ui.OnCleanup when it unmounts. Nothing wipes
+	// a whole prefix here: a rebuilt branch (a language or config switch) mounts
+	// its replacement before this one disposes, so a prefix-wide delete would
+	// wipe the new branch's live registrations.
 	mode := ui.NewMemo(func() pagesGridMode {
 		d := data.Get()
 		_ = settingsRev.Get()
@@ -3270,7 +3299,7 @@ func (a *app) mountChannelCardGrid(env *pagesGridEnv, mode pagesGridMode, sel *p
 					groupMaxW = 56
 				}
 				outer := ui.Column().Style(s.Width(s.Fill), s.Height(s.Fill), s.Align(s.Center))
-				a.registerMarqueeCard(env.prefix, eid, outer)
+				a.registerMarqueeCard(env.prefix, eid, outer, env.batchOn)
 				outer.ContextMenu(func(m *ui.Menu) { a.pagesChannelMenu(m, env, ch) })
 				outer.Children(func() {
 					card := ui.Column().Style(s.Width(s.Fill), s.MaxWidth(channelCardMaxWidth), s.Height(s.Fill), s.Gap(6))
@@ -3380,7 +3409,7 @@ func (a *app) mountChannelCardGrid(env *pagesGridEnv, mode pagesGridMode, sel *p
 									return env.tr("勾选")() + " " + ch.Name()
 								})
 								cb.OnChange(func() { env.batchSet.Set(eid, checked.Peek()) })
-								a.registerMarqueeExclude(env.prefix, cb)
+								a.registerMarqueeExclude(env.prefix, cb, env.batchOn)
 							}
 							titleBtn := ui.ButtonBase().Label(func() string { return ch.Name() }).Style(
 								s.Direction(s.Horizontal), s.Grow(1), s.MinWidth(0), s.Height(s.Fill), s.Align(s.Center), s.Justify(s.Start), s.Gap(6),
@@ -3452,7 +3481,7 @@ func (a *app) mountChannelTwoColGrid(env *pagesGridEnv, mode pagesGridMode, sel 
 						return s.Attr{}
 					}),
 				)
-				a.registerMarqueeCard(env.prefix, eid, card)
+				a.registerMarqueeCard(env.prefix, eid, card, env.batchOn)
 				card.ContextMenu(func(m *ui.Menu) { a.pagesChannelMenu(m, env, ch) })
 				card.Children(func() {
 					if mode.batch {
@@ -3466,7 +3495,7 @@ func (a *app) mountChannelTwoColGrid(env *pagesGridEnv, mode pagesGridMode, sel 
 							return env.tr("勾选")() + " " + ch.Name()
 						})
 						cb.OnChange(func() { env.batchSet.Set(eid, checked.Peek()) })
-						a.registerMarqueeExclude(env.prefix, cb)
+						a.registerMarqueeExclude(env.prefix, cb, env.batchOn)
 					}
 					playArea := ui.ButtonBase().Label(func() string { return env.tr("播放")() + " " + ch.Name() }).Style(
 						s.Direction(s.Horizontal), s.Grow(1), s.MinWidth(0), s.Overflow(s.Clip),
@@ -3530,7 +3559,7 @@ func (a *app) mountChannelTwoColGrid(env *pagesGridEnv, mode pagesGridMode, sel 
 					})
 					playArea.OnPointer(func(ev ui.PointerEvent) { a.marqueeDragMove(env, ev) })
 					menuBtn := a.mountChannelActionMenuButton(env, ch, probeKey)
-					a.registerMarqueeExclude(env.prefix, menuBtn)
+					a.registerMarqueeExclude(env.prefix, menuBtn, env.batchOn)
 				})
 			})
 		}).CellSize(340, 74)
@@ -3570,7 +3599,7 @@ func (a *app) mountChannelSimpleGrid(env *pagesGridEnv, mode pagesGridMode, sel 
 						return s.Attr{}
 					}),
 				)
-				a.registerMarqueeCard(env.prefix, eid, row)
+				a.registerMarqueeCard(env.prefix, eid, row, env.batchOn)
 				row.ContextMenu(func(m *ui.Menu) { a.pagesChannelMenu(m, env, ch) })
 				row.Children(func() {
 					if mode.batch {
@@ -3584,7 +3613,7 @@ func (a *app) mountChannelSimpleGrid(env *pagesGridEnv, mode pagesGridMode, sel 
 							return env.tr("勾选")() + " " + ch.Name()
 						})
 						cb.OnChange(func() { env.batchSet.Set(eid, checked.Peek()) })
-						a.registerMarqueeExclude(env.prefix, cb)
+						a.registerMarqueeExclude(env.prefix, cb, env.batchOn)
 					}
 					playBtn := ui.ButtonBase().Label(func() string { return env.tr("播放")() + " " + ch.Name() }).Style(
 						s.Direction(s.Horizontal), s.Grow(1), s.MinWidth(0), s.Overflow(s.Clip),
@@ -3629,7 +3658,7 @@ func (a *app) mountChannelSimpleGrid(env *pagesGridEnv, mode pagesGridMode, sel 
 					})
 					playBtn.OnPointer(func(ev ui.PointerEvent) { a.marqueeDragMove(env, ev) })
 					menuBtn := a.mountChannelActionMenuButton(env, ch, probeKey)
-					a.registerMarqueeExclude(env.prefix, menuBtn)
+					a.registerMarqueeExclude(env.prefix, menuBtn, env.batchOn)
 				})
 			})
 		}).CellSize(236, 46)
@@ -3683,7 +3712,10 @@ func (a *app) mountChannelCardLogo(cfg *model.Config, ch model.Channel, cards *u
 
 // pagesMarqueeState tracks a pointer drag that draws a selection box over the
 // channel cards. Coordinates are relative to the page's marquee wrapper.
+// owner names the wrapper that started the drag, so only that wrapper's
+// cleanup may abort it when it unmounts.
 type pagesMarqueeState struct {
+	owner    uint64
 	pressing bool
 	moved    bool
 	startX   float32
@@ -3704,53 +3736,46 @@ func (a *app) mountMarqueeWrapper(env *pagesGridEnv, batch bool, body func()) ui
 	extra := a.pagesExtra()
 	wrap := ui.Column().Style(s.Grow(1), s.Width(s.Fill))
 	ms, box := env.ms, env.box
-	if batch {
-		if painted := extra.marqueePainting[env.prefix]; len(painted) > 0 {
-			if extra.marqueePainted == nil {
-				extra.marqueePainted = make(map[string]map[string]pagesMarqueeCard)
-			}
-			extra.marqueePainted[env.prefix] = painted
+	rtl := ui.Current().Direction() == ui.RightToLeft
+	// A rebuilt branch mounts the new wrapper before the old one disposes, so
+	// only drop the entries while the map still names this wrapper. A drag only
+	// this wrapper started dies with it: nothing forwards its moves once it is
+	// gone, and aborting it here keeps its box from outliving it.
+	unregister := func() {
+		if cur, ok := extra.marqueeWraps[env.prefix]; ok && cur.ID() == wrap.ID() {
+			delete(extra.marqueeWraps, env.prefix)
+			delete(extra.marqueeWrapRTL, env.prefix)
 		}
-		if extra.marqueePainting == nil {
-			extra.marqueePainting = make(map[string]map[string]pagesMarqueeCard)
+		if st := ms.Peek(); st.pressing && st.owner == wrap.ID() {
+			ms.Set(pagesMarqueeState{})
+			box.Set(ui.Rect{})
 		}
-		extra.marqueePainting[env.prefix] = make(map[string]pagesMarqueeCard)
-		if extra.marqueeExcludedPainted == nil {
-			extra.marqueeExcludedPainted = make(map[string][]ui.Rect)
+	}
+	ui.OnCleanup(unregister)
+	// The wrapper stays mounted in normal view, so its registration follows
+	// batch mode itself: leaving batch mode (Escape or 完成 while staying on the
+	// page) runs the same element-guarded unregister the unmount does, and
+	// re-entering registers the still-mounted wrapper again. During a rebuild
+	// the displaced branch's effect is disposed, never re-run, so it cannot
+	// drop the replacement's entry.
+	ui.Effect(func() {
+		if !env.batchOn() {
+			unregister()
+			return
 		}
-		if extra.marqueeExcludedPainting != nil {
-			extra.marqueeExcludedPainted[env.prefix] = extra.marqueeExcludedPainting[env.prefix]
+		if extra.marqueeWraps == nil {
+			extra.marqueeWraps = make(map[string]ui.Element)
 		}
-		if extra.marqueeExcludedPainting == nil {
-			extra.marqueeExcludedPainting = make(map[string][]ui.Rect)
-		}
-		extra.marqueeExcludedPainting[env.prefix] = nil
-		if extra.marqueeWrapRects == nil {
-			extra.marqueeWrapRects = make(map[string]ui.Rect)
-		}
+		extra.marqueeWraps[env.prefix] = wrap
 		if extra.marqueeWrapRTL == nil {
 			extra.marqueeWrapRTL = make(map[string]bool)
 		}
-		extra.marqueeWrapRTL[env.prefix] = ui.Current().Direction() == ui.RightToLeft
-		wrap.Draw(func(_ *ui.Painter, r ui.Rect) {
-			extra.marqueeWrapRects[env.prefix] = r
-		})
+		extra.marqueeWrapRTL[env.prefix] = rtl
+	})
+	if batch {
 		wrap.ObserveInput(func(ev ui.InputEvent) {
-			a.observeMarqueeInput(extra, ms, box, env.prefix, env.batchSet, env.isFavList, ev)
+			a.observeMarqueeInput(extra, ms, box, env.prefix, env.batchSet, wrap.ID(), ev)
 		})
-	} else {
-		if extra.marqueePainted != nil {
-			delete(extra.marqueePainted, env.prefix)
-		}
-		if extra.marqueePainting != nil {
-			delete(extra.marqueePainting, env.prefix)
-		}
-		if extra.marqueeExcludedPainted != nil {
-			delete(extra.marqueeExcludedPainted, env.prefix)
-		}
-		if extra.marqueeExcludedPainting != nil {
-			delete(extra.marqueeExcludedPainting, env.prefix)
-		}
 	}
 	wrap.Children(func() {
 		body()
@@ -3774,6 +3799,37 @@ func (a *app) mountMarqueeWrapper(env *pagesGridEnv, batch bool, body func()) ui
 	return wrap
 }
 
+// marqueeViewport returns the live window box of a page's marquee wrapper,
+// false while it is not mounted. Bounds reads the element's current layout with
+// the scrolls around it applied, so it is right after a wheel or a resize even
+// when only part of the frame repainted.
+func (a *app) marqueeViewport(prefix string) (ui.Rect, bool) {
+	wrap, ok := a.pagesExtra().marqueeWraps[prefix]
+	if !ok || !wrap.Valid() {
+		return ui.Rect{}, false
+	}
+	r := wrap.Bounds()
+	if r.W <= 0 || r.H <= 0 {
+		return ui.Rect{}, false
+	}
+	return r, true
+}
+
+// marqueeCardBox returns the part of a mounted card that shows inside the
+// marquee viewport. A virtualized grid keeps overscan cards mounted past the
+// visible area, laid out and posed but out of sight: their boxes must never
+// count, or a drag ending at the viewport's edge would select rows nobody saw.
+func marqueeCardBox(view ui.Rect, el ui.Element) (ui.Rect, bool) {
+	if !el.Valid() {
+		return ui.Rect{}, false
+	}
+	box := el.Bounds().Intersect(view)
+	if box.Empty() {
+		return ui.Rect{}, false
+	}
+	return box, true
+}
+
 // marqueeDragMove forwards a press's moves to the drag box. A press is
 // captured by the button under it, so the cards' own buttons pass their moves
 // here in window coordinates, converted to the wrapper's box.
@@ -3781,12 +3837,11 @@ func (a *app) marqueeDragMove(env *pagesGridEnv, ev ui.PointerEvent) {
 	if ev.Kind != ui.PointerMove || env.ms == nil || env.box == nil {
 		return
 	}
-	extra := a.pagesExtra()
-	wb, ok := extra.marqueeWrapRects[env.prefix]
+	wb, ok := a.marqueeViewport(env.prefix)
 	if !ok {
 		return
 	}
-	a.moveMarquee(extra, env.ms, env.box, env.prefix, env.batchSet, ev.Window.X-wb.X, ev.Window.Y-wb.Y)
+	a.moveMarquee(a.pagesExtra(), env.ms, env.box, env.prefix, env.batchSet, ev.Window.X-wb.X, ev.Window.Y-wb.Y)
 }
 
 // moveMarquee advances an active drag from the wrapper's pointer position and
@@ -3796,8 +3851,8 @@ func (a *app) moveMarquee(extra *pagesExtraState, ms *ui.Signal[pagesMarqueeStat
 	if !st.pressing {
 		return
 	}
-	wb, ok := extra.marqueeWrapRects[prefix]
-	if !ok || wb.W <= 0 || wb.H <= 0 {
+	wb, ok := a.marqueeViewport(prefix)
+	if !ok {
 		return
 	}
 	st.curX, st.curY = x, y
@@ -3818,9 +3873,9 @@ func (a *app) moveMarquee(extra *pagesExtraState, ms *ui.Signal[pagesMarqueeStat
 		H: abs32(st.curY - st.startY),
 	}
 	box.Set(local)
-	// Hit-testing compares against the cards' painted boxes, which are in
-	// window coordinates.
-	a.applyMarqueeSelection(set, extra.marqueePainting[prefix], ui.Rect{
+	// Hit-testing compares against the cards' live boxes, which are in window
+	// coordinates.
+	a.applyMarqueeSelection(set, prefix, ui.Rect{
 		X: wb.X + local.X,
 		Y: wb.Y + local.Y,
 		W: local.W,
@@ -3841,8 +3896,8 @@ func (a *app) consumeMarqueeClickSuppress() bool {
 
 // observeMarqueeInput starts and finishes a drag-box. The wrapper sees the
 // press and release that happen over it, with coordinates relative to its own
-// box, which its last paint recorded.
-func (a *app) observeMarqueeInput(extra *pagesExtraState, ms *ui.Signal[pagesMarqueeState], box *ui.Signal[ui.Rect], prefix string, set *ui.Set[string], isFavList bool, ev ui.InputEvent) {
+// box; both are converted through the wrapper's live Bounds, never a paint.
+func (a *app) observeMarqueeInput(extra *pagesExtraState, ms *ui.Signal[pagesMarqueeState], box *ui.Signal[ui.Rect], prefix string, set *ui.Set[string], owner uint64, ev ui.InputEvent) {
 	switch ev.Kind {
 	case ui.InputKeyDown:
 		extra.marqueeClickSuppress = false
@@ -3851,8 +3906,8 @@ func (a *app) observeMarqueeInput(extra *pagesExtraState, ms *ui.Signal[pagesMar
 		if ev.Button != 0 || !a.batchSelectMode || ev.Mods&(ui.Cmd|ui.Shift) != 0 {
 			return
 		}
-		wb, ok := extra.marqueeWrapRects[prefix]
-		if !ok || wb.W <= 0 || wb.H <= 0 {
+		wb, ok := a.marqueeViewport(prefix)
+		if !ok {
 			return
 		}
 		if ev.X < 0 || ev.Y < 0 || ev.X >= wb.W || ev.Y >= wb.H {
@@ -3866,10 +3921,10 @@ func (a *app) observeMarqueeInput(extra *pagesExtraState, ms *ui.Signal[pagesMar
 		} else if ev.X >= wb.W-scrollbarGutter {
 			return
 		}
-		if marqueeOriginExcluded(extra, prefix, wb.X, wb.Y, ev.X, ev.Y) {
+		if a.marqueeOriginExcluded(prefix, wb.X+ev.X, wb.Y+ev.Y) {
 			return
 		}
-		ms.Set(pagesMarqueeState{pressing: true, startX: ev.X, startY: ev.Y, curX: ev.X, curY: ev.Y})
+		ms.Set(pagesMarqueeState{owner: owner, pressing: true, startX: ev.X, startY: ev.Y, curX: ev.X, curY: ev.Y})
 	case ui.InputPointerUp:
 		st := ms.Peek()
 		if !st.pressing {
@@ -3884,18 +3939,18 @@ func (a *app) observeMarqueeInput(extra *pagesExtraState, ms *ui.Signal[pagesMar
 		if !st.moved {
 			return
 		}
-		if box, ok := marqueeBoxInWindow(extra, prefix, st); ok {
-			a.applyMarqueeSelection(set, marqueeRegistryForInput(extra, prefix), box)
+		if box, ok := a.marqueeBoxInWindow(prefix, st); ok {
+			a.applyMarqueeSelection(set, prefix, box)
 		}
 		extra.marqueeClickSuppress = true
 	}
 }
 
 // marqueeBoxInWindow converts the drag's wrapper-local corners into the window
-// coordinates the painted card boxes use.
-func marqueeBoxInWindow(extra *pagesExtraState, prefix string, ms pagesMarqueeState) (ui.Rect, bool) {
-	wb, ok := extra.marqueeWrapRects[prefix]
-	if !ok || wb.W <= 0 || wb.H <= 0 {
+// coordinates the cards' live boxes use.
+func (a *app) marqueeBoxInWindow(prefix string, ms pagesMarqueeState) (ui.Rect, bool) {
+	wb, ok := a.marqueeViewport(prefix)
+	if !ok {
 		return ui.Rect{}, false
 	}
 	x0, y0 := min(ms.startX, ms.curX), min(ms.startY, ms.curY)
@@ -3903,99 +3958,149 @@ func marqueeBoxInWindow(extra *pagesExtraState, prefix string, ms pagesMarqueeSt
 	return ui.Rect{X: wb.X + x0, Y: wb.Y + y0, W: w, H: h}, true
 }
 
-// registerMarqueeCard records the painted box of a channel card, keyed by the
-// stable ID the batch selection uses.
-func (a *app) registerMarqueeCard(prefix, eid string, el ui.Element) {
-	if !a.batchSelectMode || eid == "" {
+// registerMarqueeCard records a channel card element with its page's marquee
+// registry, keyed by the stable ID the batch selection uses. The element stays
+// registered while it is mounted in batch mode and leaves through the same
+// element-guarded unregister whether the virtualized grid retires the cell
+// (scrolled out of the overscan, filtered away) or batch mode leaves while the
+// card stays mounted: the registry follows both the retained-UI lifetime and
+// the mode, so a partial repaint that reuses a card's cached paint never loses
+// it, and an unmounted or normal-view card's box can never be hit-tested again.
+func (a *app) registerMarqueeCard(prefix, eid string, el ui.Element, batchOn func() bool) {
+	if eid == "" || !el.Valid() {
 		return
 	}
-	el.Draw(func(_ *ui.Painter, r ui.Rect) {
-		extra := a.pagesExtra()
-		m := extra.marqueePainting[prefix]
-		if m == nil {
-			m = make(map[string]pagesMarqueeCard)
-			extra.marqueePainting[prefix] = m
-		}
-		entry := m[eid]
-		entry.eid = eid
-		entry.card = r
-		m[eid] = entry
+	extra := a.pagesExtra()
+	ui.OnCleanup(func() {
+		a.unregisterMarqueeCard(prefix, eid, el)
 	})
+	ui.Effect(func() {
+		if !batchOn() {
+			a.unregisterMarqueeCard(prefix, eid, el)
+			return
+		}
+		if extra.marqueeCards == nil {
+			extra.marqueeCards = make(map[string]map[string]ui.Element)
+		}
+		cards := extra.marqueeCards[prefix]
+		if cards == nil {
+			cards = make(map[string]ui.Element)
+			extra.marqueeCards[prefix] = cards
+		}
+		cards[eid] = el
+	})
+}
+
+// unregisterMarqueeCard drops el's entry for eid while the registry still names
+// that element, pruning the page's map once empty. A cell or branch remount
+// registers the same key again; only the element being cleaned up may drop the
+// entry, so a displaced branch never unmounts its replacement's card.
+func (a *app) unregisterMarqueeCard(prefix, eid string, el ui.Element) {
+	extra := a.pagesExtra()
+	cards := extra.marqueeCards[prefix]
+	if cards == nil {
+		return
+	}
+	if cur, ok := cards[eid]; ok && cur.ID() == el.ID() {
+		delete(cards, eid)
+		if len(cards) == 0 {
+			delete(extra.marqueeCards, prefix)
+		}
+	}
 }
 
 // registerMarqueeExclude records an interactive control whose area must not
-// initiate a marquee drag. The rects are deduplicated as they repaint: a
-// control that keeps its place adds nothing, so the list is bounded by the
-// painted control positions rather than growing every frame.
-func (a *app) registerMarqueeExclude(prefix string, el ui.Element) {
-	if !a.batchSelectMode {
+// initiate a marquee drag. The controls are keyed by element, so one control
+// takes one entry however often it repaints or scrolls, and each entry leaves
+// through the same element-keyed unregister whether the grid unmounts the
+// control or batch mode leaves while the control stays mounted. The map is thus
+// bounded by the mounted controls of a page in batch mode, not by frames or
+// scrolled distance.
+func (a *app) registerMarqueeExclude(prefix string, el ui.Element, batchOn func() bool) {
+	if !el.Valid() {
 		return
 	}
-	el.Draw(func(_ *ui.Painter, r ui.Rect) {
-		if r.W <= 0 || r.H <= 0 {
+	extra := a.pagesExtra()
+	ui.OnCleanup(func() {
+		a.unregisterMarqueeExclude(prefix, el)
+	})
+	ui.Effect(func() {
+		if !batchOn() {
+			a.unregisterMarqueeExclude(prefix, el)
 			return
 		}
-		extra := a.pagesExtra()
-		if extra.marqueeExcludedPainting == nil {
-			extra.marqueeExcludedPainting = make(map[string][]ui.Rect)
+		if extra.marqueeExcluded == nil {
+			extra.marqueeExcluded = make(map[string]map[ui.Element]struct{})
 		}
-		rects := extra.marqueeExcludedPainting[prefix]
-		if slices.Contains(rects, r) {
-			return
+		controls := extra.marqueeExcluded[prefix]
+		if controls == nil {
+			controls = make(map[ui.Element]struct{})
+			extra.marqueeExcluded[prefix] = controls
 		}
-		extra.marqueeExcludedPainting[prefix] = append(rects, r)
+		controls[el] = struct{}{}
 	})
 }
 
-// marqueeRegistryForInput returns the card boxes an input event hit-tests
-// against: the paint of the frame just shown.
-func marqueeRegistryForInput(extra *pagesExtraState, prefix string) map[string]pagesMarqueeCard {
-	if m := extra.marqueePainting[prefix]; len(m) > 0 {
-		return m
+// unregisterMarqueeExclude drops el's entry and prunes the page's map once
+// empty, so a control of a displaced branch or of normal view leaves no trace.
+func (a *app) unregisterMarqueeExclude(prefix string, el ui.Element) {
+	extra := a.pagesExtra()
+	controls := extra.marqueeExcluded[prefix]
+	if controls == nil {
+		return
 	}
-	return extra.marqueePainted[prefix]
+	delete(controls, el)
+	if len(controls) == 0 {
+		delete(extra.marqueeExcluded, prefix)
+	}
 }
 
-// marqueeOriginExcluded reports whether a press landed on an excluded control.
-func marqueeOriginExcluded(extra *pagesExtraState, prefix string, originX, originY, x, y float32) bool {
-	px, py := originX+x, originY+y
-	rects := extra.marqueeExcludedPainting[prefix]
-	if len(rects) == 0 {
-		rects = extra.marqueeExcludedPainted[prefix]
+// marqueeOriginExcluded reports whether a press landed on an excluded control,
+// read from each mounted control's live box clipped to the wrapper's viewport.
+func (a *app) marqueeOriginExcluded(prefix string, x, y float32) bool {
+	view, ok := a.marqueeViewport(prefix)
+	if !ok {
+		return false
 	}
-	for _, r := range rects {
-		if r.W > 0 && r.H > 0 && r.Contains(ui.Point{X: px, Y: py}) {
+	point := ui.Point{X: x, Y: y}
+	for el := range a.pagesExtra().marqueeExcluded[prefix] {
+		if !el.Valid() {
+			continue
+		}
+		if el.Bounds().Intersect(view).Contains(point) {
 			return true
 		}
 	}
 	return false
 }
 
-// applyMarqueeSelection adds every painted card the box touches to the batch
+// applyMarqueeSelection adds every mounted card the box touches to the batch
 // selection. A drag only adds, so a box over an existing selection never
 // clears it. The window's batch set is updated directly (one publication when
 // anything changed) instead of publishing once per touched card.
-func (a *app) applyMarqueeSelection(set *ui.Set[string], cards map[string]pagesMarqueeCard, box ui.Rect) {
+func (a *app) applyMarqueeSelection(set *ui.Set[string], prefix string, box ui.Rect) {
 	if box.W <= 0 && box.H <= 0 {
 		return
 	}
+	view, ok := a.marqueeViewport(prefix)
+	if !ok {
+		return
+	}
 	changed := false
-	for _, entry := range cards {
-		if entry.card.W <= 0 || entry.card.H <= 0 {
-			continue
-		}
-		if !rectsOverlap(box, entry.card) {
+	for eid, el := range a.pagesExtra().marqueeCards[prefix] {
+		card, shown := marqueeCardBox(view, el)
+		if !shown || !rectsOverlap(box, card) {
 			continue
 		}
 		if set != nil {
-			if !set.PeekHas(entry.eid) {
-				set.Add(entry.eid)
+			if !set.PeekHas(eid) {
+				set.Add(eid)
 				changed = true
 			}
 			continue
 		}
-		if !a.batchSelected[entry.eid] {
-			a.setBatchSelected(entry.eid, true)
+		if !a.batchSelected[eid] {
+			a.setBatchSelected(eid, true)
 			changed = true
 		}
 	}
@@ -4123,7 +4228,7 @@ func (a *app) mountFavoritesBody(w *windowSignals, tr func(string) func() string
 			}
 			a.batchSelectMode = false
 			a.clearBatchSelection()
-			a.publishUI(changeNavigation)
+			a.publishUI(changeNavigation | changeCatalog)
 		})
 		ui.Shortcut(ui.Cmd, ui.KeyA, func() {
 			if a.pageModalOpen() {
@@ -4181,7 +4286,7 @@ func (a *app) mountFavoritesBody(w *windowSignals, tr func(string) func() string
 			action.Button(tr("完成"), action.ButtonProps{Variant: action.Primary, Size: theme.Small}).OnClick(func() {
 				a.batchSelectMode = false
 				a.clearBatchSelection()
-				a.publishUI(changeNavigation)
+				a.publishUI(changeNavigation | changeCatalog)
 			})
 		})
 		layout.Divider(layout.DividerProps{})
@@ -4253,7 +4358,7 @@ func (a *app) buildChannelMenu(m *ui.Menu, cfgID string, ch model.Channel, items
 		m.Item(batchLbl).OnClick(func() {
 			a.batchSelectMode = !a.batchSelectMode
 			a.clearBatchSelection()
-			a.publishUI(changeNavigation)
+			a.publishUI(changeNavigation | changeCatalog)
 		})
 	}
 	m.Submenu(a.locText("使用外部播放器"), func(sub *ui.Menu) {
@@ -4413,6 +4518,9 @@ func (a *app) mountConfigsPage(w *windowSignals) {
 	apply := func() {
 		pagesSyncSignal(editMode, a.configsEditMode)
 		pagesSyncSignal(showArchived, a.showArchivedConfigs)
+		// The toolbar's 全选 / 取消全选 / 完成 act on the model only; bump the
+		// revision the row checkboxes follow whenever the page reapplies.
+		editSelRev.Update(func(v uint64) uint64 { return v + 1 })
 		proj := a.buildConfigsPageData()
 		pagesSyncSignal(w.catalog.activeConfigID, a.activeConfigID)
 		wanted := ""
@@ -4451,6 +4559,12 @@ func (a *app) mountConfigsPage(w *windowSignals) {
 	}
 
 	a.watchWindowUI(w, changeCatalog|changeNavigation, apply)
+	// The toolbar's select-all / clear / done buttons change the model and
+	// publish only changeCatalogCards; re-read every row's checkbox so the
+	// visible rows follow the toolbar instead of freezing at their mount state.
+	a.watchWindowUI(w, changeCatalogCards, func() {
+		editSelRev.Update(func(v uint64) uint64 { return v + 1 })
+	})
 	a.watchWindowUI(w, changeSettings, func() { identityRev.Update(func(v uint64) uint64 { return v + 1 }) })
 
 	ui.Show(func() bool { return data.Get().total == 0 }, func() {
@@ -4561,7 +4675,11 @@ func (a *app) mountConfigsList(w *windowSignals, tr func(string) func() string, 
 				clear(a.configsEditSelected)
 				a.configsBatchDeleteIDs = nil
 				a.configsBatchDeleteTargets = nil
-				a.publishUI(changeNavigation)
+				editSelRev.Update(func(v uint64) uint64 { return v + 1 })
+				// The window's configsEditMode projection follows changeCatalog, so
+				// the toolbar returns to its 编辑 button with the rows, not one frame
+				// behind or wedged on a mode the page already left.
+				a.publishUI(changeCatalog | changeCatalogCards)
 			})
 			ui.Shortcut(ui.Cmd, ui.KeyA, func() {
 				if a.pageModalOpen() {

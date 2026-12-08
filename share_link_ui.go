@@ -102,7 +102,9 @@ func (a *app) closeShareLinkModal() {
 	a.shareLinkReport = model.ShareDeepLinkReport{}
 	a.shareLinkSecretCapable = false
 	a.shareIncludeSecrets = false
-	a.cancelDeepLinkPlay()
+	// The incoming play-link confirmation is its own sheet: closing the share
+	// sheet must not cancel it. Call cancelDeepLinkPlay explicitly only where
+	// both sheets intentionally close together (a new deep link, Main close).
 }
 
 func (a *app) cancelDeepLinkPlay() {
@@ -374,7 +376,7 @@ func (a *app) projectShareModalSignals(w *windowSignals, sm *shareModalSignals) 
 	sm.secretCapable.Set(a.shareLinkSecretCapable)
 	sm.secrets.Set(a.shareIncludeSecrets)
 	sm.notices.Set(a.shareLinkNoticeLines(func(key string) string {
-		return i18n.T(w.appearance.language.Peek(), key)
+		return i18n.TForLang(w.appearance.resolvedLang.Get(), key)
 	}))
 	if pending := a.deepLinkPlayPending; pending != nil {
 		sm.dlURL.Set(redactDisplayURL(pending.url))
@@ -424,7 +426,12 @@ func (a *app) copyShareLink(text string) {
 func (a *app) mountShareLinkDialog(w *windowSignals, sm *shareModalSignals) {
 	tr := trFunc(w)
 	lobeModalKeyed("modal-share-link", w.modal.shareOpen, func() {
-		a.closeShareLinkModal()
+		// The sheet's own dismiss can arrive after a deep link already closed
+		// it; running close again then would republish and, before the split
+		// above, cancel a just-armed play confirmation.
+		if a.shareLinkOpen {
+			a.closeShareLinkModal()
+		}
 	}, func() {
 		ui.DynamicOn(func() i18n.Lang { return w.appearance.resolvedLang.Get() }, func(lang i18n.Lang) {
 			ui.Column().Style(a9ModalWidth(w, 580), s.Gap(12)).Children(func() {

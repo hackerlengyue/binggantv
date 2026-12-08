@@ -1880,6 +1880,11 @@ type app struct {
 	catNewName     string
 	catRenameOrig  string
 	catRenameNew   string
+	// catModalGen identifies one open/close generation of the category manager.
+	// Async category mutations capture it and drop their completion when the
+	// modal moved to another config (or closed) before it landed, so a slow
+	// write for config A can never clear config B's drafts or error line.
+	catModalGen uint64
 
 	// Batch channel selection state on Channels page.
 	batchSelectMode    bool
@@ -5527,6 +5532,10 @@ func (a *app) selectConfigWithPageSelection(id string, keepPageSelection bool) e
 	} else {
 		a.resetActiveConfigViewState()
 	}
+	// The batch-move sheet holds channel IDs captured from the config that was
+	// applied when it opened; switching configs would let its confirm act on a
+	// stale projection, so close it instead of leaving a dead modal.
+	a.closeBatchMoveDialog()
 	for _, cfg := range a.configs {
 		cfg.Selected = cfg.ID == id
 	}
@@ -5987,6 +5996,7 @@ func (a *app) closeModalsForDeletedConfig(id string) {
 		a.catModalCfgID = ""
 		a.catModalError = ""
 		a.catRenameOrig, a.catRenameNew = "", ""
+		a.bumpCategoryModalGen()
 		a.pagesExtra().catDeleteConfirmName = ""
 	}
 	if a.channelModalOpen && a.channelModalCfgID == id {
@@ -5996,6 +6006,7 @@ func (a *app) closeModalsForDeletedConfig(id string) {
 	if a.editChModalOpen && a.editChCfgID == id {
 		a.editChModalOpen = false
 		a.editChCfgID = ""
+		a.bumpEditChannelModalGen()
 		a.clearFavoriteEditSnapshot()
 		a.clearModalWrites(modalWriteEditChannel)
 	}
@@ -6017,6 +6028,11 @@ func (a *app) closeModalsForDeletedConfig(id string) {
 	}
 	if v, ok := pagesExtraByApp.Load(a); ok {
 		extra := v.(*pagesExtraState)
+		// A Batch Move sheet captured channels from the deleted config. Left
+		// open it would keep offering 移动 against a projection that is gone.
+		if a.batchMoveModalOpen && extra.batchMoveCfgID == id {
+			a.closeBatchMoveDialog()
+		}
 		if extra.batchDeleteConfirmOpen && !extra.batchDeleteFav && extra.batchDeleteCfgID == id {
 			a.clearBatchDeleteConfirm(extra)
 		}

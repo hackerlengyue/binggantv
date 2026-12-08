@@ -3007,7 +3007,9 @@ func (a *app) publishCustomLogo(staged, dest string) error {
 		if a.hasDispatcher() {
 			go func() {
 				resolver.Reload()
-				a.dispatchUI(changeCatalog, func() {
+				// The cards' own logo bindings follow changeCatalogCards; the
+				// catalog publication alone leaves them painting the old image.
+				a.dispatchUI(changeCatalog|changeCatalogCards, func() {
 					if a.logoResolver == resolver {
 						a.clearImportedLogoCache()
 					}
@@ -4808,18 +4810,46 @@ func (a *app) mountCategoryManageModal(w *windowSignals) {
 	open := w.modal.categoryOpen
 	tr := trFunc(w)
 	rev := ui.NewSignal[uint64](0)
-	a.watchWindowUI(w, changeModal|changeCatalog, func() {
-		if open.Peek() != a.catModalOpen {
-			open.Set(a.catModalOpen)
-		}
-		rev.Update(func(v uint64) uint64 { return v + 1 })
-	})
 	search := ui.NewSignal(a.catSearchQuery)
 	newName := ui.NewSignal(a.catNewName)
 	renameOrig := ui.NewSignal(a.catRenameOrig)
 	renameNew := ui.NewSignal(a.catRenameNew)
 	modalErr := ui.NewSignal(a.catModalError)
 	deleteConfirm := ui.NewSignal("")
+	seededOpen, seededGen := open.Peek(), a.catModalGen
+	a.watchWindowUI(w, changeModal|changeCatalog, func() {
+		if open.Peek() != a.catModalOpen {
+			open.Set(a.catModalOpen)
+		}
+		// The inputs outlive one open/close cycle. When the modal opens for a
+		// new (config, generation), re-seed them from the model's just-reset
+		// drafts so the previous config's search text, new-category name and
+		// inline rename/delete state never leak into the next one.
+		if a.catModalOpen != seededOpen || a.catModalGen != seededGen {
+			seededOpen, seededGen = a.catModalOpen, a.catModalGen
+			if a.catModalOpen {
+				if search.Peek() != a.catSearchQuery {
+					search.Set(a.catSearchQuery)
+				}
+				if newName.Peek() != a.catNewName {
+					newName.Set(a.catNewName)
+				}
+				if renameOrig.Peek() != a.catRenameOrig {
+					renameOrig.Set(a.catRenameOrig)
+				}
+				if renameNew.Peek() != a.catRenameNew {
+					renameNew.Set(a.catRenameNew)
+				}
+				if modalErr.Peek() != a.catModalError {
+					modalErr.Set(a.catModalError)
+				}
+			}
+			if deleteConfirm.Peek() != "" {
+				deleteConfirm.Set("")
+			}
+		}
+		rev.Update(func(v uint64) uint64 { return v + 1 })
+	})
 	cancelRename := func() {
 		renameOrig.Set("")
 		renameNew.Set("")
@@ -4828,11 +4858,13 @@ func (a *app) mountCategoryManageModal(w *windowSignals) {
 	closeModal := func() {
 		a.catModalOpen = false
 		a.catModalError = ""
+		a.catSearchQuery = ""
 		a.catNewName = ""
 		a.catRenameOrig = ""
 		a.catRenameNew = ""
 		deleteConfirm.Set("")
 		cancelRename()
+		a.bumpCategoryModalGen()
 		a.publishUI(changeModal)
 	}
 	ui.Watch(search.Get, func(v, _ string) {
@@ -4921,7 +4953,15 @@ func (a *app) mountCategoryManageModal(w *windowSignals) {
 						if cfg == nil {
 							return
 						}
+						cfgID := cfg.ID
+						modalGen := a.catModalGen
 						a.addCategoryToConfigAsync(cfg, newName.Peek(), func(err error) {
+							// A slow completion may land after the manager moved to
+							// another config or closed; its new-name and error
+							// feedback must not touch that other session.
+							if !a.categoryModalSessionActive(cfgID, modalGen) {
+								return
+							}
 							if err != nil {
 								modalErr.Set(categoryMutationErrorText(a.settings.language, err))
 								return
@@ -5002,7 +5042,12 @@ func (a *app) mountCategoryManageModal(w *windowSignals) {
 												submitted := cat
 												renameGen++
 												gen := renameGen
+												cfgID := cfg.ID
+												modalGen := a.catModalGen
 												a.renameCategoryInConfigAsync(cfg, submitted, renameNew.Peek(), func(err error) {
+													if !a.categoryModalSessionActive(cfgID, modalGen) {
+														return
+													}
 													if err != nil {
 														modalErr.Set(categoryMutationErrorText(a.settings.language, err))
 														return
@@ -5059,7 +5104,12 @@ func (a *app) mountCategoryManageModal(w *windowSignals) {
 													del := action.Button(tr("确认删除"), action.ButtonProps{Variant: action.Default, Size: theme.Small})
 													del.Style(theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Error) }))
 													del.OnClick(func() {
+														cfgID := cfg.ID
+														modalGen := a.catModalGen
 														a.deleteCategoryInConfigAsync(cfg, cat, func(err error) {
+															if !a.categoryModalSessionActive(cfgID, modalGen) {
+																return
+															}
 															if err != nil {
 																modalErr.Set(categoryMutationErrorText(a.settings.language, err))
 																return
@@ -6464,11 +6514,25 @@ func (a *app) categoryChannelCounts(cfg *model.Config) map[string]int {
 	return counts
 }
 
+// bumpCategoryModalGen starts a new category-manager generation. Completions
+// captured by an earlier open no longer pass categoryModalSessionActive.
+func (a *app) bumpCategoryModalGen() {
+	a.catModalGen++
+}
+
+// categoryModalSessionActive reports whether an async category mutation that
+// captured gen may still write the modal's local signals: the manager must
+// still be open for the same config in the same open generation.
+func (a *app) categoryModalSessionActive(cfgID string, gen uint64) bool {
+	return a.catModalOpen && a.catModalCfgID == cfgID && a.catModalGen == gen
+}
+
 func (a *app) openCategoryManageModal(cfg *model.Config) {
 	if cfg == nil {
 		return
 	}
 	a.ensureConfigChannelsLoaded(cfg.ID)
+	a.bumpCategoryModalGen()
 	a.catModalCfgID = cfg.ID
 	a.catModalOpen = true
 	a.catModalError = ""
@@ -6737,6 +6801,10 @@ func (a *app) handleDeepLink(rawURL string) {
 		return
 	}
 	a.closeShareLinkModal()
+	// A new incoming link replaces both sheets: the share sheet above and any
+	// play confirmation an earlier link armed (closeShareLinkModal leaves that
+	// sheet alone).
+	a.cancelDeepLinkPlay()
 	a.clearShortcutSettingsUIState()
 	dl, err := model.ParseDeepLink(rawURL)
 	if err != nil {
@@ -6872,6 +6940,7 @@ func (a *app) handleDeepLink(rawURL string) {
 	a.detailChModalOpen = false
 	a.catModalOpen = false
 	a.catRenameOrig, a.catRenameNew, a.catModalError = "", "", ""
+	a.bumpCategoryModalGen()
 	a.clearFavoriteGroupModal()
 	a.batchMoveModalOpen = false
 	a.batchMoveGroup = ""
@@ -6929,7 +6998,9 @@ func (a *app) handleDeepLink(rawURL string) {
 	a.applyDeepLinkDisplayPrefill(dl)
 	a.recordAddConfigDeepLinkBaseline()
 	a.setNotice(a.locText("已从深链预填配置表单"), false)
-	a.publishUI(changeModal | changeSettings)
+	// The reset above left batch select mode; changeCatalog carries that into
+	// the Main toolbar's batch projection (changeModal alone leaves it stale).
+	a.publishUI(changeModal | changeSettings | changeCatalog)
 }
 
 // deepLinkFormRefreshMins bounds mirror the 刷新间隔（分钟） field of the add-config form
