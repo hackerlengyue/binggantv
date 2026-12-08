@@ -1065,6 +1065,73 @@ func TestPreOpenInFlightProbeDoesNotRegressAfterConcurrentLLHLSDirective(t *test
 	}
 }
 
+func TestPreOpenBlockingLLHLSDirectivePreventsRecachingSequence1(t *testing.T) {
+	dirEntered := make(chan struct{})
+	releaseDir := make(chan struct{})
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+		if r.URL.Query().Get("_HLS_msn") == "2" {
+			close(dirEntered)
+			<-releaseDir
+			fmt.Fprint(w, "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:2\n#EXTINF:2.0,\nseg-2.ts\n")
+			return
+		}
+		select {
+		case <-releaseDir:
+			fmt.Fprint(w, "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:2\n#EXTINF:2.0,\nseg-2.ts\n")
+		default:
+			fmt.Fprint(w, "#EXTM3U\n#EXT-X-VERSION:9\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:1\n#EXTINF:2.0,\nseg-1.ts\n")
+		}
+	}))
+	t.Cleanup(origin.Close)
+
+	relay := NewRelayServer(false)
+	defer relay.Close()
+
+	sess, err := relay.StartNativeProxySession(t.Context(), SessionRequest{
+		URL:                origin.URL + "/live/ll.m3u8",
+		DisableSystemProxy: true,
+		HTTPClient:         origin.Client(),
+	})
+	if err != nil {
+		t.Fatalf("StartNativeProxySession: %v", err)
+	}
+	defer sess.Stop()
+
+	client := origin.Client()
+	sess.BeginPreOpenProbe()
+	_, probe1 := nativeProxyGet(t, client, sess.LocalURL)
+	if !strings.Contains(string(probe1), "#EXT-X-MEDIA-SEQUENCE:1\n") {
+		t.Fatalf("initial probe did not return seq 1:\n%s", probe1)
+	}
+
+	// Start a blocking _HLS_msn=2 directive request; it retires tok on entry.
+	dirDone := make(chan []byte, 1)
+	go func() {
+		_, b := nativeProxyGet(t, client, sess.LocalURL+"&_HLS_msn=2")
+		dirDone <- b
+	}()
+	<-dirEntered
+
+	// While _HLS_msn=2 is still waiting and preOpenProbeActive is still true,
+	// a plain GET arrives; it must NOT re-populate preOpenCache with seq 1.
+	_, _ = nativeProxyGet(t, client, sess.LocalURL)
+
+	// Release _HLS_msn=2 (returns seq 2) and end probe phase.
+	close(releaseDir)
+	dirBody := <-dirDone
+	if !strings.Contains(string(dirBody), "#EXT-X-MEDIA-SEQUENCE:2\n") {
+		t.Fatalf("blocking _HLS_msn=2 did not return seq 2:\n%s", dirBody)
+	}
+	sess.EndPreOpenProbe()
+
+	// Next plain GET must NOT receive a re-cached seq 1.
+	_, nextPlain := nativeProxyGet(t, client, sess.LocalURL)
+	if strings.Contains(string(nextPlain), "#EXT-X-MEDIA-SEQUENCE:1\n") {
+		t.Fatalf("plain GET after blocking _HLS_msn=2 returned re-cached seq 1:\n%s", nextPlain)
+	}
+}
+
 type benchFixedChunkBody struct {
 	remaining int64
 }

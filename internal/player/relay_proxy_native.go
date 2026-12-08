@@ -493,6 +493,8 @@ func (c *preOpenCachedResponse) finish(s *Session, tok string, captureStatus int
 		}
 	} else if c.err != nil && s.preOpenCache != nil && s.preOpenCache[tok] == c {
 		delete(s.preOpenCache, tok)
+	} else if c.isParked && (s.preOpenCache == nil || s.preOpenCache[tok] != c) {
+		shouldClose = true
 	}
 	s.mu.Unlock()
 	if shouldClose {
@@ -602,14 +604,27 @@ func (c *preOpenCachedResponse) matchesRequestQuery(query url.Values, rawQuery s
 	return true
 }
 
+func (s *Session) isPreOpenManifestRetired(tok string) bool {
+	if s == nil || tok == "" {
+		return false
+	}
+	s.mu.Lock()
+	_, retired := s.preOpenManifestRetired[tok]
+	s.mu.Unlock()
+	return retired
+}
+
 func (s *Session) claimPreOpenInFlight(tok string, query url.Values, rawQuery string) (*preOpenCachedResponse, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if _, retired := s.preOpenManifestRetired[tok]; retired {
+		return nil, false
+	}
 	if s.preOpenCache == nil {
 		s.preOpenCache = make(map[string]*preOpenCachedResponse, 2)
 	}
 	if existing := s.preOpenCache[tok]; existing != nil {
-		if existing.invalidatedByDirective && !existing.isParked {
+		if existing.finished && existing.invalidatedByDirective && !existing.isParked {
 			delete(s.preOpenCache, tok)
 		} else {
 			return existing, false
@@ -625,6 +640,27 @@ func (s *Session) claimPreOpenInFlight(tok string, query url.Values, rawQuery st
 		s.preOpenCache[tok] = entry
 	}
 	return entry, true
+}
+
+func (s *Session) retirePreOpenManifestForDirective(tok string) {
+	if s == nil || tok == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.preOpenManifestRetired == nil {
+		s.preOpenManifestRetired = make(map[string]struct{}, 2)
+	}
+	s.preOpenManifestRetired[tok] = struct{}{}
+	if entry := s.preOpenCache[tok]; entry != nil {
+		if entry.finished {
+			if !entry.isParked {
+				delete(s.preOpenCache, tok)
+			}
+		} else {
+			entry.invalidatedByDirective = true
+		}
+	}
+	s.mu.Unlock()
 }
 
 func (s *Session) retirePreOpenManifestCached(tok string) {
@@ -649,7 +685,7 @@ func (s *Session) isPreOpenManifestInvalidated(c *preOpenCachedResponse) bool {
 		return false
 	}
 	s.mu.Lock()
-	invalidated := c.invalidatedByDirective && !c.isParked
+	invalidated := c.finished && c.invalidatedByDirective && !c.isParked
 	s.mu.Unlock()
 	return invalidated
 }
@@ -660,7 +696,8 @@ func (s *Session) peekPreOpenCached(tok string) *preOpenCachedResponse {
 	}
 	s.mu.Lock()
 	entry := s.preOpenCache[tok]
-	if entry != nil && entry.invalidatedByDirective && !entry.isParked {
+	_, retired := s.preOpenManifestRetired[tok]
+	if entry != nil && entry.finished && !entry.isParked && (entry.invalidatedByDirective || retired) {
 		entry = nil
 	}
 	s.mu.Unlock()
@@ -828,7 +865,8 @@ func (s *Session) servePreOpenCached(w http.ResponseWriter, req *http.Request, t
 		}
 		var allowed bool
 		s.mu.Lock()
-		if s.preOpenCache != nil && s.preOpenCache[tok] == cached && !cached.invalidatedByDirective {
+		_, retired := s.preOpenManifestRetired[tok]
+		if s.preOpenCache != nil && s.preOpenCache[tok] == cached && !cached.invalidatedByDirective && !retired {
 			allowed = true
 			if isBoundedProbeRange && cached.manifestUse == 0 {
 				cached.manifestUse++

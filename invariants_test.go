@@ -677,13 +677,31 @@ func TestProperty_RootUISignalsAndFavoriteLookupInvariants(t *testing.T) {
 		t.Fatalf("homeMediaMode after Live switch = %d, want %d", got, homeModeLive)
 	}
 
-	// Group filter switches update projected signals on changeCatalog.
+	// Group filter switches update projected signals on changeCatalog; emptying the
+	// selected favorites group immediately clears projected favGroupFilter so the
+	// toolbar never stays stuck on "Ungrouped".
 	catApp.selectedFilter = "News"
-	catApp.favGroupFilter = "FavoritesGrp"
+	catApp.favorites = []model.Favorite{{
+		Key:     "fav-ungrouped-1",
+		Channel: model.Channel{model.KeyName: "Ungrouped Ch", model.KeyURL: "https://example.test/u.m3u8"},
+	}}
+	catApp.favoritesRev++
+	catApp.favGroupFilter = favGroupUngroupedFilter
 	catApp.projectMainCatalog(catWin)
-	if catWin.catalog.selectedFilter.Peek() != "News" || catWin.catalog.favGroupFilter.Peek() != "FavoritesGrp" {
+	if catWin.catalog.selectedFilter.Peek() != "News" || catWin.catalog.favGroupFilter.Peek() != favGroupUngroupedFilter {
 		t.Fatalf("filter signals stale: selectedFilter=%q favGroupFilter=%q",
 			catWin.catalog.selectedFilter.Peek(), catWin.catalog.favGroupFilter.Peek())
+	}
+	// Remove the last ungrouped favorite; projectMainCatalog must normalize favGroupFilter to "".
+	catApp.favorites = []model.Favorite{{
+		Key:     "fav-grouped-1",
+		Channel: model.Channel{model.KeyName: "Grouped Ch", model.KeyURL: "https://example.test/g.m3u8", model.KeyGroupTitle: "Sports"},
+	}}
+	catApp.favoritesRev++
+	catApp.projectMainCatalog(catWin)
+	if catWin.catalog.favGroupFilter.Peek() != "" || catApp.favGroupFilter != "" {
+		t.Fatalf("emptied favorites group stayed stuck: signal=%q model=%q",
+			catWin.catalog.favGroupFilter.Peek(), catApp.favGroupFilter)
 	}
 
 	// In-place proxy stripping on recentPlayed must bump recentPlayedRev and notify signal.

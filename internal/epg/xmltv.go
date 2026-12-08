@@ -1067,6 +1067,31 @@ func (s *xmltvScanner) skipDoctype(limit int, limitErr error) error {
 		switch b {
 		case '"', '\'':
 			quote = b
+		case '<':
+			next, pErr := s.peekByte()
+			if pErr == nil {
+				if next == '!' {
+					if eErr := s.ensure(3); eErr == nil && s.end-s.pos >= 3 && bytes.HasPrefix(s.buf[s.pos:s.end], []byte("!--")) {
+						s.advance(3)
+						consumed += 3
+						before := s.offset
+						if dErr := s.skipDelim([]byte("-->"), consumed, limit, limitErr); dErr != nil {
+							return dErr
+						}
+						consumed += int(s.offset - before)
+						continue
+					}
+				} else if next == '?' {
+					s.advance(1)
+					consumed++
+					before := s.offset
+					if dErr := s.skipDelim([]byte("?>"), consumed, limit, limitErr); dErr != nil {
+						return dErr
+					}
+					consumed += int(s.offset - before)
+					continue
+				}
+			}
 		case '[':
 			brackets++
 		case ']':

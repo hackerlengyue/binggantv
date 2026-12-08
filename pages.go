@@ -1442,24 +1442,25 @@ func (a *app) sortHomeProjectionItems(items []model.Channel, sortMode string, la
 	}
 }
 
+func (a *app) normalizeFavoriteGroupFilter() string {
+	groupFilter := a.favGroupFilter
+	if groupFilter == "" {
+		return ""
+	}
+	for _, fav := range a.favorites {
+		if favoriteGroupBucket(fav.Channel) == groupFilter {
+			return groupFilter
+		}
+	}
+	a.favGroupFilter = ""
+	return ""
+}
+
 // favoritesChannelsProjection returns the Favorites page's filtered list, rebuilt only when the
 // favorites generation, group filter, or search text changes.
 func (a *app) favoritesChannelsProjection() *pagesChannelProjection {
 	extra := a.pagesExtra()
-	groupFilter := a.favGroupFilter
-	if groupFilter != "" {
-		foundGroup := false
-		for _, fav := range a.favorites {
-			if favoriteGroupBucket(fav.Channel) == groupFilter {
-				foundGroup = true
-				break
-			}
-		}
-		if !foundGroup {
-			a.favGroupFilter = ""
-			groupFilter = ""
-		}
-	}
+	groupFilter := a.normalizeFavoriteGroupFilter()
 	query := strings.TrimSpace(a.favSearchQuery)
 	key := pagesFavProjectionKey{rev: a.favoritesRev, query: query, groupFilter: groupFilter, count: len(a.favorites)}
 	if key.count > 0 {
@@ -1999,7 +2000,7 @@ func (a *app) syncCatalogSignals(w *windowSignals) {
 	pagesSyncSignal(c.selectedFilter, a.selectedFilter)
 	pagesSyncSignal(c.searchQuery, a.searchQuery)
 	pagesSyncSignal(c.favSearchQuery, a.favSearchQuery)
-	pagesSyncSignal(c.favGroupFilter, a.favGroupFilter)
+	pagesSyncSignal(c.favGroupFilter, a.normalizeFavoriteGroupFilter())
 	pagesSyncSignal(c.cfgSearchQuery, a.cfgSearchQuery)
 	pagesSyncSignal(c.globalSearchQuery, a.globalSearchQuery)
 	pagesSyncSignal(c.batchSelectMode, a.batchSelectMode)

@@ -286,7 +286,7 @@ func TestInvariant_XMLTVEntityParsingAndLargeFeedNoFallback(t *testing.T) {
 		pr, pw := io.Pipe()
 		go func() {
 			defer pw.Close()
-			_, _ = io.WriteString(pw, `<?xml version="1.0" encoding="UTF-8"?><tv><channel id="c1"><display-name>C &amp; &#00000000000000000049;</display-name></channel>`+"\n")
+			_, _ = io.WriteString(pw, `<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE tv [<!-- [ --> <?pi ] ?>]><tv><channel id="c1"><display-name>C &amp; &#00000000000000000049;</display-name></channel>`+"\n")
 			for range reps {
 				if _, err := io.WriteString(pw, item); err != nil {
 					return

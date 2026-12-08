@@ -308,8 +308,9 @@ type Session struct {
 	// a probe timeout does not cancel a slow single-use upstream fetch, and
 	// playback can take over or replay the exact same upstream response
 	// (including startup Range requests).
-	preOpenProbeActive bool
-	preOpenCache       map[string]*preOpenCachedResponse
+	preOpenProbeActive     bool
+	preOpenCache           map[string]*preOpenCachedResponse
+	preOpenManifestRetired map[string]struct{}
 	stopped           bool
 	stopDone          chan struct{} // closed after the caller that claimed Stop finishes teardown
 	hasKnownLength    bool
@@ -505,6 +506,7 @@ func (s *Session) beginStop() (cleanup func(), stopDone <-chan struct{}) {
 		}
 	}
 	s.preOpenCache = nil
+	s.preOpenManifestRetired = nil
 	s.preOpenProbeActive = false
 	cleanupProxy := s.cleanupProxy
 	releaseSupervisor := s.releaseSupervisor
@@ -4927,55 +4929,57 @@ func (r *RelayServer) handleProxy(w http.ResponseWriter, req *http.Request) {
 	}
 	headOnly := req.Method == http.MethodHead
 	hasDeliveryDirectives := !dashScoped && hasHLSDeliveryDirectives(query, req.URL.RawQuery)
-	preOpenProbing := !dashScoped && !hasDeliveryDirectives && !headOnly && req.Method == http.MethodGet && sess.isPreOpenProbeActive()
+	preOpenProbing := !dashScoped && !hasDeliveryDirectives && !headOnly && req.Method == http.MethodGet && sess.isPreOpenProbeActive() && !sess.isPreOpenManifestRetired(tok)
 	if preOpenProbing {
 		if sess.sessCtx != nil && sess.sessCtx.Err() != nil {
 			http.Error(w, "session closed", http.StatusGone)
 			return
 		}
 		inFlight, isOwner := sess.claimPreOpenInFlight(tok, query, req.URL.RawQuery)
-		if isOwner {
-			go func() {
-				capture := &preOpenProbeCaptureWriter{header: make(http.Header)}
-				defer func() {
-					if rec := recover(); rec != nil {
-						// Never re-panic outside net/http's handler recovery:
-						// turn unexpected pre-open panics into a failed probe so
-						// playback falls back cleanly to a fresh GET.
-						inFlight.body = nil
-						inFlight.isParked = false
-						inFlight.close()
-						inFlight.finish(sess, tok, http.StatusBadGateway)
-						return
-					}
-					inFlight.finish(sess, tok, capture.statusCode)
+		if inFlight != nil {
+			if isOwner {
+				go func() {
+					capture := &preOpenProbeCaptureWriter{header: make(http.Header)}
+					defer func() {
+						if rec := recover(); rec != nil {
+							// Never re-panic outside net/http's handler recovery:
+							// turn unexpected pre-open panics into a failed probe so
+							// playback falls back cleanly to a fresh GET.
+							inFlight.body = nil
+							inFlight.isParked = false
+							inFlight.close()
+							inFlight.finish(sess, tok, http.StatusBadGateway)
+							return
+						}
+						inFlight.finish(sess, tok, capture.statusCode)
+					}()
+					r.executeProxyRequest(capture, nil, sess, tok, leaf, upstreamURL, query, inherited, dashPath, dashScoped, dashScopePersistent, allowRestricted, "", "", false, inFlight)
 				}()
-				r.executeProxyRequest(capture, nil, sess, tok, leaf, upstreamURL, query, inherited, dashPath, dashScoped, dashScopePersistent, allowRestricted, "", "", false, inFlight)
-			}()
-		}
-		if isOwner || inFlight.matchesRequestQuery(query, req.URL.RawQuery) {
-			select {
-			case <-inFlight.ready:
-				if sess.isPreOpenManifestInvalidated(inFlight) {
-					// A concurrent LL-HLS delivery directive already returned a newer
-					// playlist while this probe was in flight; fall through to fetch
-					// fresh instead of regressing to the stale probed sequence.
-					break
-				}
-				sess.writePreOpenProbeResult(w, inFlight)
-				return
-			case <-req.Context().Done():
-				// Probe timed out (e.g. 1.5s). Release the probe handler while the
-				// session-owned upstream fetch continues so playback can take it over.
-				return
 			}
-		} else {
-			sess.retirePreOpenManifestCached(tok)
+			if isOwner || inFlight.matchesRequestQuery(query, req.URL.RawQuery) {
+				select {
+				case <-inFlight.ready:
+					if sess.isPreOpenManifestInvalidated(inFlight) {
+						// A concurrent LL-HLS delivery directive already returned a newer
+						// playlist while this probe was in flight; fall through to fetch
+						// fresh instead of regressing to the stale probed sequence.
+						break
+					}
+					sess.writePreOpenProbeResult(w, inFlight)
+					return
+				case <-req.Context().Done():
+					// Probe timed out (e.g. 1.5s). Release the probe handler while the
+					// session-owned upstream fetch continues so playback can take it over.
+					return
+				}
+			} else {
+				sess.retirePreOpenManifestCached(tok)
+			}
 		}
 	}
 	if !dashScoped && !headOnly && req.Method == http.MethodGet {
 		if hasDeliveryDirectives {
-			sess.retirePreOpenManifestCached(tok)
+			sess.retirePreOpenManifestForDirective(tok)
 		} else if entry := sess.peekPreOpenCached(tok); entry != nil {
 			if !entry.matchesRequestQuery(query, req.URL.RawQuery) {
 				sess.retirePreOpenManifestCached(tok)

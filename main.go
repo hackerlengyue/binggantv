@@ -9429,7 +9429,7 @@ func (a *app) projectMainCatalog(w *windowSignals) {
 	cfg.selectedFilter.Set(a.selectedFilter)
 	cfg.searchQuery.Set(a.searchQuery)
 	cfg.favSearchQuery.Set(a.favSearchQuery)
-	cfg.favGroupFilter.Set(a.favGroupFilter)
+	cfg.favGroupFilter.Set(a.normalizeFavoriteGroupFilter())
 	cfg.cfgSearchQuery.Set(a.cfgSearchQuery)
 	cfg.globalSearchQuery.Set(a.globalSearchQuery)
 	cfg.homeSelectedID.Set(a.homeSelectedID)
@@ -10714,13 +10714,13 @@ func (a *app) renderFavoritesGroupPopover(w *windowSignals, shell *mainShell, tr
 	// or regrouping a favorite updates the button in place.
 	curLabel := func() string {
 		_ = w.catalog.favorites.Get()
-		switch w.catalog.favGroupFilter.Get() {
+		switch f := w.catalog.favGroupFilter.Get(); f {
 		case "":
 			return allLabel
 		case favGroupUngroupedFilter:
 			return ungroupedLabel
 		default:
-			return a.favGroupFilter
+			return f
 		}
 	}
 

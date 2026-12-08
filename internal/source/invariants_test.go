@@ -402,3 +402,39 @@ func TestInvariantStalkerBoundedPaginationMidExpiryRecovery(t *testing.T) {
 		}
 	}
 }
+
+func TestInvariant_XtreamNumericIDsFloatAndExponent(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("action") {
+		case "get_live_categories":
+			_, _ = w.Write([]byte(`[{"category_id":7,"category_name":"Sports"}]`))
+		case "get_live_streams":
+			_, _ = w.Write([]byte(`[{"num":1,"name":"Sports HD","stream_id":1000.0,"category_id":7e0}]`))
+		default:
+			_, _ = w.Write([]byte(`{"user_info":{"auth":1,"status":"Active"},"server_info":{"url":"` + r.Host + `"}}`))
+		}
+	}))
+	defer srv.Close()
+
+	client := &XtreamClient{
+		ServerURL:    srv.URL,
+		Username:     "u",
+		Password:     "p",
+		Client:       srv.Client(),
+		OutputFormat: "m3u8",
+	}
+	res, err := client.FetchLive(context.Background())
+	if err != nil {
+		t.Fatalf("FetchLive failed: %v", err)
+	}
+	if len(res.Channels) != 1 {
+		t.Fatalf("got %d channels, want 1", len(res.Channels))
+	}
+	ch := res.Channels[0]
+	if !strings.HasSuffix(ch.URL(), "/1000.m3u8") {
+		t.Fatalf("stream URL = %q, expected normalized /1000.m3u8", ch.URL())
+	}
+	if ch.Group() != "Sports" {
+		t.Fatalf("group = %q, want Sports (category_id 7e0 must normalize to 7)", ch.Group())
+	}
+}

@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -581,12 +582,29 @@ func newCatalogJSONDecoder(r io.Reader) *jsontext.Decoder {
 
 func readCatalogTextField(dec *jsontext.Decoder) (string, error) {
 	switch dec.PeekKind() {
-	case '"', '0':
+	case '"':
 		tok, err := dec.ReadToken()
 		if err != nil {
 			return "", err
 		}
 		return strings.TrimSpace(tok.String()), nil
+	case '0':
+		tok, err := dec.ReadToken()
+		if err != nil {
+			return "", err
+		}
+		raw := strings.TrimSpace(tok.String())
+		if !strings.ContainsAny(raw, ".eE") {
+			return raw, nil
+		}
+		f, fErr := tok.Float()
+		if fErr == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			if math.Trunc(f) == f && f >= -1e15 && f <= 1e15 {
+				return strconv.FormatInt(int64(f), 10), nil
+			}
+			return strconv.FormatFloat(f, 'g', -1, 64), nil
+		}
+		return raw, nil
 	default:
 		return "", dec.SkipValue()
 	}
