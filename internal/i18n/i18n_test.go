@@ -10964,6 +10964,9 @@ func TestIntegrationCopyAndArabicIsolateBoundaries(t *testing.T) {
 			"代理地址不能包含用户名或口令",
 			"代理端口无效",
 			"代理主机无效",
+			"已启用自定义代理，但代理地址为空（请填写 host:port）",
+			"当前已选择 %s 代理，地址协议与所选类型冲突：%s",
+			"SOCKS5 代理地址必须包含端口号（格式 host:port）",
 		} {
 			got := TForLang(opt.Code, key)
 			if strings.TrimSpace(got) == "" || (got == key && opt.Code != LangZhHant && opt.Code != LangZhHK) {
@@ -10972,9 +10975,12 @@ func TestIntegrationCopyAndArabicIsolateBoundaries(t *testing.T) {
 		}
 	}
 	for key, tokens := range map[string][]string{
-		"翻译服务地址过长（最大 %d 字节）": {"%d"},
-		"代理地址过长（最大 %d 字节）":    {"%d"},
-		"代理地址使用了不支持的 URL 协议":  {"URL"},
+		"翻译服务地址过长（最大 %d 字节）":             {"%d"},
+		"代理地址过长（最大 %d 字节）":                {"%d"},
+		"代理地址使用了不支持的 URL 协议":              {"URL"},
+		"已启用自定义代理，但代理地址为空（请填写 host:port）": {"host:port"},
+		"当前已选择 %s 代理，地址协议与所选类型冲突：%s":      {"%s"},
+		"SOCKS5 代理地址必须包含端口号（格式 host:port）": {"SOCKS5", "host:port"},
 	} {
 		got := TForLang(LangAr, key)
 		for _, token := range tokens {

@@ -1284,3 +1284,47 @@ func TestPlayerBughuntDirectCastRefusesStaticSystemProxySynchronously(t *testing
 		t.Fatalf("direct cast with a static system proxy was not refused with the relay notice: %q", a.player.dlnaStatus.Error)
 	}
 }
+
+// TestPlayerBughuntCastMountUnknownDurationHasNoUntrackedRead pins that
+// mounting the player while casting the current video with both local and
+// renderer durations still unknown (and the Cast modal closed) never triggers
+// an untracked signal read via activeDLNACastSeekWindow -> effectivePlayerDuration.
+func TestPlayerBughuntCastMountUnknownDurationHasNoUntrackedRead(t *testing.T) {
+	a := newTestAppWithStore(t)
+	t.Cleanup(a.clearPlayerExtra)
+	const streamURL = "http://127.0.0.1/vod.mp4"
+	ch := model.Channel{
+		model.KeyName:      "Cast Unknown Dur",
+		model.KeyURL:       streamURL,
+		model.KeyMediaMode: "vod",
+	}
+	ch.EnsureKey()
+	a.settings.language = "简体中文"
+	a.player.channel = ch
+	a.player.playlist = []model.Channel{ch}
+	a.player.sessionActive = true
+	a.player.loadReqID = 1
+	a.player.videoReqID = 1
+	a.player.video = newDummyVideoPlayer(t)
+	a.player.dlnaModalOpen = false
+	a.player.dlnaStatus = dlna.CastStatus{
+		State:      dlna.CastCasting,
+		DeviceName: "Living Room TV",
+		StreamURL:  streamURL,
+	}
+	a.dlnaCastSeek = dlnaCastSeekState{
+		session:   1,
+		ctrlID:    1,
+		finite:    true,
+		duration:  0,
+		sourceURL: streamURL,
+		trackURI:  streamURL,
+		trackGen:  1,
+	}
+
+	tt := newUITester(t, func() { a.playerView(nil) }, 960, 620)
+	tt.Frame()
+	if errs := tt.Untracked(); len(errs) > 0 {
+		t.Fatalf("mounting player while casting with unknown durations reported untracked reads: %v", errs)
+	}
+}

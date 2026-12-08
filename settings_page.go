@@ -7940,12 +7940,43 @@ func settingsProxyAddrBackupError(raw string) string {
 }
 
 // settingsProxyAddrUIValidation returns the translatable template and args for
-// the inline custom proxy error text, including the "enabled but empty" hint.
+// the inline custom proxy error text, including the "enabled but empty" hint
+// and protocol-family / missing-port checks enforced by source.ParseProxyURL.
 func settingsProxyAddrUIValidation(proxyType, raw string) (string, []any) {
 	if tmpl, args := settingsProxyAddrBackupValidation(raw); tmpl != "" {
 		return tmpl, args
 	}
-	if _, err := source.ParseProxyURL(proxyType, strings.TrimSpace(raw)); err != nil {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "已启用自定义代理，但代理地址为空（请填写 host:port）", nil
+	}
+	if _, err := source.ParseProxyURL(proxyType, trimmed); err != nil {
+		pt := strings.ToUpper(strings.TrimSpace(proxyType))
+		defaultScheme := "http"
+		switch pt {
+		case "HTTPS", "SOCKS5", "SOCKS5H":
+			defaultScheme = strings.ToLower(pt)
+		}
+		full := trimmed
+		if !strings.Contains(full, "://") {
+			full = defaultScheme + "://" + full
+		}
+		if u, parseErr := url.Parse(full); parseErr == nil {
+			schemeLower := strings.ToLower(u.Scheme)
+			switch pt {
+			case "SOCKS5", "SOCKS5H":
+				if schemeLower != "socks5" && schemeLower != "socks5h" {
+					return "当前已选择 %s 代理，地址协议与所选类型冲突：%s", []any{pt, u.Scheme}
+				}
+			case "HTTP", "HTTPS":
+				if schemeLower != "http" && schemeLower != "https" {
+					return "当前已选择 %s 代理，地址协议与所选类型冲突：%s", []any{pt, u.Scheme}
+				}
+			}
+			if u.Port() == "" && pt != "" && strings.HasPrefix(schemeLower, "socks5") {
+				return "SOCKS5 代理地址必须包含端口号（格式 host:port）", nil
+			}
+		}
 		return err.Error(), nil
 	}
 	return "", nil

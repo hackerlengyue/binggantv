@@ -904,6 +904,35 @@ func TestSettingsBughuntEgressValidationErrorsLocalized(t *testing.T) {
 		}
 	}
 
+	// Also verify the three source.ParseProxyURL inline validation paths
+	// (empty address, scheme conflict, missing SOCKS5 port) localize in English.
+	for _, tc := range []struct {
+		proxyType string
+		raw       string
+		want      string
+	}{
+		{
+			proxyType: "HTTP",
+			raw:       "",
+			want:      i18n.TForLang(i18n.LangEn, "已启用自定义代理，但代理地址为空（请填写 host:port）"),
+		},
+		{
+			proxyType: "HTTP",
+			raw:       "socks5://proxy.example:1080",
+			want:      fmt.Sprintf(i18n.TForLang(i18n.LangEn, "当前已选择 %s 代理，地址协议与所选类型冲突：%s"), "HTTP", "socks5"),
+		},
+		{
+			proxyType: "SOCKS5",
+			raw:       "proxy.example",
+			want:      i18n.TForLang(i18n.LangEn, "SOCKS5 代理地址必须包含端口号（格式 host:port）"),
+		},
+	} {
+		tmpl, args := settingsProxyAddrUIValidation(tc.proxyType, tc.raw)
+		if got := st.formatValidationMsg(tmpl, args); got != tc.want {
+			t.Errorf("proxy UI error for (%s, %q) = %q, want %q", tc.proxyType, tc.raw, got, tc.want)
+		}
+	}
+
 	// Also verify the rendered Settings UI displays localized inline errors in English.
 	a.settingsCategoryID = "advanced"
 	a.settings.useCustomProxy = true

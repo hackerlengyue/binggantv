@@ -10592,7 +10592,7 @@ func (a *app) activeDLNACastSeekWindow(fallbackIsVOD bool, fallbackDur time.Dura
 			return false, 0
 		}
 		if a.dlnaCastSeek.duration <= 0 && a.dlnaCastSeek.sourceURL != "" && a.activePlayerURL() == a.dlnaCastSeek.sourceURL {
-			if d := a.effectivePlayerDuration(); d > 0 {
+			if d := ui.Untrack(a.effectivePlayerDuration); d > 0 {
 				a.dlnaCastSeek.duration = d
 			}
 		}
@@ -14197,7 +14197,9 @@ func (a *app) playerCastStructureNow(lang i18n.Lang, dur time.Duration) playerCa
 func (a *app) playerCastStructureSignal() *ui.Signal[playerCastStructureKey] {
 	ex := a.playerExtra()
 	if ex.castStructSig == nil {
-		ex.castStructKey = a.playerCastStructureNow("", ui.Untrack(a.effectivePlayerDuration))
+		ex.castStructKey = ui.Untrack(func() playerCastStructureKey {
+			return a.playerCastStructureNow("", a.effectivePlayerDuration())
+		})
 		ex.castStructSig = ui.NewSignal(ex.castStructKey)
 	}
 	return ex.castStructSig
@@ -14210,7 +14212,9 @@ func (a *app) syncPlayerCastStructure() {
 	if ex.castStructSig == nil {
 		return
 	}
-	next := a.playerCastStructureNow("", ui.Untrack(a.effectivePlayerDuration))
+	next := ui.Untrack(func() playerCastStructureKey {
+		return a.playerCastStructureNow("", a.effectivePlayerDuration())
+	})
 	if next == ex.castStructKey {
 		return
 	}
