@@ -1653,16 +1653,32 @@ func playlistOptionTailOwnsLaterStream(tail string, base *url.URL) bool {
 //
 // The scan is a single pass over route, keeping comma-heavy lines linear.
 func lastPlaylistRouteFieldComma(route string, base *url.URL, limit int) int {
+	if limit <= 0 {
+		return -1
+	}
+	if limit > len(route) {
+		limit = len(route)
+	}
 	last := -1
-	for i := 0; ; {
-		comma := strings.IndexByte(route[i:], ',')
-		if comma < 0 {
+	for i := 0; i < limit; {
+		rel := strings.IndexAny(route[i:limit], `,"`)
+		if rel < 0 {
 			return last
 		}
-		comma += i
-		if comma >= limit {
-			return last
+		pos := i + rel
+		if route[pos] == '"' {
+			// Skip matched double-quoted spans (such as quoted option values
+			// like User-Agent="Device,https://example.test/b?x=1" or quoted
+			// channel names) so commas inside quotes are not mistaken for a
+			// later stream separator. An unmatched quote is left literal.
+			if closeRel := strings.IndexByte(route[pos+1:], '"'); closeRel >= 0 {
+				i = pos + 1 + closeRel + 1
+				continue
+			}
+			i = pos + 1
+			continue
 		}
+		comma := pos
 		start := comma + 1
 		end := len(route)
 		if next := strings.IndexByte(route[start:], ','); next >= 0 {
@@ -1679,6 +1695,7 @@ func lastPlaylistRouteFieldComma(route string, base *url.URL, limit int) int {
 		}
 		i = start
 	}
+	return last
 }
 
 // playlistSpanHasQueryBeforeFragment reports whether span carries a '?' before

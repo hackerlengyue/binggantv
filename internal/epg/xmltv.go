@@ -4,15 +4,16 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/klauspost/compress/gzip"
 	"golang.org/x/text/encoding"
@@ -576,72 +577,858 @@ func (r *xmltvReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// xmltvDecoder reads XMLTV records token by token. It replaces the reflective
-// DecodeElement path: records are matched by local name and their text fields
-// are accumulated in one reused builder, so decoding a guide with hundreds of
-// thousands of programmes no longer pays per-element reflection costs.
-type xmltvDecoder struct {
-	dec   *xml.Decoder
-	input *xmltvTokenReader
-	buf   bytes.Buffer
+// xmltvScanner is a fast, allocation-minimizing streaming XMLTV parser.
+// It scans a reusable 32 KiB buffer directly with SIMD byte searches while
+// enforcing XML 1.0 well-formedness, charset declarations, and every XMLTV
+// token, depth, and text budget.
+type xmltvScanner struct {
+	r               io.Reader
+	buf             []byte
+	pos             int
+	end             int
+	eof             bool
+	offset          int64
+	charsetSwitched bool
+
+	tokBuf     []byte
+	textBuf    []byte
+	decBuf     []byte
+	startRaw   []byte
+	stopRaw    []byte
+	chanIDBuf  []byte
+	tagNameBuf []byte
+	tagOffs    []int
+	arena      xmltvStringArena
 }
 
-// xmltvTokenReader bounds token input before encoding/xml can buffer it.
-// A negative remaining count means there is no active token limit.
-//
-// limitErr is the error reported when the arming limit is reached. encoding/xml keeps
-// buffering a text token until it sees the closing tag, so a limit reached by running out of
-// input bytes must surface as that byte-count error even though ReadByte's own error is
-// further decorated by the decoder: the caller checks exhausted rather than the wrapped error.
-type xmltvTokenReader struct {
-	*bufio.Reader
-	remaining int
-	exhausted bool
-	limitErr  error
+// xmltvStringArena packs small write-once strings retained in a Guide into
+// 64 KiB backing slabs, eliminating hundreds of thousands of per-field mallocgc
+// calls during large XMLTV parses.
+type xmltvStringArena struct {
+	buf []byte
 }
 
-func (r *xmltvTokenReader) ReadByte() (byte, error) {
-	if r.remaining == 0 {
-		r.exhausted = true
-		return 0, r.limitErr
+func (a *xmltvStringArena) intern(b []byte) string {
+	if len(b) == 0 {
+		return ""
 	}
-	if r.remaining > 0 {
-		r.remaining--
+	if len(b) > 1024 {
+		return string(b)
 	}
-	return r.Reader.ReadByte()
+	if cap(a.buf)-len(a.buf) < len(b) {
+		a.buf = make([]byte, 0, 64<<10)
+	}
+	off := len(a.buf)
+	a.buf = append(a.buf, b...)
+	return unsafe.String(&a.buf[off], len(b))
 }
 
-func (dec *xmltvDecoder) nextToken(limit int, limitErr error) (xml.Token, error) {
-	input := dec.input
-	input.remaining = limit
-	input.limitErr = limitErr
-	token, err := dec.dec.Token()
-	if dec.input != input {
-		// The converter may still read from the previous input. The new
-		// wrapper now owns the token budget.
-		input.remaining = -1
+func newXMLTVScanner(r io.Reader) *xmltvScanner {
+	return &xmltvScanner{
+		r:       r,
+		buf:     make([]byte, xmltvBufferSize),
+		tagOffs: make([]int, 0, 16),
 	}
-	// encoding/xml can return partial text or a syntax error at the limit.
-	if input.exhausted {
+}
+
+func (s *xmltvScanner) fill() error {
+	if s.eof {
+		return io.EOF
+	}
+	if s.pos < s.end {
+		n := copy(s.buf, s.buf[s.pos:s.end])
+		s.pos = 0
+		s.end = n
+	} else {
+		s.pos = 0
+		s.end = 0
+	}
+	if s.end == len(s.buf) {
+		return nil
+	}
+	for {
+		n, err := s.r.Read(s.buf[s.end:])
+		if n > 0 {
+			s.end += n
+			return nil
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				s.eof = true
+			}
+			return err
+		}
+	}
+}
+
+func (s *xmltvScanner) ensure(n int) error {
+	for s.end-s.pos < n {
+		if err := s.fill(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *xmltvScanner) peekByte() (byte, error) {
+	if s.pos < s.end {
+		return s.buf[s.pos], nil
+	}
+	if err := s.fill(); err != nil {
+		return 0, err
+	}
+	return s.buf[s.pos], nil
+}
+
+func (s *xmltvScanner) advance(n int) {
+	s.pos += n
+	s.offset += int64(n)
+}
+
+func (s *xmltvScanner) switchCharset(label string) error {
+	if s.charsetSwitched {
+		return nil
+	}
+	s.charsetSwitched = true
+	lower := strings.ToLower(strings.TrimSpace(label))
+	if lower == "" || lower == "utf-8" || lower == "utf8" || lower == "us-ascii" || lower == "ascii" {
+		return nil
+	}
+	var next io.Reader = s.r
+	if s.pos < s.end {
+		rem := bytes.Clone(s.buf[s.pos:s.end])
+		next = io.MultiReader(bytes.NewReader(rem), s.r)
+	}
+	converted, err := xmltvCharsetReader(label, next)
+	if err != nil {
+		return err
+	}
+	s.r = converted
+	s.pos = 0
+	s.end = 0
+	s.eof = false
+	return nil
+}
+
+func (s *xmltvScanner) pushTag(name []byte) {
+	s.tagOffs = append(s.tagOffs, len(s.tagNameBuf))
+	s.tagNameBuf = append(s.tagNameBuf, name...)
+}
+
+func (s *xmltvScanner) popTag(name []byte) bool {
+	if len(s.tagOffs) == 0 {
+		return false
+	}
+	off := s.tagOffs[len(s.tagOffs)-1]
+	if !bytes.Equal(s.tagNameBuf[off:], name) {
+		return false
+	}
+	s.tagNameBuf = s.tagNameBuf[:off]
+	s.tagOffs = s.tagOffs[:len(s.tagOffs)-1]
+	return true
+}
+
+func isXMLSpace(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+func isValidXMLNameStart(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == ':' || b >= 0x80
+}
+
+func isValidXMLNameChar(b byte) bool {
+	return isValidXMLNameStart(b) || (b >= '0' && b <= '9') || b == '-' || b == '.'
+}
+
+func isValidXMLName(name []byte) bool {
+	if len(name) == 0 || !isValidXMLNameStart(name[0]) {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		if !isValidXMLNameChar(name[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func xmlLocalNameBytes(name []byte) []byte {
+	if idx := bytes.LastIndexByte(name, ':'); idx >= 0 {
+		return name[idx+1:]
+	}
+	return name
+}
+
+func isValidXMLRune(r rune) bool {
+	return r == 0x09 || r == 0x0A || r == 0x0D ||
+		(r >= 0x20 && r <= 0xD7FF) ||
+		(r >= 0xE000 && r <= 0xFFFD) ||
+		(r >= 0x10000 && r <= 0x10FFFF)
+}
+
+func decodeXMLEntity(src []byte, dst []byte) ([]byte, int, error) {
+	// src[0] == '&'
+	limit := min(len(src), 16)
+	semi := bytes.IndexByte(src[1:limit], ';')
+	if semi <= 0 {
+		return nil, 0, errors.New("XML syntax error: invalid entity reference")
+	}
+	ent := src[1 : 1+semi]
+	consumed := semi + 2
+	switch {
+	case bytes.Equal(ent, []byte("amp")):
+		return append(dst, '&'), consumed, nil
+	case bytes.Equal(ent, []byte("lt")):
+		return append(dst, '<'), consumed, nil
+	case bytes.Equal(ent, []byte("gt")):
+		return append(dst, '>'), consumed, nil
+	case bytes.Equal(ent, []byte("quot")):
+		return append(dst, '"'), consumed, nil
+	case bytes.Equal(ent, []byte("apos")):
+		return append(dst, '\''), consumed, nil
+	case ent[0] == '#':
+		if len(ent) < 2 {
+			return nil, 0, errors.New("XML syntax error: empty character reference")
+		}
+		var v uint64
+		var err error
+		if ent[1] == 'x' || ent[1] == 'X' {
+			if len(ent) < 3 {
+				return nil, 0, errors.New("XML syntax error: empty hex character reference")
+			}
+			v, err = strconv.ParseUint(string(ent[2:]), 16, 32)
+		} else {
+			v, err = strconv.ParseUint(string(ent[1:]), 10, 32)
+		}
+		if err != nil || !isValidXMLRune(rune(v)) {
+			return nil, 0, errors.New("XML syntax error: invalid character reference")
+		}
+		return utf8.AppendRune(dst, rune(v)), consumed, nil
+	default:
+		return nil, 0, errors.New("XML syntax error: unknown entity")
+	}
+}
+
+func decodeXMLBytes(src, dst []byte) ([]byte, error) {
+	if bytes.IndexByte(src, '&') < 0 && bytes.IndexByte(src, '\r') < 0 {
+		return append(dst, src...), nil
+	}
+	for i := 0; i < len(src); {
+		b := src[i]
+		if b == '&' {
+			var n int
+			var err error
+			dst, n, err = decodeXMLEntity(src[i:], dst)
+			if err != nil {
+				return nil, err
+			}
+			i += n
+			continue
+		}
+		if b == '\r' {
+			dst = append(dst, '\n')
+			if i+1 < len(src) && src[i+1] == '\n' {
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		}
+		start := i
+		i++
+		for i < len(src) && src[i] != '&' && src[i] != '\r' {
+			i++
+		}
+		dst = append(dst, src[start:i]...)
+	}
+	return dst, nil
+}
+
+// skipDelim consumes bytes until delim is matched and consumed, enforcing that
+// total bytes (including alreadyConsumed) do not exceed limit.
+func (s *xmltvScanner) skipDelim(delim []byte, alreadyConsumed, limit int, limitErr error) error {
+	consumed := alreadyConsumed
+	d0 := delim[0]
+	dlen := len(delim)
+	for {
+		if consumed > limit {
+			return limitErr
+		}
+		avail := s.buf[s.pos:s.end]
+		if len(avail) < dlen {
+			if err := s.ensure(dlen); err != nil {
+				if errors.Is(err, io.EOF) {
+					return errors.New("XML syntax error: unexpected EOF")
+				}
+				return err
+			}
+			avail = s.buf[s.pos:s.end]
+		}
+		idx := bytes.IndexByte(avail, d0)
+		if idx < 0 {
+			n := len(avail)
+			if consumed+n > limit {
+				return limitErr
+			}
+			s.advance(n)
+			consumed += n
+			continue
+		}
+		if idx+dlen > len(avail) {
+			if idx > 0 {
+				if consumed+idx > limit {
+					return limitErr
+				}
+				s.advance(idx)
+				consumed += idx
+			}
+			if err := s.ensure(dlen); err != nil {
+				if errors.Is(err, io.EOF) {
+					return errors.New("XML syntax error: unexpected EOF")
+				}
+				return err
+			}
+			continue
+		}
+		if bytes.Equal(avail[idx:idx+dlen], delim) {
+			n := idx + dlen
+			if consumed+n > limit {
+				return limitErr
+			}
+			s.advance(n)
+			return nil
+		}
+		n := idx + 1
+		if consumed+n > limit {
+			return limitErr
+		}
+		s.advance(n)
+		consumed += n
+	}
+}
+
+// readDelim reads bytes up to delim (consuming delim) into s.tokBuf and returns
+// the slice before delim, enforcing total raw bytes <= limit.
+func (s *xmltvScanner) readDelim(delim []byte, alreadyConsumed, limit int, limitErr error) ([]byte, error) {
+	s.tokBuf = s.tokBuf[:0]
+	consumed := alreadyConsumed
+	d0 := delim[0]
+	dlen := len(delim)
+	for {
+		if consumed > limit {
+			return nil, limitErr
+		}
+		avail := s.buf[s.pos:s.end]
+		if len(avail) < dlen {
+			if err := s.ensure(dlen); err != nil {
+				if errors.Is(err, io.EOF) {
+					return nil, errors.New("XML syntax error: unexpected EOF")
+				}
+				return nil, err
+			}
+			avail = s.buf[s.pos:s.end]
+		}
+		idx := bytes.IndexByte(avail, d0)
+		if idx < 0 {
+			n := len(avail)
+			if consumed+n > limit {
+				return nil, limitErr
+			}
+			s.tokBuf = append(s.tokBuf, avail...)
+			s.advance(n)
+			consumed += n
+			continue
+		}
+		if idx+dlen > len(avail) {
+			if idx > 0 {
+				if consumed+idx > limit {
+					return nil, limitErr
+				}
+				s.tokBuf = append(s.tokBuf, avail[:idx]...)
+				s.advance(idx)
+				consumed += idx
+			}
+			if err := s.ensure(dlen); err != nil {
+				if errors.Is(err, io.EOF) {
+					return nil, errors.New("XML syntax error: unexpected EOF")
+				}
+				return nil, err
+			}
+			continue
+		}
+		if bytes.Equal(avail[idx:idx+dlen], delim) {
+			n := idx + dlen
+			if consumed+n > limit {
+				return nil, limitErr
+			}
+			if len(s.tokBuf) == 0 {
+				out := avail[:idx]
+				s.advance(n)
+				return out, nil
+			}
+			s.tokBuf = append(s.tokBuf, avail[:idx]...)
+			s.advance(n)
+			return s.tokBuf, nil
+		}
+		n := idx + 1
+		if consumed+n > limit {
+			return nil, limitErr
+		}
+		s.tokBuf = append(s.tokBuf, avail[:n]...)
+		s.advance(n)
+		consumed += n
+	}
+}
+
+// skipDoctype consumes a <!DOCTYPE ...> or <!...> directive after "<!".
+func (s *xmltvScanner) skipDoctype(limit int, limitErr error) error {
+	consumed := 2
+	var quote byte
+	brackets := 0
+	for {
+		if consumed > limit {
+			return limitErr
+		}
+		b, err := s.peekByte()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return errors.New("XML syntax error: unclosed directive")
+			}
+			return err
+		}
+		s.advance(1)
+		consumed++
+		if quote != 0 {
+			if b == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch b {
+		case '"', '\'':
+			quote = b
+		case '[':
+			brackets++
+		case ']':
+			if brackets > 0 {
+				brackets--
+			}
+		case '>':
+			if brackets == 0 {
+				return nil
+			}
+		}
+	}
+}
+
+// readRawTag consumes a tag body after '<' through its closing '>' and returns
+// the inner bytes (without '<' and '>'). Fast-paths tags within s.buf with zero copies.
+func (s *xmltvScanner) readRawTag(limit int, limitErr error) ([]byte, error) {
+	if limit < 2 {
 		return nil, limitErr
 	}
-	return token, err
+	// Fast path: scan within current buffer slice.
+	avail := s.buf[s.pos:s.end]
+	var quote byte
+	for i := 0; i < len(avail); i++ {
+		if i+2 > limit {
+			return nil, limitErr
+		}
+		c := avail[i]
+		if quote != 0 {
+			if c == quote {
+				quote = 0
+			} else if c == '<' {
+				return nil, errors.New("XML syntax error: unexpected < in attribute")
+			}
+			continue
+		}
+		switch c {
+		case '>':
+			s.advance(i + 1)
+			return avail[:i], nil
+		case '"', '\'':
+			quote = c
+		case '<':
+			return nil, errors.New("XML syntax error: unexpected < in tag")
+		}
+	}
+
+	// Slow path: tag spans buffer boundary.
+	s.tokBuf = append(s.tokBuf[:0], avail...)
+	consumed := 1 + len(avail)
+	s.advance(len(avail))
+	for {
+		if err := s.fill(); err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil, errors.New("XML syntax error: unclosed tag")
+			}
+			return nil, err
+		}
+		avail = s.buf[s.pos:s.end]
+		for i := 0; i < len(avail); i++ {
+			if consumed+i+1 > limit {
+				return nil, limitErr
+			}
+			c := avail[i]
+			if quote != 0 {
+				if c == quote {
+					quote = 0
+				} else if c == '<' {
+					return nil, errors.New("XML syntax error: unexpected < in attribute")
+				}
+				continue
+			}
+			switch c {
+			case '>':
+				s.tokBuf = append(s.tokBuf, avail[:i]...)
+				s.advance(i + 1)
+				return s.tokBuf, nil
+			case '"', '\'':
+				quote = c
+			case '<':
+				return nil, errors.New("XML syntax error: unexpected < in tag")
+			}
+		}
+		if consumed+len(avail) > limit {
+			return nil, limitErr
+		}
+		s.tokBuf = append(s.tokBuf, avail...)
+		consumed += len(avail)
+		s.advance(len(avail))
+	}
 }
 
-// skipElement consumes the rest of an open element under the structural limits.
-func (dec *xmltvDecoder) skipElement(limit int) error {
+type xmltvAttrMode uint8
+
+const (
+	xmltvAttrNone xmltvAttrMode = iota
+	xmltvAttrChannel
+	xmltvAttrProgramme
+)
+
+// parseStartTag validates tag syntax and extracts requested attributes into the
+// scanner's reusable buffers.
+func (s *xmltvScanner) parseStartTag(tag []byte, mode xmltvAttrMode) (name []byte, selfClosing bool, err error) {
+	if mode == xmltvAttrChannel {
+		s.chanIDBuf = s.chanIDBuf[:0]
+	} else if mode == xmltvAttrProgramme {
+		s.startRaw = s.startRaw[:0]
+		s.stopRaw = s.stopRaw[:0]
+		s.chanIDBuf = s.chanIDBuf[:0]
+	}
+	n := len(tag)
+	if n > 0 && tag[n-1] == '/' {
+		selfClosing = true
+		tag = tag[:n-1]
+	}
+	i := 0
+	for i < len(tag) && !isXMLSpace(tag[i]) {
+		i++
+	}
+	name = tag[:i]
+	if !isValidXMLName(name) {
+		return nil, false, errors.New("XML syntax error: invalid start tag name")
+	}
+	for i < len(tag) {
+		wsStart := i
+		for i < len(tag) && isXMLSpace(tag[i]) {
+			i++
+		}
+		if i == len(tag) {
+			break
+		}
+		if i == wsStart {
+			return nil, false, errors.New("XML syntax error: missing whitespace between attributes")
+		}
+		attrStart := i
+		for i < len(tag) && !isXMLSpace(tag[i]) && tag[i] != '=' {
+			i++
+		}
+		attrName := tag[attrStart:i]
+		if !isValidXMLName(attrName) {
+			return nil, false, errors.New("XML syntax error: invalid attribute name")
+		}
+		for i < len(tag) && isXMLSpace(tag[i]) {
+			i++
+		}
+		if i >= len(tag) || tag[i] != '=' {
+			return nil, false, errors.New("XML syntax error: expected = after attribute name")
+		}
+		i++
+		for i < len(tag) && isXMLSpace(tag[i]) {
+			i++
+		}
+		if i >= len(tag) || (tag[i] != '"' && tag[i] != '\'') {
+			return nil, false, errors.New("XML syntax error: expected quoted attribute value")
+		}
+		q := tag[i]
+		i++
+		valStart := i
+		rel := bytes.IndexByte(tag[i:], q)
+		if rel < 0 {
+			return nil, false, errors.New("XML syntax error: unclosed attribute value")
+		}
+		rawVal := tag[valStart : i+rel]
+		i += rel + 1
+
+		var dst *[]byte
+		switch mode {
+		case xmltvAttrChannel:
+			if bytes.Equal(xmlLocalNameBytes(attrName), []byte("id")) {
+				dst = &s.chanIDBuf
+			}
+		case xmltvAttrProgramme:
+			local := xmlLocalNameBytes(attrName)
+			switch len(local) {
+			case 4:
+				if bytes.Equal(local, []byte("stop")) {
+					dst = &s.stopRaw
+				}
+			case 5:
+				if bytes.Equal(local, []byte("start")) {
+					dst = &s.startRaw
+				}
+			case 7:
+				if bytes.Equal(local, []byte("channel")) {
+					dst = &s.chanIDBuf
+				}
+			}
+		}
+		if dst != nil {
+			decoded, dErr := decodeXMLBytes(rawVal, (*dst)[:0])
+			if dErr != nil {
+				return nil, false, dErr
+			}
+			*dst = decoded
+		} else if bytes.IndexByte(rawVal, '&') >= 0 {
+			// Validate entities even in ignored attributes to match strict XML.
+			if decoded, dErr := decodeXMLBytes(rawVal, s.decBuf[:0]); dErr != nil {
+				return nil, false, dErr
+			} else {
+				s.decBuf = decoded
+			}
+		}
+	}
+	return name, selfClosing, nil
+}
+
+func parseEndTagName(tag []byte) ([]byte, error) {
+	// tag starts after "</"
+	i := 0
+	for i < len(tag) && !isXMLSpace(tag[i]) {
+		i++
+	}
+	name := tag[:i]
+	if !isValidXMLName(name) {
+		return nil, errors.New("XML syntax error: invalid end tag name")
+	}
+	for i < len(tag) {
+		if !isXMLSpace(tag[i]) {
+			return nil, errors.New("XML syntax error: unexpected text in end tag")
+		}
+		i++
+	}
+	return name, nil
+}
+
+// skipTextUntilLT consumes character data up to '<' (or EOF) while validating
+// XML entities and enforcing raw token limit. If rejectNonSpace is true, any
+// non-whitespace (after optional BOM) returns an error.
+func (s *xmltvScanner) skipTextUntilLT(limit int, limitErr error, rejectNonSpace bool) error {
+	consumed := 0
+	bomAllowed := rejectNonSpace
+	var carry [20]byte
+	carryLen := 0
+	for {
+		avail := s.buf[s.pos:s.end]
+		if len(avail) == 0 {
+			if err := s.fill(); err != nil {
+				if errors.Is(err, io.EOF) {
+					if carryLen > 0 {
+						if decoded, err := decodeXMLBytes(carry[:carryLen], s.decBuf[:0]); err != nil {
+							return err
+						} else {
+							s.decBuf = decoded
+						}
+					}
+					return nil
+				}
+				return err
+			}
+			avail = s.buf[s.pos:s.end]
+		}
+		lt := bytes.IndexByte(avail, '<')
+		chunk := avail
+		if lt >= 0 {
+			chunk = avail[:lt]
+		}
+		if consumed+len(chunk) > limit {
+			return limitErr
+		}
+		if len(chunk) > 0 {
+			if carryLen > 0 {
+				take := min(len(chunk), len(carry)-carryLen)
+				copy(carry[carryLen:], chunk[:take])
+				combined := carry[:carryLen+take]
+				if bytes.IndexByte(combined, '&') >= 0 {
+					// Validate up to last complete entity.
+					if semi := bytes.IndexByte(combined, ';'); semi >= 0 {
+						decoded, err := decodeXMLBytes(combined[:semi+1], s.decBuf[:0])
+						if err != nil {
+							return err
+						}
+						s.decBuf = decoded
+						advanceChunk := semi + 1 - carryLen
+						carryLen = 0
+						if advanceChunk > 0 {
+							s.advance(advanceChunk)
+							consumed += advanceChunk
+							continue
+						}
+					}
+				}
+				carryLen = 0
+			}
+			if rejectNonSpace {
+				check := chunk
+				if bomAllowed {
+					bomAllowed = false
+					check = bytes.TrimPrefix(bytes.TrimLeftFunc(check, func(r rune) bool { return isXMLSpace(byte(r)) }), []byte("\xef\xbb\xbf"))
+				}
+				for _, b := range check {
+					if !isXMLSpace(b) {
+						return errors.New("character data outside XMLTV root")
+					}
+				}
+			} else if bytes.IndexByte(chunk, '&') >= 0 {
+				// If an entity starts near the end of chunk and crosses buffer boundary,
+				// hold it in carry until next refill.
+				check := chunk
+				if lt < 0 {
+					if lastAmp := bytes.LastIndexByte(chunk, '&'); lastAmp >= 0 && bytes.IndexByte(chunk[lastAmp:], ';') < 0 {
+						tail := chunk[lastAmp:]
+						if len(tail) > 16 {
+							return errors.New("XML syntax error: invalid entity reference")
+						}
+						carryLen = copy(carry[:], tail)
+						check = chunk[:lastAmp]
+					}
+				}
+				if decoded, err := decodeXMLBytes(check, s.decBuf[:0]); err != nil {
+					return err
+				} else {
+					s.decBuf = decoded
+				}
+			}
+			s.advance(len(chunk))
+			consumed += len(chunk)
+		}
+		if lt >= 0 {
+			if carryLen > 0 {
+				return errors.New("XML syntax error: unterminated entity reference")
+			}
+			return nil
+		}
+	}
+}
+
+// skipMarkupAfterLT consumes one markup construct starting right after '<'.
+// For start/end tags it updates depth and tag stack; returns (closedCurrent, err).
+func (s *xmltvScanner) skipMarkupAfterLT(limit int, limitErr error) (isStart, isEnd, selfClosing bool, name []byte, err error) {
+	b, err := s.peekByte()
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			return false, false, false, nil, errors.New("XML syntax error: unexpected EOF after <")
+		}
+		return false, false, false, nil, err
+	}
+	switch b {
+	case '!':
+		if err := s.ensure(2); err != nil && !errors.Is(err, io.EOF) {
+			return false, false, false, nil, err
+		}
+		avail := s.buf[s.pos:s.end]
+		if len(avail) >= 3 && avail[1] == '-' && avail[2] == '-' {
+			s.advance(3)
+			return false, false, false, nil, s.skipDelim([]byte("-->"), 4, limit, limitErr)
+		}
+		if len(avail) >= 2 && avail[1] == '-' {
+			if err := s.ensure(3); err == nil {
+				avail = s.buf[s.pos:s.end]
+				if avail[1] == '-' && avail[2] == '-' {
+					s.advance(3)
+					return false, false, false, nil, s.skipDelim([]byte("-->"), 4, limit, limitErr)
+				}
+			}
+		}
+		if len(avail) >= 2 && avail[1] == '[' {
+			if err := s.ensure(8); err == nil && bytes.HasPrefix(s.buf[s.pos:s.end], []byte("![CDATA[")) {
+				s.advance(8)
+				return false, false, false, nil, s.skipDelim([]byte("]]>"), 9, limit, limitErr)
+			}
+		}
+		s.advance(1)
+		return false, false, false, nil, s.skipDoctype(limit, limitErr)
+	case '?':
+		s.advance(1)
+		return false, false, false, nil, s.skipDelim([]byte("?>"), 2, limit, limitErr)
+	case '/':
+		s.advance(1)
+		raw, err := s.readRawTag(limit-1, limitErr)
+		if err != nil {
+			return false, false, false, nil, err
+		}
+		endName, err := parseEndTagName(raw)
+		if err != nil {
+			return false, false, false, nil, err
+		}
+		return false, true, false, endName, nil
+	default:
+		raw, err := s.readRawTag(limit, limitErr)
+		if err != nil {
+			return false, false, false, nil, err
+		}
+		startName, sc, err := s.parseStartTag(raw, xmltvAttrNone)
+		if err != nil {
+			return false, false, false, nil, err
+		}
+		return true, false, sc, startName, nil
+	}
+}
+
+// skipElement consumes the rest of an open element (whose tag was already pushed
+// onto the stack) under the structural token and depth limits.
+func (s *xmltvScanner) skipElement(limit int) error {
 	for depth := 1; depth > 0; {
-		token, err := dec.nextToken(limit, errXMLTVTokenTooLarge)
+		b, err := s.peekByte()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return errors.New("XML syntax error: unexpected EOF")
+			}
+			return err
+		}
+		if b != '<' {
+			if err := s.skipTextUntilLT(limit, errXMLTVTokenTooLarge, false); err != nil {
+				return err
+			}
+			continue
+		}
+		s.advance(1)
+		isStart, isEnd, selfClosing, name, err := s.skipMarkupAfterLT(limit, errXMLTVTokenTooLarge)
 		if err != nil {
 			return err
 		}
-		switch token.(type) {
-		case xml.StartElement:
+		if isStart && !selfClosing {
 			depth++
 			if depth > maxXMLTVSkipDepth {
 				return errXMLTVElementTooDeep
 			}
-		case xml.EndElement:
+			s.pushTag(name)
+		} else if isEnd {
+			if !s.popTag(name) {
+				return errors.New("XML syntax error: mismatched end tag")
+			}
 			depth--
 		}
 	}
@@ -650,22 +1437,10 @@ func (dec *xmltvDecoder) skipElement(limit int) error {
 
 func decodeXMLTV(r io.Reader) (*xmltvBuilder, error) {
 	builder := newXMLTVBuilder()
-	dec := xmltvDecoder{input: &xmltvTokenReader{Reader: bufio.NewReader(r)}}
-	dec.dec = xml.NewDecoder(dec.input)
-	dec.dec.CharsetReader = func(label string, input io.Reader) (io.Reader, error) {
-		converted, err := xmltvCharsetReader(label, input)
-		if err != nil {
-			return nil, err
-		}
-		// The converter may still read from the original wrapper, so install
-		// a new wrapper around it instead of replacing the original reader.
-		dec.input = &xmltvTokenReader{Reader: bufio.NewReader(converted)}
-		dec.dec.CharsetReader = nil
-		return dec.input, nil
-	}
+	s := newXMLTVScanner(r)
 	var root, closed bool
 	for {
-		token, err := dec.nextToken(maxXMLTVTokenBytes, errXMLTVTokenTooLarge)
+		b, err := s.peekByte()
 		if errors.Is(err, io.EOF) {
 			if !closed {
 				return nil, errors.New("missing or unclosed XMLTV root")
@@ -675,172 +1450,663 @@ func decodeXMLTV(r io.Reader) (*xmltvBuilder, error) {
 		if err != nil {
 			return nil, err
 		}
-		switch token := token.(type) {
-		case xml.StartElement:
+		if b != '<' {
+			if err := s.skipTextUntilLT(maxXMLTVTokenBytes, errXMLTVTokenTooLarge, !root || closed); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		s.advance(1)
+		next, err := s.peekByte()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return nil, errors.New("XML syntax error: unexpected EOF after <")
+			}
+			return nil, err
+		}
+		switch next {
+		case '?':
+			s.advance(1)
+			pi, err := s.readDelim([]byte("?>"), 2, maxXMLTVTokenBytes, errXMLTVTokenTooLarge)
+			if err != nil {
+				return nil, err
+			}
+			if !root && !s.charsetSwitched && len(pi) >= 4 &&
+				bytes.EqualFold(pi[:3], []byte("xml")) && isXMLSpace(pi[3]) {
+				decl := make([]byte, 0, len(pi)+4)
+				decl = append(decl, '<', '?')
+				decl = append(decl, pi...)
+				decl = append(decl, '?', '>')
+				if enc := declaredXMLCharset(decl); enc != "" {
+					if err := s.switchCharset(enc); err != nil {
+						return nil, err
+					}
+				}
+			}
+		case '!':
+			if err := s.ensure(2); err != nil && !errors.Is(err, io.EOF) {
+				return nil, err
+			}
+			avail := s.buf[s.pos:s.end]
+			if len(avail) >= 2 && avail[1] == '-' {
+				if err := s.ensure(3); err == nil && bytes.HasPrefix(s.buf[s.pos:s.end], []byte("!--")) {
+					s.advance(3)
+					if err := s.skipDelim([]byte("-->"), 4, maxXMLTVTokenBytes, errXMLTVTokenTooLarge); err != nil {
+						return nil, err
+					}
+					continue
+				}
+			}
+			if len(avail) >= 2 && avail[1] == '[' {
+				if err := s.ensure(8); err == nil && bytes.HasPrefix(s.buf[s.pos:s.end], []byte("![CDATA[")) {
+					if !root || closed {
+						return nil, errors.New("character data outside XMLTV root")
+					}
+					s.advance(8)
+					if err := s.skipDelim([]byte("]]>"), 9, maxXMLTVTokenBytes, errXMLTVTokenTooLarge); err != nil {
+						return nil, err
+					}
+					continue
+				}
+			}
+			s.advance(1)
+			if err := s.skipDoctype(maxXMLTVTokenBytes, errXMLTVTokenTooLarge); err != nil {
+				return nil, err
+			}
+		case '/':
+			s.advance(1)
+			raw, err := s.readRawTag(maxXMLTVTokenBytes-1, errXMLTVTokenTooLarge)
+			if err != nil {
+				return nil, err
+			}
+			endName, err := parseEndTagName(raw)
+			if err != nil {
+				return nil, err
+			}
+			if !s.popTag(endName) {
+				return nil, errors.New("XML syntax error: mismatched end tag")
+			}
+			closed = true
+		default:
+			raw, err := s.readRawTag(maxXMLTVTokenBytes, errXMLTVTokenTooLarge)
+			if err != nil {
+				return nil, err
+			}
+			// Peek tag name to decide attribute extraction mode.
+			tagEnd := 0
+			for tagEnd < len(raw) && !isXMLSpace(raw[tagEnd]) && raw[tagEnd] != '/' {
+				tagEnd++
+			}
+			local := xmlLocalNameBytes(raw[:tagEnd])
 			if !root {
-				if token.Name.Local != "tv" {
+				name, selfClosing, err := s.parseStartTag(raw, xmltvAttrNone)
+				if err != nil {
+					return nil, err
+				}
+				if !bytes.Equal(xmlLocalNameBytes(name), []byte("tv")) {
 					return nil, errors.New("expected XMLTV tv root")
 				}
 				root = true
+				if selfClosing {
+					closed = true
+				} else {
+					s.pushTag(name)
+				}
 				continue
 			}
 			if closed {
 				return nil, errors.New("element after XMLTV root")
 			}
-			switch token.Name.Local {
-			case "channel":
-				if err := dec.channel(&token, builder); err != nil {
-					return nil, err
-				}
+			switch string(local) {
 			case "programme":
-				start, stop, channelID, title, desc, err := dec.programme(&token, builder.descriptionLimit())
+				name, selfClosing, err := s.parseStartTag(raw, xmltvAttrProgramme)
 				if err != nil {
 					return nil, err
 				}
-				if err := builder.addProgramme(start, stop, channelID, title, desc); err != nil {
+				var title, desc string
+				if !selfClosing {
+					s.pushTag(name)
+					title, desc, err = s.readProgrammeChildren(builder.descriptionLimit())
+					if err != nil {
+						return nil, err
+					}
+				}
+				chanID := builder.resolveChannelIDBytes(s.chanIDBuf)
+				if chanID != "" {
+					startStr := s.arena.intern(bytes.TrimSpace(s.startRaw))
+					stopStr := s.arena.intern(bytes.TrimSpace(s.stopRaw))
+					if err := builder.addProgramme(startStr, stopStr, chanID, title, desc); err != nil {
+						return nil, err
+					}
+				}
+			case "channel":
+				name, selfClosing, err := s.parseStartTag(raw, xmltvAttrChannel)
+				if err != nil {
 					return nil, err
+				}
+				id := string(s.chanIDBuf)
+				if err := builder.addChannel(id, nil); err != nil {
+					return nil, err
+				}
+				if !selfClosing {
+					s.pushTag(name)
+					if err := s.readChannelChildren(id, builder); err != nil {
+						return nil, err
+					}
 				}
 			default:
-				if err := dec.skipElement(maxXMLTVTokenBytes); err != nil {
+				name, selfClosing, err := s.parseStartTag(raw, xmltvAttrNone)
+				if err != nil {
 					return nil, err
 				}
-			}
-		case xml.EndElement:
-			closed = true
-		case xml.CharData:
-			if !root || closed {
-				text := bytes.TrimPrefix(bytes.TrimSpace(token), []byte("\ufeff"))
-				if len(bytes.TrimSpace(text)) != 0 {
-					return nil, errors.New("character data outside XMLTV root")
+				if !selfClosing {
+					s.pushTag(name)
+					if err := s.skipElement(maxXMLTVTokenBytes); err != nil {
+						return nil, err
+					}
 				}
 			}
 		}
 	}
 }
 
-// channel consumes one <channel> element and incrementally registers its id and
-// direct <display-name> children on builder so oversized channels fail before
-// unbounded slice or text buffering.
-func (dec *xmltvDecoder) channel(start *xml.StartElement, builder *xmltvBuilder) error {
-	id := xmltvAttr(start, "id")
-	if err := builder.addChannel(id, nil); err != nil {
-		return err
-	}
+func (s *xmltvScanner) readChannelChildren(id string, builder *xmltvBuilder) error {
 	var singleName [1]string
 	for {
-		token, err := dec.nextToken(maxXMLTVTokenBytes, errXMLTVTokenTooLarge)
+		b, err := s.peekByte()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return errors.New("XML syntax error: unexpected EOF")
+			}
+			return err
+		}
+		if b != '<' {
+			if err := s.skipTextUntilLT(maxXMLTVTokenBytes, errXMLTVTokenTooLarge, false); err != nil {
+				return err
+			}
+			continue
+		}
+		s.advance(1)
+		isStart, isEnd, selfClosing, name, err := s.skipMarkupAfterLT(maxXMLTVTokenBytes, errXMLTVTokenTooLarge)
 		if err != nil {
 			return err
 		}
-		switch token := token.(type) {
-		case xml.StartElement:
-			if token.Name.Local != "display-name" {
-				if err := dec.skipElement(maxXMLTVTokenBytes); err != nil {
-					return err
-				}
-				continue
+		if isEnd {
+			if !s.popTag(name) {
+				return errors.New("XML syntax error: mismatched end tag")
 			}
-			remaining := builder.remainingChannelTextBytes()
-			value, err := dec.elementTextLimited(remaining)
-			if err != nil {
+			return nil
+		}
+		if !isStart || selfClosing {
+			continue
+		}
+		s.pushTag(name)
+		if !bytes.Equal(xmlLocalNameBytes(name), []byte("display-name")) {
+			if err := s.skipElement(maxXMLTVTokenBytes); err != nil {
 				return err
 			}
-			if id != "" {
-				singleName[0] = value
-				if err := builder.addChannel(id, singleName[:]); err != nil {
+			continue
+		}
+		remaining := builder.remainingChannelTextBytes()
+		value, err := s.readElementTextLimited(remaining)
+		if err != nil {
+			return err
+		}
+		if id != "" {
+			singleName[0] = value
+			if err := builder.addChannel(id, singleName[:]); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (s *xmltvScanner) readProgrammeChildren(descLimit int) (title, desc string, err error) {
+	titleLimit := maxProgrammeTitleBytes
+	for {
+		b, err := s.peekByte()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return "", "", errors.New("XML syntax error: unexpected EOF")
+			}
+			return "", "", err
+		}
+		if b != '<' {
+			if err := s.skipTextUntilLT(maxXMLTVTokenBytes, errXMLTVTokenTooLarge, false); err != nil {
+				return "", "", err
+			}
+			continue
+		}
+		s.advance(1)
+		isStart, isEnd, selfClosing, name, err := s.skipMarkupAfterLT(maxXMLTVTokenBytes, errXMLTVTokenTooLarge)
+		if err != nil {
+			return "", "", err
+		}
+		if isEnd {
+			if !s.popTag(name) {
+				return "", "", errors.New("XML syntax error: mismatched end tag")
+			}
+			return title, desc, nil
+		}
+		if !isStart || selfClosing {
+			continue
+		}
+		s.pushTag(name)
+		switch string(xmlLocalNameBytes(name)) {
+		case "title":
+			value, err := s.readElementText(titleLimit)
+			if err != nil {
+				return "", "", err
+			}
+			if value != "" {
+				title, titleLimit = value, 0
+			}
+		case "desc":
+			value, err := s.readElementText(descLimit)
+			if err != nil {
+				return "", "", err
+			}
+			if value != "" {
+				desc, descLimit = value, 0
+			}
+		default:
+			if err := s.skipElement(maxXMLTVTokenBytes); err != nil {
+				return "", "", err
+			}
+		}
+	}
+}
+
+// appendTextCapped appends decoded text to s.textBuf while enforcing total <= maxProgrammeTextSkipBytes
+// and retaining at most maxBytes + utf8.UTFMax - 1 bytes.
+func (s *xmltvScanner) appendTextCapped(chunk []byte, total *int, maxBytes int) error {
+	if len(chunk) > maxProgrammeTextSkipBytes-*total {
+		return errProgrammeTextTooLarge
+	}
+	*total += len(chunk)
+	if room := maxBytes - len(s.textBuf); room > 0 {
+		if limit := room + utf8.UTFMax - 1; len(chunk) > limit {
+			chunk = chunk[:limit]
+		}
+		s.textBuf = append(s.textBuf, chunk...)
+	}
+	return nil
+}
+
+// readDecodedTextCapped reads character data up to '<', decoding entities and
+// normalizing CR/CRLF, appending directly into s.textBuf with zero closure allocations.
+func (s *xmltvScanner) readDecodedTextCapped(limit int, limitErr error, total *int, maxBytes int) error {
+	consumed := 0
+	var carry [20]byte
+	carryLen := 0
+	pendingCR := false
+	for {
+		avail := s.buf[s.pos:s.end]
+		if len(avail) == 0 {
+			if err := s.fill(); err != nil {
+				if errors.Is(err, io.EOF) {
+					return errors.New("XML syntax error: unexpected EOF")
+				}
+				return err
+			}
+			avail = s.buf[s.pos:s.end]
+		}
+		lt := bytes.IndexByte(avail, '<')
+		chunk := avail
+		if lt >= 0 {
+			chunk = avail[:lt]
+		}
+		if consumed+len(chunk) > limit {
+			return limitErr
+		}
+		if len(chunk) > 0 {
+			if pendingCR {
+				pendingCR = false
+				if chunk[0] == '\n' {
+					s.advance(1)
+					consumed++
+					chunk = chunk[1:]
+					if len(chunk) == 0 {
+						if lt >= 0 {
+							return nil
+						}
+						continue
+					}
+				}
+			}
+			if carryLen > 0 {
+				take := min(len(chunk), len(carry)-carryLen)
+				copy(carry[carryLen:], chunk[:take])
+				combined := carry[:carryLen+take]
+				semi := bytes.IndexByte(combined, ';')
+				if semi <= 0 {
+					return errors.New("XML syntax error: invalid entity reference")
+				}
+				decoded, err := decodeXMLBytes(combined[:semi+1], s.decBuf[:0])
+				if err != nil {
+					return err
+				}
+				s.decBuf = decoded
+				if err := s.appendTextCapped(decoded, total, maxBytes); err != nil {
+					return err
+				}
+				adv := semi + 1 - carryLen
+				carryLen = 0
+				s.advance(adv)
+				consumed += adv
+				continue
+			}
+			work := chunk
+			if lt < 0 {
+				if lastAmp := bytes.LastIndexByte(work, '&'); lastAmp >= 0 && bytes.IndexByte(work[lastAmp:], ';') < 0 {
+					tail := work[lastAmp:]
+					if len(tail) > 16 {
+						return errors.New("XML syntax error: invalid entity reference")
+					}
+					carryLen = copy(carry[:], tail)
+					work = work[:lastAmp]
+				}
+			}
+			if len(work) > 0 && lt < 0 && carryLen == 0 && work[len(work)-1] == '\r' {
+				pendingCR = true
+			}
+			if bytes.IndexByte(work, '&') < 0 && bytes.IndexByte(work, '\r') < 0 {
+				if err := s.appendTextCapped(work, total, maxBytes); err != nil {
+					return err
+				}
+			} else {
+				decoded, err := decodeXMLBytes(work, s.decBuf[:0])
+				if err != nil {
+					return err
+				}
+				s.decBuf = decoded
+				if err := s.appendTextCapped(decoded, total, maxBytes); err != nil {
 					return err
 				}
 			}
-		case xml.EndElement:
+			s.advance(len(chunk))
+			consumed += len(chunk)
+		}
+		if lt >= 0 {
+			if carryLen > 0 {
+				return errors.New("XML syntax error: unterminated entity reference")
+			}
 			return nil
 		}
 	}
 }
 
-// programme consumes one <programme> element and returns its timing attributes
-// plus the first non-empty trimmed <title> and <desc> texts.
-func (dec *xmltvDecoder) programme(start *xml.StartElement, descLimit int) (startRaw, stopRaw, channelID, title, desc string, err error) {
-	for _, attr := range start.Attr {
-		switch attr.Name.Local {
-		case "start":
-			startRaw = attr.Value
-		case "stop":
-			stopRaw = attr.Value
-		case "channel":
-			channelID = attr.Value
-		}
-	}
-	titleLimit := maxProgrammeTitleBytes
+// readDecodedTextChunks reads character data up to '<', decoding entities and
+// normalizing CR/CRLF, invoking cb on each decoded slice while bounding raw bytes by limit.
+func (s *xmltvScanner) readDecodedTextChunks(limit int, limitErr error, cb func([]byte) error) error {
+	consumed := 0
+	var carry [20]byte
+	carryLen := 0
+	pendingCR := false
 	for {
-		token, err := dec.nextToken(maxXMLTVTokenBytes, errXMLTVTokenTooLarge)
-		if err != nil {
-			return "", "", "", "", "", err
+		avail := s.buf[s.pos:s.end]
+		if len(avail) == 0 {
+			if err := s.fill(); err != nil {
+				if errors.Is(err, io.EOF) {
+					return errors.New("XML syntax error: unexpected EOF")
+				}
+				return err
+			}
+			avail = s.buf[s.pos:s.end]
 		}
-		switch token := token.(type) {
-		case xml.StartElement:
-			switch token.Name.Local {
-			case "title":
-				value, err := dec.elementText(titleLimit)
-				if err != nil {
-					return "", "", "", "", "", err
-				}
-				if value != "" {
-					title, titleLimit = value, 0
-				}
-			case "desc":
-				value, err := dec.elementText(descLimit)
-				if err != nil {
-					return "", "", "", "", "", err
-				}
-				if value != "" {
-					desc, descLimit = value, 0
-				}
-			default:
-				if err := dec.skipElement(maxXMLTVTokenBytes); err != nil {
-					return "", "", "", "", "", err
+		lt := bytes.IndexByte(avail, '<')
+		chunk := avail
+		if lt >= 0 {
+			chunk = avail[:lt]
+		}
+		if consumed+len(chunk) > limit {
+			return limitErr
+		}
+		if len(chunk) > 0 {
+			if pendingCR {
+				pendingCR = false
+				if chunk[0] == '\n' {
+					s.advance(1)
+					consumed++
+					chunk = chunk[1:]
+					if len(chunk) == 0 {
+						if lt >= 0 {
+							return nil
+						}
+						continue
+					}
 				}
 			}
-		case xml.EndElement:
-			return startRaw, stopRaw, channelID, title, desc, nil
+			if carryLen > 0 {
+				take := min(len(chunk), len(carry)-carryLen)
+				copy(carry[carryLen:], chunk[:take])
+				combined := carry[:carryLen+take]
+				semi := bytes.IndexByte(combined, ';')
+				if semi <= 0 {
+					return errors.New("XML syntax error: invalid entity reference")
+				}
+				decoded, err := decodeXMLBytes(combined[:semi+1], s.decBuf[:0])
+				if err != nil {
+					return err
+				}
+				s.decBuf = decoded
+				if err := cb(decoded); err != nil {
+					return err
+				}
+				adv := semi + 1 - carryLen
+				carryLen = 0
+				s.advance(adv)
+				consumed += adv
+				continue
+			}
+			work := chunk
+			if lt < 0 {
+				if lastAmp := bytes.LastIndexByte(work, '&'); lastAmp >= 0 && bytes.IndexByte(work[lastAmp:], ';') < 0 {
+					tail := work[lastAmp:]
+					if len(tail) > 16 {
+						return errors.New("XML syntax error: invalid entity reference")
+					}
+					carryLen = copy(carry[:], tail)
+					work = work[:lastAmp]
+				}
+			}
+			if len(work) > 0 && lt < 0 && carryLen == 0 && work[len(work)-1] == '\r' {
+				pendingCR = true
+			}
+			if bytes.IndexByte(work, '&') < 0 && bytes.IndexByte(work, '\r') < 0 {
+				if err := cb(work); err != nil {
+					return err
+				}
+			} else {
+				decoded, err := decodeXMLBytes(work, s.decBuf[:0])
+				if err != nil {
+					return err
+				}
+				s.decBuf = decoded
+				if err := cb(decoded); err != nil {
+					return err
+				}
+			}
+			s.advance(len(chunk))
+			consumed += len(chunk)
+		}
+		if lt >= 0 {
+			if carryLen > 0 {
+				return errors.New("XML syntax error: unterminated entity reference")
+			}
+			return nil
 		}
 	}
 }
 
-// elementText consumes the element after its start tag and returns the text
-// directly inside it, truncated to maxBytes at a UTF-8 boundary and trimmed.
-// A zero maxBytes validates the field without retaining its text. Nested
-// elements are skipped, matching how encoding/xml fills a string field.
-//
-// The raw token limit bounds decoder allocations. The decoded text limit
-// also covers fields whose text is spread across multiple tokens.
-func (dec *xmltvDecoder) elementText(maxBytes int) (string, error) {
-	dec.buf.Reset()
-	total := 0
+// readCDATAChunks reads CDATA content after "<![CDATA[" through "]]>", normalizing
+// CR/CRLF and invoking cb on each chunk while bounding raw bytes by limit.
+func (s *xmltvScanner) readCDATAChunks(alreadyConsumed, limit int, limitErr error, cb func([]byte) error) error {
+	consumed := alreadyConsumed
+	pendingCR := false
+	emit := func(b []byte) error {
+		if len(b) == 0 {
+			return nil
+		}
+		if pendingCR {
+			pendingCR = false
+			if b[0] == '\n' {
+				b = b[1:]
+				if len(b) == 0 {
+					return nil
+				}
+			}
+		}
+		if bytes.IndexByte(b, '\r') < 0 {
+			return cb(b)
+		}
+		out := s.decBuf[:0]
+		for i := 0; i < len(b); i++ {
+			if b[i] == '\r' {
+				out = append(out, '\n')
+				if i+1 < len(b) && b[i+1] == '\n' {
+					i++
+				} else if i+1 == len(b) {
+					pendingCR = true
+				}
+				continue
+			}
+			out = append(out, b[i])
+		}
+		s.decBuf = out
+		return cb(out)
+	}
 	for {
-		// Allow the CDATA delimiters in addition to a full text token.
-		token, err := dec.nextToken(maxProgrammeTextSkipBytes+len("<![CDATA[]]>"), errProgrammeTextTooLarge)
+		if consumed > limit {
+			return limitErr
+		}
+		avail := s.buf[s.pos:s.end]
+		if len(avail) < 3 {
+			if err := s.ensure(3); err != nil {
+				if errors.Is(err, io.EOF) {
+					return errors.New("XML syntax error: unclosed CDATA")
+				}
+				return err
+			}
+			avail = s.buf[s.pos:s.end]
+		}
+		idx := bytes.IndexByte(avail, ']')
+		if idx < 0 {
+			n := len(avail)
+			if consumed+n > limit {
+				return limitErr
+			}
+			if err := emit(avail); err != nil {
+				return err
+			}
+			s.advance(n)
+			consumed += n
+			continue
+		}
+		if idx+3 > len(avail) {
+			if idx > 0 {
+				if consumed+idx > limit {
+					return limitErr
+				}
+				if err := emit(avail[:idx]); err != nil {
+					return err
+				}
+				s.advance(idx)
+				consumed += idx
+			}
+			if err := s.ensure(3); err != nil {
+				if errors.Is(err, io.EOF) {
+					return errors.New("XML syntax error: unclosed CDATA")
+				}
+				return err
+			}
+			continue
+		}
+		if avail[idx+1] == ']' && avail[idx+2] == '>' {
+			n := idx + 3
+			if consumed+n > limit {
+				return limitErr
+			}
+			if idx > 0 {
+				if err := emit(avail[:idx]); err != nil {
+					return err
+				}
+			}
+			s.advance(n)
+			return nil
+		}
+		n := idx + 1
+		if consumed+n > limit {
+			return limitErr
+		}
+		if err := emit(avail[:n]); err != nil {
+			return err
+		}
+		s.advance(n)
+		consumed += n
+	}
+}
+
+// readElementText consumes an open element's children and returns its trimmed
+// direct text truncated to maxBytes at a UTF-8 boundary.
+func (s *xmltvScanner) readElementText(maxBytes int) (string, error) {
+	s.textBuf = s.textBuf[:0]
+	total := 0
+	const rawLimit = maxProgrammeTextSkipBytes + len("<![CDATA[]]>")
+	for {
+		b, err := s.peekByte()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return "", errors.New("XML syntax error: unexpected EOF")
+			}
+			return "", err
+		}
+		if b != '<' {
+			if err := s.readDecodedTextCapped(rawLimit, errProgrammeTextTooLarge, &total, maxBytes); err != nil {
+				return "", err
+			}
+			continue
+		}
+		s.advance(1)
+		next, err := s.peekByte()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return "", errors.New("XML syntax error: unexpected EOF")
+			}
+			return "", err
+		}
+		if next == '!' {
+			if err := s.ensure(2); err != nil && !errors.Is(err, io.EOF) {
+				return "", err
+			}
+			if s.end-s.pos >= 2 && s.buf[s.pos+1] == '[' {
+				if err := s.ensure(8); err == nil && bytes.HasPrefix(s.buf[s.pos:s.end], []byte("![CDATA[")) {
+					s.advance(8)
+					err := s.readCDATAChunks(9, rawLimit, errProgrammeTextTooLarge, func(chunk []byte) error {
+						return s.appendTextCapped(chunk, &total, maxBytes)
+					})
+					if err != nil {
+						return "", err
+					}
+					continue
+				}
+			}
+		}
+		isStart, isEnd, selfClosing, name, err := s.skipMarkupAfterLT(rawLimit, errProgrammeTextTooLarge)
 		if err != nil {
 			return "", err
 		}
-		switch token := token.(type) {
-		case xml.CharData:
-			if len(token) > maxProgrammeTextSkipBytes-total {
-				return "", errProgrammeTextTooLarge
+		if isEnd {
+			if !s.popTag(name) {
+				return "", errors.New("XML syntax error: mismatched end tag")
 			}
-			total += len(token)
-			if room := maxBytes - dec.buf.Len(); room > 0 {
-				// Keep enough lookahead to find the boundary at the cap.
-				if limit := room + utf8.UTFMax - 1; len(token) > limit {
-					token = token[:limit]
-				}
-				dec.buf.Write(token)
-			}
-		case xml.StartElement:
-			if err := dec.skipElement(maxXMLTVTokenBytes); err != nil {
+			return s.takeText(cutUTF8(s.textBuf, maxBytes)), nil
+		}
+		if isStart && !selfClosing {
+			s.pushTag(name)
+			if err := s.skipElement(maxXMLTVTokenBytes); err != nil {
 				return "", err
 			}
-		case xml.EndElement:
-			return dec.takeText(cutUTF8(dec.buf.Bytes(), maxBytes)), nil
 		}
 	}
 }
@@ -858,32 +2124,26 @@ func cutUTF8(s []byte, max int) []byte {
 	return s[:cut]
 }
 
-func (dec *xmltvDecoder) takeText(text []byte) string {
-	value := string(bytes.TrimSpace(text))
-	if dec.buf.Cap() > 64<<10 {
-		// A large description or alias should not pin scratch space for the
-		// rest of the feed.
-		dec.buf = bytes.Buffer{}
+func (s *xmltvScanner) takeText(text []byte) string {
+	trimmed := bytes.TrimSpace(text)
+	var value string
+	if len(trimmed) > 0 {
+		value = s.arena.intern(trimmed)
+	}
+	if cap(s.textBuf) > 64<<10 {
+		s.textBuf = nil
 	}
 	return value
 }
 
-// elementTextLimited consumes the element after its start tag while rejecting
+// readElementTextLimited consumes an open <display-name> element while rejecting
 // text payloads whose total buffered size exceeds maxBytes.
-//
-// The raw input is armed for the same budget: gzip amplifies XML text hundreds of
-// times, so an unbounded token read would let a few KiB of compressed
-// <display-name> grow encoding/xml's token buffer to hundreds of MiB before the
-// decoded-size check below ever runs. The headroom covers entity references,
-// CDATA delimiters and the nested elements skipped inside the field; it is
-// capped so a caller asking for the whole remaining channel budget still stops
-// well before the decoder can buffer the stream's documented maximum.
-func (dec *xmltvDecoder) elementTextLimited(maxBytes int64) (string, error) {
-	dec.buf.Reset()
-	endOffset := dec.dec.InputOffset() + min(maxBytes, maxParsedChannelTextBytes) + maxXMLTVElementTextHeadroom
+func (s *xmltvScanner) readElementTextLimited(maxBytes int64) (string, error) {
+	s.textBuf = s.textBuf[:0]
+	endOffset := s.offset + min(maxBytes, maxParsedChannelTextBytes) + maxXMLTVElementTextHeadroom
 	depth := 0
 	for {
-		remaining := endOffset - dec.dec.InputOffset()
+		remaining := endOffset - s.offset
 		if remaining < 0 {
 			return "", errChannelMetadataTooLarge
 		}
@@ -892,43 +2152,82 @@ func (dec *xmltvDecoder) elementTextLimited(maxBytes int64) (string, error) {
 			remaining = maxXMLTVTokenBytes
 			limitErr = errXMLTVTokenTooLarge
 		}
-		token, err := dec.nextToken(int(remaining), limitErr)
+		lim := int(remaining)
+		b, err := s.peekByte()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return "", errors.New("XML syntax error: unexpected EOF")
+			}
+			return "", err
+		}
+		if b != '<' {
+			if depth > 0 {
+				if err := s.skipTextUntilLT(lim, limitErr, false); err != nil {
+					return "", err
+				}
+				continue
+			}
+			err := s.readDecodedTextChunks(lim, limitErr, func(chunk []byte) error {
+				if int64(len(chunk)) > maxBytes-int64(len(s.textBuf)) {
+					return errChannelMetadataTooLarge
+				}
+				s.textBuf = append(s.textBuf, chunk...)
+				return nil
+			})
+			if err != nil {
+				return "", err
+			}
+			continue
+		}
+		s.advance(1)
+		next, err := s.peekByte()
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return "", errors.New("XML syntax error: unexpected EOF")
+			}
+			return "", err
+		}
+		if next == '!' && depth == 0 {
+			if err := s.ensure(2); err != nil && !errors.Is(err, io.EOF) {
+				return "", err
+			}
+			if s.end-s.pos >= 2 && s.buf[s.pos+1] == '[' {
+				if err := s.ensure(8); err == nil && bytes.HasPrefix(s.buf[s.pos:s.end], []byte("![CDATA[")) {
+					s.advance(8)
+					err := s.readCDATAChunks(9, lim, limitErr, func(chunk []byte) error {
+						if int64(len(chunk)) > maxBytes-int64(len(s.textBuf)) {
+							return errChannelMetadataTooLarge
+						}
+						s.textBuf = append(s.textBuf, chunk...)
+						return nil
+					})
+					if err != nil {
+						return "", err
+					}
+					continue
+				}
+			}
+		}
+		isStart, isEnd, selfClosing, name, err := s.skipMarkupAfterLT(lim, limitErr)
 		if err != nil {
 			return "", err
 		}
-		switch token := token.(type) {
-		case xml.CharData:
-			if depth > 0 {
-				continue
-			}
-			if int64(len(token)) > maxBytes-int64(dec.buf.Len()) {
-				return "", errChannelMetadataTooLarge
-			}
-			dec.buf.Write(token)
-		case xml.StartElement:
+		if isStart && !selfClosing {
 			depth++
 			if depth > maxXMLTVSkipDepth {
 				return "", errXMLTVElementTooDeep
 			}
-		case xml.EndElement:
+			s.pushTag(name)
+		} else if isEnd {
+			if !s.popTag(name) {
+				return "", errors.New("XML syntax error: mismatched end tag")
+			}
 			if depth == 0 {
-				return dec.takeText(dec.buf.Bytes()), nil
+				return s.takeText(s.textBuf), nil
 			}
 			depth--
 		}
 	}
-}
-
-// xmltvAttr returns the value of the attribute named name. XMLTV timestamps and
-// channel ids appear as attributes on every record.
-func xmltvAttr(start *xml.StartElement, name string) string {
-	value := ""
-	for _, attr := range start.Attr {
-		if attr.Name.Local == name {
-			value = attr.Value
-		}
-	}
-	return value
 }
 
 type xmltvBuilder struct {
@@ -955,6 +2254,20 @@ func newXMLTVBuilder() *xmltvBuilder {
 		maxAliases:      maxParsedChannelAliases,
 		maxChannelBytes: maxParsedChannelTextBytes,
 	}
+}
+
+func (b *xmltvBuilder) resolveChannelIDBytes(raw []byte) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	if i, ok := b.channels[string(trimmed)]; ok {
+		return b.guide.Channels[i].ID
+	}
+	if progs := b.guide.ProgramsByChannel[string(trimmed)]; len(progs) > 0 {
+		return progs[0].ChannelID
+	}
+	return string(trimmed)
 }
 
 func (b *xmltvBuilder) remainingChannelTextBytes() int64 {

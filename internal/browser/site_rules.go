@@ -27,6 +27,33 @@ var siteRules = func() []siteRule {
 	if err := json.Unmarshal([]byte(siteRulesJSON), &rules); err != nil {
 		panic(err)
 	}
+	for i := range rules {
+		r := &rules[i]
+		for j := range r.Pages {
+			r.Pages[j] = normalizeSiteHost(r.Pages[j])
+		}
+		for j := range r.LiveHosts {
+			r.LiveHosts[j] = normalizeSiteHost(r.LiveHosts[j])
+		}
+		for j := range r.VODHosts {
+			r.VODHosts[j] = normalizeSiteHost(r.VODHosts[j])
+		}
+		for j := range r.Media {
+			r.Media[j] = normalizeSiteHost(r.Media[j])
+		}
+		for j := range r.Ads {
+			r.Ads[j] = normalizeSiteHost(r.Ads[j])
+		}
+		for j := range r.AdPaths {
+			r.AdPaths[j] = strings.ToLower(r.AdPaths[j])
+		}
+		for j := range r.DirectHosts {
+			r.DirectHosts[j] = normalizeSiteHost(r.DirectHosts[j])
+		}
+		for j := range r.API {
+			r.API[j][0] = normalizeSiteHost(r.API[j][0])
+		}
+	}
 	return rules
 }()
 
@@ -41,15 +68,68 @@ func normalizeSiteHost(host string) string {
 	return host
 }
 
-func matchesDomain(host, domain string) bool {
-	host = normalizeSiteHost(host)
-	domain = normalizeSiteHost(domain)
-	return host == domain || strings.HasSuffix(host, "."+domain)
+func matchesNormalizedDomain(host, domain string) bool {
+	if len(host) == len(domain) {
+		return host == domain
+	}
+	return len(host) > len(domain) &&
+		host[len(host)-len(domain)-1] == '.' &&
+		host[len(host)-len(domain):] == domain
+}
+
+func hasDotLabel(host, token string) bool {
+	for rest := host; ; {
+		seg, after, ok := strings.Cut(rest, ".")
+		if seg == token {
+			return true
+		}
+		if !ok {
+			return false
+		}
+		rest = after
+	}
+}
+
+func hasPathSegmentLower(path, lowerToken string) bool {
+	for rest := path; ; {
+		seg, after, ok := strings.Cut(rest, "/")
+		if equalLowerSegment(seg, lowerToken) {
+			return true
+		}
+		if !ok {
+			return false
+		}
+		rest = after
+	}
+}
+
+func equalLowerSegment(seg, lowerToken string) bool {
+	if len(seg) != len(lowerToken) {
+		return false
+	}
+	for i := 0; i < len(seg); i++ {
+		c := seg[i]
+		if c >= 0x80 || lowerToken[i] >= 0x80 {
+			return strings.ToLower(seg) == lowerToken
+		}
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerToken[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (r *siteRule) mediaHost(host string) bool {
 	host = normalizeSiteHost(host)
-	return slices.ContainsFunc(r.Media, func(domain string) bool { return matchesDomain(host, domain) })
+	for _, domain := range r.Media {
+		if matchesNormalizedDomain(host, domain) {
+			return true
+		}
+	}
+	return false
 }
 
 func siteForPage(page *url.URL) (*siteRule, string) {
@@ -98,14 +178,14 @@ func (r *siteRule) directMedia(u *url.URL) bool {
 	}
 	host := normalizeSiteHost(u.Hostname())
 	for _, domain := range r.Media {
-		if !matchesDomain(host, domain) {
+		if !matchesNormalizedDomain(host, domain) {
 			continue
 		}
 		if hasPrefixIn(host, r.DirectPrefixes) || hasPrefixIn(u.Path, r.DirectPaths) {
 			return true
 		}
 		for _, direct := range r.DirectHosts {
-			if matchesDomain(host, direct) {
+			if matchesNormalizedDomain(host, direct) {
 				return true
 			}
 		}
@@ -116,26 +196,36 @@ func (r *siteRule) directMedia(u *url.URL) bool {
 func (r *siteRule) exclude(u *url.URL, mime string) bool {
 	host := normalizeSiteHost(u.Hostname())
 	for _, d := range r.Ads {
-		if matchesDomain(host, d) {
+		if matchesNormalizedDomain(host, d) {
 			return true
 		}
 	}
 	for _, token := range r.AdPaths {
-		if slices.Contains(strings.Split(host, "."), token) || slices.Contains(strings.Split(strings.ToLower(u.Path), "/"), token) {
+		if hasDotLabel(host, token) || hasPathSegmentLower(u.Path, token) {
 			return true
 		}
+	}
+	if len(r.API) == 0 {
+		return false
+	}
+	matchedAPI := false
+	for _, api := range r.API {
+		if (u.Path == api[1] || (strings.HasSuffix(api[1], "/") && strings.HasPrefix(u.Path, api[1]))) &&
+			matchesNormalizedDomain(host, api[0]) {
+			matchedAPI = true
+			break
+		}
+	}
+	if !matchedAPI {
+		return false
 	}
 	// A dispatch host can serve both playback JSON and actual media. An explicit
 	// media path or response type identifies the latter, even on that host.
-	if streamExtFormat[pathExtension(u.Path)] != "" || mediaMIMEFormat[strings.ToLower(strings.TrimSpace(strings.SplitN(mime, ";", 2)[0]))] != "" {
+	if streamExtFormat[pathExtension(u.Path)] != "" {
 		return false
 	}
-	for _, api := range r.API {
-		if matchesDomain(host, api[0]) && (u.Path == api[1] || strings.HasSuffix(api[1], "/") && strings.HasPrefix(u.Path, api[1])) {
-			return true
-		}
-	}
-	return false
+	mediaType, _, _ := strings.Cut(mime, ";")
+	return mediaMIMEFormat[strings.ToLower(strings.TrimSpace(mediaType))] == ""
 }
 
 // SafeAudioURL validates a companion track before it enters a channel or collector.
