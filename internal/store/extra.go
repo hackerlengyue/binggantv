@@ -59,19 +59,11 @@ func validateUserProxyDNSName(host string) error {
 	return nil
 }
 
-// normalizeAndValidateUserProxyHost validates one raw host-only input (a named proxy's Host
-// field or the Add/Edit form). The value is a host literal, never a URL, so an IPv6 zone is
-// kept exactly as typed: URL-unescaping "%25" here would rewrite a legitimate zone such as
-// "251" to "1". URL-form inputs are decoded by net/url where they are parsed instead.
-func normalizeAndValidateUserProxyHost(host string) (string, error) {
-	return validateUserProxyHostInternal(host)
-}
-
-func validateCanonicalUserProxyHost(host string) (string, error) {
-	return validateUserProxyHostInternal(host)
-}
-
-func validateUserProxyHostInternal(host string) (string, error) {
+// validateUserProxyHost validates one raw host-only input (a named proxy's Host field,
+// the Add/Edit form, or a backup proxy host). The value is a host literal, never a URL,
+// so an IPv6 zone is kept exactly as typed: URL-unescaping "%25" here would rewrite a
+// legitimate zone such as "251" to "1". URL-form inputs are decoded by net/url instead.
+func validateUserProxyHost(host string) (string, error) {
 	for _, r := range host {
 		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
 			return "", errors.New("主机地址包含控制字符")
@@ -601,14 +593,7 @@ func (s *Store) SaveUserProxyCanonical(p model.UserProxy) (model.UserProxy, erro
 	return s.saveUserProxy(p)
 }
 
-func (s *Store) saveUserProxy(p model.UserProxy) (model.UserProxy, error) {
-	p.ID = strings.TrimSpace(p.ID)
-	if p.ID == "" {
-		p.ID = NewID("proxy")
-	}
-	if p.CreatedAt.IsZero() {
-		p.CreatedAt = time.Now()
-	}
+func validateAndNormalizeUserProxyFields(p model.UserProxy) (model.UserProxy, error) {
 	p.Type = strings.ToUpper(strings.TrimSpace(p.Type))
 	switch p.Type {
 	case "":
@@ -622,7 +607,7 @@ func (s *Store) saveUserProxy(p model.UserProxy) (model.UserProxy, error) {
 		// proxy to a plaintext or wrong-protocol route.
 		return model.UserProxy{}, errors.New("无效代理类型")
 	}
-	host, err := normalizeAndValidateUserProxyHost(p.Host)
+	host, err := validateUserProxyHost(p.Host)
 	if err != nil {
 		return model.UserProxy{}, err
 	}
@@ -634,6 +619,25 @@ func (s *Store) saveUserProxy(p model.UserProxy) (model.UserProxy, error) {
 	}
 	p.Port = port
 	if err := validateUserProxyURL(p); err != nil {
+		return model.UserProxy{}, err
+	}
+	return p, nil
+}
+
+func (s *Store) saveUserProxy(p model.UserProxy) (model.UserProxy, error) {
+	if s == nil || s.db == nil {
+		return model.UserProxy{}, errors.New("store is closed")
+	}
+	p.ID = strings.TrimSpace(p.ID)
+	if p.ID == "" {
+		p.ID = NewID("proxy")
+	}
+	if p.CreatedAt.IsZero() {
+		p.CreatedAt = time.Now()
+	}
+	var err error
+	p, err = validateAndNormalizeUserProxyFields(p)
+	if err != nil {
 		return model.UserProxy{}, err
 	}
 	s.settingsMu.Lock()
@@ -661,21 +665,9 @@ func (s *Store) saveUserProxy(p model.UserProxy) (model.UserProxy, error) {
 	if err != nil {
 		return model.UserProxy{}, err
 	}
-	// ui_state_v1 caches the selected proxy's resolved address. The row updated
-	// above is the source of truth, so drop the cached copy in the same
-	// transaction: it would otherwise keep the previous (rotated-out) password
-	// in plaintext and make ExportBackup reject settings it reads as
-	// credential-bearing.
-	addrCleared, err := clearSelectedProxyAddrTx(tx, p.ID)
+	nextRev, addrCleared, err := clearProxyAddrAndBumpUIStateTx(tx, p.ID)
 	if err != nil {
 		return model.UserProxy{}, err
-	}
-	var nextRev uint64
-	if addrCleared {
-		nextRev, err = bumpUIStateRevisionTx(tx)
-		if err != nil {
-			return model.UserProxy{}, err
-		}
 	}
 	if err := s.finishSensitiveWrite(tx.Commit()); err != nil {
 		return model.UserProxy{}, err
@@ -684,10 +676,82 @@ func (s *Store) saveUserProxy(p model.UserProxy) (model.UserProxy, error) {
 		s.recordSettingsVersion(nextRev)
 	}
 	p.CreatedAt = time.Unix(createdUnix, 0)
-	// user_proxies holds proxy usernames and passwords in plaintext; keep the WAL sidecars
-	// owner-only even if something widened them after Open.
-	s.tightenSidecarPermissions()
 	return p, nil
+}
+
+// UpdateUserProxyChecked atomically updates an existing UserProxy record in place
+// (UPDATE ... WHERE id = ?) and reports whether the row still existed. Unlike
+// SaveUserProxy, it never inserts a row, preventing a stale proxy editor from
+// resurrecting a named proxy that was concurrently deleted.
+func (s *Store) UpdateUserProxyChecked(p model.UserProxy) (bool, error) {
+	if s == nil || s.db == nil {
+		return false, errors.New("store is closed")
+	}
+	p.ID = strings.TrimSpace(p.ID)
+	var err error
+	p, err = validateAndNormalizeUserProxyFields(p)
+	if err != nil {
+		return false, err
+	}
+	if p.ID == "" {
+		return false, nil
+	}
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(
+		`UPDATE user_proxies SET
+			name = ?,
+			proxy_type = ?,
+			host = ?,
+			port = ?,
+			username = ?,
+			password = ?,
+			seq = ?
+		 WHERE id = ?`,
+		p.Name, p.Type, p.Host, p.Port,
+		p.Username, p.Password, p.Seq, p.ID,
+	)
+	if err != nil {
+		return false, err
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if affected == 0 {
+		return false, nil
+	}
+	nextRev, addrCleared, err := clearProxyAddrAndBumpUIStateTx(tx, p.ID)
+	if err != nil {
+		return false, err
+	}
+	if err := s.finishSensitiveWrite(tx.Commit()); err != nil {
+		return false, err
+	}
+	if addrCleared {
+		s.recordSettingsVersion(nextRev)
+	}
+	return true, nil
+}
+
+// clearProxyAddrAndBumpUIStateTx drops the cached resolved address of selectedID from
+// ui_state_v1 and bumps the UI-state revision inside the same transaction so rotated-out
+// credentials never linger in kv_settings.
+func clearProxyAddrAndBumpUIStateTx(tx *sql.Tx, selectedID string) (uint64, bool, error) {
+	addrCleared, err := clearSelectedProxyAddrTx(tx, selectedID)
+	if err != nil || !addrCleared {
+		return 0, false, err
+	}
+	nextRev, err := bumpUIStateRevisionTx(tx)
+	if err != nil {
+		return 0, false, err
+	}
+	return nextRev, true, nil
 }
 
 // DeleteUserProxy deletes a UserProxy by ID and clears any Config or merged route referencing it.
@@ -912,10 +976,7 @@ func skipJSONValue(raw string, i int) (int, bool) {
 	}
 }
 
-// clearSelectedProxyAddrTx clears the cached address of selectedID from
-// ui_state_v1 inside the caller's transaction. It reports whether the blob
-// changed.
-func clearSelectedProxyAddrTx(tx *sql.Tx, selectedID string) (bool, error) {
+func rewritePersistedUIStateTx(tx *sql.Tx, errLabel string, rewrite func(raw string) (string, bool, error)) (bool, error) {
 	var raw string
 	err := tx.QueryRow(`SELECT v FROM kv_settings WHERE k = ?`, uiStateSettingKey).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -924,44 +985,35 @@ func clearSelectedProxyAddrTx(tx *sql.Tx, selectedID string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	updated, changed, err := clearSelectedProxyAddr(raw, selectedID)
+	updated, changed, err := rewrite(raw)
 	if err != nil || !changed {
 		return false, err
 	}
 	if _, err := tx.Exec(`UPDATE kv_settings SET v = ? WHERE k = ?`, updated, uiStateSettingKey); err != nil {
-		return false, fmt.Errorf("clear selected proxy address: %w", err)
+		if errLabel != "" {
+			return false, fmt.Errorf("%s: %w", errLabel, err)
+		}
+		return false, err
 	}
 	return true, nil
 }
 
+// clearSelectedProxyAddrTx clears the cached address of selectedID from
+// ui_state_v1 inside the caller's transaction. It reports whether the blob
+// changed.
+func clearSelectedProxyAddrTx(tx *sql.Tx, selectedID string) (bool, error) {
+	return rewritePersistedUIStateTx(tx, "clear selected proxy address", func(raw string) (string, bool, error) {
+		return clearSelectedProxyAddr(raw, selectedID)
+	})
+}
+
 // clearDeletedGlobalProxyTx drops a persisted global-proxy selection that still names the
-// proxy being deleted, inside the same transaction as the delete. On startup the app resolves
-// selectProxyID against the named-proxy table and falls back to the cached customProxyAddr
-// when the ID no longer resolves, so leaving either value behind would keep routing through
-// the deleted proxy after a restart. The settings delete handler clears the same fields; doing
-// it here means the database can never hold the dangling selection even when the proxy was
-// removed by an import or another window.
-//
-// A blob that is not a JSON object is left untouched: it cannot resolve to this proxy, and the
-// settings loader reports or repairs it. Members are edited as raw JSON values so every other
-// persisted setting keeps its exact order and representation.
+// proxy being deleted, inside the same transaction as the delete.
 func clearDeletedGlobalProxyTx(tx *sql.Tx, id string) error {
-	var raw string
-	err := tx.QueryRow(`SELECT v FROM kv_settings WHERE k = ?`, uiStateSettingKey).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	updated, changed, err := ClearDeletedGlobalProxy(raw, id)
-	if err != nil || !changed {
-		return err
-	}
-	if _, err := tx.Exec(`UPDATE kv_settings SET v = ? WHERE k = ?`, updated, uiStateSettingKey); err != nil {
-		return fmt.Errorf("clear deleted proxy selection: %w", err)
-	}
-	return nil
+	_, err := rewritePersistedUIStateTx(tx, "clear deleted proxy selection", func(raw string) (string, bool, error) {
+		return ClearDeletedGlobalProxy(raw, id)
+	})
+	return err
 }
 
 // DeleteUserProxyWithRevs deletes a UserProxy by ID, clears every Config.ProxyID and merged
@@ -1474,8 +1526,8 @@ func (s *Store) UpdateFavoriteGroup(key, group string) (model.Favorite, error) {
 }
 
 // UpdateFavoriteGroupChecked atomically updates the group-title of an existing favorite only
-// while the stored row still matches expected (as UpdateFavoriteChecked requires), so a stale
-// favorite-group modal can never overwrite a favorite modified or restored underneath it.
+// while the stored row still matches expected, so a stale favorite-group modal can never
+// overwrite a favorite modified or restored underneath it.
 func (s *Store) UpdateFavoriteGroupChecked(key string, expected model.Favorite, group string) (model.Favorite, error) {
 	return s.updateFavoriteGroup(key, &expected, group)
 }
@@ -1703,38 +1755,4 @@ func (s *Store) SetAllCategoriesBanned(id string, banAll bool) (int64, []string,
 		return 0, nil, err
 	}
 	return newRev, next, nil
-}
-
-// UpdateConfigProxyID atomically updates a config's proxy_id and increments rev.
-// Any named proxy ID not present in user_proxies is cleared to "" inside the
-// same transaction so a concurrent proxy delete can never leave a dangling binding.
-func (s *Store) UpdateConfigProxyID(id, proxyID string) (int64, error) {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
-
-	cfg := &model.Config{ProxyID: proxyID}
-	if err := clearMissingConfigProxyTx(tx, cfg); err != nil {
-		return 0, err
-	}
-	var newRev int64
-	err = tx.QueryRow(
-		`UPDATE configs SET proxy_id = ?, updated_at = ?, rev = rev + 1 WHERE id = ? RETURNING rev`,
-		cfg.ProxyID, time.Now().Unix(), id,
-	).Scan(&newRev)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, fmt.Errorf("配置不存在：%s", id)
-	}
-	if err != nil {
-		return 0, err
-	}
-	if err := bumpConfigRevSeqTx(tx, newRev); err != nil {
-		return 0, err
-	}
-	if err := s.finishSensitiveWrite(tx.Commit()); err != nil {
-		return 0, err
-	}
-	return newRev, nil
 }

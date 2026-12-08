@@ -282,12 +282,12 @@ func (sel BackupSelection) Any() bool {
 // to SQLite.
 func InspectBackupSummary(raw []byte) (summary BackupRestoreSummary, err error) {
 	defer recoverBackupPanic("inspect", &err)
-	prep, err := parseAndValidateBackup(raw)
+	prep, err := parseAndValidateBackupMode(raw, true)
 	if err != nil {
 		return BackupRestoreSummary{}, err
 	}
 	return BackupRestoreSummary{
-		Configs:            len(prep.configs),
+		Configs:            prep.configCount,
 		Favorites:          len(prep.favorites),
 		UserProxies:        len(prep.proxies),
 		Settings:           len(prep.settingKeys),
@@ -415,10 +415,29 @@ func (s *Store) ExportBackupSelected(sel BackupSelection) (data []byte, err erro
 		CheckpointIdentityVersion:   checkpointIdentityVersion,
 		BlockedLegacyProgressOwners: sanitizeBlockedLegacyProgressOwners(blockedOwners, playbackProgress),
 	}
-	for _, fav := range favorites {
+	for i := range favorites {
+		fav := &favorites[i]
+		if len(fav.Key) > maxBackupStringLen {
+			return nil, fmt.Errorf("备份导出内容未通过恢复校验：备份字符串过长（最大 %d 字节）", maxBackupStringLen)
+		}
 		if err := budget.prepareExportChannel(fav.Channel, exportChannelContext{allowLocal: true}, 0); err != nil {
 			return nil, err
 		}
+		preBytes := channelSnapshotBytes(fav.Channel)
+		ck := fav.Channel.RecomputeKey()
+		fav.Channel[model.KeyEntryID] = ck
+		if len(fav.Channel) > maxBackupRouteKeys {
+			return nil, errors.New("备份频道字段数量超过上限")
+		}
+		if len(ck) > maxBackupStringLen {
+			return nil, fmt.Errorf("备份字符串过长（最大 %d 字节）", maxBackupStringLen)
+		}
+		if err := budget.chargeBytes(channelSnapshotBytes(fav.Channel) - preBytes); err != nil {
+			return nil, err
+		}
+	}
+	if err := validateExportedPayloadInline(&payload, sel, budget); err != nil {
+		return nil, fmt.Errorf("备份导出内容未通过恢复校验：%w", err)
 	}
 	// The config section is emitted directly from the snapshot, one row at a time.
 	var buf bytes.Buffer
@@ -443,14 +462,6 @@ func (s *Store) ExportBackupSelected(sel BackupSelection) (data []byte, err erro
 	if err := tx.Rollback(); err != nil {
 		return nil, err
 	}
-	// Export must never hand the user a file this same build refuses to restore. Run the exact
-	// import validator over the serialized bytes before returning them, so any drift between
-	// the export read path and the restore rules (a settings value the filter admits but the
-	// importer rejects, or a payload shape the token budget still does not cover) fails the
-	// export instead of producing an unrestorable backup.
-	if _, err := parseAndValidateBackup(buf.Bytes()); err != nil {
-		return nil, fmt.Errorf("备份导出内容未通过恢复校验：%w", err)
-	}
 	return buf.Bytes(), nil
 }
 
@@ -472,6 +483,7 @@ type preparedFavorite struct {
 	canonicalKey string
 	key          string
 	chJSON       string
+	channel      model.Channel
 	seq          int
 	createdAt    int64
 }
@@ -485,6 +497,9 @@ type reservedFavoriteSnapshot struct {
 }
 
 func (fav preparedFavorite) reservedSnapshot() reservedFavoriteSnapshot {
+	if fav.channel != nil {
+		return reservedFavoriteSnapshot{canonicalKey: fav.canonicalKey, channel: fav.channel}
+	}
 	ch, key := canonicalFavoriteChannel(mustDecodeChannel(fav.chJSON))
 	return reservedFavoriteSnapshot{canonicalKey: key, channel: ch}
 }
@@ -499,6 +514,7 @@ type preparedRecentlyPlay struct {
 }
 
 type preparedBackup struct {
+	configCount               int
 	configs                   []*PreparedConfigSave
 	favorites                 []preparedFavorite
 	proxies                   []model.UserProxy
@@ -522,10 +538,38 @@ type preparedBackup struct {
 	blockedLegacyProgressOwners map[string]string
 }
 
-// backupChannelBudget tracks the same decoded channel footprint on export and restore.
+// backupChannelBudget tracks the same decoded channel, record, EPG and non-channel token
+// footprint on export and restore.
 type backupChannelBudget struct {
-	count int
-	bytes int
+	count           int
+	bytes           int
+	records         int
+	epgURLs         int
+	unrelatedTokens int
+}
+
+func (b *backupChannelBudget) chargeRecords(n int) error {
+	b.records += n
+	if b.records > maxBackupRecords {
+		return fmt.Errorf("备份记录数量超过上限（最大 %d）", maxBackupRecords)
+	}
+	return nil
+}
+
+func (b *backupChannelBudget) chargeEPGURLs(n int) error {
+	b.epgURLs += n
+	if b.epgURLs > maxBackupRecords {
+		return fmt.Errorf("备份 EPG 地址数量超过上限（每个配置最多 %d，总计最多 %d）", maxBackupEPGURLs, maxBackupRecords)
+	}
+	return nil
+}
+
+func (b *backupChannelBudget) chargeUnrelatedTokens(n int) error {
+	b.unrelatedTokens += n
+	if b.unrelatedTokens > maxBackupJSONTokens {
+		return fmt.Errorf("备份 JSON 元素数量超过上限（最大 %d 个标记）", maxBackupJSONTokens)
+	}
+	return nil
 }
 
 func (b *backupChannelBudget) charge(bytesPerRecord int) error {
@@ -582,12 +626,137 @@ func (b *backupChannelBudget) prepareExportChannel(ch model.Channel, ctx exportC
 	if err := normalizeBackupChannelLogo(ch, ctx.allowLocal); err != nil {
 		return err
 	}
+	if len(ch) > maxBackupRouteKeys {
+		return errors.New("备份频道字段数量超过上限")
+	}
+	if !hasValidChannelIdentity(ch) {
+		return errors.New("缺少有效的频道流地址或标识")
+	}
+	for _, key := range []string{model.KeyURL, model.KeyFusionVideo, model.KeyFusionAudio} {
+		raw := ch[key]
+		if hasControlChars(raw) {
+			return fmt.Errorf("频道 %s 包含控制字符", key)
+		}
+		addr := strings.TrimSpace(raw)
+		if addr != "" && !isValidBackupStreamAddr(addr) &&
+			!(ctx.allowLocal && isBackupLocalMediaURL(addr)) {
+			return fmt.Errorf("频道 %s 的流地址无效", key)
+		}
+	}
 	if err := walkBackupRoutes(ch, depth, true, func(route model.Channel, depth int) error {
 		return b.prepareExportChannel(route, ctx, depth)
 	}); err != nil {
 		return err
 	}
+	if len(ch[model.KeySubChannels]) > maxBackupSubRoutesBytes {
+		return errors.New("备份备用线路长度超过上限")
+	}
 	return b.charge(channelSnapshotBytes(ch))
+}
+
+// validateExportedPayloadInline enforces the exact import-side non-config validation rules
+// and structural budgets during export without re-parsing or re-marshaling the serialized JSON.
+func validateExportedPayloadInline(payload *BackupPayload, sel BackupSelection, budget *backupChannelBudget) error {
+	if sel.UserProxies {
+		seenProxyIDs := make(map[string]struct{}, len(payload.UserProxies))
+		for i, p := range payload.UserProxies {
+			if len(p.ID) > maxBackupStringLen || len(p.Name) > maxBackupStringLen ||
+				len(p.Type) > maxBackupStringLen || len(p.Host) > maxBackupStringLen ||
+				len(p.Port) > maxBackupStringLen || len(p.Username) > maxBackupStringLen ||
+				len(p.Password) > maxBackupStringLen {
+				return fmt.Errorf("备份字符串过长（最大 %d 字节）", maxBackupStringLen)
+			}
+			id := strings.TrimSpace(p.ID)
+			if id != "" {
+				if _, dup := seenProxyIDs[id]; dup {
+					return fmt.Errorf("备份代理 userProxies[%d] 存在重复 ID", i)
+				}
+				seenProxyIDs[id] = struct{}{}
+			}
+			p.Type = strings.ToUpper(strings.TrimSpace(p.Type))
+			switch p.Type {
+			case "HTTP", "HTTPS", "SOCKS5", "SOCKS5H":
+			default:
+				return fmt.Errorf("备份代理 userProxies[%d] 类型无效", i)
+			}
+			host, err := validateUserProxyHost(p.Host)
+			if err != nil {
+				return fmt.Errorf("备份代理 userProxies[%d] 主机地址无效：%w", i, err)
+			}
+			p.Host = host
+			port, err := validateUserProxyPort(p.Port)
+			if err != nil {
+				return fmt.Errorf("备份代理 userProxies[%d] 端口无效", i)
+			}
+			p.Port = port
+			if err := validateUserProxyURL(p); err != nil {
+				return fmt.Errorf("备份代理 userProxies[%d] 地址无效：%w", i, err)
+			}
+		}
+	}
+	if sel.Settings {
+		if len(payload.Settings) > maxBackupSettings {
+			return fmt.Errorf("备份设置数量超过上限（最大 %d）", maxBackupSettings)
+		}
+		for k, v := range payload.Settings {
+			if len(k) > maxBackupSettingKeyLen {
+				return fmt.Errorf("备份设置的键名过长（最大 %d 字节）", maxBackupSettingKeyLen)
+			}
+			if len(v) > maxBackupSettingValueLen {
+				return fmt.Errorf("备份设置的值过大（最大 %d 字节）", maxBackupSettingValueLen)
+			}
+			if hasControlChars(k) {
+				return errors.New("备份设置的键名包含控制字符")
+			}
+			if err := validateBackupSetting(k, v); err != nil {
+				return err
+			}
+		}
+	}
+	for i, cal := range payload.FusionCalibrations {
+		if strings.TrimSpace(cal.ChannelKey) == "" {
+			return fmt.Errorf("备份音画校准 fusionCalibrations[%d] 缺少频道键", i)
+		}
+		if len(cal.ChannelKey) > maxBackupStringLen {
+			return fmt.Errorf("备份字符串过长（最大 %d 字节）", maxBackupStringLen)
+		}
+	}
+	for i, prog := range payload.PlaybackProgress {
+		if strings.TrimSpace(prog.ID) == "" {
+			return fmt.Errorf("备份播放进度 playbackProgress[%d] 缺少标识 ID", i)
+		}
+		if len(prog.ID) > maxBackupStringLen || len(prog.Kind) > maxBackupStringLen {
+			return fmt.Errorf("备份字符串过长（最大 %d 字节）", maxBackupStringLen)
+		}
+	}
+	if len(payload.BlockedLegacyProgressOwners) > maxBackupBlockedProgressOwners {
+		return fmt.Errorf("备份遗留进度归属数量超过上限（最大 %d）", maxBackupBlockedProgressOwners)
+	}
+	for i, b := range payload.BrowserBookmarks {
+		if hasControlChars(b.RecordID) {
+			return fmt.Errorf("备份网页书签 browserBookmarks[%d] 的 ID 包含控制字符", i)
+		}
+		if len(b.RecordID) > maxBackupStringLen || len(b.Title) > maxBackupStringLen ||
+			len(b.URL) > maxBackupStringLen || len(b.IconURL) > maxBackupStringLen {
+			return fmt.Errorf("备份字符串过长（最大 %d 字节）", maxBackupStringLen)
+		}
+		if _, err := model.ValidateBookmarkURL(b.URL); err != nil {
+			return fmt.Errorf("备份网页书签 browserBookmarks[%d] 地址无效", i)
+		}
+		if math.IsNaN(b.Position) || math.IsInf(b.Position, 0) {
+			return fmt.Errorf("备份网页书签 browserBookmarks[%d] 位置无效：%v", i, b.Position)
+		}
+	}
+	nonConfigRecords := len(payload.Settings) + len(payload.Favorites) + len(payload.UserProxies) +
+		len(payload.FusionCalibrations) + len(payload.RecentlyPlayed) + len(payload.PlaybackProgress) +
+		len(payload.BrowserBookmarks) + len(payload.BlockedLegacyProgressOwners)
+	if err := budget.chargeRecords(nonConfigRecords); err != nil {
+		return err
+	}
+	nonConfigTokens := 28 + 2*len(payload.Settings) + 8*len(payload.Favorites) + 18*len(payload.UserProxies) +
+		8*len(payload.FusionCalibrations) + 10*len(payload.RecentlyPlayed) + 10*len(payload.PlaybackProgress) +
+		16*len(payload.BrowserBookmarks) + 2*len(payload.BlockedLegacyProgressOwners)
+	return budget.chargeUnrelatedTokens(nonConfigTokens)
 }
 
 // stripBackupControls removes Unicode control characters from a single-line
@@ -1170,43 +1339,60 @@ func (s *Store) ImportBackupSelected(raw []byte, mode BackupRestoreMode, sel Bac
 	}
 
 	legacyFavorites := false
-	if sel.Favorites {
-		// Reserve every incoming favorite address before any relocation: moving an existing legacy
-		// occupant onto a key a later row of this same merge writes would destroy one record. The
-		// snapshot each address will receive is kept too, so a displaced occupant that is identical
-		// to that snapshot is recognized as the same favorite rather than rehomed twice.
-		reservedFavoriteKeys := make(map[string]struct{}, len(prep.favorites))
-		incomingFavoritesAt := make(map[string]reservedFavoriteSnapshot, len(prep.favorites))
-		for _, fav := range prep.favorites {
-			reservedFavoriteKeys[fav.key] = struct{}{}
-			incomingFavoritesAt[fav.key] = fav.reservedSnapshot()
+	if sel.Favorites && len(prep.favorites) > 0 {
+		upsertFavStmt, err := tx.Prepare(
+			`INSERT INTO favorites (key, channel_json, seq, created_at) VALUES (?, ?, ?, ?)
+			 ON CONFLICT(key) DO UPDATE SET
+				channel_json=excluded.channel_json,
+				seq=excluded.seq,
+				created_at=excluded.created_at`,
+		)
+		if err != nil {
+			return BackupRestoreSummary{}, fmt.Errorf("prepare favorite upsert: %w", err)
 		}
-		for _, fav := range prep.favorites {
-			legacyFavorites = legacyFavorites || fav.key != fav.canonicalKey
-			if mode == BackupRestoreMerge {
-				// A target store upgraded from an older build can still hold a legacy favorite
-				// (stored under a key its snapshot no longer recomputes to) in the slot this
-				// incoming favorite wants. Relocate that distinct record first so the upsert
-				// below cannot silently destroy it.
+		defer upsertFavStmt.Close()
+
+		if mode == BackupRestoreMerge {
+			// Reserve every incoming favorite address before any relocation: moving an existing legacy
+			// occupant onto a key a later row of this same merge writes would destroy one record.
+			// Reuse prepared statements and each incoming favorite's pre-canonicalized snapshot.
+			stmts, err := prepareFavoriteMergeStmtsTx(tx)
+			if err != nil {
+				return BackupRestoreSummary{}, fmt.Errorf("prepare favorite merge: %w", err)
+			}
+			defer stmts.close()
+
+			snapshots := make([]reservedFavoriteSnapshot, len(prep.favorites))
+			reservedFavoriteKeys := make(map[string]struct{}, len(prep.favorites))
+			incomingFavoritesAt := make(map[string]reservedFavoriteSnapshot, len(prep.favorites))
+			for i, fav := range prep.favorites {
+				snap := fav.reservedSnapshot()
+				snapshots[i] = snap
+				reservedFavoriteKeys[fav.key] = struct{}{}
+				incomingFavoritesAt[fav.key] = snap
+			}
+			for i, fav := range prep.favorites {
+				snap := snapshots[i]
+				legacyFavorites = legacyFavorites || fav.key != fav.canonicalKey
 				delete(reservedFavoriteKeys, fav.key)
 				delete(incomingFavoritesAt, fav.key)
-				relocated, err := preserveFavoriteLegacyOccupantTx(tx, &fav, reservedFavoriteKeys, incomingFavoritesAt)
+				relocated, err := preserveFavoriteLegacyOccupantTx(tx, stmts, &fav, snap, reservedFavoriteKeys, incomingFavoritesAt)
 				reservedFavoriteKeys[fav.key] = struct{}{}
-				incomingFavoritesAt[fav.key] = fav.reservedSnapshot()
+				incomingFavoritesAt[fav.key] = snap
 				if err != nil {
 					return BackupRestoreSummary{}, fmt.Errorf("import favorite: %w", err)
 				}
 				legacyFavorites = legacyFavorites || relocated
+				if _, err := upsertFavStmt.Exec(fav.key, fav.chJSON, fav.seq, fav.createdAt); err != nil {
+					return BackupRestoreSummary{}, fmt.Errorf("import favorite: %w", err)
+				}
 			}
-			if _, err := tx.Exec(
-				`INSERT INTO favorites (key, channel_json, seq, created_at) VALUES (?, ?, ?, ?)
-				 ON CONFLICT(key) DO UPDATE SET
-					channel_json=excluded.channel_json,
-					seq=excluded.seq,
-					created_at=excluded.created_at`,
-				fav.key, fav.chJSON, fav.seq, fav.createdAt,
-			); err != nil {
-				return BackupRestoreSummary{}, fmt.Errorf("import favorite: %w", err)
+		} else {
+			for _, fav := range prep.favorites {
+				legacyFavorites = legacyFavorites || fav.key != fav.canonicalKey
+				if _, err := upsertFavStmt.Exec(fav.key, fav.chJSON, fav.seq, fav.createdAt); err != nil {
+					return BackupRestoreSummary{}, fmt.Errorf("import favorite: %w", err)
+				}
 			}
 		}
 	}
@@ -1358,31 +1544,15 @@ func (s *Store) ImportBackupSelected(raw []byte, mode BackupRestoreMode, sel Bac
 			}
 			if mergeProgressResolution {
 				incomingProgress = prep.incomingProgress
-				involved := make(map[string]struct{}, len(prep.playbackProgress)*2)
-				for _, prog := range prep.playbackProgress {
-					involved[prog.ID] = struct{}{}
-					if target, ok := incomingProgress.moves[prog.ID]; ok {
-						involved[target] = struct{}{}
-					}
-				}
-				// Also include every destination-owned legacy relocation target reachable from an
-				// involved address, to closure: a legacy row's canonical address may itself hold a
-				// destination legacy row that has to move first. The planner must see that row (and
-				// any local checkpoint blocking it) before it can decide whether the first move is
-				// allowed. The seen-set doubles as the cycle guard.
-				for changed := true; changed; {
-					changed = false
-					for id := range involved {
-						target, ok := progressLegacyTarget(destinationProgressScan, blockedLegacyOwners, id)
-						if !ok {
-							continue
-						}
-						if _, seen := involved[target]; !seen {
-							involved[target] = struct{}{}
-							changed = true
-						}
-					}
-				}
+				involved := expandInvolvedProgressIDs(prep.playbackProgress,
+					func(id string) (string, bool) {
+						t, ok := incomingProgress.moves[id]
+						return t, ok && t != "" && t != id
+					},
+					func(id string) (string, bool) {
+						return progressLegacyTarget(destinationProgressScan, blockedLegacyOwners, id)
+					},
+				)
 				destinationProgressRows, err = readPlaybackProgressRowsTx(tx, involved)
 				if err != nil {
 					return BackupRestoreSummary{}, fmt.Errorf("read destination playback progress: %w", err)
@@ -1406,51 +1576,17 @@ func (s *Store) ImportBackupSelected(raw []byte, mode BackupRestoreMode, sel Bac
 			plan := planProgressRestoreMerge(
 				prep.playbackProgress, incomingProgress, destinationProgressScan, blockedLegacyOwners, destinationProgressRows,
 			)
-			for _, id := range plan.deletes {
-				if _, err := tx.Exec(`DELETE FROM playback_progress WHERE id = ?`, id); err != nil {
-					return BackupRestoreSummary{}, fmt.Errorf("drop superseded legacy playback progress: %w", err)
-				}
-			}
-			for _, reloc := range plan.relocations {
-				if _, err := tx.Exec(
-					`INSERT INTO playback_progress (id, kind, position_sec, duration_sec, updated_at)
-					 VALUES (?, ?, ?, ?, ?)
-					 ON CONFLICT(id) DO UPDATE SET
-						kind=excluded.kind,
-						position_sec=excluded.position_sec,
-						duration_sec=excluded.duration_sec,
-						updated_at=excluded.updated_at
-					 WHERE excluded.updated_at > playback_progress.updated_at`,
-					reloc.target, reloc.row.kind, reloc.row.position, reloc.row.duration, reloc.row.updatedAt,
-				); err != nil {
-					return BackupRestoreSummary{}, fmt.Errorf("relocate destination legacy playback progress: %w", err)
-				}
+			if err := applyProgressRelocationBatchTx(tx, plan.deletes, plan.relocations); err != nil {
+				return BackupRestoreSummary{}, err
 			}
 			for _, row := range plan.rows {
 				if row.skip {
 					continue
 				}
-				result, err := tx.Exec(
-					`INSERT INTO playback_progress (id, kind, position_sec, duration_sec, updated_at)
-					 VALUES (?, ?, ?, ?, ?)
-					 ON CONFLICT(id) DO UPDATE SET
-						kind=excluded.kind,
-						position_sec=excluded.position_sec,
-						duration_sec=excluded.duration_sec,
-						updated_at=excluded.updated_at
-					 WHERE excluded.updated_at > playback_progress.updated_at`,
-					row.target, row.prog.Kind, row.prog.PositionSec, row.prog.DurationSec, row.prog.UpdatedAt.Unix(),
-				)
+				affected, err := upsertPlaybackProgressRowTx(tx, row.target, row.prog, false)
 				if err != nil {
-					return BackupRestoreSummary{}, fmt.Errorf("import playback progress: %w", err)
+					return BackupRestoreSummary{}, err
 				}
-				affected, err := result.RowsAffected()
-				if err != nil {
-					return BackupRestoreSummary{}, fmt.Errorf("import playback progress: %w", err)
-				}
-				// Ownership carried by the backup describes an incoming row at its own legacy
-				// address. A row that moved to its canonical target already realized that ownership,
-				// so only a row that stayed and won may keep it.
 				if affected > 0 && row.target == row.prog.ID {
 					wonProgress[row.prog.ID] = struct{}{}
 				}
@@ -1472,12 +1608,6 @@ func (s *Store) ImportBackupSelected(raw []byte, mode BackupRestoreMode, sel Bac
 			}
 		} else {
 			ownersChanged := false
-			// Both sides can carry retained legacy ownership: the destination from an earlier
-			// blocked merge, the backup from exporting such a row. Plan every relocation together
-			// against the pre-write snapshot, because one side's target may be the other side's
-			// legacy row. The plan also hands back the incoming rows that must merge at a canonical
-			// address instead of being written at their legacy ID, so a replay never recreates the
-			// legacy copy of an already-relocated checkpoint.
 			redirects := make(map[string]string)
 			if mode == BackupRestoreMerge && len(prep.playbackProgress) > 0 &&
 				(len(blockedLegacyOwners) > 0 || len(prep.blockedLegacyProgressOwners) > 0) {
@@ -1485,67 +1615,28 @@ func (s *Store) ImportBackupSelected(raw []byte, mode BackupRestoreMode, sel Bac
 				if err != nil {
 					return BackupRestoreSummary{}, err
 				}
-				for _, id := range plan.deletes {
-					if _, err := tx.Exec(`DELETE FROM playback_progress WHERE id = ?`, id); err != nil {
-						return BackupRestoreSummary{}, fmt.Errorf("drop superseded legacy playback progress: %w", err)
-					}
-				}
-				for _, reloc := range plan.relocations {
-					if _, err := tx.Exec(
-						`INSERT INTO playback_progress (id, kind, position_sec, duration_sec, updated_at)
-						 VALUES (?, ?, ?, ?, ?)
-						 ON CONFLICT(id) DO UPDATE SET
-							kind=excluded.kind,
-							position_sec=excluded.position_sec,
-							duration_sec=excluded.duration_sec,
-							updated_at=excluded.updated_at
-						 WHERE excluded.updated_at > playback_progress.updated_at`,
-						reloc.target, reloc.row.kind, reloc.row.position, reloc.row.duration, reloc.row.updatedAt,
-					); err != nil {
-						return BackupRestoreSummary{}, fmt.Errorf("relocate destination legacy playback progress: %w", err)
-					}
+				if err := applyProgressRelocationBatchTx(tx, plan.deletes, plan.relocations); err != nil {
+					return BackupRestoreSummary{}, err
 				}
 				redirects = plan.redirects
 				ownersChanged = plan.ownersChanged
 			}
 			for _, prog := range prep.playbackProgress {
-				// A current backup, or a replace restore whose destination table was just cleared,
-				// keeps the ordinary upsert (replace always overwrites; merge keeps the newer row).
 				targetID := prog.ID
 				if target, redirected := redirects[prog.ID]; redirected {
 					targetID = target
 				}
-				result, err := tx.Exec(
-					`INSERT INTO playback_progress (id, kind, position_sec, duration_sec, updated_at)
-					 VALUES (?, ?, ?, ?, ?)
-					 ON CONFLICT(id) DO UPDATE SET
-						kind=excluded.kind,
-						position_sec=excluded.position_sec,
-						duration_sec=excluded.duration_sec,
-						updated_at=excluded.updated_at
-					 WHERE excluded.updated_at > playback_progress.updated_at OR ?`,
-					targetID, prog.Kind, prog.PositionSec, prog.DurationSec, prog.UpdatedAt.Unix(),
-					mode == BackupRestoreReplace,
-				)
+				affected, err := upsertPlaybackProgressRowTx(tx, targetID, prog, mode == BackupRestoreReplace)
 				if err != nil {
-					return BackupRestoreSummary{}, fmt.Errorf("import playback progress: %w", err)
+					return BackupRestoreSummary{}, err
 				}
-				if mode != BackupRestoreMerge {
-					continue
-				}
-				affected, err := result.RowsAffected()
-				if err != nil {
-					return BackupRestoreSummary{}, fmt.Errorf("import playback progress: %w", err)
-				}
-				if affected == 0 {
+				if mode != BackupRestoreMerge || affected == 0 {
 					continue
 				}
 				if _, redirected := redirects[prog.ID]; redirected {
 					continue
 				}
 				wonProgress[prog.ID] = struct{}{}
-				// Only an actual row replacement retires the legacy ownership. A newer destination
-				// row keeps both its data and the recorded owner that describes it.
 				if _, retained := blockedLegacyOwners[prog.ID]; retained {
 					delete(blockedLegacyOwners, prog.ID)
 					ownersChanged = true
@@ -2029,21 +2120,107 @@ func planProgressRestoreMerge(
 	}
 	for id := range displaced {
 		delete(plan.retainLegacyOwners, id)
-		plan.deletes = append(plan.deletes, id)
-		plan.relocations = append(plan.relocations, progressRelocation{
+	}
+	plan.deletes, plan.relocations = buildProgressRelocationBatch(displaced, destLegacyTarget, rows)
+	return plan
+}
+
+// expandInvolvedProgressIDs returns the transitive closure of checkpoint IDs starting from
+// progress and following every edge function in follow, using the seen-set as a cycle guard.
+func expandInvolvedProgressIDs(progress []model.PlaybackProgress, follow ...func(string) (string, bool)) map[string]struct{} {
+	involved := make(map[string]struct{}, len(progress)*2)
+	for _, prog := range progress {
+		involved[prog.ID] = struct{}{}
+	}
+	for changed := true; changed; {
+		changed = false
+		for id := range involved {
+			for _, fn := range follow {
+				target, ok := fn(id)
+				if !ok || target == "" || target == id {
+					continue
+				}
+				if _, seen := involved[target]; !seen {
+					involved[target] = struct{}{}
+					changed = true
+				}
+			}
+		}
+	}
+	return involved
+}
+
+// buildProgressRelocationBatch converts a set of displaced legacy progress IDs into sorted
+// delete and relocation lists so pre-v2 and current-generation merges execute deterministically.
+func buildProgressRelocationBatch(
+	displaced map[string]struct{},
+	targets map[string]string,
+	rows map[string]progressRowValue,
+) ([]string, []progressRelocation) {
+	if len(displaced) == 0 {
+		return nil, nil
+	}
+	deletes := make([]string, 0, len(displaced))
+	relocations := make([]progressRelocation, 0, len(displaced))
+	for id := range displaced {
+		deletes = append(deletes, id)
+		relocations = append(relocations, progressRelocation{
 			source: id,
-			target: destLegacyTarget[id],
+			target: targets[id],
 			row:    rows[id],
 		})
 	}
-	slices.Sort(plan.deletes)
-	slices.SortFunc(plan.relocations, func(a, b progressRelocation) int {
-		if c := cmp.Compare(a.target, b.target); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.source, b.source)
+	slices.Sort(deletes)
+	slices.SortFunc(relocations, func(a, b progressRelocation) int {
+		return cmp.Or(cmp.Compare(a.target, b.target), cmp.Compare(a.source, b.source))
 	})
-	return plan
+	return deletes, relocations
+}
+
+func applyProgressRelocationBatchTx(tx *sql.Tx, deletes []string, relocations []progressRelocation) error {
+	for _, id := range deletes {
+		if _, err := tx.Exec(`DELETE FROM playback_progress WHERE id = ?`, id); err != nil {
+			return fmt.Errorf("drop superseded legacy playback progress: %w", err)
+		}
+	}
+	for _, reloc := range relocations {
+		if _, err := tx.Exec(
+			`INSERT INTO playback_progress (id, kind, position_sec, duration_sec, updated_at)
+			 VALUES (?, ?, ?, ?, ?)
+			 ON CONFLICT(id) DO UPDATE SET
+				kind=excluded.kind,
+				position_sec=excluded.position_sec,
+				duration_sec=excluded.duration_sec,
+				updated_at=excluded.updated_at
+			 WHERE excluded.updated_at > playback_progress.updated_at`,
+			reloc.target, reloc.row.kind, reloc.row.position, reloc.row.duration, reloc.row.updatedAt,
+		); err != nil {
+			return fmt.Errorf("relocate destination legacy playback progress: %w", err)
+		}
+	}
+	return nil
+}
+
+func upsertPlaybackProgressRowTx(tx *sql.Tx, targetID string, prog model.PlaybackProgress, forceOverwrite bool) (int64, error) {
+	result, err := tx.Exec(
+		`INSERT INTO playback_progress (id, kind, position_sec, duration_sec, updated_at)
+		 VALUES (?, ?, ?, ?, ?)
+		 ON CONFLICT(id) DO UPDATE SET
+			kind=excluded.kind,
+			position_sec=excluded.position_sec,
+			duration_sec=excluded.duration_sec,
+			updated_at=excluded.updated_at
+		 WHERE excluded.updated_at > playback_progress.updated_at OR ?`,
+		targetID, prog.Kind, prog.PositionSec, prog.DurationSec, prog.UpdatedAt.Unix(), forceOverwrite,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("import playback progress: %w", err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("import playback progress: %w", err)
+	}
+	return affected, nil
 }
 
 // progressLegacyTarget returns the canonical current ID when either a persisted blocked-relocation
@@ -2292,33 +2469,16 @@ func planCurrentProgressMerge(
 
 	// Snapshot every address this merge can read or write: the incoming rows plus every chain
 	// reachable through either ownership map. The seen-set doubles as the cycle guard.
-	involved := make(map[string]struct{}, len(progress)*2)
-	for _, prog := range progress {
-		involved[prog.ID] = struct{}{}
-	}
-	followOwnership := func(owners map[string]string) {
-		for changed := true; changed; {
-			changed = false
-			for id := range involved {
-				target, ok := owners[id]
-				if !ok || target == "" || target == id {
-					continue
-				}
-				if _, seen := involved[target]; !seen {
-					involved[target] = struct{}{}
-					changed = true
-				}
-			}
-		}
-	}
-	// Either map can feed the other: an incoming edge can reach a destination chain and vice
-	// versa, so the closure only ends once both maps stop growing the set.
-	for changed := true; changed; {
-		before := len(involved)
-		followOwnership(destOwners)
-		followOwnership(incomingOwners)
-		changed = len(involved) != before
-	}
+	involved := expandInvolvedProgressIDs(progress,
+		func(id string) (string, bool) {
+			t, ok := destOwners[id]
+			return t, ok && t != "" && t != id
+		},
+		func(id string) (string, bool) {
+			t, ok := incomingOwners[id]
+			return t, ok && t != "" && t != id
+		},
+	)
 	rows, err := readPlaybackProgressRowsTx(tx, involved)
 	if err != nil {
 		return currentProgressMergePlan{}, err
@@ -2603,13 +2763,8 @@ func planCurrentProgressMerge(
 		}
 	}
 
+	plan.deletes, plan.relocations = buildProgressRelocationBatch(executedDest, destMove, rows)
 	for id := range executedDest {
-		plan.deletes = append(plan.deletes, id)
-		plan.relocations = append(plan.relocations, progressRelocation{
-			source: id,
-			target: destMove[id],
-			row:    rows[id],
-		})
 		delete(destOwners, id)
 		plan.ownersChanged = true
 	}
@@ -2625,13 +2780,6 @@ func planCurrentProgressMerge(
 		delete(destOwners, id)
 		plan.ownersChanged = true
 	}
-	slices.Sort(plan.deletes)
-	slices.SortFunc(plan.relocations, func(a, b progressRelocation) int {
-		if c := cmp.Compare(a.target, b.target); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.source, b.source)
-	})
 	return plan, nil
 }
 
@@ -2715,12 +2863,37 @@ func savePrunedAcyclicBlockedLegacyProgressOwnersTx(tx *sql.Tx, owners map[strin
 // and incomingAt names the canonical snapshot each of those addresses will receive. A displaced
 // occupant identical to the snapshot reserved for its recomputed key is the same favorite the
 // merge is about to restore, so it is dropped instead of being rehomed as a duplicate.
-func preserveFavoriteLegacyOccupantTx(tx *sql.Tx, fav *preparedFavorite, reserved map[string]struct{}, incomingAt map[string]reservedFavoriteSnapshot) (bool, error) {
+type favoriteMergeStmts struct {
+	selectOccupant    *sql.Stmt
+	selectLegacyRange *sql.Stmt
+}
+
+func prepareFavoriteMergeStmtsTx(tx *sql.Tx) (*favoriteMergeStmts, error) {
+	occ, err := tx.Prepare(`SELECT channel_json, seq, created_at FROM favorites WHERE key = ?`)
+	if err != nil {
+		return nil, err
+	}
+	rng, err := tx.Prepare(`SELECT key, channel_json FROM favorites WHERE key >= ? AND key < ?`)
+	if err != nil {
+		_ = occ.Close()
+		return nil, err
+	}
+	return &favoriteMergeStmts{selectOccupant: occ, selectLegacyRange: rng}, nil
+}
+
+func (s *favoriteMergeStmts) close() {
+	if s == nil {
+		return
+	}
+	_ = s.selectOccupant.Close()
+	_ = s.selectLegacyRange.Close()
+}
+
+func preserveFavoriteLegacyOccupantTx(tx *sql.Tx, stmts *favoriteMergeStmts, fav *preparedFavorite, incomingSnap reservedFavoriteSnapshot, reserved map[string]struct{}, incomingAt map[string]reservedFavoriteSnapshot) (bool, error) {
 	var chJSON string
 	var seq int
 	var createdAt int64
-	err := tx.QueryRow(`SELECT channel_json, seq, created_at FROM favorites WHERE key = ?`, fav.key).
-		Scan(&chJSON, &seq, &createdAt)
+	err := stmts.selectOccupant.QueryRow(fav.key).Scan(&chJSON, &seq, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -2737,19 +2910,13 @@ func preserveFavoriteLegacyOccupantTx(tx *sql.Tx, fav *preparedFavorite, reserve
 		return false, nil
 	}
 	if storedKey == fav.canonicalKey {
-		// A matching canonical key alone is not proof that two snapshots are identical. Only
-		// an identical canonicalized snapshot may dedupe. A distinct snapshot stored at the
-		// canonical key itself is the same favorite's row and the merge upsert refreshes it;
-		// a distinct snapshot stored under a legacy key is a separate record that the upsert
-		// would silently destroy, so the incoming row is rehomed instead.
-		incomingCh, incomingKey := canonicalFavoriteChannel(mustDecodeChannel(fav.chJSON))
-		if incomingKey == storedKey && favoriteChannelsEqual(incomingCh, storedCh) {
+		if incomingSnap.canonicalKey == storedKey && favoriteChannelsEqual(incomingSnap.channel, storedCh) {
 			return false, nil
 		}
 		if storedKey == fav.key {
 			return false, nil
 		}
-		target, err := freshLegacyFavoriteKeyTx(tx, fav, reserved)
+		target, err := freshLegacyFavoriteKeyTx(stmts, fav, incomingSnap, reserved)
 		if err != nil {
 			return false, err
 		}
@@ -2757,10 +2924,7 @@ func preserveFavoriteLegacyOccupantTx(tx *sql.Tx, fav *preparedFavorite, reserve
 		return true, nil
 	}
 	if storedKey == fav.key {
-		// The occupant is canonical under the key the incoming row arrived with, and it is a
-		// different favorite. Never overwrite it: rehome the incoming legacy row under a key no
-		// canonical incoming favorite can claim, so every distinct record survives the merge.
-		target, err := freshLegacyFavoriteKeyTx(tx, fav, reserved)
+		target, err := freshLegacyFavoriteKeyTx(stmts, fav, incomingSnap, reserved)
 		if err != nil {
 			return false, err
 		}
@@ -2804,23 +2968,9 @@ func preserveFavoriteLegacyOccupantTx(tx *sql.Tx, fav *preparedFavorite, reserve
 	if target == "" {
 		// The current key is unavailable. Preserve the legacy record under a deterministic
 		// collision-free key that the next startup migration will leave alone.
-		for n := 0; ; n++ {
-			candidate := fmt.Sprintf("%s#legacy:%d", storedKey, n)
-			if candidate == fav.key {
-				continue
-			}
-			if _, taken := reserved[candidate]; taken {
-				continue
-			}
-			var one int
-			probeErr := tx.QueryRow(`SELECT 1 FROM favorites WHERE key = ?`, candidate).Scan(&one)
-			if errors.Is(probeErr, sql.ErrNoRows) {
-				target = candidate
-				break
-			}
-			if probeErr != nil {
-				return false, probeErr
-			}
+		target, err = nextFreeLegacyFavoriteSlotTx(tx, storedKey, fav.key, reserved)
+		if err != nil {
+			return false, err
 		}
 	}
 	if _, err := tx.Exec(
@@ -2835,34 +2985,80 @@ func preserveFavoriteLegacyOccupantTx(tx *sql.Tx, fav *preparedFavorite, reserve
 	return true, nil
 }
 
+// nextFreeLegacyFavoriteSlotTx finds the lowest unused "<base>#legacy:N" key via an indexed
+// primary-key range scan over [base+"#legacy:", base+"#legacy;").
+func nextFreeLegacyFavoriteSlotTx(tx *sql.Tx, base, excludeKey string, reserved map[string]struct{}) (string, error) {
+	prefix := base + "#legacy:"
+	upper := base + "#legacy;"
+	rows, err := tx.Query(`SELECT key FROM favorites WHERE key >= ? AND key < ?`, prefix, upper)
+	if err != nil {
+		return "", err
+	}
+	var occupied map[string]struct{}
+	for rows.Next() {
+		var k string
+		if err := rows.Scan(&k); err != nil {
+			_ = rows.Close()
+			return "", err
+		}
+		if occupied == nil {
+			occupied = make(map[string]struct{})
+		}
+		occupied[k] = struct{}{}
+	}
+	if err := rows.Close(); err != nil {
+		return "", err
+	}
+	if err := rows.Err(); err != nil {
+		return "", err
+	}
+	for n := 0; ; n++ {
+		candidate := prefix + strconv.Itoa(n)
+		if candidate == excludeKey {
+			continue
+		}
+		if _, taken := reserved[candidate]; taken {
+			continue
+		}
+		if _, taken := occupied[candidate]; !taken {
+			return candidate, nil
+		}
+	}
+}
+
 // freshLegacyFavoriteKeyTx returns a deterministic key that is free in favorites and cannot
 // collide with a canonical key: canonical favorites never end in "#legacy:N". The incoming
 // legacy row keeps its own snapshot; only its address changes. A slot already holding an
 // identical canonicalized snapshot is reused even when a lower-numbered slot is free, so a
 // repeated merge updates that row instead of duplicating it around the hole. reserved names the
 // addresses other incoming favorites of the same merge still have to write and is never reused.
-func freshLegacyFavoriteKeyTx(tx *sql.Tx, fav *preparedFavorite, reserved map[string]struct{}) (string, error) {
+//
+// Uses an indexed primary-key range query WHERE key >= base+"#legacy:" AND key < base+"#legacy;"
+// (':' + 1 == ';' in ASCII/BINARY collation) instead of scanning the entire favorites table.
+func freshLegacyFavoriteKeyTx(stmts *favoriteMergeStmts, fav *preparedFavorite, incomingSnap reservedFavoriteSnapshot, reserved map[string]struct{}) (string, error) {
 	base := fav.canonicalKey
 	if base == "" {
 		base = fav.key
 	}
-	incomingCh, incomingKey := canonicalFavoriteChannel(mustDecodeChannel(fav.chJSON))
 	prefix := base + "#legacy:"
-	rows, err := tx.Query(`SELECT key, channel_json FROM favorites`)
+	upper := base + "#legacy;"
+	rows, err := stmts.selectLegacyRange.Query(prefix, upper)
 	if err != nil {
 		return "", err
 	}
 	bestKey, bestSlot := "", 0
+	var occupied map[string]struct{}
 	for rows.Next() {
 		var key, chJSON string
 		if err := rows.Scan(&key, &chJSON); err != nil {
 			_ = rows.Close()
 			return "", err
 		}
-		if !strings.HasPrefix(key, prefix) {
-			continue
+		if occupied == nil {
+			occupied = make(map[string]struct{})
 		}
-		slot, convErr := strconv.Atoi(strings.TrimPrefix(key, prefix))
+		occupied[key] = struct{}{}
+		slot, convErr := strconv.Atoi(key[len(prefix):])
 		if convErr != nil {
 			continue
 		}
@@ -2870,7 +3066,7 @@ func freshLegacyFavoriteKeyTx(tx *sql.Tx, fav *preparedFavorite, reserved map[st
 			continue
 		}
 		occupantCh, occupantKey := canonicalFavoriteChannel(mustDecodeChannel(chJSON))
-		if occupantKey != "" && occupantKey == incomingKey && favoriteChannelsEqual(occupantCh, incomingCh) {
+		if occupantKey != "" && occupantKey == incomingSnap.canonicalKey && favoriteChannelsEqual(occupantCh, incomingSnap.channel) {
 			if bestKey == "" || slot < bestSlot {
 				bestKey, bestSlot = key, slot
 			}
@@ -2886,20 +3082,15 @@ func freshLegacyFavoriteKeyTx(tx *sql.Tx, fav *preparedFavorite, reserved map[st
 		return bestKey, nil
 	}
 	for n := 0; ; n++ {
-		target := fmt.Sprintf("%s#legacy:%d", base, n)
+		target := prefix + strconv.Itoa(n)
 		if target == fav.key {
 			continue
 		}
 		if _, taken := reserved[target]; taken {
 			continue
 		}
-		var one int
-		err := tx.QueryRow(`SELECT 1 FROM favorites WHERE key = ?`, target).Scan(&one)
-		if errors.Is(err, sql.ErrNoRows) {
+		if _, taken := occupied[target]; !taken {
 			return target, nil
-		}
-		if err != nil {
-			return "", err
 		}
 	}
 }
@@ -2915,22 +3106,10 @@ func mustDecodeChannel(chJSON string) model.Channel {
 // scrubRestoredProxySelectionTx applies the normal UI-state write policy
 // after the restore has written both its settings and the proxy catalogue.
 func scrubRestoredProxySelectionTx(tx *sql.Tx) (bool, error) {
-	var raw string
-	err := tx.QueryRow(`SELECT v FROM kv_settings WHERE k = ?`, uiStateSettingKey).Scan(&raw)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	updated, err := sanitizeProxyInUIStateTx(tx, raw)
-	if err != nil || updated == raw {
-		return false, err
-	}
-	if _, err := tx.Exec(`UPDATE kv_settings SET v = ? WHERE k = ?`, updated, uiStateSettingKey); err != nil {
-		return false, err
-	}
-	return true, nil
+	return rewritePersistedUIStateTx(tx, "", func(raw string) (string, bool, error) {
+		updated, err := sanitizeProxyInUIStateTx(tx, raw)
+		return updated, err == nil && updated != raw, err
+	})
 }
 
 // userProxyIDsTx returns the set of user_proxies IDs that exist inside the caller's transaction.
@@ -3006,7 +3185,11 @@ func (p *preparedBackup) scrubDanglingProxyReferences(keep func(string) bool) {
 	}
 	for i := range p.favorites {
 		fav := &p.favorites[i]
-		fav.chJSON, _ = scrubBackupChannelJSON(fav.chJSON, keep)
+		var changed bool
+		fav.chJSON, changed = scrubBackupChannelJSON(fav.chJSON, keep)
+		if changed {
+			fav.channel = nil
+		}
 	}
 	for i := range p.recentlyPlayed {
 		rec := &p.recentlyPlayed[i]
@@ -4124,7 +4307,7 @@ func validateBackupProxyAddr(raw string) error {
 	if u.User != nil {
 		return errors.New("备份设置 customProxyAddr 不能包含用户名或口令")
 	}
-	if _, err := validateCanonicalUserProxyHost(u.Hostname()); err != nil {
+	if _, err := validateUserProxyHost(u.Hostname()); err != nil {
 		return errors.New("备份设置 customProxyAddr 主机无效")
 	}
 	if port := u.Port(); port != "" {
@@ -4691,6 +4874,10 @@ func prepareBackupSettings(raw []byte, proxies []model.UserProxy) (map[string]st
 }
 
 func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
+	return parseAndValidateBackupMode(raw, false)
+}
+
+func parseAndValidateBackupMode(raw []byte, inspectOnly bool) (*preparedBackup, error) {
 	if len(raw) > MaxBackupBytes {
 		return nil, ErrBackupTooLarge
 	}
@@ -4826,7 +5013,7 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		default:
 			return nil, fmt.Errorf("备份代理 userProxies[%d] 类型无效", i)
 		}
-		host, err := validateCanonicalUserProxyHost(p.Host)
+		host, err := validateUserProxyHost(p.Host)
 		if err != nil {
 			return nil, fmt.Errorf("备份代理 userProxies[%d] 主机地址无效：%w", i, err)
 		}
@@ -4856,7 +5043,7 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 	// retaining decoded channel slices across configs or cloning a second snapshot catalog.
 	var legacyProgressIDs map[string]struct{}
 	var incomingProgressScan *progressOwnerScan
-	if payload.CheckpointIdentityVersion < checkpointIdentityVersion && len(payload.PlaybackProgress) > 0 {
+	if !inspectOnly && payload.CheckpointIdentityVersion < checkpointIdentityVersion && len(payload.PlaybackProgress) > 0 {
 		for _, prog := range payload.PlaybackProgress {
 			kind := strings.TrimSpace(prog.Kind)
 			if (kind == "" || kind == "network") && strings.TrimSpace(prog.ID) != "" {
@@ -4880,7 +5067,11 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		return nil, fmt.Errorf("备份 JSON 解析失败：字段 %q 无效", "configs")
 	}
 	configAllowsLocal := make(map[string]bool)
-	configs := make([]*PreparedConfigSave, 0)
+	var configs []*PreparedConfigSave
+	if !inspectOnly {
+		configs = make([]*PreparedConfigSave, 0)
+	}
+	configCount := 0
 	budget := &backupChannelBudget{}
 	for i := 0; cfgDec.PeekKind() != jsontext.KindEndArray; i++ {
 		start := cfgDec.InputOffset()
@@ -4895,53 +5086,12 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		if cfg == nil {
 			return nil, fmt.Errorf("备份配置 configs[%d] 不能为空", i)
 		}
-		if strings.TrimSpace(cfg.Title) == "" {
-			return nil, fmt.Errorf("备份配置 configs[%d] 缺少标题", i)
+		allowLocal, err := validateBackupConfigMetadata(cfg, i, configAllowsLocal)
+		if err != nil {
+			return nil, err
 		}
-		if !isValidConfigType(cfg.Type) {
-			return nil, fmt.Errorf("备份配置 configs[%d] 类型无效", i)
-		}
-		allowLocal := backupConfigAllowsLocal(cfg.Type, cfg.RemoteURL)
-		cfg.ID = strings.TrimSpace(cfg.ID)
-		if cfg.ID != "" {
-			if _, dup := configAllowsLocal[cfg.ID]; dup {
-				return nil, fmt.Errorf("备份配置 configs[%d] 存在重复 ID", i)
-			}
-			configAllowsLocal[cfg.ID] = allowLocal
-		}
-		cfg.Title = strings.TrimSpace(cfg.Title)
-		cfg.ProxyID = strings.TrimSpace(cfg.ProxyID)
-
 		origCreatedAt := cfg.CreatedAt
 		origUpdatedAt := cfg.UpdatedAt
-		switch cfg.Type {
-		case model.ConfigTypeRemote, model.ConfigTypeXtream, model.ConfigTypeStalker:
-			if !isOptionalBackupHTTPURL(cfg.RemoteURL) {
-				return nil, fmt.Errorf("备份配置 configs[%d] 的订阅地址无效", i)
-			}
-		case model.ConfigTypeLocal, model.ConfigTypeBlank:
-			if !allowLocal && !isOptionalBackupHTTPURL(cfg.RemoteURL) {
-				return nil, fmt.Errorf("备份配置 configs[%d] 的订阅地址无效", i)
-			}
-		default:
-			// like/all/merge configs never fetch a remote URL, but a stored
-			// value must still obey the backup egress invariant instead of
-			// carrying a file: or control-character payload through import.
-			if !isOptionalBackupHTTPURL(cfg.RemoteURL) {
-				return nil, fmt.Errorf("备份配置 configs[%d] 的订阅地址无效", i)
-			}
-		}
-		if err := validateBackupChannelCatchupSource(cfg.CatchupSource, allowLocal); err != nil {
-			return nil, fmt.Errorf("备份配置 configs[%d] 的回看地址无效：%w", i, err)
-		}
-		if err := validateBackupConfigHeaders(cfg.Headers); err != nil {
-			return nil, fmt.Errorf("备份配置 configs[%d] 的请求头无效：%w", i, err)
-		}
-		for _, rawURL := range append([]string{cfg.EPGURL}, cfg.URLTvgs...) {
-			if !isBackupGuideReference(rawURL) {
-				return nil, fmt.Errorf("备份配置 configs[%d] 的 EPG 地址无效", i)
-			}
-		}
 		var preNormTotal int
 		for j := range cfg.Channels {
 			if err := validateBackupChannel(cfg.Channels[j], allowLocal, budget, 0); err != nil {
@@ -4974,6 +5124,10 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		if err := budget.chargeBytes(postNormTotal - preNormTotal); err != nil {
 			return nil, fmt.Errorf("备份配置 configs[%d] 无效：%w", i, err)
 		}
+		configCount++
+		if inspectOnly {
+			continue
+		}
 		if incomingProgressScan != nil {
 			for _, ch := range cfg.Channels {
 				incomingProgressScan.noteSnapshotForIDs(source.SnapshotChannelWithSource(ch, cfg), legacyProgressIDs)
@@ -5001,7 +5155,7 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		return nil, fmt.Errorf("备份 JSON 解析失败：字段 %q 无效", "configs")
 	}
 
-	favorites, err := prepareBackupFavorites(payload.Favorites, budget, incomingProgressScan, legacyProgressIDs)
+	favorites, err := prepareBackupFavorites(payload.Favorites, budget, incomingProgressScan, legacyProgressIDs, inspectOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -5040,7 +5194,7 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 	for i, rec := range payload.RecentlyPlayed {
 		configID := strings.TrimSpace(rec.ConfigID)
 		allowLocal := configID == "" || configAllowsLocal[configID]
-		if !allowLocal && len(configs) == 0 {
+		if !allowLocal && configCount == 0 {
 			// A selective export with Configs deselected omits configs while
 			// preserving each recently-played row's owning config ID. Still enforce
 			// channelAllowsLocal and local-media URL rules here, and verify against
@@ -5051,7 +5205,7 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 			return nil, fmt.Errorf("备份播放历史 recentlyPlayed[%d] 无效：%w", i, err)
 		}
 		requiresLocal := false
-		if allowLocal && configID != "" {
+		if !inspectOnly && allowLocal && configID != "" {
 			requiresLocal = validateBackupChannel(rec.Channel, false, &backupChannelBudget{}, 0) != nil
 		}
 		preBytes := channelSnapshotBytes(rec.Channel)
@@ -5065,12 +5219,16 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		if err := budget.chargeBytes(channelSnapshotBytes(rec.Channel) - preBytes); err != nil {
 			return nil, fmt.Errorf("备份播放历史 recentlyPlayed[%d] 无效：%w", i, err)
 		}
-		if incomingProgressScan != nil && incomingProgressScan.noteSnapshotForIDs(rec.Channel, legacyProgressIDs) {
-			historySnapshots = append(historySnapshots, rec.Channel.Clone())
-		}
-		data, err := json.Marshal(rec.Channel)
-		if err != nil {
-			return nil, fmt.Errorf("序列化备份播放历史 recentlyPlayed[%d] 失败：%w", i, err)
+		var chJSON string
+		if !inspectOnly {
+			if incomingProgressScan != nil && incomingProgressScan.noteSnapshotForIDs(rec.Channel, legacyProgressIDs) {
+				historySnapshots = append(historySnapshots, rec.Channel.Clone())
+			}
+			data, err := json.Marshal(rec.Channel)
+			if err != nil {
+				return nil, fmt.Errorf("序列化备份播放历史 recentlyPlayed[%d] 失败：%w", i, err)
+			}
+			chJSON = string(data)
 		}
 		// Keep missing/zero/non-positive playedAt at 0 instead of substituting time.Now():
 		// an undated row must never beat a dated local play on Merge or advance on repeated pulls.
@@ -5083,7 +5241,7 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		pr := preparedRecentlyPlay{
 			key:           canonicalKey,
 			configID:      configID,
-			chJSON:        string(data),
+			chJSON:        chJSON,
 			seq:           rec.Seq,
 			playedAt:      playedAt,
 			requiresLocal: requiresLocal,
@@ -5183,28 +5341,31 @@ func parseAndValidateBackup(raw []byte) (*preparedBackup, error) {
 		}
 	}
 
-	// Ranks are relative ordering, so compact imported ranks without trusting an
-	// external value as the next append position. History seq is a timestamp tie-breaker.
-	slices.SortStableFunc(configs, func(a, b *PreparedConfigSave) int {
-		return cmp.Or(cmp.Compare(a.Config.Seq, b.Config.Seq), a.Config.CreatedAt.Compare(b.Config.CreatedAt), cmp.Compare(a.Config.ID, b.Config.ID))
-	})
-	for i, p := range configs {
-		p.Config.Seq = i
-	}
-	slices.SortStableFunc(proxies, func(a, b model.UserProxy) int {
-		return cmp.Or(cmp.Compare(a.Seq, b.Seq), a.CreatedAt.Compare(b.CreatedAt), cmp.Compare(a.ID, b.ID))
-	})
-	for i := range proxies {
-		proxies[i].Seq = int64(i)
-	}
-	slices.SortStableFunc(favorites, func(a, b preparedFavorite) int {
-		return cmp.Or(cmp.Compare(a.seq, b.seq), cmp.Compare(b.createdAt, a.createdAt), cmp.Compare(a.key, b.key))
-	})
-	for i := range favorites {
-		favorites[i].seq = i
+	if !inspectOnly {
+		// Ranks are relative ordering, so compact imported ranks without trusting an
+		// external value as the next append position. History seq is a timestamp tie-breaker.
+		slices.SortStableFunc(configs, func(a, b *PreparedConfigSave) int {
+			return cmp.Or(cmp.Compare(a.Config.Seq, b.Config.Seq), a.Config.CreatedAt.Compare(b.Config.CreatedAt), cmp.Compare(a.Config.ID, b.Config.ID))
+		})
+		for i, p := range configs {
+			p.Config.Seq = i
+		}
+		slices.SortStableFunc(proxies, func(a, b model.UserProxy) int {
+			return cmp.Or(cmp.Compare(a.Seq, b.Seq), a.CreatedAt.Compare(b.CreatedAt), cmp.Compare(a.ID, b.ID))
+		})
+		for i := range proxies {
+			proxies[i].Seq = int64(i)
+		}
+		slices.SortStableFunc(favorites, func(a, b preparedFavorite) int {
+			return cmp.Or(cmp.Compare(a.seq, b.seq), cmp.Compare(b.createdAt, a.createdAt), cmp.Compare(a.key, b.key))
+		})
+		for i := range favorites {
+			favorites[i].seq = i
+		}
 	}
 
 	return &preparedBackup{
+		configCount:                 configCount,
 		configs:                     configs,
 		favorites:                   favorites,
 		proxies:                     proxies,
@@ -5227,6 +5388,7 @@ func prepareBackupFavorites(
 	budget *backupChannelBudget,
 	legacyScan *progressOwnerScan,
 	legacyProgressIDs map[string]struct{},
+	inspectOnly bool,
 ) ([]preparedFavorite, error) {
 	type candidate struct {
 		preparedFavorite
@@ -5255,10 +5417,13 @@ func prepareBackupFavorites(
 		if legacyScan != nil {
 			legacyScan.noteSnapshotForIDs(ch, legacyProgressIDs)
 		}
-		// Stable map ordering gives identical snapshots the same fingerprint.
-		data, err := stdjson.Marshal(ch)
-		if err != nil {
-			return nil, fmt.Errorf("序列化备份收藏 favorites[%d] 失败：%w", i, err)
+		// Deterministic sorted-key JSON gives identical snapshots the same fingerprint without reflection.
+		data := marshalChannelDeterministic(ch)
+		var chJSON string
+		var savedCh model.Channel
+		if !inspectOnly {
+			chJSON = string(data)
+			savedCh = ch
 		}
 		createdAt := fav.CreatedAt.Unix()
 		if fav.CreatedAt.IsZero() {
@@ -5266,7 +5431,7 @@ func prepareBackupFavorites(
 		}
 		item := candidate{
 			preparedFavorite: preparedFavorite{
-				key: fav.Key, canonicalKey: canonicalKey, chJSON: string(data),
+				key: fav.Key, canonicalKey: canonicalKey, chJSON: chJSON, channel: savedCh,
 				seq: fav.Seq, createdAt: createdAt,
 			},
 			fingerprint: sha256.Sum256(data),
@@ -5343,8 +5508,266 @@ func isBackupLocalConfig(kind model.ConfigType) bool {
 }
 
 func isOptionalBackupHTTPURL(raw string) bool {
-	return !hasControlChars(raw) && !strings.ContainsRune(raw, '\\') &&
-		(strings.TrimSpace(raw) == "" || m3u.IsValidHTTPURL(raw))
+	if hasControlChars(raw) || strings.ContainsRune(raw, '\\') {
+		return false
+	}
+	trimmed := strings.TrimSpace(raw)
+	return trimmed == "" || isFastValidASCIIHTTPURL(trimmed) || m3u.IsValidHTTPURL(trimmed)
+}
+
+func isValidBackupStreamAddr(addr string) bool {
+	return isFastValidASCIIHTTPURL(addr) || (m3u.IsSupportedStreamURL(addr) && !strings.ContainsRune(addr, '\\'))
+}
+
+// isFastValidASCIIHTTPURL validates common plain ASCII http(s)://host[:port][/...] URLs in one
+// pass with zero heap allocations. Whenever any uncommon character (userinfo '@', IPv6 brackets,
+// non-ASCII bytes, percent-escapes in authority, or non-http(s) scheme) appears, it returns false
+// so callers fall back to net/url-based m3u.IsValidHTTPURL / m3u.IsSupportedStreamURL.
+func isFastValidASCIIHTTPURL(s string) bool {
+	var schemeEnd int
+	if len(s) > 8 && (s[:8] == "https://" || strings.EqualFold(s[:8], "https://")) {
+		schemeEnd = 8
+	} else if len(s) > 7 && (s[:7] == "http://" || strings.EqualFold(s[:7], "http://")) {
+		schemeEnd = 7
+	} else {
+		return false
+	}
+	pathStart := len(s)
+	for i := schemeEnd; i < len(s); i++ {
+		c := s[i]
+		if c <= 0x20 || c >= 0x7f || c == '\\' {
+			return false
+		}
+		if c == '/' || c == '?' || c == '#' {
+			pathStart = i
+			break
+		}
+	}
+	auth := s[schemeEnd:pathStart]
+	if auth == "" {
+		return false
+	}
+	host := auth
+	if colon := strings.IndexByte(auth, ':'); colon >= 0 {
+		host = auth[:colon]
+		port := auth[colon+1:]
+		if host == "" || port == "" || len(port) > 5 {
+			return false
+		}
+		n := 0
+		for i := 0; i < len(port); i++ {
+			d := port[i]
+			if d < '0' || d > '9' {
+				return false
+			}
+			n = n*10 + int(d-'0')
+		}
+		if n <= 0 || n > 65535 {
+			return false
+		}
+	}
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_') {
+			return false
+		}
+	}
+	for i := pathStart; i < len(s); i++ {
+		c := s[i]
+		if c <= 0x20 || c >= 0x7f || c == '\\' {
+			return false
+		}
+		if c == '%' {
+			if i+2 >= len(s) || !isBackupHexByte(s[i+1]) || !isBackupHexByte(s[i+2]) {
+				return false
+			}
+			i += 2
+		}
+	}
+	return true
+}
+
+func validateBackupConfigMetadata(cfg *model.Config, idx int, configAllowsLocal map[string]bool) (bool, error) {
+	if strings.TrimSpace(cfg.Title) == "" {
+		return false, fmt.Errorf("备份配置 configs[%d] 缺少标题", idx)
+	}
+	if !isValidConfigType(cfg.Type) {
+		return false, fmt.Errorf("备份配置 configs[%d] 类型无效", idx)
+	}
+	allowLocal := backupConfigAllowsLocal(cfg.Type, cfg.RemoteURL)
+	cfg.ID = strings.TrimSpace(cfg.ID)
+	if cfg.ID != "" {
+		if _, dup := configAllowsLocal[cfg.ID]; dup {
+			return false, fmt.Errorf("备份配置 configs[%d] 存在重复 ID", idx)
+		}
+		configAllowsLocal[cfg.ID] = allowLocal
+	}
+	cfg.Title = strings.TrimSpace(cfg.Title)
+	cfg.ProxyID = strings.TrimSpace(cfg.ProxyID)
+	switch cfg.Type {
+	case model.ConfigTypeRemote, model.ConfigTypeXtream, model.ConfigTypeStalker:
+		if !isOptionalBackupHTTPURL(cfg.RemoteURL) {
+			return false, fmt.Errorf("备份配置 configs[%d] 的订阅地址无效", idx)
+		}
+	case model.ConfigTypeLocal, model.ConfigTypeBlank:
+		if !allowLocal && !isOptionalBackupHTTPURL(cfg.RemoteURL) {
+			return false, fmt.Errorf("备份配置 configs[%d] 的订阅地址无效", idx)
+		}
+	default:
+		if !isOptionalBackupHTTPURL(cfg.RemoteURL) {
+			return false, fmt.Errorf("备份配置 configs[%d] 的订阅地址无效", idx)
+		}
+	}
+	if err := validateBackupChannelCatchupSource(cfg.CatchupSource, allowLocal); err != nil {
+		return false, fmt.Errorf("备份配置 configs[%d] 的回看地址无效：%w", idx, err)
+	}
+	if err := validateBackupConfigHeaders(cfg.Headers); err != nil {
+		return false, fmt.Errorf("备份配置 configs[%d] 的请求头无效：%w", idx, err)
+	}
+	if !isBackupGuideReference(cfg.EPGURL) {
+		return false, fmt.Errorf("备份配置 configs[%d] 的 EPG 地址无效", idx)
+	}
+	for _, rawURL := range cfg.URLTvgs {
+		if !isBackupGuideReference(rawURL) {
+			return false, fmt.Errorf("备份配置 configs[%d] 的 EPG 地址无效", idx)
+		}
+	}
+	return allowLocal, nil
+}
+
+func internChannelFieldKey(s string) string {
+	switch s {
+	case model.KeyName:
+		return model.KeyName
+	case model.KeyURL:
+		return model.KeyURL
+	case model.KeyTvgID:
+		return model.KeyTvgID
+	case model.KeyTvgName:
+		return model.KeyTvgName
+	case model.KeyTvgLogo:
+		return model.KeyTvgLogo
+	case model.KeyGroupTitle:
+		return model.KeyGroupTitle
+	case model.KeyChannelKey:
+		return model.KeyChannelKey
+	case model.KeyEntryID:
+		return model.KeyEntryID
+	case model.KeyHTTPHeader:
+		return model.KeyHTTPHeader
+	case "http-user-agent":
+		return "http-user-agent"
+	case "http-referrer":
+		return "http-referrer"
+	case model.KeyCatchup:
+		return model.KeyCatchup
+	case model.KeyCatchupSource:
+		return model.KeyCatchupSource
+	case model.KeySubChannels:
+		return model.KeySubChannels
+	case model.KeyMergeSourceID:
+		return model.KeyMergeSourceID
+	case model.KeySourceProxyID:
+		return model.KeySourceProxyID
+	}
+	return strings.Clone(s)
+}
+
+func readStreamedChannelInto(dec *jsontext.Decoder, dst model.Channel) (model.Channel, bool, error) {
+	tok, err := dec.ReadToken()
+	if err != nil {
+		return nil, false, err
+	}
+	switch tok.Kind() {
+	case jsontext.KindNull:
+		return nil, false, nil
+	case jsontext.KindBeginObject:
+	default:
+		return nil, false, errors.New("expected channel object")
+	}
+	clear(dst)
+	for dec.PeekKind() != jsontext.KindEndObject {
+		kTok, err := dec.ReadToken()
+		if err != nil || kTok.Kind() != jsontext.KindString {
+			return nil, false, errors.New("invalid channel key")
+		}
+		key := internChannelFieldKey(kTok.String())
+		vTok, err := dec.ReadToken()
+		if err != nil {
+			return nil, false, err
+		}
+		switch vTok.Kind() {
+		case jsontext.KindString:
+			dst[key] = strings.Clone(vTok.String())
+		case jsontext.KindNull:
+			dst[key] = ""
+		default:
+			return nil, false, errors.New("invalid channel value")
+		}
+	}
+	if _, err := dec.ReadToken(); err != nil {
+		return nil, false, err
+	}
+	return dst, true, nil
+}
+
+func writeStreamedChannelDeterministic(enc *jsontext.Encoder, ch model.Channel) error {
+	if ch == nil {
+		return enc.WriteToken(jsontext.Null)
+	}
+	var stackKeys [16]string
+	var keys []string
+	if len(ch) <= len(stackKeys) {
+		keys = stackKeys[:0]
+	} else {
+		keys = make([]string, 0, len(ch))
+	}
+	for k := range ch {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	if err := enc.WriteToken(jsontext.BeginObject); err != nil {
+		return err
+	}
+	for _, k := range keys {
+		if err := enc.WriteToken(jsontext.String(k)); err != nil {
+			return err
+		}
+		if err := enc.WriteToken(jsontext.String(ch[k])); err != nil {
+			return err
+		}
+	}
+	return enc.WriteToken(jsontext.EndObject)
+}
+
+func marshalChannelDeterministic(ch model.Channel) []byte {
+	var stackKeys [16]string
+	var keys []string
+	if len(ch) <= len(stackKeys) {
+		keys = stackKeys[:0]
+	} else {
+		keys = make([]string, 0, len(ch))
+	}
+	size := 2
+	for k, v := range ch {
+		keys = append(keys, k)
+		size += len(k) + len(v) + 8
+	}
+	slices.Sort(keys)
+	var buf bytes.Buffer
+	buf.Grow(size)
+	enc := jsontext.NewEncoder(&buf, stdjson.DefaultOptionsV1())
+	_ = enc.WriteToken(jsontext.BeginObject)
+	for _, k := range keys {
+		_ = enc.WriteToken(jsontext.String(k))
+		_ = enc.WriteToken(jsontext.String(ch[k]))
+	}
+	_ = enc.WriteToken(jsontext.EndObject)
+	out := buf.Bytes()
+	if len(out) > 0 && out[len(out)-1] == '\n' {
+		out = out[:len(out)-1]
+	}
+	return out
 }
 
 // isBackupGuideReference accepts the relative guide references kept by the
@@ -5438,7 +5861,7 @@ func validateBackupChannel(ch model.Channel, allowLocal bool, budget *backupChan
 			return fmt.Errorf("频道 %s 包含控制字符", key)
 		}
 		addr := strings.TrimSpace(raw)
-		if addr != "" && !(m3u.IsSupportedStreamURL(addr) && !strings.ContainsRune(addr, '\\')) &&
+		if addr != "" && !isValidBackupStreamAddr(addr) &&
 			!(allowLocal && isBackupLocalMediaURL(addr)) {
 			return fmt.Errorf("频道 %s 的流地址无效", key)
 		}
@@ -5789,7 +6212,7 @@ func validateBackupChannelLogo(raw string, allowLocal bool) error {
 	if hasForbiddenURLScheme(logo) {
 		return fmt.Errorf("频道 %s 使用了不支持的 URL 协议", key)
 	}
-	if !m3u.IsValidHTTPURL(logo) {
+	if !isFastValidASCIIHTTPURL(logo) && !m3u.IsValidHTTPURL(logo) {
 		return fmt.Errorf("频道 %s 必须是 http:// 或 https:// 地址", key)
 	}
 	return nil
@@ -5847,7 +6270,7 @@ func validateBackupChannelProxy(key, raw string) error {
 			return fmt.Errorf("频道 %s 包含控制字符", key)
 		}
 	}
-	if _, err := validateCanonicalUserProxyHost(u.Hostname()); err != nil {
+	if _, err := validateUserProxyHost(u.Hostname()); err != nil {
 		return fmt.Errorf("频道 %s 的主机地址无效", key)
 	}
 	if port := u.Port(); port != "" {
@@ -5935,20 +6358,11 @@ func writeBackupConfigs(q sqlQueryer, enc *jsontext.Encoder, budget *backupChann
 		return err
 	}
 
-	const rowQuery = `
-SELECT
-	id, title, config_type, remote_url, username, password, epg_url,
-	url_tvgs_json, catchup, catchup_source, headers_json, meta_data_json, extra_info,
-	channels_json, category_list_json, ban_category_list_json, selected_category,
-	channel_count, seq, refresh_interval, auto_refresh, auto_refresh_preview,
-	no_preview, hide_delay, archive, invalid, exp_date, merge_source_ids_json,
-	proxy_id, COALESCE(lp.last_play_json,''), category_map_json, selected, rev, created_at, updated_at
-FROM configs LEFT JOIN config_last_play lp ON lp.config_id=configs.id
-WHERE configs.id = ?;
-`
+	const rowQuery = configFullSelect + ` WHERE configs.id = ?;`
 	if err := enc.WriteToken(jsontext.BeginArray); err != nil {
 		return err
 	}
+	seenConfigIDs := make(map[string]struct{}, len(ids))
 	for _, id := range ids {
 		rows, err := q.Query(rowQuery, id)
 		if err != nil {
@@ -5958,7 +6372,7 @@ WHERE configs.id = ?;
 		var raw []byte
 		var scanErr error
 		if rows.Next() {
-			cfg, scanErr = scanConfigRow(rows, &raw)
+			cfg, scanErr = scanConfigRow(rows, true, &raw)
 		}
 		if err := rows.Err(); err != nil && scanErr == nil {
 			scanErr = err
@@ -5972,7 +6386,7 @@ WHERE configs.id = ?;
 		if cfg == nil {
 			continue
 		}
-		if err := writeBackupConfig(enc, cfg, raw, budget); err != nil {
+		if err := writeBackupConfig(enc, cfg, raw, budget, seenConfigIDs); err != nil {
 			return fmt.Errorf("export config %s: %w", cfg.ID, err)
 		}
 	}
@@ -6005,12 +6419,33 @@ func clearInvalidExportedCatchupSource(cfg *model.Config, allowLocal bool) {
 
 // Stream each channel while checking the stored []map[string]string shape. Only
 // the small config metadata passes through a separate encoder.
-func writeBackupConfig(enc *jsontext.Encoder, cfg *model.Config, raw []byte, budget *backupChannelBudget) error {
+func writeBackupConfig(enc *jsontext.Encoder, cfg *model.Config, raw []byte, budget *backupChannelBudget, seenConfigIDs map[string]struct{}) error {
+	if err := budget.chargeRecords(1); err != nil {
+		return fmt.Errorf("备份导出内容未通过恢复校验：%w", err)
+	}
 	clearInvalidAggregateRemoteURL(cfg)
 	sanitizeExportedConfigRemoteURL(cfg)
 	ctx := exportChannelContext{allowLocal: backupConfigAllowsLocal(cfg.Type, cfg.RemoteURL), merged: cfg.Type == model.ConfigTypeMerge}
 	clearInvalidExportedCatchupSource(cfg, ctx.allowLocal)
 	sanitizeExportedConfigMetadata(cfg)
+	if strings.TrimSpace(cfg.Title) == "" {
+		return errors.New("备份导出内容未通过恢复校验：配置缺少标题")
+	}
+	if !isValidConfigType(cfg.Type) {
+		return errors.New("备份导出内容未通过恢复校验：配置类型无效")
+	}
+	if trimmedID := strings.TrimSpace(cfg.ID); trimmedID != "" {
+		if _, dup := seenConfigIDs[trimmedID]; dup {
+			return errors.New("备份导出内容未通过恢复校验：配置存在重复 ID")
+		}
+		seenConfigIDs[trimmedID] = struct{}{}
+	}
+	if err := validateBackupConfigHeaders(cfg.Headers); err != nil {
+		return fmt.Errorf("备份导出内容未通过恢复校验：%w", err)
+	}
+	if len(cfg.MetaData) > maxBackupRecords || len(cfg.CategoryMap) > maxBackupRecords {
+		return fmt.Errorf("备份导出内容未通过恢复校验：备份 JSON 元素数量超过上限（每对象最多 %d 个成员）", maxBackupRecords)
+	}
 	if len(cfg.LastPlay) > 0 {
 		if err := budget.prepareExportChannel(cfg.LastPlay, ctx, 0); err != nil {
 			return err
@@ -6027,6 +6462,14 @@ func writeBackupConfig(enc *jsontext.Encoder, cfg *model.Config, raw []byte, bud
 		cfg.ChannelCount = count
 	}
 	cfg.URLTvgs = exportGuideURLs(cfg.URLTvgs)
+	if err := budget.chargeEPGURLs(len(cfg.URLTvgs)); err != nil {
+		return fmt.Errorf("备份导出内容未通过恢复校验：%w", err)
+	}
+	configTokens := 70 + len(cfg.URLTvgs) + 2*len(cfg.Headers) + 2*len(cfg.MetaData) +
+		len(cfg.CategoryList) + len(cfg.BanCategoryList) + 2*len(cfg.CategoryMap) + len(cfg.MergeSourceIDs)
+	if err := budget.chargeUnrelatedTokens(configTokens); err != nil {
+		return fmt.Errorf("备份导出内容未通过恢复校验：%w", err)
+	}
 	meta, err := json.Marshal(cfg)
 	if err != nil {
 		return err
@@ -6075,6 +6518,25 @@ func exportGuideURLs(guides []string) []string {
 	return out
 }
 
+type pendingExportEntryID struct {
+	seed   string
+	hadEID bool
+	oldLen int
+}
+
+func allocateExportEntryID(base string, next map[string]int, used map[string]bool) string {
+	if _, reserved := used[base]; !reserved {
+		return base
+	}
+	for n := max(1, next[base]); ; n++ {
+		candidate := fmt.Sprintf("%s#%d", base, n)
+		if _, reserved := used[candidate]; !reserved {
+			next[base] = n + 1
+			return candidate
+		}
+	}
+}
+
 // The enclosing config omits an empty channels field. A nonempty list
 // contains channel objects with string values (or historical null maps).
 func writeStoredChannels(enc *jsontext.Encoder, raw []byte, ctx exportChannelContext, budget *backupChannelBudget) (int, error) {
@@ -6099,19 +6561,94 @@ func writeStoredChannels(enc *jsontext.Encoder, raw []byte, ctx exportChannelCon
 			return 0, err
 		}
 	}
+	usedEntryIDs := make(map[string]bool)
+	var pendingEntryIDs []pendingExportEntryID
+	reusedCh := make(model.Channel, 16)
 	count := 0
 	for dec.PeekKind() != jsontext.KindEndArray {
-		var ch model.Channel
-		if err := jsonv2.UnmarshalDecode(dec, &ch); err != nil {
+		ch, ok, err := readStreamedChannelInto(dec, reusedCh)
+		if err != nil {
 			return 0, err
+		}
+		if !ok {
+			ch = nil
 		}
 		if err := budget.prepareExportChannel(ch, ctx, 0); err != nil {
 			return 0, err
 		}
-		if err := jsonv2.MarshalEncode(enc, ch, jsonv2.Deterministic(true), jsonv2.FormatNilMapAsNull(true)); err != nil {
+		// Account for post-NormalizeDefaults key/EntryID fields on unnormalized stored channels
+		// without mutating ch, preserving exact byte-budget parity with ImportBackup.
+		extraFields, extraBytes := 0, 0
+		storedKey, hadKey := ch[model.KeyChannelKey]
+		normKey := storedKey
+		if strings.TrimSpace(storedKey) == "" || ch.FusionIdentity() != "" || ch.RequestHeaderIdentity() != "" {
+			normKey = ch.RecomputeKey()
+			if hadKey {
+				ch[model.KeyChannelKey] = storedKey
+			} else {
+				delete(ch, model.KeyChannelKey)
+			}
+		}
+		if len(normKey) > maxBackupStringLen {
+			return 0, fmt.Errorf("备份字符串过长（最大 %d 字节）", maxBackupStringLen)
+		}
+		if !hadKey {
+			extraFields++
+			extraBytes += backupChannelFieldBytes(model.KeyChannelKey, normKey)
+		} else {
+			extraBytes += len(normKey) - len(storedKey)
+		}
+		rawEID, hadEID := ch[model.KeyEntryID]
+		eid := strings.TrimSpace(rawEID)
+		if eid != "" && !usedEntryIDs[eid] {
+			usedEntryIDs[eid] = true
+			if len(eid) > maxBackupStringLen {
+				return 0, fmt.Errorf("备份字符串过长（最大 %d 字节）", maxBackupStringLen)
+			}
+			extraBytes += len(eid) - len(rawEID)
+			if len(ch)+extraFields > maxBackupRouteKeys {
+				return 0, errors.New("备份频道字段数量超过上限")
+			}
+			if err := budget.chargeBytes(extraBytes); err != nil {
+				return 0, err
+			}
+		} else {
+			if !hadEID {
+				extraFields++
+			}
+			if len(ch)+extraFields > maxBackupRouteKeys {
+				return 0, errors.New("备份频道字段数量超过上限")
+			}
+			if err := budget.chargeBytes(extraBytes); err != nil {
+				return 0, err
+			}
+			pendingEntryIDs = append(pendingEntryIDs, pendingExportEntryID{
+				seed:   ch.EntryIdentitySeed(),
+				hadEID: hadEID,
+				oldLen: len(rawEID),
+			})
+		}
+		if err := writeStreamedChannelDeterministic(enc, ch); err != nil {
 			return 0, err
 		}
 		count++
+	}
+	if len(pendingEntryIDs) > 0 {
+		nextSeq := make(map[string]int)
+		for _, p := range pendingEntryIDs {
+			candidate := allocateExportEntryID(p.seed, nextSeq, usedEntryIDs)
+			usedEntryIDs[candidate] = true
+			if len(candidate) > maxBackupStringLen {
+				return 0, fmt.Errorf("备份字符串过长（最大 %d 字节）", maxBackupStringLen)
+			}
+			delta := len(candidate) - p.oldLen
+			if !p.hadEID {
+				delta = backupChannelFieldBytes(model.KeyEntryID, candidate)
+			}
+			if err := budget.chargeBytes(delta); err != nil {
+				return 0, err
+			}
+		}
 	}
 	if _, err := dec.ReadToken(); err != nil {
 		return 0, err
@@ -6252,15 +6789,23 @@ func listRecentlyPlayedQuery(q sqlQueryer, budget *backupChannelBudget) ([]model
 		if err := json.Unmarshal([]byte(chJSON), &rec.Channel); err != nil || !hasValidChannelIdentity(rec.Channel) {
 			return nil, errors.New("invalid stored recently played channel")
 		}
-		rec.Key = rec.Channel.RecomputeKey()
+		if len(rec.ConfigID) > maxBackupStringLen {
+			return nil, fmt.Errorf("备份字符串过长（最大 %d 字节）", maxBackupStringLen)
+		}
 		ctx := exportChannelContext{allowLocal: rec.ConfigID == "" || backupConfigAllowsLocal(kind, remoteURL), merged: kind == model.ConfigTypeMerge}
 		if err := budget.prepareExportChannel(rec.Channel, ctx, 0); err != nil {
 			return nil, err
 		}
-		if !ctx.allowLocal {
-			if err := validateBackupChannel(rec.Channel, false, &backupChannelBudget{}, 0); err != nil {
-				return nil, fmt.Errorf("备份播放历史 recentlyPlayed 无效：%w", err)
-			}
+		preBytes := channelSnapshotBytes(rec.Channel)
+		rec.Key = rec.Channel.RecomputeKey()
+		if len(rec.Channel) > maxBackupRouteKeys {
+			return nil, errors.New("备份频道字段数量超过上限")
+		}
+		if len(rec.Key) > maxBackupStringLen {
+			return nil, fmt.Errorf("备份字符串过长（最大 %d 字节）", maxBackupStringLen)
+		}
+		if err := budget.chargeBytes(channelSnapshotBytes(rec.Channel) - preBytes); err != nil {
+			return nil, err
 		}
 		rec.PlayedAt = time.Unix(playedUnix, 0)
 		out = append(out, rec)
