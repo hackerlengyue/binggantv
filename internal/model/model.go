@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/MoeForge/moego/json"
@@ -269,102 +270,157 @@ var headerIdentityNewlineReplacer = strings.NewReplacer("\r\n", "\n", "\r", "\n"
 // User-Agent, so it is fingerprinted differently from an absent header.
 // Returns "" when none are set.
 func (ch Channel) RequestHeaderIdentity() string {
+	return ch.requestHeaderIdentity(false)
+}
+
+// LegacyRequestHeaderIdentity reproduces, byte for byte, the request-header fingerprint this
+// package computed at revision 3625505e, before explicit empty header clears ("X-Token=") and
+// empty continuation delimiters ("X-Token=;flag") were distinguished. At that revision an
+// assignment with an empty value was dropped unless it overrode an earlier value or named
+// User-Agent, an empty continuation segment was appended without its "; " delimiter, and a
+// whole-line "Name:" always won. It exists only so the store's one-time key migration can find
+// keys written by those older builds; it must never be used to derive a new identity.
+//
+// In particular, "X-Token=;flag" fingerprints as "hdr:x-token: flag" here (the empty assignment
+// is dropped, so the continuation has no previous value to extend), while the current
+// RequestHeaderIdentity records the explicit empty assignment and produces
+// "hdr:x-token: ; flag". The two must differ or the migration skips exactly the keys written by
+// 3625505e.
+func (ch Channel) LegacyRequestHeaderIdentity() string {
+	return ch.requestHeaderIdentity(true)
+}
+
+func (ch Channel) requestHeaderIdentity(legacy bool) string {
 	if ch == nil {
 		return ""
 	}
-	// The raw http-header text keeps the request parser's ASCII-only padding rules, but the
-	// dedicated fields must match the playback resolver (channel_manage.go), which drops a
-	// dedicated User-Agent/Referer that is blank under strings.TrimSpace. A field holding only
-	// a Unicode space such as NBSP therefore must not override a real in-header User-Agent, or
-	// two routes with distinct raw agents would collapse onto one channel key.
-	rawHeader := headerIdentityASCIITrim(ch[KeyHTTPHeader])
-	ua := strings.TrimSpace(ch[KeyHTTPUserAgent])
-	ref := strings.TrimSpace(ch[KeyHTTPReferrer])
-	if rawHeader == "" && ua == "" && ref == "" {
-		// Fast path: no per-channel header fields at all, so skip the map entirely.
-		return ""
+	return requestHeaderIdentityParts(
+		ch[KeyHTTPHeader],
+		ch[KeyHTTPUserAgent],
+		ch[KeyHTTPReferrer],
+		ch[KeyHTTPUserAgentLiteral],
+		legacy,
+	)
+}
+
+func requestHeaderIdentityParts(rawHeaderIn, uaIn, refIn, uaLit string, legacy bool) string {
+	// The raw http-header text keeps the request parser's ASCII-only padding rules in the
+	// current format, while dedicated fields match the playback resolver (strings.TrimSpace).
+	trim := headerIdentityASCIITrim
+	if legacy {
+		trim = strings.TrimSpace
 	}
+	rawHeader := trim(rawHeaderIn)
+	ua := strings.TrimSpace(uaIn)
+	ref := strings.TrimSpace(refIn)
+	if rawHeader == "" {
+		if ua == "" && ref == "" {
+			return ""
+		}
+		// Zero-map fast path: only dedicated User-Agent and/or Referer are set.
+		// Alphabetically "referer" < "user-agent".
+		prefix := "hdr:"
+		if !legacy && ua != "" && uaLit == "1" {
+			prefix = "hdr-literal-ua:"
+		}
+		switch {
+		case ref != "" && ua != "":
+			return prefix + "referer: " + ref + "\nuser-agent: " + ua
+		case ua != "":
+			return prefix + "user-agent: " + ua
+		default:
+			return prefix + "referer: " + ref
+		}
+	}
+
 	hdrs := make(map[string]string)
-	setHeader := func(k, v string) {
-		k = strings.ToLower(headerIdentityASCIITrim(k))
-		v = headerIdentityASCIITrim(v)
+	setHeader := func(k, v string, explicitClear bool) {
+		k = strings.ToLower(trim(k))
+		v = trim(v)
 		if k == "" {
 			return
 		}
-		// Every explicit assignment records the effective value, including an empty
-		// one. source.ParseCustomHeaders keeps a `Name=`/`Name:` line as a present
-		// header with an empty value, and the request pipeline sends that empty header
-		// instead of the value it would otherwise inherit from the source, config
-		// defaults or the built-in User-Agent. Dropping `Name=` when no earlier value
-		// existed made a channel that explicitly clears a header collide with one that
-		// inherits it, even though the two requests differ.
+		if legacy && v == "" && !explicitClear {
+			if _, exists := hdrs[k]; exists || k == "user-agent" {
+				hdrs[k] = ""
+			}
+			return
+		}
+		// In the current format, every explicit assignment records the effective value,
+		// including an empty clear ("Name=" / "Name:").
 		hdrs[k] = v
 	}
-	if rawHeader != "" {
-		if strings.ContainsRune(rawHeader, '\r') {
-			rawHeader = headerIdentityNewlineReplacer.Replace(rawHeader)
+
+	if strings.ContainsRune(rawHeader, '\r') {
+		rawHeader = headerIdentityNewlineReplacer.Replace(rawHeader)
+	}
+	for line := range strings.SplitSeq(rawHeader, "\n") {
+		line = trim(line)
+		if line == "" {
+			continue
 		}
-		for line := range strings.SplitSeq(rawHeader, "\n") {
-			line = headerIdentityASCIITrim(line)
-			if line == "" {
+		if firstK, firstV, delim, ok := splitHeaderIdentityKV(line, trim); ok && delim == ':' {
+			setHeader(firstK, firstV, true)
+			continue
+		}
+		var curKey string
+		rest := line
+		for rest != "" {
+			var seg string
+			if idx := strings.IndexByte(rest, ';'); idx >= 0 {
+				seg = trim(rest[:idx])
+				rest = trim(rest[idx+1:])
+			} else {
+				seg = trim(rest)
+				rest = ""
+			}
+			if seg == "" {
 				continue
 			}
-			if firstK, firstV, delim, ok := splitHeaderIdentityKV(line, headerIdentityASCIITrim); ok && delim == ':' {
-				setHeader(firstK, firstV)
-				continue
-			}
-			var curKey string
-			rest := line
-			for rest != "" {
-				var seg string
-				if idx := strings.IndexByte(rest, ';'); idx >= 0 {
-					seg = headerIdentityASCIITrim(rest[:idx])
-					rest = headerIdentityASCIITrim(rest[idx+1:])
-				} else {
-					seg = headerIdentityASCIITrim(rest)
-					rest = ""
-				}
-				if seg == "" {
-					continue
-				}
-				k, v, _, ok := splitHeaderIdentityKV(seg, headerIdentityASCIITrim)
-				if !ok {
-					if curKey != "" {
+			k, v, delim, ok := splitHeaderIdentityKV(seg, trim)
+			if !ok {
+				if curKey != "" {
+					if legacy {
+						if prev := hdrs[curKey]; prev != "" {
+							hdrs[curKey] = prev + "; " + seg
+						} else {
+							hdrs[curKey] = seg
+						}
+					} else {
 						// Match m3u.ParseCustomHeaders / visitCustomHeaderLine: a continuation
 						// segment always retains its "; " separator, even when the preceding
-						// assignment was empty (e.g. "X-Token=;flag" -> "; flag", distinct from
-						// "X-Token=flag" -> "flag").
+						// assignment was empty.
 						hdrs[curKey] = hdrs[curKey] + "; " + seg
 					}
-					continue
 				}
-				lk := strings.ToLower(k)
-				if _, wholeLine := headerIdentitySemicolonValues[lk]; wholeLine {
-					val := v
-					if rest != "" {
-						if val != "" {
-							val = val + "; " + rest
-						} else {
-							val = rest
-						}
-					}
-					setHeader(lk, val)
-					break
-				}
-				setHeader(lk, v)
-				curKey = lk
+				continue
 			}
+			lk := strings.ToLower(k)
+			if _, wholeLine := headerIdentitySemicolonValues[lk]; wholeLine {
+				val := v
+				if rest != "" {
+					if val != "" {
+						val = val + "; " + rest
+					} else {
+						val = rest
+					}
+				}
+				setHeader(lk, val, delim == ':')
+				break
+			}
+			setHeader(lk, v, delim == ':')
+			curKey = lk
 		}
 	}
+
 	prefix := "hdr:"
 	if ua != "" {
-		if ch[KeyHTTPUserAgentLiteral] == "1" {
+		if !legacy && uaLit == "1" {
 			// A captured literal is a dedicated channel override and needs a
 			// distinct fingerprint even when the raw header clears User-Agent.
 			hdrs["user-agent"] = ua
 			prefix = "hdr-literal-ua:"
 		} else if cur, exists := hdrs["user-agent"]; !exists || cur != "" {
-			// Keep the existing identity for legacy channels with explicit clears.
 			hdrs["user-agent"] = ua
 		}
 	}
@@ -396,137 +452,132 @@ func (ch Channel) RequestHeaderIdentity() string {
 	return b.String()
 }
 
-// LegacyRequestHeaderIdentity reproduces, byte for byte, the request-header fingerprint this
-// package computed at revision 3625505e, before explicit empty header clears ("X-Token=") and
-// empty continuation delimiters ("X-Token=;flag") were distinguished. At that revision an
-// assignment with an empty value was dropped unless it overrode an earlier value or named
-// User-Agent, an empty continuation segment was appended without its "; " delimiter, and a
-// whole-line "Name:" always won. It exists only so the store's one-time key migration can find
-// keys written by those older builds; it must never be used to derive a new identity.
-//
-// In particular, "X-Token=;flag" fingerprints as "hdr:x-token: flag" here (the empty assignment
-// is dropped, so the continuation has no previous value to extend), while the current
-// RequestHeaderIdentity records the explicit empty assignment and produces
-// "hdr:x-token: ; flag". The two must differ or the migration skips exactly the keys written by
-// 3625505e.
-func (ch Channel) LegacyRequestHeaderIdentity() string {
-	if ch == nil {
-		return ""
+type channelKeyStamp struct {
+	key              string
+	name             string
+	tvgName          string
+	url              string
+	streamID         string
+	rawHeader        string
+	ua               string
+	uaLit            string
+	ref              string
+	isFusion         string
+	fusionVideo      string
+	fusionAudio      string
+	stalkerCmd       string
+	stalkerPortal    string
+	stalkerMAC       string
+	stalkerMediaType string
+	stalkerSeries    string
+	nameBlank        bool
+	urlBlank         bool
+}
+
+var channelKeyCache [512]atomic.Pointer[channelKeyStamp]
+
+func channelKeyCacheIndex(k string) uint32 {
+	// k is a 16-byte lowercase hex string; combine 3 hex nibbles for 9-bit index.
+	return ((uint32(k[0]) << 6) ^ (uint32(k[1]) << 3) ^ uint32(k[2])) & 511
+}
+
+func (ch Channel) matchesKeyStamp(stored string) bool {
+	if len(stored) != 16 {
+		return false
 	}
-	rawHeader := strings.TrimSpace(ch[KeyHTTPHeader])
-	ua := strings.TrimSpace(ch[KeyHTTPUserAgent])
-	ref := strings.TrimSpace(ch[KeyHTTPReferrer])
-	if rawHeader == "" && ua == "" && ref == "" {
-		return ""
+	e := channelKeyCache[channelKeyCacheIndex(stored)].Load()
+	if e == nil || e.key != stored {
+		return false
 	}
-	hdrs := make(map[string]string)
-	setHeader := func(k, v string, explicitClear bool) {
-		k = strings.ToLower(strings.TrimSpace(k))
-		v = strings.TrimSpace(v)
-		if k == "" {
-			return
+	if ch[KeyName] != e.name ||
+		ch[KeyURL] != e.url ||
+		ch[KeyHTTPUserAgent] != e.ua ||
+		ch[KeyHTTPReferrer] != e.ref ||
+		ch[KeyHTTPHeader] != e.rawHeader ||
+		ch[KeyHTTPUserAgentLiteral] != e.uaLit ||
+		ch[KeyFusionAudio] != e.fusionAudio ||
+		ch[KeyStalkerCmd] != e.stalkerCmd {
+		return false
+	}
+	if e.nameBlank && ch[KeyTvgName] != e.tvgName {
+		return false
+	}
+	if e.urlBlank && ch[KeyStreamID] != e.streamID {
+		return false
+	}
+	if e.fusionAudio != "" && (ch[KeyIsFusion] != e.isFusion || ch[KeyFusionVideo] != e.fusionVideo) {
+		return false
+	}
+	if e.stalkerCmd != "" && (ch[KeyStalkerPortal] != e.stalkerPortal ||
+		ch[KeyStalkerMAC] != e.stalkerMAC ||
+		ch[KeyStalkerMediaType] != e.stalkerMediaType ||
+		ch[KeyStalkerSeries] != e.stalkerSeries) {
+		return false
+	}
+	return true
+}
+
+func (ch Channel) storeKeyStamp(key string) {
+	if len(key) != 16 {
+		return
+	}
+	name := ch[KeyName]
+	rawURL := ch[KeyURL]
+	fusionAudio := ch[KeyFusionAudio]
+	stalkerCmd := ch[KeyStalkerCmd]
+	e := &channelKeyStamp{
+		key:         key,
+		name:        name,
+		url:         rawURL,
+		rawHeader:   ch[KeyHTTPHeader],
+		ua:          ch[KeyHTTPUserAgent],
+		uaLit:       ch[KeyHTTPUserAgentLiteral],
+		ref:         ch[KeyHTTPReferrer],
+		fusionAudio: fusionAudio,
+		stalkerCmd:  stalkerCmd,
+		nameBlank:   strings.TrimSpace(name) == "",
+		urlBlank:    strings.TrimSpace(rawURL) == "",
+	}
+	if e.nameBlank {
+		e.tvgName = ch[KeyTvgName]
+	}
+	if e.urlBlank {
+		e.streamID = ch[KeyStreamID]
+	}
+	if fusionAudio != "" {
+		e.isFusion = ch[KeyIsFusion]
+		e.fusionVideo = ch[KeyFusionVideo]
+	}
+	if stalkerCmd != "" {
+		e.stalkerPortal = ch[KeyStalkerPortal]
+		e.stalkerMAC = ch[KeyStalkerMAC]
+		e.stalkerMediaType = ch[KeyStalkerMediaType]
+		e.stalkerSeries = ch[KeyStalkerSeries]
+	}
+	channelKeyCache[channelKeyCacheIndex(key)].Store(e)
+}
+
+func appendLowerString(dst []byte, s string) []byte {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 0x80 {
+			return append(dst, strings.ToLower(s[i:])...)
 		}
-		if v == "" {
-			if explicitClear {
-				hdrs[k] = ""
-				return
-			}
-			if _, exists := hdrs[k]; exists || k == "user-agent" {
-				hdrs[k] = ""
-			}
-			return
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
 		}
-		hdrs[k] = v
+		dst = append(dst, c)
 	}
-	if rawHeader != "" {
-		if strings.ContainsRune(rawHeader, '\r') {
-			rawHeader = headerIdentityNewlineReplacer.Replace(rawHeader)
-		}
-		for line := range strings.SplitSeq(rawHeader, "\n") {
-			line = strings.TrimSpace(line)
-			if line == "" {
-				continue
-			}
-			if firstK, firstV, delim, ok := splitHeaderIdentityKV(line, strings.TrimSpace); ok && delim == ':' {
-				setHeader(firstK, firstV, true)
-				continue
-			}
-			var curKey string
-			rest := line
-			for rest != "" {
-				var seg string
-				if idx := strings.IndexByte(rest, ';'); idx >= 0 {
-					seg = strings.TrimSpace(rest[:idx])
-					rest = strings.TrimSpace(rest[idx+1:])
-				} else {
-					seg = strings.TrimSpace(rest)
-					rest = ""
-				}
-				if seg == "" {
-					continue
-				}
-				k, v, delim, ok := splitHeaderIdentityKV(seg, strings.TrimSpace)
-				if !ok {
-					if curKey != "" {
-						if prev := hdrs[curKey]; prev != "" {
-							hdrs[curKey] = prev + "; " + seg
-						} else {
-							hdrs[curKey] = seg
-						}
-					}
-					continue
-				}
-				lk := strings.ToLower(k)
-				if _, wholeLine := headerIdentitySemicolonValues[lk]; wholeLine {
-					val := v
-					if rest != "" {
-						if val != "" {
-							val = val + "; " + rest
-						} else {
-							val = rest
-						}
-					}
-					setHeader(lk, val, delim == ':')
-					break
-				}
-				setHeader(lk, v, delim == ':')
-				curKey = lk
-			}
-		}
-	}
-	if ua != "" {
-		// This build never let http-user-agent override an explicit empty in-header
-		// User-Agent, only an absent or non-empty one.
-		if cur, exists := hdrs["user-agent"]; !exists || cur != "" {
-			hdrs["user-agent"] = ua
-		}
-	}
-	if ref != "" {
-		hdrs["referer"] = ref
-	}
-	if len(hdrs) == 0 {
-		return ""
-	}
-	keys := make([]string, 0, len(hdrs))
-	for k := range hdrs {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	var b strings.Builder
-	b.WriteString("hdr:")
-	for i, k := range keys {
-		if i > 0 {
-			b.WriteByte('\n')
-		}
-		b.WriteString(k)
-		b.WriteString(": ")
-		b.WriteString(hdrs[k])
-	}
-	return b.String()
+	return dst
 }
 
 // Key returns the deduplication key for the channel name and stream identity.
 func (ch Channel) Key() string {
+	if ch != nil {
+		if stored := ch[KeyChannelKey]; stored != "" && ch.matchesKeyStamp(stored) {
+			return stored
+		}
+	}
 	return ch.keyForIdentities(ch.FusionIdentity(), ch.RequestHeaderIdentity())
 }
 
@@ -570,7 +621,67 @@ func (ch Channel) keyForIdentities(fusion, reqHdrs string) string {
 
 func (ch Channel) keyForIdentity(identity, reqHdrs string) string {
 	var scratch [256]byte
-	input := append(scratch[:0], strings.ToLower(ch.Name())...)
+	input := appendLowerString(scratch[:0], ch.Name())
+	input = append(input, 0)
+	input = append(input, identity...)
+	if reqHdrs != "" {
+		input = append(input, 0)
+		input = append(input, reqHdrs...)
+	}
+	sum := sha1.Sum(input)
+	var key [16]byte
+	hex.Encode(key[:], sum[:8])
+	if ch != nil {
+		if stored := ch[KeyChannelKey]; stored == string(key[:]) {
+			ch.storeKeyStamp(stored)
+			return stored
+		}
+	}
+	k := string(key[:])
+	if ch != nil {
+		ch.storeKeyStamp(k)
+	}
+	return k
+}
+
+// KeyWithOverrides computes the channel key as if KeyChannelKey were unset and the
+// supplied Stalker portal/MAC and request header fields replaced ch's values, without
+// cloning or mutating ch.
+func (ch Channel) KeyWithOverrides(stalkerPortal, stalkerMAC, httpHeader, httpUA, httpRef string) string {
+	var uaLit string
+	if ch != nil {
+		uaLit = ch[KeyHTTPUserAgentLiteral]
+	}
+	reqHdrs := requestHeaderIdentityParts(httpHeader, httpUA, httpRef, uaLit, false)
+	identity := ch.FusionIdentity()
+	if identity == "" {
+		identity = ch.URL()
+		if cmd := strings.TrimSpace(ch[KeyStalkerCmd]); cmd != "" {
+			portal := normalizePortalKey(stalkerPortal)
+			mac := strings.ToLower(strings.TrimSpace(stalkerMAC))
+			stalkerSuffix := ""
+			if mt := strings.ToLower(strings.TrimSpace(ch[KeyStalkerMediaType])); mt != "" && mt != "itv" {
+				stalkerSuffix += "\x00type=" + mt
+			}
+			if ep := strings.TrimSpace(ch[KeyStalkerSeries]); ep != "" {
+				stalkerSuffix += "\x00series=" + ep
+			}
+			switch {
+			case mac != "":
+				identity = "stalker-mac:" + portal + "\x00" + mac + "\x00" + cmd + stalkerSuffix
+			case portal != "":
+				identity = "stalker:" + portal + "\x00" + cmd + stalkerSuffix
+			case identity == "":
+				identity = "stalker-cmd:" + cmd + stalkerSuffix
+			}
+		} else if identity == "" {
+			if sid := strings.TrimSpace(ch[KeyStreamID]); sid != "" {
+				identity = "stream-id:" + sid
+			}
+		}
+	}
+	var scratch [256]byte
+	input := appendLowerString(scratch[:0], ch.Name())
 	input = append(input, 0)
 	input = append(input, identity...)
 	if reqHdrs != "" {
@@ -586,6 +697,9 @@ func (ch Channel) keyForIdentity(identity, reqHdrs string) string {
 // EnsureKey populates KeyChannelKey and refreshes legacy split Fusion and header-scoped keys.
 func (ch Channel) EnsureKey() {
 	if ch == nil {
+		return
+	}
+	if stored := ch[KeyChannelKey]; stored != "" && ch.matchesKeyStamp(stored) {
 		return
 	}
 	fusion, headers := ch.FusionIdentity(), ch.RequestHeaderIdentity()

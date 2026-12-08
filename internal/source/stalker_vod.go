@@ -1,10 +1,12 @@
 package source
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
 	stdjson "encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
@@ -289,8 +291,7 @@ func decodeStalkerRawPage(r io.Reader, maxEntries int, maxBytes int64) (page sta
 	}
 	lr := &catalogLimitReader{r: r, limit: maxBytes}
 	br := newBOMStrippingReader(lr)
-	dec := stdjson.NewDecoder(br)
-	dec.UseNumber()
+	dec := newCatalogJSONDecoder(br)
 
 	classifyErr := func(parseErr error, detail string) error {
 		if lr.exceeded {
@@ -337,29 +338,26 @@ func decodeStalkerRawPage(r io.Reader, maxEntries int, maxBytes int64) (page sta
 
 	decodePageField := func(key string) error {
 		page.explicitList = true
-		value, err := dec.Token()
+		count, err := readCatalogIntField(dec)
 		if err != nil {
 			return err
 		}
-		var count int64
-		switch v := value.(type) {
-		case stdjson.Number:
-			count, err = v.Int64()
-		case string:
-			count, err = strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-		}
-		if err == nil && count > 0 {
+		if count > 0 {
 			if key == "total_items" {
 				page.totalItems = count
 			} else {
 				page.maxPageItems = count
 			}
 		}
-		return skipJSONAfterToken(dec, value)
+		return nil
 	}
 
-	decodeItems := func(open stdjson.Delim) error {
-		for dec.More() {
+	decodeItems := func(open jsontext.Kind) error {
+		endKind := jsontext.Kind(']')
+		if open == '{' {
+			endKind = '}'
+		}
+		for dec.PeekKind() != endKind {
 			entries++
 			if entries > maxEntries {
 				return &model.SourceError{
@@ -369,14 +367,15 @@ func decodeStalkerRawPage(r io.Reader, maxEntries int, maxBytes int64) (page sta
 				}
 			}
 			if open == '{' {
-				if _, err := dec.Token(); err != nil {
+				if _, err := dec.ReadToken(); err != nil {
 					return classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
 				}
 			}
-			var rawElem stdjson.RawMessage
-			if err := dec.Decode(&rawElem); err != nil {
+			val, err := dec.ReadValue()
+			if err != nil {
 				return classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
 			}
+			rawElem := stdjson.RawMessage(bytes.Clone(val))
 			parsedBytes += int64(len(rawElem))
 			if parsedBytes > maxBytes || lr.exceeded {
 				return &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 媒体列表体积超过上限", Err: errPlaylistTooLarge}
@@ -386,136 +385,143 @@ func decodeStalkerRawPage(r io.Reader, maxEntries int, maxBytes int64) (page sta
 			}
 			page.items = append(page.items, rawElem)
 		}
-		endTok, err := dec.Token()
+		endTok, err := dec.ReadToken()
 		if err != nil {
 			return classifyErr(err, "Stalker 媒体列表 JSON 被截断")
 		}
-		if endTok != stdjson.Delim(']') && endTok != stdjson.Delim('}') {
+		if endTok.Kind() != endKind {
 			return &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 媒体列表 JSON 缺少闭合符"}
 		}
 		return nil
 	}
 
-	tok, err := dec.Token()
+	tok, err := dec.ReadToken()
 	if err != nil {
 		return stalkerRawPage{}, classifyErr(err, "Stalker 接口返回无效 JSON")
 	}
-	if delim, ok := tok.(stdjson.Delim); !ok || delim != '{' {
+	if tok.Kind() != '{' {
 		return stalkerRawPage{}, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 接口返回格式无效"}
 	}
 
-	for dec.More() {
-		keyTok, err := dec.Token()
+	for dec.PeekKind() != '}' {
+		keyTok, err := dec.ReadToken()
 		if err != nil {
 			return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
 		}
-		key, ok := keyTok.(string)
-		if !ok {
+		if keyTok.Kind() != '"' {
 			return stalkerRawPage{}, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 接口返回无效字段名"}
 		}
-		switch key {
+		switch key := keyTok.String(); key {
 		case "total_items", "max_page_items":
 			if err := decodePageField(key); err != nil {
 				return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
 			}
 		case "error", "message":
-			valTok, err := dec.Token()
-			if err != nil {
-				return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
-			}
-			if str, ok := valTok.(string); ok {
-				if isStalkerAuthErrorText(str) {
+			if dec.PeekKind() == '"' {
+				valTok, err := dec.ReadToken()
+				if err != nil {
+					return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
+				}
+				if isStalkerAuthErrorText(valTok.String()) {
 					return stalkerRawPage{}, &model.SourceError{Kind: model.ErrKindAuth, Stage: "stalker"}
 				}
-			} else if err := skipJSONAfterToken(dec, valTok); err != nil {
+			} else if err := dec.SkipValue(); err != nil {
 				return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
 			}
 		case "js":
-			jsTok, err := dec.Token()
-			if err != nil {
-				return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
-			}
-			switch v := jsTok.(type) {
-			case string:
-				if isStalkerAuthErrorText(v) {
+			switch dec.PeekKind() {
+			case '"':
+				valTok, err := dec.ReadToken()
+				if err != nil {
+					return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
+				}
+				if isStalkerAuthErrorText(valTok.String()) {
 					return stalkerRawPage{}, &model.SourceError{Kind: model.ErrKindAuth, Stage: "stalker"}
 				}
-			case stdjson.Delim:
-				switch v {
-				case '[':
-					if err := decodeItems(v); err != nil {
-						return stalkerRawPage{}, err
+			case '[':
+				if _, err := dec.ReadToken(); err != nil {
+					return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
+				}
+				if err := decodeItems('['); err != nil {
+					return stalkerRawPage{}, err
+				}
+			case '{':
+				if _, err := dec.ReadToken(); err != nil {
+					return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
+				}
+				for dec.PeekKind() != '}' {
+					subKeyTok, err := dec.ReadToken()
+					if err != nil {
+						return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
 					}
-				case '{':
-					for dec.More() {
-						subKeyTok, err := dec.Token()
-						if err != nil {
+					if subKeyTok.Kind() != '"' {
+						return stalkerRawPage{}, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 接口返回无效字段名"}
+					}
+					switch subKey := subKeyTok.String(); subKey {
+					case "total_items", "max_page_items":
+						if err := decodePageField(subKey); err != nil {
 							return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
 						}
-						subKey, ok := subKeyTok.(string)
-						if !ok {
-							return stalkerRawPage{}, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 接口返回无效字段名"}
+					case "error", "message":
+						if dec.PeekKind() == '"' {
+							subValTok, err := dec.ReadToken()
+							if err != nil {
+								return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
+							}
+							if isStalkerAuthErrorText(subValTok.String()) {
+								return stalkerRawPage{}, &model.SourceError{Kind: model.ErrKindAuth, Stage: "stalker"}
+							}
+						} else if err := dec.SkipValue(); err != nil {
+							return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
 						}
-						switch subKey {
-						case "total_items", "max_page_items":
-							if err := decodePageField(subKey); err != nil {
+					case "data":
+						page.explicitList = true
+						switch dataKind := dec.PeekKind(); dataKind {
+						case '[', '{':
+							if _, err := dec.ReadToken(); err != nil {
 								return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
 							}
-						case "error", "message":
-							subValTok, err := dec.Token()
-							if err != nil {
-								return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
-							}
-							if str, ok := subValTok.(string); ok {
-								if isStalkerAuthErrorText(str) {
-									return stalkerRawPage{}, &model.SourceError{Kind: model.ErrKindAuth, Stage: "stalker"}
-								}
-							} else if err := skipJSONAfterToken(dec, subValTok); err != nil {
-								return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
-							}
-						case "data":
-							page.explicitList = true
-							dataTok, err := dec.Token()
-							if err != nil {
-								return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
-							}
-							if d, ok := dataTok.(stdjson.Delim); ok && (d == '[' || d == '{') {
-								if err := decodeItems(d); err != nil {
-									return stalkerRawPage{}, err
-								}
-							} else if err := skipJSONAfterToken(dec, dataTok); err != nil {
-								return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
+							if err := decodeItems(dataKind); err != nil {
+								return stalkerRawPage{}, err
 							}
 						default:
-							if err := skipJSONValue(dec); err != nil {
+							if err := dec.SkipValue(); err != nil {
 								return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
 							}
 						}
+					default:
+						if err := dec.SkipValue(); err != nil {
+							return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
+						}
 					}
-					endJS, err := dec.Token()
-					if err != nil {
-						return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 被截断")
-					}
-					if d, ok := endJS.(stdjson.Delim); !ok || d != '}' {
-						return stalkerRawPage{}, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 媒体列表 JSON 缺少闭合符"}
-					}
+				}
+				endJS, err := dec.ReadToken()
+				if err != nil {
+					return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 被截断")
+				}
+				if endJS.Kind() != '}' {
+					return stalkerRawPage{}, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 媒体列表 JSON 缺少闭合符"}
+				}
+			default:
+				if err := dec.SkipValue(); err != nil {
+					return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
 				}
 			}
 		default:
-			if err := skipJSONValue(dec); err != nil {
+			if err := dec.SkipValue(); err != nil {
 				return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
 			}
 		}
 	}
 
-	endObj, err := dec.Token()
+	endObj, err := dec.ReadToken()
 	if err != nil {
 		return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 被截断")
 	}
-	if d, ok := endObj.(stdjson.Delim); !ok || d != '}' {
+	if endObj.Kind() != '}' {
 		return stalkerRawPage{}, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 媒体列表 JSON 缺少闭合符"}
 	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
 		return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表包含多余或截断数据")
 	}
 	if lr.exceeded {
@@ -629,9 +635,11 @@ func (s *StalkerClient) fetchPaginatedMediaRaw(ctx context.Context, queryPrefix 
 		}
 
 		addedOnPage := 0
+		var idReader bytes.Reader
+		idDec := newCatalogJSONDecoder(&idReader)
 		for _, raw := range page.items {
-			item := ojson.ParseBytes(raw)
-			if id := xtreamText(item.Get("id")); id != "" {
+			id := extractJSONObjectTextField(&idReader, idDec, raw, "id")
+			if id != "" {
 				if _, dup := seenIDs[id]; dup {
 					continue
 				}
@@ -668,6 +676,150 @@ func (s *StalkerClient) fetchPaginatedMediaRaw(ctx context.Context, queryPrefix 
 	return all, nil
 }
 
+func extractJSONObjectTextField(r *bytes.Reader, dec *jsontext.Decoder, raw []byte, field string) string {
+	if len(raw) == 0 || raw[0] != '{' {
+		return ""
+	}
+	r.Reset(raw)
+	dec.Reset(r, jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true))
+	if _, err := dec.ReadToken(); err != nil {
+		return ""
+	}
+	for dec.PeekKind() != '}' {
+		keyTok, err := dec.ReadToken()
+		if err != nil {
+			return ""
+		}
+		if keyTok.String() == field {
+			v, _ := readCatalogTextField(dec)
+			return v
+		}
+		if err := dec.SkipValue(); err != nil {
+			return ""
+		}
+	}
+	return ""
+}
+
+type stalkerMediaItemFields struct {
+	id              string
+	cmd             string
+	name            string
+	oName           string
+	catID           string
+	screenshotURI   string
+	logo            string
+	pic             string
+	description     string
+	actors          string
+	genresStr       string
+	year            string
+	added           string
+	ratingIMDB      string
+	ratingKinopoisk string
+	rating          string
+	durationMin     int64
+}
+
+func decodeStalkerMediaItem(r *bytes.Reader, dec *jsontext.Decoder, raw []byte) stalkerMediaItemFields {
+	var f stalkerMediaItemFields
+	if len(raw) == 0 || raw[0] != '{' {
+		return f
+	}
+	r.Reset(raw)
+	dec.Reset(r, jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true))
+	if _, err := dec.ReadToken(); err != nil {
+		return f
+	}
+	for dec.PeekKind() != '}' {
+		keyTok, err := dec.ReadToken()
+		if err != nil {
+			break
+		}
+		switch keyTok.String() {
+		case "id":
+			f.id, _ = readCatalogTextField(dec)
+		case "cmd":
+			f.cmd, _ = readCatalogTextField(dec)
+		case "name":
+			f.name, _ = readCatalogTextField(dec)
+		case "o_name":
+			f.oName, _ = readCatalogTextField(dec)
+		case "category_id":
+			f.catID, _ = readCatalogTextField(dec)
+		case "screenshot_uri":
+			f.screenshotURI, _ = readCatalogTextField(dec)
+		case "logo":
+			f.logo, _ = readCatalogTextField(dec)
+		case "pic":
+			f.pic, _ = readCatalogTextField(dec)
+		case "description":
+			f.description, _ = readCatalogTextField(dec)
+		case "actors":
+			f.actors, _ = readCatalogTextField(dec)
+		case "genres_str":
+			f.genresStr, _ = readCatalogTextField(dec)
+		case "year":
+			f.year, _ = readCatalogTextField(dec)
+		case "added":
+			f.added, _ = readCatalogTextField(dec)
+		case "rating_imdb":
+			f.ratingIMDB, _ = readCatalogTextField(dec)
+		case "rating_kinopoisk":
+			f.ratingKinopoisk, _ = readCatalogTextField(dec)
+		case "rating":
+			f.rating, _ = readCatalogTextField(dec)
+		case "time":
+			f.durationMin, _ = readCatalogIntField(dec)
+		default:
+			_ = dec.SkipValue()
+		}
+	}
+	return f
+}
+
+// fetchStalkerMediaCatalog handles the shared Stalker session setup, category fetch,
+// paginated raw-item fetch, and post-renegotiation category reload for VOD and Series.
+func (s *StalkerClient) fetchStalkerMediaCatalog(ctx context.Context, mediaType, failDetail string) (portalURL, mac string, catMap map[string]string, catOrder []string, rawItems []stdjson.RawMessage, err error) {
+	portalURL = strings.TrimSpace(s.PortalURL)
+	mac = normalizeMAC(s.MAC)
+	if mac == "" {
+		return "", "", nil, nil, nil, &model.SourceError{Kind: model.ErrKindValidation, Stage: "stalker", Detail: "请填写 MAC 地址（例如 00:1A:79:XX:XX:XX）"}
+	}
+	if _, err := s.ensureSession(ctx); err != nil {
+		if isDownloadTimeout(err) || errors.Is(err, context.Canceled) {
+			return "", "", nil, nil, nil, downloadError("stalker", "", err)
+		}
+		return "", "", nil, nil, nil, err
+	}
+
+	catMap, catOrder, err = s.fetchStalkerCategories(ctx, mediaType)
+	if err != nil {
+		return "", "", nil, nil, nil, downloadError("stalker", "", err)
+	}
+	catalogGen := s.sessionGen
+	rawItems, err = s.fetchPaginatedMediaRaw(ctx, "?type="+mediaType+"&action=get_ordered_list&category=*&sortby=added", s.mediaPageLimit(), nil)
+	if err != nil {
+		if isDownloadTimeout(err) || errors.Is(err, context.Canceled) {
+			return "", "", nil, nil, nil, downloadError("stalker", "", err)
+		}
+		var sourceErr *model.SourceError
+		if errors.As(err, &sourceErr) {
+			return "", "", nil, nil, nil, sourceErr
+		}
+		return "", "", nil, nil, nil, &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: failDetail, Err: scrubURLError(err)}
+	}
+	if s.sessionGen != catalogGen {
+		// The item pages detected a stale seeded session and renegotiated it, so
+		// reload the categories before grouping items under the previous session's names.
+		catMap, catOrder, err = s.fetchStalkerCategories(ctx, mediaType)
+		if err != nil {
+			return "", "", nil, nil, nil, downloadError("stalker", "", err)
+		}
+	}
+	return portalURL, mac, catMap, catOrder, rawItems, nil
+}
+
 // FetchVOD fetches VOD categories and movies from a Stalker / Ministra portal.
 func (s *StalkerClient) FetchVOD(ctx context.Context) (*MediaCatalogResult, error) {
 	ctx, cancel := playlistDownloadContext(ctx)
@@ -677,99 +829,53 @@ func (s *StalkerClient) FetchVOD(ctx context.Context) (*MediaCatalogResult, erro
 	}
 	defer s.releaseOp()
 
-	portalURL := strings.TrimSpace(s.PortalURL)
-	mac := normalizeMAC(s.MAC)
-	if mac == "" {
-		return nil, &model.SourceError{Kind: model.ErrKindValidation, Stage: "stalker", Detail: "请填写 MAC 地址（例如 00:1A:79:XX:XX:XX）"}
-	}
-	if _, err := s.ensureSession(ctx); err != nil {
-		if isDownloadTimeout(err) || errors.Is(err, context.Canceled) {
-			return nil, downloadError("stalker", "", err)
-		}
+	portalURL, mac, catMap, catOrder, rawItems, err := s.fetchStalkerMediaCatalog(ctx, "vod", "获取 Stalker 点播列表失败")
+	if err != nil {
 		return nil, err
-	}
-
-	catMap, catOrder, err := s.fetchStalkerCategories(ctx, "vod")
-	if err != nil {
-		return nil, downloadError("stalker", "", err)
-	}
-	catalogGen := s.sessionGen
-	rawItems, err := s.fetchPaginatedMediaRaw(ctx, "?type=vod&action=get_ordered_list&category=*&sortby=added", s.mediaPageLimit(), nil)
-	if err != nil {
-		if isDownloadTimeout(err) || errors.Is(err, context.Canceled) {
-			return nil, downloadError("stalker", "", err)
-		}
-		var sourceErr *model.SourceError
-		if errors.As(err, &sourceErr) {
-			return nil, sourceErr
-		}
-		return nil, &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "获取 Stalker 点播列表失败", Err: scrubURLError(err)}
-	}
-	if s.sessionGen != catalogGen {
-		// The item pages detected a stale seeded session and renegotiated it, so
-		// the categories fetched before that point describe the expired session
-		// (a stale token often answers with an empty {"js":[]}). The new endpoint
-		// may issue the same token string, so compare the session generation
-		// rather than the token, and reload before grouping the items.
-		catMap, catOrder, err = s.fetchStalkerCategories(ctx, "vod")
-		if err != nil {
-			return nil, downloadError("stalker", "", err)
-		}
 	}
 
 	items := make([]model.Channel, 0, len(rawItems))
 	usedCats := make(map[string]struct{})
 	fallbackGroups := make([]string, 0, len(rawItems))
+	parsedLogoBase, hasLogoBase := portalLogoBaseURL(portalURL)
+	var itemReader bytes.Reader
+	itemDec := newCatalogJSONDecoder(&itemReader)
 
 	for _, raw := range rawItems {
-		item := ojson.ParseBytes(raw)
-		cmd := xtreamText(item.Get("cmd"))
-		if cmd == "" {
+		f := decodeStalkerMediaItem(&itemReader, itemDec, raw)
+		if f.cmd == "" {
 			continue
 		}
-		name := firstNonEmptyXtream(xtreamText(item.Get("name")), xtreamText(item.Get("o_name")), model.DefaultUntitledChannel)
-		catID := xtreamText(item.Get("category_id"))
-		group := catMap[catID]
+		name := firstNonEmptyXtream(f.name, f.oName, model.DefaultUntitledChannel)
+		group := catMap[f.catID]
 		if group == "" {
 			group = model.DefaultUncategorizedGroup
 		}
 		usedCats[group] = struct{}{}
 		fallbackGroups = append(fallbackGroups, group)
 
-		listedURL := guardStalkerAbsoluteLink(stripStalkerCmdPrefix(cmd), portalURL)
-		poster := resolvePortalLogoURL(portalURL, firstNonEmptyXtream(
-			xtreamText(item.Get("screenshot_uri")),
-			xtreamText(item.Get("logo")),
-			xtreamText(item.Get("pic")),
-		))
-		plot := xtreamText(item.Get("description"))
-		year := extractVODYear(xtreamText(item.Get("year")), xtreamText(item.Get("added")))
-		rating := firstNonEmptyXtream(
-			xtreamText(item.Get("rating_imdb")),
-			xtreamText(item.Get("rating_kinopoisk")),
-			xtreamText(item.Get("rating")),
-		)
-		added := xtreamText(item.Get("added"))
-		durationMin := xtreamInteger(item.Get("time"))
+		listedURL := guardStalkerAbsoluteLink(stripStalkerCmdPrefix(f.cmd), portalURL)
+		poster := resolvePortalLogoURLWithBase(parsedLogoBase, hasLogoBase, firstNonEmptyXtream(f.screenshotURI, f.logo, f.pic))
+		year := extractVODYear(f.year, f.added)
+		rating := firstNonEmptyXtream(f.ratingIMDB, f.ratingKinopoisk, f.rating)
 
-		ch := model.Channel{
-			model.KeyName:             name,
-			model.KeyURL:              listedURL,
-			model.KeyStalkerCmd:       cmd,
-			model.KeyStalkerPortal:    portalURL,
-			model.KeyStalkerMAC:       mac,
-			model.KeyStalkerMediaType: "vod",
-			model.KeyGroupTitle:       group,
-			model.KeyMediaMode:        "vod",
-		}
-		if id := xtreamText(item.Get("id")); id != "" {
-			ch[model.KeyStreamID] = id
+		ch := make(model.Channel, 14)
+		ch[model.KeyName] = name
+		ch[model.KeyURL] = listedURL
+		ch[model.KeyStalkerCmd] = f.cmd
+		ch[model.KeyStalkerPortal] = portalURL
+		ch[model.KeyStalkerMAC] = mac
+		ch[model.KeyStalkerMediaType] = "vod"
+		ch[model.KeyGroupTitle] = group
+		ch[model.KeyMediaMode] = "vod"
+		if f.id != "" {
+			ch[model.KeyStreamID] = f.id
 		}
 		if poster != "" {
 			ch[model.KeyTvgLogo] = poster
 		}
-		if plot != "" {
-			ch[model.KeyVODPlot] = model.LimitVODMetadata(plot)
+		if f.description != "" {
+			ch[model.KeyVODPlot] = model.LimitVODMetadata(f.description)
 		}
 		if year != "" {
 			ch[model.KeyVODYear] = year
@@ -777,11 +883,11 @@ func (s *StalkerClient) FetchVOD(ctx context.Context) (*MediaCatalogResult, erro
 		if rating != "" {
 			ch[model.KeyVODRating] = model.LimitVODMetadata(rating)
 		}
-		if added != "" {
-			ch[model.KeyVODAdded] = model.LimitVODMetadata(added)
+		if f.added != "" {
+			ch[model.KeyVODAdded] = model.LimitVODMetadata(f.added)
 		}
-		if durationMin > 0 && durationMin <= maxPanelDurationSec/60 {
-			ch[model.KeyMediaDurationSec] = strconv.FormatInt(durationMin*60, 10)
+		if f.durationMin > 0 && f.durationMin <= maxPanelDurationSec/60 {
+			ch[model.KeyMediaDurationSec] = strconv.FormatInt(f.durationMin*60, 10)
 		}
 		ch.EnsureKey()
 		items = append(items, ch)
@@ -803,81 +909,45 @@ func (s *StalkerClient) FetchSeries(ctx context.Context) (*SeriesCatalogResult, 
 	}
 	defer s.releaseOp()
 
-	portalURL := strings.TrimSpace(s.PortalURL)
-	mac := normalizeMAC(s.MAC)
-	if mac == "" {
-		return nil, &model.SourceError{Kind: model.ErrKindValidation, Stage: "stalker", Detail: "请填写 MAC 地址（例如 00:1A:79:XX:XX:XX）"}
-	}
-	if _, err := s.ensureSession(ctx); err != nil {
-		if isDownloadTimeout(err) || errors.Is(err, context.Canceled) {
-			return nil, downloadError("stalker", "", err)
-		}
+	portalURL, mac, catMap, catOrder, rawItems, err := s.fetchStalkerMediaCatalog(ctx, "series", "获取 Stalker 剧集列表失败")
+	if err != nil {
 		return nil, err
-	}
-
-	catMap, catOrder, err := s.fetchStalkerCategories(ctx, "series")
-	if err != nil {
-		return nil, downloadError("stalker", "", err)
-	}
-	catalogGen := s.sessionGen
-	rawItems, err := s.fetchPaginatedMediaRaw(ctx, "?type=series&action=get_ordered_list&category=*&sortby=added", s.mediaPageLimit(), nil)
-	if err != nil {
-		if isDownloadTimeout(err) || errors.Is(err, context.Canceled) {
-			return nil, downloadError("stalker", "", err)
-		}
-		var sourceErr *model.SourceError
-		if errors.As(err, &sourceErr) {
-			return nil, sourceErr
-		}
-		return nil, &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "获取 Stalker 剧集列表失败", Err: scrubURLError(err)}
-	}
-	if s.sessionGen != catalogGen {
-		// The item pages renegotiated a stale seeded session (possibly to an
-		// endpoint issuing the same token), so reload the categories before the
-		// items group under the previous session's names.
-		catMap, catOrder, err = s.fetchStalkerCategories(ctx, "series")
-		if err != nil {
-			return nil, downloadError("stalker", "", err)
-		}
 	}
 
 	items := make([]SeriesItem, 0, len(rawItems))
 	usedCats := make(map[string]struct{})
 	fallbackGroups := make([]string, 0, len(rawItems))
+	parsedLogoBase, hasLogoBase := portalLogoBaseURL(portalURL)
+	var itemReader bytes.Reader
+	itemDec := newCatalogJSONDecoder(&itemReader)
 
 	for _, raw := range rawItems {
-		item := ojson.ParseBytes(raw)
-		id := xtreamText(item.Get("id"))
-		if id == "" {
+		f := decodeStalkerMediaItem(&itemReader, itemDec, raw)
+		if f.id == "" {
 			continue
 		}
-		name := firstNonEmptyXtream(xtreamText(item.Get("name")), xtreamText(item.Get("o_name")), model.DefaultUntitledChannel)
-		catID := xtreamText(item.Get("category_id"))
-		group := catMap[catID]
+		name := firstNonEmptyXtream(f.name, f.oName, model.DefaultUntitledChannel)
+		group := catMap[f.catID]
 		if group == "" {
 			group = model.DefaultUncategorizedGroup
 		}
 		usedCats[group] = struct{}{}
 		fallbackGroups = append(fallbackGroups, group)
 
-		cover := resolvePortalLogoURL(portalURL, firstNonEmptyXtream(
-			xtreamText(item.Get("screenshot_uri")),
-			xtreamText(item.Get("logo")),
-			xtreamText(item.Get("pic")),
-		))
+		cover := resolvePortalLogoURLWithBase(parsedLogoBase, hasLogoBase, firstNonEmptyXtream(f.screenshotURI, f.logo, f.pic))
 		items = append(items, SeriesItem{
-			SeriesID:      id,
+			SeriesID:      f.id,
 			Name:          name,
 			Cover:         cover,
-			Plot:          model.LimitVODMetadata(xtreamText(item.Get("description"))),
-			Cast:          xtreamText(item.Get("actors")),
-			Genre:         firstNonEmptyXtream(xtreamText(item.Get("genres_str")), group),
-			ReleaseDate:   extractVODYear(xtreamText(item.Get("year")), xtreamText(item.Get("added"))),
-			Rating:        model.LimitVODMetadata(firstNonEmptyXtream(xtreamText(item.Get("rating_imdb")), xtreamText(item.Get("rating_kinopoisk")), xtreamText(item.Get("rating")))),
+			Plot:          model.LimitVODMetadata(f.description),
+			Cast:          f.actors,
+			Genre:         firstNonEmptyXtream(f.genresStr, group),
+			ReleaseDate:   extractVODYear(f.year, f.added),
+			Rating:        model.LimitVODMetadata(firstNonEmptyXtream(f.ratingIMDB, f.ratingKinopoisk, f.rating)),
 			CategoryName:  group,
 			StalkerPortal: portalURL,
 			StalkerMAC:    mac,
-			StalkerCmd:    xtreamText(item.Get("cmd")),
+			StalkerCmd:    f.cmd,
 		})
 	}
 

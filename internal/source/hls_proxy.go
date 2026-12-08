@@ -8,7 +8,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
-	"io"
+	"hash"
 	"iter"
 	"maps"
 	"math"
@@ -79,8 +79,62 @@ var (
 	hlsQuotedAttribute     = regexp.MustCompile(`(?:^|[^A-Za-z0-9_-])([A-Za-z0-9-]+[ \t]*=[ \t]*"[^"]*")`)
 	hlsQuotedOrIVAttribute = regexp.MustCompile(`(?:^|[^A-Za-z0-9_-])([A-Za-z0-9-]+[ \t]*=[ \t]*"[^"]*"|IV[ \t]*=[^,]*)`)
 	hlsVariableName        = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
-	hlsUnquotedURI         = regexp.MustCompile(`(?i)(^|[^A-Za-z0-9_-])(URI|SERVER-URI)[ \t]*=`)
 )
+
+// hasHLSUnquotedURI reports whether s contains an ASCII case-insensitive URI= or
+// SERVER-URI= attribute assignment (with optional spaces/tabs before '=') preceded
+// by start-of-string or a non-name byte, matching `(?i)(^|[^A-Za-z0-9_-])(URI|SERVER-URI)[ \t]*=`.
+func hasHLSUnquotedURI(s string) bool {
+	if strings.IndexByte(s, '=') < 0 {
+		return false
+	}
+	isNameOrUnderscore := func(b byte) bool {
+		return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] != '=' {
+			continue
+		}
+		end := i
+		for end > 0 && (s[end-1] == ' ' || s[end-1] == '\t') {
+			end--
+		}
+		if end >= 3 && strings.EqualFold(s[end-3:end], "URI") {
+			if end == 3 || !isNameOrUnderscore(s[end-4]) {
+				return true
+			}
+			if end >= 10 && strings.EqualFold(s[end-10:end], "SERVER-URI") {
+				if end == 10 || !isNameOrUnderscore(s[end-11]) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// normalizeHLSLineBreaks strips a leading UTF-8 BOM and collapses CRLF and lone CR
+// into LF in a single pass, returning text unchanged with zero allocations when no CR
+// is present.
+func normalizeHLSLineBreaks(text string) string {
+	text = strings.TrimPrefix(text, "\uFEFF")
+	if strings.IndexByte(text, '\r') < 0 {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	for i := 0; i < len(text); i++ {
+		if text[i] == '\r' {
+			b.WriteByte('\n')
+			if i+1 < len(text) && text[i+1] == '\n' {
+				i++
+			}
+			continue
+		}
+		b.WriteByte(text[i])
+	}
+	return b.String()
+}
 
 // hlsForbiddenSeparator rejects NUL, VT and FF, which some players treat as
 // line or attribute delimiters. CR is normalized separately as a line break.
@@ -355,28 +409,50 @@ func (a *HLSProxyTargets) nextFetchSeq() uint64 {
 	return a.fetchSeq.Add(1)
 }
 
-type hlsProxyTokenKey [32]byte
+type hlsProxyTokenKey struct {
+	key  [32]byte
+	pool sync.Pool
+}
 
 func (a *HLSProxyTargets) tokenKeyLocked() *hlsProxyTokenKey {
 	if a.tokenKey == nil {
 		a.tokenKey = new(hlsProxyTokenKey)
-		_, _ = rand.Read(a.tokenKey[:])
+		_, _ = rand.Read(a.tokenKey.key[:])
 	}
 	return a.tokenKey
+}
+
+type hlsTokenHMAC struct {
+	mac hash.Hash
+	buf [256]byte
+	sum [sha256.Size]byte
 }
 
 // Derive the same opaque token in every staged batch without publishing a
 // target or reserving registry space. Length prefixes distinguish the fields.
 func (secret *hlsProxyTokenKey) token(key hlsProxyTargetKey) string {
-	mac := hmac.New(sha256.New, secret[:])
-	_, _ = mac.Write([]byte{byte(key.kind)})
-	var size [8]byte
-	for _, field := range [...]string{key.url, key.definitions, key.staticDefinitions} {
-		binary.BigEndian.PutUint64(size[:], uint64(len(field)))
-		_, _ = mac.Write(size[:])
-		_, _ = io.WriteString(mac, field)
+	h, _ := secret.pool.Get().(*hlsTokenHMAC)
+	if h == nil {
+		h = &hlsTokenHMAC{mac: hmac.New(sha256.New, secret.key[:])}
+	} else {
+		h.mac.Reset()
 	}
-	return hex.EncodeToString(mac.Sum(nil)[:16])
+	h.buf[0] = byte(key.kind)
+	_, _ = h.mac.Write(h.buf[:1])
+	for _, field := range [...]string{key.url, key.definitions, key.staticDefinitions} {
+		binary.BigEndian.PutUint64(h.buf[:8], uint64(len(field)))
+		_, _ = h.mac.Write(h.buf[:8])
+		for off := 0; off < len(field); {
+			n := copy(h.buf[:], field[off:])
+			_, _ = h.mac.Write(h.buf[:n])
+			off += n
+		}
+	}
+	h.mac.Sum(h.sum[:0])
+	var out [32]byte
+	hex.Encode(out[:], h.sum[:16])
+	secret.pool.Put(h)
+	return string(out[:])
 }
 
 func (a *HLSProxyTargets) Register(rawURL string, inherited HLSVariables) string {
@@ -1893,17 +1969,16 @@ func ExpandHLSPlaylistWithVariablesBounded(text string, baseURL *url.URL, inheri
 	if maxBytes <= 0 {
 		maxBytes = MaxExpandedHLSPlaylistBytes
 	}
-	text = strings.TrimPrefix(text, "\uFEFF")
-	text = strings.ReplaceAll(text, "\r\n", "\n")
-	// A lone CR is a line break to every HLS parser. Normalizing it here keeps a bare
-	// "\r" from fusing two lines into one, where the second half would ride along inside
-	// the first as an attribute the rewrite never inspects on its own line.
-	text = strings.ReplaceAll(text, "\r", "\n")
+	text = normalizeHLSLineBreaks(text)
 	// A NUL, VT or FF is never part of a valid manifest, but several parsers end an
 	// attribute list on one, so they would read an attribute this package never saw.
 	if hlsForbiddenSeparator(text) {
 		return "", HLSVariables{}, ErrHLSDisallowedURI
 	}
+	return expandNormalizedHLSPlaylist(text, baseURL, inherited, maxBytes)
+}
+
+func expandNormalizedHLSPlaylist(text string, baseURL *url.URL, inherited HLSVariables, maxBytes int) (string, HLSVariables, error) {
 	if len(text) > maxBytes {
 		return "", HLSVariables{}, ErrHLSPlaylistTooLarge
 	}
@@ -2323,7 +2398,7 @@ func rewriteHLSURIAttributesErr(attrs string, rewrite func(string) (string, erro
 		}
 		valueEnd := valueStart + quote
 		if (nameStart != anchor && !hlsIsNameSeparator(attrs, anchor)) ||
-			(anchor > matchedEnd && hlsUnquotedURI.MatchString(attrs[matchedEnd:anchor])) {
+			(anchor > matchedEnd && hasHLSUnquotedURI(attrs[matchedEnd:anchor])) {
 			return "", ErrHLSDisallowedURI
 		}
 		val := attrs[valueStart:valueEnd]
@@ -2344,7 +2419,7 @@ func rewriteHLSURIAttributesErr(attrs string, rewrite func(string) (string, erro
 		matchedEnd = valueEnd + 1
 		anchor = matchedEnd
 	}
-	if hlsUnquotedURI.MatchString(attrs[matchedEnd:]) || (matchedEnd == 0 && hlsForbiddenSeparator(attrs)) {
+	if hasHLSUnquotedURI(attrs[matchedEnd:]) || (matchedEnd == 0 && hlsForbiddenSeparator(attrs)) {
 		return "", ErrHLSDisallowedURI
 	}
 	if writtenEnd == 0 {
@@ -2452,12 +2527,9 @@ func rewriteProxyHLSPlaylist(text string, baseURL *url.URL, inherited HLSVariabl
 	if maxBytes <= 0 {
 		maxBytes = MaxExpandedHLSPlaylistBytes
 	}
-	// Same line-break normalization and control-byte guard as the expander: this function
-	// splits the playlist on its own, so a manifest that reaches it must not carry a lone
-	// CR or a C0 separator that could hide an attribute from the checks below.
-	text = strings.TrimPrefix(text, "\uFEFF")
-	text = strings.ReplaceAll(text, "\r\n", "\n")
-	text = strings.ReplaceAll(text, "\r", "\n")
+	// Same line-break normalization and control-byte guard as the expander: normalize once
+	// here and hand the already-normalized text to expandNormalizedHLSPlaylist.
+	text = normalizeHLSLineBreaks(text)
 	if hlsForbiddenSeparator(text) {
 		return "", ErrHLSDisallowedURI
 	}
@@ -2486,7 +2558,7 @@ func rewriteProxyHLSPlaylist(text string, baseURL *url.URL, inherited HLSVariabl
 		return proxyURI(abs, ext, vars, kind, role)
 	}
 
-	expanded, variables, err := ExpandHLSPlaylistWithVariablesBounded(text, baseURL, inherited, maxBytes)
+	expanded, variables, err := expandNormalizedHLSPlaylist(text, baseURL, inherited, maxBytes)
 	if err != nil {
 		return "", err
 	}
@@ -2561,7 +2633,7 @@ func rewriteProxyHLSPlaylist(text string, baseURL *url.URL, inherited HLSVariabl
 			continue
 		}
 		tag, rawAttrs, ok := strings.Cut(line, ":")
-		if tag == "#EXT-X-STREAM-INF" || (tag == "#EXT-X-I-FRAME-STREAM-INF" && ParseHLSAttrList(rawAttrs)["URI"] == "") {
+		if tag == "#EXT-X-STREAM-INF" || (tag == "#EXT-X-I-FRAME-STREAM-INF" && findHLSAttr(rawAttrs, "URI") == "") {
 			nextIsVariant = true
 		}
 		if ok && strings.HasPrefix(tag, "#EXT") && tag != "#EXTINF" {
@@ -2575,7 +2647,7 @@ func rewriteProxyHLSPlaylist(text string, baseURL *url.URL, inherited HLSVariabl
 					raw := strings.TrimSpace(rawAttrs)
 					field := &window.sequence
 					if tag == "#EXT-X-SKIP" {
-						raw = ParseHLSAttrList(raw)["SKIPPED-SEGMENTS"]
+						raw = findHLSAttr(raw, "SKIPPED-SEGMENTS")
 						field = &window.skipped
 					} else {
 						window.hasSequence = true
@@ -2586,28 +2658,27 @@ func rewriteProxyHLSPlaylist(text string, baseURL *url.URL, inherited HLSVariabl
 				}
 			case "#EXT-X-MEDIA", "#EXT-X-I-FRAME-STREAM-INF", "#EXT-X-IMAGE-STREAM-INF":
 				vars = variables
-				if uri := ParseHLSAttrList(rawAttrs)["URI"]; uri != "" {
+				if uri := findHLSAttr(rawAttrs, "URI"); uri != "" {
 					vars = inheritForOrigin(baseURL, uri, variables)
 				}
 				kind = hlsResourcePlaylist
 			case "#EXT-X-RENDITION-REPORT":
 				role = hlsReferenceRenditionReport
 				vars = inherited
-				if uri := ParseHLSAttrList(rawAttrs)["URI"]; uri != "" {
+				if uri := findHLSAttr(rawAttrs, "URI"); uri != "" {
 					vars = inheritForOrigin(baseURL, uri, inherited)
 				}
 				kind = hlsResourcePlaylist
 			case "#EXT-X-KEY":
 				kind = hlsResourceKey
-				attrs := ParseHLSAttrList(rawAttrs)
-				if strings.EqualFold(attrs["METHOD"], "NONE") {
+				if strings.EqualFold(findHLSAttr(rawAttrs, "METHOD"), "NONE") {
 					if window != nil {
 						window.clearActiveKeys()
 					}
 				} else {
 					role = hlsReferenceActiveKey
 					if window != nil {
-						window.beginActiveKey(attrs["KEYFORMAT"])
+						window.beginActiveKey(findHLSAttr(rawAttrs, "KEYFORMAT"))
 					}
 				}
 			case "#EXT-X-SESSION-KEY":
@@ -2631,7 +2702,7 @@ func rewriteProxyHLSPlaylist(text string, baseURL *url.URL, inherited HLSVariabl
 					window.trailingParts++
 				}
 			case "#EXT-X-PRELOAD-HINT":
-				switch ParseHLSAttrList(rawAttrs)["TYPE"] {
+				switch findHLSAttr(rawAttrs, "TYPE") {
 				case "MAP":
 					kind = hlsResourceInit
 					defaultExt = ".mp4"
@@ -2701,9 +2772,8 @@ func proxyHLSExtension(ext, defaultExt string) string {
 	}
 }
 
-// ParseHLSAttrList parses a comma-separated HLS attribute list.
-func ParseHLSAttrList(s string) map[string]string {
-	out := make(map[string]string)
+// scanHLSAttrList visits each attribute key/value pair in s using zero allocations.
+func scanHLSAttrList(s string, visit func(rawKey, val string)) {
 	i := 0
 	n := len(s)
 	for i < n {
@@ -2717,10 +2787,10 @@ func ParseHLSAttrList(s string) map[string]string {
 		if i >= n || s[i] != '=' {
 			break
 		}
-		key := strings.ToUpper(strings.TrimSpace(s[kStart:i]))
+		rawKey := strings.TrimSpace(s[kStart:i])
 		i++ // skip '='
 		// HLS attribute lists generated by some packagers carry spaces or tabs
-		// around '=', which the proxy's regex rewriter accepts. Skip them here
+		// around '=', which the proxy's rewriter accepts. Skip them here
 		// too so a quoted value is not read as an unquoted one and its comma
 		// does not truncate the rest of the list.
 		for i < n && (s[i] == ' ' || s[i] == '\t') {
@@ -2732,25 +2802,23 @@ func ParseHLSAttrList(s string) map[string]string {
 		var val string
 		if s[i] == '"' {
 			i++
-			var quoted strings.Builder
+			vStart := i
 			for i < n {
 				// A backslash escapes the next byte inside a quoted value, so
 				// \" is a literal quote rather than the closing delimiter and
 				// the comma and attributes after the value stay in the list.
 				if s[i] == '\\' && i+1 < n {
-					quoted.WriteByte(s[i])
-					quoted.WriteByte(s[i+1])
 					i += 2
 					continue
 				}
 				if s[i] == '"' {
+					val = s[vStart:i]
 					i++
-					break
+					goto emit
 				}
-				quoted.WriteByte(s[i])
 				i++
 			}
-			val = quoted.String()
+			val = s[vStart:i]
 		} else {
 			vStart := i
 			for i < n && s[i] != ',' {
@@ -2758,9 +2826,30 @@ func ParseHLSAttrList(s string) map[string]string {
 			}
 			val = strings.TrimSpace(s[vStart:i])
 		}
-		if key != "" {
-			out[key] = val
+	emit:
+		if rawKey != "" {
+			visit(rawKey, val)
 		}
 	}
+}
+
+// findHLSAttr returns the last value for targetKey (ASCII case-insensitive) in a
+// comma-separated HLS attribute list without allocating a map.
+func findHLSAttr(s, targetKey string) string {
+	var found string
+	scanHLSAttrList(s, func(rawKey, val string) {
+		if strings.EqualFold(rawKey, targetKey) {
+			found = val
+		}
+	})
+	return found
+}
+
+// ParseHLSAttrList parses a comma-separated HLS attribute list.
+func ParseHLSAttrList(s string) map[string]string {
+	out := make(map[string]string)
+	scanHLSAttrList(s, func(rawKey, val string) {
+		out[strings.ToUpper(rawKey)] = val
+	})
 	return out
 }

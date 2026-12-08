@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	stdjson "encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
@@ -792,8 +793,7 @@ func decodeStalkerChannelPage(
 	*stats = stalkerPageStats{}
 	lr := &catalogLimitReader{r: r, limit: maxBytes}
 	br := newBOMStrippingReader(lr)
-	dec := stdjson.NewDecoder(br)
-	dec.UseNumber()
+	dec := newCatalogJSONDecoder(br)
 
 	classifyErr := func(parseErr error, detail string) error {
 		if lr.exceeded {
@@ -844,30 +844,26 @@ func decodeStalkerChannelPage(
 
 	decodePageField := func(key string) error {
 		stats.explicitList = true
-		value, err := dec.Token()
+		count, err := readCatalogIntField(dec)
 		if err != nil {
 			return err
 		}
-		var count int64
-		switch v := value.(type) {
-		case stdjson.Number:
-			count, err = v.Int64()
-		case string:
-			count, err = strconv.ParseInt(strings.TrimSpace(v), 10, 64)
-		}
-		if err == nil && count > 0 {
+		if count > 0 {
 			if key == "total_items" {
 				stats.totalItems = count
 			} else {
 				stats.maxPageItems = count
 			}
 		}
-		return skipJSONAfterToken(dec, value)
+		return nil
 	}
 
-	var rawElem stdjson.RawMessage
+	parsedLogoBase, hasLogoBase := portalLogoBaseURL(portalURL)
+	var elemReader bytes.Reader
+	elemDec := newCatalogJSONDecoder(&elemReader)
+
 	decodeArray := func() error {
-		for dec.More() {
+		for dec.PeekKind() != ']' {
 			entryCount++
 			if entryCount > maxEntries {
 				return &model.SourceError{
@@ -876,7 +872,8 @@ func decodeStalkerChannelPage(
 					Detail: fmt.Sprintf("Stalker 频道数量超过上限（最大 %d）", maxEntries),
 				}
 			}
-			if err := dec.Decode(&rawElem); err != nil {
+			rawElem, err := dec.ReadValue()
+			if err != nil {
 				return classifyErr(err, "Stalker 频道列表 JSON 不完整或格式无效")
 			}
 			parsedBytes += int64(len(rawElem))
@@ -884,27 +881,46 @@ func decodeStalkerChannelPage(
 				return &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 频道列表体积超过上限", Err: errPlaylistTooLarge}
 			}
 
-			item := ojson.ParseBytes(rawElem)
-			cmd := xtreamText(item.Get("cmd"))
+			var cmd, cid, name, gid, xmltvID, logoRaw string
+			if len(rawElem) > 0 && rawElem[0] == '{' {
+				elemReader.Reset(rawElem)
+				elemDec.Reset(&elemReader, jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true))
+				if _, err := elemDec.ReadToken(); err == nil { // '{'
+					for elemDec.PeekKind() != '}' {
+						keyTok, err := elemDec.ReadToken()
+						if err != nil {
+							break
+						}
+						switch keyTok.String() {
+						case "cmd":
+							cmd, _ = readCatalogTextField(elemDec)
+						case "id":
+							cid, _ = readCatalogTextField(elemDec)
+						case "name":
+							name, _ = readCatalogTextField(elemDec)
+						case "tv_genre_id":
+							gid, _ = readCatalogTextField(elemDec)
+						case "xmltv_id":
+							xmltvID, _ = readCatalogTextField(elemDec)
+						case "logo":
+							logoRaw, _ = readCatalogTextField(elemDec)
+						default:
+							_ = elemDec.SkipValue()
+						}
+					}
+				}
+			}
 			if cmd == "" {
-				if cid := xtreamText(item.Get("id")); cid != "" {
+				if cid != "" {
 					stats.filteredIDs = append(stats.filteredIDs, cid)
 				} else {
 					stats.unidentified = append(stats.unidentified, sha256.Sum256(rawElem))
 				}
-				if cap(rawElem) > 64<<10 {
-					rawElem = nil
-				}
 				continue
 			}
-			if cap(rawElem) > 64<<10 {
-				rawElem = nil
-			}
-			name := xtreamText(item.Get("name"))
 			if name == "" {
 				name = model.DefaultUntitledChannel
 			}
-			gid := xtreamText(item.Get("tv_genre_id"))
 			group := genreMap[gid]
 			if group == "" {
 				group = model.DefaultUncategorizedGroup
@@ -913,21 +929,20 @@ func decodeStalkerChannelPage(
 
 			// Exports can fall back to the catalog URL when create_link fails.
 			listedURL := guardStalkerAbsoluteLink(stripStalkerCmdPrefix(cmd), portalURL)
-			ch := model.Channel{
-				model.KeyName:          name,
-				model.KeyURL:           listedURL,
-				model.KeyStalkerCmd:    cmd,
-				model.KeyStalkerPortal: portalURL,
-				model.KeyStalkerMAC:    mac,
-				model.KeyGroupTitle:    group,
-			}
-			if xmltvID := xtreamText(item.Get("xmltv_id")); xmltvID != "" {
+			ch := make(model.Channel, 10)
+			ch[model.KeyName] = name
+			ch[model.KeyURL] = listedURL
+			ch[model.KeyStalkerCmd] = cmd
+			ch[model.KeyStalkerPortal] = portalURL
+			ch[model.KeyStalkerMAC] = mac
+			ch[model.KeyGroupTitle] = group
+			if xmltvID != "" {
 				ch[model.KeyTvgID] = xmltvID
 			}
-			if logo := resolvePortalLogoURL(portalURL, xtreamText(item.Get("logo"))); logo != "" {
+			if logo := resolvePortalLogoURLWithBase(parsedLogoBase, hasLogoBase, logoRaw); logo != "" {
 				ch[model.KeyTvgLogo] = logo
 			}
-			if cid := xtreamText(item.Get("id")); cid != "" {
+			if cid != "" {
 				ch[model.KeyStreamID] = cid
 			}
 			ch.EnsureKey()
@@ -938,136 +953,140 @@ func decodeStalkerChannelPage(
 			channels = append(channels, ch)
 			stats.genreIDs = append(stats.genreIDs, gid)
 		}
-		endTok, err := dec.Token()
+		endTok, err := dec.ReadToken()
 		if err != nil {
 			return classifyErr(err, "Stalker 频道列表 JSON 被截断")
 		}
-		if delim, ok := endTok.(stdjson.Delim); !ok || delim != ']' {
+		if endTok.Kind() != ']' {
 			return &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 频道列表 JSON 缺少闭合符"}
 		}
 		return nil
 	}
 
-	tok, err := dec.Token()
+	tok, err := dec.ReadToken()
 	if err != nil {
 		return nil, nil, classifyErr(err, "Stalker 频道接口返回无效 JSON")
 	}
-	if delim, ok := tok.(stdjson.Delim); !ok || delim != '{' {
+	if tok.Kind() != '{' {
 		return nil, nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 频道接口返回格式无效"}
 	}
 
-	for dec.More() {
-		keyTok, err := dec.Token()
+	for dec.PeekKind() != '}' {
+		keyTok, err := dec.ReadToken()
 		if err != nil {
 			return nil, nil, classifyErr(err, "Stalker 频道列表 JSON 不完整或格式无效")
 		}
-		key, ok := keyTok.(string)
-		if !ok {
+		if keyTok.Kind() != '"' {
 			return nil, nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 频道接口返回无效字段名"}
 		}
-		switch key {
+		switch key := keyTok.String(); key {
 		case "total_items", "max_page_items":
 			if err := decodePageField(key); err != nil {
 				return nil, nil, classifyErr(err, "Stalker 频道列表 JSON 不完整或格式无效")
 			}
 		case "error", "message":
-			valTok, err := dec.Token()
-			if err != nil {
-				return nil, nil, classifyErr(err, "Stalker 频道列表 JSON 不完整或格式无效")
-			}
-			if s, ok := valTok.(string); ok {
-				if isStalkerAuthErrorText(s) {
+			if dec.PeekKind() == '"' {
+				valTok, err := dec.ReadToken()
+				if err != nil {
+					return nil, nil, classifyErr(err, "Stalker 频道列表 JSON 不完整或格式无效")
+				}
+				if isStalkerAuthErrorText(valTok.String()) {
 					return nil, nil, &model.SourceError{Kind: model.ErrKindAuth, Stage: "stalker"}
 				}
-			} else if err := skipJSONAfterToken(dec, valTok); err != nil {
+			} else if err := dec.SkipValue(); err != nil {
 				return nil, nil, classifyErr(err, "Stalker 频道列表 JSON 不完整或格式无效")
 			}
 		case "js":
-			jsTok, err := dec.Token()
-			if err != nil {
-				return nil, nil, classifyErr(err, "Stalker 频道列表 JSON 不完整或格式无效")
-			}
-			switch v := jsTok.(type) {
-			case string:
-				if isStalkerAuthErrorText(v) {
+			switch dec.PeekKind() {
+			case '"':
+				valTok, err := dec.ReadToken()
+				if err != nil {
+					return nil, nil, classifyErr(err, "Stalker 频道列表 JSON 不完整或格式无效")
+				}
+				if isStalkerAuthErrorText(valTok.String()) {
 					return nil, nil, &model.SourceError{Kind: model.ErrKindAuth, Stage: "stalker"}
 				}
-			case stdjson.Delim:
-				switch v {
-				case '[':
-					if err := decodeArray(); err != nil {
-						return nil, nil, err
+			case '[':
+				if _, err := dec.ReadToken(); err != nil {
+					return nil, nil, classifyErr(err, "Stalker 频道列表 JSON 不完整或格式无效")
+				}
+				if err := decodeArray(); err != nil {
+					return nil, nil, err
+				}
+			case '{':
+				if _, err := dec.ReadToken(); err != nil {
+					return nil, nil, classifyErr(err, "Stalker 频道列表 JSON 不完整或格式无效")
+				}
+				for dec.PeekKind() != '}' {
+					subKeyTok, err := dec.ReadToken()
+					if err != nil {
+						return nil, nil, classifyErr(err, "Stalker 频道列表 JSON 不完整或格式无效")
 					}
-				case '{':
-					for dec.More() {
-						subKeyTok, err := dec.Token()
-						if err != nil {
+					if subKeyTok.Kind() != '"' {
+						return nil, nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 频道接口返回无效字段名"}
+					}
+					switch subKey := subKeyTok.String(); subKey {
+					case "total_items", "max_page_items":
+						if err := decodePageField(subKey); err != nil {
 							return nil, nil, classifyErr(err, "Stalker 频道列表 JSON 不完整或格式无效")
 						}
-						subKey, ok := subKeyTok.(string)
-						if !ok {
-							return nil, nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 频道接口返回无效字段名"}
-						}
-						switch subKey {
-						case "total_items", "max_page_items":
-							if err := decodePageField(subKey); err != nil {
-								return nil, nil, classifyErr(err, "Stalker 频道列表 JSON 不完整或格式无效")
-							}
-						case "error", "message":
-							subValTok, err := dec.Token()
+					case "error", "message":
+						if dec.PeekKind() == '"' {
+							subValTok, err := dec.ReadToken()
 							if err != nil {
 								return nil, nil, classifyErr(err, "Stalker 频道列表 JSON 不完整或格式无效")
 							}
-							if s, ok := subValTok.(string); ok {
-								if isStalkerAuthErrorText(s) {
-									return nil, nil, &model.SourceError{Kind: model.ErrKindAuth, Stage: "stalker"}
-								}
-							} else if err := skipJSONAfterToken(dec, subValTok); err != nil {
+							if isStalkerAuthErrorText(subValTok.String()) {
+								return nil, nil, &model.SourceError{Kind: model.ErrKindAuth, Stage: "stalker"}
+							}
+						} else if err := dec.SkipValue(); err != nil {
+							return nil, nil, classifyErr(err, "Stalker 频道列表 JSON 不完整或格式无效")
+						}
+					case "data":
+						stats.explicitList = true
+						if dec.PeekKind() == '[' {
+							if _, err := dec.ReadToken(); err != nil {
 								return nil, nil, classifyErr(err, "Stalker 频道列表 JSON 不完整或格式无效")
 							}
-						case "data":
-							stats.explicitList = true
-							dataTok, err := dec.Token()
-							if err != nil {
-								return nil, nil, classifyErr(err, "Stalker 频道列表 JSON 不完整或格式无效")
+							if err := decodeArray(); err != nil {
+								return nil, nil, err
 							}
-							if d, ok := dataTok.(stdjson.Delim); ok && d == '[' {
-								if err := decodeArray(); err != nil {
-									return nil, nil, err
-								}
-							} else if err := skipJSONAfterToken(dec, dataTok); err != nil {
-								return nil, nil, classifyErr(err, "Stalker 频道列表 JSON 不完整或格式无效")
-							}
-						default:
-							if err := skipJSONValue(dec); err != nil {
-								return nil, nil, classifyErr(err, "Stalker 频道列表 JSON 不完整或格式无效")
-							}
+						} else if err := dec.SkipValue(); err != nil {
+							return nil, nil, classifyErr(err, "Stalker 频道列表 JSON 不完整或格式无效")
+						}
+					default:
+						if err := dec.SkipValue(); err != nil {
+							return nil, nil, classifyErr(err, "Stalker 频道列表 JSON 不完整或格式无效")
 						}
 					}
-					endJS, err := dec.Token()
-					if err != nil {
-						return nil, nil, classifyErr(err, "Stalker 频道列表 JSON 被截断")
-					}
-					if d, ok := endJS.(stdjson.Delim); !ok || d != '}' {
-						return nil, nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 频道列表 JSON 缺少闭合符"}
-					}
+				}
+				endJS, err := dec.ReadToken()
+				if err != nil {
+					return nil, nil, classifyErr(err, "Stalker 频道列表 JSON 被截断")
+				}
+				if endJS.Kind() != '}' {
+					return nil, nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 频道列表 JSON 缺少闭合符"}
+				}
+			default:
+				if err := dec.SkipValue(); err != nil {
+					return nil, nil, classifyErr(err, "Stalker 频道列表 JSON 不完整或格式无效")
 				}
 			}
 		default:
-			if err := skipJSONValue(dec); err != nil {
+			if err := dec.SkipValue(); err != nil {
 				return nil, nil, classifyErr(err, "Stalker 频道列表 JSON 不完整或格式无效")
 			}
 		}
 	}
 
-	endObj, err := dec.Token()
+	endObj, err := dec.ReadToken()
 	if err != nil {
 		return nil, nil, classifyErr(err, "Stalker 频道列表 JSON 被截断")
 	}
-	if d, ok := endObj.(stdjson.Delim); !ok || d != '}' {
+	if endObj.Kind() != '}' {
 		return nil, nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 频道列表 JSON 缺少闭合符"}
 	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
 		return nil, nil, classifyErr(err, "Stalker 频道列表包含多余或截断数据")
 	}
 	if lr.exceeded {
@@ -1292,10 +1311,6 @@ func (s *StalkerClient) openRequestWithToken(ctx context.Context, targetURL, tok
 		return nil, scrubURLError(err)
 	}
 	return resp, nil
-}
-
-func (s *StalkerClient) doRequest(ctx context.Context, targetURL string) ([]byte, error) {
-	return s.doRequestWithToken(ctx, targetURL, s.token)
 }
 
 func (s *StalkerClient) doRequestWithToken(ctx context.Context, targetURL, token string) ([]byte, error) {

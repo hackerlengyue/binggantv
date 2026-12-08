@@ -48,9 +48,9 @@ func stripNonHTTPChannelLogo(ch model.Channel) {
 // catchup defaults, and provider context onto both the primary channel and every alternate route
 // (SubChannels) so standalone snapshots like Favorites and Recently Played enforce identical policy.
 func SnapshotChannelWithSource(ch model.Channel, src *model.Config) model.Channel {
-	prep := newMergeSourceHeaders(src)
+	sctx := newMergeSourceContext(src)
 	snapshot := func(ch model.Channel) model.Channel {
-		cp := materializeSourceContextWithHeaders(ch, src, prep)
+		cp := materializeSourceContext(ch, src, sctx)
 		if strings.TrimSpace(cp[model.KeyStalkerCmd]) != "" {
 			cp.RecomputeKey()
 		}
@@ -64,6 +64,59 @@ func SnapshotChannelWithSource(ch model.Channel, src *model.Config) model.Channe
 		cp.SetSubChannels(subs)
 	}
 	return cp
+}
+
+// SnapshotChannelKeyWithSource computes the exact same source-materialized channel key as
+// SnapshotChannelWithSource(ch, src).RecomputeKey() without cloning ch or unmarshaling/re-marshaling
+// KeySubChannels.
+func SnapshotChannelKeyWithSource(ch model.Channel, src *model.Config) string {
+	return snapshotChannelKeyWithContext(ch, src, newMergeSourceContext(src))
+}
+
+func snapshotChannelKeyWithContext(ch model.Channel, src *model.Config, sctx mergeSourceContext) string {
+	var stalkerPortal, stalkerMAC, httpHeader, httpUA, httpRef string
+	if ch != nil {
+		stalkerPortal = ch[model.KeyStalkerPortal]
+		stalkerMAC = ch[model.KeyStalkerMAC]
+		httpHeader = ch[model.KeyHTTPHeader]
+		httpUA = ch[model.KeyHTTPUserAgent]
+		httpRef = ch[model.KeyHTTPReferrer]
+	}
+	if src != nil && !IsDetachedSourceSnapshot(src, ch) {
+		if sctx.prep != nil {
+			applyPrep := sctx.prep
+			if src.Type == model.ConfigTypeStalker && strings.TrimSpace(ch[model.KeyStalkerCmd]) == "" {
+				if sctx.stalkerPortalOrigin == "" || !allRouteTargetsMatchOrigin(ch, sctx.stalkerPortalOrigin) {
+					applyPrep = sctx.safePrep
+				}
+			}
+			if applyPrep != nil {
+				httpHeader, httpUA, httpRef = computeMergedHeaders(httpHeader, httpUA, httpRef, applyPrep)
+			}
+		}
+		if src.Type == model.ConfigTypeXtream {
+			if sctx.xtreamPortalOrigin == "" || !allRouteTargetsMatchOrigin(ch, sctx.xtreamPortalOrigin) {
+				if httpHeader != "" {
+					headers := StripCredentialHeaders(ParseCustomHeaders(httpHeader))
+					if len(headers) == 0 {
+						httpHeader = ""
+					} else {
+						httpHeader = formatMergeHeaders(headers)
+					}
+				}
+				httpRef = ""
+			}
+		}
+		if src.Type == model.ConfigTypeStalker && strings.TrimSpace(ch[model.KeyStalkerCmd]) != "" {
+			if strings.TrimSpace(stalkerPortal) == "" && strings.TrimSpace(src.RemoteURL) != "" {
+				stalkerPortal = strings.TrimSpace(src.RemoteURL)
+			}
+			if strings.TrimSpace(stalkerMAC) == "" && strings.TrimSpace(src.Password) != "" {
+				stalkerMAC = strings.TrimSpace(src.Password)
+			}
+		}
+	}
+	return ch.KeyWithOverrides(stalkerPortal, stalkerMAC, httpHeader, httpUA, httpRef)
 }
 
 // IsDetachedSourceSnapshot reports whether ch carries Stalker or Xtream identity
@@ -182,16 +235,39 @@ func newMergeSourceHeaders(src *model.Config) *mergeSourceHeaders {
 	return prep
 }
 
-// applyMergeSourceHeaders merges the source's normalized headers under any channel-level
-// overrides. It is the per-channel half of the precomputed template above.
-//
-// RFC 9110 "Name:" with no value is an explicit clear: it suppresses the header a channel
-// would otherwise inherit from the source config (or from the global defaults downstream),
-// so a clear must both stop the dedicated userAgent/referer keys from being populated and
-// survive serialization as a bare "Name:" line.
-func applyMergeSourceHeaders(cp model.Channel, prep *mergeSourceHeaders) {
+// mergeSourceContext caches per-source normalized headers and canonical portal origins
+// so materializing thousands of channels never recomputes them inside the channel loop.
+type mergeSourceContext struct {
+	prep                *mergeSourceHeaders
+	safePrep            *mergeSourceHeaders
+	stalkerPortalOrigin string
+	xtreamPortalOrigin  string
+}
+
+func newMergeSourceContext(src *model.Config) mergeSourceContext {
+	if src == nil {
+		return mergeSourceContext{}
+	}
+	prep := newMergeSourceHeaders(src)
+	sctx := mergeSourceContext{prep: prep}
+	switch src.Type {
+	case model.ConfigTypeStalker:
+		sctx.stalkerPortalOrigin = CanonicalOrigin(stalkerConfigPortalURL(src))
+		if prep != nil {
+			sctx.safePrep = safeOnlyMergeSourceHeaders(prep)
+		}
+	case model.ConfigTypeXtream:
+		sctx.xtreamPortalOrigin = CanonicalOrigin(src.RemoteURL)
+	}
+	return sctx
+}
+
+// computeMergedHeaders merges prep under a channel's own http-header, http-user-agent,
+// and http-referrer without mutating any Channel map.
+func computeMergedHeaders(raw, ua, ref string, prep *mergeSourceHeaders) (outHeader, outUA, outRef string) {
+	outHeader, outUA, outRef = raw, ua, ref
 	var chHdrs map[string]string
-	if raw := cp[model.KeyHTTPHeader]; raw != "" {
+	if raw != "" {
 		chHdrs = ParseCustomHeaders(raw)
 	}
 	// Presence alone marks an override, including an explicit empty-value clear.
@@ -205,21 +281,21 @@ func applyMergeSourceHeaders(cp model.Channel, prep *mergeSourceHeaders) {
 	}
 	// Never copy config User-Agent/Referer into the dedicated keys when the channel already
 	// overrides them in http-header (the dedicated keys have higher precedence).
-	if prep.userAgent != "" && strings.TrimSpace(cp[model.KeyHTTPUserAgent]) == "" && !chHasHeader("User-Agent") {
-		cp[model.KeyHTTPUserAgent] = prep.userAgent
+	if prep.userAgent != "" && strings.TrimSpace(outUA) == "" && !chHasHeader("User-Agent") {
+		outUA = prep.userAgent
 	}
-	if prep.referer != "" && strings.TrimSpace(cp[model.KeyHTTPReferrer]) == "" && !chHasHeader("Referer") {
-		cp[model.KeyHTTPReferrer] = prep.referer
+	if prep.referer != "" && strings.TrimSpace(outRef) == "" && !chHasHeader("Referer") {
+		outRef = prep.referer
 	}
 	// A source-level clear is inherited only by channels that carry no User-Agent/Referer
 	// of their own; a channel's dedicated key or http-header entry always wins.
-	needClearUA := prep.clearUserAgent && strings.TrimSpace(cp[model.KeyHTTPUserAgent]) == "" && !chHasHeader("User-Agent")
-	needClearRef := prep.clearReferer && strings.TrimSpace(cp[model.KeyHTTPReferrer]) == "" && !chHasHeader("Referer")
+	needClearUA := prep.clearUserAgent && strings.TrimSpace(outUA) == "" && !chHasHeader("User-Agent")
+	needClearRef := prep.clearReferer && strings.TrimSpace(outRef) == "" && !chHasHeader("Referer")
 	if len(chHdrs) == 0 && !needClearUA && !needClearRef {
 		if prep.formatted != "" {
-			cp[model.KeyHTTPHeader] = prep.formatted
+			outHeader = prep.formatted
 		}
-		return
+		return outHeader, outUA, outRef
 	}
 	merged := make(map[string]string, len(prep.headers)+len(chHdrs)+2)
 	deleteCI := func(name string) {
@@ -257,36 +333,88 @@ func applyMergeSourceHeaders(cp model.Channel, prep *mergeSourceHeaders) {
 		if v == "" {
 			switch {
 			case strings.EqualFold(k, "User-Agent"):
-				delete(cp, model.KeyHTTPUserAgent)
+				outUA = ""
 			case strings.EqualFold(k, "Referer"):
-				delete(cp, model.KeyHTTPReferrer)
+				outRef = ""
 			}
 		}
 	}
 	if len(merged) == 0 {
-		return
+		return outHeader, outUA, outRef
 	}
-	cp[model.KeyHTTPHeader] = formatMergeHeaders(merged)
+	outHeader = formatMergeHeaders(merged)
+	return outHeader, outUA, outRef
+}
+
+// applyMergeSourceHeaders merges the source's normalized headers under any channel-level
+// overrides. It is the per-channel half of the precomputed template above.
+//
+// RFC 9110 "Name:" with no value is an explicit clear: it suppresses the header a channel
+// would otherwise inherit from the source config (or from the global defaults downstream),
+// so a clear must both stop the dedicated userAgent/referer keys from being populated and
+// survive serialization as a bare "Name:" line.
+func applyMergeSourceHeaders(cp model.Channel, prep *mergeSourceHeaders) {
+	origRaw := cp[model.KeyHTTPHeader]
+	origUA := cp[model.KeyHTTPUserAgent]
+	origRef := cp[model.KeyHTTPReferrer]
+	newRaw, newUA, newRef := computeMergedHeaders(origRaw, origUA, origRef, prep)
+	if newUA != origUA {
+		if newUA == "" {
+			delete(cp, model.KeyHTTPUserAgent)
+		} else {
+			cp[model.KeyHTTPUserAgent] = newUA
+		}
+	}
+	if newRef != origRef {
+		if newRef == "" {
+			delete(cp, model.KeyHTTPReferrer)
+		} else {
+			cp[model.KeyHTTPReferrer] = newRef
+		}
+	}
+	if newRaw != origRaw {
+		cp[model.KeyHTTPHeader] = newRaw
+	}
 }
 
 func formatMergeHeaders(headers map[string]string) string {
-	keys := make([]string, 0, len(headers))
-	for k := range headers {
-		keys = append(keys, k)
+	if len(headers) == 0 {
+		return ""
 	}
-	slices.SortFunc(keys, func(a, b string) int {
-		return strings.Compare(strings.ToLower(a), strings.ToLower(b))
-	})
-	lines := make([]string, 0, len(keys))
-	for _, k := range keys {
-		if v := headers[k]; v != "" {
-			lines = append(lines, k+": "+v)
-			continue
+	type headerKV struct {
+		key   string
+		lower string
+		val   string
+	}
+	var scratch [8]headerKV
+	items := scratch[:0]
+	size := -1
+	for k, v := range headers {
+		items = append(items, headerKV{key: k, lower: strings.ToLower(k), val: v})
+		size += len(k) + 2 // ':' + '\n'
+		if v != "" {
+			size += 1 + len(v) // ' ' + v
 		}
-		// Bare "Name:" is the RFC 9110 explicit clear spelling.
-		lines = append(lines, k+":")
 	}
-	return strings.Join(lines, "\n")
+	slices.SortFunc(items, func(a, b headerKV) int {
+		return strings.Compare(a.lower, b.lower)
+	})
+	var b strings.Builder
+	b.Grow(size)
+	for i, it := range items {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(it.key)
+		if it.val != "" {
+			b.WriteString(": ")
+			b.WriteString(it.val)
+		} else {
+			// Bare "Name:" is the RFC 9110 explicit clear spelling.
+			b.WriteByte(':')
+		}
+	}
+	return b.String()
 }
 
 // stripMaterializedPortalCredentials removes origin-scoped headers from a
@@ -363,6 +491,23 @@ func stalkerConfigPortalURL(src *model.Config) string {
 
 // materializeSourceContextWithHeaders mutates a route owned by its caller.
 func materializeSourceContextWithHeaders(cp model.Channel, src *model.Config, prep *mergeSourceHeaders) model.Channel {
+	sctx := mergeSourceContext{prep: prep}
+	if src != nil {
+		switch src.Type {
+		case model.ConfigTypeStalker:
+			sctx.stalkerPortalOrigin = CanonicalOrigin(stalkerConfigPortalURL(src))
+			if prep != nil {
+				sctx.safePrep = safeOnlyMergeSourceHeaders(prep)
+			}
+		case model.ConfigTypeXtream:
+			sctx.xtreamPortalOrigin = CanonicalOrigin(src.RemoteURL)
+		}
+	}
+	return materializeSourceContext(cp, src, sctx)
+}
+
+// materializeSourceContext mutates a route owned by its caller using precomputed source context.
+func materializeSourceContext(cp model.Channel, src *model.Config, sctx mergeSourceContext) model.Channel {
 	if cp == nil {
 		cp = model.Channel{}
 	}
@@ -370,12 +515,11 @@ func materializeSourceContextWithHeaders(cp model.Channel, src *model.Config, pr
 		return cp
 	}
 	materializeCatchupDefaults(cp, src)
-	if prep != nil {
-		applyPrep := prep
+	if sctx.prep != nil {
+		applyPrep := sctx.prep
 		if src.Type == model.ConfigTypeStalker && strings.TrimSpace(cp[model.KeyStalkerCmd]) == "" {
-			portalOrigin := CanonicalOrigin(stalkerConfigPortalURL(src))
-			if portalOrigin == "" || !allRouteTargetsMatchOrigin(cp, portalOrigin) {
-				applyPrep = safeOnlyMergeSourceHeaders(prep)
+			if sctx.stalkerPortalOrigin == "" || !allRouteTargetsMatchOrigin(cp, sctx.stalkerPortalOrigin) {
+				applyPrep = sctx.safePrep
 			}
 		}
 		if applyPrep != nil {
@@ -391,8 +535,7 @@ func materializeSourceContextWithHeaders(cp model.Channel, src *model.Config, pr
 	// origins say nothing, so an empty or malformed RemoteURL must fail safe
 	// and strip.
 	if src.Type == model.ConfigTypeXtream {
-		portalOrigin := CanonicalOrigin(src.RemoteURL)
-		if portalOrigin == "" || !allRouteTargetsMatchOrigin(cp, portalOrigin) {
+		if sctx.xtreamPortalOrigin == "" || !allRouteTargetsMatchOrigin(cp, sctx.xtreamPortalOrigin) {
 			stripMaterializedPortalCredentials(cp)
 		}
 	}
@@ -455,35 +598,60 @@ func materializeCatchupDefaults(ch model.Channel, src *model.Config) {
 	}
 }
 
-func routeIdentity(ch model.Channel) string {
-	return strings.Join([]string{
-		ch.URL(),
-		strings.ToLower(strings.TrimSpace(ch[model.KeyCatchup])),
-		strings.TrimSpace(ch[model.KeyCatchupSource]),
-		strings.TrimSpace(ch[model.KeyHTTPUserAgent]),
-		strings.TrimSpace(ch[model.KeyHTTPReferrer]),
-		strings.TrimSpace(ch[model.KeyHTTPHeader]),
-		strings.TrimSpace(ch[model.KeyHTTPProxy]),
-		strings.TrimSpace(ch[model.KeySOCKS5Proxy]),
-		strings.TrimSpace(ch[model.KeySourceProxyID]),
-		strings.TrimSpace(ch[model.KeySourceDirectProxy]),
-		strings.TrimSpace(ch[model.KeyIsFusion]),
-		strings.TrimSpace(ch[model.KeyFusionVideo]),
-		strings.TrimSpace(ch[model.KeyFusionAudio]),
-		strings.TrimSpace(ch[model.KeyVideoDelay]),
-		strings.TrimSpace(ch[model.KeyAudioDelay]),
-		strings.TrimSpace(ch[model.KeyStalkerCmd]),
-		strings.TrimSpace(ch[model.KeyStalkerPortal]),
-		strings.TrimSpace(ch[model.KeyStalkerMAC]),
-		strings.TrimSpace(ch[model.KeyStalkerEndpt]),
-		strings.TrimSpace(ch[model.KeyXtreamServer]),
-		strings.TrimSpace(ch[model.KeyXtreamUser]),
-		strings.TrimSpace(ch[model.KeyXtreamPass]),
-	}, "\x00")
+type routeKey struct {
+	url               string
+	catchup           string
+	catchupSource     string
+	httpUserAgent     string
+	httpReferrer      string
+	httpHeader        string
+	httpProxy         string
+	socks5Proxy       string
+	sourceProxyID     string
+	sourceDirectProxy string
+	isFusion          string
+	fusionVideo       string
+	fusionAudio       string
+	videoDelay        string
+	audioDelay        string
+	stalkerCmd        string
+	stalkerPortal     string
+	stalkerMAC        string
+	stalkerEndpt      string
+	xtreamServer      string
+	xtreamUser        string
+	xtreamPass        string
+}
+
+func makeRouteKey(ch model.Channel) routeKey {
+	return routeKey{
+		url:               ch.URL(),
+		catchup:           strings.ToLower(strings.TrimSpace(ch[model.KeyCatchup])),
+		catchupSource:     strings.TrimSpace(ch[model.KeyCatchupSource]),
+		httpUserAgent:     strings.TrimSpace(ch[model.KeyHTTPUserAgent]),
+		httpReferrer:      strings.TrimSpace(ch[model.KeyHTTPReferrer]),
+		httpHeader:        strings.TrimSpace(ch[model.KeyHTTPHeader]),
+		httpProxy:         strings.TrimSpace(ch[model.KeyHTTPProxy]),
+		socks5Proxy:       strings.TrimSpace(ch[model.KeySOCKS5Proxy]),
+		sourceProxyID:     strings.TrimSpace(ch[model.KeySourceProxyID]),
+		sourceDirectProxy: strings.TrimSpace(ch[model.KeySourceDirectProxy]),
+		isFusion:          strings.TrimSpace(ch[model.KeyIsFusion]),
+		fusionVideo:       strings.TrimSpace(ch[model.KeyFusionVideo]),
+		fusionAudio:       strings.TrimSpace(ch[model.KeyFusionAudio]),
+		videoDelay:        strings.TrimSpace(ch[model.KeyVideoDelay]),
+		audioDelay:        strings.TrimSpace(ch[model.KeyAudioDelay]),
+		stalkerCmd:        strings.TrimSpace(ch[model.KeyStalkerCmd]),
+		stalkerPortal:     strings.TrimSpace(ch[model.KeyStalkerPortal]),
+		stalkerMAC:        strings.TrimSpace(ch[model.KeyStalkerMAC]),
+		stalkerEndpt:      strings.TrimSpace(ch[model.KeyStalkerEndpt]),
+		xtreamServer:      strings.TrimSpace(ch[model.KeyXtreamServer]),
+		xtreamUser:        strings.TrimSpace(ch[model.KeyXtreamUser]),
+		xtreamPass:        strings.TrimSpace(ch[model.KeyXtreamPass]),
+	}
 }
 
 type mergeRouteKey struct {
-	playback       string
+	playback       routeKey
 	tvgID          string
 	tvgName        string
 	tvgShift       string
@@ -494,7 +662,7 @@ type mergeRouteKey struct {
 
 func mergeRouteIdentity(ch model.Channel, guideSource string) mergeRouteKey {
 	return mergeRouteKey{
-		playback:       routeIdentity(ch),
+		playback:       makeRouteKey(ch),
 		tvgID:          ch.TvgID(),
 		tvgName:        ch.TvgName(),
 		tvgShift:       strings.TrimSpace(ch[model.KeyTvgShift]),
@@ -652,8 +820,43 @@ func canonicalEPGHeadersFingerprint(headers map[string]string) string {
 
 // RouteFingerprint identifies routes that share a channel key but differ in playback settings.
 func RouteFingerprint(ch model.Channel) string {
-	sum := sha256.Sum256([]byte(routeIdentity(ch)))
-	return hex.EncodeToString(sum[:])
+	rk := makeRouteKey(ch)
+	fields := [...]string{
+		rk.url,
+		rk.catchup,
+		rk.catchupSource,
+		rk.httpUserAgent,
+		rk.httpReferrer,
+		rk.httpHeader,
+		rk.httpProxy,
+		rk.socks5Proxy,
+		rk.sourceProxyID,
+		rk.sourceDirectProxy,
+		rk.isFusion,
+		rk.fusionVideo,
+		rk.fusionAudio,
+		rk.videoDelay,
+		rk.audioDelay,
+		rk.stalkerCmd,
+		rk.stalkerPortal,
+		rk.stalkerMAC,
+		rk.stalkerEndpt,
+		rk.xtreamServer,
+		rk.xtreamUser,
+		rk.xtreamPass,
+	}
+	var scratch [512]byte
+	buf := scratch[:0]
+	for i, f := range fields {
+		if i > 0 {
+			buf = append(buf, 0)
+		}
+		buf = append(buf, f...)
+	}
+	sum := sha256.Sum256(buf)
+	var out [sha256.Size * 2]byte
+	hex.Encode(out[:], sum[:])
+	return string(out[:])
 }
 
 // ResolveConfigEPGURL accepts a guide URL relative to the subscription URL.
@@ -768,11 +971,11 @@ func BuildMergeResult(sources []*model.Config) (*model.PlaylistResult, error) {
 			addGuide(resolveConfigGuideURL(src, tvg))
 		}
 
-		// Normalize this member's headers and guide identity once instead of once per channel.
-		prep := newMergeSourceHeaders(src)
+		// Normalize this member's headers, portal origin, and guide identity once instead of once per channel.
+		sctx := newMergeSourceContext(src)
 		memberGuide := mergeMemberGuideIdentity(src)
 		snapshot := func(raw model.Channel) model.Channel {
-			ch := materializeSourceContextWithHeaders(raw, src, prep)
+			ch := materializeSourceContext(raw, src, sctx)
 			// Local artwork belongs to the member playlist, including on alternate routes.
 			stripNonHTTPChannelLogo(ch)
 			if src.ID != "" {

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	stdjson "encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
@@ -265,11 +266,17 @@ func orderUsedCategories(catOrder []string, usedCats map[string]struct{}, fallba
 	return finalCats
 }
 
-// FetchVOD fetches VOD categories and VOD movie streams from an Xtream Codes panel.
-func (x *XtreamClient) FetchVOD(ctx context.Context) (*MediaCatalogResult, error) {
-	ctx, cancel := playlistDownloadContext(ctx)
-	defer cancel()
+type xtreamCatalogSetup struct {
+	base       string
+	portalHost string
+	streamBase string
+	catMap     map[string]string
+	catOrder   []string
+	resp       *http.Response
+	logoBase   string
+}
 
+func (x *XtreamClient) openXtreamCatalog(ctx context.Context, catAction, streamAction, stage string) (*xtreamCatalogSetup, error) {
 	base, portalHost, err := x.validateCredentials()
 	if err != nil {
 		return nil, err
@@ -278,8 +285,7 @@ func (x *XtreamClient) FetchVOD(ctx context.Context) (*MediaCatalogResult, error
 	if err != nil {
 		return nil, err
 	}
-
-	catRaw, err := x.getAPI(ctx, base, "get_vod_categories", "categories")
+	catRaw, err := x.getAPI(ctx, base, catAction, "categories")
 	if err != nil {
 		return nil, err
 	}
@@ -287,15 +293,135 @@ func (x *XtreamClient) FetchVOD(ctx context.Context) (*MediaCatalogResult, error
 	if err != nil {
 		return nil, err
 	}
-
-	resp, err := x.openAPI(ctx, base, "get_vod_streams", "vod")
+	resp, err := x.openAPI(ctx, base, streamAction, stage)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = resp.Body.Close() }()
+	return &xtreamCatalogSetup{
+		base:       base,
+		portalHost: portalHost,
+		streamBase: streamBase,
+		catMap:     catMap,
+		catOrder:   catOrder,
+		resp:       resp,
+		logoBase:   xtreamResponseLogoBase(resp, base+"/player_api.php"),
+	}, nil
+}
 
-	logoBase := xtreamResponseLogoBase(resp, base+"/player_api.php")
-	items, usedCats, err := x.decodeVODStreams(resp.Body, base, streamBase, logoBase, catMap, maxCatalogEntries, maxCatalogParsedBytes, portalHost)
+// decodeXtreamCatalogStream streams an Xtream VOD or Series JSON array (or PHP sparse-array
+// object) with jsontext.Decoder, enforcing entry-count, byte-budget, and EOF bounds.
+func decodeXtreamCatalogStream(
+	r io.Reader,
+	stage, label string,
+	maxEntries int,
+	maxBytes int64,
+	onElem func(dec *jsontext.Decoder, isObjectEnvelope bool) (extraBytes int64, err error),
+) (isNull bool, err error) {
+	if maxEntries <= 0 {
+		maxEntries = maxCatalogEntries
+	}
+	if maxBytes <= 0 {
+		maxBytes = maxCatalogParsedBytes
+	}
+	lr := &catalogLimitReader{r: r, limit: maxBytes}
+	dec := newCatalogJSONDecoder(newBOMStrippingReader(lr))
+
+	classifyErr := func(parseErr error, fallbackDetail string) error {
+		if lr.exceeded {
+			return newXtreamError(model.ErrKindInvalidContent, stage, XtreamReasonIncompatibleData, "Xtream "+label+"列表体积超过上限", errPlaylistTooLarge)
+		}
+		if lr.err != nil {
+			return newXtreamError(model.ErrKindNetwork, stage, classifyXtreamTransportError(lr.err), "", scrubURLError(lr.err))
+		}
+		return newXtreamError(model.ErrKindInvalidContent, stage, XtreamReasonInvalidJSON, fallbackDetail, parseErr)
+	}
+
+	tok, err := dec.ReadToken()
+	if err != nil {
+		if errors.Is(err, io.EOF) && lr.err == nil && !lr.exceeded {
+			return false, nil
+		}
+		return false, classifyErr(err, "Xtream "+label+"接口返回无效 JSON")
+	}
+	kind := tok.Kind()
+	if kind != 'n' && kind != '[' && kind != '{' {
+		return false, newXtreamDetailError(model.ErrKindInvalidContent, stage, XtreamReasonIncompatibleData, "Xtream "+label+"接口返回格式无效")
+	}
+
+	var endKind jsontext.Kind
+	switch kind {
+	case '[':
+		endKind = ']'
+	case '{':
+		endKind = '}'
+	}
+	entryCount := 0
+	var parsedBytes int64
+
+	// PHP can serialize sparse arrays as objects. Decode member values in wire order.
+	for endKind != 0 && dec.PeekKind() != endKind {
+		entryCount++
+		if entryCount > maxEntries {
+			return false, newXtreamDetailError(
+				model.ErrKindInvalidContent,
+				stage,
+				XtreamReasonIncompatibleData,
+				fmt.Sprintf("Xtream %s数量超过上限（最大 %d）", label, maxEntries),
+			)
+		}
+		if kind == '{' {
+			if _, err := dec.ReadToken(); err != nil {
+				return false, classifyErr(err, "Xtream "+label+"列表 JSON 不完整或格式无效")
+			}
+		}
+		beforeOff := dec.InputOffset()
+		extraBytes, elemErr := onElem(dec, kind == '{')
+		if elemErr != nil {
+			var srcErr *model.SourceError
+			if errors.As(elemErr, &srcErr) {
+				return false, elemErr
+			}
+			return false, classifyErr(elemErr, "Xtream "+label+"列表 JSON 不完整或格式无效")
+		}
+		parsedBytes += (dec.InputOffset() - beforeOff) + extraBytes
+		if parsedBytes > maxBytes || lr.exceeded {
+			return false, newXtreamError(model.ErrKindInvalidContent, stage, XtreamReasonIncompatibleData, "Xtream "+label+"列表体积超过上限", errPlaylistTooLarge)
+		}
+	}
+
+	if endKind != 0 {
+		endTok, err := dec.ReadToken()
+		if err != nil {
+			return false, classifyErr(err, "Xtream "+label+"列表 JSON 被截断")
+		}
+		if endTok.Kind() != endKind {
+			return false, newXtreamDetailError(model.ErrKindInvalidContent, stage, XtreamReasonInvalidJSON, "Xtream "+label+"列表 JSON 缺少闭合符")
+		}
+	}
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
+		return false, classifyErr(err, "Xtream "+label+"列表包含多余或截断数据")
+	}
+	if lr.exceeded {
+		return false, newXtreamError(model.ErrKindInvalidContent, stage, XtreamReasonIncompatibleData, "Xtream "+label+"列表体积超过上限", errPlaylistTooLarge)
+	}
+	if lr.err != nil {
+		return false, newXtreamError(model.ErrKindNetwork, stage, classifyXtreamTransportError(lr.err), "", scrubURLError(lr.err))
+	}
+	return kind == 'n', nil
+}
+
+// FetchVOD fetches VOD categories and VOD movie streams from an Xtream Codes panel.
+func (x *XtreamClient) FetchVOD(ctx context.Context) (*MediaCatalogResult, error) {
+	ctx, cancel := playlistDownloadContext(ctx)
+	defer cancel()
+
+	setup, err := x.openXtreamCatalog(ctx, "get_vod_categories", "get_vod_streams", "vod")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = setup.resp.Body.Close() }()
+
+	items, usedCats, err := x.decodeVODStreams(setup.resp.Body, setup.base, setup.streamBase, setup.logoBase, setup.catMap, maxCatalogEntries, maxCatalogParsedBytes, setup.portalHost)
 	if err != nil {
 		return nil, err
 	}
@@ -307,7 +433,7 @@ func (x *XtreamClient) FetchVOD(ctx context.Context) (*MediaCatalogResult, error
 	}
 	return &MediaCatalogResult{
 		Items:      items,
-		Categories: orderUsedCategories(catOrder, usedCats, fallbackGroups),
+		Categories: orderUsedCategories(setup.catOrder, usedCats, fallbackGroups),
 	}, nil
 }
 
@@ -319,100 +445,92 @@ func (x *XtreamClient) decodeVODStreams(
 	maxBytes int64,
 	portalHost string,
 ) ([]model.Channel, map[string]struct{}, error) {
-	if maxEntries <= 0 {
-		maxEntries = maxCatalogEntries
-	}
-	if maxBytes <= 0 {
-		maxBytes = maxCatalogParsedBytes
-	}
-	lr := &catalogLimitReader{r: r, limit: maxBytes}
-	dec := stdjson.NewDecoder(newBOMStrippingReader(lr))
-
-	classifyErr := func(parseErr error, fallbackDetail string) error {
-		if lr.exceeded {
-			return newXtreamError(model.ErrKindInvalidContent, "vod", XtreamReasonIncompatibleData, "Xtream 点播列表体积超过上限", errPlaylistTooLarge)
-		}
-		if lr.err != nil {
-			return newXtreamError(model.ErrKindNetwork, "vod", classifyXtreamTransportError(lr.err), "", scrubURLError(lr.err))
-		}
-		return newXtreamError(model.ErrKindInvalidContent, "vod", XtreamReasonInvalidJSON, fallbackDetail, parseErr)
-	}
-
-	tok, err := dec.Token()
-	if err != nil {
-		if errors.Is(err, io.EOF) && lr.err == nil && !lr.exceeded {
-			return nil, map[string]struct{}{}, nil
-		}
-		return nil, nil, classifyErr(err, "Xtream 点播接口返回无效 JSON")
-	}
-	delim, _ := tok.(stdjson.Delim)
-	if tok != nil && delim != '[' && delim != '{' {
-		return nil, nil, newXtreamDetailError(model.ErrKindInvalidContent, "vod", XtreamReasonIncompatibleData, "Xtream 点播接口返回格式无效")
-	}
-
 	var channels []model.Channel
 	usedCats := make(map[string]struct{})
-	entryCount := 0
-	var parsedBytes int64
-	var rawElem stdjson.RawMessage
 	moviePrefix := streamBase + "/movie/" + url.PathEscape(x.Username) + "/" + url.PathEscape(x.Password) + "/"
 	mediaScope := xtreamPanelMediaScope(base, x.Username)
+	parsedLogoBase, hasLogoBase := portalLogoBaseURL(logoBase)
 
-	// PHP can serialize sparse arrays as objects. Decode member values in wire order.
-	for delim != 0 && dec.More() {
-		entryCount++
-		if entryCount > maxEntries {
-			return nil, nil, newXtreamDetailError(
-				model.ErrKindInvalidContent,
-				"vod",
-				XtreamReasonIncompatibleData,
-				fmt.Sprintf("Xtream 点播数量超过上限（最大 %d）", maxEntries),
-			)
+	isNull, err := decodeXtreamCatalogStream(r, "vod", "点播", maxEntries, maxBytes, func(dec *jsontext.Decoder, isObjEnv bool) (int64, error) {
+		if dec.PeekKind() != '{' {
+			if err := dec.SkipValue(); err != nil {
+				return 0, err
+			}
+			if isObjEnv {
+				return 0, newXtreamDetailError(model.ErrKindInvalidContent, "vod", XtreamReasonIncompatibleData, "Xtream 点播接口返回格式无效")
+			}
+			return 0, nil
 		}
-		if delim == '{' {
-			if _, err := dec.Token(); err != nil {
-				return nil, nil, classifyErr(err, "Xtream 点播列表 JSON 不完整或格式无效")
+		if _, err := dec.ReadToken(); err != nil {
+			return 0, err
+		}
+		var streamID, extRaw, direct, name, cid, streamIcon, ratingA, ratingB, addedRaw, yearRaw, releaseDate, plot string
+		var hasStreamID, hasDirect bool
+		for dec.PeekKind() != '}' {
+			keyTok, err := dec.ReadToken()
+			if err != nil {
+				return 0, err
+			}
+			switch keyTok.String() {
+			case "stream_id":
+				hasStreamID = true
+				streamID, err = readCatalogTextField(dec)
+			case "container_extension":
+				extRaw, err = readCatalogTextField(dec)
+			case "direct_source":
+				hasDirect = true
+				direct, err = readCatalogTextField(dec)
+			case "name":
+				name, err = readCatalogTextField(dec)
+			case "category_id":
+				cid, err = readCatalogTextField(dec)
+			case "stream_icon":
+				streamIcon, err = readCatalogTextField(dec)
+			case "rating":
+				ratingA, err = readCatalogTextField(dec)
+			case "rating_5based":
+				ratingB, err = readCatalogTextField(dec)
+			case "added":
+				addedRaw, err = readCatalogTextField(dec)
+			case "year":
+				yearRaw, err = readCatalogTextField(dec)
+			case "releaseDate":
+				releaseDate, err = readCatalogTextField(dec)
+			case "plot":
+				plot, err = readCatalogTextField(dec)
+			default:
+				err = dec.SkipValue()
+			}
+			if err != nil {
+				return 0, err
 			}
 		}
-		if err := dec.Decode(&rawElem); err != nil {
-			return nil, nil, classifyErr(err, "Xtream 点播列表 JSON 不完整或格式无效")
+		if _, err := dec.ReadToken(); err != nil {
+			return 0, err
 		}
-		parsedBytes += int64(len(rawElem))
-		if parsedBytes > maxBytes || lr.exceeded {
-			return nil, nil, newXtreamError(model.ErrKindInvalidContent, "vod", XtreamReasonIncompatibleData, "Xtream 点播列表体积超过上限", errPlaylistTooLarge)
+		if isObjEnv && !hasStreamID && !hasDirect {
+			return 0, newXtreamDetailError(model.ErrKindInvalidContent, "vod", XtreamReasonIncompatibleData, "Xtream 点播接口返回格式无效")
 		}
 
-		item := ojson.ParseBytes(rawElem)
-		if delim == '{' && (!item.IsObject() || (!item.Get("stream_id").Exists() && !item.Get("direct_source").Exists())) {
-			return nil, nil, newXtreamDetailError(model.ErrKindInvalidContent, "vod", XtreamReasonIncompatibleData, "Xtream 点播接口返回格式无效")
-		}
-		if cap(rawElem) > 64<<10 {
-			rawElem = nil
-		}
-		streamID := xtreamText(item.Get("stream_id"))
-		ext := sanitizeXtreamContainerExt(xtreamText(item.Get("container_extension")))
-		direct := xtreamText(item.Get("direct_source"))
+		ext := sanitizeXtreamContainerExt(extRaw)
 		playURL := resolveXtreamVODPlayURL(portalHost, direct, moviePrefix, streamID, ext)
 		if playURL == "" {
-			continue
+			return 0, nil
 		}
 
-		name := xtreamText(item.Get("name"))
 		if name == "" {
 			name = model.DefaultUntitledChannel
 		}
-		cid := xtreamText(item.Get("category_id"))
 		group := catMap[cid]
 		if group == "" {
 			group = model.DefaultUncategorizedGroup
 		}
 		usedCats[group] = struct{}{}
 
-		poster := resolvePortalLogoURL(logoBase, xtreamText(item.Get("stream_icon")))
-		rating := firstNonEmptyXtream(xtreamText(item.Get("rating")), xtreamText(item.Get("rating_5based")))
-		added := formatXtreamDateValue(xtreamText(item.Get("added")))
-		year := extractVODYear(xtreamText(item.Get("year")), xtreamText(item.Get("releaseDate")), added)
-		plot := xtreamText(item.Get("plot"))
+		poster := resolvePortalLogoURLWithBase(parsedLogoBase, hasLogoBase, streamIcon)
+		rating := firstNonEmptyXtream(ratingA, ratingB)
+		added := formatXtreamDateValue(addedRaw)
+		year := extractVODYear(yearRaw, releaseDate, added)
 
 		ch := make(model.Channel, 12)
 		ch[model.KeyName] = name
@@ -441,32 +559,13 @@ func (x *XtreamClient) decodeVODStreams(
 			ch[model.KeyVODPlot] = model.LimitVODMetadata(plot)
 		}
 		ch.EnsureKey()
-		parsedBytes += approxChannelBytes(ch)
-		if parsedBytes > maxBytes {
-			return nil, nil, newXtreamError(model.ErrKindInvalidContent, "vod", XtreamReasonIncompatibleData, "Xtream 点播列表体积超过上限", errPlaylistTooLarge)
-		}
 		channels = append(channels, ch)
+		return approxChannelBytes(ch), nil
+	})
+	if err != nil {
+		return nil, nil, err
 	}
-
-	if delim != 0 {
-		endTok, err := dec.Token()
-		if err != nil {
-			return nil, nil, classifyErr(err, "Xtream 点播列表 JSON 被截断")
-		}
-		if endTok != stdjson.Delim(']') && endTok != stdjson.Delim('}') {
-			return nil, nil, newXtreamDetailError(model.ErrKindInvalidContent, "vod", XtreamReasonInvalidJSON, "Xtream 点播列表 JSON 缺少闭合符")
-		}
-	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return nil, nil, classifyErr(err, "Xtream 点播列表包含多余或截断数据")
-	}
-	if lr.exceeded {
-		return nil, nil, newXtreamError(model.ErrKindInvalidContent, "vod", XtreamReasonIncompatibleData, "Xtream 点播列表体积超过上限", errPlaylistTooLarge)
-	}
-	if lr.err != nil {
-		return nil, nil, newXtreamError(model.ErrKindNetwork, "vod", classifyXtreamTransportError(lr.err), "", scrubURLError(lr.err))
-	}
-	if tok == nil {
+	if isNull {
 		return nil, nil, nil
 	}
 	return channels, usedCats, nil
@@ -477,31 +576,13 @@ func (x *XtreamClient) FetchSeries(ctx context.Context) (*SeriesCatalogResult, e
 	ctx, cancel := playlistDownloadContext(ctx)
 	defer cancel()
 
-	base, _, err := x.validateCredentials()
+	setup, err := x.openXtreamCatalog(ctx, "get_series_categories", "get_series", "series")
 	if err != nil {
 		return nil, err
 	}
-	if _, err := x.resolveAccountStreamBase(ctx, base); err != nil {
-		return nil, err
-	}
+	defer func() { _ = setup.resp.Body.Close() }()
 
-	catRaw, err := x.getAPI(ctx, base, "get_series_categories", "categories")
-	if err != nil {
-		return nil, err
-	}
-	catMap, catOrder, err := decodeXtreamCategoryList(catRaw, "categories")
-	if err != nil {
-		return nil, err
-	}
-
-	resp, err := x.openAPI(ctx, base, "get_series", "series")
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	logoBase := xtreamResponseLogoBase(resp, base+"/player_api.php")
-	items, usedCats, err := x.decodeSeriesCatalog(resp.Body, logoBase, catMap, maxCatalogEntries, maxCatalogParsedBytes)
+	items, usedCats, err := x.decodeSeriesCatalog(setup.resp.Body, setup.logoBase, setup.catMap, maxCatalogEntries, maxCatalogParsedBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -512,7 +593,7 @@ func (x *XtreamClient) FetchSeries(ctx context.Context) (*SeriesCatalogResult, e
 	}
 	return &SeriesCatalogResult{
 		Items:      items,
-		Categories: orderUsedCategories(catOrder, usedCats, fallbackGroups),
+		Categories: orderUsedCategories(setup.catOrder, usedCats, fallbackGroups),
 	}, nil
 }
 
@@ -523,83 +604,75 @@ func (x *XtreamClient) decodeSeriesCatalog(
 	maxEntries int,
 	maxBytes int64,
 ) ([]SeriesItem, map[string]struct{}, error) {
-	if maxEntries <= 0 {
-		maxEntries = maxCatalogEntries
-	}
-	if maxBytes <= 0 {
-		maxBytes = maxCatalogParsedBytes
-	}
-	lr := &catalogLimitReader{r: r, limit: maxBytes}
-	dec := stdjson.NewDecoder(newBOMStrippingReader(lr))
-
-	classifyErr := func(parseErr error, fallbackDetail string) error {
-		if lr.exceeded {
-			return newXtreamError(model.ErrKindInvalidContent, "series", XtreamReasonIncompatibleData, "Xtream 剧集列表体积超过上限", errPlaylistTooLarge)
-		}
-		if lr.err != nil {
-			return newXtreamError(model.ErrKindNetwork, "series", classifyXtreamTransportError(lr.err), "", scrubURLError(lr.err))
-		}
-		return newXtreamError(model.ErrKindInvalidContent, "series", XtreamReasonInvalidJSON, fallbackDetail, parseErr)
-	}
-
-	tok, err := dec.Token()
-	if err != nil {
-		if errors.Is(err, io.EOF) && lr.err == nil && !lr.exceeded {
-			return nil, map[string]struct{}{}, nil
-		}
-		return nil, nil, classifyErr(err, "Xtream 剧集接口返回无效 JSON")
-	}
-	delim, _ := tok.(stdjson.Delim)
-	if tok != nil && delim != '[' && delim != '{' {
-		return nil, nil, newXtreamDetailError(model.ErrKindInvalidContent, "series", XtreamReasonIncompatibleData, "Xtream 剧集接口返回格式无效")
-	}
-
 	var items []SeriesItem
 	usedCats := make(map[string]struct{})
-	entryCount := 0
-	var parsedBytes int64
-	var rawElem stdjson.RawMessage
+	parsedLogoBase, hasLogoBase := portalLogoBaseURL(logoBase)
 
-	// PHP can serialize sparse arrays as objects. Decode member values in wire order.
-	for delim != 0 && dec.More() {
-		entryCount++
-		if entryCount > maxEntries {
-			return nil, nil, newXtreamDetailError(
-				model.ErrKindInvalidContent,
-				"series",
-				XtreamReasonIncompatibleData,
-				fmt.Sprintf("Xtream 剧集数量超过上限（最大 %d）", maxEntries),
-			)
+	isNull, err := decodeXtreamCatalogStream(r, "series", "剧集", maxEntries, maxBytes, func(dec *jsontext.Decoder, isObjEnv bool) (int64, error) {
+		if dec.PeekKind() != '{' {
+			if err := dec.SkipValue(); err != nil {
+				return 0, err
+			}
+			if isObjEnv {
+				return 0, newXtreamDetailError(model.ErrKindInvalidContent, "series", XtreamReasonIncompatibleData, "Xtream 剧集接口返回格式无效")
+			}
+			return 0, nil
 		}
-		if delim == '{' {
-			if _, err := dec.Token(); err != nil {
-				return nil, nil, classifyErr(err, "Xtream 剧集列表 JSON 不完整或格式无效")
+		if _, err := dec.ReadToken(); err != nil {
+			return 0, err
+		}
+		var seriesID, name, cid, cover, plot, cast, genre, relA, relB, yearRaw, ratingA, ratingB string
+		var hasSeriesID bool
+		for dec.PeekKind() != '}' {
+			keyTok, err := dec.ReadToken()
+			if err != nil {
+				return 0, err
+			}
+			switch keyTok.String() {
+			case "series_id":
+				hasSeriesID = true
+				seriesID, err = readCatalogTextField(dec)
+			case "name":
+				name, err = readCatalogTextField(dec)
+			case "category_id":
+				cid, err = readCatalogTextField(dec)
+			case "cover":
+				cover, err = readCatalogTextField(dec)
+			case "plot":
+				plot, err = readCatalogTextField(dec)
+			case "cast":
+				cast, err = readCatalogTextField(dec)
+			case "genre":
+				genre, err = readCatalogTextField(dec)
+			case "releaseDate":
+				relA, err = readCatalogTextField(dec)
+			case "release_date":
+				relB, err = readCatalogTextField(dec)
+			case "year":
+				yearRaw, err = readCatalogTextField(dec)
+			case "rating":
+				ratingA, err = readCatalogTextField(dec)
+			case "rating_5based":
+				ratingB, err = readCatalogTextField(dec)
+			default:
+				err = dec.SkipValue()
+			}
+			if err != nil {
+				return 0, err
 			}
 		}
-		if err := dec.Decode(&rawElem); err != nil {
-			return nil, nil, classifyErr(err, "Xtream 剧集列表 JSON 不完整或格式无效")
+		if _, err := dec.ReadToken(); err != nil {
+			return 0, err
 		}
-		parsedBytes += int64(len(rawElem))
-		if parsedBytes > maxBytes || lr.exceeded {
-			return nil, nil, newXtreamError(model.ErrKindInvalidContent, "series", XtreamReasonIncompatibleData, "Xtream 剧集列表体积超过上限", errPlaylistTooLarge)
+		if isObjEnv && !hasSeriesID {
+			return 0, newXtreamDetailError(model.ErrKindInvalidContent, "series", XtreamReasonIncompatibleData, "Xtream 剧集接口返回格式无效")
 		}
-
-		item := ojson.ParseBytes(rawElem)
-		if delim == '{' && (!item.IsObject() || !item.Get("series_id").Exists()) {
-			return nil, nil, newXtreamDetailError(model.ErrKindInvalidContent, "series", XtreamReasonIncompatibleData, "Xtream 剧集接口返回格式无效")
-		}
-		if cap(rawElem) > 64<<10 {
-			rawElem = nil
-		}
-		seriesID := xtreamText(item.Get("series_id"))
 		if seriesID == "" {
-			continue
+			return 0, nil
 		}
-		name := xtreamText(item.Get("name"))
 		if name == "" {
 			name = model.DefaultUntitledChannel
 		}
-		cid := xtreamText(item.Get("category_id"))
 		group := catMap[cid]
 		if group == "" {
 			group = model.DefaultUncategorizedGroup
@@ -609,40 +682,21 @@ func (x *XtreamClient) decodeSeriesCatalog(
 		si := SeriesItem{
 			SeriesID:     seriesID,
 			Name:         name,
-			Cover:        resolvePortalLogoURL(logoBase, xtreamText(item.Get("cover"))),
-			Plot:         model.LimitVODMetadata(xtreamText(item.Get("plot"))),
-			Cast:         xtreamText(item.Get("cast")),
-			Genre:        xtreamText(item.Get("genre")),
-			ReleaseDate:  firstNonEmptyXtream(xtreamText(item.Get("releaseDate")), xtreamText(item.Get("release_date")), xtreamText(item.Get("year"))),
-			Rating:       model.LimitVODMetadata(firstNonEmptyXtream(xtreamText(item.Get("rating")), xtreamText(item.Get("rating_5based")))),
+			Cover:        resolvePortalLogoURLWithBase(parsedLogoBase, hasLogoBase, cover),
+			Plot:         model.LimitVODMetadata(plot),
+			Cast:         cast,
+			Genre:        genre,
+			ReleaseDate:  firstNonEmptyXtream(relA, relB, yearRaw),
+			Rating:       model.LimitVODMetadata(firstNonEmptyXtream(ratingA, ratingB)),
 			CategoryName: group,
 		}
-		parsedBytes += approxSeriesItemBytes(si)
-		if parsedBytes > maxBytes {
-			return nil, nil, newXtreamError(model.ErrKindInvalidContent, "series", XtreamReasonIncompatibleData, "Xtream 剧集列表体积超过上限", errPlaylistTooLarge)
-		}
 		items = append(items, si)
+		return approxSeriesItemBytes(si), nil
+	})
+	if err != nil {
+		return nil, nil, err
 	}
-
-	if delim != 0 {
-		endTok, err := dec.Token()
-		if err != nil {
-			return nil, nil, classifyErr(err, "Xtream 剧集列表 JSON 被截断")
-		}
-		if endTok != stdjson.Delim(']') && endTok != stdjson.Delim('}') {
-			return nil, nil, newXtreamDetailError(model.ErrKindInvalidContent, "series", XtreamReasonInvalidJSON, "Xtream 剧集列表 JSON 缺少闭合符")
-		}
-	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		return nil, nil, classifyErr(err, "Xtream 剧集列表包含多余或截断数据")
-	}
-	if lr.exceeded {
-		return nil, nil, newXtreamError(model.ErrKindInvalidContent, "series", XtreamReasonIncompatibleData, "Xtream 剧集列表体积超过上限", errPlaylistTooLarge)
-	}
-	if lr.err != nil {
-		return nil, nil, newXtreamError(model.ErrKindNetwork, "series", classifyXtreamTransportError(lr.err), "", scrubURLError(lr.err))
-	}
-	if tok == nil {
+	if isNull {
 		return nil, nil, nil
 	}
 	return items, usedCats, nil

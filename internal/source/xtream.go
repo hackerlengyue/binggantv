@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	stdjson "encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
@@ -545,12 +546,25 @@ func resolvePortalLogoURL(baseRaw, rawLogo string) string {
 	if m3u.IsValidHTTPURL(logo) {
 		return logo
 	}
+	base, ok := portalLogoBaseURL(baseRaw)
+	return resolvePortalLogoURLWithBase(base, ok, logo)
+}
+
+// resolvePortalLogoURLWithBase resolves rawLogo against a pre-parsed portalLogoBaseURL
+// so catalog loops do not re-parse the same base URL for every item.
+func resolvePortalLogoURLWithBase(base *url.URL, hasBase bool, rawLogo string) string {
+	logo := strings.TrimSpace(rawLogo)
+	if logo == "" || strings.ContainsRune(logo, '\\') || strings.IndexFunc(logo, unicode.IsControl) >= 0 {
+		return ""
+	}
+	if m3u.IsValidHTTPURL(logo) {
+		return logo
+	}
 	ref, err := url.Parse(logo)
 	if err != nil || ref.IsAbs() {
 		return ""
 	}
-	base, ok := portalLogoBaseURL(baseRaw)
-	if !ok {
+	if !hasBase || base == nil {
 		return ""
 	}
 	resolved := base.ResolveReference(ref).String()
@@ -559,6 +573,85 @@ func resolvePortalLogoURL(baseRaw, rawLogo string) string {
 		return ""
 	}
 	return resolved
+}
+
+func newCatalogJSONDecoder(r io.Reader) *jsontext.Decoder {
+	return jsontext.NewDecoder(r, jsontext.AllowDuplicateNames(true), jsontext.AllowInvalidUTF8(true))
+}
+
+func readCatalogTextField(dec *jsontext.Decoder) (string, error) {
+	switch dec.PeekKind() {
+	case '"', '0':
+		tok, err := dec.ReadToken()
+		if err != nil {
+			return "", err
+		}
+		return strings.TrimSpace(tok.String()), nil
+	default:
+		return "", dec.SkipValue()
+	}
+}
+
+func readCatalogArchiveField(dec *jsontext.Decoder) (bool, error) {
+	switch dec.PeekKind() {
+	case 't':
+		_, err := dec.ReadToken()
+		return true, err
+	case 'f', 'n':
+		_, err := dec.ReadToken()
+		return false, err
+	case '0':
+		tok, err := dec.ReadToken()
+		if err != nil {
+			return false, err
+		}
+		if n, err := tok.Int(); err == nil {
+			return n > 0, nil
+		}
+		if f, err := tok.Float(); err == nil {
+			return int64(f) > 0, nil
+		}
+		return false, nil
+	case '"':
+		tok, err := dec.ReadToken()
+		if err != nil {
+			return false, err
+		}
+		s := strings.TrimSpace(tok.String())
+		if s == "" {
+			return false, nil
+		}
+		if b, err := strconv.ParseBool(s); err == nil {
+			return b, nil
+		}
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return n > 0, nil
+		}
+		if f, err := strconv.ParseFloat(s, 64); err == nil {
+			return int64(f) > 0, nil
+		}
+		return false, nil
+	default:
+		return false, dec.SkipValue()
+	}
+}
+
+func readCatalogIntField(dec *jsontext.Decoder) (int64, error) {
+	switch dec.PeekKind() {
+	case '"', '0':
+		tok, err := dec.ReadToken()
+		if err != nil {
+			return 0, err
+		}
+		raw := strings.TrimSpace(tok.String())
+		n, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return 0, nil
+		}
+		return n, nil
+	default:
+		return 0, dec.SkipValue()
+	}
 }
 
 // portalLogoBaseURL parses a configured portal address or final HTTP response
@@ -603,7 +696,7 @@ func (x *XtreamClient) decodeLiveStreamsWithZone(
 		maxBytes = maxCatalogParsedBytes
 	}
 	lr := &catalogLimitReader{r: r, limit: maxBytes}
-	dec := stdjson.NewDecoder(newBOMStrippingReader(lr))
+	dec := newCatalogJSONDecoder(newBOMStrippingReader(lr))
 
 	classifyErr := func(parseErr error, fallbackDetail string) error {
 		if lr.exceeded {
@@ -617,14 +710,14 @@ func (x *XtreamClient) decodeLiveStreamsWithZone(
 		return newXtreamError(model.ErrKindInvalidContent, "channels", XtreamReasonInvalidJSON, fallbackDetail, parseErr)
 	}
 
-	tok, err := dec.Token()
+	tok, err := dec.ReadToken()
 	if err != nil {
 		if errors.Is(err, io.EOF) && lr.err == nil && !lr.exceeded {
 			return nil, nil, newXtreamDetailError(model.ErrKindInvalidContent, "channels", XtreamReasonEmptyResponse, "Xtream 接口返回空响应")
 		}
 		return nil, nil, classifyErr(err, "Xtream 频道接口返回无效 JSON")
 	}
-	if delim, ok := tok.(stdjson.Delim); !ok || delim != '[' {
+	if tok.Kind() != '[' {
 		return nil, nil, newXtreamDetailError(model.ErrKindInvalidContent, "channels", XtreamReasonIncompatibleData, "Xtream 频道接口返回格式无效")
 	}
 
@@ -632,14 +725,14 @@ func (x *XtreamClient) decodeLiveStreamsWithZone(
 	usedCats := make(map[string]struct{})
 	entryCount := 0
 	var parsedBytes int64
-	var rawElem stdjson.RawMessage
 	livePrefix := streamBase + "/live/" + url.PathEscape(x.Username) + "/" + url.PathEscape(x.Password) + "/"
 	liveSuffix := "." + outputExt
 	catchupPrefix := streamBase + "/streaming/timeshift.php?username=" + url.QueryEscape(x.Username) +
 		"&password=" + url.QueryEscape(x.Password) + "&stream="
 	catchupSuffix := "&start=${(b)yyyy-MM-dd:HH-mm" + catchupZone + "}&duration=${duration_min}"
+	parsedLogoBase, hasLogoBase := portalLogoBaseURL(logoBase)
 
-	for dec.More() {
+	for dec.PeekKind() != ']' {
 		entryCount++
 		if entryCount > maxEntries {
 			return nil, nil, newXtreamDetailError(
@@ -649,22 +742,57 @@ func (x *XtreamClient) decodeLiveStreamsWithZone(
 				fmt.Sprintf("Xtream 频道数量超过上限（最大 %d）", maxEntries),
 			)
 		}
-		if err := dec.Decode(&rawElem); err != nil {
+		beforeOff := dec.InputOffset()
+		if dec.PeekKind() != '{' {
+			if err := dec.SkipValue(); err != nil {
+				return nil, nil, classifyErr(err, "Xtream 频道列表 JSON 不完整或格式无效")
+			}
+			parsedBytes += dec.InputOffset() - beforeOff
+			if parsedBytes > maxBytes || lr.exceeded {
+				return nil, nil, newXtreamError(model.ErrKindInvalidContent, "channels", XtreamReasonIncompatibleData, "Xtream 频道列表体积超过上限", errPlaylistTooLarge)
+			}
+			continue
+		}
+		if _, err := dec.ReadToken(); err != nil { // '{'
 			return nil, nil, classifyErr(err, "Xtream 频道列表 JSON 不完整或格式无效")
 		}
-		parsedBytes += int64(len(rawElem))
+		var streamID, direct, name, cid, epgID, streamIcon string
+		var archiveOn bool
+		for dec.PeekKind() != '}' {
+			keyTok, err := dec.ReadToken()
+			if err != nil {
+				return nil, nil, classifyErr(err, "Xtream 频道列表 JSON 不完整或格式无效")
+			}
+			switch keyTok.String() {
+			case "stream_id":
+				streamID, err = readCatalogTextField(dec)
+			case "direct_source":
+				direct, err = readCatalogTextField(dec)
+			case "name":
+				name, err = readCatalogTextField(dec)
+			case "category_id":
+				cid, err = readCatalogTextField(dec)
+			case "epg_channel_id":
+				epgID, err = readCatalogTextField(dec)
+			case "stream_icon":
+				streamIcon, err = readCatalogTextField(dec)
+			case "tv_archive":
+				archiveOn, err = readCatalogArchiveField(dec)
+			default:
+				err = dec.SkipValue()
+			}
+			if err != nil {
+				return nil, nil, classifyErr(err, "Xtream 频道列表 JSON 不完整或格式无效")
+			}
+		}
+		if _, err := dec.ReadToken(); err != nil { // '}'
+			return nil, nil, classifyErr(err, "Xtream 频道列表 JSON 不完整或格式无效")
+		}
+		parsedBytes += dec.InputOffset() - beforeOff
 		if parsedBytes > maxBytes || lr.exceeded {
 			return nil, nil, newXtreamError(model.ErrKindInvalidContent, "channels", XtreamReasonIncompatibleData, "Xtream 频道列表体积超过上限", errPlaylistTooLarge)
 		}
 
-		item := ojson.ParseBytes(rawElem)
-		// ParseBytes detaches the result. Reuse ordinary records' scratch space
-		// without holding an unusually large entry's buffer for the whole catalog.
-		if cap(rawElem) > 64<<10 {
-			rawElem = nil
-		}
-		streamID := xtreamText(item.Get("stream_id"))
-		direct := xtreamText(item.Get("direct_source"))
 		// Panels commonly report "N/A" (or an empty field) for direct_source; only a
 		// well-formed stream URL may replace the URL derived from stream_id.
 		playURL := ""
@@ -680,24 +808,17 @@ func (x *XtreamClient) decodeLiveStreamsWithZone(
 			// Neither direct_source nor stream_id yields a playable stream.
 			continue
 		}
-		name := xtreamText(item.Get("name"))
 		if name == "" {
 			name = model.DefaultUntitledChannel
 		}
-		cid := xtreamText(item.Get("category_id"))
 		group := catMap[cid]
 		if group == "" {
 			group = model.DefaultUncategorizedGroup
 		}
 		usedCats[group] = struct{}{}
 
-		epgID := xtreamText(item.Get("epg_channel_id"))
-		logo := resolvePortalLogoURL(logoBase, xtreamText(item.Get("stream_icon")))
-		archive := item.Get("tv_archive")
-		if archive.Type == ojson.String {
-			archive.Str = strings.TrimSpace(archive.Str)
-		}
-		hasCatchup := streamID != "" && (archive.Type != ojson.Number && archive.Bool() || archive.Int() > 0)
+		logo := resolvePortalLogoURLWithBase(parsedLogoBase, hasLogoBase, streamIcon)
+		hasCatchup := streamID != "" && archiveOn
 
 		// The primary fields plus the channel key use six entries. Catch-up
 		// routes with guide metadata can exceed one map group.
@@ -731,14 +852,14 @@ func (x *XtreamClient) decodeLiveStreamsWithZone(
 		channels = append(channels, ch)
 	}
 
-	endTok, err := dec.Token()
+	endTok, err := dec.ReadToken()
 	if err != nil {
 		return nil, nil, classifyErr(err, "Xtream 频道列表 JSON 被截断")
 	}
-	if delim, ok := endTok.(stdjson.Delim); !ok || delim != ']' {
+	if endTok.Kind() != ']' {
 		return nil, nil, newXtreamDetailError(model.ErrKindInvalidContent, "channels", XtreamReasonInvalidJSON, "Xtream 频道列表 JSON 缺少闭合符")
 	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+	if _, err := dec.ReadToken(); !errors.Is(err, io.EOF) {
 		return nil, nil, classifyErr(err, "Xtream 频道列表包含多余或截断数据")
 	}
 	if lr.exceeded {
@@ -804,37 +925,6 @@ func approxChannelBytes(ch model.Channel) int64 {
 		total += int64(len(k) + len(v))
 	}
 	return total
-}
-
-func skipJSONValue(dec *stdjson.Decoder) error {
-	tok, err := dec.Token()
-	if err != nil {
-		return err
-	}
-	return skipJSONAfterToken(dec, tok)
-}
-
-func skipJSONAfterToken(dec *stdjson.Decoder, tok stdjson.Token) error {
-	d, ok := tok.(stdjson.Delim)
-	if !ok || (d != '{' && d != '[') {
-		return nil
-	}
-	depth := 1
-	for depth > 0 {
-		t, err := dec.Token()
-		if err != nil {
-			return err
-		}
-		if delim, ok := t.(stdjson.Delim); ok {
-			switch delim {
-			case '{', '[':
-				depth++
-			case '}', ']':
-				depth--
-			}
-		}
-	}
-	return nil
 }
 
 func wrapBareIPv6(raw string) string {
