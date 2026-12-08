@@ -605,6 +605,12 @@ func (s *Session) writePreOpenProbeResult(w http.ResponseWriter, entry *preOpenC
 	entry.mu.Lock()
 	prefix := append([]byte(nil), entry.parkedPrefix...)
 	entry.mu.Unlock()
+	// probeHeader was frozen while the parked prefix was still the sniffed
+	// slice, but a concurrent range request can drive runSpool to append more
+	// bytes while parked. net/http truncates a body that exceeds the declared
+	// Content-Length (http.ErrContentLength), so the length must track the
+	// snapshot actually written.
+	w.Header().Set("Content-Length", strconv.Itoa(len(prefix)))
 	extendRelayWriteDeadline(w)
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(prefix)

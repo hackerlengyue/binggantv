@@ -2400,3 +2400,69 @@ func TestDASHStaticAndDynamicScopesStayIsolatedAcrossOrdersAndXLinks(t *testing.
 		})
 	}
 }
+
+// TestServeDASHManifestRejectsTruncatedContentRange pins the missing guard for
+// a 200 response whose Content-Range declares the complete representation but
+// whose body stopped early. A chunked truncated XLink fragment can end exactly
+// on a </Period> boundary, so it still parses as valid XML: without the
+// body-length check the relay rewrites it and serves HTTP 200, silently
+// dropping every trailing <Period> the declared total promised.
+func TestServeDASHManifestRejectsTruncatedContentRange(t *testing.T) {
+	const full = `<Period xmlns="urn:mpeg:dash:schema:mpd:2011"><BaseURL>live/</BaseURL></Period>` +
+		`<Period xmlns="urn:mpeg:dash:schema:mpd:2011"><BaseURL>trailing/</BaseURL></Period>`
+	const head = `<Period xmlns="urn:mpeg:dash:schema:mpd:2011"><BaseURL>live/</BaseURL></Period>`
+	for _, tc := range []struct {
+		name         string
+		body         string
+		contentRange string
+		wantStatus   int
+	}{
+		{
+			// The truncation the guard must catch: the body is a valid
+			// standalone Period fragment, so only the declared total proves the
+			// trailing Period is missing.
+			name:         "fragment cut after Period",
+			body:         head,
+			contentRange: fmt.Sprintf("bytes 0-%d/%d", len(full)-1, len(full)),
+			wantStatus:   http.StatusBadGateway,
+		},
+		{
+			// A body that advertises exactly its own length is a complete
+			// representation and must keep being served.
+			name:         "complete fragment",
+			body:         head,
+			contentRange: fmt.Sprintf("bytes 0-%d/%d", len(head)-1, len(head)),
+			wantStatus:   http.StatusOK,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			originURL, err := url.Parse("https://media.example.test/live/period.xml")
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp := &http.Response{
+				StatusCode:    http.StatusOK,
+				ContentLength: -1, // chunked 200: no Content-Length to compare up front
+				Header: http.Header{
+					"Content-Type":  {dashMediaType},
+					"Content-Range": {tc.contentRange},
+				},
+				Body:    io.NopCloser(strings.NewReader(tc.body)),
+				Request: &http.Request{URL: originURL},
+			}
+			sess := &Session{
+				ID:          "dash-truncated",
+				LocalURL:    "http://127.0.0.1:8080/proxy/dash-truncated/stream.mpd",
+				OriginalURL: originURL.String(),
+			}
+			rec := httptest.NewRecorder()
+			sess.serveDASHManifest(rec, resp, nil, false, true, false, nil)
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("serveDASHManifest = HTTP %d (%q), want %d", rec.Code, rec.Body.String(), tc.wantStatus)
+			}
+			if tc.wantStatus == http.StatusBadGateway && rec.Body.Len() == 0 {
+				t.Fatal("rejected truncated fragment with an empty error body")
+			}
+		})
+	}
+}

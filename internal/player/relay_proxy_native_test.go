@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -812,5 +813,78 @@ func TestNeedsNativeProxyRelayForOSPolicy(t *testing.T) {
 				t.Fatalf("NeedsNativeProxyRelayForOS(%q, %q) = %v, want %v", tc.goos, tc.rawURL, got, tc.want)
 			}
 		})
+	}
+}
+
+// contentLengthCheckingWriter mirrors net/http's server-side enforcement: a
+// Write that would exceed the declared Content-Length fails with
+// http.ErrContentLength and its bytes are dropped, exactly as the real server
+// truncates the response.
+type contentLengthCheckingWriter struct {
+	header   http.Header
+	status   int
+	body     bytes.Buffer
+	writeErr error
+}
+
+func (w *contentLengthCheckingWriter) Header() http.Header { return w.header }
+
+func (w *contentLengthCheckingWriter) WriteHeader(code int) {
+	if w.status == 0 {
+		w.status = code
+	}
+}
+
+func (w *contentLengthCheckingWriter) Write(p []byte) (int, error) {
+	if declared := w.header.Get("Content-Length"); declared != "" {
+		limit, err := strconv.ParseInt(declared, 10, 64)
+		if err != nil || int64(w.body.Len()+len(p)) > limit {
+			w.writeErr = http.ErrContentLength
+			return 0, http.ErrContentLength
+		}
+	}
+	return w.body.Write(p)
+}
+
+// TestWritePreOpenProbeResultContentLengthTracksParkedPrefix pins the fix for a
+// stale probe Content-Length: executeProxyRequest freezes probeHeader while
+// the parked prefix is still the sniffed slice, but a concurrent range request
+// can drive runSpool to append more bytes before the probe handler writes the
+// cached result. The declared length must describe the bytes actually written,
+// or net/http truncates the probe with http.ErrContentLength.
+func TestWritePreOpenProbeResultContentLengthTracksParkedPrefix(t *testing.T) {
+	initial := bytes.Repeat([]byte("i"), 564)
+	entry := &preOpenCachedResponse{
+		isParked: true,
+		probeHeader: http.Header{
+			"Content-Type":                     {"video/mp4"},
+			"Content-Length":                   {strconv.Itoa(len(initial))},
+			"X-Kankan-Upstream-Content-Length": {"4096"},
+		},
+		parkedPrefix: append([]byte(nil), initial...),
+	}
+	// serveSpoolRange starts runSpool for a parked range request; the spool
+	// grows parkedPrefix past the frozen probe length.
+	entry.mu.Lock()
+	entry.parkedPrefix = append(entry.parkedPrefix, bytes.Repeat([]byte("s"), 4096-len(initial))...)
+	entry.mu.Unlock()
+
+	w := &contentLengthCheckingWriter{header: make(http.Header)}
+	(&Session{}).writePreOpenProbeResult(w, entry)
+
+	if w.writeErr != nil {
+		t.Fatalf("probe write = %v, want nil", w.writeErr)
+	}
+	if w.status != http.StatusOK {
+		t.Fatalf("probe status = %d, want 200", w.status)
+	}
+	if got, want := w.header.Get("Content-Length"), strconv.Itoa(len(entry.parkedPrefix)); got != want {
+		t.Fatalf("Content-Length = %q, want %q", got, want)
+	}
+	if !bytes.Equal(w.body.Bytes(), entry.parkedPrefix) {
+		t.Fatalf("probe body = %d bytes, want the full %d-byte parked prefix", w.body.Len(), len(entry.parkedPrefix))
+	}
+	if got := w.header.Get("X-Kankan-Upstream-Content-Length"); got != "4096" {
+		t.Fatalf("upstream Content-Length header = %q, want 4096", got)
 	}
 }

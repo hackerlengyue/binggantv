@@ -755,6 +755,15 @@ func (s *Session) serveDASHManifest(w http.ResponseWriter, resp *http.Response, 
 		http.Error(w, "upstream DASH manifest exceeds size limit", http.StatusBadGateway)
 		return
 	}
+	// A chunked 200 that declares the whole representation through
+	// Content-Range can still deliver a short body. A truncated XLink fragment
+	// may end on a complete </Period> boundary and parse as valid XML, so
+	// without this check the relay would rewrite it and silently drop every
+	// trailing Period the origin promised.
+	if hlsRangeBodyLengthMismatch(resp, len(raw)) {
+		http.Error(w, "upstream returned a partial DASH manifest", http.StatusBadGateway)
+		return
+	}
 	s.recordBytes(int64(len(raw)))
 	s.recordDASHManifestLiveness(raw)
 	rewritten, err := s.rewriteDASHManifestWithLifetime(raw, resp.Request.URL, fragment, parentPersistent)

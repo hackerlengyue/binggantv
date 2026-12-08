@@ -2045,6 +2045,33 @@ func cloneDefaultHTTPTransport() *http.Transport {
 	}
 }
 
+// requestExplicitGzip asks the origin for a gzip-coded full-body response unless
+// the caller already chose an encoding or the origin nominated Accept-Encoding
+// hop-by-hop. net/http's transport only adds "Accept-Encoding: gzip" itself — and
+// then transparently decodes the response into resp.Uncompressed without any
+// wire-byte counter — when the request carries no Accept-Encoding. An opaque
+// RoundTripper hides the inner *http.Transport, but it still forwards to a
+// transport that follows that rule, so sending the header explicitly is what
+// makes the relay's own decoder (netx.DecodeGzipResponse) always run and always
+// record the coded byte count a Content-Range total can be verified against.
+// Only a visible transport that disables compression opts out; an opaque one
+// cannot say, so it gets the explicit gzip.
+func requestExplicitGzip(req *http.Request, transport http.RoundTripper, nominated map[string]struct{}) {
+	if req == nil || req.Header.Get("Accept-Encoding") != "" {
+		return
+	}
+	if nominatedHas(nominated, "accept-encoding") {
+		return
+	}
+	if transport == nil {
+		transport = http.DefaultTransport
+	}
+	if tr := baseHTTPTransport(transport); tr != nil && tr.DisableCompression {
+		return
+	}
+	req.Header.Set("Accept-Encoding", "gzip")
+}
+
 // baseHTTPTransport returns the *http.Transport behind rt, following Unwrap()
 // links so clients wrapped in retry or same-origin layers can still be cloned
 // and reconfigured (headers timeout, system-proxy policy).
@@ -3146,6 +3173,9 @@ func probeEntryPlaylistPrefix(ctx context.Context, opts StreamOptions) bool {
 	source.ForwardHLSDeliveryDirectives(req.URL, nil)
 	applyRelayProbeHeaders(req, opts, nominated)
 	req.Header.Del("Range")
+	// Sniff and confirm the decoded body, so ask for gzip explicitly instead
+	// of letting the transport decode it invisibly behind an opaque wrapper.
+	requestExplicitGzip(req, client.Transport, nominated)
 	jar := newOriginScopedCookieJar()
 	resp, err := wrapRelayScopedClientNominated(client, jar, opts.URL, allowRestricted, nominated).Do(req)
 	if err != nil {
@@ -4811,13 +4841,13 @@ func (r *RelayServer) executeProxyRequest(
 			transport = http.DefaultTransport
 		}
 		// Request gzip explicitly on full GETs so the timeout can wrap the wire
-		// body before decompression starts. A nominated Accept-Encoding stays off
-		// the wire: net/http's transport would otherwise inject its own gzip.
-		if !headOnly && upReq.Header.Get("Range") == "" && upReq.Header.Get("Accept-Encoding") == "" &&
-			!nominatedHas(sess.nominatedHeaders, "accept-encoding") {
-			if tr := baseHTTPTransport(transport); tr != nil && !tr.DisableCompression {
-				upReq.Header.Set("Accept-Encoding", "gzip")
-			}
+		// body before decompression starts, and so a transport hidden behind an
+		// opaque RoundTripper never transparently decodes a manifest whose
+		// Content-Range total is checked against the relay's wire-byte count. A
+		// nominated Accept-Encoding stays off the wire: net/http's transport
+		// would otherwise inject its own gzip.
+		if !headOnly && upReq.Header.Get("Range") == "" {
+			requestExplicitGzip(upReq, transport, sess.nominatedHeaders)
 		}
 		readTimeout := sess.bodyReadTimeout
 		if readTimeout <= 0 {

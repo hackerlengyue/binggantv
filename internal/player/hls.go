@@ -567,17 +567,15 @@ func resolveHLSPreselectNominated(
 	}
 	// Variant selection needs the complete master playlist.
 	req.Header.Del("Range")
-	// Let the local decoder count wire bytes for Content-Range validation.
-	// Match net/http's default gzip negotiation when it is enabled.
+	// Let the local decoder count wire bytes for Content-Range validation. The
+	// header is set even when an opaque RoundTripper hides the transport:
+	// otherwise the inner net/http transport would transparently decode the
+	// body without leaving a wire-byte count to verify against.
 	transport := client.Transport
 	if transport == nil {
 		transport = http.DefaultTransport
 	}
-	if req.Header.Get("Accept-Encoding") == "" && !nominatedHas(nominated, "accept-encoding") {
-		if tr := baseHTTPTransport(transport); tr != nil && !tr.DisableCompression {
-			req.Header.Set("Accept-Encoding", "gzip")
-		}
-	}
+	requestExplicitGzip(req, transport, nominated)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
