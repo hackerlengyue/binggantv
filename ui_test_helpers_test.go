@@ -6,7 +6,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+
+	"binggantv/internal/model"
+	"binggantv/internal/player"
 )
 
 type dummyTestVideoDecoder struct{ sent bool }
@@ -67,4 +71,97 @@ func newUITesterWith(t testing.TB, view func(), width, height float32, opts ui.T
 		ui.NewTester(func() {}, 1, 1)
 	})
 	return tt
+}
+
+type fakeMiniModeWindow struct {
+	bounds           mygo.Rectangle
+	fullScreen       bool
+	maximized        bool
+	unmaximizeClears bool
+	restoreClears    bool
+	unmaximizeCalls  int
+	restoreCalls     int
+	setBoundsCalls   int
+	setSizeCalls     int
+	alwaysOnTop      bool
+}
+
+func (f *fakeMiniModeWindow) Bounds() mygo.Rectangle     { return f.bounds }
+func (f *fakeMiniModeWindow) IsFullScreen() bool         { return f.fullScreen }
+func (f *fakeMiniModeWindow) IsMaximized() bool          { return f.maximized }
+func (f *fakeMiniModeWindow) SetMinimumSize(int, int)    {}
+func (f *fakeMiniModeWindow) SetBounds(r mygo.Rectangle) { f.bounds = r; f.setBoundsCalls++ }
+func (f *fakeMiniModeWindow) SetSize(w, h int) {
+	f.bounds.Width, f.bounds.Height = w, h
+	f.setSizeCalls++
+}
+func (f *fakeMiniModeWindow) SetAlwaysOnTop(v bool) { f.alwaysOnTop = v }
+func (f *fakeMiniModeWindow) Invalidate()           {}
+func (f *fakeMiniModeWindow) Maximize()             { f.maximized = true }
+func (f *fakeMiniModeWindow) Unmaximize() {
+	f.unmaximizeCalls++
+	if f.unmaximizeClears {
+		f.maximized = false
+	}
+}
+func (f *fakeMiniModeWindow) Restore() {
+	f.restoreCalls++
+	if f.restoreClears {
+		f.maximized = false
+	}
+}
+
+func lastNoticeTitle(a *app) string {
+	if len(a.pendingToasts) == 0 {
+		return ""
+	}
+	return a.pendingToasts[len(a.pendingToasts)-1].Title
+}
+
+func waitForUpdateCheck(t *testing.T, a *app, jobs <-chan func()) {
+	t.Helper()
+	deadline := time.After(5 * time.Second)
+	for a.updateCheckBusy {
+		select {
+		case fn := <-jobs:
+			fn()
+		case <-deadline:
+			t.Fatal("update check did not finish")
+		}
+	}
+}
+
+func newTierTwoZapTestApp() *app {
+	a := &app{settings: defaultUISettings(), disableVideoOpen: true}
+	for _, name := range []string{"First", "Second", "Third"} {
+		a.player.playlist = append(a.player.playlist, model.Channel{model.KeyName: name, model.KeyURL: "https://example.test/" + name + ".ts"})
+	}
+	a.player.channel = a.player.playlist[0]
+	a.player.sessionActive = true
+	return a
+}
+
+func round70TestApp(t *testing.T, surf player.BackendSnapshot) (*app, *fakeNativePlayerSurface, uint64) {
+	t.Helper()
+	a := &app{settings: uiSettings{language: "简体中文"}}
+	fake := newFakeNativePlayerSurface("round70-fake")
+	a.player.nativeSurf = fake
+	a.player.nativeActive = true
+	a.player.nativeSnap = surf
+	a.player.loadReqID = 7
+	a.player.sessionActive = true
+	t.Cleanup(a.clearPlayerExtra)
+	return a, fake, a.player.loadReqID
+}
+
+func wave20LaneBBrowser(t *testing.T) (*app, *browserWindowState, *browserTab) {
+	t.Helper()
+	a := &app{settings: defaultUISettings()}
+	a.settings.language = "en"
+	st := a.browserState()
+	tab := a.browserEnsureTab(st)
+	tab.url = "https://example.test/watch"
+	tab.addressInput = tab.url
+	t.Cleanup(a.closeBrowserRuntime)
+	return a, st, tab
 }
