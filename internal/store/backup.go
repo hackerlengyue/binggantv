@@ -21,6 +21,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/MoeForge/moego/json"
 	"golang.org/x/net/http/httpguts"
@@ -346,6 +347,12 @@ func (s *Store) ExportBackupSelected(sel BackupSelection) (data []byte, err erro
 		// Older stores carried device-local history and WebDAV credentials in ui_state_v1.
 		// Strip both before exporting the portable preferences.
 		scrubLegacyDeviceLocalUIState(settings)
+		// Sanitize invalid legacy drafts BEFORE normalizeBackupProxyAddr, whose
+		// validation rejects an unusable cached address outright. An existing
+		// database must always produce an exportable snapshot.
+		if err := normalizeExportedBackupUIState(settings); err != nil {
+			return nil, err
+		}
 		normProxies := proxies
 		if !sel.UserProxies {
 			// Load named proxies strictly to strip cached named-proxy credentials
@@ -356,9 +363,6 @@ func (s *Store) ExportBackupSelected(sel BackupSelection) (data []byte, err erro
 			}
 		}
 		if err := normalizeBackupProxyAddr(settings, normProxies); err != nil {
-			return nil, err
-		}
-		if err := normalizeExportedBackupUIState(settings); err != nil {
 			return nil, err
 		}
 	}
@@ -551,17 +555,13 @@ func (b *backupChannelBudget) prepareExportChannel(ch model.Channel, ctx exportC
 			ch[key] = model.LimitVODMetadata(value)
 		}
 	}
-	// readBackupRoute enforces the nested field limits. The serialized route list
-	// itself has a separate, larger limit checked by walkBackupRoutes.
-	if depth == 0 {
-		for key, value := range ch {
-			if len(key) > maxBackupStringLen || (key != model.KeySubChannels && len(value) > maxBackupStringLen) {
-				return fmt.Errorf("备份字符串过长（最大 %d 字节）", maxBackupStringLen)
-			}
-		}
-	}
 	ctx.allowLocal = channelAllowsLocal(ch, ctx.allowLocal)
 	ctx.merged = ctx.merged || strings.TrimSpace(ch[model.KeyMergeSourceID]) != ""
+	// A stored channel carries whatever an untrusted playlist or an older build
+	// wrote. Import validation stays strict; only this exported copy is
+	// normalized, so one bad optional attribute can no longer make every
+	// backup of the whole store fail.
+	sanitizeExportedChannel(ch, ctx.allowLocal, depth)
 	if !ctx.allowLocal && isAppManagedCustomLogoPath(ch[model.KeyTvgLogo]) {
 		// An imported custom logo lives in this machine's own logo directory.
 		// A provider snapshot cannot carry that file to another machine, so the
@@ -588,6 +588,366 @@ func (b *backupChannelBudget) prepareExportChannel(ch model.Channel, ctx exportC
 		return err
 	}
 	return b.charge(channelSnapshotBytes(ch))
+}
+
+// stripBackupControls removes Unicode control characters from a single-line
+// exported string. The strict restore validator rejects them, so an exported
+// snapshot must not carry them even when an older database still does.
+func stripBackupControls(s string) string {
+	if !hasControlChars(s) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// truncateBackupUTF8 returns at most limit bytes of s without splitting a
+// multibyte rune.
+func truncateBackupUTF8(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	for limit > 0 && !utf8.RuneStart(s[limit]) {
+		limit--
+	}
+	return s[:limit]
+}
+
+// stripBackupMultilineControls removes control characters from a field that
+// legitimately spans lines (channel names round-trip wrapped titles, and the
+// header draft keeps its own separators). CR, LF and tab survive; everything
+// else control-like is dropped.
+func stripBackupMultilineControls(s string) string {
+	if !hasControlChars(s) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		if r == '\r' || r == '\n' || r == '\t' {
+			b.WriteRune(r)
+			continue
+		}
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {
+			continue
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// backupChannelAllowsMultiline reports whether an exported channel field may
+// keep line breaks. The playlist parser maps the internal x-kankan-name marker
+// into Channel.Name for wrapped titles, so both spellings are handled.
+func backupChannelAllowsMultiline(key string) bool {
+	switch key {
+	case model.KeyName, "x-kankan-name":
+		return true
+	}
+	return false
+}
+
+func isBackupHexByte(c byte) bool {
+	return c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F'
+}
+
+// trimIncompletePercentEscape backs off a trailing "%" or "%X" so a truncated
+// URL never ends inside a percent escape; url.Parse rejects that outright.
+func trimIncompletePercentEscape(s string) string {
+	for {
+		n := len(s)
+		i := n
+		for i > 0 && isBackupHexByte(s[i-1]) {
+			i--
+		}
+		if i > 0 && s[i-1] == '%' && n-i < 2 {
+			s = s[:i-1]
+			continue
+		}
+		return s
+	}
+}
+
+// backupChannelStreamURLValid mirrors validateBackupChannel's stream address
+// rule so a truncated export still passes the restore validator.
+func backupChannelStreamURLValid(raw string, allowLocal bool) bool {
+	addr := strings.TrimSpace(raw)
+	return (m3u.IsSupportedStreamURL(addr) && !strings.ContainsRune(addr, '\\')) ||
+		(allowLocal && isBackupLocalMediaURL(addr))
+}
+
+// truncateBackupURL returns at most limit bytes of a URL that still satisfies
+// valid. It backs off any incomplete percent escape and, when a cut inside
+// userinfo, an IPv6 literal, or a port defeated the direct cut, earlier URL
+// delimiters. A truncated form must also keep the original scheme and host:
+// slicing a long userinfo can otherwise turn part of the credentials into a
+// fake destination. ok is false when no valid truncation exists.
+func truncateBackupURL(s string, limit int, valid func(string) bool) (string, bool) {
+	orig, origErr := url.Parse(strings.TrimSpace(s))
+	// authorityKept guards every candidate: userinfo, IPv6 literals, and ports
+	// all sit before the first path delimiter, so a byte cut that ignores them
+	// can silently retarget the stream. An unparseable original keeps the old
+	// shape checks instead of rejecting everything.
+	authorityKept := func(candidate string) bool {
+		if origErr != nil || orig.Scheme == "" || orig.Host == "" {
+			return true
+		}
+		cand, err := url.Parse(strings.TrimSpace(candidate))
+		return err == nil && cand.Scheme == orig.Scheme && cand.Host == orig.Host
+	}
+	accept := func(candidate string) (string, bool) {
+		if candidate == "" || !valid(candidate) || !authorityKept(candidate) {
+			return "", false
+		}
+		return candidate, true
+	}
+	truncate := func(source string) (string, bool) {
+		candidate := trimIncompletePercentEscape(truncateBackupUTF8(source, limit))
+		if out, ok := accept(candidate); ok {
+			return out, true
+		}
+		search := candidate
+		for attempts := 0; attempts < 8 && len(search) > 0; attempts++ {
+			cut := strings.LastIndexAny(search, "/?#&;")
+			if cut < 0 {
+				break
+			}
+			prefix := trimIncompletePercentEscape(truncateBackupUTF8(source[:cut+1], limit))
+			if out, ok := accept(prefix); ok {
+				return out, true
+			}
+			search = search[:cut]
+		}
+		return "", false
+	}
+	if out, ok := truncate(s); ok {
+		return out, true
+	}
+	// A cut inside userinfo or an IP literal can defeat every delimiter. Parse
+	// the original and rebuild without its credentials so the result names the
+	// same destination; keep the path and query where they fit.
+	if origErr == nil && orig.Scheme != "" && orig.Host != "" {
+		if orig.User != nil {
+			withoutUser := *orig
+			withoutUser.User = nil
+			if out, ok := truncate(withoutUser.String()); ok {
+				return out, true
+			}
+		}
+		// The origin is the only part a truncated stream address can still name
+		// reliably; if even that does not fit, no restorable form exists.
+		origin := orig.Scheme + "://" + orig.Host
+		if len(origin) <= limit {
+			if out, ok := accept(origin); ok {
+				return out, true
+			}
+		}
+	}
+	return "", false
+}
+
+// truncateEssentialBackupValue shortens an identity-bearing channel value to
+// the backup field limit. URL values must stay valid after the cut; ok is false
+// when no valid representation fits and the caller drops the field.
+func truncateEssentialBackupValue(key, value string, allowLocal bool) (string, bool) {
+	switch key {
+	case model.KeyURL, model.KeyFusionVideo, model.KeyFusionAudio:
+		return truncateBackupURL(value, maxBackupStringLen, func(s string) bool {
+			return backupChannelStreamURLValid(s, allowLocal)
+		})
+	}
+	return truncateBackupUTF8(value, maxBackupStringLen), true
+}
+
+// isEssentialBackupChannelValue reports whether key establishes the channel's
+// identity. Such a value is truncated instead of dropped when it exceeds the
+// backup field limit, because dropping it would leave the record restorable
+// only as an invalid channel.
+func isEssentialBackupChannelValue(key string) bool {
+	switch key {
+	case model.KeyURL, model.KeyFusionVideo, model.KeyFusionAudio, model.KeyStalkerCmd, model.KeyStreamID:
+		return true
+	}
+	return false
+}
+
+// sanitizeExportedChannel normalizes one exported channel snapshot into a shape
+// the strict restore validator accepts. It never runs on import data.
+func sanitizeExportedChannel(ch model.Channel, allowLocal bool, depth int) {
+	keyLimit := maxBackupStringLen
+	if depth > 0 {
+		// Nested alternate routes are re-read by readBackupRoute, which applies
+		// the tighter member-name limit.
+		keyLimit = maxBackupSettingKeyLen
+	}
+	for key, value := range ch {
+		if hasControlChars(key) || len(key) > keyLimit {
+			delete(ch, key)
+			continue
+		}
+		if key == model.KeySubChannels {
+			// Embedded route JSON is walked separately and must stay parseable.
+			continue
+		}
+		if key == model.KeyHTTPHeader {
+			// Header lines are separated by newlines and validated line by line
+			// at playback, so only the field-size limit applies here.
+			if len(value) > maxBackupStringLen {
+				delete(ch, key)
+			}
+			continue
+		}
+		cleaned := value
+		if backupChannelAllowsMultiline(key) {
+			// A wrapped channel title legitimately contains line breaks and must
+			// survive the backup round-trip; only other controls are stripped.
+			cleaned = stripBackupMultilineControls(value)
+		} else {
+			cleaned = stripBackupControls(value)
+		}
+		if len(cleaned) > maxBackupStringLen {
+			if !isEssentialBackupChannelValue(key) {
+				delete(ch, key)
+				continue
+			}
+			truncated, ok := truncateEssentialBackupValue(key, cleaned, allowLocal)
+			if !ok {
+				// No valid representation fits the backup limit; dropping the
+				// field is the only way to keep the export restorable.
+				delete(ch, key)
+				continue
+			}
+			cleaned = truncated
+		}
+		if cleaned != value {
+			ch[key] = cleaned
+		}
+	}
+	sanitizeExportedChannelEgress(ch, allowLocal)
+}
+
+// sanitizeExportedChannelEgress drops optional egress fields that strict restore
+// validation would reject. The stream itself is not touched: an invalid stream
+// URL must still fail the export instead of silently pointing elsewhere.
+func sanitizeExportedChannelEgress(ch model.Channel, allowLocal bool) {
+	if raw := ch[model.KeyCatchupSource]; raw != "" {
+		if err := validateBackupChannelCatchupSource(raw, allowLocal); err != nil {
+			delete(ch, model.KeyCatchupSource)
+		}
+	}
+	for _, key := range []string{model.KeyFusionVideo, model.KeyFusionAudio} {
+		raw := ch[key]
+		if raw == "" {
+			continue
+		}
+		addr := strings.TrimSpace(raw)
+		if !(m3u.IsSupportedStreamURL(addr) && !strings.ContainsRune(addr, '\\')) &&
+			!(allowLocal && isBackupLocalMediaURL(addr)) {
+			delete(ch, key)
+		}
+	}
+	for _, key := range []string{model.KeyHTTPProxy, model.KeySOCKS5Proxy} {
+		if err := validateBackupChannelProxy(key, ch[key]); err != nil {
+			delete(ch, key)
+		}
+	}
+	// Provider endpoints steer follow-up requests exactly like the proxy fields,
+	// so a stored value these rules reject is dropped rather than exported.
+	for _, key := range []string{model.KeyStalkerPortal, model.KeyStalkerEndpt, model.KeyXtreamServer} {
+		if raw := ch[key]; raw != "" && !isOptionalBackupHTTPURL(raw) {
+			delete(ch, key)
+		}
+	}
+}
+
+// sanitizeExportedGuideReference keeps an EPG reference only when the restore
+// validator accepts it; a legacy or oversized value exports cleared.
+func sanitizeExportedGuideReference(raw string) string {
+	if raw == "" {
+		return raw
+	}
+	if len(raw) > maxBackupStringLen || !isBackupGuideReference(raw) {
+		return ""
+	}
+	return raw
+}
+
+// sanitizeExportedConfigRemoteURL drops a stored subscription address that the
+// restore validator would refuse. A local config may keep a local media source;
+// every other kind needs an optional http(s) URL, and empty is always legal.
+func sanitizeExportedConfigRemoteURL(cfg *model.Config) {
+	raw := cfg.RemoteURL
+	if raw == "" {
+		return
+	}
+	if len(raw) > maxBackupStringLen {
+		cfg.RemoteURL = ""
+		return
+	}
+	if isOptionalBackupHTTPURL(raw) {
+		return
+	}
+	if isBackupLocalConfig(cfg.Type) && isBackupLocalMediaURL(strings.TrimSpace(raw)) {
+		return
+	}
+	cfg.RemoteURL = ""
+}
+
+// truncateBackupStrings caps every entry of an exported string list at the
+// per-string backup limit so the payload scanner accepts it.
+func truncateBackupStrings(values []string) {
+	for i, value := range values {
+		if len(value) > maxBackupStringLen {
+			values[i] = truncateBackupUTF8(value, maxBackupStringLen)
+		}
+	}
+}
+
+// sanitizeExportedConfigMetaData drops metadata entries the payload scanner
+// would reject. Metadata entries are non-essential flags, so dropping is safe.
+func sanitizeExportedConfigMetaData(meta map[string]string) {
+	for key, value := range meta {
+		if len(key) > maxBackupStringLen || len(value) > maxBackupStringLen || hasControlChars(key) {
+			delete(meta, key)
+		}
+	}
+}
+
+// sanitizeExportedConfigMetadata normalizes the small config fields exported
+// outside the channel stream, so a stored value can never make the export fail
+// its own restore validation.
+func sanitizeExportedConfigMetadata(cfg *model.Config) {
+	cfg.ID = truncateBackupUTF8(cfg.ID, maxBackupStringLen)
+	cfg.Title = truncateBackupUTF8(cfg.Title, maxBackupStringLen)
+	cfg.Username = truncateBackupUTF8(cfg.Username, maxBackupStringLen)
+	cfg.Password = truncateBackupUTF8(cfg.Password, maxBackupStringLen)
+	cfg.Catchup = truncateBackupUTF8(cfg.Catchup, maxBackupStringLen)
+	cfg.ExtraInfo = truncateBackupUTF8(cfg.ExtraInfo, maxBackupStringLen)
+	cfg.SelectedCategory = truncateBackupUTF8(cfg.SelectedCategory, maxBackupStringLen)
+	cfg.ExpDate = truncateBackupUTF8(cfg.ExpDate, maxBackupStringLen)
+	cfg.ProxyID = truncateBackupUTF8(cfg.ProxyID, maxBackupStringLen)
+	cfg.EPGURL = sanitizeExportedGuideReference(cfg.EPGURL)
+	for name, value := range cfg.Headers {
+		if checkBackupConfigHeader(name, value) != nil {
+			delete(cfg.Headers, name)
+		}
+	}
+	sanitizeExportedConfigMetaData(cfg.MetaData)
+	truncateBackupStrings(cfg.MergeSourceIDs)
+	truncateBackupStrings(cfg.CategoryList)
+	truncateBackupStrings(cfg.BanCategoryList)
+	for category := range cfg.CategoryMap {
+		if len(category) > maxBackupStringLen {
+			delete(cfg.CategoryMap, category)
+		}
+	}
 }
 
 // readBackupSettingValueTx reads one kv_settings value inside the caller's transaction.
@@ -3519,7 +3879,12 @@ func scrubLegacyDeviceLocalUIState(settings map[string]string) {
 	settings[uiStateSettingKey] = string(data)
 }
 
-// normalizeExportedBackupUIState normalizes EPG URL paths before strict v2 validation.
+// normalizeExportedBackupUIState normalizes EPG URL paths and clears or cleans
+// legacy drafts that the strict v2 validator would reject. It only prepares the
+// local snapshot for export; an untrusted imported payload still faces the
+// unmodified strict validation in prepareBackupSettings. An existing database
+// must always produce an exportable snapshot, so every value the restore side
+// refuses is cleared (URLs and drafts) or truncated (plain strings) here.
 func normalizeExportedBackupUIState(settings map[string]string) error {
 	raw := settings[uiStateSettingKey]
 	if strings.TrimSpace(raw) == "" {
@@ -3531,25 +3896,115 @@ func normalizeExportedBackupUIState(settings map[string]string) error {
 		return nil
 	}
 	changed := false
-	for _, field := range []string{"epgDefaultURL", "epgBackupURL1", "epgBackupURL2", "epgBackupURL3"} {
-		value, ok := fields[field]
-		if !ok {
-			continue
-		}
-		var urlStr string
-		if err := jsonv2.Unmarshal(value, &urlStr); err != nil || strings.TrimSpace(urlStr) == "" {
-			continue
-		}
-		normalized, err := NormalizeBackupEPGURL(urlStr)
-		if err != nil || normalized == urlStr {
-			continue
-		}
-		encoded, err := jsonv2.Marshal(normalized)
+	clearField := func(field string) {
+		fields[field] = jsontext.Value(`""`)
+		changed = true
+	}
+	setField := func(field, value string) error {
+		encoded, err := jsonv2.Marshal(value)
 		if err != nil {
 			return fmt.Errorf("normalize backup setting %s: %w", field, err)
 		}
 		fields[field] = jsontext.Value(encoded)
 		changed = true
+		return nil
+	}
+	epgFields := []string{"epgDefaultURL", "epgBackupURL1", "epgBackupURL2", "epgBackupURL3"}
+	for _, field := range epgFields {
+		value, ok := fields[field]
+		if !ok {
+			continue
+		}
+		var urlStr string
+		if err := jsonv2.Unmarshal(value, &urlStr); err != nil {
+			clearField(field)
+			continue
+		}
+		if len(urlStr) > maxBackupStringLen {
+			clearField(field)
+			continue
+		}
+		normalized, err := NormalizeBackupEPGURL(urlStr)
+		if err != nil {
+			// A legacy draft the restore validator refuses must not brick every
+			// backup export; export it cleared instead. This includes values
+			// that are nothing but control characters such as "\r\n".
+			clearField(field)
+			continue
+		}
+		if normalized != urlStr {
+			if err := setField(field, normalized); err != nil {
+				return err
+			}
+		}
+	}
+	endpointFields := []string{"subDeepLEndpoint", "subMTranURL", "subLLMBaseURL"}
+	for _, field := range endpointFields {
+		value, ok := fields[field]
+		if !ok {
+			continue
+		}
+		var urlStr string
+		if err := jsonv2.Unmarshal(value, &urlStr); err != nil {
+			clearField(field)
+			continue
+		}
+		if len(urlStr) > maxBackupStringLen || validateBackupEgressURL(field, urlStr, false) != nil {
+			clearField(field)
+		}
+	}
+	if value, ok := fields["customProxyAddr"]; ok {
+		var addr string
+		if err := jsonv2.Unmarshal(value, &addr); err != nil {
+			clearField("customProxyAddr")
+		} else if len(addr) > maxBackupStringLen || validateBackupProxyAddr(addr) != nil {
+			// The named-proxy table is the source of truth; an unusable cached
+			// manual draft is dropped so the export can still be restored.
+			clearField("customProxyAddr")
+		}
+	}
+	// Every remaining ui_state_v1 string field is checked by the restorer for
+	// the field-size limit and (except for the header draft) control bytes.
+	// Normalize the exported copy so no legacy value can block the export.
+	handled := make(map[string]struct{}, len(epgFields)+len(endpointFields)+1)
+	for _, field := range epgFields {
+		handled[field] = struct{}{}
+	}
+	for _, field := range endpointFields {
+		handled[field] = struct{}{}
+	}
+	handled["customProxyAddr"] = struct{}{}
+	for field, value := range fields {
+		if _, ok := handled[field]; ok {
+			continue
+		}
+		rule, known := backupUIStateFields[field]
+		if !known || value.Kind() != jsontext.KindString {
+			continue
+		}
+		var str string
+		if err := jsonv2.Unmarshal(value, &str); err != nil {
+			clearField(field)
+			continue
+		}
+		cleaned := str
+		if rule == backupHeaders {
+			// The restore validator scrubs CR/LF/tab from the header draft
+			// itself; every other control byte must be gone.
+			cleaned = stripBackupMultilineControls(cleaned)
+		} else {
+			cleaned = stripBackupControls(cleaned)
+		}
+		cleaned = truncateBackupUTF8(cleaned, maxBackupStringLen)
+		if choices, ok := backupUIStateEnums[field]; ok && cleaned != "" && !slices.Contains(choices, cleaned) {
+			clearField(field)
+			continue
+		}
+		if cleaned != str {
+			if err := setField(field, cleaned); err != nil {
+				return err
+			}
+		}
 	}
 	if !changed {
 		return nil
@@ -4938,22 +5393,31 @@ func isBackupLocalMediaURL(raw string) bool {
 	return ok && isBackupLocalFileHost(localURL.Host)
 }
 
+// checkBackupConfigHeader validates one config request header exactly as a
+// restore does, so export can drop the entries restore would refuse.
+func checkBackupConfigHeader(name, value string) error {
+	if hasControlChars(name) || hasControlChars(value) ||
+		!httpguts.ValidHeaderFieldName(name) || !httpguts.ValidHeaderFieldValue(value) {
+		return errors.New("请求头名称或值格式无效")
+	}
+	switch strings.ToLower(name) {
+	case "host":
+		if !source.IsValidHostHeaderValue(value) {
+			return errors.New("Host 请求头格式无效")
+		}
+	case "content-length", "transfer-encoding", "connection", "keep-alive", "proxy-connection", "te", "trailer", "upgrade":
+		return errors.New("包含禁止自定义的请求头")
+	}
+	return nil
+}
+
 func validateBackupConfigHeaders(headers map[string]string) error {
 	if len(headers) > maxBackupRouteKeys {
 		return errors.New("请求头数量超过上限")
 	}
 	for name, value := range headers {
-		if hasControlChars(name) || hasControlChars(value) ||
-			!httpguts.ValidHeaderFieldName(name) || !httpguts.ValidHeaderFieldValue(value) {
-			return errors.New("请求头名称或值格式无效")
-		}
-		switch strings.ToLower(name) {
-		case "host":
-			if !source.IsValidHostHeaderValue(value) {
-				return errors.New("Host 请求头格式无效")
-			}
-		case "content-length", "transfer-encoding", "connection", "keep-alive", "proxy-connection", "te", "trailer", "upgrade":
-			return errors.New("包含禁止自定义的请求头")
+		if err := checkBackupConfigHeader(name, value); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -5422,7 +5886,7 @@ func readBackupRoute(dec *jsontext.Decoder, exporting bool) (model.Channel, erro
 			return nil, errors.New("备份备用线路字段无效")
 		}
 		key := name.String()
-		if len(key) > maxBackupSettingKeyLen {
+		if len(key) > maxBackupSettingKeyLen && !exporting {
 			return nil, errors.New("备份备用线路字段名过长")
 		}
 		token, err := dec.ReadToken()
@@ -5434,7 +5898,10 @@ func readBackupRoute(dec *jsontext.Decoder, exporting bool) (model.Channel, erro
 		if key == model.KeySubChannels {
 			limit = maxBackupSubRoutesBytes
 		}
-		if len(value) > limit && !(exporting && model.IsBoundedVODMetadata(key)) {
+		// Export must still decode oversized optional route values so that
+		// sanitizeExportedChannel can drop or truncate them; an untrusted
+		// import enforces the hard field limit right here.
+		if len(value) > limit && !exporting {
 			return nil, errors.New("备份备用线路字段值过长")
 		}
 		route[key] = value
@@ -5536,11 +6003,27 @@ func clearInvalidAggregateRemoteURL(cfg *model.Config) {
 	}
 }
 
+// clearInvalidExportedCatchupSource drops a stored config-level catch-up
+// template that strict restore validation would reject. The channel-level
+// equivalent runs in prepareExportChannel.
+func clearInvalidExportedCatchupSource(cfg *model.Config, allowLocal bool) {
+	if cfg.CatchupSource == "" {
+		return
+	}
+	if len(cfg.CatchupSource) > maxBackupStringLen ||
+		validateBackupChannelCatchupSource(cfg.CatchupSource, allowLocal) != nil {
+		cfg.CatchupSource = ""
+	}
+}
+
 // Stream each channel while checking the stored []map[string]string shape. Only
 // the small config metadata passes through a separate encoder.
 func writeBackupConfig(enc *jsontext.Encoder, cfg *model.Config, raw []byte, budget *backupChannelBudget) error {
 	clearInvalidAggregateRemoteURL(cfg)
+	sanitizeExportedConfigRemoteURL(cfg)
 	ctx := exportChannelContext{allowLocal: backupConfigAllowsLocal(cfg.Type, cfg.RemoteURL), merged: cfg.Type == model.ConfigTypeMerge}
+	clearInvalidExportedCatchupSource(cfg, ctx.allowLocal)
+	sanitizeExportedConfigMetadata(cfg)
 	if len(cfg.LastPlay) > 0 {
 		if err := budget.prepareExportChannel(cfg.LastPlay, ctx, 0); err != nil {
 			return err

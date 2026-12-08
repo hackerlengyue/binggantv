@@ -39,6 +39,7 @@ var knownChannelAttrKeys = map[string]struct{}{
 	model.KeyHTTPUserAgentLiteral: {},
 	model.KeyHTTPReferrer:         {},
 	model.KeyHTTPHeader:           {},
+	keyHTTPOriginAttr:             {},
 	model.KeyHTTPProxy:            {},
 	model.KeySOCKS5Proxy:          {},
 	model.KeyIsFusion:             {},
@@ -57,6 +58,7 @@ const (
 	keyKankanNameMarker  = "x-kankan-name"
 	keyKankanEPGList     = "x-kankan-epg-list"
 	keyHTTPRefererAlias  = "http-referer"
+	keyHTTPOriginAttr    = "http-origin"
 	keyCatchupTypeAlias  = "catchup-type"
 )
 
@@ -128,7 +130,10 @@ func channelMaterializedBytes(ch model.Channel) int {
 
 // checkChannelBudget enforces per-channel route count, total channel/route count,
 // and materialized byte limits BEFORE cloning or JSON-marshaling alternate routes.
-func checkChannelBudget(totalChannels, totalBytes *int, ch model.Channel, routes []streamRoute) error {
+// extraOriginBytes is the total materialized Origin header cost across the routes,
+// already limited to the sources applyRouteAndOrigins really appends so an
+// overridden fallback cannot overcharge the byte budget.
+func checkChannelBudget(totalChannels, totalBytes *int, ch model.Channel, routes []streamRoute, extraOriginBytes int) error {
 	if len(routes) == 0 {
 		return nil
 	}
@@ -140,7 +145,7 @@ func checkChannelBudget(totalChannels, totalBytes *int, ch model.Channel, routes
 		return ErrTooManyChannels
 	}
 	baseBytes := int64(channelMaterializedBytes(ch))
-	var routeBytes int64
+	routeBytes := int64(extraOriginBytes)
 	for _, route := range routes {
 		routeBytes += int64(route.materializedBytes())
 	}
@@ -250,7 +255,7 @@ var singleLineHeaderAttrs = [...]string{
 	model.KeyHTTPUserAgent,
 	model.KeyHTTPReferrer,
 	keyHTTPRefererAlias,
-	"http-origin",
+	keyHTTPOriginAttr,
 }
 
 // hasHeaderInjection reports whether value carries a line break or NUL. Those are the
@@ -271,6 +276,54 @@ func isASCIIControl(r rune) bool {
 	return r < 0x20 || r == 0x7f
 }
 
+// stripMultilineAttrControls cleans a decoded attribute value that may keep
+// real line breaks. CR, LF, CRLF and tab round-trip exactly; every other ASCII
+// control byte (including NUL, VT and DEL) is dropped. Only ASCII bytes are
+// inspected, so UTF-8 sequences pass through unchanged.
+func stripMultilineAttrControls(s string) string {
+	if !strings.ContainsFunc(s, isASCIIControl) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '\r' || c == '\n' || c == '\t':
+			b.WriteByte(c)
+		case c < 0x20 || c == 0x7f:
+			// Other controls carry no display meaning; drop them.
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+// stripSingleLineAttrControls cleans a decoded attribute value that may not
+// span lines. Line-breaking and spacing controls become a space so a wrapped
+// title keeps its word spacing; every other ASCII control byte is dropped.
+// Only ASCII bytes are inspected, so UTF-8 sequences pass through unchanged.
+func stripSingleLineAttrControls(s string) string {
+	if !strings.ContainsFunc(s, isASCIIControl) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c == '\r' || c == '\n' || c == '\t':
+			b.WriteByte(' ')
+		case c < 0x20 || c == 0x7f:
+			// Other controls carry no display meaning; drop them.
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
 func isPlaylistProxyOption(key string) bool {
 	return key == model.KeyHTTPProxy || key == model.KeySOCKS5Proxy
 }
@@ -286,7 +339,7 @@ func headerAttrLikelyInjects(rawValue string) bool {
 
 func isSingleLineHeaderAttr(key string) bool {
 	switch key {
-	case model.KeyHTTPUserAgent, model.KeyHTTPReferrer, keyHTTPRefererAlias, "http-origin":
+	case model.KeyHTTPUserAgent, model.KeyHTTPReferrer, keyHTTPRefererAlias, keyHTTPOriginAttr:
 		return true
 	default:
 		return false
@@ -356,12 +409,25 @@ func scanQuotedAttrsFiltered(dst map[string]string, raw string, keep, rejectName
 			continue
 		}
 		if _, exists := dst[key]; !exists {
-			value := raw[valueStart:valueEnd]
+			value := unescapeAttr(raw[valueStart:valueEnd])
 			isProxy := isPlaylistProxyOption(key)
-			if keep != nil && !isSingleLineHeaderAttr(key) && key != model.KeyHTTPHeader && !isProxy {
-				value = strings.ReplaceAll(value, "\n", " ")
+			// Channel attributes are single-line values, and character
+			// references are decoded above, after the physical line was read.
+			// The scrub therefore has to run on the decoded value: otherwise
+			// an entity-encoded CR/LF (&#13;&#10;) or control byte survives
+			// into the channel map and eventually into SQLite. The internal
+			// x-kankan-name marker that round-trips wrapped titles keeps its
+			// decoded line breaks but loses every other control byte.
+			// http-header is not scrubbed here: its lines are validated below
+			// by sanitizePlaylistHeaderAttribute, which drops a line carrying
+			// an unsafe byte instead of silently repairing it. Playlist-header
+			// attributes such as url-tvg are not scrubbed either.
+			switch {
+			case keep != nil && key == keyKankanNameMarker:
+				value = stripMultilineAttrControls(value)
+			case keep != nil && !isSingleLineHeaderAttr(key) && key != model.KeyHTTPHeader && !isProxy:
+				value = stripSingleLineAttrControls(value)
 			}
-			value = unescapeAttr(value)
 			if !isProxy || !strings.ContainsFunc(value, isASCIIControl) {
 				dst[key] = value
 			}
@@ -439,14 +505,20 @@ func parseReader(r io.Reader, base *url.URL) (*model.PlaylistResult, error) {
 	lr := newPlaylistLineReader(r)
 
 	var firstNonEmpty string
+	// firstLine keeps the physical first line (minus its line terminator and
+	// leading whitespace) for the TXT parser, whose route tail validation must
+	// see a trailing tab or VT exactly as it does on every later line.
+	var firstLine string
 	for {
 		line, err := lr.readLine()
 		if err != nil && err != io.EOF {
 			return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Err: err}
 		}
-		trimmed := playlistLine(line)
+		raw := strings.TrimPrefix(trimLeadingSpace(line), "\uFEFF")
+		trimmed := strings.TrimSpace(raw)
 		if trimmed != "" {
 			firstNonEmpty = trimmed
+			firstLine = raw
 			break
 		}
 		if err == io.EOF {
@@ -463,7 +535,7 @@ func parseReader(r io.Reader, base *url.URL) (*model.PlaylistResult, error) {
 	if strings.HasPrefix(strings.ToUpper(firstNonEmpty), "#EXTM3U") {
 		return parseM3U(firstNonEmpty, lr, base)
 	}
-	return parseTXT(firstNonEmpty, lr, base)
+	return parseTXT(firstLine, lr, base)
 }
 
 func parseM3U(headerLine string, lr *playlistLineReader, base *url.URL) (*model.PlaylistResult, error) {
@@ -479,6 +551,7 @@ func parseM3U(headerLine string, lr *playlistLineReader, base *url.URL) (*model.
 	res.CatchupSource = hdrAttrs[model.KeyCatchupSource]
 	globalUA := hdrAttrs[model.KeyHTTPUserAgent]
 	globalRef := hdrAttrs[model.KeyHTTPReferrer]
+	globalOrigin := hdrAttrs[keyHTTPOriginAttr]
 	globalProxy := hdrAttrs[model.KeyHTTPProxy]
 	globalSOCKS5 := hdrAttrs[model.KeySOCKS5Proxy]
 	globalShift := hdrAttrs[model.KeyTvgShift]
@@ -607,7 +680,12 @@ func parseM3U(headerLine string, lr *playlistLineReader, base *url.URL) (*model.
 			case trimmed[0] == '#':
 				// Ignore private APTV metadata and other comments / metadata.
 			default:
-				if routes := parseStreamRoutesInto(trimmed, base, routeScratch[:0]); len(routes) > 0 {
+				// The physical URI line keeps the trailing control whitespace
+				// playlistLine trims, so a pipe option value ending in a tab or
+				// VT reaches validation and is refused instead of silently
+				// repaired into an Origin header.
+				uriLine := strings.TrimPrefix(trimLeadingSpace(line), "\uFEFF")
+				if routes := parseStreamRoutesInto(uriLine, base, routeScratch[:0]); len(routes) > 0 {
 					var attrPart, titlePart string
 					if hasInfo {
 						attrPart = currentInfo
@@ -618,6 +696,11 @@ func parseM3U(headerLine string, lr *playlistLineReader, base *url.URL) (*model.
 						parseChannelAttrsInto(attrScratch, attrPart)
 						importExtInfDuration(attrScratch, attrPart)
 					}
+					// The dedicated Origin sources are settled after the routes'
+					// explicit headers; capture them before the scratch map is
+					// cleared, then charge the parse budget for exactly the header
+					// bytes those sources will append.
+					entryOrigin := attrScratch[keyHTTPOriginAttr]
 					ch := buildM3UChannelMeta(attrScratch, titlePart, hasInfo, pendingExtGrp, currentExtGrp,
 						pendingOptions, pendingHeaders.String(), globalUA, globalRef, globalProxy, globalSOCKS5)
 					if ch[model.KeyTvgShift] == "" && globalShift != "" {
@@ -632,7 +715,11 @@ func parseM3U(headerLine string, lr *playlistLineReader, base *url.URL) (*model.
 					splitFusion := hasInfo && attrScratch[keyKankanSplitFusion] == "1" && len(routes) == 1 &&
 						routes[0].url == splitFusionExportURL(ch)
 					clear(attrScratch)
-					if berr := checkChannelBudget(&totalChannels, &totalParsedBytes, ch, routes); berr != nil {
+					originExtra := 0
+					for _, route := range routes {
+						originExtra += routeOriginHeaderBytes(ch[model.KeyHTTPHeader], route, entryOrigin, pendingOptions.origin, globalOrigin)
+					}
+					if berr := checkChannelBudget(&totalChannels, &totalParsedBytes, ch, routes, originExtra); berr != nil {
 						return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Err: berr}
 					}
 					if isAltRoute && canAttachAltRoute && len(res.Channels) > 0 {
@@ -650,7 +737,8 @@ func parseM3U(headerLine string, lr *playlistLineReader, base *url.URL) (*model.
 						baseAltBytes := channelMaterializedBytes(ch)
 						altJSONBytes := 0
 						for _, route := range routes {
-							altJSONBytes += baseAltBytes + route.materializedBytes()
+							altJSONBytes += baseAltBytes + route.materializedBytes() +
+								routeOriginHeaderBytes(ch[model.KeyHTTPHeader], route, entryOrigin, pendingOptions.origin, globalOrigin)
 						}
 						if int64(totalParsedBytes)+int64(altJSONBytes) > maxTotalParsedBytes {
 							return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Err: ErrPlaylistTooLarge}
@@ -661,7 +749,7 @@ func parseM3U(headerLine string, lr *playlistLineReader, base *url.URL) (*model.
 							if i < len(routes)-1 {
 								alt = ch.Clone()
 							}
-							route.apply(alt)
+							route.applyRouteAndOrigins(alt, entryOrigin, pendingOptions.origin, globalOrigin)
 							if splitFusion {
 								delete(alt, model.KeyURL)
 							}
@@ -669,7 +757,7 @@ func parseM3U(headerLine string, lr *playlistLineReader, base *url.URL) (*model.
 							pendingSubs = append(pendingSubs, alt)
 						}
 					} else {
-						applyStreamRoutes(ch, routes)
+						applyStreamRoutesWithOrigins(ch, routes, entryOrigin, pendingOptions.origin, globalOrigin)
 						if splitFusion {
 							delete(ch, model.KeyURL)
 						}
@@ -812,6 +900,14 @@ func buildM3UChannelMeta(
 	if pendingHeaders != "" {
 		ch[model.KeyHTTPHeader] = joinPlaylistHeaders(pendingHeaders, ch[model.KeyHTTPHeader])
 	}
+	// http-origin is folded into http-header instead of being kept as its own
+	// channel field, so every player path and export sees a regular header.
+	// No dedicated Origin source is merged here: the #EXTINF attribute, the
+	// #EXTVLCOPT option, the |http-origin= route option, and the playlist-wide
+	// #EXTM3U attribute are all settled after the route's explicit header lines
+	// are joined (see applyRouteAndOrigins), so an explicit Origin line always
+	// wins and is never duplicated by a fallback.
+	delete(ch, keyHTTPOriginAttr)
 	if ch[model.KeySOCKS5Proxy] == "" {
 		if pending.socks5Proxy != "" {
 			ch[model.KeySOCKS5Proxy] = pending.socks5Proxy
@@ -839,14 +935,27 @@ func parseTXT(firstLine string, lr *playlistLineReader, base *url.URL) (*model.P
 	var routeScratch [1]streamRoute
 
 	processLine := func(line string) error {
-		trimmed := playlistLine(line)
+		// Keep the physical line tail TrimSpace removes: a TXT route whose
+		// final pipe-option value ends in a tab or VT must be validated as
+		// written, exactly like an M3U URI line, so |http-origin= refuses the
+		// source instead of letting playlistLine repair it into a header.
+		raw := strings.TrimPrefix(trimLeadingSpace(line), "\uFEFF")
+		trimmed := strings.TrimSpace(raw)
+		lineTail := playlistRouteTail(raw)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") ||
 			(strings.HasPrefix(trimmed, "//") && (base == nil || !playlistProtocolRelativeStream(trimmed))) {
 			return nil
 		}
 		addChannel := func(name string, routes []streamRoute) error {
 			ch := model.Channel{model.KeyName: name, model.KeyGroupTitle: currentGroup}
-			if err := checkChannelBudget(&totalChannels, &totalParsedBytes, ch, routes); err != nil {
+			// TXT routes carry no channel-level Origin sources, but a route's own
+			// |http-origin= pipe option still materializes an Origin header, so it
+			// must be charged exactly like an explicit |Origin= line.
+			originExtra := 0
+			for _, route := range routes {
+				originExtra += routeOriginHeaderBytes(ch[model.KeyHTTPHeader], route, "", "", "")
+			}
+			if err := checkChannelBudget(&totalChannels, &totalParsedBytes, ch, routes, originExtra); err != nil {
 				return err
 			}
 			applyStreamRoutes(ch, routes)
@@ -885,7 +994,7 @@ func parseTXT(firstLine string, lr *playlistLineReader, base *url.URL) (*model.P
 			}
 		}
 		if hasStreamSchemePrefix(trimmed) || (base != nil && base.Scheme == "file" && absoluteFilePrefix(trimmed)) || (relativeSeparator == -1 && looksLikePlaylistStream(trimmed, base)) {
-			if routes := parseStreamRoutesInto(trimmed, base, routeScratch[:0]); len(routes) > 0 {
+			if routes := parseStreamRoutesInto(raw, base, routeScratch[:0]); len(routes) > 0 {
 				return addChannel(model.DefaultUntitledChannel, routes)
 			}
 		}
@@ -959,7 +1068,12 @@ func parseTXT(firstLine string, lr *playlistLineReader, base *url.URL) (*model.P
 				}
 				path, tail, ok := quotedPlaylistPath(right)
 				if ok {
-					if route, valid := quotedPlaylistRoute(path, tail, base); valid {
+					// The quoted field's pipe options run to the end of the
+					// physical line, so re-attach the trailing whitespace
+					// TrimSpace removed: a final |http-origin= value ending in
+					// a tab or VT must be validated exactly as written, while
+					// every non-origin option still trims it before decoding.
+					if route, valid := quotedPlaylistRoute(path, tail+lineTail, base); valid {
 						name := strings.TrimSpace(trimmed[:idx])
 						if name == "" {
 							name = model.DefaultUntitledChannel
@@ -991,7 +1105,16 @@ func parseTXT(firstLine string, lr *playlistLineReader, base *url.URL) (*model.P
 			routes := routeScratch[:0]
 			if probeFile {
 				end := playlistRouteEnd(right, base)
-				path, options := splitPlaylistRouteOptions(right[:end])
+				var path string
+				var options playlistRequestOptions
+				if end == len(right) {
+					// The local path's pipe options run to the physical line
+					// end, so the re-attached trailing whitespace is part of
+					// the final option value, exactly like every other route.
+					path, options = splitPlaylistRouteOptionsTail(right[:end], lineTail)
+				} else {
+					path, options = splitPlaylistRouteOptions(right[:end])
+				}
 				if !looksLikeLocalPath(path) {
 					continue
 				}
@@ -1001,10 +1124,10 @@ func parseTXT(firstLine string, lr *playlistLineReader, base *url.URL) (*model.P
 				}
 				routes = append(routes, streamRoute{url: resolved, options: options})
 				if end < len(right) {
-					routes = parseStreamRoutesInto(right[end+1:], base, routes)
+					routes = parseStreamRoutesInto(right[end+1:]+lineTail, base, routes)
 				}
 			} else {
-				routes = parseTXTStreamRoutesInto(right, base, routes)
+				routes = parseTXTStreamRoutesInto(right+lineTail, base, routes)
 			}
 			if len(routes) > 0 {
 				name := strings.TrimSpace(trimmed[:idx])
@@ -2017,13 +2140,36 @@ func playlistRouteEnd(s string, base *url.URL) int {
 }
 
 func splitPlaylistRouteOptions(part string) (string, playlistRequestOptions) {
+	return splitPlaylistRouteOptionsTail(part, "")
+}
+
+// splitPlaylistRouteOptionsTail parses a route span and its pipe options.
+// tail is the physical line's trailing whitespace, re-attached to the option
+// suffix so that a final option value ending in a control byte (a tab, VT, or
+// other whitespace byte) is validated as written instead of being silently
+// repaired by TrimSpace.
+func splitPlaylistRouteOptionsTail(part, tail string) (string, playlistRequestOptions) {
 	part = strings.TrimSpace(part)
 	if stream, suffix, ok := strings.Cut(part, "|"); ok {
-		if options, found := parsePlaylistHeaderOptions(suffix); found {
+		if options, found := parsePlaylistHeaderOptions(suffix + tail); found {
 			return strings.TrimSpace(stream), options
 		}
 	}
 	return part, playlistRequestOptions{}
+}
+
+// playlistRouteTail returns the trailing whitespace bytes that TrimSpace
+// removes from raw, but only when the tail carries more than plain spaces.
+// Plain-space padding is dropped because option values already tolerate it;
+// every other whitespace byte (tab, VT, form feed, Unicode spaces) is kept so
+// the final pipe-option value fails validation instead of being repaired into
+// a request header.
+func playlistRouteTail(raw string) string {
+	tail := raw[len(strings.TrimRightFunc(raw, unicode.IsSpace)):]
+	if strings.Trim(tail, " ") == "" {
+		return ""
+	}
+	return tail
 }
 
 // splitOwnedPlaylistRouteOptions splits a route span at its option pipe exactly
@@ -2032,9 +2178,18 @@ func splitPlaylistRouteOptions(part string) (string, playlistRequestOptions) {
 // that ambiguous span, so the caller skips it instead of importing a channel
 // label as the stream and a later URL's query parameter as a header.
 func splitOwnedPlaylistRouteOptions(part string, base *url.URL) (string, playlistRequestOptions, bool) {
+	return splitOwnedPlaylistRouteOptionsTail(part, "", base)
+}
+
+// splitOwnedPlaylistRouteOptionsTail is splitOwnedPlaylistRouteOptions with the
+// physical line's trailing whitespace re-attached to the option suffix, so a
+// final pipe-option value on a named TXT record is validated exactly as
+// written: |http-origin= keeps a trailing tab or VT and is refused, while the
+// non-origin options trim that whitespace in parsePlaylistHeaderOptions.
+func splitOwnedPlaylistRouteOptionsTail(part, tail string, base *url.URL) (string, playlistRequestOptions, bool) {
 	part = strings.TrimSpace(part)
 	if stream, suffix, ok := strings.Cut(part, "|"); ok {
-		if options, found := parsePlaylistHeaderOptions(suffix); found {
+		if options, found := parsePlaylistHeaderOptions(suffix + tail); found {
 			if playlistOptionTailOwnsLaterStream(suffix, base) {
 				return part, playlistRequestOptions{}, false
 			}
@@ -2873,6 +3028,7 @@ func sanitizePlaylistLogo(logo string, base *url.URL) string {
 type playlistRequestOptions struct {
 	userAgent   string
 	referrer    string
+	origin      string
 	proxy       string
 	socks5Proxy string
 	headers     string
@@ -2880,6 +3036,12 @@ type playlistRequestOptions struct {
 
 func (o *playlistRequestOptions) setOption(key, value string) {
 	if isPlaylistProxyOption(key) && strings.ContainsFunc(value, isASCIIControl) {
+		return
+	}
+	if key == keyHTTPOriginAttr && strings.ContainsFunc(value, isASCIIControl) {
+		// unquotePlaylistOption trims trailing whitespace, which would silently
+		// repair a control byte before normalizePlaylistOrigin sees it, so the
+		// raw player-option value is checked first.
 		return
 	}
 	value = unquotePlaylistOption(value)
@@ -2891,6 +3053,10 @@ func (o *playlistRequestOptions) setOption(key, value string) {
 		o.userAgent = value
 	case "http-referrer", "http-referer":
 		o.referrer = value
+	case keyHTTPOriginAttr:
+		if origin, ok := normalizePlaylistOrigin(value); ok {
+			o.origin = origin
+		}
 	case "http-proxy":
 		o.proxy = value
 	case "socks5-proxy":
@@ -2904,6 +3070,9 @@ func (o playlistRequestOptions) merge(dst *playlistRequestOptions) {
 	}
 	if o.referrer != "" {
 		dst.referrer = o.referrer
+	}
+	if o.origin != "" {
+		dst.origin = o.origin
 	}
 	if o.proxy != "" {
 		dst.proxy = o.proxy
@@ -3136,12 +3305,30 @@ func parsePlaylistHeaderOptions(raw string) (playlistRequestOptions, bool) {
 			continue
 		}
 		_, rawValue, _ := strings.Cut(field, "=")
-		value := unescapePlaylistHeaderOption(rawValue)
 		found = true
+		lowered := strings.ToLower(name)
+		if lowered == keyHTTPOriginAttr {
+			// The pipe option is the same Origin source as the attribute and
+			// player-option forms: fold it through the validated merge instead of
+			// writing a literal header line here, so an empty, malformed, or
+			// already-assigned Origin can never produce a duplicate header.
+			// The value is validated exactly as written: splitPlaylistRouteOptionsTail
+			// re-attaches the physical line's trailing whitespace so a trailing
+			// tab or VT refuses the source instead of being trimmed into a
+			// request header.
+			if origin, ok := normalizePlaylistOrigin(unescapePlaylistHeaderOption(rawValue)); ok {
+				options.origin = origin
+			}
+			continue
+		}
+		// Trim only the physical-line whitespace the route parser re-attached,
+		// BEFORE percent-decoding. Trimming the decoded value would silently
+		// repair an encoded CR/LF (%0A, %0D) into a plain user-agent, referrer,
+		// proxy, or custom header value instead of refusing it.
+		value := unescapePlaylistHeaderOption(strings.TrimSpace(rawValue))
 		if !validPlaylistHeader(name, value) {
 			continue
 		}
-		lowered := strings.ToLower(name)
 		if isPlaylistProxyOption(lowered) && strings.ContainsFunc(value, isASCIIControl) {
 			continue
 		}
@@ -3151,9 +3338,9 @@ func parsePlaylistHeaderOptions(raw string) (playlistRequestOptions, bool) {
 		case "referer", "referrer", "http-referer", "http-referrer":
 			options.referrer = value
 		case "http-proxy":
-			options.proxy = playlistProxyOptionValue(rawValue)
+			options.proxy = playlistProxyOptionValue(strings.TrimSpace(rawValue))
 		case "socks5-proxy":
-			options.socks5Proxy = playlistProxyOptionValue(rawValue)
+			options.socks5Proxy = playlistProxyOptionValue(strings.TrimSpace(rawValue))
 		default:
 			if headers.Len() > 0 {
 				headers.WriteByte('\n')
@@ -3208,11 +3395,143 @@ func joinPlaylistHeaders(first, second string) string {
 	return first + "\n" + second
 }
 
+// playlistHeadersContain reports whether raw already assigns the named header,
+// matching the same line grammar the request pipeline uses.
+func playlistHeadersContain(raw, name string) bool {
+	found := false
+	forHeaderLine(raw, func(line, _ string) {
+		visitCustomHeaderLine(line, func(lineName, _ string) {
+			if strings.EqualFold(strings.TrimSpace(lineName), name) {
+				found = true
+			}
+		})
+	})
+	return found
+}
+
+// normalizePlaylistOrigin validates an http-origin value as the serialized
+// origin an RFC 6454 Origin header may carry: the literal "null" opaque origin,
+// or an http(s) scheme with a non-empty host and an optional port, with no
+// credentials, path, query, or fragment. Surrounding spaces are trimmed; inner
+// whitespace, control bytes, and malformed strings ("not an origin") are
+// refused so a bad value never becomes a request header.
+func normalizePlaylistOrigin(raw string) (string, bool) {
+	// Any ASCII control byte refuses the value outright. Trimming first would
+	// silently repair a trailing tab, VT, CR, or LF into a well-formed origin
+	// and let it become a request header.
+	if strings.ContainsFunc(raw, isASCIIControl) {
+		return "", false
+	}
+	// Only plain ASCII spaces are tolerated as padding around the serialized
+	// origin. Any other whitespace there is malformed, and silently trimming
+	// it would change the value that goes on the wire.
+	origin := strings.Trim(raw, " ")
+	if origin == "" || strings.ContainsFunc(origin, unicode.IsSpace) || hasUnsafeHeaderValue(origin) {
+		return "", false
+	}
+	if origin == "null" {
+		return origin, true
+	}
+	// A trailing '#' or '?' leaves Fragment/RawQuery empty in net/url, so a
+	// bare marker would otherwise survive url.Parse as a clean origin.
+	if strings.ContainsRune(origin, '\\') || strings.ContainsAny(origin, "#?") {
+		return "", false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", false
+	}
+	if u.Host == "" || strings.TrimSpace(u.Hostname()) == "" || u.User != nil ||
+		u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.ForceQuery ||
+		u.Fragment != "" || u.Opaque != "" {
+		return "", false
+	}
+	if strings.HasSuffix(u.Host, ":") {
+		return "", false
+	}
+	if port := u.Port(); port != "" {
+		n, err := strconv.Atoi(port)
+		if err != nil || n <= 0 || n > 65535 {
+			return "", false
+		}
+	}
+	return origin, true
+}
+
+// mergePlaylistOriginHeader folds a validated http-origin value into the
+// http-header field as a regular Origin header. Every http-origin source
+// (#EXTM3U, #EXTINF, #EXTVLCOPT, and the |http-origin= pipe option) goes
+// through here: an empty or malformed value is ignored, and an existing Origin
+// assignment wins, so a dedicated header and an option can never send the same
+// header twice.
+func mergePlaylistOriginHeader(headers, origin string) string {
+	origin, ok := normalizePlaylistOrigin(origin)
+	if !ok || playlistHeadersContain(headers, "Origin") {
+		return headers
+	}
+	return joinPlaylistHeaders(headers, "Origin: "+origin)
+}
+
+// playlistOriginHeaderBytes is the materialized cost mergePlaylistOriginHeader
+// adds to one http-header value, or 0 when the origin would be refused. The
+// parse budget charges it for the one dedicated source that actually claims a
+// route's http-header, never for a source an explicit Origin line overrides.
+// existing reports whether the route's own pipe headers already materialized
+// an http-header value: streamRoute.materializedBytes charged that value with
+// the map key, exactly as it charges an explicit |Origin= pipe header, so the
+// merge only appends "\nOrigin: <origin>"; a route without its own headers
+// creates the key, and it pays the same key byte streamRoute.materializedBytes
+// charges an explicit pipe header, so |Origin= and |http-origin= hit the parse
+// cap at exactly the same playlist size with or without channel headers.
+func playlistOriginHeaderBytes(origin string, existing bool) int {
+	normalized, ok := normalizePlaylistOrigin(origin)
+	if !ok {
+		return 0
+	}
+	if existing {
+		return 1 + len("Origin: ") + len(normalized)
+	}
+	return len(model.KeyHTTPHeader) + len("Origin: ") + len(normalized) + 1
+}
+
+// routeOriginHeaderBytes reports how many materialized bytes the dedicated
+// Origin sources add to one route's http-header. It mirrors
+// applyRouteAndOrigins: an Origin line already present in the channel or the
+// route's own headers suppresses every source, and the first valid source
+// claims the header, so an overridden #EXTM3U fallback is never charged to
+// the parse budget.
+func routeOriginHeaderBytes(headers string, route streamRoute, entryOrigin, pendingOrigin, globalOrigin string) int {
+	if playlistHeadersContain(headers, "Origin") || playlistHeadersContain(route.options.headers, "Origin") {
+		return 0
+	}
+	// An explicit |Origin= pipe header is charged the http-header map key by
+	// streamRoute.materializedBytes once per route, even when the channel
+	// already carries its own http-header value. The dedicated form must match
+	// that accounting byte for byte, so only the route's own pipe headers
+	// suppress the key charge here: a channel-level value alone must not,
+	// or |http-origin= would buy len("http-header") bytes per route that the
+	// explicit form pays.
+	existing := len(route.options.headers) > 0
+	for _, origin := range [...]string{entryOrigin, pendingOrigin, route.options.origin, globalOrigin} {
+		if origin == "" {
+			continue
+		}
+		if n := playlistOriginHeaderBytes(origin, existing); n > 0 {
+			return n
+		}
+	}
+	return 0
+}
+
 type streamRoute struct {
 	url     string
 	options playlistRequestOptions
 }
 
+// materializedBytes reports the route's own materialized cost, including its
+// explicit pipe headers. The dedicated Origin sources are NOT charged here:
+// routeOriginHeaderBytes is the single source of truth for those bytes, so an
+// applied origin is charged once and a suppressed one is never charged.
 func (r streamRoute) materializedBytes() int {
 	size := len(r.url)
 	if r.options.userAgent != "" {
@@ -3248,8 +3567,28 @@ func (r streamRoute) apply(ch model.Channel) {
 	if r.options.socks5Proxy != "" {
 		ch[model.KeySOCKS5Proxy] = r.options.socks5Proxy
 	}
+	// Explicit pipe headers join first: an Origin line among them wins over
+	// every dedicated origin source, exactly like an explicit #EXTINF
+	// http-header. The dedicated sources are settled by applyRouteAndOrigins.
 	if r.options.headers != "" {
 		ch[model.KeyHTTPHeader] = joinPlaylistHeaders(ch[model.KeyHTTPHeader], r.options.headers)
+	}
+}
+
+// applyRouteAndOrigins applies one route and then folds the dedicated Origin
+// sources into http-header in precedence order: #EXTINF attribute, #EXTVLCOPT
+// option, |http-origin= route option, then the playlist-wide #EXTM3U fallback.
+// Every merge skips when an Origin line is already present, so an explicit
+// channel or pipe origin always wins and no source can duplicate the header.
+func (r streamRoute) applyRouteAndOrigins(ch model.Channel, entryOrigin, pendingOrigin, globalOrigin string) {
+	r.apply(ch)
+	for _, origin := range [...]string{entryOrigin, pendingOrigin, r.options.origin, globalOrigin} {
+		if origin == "" {
+			continue
+		}
+		if merged := mergePlaylistOriginHeader(ch[model.KeyHTTPHeader], origin); merged != "" {
+			ch[model.KeyHTTPHeader] = merged
+		}
 	}
 }
 
@@ -3272,6 +3611,10 @@ func parseTXTStreamRoutesInto(rawURL string, base *url.URL, out []streamRoute) [
 }
 
 func parseStreamRoutesWith(rawURL string, base *url.URL, out []streamRoute, explicitOptions bool) []streamRoute {
+	// Capture the trailing whitespace TrimSpace removes before trimming: a
+	// physical URI line ending in a tab or VT keeps that byte on its final
+	// pipe-option value so validation can refuse it.
+	tail := playlistRouteTail(rawURL)
 	s := strings.TrimSpace(rawURL)
 	if s == "" || (base == nil && !hasStreamSchemePrefix(s)) {
 		return out
@@ -3287,7 +3630,13 @@ func parseStreamRoutesWith(rawURL string, base *url.URL, out []streamRoute, expl
 			// explicit alternate route, so its pipe always starts its own
 			// option tail even when an option value holds a comma followed by
 			// a query-bearing URL.
-			part, options = splitPlaylistRouteOptions(part)
+			if tail != "" && end == len(s) {
+				part, options = splitPlaylistRouteOptionsTail(part, tail)
+			} else {
+				part, options = splitPlaylistRouteOptions(part)
+			}
+		} else if tail != "" && end == len(s) {
+			part, options, owned = splitOwnedPlaylistRouteOptionsTail(part, tail, base)
 		} else {
 			part, options, owned = splitOwnedPlaylistRouteOptions(part, base)
 		}
@@ -3317,6 +3666,13 @@ func parseStreamRoutesWith(rawURL string, base *url.URL, out []streamRoute, expl
 
 // applyStreamRoutes attaches the primary and alternate URLs with their own headers.
 func applyStreamRoutes(ch model.Channel, routes []streamRoute) {
+	applyStreamRoutesWithOrigins(ch, routes, "", "", "")
+}
+
+// applyStreamRoutesWithOrigins is applyStreamRoutes plus the channel-level
+// dedicated Origin sources (#EXTINF attribute and #EXTVLCOPT option) and the
+// playlist-wide #EXTM3U fallback, applied through applyRouteAndOrigins.
+func applyStreamRoutesWithOrigins(ch model.Channel, routes []streamRoute, entryOrigin, pendingOrigin, globalOrigin string) {
 	if len(routes) == 0 {
 		return
 	}
@@ -3327,13 +3683,13 @@ func applyStreamRoutes(ch model.Channel, routes []streamRoute) {
 			delete(sub, model.KeySubChannels)
 			delete(sub, model.KeySubChannelsCount)
 			delete(sub, model.KeyChannelKey)
-			route.apply(sub)
+			route.applyRouteAndOrigins(sub, entryOrigin, pendingOrigin, globalOrigin)
 			sub.EnsureKey()
 			subs = append(subs, sub)
 		}
 		ch.SetSubChannels(subs)
 	}
-	routes[0].apply(ch)
+	routes[0].applyRouteAndOrigins(ch, entryOrigin, pendingOrigin, globalOrigin)
 }
 
 // exportAttrPrefixes precomputes ` key="` for every key in exportAttrOrder to
@@ -3922,10 +4278,73 @@ func escapeAttr(s string) string {
 	return b.String()
 }
 
+// attrRefDigit decodes one digit of an XML character reference. Only digits
+// valid for the reference's base are accepted.
+func attrRefDigit(c byte, base uint32) (uint32, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return uint32(c - '0'), true
+	case base == 16 && c >= 'a' && c <= 'f':
+		return uint32(c-'a') + 10, true
+	case base == 16 && c >= 'A' && c <= 'F':
+		return uint32(c-'A') + 10, true
+	}
+	return 0, false
+}
+
+// decodeAttrCharRef decodes one XML numeric character reference at the start of
+// s ("&#DDD;" decimal or "&#xHHH;" hexadecimal) and reports the decoded rune and
+// consumed byte count. References to C0/C1 controls, DEL, and NUL decode like
+// any other scalar value so the caller's control scrub can remove them; only
+// syntactically invalid or out-of-range references stay literal text.
+func decodeAttrCharRef(s string) (rune, int, bool) {
+	if len(s) < 4 || s[0] != '&' || s[1] != '#' {
+		return 0, 0, false
+	}
+	i, base := 2, uint32(10)
+	if i < len(s) && (s[i] == 'x' || s[i] == 'X') {
+		base = 16
+		i++
+	}
+	start := i
+	// XML 1.0 §4.1 allows any number of leading zeros in a character
+	// reference. They add no value, so skip them before bounding the
+	// significant digit run: "&#0000000000065;" is still "A".
+	for i < len(s) && s[i] == '0' {
+		i++
+	}
+	sigStart := i
+	var v uint64
+	for i < len(s) {
+		d, ok := attrRefDigit(s[i], base)
+		if !ok {
+			break
+		}
+		// 12 significant digits fit comfortably in uint64.
+		if i-sigStart >= 12 {
+			return 0, 0, false
+		}
+		v = v*uint64(base) + uint64(d)
+		if v > utf8.MaxRune {
+			return 0, 0, false
+		}
+		i++
+	}
+	if i == start || i >= len(s) || s[i] != ';' {
+		return 0, 0, false
+	}
+	if v >= 0xD800 && v <= 0xDFFF {
+		return 0, 0, false
+	}
+	return rune(v), i + 1, true
+}
+
 // unescapeAttr reverses escapeAttr in a single left-to-right pass. At each '&'
 // the four entities are tried in the same order the previous Replacer used, so
 // encoded values (including doubly encoded ones such as "&amp;quot;") decode
-// exactly as before.
+// exactly as before. Numeric character references (decimal "&#0;" or hex
+// "&#x0b;") are decoded too, so a control byte cannot hide behind an entity and
+// survive the single-line scrub as literal text.
 func unescapeAttr(s string) string {
 	i := strings.IndexByte(s, '&')
 	if i < 0 {
@@ -3954,6 +4373,11 @@ func unescapeAttr(s string) string {
 			b.WriteByte('&')
 			i += len("&amp;")
 		default:
+			if r, n, ok := decodeAttrCharRef(s[i:]); ok {
+				b.WriteRune(r)
+				i += n
+				continue
+			}
 			b.WriteByte('&')
 			i++
 		}
