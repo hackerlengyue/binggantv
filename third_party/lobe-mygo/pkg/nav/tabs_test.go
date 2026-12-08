@@ -185,7 +185,7 @@ func TestTabsVerticalSquareSeamFollowsARootDirectionFlip(t *testing.T) {
 	}, 440, 200)
 	tt.Frame()
 	seam := func(files ui.Rect, left bool) s.Color {
-		x := files.X + 1
+		x := files.X + 0.5
 		if !left {
 			x = files.X + files.W - 0.5
 		}
