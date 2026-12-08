@@ -198,12 +198,21 @@ type dlnaCastSeekState struct {
 	trackURI      string
 	trackAdvanced bool
 	trackRev      uint64
-	minPosEpoch   uint64
-	rendererPos   float64
-	dragging      bool
-	dragChanged   bool
-	queued        map[string]dlnaCastQueuedTrack
-	pending       map[uint64]dlnaCastSeekMeta
+	// trackGen names the identity of the track the cast is playing. It advances
+	// when a cast commits and when the renderer advances to another track, but
+	// never on a same-track duration correction. The Cast panel's structure key
+	// carries it, so a track change remounts the seek slider (tearing down any
+	// held drag) while 10:00 -> 10:01 keeps the slider and its drag in place.
+	trackGen uint64
+	// dragGen is trackGen as it stood when the current seek drag was pressed. A
+	// change event from a drag begun on another track must never seek.
+	dragGen     uint64
+	minPosEpoch uint64
+	rendererPos float64
+	dragging    bool
+	dragChanged bool
+	queued      map[string]dlnaCastQueuedTrack
+	pending     map[uint64]dlnaCastSeekMeta
 }
 
 // dlnaCastQueuedTrack records optional metadata for a URI queued via SetNext
@@ -293,14 +302,21 @@ type playerExtraState struct {
 	browserCookieKey string
 
 	// Native in-process backend telemetry helpers (appleplayer / libmpv).
-	nativeSpeedTracker          nativeSpeedTracker
-	nativeStallDetector         nativeLiveStallDetector
-	nativeSubBridge             nativeSubtitleBridge
-	subCuesGen                  uint64 // Cue timing and slice changes. Translations leave the index intact.
-	subCueIDs                   []uint64
-	subCueIDsFirst              *subtitle.Cue
-	nextSubCueID                uint64
-	subCueInFlight              atomic.Int32
+	nativeSpeedTracker  nativeSpeedTracker
+	nativeStallDetector nativeLiveStallDetector
+	nativeSubBridge     nativeSubtitleBridge
+	subCuesGen          uint64 // Cue timing and slice changes. Translations leave the index intact.
+	subCueIDs           []uint64
+	subCueIDsFirst      *subtitle.Cue
+	nextSubCueID        uint64
+	// subCueInFlight publishes the live session's cue-translation in-flight
+	// counter. Each session owns a separate atomic.Int32 allocation and a
+	// worker captures the exact one that was live when it spawned, releasing
+	// only that captured counter. resetPlayerSessionState swaps in a brand-new
+	// counter, so a retired worker can never decrement the next session's
+	// count at any goroutine interleaving: there is no read-check-then-decrement
+	// window on a shared counter left to race.
+	subCueInFlight              playerCueInFlightCounter
 	nativePausedBeforeBuffering bool
 	nativeFirstFrameShownReqID  uint64
 
@@ -373,6 +389,11 @@ type playerExtraState struct {
 	companionTelemetry playerCompanionTelemetry
 	companionRev       uint64
 	companionRevSig    *ui.Signal[uint64]
+	// castBannerKey/castBannerSig gate only the Cast panel's warning/error
+	// banners. They are separate from companionRev so a status text update
+	// remounts the banners instead of the whole panel and its sliders.
+	castBannerKey string
+	castBannerSig *ui.Signal[string]
 
 	// Seek drag state: the slider owns the progress value while the pointer is
 	// down, live seeks are throttled, and the final target commits on release.
@@ -628,11 +649,285 @@ func (a *app) playerExtra() *playerExtraState {
 	return st
 }
 
+// clearPlayerExtra retires the session's mutable player state. The state object
+// survives and is reset in place: the player window and its companion windows
+// may stay mounted across a session close (a DLNA-received session ending, an
+// external-player handoff), and their shortcut closures and element refs are
+// bound to the same *playerExtraState. Deleting the map entry here would leave
+// every one of them writing into a detached copy while a fresh playerExtra()
+// object drove the next session.
 func (a *app) clearPlayerExtra() {
 	wp := weak.Make(a)
 	playerExtraMu.Lock()
-	delete(playerExtraByApp, wp)
+	ex := playerExtraByApp[wp]
 	playerExtraMu.Unlock()
+	if ex == nil {
+		return
+	}
+	// The relay window chrome belongs to the OS window, not the session: put
+	// its opacity back before its bookkeeping is discarded.
+	ex.relayChrome.restore(a.player.fullScreen)
+	ex.resetPlayerSessionState()
+}
+
+// resetPlayerSessionState returns every per-session field to its starting
+// value in place. Window-bound refs and signals (the channel-filter and EPG
+// search elements, the FusionSync calibration bindings, and companionRevSig)
+// are deliberately kept: mounted chrome still reads them, and replacing them
+// would strand bindings that the retained windows hold. The revision counters
+// that gate async work (guideRev, subRev, playlistRev, channelFitGen,
+// externalHandoffSeq, routeProbeRev, subCuesGen, subEmbedGen, nextSubCueID,
+// the cue-worker generation and sleepTimerGeneration) only ever move forward:
+// zeroing one would let a callback or worker from the retired session look
+// current again.
+func (ex *playerExtraState) resetPlayerSessionState() {
+	ex.playlistTrustedLocal = nil
+	ex.filterFocused = false
+	ex.epgSearchQuery = ""
+	ex.adjustFocusPending = false
+	ex.catchupEndedHandled = false
+	ex.catchupEndedReqID = 0
+	ex.catchupEndedVP = nil
+	ex.chrome = playerChromeState{}
+	ex.lastPointerWasInside = false
+	ex.lastPointerX, ex.lastPointerY = 0, 0
+	ex.keyWasDown = false
+	ex.shortExitTimeout = false
+	ex.volumeDragging = false
+	ex.volumeUnityStop = false
+	ex.controlsHovered = false
+	ex.hoverEligible = false
+	ex.controlsFade = playerControlsFadeState{}
+	ex.gestureOSD = playerGestureOSD{}
+	ex.wheelVolAccum = playerWheelVolumeAccumulator{}
+	ex.wheelChAccum = playerWheelChannelAccumulator{}
+	ex.channelZap = playerChannelZapBuffer{}
+	ex.channelZapTarget = playerChannelZapTarget{}
+	ex.channelZapError = ""
+	ex.channelZapOK = false
+	ex.channelZapErrorUntil = time.Time{}
+	ex.videoAdjustOpen = false
+	ex.abLoopA, ex.abLoopB = -1, -1
+	ex.canvasDismissedVideoAdjust = false
+	ex.singleLoopReqID = 0
+	ex.singleLoopHandled = false
+	ex.listLoopReqID = 0
+	ex.nativeLoopReqID = 0
+	ex.nativeLoopFile = false
+	ex.openMenuActive = false
+	ex.gearMenuOpen = false
+	ex.relayChrome = relayWindowChrome{}
+	ex.nativePictureRetained = false
+	if ex.nativeHLSCancel != nil {
+		ex.nativeHLSCancel()
+		ex.nativeHLSCancel = nil
+	}
+	ex.nativeHLSProbe = nil
+	ex.nativeHLS = nativeHLSState(0)
+	if ex.dlnaReplayGuard != nil {
+		ex.dlnaReplayGuard.stop()
+		ex.dlnaReplayGuard = nil
+	}
+	ex.browserCookies = nil
+	ex.browserCookieKey = ""
+	ex.nativeSpeedTracker = nativeSpeedTracker{}
+	ex.nativeStallDetector = nativeLiveStallDetector{}
+	ex.nativeSubBridge = nativeSubtitleBridge{}
+	ex.subCuesGen++
+	ex.subCueIDs = nil
+	ex.subCueIDsFirst = nil
+	ex.nextSubCueID++
+	// Retire the session's cue-translation slots wholesale: workers spawned by
+	// this session hold the old counter and can only release into it.
+	ex.subCueInFlight.retire()
+	ex.nativePausedBeforeBuffering = false
+	ex.nativeFirstFrameShownReqID = 0
+	ex.probedSubtitleTracks = nil
+	ex.subEmbedGen++
+	ex.subExtractIdx = -1
+	ex.subExtractReq = embeddedSubtitleExtractRequest{}
+	ex.subEmbedFailureKey = embeddedSubtitleFailureKey{}
+	ex.subEmbedFailureHit = false
+	ex.subEmbedSelectKey = embeddedSubtitleSelectionKey{}
+	ex.subEmbedSelectIssued = false
+	ex.bitrateTracker = nativeBitrateTracker{}
+	ex.displayBitrateBps = 0
+	ex.fusionDriftMs = 0
+	ex.companionTelemetry = playerCompanionTelemetry{}
+	ex.seekDragging = false
+	ex.seekDragAt = time.Time{}
+	ex.volumePersistDirty = false
+	ex.volumePersistAt = time.Time{}
+	ex.volumePersistValue = 0
+	ex.lastRelayMode = ""
+	ex.lastTranscodeMode = false
+	// A handoff or fallback spawned for the retired session must not match a
+	// request queued after this reset.
+	ex.externalHandoffSeq++
+	ex.playbackRecoveryDeferred = false
+	if ex.routeSpeedCancel != nil {
+		ex.routeSpeedCancel()
+		ex.routeSpeedCancel = nil
+	}
+	ex.liveStallPos = 0
+	ex.liveStallSince = time.Time{}
+	ex.relayProgressSince = time.Time{}
+	ex.liveStallReqID = 0
+	ex.lastStallReconnectAt = time.Time{}
+	ex.liveStallReconnects = 0
+	ex.lastLiveEOFReconnectAt = time.Time{}
+	// netx.SpeedSampler carries a mutex: reset it in place rather than
+	// assigning a zero value (which go vet rejects as a lock copy).
+	ex.speedSampler.Reset()
+	ex.speedSampleSess = nil
+	ex.speedLastSampleAt = time.Time{}
+	ex.speedDisplayBps = 0
+	ex.speedReadoutBps = 0
+	ex.speedReadoutText = ""
+	ex.fusionSyncHoldActive = false
+	ex.fusionSyncHoldSince = time.Time{}
+	ex.fusionAudioPausedAtVideoEOF = false
+	ex.fusionAudioStoppedAtEOF = false
+	ex.fusionCalOpen = false
+	ex.fusionCalDraftMs = 0
+	ex.fusionCalOrigMs = 0
+	ex.fusionCalSaveErr = ""
+	ex.fusionCalHoldAt = time.Time{}
+	ex.fusionCalHoldLast = time.Time{}
+	ex.fusionCalHoldDir = 0
+	ex.epgFilterKey = playerEPGFilterKey{}
+	ex.epgFilteredIndices = nil
+	ex.epgCacheResult = nil
+	ex.epgCacheLen = 0
+	ex.epgCacheLang = ""
+	ex.epgCacheZone = nil
+	ex.epgRowTimes = nil
+	ex.epgCacheToday = ""
+	ex.lastLiveEPGRequest = time.Time{}
+	ex.epgDays = nil
+	ex.epgEffStops = nil
+	ex.epgDayBuckets = nil
+	ex.liveEPGResult = nil
+	ex.epgLiveDay = ""
+	ex.epgFetchedDay = ""
+	ex.epgSelectedDate = time.Time{}
+	ex.epgSourcesDIYPAvailable = false
+	ex.epgRouteUsedDIYP = false
+	ex.invalidateChannelList()
+	ex.subAdjustMode = false
+	ex.subAdjustDraftFullScreen = false
+	ex.subAdjustDraftX = 0
+	ex.subAdjustDraftY = 0
+	ex.subTransError = ""
+	ex.routeFailoverHops = 0
+	ex.routeZeroProgressHops = 0
+	ex.routesCachePayload = ""
+	ex.routesCachePtr = 0
+	ex.routesCache = nil
+	ex.audioTrackFromNative = false
+	ex.lastDecoderSettings = playerDecoderSettingsKey{}
+	ex.decoderSettingsTracked = false
+	ex.fusionOffsetCacheStore = nil
+	ex.fusionOffsetCacheEpoch = 0
+	ex.fusionOffsetCache = nil
+	ex.progressBaseline = 0
+	ex.progressBaselineReqID = 0
+	ex.progressBaselineSet = false
+	ex.browserCookieIdentity = ""
+	ex.browserCookieSeen = nil
+	ex.browserCookieRegJar = nil
+	ex.browserCookieRegIdentity = ""
+	ex.browserHandoffFallback = nil
+	ex.screenshotBusy = false
+	ex.screenshotRequestID = 0
+	if ex.screenshotCancel != nil {
+		ex.screenshotCancel()
+		ex.screenshotCancel = nil
+	}
+	ex.browserHandoffMuteMu.Lock()
+	ex.browserHandoffMuteWaits = nil
+	ex.browserHandoffLoadStarted = 0
+	ex.browserHandoffMuteMu.Unlock()
+	ex.libmpvReplayPendingReqID = 0
+	ex.libmpvReplayAt = time.Time{}
+	if ex.sleepTimerCancel != nil {
+		ex.sleepTimerCancel()
+		ex.sleepTimerCancel = nil
+	}
+	ex.sleepTimerDeadline = time.Time{}
+	ex.sleepTimerAtProgramEnd = false
+	ex.sleepTimerPresetMinutes = 0
+	ex.sleepTimerProgramStart = time.Time{}
+	ex.sleepTimerProgramTitle = ""
+	// The generation is a monotonic stale-callback guard, never a value to
+	// restart: an expiry callback armed before this reset must not match the
+	// next session's timer even when that timer was just armed.
+	ex.sleepTimerGeneration++
+	// Advance the companion revision so a retained Info/Cast window repaints
+	// the retired session instead of printing its last snapshot.
+	ex.companionRev++
+	if ex.companionRevSig != nil {
+		ex.companionRevSig.Set(ex.companionRev)
+	}
+}
+
+// playerCueInFlightCounter is the live session's cue-translation in-flight
+// counter behind an atomic pointer. The counter is replaced, never reset in
+// place: resetPlayerSessionState installs a brand-new atomic.Int32, and every
+// worker releases the exact counter it captured when it spawned. The swap goes
+// through the atomic pointer so a release queued on any goroutine can never
+// observe a half-updated counter or touch another session's count.
+type playerCueInFlightCounter struct {
+	ptr atomic.Pointer[atomic.Int32]
+}
+
+// current returns the live counter, allocating the first one on demand so a
+// zero-value playerExtraState reads zero without a constructor step. The
+// compare-and-swap makes concurrent first reads share one counter.
+func (c *playerCueInFlightCounter) current() *atomic.Int32 {
+	if p := c.ptr.Load(); p != nil {
+		return p
+	}
+	fresh := new(atomic.Int32)
+	if c.ptr.CompareAndSwap(nil, fresh) {
+		return fresh
+	}
+	return c.ptr.Load()
+}
+
+// Load reports the live session's in-flight count.
+func (c *playerCueInFlightCounter) Load() int32 { return c.current().Load() }
+
+// retire installs a brand-new zero counter, abandoning the old one to the
+// workers that still hold it.
+func (c *playerCueInFlightCounter) retire() { c.ptr.Store(new(atomic.Int32)) }
+
+// currentSubCueInFlight returns the in-flight counter of the live session. A
+// cue-translation worker must capture this pointer as it spawns and release
+// that exact counter: a session close installs a fresh counter, so a worker
+// retired at any point can only ever decrement its own session's count.
+func (ex *playerExtraState) currentSubCueInFlight() *atomic.Int32 {
+	return ex.subCueInFlight.current()
+}
+
+// releasePlayerCueTranslationWorker frees one cue-translation in-flight slot
+// on the exact per-session counter the worker captured at spawn. A session
+// close swapped in a new counter, so a retired worker never touches the next
+// session's count; the compare-and-swap clamp keeps a double release from ever
+// driving its own count negative.
+func releasePlayerCueTranslationWorker(counter *atomic.Int32) {
+	if counter == nil {
+		return
+	}
+	for {
+		n := counter.Load()
+		if n <= 0 {
+			return
+		}
+		if counter.CompareAndSwap(n, n-1) {
+			return
+		}
+	}
 }
 
 // On macOS the relay video has no ApplePlayerView attached to the window.
@@ -1724,6 +2019,7 @@ func (a *app) launchChannelInExternalWithTarget(cfgID string, policyCh model.Cha
 					a.setNotice(fmt.Sprintf(failFormat, kind, err), true)
 					return
 				}
+				a.closePlayerWindowsForExternalHandoff()
 				a.recordRecentlyPlayed(cfgID, chSnap)
 				a.setNotice(okNotice, false)
 			})
@@ -1734,6 +2030,7 @@ func (a *app) launchChannelInExternalWithTarget(cfgID string, policyCh model.Cha
 		a.setNotice(fmt.Sprintf(i18n.T(a.settings.language, "唤起 %s 失败：%v"), kind, err), true)
 		return
 	}
+	a.closePlayerWindowsForExternalHandoff()
 	a.recordRecentlyPlayed(cfgID, policyCh)
 	a.setNotice(playerExternalOpenNotice(a.settings.language, kind, policyCh.Name()), false)
 }
@@ -1988,7 +2285,10 @@ func (a *app) openPlayerChannelWithProvenance(cfgID string, ch model.Channel, pl
 						return
 					}
 					if err == nil {
-						if a.player.sessionActive && a.isCurrentDLNAReceivedMedia() {
+						// The external app owns playback now: close the built-in
+						// windows so no chrome stays bound to the retired session.
+						closedWindows := a.closePlayerWindowsForExternalHandoff()
+						if !closedWindows && a.player.sessionActive && a.isCurrentDLNAReceivedMedia() {
 							a.closePlayerSession()
 						}
 						a.recordRecentlyPlayed(cfgID, chSnap)
@@ -2005,7 +2305,8 @@ func (a *app) openPlayerChannelWithProvenance(cfgID string, ch model.Channel, pl
 				a.supersedePendingDLNACast()
 			}
 			if err := a.launchExternalPlayer(player.ExternalIINA, target); err == nil {
-				if a.player.sessionActive && a.isCurrentDLNAReceivedMedia() {
+				closedWindows := a.closePlayerWindowsForExternalHandoff()
+				if !closedWindows && a.player.sessionActive && a.isCurrentDLNAReceivedMedia() {
 					a.closePlayerSession()
 				}
 				a.recordRecentlyPlayed(cfgID, ch)
@@ -4704,6 +5005,15 @@ func (a *app) openNativePlayerPlayback(loadCtx context.Context, cancel context.C
 				startedSess.EndPreOpenProbe()
 				a.dispatchUI(changePlayerChrome, func() {
 					if loadCtx.Err() != nil || a.player.loadReqID != reqID || a.player.nativeSurf != surf || a.isShuttingDown() || a.playerWakeReconnectPending() {
+						// A pending wake reconnect owns this load: abandon the
+						// probe's load completely (cancel its context, drop the
+						// spinner, and arm the paused-startup deferral so the
+						// reconnect's Play resumes instead of silently failing).
+						if a.playerWakeReconnectPending() && a.player.loadReqID == reqID && !a.isShuttingDown() {
+							cancel()
+							a.player.loading = false
+							a.playerExtra().playbackRecoveryDeferred = true
+						}
 						if a.player.relaySess == startedSess {
 							stopPlayerRelaySession(startedSess)
 							a.player.relaySess = nil
@@ -9243,13 +9553,18 @@ func (a *app) applyFusionCalibrationStep(delta int, now time.Time) {
 		a.applyPlayerAudioOffset(true)
 	}
 	a.syncFusionCalSignals()
+	// The Info companion and any retained Info body print the offset.
+	a.publishUI(changePlayerChrome)
 }
 
 // applyPlayerAudioOffset updates the active playback or reopens it when the
-// current engine needs the delay in its open request.
+// current engine needs the delay in its open request. restartIfNeeded is only
+// true when the offset actually moved, so saving an unchanged calibration
+// never reloads playback even when the effective delay (offset minus HomePod
+// compensation) is non-zero.
 func (a *app) applyPlayerAudioOffset(restartIfNeeded bool) {
 	if surf := a.activeNativeSurface(); surf != nil {
-		if applied, effective := applyLiveAudioDelay(surf, a.player.audioOffsetM, a.settings.homePodMode); !applied && (restartIfNeeded || effective != 0) {
+		if applied, _ := applyLiveAudioDelay(surf, a.player.audioOffsetM, a.settings.homePodMode); !applied && restartIfNeeded {
 			a.restartPlayerPlayback()
 		}
 	} else if fusion := a.player.fusionEngine; fusion != nil {
@@ -9265,8 +9580,10 @@ func (a *app) saveFusionCalibrationOverlay() {
 	if !ex.fusionCalOpen {
 		return
 	}
+	prevOffset := a.player.audioOffsetM
 	a.player.audioOffsetM = clampFusionAudioOffsetMs(ex.fusionCalDraftMs)
 	if err := a.saveFusionCalibrationOffset(); err != nil {
+		a.publishUI(changePlayerChrome)
 		return
 	}
 	ex.fusionCalOpen = false
@@ -9274,7 +9591,10 @@ func (a *app) saveFusionCalibrationOverlay() {
 	ex.fusionCalHoldLast = time.Time{}
 	ex.fusionCalHoldDir = 0
 	a.syncFusionCalSignals()
-	a.applyPlayerAudioOffset(true)
+	// Restart only when the saved offset actually moved: a card opened and
+	// saved unchanged must not reload playback.
+	a.applyPlayerAudioOffset(a.player.audioOffsetM != prevOffset)
+	a.publishUI(changePlayerChrome)
 }
 
 // cancelFusionCalibrationOverlay discards the draft and restores the persisted
@@ -9293,6 +9613,7 @@ func (a *app) cancelFusionCalibrationOverlay() {
 	a.player.audioOffsetM = ex.fusionCalOrigMs
 	a.applyPlayerAudioOffset(a.player.audioOffsetM != prevOffset)
 	a.syncFusionCalSignals()
+	a.publishUI(changePlayerChrome)
 }
 
 func (a *app) startDLNADiscoveryAsync() {
@@ -9370,12 +9691,27 @@ func (a *app) dlnaCastUserAgentOverride(channelUA string) (relayUA string, hasCu
 // settings), so a custom cast UA alone cannot turn a plain HTTP direct cast
 // into "needs relay" (APTV Ch. 9), while a genuine channel UA always does.
 func (a *app) dlnaCastNeedsRelay(rawURL string, hdrs map[string]string, ref, channelUA, proxyURL string, disableSysProxy, allowLocal bool, fusionAudioURL string, client *http.Client) bool {
+	return a.dlnaCastNeedsRelayCheck(rawURL, hdrs, ref, channelUA, proxyURL, disableSysProxy, allowLocal, fusionAudioURL, client, true)
+}
+
+// dlnaCastNeedsRelayCheck is dlnaCastNeedsRelay with the system proxy/PAC
+// evaluation switchable. Resolving a PAC script is a synchronous, potentially
+// slow lookup: UI-thread preload resolution asks for the requirement without
+// it and the cast worker re-checks with it. Environment-configured proxies
+// (HTTP_PROXY/HTTPS_PROXY/ALL_PROXY) are still detected synchronously, since
+// those are plain variable reads and a proxied channel must be refused before
+// the cast enters "preparing".
+func (a *app) dlnaCastNeedsRelayCheck(rawURL string, hdrs map[string]string, ref, channelUA, proxyURL string, disableSysProxy, allowLocal bool, fusionAudioURL string, client *http.Client, checkSystemProxy bool) bool {
 	if clientHasBrowserHandoffCookies(client) {
 		return true
 	}
 	effSysProxy := ""
 	if proxyURL == "" && !disableSysProxy {
-		effSysProxy = source.EffectiveSystemProxyForURL(rawURL)
+		if checkSystemProxy {
+			effSysProxy = source.EffectiveSystemProxyForURL(rawURL)
+		} else {
+			effSysProxy = staticSystemProxyForURL(rawURL)
+		}
 	}
 	// Non-HTTP(S) transports (RTSP, RTMP, UDP, FTP, etc.) cannot be fetched
 	// directly by DLNA TV renderers and always require the LAN relay.
@@ -9384,6 +9720,22 @@ func (a *app) dlnaCastNeedsRelay(rawURL string, hdrs map[string]string, ref, cha
 	hasCustomHeaders := len(hdrs) > 0 || strings.TrimSpace(ref) != "" ||
 		(channelUA != "" && channelUA != defaultPlatformUserAgent())
 	return fusionAudioURL != "" || nonHTTP || proxyURL != "" || effSysProxy != "" || hasCustomHeaders || allowLocal
+}
+
+// staticSystemProxyForURL resolves only environment-configured system proxies
+// for rawURL, honoring NO_PROXY, without ever running the native OS/PAC
+// resolver: the dynamic resolver takes its environment branch whenever any
+// standard proxy variable is set. The cast worker still re-runs the full
+// policy off the UI thread, PAC included.
+func staticSystemProxyForURL(rawURL string) string {
+	if !source.HasSystemProxyEnv() {
+		return ""
+	}
+	proxy, err := source.EffectiveSystemProxyForURLWithError(rawURL)
+	if err != nil {
+		return ""
+	}
+	return proxy
 }
 
 // dlnaCastRelayRequired decides whether the enhanced relay is mandatory. Any
@@ -9735,7 +10087,13 @@ func (a *app) castToDLNADeviceAsync(dev dlna.Device) {
 	requiresRelay := func(effURL string, effHdrs map[string]string, effRef string) bool {
 		return a.dlnaCastNeedsRelay(effURL, effHdrs, effRef, channelUA, proxyURL, disableSysProxy, isLocal, fusionAudioURL, client)
 	}
-	if !enhanced && (fusionAudioURL != "" || !needStalkerResolve) && requiresRelay(rawURL, castHdrs, castRef) {
+	// Reject the clearly-undirect-castable cases before disturbing the renderer,
+	// but without the system proxy/PAC lookup: resolving a PAC script is a
+	// synchronous evaluation that must never run on the UI thread. The cast
+	// worker below repeats the full check (PAC included) off-thread on the final
+	// URL, so a proxy-only channel is still refused before anything is cast.
+	if !enhanced && (fusionAudioURL != "" || !needStalkerResolve) &&
+		a.dlnaCastNeedsRelayCheck(rawURL, castHdrs, castRef, channelUA, proxyURL, disableSysProxy, isLocal, fusionAudioURL, client, false) {
 		closeBrowserHandoffIdleConnections(client)
 		a.player.dlnaStatus.Error = relayRequiredNotice
 		a.setNotice(a.trPlayer(relayRequiredNotice), true)
@@ -10039,7 +10397,8 @@ func (a *app) stopDLNACastAsync() {
 
 func (a *app) clearDLNACastSeekMetadata() {
 	nextRev := a.dlnaCastSeek.trackRev + 1
-	a.dlnaCastSeek = dlnaCastSeekState{trackRev: nextRev}
+	nextGen := a.dlnaCastSeek.trackGen + 1
+	a.dlnaCastSeek = dlnaCastSeekState{trackRev: nextRev, trackGen: nextGen}
 	a.player.dlnaSeekPos = 0
 	a.player.dlnaSeekHasPending = false
 }
@@ -10071,6 +10430,7 @@ func (a *app) commitDLNACastPendingSeekMetadata(reqID, ctrlID uint64, streamURI 
 	}
 	a.dlnaCastSeek.trackAdvanced = false
 	a.dlnaCastSeek.trackRev++
+	a.dlnaCastSeek.trackGen++
 	a.dlnaCastSeek.minPosEpoch = 0
 	a.dlnaCastSeek.rendererPos = 0
 	a.dlnaCastSeek.dragging = false
@@ -10146,6 +10506,7 @@ func (a *app) applyDLNAPositionUpdate(ctrl *dlna.Controller, castID uint64, pos 
 			a.dlnaCastSeek.sourceURL = ""
 			a.dlnaCastSeek.trackAdvanced = true
 			a.dlnaCastSeek.trackRev++
+			a.dlnaCastSeek.trackGen++
 			a.dlnaCastSeek.minPosEpoch = 0
 			a.dlnaCastSeek.duration = 0
 			a.dlnaCastSeek.finite = false
@@ -10556,6 +10917,7 @@ type dlnaPreloadTarget struct {
 	hasCustomCastUA bool
 	proxyURL        string
 	disableSysProxy bool
+	allowLocal      bool
 	fusionAudioURL  string
 }
 
@@ -10661,12 +11023,15 @@ func (a *app) resolveDLNANextPreload(idx int) (dlnaPreloadTarget, error) {
 	client = a.browserHandoffCookieTransportForClient(client, ch)
 	disableSysProxy := a.disableSystemProxyForChannel(cfg, ch)
 	t.enhanced = a.player.dlnaEnhanced
+	// Resolve the requirement without the system proxy/PAC lookup here: this
+	// runs on the UI thread when the user asks to preload. The preload worker
+	// re-checks the final URL (see resolveDLNAPreloadLink) with the lookup on.
 	t.requiresRelay = dlnaCastRelayRequired(
-		a.dlnaCastNeedsRelay(t.rawURL, hdrs, ref, channelUA, proxyURL, disableSysProxy, allowLocal, fusionAudioURL, client),
+		a.dlnaCastNeedsRelayCheck(t.rawURL, hdrs, ref, channelUA, proxyURL, disableSysProxy, allowLocal, fusionAudioURL, client, false),
 		t.enhanced, hasCustomCastUA,
 	)
 	t.ref, t.channelUA, t.hasCustomCastUA = ref, channelUA, hasCustomCastUA
-	t.proxyURL, t.disableSysProxy = proxyURL, disableSysProxy
+	t.proxyURL, t.disableSysProxy, t.allowLocal = proxyURL, disableSysProxy, allowLocal
 	t.fusionAudioURL = fusionAudioURL
 	t.client = client
 	// APTV Ch. 9: a Stalker entry's playlist URL is a command, not a stream.
@@ -10705,34 +11070,36 @@ func (a *app) resolveDLNANextPreload(idx int) (dlnaPreloadTarget, error) {
 // cast uses; every other entry already carries its stream URL.
 func (a *app) resolveDLNAPreloadLink(ctx context.Context, t *dlnaPreloadTarget) (castURL string, castHdrs map[string]string, requiresRelay bool, relayOptions player.StreamOptions, err error) {
 	castURL, castHdrs = t.rawURL, t.hdrs
-	requiresRelay, relayOptions = t.requiresRelay, t.relayOptions
-	if !t.needStalkerResolve {
-		return castURL, castHdrs, requiresRelay, relayOptions, nil
-	}
-	sc := &source.StalkerClient{
-		PortalURL: t.stalkerPortal,
-		MAC:       t.stalkerMAC,
-		Headers:   t.hdrs,
-		Client:    t.client,
-	}
-	if t.stalkerEndpoint != "" && t.stalkerToken != "" {
-		sc.SeedSession(t.stalkerEndpoint, t.stalkerToken)
-	}
-	resolved, err := sc.CreateLinkForMedia(ctx, t.stalkerCmd, t.stalkerMediaType, t.stalkerSeries)
-	if err != nil {
-		return "", nil, false, relayOptions, err
-	}
-	castURL = resolved
 	castRef := t.ref
-	portalOrigin := source.CanonicalOrigin(t.stalkerPortal)
-	if portalOrigin == "" || source.CanonicalOrigin(castURL) != portalOrigin {
-		// Credentials and the portal Referer minted for the portal must never
-		// travel to a CDN origin.
-		castHdrs = source.StripCredentialHeaders(t.hdrs)
-		castRef = ""
+	requiresRelay, relayOptions = t.requiresRelay, t.relayOptions
+	if t.needStalkerResolve {
+		sc := &source.StalkerClient{
+			PortalURL: t.stalkerPortal,
+			MAC:       t.stalkerMAC,
+			Headers:   t.hdrs,
+			Client:    t.client,
+		}
+		if t.stalkerEndpoint != "" && t.stalkerToken != "" {
+			sc.SeedSession(t.stalkerEndpoint, t.stalkerToken)
+		}
+		resolved, resolveErr := sc.CreateLinkForMedia(ctx, t.stalkerCmd, t.stalkerMediaType, t.stalkerSeries)
+		if resolveErr != nil {
+			return "", nil, false, relayOptions, resolveErr
+		}
+		castURL = resolved
+		portalOrigin := source.CanonicalOrigin(t.stalkerPortal)
+		if portalOrigin == "" || source.CanonicalOrigin(castURL) != portalOrigin {
+			// Credentials and the portal Referer minted for the portal must never
+			// travel to a CDN origin.
+			castHdrs = source.StripCredentialHeaders(t.hdrs)
+			castRef = ""
+		}
 	}
+	// This function runs on the preload worker, never the UI thread: settle the
+	// final relay requirement here, including the system proxy/PAC lookup that
+	// resolveDLNANextPreload deliberately deferred so the click never blocks.
 	requiresRelay = dlnaCastRelayRequired(
-		a.dlnaCastNeedsRelay(castURL, castHdrs, castRef, t.channelUA, t.proxyURL, t.disableSysProxy, false, t.fusionAudioURL, t.client),
+		a.dlnaCastNeedsRelay(castURL, castHdrs, castRef, t.channelUA, t.proxyURL, t.disableSysProxy, t.allowLocal, t.fusionAudioURL, t.client),
 		t.enhanced, t.hasCustomCastUA,
 	)
 	relayOptions.URL = castURL
@@ -12472,7 +12839,7 @@ func (m *playerMount) glassSlider(value *ui.Signal[float64], lo, hi float64, lab
 	pressed := ui.NewSignal(false)
 	slider := ui.SliderBase(value, lo, hi).Style(
 		s.Height(24), s.Padding(0, trackPad, 0, trackPad), s.Width(s.Fill), s.Cursor(s.CursorPointer),
-	).Label(label)
+	).Label(label).Direction(ui.LeftToRight)
 	if tooltip != "" {
 		slider.Tooltip(tooltip)
 	}
@@ -13239,6 +13606,16 @@ type playerChromeKey struct {
 	dlnaDeviceCount int
 	dlnaState       string
 	dlnaMuted       bool
+	dlnaEnhanced    bool
+	dlnaError       string
+	dlnaWarning     string
+	dlnaScanErr     string
+	castSeekable    bool
+	castDur         time.Duration
+	dlnaRecvRunning bool
+	dlnaRecvAddr    string
+	dlnaRecvErr     string
+	dlnaRecvBusy    bool
 	titleBarH       int
 	streamURL       string
 	videoTracks     int
@@ -13247,30 +13624,35 @@ type playerChromeKey struct {
 	hideChrome      bool
 	shownFirstFrame bool
 	finite          bool
+	// resolvedLang is the concrete UI language the chrome's labels were built
+	// with. Under 跟随系统 an OS locale change moves it while the setting stays
+	// put, and the key must change so the labels rebuild.
+	resolvedLang i18n.Lang
 }
 
 // playerHUDKey is the comparable projection for the top-right Channel Info HUD
 // card alone, isolated from playerChromeKey so live resolution, latency, or EPG
 // updates never remount sliders, popovers, or drawer inputs.
 type playerHUDKey struct {
-	show            bool
-	chName          string
-	configID        string
-	isLocalFile     bool
-	attached        bool
-	routeCount      int
-	activeRoute     int
-	hasMetrics      bool
-	hudWidth        int
-	hudHeight       int
-	audioLayout     string
-	dynamicRange    string
-	hasBitrate      bool
-	connectLatency  int
-	epgTitle        string
-	epgNext         string
-	guideRev        uint64
-	compact         bool
+	show           bool
+	chName         string
+	configID       string
+	isLocalFile    bool
+	attached       bool
+	routeCount     int
+	activeRoute    int
+	hasMetrics     bool
+	hudWidth       int
+	hudHeight      int
+	audioLayout    string
+	dynamicRange   string
+	hasBitrate     bool
+	connectLatency int
+	epgTitle       string
+	epgNext        string
+	guideRev       uint64
+	compact        bool
+	resolvedLang   i18n.Lang
 }
 
 // playerCompanionTelemetry is the comparable snapshot of everything the Info
@@ -13306,11 +13688,28 @@ type playerCompanionTelemetry struct {
 	dlnaDeviceName    string
 	dlnaMuted         bool
 	dlnaEnhanced      bool
-	isVOD             bool
-	localFile         bool
-	loading           bool
-	playing           bool
-	ended             bool
+	dlnaError         string
+	dlnaWarning       string
+	dlnaScanErr       string
+	castSeekable      bool
+	castDur           time.Duration
+	dlnaRecvRunning   bool
+	dlnaRecvAddr      string
+	dlnaRecvErr       string
+	dlnaRecvBusy      bool
+	// Playback telemetry the Info companion prints live: the network-speed
+	// readout, dropped frames, FusionSync drift/calibration error and the
+	// HomePod compensation toggle.
+	speedStr         string
+	nativeDropped    int
+	fusionDriftMs    int
+	fusionCalSaveErr string
+	homePodMode      bool
+	isVOD            bool
+	localFile        bool
+	loading          bool
+	playing          bool
+	ended            bool
 }
 
 // playerUISignals holds the window-local bindings the frame clock updates
@@ -13332,6 +13731,14 @@ type playerUISignals struct {
 	canvasMenuOpen *ui.Signal[bool]
 	canvasMenuX    *ui.Signal[float32]
 	canvasMenuY    *ui.Signal[float32]
+	// The dock and top-bar menu buttons' shown state. Every player menu is a
+	// PopoverMenuButton bound to one of these signals, so openMenuActive and
+	// menuOpen derive from them instead of an OnCleanup that never runs inside
+	// a menu build.
+	subMenuOpen    *ui.Signal[bool]
+	enhMenuOpen    *ui.Signal[bool]
+	sleepMenuOpen  *ui.Signal[bool]
+	castMenuOpen   *ui.Signal[bool]
 	seekPressed    *ui.Signal[bool]
 	seekDragging   *ui.Signal[bool]
 	volDragging    *ui.Signal[bool]
@@ -13414,12 +13821,17 @@ type playerMount struct {
 	hudHovered    bool
 	volBtnHovered bool
 	volPopHovered bool
-	volDragging   bool
-	seekDragging  bool
-	menuWasOpen   bool
-	paintControls bool
-	chromeHidden  bool
-	fade          float32
+	// volSeamHovered is the tick-maintained hover state of the invisible
+	// bridge between the Mute button and the volume capsule. It is recomputed
+	// every tick so leaving the seam without leaving the window cannot keep
+	// the popover open.
+	volSeamHovered bool
+	volDragging    bool
+	seekDragging   bool
+	menuWasOpen    bool
+	paintControls  bool
+	chromeHidden   bool
+	fade           float32
 	// fadeAnimating reports whether the dock fade moved on the last tick, so
 	// the frame clock keeps its fast cadence until the fade settles.
 	fadeAnimating bool
@@ -13544,6 +13956,9 @@ func (a *app) projectPlayerChrome(w *windowSignals) {
 	// Companion windows print a snapshot of the same model: advance their
 	// revision when anything they show changed.
 	a.syncPlayerCompanionTelemetry()
+	// Cast warning/error banners follow their own generation so a status text
+	// update remounts them alone, never the panel's sliders.
+	a.syncPlayerCastBanners()
 }
 
 // projectPlayerTransport copies the frame clock's transport samples, which the
@@ -13560,6 +13975,10 @@ func (a *app) projectPlayerTransport(w *windowSignals, clock func() time.Time) {
 	}
 	p.rateIdx.Set(a.player.rateIdx)
 	p.playing.Set(a.player.playing)
+	// Transport samples (speed, dropped frames, drift) are part of the
+	// companions' snapshot: advance their revision from the same tick instead
+	// of only when the chrome projection runs.
+	a.syncPlayerCompanionTelemetry()
 }
 
 // projectPlayerGuide republishes the guide generation so the EPG drawer and
@@ -13625,13 +14044,32 @@ func (a *app) companionTelemetryNow() playerCompanionTelemetry {
 	t.dlnaDeviceName = a.player.dlnaStatus.DeviceName
 	t.dlnaMuted = a.player.dlnaMuted
 	t.dlnaEnhanced = a.player.dlnaEnhanced
+	t.dlnaError = a.player.dlnaStatus.Error
+	t.dlnaWarning = a.player.dlnaStatus.Warning
+	t.dlnaScanErr = a.player.dlnaScanErr
+	t.dlnaRecvRunning = a.dlnaRecvRunning
+	t.dlnaRecvAddr = a.dlnaRecvAddr
+	t.dlnaRecvErr = a.dlnaRecvErr
+	t.dlnaRecvBusy = a.dlnaRecvTransitioning()
 	if ch := a.activeRouteChannel(); ch != nil && ch.IsMediaVOD() {
 		t.isVOD = true
 	}
+	t.castSeekable, t.castDur = a.activeDLNACastSeekWindow(t.isVOD, ui.Untrack(a.effectivePlayerDuration))
 	t.localFile = a.player.isLocalFile
 	t.loading = a.player.loading
 	t.playing = a.player.playing
 	t.ended = a.activePlayerEnded()
+	// The Info companion prints these too: a speed sample, a dropped-frame
+	// count, FusionSync drift or a calibration failure changing must advance
+	// the revision or the retained body would keep printing its first read.
+	t.speedStr = "--"
+	if a.activePlayerAttached() && !a.player.isLocalFile && (a.player.relaySess != nil || a.hasNativePlayer()) {
+		t.speedStr = a.playerExtra().networkSpeedReadout(a.currentPlayerDisplaySpeedBps(time.Now()))
+	}
+	t.nativeDropped = a.player.nativeSnap.DroppedFrames
+	t.fusionDriftMs = a.playerExtra().fusionDriftMs
+	t.fusionCalSaveErr = a.playerExtra().fusionCalSaveErr
+	t.homePodMode = a.settings.homePodMode
 	return t
 }
 
@@ -13677,6 +14115,165 @@ func (a *app) playerCompanionBodyKey(w *windowSignals, extra uint64) string {
 	return fmt.Sprintf("%d\x00%s\x00%s\x00%s\x00%d", rev, chKey, chName, lang, route)
 }
 
+// playerCastStructureKey is the comparable projection of everything that
+// decides the Cast panel's structure: the sections it shows, its device rows,
+// the controls' enabled state and the seek/volume sliders' presence. Warning,
+// error, receiver-status and playback-telemetry text is deliberately absent:
+// those render through the banner dynamic, so their updates never remount the
+// panel and destroy a slider mid-drag. The cast duration is absent too: only
+// whether a seek window exists is structural. A renderer reporting 10:00 as
+// 10:01 (or any live duration correction) must update the readout in place,
+// never tear the seek slider out from under a drag. The track generation is
+// structural: a new cast or a renderer track advance starts a different track,
+// so the slider remounts and a drag held from the old track cannot seek the
+// new one.
+type playerCastStructureKey struct {
+	lang        i18n.Lang
+	channelKey  string
+	route       int
+	scanning    bool
+	devices     string
+	state       string
+	deviceName  string
+	enhanced    bool
+	muted       bool
+	seekable    bool
+	trackGen    uint64
+	recvRunning bool
+	recvAddr    string
+	recvBusy    bool
+	preloadable bool
+}
+
+// playerCastStructureNow snapshots the Cast panel's structural state. dur is
+// the local playback duration the seek window falls back to.
+func (a *app) playerCastStructureNow(lang i18n.Lang, dur time.Duration) playerCastStructureKey {
+	st := a.player.dlnaStatus
+	var devices strings.Builder
+	for _, dev := range a.player.dlnaDevices {
+		devices.WriteString(dev.ID)
+		devices.WriteByte('\x01')
+		devices.WriteString(dev.FriendlyName)
+		devices.WriteByte('\x00')
+	}
+	seekable, _ := a.activeDLNACastSeekWindow(dur > 0, dur)
+	k := playerCastStructureKey{
+		lang:        lang,
+		route:       a.player.activeRoute,
+		scanning:    a.player.dlnaScanning,
+		devices:     devices.String(),
+		state:       string(st.State),
+		deviceName:  st.DeviceName,
+		enhanced:    a.player.dlnaEnhanced,
+		muted:       a.player.dlnaMuted,
+		seekable:    seekable,
+		trackGen:    a.dlnaCastSeek.trackGen,
+		recvRunning: a.dlnaRecvRunning,
+		recvAddr:    a.dlnaRecvAddr,
+		recvBusy:    a.dlnaRecvTransitioning(),
+		preloadable: len(a.player.playlist) >= 2,
+	}
+	if a.player.channel != nil {
+		k.channelKey = a.player.channel.Key()
+	}
+	return k
+}
+
+// playerCastCompanionKey is the Cast companion body's key. It reads the
+// companion revision so every snapshot wakes the dynamic, but returns only the
+// cast structure: a dropped-frame sample, speed readout or FusionSync drift
+// advances the revision without changing this key, so the retained panel (and
+// any slider drag in it) survives.
+func (a *app) playerCastCompanionKey(w *windowSignals) playerCastStructureKey {
+	if ex := a.playerExtra(); ex.companionRevSig != nil {
+		_ = ex.companionRevSig.Get()
+	}
+	lang := i18n.ResolveLanguage(a.settings.language)
+	if w != nil && w.appearance.resolvedLang != nil {
+		lang = w.appearance.resolvedLang.Get()
+	}
+	return a.playerCastStructureNow(lang, a.effectivePlayerDuration())
+}
+
+// playerCastBannerSignal returns the Cast panel's banner generation, creating
+// it on first use. Only the warning/error/status banner subtree keys on it.
+func (a *app) playerCastBannerSignal() *ui.Signal[string] {
+	ex := a.playerExtra()
+	if ex.castBannerSig == nil {
+		ex.castBannerKey = a.playerCastBannerKeyNow()
+		ex.castBannerSig = ui.NewSignal(ex.castBannerKey)
+	}
+	return ex.castBannerSig
+}
+
+// syncPlayerCastBanners advances the banner generation when a banner's text or
+// visibility changed. It reads no heavy telemetry, so it is cheap enough for
+// every chrome projection.
+func (a *app) syncPlayerCastBanners() {
+	ex := a.playerExtra()
+	if ex.castBannerSig == nil {
+		return
+	}
+	next := a.playerCastBannerKeyNow()
+	if next == ex.castBannerKey {
+		return
+	}
+	ex.castBannerKey = next
+	ex.castBannerSig.Set(next)
+}
+
+// playerCastBannerKeyNow is the content key of the Cast panel's banners: the
+// cast warning/error, the discovery failure, the receiver error and the two
+// notices that depend on the source URL and enhanced relay state.
+func (a *app) playerCastBannerKeyNow() string {
+	st := a.player.dlnaStatus
+	var b strings.Builder
+	b.WriteString(st.Warning)
+	b.WriteByte('\x00')
+	b.WriteString(st.Error)
+	b.WriteByte('\x00')
+	b.WriteString(a.player.dlnaScanErr)
+	b.WriteByte('\x00')
+	b.WriteString(a.dlnaRecvErr)
+	b.WriteByte('\x00')
+	if raw := a.activePlayerURL(); raw != "" && !a.player.dlnaEnhanced && !isHTTPOrHTTPSURL(raw) {
+		b.WriteString("non-http")
+	}
+	b.WriteByte('\x00')
+	if st.State != "" && st.State != dlna.CastIdle && st.Enhanced {
+		b.WriteString("enhanced-relay")
+	}
+	return b.String()
+}
+
+// playerDLNAModalKey is the in-window cast modal's dynamic key: whether it
+// shows, its fallback duration, and the panel's structural state. Warning and
+// telemetry text is absent so those updates never remount it.
+type playerDLNAModalKey struct {
+	open     bool
+	duration time.Duration
+	cast     playerCastStructureKey
+}
+
+// dlnaModalKey wakes on every chrome projection, which is where cast state and
+// warning publishes land, and returns only the modal's structural identity.
+func (m *playerMount) dlnaModalKey() playerDLNAModalKey {
+	k := m.ui.chromeKey.Get()
+	dur := time.Duration(0)
+	if m.w != nil && m.w.player.duration != nil {
+		dur = m.w.player.duration.Get()
+	}
+	lang := k.resolvedLang
+	if lang == "" {
+		lang = i18n.ResolveLanguage(m.a.settings.language)
+	}
+	return playerDLNAModalKey{
+		open:     k.dlnaOpen,
+		duration: dur,
+		cast:     m.a.playerCastStructureNow(lang, dur),
+	}
+}
+
 // playerView renders the player window.
 func (a *app) playerView(window *playerViewWindow) {
 	a.mountWindowUI(windowPlayer, func(w *windowSignals) {
@@ -13693,6 +14290,9 @@ func (a *app) mountPlayer(w *windowSignals, window *playerViewWindow) {
 	applyAPTVTheme(w, true)
 	a.mountToastFor(w)
 	a.initPlayerSignals(w)
+	// The in-window cast modal renders warning/error banners through this
+	// generation, so its sliders stay mounted while status text changes.
+	a.playerCastBannerSignal()
 	tr := func(key string) string { return i18n.T(a.settings.language, key) }
 	m := &playerMount{
 		a: a, w: w, window: window, p: &w.player,
@@ -13721,6 +14321,10 @@ func (a *app) mountPlayer(w *windowSignals, window *playerViewWindow) {
 		canvasMenuOpen: ui.NewSignal(false),
 		canvasMenuX:    ui.NewSignal[float32](0),
 		canvasMenuY:    ui.NewSignal[float32](0),
+		subMenuOpen:    ui.NewSignal(false),
+		enhMenuOpen:    ui.NewSignal(false),
+		sleepMenuOpen:  ui.NewSignal(false),
+		castMenuOpen:   ui.NewSignal(false),
 		seekPressed:    ui.NewSignal(false),
 		seekDragging:   ui.NewSignal(false),
 		volDragging:    ui.NewSignal(false),
@@ -13754,7 +14358,15 @@ func (a *app) mountPlayer(w *windowSignals, window *playerViewWindow) {
 		enterMode:      ui.NewSignal(0),
 	}
 	c.SetMenuPresentation(ui.PopoverMenus)
-	ui.Watch(func() bool { return m.ui.gearMenuOpen.Get() }, func(open, _ bool) {
+	// Every menu button reports whether its menu shows through the same
+	// bindings. Derive the session's open-menu gate from all of them: a
+	// per-menu OnCleanup inside the build never runs (MyGo builds menus with
+	// no owning element), so it could only ever leave the gate stuck open.
+	ui.Watch(func() bool {
+		return m.ui.gearMenuOpen.Get() || m.ui.canvasMenuOpen.Get() ||
+			m.ui.subMenuOpen.Get() || m.ui.enhMenuOpen.Get() ||
+			m.ui.sleepMenuOpen.Get() || m.ui.castMenuOpen.Get()
+	}, func(open, _ bool) {
 		m.a.playerExtra().openMenuActive = open
 		m.ui.menuOpen.Set(open)
 	})
@@ -13782,6 +14394,12 @@ func (a *app) mountPlayer(w *windowSignals, window *playerViewWindow) {
 		m.syncChromeKey()
 		m.tickCaptions(m.now(), a.currentPlayerPositionAt(m.now()))
 	})
+	// Under 跟随系统 a live OS locale change only publishes appearance; the
+	// chrome and HUD keys carry the resolved language so their labels rebuild.
+	a.watchWindowUI(w, changeAppearance, func() {
+		m.syncChromeKey()
+		m.tickCaptions(m.now(), a.currentPlayerPositionAt(m.now()))
+	})
 	a.watchWindowUI(w, changeCatalog, func() {
 		m.syncChromeKey()
 	})
@@ -13799,6 +14417,15 @@ func (a *app) mountPlayer(w *windowSignals, window *playerViewWindow) {
 		})
 		ui.DynamicOn(func() playerChromeKey { return m.ui.chromeKey.Get() }, func(k playerChromeKey) {
 			m.buildChrome(k)
+		})
+		// The in-window cast modal is its own dynamic, keyed on cast structure
+		// alone. Chrome remounts caused by cast warnings, errors or transport
+		// updates leave its volume/seek sliders mounted so a drag survives.
+		ui.DynamicOn(func() playerDLNAModalKey { return m.dlnaModalKey() }, func(k playerDLNAModalKey) {
+			if !k.open {
+				return
+			}
+			m.a.renderPlayerDLNAModal(k.duration > 0, k.duration)
 		})
 		// The picture's context menu: a menu button anchored where the
 		// secondary press landed, so the chrome follows the menu's own open
@@ -14063,6 +14690,9 @@ func (m *playerMount) computeChromeKey() playerChromeKey {
 	a := m.a
 	ex := a.playerExtra()
 	var k playerChromeKey
+	if m.w.appearance.resolvedLang != nil {
+		k.resolvedLang = m.w.appearance.resolvedLang.Peek()
+	}
 	k.loadReqID = a.player.loadReqID
 	k.sessionActive = a.player.sessionActive
 	k.playing = a.player.playing
@@ -14111,6 +14741,19 @@ func (m *playerMount) computeChromeKey() playerChromeKey {
 	k.dlnaDeviceCount = len(a.player.dlnaDevices)
 	k.dlnaState = string(a.player.dlnaStatus.State)
 	k.dlnaMuted = a.player.dlnaMuted
+	// Cast status text and the receiver's projected state are part of the
+	// chrome's structure: a warning, an error, a scan failure, the enhanced
+	// relay toggle and the cast seek window all print from a body that is only
+	// rebuilt when this key changes.
+	k.dlnaEnhanced = a.player.dlnaEnhanced
+	k.dlnaError = a.player.dlnaStatus.Error
+	k.dlnaWarning = a.player.dlnaStatus.Warning
+	k.dlnaScanErr = a.player.dlnaScanErr
+	k.dlnaRecvRunning = a.dlnaRecvRunning
+	k.dlnaRecvAddr = a.dlnaRecvAddr
+	k.dlnaRecvErr = a.dlnaRecvErr
+	k.dlnaRecvBusy = a.dlnaRecvTransitioning()
+	k.castSeekable, k.castDur = a.activeDLNACastSeekWindow(k.vodMedia, a.effectivePlayerDuration())
 	bar := m.w.titleBar.Peek()
 	k.titleBarH = int(playerBarHeight(bar, a.player.fullScreen))
 	k.streamURL = a.activePlayerURL()
@@ -14130,6 +14773,9 @@ func (m *playerMount) computeChromeKey() playerChromeKey {
 func (m *playerMount) computeHUDKey() playerHUDKey {
 	a, ex := m.a, m.a.playerExtra()
 	var k playerHUDKey
+	if m.w.appearance.resolvedLang != nil {
+		k.resolvedLang = m.w.appearance.resolvedLang.Peek()
+	}
 	hasPicture := (a.player.video != nil || a.activeNativeSurface() != nil || ex.nativePictureRetained) && a.player.loadErr == ""
 	hudReady := !a.player.loading && (!hasPicture || a.activePlayerHasShownFirstFrame())
 	if !hudReady || !a.settings.showChannelInfo || a.player.channel == nil || a.player.loadErr != "" || a.player.miniMode || a.player.drawerOpen || !m.paintControls {
@@ -14290,7 +14936,9 @@ func (m *playerMount) frameTick() time.Duration {
 	if m.w.hidden != nil && m.w.hidden.Get() {
 		return next
 	}
-	menuWasOpen := ex.openMenuActive || m.ui.gearMenuOpen.Peek() || m.ui.canvasMenuOpen.Peek()
+	menuWasOpen := ex.openMenuActive || m.ui.gearMenuOpen.Peek() || m.ui.canvasMenuOpen.Peek() ||
+		m.ui.subMenuOpen.Peek() || m.ui.enhMenuOpen.Peek() ||
+		m.ui.sleepMenuOpen.Peek() || m.ui.castMenuOpen.Peek()
 	m.menuWasOpen = menuWasOpen
 	if a.checkPlayerSleepTimer(now) {
 		m.syncChromeKey()
@@ -14633,6 +15281,27 @@ func (m *playerMount) tickRelayPlayback(now time.Time, pos time.Duration, vp *ui
 	return pos, vp, attached
 }
 
+// dockInsetAt returns the dock's horizontal inset for a window width. On a
+// wide window the dock is constrained to a harmonious span and centred; a
+// narrow one keeps a fixed 16 DIP gutter. The frame clock uses the same rule as
+// the build so the volume capsule's hover region follows a live resize.
+func (m *playerMount) dockInsetAt(winW float32) float32 {
+	a := m.a
+	if winW <= 0 || a.player.miniMode {
+		return 16
+	}
+	maxDockW := float32(660)
+	// The duration only widens the dock; the window width is the reactive
+	// input here, so the duration read must not enrol this binding.
+	if ui.Untrack(a.effectivePlayerDuration) > 0 {
+		maxDockW = 820
+	}
+	if winW > maxDockW+32 {
+		return (winW - maxDockW) / 2
+	}
+	return 16
+}
+
 // tickChrome advances the controls fade state machine and publishes the
 // bindings the dock and scrims fade with.
 func (m *playerMount) tickChrome(now time.Time, menuWasOpen bool, attached, pointerMoved bool) {
@@ -14692,14 +15361,25 @@ func (m *playerMount) tickChrome(now time.Time, menuWasOpen bool, attached, poin
 	}
 	if a.player.volumePopoverOpen && m.pointerInside {
 		win := m.w.size.Peek()
+		// The dock's inset follows the live window width; re-centre it here so
+		// the bridge region matches the seam built by the chrome.
+		if win.Width > 0 {
+			m.dockSideInset = m.dockInsetAt(win.Width)
+		}
 		left := win.Width - m.dockSideInset - m.rightPillW
 		right := win.Width - m.dockSideInset
-		if m.pointerX >= left && m.pointerX <= right && m.pointerY >= win.Height-56 && m.pointerY <= win.Height-46 {
-			m.volPopHovered = true
+		// Recompute the seam hover every tick: it must clear as soon as the
+		// pointer leaves the seam, or moving sideways onto the picture would
+		// leave the capsule stuck open. The capsule's own hover handlers still
+		// report their region through volPopHovered.
+		m.volSeamHovered = m.pointerX >= left && m.pointerX <= right && m.pointerY >= win.Height-56 && m.pointerY <= win.Height-46
+		if m.volSeamHovered {
 			m.dockHovered = true
 		}
+	} else {
+		m.volSeamHovered = false
 	}
-	if a.player.volumePopoverOpen && !m.volBtnHovered && !m.volPopHovered && !m.volDragging &&
+	if a.player.volumePopoverOpen && !m.volBtnHovered && !m.volPopHovered && !m.volSeamHovered && !m.volDragging &&
 		(m.pointerInside || m.lastPointerWasInside || ex.shortExitTimeout) {
 		a.player.volumePopoverOpen = false
 	}
@@ -14753,6 +15433,12 @@ func (m *playerMount) tickReadouts(now time.Time, pos, effDur time.Duration) {
 		marks.ABStart = ex.abLoopA
 		marks.ABEnd = ex.abLoopB
 		marks.ABDuration = effDur.Seconds()
+	}
+	// The dock's seek slider paints the A-B loop band and the volume unity
+	// tick from this binding; nothing else writes it, so an armed loop would
+	// otherwise never appear.
+	if marks != m.ui.seekMarks.Peek() {
+		m.ui.seekMarks.Set(marks)
 	}
 	if ex.screenshotBusy != m.ui.screenshotBusy.Peek() {
 		m.ui.screenshotBusy.Set(ex.screenshotBusy)
@@ -14860,7 +15546,8 @@ func (m *playerMount) playerCaptionAt(now time.Time, pos time.Duration) playerCa
 				tmNow := now
 				ex.nativeSubBridge.pruneCueTranslationAttempts(tmNow)
 				tr := a.subTranslator
-				localAvail := maxCueTranslationInFlight - int(ex.subCueInFlight.Load())
+				inFlight := ex.currentSubCueInFlight()
+				localAvail := maxCueTranslationInFlight - int(inFlight.Load())
 				trAvail := tr.AvailableCapacity()
 				budget := min(localAvail, trAvail)
 				var mediaCtx subtitle.MediaContext
@@ -14884,7 +15571,7 @@ func (m *playerMount) playerCaptionAt(now time.Time, pos time.Duration) playerCa
 					}
 					budget--
 					ex.nativeSubBridge.markCueTranslationInFlight(reqID, subGen, transGen, cueID)
-					ex.subCueInFlight.Add(1)
+					inFlight.Add(1)
 					a.player.lastCueAttempt = cue
 					a.player.lastCueTriedAt = tmNow
 					if !mediaCtxReady {
@@ -14899,7 +15586,7 @@ func (m *playerMount) playerCaptionAt(now time.Time, pos time.Duration) playerCa
 						releaseInFlight := func() {
 							if !released {
 								released = true
-								ex.subCueInFlight.Add(-1)
+								releasePlayerCueTranslationWorker(inFlight)
 							}
 						}
 						defer releaseInFlight()
@@ -14961,7 +15648,7 @@ func (m *playerMount) playerCaptionAt(now time.Time, pos time.Duration) playerCa
 						})
 					}()
 				}
-				if (deferredForCapacity || (busyRetry && hasUntranslated)) && ex.subCueInFlight.Load() == 0 && !a.playerSleepProtected() {
+				if (deferredForCapacity || (busyRetry && hasUntranslated)) && inFlight.Load() == 0 && !a.playerSleepProtected() {
 					m.captionWait = minDuration(m.captionWait, 250*time.Millisecond)
 				}
 			}
@@ -15083,13 +15770,22 @@ func (m *playerMount) scheduleSleepCheck() {
 // registration, and the fixed chords through ui.Shortcut.
 func (m *playerMount) registerShortcuts() {
 	a := m.a
-	ex := a.playerExtra()
+	// Handlers resolve the current extra state on every key press instead of
+	// capturing the object once: closing a session resets that object in place,
+	// and a re-created one must never leave these closures behind.
+	ex := func() *playerExtraState { return a.playerExtra() }
 	blocked := func() bool {
-		return m.menuWasOpen || ex.fusionCalOpen || a.player.dlnaModalOpen || m.focusTakesText() ||
+		// Read the menu bindings directly as well as the frame snapshot: a
+		// shortcut arriving in the same frame a menu opened must not slip past
+		// while the derived gate's Watch apply is still queued.
+		menuOpen := m.menuWasOpen || m.ui.gearMenuOpen.Peek() || m.ui.canvasMenuOpen.Peek() ||
+			m.ui.subMenuOpen.Peek() || m.ui.enhMenuOpen.Peek() ||
+			m.ui.sleepMenuOpen.Peek() || m.ui.castMenuOpen.Peek()
+		return menuOpen || ex().fusionCalOpen || a.player.dlnaModalOpen || m.focusTakesText() ||
 			m.ui.filterFocused.Peek() || m.ui.epgFocused.Peek() ||
-			ex.filterFocused || ex.isEPGSearchFocused()
+			ex().filterFocused || ex().isEPGSearchFocused()
 	}
-	shortcutBlocked := func() bool { return blocked() || ex.subAdjustMode }
+	shortcutBlocked := func() bool { return blocked() || ex().subAdjustMode }
 	miniChrome := func() bool { return a.player.miniMode && !a.player.fullScreen }
 	zapAllowed := func() bool { return m.zapAllowed() }
 	onAction := func(id string, fn func()) { a.bindPlayerShortcut(m.w, blocked, id, fn) }
@@ -15138,23 +15834,23 @@ func (m *playerMount) registerShortcuts() {
 		}
 	})
 	onAction("player.toggle_mute", func() {
-		if m.shortcutRepeat() || blocked() || ex.subAdjustMode {
+		if m.shortcutRepeat() || blocked() || ex().subAdjustMode {
 			return
 		}
 		a.notePlayerInteraction()
 		a.player.muted = !a.player.muted
 		a.reportDLNAReceivedAudio(false, true)
 		a.applyPlayerAudio(false, true)
-		ex.gestureOSD.ShowMute(m.now(), a.player.muted, m.tr)
+		ex().gestureOSD.ShowMute(m.now(), a.player.muted, m.tr)
 		m.afterChromeMutation()
 	})
 	onAction("player.toggle_hud", func() {
-		if m.shortcutRepeat() || ex.subAdjustMode || blocked() {
+		if m.shortcutRepeat() || ex().subAdjustMode || blocked() {
 			return
 		}
-		if a.player.controlsHidden || ex.chrome.hidden {
+		if a.player.controlsHidden || ex().chrome.hidden {
 			a.player.controlsHidden = false
-			ex.chrome.hidden = false
+			ex().chrome.hidden = false
 			a.notePlayerInteraction()
 		} else {
 			a.player.controlsHidden = true
@@ -15162,7 +15858,7 @@ func (m *playerMount) registerShortcuts() {
 		m.afterChromeMutation()
 	})
 	toggleFullScreenShortcut := func() {
-		if m.shortcutRepeat() || blocked() || ex.subAdjustMode {
+		if m.shortcutRepeat() || blocked() || ex().subAdjustMode {
 			return
 		}
 		a.notePlayerInteraction()
@@ -15175,13 +15871,13 @@ func (m *playerMount) registerShortcuts() {
 		ui.Shortcut(0, ui.KeyF11, toggleFullScreenShortcut)
 	}
 	plusHandler := func() {
-		if m.shortcutRepeat() || blocked() || ex.subAdjustMode {
+		if m.shortcutRepeat() || blocked() || ex().subAdjustMode {
 			return
 		}
 		a.notePlayerInteraction()
 		ceiling := a.playerVolumeCeiling()
-		next, nextUnityStop := keyboardVolumeStep(a.player.volume, ceiling, ex.volumeUnityStop)
-		ex.volumeUnityStop = nextUnityStop
+		next, nextUnityStop := keyboardVolumeStep(a.player.volume, ceiling, ex().volumeUnityStop)
+		ex().volumeUnityStop = nextUnityStop
 		a.player.volume = max(0, next)
 		unmuted := a.player.muted && !a.mainPlayerMutedBySplit()
 		if unmuted {
@@ -15189,7 +15885,7 @@ func (m *playerMount) registerShortcuts() {
 		}
 		a.reportDLNAReceivedAudio(true, unmuted)
 		a.applyPlayerAudio(true, unmuted)
-		ex.gestureOSD.ShowVolume(m.now(), a.player.volume, a.player.muted, m.tr)
+		ex().gestureOSD.ShowVolume(m.now(), a.player.volume, a.player.muted, m.tr)
 		m.afterChromeMutation()
 	}
 	onAction("player.volume_up", plusHandler)
@@ -15197,15 +15893,15 @@ func (m *playerMount) registerShortcuts() {
 		onShortcut(ui.Shift, ui.KeyEqual, plusHandler)
 	}
 	onAction("player.volume_down", func() {
-		if m.shortcutRepeat() || blocked() || ex.subAdjustMode {
+		if m.shortcutRepeat() || blocked() || ex().subAdjustMode {
 			return
 		}
 		a.notePlayerInteraction()
-		ex.volumeUnityStop = false
+		ex().volumeUnityStop = false
 		a.player.volume = max(0, a.player.volume-0.05)
 		a.reportDLNAReceivedAudio(true, false)
 		a.applyPlayerAudio(true, false)
-		ex.gestureOSD.ShowVolume(m.now(), a.player.volume, a.player.muted, m.tr)
+		ex().gestureOSD.ShowVolume(m.now(), a.player.volume, a.player.muted, m.tr)
 		m.afterChromeMutation()
 	})
 	ui.Shortcut(0, ui.KeyEscape, func() {
@@ -15213,31 +15909,31 @@ func (m *playerMount) registerShortcuts() {
 			return
 		}
 		a.notePlayerInteraction()
-		if ex.channelZap.Active() {
-			ex.channelZap.Reset()
-			ex.channelZapError = ""
-			ex.channelZapErrorUntil = time.Time{}
+		if ex().channelZap.Active() {
+			ex().channelZap.Reset()
+			ex().channelZapError = ""
+			ex().channelZapErrorUntil = time.Time{}
 			m.afterChromeMutation()
 			return
 		}
-		if ex.fusionCalOpen {
+		if ex().fusionCalOpen {
 			a.cancelFusionCalibrationOverlay()
 			m.afterChromeMutation()
 			return
 		}
-		if ex.subAdjustMode {
+		if ex().subAdjustMode {
 			a.cancelSubtitlePositionAdjust()
 			m.afterChromeMutation()
 			return
 		}
 		if a.player.volumePopoverOpen {
 			a.player.volumePopoverOpen = false
-		} else if ex.videoAdjustOpen {
-			ex.videoAdjustOpen = false
-		} else if (m.ui.filterFocused.Peek() || ex.filterFocused) && a.player.channelFilter != "" {
+		} else if ex().videoAdjustOpen {
+			ex().videoAdjustOpen = false
+		} else if (m.ui.filterFocused.Peek() || ex().filterFocused) && a.player.channelFilter != "" {
 			a.player.channelFilter = ""
-		} else if (m.ui.epgFocused.Peek() || ex.isEPGSearchFocused()) && ex.epgSearchQuery != "" {
-			ex.epgSearchQuery = ""
+		} else if (m.ui.epgFocused.Peek() || ex().isEPGSearchFocused()) && ex().epgSearchQuery != "" {
+			ex().epgSearchQuery = ""
 		} else if a.player.dlnaModalOpen {
 			a.player.dlnaModalOpen = false
 			a.cancelDLNADiscovery()
@@ -15411,6 +16107,9 @@ func (m *playerMount) registerShortcuts() {
 			})
 		}
 	})
+	// Picture shortcuts mutate the canonical transform outside the picture-adjust
+	// card, so each publishes the chrome: the card re-projects its sliders and
+	// toggles from the model instead of showing the values it opened with.
 	rotateVideo := func() {
 		if m.shortcutRepeat() || blocked() || !a.playerVideoControlsAvailable() {
 			return
@@ -15419,6 +16118,7 @@ func (m *playerMount) registerShortcuts() {
 		t := a.player.videoTransform
 		t.RotateDeg = (player.NormalizeVideoTransform(t).RotateDeg + 90) % 360
 		a.applyPlayerVideoTransform(t)
+		m.afterChromeMutation()
 	}
 	ui.Shortcut(ui.Shift, ui.KeyR, rotateVideo)
 	ui.Shortcut(ui.Shift, ui.KeyH, func() {
@@ -15429,6 +16129,7 @@ func (m *playerMount) registerShortcuts() {
 		t := a.player.videoTransform
 		t.FlipH = !t.FlipH
 		a.applyPlayerVideoTransform(t)
+		m.afterChromeMutation()
 	})
 	ui.Shortcut(ui.Shift, ui.KeyV, func() {
 		if m.shortcutRepeat() || blocked() || !a.playerVideoControlsAvailable() {
@@ -15438,6 +16139,7 @@ func (m *playerMount) registerShortcuts() {
 		t := a.player.videoTransform
 		t.FlipV = !t.FlipV
 		a.applyPlayerVideoTransform(t)
+		m.afterChromeMutation()
 	})
 	zoomStep := func(delta float64) {
 		if m.shortcutRepeat() || blocked() || !a.playerVideoControlsAvailable() {
@@ -15447,6 +16149,7 @@ func (m *playerMount) registerShortcuts() {
 		t := a.player.videoTransform
 		t.Zoom = player.NormalizeVideoTransform(t).Zoom + delta
 		a.applyPlayerVideoTransform(t)
+		m.afterChromeMutation()
 	}
 	ui.Shortcut(ui.Alt, ui.KeyEqual, func() { zoomStep(0.05) })
 	ui.Shortcut(ui.Alt, ui.KeyMinus, func() { zoomStep(-0.05) })
@@ -15458,13 +16161,14 @@ func (m *playerMount) registerShortcuts() {
 		t := a.player.videoTransform
 		t.Zoom = 1
 		a.applyPlayerVideoTransform(t)
+		m.afterChromeMutation()
 	})
 	ui.Shortcut(ui.Shift, ui.KeyC, func() {
 		if m.shortcutRepeat() || blocked() || !a.playerVideoControlsAvailable() || miniChrome() {
 			return
 		}
 		a.notePlayerInteraction()
-		a.setPlayerVideoAdjustOpen(!ex.videoAdjustOpen)
+		a.setPlayerVideoAdjustOpen(!ex().videoAdjustOpen)
 		a.player.volumePopoverOpen = false
 		m.afterChromeMutation()
 	})
@@ -15484,7 +16188,7 @@ func (m *playerMount) registerShortcuts() {
 		a.applyPlayerLoopMode()
 		_ = a.persistUIState()
 		loopLabels := map[string]string{"off": "关闭", "single": "单曲循环", "list": "列表循环"}
-		ex.gestureOSD.Show(playerGestureOSDSpeed, m.tr("循环模式")+localeColon(a.settings.language)+m.tr(loopLabels[next]), 0, m.now())
+		ex().gestureOSD.Show(playerGestureOSDSpeed, m.tr("循环模式")+localeColon(a.settings.language)+m.tr(loopLabels[next]), 0, m.now())
 	})
 	ui.Shortcut(0, ui.KeyBracketLeft, func() {
 		if m.shortcutRepeat() || blocked() || !a.playerABLoopAvailable() {
@@ -15492,7 +16196,7 @@ func (m *playerMount) registerShortcuts() {
 		}
 		a.notePlayerInteraction()
 		a.setPlayerABLoopA()
-		ex.gestureOSD.Show(playerGestureOSDSpeed, m.tr("已设置 A-B 起点 A"), 0, m.now())
+		ex().gestureOSD.Show(playerGestureOSDSpeed, m.tr("已设置 A-B 起点 A"), 0, m.now())
 		m.afterChromeMutation()
 	})
 	ui.Shortcut(0, ui.KeyBracketRight, func() {
@@ -15501,35 +16205,31 @@ func (m *playerMount) registerShortcuts() {
 		}
 		a.notePlayerInteraction()
 		if a.setPlayerABLoopB() {
-			ex.gestureOSD.Show(playerGestureOSDSpeed, m.tr("已设置 A-B 终点 B"), 0, m.now())
+			ex().gestureOSD.Show(playerGestureOSDSpeed, m.tr("已设置 A-B 终点 B"), 0, m.now())
 			m.afterChromeMutation()
 		}
 	})
 	ui.Shortcut(0, ui.KeyBackslash, func() {
-		if m.shortcutRepeat() || blocked() || ex.abLoopA < 0 {
+		if m.shortcutRepeat() || blocked() || ex().abLoopA < 0 {
 			return
 		}
 		a.notePlayerInteraction()
 		a.applyPlayerABLoop(-1, -1)
-		ex.gestureOSD.Show(playerGestureOSDSpeed, m.tr("已清除 A-B 循环"), 0, m.now())
+		ex().gestureOSD.Show(playerGestureOSDSpeed, m.tr("已清除 A-B 循环"), 0, m.now())
 		m.afterChromeMutation()
 	})
 }
 
-// beginMenu marks a player menu open for shortcut delivery; its component's
-// cleanup clears it when the menu closes.
+// beginMenu runs as a player menu starts building: a menu and the volume
+// popover never share the chrome, so the popover closes. The open-menu gate
+// itself is derived from the menu buttons' Open bindings in mountPlayer; an
+// OnCleanup registered here would never run, because MyGo builds menus with no
+// owning element.
 func (m *playerMount) beginMenu() {
-	ex := m.a.playerExtra()
-	ex.openMenuActive = true
-	m.ui.menuOpen.Set(true)
 	if m.a.player.volumePopoverOpen {
 		m.a.player.volumePopoverOpen = false
 		m.afterChromeMutation()
 	}
-	ui.OnCleanup(func() {
-		ex.openMenuActive = false
-		m.ui.menuOpen.Set(false)
-	})
 }
 
 // afterChromeMutation publishes the player chrome after a handler changed the
@@ -15548,6 +16248,7 @@ func (m *playerMount) resetDragState() {
 	m.dockHovered = false
 	m.volBtnHovered = false
 	m.volPopHovered = false
+	m.volSeamHovered = false
 	ex.seekDragging = false
 	ex.volumeDragging = false
 	if m.ui.seekDragging.Peek() {
@@ -15988,31 +16689,15 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 		}
 	}
 	rightPillW := float32(rightPillIcons*playerDockIconSize + (rightPillIcons-1)*playerRightPillGap + 2*playerRightPillPad)
-	dockSideInset := float32(16)
-	if !a.player.miniMode && dockWinW > 0 {
-		maxDockW := float32(660)
-		if effDur > 0 {
-			maxDockW = 820
-		}
-		if dockWinW > maxDockW+32 {
-			dockSideInset = (dockWinW - maxDockW) / 2
-		}
-	}
-	m.dockSideInset = dockSideInset
+	m.dockSideInset = m.dockInsetAt(dockWinW)
+	// The hover bridge from the Mute button into the volume capsule spans the
+	// right pill's width; the capsule is at least 156 wide, so the seam must be
+	// too or a pointer travelling straight up leaves the bridge region.
+	m.rightPillW = max(rightPillW, 156)
 	dockInset := func() float32 {
 		// A live binding, so resizing the window re-centres the dock without
 		// remounting the chrome.
-		winW := m.w.size.Get().Width
-		if !a.player.miniMode && winW > 0 {
-			maxDockW := float32(660)
-			if effDur > 0 {
-				maxDockW = 820
-			}
-			if winW > maxDockW+32 {
-				return (winW - maxDockW) / 2
-			}
-		}
-		return 16
+		return m.dockInsetAt(m.w.size.Get().Width)
 	}
 	if paintControls {
 		// Subtle non-interactive bottom cinema scrim keeps smoked glass pills
@@ -16025,7 +16710,9 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 					To:    s.RGBA(0, 0, 0, 0.50),
 				}, 0)
 			})
-		dockEl := ui.Row().Key("pw-overlay-dock").Style(s.Position(s.Absolute), s.Bottom(16), s.Left(dockInset), s.Right(dockInset), s.Align(s.Center), s.Gap(8), s.Opacity(func() float32 { return m.ui.fade.Get() })).Style(s.Direction(s.Horizontal))
+		// The dock is a physical transport strip: play, seek and volume keep
+		// their left-to-right order under an RTL locale.
+		dockEl := ui.Row().Key("pw-overlay-dock").Style(s.Position(s.Absolute), s.Bottom(16), s.Left(dockInset), s.Right(dockInset), s.Align(s.Center), s.Gap(8), s.Opacity(func() float32 { return m.ui.fade.Get() })).Style(s.Direction(s.Horizontal)).Direction(ui.LeftToRight)
 		shieldPlayerChrome(dockEl)
 		dockEl.OnHover(func(in bool) { m.dockHovered = in })
 		dockEl.Children(func() {
@@ -16113,6 +16800,15 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 							hoverLabel := ui.NewSignal("")
 							hoverX := ui.NewSignal[float32](0)
 							sl.OnPointerMove(func(x, y float32) {
+								// The innermost element following the pointer takes
+								// its moves: root's own handler never sees a move
+								// over this slider. Mirror the window point here so
+								// the frame clock's hover checks (the volume bridge
+								// seam) never keep reading stale coordinates.
+								m.pointerX, m.pointerY = sl.LocalToWindow(x, y)
+								m.pointerMoved = true
+								m.pointerInside = true
+								m.volSeamHovered = false
 								b := sl.Bounds()
 								if b.W <= 8 {
 									hoverLabel.Set("")
@@ -16279,10 +16975,8 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 									m.afterChromeMutation()
 								}
 							})
-							subBtn.Menu(func(menu *ui.Menu) {
+							subBtn.PopoverMenuButton(func(menu *ui.Menu) {
 								m.beginMenu()
-								a.player.volumePopoverOpen = false
-								ex.openMenuActive = true
 								sidecarSelected := a.hasImportedSubtitleCues() && (a.player.subtitleMode == 1 || a.player.subtitleMode == 3)
 								embeddedSelected := a.player.subtitleMode == 1 && !sidecarSelected
 								menu.Item(tr("关闭字幕")).Checked(a.player.subtitleMode == 0).OnClick(func() {
@@ -16432,7 +17126,7 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 										})
 									}
 								})
-							})
+							}, ui.PopoverMenuButtonOptions{Open: m.ui.subMenuOpen})
 
 							// Enhance icon menu button (APTV Sparkles ✨ glyph).
 							if a.settings.videoEnhanceEnabled {
@@ -16452,10 +17146,8 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 										m.afterChromeMutation()
 									}
 								})
-								enhBtn.Menu(func(menu *ui.Menu) {
+								enhBtn.PopoverMenuButton(func(menu *ui.Menu) {
 									m.beginMenu()
-									a.player.volumePopoverOpen = false
-									ex.openMenuActive = true
 									// Probe capability up front: unsupported filters are disabled
 									// directly in the menu instead of letting the user check them
 									// and then rejecting them with a post-click error toast.
@@ -16513,7 +17205,7 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 
 										}
 									})
-								})
+								}, ui.PopoverMenuButtonOptions{Open: m.ui.enhMenuOpen})
 							}
 
 							// Video screenshot button (APTV Camera glyph, shortcut S).
@@ -16559,8 +17251,6 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 						})
 						gearBtn.PopoverMenuButton(func(menu *ui.Menu) {
 							m.beginMenu()
-							a.player.volumePopoverOpen = false
-							ex.openMenuActive = true
 							aspectLabel := playerAspectLabel(a.settings.language, aspectLabels[min(max(a.player.aspectIdx, 0), len(aspectLabels)-1)])
 							videoOK, noNativeTip := a.playerVideoControlsMenuState(tr)
 							menu.Submenu(tr("画面显示")+localeColon(a.settings.language)+aspectLabel, func(sm *ui.Menu) {
@@ -16835,12 +17525,10 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 						m.topBarHovered = true
 					}
 				})
-				sleepPill.Menu(func(menu *ui.Menu) {
+				sleepPill.PopoverMenuButton(func(menu *ui.Menu) {
 					m.beginMenu()
-					a.player.volumePopoverOpen = false
-					ex.openMenuActive = true
 					a.buildPlayerSleepTimerMenuItems(menu, now)
-				})
+				}, ui.PopoverMenuButtonOptions{Open: m.ui.sleepMenuOpen})
 				sleepPill.Children(func() {
 					ui.Icon(lucide.Moon()).Style(s.FontSize(11.5), s.TextColor(s.Hex("#FBBF24")), s.NoShrink(true))
 					if label != "" {
@@ -16882,11 +17570,10 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 						airPlaySurf := a.activeNativeSurface()
 						if airPlaySurf != nil && airPlaySurf.SupportsAirPlay() {
 							// macOS keeps both routes: the system AirPlay picker and
-							// the app's DLNA casting, from one cast button. A Menu
-							// owns the button's activation, so no OnClick runs over it.
-							castEl.Menu(func(menu *ui.Menu) {
+							// the app's DLNA casting, from one cast button. The menu
+							// button owns the activation, so no OnClick runs over it.
+							castEl.PopoverMenuButton(func(menu *ui.Menu) {
 								m.beginMenu()
-								ex.openMenuActive = true
 								menu.Item(tr("AirPlay 投屏")).OnClick(func() {
 									a.player.volumePopoverOpen = false
 									// Anchor the picker lazily, after layout: the
@@ -16905,7 +17592,7 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 									openDLNA()
 
 								})
-							})
+							}, ui.PopoverMenuButtonOptions{Open: m.ui.castMenuOpen})
 						} else {
 							// Every non-AirPlay surface (and relay playback) opens
 							// the DLNA picker on click, including keyboard and
@@ -16960,8 +17647,8 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 	// dock's top edge: hovering Mute opens the capsule and traveling straight up into it keeps it.
 	if a.player.volumePopoverOpen && !ex.videoAdjustOpen && paintControls {
 		// Cover the Mute button's top edge while letting clicks reach the dock.
-		ui.Box().Key("pw-vol-seam").Style(s.Position(s.Absolute), s.Bottom(46), s.Right(dockSideInset), s.Width(rightPillW), s.Height(10)).PassThrough(true)
-		volBridge := ui.Box().Key("pw-vol-popover").Style(s.Position(s.Absolute), s.Bottom(54), s.Right(dockSideInset), s.Width(max(rightPillW, 156)), s.Padding(0, 0, 6, 0), s.Opacity(func() float32 { return m.ui.fade.Get() })).KeepFocus()
+		ui.Box().Key("pw-vol-seam").Style(s.Position(s.Absolute), s.Bottom(46), s.Right(dockInset), s.Width(m.rightPillW), s.Height(10)).PassThrough(true)
+		volBridge := ui.Box().Key("pw-vol-popover").Style(s.Position(s.Absolute), s.Bottom(54), s.Right(dockInset), s.Width(m.rightPillW), s.Padding(0, 0, 6, 0), s.Opacity(func() float32 { return m.ui.fade.Get() })).KeepFocus().Direction(ui.LeftToRight)
 		shieldPlayerChrome(volBridge)
 		volBridge.OnHover(func(in bool) {
 			m.volPopHovered = in
@@ -17043,12 +17730,11 @@ func (m *playerMount) buildChrome(k playerChromeKey) {
 	// its sliders stay above the glass pills.
 	if ex.videoAdjustOpen && paintControls {
 		a.player.volumePopoverOpen = false
-		m.buildVideoAdjustCard(dockSideInset, barH)
+		m.buildVideoAdjustCard(dockInset, barH)
 	}
-	// DLNA cast modal (in-window cast picker when no companion window is used).
-	if a.player.dlnaModalOpen {
-		a.renderPlayerDLNAModal(effDur > 0, effDur)
-	}
+	// The DLNA cast modal is mounted outside this chrome dynamic (see
+	// mountPlayer), so a cast warning or telemetry update that remounts the
+	// chrome cannot destroy its sliders mid-drag.
 	// Non-blocking floating companion panel inside pw-canvas (below transparent top bar, above bottom controls).
 	// Never render in-window drawers inside the compact mini window.
 	if a.player.drawerOpen && !miniChrome() {
@@ -17297,8 +17983,8 @@ func (m *playerMount) buildChannelZapOSD(topOffset, hudWidth float32, buffering 
 
 // buildVideoAdjustCard renders the floating picture/color adjust card. Its
 // sliders own window-local signals; user changes commit to the model.
-func (m *playerMount) buildVideoAdjustCard(dockSideInset, barH float32) {
-	m.a.renderPlayerVideoAdjustCard(dockSideInset, barH, m.tr)
+func (m *playerMount) buildVideoAdjustCard(dockInset func() float32, barH float32) {
+	m.a.renderPlayerVideoAdjustCardReactive(dockInset, barH, m.tr)
 }
 
 // buildCompanionPanel renders the in-window info/guide/routes/channel drawer.
@@ -17344,6 +18030,23 @@ func (a *app) closePlayerCompanionWindows() {
 	}
 }
 
+// closePlayerWindowsForExternalHandoff closes the built-in player and its
+// companion windows after an external application took the channel, and reports
+// whether a live player window was closed (the window's own close path then
+// tears the session down). The player window's chrome and shortcuts are bound
+// to the session's extra state; leaving it mounted would keep painting a
+// session that no longer plays here. Headless runs bind no window hooks, so
+// this reports false and does nothing.
+func (a *app) closePlayerWindowsForExternalHandoff() bool {
+	a.closePlayerCompanionWindows()
+	win := a.currentPlayerWindow()
+	if win == nil || win.IsDestroyed() {
+		return false
+	}
+	win.Close()
+	return true
+}
+
 func (ex *playerExtraState) isEPGSearchFocused() bool {
 	return ex.epgSearchEl.Focused() || ex.epgSearchEl.FocusWithin() ||
 		ex.epgCompanionSearchEl.Focused() || ex.epgCompanionSearchEl.FocusWithin()
@@ -17356,12 +18059,12 @@ func (a *app) mountPlayerCompanionWindow(w *windowSignals, titleKey, scrollKey s
 		a.initPlayerSignals(w)
 	}
 	c := ui.Current()
+	// applyAPTVTheme installs the window's reading direction from the resolved
+	// locale (following the OS under 跟随系统); a second Direction effect here
+	// would only pin it to the raw setting.
 	applyAPTVTheme(w, true)
 	a.mountToastFor(w)
 	tr := trFunc(w)
-	ui.Effect(func() {
-		c.Root().Direction(lobeLangDirection(w.appearance.language.Get()))
-	})
 	c.Root().Style(theme.Style(func(tk *theme.Tokens) s.Attr {
 		return s.Background(tk.BgLayout)
 	}))
@@ -17403,7 +18106,7 @@ func (a *app) mountPlayerCompanionWindow(w *windowSignals, titleKey, scrollKey s
 	})
 	// The watch runs its apply as it is made, projecting the player state from
 	// a Watch apply rather than the view body, where signal writes are owned.
-	a.watchWindowUI(w, changePlayerChrome|changePlayerTransport|changePlayerGuide|changePlayerCaptions, func() {
+	a.watchWindowUI(w, changePlayerChrome|changePlayerTransport|changePlayerGuide|changePlayerCaptions|changeSettings, func() {
 		a.projectPlayerChrome(w)
 		a.projectPlayerTransport(w, c.Now)
 		a.projectPlayerGuide(w)
@@ -17496,11 +18199,14 @@ func (a *app) playerCastWindowView(closeWindow func()) {
 // mountPlayerCast builds the retained 投电视 companion window.
 func (a *app) mountPlayerCast(w *windowSignals, closeWindow func()) {
 	a.playerCompanionRevisionSignal()
+	a.playerCastBannerSignal()
 	a.mountPlayerCompanionWindow(w, "投电视", "pw-cast-win-scroll", closeWindow, func() {
-		// Scan, device list, cast state, volume and mute are all printed by the
-		// body: key it on the companion revision plus the resolved locale so a
-		// discovery result or a cast state change repaints live.
-		ui.DynamicOn(func() string { return a.playerCompanionBodyKey(w, 0) }, func(_ string) {
+		// Scan, device list, cast state, volume and mute are all printed by
+		// the body. Its key follows the companion revision for wake-ups but
+		// carries only cast structure, so Channel Info telemetry (dropped
+		// frames, the speed readout, FusionSync drift) and status text updates
+		// repaint in place instead of remounting the panel and its sliders.
+		ui.DynamicOn(func() playerCastStructureKey { return a.playerCastCompanionKey(w) }, func(_ playerCastStructureKey) {
 			lang := i18n.ResolveLanguage(a.settings.language)
 			if w != nil && w.appearance.resolvedLang != nil {
 				lang = w.appearance.resolvedLang.Peek()
@@ -17516,6 +18222,70 @@ func (a *app) openPlayerEPGSettings() {
 		a.settingsCategoryID = "epg"
 	}
 	a.openSettingsWindow()
+}
+
+// watchPlayerDLNAReceiverSignal mirrors the receiver's asynchronous state into
+// a mounted cast body's switch. Starting or stopping the receiver publishes
+// changeSettings/changePlayerChrome from a worker's dispatched callback, so the
+// slider follows the real state instead of only the user's optimistic flip.
+func (a *app) watchPlayerDLNAReceiverSignal(sig *ui.Signal[bool]) {
+	revSig := a.ensureRevisionSignal()
+	ui.Watch(func() uiRevisions {
+		return maskRevisions(revSig.Get(), changeSettings|changePlayerChrome)
+	}, func(_, _ uiRevisions) {
+		if on := a.dlnaRecvRunning; sig.Peek() != on {
+			sig.Set(on)
+		}
+	})
+}
+
+// watchPlayerDLNAVolumeSignal mirrors the active cast's volume into a mounted
+// cast body's slider, so a mute/volume change applied elsewhere repaints it.
+func (a *app) watchPlayerDLNAVolumeSignal(sig *ui.Signal[float64]) {
+	revSig := a.ensureRevisionSignal()
+	ui.Watch(func() uiRevisions {
+		return maskRevisions(revSig.Get(), changePlayerChrome|changePlayerTransport|changeSettings)
+	}, func(_, _ uiRevisions) {
+		if v := a.player.dlnaVolume; sig.Peek() != v {
+			sig.Set(v)
+		}
+	})
+}
+
+// watchPlayerDLNASeekSignal projects the renderer's polled cast position into a
+// mounted cast body's seek slider, holding off while the user drags it.
+func (a *app) watchPlayerDLNASeekSignal(sig *ui.Signal[float64]) {
+	revSig := a.ensureRevisionSignal()
+	ui.Watch(func() uiRevisions {
+		return maskRevisions(revSig.Get(), changePlayerChrome|changePlayerTransport)
+	}, func(_, _ uiRevisions) {
+		if a.dlnaCastSeek.dragging {
+			return
+		}
+		if pos := a.player.dlnaSeekPos; sig.Peek() != pos {
+			sig.Set(pos)
+		}
+	})
+}
+
+// watchPlayerDLNACastDurationSignal projects the active cast's duration into a
+// mounted cast body's time readout. The duration is projected, never part of
+// the panel's structure key: a renderer that reports 10:00 as 10:01 updates
+// this text in place instead of remounting the body and clearing a seek drag.
+func (a *app) watchPlayerDLNACastDurationSignal(sig *ui.Signal[time.Duration]) {
+	revSig := a.ensureRevisionSignal()
+	ui.Watch(func() uiRevisions {
+		return maskRevisions(revSig.Get(), changePlayerChrome|changePlayerTransport)
+	}, func(_, _ uiRevisions) {
+		isVOD := false
+		if ch := a.activeRouteChannel(); ch != nil && ch.IsMediaVOD() {
+			isVOD = true
+		}
+		_, dur := a.activeDLNACastSeekWindow(isVOD, a.effectivePlayerDuration())
+		if sig.Peek() != dur {
+			sig.Set(dur)
+		}
+	})
 }
 
 func (a *app) toggleDLNAReceiverFromPlayer() {
@@ -18161,7 +18931,8 @@ func (a *app) renderPlayerSubtitleOverlayAt(pos time.Duration, paintControls []b
 				now := time.Now()
 				ex.nativeSubBridge.pruneCueTranslationAttempts(now)
 				tr := a.subTranslator
-				localAvail := maxCueTranslationInFlight - int(ex.subCueInFlight.Load())
+				inFlight := ex.currentSubCueInFlight()
+				localAvail := maxCueTranslationInFlight - int(inFlight.Load())
 				trAvail := tr.AvailableCapacity()
 				budget := min(localAvail, trAvail)
 				var mediaCtx subtitle.MediaContext
@@ -18185,7 +18956,7 @@ func (a *app) renderPlayerSubtitleOverlayAt(pos time.Duration, paintControls []b
 					}
 					budget--
 					ex.nativeSubBridge.markCueTranslationInFlight(reqID, subGen, transGen, cueID)
-					ex.subCueInFlight.Add(1)
+					inFlight.Add(1)
 					a.player.lastCueAttempt = cue
 					a.player.lastCueTriedAt = now
 					if !mediaCtxReady {
@@ -18202,7 +18973,7 @@ func (a *app) renderPlayerSubtitleOverlayAt(pos time.Duration, paintControls []b
 						releaseInFlight := func() {
 							if !released {
 								released = true
-								ex.subCueInFlight.Add(-1)
+								releasePlayerCueTranslationWorker(inFlight)
 							}
 						}
 						defer releaseInFlight()
@@ -18270,7 +19041,7 @@ func (a *app) renderPlayerSubtitleOverlayAt(pos time.Duration, paintControls []b
 						})
 					}()
 				}
-				if (deferredForCapacity || (busyRetry && hasUntranslated)) && ex.subCueInFlight.Load() == 0 && !a.playerSleepProtected() {
+				if (deferredForCapacity || (busyRetry && hasUntranslated)) && inFlight.Load() == 0 && !a.playerSleepProtected() {
 					wait = minDuration(wait, 250*time.Millisecond)
 				}
 			}
@@ -18448,6 +19219,7 @@ func (a *app) renderFusionCalibrationOverlay() {
 					a.player.audioOffsetM = 0
 					a.applyPlayerAudioOffset(true)
 					a.syncFusionCalSignals()
+					a.publishUI(changePlayerChrome)
 
 				})
 				action.Button(tr("取消 (Esc)"), action.ButtonProps{
@@ -18476,7 +19248,7 @@ func (a *app) renderSubtitleAdjustBar() {
 			// ArrowLeft/ArrowRight buttons must keep the physical order they act in,
 			// so an Arabic (RTL) window never shows a left arrow that moves the
 			// caption right. Direction is pinned before the children are built.
-			ui.Row().Key("pw-sub-adjust-dpad").Style(s.Direction(s.Horizontal)).Style(s.Align(s.Center), s.NoShrink(true)).Children(func() {
+			ui.Row().Key("pw-sub-adjust-dpad").Style(s.Direction(s.Horizontal)).Direction(ui.LeftToRight).Style(s.Align(s.Center), s.NoShrink(true)).Children(func() {
 				playerPolishGlassIcon("", lucide.ArrowLeft(), tr("左移字幕"), false).OnClick(func() {
 					a.nudgeFloatingSubtitleCenter(-0.03, 0)
 				})
@@ -19059,7 +19831,11 @@ func (a *app) normalizePlayerEPGSelectedDay(dayList []epgDayMeta, dayBuckets map
 // always offers today plus the previous six days: clicking a day the loaded
 // guide already covers only filters in place, while a missing day fetches that
 // civil day through LookupForDate. XMLTV guides keep their data-driven strip.
+// renderPlayerEPGDays builds the date strip. tk is kept for callers that still
+// pass a token snapshot, but the strip resolves its colors through theme.Style
+// so a live appearance flip re-inks it.
 func (a *app) renderPlayerEPGDays(tk *theme.Tokens, dayList []epgDayMeta, dayBuckets map[string][]int, todayKey string, diy bool) {
+	_ = tk
 	a.normalizePlayerEPGSelectedDay(dayList, dayBuckets, todayKey)
 	scroll := len(dayList) > epg.MaxEPGBackfillDays
 	renderDays := func() {
@@ -19081,20 +19857,32 @@ func (a *app) renderPlayerEPGDays(tk *theme.Tokens, dayList []epgDayMeta, dayBuc
 					// TODO(mygo 1.0): .Grow is an attribute now: put s.Grow(…) in the element's Style, given a signal or a function of the state
 					dayBtn.Style(s.Grow(1)).Style(s.MinWidth(0)).Style(s.MaxWidth(64))
 				}
-				numColor := tk.TextHeading
-				subColor := tk.TextDescription
+				numColor := func(tk *theme.Tokens) s.Color {
+					if selected {
+						return s.Hex("#FFFFFF")
+					}
+					return tk.TextHeading
+				}
+				subColor := func(tk *theme.Tokens) s.Color {
+					if selected {
+						return s.Hex("#FFFFFF")
+					}
+					return tk.TextDescription
+				}
 				if selected {
 					dayBtn.Style(s.Background(s.Hex("#D11F46")))
-					numColor = s.Hex("#FFFFFF")
-					subColor = numColor
 				} else {
-					dayBtn.Style(s.Hover(s.Background(tk.FillTertiary)))
+					dayBtn.Style(theme.Style(func(tk *theme.Tokens) s.Attr {
+						return s.Hover(s.Background(tk.FillTertiary))
+					}))
 				}
 				dayBtn.Children(func() {
-					// TODO(mygo 1.0): .TextColor(numColor) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.TextColor(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
-					ui.Text(dm.dayNum).Style(s.FontSize(16), s.FontWeight(700), s.TextColor(numColor), s.SingleLine(true))
-					// TODO(mygo 1.0): .TextColor(subColor) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.TextColor(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
-					ui.Text(dm.weekday).Style(s.FontSize(11), s.TextColor(subColor), s.SingleLine(true))
+					ui.Text(dm.dayNum).Style(s.FontSize(16), s.FontWeight(700), theme.Style(func(tk *theme.Tokens) s.Attr {
+						return s.TextColor(numColor(tk))
+					}), s.SingleLine(true))
+					ui.Text(dm.weekday).Style(s.FontSize(11), theme.Style(func(tk *theme.Tokens) s.Attr {
+						return s.TextColor(subColor(tk))
+					}), s.SingleLine(true))
 				})
 				dayBtn.OnClick(func() {
 					a.selectPlayerEPGDay(dm.key, todayKey, len(dayBuckets[dm.key]) > 0, diy)
@@ -19123,7 +19911,8 @@ func (a *app) renderPlayerEPGDrawerPadded(w *windowSignals, searchEl *ui.Element
 		})
 	}
 	c := ui.Current()
-	tk := lobeTokens()
+	// Colors resolve through theme.Style at paint time: a live light/dark flip
+	// must re-ink this retained drawer, which a token snapshot cannot do.
 	lang := i18n.ResolveLanguage(a.settings.language)
 	tr := func(key string) string { return i18n.TForLang(lang, key) }
 	ex := a.playerExtra()
@@ -19274,7 +20063,7 @@ func (a *app) renderPlayerEPGDrawerPadded(w *windowSignals, searchEl *ui.Element
 						statusText = fmt.Sprintf(tr("共 %d 档节目"), len(a.player.epgResult.Programs))
 					}
 					// TODO(mygo 1.0): .TextColor(tk.TextDescription) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.TextColor(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
-					ui.Text(statusText).Style(s.FontSize(12), s.TextColor(tk.TextDescription), s.Grow(1), s.MinWidth(0))
+					ui.Text(statusText).Style(s.FontSize(12), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }), s.Grow(1), s.MinWidth(0))
 					// TODO(mygo 1.0): c.Key is gone: give an element its key with .Key(k), and keyed rows with ui.For
 					action.Button(tr("刷新"), action.ButtonProps{
 						Variant: action.Filled,
@@ -19301,7 +20090,7 @@ func (a *app) renderPlayerEPGDrawerPadded(w *windowSignals, searchEl *ui.Element
 				})
 
 				if diy || len(dayList) > 1 {
-					a.renderPlayerEPGDays(tk, dayList, dayBuckets, todayKey, diy)
+					a.renderPlayerEPGDays(lobeTokens(), dayList, dayBuckets, todayKey, diy)
 				}
 
 			}
@@ -19332,9 +20121,9 @@ func (a *app) renderPlayerEPGDrawerPadded(w *windowSignals, searchEl *ui.Element
 									Variant: layout.BlockOutlined,
 								}).Key("epg-empty-err").Style(s.Width(s.Fill)).Style(s.Padding(12, 14)).Style(s.Gap(8)).Children(func() {
 									// TODO(mygo 1.0): .TextColor(tk.Error) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.TextColor(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
-									ui.Text(tr("节目单拉取失败")).Style(s.FontSize(12.5), s.FontWeight(600), s.TextColor(tk.Error))
+									ui.Text(tr("节目单拉取失败")).Style(s.FontSize(12.5), s.FontWeight(600), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.Error) }))
 									// TODO(mygo 1.0): .TextColor(tk.TextDescription) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.TextColor(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
-									ui.Text(summary).Style(s.Width(s.Fill), s.FontSize(11.5), s.TextColor(tk.TextDescription))
+									ui.Text(summary).Style(s.Width(s.Fill), s.FontSize(11.5), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
 									ui.Row().Style(s.Align(s.Center), s.Gap(8)).Children(func() {
 										action.Button(tr("诊断"), action.ButtonProps{
 											Variant: action.Filled,
@@ -19402,9 +20191,9 @@ func (a *app) renderPlayerEPGDrawerPadded(w *windowSignals, searchEl *ui.Element
 				}
 				if hasFooter {
 					// TODO(mygo 1.0): .Background(tk.FillTertiary) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.Background(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
-					ui.Column().Style(s.Width(s.Fill), s.Padding(10, 12), s.Radius(12), s.Background(tk.FillTertiary), s.Align(s.Center), s.Gap(8)).Children(func() {
+					ui.Column().Style(s.Width(s.Fill), s.Padding(10, 12), s.Radius(12), theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.FillTertiary) }), s.Align(s.Center), s.Gap(8)).Children(func() {
 						// TODO(mygo 1.0): .TextColor(tk.TextHeading) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.TextColor(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
-						ui.Text(tr("正在播放")+localeColon(a.settings.language)+curProg.Title).Style(s.FontSize(12.5), s.FontWeight(700), s.TextColor(tk.TextHeading))
+						ui.Text(tr("正在播放")+localeColon(a.settings.language)+curProg.Title).Style(s.FontSize(12.5), s.FontWeight(700), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextHeading) }))
 						action.Button(tr("查看节目单来源详情"), action.ButtonProps{
 							Variant: action.Filled,
 							Size:    theme.Small,
@@ -19455,7 +20244,6 @@ func (a *app) renderPlayerEPGDrawerPadded(w *windowSignals, searchEl *ui.Element
 			// widest localized state, so titles wrap at the same width and all
 			// three labels end flush on the same trailing edge.
 			statusSlotW := playerEPGStatusSlotWidth(tr)
-			liveStatusInk := playerEPGLiveStatusInk()
 			rows := make([]int, count)
 			for i := range rows {
 				rows[i] = i
@@ -19478,10 +20266,10 @@ func (a *app) renderPlayerEPGDrawerPadded(w *windowSignals, searchEl *ui.Element
 					if searchNorm != "" {
 						// TODO(mygo 1.0): .Background(tk.BgContainer) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.Background(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
 						// TODO(mygo 1.0): .Border(tk.BorderSecondary) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.Border(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
-						ui.Column().Key("epg-empty-search").Style(s.Width(s.Fill), s.Radius(12), s.Background(tk.BgContainer), s.BorderWidth(1), s.BorderColor(tk.BorderSecondary), s.Padding(20, 14), s.Gap(8), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+						ui.Column().Key("epg-empty-search").Style(s.Width(s.Fill), s.Radius(12), theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgContainer) }), s.BorderWidth(1), theme.Style(func(tk *theme.Tokens) s.Attr { return s.BorderColor(tk.BorderSecondary) }), s.Padding(20, 14), s.Gap(8), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 							// TODO(mygo 1.0): .TextColor(tk.TextDescription) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.TextColor(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
 							ui.Textf(tr("未找到包含「%s」的节目"), strings.TrimSpace(searchSig.Peek())).
-								Style(s.FontSize(12.5), s.TextColor(tk.TextDescription))
+								Style(s.FontSize(12.5), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
 							action.Button(tr("清除搜索"), action.ButtonProps{
 								Variant: action.Default,
 								Size:    theme.Small,
@@ -19498,9 +20286,9 @@ func (a *app) renderPlayerEPGDrawerPadded(w *windowSignals, searchEl *ui.Element
 					}
 					// TODO(mygo 1.0): .Background(tk.BgContainer) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.Background(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
 					// TODO(mygo 1.0): .Border(tk.BorderSecondary) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.Border(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
-					ui.Column().Key("epg-empty-day").Style(s.Width(s.Fill), s.Radius(12), s.Background(tk.BgContainer), s.BorderWidth(1), s.BorderColor(tk.BorderSecondary), s.Padding(20, 14), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
+					ui.Column().Key("epg-empty-day").Style(s.Width(s.Fill), s.Radius(12), theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgContainer) }), s.BorderWidth(1), theme.Style(func(tk *theme.Tokens) s.Attr { return s.BorderColor(tk.BorderSecondary) }), s.Padding(20, 14), s.Align(s.Center), s.Justify(s.Center)).Children(func() {
 						// TODO(mygo 1.0): .TextColor(tk.TextDescription) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.TextColor(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
-						ui.Text(msg).Style(s.FontSize(12.5), s.TextColor(tk.TextDescription))
+						ui.Text(msg).Style(s.FontSize(12.5), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
 					})
 					return
 				}
@@ -19522,75 +20310,84 @@ func (a *app) renderPlayerEPGDrawerPadded(w *windowSignals, searchEl *ui.Element
 				}
 				rowKey := rowTimes[i].key
 				// TODO(mygo 1.0): .Background(tk.BgContainer) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.Background(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
-				rowBox := ui.Column().Key("epg-prog-"+rowKey).Style(s.Width(s.Fill), s.Background(tk.BgContainer), s.Padding(10, 12), s.Gap(5))
+				rowBox := ui.Column().Key("epg-prog-"+rowKey).Style(s.Width(s.Fill), theme.Style(func(tk *theme.Tokens) s.Attr { return s.Background(tk.BgContainer) }), s.Padding(10, 12), s.Gap(5))
 				isFirst := progRow == 0
 				isLast := progRow == rowCount-1
 				switch {
 				case isFirst && isLast:
 					// TODO(mygo 1.0): .Border is an attribute now: put s.Border(…) in the element's Style, given a signal or a function of the state
 					// TODO(mygo 1.0): .Radius is an attribute now: put s.Radius(…) in the element's Style, given a signal or a function of the state
-					rowBox.Style(s.Radius(12)).Style(s.BorderWidth(1), s.BorderColor(tk.BorderSecondary))
+					rowBox.Style(s.Radius(12)).Style(s.BorderWidth(1), theme.Style(func(tk *theme.Tokens) s.Attr { return s.BorderColor(tk.BorderSecondary) }))
 				case isFirst:
 					// TODO(mygo 1.0): .BorderColor is an attribute now: put s.BorderColor(…) in the element's Style, given a signal or a function of the state
 					// TODO(mygo 1.0): .BorderWidth is an attribute now: put s.BorderWidth(…) in the element's Style, given a signal or a function of the state
 					// TODO(mygo 1.0): .Radius is an attribute now: put s.Radius(…) in the element's Style, given a signal or a function of the state
-					rowBox.Style(s.Radius(12, 12, 0, 0)).Style(s.BorderWidth(1, 1, 0, 1)).Style(s.BorderColor(tk.BorderSecondary))
+					rowBox.Style(s.Radius(12, 12, 0, 0)).Style(s.BorderWidth(1, 1, 0, 1)).Style(theme.Style(func(tk *theme.Tokens) s.Attr { return s.BorderColor(tk.BorderSecondary) }))
 				case isLast:
 					// TODO(mygo 1.0): .BorderColor is an attribute now: put s.BorderColor(…) in the element's Style, given a signal or a function of the state
 					// TODO(mygo 1.0): .BorderWidth is an attribute now: put s.BorderWidth(…) in the element's Style, given a signal or a function of the state
 					// TODO(mygo 1.0): .Radius is an attribute now: put s.Radius(…) in the element's Style, given a signal or a function of the state
-					rowBox.Style(s.Radius(0, 0, 12, 12)).Style(s.BorderWidth(1, 1, 1, 1)).Style(s.BorderColor(tk.BorderSecondary))
+					rowBox.Style(s.Radius(0, 0, 12, 12)).Style(s.BorderWidth(1, 1, 1, 1)).Style(theme.Style(func(tk *theme.Tokens) s.Attr { return s.BorderColor(tk.BorderSecondary) }))
 				default:
 					// TODO(mygo 1.0): .BorderColor is an attribute now: put s.BorderColor(…) in the element's Style, given a signal or a function of the state
 					// TODO(mygo 1.0): .BorderWidth is an attribute now: put s.BorderWidth(…) in the element's Style, given a signal or a function of the state
-					rowBox.Style(s.BorderWidth(1, 1, 0, 1)).Style(s.BorderColor(tk.BorderSecondary))
+					rowBox.Style(s.BorderWidth(1, 1, 0, 1)).Style(theme.Style(func(tk *theme.Tokens) s.Attr { return s.BorderColor(tk.BorderSecondary) }))
 				}
 				rowBox.Children(func() {
 					ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(10)).Children(func() {
-						timeInk := tk.TextSecondary
-						switch {
-						case isLive:
-							timeInk = aptvCoral
-						case isPast:
-							timeInk = tk.TextDescription
-						}
 						ui.Box().Style(s.Width(44), s.NoShrink(true)).Children(func() {
-							// TODO(mygo 1.0): .TextColor(timeInk) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.TextColor(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
-							ui.Text(labels.start).Style(s.FontSize(13.5), s.FontWeight(700), s.Font("monospace"), s.TextColor(timeInk), s.SingleLine(true))
+							// The start time's ink follows the row's live/past state
+							// and the appearance: resolve both at paint time so a
+							// live theme flip re-inks the mounted drawer.
+							ui.Text(labels.start).Style(s.FontSize(13.5), s.FontWeight(700), s.Font("monospace"), theme.Style(func(tk *theme.Tokens) s.Attr {
+								switch {
+								case isLive:
+									return s.TextColor(aptvCoral)
+								case isPast:
+									return s.TextColor(tk.TextDescription)
+								}
+								return s.TextColor(tk.TextSecondary)
+							}), s.SingleLine(true))
 						})
 						ui.Column().Style(s.Grow(1), s.MinWidth(0), s.Gap(4)).Children(func() {
 							ui.Row().Style(s.Width(s.Fill), s.Align(s.Start), s.Gap(8)).Children(func() {
 								// TODO(mygo 1.0): .TextColor(tk.TextHeading) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.TextColor(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
-								ui.Text(prog.Title).Style(s.FontSize(13), s.FontWeight(600), s.TextColor(tk.TextHeading), s.Grow(1), s.MinWidth(0))
+								ui.Text(prog.Title).Style(s.FontSize(13), s.FontWeight(600), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextHeading) }), s.Grow(1), s.MinWidth(0))
 								// TODO(mygo 1.0): .Width(statusSlotW) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.Width(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
 								ui.Row().Style(s.Width(statusSlotW), s.NoShrink(true), s.Align(s.Center), s.Justify(s.End), s.Gap(5)).Children(func() {
 									status := tr("未播放")
 									weight := 400
-									ink := tk.TextSecondary
 									// TODO(mygo 1.0): this switch runs once, as the view is made: if it depends on state, use ui.Show, ui.For or ui.Dynamic
 									switch {
 									case isLive:
 										status = tr("直播中")
 										weight = 600
-										ink = liveStatusInk
-										// TODO(mygo 1.0): .Background(liveStatusInk) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.Background(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
-										ui.Box().Style(s.Width(5), s.Height(5)).Style(s.Radius(2.5), s.NoShrink(true), s.Background(liveStatusInk))
+										ui.Box().Style(s.Width(5), s.Height(5)).Style(s.Radius(2.5), s.NoShrink(true), theme.Style(func(tk *theme.Tokens) s.Attr {
+											return s.Background(playerEPGLiveStatusInkFor(tk))
+										}))
 									case isPast:
 										status = tr("已播放")
 									}
-									// TODO(mygo 1.0): .TextColor(ink) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.TextColor(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
-									ui.Text(status).Style(s.FontSize(11.5), s.FontWeight(s.Weight(weight)), s.TextColor(ink), s.SingleLine(true))
+									ui.Text(status).Style(s.FontSize(11.5), s.FontWeight(s.Weight(weight)), theme.Style(func(tk *theme.Tokens) s.Attr {
+										switch {
+										case isLive:
+											return s.TextColor(playerEPGLiveStatusInkFor(tk))
+										case isPast:
+											return s.TextColor(tk.TextDescription)
+										}
+										return s.TextColor(tk.TextSecondary)
+									}), s.SingleLine(true))
 								})
 							})
 							// TODO(mygo 1.0): this if runs once, as the view is made: if it depends on state, use ui.Show, ui.For or ui.Dynamic
 							if labels.meta != "" {
 								// TODO(mygo 1.0): .TextColor(tk.TextDescription) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.TextColor(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
-								ui.Text(labels.meta).Style(s.FontSize(11), s.TextColor(tk.TextDescription), s.SingleLine(true))
+								ui.Text(labels.meta).Style(s.FontSize(11), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }), s.SingleLine(true))
 							}
 							// TODO(mygo 1.0): this if runs once, as the view is made: if it depends on state, use ui.Show, ui.For or ui.Dynamic
 							if prog.Desc != "" {
 								// TODO(mygo 1.0): .TextColor(tk.TextDescription) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.TextColor(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
-								ui.Text(prog.Desc).Style(s.FontSize(11), s.TextColor(tk.TextDescription))
+								ui.Text(prog.Desc).Style(s.FontSize(11), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
 							}
 							hasCatchupActions := canCatchup && !prog.Start.IsZero() && !prog.Start.After(now)
 							hasCalAction := !isPast && !prog.Start.IsZero() && strings.TrimSpace(prog.Title) != ""
@@ -19628,10 +20425,12 @@ func (a *app) renderPlayerEPGDrawerPadded(w *windowSignals, searchEl *ui.Element
 										if hasCatchupActions {
 											padRight, padLeft = 6, 6
 										}
-										calBtn := ui.ButtonBase().Key("epg-cal-"+rowKey).Style(s.Padding(2, padRight, 2, padLeft), s.Radius(5), s.Cursor(s.CursorPointer), s.Hover(s.Background(tk.FillTertiary))).Label(tr("加日历")).Tooltip(tr("添加到系统日历提醒"))
+										calBtn := ui.ButtonBase().Key("epg-cal-"+rowKey).Style(s.Padding(2, padRight, 2, padLeft), s.Radius(5), s.Cursor(s.CursorPointer), theme.Style(func(tk *theme.Tokens) s.Attr {
+											return s.Hover(s.Background(tk.FillTertiary))
+										})).Label(tr("加日历")).Tooltip(tr("添加到系统日历提醒"))
 										calBtn.Children(func() {
 											// TODO(mygo 1.0): .TextColor(tk.TextDescription) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.TextColor(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
-											ui.Text(tr("加日历")).Style(s.FontSize(11), s.TextColor(tk.TextDescription))
+											ui.Text(tr("加日历")).Style(s.FontSize(11), theme.Style(func(tk *theme.Tokens) s.Attr { return s.TextColor(tk.TextDescription) }))
 										})
 										calBtn.OnClick(func() {
 											chName := ""
@@ -19676,8 +20475,13 @@ func playerEPGStatusSlotWidth(tr func(string) string) float32 {
 // playerEPGLiveStatusInk is the "直播中" color that stays legible on the row
 // background in both appearances: coral in dark, a deeper crimson in light.
 func playerEPGLiveStatusInk() s.Color {
-	c := ui.Current()
-	if c.Theme().Dark {
+	return playerEPGLiveStatusInkFor(theme.Of())
+}
+
+// playerEPGLiveStatusInkFor resolves that ink from the tokens a reactive style
+// evaluates with, so a live light/dark flip re-inks the mounted drawer.
+func playerEPGLiveStatusInkFor(tk *theme.Tokens) s.Color {
+	if tk != nil && tk.Dark {
 		return aptvCoral
 	}
 	return s.Hex("#C51842")
@@ -20867,7 +21671,12 @@ func (a *app) renderPlayerDLNABodyLang(isVOD bool, dur time.Duration, standalone
 				enhSig := ui.NewSignal(a.player.dlnaEnhanced)
 				enhSw := choice.Switch(enhSig, choice.SwitchProps{})
 				enhSw.Key("pw-dlna-enhanced").Label(tr("增强投屏（中继转封装）"))
-				enhSw.OnChange(func() { a.player.dlnaEnhanced = enhSig.Peek() })
+				enhSw.OnChange(func() {
+					a.player.dlnaEnhanced = enhSig.Peek()
+					// The non-HTTP warning and the relay-owned notice are
+					// projected into this body: republish so they follow.
+					a.publishUI(changePlayerChrome)
+				})
 			})
 		})
 
@@ -20919,6 +21728,9 @@ func (a *app) renderPlayerDLNABodyLang(isVOD bool, dur time.Duration, standalone
 							nextMuted := !a.player.dlnaMuted
 							a.player.dlnaMuted = nextMuted
 							a.queueDLNAMuteAsync(nextMuted)
+							// The button label and the companion snapshot both
+							// print the mute state.
+							a.publishUI(changePlayerChrome)
 
 						}
 					})
@@ -20953,6 +21765,7 @@ func (a *app) renderPlayerDLNABodyLang(isVOD bool, dur time.Duration, standalone
 					ui.Text(tr("音量")).Style(s.FontSize(11.5), s.TextColor(tk.TextDescription))
 					ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
 						volSig := ui.NewSignal(a.player.dlnaVolume)
+						a.watchPlayerDLNAVolumeSignal(volSig)
 						volSl := choice.Slider(volSig, choice.SliderProps{Min: 0, Max: 100, Disabled: controlsDisabled})
 						volSl.Key("dlna-vol").Label(tr("音量"))
 						volSl.OnChange(func() {
@@ -20969,18 +21782,70 @@ func (a *app) renderPlayerDLNABodyLang(isVOD bool, dur time.Duration, standalone
 					ui.Row().Style(s.Gap(8), s.Align(s.Center), s.Width(s.Fill)).Children(func() {
 						// TODO(mygo 1.0): .TextColor(tk.TextDescription) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.TextColor(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
 						ui.Text(tr("进度")).Style(s.FontSize(11.5), s.TextColor(tk.TextDescription))
+						seekSig := ui.NewSignal(a.player.dlnaSeekPos)
+						a.watchPlayerDLNASeekSignal(seekSig)
+						// The duration is projected, not structural: a renderer
+						// correcting 10:00 to 10:01 updates this readout (and the
+						// seek target) without remounting the slider mid-drag.
+						durSig := ui.NewSignal(castDur)
+						a.watchPlayerDLNACastDurationSignal(durSig)
 						ui.Column().Style(s.Grow(1), s.MinWidth(0)).Children(func() {
-							seekSig := ui.NewSignal(a.player.dlnaSeekPos)
+							// playerCastStructureKey carries trackGen, so every track
+							// gets its own freshly mounted dlna-seek slider. Record the
+							// generation this slider was mounted for: a change event
+							// from a slider mounted for another track must never seek.
+							mountedTrackGen := a.dlnaCastSeek.trackGen
 							seekSl := choice.Slider(seekSig, choice.SliderProps{Min: 0, Max: 1, Disabled: controlsDisabled})
 							seekSl.Key("dlna-seek").Label(tr("进度"))
+							// The renderer's polled position projects into the slider;
+							// while the user drags it, the projection must wait so the
+							// thumb never fights the pointer.
+							seekSl.OnPress(func(down bool) {
+								a.dlnaCastSeek.dragging = down
+								if down {
+									a.dlnaCastSeek.dragGen = a.dlnaCastSeek.trackGen
+								}
+							})
 							seekSl.OnChange(func() {
 								if controlsDisabled {
 									return
 								}
+								// A change belongs to the track this slider was mounted
+								// for. Once the renderer advances, the track generation
+								// changes and the panel remounts this slider; a change
+								// event from the retired slider (a held pointer's move
+								// before the new panel paints, or a recycled widget)
+								// must never seek the new track.
+								if mountedTrackGen != a.dlnaCastSeek.trackGen {
+									return
+								}
+								// A held drag pressed on another track must not seek
+								// either. Keyboard changes (the arrows, Home and End)
+								// come with no press, so the mounted generation above
+								// alone admits them; requiring a drag here would reject
+								// them.
+								if a.dlnaCastSeek.dragging && a.dlnaCastSeek.dragGen != a.dlnaCastSeek.trackGen {
+									return
+								}
 								a.player.dlnaSeekPos = seekSig.Peek()
-								a.queueDLNASeekAsync(time.Duration(seekSig.Peek() * float64(castDur)))
+								// Seek against the live duration: it is not part of
+								// the panel's key anymore, so the value captured at
+								// mount may be a renderer report or two behind.
+								_, liveDur := a.activeDLNACastSeekWindow(isVOD, dur)
+								a.queueDLNASeekAsync(time.Duration(seekSig.Peek() * float64(liveDur)))
+							})
+							// Defense in depth: unmounting this slider mid-drag
+							// (modal closed, panel remounted) can never strand the
+							// drag gate and block renderer position polls forever.
+							ui.OnCleanup(func() {
+								a.dlnaCastSeek.dragging = false
+								a.dlnaCastSeek.dragChanged = false
 							})
 						})
+						ui.Text(func() string {
+							d := durSig.Get()
+							return formatMediaTimeReadout(time.Duration(seekSig.Get()*float64(d)), d)
+						}).Style(s.FontSize(11.5), s.Font("monospace"), s.TextColor(tk.TextDescription), s.NoShrink(true), s.SingleLine(true))
 					})
 				} else {
 					a.dlnaCastSeek.dragging = false
@@ -20990,19 +21855,25 @@ func (a *app) renderPlayerDLNABodyLang(isVOD bool, dur time.Duration, standalone
 		}
 		// Proactive guidance before the user hits a failed cast: a non-HTTP source
 		// cannot be pulled by a renderer, and the enhanced relay owns the stream
-		// for as long as the cast runs.
-		if raw := a.activePlayerURL(); raw != "" && !a.player.dlnaEnhanced && !isHTTPOrHTTPSURL(raw) {
-			feedback.Alert(tr("该频道不是 HTTP/HTTPS 流，投屏设备无法直接拉流，请开启「增强投屏」后重试"), feedback.AlertProps{Type: feedback.Warning})
-		}
-		if castActive && st.Enhanced {
-			feedback.Alert(tr("增强投屏由本机中继转发，请保持应用运行；关闭应用会中断投屏"), feedback.AlertProps{Type: feedback.Info})
-		}
-		if st.Warning != "" {
-			feedback.Alert(tr("提示：")+tr(st.Warning), feedback.AlertProps{Type: feedback.Warning})
-		}
-		if st.Error != "" {
-			feedback.Alert(tr(st.Error), feedback.AlertProps{Type: feedback.Error})
-		}
+		// for as long as the cast runs. The banners key on their own generation:
+		// a warning or error arriving while the user drags a slider remounts
+		// this subtree alone.
+		ui.DynamicOn(func() string { return a.playerCastBannerSignal().Get() }, func(_ string) {
+			st := a.player.dlnaStatus
+			castActive := st.State != "" && st.State != dlna.CastIdle
+			if raw := a.activePlayerURL(); raw != "" && !a.player.dlnaEnhanced && !isHTTPOrHTTPSURL(raw) {
+				feedback.Alert(tr("该频道不是 HTTP/HTTPS 流，投屏设备无法直接拉流，请开启「增强投屏」后重试"), feedback.AlertProps{Type: feedback.Warning})
+			}
+			if castActive && st.Enhanced {
+				feedback.Alert(tr("增强投屏由本机中继转发，请保持应用运行；关闭应用会中断投屏"), feedback.AlertProps{Type: feedback.Info})
+			}
+			if st.Warning != "" {
+				feedback.Alert(tr("提示：")+tr(st.Warning), feedback.AlertProps{Type: feedback.Warning})
+			}
+			if st.Error != "" {
+				feedback.Alert(tr(st.Error), feedback.AlertProps{Type: feedback.Error})
+			}
+		})
 	}
 
 	// 局域网设备 section: discovery progress, empty state, or the device list.
@@ -21020,10 +21891,12 @@ func (a *app) renderPlayerDLNABodyLang(isVOD bool, dur time.Duration, standalone
 				ui.Column().Style(s.Width(s.Fill), s.Align(s.Center), s.Justify(s.Center), s.Gap(4)).Children(func() {
 					// TODO(mygo 1.0): .TextColor(tk.TextDescription) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.TextColor(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
 					ui.Text(tr("未发现局域网 DLNA 设备")).Style(s.FontSize(13), s.TextColor(tk.TextDescription))
-					if a.player.dlnaScanErr != "" {
-						// TODO(mygo 1.0): .TextColor(tk.Error) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.TextColor(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
-						ui.Text(a.player.dlnaScanErr).Style(s.FontSize(11.5), s.TextColor(tk.Error))
-					}
+					ui.DynamicOn(func() string { return a.playerCastBannerSignal().Get() }, func(_ string) {
+						if a.player.dlnaScanErr != "" {
+							// TODO(mygo 1.0): .TextColor(tk.Error) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.TextColor(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
+							ui.Text(a.player.dlnaScanErr).Style(s.FontSize(11.5), s.TextColor(tk.Error))
+						}
+					})
 				})
 			})
 		} else {
@@ -21074,24 +21947,38 @@ func (a *app) renderPlayerDLNABodyLang(isVOD bool, dur time.Duration, standalone
 			ui.Column().Style(s.Grow(1), s.Gap(2)).Children(func() {
 				// TODO(mygo 1.0): .TextColor(tk.Text) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.TextColor(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
 				ui.Text(tr("本机作为 DLNA 接收端")).Style(s.FontSize(13), s.FontWeight(500), s.TextColor(tk.Text))
-				desc := ""
-				if a.dlnaRecvRunning {
-					desc = tr("运行中：") + a.dlnaRecvAddr
-					if a.dlnaRecvErr != "" {
-						desc += " (" + a.dlnaRecvErr + ")"
+				// The receiver's address/error text follows the banner
+				// generation in place, so a status update never remounts the
+				// switch or the cast sliders above it.
+				ui.DynamicOn(func() string { return a.playerCastBannerSignal().Get() }, func(_ string) {
+					desc := ""
+					if a.dlnaRecvRunning {
+						desc = tr("运行中：") + a.dlnaRecvAddr
+						if a.dlnaRecvErr != "" {
+							desc += " (" + a.dlnaRecvErr + ")"
+						}
+					} else if a.dlnaRecvErr != "" {
+						desc = a.dlnaRecvErr
 					}
-				} else if a.dlnaRecvErr != "" {
-					desc = a.dlnaRecvErr
-				}
-				if desc != "" {
-					// TODO(mygo 1.0): .TextColor(tk.TextDescription) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.TextColor(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
-					ui.Text(desc).Style(s.FontSize(11), s.TextColor(tk.TextDescription))
-				}
+					if desc != "" {
+						// TODO(mygo 1.0): .TextColor(tk.TextDescription) became an attribute of a style made once, as the view runs once: if it changes, give the attribute a signal or a function reading signals, s.TextColor(func() … {…}), or the style s.Dynamic(func() s.Attr {…})
+						ui.Text(desc).Style(s.FontSize(11), s.TextColor(tk.TextDescription))
+					}
+				})
 			})
 			recvSig := ui.NewSignal(a.dlnaRecvRunning)
+			a.watchPlayerDLNAReceiverSignal(recvSig)
 			recvSw := choice.Switch(recvSig, choice.SwitchProps{})
 			recvSw.Key("pw-dlna-recv-sw").Label(tr("本机作为 DLNA 接收端")).Disabled(recvBusy)
-			recvSw.OnClick(a.toggleDLNAReceiverFromPlayer)
+			// OnChange, never OnClick: ChoiceBase owns OnClick to flip the bound
+			// signal, so an OnClick here would overwrite that flip and leave the
+			// switch frozen while the receiver started or stopped.
+			recvSw.OnChange(func() {
+				if recvSig.Peek() == a.dlnaRecvRunning {
+					return
+				}
+				a.toggleDLNAReceiverFromPlayer()
+			})
 		})
 		if a.dlnaRecvRunning && a.dlnaRecvAddr != "" {
 			// APTV Ch. 9: a running receiver is only useful if senders can find

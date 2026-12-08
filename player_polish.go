@@ -1243,14 +1243,26 @@ func (a *app) setPlayerVideoAdjustOpen(open bool) {
 // above the bottom-right dock. Zoom, brightness, contrast and saturation are
 // live (they reach the native engine on every drag frame); the rotate/flip
 // toggles mirror the gear menu.
+// renderPlayerVideoAdjustCard builds the picture-adjust card at a fixed dock
+// inset. The retained player window uses the reactive variant so a resize
+// moves the card with the dock.
 func (a *app) renderPlayerVideoAdjustCard(dockSideInset, barH float32, tr func(string) string) {
+	a.renderPlayerVideoAdjustCardReactive(func() float32 { return dockSideInset }, barH, tr)
+}
+
+// renderPlayerVideoAdjustCardReactive paints the compact floating card with a
+// live dock inset: both its trailing edge and width follow the window resize.
+func (a *app) renderPlayerVideoAdjustCardReactive(dockInset func() float32, barH float32, tr func(string) string) {
 	c := ui.Current()
 	ex := a.playerExtra()
-	// The card is rebuilt when the window resizes; the size is read once as
-	// the card appears.
+	// The card is rebuilt when the window resizes; the height is read once as
+	// the card appears, while its trailing edge and width follow the dock's
+	// live inset so a resize never leaves the card detached from the dock.
 	winSize := c.Size().Peek()
-	cardW := min(292, winSize.Width-dockSideInset-12)
-	shieldPlayerChrome(ui.Box().Key("pw-video-adjust")).Style(s.Position(s.Absolute), s.Bottom(54), s.Right(dockSideInset), s.Width(cardW)).
+	cardW := func() float32 {
+		return min(292, c.Size().Get().Width-dockInset()-12)
+	}
+	shieldPlayerChrome(ui.Box().Key("pw-video-adjust")).Style(s.Position(s.Absolute), s.Bottom(54), s.Right(dockInset), s.Width(cardW)).
 		KeepFocus().Children(func() {
 		ui.Box().Style(s.Radius(18), s.Overflow(s.Clip)).Material(glass.Blur{Radius: 20}).Children(func() {
 			layout.ScrollArea(layout.ScrollAreaProps{}, func() {
@@ -1308,6 +1320,43 @@ func (a *app) renderPlayerVideoAdjustCard(dockSideInset, barH float32, tr func(s
 						satSig := applyColorSlider("pw-adjust-saturation", "饱和度",
 							func() int { return a.player.videoColor.Saturation },
 							func(c *player.VideoColor, v int) { c.Saturation = v })
+						// A shortcut (Shift+R/H/V, Alt+=/-/0) or a menu action can
+						// change the canonical transform and color while this card
+						// is open. Re-project the card's bindings whenever the
+						// player chrome is republished, so the sliders and toggles
+						// never keep showing the state the card opened with.
+						syncFromModel := func() {
+							t := player.NormalizeVideoTransform(a.player.videoTransform)
+							if zoom.Peek() != t.Zoom {
+								zoom.Set(t.Zoom)
+							}
+							if rotSig.Peek() != (t.RotateDeg != 0) {
+								rotSig.Set(t.RotateDeg != 0)
+							}
+							if flipHSig.Peek() != t.FlipH {
+								flipHSig.Set(t.FlipH)
+							}
+							if flipVSig.Peek() != t.FlipV {
+								flipVSig.Set(t.FlipV)
+							}
+							color := player.ClampVideoColor(a.player.videoColor)
+							for _, pair := range []struct {
+								sig *ui.Signal[float64]
+								v   int
+							}{
+								{brightSig, color.Brightness},
+								{contrastSig, color.Contrast},
+								{satSig, color.Saturation},
+							} {
+								if pair.sig.Peek() != float64(pair.v) {
+									pair.sig.Set(float64(pair.v))
+								}
+							}
+						}
+						revSig := a.ensureRevisionSignal()
+						ui.Watch(func() uiRevisions {
+							return maskRevisions(revSig.Get(), changePlayerChrome|changeSettings)
+						}, func(_, _ uiRevisions) { syncFromModel() })
 						ui.Row().Style(s.Width(s.Fill), s.Wrap(true), s.Gap(6)).Children(func() {
 							playerCinemaTogglePill(tr("旋转 90°"), func() bool { return rotSig.Get() }, func() {
 								next := player.NormalizeVideoTransform(a.player.videoTransform)
@@ -1368,14 +1417,54 @@ func playerPolishGlassIcon(key string, svg *ui.SVG, label string, active bool) u
 }
 
 // playerPolishGlassSlider is a compact labelled slider for the picture-adjust
-// card; onChange hears the user's own moves.
+// card; onChange hears the user's own moves. The slider is custom painted from
+// its bound signal: a SliderBase alone draws nothing, so the card's rows would
+// otherwise collapse into invisible hit areas.
 func playerPolishGlassSlider(key string, value *ui.Signal[float64], lo, hi float64, label string, onChange func()) ui.Element {
+	const trackPad = float32(4)
+	const thumbW = float32(12)
+	const thumbH = float32(10)
+	hot := ui.NewSignal(false)
+	pressed := ui.NewSignal(false)
 	sl := ui.SliderBase(value, lo, hi)
 	if key != "" {
 		sl.Key(key)
 	}
 	sl.Style(s.Height(20), s.Width(s.Fill), s.Cursor(s.CursorPointer))
+	// Sliders always run low-to-high left-to-right, even in an RTL window:
+	// dragging right must raise the value on screen regardless of the
+	// surrounding reading direction.
+	sl.Direction(ui.LeftToRight)
 	sl.Label(label)
+	sl.OnHover(hot.Set)
+	sl.OnPress(pressed.Set)
+	sl.Draw(func(pt *ui.Painter, r ui.Rect) {
+		frac := float32(0)
+		if hi > lo {
+			frac = float32(polishClamp01((value.Peek() - lo) / (hi - lo)))
+		}
+		x0 := r.X + trackPad
+		w := max(float32(0), r.W-2*trackPad)
+		cy := r.Y + r.H/2
+		x := x0 + w*frac
+		pt.Fill(ui.Rect{X: x0, Y: cy - 1.5, W: w, H: 3}, s.RGBA(255, 255, 255, 0.26), 1.5)
+		if fillW := x - x0; fillW > 0 {
+			pt.Fill(ui.Rect{X: x0, Y: cy - 1.5, W: fillW, H: 3}, aptvCoral, 1.5)
+		}
+		tw, th := thumbW, thumbH
+		if hot.Peek() || pressed.Peek() {
+			tw += 1.5
+			th += 1
+		}
+		tx := max(r.X, min(r.X+r.W-tw, x-tw/2))
+		pt.Fill(ui.Rect{X: tx, Y: cy - th/2, W: tw, H: th}, s.Hex("#FFFFFF"), th/2)
+	})
+	ui.Effect(func() {
+		value.Get()
+		hot.Get()
+		pressed.Get()
+		sl.Repaint()
+	})
 	if onChange != nil {
 		sl.OnChange(onChange)
 	}
