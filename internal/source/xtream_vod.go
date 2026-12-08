@@ -209,9 +209,7 @@ func (x *XtreamClient) resolveAccountStreamBase(ctx context.Context, base string
 	if !userInfo.IsObject() {
 		return "", newXtreamDetailError(model.ErrKindAuth, "account", XtreamReasonAuthFailed, "Xtream 认证失败：缺少 user_info")
 	}
-	auth := userInfo.Get("auth")
-	authText := strings.TrimSpace(auth.String())
-	if auth.Exists() && auth.Int() == 0 && authText != "1" && !strings.EqualFold(authText, "true") {
+	if isXtreamAuthRejected(userInfo.Get("auth")) {
 		return "", newXtreamDetailError(model.ErrKindAuth, "account", XtreamReasonInvalidCredentials, "")
 	}
 	switch strings.ToLower(strings.TrimSpace(userInfo.Get("status").String())) {

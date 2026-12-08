@@ -191,6 +191,14 @@ func classifyXtreamTransportError(err error) XtreamReason {
 	return XtreamReasonRequestFailed
 }
 
+// isXtreamAuthRejected reports whether a panel's user_info.auth value denies
+// the account. Panels encode the flag as a number, a string number, a bool, or
+// a string bool ("true"/"false", any case); only the truthy spellings pass.
+func isXtreamAuthRejected(auth ojson.Result) bool {
+	authText := strings.TrimSpace(auth.String())
+	return auth.Exists() && auth.Int() == 0 && authText != "1" && !strings.EqualFold(authText, "true")
+}
+
 // FetchLive authenticates, fetches live categories and live streams using lenient ojson parsing.
 func (x *XtreamClient) FetchLive(ctx context.Context) (*model.PlaylistResult, error) {
 	ctx, cancel := playlistDownloadContext(ctx)
@@ -219,7 +227,7 @@ func (x *XtreamClient) FetchLive(ctx context.Context) (*model.PlaylistResult, er
 	if !userInfo.IsObject() {
 		return nil, newXtreamDetailError(model.ErrKindAuth, "account", XtreamReasonAuthFailed, "Xtream 认证失败：缺少 user_info")
 	}
-	if auth := userInfo.Get("auth"); auth.Exists() && auth.Int() == 0 && strings.TrimSpace(auth.String()) != "1" {
+	if isXtreamAuthRejected(userInfo.Get("auth")) {
 		return nil, newXtreamDetailError(model.ErrKindAuth, "account", XtreamReasonInvalidCredentials, "")
 	}
 	status := strings.ToLower(strings.TrimSpace(userInfo.Get("status").String()))

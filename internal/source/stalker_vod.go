@@ -38,8 +38,8 @@ func NewStalkerClientForConfig(client *http.Client, cfg *model.Config) (*Stalker
 		Client:    client,
 	}
 	if cfg.MetaData != nil {
-		ep := strings.TrimSpace(cfg.MetaData["endpoint"])
-		tok := strings.TrimSpace(cfg.MetaData["token"])
+		ep := strings.TrimSpace(cfg.MetaData[stalkerMetaEndpointKey])
+		tok := strings.TrimSpace(cfg.MetaData[stalkerMetaTokenKey])
 		if ep != "" && tok != "" {
 			sc.SeedSession(ep, tok)
 		}
@@ -48,30 +48,48 @@ func NewStalkerClientForConfig(client *http.Client, cfg *model.Config) (*Stalker
 }
 
 // FetchStalkerVOD fetches VOD categories and movies for a Stalker config.
+// A successfully renegotiated session endpoint/token is written back into
+// cfg.MetaData; a failed or canceled fetch leaves the stored metadata untouched.
 func FetchStalkerVOD(ctx context.Context, client *http.Client, cfg *model.Config) (*MediaCatalogResult, error) {
 	sc, err := NewStalkerClientForConfig(client, cfg)
 	if err != nil {
 		return nil, err
 	}
-	return sc.FetchVOD(ctx)
+	res, err := sc.FetchVOD(ctx)
+	if err == nil {
+		sc.SyncConfigMeta(cfg)
+	}
+	return res, err
 }
 
 // FetchStalkerSeries fetches Series categories and TV show items for a Stalker config.
+// A successfully renegotiated session endpoint/token is written back into
+// cfg.MetaData; a failed or canceled fetch leaves the stored metadata untouched.
 func FetchStalkerSeries(ctx context.Context, client *http.Client, cfg *model.Config) (*SeriesCatalogResult, error) {
 	sc, err := NewStalkerClientForConfig(client, cfg)
 	if err != nil {
 		return nil, err
 	}
-	return sc.FetchSeries(ctx)
+	res, err := sc.FetchSeries(ctx)
+	if err == nil {
+		sc.SyncConfigMeta(cfg)
+	}
+	return res, err
 }
 
 // FetchStalkerSeriesInfo fetches on-demand seasons and playable episodes for one Stalker series.
+// A successfully renegotiated session endpoint/token is written back into
+// cfg.MetaData; a failed or canceled fetch leaves the stored metadata untouched.
 func FetchStalkerSeriesInfo(ctx context.Context, client *http.Client, cfg *model.Config, item SeriesItem) (*SeriesInfoResult, error) {
 	sc, err := NewStalkerClientForConfig(client, cfg)
 	if err != nil {
 		return nil, err
 	}
-	return sc.FetchSeriesInfo(ctx, item)
+	res, err := sc.FetchSeriesInfo(ctx, item)
+	if err == nil {
+		sc.SyncConfigMeta(cfg)
+	}
+	return res, err
 }
 
 func normalizeStalkerMediaType(mediaType string) string {
@@ -157,6 +175,11 @@ func (s *StalkerClient) CreateLinkForMedia(ctx context.Context, cmd, mediaType, 
 			err = &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "获取 Stalker 播放地址失败", Err: scrubURLError(err)}
 		}
 	}
+	// A resolved playback link proves the seeded token is live; a later empty
+	// catalogue on this client is then real rather than an expiry signature.
+	if err == nil && resolved != "" && s.seededSession {
+		s.seededVerified = true
+	}
 	return resolved, err
 }
 
@@ -167,41 +190,90 @@ func (s *StalkerClient) mediaPageLimit() int {
 	return defaultMaxStalkerMediaPages
 }
 
-func (s *StalkerClient) fetchStalkerCategories(ctx context.Context, mediaType string) (map[string]string, []string) {
-	catMap := make(map[string]string)
-	catOrder := make([]string, 0, 32)
-	catSeen := make(map[string]struct{})
-	raw, err := s.fetchSessionData(ctx, fmt.Sprintf("?type=%s&action=get_categories&JsHttpRequest=1-xml", mediaType))
-	if err != nil {
-		return catMap, catOrder
-	}
-	cats := ojson.ParseBytes(raw).Get("js")
-	if cats.IsObject() && cats.Get("data").Exists() {
-		cats = cats.Get("data")
-	}
-	cats.ForEach(func(_, c ojson.Result) bool {
-		cid := xtreamText(c.Get("id"))
-		title := xtreamText(c.Get("title"))
-		if cid == "" || cid == "*" || title == "" {
+// fetchStalkerCategories loads the optional category map for one media type.
+// Group names are not required for the catalogue itself, so a portal that
+// rejects or omits get_categories yields an empty map. A canceled or expired
+// context is propagated instead: swallowing it would let a half-finished fetch
+// return success and persist a session it never fully used.
+func (s *StalkerClient) fetchStalkerCategories(ctx context.Context, mediaType string) (map[string]string, []string, error) {
+	query := fmt.Sprintf("?type=%s&action=get_categories&JsHttpRequest=1-xml", mediaType)
+	var catMap map[string]string
+	var catOrder []string
+	// Categories are optional for grouping only: an empty {"js":[]} may be a
+	// stale persisted token or a genuinely empty catalogue, so it must not on
+	// its own discard the seeded session. The required media page decides
+	// staleness and re-fetches the categories after a renegotiation.
+	err := s.withSession(ctx, false, func(endpoint string) error {
+		raw, err := s.requestSessionData(ctx, endpoint, query)
+		if err != nil {
+			return err
+		}
+		cats := ojson.ParseBytes(raw).Get("js")
+		if cats.IsObject() && cats.Get("data").Exists() {
+			cats = cats.Get("data")
+		}
+		parsedMap := make(map[string]string)
+		parsedOrder := make([]string, 0, 32)
+		parsedSeen := make(map[string]struct{})
+		cats.ForEach(func(_, c ojson.Result) bool {
+			cid := xtreamText(c.Get("id"))
+			title := xtreamText(c.Get("title"))
+			if cid == "" || cid == "*" || title == "" {
+				return true
+			}
+			parsedMap[cid] = title
+			if _, dup := parsedSeen[title]; !dup {
+				parsedSeen[title] = struct{}{}
+				parsedOrder = append(parsedOrder, title)
+			}
 			return true
-		}
-		catMap[cid] = title
-		if _, dup := catSeen[title]; !dup {
-			catSeen[title] = struct{}{}
-			catOrder = append(catOrder, title)
-		}
-		return true
+		})
+		catMap, catOrder = parsedMap, parsedOrder
+		return nil
 	})
-	return catMap, catOrder
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, nil, ctxErr
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, nil, err
+		}
+		return make(map[string]string), make([]string, 0, 32), nil
+	}
+	return catMap, catOrder, nil
 }
 
 type stalkerRawPage struct {
 	items        []stdjson.RawMessage
+	usableItems  int
 	entries      int
 	bytes        int64
 	totalItems   int64
 	maxPageItems int64
 	blank        bool
+	// explicitList records that the envelope carried Stalker's explicit
+	// catalogue markers (total_items/max_page_items or a js.data list). A bare
+	// {"js":[]} from a stale persisted token lacks them, so an empty page with
+	// no markers is ambiguous while an explicit empty page is the portal's real
+	// state.
+	explicitList bool
+}
+
+// stalkerRawItemUsable reports whether a raw list entry is a JSON object; a
+// null (or scalar) entry from a stale portal page must not count as catalogue
+// data that proves the session valid.
+func stalkerRawItemUsable(raw stdjson.RawMessage) bool {
+	for _, b := range raw {
+		switch b {
+		case ' ', '\t', '\r', '\n':
+			continue
+		case '{':
+			return true
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // decodeStalkerRawPage incrementally decodes a Stalker JSON envelope
@@ -264,6 +336,7 @@ func decodeStalkerRawPage(r io.Reader, maxEntries int, maxBytes int64) (page sta
 	}
 
 	decodePageField := func(key string) error {
+		page.explicitList = true
 		value, err := dec.Token()
 		if err != nil {
 			return err
@@ -307,6 +380,9 @@ func decodeStalkerRawPage(r io.Reader, maxEntries int, maxBytes int64) (page sta
 			parsedBytes += int64(len(rawElem))
 			if parsedBytes > maxBytes || lr.exceeded {
 				return &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 媒体列表体积超过上限", Err: errPlaylistTooLarge}
+			}
+			if stalkerRawItemUsable(rawElem) {
+				page.usableItems++
 			}
 			page.items = append(page.items, rawElem)
 		}
@@ -398,6 +474,7 @@ func decodeStalkerRawPage(r io.Reader, maxEntries int, maxBytes int64) (page sta
 								return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
 							}
 						case "data":
+							page.explicitList = true
 							dataTok, err := dec.Token()
 							if err != nil {
 								return stalkerRawPage{}, classifyErr(err, "Stalker 媒体列表 JSON 不完整或格式无效")
@@ -486,6 +563,7 @@ func (s *StalkerClient) fetchPaginatedMediaRaw(ctx context.Context, queryPrefix 
 	var all []stdjson.RawMessage
 	var total, pageSize int64
 	var repeatedPages int
+	restarted := false
 
 	for pageNum := 1; pageNum <= maxPages; pageNum++ {
 		if budget.exhausted() {
@@ -493,7 +571,8 @@ func (s *StalkerClient) fetchPaginatedMediaRaw(ctx context.Context, queryPrefix 
 		}
 		var page stalkerRawPage
 		var decodeErr error
-		err := s.withSession(ctx, false, func(endpoint string) error {
+		beforeGen := s.sessionGen
+		err := s.withSession(ctx, true, func(endpoint string) error {
 			// The previous attempt may have exhausted the budget before an auth retry.
 			if budget.exhausted() {
 				return decodeErr
@@ -506,11 +585,45 @@ func (s *StalkerClient) fetchPaginatedMediaRaw(ctx context.Context, queryPrefix 
 			page, decodeErr = decodeStalkerRawPage(resp.Body, budget.entriesLeft, budget.bytesLeft)
 			budget.entriesLeft -= page.entries
 			budget.bytesLeft -= page.bytes
+			if decodeErr == nil {
+				if pageNum == 1 && s.seededSession && !s.seededVerified &&
+					page.usableItems == 0 && !page.explicitList {
+					// An expired persisted token commonly answers page 1 with a bare
+					// {"js":[]} instead of an auth error. A page that explicitly
+					// carries total_items/data is the portal's real (possibly empty)
+					// state and must keep the seeded session; only the ambiguous
+					// bare-empty page renegotiates.
+					decodeErr = &model.SourceError{Kind: model.ErrKindAuth, Stage: "stalker"}
+				}
+			}
 			if decodeErr == nil && page.blank && (pageNum == 1 || (total > 0 && int64(len(all)) < total)) {
 				decodeErr = &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 媒体列表接口返回空响应"}
 			}
 			return decodeErr
 		})
+		if ctx.Err() != nil {
+			// A canceled/deadline-bound context must surface as such instead of
+			// restarting pagination on whatever session the retry left behind.
+			return nil, ctx.Err()
+		}
+		if pageNum > 1 && s.sessionGen != beforeGen {
+			// The page request renegotiated the session mid-pagination, so the
+			// earlier pages came from the old endpoint while this page came from
+			// the new one (or failed on it because the recovered catalogue is
+			// shorter and has no such page). Stitching them would mix catalogues
+			// (for example [101, 202]); discard the partial result and page the
+			// recovered session from the start, once.
+			if restarted {
+				return nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 媒体列表在会话重建后仍不完整"}
+			}
+			restarted = true
+			all = nil
+			seenDigests = make(map[[sha256.Size]byte]struct{})
+			seenIDs = make(map[string]struct{})
+			total, pageSize, repeatedPages = 0, 0, 0
+			pageNum = 0 // restart at page 1 on the recovered session
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -576,7 +689,11 @@ func (s *StalkerClient) FetchVOD(ctx context.Context) (*MediaCatalogResult, erro
 		return nil, err
 	}
 
-	catMap, catOrder := s.fetchStalkerCategories(ctx, "vod")
+	catMap, catOrder, err := s.fetchStalkerCategories(ctx, "vod")
+	if err != nil {
+		return nil, downloadError("stalker", "", err)
+	}
+	catalogGen := s.sessionGen
 	rawItems, err := s.fetchPaginatedMediaRaw(ctx, "?type=vod&action=get_ordered_list&category=*&sortby=added", s.mediaPageLimit(), nil)
 	if err != nil {
 		if isDownloadTimeout(err) || errors.Is(err, context.Canceled) {
@@ -587,6 +704,17 @@ func (s *StalkerClient) FetchVOD(ctx context.Context) (*MediaCatalogResult, erro
 			return nil, sourceErr
 		}
 		return nil, &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "获取 Stalker 点播列表失败", Err: scrubURLError(err)}
+	}
+	if s.sessionGen != catalogGen {
+		// The item pages detected a stale seeded session and renegotiated it, so
+		// the categories fetched before that point describe the expired session
+		// (a stale token often answers with an empty {"js":[]}). The new endpoint
+		// may issue the same token string, so compare the session generation
+		// rather than the token, and reload before grouping the items.
+		catMap, catOrder, err = s.fetchStalkerCategories(ctx, "vod")
+		if err != nil {
+			return nil, downloadError("stalker", "", err)
+		}
 	}
 
 	items := make([]model.Channel, 0, len(rawItems))
@@ -687,7 +815,11 @@ func (s *StalkerClient) FetchSeries(ctx context.Context) (*SeriesCatalogResult, 
 		return nil, err
 	}
 
-	catMap, catOrder := s.fetchStalkerCategories(ctx, "series")
+	catMap, catOrder, err := s.fetchStalkerCategories(ctx, "series")
+	if err != nil {
+		return nil, downloadError("stalker", "", err)
+	}
+	catalogGen := s.sessionGen
 	rawItems, err := s.fetchPaginatedMediaRaw(ctx, "?type=series&action=get_ordered_list&category=*&sortby=added", s.mediaPageLimit(), nil)
 	if err != nil {
 		if isDownloadTimeout(err) || errors.Is(err, context.Canceled) {
@@ -698,6 +830,15 @@ func (s *StalkerClient) FetchSeries(ctx context.Context) (*SeriesCatalogResult, 
 			return nil, sourceErr
 		}
 		return nil, &model.SourceError{Kind: model.ErrKindNetwork, Stage: "stalker", Detail: "获取 Stalker 剧集列表失败", Err: scrubURLError(err)}
+	}
+	if s.sessionGen != catalogGen {
+		// The item pages renegotiated a stale seeded session (possibly to an
+		// endpoint issuing the same token), so reload the categories before the
+		// items group under the previous session's names.
+		catMap, catOrder, err = s.fetchStalkerCategories(ctx, "series")
+		if err != nil {
+			return nil, downloadError("stalker", "", err)
+		}
 	}
 
 	items := make([]SeriesItem, 0, len(rawItems))

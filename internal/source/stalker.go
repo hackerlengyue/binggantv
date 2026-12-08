@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"path"
@@ -27,6 +28,12 @@ import (
 
 const stalkerMAG250UA = "Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 2 rev: 250 Safari/533.3"
 
+// Config metadata keys carrying a Stalker session across refreshes.
+const (
+	stalkerMetaEndpointKey = "endpoint"
+	stalkerMetaTokenKey    = "token"
+)
+
 // StalkerClient emulates a MAG250 STB to talk to Stalker / Ministra portals.
 type StalkerClient struct {
 	PortalURL string
@@ -41,7 +48,15 @@ type StalkerClient struct {
 	resolvedEndpoint string
 	token            string
 	seededSession    bool
-	maxMediaPages    int
+	// seededVerified reports that a request on the seeded session returned usable
+	// data, so an empty catalogue response is the portal's real state rather than
+	// an expired persisted token.
+	seededVerified bool
+	// sessionGen is bumped on every successful session negotiation. Catalogue
+	// loads snapshot it before their item pages so a renegotiation can be
+	// detected even when the new endpoint issues the same token string.
+	sessionGen    uint64
+	maxMediaPages int
 }
 
 func (s *StalkerClient) opGate() chan struct{} {
@@ -95,29 +110,38 @@ func (s *StalkerClient) FetchLive(ctx context.Context) (*model.PlaylistResult, e
 	}
 
 	// Fetch genres (categories).
-	genreMap := make(map[string]string)
-	genreOrder := make([]string, 0, 32)
-	genreSeen := make(map[string]struct{})
-	if genreRaw, err := s.fetchSessionData(ctx, "?action=get_genres&type=itv&JsHttpRequest=1-xml"); err == nil {
-		genres := ojson.ParseBytes(genreRaw).Get("js")
-		if genres.IsObject() {
-			genres = genres.Get("data")
-		}
-		genres.ForEach(func(_, g ojson.Result) bool {
-			gid := xtreamText(g.Get("id"))
-			title := xtreamText(g.Get("title"))
-			if gid != "" && title != "" {
-				genreMap[gid] = title
-				if _, dup := genreSeen[title]; !dup {
-					genreSeen[title] = struct{}{}
-					genreOrder = append(genreOrder, title)
-				}
-			}
-			return true
-		})
+	genreMap, genreOrder, err := s.loadLiveGenres(ctx)
+	if err != nil {
+		return nil, downloadError("stalker", "", err)
 	}
 
-	channels, usedCats, err := s.fetchLiveChannels(ctx, portalURL, mac, genreMap)
+	catalogGen := s.sessionGen
+	channels, genreIDs, usedCats, err := s.fetchLiveChannels(ctx, portalURL, mac, genreMap)
+	if err == nil && s.sessionGen != catalogGen {
+		// The channel pages renegotiated a stale seeded session, so the genre map
+		// (and every channel group decoded with it) describes the old endpoint.
+		// Reload the genres and regroup the already-recovered channels in memory
+		// so they group under the fresh endpoint's categories, which the same
+		// token string may have renamed. Re-reading the channel pages over the
+		// network would risk discarding a catalogue that get_ordered_list just
+		// recovered (the new endpoint's get_all_channels may be failing).
+		genreMap, genreOrder, err = s.loadLiveGenres(ctx)
+		if err == nil {
+			usedCats = make(map[string]struct{}, len(channels))
+			for i := range channels {
+				gid := ""
+				if i < len(genreIDs) {
+					gid = genreIDs[i]
+				}
+				group := genreMap[gid]
+				if group == "" {
+					group = model.DefaultUncategorizedGroup
+				}
+				channels[i][model.KeyGroupTitle] = group
+				usedCats[group] = struct{}{}
+			}
+		}
+	}
 	if err != nil {
 		if isDownloadTimeout(err) || errors.Is(err, context.Canceled) {
 			return nil, downloadError("stalker", "", err)
@@ -131,6 +155,12 @@ func (s *StalkerClient) FetchLive(ctx context.Context) (*model.PlaylistResult, e
 
 	if len(channels) == 0 {
 		return nil, &model.SourceError{Kind: model.ErrKindZeroChannels, Stage: "stalker"}
+	}
+	// A live catalogue served from the seeded token proves the persisted
+	// session is still valid, so a later empty VOD/Series catalogue must not
+	// trigger another handshake.
+	if s.seededSession {
+		s.seededVerified = true
 	}
 
 	finalCats := make([]string, 0, len(usedCats))
@@ -166,10 +196,19 @@ func (s *StalkerClient) FetchLive(ctx context.Context) (*model.PlaylistResult, e
 type stalkerPageStats struct {
 	filteredIDs  []string
 	unidentified [][sha256.Size]byte
+	// genreIDs is aligned with the decoder's channel result so callers can
+	// regroup a channel after reloading the genre map on a new session.
+	genreIDs     []string
 	entries      int
 	bytes        int64
 	totalItems   int64
 	maxPageItems int64
+	// explicitList records that the envelope carried Stalker's explicit
+	// catalogue markers (total_items/max_page_items or a js.data list). A bare
+	// {"js":[]} from a stale persisted token lacks them, so an empty page with
+	// no markers is ambiguous while an explicit empty page is the portal's real
+	// state.
+	explicitList bool
 }
 
 func unsupportedStalkerCatalogAction(err error) bool {
@@ -185,7 +224,82 @@ func unsupportedStalkerCatalogAction(err error) bool {
 	}
 }
 
-func (s *StalkerClient) fetchLiveChannels(ctx context.Context, portalURL, mac string, genres map[string]string) ([]model.Channel, map[string]struct{}, error) {
+// loadLiveGenres fetches the ITV genre map used to group live channels.
+// Genres are optional metadata, so a portal that omits or rejects get_genres
+// leaves every channel uncategorized; only a canceled or expired context aborts
+// the live fetch, so a post-recovery reload can never complete half-way and be
+// mistaken for a valid empty genre map.
+func (s *StalkerClient) loadLiveGenres(ctx context.Context) (map[string]string, []string, error) {
+	genreMap := make(map[string]string)
+	genreOrder := make([]string, 0, 32)
+	genreSeen := make(map[string]struct{})
+	genreRaw, err := s.fetchSessionData(ctx, "?action=get_genres&type=itv&JsHttpRequest=1-xml")
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, nil, ctxErr
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return nil, nil, err
+		}
+		return genreMap, genreOrder, nil
+	}
+	genres := ojson.ParseBytes(genreRaw).Get("js")
+	if genres.IsObject() {
+		genres = genres.Get("data")
+	}
+	genres.ForEach(func(_, g ojson.Result) bool {
+		gid := xtreamText(g.Get("id"))
+		title := xtreamText(g.Get("title"))
+		if gid != "" && title != "" {
+			genreMap[gid] = title
+			if _, dup := genreSeen[title]; !dup {
+				genreSeen[title] = struct{}{}
+				genreOrder = append(genreOrder, title)
+			}
+		}
+		return true
+	})
+	return genreMap, genreOrder, nil
+}
+
+// fetchLiveChannels loads the live catalogue. An unproven seeded session that
+// answers get_all_channels with a bare {"js":[]} or a non-auth failure is first
+// retried through get_ordered_list on the same session: an expired persisted
+// token is likely, but a working fallback must never be sacrificed to a
+// handshake that may not succeed. Only when both actions fail to produce a
+// catalogue is the session renegotiated once, and a failed renegotiation
+// restores the seeded session. genreIDs is aligned with channels so a caller
+// can regroup them in memory after reloading genres under a new session.
+func (s *StalkerClient) fetchLiveChannels(ctx context.Context, portalURL, mac string, genres map[string]string) ([]model.Channel, []string, map[string]struct{}, error) {
+	channels, genreIDs, groups, stale, err := s.fetchLiveChannelsOnce(ctx, portalURL, mac, genres)
+	if err != nil || !stale {
+		return channels, genreIDs, groups, err
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, nil, nil, ctxErr
+	}
+	if err := s.renegotiate(ctx); err != nil {
+		return nil, nil, nil, err
+	}
+	channels, genreIDs, groups, _, err = s.fetchLiveChannelsOnce(ctx, portalURL, mac, genres)
+	return channels, genreIDs, groups, err
+}
+
+// fetchLiveChannelsOnce reads both live catalogue actions on the current
+// session without renegotiating a seeded one. genreIDs is aligned with
+// channels. stale reports that an unproven seeded session answered both
+// get_all_channels and get_ordered_list with an ambiguous empty or failed
+// page, so the caller may renegotiate once.
+func (s *StalkerClient) fetchLiveChannelsOnce(ctx context.Context, portalURL, mac string, genres map[string]string) ([]model.Channel, []string, map[string]struct{}, bool, error) {
+	return s.fetchLiveChannelsAttempt(ctx, portalURL, mac, genres, false)
+}
+
+// fetchLiveChannelsAttempt is fetchLiveChannelsOnce with one-shot restart
+// tracking. A page request past page 1 that renegotiated the session means the
+// channels collected so far (including get_all_channels) came from the old
+// endpoint, so they are discarded and the whole catalogue is reloaded from the
+// recovered session. restarted makes that recovery happen at most once.
+func (s *StalkerClient) fetchLiveChannelsAttempt(ctx context.Context, portalURL, mac string, genres map[string]string, restarted bool) ([]model.Channel, []string, map[string]struct{}, bool, error) {
 	catalogCtx := context.WithValue(ctx, stalkerCatalogContextKey{}, true)
 	entriesLeft, bytesLeft := maxCatalogEntries, int64(maxCatalogParsedBytes)
 	fetchPage := func(action string) ([]model.Channel, map[string]struct{}, stalkerPageStats, error) {
@@ -211,14 +325,62 @@ func (s *StalkerClient) fetchLiveChannels(ctx context.Context, portalURL, mac st
 	}
 
 	channels, groups, all, err := fetchPage("get_all_channels")
-	if err != nil || (len(channels) > 0 && all.totalItems == 0) {
-		return channels, groups, err
+	// allAmbiguous records that get_all_channels produced neither a channel nor
+	// an explicit empty catalogue (a bare page, a missing action, or a non-auth
+	// failure): get_ordered_list is probed on the same session before any
+	// renegotiation. A page that explicitly carries total_items/data is the
+	// portal's real state.
+	allAmbiguous := err == nil && len(channels) == 0 && !all.explicitList
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, nil, nil, false, err
+		}
+		var sourceErr *model.SourceError
+		isAuth := errors.As(err, &sourceErr) && sourceErr.Kind == model.ErrKindAuth
+		if isAuth {
+			// withSession already renegotiated and retried once; a surviving auth
+			// error means the session cannot be recovered by another fallback.
+			return nil, nil, nil, false, err
+		}
+		// A non-auth failure (HTTP 5xx, invalid page, timeout) leaves the
+		// catalogue unproven on this session whether it was seeded or freshly
+		// negotiated: get_ordered_list may still serve it.
+		allAmbiguous = true
+	}
+	if err == nil && len(channels) > 0 && all.totalItems == 0 {
+		genreIDs := make([]string, len(channels))
+		for i := range channels {
+			if i < len(all.genreIDs) {
+				genreIDs[i] = all.genreIDs[i]
+			}
+		}
+		return channels, genreIDs, groups, false, nil
+	}
+	if groups == nil {
+		// A failed/missing get_all_channels still falls through to the
+		// get_ordered_list probe, which records the groups it observes.
+		groups = make(map[string]struct{})
 	}
 	id := func(ch model.Channel) string {
 		if streamID := ch[model.KeyStreamID]; streamID != "" {
 			return "id:" + streamID
 		}
 		return "cmd:" + ch[model.KeyStalkerCmd]
+	}
+	// genreIDByKey keeps each recovered channel's tv_genre_id so the caller can
+	// regroup it after reloading genres on a new session without re-fetching.
+	genreIDByKey := make(map[string]string, len(channels))
+	for i, ch := range channels {
+		if i < len(all.genreIDs) {
+			genreIDByKey[id(ch)] = all.genreIDs[i]
+		}
+	}
+	genreIDsOf := func() []string {
+		ids := make([]string, len(channels))
+		for i, ch := range channels {
+			ids[i] = genreIDByKey[id(ch)]
+		}
+		return ids
 	}
 	seen := make(map[string]struct{}, len(channels))
 	for _, ch := range channels {
@@ -254,28 +416,55 @@ func (s *StalkerClient) fetchLiveChannels(ctx context.Context, portalURL, mac st
 	total := all.totalItems
 	catalogSize := func() int64 { return int64(len(catalog) + len(unidentified)) }
 	if len(channels) > 0 && catalogSize() >= total {
-		return channels, groups, nil
+		return channels, genreIDsOf(), groups, false, nil
 	}
 	const maxRepeatedStalkerPages = 2
 	var pageSize int64
 	var repeatedPages int
 	for page := 1; ; page++ {
 		if entriesLeft <= 0 || bytesLeft <= 0 {
-			return nil, nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 分页频道列表超过上限", Err: errPlaylistTooLarge}
+			return nil, nil, nil, false, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 分页频道列表超过上限", Err: errPlaylistTooLarge}
 		}
+		beforeGen := s.sessionGen
 		items, _, stats, err := fetchPage("get_ordered_list&p=" + strconv.Itoa(page))
+		if page > 1 && s.sessionGen != beforeGen {
+			// The page request renegotiated the session mid-pagination, so the
+			// catalogue gathered so far (including get_all_channels) came from
+			// the old endpoint while this page came from the new one, or failed
+			// on it because the recovered catalogue is shorter and has no such
+			// page. Discard the partial catalogue and reload it from the
+			// recovered session once instead of stitching two endpoints.
+			if ctx.Err() != nil {
+				return nil, nil, nil, false, ctx.Err()
+			}
+			if restarted {
+				return nil, nil, nil, false, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 频道列表在会话重建后仍不完整"}
+			}
+			return s.fetchLiveChannelsAttempt(ctx, portalURL, mac, genres, true)
+		}
 		if err != nil {
-			return nil, nil, err
+			if ctx.Err() != nil {
+				return nil, nil, nil, false, err
+			}
+			if page == 1 && allAmbiguous && s.seededSession && !s.seededVerified {
+				// The fallback also failed: report the seeded session as
+				// unproven so the caller renegotiates once.
+				return nil, nil, nil, true, nil
+			}
+			return nil, nil, nil, false, err
 		}
 		before := orderedCount
 		recordFiltered(stats, true)
-		for _, ch := range items {
+		for idx, ch := range items {
 			key := id(ch)
 			recordID(key, true)
 			if _, exists := seen[key]; !exists {
 				seen[key] = struct{}{}
 				channels = append(channels, ch)
 				groups[ch.Group()] = struct{}{}
+				if idx < len(stats.genreIDs) {
+					genreIDByKey[key] = stats.genreIDs[idx]
+				}
 			}
 		}
 		total = max(total, stats.totalItems)
@@ -288,15 +477,22 @@ func (s *StalkerClient) fetchLiveChannels(ctx context.Context, portalURL, mac st
 			repeatedPages = 0
 		}
 		if total > 0 && catalogSize() >= total {
-			return channels, groups, nil
+			return channels, genreIDsOf(), groups, false, nil
 		}
 		if stats.entries == 0 || repeatedPages > maxRepeatedStalkerPages ||
 			(total == 0 && pageSize > 0 && int64(stats.entries) < pageSize) {
 			if total > 0 {
-				return nil, nil, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker",
+				return nil, nil, nil, false, &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker",
 					Detail: fmt.Sprintf("Stalker 分页频道列表不完整（收到 %d，预期 %d）", catalogSize(), total)}
 			}
-			return channels, groups, nil
+			if page == 1 && allAmbiguous && s.seededSession && !s.seededVerified && !stats.explicitList {
+				// Both catalogue actions answered with an ambiguous empty
+				// page, so the seeded token is likely expired. A page that
+				// explicitly carries total_items/data confirmed an empty
+				// catalogue, so it must not trigger a handshake.
+				return nil, nil, nil, true, nil
+			}
+			return channels, genreIDsOf(), groups, false, nil
 		}
 	}
 }
@@ -313,10 +509,47 @@ func (s *StalkerClient) SeedSession(endpoint, token string) {
 	token = validStalkerToken(token)
 	portalOrigin, _, err := normalizeHTTPServerURL(s.PortalURL)
 	if err != nil || !m3u.IsValidHTTPURL(endpoint) || CanonicalOrigin(endpoint) != CanonicalOrigin(portalOrigin) || token == "" {
-		s.resolvedEndpoint, s.token, s.seededSession = "", "", false
+		s.resolvedEndpoint, s.token, s.seededSession, s.seededVerified = "", "", false, false
 		return
 	}
-	s.resolvedEndpoint, s.token, s.seededSession = endpoint, token, true
+	s.resolvedEndpoint, s.token, s.seededSession, s.seededVerified = endpoint, token, true, false
+}
+
+// SessionMeta returns the currently active portal endpoint and session token.
+// It waits for any in-flight operation so the pair is always consistent.
+func (s *StalkerClient) SessionMeta() (endpoint, token string) {
+	gate := s.opGate()
+	gate <- struct{}{}
+	defer func() { <-gate }()
+
+	return s.resolvedEndpoint, s.token
+}
+
+// SyncConfigMeta writes the active endpoint and token into cfg.MetaData so a
+// later fetch can seed the negotiated session. The map is replaced copy-on-write
+// instead of mutated in place, so config structs that share a MetaData map can
+// be synced concurrently without a data race. Nothing is written when the
+// stored session already matches. It reports whether a session was available to
+// store.
+func (s *StalkerClient) SyncConfigMeta(cfg *model.Config) bool {
+	if cfg == nil {
+		return false
+	}
+	endpoint, token := s.SessionMeta()
+	if endpoint == "" || token == "" {
+		return false
+	}
+	if cfg.MetaData[stalkerMetaEndpointKey] == endpoint && cfg.MetaData[stalkerMetaTokenKey] == token {
+		return true
+	}
+	next := maps.Clone(cfg.MetaData)
+	if next == nil {
+		next = make(map[string]string, 2)
+	}
+	next[stalkerMetaEndpointKey] = endpoint
+	next[stalkerMetaTokenKey] = token
+	cfg.MetaData = next
+	return true
 }
 
 func validStalkerToken(token string) string {
@@ -413,31 +646,57 @@ func guardStalkerAbsoluteLink(link, endpoint string) string {
 	return ""
 }
 
+// withSession runs request against the current session and renegotiates at most
+// once. A seeded session retries on any error when retrySeeded is set (a stale
+// persisted token can surface as an HTTP 5xx or an ambiguous empty page);
+// otherwise only explicit auth failures retry. When the renegotiation itself
+// fails, the previous session state is restored: an optional endpoint must not
+// destroy a working seeded token just because a handshake attempt failed.
 func (s *StalkerClient) withSession(ctx context.Context, retrySeeded bool, request func(endpoint string) error) error {
-	for attempt := 0; ; attempt++ {
-		endpoint, err := s.ensureSession(ctx)
-		if err != nil {
-			return err
-		}
-		err = request(endpoint)
-		if err == nil {
-			return nil
-		}
-		var sourceErr *model.SourceError
-		authFailed := errors.As(err, &sourceErr) && sourceErr.Kind == model.ErrKindAuth
-		if !authFailed && !(retrySeeded && s.seededSession) {
-			return err
-		}
-		s.token = ""
-		s.seededSession = false
-		if attempt > 0 || ctx.Err() != nil {
-			return err
-		}
+	endpoint, err := s.ensureSession(ctx)
+	if err != nil {
+		return err
 	}
+	err = request(endpoint)
+	if err == nil {
+		return nil
+	}
+	var sourceErr *model.SourceError
+	authFailed := errors.As(err, &sourceErr) && sourceErr.Kind == model.ErrKindAuth
+	if !authFailed && !(retrySeeded && s.seededSession) {
+		return err
+	}
+	if ctx.Err() != nil {
+		return err
+	}
+	if err := s.renegotiate(ctx); err != nil {
+		return err
+	}
+	return request(s.resolvedEndpoint)
+}
+
+// renegotiate discards the current session and negotiates a fresh one. The
+// previous (endpoint, token) pair is restored when negotiation fails, so a
+// failed handshake never destroys a working session.
+func (s *StalkerClient) renegotiate(ctx context.Context) error {
+	prevEndpoint, prevToken := s.resolvedEndpoint, s.token
+	prevSeeded, prevVerified := s.seededSession, s.seededVerified
+	s.token = ""
+	s.seededSession = false
+	s.seededVerified = false
+	if _, err := s.ensureSession(ctx); err != nil {
+		s.resolvedEndpoint, s.token = prevEndpoint, prevToken
+		s.seededSession, s.seededVerified = prevSeeded, prevVerified
+		return err
+	}
+	return nil
 }
 
 func (s *StalkerClient) fetchSessionData(ctx context.Context, query string) ([]byte, error) {
 	var raw []byte
+	// Account/genre lookups are optional. Only an explicit auth failure retries
+	// them; a 404/5xx from a portal that does not implement them must leave the
+	// session and the required catalogue fetch untouched.
 	err := s.withSession(ctx, false, func(endpoint string) error {
 		var err error
 		raw, err = s.requestSessionData(ctx, endpoint, query)
@@ -495,7 +754,11 @@ func stalkerBodyReportsAuthError(raw []byte) bool {
 }
 
 func (s *StalkerClient) requestSessionData(ctx context.Context, endpoint, query string) ([]byte, error) {
-	raw, err := s.doRequest(ctx, endpoint+query+"&token="+url.QueryEscape(s.token))
+	return s.requestSessionDataWithToken(ctx, endpoint, query, s.token)
+}
+
+func (s *StalkerClient) requestSessionDataWithToken(ctx context.Context, endpoint, query, token string) ([]byte, error) {
+	raw, err := s.doRequestWithToken(ctx, endpoint+query+"&token="+url.QueryEscape(token), token)
 	if err != nil {
 		return nil, err
 	}
@@ -580,6 +843,7 @@ func decodeStalkerChannelPage(
 	}
 
 	decodePageField := func(key string) error {
+		stats.explicitList = true
 		value, err := dec.Token()
 		if err != nil {
 			return err
@@ -672,6 +936,7 @@ func decodeStalkerChannelPage(
 				return &model.SourceError{Kind: model.ErrKindInvalidContent, Stage: "stalker", Detail: "Stalker 频道列表体积超过上限", Err: errPlaylistTooLarge}
 			}
 			channels = append(channels, ch)
+			stats.genreIDs = append(stats.genreIDs, gid)
 		}
 		endTok, err := dec.Token()
 		if err != nil {
@@ -761,6 +1026,7 @@ func decodeStalkerChannelPage(
 								return nil, nil, classifyErr(err, "Stalker 频道列表 JSON 不完整或格式无效")
 							}
 						case "data":
+							stats.explicitList = true
 							dataTok, err := dec.Token()
 							if err != nil {
 								return nil, nil, classifyErr(err, "Stalker 频道列表 JSON 不完整或格式无效")
@@ -817,7 +1083,6 @@ func (s *StalkerClient) ensureSession(ctx context.Context) (string, error) {
 	if s.resolvedEndpoint != "" && s.token != "" {
 		return s.resolvedEndpoint, nil
 	}
-	s.token = ""
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -843,7 +1108,7 @@ func (s *StalkerClient) ensureSession(ctx context.Context) (string, error) {
 	for _, ep := range candidates {
 		// Step 1: handshake to obtain a token (the legacy handshake -> get_profile order).
 		hsURL := ep + "?action=handshake&type=stb&token=&JsHttpRequest=1-xml"
-		raw, err := s.doRequest(ctx, hsURL)
+		raw, err := s.doRequestWithToken(ctx, hsURL, "")
 		if err != nil {
 			if ctx != nil && ctx.Err() != nil {
 				return "", ctx.Err()
@@ -866,15 +1131,16 @@ func (s *StalkerClient) ensureSession(ctx context.Context) (string, error) {
 
 		// Step 2: get_profile with the MAG250 metrics fingerprint. APTV Ch. 4.7
 		// sends video_out=hdmi alongside the hd/num_banks/auth_second_step
-		// STB fingerprint already carried by the query below.
+		// STB fingerprint already carried by the query below. Negotiation stays
+		// local until the whole sequence succeeds so a canceled get_profile can
+		// never publish a provisional token next to the old endpoint.
 		profileURL := fmt.Sprintf("%s?metrics=%s&hd=1&video_out=hdmi&not_valid_token=0&JsHttpRequest=1-xml&action=get_profile&num_banks=2&auth_second_step=1&type=stb",
 			ep, metricsEncoded)
 		if tok != "" {
-			s.token = tok
 			profileURL += "&token=" + url.QueryEscape(tok)
 		}
 		profileTok := ""
-		pRaw, pErr := s.doRequest(ctx, profileURL)
+		pRaw, pErr := s.doRequestWithToken(ctx, profileURL, tok)
 		profileAuth := false
 		var profileErr *model.SourceError
 		if pErr != nil {
@@ -905,23 +1171,21 @@ func (s *StalkerClient) ensureSession(ctx context.Context) (string, error) {
 				authErr = profileErr
 			}
 			lastErr = profileErr
-			s.token = ""
 			continue
 		}
 
 		switch {
 		case tok == "":
 			// Neither call produced a token: try the token-less handshake variant once.
-			if raw2, err2 := s.doRequest(ctx, ep+"?token=&JsHttpRequest=1-xml&action=handshake&type=stb"); err2 == nil {
+			if raw2, err2 := s.doRequestWithToken(ctx, ep+"?token=&JsHttpRequest=1-xml&action=handshake&type=stb", ""); err2 == nil {
 				tok = stalkerResponseToken(raw2)
 			}
 		case handshakeTok == "" && profileTok != "":
 			// Profile-first portals authenticate the other way around: get_profile
 			// returns the token and the handshake must carry it. openRequest only sends
-			// Authorization: Bearer for s.token, so seed it with the profile token
-			// before the follow-up request. A successful handshake may omit the token.
-			s.token = profileTok
-			raw2, err2 := s.requestSessionData(ctx, ep, "?action=handshake&type=stb&JsHttpRequest=1-xml")
+			// Authorization: Bearer for the active token, so present the profile token
+			// on the follow-up request. A successful handshake may omit the token.
+			raw2, err2 := s.requestSessionDataWithToken(ctx, ep, "?action=handshake&type=stb&JsHttpRequest=1-xml", profileTok)
 			if err2 != nil {
 				tok = ""
 			} else if hTok := stalkerResponseToken(raw2); hTok != "" {
@@ -931,11 +1195,12 @@ func (s *StalkerClient) ensureSession(ctx context.Context) (string, error) {
 		if tok != "" {
 			s.resolvedEndpoint = ep
 			s.token = tok
+			s.seededSession = false
+			s.seededVerified = false
+			s.sessionGen++
 			return ep, nil
 		}
-		// This candidate failed: drop the token so the next candidate starts clean and
-		// never presents a stale Bearer header.
-		s.token = ""
+		// This candidate failed: it must not contribute a token to the next one.
 		errAuth := &model.SourceError{Kind: model.ErrKindAuth, Stage: "stalker", Detail: "连接 Stalker 服务失败，请核对 MAC 地址"}
 		if authErr == nil {
 			authErr = errAuth
@@ -977,6 +1242,13 @@ func (s *StalkerClient) controlContext(ctx context.Context) (context.Context, co
 }
 
 func (s *StalkerClient) openRequest(ctx context.Context, targetURL string) (*http.Response, error) {
+	return s.openRequestWithToken(ctx, targetURL, s.token)
+}
+
+// openRequestWithToken issues a portal request presenting token as the Bearer
+// header. Session negotiation uses it to try provisional tokens without
+// mutating the active session.
+func (s *StalkerClient) openRequestWithToken(ctx context.Context, targetURL, token string) (*http.Response, error) {
 	client := s.Client
 	catalog := ctx != nil && ctx.Value(stalkerCatalogContextKey{}) == true
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
@@ -991,8 +1263,8 @@ func (s *StalkerClient) openRequest(ctx context.Context, targetURL string) (*htt
 	if strings.TrimSpace(req.Header.Get("X-User-Agent")) == "" {
 		req.Header.Set("X-User-Agent", "Model: MAG250; Link: WiFi")
 	}
-	if s.token != "" {
-		req.Header.Set("Authorization", "Bearer "+s.token)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
 	}
 
 	resp, err := doSourceRequest(client, req, catalog)
@@ -1023,7 +1295,11 @@ func (s *StalkerClient) openRequest(ctx context.Context, targetURL string) (*htt
 }
 
 func (s *StalkerClient) doRequest(ctx context.Context, targetURL string) ([]byte, error) {
-	resp, err := s.openRequest(ctx, targetURL)
+	return s.doRequestWithToken(ctx, targetURL, s.token)
+}
+
+func (s *StalkerClient) doRequestWithToken(ctx context.Context, targetURL, token string) ([]byte, error) {
+	resp, err := s.openRequestWithToken(ctx, targetURL, token)
 	if err != nil {
 		return nil, err
 	}
