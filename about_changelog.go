@@ -18,6 +18,28 @@ type aboutRelease struct {
 // so a version bump cannot ship without user-facing notes.
 var aboutReleases = []aboutRelease{
 	{
+		Version: "0.1.8",
+		Date:    "2026-12-08",
+		NotesZH: []string{
+			"全量迁移至 MyGo 1.0 保留式响应式 UI 架构，界面重绘更稳、组件交互与 RTL 布局全面完善",
+			"Linux 桌面端升级至 GTK 4.14 与 WebKitGTK 6.0，并新增可选「按视频比例调整窗口」开关与多版本更新日志",
+			"全面修复 DLNA 投屏切曲拖拽、ApplePlayer 缩略图取消、macOS 遮挡自动释放防息屏与 HLS/DASH 压缩流校验问题",
+			"全面加固 Stalker 过期会话自动恢复、M3U/TXT 源解析与备份清洗、字幕内存上限、快捷键跨平台区分及 13 语言校验提示",
+		},
+		NotesZHHant: []string{
+			"全量遷移至 MyGo 1.0 保留式響應式 UI 架構，介面重繪更穩、元件互動與 RTL 佈局全面完善",
+			"Linux 桌面端升級至 GTK 4.14 與 WebKitGTK 6.0，並新增可選「依影片比例調整視窗」開關與多版本更新日誌",
+			"全面修復 DLNA 投屏切曲拖曳、ApplePlayer 縮圖取消、macOS 遮擋自動釋放防息屏與 HLS/DASH 壓縮串流校驗問題",
+			"全面加固 Stalker 過期工作階段自動恢復、M3U/TXT 來源解析與備份清洗、字幕記憶體上限、快捷鍵跨平台區分及 13 語言校驗提示",
+		},
+		NotesEN: []string{
+			"Migrated the entire desktop UI and lobe-mygo widget kit to MyGo 1.0 retained reactive architecture with full RTL support",
+			"Upgraded Linux desktop to GTK 4.14 & WebKitGTK 6.0; added optional auto-fit player window setting and versioned release notes",
+			"Fixed DLNA cast track-advance seek handling, cancellable ApplePlayer thumbnails, macOS occluded-window sleep release, and gzip stream validation",
+			"Hardened Stalker session recovery, M3U/TXT parsing and backup sanitization, subtitle memory caps, cross-OS Ctrl/Cmd shortcuts, and 13-language validation hints",
+		},
+	},
+	{
 		Version: "0.1.7",
 		Date:    "2026-12-07",
 		NotesZH: []string{
