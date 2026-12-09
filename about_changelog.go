@@ -18,6 +18,28 @@ type aboutRelease struct {
 // so a version bump cannot ship without user-facing notes.
 var aboutReleases = []aboutRelease{
 	{
+		Version: "0.1.10",
+		Date:    "2026-12-09",
+		NotesZH: []string{
+			"大幅优化切台与起播速度：点击频道立即显示加载反馈并取消后台预览探测，复用中继 HTTP 长连接、优化 macOS 系统代理缓存、加速 KSPlayer 首帧出图并完善音轨与有限点播进度恢复",
+			"全面统一多窗口与组件动态主题作用域，侧边栏主入口更名为「主页」（兼容旧版启动页配置），修复多处浅深色切换残留、半透明材质与单按 Esc 关闭弹窗体验",
+			"针对 Windows 11 高分屏与多窗口实机体验集中打磨：自动约束弹窗工作区边界防标题栏越界，修复视图样式实时切换、首次添加配置自动激活、分屏 F11 全屏与频道选择器横向排版",
+			"修复设置页 DLNA 接收行对齐、备份范围弹窗底部裁切、Windows 保存与打开对话框默认目录落入 System32、清除预览图缓存后测速唤醒及 13 语言 RTL 与错误提示本地化",
+		},
+		NotesZHHant: []string{
+			"大幅優化切台與起播速度：點擊頻道立即顯示載入回饋並取消背景預覽探測，重用中繼 HTTP 長連線、優化 macOS 系統代理快取、加速 KSPlayer 首幀出圖並完善音軌與有限點播進度恢復",
+			"全面統一多視窗與元件動態主題作用域，側邊欄主入口更名為「主頁」（相容舊版啟動頁設定），修復多處淺深色切換殘留、半透明材質與單按 Esc 關閉彈窗體驗",
+			"針對 Windows 11 高分屏與多視窗實機體驗集中打磨：自動約束彈窗工作區邊界防標題列越界，修復檢視樣式即時切換、首次新增設定檔自動啟用、分割畫面 F11 全螢幕與頻道選擇器橫向排版",
+			"修復設定頁 DLNA 接收列對齊、備份範圍彈窗底部裁切、Windows 儲存與開啟對話方塊預設目錄落入 System32、清除預覽圖快取後測速喚醒及 13 語言 RTL 與錯誤提示在地化",
+		},
+		NotesEN: []string{
+			"Faster channel zapping and startup: instant loading feedback with preview probe cancellation, warm relay HTTP connection reuse, accurate macOS PAC proxy caching, faster KSPlayer first-frame display, and reliable audio-track and VOD progress restore",
+			"Unified reactive theme scopes across all windows and widgets, renamed the primary navigation tab to Home while keeping legacy settings compatible, and fixed single-Escape dismissal on cards, episodes, dropdowns, and selects",
+			"Windows 11 high-DPI and multi-window polish: clamped secondary window bounds inside the display work area, fixed live grid/list/compact view switching, first-config auto-activation, Split View F11 fullscreen, and horizontal split-picker rows",
+			"Fixed Settings DLNA receiver row alignment, backup scope modal bottom clipping, Windows Save/Open dialogs defaulting to System32, latency probe wakeups after clearing preview cache, and 13-locale RTL and error localization",
+		},
+	},
+	{
 		Version: "0.1.9",
 		Date:    "2026-12-08",
 		NotesZH: []string{
