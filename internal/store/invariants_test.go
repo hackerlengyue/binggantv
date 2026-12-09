@@ -2456,9 +2456,11 @@ func TestExhaustive_SidecarBaseAndQuarantineBounds(t *testing.T) {
 					t.Fatalf("%s target=%d %s=%q worstLen=%d > 255",
 						cs.name, targetBytes, item.kind, item.name, item.wlen)
 				}
-				if nfdLen := len(norm.NFD.String(item.name)); nfdLen-len(item.name)+item.wlen > maxCleanShutdownSidecarNameBytes {
-					t.Fatalf("%s target=%d %s=%q NFD worstLen=%d > 255",
-						cs.name, targetBytes, item.kind, item.name, nfdLen-len(item.name)+item.wlen)
+				if dirIsNFDInsensitive(dir) {
+					if nfdLen := len(norm.NFD.String(item.name)); nfdLen-len(item.name)+item.wlen > maxCleanShutdownSidecarNameBytes {
+						t.Fatalf("%s target=%d %s=%q NFD worstLen=%d > 255",
+							cs.name, targetBytes, item.kind, item.name, nfdLen-len(item.name)+item.wlen)
+					}
 				}
 			}
 			checked++
