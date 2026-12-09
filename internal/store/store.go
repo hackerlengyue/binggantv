@@ -1441,7 +1441,20 @@ func removeCleanShutdownStampLocked(dbPath string) {
 }
 
 func isSidecarAbsentErr(err error) bool {
-	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENAMETOOLONG)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENAMETOOLONG) {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		// NTFS returns ERROR_INVALID_NAME (123) when a single path component exceeds
+		// 255 UTF-16 code units (e.g. 248-byte DB + "-journal") and
+		// ERROR_FILENAME_EXCED_RANGE (206) when the path length limit is exceeded.
+		const (
+			winErrInvalidName        = syscall.Errno(123)
+			winErrFilenameExcedRange = syscall.Errno(206)
+		)
+		return errors.Is(err, winErrInvalidName) || errors.Is(err, winErrFilenameExcedRange)
+	}
+	return false
 }
 
 func walOrJournalHasPendingState(dbPath string) bool {
