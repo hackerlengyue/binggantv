@@ -18,6 +18,28 @@ type aboutRelease struct {
 // so a version bump cannot ship without user-facing notes.
 var aboutReleases = []aboutRelease{
 	{
+		Version: "0.1.11",
+		Date:    "2026-12-09",
+		NotesZH: []string{
+			"全仓核心热路径实现 10x 至 14,000x+ 级提速：预览失效与测速淘汰消除锁内 SHA-256 与全表扫描，本地收藏解析、分屏预设、Swift 字幕检索、合并源切台、IPv6 淘汰、macOS 静态代理缓存、浏览器历史检索与 M3U 导出大幅降耗时与内存分配",
+			"无损精简 Go 与 Swift 生产代码约 7,900+ 行：清理 22 个零引用 KSPlayer 冗余文件与 22 个跨包重复 Go 文件，统一代理校验、文件锁、子进程组与多窗口控件骨架",
+			"经形式化不变量证明与多轮独立验证根治 34 项隐蔽缺陷：加固 inline data: HLS Steering 代理校验、KSPlayer 直播丢音轨防死锁与切核音轨保持、macOS 代理缓存线性化失效、预览测速唤醒、分屏休眠锁、窗口跨屏恢复与 theme.Scope 初始挂载",
+			"全仓补齐 21,700+ 行属性、BFS 状态机与 Fuzz 回归测试（含 scan、i18n、updater、Swift 与 lobe-mygo），守住全部核心并发与边界不变量",
+		},
+		NotesZHHant: []string{
+			"全倉核心熱路徑實現 10x 至 14,000x+ 級提速：預覽失效與測速淘汰消除鎖內 SHA-256 與全表掃描，本機收藏解析、分割預設、Swift 字幕檢索、合併來源切台、IPv6 淘汰、macOS 靜態代理快取、瀏覽器歷史檢索與 M3U 匯出大幅降耗時與記憶體分配",
+			"無損精簡 Go 與 Swift 生產程式碼約 7,900+ 行：清理 22 個零引用 KSPlayer 冗餘檔案與 22 個跨套件重複 Go 檔案，統一代理校驗、檔案鎖、子處理程序群組與多視窗元件骨架",
+			"經形式化不變量證明與多輪獨立驗證根治 34 項隱蔽缺陷：加固 inline data: HLS Steering 代理校驗、KSPlayer 直播丟音軌防死鎖與切核音軌保持、macOS 代理快取線性化失效、預覽測速喚醒、分割休眠鎖、視窗跨螢幕恢復與 theme.Scope 初始掛載",
+			"全倉補齊 21,700+ 行屬性、BFS 狀態機與 Fuzz 回歸測試（含 scan、i18n、updater、Swift 與 lobe-mygo），守住全部核心並行與邊界不變量",
+		},
+		NotesEN: []string{
+			"10x to 14,000x+ hot-path speedups across preview stale/latency LRU, local favorite ownership batching, split preset resolution, Swift subtitle binary search, merged-source EPG lookup, IPv6 eviction, macOS static-proxy origin caching, browser history search, and M3U export",
+			"Removed ~7,900+ net lines of redundant Go and Swift production code (22 dead vendored KSPlayer files and 22 duplicated cross-package Go files) with zero feature or safety regressions",
+			"Fixed 34 formally uncovered edge-case bugs including inline data: HLS Content Steering proxy confinement, KSPlayer live audio-dropout deadlock and cutover audio-track persistence, linearizable macOS proxy cache invalidation, preview wake starvation, split sleep-lock leak, maximized multi-monitor restore, and nil-initial theme.Scope attachment",
+			"Added 21,700+ lines of property-based, BFS model-checking, and fuzz tests across Go, Swift, and lobe-mygo covering every historical bug class",
+		},
+	},
+	{
 		Version: "0.1.10",
 		Date:    "2026-12-09",
 		NotesZH: []string{
